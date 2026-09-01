@@ -1,0 +1,50 @@
+# agent-os
+
+把飞书变成 AI 编程 CLI（Claude Code / Codex）的指挥台。
+一个话题 = 一个任务；bot 之间可互相 @ 协作；cron 定时巡检。
+
+## 运行
+
+- `pnpm start`（开发 watch 模式，热重载 `.env` 与 `config/*.json`）
+- `pnpm start:once`（单次启动）
+- `pnpm build`（TypeScript 编译）
+- `pnpm probe:cli`（CLI 事件流解析与时间线探针）
+
+## 模块地图（按职责清晰分层）
+
+### 1. 入口与探针
+- `src/index.ts` — 应用主入口：多 Bot 实例启动、飞书事件监听、任务状态机驱动与流式卡片调度
+- `src/probe-cli.ts` — AI CLI 事件流解析探针：通过 stdin 读取 headless JSON 输出，打印时间线
+
+### 2. IM 交互与飞书接入 (`src/im/`)
+- `src/im/lark.ts` — 飞书客户端集成：WebSocket 长连接、消息/卡片发送与更新、附件下载与卡片交互回调
+- `src/im/card.ts` — 飞书交互式卡片渲染：卡片 DSL 构建、折叠面板、耗时与 Token 统计展示、卡片节流更新器
+- `src/im/message-parser.ts` — 消息解析器：解析 `@提及` 占位符、提取富文本/图片/附件资源 key
+
+### 3. 核心业务与会话管理 (`src/core/`)
+- `src/core/bot-registry.ts` — 多 Bot 注册表：基于 Zod 解析与校验 `config/bots.json`，多角色 System Prompt 注入
+- `src/core/session-manager.ts` — 会话状态机：飞书话题与 CLI 会话映射、严格受控的状态转移（creating/active/idle/closed）
+- `src/core/session-store.ts` — 会话持久化：本地 JSON 存储、原子写入（atomic rename）、写入队列与崩溃自愈
+- `src/core/command-parser.ts` — 命令解析器：解析 `/status`、`/cd`、`/close`、`/help` 及 `/claude`、`/codex` 引擎切换前缀
+- `src/core/workspace.ts` — 工作空间管理：目录路径解析与合法性检查
+- `src/core/task-progress.ts` — 进度跟踪器：收集 CLI 执行事件，聚合工具调用队列、耗时与 Token 指标快照
+- `src/core/task-abort.ts` — 任务中止控制器：管理运行中任务的 AbortController，校验卡片操作人权限
+
+### 4. CLI 引擎与适配层 (`src/cli/`)
+- `src/cli/types.ts` — 统一类型规范：跨平台 Prompt 传参判断、标准 `CliEvent` 与 `CliAdapter` 接口定义
+- `src/cli/registry.ts` — CLI 引擎注册中心：管理与分发支持的 AI CLI 适配器实例
+- `src/cli/runner.ts` — 通用进程执行引擎：管理 CLI 进程生命周期、行流式读取、超时控制与进程树强杀
+- `src/cli/spawn-cli.ts` — 跨平台进程启动与终止：处理 POSIX / Windows 差异（Windows 下 `taskkill /t /f` 杀进程树）
+- `src/cli/claude-adapter.ts` — Claude Code 适配器：组装 `-p stream-json` 参数，解析工具调用与用量
+- `src/cli/codex-adapter.ts` — OpenAI Codex 适配器：组装 `exec --json` 参数，解析 thread 与 action 事件
+
+## 约定
+
+- ESM only，Node 22+，pnpm
+- 凭证只放 .env（已 gitignore），绝不硬编码、绝不提交
+- 话题隔离：一个飞书 Thread 绑定一个独立的 CLI 会话，保持上下文连贯
+
+## 错题本
+
+> 踩坑后追加一行：现象 → 原因 → 正确做法。给未来的 AI 和人看。
+

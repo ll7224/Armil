@@ -1,0 +1,7 @@
+node_modules/
+dist/
+.env
+config/bots.json
+data/
+*.log
+node_modules
