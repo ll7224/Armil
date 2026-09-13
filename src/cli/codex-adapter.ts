@@ -184,6 +184,15 @@ export class CodexAdapter implements CliAdapter {
     return args;
   }
 
+  buildCompactPlan(sessionId: string) {
+    return {
+      protocol: 'codex-app-server' as const,
+      command: this.command,
+      args: ['app-server', '--stdio'],
+      sessionId,
+    };
+  }
+
   /**
    * 将 Codex CLI 的原始 JSON 行输出解析为标准化 CliEvent 列表
    *

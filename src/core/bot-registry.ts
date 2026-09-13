@@ -25,12 +25,21 @@ export interface BotConfig {
   appSecret: string;
   /** 该 Bot 默认绑定的 CLI 引擎（'claude' | 'codex'） */
   defaultCliId: CliId;
+  role: string;
+  skills: string[];
   /** 该 Bot 的角色设定/系统提示词（System Prompt） */
   systemPrompt: string;
 
   workspaceDir: string;
 
   reviewBy?: string;
+
+  collaborationMaxRounds: number;
+}
+
+export interface AgentOsConfig {
+  teamLeaderId: string;
+  bots: BotConfig[];
 }
 
 /** 环境变量字典类型定义 */
@@ -53,7 +62,11 @@ const BotSchema = z.object({
   appSecretEnv: z.string().regex(/^[A-Z_][A-Z0-9_]*$/),
   /** 默认执行引擎枚举 */
   defaultCli: z.enum(["claude", "codex"]),
-
+  role: z.string().trim().min(1),
+  skills: z
+    .array(z.string().regex(/^[a-z0-9][a-z0-9-]{0,63}$/))
+    .optional()
+    .default([]),
   workspace: z.string().trim().min(1).optional(),
   /** 可选的角色设定 System Prompt，默认为空字符串 */
   systemPrompt: z.string().trim().optional().default(""),
@@ -65,12 +78,16 @@ const BotSchema = z.object({
   
   /** 是否启用该 Bot，默认为 true */
   enabled: z.boolean().optional().default(true),
+  collaborationMaxRounds: z.number().int().min(1).max(32).optional().default(16),
 });
 
 /**
  * 完整 `bots.json` 配置文件的 Zod 校验 Schema
  */
 const BotConfigFileSchema = z.object({
+  teamLeader: z
+    .string()
+    .regex(/^[a-z0-9][a-z0-9_-]{0,31}$/),
   bots: z.array(BotSchema).min(1, "bots 配置列表不能为空"),
 });
 
@@ -88,11 +105,11 @@ const BotConfigFileSchema = z.object({
  * @param env 环境变量源（默认为 process.env）
  * @returns 校验合格的 BotConfig 数组
  */
-export function parseBotConfigs(
+export function parseAgentOsConfig(
     input: unknown,
     env: Environment,
     baseDirectory = process.cwd(),
-  ): BotConfig[] {
+  ): AgentOsConfig {
   const parsed = BotConfigFileSchema.parse(input);
   const ids = new Set<string>();
 
@@ -119,8 +136,11 @@ export function parseBotConfigs(
         appId,
         appSecret,
         defaultCliId: bot.defaultCli,
+        role: bot.role,
+        skills: [...new Set(bot.skills)],
         systemPrompt: bot.systemPrompt,
         reviewBy: bot.reviewBy,
+        collaborationMaxRounds: bot.collaborationMaxRounds,
         workspaceDir: resolveWorkspacePath(
             bot.workspace ?? env.CLI_WORKDIR ?? env.CLAUDE_WORKDIR ?? '.',
             baseDirectory,
@@ -130,6 +150,9 @@ export function parseBotConfigs(
 
   if (configs.length === 0) throw new Error("至少需要启用一个 bot");
   const enabledIds = new Set(configs.map((config) => config.id));
+  if (!enabledIds.has(parsed.teamLeader)) {
+    throw new Error(`teamLeader 指向未启用的 bot: ${parsed.teamLeader}`);
+  }
   for (const config of configs) {
     if (config.reviewBy && !enabledIds.has(config.reviewBy)) {
       throw new Error(
@@ -140,7 +163,61 @@ export function parseBotConfigs(
       throw new Error(`bot ${config.id} 不能把自己配置为 reviewBy`);
     }
   }
-  return configs;
+  return { teamLeaderId: parsed.teamLeader, bots: configs };
+}
+
+/**
+ * 从本地磁盘文件加载并解析 Bot 配置
+ *
+ * @param filePath 配置文件路径（如 config/bots.json）
+ * @param env 环境变量源（默认为 process.env）
+ * @returns 异步返回解析合格的 AgentOsConfig 数组
+ */
+export async function loadAgentOsConfig(
+  filePath: string,
+  env: Environment = process.env,
+  baseDirectory = process.cwd(),
+): Promise<AgentOsConfig> {
+  let content: string;
+  try {
+    content = await readFile(filePath, "utf8");
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") {
+      throw new Error(
+        `找不到 bot 配置文件: ${filePath}。请复制 config/bots.example.json 后填写配置。`,
+      );
+    }
+    throw error;
+  }
+
+  try {
+    return parseAgentOsConfig(JSON.parse(content), env, baseDirectory);
+  } catch (error) {
+    throw new Error(`bot 配置文件格式错误: ${(error as Error).message}`);
+  }
+}
+
+/**
+ * 组装注入 Bot 角色设定的完整任务提示词
+ *
+ * @param systemPrompt Bot 的 System Prompt（角色设定）
+ * @param prompt 用户输入的原始任务文本
+ * @returns 组合后的提示词字符串
+ */
+export function buildBotPrompt(
+  config: Pick<BotConfig, 'role' | 'skills' | 'systemPrompt'>,
+  prompt: string,
+  teamContext = '',
+): string {
+  return [
+    `你的角色：${config.role}`,
+    config.systemPrompt.trim(),
+    teamContext.trim(),
+    config.skills.length > 0
+      ? `本次任务必须按项目 Skill 执行：${config.skills.map((skill) => `$${skill}`).join('、')}`
+      : '',
+    `当前任务：${prompt}`,
+  ].filter(Boolean).join('\n\n');
 }
 
 /**
@@ -155,34 +232,5 @@ export async function loadBotConfigs(
   env: Environment = process.env,
   baseDirectory = process.cwd(),
 ): Promise<BotConfig[]> {
-  let content: string;
-  try {
-    content = await readFile(filePath, "utf8");
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException).code === "ENOENT") {
-      throw new Error(
-        `找不到 bot 配置文件: ${filePath}。请复制 config/bots.example.json 后填写配置。`,
-      );
-    }
-    throw error;
-  }
-
-  try {
-    return parseBotConfigs(JSON.parse(content), env, baseDirectory);
-  } catch (error) {
-    throw new Error(`bot 配置文件格式错误: ${(error as Error).message}`);
-  }
-}
-
-/**
- * 组装注入 Bot 角色设定的完整任务提示词
- *
- * @param systemPrompt Bot 的 System Prompt（角色设定）
- * @param prompt 用户输入的原始任务文本
- * @returns 组合后的提示词字符串
- */
-export function buildBotPrompt(systemPrompt: string, prompt: string): string {
-  const role = systemPrompt.trim();
-  if (!role) return prompt;
-  return `角色：${role}\n\n任务：${prompt}`;
+  return (await loadAgentOsConfig(filePath, env, baseDirectory)).bots;
 }

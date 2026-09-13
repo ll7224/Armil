@@ -13,20 +13,14 @@ import type { CliId } from '../cli/types.js';
  * 斜杠控制命令结构定义
  */
 export type SlashCommand =
-  | { name: 'close' | 'status' | 'help' | 'new' | 'resume' }
+  | { name: 'close' | 'status' | 'help' | 'new' | 'resume' | 'team' }
   | { name: 'compact'; instructions?: string }
   | { name: 'cd'; path?: string };
 
-/** 基础命令匹配正则：支持可选的 @前缀 与 /close, /status, /help */
-const COMMAND_RE = /^(?:@.+\s+)?\/(close|status|help|new|resume)\s*$/;
-
-/** 工作目录切换命令正则：支持 `/cd` 或 `/cd <路径>` */
-const CD_RE = /^(?:@\S+\s+)?\/cd(?:\s+([\s\S]+?))?\s*$/;
-
-const COMPACT_RE = /^(?:@\S+\s+)?\/compact(?:\s+([\s\S]+?))?\s*$/;
-
-/** 指定引擎执行正则：支持 `/claude <任务>` 或 `/codex <任务>` */
-const CLI_REQUEST_RE = /^(?:@\S+\s+)?\/(claude|codex)(?:\s+([\s\S]*))?$/;
+  const COMMAND_RE = /^(?:@.+?\s+)?\/(close|status|help|new|resume|team)\s*$/;
+  const CD_RE = /^(?:@.+?\s+)?\/cd(?:\s+([\s\S]+?))?\s*$/;
+  const COMPACT_RE = /^(?:@.+?\s+)?\/compact(?:\s+([\s\S]+?))?\s*$/;
+  const CLI_REQUEST_RE = /^(?:@.+?\s+)?\/(claude|codex)(?:\s+([\s\S]*))?$/;
 
 /**
  * 解析用户消息中的控制指令
@@ -48,7 +42,7 @@ export function parseCommand(text: string): SlashCommand | undefined {
   const match = COMMAND_RE.exec(value);
   if (!match) return undefined;
   return {
-    name: match[1] as 'close' | 'status' | 'help' | 'new' | 'resume',
+    name: match[1] as 'close' | 'status' | 'help' | 'new' | 'resume' | 'team',
   };
 }
 
