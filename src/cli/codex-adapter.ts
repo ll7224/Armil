@@ -1,50 +1,40 @@
 /**
- * OpenAI Codex CLI 适配器模块 (Codex Adapter)
+ * OpenAI Codex 适配器实现 (Codex CLI Adapter)
  *
- * 功能定位：
- * 1. 负责 OpenAI Codex CLI 启动参数的组装（exec --json, resume threadId, 跨平台权限/沙箱绕过参数）；
- * 2. 逐行解析 Codex CLI 在 JSON 输出流中发射的事件（thread.started, item.completed, turn.completed 等）；
- * 3. 提取命令执行 (Bash)、文件修改 (Edit)、网络搜索 (WebSearch)、MCP 工具调用以及 Token 统计；
- * 4. 将 Codex 原生事件标准化转换为平台统一的 CliEvent。
+ * 核心功能：
+ * 1. 组装 Codex CLI 命令行启动参数（exec --json 流式格式、-c 动态挂载 agent_os MCP 服务与环境白名单）；
+ * 2. 处理跨平台沙箱配置差异（Windows 上强制禁用沙箱并绕过确认）；
+ * 3. 构造 Codex 基于 app-server 的 JSON-RPC 原生上下文压缩计划；
+ * 4. 逐行解析 Codex 输出的 JSON 事件（thread.started, item.started/completed, turn.completed 等），转换为统一 CliEvent。
  */
-
 import type { CliAdapter, CliPromptInput, CliEvent, CliRunStats } from './types.js';
+import {
+  CLARIFICATION_TOOL_NAME,
+  PRODUCT_SPEC_TOOL_NAME,
+  DISPATCH_TASK_TOOL_NAME,
+  codexAppToolArgs,
+  REQUEST_APPROVAL_TOOL_NAME,
+  SCHEDULE_MANAGE_TOOL_NAME,
+} from './app-tools.js';
 
-/**
- * Codex 输出的底层 JSON 事件格式定义
- */
+/** Codex CLI 输出的原始事件数据结构 */
 interface CodexEvent {
-  /** 事件类型：'thread.started' | 'item.started' | 'item.completed' | 'turn.completed' | 'error' 等 */
   type?: unknown;
-  /** Codex 线程/会话唯一 ID */
   thread_id?: unknown;
-  /** 单个工作项详情（工具调用、思考消息等） */
   item?: unknown;
-  /** 单轮对话 Token 消耗统计 */
   usage?: unknown;
-  /** 错误信息对象 */
   error?: unknown;
-  /** 错误文本描述 */
   message?: unknown;
 }
 
-/**
- * 类型守卫：判断是否为非空对象
- */
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null;
 }
 
-/**
- * 安全转换为有效数字
- */
 function asNumber(value: unknown): number | undefined {
   return typeof value === 'number' && Number.isFinite(value) ? value : undefined;
 }
 
-/**
- * 压缩单行文本并在超出长度时添加省略号
- */
 function shortText(value: unknown, maxLength = 72): string | undefined {
   if (typeof value !== 'string') return undefined;
   const text = value.replace(/\s+/g, ' ').trim();
@@ -52,9 +42,6 @@ function shortText(value: unknown, maxLength = 72): string | undefined {
   return text.length > maxLength ? `${text.slice(0, maxLength - 1)}…` : text;
 }
 
-/**
- * 从文件变更项中提取首个被修改的文件路径
- */
 function firstChangedPath(item: Record<string, unknown>): string | undefined {
   if (typeof item.path === 'string') return shortText(item.path);
   if (!Array.isArray(item.changes)) return undefined;
@@ -62,12 +49,6 @@ function firstChangedPath(item: Record<string, unknown>): string | undefined {
   return change ? shortText(change.path) : undefined;
 }
 
-/**
- * 从 Codex 工作项中解析工具调用信息（工具名、中文描述、详情）
- *
- * @param item 工作项对象
- * @returns 统一的工具调用展示信息
- */
 function toolInfo(item: Record<string, unknown>): {
   toolName: string;
   label: string;
@@ -94,9 +75,6 @@ function toolInfo(item: Record<string, unknown>): {
   return undefined;
 }
 
-/**
- * 解析 Codex usage 字段中的 Token 消耗指标
- */
 function parseStats(usage: unknown): CliRunStats | undefined {
   if (!isRecord(usage)) return undefined;
   const inputTokens = asNumber(usage.input_tokens);
@@ -116,9 +94,6 @@ function parseStats(usage: unknown): CliRunStats | undefined {
     : undefined;
 }
 
-/**
- * 提取错误事件中的详细报错信息
- */
 function errorMessage(event: CodexEvent): string {
   if (typeof event.message === 'string') return event.message;
   if (isRecord(event.error) && typeof event.error.message === 'string') {
@@ -127,22 +102,18 @@ function errorMessage(event: CodexEvent): string {
   return 'Codex 执行失败';
 }
 
-/**
- * OpenAI Codex CLI 适配器实现类
- */
 export class CodexAdapter implements CliAdapter {
   readonly id = 'codex' as const;
   readonly command = 'codex';
   readonly displayName = 'Codex';
 
-  /**
-   * 构造启动 Codex CLI 的命令行参数列表
-   *
-   * @param prompt 任务提示词
-   * @param promptInput 传参模式 ('argument' | 'stdin')
-   */
-  buildArgs(prompt: string, promptInput: CliPromptInput): string[] {
+  buildArgs(
+    prompt: string,
+    promptInput: CliPromptInput,
+    options?: { allowedTools?: string[] },
+  ): string[] {
     const args = [
+      ...codexAppToolArgs(options?.allowedTools),
       'exec',
       '--json',
       '--skip-git-repo-check',
@@ -158,22 +129,21 @@ export class CodexAdapter implements CliAdapter {
     return args;
   }
 
-  /**
-   * 构造恢复 Codex 已有会话的命令行参数列表
-   *
-   * @param prompt 任务提示词
-   * @param sessionId 底层会话 ID（即 thread_id）
-   * @param promptInput 传参模式 ('argument' | 'stdin')
-   */
-  buildResumeArgs(prompt: string, sessionId: string, promptInput: CliPromptInput): string[] {
+  buildResumeArgs(
+    prompt: string,
+    sessionId: string,
+    promptInput: CliPromptInput,
+    options?: { allowedTools?: string[] },
+  ): string[] {
     const args = [
+      ...codexAppToolArgs(options?.allowedTools),
       'exec',
       'resume',
       '--json',
       '--skip-git-repo-check',
       sessionId,
     ];
-    // Windows 上沙箱功能不支持，必须完全禁用。
+    // Windows 上沙箱功能不支持，必须完全禁用；approvals 也一并绕过。
     if (process.platform === 'win32') {
       args.push('--dangerously-bypass-approvals-and-sandbox');
     } else {
@@ -193,12 +163,6 @@ export class CodexAdapter implements CliAdapter {
     };
   }
 
-  /**
-   * 将 Codex CLI 的原始 JSON 行输出解析为标准化 CliEvent 列表
-   *
-   * @param line 单行 JSON 文本
-   * @returns 标准化 CliEvent 数组
-   */
   parseEvents(line: string): CliEvent[] {
     let event: CodexEvent;
     try {
@@ -207,23 +171,18 @@ export class CodexAdapter implements CliAdapter {
       return [];
     }
 
-    // 1. 会话建立（Codex 线程启动）
     if (event.type === 'thread.started' && typeof event.thread_id === 'string') {
       return [{ type: 'session', sessionId: event.thread_id }];
     }
-    // 2. 发生错误
     if (event.type === 'error' || event.type === 'turn.failed') {
       return [{ type: 'error', message: errorMessage(event) }];
     }
-    // 3. 单轮对话完成（返回用量统计）
     if (event.type === 'turn.completed') {
       const stats = parseStats(event.usage);
-      if (!stats) return [];
-      return [{ type: 'result', answer: '', stats }];
+      return stats ? [{ type: 'stats', stats }] : [];
     }
     if (!isRecord(event.item)) return [];
     const item = event.item;
-    // 4. Agent 输出回答文本
     if (
       event.type === 'item.completed'
       && item.type === 'agent_message'
@@ -234,24 +193,42 @@ export class CodexAdapter implements CliAdapter {
     if (typeof item.id !== 'string') return [];
     const tool = toolInfo(item);
     if (!tool) return [];
-    // 5. 工具调用开始
     if (event.type === 'item.started') {
-      return [{
+      const events: CliEvent[] = [{
         type: 'tool_start',
         toolUseId: item.id,
         ...tool,
       }];
+      if (
+        item.type === 'mcp_tool_call'
+        && item.server === 'agent_os'
+        && (
+          item.tool === CLARIFICATION_TOOL_NAME
+          || item.tool === PRODUCT_SPEC_TOOL_NAME
+          || item.tool === DISPATCH_TASK_TOOL_NAME
+          || item.tool === SCHEDULE_MANAGE_TOOL_NAME
+          || item.tool === REQUEST_APPROVAL_TOOL_NAME
+        )
+      ) {
+        events.push({
+          type: 'tool_call',
+          toolUseId: item.id,
+          toolName: item.tool,
+          input: item.arguments ?? item.input,
+        });
+      }
+      return events;
     }
-    // 6. 工具调用结束
     if (event.type === 'item.completed') {
       const exitCode = asNumber(item.exit_code);
       return [{
         type: 'tool_end',
         toolUseId: item.id,
-        failed: item.status === 'failed' || (exitCode !== undefined && exitCode !== 0),
+        failed: item.status === 'failed'
+          || (isRecord(item.result) && item.result.isError === true)
+          || (exitCode !== undefined && exitCode !== 0),
       }];
     }
     return [];
   }
 }
-

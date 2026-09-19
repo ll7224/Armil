@@ -1,3 +1,11 @@
+/**
+ * AI CLI 原生历史会话列表获取模块 (Native CLI Sessions Discovery)
+ *
+ * 功能定位：
+ * 1. Claude Code：读取本地 `~/.claude/projects/<projectKey>/*.jsonl` 文件，提取历史会话 ID、标题与最后修改时间；
+ * 2. OpenAI Codex：调用 `codex app-server --stdio` 的 JSON-RPC `thread/list` 方法获取历史会话列表；
+ * 3. 用于用户执行 `/resume` 命令时呈现可供恢复的候选 CLI 会话卡片。
+ */
 import { createReadStream } from "node:fs";
 import { readdir, stat } from "node:fs/promises";
 import { homedir } from "node:os";
@@ -6,9 +14,12 @@ import { createInterface } from "node:readline";
 import type { CliAdapter, CliSessionSummary } from "./types.js";
 import { killCli, spawnCli } from "./spawn-cli.js";
 
+/** 默认最多展示的历史会话数 */
 const SESSION_LIMIT = 8;
+/** Codex app-server 请求超时时间 */
 const REQUEST_TIMEOUT_MS = 15_000;
 
+/** 查询历史会话选项 */
 export interface ListNativeCliSessionsOptions {
   adapter: CliAdapter;
   cwd: string;

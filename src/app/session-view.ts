@@ -1,3 +1,10 @@
+/**
+ * 会话状态呈现与视图辅助模块 (Session View Helper)
+ *
+ * 功能：
+ * 1. 格式化会话详情文本（供 /status 命令展示）；
+ * 2. 状态机快速流转辅助函数（markSessionIdle）。
+ */
 import { getCliAdapter } from "../cli/registry.js";
 import type { Session, SessionManager } from "../core/session-manager.js";
 
@@ -8,6 +15,9 @@ const STATUS_LABELS: Record<Session["status"], string> = {
   closed: "已关闭",
 };
 
+/**
+ * 将会话对象转换为可读的中文格式化文本
+ */
 export function formatSessionStatus(session: Session, botId: string): string {
   const adapter = getCliAdapter(session.cliId);
   return [

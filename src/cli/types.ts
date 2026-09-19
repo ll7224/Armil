@@ -74,6 +74,13 @@ export type CliEvent =
   | { type: 'tool_end'; toolUseId: string; failed: boolean }
   /** 模型上下文 Token 使用量更新 */
   | { type: 'context'; usedTokens: number }
+  | { type: 'stats'; stats: CliRunStats }
+  | {
+    type: 'tool_call';
+    toolUseId: string;
+    toolName: string;
+    input: unknown;
+  }
   /** 任务执行完毕事件（包含最终答案与运行统计） */
   | { type: 'result'; answer: string; sessionId?: string; stats?: CliRunStats }
   /** 执行出错通知 */
@@ -109,19 +116,26 @@ export interface CliAdapter {
    * 构造首次执行新任务时的命令行参数列表
    * @param prompt 任务提示词
    * @param promptInput 传参模式 ('argument' | 'stdin')
+   * @param options 可选参数（包含允许注入的 MCP 工具白名单）
    */
-  buildArgs(prompt: string, promptInput: CliPromptInput): string[];
+  buildArgs(
+    prompt: string,
+    promptInput: CliPromptInput,
+    options?: { allowedTools?: string[] },
+  ): string[];
 
   /**
    * 构造恢复已有会话时的命令行参数列表（用于多轮上下文追问）
    * @param prompt 任务提示词
    * @param sessionId 底层会话 ID
    * @param promptInput 传参模式 ('argument' | 'stdin')
+   * @param options 可选参数（包含允许注入的 MCP 工具白名单）
    */
   buildResumeArgs(
     prompt: string,
     sessionId: string,
     promptInput: CliPromptInput,
+    options?: { allowedTools?: string[] },
   ): string[];
 
   buildCompactPlan(sessionId: string, instructions?: string): CliCompactPlan;
@@ -143,4 +157,9 @@ export interface CliRunResult {
   sessionId?: string;
   /** 运行指标统计 */
   stats?: CliRunStats;
+  toolCalls?: Array<{
+    toolUseId: string;
+    toolName: string;
+    input: unknown;
+  }>;
 }

@@ -1,6 +1,21 @@
+/**
+ * 会话斜杠命令与控制指令分发处理器 (Session Command Handler)
+ *
+ * 核心功能：
+ * 处理用户在飞书话题中输入的各类控制指令：
+ * 1. `/status`：查看当前会话 ID、关联的 CLI Session ID、工作目录与 Token 用量
+ * 2. `/cd [path]`：切换当前会话工作目录（支持校验目录合法性）
+ * 3. `/close`：关闭当前会话并中止运行中的任务
+ * 4. `/new`：清空底层 CLI Session ID，重置为全新对话
+ * 5. `/resume`：扫描并展示本地历史 CLI 会话列表卡片供用户绑定恢复
+ * 6. `/team`：展示当前团队花名册、职责与 Leader 状态卡片
+ * 7. `/help`：展示帮助手册
+ * 8. `/schedules` & `/schedule`：列出或快捷创建定时任务
+ */
 import type { Bot, IncomingMessage } from "../im/lark.js";
 import {
   buildResumeCard,
+  buildScheduleListCard,
   buildSessionNoticeCard,
   buildTeamCard,
 } from "../im/card.js";
@@ -14,13 +29,19 @@ import {
   ensureWorkspaceDirectory,
   resolveWorkspacePath,
 } from "../core/workspace.js";
+import type { Scheduler } from "./scheduler.js";
 import { formatSessionStatus } from "./session-view.js";
 import type { AppRuntime } from "./runtime.js";
 
+
 export type CommandOutcome = "handled" | "continue";
 
+/**
+ * 分发并执行会话控制命令
+ */
 export async function handleSessionCommand(options: {
   runtime: AppRuntime;
+  scheduler: Scheduler
   config: BotConfig;
   msg: IncomingMessage;
   bot: Bot;
@@ -33,6 +54,7 @@ export async function handleSessionCommand(options: {
 }): Promise<CommandOutcome> {
   const {
     runtime,
+    scheduler,
     config,
     msg,
     bot,
@@ -94,6 +116,60 @@ export async function handleSessionCommand(options: {
       hasThread,
     );
     return "handled";
+  }
+
+  if (command?.name === "schedules") {
+    await bot.replyCard(
+      msg.messageId,
+      buildScheduleListCard(scheduler.list()),
+      hasThread,
+    );
+    return "handled";
+  }
+
+  if (command?.name === "schedule" && command.request) {
+    const trimmed = command.request.trim();
+    const [subcommand, ...args] = trimmed.split(/\s+/);
+    const targetId = args[0] ?? '';
+    const sub = subcommand?.toLowerCase();
+
+    if (sub === 'pause' && targetId) {
+      const task = scheduler.pause(targetId);
+      await bot.reply(
+        msg.messageId,
+        task ? `定时任务 ${task.id} 已暂停。` : "没有找到这个定时任务。",
+        hasThread,
+      );
+      return "handled";
+    }
+    if (sub === 'resume' && targetId) {
+      const task = scheduler.resume(targetId);
+      await bot.reply(
+        msg.messageId,
+        task ? `定时任务 ${task.id} 已恢复。` : "没有找到这个定时任务。",
+        hasThread,
+      );
+      return "handled";
+    }
+    if ((sub === 'delete' || sub === 'remove') && targetId) {
+      const deleted = scheduler.delete(targetId);
+      await bot.reply(
+        msg.messageId,
+        deleted ? `定时任务 ${targetId} 已删除。` : "没有找到这个定时任务。",
+        hasThread,
+      );
+      return "handled";
+    }
+    if (sub === 'run' && targetId) {
+      const task = await scheduler.runNow(targetId);
+      await bot.reply(
+        msg.messageId,
+        task ? `定时任务 ${task.id} 已触发执行。` : "没有找到这个定时任务。",
+        hasThread,
+      );
+      return "handled";
+    }
+    return "continue";
   }
 
   if (command?.name === "new") {

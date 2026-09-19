@@ -1,54 +1,64 @@
 /**
- * CLI 通用执行引擎模块 (CLI Runner)
+ * 通用 CLI 进程执行与生命周期管理引擎 (CLI Runner)
  *
- * 功能定位：
- * 1. 负责具体拉起 CLI 子进程，并管理其完整的生命周期（启动、传参、流式读取、超时、终止、退出判定）；
- * 2. 统一处理跨平台 Prompt 输入模式（stdin 写入 vs 命令行参数传递）；
- * 3. 逐行监听 stdout 并交由适配器（Adapter）解析，实时分发 CliEvent 事件；
- * 4. 聚合最终回答与统计指标，并捕获 stderr 报错。
+ * 核心职责：
+ * 1. 启动 AI CLI（Claude Code / Codex）子进程，处理跨平台 stdio 与命令行/stdin 参数传递；
+ * 2. 逐行监听子进程 stdout，调用对应适配器解析为标准 CliEvent 流；
+ * 3. 拦截特定工具调用（如 request_approval 高危审批），挂起进程或优雅交接控制权；
+ * 4. 统计 Token 消耗、执行耗时、工具执行状态等指标；
+ * 5. 跨平台超时管理与进程树清理（Kill 机制）。
  */
-
 import { killCli, spawnCli } from './spawn-cli.js';
 import { promptInputForPlatform } from './types.js';
 import { createInterface } from 'node:readline';
 import type { CliAdapter, CliEvent, CliRunResult } from './types.js';
+import { getToolInterceptor, type ToolInterceptor } from './tool-interceptor.js';
 
-/** 单次任务默认超时时间（10 分钟） */
-const DEFAULT_TIMEOUT_MS = 10 * 60 * 1000;
+/** 默认最大超时时间：2小时 */
+const DEFAULT_TIMEOUT_MS = 2 * 60 * 60 * 1000;
 
 /**
- * 运行 CLI 的配置参数
+ * 从环境变量读取针对特定适配器或全局的超时配置
  */
+function envTimeoutMs(adapter: CliAdapter): number | undefined {
+  const raw = process.env[`${adapter.id.toUpperCase()}_TIMEOUT_MS`]
+    ?? process.env.CLI_TIMEOUT_MS;
+  if (!raw) return undefined;
+  const parsed = Number(raw);
+  return Number.isFinite(parsed) && parsed > 0 ? parsed : undefined;
+}
+
+/** CLI 运行参数选项 */
 export interface RunCliOptions {
   /** 使用的 CLI 适配器实例 */
   adapter: CliAdapter;
   /** 任务提示词 */
   prompt: string;
-  /** 执行工作目录路径 */
+  /** 工作目录 */
   cwd: string;
-  /** 可选的已有底层会话 ID（存在时使用恢复模式） */
+  /** 可选：复用历史会话的底层 ID */
   sessionId?: string;
-  /** 任务取消信号（用于用户手动终止任务） */
+  /** 可选：用于中止任务的 AbortSignal */
   signal?: AbortSignal;
-  /** 自定义超时毫秒数 */
+  /** 可选：执行超时时间（毫秒） */
   timeoutMs?: number;
-  /** 实时事件流回调（用于飞书卡片动态刷新） */
+  /** 可选：一旦模型调用这些工具立即停止进程并返回工具调用信息 */
+  stopToolNames?: string[];
+  /** 可选：允许注入的 MCP 工具白名单列表（为空数组时完全不注入 MCP 工具） */
+  allowedTools?: string[];
+  /** 可选：注入子进程的环境变量 */
+  env?: Record<string, string>;
+  /** 可选：实时事件监听回调 */
   onEvent?: (event: CliEvent) => void;
+  /** 可选：自定义工具生命周期拦截策略 */
+  toolInterceptors?: ToolInterceptor[];
 }
 
 /**
- * 启动并运行 AI CLI 进程
+ * 核心执行函数：启动 CLI 子进程并管理其完整生命周期
  *
- * 核心执行流程：
- * 1. 判断平台选择 prompt 传参模式（Windows 走 stdin，POSIX 走 argument）；
- * 2. 通过 adapter.buildArgs 或 buildResumeArgs 构造命令行参数；
- * 3. 调用 spawnCli 启动子进程；
- * 4. 监听 stdout 行事件并调用 adapter.parseEvents 解析分发；
- * 5. 绑定 AbortSignal 与超时定时器，异常时调用 killCli 强杀进程树；
- * 6. 进程退出时校验状态码与错误信息，返回最终结果。
- *
- * @param options 执行配置
- * @returns 异步返回任务执行结果
+ * @param options 执行参数配置
+ * @returns 包含最终回答、会话ID与用量统计的 CliRunResult
  */
 export function runCli(options: RunCliOptions): Promise<CliRunResult> {
   const {
@@ -57,55 +67,65 @@ export function runCli(options: RunCliOptions): Promise<CliRunResult> {
     cwd,
     sessionId,
     signal,
-    timeoutMs = DEFAULT_TIMEOUT_MS,
+    timeoutMs = envTimeoutMs(adapter) ?? DEFAULT_TIMEOUT_MS,
+    stopToolNames = [],
+    allowedTools,
+    env,
     onEvent,
   } = options;
-
   // Windows 下 prompt 走 stdin（规避 cmd 转义/乱码），其他平台直接作为命令行参数。
   const promptInput = promptInputForPlatform(process.platform);
   const useStdin = promptInput === 'stdin';
   const args = sessionId
-    ? adapter.buildResumeArgs(prompt, sessionId, promptInput)
-    : adapter.buildArgs(prompt, promptInput);
+    ? adapter.buildResumeArgs(prompt, sessionId, promptInput, { allowedTools })
+    : adapter.buildArgs(prompt, promptInput, { allowedTools });
+
+  const mergedEnv: Record<string, string> = {
+    ...env,
+    ...(allowedTools ? { AGENT_OS_ALLOWED_TOOLS: allowedTools.join(',') } : {}),
+  };
 
   return new Promise((resolve, reject) => {
     // 固定用 `['pipe','pipe','pipe']`，让 stdin 始终可写（spawnCli 返回类型按字面量收窄）。
     const child = spawnCli(adapter.command, args, {
       cwd,
       signal,
+      env: Object.keys(mergedEnv).length > 0 ? { ...process.env, ...mergedEnv } : undefined,
       stdio: ['pipe', 'pipe', 'pipe'],
     });
-
     // stdin 模式下把 prompt 写入子进程；否则 prompt 已在命令行参数里，stdin 直接收口。
     if (child.stdin) {
       if (useStdin) child.stdin.end(prompt, 'utf8');
       else child.stdin.end();
     }
-
     // spawn 的 signal 选项只杀直接子进程（cmd 外壳），Windows 下 claude.exe/codex.exe 会变孤儿；
     // 额外监听 abort 用 killCli 连进程树一起清。
     signal?.addEventListener('abort', () => killCli(child), { once: true });
-
     const lines = createInterface({ input: child.stdout });
     let observedSessionId = sessionId;
     let observedAnswer: string | undefined;
     let observedStats: CliRunResult['stats'];
+    const observedToolCalls = new Map<
+      string,
+      NonNullable<CliRunResult['toolCalls']>[number]
+    >();
     let finalResult: CliRunResult | undefined;
+    let stoppedByToolCall:
+      | NonNullable<CliRunResult['toolCalls']>[number]
+      | undefined;
     let resultError: Error | undefined;
+    let interceptorError: Error | undefined;
+    const pendingDeferredTools = new Map<string, ToolInterceptor>();
     let stderr = '';
     let settled = false;
     let timedOut = false;
 
-    // 启动超时定时器
     const timer = setTimeout(() => {
       timedOut = true;
       killCli(child);
     }, timeoutMs);
 
-    // 清理定时器
     const finish = () => clearTimeout(timer);
-
-    // 统一失败结算处理（确保只 reject 一次）
     const fail = (error: Error) => {
       if (settled) return;
       settled = true;
@@ -113,8 +133,8 @@ export function runCli(options: RunCliOptions): Promise<CliRunResult> {
       reject(error);
     };
 
-    // 逐行解析 stdout
     lines.on('line', (line) => {
+      if (stoppedByToolCall) return;
       for (const event of adapter.parseEvents(line)) {
         onEvent?.(event);
         if ('sessionId' in event && event.sessionId) {
@@ -122,6 +142,67 @@ export function runCli(options: RunCliOptions): Promise<CliRunResult> {
         }
         if (event.type === 'error') {
           resultError = new Error(event.message);
+          continue;
+        }
+        if (event.type === 'tool_call') {
+          observedToolCalls.set(event.toolUseId, event);
+          const interceptor = options.toolInterceptors?.find((i) => i.toolName === event.toolName)
+            ?? getToolInterceptor(event.toolName);
+          if (interceptor?.deferUntilEnd) {
+            // Keep the CLI alive to receive MCP validation errors and retry.
+            // A deferred tool is ready to hand off only after successful tool_end.
+            pendingDeferredTools.set(event.toolUseId, interceptor);
+            continue;
+          }
+          if (
+            !stoppedByToolCall
+            && stopToolNames.includes(event.toolName)
+          ) {
+            stoppedByToolCall = {
+              toolUseId: event.toolUseId,
+              toolName: event.toolName,
+              input: event.input,
+            };
+            killCli(child);
+          }
+          continue;
+        }
+        if (event.type === 'tool_end') {
+          const call = observedToolCalls.get(event.toolUseId);
+          const interceptor = call
+            ? (options.toolInterceptors?.find((i) => i.toolName === call.toolName) ?? getToolInterceptor(call.toolName))
+            : undefined;
+          if (interceptor?.deferUntilEnd && call) {
+            pendingDeferredTools.delete(event.toolUseId);
+            try {
+              const input = interceptor.validateInput
+                ? interceptor.validateInput(call.input)
+                : call.input;
+              if (event.failed) {
+                throw new Error(interceptor.onToolEndFailedMessage ?? `${call.toolName} 工具执行失败，请重新提交。`);
+              }
+              const accepted = { ...call, input };
+              observedToolCalls.set(event.toolUseId, accepted);
+              interceptorError = undefined;
+              if (stopToolNames.includes(call.toolName)) {
+                stoppedByToolCall = accepted;
+                killCli(child);
+                break;
+              }
+            } catch (error) {
+              interceptorError = error as Error;
+              observedToolCalls.delete(event.toolUseId);
+            }
+          } else if (event.failed) {
+            observedToolCalls.delete(event.toolUseId);
+          }
+          continue;
+        }
+        if (event.type === 'stats') {
+          observedStats = event.stats;
+          if (finalResult && !finalResult.stats) {
+            finalResult.stats = event.stats;
+          }
           continue;
         }
         if (event.type === 'result') {
@@ -137,12 +218,9 @@ export function runCli(options: RunCliOptions): Promise<CliRunResult> {
       }
     });
 
-    // 收集 stderr 日志
     child.stderr.on('data', (chunk: Buffer | string) => {
       stderr += chunk.toString();
     });
-
-    // 监听子进程异常事件
     child.once('error', (error) => {
       if (timedOut) {
         fail(new Error(`${adapter.displayName} 执行超时`));
@@ -154,10 +232,18 @@ export function runCli(options: RunCliOptions): Promise<CliRunResult> {
       }
       fail(error);
     });
-
-    // 监听子进程退出事件
     child.once('close', (code) => {
       if (settled) return;
+      if (stoppedByToolCall) {
+        settled = true;
+        finish();
+        resolve({
+          answer: observedAnswer ?? '',
+          sessionId: observedSessionId,
+          toolCalls: [stoppedByToolCall],
+        });
+        return;
+      }
       if (timedOut) {
         return fail(new Error(`${adapter.displayName} 执行超时`));
       }
@@ -165,6 +251,13 @@ export function runCli(options: RunCliOptions): Promise<CliRunResult> {
         return fail(new Error(`${adapter.displayName} 执行已取消`));
       }
       if (resultError) return fail(resultError);
+      if (interceptorError) return fail(interceptorError);
+      if (pendingDeferredTools.size > 0) {
+        const firstUnfinished = pendingDeferredTools.values().next().value;
+        const msg = firstUnfinished?.onMissingResultMessage
+          ?? '工具调用未收到提交结果，不能标记为完成。';
+        return fail(new Error(msg));
+      }
       if (code !== 0) {
         return fail(new Error(
           stderr.trim() || `${adapter.displayName} 退出，状态码 ${code}`,
@@ -172,6 +265,16 @@ export function runCli(options: RunCliOptions): Promise<CliRunResult> {
       }
       if (!finalResult) {
         return fail(new Error(`${adapter.displayName} 没有返回最终结果`));
+      }
+      if (observedStats && !finalResult.stats) {
+        finalResult.stats = observedStats;
+      }
+      if (observedToolCalls.size > 0) {
+        finalResult.toolCalls = [...observedToolCalls.values()].map((call) => ({
+          toolUseId: call.toolUseId,
+          toolName: call.toolName,
+          input: call.input,
+        }));
       }
       settled = true;
       finish();

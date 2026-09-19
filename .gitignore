@@ -1,7 +1,30 @@
+# 1. 依赖与构建产物
 node_modules/
 dist/
+
+# 2. 本地工作区与演练服务目录
+demo-server/
+workspace-template/
+
+# 3. 敏感凭据与本地配置
 .env
+.env.*
+!.env.example
 config/bots.json
+.claude/settings.local.json
+.vscode/
+.idea/
+
+# 4. 运行时数据库与持久化数据
 data/
+*.db
+*.sqlite
+
+# 5. 日志与临时调试文件
 *.log
-node_modules
+logs/
+src/*.html
+
+# 6. 操作系统隐藏文件
+.DS_Store
+Thumbs.db

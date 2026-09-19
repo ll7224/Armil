@@ -9,7 +9,13 @@
     "start": "tsx watch --include .env --include \"config/*.json\" src/index.ts",
     "start:once": "tsx src/index.ts",
     "build": "tsc",
-    "probe:cli": "tsx src/probe-cli.ts"
+    "demo:server": "pnpm --filter agent-os-demo-server start",
+    "demo:traffic": "pnpm --filter agent-os-demo-server traffic",
+    "start:prod": "node dist/index.js",
+    "agent-os": "tsx src/deploy-cli.ts",
+    "probe:cli": "tsx src/probe-cli.ts",
+    "probe:tool": "tsx src/probe-app-tool.ts",
+    "probe:network": "tsx scripts/fetch-network-data.ts"
   },
   "keywords": [],
   "author": "",
@@ -17,7 +23,10 @@
   "packageManager": "pnpm@10.32.1",
   "dependencies": {
     "@larksuiteoapi/node-sdk": "^1.73.0",
+    "@modelcontextprotocol/sdk": "^1.29.0",
+    "croner": "^10.0.1",
     "dotenv": "^17.4.2",
+    "cac": "^6.7.14",
     "zod": "^3.24.2"
   },
   "devDependencies": {
