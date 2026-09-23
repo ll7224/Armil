@@ -50,7 +50,7 @@ export function findDispatchTaskRequest(
 ): DispatchTaskRequest | undefined {
   for (let index = (toolCalls?.length ?? 0) - 1; index >= 0; index -= 1) {
     const call = toolCalls?.[index];
-    if (call?.toolName !== 'dispatch_task') continue;
+    if (call?.toolName !== 'dispatch_task' && !call?.toolName?.endsWith('__dispatch_task')) continue;
     const parsed = DispatchTaskRequestSchema.safeParse(call.input);
     if (parsed.success) return parsed.data;
   }
@@ -72,13 +72,18 @@ export function collaborationOrigin(
 export function buildCollaborationPrompt(
   message: CollaborationMessage,
 ): string {
+  const isLeaderReceiving = message.toBotId === message.reportToBotId;
+  const followUpRule = isLeaderReceiving
+    ? '【执行原则】：作为团队负责人，收到下属阶段性成果时，若方案已确认或需进入研发实现，必须使用 dispatch_task 派发给 developer 继续实施；严禁在代码未开发验收前直接给出终结回复；只有全部代码开发与审查验收都完成时，才向用户给出最终结论。'
+    : `完成后，把结果交回 ${message.reportToBotId} 继续组织后续工作；已经可以交付时，明确给出最终结论。`;
+
   return [
     `协作目标：${message.objective}`,
     `执行要求：${message.instruction}`,
     message.expectedOutput
       ? `期望产出：${message.expectedOutput}`
       : '',
-    `完成后，把结果交回 ${message.reportToBotId} 继续组织后续工作；已经可以交付时，明确给出最终结论。`,
+    followUpRule,
   ].filter(Boolean).join('\n\n');
 }
 

@@ -12,16 +12,19 @@ import { createServer, type IncomingMessage, type ServerResponse } from 'node:ht
 import type { Scheduler } from './scheduler.js';
 import type { ScheduleStore } from '../core/schedule-store.js';
 import type { ScheduleRunStore } from '../core/schedule-run-store.js';
+import type { AppRuntime } from './runtime.js';
 import {
   CreateScheduledTaskSchema,
   ScheduleManageRequestSchema,
 } from '../core/schedule.js';
 import { executeScheduleManageRequest } from './schedule-manage-service.js';
+import { buildMarkdownCard, isMarkdown } from '../im/card.js';
 
 export interface ScheduleApiOptions {
   scheduler: Scheduler;
   scheduleStore: ScheduleStore;
   runStore: ScheduleRunStore;
+  runtime?: AppRuntime;
   port: number;
   host?: string;
   token?: string;
@@ -34,7 +37,7 @@ const MAX_PAYLOAD_BYTES = 1024 * 1024;
  * 启动定时任务 HTTP API 服务
  */
 export function startScheduleApi(options: ScheduleApiOptions): void {
-  const { scheduler, scheduleStore, runStore, port, host = '127.0.0.1', token } = options;
+  const { scheduler, scheduleStore, runStore, runtime, port, host = '127.0.0.1', token } = options;
   const server = createServer(async (req, res) => {
     try {
       if (!isAuthorized(req, token)) {
@@ -55,6 +58,51 @@ export function startScheduleApi(options: ScheduleApiOptions): void {
         }
         const task = scheduler.create(parsed.data);
         return sendJson(res, 201, { schedule: task });
+      }
+      if (method === 'POST' && matches(segments, ['api', 'im', 'send'])) {
+        if (!runtime) {
+          return sendJson(res, 503, { error: 'Runtime 未注入，无法发送飞书消息' });
+        }
+        const body = (await readJson(req)) as {
+          chatId?: string;
+          text?: string;
+          card?: Record<string, unknown>;
+          botId?: string;
+          title?: string;
+          subtitle?: string;
+          asCard?: boolean;
+          template?: string;
+        };
+        const chatId = body?.chatId?.trim();
+        const text = body?.text;
+        const card = body?.card;
+        if (!chatId || (!text && !card)) {
+          return sendJson(res, 400, { error: '缺少 chatId 或 text/card' });
+        }
+        const botId = body?.botId ?? runtime.teamRegistry.leaderBotId;
+        const botRuntime = runtime.botRuntimes.get(botId)
+          ?? runtime.botRuntimes.get(runtime.teamRegistry.leaderBotId);
+        if (!botRuntime) {
+          return sendJson(res, 404, { error: `未找到可用 Bot 实例: ${botId}` });
+        }
+        let messageId: string | undefined;
+        if (card) {
+          messageId = await botRuntime.bot.sendCard(chatId, card as any);
+        } else if (text) {
+          const shouldSendAsCard = body.asCard ?? isMarkdown(text);
+          if (shouldSendAsCard) {
+            const markdownCard = buildMarkdownCard({
+              title: body.title,
+              subtitle: body.subtitle,
+              markdown: text,
+              template: body.template as any,
+            });
+            messageId = await botRuntime.bot.sendCard(chatId, markdownCard);
+          } else {
+            messageId = await botRuntime.bot.sendMessage(chatId, text);
+          }
+        }
+        return sendJson(res, 200, { ok: true, messageId });
       }
       if (method === 'POST' && matches(segments, ['api', 'schedules', 'manage'])) {
         const body = (await readJson(req)) as {

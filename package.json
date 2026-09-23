@@ -9,6 +9,7 @@
     "start": "tsx watch --include .env --include \"config/*.json\" src/index.ts",
     "start:once": "tsx src/index.ts",
     "build": "tsc",
+    "test": "tsx --test tests/*.test.mjs",
     "demo:server": "pnpm --filter agent-os-demo-server start",
     "demo:traffic": "pnpm --filter agent-os-demo-server traffic",
     "start:prod": "node dist/index.js",

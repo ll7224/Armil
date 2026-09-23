@@ -27,6 +27,7 @@ import {
   DISPATCH_TASK_TOOL_NAME,
   SCHEDULE_MANAGE_TOOL_NAME,
   REQUEST_APPROVAL_TOOL_NAME,
+  SEND_LARK_MESSAGE_TOOL_NAME,
 } from '../cli/app-tools.js';
 import 'dotenv/config';
 import { ScheduleManageRequestSchema } from '../core/schedule.js';
@@ -42,6 +43,76 @@ const allowedToolsSet = rawAllowedTools
 
 function isToolAllowed(name: string): boolean {
   return allowedToolsSet === null || allowedToolsSet.has(name);
+}
+
+/**
+ * 转发飞书主动消息推送请求至 Agent OS 内部 HTTP API 端口
+ */
+async function callSendLarkMessage(input: {
+  text?: string;
+  card?: Record<string, unknown>;
+  chatId?: string;
+  title?: string;
+  template?: string;
+}): Promise<{
+  content: Array<{ type: 'text'; text: string }>;
+  isError?: boolean;
+}> {
+  const targetChatId = input.chatId || process.env.AGENT_OS_CHAT_ID;
+  if (!targetChatId) {
+    return {
+      content: [{
+        type: 'text',
+        text: '缺少目标群聊 ID (chatId)，且环境变量 AGENT_OS_CHAT_ID 为空。',
+      }],
+      isError: true,
+    };
+  }
+  const port = Number(process.env.SCHEDULE_API_PORT ?? 3101);
+  const token = process.env.SCHEDULE_API_TOKEN;
+  let response: Response;
+  try {
+    response = await fetch(`http://127.0.0.1:${port}/api/im/send`, {
+      method: 'POST',
+      headers: {
+        'content-type': 'application/json',
+        ...(token ? { 'x-api-token': token } : {}),
+      },
+      body: JSON.stringify({
+        chatId: targetChatId,
+        text: input.text,
+        card: input.card,
+        title: input.title,
+        template: input.template,
+      }),
+    });
+  } catch (error) {
+    return {
+      content: [{
+        type: 'text',
+        text: `无法连接 Agent OS 飞书消息推送接口：${(error as Error).message}`,
+      }],
+      isError: true,
+    };
+  }
+  const payload = (await response.json().catch(() => undefined)) as
+    | { ok?: boolean; messageId?: string; error?: string }
+    | undefined;
+  if (!response.ok) {
+    return {
+      content: [{
+        type: 'text',
+        text: `飞书消息推送失败（${response.status}）：${payload?.error ?? '未知错误'}`,
+      }],
+      isError: true,
+    };
+  }
+  return {
+    content: [{
+      type: 'text',
+      text: `已成功将消息推送到飞书群（messageId: ${payload?.messageId ?? 'unknown'}）。`,
+    }],
+  };
 }
 
 /**
@@ -272,6 +343,27 @@ if (isToolAllowed(REQUEST_APPROVAL_TOOL_NAME)) {
         text: '审批请求已交给 Agent OS，等待用户拍板。',
       }],
     }),
+  );
+}
+
+// 6. 飞书主动消息推送工具 (按需注册)
+if (isToolAllowed(SEND_LARK_MESSAGE_TOOL_NAME)) {
+  server.registerTool(
+    SEND_LARK_MESSAGE_TOOL_NAME,
+    {
+      title: '向飞书群推送消息',
+      description: [
+        '向当前会话或指定的飞书群推送巡检结论、分析报告或重要通知。',
+        '可以传入 text 纯文本或 Markdown 内容。如果未指定 chatId，默认使用当前环境变量中的群聊 ID。',
+      ].join(''),
+      inputSchema: {
+        text: z.string().min(1).describe('要推送的 Markdown 或纯文本内容'),
+        chatId: z.string().optional().describe('可选的目标飞书群 ID (形如 oc_xxx)，默认推送到当前任务绑定的群'),
+        title: z.string().optional().describe('可选的卡片标题（例如「每日网络流量与分流分析报告」）'),
+        template: z.enum(['blue', 'turquoise', 'green', 'orange', 'red', 'grey', 'violet', 'carmine', 'wathet']).optional().describe('可选的卡片主题颜色'),
+      },
+    },
+    async (input) => callSendLarkMessage(input),
   );
 }
 

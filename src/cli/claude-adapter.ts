@@ -237,7 +237,11 @@ export class ClaudeAdapter implements CliAdapter {
           label: TOOL_LABELS[block.name] ?? `调用 ${block.name}`,
           ...(detail ? { detail } : {}),
         }];
-        if (block.name === CLAUDE_SCHEDULE_MANAGE_TOOL_NAME) {
+        if (
+          block.name === CLAUDE_SCHEDULE_MANAGE_TOOL_NAME
+          || block.name === SCHEDULE_MANAGE_TOOL_NAME
+          || block.name.endsWith('__' + SCHEDULE_MANAGE_TOOL_NAME)
+        ) {
           events.push({
             type: 'tool_call',
             toolUseId: block.id,
@@ -245,7 +249,11 @@ export class ClaudeAdapter implements CliAdapter {
             input: block.input,
           });
         }
-        if (block.name === CLAUDE_REQUEST_APPROVAL_TOOL_NAME) {
+        if (
+          block.name === CLAUDE_REQUEST_APPROVAL_TOOL_NAME
+          || block.name === REQUEST_APPROVAL_TOOL_NAME
+          || block.name.endsWith('__' + REQUEST_APPROVAL_TOOL_NAME)
+        ) {
           events.push({
             type: 'tool_call',
             toolUseId: block.id,
@@ -253,7 +261,11 @@ export class ClaudeAdapter implements CliAdapter {
             input: block.input,
           });
         }
-        if (block.name === CLAUDE_CLARIFICATION_TOOL_NAME) {
+        if (
+          block.name === CLAUDE_CLARIFICATION_TOOL_NAME
+          || block.name === 'request_clarification'
+          || block.name.endsWith('__request_clarification')
+        ) {
           events.push({
             type: 'tool_call',
             toolUseId: block.id,
@@ -261,7 +273,11 @@ export class ClaudeAdapter implements CliAdapter {
             input: block.input,
           });
         }
-        if (block.name === CLAUDE_PRODUCT_SPEC_TOOL_NAME) {
+        if (
+          block.name === CLAUDE_PRODUCT_SPEC_TOOL_NAME
+          || block.name === PRODUCT_SPEC_TOOL_NAME
+          || block.name.endsWith('__' + PRODUCT_SPEC_TOOL_NAME)
+        ) {
           events.push({
             type: 'tool_call',
             toolUseId: block.id,
@@ -269,7 +285,11 @@ export class ClaudeAdapter implements CliAdapter {
             input: block.input,
           });
         }
-        if (block.name === CLAUDE_DISPATCH_TASK_TOOL_NAME) {
+        if (
+          block.name === CLAUDE_DISPATCH_TASK_TOOL_NAME
+          || block.name === DISPATCH_TASK_TOOL_NAME
+          || block.name.endsWith('__' + DISPATCH_TASK_TOOL_NAME)
+        ) {
           events.push({
             type: 'tool_call',
             toolUseId: block.id,

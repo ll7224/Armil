@@ -16,6 +16,7 @@ import type { ScheduleStore } from '../core/schedule-store.js';
 import type { CreateScheduledTask, ScheduledTask } from '../core/schedule.js';
 import type { AppRuntime } from './runtime.js';
 import { dispatchScheduledTask } from './scheduled-task-dispatcher.js';
+import { buildScheduleRunCard } from '../im/card.js';
 
 const ONCE_GRACE_MS = 5 * 60 * 1000;
 
@@ -207,8 +208,20 @@ export class Scheduler {
       this.options.runStore.markSucceeded(run.id, taskId);
       console.log(`[定时] task=${task.id} run=${run.id} -> ${task.targetBotId} succeeded`);
     } catch (error) {
-      this.options.runStore.markFailed(run.id, (error as Error).message);
-      console.error(`[定时] task=${task.id} run=${run.id} 执行失败:`, (error as Error).message);
+      const errorMessage = (error as Error).message;
+      const updatedRun = this.options.runStore.markFailed(run.id, errorMessage);
+      console.error(`[定时] task=${task.id} run=${run.id} 执行失败:`, errorMessage);
+
+      // 发送失败告警卡片到飞书群
+      try {
+        const botRuntime = this.options.runtime.botRuntimes.get(task.targetBotId)
+          ?? this.options.runtime.botRuntimes.get(this.options.runtime.teamRegistry.leaderBotId);
+        if (botRuntime && updatedRun) {
+          await botRuntime.bot.sendCard(task.chatId, buildScheduleRunCard(updatedRun));
+        }
+      } catch (notifyErr) {
+        console.error(`[定时] 发送任务失败告警卡片失败:`, (notifyErr as Error).message);
+      }
     }
   }
 

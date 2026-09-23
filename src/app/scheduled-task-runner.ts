@@ -14,6 +14,7 @@ import { buildBotPrompt } from '../core/bot-registry.js';
 import type { AppRuntime } from './runtime.js';
 import type { ScheduledTask } from '../core/schedule.js';
 import { markSessionIdle } from './session-view.js';
+import { buildMarkdownCard } from '../im/card.js';
 
 export async function runScheduledTaskDirectly(options: {
   runtime: AppRuntime;
@@ -86,6 +87,27 @@ export async function runScheduledTaskDirectly(options: {
       runtime.contextWindows.set(session.id, result.stats.contextWindowTokens);
     }
     console.log(`[定时] ${task.id} 直接执行完成`);
+
+    // 如果 AI 执行给出了结果回答（例如巡检总结），且未通过工具直接推送，则将结果卡片发送到群聊
+    const answer = result.answer?.trim();
+    if (answer) {
+      const botRuntime = runtime.botRuntimes.get(target.id)
+        ?? runtime.botRuntimes.get(runtime.teamRegistry.leaderBotId);
+      if (botRuntime) {
+        try {
+          const card = buildMarkdownCard({
+            title: `定时巡检完成报告 · ${task.id}`,
+            subtitle: `执行成员：${target.id}${target.role ? `（${target.role}）` : ''} · 计划时间：${scheduledFor}`,
+            markdown: answer,
+            template: 'green',
+          });
+          await botRuntime.bot.sendCard(task.chatId, card);
+        } catch (sendErr) {
+          console.error(`[定时] 推送定时任务完成卡片失败:`, (sendErr as Error).message);
+        }
+      }
+    }
+
     return { sessionId: result.sessionId };
   } finally {
     await markSessionIdle(runtime.sessions, session.id);

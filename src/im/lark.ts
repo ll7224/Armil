@@ -102,6 +102,14 @@ export function parseCardAction(data: any): CardAction {
 export interface Bot {
   client: Lark.Client;
   getIdentity: () => Promise<BotIdentity>;
+  sendMessage: (
+    receiveId: string,
+    text: string,
+  ) => Promise<string | undefined>;
+  sendCard: (
+    receiveId: string,
+    card: CardJson,
+  ) => Promise<string | undefined>;
   reply: (
     messageId: string,
     text: string,
@@ -259,42 +267,114 @@ export function startBot(opts: BotOptions): Bot {
       return fetchBotIdentity(client);
     },
 
-    async reply(messageId, text, replyInThread = false) {
-      const res = await client.im.v1.message.reply({
-        path: { message_id: messageId },
+    async sendMessage(receiveId, text) {
+      const receiveIdType = receiveId.startsWith('oc_') ? 'chat_id' : 'open_id';
+      const res = await client.im.v1.message.create({
+        params: { receive_id_type: receiveIdType },
         data: {
+          receive_id: receiveId,
           msg_type: 'text',
           content: JSON.stringify({
             text: fitFeishuText(text, FEISHU_TEXT_LIMIT),
           }),
-          ...(replyInThread ? { reply_in_thread: true } : {}),
         },
       });
       return res.data?.message_id;
+    },
+
+    async sendCard(receiveId, card) {
+      const receiveIdType = receiveId.startsWith('oc_') ? 'chat_id' : 'open_id';
+      const res = await client.im.v1.message.create({
+        params: { receive_id_type: receiveIdType },
+        data: {
+          receive_id: receiveId,
+          msg_type: 'interactive',
+          content: JSON.stringify(card),
+        },
+      });
+      return res.data?.message_id;
+    },
+
+    async reply(messageId, text, replyInThread = false) {
+      try {
+        const res = await client.im.v1.message.reply({
+          path: { message_id: messageId },
+          data: {
+            msg_type: 'text',
+            content: JSON.stringify({
+              text: fitFeishuText(text, FEISHU_TEXT_LIMIT),
+            }),
+            ...(replyInThread ? { reply_in_thread: true } : {}),
+          },
+        });
+        return res.data?.message_id;
+      } catch (err: any) {
+        if (replyInThread && isThreadUnsupportedError(err)) {
+          const fallbackRes = await client.im.v1.message.reply({
+            path: { message_id: messageId },
+            data: {
+              msg_type: 'text',
+              content: JSON.stringify({
+                text: fitFeishuText(text, FEISHU_TEXT_LIMIT),
+              }),
+            },
+          });
+          return fallbackRes.data?.message_id;
+        }
+        throw err;
+      }
     },
 
     async replyCard(messageId, card, replyInThread = false) {
-      const res = await client.im.v1.message.reply({
-        path: { message_id: messageId },
-        data: {
-          msg_type: 'interactive',
-          content: JSON.stringify(card),
-          ...(replyInThread ? { reply_in_thread: true } : {}),
-        },
-      });
-      return res.data?.message_id;
+      try {
+        const res = await client.im.v1.message.reply({
+          path: { message_id: messageId },
+          data: {
+            msg_type: 'interactive',
+            content: JSON.stringify(card),
+            ...(replyInThread ? { reply_in_thread: true } : {}),
+          },
+        });
+        return res.data?.message_id;
+      } catch (err: any) {
+        if (replyInThread && isThreadUnsupportedError(err)) {
+          const fallbackRes = await client.im.v1.message.reply({
+            path: { message_id: messageId },
+            data: {
+              msg_type: 'interactive',
+              content: JSON.stringify(card),
+            },
+          });
+          return fallbackRes.data?.message_id;
+        }
+        throw err;
+      }
     },
 
     async replyMention(messageId, target, text, replyInThread = false) {
-      const res = await client.im.v1.message.reply({
-        path: { message_id: messageId },
-        data: {
-          msg_type: 'post',
-          content: JSON.stringify(buildMentionPostContent(target, text)),
-          ...(replyInThread ? { reply_in_thread: true } : {}),
-        },
-      });
-      return res.data?.message_id;
+      try {
+        const res = await client.im.v1.message.reply({
+          path: { message_id: messageId },
+          data: {
+            msg_type: 'post',
+            content: JSON.stringify(buildMentionPostContent(target, text)),
+            ...(replyInThread ? { reply_in_thread: true } : {}),
+          },
+        });
+        return res.data?.message_id;
+      } catch (err: any) {
+        if (replyInThread && isThreadUnsupportedError(err)) {
+          const fallbackRes = await client.im.v1.message.reply({
+            path: { message_id: messageId },
+            data: {
+              msg_type: 'post',
+              content: JSON.stringify(buildMentionPostContent(target, text)),
+            },
+          });
+          return fallbackRes.data?.message_id;
+        }
+        throw err;
+      }
     },
 
     async updateCard(messageId, card) {
@@ -419,10 +499,59 @@ export function startBot(opts: BotOptions): Bot {
     },
   });
 
-  const wsClient = new Lark.WSClient({ appId, appSecret });
+  let isRestarting = false;
+  const scheduleRestart = (reason: string, delayMs = 5000) => {
+    if (isRestarting) return;
+    isRestarting = true;
+    console.warn(`[ws] 长连接异常 (${appId}) [${reason}]，将在 ${delayMs}ms 后重新建立长连接…`);
+    setTimeout(() => {
+      isRestarting = false;
+      try {
+        console.log(`[ws] 正在重新启动长连接 (${appId})…`);
+        wsClient.start({ eventDispatcher: dispatcher });
+      } catch (e: any) {
+        console.error(`[ws] 重启长连接失败 (${appId}):`, e?.message ?? e);
+      }
+    }, delayMs);
+  };
+
+  const wsClient = new Lark.WSClient({
+    appId,
+    appSecret,
+    autoReconnect: true,
+    onError: (error: Error) => {
+      console.error(`[ws] 捕获长连接错误 (${appId}):`, error.message);
+      scheduleRestart(error.message, 5000);
+    },
+    onReconnected: () => {
+      console.log(`[ws] 长连接恢复就绪 (${appId})`);
+    },
+  });
   wsClient.start({ eventDispatcher: dispatcher });
 
+  // 周期性长连接看门狗：如果 Lark WSClient 进入 terminalError（state === 'failed'），自动触发重连
+  const watchdogInterval = setInterval(() => {
+    try {
+      const status = wsClient.getConnectionStatus();
+      if (status.state === 'failed') {
+        console.warn(`[ws] 看门狗检测到长连接状态为 failed (${appId})，触发自愈重启…`);
+        scheduleRestart('watchdog_state_failed', 3000);
+      }
+    } catch {
+      // 忽略状态检查异常
+    }
+  }, 15000);
+  watchdogInterval.unref();
+
   return bot;
+}
+
+function isThreadUnsupportedError(err: any): boolean {
+  if (!err) return false;
+  const code = err.code ?? err.response?.data?.code ?? err.data?.code;
+  if (code === 230071 || code === 230072 || code === '230071' || code === '230072') return true;
+  const msg = err.msg ?? err.message ?? err.response?.data?.msg ?? '';
+  return /not support reply in thread/i.test(msg) || /230071/i.test(msg) || /230072/i.test(msg);
 }
 
 async function findRootCommentReplyId(

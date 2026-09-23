@@ -111,7 +111,8 @@ export function createCardActionHandler(options: {
       if (!approved) {
         return { toast: { type: 'warning', content: '方案状态已经更新。' } };
       }
-      if (approved.collaboration) {
+      const targetBotId = approved.collaboration?.reportToBotId ?? runtime.teamRegistry.leaderBotId;
+      if (targetBotId) {
         const botRuntime = runtime.botRuntimes.get(config.id);
         if (!botRuntime) {
           return { toast: { type: 'error', content: '当前 Bot 尚未就绪。' } };
@@ -125,23 +126,26 @@ export function createCardActionHandler(options: {
             senderConfig: config,
             senderBot: botRuntime.bot,
             replyToMessageId: action.messageId,
-            targetBotId: collaboration.reportToBotId,
-            taskId: collaboration.taskId,
+            targetBotId,
+            taskId: collaboration?.taskId ?? approved.taskId,
             ownerOpenId: approved.ownerOpenId,
             ownerUnionId: approved.ownerUnionId,
-            reportToBotId: collaboration.reportToBotId,
-            objective: `产品方案已确认：${approved.request.title}`,
+            reportToBotId: targetBotId,
+            objective: `产品方案已确认，必须派发开发实现：${approved.request.title}`,
             instruction: [
-              `${config.role} 已经完成产品方案，用户确认通过。`,
+              `${config.role} 已经完成产品方案与实现任务拆解（Tickets），用户已确认通过。`,
               `方案标题：${approved.request.title}`,
               `方案摘要：${approved.request.summary}`,
               productDescription,
-              `确认记录：${approved.approvedAt ?? ''}`,
-              '请基于这份已确认方案继续组织后续工作：需要开发者实现时，使用 dispatch_task 把方案交给 developer。',
+              `确认记录：${approved.approvedAt ?? new Date().toISOString()}`,
+              '【核心指令·必须立即执行】：',
+              '1. 本产品方案已获得用户最终确认，后续代码开发与验证环节必须执行。',
+              '2. 你必须立即调用 dispatch_task 工具，将本方案及 Tickets 派发给开发工程师（targetBotId: "developer"）进行编码实现与验证。',
+              '3. 严禁在本轮回复中仅做文字总结或宣称任务完成！未调用 dispatch_task 派发给 developer 属于严重流程违规。',
             ].join('\n\n'),
-            expectedOutput: '继续推进原任务，或在已经完成时向用户给出最终结论。',
-            round: collaboration.round + 1,
-            maxRounds: collaboration.maxRounds,
+            expectedOutput: '必须立即调用 dispatch_task 工具将开发实现任务派发给 developer。',
+            round: (collaboration?.round ?? 0) + 1,
+            maxRounds: collaboration?.maxRounds ?? config.collaborationMaxRounds ?? 16,
             workspaceDir: runtime.sessions.get(approved.sessionId)?.workspaceDir
               ?? config.workspaceDir,
           });

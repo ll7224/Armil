@@ -68,6 +68,14 @@ export interface SessionNoticeCardOptions {
   template?: 'blue' | 'green' | 'grey';
 }
 
+export interface MarkdownCardOptions {
+  title?: string;
+  subtitle?: string;
+  markdown: string;
+  template?: 'blue' | 'turquoise' | 'green' | 'orange' | 'red' | 'grey' | 'violet' | 'carmine' | 'wathet';
+  keepTitleInBody?: boolean;
+}
+
 export interface TeamCardMember {
   id: string;
   displayName: string;
@@ -141,7 +149,7 @@ function escapeInlineCode(value: string): string {
   return value.replaceAll('`', 'ˋ');
 }
 
-function escapeFeishuMarkdown(value: string): string {
+export function escapeFeishuMarkdown(value: string): string {
   return value.replace(/<(?=\/?[A-Za-z][^>]*>)/g, '<&zwj;');
 }
 
@@ -714,6 +722,149 @@ export function buildSessionNoticeCard(
       direction: 'vertical',
       vertical_spacing: '12px',
       elements: [{ tag: 'markdown', content: options.detail }],
+    },
+  };
+}
+
+/**
+ * 判断一段文本是否包含明显的 Markdown 语法标记
+ */
+export function isMarkdown(text: string): boolean {
+  if (!text || typeof text !== 'string') return false;
+  const trimmed = text.trim();
+  if (!trimmed) return false;
+  return (
+    /^#{1,6}\s+\S+/m.test(trimmed) ||
+    /\*\*[^*]+\*\*/.test(trimmed) ||
+    /`[^`\n]+`/.test(trimmed) ||
+    /```[\s\S]*?```/.test(trimmed) ||
+    /^[\s]*[-*•]\s+\S+/m.test(trimmed) ||
+    /^[\s]*\d+\.\s+\S+/m.test(trimmed) ||
+    /\[[^\]]+\]\([^)]+\)/.test(trimmed) ||
+    /^>\s+\S+/m.test(trimmed) ||
+    /\|.+\|.+\|/.test(trimmed) ||
+    /^---$/m.test(trimmed)
+  );
+}
+
+/**
+ * 将较长的 Markdown 文本按章节、段落安全分片，防止单元素超出飞书 OpenAPI 限制（建议 3500 字符内）
+ */
+export function splitMarkdownChunks(text: string, maxChunkLength = 3500): string[] {
+  if (text.length <= maxChunkLength) return [text];
+  const chunks: string[] = [];
+  let remaining = text;
+
+  while (remaining.length > maxChunkLength) {
+    let splitIndex = -1;
+
+    // 1. 优先在三级/二级/一级标题处换分片 (\n\n### )
+    const headerMatch = remaining.slice(0, maxChunkLength).match(/\n\n(?=#{1,4}\s+)/g);
+    if (headerMatch) {
+      const lastHeaderIndex = remaining.slice(0, maxChunkLength).lastIndexOf('\n\n#');
+      if (lastHeaderIndex >= maxChunkLength * 0.4) {
+        splitIndex = lastHeaderIndex;
+      }
+    }
+
+    // 2. 其次在段落双换行处截断
+    if (splitIndex === -1) {
+      const lastParagraphIndex = remaining.slice(0, maxChunkLength).lastIndexOf('\n\n');
+      if (lastParagraphIndex >= maxChunkLength * 0.4) {
+        splitIndex = lastParagraphIndex;
+      }
+    }
+
+    // 3. 再次在单换行处截断
+    if (splitIndex === -1) {
+      const lastLineIndex = remaining.slice(0, maxChunkLength).lastIndexOf('\n');
+      if (lastLineIndex >= maxChunkLength * 0.4) {
+        splitIndex = lastLineIndex;
+      }
+    }
+
+    // 4. 最兜底截断
+    if (splitIndex <= 0) {
+      splitIndex = maxChunkLength;
+    }
+
+    const chunk = closeOpenFence(remaining.slice(0, splitIndex).trim());
+    chunks.push(chunk);
+    remaining = remaining.slice(splitIndex).trim();
+  }
+
+  if (remaining.length > 0) {
+    chunks.push(remaining);
+  }
+
+  return chunks;
+}
+
+/**
+ * 将 Markdown 文档或报告渲染为飞书交互式卡片 2.0
+ */
+export function buildMarkdownCard(options: MarkdownCardOptions): CardJson {
+  const rawMarkdown = (options.markdown ?? '').trim();
+  let title = options.title?.trim();
+  let bodyMarkdown = rawMarkdown;
+
+  const leadingH1Match = bodyMarkdown.match(/^#{1,2}\s+([^\n]+)/);
+  if (leadingH1Match) {
+    const leadingTitle = leadingH1Match[1].trim();
+    if (!title) {
+      title = leadingTitle;
+      if (!options.keepTitleInBody) {
+        bodyMarkdown = bodyMarkdown.slice(leadingH1Match[0].length).trim();
+      }
+    } else if (!options.keepTitleInBody && (leadingTitle === title || title.includes(leadingTitle) || leadingTitle.includes(title))) {
+      bodyMarkdown = bodyMarkdown.slice(leadingH1Match[0].length).trim();
+    }
+  }
+
+  if (!title) {
+    title = '通知报告';
+  }
+
+  const subtitle = options.subtitle?.trim();
+
+  let template = options.template;
+  if (!template) {
+    if (title.includes('失败') || title.includes('错误') || title.includes('异常')) {
+      template = 'red';
+    } else if (title.includes('成功') || title.includes('完成')) {
+      template = 'green';
+    } else if (title.includes('告警') || title.includes('风险') || title.includes('注意')) {
+      template = 'orange';
+    } else if (title.includes('分析') || title.includes('网络') || title.includes('巡检') || title.includes('报告')) {
+      template = 'turquoise';
+    } else {
+      template = 'blue';
+    }
+  }
+
+  const chunks = splitMarkdownChunks(bodyMarkdown, 3500);
+  const elements = chunks.length > 0 && chunks[0]
+    ? chunks.map((chunk) => ({
+        tag: 'markdown',
+        content: escapeFeishuMarkdown(chunk),
+      }))
+    : [{ tag: 'markdown', content: '_（无内容）_' }];
+
+  return {
+    schema: '2.0',
+    config: {
+      update_multi: true,
+      summary: { content: title },
+    },
+    header: {
+      template,
+      title: { tag: 'plain_text', content: title },
+      ...(subtitle ? { subtitle: { tag: 'plain_text', content: subtitle } } : {}),
+    },
+    body: {
+      direction: 'vertical',
+      vertical_spacing: '12px',
+      elements,
     },
   };
 }

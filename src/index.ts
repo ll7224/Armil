@@ -20,6 +20,8 @@ import { mkdirSync, writeFileSync } from 'node:fs';
 if (!process.env.SCHEDULE_API_TOKEN) {
   process.env.SCHEDULE_API_TOKEN = randomUUID().replaceAll('-', '');
 }
+mkdirSync(join('data'), { recursive: true });
+writeFileSync(join('data', 'schedule-api-token.txt'), process.env.SCHEDULE_API_TOKEN, 'utf8');
 import { join, resolve } from 'node:path';
 import {
   startBot,
@@ -1028,6 +1030,7 @@ startScheduleApi({
   scheduler,
   scheduleStore,
   runStore: scheduleRunStore,
+  runtime,
   port: Number(process.env.SCHEDULE_API_PORT ?? 3101),
   token: process.env.SCHEDULE_API_TOKEN,
 });

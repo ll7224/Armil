@@ -175,6 +175,7 @@ export function buildBotPrompt(
     ? [
         "任务派发规则（必须遵守）：",
         "- 当任务需要团队成员（如产品经理、开发工程师等）参与时，在明确目标与分工后，必须实际调用 dispatch_task 工具向对应成员发起派发。",
+        "- 收到产品经理（product）汇报「产品方案已确认」或需求规格完成时，说明已进入开发实施阶段，必须立即调用 dispatch_task 工具将实现任务派发给 developer（开发工程师），严禁仅在普通文本中回复“方案已确认”或单方面结束任务！",
         "- 严禁仅在普通回复文本中说明“由xx推进/已安排xx/下一步由xx负责”而不同时调用 dispatch_task 工具。",
         "- 每次派发应明确 targetBotId、objective（目标）、instruction（具体要求）与 expectedOutput（期望产出）。调用成功后停止本轮，等待对方处理。",
       ].join("\n")

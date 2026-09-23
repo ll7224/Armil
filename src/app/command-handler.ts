@@ -119,11 +119,30 @@ export async function handleSessionCommand(options: {
   }
 
   if (command?.name === "schedules") {
-    await bot.replyCard(
-      msg.messageId,
-      buildScheduleListCard(scheduler.list()),
-      hasThread,
-    );
+    const tasks = scheduler.list();
+    try {
+      await bot.replyCard(
+        msg.messageId,
+        buildScheduleListCard(tasks),
+        hasThread,
+      );
+    } catch (error: any) {
+      console.warn(`[schedules] 卡片发送失败，回退到纯文本回复:`, error?.message ?? error);
+      const text = tasks.length === 0
+        ? "当前暂无定时巡检任务。"
+        : [
+            "【当前定时巡检任务列表】",
+            ...tasks.map((t, idx) => {
+              const rule = t.rule.kind === 'cron'
+                ? t.rule.expression
+                : t.rule.kind === 'interval'
+                  ? `每隔 ${Math.round(t.rule.everyMs / 1000)}s`
+                  : `单次执行于 ${t.rule.runAt}`;
+              return `${idx + 1}. [${t.status.toUpperCase()}] ID: ${t.id} | 目标: ${t.targetBotId} | 规则: ${rule}\n   Prompt: ${t.prompt.slice(0, 60)}...`;
+            }),
+          ].join("\n");
+      await bot.reply(msg.messageId, text, hasThread);
+    }
     return "handled";
   }
 

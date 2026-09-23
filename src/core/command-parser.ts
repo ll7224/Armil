@@ -19,12 +19,14 @@ export type SlashCommand =
   | { name: 'schedules' }
   | { name: 'schedule'; request?: string }
 
-  const COMMAND_RE = /^(?:@.+?\s+)?\/(close|status|help|new|resume|team)\s*$/;
-  const CD_RE = /^(?:@.+?\s+)?\/cd(?:\s+([\s\S]+?))?\s*$/;
-  const COMPACT_RE = /^(?:@.+?\s+)?\/compact(?:\s+([\s\S]+?))?\s*$/;
-  const SCHEDULE_RE = /^(?:@.+?\s+)?\/schedule(?:\s+([\s\S]+?))?\s*$/;
-  const SCHEDULES_RE = /^(?:@.+?\s+)?\/schedules\s*$/;
-  const CLI_REQUEST_RE = /^(?:@.+?\s+)?\/(claude|codex)(?:\s+([\s\S]*))?$/;
+/**
+ * 剥离文本开头的 @提及 信息（支持 @_user_1、@_all、@BotName 以及连续提及，并兼容无空格连接）
+ */
+export function stripLeadingMentions(text: string): string {
+  let clean = text.trim();
+  clean = clean.replace(/^(?:@[^\s/]+\s*)+/g, '').trim();
+  return clean;
+}
 
 /**
  * 解析用户消息中的控制指令
@@ -33,25 +35,25 @@ export type SlashCommand =
  * @returns 解析得到的 SlashCommand 对象，若非控制命令则返回 undefined
  */
 export function parseCommand(text: string): SlashCommand | undefined {
-  const value = text.trim();
-  if (SCHEDULES_RE.test(value)) return { name: 'schedules' };
-  const scheduleMatch = SCHEDULE_RE.exec(value);
+  const clean = stripLeadingMentions(text);
+  if (/^\/?schedules\s*$/i.test(clean)) return { name: 'schedules' };
+  const scheduleMatch = /^\/?schedule(?:\s+([\s\S]+?))?\s*$/i.exec(clean);
   if (scheduleMatch) {
     return { name: 'schedule', request: scheduleMatch[1]?.trim() || undefined };
   }
-  const cdMatch = CD_RE.exec(value);
+  const cdMatch = /^\/?cd(?:\s+([\s\S]+?))?\s*$/i.exec(clean);
   if (cdMatch) return { name: 'cd', path: cdMatch[1]?.trim() || undefined };
-  const compactMatch = COMPACT_RE.exec(value);
+  const compactMatch = /^\/?compact(?:\s+([\s\S]+?))?\s*$/i.exec(clean);
   if (compactMatch) {
     return {
       name: 'compact',
       instructions: compactMatch[1]?.trim() || undefined,
     };
   }
-  const match = COMMAND_RE.exec(value);
+  const match = /^\/?(close|status|help|new|resume|team)\s*$/i.exec(clean);
   if (!match) return undefined;
   return {
-    name: match[1] as 'close' | 'status' | 'help' | 'new' | 'resume' | 'team',
+    name: match[1].toLowerCase() as 'close' | 'status' | 'help' | 'new' | 'resume' | 'team',
   };
 }
 
@@ -72,10 +74,11 @@ export interface CliRequest {
  * @returns 解析出的 CliRequest 对象，若未指定引擎前缀则返回 undefined
  */
 export function parseCliRequest(text: string): CliRequest | undefined {
-  const match = CLI_REQUEST_RE.exec(text.trim());
+  const clean = stripLeadingMentions(text);
+  const match = /^\/?(claude|codex)(?:\s+([\s\S]*))?$/i.exec(clean);
   if (!match) return undefined;
   return {
-    cliId: match[1] as CliId,
+    cliId: match[1].toLowerCase() as CliId,
     prompt: (match[2] ?? '').trim(),
   };
 }

@@ -19,6 +19,7 @@ export const PRODUCT_SPEC_TOOL_NAME = 'request_spec_approval';
 export const DISPATCH_TASK_TOOL_NAME = 'dispatch_task';
 export const REQUEST_APPROVAL_TOOL_NAME = 'request_approval';
 export const SCHEDULE_MANAGE_TOOL_NAME = 'schedule_manage';
+export const SEND_LARK_MESSAGE_TOOL_NAME = 'send_lark_message';
 
 export const ALL_APP_TOOL_NAMES: readonly string[] = [
   CLARIFICATION_TOOL_NAME,
@@ -26,6 +27,7 @@ export const ALL_APP_TOOL_NAMES: readonly string[] = [
   DISPATCH_TASK_TOOL_NAME,
   REQUEST_APPROVAL_TOOL_NAME,
   SCHEDULE_MANAGE_TOOL_NAME,
+  SEND_LARK_MESSAGE_TOOL_NAME,
 ];
 
 /** Claude Code 命名空间下的完整 MCP 工具名称 (mcp__<server>__<tool>) */
@@ -39,6 +41,8 @@ export const CLAUDE_REQUEST_APPROVAL_TOOL_NAME =
   `mcp__agent_os__${REQUEST_APPROVAL_TOOL_NAME}`;
 export const CLAUDE_SCHEDULE_MANAGE_TOOL_NAME =
   `mcp__agent_os__${SCHEDULE_MANAGE_TOOL_NAME}`;
+export const CLAUDE_SEND_LARK_MESSAGE_TOOL_NAME =
+  `mcp__agent_os__${SEND_LARK_MESSAGE_TOOL_NAME}`;
 
 /**
  * 根据 Bot 角色与技能智能推导该 Bot 所需的最小 MCP 工具集
@@ -95,6 +99,15 @@ export function resolveAllowedTools(
   if (isLeader) {
     tools.add(DISPATCH_TASK_TOOL_NAME);
     tools.add(SCHEDULE_MANAGE_TOOL_NAME);
+  }
+
+  // 2. 飞书主动推送消息工具（具备 network-patrol 等巡检技能）
+  if (
+    skills.includes('network-patrol')
+    || skills.includes('log-patrol')
+    || skills.some((s) => s.includes('patrol'))
+  ) {
+    tools.add(SEND_LARK_MESSAGE_TOOL_NAME);
   }
 
   // 2. 需求澄清工具（开启 grill-me 技能或产品角色）
