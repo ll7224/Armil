@@ -332,47 +332,112 @@ function probeDnsLatency(domain = 'www.baidu.com'): number {
 }
 
 /**
- * HTTP 请求代理核心 API
+ * 寻找本地常见的 Unix Domain Socket（如 Clash Verge Rev / Mihomo）
+ */
+function findDefaultUnixSocket(): string | undefined {
+  if (process.platform === 'darwin' || process.platform === 'linux') {
+    const uid = typeof process.getuid === 'function' ? process.getuid() : 501;
+    const candidates = [
+      `/var/run/clash-verge-service/users/${uid}/verge-mihomo.sock`,
+      '/var/run/clash-verge-service/users/501/verge-mihomo.sock',
+      '/tmp/clash.sock',
+      '/tmp/mihomo.sock',
+    ];
+    for (const p of candidates) {
+      try {
+        if (fs.existsSync(p)) return p;
+      } catch {
+        // ignore
+      }
+    }
+  }
+  return undefined;
+}
+
+/**
+ * HTTP 请求代理核心 API（支持 HTTP 与 Unix Domain Socket）
  */
 async function fetchProxyApi<T = any>(
   urlPath: string,
-  controllerUrl = process.env.PROXY_CONTROLLER_URL ?? 'http://127.0.0.1:9090',
+  controllerUrl = process.env.PROXY_CONTROLLER_URL,
   secret = process.env.PROXY_SECRET ?? '',
 ): Promise<T | null> {
-  return new Promise((resolve) => {
+  const tryRequest = (options: http.RequestOptions): Promise<T | null> => {
+    return new Promise((resolve) => {
+      try {
+        const req = http.get(
+          options,
+          (res) => {
+            if (res.statusCode !== 200) {
+              resolve(null);
+              return;
+            }
+            let data = '';
+            res.on('data', (chunk) => (data += chunk));
+            res.on('end', () => {
+              try {
+                resolve(JSON.parse(data));
+              } catch {
+                resolve(null);
+              }
+            });
+          },
+        );
+        req.on('error', () => resolve(null));
+        req.on('timeout', () => {
+          req.destroy();
+          resolve(null);
+        });
+      } catch {
+        resolve(null);
+      }
+    });
+  };
+
+  const headers = secret ? { Authorization: `Bearer ${secret}` } : {};
+
+  // 1. 如果显式指定了 PROXY_CONTROLLER_URL
+  if (controllerUrl) {
+    if (controllerUrl.startsWith('unix:')) {
+      const socketPath = controllerUrl.slice(5);
+      return tryRequest({ socketPath, path: urlPath, headers, timeout: 1200 });
+    }
     try {
       const url = new URL(urlPath, controllerUrl);
-      const req = http.get(
-        url,
-        {
-          headers: secret ? { Authorization: `Bearer ${secret}` } : {},
-          timeout: 1200,
-        },
-        (res) => {
-          if (res.statusCode !== 200) {
-            resolve(null);
-            return;
-          }
-          let data = '';
-          res.on('data', (chunk) => (data += chunk));
-          res.on('end', () => {
-            try {
-              resolve(JSON.parse(data));
-            } catch {
-              resolve(null);
-            }
-          });
-        },
-      );
-      req.on('error', () => resolve(null));
-      req.on('timeout', () => {
-        req.destroy();
-        resolve(null);
+      return tryRequest({
+        protocol: url.protocol,
+        hostname: url.hostname,
+        port: url.port,
+        path: `${url.pathname}${url.search}`,
+        headers,
+        timeout: 1200,
       });
     } catch {
-      resolve(null);
+      // ignore
     }
-  });
+  }
+
+  // 2. 检查常见 Unix Domain Socket（如 Clash Verge Rev / Mihomo）
+  const unixSocket = findDefaultUnixSocket();
+  if (unixSocket) {
+    const res = await tryRequest({ socketPath: unixSocket, path: urlPath, headers, timeout: 1200 });
+    if (res !== null) return res;
+  }
+
+  // 3. 兜底回退到默认 127.0.0.1:9090
+  try {
+    const url = new URL(urlPath, 'http://127.0.0.1:9090');
+    return tryRequest({
+      protocol: url.protocol,
+      hostname: url.hostname,
+      port: url.port,
+      path: `${url.pathname}${url.search}`,
+      headers,
+      timeout: 1200,
+    });
+  } catch {
+    return null;
+  }
 }
 
 /**
