@@ -8,6 +8,7 @@
     "dev": "pnpm start",
     "start": "tsx watch --include .env --include \"config/*.json\" src/index.ts",
     "start:once": "tsx src/index.ts",
+    "start:center": "tsx src/task-center/main.ts",
     "build": "tsc",
     "test": "tsx --test tests/*.test.mjs",
     "demo:server": "pnpm --filter agent-os-demo-server start",
