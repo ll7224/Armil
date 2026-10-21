@@ -1,18 +1,20 @@
-import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http';
-import { z } from 'zod';
-import type { ProjectConfig } from './config.js';
-import type { TaskStore } from './store.js';
-import { STAGE_TEMPLATE_IDS } from './templates.js';
+import { readFileSync } from 'node:fs';
+import { createServer, type IncomingMessage, type RequestListener, type Server, type ServerResponse } from 'node:http';
+import { createServer as createHttpsServer } from 'node:https';
+import { buildOpenApiDocument, NewWorkItemSchema } from './api-contract.js';
+import { bearerToken, type AdminTokenStore } from './auth.js';
+import type { ProjectConfig, TaskCenterConfig } from './config.js';
+import type { TaskEvent, TaskStore } from './store.js';
 
 const MAX_BODY_BYTES = 64 * 1024;
+const API_VERSION = '1.0.0';
 
-const NewWorkItemSchema = z.object({
-  projectId: z.string().min(1),
-  template: z.enum(STAGE_TEMPLATE_IDS).default('standalone-test'),
-  title: z.string().trim().min(1).max(200),
-  goal: z.string().trim().min(1).max(10_000),
-  background: z.string().trim().max(20_000).optional(),
-});
+export interface TaskCenterApiDeps {
+  store: TaskStore;
+  tokens: AdminTokenStore;
+  projects: ProjectConfig[];
+  heartbeatMs?: number;
+}
 
 class HttpError extends Error {
   constructor(readonly status: number, message: string) {
@@ -41,8 +43,67 @@ async function readJson(req: IncomingMessage): Promise<unknown> {
   }
 }
 
-export function createTaskCenterServer(store: TaskStore, projects: ProjectConfig[]): Server {
+function parseSeq(raw: string | null | undefined): number | undefined {
+  if (raw == null || raw === '') return undefined;
+  if (!/^\d+$/.test(raw)) throw new HttpError(400, `事件序号无效: ${raw}`);
+  return Number(raw);
+}
+
+function writeEvent(res: ServerResponse, event: TaskEvent): void {
+  res.write(`id: ${event.seq}\nevent: ${event.type}\ndata: ${JSON.stringify(event)}\n\n`);
+}
+
+function streamEvents(req: IncomingMessage, res: ServerResponse, url: URL, deps: TaskCenterApiDeps): void {
+  const { store } = deps;
+  const header = req.headers['last-event-id'];
+  const requested = parseSeq(Array.isArray(header) ? header[0] : header) ?? parseSeq(url.searchParams.get('lastEventId'));
+
+  res.writeHead(200, {
+    'content-type': 'text/event-stream; charset=utf-8',
+    'cache-control': 'no-store',
+    connection: 'keep-alive',
+    'x-accel-buffering': 'no',
+  });
+  res.write('retry: 2000\n\n');
+
+  const latestSeq = store.latestEventSeq();
+  if (requested !== undefined) {
+    const oldest = store.oldestEventSeq();
+    const reason = requested > latestSeq ? 'ahead' : requested < latestSeq && (oldest === undefined || requested < oldest - 1) ? 'gap' : undefined;
+    if (reason) {
+      res.end(`event: reset\ndata: ${JSON.stringify({ reason, latestSeq })}\n\n`);
+      return;
+    }
+  }
+
+  let cursor = requested ?? latestSeq;
+  let flushing = false;
+  const flush = () => {
+    if (flushing || res.writableEnded) return;
+    flushing = true;
+    try {
+      for (let batch = store.listEventsAfter(cursor); batch.length > 0; batch = store.listEventsAfter(cursor)) {
+        for (const event of batch) writeEvent(res, event);
+        cursor = batch.at(-1)!.seq;
+      }
+    } finally {
+      flushing = false;
+    }
+  };
+
+  const unsubscribe = store.onEvents(flush);
+  const heartbeat = setInterval(() => res.write(': ping\n\n'), deps.heartbeatMs ?? 15_000);
+  req.on('close', () => {
+    unsubscribe();
+    clearInterval(heartbeat);
+  });
+  flush();
+}
+
+export function createTaskCenterHandler(deps: TaskCenterApiDeps): RequestListener {
+  const { store, tokens, projects } = deps;
   const projectIds = new Set(projects.map(project => project.id));
+  const openApi = buildOpenApiDocument(API_VERSION);
 
   const workItemView = (id: string) => {
     const workItem = store.getWorkItem(id);
@@ -53,42 +114,54 @@ export function createTaskCenterServer(store: TaskStore, projects: ProjectConfig
   async function route(req: IncomingMessage, res: ServerResponse): Promise<void> {
     const url = new URL(req.url ?? '/', 'http://localhost');
     const path = url.pathname.replace(/\/+$/, '');
+    const method = req.method ?? 'GET';
 
-    if (path === '/api/v1/health' && req.method === 'GET') {
-      return send(res, 200, { ok: true });
-    }
-    if (path === '/api/v1/projects' && req.method === 'GET') {
+    if (path === '/api/v1/health' && method === 'GET') return send(res, 200, { ok: true });
+    if (path === '/api/v1/openapi.json' && method === 'GET') return send(res, 200, openApi);
+
+    if (!tokens.verify(bearerToken(req.headers.authorization))) throw new HttpError(401, '缺少或无效的管理员令牌');
+
+    if (path === '/api/v1/auth/rotate' && method === 'POST') return send(res, 200, { token: tokens.issue() });
+    if (path === '/api/v1/projects' && method === 'GET') {
       return send(res, 200, { projects: projects.map(({ id, name }) => ({ id, name })) });
     }
+    if (path === '/api/v1/snapshot' && method === 'GET') return send(res, 200, store.snapshot());
+    if (path === '/api/v1/events' && method === 'GET') return streamEvents(req, res, url, deps);
     if (path === '/api/v1/work-items') {
-      if (req.method === 'GET') {
-        const projectId = url.searchParams.get('projectId') ?? undefined;
-        return send(res, 200, { workItems: store.listWorkItems(projectId) });
+      if (method === 'GET') {
+        return send(res, 200, { workItems: store.listWorkItems(url.searchParams.get('projectId') ?? undefined) });
       }
-      if (req.method === 'POST') {
+      if (method === 'POST') {
         const parsed = NewWorkItemSchema.safeParse(await readJson(req));
         if (!parsed.success) {
           throw new HttpError(400, parsed.error.issues.map(issue => `${issue.path.join('.')}: ${issue.message}`).join('；'));
         }
         if (!projectIds.has(parsed.data.projectId)) throw new HttpError(400, `项目未配置: ${parsed.data.projectId}`);
-        const workItem = store.createWorkItem(parsed.data);
-        return send(res, 201, workItemView(workItem.id));
+        return send(res, 201, workItemView(store.createWorkItem(parsed.data).id));
       }
       throw new HttpError(405, '不支持的请求方法');
     }
     const match = /^\/api\/v1\/work-items\/([^/]+)$/.exec(path);
     if (match) {
-      if (req.method !== 'GET') throw new HttpError(405, '不支持的请求方法');
+      if (method !== 'GET') throw new HttpError(405, '不支持的请求方法');
       return send(res, 200, workItemView(decodeURIComponent(match[1])));
     }
     throw new HttpError(404, '接口不存在');
   }
 
-  return createServer((req, res) => {
+  return (req, res) => {
     route(req, res).catch(error => {
+      if (res.headersSent) return void res.destroy();
       if (error instanceof HttpError) return send(res, error.status, { error: error.message });
       console.error('[task-center] 请求处理失败', error);
       send(res, 500, { error: '内部错误' });
     });
-  });
+  };
+}
+
+export function createTaskCenterServer(deps: TaskCenterApiDeps, tls?: TaskCenterConfig['listen']['tls']): Server {
+  const handler = createTaskCenterHandler(deps);
+  return tls
+    ? createHttpsServer({ cert: readFileSync(tls.certPath), key: readFileSync(tls.keyPath) }, handler)
+    : createServer(handler);
 }

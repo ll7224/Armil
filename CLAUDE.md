@@ -7,7 +7,8 @@
 
 - `pnpm start`（开发 watch 模式，热重载 `.env` 与 `config/*.json`）
 - `pnpm start:once`（单次启动）
-- `pnpm start:center`（任务中心核心，读 `config/task-center.json`，可用 `TASK_CENTER_CONFIG` 覆盖；模板见 `config/task-center.example.json`）
+- `pnpm start:center`（任务中心核心，读 `config/task-center.json`，可用 `TASK_CENTER_CONFIG` 覆盖；模板见 `config/task-center.example.json`；首次启动打印一次管理员令牌）
+- `pnpm center:token rotate`（吊销全部管理员令牌并生成新令牌，核心运行中也立即生效）
 - `pnpm build`（TypeScript 编译）
 - `pnpm probe:cli`（CLI 事件流解析与时间线探针）
 
@@ -41,13 +42,16 @@
 
 ### 5. 任务中心 (`src/task-center/`，设计见 `docs/superpowers/specs/2026-10-21-swarm-task-center-design.md`，术语见 `CONTEXT.md`)
 - `src/task-center/main.ts` — 独立进程入口：加载配置、打开数据库、启动调度器与 HTTP API，不依赖飞书
-- `src/task-center/config.ts` — 任务中心配置：Zod 校验监听地址、数据目录、租约与项目列表
+- `src/task-center/config.ts` — 任务中心配置：Zod 校验监听地址（非本机必须配 TLS）、数据目录、租约、事件保留数与项目列表
 - `src/task-center/db.ts` — SQLite（`node:sqlite`）连接与只追加的编号迁移，迁移前自动 `VACUUM INTO` 备份
-- `src/task-center/store.ts` — 工作项与阶段任务存储：条件更新原子认领、续租、按持有者完成/失败并推进下一阶段
+- `src/task-center/store.ts` — 工作项与阶段任务存储：条件更新原子认领、续租、按持有者完成/失败并推进下一阶段；状态变更与事件同事务写入，提交后通知订阅者，提供一致性快照
 - `src/task-center/templates.ts` — 内置阶段模板（首片仅「独立测试」）
 - `src/task-center/executor.ts` — 阶段执行器：经 `runCli` 执行，含回放 Claude 事件流的模拟 CLI
 - `src/task-center/scheduler.ts` — 调度循环：认领、按 1/3 租约周期续租、失去租约即中止
-- `src/task-center/http.ts` — `/api/v1` HTTP 接口：健康检查、项目列表、发布与查询工作项
+- `src/task-center/auth.ts` — 单管理员 Bearer 令牌：只存 SHA-256 哈希，签发即吊销旧令牌
+- `src/task-center/token-cli.ts` — `center:token rotate` 命令行与令牌一次性打印
+- `src/task-center/api-contract.ts` — 接口契约（`zod/v4`）：请求/响应/事件 Schema 与 OpenAPI 3.1 生成
+- `src/task-center/http.ts` — `/api/v1` HTTP(S) 接口：令牌认证、快照、SSE 事件流（`Last-Event-ID` 补发，缺口返回 `reset`）、发布与查询工作项
 
 ## 约定
 

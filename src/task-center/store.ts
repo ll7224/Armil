@@ -41,6 +41,18 @@ export interface NewWorkItem {
   background?: string;
 }
 
+export type TaskEvent =
+  | { seq: number; type: 'work_item.created'; createdAt: string; payload: { workItem: WorkItem; stages: StageTask[] } }
+  | { seq: number; type: 'work_item.updated'; createdAt: string; payload: { workItem: WorkItem } }
+  | { seq: number; type: 'stage_task.updated'; createdAt: string; payload: { stageTask: StageTask } };
+
+export type TaskEventType = TaskEvent['type'];
+
+export interface Snapshot {
+  seq: number;
+  workItems: Array<WorkItem & { stages: StageTask[] }>;
+}
+
 type Row = Record<string, unknown>;
 
 function toWorkItem(row: Row): WorkItem {
@@ -78,6 +90,9 @@ function toStageTask(row: Row): StageTask {
 const CLAIMABLE = `(status = 'ready' OR (status = 'claimed' AND lease_expires_at < :now))`;
 
 export class TaskStore {
+  private readonly listeners = new Set<() => void>();
+  private appendedInTransaction = false;
+
   constructor(
     private readonly db: DatabaseSync,
     private readonly now: () => number = Date.now,
@@ -98,6 +113,7 @@ export class TaskStore {
       STAGE_TEMPLATES[input.template].stages.forEach((stage, seq) => {
         insertStage.run(randomUUID(), id, seq, stage.key, stage.capability, seq === 0 ? 'ready' : 'blocked', at, at);
       });
+      this.appendEvent('work_item.created', { workItem: this.getWorkItem(id)!, stages: this.listStageTasks(id) }, at);
     });
     return this.getWorkItem(id)!;
   }
@@ -136,12 +152,14 @@ export class TaskStore {
         WHERE id = :id AND ${CLAIMABLE}
       `).run({ id: stageId, owner, expires: now + leaseMs, now, at: new Date(now).toISOString() });
       claimed = changes === 1;
-      if (claimed) {
-        this.db.prepare(`
-          UPDATE work_items SET status = 'running', updated_at = ?
-          WHERE id = (SELECT work_item_id FROM stage_tasks WHERE id = ?) AND status = 'pending'
-        `).run(new Date(now).toISOString(), stageId);
-      }
+      if (!claimed) return;
+      const at = new Date(now).toISOString();
+      const stage = this.getStageTask(stageId)!;
+      this.appendEvent('stage_task.updated', { stageTask: stage }, at);
+      const { changes: started } = this.db.prepare(`
+        UPDATE work_items SET status = 'running', updated_at = ? WHERE id = ? AND status = 'pending'
+      `).run(at, stage.workItemId);
+      if (started === 1) this.appendEvent('work_item.updated', { workItem: this.getWorkItem(stage.workItemId)! }, at);
     });
     return claimed ? this.getStageTask(stageId) : undefined;
   }
@@ -193,31 +211,92 @@ export class TaskStore {
       if (!finished) return;
 
       const stage = this.getStageTask(stageId)!;
+      this.appendEvent('stage_task.updated', { stageTask: stage }, at);
       if (status === 'failed') {
         this.setWorkItemStatus(stage.workItemId, 'failed', at);
         return;
       }
-      const { changes: unblocked } = this.db.prepare(`
-        UPDATE stage_tasks SET status = 'ready', updated_at = ?
-        WHERE work_item_id = ? AND seq = ? AND status = 'blocked'
-      `).run(at, stage.workItemId, stage.seq + 1);
-      if (unblocked === 0) this.setWorkItemStatus(stage.workItemId, 'completed', at);
+      const next = this.db.prepare(`
+        SELECT id FROM stage_tasks WHERE work_item_id = ? AND seq = ? AND status = 'blocked'
+      `).get(stage.workItemId, stage.seq + 1) as { id: string } | undefined;
+      if (!next) {
+        this.setWorkItemStatus(stage.workItemId, 'completed', at);
+        return;
+      }
+      this.db.prepare(`UPDATE stage_tasks SET status = 'ready', updated_at = ? WHERE id = ?`).run(at, next.id);
+      this.appendEvent('stage_task.updated', { stageTask: this.getStageTask(next.id)! }, at);
     });
     return finished;
   }
 
+  /** Board state and the event seq it reflects, read in one transaction so no event falls between them. */
+  snapshot(): Snapshot {
+    this.db.exec('BEGIN');
+    try {
+      const seq = this.latestEventSeq();
+      const workItems = this.listWorkItems().map(item => ({ ...item, stages: this.listStageTasks(item.id) }));
+      return { seq, workItems };
+    } finally {
+      this.db.exec('COMMIT');
+    }
+  }
+
+  latestEventSeq(): number {
+    const row = this.db.prepare("SELECT seq FROM sqlite_sequence WHERE name = 'events'").get() as { seq: number } | undefined;
+    return row?.seq ?? 0;
+  }
+
+  oldestEventSeq(): number | undefined {
+    const row = this.db.prepare('SELECT MIN(seq) AS seq FROM events').get() as { seq: number | null };
+    return row.seq ?? undefined;
+  }
+
+  listEventsAfter(seq: number, limit = 500): TaskEvent[] {
+    const rows = this.db.prepare('SELECT * FROM events WHERE seq > ? ORDER BY seq LIMIT ?').all(seq, limit) as Row[];
+    return rows.map(row => ({
+      seq: row.seq as number,
+      type: row.type as TaskEventType,
+      createdAt: row.created_at as string,
+      payload: JSON.parse(row.payload as string),
+    }) as TaskEvent);
+  }
+
+  /** Keeps the newest `keep` events; returns how many were deleted. */
+  pruneEvents(keep: number): number {
+    const { changes } = this.db.prepare('DELETE FROM events WHERE seq <= ?').run(this.latestEventSeq() - keep);
+    return Number(changes);
+  }
+
+  /** Called after each commit that appended events; never inside the transaction. */
+  onEvents(listener: () => void): () => void {
+    this.listeners.add(listener);
+    return () => this.listeners.delete(listener);
+  }
+
+  private appendEvent<T extends TaskEventType>(type: T, payload: Extract<TaskEvent, { type: T }>['payload'], at: string): void {
+    this.db.prepare('INSERT INTO events (type, payload, created_at) VALUES (?, ?, ?)').run(type, JSON.stringify(payload), at);
+    this.appendedInTransaction = true;
+  }
+
   private setWorkItemStatus(id: string, status: WorkItemStatus, at: string): void {
     this.db.prepare('UPDATE work_items SET status = ?, updated_at = ? WHERE id = ?').run(status, at, id);
+    this.appendEvent('work_item.updated', { workItem: this.getWorkItem(id)! }, at);
   }
 
   private transaction(fn: () => void): void {
+    this.appendedInTransaction = false;
     this.db.exec('BEGIN IMMEDIATE');
     try {
       fn();
       this.db.exec('COMMIT');
     } catch (error) {
       this.db.exec('ROLLBACK');
+      this.appendedInTransaction = false;
       throw error;
+    }
+    if (this.appendedInTransaction) {
+      this.appendedInTransaction = false;
+      for (const listener of this.listeners) listener();
     }
   }
 }

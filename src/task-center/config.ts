@@ -8,17 +8,30 @@ const ProjectSchema = z.object({
   workspaceDir: z.string().min(1),
 });
 
+export function isLoopbackHost(host: string): boolean {
+  return host === 'localhost' || host === '::1' || /^127(\.\d{1,3}){3}$/.test(host);
+}
+
 const TaskCenterConfigSchema = z.object({
   listen: z.object({
     host: z.string().default('127.0.0.1'),
     port: z.number().int().min(1).max(65_535).default(7420),
+    tls: z.object({ certPath: z.string().min(1), keyPath: z.string().min(1) }).optional(),
   }).default({}),
+  eventRetention: z.number().int().min(100).default(10_000),
   dataDir: z.string().default('data/task-center'),
   executor: z.enum(['mock']).default('mock'),
   pollIntervalMs: z.number().int().min(50).default(1_000),
   leaseMs: z.number().int().min(1_000).default(90_000),
   projects: z.array(ProjectSchema).min(1),
 }).superRefine((config, ctx) => {
+  if (!isLoopbackHost(config.listen.host) && !config.listen.tls) {
+    ctx.addIssue({
+      code: 'custom',
+      path: ['listen', 'host'],
+      message: `监听 ${config.listen.host} 不是本机地址，必须配置 listen.tls；或保持 127.0.0.1，用 Tailscale serve / 反向代理提供 TLS`,
+    });
+  }
   const seen = new Set<string>();
   for (const [index, project] of config.projects.entries()) {
     if (seen.has(project.id)) {
@@ -41,6 +54,9 @@ export function parseTaskCenterConfig(input: unknown, baseDir: string): TaskCent
   return {
     ...config,
     dataDir: resolve(baseDir, config.dataDir),
+    listen: config.listen.tls
+      ? { ...config.listen, tls: { certPath: resolve(baseDir, config.listen.tls.certPath), keyPath: resolve(baseDir, config.listen.tls.keyPath) } }
+      : config.listen,
     projects: config.projects.map(project => ({ ...project, workspaceDir: resolve(baseDir, project.workspaceDir) })),
   };
 }
