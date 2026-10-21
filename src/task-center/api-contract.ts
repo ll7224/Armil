@@ -96,6 +96,14 @@ export const ProjectUsageSchema = z.object({
   })).describe('最近 20 次调用，新的在前'),
 }).meta({ id: 'ProjectUsage' });
 
+/** 阶段某次尝试的执行日志（容器原始输出）；过长时只返回末尾部分 */
+export const StageLogSchema = z.object({
+  stageId: z.string(),
+  attempt: z.number().int(),
+  text: z.string(),
+  truncated: z.boolean().describe('为 true 时 text 只是日志末尾'),
+}).meta({ id: 'StageLog' });
+
 /** 轮换后返回的新管理员令牌 */
 export const TokenSchema = z.object({ token: z.string() }).meta({ id: 'Token' });
 
@@ -115,7 +123,7 @@ export const ResetEventSchema = z.object({
 /** 写入 components.schemas 的全部结构，顺序即文档中的顺序 */
 const SCHEMAS = [
   ErrorSchema, NewWorkItemSchema, WorkItemSchema, StageTaskSchema, WorkItemDetailSchema,
-  ProjectSummarySchema, SnapshotSchema, ProjectUsageSchema, TokenSchema, TaskEventSchema, ResetEventSchema,
+  ProjectSummarySchema, SnapshotSchema, ProjectUsageSchema, StageLogSchema, TokenSchema, TaskEventSchema, ResetEventSchema,
 ];
 
 /** OpenAPI 引用与常用响应片段的简写 */
@@ -172,6 +180,16 @@ export function buildOpenApiDocument(version: string): Record<string, unknown> {
             { name: 'provider', in: 'path', required: true, schema: { type: 'string', enum: ['anthropic', 'openai'] } },
           ],
           responses: { 204: { description: '已解除' }, 401: errors[401], 404: { description: '没有该封禁', ...json('Error') } },
+        },
+      },
+      '/api/v1/stages/{id}/logs': {
+        get: {
+          summary: '阶段执行日志（容器原始输出）',
+          parameters: [
+            { name: 'id', in: 'path', required: true, schema: { type: 'string' } },
+            { name: 'attempt', in: 'query', required: false, schema: { type: 'integer' }, description: '缺省为最近一次有日志的尝试' },
+          ],
+          responses: { 200: { description: '日志', ...json('StageLog') }, 401: errors[401], 404: { description: '阶段不存在或没有日志', ...json('Error') } },
         },
       },
       '/api/v1/snapshot': { get: { summary: '看板完整快照', responses: { 200: { description: '快照', ...json('Snapshot') }, 401: errors[401] } } },

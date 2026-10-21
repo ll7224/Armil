@@ -8,6 +8,7 @@
 - `pnpm start`（开发 watch 模式，热重载 `.env` 与 `config/*.json`）
 - `pnpm start:once`（单次启动）
 - `pnpm start:center`（任务中心核心，读 `config/task-center.json`，可用 `TASK_CENTER_CONFIG` 覆盖；模板见 `config/task-center.example.json`；首次启动打印一次管理员令牌）
+- `pnpm center:worker-image`（构建 Docker Worker 镜像 `agent-os-worker:latest`，内置 Claude Code 与 Codex；`executor: "docker"` 时必需）
 - `pnpm center:token rotate`（吊销全部管理员令牌并生成新令牌，核心运行中也立即生效）
 - `pnpm build`（TypeScript 编译）
 - `pnpm probe:cli`（CLI 事件流解析与时间线探针）
@@ -50,6 +51,10 @@
 - `src/task-center/scheduler.ts` — 调度循环：项目间轮转认领、全局与项目并发上限、按 1/3 租约周期续租、失去租约即中止；每轮先核对中断的认领（他人持有或租约过期）再填充空位
 - `src/task-center/agents.ts` — Agent 注册表：按阶段能力与项目挑选有空闲并发的 Agent，没有合格 Agent 时给出可展示的原因
 - `src/task-center/classifier.ts` — 手动任务分类：direct 引擎经模型代理用官方 SDK（结构化输出）判断类型与清晰度，模板由核心按确定性规则选定并追加后续阶段
+- `src/task-center/docker.ts` — Docker 命令行封装：运行时与镜像自检、带标签后台启动容器、跟随日志、按标签查找
+- `src/task-center/git-workspace.ts` — Worker 工作区：项目裸镜像（无远端凭证）+ 每次尝试独立 worktree，同一工作项共用分支 `agent-os/<id>`
+- `src/task-center/worker-command.ts` — 容器内 CLI 命令与环境：Claude Code 用 dontAsk + 工具白名单、Codex 用沙箱模式，均不使用跳过权限的参数；只注入代理地址与临时令牌
+- `src/task-center/docker-executor.ts` — Docker 执行器：每次尝试一个带 `agent-os.attempt` 标签的容器，日志落盘并解析事件；停机时脱离容器，重启后接回或按退出码与提交回填
 - `src/task-center/model-proxy.ts` — 模型代理（独立端口）：按执行尝试签发临时令牌，剥离客户端凭证并注入 `.env` 中的真实 Key，透传 Anthropic Messages / OpenAI Responses（含 SSE），准入校验价格表、预算、封禁并在拒绝时暂停阶段
 - `src/task-center/model-usage.ts` — 用量计量：统一两种协议的 usage（JSON 与流式累积），按价格表换算微美元，发送前保守预留
 - `src/task-center/budget.ts` — 预算账本：`model_usage` 持久化已用费用、内存记录在途预留，项目/全局上限检查，「无法计量」封禁与解除
@@ -63,6 +68,7 @@
 
 - ESM only，Node 22+，pnpm
 - 凭证只放 .env（已 gitignore），绝不硬编码、绝不提交；任务中心配置里只写 `apiKeyEnv` 环境变量名
+- 新的无人值守 Worker 不得使用 `--dangerously-skip-permissions` / `--yolo` / `--dangerously-bypass-approvals-and-sandbox`；执行边界由容器与核心代理保证
 - 任务中心价格表按官方或中转的实际单价填写；不在价格表中的模型、未配置预算的项目一律拒绝调用
 - 话题隔离：一个飞书 Thread 绑定一个独立的 CLI 会话，保持上下文连贯
 
@@ -72,3 +78,4 @@
 
 - 定时网络巡检连续几天输出一模一样的内容（如虚构的 LQ-PC、iPhone 192.168.6.192、写死的 16.57GB 等） → 探针脚本 `scripts/fetch-network-data.ts` 硬编码了静态 mock 字典，且 `SKILL.md` 模板示例被模型原样照抄 → 脚本全面动态读取本机网卡（en0）、TUN隧道、本地代理核心（Clash/Mihomo 127.0.0.1:9090）的实时真实数据与活动连接，并在 Prompt/Skill 明确要求以本机为准、严禁照抄示范模板。
 
+- Docker Worker 里 `git commit` 报 `fatal: not a git repository: /private/var/folders/...` → macOS 的 `/var` 是 `/private/var` 的符号链接，git 在 worktree 的 `.git` 文件里写的是解析后的真实路径，而容器按 `/var/...` 挂载，两边路径对不上 → 挂载进容器的 worktree 与裸镜像一律先 `realpath` 再按真实路径挂载（`src/task-center/git-workspace.ts`）。

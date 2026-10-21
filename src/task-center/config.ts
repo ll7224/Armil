@@ -41,6 +41,15 @@ const ProjectSchema = z.object({
   }).default({}),
   /** 项目累计模型费用上限（美元）；未配置时该项目不允许任何模型调用，避免「不限额」自动执行 */
   budget: z.object({ limitUsd: z.number().positive() }).optional(),
+  /** Worker 从项目仓库的哪个引用切出工作分支（首次为某工作项建分支时使用） */
+  baseRef: z.string().min(1).default('HEAD'),
+  /** 单次执行尝试的时间限制 */
+  limits: z.object({
+    /** 连续这么久没有任何输出即判定卡死，中止并标记阶段失败；默认 10 分钟 */
+    silentTimeoutMs: z.number().int().positive().default(10 * 60_000),
+    /** 单次尝试的总时长上限，到点暂停为「待人处理」；默认 60 分钟 */
+    maxDurationMs: z.number().int().positive().default(60 * 60_000),
+  }).default({}),
 });
 
 /** 价格表条目：单位为「美元 / 百万 token」，按中转或官方的实际单价填写 */
@@ -115,8 +124,22 @@ const TaskCenterConfigSchema = z.object({
   eventRetention: z.number().int().min(100).default(10_000),
   /** 数据库与备份所在目录 */
   dataDir: z.string().default('data/task-center'),
-  /** 阶段执行器；首版只有模拟执行器，真实 Worker 在后续切片加入 */
-  executor: z.enum(['mock']).default('mock'),
+  /** CLI 类阶段的执行器：mock 回放固定事件流（不调用模型）；docker 在隔离容器中运行真实 CLI */
+  executor: z.enum(['mock', 'docker']).default('mock'),
+  /** docker 执行器的 Worker 设置 */
+  worker: z.object({
+    /** Worker 镜像，用 pnpm center:worker-image 构建 */
+    image: z.string().min(1).default('agent-os-worker:latest'),
+    /** 容器里访问宿主机上模型代理用的主机名；Docker Desktop 下即 host.docker.internal */
+    proxyHost: z.string().min(1).default('host.docker.internal'),
+    /** Claude Code 以 dontAsk 模式运行时允许的工具；不在列表里的工具一律拒绝，不使用跳过权限的参数 */
+    claudeAllowedTools: z.array(z.string().min(1)).default(['Read', 'Edit', 'Write', 'Glob', 'Grep', 'Bash']),
+    /** Codex 的沙箱模式；不使用 --dangerously-bypass-approvals-and-sandbox */
+    codexSandbox: z.enum(['read-only', 'workspace-write']).default('workspace-write'),
+    /** 容器资源上限，原样传给 docker run 的 --memory / --cpus */
+    memory: z.string().default('4g'),
+    cpus: z.string().default('2'),
+  }).default({}),
   /** 调度轮询间隔（毫秒） */
   pollIntervalMs: z.number().int().min(50).default(1_000),
   /** 认领租约时长（毫秒），每 1/3 周期续租一次 */
