@@ -7,8 +7,8 @@
  * 3. 每个运行中的阶段按租约 1/3 周期续租，续租失败（被接管）立即中止执行。
  */
 import type { AgentRegistry } from './agents.js';
-import type { AgentConfig, ProjectConfig } from './config.js';
-import type { ModelAccess, StageExecutor } from './executor.js';
+import type { AgentConfig, AgentEngine, ProjectConfig } from './config.js';
+import type { ModelAccess, StageExecutor, StopReason } from './executor.js';
 import type { ModelAccessRegistry } from './model-proxy.js';
 import type { StageTask, TaskStore } from './store.js';
 
@@ -33,6 +33,11 @@ export interface SchedulerOptions {
     /** 代理的 OpenAI 入口，例如 http://127.0.0.1:7421/openai/v1 */
     openaiBaseUrl: string;
   };
+  /**
+   * 引擎当前不可用的原因；例如没有 Docker 时 CLI 引擎不可用，相应阶段停在就绪并展示原因，绝不退回宿主机执行。
+   * 可用时返回 undefined。
+   */
+  engineUnavailable?: (engine: AgentEngine) => string | undefined;
   /** tick 内部异常回调（例如数据库错误），用于日志 */
   onError?: (error: unknown) => void;
 }
@@ -50,6 +55,28 @@ interface Run {
   done: Promise<void>;
   /** 被 pauseStage 暂停时的原因；设置后执行结果一律不提交，阶段转为「待人处理」 */
   pauseReason?: string;
+  /** 静默超时的原因；设置后阶段标记为失败 */
+  silentReason?: string;
+  /** run：全新执行；reattach：接回核心重启前就在运行的执行 */
+  mode: 'run' | 'reattach';
+  /** 本次（或接回后）开始执行的时间，用于总时长上限 */
+  startedAt: number;
+  /** 最后一次有输出的时间，用于静默超时 */
+  lastActivity: number;
+}
+
+/** 项目未配置时间限制时的默认值（与配置默认值一致） */
+const DEFAULT_SILENT_TIMEOUT_MS = 10 * 60_000;
+const DEFAULT_MAX_DURATION_MS = 60 * 60_000;
+
+/** 把毫秒格式化为便于阅读的时长 */
+function formatDuration(ms: number): string {
+  return ms >= 60_000 ? `${Math.round(ms / 60_000)} 分钟` : `${Math.round(ms / 1000)} 秒`;
+}
+
+/** 构造带原因的中止信号值 */
+function stop(kind: StopReason['kind'], message: string): StopReason {
+  return { kind, message };
 }
 
 export class TaskScheduler {
@@ -87,7 +114,7 @@ export class TaskScheduler {
     const run = this.runs.get(stageId);
     if (!run || run.pauseReason) return Boolean(run);
     run.pauseReason = reason;
-    run.abort.abort();
+    run.abort.abort(stop('paused', reason));
     return true;
   }
 
@@ -102,7 +129,8 @@ export class TaskScheduler {
   async stop(): Promise<void> {
     this.stopping = true;
     clearInterval(this.timer);
-    for (const run of this.runs.values()) run.abort.abort();
+    // 停机原因让执行器「脱离」而不是终止：容器继续运行，由下一个核心接回
+    for (const run of this.runs.values()) run.abort.abort(stop('shutdown', '核心停机'));
     await Promise.all([...this.runs.values()].map(run => run.done));
   }
 
@@ -132,7 +160,7 @@ export class TaskScheduler {
     while (!this.stopping && this.runs.size < global) {
       const claimed = this.claimFromNextProject();
       if (!claimed) return;
-      this.launch(claimed.stage, claimed.agent);
+      this.launch(claimed.stage, claimed.agent, 'run');
     }
   }
 
@@ -150,7 +178,7 @@ export class TaskScheduler {
       const project = this.projects[index];
       if (this.runningIn(project.id) >= project.maxConcurrency) continue;
       for (const ready of this.store.listReadyStages(project.id)) {
-        const pick = agents.pick(ready.capability, project.id, agentLoad);
+        const pick = agents.pick(ready.capability, project.id, agentLoad, this.options.engineUnavailable);
         if (pick.kind === 'none') {
           this.store.setWaitingReason(ready.id, pick.reason);
           continue;
@@ -181,10 +209,11 @@ export class TaskScheduler {
   }
 
   /** 登记并异步启动一次执行；结束后移出 runs 并立即尝试补位 */
-  private launch(stage: StageTask, agent: AgentConfig): void {
+  private launch(stage: StageTask, agent: AgentConfig, mode: Run['mode']): void {
     const workItem = this.store.getWorkItem(stage.workItemId)!;
     const abort = new AbortController();
-    const run: Run = { stage, projectId: workItem.projectId, agent, abort, done: Promise.resolve() };
+    const now = Date.now();
+    const run: Run = { stage, projectId: workItem.projectId, agent, abort, done: Promise.resolve(), mode, startedAt: now, lastActivity: now };
     this.runs.set(stage.id, run);
     run.done = this.execute(run).finally(() => {
       this.runs.delete(stage.id);
@@ -206,40 +235,71 @@ export class TaskScheduler {
       return;
     }
 
+    const silentTimeoutMs = project.limits?.silentTimeoutMs ?? DEFAULT_SILENT_TIMEOUT_MS;
+    const maxDurationMs = project.limits?.maxDurationMs ?? DEFAULT_MAX_DURATION_MS;
     /** 续租失败（认领已被他人接管）后为 true，此后结果一律丢弃 */
     let leaseLost = false;
-    const renew = setInterval(() => {
+    let lastRenew = Date.now();
+    // 看门狗：先判静默超时与总时长，都正常才续租——「仍有输出才续租」
+    const watchdog = setInterval(() => {
+      const now = Date.now();
+      if (now - run.lastActivity > silentTimeoutMs) {
+        run.silentReason = `静默超时：连续 ${formatDuration(silentTimeoutMs)} 没有任何输出，已中止`;
+        abort.abort(stop('silent', run.silentReason));
+        return;
+      }
+      if (now - run.startedAt > maxDurationMs) {
+        this.pauseStage(stage.id, `达到单次执行时长上限 ${formatDuration(maxDurationMs)}，已暂停`);
+        return;
+      }
+      if (now - lastRenew < leaseMs / 3) return;
+      lastRenew = now;
       if (!this.store.renewLease(stage.id, owner, leaseMs)) {
         leaseLost = true;
-        abort.abort();
+        abort.abort(stop('lease-lost', '认领已被其他核心接管'));
       }
-    }, Math.max(Math.floor(leaseMs / 3), 1));
+    }, Math.max(1, Math.floor(Math.min(leaseMs / 3, silentTimeoutMs / 4, maxDurationMs / 4))));
 
-    // 为本次尝试签发模型代理令牌，费用记到该项目 / 工作项 / 阶段
+    // 为本次尝试签发模型代理令牌，费用记到该项目 / 工作项 / 阶段；接回时沿用该尝试原来的令牌
     const access = this.options.modelAccess;
-    const token = access?.registry.issue({
+    const accessContext = {
       projectId: project.id,
       workItemId: workItem.id,
       stageId: stage.id,
       label: `${agent.role}（${agent.id}）执行阶段 ${stage.stageKey} 第 ${stage.attempts} 次尝试`,
-    });
+    };
+    let token: string | undefined;
+    if (access && run.mode === 'reattach') {
+      token = await this.executor.previousAccessToken?.(stage, agent);
+      if (token) access.registry.adopt(token, accessContext);
+    }
+    if (access && !token) token = access.registry.issue(accessContext);
     const modelAccess: ModelAccess | undefined = access && token
       ? { token, anthropicBaseUrl: access.anthropicBaseUrl, openaiBaseUrl: access.openaiBaseUrl }
       : undefined;
 
+    const execution = {
+      workItem, stage, project, agent, signal: abort.signal, modelAccess,
+      onActivity: () => { run.lastActivity = Date.now(); },
+    };
     try {
-      const { output, followUp } = await this.executor.run({ workItem, stage, project, agent, signal: abort.signal, modelAccess });
+      const { output, followUp } = run.mode === 'reattach'
+        ? await this.executor.reattach!(execution)
+        : await this.executor.run(execution);
       if (run.pauseReason) this.store.markNeedsAttention(stage.id, owner, run.pauseReason);
+      else if (run.silentReason) this.store.failStage(stage.id, owner, run.silentReason);
       else if (!leaseLost) this.store.completeStage(stage.id, owner, output, followUp);
     } catch (error) {
       if (run.pauseReason) {
         this.store.markNeedsAttention(stage.id, owner, run.pauseReason);
+      } else if (run.silentReason) {
+        this.store.failStage(stage.id, owner, run.silentReason);
       } else if (!leaseLost && !this.stopping) {
         // 停机时保留认领，由下一个核心经 recoverInterrupted 核对
         this.store.failStage(stage.id, owner, error instanceof Error ? error.message : String(error));
       }
     } finally {
-      clearInterval(renew);
+      clearInterval(watchdog);
       if (token) access?.registry.revoke(token);
     }
   }
@@ -269,9 +329,23 @@ export class TaskScheduler {
         }
         const lastAgent = stage.agentId ? this.options.agents.get(stage.agentId) : undefined;
         const verdict = await this.executor.inspectInterrupted(stage, project, lastAgent);
-        if (verdict.kind === 'restart') this.store.releaseStage(stage.id, previousOwner);
-        else if (verdict.kind === 'completed') this.store.completeStage(stage.id, previousOwner, verdict.output);
-        else this.store.markNeedsAttention(stage.id, previousOwner, verdict.reason);
+        if (verdict.kind === 'restart') {
+          this.store.releaseStage(stage.id, previousOwner);
+        } else if (verdict.kind === 'reattach') {
+          if (!lastAgent || !this.executor.reattach) {
+            this.store.markNeedsAttention(stage.id, previousOwner, '执行仍在进行，但无法接回（Agent 已从配置移除或执行器不支持接回）');
+            continue;
+          }
+          // 接管认领但不计新尝试，然后接上仍在运行的执行
+          const taken = this.store.transferClaim(stage.id, previousOwner, this.options.owner, this.options.leaseMs);
+          if (taken) this.launch(taken, lastAgent, 'reattach');
+        } else if (verdict.kind === 'completed') {
+          this.store.completeStage(stage.id, previousOwner, verdict.output);
+        } else if (verdict.kind === 'failed') {
+          this.store.failStage(stage.id, previousOwner, verdict.error);
+        } else {
+          this.store.markNeedsAttention(stage.id, previousOwner, verdict.reason);
+        }
       } finally {
         this.recovering.delete(stage.id);
       }

@@ -1,0 +1,125 @@
+/**
+ * Docker 命令行封装 (Docker CLI)
+ *
+ * 只依赖兼容 Docker 的 `docker` 命令（Docker Desktop / OrbStack / Colima 均可），不绑定具体产品。
+ * 所有调用都用 execFile / spawn 传参数数组，不经过 shell，避免拼接注入。
+ */
+import { execFile, spawn, type ChildProcessWithoutNullStreams } from 'node:child_process';
+
+/** docker 命令执行结果 */
+export interface DockerResult {
+  code: number;
+  stdout: string;
+  stderr: string;
+}
+
+/** 通过标签找到的容器 */
+export interface LabeledContainer {
+  id: string;
+  name: string;
+  /** docker 的状态：running / exited / created 等 */
+  state: string;
+}
+
+/** docker run 的参数 */
+export interface RunSpec {
+  name: string;
+  image: string;
+  /** 容器标签；用于重启后按标签找回容器 */
+  labels: Record<string, string>;
+  /** 宿主路径 → 容器路径 的挂载，均为读写 */
+  mounts: Array<{ host: string; container: string }>;
+  workdir: string;
+  env: Record<string, string>;
+  /** 容器内执行的命令与参数 */
+  command: string[];
+  memory?: string;
+  cpus?: string;
+}
+
+export class DockerCli {
+  /** @param binary docker 可执行文件，测试或特殊安装时可替换 */
+  constructor(private readonly binary = 'docker') {}
+
+  /** 执行一条 docker 命令并收集输出；不会因非零退出码抛错，由调用方判断 */
+  exec(args: string[], timeoutMs = 60_000): Promise<DockerResult> {
+    return new Promise(resolve => {
+      execFile(this.binary, args, { timeout: timeoutMs, maxBuffer: 16 * 1024 * 1024 }, (error, stdout, stderr) => {
+        const code = error ? (typeof (error as { code?: unknown }).code === 'number' ? (error as { code: number }).code : 1) : 0;
+        resolve({ code, stdout: String(stdout), stderr: String(stderr || (error && !stderr ? error.message : '')) });
+      });
+    });
+  }
+
+  /**
+   * 自检：docker 命令与守护进程都可用、Worker 镜像已构建。
+   * @returns 不可用的原因；可用时返回 undefined
+   */
+  async unavailableReason(image: string): Promise<string | undefined> {
+    const version = await this.exec(['version', '--format', '{{.Server.Version}}'], 15_000);
+    if (version.code !== 0) {
+      return `自动执行不可用：未检测到可用的 Docker（${(version.stderr || version.stdout).trim().split('\n')[0] || 'docker 命令不存在'}）`;
+    }
+    const inspect = await this.exec(['image', 'inspect', image, '--format', '{{.Id}}'], 15_000);
+    if (inspect.code !== 0) return `自动执行不可用：Worker 镜像 ${image} 不存在，请先运行 pnpm center:worker-image`;
+    return undefined;
+  }
+
+  /** 以后台方式启动容器，返回容器 id；不加 --rm，以便结束后读取退出码 */
+  async runDetached(spec: RunSpec): Promise<string> {
+    const args = ['run', '-d', '--name', spec.name, '--workdir', spec.workdir];
+    for (const [key, value] of Object.entries(spec.labels)) args.push('--label', `${key}=${value}`);
+    for (const mount of spec.mounts) args.push('--volume', `${mount.host}:${mount.container}`);
+    for (const [key, value] of Object.entries(spec.env)) args.push('--env', `${key}=${value}`);
+    if (spec.memory) args.push('--memory', spec.memory);
+    if (spec.cpus) args.push('--cpus', spec.cpus);
+    // Linux 原生 Docker 没有 host.docker.internal，显式映射到宿主网关；Docker Desktop 下也无副作用
+    args.push('--add-host', 'host.docker.internal:host-gateway');
+    args.push(spec.image, ...spec.command);
+    const result = await this.exec(args);
+    if (result.code !== 0) throw new Error(`启动容器失败：${result.stderr.trim()}`);
+    return result.stdout.trim();
+  }
+
+  /** 跟随容器日志（从头开始）；容器退出后进程自然结束 */
+  followLogs(container: string): ChildProcessWithoutNullStreams {
+    return spawn(this.binary, ['logs', '--follow', container], { stdio: ['pipe', 'pipe', 'pipe'] });
+  }
+
+  /** 等待容器退出并返回退出码；容器已退出时立即返回 */
+  async wait(container: string): Promise<number> {
+    const result = await this.exec(['wait', container], 24 * 60 * 60_000);
+    if (result.code !== 0) throw new Error(`等待容器失败：${result.stderr.trim()}`);
+    return Number(result.stdout.trim());
+  }
+
+  /** 强制停止容器（忽略容器已不存在的情况） */
+  async kill(container: string): Promise<void> {
+    await this.exec(['kill', container]);
+  }
+
+  /** 删除容器（忽略容器已不存在的情况） */
+  async remove(container: string): Promise<void> {
+    await this.exec(['rm', '--force', container]);
+  }
+
+  /** 查询容器状态；不存在返回 undefined */
+  async state(container: string): Promise<{ state: string; exitCode: number } | undefined> {
+    const result = await this.exec(['inspect', container, '--format', '{{.State.Status}} {{.State.ExitCode}}']);
+    if (result.code !== 0) return undefined;
+    const [state, exitCode] = result.stdout.trim().split(' ');
+    return { state, exitCode: Number(exitCode) };
+  }
+
+  /** 按标签列出容器（含已退出的） */
+  async findByLabel(labels: Record<string, string>): Promise<LabeledContainer[]> {
+    const args = ['ps', '--all', '--format', '{{.ID}}\t{{.Names}}\t{{.State}}'];
+    for (const [key, value] of Object.entries(labels)) args.push('--filter', `label=${key}=${value}`);
+    const result = await this.exec(args);
+    if (result.code !== 0) throw new Error(`查询容器失败：${result.stderr.trim()}`);
+    return result.stdout.trim().split('\n').filter(Boolean).map(line => {
+      const [id, name, state] = line.split('\t');
+      return { id, name, state };
+    });
+  }
+}

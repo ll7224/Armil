@@ -12,10 +12,12 @@ import { buildOpenApiDocument, NewWorkItemSchema } from './api-contract.js';
 import { bearerToken, type AdminTokenStore } from './auth.js';
 import type { BudgetLedger } from './budget.js';
 import { MODEL_PROVIDERS, type ModelProvider, type ProjectConfig, type TaskCenterConfig } from './config.js';
-import type { TaskEvent, TaskStore } from './store.js';
+import type { StageTask, TaskEvent, TaskStore } from './store.js';
 
 /** JSON 请求体上限（字节） */
 const MAX_BODY_BYTES = 64 * 1024;
+/** 日志接口单次最多返回的字符数，超出时只返回末尾 */
+const MAX_LOG_CHARS = 1_000_000;
 /** 写入 OpenAPI 文档的接口版本 */
 const API_VERSION = '1.0.0';
 
@@ -27,6 +29,8 @@ export interface TaskCenterApiDeps {
   projects: ProjectConfig[];
   /** 模型费用账本，用于用量查询与解除封禁 */
   ledger: BudgetLedger;
+  /** 读取阶段日志（由 Docker 执行器落盘）；未提供时日志接口一律返回 404 */
+  readLog?: (stage: StageTask, attempt?: number) => Promise<{ attempt: number; text: string } | undefined>;
   /** SSE 心跳间隔（毫秒），防止代理或浏览器因空闲断开；默认 15 秒 */
   heartbeatMs?: number;
 }
@@ -159,6 +163,17 @@ export function createTaskCenterHandler(deps: TaskCenterApiDeps): RequestListene
       return send(res, 200, { projects: projects.map(({ id, name }) => ({ id, name })) });
     }
     if (path === '/api/v1/snapshot' && method === 'GET') return send(res, 200, store.snapshot());
+
+    const logs = /^\/api\/v1\/stages\/([^/]+)\/logs$/.exec(path);
+    if (logs && method === 'GET') {
+      const stage = store.getStageTask(decodeURIComponent(logs[1]));
+      if (!stage) throw new HttpError(404, `阶段不存在: ${logs[1]}`);
+      const attempt = parseSeq(url.searchParams.get('attempt'));
+      const log = await deps.readLog?.(stage, attempt);
+      if (!log) throw new HttpError(404, `阶段 ${stage.id} 没有日志`);
+      const truncated = log.text.length > MAX_LOG_CHARS;
+      return send(res, 200, { stageId: stage.id, attempt: log.attempt, text: truncated ? log.text.slice(-MAX_LOG_CHARS) : log.text, truncated });
+    }
 
     const usage = /^\/api\/v1\/projects\/([^/]+)\/usage$/.exec(path);
     if (usage && method === 'GET') {

@@ -12,6 +12,8 @@ import { AgentRegistry } from './agents.js';
 import { AdminTokenStore } from './auth.js';
 import { BudgetLedger } from './budget.js';
 import { DirectStageExecutor } from './classifier.js';
+import { DockerCli } from './docker.js';
+import { DockerStageExecutor, readStageLog } from './docker-executor.js';
 import { loadTaskCenterConfig } from './config.js';
 import { CoreLock } from './core-lock.js';
 import { openDatabase } from './db.js';
@@ -48,14 +50,30 @@ const pruneTimer = setInterval(pruneEvents, 60 * 60 * 1000);
 const ledger = new BudgetLedger(db, config);
 const modelAccess = new ModelAccessRegistry();
 const proxyOrigin = `http://${config.modelProxy.host}:${config.modelProxy.port}`;
-/** Agent 池与执行器：direct 引擎经代理直连模型 API，CLI 引擎目前由模拟执行器代替（真实 Worker 在 #7） */
+/**
+ * Agent 池与执行器：direct 引擎经代理直连模型 API；CLI 引擎按配置在 Docker Worker 中运行，或用模拟执行器。
+ * Docker 不可用时 CLI 类阶段停在就绪并展示原因，绝不退回宿主机直接执行；每分钟重新自检一次。
+ */
 const agents = new AgentRegistry(config.agents, config.projects);
-const executor = new RoutingExecutor({ direct: new DirectStageExecutor(), cli: createMockExecutor() });
+const docker = new DockerCli();
+let dockerUnavailable: string | undefined;
+const checkDocker = async () => {
+  const reason = await docker.unavailableReason(config.worker.image);
+  if (reason !== dockerUnavailable) console.warn(`[task-center] ${reason ?? 'Docker Worker 已可用'}`);
+  dockerUnavailable = reason;
+};
+if (config.executor === 'docker') await checkDocker();
+const dockerTimer = config.executor === 'docker' ? setInterval(() => void checkDocker(), 60_000) : undefined;
+const cliExecutor = config.executor === 'docker'
+  ? new DockerStageExecutor({ dataDir: config.dataDir, worker: config.worker, docker })
+  : createMockExecutor();
+const executor = new RoutingExecutor({ direct: new DirectStageExecutor(), cli: cliExecutor });
 if (config.agents.length === 0) console.warn('[task-center] 未配置任何 Agent，所有阶段都会停在「没有合适 Agent」');
 
 const scheduler = new TaskScheduler(store, executor, config.projects, {
   owner,
   agents,
+  engineUnavailable: engine => (engine === 'direct' ? undefined : dockerUnavailable),
   leaseMs: config.leaseMs,
   pollIntervalMs: config.pollIntervalMs,
   globalConcurrency: config.concurrency.global,
@@ -67,7 +85,10 @@ const scheduler = new TaskScheduler(store, executor, config.projects, {
   },
   onError: error => console.error('[task-center] 调度失败', error),
 });
-const server = createTaskCenterServer({ store, tokens, projects: config.projects, ledger }, config.listen.tls);
+const server = createTaskCenterServer({
+  store, tokens, projects: config.projects, ledger,
+  readLog: (stage, attempt) => readStageLog(config.dataDir, stage, attempt),
+}, config.listen.tls);
 const proxy = createModelProxyServer({
   config,
   ledger,
@@ -102,6 +123,7 @@ async function shutdown(signal: string): Promise<void> {
   console.log(`[task-center] 收到 ${signal}，正在停止`);
   clearInterval(pruneTimer);
   clearInterval(lockHeartbeat);
+  clearInterval(dockerTimer);
   server.close();
   server.closeAllConnections();
   proxy.close();

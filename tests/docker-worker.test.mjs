@@ -1,0 +1,326 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { openDatabase } from '../src/task-center/db.ts';
+import { TaskStore } from '../src/task-center/store.ts';
+import { TaskScheduler } from '../src/task-center/scheduler.ts';
+import { AgentRegistry } from '../src/task-center/agents.ts';
+import { RoutingExecutor, createMockExecutor } from '../src/task-center/executor.ts';
+import { DirectStageExecutor } from '../src/task-center/classifier.ts';
+import { DockerCli } from '../src/task-center/docker.ts';
+import { DockerStageExecutor, readStageLog } from '../src/task-center/docker-executor.ts';
+import { ModelAccessRegistry } from '../src/task-center/model-proxy.ts';
+import { workerCommand, workerEnv } from '../src/task-center/worker-command.ts';
+import { parseTaskCenterConfig } from '../src/task-center/config.ts';
+
+const IMAGE = 'agent-os-worker:latest';
+const docker = new DockerCli();
+/** 本机没有 Docker 或镜像未构建时跳过需要容器的测试，并给出原因 */
+const dockerMissing = await docker.unavailableReason(IMAGE);
+const needsDocker = { skip: dockerMissing ?? false, timeout: 60_000 };
+
+const worker = parseTaskCenterConfig({ projects: [{ id: 'p', name: 'p', workspaceDir: '.' }] }, process.cwd()).worker;
+
+/**
+ * 假 CLI：在容器里按 Claude stream-json 格式输出事件，按模式行事，最后提交一个文件。
+ * - wait：每 100ms 输出一行，直到 worktree 里出现 release.flag
+ * - silent：什么都不输出，一直挂着
+ * - env：把环境变量与 HOME 目录内容写进 env-dump.txt（不提交）
+ */
+function fakeCli(mode) {
+  const script = `
+    const fs = require('fs'); const { execSync } = require('child_process');
+    const out = o => process.stdout.write(JSON.stringify(o) + '\\n');
+    out({ type: 'system', subtype: 'init', session_id: 's1' });
+    (async () => {
+      if (${JSON.stringify(mode)} === 'wait') {
+        while (!fs.existsSync('release.flag')) {
+          out({ type: 'assistant', message: { content: [{ type: 'text', text: '等待放行' }] } });
+          await new Promise(r => setTimeout(r, 100));
+        }
+        fs.unlinkSync('release.flag');
+      }
+      if (${JSON.stringify(mode)} === 'silent') await new Promise(r => setTimeout(r, 120000));
+      if (${JSON.stringify(mode)} === 'env') {
+        fs.writeFileSync('env-dump.txt', JSON.stringify({
+          env: process.env, home: fs.readdirSync(process.env.HOME), hostHome: fs.existsSync('/Users'),
+          gitConfig: execSync('git config --list --show-origin').toString(),
+        }));
+      }
+      fs.writeFileSync('hello.txt', 'hi\\n');
+      execSync('git add hello.txt && git commit -q -m "add hello"');
+      out({ type: 'result', subtype: 'success', result: '完成：新增 hello.txt', session_id: 's1' });
+    })();`;
+  return () => ['node', '-e', script];
+}
+
+/**
+ * 测试环境：临时 git 仓库（项目源码）+ 数据目录 + 调度器。
+ * @param mode 假 CLI 模式
+ */
+function harness(t, { mode = 'plain', limits, dataDir, dbPath, owner = 'core-1' } = {}) {
+  const root = dataDir ? undefined : mkdtempSync(join(tmpdir(), 'docker-worker-'));
+  if (root) t.after(() => rmSync(root, { recursive: true, force: true }));
+  const data = dataDir ?? join(root, 'data');
+  const repo = dataDir ? join(dataDir, '..', 'repo') : join(root, 'repo');
+  if (!dataDir) {
+    execFileSync('git', ['init', '-q', '-b', 'main', repo]);
+    writeFileSync(join(repo, 'README.md'), '# demo\n');
+    execFileSync('git', ['-C', repo, 'add', '.']);
+    execFileSync('git', ['-C', repo, '-c', 'user.name=t', '-c', 'user.email=t@t', 'commit', '-q', '-m', 'init']);
+  }
+  const { db } = openDatabase(dbPath ?? join(data, 'tc.db'));
+  const project = { id: 'demo', name: 'demo', workspaceDir: repo, maxConcurrency: 1, models: {}, baseRef: 'HEAD', ...(limits ? { limits } : {}) };
+  const agents = new AgentRegistry([{
+    id: 'coder', role: '程序员', capabilities: ['product', 'develop'], engine: 'claude-code', provider: 'anthropic',
+    model: 'claude-opus-5-5', skills: [], projects: ['demo'], maxConcurrency: 1,
+  }], [project]);
+  const access = new ModelAccessRegistry();
+  const executor = new DockerStageExecutor({ dataDir: data, worker: { ...worker, image: IMAGE }, docker, commandFor: fakeCli(mode) });
+  const store = new TaskStore(db);
+  const scheduler = new TaskScheduler(store, new RoutingExecutor({ direct: new DirectStageExecutor(), cli: executor }), [project], {
+    agents, owner, leaseMs: 90_000, pollIntervalMs: 50,
+    modelAccess: { registry: access, anthropicBaseUrl: 'http://127.0.0.1:7421/anthropic', openaiBaseUrl: 'http://127.0.0.1:7421/openai/v1' },
+  });
+  return { root, data, repo, db, store, scheduler, access, project };
+}
+
+/** 发布一个单阶段工作项；测试结束时（无论成败）删除它留下的容器 */
+function publish(store, t) {
+  const item = store.createWorkItem({ projectId: 'demo', template: 'product-analysis', title: '写个 hello', goal: '新增 hello.txt' });
+  t?.after(async () => {
+    for (const container of await docker.findByLabel({ 'agent-os.work-item': item.id })) await docker.remove(container.id);
+  });
+  return item;
+}
+
+/** 等待条件成立（轮询） */
+async function until(check, timeoutMs = 20_000) {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    const value = await check();
+    if (value) return value;
+    await new Promise(r => setTimeout(r, 100));
+  }
+  throw new Error('等待超时');
+}
+
+const branchLog = (repoMirror, branch) => execFileSync('git', ['-C', repoMirror, 'log', '--format=%an|%s', branch]).toString().trim().split('\n');
+
+test('without Docker the CLI stages wait with a clear reason and are never run on the host', async t => {
+  const missing = await new DockerCli('docker-binary-that-does-not-exist').unavailableReason(IMAGE);
+  assert.match(missing, /自动执行不可用：未检测到可用的 Docker/);
+
+  const dir = mkdtempSync(join(tmpdir(), 'no-docker-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const { db } = openDatabase(join(dir, 'tc.db'));
+  t.after(() => db.close());
+  const store = new TaskStore(db);
+  const project = { id: 'demo', name: 'demo', workspaceDir: process.cwd(), maxConcurrency: 1, models: {} };
+  let ran = 0;
+  const cli = { run: async () => { ran++; return { output: 'x' }; }, inspectInterrupted: async () => ({ kind: 'restart' }) };
+  const scheduler = new TaskScheduler(store, new RoutingExecutor({ direct: createMockExecutor(1), cli }), [project], {
+    agents: new AgentRegistry([{ id: 'coder', role: '程序员', capabilities: ['develop', 'test'], engine: 'claude-code', provider: 'anthropic', model: 'm', skills: [], projects: ['demo'], maxConcurrency: 1 }], [project]),
+    owner: 'core', leaseMs: 90_000, pollIntervalMs: 10,
+    engineUnavailable: engine => (engine === 'direct' ? undefined : missing),
+  });
+  const item = store.createWorkItem({ projectId: 'demo', template: 'development', title: 't', goal: 'g' });
+  await scheduler.runUntilIdle();
+  const [develop] = store.listStageTasks(item.id);
+  assert.equal(develop.status, 'ready');
+  assert.equal(develop.waitingReason, missing);
+  assert.equal(ran, 0);
+});
+
+test('a stage runs in a labelled container on its own worktree and leaves a commit on the work item branch', needsDocker, async t => {
+  const h = harness(t);
+  t.after(() => h.db.close());
+  const item = publish(h.store, t);
+  await h.scheduler.runUntilIdle();
+
+  const [stage] = h.store.listStageTasks(item.id);
+  assert.equal(stage.status, 'completed', stage.error);
+  assert.match(stage.result, /完成：新增 hello\.txt/);
+  assert.match(stage.result, new RegExp(`分支 agent-os/${item.id} 新增提交：\\n- [0-9a-f]{8} add hello`));
+
+  const mirror = join(h.data, 'repos', 'demo.git');
+  assert.deepEqual(branchLog(mirror, `agent-os/${item.id}`), ['Agent OS Worker|add hello', 't|init']);
+  assert.equal(execFileSync('git', ['-C', h.repo, 'branch', '--list', 'agent-os/*']).toString().trim(), '', 'the user repo is untouched');
+
+  const log = await readStageLog(h.data, stage);
+  assert.equal(log.attempt, 1);
+  assert.match(log.text, /"type":"result"/);
+  assert.deepEqual(await docker.findByLabel({ 'agent-os.stage': stage.id }), [], 'container removed after completion');
+});
+
+test('the container has no real API key, no GitHub credentials and no host home directory', needsDocker, async t => {
+  process.env.ANTHROPIC_API_KEY = 'sk-ant-HOST-SECRET';
+  process.env.GITHUB_TOKEN = 'ghp_HOST_SECRET';
+  t.after(() => { delete process.env.ANTHROPIC_API_KEY; delete process.env.GITHUB_TOKEN; });
+  const h = harness(t, { mode: 'env' });
+  t.after(() => h.db.close());
+  // 用户仓库的远端 URL 里带着 Token：镜像不应把它带进容器
+  execFileSync('git', ['-C', h.repo, 'remote', 'add', 'origin', 'https://x-access-token:ghp_IN_REMOTE_URL@github.com/acme/demo.git']);
+  const item = publish(h.store, t);
+  await h.scheduler.runUntilIdle();
+  const [stage] = h.store.listStageTasks(item.id);
+  assert.equal(stage.status, 'completed', stage.error);
+  assert.match(stage.result, /worktree 中还有未提交的改动/, 'env-dump.txt was left uncommitted');
+
+  const record = JSON.parse(readFileSync(join(h.data, 'attempts', stage.id, 'attempt-1.json'), 'utf8'));
+  const dump = JSON.parse(readFileSync(join(record.worktree, 'env-dump.txt'), 'utf8'));
+  const everything = JSON.stringify(dump);
+  assert.ok(!everything.includes('HOST-SECRET') && !everything.includes('HOST_SECRET'), 'host secrets do not leak');
+  assert.ok(!everything.includes('ghp_IN_REMOTE_URL'), 'remote URL credentials do not leak');
+  assert.equal(dump.env.GITHUB_TOKEN, undefined);
+  assert.match(dump.env.ANTHROPIC_API_KEY, /^aos_px_/, 'only the attempt-scoped proxy token');
+  assert.equal(dump.env.ANTHROPIC_BASE_URL, 'http://host.docker.internal:7421/anthropic');
+  assert.equal(dump.env.OPENAI_BASE_URL, 'http://host.docker.internal:7421/openai/v1');
+  assert.equal(dump.hostHome, false, 'host /Users is not mounted');
+  assert.ok(!dump.home.includes('.claude.json') && !dump.home.includes('.codex') && !dump.home.includes('.ssh'));
+  assert.equal(h.access.resolve(dump.env.ANTHROPIC_API_KEY), undefined, 'token revoked after the run');
+});
+
+test('silent CLI output aborts and fails the stage; the container is cleaned up', needsDocker, async t => {
+  const h = harness(t, { mode: 'silent', limits: { silentTimeoutMs: 1500, maxDurationMs: 600_000 } });
+  t.after(() => h.db.close());
+  const item = publish(h.store, t);
+  await h.scheduler.runUntilIdle();
+  const [stage] = h.store.listStageTasks(item.id);
+  assert.equal(stage.status, 'failed');
+  assert.match(stage.error, /静默超时/);
+  await until(async () => (await docker.findByLabel({ 'agent-os.stage': stage.id })).length === 0);
+});
+
+test('hitting the total duration limit pauses the stage for a human', needsDocker, async t => {
+  const h = harness(t, { mode: 'wait', limits: { silentTimeoutMs: 60_000, maxDurationMs: 2500 } });
+  t.after(() => h.db.close());
+  const item = publish(h.store, t);
+  await h.scheduler.runUntilIdle();
+  const [stage] = h.store.listStageTasks(item.id);
+  assert.equal(stage.status, 'needs_attention');
+  assert.match(stage.attentionReason, /达到单次执行时长上限/);
+  assert.equal(h.store.getWorkItem(item.id).status, 'needs_attention');
+});
+
+test('after a core restart the still-running container is reattached, not rerun', needsDocker, async t => {
+  const first = harness(t, { mode: 'wait' });
+  const item = publish(first.store, t);
+  await first.scheduler.tick();
+  const [stage] = first.store.listStageTasks(item.id);
+  const [running] = await until(async () => {
+    const found = await docker.findByLabel({ 'agent-os.stage': stage.id, 'agent-os.attempt': `${stage.id}-a1` });
+    return found.length && found[0].state === 'running' ? found : undefined;
+  });
+  assert.equal(running.name, `aos-${stage.id}-a1`);
+  const recordPath = join(first.data, 'attempts', stage.id, 'attempt-1.json');
+  const record = JSON.parse(readFileSync(recordPath, 'utf8'));
+
+  // 核心停机：脱离容器但不停止它，认领留在数据库
+  await first.scheduler.stop();
+  first.db.close();
+  assert.equal((await docker.state(running.name)).state, 'running', 'container keeps running while the core is down');
+
+  const second = harness(t, { mode: 'wait', dataDir: first.data, owner: 'core-2' });
+  t.after(() => second.db.close());
+  await second.scheduler.tick();
+  assert.equal(second.store.getStageTask(stage.id).owner, 'core-2');
+  // 接回在后台异步启动：等它重新登记原令牌（CLI 在容器里继续用这个令牌访问代理）
+  await until(() => second.access.resolve(record.accessToken));
+
+  writeFileSync(join(record.worktree, 'release.flag'), '');
+  await second.scheduler.runUntilIdle();
+  const done = second.store.getStageTask(stage.id);
+  assert.equal(done.status, 'completed', done.error);
+  assert.equal(done.attempts, 1, 'reattached, not a new attempt');
+  assert.deepEqual(branchLog(join(first.data, 'repos', 'demo.git'), `agent-os/${item.id}`)[0], 'Agent OS Worker|add hello');
+  assert.equal(second.access.resolve(record.accessToken), undefined);
+  assert.match((await readStageLog(first.data, done)).text, /等待放行[\s\S]*"type":"result"/, 'the replayed log covers the whole run');
+});
+
+test('a container that finished while the core was down is backfilled from its exit code and commits', needsDocker, async t => {
+  const first = harness(t, { mode: 'wait' });
+  const item = publish(first.store, t);
+  await first.scheduler.tick();
+  const [stage] = first.store.listStageTasks(item.id);
+  await until(async () => (await docker.findByLabel({ 'agent-os.stage': stage.id })).some(c => c.state === 'running'));
+  const record = JSON.parse(readFileSync(join(first.data, 'attempts', stage.id, 'attempt-1.json'), 'utf8'));
+  await first.scheduler.stop();
+  first.db.close();
+
+  writeFileSync(join(record.worktree, 'release.flag'), '');
+  await until(async () => (await docker.state(record.container))?.state === 'exited');
+
+  let reran = false;
+  const second = harness(t, { mode: 'wait', dataDir: first.data, owner: 'core-2' });
+  t.after(() => second.db.close());
+  const originalRun = DockerStageExecutor.prototype.run;
+  DockerStageExecutor.prototype.run = function (...args) { reran = true; return originalRun.apply(this, args); };
+  t.after(() => { DockerStageExecutor.prototype.run = originalRun; });
+  await second.scheduler.runUntilIdle();
+
+  const done = second.store.getStageTask(stage.id);
+  assert.equal(done.status, 'completed', done.error);
+  assert.match(done.result, /add hello/);
+  assert.equal(reran, false);
+  assert.equal(await docker.state(record.container), undefined, 'container removed after backfill');
+});
+
+test('worker command never uses permission-bypass flags', () => {
+  const agent = { id: 'a', role: 'r', capabilities: ['develop'], engine: 'claude-code', provider: 'anthropic', model: 'claude-opus-5-5', skills: [], maxConcurrency: 1 };
+  const claude = workerCommand(agent, '做事', worker, 'http://h/openai/v1');
+  const codex = workerCommand({ ...agent, engine: 'codex', provider: 'openai', model: 'gpt-test' }, '做事', worker, 'http://h/openai/v1');
+  for (const command of [claude, codex]) {
+    assert.ok(!command.some(arg => /dangerously|--yolo|bypassPermissions/.test(arg)), command.join(' '));
+  }
+  assert.deepEqual(claude.slice(claude.indexOf('--permission-mode'), claude.indexOf('--permission-mode') + 2), ['--permission-mode', 'dontAsk']);
+  assert.ok(codex.includes('model_providers.agent_os.base_url="http://h/openai/v1"'));
+  assert.deepEqual(codex.slice(codex.indexOf('--sandbox'), codex.indexOf('--sandbox') + 2), ['--sandbox', 'workspace-write']);
+  const env = workerEnv({ token: 'aos_px_t', anthropicBaseUrl: 'http://127.0.0.1:7421/anthropic', openaiBaseUrl: 'http://127.0.0.1:7421/openai/v1' }, 'host.docker.internal');
+  assert.equal(env.ANTHROPIC_BASE_URL, 'http://host.docker.internal:7421/anthropic');
+});
+
+test('logs API returns the latest attempt log, a specific attempt, or 404', async t => {
+  const { AdminTokenStore } = await import('../src/task-center/auth.ts');
+  const { BudgetLedger } = await import('../src/task-center/budget.ts');
+  const { createTaskCenterServer } = await import('../src/task-center/http.ts');
+  const { StageLogSchema } = await import('../src/task-center/api-contract.ts');
+  const { stageLogPath } = await import('../src/task-center/docker-executor.ts');
+  const { mkdirSync } = await import('node:fs');
+
+  const dir = mkdtempSync(join(tmpdir(), 'logs-api-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const { db } = openDatabase(join(dir, 'tc.db'));
+  t.after(() => db.close());
+  const store = new TaskStore(db);
+  const project = { id: 'demo', name: 'demo', workspaceDir: dir, maxConcurrency: 1, models: {} };
+  const item = store.createWorkItem({ projectId: 'demo', template: 'product-analysis', title: 't', goal: 'g' });
+  const [stage] = store.listStageTasks(item.id);
+  store.claimStage(stage.id, 'c', 90_000);
+  store.releaseStage(stage.id, 'c');
+  store.claimStage(stage.id, 'c', 90_000);
+  for (const attempt of [1, 2]) {
+    mkdirSync(join(dir, 'logs', stage.id), { recursive: true });
+    writeFileSync(stageLogPath(dir, stage.id, attempt), `第 ${attempt} 次尝试的日志\n`);
+  }
+
+  const tokens = new AdminTokenStore(db);
+  const admin = tokens.issue();
+  const server = createTaskCenterServer({
+    store, tokens, projects: [project], ledger: new BudgetLedger(db, { projects: [project], budget: {} }),
+    readLog: (s, attempt) => readStageLog(dir, s, attempt),
+  });
+  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+  t.after(() => { server.closeAllConnections(); server.close(); });
+  const base = `http://127.0.0.1:${server.address().port}`;
+  const get = path => fetch(`${base}${path}`, { headers: { authorization: `Bearer ${admin}` } });
+
+  const latest = StageLogSchema.parse(await (await get(`/api/v1/stages/${stage.id}/logs`)).json());
+  assert.deepEqual([latest.attempt, latest.text, latest.truncated], [2, '第 2 次尝试的日志\n', false]);
+  assert.equal((await (await get(`/api/v1/stages/${stage.id}/logs?attempt=1`)).json()).text, '第 1 次尝试的日志\n');
+  assert.equal((await get(`/api/v1/stages/${stage.id}/logs?attempt=3`)).status, 404);
+  assert.equal((await get('/api/v1/stages/nope/logs')).status, 404);
+});

@@ -60,7 +60,8 @@ export interface ModelAccessContext extends UsageAttribution {
 
 /**
  * 执行尝试级别的临时访问令牌注册表。
- * 令牌只在内存中：核心重启后旧令牌全部失效，正在运行的 CLI 随核心一起中断，不会留下可用的旧令牌。
+ * 令牌只在内存中：核心重启后旧令牌全部失效。唯一的例外是接回仍在运行的容器——
+ * 执行器从该尝试的落盘记录取回令牌，通过 adopt 重新登记，执行结束后同样会被吊销。
  */
 export class ModelAccessRegistry {
   private readonly tokens = new Map<string, ModelAccessContext>();
@@ -70,6 +71,11 @@ export class ModelAccessRegistry {
     const token = `aos_px_${randomBytes(24).toString('base64url')}`;
     this.tokens.set(token, context);
     return token;
+  }
+
+  /** 重新登记一个已签发过的令牌（核心重启后接回运行中的容器时使用） */
+  adopt(token: string, context: ModelAccessContext): void {
+    this.tokens.set(token, context);
   }
 
   revoke(token: string): void {

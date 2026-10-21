@@ -8,7 +8,13 @@
     "port": 7421
   },
   "dataDir": "data/task-center",
-  "executor": "mock",
+  "executor": "docker",
+  "worker": {
+    "image": "agent-os-worker:latest",
+    "proxyHost": "host.docker.internal",
+    "memory": "4g",
+    "cpus": "2"
+  },
   "pollIntervalMs": 1000,
   "leaseMs": 90000,
   "concurrency": {
@@ -57,6 +63,11 @@
           "baseUrl": "https://your-relay.example.com/v1",
           "apiKeyEnv": "SANDBOX_A_OPENAI_KEY"
         }
+      },
+      "baseRef": "HEAD",
+      "limits": {
+        "silentTimeoutMs": 600000,
+        "maxDurationMs": 3600000
       }
     },
     {
@@ -71,6 +82,11 @@
         "anthropic": {
           "apiKeyEnv": "SANDBOX_B_ANTHROPIC_KEY"
         }
+      },
+      "baseRef": "HEAD",
+      "limits": {
+        "silentTimeoutMs": 600000,
+        "maxDurationMs": 3600000
       }
     }
   ],

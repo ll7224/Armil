@@ -33,6 +33,23 @@ export interface StageExecution {
   modelAccess?: ModelAccess;
   /** CLI 实时事件回调（工具调用、文本输出等） */
   onEvent?: (event: CliEvent) => void;
+  /** 每当执行有任何输出时调用；调度器据此续租并判断静默超时 */
+  onActivity?: () => void;
+}
+
+/**
+ * 调度器中止执行时附带的原因（AbortSignal.reason）：
+ * - shutdown：核心正常停机，执行器应「脱离」而不是终止，让下一个核心接回仍在运行的容器；
+ * - 其他：失去租约、被暂停、静默超时等，执行器应终止执行。
+ */
+export interface StopReason {
+  kind: 'shutdown' | 'lease-lost' | 'paused' | 'silent';
+  message: string;
+}
+
+/** 本次中止是否为核心停机（执行器应脱离而非终止） */
+export function isShutdown(signal: AbortSignal): boolean {
+  return (signal.reason as StopReason | undefined)?.kind === 'shutdown';
 }
 
 /**
@@ -52,12 +69,16 @@ export function modelAccessEnv(access: ModelAccess): Record<string, string> {
 /**
  * 执行器对一次中断尝试的判断：
  * - restart：没有副作用，可放回队列重跑
+ * - reattach：执行仍在进行（容器还在运行），由当前核心接管认领并重新接上输出
  * - completed：从产物确认已完成，直接回填 output
+ * - failed：从产物确认已失败（例如容器以非零退出码结束），直接标记失败
  * - unknown：无法确认，转为待人处理并展示 reason
  */
 export type InterruptedAttempt =
   | { kind: 'restart' }
+  | { kind: 'reattach' }
   | { kind: 'completed'; output: string }
+  | { kind: 'failed'; error: string }
   | { kind: 'unknown'; reason: string };
 
 /** 阶段执行结果 */
@@ -73,6 +94,10 @@ export interface StageExecutor {
   run(execution: StageExecution): Promise<StageResult>;
   /** 核心重启或租约过期后，判断上一次尝试如何收尾 */
   inspectInterrupted(stage: StageTask, project: ProjectConfig, agent?: AgentConfig): Promise<InterruptedAttempt>;
+  /** 接回仍在进行的执行（inspectInterrupted 返回 reattach 时调用）；只有能脱离运行的执行器需要实现 */
+  reattach?(execution: StageExecution): Promise<StageResult>;
+  /** 接回前取回该尝试当初使用的模型代理令牌，让仍在运行的 CLI 继续可用 */
+  previousAccessToken?(stage: StageTask, agent: AgentConfig): Promise<string | undefined>;
 }
 
 /** 把工作项与阶段信息拼成交给 CLI 的提示词；首行「阶段：xxx」也被模拟 CLI 用来识别阶段 */
@@ -109,7 +134,7 @@ export class CliStageExecutor implements StageExecutor {
       : { kind: 'unknown', reason: '核心重启时该阶段正在执行，CLI 可能已修改工作区，无法确认执行结果' };
   }
 
-  async run({ workItem, stage, project, agent, signal, modelAccess, onEvent }: StageExecution): Promise<StageResult> {
+  async run({ workItem, stage, project, agent, signal, modelAccess, onEvent, onActivity }: StageExecution): Promise<StageResult> {
     const result = await runCli({
       env: modelAccess ? modelAccessEnv(modelAccess) : undefined,
       adapter: this.adapterFor(stage),
@@ -118,7 +143,10 @@ export class CliStageExecutor implements StageExecutor {
       signal,
       timeoutMs: this.options.timeoutMs,
       allowedTools: [],
-      onEvent,
+      onEvent: event => {
+        onActivity?.();
+        onEvent?.(event);
+      },
     });
     return { output: result.answer };
   }
@@ -182,6 +210,16 @@ export class RoutingExecutor implements StageExecutor {
 
   run(execution: StageExecution): Promise<StageResult> {
     return this.target(execution.agent).run(execution);
+  }
+
+  reattach(execution: StageExecution): Promise<StageResult> {
+    const target = this.target(execution.agent);
+    if (!target.reattach) return Promise.reject(new Error(`引擎 ${execution.agent.engine} 的执行器不支持接回`));
+    return target.reattach(execution);
+  }
+
+  previousAccessToken(stage: StageTask, agent: AgentConfig): Promise<string | undefined> {
+    return this.target(agent).previousAccessToken?.(stage, agent) ?? Promise.resolve(undefined);
   }
 
   /** 中断核对时也按「上次执行该阶段的 Agent」的引擎分派；找不到 Agent 时按 CLI 处理（最保守） */

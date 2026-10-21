@@ -1,0 +1,260 @@
+/**
+ * Docker 阶段执行器 (Docker Stage Executor)
+ *
+ * 每次执行尝试：
+ * 1. 在项目裸镜像上为工作项分支新建独立 worktree；
+ * 2. 以 `agent-os.attempt=<阶段id>-a<尝试次数>` 等标签后台启动容器，只挂载镜像与 worktree，
+ *    环境变量里只有代理地址与临时令牌；
+ * 3. 跟随容器日志：原样写入日志文件、解析 CLI 事件、每行都上报活动（用于续租与静默超时）；
+ * 4. 容器退出后按退出码与 worktree 新提交得出结果，并删除容器（日志已落盘）。
+ *
+ * 核心停机时只断开日志跟随、不停容器；重启后按尝试记录找回容器：仍在运行则接回，已退出则回填结果。
+ */
+import { createWriteStream, existsSync } from 'node:fs';
+import { mkdir, readFile, writeFile } from 'node:fs/promises';
+import { dirname, join } from 'node:path';
+import { createInterface } from 'node:readline';
+import { ClaudeAdapter } from '../cli/claude-adapter.js';
+import { CodexAdapter } from '../cli/codex-adapter.js';
+import type { CliEvent } from '../cli/types.js';
+import type { AgentConfig, AgentEngine, TaskCenterConfig } from './config.js';
+import { DockerCli } from './docker.js';
+import {
+  isShutdown,
+  stagePrompt,
+  type InterruptedAttempt,
+  type StageExecution,
+  type StageExecutor,
+  type StageResult,
+} from './executor.js';
+import { GitWorkspaces } from './git-workspace.js';
+import type { StageTask } from './store.js';
+import { WORKER_PROMPT_SUFFIX, workerCommand, workerEnv } from './worker-command.js';
+
+/** 一次尝试的落盘记录：重启后靠它找回容器与 worktree */
+export interface AttemptRecord {
+  container: string;
+  engine: AgentEngine;
+  worktree: string;
+  mirror: string;
+  branch: string;
+  baseCommit: string;
+  logPath: string;
+  startedAt: string;
+  /** 该尝试的模型代理令牌；接回运行中的容器时重新登记，文件权限仅限当前用户 */
+  accessToken: string;
+}
+
+export interface DockerExecutorOptions {
+  dataDir: string;
+  worker: TaskCenterConfig['worker'];
+  docker?: DockerCli;
+  workspaces?: GitWorkspaces;
+  /** 构造容器内命令；测试中替换成不调用模型的脚本 */
+  commandFor?: typeof workerCommand;
+}
+
+/** 尝试标识：同时用作容器标签值与容器名后缀 */
+export function attemptKey(stage: Pick<StageTask, 'id' | 'attempts'>): string {
+  return `${stage.id}-a${stage.attempts}`;
+}
+
+/** 某阶段某次尝试的日志文件路径 */
+export function stageLogPath(dataDir: string, stageId: string, attempt: number): string {
+  return join(dataDir, 'logs', stageId, `attempt-${attempt}.log`);
+}
+
+/** 读取阶段日志；未指定尝试时取最近一次有日志的尝试 */
+export async function readStageLog(dataDir: string, stage: Pick<StageTask, 'id' | 'attempts'>, attempt?: number): Promise<{ attempt: number; text: string } | undefined> {
+  const candidates = attempt ? [attempt] : Array.from({ length: stage.attempts }, (_, i) => stage.attempts - i);
+  for (const n of candidates) {
+    const path = stageLogPath(dataDir, stage.id, n);
+    if (existsSync(path)) return { attempt: n, text: await readFile(path, 'utf8') };
+  }
+  return undefined;
+}
+
+/** 按引擎选择事件解析器：与宿主机路径共用同一套解析，保证事件语义一致 */
+function parserFor(engine: AgentEngine): (line: string) => CliEvent[] {
+  if (engine === 'codex') {
+    const adapter = new CodexAdapter();
+    return line => adapter.parseEvents(line);
+  }
+  const adapter = new ClaudeAdapter();
+  return line => adapter.parseEvents(line);
+}
+
+export class DockerStageExecutor implements StageExecutor {
+  private readonly docker: DockerCli;
+  private readonly workspaces: GitWorkspaces;
+  private readonly commandFor: typeof workerCommand;
+
+  constructor(private readonly options: DockerExecutorOptions) {
+    this.docker = options.docker ?? new DockerCli();
+    this.workspaces = options.workspaces ?? new GitWorkspaces(options.dataDir);
+    this.commandFor = options.commandFor ?? workerCommand;
+  }
+
+  /** 新建 worktree 并启动容器，然后跟随到容器结束 */
+  async run(execution: StageExecution): Promise<StageResult> {
+    const { workItem, stage, project, agent, modelAccess } = execution;
+    if (!modelAccess) throw new Error('Worker 需要经模型代理访问模型，但调度器未配置模型代理');
+    const key = attemptKey(stage);
+    const workspace = await this.workspaces.prepare(project.id, project.workspaceDir, project.baseRef ?? 'HEAD', workItem.id, key);
+    const env = workerEnv(modelAccess, this.options.worker.proxyHost);
+    const prompt = stagePrompt(workItem, stage, agent) + WORKER_PROMPT_SUFFIX;
+    const record: AttemptRecord = {
+      container: `aos-${key}`,
+      engine: agent.engine,
+      ...workspace,
+      logPath: stageLogPath(this.options.dataDir, stage.id, stage.attempts),
+      startedAt: new Date().toISOString(),
+      accessToken: modelAccess.token,
+    };
+    // 先落盘记录再启动容器：即使核心在 docker run 之后立即崩溃，重启后也能按名字找到容器
+    await this.saveRecord(stage, record);
+    await this.docker.remove(record.container);
+    await this.docker.runDetached({
+      name: record.container,
+      image: this.options.worker.image,
+      labels: {
+        'agent-os.managed': 'true',
+        'agent-os.attempt': key,
+        'agent-os.stage': stage.id,
+        'agent-os.work-item': workItem.id,
+      },
+      // worktree 的 .git 文件指向镜像内的绝对路径，因此两者都按原路径挂载
+      mounts: [
+        { host: workspace.mirror, container: workspace.mirror },
+        { host: workspace.worktree, container: workspace.worktree },
+      ],
+      workdir: workspace.worktree,
+      env,
+      command: this.commandFor(agent, prompt, this.options.worker, env.OPENAI_BASE_URL),
+      memory: this.options.worker.memory,
+      cpus: this.options.worker.cpus,
+    });
+    return this.follow(execution, record);
+  }
+
+  /** 接回仍在运行的容器：从头重放日志（覆盖日志文件），再跟随到结束 */
+  async reattach(execution: StageExecution): Promise<StageResult> {
+    const record = await this.loadRecord(execution.stage);
+    if (!record) throw new Error('找不到该尝试的执行记录，无法接回');
+    return this.follow(execution, record);
+  }
+
+  /**
+   * 核心重启后判断一次中断的尝试：
+   * - 没有执行记录：容器还没启动，worktree 没有被改动过 → 可以重跑；
+   * - 容器仍在运行 → 接回；
+   * - 容器已退出 → 按退出码与提交回填结果；
+   * - 容器已不存在 → 无法确认，交给人处理。
+   */
+  async inspectInterrupted(stage: StageTask, _project: unknown, agent?: AgentConfig): Promise<InterruptedAttempt> {
+    const record = await this.loadRecord(stage);
+    if (!record) return { kind: 'restart' };
+    const state = await this.docker.state(record.container);
+    if (!state) return { kind: 'unknown', reason: `容器 ${record.container} 已不存在，无法确认执行结果，worktree 保留在 ${record.worktree}` };
+    if (state.state !== 'exited' && state.state !== 'dead') return { kind: 'reattach' };
+    try {
+      const { output } = await this.collect(record, agent?.engine ?? record.engine);
+      return { kind: 'completed', output };
+    } catch (error) {
+      return { kind: 'failed', error: (error as Error).message };
+    }
+  }
+
+  async previousAccessToken(stage: StageTask): Promise<string | undefined> {
+    return (await this.loadRecord(stage))?.accessToken;
+  }
+
+  /** 跟随容器日志直到容器退出；被中止时，停机则脱离，其他原因则终止容器 */
+  private async follow(execution: StageExecution, record: AttemptRecord): Promise<StageResult> {
+    const { signal, onEvent, onActivity } = execution;
+    await mkdir(dirname(record.logPath), { recursive: true });
+    const log = createWriteStream(record.logPath, { flags: 'w' });
+    const parse = parserFor(record.engine);
+    /** 最后一个 result 事件中的总结 */
+    let answer = '';
+    /** CLI 报告的错误（error 事件） */
+    let cliError: string | undefined;
+
+    const proc = this.docker.followLogs(record.container);
+    const onAbort = () => {
+      proc.kill();
+      // 停机：只断开跟随，容器继续运行等待接回；其他原因：终止并删除容器（日志已落盘）
+      if (!isShutdown(signal)) void this.docker.kill(record.container).then(() => this.docker.remove(record.container));
+    };
+    signal.addEventListener('abort', onAbort, { once: true });
+
+    const stdout = createInterface({ input: proc.stdout });
+    stdout.on('line', line => {
+      log.write(`${line}\n`);
+      onActivity?.();
+      for (const event of parse(line)) {
+        onEvent?.(event);
+        if (event.type === 'result' && event.answer) answer = event.answer;
+        if (event.type === 'error') cliError = event.message;
+      }
+    });
+    const stderr = createInterface({ input: proc.stderr });
+    stderr.on('line', line => {
+      log.write(`[stderr] ${line}\n`);
+      onActivity?.();
+    });
+
+    await new Promise<void>(resolve => proc.once('close', () => resolve()));
+    signal.removeEventListener('abort', onAbort);
+    await new Promise<void>(resolve => log.end(() => resolve()));
+    if (signal.aborted) throw new Error(isShutdown(signal) ? '核心停机，已脱离容器' : '执行已中止');
+
+    const exitCode = await this.docker.wait(record.container);
+    return this.finish(record, exitCode, answer, cliError);
+  }
+
+  /** 读取已退出容器的完整日志并得出结果（核心重启后回填用） */
+  private async collect(record: AttemptRecord, engine: AgentEngine): Promise<StageResult> {
+    const abort = new AbortController();
+    return this.follow({ signal: abort.signal } as StageExecution, { ...record, engine });
+  }
+
+  /**
+   * 根据退出码得出阶段结果，并删除容器。
+   * 成功时输出 = CLI 总结 + 本次尝试的提交列表（以及是否有未提交的改动）。
+   */
+  private async finish(record: AttemptRecord, exitCode: number, answer: string, cliError?: string): Promise<StageResult> {
+    if (exitCode !== 0 || cliError) {
+      await this.docker.remove(record.container);
+      throw new Error(`容器以退出码 ${exitCode} 结束${cliError ? `：${cliError}` : ''}（日志：${record.logPath}）`);
+    }
+    const commits = await this.workspaces.commitsSince(record.worktree, record.baseCommit);
+    const dirty = await this.workspaces.hasUncommittedChanges(record.worktree);
+    await this.docker.remove(record.container);
+    const lines = [
+      answer || '（CLI 没有返回总结）',
+      '',
+      commits.length > 0
+        ? `分支 ${record.branch} 新增提交：\n${commits.map(commit => `- ${commit.sha.slice(0, 8)} ${commit.subject}`).join('\n')}`
+        : `分支 ${record.branch} 本次没有新提交`,
+      ...(dirty ? ['注意：worktree 中还有未提交的改动'] : []),
+    ];
+    return { output: lines.join('\n') };
+  }
+
+  private recordPath(stage: Pick<StageTask, 'id' | 'attempts'>): string {
+    return join(this.options.dataDir, 'attempts', stage.id, `attempt-${stage.attempts}.json`);
+  }
+
+  private async saveRecord(stage: StageTask, record: AttemptRecord): Promise<void> {
+    const path = this.recordPath(stage);
+    await mkdir(dirname(path), { recursive: true });
+    await writeFile(path, JSON.stringify(record, null, 2), { mode: 0o600 });
+  }
+
+  private async loadRecord(stage: Pick<StageTask, 'id' | 'attempts'>): Promise<AttemptRecord | undefined> {
+    const path = this.recordPath(stage);
+    if (!existsSync(path)) return undefined;
+    return JSON.parse(await readFile(path, 'utf8')) as AttemptRecord;
+  }
+}

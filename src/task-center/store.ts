@@ -348,6 +348,25 @@ export class TaskStore {
     return marked;
   }
 
+  /**
+   * 接管一个仍在执行的认领（核心重启后接回运行中的容器）：只换持有者并续租，不计为新的尝试。
+   * @param fromOwner 原持有者；必须仍持有该认领
+   */
+  transferClaim(stageId: string, fromOwner: string, toOwner: string, leaseMs: number): StageTask | undefined {
+    const now = this.now();
+    const at = new Date(now).toISOString();
+    let transferred = false;
+    this.transaction(() => {
+      const { changes } = this.db.prepare(`
+        UPDATE stage_tasks SET owner = ?, lease_expires_at = ?, updated_at = ?
+        WHERE id = ? AND owner = ? AND status = 'claimed'
+      `).run(toOwner, now + leaseMs, at, stageId, fromOwner);
+      transferred = changes === 1;
+      if (transferred) this.appendEvent('stage_task.updated', { stageTask: this.getStageTask(stageId)! }, at);
+    });
+    return transferred ? this.getStageTask(stageId) : undefined;
+  }
+
   /** 续租；返回 false 表示已失去认领，调用方应立刻中止执行。续租不产生事件，避免刷屏 */
   renewLease(stageId: string, owner: string, leaseMs: number): boolean {
     const now = this.now();
