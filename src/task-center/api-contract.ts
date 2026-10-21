@@ -49,6 +49,36 @@ export const SnapshotSchema = z.object({
   workItems: z.array(WorkItemDetailSchema),
 }).meta({ id: 'Snapshot' });
 
+/** 项目模型费用概览；金额单位均为美元 */
+export const ProjectUsageSchema = z.object({
+  projectId: z.string(),
+  limitUsd: z.number().nullable().describe('项目上限；null 表示未配置预算，该项目禁止模型调用'),
+  spentUsd: z.number(),
+  reservedUsd: z.number().describe('在途调用的预留额'),
+  remainingUsd: z.number().nullable(),
+  global: z.object({ limitUsd: z.number().nullable(), spentUsd: z.number(), reservedUsd: z.number() }),
+  blocks: z.array(z.object({
+    provider: z.enum(['anthropic', 'openai']),
+    reason: z.string(),
+    createdAt: z.string(),
+  })).describe('因响应无法计量而暂停的厂商，需管理员确认后解除'),
+  recent: z.array(z.object({
+    projectId: z.string(),
+    workItemId: z.string().optional(),
+    stageId: z.string().optional(),
+    provider: z.enum(['anthropic', 'openai']),
+    model: z.string(),
+    statusCode: z.number().int(),
+    inputTokens: z.number().int(),
+    outputTokens: z.number().int(),
+    cacheReadTokens: z.number().int(),
+    cacheWriteTokens: z.number().int(),
+    costUsd: z.number(),
+    metering: z.enum(['metered', 'estimated', 'unmeterable']),
+    createdAt: z.string(),
+  })).describe('最近 20 次调用，新的在前'),
+}).meta({ id: 'ProjectUsage' });
+
 export const TokenSchema = z.object({ token: z.string() }).meta({ id: 'Token' });
 
 export const TaskEventSchema = z.discriminatedUnion('type', [
@@ -64,7 +94,7 @@ export const ResetEventSchema = z.object({
 
 const SCHEMAS = [
   ErrorSchema, NewWorkItemSchema, WorkItemSchema, StageTaskSchema, WorkItemDetailSchema,
-  ProjectSummarySchema, SnapshotSchema, TokenSchema, TaskEventSchema, ResetEventSchema,
+  ProjectSummarySchema, SnapshotSchema, ProjectUsageSchema, TokenSchema, TaskEventSchema, ResetEventSchema,
 ];
 
 const ref = (id: string) => ({ $ref: `#/components/schemas/${id}` });
@@ -104,6 +134,23 @@ export function buildOpenApiDocument(version: string): Record<string, unknown> {
       '/api/v1/openapi.json': { get: { summary: '本文档', security: [], responses: { 200: { description: 'OpenAPI 3.1' } } } },
       '/api/v1/auth/rotate': { post: { summary: '轮换管理员令牌（旧令牌立即失效，新令牌只返回这一次）', responses: { 200: { description: '新令牌', ...json('Token') }, 401: errors[401] } } },
       '/api/v1/projects': { get: { summary: '项目列表', responses: { 200: { description: '项目', content: { 'application/json': { schema: { type: 'object', properties: { projects: { type: 'array', items: ref('ProjectSummary') } }, required: ['projects'] } } } }, 401: errors[401] } } },
+      '/api/v1/projects/{id}/usage': {
+        get: {
+          summary: '项目模型用量与预算',
+          parameters: [{ name: 'id', in: 'path', required: true, schema: { type: 'string' } }],
+          responses: { 200: { description: '用量', ...json('ProjectUsage') }, 401: errors[401], 404: { description: '项目不存在', ...json('Error') } },
+        },
+      },
+      '/api/v1/projects/{id}/model-blocks/{provider}': {
+        delete: {
+          summary: '确认后解除某厂商的「无法计量」封禁',
+          parameters: [
+            { name: 'id', in: 'path', required: true, schema: { type: 'string' } },
+            { name: 'provider', in: 'path', required: true, schema: { type: 'string', enum: ['anthropic', 'openai'] } },
+          ],
+          responses: { 204: { description: '已解除' }, 401: errors[401], 404: { description: '没有该封禁', ...json('Error') } },
+        },
+      },
       '/api/v1/snapshot': { get: { summary: '看板完整快照', responses: { 200: { description: '快照', ...json('Snapshot') }, 401: errors[401] } } },
       '/api/v1/events': {
         get: {

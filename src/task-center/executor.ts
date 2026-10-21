@@ -4,12 +4,38 @@ import type { CliAdapter, CliEvent } from '../cli/types.js';
 import type { ProjectConfig } from './config.js';
 import type { StageTask, WorkItem } from './store.js';
 
+/** 一次执行尝试可用的模型代理入口：CLI 只拿到临时令牌，拿不到真实 API Key */
+export interface ModelAccess {
+  /** 本次尝试专属的代理访问令牌，执行结束即作废 */
+  token: string;
+  /** 交给 Claude Code 的 ANTHROPIC_BASE_URL，形如 http://127.0.0.1:7421/anthropic */
+  anthropicBaseUrl: string;
+  /** 交给 Codex 的 OPENAI_BASE_URL，形如 http://127.0.0.1:7421/openai/v1 */
+  openaiBaseUrl: string;
+}
+
 export interface StageExecution {
   workItem: WorkItem;
   stage: StageTask;
   project: ProjectConfig;
   signal: AbortSignal;
+  /** 调度器配置了模型代理时提供；CLI 的所有模型请求都应经由它 */
+  modelAccess?: ModelAccess;
   onEvent?: (event: CliEvent) => void;
+}
+
+/**
+ * 把模型代理入口转换为 CLI 环境变量。
+ * 同时覆盖 API_KEY 与 AUTH_TOKEN，确保宿主进程环境里的真实 Key 不会被 CLI 读到并发往代理。
+ */
+export function modelAccessEnv(access: ModelAccess): Record<string, string> {
+  return {
+    ANTHROPIC_BASE_URL: access.anthropicBaseUrl,
+    ANTHROPIC_API_KEY: access.token,
+    ANTHROPIC_AUTH_TOKEN: access.token,
+    OPENAI_BASE_URL: access.openaiBaseUrl,
+    OPENAI_API_KEY: access.token,
+  };
 }
 
 /** What a previous, interrupted attempt left behind, as judged by the executor that ran it. */
@@ -50,8 +76,9 @@ export class CliStageExecutor implements StageExecutor {
       : { kind: 'unknown', reason: '核心重启时该阶段正在执行，CLI 可能已修改工作区，无法确认执行结果' };
   }
 
-  async run({ workItem, stage, project, signal, onEvent }: StageExecution): Promise<{ output: string }> {
+  async run({ workItem, stage, project, signal, modelAccess, onEvent }: StageExecution): Promise<{ output: string }> {
     const result = await runCli({
+      env: modelAccess ? modelAccessEnv(modelAccess) : undefined,
       adapter: this.adapterFor(stage),
       prompt: stagePrompt(workItem, stage),
       cwd: project.workspaceDir,

@@ -3,6 +3,8 @@ import { createServer, type IncomingMessage, type RequestListener, type Server, 
 import { createServer as createHttpsServer } from 'node:https';
 import { buildOpenApiDocument, NewWorkItemSchema } from './api-contract.js';
 import { bearerToken, type AdminTokenStore } from './auth.js';
+import type { BudgetLedger } from './budget.js';
+import { MODEL_PROVIDERS, type ModelProvider } from './config.js';
 import type { ProjectConfig, TaskCenterConfig } from './config.js';
 import type { TaskEvent, TaskStore } from './store.js';
 
@@ -13,6 +15,8 @@ export interface TaskCenterApiDeps {
   store: TaskStore;
   tokens: AdminTokenStore;
   projects: ProjectConfig[];
+  /** 模型费用账本，用于用量查询与解除封禁 */
+  ledger: BudgetLedger;
   heartbeatMs?: number;
 }
 
@@ -101,7 +105,7 @@ function streamEvents(req: IncomingMessage, res: ServerResponse, url: URL, deps:
 }
 
 export function createTaskCenterHandler(deps: TaskCenterApiDeps): RequestListener {
-  const { store, tokens, projects } = deps;
+  const { store, tokens, projects, ledger } = deps;
   const projectIds = new Set(projects.map(project => project.id));
   const openApi = buildOpenApiDocument(API_VERSION);
 
@@ -126,6 +130,21 @@ export function createTaskCenterHandler(deps: TaskCenterApiDeps): RequestListene
       return send(res, 200, { projects: projects.map(({ id, name }) => ({ id, name })) });
     }
     if (path === '/api/v1/snapshot' && method === 'GET') return send(res, 200, store.snapshot());
+
+    const usage = /^\/api\/v1\/projects\/([^/]+)\/usage$/.exec(path);
+    if (usage && method === 'GET') {
+      const projectId = decodeURIComponent(usage[1]);
+      if (!projectIds.has(projectId)) throw new HttpError(404, `项目未配置: ${projectId}`);
+      return send(res, 200, ledger.summary(projectId));
+    }
+    const block = /^\/api\/v1\/projects\/([^/]+)\/model-blocks\/([^/]+)$/.exec(path);
+    if (block && method === 'DELETE') {
+      const [projectId, provider] = [decodeURIComponent(block[1]), decodeURIComponent(block[2])];
+      if (!(MODEL_PROVIDERS as readonly string[]).includes(provider)) throw new HttpError(400, `未知厂商: ${provider}`);
+      if (!ledger.unblock(projectId, provider as ModelProvider)) throw new HttpError(404, `项目 ${projectId} 的 ${provider} 没有封禁`);
+      res.writeHead(204).end();
+      return;
+    }
     if (path === '/api/v1/events' && method === 'GET') return streamEvents(req, res, url, deps);
     if (path === '/api/v1/work-items') {
       if (method === 'GET') {

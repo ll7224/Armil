@@ -48,6 +48,9 @@
 - `src/task-center/templates.ts` — 内置阶段模板（首片仅「独立测试」）
 - `src/task-center/executor.ts` — 阶段执行器：经 `runCli` 执行，含回放 Claude 事件流的模拟 CLI；`inspectInterrupted` 判定中断的尝试应重跑、回填还是待人处理（有副作用的执行器默认待人处理）
 - `src/task-center/scheduler.ts` — 调度循环：项目间轮转认领、全局与项目并发上限、按 1/3 租约周期续租、失去租约即中止；每轮先核对中断的认领（他人持有或租约过期）再填充空位
+- `src/task-center/model-proxy.ts` — 模型代理（独立端口）：按执行尝试签发临时令牌，剥离客户端凭证并注入 `.env` 中的真实 Key，透传 Anthropic Messages / OpenAI Responses（含 SSE），准入校验价格表、预算、封禁并在拒绝时暂停阶段
+- `src/task-center/model-usage.ts` — 用量计量：统一两种协议的 usage（JSON 与流式累积），按价格表换算微美元，发送前保守预留
+- `src/task-center/budget.ts` — 预算账本：`model_usage` 持久化已用费用、内存记录在途预留，项目/全局上限检查，「无法计量」封禁与解除
 - `src/task-center/core-lock.ts` — 单核心数据库锁：同机 pid 已死或心跳过期即接管，因此启动时他人持有的认领都可立即核对
 - `src/task-center/auth.ts` — 单管理员 Bearer 令牌：只存 SHA-256 哈希，签发即吊销旧令牌
 - `src/task-center/token-cli.ts` — `center:token rotate` 命令行与令牌一次性打印
@@ -57,7 +60,8 @@
 ## 约定
 
 - ESM only，Node 22+，pnpm
-- 凭证只放 .env（已 gitignore），绝不硬编码、绝不提交
+- 凭证只放 .env（已 gitignore），绝不硬编码、绝不提交；任务中心配置里只写 `apiKeyEnv` 环境变量名
+- 任务中心价格表按官方或中转的实际单价填写；不在价格表中的模型、未配置预算的项目一律拒绝调用
 - 话题隔离：一个飞书 Thread 绑定一个独立的 CLI 会话，保持上下文连贯
 
 ## 错题本

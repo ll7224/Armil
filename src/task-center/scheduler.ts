@@ -1,5 +1,6 @@
 import type { ProjectConfig } from './config.js';
-import type { StageExecutor } from './executor.js';
+import type { ModelAccess, StageExecutor } from './executor.js';
+import type { ModelAccessRegistry } from './model-proxy.js';
 import type { StageTask, TaskStore } from './store.js';
 
 export interface SchedulerOptions {
@@ -8,14 +9,25 @@ export interface SchedulerOptions {
   pollIntervalMs: number;
   globalConcurrency?: number;
   maxStageAttempts?: number;
+  /** 配置后，每次执行尝试都会签发专属的模型代理令牌，并通过环境变量交给 CLI */
+  modelAccess?: {
+    registry: ModelAccessRegistry;
+    /** 代理的 Anthropic 入口，例如 http://127.0.0.1:7421/anthropic */
+    anthropicBaseUrl: string;
+    /** 代理的 OpenAI 入口，例如 http://127.0.0.1:7421/openai/v1 */
+    openaiBaseUrl: string;
+  };
   onError?: (error: unknown) => void;
 }
 
+/** 本核心正在执行的一个阶段 */
 interface Run {
   stage: StageTask;
   projectId: string;
   abort: AbortController;
   done: Promise<void>;
+  /** 被 pauseStage 暂停时的原因；设置后执行结果一律不提交，阶段转为「待人处理」 */
+  pauseReason?: string;
 }
 
 export class TaskScheduler {
@@ -37,6 +49,18 @@ export class TaskScheduler {
 
   get running(): ReadonlyArray<{ stageId: string; projectId: string }> {
     return [...this.runs.values()].map(run => ({ stageId: run.stage.id, projectId: run.projectId }));
+  }
+
+  /**
+   * 暂停一个正在执行的阶段（例如模型代理发现预算耗尽）：中止 CLI，阶段与工作项转为「待人处理」并记录原因。
+   * @returns 该阶段是否正由本核心执行
+   */
+  pauseStage(stageId: string, reason: string): boolean {
+    const run = this.runs.get(stageId);
+    if (!run || run.pauseReason) return Boolean(run);
+    run.pauseReason = reason;
+    run.abort.abort();
+    return true;
   }
 
   start(): void {
@@ -108,13 +132,14 @@ export class TaskScheduler {
     const abort = new AbortController();
     const run: Run = { stage, projectId: workItem.projectId, abort, done: Promise.resolve() };
     this.runs.set(stage.id, run);
-    run.done = this.execute(stage, abort).finally(() => {
+    run.done = this.execute(run).finally(() => {
       this.runs.delete(stage.id);
       if (!this.stopping) this.fill();
     });
   }
 
-  private async execute(stage: StageTask, abort: AbortController): Promise<void> {
+  private async execute(run: Run): Promise<void> {
+    const { stage, abort } = run;
     const { owner, leaseMs } = this.options;
     const workItem = this.store.getWorkItem(stage.workItemId)!;
     const project = this.projects.find(candidate => candidate.id === workItem.projectId);
@@ -131,16 +156,32 @@ export class TaskScheduler {
       }
     }, Math.max(Math.floor(leaseMs / 3), 1));
 
+    // 为本次尝试签发模型代理令牌，费用记到该项目 / 工作项 / 阶段
+    const access = this.options.modelAccess;
+    const token = access?.registry.issue({
+      projectId: project.id,
+      workItemId: workItem.id,
+      stageId: stage.id,
+      label: `阶段 ${stage.stageKey} 第 ${stage.attempts} 次尝试`,
+    });
+    const modelAccess: ModelAccess | undefined = access && token
+      ? { token, anthropicBaseUrl: access.anthropicBaseUrl, openaiBaseUrl: access.openaiBaseUrl }
+      : undefined;
+
     try {
-      const { output } = await this.executor.run({ workItem, stage, project, signal: abort.signal });
-      if (!leaseLost) this.store.completeStage(stage.id, owner, output);
+      const { output } = await this.executor.run({ workItem, stage, project, signal: abort.signal, modelAccess });
+      if (run.pauseReason) this.store.markNeedsAttention(stage.id, owner, run.pauseReason);
+      else if (!leaseLost) this.store.completeStage(stage.id, owner, output);
     } catch (error) {
-      // On shutdown the claim is left in place; the next core recovers it through recoverInterrupted.
-      if (!leaseLost && !this.stopping) {
+      if (run.pauseReason) {
+        this.store.markNeedsAttention(stage.id, owner, run.pauseReason);
+      } else if (!leaseLost && !this.stopping) {
+        // 停机时保留认领，由下一个核心经 recoverInterrupted 核对
         this.store.failStage(stage.id, owner, error instanceof Error ? error.message : String(error));
       }
     } finally {
       clearInterval(renew);
+      if (token) access?.registry.revoke(token);
     }
   }
 

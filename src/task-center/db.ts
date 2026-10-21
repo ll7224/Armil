@@ -112,6 +112,39 @@ export const MIGRATIONS: ReadonlyArray<{ version: number; sql: string }> = [
       );
     `,
   },
+  {
+    version: 4,
+    sql: `
+      -- 每次经模型代理的调用一行；金额以「微美元」整数存储，避免浮点累加误差。
+      CREATE TABLE model_usage (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        project_id TEXT NOT NULL,
+        work_item_id TEXT,
+        stage_id TEXT,
+        provider TEXT NOT NULL,
+        model TEXT NOT NULL,
+        status_code INTEGER NOT NULL,
+        input_tokens INTEGER NOT NULL DEFAULT 0,
+        output_tokens INTEGER NOT NULL DEFAULT 0,
+        cache_read_tokens INTEGER NOT NULL DEFAULT 0,
+        cache_write_tokens INTEGER NOT NULL DEFAULT 0,
+        cost_micros INTEGER NOT NULL,
+        -- metered：按响应用量计费；estimated：连接中断等，按部分用量或预留额估算；unmeterable：成功响应却没有用量
+        metering TEXT NOT NULL CHECK (metering IN ('metered', 'estimated', 'unmeterable')),
+        created_at TEXT NOT NULL
+      );
+      CREATE INDEX model_usage_project ON model_usage (project_id, id);
+
+      -- 某项目某厂商出现无法计量的响应后被封禁，直到管理员确认解除。
+      CREATE TABLE model_blocks (
+        project_id TEXT NOT NULL,
+        provider TEXT NOT NULL,
+        reason TEXT NOT NULL,
+        created_at TEXT NOT NULL,
+        PRIMARY KEY (project_id, provider)
+      );
+    `,
+  },
 ];
 
 export const LATEST_SCHEMA_VERSION = MIGRATIONS.at(-1)!.version;

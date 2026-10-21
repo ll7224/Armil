@@ -12,6 +12,7 @@ import { createMockExecutor } from '../src/task-center/executor.ts';
 import { createTaskCenterServer } from '../src/task-center/http.ts';
 import { parseTaskCenterConfig } from '../src/task-center/config.ts';
 import { AdminTokenStore } from '../src/task-center/auth.ts';
+import { BudgetLedger } from '../src/task-center/budget.ts';
 import { WorkItemDetailSchema, SnapshotSchema, TaskEventSchema, ResetEventSchema } from '../src/task-center/api-contract.ts';
 
 const project = { id: 'sandbox-a', name: '沙箱 A', workspaceDir: process.cwd(), maxConcurrency: 1 };
@@ -35,7 +36,8 @@ function serve(t, db, options = {}) {
   const store = new TaskStore(db);
   const tokens = new AdminTokenStore(db);
   const token = tokens.issue();
-  const server = createTaskCenterServer({ store, tokens, projects: [project], ...options });
+  const ledger = new BudgetLedger(db, { projects: [project], budget: {} });
+  const server = createTaskCenterServer({ store, tokens, projects: [project], ledger, ...options });
   t.after(() => { server.closeAllConnections(); server.close(); });
   return { store, tokens, token, server };
 }
@@ -197,7 +199,7 @@ test('HTTP API publishes a work item and still reports the real state after a co
   const tokens = new AdminTokenStore(db);
   assert.equal(tokens.verify(token), true, 'token survives a restart');
   store = new TaskStore(db);
-  server = createTaskCenterServer({ store, tokens, projects: [project] });
+  server = createTaskCenterServer({ store, tokens, projects: [project], ledger: new BudgetLedger(db, { projects: [project], budget: {} }) });
   t.after(() => server.close());
   base = await listen(server);
 
