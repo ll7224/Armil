@@ -55,15 +55,51 @@ export const StageTaskSchema = z.object({
   updatedAt: z.string(),
 }).meta({ id: 'StageTask' });
 
-/** 工作项详情：带全部阶段 */
-export const WorkItemDetailSchema = WorkItemSchema.extend({ stages: z.array(StageTaskSchema) }).meta({ id: 'WorkItemDetail' });
+/** 越界请求 */
+export const EscalationSchema = z.object({
+  id: z.string(),
+  projectId: z.string(),
+  workItemId: z.string(),
+  stageId: z.string(),
+  attempt: z.number().int(),
+  kind: z.enum(['network', 'agent']).describe('network：依赖代理拒绝的域名；agent：Agent 主动申请'),
+  subject: z.string().describe('network 为主机名；agent 为申请事项摘要'),
+  detail: z.string().optional(),
+  status: z.enum(['pending', 'approved', 'rejected']),
+  decisionNote: z.string().optional(),
+  createdAt: z.string(),
+  decidedAt: z.string().optional(),
+}).meta({ id: 'Escalation' });
+
+/** 依赖代理拒绝记录（按尝试汇总） */
+export const NetworkDenialSchema = z.object({
+  stageId: z.string(),
+  attempt: z.number().int(),
+  host: z.string(),
+  port: z.number().int(),
+  count: z.number().int(),
+  firstAt: z.string(),
+  lastAt: z.string(),
+}).meta({ id: 'NetworkDenial' });
+
+/** 批准或拒绝越界请求的请求体 */
+export const EscalationDecisionSchema = z.object({
+  note: z.string().trim().max(2_000).optional().describe('说明；批准时会写进重新开始的执行的提示词'),
+}).meta({ id: 'EscalationDecision' });
+
+/** 工作项详情：带全部阶段、越界请求与网络拒绝记录 */
+export const WorkItemDetailSchema = WorkItemSchema.extend({
+  stages: z.array(StageTaskSchema),
+  escalations: z.array(EscalationSchema),
+  networkDenials: z.array(NetworkDenialSchema),
+}).meta({ id: 'WorkItemDetail' });
 
 export const ProjectSummarySchema = z.object({ id: z.string(), name: z.string() }).meta({ id: 'ProjectSummary' });
 
 /** 看板快照 */
 export const SnapshotSchema = z.object({
   seq: z.number().int().describe('快照对应的最新事件序号；订阅 /events 时作为 lastEventId 传入'),
-  workItems: z.array(WorkItemDetailSchema),
+  workItems: z.array(WorkItemSchema.extend({ stages: z.array(StageTaskSchema) })),
 }).meta({ id: 'Snapshot' });
 
 /** 项目模型费用概览；金额单位均为美元 */
@@ -112,6 +148,7 @@ export const TaskEventSchema = z.discriminatedUnion('type', [
   z.object({ seq: z.number().int(), type: z.literal('work_item.created'), createdAt: z.string(), payload: z.object({ workItem: WorkItemSchema, stages: z.array(StageTaskSchema) }) }),
   z.object({ seq: z.number().int(), type: z.literal('work_item.updated'), createdAt: z.string(), payload: z.object({ workItem: WorkItemSchema }) }),
   z.object({ seq: z.number().int(), type: z.literal('stage_task.updated'), createdAt: z.string(), payload: z.object({ stageTask: StageTaskSchema }) }),
+  z.object({ seq: z.number().int(), type: z.literal('escalation.updated'), createdAt: z.string(), payload: z.object({ escalation: EscalationSchema }) }),
 ]).meta({ id: 'TaskEvent' });
 
 /** SSE reset 事件：无法补发时发送，客户端应重新拉取快照 */
@@ -123,7 +160,8 @@ export const ResetEventSchema = z.object({
 /** 写入 components.schemas 的全部结构，顺序即文档中的顺序 */
 const SCHEMAS = [
   ErrorSchema, NewWorkItemSchema, WorkItemSchema, StageTaskSchema, WorkItemDetailSchema,
-  ProjectSummarySchema, SnapshotSchema, ProjectUsageSchema, StageLogSchema, TokenSchema, TaskEventSchema, ResetEventSchema,
+  ProjectSummarySchema, SnapshotSchema, ProjectUsageSchema, StageLogSchema, TokenSchema,
+  EscalationSchema, NetworkDenialSchema, EscalationDecisionSchema, TaskEventSchema, ResetEventSchema,
 ];
 
 /** OpenAPI 引用与常用响应片段的简写 */
@@ -134,7 +172,7 @@ const errors = {
   401: { description: '缺少或无效的管理员令牌', ...json('Error') },
 };
 
-const REQUEST_SCHEMAS = new Set<z.ZodType>([NewWorkItemSchema]);
+const REQUEST_SCHEMAS = new Set<z.ZodType>([NewWorkItemSchema, EscalationDecisionSchema]);
 
 function componentSchemas(): Record<string, unknown> {
   // Requests are described as clients send them (defaults optional), responses as the core returns them.
@@ -180,6 +218,24 @@ export function buildOpenApiDocument(version: string): Record<string, unknown> {
             { name: 'provider', in: 'path', required: true, schema: { type: 'string', enum: ['anthropic', 'openai'] } },
           ],
           responses: { 204: { description: '已解除' }, 401: errors[401], 404: { description: '没有该封禁', ...json('Error') } },
+        },
+      },
+      '/api/v1/escalations': {
+        get: {
+          summary: '越界请求列表（桌面端「需要我决定」）',
+          parameters: [{ name: 'status', in: 'query', required: false, schema: { type: 'string', enum: ['pending', 'approved', 'rejected'] } }],
+          responses: { 200: { description: '越界请求', content: { 'application/json': { schema: { type: 'object', properties: { escalations: { type: 'array', items: ref('Escalation') } }, required: ['escalations'] } } } }, 401: errors[401] },
+        },
+      },
+      '/api/v1/escalations/{id}/{decision}': {
+        post: {
+          summary: '批准（approve）或拒绝（reject）越界请求；批准后阶段重新开始，拒绝后任务停止',
+          parameters: [
+            { name: 'id', in: 'path', required: true, schema: { type: 'string' } },
+            { name: 'decision', in: 'path', required: true, schema: { type: 'string', enum: ['approve', 'reject'] } },
+          ],
+          requestBody: { required: false, ...json('EscalationDecision') },
+          responses: { 200: { description: '决定后的越界请求', ...json('Escalation') }, 401: errors[401], 404: { description: '不存在', ...json('Error') }, 409: { description: '已经决定过', ...json('Error') } },
         },
       },
       '/api/v1/stages/{id}/logs': {

@@ -8,7 +8,7 @@
 import { readFileSync } from 'node:fs';
 import { createServer, type IncomingMessage, type RequestListener, type Server, type ServerResponse } from 'node:http';
 import { createServer as createHttpsServer } from 'node:https';
-import { buildOpenApiDocument, NewWorkItemSchema } from './api-contract.js';
+import { buildOpenApiDocument, EscalationDecisionSchema, NewWorkItemSchema } from './api-contract.js';
 import { bearerToken, type AdminTokenStore } from './auth.js';
 import type { BudgetLedger } from './budget.js';
 import { MODEL_PROVIDERS, type ModelProvider, type ProjectConfig, type TaskCenterConfig } from './config.js';
@@ -140,11 +140,16 @@ export function createTaskCenterHandler(deps: TaskCenterApiDeps): RequestListene
   const projectIds = new Set(projects.map(project => project.id));
   const openApi = buildOpenApiDocument(API_VERSION);
 
-  /** 工作项详情（含全部阶段）；不存在时 404 */
+  /** 工作项详情（含全部阶段、越界请求与网络拒绝记录）；不存在时 404 */
   const workItemView = (id: string) => {
     const workItem = store.getWorkItem(id);
     if (!workItem) throw new HttpError(404, `工作项不存在: ${id}`);
-    return { ...workItem, stages: store.listStageTasks(id) };
+    return {
+      ...workItem,
+      stages: store.listStageTasks(id),
+      escalations: store.listEscalations({ workItemId: id }),
+      networkDenials: store.listNetworkDenials(id),
+    };
   };
 
   /** 路由分发；抛出的 HttpError 由外层统一转为错误响应 */
@@ -163,6 +168,25 @@ export function createTaskCenterHandler(deps: TaskCenterApiDeps): RequestListene
       return send(res, 200, { projects: projects.map(({ id, name }) => ({ id, name })) });
     }
     if (path === '/api/v1/snapshot' && method === 'GET') return send(res, 200, store.snapshot());
+
+    if (path === '/api/v1/escalations' && method === 'GET') {
+      const status = url.searchParams.get('status');
+      if (status && !['pending', 'approved', 'rejected'].includes(status)) throw new HttpError(400, `未知状态: ${status}`);
+      return send(res, 200, { escalations: store.listEscalations({ status: (status ?? undefined) as 'pending' | undefined }) });
+    }
+    const decision = /^\/api\/v1\/escalations\/([^/]+)\/(approve|reject)$/.exec(path);
+    if (decision && method === 'POST') {
+      const id = decodeURIComponent(decision[1]);
+      const existing = store.getEscalation(id);
+      if (!existing) throw new HttpError(404, `越界请求不存在: ${id}`);
+      if (existing.status !== 'pending') throw new HttpError(409, `越界请求已经${existing.status === 'approved' ? '批准' : '拒绝'}过`);
+      const raw = req.headers['content-length'] === '0' || !req.headers['content-type'] ? {} : await readJson(req);
+      const parsed = EscalationDecisionSchema.safeParse(raw);
+      if (!parsed.success) throw new HttpError(400, parsed.error.issues.map(issue => issue.message).join('；'));
+      const decided = store.decideEscalation(id, decision[2] === 'approve' ? 'approved' : 'rejected', parsed.data.note);
+      if (!decided) throw new HttpError(409, '越界请求已被并发决定');
+      return send(res, 200, decided);
+    }
 
     const logs = /^\/api\/v1\/stages\/([^/]+)\/logs$/.exec(path);
     if (logs && method === 'GET') {

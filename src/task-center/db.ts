@@ -162,6 +162,50 @@ export const MIGRATIONS: ReadonlyArray<{ version: number; sql: string }> = [
       ALTER TABLE work_items ADD COLUMN classification TEXT;
     `,
   },
+  {
+    version: 6,
+    sql: `
+      -- 越界请求：依赖代理拒绝的域名，或 Agent 主动申请；不会过期，等管理员批准或拒绝
+      CREATE TABLE escalations (
+        id TEXT PRIMARY KEY,
+        project_id TEXT NOT NULL,
+        work_item_id TEXT NOT NULL REFERENCES work_items (id),
+        stage_id TEXT NOT NULL REFERENCES stage_tasks (id),
+        attempt INTEGER NOT NULL,
+        kind TEXT NOT NULL CHECK (kind IN ('network', 'agent')),
+        -- network：被拒绝的主机名；agent：Agent 申请的事项摘要
+        subject TEXT NOT NULL,
+        detail TEXT,
+        status TEXT NOT NULL CHECK (status IN ('pending', 'approved', 'rejected')),
+        decision_note TEXT,
+        created_at TEXT NOT NULL,
+        decided_at TEXT
+      );
+      CREATE INDEX escalations_status ON escalations (status, created_at);
+      CREATE INDEX escalations_stage ON escalations (stage_id);
+
+      -- 依赖代理拒绝的每个目标，按尝试汇总次数，供任务详情展示
+      CREATE TABLE network_denials (
+        stage_id TEXT NOT NULL REFERENCES stage_tasks (id),
+        attempt INTEGER NOT NULL,
+        host TEXT NOT NULL,
+        port INTEGER NOT NULL,
+        count INTEGER NOT NULL,
+        first_at TEXT NOT NULL,
+        last_at TEXT NOT NULL,
+        PRIMARY KEY (stage_id, attempt, host, port)
+      );
+
+      -- 批准网络越界请求后，对该工作项开放的主机
+      CREATE TABLE network_grants (
+        work_item_id TEXT NOT NULL REFERENCES work_items (id),
+        host TEXT NOT NULL,
+        escalation_id TEXT NOT NULL,
+        created_at TEXT NOT NULL,
+        PRIMARY KEY (work_item_id, host)
+      );
+    `,
+  },
 ];
 
 /** 当前代码期望的结构版本 */

@@ -14,6 +14,8 @@ import { BudgetLedger } from './budget.js';
 import { DirectStageExecutor } from './classifier.js';
 import { DockerCli } from './docker.js';
 import { DockerStageExecutor, readStageLog } from './docker-executor.js';
+import { createEgressProxyServer } from './egress-proxy.js';
+import { ensureGateway } from './gateway.js';
 import { loadTaskCenterConfig } from './config.js';
 import { CoreLock } from './core-lock.js';
 import { openDatabase } from './db.js';
@@ -58,7 +60,8 @@ const agents = new AgentRegistry(config.agents, config.projects);
 const docker = new DockerCli();
 let dockerUnavailable: string | undefined;
 const checkDocker = async () => {
-  const reason = await docker.unavailableReason(config.worker.image);
+  // 运行时与镜像可用后，再确保内部网络与网关就绪；任何一步不行都视为自动执行不可用
+  const reason = await docker.unavailableReason(config.worker.image) ?? await ensureGateway(docker, config);
   if (reason !== dockerUnavailable) console.warn(`[task-center] ${reason ?? 'Docker Worker 已可用'}`);
   dockerUnavailable = reason;
 };
@@ -98,6 +101,19 @@ const proxy = createModelProxyServer({
     if (context.stageId) scheduler.pauseStage(context.stageId, reason);
   },
 });
+/** 依赖代理：Worker 的唯一出站通道，拒绝白名单外的域名并产生越界请求 */
+const egress = createEgressProxyServer({
+  store,
+  access: modelAccess,
+  projects: config.projects,
+  onPause: (context, reason) => {
+    console.warn(`[egress-proxy] 暂停 ${context.label ?? context.stageId}：${reason}`);
+    if (context.stageId) scheduler.pauseStage(context.stageId, reason);
+  },
+});
+egress.listen(config.egressProxy.port, config.egressProxy.host, () => {
+  console.log(`[task-center] 依赖代理已启动 http://${config.egressProxy.host}:${config.egressProxy.port}`);
+});
 proxy.listen(config.modelProxy.port, config.modelProxy.host, () => {
   console.log(`[task-center] 模型代理已启动 ${proxyOrigin}（价格表 ${config.pricing.length} 项）`);
 });
@@ -128,6 +144,8 @@ async function shutdown(signal: string): Promise<void> {
   server.closeAllConnections();
   proxy.close();
   proxy.closeAllConnections();
+  egress.close();
+  egress.closeAllConnections();
   await scheduler.stop();
   lock.release();
   db.close();

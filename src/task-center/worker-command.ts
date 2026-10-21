@@ -7,6 +7,7 @@
  */
 import type { AgentConfig, TaskCenterConfig } from './config.js';
 import type { ModelAccess } from './executor.js';
+import { GATEWAY_EGRESS_PORT, GATEWAY_MODEL_PORT } from './gateway.js';
 
 /** 容器内的提交身份：Worker 的提交与人的提交在历史里一眼可分 */
 export const WORKER_GIT_IDENTITY = { name: 'Agent OS Worker', email: 'worker@agent-os.local' };
@@ -17,24 +18,38 @@ export const WORKER_PROMPT_SUFFIX = [
   '工作约定：',
   '- 当前目录是该任务专属的 git worktree，只在这里修改文件；',
   '- 完成后用 git add 与 git commit 提交你的改动，提交说明写清楚改了什么；不要 push，也不要切换分支；',
+  '- 网络只能访问项目白名单内的依赖源；需要访问其他域名或进行其他越界操作时，运行 agent-os-escalate "一句话说明" "详细原因" 申请，提交后本次执行会暂停，批准后任务会重新开始；',
   '- 最后用一两句话总结结果。',
 ].join('\n');
 
-/** 把指向宿主机 127.0.0.1 的代理地址改写成容器可访问的主机名 */
-export function containerReachableUrl(url: string, proxyHost: string): string {
+/** 把宿主机视角的代理地址（127.0.0.1:端口/路径）改写为容器经网关访问的地址（网关:固定端口/路径） */
+export function viaGateway(url: string, gateway: string, port: number): string {
   const parsed = new URL(url);
-  parsed.hostname = proxyHost;
+  parsed.hostname = gateway;
+  parsed.port = String(port);
   return parsed.toString().replace(/\/$/, '');
 }
 
 /**
- * 容器的环境变量：只有代理地址与本次尝试的临时令牌，没有任何真实 API Key 或 GitHub 凭证。
+ * 容器的环境变量：只有经网关的代理地址与本次尝试的临时令牌，没有任何真实 API Key 或 GitHub 凭证。
  * @param access 调度器签发的模型访问入口（地址为宿主机视角）
+ * @param gateway 网关容器名
  */
-export function workerEnv(access: ModelAccess, proxyHost: string): Record<string, string> {
-  const anthropic = containerReachableUrl(access.anthropicBaseUrl, proxyHost);
-  const openai = containerReachableUrl(access.openaiBaseUrl, proxyHost);
+export function workerEnv(access: ModelAccess, gateway: string): Record<string, string> {
+  const anthropic = viaGateway(access.anthropicBaseUrl, gateway, GATEWAY_MODEL_PORT);
+  const openai = viaGateway(access.openaiBaseUrl, gateway, GATEWAY_MODEL_PORT);
+  /** 依赖代理：令牌放在代理 URL 的密码位，npm / pip / git / curl 都会带上 Proxy-Authorization */
+  const egress = `http://agent-os:${access.token}@${gateway}:${GATEWAY_EGRESS_PORT}`;
   return {
+    HTTP_PROXY: egress,
+    HTTPS_PROXY: egress,
+    http_proxy: egress,
+    https_proxy: egress,
+    // 访问网关本身（模型代理、越界申请）不走依赖代理
+    NO_PROXY: gateway,
+    no_proxy: gateway,
+    AGENT_OS_ESCALATION_URL: `http://${gateway}:${GATEWAY_EGRESS_PORT}/agent-os/escalations`,
+    AGENT_OS_TOKEN: access.token,
     ANTHROPIC_BASE_URL: anthropic,
     ANTHROPIC_API_KEY: access.token,
     OPENAI_BASE_URL: openai,

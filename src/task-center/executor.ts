@@ -31,6 +31,8 @@ export interface StageExecution {
   signal: AbortSignal;
   /** 调度器配置了模型代理时提供；CLI 的所有模型请求都应经由它 */
   modelAccess?: ModelAccess;
+  /** 管理员已批准的越界事项及说明，写进提示词，让重新开始的执行知道可以做什么 */
+  approvals?: string[];
   /** CLI 实时事件回调（工具调用、文本输出等） */
   onEvent?: (event: CliEvent) => void;
   /** 每当执行有任何输出时调用；调度器据此续租并判断静默超时 */
@@ -101,9 +103,10 @@ export interface StageExecutor {
 }
 
 /** 把工作项与阶段信息拼成交给 CLI 的提示词；首行「阶段：xxx」也被模拟 CLI 用来识别阶段 */
-export function stagePrompt(workItem: WorkItem, stage: StageTask, agent?: AgentConfig): string {
+export function stagePrompt(workItem: WorkItem, stage: StageTask, agent?: AgentConfig, approvals: string[] = []): string {
   return [
     ...(agent?.prompt ? [agent.prompt, ''] : []),
+    ...(approvals.length > 0 ? ['管理员已批准的越界事项：', ...approvals.map(item => `- ${item}`), ''] : []),
     `阶段：${stage.stageKey}`,
     `任务：${workItem.title}`,
     `目标：${workItem.goal}`,

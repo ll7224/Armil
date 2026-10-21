@@ -278,8 +278,11 @@ export class TaskScheduler {
       ? { token, anthropicBaseUrl: access.anthropicBaseUrl, openaiBaseUrl: access.openaiBaseUrl }
       : undefined;
 
+    /** 该阶段已获批准的越界事项，带进提示词 */
+    const approvals = this.store.listEscalations({ stageId: stage.id, status: 'approved' })
+      .map(escalation => `${escalation.kind === 'network' ? `访问 ${escalation.subject}` : escalation.subject}${escalation.decisionNote ? `（${escalation.decisionNote}）` : ''}`);
     const execution = {
-      workItem, stage, project, agent, signal: abort.signal, modelAccess,
+      workItem, stage, project, agent, signal: abort.signal, modelAccess, approvals,
       onActivity: () => { run.lastActivity = Date.now(); },
     };
     try {

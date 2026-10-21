@@ -101,8 +101,8 @@ export class DockerStageExecutor implements StageExecutor {
     if (!modelAccess) throw new Error('Worker 需要经模型代理访问模型，但调度器未配置模型代理');
     const key = attemptKey(stage);
     const workspace = await this.workspaces.prepare(project.id, project.workspaceDir, project.baseRef ?? 'HEAD', workItem.id, key);
-    const env = workerEnv(modelAccess, this.options.worker.proxyHost);
-    const prompt = stagePrompt(workItem, stage, agent) + WORKER_PROMPT_SUFFIX;
+    const env = workerEnv(modelAccess, this.options.worker.gatewayName);
+    const prompt = stagePrompt(workItem, stage, agent, execution.approvals) + WORKER_PROMPT_SUFFIX;
     const record: AttemptRecord = {
       container: `aos-${key}`,
       engine: agent.engine,
@@ -129,6 +129,8 @@ export class DockerStageExecutor implements StageExecutor {
         { host: workspace.worktree, container: workspace.worktree },
       ],
       workdir: workspace.worktree,
+      // 只接入内部网络：没有外网路由，出站只能经网关到核心的模型代理与依赖代理
+      network: this.options.worker.internalNetwork,
       env,
       command: this.commandFor(agent, prompt, this.options.worker, env.OPENAI_BASE_URL),
       memory: this.options.worker.memory,
