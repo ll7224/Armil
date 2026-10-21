@@ -18,7 +18,7 @@ export const WorkItemSchema = z.object({
   title: z.string(),
   goal: z.string(),
   background: z.string().optional(),
-  status: z.enum(['pending', 'running', 'completed', 'failed']),
+  status: z.enum(['pending', 'running', 'needs_attention', 'completed', 'failed']),
   createdAt: z.string(),
   updatedAt: z.string(),
 }).meta({ id: 'WorkItem' });
@@ -29,12 +29,13 @@ export const StageTaskSchema = z.object({
   seq: z.number().int(),
   stageKey: z.string(),
   capability: z.string(),
-  status: z.enum(['blocked', 'ready', 'claimed', 'completed', 'failed']),
+  status: z.enum(['blocked', 'ready', 'claimed', 'needs_attention', 'completed', 'failed']),
   owner: z.string().optional(),
   leaseExpiresAt: z.number().int().optional().describe('毫秒时间戳；续租不产生事件，看板上的值可能滞后'),
   attempts: z.number().int(),
   result: z.string().optional(),
   error: z.string().optional(),
+  attentionReason: z.string().optional().describe('needs_attention 时的原因，例如重启时无法确认执行结果'),
   createdAt: z.string(),
   updatedAt: z.string(),
 }).meta({ id: 'StageTask' });

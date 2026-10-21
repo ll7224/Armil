@@ -4,7 +4,11 @@
   "executor": "mock",
   "pollIntervalMs": 1000,
   "leaseMs": 90000,
+  "concurrency": { "global": 2 },
+  "maxStageAttempts": 3,
+  "eventRetention": 10000,
   "projects": [
-    { "id": "sandbox-a", "name": "沙箱仓库 A", "workspaceDir": "." }
+    { "id": "sandbox-a", "name": "沙箱仓库 A", "workspaceDir": ".", "maxConcurrency": 1 },
+    { "id": "sandbox-b", "name": "沙箱仓库 B", "workspaceDir": ".", "maxConcurrency": 1 }
   ]
 }

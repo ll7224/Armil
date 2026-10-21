@@ -6,6 +6,7 @@ const ProjectSchema = z.object({
   id: z.string().regex(/^[a-z0-9][a-z0-9-]*$/, '项目 id 只能包含小写字母、数字和连字符'),
   name: z.string().min(1),
   workspaceDir: z.string().min(1),
+  maxConcurrency: z.number().int().min(1).default(1),
 });
 
 export function isLoopbackHost(host: string): boolean {
@@ -23,6 +24,8 @@ const TaskCenterConfigSchema = z.object({
   executor: z.enum(['mock']).default('mock'),
   pollIntervalMs: z.number().int().min(50).default(1_000),
   leaseMs: z.number().int().min(1_000).default(90_000),
+  concurrency: z.object({ global: z.number().int().min(1).default(2) }).default({}),
+  maxStageAttempts: z.number().int().min(1).default(3),
   projects: z.array(ProjectSchema).min(1),
 }).superRefine((config, ctx) => {
   if (!isLoopbackHost(config.listen.host) && !config.listen.tls) {

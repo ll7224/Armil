@@ -2,8 +2,8 @@ import { randomUUID } from 'node:crypto';
 import type { DatabaseSync } from 'node:sqlite';
 import { STAGE_TEMPLATES, type StageTemplateId } from './templates.js';
 
-export type WorkItemStatus = 'pending' | 'running' | 'completed' | 'failed';
-export type StageTaskStatus = 'blocked' | 'ready' | 'claimed' | 'completed' | 'failed';
+export type WorkItemStatus = 'pending' | 'running' | 'needs_attention' | 'completed' | 'failed';
+export type StageTaskStatus = 'blocked' | 'ready' | 'claimed' | 'needs_attention' | 'completed' | 'failed';
 
 export interface WorkItem {
   id: string;
@@ -29,6 +29,7 @@ export interface StageTask {
   attempts: number;
   result?: string;
   error?: string;
+  attentionReason?: string;
   createdAt: string;
   updatedAt: string;
 }
@@ -82,6 +83,7 @@ function toStageTask(row: Row): StageTask {
     attempts: row.attempts as number,
     ...(row.result != null ? { result: row.result as string } : {}),
     ...(row.error != null ? { error: row.error as string } : {}),
+    ...(row.attention_reason != null ? { attentionReason: row.attention_reason as string } : {}),
     createdAt: row.created_at as string,
     updatedAt: row.updated_at as string,
   };
@@ -164,15 +166,63 @@ export class TaskStore {
     return claimed ? this.getStageTask(stageId) : undefined;
   }
 
-  claimNext(owner: string, leaseMs: number): StageTask | undefined {
+  /**
+   * Claims the oldest ready stage, optionally within one project. Expired claims are not taken here:
+   * they go through `listInterruptedClaims` so the executor can inspect what the old attempt left behind.
+   */
+  claimNext(owner: string, leaseMs: number, projectId?: string): StageTask | undefined {
     const candidates = this.db.prepare(`
-      SELECT id FROM stage_tasks WHERE ${CLAIMABLE} ORDER BY created_at, seq LIMIT 10
-    `).all({ now: this.now() }) as Array<{ id: string }>;
+      SELECT s.id FROM stage_tasks s JOIN work_items w ON w.id = s.work_item_id
+      WHERE s.status = 'ready' AND (:project IS NULL OR w.project_id = :project)
+      ORDER BY s.created_at, s.seq LIMIT 10
+    `).all({ project: projectId ?? null }) as Array<{ id: string }>;
     for (const { id } of candidates) {
       const claimed = this.claimStage(id, owner, leaseMs);
       if (claimed) return claimed;
     }
     return undefined;
+  }
+
+  /** Claims held by another (dead) core instance, or whose lease lapsed without this core noticing. */
+  listInterruptedClaims(currentOwner: string): StageTask[] {
+    const rows = this.db.prepare(`
+      SELECT * FROM stage_tasks
+      WHERE status = 'claimed' AND (owner IS NOT ? OR lease_expires_at < ?)
+      ORDER BY created_at, seq
+    `).all(currentOwner, this.now()) as Row[];
+    return rows.map(toStageTask);
+  }
+
+  /** Puts an interrupted stage back in the queue; the next claim counts as a new attempt. */
+  releaseStage(stageId: string, expectedOwner: string): boolean {
+    const at = new Date(this.now()).toISOString();
+    let released = false;
+    this.transaction(() => {
+      const { changes } = this.db.prepare(`
+        UPDATE stage_tasks SET status = 'ready', owner = NULL, lease_expires_at = NULL, updated_at = ?
+        WHERE id = ? AND owner = ? AND status = 'claimed'
+      `).run(at, stageId, expectedOwner);
+      released = changes === 1;
+      if (released) this.appendEvent('stage_task.updated', { stageTask: this.getStageTask(stageId)! }, at);
+    });
+    return released;
+  }
+
+  markNeedsAttention(stageId: string, expectedOwner: string, reason: string): boolean {
+    const at = new Date(this.now()).toISOString();
+    let marked = false;
+    this.transaction(() => {
+      const { changes } = this.db.prepare(`
+        UPDATE stage_tasks SET status = 'needs_attention', attention_reason = ?, lease_expires_at = NULL, updated_at = ?
+        WHERE id = ? AND owner = ? AND status = 'claimed'
+      `).run(reason, at, stageId, expectedOwner);
+      marked = changes === 1;
+      if (!marked) return;
+      const stage = this.getStageTask(stageId)!;
+      this.appendEvent('stage_task.updated', { stageTask: stage }, at);
+      this.setWorkItemStatus(stage.workItemId, 'needs_attention', at);
+    });
+    return marked;
   }
 
   renewLease(stageId: string, owner: string, leaseMs: number): boolean {

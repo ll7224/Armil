@@ -12,8 +12,15 @@ export interface StageExecution {
   onEvent?: (event: CliEvent) => void;
 }
 
+/** What a previous, interrupted attempt left behind, as judged by the executor that ran it. */
+export type InterruptedAttempt =
+  | { kind: 'restart' }
+  | { kind: 'completed'; output: string }
+  | { kind: 'unknown'; reason: string };
+
 export interface StageExecutor {
   run(execution: StageExecution): Promise<{ output: string }>;
+  inspectInterrupted(stage: StageTask, project: ProjectConfig): Promise<InterruptedAttempt>;
 }
 
 export function stagePrompt(workItem: WorkItem, stage: StageTask): string {
@@ -25,11 +32,23 @@ export function stagePrompt(workItem: WorkItem, stage: StageTask): string {
   ].join('\n');
 }
 
+export interface CliStageExecutorOptions {
+  timeoutMs?: number;
+  /** Only an executor that cannot touch the workspace may blindly rerun an interrupted stage. */
+  sideEffectFree?: boolean;
+}
+
 export class CliStageExecutor implements StageExecutor {
   constructor(
     private readonly adapterFor: (stage: StageTask) => CliAdapter,
-    private readonly timeoutMs?: number,
+    private readonly options: CliStageExecutorOptions = {},
   ) {}
+
+  async inspectInterrupted(): Promise<InterruptedAttempt> {
+    return this.options.sideEffectFree
+      ? { kind: 'restart' }
+      : { kind: 'unknown', reason: '核心重启时该阶段正在执行，CLI 可能已修改工作区，无法确认执行结果' };
+  }
 
   async run({ workItem, stage, project, signal, onEvent }: StageExecution): Promise<{ output: string }> {
     const result = await runCli({
@@ -37,7 +56,7 @@ export class CliStageExecutor implements StageExecutor {
       prompt: stagePrompt(workItem, stage),
       cwd: project.workspaceDir,
       signal,
-      timeoutMs: this.timeoutMs,
+      timeoutMs: this.options.timeoutMs,
       allowedTools: [],
       onEvent,
     });
@@ -83,5 +102,5 @@ export class MockCliAdapter implements CliAdapter {
 
 export function createMockExecutor(stepDelayMs?: number): StageExecutor {
   const adapter = new MockCliAdapter(stepDelayMs);
-  return new CliStageExecutor(() => adapter);
+  return new CliStageExecutor(() => adapter, { sideEffectFree: true });
 }
