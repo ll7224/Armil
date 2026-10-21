@@ -166,16 +166,19 @@ export function createModelProxyServer(deps: ModelProxyDeps): Server {
   /** 价格表索引：`厂商/模型` → 单价 */
   const prices = new Map(deps.config.pricing.map(price => [`${price.provider}/${price.model}`, price]));
 
-  /** 解析项目在该厂商下的上游；未配置或 Key 缺失时拒绝（错误信息只提环境变量名，不提值） */
-  function upstreamFor(project: ProjectConfig, provider: ModelProvider): { baseUrl: string; apiKey: string } {
+  /**
+   * 解析项目在该厂商下的上游；未配置或 Key 缺失属于可修复的配置问题，拒绝并暂停阶段（而不是让任务失败）。
+   * 错误信息只提环境变量名，不提值。
+   */
+  function upstreamFor(context: ModelAccessContext, project: ProjectConfig, provider: ModelProvider): { baseUrl: string; apiKey: string } {
     const upstream = project.models[provider];
-    if (!upstream) throw new ProxyDenied(403, 'provider_not_configured', `项目 ${project.id} 未配置 ${provider} 上游`);
+    if (!upstream) deny(context, 403, 'provider_not_configured', `项目 ${project.id} 未配置 ${provider} 上游`, true);
     const apiKey = env[upstream.apiKeyEnv];
-    if (!apiKey) throw new ProxyDenied(403, 'api_key_missing', `环境变量 ${upstream.apiKeyEnv} 未设置，无法调用 ${provider}`);
+    if (!apiKey) deny(context, 403, 'api_key_missing', `环境变量 ${upstream.apiKeyEnv} 未设置，无法调用 ${provider}`, true);
     return { baseUrl: upstream.baseUrl ?? DEFAULT_PROVIDER_BASE_URLS[provider], apiKey };
   }
 
-  /** 拒绝并（对预算 / 计量类原因）通知调度器暂停阶段 */
+  /** 拒绝请求；pause 为 true 时（预算、计量、配置类原因）同时通知调度器暂停阶段，等待管理员处理 */
   function deny(context: ModelAccessContext, status: number, kind: string, reason: string, pause: boolean): never {
     if (pause) deps.onPause?.(context, reason);
     throw new ProxyDenied(status, kind, reason);
@@ -192,7 +195,7 @@ export function createModelProxyServer(deps: ModelProxyDeps): Server {
     if (!project) throw new ProxyDenied(403, 'project_not_configured', `项目未配置: ${context.projectId}`);
 
     const { provider } = route;
-    const upstream = upstreamFor(project, provider);
+    const upstream = upstreamFor(context, project, provider);
     const body = await readBody(req);
     const facts = requestFacts(provider, body);
     const model = facts.model ?? '';

@@ -7,8 +7,8 @@
 import { ClaudeAdapter } from '../cli/claude-adapter.js';
 import { runCli } from '../cli/runner.js';
 import type { CliAdapter, CliEvent } from '../cli/types.js';
-import type { ProjectConfig } from './config.js';
-import type { StageTask, WorkItem } from './store.js';
+import type { AgentConfig, ProjectConfig } from './config.js';
+import type { StageFollowUp, StageTask, WorkItem } from './store.js';
 
 /** 一次执行尝试可用的模型代理入口：CLI 只拿到临时令牌，拿不到真实 API Key */
 export interface ModelAccess {
@@ -25,6 +25,8 @@ export interface StageExecution {
   workItem: WorkItem;
   stage: StageTask;
   project: ProjectConfig;
+  /** 调度器为该阶段挑选的 Agent，决定引擎、模型与角色提示 */
+  agent: AgentConfig;
   /** 停机、失去租约或被暂停时触发，执行器应尽快结束 */
   signal: AbortSignal;
   /** 调度器配置了模型代理时提供；CLI 的所有模型请求都应经由它 */
@@ -58,16 +60,25 @@ export type InterruptedAttempt =
   | { kind: 'completed'; output: string }
   | { kind: 'unknown'; reason: string };
 
+/** 阶段执行结果 */
+export interface StageResult {
+  /** 阶段输出，写入 stage.result */
+  output: string;
+  /** 后续安排（例如分类后追加的阶段），与完成阶段在同一事务内写入 */
+  followUp?: StageFollowUp;
+}
+
 export interface StageExecutor {
-  /** 执行阶段并返回输出；抛错视为阶段失败 */
-  run(execution: StageExecution): Promise<{ output: string }>;
+  /** 执行阶段并返回结果；抛错视为阶段失败 */
+  run(execution: StageExecution): Promise<StageResult>;
   /** 核心重启或租约过期后，判断上一次尝试如何收尾 */
-  inspectInterrupted(stage: StageTask, project: ProjectConfig): Promise<InterruptedAttempt>;
+  inspectInterrupted(stage: StageTask, project: ProjectConfig, agent?: AgentConfig): Promise<InterruptedAttempt>;
 }
 
 /** 把工作项与阶段信息拼成交给 CLI 的提示词；首行「阶段：xxx」也被模拟 CLI 用来识别阶段 */
-export function stagePrompt(workItem: WorkItem, stage: StageTask): string {
+export function stagePrompt(workItem: WorkItem, stage: StageTask, agent?: AgentConfig): string {
   return [
+    ...(agent?.prompt ? [agent.prompt, ''] : []),
     `阶段：${stage.stageKey}`,
     `任务：${workItem.title}`,
     `目标：${workItem.goal}`,
@@ -98,11 +109,11 @@ export class CliStageExecutor implements StageExecutor {
       : { kind: 'unknown', reason: '核心重启时该阶段正在执行，CLI 可能已修改工作区，无法确认执行结果' };
   }
 
-  async run({ workItem, stage, project, signal, modelAccess, onEvent }: StageExecution): Promise<{ output: string }> {
+  async run({ workItem, stage, project, agent, signal, modelAccess, onEvent }: StageExecution): Promise<StageResult> {
     const result = await runCli({
       env: modelAccess ? modelAccessEnv(modelAccess) : undefined,
       adapter: this.adapterFor(stage),
-      prompt: stagePrompt(workItem, stage),
+      prompt: stagePrompt(workItem, stage, agent),
       cwd: project.workspaceDir,
       signal,
       timeoutMs: this.options.timeoutMs,
@@ -156,4 +167,25 @@ export class MockCliAdapter implements CliAdapter {
 export function createMockExecutor(stepDelayMs?: number): StageExecutor {
   const adapter = new MockCliAdapter(stepDelayMs);
   return new CliStageExecutor(() => adapter, { sideEffectFree: true });
+}
+
+/**
+ * 按 Agent 引擎分派到对应执行器：direct 走核心直连 API，claude-code / codex 走 CLI。
+ * 调度器只持有这一个执行器。
+ */
+export class RoutingExecutor implements StageExecutor {
+  constructor(private readonly byEngine: { direct: StageExecutor; cli: StageExecutor }) {}
+
+  private target(agent: AgentConfig): StageExecutor {
+    return agent.engine === 'direct' ? this.byEngine.direct : this.byEngine.cli;
+  }
+
+  run(execution: StageExecution): Promise<StageResult> {
+    return this.target(execution.agent).run(execution);
+  }
+
+  /** 中断核对时也按「上次执行该阶段的 Agent」的引擎分派；找不到 Agent 时按 CLI 处理（最保守） */
+  inspectInterrupted(stage: StageTask, project: ProjectConfig, agent?: AgentConfig): Promise<InterruptedAttempt> {
+    return (agent ? this.target(agent) : this.byEngine.cli).inspectInterrupted(stage, project, agent);
+  }
 }

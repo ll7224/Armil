@@ -6,6 +6,7 @@ import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { openDatabase, LATEST_SCHEMA_VERSION, MIGRATIONS } from '../src/task-center/db.ts';
 import { CoreLock } from '../src/task-center/core-lock.ts';
+import { AgentRegistry } from '../src/task-center/agents.ts';
 import { TaskStore } from '../src/task-center/store.ts';
 import { TaskScheduler } from '../src/task-center/scheduler.ts';
 import { createMockExecutor } from '../src/task-center/executor.ts';
@@ -18,6 +19,16 @@ import { WorkItemDetailSchema, SnapshotSchema, TaskEventSchema, ResetEventSchema
 const project = { id: 'sandbox-a', name: '沙箱 A', workspaceDir: process.cwd(), maxConcurrency: 1 };
 const leaseMs = 90_000;
 
+/** 测试用 Agent：能执行全部能力、参与两个测试项目，并发足够大以免干扰调度相关断言 */
+const testAgents = new AgentRegistry([{
+  id: 'worker', role: '万能测试员', capabilities: ['classify', 'test', 'report', 'develop', 'product'],
+  engine: 'claude-code', provider: 'anthropic', model: 'claude-test', skills: [],
+  projects: ['sandbox-a', 'sandbox-b'], maxConcurrency: 99,
+}], [
+  { id: 'sandbox-a', name: 'A', workspaceDir: process.cwd(), maxConcurrency: 1, models: {} },
+  { id: 'sandbox-b', name: 'B', workspaceDir: process.cwd(), maxConcurrency: 1, models: {} },
+]);
+
 function tempDbPath(t) {
   const dir = mkdtempSync(join(tmpdir(), 'task-center-'));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
@@ -29,7 +40,7 @@ function newWorkItem(store) {
 }
 
 function scheduler(store, executor = createMockExecutor(1), owner = 'core-test') {
-  return new TaskScheduler(store, executor, [project], { owner, leaseMs, pollIntervalMs: 10 });
+  return new TaskScheduler(store, executor, [project], { agents: testAgents, owner, leaseMs, pollIntervalMs: 10 });
 }
 
 function serve(t, db, options = {}) {
@@ -112,15 +123,16 @@ test('a manually published work item runs claim → execute → complete through
   t.after(() => db.close());
   const store = new TaskStore(db);
   const item = newWorkItem(store);
-  assert.deepEqual(store.listStageTasks(item.id).map(s => s.status), ['ready', 'blocked', 'blocked']);
+  assert.deepEqual(store.listStageTasks(item.id).map(s => s.status), ['ready', 'blocked']);
 
   const runner = scheduler(store);
   await runner.runUntilIdle();
 
   assert.equal(store.getWorkItem(item.id).status, 'completed');
   const stages = store.listStageTasks(item.id);
-  assert.deepEqual(stages.map(s => s.status), ['completed', 'completed', 'completed']);
-  assert.deepEqual(stages.map(s => s.result), ['模拟执行完成：classify', '模拟执行完成：test', '模拟执行完成：report']);
+  assert.deepEqual(stages.map(s => s.status), ['completed', 'completed']);
+  assert.deepEqual(stages.map(s => s.result), ['模拟执行完成：test', '模拟执行完成：report']);
+  assert.ok(stages.every(s => s.agentId === 'worker'));
   assert.ok(stages.every(s => s.attempts === 1 && s.leaseExpiresAt === undefined));
 });
 
@@ -169,7 +181,7 @@ test('a failing stage fails the work item and leaves later stages blocked', asyn
   await scheduler(store, failing).runUntilIdle();
   assert.equal(store.getWorkItem(item.id).status, 'failed');
   const stages = store.listStageTasks(item.id);
-  assert.deepEqual(stages.map(s => s.status), ['failed', 'blocked', 'blocked']);
+  assert.deepEqual(stages.map(s => s.status), ['failed', 'blocked']);
   assert.equal(stages[0].error, 'CLI 退出码 1');
 });
 
@@ -181,13 +193,13 @@ test('HTTP API publishes a work item and still reports the real state after a co
 
   const created = await fetch(`${base}/api/v1/work-items`, authed(token, {
     method: 'POST',
-    body: JSON.stringify({ projectId: project.id, title: '冒烟测试', goal: '确认首页可访问' }),
+    body: JSON.stringify({ projectId: project.id, template: 'standalone-test', title: '冒烟测试', goal: '确认首页可访问' }),
   }));
   assert.equal(created.status, 201);
   const body = WorkItemDetailSchema.parse(await created.json());
   const { id, template, stages } = body;
   assert.equal(template, 'standalone-test');
-  assert.equal(stages.length, 3);
+  assert.equal(stages.length, 2);
 
   const runner = scheduler(store);
   await runner.runUntilIdle();
@@ -205,7 +217,7 @@ test('HTTP API publishes a work item and still reports the real state after a co
 
   const fetched = WorkItemDetailSchema.parse(await (await fetch(`${base}/api/v1/work-items/${id}`, authed(token))).json());
   assert.equal(fetched.status, 'completed');
-  assert.deepEqual(fetched.stages.map(s => s.status), ['completed', 'completed', 'completed']);
+  assert.deepEqual(fetched.stages.map(s => s.status), ['completed', 'completed']);
   const list = await (await fetch(`${base}/api/v1/work-items?projectId=${project.id}`, authed(token))).json();
   assert.deepEqual(list.workItems.map(w => w.id), [id]);
 });
@@ -321,7 +333,9 @@ test('SSE replays exactly the events after Last-Event-ID, then streams live ones
     if (event.type === 'work_item.updated') Object.assign(board.get(event.payload.workItem.id), event.payload.workItem);
     if (event.type === 'stage_task.updated') {
       const item = board.get(event.payload.stageTask.workItemId);
-      item.stages = item.stages.map(stage => stage.id === event.payload.stageTask.id ? event.payload.stageTask : stage);
+      // 有则更新、无则插入（分类后追加的阶段首次出现就是 stage_task.updated）
+      const others = item.stages.filter(stage => stage.id !== event.payload.stageTask.id);
+      item.stages = [...others, event.payload.stageTask].sort((a, b) => a.seq - b.seq);
     }
   }
   assert.deepEqual([...board.values()], store.snapshot().workItems);
@@ -417,10 +431,10 @@ test('projects are served round-robin, so one backlog cannot starve another', as
   for (let i = 0; i < 3; i++) publish(store, projectB.id, `B${i}`);
 
   const executor = gatedExecutor();
-  const runner = new TaskScheduler(store, executor, [project, projectB], { owner: 'core', leaseMs, pollIntervalMs: 10, globalConcurrency: 1 });
+  const runner = new TaskScheduler(store, executor, [project, projectB], { agents: testAgents, owner: 'core', leaseMs, pollIntervalMs: 10, globalConcurrency: 1 });
   await executor.drain(runner);
 
-  assert.equal(executor.order.length, 18);
+  assert.equal(executor.order.length, 12);
   assert.deepEqual(executor.order.slice(0, 6), ['sandbox-a', 'sandbox-b', 'sandbox-a', 'sandbox-b', 'sandbox-a', 'sandbox-b']);
   assert.ok(store.listWorkItems().every(item => item.status === 'completed'));
 });
@@ -433,7 +447,7 @@ test('project and global concurrency limits both hold', async t => {
   for (let i = 0; i < 4; i++) { publish(store, wide.id); publish(store, projectB.id); }
 
   const executor = gatedExecutor();
-  const runner = new TaskScheduler(store, executor, [wide, projectB], { owner: 'core', leaseMs, pollIntervalMs: 10, globalConcurrency: 3 });
+  const runner = new TaskScheduler(store, executor, [wide, projectB], { agents: testAgents, owner: 'core', leaseMs, pollIntervalMs: 10, globalConcurrency: 3 });
   await runner.tick();
   assert.deepEqual(runner.running.map(r => r.projectId).sort(), ['sandbox-a', 'sandbox-a', 'sandbox-b']);
   await executor.drain(runner);
@@ -443,7 +457,7 @@ test('project and global concurrency limits both hold', async t => {
 
   const tight = gatedExecutor();
   for (let i = 0; i < 2; i++) { publish(store, wide.id); publish(store, projectB.id); }
-  const capped = new TaskScheduler(store, tight, [wide, projectB], { owner: 'core', leaseMs, pollIntervalMs: 10, globalConcurrency: 2 });
+  const capped = new TaskScheduler(store, tight, [wide, projectB], { agents: testAgents, owner: 'core', leaseMs, pollIntervalMs: 10, globalConcurrency: 2 });
   await capped.tick();
   assert.deepEqual(capped.running.map(r => r.projectId).sort(), ['sandbox-a', 'sandbox-b'], 'global cap shared fairly');
   await tight.drain(capped);
@@ -459,7 +473,7 @@ test('claims left by another core are recovered through inspection and never end
   // Lease still 90 s in the future: the core lock guarantees core-old is dead, so there is no need to wait.
   assert.ok(store.claimStage(stage.id, 'core-old', leaseMs));
 
-  const runner = new TaskScheduler(store, createMockExecutor(1), [project], { owner: 'core-new', leaseMs, pollIntervalMs: 10 });
+  const runner = new TaskScheduler(store, createMockExecutor(1), [project], { agents: testAgents, owner: 'core-new', leaseMs, pollIntervalMs: 10 });
   await runner.tick();
   assert.deepEqual(runner.running.map(r => r.stageId), [stage.id], 'released and reclaimed in the same tick');
   assert.equal(store.getStageTask(stage.id).owner, 'core-new');
@@ -470,7 +484,7 @@ test('claims left by another core are recovered through inspection and never end
   assert.equal(recovered.status, 'completed');
   assert.equal(recovered.attempts, 2);
   assert.equal(store.completeStage(stage.id, 'core-old', 'late'), false, 'the old owner cannot overwrite the result');
-  assert.equal(store.getStageTask(stage.id).result, '模拟执行完成：classify');
+  assert.equal(store.getStageTask(stage.id).result, '模拟执行完成：test');
   assert.equal(store.getWorkItem(item.id).status, 'completed');
 });
 
@@ -480,14 +494,14 @@ test('core restart mid-execution: side-effect-free stages resume, completed stag
   const store1 = new TaskStore(first);
   const item = publish(store1, project.id);
   const executor = gatedExecutor();
-  const crashed = new TaskScheduler(store1, executor, [project], { owner: 'core-1', leaseMs, pollIntervalMs: 10 });
+  const crashed = new TaskScheduler(store1, executor, [project], { agents: testAgents, owner: 'core-1', leaseMs, pollIntervalMs: 10 });
 
   executor.pending.length = 0;
   await crashed.tick();
-  executor.pending.shift()();                       // classify finishes
+  executor.pending.shift()();                       // test 阶段完成
   await new Promise(resolve => setImmediate(resolve));
   await new Promise(resolve => setImmediate(resolve));
-  assert.equal(store1.listStageTasks(item.id)[1].status, 'claimed', 'test stage is mid-execution');
+  assert.equal(store1.listStageTasks(item.id)[1].status, 'claimed', 'report stage is mid-execution');
   // Kill the core: stop() aborts the run but, like a crash, leaves the claim (lease 90 s in the future) behind.
   await crashed.stop();
   first.close();
@@ -496,13 +510,13 @@ test('core restart mid-execution: side-effect-free stages resume, completed stag
   const second = openDatabase(path).db;
   t.after(() => second.close());
   const store2 = new TaskStore(second);
-  const restarted = new TaskScheduler(store2, executor, [project], { owner: 'core-2', leaseMs, pollIntervalMs: 10 });
+  const restarted = new TaskScheduler(store2, executor, [project], { agents: testAgents, owner: 'core-2', leaseMs, pollIntervalMs: 10 });
   await executor.drain(restarted);
 
   const stages = store2.listStageTasks(item.id);
-  assert.deepEqual(stages.map(s => s.status), ['completed', 'completed', 'completed']);
-  assert.deepEqual(stages.map(s => executor.executions.get(s.id)), [1, 2, 1], 'only the interrupted stage ran again');
-  assert.deepEqual(stages.map(s => s.attempts), [1, 2, 1]);
+  assert.deepEqual(stages.map(s => s.status), ['completed', 'completed']);
+  assert.deepEqual(stages.map(s => executor.executions.get(s.id)), [1, 2], 'only the interrupted stage ran again');
+  assert.deepEqual(stages.map(s => s.attempts), [1, 2]);
   assert.ok(stages.every(s => s.owner === 'core-2' || s.seq === 0));
 });
 
@@ -519,7 +533,7 @@ test('core restart mid-execution: a stage with possible side effects goes to nee
     run: async () => { ran++; return { output: 'x' }; },
     inspectInterrupted: async () => ({ kind: 'unknown', reason: '无法确认执行结果' }),
   };
-  await new TaskScheduler(store, cautious, [project], { owner: 'core-live', leaseMs, pollIntervalMs: 10 }).runUntilIdle();
+  await new TaskScheduler(store, cautious, [project], { agents: testAgents, owner: 'core-live', leaseMs, pollIntervalMs: 10 }).runUntilIdle();
 
   assert.equal(ran, 0, 'nothing is executed again');
   const marked = store.getStageTask(stage.id);
@@ -542,9 +556,9 @@ test('an executor reporting a finished attempt is backfilled instead of rerun', 
     run: async ({ stage: s }) => { runs.push(s.stageKey); return { output: 'ok' }; },
     inspectInterrupted: async () => ({ kind: 'completed', output: '已从产物回填' }),
   };
-  await new TaskScheduler(store, backfilling, [project], { owner: 'core-live', leaseMs, pollIntervalMs: 10 }).runUntilIdle();
+  await new TaskScheduler(store, backfilling, [project], { agents: testAgents, owner: 'core-live', leaseMs, pollIntervalMs: 10 }).runUntilIdle();
   assert.equal(store.getStageTask(stage.id).result, '已从产物回填');
-  assert.deepEqual(runs, ['test', 'report']);
+  assert.deepEqual(runs, ['report']);
 });
 
 test('a stage interrupted too many times stops retrying', async t => {
@@ -557,7 +571,7 @@ test('a stage interrupted too many times stops retrying', async t => {
     store.claimStage(stage.id, `core-${i}`, leaseMs);
     now += leaseMs + 1;
   }
-  await new TaskScheduler(store, createMockExecutor(1), [project], { owner: 'core-live', leaseMs, pollIntervalMs: 10, maxStageAttempts: 3 }).tick();
+  await new TaskScheduler(store, createMockExecutor(1), [project], { agents: testAgents, owner: 'core-live', leaseMs, pollIntervalMs: 10, maxStageAttempts: 3 }).tick();
   assert.equal(store.getStageTask(stage.id).status, 'needs_attention');
   assert.match(store.getStageTask(stage.id).attentionReason, /超过自动重试上限 3/);
 });
@@ -621,7 +635,7 @@ test('an own claim whose lease lapsed without this core running it is recovered 
   const [stage] = store.listStageTasks(publish(store, project.id).id);
   store.claimStage(stage.id, 'core-self', leaseMs);
 
-  const runner = new TaskScheduler(store, createMockExecutor(1), [project], { owner: 'core-self', leaseMs, pollIntervalMs: 10 });
+  const runner = new TaskScheduler(store, createMockExecutor(1), [project], { agents: testAgents, owner: 'core-self', leaseMs, pollIntervalMs: 10 });
   await runner.tick();
   assert.equal(runner.running.length, 0, 'own unexpired claim is trusted');
   now += leaseMs + 1;

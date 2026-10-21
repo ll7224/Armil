@@ -8,12 +8,14 @@
 import 'dotenv/config';
 import { randomUUID } from 'node:crypto';
 import { join } from 'node:path';
+import { AgentRegistry } from './agents.js';
 import { AdminTokenStore } from './auth.js';
 import { BudgetLedger } from './budget.js';
+import { DirectStageExecutor } from './classifier.js';
 import { loadTaskCenterConfig } from './config.js';
 import { CoreLock } from './core-lock.js';
 import { openDatabase } from './db.js';
-import { createMockExecutor } from './executor.js';
+import { createMockExecutor, RoutingExecutor } from './executor.js';
 import { createTaskCenterServer } from './http.js';
 import { createModelProxyServer, ModelAccessRegistry } from './model-proxy.js';
 import { TaskScheduler } from './scheduler.js';
@@ -46,8 +48,14 @@ const pruneTimer = setInterval(pruneEvents, 60 * 60 * 1000);
 const ledger = new BudgetLedger(db, config);
 const modelAccess = new ModelAccessRegistry();
 const proxyOrigin = `http://${config.modelProxy.host}:${config.modelProxy.port}`;
-const scheduler = new TaskScheduler(store, createMockExecutor(), config.projects, {
+/** Agent 池与执行器：direct 引擎经代理直连模型 API，CLI 引擎目前由模拟执行器代替（真实 Worker 在 #7） */
+const agents = new AgentRegistry(config.agents, config.projects);
+const executor = new RoutingExecutor({ direct: new DirectStageExecutor(), cli: createMockExecutor() });
+if (config.agents.length === 0) console.warn('[task-center] 未配置任何 Agent，所有阶段都会停在「没有合适 Agent」');
+
+const scheduler = new TaskScheduler(store, executor, config.projects, {
   owner,
+  agents,
   leaseMs: config.leaseMs,
   pollIntervalMs: config.pollIntervalMs,
   globalConcurrency: config.concurrency.global,
@@ -75,7 +83,7 @@ proxy.listen(config.modelProxy.port, config.modelProxy.host, () => {
 
 server.listen(config.listen.port, config.listen.host, () => {
   const scheme = config.listen.tls ? 'https' : 'http';
-  console.log(`[task-center] 已启动 ${scheme}://${config.listen.host}:${config.listen.port}（项目 ${config.projects.length} 个，全局并发 ${config.concurrency.global}，执行器 ${config.executor}）`);
+  console.log(`[task-center] 已启动 ${scheme}://${config.listen.host}:${config.listen.port}（项目 ${config.projects.length} 个，Agent ${config.agents.length} 个，全局并发 ${config.concurrency.global}，执行器 ${config.executor}）`);
 });
 scheduler.start();
 /** 锁心跳：与续租同频；发现锁被接管则立即停机，避免两个核心同时调度 */

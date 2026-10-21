@@ -11,6 +11,7 @@ import { costMicros, UsageAccumulator } from '../src/task-center/model-usage.ts'
 import { modelAccessEnv } from '../src/task-center/executor.ts';
 import { TaskStore } from '../src/task-center/store.ts';
 import { TaskScheduler } from '../src/task-center/scheduler.ts';
+import { AgentRegistry } from '../src/task-center/agents.ts';
 import { AdminTokenStore } from '../src/task-center/auth.ts';
 import { createTaskCenterServer } from '../src/task-center/http.ts';
 import { ProjectUsageSchema } from '../src/task-center/api-contract.ts';
@@ -287,6 +288,7 @@ test('calls are refused before reaching upstream: unpriced model, missing budget
   const missing = await call(noKey, 'openai', openaiBody('openai-json'));
   const message = (await missing.json()).error.message;
   assert.match(message, /TEST_OPENAI_KEY 未设置/, 'names the variable, not a value');
+  assert.match(noKey.pauses[0].reason, /TEST_OPENAI_KEY 未设置/, 'a fixable config problem pauses the stage instead of failing it');
 });
 
 test('real API keys never appear in logs, client responses or the usage API', async t => {
@@ -346,7 +348,12 @@ test('scheduler integration: a refused call pauses the running stage, and its to
     },
     inspectInterrupted: async () => ({ kind: 'restart' }),
   };
+  const agents = new AgentRegistry([{
+    id: 'tester', role: '测试员', capabilities: ['test', 'report'], engine: 'claude-code', provider: 'anthropic',
+    model: 'claude-test', skills: [], maxConcurrency: 1,
+  }], [env.project]);
   const scheduler = new TaskScheduler(store, cliLike, [env.project], {
+    agents,
     owner: 'core', leaseMs: 90_000, pollIntervalMs: 10,
     modelAccess: { registry: env.access, anthropicBaseUrl: `${env.origin}/anthropic`, openaiBaseUrl: `${env.origin}/openai/v1` },
   });

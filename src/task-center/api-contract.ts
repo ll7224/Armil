@@ -6,15 +6,16 @@
  * 使用 zod 3.25 自带的 zod/v4，因为它内置 JSON Schema 导出。
  */
 import { z } from 'zod/v4';
-import { STAGE_TEMPLATE_IDS } from './templates.js';
+import { ClassificationSchema } from './classifier.js';
+import { STAGE_TEMPLATE_IDS, WORK_ITEM_TEMPLATES } from './templates.js';
 
 /** 所有错误响应的统一结构 */
 export const ErrorSchema = z.object({ error: z.string() }).meta({ id: 'Error' });
 
-/** 手动发布工作项的请求体；template 缺省为「独立测试」 */
+/** 手动发布工作项的请求体；不指定 template 时先由分类 Agent 判断类型与清晰度，再由核心确定模板 */
 export const NewWorkItemSchema = z.object({
   projectId: z.string().min(1),
-  template: z.enum(STAGE_TEMPLATE_IDS).default('standalone-test'),
+  template: z.enum(STAGE_TEMPLATE_IDS).optional().describe('指定后跳过分类；缺省为自动分类'),
   title: z.string().trim().min(1).max(200),
   goal: z.string().trim().min(1).max(10_000),
   background: z.string().trim().max(20_000).optional(),
@@ -24,11 +25,12 @@ export const NewWorkItemSchema = z.object({
 export const WorkItemSchema = z.object({
   id: z.string(),
   projectId: z.string(),
-  template: z.enum(STAGE_TEMPLATE_IDS),
+  template: z.enum(WORK_ITEM_TEMPLATES).describe('triage 表示尚未分类'),
   title: z.string(),
   goal: z.string(),
   background: z.string().optional(),
   status: z.enum(['pending', 'running', 'needs_attention', 'completed', 'failed']),
+  classification: ClassificationSchema.optional().describe('分类 Agent 的结论（仅供参考，模板由核心按规则确定）'),
   createdAt: z.string(),
   updatedAt: z.string(),
 }).meta({ id: 'WorkItem' });
@@ -44,6 +46,8 @@ export const StageTaskSchema = z.object({
   owner: z.string().optional(),
   leaseExpiresAt: z.number().int().optional().describe('毫秒时间戳；续租不产生事件，看板上的值可能滞后'),
   attempts: z.number().int(),
+  agentId: z.string().optional().describe('最近一次执行该阶段的 Agent'),
+  waitingReason: z.string().optional().describe('就绪却无法开始的原因，例如没有合适 Agent'),
   result: z.string().optional(),
   error: z.string().optional(),
   attentionReason: z.string().optional().describe('needs_attention 时的原因，例如重启时无法确认执行结果'),
@@ -95,7 +99,7 @@ export const ProjectUsageSchema = z.object({
 /** 轮换后返回的新管理员令牌 */
 export const TokenSchema = z.object({ token: z.string() }).meta({ id: 'Token' });
 
-/** SSE 事件：payload 为变更后的完整实体 */
+/** SSE 事件：payload 为变更后的完整实体；stage_task.updated 按「有则更新、无则插入」处理 */
 export const TaskEventSchema = z.discriminatedUnion('type', [
   z.object({ seq: z.number().int(), type: z.literal('work_item.created'), createdAt: z.string(), payload: z.object({ workItem: WorkItemSchema, stages: z.array(StageTaskSchema) }) }),
   z.object({ seq: z.number().int(), type: z.literal('work_item.updated'), createdAt: z.string(), payload: z.object({ workItem: WorkItemSchema }) }),

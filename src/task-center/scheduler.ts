@@ -6,7 +6,8 @@
  * 2. 再按项目轮转填补空闲槽位，同时受项目级与全局并发上限约束；
  * 3. 每个运行中的阶段按租约 1/3 周期续租，续租失败（被接管）立即中止执行。
  */
-import type { ProjectConfig } from './config.js';
+import type { AgentRegistry } from './agents.js';
+import type { AgentConfig, ProjectConfig } from './config.js';
 import type { ModelAccess, StageExecutor } from './executor.js';
 import type { ModelAccessRegistry } from './model-proxy.js';
 import type { StageTask, TaskStore } from './store.js';
@@ -14,6 +15,8 @@ import type { StageTask, TaskStore } from './store.js';
 export interface SchedulerOptions {
   /** 本核心实例 id，作为认领持有者写入数据库 */
   owner: string;
+  /** Agent 池：每个阶段必须由一个具备对应能力、参与该项目且有空闲并发的 Agent 执行 */
+  agents: AgentRegistry;
   /** 租约时长（毫秒），默认配置为 90 秒 */
   leaseMs: number;
   /** start() 后的轮询间隔（毫秒） */
@@ -39,6 +42,8 @@ interface Run {
   /** 认领时的阶段快照 */
   stage: StageTask;
   projectId: string;
+  /** 执行该阶段的 Agent */
+  agent: AgentConfig;
   /** 中止执行器（停机、失去租约、被暂停时触发） */
   abort: AbortController;
   /** 执行结束（无论成败）时 resolve */
@@ -125,26 +130,47 @@ export class TaskScheduler {
   private fill(): void {
     const global = this.options.globalConcurrency ?? 1;
     while (!this.stopping && this.runs.size < global) {
-      const stage = this.claimFromNextProject();
-      if (!stage) return;
-      this.launch(stage);
+      const claimed = this.claimFromNextProject();
+      if (!claimed) return;
+      this.launch(claimed.stage, claimed.agent);
     }
   }
 
-  /** 从轮转指针开始逐个项目尝试认领；跳过已达项目并发上限的项目，认领成功后指针移到下一个项目 */
-  private claimFromNextProject(): StageTask | undefined {
-    const { owner, leaseMs } = this.options;
+  /**
+   * 从轮转指针开始逐个项目尝试认领；跳过已达项目并发上限的项目，认领成功后指针移到下一个项目。
+   * 项目内按就绪顺序为每个阶段挑 Agent：
+   * - 没有合格 Agent → 把原因写到阶段上（看板可见），继续看下一个阶段；
+   * - 合格 Agent 都忙 → 跳过，等待空闲。
+   */
+  private claimFromNextProject(): { stage: StageTask; agent: AgentConfig } | undefined {
+    const { owner, leaseMs, agents } = this.options;
+    const agentLoad = this.agentLoad();
     for (let offset = 0; offset < this.projects.length; offset++) {
       const index = (this.nextProject + offset) % this.projects.length;
       const project = this.projects[index];
       if (this.runningIn(project.id) >= project.maxConcurrency) continue;
-      const stage = this.store.claimNext(owner, leaseMs, project.id);
-      if (stage) {
-        this.nextProject = index + 1;
-        return stage;
+      for (const ready of this.store.listReadyStages(project.id)) {
+        const pick = agents.pick(ready.capability, project.id, agentLoad);
+        if (pick.kind === 'none') {
+          this.store.setWaitingReason(ready.id, pick.reason);
+          continue;
+        }
+        if (pick.kind === 'busy') continue;
+        const stage = this.store.claimStage(ready.id, owner, leaseMs, pick.agent.id);
+        if (stage) {
+          this.nextProject = index + 1;
+          return { stage, agent: pick.agent };
+        }
       }
     }
     return undefined;
+  }
+
+  /** 每个 Agent 当前在本核心上执行的阶段数 */
+  private agentLoad(): Map<string, number> {
+    const load = new Map<string, number>();
+    for (const run of this.runs.values()) load.set(run.agent.id, (load.get(run.agent.id) ?? 0) + 1);
+    return load;
   }
 
   /** 某项目在本核心上正在执行的阶段数 */
@@ -155,10 +181,10 @@ export class TaskScheduler {
   }
 
   /** 登记并异步启动一次执行；结束后移出 runs 并立即尝试补位 */
-  private launch(stage: StageTask): void {
+  private launch(stage: StageTask, agent: AgentConfig): void {
     const workItem = this.store.getWorkItem(stage.workItemId)!;
     const abort = new AbortController();
-    const run: Run = { stage, projectId: workItem.projectId, abort, done: Promise.resolve() };
+    const run: Run = { stage, projectId: workItem.projectId, agent, abort, done: Promise.resolve() };
     this.runs.set(stage.id, run);
     run.done = this.execute(run).finally(() => {
       this.runs.delete(stage.id);
@@ -171,7 +197,7 @@ export class TaskScheduler {
    * 写回优先级：被暂停 → 待人处理；失去租约 → 丢弃结果；否则完成或失败。
    */
   private async execute(run: Run): Promise<void> {
-    const { stage, abort } = run;
+    const { stage, abort, agent } = run;
     const { owner, leaseMs } = this.options;
     const workItem = this.store.getWorkItem(stage.workItemId)!;
     const project = this.projects.find(candidate => candidate.id === workItem.projectId);
@@ -195,16 +221,16 @@ export class TaskScheduler {
       projectId: project.id,
       workItemId: workItem.id,
       stageId: stage.id,
-      label: `阶段 ${stage.stageKey} 第 ${stage.attempts} 次尝试`,
+      label: `${agent.role}（${agent.id}）执行阶段 ${stage.stageKey} 第 ${stage.attempts} 次尝试`,
     });
     const modelAccess: ModelAccess | undefined = access && token
       ? { token, anthropicBaseUrl: access.anthropicBaseUrl, openaiBaseUrl: access.openaiBaseUrl }
       : undefined;
 
     try {
-      const { output } = await this.executor.run({ workItem, stage, project, signal: abort.signal, modelAccess });
+      const { output, followUp } = await this.executor.run({ workItem, stage, project, agent, signal: abort.signal, modelAccess });
       if (run.pauseReason) this.store.markNeedsAttention(stage.id, owner, run.pauseReason);
-      else if (!leaseLost) this.store.completeStage(stage.id, owner, output);
+      else if (!leaseLost) this.store.completeStage(stage.id, owner, output, followUp);
     } catch (error) {
       if (run.pauseReason) {
         this.store.markNeedsAttention(stage.id, owner, run.pauseReason);
@@ -241,7 +267,8 @@ export class TaskScheduler {
           this.store.markNeedsAttention(stage.id, previousOwner, `项目未配置: ${workItem.projectId}`);
           continue;
         }
-        const verdict = await this.executor.inspectInterrupted(stage, project);
+        const lastAgent = stage.agentId ? this.options.agents.get(stage.agentId) : undefined;
+        const verdict = await this.executor.inspectInterrupted(stage, project, lastAgent);
         if (verdict.kind === 'restart') this.store.releaseStage(stage.id, previousOwner);
         else if (verdict.kind === 'completed') this.store.completeStage(stage.id, previousOwner, verdict.output);
         else this.store.markNeedsAttention(stage.id, previousOwner, verdict.reason);

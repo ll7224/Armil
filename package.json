@@ -25,11 +25,13 @@
   "license": "ISC",
   "packageManager": "pnpm@10.32.1",
   "dependencies": {
+    "@anthropic-ai/sdk": "^0.137.0",
     "@larksuiteoapi/node-sdk": "^1.73.0",
     "@modelcontextprotocol/sdk": "^1.29.0",
+    "cac": "^6.7.14",
     "croner": "^10.0.1",
     "dotenv": "^17.4.2",
-    "cac": "^6.7.14",
+    "openai": "^7.39.0",
     "zod": "^3.24.2"
   },
   "devDependencies": {

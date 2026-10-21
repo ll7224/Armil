@@ -8,7 +8,15 @@
  */
 import { randomUUID } from 'node:crypto';
 import type { DatabaseSync } from 'node:sqlite';
-import { STAGE_TEMPLATES, type StageTemplateId } from './templates.js';
+import type { Classification } from './classifier.js';
+import {
+  CLASSIFY_STAGE,
+  templateStages,
+  TRIAGE_TEMPLATE,
+  type StageDefinition,
+  type StageTemplateId,
+  type WorkItemTemplate,
+} from './templates.js';
 
 /**
  * 工作项状态：
@@ -33,12 +41,14 @@ export type StageTaskStatus = 'blocked' | 'ready' | 'claimed' | 'needs_attention
 export interface WorkItem {
   id: string;
   projectId: string;
-  /** 套用的内置阶段模板 */
-  template: StageTemplateId;
+  /** 套用的内置阶段模板；尚未分类时为 triage */
+  template: WorkItemTemplate;
   title: string;
   goal: string;
   background?: string;
   status: WorkItemStatus;
+  /** 分类 Agent 的结论；手动指定模板的工作项没有 */
+  classification?: Classification;
   /** ISO 8601 时间 */
   createdAt: string;
   updatedAt: string;
@@ -61,6 +71,10 @@ export interface StageTask {
   leaseExpiresAt?: number;
   /** 已认领次数，每次认领 +1 */
   attempts: number;
+  /** 最近一次认领该阶段的 Agent */
+  agentId?: string;
+  /** 就绪却无法开始的原因（例如没有合适 Agent）；开始执行后清空 */
+  waitingReason?: string;
   /** 完成时的输出 */
   result?: string;
   /** 失败时的错误信息 */
@@ -74,10 +88,22 @@ export interface StageTask {
 /** 发布工作项的入参 */
 export interface NewWorkItem {
   projectId: string;
-  template: StageTemplateId;
+  /** 指定模板则跳过分类；缺省时先由分类 Agent 判断 */
+  template?: StageTemplateId;
   title: string;
   goal: string;
   background?: string;
+}
+
+/**
+ * 阶段完成时附带的后续安排：分类阶段完成后，核心确定模板并追加后续阶段。
+ * 与「完成阶段」在同一事务内写入，不会出现分类完成但没有后续阶段的中间状态。
+ */
+export interface StageFollowUp {
+  template: StageTemplateId;
+  classification: Classification;
+  /** 追加在当前阶段之后的阶段 */
+  stages: StageDefinition[];
 }
 
 /** 看板事件：每条带单调递增的 seq，payload 为变更后的完整实体，客户端直接覆盖即可 */
@@ -103,11 +129,12 @@ function toWorkItem(row: Row): WorkItem {
   return {
     id: row.id as string,
     projectId: row.project_id as string,
-    template: row.template as StageTemplateId,
+    template: row.template as WorkItemTemplate,
     title: row.title as string,
     goal: row.goal as string,
     ...(row.background != null ? { background: row.background as string } : {}),
     status: row.status as WorkItemStatus,
+    ...(row.classification != null ? { classification: JSON.parse(row.classification as string) as Classification } : {}),
     createdAt: row.created_at as string,
     updatedAt: row.updated_at as string,
   };
@@ -125,6 +152,8 @@ function toStageTask(row: Row): StageTask {
     ...(row.owner != null ? { owner: row.owner as string } : {}),
     ...(row.lease_expires_at != null ? { leaseExpiresAt: row.lease_expires_at as number } : {}),
     attempts: row.attempts as number,
+    ...(row.agent_id != null ? { agentId: row.agent_id as string } : {}),
+    ...(row.waiting_reason != null ? { waitingReason: row.waiting_reason as string } : {}),
     ...(row.result != null ? { result: row.result as string } : {}),
     ...(row.error != null ? { error: row.error as string } : {}),
     ...(row.attention_reason != null ? { attentionReason: row.attention_reason as string } : {}),
@@ -151,22 +180,20 @@ export class TaskStore {
     private readonly now: () => number = Date.now,
   ) {}
 
-  /** 创建工作项并按模板生成阶段：第一个阶段为 ready，其余 blocked */
+  /**
+   * 创建工作项：指定了模板则直接生成模板阶段，否则只生成一个分类阶段（模板记为 triage）。
+   * 第一个阶段为 ready，其余 blocked。
+   */
   createWorkItem(input: NewWorkItem): WorkItem {
     const id = randomUUID();
     const at = new Date(this.now()).toISOString();
+    const stages = input.template ? templateStages(input.template) : [CLASSIFY_STAGE];
     this.transaction(() => {
       this.db.prepare(`
         INSERT INTO work_items (id, project_id, template, title, goal, background, status, created_at, updated_at)
         VALUES (?, ?, ?, ?, ?, ?, 'pending', ?, ?)
-      `).run(id, input.projectId, input.template, input.title, input.goal, input.background ?? null, at, at);
-      const insertStage = this.db.prepare(`
-        INSERT INTO stage_tasks (id, work_item_id, seq, stage_key, capability, status, created_at, updated_at)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-      `);
-      STAGE_TEMPLATES[input.template].stages.forEach((stage, seq) => {
-        insertStage.run(randomUUID(), id, seq, stage.key, stage.capability, seq === 0 ? 'ready' : 'blocked', at, at);
-      });
+      `).run(id, input.projectId, input.template ?? TRIAGE_TEMPLATE, input.title, input.goal, input.background ?? null, at, at);
+      this.insertStages(id, 0, stages, at);
       this.appendEvent('work_item.created', { workItem: this.getWorkItem(id)!, stages: this.listStageTasks(id) }, at);
     });
     return this.getWorkItem(id)!;
@@ -201,16 +228,16 @@ export class TaskStore {
    * 首次认领时把工作项从 pending 推进到 running。
    * @returns 认领后的阶段；未抢到返回 undefined
    */
-  claimStage(stageId: string, owner: string, leaseMs: number): StageTask | undefined {
+  claimStage(stageId: string, owner: string, leaseMs: number, agentId?: string): StageTask | undefined {
     const now = this.now();
     let claimed = false;
     this.transaction(() => {
       const { changes } = this.db.prepare(`
         UPDATE stage_tasks
-        SET status = 'claimed', owner = :owner, lease_expires_at = :expires,
-            attempts = attempts + 1, updated_at = :at
+        SET status = 'claimed', owner = :owner, lease_expires_at = :expires, agent_id = :agent,
+            waiting_reason = NULL, attempts = attempts + 1, updated_at = :at
         WHERE id = :id AND ${CLAIMABLE}
-      `).run({ id: stageId, owner, expires: now + leaseMs, now, at: new Date(now).toISOString() });
+      `).run({ id: stageId, owner, expires: now + leaseMs, agent: agentId ?? null, now, at: new Date(now).toISOString() });
       claimed = changes === 1;
       if (!claimed) return;
       const at = new Date(now).toISOString();
@@ -239,6 +266,34 @@ export class TaskStore {
       if (claimed) return claimed;
     }
     return undefined;
+  }
+
+  /** 某项目的就绪阶段，先发布的工作项优先 */
+  listReadyStages(projectId: string, limit = 20): StageTask[] {
+    const rows = this.db.prepare(`
+      SELECT s.* FROM stage_tasks s JOIN work_items w ON w.id = s.work_item_id
+      WHERE s.status = 'ready' AND w.project_id = ?
+      ORDER BY s.created_at, s.seq LIMIT ?
+    `).all(projectId, limit) as Row[];
+    return rows.map(toStageTask);
+  }
+
+  /**
+   * 设置或清除就绪阶段的等待原因；与现值相同时不写库也不产生事件，避免每轮调度刷屏。
+   * @returns 是否实际发生了变化
+   */
+  setWaitingReason(stageId: string, reason: string | undefined): boolean {
+    const at = new Date(this.now()).toISOString();
+    let changed = false;
+    this.transaction(() => {
+      const { changes } = this.db.prepare(`
+        UPDATE stage_tasks SET waiting_reason = ?, updated_at = ?
+        WHERE id = ? AND status = 'ready' AND waiting_reason IS NOT ?
+      `).run(reason ?? null, at, stageId, reason ?? null);
+      changed = changes === 1;
+      if (changed) this.appendEvent('stage_task.updated', { stageTask: this.getStageTask(stageId)! }, at);
+    });
+    return changed;
   }
 
   /**
@@ -303,9 +358,12 @@ export class TaskStore {
     return changes === 1;
   }
 
-  /** 提交阶段结果并解锁下一阶段；返回 false 表示调用方已不再持有认领，结果必须丢弃 */
-  completeStage(stageId: string, owner: string, result: string): boolean {
-    return this.finishStage(stageId, owner, 'completed', { result });
+  /**
+   * 提交阶段结果并解锁下一阶段；返回 false 表示调用方已不再持有认领，结果必须丢弃。
+   * @param followUp 分类阶段的后续安排：同一事务内写入模板、分类结论并追加阶段
+   */
+  completeStage(stageId: string, owner: string, result: string, followUp?: StageFollowUp): boolean {
+    return this.finishStage(stageId, owner, 'completed', { result, followUp });
   }
 
   /** 标记阶段失败，工作项随之失败；后续阶段保持 blocked */
@@ -318,7 +376,7 @@ export class TaskStore {
     stageId: string,
     owner: string,
     status: 'completed' | 'failed',
-    outcome: { result?: string; error?: string },
+    outcome: { result?: string; error?: string; followUp?: StageFollowUp },
   ): boolean {
     const at = new Date(this.now()).toISOString();
     let finished = false;
@@ -337,6 +395,7 @@ export class TaskStore {
         this.setWorkItemStatus(stage.workItemId, 'failed', at);
         return;
       }
+      if (outcome.followUp) this.applyFollowUp(stage, outcome.followUp, at);
       const next = this.db.prepare(`
         SELECT id FROM stage_tasks WHERE work_item_id = ? AND seq = ? AND status = 'blocked'
       `).get(stage.workItemId, stage.seq + 1) as { id: string } | undefined;
@@ -398,6 +457,33 @@ export class TaskStore {
   onEvents(listener: () => void): () => void {
     this.listeners.add(listener);
     return () => this.listeners.delete(listener);
+  }
+
+  /** 在当前事务内插入阶段：从 startSeq 起编号，第一个阶段仅当 startSeq 为 0 时就绪（其余由前序完成后解锁） */
+  private insertStages(workItemId: string, startSeq: number, stages: StageDefinition[], at: string): void {
+    const insert = this.db.prepare(`
+      INSERT INTO stage_tasks (id, work_item_id, seq, stage_key, capability, status, created_at, updated_at)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+    `);
+    stages.forEach((stage, offset) => {
+      const seq = startSeq + offset;
+      insert.run(randomUUID(), workItemId, seq, stage.key, stage.capability, seq === 0 ? 'ready' : 'blocked', at, at);
+    });
+  }
+
+  /** 写入分类结论与模板，并把后续阶段追加在刚完成的阶段之后；必须在事务内调用 */
+  private applyFollowUp(stage: StageTask, followUp: StageFollowUp, at: string): void {
+    const later = this.db.prepare('SELECT COUNT(*) AS n FROM stage_tasks WHERE work_item_id = ? AND seq > ?')
+      .get(stage.workItemId, stage.seq) as { n: number };
+    if (later.n > 0) throw new Error(`工作项 ${stage.workItemId} 在阶段 ${stage.stageKey} 之后已有阶段，不能再追加`);
+    this.db.prepare('UPDATE work_items SET template = ?, classification = ?, updated_at = ? WHERE id = ?')
+      .run(followUp.template, JSON.stringify(followUp.classification), at, stage.workItemId);
+    this.insertStages(stage.workItemId, stage.seq + 1, followUp.stages, at);
+    this.appendEvent('work_item.updated', { workItem: this.getWorkItem(stage.workItemId)! }, at);
+    // 新阶段也逐个发事件：客户端对 stage_task.updated 按「有则更新、无则插入」处理
+    for (const added of this.listStageTasks(stage.workItemId).filter(candidate => candidate.seq > stage.seq)) {
+      this.appendEvent('stage_task.updated', { stageTask: added }, at);
+    }
   }
 
   /** 在当前事务内追加一条事件 */

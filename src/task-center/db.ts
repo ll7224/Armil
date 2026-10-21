@@ -152,6 +152,16 @@ export const MIGRATIONS: ReadonlyArray<{ version: number; sql: string }> = [
       );
     `,
   },
+  {
+    version: 5,
+    sql: `
+      -- 执行该阶段的 Agent，以及「没有合适 Agent」等等待原因（就绪但无法开始时展示给管理员）
+      ALTER TABLE stage_tasks ADD COLUMN agent_id TEXT;
+      ALTER TABLE stage_tasks ADD COLUMN waiting_reason TEXT;
+      -- 分类 Agent 的结论（JSON），模型输出只作参考，模板由核心按规则确定
+      ALTER TABLE work_items ADD COLUMN classification TEXT;
+    `,
+  },
 ];
 
 /** 当前代码期望的结构版本 */

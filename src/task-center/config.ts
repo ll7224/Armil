@@ -59,6 +59,45 @@ const PriceSchema = z.object({
 });
 export type ModelPrice = z.infer<typeof PriceSchema>;
 
+/**
+ * Agent 执行引擎：
+ * - claude-code / codex：在 Worker 中启动对应 CLI，只能搭配各自厂商的原生模型
+ * - direct：不启动 CLI，由核心直接调用模型 API（分类、评分等不改代码的 Agent），可选任意厂商
+ */
+export const AGENT_ENGINES = ['claude-code', 'codex', 'direct'] as const;
+export type AgentEngine = (typeof AGENT_ENGINES)[number];
+
+/** CLI 引擎与其唯一允许的模型厂商 */
+export const NATIVE_ENGINE_PROVIDER: Record<Exclude<AgentEngine, 'direct'>, ModelProvider> = {
+  'claude-code': 'anthropic',
+  codex: 'openai',
+};
+
+/** 只能由 direct 引擎执行的能力：这些阶段不需要、也不允许启动能改代码的 CLI */
+export const DIRECT_ONLY_CAPABILITIES = new Set(['classify']);
+
+/** 可配置的 Agent 定义；每次执行都是独立实例，不共享其他任务的 CLI 会话 */
+const AgentSchema = z.object({
+  id: z.string().regex(/^[a-z0-9][a-z0-9-]*$/, 'Agent id 只能包含小写字母、数字和连字符'),
+  /** 角色名称，例如「程序员」「产品经理」，用于展示与提示词 */
+  role: z.string().min(1),
+  /** 能执行的阶段能力，对应模板阶段的 capability，例如 develop、test、classify */
+  capabilities: z.array(z.string().min(1)).min(1),
+  engine: z.enum(AGENT_ENGINES),
+  provider: z.enum(MODEL_PROVIDERS),
+  /** 模型名，必须出现在价格表中 */
+  model: z.string().min(1),
+  /** 追加到阶段提示词前的角色说明 */
+  prompt: z.string().optional(),
+  /** 该 Agent 需要的 Skills 名称（交给 CLI 加载，direct 引擎忽略） */
+  skills: z.array(z.string().min(1)).default([]),
+  /** 可参与的项目 id；缺省为所有配置了该厂商上游的项目 */
+  projects: z.array(z.string().min(1)).optional(),
+  /** 该 Agent 同时执行的阶段数上限（跨项目合计） */
+  maxConcurrency: z.number().int().min(1).default(1),
+});
+export type AgentConfig = z.infer<typeof AgentSchema>;
+
 /** 是否为本机回环地址；非回环监听必须配置 TLS */
 export function isLoopbackHost(host: string): boolean {
   return host === 'localhost' || host === '::1' || /^127(\.\d{1,3}){3}$/.test(host);
@@ -98,7 +137,43 @@ const TaskCenterConfigSchema = z.object({
   /** 请求未声明最大输出 token 时，预留额度按这个输出量估算 */
   reservation: z.object({ defaultMaxOutputTokens: z.number().int().positive().default(32_000) }).default({}),
   projects: z.array(ProjectSchema).min(1),
+  /** Agent 池；没有任何 Agent 时，所有阶段都会停在「没有合适 Agent」的待处理状态 */
+  agents: z.array(AgentSchema).default([]),
 }).superRefine((config, ctx) => {
+  const projectsById = new Map(config.projects.map(project => [project.id, project]));
+  const pricedModels = new Set(config.pricing.map(price => `${price.provider}/${price.model}`));
+  const agentIds = new Set<string>();
+  for (const [index, agent] of config.agents.entries()) {
+    const at = (field: string) => ['agents', index, field];
+    if (agentIds.has(agent.id)) ctx.addIssue({ code: 'custom', path: at('id'), message: `Agent id 重复: ${agent.id}` });
+    agentIds.add(agent.id);
+
+    // 原生组合校验：CLI 引擎只能搭配自己厂商的模型，不做跨厂商协议转换
+    if (agent.engine !== 'direct' && NATIVE_ENGINE_PROVIDER[agent.engine] !== agent.provider) {
+      ctx.addIssue({
+        code: 'custom',
+        path: at('provider'),
+        message: `Agent ${agent.id} 的引擎 ${agent.engine} 只能搭配 ${NATIVE_ENGINE_PROVIDER[agent.engine]} 模型，不能使用 ${agent.provider}`,
+      });
+    }
+    for (const capability of agent.capabilities) {
+      if (DIRECT_ONLY_CAPABILITIES.has(capability) && agent.engine !== 'direct') {
+        ctx.addIssue({ code: 'custom', path: at('engine'), message: `Agent ${agent.id} 的能力 ${capability} 只能由 direct 引擎执行（不启动 CLI）` });
+      }
+    }
+    if (!pricedModels.has(`${agent.provider}/${agent.model}`)) {
+      ctx.addIssue({ code: 'custom', path: at('model'), message: `Agent ${agent.id} 的模型 ${agent.provider}/${agent.model} 不在价格表中` });
+    }
+    // 显式列出的项目必须存在，且配置了该 Agent 所需厂商的上游
+    for (const projectId of agent.projects ?? []) {
+      const project = projectsById.get(projectId);
+      if (!project) {
+        ctx.addIssue({ code: 'custom', path: at('projects'), message: `Agent ${agent.id} 引用了不存在的项目 ${projectId}` });
+      } else if (!project.models[agent.provider]) {
+        ctx.addIssue({ code: 'custom', path: at('projects'), message: `项目 ${projectId} 未配置 ${agent.provider} 上游，Agent ${agent.id} 无法参与` });
+      }
+    }
+  }
   const priced = new Set<string>();
   for (const [index, price] of config.pricing.entries()) {
     const key = `${price.provider}/${price.model}`;
