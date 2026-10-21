@@ -1,3 +1,9 @@
+/**
+ * 任务中心配置 (config/task-center.json)
+ *
+ * 用 Zod 校验并补齐默认值；相对路径一律相对进程工作目录解析。
+ * 凭证不写在这里：模型 API Key 只通过 apiKeyEnv 引用 .env 中的环境变量名。
+ */
 import { readFile } from 'node:fs/promises';
 import { resolve } from 'node:path';
 import { z } from 'zod';
@@ -26,6 +32,7 @@ const ProjectSchema = z.object({
   id: z.string().regex(/^[a-z0-9][a-z0-9-]*$/, '项目 id 只能包含小写字母、数字和连字符'),
   name: z.string().min(1),
   workspaceDir: z.string().min(1),
+  /** 该项目同时执行的阶段数上限 */
   maxConcurrency: z.number().int().min(1).default(1),
   /** 按厂商配置的模型上游；未配置的厂商在该项目下不可调用 */
   models: z.object({
@@ -52,22 +59,32 @@ const PriceSchema = z.object({
 });
 export type ModelPrice = z.infer<typeof PriceSchema>;
 
+/** 是否为本机回环地址；非回环监听必须配置 TLS */
 export function isLoopbackHost(host: string): boolean {
   return host === 'localhost' || host === '::1' || /^127(\.\d{1,3}){3}$/.test(host);
 }
 
 const TaskCenterConfigSchema = z.object({
+  /** 管理 API 监听地址；默认只监听本机，远端访问需配置 tls 或走 Tailscale / 反向代理 */
   listen: z.object({
     host: z.string().default('127.0.0.1'),
     port: z.number().int().min(1).max(65_535).default(7420),
+    /** PEM 证书与私钥路径 */
     tls: z.object({ certPath: z.string().min(1), keyPath: z.string().min(1) }).optional(),
   }).default({}),
+  /** 保留最近多少条看板事件，超出的每小时清理一次 */
   eventRetention: z.number().int().min(100).default(10_000),
+  /** 数据库与备份所在目录 */
   dataDir: z.string().default('data/task-center'),
+  /** 阶段执行器；首版只有模拟执行器，真实 Worker 在后续切片加入 */
   executor: z.enum(['mock']).default('mock'),
+  /** 调度轮询间隔（毫秒） */
   pollIntervalMs: z.number().int().min(50).default(1_000),
+  /** 认领租约时长（毫秒），每 1/3 周期续租一次 */
   leaseMs: z.number().int().min(1_000).default(90_000),
+  /** 全局同时执行的阶段数上限 */
   concurrency: z.object({ global: z.number().int().min(1).default(2) }).default({}),
+  /** 单个阶段最多被认领的次数，超过后中断不再自动重试 */
   maxStageAttempts: z.number().int().min(1).default(3),
   /** 模型代理监听地址：只给 Worker / CLI 使用，与管理 API 分端口，Worker 拿不到管理令牌也就碰不到管理接口 */
   modelProxy: z.object({
@@ -104,9 +121,15 @@ const TaskCenterConfigSchema = z.object({
   }
 });
 
+/** 校验并补齐默认值后的完整配置 */
 export type TaskCenterConfig = z.infer<typeof TaskCenterConfigSchema>;
 export type ProjectConfig = z.infer<typeof ProjectSchema>;
 
+/**
+ * 校验配置并把相对路径解析为绝对路径。
+ * @param baseDir 相对路径的基准目录
+ * @throws 配置不合法时抛出汇总了全部问题的错误
+ */
 export function parseTaskCenterConfig(input: unknown, baseDir: string): TaskCenterConfig {
   const parsed = TaskCenterConfigSchema.safeParse(input);
   if (!parsed.success) {
@@ -124,6 +147,7 @@ export function parseTaskCenterConfig(input: unknown, baseDir: string): TaskCent
   };
 }
 
+/** 读取并解析配置文件；文件不存在时提示从示例复制 */
 export async function loadTaskCenterConfig(path: string): Promise<TaskCenterConfig> {
   let raw: string;
   try {

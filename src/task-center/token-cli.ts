@@ -1,9 +1,16 @@
+/**
+ * 管理员令牌命令行 (`pnpm center:token rotate`)
+ *
+ * 用于令牌丢失时找回：直接打开数据库签发新令牌并吊销旧令牌。
+ * 核心运行中也可执行，WAL 模式下核心下一次校验即读到新状态。
+ */
 import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { AdminTokenStore } from './auth.js';
 import { loadTaskCenterConfig } from './config.js';
 import { openDatabase } from './db.js';
 
+/** 醒目地打印令牌，并提示只显示这一次 */
 export function printTokenOnce(token: string, headline: string): void {
   console.log([
     '',
@@ -29,4 +36,5 @@ async function main(): Promise<void> {
   }
 }
 
+// 仅在作为脚本直接运行时执行；被 main.ts 导入 printTokenOnce 时不执行
 if (import.meta.url === pathToFileURL(process.argv[1] ?? '').href) await main();

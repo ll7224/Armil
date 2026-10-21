@@ -1,8 +1,15 @@
+/**
+ * 任务中心数据库 (SQLite via node:sqlite)
+ *
+ * - 开启 WAL：读写互不阻塞，管理 API 与调度器、命令行工具可同时访问；
+ * - 迁移按版本号顺序执行，版本记录在 PRAGMA user_version；
+ * - 已有数据时迁移前先 VACUUM INTO 备份一份完整副本。
+ */
 import { existsSync, mkdirSync, statSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 
-// Append-only: an applied migration must never be edited, only followed by a new one.
+/** 只追加：已发布的迁移绝不修改，只能在后面追加新版本 */
 export const MIGRATIONS: ReadonlyArray<{ version: number; sql: string }> = [
   {
     version: 1,
@@ -147,17 +154,25 @@ export const MIGRATIONS: ReadonlyArray<{ version: number; sql: string }> = [
   },
 ];
 
+/** 当前代码期望的结构版本 */
 export const LATEST_SCHEMA_VERSION = MIGRATIONS.at(-1)!.version;
 
 export interface OpenDatabaseResult {
   db: DatabaseSync;
+  /** 本次执行了迁移且原库有数据时，迁移前备份的路径 */
   backupPath?: string;
 }
 
+/**
+ * 打开（必要时创建）数据库并迁移到最新版本。
+ * 每个迁移在独立事务中执行并做外键校验，失败则回滚该版本并抛错，库停留在上一个版本。
+ */
 export function openDatabase(path: string): OpenDatabaseResult {
   mkdirSync(dirname(path), { recursive: true });
+  /** 打开前文件是否已有内容；空库首次初始化不需要备份 */
   const hadData = existsSync(path) && statSync(path).size > 0;
   const db = new DatabaseSync(path);
+  // busy_timeout：另一个连接持有写锁时最多等待 5 秒，而不是立即报 SQLITE_BUSY
   db.exec('PRAGMA journal_mode = WAL; PRAGMA foreign_keys = ON; PRAGMA busy_timeout = 5000;');
 
   const current = (db.prepare('PRAGMA user_version').get() as { user_version: number }).user_version;
@@ -169,7 +184,7 @@ export function openDatabase(path: string): OpenDatabaseResult {
     backupPath = join(dirname(path), `backup-v${current}-${Date.now()}.db`);
     db.prepare('VACUUM INTO ?').run(backupPath);
   }
-  // Table rebuilds need foreign keys off; the pragma is a no-op inside a transaction, so toggle it around them.
+  // 重建表需要暂时关闭外键；该 PRAGMA 在事务内无效，所以在事务外开关
   db.exec('PRAGMA foreign_keys = OFF');
   try {
     for (const migration of pending) {

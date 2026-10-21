@@ -1,3 +1,9 @@
+/**
+ * 阶段执行器 (Stage Executor)
+ *
+ * 调度器只依赖 StageExecutor 接口：run 执行一个阶段，inspectInterrupted 判断中断的尝试如何收尾。
+ * CliStageExecutor 经 src/cli/runner.ts 启动真实 CLI；模拟执行器回放固定事件流，不调用模型。
+ */
 import { ClaudeAdapter } from '../cli/claude-adapter.js';
 import { runCli } from '../cli/runner.js';
 import type { CliAdapter, CliEvent } from '../cli/types.js';
@@ -14,13 +20,16 @@ export interface ModelAccess {
   openaiBaseUrl: string;
 }
 
+/** 一次阶段执行的全部输入 */
 export interface StageExecution {
   workItem: WorkItem;
   stage: StageTask;
   project: ProjectConfig;
+  /** 停机、失去租约或被暂停时触发，执行器应尽快结束 */
   signal: AbortSignal;
   /** 调度器配置了模型代理时提供；CLI 的所有模型请求都应经由它 */
   modelAccess?: ModelAccess;
+  /** CLI 实时事件回调（工具调用、文本输出等） */
   onEvent?: (event: CliEvent) => void;
 }
 
@@ -38,17 +47,25 @@ export function modelAccessEnv(access: ModelAccess): Record<string, string> {
   };
 }
 
-/** What a previous, interrupted attempt left behind, as judged by the executor that ran it. */
+/**
+ * 执行器对一次中断尝试的判断：
+ * - restart：没有副作用，可放回队列重跑
+ * - completed：从产物确认已完成，直接回填 output
+ * - unknown：无法确认，转为待人处理并展示 reason
+ */
 export type InterruptedAttempt =
   | { kind: 'restart' }
   | { kind: 'completed'; output: string }
   | { kind: 'unknown'; reason: string };
 
 export interface StageExecutor {
+  /** 执行阶段并返回输出；抛错视为阶段失败 */
   run(execution: StageExecution): Promise<{ output: string }>;
+  /** 核心重启或租约过期后，判断上一次尝试如何收尾 */
   inspectInterrupted(stage: StageTask, project: ProjectConfig): Promise<InterruptedAttempt>;
 }
 
+/** 把工作项与阶段信息拼成交给 CLI 的提示词；首行「阶段：xxx」也被模拟 CLI 用来识别阶段 */
 export function stagePrompt(workItem: WorkItem, stage: StageTask): string {
   return [
     `阶段：${stage.stageKey}`,
@@ -59,12 +76,17 @@ export function stagePrompt(workItem: WorkItem, stage: StageTask): string {
 }
 
 export interface CliStageExecutorOptions {
+  /** 单次 CLI 执行的超时（毫秒）；缺省使用 runner 的默认值 */
   timeoutMs?: number;
   /** Only an executor that cannot touch the workspace may blindly rerun an interrupted stage. */
   sideEffectFree?: boolean;
 }
 
+/** 通过真实 CLI 进程执行阶段的执行器 */
 export class CliStageExecutor implements StageExecutor {
+  /**
+   * @param adapterFor 按阶段选择 CLI 适配器（Claude Code / Codex），后续由 Agent 定义决定
+   */
   constructor(
     private readonly adapterFor: (stage: StageTask) => CliAdapter,
     private readonly options: CliStageExecutorOptions = {},
@@ -91,13 +113,15 @@ export class CliStageExecutor implements StageExecutor {
   }
 }
 
-/** Replays a fixed Claude stream-json transcript through the real runner, without calling any model. */
+/** 模拟 CLI：通过真实的 runner 回放一段固定的 Claude stream-json 事件流，不调用任何模型 */
 export class MockCliAdapter implements CliAdapter {
   readonly id = 'claude' as const;
   readonly command = process.execPath;
   readonly displayName = 'Mock CLI';
+  /** 复用 Claude 适配器的事件解析，使回放走与真实 CLI 相同的解析路径 */
   private readonly parser = new ClaudeAdapter();
 
+  /** @param stepDelayMs 每条事件之间的间隔，模拟执行耗时 */
   constructor(private readonly stepDelayMs = 20) {}
 
   parseEvents(line: string): CliEvent[] {
@@ -112,6 +136,7 @@ export class MockCliAdapter implements CliAdapter {
     throw new Error('模拟 CLI 不支持上下文压缩');
   }
 
+  /** 生成 `node -e <脚本>` 参数：脚本按间隔逐行输出 init → assistant → result 三条事件 */
   buildArgs(prompt: string): string[] {
     const stage = /^阶段：(.+)$/m.exec(prompt)?.[1] ?? 'unknown';
     const events = [
@@ -127,6 +152,7 @@ export class MockCliAdapter implements CliAdapter {
   }
 }
 
+/** 创建模拟执行器；声明无副作用，中断后可直接重跑 */
 export function createMockExecutor(stepDelayMs?: number): StageExecutor {
   const adapter = new MockCliAdapter(stepDelayMs);
   return new CliStageExecutor(() => adapter, { sideEffectFree: true });

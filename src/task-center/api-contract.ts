@@ -1,8 +1,17 @@
+/**
+ * 管理 API 契约 (API Contract)
+ *
+ * 请求、响应与事件的唯一结构定义：服务端用它校验请求，测试用它校验响应，
+ * 并由 buildOpenApiDocument 生成 OpenAPI 3.1 文档供桌面端生成类型。
+ * 使用 zod 3.25 自带的 zod/v4，因为它内置 JSON Schema 导出。
+ */
 import { z } from 'zod/v4';
 import { STAGE_TEMPLATE_IDS } from './templates.js';
 
+/** 所有错误响应的统一结构 */
 export const ErrorSchema = z.object({ error: z.string() }).meta({ id: 'Error' });
 
+/** 手动发布工作项的请求体；template 缺省为「独立测试」 */
 export const NewWorkItemSchema = z.object({
   projectId: z.string().min(1),
   template: z.enum(STAGE_TEMPLATE_IDS).default('standalone-test'),
@@ -11,6 +20,7 @@ export const NewWorkItemSchema = z.object({
   background: z.string().trim().max(20_000).optional(),
 }).meta({ id: 'NewWorkItem' });
 
+/** 工作项（不含阶段） */
 export const WorkItemSchema = z.object({
   id: z.string(),
   projectId: z.string(),
@@ -23,6 +33,7 @@ export const WorkItemSchema = z.object({
   updatedAt: z.string(),
 }).meta({ id: 'WorkItem' });
 
+/** 阶段任务 */
 export const StageTaskSchema = z.object({
   id: z.string(),
   workItemId: z.string(),
@@ -40,10 +51,12 @@ export const StageTaskSchema = z.object({
   updatedAt: z.string(),
 }).meta({ id: 'StageTask' });
 
+/** 工作项详情：带全部阶段 */
 export const WorkItemDetailSchema = WorkItemSchema.extend({ stages: z.array(StageTaskSchema) }).meta({ id: 'WorkItemDetail' });
 
 export const ProjectSummarySchema = z.object({ id: z.string(), name: z.string() }).meta({ id: 'ProjectSummary' });
 
+/** 看板快照 */
 export const SnapshotSchema = z.object({
   seq: z.number().int().describe('快照对应的最新事件序号；订阅 /events 时作为 lastEventId 传入'),
   workItems: z.array(WorkItemDetailSchema),
@@ -79,24 +92,29 @@ export const ProjectUsageSchema = z.object({
   })).describe('最近 20 次调用，新的在前'),
 }).meta({ id: 'ProjectUsage' });
 
+/** 轮换后返回的新管理员令牌 */
 export const TokenSchema = z.object({ token: z.string() }).meta({ id: 'Token' });
 
+/** SSE 事件：payload 为变更后的完整实体 */
 export const TaskEventSchema = z.discriminatedUnion('type', [
   z.object({ seq: z.number().int(), type: z.literal('work_item.created'), createdAt: z.string(), payload: z.object({ workItem: WorkItemSchema, stages: z.array(StageTaskSchema) }) }),
   z.object({ seq: z.number().int(), type: z.literal('work_item.updated'), createdAt: z.string(), payload: z.object({ workItem: WorkItemSchema }) }),
   z.object({ seq: z.number().int(), type: z.literal('stage_task.updated'), createdAt: z.string(), payload: z.object({ stageTask: StageTaskSchema }) }),
 ]).meta({ id: 'TaskEvent' });
 
+/** SSE reset 事件：无法补发时发送，客户端应重新拉取快照 */
 export const ResetEventSchema = z.object({
   reason: z.enum(['gap', 'ahead']).describe('gap：所需事件已被清理；ahead：序号超过核心的最新序号（数据库被重置）'),
   latestSeq: z.number().int(),
 }).meta({ id: 'ResetEvent' });
 
+/** 写入 components.schemas 的全部结构，顺序即文档中的顺序 */
 const SCHEMAS = [
   ErrorSchema, NewWorkItemSchema, WorkItemSchema, StageTaskSchema, WorkItemDetailSchema,
   ProjectSummarySchema, SnapshotSchema, ProjectUsageSchema, TokenSchema, TaskEventSchema, ResetEventSchema,
 ];
 
+/** OpenAPI 引用与常用响应片段的简写 */
 const ref = (id: string) => ({ $ref: `#/components/schemas/${id}` });
 const json = (id: string) => ({ content: { 'application/json': { schema: ref(id) } } });
 const errors = {
@@ -120,6 +138,7 @@ function componentSchemas(): Record<string, unknown> {
   }));
 }
 
+/** 生成 OpenAPI 3.1 文档；路径描述手写，结构从 Zod 定义自动导出 */
 export function buildOpenApiDocument(version: string): Record<string, unknown> {
   return {
     openapi: '3.1.0',

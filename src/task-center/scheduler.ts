@@ -1,13 +1,26 @@
+/**
+ * 阶段调度器 (Task Scheduler)
+ *
+ * 每轮 tick：
+ * 1. 先核对中断的认领（其他实例留下的、或租约过期的），交给执行器判断重跑 / 回填 / 待人处理；
+ * 2. 再按项目轮转填补空闲槽位，同时受项目级与全局并发上限约束；
+ * 3. 每个运行中的阶段按租约 1/3 周期续租，续租失败（被接管）立即中止执行。
+ */
 import type { ProjectConfig } from './config.js';
 import type { ModelAccess, StageExecutor } from './executor.js';
 import type { ModelAccessRegistry } from './model-proxy.js';
 import type { StageTask, TaskStore } from './store.js';
 
 export interface SchedulerOptions {
+  /** 本核心实例 id，作为认领持有者写入数据库 */
   owner: string;
+  /** 租约时长（毫秒），默认配置为 90 秒 */
   leaseMs: number;
+  /** start() 后的轮询间隔（毫秒） */
   pollIntervalMs: number;
+  /** 全局同时执行的阶段数上限，缺省 1 */
   globalConcurrency?: number;
+  /** 单个阶段最多被认领几次；达到后中断不再重试，转为待人处理。缺省 3 */
   maxStageAttempts?: number;
   /** 配置后，每次执行尝试都会签发专属的模型代理令牌，并通过环境变量交给 CLI */
   modelAccess?: {
@@ -17,25 +30,34 @@ export interface SchedulerOptions {
     /** 代理的 OpenAI 入口，例如 http://127.0.0.1:7421/openai/v1 */
     openaiBaseUrl: string;
   };
+  /** tick 内部异常回调（例如数据库错误），用于日志 */
   onError?: (error: unknown) => void;
 }
 
 /** 本核心正在执行的一个阶段 */
 interface Run {
+  /** 认领时的阶段快照 */
   stage: StageTask;
   projectId: string;
+  /** 中止执行器（停机、失去租约、被暂停时触发） */
   abort: AbortController;
+  /** 执行结束（无论成败）时 resolve */
   done: Promise<void>;
   /** 被 pauseStage 暂停时的原因；设置后执行结果一律不提交，阶段转为「待人处理」 */
   pauseReason?: string;
 }
 
 export class TaskScheduler {
+  /** 参与调度的项目，顺序即轮转顺序 */
   private readonly projects: ProjectConfig[];
+  /** 本核心正在执行的阶段：stageId → Run */
   private readonly runs = new Map<string, Run>();
+  /** 正在核对中的中断认领，防止两轮 tick 重复核对同一阶段 */
   private readonly recovering = new Set<string>();
+  /** 下一轮从哪个项目开始找就绪阶段（轮转指针） */
   private nextProject = 0;
   private timer?: NodeJS.Timeout;
+  /** stop() 后为 true：不再认领新阶段，被中止的执行也不写失败 */
   private stopping = false;
 
   constructor(
@@ -47,6 +69,7 @@ export class TaskScheduler {
     this.projects = projects;
   }
 
+  /** 当前运行中的阶段及所属项目（供测试与观测） */
   get running(): ReadonlyArray<{ stageId: string; projectId: string }> {
     return [...this.runs.values()].map(run => ({ stageId: run.stage.id, projectId: run.projectId }));
   }
@@ -63,12 +86,14 @@ export class TaskScheduler {
     return true;
   }
 
+  /** 立即执行一轮，然后按 pollIntervalMs 周期执行 */
   start(): void {
     this.stopping = false;
     void this.tick();
     this.timer = setInterval(() => void this.tick(), this.options.pollIntervalMs);
   }
 
+  /** 停止调度并中止全部执行；认领保留在数据库，由下一个核心核对 */
   async stop(): Promise<void> {
     this.stopping = true;
     clearInterval(this.timer);
@@ -76,7 +101,7 @@ export class TaskScheduler {
     await Promise.all([...this.runs.values()].map(run => run.done));
   }
 
-  /** Recovers interrupted claims, then fills free slots. Resolves once recovery is done, not when runs finish. */
+  /** 核对中断认领，再填补空闲槽位。只等核对完成就返回，不等阶段执行结束 */
   async tick(): Promise<void> {
     if (this.stopping) return;
     try {
@@ -87,7 +112,7 @@ export class TaskScheduler {
     }
   }
 
-  /** Runs ticks until nothing is running and nothing is claimable. Intended for tests and one-shot drains. */
+  /** 反复 tick，直到没有运行中的阶段、也没有可认领的阶段；用于测试与一次性排空 */
   async runUntilIdle(): Promise<void> {
     for (;;) {
       await this.tick();
@@ -96,7 +121,7 @@ export class TaskScheduler {
     }
   }
 
-  /** Round-robin over projects so one project's backlog cannot occupy every global slot. */
+  /** 按项目轮转填补全局空位，避免一个项目的积压占满所有槽位 */
   private fill(): void {
     const global = this.options.globalConcurrency ?? 1;
     while (!this.stopping && this.runs.size < global) {
@@ -106,6 +131,7 @@ export class TaskScheduler {
     }
   }
 
+  /** 从轮转指针开始逐个项目尝试认领；跳过已达项目并发上限的项目，认领成功后指针移到下一个项目 */
   private claimFromNextProject(): StageTask | undefined {
     const { owner, leaseMs } = this.options;
     for (let offset = 0; offset < this.projects.length; offset++) {
@@ -121,12 +147,14 @@ export class TaskScheduler {
     return undefined;
   }
 
+  /** 某项目在本核心上正在执行的阶段数 */
   private runningIn(projectId: string): number {
     let count = 0;
     for (const run of this.runs.values()) if (run.projectId === projectId) count++;
     return count;
   }
 
+  /** 登记并异步启动一次执行；结束后移出 runs 并立即尝试补位 */
   private launch(stage: StageTask): void {
     const workItem = this.store.getWorkItem(stage.workItemId)!;
     const abort = new AbortController();
@@ -138,6 +166,10 @@ export class TaskScheduler {
     });
   }
 
+  /**
+   * 执行一个已认领的阶段：续租、签发模型令牌、调用执行器、按结果写回。
+   * 写回优先级：被暂停 → 待人处理；失去租约 → 丢弃结果；否则完成或失败。
+   */
   private async execute(run: Run): Promise<void> {
     const { stage, abort } = run;
     const { owner, leaseMs } = this.options;
@@ -148,6 +180,7 @@ export class TaskScheduler {
       return;
     }
 
+    /** 续租失败（认领已被他人接管）后为 true，此后结果一律丢弃 */
     let leaseLost = false;
     const renew = setInterval(() => {
       if (!this.store.renewLease(stage.id, owner, leaseMs)) {
@@ -185,6 +218,10 @@ export class TaskScheduler {
     }
   }
 
+  /**
+   * 核对中断的认领：超过最大尝试次数直接待人处理，否则问执行器上一次尝试的结果。
+   * 所有写回都带「原持有者」条件，与其他写入竞争时只有一方成功。
+   */
   private async recoverInterrupted(): Promise<void> {
     const maxAttempts = this.options.maxStageAttempts ?? 3;
     const interrupted = this.store.listInterruptedClaims(this.options.owner)
