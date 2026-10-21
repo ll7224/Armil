@@ -1,39 +1,113 @@
+/**
+ * 任务中心核心入口 (`pnpm start:center`)
+ *
+ * 启动顺序：读配置 → 打开并迁移数据库 → 获取单核心锁 → 准备令牌与事件清理
+ * → 组装模型代理、调度器、管理 API → 开始监听与调度。收到 SIGINT / SIGTERM 时按相反顺序停止。
+ * 不依赖任何飞书配置，与 src/index.ts 是两个独立进程。
+ */
+import 'dotenv/config';
 import { randomUUID } from 'node:crypto';
 import { join } from 'node:path';
+import { AgentRegistry } from './agents.js';
+import { AdminTokenStore } from './auth.js';
+import { BudgetLedger } from './budget.js';
+import { DirectStageExecutor } from './classifier.js';
 import { loadTaskCenterConfig } from './config.js';
+import { CoreLock } from './core-lock.js';
 import { openDatabase } from './db.js';
-import { createMockExecutor } from './executor.js';
+import { createMockExecutor, RoutingExecutor } from './executor.js';
 import { createTaskCenterServer } from './http.js';
+import { createModelProxyServer, ModelAccessRegistry } from './model-proxy.js';
 import { TaskScheduler } from './scheduler.js';
 import { TaskStore } from './store.js';
+import { printTokenOnce } from './token-cli.js';
 
+/** 配置文件路径，可用环境变量 TASK_CENTER_CONFIG 覆盖 */
 const configPath = process.env.TASK_CENTER_CONFIG ?? 'config/task-center.json';
 const config = await loadTaskCenterConfig(configPath);
 
 const { db, backupPath } = openDatabase(join(config.dataDir, 'task-center.db'));
 if (backupPath) console.log(`[task-center] 迁移前已备份数据库: ${backupPath}`);
 
+/** 本次进程的核心实例 id；每次启动都不同，用于区分认领持有者 */
+const owner = `core-${randomUUID()}`;
+const lock = new CoreLock(db, owner, config.leaseMs);
+const { previousOwner } = lock.acquire();
+if (previousOwner) console.log(`[task-center] 接管上一个核心实例 ${previousOwner} 留下的数据库锁，将核对其未完成的阶段`);
+
 const store = new TaskStore(db);
-const scheduler = new TaskScheduler(store, createMockExecutor(), config.projects, {
-  owner: `core-${randomUUID()}`,
+const tokens = new AdminTokenStore(db);
+if (!tokens.hasActiveToken()) printTokenOnce(tokens.issue(), '首次启动，已生成管理员令牌');
+
+/** 清理超出保留数的旧事件：启动时一次，之后每小时一次 */
+const pruneEvents = () => store.pruneEvents(config.eventRetention);
+pruneEvents();
+const pruneTimer = setInterval(pruneEvents, 60 * 60 * 1000);
+
+/** 模型代理：CLI 只拿到本核心签发的临时令牌，真实 Key 从 .env 读取并由代理注入 */
+const ledger = new BudgetLedger(db, config);
+const modelAccess = new ModelAccessRegistry();
+const proxyOrigin = `http://${config.modelProxy.host}:${config.modelProxy.port}`;
+/** Agent 池与执行器：direct 引擎经代理直连模型 API，CLI 引擎目前由模拟执行器代替（真实 Worker 在 #7） */
+const agents = new AgentRegistry(config.agents, config.projects);
+const executor = new RoutingExecutor({ direct: new DirectStageExecutor(), cli: createMockExecutor() });
+if (config.agents.length === 0) console.warn('[task-center] 未配置任何 Agent，所有阶段都会停在「没有合适 Agent」');
+
+const scheduler = new TaskScheduler(store, executor, config.projects, {
+  owner,
+  agents,
   leaseMs: config.leaseMs,
   pollIntervalMs: config.pollIntervalMs,
+  globalConcurrency: config.concurrency.global,
+  maxStageAttempts: config.maxStageAttempts,
+  modelAccess: {
+    registry: modelAccess,
+    anthropicBaseUrl: `${proxyOrigin}/anthropic`,
+    openaiBaseUrl: `${proxyOrigin}/openai/v1`,
+  },
   onError: error => console.error('[task-center] 调度失败', error),
 });
-const server = createTaskCenterServer(store, config.projects);
+const server = createTaskCenterServer({ store, tokens, projects: config.projects, ledger }, config.listen.tls);
+const proxy = createModelProxyServer({
+  config,
+  ledger,
+  access: modelAccess,
+  onPause: (context, reason) => {
+    console.warn(`[model-proxy] 暂停 ${context.label ?? context.stageId ?? context.projectId}：${reason}`);
+    if (context.stageId) scheduler.pauseStage(context.stageId, reason);
+  },
+});
+proxy.listen(config.modelProxy.port, config.modelProxy.host, () => {
+  console.log(`[task-center] 模型代理已启动 ${proxyOrigin}（价格表 ${config.pricing.length} 项）`);
+});
 
 server.listen(config.listen.port, config.listen.host, () => {
-  console.log(`[task-center] 已启动 http://${config.listen.host}:${config.listen.port}（项目 ${config.projects.length} 个，执行器 ${config.executor}）`);
+  const scheme = config.listen.tls ? 'https' : 'http';
+  console.log(`[task-center] 已启动 ${scheme}://${config.listen.host}:${config.listen.port}（项目 ${config.projects.length} 个，Agent ${config.agents.length} 个，全局并发 ${config.concurrency.global}，执行器 ${config.executor}）`);
 });
 scheduler.start();
+/** 锁心跳：与续租同频；发现锁被接管则立即停机，避免两个核心同时调度 */
+const lockHeartbeat = setInterval(() => {
+  if (lock.heartbeat()) return;
+  console.error('[task-center] 数据库锁已被其他核心接管，停止调度');
+  void shutdown('LOCK_LOST');
+}, Math.max(Math.floor(config.leaseMs / 3), 1_000));
 
+/** 防止重复触发停机 */
 let shuttingDown = false;
+/** 停止监听与调度，释放锁并关闭数据库；运行中阶段的认领保留，由下一个核心核对 */
 async function shutdown(signal: string): Promise<void> {
   if (shuttingDown) return;
   shuttingDown = true;
   console.log(`[task-center] 收到 ${signal}，正在停止`);
+  clearInterval(pruneTimer);
+  clearInterval(lockHeartbeat);
   server.close();
+  server.closeAllConnections();
+  proxy.close();
+  proxy.closeAllConnections();
   await scheduler.stop();
+  lock.release();
   db.close();
   process.exit(0);
 }

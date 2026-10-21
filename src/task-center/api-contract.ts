@@ -1,0 +1,215 @@
+/**
+ * 管理 API 契约 (API Contract)
+ *
+ * 请求、响应与事件的唯一结构定义：服务端用它校验请求，测试用它校验响应，
+ * 并由 buildOpenApiDocument 生成 OpenAPI 3.1 文档供桌面端生成类型。
+ * 使用 zod 3.25 自带的 zod/v4，因为它内置 JSON Schema 导出。
+ */
+import { z } from 'zod/v4';
+import { ClassificationSchema } from './classifier.js';
+import { STAGE_TEMPLATE_IDS, WORK_ITEM_TEMPLATES } from './templates.js';
+
+/** 所有错误响应的统一结构 */
+export const ErrorSchema = z.object({ error: z.string() }).meta({ id: 'Error' });
+
+/** 手动发布工作项的请求体；不指定 template 时先由分类 Agent 判断类型与清晰度，再由核心确定模板 */
+export const NewWorkItemSchema = z.object({
+  projectId: z.string().min(1),
+  template: z.enum(STAGE_TEMPLATE_IDS).optional().describe('指定后跳过分类；缺省为自动分类'),
+  title: z.string().trim().min(1).max(200),
+  goal: z.string().trim().min(1).max(10_000),
+  background: z.string().trim().max(20_000).optional(),
+}).meta({ id: 'NewWorkItem' });
+
+/** 工作项（不含阶段） */
+export const WorkItemSchema = z.object({
+  id: z.string(),
+  projectId: z.string(),
+  template: z.enum(WORK_ITEM_TEMPLATES).describe('triage 表示尚未分类'),
+  title: z.string(),
+  goal: z.string(),
+  background: z.string().optional(),
+  status: z.enum(['pending', 'running', 'needs_attention', 'completed', 'failed']),
+  classification: ClassificationSchema.optional().describe('分类 Agent 的结论（仅供参考，模板由核心按规则确定）'),
+  createdAt: z.string(),
+  updatedAt: z.string(),
+}).meta({ id: 'WorkItem' });
+
+/** 阶段任务 */
+export const StageTaskSchema = z.object({
+  id: z.string(),
+  workItemId: z.string(),
+  seq: z.number().int(),
+  stageKey: z.string(),
+  capability: z.string(),
+  status: z.enum(['blocked', 'ready', 'claimed', 'needs_attention', 'completed', 'failed']),
+  owner: z.string().optional(),
+  leaseExpiresAt: z.number().int().optional().describe('毫秒时间戳；续租不产生事件，看板上的值可能滞后'),
+  attempts: z.number().int(),
+  agentId: z.string().optional().describe('最近一次执行该阶段的 Agent'),
+  waitingReason: z.string().optional().describe('就绪却无法开始的原因，例如没有合适 Agent'),
+  result: z.string().optional(),
+  error: z.string().optional(),
+  attentionReason: z.string().optional().describe('needs_attention 时的原因，例如重启时无法确认执行结果'),
+  createdAt: z.string(),
+  updatedAt: z.string(),
+}).meta({ id: 'StageTask' });
+
+/** 工作项详情：带全部阶段 */
+export const WorkItemDetailSchema = WorkItemSchema.extend({ stages: z.array(StageTaskSchema) }).meta({ id: 'WorkItemDetail' });
+
+export const ProjectSummarySchema = z.object({ id: z.string(), name: z.string() }).meta({ id: 'ProjectSummary' });
+
+/** 看板快照 */
+export const SnapshotSchema = z.object({
+  seq: z.number().int().describe('快照对应的最新事件序号；订阅 /events 时作为 lastEventId 传入'),
+  workItems: z.array(WorkItemDetailSchema),
+}).meta({ id: 'Snapshot' });
+
+/** 项目模型费用概览；金额单位均为美元 */
+export const ProjectUsageSchema = z.object({
+  projectId: z.string(),
+  limitUsd: z.number().nullable().describe('项目上限；null 表示未配置预算，该项目禁止模型调用'),
+  spentUsd: z.number(),
+  reservedUsd: z.number().describe('在途调用的预留额'),
+  remainingUsd: z.number().nullable(),
+  global: z.object({ limitUsd: z.number().nullable(), spentUsd: z.number(), reservedUsd: z.number() }),
+  blocks: z.array(z.object({
+    provider: z.enum(['anthropic', 'openai']),
+    reason: z.string(),
+    createdAt: z.string(),
+  })).describe('因响应无法计量而暂停的厂商，需管理员确认后解除'),
+  recent: z.array(z.object({
+    projectId: z.string(),
+    workItemId: z.string().optional(),
+    stageId: z.string().optional(),
+    provider: z.enum(['anthropic', 'openai']),
+    model: z.string(),
+    statusCode: z.number().int(),
+    inputTokens: z.number().int(),
+    outputTokens: z.number().int(),
+    cacheReadTokens: z.number().int(),
+    cacheWriteTokens: z.number().int(),
+    costUsd: z.number(),
+    metering: z.enum(['metered', 'estimated', 'unmeterable']),
+    createdAt: z.string(),
+  })).describe('最近 20 次调用，新的在前'),
+}).meta({ id: 'ProjectUsage' });
+
+/** 轮换后返回的新管理员令牌 */
+export const TokenSchema = z.object({ token: z.string() }).meta({ id: 'Token' });
+
+/** SSE 事件：payload 为变更后的完整实体；stage_task.updated 按「有则更新、无则插入」处理 */
+export const TaskEventSchema = z.discriminatedUnion('type', [
+  z.object({ seq: z.number().int(), type: z.literal('work_item.created'), createdAt: z.string(), payload: z.object({ workItem: WorkItemSchema, stages: z.array(StageTaskSchema) }) }),
+  z.object({ seq: z.number().int(), type: z.literal('work_item.updated'), createdAt: z.string(), payload: z.object({ workItem: WorkItemSchema }) }),
+  z.object({ seq: z.number().int(), type: z.literal('stage_task.updated'), createdAt: z.string(), payload: z.object({ stageTask: StageTaskSchema }) }),
+]).meta({ id: 'TaskEvent' });
+
+/** SSE reset 事件：无法补发时发送，客户端应重新拉取快照 */
+export const ResetEventSchema = z.object({
+  reason: z.enum(['gap', 'ahead']).describe('gap：所需事件已被清理；ahead：序号超过核心的最新序号（数据库被重置）'),
+  latestSeq: z.number().int(),
+}).meta({ id: 'ResetEvent' });
+
+/** 写入 components.schemas 的全部结构，顺序即文档中的顺序 */
+const SCHEMAS = [
+  ErrorSchema, NewWorkItemSchema, WorkItemSchema, StageTaskSchema, WorkItemDetailSchema,
+  ProjectSummarySchema, SnapshotSchema, ProjectUsageSchema, TokenSchema, TaskEventSchema, ResetEventSchema,
+];
+
+/** OpenAPI 引用与常用响应片段的简写 */
+const ref = (id: string) => ({ $ref: `#/components/schemas/${id}` });
+const json = (id: string) => ({ content: { 'application/json': { schema: ref(id) } } });
+const errors = {
+  400: { description: '参数错误', ...json('Error') },
+  401: { description: '缺少或无效的管理员令牌', ...json('Error') },
+};
+
+const REQUEST_SCHEMAS = new Set<z.ZodType>([NewWorkItemSchema]);
+
+function componentSchemas(): Record<string, unknown> {
+  // Requests are described as clients send them (defaults optional), responses as the core returns them.
+  const render = (io: 'input' | 'output') => (z.toJSONSchema(z.globalRegistry, {
+    uri: id => `#/components/schemas/${id}`,
+    io,
+  }) as { schemas: Record<string, Record<string, unknown>> }).schemas;
+  const views = { input: render('input'), output: render('output') };
+  return Object.fromEntries(SCHEMAS.map(schema => {
+    const id = z.globalRegistry.get(schema)!.id!;
+    const { $schema: _schema, $id: _id, id: _metaId, ...rest } = views[REQUEST_SCHEMAS.has(schema) ? 'input' : 'output'][id];
+    return [id, rest];
+  }));
+}
+
+/** 生成 OpenAPI 3.1 文档；路径描述手写，结构从 Zod 定义自动导出 */
+export function buildOpenApiDocument(version: string): Record<string, unknown> {
+  return {
+    openapi: '3.1.0',
+    info: { title: 'Agent OS 任务中心', version },
+    components: {
+      schemas: componentSchemas(),
+      securitySchemes: { adminToken: { type: 'http', scheme: 'bearer' } },
+    },
+    security: [{ adminToken: [] }],
+    paths: {
+      '/api/v1/health': { get: { summary: '健康检查', security: [], responses: { 200: { description: 'OK' } } } },
+      '/api/v1/openapi.json': { get: { summary: '本文档', security: [], responses: { 200: { description: 'OpenAPI 3.1' } } } },
+      '/api/v1/auth/rotate': { post: { summary: '轮换管理员令牌（旧令牌立即失效，新令牌只返回这一次）', responses: { 200: { description: '新令牌', ...json('Token') }, 401: errors[401] } } },
+      '/api/v1/projects': { get: { summary: '项目列表', responses: { 200: { description: '项目', content: { 'application/json': { schema: { type: 'object', properties: { projects: { type: 'array', items: ref('ProjectSummary') } }, required: ['projects'] } } } }, 401: errors[401] } } },
+      '/api/v1/projects/{id}/usage': {
+        get: {
+          summary: '项目模型用量与预算',
+          parameters: [{ name: 'id', in: 'path', required: true, schema: { type: 'string' } }],
+          responses: { 200: { description: '用量', ...json('ProjectUsage') }, 401: errors[401], 404: { description: '项目不存在', ...json('Error') } },
+        },
+      },
+      '/api/v1/projects/{id}/model-blocks/{provider}': {
+        delete: {
+          summary: '确认后解除某厂商的「无法计量」封禁',
+          parameters: [
+            { name: 'id', in: 'path', required: true, schema: { type: 'string' } },
+            { name: 'provider', in: 'path', required: true, schema: { type: 'string', enum: ['anthropic', 'openai'] } },
+          ],
+          responses: { 204: { description: '已解除' }, 401: errors[401], 404: { description: '没有该封禁', ...json('Error') } },
+        },
+      },
+      '/api/v1/snapshot': { get: { summary: '看板完整快照', responses: { 200: { description: '快照', ...json('Snapshot') }, 401: errors[401] } } },
+      '/api/v1/events': {
+        get: {
+          summary: 'SSE 事件流',
+          description: [
+            '每条消息带 `id: <seq>`，`event:` 为 TaskEvent.type，`data:` 为 TaskEvent JSON。',
+            '重连时用 `Last-Event-ID` 头（或首次连接时用 `lastEventId` 查询参数，取快照的 seq）补发其后的全部事件。',
+            '都不提供时只推送连接之后的新事件。',
+            '无法补发时发送 `event: reset`（data 为 ResetEvent）并关闭连接，客户端应重新拉取 /snapshot。',
+          ].join('\n'),
+          parameters: [
+            { name: 'Last-Event-ID', in: 'header', required: false, schema: { type: 'integer' } },
+            { name: 'lastEventId', in: 'query', required: false, schema: { type: 'integer' } },
+          ],
+          responses: { 200: { description: 'text/event-stream', content: { 'text/event-stream': { schema: { oneOf: [ref('TaskEvent'), ref('ResetEvent')] } } } }, 401: errors[401] },
+        },
+      },
+      '/api/v1/work-items': {
+        get: {
+          summary: '工作项列表',
+          parameters: [{ name: 'projectId', in: 'query', required: false, schema: { type: 'string' } }],
+          responses: { 200: { description: '工作项', content: { 'application/json': { schema: { type: 'object', properties: { workItems: { type: 'array', items: ref('WorkItem') } }, required: ['workItems'] } } } }, 401: errors[401] },
+        },
+        post: {
+          summary: '手动发布工作项',
+          requestBody: { required: true, ...json('NewWorkItem') },
+          responses: { 201: { description: '已创建', ...json('WorkItemDetail') }, ...errors },
+        },
+      },
+      '/api/v1/work-items/{id}': {
+        get: {
+          summary: '工作项详情',
+          parameters: [{ name: 'id', in: 'path', required: true, schema: { type: 'string' } }],
+          responses: { 200: { description: '详情', ...json('WorkItemDetail') }, 401: errors[401], 404: { description: '不存在', ...json('Error') } },
+        },
+      },
+    },
+  };
+}

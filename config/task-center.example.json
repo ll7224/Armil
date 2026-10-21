@@ -1,10 +1,125 @@
 {
-  "listen": { "host": "127.0.0.1", "port": 7420 },
+  "listen": {
+    "host": "127.0.0.1",
+    "port": 7420
+  },
+  "modelProxy": {
+    "host": "127.0.0.1",
+    "port": 7421
+  },
   "dataDir": "data/task-center",
   "executor": "mock",
   "pollIntervalMs": 1000,
   "leaseMs": 90000,
+  "concurrency": {
+    "global": 2
+  },
+  "maxStageAttempts": 3,
+  "eventRetention": 10000,
+  "budget": {
+    "globalLimitUsd": 50
+  },
+  "reservation": {
+    "defaultMaxOutputTokens": 32000
+  },
+  "pricing": [
+    {
+      "provider": "anthropic",
+      "model": "claude-opus-5-5",
+      "inputPerMTok": 4,
+      "outputPerMTok": 20,
+      "cacheReadPerMTok": 0.2,
+      "cacheWritePerMTok": 5
+    },
+    {
+      "provider": "anthropic",
+      "model": "claude-sonnet-5-5",
+      "inputPerMTok": 2,
+      "outputPerMTok": 10,
+      "cacheReadPerMTok": 0.2,
+      "cacheWritePerMTok": 2.5
+    }
+  ],
   "projects": [
-    { "id": "sandbox-a", "name": "沙箱仓库 A", "workspaceDir": "." }
+    {
+      "id": "sandbox-a",
+      "name": "沙箱仓库 A",
+      "workspaceDir": ".",
+      "maxConcurrency": 1,
+      "budget": {
+        "limitUsd": 20
+      },
+      "models": {
+        "anthropic": {
+          "apiKeyEnv": "SANDBOX_A_ANTHROPIC_KEY"
+        },
+        "openai": {
+          "baseUrl": "https://your-relay.example.com/v1",
+          "apiKeyEnv": "SANDBOX_A_OPENAI_KEY"
+        }
+      }
+    },
+    {
+      "id": "sandbox-b",
+      "name": "沙箱仓库 B",
+      "workspaceDir": ".",
+      "maxConcurrency": 1,
+      "budget": {
+        "limitUsd": 20
+      },
+      "models": {
+        "anthropic": {
+          "apiKeyEnv": "SANDBOX_B_ANTHROPIC_KEY"
+        }
+      }
+    }
+  ],
+  "agents": [
+    {
+      "id": "classifier",
+      "role": "分类员",
+      "capabilities": [
+        "classify"
+      ],
+      "engine": "direct",
+      "provider": "anthropic",
+      "model": "claude-opus-5-5"
+    },
+    {
+      "id": "coder",
+      "role": "程序员",
+      "capabilities": [
+        "develop"
+      ],
+      "engine": "claude-code",
+      "provider": "anthropic",
+      "model": "claude-opus-5-5",
+      "prompt": "你是本项目的程序员，按需求实现并补充测试。",
+      "maxConcurrency": 2
+    },
+    {
+      "id": "tester",
+      "role": "测试工程师",
+      "capabilities": [
+        "test",
+        "report"
+      ],
+      "engine": "claude-code",
+      "provider": "anthropic",
+      "model": "claude-sonnet-5-5"
+    },
+    {
+      "id": "pm",
+      "role": "产品经理",
+      "capabilities": [
+        "product"
+      ],
+      "engine": "codex",
+      "provider": "openai",
+      "model": "<填写已在 pricing 中配置的 OpenAI 模型>",
+      "projects": [
+        "sandbox-a"
+      ]
+    }
   ]
 }

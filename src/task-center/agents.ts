@@ -1,0 +1,59 @@
+/**
+ * Agent 注册表 (Agent Registry)
+ *
+ * 根据阶段所需能力与所属项目挑选可执行的 Agent：
+ * - 没有任何合格 Agent → 给出原因，阶段保持就绪并在看板上展示原因（不会降级为高权限执行）；
+ * - 有合格 Agent 但并发都已占满 → 本轮跳过，等待空闲。
+ */
+import type { AgentConfig, ProjectConfig } from './config.js';
+
+/** 挑选结果 */
+export type AgentPick =
+  | { kind: 'picked'; agent: AgentConfig }
+  /** 有合格 Agent，但都已达到各自的并发上限 */
+  | { kind: 'busy' }
+  /** 没有合格 Agent；reason 会写到阶段上供管理员查看 */
+  | { kind: 'none'; reason: string };
+
+export class AgentRegistry {
+  private readonly agents: readonly AgentConfig[];
+  private readonly projects: Map<string, ProjectConfig>;
+
+  constructor(agents: readonly AgentConfig[], projects: readonly ProjectConfig[]) {
+    this.agents = agents;
+    this.projects = new Map(projects.map(project => [project.id, project]));
+  }
+
+  get(agentId: string): AgentConfig | undefined {
+    return this.agents.find(agent => agent.id === agentId);
+  }
+
+  /**
+   * 某项目里能执行某能力的全部 Agent。
+   * Agent 未显式列出项目时，只参与配置了其厂商上游的项目（否则调用必然被代理拒绝）。
+   */
+  eligible(capability: string, projectId: string): AgentConfig[] {
+    const project = this.projects.get(projectId);
+    if (!project) return [];
+    return this.agents.filter(agent =>
+      agent.capabilities.includes(capability)
+      && (agent.projects ? agent.projects.includes(projectId) : Boolean(project.models[agent.provider])),
+    );
+  }
+
+  /**
+   * 挑一个有空闲并发的 Agent；多个都空闲时取当前负载最低的，负载相同按配置顺序。
+   * @param running 每个 Agent 当前在执行的阶段数（agentId → 数量）
+   */
+  pick(capability: string, projectId: string, running: ReadonlyMap<string, number>): AgentPick {
+    const candidates = this.eligible(capability, projectId);
+    if (candidates.length === 0) {
+      return { kind: 'none', reason: `没有可执行「${capability}」的 Agent（项目 ${projectId}），请在配置中添加` };
+    }
+    const free = candidates.filter(agent => (running.get(agent.id) ?? 0) < agent.maxConcurrency);
+    if (free.length === 0) return { kind: 'busy' };
+    const load = (agent: AgentConfig) => (running.get(agent.id) ?? 0) / agent.maxConcurrency;
+    const agent = free.reduce((best, candidate) => (load(candidate) < load(best) ? candidate : best));
+    return { kind: 'picked', agent };
+  }
+}

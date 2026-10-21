@@ -1,9 +1,16 @@
+/**
+ * 任务中心数据库 (SQLite via node:sqlite)
+ *
+ * - 开启 WAL：读写互不阻塞，管理 API 与调度器、命令行工具可同时访问；
+ * - 迁移按版本号顺序执行，版本记录在 PRAGMA user_version；
+ * - 已有数据时迁移前先 VACUUM INTO 备份一份完整副本。
+ */
 import { existsSync, mkdirSync, statSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 
-// Append-only: an applied migration must never be edited, only followed by a new one.
-const MIGRATIONS: ReadonlyArray<{ version: number; sql: string }> = [
+/** 只追加：已发布的迁移绝不修改，只能在后面追加新版本 */
+export const MIGRATIONS: ReadonlyArray<{ version: number; sql: string }> = [
   {
     version: 1,
     sql: `
@@ -39,19 +46,143 @@ const MIGRATIONS: ReadonlyArray<{ version: number; sql: string }> = [
       CREATE INDEX stage_tasks_claimable ON stage_tasks (status, lease_expires_at);
     `,
   },
+  {
+    version: 2,
+    sql: `
+      -- AUTOINCREMENT keeps seq monotonic even after old events are pruned.
+      CREATE TABLE events (
+        seq INTEGER PRIMARY KEY AUTOINCREMENT,
+        type TEXT NOT NULL,
+        payload TEXT NOT NULL,
+        created_at TEXT NOT NULL
+      );
+
+      CREATE TABLE admin_tokens (
+        id TEXT PRIMARY KEY,
+        token_hash TEXT NOT NULL UNIQUE,
+        created_at TEXT NOT NULL,
+        revoked_at TEXT
+      );
+    `,
+  },
+  {
+    version: 3,
+    sql: `
+      -- SQLite cannot alter CHECK constraints, so both tables are rebuilt to add needs_attention.
+      CREATE TABLE work_items_v3 (
+        id TEXT PRIMARY KEY,
+        project_id TEXT NOT NULL,
+        template TEXT NOT NULL,
+        title TEXT NOT NULL,
+        goal TEXT NOT NULL,
+        background TEXT,
+        status TEXT NOT NULL CHECK (status IN ('pending', 'running', 'needs_attention', 'completed', 'failed')),
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      );
+      INSERT INTO work_items_v3 SELECT * FROM work_items;
+      DROP TABLE work_items;
+      ALTER TABLE work_items_v3 RENAME TO work_items;
+      CREATE INDEX work_items_project ON work_items (project_id, created_at);
+
+      CREATE TABLE stage_tasks_v3 (
+        id TEXT PRIMARY KEY,
+        work_item_id TEXT NOT NULL REFERENCES work_items (id),
+        seq INTEGER NOT NULL,
+        stage_key TEXT NOT NULL,
+        capability TEXT NOT NULL,
+        status TEXT NOT NULL CHECK (status IN ('blocked', 'ready', 'claimed', 'needs_attention', 'completed', 'failed')),
+        owner TEXT,
+        lease_expires_at INTEGER,
+        attempts INTEGER NOT NULL DEFAULT 0,
+        result TEXT,
+        error TEXT,
+        attention_reason TEXT,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL,
+        UNIQUE (work_item_id, seq)
+      );
+      INSERT INTO stage_tasks_v3 (id, work_item_id, seq, stage_key, capability, status, owner, lease_expires_at,
+                                  attempts, result, error, created_at, updated_at)
+        SELECT id, work_item_id, seq, stage_key, capability, status, owner, lease_expires_at,
+               attempts, result, error, created_at, updated_at FROM stage_tasks;
+      DROP TABLE stage_tasks;
+      ALTER TABLE stage_tasks_v3 RENAME TO stage_tasks;
+      CREATE INDEX stage_tasks_claimable ON stage_tasks (status, lease_expires_at);
+
+      CREATE TABLE core_lock (
+        id INTEGER PRIMARY KEY CHECK (id = 1),
+        owner TEXT NOT NULL,
+        pid INTEGER NOT NULL,
+        hostname TEXT NOT NULL,
+        heartbeat_at INTEGER NOT NULL
+      );
+    `,
+  },
+  {
+    version: 4,
+    sql: `
+      -- 每次经模型代理的调用一行；金额以「微美元」整数存储，避免浮点累加误差。
+      CREATE TABLE model_usage (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        project_id TEXT NOT NULL,
+        work_item_id TEXT,
+        stage_id TEXT,
+        provider TEXT NOT NULL,
+        model TEXT NOT NULL,
+        status_code INTEGER NOT NULL,
+        input_tokens INTEGER NOT NULL DEFAULT 0,
+        output_tokens INTEGER NOT NULL DEFAULT 0,
+        cache_read_tokens INTEGER NOT NULL DEFAULT 0,
+        cache_write_tokens INTEGER NOT NULL DEFAULT 0,
+        cost_micros INTEGER NOT NULL,
+        -- metered：按响应用量计费；estimated：连接中断等，按部分用量或预留额估算；unmeterable：成功响应却没有用量
+        metering TEXT NOT NULL CHECK (metering IN ('metered', 'estimated', 'unmeterable')),
+        created_at TEXT NOT NULL
+      );
+      CREATE INDEX model_usage_project ON model_usage (project_id, id);
+
+      -- 某项目某厂商出现无法计量的响应后被封禁，直到管理员确认解除。
+      CREATE TABLE model_blocks (
+        project_id TEXT NOT NULL,
+        provider TEXT NOT NULL,
+        reason TEXT NOT NULL,
+        created_at TEXT NOT NULL,
+        PRIMARY KEY (project_id, provider)
+      );
+    `,
+  },
+  {
+    version: 5,
+    sql: `
+      -- 执行该阶段的 Agent，以及「没有合适 Agent」等等待原因（就绪但无法开始时展示给管理员）
+      ALTER TABLE stage_tasks ADD COLUMN agent_id TEXT;
+      ALTER TABLE stage_tasks ADD COLUMN waiting_reason TEXT;
+      -- 分类 Agent 的结论（JSON），模型输出只作参考，模板由核心按规则确定
+      ALTER TABLE work_items ADD COLUMN classification TEXT;
+    `,
+  },
 ];
 
+/** 当前代码期望的结构版本 */
 export const LATEST_SCHEMA_VERSION = MIGRATIONS.at(-1)!.version;
 
 export interface OpenDatabaseResult {
   db: DatabaseSync;
+  /** 本次执行了迁移且原库有数据时，迁移前备份的路径 */
   backupPath?: string;
 }
 
+/**
+ * 打开（必要时创建）数据库并迁移到最新版本。
+ * 每个迁移在独立事务中执行并做外键校验，失败则回滚该版本并抛错，库停留在上一个版本。
+ */
 export function openDatabase(path: string): OpenDatabaseResult {
   mkdirSync(dirname(path), { recursive: true });
+  /** 打开前文件是否已有内容；空库首次初始化不需要备份 */
   const hadData = existsSync(path) && statSync(path).size > 0;
   const db = new DatabaseSync(path);
+  // busy_timeout：另一个连接持有写锁时最多等待 5 秒，而不是立即报 SQLITE_BUSY
   db.exec('PRAGMA journal_mode = WAL; PRAGMA foreign_keys = ON; PRAGMA busy_timeout = 5000;');
 
   const current = (db.prepare('PRAGMA user_version').get() as { user_version: number }).user_version;
@@ -63,16 +194,24 @@ export function openDatabase(path: string): OpenDatabaseResult {
     backupPath = join(dirname(path), `backup-v${current}-${Date.now()}.db`);
     db.prepare('VACUUM INTO ?').run(backupPath);
   }
-  for (const migration of pending) {
-    db.exec('BEGIN IMMEDIATE');
-    try {
-      db.exec(migration.sql);
-      db.exec(`PRAGMA user_version = ${migration.version}`);
-      db.exec('COMMIT');
-    } catch (error) {
-      db.exec('ROLLBACK');
-      throw new Error(`数据库迁移 v${migration.version} 失败`, { cause: error });
+  // 重建表需要暂时关闭外键；该 PRAGMA 在事务内无效，所以在事务外开关
+  db.exec('PRAGMA foreign_keys = OFF');
+  try {
+    for (const migration of pending) {
+      db.exec('BEGIN IMMEDIATE');
+      try {
+        db.exec(migration.sql);
+        const violations = db.prepare('PRAGMA foreign_key_check').all();
+        if (violations.length > 0) throw new Error(`外键校验失败: ${JSON.stringify(violations.slice(0, 3))}`);
+        db.exec(`PRAGMA user_version = ${migration.version}`);
+        db.exec('COMMIT');
+      } catch (error) {
+        db.exec('ROLLBACK');
+        throw new Error(`数据库迁移 v${migration.version} 失败`, { cause: error });
+      }
     }
+  } finally {
+    db.exec('PRAGMA foreign_keys = ON');
   }
   return { db, backupPath };
 }

@@ -1,24 +1,192 @@
+/**
+ * 任务中心配置 (config/task-center.json)
+ *
+ * 用 Zod 校验并补齐默认值；相对路径一律相对进程工作目录解析。
+ * 凭证不写在这里：模型 API Key 只通过 apiKeyEnv 引用 .env 中的环境变量名。
+ */
 import { readFile } from 'node:fs/promises';
 import { resolve } from 'node:path';
 import { z } from 'zod';
+
+/** 模型厂商标识：决定代理使用哪种协议（Anthropic Messages / OpenAI Responses）转发与计量 */
+export const MODEL_PROVIDERS = ['anthropic', 'openai'] as const;
+export type ModelProvider = (typeof MODEL_PROVIDERS)[number];
+
+/** 各厂商官方 API 的默认上游地址；项目可用 baseUrl 改指向第三方中转 */
+export const DEFAULT_PROVIDER_BASE_URLS: Record<ModelProvider, string> = {
+  // Anthropic 约定 base URL 不含 /v1，与 Claude Code 的 ANTHROPIC_BASE_URL 一致
+  anthropic: 'https://api.anthropic.com',
+  // OpenAI 约定 base URL 含 /v1，与 Codex / SDK 的 OPENAI_BASE_URL 一致
+  openai: 'https://api.openai.com/v1',
+};
+
+/** 项目对某个厂商的上游配置；API Key 只通过环境变量名引用，配置文件里不出现明文 */
+const ProjectUpstreamSchema = z.object({
+  /** 上游地址（官方或中转），缺省使用 DEFAULT_PROVIDER_BASE_URLS */
+  baseUrl: z.string().url().optional(),
+  /** 保存 API Key 的环境变量名（写在 .env 里），例如 SANDBOX_A_ANTHROPIC_KEY */
+  apiKeyEnv: z.string().regex(/^[A-Z_][A-Z0-9_]*$/, 'apiKeyEnv 应为环境变量名，例如 SANDBOX_A_ANTHROPIC_KEY'),
+});
 
 const ProjectSchema = z.object({
   id: z.string().regex(/^[a-z0-9][a-z0-9-]*$/, '项目 id 只能包含小写字母、数字和连字符'),
   name: z.string().min(1),
   workspaceDir: z.string().min(1),
+  /** 该项目同时执行的阶段数上限 */
+  maxConcurrency: z.number().int().min(1).default(1),
+  /** 按厂商配置的模型上游；未配置的厂商在该项目下不可调用 */
+  models: z.object({
+    anthropic: ProjectUpstreamSchema.optional(),
+    openai: ProjectUpstreamSchema.optional(),
+  }).default({}),
+  /** 项目累计模型费用上限（美元）；未配置时该项目不允许任何模型调用，避免「不限额」自动执行 */
+  budget: z.object({ limitUsd: z.number().positive() }).optional(),
 });
 
+/** 价格表条目：单位为「美元 / 百万 token」，按中转或官方的实际单价填写 */
+const PriceSchema = z.object({
+  provider: z.enum(MODEL_PROVIDERS),
+  /** 与请求体 model 字段完全一致的模型名 */
+  model: z.string().min(1),
+  /** 未命中缓存的输入单价 */
+  inputPerMTok: z.number().positive(),
+  /** 输出单价 */
+  outputPerMTok: z.number().positive(),
+  /** 缓存读取单价；缺省按输入单价计（偏保守） */
+  cacheReadPerMTok: z.number().nonnegative().optional(),
+  /** 缓存写入单价；缺省按输入单价计（Anthropic 实际为 1.25 倍，建议显式填写） */
+  cacheWritePerMTok: z.number().nonnegative().optional(),
+});
+export type ModelPrice = z.infer<typeof PriceSchema>;
+
+/**
+ * Agent 执行引擎：
+ * - claude-code / codex：在 Worker 中启动对应 CLI，只能搭配各自厂商的原生模型
+ * - direct：不启动 CLI，由核心直接调用模型 API（分类、评分等不改代码的 Agent），可选任意厂商
+ */
+export const AGENT_ENGINES = ['claude-code', 'codex', 'direct'] as const;
+export type AgentEngine = (typeof AGENT_ENGINES)[number];
+
+/** CLI 引擎与其唯一允许的模型厂商 */
+export const NATIVE_ENGINE_PROVIDER: Record<Exclude<AgentEngine, 'direct'>, ModelProvider> = {
+  'claude-code': 'anthropic',
+  codex: 'openai',
+};
+
+/** 只能由 direct 引擎执行的能力：这些阶段不需要、也不允许启动能改代码的 CLI */
+export const DIRECT_ONLY_CAPABILITIES = new Set(['classify']);
+
+/** 可配置的 Agent 定义；每次执行都是独立实例，不共享其他任务的 CLI 会话 */
+const AgentSchema = z.object({
+  id: z.string().regex(/^[a-z0-9][a-z0-9-]*$/, 'Agent id 只能包含小写字母、数字和连字符'),
+  /** 角色名称，例如「程序员」「产品经理」，用于展示与提示词 */
+  role: z.string().min(1),
+  /** 能执行的阶段能力，对应模板阶段的 capability，例如 develop、test、classify */
+  capabilities: z.array(z.string().min(1)).min(1),
+  engine: z.enum(AGENT_ENGINES),
+  provider: z.enum(MODEL_PROVIDERS),
+  /** 模型名，必须出现在价格表中 */
+  model: z.string().min(1),
+  /** 追加到阶段提示词前的角色说明 */
+  prompt: z.string().optional(),
+  /** 该 Agent 需要的 Skills 名称（交给 CLI 加载，direct 引擎忽略） */
+  skills: z.array(z.string().min(1)).default([]),
+  /** 可参与的项目 id；缺省为所有配置了该厂商上游的项目 */
+  projects: z.array(z.string().min(1)).optional(),
+  /** 该 Agent 同时执行的阶段数上限（跨项目合计） */
+  maxConcurrency: z.number().int().min(1).default(1),
+});
+export type AgentConfig = z.infer<typeof AgentSchema>;
+
+/** 是否为本机回环地址；非回环监听必须配置 TLS */
+export function isLoopbackHost(host: string): boolean {
+  return host === 'localhost' || host === '::1' || /^127(\.\d{1,3}){3}$/.test(host);
+}
+
 const TaskCenterConfigSchema = z.object({
+  /** 管理 API 监听地址；默认只监听本机，远端访问需配置 tls 或走 Tailscale / 反向代理 */
   listen: z.object({
     host: z.string().default('127.0.0.1'),
     port: z.number().int().min(1).max(65_535).default(7420),
+    /** PEM 证书与私钥路径 */
+    tls: z.object({ certPath: z.string().min(1), keyPath: z.string().min(1) }).optional(),
   }).default({}),
+  /** 保留最近多少条看板事件，超出的每小时清理一次 */
+  eventRetention: z.number().int().min(100).default(10_000),
+  /** 数据库与备份所在目录 */
   dataDir: z.string().default('data/task-center'),
+  /** 阶段执行器；首版只有模拟执行器，真实 Worker 在后续切片加入 */
   executor: z.enum(['mock']).default('mock'),
+  /** 调度轮询间隔（毫秒） */
   pollIntervalMs: z.number().int().min(50).default(1_000),
+  /** 认领租约时长（毫秒），每 1/3 周期续租一次 */
   leaseMs: z.number().int().min(1_000).default(90_000),
+  /** 全局同时执行的阶段数上限 */
+  concurrency: z.object({ global: z.number().int().min(1).default(2) }).default({}),
+  /** 单个阶段最多被认领的次数，超过后中断不再自动重试 */
+  maxStageAttempts: z.number().int().min(1).default(3),
+  /** 模型代理监听地址：只给 Worker / CLI 使用，与管理 API 分端口，Worker 拿不到管理令牌也就碰不到管理接口 */
+  modelProxy: z.object({
+    host: z.string().default('127.0.0.1'),
+    port: z.number().int().min(1).max(65_535).default(7421),
+  }).default({}),
+  /** 全局价格表；不在表中的模型一律拒绝调用 */
+  pricing: z.array(PriceSchema).default([]),
+  /** 全局累计费用上限（美元），跨项目共享；缺省不设全局上限，仅受各项目上限约束 */
+  budget: z.object({ globalLimitUsd: z.number().positive().optional() }).default({}),
+  /** 请求未声明最大输出 token 时，预留额度按这个输出量估算 */
+  reservation: z.object({ defaultMaxOutputTokens: z.number().int().positive().default(32_000) }).default({}),
   projects: z.array(ProjectSchema).min(1),
+  /** Agent 池；没有任何 Agent 时，所有阶段都会停在「没有合适 Agent」的待处理状态 */
+  agents: z.array(AgentSchema).default([]),
 }).superRefine((config, ctx) => {
+  const projectsById = new Map(config.projects.map(project => [project.id, project]));
+  const pricedModels = new Set(config.pricing.map(price => `${price.provider}/${price.model}`));
+  const agentIds = new Set<string>();
+  for (const [index, agent] of config.agents.entries()) {
+    const at = (field: string) => ['agents', index, field];
+    if (agentIds.has(agent.id)) ctx.addIssue({ code: 'custom', path: at('id'), message: `Agent id 重复: ${agent.id}` });
+    agentIds.add(agent.id);
+
+    // 原生组合校验：CLI 引擎只能搭配自己厂商的模型，不做跨厂商协议转换
+    if (agent.engine !== 'direct' && NATIVE_ENGINE_PROVIDER[agent.engine] !== agent.provider) {
+      ctx.addIssue({
+        code: 'custom',
+        path: at('provider'),
+        message: `Agent ${agent.id} 的引擎 ${agent.engine} 只能搭配 ${NATIVE_ENGINE_PROVIDER[agent.engine]} 模型，不能使用 ${agent.provider}`,
+      });
+    }
+    for (const capability of agent.capabilities) {
+      if (DIRECT_ONLY_CAPABILITIES.has(capability) && agent.engine !== 'direct') {
+        ctx.addIssue({ code: 'custom', path: at('engine'), message: `Agent ${agent.id} 的能力 ${capability} 只能由 direct 引擎执行（不启动 CLI）` });
+      }
+    }
+    if (!pricedModels.has(`${agent.provider}/${agent.model}`)) {
+      ctx.addIssue({ code: 'custom', path: at('model'), message: `Agent ${agent.id} 的模型 ${agent.provider}/${agent.model} 不在价格表中` });
+    }
+    // 显式列出的项目必须存在，且配置了该 Agent 所需厂商的上游
+    for (const projectId of agent.projects ?? []) {
+      const project = projectsById.get(projectId);
+      if (!project) {
+        ctx.addIssue({ code: 'custom', path: at('projects'), message: `Agent ${agent.id} 引用了不存在的项目 ${projectId}` });
+      } else if (!project.models[agent.provider]) {
+        ctx.addIssue({ code: 'custom', path: at('projects'), message: `项目 ${projectId} 未配置 ${agent.provider} 上游，Agent ${agent.id} 无法参与` });
+      }
+    }
+  }
+  const priced = new Set<string>();
+  for (const [index, price] of config.pricing.entries()) {
+    const key = `${price.provider}/${price.model}`;
+    if (priced.has(key)) ctx.addIssue({ code: 'custom', path: ['pricing', index], message: `价格表重复: ${key}` });
+    priced.add(key);
+  }
+  if (!isLoopbackHost(config.listen.host) && !config.listen.tls) {
+    ctx.addIssue({
+      code: 'custom',
+      path: ['listen', 'host'],
+      message: `监听 ${config.listen.host} 不是本机地址，必须配置 listen.tls；或保持 127.0.0.1，用 Tailscale serve / 反向代理提供 TLS`,
+    });
+  }
   const seen = new Set<string>();
   for (const [index, project] of config.projects.entries()) {
     if (seen.has(project.id)) {
@@ -28,9 +196,15 @@ const TaskCenterConfigSchema = z.object({
   }
 });
 
+/** 校验并补齐默认值后的完整配置 */
 export type TaskCenterConfig = z.infer<typeof TaskCenterConfigSchema>;
 export type ProjectConfig = z.infer<typeof ProjectSchema>;
 
+/**
+ * 校验配置并把相对路径解析为绝对路径。
+ * @param baseDir 相对路径的基准目录
+ * @throws 配置不合法时抛出汇总了全部问题的错误
+ */
 export function parseTaskCenterConfig(input: unknown, baseDir: string): TaskCenterConfig {
   const parsed = TaskCenterConfigSchema.safeParse(input);
   if (!parsed.success) {
@@ -41,10 +215,14 @@ export function parseTaskCenterConfig(input: unknown, baseDir: string): TaskCent
   return {
     ...config,
     dataDir: resolve(baseDir, config.dataDir),
+    listen: config.listen.tls
+      ? { ...config.listen, tls: { certPath: resolve(baseDir, config.listen.tls.certPath), keyPath: resolve(baseDir, config.listen.tls.keyPath) } }
+      : config.listen,
     projects: config.projects.map(project => ({ ...project, workspaceDir: resolve(baseDir, project.workspaceDir) })),
   };
 }
 
+/** 读取并解析配置文件；文件不存在时提示从示例复制 */
 export async function loadTaskCenterConfig(path: string): Promise<TaskCenterConfig> {
   let raw: string;
   try {

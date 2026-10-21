@@ -1,23 +1,84 @@
+/**
+ * 阶段执行器 (Stage Executor)
+ *
+ * 调度器只依赖 StageExecutor 接口：run 执行一个阶段，inspectInterrupted 判断中断的尝试如何收尾。
+ * CliStageExecutor 经 src/cli/runner.ts 启动真实 CLI；模拟执行器回放固定事件流，不调用模型。
+ */
 import { ClaudeAdapter } from '../cli/claude-adapter.js';
 import { runCli } from '../cli/runner.js';
 import type { CliAdapter, CliEvent } from '../cli/types.js';
-import type { ProjectConfig } from './config.js';
-import type { StageTask, WorkItem } from './store.js';
+import type { AgentConfig, ProjectConfig } from './config.js';
+import type { StageFollowUp, StageTask, WorkItem } from './store.js';
 
+/** 一次执行尝试可用的模型代理入口：CLI 只拿到临时令牌，拿不到真实 API Key */
+export interface ModelAccess {
+  /** 本次尝试专属的代理访问令牌，执行结束即作废 */
+  token: string;
+  /** 交给 Claude Code 的 ANTHROPIC_BASE_URL，形如 http://127.0.0.1:7421/anthropic */
+  anthropicBaseUrl: string;
+  /** 交给 Codex 的 OPENAI_BASE_URL，形如 http://127.0.0.1:7421/openai/v1 */
+  openaiBaseUrl: string;
+}
+
+/** 一次阶段执行的全部输入 */
 export interface StageExecution {
   workItem: WorkItem;
   stage: StageTask;
   project: ProjectConfig;
+  /** 调度器为该阶段挑选的 Agent，决定引擎、模型与角色提示 */
+  agent: AgentConfig;
+  /** 停机、失去租约或被暂停时触发，执行器应尽快结束 */
   signal: AbortSignal;
+  /** 调度器配置了模型代理时提供；CLI 的所有模型请求都应经由它 */
+  modelAccess?: ModelAccess;
+  /** CLI 实时事件回调（工具调用、文本输出等） */
   onEvent?: (event: CliEvent) => void;
 }
 
-export interface StageExecutor {
-  run(execution: StageExecution): Promise<{ output: string }>;
+/**
+ * 把模型代理入口转换为 CLI 环境变量。
+ * 同时覆盖 API_KEY 与 AUTH_TOKEN，确保宿主进程环境里的真实 Key 不会被 CLI 读到并发往代理。
+ */
+export function modelAccessEnv(access: ModelAccess): Record<string, string> {
+  return {
+    ANTHROPIC_BASE_URL: access.anthropicBaseUrl,
+    ANTHROPIC_API_KEY: access.token,
+    ANTHROPIC_AUTH_TOKEN: access.token,
+    OPENAI_BASE_URL: access.openaiBaseUrl,
+    OPENAI_API_KEY: access.token,
+  };
 }
 
-export function stagePrompt(workItem: WorkItem, stage: StageTask): string {
+/**
+ * 执行器对一次中断尝试的判断：
+ * - restart：没有副作用，可放回队列重跑
+ * - completed：从产物确认已完成，直接回填 output
+ * - unknown：无法确认，转为待人处理并展示 reason
+ */
+export type InterruptedAttempt =
+  | { kind: 'restart' }
+  | { kind: 'completed'; output: string }
+  | { kind: 'unknown'; reason: string };
+
+/** 阶段执行结果 */
+export interface StageResult {
+  /** 阶段输出，写入 stage.result */
+  output: string;
+  /** 后续安排（例如分类后追加的阶段），与完成阶段在同一事务内写入 */
+  followUp?: StageFollowUp;
+}
+
+export interface StageExecutor {
+  /** 执行阶段并返回结果；抛错视为阶段失败 */
+  run(execution: StageExecution): Promise<StageResult>;
+  /** 核心重启或租约过期后，判断上一次尝试如何收尾 */
+  inspectInterrupted(stage: StageTask, project: ProjectConfig, agent?: AgentConfig): Promise<InterruptedAttempt>;
+}
+
+/** 把工作项与阶段信息拼成交给 CLI 的提示词；首行「阶段：xxx」也被模拟 CLI 用来识别阶段 */
+export function stagePrompt(workItem: WorkItem, stage: StageTask, agent?: AgentConfig): string {
   return [
+    ...(agent?.prompt ? [agent.prompt, ''] : []),
     `阶段：${stage.stageKey}`,
     `任务：${workItem.title}`,
     `目标：${workItem.goal}`,
@@ -25,19 +86,37 @@ export function stagePrompt(workItem: WorkItem, stage: StageTask): string {
   ].join('\n');
 }
 
+export interface CliStageExecutorOptions {
+  /** 单次 CLI 执行的超时（毫秒）；缺省使用 runner 的默认值 */
+  timeoutMs?: number;
+  /** Only an executor that cannot touch the workspace may blindly rerun an interrupted stage. */
+  sideEffectFree?: boolean;
+}
+
+/** 通过真实 CLI 进程执行阶段的执行器 */
 export class CliStageExecutor implements StageExecutor {
+  /**
+   * @param adapterFor 按阶段选择 CLI 适配器（Claude Code / Codex），后续由 Agent 定义决定
+   */
   constructor(
     private readonly adapterFor: (stage: StageTask) => CliAdapter,
-    private readonly timeoutMs?: number,
+    private readonly options: CliStageExecutorOptions = {},
   ) {}
 
-  async run({ workItem, stage, project, signal, onEvent }: StageExecution): Promise<{ output: string }> {
+  async inspectInterrupted(): Promise<InterruptedAttempt> {
+    return this.options.sideEffectFree
+      ? { kind: 'restart' }
+      : { kind: 'unknown', reason: '核心重启时该阶段正在执行，CLI 可能已修改工作区，无法确认执行结果' };
+  }
+
+  async run({ workItem, stage, project, agent, signal, modelAccess, onEvent }: StageExecution): Promise<StageResult> {
     const result = await runCli({
+      env: modelAccess ? modelAccessEnv(modelAccess) : undefined,
       adapter: this.adapterFor(stage),
-      prompt: stagePrompt(workItem, stage),
+      prompt: stagePrompt(workItem, stage, agent),
       cwd: project.workspaceDir,
       signal,
-      timeoutMs: this.timeoutMs,
+      timeoutMs: this.options.timeoutMs,
       allowedTools: [],
       onEvent,
     });
@@ -45,13 +124,15 @@ export class CliStageExecutor implements StageExecutor {
   }
 }
 
-/** Replays a fixed Claude stream-json transcript through the real runner, without calling any model. */
+/** 模拟 CLI：通过真实的 runner 回放一段固定的 Claude stream-json 事件流，不调用任何模型 */
 export class MockCliAdapter implements CliAdapter {
   readonly id = 'claude' as const;
   readonly command = process.execPath;
   readonly displayName = 'Mock CLI';
+  /** 复用 Claude 适配器的事件解析，使回放走与真实 CLI 相同的解析路径 */
   private readonly parser = new ClaudeAdapter();
 
+  /** @param stepDelayMs 每条事件之间的间隔，模拟执行耗时 */
   constructor(private readonly stepDelayMs = 20) {}
 
   parseEvents(line: string): CliEvent[] {
@@ -66,6 +147,7 @@ export class MockCliAdapter implements CliAdapter {
     throw new Error('模拟 CLI 不支持上下文压缩');
   }
 
+  /** 生成 `node -e <脚本>` 参数：脚本按间隔逐行输出 init → assistant → result 三条事件 */
   buildArgs(prompt: string): string[] {
     const stage = /^阶段：(.+)$/m.exec(prompt)?.[1] ?? 'unknown';
     const events = [
@@ -81,7 +163,29 @@ export class MockCliAdapter implements CliAdapter {
   }
 }
 
+/** 创建模拟执行器；声明无副作用，中断后可直接重跑 */
 export function createMockExecutor(stepDelayMs?: number): StageExecutor {
   const adapter = new MockCliAdapter(stepDelayMs);
-  return new CliStageExecutor(() => adapter);
+  return new CliStageExecutor(() => adapter, { sideEffectFree: true });
+}
+
+/**
+ * 按 Agent 引擎分派到对应执行器：direct 走核心直连 API，claude-code / codex 走 CLI。
+ * 调度器只持有这一个执行器。
+ */
+export class RoutingExecutor implements StageExecutor {
+  constructor(private readonly byEngine: { direct: StageExecutor; cli: StageExecutor }) {}
+
+  private target(agent: AgentConfig): StageExecutor {
+    return agent.engine === 'direct' ? this.byEngine.direct : this.byEngine.cli;
+  }
+
+  run(execution: StageExecution): Promise<StageResult> {
+    return this.target(execution.agent).run(execution);
+  }
+
+  /** 中断核对时也按「上次执行该阶段的 Agent」的引擎分派；找不到 Agent 时按 CLI 处理（最保守） */
+  inspectInterrupted(stage: StageTask, project: ProjectConfig, agent?: AgentConfig): Promise<InterruptedAttempt> {
+    return (agent ? this.target(agent) : this.byEngine.cli).inspectInterrupted(stage, project, agent);
+  }
 }

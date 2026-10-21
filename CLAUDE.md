@@ -7,7 +7,8 @@
 
 - `pnpm start`（开发 watch 模式，热重载 `.env` 与 `config/*.json`）
 - `pnpm start:once`（单次启动）
-- `pnpm start:center`（任务中心核心，读 `config/task-center.json`，可用 `TASK_CENTER_CONFIG` 覆盖；模板见 `config/task-center.example.json`）
+- `pnpm start:center`（任务中心核心，读 `config/task-center.json`，可用 `TASK_CENTER_CONFIG` 覆盖；模板见 `config/task-center.example.json`；首次启动打印一次管理员令牌）
+- `pnpm center:token rotate`（吊销全部管理员令牌并生成新令牌，核心运行中也立即生效）
 - `pnpm build`（TypeScript 编译）
 - `pnpm probe:cli`（CLI 事件流解析与时间线探针）
 
@@ -41,18 +42,28 @@
 
 ### 5. 任务中心 (`src/task-center/`，设计见 `docs/superpowers/specs/2026-10-21-swarm-task-center-design.md`，术语见 `CONTEXT.md`)
 - `src/task-center/main.ts` — 独立进程入口：加载配置、打开数据库、启动调度器与 HTTP API，不依赖飞书
-- `src/task-center/config.ts` — 任务中心配置：Zod 校验监听地址、数据目录、租约与项目列表
+- `src/task-center/config.ts` — 任务中心配置：Zod 校验监听地址（非本机必须配 TLS）、数据目录、租约、全局/项目并发、阶段最大尝试次数、事件保留数与项目列表
 - `src/task-center/db.ts` — SQLite（`node:sqlite`）连接与只追加的编号迁移，迁移前自动 `VACUUM INTO` 备份
-- `src/task-center/store.ts` — 工作项与阶段任务存储：条件更新原子认领、续租、按持有者完成/失败并推进下一阶段
-- `src/task-center/templates.ts` — 内置阶段模板（首片仅「独立测试」）
-- `src/task-center/executor.ts` — 阶段执行器：经 `runCli` 执行，含回放 Claude 事件流的模拟 CLI
-- `src/task-center/scheduler.ts` — 调度循环：认领、按 1/3 租约周期续租、失去租约即中止
-- `src/task-center/http.ts` — `/api/v1` HTTP 接口：健康检查、项目列表、发布与查询工作项
+- `src/task-center/store.ts` — 工作项与阶段任务存储：条件更新原子认领、续租、按持有者完成/失败并推进下一阶段；状态变更与事件同事务写入，提交后通知订阅者，提供一致性快照
+- `src/task-center/templates.ts` — 内置阶段模板（开发 / 产品分析 / 独立测试）；未指定模板的任务先只有「分类」阶段
+- `src/task-center/executor.ts` — 阶段执行器：经 `runCli` 执行，含回放 Claude 事件流的模拟 CLI；`inspectInterrupted` 判定中断的尝试应重跑、回填还是待人处理（有副作用的执行器默认待人处理）
+- `src/task-center/scheduler.ts` — 调度循环：项目间轮转认领、全局与项目并发上限、按 1/3 租约周期续租、失去租约即中止；每轮先核对中断的认领（他人持有或租约过期）再填充空位
+- `src/task-center/agents.ts` — Agent 注册表：按阶段能力与项目挑选有空闲并发的 Agent，没有合格 Agent 时给出可展示的原因
+- `src/task-center/classifier.ts` — 手动任务分类：direct 引擎经模型代理用官方 SDK（结构化输出）判断类型与清晰度，模板由核心按确定性规则选定并追加后续阶段
+- `src/task-center/model-proxy.ts` — 模型代理（独立端口）：按执行尝试签发临时令牌，剥离客户端凭证并注入 `.env` 中的真实 Key，透传 Anthropic Messages / OpenAI Responses（含 SSE），准入校验价格表、预算、封禁并在拒绝时暂停阶段
+- `src/task-center/model-usage.ts` — 用量计量：统一两种协议的 usage（JSON 与流式累积），按价格表换算微美元，发送前保守预留
+- `src/task-center/budget.ts` — 预算账本：`model_usage` 持久化已用费用、内存记录在途预留，项目/全局上限检查，「无法计量」封禁与解除
+- `src/task-center/core-lock.ts` — 单核心数据库锁：同机 pid 已死或心跳过期即接管，因此启动时他人持有的认领都可立即核对
+- `src/task-center/auth.ts` — 单管理员 Bearer 令牌：只存 SHA-256 哈希，签发即吊销旧令牌
+- `src/task-center/token-cli.ts` — `center:token rotate` 命令行与令牌一次性打印
+- `src/task-center/api-contract.ts` — 接口契约（`zod/v4`）：请求/响应/事件 Schema 与 OpenAPI 3.1 生成
+- `src/task-center/http.ts` — `/api/v1` HTTP(S) 接口：令牌认证、快照、SSE 事件流（`Last-Event-ID` 补发，缺口返回 `reset`）、发布与查询工作项
 
 ## 约定
 
 - ESM only，Node 22+，pnpm
-- 凭证只放 .env（已 gitignore），绝不硬编码、绝不提交
+- 凭证只放 .env（已 gitignore），绝不硬编码、绝不提交；任务中心配置里只写 `apiKeyEnv` 环境变量名
+- 任务中心价格表按官方或中转的实际单价填写；不在价格表中的模型、未配置预算的项目一律拒绝调用
 - 话题隔离：一个飞书 Thread 绑定一个独立的 CLI 会话，保持上下文连贯
 
 ## 错题本

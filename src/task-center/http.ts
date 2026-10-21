@@ -1,31 +1,51 @@
-import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http';
-import { z } from 'zod';
-import type { ProjectConfig } from './config.js';
-import type { TaskStore } from './store.js';
-import { STAGE_TEMPLATE_IDS } from './templates.js';
+/**
+ * 任务中心管理 API (`/api/v1`)
+ *
+ * - 除 health 与 openapi.json 外，所有接口都要求管理员 Bearer 令牌；
+ * - /snapshot 返回看板快照与对应事件序号，/events 以 SSE 推送其后的事件；
+ * - 请求与响应结构以 api-contract.ts 为准。
+ */
+import { readFileSync } from 'node:fs';
+import { createServer, type IncomingMessage, type RequestListener, type Server, type ServerResponse } from 'node:http';
+import { createServer as createHttpsServer } from 'node:https';
+import { buildOpenApiDocument, NewWorkItemSchema } from './api-contract.js';
+import { bearerToken, type AdminTokenStore } from './auth.js';
+import type { BudgetLedger } from './budget.js';
+import { MODEL_PROVIDERS, type ModelProvider, type ProjectConfig, type TaskCenterConfig } from './config.js';
+import type { TaskEvent, TaskStore } from './store.js';
 
+/** JSON 请求体上限（字节） */
 const MAX_BODY_BYTES = 64 * 1024;
+/** 写入 OpenAPI 文档的接口版本 */
+const API_VERSION = '1.0.0';
 
-const NewWorkItemSchema = z.object({
-  projectId: z.string().min(1),
-  template: z.enum(STAGE_TEMPLATE_IDS).default('standalone-test'),
-  title: z.string().trim().min(1).max(200),
-  goal: z.string().trim().min(1).max(10_000),
-  background: z.string().trim().max(20_000).optional(),
-});
+export interface TaskCenterApiDeps {
+  store: TaskStore;
+  /** 管理员令牌校验与轮换 */
+  tokens: AdminTokenStore;
+  /** 已配置的项目；发布工作项时校验 projectId */
+  projects: ProjectConfig[];
+  /** 模型费用账本，用于用量查询与解除封禁 */
+  ledger: BudgetLedger;
+  /** SSE 心跳间隔（毫秒），防止代理或浏览器因空闲断开；默认 15 秒 */
+  heartbeatMs?: number;
+}
 
+/** 携带 HTTP 状态码的业务错误，由路由统一转成 `{ error }` 响应 */
 class HttpError extends Error {
   constructor(readonly status: number, message: string) {
     super(message);
   }
 }
 
+/** 发送 JSON 响应 */
 function send(res: ServerResponse, status: number, body: unknown): void {
   const payload = JSON.stringify(body);
   res.writeHead(status, { 'content-type': 'application/json; charset=utf-8', 'content-length': Buffer.byteLength(payload) });
   res.end(payload);
 }
 
+/** 读取并解析 JSON 请求体；超限返回 413，格式错误返回 400 */
 async function readJson(req: IncomingMessage): Promise<unknown> {
   const chunks: Buffer[] = [];
   let size = 0;
@@ -41,54 +61,156 @@ async function readJson(req: IncomingMessage): Promise<unknown> {
   }
 }
 
-export function createTaskCenterServer(store: TaskStore, projects: ProjectConfig[]): Server {
-  const projectIds = new Set(projects.map(project => project.id));
+/** 解析事件序号（Last-Event-ID 或 lastEventId 参数）；缺省返回 undefined，非数字返回 400 */
+function parseSeq(raw: string | null | undefined): number | undefined {
+  if (raw == null || raw === '') return undefined;
+  if (!/^\d+$/.test(raw)) throw new HttpError(400, `事件序号无效: ${raw}`);
+  return Number(raw);
+}
 
+/** 按 SSE 格式写出一条事件：id 为序号，event 为类型，data 为完整事件 JSON */
+function writeEvent(res: ServerResponse, event: TaskEvent): void {
+  res.write(`id: ${event.seq}\nevent: ${event.type}\ndata: ${JSON.stringify(event)}\n\n`);
+}
+
+/**
+ * SSE 事件流：先补发 requested 之后的历史事件，再推送实时事件。
+ * 无法补发（所需事件已清理 gap，或序号超前 ahead）时发送 reset 并关闭，客户端应重新拉取快照。
+ */
+function streamEvents(req: IncomingMessage, res: ServerResponse, url: URL, deps: TaskCenterApiDeps): void {
+  const { store } = deps;
+  const header = req.headers['last-event-id'];
+  /** 客户端已收到的最后一个序号；重连时浏览器自动带 Last-Event-ID 头，首次连接用查询参数 */
+  const requested = parseSeq(Array.isArray(header) ? header[0] : header) ?? parseSeq(url.searchParams.get('lastEventId'));
+
+  res.writeHead(200, {
+    'content-type': 'text/event-stream; charset=utf-8',
+    'cache-control': 'no-store',
+    connection: 'keep-alive',
+    'x-accel-buffering': 'no',
+  });
+  // 建议客户端断线后 2 秒重连
+  res.write('retry: 2000\n\n');
+
+  const latestSeq = store.latestEventSeq();
+  if (requested !== undefined) {
+    const oldest = store.oldestEventSeq();
+    // gap：requested+1 已被清理，无法无缝补发；requested === latestSeq 时无需补发，不算 gap
+    const reason = requested > latestSeq ? 'ahead' : requested < latestSeq && (oldest === undefined || requested < oldest - 1) ? 'gap' : undefined;
+    if (reason) {
+      res.end(`event: reset\ndata: ${JSON.stringify({ reason, latestSeq })}\n\n`);
+      return;
+    }
+  }
+
+  /** 已写给客户端的最后一个序号；未指定起点时只推送连接之后的新事件 */
+  let cursor = requested ?? latestSeq;
+  /** 防止 flush 重入（写事件期间又触发通知） */
+  let flushing = false;
+  /** 从数据库读出 cursor 之后的全部事件并写出；以数据库为准，因此不会漏也不会重 */
+  const flush = () => {
+    if (flushing || res.writableEnded) return;
+    flushing = true;
+    try {
+      for (let batch = store.listEventsAfter(cursor); batch.length > 0; batch = store.listEventsAfter(cursor)) {
+        for (const event of batch) writeEvent(res, event);
+        cursor = batch.at(-1)!.seq;
+      }
+    } finally {
+      flushing = false;
+    }
+  };
+
+  const unsubscribe = store.onEvents(flush);
+  const heartbeat = setInterval(() => res.write(': ping\n\n'), deps.heartbeatMs ?? 15_000);
+  req.on('close', () => {
+    unsubscribe();
+    clearInterval(heartbeat);
+  });
+  flush();
+}
+
+/** 构造管理 API 的请求处理函数（不含监听），便于测试直接挂到任意 server 上 */
+export function createTaskCenterHandler(deps: TaskCenterApiDeps): RequestListener {
+  const { store, tokens, projects, ledger } = deps;
+  const projectIds = new Set(projects.map(project => project.id));
+  const openApi = buildOpenApiDocument(API_VERSION);
+
+  /** 工作项详情（含全部阶段）；不存在时 404 */
   const workItemView = (id: string) => {
     const workItem = store.getWorkItem(id);
     if (!workItem) throw new HttpError(404, `工作项不存在: ${id}`);
     return { ...workItem, stages: store.listStageTasks(id) };
   };
 
+  /** 路由分发；抛出的 HttpError 由外层统一转为错误响应 */
   async function route(req: IncomingMessage, res: ServerResponse): Promise<void> {
     const url = new URL(req.url ?? '/', 'http://localhost');
     const path = url.pathname.replace(/\/+$/, '');
+    const method = req.method ?? 'GET';
 
-    if (path === '/api/v1/health' && req.method === 'GET') {
-      return send(res, 200, { ok: true });
-    }
-    if (path === '/api/v1/projects' && req.method === 'GET') {
+    if (path === '/api/v1/health' && method === 'GET') return send(res, 200, { ok: true });
+    if (path === '/api/v1/openapi.json' && method === 'GET') return send(res, 200, openApi);
+
+    if (!tokens.verify(bearerToken(req.headers.authorization))) throw new HttpError(401, '缺少或无效的管理员令牌');
+
+    if (path === '/api/v1/auth/rotate' && method === 'POST') return send(res, 200, { token: tokens.issue() });
+    if (path === '/api/v1/projects' && method === 'GET') {
       return send(res, 200, { projects: projects.map(({ id, name }) => ({ id, name })) });
     }
+    if (path === '/api/v1/snapshot' && method === 'GET') return send(res, 200, store.snapshot());
+
+    const usage = /^\/api\/v1\/projects\/([^/]+)\/usage$/.exec(path);
+    if (usage && method === 'GET') {
+      const projectId = decodeURIComponent(usage[1]);
+      if (!projectIds.has(projectId)) throw new HttpError(404, `项目未配置: ${projectId}`);
+      return send(res, 200, ledger.summary(projectId));
+    }
+    const block = /^\/api\/v1\/projects\/([^/]+)\/model-blocks\/([^/]+)$/.exec(path);
+    if (block && method === 'DELETE') {
+      const [projectId, provider] = [decodeURIComponent(block[1]), decodeURIComponent(block[2])];
+      if (!(MODEL_PROVIDERS as readonly string[]).includes(provider)) throw new HttpError(400, `未知厂商: ${provider}`);
+      if (!ledger.unblock(projectId, provider as ModelProvider)) throw new HttpError(404, `项目 ${projectId} 的 ${provider} 没有封禁`);
+      res.writeHead(204).end();
+      return;
+    }
+    if (path === '/api/v1/events' && method === 'GET') return streamEvents(req, res, url, deps);
     if (path === '/api/v1/work-items') {
-      if (req.method === 'GET') {
-        const projectId = url.searchParams.get('projectId') ?? undefined;
-        return send(res, 200, { workItems: store.listWorkItems(projectId) });
+      if (method === 'GET') {
+        return send(res, 200, { workItems: store.listWorkItems(url.searchParams.get('projectId') ?? undefined) });
       }
-      if (req.method === 'POST') {
+      if (method === 'POST') {
         const parsed = NewWorkItemSchema.safeParse(await readJson(req));
         if (!parsed.success) {
           throw new HttpError(400, parsed.error.issues.map(issue => `${issue.path.join('.')}: ${issue.message}`).join('；'));
         }
         if (!projectIds.has(parsed.data.projectId)) throw new HttpError(400, `项目未配置: ${parsed.data.projectId}`);
-        const workItem = store.createWorkItem(parsed.data);
-        return send(res, 201, workItemView(workItem.id));
+        return send(res, 201, workItemView(store.createWorkItem(parsed.data).id));
       }
       throw new HttpError(405, '不支持的请求方法');
     }
     const match = /^\/api\/v1\/work-items\/([^/]+)$/.exec(path);
     if (match) {
-      if (req.method !== 'GET') throw new HttpError(405, '不支持的请求方法');
+      if (method !== 'GET') throw new HttpError(405, '不支持的请求方法');
       return send(res, 200, workItemView(decodeURIComponent(match[1])));
     }
     throw new HttpError(404, '接口不存在');
   }
 
-  return createServer((req, res) => {
+  return (req, res) => {
     route(req, res).catch(error => {
+      if (res.headersSent) return void res.destroy();
       if (error instanceof HttpError) return send(res, error.status, { error: error.message });
       console.error('[task-center] 请求处理失败', error);
       send(res, 500, { error: '内部错误' });
     });
-  });
+  };
+}
+
+/** 创建管理 API 服务器；配置了 TLS 时使用 HTTPS */
+export function createTaskCenterServer(deps: TaskCenterApiDeps, tls?: TaskCenterConfig['listen']['tls']): Server {
+  const handler = createTaskCenterHandler(deps);
+  return tls
+    ? createHttpsServer({ cert: readFileSync(tls.certPath), key: readFileSync(tls.keyPath) }, handler)
+    : createServer(handler);
 }
