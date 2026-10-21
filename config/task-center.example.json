@@ -1,0 +1,10 @@
+{
+  "listen": { "host": "127.0.0.1", "port": 7420 },
+  "dataDir": "data/task-center",
+  "executor": "mock",
+  "pollIntervalMs": 1000,
+  "leaseMs": 90000,
+  "projects": [
+    { "id": "sandbox-a", "name": "沙箱仓库 A", "workspaceDir": "." }
+  ]
+}
