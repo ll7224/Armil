@@ -31,6 +31,12 @@ export const WorkItemSchema = z.object({
   background: z.string().optional(),
   status: z.enum(['pending', 'running', 'needs_attention', 'completed', 'failed']),
   classification: ClassificationSchema.optional().describe('分类 Agent 的结论（仅供参考，模板由核心按规则确定）'),
+  pullRequest: z.object({
+    number: z.number().int(),
+    url: z.string(),
+    branch: z.string(),
+    headSha: z.string(),
+  }).optional().describe('交付阶段创建或更新的草稿 PR'),
   createdAt: z.string(),
   updatedAt: z.string(),
 }).meta({ id: 'WorkItem' });
@@ -62,8 +68,8 @@ export const EscalationSchema = z.object({
   workItemId: z.string(),
   stageId: z.string(),
   attempt: z.number().int(),
-  kind: z.enum(['network', 'agent']).describe('network：依赖代理拒绝的域名；agent：Agent 主动申请'),
-  subject: z.string().describe('network 为主机名；agent 为申请事项摘要'),
+  kind: z.enum(['network', 'agent', 'delivery']).describe('network：依赖代理拒绝的域名；agent：Agent 主动申请；delivery：交付检查未通过'),
+  subject: z.string().describe('network 为主机名；agent 为申请事项摘要；delivery 为检查发现'),
   detail: z.string().optional(),
   status: z.enum(['pending', 'approved', 'rejected']),
   decisionNote: z.string().optional(),

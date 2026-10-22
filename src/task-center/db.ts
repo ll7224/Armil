@@ -206,6 +206,46 @@ export const MIGRATIONS: ReadonlyArray<{ version: number; sql: string }> = [
       );
     `,
   },
+  {
+    version: 7,
+    sql: `
+      -- 越界请求新增 delivery 类（交付检查未通过）；SQLite 不能修改 CHECK 约束，因此重建表
+      CREATE TABLE escalations_v7 (
+        id TEXT PRIMARY KEY,
+        project_id TEXT NOT NULL,
+        work_item_id TEXT NOT NULL REFERENCES work_items (id),
+        stage_id TEXT NOT NULL REFERENCES stage_tasks (id),
+        attempt INTEGER NOT NULL,
+        kind TEXT NOT NULL CHECK (kind IN ('network', 'agent', 'delivery')),
+        subject TEXT NOT NULL,
+        detail TEXT,
+        status TEXT NOT NULL CHECK (status IN ('pending', 'approved', 'rejected')),
+        decision_note TEXT,
+        created_at TEXT NOT NULL,
+        decided_at TEXT
+      );
+      INSERT INTO escalations_v7 SELECT * FROM escalations;
+      DROP TABLE escalations;
+      ALTER TABLE escalations_v7 RENAME TO escalations;
+      CREATE INDEX escalations_status ON escalations (status, created_at);
+      CREATE INDEX escalations_stage ON escalations (stage_id);
+
+      -- 对代码平台的写操作（推送、开 PR）；业务键为 工作项:阶段:尝试:操作，重启后先查询外部状态再决定是否补做
+      CREATE TABLE external_operations (
+        key TEXT PRIMARY KEY,
+        work_item_id TEXT NOT NULL REFERENCES work_items (id),
+        kind TEXT NOT NULL CHECK (kind IN ('push', 'pull_request')),
+        status TEXT NOT NULL CHECK (status IN ('pending', 'done')),
+        -- 结果（JSON），例如推送的提交、PR 编号与地址
+        result TEXT,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      );
+
+      -- 工作项对应的草稿 PR（JSON：number、url、branch、headSha）
+      ALTER TABLE work_items ADD COLUMN pull_request TEXT;
+    `,
+  },
 ];
 
 /** 当前代码期望的结构版本 */

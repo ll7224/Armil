@@ -15,6 +15,19 @@ export type AgentPick =
   /** 没有合格 Agent；reason 会写到阶段上供管理员查看 */
   | { kind: 'none'; reason: string };
 
+/** 核心内置 Agent：执行 core 引擎的确定性步骤，不调用模型、不受配置影响 */
+export const BUILTIN_AGENTS: readonly AgentConfig[] = [{
+  id: 'core-delivery',
+  role: '交付',
+  capabilities: ['deliver'],
+  engine: 'core',
+  // 内置步骤不调用模型，厂商与模型字段只为满足类型
+  provider: 'anthropic',
+  model: '-',
+  skills: [],
+  maxConcurrency: 4,
+}];
+
 export class AgentRegistry {
   private readonly agents: readonly AgentConfig[];
   private readonly projects: Map<string, ProjectConfig>;
@@ -25,7 +38,7 @@ export class AgentRegistry {
   }
 
   get(agentId: string): AgentConfig | undefined {
-    return this.agents.find(agent => agent.id === agentId);
+    return this.agents.find(agent => agent.id === agentId) ?? BUILTIN_AGENTS.find(agent => agent.id === agentId);
   }
 
   /**
@@ -35,6 +48,8 @@ export class AgentRegistry {
   eligible(capability: string, projectId: string): AgentConfig[] {
     const project = this.projects.get(projectId);
     if (!project) return [];
+    const builtin = BUILTIN_AGENTS.filter(agent => agent.capabilities.includes(capability));
+    if (builtin.length > 0) return [...builtin];
     return this.agents.filter(agent =>
       agent.capabilities.includes(capability)
       && (agent.projects ? agent.projects.includes(projectId) : Boolean(project.models[agent.provider])),

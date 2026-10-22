@@ -89,6 +89,8 @@ export interface StageResult {
   output: string;
   /** 后续安排（例如分类后追加的阶段），与完成阶段在同一事务内写入 */
   followUp?: StageFollowUp;
+  /** 设置时阶段不完成，而是转为「待人处理」并展示此原因（例如交付检查未通过、缺少配置） */
+  needsAttention?: string;
 }
 
 export interface StageExecutor {
@@ -205,9 +207,14 @@ export function createMockExecutor(stepDelayMs?: number): StageExecutor {
  * 调度器只持有这一个执行器。
  */
 export class RoutingExecutor implements StageExecutor {
-  constructor(private readonly byEngine: { direct: StageExecutor; cli: StageExecutor }) {}
+  /** @param byEngine core 为核心内置步骤（如交付）的执行器；未提供时内置阶段会失败并说明原因 */
+  constructor(private readonly byEngine: { direct: StageExecutor; cli: StageExecutor; core?: StageExecutor }) {}
 
   private target(agent: AgentConfig): StageExecutor {
+    if (agent.engine === 'core') {
+      if (!this.byEngine.core) throw new Error('核心内置执行器未配置');
+      return this.byEngine.core;
+    }
     return agent.engine === 'direct' ? this.byEngine.direct : this.byEngine.cli;
   }
 

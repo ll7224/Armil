@@ -39,6 +39,8 @@ export const STAGE_TEMPLATES = {
     name: '开发',
     stages: [
       { key: 'develop', capability: 'develop' },
+      // 核心内置：检查改动后推送分支并创建 / 更新草稿 PR
+      { key: 'deliver', capability: 'deliver' },
       { key: 'test', capability: 'test' },
     ],
   },

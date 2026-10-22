@@ -1,0 +1,175 @@
+/**
+ * 代码平台适配器 (Code Host)
+ *
+ * 业务流程只依赖 CodeHost 接口（平台中立：仓库、分支、PR），GitLab 以后实现同一接口即可。
+ * GitHubAppCodeHost 以 GitHub App 身份操作：
+ * - App 私钥签 JWT（RS256）→ 换取仅限目标仓库的安装令牌（约 1 小时有效，缓存并提前刷新）；
+ * - 推送时令牌经环境变量注入 git 的 HTTP 头，不出现在命令行参数里，也不写进镜像仓库配置；
+ * - 推送与开 PR 都先查询现状，供交付流程做幂等判断。
+ */
+import { execFile } from 'node:child_process';
+import { createSign } from 'node:crypto';
+import { readFileSync } from 'node:fs';
+import type { TaskCenterConfig } from './config.js';
+
+/** 代码平台上的仓库 */
+export interface RepoRef {
+  owner: string;
+  repo: string;
+}
+
+/** 代码平台上的 PR */
+export interface PullRequestInfo {
+  number: number;
+  url: string;
+}
+
+export interface CodeHost {
+  /** 远端分支当前指向的提交；分支不存在返回 undefined */
+  branchHead(repo: RepoRef, branch: string): Promise<string | undefined>;
+  /** 把本地镜像仓库的分支推送到远端同名分支（非强制推送） */
+  pushBranch(repo: RepoRef, mirror: string, branch: string): Promise<void>;
+  /** 以该分支为源、仍处于打开状态的 PR */
+  findOpenPullRequest(repo: RepoRef, branch: string): Promise<PullRequestInfo | undefined>;
+  createDraftPullRequest(repo: RepoRef, input: { branch: string; base: string; title: string; body: string }): Promise<PullRequestInfo>;
+  updatePullRequest(repo: RepoRef, number: number, input: { title: string; body: string }): Promise<PullRequestInfo>;
+}
+
+/** GitHub API 返回非 2xx 时抛出 */
+export class CodeHostError extends Error {
+  constructor(readonly status: number, message: string) {
+    super(message);
+  }
+}
+
+export interface GitHubAppOptions {
+  apiBaseUrl: string;
+  gitBaseUrl: string;
+  appId: string;
+  /** PEM 格式的 App 私钥内容 */
+  privateKey: string;
+  fetchImpl?: typeof fetch;
+}
+
+const base64url = (input: string | Buffer) => Buffer.from(input).toString('base64url');
+
+export class GitHubAppCodeHost implements CodeHost {
+  /** 安装令牌缓存：owner/repo → 令牌与过期时间 */
+  private readonly tokens = new Map<string, { token: string; expiresAt: number }>();
+  private readonly fetchImpl: typeof fetch;
+
+  constructor(private readonly options: GitHubAppOptions) {
+    this.fetchImpl = options.fetchImpl ?? fetch;
+  }
+
+  /** App 身份的 JWT：iat 回拨 60 秒以容忍时钟偏差，有效期 9 分钟（GitHub 上限 10 分钟） */
+  appJwt(now = Math.floor(Date.now() / 1000)): string {
+    const header = base64url(JSON.stringify({ alg: 'RS256', typ: 'JWT' }));
+    const payload = base64url(JSON.stringify({ iat: now - 60, exp: now + 540, iss: this.options.appId }));
+    const signature = createSign('RSA-SHA256').update(`${header}.${payload}`).sign(this.options.privateKey);
+    return `${header}.${payload}.${base64url(signature)}`;
+  }
+
+  /** 调用 GitHub REST API；404 由调用方按需处理，其余非 2xx 抛错 */
+  private async api<T>(method: string, path: string, auth: string, body?: unknown): Promise<{ status: number; data: T }> {
+    const res = await this.fetchImpl(`${this.options.apiBaseUrl.replace(/\/$/, '')}${path}`, {
+      method,
+      headers: {
+        accept: 'application/vnd.github+json',
+        'x-github-api-version': '2022-11-28',
+        authorization: auth,
+        ...(body ? { 'content-type': 'application/json' } : {}),
+      },
+      body: body ? JSON.stringify(body) : undefined,
+    });
+    const text = await res.text();
+    const data = (text ? JSON.parse(text) : undefined) as T;
+    if (!res.ok && res.status !== 404) {
+      throw new CodeHostError(res.status, `GitHub API ${method} ${path} 失败（${res.status}）：${(data as { message?: string })?.message ?? text}`);
+    }
+    return { status: res.status, data };
+  }
+
+  /** 获取（必要时刷新）对某仓库有效的安装令牌；距过期不足 5 分钟即刷新 */
+  private async installationToken(repo: RepoRef): Promise<string> {
+    const key = `${repo.owner}/${repo.repo}`;
+    const cached = this.tokens.get(key);
+    if (cached && cached.expiresAt - Date.now() > 5 * 60_000) return cached.token;
+    const jwt = `Bearer ${this.appJwt()}`;
+    const installation = await this.api<{ id: number }>('GET', `/repos/${repo.owner}/${repo.repo}/installation`, jwt);
+    if (installation.status === 404) throw new CodeHostError(404, `GitHub App 未安装到仓库 ${key}`);
+    const issued = await this.api<{ token: string; expires_at: string }>(
+      'POST', `/app/installations/${installation.data.id}/access_tokens`, jwt, { repositories: [repo.repo] },
+    );
+    this.tokens.set(key, { token: issued.data.token, expiresAt: Date.parse(issued.data.expires_at) });
+    return issued.data.token;
+  }
+
+  private async repoApi<T>(repo: RepoRef, method: string, path: string, body?: unknown) {
+    const token = await this.installationToken(repo);
+    return this.api<T>(method, `/repos/${repo.owner}/${repo.repo}${path}`, `Bearer ${token}`, body);
+  }
+
+  async branchHead(repo: RepoRef, branch: string): Promise<string | undefined> {
+    const { status, data } = await this.repoApi<{ object: { sha: string } }>(repo, 'GET', `/git/ref/heads/${branch}`);
+    return status === 404 ? undefined : data.object.sha;
+  }
+
+  async pushBranch(repo: RepoRef, mirror: string, branch: string): Promise<void> {
+    const token = await this.installationToken(repo);
+    const url = `${this.options.gitBaseUrl.replace(/\/$/, '')}/${repo.owner}/${repo.repo}.git`;
+    const header = `AUTHORIZATION: basic ${Buffer.from(`x-access-token:${token}`).toString('base64')}`;
+    await new Promise<void>((resolve, reject) => {
+      execFile('git', ['push', '--quiet', url, `refs/heads/${branch}:refs/heads/${branch}`], {
+        cwd: mirror,
+        // 令牌只经环境变量传给 git，不进入命令行参数（ps 可见）和仓库配置
+        env: { ...process.env, GIT_TERMINAL_PROMPT: '0', GIT_CONFIG_COUNT: '1', GIT_CONFIG_KEY_0: 'http.extraHeader', GIT_CONFIG_VALUE_0: header },
+      }, (error, _stdout, stderr) => {
+        if (error) reject(new Error(`推送 ${branch} 失败：${String(stderr).replaceAll(token, '***').trim() || error.message}`));
+        else resolve();
+      });
+    });
+  }
+
+  async findOpenPullRequest(repo: RepoRef, branch: string): Promise<PullRequestInfo | undefined> {
+    const { data } = await this.repoApi<Array<{ number: number; html_url: string }>>(
+      repo, 'GET', `/pulls?state=open&head=${encodeURIComponent(`${repo.owner}:${branch}`)}`,
+    );
+    const [first] = data ?? [];
+    return first ? { number: first.number, url: first.html_url } : undefined;
+  }
+
+  async createDraftPullRequest(repo: RepoRef, input: { branch: string; base: string; title: string; body: string }): Promise<PullRequestInfo> {
+    const { data } = await this.repoApi<{ number: number; html_url: string }>(repo, 'POST', '/pulls', {
+      title: input.title, head: input.branch, base: input.base, body: input.body, draft: true,
+    });
+    return { number: data.number, url: data.html_url };
+  }
+
+  async updatePullRequest(repo: RepoRef, number: number, input: { title: string; body: string }): Promise<PullRequestInfo> {
+    const { data } = await this.repoApi<{ number: number; html_url: string }>(repo, 'PATCH', `/pulls/${number}`, input);
+    return { number: data.number, url: data.html_url };
+  }
+}
+
+/**
+ * 按配置与环境变量创建 GitHub App 适配器。
+ * @returns 适配器；凭证不全或私钥读不出时返回不可用原因（只提环境变量名，不提值）
+ */
+export function githubCodeHostFromEnv(
+  github: TaskCenterConfig['github'],
+  env: NodeJS.ProcessEnv = process.env,
+): { host: CodeHost } | { unavailable: string } {
+  const appId = env[github.appIdEnv];
+  const keyPath = env[github.privateKeyPathEnv];
+  if (!appId || !keyPath) {
+    return { unavailable: `未配置 GitHub App：请在 .env 中设置 ${github.appIdEnv} 与 ${github.privateKeyPathEnv}` };
+  }
+  let privateKey: string;
+  try {
+    privateKey = readFileSync(keyPath, 'utf8');
+  } catch (error) {
+    return { unavailable: `读取 GitHub App 私钥失败（${github.privateKeyPathEnv}）：${(error as Error).message}` };
+  }
+  return { host: new GitHubAppCodeHost({ apiBaseUrl: github.apiBaseUrl, gitBaseUrl: github.gitBaseUrl, appId, privateKey }) };
+}

@@ -49,6 +49,8 @@ export interface WorkItem {
   status: WorkItemStatus;
   /** 分类 Agent 的结论；手动指定模板的工作项没有 */
   classification?: Classification;
+  /** 交付阶段创建或更新的草稿 PR */
+  pullRequest?: PullRequestRef;
   /** ISO 8601 时间 */
   createdAt: string;
   updatedAt: string;
@@ -106,6 +108,29 @@ export interface StageFollowUp {
   stages: StageDefinition[];
 }
 
+/** 工作项在代码平台上的草稿 PR */
+export interface PullRequestRef {
+  number: number;
+  url: string;
+  /** PR 的源分支，即工作项分支 agent-os/<id> */
+  branch: string;
+  /** 最近一次推送的提交 */
+  headSha: string;
+}
+
+/** 对代码平台的一次写操作记录 */
+export interface ExternalOperation {
+  /** 业务键：工作项:阶段:尝试:操作 */
+  key: string;
+  workItemId: string;
+  kind: 'push' | 'pull_request';
+  /** pending：已决定要做、结果未确认；done：已确认完成 */
+  status: 'pending' | 'done';
+  result?: Record<string, unknown>;
+  createdAt: string;
+  updatedAt: string;
+}
+
 /** 越界请求 */
 export interface Escalation {
   id: string;
@@ -114,9 +139,9 @@ export interface Escalation {
   stageId: string;
   /** 产生请求时阶段的尝试次数；批准或拒绝只影响这次尝试暂停后的去向 */
   attempt: number;
-  /** network：依赖代理拒绝了某个域名；agent：Agent 主动申请 */
-  kind: 'network' | 'agent';
-  /** network 为主机名；agent 为申请事项摘要 */
+  /** network：依赖代理拒绝了某个域名；agent：Agent 主动申请；delivery：交付检查未通过 */
+  kind: 'network' | 'agent' | 'delivery';
+  /** network 为主机名；agent 为申请事项摘要；delivery 为检查发现（如「改动 CI 配置：路径」） */
   subject: string;
   detail?: string;
   status: 'pending' | 'approved' | 'rejected';
@@ -137,6 +162,9 @@ export interface NetworkDenial {
   firstAt: string;
   lastAt: string;
 }
+
+/** 因同一次尝试的其他请求被拒绝而一并关闭时写入的说明；用于区分「管理员亲自拒绝」与「连带关闭」 */
+const CASCADE_REJECT_NOTE = '同一次执行的其他越界请求已被拒绝，任务已停止';
 
 /** 新建越界请求的入参 */
 export type NewEscalation = Pick<Escalation, 'projectId' | 'workItemId' | 'stageId' | 'attempt' | 'kind' | 'subject' | 'detail'>;
@@ -171,6 +199,7 @@ function toWorkItem(row: Row): WorkItem {
     ...(row.background != null ? { background: row.background as string } : {}),
     status: row.status as WorkItemStatus,
     ...(row.classification != null ? { classification: JSON.parse(row.classification as string) as Classification } : {}),
+    ...(row.pull_request != null ? { pullRequest: JSON.parse(row.pull_request as string) as PullRequestRef } : {}),
     createdAt: row.created_at as string,
     updatedAt: row.updated_at as string,
   };
@@ -441,7 +470,7 @@ export class TaskStore {
     const rows = this.db.prepare(`
       SELECT * FROM escalations
       WHERE (:status IS NULL OR status = :status) AND (:workItem IS NULL OR work_item_id = :workItem) AND (:stage IS NULL OR stage_id = :stage)
-      ORDER BY created_at, id
+      ORDER BY created_at, rowid
     `).all({ status: filter.status ?? null, workItem: filter.workItemId ?? null, stage: filter.stageId ?? null }) as Row[];
     return rows.map(toEscalation);
   }
@@ -474,7 +503,7 @@ export class TaskStore {
       if (decision === 'rejected') {
         for (const other of this.listEscalations({ stageId: current.stageId, status: 'pending' }).filter(e => e.attempt === current.attempt)) {
           this.db.prepare(`UPDATE escalations SET status = 'rejected', decision_note = ?, decided_at = ? WHERE id = ?`)
-            .run('同一次执行的其他越界请求已被拒绝，任务已停止', at, other.id);
+            .run(CASCADE_REJECT_NOTE, at, other.id);
           this.appendEvent('escalation.updated', { escalation: this.getEscalation(other.id)! }, at);
         }
       }
@@ -492,7 +521,9 @@ export class TaskStore {
   private settleEscalatedStage(stage: StageTask, at: string): void {
     const escalations = this.listEscalations({ stageId: stage.id }).filter(e => e.attempt === stage.attempts);
     if (escalations.length === 0 || escalations.some(e => e.status === 'pending')) return;
-    const rejected = escalations.find(e => e.status === 'rejected');
+    // 失败原因取管理员亲自拒绝的那条，而不是被连带关闭的
+    const rejected = escalations.find(e => e.status === 'rejected' && e.decisionNote !== CASCADE_REJECT_NOTE)
+      ?? escalations.find(e => e.status === 'rejected');
     if (rejected) {
       const reason = `越界请求被拒绝：${rejected.subject}${rejected.decisionNote ? `（${rejected.decisionNote}）` : ''}`;
       this.db.prepare(`
@@ -510,6 +541,39 @@ export class TaskStore {
     // 同一工作项没有其他待人处理的阶段时，工作项回到执行中
     const stillWaiting = this.listStageTasks(stage.workItemId).some(s => s.status === 'needs_attention');
     if (!stillWaiting) this.setWorkItemStatus(stage.workItemId, 'running', at);
+  }
+
+  /** 记录工作项的草稿 PR（交付成功后调用） */
+  setPullRequest(workItemId: string, pullRequest: PullRequestRef): void {
+    const at = new Date(this.now()).toISOString();
+    this.transaction(() => {
+      this.db.prepare('UPDATE work_items SET pull_request = ?, updated_at = ? WHERE id = ?')
+        .run(JSON.stringify(pullRequest), at, workItemId);
+      this.appendEvent('work_item.updated', { workItem: this.getWorkItem(workItemId)! }, at);
+    });
+  }
+
+  getOperation(key: string): ExternalOperation | undefined {
+    const row = this.db.prepare('SELECT * FROM external_operations WHERE key = ?').get(key) as Row | undefined;
+    if (!row) return undefined;
+    return {
+      key: row.key as string,
+      workItemId: row.work_item_id as string,
+      kind: row.kind as ExternalOperation['kind'],
+      status: row.status as ExternalOperation['status'],
+      ...(row.result != null ? { result: JSON.parse(row.result as string) as Record<string, unknown> } : {}),
+      createdAt: row.created_at as string,
+      updatedAt: row.updated_at as string,
+    };
+  }
+
+  /** 写入或更新外部操作记录：开始时记 pending，确认完成后记 done 并附结果 */
+  recordOperation(op: Pick<ExternalOperation, 'key' | 'workItemId' | 'kind' | 'status' | 'result'>): void {
+    const at = new Date(this.now()).toISOString();
+    this.db.prepare(`
+      INSERT INTO external_operations (key, work_item_id, kind, status, result, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?)
+      ON CONFLICT (key) DO UPDATE SET status = excluded.status, result = excluded.result, updated_at = excluded.updated_at
+    `).run(op.key, op.workItemId, op.kind, op.status, op.result ? JSON.stringify(op.result) : null, at, at);
   }
 
   /** 记录依赖代理的一次拒绝（同一尝试同一目标累加次数） */
