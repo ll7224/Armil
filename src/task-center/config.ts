@@ -43,6 +43,12 @@ const ProjectSchema = z.object({
   budget: z.object({ limitUsd: z.number().positive() }).optional(),
   /** Worker 从项目仓库的哪个引用切出工作分支（首次为某工作项建分支时使用） */
   baseRef: z.string().min(1).default('HEAD'),
+  /** Worker 的出站网络：只有白名单内的域名能经依赖代理访问，其余一律拒绝并产生越界请求 */
+  egress: z.object({
+    /** 允许访问的域名；精确匹配，或用 *.example.com 匹配其所有子域名（不含 example.com 本身） */
+    allow: z.array(z.string().regex(/^(\*\.)?[a-z0-9.-]+$/i, '域名格式应为 example.com 或 *.example.com'))
+      .default(['registry.npmjs.org', 'pypi.org', 'files.pythonhosted.org']),
+  }).default({}),
   /** 单次执行尝试的时间限制 */
   limits: z.object({
     /** 连续这么久没有任何输出即判定卡死，中止并标记阶段失败；默认 10 分钟 */
@@ -130,8 +136,10 @@ const TaskCenterConfigSchema = z.object({
   worker: z.object({
     /** Worker 镜像，用 pnpm center:worker-image 构建 */
     image: z.string().min(1).default('agent-os-worker:latest'),
-    /** 容器里访问宿主机上模型代理用的主机名；Docker Desktop 下即 host.docker.internal */
-    proxyHost: z.string().min(1).default('host.docker.internal'),
+    /** Worker 容器只接入的内部网络（--internal，没有通往外网的路由） */
+    internalNetwork: z.string().min(1).default('agent-os-internal'),
+    /** 网关容器名：同时接入内部网络与默认网络，只把模型代理与依赖代理两个端口转发到宿主机 */
+    gatewayName: z.string().min(1).default('agent-os-gateway'),
     /** Claude Code 以 dontAsk 模式运行时允许的工具；不在列表里的工具一律拒绝，不使用跳过权限的参数 */
     claudeAllowedTools: z.array(z.string().min(1)).default(['Read', 'Edit', 'Write', 'Glob', 'Grep', 'Bash']),
     /** Codex 的沙箱模式；不使用 --dangerously-bypass-approvals-and-sandbox */
@@ -152,6 +160,11 @@ const TaskCenterConfigSchema = z.object({
   modelProxy: z.object({
     host: z.string().default('127.0.0.1'),
     port: z.number().int().min(1).max(65_535).default(7421),
+  }).default({}),
+  /** 依赖代理监听地址（HTTP 正向代理，支持 HTTPS CONNECT）；Worker 经网关访问它 */
+  egressProxy: z.object({
+    host: z.string().default('127.0.0.1'),
+    port: z.number().int().min(1).max(65_535).default(7422),
   }).default({}),
   /** 全局价格表；不在表中的模型一律拒绝调用 */
   pricing: z.array(PriceSchema).default([]),

@@ -33,6 +33,8 @@ export interface RunSpec {
   env: Record<string, string>;
   /** 容器内执行的命令与参数 */
   command: string[];
+  /** 接入的网络；Worker 只接入 --internal 内部网络 */
+  network?: string;
   memory?: string;
   cpus?: string;
 }
@@ -73,8 +75,7 @@ export class DockerCli {
     for (const [key, value] of Object.entries(spec.env)) args.push('--env', `${key}=${value}`);
     if (spec.memory) args.push('--memory', spec.memory);
     if (spec.cpus) args.push('--cpus', spec.cpus);
-    // Linux 原生 Docker 没有 host.docker.internal，显式映射到宿主网关；Docker Desktop 下也无副作用
-    args.push('--add-host', 'host.docker.internal:host-gateway');
+    if (spec.network) args.push('--network', spec.network);
     args.push(spec.image, ...spec.command);
     const result = await this.exec(args);
     if (result.code !== 0) throw new Error(`启动容器失败：${result.stderr.trim()}`);

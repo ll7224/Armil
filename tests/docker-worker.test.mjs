@@ -1,4 +1,4 @@
-import test from 'node:test';
+import test, { after, before } from 'node:test';
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
@@ -15,6 +15,8 @@ import { DockerStageExecutor, readStageLog } from '../src/task-center/docker-exe
 import { ModelAccessRegistry } from '../src/task-center/model-proxy.ts';
 import { workerCommand, workerEnv } from '../src/task-center/worker-command.ts';
 import { parseTaskCenterConfig } from '../src/task-center/config.ts';
+import { createEgressProxyServer } from '../src/task-center/egress-proxy.ts';
+import { ensureGateway } from '../src/task-center/gateway.ts';
 
 const IMAGE = 'agent-os-worker:latest';
 const docker = new DockerCli();
@@ -22,7 +24,32 @@ const docker = new DockerCli();
 const dockerMissing = await docker.unavailableReason(IMAGE);
 const needsDocker = { skip: dockerMissing ?? false, timeout: 60_000 };
 
-const worker = parseTaskCenterConfig({ projects: [{ id: 'p', name: 'p', workspaceDir: '.' }] }, process.cwd()).worker;
+/**
+ * 测试专用的网络、网关与代理端口，避免影响本机正在运行的核心（默认 agent-os-internal / agent-os-gateway / 7421 / 7422）
+ */
+const TEST_NETWORK = { internalNetwork: 'agent-os-test-internal', gatewayName: 'agent-os-test-gateway' };
+const TEST_PORTS = { modelProxy: 17421, egressProxy: 17422 };
+const worker = {
+  ...parseTaskCenterConfig({ projects: [{ id: 'p', name: 'p', workspaceDir: '.' }] }, process.cwd()).worker,
+  ...TEST_NETWORK,
+  image: IMAGE,
+};
+
+before(async () => {
+  if (dockerMissing) return;
+  const reason = await ensureGateway(docker, {
+    worker,
+    modelProxy: { host: '127.0.0.1', port: TEST_PORTS.modelProxy },
+    egressProxy: { host: '127.0.0.1', port: TEST_PORTS.egressProxy },
+  });
+  if (reason) throw new Error(reason);
+});
+
+after(async () => {
+  if (dockerMissing) return;
+  await docker.remove(TEST_NETWORK.gatewayName);
+  await docker.exec(['network', 'rm', TEST_NETWORK.internalNetwork]);
+});
 
 /**
  * 假 CLI：在容器里按 Claude stream-json 格式输出事件，按模式行事，最后提交一个文件。
@@ -34,6 +61,23 @@ function fakeCli(mode) {
   const script = `
     const fs = require('fs'); const { execSync } = require('child_process');
     const out = o => process.stdout.write(JSON.stringify(o) + '\\n');
+    /** 经 HTTPS_PROXY 建 CONNECT 隧道访问 host:443，返回 HTTP 状态行或代理拒绝的状态 */
+    const viaProxy = host => new Promise((resolve, reject) => {
+      const http = require('http'); const tls = require('tls');
+      const proxy = new URL(process.env.HTTPS_PROXY);
+      const auth = Buffer.from(decodeURIComponent(proxy.username) + ':' + decodeURIComponent(proxy.password)).toString('base64');
+      const req = http.request({ host: proxy.hostname, port: proxy.port, method: 'CONNECT', path: host + ':443', headers: { 'proxy-authorization': 'Basic ' + auth } });
+      req.on('connect', (res, socket) => {
+        if (res.statusCode !== 200) return resolve('proxy ' + res.statusCode);
+        const secure = tls.connect({ socket, servername: host }, () => secure.write('GET / HTTP/1.1\\r\\nHost: ' + host + '\\r\\nConnection: close\\r\\n\\r\\n'));
+        let data = '';
+        secure.on('data', chunk => { data += chunk; });
+        secure.on('end', () => resolve(data.split('\\r\\n')[0]));
+        secure.on('error', reject);
+      });
+      req.on('error', reject);
+      req.end();
+    });
     out({ type: 'system', subtype: 'init', session_id: 's1' });
     (async () => {
       if (${JSON.stringify(mode)} === 'wait') {
@@ -44,6 +88,25 @@ function fakeCli(mode) {
         fs.unlinkSync('release.flag');
       }
       if (${JSON.stringify(mode)} === 'silent') await new Promise(r => setTimeout(r, 120000));
+      if (${JSON.stringify(mode)} === 'egress') {
+        // 直连外网（不走代理）应当失败；经依赖代理访问白名单内的 npm 源应当成功
+        const direct = await fetch('https://registry.npmjs.org/is-number', { signal: AbortSignal.timeout(5000) })
+          .then(r => 'OK ' + r.status).catch(e => 'FAIL ' + (e.cause?.code || e.name));
+        const npm = execSync('npm view is-number version', { encoding: 'utf8' }).trim();
+        fs.writeFileSync('egress-result.json', JSON.stringify({ direct, npm }));
+      }
+      if (${JSON.stringify(mode)} === 'needs-example') {
+        // 经代理访问白名单外的 example.com：首次被拒（随后容器被暂停终止），批准后的重跑能访问
+        const status = await viaProxy('example.com');
+        out({ type: 'assistant', message: { content: [{ type: 'text', text: 'example.com -> ' + status }] } });
+        if (!status.startsWith('HTTP/1.1 200')) await new Promise(r => setTimeout(r, 120000));
+        fs.writeFileSync('example.txt', status + '\\n');
+      }
+      if (${JSON.stringify(mode)} === 'escalate') {
+        const reply = execSync('agent-os-escalate "需要访问生产数据库" "排查线上数据"', { encoding: 'utf8' });
+        out({ type: 'assistant', message: { content: [{ type: 'text', text: reply }] } });
+        await new Promise(r => setTimeout(r, 120000));
+      }
       if (${JSON.stringify(mode)} === 'env') {
         fs.writeFileSync('env-dump.txt', JSON.stringify({
           env: process.env, home: fs.readdirSync(process.env.HOME), hostHome: fs.existsSync('/Users'),
@@ -79,13 +142,27 @@ function harness(t, { mode = 'plain', limits, dataDir, dbPath, owner = 'core-1' 
     model: 'claude-opus-5-5', skills: [], projects: ['demo'], maxConcurrency: 1,
   }], [project]);
   const access = new ModelAccessRegistry();
-  const executor = new DockerStageExecutor({ dataDir: data, worker: { ...worker, image: IMAGE }, docker, commandFor: fakeCli(mode) });
+  const executor = new DockerStageExecutor({ dataDir: data, worker, docker, commandFor: fakeCli(mode) });
   const store = new TaskStore(db);
   const scheduler = new TaskScheduler(store, new RoutingExecutor({ direct: new DirectStageExecutor(), cli: executor }), [project], {
     agents, owner, leaseMs: 90_000, pollIntervalMs: 50,
-    modelAccess: { registry: access, anthropicBaseUrl: 'http://127.0.0.1:7421/anthropic', openaiBaseUrl: 'http://127.0.0.1:7421/openai/v1' },
+    modelAccess: {
+      registry: access,
+      anthropicBaseUrl: `http://127.0.0.1:${TEST_PORTS.modelProxy}/anthropic`,
+      openaiBaseUrl: `http://127.0.0.1:${TEST_PORTS.modelProxy}/openai/v1`,
+    },
   });
   return { root, data, repo, db, store, scheduler, access, project };
+}
+
+/** 在测试端口上启动依赖代理（经测试网关可达），拒绝时暂停对应阶段 */
+async function startEgress(t, h) {
+  const proxy = createEgressProxyServer({
+    store: h.store, access: h.access, projects: [{ ...h.project, egress: { allow: ['registry.npmjs.org'] } }],
+    onPause: (context, reason) => h.scheduler.pauseStage(context.stageId, reason),
+  });
+  await new Promise(resolve => proxy.listen(TEST_PORTS.egressProxy, '127.0.0.1', resolve));
+  t.after(() => new Promise(resolve => { proxy.closeAllConnections(); proxy.close(resolve); }));
 }
 
 /** 发布一个单阶段工作项；测试结束时（无论成败）删除它留下的容器 */
@@ -177,8 +254,9 @@ test('the container has no real API key, no GitHub credentials and no host home 
   assert.ok(!everything.includes('ghp_IN_REMOTE_URL'), 'remote URL credentials do not leak');
   assert.equal(dump.env.GITHUB_TOKEN, undefined);
   assert.match(dump.env.ANTHROPIC_API_KEY, /^aos_px_/, 'only the attempt-scoped proxy token');
-  assert.equal(dump.env.ANTHROPIC_BASE_URL, 'http://host.docker.internal:7421/anthropic');
-  assert.equal(dump.env.OPENAI_BASE_URL, 'http://host.docker.internal:7421/openai/v1');
+  assert.equal(dump.env.ANTHROPIC_BASE_URL, 'http://agent-os-test-gateway:7421/anthropic');
+  assert.equal(dump.env.OPENAI_BASE_URL, 'http://agent-os-test-gateway:7421/openai/v1');
+  assert.match(dump.env.HTTPS_PROXY, /^http:\/\/agent-os:aos_px_[^@]+@agent-os-test-gateway:7422$/);
   assert.equal(dump.hostHome, false, 'host /Users is not mounted');
   assert.ok(!dump.home.includes('.claude.json') && !dump.home.includes('.codex') && !dump.home.includes('.ssh'));
   assert.equal(h.access.resolve(dump.env.ANTHROPIC_API_KEY), undefined, 'token revoked after the run');
@@ -279,8 +357,10 @@ test('worker command never uses permission-bypass flags', () => {
   assert.deepEqual(claude.slice(claude.indexOf('--permission-mode'), claude.indexOf('--permission-mode') + 2), ['--permission-mode', 'dontAsk']);
   assert.ok(codex.includes('model_providers.agent_os.base_url="http://h/openai/v1"'));
   assert.deepEqual(codex.slice(codex.indexOf('--sandbox'), codex.indexOf('--sandbox') + 2), ['--sandbox', 'workspace-write']);
-  const env = workerEnv({ token: 'aos_px_t', anthropicBaseUrl: 'http://127.0.0.1:7421/anthropic', openaiBaseUrl: 'http://127.0.0.1:7421/openai/v1' }, 'host.docker.internal');
-  assert.equal(env.ANTHROPIC_BASE_URL, 'http://host.docker.internal:7421/anthropic');
+  const env = workerEnv({ token: 'aos_px_t', anthropicBaseUrl: 'http://127.0.0.1:9999/anthropic', openaiBaseUrl: 'http://127.0.0.1:9999/openai/v1' }, 'agent-os-gateway');
+  assert.equal(env.ANTHROPIC_BASE_URL, 'http://agent-os-gateway:7421/anthropic', 'host port is replaced by the fixed gateway port');
+  assert.equal(env.HTTPS_PROXY, 'http://agent-os:aos_px_t@agent-os-gateway:7422');
+  assert.equal(env.NO_PROXY, 'agent-os-gateway');
 });
 
 test('logs API returns the latest attempt log, a specific attempt, or 404', async t => {
@@ -323,4 +403,59 @@ test('logs API returns the latest attempt log, a specific attempt, or 404', asyn
   assert.equal((await (await get(`/api/v1/stages/${stage.id}/logs?attempt=1`)).json()).text, '第 1 次尝试的日志\n');
   assert.equal((await get(`/api/v1/stages/${stage.id}/logs?attempt=3`)).status, 404);
   assert.equal((await get('/api/v1/stages/nope/logs')).status, 404);
+});
+
+test('the worker cannot reach the internet directly, but can install allowlisted dependencies through the proxy', needsDocker, async t => {
+  const h = harness(t, { mode: 'egress' });
+  t.after(() => h.db.close());
+  await startEgress(t, h);
+  const item = publish(h.store, t);
+  await h.scheduler.runUntilIdle();
+  const [stage] = h.store.listStageTasks(item.id);
+  assert.equal(stage.status, 'completed', stage.error);
+  const record = JSON.parse(readFileSync(join(h.data, 'attempts', stage.id, 'attempt-1.json'), 'utf8'));
+  const result = JSON.parse(readFileSync(join(record.worktree, 'egress-result.json'), 'utf8'));
+  assert.match(result.direct, /^FAIL/, `direct internet must fail, got ${result.direct}`);
+  assert.match(result.npm, /^\d+\.\d+\.\d+$/, 'npm reached registry.npmjs.org through the proxy');
+  assert.deepEqual(h.store.listNetworkDenials(item.id), []);
+});
+
+test('a non-allowlisted domain pauses the stage; after approval the rerun can reach it', needsDocker, async t => {
+  const h = harness(t, { mode: 'needs-example' });
+  t.after(() => h.db.close());
+  await startEgress(t, h);
+  const item = publish(h.store, t);
+  await h.scheduler.runUntilIdle();
+
+  const [stage] = h.store.listStageTasks(item.id);
+  assert.equal(stage.status, 'needs_attention', stage.error);
+  assert.match(stage.attentionReason, /访问 example\.com/);
+  assert.deepEqual(h.store.listNetworkDenials(item.id).map(d => [d.host, d.port]), [['example.com', 443]]);
+  await until(async () => (await docker.findByLabel({ 'agent-os.stage': stage.id })).length === 0);
+
+  const [escalation] = h.store.listEscalations({ status: 'pending' });
+  h.store.decideEscalation(escalation.id, 'approved', '允许读取 example.com');
+  await h.scheduler.runUntilIdle();
+  const done = h.store.getStageTask(stage.id);
+  assert.equal(done.status, 'completed', done.error);
+  assert.equal(done.attempts, 2);
+  assert.match((await readStageLog(h.data, done)).text, /example\.com -> HTTP\/1\.1 200/);
+});
+
+test('an agent-initiated escalation pauses the stage; rejecting it stops the task', needsDocker, async t => {
+  const h = harness(t, { mode: 'escalate' });
+  t.after(() => h.db.close());
+  await startEgress(t, h);
+  const item = publish(h.store, t);
+  await h.scheduler.runUntilIdle();
+
+  const [stage] = h.store.listStageTasks(item.id);
+  assert.equal(stage.status, 'needs_attention');
+  const [escalation] = h.store.listEscalations({ workItemId: item.id });
+  assert.deepEqual([escalation.kind, escalation.subject, escalation.detail], ['agent', '需要访问生产数据库', '排查线上数据']);
+  assert.match((await readStageLog(h.data, { id: stage.id, attempts: 1 })).text, /已提交越界申请/);
+
+  h.store.decideEscalation(escalation.id, 'rejected', '不允许');
+  assert.equal(h.store.getStageTask(stage.id).status, 'failed');
+  assert.equal(h.store.getWorkItem(item.id).status, 'failed');
 });

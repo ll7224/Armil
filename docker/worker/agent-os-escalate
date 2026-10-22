@@ -1,0 +1,22 @@
+#!/usr/bin/env node
+// 向 Agent OS 申请越界操作（访问白名单外的域名、仓库外文件、生产操作等）。
+// 用法：agent-os-escalate "一句话说明要做什么" ["为什么需要、影响范围"]
+// 提交后本次执行会被暂停；管理员批准后任务会重新开始，拒绝则任务停止。
+const [summary, detail] = process.argv.slice(2);
+if (!summary) {
+  console.error('用法：agent-os-escalate "一句话说明要做什么" ["详细原因"]');
+  process.exit(2);
+}
+fetch(process.env.AGENT_OS_ESCALATION_URL, {
+  method: 'POST',
+  headers: { authorization: `Bearer ${process.env.AGENT_OS_TOKEN}`, 'content-type': 'application/json' },
+  body: JSON.stringify({ summary, detail }),
+})
+  .then(async res => {
+    console.log(await res.text());
+    process.exit(res.ok ? 0 : 1);
+  })
+  .catch(error => {
+    console.error(`提交失败：${error.message}`);
+    process.exit(1);
+  });

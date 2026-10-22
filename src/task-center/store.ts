@@ -106,11 +106,47 @@ export interface StageFollowUp {
   stages: StageDefinition[];
 }
 
+/** 越界请求 */
+export interface Escalation {
+  id: string;
+  projectId: string;
+  workItemId: string;
+  stageId: string;
+  /** 产生请求时阶段的尝试次数；批准或拒绝只影响这次尝试暂停后的去向 */
+  attempt: number;
+  /** network：依赖代理拒绝了某个域名；agent：Agent 主动申请 */
+  kind: 'network' | 'agent';
+  /** network 为主机名；agent 为申请事项摘要 */
+  subject: string;
+  detail?: string;
+  status: 'pending' | 'approved' | 'rejected';
+  /** 管理员批准或拒绝时的说明，会带进下一次尝试的提示词 */
+  decisionNote?: string;
+  createdAt: string;
+  decidedAt?: string;
+}
+
+/** 依赖代理拒绝的一个目标（按尝试汇总） */
+export interface NetworkDenial {
+  stageId: string;
+  attempt: number;
+  host: string;
+  port: number;
+  /** 本次尝试中被拒绝的次数 */
+  count: number;
+  firstAt: string;
+  lastAt: string;
+}
+
+/** 新建越界请求的入参 */
+export type NewEscalation = Pick<Escalation, 'projectId' | 'workItemId' | 'stageId' | 'attempt' | 'kind' | 'subject' | 'detail'>;
+
 /** 看板事件：每条带单调递增的 seq，payload 为变更后的完整实体，客户端直接覆盖即可 */
 export type TaskEvent =
   | { seq: number; type: 'work_item.created'; createdAt: string; payload: { workItem: WorkItem; stages: StageTask[] } }
   | { seq: number; type: 'work_item.updated'; createdAt: string; payload: { workItem: WorkItem } }
-  | { seq: number; type: 'stage_task.updated'; createdAt: string; payload: { stageTask: StageTask } };
+  | { seq: number; type: 'stage_task.updated'; createdAt: string; payload: { stageTask: StageTask } }
+  | { seq: number; type: 'escalation.updated'; createdAt: string; payload: { escalation: Escalation } };
 
 export type TaskEventType = TaskEvent['type'];
 
@@ -137,6 +173,24 @@ function toWorkItem(row: Row): WorkItem {
     ...(row.classification != null ? { classification: JSON.parse(row.classification as string) as Classification } : {}),
     createdAt: row.created_at as string,
     updatedAt: row.updated_at as string,
+  };
+}
+
+/** 数据库行 → Escalation */
+function toEscalation(row: Row): Escalation {
+  return {
+    id: row.id as string,
+    projectId: row.project_id as string,
+    workItemId: row.work_item_id as string,
+    stageId: row.stage_id as string,
+    attempt: row.attempt as number,
+    kind: row.kind as Escalation['kind'],
+    subject: row.subject as string,
+    ...(row.detail != null ? { detail: row.detail as string } : {}),
+    status: row.status as Escalation['status'],
+    ...(row.decision_note != null ? { decisionNote: row.decision_note as string } : {}),
+    createdAt: row.created_at as string,
+    ...(row.decided_at != null ? { decidedAt: row.decided_at as string } : {}),
   };
 }
 
@@ -344,8 +398,149 @@ export class TaskStore {
       const stage = this.getStageTask(stageId)!;
       this.appendEvent('stage_task.updated', { stageTask: stage }, at);
       this.setWorkItemStatus(stage.workItemId, 'needs_attention', at);
+      // 管理员可能在暂停完成前就已作出决定：这里补上「决定后的去向」
+      this.settleEscalatedStage(stage, at);
     });
     return marked;
+  }
+
+  /**
+   * 新建越界请求；同一阶段同一次尝试已有相同事项的待处理请求时不重复创建。
+   * @returns 请求，以及是否为本次新建（新建时调用方应暂停阶段）
+   */
+  openEscalation(input: NewEscalation): { escalation: Escalation; created: boolean } {
+    const at = new Date(this.now()).toISOString();
+    let result!: { escalation: Escalation; created: boolean };
+    this.transaction(() => {
+      const existing = this.db.prepare(`
+        SELECT * FROM escalations WHERE stage_id = ? AND attempt = ? AND kind = ? AND subject = ? AND status = 'pending'
+      `).get(input.stageId, input.attempt, input.kind, input.subject) as Row | undefined;
+      if (existing) {
+        result = { escalation: toEscalation(existing), created: false };
+        return;
+      }
+      const id = randomUUID();
+      this.db.prepare(`
+        INSERT INTO escalations (id, project_id, work_item_id, stage_id, attempt, kind, subject, detail, status, created_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?)
+      `).run(id, input.projectId, input.workItemId, input.stageId, input.attempt, input.kind, input.subject, input.detail ?? null, at);
+      const escalation = this.getEscalation(id)!;
+      this.appendEvent('escalation.updated', { escalation }, at);
+      result = { escalation, created: true };
+    });
+    return result;
+  }
+
+  getEscalation(id: string): Escalation | undefined {
+    const row = this.db.prepare('SELECT * FROM escalations WHERE id = ?').get(id) as Row | undefined;
+    return row ? toEscalation(row) : undefined;
+  }
+
+  /** 按条件列出越界请求，先创建的在前 */
+  listEscalations(filter: { status?: Escalation['status']; workItemId?: string; stageId?: string } = {}): Escalation[] {
+    const rows = this.db.prepare(`
+      SELECT * FROM escalations
+      WHERE (:status IS NULL OR status = :status) AND (:workItem IS NULL OR work_item_id = :workItem) AND (:stage IS NULL OR stage_id = :stage)
+      ORDER BY created_at, id
+    `).all({ status: filter.status ?? null, workItem: filter.workItemId ?? null, stage: filter.stageId ?? null }) as Row[];
+    return rows.map(toEscalation);
+  }
+
+  /**
+   * 管理员批准或拒绝越界请求。
+   * - 批准网络请求：对该工作项开放该主机；
+   * - 拒绝：同一次尝试的其他待处理请求一并拒绝（任务已停止，不再需要决定）；
+   * 若阶段已暂停，立即按决定处理阶段去向（见 settleEscalatedStage）。
+   * @returns 决定后的请求；请求不存在或已决定过时返回 undefined
+   */
+  decideEscalation(id: string, decision: 'approved' | 'rejected', note?: string): Escalation | undefined {
+    const at = new Date(this.now()).toISOString();
+    let decided: Escalation | undefined;
+    this.transaction(() => {
+      const { changes } = this.db.prepare(`
+        UPDATE escalations SET status = ?, decision_note = ?, decided_at = ? WHERE id = ? AND status = 'pending'
+      `).run(decision, note ?? null, at, id);
+      if (changes !== 1) return;
+      const current = this.getEscalation(id)!;
+      decided = current;
+      this.appendEvent('escalation.updated', { escalation: current }, at);
+
+      if (decision === 'approved' && current.kind === 'network') {
+        this.db.prepare(`
+          INSERT INTO network_grants (work_item_id, host, escalation_id, created_at) VALUES (?, ?, ?, ?)
+          ON CONFLICT (work_item_id, host) DO NOTHING
+        `).run(current.workItemId, current.subject, id, at);
+      }
+      if (decision === 'rejected') {
+        for (const other of this.listEscalations({ stageId: current.stageId, status: 'pending' }).filter(e => e.attempt === current.attempt)) {
+          this.db.prepare(`UPDATE escalations SET status = 'rejected', decision_note = ?, decided_at = ? WHERE id = ?`)
+            .run('同一次执行的其他越界请求已被拒绝，任务已停止', at, other.id);
+          this.appendEvent('escalation.updated', { escalation: this.getEscalation(other.id)! }, at);
+        }
+      }
+      const stage = this.getStageTask(current.stageId);
+      if (stage?.status === 'needs_attention') this.settleEscalatedStage(stage, at);
+    });
+    return decided;
+  }
+
+  /**
+   * 处理因越界请求而暂停的阶段：本次尝试的请求全部有了决定后，
+   * 有任何拒绝 → 阶段与工作项失败；全部批准 → 阶段回到就绪、重新执行。还有待处理的请求时不动。
+   * 必须在事务内、阶段处于 needs_attention 时调用。
+   */
+  private settleEscalatedStage(stage: StageTask, at: string): void {
+    const escalations = this.listEscalations({ stageId: stage.id }).filter(e => e.attempt === stage.attempts);
+    if (escalations.length === 0 || escalations.some(e => e.status === 'pending')) return;
+    const rejected = escalations.find(e => e.status === 'rejected');
+    if (rejected) {
+      const reason = `越界请求被拒绝：${rejected.subject}${rejected.decisionNote ? `（${rejected.decisionNote}）` : ''}`;
+      this.db.prepare(`
+        UPDATE stage_tasks SET status = 'failed', error = ?, attention_reason = NULL, updated_at = ? WHERE id = ?
+      `).run(reason, at, stage.id);
+      this.appendEvent('stage_task.updated', { stageTask: this.getStageTask(stage.id)! }, at);
+      this.setWorkItemStatus(stage.workItemId, 'failed', at);
+      return;
+    }
+    this.db.prepare(`
+      UPDATE stage_tasks SET status = 'ready', owner = NULL, lease_expires_at = NULL, attention_reason = NULL, updated_at = ?
+      WHERE id = ?
+    `).run(at, stage.id);
+    this.appendEvent('stage_task.updated', { stageTask: this.getStageTask(stage.id)! }, at);
+    // 同一工作项没有其他待人处理的阶段时，工作项回到执行中
+    const stillWaiting = this.listStageTasks(stage.workItemId).some(s => s.status === 'needs_attention');
+    if (!stillWaiting) this.setWorkItemStatus(stage.workItemId, 'running', at);
+  }
+
+  /** 记录依赖代理的一次拒绝（同一尝试同一目标累加次数） */
+  recordNetworkDenial(stageId: string, attempt: number, host: string, port: number): void {
+    const at = new Date(this.now()).toISOString();
+    this.db.prepare(`
+      INSERT INTO network_denials (stage_id, attempt, host, port, count, first_at, last_at) VALUES (?, ?, ?, ?, 1, ?, ?)
+      ON CONFLICT (stage_id, attempt, host, port) DO UPDATE SET count = count + 1, last_at = excluded.last_at
+    `).run(stageId, attempt, host, port, at, at);
+  }
+
+  /** 某工作项全部阶段的网络拒绝记录 */
+  listNetworkDenials(workItemId: string): NetworkDenial[] {
+    const rows = this.db.prepare(`
+      SELECT d.* FROM network_denials d JOIN stage_tasks s ON s.id = d.stage_id
+      WHERE s.work_item_id = ? ORDER BY d.first_at, d.host
+    `).all(workItemId) as Row[];
+    return rows.map(row => ({
+      stageId: row.stage_id as string,
+      attempt: row.attempt as number,
+      host: row.host as string,
+      port: row.port as number,
+      count: row.count as number,
+      firstAt: row.first_at as string,
+      lastAt: row.last_at as string,
+    }));
+  }
+
+  /** 该工作项是否已获准访问某主机（批准过的网络越界请求） */
+  hasNetworkGrant(workItemId: string, host: string): boolean {
+    return this.db.prepare('SELECT 1 FROM network_grants WHERE work_item_id = ? AND host = ?').get(workItemId, host) !== undefined;
   }
 
   /**

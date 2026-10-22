@@ -7,11 +7,16 @@
     "host": "127.0.0.1",
     "port": 7421
   },
+  "egressProxy": {
+    "host": "127.0.0.1",
+    "port": 7422
+  },
   "dataDir": "data/task-center",
   "executor": "docker",
   "worker": {
     "image": "agent-os-worker:latest",
-    "proxyHost": "host.docker.internal",
+    "internalNetwork": "agent-os-internal",
+    "gatewayName": "agent-os-gateway",
     "memory": "4g",
     "cpus": "2"
   },
@@ -68,6 +73,13 @@
       "limits": {
         "silentTimeoutMs": 600000,
         "maxDurationMs": 3600000
+      },
+      "egress": {
+        "allow": [
+          "registry.npmjs.org",
+          "pypi.org",
+          "files.pythonhosted.org"
+        ]
       }
     },
     {
@@ -87,6 +99,13 @@
       "limits": {
         "silentTimeoutMs": 600000,
         "maxDurationMs": 3600000
+      },
+      "egress": {
+        "allow": [
+          "registry.npmjs.org",
+          "pypi.org",
+          "files.pythonhosted.org"
+        ]
       }
     }
   ],

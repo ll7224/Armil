@@ -12,6 +12,9 @@ ARG CODEX_VERSION=latest
 RUN npm install -g "@anthropic-ai/claude-code@${CLAUDE_CODE_VERSION}" "@openai/codex@${CODEX_VERSION}" \
   && npm cache clean --force
 
+# 越界申请命令：Agent 需要白名单外的网络或其他越界操作时调用
+COPY --chmod=755 agent-os-escalate /usr/local/bin/agent-os-escalate
+
 # 不在镜像里放任何凭证；模型请求一律走核心代理（环境变量在 docker run 时注入）
 ENV DISABLE_AUTOUPDATER=1 \
     CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1 \
