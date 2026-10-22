@@ -51,6 +51,10 @@ export interface WorkItem {
   classification?: Classification;
   /** 交付阶段创建或更新的草稿 PR */
   pullRequest?: PullRequestRef;
+  /** 已自动退回研发的次数（测试 / CI 失败），人工批准继续后清零 */
+  repairRounds: number;
+  /** 最近一次退回研发的原因，下一轮研发的提示词会带上它 */
+  reworkFeedback?: string;
   /** ISO 8601 时间 */
   createdAt: string;
   updatedAt: string;
@@ -116,7 +120,39 @@ export interface PullRequestRef {
   branch: string;
   /** 最近一次推送的提交 */
   headSha: string;
+  /** CI 核对阶段发现的预览环境地址 */
+  previewUrl?: string;
 }
+
+/** 一条 CI 检查项 */
+export interface CiCheck {
+  name: string;
+  /** success / failure / neutral / skipped / cancelled / timed_out 等；未完成时为 pending */
+  conclusion: string;
+  url?: string;
+}
+
+/** 某提交的 CI 最终结论 */
+export interface CiResult {
+  workItemId: string;
+  sha: string;
+  /** success：全部通过；failure：有检查失败；none：仓库没有任何 CI 检查 */
+  state: 'success' | 'failure' | 'none';
+  checks: CiCheck[];
+  previewUrl?: string;
+  recordedAt: string;
+}
+
+/** 测试 / CI 失败后的处理结果 */
+export type ReworkOutcome =
+  /** 已退回研发，开始第 round 轮修复 */
+  | { kind: 'reworked'; round: number }
+  /** 已达自动修复上限，开了 repair 越界请求等人决定 */
+  | { kind: 'escalated' }
+  /** 工作项没有研发阶段（例如独立测试），无处可退 */
+  | { kind: 'no-develop' }
+  /** 调用方已不再持有该阶段 */
+  | { kind: 'not-owner' };
 
 /** 对代码平台的一次写操作记录 */
 export interface ExternalOperation {
@@ -139,8 +175,8 @@ export interface Escalation {
   stageId: string;
   /** 产生请求时阶段的尝试次数；批准或拒绝只影响这次尝试暂停后的去向 */
   attempt: number;
-  /** network：依赖代理拒绝了某个域名；agent：Agent 主动申请；delivery：交付检查未通过 */
-  kind: 'network' | 'agent' | 'delivery';
+  /** network：依赖代理拒绝的域名；agent：Agent 主动申请；delivery：交付检查未通过；repair：自动修复达到上限 */
+  kind: 'network' | 'agent' | 'delivery' | 'repair';
   /** network 为主机名；agent 为申请事项摘要；delivery 为检查发现（如「改动 CI 配置：路径」） */
   subject: string;
   detail?: string;
@@ -200,6 +236,8 @@ function toWorkItem(row: Row): WorkItem {
     status: row.status as WorkItemStatus,
     ...(row.classification != null ? { classification: JSON.parse(row.classification as string) as Classification } : {}),
     ...(row.pull_request != null ? { pullRequest: JSON.parse(row.pull_request as string) as PullRequestRef } : {}),
+    repairRounds: (row.repair_rounds as number | undefined) ?? 0,
+    ...(row.rework_feedback != null ? { reworkFeedback: row.rework_feedback as string } : {}),
     createdAt: row.created_at as string,
     updatedAt: row.updated_at as string,
   };
@@ -533,6 +571,14 @@ export class TaskStore {
       this.setWorkItemStatus(stage.workItemId, 'failed', at);
       return;
     }
+    // 自动修复达上限后管理员批准继续：计数清零，退回研发再来一轮
+    const repair = escalations.find(e => e.kind === 'repair' && e.status === 'approved');
+    if (repair) {
+      this.db.prepare('UPDATE work_items SET repair_rounds = 0, updated_at = ? WHERE id = ?').run(at, stage.workItemId);
+      const feedback = this.getWorkItem(stage.workItemId)!.reworkFeedback ?? repair.detail ?? repair.subject;
+      this.resetToDevelop(stage, `${feedback}${repair.decisionNote ? `\n管理员说明：${repair.decisionNote}` : ''}`, at, false);
+      return;
+    }
     this.db.prepare(`
       UPDATE stage_tasks SET status = 'ready', owner = NULL, lease_expires_at = NULL, attention_reason = NULL, updated_at = ?
       WHERE id = ?
@@ -541,6 +587,105 @@ export class TaskStore {
     // 同一工作项没有其他待人处理的阶段时，工作项回到执行中
     const stillWaiting = this.listStageTasks(stage.workItemId).some(s => s.status === 'needs_attention');
     if (!stillWaiting) this.setWorkItemStatus(stage.workItemId, 'running', at);
+  }
+
+  /**
+   * 测试或 CI 失败时调用：退回研发阶段重新修复。
+   * - 修复轮次未达上限：计数 +1，研发阶段回到就绪，其后的阶段全部回到 blocked；
+   * - 已达上限：该阶段待人处理并开 repair 越界请求，批准则计数清零再修一轮，拒绝则任务失败；
+   * 修复轮次按工作项累计，只计这一条回边。
+   * @param maxRounds 自动修复上限（默认配置为 2）
+   */
+  reworkFromStage(stageId: string, owner: string, reason: string, maxRounds: number): ReworkOutcome {
+    const at = new Date(this.now()).toISOString();
+    let outcome: ReworkOutcome = { kind: 'not-owner' };
+    this.transaction(() => {
+      const stage = this.getStageTask(stageId);
+      if (!stage || stage.status !== 'claimed' || stage.owner !== owner) return;
+      if (!this.findDevelopStage(stage)) {
+        outcome = { kind: 'no-develop' };
+        return;
+      }
+      const workItem = this.getWorkItem(stage.workItemId)!;
+      this.db.prepare('UPDATE work_items SET rework_feedback = ?, updated_at = ? WHERE id = ?').run(reason, at, workItem.id);
+      if (workItem.repairRounds >= maxRounds) {
+        this.db.prepare(`
+          UPDATE stage_tasks SET status = 'needs_attention', error = ?, attention_reason = ?, lease_expires_at = NULL, updated_at = ?
+          WHERE id = ?
+        `).run(reason, `已自动修复 ${workItem.repairRounds} 轮仍未通过，需要人工决定是否继续`, at, stageId);
+        this.appendEvent('stage_task.updated', { stageTask: this.getStageTask(stageId)! }, at);
+        this.setWorkItemStatus(workItem.id, 'needs_attention', at);
+        const id = randomUUID();
+        this.db.prepare(`
+          INSERT INTO escalations (id, project_id, work_item_id, stage_id, attempt, kind, subject, detail, status, created_at)
+          VALUES (?, ?, ?, ?, ?, 'repair', ?, ?, 'pending', ?)
+        `).run(id, workItem.projectId, workItem.id, stageId, stage.attempts,
+          `自动修复已达上限（${maxRounds} 轮），${stage.stageKey} 阶段仍失败`, reason, at);
+        this.appendEvent('escalation.updated', { escalation: this.getEscalation(id)! }, at);
+        outcome = { kind: 'escalated' };
+        return;
+      }
+      this.db.prepare('UPDATE work_items SET repair_rounds = repair_rounds + 1, updated_at = ? WHERE id = ?').run(at, workItem.id);
+      this.resetToDevelop(stage, reason, at, true);
+      outcome = { kind: 'reworked', round: workItem.repairRounds + 1 };
+    });
+    return outcome;
+  }
+
+  /** 工作项中位于 stage 之前、最近的研发阶段 */
+  private findDevelopStage(stage: StageTask): StageTask | undefined {
+    return this.listStageTasks(stage.workItemId).filter(s => s.stageKey === 'develop' && s.seq < stage.seq).at(-1);
+  }
+
+  /**
+   * 研发阶段回到就绪，其后（含失败阶段）的全部阶段回到 blocked 并清空认领；失败阶段记下原因供查看。
+   * 必须在事务内调用。
+   * @param failedFrom 失败的阶段
+   * @param markFailedStage 是否把失败原因写在失败阶段的 error 上
+   */
+  private resetToDevelop(failedFrom: StageTask, reason: string, at: string, markFailedStage: boolean): void {
+    const develop = this.findDevelopStage(failedFrom)!;
+    this.db.prepare(`
+      UPDATE stage_tasks SET status = 'blocked', owner = NULL, lease_expires_at = NULL, attention_reason = NULL,
+        waiting_reason = NULL, updated_at = ?
+      WHERE work_item_id = ? AND seq > ?
+    `).run(at, develop.workItemId, develop.seq);
+    if (markFailedStage) this.db.prepare('UPDATE stage_tasks SET error = ? WHERE id = ?').run(reason, failedFrom.id);
+    this.db.prepare(`
+      UPDATE stage_tasks SET status = 'ready', owner = NULL, lease_expires_at = NULL, waiting_reason = NULL, updated_at = ?
+      WHERE id = ?
+    `).run(at, develop.id);
+    this.db.prepare('UPDATE work_items SET rework_feedback = ?, updated_at = ? WHERE id = ?').run(reason, at, develop.workItemId);
+    for (const changed of this.listStageTasks(develop.workItemId).filter(s => s.seq >= develop.seq)) {
+      this.appendEvent('stage_task.updated', { stageTask: changed }, at);
+    }
+    this.setWorkItemStatus(develop.workItemId, 'running', at);
+  }
+
+  /**
+   * 记录某提交的 CI 最终结论；同一（工作项, 提交）已有结论时保持原样不改写。
+   * @returns 实际保存的结论（可能是先前已记录的那条）
+   */
+  recordCiResult(result: Omit<CiResult, 'recordedAt'>): CiResult {
+    const at = new Date(this.now()).toISOString();
+    this.db.prepare(`
+      INSERT INTO ci_results (work_item_id, sha, state, checks, preview_url, recorded_at) VALUES (?, ?, ?, ?, ?, ?)
+      ON CONFLICT (work_item_id, sha) DO NOTHING
+    `).run(result.workItemId, result.sha, result.state, JSON.stringify(result.checks), result.previewUrl ?? null, at);
+    return this.getCiResult(result.workItemId, result.sha)!;
+  }
+
+  getCiResult(workItemId: string, sha: string): CiResult | undefined {
+    const row = this.db.prepare('SELECT * FROM ci_results WHERE work_item_id = ? AND sha = ?').get(workItemId, sha) as Row | undefined;
+    if (!row) return undefined;
+    return {
+      workItemId: row.work_item_id as string,
+      sha: row.sha as string,
+      state: row.state as CiResult['state'],
+      checks: JSON.parse(row.checks as string) as CiCheck[],
+      ...(row.preview_url != null ? { previewUrl: row.preview_url as string } : {}),
+      recordedAt: row.recorded_at as string,
+    };
   }
 
   /** 记录工作项的草稿 PR（交付成功后调用） */

@@ -91,6 +91,23 @@ export interface StageResult {
   followUp?: StageFollowUp;
   /** 设置时阶段不完成，而是转为「待人处理」并展示此原因（例如交付检查未通过、缺少配置） */
   needsAttention?: string;
+  /** 设置时表示检验未通过（CI 或测试失败），由调度器退回研发；工作项没有研发阶段时按普通完成处理 */
+  rework?: { reason: string };
+}
+
+/** 测试结论行：测试 Agent 输出的最后一个 TEST_RESULT 行决定结论 */
+const TEST_VERDICT = /^\s*TEST_RESULT:\s*(PASS|FAIL)\b[:：]?\s*(.*)$/gim;
+
+/**
+ * 解析开发模板中测试阶段的结论。
+ * @returns PASS → 无额外动作；FAIL → 退回研发；找不到结论行 → 待人处理（不把含糊的输出当成通过）
+ */
+export function applyTestVerdict(result: StageResult): StageResult {
+  const matches = [...result.output.matchAll(TEST_VERDICT)];
+  const last = matches.at(-1);
+  if (!last) return { ...result, needsAttention: '测试阶段没有给出 TEST_RESULT: PASS / FAIL 结论，无法判断是否通过' };
+  if (last[1].toUpperCase() === 'PASS') return result;
+  return { ...result, rework: { reason: `测试未通过：${last[2]?.trim() || '（测试 Agent 没有说明原因）'}` } };
 }
 
 export interface StageExecutor {
@@ -106,8 +123,19 @@ export interface StageExecutor {
 
 /** 把工作项与阶段信息拼成交给 CLI 的提示词；首行「阶段：xxx」也被模拟 CLI 用来识别阶段 */
 export function stagePrompt(workItem: WorkItem, stage: StageTask, agent?: AgentConfig, approvals: string[] = []): string {
+  const pr = workItem.pullRequest;
+  /** 开发模板中的测试阶段：检验固定提交，并要求给出机器可读的结论 */
+  const verifying = stage.capability === 'test' && workItem.template === 'development';
   return [
     ...(agent?.prompt ? [agent.prompt, ''] : []),
+    ...(stage.stageKey === 'develop' && workItem.reworkFeedback
+      ? [`这是第 ${workItem.repairRounds} 轮修复，上一轮检验未通过：`, workItem.reworkFeedback, ''] : []),
+    ...(verifying && pr ? [
+      `待检验的提交：${pr.headSha}（分支 ${pr.branch}，草稿 PR ${pr.url}）`,
+      ...(pr.previewUrl ? [`预览环境：${pr.previewUrl}`] : []),
+      '只检验、不修改代码；最后单独输出一行结论：TEST_RESULT: PASS，或 TEST_RESULT: FAIL: 失败原因',
+      '',
+    ] : verifying ? ['最后单独输出一行结论：TEST_RESULT: PASS，或 TEST_RESULT: FAIL: 失败原因', ''] : []),
     ...(approvals.length > 0 ? ['管理员已批准的越界事项：', ...approvals.map(item => `- ${item}`), ''] : []),
     `阶段：${stage.stageKey}`,
     `任务：${workItem.title}`,
@@ -186,7 +214,8 @@ export class MockCliAdapter implements CliAdapter {
     const events = [
       { type: 'system', subtype: 'init', session_id: `mock-${stage}` },
       { type: 'assistant', message: { content: [{ type: 'text', text: `正在执行 ${stage}` }] } },
-      { type: 'result', subtype: 'success', result: `模拟执行完成：${stage}`, session_id: `mock-${stage}` },
+      // 测试阶段附带通过结论，模拟开发模板中「测试通过」
+      { type: 'result', subtype: 'success', result: `模拟执行完成：${stage}${stage === 'test' ? '\nTEST_RESULT: PASS' : ''}`, session_id: `mock-${stage}` },
     ];
     const script = `(async () => { for (const event of ${JSON.stringify(events)}) {
       process.stdout.write(JSON.stringify(event) + '\\n');
@@ -207,33 +236,40 @@ export function createMockExecutor(stepDelayMs?: number): StageExecutor {
  * 调度器只持有这一个执行器。
  */
 export class RoutingExecutor implements StageExecutor {
-  /** @param byEngine core 为核心内置步骤（如交付）的执行器；未提供时内置阶段会失败并说明原因 */
-  constructor(private readonly byEngine: { direct: StageExecutor; cli: StageExecutor; core?: StageExecutor }) {}
+  /** @param byEngine core 为核心内置步骤的执行器，按阶段能力分派（deliver、ci）；缺少时对应阶段失败并说明原因 */
+  constructor(private readonly byEngine: { direct: StageExecutor; cli: StageExecutor; core?: Record<string, StageExecutor> }) {}
 
-  private target(agent: AgentConfig): StageExecutor {
+  private target(agent: AgentConfig, stage: StageTask): StageExecutor {
     if (agent.engine === 'core') {
-      if (!this.byEngine.core) throw new Error('核心内置执行器未配置');
-      return this.byEngine.core;
+      const core = this.byEngine.core?.[stage.capability];
+      if (!core) throw new Error(`核心内置步骤 ${stage.capability} 的执行器未配置`);
+      return core;
     }
     return agent.engine === 'direct' ? this.byEngine.direct : this.byEngine.cli;
   }
 
-  run(execution: StageExecution): Promise<StageResult> {
-    return this.target(execution.agent).run(execution);
+  /** 开发模板中由 Agent 执行的测试阶段：按 TEST_RESULT 行判定是否通过 */
+  private judge(execution: StageExecution, result: StageResult): StageResult {
+    const needsVerdict = execution.stage.capability === 'test' && execution.workItem.template === 'development' && execution.agent.engine !== 'core';
+    return needsVerdict && !result.needsAttention ? applyTestVerdict(result) : result;
   }
 
-  reattach(execution: StageExecution): Promise<StageResult> {
-    const target = this.target(execution.agent);
-    if (!target.reattach) return Promise.reject(new Error(`引擎 ${execution.agent.engine} 的执行器不支持接回`));
-    return target.reattach(execution);
+  async run(execution: StageExecution): Promise<StageResult> {
+    return this.judge(execution, await this.target(execution.agent, execution.stage).run(execution));
+  }
+
+  async reattach(execution: StageExecution): Promise<StageResult> {
+    const target = this.target(execution.agent, execution.stage);
+    if (!target.reattach) throw new Error(`引擎 ${execution.agent.engine} 的执行器不支持接回`);
+    return this.judge(execution, await target.reattach(execution));
   }
 
   previousAccessToken(stage: StageTask, agent: AgentConfig): Promise<string | undefined> {
-    return this.target(agent).previousAccessToken?.(stage, agent) ?? Promise.resolve(undefined);
+    return this.target(agent, stage).previousAccessToken?.(stage, agent) ?? Promise.resolve(undefined);
   }
 
   /** 中断核对时也按「上次执行该阶段的 Agent」的引擎分派；找不到 Agent 时按 CLI 处理（最保守） */
   inspectInterrupted(stage: StageTask, project: ProjectConfig, agent?: AgentConfig): Promise<InterruptedAttempt> {
-    return (agent ? this.target(agent) : this.byEngine.cli).inspectInterrupted(stage, project, agent);
+    return (agent ? this.target(agent, stage) : this.byEngine.cli).inspectInterrupted(stage, project, agent);
   }
 }

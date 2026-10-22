@@ -459,3 +459,20 @@ test('an agent-initiated escalation pauses the stage; rejecting it stops the tas
   assert.equal(h.store.getStageTask(stage.id).status, 'failed');
   assert.equal(h.store.getWorkItem(item.id).status, 'failed');
 });
+
+test('the development test stage refuses to run on a commit other than the one that was pushed', needsDocker, async t => {
+  const h = harness(t);
+  t.after(() => h.db.close());
+  const item = h.store.createWorkItem({ projectId: 'demo', template: 'development', title: 't', goal: 'g' });
+  h.store.setPullRequest(item.id, { number: 1, url: 'https://github.example/pull/1', branch: `agent-os/${item.id}`, headSha: 'f'.repeat(40) });
+  const testStage = h.store.listStageTasks(item.id).find(s => s.stageKey === 'test');
+  h.store.claimStage(testStage.id, 'core-1', 90_000, 'coder');
+  const executor = new DockerStageExecutor({ dataDir: h.data, worker, docker, commandFor: fakeCli('plain') });
+  const result = await executor.run({
+    workItem: h.store.getWorkItem(item.id), stage: h.store.getStageTask(testStage.id), project: h.project,
+    agent: { id: 'coder', role: '测试员', engine: 'claude-code' }, signal: new AbortController().signal,
+    modelAccess: { token: 'aos_px_t', anthropicBaseUrl: 'http://127.0.0.1:1/anthropic', openaiBaseUrl: 'http://127.0.0.1:1/openai/v1' },
+  });
+  assert.match(result.needsAttention, /测试要检验的提交 ffffffff 与工作项分支当前提交 [0-9a-f]{8} 不一致/);
+  assert.deepEqual(await docker.findByLabel({ 'agent-os.work-item': item.id }), [], 'no container was started');
+});

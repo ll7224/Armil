@@ -63,6 +63,15 @@ const ProjectSchema = z.object({
     /** 受保护路径：改动一律需要人工批准，默认是 CI 配置 */
     protectedPaths: z.array(z.string().min(1)).default(['.github/workflows/**', '.github/actions/**']),
   }).default({}),
+  /** CI / 预览核对阶段的轮询设置 */
+  ci: z.object({
+    /** 两次查询 CI 状态的间隔 */
+    pollIntervalMs: z.number().int().min(1_000).default(15_000),
+    /** 等待 CI 出结论的上限，超时转为待人处理；默认 30 分钟 */
+    timeoutMs: z.number().int().min(10_000).default(30 * 60_000),
+    /** 推送后这么久仍没有任何 CI 检查，视为仓库没有 CI 并放行；默认 2 分钟 */
+    noChecksGraceMs: z.number().int().min(0).default(2 * 60_000),
+  }).default({}),
   /** 单次执行尝试的时间限制 */
   limits: z.object({
     /** 连续这么久没有任何输出即判定卡死，中止并标记阶段失败；默认 10 分钟 */
@@ -107,7 +116,7 @@ export const NATIVE_ENGINE_PROVIDER: Record<Exclude<AgentEngine, 'direct' | 'cor
 export const DIRECT_ONLY_CAPABILITIES = new Set(['classify']);
 
 /** 由核心内置执行的能力：配置里的 Agent 不能声明这些能力 */
-export const CORE_CAPABILITIES = new Set(['deliver']);
+export const CORE_CAPABILITIES = new Set(['deliver', 'ci']);
 
 /** 可配置的 Agent 定义；每次执行都是独立实例，不共享其他任务的 CLI 会话 */
 const AgentSchema = z.object({
@@ -174,6 +183,8 @@ const TaskCenterConfigSchema = z.object({
   concurrency: z.object({ global: z.number().int().min(1).default(2) }).default({}),
   /** 单个阶段最多被认领的次数，超过后中断不再自动重试 */
   maxStageAttempts: z.number().int().min(1).default(3),
+  /** 测试 / CI 失败后自动退回研发的上限（按工作项累计）；超过后转人工 */
+  maxRepairRounds: z.number().int().min(0).default(2),
   /** 模型代理监听地址：只给 Worker / CLI 使用，与管理 API 分端口，Worker 拿不到管理令牌也就碰不到管理接口 */
   modelProxy: z.object({
     host: z.string().default('127.0.0.1'),

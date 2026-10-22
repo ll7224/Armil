@@ -24,7 +24,30 @@ export interface PullRequestInfo {
   url: string;
 }
 
+/** 某提交的 CI 状态快照 */
+export interface CiStatus {
+  /** pending：还有检查在跑；success / failure：全部结束；none：没有任何检查 */
+  state: 'pending' | 'success' | 'failure' | 'none';
+  checks: Array<{ name: string; conclusion: string; url?: string }>;
+  /** 名称含 preview 的检查项给出的地址，视为预览环境 */
+  previewUrl?: string;
+}
+
+/** 视为通过的检查结论 */
+const PASSING_CONCLUSIONS = new Set(['success', 'neutral', 'skipped']);
+
+/** 把一组检查项汇总为 CI 状态 */
+export function summarizeChecks(checks: CiStatus['checks']): CiStatus {
+  const previewUrl = checks.find(check => /preview/i.test(check.name) && check.url && PASSING_CONCLUSIONS.has(check.conclusion))?.url;
+  if (checks.length === 0) return { state: 'none', checks };
+  if (checks.some(check => check.conclusion === 'pending')) return { state: 'pending', checks, ...(previewUrl ? { previewUrl } : {}) };
+  const state = checks.every(check => PASSING_CONCLUSIONS.has(check.conclusion)) ? 'success' : 'failure';
+  return { state, checks, ...(previewUrl ? { previewUrl } : {}) };
+}
+
 export interface CodeHost {
+  /** 某提交上全部 CI 检查的当前状态（GitHub 上即 check runs） */
+  ciStatus(repo: RepoRef, sha: string): Promise<CiStatus>;
   /** 远端分支当前指向的提交；分支不存在返回 undefined */
   branchHead(repo: RepoRef, branch: string): Promise<string | undefined>;
   /** 把本地镜像仓库的分支推送到远端同名分支（非强制推送） */
@@ -108,6 +131,17 @@ export class GitHubAppCodeHost implements CodeHost {
   private async repoApi<T>(repo: RepoRef, method: string, path: string, body?: unknown) {
     const token = await this.installationToken(repo);
     return this.api<T>(method, `/repos/${repo.owner}/${repo.repo}${path}`, `Bearer ${token}`, body);
+  }
+
+  async ciStatus(repo: RepoRef, sha: string): Promise<CiStatus> {
+    const { data } = await this.repoApi<{ check_runs: Array<{ name: string; status: string; conclusion: string | null; details_url?: string; html_url?: string }> }>(
+      repo, 'GET', `/commits/${sha}/check-runs?per_page=100`,
+    );
+    return summarizeChecks((data?.check_runs ?? []).map(run => ({
+      name: run.name,
+      conclusion: run.status === 'completed' ? (run.conclusion ?? 'failure') : 'pending',
+      url: run.details_url ?? run.html_url,
+    })));
   }
 
   async branchHead(repo: RepoRef, branch: string): Promise<string | undefined> {

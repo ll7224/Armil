@@ -14,6 +14,7 @@ import { BudgetLedger } from './budget.js';
 import { DirectStageExecutor } from './classifier.js';
 import { DockerCli } from './docker.js';
 import { githubCodeHostFromEnv } from './code-host.js';
+import { CiCheckExecutor } from './ci-check.js';
 import { DeliveryExecutor } from './delivery.js';
 import { DockerStageExecutor, readStageLog } from './docker-executor.js';
 import { GitWorkspaces } from './git-workspace.js';
@@ -78,8 +79,13 @@ const cliExecutor = config.executor === 'docker'
 /** 交付阶段用 GitHub App 推送与开 PR；未配置 App 时交付阶段停在待人处理并说明原因 */
 const github = githubCodeHostFromEnv(config.github);
 if ('unavailable' in github) console.warn(`[task-center] ${github.unavailable}`);
-const delivery = new DeliveryExecutor({ store, workspaces, codeHost: 'host' in github ? github.host : github.unavailable });
-const executor = new RoutingExecutor({ direct: new DirectStageExecutor(), cli: cliExecutor, core: delivery });
+const codeHost = 'host' in github ? github.host : github.unavailable;
+/** 核心内置步骤：交付（推送与草稿 PR）、CI / 预览核对 */
+const coreSteps = {
+  deliver: new DeliveryExecutor({ store, workspaces, codeHost }),
+  ci: new CiCheckExecutor({ store, codeHost }),
+};
+const executor = new RoutingExecutor({ direct: new DirectStageExecutor(), cli: cliExecutor, core: coreSteps });
 if (config.agents.length === 0) console.warn('[task-center] 未配置任何 Agent，所有阶段都会停在「没有合适 Agent」');
 
 const scheduler = new TaskScheduler(store, executor, config.projects, {
@@ -91,6 +97,7 @@ const scheduler = new TaskScheduler(store, executor, config.projects, {
   pollIntervalMs: config.pollIntervalMs,
   globalConcurrency: config.concurrency.global,
   maxStageAttempts: config.maxStageAttempts,
+  maxRepairRounds: config.maxRepairRounds,
   modelAccess: {
     registry: modelAccess,
     anthropicBaseUrl: `${proxyOrigin}/anthropic`,
