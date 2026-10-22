@@ -13,7 +13,10 @@ import { AdminTokenStore } from './auth.js';
 import { BudgetLedger } from './budget.js';
 import { DirectStageExecutor } from './classifier.js';
 import { DockerCli } from './docker.js';
+import { githubCodeHostFromEnv } from './code-host.js';
+import { DeliveryExecutor } from './delivery.js';
 import { DockerStageExecutor, readStageLog } from './docker-executor.js';
+import { GitWorkspaces } from './git-workspace.js';
 import { createEgressProxyServer } from './egress-proxy.js';
 import { ensureGateway } from './gateway.js';
 import { loadTaskCenterConfig } from './config.js';
@@ -67,16 +70,23 @@ const checkDocker = async () => {
 };
 if (config.executor === 'docker') await checkDocker();
 const dockerTimer = config.executor === 'docker' ? setInterval(() => void checkDocker(), 60_000) : undefined;
+/** Worker 与交付共用同一套镜像仓库与 worktree */
+const workspaces = new GitWorkspaces(config.dataDir);
 const cliExecutor = config.executor === 'docker'
-  ? new DockerStageExecutor({ dataDir: config.dataDir, worker: config.worker, docker })
+  ? new DockerStageExecutor({ dataDir: config.dataDir, worker: config.worker, docker, workspaces })
   : createMockExecutor();
-const executor = new RoutingExecutor({ direct: new DirectStageExecutor(), cli: cliExecutor });
+/** 交付阶段用 GitHub App 推送与开 PR；未配置 App 时交付阶段停在待人处理并说明原因 */
+const github = githubCodeHostFromEnv(config.github);
+if ('unavailable' in github) console.warn(`[task-center] ${github.unavailable}`);
+const delivery = new DeliveryExecutor({ store, workspaces, codeHost: 'host' in github ? github.host : github.unavailable });
+const executor = new RoutingExecutor({ direct: new DirectStageExecutor(), cli: cliExecutor, core: delivery });
 if (config.agents.length === 0) console.warn('[task-center] 未配置任何 Agent，所有阶段都会停在「没有合适 Agent」');
 
 const scheduler = new TaskScheduler(store, executor, config.projects, {
   owner,
   agents,
-  engineUnavailable: engine => (engine === 'direct' ? undefined : dockerUnavailable),
+  // 只有在 Worker 中运行的 CLI 引擎依赖 Docker；direct 与核心内置步骤不受影响
+  engineUnavailable: engine => (engine === 'direct' || engine === 'core' ? undefined : dockerUnavailable),
   leaseMs: config.leaseMs,
   pollIntervalMs: config.pollIntervalMs,
   globalConcurrency: config.concurrency.global,

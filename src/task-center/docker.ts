@@ -58,13 +58,26 @@ export class DockerCli {
    * @returns 不可用的原因；可用时返回 undefined
    */
   async unavailableReason(image: string): Promise<string | undefined> {
-    const version = await this.exec(['version', '--format', '{{.Server.Version}}'], 15_000);
+    const version = await this.execWithRetry(['version', '--format', '{{.Server.Version}}']);
     if (version.code !== 0) {
       return `自动执行不可用：未检测到可用的 Docker（${(version.stderr || version.stdout).trim().split('\n')[0] || 'docker 命令不存在'}）`;
     }
-    const inspect = await this.exec(['image', 'inspect', image, '--format', '{{.Id}}'], 15_000);
+    const inspect = await this.execWithRetry(['image', 'inspect', image, '--format', '{{.Id}}']);
     if (inspect.code !== 0) return `自动执行不可用：Worker 镜像 ${image} 不存在，请先运行 pnpm center:worker-image`;
     return undefined;
+  }
+
+  /**
+   * 自检用：失败时间隔重试。Docker Desktop（containerd 镜像存储）偶尔会对存在的镜像返回 No such image，
+   * 只查一次会把短暂抖动误判成「自动执行不可用」。
+   */
+  private async execWithRetry(args: string[], attempts = 3, delayMs = 1_000): Promise<DockerResult> {
+    let result = await this.exec(args, 15_000);
+    for (let attempt = 1; attempt < attempts && result.code !== 0; attempt++) {
+      await new Promise(resolve => setTimeout(resolve, delayMs));
+      result = await this.exec(args, 15_000);
+    }
+    return result;
   }
 
   /** 以后台方式启动容器，返回容器 id；不加 --rm，以便结束后读取退出码 */

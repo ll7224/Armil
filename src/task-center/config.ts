@@ -49,6 +49,20 @@ const ProjectSchema = z.object({
     allow: z.array(z.string().regex(/^(\*\.)?[a-z0-9.-]+$/i, '域名格式应为 example.com 或 *.example.com'))
       .default(['registry.npmjs.org', 'pypi.org', 'files.pythonhosted.org']),
   }).default({}),
+  /** 项目在代码平台上的仓库；未配置时交付阶段会停在「待人处理」 */
+  repository: z.object({
+    owner: z.string().min(1),
+    repo: z.string().min(1),
+    /** 草稿 PR 的目标分支 */
+    baseBranch: z.string().min(1).default('main'),
+  }).optional(),
+  /** 交付前对工作项改动的检查规则（路径支持 * 匹配单段、** 匹配任意层级） */
+  delivery: z.object({
+    /** 允许改动的路径；缺省不限制。配置后，任何不匹配的改动都会触发越界请求 */
+    allowedPaths: z.array(z.string().min(1)).optional(),
+    /** 受保护路径：改动一律需要人工批准，默认是 CI 配置 */
+    protectedPaths: z.array(z.string().min(1)).default(['.github/workflows/**', '.github/actions/**']),
+  }).default({}),
   /** 单次执行尝试的时间限制 */
   limits: z.object({
     /** 连续这么久没有任何输出即判定卡死，中止并标记阶段失败；默认 10 分钟 */
@@ -78,18 +92,22 @@ export type ModelPrice = z.infer<typeof PriceSchema>;
  * Agent 执行引擎：
  * - claude-code / codex：在 Worker 中启动对应 CLI，只能搭配各自厂商的原生模型
  * - direct：不启动 CLI，由核心直接调用模型 API（分类、评分等不改代码的 Agent），可选任意厂商
+ * - core：核心内置的确定性步骤（如交付检查与推送），不调用模型，只供内置 Agent 使用，不能写在配置里
  */
-export const AGENT_ENGINES = ['claude-code', 'codex', 'direct'] as const;
+export const AGENT_ENGINES = ['claude-code', 'codex', 'direct', 'core'] as const;
 export type AgentEngine = (typeof AGENT_ENGINES)[number];
 
 /** CLI 引擎与其唯一允许的模型厂商 */
-export const NATIVE_ENGINE_PROVIDER: Record<Exclude<AgentEngine, 'direct'>, ModelProvider> = {
+export const NATIVE_ENGINE_PROVIDER: Record<Exclude<AgentEngine, 'direct' | 'core'>, ModelProvider> = {
   'claude-code': 'anthropic',
   codex: 'openai',
 };
 
 /** 只能由 direct 引擎执行的能力：这些阶段不需要、也不允许启动能改代码的 CLI */
 export const DIRECT_ONLY_CAPABILITIES = new Set(['classify']);
+
+/** 由核心内置执行的能力：配置里的 Agent 不能声明这些能力 */
+export const CORE_CAPABILITIES = new Set(['deliver']);
 
 /** 可配置的 Agent 定义；每次执行都是独立实例，不共享其他任务的 CLI 会话 */
 const AgentSchema = z.object({
@@ -161,6 +179,16 @@ const TaskCenterConfigSchema = z.object({
     host: z.string().default('127.0.0.1'),
     port: z.number().int().min(1).max(65_535).default(7421),
   }).default({}),
+  /** 代码平台（GitHub App）设置；App 的 ID 与私钥只从环境变量读取 */
+  github: z.object({
+    apiBaseUrl: z.string().url().default('https://api.github.com'),
+    /** git 推送使用的地址前缀，仓库地址为 <gitBaseUrl>/<owner>/<repo>.git */
+    gitBaseUrl: z.string().min(1).default('https://github.com'),
+    /** 保存 App ID 的环境变量名 */
+    appIdEnv: z.string().default('GITHUB_APP_ID'),
+    /** 保存 App 私钥文件路径（PEM）的环境变量名 */
+    privateKeyPathEnv: z.string().default('GITHUB_APP_PRIVATE_KEY_PATH'),
+  }).default({}),
   /** 依赖代理监听地址（HTTP 正向代理，支持 HTTPS CONNECT）；Worker 经网关访问它 */
   egressProxy: z.object({
     host: z.string().default('127.0.0.1'),
@@ -184,6 +212,15 @@ const TaskCenterConfigSchema = z.object({
     if (agentIds.has(agent.id)) ctx.addIssue({ code: 'custom', path: at('id'), message: `Agent id 重复: ${agent.id}` });
     agentIds.add(agent.id);
 
+    if (agent.engine === 'core') {
+      ctx.addIssue({ code: 'custom', path: at('engine'), message: `Agent ${agent.id} 不能使用 core 引擎：它只供核心内置步骤使用` });
+      continue;
+    }
+    for (const capability of agent.capabilities) {
+      if (CORE_CAPABILITIES.has(capability)) {
+        ctx.addIssue({ code: 'custom', path: at('capabilities'), message: `能力 ${capability} 由核心内置执行，Agent ${agent.id} 不能声明` });
+      }
+    }
     // 原生组合校验：CLI 引擎只能搭配自己厂商的模型，不做跨厂商协议转换
     if (agent.engine !== 'direct' && NATIVE_ENGINE_PROVIDER[agent.engine] !== agent.provider) {
       ctx.addIssue({

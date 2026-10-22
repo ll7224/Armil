@@ -47,6 +47,36 @@ export function workItemBranch(workItemId: string): string {
   return `agent-os/${workItemId}`;
 }
 
+/** 记录工作项分支起点的引用：交付检查以「起点..分支头」为范围，覆盖该工作项的全部改动 */
+export function workItemBaseRef(workItemId: string): string {
+  return `refs/agent-os-base/${workItemId}`;
+}
+
+/** 改动的文件（相对仓库根目录的路径） */
+export interface ChangedFile {
+  /** git 的状态字母：A 新增、M 修改、D 删除等 */
+  status: string;
+  path: string;
+}
+
+/** 新增的一行代码及其位置 */
+export interface AddedLine {
+  path: string;
+  /** 新文件中的行号，从 1 开始 */
+  line: number;
+  text: string;
+}
+
+/** 工作项的交付范围 */
+export interface DeliveryRange {
+  mirror: string;
+  branch: string;
+  /** 分支起点 */
+  base: string;
+  /** 分支当前的提交 */
+  head: string;
+}
+
 export class GitWorkspaces {
   /** @param dataDir 任务中心数据目录 */
   constructor(private readonly dataDir: string) {}
@@ -76,6 +106,7 @@ export class GitWorkspaces {
       const baseSha = (await git(['rev-parse', '--verify', `${baseRef}^{commit}`], sourceDir)).trim();
       await git(['fetch', '--quiet', sourceDir, baseSha], mirror);
       await git(['branch', branch, baseSha], mirror);
+      await git(['update-ref', workItemBaseRef(workItemId), baseSha], mirror);
     }
 
     await this.removeWorktreesOf(mirror, branch);
@@ -100,6 +131,59 @@ export class GitWorkspaces {
   /** worktree 中是否还有未提交的改动 */
   async hasUncommittedChanges(worktree: string): Promise<boolean> {
     return (await git(['status', '--porcelain'], worktree)).trim().length > 0;
+  }
+
+  /**
+   * 工作项分支的交付范围（起点与当前提交）。
+   * @returns 分支不存在（还没有 Worker 在这个工作项上执行过）时返回 undefined
+   * @throws 分支存在但缺少起点记录时抛错
+   */
+  async deliveryRange(projectId: string, workItemId: string): Promise<DeliveryRange | undefined> {
+    const mirror = this.mirrorPath(projectId);
+    const branch = workItemBranch(workItemId);
+    const resolve = (ref: string) => git(['rev-parse', '--verify', `${ref}^{commit}`], mirror).then(out => out.trim());
+    const head = await resolve(`refs/heads/${branch}`).catch(() => undefined);
+    if (!head) return undefined;
+    const base = await resolve(workItemBaseRef(workItemId)).catch(() => undefined);
+    if (!base) throw new Error(`缺少工作项分支 ${branch} 的起点记录，无法确定交付范围`);
+    return { mirror, branch, base, head };
+  }
+
+  /** 范围内的提交（从旧到新） */
+  async commitsInRange(range: DeliveryRange): Promise<WorktreeCommit[]> {
+    const out = await git(['log', '--reverse', '--format=%H%x09%s', `${range.base}..${range.head}`], range.mirror);
+    return out.trim().split('\n').filter(Boolean).map(line => {
+      const [sha, ...subject] = line.split('\t');
+      return { sha, subject: subject.join('\t') };
+    });
+  }
+
+  /** 范围内改动的文件（不识别重命名：重命名视为删除 + 新增，两个路径都会被检查） */
+  async changedFiles(range: DeliveryRange): Promise<ChangedFile[]> {
+    const out = await git(['diff', '--name-status', '--no-renames', range.base, range.head], range.mirror);
+    return out.trim().split('\n').filter(Boolean).map(line => {
+      const [status, ...path] = line.split('\t');
+      return { status, path: path.join('\t') };
+    });
+  }
+
+  /** 范围内新增的每一行（不含删除行与上下文），用于疑似密钥扫描 */
+  async addedLines(range: DeliveryRange): Promise<AddedLine[]> {
+    const out = await git(['diff', '--unified=0', '--no-color', '--no-renames', range.base, range.head], range.mirror);
+    const lines: AddedLine[] = [];
+    let path = '';
+    let next = 0;
+    for (const raw of out.split('\n')) {
+      if (raw.startsWith('+++ ')) {
+        path = raw === '+++ /dev/null' ? '' : raw.replace(/^\+\+\+ b\//, '');
+      } else if (raw.startsWith('@@')) {
+        next = Number(/\+(\d+)/.exec(raw)?.[1] ?? 0);
+      } else if (raw.startsWith('+') && path) {
+        lines.push({ path, line: next, text: raw.slice(1) });
+        next++;
+      }
+    }
+    return lines;
   }
 
   /** 移除检出了该分支的所有 worktree（上一次尝试留下的），并清理失效记录 */

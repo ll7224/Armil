@@ -228,13 +228,14 @@ test('reject: the task stops and the other pending requests of that attempt are 
   const [stage] = store.listStageTasks(item.id);
   store.openEscalation({ projectId: 'demo', workItemId: item.id, stageId: stage.id, attempt: 1, kind: 'agent', subject: '另一个申请' });
 
-  const [first] = store.listEscalations({ status: 'pending' });
-  store.decideEscalation(first.id, 'rejected', '不允许访问外部站点');
+  // 两条请求可能在同一毫秒内创建：按事项取，不依赖列表顺序
+  const network = store.listEscalations({ status: 'pending' }).find(e => e.subject === 'example.com');
+  store.decideEscalation(network.id, 'rejected', '不允许访问外部站点');
   const failed = store.getStageTask(stage.id);
   assert.equal(failed.status, 'failed');
   assert.equal(failed.error, '越界请求被拒绝：example.com（不允许访问外部站点）');
   assert.equal(store.getWorkItem(item.id).status, 'failed');
-  assert.deepEqual(store.listEscalations({ workItemId: item.id }).map(e => e.status), ['rejected', 'rejected']);
+  assert.deepEqual(store.listEscalations({ workItemId: item.id }).map(e => [e.subject, e.status]), [['example.com', 'rejected'], ['另一个申请', 'rejected']]);
   await scheduler.runUntilIdle();
   assert.equal(store.getStageTask(stage.id).status, 'failed', 'nothing reruns');
 });
@@ -283,4 +284,20 @@ test('pending escalations survive a core restart and are served by the API with 
   assert.equal((await api(`/api/v1/escalations/${escalation.id}/reject`, { method: 'POST' })).status, 409);
   assert.equal((await api('/api/v1/escalations/nope/approve', { method: 'POST' })).status, 404);
   assert.equal(second.store.getStageTask(stage.id).status, 'ready');
+});
+
+test('the failure reason names the request the admin rejected, not one closed alongside it', t => {
+  const { db, store } = database(t);
+  t.after(() => db.close());
+  const item = store.createWorkItem({ projectId: 'demo', template: 'product-analysis', title: 't', goal: 'g' });
+  const [stage] = store.listStageTasks(item.id);
+  store.claimStage(stage.id, 'core', 90_000);
+  for (const subject of ['a.example', 'b.example', 'c.example']) {
+    store.openEscalation({ projectId: 'demo', workItemId: item.id, stageId: stage.id, attempt: 1, kind: 'network', subject });
+  }
+  store.markNeedsAttention(stage.id, 'core', '等待批准');
+  const middle = store.listEscalations({ status: 'pending' }).find(e => e.subject === 'b.example');
+  store.decideEscalation(middle.id, 'rejected', '这个不行');
+  assert.equal(store.getStageTask(stage.id).error, '越界请求被拒绝：b.example（这个不行）');
+  assert.deepEqual(store.listEscalations({ stageId: stage.id }).map(e => e.subject), ['a.example', 'b.example', 'c.example'], 'listed in creation order');
 });

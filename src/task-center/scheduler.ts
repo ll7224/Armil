@@ -269,11 +269,13 @@ export class TaskScheduler {
       label: `${agent.role}（${agent.id}）执行阶段 ${stage.stageKey} 第 ${stage.attempts} 次尝试`,
     };
     let token: string | undefined;
-    if (access && run.mode === 'reattach') {
+    // 核心内置步骤不调用模型，不签发代理令牌
+    const needsModel = agent.engine !== 'core';
+    if (access && needsModel && run.mode === 'reattach') {
       token = await this.executor.previousAccessToken?.(stage, agent);
       if (token) access.registry.adopt(token, accessContext);
     }
-    if (access && !token) token = access.registry.issue(accessContext);
+    if (access && needsModel && !token) token = access.registry.issue(accessContext);
     const modelAccess: ModelAccess | undefined = access && token
       ? { token, anthropicBaseUrl: access.anthropicBaseUrl, openaiBaseUrl: access.openaiBaseUrl }
       : undefined;
@@ -286,10 +288,11 @@ export class TaskScheduler {
       onActivity: () => { run.lastActivity = Date.now(); },
     };
     try {
-      const { output, followUp } = run.mode === 'reattach'
+      const { output, followUp, needsAttention } = run.mode === 'reattach'
         ? await this.executor.reattach!(execution)
         : await this.executor.run(execution);
       if (run.pauseReason) this.store.markNeedsAttention(stage.id, owner, run.pauseReason);
+      else if (needsAttention) this.store.markNeedsAttention(stage.id, owner, needsAttention);
       else if (run.silentReason) this.store.failStage(stage.id, owner, run.silentReason);
       else if (!leaseLost) this.store.completeStage(stage.id, owner, output, followUp);
     } catch (error) {
