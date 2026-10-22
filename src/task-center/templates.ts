@@ -41,6 +41,9 @@ export const STAGE_TEMPLATES = {
       { key: 'develop', capability: 'develop' },
       // 核心内置：检查改动后推送分支并创建 / 更新草稿 PR
       { key: 'deliver', capability: 'deliver' },
+      // 核心内置：轮询 PR 头提交的 CI 与预览；失败则退回研发
+      { key: 'ci', capability: 'ci' },
+      // 测试 Agent 检验固定的提交（与预览）；失败则退回研发
       { key: 'test', capability: 'test' },
     ],
   },

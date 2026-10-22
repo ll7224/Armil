@@ -91,7 +91,7 @@ function harness(t, { files = { 'src/hello.js': 'export const hello = "hi";\n' }
   /** 模拟 Worker：研发阶段提交 files；测试阶段什么都不改 */
   const cli = {
     async run({ stage, workItem }) {
-      if (stage.stageKey !== 'develop') return { output: '测试通过' };
+      if (stage.stageKey !== 'develop') return { output: '测试通过\nTEST_RESULT: PASS' };
       const ws = await workspaces.prepare('demo', repo, 'HEAD', workItem.id, `${stage.id}-a${stage.attempts}`);
       for (const [path, content] of Object.entries(files)) {
         mkdirSync(dirname(join(ws.worktree, path)), { recursive: true });
@@ -104,7 +104,9 @@ function harness(t, { files = { 'src/hello.js': 'export const hello = "hi";\n' }
     inspectInterrupted: async () => ({ kind: 'restart' }),
   };
   const deliveryExecutor = new DeliveryExecutor({ store, workspaces, codeHost: host });
-  const scheduler = new TaskScheduler(store, new RoutingExecutor({ direct: createMockExecutor(1), cli, core: deliveryExecutor }), [project], {
+  /** 这组测试只关心交付；CI 核对用一个直接通过的替身 */
+  const passingCi = { run: async () => ({ output: 'CI 通过（测试替身）' }), inspectInterrupted: async () => ({ kind: 'restart' }) };
+  const scheduler = new TaskScheduler(store, new RoutingExecutor({ direct: createMockExecutor(1), cli, core: { deliver: deliveryExecutor, ci: passingCi } }), [project], {
     agents, owner: 'core', leaseMs: 90_000, pollIntervalMs: 10,
   });
   const publish = () => store.createWorkItem({ projectId: 'demo', template: 'development', title: '加一个 hello 模块', goal: '导出 hello 常量' });
@@ -156,7 +158,7 @@ test('a clean change is pushed by the core and gets a draft PR; the test stage t
   const item = h.publish();
   await h.scheduler.runUntilIdle();
 
-  assert.deepEqual(h.store.listStageTasks(item.id).map(s => `${s.stageKey}:${s.status}`), ['develop:completed', 'deliver:completed', 'test:completed']);
+  assert.deepEqual(h.store.listStageTasks(item.id).map(s => `${s.stageKey}:${s.status}`), ['develop:completed', 'deliver:completed', 'ci:completed', 'test:completed']);
   assert.equal(stageOf(h.store, item, 'deliver').agentId, 'core-delivery');
   const branch = `agent-os/${item.id}`;
   const localHead = git(h.workspaces.mirrorPath('demo'), 'rev-parse', branch);

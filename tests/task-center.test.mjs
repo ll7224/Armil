@@ -131,7 +131,7 @@ test('a manually published work item runs claim → execute → complete through
   assert.equal(store.getWorkItem(item.id).status, 'completed');
   const stages = store.listStageTasks(item.id);
   assert.deepEqual(stages.map(s => s.status), ['completed', 'completed']);
-  assert.deepEqual(stages.map(s => s.result), ['模拟执行完成：test', '模拟执行完成：report']);
+  assert.deepEqual(stages.map(s => s.result), ['模拟执行完成：test\nTEST_RESULT: PASS', '模拟执行完成：report']);
   assert.ok(stages.every(s => s.agentId === 'worker'));
   assert.ok(stages.every(s => s.attempts === 1 && s.leaseExpiresAt === undefined));
 });
@@ -484,7 +484,7 @@ test('claims left by another core are recovered through inspection and never end
   assert.equal(recovered.status, 'completed');
   assert.equal(recovered.attempts, 2);
   assert.equal(store.completeStage(stage.id, 'core-old', 'late'), false, 'the old owner cannot overwrite the result');
-  assert.equal(store.getStageTask(stage.id).result, '模拟执行完成：test');
+  assert.equal(store.getStageTask(stage.id).result, '模拟执行完成：test\nTEST_RESULT: PASS');
   assert.equal(store.getWorkItem(item.id).status, 'completed');
 });
 

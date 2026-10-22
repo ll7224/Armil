@@ -101,6 +101,14 @@ export class DockerStageExecutor implements StageExecutor {
     if (!modelAccess) throw new Error('Worker 需要经模型代理访问模型，但调度器未配置模型代理');
     const key = attemptKey(stage);
     const workspace = await this.workspaces.prepare(project.id, project.workspaceDir, project.baseRef ?? 'HEAD', workItem.id, key);
+    // 开发模板的测试阶段必须检验已推送、已过 CI 的那个提交；分支上若多出别的提交，说明检验对象对不上，交给人判断
+    const pinned = workItem.template === 'development' && stage.capability === 'test' ? workItem.pullRequest?.headSha : undefined;
+    if (pinned && workspace.baseCommit !== pinned) {
+      return {
+        output: '',
+        needsAttention: `测试要检验的提交 ${pinned.slice(0, 8)} 与工作项分支当前提交 ${workspace.baseCommit.slice(0, 8)} 不一致`,
+      };
+    }
     const env = workerEnv(modelAccess, this.options.worker.gatewayName);
     const prompt = stagePrompt(workItem, stage, agent, execution.approvals) + WORKER_PROMPT_SUFFIX;
     const record: AttemptRecord = {

@@ -71,7 +71,7 @@ export class DockerCli {
    * 自检用：失败时间隔重试。Docker Desktop（containerd 镜像存储）偶尔会对存在的镜像返回 No such image，
    * 只查一次会把短暂抖动误判成「自动执行不可用」。
    */
-  private async execWithRetry(args: string[], attempts = 3, delayMs = 1_000): Promise<DockerResult> {
+  private async execWithRetry(args: string[], attempts = 5, delayMs = 2_000): Promise<DockerResult> {
     let result = await this.exec(args, 15_000);
     for (let attempt = 1; attempt < attempts && result.code !== 0; attempt++) {
       await new Promise(resolve => setTimeout(resolve, delayMs));

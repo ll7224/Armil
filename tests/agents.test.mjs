@@ -77,7 +77,7 @@ function harness(t, { agents = agentDefs, classify } = {}) {
   const access = new ModelAccessRegistry();
   // 交付阶段由核心内置执行；这里的测试只关心分类与路由，用一个直接完成的替身
   const core = { run: async () => ({ output: '跳过交付（测试替身）' }), inspectInterrupted: async () => ({ kind: 'restart' }) };
-  const executor = new RoutingExecutor({ direct: new DirectStageExecutor(classify), cli: createMockExecutor(1), core });
+  const executor = new RoutingExecutor({ direct: new DirectStageExecutor(classify), cli: createMockExecutor(1), core: { deliver: core, ci: core } });
   const scheduler = new TaskScheduler(store, executor, config.projects, {
     agents: new AgentRegistry(config.agents, config.projects),
     owner: 'core', leaseMs: 90_000, pollIntervalMs: 10, globalConcurrency: 4,
@@ -114,8 +114,8 @@ test('manual tasks are classified by the direct agent and routed to the right te
     return [current.template, current.status, stages.map(s => `${s.stageKey}@${s.agentId}`)];
   };
   assert.deepEqual(items.map(layout), [
-    ['development', 'completed', ['classify@classifier', 'develop@coder', 'deliver@core-delivery', 'test@tester']],
-    ['development', 'completed', ['classify@classifier', 'product@pm', 'develop@coder', 'deliver@core-delivery', 'test@tester']],
+    ['development', 'completed', ['classify@classifier', 'develop@coder', 'deliver@core-delivery', 'ci@core-ci', 'test@tester']],
+    ['development', 'completed', ['classify@classifier', 'product@pm', 'develop@coder', 'deliver@core-delivery', 'ci@core-ci', 'test@tester']],
     ['standalone-test', 'completed', ['classify@classifier', 'test@tester', 'report@tester']],
     ['product-analysis', 'completed', ['classify@classifier', 'product@pm']],
   ]);
@@ -130,7 +130,7 @@ test('manual tasks are classified by the direct agent and routed to the right te
 test('an explicit template skips classification', async t => {
   const { store, scheduler } = harness(t, { classify: async () => assert.fail('must not classify') });
   const item = publish(store, '直接开发', { template: 'development' });
-  assert.deepEqual(store.listStageTasks(item.id).map(s => s.stageKey), ['develop', 'deliver', 'test']);
+  assert.deepEqual(store.listStageTasks(item.id).map(s => s.stageKey), ['develop', 'deliver', 'ci', 'test']);
   await scheduler.runUntilIdle();
   assert.equal(store.getWorkItem(item.id).status, 'completed');
 });
@@ -179,8 +179,8 @@ test('an agent at its concurrency limit makes others wait without writing a reas
 
 test('followUpFor maps classifications to templates deterministically', () => {
   const base = { summary: '', reasoning: '', openQuestions: [] };
-  assert.deepEqual(followUpFor({ ...base, taskType: 'bug', clarity: 'ambiguous' }).stages.map(s => s.key), ['product', 'develop', 'deliver', 'test']);
-  assert.deepEqual(followUpFor({ ...base, taskType: 'feature', clarity: 'clear' }).stages.map(s => s.key), ['develop', 'deliver', 'test']);
+  assert.deepEqual(followUpFor({ ...base, taskType: 'bug', clarity: 'ambiguous' }).stages.map(s => s.key), ['product', 'develop', 'deliver', 'ci', 'test']);
+  assert.deepEqual(followUpFor({ ...base, taskType: 'feature', clarity: 'clear' }).stages.map(s => s.key), ['develop', 'deliver', 'ci', 'test']);
   assert.equal(followUpFor({ ...base, taskType: 'test', clarity: 'ambiguous' }).template, 'standalone-test');
   assert.equal(followUpFor({ ...base, taskType: 'analysis', clarity: 'ambiguous' }).template, 'product-analysis');
 });

@@ -246,6 +246,48 @@ export const MIGRATIONS: ReadonlyArray<{ version: number; sql: string }> = [
       ALTER TABLE work_items ADD COLUMN pull_request TEXT;
     `,
   },
+  {
+    version: 8,
+    sql: `
+      -- 越界请求新增 repair 类（自动修复达到上限，需人工决定是否继续）；重建表以修改 CHECK 约束
+      CREATE TABLE escalations_v8 (
+        id TEXT PRIMARY KEY,
+        project_id TEXT NOT NULL,
+        work_item_id TEXT NOT NULL REFERENCES work_items (id),
+        stage_id TEXT NOT NULL REFERENCES stage_tasks (id),
+        attempt INTEGER NOT NULL,
+        kind TEXT NOT NULL CHECK (kind IN ('network', 'agent', 'delivery', 'repair')),
+        subject TEXT NOT NULL,
+        detail TEXT,
+        status TEXT NOT NULL CHECK (status IN ('pending', 'approved', 'rejected')),
+        decision_note TEXT,
+        created_at TEXT NOT NULL,
+        decided_at TEXT
+      );
+      INSERT INTO escalations_v8 SELECT * FROM escalations;
+      DROP TABLE escalations;
+      ALTER TABLE escalations_v8 RENAME TO escalations;
+      CREATE INDEX escalations_status ON escalations (status, created_at);
+      CREATE INDEX escalations_stage ON escalations (stage_id);
+
+      -- 已自动退回研发的次数（只计「测试 / CI 失败 → 退回研发」），人工批准继续后清零
+      ALTER TABLE work_items ADD COLUMN repair_rounds INTEGER NOT NULL DEFAULT 0;
+      -- 最近一次退回研发的原因，写进下一轮研发的提示词
+      ALTER TABLE work_items ADD COLUMN rework_feedback TEXT;
+
+      -- CI 结果：按（工作项, 提交）只记第一次得到的最终结论，重复收到的结果不会改写它
+      CREATE TABLE ci_results (
+        work_item_id TEXT NOT NULL REFERENCES work_items (id),
+        sha TEXT NOT NULL,
+        state TEXT NOT NULL CHECK (state IN ('success', 'failure', 'none')),
+        -- 各检查项（JSON 数组：name、conclusion、url）
+        checks TEXT NOT NULL,
+        preview_url TEXT,
+        recorded_at TEXT NOT NULL,
+        PRIMARY KEY (work_item_id, sha)
+      );
+    `,
+  },
 ];
 
 /** 当前代码期望的结构版本 */

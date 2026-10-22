@@ -32,6 +32,7 @@
     "global": 2
   },
   "maxStageAttempts": 3,
+  "maxRepairRounds": 2,
   "eventRetention": 10000,
   "budget": {
     "globalLimitUsd": 50
@@ -97,6 +98,11 @@
           ".github/workflows/**",
           ".github/actions/**"
         ]
+      },
+      "ci": {
+        "pollIntervalMs": 15000,
+        "timeoutMs": 1800000,
+        "noChecksGraceMs": 120000
       }
     },
     {
@@ -134,6 +140,11 @@
           ".github/workflows/**",
           ".github/actions/**"
         ]
+      },
+      "ci": {
+        "pollIntervalMs": 15000,
+        "timeoutMs": 1800000,
+        "noChecksGraceMs": 120000
       }
     }
   ],

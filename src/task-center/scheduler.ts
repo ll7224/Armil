@@ -25,6 +25,8 @@ export interface SchedulerOptions {
   globalConcurrency?: number;
   /** 单个阶段最多被认领几次；达到后中断不再重试，转为待人处理。缺省 3 */
   maxStageAttempts?: number;
+  /** 测试 / CI 失败后自动退回研发的上限（按工作项累计），缺省 2 */
+  maxRepairRounds?: number;
   /** 配置后，每次执行尝试都会签发专属的模型代理令牌，并通过环境变量交给 CLI */
   modelAccess?: {
     registry: ModelAccessRegistry;
@@ -288,11 +290,16 @@ export class TaskScheduler {
       onActivity: () => { run.lastActivity = Date.now(); },
     };
     try {
-      const { output, followUp, needsAttention } = run.mode === 'reattach'
+      const { output, followUp, needsAttention, rework } = run.mode === 'reattach'
         ? await this.executor.reattach!(execution)
         : await this.executor.run(execution);
       if (run.pauseReason) this.store.markNeedsAttention(stage.id, owner, run.pauseReason);
       else if (needsAttention) this.store.markNeedsAttention(stage.id, owner, needsAttention);
+      else if (rework && !leaseLost) {
+        // 检验未通过：退回研发；没有研发阶段（如独立测试）时，失败报告本身就是结果
+        const outcome = this.store.reworkFromStage(stage.id, owner, rework.reason, this.options.maxRepairRounds ?? 2);
+        if (outcome.kind === 'no-develop') this.store.completeStage(stage.id, owner, output);
+      }
       else if (run.silentReason) this.store.failStage(stage.id, owner, run.silentReason);
       else if (!leaseLost) this.store.completeStage(stage.id, owner, output, followUp);
     } catch (error) {
