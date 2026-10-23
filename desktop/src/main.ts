@@ -131,9 +131,11 @@ async function renderBoard(client: CoreClient): Promise<void> {
   const drawDecisions = () => {
     if (!pending || !board) return;
     const current = board;
-    const decisions = toDecisions(pending, current)
-      .filter(decision => !filter || (decision.kind === 'candidate' ? decision.projectId : current.items.get(decision.workItemId)?.projectId) === filter);
-    const key = `${filter}|${decisions.map(decision => decision.id).join(',')}`;
+    const projectName = (id: string) => projects.find(project => project.id === id)?.name ?? id;
+    const decisions = toDecisions(pending, current, projectName)
+      .filter(decision => !filter || ('projectId' in decision ? decision.projectId : current.items.get(decision.workItemId)?.projectId) === filter);
+    // 影子模式的进度与校准变化也要重画（此时没有人在填写）
+    const key = `${filter}|${decisions.map(decision => (decision.kind === 'intake' ? `${decision.id}:${decision.body}:${decision.complete}` : decision.id)).join(',')}`;
     if (key === drawnKey) return;
     drawnKey = key;
     decisionsEl.hidden = decisions.length === 0;
@@ -144,7 +146,8 @@ async function renderBoard(client: CoreClient): Promise<void> {
   const refreshDecisions = () => {
     clearTimeout(refreshTimer);
     refreshTimer = setTimeout(() => {
-      client.pendingDecisions().then(result => { pending = result; drawDecisions(); }, () => undefined);
+      client.pendingDecisions(projects.filter(project => project.issues).map(project => project.id))
+        .then(result => { pending = result; drawDecisions(); }, () => undefined);
     }, 200);
   };
   decisionsEl.addEventListener('submit', async event => {
@@ -165,6 +168,11 @@ async function renderBoard(client: CoreClient): Promise<void> {
       return;
     }
     const id = article.dataset.id!;
+    if (article.dataset.kind === 'intake') {
+      const threshold = Number(article.querySelector<HTMLInputElement>('input[name=threshold]')!.value);
+      await act(article, () => (action === 'skip' ? client.skipShadow(id) : client.confirmThreshold(id, threshold)));
+      return;
+    }
     await act(article, () => (article.dataset.kind === 'escalation' ? client.decideEscalation(id, action as 'approve' | 'reject', note)
       : article.dataset.kind === 'candidate' ? client.decideCandidate(id, action as 'approve' | 'reject' | 'rescore', note)
       : client.decideGate(id, action as GateAction, note)));
@@ -251,6 +259,23 @@ async function renderBoard(client: CoreClient): Promise<void> {
 
 /** 渲染一条待处理事项；按钮与表单的处理在 renderBoard 里用事件委托完成 */
 function renderDecision(decision: Decision): string {
+  if (decision.kind === 'intake') {
+    const table = decision.rows.length && decision.rows.some(row => row.wouldAdmit + row.misses > 0)
+      ? `<table class="calibration"><thead><tr><th>阈值</th><th>会自动准入</th><th>误放</th><th>漏放</th></tr></thead><tbody>${decision.rows.map(row => `
+          <tr class="${row.threshold === decision.suggested ? 'recommended' : ''}"><td>${row.threshold}</td><td>${row.wouldAdmit}</td><td>${row.falseAdmits}</td><td>${row.misses}</td></tr>`).join('')}</tbody></table>`
+      : '<p class="muted">还没有足够的批准 / 拒绝记录。</p>';
+    return `<article class="decision" data-kind="intake" data-id="${escape(decision.id)}">
+      <div class="title">${escape(decision.title)}</div>
+      <pre class="doc">${escape(decision.body)}</pre>
+      ${table}
+      <label>自动准入阈值（0–100）<input name="threshold" type="number" min="0" max="100" value="${decision.suggested}" /></label>
+      <p class="error"></p>
+      <div class="actions">
+        <button data-action="confirm" class="primary" ${decision.complete ? '' : 'disabled title="影子模式尚未结束"'}>确认阈值并开启自动准入</button>
+        <button data-action="skip">跳过影子模式（使用 ${decision.configThreshold} 分）</button>
+      </div>
+    </article>`;
+  }
   if (decision.kind === 'candidate') {
     return `<article class="decision suggestion" data-kind="candidate" data-id="${escape(decision.id)}">
       <div class="title">${escape(decision.title)}</div>

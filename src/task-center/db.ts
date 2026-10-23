@@ -487,6 +487,25 @@ export const MIGRATIONS: ReadonlyArray<{ version: number; sql: string }> = [
       ALTER TABLE work_items ADD COLUMN source_updated_at TEXT;
     `,
   },
+  {
+    version: 13,
+    sql: `
+      -- 各项目的 Issue 准入状态：影子模式（只评分）或自动准入；阈值由管理员确认后写入
+      CREATE TABLE intake_states (
+        project_id TEXT PRIMARY KEY,
+        mode TEXT NOT NULL CHECK (mode IN ('shadow', 'active')),
+        -- 生效的自动准入阈值；影子模式下为空
+        threshold INTEGER CHECK (threshold BETWEEN 0 AND 100),
+        started_at TEXT NOT NULL,
+        activated_at TEXT,
+        -- admin：管理员确认；config：配置关闭了影子模式
+        activated_by TEXT,
+        -- 1 表示跳过影子模式直接使用配置阈值
+        skipped INTEGER NOT NULL DEFAULT 0,
+        updated_at TEXT NOT NULL
+      );
+    `,
+  },
 ];
 
 /** 当前代码期望的结构版本 */

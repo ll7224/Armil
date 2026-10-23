@@ -65,8 +65,18 @@ const ProjectSchema = z.object({
   issues: z.object({
     /** 增量同步与评分的周期，默认 5 分钟 */
     pollIntervalMs: z.number().int().min(10_000).default(5 * 60_000),
-    /** 自动准入阈值（0–100） */
+    /** 自动准入阈值（0–100）；跳过影子模式时使用，管理员在影子模式结束时确认的阈值优先 */
     threshold: z.number().int().min(0).max(100).default(80),
+    /**
+     * 影子模式：项目首次收录时进入，只评分、不自动准入，直到管理员按校准结果确认阈值（或选择跳过）。
+     * 达到天数或候选数（先到为准）后校准报告即可用于确认。
+     */
+    shadow: z.object({
+      /** false 表示直接按 threshold 自动准入 */
+      enabled: z.boolean().default(true),
+      days: z.number().int().min(1).default(14),
+      candidates: z.number().int().min(1).default(30),
+    }).default({}),
     /** 可信标签：带其中任一标签的 Issue 视为来源获准（由有标签权限的人显式授权） */
     trustedLabels: z.array(z.string().min(1)).default([]),
     /** 视为维护者的仓库角色（GitHub 的 role_name） */

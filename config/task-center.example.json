@@ -161,6 +161,11 @@
       "issues": {
         "pollIntervalMs": 300000,
         "threshold": 80,
+        "shadow": {
+          "enabled": true,
+          "days": 14,
+          "candidates": 30
+        },
         "trustedLabels": [
           "agent-ok"
         ],

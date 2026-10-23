@@ -7,14 +7,26 @@
  */
 import type { PendingDecisions } from './api.js';
 import type { Board } from './board.js';
-import type { GateAction, GateApproval } from './types.js';
+import type { GateAction, GateApproval, IntakeReport } from './types.js';
 
 /** 一条待处理事项 */
 export type Decision =
   | { kind: 'clarification'; id: string; workItemId: string; workItemTitle: string; title: string; questions: string[]; createdAt: string }
   | { kind: 'gate'; id: string; workItemId: string; workItemTitle: string; title: string; body: string; actions: GateAction[]; createdAt: string }
   | { kind: 'escalation'; id: string; workItemId: string; workItemTitle: string; title: string; body: string; createdAt: string }
-  | { kind: 'candidate'; id: string; projectId: string; title: string; body: string; url: string; score: number; createdAt: string };
+  | { kind: 'candidate'; id: string; projectId: string; title: string; body: string; url: string; score: number; createdAt: string }
+  | {
+    kind: 'intake'; id: string; projectId: string; title: string; body: string; createdAt: string;
+    /** 达到天数或候选数后才能确认阈值 */
+    complete: boolean;
+    /** 输入框的默认值：推荐阈值，没有时用配置阈值 */
+    suggested: number;
+    configThreshold: number;
+    rows: IntakeReport['calibration']['rows'];
+  };
+
+/** 校准表只展示这个分数以上的档位（更低的阈值几乎不会被采用） */
+const MIN_SHOWN_THRESHOLD = 40;
 
 /** 建议区的决定 */
 export const CANDIDATE_ACTIONS = ['approve', 'reject', 'rescore'] as const;
@@ -53,7 +65,7 @@ function describeGate(gate: GateApproval): { title: string; body: string } {
 }
 
 /** 整理待处理事项；工作项标题取自看板，看板里还没有时显示工作项 id */
-export function toDecisions(pending: PendingDecisions, board: Board): Decision[] {
+export function toDecisions(pending: PendingDecisions, board: Board, projectName: (id: string) => string = id => id): Decision[] {
   const titleOf = (id: string) => board.items.get(id)?.title ?? id;
   const decisions: Decision[] = [
     ...pending.clarifications.map(round => ({
@@ -83,5 +95,24 @@ export function toDecisions(pending: PendingDecisions, board: Board): Decision[]
       ].join('\n'),
     };
   }).sort((a, b) => (b as { score: number }).score - (a as { score: number }).score);
-  return [...decisions, ...suggestions];
+  return [...decisions, ...pending.intakes.map(report => intakeDecision(report, projectName)), ...suggestions];
+}
+
+/** 影子模式中的项目：进度、校准表与确认 / 跳过 */
+function intakeDecision(report: IntakeReport, projectName: (id: string) => string): Decision {
+  const { shadow, calibration } = report;
+  const progress = shadow ? `已评分 ${shadow.scoredCandidates}/${shadow.targetCandidates} 个候选，按天数在 ${shadow.endsAt.slice(0, 10)} 结束` : '';
+  return {
+    kind: 'intake', id: report.projectId, projectId: report.projectId, createdAt: report.state?.startedAt ?? '',
+    title: `影子模式：${projectName(report.projectId)}${shadow?.complete ? '（已可确认阈值）' : ''}`,
+    body: [
+      '影子模式只评分、不自动准入。你在建议区的批准 / 拒绝会作为标准答案，统计不同阈值下的误放与漏放。',
+      progress,
+      `已有决定：批准 ${calibration.approved}、拒绝 ${calibration.rejected}${calibration.approvedUnauthorized ? `（其中 ${calibration.approvedUnauthorized} 个批准的来源未授权，任何阈值都不会自动准入）` : ''}`,
+    ].filter(Boolean).join('\n'),
+    complete: Boolean(shadow?.complete),
+    suggested: calibration.recommended ?? report.configThreshold,
+    configThreshold: report.configThreshold,
+    rows: calibration.rows.filter(row => row.threshold >= MIN_SHOWN_THRESHOLD),
+  };
 }
