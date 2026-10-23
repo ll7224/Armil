@@ -120,6 +120,11 @@ const ProjectSchema = z.object({
     /** 推送后这么久仍没有任何 CI 检查，视为仓库没有 CI 并放行；默认 2 分钟 */
     noChecksGraceMs: z.number().int().min(0).default(2 * 60_000),
   }).default({}),
+  /** 该项目通知的接收方；缺省使用全局通道配置的接收方 */
+  notifications: z.object({
+    /** 飞书接收方 id（类型同全局 receiveIdType），例如项目专属群的 chat_id */
+    feishuReceiveId: z.string().min(1).optional(),
+  }).optional(),
   /** 单次执行尝试的时间限制 */
   limits: z.object({
     /** 连续这么久没有任何输出即判定卡死，中止并标记阶段失败；默认 10 分钟 */
@@ -222,6 +227,24 @@ const TaskCenterConfigSchema = z.object({
     snapshotKeep: z.number().int().min(1).default(7),
     /** 清理检查的周期 */
     sweepIntervalMs: z.number().int().min(60_000).default(60 * 60_000),
+  }).default({}),
+  /**
+   * 通信通道（只出站）：在进入「需要我决定」、执行失败、预算耗尽、发布完成时推送通知，附桌面深链接 agent-os://task/<id>。
+   * 未配置或凭证缺失时不发送任何通知，核心照常运行。
+   */
+  channels: z.object({
+    feishu: z.object({
+      /** 保存飞书自建应用 App ID / App Secret 的环境变量名（与旧飞书进程的 Bot 凭证分开） */
+      appIdEnv: z.string().regex(/^[A-Z_][A-Z0-9_]*$/).default('TASK_CENTER_FEISHU_APP_ID'),
+      appSecretEnv: z.string().regex(/^[A-Z_][A-Z0-9_]*$/).default('TASK_CENTER_FEISHU_APP_SECRET'),
+      /** 开放平台地址；Lark 国际版为 https://open.larksuite.com */
+      baseUrl: z.string().url().default('https://open.feishu.cn'),
+      /** 接收方类型与 id：默认发到一个群（chat_id） */
+      receiveIdType: z.enum(['chat_id', 'open_id', 'user_id', 'union_id', 'email']).default('chat_id'),
+      receiveId: z.string().min(1),
+      /** 推送哪些事件，缺省全部 */
+      events: z.array(z.enum(['decision', 'failed', 'budget', 'released'])).default(['decision', 'failed', 'budget', 'released']),
+    }).optional(),
   }).default({}),
   /** 保留最近多少条看板事件，超出的每小时清理一次 */
   eventRetention: z.number().int().min(100).default(10_000),

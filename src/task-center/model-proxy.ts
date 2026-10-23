@@ -99,8 +99,9 @@ export interface ModelProxyDeps {
   /**
    * 调用被预算或计量规则拒绝 / 封禁时回调，由调度器把对应阶段转为「待人处理」。
    * @param reason 面向管理员的原因说明
+   * @param kind 暂停的类别，例如 budget_exhausted（预算耗尽）、unmeterable（无法计量）
    */
-  onPause?: (context: ModelAccessContext, reason: string) => void;
+  onPause?: (context: ModelAccessContext, reason: string, kind: string) => void;
 }
 
 /** 代理拒绝请求时返回给 CLI 的错误；用 403 而非 429，避免 CLI 把预算耗尽当作限流反复重试 */
@@ -186,7 +187,7 @@ export function createModelProxyServer(deps: ModelProxyDeps): Server {
 
   /** 拒绝请求；pause 为 true 时（预算、计量、配置类原因）同时通知调度器暂停阶段，等待管理员处理 */
   function deny(context: ModelAccessContext, status: number, kind: string, reason: string, pause: boolean): never {
-    if (pause) deps.onPause?.(context, reason);
+    if (pause) deps.onPause?.(context, reason, kind);
     throw new ProxyDenied(status, kind, reason);
   }
 
@@ -283,7 +284,7 @@ export function createModelProxyServer(deps: ModelProxyDeps): Server {
         const reason = `${provider}/${model} 的成功响应中没有用量字段，无法计量费用`;
         deps.ledger.settle(reservationId, { ...record, statusCode: upstreamRes.status, usage: ZERO_USAGE, costMicros: reserved, metering: 'unmeterable' });
         deps.ledger.block(projectId, provider, reason);
-        deps.onPause?.(accessContext, reason);
+        deps.onPause?.(accessContext, reason, 'unmeterable');
         return;
       }
       if (!completed && route.metered) {

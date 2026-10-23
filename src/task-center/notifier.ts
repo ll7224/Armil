@@ -1,0 +1,252 @@
+/**
+ * 出站通知器 (Notifier)
+ *
+ * 订阅看板事件，把四类需要人知道的事转成通知并经通道推送：
+ * - decision：进入「需要我决定」——门禁审批（方案 / 合并 / 发布）、越界请求、待澄清，以及其他转为待人处理的阶段；
+ * - failed：工作项执行失败（含被停止或拒绝）；
+ * - budget：模型代理因预算耗尽暂停了执行或评分；
+ * - released：发布流水线运行成功、核验完成。
+ * 每条通知按业务键只登记一次，并持久化「已处理到的事件序号」：核心重启后从断点继续，不重发也不漏发。
+ * 判断是否仍待处理时以数据库当前状态为准，因此重启后补处理旧事件时，已被处理掉的事项不会再通知。
+ * 发送失败按指数退避重试，达到上限后记为 failed。
+ */
+import { FeishuChannel, type Channel, type ChannelTarget } from './channel.js';
+import type { ProjectConfig, TaskCenterConfig } from './config.js';
+import type { ModelAccessContext } from './model-proxy.js';
+import { GATE_NAMES, type NotificationKind, type TaskEvent, type TaskStore, type WorkItem } from './store.js';
+
+/** 桌面深链接 */
+export function taskLink(workItemId: string): string {
+  return `agent-os://task/${workItemId}`;
+}
+
+/** 由事件得到的一条通知（尚未登记） */
+export interface PendingNotification {
+  key: string;
+  kind: NotificationKind;
+  projectId: string;
+  workItemId?: string;
+  title: string;
+  body: string;
+  link?: string;
+}
+
+/** 正文里引用的长文本截断到这么多字符 */
+const EXCERPT = 300;
+const excerpt = (text: string) => (text.length > EXCERPT ? `${text.slice(0, EXCERPT)}…` : text);
+
+/**
+ * 把一条看板事件转成通知；不需要通知时返回 undefined。
+ * 「是否仍待处理」按数据库当前状态判断，而不是事件发生时的快照。
+ */
+export function notificationFor(event: TaskEvent, store: TaskStore): PendingNotification | undefined {
+  const forItem = (item: WorkItem, kind: NotificationKind, key: string, title: string, body: string): PendingNotification => ({
+    key, kind, projectId: item.projectId, workItemId: item.id, title: `${title}：${item.title}`, body, link: taskLink(item.id),
+  });
+  switch (event.type) {
+    case 'gate.updated': {
+      const gate = store.getGate(event.payload.gate.id);
+      if (gate?.status !== 'pending') return undefined;
+      const item = store.getWorkItem(gate.workItemId)!;
+      const subject = gate.gate === 'plan' ? `第 ${gate.subject.version} 版方案`
+        : gate.gate === 'merge' ? `PR #${gate.subject.prNumber}（提交 ${String(gate.subject.headSha).slice(0, 8)}）`
+        : `环境 ${gate.subject.environment}，合并提交 ${String(gate.subject.mergedSha).slice(0, 8)}`;
+      return forItem(item, 'decision', `gate:${gate.id}`, `待${GATE_NAMES[gate.gate]}`, `${subject}等你决定。审批只能在桌面端操作。`);
+    }
+    case 'escalation.updated': {
+      const escalation = store.getEscalation(event.payload.escalation.id);
+      if (escalation?.status !== 'pending') return undefined;
+      const item = store.getWorkItem(escalation.workItemId)!;
+      return forItem(item, 'decision', `escalation:${escalation.id}`, '越界请求待处理',
+        `**${escalation.subject}**${escalation.detail ? `\n${excerpt(escalation.detail)}` : ''}\n执行已暂停，等你批准或拒绝。`);
+    }
+    case 'artifact.updated': {
+      const artifact = store.getArtifact(event.payload.artifact.id);
+      if (artifact?.kind !== 'clarification' || artifact.status !== 'pending') return undefined;
+      const item = store.getWorkItem(artifact.workItemId)!;
+      return forItem(item, 'decision', `clarification:${artifact.id}`, '待澄清',
+        `产品阶段有 ${artifact.questions!.length} 个问题等你回答：\n${artifact.questions!.map(question => `- ${question}`).join('\n')}`);
+    }
+    case 'stage_task.updated': {
+      const stage = store.getStageTask(event.payload.stageTask.id);
+      if (!stage) return undefined;
+      const item = store.getWorkItem(stage.workItemId)!;
+      if (stage.status === 'needs_attention') {
+        // 已由门禁、越界请求或澄清的通知覆盖时不重复通知
+        const covered = store.listGates({ stageId: stage.id, status: 'pending' }).length > 0
+          || store.listEscalations({ stageId: stage.id, status: 'pending' }).some(escalation => escalation.attempt === stage.attempts)
+          || store.listArtifacts({ stageId: stage.id, kind: 'clarification', status: 'pending' }).length > 0;
+        if (covered) return undefined;
+        // 与预算耗尽通知同一个业务键：预算暂停先由代理登记，这里就不会再发一条
+        return forItem(item, 'decision', `attention:${stage.id}:${stage.attempts}`, '需要处理', `阶段 ${stage.stageKey}：${excerpt(stage.attentionReason ?? '待人处理')}`);
+      }
+      if (stage.stageKey === 'release' && stage.status === 'completed'
+        && store.listOperations(item.id, 'release').some(operation => operation.status === 'done')) {
+        return forItem(item, 'released', `released:${item.id}`, '发布完成', excerpt(stage.result ?? '发布流水线运行成功，已核验'));
+      }
+      return undefined;
+    }
+    case 'work_item.updated': {
+      const item = store.getWorkItem(event.payload.workItem.id);
+      if (item?.status !== 'failed') return undefined;
+      const failedStage = store.listStageTasks(item.id).find(stage => stage.status === 'failed');
+      const reason = item.stopReason ?? failedStage?.error ?? '执行失败';
+      return forItem(item, 'failed', `failed:${item.id}:${item.endedAt ?? item.updatedAt}`, item.stopReason ? '任务已停止' : '执行失败',
+        `${failedStage ? `阶段 ${failedStage.stageKey}：` : ''}${excerpt(reason)}`);
+    }
+    default:
+      return undefined;
+  }
+}
+
+/** 通道及其按项目解析出的接收方 */
+export interface ChannelRoute {
+  channel: Channel;
+  /** 推送哪些种类 */
+  kinds: readonly NotificationKind[];
+  /** 某项目的接收方 */
+  targetFor(projectId: string): ChannelTarget;
+}
+
+export interface NotifierOptions {
+  store: TaskStore;
+  route: ChannelRoute;
+  projects: ProjectConfig[];
+  /** 最多发送几次，默认 5 */
+  maxAttempts?: number;
+  /** 第一次重试的等待（毫秒），之后每次翻倍；默认 30 秒 */
+  retryBaseMs?: number;
+  now?: () => number;
+  onError?: (error: unknown) => void;
+}
+
+export class Notifier {
+  private unsubscribe?: () => void;
+  private timer?: NodeJS.Timeout;
+  /** 正在处理时又有新事件：处理完再来一轮 */
+  private running?: Promise<void>;
+  private again = false;
+  private readonly now: () => number;
+
+  constructor(private readonly options: NotifierOptions) {
+    this.now = options.now ?? Date.now;
+  }
+
+  /**
+   * 开始订阅。首次启用时从当前最新事件开始（不补发启用前的历史）；之后按持久化的序号继续。
+   */
+  start(): void {
+    const { store } = this.options;
+    if (store.notifierCursor() === undefined) store.setNotifierCursor(store.latestEventSeq());
+    this.unsubscribe = store.onEvents(() => void this.kick());
+    // 定时重试发送失败的通知
+    this.timer = setInterval(() => void this.kick(), Math.min(this.options.retryBaseMs ?? 30_000, 30_000));
+    void this.kick();
+  }
+
+  stop(): void {
+    this.unsubscribe?.();
+    clearInterval(this.timer);
+  }
+
+  /** 处理新事件并发送到期的通知；并发调用会合并为一轮 */
+  kick(): Promise<void> {
+    if (this.running) {
+      this.again = true;
+      return this.running;
+    }
+    this.running = (async () => {
+      do {
+        this.again = false;
+        try {
+          this.collect();
+          await this.deliver();
+        } catch (error) {
+          this.options.onError?.(error);
+        }
+      } while (this.again);
+    })().finally(() => { this.running = undefined; });
+    return this.running;
+  }
+
+  /**
+   * 模型代理暂停时调用：预算耗尽登记一条 budget 通知。
+   * 有阶段时与该阶段「需要处理」通知共用业务键，避免同一次暂停通知两次；评分等没有阶段的按项目每小时最多一条。
+   */
+  budgetExhausted(context: ModelAccessContext, reason: string): void {
+    const { store } = this.options;
+    const stage = context.stageId ? store.getStageTask(context.stageId) : undefined;
+    const item = context.workItemId ? store.getWorkItem(context.workItemId) : undefined;
+    const key = stage ? `attention:${stage.id}:${stage.attempts}` : `budget:${context.projectId}:${new Date(this.now()).toISOString().slice(0, 13)}`;
+    if (!this.options.route.kinds.includes('budget')) return;
+    store.enqueueNotification({
+      key, kind: 'budget', projectId: context.projectId,
+      ...(item ? { workItemId: item.id, link: taskLink(item.id) } : {}),
+      title: item ? `预算耗尽：${item.title}` : '预算耗尽',
+      body: `${reason}\n${stage ? `阶段 ${stage.stageKey} 已暂停，` : ''}调整预算后在桌面端处理。`,
+    });
+    void this.kick();
+  }
+
+  /** 把游标之后的事件转成通知并登记，然后推进游标 */
+  private collect(): void {
+    const { store } = this.options;
+    let cursor = store.notifierCursor() ?? 0;
+    for (let batch = store.listEventsAfter(cursor); batch.length > 0; batch = store.listEventsAfter(cursor)) {
+      for (const event of batch) {
+        const notification = notificationFor(event, store);
+        if (notification && this.options.route.kinds.includes(notification.kind)) store.enqueueNotification(notification);
+      }
+      cursor = batch.at(-1)!.seq;
+      store.setNotifierCursor(cursor);
+    }
+  }
+
+  /** 发送到期的通知 */
+  private async deliver(): Promise<void> {
+    const { store, route, projects } = this.options;
+    const maxAttempts = this.options.maxAttempts ?? 5;
+    const base = this.options.retryBaseMs ?? 30_000;
+    for (const notification of store.listNotifications({ dueOnly: true })) {
+      const projectName = projects.find(project => project.id === notification.projectId)?.name ?? notification.projectId;
+      try {
+        await route.channel.notify(
+          { kind: notification.kind, title: notification.title, body: notification.body, link: notification.link, projectName },
+          route.targetFor(notification.projectId),
+        );
+        store.recordNotificationAttempt(notification.key, { ok: true });
+      } catch (error) {
+        const attempts = notification.attempts + 1;
+        const retryAt = attempts < maxAttempts ? new Date(this.now() + base * 2 ** (attempts - 1)).toISOString() : undefined;
+        store.recordNotificationAttempt(notification.key, { ok: false, error: error instanceof Error ? error.message : String(error), retryAt });
+      }
+    }
+  }
+}
+
+/**
+ * 按配置组装通道路由：未配置通道或凭证环境变量缺失时返回不可用原因，核心照常运行、不发通知。
+ * @param env 读取凭证的环境变量，默认 process.env
+ */
+export function channelRouteFromConfig(
+  config: Pick<TaskCenterConfig, 'channels' | 'projects'>,
+  env: NodeJS.ProcessEnv = process.env,
+  fetchImpl?: typeof fetch,
+): { route: ChannelRoute } | { unavailable: string } {
+  const feishu = config.channels.feishu;
+  if (!feishu) return { unavailable: '未配置通信通道，不发送通知' };
+  const appId = env[feishu.appIdEnv];
+  const appSecret = env[feishu.appSecretEnv];
+  if (!appId || !appSecret) return { unavailable: `环境变量 ${feishu.appIdEnv} / ${feishu.appSecretEnv} 未设置，飞书通知已停用` };
+  return {
+    route: {
+      channel: new FeishuChannel({ appId, appSecret, baseUrl: feishu.baseUrl, ...(fetchImpl ? { fetchImpl } : {}) }),
+      kinds: feishu.events,
+      targetFor: projectId => ({
+        idType: feishu.receiveIdType,
+        // 项目专属接收方优先，否则用全局接收方
+        id: config.projects.find(project => project.id === projectId)?.notifications?.feishuReceiveId ?? feishu.receiveId,
+      }),
+    },
+  };
+}

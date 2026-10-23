@@ -16,3 +16,7 @@ tauri = { version = "2", features = [] }
 serde = { version = "1", features = ["derive"] }
 # 管理员令牌存 macOS 钥匙串（Keychain）
 keyring = { version = "3", features = ["apple-native"] }
+# 注册 agent-os:// 链接：飞书通知里的「在指挥台打开」直接定位到任务
+tauri-plugin-deep-link = "2"
+# tauri.conf.json 里有插件配置时，generate_context! 生成的代码会用到
+serde_json = "1"

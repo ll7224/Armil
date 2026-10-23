@@ -29,6 +29,7 @@ import { createMockExecutor, RoutingExecutor } from './executor.js';
 import { createTaskCenterServer } from './http.js';
 import { createModelProxyServer, ModelAccessRegistry } from './model-proxy.js';
 import { IssueIntake } from './intake.js';
+import { channelRouteFromConfig, Notifier } from './notifier.js';
 import { RetentionService } from './retention.js';
 import { ProductFlowExecutor } from './product.js';
 import { TaskScheduler } from './scheduler.js';
@@ -124,6 +125,13 @@ const retention = new RetentionService({
   store, workspaces, codeHost, projects: config.projects, retention: config.retention, dataDir: config.dataDir,
   onError: error => console.error('[task-center] 清理失败', error),
 });
+/** 出站通知：需要我决定、执行失败、预算耗尽、发布完成；未配置通道时不启用 */
+const channel = channelRouteFromConfig(config);
+if ('unavailable' in channel) console.warn(`[task-center] ${channel.unavailable}`);
+const notifier = 'route' in channel ? new Notifier({
+  store, route: channel.route, projects: config.projects,
+  onError: error => console.error('[task-center] 通知失败', error),
+}) : undefined;
 const server = createTaskCenterServer({
   store, tokens, projects: config.projects, ledger,
   syncIssues: projectId => intake.syncProject(projectId),
@@ -134,8 +142,10 @@ const proxy = createModelProxyServer({
   config,
   ledger,
   access: modelAccess,
-  onPause: (context, reason) => {
+  onPause: (context, reason, kind) => {
     console.warn(`[model-proxy] 暂停 ${context.label ?? context.stageId ?? context.projectId}：${reason}`);
+    // 先登记预算通知，阶段随后转待人处理时与之共用业务键，不会再通知一次
+    if (kind === 'budget_exhausted') notifier?.budgetExhausted(context, reason);
     if (context.stageId) scheduler.pauseStage(context.stageId, reason);
   },
 });
@@ -163,6 +173,7 @@ server.listen(config.listen.port, config.listen.host, () => {
 scheduler.start();
 intake.start();
 retention.start();
+notifier?.start();
 /** 锁心跳：与续租同频；发现锁被接管则立即停机，避免两个核心同时调度 */
 const lockHeartbeat = setInterval(() => {
   if (lock.heartbeat()) return;
@@ -182,6 +193,7 @@ async function shutdown(signal: string): Promise<void> {
   clearInterval(dockerTimer);
   intake.stop();
   retention.stop();
+  notifier?.stop();
   server.close();
   server.closeAllConnections();
   proxy.close();
