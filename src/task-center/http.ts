@@ -39,6 +39,8 @@ export interface TaskCenterApiDeps {
   projects: ProjectConfig[];
   /** 模型费用账本，用于用量查询与解除封禁 */
   ledger: BudgetLedger;
+  /** 允许跨域访问的来源（桌面端）；未提供时不发送任何 CORS 头 */
+  corsOrigins?: readonly string[];
   /** 读取阶段日志（由 Docker 执行器落盘）；未提供时日志接口一律返回 404 */
   readLog?: (stage: StageTask, attempt?: number) => Promise<{ attempt: number; text: string } | undefined>;
   /** SSE 心跳间隔（毫秒），防止代理或浏览器因空闲断开；默认 15 秒 */
@@ -270,7 +272,21 @@ export function createTaskCenterHandler(deps: TaskCenterApiDeps): RequestListene
     throw new HttpError(404, '接口不存在');
   }
 
+  const corsOrigins = new Set(deps.corsOrigins ?? []);
   return (req, res) => {
+    // CORS：只对白名单来源回显 Origin；令牌仍走 Authorization 头，不依赖 Cookie
+    const origin = req.headers.origin;
+    if (origin && corsOrigins.has(origin)) {
+      res.setHeader('access-control-allow-origin', origin);
+      res.setHeader('vary', 'Origin');
+      res.setHeader('access-control-allow-headers', 'authorization, content-type, last-event-id');
+      res.setHeader('access-control-allow-methods', 'GET, POST, DELETE, OPTIONS');
+      res.setHeader('access-control-max-age', '600');
+    }
+    if (req.method === 'OPTIONS') {
+      res.writeHead(origin && corsOrigins.has(origin) ? 204 : 403).end();
+      return;
+    }
     route(req, res).catch(error => {
       if (res.headersSent) return void res.destroy();
       if (error instanceof HttpError) return send(res, error.status, { error: error.message });

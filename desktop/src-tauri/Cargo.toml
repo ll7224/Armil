@@ -1,0 +1,18 @@
+[package]
+name = "agent-os-desktop"
+version = "0.1.0"
+description = "Agent OS 指挥台"
+edition = "2021"
+
+[lib]
+name = "agent_os_desktop_lib"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+tauri = { version = "2", features = [] }
+serde = { version = "1", features = ["derive"] }
+# 管理员令牌存 macOS 钥匙串（Keychain）
+keyring = { version = "3", features = ["apple-native"] }

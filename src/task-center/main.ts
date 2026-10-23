@@ -111,6 +111,7 @@ const scheduler = new TaskScheduler(store, executor, config.projects, {
 });
 const server = createTaskCenterServer({
   store, tokens, projects: config.projects, ledger,
+  corsOrigins: config.listen.corsOrigins,
   readLog: (stage, attempt) => readStageLog(config.dataDir, stage, attempt),
 }, config.listen.tls);
 const proxy = createModelProxyServer({
