@@ -37,6 +37,7 @@ export const WorkItemSchema = z.object({
     branch: z.string(),
     headSha: z.string(),
     previewUrl: z.string().optional().describe('CI 核对阶段发现的预览环境地址'),
+    mergedSha: z.string().optional().describe('合并门禁批准后，PR 合并产生的提交'),
   }).optional().describe('交付阶段创建或更新的草稿 PR'),
   repairRounds: z.number().int().describe('已自动退回研发的次数（测试 / CI 失败），人工批准继续后清零'),
   reworkFeedback: z.string().optional().describe('最近一次退回研发的原因'),
@@ -96,10 +97,33 @@ export const EscalationDecisionSchema = z.object({
   note: z.string().trim().max(2_000).optional().describe('说明；批准时会写进重新开始的执行的提示词'),
 }).meta({ id: 'EscalationDecision' });
 
-/** 工作项详情：带全部阶段、越界请求与网络拒绝记录 */
+/** 门禁审批 */
+export const GateApprovalSchema = z.object({
+  id: z.string(),
+  projectId: z.string(),
+  workItemId: z.string(),
+  stageId: z.string(),
+  gate: z.enum(['merge']),
+  subject: z.object({ prNumber: z.number().int(), prUrl: z.string(), headSha: z.string() }).describe('审批对象：PR 与其头提交'),
+  objectVersion: z.string().describe('对象版本（合并门禁即头提交）；变化后旧审批作废'),
+  evidence: z.record(z.string(), z.unknown()).describe('证据：CI 结论、测试结果、修复轮次、预览地址'),
+  status: z.enum(['pending', 'approved', 'rejected', 'changes_requested', 'stopped', 'superseded']),
+  decidedBy: z.string().optional(),
+  decisionNote: z.string().optional(),
+  createdAt: z.string(),
+  decidedAt: z.string().optional(),
+}).meta({ id: 'GateApproval' });
+
+/** 对门禁审批作决定的请求体 */
+export const GateDecisionSchema = z.object({
+  note: z.string().trim().max(4_000).optional().describe('说明；要求修改时会作为反馈写进下一轮研发的提示词'),
+}).meta({ id: 'GateDecision' });
+
+/** 工作项详情：带全部阶段、越界请求、门禁审批与网络拒绝记录 */
 export const WorkItemDetailSchema = WorkItemSchema.extend({
   stages: z.array(StageTaskSchema),
   escalations: z.array(EscalationSchema),
+  gates: z.array(GateApprovalSchema),
   networkDenials: z.array(NetworkDenialSchema),
 }).meta({ id: 'WorkItemDetail' });
 
@@ -158,6 +182,7 @@ export const TaskEventSchema = z.discriminatedUnion('type', [
   z.object({ seq: z.number().int(), type: z.literal('work_item.updated'), createdAt: z.string(), payload: z.object({ workItem: WorkItemSchema }) }),
   z.object({ seq: z.number().int(), type: z.literal('stage_task.updated'), createdAt: z.string(), payload: z.object({ stageTask: StageTaskSchema }) }),
   z.object({ seq: z.number().int(), type: z.literal('escalation.updated'), createdAt: z.string(), payload: z.object({ escalation: EscalationSchema }) }),
+  z.object({ seq: z.number().int(), type: z.literal('gate.updated'), createdAt: z.string(), payload: z.object({ gate: GateApprovalSchema }) }),
 ]).meta({ id: 'TaskEvent' });
 
 /** SSE reset 事件：无法补发时发送，客户端应重新拉取快照 */
@@ -170,7 +195,7 @@ export const ResetEventSchema = z.object({
 const SCHEMAS = [
   ErrorSchema, NewWorkItemSchema, WorkItemSchema, StageTaskSchema, WorkItemDetailSchema,
   ProjectSummarySchema, SnapshotSchema, ProjectUsageSchema, StageLogSchema, TokenSchema,
-  EscalationSchema, NetworkDenialSchema, EscalationDecisionSchema, TaskEventSchema, ResetEventSchema,
+  EscalationSchema, NetworkDenialSchema, EscalationDecisionSchema, GateApprovalSchema, GateDecisionSchema, TaskEventSchema, ResetEventSchema,
 ];
 
 /** OpenAPI 引用与常用响应片段的简写 */
@@ -181,7 +206,7 @@ const errors = {
   401: { description: '缺少或无效的管理员令牌', ...json('Error') },
 };
 
-const REQUEST_SCHEMAS = new Set<z.ZodType>([NewWorkItemSchema, EscalationDecisionSchema]);
+const REQUEST_SCHEMAS = new Set<z.ZodType>([NewWorkItemSchema, EscalationDecisionSchema, GateDecisionSchema]);
 
 function componentSchemas(): Record<string, unknown> {
   // Requests are described as clients send them (defaults optional), responses as the core returns them.
@@ -227,6 +252,24 @@ export function buildOpenApiDocument(version: string): Record<string, unknown> {
             { name: 'provider', in: 'path', required: true, schema: { type: 'string', enum: ['anthropic', 'openai'] } },
           ],
           responses: { 204: { description: '已解除' }, 401: errors[401], 404: { description: '没有该封禁', ...json('Error') } },
+        },
+      },
+      '/api/v1/gates': {
+        get: {
+          summary: '门禁审批列表（桌面端「需要我决定」）',
+          parameters: [{ name: 'status', in: 'query', required: false, schema: { type: 'string', enum: ['pending', 'approved', 'rejected', 'changes_requested', 'stopped', 'superseded'] } }],
+          responses: { 200: { description: '门禁审批', content: { 'application/json': { schema: { type: 'object', properties: { gates: { type: 'array', items: ref('GateApproval') } }, required: ['gates'] } } } }, 401: errors[401] },
+        },
+      },
+      '/api/v1/gates/{id}/{decision}': {
+        post: {
+          summary: '对门禁审批作决定：approve 批准（由 App 合并）、reject 拒绝、request-changes 要求修改（退回研发）、stop 停止任务',
+          parameters: [
+            { name: 'id', in: 'path', required: true, schema: { type: 'string' } },
+            { name: 'decision', in: 'path', required: true, schema: { type: 'string', enum: ['approve', 'reject', 'request-changes', 'stop'] } },
+          ],
+          requestBody: { required: false, ...json('GateDecision') },
+          responses: { 200: { description: '决定后的审批', ...json('GateApproval') }, 401: errors[401], 404: { description: '不存在', ...json('Error') }, 409: { description: '已决定或已作废', ...json('Error') } },
         },
       },
       '/api/v1/escalations': {

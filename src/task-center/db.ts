@@ -288,6 +288,46 @@ export const MIGRATIONS: ReadonlyArray<{ version: number; sql: string }> = [
       );
     `,
   },
+  {
+    version: 9,
+    sql: `
+      -- 门禁审批：绑定对象版本（合并门禁即 PR 头提交）；对象变化后旧审批作废；不超时，一直等人决定
+      CREATE TABLE gate_approvals (
+        id TEXT PRIMARY KEY,
+        project_id TEXT NOT NULL,
+        work_item_id TEXT NOT NULL REFERENCES work_items (id),
+        stage_id TEXT NOT NULL REFERENCES stage_tasks (id),
+        gate TEXT NOT NULL CHECK (gate IN ('merge')),
+        -- 审批对象（JSON），合并门禁为 { prNumber, prUrl, headSha }
+        subject TEXT NOT NULL,
+        -- 对象版本：对象变化（例如 PR 有新推送）时旧审批作废
+        object_version TEXT NOT NULL,
+        -- 证据（JSON）：CI 结论、测试结果、修复轮次等
+        evidence TEXT NOT NULL,
+        status TEXT NOT NULL CHECK (status IN ('pending', 'approved', 'rejected', 'changes_requested', 'stopped', 'superseded')),
+        decided_by TEXT,
+        decision_note TEXT,
+        created_at TEXT NOT NULL,
+        decided_at TEXT
+      );
+      CREATE INDEX gate_approvals_stage ON gate_approvals (stage_id, created_at);
+      CREATE INDEX gate_approvals_status ON gate_approvals (status, created_at);
+
+      -- 外部操作新增 merge 类；重建表以修改 CHECK 约束
+      CREATE TABLE external_operations_v9 (
+        key TEXT PRIMARY KEY,
+        work_item_id TEXT NOT NULL REFERENCES work_items (id),
+        kind TEXT NOT NULL CHECK (kind IN ('push', 'pull_request', 'merge')),
+        status TEXT NOT NULL CHECK (status IN ('pending', 'done')),
+        result TEXT,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      );
+      INSERT INTO external_operations_v9 SELECT * FROM external_operations;
+      DROP TABLE external_operations;
+      ALTER TABLE external_operations_v9 RENAME TO external_operations;
+    `,
+  },
 ];
 
 /** 当前代码期望的结构版本 */

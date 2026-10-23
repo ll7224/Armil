@@ -55,6 +55,8 @@ const ProjectSchema = z.object({
     repo: z.string().min(1),
     /** 草稿 PR 的目标分支 */
     baseBranch: z.string().min(1).default('main'),
+    /** 合并门禁批准后的合并方式 */
+    mergeMethod: z.enum(['merge', 'squash', 'rebase']).default('squash'),
   }).optional(),
   /** 交付前对工作项改动的检查规则（路径支持 * 匹配单段、** 匹配任意层级） */
   delivery: z.object({
@@ -116,7 +118,7 @@ export const NATIVE_ENGINE_PROVIDER: Record<Exclude<AgentEngine, 'direct' | 'cor
 export const DIRECT_ONLY_CAPABILITIES = new Set(['classify']);
 
 /** 由核心内置执行的能力：配置里的 Agent 不能声明这些能力 */
-export const CORE_CAPABILITIES = new Set(['deliver', 'ci']);
+export const CORE_CAPABILITIES = new Set(['deliver', 'ci', 'merge']);
 
 /** 可配置的 Agent 定义；每次执行都是独立实例，不共享其他任务的 CLI 会话 */
 const AgentSchema = z.object({

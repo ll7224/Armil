@@ -122,6 +122,33 @@ export interface PullRequestRef {
   headSha: string;
   /** CI 核对阶段发现的预览环境地址 */
   previewUrl?: string;
+  /** 合并门禁批准后，PR 合并产生的提交 */
+  mergedSha?: string;
+}
+
+/** 门禁审批的决定 */
+export type GateDecision = 'approved' | 'rejected' | 'changes_requested' | 'stopped';
+
+/** 门禁审批：方案 / 合并 / 发布三道门，首版实现合并门禁 */
+export interface GateApproval {
+  id: string;
+  projectId: string;
+  workItemId: string;
+  stageId: string;
+  gate: 'merge';
+  /** 审批对象，合并门禁为 PR 编号、地址与头提交 */
+  subject: { prNumber: number; prUrl: string; headSha: string };
+  /** 对象版本（合并门禁即头提交）；对象变化后旧审批作废 */
+  objectVersion: string;
+  /** 给管理员看的证据：CI 结论、测试结果、修复轮次等 */
+  evidence: Record<string, unknown>;
+  /** pending 等待决定；superseded 表示对象已变化、旧审批作废 */
+  status: 'pending' | GateDecision | 'superseded';
+  /** 作出决定的人（首版只有一名管理员，记为 admin） */
+  decidedBy?: string;
+  decisionNote?: string;
+  createdAt: string;
+  decidedAt?: string;
 }
 
 /** 一条 CI 检查项 */
@@ -159,7 +186,7 @@ export interface ExternalOperation {
   /** 业务键：工作项:阶段:尝试:操作 */
   key: string;
   workItemId: string;
-  kind: 'push' | 'pull_request';
+  kind: 'push' | 'pull_request' | 'merge';
   /** pending：已决定要做、结果未确认；done：已确认完成 */
   status: 'pending' | 'done';
   result?: Record<string, unknown>;
@@ -210,7 +237,8 @@ export type TaskEvent =
   | { seq: number; type: 'work_item.created'; createdAt: string; payload: { workItem: WorkItem; stages: StageTask[] } }
   | { seq: number; type: 'work_item.updated'; createdAt: string; payload: { workItem: WorkItem } }
   | { seq: number; type: 'stage_task.updated'; createdAt: string; payload: { stageTask: StageTask } }
-  | { seq: number; type: 'escalation.updated'; createdAt: string; payload: { escalation: Escalation } };
+  | { seq: number; type: 'escalation.updated'; createdAt: string; payload: { escalation: Escalation } }
+  | { seq: number; type: 'gate.updated'; createdAt: string; payload: { gate: GateApproval } };
 
 export type TaskEventType = TaskEvent['type'];
 
@@ -255,6 +283,25 @@ function toEscalation(row: Row): Escalation {
     subject: row.subject as string,
     ...(row.detail != null ? { detail: row.detail as string } : {}),
     status: row.status as Escalation['status'],
+    ...(row.decision_note != null ? { decisionNote: row.decision_note as string } : {}),
+    createdAt: row.created_at as string,
+    ...(row.decided_at != null ? { decidedAt: row.decided_at as string } : {}),
+  };
+}
+
+/** 数据库行 → GateApproval */
+function toGate(row: Row): GateApproval {
+  return {
+    id: row.id as string,
+    projectId: row.project_id as string,
+    workItemId: row.work_item_id as string,
+    stageId: row.stage_id as string,
+    gate: row.gate as GateApproval['gate'],
+    subject: JSON.parse(row.subject as string) as GateApproval['subject'],
+    objectVersion: row.object_version as string,
+    evidence: JSON.parse(row.evidence as string) as Record<string, unknown>,
+    status: row.status as GateApproval['status'],
+    ...(row.decided_by != null ? { decidedBy: row.decided_by as string } : {}),
     ...(row.decision_note != null ? { decisionNote: row.decision_note as string } : {}),
     createdAt: row.created_at as string,
     ...(row.decided_at != null ? { decidedAt: row.decided_at as string } : {}),
@@ -467,6 +514,7 @@ export class TaskStore {
       this.setWorkItemStatus(stage.workItemId, 'needs_attention', at);
       // 管理员可能在暂停完成前就已作出决定：这里补上「决定后的去向」
       this.settleEscalatedStage(stage, at);
+      this.settleGatedStage(stage, at);
     });
     return marked;
   }
@@ -686,6 +734,128 @@ export class TaskStore {
       ...(row.preview_url != null ? { previewUrl: row.preview_url as string } : {}),
       recordedAt: row.recorded_at as string,
     };
+  }
+
+  /**
+   * 为某阶段开门禁审批。同一阶段同一对象版本已有待定或已批准的审批时直接返回它；
+   * 该阶段其他版本的待定 / 已批准审批一并作废（对象已变化，旧批准不能再用）。
+   * @returns 审批，以及是否为本次新建
+   */
+  openGate(input: Pick<GateApproval, 'projectId' | 'workItemId' | 'stageId' | 'gate' | 'subject' | 'objectVersion' | 'evidence'>): { gate: GateApproval; created: boolean } {
+    const at = new Date(this.now()).toISOString();
+    let result!: { gate: GateApproval; created: boolean };
+    this.transaction(() => {
+      this.supersedeGates(input.stageId, input.objectVersion, at);
+      const existing = this.db.prepare(`
+        SELECT * FROM gate_approvals WHERE stage_id = ? AND object_version = ? AND status IN ('pending', 'approved')
+        ORDER BY created_at DESC, rowid DESC LIMIT 1
+      `).get(input.stageId, input.objectVersion) as Row | undefined;
+      if (existing) {
+        result = { gate: toGate(existing), created: false };
+        return;
+      }
+      const id = randomUUID();
+      this.db.prepare(`
+        INSERT INTO gate_approvals (id, project_id, work_item_id, stage_id, gate, subject, object_version, evidence, status, created_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?)
+      `).run(id, input.projectId, input.workItemId, input.stageId, input.gate, JSON.stringify(input.subject), input.objectVersion, JSON.stringify(input.evidence), at);
+      const gate = this.getGate(id)!;
+      this.appendEvent('gate.updated', { gate }, at);
+      result = { gate, created: true };
+    });
+    return result;
+  }
+
+  /** 作废某阶段中对象版本不是 currentVersion 的待定 / 已批准审批；必须在事务内调用 */
+  private supersedeGates(stageId: string, currentVersion: string, at: string): void {
+    const stale = this.db.prepare(`
+      SELECT * FROM gate_approvals WHERE stage_id = ? AND object_version != ? AND status IN ('pending', 'approved')
+    `).all(stageId, currentVersion) as Row[];
+    for (const row of stale) {
+      const old = toGate(row);
+      this.db.prepare(`UPDATE gate_approvals SET status = 'superseded', decision_note = ?, decided_at = ? WHERE id = ?`)
+        .run(`审批对象已变化（${old.objectVersion.slice(0, 8)} → ${currentVersion.slice(0, 8)}），旧${old.status === 'approved' ? '批准' : '审批'}作废`, at, old.id);
+      this.appendEvent('gate.updated', { gate: this.getGate(old.id)! }, at);
+    }
+  }
+
+  /**
+   * 作废一条已批准的审批（例如平台拒绝了合并），避免同一个批准反复触发失败的合并。
+   * @param reason 作废原因，写入审批说明
+   */
+  voidGate(id: string, reason: string): void {
+    const at = new Date(this.now()).toISOString();
+    this.transaction(() => {
+      const { changes } = this.db.prepare(`
+        UPDATE gate_approvals SET status = 'superseded', decision_note = ?, decided_at = ? WHERE id = ? AND status = 'approved'
+      `).run(reason, at, id);
+      if (changes === 1) this.appendEvent('gate.updated', { gate: this.getGate(id)! }, at);
+    });
+  }
+
+  getGate(id: string): GateApproval | undefined {
+    const row = this.db.prepare('SELECT * FROM gate_approvals WHERE id = ?').get(id) as Row | undefined;
+    return row ? toGate(row) : undefined;
+  }
+
+  /** 按条件列出门禁审批，按创建顺序 */
+  listGates(filter: { status?: GateApproval['status']; workItemId?: string; stageId?: string } = {}): GateApproval[] {
+    const rows = this.db.prepare(`
+      SELECT * FROM gate_approvals
+      WHERE (:status IS NULL OR status = :status) AND (:workItem IS NULL OR work_item_id = :workItem) AND (:stage IS NULL OR stage_id = :stage)
+      ORDER BY created_at, rowid
+    `).all({ status: filter.status ?? null, workItem: filter.workItemId ?? null, stage: filter.stageId ?? null }) as Row[];
+    return rows.map(toGate);
+  }
+
+  /**
+   * 管理员对门禁审批作出决定，记录操作者、时间与说明；只能决定待定的审批。
+   * 阶段已在等待时立即按决定处理去向（见 settleGatedStage）。
+   */
+  decideGate(id: string, decision: GateDecision, decidedBy: string, note?: string): GateApproval | undefined {
+    const at = new Date(this.now()).toISOString();
+    let decided: GateApproval | undefined;
+    this.transaction(() => {
+      const { changes } = this.db.prepare(`
+        UPDATE gate_approvals SET status = ?, decided_by = ?, decision_note = ?, decided_at = ? WHERE id = ? AND status = 'pending'
+      `).run(decision, decidedBy, note ?? null, at, id);
+      if (changes !== 1) return;
+      decided = this.getGate(id)!;
+      this.appendEvent('gate.updated', { gate: decided }, at);
+      const stage = this.getStageTask(decided.stageId);
+      if (stage?.status === 'needs_attention') this.settleGatedStage(stage, at);
+    });
+    return decided;
+  }
+
+  /**
+   * 处理等待门禁的阶段：按该阶段最近一条未作废的审批决定去向。
+   * - approved → 阶段回到就绪，由执行器完成合并；
+   * - changes_requested → 退回研发（人工要求，不计修复轮次）；
+   * - rejected / stopped → 阶段与工作项失败；
+   * - pending 或没有审批 → 不动。必须在事务内、阶段处于 needs_attention 时调用。
+   */
+  private settleGatedStage(stage: StageTask, at: string): void {
+    const latest = this.db.prepare(`
+      SELECT * FROM gate_approvals WHERE stage_id = ? AND status != 'superseded' ORDER BY created_at DESC, rowid DESC LIMIT 1
+    `).get(stage.id) as Row | undefined;
+    if (!latest) return;
+    const gate = toGate(latest);
+    const note = gate.decisionNote ? `：${gate.decisionNote}` : '';
+    if (gate.status === 'approved') {
+      this.db.prepare(`
+        UPDATE stage_tasks SET status = 'ready', owner = NULL, lease_expires_at = NULL, attention_reason = NULL, updated_at = ? WHERE id = ?
+      `).run(at, stage.id);
+      this.appendEvent('stage_task.updated', { stageTask: this.getStageTask(stage.id)! }, at);
+      this.setWorkItemStatus(stage.workItemId, 'running', at);
+    } else if (gate.status === 'changes_requested') {
+      this.resetToDevelop(stage, `管理员要求修改${note}`, at, false);
+    } else if (gate.status === 'rejected' || gate.status === 'stopped') {
+      const reason = `${gate.status === 'rejected' ? '合并审批被拒绝' : '管理员停止了任务'}${note}`;
+      this.db.prepare(`UPDATE stage_tasks SET status = 'failed', error = ?, attention_reason = NULL, updated_at = ? WHERE id = ?`).run(reason, at, stage.id);
+      this.appendEvent('stage_task.updated', { stageTask: this.getStageTask(stage.id)! }, at);
+      this.setWorkItemStatus(stage.workItemId, 'failed', at);
+    }
   }
 
   /** 记录工作项的草稿 PR（交付成功后调用） */

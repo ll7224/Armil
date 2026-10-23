@@ -82,7 +82,9 @@ function harness(t, { ciPlan = () => 'success', testPlan = () => 'TEST_RESULT: P
     sleep: async ms => { now += ms; },
     now: () => now,
   });
-  const scheduler = new TaskScheduler(store, new RoutingExecutor({ direct: createMockExecutor(1), cli, core: { deliver, ci } }), [project], {
+  /** 这组测试只关心 CI 与修复回环；合并门禁用一个直接通过的替身 */
+  const passingMerge = { run: async () => ({ output: '已合并（测试替身）' }), inspectInterrupted: async () => ({ kind: 'restart' }) };
+  const scheduler = new TaskScheduler(store, new RoutingExecutor({ direct: createMockExecutor(1), cli, core: { deliver, ci, merge: passingMerge } }), [project], {
     agents, owner: 'core', leaseMs: 90_000, pollIntervalMs: 10, maxRepairRounds,
   });
   const publish = () => store.createWorkItem({ projectId: 'demo', template: 'development', title: '修复登录', goal: '登录按钮可用' });
@@ -111,7 +113,7 @@ test('CI results are backfilled to the ci stage, and the test agent checks the e
   const item = h.publish();
   await h.scheduler.runUntilIdle();
 
-  assert.deepEqual(h.store.listStageTasks(item.id).map(s => `${s.stageKey}:${s.status}`), ['develop:completed', 'deliver:completed', 'ci:completed', 'test:completed']);
+  assert.deepEqual(h.store.listStageTasks(item.id).map(s => `${s.stageKey}:${s.status}`), ['develop:completed', 'deliver:completed', 'ci:completed', 'test:completed', 'merge:completed']);
   assert.equal(stage(h.store, item, 'ci').agentId, 'core-ci');
   assert.equal(stage(h.store, item, 'ci').result, 'CI 全部通过（提交 sha-1，2 项检查）；预览：https://preview.example/sha-1');
   assert.deepEqual(h.ciCalls, ['sha-1', 'sha-1', 'sha-1'], 'polled until the checks finished');
@@ -239,7 +241,7 @@ test('work item details expose repair rounds, feedback and the preview URL', asy
   const h = harness(t, { ciPlan: sha => (sha === 'sha-1' ? 'failure' : 'success') });
   const item = h.publish();
   await h.scheduler.runUntilIdle();
-  const detail = WorkItemDetailSchema.parse({ ...h.store.getWorkItem(item.id), stages: h.store.listStageTasks(item.id), escalations: [], networkDenials: [] });
+  const detail = WorkItemDetailSchema.parse({ ...h.store.getWorkItem(item.id), stages: h.store.listStageTasks(item.id), escalations: [], gates: [], networkDenials: [] });
   assert.equal(detail.repairRounds, 1);
   assert.match(detail.reworkFeedback, /CI 未通过/);
   assert.equal(detail.pullRequest.previewUrl, 'https://preview.example/sha-2');

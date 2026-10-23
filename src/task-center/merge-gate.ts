@@ -1,0 +1,103 @@
+/**
+ * 合并门禁阶段执行器 (Merge Gate Executor，core 引擎)
+ *
+ * 测试通过后由核心执行，不调用模型：
+ * 1. 读取 PR 当前状态：已合并 → 直接完成（重启后补做不会重复合并）；已关闭 → 待人处理；
+ * 2. 以 PR 当前头提交为对象版本：该版本已有批准 → 草稿转可审阅并合并（带上期望头提交，平台上头提交变了会拒绝）；
+ * 3. 否则开（或沿用）该版本的待定审批，附 CI 与测试证据，阶段待人处理；旧版本的审批自动作废；
+ * 4. 管理员的决定由存储层处理阶段去向：批准 → 回到就绪再次执行本步合并；要求修改 → 退回研发；拒绝 / 停止 → 失败。
+ */
+import type { CodeHost, MergeMethod, PullRequestState, RepoRef } from './code-host.js';
+import { CodeHostError } from './code-host.js';
+import type { InterruptedAttempt, StageExecution, StageExecutor, StageResult } from './executor.js';
+import { operationKey } from './delivery.js';
+import type { StageTask, TaskStore, WorkItem } from './store.js';
+
+export interface MergeGateExecutorOptions {
+  store: TaskStore;
+  /** 代码平台；不可用时为原因字符串 */
+  codeHost: CodeHost | string;
+}
+
+/** 收集给管理员看的证据：头提交的 CI 结论、最近一次测试结果、修复轮次 */
+export function mergeEvidence(store: TaskStore, workItem: WorkItem, pr: PullRequestState): Record<string, unknown> {
+  const ci = store.getCiResult(workItem.id, pr.headSha);
+  const test = store.listStageTasks(workItem.id).find(stage => stage.stageKey === 'test');
+  return {
+    ci: ci
+      ? { sha: ci.sha, state: ci.state, checks: ci.checks, ...(ci.previewUrl ? { previewUrl: ci.previewUrl } : {}) }
+      : { sha: pr.headSha, state: 'unknown', note: '该提交没有经过本系统的 CI 核对（可能是流程之外的新推送）' },
+    test: test ? { status: test.status, result: test.result ?? null } : null,
+    repairRounds: workItem.repairRounds,
+    ...(workItem.pullRequest?.previewUrl ? { previewUrl: workItem.pullRequest.previewUrl } : {}),
+  };
+}
+
+export class MergeGateExecutor implements StageExecutor {
+  constructor(private readonly options: MergeGateExecutorOptions) {}
+
+  async run({ workItem, stage, project }: StageExecution): Promise<StageResult> {
+    const { store, codeHost } = this.options;
+    const ref = workItem.pullRequest;
+    if (!ref || !project.repository) return { output: '没有草稿 PR，无需合并' };
+    if (typeof codeHost === 'string') return { output: '', needsAttention: codeHost };
+    const repo: RepoRef = { owner: project.repository.owner, repo: project.repository.repo };
+
+    const pr = await codeHost.getPullRequest(repo, ref.number);
+    if (pr.merged) return this.recordMerged(workItem, stage, pr, pr.mergeCommitSha ?? '');
+    if (pr.state === 'closed') return { output: '', needsAttention: `PR #${pr.number} 已在流程之外被关闭，无法合并` };
+    if (pr.headSha !== ref.headSha) {
+      // 有人在流程之外推送：记下新的头提交，旧版本的审批随即作废
+      store.setPullRequest(workItem.id, { ...ref, headSha: pr.headSha });
+    }
+
+    const approved = store.listGates({ stageId: stage.id, status: 'approved' }).find(gate => gate.objectVersion === pr.headSha);
+    if (approved) {
+      const key = operationKey(workItem, stage, 'merge');
+      store.recordOperation({ key, workItemId: workItem.id, kind: 'merge', status: 'pending', result: { headSha: pr.headSha, gateId: approved.id } });
+      try {
+        await codeHost.markReadyForReview(repo, pr);
+        const method: MergeMethod = project.repository.mergeMethod ?? 'squash';
+        const merged = await codeHost.mergePullRequest(repo, pr.number, pr.headSha, method);
+        return this.recordMerged(workItem, stage, pr, merged.sha, approved.id);
+      } catch (error) {
+        // 平台拒绝（头提交已变化、存在冲突、分支保护等）：作废这次批准，按同一提交重新开审批并附上失败原因；
+        // 否则同一个批准会让阶段反复就绪、反复合并失败
+        if (!(error instanceof CodeHostError)) throw error;
+        store.voidGate(approved.id, `合并失败，批准作废：${error.message}`);
+        const { gate } = store.openGate({
+          projectId: project.id, workItemId: workItem.id, stageId: stage.id, gate: 'merge',
+          subject: { prNumber: pr.number, prUrl: pr.url, headSha: pr.headSha },
+          objectVersion: pr.headSha,
+          evidence: { ...mergeEvidence(store, store.getWorkItem(workItem.id)!, pr), mergeError: error.message },
+        });
+        return { output: '', needsAttention: `合并失败，需要处理后重新审批（审批 ${gate.id}）：${error.message}` };
+      }
+    }
+
+    const { gate } = store.openGate({
+      projectId: project.id, workItemId: workItem.id, stageId: stage.id, gate: 'merge',
+      subject: { prNumber: pr.number, prUrl: pr.url, headSha: pr.headSha },
+      objectVersion: pr.headSha,
+      evidence: mergeEvidence(store, store.getWorkItem(workItem.id)!, pr),
+    });
+    return { output: '', needsAttention: `等待合并审批：PR #${pr.number}（提交 ${pr.headSha.slice(0, 8)}，审批 ${gate.id}）` };
+  }
+
+  /** 记下合并结果并完成阶段 */
+  private recordMerged(workItem: WorkItem, stage: StageTask, pr: PullRequestState, mergedSha: string, gateId?: string): StageResult {
+    const { store } = this.options;
+    store.recordOperation({
+      key: operationKey(workItem, stage, 'merge'), workItemId: workItem.id, kind: 'merge', status: 'done',
+      result: { mergedSha, headSha: pr.headSha, ...(gateId ? { gateId } : {}) },
+    });
+    const ref = store.getWorkItem(workItem.id)!.pullRequest!;
+    store.setPullRequest(workItem.id, { ...ref, mergedSha });
+    return { output: `PR #${pr.number} 已合并（头提交 ${pr.headSha.slice(0, 8)} → 合并提交 ${mergedSha.slice(0, 8)}）` };
+  }
+
+  /** 合并前先查询 PR 是否已合并，结论与审批都已持久化，中断后直接重跑即可 */
+  async inspectInterrupted(): Promise<InterruptedAttempt> {
+    return { kind: 'restart' };
+  }
+}
