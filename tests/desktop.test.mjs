@@ -138,11 +138,19 @@ test('suggestion area: candidates follow the decisions, highest score first; car
   });
   const decisions = toDecisions({
     gates: [], escalations: [], candidates: [candidate('low', 40), candidate('high', 95)],
+    intakes: [{
+      projectId: 'demo', mode: 'shadow', configThreshold: 80, state: { startedAt: '2026-10-01' },
+      shadow: { endsAt: '2026-10-15T00:00:00Z', scoredCandidates: 30, targetCandidates: 30, complete: true },
+      calibration: { approved: 2, rejected: 1, approvedUnauthorized: 1, recommended: 65, rows: [0, 40, 65].map(threshold => ({ threshold, wouldAdmit: 1, falseAdmits: 0, misses: 0 })) },
+    }],
     clarifications: [{ id: 'c1', workItemId: 'w', stageId: 's', kind: 'clarification', version: 1, content: '', questions: ['?'], status: 'pending', createdAt: '2026-10-09' }],
   }, board);
-  assert.deepEqual(decisions.map(d => d.id), ['c1', 'high', 'low']);
-  assert.match(decisions[1].title, /acme\/b#95 Issue high（评分 95）/);
-  assert.match(decisions[1].body, /批准后先进入产品阶段/);
+  assert.deepEqual(decisions.map(d => d.id), ['c1', 'demo', 'high', 'low'], 'decisions, then shadow-mode projects, then suggestions');
+  const intake = decisions[1];
+  assert.deepEqual([intake.title, intake.complete, intake.suggested, intake.rows.map(r => r.threshold)], ['影子模式：demo（已可确认阈值）', true, 65, [40, 65]]);
+  assert.match(intake.body, /已评分 30\/30 个候选[\s\S]*1 个批准的来源未授权/);
+  assert.match(decisions[2].title, /acme\/b#95 Issue high（评分 95）/);
+  assert.match(decisions[2].body, /批准后先进入产品阶段/);
   const item = { id: 'w', projectId: 'demo', template: 'development', title: 't', goal: 'g', status: 'running', createdAt: 'a', updatedAt: 'a', stages: [],
     source: { kind: 'issue', repo: 'acme/b', number: 2, url: 'https://gh/2' }, sourceUpdatedAt: '2026-10-23' };
   assert.deepEqual([toCard(item).sourceUpdated, toCard(item).sourceUrl], [true, 'https://gh/2']);
@@ -163,7 +171,7 @@ test('a task published from the desktop client shows up and progresses live on t
   await until(() => seen.states.some(s => s.kind === 'live'));
 
   const client = new CoreClient(c.url, c.token);
-  assert.deepEqual((await client.projects()).projects, [{ id: 'demo', name: '演示项目' }]);
+  assert.deepEqual((await client.projects()).projects, [{ id: 'demo', name: '演示项目', issues: false }]);
   const published = await client.publish({ projectId: 'demo', template: 'standalone-test', title: '桌面端发布', goal: '回归首页' });
 
   // 看板依次经历「待开始 / 进行中」，最终「已完成」，且与核心一致

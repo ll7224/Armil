@@ -7,6 +7,8 @@
  * 3. 评分：评分 Agent（direct 引擎）经模型代理调用官方 SDK，费用计入项目预算；同一源版本同一轮只评一次；
  * 4. 准入（确定性规则）：来源获准且评分达到阈值 → 生成工作项（模板按评分里的类型与清晰度确定，含糊的先进产品阶段）；
  *    否则进入建议区，由管理员批准、拒绝或要求重评。模型输出只是建议，不授予任何权限。
+ * 新项目首次收录时进入影子模式：只评分、一律进建议区；管理员的批准 / 拒绝记录用来统计不同阈值下的误放与漏放，
+ * 达到天数或候选数后由管理员确认阈值开启自动准入，也可以随时跳过影子模式直接使用配置阈值。
  * 收录不是阶段任务，不占阶段调度的并发。
  */
 import { createHash } from 'node:crypto';
@@ -21,7 +23,7 @@ import type { CodeHost, IssueInfo, RepoRef, RepoRole } from './code-host.js';
 import type { AgentConfig, ProjectConfig } from './config.js';
 import type { ModelAccess } from './executor.js';
 import type { ModelAccessRegistry } from './model-proxy.js';
-import type { CandidateSnapshot, IssueCandidate, NewWorkItem, TaskStore } from './store.js';
+import type { CandidateSnapshot, IntakeState, IssueCandidate, NewWorkItem, TaskStore } from './store.js';
 
 /** 评分提示词版本：提示词有实质修改时递增，评分记录据此区分新旧口径 */
 export const SCORE_PROMPT_VERSION = 'issue-score-v1';
@@ -162,6 +164,95 @@ export function workItemFromCandidate(candidate: IssueCandidate, score?: IssueSc
   return { ...base, template, needsProduct, classification };
 }
 
+/** 某个阈值下的校准结果 */
+export interface CalibrationRow {
+  threshold: number;
+  /** 按此阈值会自动准入的候选数（来源获准且评分达到阈值） */
+  wouldAdmit: number;
+  /** 误放：会被自动准入、但管理员拒绝了 */
+  falseAdmits: number;
+  /** 漏放：管理员批准了、来源也获准，但评分低于此阈值、不会被自动准入 */
+  misses: number;
+}
+
+/** 校准统计：只用管理员亲自作出的批准 / 拒绝作为标准答案 */
+export interface Calibration {
+  /** 参与统计的管理员决定数 */
+  approved: number;
+  rejected: number;
+  /** 管理员批准、但来源未授权的候选：无论阈值多少都不会自动准入，单独列出 */
+  approvedUnauthorized: number;
+  rows: CalibrationRow[];
+  /** 误放 + 漏放最少的阈值（并列时取更高、更保守的）；还没有任何决定时为空 */
+  recommended?: number;
+}
+
+/** 校准表的阈值档位 */
+export const CALIBRATION_THRESHOLDS = Array.from({ length: 21 }, (_, index) => index * 5);
+
+/** 按管理员的决定统计各阈值下的误放与漏放；评分取候选最近一次评分 */
+export function calibrate(candidates: IssueCandidate[], thresholds: readonly number[] = CALIBRATION_THRESHOLDS): Calibration {
+  const decided = candidates.filter(candidate => candidate.decidedBy === 'admin' && candidate.latestScore
+    && (candidate.status === 'admitted' || candidate.status === 'rejected'));
+  const approved = decided.filter(candidate => candidate.status === 'admitted');
+  const rejected = decided.filter(candidate => candidate.status === 'rejected');
+  const rows = thresholds.map(threshold => {
+    const passes = (candidate: IssueCandidate) => candidate.sourceAuthorized && candidate.latestScore!.score >= threshold;
+    return {
+      threshold,
+      wouldAdmit: decided.filter(passes).length,
+      falseAdmits: rejected.filter(passes).length,
+      misses: approved.filter(candidate => candidate.sourceAuthorized && !passes(candidate)).length,
+    };
+  });
+  const recommended = decided.length === 0 ? undefined
+    : rows.reduce((best, row) => (row.falseAdmits + row.misses <= best.falseAdmits + best.misses ? row : best)).threshold;
+  return {
+    approved: approved.length, rejected: rejected.length,
+    approvedUnauthorized: approved.filter(candidate => !candidate.sourceAuthorized).length,
+    rows, ...(recommended !== undefined ? { recommended } : {}),
+  };
+}
+
+/** 项目的收录概况：准入模式、影子模式进度与校准统计（管理 API 与桌面端使用） */
+export interface IntakeReport {
+  projectId: string;
+  mode: IntakeState['mode'] | 'not_started';
+  /** 生效的自动准入阈值；影子模式下为空 */
+  threshold?: number;
+  /** 配置中的阈值：跳过影子模式时使用 */
+  configThreshold: number;
+  state?: IntakeState;
+  shadow?: {
+    /** 影子模式按天数结束的时间 */
+    endsAt: string;
+    scoredCandidates: number;
+    targetCandidates: number;
+    /** 已达到天数或候选数（先到为准），可以按校准结果确认阈值 */
+    complete: boolean;
+  };
+  calibration: Calibration;
+}
+
+/** 汇总某项目的收录概况 */
+export function intakeReport(store: TaskStore, project: ProjectConfig, now: number = Date.now()): IntakeReport {
+  const config = project.issues!;
+  const state = store.getIntakeState(project.id);
+  const calibration = calibrate(store.listCandidates({ projectId: project.id }));
+  const base = { projectId: project.id, configThreshold: config.threshold, calibration };
+  if (!state) return { ...base, mode: 'not_started' };
+  if (state.mode === 'active') return { ...base, mode: 'active', threshold: state.threshold, state };
+  const endsAt = Date.parse(state.startedAt) + config.shadow.days * 86_400_000;
+  const scoredCandidates = store.countScoredCandidatesSince(project.id, state.startedAt);
+  return {
+    ...base, mode: 'shadow', state,
+    shadow: {
+      endsAt: new Date(endsAt).toISOString(), scoredCandidates, targetCandidates: config.shadow.candidates,
+      complete: now >= endsAt || scoredCandidates >= config.shadow.candidates,
+    },
+  };
+}
+
 export interface IssueIntakeOptions {
   store: TaskStore;
   /** 代码平台；不可用时为原因字符串，收录跳过并记录日志 */
@@ -259,6 +350,9 @@ export class IssueIntake {
   private async evaluate(project: ProjectConfig): Promise<void> {
     const { store, agents, modelAccess } = this.options;
     const config = project.issues!;
+    // 首次收录时确定模式：默认影子模式；之后只能由管理员确认阈值或跳过影子模式改变
+    const state = store.ensureIntakeState(project.id, config.shadow.enabled ? { mode: 'shadow' } : { mode: 'active', threshold: config.threshold });
+    const threshold = state.mode === 'active' ? state.threshold! : config.threshold;
     let scored = 0;
     for (const candidate of store.listCandidates({ projectId: project.id, status: 'pending' })) {
       let score = store.getScore(candidate.id, candidate.sourceVersion, candidate.scoreRound);
@@ -285,12 +379,15 @@ export class IssueIntake {
           modelAccess.registry.revoke(token);
         }
       }
-      const verdict = admission(candidate, score.score, config.threshold);
-      if (verdict.admit) {
+      const verdict = admission(candidate, score.score, threshold);
+      if (verdict.admit && state.mode === 'shadow') {
+        store.suggestCandidate(candidate.id, candidate.sourceVersion,
+          `影子模式：只评分、不自动准入（来源获准且评分 ${score.score} 达到阈值 ${threshold}，开启自动准入后会被准入）`);
+      } else if (verdict.admit) {
         store.admitCandidate(candidate.id, {
           from: ['pending'], expectedVersion: candidate.sourceVersion, decidedBy: 'auto',
           workItem: workItemFromCandidate(candidate, score.verdict),
-          note: `自动准入：评分 ${score.score}（阈值 ${config.threshold}），${candidate.authorizationReason}`,
+          note: `自动准入：评分 ${score.score}（阈值 ${threshold}），${candidate.authorizationReason}`,
         });
       } else {
         store.suggestCandidate(candidate.id, candidate.sourceVersion, verdict.reason);

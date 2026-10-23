@@ -350,6 +350,23 @@ export interface IssueCandidate extends CandidateSnapshot {
   updatedAt: string;
 }
 
+/** 项目的 Issue 准入状态 */
+export interface IntakeState {
+  projectId: string;
+  /** shadow：影子模式，只评分、不自动准入；active：按 threshold 自动准入 */
+  mode: 'shadow' | 'active';
+  /** 生效的自动准入阈值；影子模式下没有 */
+  threshold?: number;
+  /** 进入影子模式（首次收录）的时间 */
+  startedAt: string;
+  activatedAt?: string;
+  /** admin：管理员确认；config：配置关闭了影子模式 */
+  activatedBy?: string;
+  /** 是否跳过影子模式直接使用配置阈值 */
+  skipped: boolean;
+  updatedAt: string;
+}
+
 /** 依赖代理拒绝的一个目标（按尝试汇总） */
 export interface NetworkDenial {
   stageId: string;
@@ -379,7 +396,8 @@ export type TaskEvent =
   | { seq: number; type: 'escalation.updated'; createdAt: string; payload: { escalation: Escalation } }
   | { seq: number; type: 'gate.updated'; createdAt: string; payload: { gate: GateApproval } }
   | { seq: number; type: 'artifact.updated'; createdAt: string; payload: { artifact: ProductArtifact } }
-  | { seq: number; type: 'candidate.updated'; createdAt: string; payload: { candidate: IssueCandidate } };
+  | { seq: number; type: 'candidate.updated'; createdAt: string; payload: { candidate: IssueCandidate } }
+  | { seq: number; type: 'intake.updated'; createdAt: string; payload: { intake: IntakeState } };
 
 export type TaskEventType = TaskEvent['type'];
 
@@ -1399,6 +1417,67 @@ export class TaskStore {
       this.appendEvent('candidate.updated', { candidate: decided }, at);
     });
     return decided;
+  }
+
+  getIntakeState(projectId: string): IntakeState | undefined {
+    const row = this.db.prepare('SELECT * FROM intake_states WHERE project_id = ?').get(projectId) as Row | undefined;
+    if (!row) return undefined;
+    return {
+      projectId: row.project_id as string,
+      mode: row.mode as IntakeState['mode'],
+      ...(row.threshold != null ? { threshold: row.threshold as number } : {}),
+      startedAt: row.started_at as string,
+      ...(row.activated_at != null ? { activatedAt: row.activated_at as string } : {}),
+      ...(row.activated_by != null ? { activatedBy: row.activated_by as string } : {}),
+      skipped: row.skipped === 1,
+      updatedAt: row.updated_at as string,
+    };
+  }
+
+  /**
+   * 取项目的准入状态；首次收录时按 initial 创建（默认影子模式），之后不再受配置影响，
+   * 只能由管理员确认阈值或跳过影子模式（activateIntake）改变。
+   */
+  ensureIntakeState(projectId: string, initial: { mode: 'shadow' } | { mode: 'active'; threshold: number }): IntakeState {
+    const existing = this.getIntakeState(projectId);
+    if (existing) return existing;
+    const at = new Date(this.now()).toISOString();
+    this.transaction(() => {
+      const { changes } = this.db.prepare(`
+        INSERT INTO intake_states (project_id, mode, threshold, started_at, activated_at, activated_by, updated_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?) ON CONFLICT (project_id) DO NOTHING
+      `).run(projectId, initial.mode, initial.mode === 'active' ? initial.threshold : null, at,
+        initial.mode === 'active' ? at : null, initial.mode === 'active' ? 'config' : null, at);
+      if (changes === 1) this.appendEvent('intake.updated', { intake: this.getIntakeState(projectId)! }, at);
+    });
+    return this.getIntakeState(projectId)!;
+  }
+
+  /**
+   * 开启自动准入（或调整阈值）：管理员按校准结果确认阈值，或跳过影子模式直接使用配置阈值。
+   * @returns 更新后的状态；项目还没有开始收录时返回 undefined
+   */
+  activateIntake(projectId: string, threshold: number, activatedBy: string, skipped: boolean): IntakeState | undefined {
+    const at = new Date(this.now()).toISOString();
+    let updated: IntakeState | undefined;
+    this.transaction(() => {
+      const { changes } = this.db.prepare(`
+        UPDATE intake_states SET mode = 'active', threshold = ?, activated_at = ?, activated_by = ?, skipped = ?, updated_at = ? WHERE project_id = ?
+      `).run(threshold, at, activatedBy, skipped ? 1 : 0, at, projectId);
+      if (changes !== 1) return;
+      updated = this.getIntakeState(projectId)!;
+      this.appendEvent('intake.updated', { intake: updated }, at);
+    });
+    return updated;
+  }
+
+  /** since 之后评过分的不同候选数（影子模式的进度） */
+  countScoredCandidatesSince(projectId: string, since: string): number {
+    const row = this.db.prepare(`
+      SELECT COUNT(DISTINCT s.candidate_id) AS n FROM candidate_scores s JOIN issue_candidates c ON c.id = s.candidate_id
+      WHERE c.project_id = ? AND s.created_at >= ?
+    `).get(projectId, since) as { n: number };
+    return row.n;
   }
 
   /** 某项目的增量同步游标 */

@@ -189,6 +189,50 @@ export const IssueCandidateSchema = z.object({
   updatedAt: z.string(),
 }).meta({ id: 'IssueCandidate' });
 
+/** 项目的 Issue 准入状态 */
+export const IntakeStateSchema = z.object({
+  projectId: z.string(),
+  mode: z.enum(['shadow', 'active']).describe('shadow：影子模式，只评分、不自动准入；active：按阈值自动准入'),
+  threshold: z.number().int().optional().describe('生效的自动准入阈值；影子模式下没有'),
+  startedAt: z.string(),
+  activatedAt: z.string().optional(),
+  activatedBy: z.string().optional().describe('admin：管理员确认；config：配置关闭了影子模式'),
+  skipped: z.boolean().describe('是否跳过影子模式直接使用配置阈值'),
+  updatedAt: z.string(),
+}).meta({ id: 'IntakeState' });
+
+/** 项目的收录概况：准入模式、影子模式进度与校准统计 */
+export const IntakeReportSchema = z.object({
+  projectId: z.string(),
+  mode: z.enum(['not_started', 'shadow', 'active']).describe('not_started：还没有执行过收录'),
+  threshold: z.number().int().optional(),
+  configThreshold: z.number().int().describe('配置中的阈值，跳过影子模式时使用'),
+  state: IntakeStateSchema.optional(),
+  shadow: z.object({
+    endsAt: z.string().describe('按天数结束的时间'),
+    scoredCandidates: z.number().int(),
+    targetCandidates: z.number().int(),
+    complete: z.boolean().describe('已达到天数或候选数（先到为准），可以确认阈值'),
+  }).optional(),
+  calibration: z.object({
+    approved: z.number().int(),
+    rejected: z.number().int(),
+    approvedUnauthorized: z.number().int().describe('管理员批准但来源未授权：无论阈值多少都不会自动准入'),
+    rows: z.array(z.object({
+      threshold: z.number().int(),
+      wouldAdmit: z.number().int(),
+      falseAdmits: z.number().int().describe('误放：会被自动准入、但管理员拒绝了'),
+      misses: z.number().int().describe('漏放：管理员批准且来源获准、但评分低于阈值'),
+    })),
+    recommended: z.number().int().optional().describe('误放 + 漏放最少的阈值（并列取更高）'),
+  }),
+}).meta({ id: 'IntakeReport' });
+
+/** 确认自动准入阈值的请求体 */
+export const ThresholdConfirmSchema = z.object({
+  threshold: z.number().int().min(0).max(100),
+}).meta({ id: 'ThresholdConfirm' });
+
 /** 对候选作决定的请求体 */
 export const CandidateDecisionSchema = z.object({
   note: z.string().trim().max(2_000).optional(),
@@ -213,7 +257,11 @@ export const WorkItemDetailSchema = WorkItemSchema.extend({
   networkDenials: z.array(NetworkDenialSchema),
 }).meta({ id: 'WorkItemDetail' });
 
-export const ProjectSummarySchema = z.object({ id: z.string(), name: z.string() }).meta({ id: 'ProjectSummary' });
+export const ProjectSummarySchema = z.object({
+  id: z.string(),
+  name: z.string(),
+  issues: z.boolean().describe('是否配置了 Issue 收录'),
+}).meta({ id: 'ProjectSummary' });
 
 /** 看板快照 */
 export const SnapshotSchema = z.object({
@@ -271,6 +319,7 @@ export const TaskEventSchema = z.discriminatedUnion('type', [
   z.object({ seq: z.number().int(), type: z.literal('gate.updated'), createdAt: z.string(), payload: z.object({ gate: GateApprovalSchema }) }),
   z.object({ seq: z.number().int(), type: z.literal('artifact.updated'), createdAt: z.string(), payload: z.object({ artifact: ProductArtifactSchema }) }),
   z.object({ seq: z.number().int(), type: z.literal('candidate.updated'), createdAt: z.string(), payload: z.object({ candidate: IssueCandidateSchema }) }),
+  z.object({ seq: z.number().int(), type: z.literal('intake.updated'), createdAt: z.string(), payload: z.object({ intake: IntakeStateSchema }) }),
 ]).meta({ id: 'TaskEvent' });
 
 /** SSE reset 事件：无法补发时发送，客户端应重新拉取快照 */
@@ -285,6 +334,7 @@ const SCHEMAS = [
   ProjectSummarySchema, SnapshotSchema, ProjectUsageSchema, StageLogSchema, TokenSchema,
   EscalationSchema, NetworkDenialSchema, EscalationDecisionSchema, GateApprovalSchema, GateDecisionSchema,
   ProductArtifactSchema, ClarificationAnswerSchema, CandidateScoreSchema, IssueCandidateSchema, CandidateDecisionSchema,
+  IntakeStateSchema, IntakeReportSchema, ThresholdConfirmSchema,
   TaskEventSchema, ResetEventSchema,
 ];
 
@@ -296,7 +346,7 @@ const errors = {
   401: { description: '缺少或无效的管理员令牌', ...json('Error') },
 };
 
-const REQUEST_SCHEMAS = new Set<z.ZodType>([NewWorkItemSchema, EscalationDecisionSchema, GateDecisionSchema, ClarificationAnswerSchema, CandidateDecisionSchema]);
+const REQUEST_SCHEMAS = new Set<z.ZodType>([NewWorkItemSchema, EscalationDecisionSchema, GateDecisionSchema, ClarificationAnswerSchema, CandidateDecisionSchema, ThresholdConfirmSchema]);
 
 function componentSchemas(): Record<string, unknown> {
   // Requests are described as clients send them (defaults optional), responses as the core returns them.
@@ -381,6 +431,28 @@ export function buildOpenApiDocument(version: string): Record<string, unknown> {
           ],
           requestBody: { required: false, ...json('CandidateDecision') },
           responses: { 200: { description: '决定后的候选', ...json('IssueCandidate') }, 401: errors[401], 404: { description: '不存在', ...json('Error') }, 409: { description: '当前状态不能作此决定', ...json('Error') } },
+        },
+      },
+      '/api/v1/projects/{id}/intake': {
+        get: {
+          summary: 'Issue 收录概况：准入模式、影子模式进度、各阈值下的误放与漏放',
+          parameters: [{ name: 'id', in: 'path', required: true, schema: { type: 'string' } }],
+          responses: { 200: { description: '概况', ...json('IntakeReport') }, 401: errors[401], 404: { description: '项目没有配置 Issue 收录', ...json('Error') } },
+        },
+      },
+      '/api/v1/projects/{id}/intake/confirm': {
+        post: {
+          summary: '确认自动准入阈值：影子模式须已达到天数或候选数；已开启自动准入时用于调整阈值',
+          parameters: [{ name: 'id', in: 'path', required: true, schema: { type: 'string' } }],
+          requestBody: { required: true, ...json('ThresholdConfirm') },
+          responses: { 200: { description: '新的概况', ...json('IntakeReport') }, ...errors, 404: { description: '项目没有配置 Issue 收录', ...json('Error') }, 409: { description: '影子模式尚未结束或还没有开始收录', ...json('Error') } },
+        },
+      },
+      '/api/v1/projects/{id}/intake/skip-shadow': {
+        post: {
+          summary: '跳过影子模式，直接按配置阈值（默认 80）开启自动准入',
+          parameters: [{ name: 'id', in: 'path', required: true, schema: { type: 'string' } }],
+          responses: { 200: { description: '新的概况', ...json('IntakeReport') }, 401: errors[401], 404: { description: '项目没有配置 Issue 收录', ...json('Error') }, 409: { description: '已开启自动准入', ...json('Error') } },
         },
       },
       '/api/v1/projects/{id}/issues/sync': {

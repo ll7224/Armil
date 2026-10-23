@@ -8,11 +8,11 @@
 import { readFileSync } from 'node:fs';
 import { createServer, type IncomingMessage, type RequestListener, type Server, type ServerResponse } from 'node:http';
 import { createServer as createHttpsServer } from 'node:https';
-import { buildOpenApiDocument, CandidateDecisionSchema, ClarificationAnswerSchema, EscalationDecisionSchema, GateDecisionSchema, NewWorkItemSchema } from './api-contract.js';
+import { buildOpenApiDocument, CandidateDecisionSchema, ClarificationAnswerSchema, EscalationDecisionSchema, GateDecisionSchema, NewWorkItemSchema, ThresholdConfirmSchema } from './api-contract.js';
 import { bearerToken, type AdminTokenStore } from './auth.js';
 import type { BudgetLedger } from './budget.js';
 import { MODEL_PROVIDERS, type ModelProvider, type ProjectConfig, type TaskCenterConfig } from './config.js';
-import { workItemFromCandidate } from './intake.js';
+import { intakeReport, workItemFromCandidate } from './intake.js';
 import type { CandidateStatus, GateApproval, GateDecision, ProductArtifact, StageTask, TaskEvent, TaskStore } from './store.js';
 
 /** JSON 请求体上限（字节） */
@@ -184,7 +184,7 @@ export function createTaskCenterHandler(deps: TaskCenterApiDeps): RequestListene
 
     if (path === '/api/v1/auth/rotate' && method === 'POST') return send(res, 200, { token: tokens.issue() });
     if (path === '/api/v1/projects' && method === 'GET') {
-      return send(res, 200, { projects: projects.map(({ id, name }) => ({ id, name })) });
+      return send(res, 200, { projects: projects.map(({ id, name, issues }) => ({ id, name, issues: Boolean(issues) })) });
     }
     if (path === '/api/v1/snapshot' && method === 'GET') return send(res, 200, store.snapshot());
 
@@ -233,6 +233,26 @@ export function createTaskCenterHandler(deps: TaskCenterApiDeps): RequestListene
       const decided = store.decideCandidate(id, action === 'reject' ? 'rejected' : 'rescore', ADMIN_ACTOR, parsed.data.note);
       if (!decided) throw new HttpError(409, action === 'reject' ? `候选当前为 ${existing.status}，不能拒绝` : `候选当前为 ${existing.status}${existing.issueState === 'closed' ? '（Issue 已关闭）' : ''}，不能要求重评`);
       return send(res, 200, decided);
+    }
+    const intake = /^\/api\/v1\/projects\/([^/]+)\/intake(?:\/(confirm|skip-shadow))?$/.exec(path);
+    if (intake && (method === 'GET' ? !intake[2] : method === 'POST' && intake[2])) {
+      const project = projects.find(candidate => candidate.id === decodeURIComponent(intake[1]));
+      if (!project?.issues) throw new HttpError(404, `项目 ${intake[1]} 没有配置 Issue 收录`);
+      if (intake[2] === 'confirm') {
+        const parsed = ThresholdConfirmSchema.safeParse(await readJson(req));
+        if (!parsed.success) throw new HttpError(400, parsed.error.issues.map(issue => `${issue.path.join('.')}: ${issue.message}`).join('；'));
+        const report = intakeReport(store, project);
+        if (report.mode === 'not_started') throw new HttpError(409, '还没有开始收录，没有可供确认的校准结果');
+        if (report.shadow && !report.shadow.complete) {
+          throw new HttpError(409, `影子模式尚未结束（已评分 ${report.shadow.scoredCandidates}/${report.shadow.targetCandidates} 个候选，按天数在 ${report.shadow.endsAt} 结束）；如不需要校准，可以跳过影子模式`);
+        }
+        store.activateIntake(project.id, parsed.data.threshold, ADMIN_ACTOR, false);
+      } else if (intake[2] === 'skip-shadow') {
+        const state = store.ensureIntakeState(project.id, { mode: 'shadow' });
+        if (state.mode === 'active') throw new HttpError(409, '已开启自动准入；调整阈值请用 confirm');
+        store.activateIntake(project.id, project.issues.threshold, ADMIN_ACTOR, true);
+      }
+      return send(res, 200, intakeReport(store, project));
     }
     const sync = /^\/api\/v1\/projects\/([^/]+)\/issues\/sync$/.exec(path);
     if (sync && method === 'POST') {

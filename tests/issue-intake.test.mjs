@@ -13,21 +13,24 @@ import { createModelProxyServer, ModelAccessRegistry } from '../src/task-center/
 import { AdminTokenStore } from '../src/task-center/auth.ts';
 import { createTaskCenterServer } from '../src/task-center/http.ts';
 import { stagePrompt } from '../src/task-center/executor.ts';
-import { IssueIntake, admission, scoreViaProxy, sourceAuthorization, sourceVersion, SCORE_PROMPT_VERSION } from '../src/task-center/intake.ts';
-import { IssueCandidateSchema, TaskEventSchema, WorkItemDetailSchema } from '../src/task-center/api-contract.ts';
+import { IssueIntake, admission, calibrate, intakeReport, scoreViaProxy, sourceAuthorization, sourceVersion, SCORE_PROMPT_VERSION } from '../src/task-center/intake.ts';
+import { IntakeReportSchema, IssueCandidateSchema, TaskEventSchema, WorkItemDetailSchema } from '../src/task-center/api-contract.ts';
 
 const pricing = [{ provider: 'openai', model: 'gpt-test', inputPerMTok: 2, outputPerMTok: 8 }];
 const scorer = { id: 'scorer', role: '评估员', capabilities: ['score'], engine: 'direct', provider: 'openai', model: 'gpt-test' };
 
-/** 沙箱仓库 B 的配置：维护者 alice；可信标签 agent-ok；阈值 80 */
-function configFor(upstream = 'http://127.0.0.1:1/v1', budget = { limitUsd: 5 }) {
+/**
+ * 沙箱仓库 B 的配置：维护者 alice；可信标签 agent-ok；阈值 80。
+ * 默认关闭影子模式（直接自动准入），影子模式的测试显式打开。
+ */
+function configFor(upstream = 'http://127.0.0.1:1/v1', budget = { limitUsd: 5 }, shadow = { enabled: false }) {
   return parseTaskCenterConfig({
     pricing,
     projects: [{
       id: 'sandbox-b', name: '沙箱 B', workspaceDir: '.', budget,
       models: { openai: { baseUrl: upstream, apiKeyEnv: 'B_OPENAI' } },
       repository: { owner: 'acme', repo: 'sandbox-b' },
-      issues: { trustedLabels: ['agent-ok'], goal: '一个记账小服务' },
+      issues: { trustedLabels: ['agent-ok'], goal: '一个记账小服务', shadow },
     }],
     agents: [scorer],
   }, '/srv');
@@ -300,3 +303,112 @@ async function fakeModelUpstream(t, verdict) {
   t.after(() => { server.closeAllConnections(); server.close(); });
   return { base: `http://127.0.0.1:${server.address().port}`, requests };
 }
+
+/** HTTP 客户端：带管理员令牌调用管理 API */
+async function api(t, { db, store, intake, config }) {
+  const tokens = new AdminTokenStore(db);
+  const token = tokens.issue();
+  const server = createTaskCenterServer({ store, tokens, projects: config.projects, ledger: new BudgetLedger(db, config), syncIssues: id => intake.syncProject(id) });
+  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+  t.after(() => new Promise(resolve => { server.closeAllConnections(); server.close(resolve); }));
+  const base = `http://127.0.0.1:${server.address().port}/api/v1`;
+  return async (path, init = {}) => {
+    const res = await fetch(`${base}${path}`, { ...init, headers: { authorization: `Bearer ${token}`, 'content-type': 'application/json' } });
+    return { status: res.status, body: await res.json().catch(() => undefined) };
+  };
+}
+
+const shadowConfig = (shadow = {}) => configFor(undefined, undefined, { enabled: true, candidates: 4, ...shadow });
+
+test('shadow mode: a new project only scores; nothing is admitted automatically, not even trusted high scores', async t => {
+  const { store, github, sync, byNumber } = harness(t, { config: shadowConfig() });
+  github.add(1, { title: '[99] 修复余额', author: 'alice' });
+  github.add(2, { title: '[95] 导入流水', author: 'bob', labels: ['agent-ok'] });
+  await sync();
+  await sync();
+  assert.equal(store.listWorkItems().length, 0);
+  assert.deepEqual(store.listCandidates().map(c => c.status), ['suggested', 'suggested']);
+  assert.match(byNumber(1).reason, /影子模式：只评分、不自动准入（来源获准且评分 99 达到阈值 80/);
+  assert.equal(store.getIntakeState('sandbox-b').mode, 'shadow');
+});
+
+test('calibration counts false admits and misses at each threshold from the admin decisions', () => {
+  const c = (score, status, authorized = true) => ({ decidedBy: 'admin', status, sourceAuthorized: authorized, latestScore: { score } });
+  const result = calibrate([
+    c(90, 'admitted'), c(75, 'admitted'), c(60, 'admitted', false),
+    c(85, 'rejected'), c(50, 'rejected'),
+    { decidedBy: 'auto', status: 'admitted', sourceAuthorized: true, latestScore: { score: 99 } },
+    { status: 'suggested', sourceAuthorized: true, latestScore: { score: 99 } },
+  ], [50, 70, 80, 90]);
+  assert.deepEqual([result.approved, result.rejected, result.approvedUnauthorized], [3, 2, 1]);
+  assert.deepEqual(result.rows.map(r => [r.threshold, r.wouldAdmit, r.falseAdmits, r.misses]), [
+    [50, 4, 2, 0], [70, 3, 1, 0], [80, 2, 1, 1], [90, 1, 0, 1],
+  ]);
+  assert.equal(result.recommended, 90, 'ties go to the more conservative threshold');
+  assert.equal(calibrate([]).recommended, undefined);
+});
+
+test('the shadow period ends by candidate count or by days; confirming a threshold turns on automatic admission with it', async t => {
+  const h = harness(t, { config: shadowConfig() });
+  const { github, sync, byNumber } = h;
+  const call = await api(t, h);
+  for (const [n, score] of [[1, 90], [2, 72], [3, 66], [4, 40]]) github.add(n, { title: `[${score}] Issue ${n}`, author: 'alice' });
+  github.add(5, { title: '[64] 只来了三个', author: 'alice' });
+  let report = IntakeReportSchema.parse((await call('/projects/sandbox-b/intake')).body);
+  assert.equal(report.mode, 'not_started');
+  assert.equal((await call('/projects/sandbox-b/intake/confirm', { method: 'POST', body: JSON.stringify({ threshold: 60 }) })).status, 409);
+
+  await sync();
+  // 管理员在建议区处理：72、66 批准，40 拒绝
+  for (const n of [2, 3]) await call(`/candidates/${byNumber(n).id}/approve`, { method: 'POST' });
+  await call(`/candidates/${byNumber(4).id}/reject`, { method: 'POST' });
+
+  report = IntakeReportSchema.parse((await call('/projects/sandbox-b/intake')).body);
+  assert.deepEqual([report.mode, report.shadow.scoredCandidates, report.shadow.targetCandidates, report.shadow.complete], ['shadow', 5, 4, true]);
+  const row = threshold => report.calibration.rows.find(r => r.threshold === threshold);
+  assert.deepEqual([row(70).falseAdmits, row(70).misses], [0, 1], '66 would be missed at 70');
+  assert.deepEqual([row(40).falseAdmits, row(40).misses], [1, 0], '40 would be wrongly admitted at 40');
+  assert.equal(report.calibration.recommended, 65);
+
+  const confirmed = await call('/projects/sandbox-b/intake/confirm', { method: 'POST', body: JSON.stringify({ threshold: 65 }) });
+  assert.deepEqual([confirmed.status, confirmed.body.mode, confirmed.body.threshold, confirmed.body.state.activatedBy], [200, 'active', 65, 'admin']);
+  // 新阈值生效：66 自动准入，64 进建议区；影子期间留在建议区的 90 不会被追溯准入
+  github.add(6, { title: '[66] 新来的', author: 'alice' });
+  github.add(7, { title: '[64] 差一点', author: 'alice' });
+  await sync();
+  assert.equal(byNumber(6).status, 'admitted');
+  assert.match(byNumber(6).decisionNote, /阈值 65/);
+  assert.equal(byNumber(7).reason, '评分 64 低于阈值 65');
+  assert.equal(byNumber(1).status, 'suggested');
+
+  // 天数到期同样算结束（只来了少量候选的项目）
+  const other = harness(t, { config: shadowConfig({ candidates: 30, days: 14 }) });
+  other.github.add(1, { title: '[90] x', author: 'alice' });
+  await other.sync();
+  const project = other.config.projects[0];
+  assert.equal(intakeReport(other.store, project).shadow.complete, false);
+  assert.equal(intakeReport(other.store, project, Date.now() + 15 * 86_400_000).shadow.complete, true);
+});
+
+test('skipping shadow mode switches straight to the configured threshold of 80', async t => {
+  const h = harness(t, { config: shadowConfig() });
+  const call = await api(t, h);
+  h.github.add(1, { title: '[85] x', author: 'alice' });
+  await h.sync();
+  assert.equal(h.byNumber(1).status, 'suggested');
+  const early = await call('/projects/sandbox-b/intake/confirm', { method: 'POST', body: JSON.stringify({ threshold: 70 }) });
+  assert.equal(early.status, 409, 'the period is not over yet');
+  assert.match(early.body.error, /影子模式尚未结束/);
+  const skipped = await call('/projects/sandbox-b/intake/skip-shadow', { method: 'POST' });
+  assert.deepEqual([skipped.body.mode, skipped.body.threshold, skipped.body.state.skipped], ['active', 80, true]);
+  assert.equal((await call('/projects/sandbox-b/intake/skip-shadow', { method: 'POST' })).status, 409);
+  h.github.add(2, { title: '[85] y', author: 'alice' });
+  await h.sync();
+  assert.equal(h.byNumber(2).status, 'admitted');
+  assert.equal((await call('/projects/nope/intake')).status, 404);
+  const { body: { projects } } = await call('/projects');
+  assert.deepEqual(projects, [{ id: 'sandbox-b', name: '沙箱 B', issues: true }]);
+  const events = h.store.listEventsAfter(0, 1000).filter(event => event.type === 'intake.updated');
+  assert.equal(events.length, 2);
+  for (const event of events) TaskEventSchema.parse(event);
+});

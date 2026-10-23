@@ -53,7 +53,7 @@ export type TaskEvent =
   | { seq: number; type: 'work_item.created'; payload: { workItem: WorkItem; stages: StageTask[] } }
   | { seq: number; type: 'work_item.updated'; payload: { workItem: WorkItem } }
   | { seq: number; type: 'stage_task.updated'; payload: { stageTask: StageTask } }
-  | { seq: number; type: 'escalation.updated' | 'gate.updated' | 'artifact.updated' | 'candidate.updated'; payload: unknown };
+  | { seq: number; type: 'escalation.updated' | 'gate.updated' | 'artifact.updated' | 'candidate.updated' | 'intake.updated'; payload: unknown };
 
 /** Issue 候选（建议区只用到这些字段） */
 export interface IssueCandidate {
@@ -120,6 +120,25 @@ export type GateAction = 'approve' | 'reject' | 'request-changes' | 'stop';
 export interface ProjectSummary {
   id: string;
   name: string;
+  /** 是否配置了 Issue 收录 */
+  issues: boolean;
+}
+
+/** 项目的收录概况（影子模式进度与校准统计） */
+export interface IntakeReport {
+  projectId: string;
+  mode: 'not_started' | 'shadow' | 'active';
+  threshold?: number;
+  configThreshold: number;
+  state?: { startedAt: string };
+  shadow?: { endsAt: string; scoredCandidates: number; targetCandidates: number; complete: boolean };
+  calibration: {
+    approved: number;
+    rejected: number;
+    approvedUnauthorized: number;
+    rows: Array<{ threshold: number; wouldAdmit: number; falseAdmits: number; misses: number }>;
+    recommended?: number;
+  };
 }
 
 export interface NewWorkItem {
