@@ -328,6 +328,45 @@ export const MIGRATIONS: ReadonlyArray<{ version: number; sql: string }> = [
       ALTER TABLE external_operations_v9 RENAME TO external_operations;
     `,
   },
+  {
+    version: 10,
+    sql: `
+      -- 门禁新增 release（发布）；外部操作新增 release（触发发布流水线）。SQLite 不能改 CHECK，重建两张表
+      CREATE TABLE gate_approvals_v10 (
+        id TEXT PRIMARY KEY,
+        project_id TEXT NOT NULL,
+        work_item_id TEXT NOT NULL REFERENCES work_items (id),
+        stage_id TEXT NOT NULL REFERENCES stage_tasks (id),
+        gate TEXT NOT NULL CHECK (gate IN ('merge', 'release')),
+        subject TEXT NOT NULL,
+        object_version TEXT NOT NULL,
+        evidence TEXT NOT NULL,
+        status TEXT NOT NULL CHECK (status IN ('pending', 'approved', 'rejected', 'changes_requested', 'stopped', 'superseded')),
+        decided_by TEXT,
+        decision_note TEXT,
+        created_at TEXT NOT NULL,
+        decided_at TEXT
+      );
+      INSERT INTO gate_approvals_v10 SELECT * FROM gate_approvals;
+      DROP TABLE gate_approvals;
+      ALTER TABLE gate_approvals_v10 RENAME TO gate_approvals;
+      CREATE INDEX gate_approvals_stage ON gate_approvals (stage_id, created_at);
+      CREATE INDEX gate_approvals_status ON gate_approvals (status, created_at);
+
+      CREATE TABLE external_operations_v10 (
+        key TEXT PRIMARY KEY,
+        work_item_id TEXT NOT NULL REFERENCES work_items (id),
+        kind TEXT NOT NULL CHECK (kind IN ('push', 'pull_request', 'merge', 'release')),
+        status TEXT NOT NULL CHECK (status IN ('pending', 'done')),
+        result TEXT,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      );
+      INSERT INTO external_operations_v10 SELECT * FROM external_operations;
+      DROP TABLE external_operations;
+      ALTER TABLE external_operations_v10 RENAME TO external_operations;
+    `,
+  },
 ];
 
 /** 当前代码期望的结构版本 */

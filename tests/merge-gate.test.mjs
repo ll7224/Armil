@@ -81,7 +81,7 @@ function harness(t, { dbPath } = {}) {
     inspectInterrupted: async () => ({ kind: 'restart' }),
   };
   const merge = new MergeGateExecutor({ store, codeHost: host });
-  const scheduler = new TaskScheduler(store, new RoutingExecutor({ direct: createMockExecutor(1), cli: pass('测试'), core: { deliver, ci, merge } }), [project], {
+  const scheduler = new TaskScheduler(store, new RoutingExecutor({ direct: createMockExecutor(1), cli: pass('测试'), core: { deliver, ci, merge, release: { run: async () => ({ output: '未配置发布（测试替身）' }), inspectInterrupted: async () => ({ kind: 'restart' }) } } }), [project], {
     agents, owner: 'core', leaseMs: 90_000, pollIntervalMs: 10,
   });
   const publish = () => store.createWorkItem({ projectId: 'demo', template: 'development', title: '修复登录', goal: '登录按钮可用' });
@@ -281,4 +281,16 @@ test('gates API: list pending, decide with a note, 409 on repeats, decisions vis
   assert.equal(detail.gates[0].status, 'approved');
   assert.equal(detail.pullRequest.mergedSha, 'merge-of-sha-1');
   assert.equal(detail.status, 'completed');
+});
+
+test('a PR closed after approval voids the approval instead of looping', async t => {
+  const h = harness(t);
+  t.after(() => h.db.close());
+  const item = h.publish();
+  await h.scheduler.runUntilIdle();
+  h.store.decideGate(h.store.listGates({ status: 'pending' })[0].id, 'approved', 'admin');
+  h.host.pr.state = 'closed';
+  await h.scheduler.runUntilIdle();
+  assert.match(mergeStage(h.store, item).attentionReason, /已在流程之外被关闭/);
+  assert.equal(h.store.listGates({ workItemId: item.id })[0].status, 'superseded');
 });

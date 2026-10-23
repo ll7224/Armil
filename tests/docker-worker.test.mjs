@@ -21,7 +21,19 @@ import { ensureGateway } from '../src/task-center/gateway.ts';
 const IMAGE = 'agent-os-worker:latest';
 const docker = new DockerCli();
 /** 本机没有 Docker 或镜像未构建时跳过需要容器的测试，并给出原因 */
-const dockerMissing = await docker.unavailableReason(IMAGE);
+/**
+ * Docker Desktop 在完整测试（多个测试进程并发）时，偶尔会对存在的镜像持续报 No such image 十几秒。
+ * 这里最多再等 30 秒，确认真的不可用才跳过，避免整批测试被悄悄跳过。
+ */
+async function waitForDocker() {
+  let reason = await docker.unavailableReason(IMAGE);
+  for (let waited = 0; reason && !/未检测到可用的 Docker/.test(reason) && waited < 30_000; waited += 3_000) {
+    await new Promise(resolve => setTimeout(resolve, 3_000));
+    reason = await docker.unavailableReason(IMAGE);
+  }
+  return reason;
+}
+const dockerMissing = await waitForDocker();
 const needsDocker = { skip: dockerMissing ?? false, timeout: 60_000 };
 
 /**

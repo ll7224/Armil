@@ -46,7 +46,7 @@
 - `src/task-center/config.ts` — 任务中心配置：Zod 校验监听地址（非本机必须配 TLS）、数据目录、租约、全局/项目并发、阶段最大尝试次数、事件保留数与项目列表
 - `src/task-center/db.ts` — SQLite（`node:sqlite`）连接与只追加的编号迁移，迁移前自动 `VACUUM INTO` 备份
 - `src/task-center/store.ts` — 工作项、阶段任务与越界请求存储（批准后阶段重新就绪、拒绝后任务失败，决定早于暂停也能生效；CI / 测试失败按工作项累计修复轮次退回研发，达上限开 repair 请求；门禁审批按对象版本作废旧审批，批准 / 要求修改 / 拒绝 / 停止决定阶段去向）：条件更新原子认领、续租、按持有者完成/失败并推进下一阶段；状态变更与事件同事务写入，提交后通知订阅者，提供一致性快照
-- `src/task-center/templates.ts` — 内置阶段模板（开发：研发 → 交付 → CI 核对 → 测试 → 合并门禁 / 产品分析 / 独立测试）；未指定模板的任务先只有「分类」阶段
+- `src/task-center/templates.ts` — 内置阶段模板（开发：研发 → 交付 → CI 核对 → 测试 → 合并门禁 → 发布门禁 / 产品分析 / 独立测试）；未指定模板的任务先只有「分类」阶段
 - `src/task-center/executor.ts` — 阶段执行器：经 `runCli` 执行，含回放 Claude 事件流的模拟 CLI；`inspectInterrupted` 判定中断的尝试应重跑、回填还是待人处理（有副作用的执行器默认待人处理）
 - `src/task-center/scheduler.ts` — 调度循环：项目间轮转认领、全局与项目并发上限、按 1/3 租约周期续租、失去租约即中止；每轮先核对中断的认领（他人持有或租约过期）再填充空位
 - `src/task-center/agents.ts` — Agent 注册表：按阶段能力与项目挑选有空闲并发的 Agent，没有合格 Agent 时给出可展示的原因
@@ -61,6 +61,8 @@
 - `src/task-center/delivery.ts` — 交付阶段（core 引擎）：检查不过开「交付」越界请求；推送与开草稿 PR 都先查远端现状，重启补做不重复；外部操作按业务键记录
 - `src/task-center/ci-check.ts` — CI / 预览核对阶段（core 引擎）：轮询 PR 头提交的检查项，结论按（工作项, 提交）只记第一次；失败退回研发，没有 CI 则宽限后放行，超时待人处理
 - `src/task-center/merge-gate.ts` — 合并门禁（core 引擎）：审批绑定 PR 头提交与 CI / 测试证据，头提交变化则旧审批作废；批准后草稿转可审阅并带期望头提交合并；平台拒绝合并时作废该批准、按同一提交重新开审批
+- `src/task-center/release-gate.ts` — 发布门禁与核验（core 引擎）：审批绑定合并提交 + 环境 + 流水线配置；先落「准备触发」记录再 workflow_dispatch，按记录找回运行并轮询核验，重启或重复执行都不再触发
+- `src/task-center/workflow-triggers.ts` — 发布闸门检查：解析工作流顶层 `on:`，发布工作流只能 workflow_dispatch，仓库里不能有推送即发布的工作流
 - `src/task-center/code-host.ts` — 代码平台适配器：平台中立接口 + GitHub App 实现（JWT 换仓库级安装令牌，令牌经环境变量注入 git，不进命令行与仓库配置）
 - `src/task-center/model-proxy.ts` — 模型代理（独立端口）：按执行尝试签发临时令牌，剥离客户端凭证并注入 `.env` 中的真实 Key，透传 Anthropic Messages / OpenAI Responses（含 SSE），准入校验价格表、预算、封禁并在拒绝时暂停阶段
 - `src/task-center/model-usage.ts` — 用量计量：统一两种协议的 usage（JSON 与流式累积），按价格表换算微美元，发送前保守预留
@@ -86,6 +88,7 @@
 - 定时网络巡检连续几天输出一模一样的内容（如虚构的 LQ-PC、iPhone 192.168.6.192、写死的 16.57GB 等） → 探针脚本 `scripts/fetch-network-data.ts` 硬编码了静态 mock 字典，且 `SKILL.md` 模板示例被模型原样照抄 → 脚本全面动态读取本机网卡（en0）、TUN隧道、本地代理核心（Clash/Mihomo 127.0.0.1:9090）的实时真实数据与活动连接，并在 Prompt/Skill 明确要求以本机为准、严禁照抄示范模板。
 
 - Docker Worker 里 `git commit` 报 `fatal: not a git repository: /private/var/folders/...` → macOS 的 `/var` 是 `/private/var` 的符号链接，git 在 worktree 的 `.git` 文件里写的是解析后的真实路径，而容器按 `/var/...` 挂载，两边路径对不上 → 挂载进容器的 worktree 与裸镜像一律先 `realpath` 再按真实路径挂载（`src/task-center/git-workspace.ts`）。
-- 完整测试里 Docker 测试偶尔被整批跳过、核心偶尔误报「Worker 镜像不存在」 → Docker Desktop 的 containerd 镜像存储偶尔对存在的镜像返回 `No such image`，自检只查一次就下结论 → `DockerCli.unavailableReason` 失败时间隔 2 秒重试，共 5 次再判定不可用（只重试 3 次、间隔 1 秒时仍偶发整批跳过）。
+- 完整测试里 Docker 测试偶尔被整批跳过、核心偶尔误报「Worker 镜像不存在」 → Docker Desktop 的 containerd 镜像存储偶尔对存在的镜像返回 `No such image`，自检只查一次就下结论 → `DockerCli.unavailableReason` 失败时间隔 2 秒重试，共 5 次再判定不可用（只重试 3 次、间隔 1 秒时仍偶发整批跳过）。后来附上 docker 原始报错确认：守护进程在完整测试并发时会对存在的镜像连续十几秒报 `No such image`，两个 Docker 上下文指向同一守护进程、也没有任何代码删镜像 → Docker 测试文件跳过前再最多等 30 秒。
 - 「拒绝越界请求」测试偶发失败、失败原因写成了被连带关闭的另一条请求 → 同一毫秒创建的请求按 `created_at, id`（随机 UUID）排序，顺序不确定，且失败原因取的是「第一条被拒绝的」 → 列表按 `rowid`（插入顺序）排序；失败原因优先取管理员亲自拒绝的那条。
 - 合并门禁里，平台拒绝合并（冲突、分支保护）后阶段反复就绪、反复合并失败 → 批准仍对同一头提交有效，阶段一落到待人处理就被「已批准」立刻放回就绪 → 合并失败时作废这次批准，按同一提交重新开待定审批并在证据里附上失败原因，等管理员处理后再批准。
+- 发布门禁测试整个文件卡死（连测试超时都不触发） → 发布运行失败后阶段转待人处理，但批准仍有效，阶段被放回就绪、核验同一个结果，测试里的等待函数立即返回，形成只有微任务的死循环、阻塞了定时器 → 门禁类阶段一旦用掉批准或在用之前就需要人处理，立刻作废该批准（`voidGate` / `voidApprovedGates`），阶段停在待人处理；排查卡死时用 `perl -e 'alarm N; exec @ARGV'` 给命令加外部超时。

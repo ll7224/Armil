@@ -45,6 +45,16 @@ export const BUILTIN_AGENTS: readonly AgentConfig[] = [{
   model: '-',
   skills: [],
   maxConcurrency: 4,
+}, {
+  id: 'core-release',
+  role: '发布门禁',
+  capabilities: ['release'],
+  engine: 'core',
+  provider: 'anthropic',
+  model: '-',
+  skills: [],
+  // 等待发布运行期间只轮询，不占模型资源
+  maxConcurrency: 4,
 }];
 
 export class AgentRegistry {

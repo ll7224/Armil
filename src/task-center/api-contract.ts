@@ -103,9 +103,9 @@ export const GateApprovalSchema = z.object({
   projectId: z.string(),
   workItemId: z.string(),
   stageId: z.string(),
-  gate: z.enum(['merge']),
-  subject: z.object({ prNumber: z.number().int(), prUrl: z.string(), headSha: z.string() }).describe('审批对象：PR 与其头提交'),
-  objectVersion: z.string().describe('对象版本（合并门禁即头提交）；变化后旧审批作废'),
+  gate: z.enum(['merge', 'release']),
+  subject: z.record(z.string(), z.unknown()).describe('审批对象：合并门禁为 PR 与头提交；发布门禁为合并提交、目标环境与流水线配置'),
+  objectVersion: z.string().describe('对象版本（合并门禁为头提交；发布门禁为合并提交 + 环境 + 流水线配置）；变化后旧审批作废'),
   evidence: z.record(z.string(), z.unknown()).describe('证据：CI 结论、测试结果、修复轮次、预览地址'),
   status: z.enum(['pending', 'approved', 'rejected', 'changes_requested', 'stopped', 'superseded']),
   decidedBy: z.string().optional(),
@@ -263,7 +263,7 @@ export function buildOpenApiDocument(version: string): Record<string, unknown> {
       },
       '/api/v1/gates/{id}/{decision}': {
         post: {
-          summary: '对门禁审批作决定：approve 批准（由 App 合并）、reject 拒绝、request-changes 要求修改（退回研发）、stop 停止任务',
+          summary: '对门禁审批作决定：approve 批准（合并门禁由 App 合并；发布门禁触发发布流水线）、reject 拒绝、request-changes 要求修改（仅合并门禁，退回研发）、stop 停止任务',
           parameters: [
             { name: 'id', in: 'path', required: true, schema: { type: 'string' } },
             { name: 'decision', in: 'path', required: true, schema: { type: 'string', enum: ['approve', 'reject', 'request-changes', 'stop'] } },

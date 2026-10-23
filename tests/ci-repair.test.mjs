@@ -84,7 +84,7 @@ function harness(t, { ciPlan = () => 'success', testPlan = () => 'TEST_RESULT: P
   });
   /** 这组测试只关心 CI 与修复回环；合并门禁用一个直接通过的替身 */
   const passingMerge = { run: async () => ({ output: '已合并（测试替身）' }), inspectInterrupted: async () => ({ kind: 'restart' }) };
-  const scheduler = new TaskScheduler(store, new RoutingExecutor({ direct: createMockExecutor(1), cli, core: { deliver, ci, merge: passingMerge } }), [project], {
+  const scheduler = new TaskScheduler(store, new RoutingExecutor({ direct: createMockExecutor(1), cli, core: { deliver, ci, merge: passingMerge, release: passingMerge } }), [project], {
     agents, owner: 'core', leaseMs: 90_000, pollIntervalMs: 10, maxRepairRounds,
   });
   const publish = () => store.createWorkItem({ projectId: 'demo', template: 'development', title: '修复登录', goal: '登录按钮可用' });
@@ -113,7 +113,7 @@ test('CI results are backfilled to the ci stage, and the test agent checks the e
   const item = h.publish();
   await h.scheduler.runUntilIdle();
 
-  assert.deepEqual(h.store.listStageTasks(item.id).map(s => `${s.stageKey}:${s.status}`), ['develop:completed', 'deliver:completed', 'ci:completed', 'test:completed', 'merge:completed']);
+  assert.deepEqual(h.store.listStageTasks(item.id).map(s => `${s.stageKey}:${s.status}`), ['develop:completed', 'deliver:completed', 'ci:completed', 'test:completed', 'merge:completed', 'release:completed']);
   assert.equal(stage(h.store, item, 'ci').agentId, 'core-ci');
   assert.equal(stage(h.store, item, 'ci').result, 'CI 全部通过（提交 sha-1，2 项检查）；预览：https://preview.example/sha-1');
   assert.deepEqual(h.ciCalls, ['sha-1', 'sha-1', 'sha-1'], 'polled until the checks finished');

@@ -17,6 +17,7 @@ import { githubCodeHostFromEnv } from './code-host.js';
 import { CiCheckExecutor } from './ci-check.js';
 import { DeliveryExecutor } from './delivery.js';
 import { MergeGateExecutor } from './merge-gate.js';
+import { ReleaseGateExecutor } from './release-gate.js';
 import { DockerStageExecutor, readStageLog } from './docker-executor.js';
 import { GitWorkspaces } from './git-workspace.js';
 import { createEgressProxyServer } from './egress-proxy.js';
@@ -81,11 +82,12 @@ const cliExecutor = config.executor === 'docker'
 const github = githubCodeHostFromEnv(config.github);
 if ('unavailable' in github) console.warn(`[task-center] ${github.unavailable}`);
 const codeHost = 'host' in github ? github.host : github.unavailable;
-/** 核心内置步骤：交付（推送与草稿 PR）、CI / 预览核对、合并门禁 */
+/** 核心内置步骤：交付（推送与草稿 PR）、CI / 预览核对、合并门禁、发布门禁与核验 */
 const coreSteps = {
   deliver: new DeliveryExecutor({ store, workspaces, codeHost }),
   ci: new CiCheckExecutor({ store, codeHost }),
   merge: new MergeGateExecutor({ store, codeHost }),
+  release: new ReleaseGateExecutor({ store, codeHost }),
 };
 const executor = new RoutingExecutor({ direct: new DirectStageExecutor(), cli: cliExecutor, core: coreSteps });
 if (config.agents.length === 0) console.warn('[task-center] 未配置任何 Agent，所有阶段都会停在「没有合适 Agent」');

@@ -47,6 +47,8 @@ export const STAGE_TEMPLATES = {
       { key: 'test', capability: 'test' },
       // 核心内置：合并门禁，人工批准绑定头提交与证据后由 App 合并
       { key: 'merge', capability: 'merge' },
+      // 核心内置：发布门禁，人工批准绑定合并提交、环境与流水线配置后触发发布并核验结果
+      { key: 'release', capability: 'release' },
     ],
   },
   'product-analysis': {
