@@ -41,6 +41,16 @@
     "snapshotKeep": 7,
     "sweepIntervalMs": 3600000
   },
+  "channels": {
+    "feishu": {
+      "appIdEnv": "TASK_CENTER_FEISHU_APP_ID",
+      "appSecretEnv": "TASK_CENTER_FEISHU_APP_SECRET",
+      "baseUrl": "https://open.feishu.cn",
+      "receiveIdType": "chat_id",
+      "receiveId": "oc_xxxxxxxxxxxxxxxx",
+      "events": ["decision", "failed", "budget", "released"]
+    }
+  },
   "eventRetention": 10000,
   "budget": {
     "globalLimitUsd": 50

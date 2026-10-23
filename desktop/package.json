@@ -12,7 +12,8 @@
     "app:build": "tauri build"
   },
   "dependencies": {
-    "@tauri-apps/api": "^2.12.4"
+    "@tauri-apps/api": "^2.12.4",
+    "@tauri-apps/plugin-deep-link": "^2.6.2"
   },
   "devDependencies": {
     "@tauri-apps/cli": "^2.12.4",

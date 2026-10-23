@@ -7,16 +7,23 @@
  *    下方跨项目看板（按状态分列，卡片显示阶段、负责人、阻塞原因、下一步），
  *    通过 SSE 实时更新；断线自动重连，顶部指示灯显示连接状态。
  * 关闭窗口只是退出桌面端，核心是独立进程，不受影响。
+ * 从通知里的 agent-os://task/<id> 打开时，看板定位到该任务并高亮；还没连上核心时，连上后再定位。
  */
 import { CoreClient, type PendingDecisions } from './api.js';
 import { COLUMNS, groupCards, type Board, type BoardCard } from './board.js';
 import { ACTION_LABELS, CANDIDATE_ACTION_LABELS, CANDIDATE_ACTIONS, toDecisions, type Decision } from './decisions.js';
+import { listenTaskLinks } from './deep-link.js';
 import { deleteToken, inTauri, loadToken, rememberCoreUrl, saveToken, savedCoreUrl } from './credentials.js';
 import { LiveBoard, type ConnectionState } from './live-board.js';
 import { AuthError } from './sse.js';
 import type { GateAction, ProjectSummary } from './types.js';
 
 const app = document.querySelector<HTMLDivElement>('#app')!;
+
+/** 深链接要打开的工作项：看板还没就绪（连接画面、首帧未到）时先记下，就绪后再定位 */
+let pendingTask: string | undefined;
+/** 看板画面就绪后由 renderBoard 设置：定位到某个工作项；不在看板画面时为空 */
+let focusTask: ((workItemId: string) => void) | undefined;
 
 /** 转义后再插入 HTML，卡片内容来自任务标题等用户输入 */
 function escape(text: string): string {
@@ -29,6 +36,7 @@ function normalizeUrl(url: string): string {
 
 /** 连接画面 */
 function renderConnect(message?: string): void {
+  focusTask = undefined;
   app.innerHTML = `
     <form class="connect" id="connect">
       <h1>连接任务中心</h1>
@@ -73,12 +81,16 @@ async function renderBoard(client: CoreClient): Promise<void> {
   /** 看板只看某个项目时的项目 id；空表示全部项目 */
   let filter = '';
   let board: Board | undefined;
+  /** 深链接定位后高亮的工作项，几秒后自动取消 */
+  let focused: string | undefined;
+  let focusTimer: ReturnType<typeof setTimeout> | undefined;
 
   app.innerHTML = `
     <div class="shell">
       <header class="topbar">
         <h1>Agent OS 指挥台</h1>
         <span class="status"><span class="dot" id="dot"></span><span id="state">连接中…</span></span>
+        <span class="notice" id="notice"></span>
         <span class="spacer"></span>
         <select id="filter"></select>
         <button id="logout" title="从钥匙串删除令牌并断开">断开</button>
@@ -120,7 +132,7 @@ async function renderBoard(client: CoreClient): Promise<void> {
     boardEl.innerHTML = COLUMNS.map(column => {
       const cards = groups.get(column.status) ?? [];
       return `<div class="column"><h2><span>${column.title}</span><span>${cards.length}</span></h2>
-        ${cards.length ? cards.map(card => renderCard(card, projects)).join('') : '<div class="empty">暂无</div>'}</div>`;
+        ${cards.length ? cards.map(card => renderCard(card, projects, card.id === focused)).join('') : '<div class="empty">暂无</div>'}</div>`;
     }).join('');
   };
 
@@ -140,6 +152,13 @@ async function renderBoard(client: CoreClient): Promise<void> {
     drawnKey = key;
     decisionsEl.hidden = decisions.length === 0;
     decisionsEl.innerHTML = `<h2>需要我决定 · 建议区 <span class="muted">${decisions.length}</span></h2>${decisions.map(renderDecision).join('')}`;
+    markFocusedDecisions();
+  };
+  /** 高亮属于被定位工作项的待决定事项（事项列表异步拉取，重画后也要补上） */
+  const markFocusedDecisions = () => {
+    decisionsEl.querySelectorAll<HTMLElement>('[data-work-item]').forEach(element => {
+      element.classList.toggle('focused', element.dataset.workItem === focused);
+    });
   };
   /** 拉取待处理事项；连续的事件只触发一次请求 */
   let refreshTimer: ReturnType<typeof setTimeout> | undefined;
@@ -202,8 +221,55 @@ async function renderBoard(client: CoreClient): Promise<void> {
       : `需要重新连接：${state.reason}`;
   };
 
+  const notice = (text: string) => {
+    const element = document.querySelector('#notice')!;
+    element.textContent = text;
+    setTimeout(() => { if (element.textContent === text) element.textContent = ''; }, 6000);
+  };
+  /**
+   * 定位到深链接指向的工作项：看板只看别的项目时切回全部项目，滚动到它的待决定事项（没有则滚动到卡片）并高亮几秒。
+   * 看板首帧还没到时先记下；看板上没有这个工作项时给出提示。
+   */
+  const locate = (id: string) => {
+    if (!board) {
+      pendingTask = id;
+      return;
+    }
+    const item = board.items.get(id);
+    if (!item) {
+      notice('通知里的任务不在看板上：可能已被清理，或属于另一个核心');
+      return;
+    }
+    if (filter && item.projectId !== filter) {
+      filter = '';
+      document.querySelector<HTMLSelectElement>('#filter')!.value = '';
+      drawDecisions();
+    }
+    focused = id;
+    draw();
+    markFocusedDecisions();
+    const target = decisionsEl.querySelector(`[data-work-item="${CSS.escape(id)}"]`) ?? boardEl.querySelector(`.card[data-id="${CSS.escape(id)}"]`);
+    target?.scrollIntoView({ block: 'center', behavior: 'smooth' });
+    clearTimeout(focusTimer);
+    focusTimer = setTimeout(() => {
+      focused = undefined;
+      draw();
+      markFocusedDecisions();
+    }, 4000);
+  };
+  focusTask = locate;
+
   const live = new LiveBoard(client, {
-    onBoard: next => { board = next; draw(); refreshDecisions(); },
+    onBoard: next => {
+      board = next;
+      draw();
+      refreshDecisions();
+      if (pendingTask) {
+        const id = pendingTask;
+        pendingTask = undefined;
+        locate(id);
+      }
+    },
     onState: state => {
       showState(state);
       // 打开应用时核心没启动，项目列表是空的：连上后补拉一次，否则发布表单无项目可选
@@ -288,12 +354,12 @@ function renderDecision(decision: Decision): string {
   }
   const head = `<div class="title">${escape(decision.title)}</div><div class="muted">工作项：${escape(decision.workItemTitle)}</div>`;
   if (decision.kind === 'clarification') {
-    return `<article class="decision" data-kind="clarification" data-id="${escape(decision.id)}">${head}
+    return `<article class="decision" data-kind="clarification" data-id="${escape(decision.id)}" data-work-item="${escape(decision.workItemId)}">${head}
       <form>${decision.questions.map(question => `<label>${escape(question)}<textarea required></textarea></label>`).join('')}
         <p class="error"></p><div class="actions"><button class="primary" type="submit">提交回答</button></div></form></article>`;
   }
   const actions = decision.kind === 'gate' ? decision.actions : ['approve', 'reject'] as const;
-  return `<article class="decision" data-kind="${decision.kind}" data-id="${escape(decision.id)}">${head}
+  return `<article class="decision" data-kind="${decision.kind}" data-id="${escape(decision.id)}" data-work-item="${escape(decision.workItemId)}">${head}
     ${decision.body ? `<pre class="doc">${escape(decision.body)}</pre>` : ''}
     <textarea name="note" placeholder="说明（可选；要求修改时必填，会交给 Agent）"></textarea>
     <p class="error"></p>
@@ -301,10 +367,11 @@ function renderDecision(decision: Decision): string {
   </article>`;
 }
 
-function renderCard(card: BoardCard, projects: ProjectSummary[]): string {
+/** @param focused 是否为深链接定位的卡片（高亮） */
+function renderCard(card: BoardCard, projects: ProjectSummary[], focused = false): string {
   const project = projects.find(p => p.id === card.projectId)?.name ?? card.projectId;
-  const cls = card.status === 'needs_attention' ? 'attention' : card.status === 'failed' ? 'failed' : '';
-  return `<article class="card ${cls}">
+  const cls = `${card.status === 'needs_attention' ? 'attention' : card.status === 'failed' ? 'failed' : ''}${focused ? ' focused' : ''}`;
+  return `<article class="card ${cls}" data-id="${escape(card.id)}">
     <div class="title">${escape(card.title)}</div>
     <div class="meta"><span class="tag">${escape(project)}</span>${card.stage ? `<span class="tag">${escape(card.stage)}</span>` : ''}${card.owner ? `<span class="tag">负责人：${escape(card.owner)}</span>` : ''}</div>
     ${card.sourceUpdated ? '<div class="blocker">来源已更新：Issue 在开工后有改动，当前仍按开工时的内容执行</div>' : ''}
@@ -317,6 +384,11 @@ function renderCard(card: BoardCard, projects: ProjectSummary[]): string {
 
 /** 启动：有保存的令牌就直接连接，否则显示连接画面 */
 async function boot(): Promise<void> {
+  // 先订阅深链接，冷启动带来的链接会记到 pendingTask，看板就绪后定位
+  void listenTaskLinks(id => {
+    if (focusTask) focusTask(id);
+    else pendingTask = id;
+  }).catch(() => undefined);
   const url = savedCoreUrl();
   const token = await loadToken(url).catch(() => undefined);
   if (token) void renderBoard(new CoreClient(url, token));

@@ -1,7 +1,8 @@
 //! Agent OS 指挥台的 Tauri 外壳。
 //!
 //! 只提供钥匙串读写：管理员令牌存在 macOS 钥匙串里，前端通过下面三个命令读写，
-//! 令牌不会写入任何文件或 localStorage。界面与业务逻辑都在前端（desktop/src）。
+//! 令牌不会写入任何文件或 localStorage；另注册 agent-os:// 深链接（deep-link 插件），
+//! 链接的解析与定位在前端完成。界面与业务逻辑都在前端（desktop/src）。
 
 /// 钥匙串条目的服务名；账户名为核心地址，连接不同核心各存各的令牌
 const KEYCHAIN_SERVICE: &str = "agent-os.task-center";
@@ -38,6 +39,7 @@ fn delete_token(account: String) -> Result<(), String> {
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
+        .plugin(tauri_plugin_deep_link::init())
         .invoke_handler(tauri::generate_handler![save_token, load_token, delete_token])
         .run(tauri::generate_context!())
         .expect("启动 Agent OS 指挥台失败");

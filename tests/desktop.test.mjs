@@ -16,6 +16,8 @@ import { SseParser } from '../desktop/src/sse.ts';
 import { CoreClient } from '../desktop/src/api.ts';
 import { LiveBoard } from '../desktop/src/live-board.ts';
 import { toDecisions } from '../desktop/src/decisions.ts';
+import { parseTaskLink } from '../desktop/src/deep-link.ts';
+import { taskLink } from '../src/task-center/notifier.ts';
 import { ProductFlowExecutor } from '../src/task-center/product.ts';
 
 const project = { id: 'demo', name: '演示项目', workspaceDir: process.cwd(), maxConcurrency: 1, models: {} };
@@ -281,4 +283,24 @@ test('the desktop app never writes the token to localStorage or files', () => {
   assert.ok(!/localStorage|sessionStorage|indexedDB/.test(main));
   const rust = readFileSync('desktop/src-tauri/src/lib.rs', 'utf8');
   assert.ok(/keyring::Entry::new/.test(rust) && !/std::fs/.test(rust), 'the Rust side only talks to the keychain');
+});
+
+test('deep link: agent-os://task/<id> from a notification resolves to the work item; anything else is ignored', () => {
+  const id = '3f2b8c1e-9a4d-4e6f-8b7a-1c2d3e4f5a6b';
+  assert.equal(parseTaskLink(taskLink(id)), id);
+  assert.equal(parseTaskLink(`agent-os://task/${id}/`), id);
+  assert.equal(parseTaskLink(` agent-os://task/${id} `), id);
+  for (const link of [
+    'agent-os://task/', 'agent-os://settings/x', `https://task/${id}`, 'agent-os://task/a/b',
+    'agent-os://task/%3Cscript%3E', 'agent-os://task/x%22onmouseover', 'not a url', '',
+  ]) assert.equal(parseTaskLink(link), undefined, link);
+});
+
+test('the desktop app registers the agent-os scheme and only reads deep links', () => {
+  const conf = JSON.parse(readFileSync('desktop/src-tauri/tauri.conf.json', 'utf8'));
+  assert.deepEqual(conf.plugins['deep-link'].desktop.schemes, ['agent-os']);
+  const capability = JSON.parse(readFileSync('desktop/src-tauri/capabilities/default.json', 'utf8'));
+  // deep-link:default 只允许读取冷启动链接（事件监听来自 core:default），不能在运行时注册 / 注销协议
+  assert.deepEqual(capability.permissions, ['core:default', 'deep-link:default']);
+  assert.ok(/tauri_plugin_deep_link::init\(\)/.test(readFileSync('desktop/src-tauri/src/lib.rs', 'utf8')));
 });

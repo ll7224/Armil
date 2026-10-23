@@ -404,6 +404,28 @@ export interface DiffSummary {
   recordedAt: string;
 }
 
+/** 出站通知的种类：进入「需要我决定」、执行失败、预算耗尽、发布完成 */
+export type NotificationKind = 'decision' | 'failed' | 'budget' | 'released';
+
+/** 一条出站通知；业务键唯一，同一件事只通知一次 */
+export interface Notification {
+  key: string;
+  kind: NotificationKind;
+  projectId: string;
+  workItemId?: string;
+  title: string;
+  /** 正文（Markdown） */
+  body: string;
+  /** 桌面深链接 agent-os://task/<id> */
+  link?: string;
+  status: 'pending' | 'sent' | 'failed';
+  attempts: number;
+  lastError?: string;
+  nextAttemptAt: string;
+  createdAt: string;
+  sentAt?: string;
+}
+
 /** 依赖代理拒绝的一个目标（按尝试汇总） */
 export interface NetworkDenial {
   stageId: string;
@@ -542,6 +564,25 @@ function toScore(row: Row): CandidateScore {
     model: row.model as string,
     promptVersion: row.prompt_version as string,
     createdAt: row.created_at as string,
+  };
+}
+
+/** 数据库行 → Notification */
+function toNotification(row: Row): Notification {
+  return {
+    key: row.key as string,
+    kind: row.kind as NotificationKind,
+    projectId: row.project_id as string,
+    ...(row.work_item_id != null ? { workItemId: row.work_item_id as string } : {}),
+    title: row.title as string,
+    body: row.body as string,
+    ...(row.link != null ? { link: row.link as string } : {}),
+    status: row.status as Notification['status'],
+    attempts: row.attempts as number,
+    ...(row.last_error != null ? { lastError: row.last_error as string } : {}),
+    nextAttemptAt: row.next_attempt_at as string,
+    createdAt: row.created_at as string,
+    ...(row.sent_at != null ? { sentAt: row.sent_at as string } : {}),
   };
 }
 
@@ -1611,6 +1652,56 @@ export class TaskStore {
   /** 数据库完整快照（VACUUM INTO），不阻塞写入 */
   snapshotTo(path: string): void {
     this.db.prepare('VACUUM INTO ?').run(path);
+  }
+
+  /**
+   * 登记一条待发送的通知；同一业务键已登记过时保持原样。
+   * @returns 是否为本次新登记
+   */
+  enqueueNotification(input: Pick<Notification, 'key' | 'kind' | 'projectId' | 'workItemId' | 'title' | 'body' | 'link'>): boolean {
+    const at = new Date(this.now()).toISOString();
+    const { changes } = this.db.prepare(`
+      INSERT INTO notifications (key, kind, project_id, work_item_id, title, body, link, status, next_attempt_at, created_at)
+      VALUES (?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?) ON CONFLICT (key) DO NOTHING
+    `).run(input.key, input.kind, input.projectId, input.workItemId ?? null, input.title, input.body, input.link ?? null, at, at);
+    return changes === 1;
+  }
+
+  getNotification(key: string): Notification | undefined {
+    const row = this.db.prepare('SELECT * FROM notifications WHERE key = ?').get(key) as Row | undefined;
+    return row ? toNotification(row) : undefined;
+  }
+
+  /** 列出通知；dueOnly 时只列到了重试时间的待发送通知 */
+  listNotifications(filter: { dueOnly?: boolean } = {}): Notification[] {
+    const rows = filter.dueOnly
+      ? this.db.prepare(`SELECT * FROM notifications WHERE status = 'pending' AND next_attempt_at <= ? ORDER BY created_at, rowid`).all(new Date(this.now()).toISOString())
+      : this.db.prepare('SELECT * FROM notifications ORDER BY created_at, rowid').all();
+    return (rows as Row[]).map(toNotification);
+  }
+
+  /** 记录一次发送结果：成功记 sent；失败累计次数，未达上限则按 retryAt 重试，达到上限记 failed */
+  recordNotificationAttempt(key: string, outcome: { ok: true } | { ok: false; error: string; retryAt?: string }): void {
+    const at = new Date(this.now()).toISOString();
+    if (outcome.ok) {
+      this.db.prepare(`UPDATE notifications SET status = 'sent', attempts = attempts + 1, last_error = NULL, sent_at = ? WHERE key = ?`).run(at, key);
+      return;
+    }
+    this.db.prepare(`
+      UPDATE notifications SET status = ?, attempts = attempts + 1, last_error = ?, next_attempt_at = COALESCE(?, next_attempt_at) WHERE key = ?
+    `).run(outcome.retryAt ? 'pending' : 'failed', outcome.error, outcome.retryAt ?? null, key);
+  }
+
+  /** 通知器已处理到的事件序号；从未处理过时返回 undefined */
+  notifierCursor(): number | undefined {
+    const row = this.db.prepare('SELECT seq FROM notifier_cursor WHERE id = 1').get() as { seq: number } | undefined;
+    return row?.seq;
+  }
+
+  setNotifierCursor(seq: number): void {
+    this.db.prepare(`
+      INSERT INTO notifier_cursor (id, seq, updated_at) VALUES (1, ?, ?) ON CONFLICT (id) DO UPDATE SET seq = excluded.seq, updated_at = excluded.updated_at
+    `).run(seq, new Date(this.now()).toISOString());
   }
 
   /** 某项目的增量同步游标 */

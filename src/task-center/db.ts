@@ -544,6 +544,35 @@ export const MIGRATIONS: ReadonlyArray<{ version: number; sql: string }> = [
       );
     `,
   },
+  {
+    version: 15,
+    sql: `
+      -- 出站通知：业务键唯一（同一件事只通知一次），发送失败按次数重试
+      CREATE TABLE notifications (
+        key TEXT PRIMARY KEY,
+        kind TEXT NOT NULL CHECK (kind IN ('decision', 'failed', 'budget', 'released')),
+        project_id TEXT NOT NULL,
+        work_item_id TEXT,
+        title TEXT NOT NULL,
+        body TEXT NOT NULL,
+        link TEXT,
+        status TEXT NOT NULL CHECK (status IN ('pending', 'sent', 'failed')),
+        attempts INTEGER NOT NULL DEFAULT 0,
+        last_error TEXT,
+        next_attempt_at TEXT NOT NULL,
+        created_at TEXT NOT NULL,
+        sent_at TEXT
+      );
+      CREATE INDEX notifications_pending ON notifications (status, next_attempt_at);
+
+      -- 通知器已处理到的事件序号：重启后从这里继续，不重发也不漏发
+      CREATE TABLE notifier_cursor (
+        id INTEGER PRIMARY KEY CHECK (id = 1),
+        seq INTEGER NOT NULL,
+        updated_at TEXT NOT NULL
+      );
+    `,
+  },
 ];
 
 /** 当前代码期望的结构版本 */
