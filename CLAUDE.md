@@ -10,6 +10,7 @@
 - `pnpm start:center`（任务中心核心，读 `config/task-center.json`，可用 `TASK_CENTER_CONFIG` 覆盖；模板见 `config/task-center.example.json`；首次启动打印一次管理员令牌）
 - `pnpm center:worker-image`（构建 Docker Worker 镜像 `agent-os-worker:latest`，内置 Claude Code 与 Codex；`executor: "docker"` 时必需）
 - `pnpm center:token rotate`（吊销全部管理员令牌并生成新令牌，核心运行中也立即生效）
+- `pnpm desktop:dev` / `pnpm desktop:build`（macOS 指挥台，Tauri 2，需要 Rust 工具链；产物在 `desktop/src-tauri/target/release/bundle/macos/`）
 - `pnpm build`（TypeScript 编译）
 - `pnpm probe:cli`（CLI 事件流解析与时间线探针）
 
@@ -72,6 +73,16 @@
 - `src/task-center/token-cli.ts` — `center:token rotate` 命令行与令牌一次性打印
 - `src/task-center/api-contract.ts` — 接口契约（`zod/v4`）：请求/响应/事件 Schema 与 OpenAPI 3.1 生成
 - `src/task-center/http.ts` — `/api/v1` HTTP(S) 接口：令牌认证、快照、SSE 事件流（`Last-Event-ID` 补发，缺口返回 `reset`）、发布与查询工作项
+
+### 6. 指挥台桌面端 (`desktop/`，Tauri 2，pnpm workspace 包 `agent-os-desktop`)
+- `desktop/src-tauri/src/lib.rs` — Rust 外壳：只提供 `save_token` / `load_token` / `delete_token` 三个命令读写 macOS 钥匙串（服务名 `agent-os.task-center`，账户为核心地址）
+- `desktop/src/credentials.ts` — 令牌只进钥匙串（浏览器调试时只留内存），核心地址存 localStorage
+- `desktop/src/api.ts` — 核心管理 API 客户端（Bearer 令牌）：健康检查、项目、快照、发布工作项
+- `desktop/src/sse.ts` — 用 fetch 读 SSE（EventSource 不能带 Authorization 头）与增量帧解析
+- `desktop/src/board.ts` — 看板纯函数：快照 + 按序号应用事件（重复/过期事件忽略），卡片的阶段、负责人、阻塞原因、下一步
+- `desktop/src/live-board.ts` — 实时看板：快照 → 带序号订阅 → 断线退避重连，收到 `reset` 重拉快照，令牌无效停止重连
+- `desktop/src/main.ts` — 界面：连接画面、发布表单、跨项目看板；关闭窗口不影响独立运行的核心
+- 核心 `listen.corsOrigins` 默认只放行 `tauri://localhost`、`http://tauri.localhost` 与开发服务器 `http://localhost:1420`
 
 ## 约定
 

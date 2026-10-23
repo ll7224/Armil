@@ -1,6 +1,7 @@
 packages:
   - '.'
   - 'demo-server'
+  - 'desktop'
 
 allowBuilds:
   esbuild: true

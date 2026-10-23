@@ -172,6 +172,11 @@ const TaskCenterConfigSchema = z.object({
     port: z.number().int().min(1).max(65_535).default(7420),
     /** PEM 证书与私钥路径 */
     tls: z.object({ certPath: z.string().min(1), keyPath: z.string().min(1) }).optional(),
+    /**
+     * 允许跨域访问管理 API 的来源：桌面端页面的来源与核心地址不同，浏览器要求 CORS。
+     * 默认只放行 Tauri 应用自身（macOS 为 tauri://localhost，其他平台为 http://tauri.localhost）与本地开发服务器。
+     */
+    corsOrigins: z.array(z.string().min(1)).default(['tauri://localhost', 'http://tauri.localhost', 'http://localhost:1420']),
   }).default({}),
   /** 保留最近多少条看板事件，超出的每小时清理一次 */
   eventRetention: z.number().int().min(100).default(10_000),
