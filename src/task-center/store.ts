@@ -129,16 +129,19 @@ export interface PullRequestRef {
 /** 门禁审批的决定 */
 export type GateDecision = 'approved' | 'rejected' | 'changes_requested' | 'stopped';
 
-/** 门禁审批：方案 / 合并 / 发布三道门，首版实现合并门禁 */
+/** 门禁审批：方案 / 合并 / 发布三道门，首版实现合并与发布门禁 */
 export interface GateApproval {
   id: string;
   projectId: string;
   workItemId: string;
   stageId: string;
-  gate: 'merge';
-  /** 审批对象，合并门禁为 PR 编号、地址与头提交 */
-  subject: { prNumber: number; prUrl: string; headSha: string };
-  /** 对象版本（合并门禁即头提交）；对象变化后旧审批作废 */
+  gate: 'merge' | 'release';
+  /**
+   * 审批对象：合并门禁为 { prNumber, prUrl, headSha }；
+   * 发布门禁为 { mergedSha, environment, workflow, workflowSha, inputs, prNumber? }
+   */
+  subject: Record<string, unknown>;
+  /** 对象版本（合并门禁为头提交；发布门禁为合并提交 + 环境 + 流水线配置）；对象变化后旧审批作废 */
   objectVersion: string;
   /** 给管理员看的证据：CI 结论、测试结果、修复轮次等 */
   evidence: Record<string, unknown>;
@@ -186,7 +189,7 @@ export interface ExternalOperation {
   /** 业务键：工作项:阶段:尝试:操作 */
   key: string;
   workItemId: string;
-  kind: 'push' | 'pull_request' | 'merge';
+  kind: 'push' | 'pull_request' | 'merge' | 'release';
   /** pending：已决定要做、结果未确认；done：已确认完成 */
   status: 'pending' | 'done';
   result?: Record<string, unknown>;
@@ -793,6 +796,11 @@ export class TaskStore {
     });
   }
 
+  /** 作废某阶段全部已批准的审批（阶段遇到需要人处理的情况时调用，避免旧批准把阶段反复放回就绪） */
+  voidApprovedGates(stageId: string, reason: string): void {
+    for (const gate of this.listGates({ stageId, status: 'approved' })) this.voidGate(gate.id, reason);
+  }
+
   getGate(id: string): GateApproval | undefined {
     const row = this.db.prepare('SELECT * FROM gate_approvals WHERE id = ?').get(id) as Row | undefined;
     return row ? toGate(row) : undefined;
@@ -880,6 +888,13 @@ export class TaskStore {
       createdAt: row.created_at as string,
       updatedAt: row.updated_at as string,
     };
+  }
+
+  /** 某工作项某类外部操作的全部记录，按创建顺序 */
+  listOperations(workItemId: string, kind: ExternalOperation['kind']): ExternalOperation[] {
+    const rows = this.db.prepare('SELECT key FROM external_operations WHERE work_item_id = ? AND kind = ? ORDER BY created_at, rowid')
+      .all(workItemId, kind) as Array<{ key: string }>;
+    return rows.map(row => this.getOperation(row.key)!);
   }
 
   /** 写入或更新外部操作记录：开始时记 pending，确认完成后记 done 并附结果 */

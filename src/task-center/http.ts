@@ -210,6 +210,10 @@ export function createTaskCenterHandler(deps: TaskCenterApiDeps): RequestListene
       const existing = store.getGate(id);
       if (!existing) throw new HttpError(404, `门禁审批不存在: ${id}`);
       if (existing.status !== 'pending') throw new HttpError(409, `门禁审批已${GATE_STATUS_TEXT[existing.status]}，不能再作决定`);
+      // 发布门禁时代码已经合并，「要求修改」没有可退回的研发轮次；需要改代码时请另开工作项
+      if (existing.gate === 'release' && gateDecision[2] === 'request-changes') {
+        throw new HttpError(400, '发布门禁不支持「要求修改」：代码已合并，请拒绝或停止后另开工作项');
+      }
       const raw = req.headers['content-length'] === '0' || !req.headers['content-type'] ? {} : await readJson(req);
       const parsed = GateDecisionSchema.safeParse(raw);
       if (!parsed.success) throw new HttpError(400, parsed.error.issues.map(issue => issue.message).join('；'));

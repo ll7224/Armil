@@ -60,6 +60,33 @@ export interface PullRequestState {
   nodeId?: string;
 }
 
+/** 仓库里的一个工作流 */
+export interface WorkflowInfo {
+  /** 例如 .github/workflows/release.yml */
+  path: string;
+  name: string;
+}
+
+/** 工作流文件内容与其 blob sha（用作流水线配置的版本） */
+export interface WorkflowFile {
+  content: string;
+  sha: string;
+}
+
+/** 一次工作流运行 */
+export interface WorkflowRun {
+  id: number;
+  url: string;
+  /** queued / in_progress / completed 等 */
+  status: string;
+  /** 结束后为 success / failure / cancelled 等 */
+  conclusion: string | null;
+  headSha: string;
+  createdAt: string;
+  /** 触发者登录名（App 触发时为 <slug>[bot]） */
+  actor?: string;
+}
+
 /** 合并方式 */
 export type MergeMethod = 'merge' | 'squash' | 'rebase';
 
@@ -73,6 +100,15 @@ export interface CodeHost {
    * @returns 合并产生的提交
    */
   mergePullRequest(repo: RepoRef, number: number, expectedHeadSha: string, method: MergeMethod): Promise<{ sha: string }>;
+  /** 列出仓库的全部工作流 */
+  listWorkflows(repo: RepoRef): Promise<WorkflowInfo[]>;
+  /** 读取某个引用上的工作流文件；不存在返回 undefined */
+  getWorkflowFile(repo: RepoRef, path: string, ref: string): Promise<WorkflowFile | undefined>;
+  /** 手动触发工作流（workflow_dispatch） */
+  dispatchWorkflow(repo: RepoRef, workflow: string, ref: string, inputs: Record<string, string>): Promise<void>;
+  /** 某工作流在某时间之后由手动触发产生的运行，新的在前 */
+  listDispatchRuns(repo: RepoRef, workflow: string, createdAfter: string): Promise<WorkflowRun[]>;
+  getWorkflowRun(repo: RepoRef, runId: number): Promise<WorkflowRun>;
   /** 某提交上全部 CI 检查的当前状态（GitHub 上即 check runs） */
   ciStatus(repo: RepoRef, sha: string): Promise<CiStatus>;
   /** 远端分支当前指向的提交；分支不存在返回 undefined */
@@ -102,6 +138,19 @@ export interface GitHubAppOptions {
 }
 
 const base64url = (input: string | Buffer) => Buffer.from(input).toString('base64url');
+
+/** GitHub 工作流运行的原始字段 */
+interface GitHubRun {
+  id: number; html_url: string; status: string; conclusion: string | null; head_sha: string; created_at: string;
+  triggering_actor?: { login: string };
+}
+
+function toRun(run: GitHubRun): WorkflowRun {
+  return {
+    id: run.id, url: run.html_url, status: run.status, conclusion: run.conclusion, headSha: run.head_sha, createdAt: run.created_at,
+    ...(run.triggering_actor ? { actor: run.triggering_actor.login } : {}),
+  };
+}
 
 export class GitHubAppCodeHost implements CodeHost {
   /** 安装令牌缓存：owner/repo → 令牌与过期时间 */
@@ -169,6 +218,35 @@ export class GitHubAppCodeHost implements CodeHost {
       conclusion: run.status === 'completed' ? (run.conclusion ?? 'failure') : 'pending',
       url: run.details_url ?? run.html_url,
     })));
+  }
+
+  async listWorkflows(repo: RepoRef): Promise<WorkflowInfo[]> {
+    const { data } = await this.repoApi<{ workflows: Array<{ path: string; name: string }> }>(repo, 'GET', '/actions/workflows?per_page=100');
+    return (data?.workflows ?? []).map(workflow => ({ path: workflow.path, name: workflow.name }));
+  }
+
+  async getWorkflowFile(repo: RepoRef, path: string, ref: string): Promise<WorkflowFile | undefined> {
+    const { status, data } = await this.repoApi<{ content: string; encoding: string; sha: string }>(
+      repo, 'GET', `/contents/${path.split('/').map(encodeURIComponent).join('/')}?ref=${encodeURIComponent(ref)}`,
+    );
+    if (status === 404) return undefined;
+    return { content: Buffer.from(data.content, data.encoding === 'base64' ? 'base64' : 'utf8').toString('utf8'), sha: data.sha };
+  }
+
+  async dispatchWorkflow(repo: RepoRef, workflow: string, ref: string, inputs: Record<string, string>): Promise<void> {
+    await this.repoApi(repo, 'POST', `/actions/workflows/${encodeURIComponent(workflow)}/dispatches`, { ref, inputs });
+  }
+
+  async listDispatchRuns(repo: RepoRef, workflow: string, createdAfter: string): Promise<WorkflowRun[]> {
+    const { data } = await this.repoApi<{ workflow_runs: GitHubRun[] }>(
+      repo, 'GET', `/actions/workflows/${encodeURIComponent(workflow)}/runs?event=workflow_dispatch&per_page=20&created=${encodeURIComponent(`>=${createdAfter}`)}`,
+    );
+    return (data?.workflow_runs ?? []).map(toRun);
+  }
+
+  async getWorkflowRun(repo: RepoRef, runId: number): Promise<WorkflowRun> {
+    const { data } = await this.repoApi<GitHubRun>(repo, 'GET', `/actions/runs/${runId}`);
+    return toRun(data);
   }
 
   async getPullRequest(repo: RepoRef, number: number): Promise<PullRequestState> {

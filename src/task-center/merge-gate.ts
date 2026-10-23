@@ -45,7 +45,12 @@ export class MergeGateExecutor implements StageExecutor {
 
     const pr = await codeHost.getPullRequest(repo, ref.number);
     if (pr.merged) return this.recordMerged(workItem, stage, pr, pr.mergeCommitSha ?? '');
-    if (pr.state === 'closed') return { output: '', needsAttention: `PR #${pr.number} 已在流程之外被关闭，无法合并` };
+    if (pr.state === 'closed') {
+      const reason = `PR #${pr.number} 已在流程之外被关闭，无法合并`;
+      // 作废已有批准，否则阶段一落到待人处理就会被旧批准放回就绪，反复读取同一个已关闭的 PR
+      store.voidApprovedGates(stage.id, `${reason}，批准作废`);
+      return { output: '', needsAttention: reason };
+    }
     if (pr.headSha !== ref.headSha) {
       // 有人在流程之外推送：记下新的头提交，旧版本的审批随即作废
       store.setPullRequest(workItem.id, { ...ref, headSha: pr.headSha });

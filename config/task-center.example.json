@@ -104,6 +104,16 @@
         "pollIntervalMs": 15000,
         "timeoutMs": 1800000,
         "noChecksGraceMs": 120000
+      },
+      "release": {
+        "workflow": "release.yml",
+        "ref": "main",
+        "environment": "production",
+        "inputs": {
+          "ref": "{{mergedSha}}"
+        },
+        "verifyTimeoutMs": 3600000,
+        "pollIntervalMs": 15000
       }
     },
     {

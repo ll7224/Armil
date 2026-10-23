@@ -65,6 +65,24 @@ const ProjectSchema = z.object({
     /** 受保护路径：改动一律需要人工批准，默认是 CI 配置 */
     protectedPaths: z.array(z.string().min(1)).default(['.github/workflows/**', '.github/actions/**']),
   }).default({}),
+  /**
+   * 生产发布流水线；未配置时合并后即结束，不发布。
+   * 发布工作流必须只能手动触发（workflow_dispatch），且仓库里不能有推送时自动发布的工作流，否则发布阶段拒绝执行。
+   */
+  release: z.object({
+    /** 发布工作流文件名（.github/workflows/ 下），例如 release.yml */
+    workflow: z.string().regex(/^[\w.-]+\.ya?ml$/, '发布工作流应为 .github/workflows/ 下的文件名，例如 release.yml'),
+    /** 触发工作流的分支 */
+    ref: z.string().min(1).default('main'),
+    /** 目标环境名，绑定在发布审批上 */
+    environment: z.string().min(1).default('production'),
+    /** 传给工作流的输入；值里的 {{mergedSha}} 会替换为合并提交，便于工作流检出被批准的那个提交 */
+    inputs: z.record(z.string(), z.string()).default({}),
+    /** 等待发布运行结束的上限，默认 60 分钟 */
+    verifyTimeoutMs: z.number().int().min(10_000).default(60 * 60_000),
+    /** 查询发布运行状态的间隔 */
+    pollIntervalMs: z.number().int().min(1_000).default(15_000),
+  }).optional(),
   /** CI / 预览核对阶段的轮询设置 */
   ci: z.object({
     /** 两次查询 CI 状态的间隔 */
@@ -118,7 +136,7 @@ export const NATIVE_ENGINE_PROVIDER: Record<Exclude<AgentEngine, 'direct' | 'cor
 export const DIRECT_ONLY_CAPABILITIES = new Set(['classify']);
 
 /** 由核心内置执行的能力：配置里的 Agent 不能声明这些能力 */
-export const CORE_CAPABILITIES = new Set(['deliver', 'ci', 'merge']);
+export const CORE_CAPABILITIES = new Set(['deliver', 'ci', 'merge', 'release']);
 
 /** 可配置的 Agent 定义；每次执行都是独立实例，不共享其他任务的 CLI 会话 */
 const AgentSchema = z.object({
