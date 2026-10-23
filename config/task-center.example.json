@@ -33,6 +33,14 @@
   },
   "maxStageAttempts": 3,
   "maxRepairRounds": 2,
+  "retention": {
+    "branchDays": 7,
+    "worktreeDays": 3,
+    "worktreeDiskLimitGb": 20,
+    "logDays": 30,
+    "snapshotKeep": 7,
+    "sweepIntervalMs": 3600000
+  },
   "eventRetention": 10000,
   "budget": {
     "globalLimitUsd": 50

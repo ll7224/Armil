@@ -206,6 +206,23 @@ const TaskCenterConfigSchema = z.object({
      */
     corsOrigins: z.array(z.string().min(1)).default(['tauri://localhost', 'http://tauri.localhost', 'http://localhost:1420']),
   }).default({}),
+  /**
+   * 清理与保留策略（天数均可调整）。清理操作按业务键记录，重启后重放不会重复执行或出错。
+   */
+  retention: z.object({
+    /** 任务被停止或拒绝后，关闭草稿 PR，远端分支保留这么多天后删除 */
+    branchDays: z.number().min(0).default(7),
+    /** 任务结束后 worktree 保留天数；删除前把提交与 diff 摘要存入数据库 */
+    worktreeDays: z.number().min(0).default(3),
+    /** worktree 总大小超过此值（GB）时，从最早结束的任务开始提前清理；缺省不按磁盘清理 */
+    worktreeDiskLimitGb: z.number().positive().optional(),
+    /** 执行日志：阶段结束后压缩，保留这么多天 */
+    logDays: z.number().min(0).default(30),
+    /** 数据库每日快照保留份数 */
+    snapshotKeep: z.number().int().min(1).default(7),
+    /** 清理检查的周期 */
+    sweepIntervalMs: z.number().int().min(60_000).default(60 * 60_000),
+  }).default({}),
   /** 保留最近多少条看板事件，超出的每小时清理一次 */
   eventRetention: z.number().int().min(100).default(10_000),
   /** 数据库与备份所在目录 */

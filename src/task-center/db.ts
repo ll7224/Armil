@@ -506,6 +506,44 @@ export const MIGRATIONS: ReadonlyArray<{ version: number; sql: string }> = [
       );
     `,
   },
+  {
+    version: 14,
+    sql: `
+      -- 工作项结束时间（清理按它计时）；被管理员停止或拒绝的时间与原因（据此关闭 PR、删除分支）
+      ALTER TABLE work_items ADD COLUMN ended_at TEXT;
+      ALTER TABLE work_items ADD COLUMN stopped_at TEXT;
+      ALTER TABLE work_items ADD COLUMN stop_reason TEXT;
+      UPDATE work_items SET ended_at = updated_at WHERE status IN ('completed', 'failed');
+
+      -- 清理操作：业务键唯一（种类:工作项），到期后执行，执行本身幂等，重启后重放不会出错
+      CREATE TABLE cleanup_tasks (
+        key TEXT PRIMARY KEY,
+        work_item_id TEXT NOT NULL REFERENCES work_items (id),
+        kind TEXT NOT NULL CHECK (kind IN ('close_pr', 'delete_branch', 'remove_worktrees')),
+        due_at TEXT NOT NULL,
+        status TEXT NOT NULL CHECK (status IN ('pending', 'done')),
+        attempts INTEGER NOT NULL DEFAULT 0,
+        last_error TEXT,
+        -- 执行进度与结果（JSON），例如已发过关闭说明
+        result TEXT,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      );
+      CREATE INDEX cleanup_tasks_due ON cleanup_tasks (status, due_at);
+
+      -- 工作项的提交与 diff 摘要：worktree 删除后仍可查看，永久保存
+      CREATE TABLE work_item_diffs (
+        work_item_id TEXT PRIMARY KEY REFERENCES work_items (id),
+        branch TEXT NOT NULL,
+        base TEXT NOT NULL,
+        head TEXT NOT NULL,
+        commits TEXT NOT NULL,
+        files TEXT NOT NULL,
+        stat TEXT NOT NULL,
+        recorded_at TEXT NOT NULL
+      );
+    `,
+  },
 ];
 
 /** 当前代码期望的结构版本 */

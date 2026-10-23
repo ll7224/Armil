@@ -29,6 +29,7 @@ import { createMockExecutor, RoutingExecutor } from './executor.js';
 import { createTaskCenterServer } from './http.js';
 import { createModelProxyServer, ModelAccessRegistry } from './model-proxy.js';
 import { IssueIntake } from './intake.js';
+import { RetentionService } from './retention.js';
 import { ProductFlowExecutor } from './product.js';
 import { TaskScheduler } from './scheduler.js';
 import { TaskStore } from './store.js';
@@ -118,6 +119,11 @@ const intake = new IssueIntake({
   modelAccess: { registry: modelAccess, anthropicBaseUrl: `${proxyOrigin}/anthropic`, openaiBaseUrl: `${proxyOrigin}/openai/v1` },
   onError: (projectId, error) => console.error(`[task-center] 项目 ${projectId} 的 Issue 收录失败`, error),
 });
+/** 清理与保留：关闭停止任务的 PR、按期删除分支与 worktree、压缩日志、每日数据库快照 */
+const retention = new RetentionService({
+  store, workspaces, codeHost, projects: config.projects, retention: config.retention, dataDir: config.dataDir,
+  onError: error => console.error('[task-center] 清理失败', error),
+});
 const server = createTaskCenterServer({
   store, tokens, projects: config.projects, ledger,
   syncIssues: projectId => intake.syncProject(projectId),
@@ -156,6 +162,7 @@ server.listen(config.listen.port, config.listen.host, () => {
 });
 scheduler.start();
 intake.start();
+retention.start();
 /** 锁心跳：与续租同频；发现锁被接管则立即停机，避免两个核心同时调度 */
 const lockHeartbeat = setInterval(() => {
   if (lock.heartbeat()) return;
@@ -174,6 +181,7 @@ async function shutdown(signal: string): Promise<void> {
   clearInterval(lockHeartbeat);
   clearInterval(dockerTimer);
   intake.stop();
+  retention.stop();
   server.close();
   server.closeAllConnections();
   proxy.close();
