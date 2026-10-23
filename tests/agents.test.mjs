@@ -120,7 +120,7 @@ test('manual tasks are classified by the direct agent and routed to the right te
     ['product-analysis', 'completed', ['classify@classifier', 'product@pm']],
   ]);
   const ambiguous = WorkItemDetailSchema.parse({
-    ...store.getWorkItem(items[1].id), stages: store.listStageTasks(items[1].id), escalations: [], gates: [], artifacts: [], networkDenials: [],
+    ...store.getWorkItem(items[1].id), stages: store.listStageTasks(items[1].id), escalations: [], gates: [], artifacts: [], networkDenials: [], cleanups: [],
   });
   assert.deepEqual(ambiguous.classification.openQuestions, ['搜什么？']);
   assert.equal(ambiguous.stages[0].result, 'feature/ambiguous：做个更好用的搜索');

@@ -161,6 +161,7 @@ export function createTaskCenterHandler(deps: TaskCenterApiDeps): RequestListene
   const workItemView = (id: string) => {
     const workItem = store.getWorkItem(id);
     if (!workItem) throw new HttpError(404, `工作项不存在: ${id}`);
+    const diffSummary = store.getDiffSummary(id);
     return {
       ...workItem,
       stages: store.listStageTasks(id),
@@ -168,6 +169,8 @@ export function createTaskCenterHandler(deps: TaskCenterApiDeps): RequestListene
       gates: store.listGates({ workItemId: id }),
       artifacts: store.listArtifacts({ workItemId: id }),
       networkDenials: store.listNetworkDenials(id),
+      ...(diffSummary ? { diffSummary } : {}),
+      cleanups: store.listCleanups({ workItemId: id }),
     };
   };
 

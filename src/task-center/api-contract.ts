@@ -53,6 +53,9 @@ export const WorkItemSchema = z.object({
     sourceVersion: z.string().describe('生成工作项时的源版本'),
   }).optional().describe('来源 Issue；手动发布的工作项没有'),
   sourceUpdatedAt: z.string().optional().describe('「来源已更新」：开工后来源 Issue 有变化的时间；工作项的输入保持开工时的快照'),
+  endedAt: z.string().optional().describe('进入终态的时间；清理按它计时'),
+  stoppedAt: z.string().optional().describe('被管理员停止或拒绝的时间；据此关闭草稿 PR、按期删除远端分支'),
+  stopReason: z.string().optional(),
   createdAt: z.string(),
   updatedAt: z.string(),
 }).meta({ id: 'WorkItem' });
@@ -248,6 +251,32 @@ export const GateDecisionSchema = z.object({
   note: z.string().trim().max(4_000).optional().describe('说明；要求修改时会作为反馈写进下一轮研发的提示词'),
 }).meta({ id: 'GateDecision' });
 
+/** 工作项的提交与 diff 摘要：worktree 删除后仍可查看 */
+export const DiffSummarySchema = z.object({
+  workItemId: z.string(),
+  branch: z.string(),
+  base: z.string(),
+  head: z.string(),
+  commits: z.array(z.object({ sha: z.string(), subject: z.string() })),
+  files: z.array(z.object({ status: z.string(), path: z.string() })),
+  stat: z.string().describe('git diff --stat 的输出'),
+  recordedAt: z.string(),
+}).meta({ id: 'DiffSummary' });
+
+/** 清理操作：业务键为「种类:工作项」 */
+export const CleanupTaskSchema = z.object({
+  key: z.string(),
+  workItemId: z.string(),
+  kind: z.enum(['close_pr', 'delete_branch', 'remove_worktrees']),
+  dueAt: z.string(),
+  status: z.enum(['pending', 'done']),
+  attempts: z.number().int().describe('失败次数'),
+  lastError: z.string().optional(),
+  result: z.record(z.string(), z.unknown()).optional(),
+  createdAt: z.string(),
+  updatedAt: z.string(),
+}).meta({ id: 'CleanupTask' });
+
 /** 工作项详情：带全部阶段、越界请求、门禁审批与网络拒绝记录 */
 export const WorkItemDetailSchema = WorkItemSchema.extend({
   stages: z.array(StageTaskSchema),
@@ -255,6 +284,8 @@ export const WorkItemDetailSchema = WorkItemSchema.extend({
   gates: z.array(GateApprovalSchema),
   artifacts: z.array(ProductArtifactSchema).describe('产品阶段的方案与澄清，按创建顺序'),
   networkDenials: z.array(NetworkDenialSchema),
+  diffSummary: DiffSummarySchema.optional().describe('工作项结束后记录；worktree 删除后仍可查看'),
+  cleanups: z.array(CleanupTaskSchema),
 }).meta({ id: 'WorkItemDetail' });
 
 export const ProjectSummarySchema = z.object({
@@ -334,7 +365,7 @@ const SCHEMAS = [
   ProjectSummarySchema, SnapshotSchema, ProjectUsageSchema, StageLogSchema, TokenSchema,
   EscalationSchema, NetworkDenialSchema, EscalationDecisionSchema, GateApprovalSchema, GateDecisionSchema,
   ProductArtifactSchema, ClarificationAnswerSchema, CandidateScoreSchema, IssueCandidateSchema, CandidateDecisionSchema,
-  IntakeStateSchema, IntakeReportSchema, ThresholdConfirmSchema,
+  IntakeStateSchema, IntakeReportSchema, ThresholdConfirmSchema, DiffSummarySchema, CleanupTaskSchema,
   TaskEventSchema, ResetEventSchema,
 ];
 

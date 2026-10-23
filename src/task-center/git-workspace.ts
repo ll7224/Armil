@@ -11,7 +11,7 @@
  */
 import { execFile } from 'node:child_process';
 import { existsSync } from 'node:fs';
-import { mkdir, realpath } from 'node:fs/promises';
+import { lstat, mkdir, readdir, realpath, rm } from 'node:fs/promises';
 import { join } from 'node:path';
 
 /** 执行 git 命令；失败时抛出带 stderr 的错误 */
@@ -186,6 +186,51 @@ export class GitWorkspaces {
     return lines;
   }
 
+  /** 某工作项全部 worktree 所在目录 */
+  worktreeDir(workItemId: string): string {
+    return join(this.dataDir, 'worktrees', workItemId);
+  }
+
+  /**
+   * 工作项的提交与 diff 摘要（从镜像读取，不依赖 worktree）。
+   * @returns 镜像或分支不存在（工作项没有代码）时返回 undefined
+   */
+  async diffSummary(projectId: string, workItemId: string): Promise<{
+    branch: string; base: string; head: string; commits: WorktreeCommit[]; files: ChangedFile[]; stat: string;
+  } | undefined> {
+    if (!existsSync(this.mirrorPath(projectId))) return undefined;
+    const range = await this.deliveryRange(projectId, workItemId).catch(() => undefined);
+    if (!range) return undefined;
+    const stat = range.base === range.head ? '' : (await git(['diff', '--stat', '--no-color', range.base, range.head], range.mirror)).trimEnd();
+    return {
+      branch: range.branch, base: range.base, head: range.head,
+      commits: await this.commitsInRange(range), files: await this.changedFiles(range), stat,
+    };
+  }
+
+  /**
+   * 删除工作项的全部 worktree（分支与提交仍保留在镜像中）。重复调用无副作用。
+   * @returns 是否实际删除了目录
+   */
+  async removeWorkItemWorktrees(projectId: string, workItemId: string): Promise<boolean> {
+    const dir = this.worktreeDir(workItemId);
+    if (!existsSync(dir)) return false;
+    const mirror = this.mirrorPath(projectId);
+    if (existsSync(mirror)) {
+      for (const entry of await readdir(dir)) {
+        await git(['worktree', 'remove', '--force', join(dir, entry)], mirror).catch(() => undefined);
+      }
+    }
+    await rm(dir, { recursive: true, force: true });
+    if (existsSync(mirror)) await git(['worktree', 'prune'], mirror);
+    return true;
+  }
+
+  /** 全部 worktree 占用的字节数 */
+  async worktreesSize(): Promise<number> {
+    return directorySize(join(this.dataDir, 'worktrees'));
+  }
+
   /** 移除检出了该分支的所有 worktree（上一次尝试留下的），并清理失效记录 */
   private async removeWorktreesOf(mirror: string, branch: string): Promise<void> {
     const listing = await git(['worktree', 'list', '--porcelain'], mirror);
@@ -196,4 +241,16 @@ export class GitWorkspaces {
     }
     await git(['worktree', 'prune'], mirror);
   }
+}
+
+/** 目录总大小（字节），不跟随符号链接；目录不存在时为 0 */
+export async function directorySize(dir: string): Promise<number> {
+  if (!existsSync(dir)) return 0;
+  let total = 0;
+  for (const entry of await readdir(dir, { withFileTypes: true })) {
+    const path = join(dir, entry.name);
+    if (entry.isDirectory()) total += await directorySize(path);
+    else total += (await lstat(path)).size;
+  }
+  return total;
 }

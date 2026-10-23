@@ -142,6 +142,12 @@ export interface CodeHost {
   findOpenPullRequest(repo: RepoRef, branch: string): Promise<PullRequestInfo | undefined>;
   createDraftPullRequest(repo: RepoRef, input: { branch: string; base: string; title: string; body: string }): Promise<PullRequestInfo>;
   updatePullRequest(repo: RepoRef, number: number, input: { title: string; body: string }): Promise<PullRequestInfo>;
+  /** 在 PR 下发表评论（用于说明关闭原因） */
+  commentOnPullRequest(repo: RepoRef, number: number, body: string): Promise<void>;
+  /** 关闭 PR（不合并） */
+  closePullRequest(repo: RepoRef, number: number): Promise<void>;
+  /** 删除远端分支；分支已不存在时视为成功 */
+  deleteBranch(repo: RepoRef, branch: string): Promise<void>;
 }
 
 /** GitHub API 返回非 2xx 时抛出 */
@@ -381,6 +387,24 @@ export class GitHubAppCodeHost implements CodeHost {
   async updatePullRequest(repo: RepoRef, number: number, input: { title: string; body: string }): Promise<PullRequestInfo> {
     const { data } = await this.repoApi<{ number: number; html_url: string }>(repo, 'PATCH', `/pulls/${number}`, input);
     return { number: data.number, url: data.html_url };
+  }
+
+  async commentOnPullRequest(repo: RepoRef, number: number, body: string): Promise<void> {
+    // PR 的普通评论走 Issue 评论接口
+    await this.repoApi(repo, 'POST', `/issues/${number}/comments`, { body });
+  }
+
+  async closePullRequest(repo: RepoRef, number: number): Promise<void> {
+    await this.repoApi(repo, 'PATCH', `/pulls/${number}`, { state: 'closed' });
+  }
+
+  async deleteBranch(repo: RepoRef, branch: string): Promise<void> {
+    try {
+      // 404 由 api 直接返回；分支不存在时 GitHub 返回 422 Reference does not exist，同样视为已删除
+      await this.repoApi(repo, 'DELETE', `/git/refs/heads/${branch}`);
+    } catch (error) {
+      if (!(error instanceof CodeHostError && error.status === 422)) throw error;
+    }
   }
 }
 

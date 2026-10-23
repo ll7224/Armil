@@ -62,6 +62,11 @@ export interface WorkItem {
   source?: WorkItemSource;
   /** 「来源已更新」：开工后来源 Issue 有变化的时间；只是标记，不改变工作项的输入 */
   sourceUpdatedAt?: string;
+  /** 进入终态（completed / failed）的时间；清理按它计时 */
+  endedAt?: string;
+  /** 被管理员停止或拒绝的时间与原因；据此关闭草稿 PR、按期删除远端分支 */
+  stoppedAt?: string;
+  stopReason?: string;
   /** ISO 8601 时间 */
   createdAt: string;
   updatedAt: string;
@@ -367,6 +372,38 @@ export interface IntakeState {
   updatedAt: string;
 }
 
+/** 清理操作的种类：关闭草稿 PR、删除远端分支、删除 worktree */
+export type CleanupKind = 'close_pr' | 'delete_branch' | 'remove_worktrees';
+
+/** 一条清理操作；业务键为「种类:工作项」，重复登记不会产生第二条 */
+export interface CleanupTask {
+  key: string;
+  workItemId: string;
+  kind: CleanupKind;
+  /** 到期时间（ISO 8601），到期后才执行 */
+  dueAt: string;
+  status: 'pending' | 'done';
+  attempts: number;
+  lastError?: string;
+  /** 执行进度与结果 */
+  result?: Record<string, unknown>;
+  createdAt: string;
+  updatedAt: string;
+}
+
+/** 工作项的提交与 diff 摘要，worktree 删除后仍可查看 */
+export interface DiffSummary {
+  workItemId: string;
+  branch: string;
+  base: string;
+  head: string;
+  commits: Array<{ sha: string; subject: string }>;
+  files: Array<{ status: string; path: string }>;
+  /** git diff --stat 的输出 */
+  stat: string;
+  recordedAt: string;
+}
+
 /** 依赖代理拒绝的一个目标（按尝试汇总） */
 export interface NetworkDenial {
   stageId: string;
@@ -428,6 +465,9 @@ function toWorkItem(row: Row): WorkItem {
     ...(row.approved_plan_id != null ? { approvedPlanId: row.approved_plan_id as string } : {}),
     ...(row.source != null ? { source: JSON.parse(row.source as string) as WorkItemSource } : {}),
     ...(row.source_updated_at != null ? { sourceUpdatedAt: row.source_updated_at as string } : {}),
+    ...(row.ended_at != null ? { endedAt: row.ended_at as string } : {}),
+    ...(row.stopped_at != null ? { stoppedAt: row.stopped_at as string } : {}),
+    ...(row.stop_reason != null ? { stopReason: row.stop_reason as string } : {}),
     createdAt: row.created_at as string,
     updatedAt: row.updated_at as string,
   };
@@ -502,6 +542,22 @@ function toScore(row: Row): CandidateScore {
     model: row.model as string,
     promptVersion: row.prompt_version as string,
     createdAt: row.created_at as string,
+  };
+}
+
+/** 数据库行 → CleanupTask */
+function toCleanup(row: Row): CleanupTask {
+  return {
+    key: row.key as string,
+    workItemId: row.work_item_id as string,
+    kind: row.kind as CleanupKind,
+    dueAt: row.due_at as string,
+    status: row.status as CleanupTask['status'],
+    attempts: row.attempts as number,
+    ...(row.last_error != null ? { lastError: row.last_error as string } : {}),
+    ...(row.result != null ? { result: JSON.parse(row.result as string) as Record<string, unknown> } : {}),
+    createdAt: row.created_at as string,
+    updatedAt: row.updated_at as string,
   };
 }
 
@@ -821,7 +877,7 @@ export class TaskStore {
         UPDATE stage_tasks SET status = 'failed', error = ?, attention_reason = NULL, updated_at = ? WHERE id = ?
       `).run(reason, at, stage.id);
       this.appendEvent('stage_task.updated', { stageTask: this.getStageTask(stage.id)! }, at);
-      this.setWorkItemStatus(stage.workItemId, 'failed', at);
+      this.stopWorkItem(stage.workItemId, reason, at);
       return;
     }
     // 自动修复达上限后管理员批准继续：计数清零，退回研发再来一轮
@@ -1068,7 +1124,7 @@ export class TaskStore {
       const reason = `${gate.status === 'rejected' ? `${GATE_NAMES[gate.gate]}被拒绝` : '管理员停止了任务'}${note}`;
       this.db.prepare(`UPDATE stage_tasks SET status = 'failed', error = ?, attention_reason = NULL, updated_at = ? WHERE id = ?`).run(reason, at, stage.id);
       this.appendEvent('stage_task.updated', { stageTask: this.getStageTask(stage.id)! }, at);
-      this.setWorkItemStatus(stage.workItemId, 'failed', at);
+      this.stopWorkItem(stage.workItemId, reason, at);
     }
   }
 
@@ -1199,7 +1255,7 @@ export class TaskStore {
       const reason = `${gate.status === 'rejected' ? '方案审核被拒绝' : '管理员停止了任务'}${note}`;
       this.db.prepare(`UPDATE stage_tasks SET status = 'failed', error = ?, attention_reason = NULL, updated_at = ? WHERE id = ?`).run(reason, at, stage.id);
       this.appendEvent('stage_task.updated', { stageTask: this.getStageTask(stage.id)! }, at);
-      this.setWorkItemStatus(stage.workItemId, 'failed', at);
+      this.stopWorkItem(stage.workItemId, reason, at);
     }
   }
 
@@ -1480,6 +1536,83 @@ export class TaskStore {
     return row.n;
   }
 
+  /** 已结束（completed / failed）的工作项，最早结束的在前 */
+  listEndedWorkItems(): WorkItem[] {
+    const rows = this.db.prepare(`SELECT * FROM work_items WHERE status IN ('completed', 'failed') ORDER BY ended_at, rowid`).all() as Row[];
+    return rows.map(toWorkItem);
+  }
+
+  /** 登记一条清理操作；同一业务键已登记过时保持原样（重放安全） */
+  scheduleCleanup(input: Pick<CleanupTask, 'workItemId' | 'kind' | 'dueAt'>): CleanupTask {
+    const at = new Date(this.now()).toISOString();
+    const key = `${input.kind}:${input.workItemId}`;
+    this.db.prepare(`
+      INSERT INTO cleanup_tasks (key, work_item_id, kind, due_at, status, created_at, updated_at) VALUES (?, ?, ?, ?, 'pending', ?, ?)
+      ON CONFLICT (key) DO NOTHING
+    `).run(key, input.workItemId, input.kind, input.dueAt, at, at);
+    return this.getCleanup(key)!;
+  }
+
+  /** 提前执行一条尚未到期的清理（磁盘超限时） */
+  advanceCleanup(key: string, dueAt: string): void {
+    this.db.prepare(`UPDATE cleanup_tasks SET due_at = ?, updated_at = ? WHERE key = ? AND status = 'pending' AND due_at > ?`)
+      .run(dueAt, new Date(this.now()).toISOString(), key, dueAt);
+  }
+
+  getCleanup(key: string): CleanupTask | undefined {
+    const row = this.db.prepare('SELECT * FROM cleanup_tasks WHERE key = ?').get(key) as Row | undefined;
+    return row ? toCleanup(row) : undefined;
+  }
+
+  /** 列出清理操作：传 workItemId 只列该工作项；传 dueBefore 只列到期未完成的 */
+  listCleanups(filter: { workItemId?: string; dueBefore?: string } = {}): CleanupTask[] {
+    const rows = this.db.prepare(`
+      SELECT * FROM cleanup_tasks
+      WHERE (:workItem IS NULL OR work_item_id = :workItem) AND (:due IS NULL OR (status = 'pending' AND due_at <= :due))
+      ORDER BY due_at, rowid
+    `).all({ workItem: filter.workItemId ?? null, due: filter.dueBefore ?? null }) as Row[];
+    return rows.map(toCleanup);
+  }
+
+  /** 记录清理进度或结果；status 为 done 时标记完成 */
+  updateCleanup(key: string, update: { status?: 'done'; result?: Record<string, unknown>; error?: string }): void {
+    this.db.prepare(`
+      UPDATE cleanup_tasks SET status = COALESCE(?, status), result = COALESCE(?, result), last_error = ?,
+        attempts = attempts + CASE WHEN ? IS NULL THEN 0 ELSE 1 END, updated_at = ?
+      WHERE key = ?
+    `).run(update.status ?? null, update.result ? JSON.stringify(update.result) : null, update.error ?? null, update.error ?? null,
+      new Date(this.now()).toISOString(), key);
+  }
+
+  /** 保存工作项的 diff 摘要；已有时保持原样（以第一次记录为准） */
+  recordDiffSummary(summary: Omit<DiffSummary, 'recordedAt'>): void {
+    this.db.prepare(`
+      INSERT INTO work_item_diffs (work_item_id, branch, base, head, commits, files, stat, recorded_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+      ON CONFLICT (work_item_id) DO NOTHING
+    `).run(summary.workItemId, summary.branch, summary.base, summary.head, JSON.stringify(summary.commits), JSON.stringify(summary.files),
+      summary.stat, new Date(this.now()).toISOString());
+  }
+
+  getDiffSummary(workItemId: string): DiffSummary | undefined {
+    const row = this.db.prepare('SELECT * FROM work_item_diffs WHERE work_item_id = ?').get(workItemId) as Row | undefined;
+    if (!row) return undefined;
+    return {
+      workItemId: row.work_item_id as string,
+      branch: row.branch as string,
+      base: row.base as string,
+      head: row.head as string,
+      commits: JSON.parse(row.commits as string) as DiffSummary['commits'],
+      files: JSON.parse(row.files as string) as DiffSummary['files'],
+      stat: row.stat as string,
+      recordedAt: row.recorded_at as string,
+    };
+  }
+
+  /** 数据库完整快照（VACUUM INTO），不阻塞写入 */
+  snapshotTo(path: string): void {
+    this.db.prepare('VACUUM INTO ?').run(path);
+  }
+
   /** 某项目的增量同步游标 */
   intakeCursor(projectId: string): string | undefined {
     const row = this.db.prepare('SELECT since FROM intake_cursors WHERE project_id = ?').get(projectId) as { since: string } | undefined;
@@ -1732,10 +1865,17 @@ export class TaskStore {
     this.appendedInTransaction = true;
   }
 
-  /** 更新工作项状态并追加事件；必须在事务内调用 */
+  /** 更新工作项状态并追加事件；进入终态时记下结束时间。必须在事务内调用 */
   private setWorkItemStatus(id: string, status: WorkItemStatus, at: string): void {
-    this.db.prepare('UPDATE work_items SET status = ?, updated_at = ? WHERE id = ?').run(status, at, id);
+    const ended = status === 'completed' || status === 'failed' ? at : null;
+    this.db.prepare('UPDATE work_items SET status = ?, ended_at = ?, updated_at = ? WHERE id = ?').run(status, ended, at, id);
     this.appendEvent('work_item.updated', { workItem: this.getWorkItem(id)! }, at);
+  }
+
+  /** 管理员停止或拒绝导致的失败：记下停止时间与原因（清理据此关闭 PR、删除分支）。必须在事务内调用 */
+  private stopWorkItem(id: string, reason: string, at: string): void {
+    this.db.prepare('UPDATE work_items SET stopped_at = ?, stop_reason = ? WHERE id = ?').run(at, reason, id);
+    this.setWorkItemStatus(id, 'failed', at);
   }
 
   /**
