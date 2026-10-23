@@ -241,7 +241,7 @@ test('work item details expose repair rounds, feedback and the preview URL', asy
   const h = harness(t, { ciPlan: sha => (sha === 'sha-1' ? 'failure' : 'success') });
   const item = h.publish();
   await h.scheduler.runUntilIdle();
-  const detail = WorkItemDetailSchema.parse({ ...h.store.getWorkItem(item.id), stages: h.store.listStageTasks(item.id), escalations: [], gates: [], networkDenials: [] });
+  const detail = WorkItemDetailSchema.parse({ ...h.store.getWorkItem(item.id), stages: h.store.listStageTasks(item.id), escalations: [], gates: [], artifacts: [], networkDenials: [] });
   assert.equal(detail.repairRounds, 1);
   assert.match(detail.reworkFeedback, /CI 未通过/);
   assert.equal(detail.pullRequest.previewUrl, 'https://preview.example/sha-2');

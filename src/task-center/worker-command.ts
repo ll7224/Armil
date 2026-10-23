@@ -22,6 +22,15 @@ export const WORKER_PROMPT_SUFFIX = [
   '- 最后用一两句话总结结果。',
 ].join('\n');
 
+/** 只读阶段（产品分析）的 Worker 约定：可以阅读与运行只读命令，但不修改、不提交 */
+export const READ_ONLY_WORKER_PROMPT_SUFFIX = [
+  '',
+  '工作约定：',
+  '- 当前目录是该任务专属的 git worktree，只用来阅读代码；不要修改文件，不要 git commit，也不要 push；',
+  '- 网络只能访问项目白名单内的依赖源；需要访问其他域名时，运行 agent-os-escalate "一句话说明" "详细原因" 申请，提交后本次执行会暂停；',
+  '- 按上面的输出约定给出最终结果。',
+].join('\n');
+
 /** 把宿主机视角的代理地址（127.0.0.1:端口/路径）改写为容器经网关访问的地址（网关:固定端口/路径） */
 export function viaGateway(url: string, gateway: string, port: number): string {
   const parsed = new URL(url);

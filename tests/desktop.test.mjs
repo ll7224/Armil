@@ -15,10 +15,13 @@ import { applyEvent, emptyBoard, fromSnapshot, groupCards, toCard } from '../des
 import { SseParser } from '../desktop/src/sse.ts';
 import { CoreClient } from '../desktop/src/api.ts';
 import { LiveBoard } from '../desktop/src/live-board.ts';
+import { toDecisions } from '../desktop/src/decisions.ts';
+import { ProductFlowExecutor } from '../src/task-center/product.ts';
 
 const project = { id: 'demo', name: '演示项目', workspaceDir: process.cwd(), maxConcurrency: 1, models: {} };
 const agents = new AgentRegistry([
   { id: 'tester', role: '测试员', capabilities: ['test', 'report'], engine: 'claude-code', provider: 'anthropic', model: 'm', skills: [], projects: ['demo'], maxConcurrency: 1 },
+  { id: 'pm', role: '产品', capabilities: ['product'], engine: 'codex', provider: 'openai', model: 'm', skills: [], projects: ['demo'], maxConcurrency: 1 },
 ], [project]);
 
 /** 等待条件成立 */
@@ -34,8 +37,9 @@ async function until(check, timeoutMs = 10_000) {
 
 /**
  * 一个可以「杀掉再重启」的核心：数据库文件保留，HTTP 服务与调度器每次重建，端口固定不变。
+ * @param cli 替换 CLI 引擎的执行器（缺省为模拟 CLI）
  */
-async function core(t) {
+async function core(t, { cli } = {}) {
   const dir = mkdtempSync(join(tmpdir(), 'desktop-'));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   const file = join(dir, 'tc.db');
@@ -54,7 +58,8 @@ async function core(t) {
     await new Promise(resolve => server.listen(port, '127.0.0.1', resolve));
     port = server.address().port;
     // 模拟执行稍慢一点，便于观察「进行中」
-    const scheduler = new TaskScheduler(store, new RoutingExecutor({ direct: createMockExecutor(30), cli: createMockExecutor(30) }), [project], {
+    const routing = new RoutingExecutor({ direct: createMockExecutor(30), cli: cli ?? createMockExecutor(30) });
+    const scheduler = new TaskScheduler(store, new ProductFlowExecutor(store, routing), [project], {
       agents, owner: `core-${Date.now()}`, leaseMs: 90_000, pollIntervalMs: 20,
     });
     scheduler.start();
@@ -166,6 +171,39 @@ test('after the core is killed and restarted the board reconnects by itself and 
   await until(() => [...seen.board.items.values()].filter(i => i.status === 'completed').length === 2);
   assert.equal(seen.states.at(-1).kind, 'live');
   assert.ok(sameAsSnapshot(seen.board, c.store.snapshot()), 'board equals the database after reconnecting');
+});
+
+test('needs-my-decision: answer the clarification and review the plan from the desktop client', async t => {
+  /** 产品 Agent 替身：没收到回答先提问，收到回答后出方案 */
+  const cli = {
+    async run({ stage, briefing = [] }) {
+      if (stage.stageKey !== 'product') return { output: 'ok' };
+      if (!briefing.some(line => line.startsWith('答：'))) return { output: 'PRODUCT_QUESTIONS_BEGIN\n- 给谁用？\nPRODUCT_QUESTIONS_END' };
+      return { output: 'PRODUCT_PLAN_BEGIN\n## 问题\na\n## 范围\nb\n## 方案\nc\n## 验收条件\nd\nPRODUCT_PLAN_END' };
+    },
+    inspectInterrupted: async () => ({ kind: 'restart' }),
+  };
+  const c = await core(t, { cli });
+  const { seen } = watch(t, c.url, c.token);
+  const client = new CoreClient(c.url, c.token);
+  const published = await client.publish({ projectId: 'demo', template: 'product-analysis', title: '含糊需求', goal: '做个报表' });
+
+  const decisionsNow = async () => toDecisions(await client.pendingDecisions(), seen.board);
+  let [question] = await until(async () => { const d = await decisionsNow(); return d.length > 0 && d; });
+  assert.equal(question.kind, 'clarification');
+  assert.deepEqual(question.questions, ['给谁用？']);
+  await until(() => seen.board.items.get(published.id)?.status === 'needs_attention');
+  assert.equal(toCard(seen.board.items.get(published.id)).next, '需要你回答澄清问题');
+  await client.answerClarification(question.id, ['财务团队']);
+
+  const [review] = await until(async () => { const d = await decisionsNow(); return d[0]?.kind === 'gate' && d; });
+  assert.equal(review.title, '方案审核：第 1 版');
+  assert.match(review.body, /## 验收条件/);
+  assert.deepEqual(review.actions, ['approve', 'request-changes', 'reject']);
+  assert.equal(review.workItemTitle, '含糊需求');
+  await client.decideGate(review.id, 'approve');
+  await until(() => seen.board.items.get(published.id)?.status === 'completed');
+  assert.deepEqual(await decisionsNow(), []);
 });
 
 test('when the events the board missed were pruned, it rebuilds from a fresh snapshot', async t => {

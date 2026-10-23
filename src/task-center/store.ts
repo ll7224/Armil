@@ -6,7 +6,7 @@
  * 2. 认领 / 续租 / 完成都带「持有者」条件，失去认领的一方无法再写入结果；
  * 3. 每次状态变更在同一事务内追加一条事件（events），提交后通知订阅者，供 SSE 推送与断线补发。
  */
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import type { DatabaseSync } from 'node:sqlite';
 import type { Classification } from './classifier.js';
 import {
@@ -55,6 +55,8 @@ export interface WorkItem {
   repairRounds: number;
   /** 最近一次退回研发的原因，下一轮研发的提示词会带上它 */
   reworkFeedback?: string;
+  /** 管理员批准的方案（产品产物 id）；研发等后续阶段以这一版为输入 */
+  approvedPlanId?: string;
   /** ISO 8601 时间 */
   createdAt: string;
   updatedAt: string;
@@ -129,19 +131,25 @@ export interface PullRequestRef {
 /** 门禁审批的决定 */
 export type GateDecision = 'approved' | 'rejected' | 'changes_requested' | 'stopped';
 
-/** 门禁审批：方案 / 合并 / 发布三道门，首版实现合并与发布门禁 */
+/** 门禁种类 */
+export type GateKind = 'plan' | 'merge' | 'release';
+
+/** 门禁的中文名，用于失败原因等展示 */
+export const GATE_NAMES: Record<GateKind, string> = { plan: '方案审核', merge: '合并审批', release: '发布审批' };
+
+/** 门禁审批：方案 / 合并 / 发布三道门 */
 export interface GateApproval {
   id: string;
   projectId: string;
   workItemId: string;
   stageId: string;
-  gate: 'merge' | 'release';
+  gate: GateKind;
   /**
-   * 审批对象：合并门禁为 { prNumber, prUrl, headSha }；
+   * 审批对象：方案审核为 { artifactId, version, content }；合并门禁为 { prNumber, prUrl, headSha }；
    * 发布门禁为 { mergedSha, environment, workflow, workflowSha, inputs, prNumber? }
    */
   subject: Record<string, unknown>;
-  /** 对象版本（合并门禁为头提交；发布门禁为合并提交 + 环境 + 流水线配置）；对象变化后旧审批作废 */
+  /** 对象版本（方案审核为方案版本 + 内容摘要；合并门禁为头提交；发布门禁为合并提交 + 环境 + 流水线配置）；对象变化后旧审批作废 */
   objectVersion: string;
   /** 给管理员看的证据：CI 结论、测试结果、修复轮次等 */
   evidence: Record<string, unknown>;
@@ -217,6 +225,40 @@ export interface Escalation {
   decidedAt?: string;
 }
 
+/**
+ * 产品阶段产物：带版本的 Markdown 方案，或一轮澄清问题。
+ * 方案的去向由方案审核决定；澄清由管理员在桌面端作答后，产品阶段带着回答重新执行。
+ */
+export interface ProductArtifact {
+  id: string;
+  projectId: string;
+  workItemId: string;
+  stageId: string;
+  /** 产生它的尝试次数；只有阶段当前尝试的产物能决定阶段去向 */
+  attempt: number;
+  kind: 'plan' | 'clarification';
+  /** 同一工作项内按种类递增：方案第 N 版、第 N 轮澄清 */
+  version: number;
+  /** Markdown 正文：方案全文，或澄清问题列表 */
+  content: string;
+  /** 澄清问题（仅 clarification） */
+  questions?: string[];
+  /** 管理员的回答，与 questions 一一对应 */
+  answers?: string[];
+  /** 方案恒为 submitted；澄清为 pending / answered，被同阶段更新的产物取代时为 superseded */
+  status: 'submitted' | 'pending' | 'answered' | 'superseded';
+  createdAt: string;
+  answeredAt?: string;
+}
+
+/** 新产物的公共入参 */
+export type NewProductArtifact = Pick<ProductArtifact, 'projectId' | 'workItemId' | 'stageId' | 'attempt'>;
+
+/** 方案审核的对象版本：版本号 + 内容摘要，内容变化即为新对象 */
+export function planObjectVersion(plan: Pick<ProductArtifact, 'version' | 'content'>): string {
+  return `v${plan.version}:${createHash('sha256').update(plan.content).digest('hex').slice(0, 12)}`;
+}
+
 /** 依赖代理拒绝的一个目标（按尝试汇总） */
 export interface NetworkDenial {
   stageId: string;
@@ -232,6 +274,9 @@ export interface NetworkDenial {
 /** 因同一次尝试的其他请求被拒绝而一并关闭时写入的说明；用于区分「管理员亲自拒绝」与「连带关闭」 */
 const CASCADE_REJECT_NOTE = '同一次执行的其他越界请求已被拒绝，任务已停止';
 
+/** 开门禁审批的入参 */
+export type NewGate = Pick<GateApproval, 'projectId' | 'workItemId' | 'stageId' | 'gate' | 'subject' | 'objectVersion' | 'evidence'>;
+
 /** 新建越界请求的入参 */
 export type NewEscalation = Pick<Escalation, 'projectId' | 'workItemId' | 'stageId' | 'attempt' | 'kind' | 'subject' | 'detail'>;
 
@@ -241,7 +286,8 @@ export type TaskEvent =
   | { seq: number; type: 'work_item.updated'; createdAt: string; payload: { workItem: WorkItem } }
   | { seq: number; type: 'stage_task.updated'; createdAt: string; payload: { stageTask: StageTask } }
   | { seq: number; type: 'escalation.updated'; createdAt: string; payload: { escalation: Escalation } }
-  | { seq: number; type: 'gate.updated'; createdAt: string; payload: { gate: GateApproval } };
+  | { seq: number; type: 'gate.updated'; createdAt: string; payload: { gate: GateApproval } }
+  | { seq: number; type: 'artifact.updated'; createdAt: string; payload: { artifact: ProductArtifact } };
 
 export type TaskEventType = TaskEvent['type'];
 
@@ -269,6 +315,7 @@ function toWorkItem(row: Row): WorkItem {
     ...(row.pull_request != null ? { pullRequest: JSON.parse(row.pull_request as string) as PullRequestRef } : {}),
     repairRounds: (row.repair_rounds as number | undefined) ?? 0,
     ...(row.rework_feedback != null ? { reworkFeedback: row.rework_feedback as string } : {}),
+    ...(row.approved_plan_id != null ? { approvedPlanId: row.approved_plan_id as string } : {}),
     createdAt: row.created_at as string,
     updatedAt: row.updated_at as string,
   };
@@ -308,6 +355,25 @@ function toGate(row: Row): GateApproval {
     ...(row.decision_note != null ? { decisionNote: row.decision_note as string } : {}),
     createdAt: row.created_at as string,
     ...(row.decided_at != null ? { decidedAt: row.decided_at as string } : {}),
+  };
+}
+
+/** 数据库行 → ProductArtifact */
+function toArtifact(row: Row): ProductArtifact {
+  return {
+    id: row.id as string,
+    projectId: row.project_id as string,
+    workItemId: row.work_item_id as string,
+    stageId: row.stage_id as string,
+    attempt: row.attempt as number,
+    kind: row.kind as ProductArtifact['kind'],
+    version: row.version as number,
+    content: row.content as string,
+    ...(row.questions != null ? { questions: JSON.parse(row.questions as string) as string[] } : {}),
+    ...(row.answers != null ? { answers: JSON.parse(row.answers as string) as string[] } : {}),
+    status: row.status as ProductArtifact['status'],
+    createdAt: row.created_at as string,
+    ...(row.answered_at != null ? { answeredAt: row.answered_at as string } : {}),
   };
 }
 
@@ -744,29 +810,31 @@ export class TaskStore {
    * 该阶段其他版本的待定 / 已批准审批一并作废（对象已变化，旧批准不能再用）。
    * @returns 审批，以及是否为本次新建
    */
-  openGate(input: Pick<GateApproval, 'projectId' | 'workItemId' | 'stageId' | 'gate' | 'subject' | 'objectVersion' | 'evidence'>): { gate: GateApproval; created: boolean } {
+  openGate(input: NewGate): { gate: GateApproval; created: boolean } {
     const at = new Date(this.now()).toISOString();
     let result!: { gate: GateApproval; created: boolean };
     this.transaction(() => {
-      this.supersedeGates(input.stageId, input.objectVersion, at);
-      const existing = this.db.prepare(`
-        SELECT * FROM gate_approvals WHERE stage_id = ? AND object_version = ? AND status IN ('pending', 'approved')
-        ORDER BY created_at DESC, rowid DESC LIMIT 1
-      `).get(input.stageId, input.objectVersion) as Row | undefined;
-      if (existing) {
-        result = { gate: toGate(existing), created: false };
-        return;
-      }
-      const id = randomUUID();
-      this.db.prepare(`
-        INSERT INTO gate_approvals (id, project_id, work_item_id, stage_id, gate, subject, object_version, evidence, status, created_at)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?)
-      `).run(id, input.projectId, input.workItemId, input.stageId, input.gate, JSON.stringify(input.subject), input.objectVersion, JSON.stringify(input.evidence), at);
-      const gate = this.getGate(id)!;
-      this.appendEvent('gate.updated', { gate }, at);
-      result = { gate, created: true };
+      result = this.openGateIn(input, at);
     });
     return result;
+  }
+
+  /** openGate 的事务内实现 */
+  private openGateIn(input: NewGate, at: string): { gate: GateApproval; created: boolean } {
+    this.supersedeGates(input.stageId, input.objectVersion, at);
+    const existing = this.db.prepare(`
+      SELECT * FROM gate_approvals WHERE stage_id = ? AND object_version = ? AND status IN ('pending', 'approved')
+      ORDER BY created_at DESC, rowid DESC LIMIT 1
+    `).get(input.stageId, input.objectVersion) as Row | undefined;
+    if (existing) return { gate: toGate(existing), created: false };
+    const id = randomUUID();
+    this.db.prepare(`
+      INSERT INTO gate_approvals (id, project_id, work_item_id, stage_id, gate, subject, object_version, evidence, status, created_at)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?)
+    `).run(id, input.projectId, input.workItemId, input.stageId, input.gate, JSON.stringify(input.subject), input.objectVersion, JSON.stringify(input.evidence), at);
+    const gate = this.getGate(id)!;
+    this.appendEvent('gate.updated', { gate }, at);
+    return { gate, created: true };
   }
 
   /** 作废某阶段中对象版本不是 currentVersion 的待定 / 已批准审批；必须在事务内调用 */
@@ -844,6 +912,8 @@ export class TaskStore {
    * - pending 或没有审批 → 不动。必须在事务内、阶段处于 needs_attention 时调用。
    */
   private settleGatedStage(stage: StageTask, at: string): void {
+    // 产品阶段的去向看它当前尝试的产物（方案或澄清），见 settleProductStage
+    if (stage.stageKey === 'product') return this.settleProductStage(stage, at);
     const latest = this.db.prepare(`
       SELECT * FROM gate_approvals WHERE stage_id = ? AND status != 'superseded' ORDER BY created_at DESC, rowid DESC LIMIT 1
     `).get(stage.id) as Row | undefined;
@@ -859,11 +929,151 @@ export class TaskStore {
     } else if (gate.status === 'changes_requested') {
       this.resetToDevelop(stage, `管理员要求修改${note}`, at, false);
     } else if (gate.status === 'rejected' || gate.status === 'stopped') {
-      const reason = `${gate.status === 'rejected' ? '合并审批被拒绝' : '管理员停止了任务'}${note}`;
+      const reason = `${gate.status === 'rejected' ? `${GATE_NAMES[gate.gate]}被拒绝` : '管理员停止了任务'}${note}`;
       this.db.prepare(`UPDATE stage_tasks SET status = 'failed', error = ?, attention_reason = NULL, updated_at = ? WHERE id = ?`).run(reason, at, stage.id);
       this.appendEvent('stage_task.updated', { stageTask: this.getStageTask(stage.id)! }, at);
       this.setWorkItemStatus(stage.workItemId, 'failed', at);
     }
+  }
+
+  /**
+   * 产品阶段提交一版方案：同一事务内写入方案（版本号递增）并开方案审核。
+   * 新方案的对象版本不同，该阶段旧版本的待定 / 已批准审核随之作废；同阶段未作答的澄清也一并作废。
+   */
+  submitPlan(input: NewProductArtifact & { content: string }): { artifact: ProductArtifact; gate: GateApproval } {
+    const at = new Date(this.now()).toISOString();
+    let result!: { artifact: ProductArtifact; gate: GateApproval };
+    this.transaction(() => {
+      const artifact = this.insertArtifact({ ...input, kind: 'plan', status: 'submitted' }, at);
+      const previous = this.listArtifacts({ workItemId: input.workItemId, kind: 'plan' }).filter(plan => plan.id !== artifact.id).at(-1);
+      const { gate } = this.openGateIn({
+        projectId: input.projectId, workItemId: input.workItemId, stageId: input.stageId, gate: 'plan',
+        subject: { artifactId: artifact.id, version: artifact.version, content: artifact.content },
+        objectVersion: planObjectVersion(artifact),
+        evidence: previous ? { previousVersion: previous.version } : {},
+      }, at);
+      result = { artifact, gate };
+    });
+    return result;
+  }
+
+  /** 产品阶段提出一轮澄清问题，等管理员作答；同阶段更早的未作答澄清作废 */
+  submitClarification(input: NewProductArtifact & { questions: string[] }): ProductArtifact {
+    const at = new Date(this.now()).toISOString();
+    let artifact!: ProductArtifact;
+    this.transaction(() => {
+      const content = input.questions.map((question, index) => `${index + 1}. ${question}`).join('\n');
+      artifact = this.insertArtifact({ ...input, kind: 'clarification', content, status: 'pending' }, at);
+    });
+    return artifact;
+  }
+
+  /** 在事务内写入一条产物（版本号取同工作项同种类的最大值 + 1），并作废同阶段未作答的澄清 */
+  private insertArtifact(
+    input: NewProductArtifact & Pick<ProductArtifact, 'kind' | 'content' | 'status'> & { questions?: string[] },
+    at: string,
+  ): ProductArtifact {
+    for (const stale of this.listArtifacts({ stageId: input.stageId, kind: 'clarification', status: 'pending' })) {
+      this.db.prepare(`UPDATE product_artifacts SET status = 'superseded' WHERE id = ?`).run(stale.id);
+      this.appendEvent('artifact.updated', { artifact: this.getArtifact(stale.id)! }, at);
+    }
+    const { version } = this.db.prepare(`
+      SELECT COALESCE(MAX(version), 0) + 1 AS version FROM product_artifacts WHERE work_item_id = ? AND kind = ?
+    `).get(input.workItemId, input.kind) as { version: number };
+    const id = randomUUID();
+    this.db.prepare(`
+      INSERT INTO product_artifacts (id, project_id, work_item_id, stage_id, attempt, kind, version, content, questions, status, created_at)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    `).run(id, input.projectId, input.workItemId, input.stageId, input.attempt, input.kind, version, input.content,
+      input.questions ? JSON.stringify(input.questions) : null, input.status, at);
+    const artifact = this.getArtifact(id)!;
+    this.appendEvent('artifact.updated', { artifact }, at);
+    return artifact;
+  }
+
+  getArtifact(id: string): ProductArtifact | undefined {
+    const row = this.db.prepare('SELECT * FROM product_artifacts WHERE id = ?').get(id) as Row | undefined;
+    return row ? toArtifact(row) : undefined;
+  }
+
+  /** 按条件列出产品产物，按创建顺序 */
+  listArtifacts(filter: { workItemId?: string; stageId?: string; kind?: ProductArtifact['kind']; status?: ProductArtifact['status'] } = {}): ProductArtifact[] {
+    const rows = this.db.prepare(`
+      SELECT * FROM product_artifacts
+      WHERE (:workItem IS NULL OR work_item_id = :workItem) AND (:stage IS NULL OR stage_id = :stage)
+        AND (:kind IS NULL OR kind = :kind) AND (:status IS NULL OR status = :status)
+      ORDER BY created_at, rowid
+    `).all({ workItem: filter.workItemId ?? null, stage: filter.stageId ?? null, kind: filter.kind ?? null, status: filter.status ?? null }) as Row[];
+    return rows.map(toArtifact);
+  }
+
+  /**
+   * 管理员回答一轮澄清；阶段已在等待时立即回到就绪，产品阶段带着回答重新执行。
+   * @param answers 与问题一一对应
+   * @returns 作答后的澄清；不存在、不是待作答的澄清或回答数量不符时返回 undefined
+   */
+  answerClarification(id: string, answers: string[]): ProductArtifact | undefined {
+    const at = new Date(this.now()).toISOString();
+    let answered: ProductArtifact | undefined;
+    this.transaction(() => {
+      const current = this.getArtifact(id);
+      if (current?.kind !== 'clarification' || current.questions?.length !== answers.length) return;
+      const { changes } = this.db.prepare(`
+        UPDATE product_artifacts SET status = 'answered', answers = ?, answered_at = ? WHERE id = ? AND status = 'pending'
+      `).run(JSON.stringify(answers), at, id);
+      if (changes !== 1) return;
+      answered = this.getArtifact(id)!;
+      this.appendEvent('artifact.updated', { artifact: answered }, at);
+      const stage = this.getStageTask(answered.stageId);
+      if (stage?.status === 'needs_attention') this.settleProductStage(stage, at);
+    });
+    return answered;
+  }
+
+  /**
+   * 处理等待中的产品阶段：只看当前尝试产生的最新产物（更早尝试的产物与决定已被用过，不能再推动阶段）。
+   * - 澄清已作答 → 阶段回到就绪，带着回答重新执行；
+   * - 方案审核批准 → 阶段完成，结果即该版方案，记为工作项的已批准方案，解锁下一阶段；
+   * - 要求修改 → 阶段回到就绪，按意见出新一版；拒绝 / 停止 → 阶段与工作项失败；
+   * - 仍在等待 → 不动。必须在事务内、阶段处于 needs_attention 时调用。
+   */
+  private settleProductStage(stage: StageTask, at: string): void {
+    const latest = this.listArtifacts({ stageId: stage.id }).filter(artifact => artifact.status !== 'superseded').at(-1);
+    if (!latest || latest.attempt !== stage.attempts) return;
+    if (latest.kind === 'clarification') {
+      if (latest.status === 'answered') this.reopenStage(stage, at);
+      return;
+    }
+    const gate = this.listGates({ stageId: stage.id })
+      .filter(candidate => candidate.objectVersion === planObjectVersion(latest) && candidate.status !== 'superseded').at(-1);
+    if (!gate || gate.status === 'pending') return;
+    if (gate.status === 'approved') {
+      this.db.prepare(`
+        UPDATE stage_tasks SET status = 'completed', result = ?, attention_reason = NULL, lease_expires_at = NULL, updated_at = ? WHERE id = ?
+      `).run(latest.content, at, stage.id);
+      this.appendEvent('stage_task.updated', { stageTask: this.getStageTask(stage.id)! }, at);
+      this.db.prepare('UPDATE work_items SET approved_plan_id = ?, status = ?, updated_at = ? WHERE id = ?')
+        .run(latest.id, 'running', at, stage.workItemId);
+      this.appendEvent('work_item.updated', { workItem: this.getWorkItem(stage.workItemId)! }, at);
+      this.unlockNext(stage, at);
+    } else if (gate.status === 'changes_requested') {
+      this.reopenStage(stage, at);
+    } else {
+      const note = gate.decisionNote ? `：${gate.decisionNote}` : '';
+      const reason = `${gate.status === 'rejected' ? '方案审核被拒绝' : '管理员停止了任务'}${note}`;
+      this.db.prepare(`UPDATE stage_tasks SET status = 'failed', error = ?, attention_reason = NULL, updated_at = ? WHERE id = ?`).run(reason, at, stage.id);
+      this.appendEvent('stage_task.updated', { stageTask: this.getStageTask(stage.id)! }, at);
+      this.setWorkItemStatus(stage.workItemId, 'failed', at);
+    }
+  }
+
+  /** 等待中的阶段回到就绪；同一工作项没有其他待人处理的阶段时，工作项回到执行中。必须在事务内调用 */
+  private reopenStage(stage: StageTask, at: string): void {
+    this.db.prepare(`
+      UPDATE stage_tasks SET status = 'ready', owner = NULL, lease_expires_at = NULL, attention_reason = NULL, updated_at = ? WHERE id = ?
+    `).run(at, stage.id);
+    this.appendEvent('stage_task.updated', { stageTask: this.getStageTask(stage.id)! }, at);
+    if (!this.listStageTasks(stage.workItemId).some(s => s.status === 'needs_attention')) this.setWorkItemStatus(stage.workItemId, 'running', at);
   }
 
   /** 记录工作项的草稿 PR（交付成功后调用） */
@@ -1004,17 +1214,22 @@ export class TaskStore {
         return;
       }
       if (outcome.followUp) this.applyFollowUp(stage, outcome.followUp, at);
-      const next = this.db.prepare(`
-        SELECT id FROM stage_tasks WHERE work_item_id = ? AND seq = ? AND status = 'blocked'
-      `).get(stage.workItemId, stage.seq + 1) as { id: string } | undefined;
-      if (!next) {
-        this.setWorkItemStatus(stage.workItemId, 'completed', at);
-        return;
-      }
-      this.db.prepare(`UPDATE stage_tasks SET status = 'ready', updated_at = ? WHERE id = ?`).run(at, next.id);
-      this.appendEvent('stage_task.updated', { stageTask: this.getStageTask(next.id)! }, at);
+      this.unlockNext(stage, at);
     });
     return finished;
+  }
+
+  /** 阶段完成后解锁下一阶段；没有下一阶段时工作项完成。必须在事务内调用 */
+  private unlockNext(stage: StageTask, at: string): void {
+    const next = this.db.prepare(`
+      SELECT id FROM stage_tasks WHERE work_item_id = ? AND seq = ? AND status = 'blocked'
+    `).get(stage.workItemId, stage.seq + 1) as { id: string } | undefined;
+    if (!next) {
+      this.setWorkItemStatus(stage.workItemId, 'completed', at);
+      return;
+    }
+    this.db.prepare(`UPDATE stage_tasks SET status = 'ready', updated_at = ? WHERE id = ?`).run(at, next.id);
+    this.appendEvent('stage_task.updated', { stageTask: this.getStageTask(next.id)! }, at);
   }
 
   /** 看板状态与其对应的事件序号；在同一读事务内读取，二者之间不会夹着别的事件 */

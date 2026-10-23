@@ -3,16 +3,18 @@
  *
  * 两个画面：
  * 1. 连接：输入核心地址与管理员令牌，校验后令牌存入钥匙串；之后打开应用自动连接；
- * 2. 看板：左侧「发布任务」表单，右侧跨项目看板（按状态分列，卡片显示阶段、负责人、阻塞原因、下一步），
+ * 2. 看板：左侧「发布任务」表单；右侧上方「需要我决定」（回答澄清、审核方案与合并 / 发布、处理越界请求），
+ *    下方跨项目看板（按状态分列，卡片显示阶段、负责人、阻塞原因、下一步），
  *    通过 SSE 实时更新；断线自动重连，顶部指示灯显示连接状态。
  * 关闭窗口只是退出桌面端，核心是独立进程，不受影响。
  */
-import { CoreClient } from './api.js';
+import { CoreClient, type PendingDecisions } from './api.js';
 import { COLUMNS, groupCards, type Board, type BoardCard } from './board.js';
+import { ACTION_LABELS, toDecisions, type Decision } from './decisions.js';
 import { deleteToken, inTauri, loadToken, rememberCoreUrl, saveToken, savedCoreUrl } from './credentials.js';
 import { LiveBoard, type ConnectionState } from './live-board.js';
 import { AuthError } from './sse.js';
-import type { ProjectSummary } from './types.js';
+import type { GateAction, ProjectSummary } from './types.js';
 
 const app = document.querySelector<HTMLDivElement>('#app')!;
 
@@ -97,7 +99,10 @@ async function renderBoard(client: CoreClient): Promise<void> {
           <p class="error" id="publish-error"></p>
           <button class="primary" type="submit">发布</button>
         </form>
-        <section class="board" id="board"></section>
+        <div class="right">
+          <section class="decisions" id="decisions" hidden></section>
+          <section class="board" id="board"></section>
+        </div>
       </div>
     </div>`;
 
@@ -118,6 +123,66 @@ async function renderBoard(client: CoreClient): Promise<void> {
         ${cards.length ? cards.map(card => renderCard(card, projects)).join('') : '<div class="empty">暂无</div>'}</div>`;
     }).join('');
   };
+
+  /** 「需要我决定」：事项集合变化时才重画，避免刷新时冲掉正在填写的回答 */
+  const decisionsEl = document.querySelector<HTMLElement>('#decisions')!;
+  let pending: PendingDecisions | undefined;
+  let drawnKey = '';
+  const drawDecisions = () => {
+    if (!pending || !board) return;
+    const current = board;
+    const decisions = toDecisions(pending, current)
+      .filter(decision => !filter || current.items.get(decision.workItemId)?.projectId === filter);
+    const key = `${filter}|${decisions.map(decision => decision.id).join(',')}`;
+    if (key === drawnKey) return;
+    drawnKey = key;
+    decisionsEl.hidden = decisions.length === 0;
+    decisionsEl.innerHTML = `<h2>需要我决定 <span class="muted">${decisions.length}</span></h2>${decisions.map(renderDecision).join('')}`;
+  };
+  /** 拉取待处理事项；连续的事件只触发一次请求 */
+  let refreshTimer: ReturnType<typeof setTimeout> | undefined;
+  const refreshDecisions = () => {
+    clearTimeout(refreshTimer);
+    refreshTimer = setTimeout(() => {
+      client.pendingDecisions().then(result => { pending = result; drawDecisions(); }, () => undefined);
+    }, 200);
+  };
+  decisionsEl.addEventListener('submit', async event => {
+    event.preventDefault();
+    const form = event.target as HTMLFormElement;
+    const article = form.closest<HTMLElement>('[data-id]')!;
+    const answers = [...form.querySelectorAll('textarea')].map(input => input.value.trim());
+    await act(article, () => client.answerClarification(article.dataset.id!, answers));
+  });
+  decisionsEl.addEventListener('click', async event => {
+    const button = (event.target as HTMLElement).closest<HTMLButtonElement>('button[data-action]');
+    if (!button) return;
+    const article = button.closest<HTMLElement>('[data-id]')!;
+    const note = article.querySelector<HTMLTextAreaElement>('textarea[name=note]')?.value.trim() || undefined;
+    const action = button.dataset.action!;
+    if (action === 'request-changes' && !note) {
+      article.querySelector('.error')!.textContent = '要求修改时请写明修改意见';
+      return;
+    }
+    await act(article, () => (article.dataset.kind === 'escalation'
+      ? client.decideEscalation(article.dataset.id!, action as 'approve' | 'reject', note)
+      : client.decideGate(article.dataset.id!, action as GateAction, note)));
+  });
+  /** 提交一个决定：期间禁用按钮，失败时在条目内显示原因，成功后刷新列表 */
+  const act = async (article: HTMLElement, send: () => Promise<unknown>) => {
+    const buttons = [...article.querySelectorAll('button')];
+    buttons.forEach(button => { button.disabled = true; });
+    article.querySelector('.error')!.textContent = '';
+    try {
+      await send();
+      drawnKey = '';
+      refreshDecisions();
+    } catch (error) {
+      article.querySelector('.error')!.textContent = (error as Error).message;
+      buttons.forEach(button => { button.disabled = false; });
+    }
+  };
+
   const showState = (state: ConnectionState) => {
     const dot = document.querySelector('#dot')!;
     const text = document.querySelector('#state')!;
@@ -129,7 +194,7 @@ async function renderBoard(client: CoreClient): Promise<void> {
   };
 
   const live = new LiveBoard(client, {
-    onBoard: next => { board = next; draw(); },
+    onBoard: next => { board = next; draw(); refreshDecisions(); },
     onState: state => {
       showState(state);
       // 打开应用时核心没启动，项目列表是空的：连上后补拉一次，否则发布表单无项目可选
@@ -148,6 +213,7 @@ async function renderBoard(client: CoreClient): Promise<void> {
   document.querySelector('#filter')!.addEventListener('change', event => {
     filter = (event.target as HTMLSelectElement).value;
     draw();
+    drawDecisions();
   });
   document.querySelector('#logout')!.addEventListener('click', async () => {
     live.stop();
@@ -180,6 +246,23 @@ async function renderBoard(client: CoreClient): Promise<void> {
       button.disabled = false;
     }
   });
+}
+
+/** 渲染一条待处理事项；按钮与表单的处理在 renderBoard 里用事件委托完成 */
+function renderDecision(decision: Decision): string {
+  const head = `<div class="title">${escape(decision.title)}</div><div class="muted">工作项：${escape(decision.workItemTitle)}</div>`;
+  if (decision.kind === 'clarification') {
+    return `<article class="decision" data-kind="clarification" data-id="${escape(decision.id)}">${head}
+      <form>${decision.questions.map(question => `<label>${escape(question)}<textarea required></textarea></label>`).join('')}
+        <p class="error"></p><div class="actions"><button class="primary" type="submit">提交回答</button></div></form></article>`;
+  }
+  const actions = decision.kind === 'gate' ? decision.actions : ['approve', 'reject'] as const;
+  return `<article class="decision" data-kind="${decision.kind}" data-id="${escape(decision.id)}">${head}
+    ${decision.body ? `<pre class="doc">${escape(decision.body)}</pre>` : ''}
+    <textarea name="note" placeholder="说明（可选；要求修改时必填，会交给 Agent）"></textarea>
+    <p class="error"></p>
+    <div class="actions">${actions.map(action => `<button data-action="${action}" class="${action === 'approve' ? 'primary' : ''}">${ACTION_LABELS[action]}</button>`).join('')}</div>
+  </article>`;
 }
 
 function renderCard(card: BoardCard, projects: ProjectSummary[]): string {
