@@ -13,6 +13,7 @@
 - `pnpm desktop:dev` / `pnpm desktop:build`（macOS 指挥台，Tauri 2，需要 Rust 工具链；产物在 `desktop/src-tauri/target/release/bundle/macos/`）
 - `pnpm build`（TypeScript 编译）
 - `pnpm probe:cli`（CLI 事件流解析与时间线探针）
+- `pnpm acceptance:preflight` / `acceptance:fault` / `acceptance:audit`（首期端到端验收：前置条件自检、在指定节点杀核心或容器、事后核对重复推送 / 发布与双重认领；手册见 `docs/acceptance/2026-10-23-first-phase.md`）
 
 ## 模块地图（按职责清晰分层）
 
@@ -78,6 +79,11 @@
 - `src/task-center/token-cli.ts` — `center:token rotate` 命令行与令牌一次性打印
 - `src/task-center/api-contract.ts` — 接口契约（`zod/v4`）：请求/响应/事件 Schema 与 OpenAPI 3.1 生成
 - `src/task-center/http.ts` — `/api/v1` HTTP(S) 接口：令牌认证、快照、SSE 事件流（`Last-Event-ID` 补发，缺口返回 `reset`）、发布与查询工作项
+
+### 5.1 验收脚本 (`scripts/acceptance/`)
+- `scripts/acceptance/preflight.ts` — 只读自检：配置、预算（建议 ≤ 5 美元）、模型 Key（只报是否设置）、各路径所需 Agent 能力、Docker 镜像、GitHub App 对 A / B 仓库的访问、发布工作流只能手动触发、B 仓库预置 Issue、飞书凭证
+- `scripts/acceptance/fault.ts` — 故障注入：只读轮询数据库，等脚本启动后新出现的节点（阶段认领、外部操作准备 / 完成、门禁待定 / 批准）再 SIGKILL 核心（按核心锁 pid）或 kill 该阶段的容器；`watch` 监视同一阶段的并发容器
+- `scripts/acceptance/invariants.ts` / `audit.ts` — 事后审计：回放认领事件、核对外部操作与通知，查询 GitHub 上每个工作项分支的 PR 数与发布工作流运行次数
 
 ### 6. 指挥台桌面端 (`desktop/`，Tauri 2，pnpm workspace 包 `agent-os-desktop`)
 - `desktop/src-tauri/src/lib.rs` — Rust 外壳：只提供 `save_token` / `load_token` / `delete_token` 三个命令读写 macOS 钥匙串（服务名 `agent-os.task-center`，账户为核心地址）；注册 deep-link 插件，`tauri.conf.json` 声明 `agent-os` 协议（打包后写入 Info.plist，`tauri dev` 下 macOS 不会路由该协议）
