@@ -23,7 +23,7 @@ export interface DeliveryExecutorOptions {
 }
 
 /** 外部操作的业务键 */
-export function operationKey(workItem: WorkItem, stage: StageTask, operation: 'push' | 'pull_request'): string {
+export function operationKey(workItem: WorkItem, stage: StageTask, operation: 'push' | 'pull_request' | 'merge'): string {
   return `${workItem.id}:${stage.id}:${stage.attempts}:${operation}`;
 }
 

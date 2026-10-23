@@ -8,14 +8,24 @@
 import { readFileSync } from 'node:fs';
 import { createServer, type IncomingMessage, type RequestListener, type Server, type ServerResponse } from 'node:http';
 import { createServer as createHttpsServer } from 'node:https';
-import { buildOpenApiDocument, EscalationDecisionSchema, NewWorkItemSchema } from './api-contract.js';
+import { buildOpenApiDocument, EscalationDecisionSchema, GateDecisionSchema, NewWorkItemSchema } from './api-contract.js';
 import { bearerToken, type AdminTokenStore } from './auth.js';
 import type { BudgetLedger } from './budget.js';
 import { MODEL_PROVIDERS, type ModelProvider, type ProjectConfig, type TaskCenterConfig } from './config.js';
-import type { StageTask, TaskEvent, TaskStore } from './store.js';
+import type { GateApproval, GateDecision, StageTask, TaskEvent, TaskStore } from './store.js';
 
 /** JSON 请求体上限（字节） */
 const MAX_BODY_BYTES = 64 * 1024;
+/** 管理员操作者标识；首版只有一名管理员 */
+const ADMIN_ACTOR = 'admin';
+/** 门禁审批接口路径中的动作 → 存储层的决定 */
+const GATE_DECISIONS: Record<string, GateDecision> = {
+  approve: 'approved', reject: 'rejected', 'request-changes': 'changes_requested', stop: 'stopped',
+};
+/** 门禁审批状态的中文说明，用于 409 提示 */
+const GATE_STATUS_TEXT: Record<GateApproval['status'], string> = {
+  pending: '待定', approved: '批准', rejected: '拒绝', changes_requested: '要求修改', stopped: '停止', superseded: '作废',
+};
 /** 日志接口单次最多返回的字符数，超出时只返回末尾 */
 const MAX_LOG_CHARS = 1_000_000;
 /** 写入 OpenAPI 文档的接口版本 */
@@ -148,6 +158,7 @@ export function createTaskCenterHandler(deps: TaskCenterApiDeps): RequestListene
       ...workItem,
       stages: store.listStageTasks(id),
       escalations: store.listEscalations({ workItemId: id }),
+      gates: store.listGates({ workItemId: id }),
       networkDenials: store.listNetworkDenials(id),
     };
   };
@@ -185,6 +196,25 @@ export function createTaskCenterHandler(deps: TaskCenterApiDeps): RequestListene
       if (!parsed.success) throw new HttpError(400, parsed.error.issues.map(issue => issue.message).join('；'));
       const decided = store.decideEscalation(id, decision[2] === 'approve' ? 'approved' : 'rejected', parsed.data.note);
       if (!decided) throw new HttpError(409, '越界请求已被并发决定');
+      return send(res, 200, decided);
+    }
+
+    if (path === '/api/v1/gates' && method === 'GET') {
+      const status = url.searchParams.get('status');
+      if (status && !(status in GATE_STATUS_TEXT)) throw new HttpError(400, `未知状态: ${status}`);
+      return send(res, 200, { gates: store.listGates({ status: (status ?? undefined) as GateApproval['status'] | undefined }) });
+    }
+    const gateDecision = /^\/api\/v1\/gates\/([^/]+)\/(approve|reject|request-changes|stop)$/.exec(path);
+    if (gateDecision && method === 'POST') {
+      const id = decodeURIComponent(gateDecision[1]);
+      const existing = store.getGate(id);
+      if (!existing) throw new HttpError(404, `门禁审批不存在: ${id}`);
+      if (existing.status !== 'pending') throw new HttpError(409, `门禁审批已${GATE_STATUS_TEXT[existing.status]}，不能再作决定`);
+      const raw = req.headers['content-length'] === '0' || !req.headers['content-type'] ? {} : await readJson(req);
+      const parsed = GateDecisionSchema.safeParse(raw);
+      if (!parsed.success) throw new HttpError(400, parsed.error.issues.map(issue => issue.message).join('；'));
+      const decided = store.decideGate(id, GATE_DECISIONS[gateDecision[2]], ADMIN_ACTOR, parsed.data.note);
+      if (!decided) throw new HttpError(409, '门禁审批已被并发决定或已作废');
       return send(res, 200, decided);
     }
 

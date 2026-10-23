@@ -63,7 +63,11 @@ export class DockerCli {
       return `自动执行不可用：未检测到可用的 Docker（${(version.stderr || version.stdout).trim().split('\n')[0] || 'docker 命令不存在'}）`;
     }
     const inspect = await this.execWithRetry(['image', 'inspect', image, '--format', '{{.Id}}']);
-    if (inspect.code !== 0) return `自动执行不可用：Worker 镜像 ${image} 不存在，请先运行 pnpm center:worker-image`;
+    if (inspect.code !== 0) {
+      // 带上 docker 的原始报错，便于区分「镜像确实没构建」与「Docker 一时查不到」
+      const detail = (inspect.stderr || inspect.stdout).trim().split('\n')[0];
+      return `自动执行不可用：Worker 镜像 ${image} 不存在，请先运行 pnpm center:worker-image${detail ? `（docker：${detail}）` : ''}`;
+    }
     return undefined;
   }
 

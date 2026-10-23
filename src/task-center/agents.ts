@@ -36,6 +36,15 @@ export const BUILTIN_AGENTS: readonly AgentConfig[] = [{
   skills: [],
   // 轮询等待期间不占模型资源，允许较多并发
   maxConcurrency: 8,
+}, {
+  id: 'core-merge',
+  role: '合并门禁',
+  capabilities: ['merge'],
+  engine: 'core',
+  provider: 'anthropic',
+  model: '-',
+  skills: [],
+  maxConcurrency: 4,
 }];
 
 export class AgentRegistry {

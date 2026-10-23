@@ -91,7 +91,8 @@
       "repository": {
         "owner": "<你的 GitHub 用户名或组织>",
         "repo": "agent-os-sandbox-a",
-        "baseBranch": "main"
+        "baseBranch": "main",
+        "mergeMethod": "squash"
       },
       "delivery": {
         "protectedPaths": [
@@ -133,7 +134,8 @@
       "repository": {
         "owner": "<你的 GitHub 用户名或组织>",
         "repo": "agent-os-sandbox-b",
-        "baseBranch": "main"
+        "baseBranch": "main",
+        "mergeMethod": "squash"
       },
       "delivery": {
         "protectedPaths": [

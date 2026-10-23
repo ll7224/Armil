@@ -45,6 +45,8 @@ export const STAGE_TEMPLATES = {
       { key: 'ci', capability: 'ci' },
       // 测试 Agent 检验固定的提交（与预览）；失败则退回研发
       { key: 'test', capability: 'test' },
+      // 核心内置：合并门禁，人工批准绑定头提交与证据后由 App 合并
+      { key: 'merge', capability: 'merge' },
     ],
   },
   'product-analysis': {

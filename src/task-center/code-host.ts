@@ -45,7 +45,34 @@ export function summarizeChecks(checks: CiStatus['checks']): CiStatus {
   return { state, checks, ...(previewUrl ? { previewUrl } : {}) };
 }
 
+/** 代码平台上 PR 的当前状态 */
+export interface PullRequestState {
+  number: number;
+  url: string;
+  state: 'open' | 'closed';
+  merged: boolean;
+  draft: boolean;
+  /** 当前头提交；有人在流程之外推送时会与工作项记录的不同 */
+  headSha: string;
+  /** 已合并时的合并提交 */
+  mergeCommitSha?: string;
+  /** 平台内部节点 id（GitHub 把草稿转为可审阅需要它） */
+  nodeId?: string;
+}
+
+/** 合并方式 */
+export type MergeMethod = 'merge' | 'squash' | 'rebase';
+
 export interface CodeHost {
+  /** 读取 PR 当前状态 */
+  getPullRequest(repo: RepoRef, number: number): Promise<PullRequestState>;
+  /** 草稿 PR 转为可审阅（草稿不能合并） */
+  markReadyForReview(repo: RepoRef, pr: PullRequestState): Promise<void>;
+  /**
+   * 合并 PR；expectedHeadSha 与平台上的头提交不一致时平台会拒绝，避免合并未经审批的提交。
+   * @returns 合并产生的提交
+   */
+  mergePullRequest(repo: RepoRef, number: number, expectedHeadSha: string, method: MergeMethod): Promise<{ sha: string }>;
   /** 某提交上全部 CI 检查的当前状态（GitHub 上即 check runs） */
   ciStatus(repo: RepoRef, sha: string): Promise<CiStatus>;
   /** 远端分支当前指向的提交；分支不存在返回 undefined */
@@ -142,6 +169,38 @@ export class GitHubAppCodeHost implements CodeHost {
       conclusion: run.status === 'completed' ? (run.conclusion ?? 'failure') : 'pending',
       url: run.details_url ?? run.html_url,
     })));
+  }
+
+  async getPullRequest(repo: RepoRef, number: number): Promise<PullRequestState> {
+    const { status, data } = await this.repoApi<{
+      number: number; html_url: string; state: 'open' | 'closed'; merged: boolean; draft: boolean;
+      head: { sha: string }; merge_commit_sha: string | null; node_id: string;
+    }>(repo, 'GET', `/pulls/${number}`);
+    if (status === 404) throw new CodeHostError(404, `PR #${number} 不存在`);
+    return {
+      number: data.number, url: data.html_url, state: data.state, merged: data.merged, draft: data.draft,
+      headSha: data.head.sha, nodeId: data.node_id,
+      ...(data.merged && data.merge_commit_sha ? { mergeCommitSha: data.merge_commit_sha } : {}),
+    };
+  }
+
+  async markReadyForReview(repo: RepoRef, pr: PullRequestState): Promise<void> {
+    if (!pr.draft) return;
+    // REST 不支持草稿转可审阅，只能走 GraphQL
+    const token = await this.installationToken(repo);
+    const { data } = await this.api<{ errors?: Array<{ message: string }> }>('POST', '/graphql', `Bearer ${token}`, {
+      query: 'mutation($id: ID!) { markPullRequestReadyForReview(input: { pullRequestId: $id }) { pullRequest { isDraft } } }',
+      variables: { id: pr.nodeId },
+    });
+    if (data?.errors?.length) throw new CodeHostError(422, `草稿 PR 转为可审阅失败：${data.errors.map(e => e.message).join('；')}`);
+  }
+
+  async mergePullRequest(repo: RepoRef, number: number, expectedHeadSha: string, method: MergeMethod): Promise<{ sha: string }> {
+    const { data } = await this.repoApi<{ sha: string; merged: boolean; message: string }>(repo, 'PUT', `/pulls/${number}/merge`, {
+      sha: expectedHeadSha, merge_method: method,
+    });
+    if (!data?.merged) throw new CodeHostError(409, `合并 PR #${number} 失败：${data?.message ?? '未知原因'}`);
+    return { sha: data.sha };
   }
 
   async branchHead(repo: RepoRef, branch: string): Promise<string | undefined> {

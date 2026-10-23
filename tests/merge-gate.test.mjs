@@ -1,0 +1,284 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { openDatabase } from '../src/task-center/db.ts';
+import { TaskStore } from '../src/task-center/store.ts';
+import { TaskScheduler } from '../src/task-center/scheduler.ts';
+import { AgentRegistry } from '../src/task-center/agents.ts';
+import { RoutingExecutor, createMockExecutor } from '../src/task-center/executor.ts';
+import { MergeGateExecutor } from '../src/task-center/merge-gate.ts';
+import { CodeHostError } from '../src/task-center/code-host.ts';
+import { AdminTokenStore } from '../src/task-center/auth.ts';
+import { BudgetLedger } from '../src/task-center/budget.ts';
+import { createTaskCenterServer } from '../src/task-center/http.ts';
+import { GateApprovalSchema, WorkItemDetailSchema } from '../src/task-center/api-contract.ts';
+
+const project = {
+  id: 'demo', name: 'demo', workspaceDir: process.cwd(), maxConcurrency: 1, models: {},
+  repository: { owner: 'acme', repo: 'demo', baseBranch: 'main', mergeMethod: 'squash' },
+};
+const agents = new AgentRegistry([
+  { id: 'worker', role: '程序员', capabilities: ['develop', 'test'], engine: 'claude-code', provider: 'anthropic', model: 'm', skills: [], projects: ['demo'], maxConcurrency: 1 },
+], [project]);
+
+/**
+ * 假代码平台上的一个 PR：可以模拟流程外的新推送、关闭、合并失败；记录合并调用。
+ */
+function fakeHost() {
+  const pr = { number: 7, url: 'https://github.example/acme/demo/pull/7', state: 'open', merged: false, draft: true, headSha: 'sha-1', nodeId: 'PR_7' };
+  const calls = { ready: 0, merge: [] };
+  let rejectNextMerge;
+  return {
+    pr, calls,
+    rejectNextMerge(message) { rejectNextMerge = message; },
+    async getPullRequest() { return { ...pr }; },
+    async markReadyForReview(_repo, current) { if (current.draft) { calls.ready++; pr.draft = false; } },
+    async mergePullRequest(_repo, number, expectedHeadSha, method) {
+      calls.merge.push({ number, expectedHeadSha, method });
+      if (rejectNextMerge) {
+        const message = rejectNextMerge;
+        rejectNextMerge = undefined;
+        throw new CodeHostError(409, message);
+      }
+      // 与 GitHub 一致：期望的头提交与实际不符时拒绝合并
+      if (expectedHeadSha !== pr.headSha) throw new CodeHostError(409, 'Head branch was modified. Review and try the merge again.');
+      Object.assign(pr, { merged: true, state: 'closed', mergeCommitSha: `merge-of-${expectedHeadSha}` });
+      return { sha: `merge-of-${expectedHeadSha}` };
+    },
+  };
+}
+
+/**
+ * 测试环境：一个开发模板工作项，研发 / 交付 / CI / 测试都用替身直接通过，
+ * 交付替身把 PR 登记为 host.pr 当前的头提交；合并门禁用真实的 MergeGateExecutor。
+ */
+function harness(t, { dbPath } = {}) {
+  const dir = dbPath ? undefined : mkdtempSync(join(tmpdir(), 'merge-gate-'));
+  if (dir) t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const file = dbPath ?? join(dir, 'tc.db');
+  const { db } = openDatabase(file);
+  const store = new TaskStore(db);
+  const host = fakeHost();
+  const ran = [];
+  const pass = name => ({ run: async ({ stage }) => { ran.push(stage.stageKey); return { output: `${name} 通过\nTEST_RESULT: PASS` }; }, inspectInterrupted: async () => ({ kind: 'restart' }) });
+  const deliver = {
+    async run({ workItem }) {
+      ran.push('deliver');
+      store.setPullRequest(workItem.id, { number: host.pr.number, url: host.pr.url, branch: `agent-os/${workItem.id}`, headSha: host.pr.headSha });
+      return { output: `推送 ${host.pr.headSha}` };
+    },
+    inspectInterrupted: async () => ({ kind: 'restart' }),
+  };
+  const ci = {
+    async run({ workItem }) {
+      ran.push('ci');
+      const sha = store.getWorkItem(workItem.id).pullRequest.headSha;
+      store.recordCiResult({ workItemId: workItem.id, sha, state: 'success', checks: [{ name: 'test', conclusion: 'success', url: `https://ci/${sha}` }] });
+      return { output: `CI 通过 ${sha}` };
+    },
+    inspectInterrupted: async () => ({ kind: 'restart' }),
+  };
+  const merge = new MergeGateExecutor({ store, codeHost: host });
+  const scheduler = new TaskScheduler(store, new RoutingExecutor({ direct: createMockExecutor(1), cli: pass('测试'), core: { deliver, ci, merge } }), [project], {
+    agents, owner: 'core', leaseMs: 90_000, pollIntervalMs: 10,
+  });
+  const publish = () => store.createWorkItem({ projectId: 'demo', template: 'development', title: '修复登录', goal: '登录按钮可用' });
+  return { db, file, store, host, ran, scheduler, merge, publish };
+}
+
+const mergeStage = (store, item) => store.listStageTasks(item.id).find(s => s.stageKey === 'merge');
+
+test('after tests pass the task waits for a merge approval bound to the PR head commit and its evidence', async t => {
+  const h = harness(t);
+  t.after(() => h.db.close());
+  const item = h.publish();
+  await h.scheduler.runUntilIdle();
+
+  const stage = mergeStage(h.store, item);
+  assert.equal(stage.status, 'needs_attention');
+  assert.match(stage.attentionReason, /等待合并审批：PR #7（提交 sha-1/);
+  assert.equal(h.store.getWorkItem(item.id).status, 'needs_attention');
+  const [gate] = h.store.listGates({ status: 'pending' });
+  assert.deepEqual([gate.gate, gate.objectVersion, gate.subject], ['merge', 'sha-1', { prNumber: 7, prUrl: h.host.pr.url, headSha: 'sha-1' }]);
+  assert.deepEqual(gate.evidence.ci, { sha: 'sha-1', state: 'success', checks: [{ name: 'test', conclusion: 'success', url: 'https://ci/sha-1' }] });
+  assert.equal(gate.evidence.test.status, 'completed');
+  assert.match(gate.evidence.test.result, /测试 通过/);
+  assert.equal(h.host.calls.merge.length, 0, 'nothing is merged without approval');
+});
+
+test('approving merges the PR with the approved head commit and records the full decision', async t => {
+  const h = harness(t);
+  t.after(() => h.db.close());
+  const item = h.publish();
+  await h.scheduler.runUntilIdle();
+  const [gate] = h.store.listGates({ status: 'pending' });
+
+  const decided = h.store.decideGate(gate.id, 'approved', 'admin', '代码看过了');
+  assert.deepEqual([decided.status, decided.decidedBy, decided.decisionNote, decided.objectVersion], ['approved', 'admin', '代码看过了', 'sha-1']);
+  assert.ok(decided.decidedAt);
+  assert.equal(mergeStage(h.store, item).status, 'ready');
+  await h.scheduler.runUntilIdle();
+
+  assert.equal(h.store.getWorkItem(item.id).status, 'completed');
+  assert.equal(h.host.calls.ready, 1, 'the draft is marked ready for review before merging');
+  assert.deepEqual(h.host.calls.merge, [{ number: 7, expectedHeadSha: 'sha-1', method: 'squash' }]);
+  assert.equal(h.store.getWorkItem(item.id).pullRequest.mergedSha, 'merge-of-sha-1');
+  assert.match(mergeStage(h.store, item).result, /PR #7 已合并（头提交 sha-1 → 合并提交 merge-of）/);
+  const stage = mergeStage(h.store, item);
+  const op = h.store.getOperation(`${item.id}:${stage.id}:${stage.attempts}:merge`);
+  assert.deepEqual([op.status, op.result.mergedSha, op.result.gateId], ['done', 'merge-of-sha-1', gate.id]);
+});
+
+test('a new push after approval voids the old approval and asks again for the new head commit', async t => {
+  const h = harness(t);
+  t.after(() => h.db.close());
+  const item = h.publish();
+  await h.scheduler.runUntilIdle();
+  const [first] = h.store.listGates({ status: 'pending' });
+  h.store.decideGate(first.id, 'approved', 'admin');
+
+  // 批准之后、合并之前，有人在流程之外往 PR 推了新提交
+  h.host.pr.headSha = 'sha-2';
+  await h.scheduler.runUntilIdle();
+
+  assert.equal(h.host.calls.merge.length, 0, 'the approved sha-1 is not merged once the head moved');
+  const gates = h.store.listGates({ workItemId: item.id });
+  assert.deepEqual(gates.map(g => [g.objectVersion, g.status]), [['sha-1', 'superseded'], ['sha-2', 'pending']]);
+  assert.match(gates[0].decisionNote, /审批对象已变化（sha-1 → sha-2），旧批准作废/);
+  assert.equal(gates[1].evidence.ci.state, 'unknown', 'the new head has no CI evidence from this system');
+  assert.equal(h.store.getWorkItem(item.id).pullRequest.headSha, 'sha-2');
+  assert.equal(mergeStage(h.store, item).status, 'needs_attention');
+
+  h.store.decideGate(gates[1].id, 'approved', 'admin', '新提交也看过了');
+  await h.scheduler.runUntilIdle();
+  assert.deepEqual(h.host.calls.merge.map(c => c.expectedHeadSha), ['sha-2']);
+  assert.equal(h.store.getWorkItem(item.id).status, 'completed');
+});
+
+test('a push racing the merge is refused by the platform and becomes a visible reason, never a blind merge', async t => {
+  const h = harness(t);
+  t.after(() => h.db.close());
+  const item = h.publish();
+  await h.scheduler.runUntilIdle();
+  h.store.decideGate(h.store.listGates({ status: 'pending' })[0].id, 'approved', 'admin');
+  h.host.rejectNextMerge('Head branch was modified. Review and try the merge again.');
+  await h.scheduler.runUntilIdle();
+  assert.equal(mergeStage(h.store, item).status, 'needs_attention');
+  assert.match(mergeStage(h.store, item).attentionReason, /合并失败，需要处理后重新审批.*Head branch was modified/);
+  assert.equal(h.host.pr.merged, false);
+  assert.equal(h.host.calls.merge.length, 1, 'the failed merge is not retried on its own');
+
+  // 失败的批准作废，按同一提交重新等待审批，证据里带着失败原因；再次批准后合并成功
+  const gates = h.store.listGates({ workItemId: item.id });
+  assert.deepEqual(gates.map(g => [g.objectVersion, g.status]), [['sha-1', 'superseded'], ['sha-1', 'pending']]);
+  assert.match(gates[0].decisionNote, /合并失败，批准作废/);
+  assert.match(gates[1].evidence.mergeError, /Head branch was modified/);
+  h.store.decideGate(gates[1].id, 'approved', 'admin', '冲突已解决');
+  await h.scheduler.runUntilIdle();
+  assert.equal(h.store.getWorkItem(item.id).status, 'completed');
+});
+
+test('a pending approval survives a core restart and never auto-approves with time', async t => {
+  const first = harness(t);
+  const item = first.publish();
+  await first.scheduler.runUntilIdle();
+  const [gate] = first.store.listGates({ status: 'pending' });
+  first.db.close();
+
+  const second = harness(t, { dbPath: first.file });
+  t.after(() => second.db.close());
+  second.host.pr.headSha = 'sha-1';
+  // 重启后反复调度（相当于等了很久），审批仍是待定，不会自动通过或合并
+  for (let i = 0; i < 5; i++) await second.scheduler.tick();
+  assert.equal(second.store.getGate(gate.id).status, 'pending');
+  assert.equal(mergeStage(second.store, item).status, 'needs_attention');
+  assert.equal(second.host.calls.merge.length, 0);
+});
+
+test('request changes sends the task back to development without counting a repair round', async t => {
+  const h = harness(t);
+  t.after(() => h.db.close());
+  const item = h.publish();
+  await h.scheduler.runUntilIdle();
+  h.ran.length = 0;
+  h.store.decideGate(h.store.listGates({ status: 'pending' })[0].id, 'changes_requested', 'admin', '按钮文案改成「登录」');
+
+  const workItem = h.store.getWorkItem(item.id);
+  assert.equal(workItem.reworkFeedback, '管理员要求修改：按钮文案改成「登录」');
+  assert.equal(workItem.repairRounds, 0);
+  h.host.pr.headSha = 'sha-2';
+  await h.scheduler.runUntilIdle();
+  assert.deepEqual(h.ran, ['develop', 'deliver', 'ci', 'test'], 'the whole pipeline runs again');
+  assert.deepEqual(h.store.listGates({ workItemId: item.id }).map(g => [g.objectVersion, g.status]), [['sha-1', 'changes_requested'], ['sha-2', 'pending']]);
+});
+
+test('reject and stop both end the task with the reason, and a decided gate cannot be decided again', async t => {
+  for (const [decision, pattern] of [['rejected', /合并审批被拒绝：方向不对/], ['stopped', /管理员停止了任务：方向不对/]]) {
+    const h = harness(t);
+    t.after(() => h.db.close());
+    const item = h.publish();
+    await h.scheduler.runUntilIdle();
+    const [gate] = h.store.listGates({ status: 'pending' });
+    h.store.decideGate(gate.id, decision, 'admin', '方向不对');
+    assert.equal(h.store.getWorkItem(item.id).status, 'failed');
+    assert.match(mergeStage(h.store, item).error, pattern);
+    assert.equal(h.store.decideGate(gate.id, 'approved', 'admin'), undefined);
+    assert.equal(h.host.calls.merge.length, 0);
+  }
+});
+
+test('a PR already merged when the stage reruns is recorded, not merged twice; a closed PR needs a human', async t => {
+  const h = harness(t);
+  t.after(() => h.db.close());
+  const item = h.publish();
+  await h.scheduler.runUntilIdle();
+  // 例如核心在合并成功后、记账前崩溃：平台上已合并
+  Object.assign(h.host.pr, { merged: true, state: 'closed', mergeCommitSha: 'merged-elsewhere' });
+  h.store.decideGate(h.store.listGates({ status: 'pending' })[0].id, 'approved', 'admin');
+  await h.scheduler.runUntilIdle();
+  assert.equal(h.host.calls.merge.length, 0);
+  assert.equal(h.store.getWorkItem(item.id).pullRequest.mergedSha, 'merged-elsewhere');
+  assert.equal(h.store.getWorkItem(item.id).status, 'completed');
+
+  const closed = harness(t);
+  t.after(() => closed.db.close());
+  const other = closed.publish();
+  closed.host.pr.state = 'closed';
+  await closed.scheduler.runUntilIdle();
+  assert.match(mergeStage(closed.store, other).attentionReason, /PR #7 已在流程之外被关闭/);
+});
+
+test('gates API: list pending, decide with a note, 409 on repeats, decisions visible in work item details', async t => {
+  const h = harness(t);
+  t.after(() => h.db.close());
+  const item = h.publish();
+  await h.scheduler.runUntilIdle();
+  const tokens = new AdminTokenStore(h.db);
+  const admin = tokens.issue();
+  const server = createTaskCenterServer({ store: h.store, tokens, projects: [project], ledger: new BudgetLedger(h.db, { projects: [project], budget: {} }) });
+  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+  t.after(() => { server.closeAllConnections(); server.close(); });
+  const base = `http://127.0.0.1:${server.address().port}`;
+  const api = (path, init = {}) => fetch(`${base}${path}`, { ...init, headers: { authorization: `Bearer ${admin}`, 'content-type': 'application/json', ...init.headers } });
+
+  const { gates } = await (await api('/api/v1/gates?status=pending')).json();
+  const gate = GateApprovalSchema.parse(gates[0]);
+  assert.equal((await api('/api/v1/gates?status=bogus')).status, 400);
+
+  const approved = await api(`/api/v1/gates/${gate.id}/approve`, { method: 'POST', body: JSON.stringify({ note: '可以合并' }) });
+  assert.equal(approved.status, 200);
+  const body = GateApprovalSchema.parse(await approved.json());
+  assert.deepEqual([body.status, body.decidedBy, body.decisionNote], ['approved', 'admin', '可以合并']);
+  const again = await api(`/api/v1/gates/${gate.id}/stop`, { method: 'POST' });
+  assert.equal(again.status, 409);
+  assert.match((await again.json()).error, /已批准/);
+  assert.equal((await api('/api/v1/gates/nope/approve', { method: 'POST' })).status, 404);
+
+  await h.scheduler.runUntilIdle();
+  const detail = WorkItemDetailSchema.parse(await (await api(`/api/v1/work-items/${item.id}`)).json());
+  assert.equal(detail.gates[0].status, 'approved');
+  assert.equal(detail.pullRequest.mergedSha, 'merge-of-sha-1');
+  assert.equal(detail.status, 'completed');
+});
