@@ -30,8 +30,8 @@ export const CLASSIFY_STAGE: StageDefinition = { key: 'classify', capability: 'c
 export const PRODUCT_STAGE: StageDefinition = { key: 'product', capability: 'product' };
 
 /**
- * 首版模板注册表。CI/预览、合并与发布门禁等阶段随对应切片加入「开发」模板；
- * 「产品分析」的方案审核门禁随产品阶段切片加入。
+ * 首版模板注册表。方案审核不是单独的阶段：产品阶段提交方案后停在「待方案审核」，
+ * 批准后产品阶段才完成（见 product.ts），因此「产品分析」只有一个产品阶段。
  */
 export const STAGE_TEMPLATES = {
   development: {

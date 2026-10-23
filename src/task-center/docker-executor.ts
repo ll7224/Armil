@@ -29,7 +29,7 @@ import {
 } from './executor.js';
 import { GitWorkspaces } from './git-workspace.js';
 import type { StageTask } from './store.js';
-import { WORKER_PROMPT_SUFFIX, workerCommand, workerEnv } from './worker-command.js';
+import { READ_ONLY_WORKER_PROMPT_SUFFIX, WORKER_PROMPT_SUFFIX, workerCommand, workerEnv } from './worker-command.js';
 
 /** 一次尝试的落盘记录：重启后靠它找回容器与 worktree */
 export interface AttemptRecord {
@@ -110,7 +110,9 @@ export class DockerStageExecutor implements StageExecutor {
       };
     }
     const env = workerEnv(modelAccess, this.options.worker.gatewayName);
-    const prompt = stagePrompt(workItem, stage, agent, execution.approvals) + WORKER_PROMPT_SUFFIX;
+    // 产品阶段只读：不提交改动，方案与澄清由核心从输出中解析
+    const suffix = stage.stageKey === 'product' ? READ_ONLY_WORKER_PROMPT_SUFFIX : WORKER_PROMPT_SUFFIX;
+    const prompt = stagePrompt(workItem, stage, agent, execution.approvals, execution.briefing) + suffix;
     const record: AttemptRecord = {
       container: `aos-${key}`,
       engine: agent.engine,

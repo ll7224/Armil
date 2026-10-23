@@ -105,7 +105,11 @@ function nextStep(item: BoardItem, current: StageTask | undefined, label: string
   if (item.status === 'completed') return '已完成';
   if (item.status === 'failed') return '已失败，需要人工查看原因';
   if (!current) return '等待生成阶段';
-  if (current.status === 'needs_attention') return `需要你决定：${label}`;
+  if (current.status === 'needs_attention') {
+    if (current.attentionReason?.startsWith('待澄清')) return '需要你回答澄清问题';
+    if (current.attentionReason?.startsWith('待方案审核')) return '需要你审核方案';
+    return `需要你决定：${label}`;
+  }
   if (current.status === 'claimed') return `${label}进行中`;
   if (current.status === 'ready') return current.waitingReason ? `${label}等待中` : `等待开始${label}`;
   return `等待${label}`;

@@ -41,6 +41,7 @@ export const WorkItemSchema = z.object({
   }).optional().describe('交付阶段创建或更新的草稿 PR'),
   repairRounds: z.number().int().describe('已自动退回研发的次数（测试 / CI 失败），人工批准继续后清零'),
   reworkFeedback: z.string().optional().describe('最近一次退回研发的原因'),
+  approvedPlanId: z.string().optional().describe('管理员批准的方案（产品产物 id）；研发等后续阶段以这一版为输入'),
   createdAt: z.string(),
   updatedAt: z.string(),
 }).meta({ id: 'WorkItem' });
@@ -103,9 +104,9 @@ export const GateApprovalSchema = z.object({
   projectId: z.string(),
   workItemId: z.string(),
   stageId: z.string(),
-  gate: z.enum(['merge', 'release']),
-  subject: z.record(z.string(), z.unknown()).describe('审批对象：合并门禁为 PR 与头提交；发布门禁为合并提交、目标环境与流水线配置'),
-  objectVersion: z.string().describe('对象版本（合并门禁为头提交；发布门禁为合并提交 + 环境 + 流水线配置）；变化后旧审批作废'),
+  gate: z.enum(['plan', 'merge', 'release']).describe('plan：方案审核；merge：合并门禁；release：发布门禁'),
+  subject: z.record(z.string(), z.unknown()).describe('审批对象：方案审核为 { artifactId, version, content }；合并门禁为 PR 与头提交；发布门禁为合并提交、目标环境与流水线配置'),
+  objectVersion: z.string().describe('对象版本（方案审核为方案版本 + 内容摘要；合并门禁为头提交；发布门禁为合并提交 + 环境 + 流水线配置）；变化后旧审批作废'),
   evidence: z.record(z.string(), z.unknown()).describe('证据：CI 结论、测试结果、修复轮次、预览地址'),
   status: z.enum(['pending', 'approved', 'rejected', 'changes_requested', 'stopped', 'superseded']),
   decidedBy: z.string().optional(),
@@ -113,6 +114,28 @@ export const GateApprovalSchema = z.object({
   createdAt: z.string(),
   decidedAt: z.string().optional(),
 }).meta({ id: 'GateApproval' });
+
+/** 产品阶段产物：带版本的 Markdown 方案，或一轮澄清问题 */
+export const ProductArtifactSchema = z.object({
+  id: z.string(),
+  projectId: z.string(),
+  workItemId: z.string(),
+  stageId: z.string(),
+  attempt: z.number().int().describe('产生它的尝试次数'),
+  kind: z.enum(['plan', 'clarification']),
+  version: z.number().int().describe('同一工作项内按种类递增：方案第 N 版、第 N 轮澄清'),
+  content: z.string().describe('Markdown：方案全文，或澄清问题列表'),
+  questions: z.array(z.string()).optional().describe('澄清问题（仅 clarification）'),
+  answers: z.array(z.string()).optional().describe('管理员的回答，与 questions 一一对应'),
+  status: z.enum(['submitted', 'pending', 'answered', 'superseded']).describe('方案恒为 submitted（去向看方案审核）；澄清为 pending / answered，被同阶段更新的产物取代时为 superseded'),
+  createdAt: z.string(),
+  answeredAt: z.string().optional(),
+}).meta({ id: 'ProductArtifact' });
+
+/** 回答一轮澄清的请求体 */
+export const ClarificationAnswerSchema = z.object({
+  answers: z.array(z.string().trim().min(1, '每个问题都需要回答').max(4_000)).min(1).describe('与问题一一对应'),
+}).meta({ id: 'ClarificationAnswer' });
 
 /** 对门禁审批作决定的请求体 */
 export const GateDecisionSchema = z.object({
@@ -124,6 +147,7 @@ export const WorkItemDetailSchema = WorkItemSchema.extend({
   stages: z.array(StageTaskSchema),
   escalations: z.array(EscalationSchema),
   gates: z.array(GateApprovalSchema),
+  artifacts: z.array(ProductArtifactSchema).describe('产品阶段的方案与澄清，按创建顺序'),
   networkDenials: z.array(NetworkDenialSchema),
 }).meta({ id: 'WorkItemDetail' });
 
@@ -183,6 +207,7 @@ export const TaskEventSchema = z.discriminatedUnion('type', [
   z.object({ seq: z.number().int(), type: z.literal('stage_task.updated'), createdAt: z.string(), payload: z.object({ stageTask: StageTaskSchema }) }),
   z.object({ seq: z.number().int(), type: z.literal('escalation.updated'), createdAt: z.string(), payload: z.object({ escalation: EscalationSchema }) }),
   z.object({ seq: z.number().int(), type: z.literal('gate.updated'), createdAt: z.string(), payload: z.object({ gate: GateApprovalSchema }) }),
+  z.object({ seq: z.number().int(), type: z.literal('artifact.updated'), createdAt: z.string(), payload: z.object({ artifact: ProductArtifactSchema }) }),
 ]).meta({ id: 'TaskEvent' });
 
 /** SSE reset 事件：无法补发时发送，客户端应重新拉取快照 */
@@ -195,7 +220,8 @@ export const ResetEventSchema = z.object({
 const SCHEMAS = [
   ErrorSchema, NewWorkItemSchema, WorkItemSchema, StageTaskSchema, WorkItemDetailSchema,
   ProjectSummarySchema, SnapshotSchema, ProjectUsageSchema, StageLogSchema, TokenSchema,
-  EscalationSchema, NetworkDenialSchema, EscalationDecisionSchema, GateApprovalSchema, GateDecisionSchema, TaskEventSchema, ResetEventSchema,
+  EscalationSchema, NetworkDenialSchema, EscalationDecisionSchema, GateApprovalSchema, GateDecisionSchema,
+  ProductArtifactSchema, ClarificationAnswerSchema, TaskEventSchema, ResetEventSchema,
 ];
 
 /** OpenAPI 引用与常用响应片段的简写 */
@@ -206,7 +232,7 @@ const errors = {
   401: { description: '缺少或无效的管理员令牌', ...json('Error') },
 };
 
-const REQUEST_SCHEMAS = new Set<z.ZodType>([NewWorkItemSchema, EscalationDecisionSchema, GateDecisionSchema]);
+const REQUEST_SCHEMAS = new Set<z.ZodType>([NewWorkItemSchema, EscalationDecisionSchema, GateDecisionSchema, ClarificationAnswerSchema]);
 
 function componentSchemas(): Record<string, unknown> {
   // Requests are described as clients send them (defaults optional), responses as the core returns them.
@@ -263,13 +289,28 @@ export function buildOpenApiDocument(version: string): Record<string, unknown> {
       },
       '/api/v1/gates/{id}/{decision}': {
         post: {
-          summary: '对门禁审批作决定：approve 批准（合并门禁由 App 合并；发布门禁触发发布流水线）、reject 拒绝、request-changes 要求修改（仅合并门禁，退回研发）、stop 停止任务',
+          summary: '对门禁审批作决定：approve 批准（方案审核交给研发；合并门禁由 App 合并；发布门禁触发发布流水线）、reject 拒绝、request-changes 要求修改（方案审核按意见出新一版；合并门禁退回研发；发布门禁不支持）、stop 停止任务',
           parameters: [
             { name: 'id', in: 'path', required: true, schema: { type: 'string' } },
             { name: 'decision', in: 'path', required: true, schema: { type: 'string', enum: ['approve', 'reject', 'request-changes', 'stop'] } },
           ],
           requestBody: { required: false, ...json('GateDecision') },
           responses: { 200: { description: '决定后的审批', ...json('GateApproval') }, 401: errors[401], 404: { description: '不存在', ...json('Error') }, 409: { description: '已决定或已作废', ...json('Error') } },
+        },
+      },
+      '/api/v1/clarifications': {
+        get: {
+          summary: '澄清问题列表（桌面端「需要我决定」）',
+          parameters: [{ name: 'status', in: 'query', required: false, schema: { type: 'string', enum: ['pending', 'answered', 'superseded'] } }],
+          responses: { 200: { description: '澄清', content: { 'application/json': { schema: { type: 'object', properties: { clarifications: { type: 'array', items: ref('ProductArtifact') } }, required: ['clarifications'] } } } }, 401: errors[401] },
+        },
+      },
+      '/api/v1/clarifications/{id}/answer': {
+        post: {
+          summary: '回答一轮澄清；产品阶段随即带着回答重新执行',
+          parameters: [{ name: 'id', in: 'path', required: true, schema: { type: 'string' } }],
+          requestBody: { required: true, ...json('ClarificationAnswer') },
+          responses: { 200: { description: '作答后的澄清', ...json('ProductArtifact') }, ...errors, 404: { description: '不存在', ...json('Error') }, 409: { description: '已经作答或已作废', ...json('Error') } },
         },
       },
       '/api/v1/escalations': {

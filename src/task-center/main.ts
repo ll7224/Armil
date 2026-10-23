@@ -28,6 +28,7 @@ import { openDatabase } from './db.js';
 import { createMockExecutor, RoutingExecutor } from './executor.js';
 import { createTaskCenterServer } from './http.js';
 import { createModelProxyServer, ModelAccessRegistry } from './model-proxy.js';
+import { ProductFlowExecutor } from './product.js';
 import { TaskScheduler } from './scheduler.js';
 import { TaskStore } from './store.js';
 import { printTokenOnce } from './token-cli.js';
@@ -89,7 +90,8 @@ const coreSteps = {
   merge: new MergeGateExecutor({ store, codeHost }),
   release: new ReleaseGateExecutor({ store, codeHost }),
 };
-const executor = new RoutingExecutor({ direct: new DirectStageExecutor(), cli: cliExecutor, core: coreSteps });
+/** 产品流程包装：为各阶段补充已批准的方案等输入，并把产品阶段的输出转成方案审核或澄清 */
+const executor = new ProductFlowExecutor(store, new RoutingExecutor({ direct: new DirectStageExecutor(), cli: cliExecutor, core: coreSteps }));
 if (config.agents.length === 0) console.warn('[task-center] 未配置任何 Agent，所有阶段都会停在「没有合适 Agent」');
 
 const scheduler = new TaskScheduler(store, executor, config.projects, {

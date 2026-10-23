@@ -2,7 +2,14 @@
  * 核心管理 API 客户端：所有请求都带管理员令牌（Bearer）。
  */
 import { AuthError } from './sse.js';
-import type { BoardItem, NewWorkItem, ProjectSummary, Snapshot } from './types.js';
+import type { BoardItem, Escalation, GateAction, GateApproval, NewWorkItem, ProductArtifact, ProjectSummary, Snapshot } from './types.js';
+
+/** 待管理员处理的全部事项 */
+export interface PendingDecisions {
+  gates: GateApproval[];
+  clarifications: ProductArtifact[];
+  escalations: Escalation[];
+}
 
 export class CoreClient {
   /**
@@ -42,5 +49,30 @@ export class CoreClient {
 
   publish(input: NewWorkItem): Promise<BoardItem> {
     return this.request('/api/v1/work-items', { method: 'POST', body: JSON.stringify(input) });
+  }
+
+  /** 「需要我决定」：待定的门禁审批、待作答的澄清、待处理的越界请求 */
+  async pendingDecisions(): Promise<PendingDecisions> {
+    const [{ gates }, { clarifications }, { escalations }] = await Promise.all([
+      this.request<{ gates: GateApproval[] }>('/api/v1/gates?status=pending'),
+      this.request<{ clarifications: ProductArtifact[] }>('/api/v1/clarifications?status=pending'),
+      this.request<{ escalations: Escalation[] }>('/api/v1/escalations?status=pending'),
+    ]);
+    return { gates, clarifications, escalations };
+  }
+
+  /** 回答一轮澄清；answers 与问题一一对应 */
+  answerClarification(id: string, answers: string[]): Promise<ProductArtifact> {
+    return this.request(`/api/v1/clarifications/${encodeURIComponent(id)}/answer`, { method: 'POST', body: JSON.stringify({ answers }) });
+  }
+
+  /** 对门禁审批作决定；note 在要求修改时作为修改意见 */
+  decideGate(id: string, action: GateAction, note?: string): Promise<GateApproval> {
+    return this.request(`/api/v1/gates/${encodeURIComponent(id)}/${action}`, { method: 'POST', body: JSON.stringify(note ? { note } : {}) });
+  }
+
+  /** 批准或拒绝越界请求 */
+  decideEscalation(id: string, action: 'approve' | 'reject', note?: string): Promise<Escalation> {
+    return this.request(`/api/v1/escalations/${encodeURIComponent(id)}/${action}`, { method: 'POST', body: JSON.stringify(note ? { note } : {}) });
   }
 }

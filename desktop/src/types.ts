@@ -31,6 +31,8 @@ export interface WorkItem {
   status: WorkItemStatus;
   repairRounds?: number;
   pullRequest?: { number: number; url: string; headSha: string; mergedSha?: string; previewUrl?: string };
+  /** 管理员批准的方案（产品产物 id） */
+  approvedPlanId?: string;
   createdAt: string;
   updatedAt: string;
 }
@@ -42,12 +44,56 @@ export interface Snapshot {
   workItems: BoardItem[];
 }
 
-/** SSE 推送的看板事件；越界请求与门禁审批事件看板暂不展示，但会推进序号 */
+/** SSE 推送的看板事件；越界请求、门禁审批与产品产物事件不改变看板，但会推进序号并触发刷新「需要我决定」 */
 export type TaskEvent =
   | { seq: number; type: 'work_item.created'; payload: { workItem: WorkItem; stages: StageTask[] } }
   | { seq: number; type: 'work_item.updated'; payload: { workItem: WorkItem } }
   | { seq: number; type: 'stage_task.updated'; payload: { stageTask: StageTask } }
-  | { seq: number; type: 'escalation.updated' | 'gate.updated'; payload: unknown };
+  | { seq: number; type: 'escalation.updated' | 'gate.updated' | 'artifact.updated'; payload: unknown };
+
+/** 门禁审批：方案审核 / 合并 / 发布 */
+export interface GateApproval {
+  id: string;
+  projectId: string;
+  workItemId: string;
+  stageId: string;
+  gate: 'plan' | 'merge' | 'release';
+  /** 方案审核为 { artifactId, version, content }；合并门禁为 { prNumber, prUrl, headSha }；发布门禁为合并提交、环境等 */
+  subject: Record<string, unknown>;
+  objectVersion: string;
+  evidence: Record<string, unknown>;
+  status: 'pending' | 'approved' | 'rejected' | 'changes_requested' | 'stopped' | 'superseded';
+  createdAt: string;
+}
+
+/** 产品阶段产物：方案或一轮澄清 */
+export interface ProductArtifact {
+  id: string;
+  workItemId: string;
+  stageId: string;
+  kind: 'plan' | 'clarification';
+  version: number;
+  content: string;
+  questions?: string[];
+  answers?: string[];
+  status: 'submitted' | 'pending' | 'answered' | 'superseded';
+  createdAt: string;
+}
+
+/** 越界请求 */
+export interface Escalation {
+  id: string;
+  workItemId: string;
+  stageId: string;
+  kind: 'network' | 'agent' | 'delivery' | 'repair';
+  subject: string;
+  detail?: string;
+  status: 'pending' | 'approved' | 'rejected';
+  createdAt: string;
+}
+
+/** 门禁审批的决定（与核心接口路径一致） */
+export type GateAction = 'approve' | 'reject' | 'request-changes' | 'stop';
 
 export interface ProjectSummary {
   id: string;

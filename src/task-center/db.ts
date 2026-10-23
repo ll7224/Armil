@@ -367,6 +367,59 @@ export const MIGRATIONS: ReadonlyArray<{ version: number; sql: string }> = [
       ALTER TABLE external_operations_v10 RENAME TO external_operations;
     `,
   },
+  {
+    version: 11,
+    sql: `
+      -- 门禁新增 plan（方案审核）。SQLite 不能改 CHECK，重建表
+      CREATE TABLE gate_approvals_v11 (
+        id TEXT PRIMARY KEY,
+        project_id TEXT NOT NULL,
+        work_item_id TEXT NOT NULL REFERENCES work_items (id),
+        stage_id TEXT NOT NULL REFERENCES stage_tasks (id),
+        gate TEXT NOT NULL CHECK (gate IN ('plan', 'merge', 'release')),
+        subject TEXT NOT NULL,
+        object_version TEXT NOT NULL,
+        evidence TEXT NOT NULL,
+        status TEXT NOT NULL CHECK (status IN ('pending', 'approved', 'rejected', 'changes_requested', 'stopped', 'superseded')),
+        decided_by TEXT,
+        decision_note TEXT,
+        created_at TEXT NOT NULL,
+        decided_at TEXT
+      );
+      INSERT INTO gate_approvals_v11 SELECT * FROM gate_approvals;
+      DROP TABLE gate_approvals;
+      ALTER TABLE gate_approvals_v11 RENAME TO gate_approvals;
+      CREATE INDEX gate_approvals_stage ON gate_approvals (stage_id, created_at);
+      CREATE INDEX gate_approvals_status ON gate_approvals (status, created_at);
+
+      -- 产品阶段产物：带版本的 Markdown 方案与澄清问题
+      CREATE TABLE product_artifacts (
+        id TEXT PRIMARY KEY,
+        project_id TEXT NOT NULL,
+        work_item_id TEXT NOT NULL REFERENCES work_items (id),
+        stage_id TEXT NOT NULL REFERENCES stage_tasks (id),
+        -- 产生该产物的尝试次数：只有当前尝试的产物能决定阶段去向
+        attempt INTEGER NOT NULL,
+        kind TEXT NOT NULL CHECK (kind IN ('plan', 'clarification')),
+        -- 同一工作项内按种类递增：方案第 N 版、第 N 轮澄清
+        version INTEGER NOT NULL,
+        content TEXT NOT NULL,
+        -- 澄清问题与管理员的回答（JSON 字符串数组，一一对应）
+        questions TEXT,
+        answers TEXT,
+        -- 方案恒为 submitted（去向看方案审核）；澄清为 pending / answered，被同阶段更新的产物取代时为 superseded
+        status TEXT NOT NULL CHECK (status IN ('submitted', 'pending', 'answered', 'superseded')),
+        created_at TEXT NOT NULL,
+        answered_at TEXT,
+        UNIQUE (work_item_id, kind, version)
+      );
+      CREATE INDEX product_artifacts_stage ON product_artifacts (stage_id, created_at);
+      CREATE INDEX product_artifacts_status ON product_artifacts (kind, status);
+
+      -- 管理员批准的方案（product_artifacts.id）；研发等后续阶段以它为输入
+      ALTER TABLE work_items ADD COLUMN approved_plan_id TEXT;
+    `,
+  },
 ];
 
 /** 当前代码期望的结构版本 */

@@ -8,6 +8,7 @@ import { ClaudeAdapter } from '../cli/claude-adapter.js';
 import { runCli } from '../cli/runner.js';
 import type { CliAdapter, CliEvent } from '../cli/types.js';
 import type { AgentConfig, ProjectConfig } from './config.js';
+import { PLAN_SECTIONS } from './product.js';
 import type { StageFollowUp, StageTask, WorkItem } from './store.js';
 
 /** 一次执行尝试可用的模型代理入口：CLI 只拿到临时令牌，拿不到真实 API Key */
@@ -33,6 +34,8 @@ export interface StageExecution {
   modelAccess?: ModelAccess;
   /** 管理员已批准的越界事项及说明，写进提示词，让重新开始的执行知道可以做什么 */
   approvals?: string[];
+  /** 核心补充的阶段输入（已批准的方案、澄清问答、方案修改意见等），见 product.ts 的 stageBriefing */
+  briefing?: string[];
   /** CLI 实时事件回调（工具调用、文本输出等） */
   onEvent?: (event: CliEvent) => void;
   /** 每当执行有任何输出时调用；调度器据此续租并判断静默超时 */
@@ -121,8 +124,11 @@ export interface StageExecutor {
   previousAccessToken?(stage: StageTask, agent: AgentConfig): Promise<string | undefined>;
 }
 
-/** 把工作项与阶段信息拼成交给 CLI 的提示词；首行「阶段：xxx」也被模拟 CLI 用来识别阶段 */
-export function stagePrompt(workItem: WorkItem, stage: StageTask, agent?: AgentConfig, approvals: string[] = []): string {
+/**
+ * 把工作项与阶段信息拼成交给 CLI 的提示词；「阶段：xxx」行也被模拟 CLI 用来识别阶段。
+ * @param briefing 核心补充的阶段输入，放在任务信息之前
+ */
+export function stagePrompt(workItem: WorkItem, stage: StageTask, agent?: AgentConfig, approvals: string[] = [], briefing: string[] = []): string {
   const pr = workItem.pullRequest;
   /** 开发模板中的测试阶段：检验固定提交，并要求给出机器可读的结论 */
   const verifying = stage.capability === 'test' && workItem.template === 'development';
@@ -137,6 +143,7 @@ export function stagePrompt(workItem: WorkItem, stage: StageTask, agent?: AgentC
       '',
     ] : verifying ? ['最后单独输出一行结论：TEST_RESULT: PASS，或 TEST_RESULT: FAIL: 失败原因', ''] : []),
     ...(approvals.length > 0 ? ['管理员已批准的越界事项：', ...approvals.map(item => `- ${item}`), ''] : []),
+    ...briefing,
     `阶段：${stage.stageKey}`,
     `任务：${workItem.title}`,
     `目标：${workItem.goal}`,
@@ -167,11 +174,11 @@ export class CliStageExecutor implements StageExecutor {
       : { kind: 'unknown', reason: '核心重启时该阶段正在执行，CLI 可能已修改工作区，无法确认执行结果' };
   }
 
-  async run({ workItem, stage, project, agent, signal, modelAccess, onEvent, onActivity }: StageExecution): Promise<StageResult> {
+  async run({ workItem, stage, project, agent, signal, modelAccess, approvals, briefing, onEvent, onActivity }: StageExecution): Promise<StageResult> {
     const result = await runCli({
       env: modelAccess ? modelAccessEnv(modelAccess) : undefined,
       adapter: this.adapterFor(stage),
-      prompt: stagePrompt(workItem, stage, agent),
+      prompt: stagePrompt(workItem, stage, agent, approvals, briefing),
       cwd: project.workspaceDir,
       signal,
       timeoutMs: this.options.timeoutMs,
@@ -211,11 +218,13 @@ export class MockCliAdapter implements CliAdapter {
   /** 生成 `node -e <脚本>` 参数：脚本按间隔逐行输出 init → assistant → result 三条事件 */
   buildArgs(prompt: string): string[] {
     const stage = /^阶段：(.+)$/m.exec(prompt)?.[1] ?? 'unknown';
+    /** 测试阶段附带通过结论，模拟开发模板中「测试通过」；产品阶段给出一版最小方案，进入方案审核 */
+    const verdict = stage === 'test' ? '\nTEST_RESULT: PASS'
+      : stage === 'product' ? `\nPRODUCT_PLAN_BEGIN\n${PLAN_SECTIONS.map(name => `## ${name}\n模拟${name}`).join('\n')}\nPRODUCT_PLAN_END` : '';
     const events = [
       { type: 'system', subtype: 'init', session_id: `mock-${stage}` },
       { type: 'assistant', message: { content: [{ type: 'text', text: `正在执行 ${stage}` }] } },
-      // 测试阶段附带通过结论，模拟开发模板中「测试通过」
-      { type: 'result', subtype: 'success', result: `模拟执行完成：${stage}${stage === 'test' ? '\nTEST_RESULT: PASS' : ''}`, session_id: `mock-${stage}` },
+      { type: 'result', subtype: 'success', result: `模拟执行完成：${stage}${verdict}`, session_id: `mock-${stage}` },
     ];
     const script = `(async () => { for (const event of ${JSON.stringify(events)}) {
       process.stdout.write(JSON.stringify(event) + '\\n');

@@ -8,11 +8,11 @@
 import { readFileSync } from 'node:fs';
 import { createServer, type IncomingMessage, type RequestListener, type Server, type ServerResponse } from 'node:http';
 import { createServer as createHttpsServer } from 'node:https';
-import { buildOpenApiDocument, EscalationDecisionSchema, GateDecisionSchema, NewWorkItemSchema } from './api-contract.js';
+import { buildOpenApiDocument, ClarificationAnswerSchema, EscalationDecisionSchema, GateDecisionSchema, NewWorkItemSchema } from './api-contract.js';
 import { bearerToken, type AdminTokenStore } from './auth.js';
 import type { BudgetLedger } from './budget.js';
 import { MODEL_PROVIDERS, type ModelProvider, type ProjectConfig, type TaskCenterConfig } from './config.js';
-import type { GateApproval, GateDecision, StageTask, TaskEvent, TaskStore } from './store.js';
+import type { GateApproval, GateDecision, ProductArtifact, StageTask, TaskEvent, TaskStore } from './store.js';
 
 /** JSON 请求体上限（字节） */
 const MAX_BODY_BYTES = 64 * 1024;
@@ -161,6 +161,7 @@ export function createTaskCenterHandler(deps: TaskCenterApiDeps): RequestListene
       stages: store.listStageTasks(id),
       escalations: store.listEscalations({ workItemId: id }),
       gates: store.listGates({ workItemId: id }),
+      artifacts: store.listArtifacts({ workItemId: id }),
       networkDenials: store.listNetworkDenials(id),
     };
   };
@@ -199,6 +200,27 @@ export function createTaskCenterHandler(deps: TaskCenterApiDeps): RequestListene
       const decided = store.decideEscalation(id, decision[2] === 'approve' ? 'approved' : 'rejected', parsed.data.note);
       if (!decided) throw new HttpError(409, '越界请求已被并发决定');
       return send(res, 200, decided);
+    }
+
+    if (path === '/api/v1/clarifications' && method === 'GET') {
+      const status = url.searchParams.get('status');
+      if (status && !['pending', 'answered', 'superseded'].includes(status)) throw new HttpError(400, `未知状态: ${status}`);
+      return send(res, 200, { clarifications: store.listArtifacts({ kind: 'clarification', status: (status ?? undefined) as ProductArtifact['status'] | undefined }) });
+    }
+    const answer = /^\/api\/v1\/clarifications\/([^/]+)\/answer$/.exec(path);
+    if (answer && method === 'POST') {
+      const id = decodeURIComponent(answer[1]);
+      const existing = store.getArtifact(id);
+      if (existing?.kind !== 'clarification') throw new HttpError(404, `澄清不存在: ${id}`);
+      if (existing.status !== 'pending') throw new HttpError(409, existing.status === 'answered' ? '这轮澄清已经回答过' : '这轮澄清已作废（产品阶段已重新执行）');
+      const parsed = ClarificationAnswerSchema.safeParse(await readJson(req));
+      if (!parsed.success) throw new HttpError(400, parsed.error.issues.map(issue => issue.message).join('；'));
+      if (parsed.data.answers.length !== existing.questions!.length) {
+        throw new HttpError(400, `需要回答 ${existing.questions!.length} 个问题，收到 ${parsed.data.answers.length} 个回答`);
+      }
+      const answered = store.answerClarification(id, parsed.data.answers);
+      if (!answered) throw new HttpError(409, '这轮澄清已被并发回答或已作废');
+      return send(res, 200, answered);
     }
 
     if (path === '/api/v1/gates' && method === 'GET') {
