@@ -28,6 +28,7 @@ import { openDatabase } from './db.js';
 import { createMockExecutor, RoutingExecutor } from './executor.js';
 import { createTaskCenterServer } from './http.js';
 import { createModelProxyServer, ModelAccessRegistry } from './model-proxy.js';
+import { IssueIntake } from './intake.js';
 import { ProductFlowExecutor } from './product.js';
 import { TaskScheduler } from './scheduler.js';
 import { TaskStore } from './store.js';
@@ -111,8 +112,15 @@ const scheduler = new TaskScheduler(store, executor, config.projects, {
   },
   onError: error => console.error('[task-center] 调度失败', error),
 });
+/** Issue 收录：增量同步、经模型代理评分、按来源授权与阈值准入；与阶段调度互不占用并发 */
+const intake = new IssueIntake({
+  store, codeHost, projects: config.projects, agents,
+  modelAccess: { registry: modelAccess, anthropicBaseUrl: `${proxyOrigin}/anthropic`, openaiBaseUrl: `${proxyOrigin}/openai/v1` },
+  onError: (projectId, error) => console.error(`[task-center] 项目 ${projectId} 的 Issue 收录失败`, error),
+});
 const server = createTaskCenterServer({
   store, tokens, projects: config.projects, ledger,
+  syncIssues: projectId => intake.syncProject(projectId),
   corsOrigins: config.listen.corsOrigins,
   readLog: (stage, attempt) => readStageLog(config.dataDir, stage, attempt),
 }, config.listen.tls);
@@ -147,6 +155,7 @@ server.listen(config.listen.port, config.listen.host, () => {
   console.log(`[task-center] 已启动 ${scheme}://${config.listen.host}:${config.listen.port}（项目 ${config.projects.length} 个，Agent ${config.agents.length} 个，全局并发 ${config.concurrency.global}，执行器 ${config.executor}）`);
 });
 scheduler.start();
+intake.start();
 /** 锁心跳：与续租同频；发现锁被接管则立即停机，避免两个核心同时调度 */
 const lockHeartbeat = setInterval(() => {
   if (lock.heartbeat()) return;
@@ -164,6 +173,7 @@ async function shutdown(signal: string): Promise<void> {
   clearInterval(pruneTimer);
   clearInterval(lockHeartbeat);
   clearInterval(dockerTimer);
+  intake.stop();
   server.close();
   server.closeAllConnections();
   proxy.close();

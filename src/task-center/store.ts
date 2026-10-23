@@ -9,6 +9,7 @@
 import { createHash, randomUUID } from 'node:crypto';
 import type { DatabaseSync } from 'node:sqlite';
 import type { Classification } from './classifier.js';
+import type { IssueScore } from './intake.js';
 import {
   CLASSIFY_STAGE,
   templateStages,
@@ -57,6 +58,10 @@ export interface WorkItem {
   reworkFeedback?: string;
   /** 管理员批准的方案（产品产物 id）；研发等后续阶段以这一版为输入 */
   approvedPlanId?: string;
+  /** 来源：由 Issue 准入时记录；手动发布的工作项没有 */
+  source?: WorkItemSource;
+  /** 「来源已更新」：开工后来源 Issue 有变化的时间；只是标记，不改变工作项的输入 */
+  sourceUpdatedAt?: string;
   /** ISO 8601 时间 */
   createdAt: string;
   updatedAt: string;
@@ -93,6 +98,19 @@ export interface StageTask {
   updatedAt: string;
 }
 
+/** 工作项的来源：准入时的 Issue 快照 */
+export interface WorkItemSource {
+  kind: 'issue';
+  candidateId: string;
+  platform: string;
+  /** owner/repo */
+  repo: string;
+  number: number;
+  url: string;
+  /** 生成工作项时的源版本；之后来源变化只打「来源已更新」标记 */
+  sourceVersion: string;
+}
+
 /** 发布工作项的入参 */
 export interface NewWorkItem {
   projectId: string;
@@ -101,6 +119,11 @@ export interface NewWorkItem {
   title: string;
   goal: string;
   background?: string;
+  /** 仅对「开发」模板有效：在研发前插入产品阶段（含糊的需求） */
+  needsProduct?: boolean;
+  /** 已有的分类结论（例如来自 Issue 评分），随工作项一起保存 */
+  classification?: Classification;
+  source?: WorkItemSource;
 }
 
 /**
@@ -259,6 +282,74 @@ export function planObjectVersion(plan: Pick<ProductArtifact, 'version' | 'conte
   return `v${plan.version}:${createHash('sha256').update(plan.content).digest('hex').slice(0, 12)}`;
 }
 
+/**
+ * Issue 候选的状态：
+ * - pending：待评估（新收录、来源有变化、重新打开或管理员要求重评）
+ * - suggested：在建议区等管理员批准、拒绝或要求重评
+ * - admitted：已生成工作项（自动准入或管理员批准）
+ * - rejected：管理员拒绝
+ * - closed：准入前 Issue 已关闭；重新打开后回到 pending
+ */
+export type CandidateStatus = 'pending' | 'suggested' | 'admitted' | 'rejected' | 'closed';
+
+/** 从代码平台读到的 Issue 快照（加上核心算出的来源授权与源版本） */
+export interface CandidateSnapshot {
+  projectId: string;
+  platform: string;
+  /** 仓库稳定 id */
+  repoId: string;
+  /** owner/repo */
+  repo: string;
+  number: number;
+  url: string;
+  title: string;
+  body: string;
+  labels: string[];
+  author: string;
+  authorRole: string;
+  /** 来源授权：维护者创建，或带可信标签 */
+  sourceAuthorized: boolean;
+  authorizationReason: string;
+  issueState: 'open' | 'closed';
+  sourceVersion: string;
+  sourceUpdatedAt: string;
+}
+
+/** 一次评分；同一候选同一源版本同一轮只有一条 */
+export interface CandidateScore {
+  id: string;
+  candidateId: string;
+  sourceVersion: string;
+  round: number;
+  score: number;
+  verdict: IssueScore;
+  provider: string;
+  model: string;
+  promptVersion: string;
+  createdAt: string;
+}
+
+/** Issue 候选 */
+export interface IssueCandidate extends CandidateSnapshot {
+  id: string;
+  status: CandidateStatus;
+  /** 进入建议区的原因，或待评估卡住的原因（例如没有评分 Agent、预算不足） */
+  reason?: string;
+  /** 管理员每要求重评一次 +1 */
+  scoreRound: number;
+  /** 最近一次评分（可能针对较早的源版本，见 scoreCurrent） */
+  latestScore?: CandidateScore;
+  /** latestScore 是否针对当前源版本与当前轮次 */
+  scoreCurrent: boolean;
+  workItemId?: string;
+  /** auto 表示自动准入；admin 表示管理员决定 */
+  decidedBy?: string;
+  decisionNote?: string;
+  decidedAt?: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
 /** 依赖代理拒绝的一个目标（按尝试汇总） */
 export interface NetworkDenial {
   stageId: string;
@@ -287,7 +378,8 @@ export type TaskEvent =
   | { seq: number; type: 'stage_task.updated'; createdAt: string; payload: { stageTask: StageTask } }
   | { seq: number; type: 'escalation.updated'; createdAt: string; payload: { escalation: Escalation } }
   | { seq: number; type: 'gate.updated'; createdAt: string; payload: { gate: GateApproval } }
-  | { seq: number; type: 'artifact.updated'; createdAt: string; payload: { artifact: ProductArtifact } };
+  | { seq: number; type: 'artifact.updated'; createdAt: string; payload: { artifact: ProductArtifact } }
+  | { seq: number; type: 'candidate.updated'; createdAt: string; payload: { candidate: IssueCandidate } };
 
 export type TaskEventType = TaskEvent['type'];
 
@@ -316,6 +408,8 @@ function toWorkItem(row: Row): WorkItem {
     repairRounds: (row.repair_rounds as number | undefined) ?? 0,
     ...(row.rework_feedback != null ? { reworkFeedback: row.rework_feedback as string } : {}),
     ...(row.approved_plan_id != null ? { approvedPlanId: row.approved_plan_id as string } : {}),
+    ...(row.source != null ? { source: JSON.parse(row.source as string) as WorkItemSource } : {}),
+    ...(row.source_updated_at != null ? { sourceUpdatedAt: row.source_updated_at as string } : {}),
     createdAt: row.created_at as string,
     updatedAt: row.updated_at as string,
   };
@@ -377,6 +471,22 @@ function toArtifact(row: Row): ProductArtifact {
   };
 }
 
+/** 数据库行 → CandidateScore */
+function toScore(row: Row): CandidateScore {
+  return {
+    id: row.id as string,
+    candidateId: row.candidate_id as string,
+    sourceVersion: row.source_version as string,
+    round: row.round as number,
+    score: row.score as number,
+    verdict: JSON.parse(row.verdict as string) as IssueScore,
+    provider: row.provider as string,
+    model: row.model as string,
+    promptVersion: row.prompt_version as string,
+    createdAt: row.created_at as string,
+  };
+}
+
 /** 数据库行 → StageTask；NULL 列转为缺省字段 */
 function toStageTask(row: Row): StageTask {
   return {
@@ -422,18 +532,26 @@ export class TaskStore {
    * 第一个阶段为 ready，其余 blocked。
    */
   createWorkItem(input: NewWorkItem): WorkItem {
-    const id = randomUUID();
     const at = new Date(this.now()).toISOString();
-    const stages = input.template ? templateStages(input.template) : [CLASSIFY_STAGE];
+    let id!: string;
     this.transaction(() => {
-      this.db.prepare(`
-        INSERT INTO work_items (id, project_id, template, title, goal, background, status, created_at, updated_at)
-        VALUES (?, ?, ?, ?, ?, ?, 'pending', ?, ?)
-      `).run(id, input.projectId, input.template ?? TRIAGE_TEMPLATE, input.title, input.goal, input.background ?? null, at, at);
-      this.insertStages(id, 0, stages, at);
-      this.appendEvent('work_item.created', { workItem: this.getWorkItem(id)!, stages: this.listStageTasks(id) }, at);
+      id = this.insertWorkItem(input, at);
     });
     return this.getWorkItem(id)!;
+  }
+
+  /** createWorkItem 的事务内实现；返回新工作项 id */
+  private insertWorkItem(input: NewWorkItem, at: string): string {
+    const id = randomUUID();
+    const stages = input.template ? templateStages(input.template, { needsProduct: input.needsProduct }) : [CLASSIFY_STAGE];
+    this.db.prepare(`
+      INSERT INTO work_items (id, project_id, template, title, goal, background, status, classification, source, created_at, updated_at)
+      VALUES (?, ?, ?, ?, ?, ?, 'pending', ?, ?, ?, ?)
+    `).run(id, input.projectId, input.template ?? TRIAGE_TEMPLATE, input.title, input.goal, input.background ?? null,
+      input.classification ? JSON.stringify(input.classification) : null, input.source ? JSON.stringify(input.source) : null, at, at);
+    this.insertStages(id, 0, stages, at);
+    this.appendEvent('work_item.created', { workItem: this.getWorkItem(id)!, stages: this.listStageTasks(id) }, at);
+    return id;
   }
 
   getWorkItem(id: string): WorkItem | undefined {
@@ -1074,6 +1192,226 @@ export class TaskStore {
     `).run(at, stage.id);
     this.appendEvent('stage_task.updated', { stageTask: this.getStageTask(stage.id)! }, at);
     if (!this.listStageTasks(stage.workItemId).some(s => s.status === 'needs_attention')) this.setWorkItemStatus(stage.workItemId, 'running', at);
+  }
+
+  /**
+   * 写入同步到的 Issue：以「平台 + 仓库 id + 编号」唯一，重复同步不会产生第二个候选。
+   * - 新 Issue → 待评估（已关闭的直接记为 closed）；
+   * - 源版本变化：尚未准入的候选回到待评估（之后重新评分），已拒绝的保持拒绝；
+   *   已生成工作项的只给工作项打「来源已更新」标记，工作项的标题与目标保持开工时的快照；
+   * - Issue 关闭 / 重新打开：未准入的候选随之 closed / 待评估；
+   * - 都没变 → 不写库也不产生事件。
+   */
+  upsertCandidate(input: CandidateSnapshot): { candidate: IssueCandidate; change: 'created' | 'changed' | 'unchanged' } {
+    const at = new Date(this.now()).toISOString();
+    let result!: { candidate: IssueCandidate; change: 'created' | 'changed' | 'unchanged' };
+    this.transaction(() => {
+      const row = this.db.prepare('SELECT id FROM issue_candidates WHERE platform = ? AND repo_id = ? AND issue_number = ?')
+        .get(input.platform, input.repoId, input.number) as { id: string } | undefined;
+      const fields = [input.repo, input.url, input.title, input.body, JSON.stringify(input.labels), input.author, input.authorRole,
+        input.sourceAuthorized ? 1 : 0, input.authorizationReason, input.issueState, input.sourceVersion, input.sourceUpdatedAt];
+      if (!row) {
+        const id = randomUUID();
+        this.db.prepare(`
+          INSERT INTO issue_candidates (id, project_id, platform, repo_id, issue_number, repo, url, title, body, labels, author, author_role,
+            source_authorized, authorization_reason, issue_state, source_version, source_updated_at, status, created_at, updated_at)
+          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        `).run(id, input.projectId, input.platform, input.repoId, input.number, ...fields, input.issueState === 'open' ? 'pending' : 'closed', at, at);
+        const candidate = this.getCandidate(id)!;
+        this.appendEvent('candidate.updated', { candidate }, at);
+        result = { candidate, change: 'created' };
+        return;
+      }
+      const existing = this.getCandidate(row.id)!;
+      const versionChanged = existing.sourceVersion !== input.sourceVersion;
+      if (!versionChanged && existing.issueState === input.issueState) {
+        result = { candidate: existing, change: 'unchanged' };
+        return;
+      }
+      let status = existing.status;
+      if (status === 'pending' || status === 'suggested' || status === 'closed') {
+        status = input.issueState === 'closed' ? 'closed' : versionChanged || status === 'closed' ? 'pending' : status;
+      }
+      this.db.prepare(`
+        UPDATE issue_candidates SET repo = ?, url = ?, title = ?, body = ?, labels = ?, author = ?, author_role = ?, source_authorized = ?,
+          authorization_reason = ?, issue_state = ?, source_version = ?, source_updated_at = ?, status = ?,
+          reason = CASE WHEN ? = status THEN reason ELSE NULL END, updated_at = ?
+        WHERE id = ?
+      `).run(...fields, status, status, at, existing.id);
+      if (versionChanged && existing.workItemId) {
+        this.db.prepare('UPDATE work_items SET source_updated_at = ?, updated_at = ? WHERE id = ?').run(at, at, existing.workItemId);
+        this.appendEvent('work_item.updated', { workItem: this.getWorkItem(existing.workItemId)! }, at);
+      }
+      const candidate = this.getCandidate(existing.id)!;
+      this.appendEvent('candidate.updated', { candidate }, at);
+      result = { candidate, change: 'changed' };
+    });
+    return result;
+  }
+
+  getCandidate(id: string): IssueCandidate | undefined {
+    const row = this.db.prepare('SELECT * FROM issue_candidates WHERE id = ?').get(id) as Row | undefined;
+    return row ? this.toCandidate(row) : undefined;
+  }
+
+  /** 按条件列出候选，先收录的在前 */
+  listCandidates(filter: { projectId?: string; status?: CandidateStatus } = {}): IssueCandidate[] {
+    const rows = this.db.prepare(`
+      SELECT * FROM issue_candidates WHERE (:project IS NULL OR project_id = :project) AND (:status IS NULL OR status = :status)
+      ORDER BY created_at, rowid
+    `).all({ project: filter.projectId ?? null, status: filter.status ?? null }) as Row[];
+    return rows.map(row => this.toCandidate(row));
+  }
+
+  /** 数据库行 → IssueCandidate，附上最近一次评分 */
+  private toCandidate(row: Row): IssueCandidate {
+    const scoreRow = this.db.prepare('SELECT * FROM candidate_scores WHERE candidate_id = ? ORDER BY created_at DESC, rowid DESC LIMIT 1')
+      .get(row.id as string) as Row | undefined;
+    const latestScore = scoreRow ? toScore(scoreRow) : undefined;
+    return {
+      id: row.id as string,
+      projectId: row.project_id as string,
+      platform: row.platform as string,
+      repoId: row.repo_id as string,
+      repo: row.repo as string,
+      number: row.issue_number as number,
+      url: row.url as string,
+      title: row.title as string,
+      body: row.body as string,
+      labels: JSON.parse(row.labels as string) as string[],
+      author: row.author as string,
+      authorRole: row.author_role as string,
+      sourceAuthorized: row.source_authorized === 1,
+      authorizationReason: row.authorization_reason as string,
+      issueState: row.issue_state as IssueCandidate['issueState'],
+      sourceVersion: row.source_version as string,
+      sourceUpdatedAt: row.source_updated_at as string,
+      status: row.status as CandidateStatus,
+      ...(row.reason != null ? { reason: row.reason as string } : {}),
+      scoreRound: row.score_round as number,
+      ...(latestScore ? { latestScore } : {}),
+      scoreCurrent: Boolean(latestScore && latestScore.sourceVersion === row.source_version && latestScore.round === row.score_round),
+      ...(row.work_item_id != null ? { workItemId: row.work_item_id as string } : {}),
+      ...(row.decided_by != null ? { decidedBy: row.decided_by as string } : {}),
+      ...(row.decision_note != null ? { decisionNote: row.decision_note as string } : {}),
+      ...(row.decided_at != null ? { decidedAt: row.decided_at as string } : {}),
+      createdAt: row.created_at as string,
+      updatedAt: row.updated_at as string,
+    };
+  }
+
+  /** 某候选某源版本某轮的评分 */
+  getScore(candidateId: string, sourceVersion: string, round: number): CandidateScore | undefined {
+    const row = this.db.prepare('SELECT * FROM candidate_scores WHERE candidate_id = ? AND source_version = ? AND round = ?')
+      .get(candidateId, sourceVersion, round) as Row | undefined;
+    return row ? toScore(row) : undefined;
+  }
+
+  /**
+   * 记录一次评分；同一候选同一源版本同一轮已有评分时保持原样（同一源版本只评一次）。
+   * @returns 实际保存的评分
+   */
+  recordScore(input: Omit<CandidateScore, 'id' | 'createdAt' | 'score'>): CandidateScore {
+    const at = new Date(this.now()).toISOString();
+    this.transaction(() => {
+      const { changes } = this.db.prepare(`
+        INSERT INTO candidate_scores (id, candidate_id, source_version, round, score, verdict, provider, model, prompt_version, created_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT (candidate_id, source_version, round) DO NOTHING
+      `).run(randomUUID(), input.candidateId, input.sourceVersion, input.round, input.verdict.score, JSON.stringify(input.verdict),
+        input.provider, input.model, input.promptVersion, at);
+      if (changes === 1) this.appendEvent('candidate.updated', { candidate: this.getCandidate(input.candidateId)! }, at);
+    });
+    return this.getScore(input.candidateId, input.sourceVersion, input.round)!;
+  }
+
+  /** 记下待评估候选卡住的原因（没有评分 Agent、预算不足等）；与现值相同时不产生事件 */
+  setCandidateReason(id: string, reason: string | undefined): void {
+    const at = new Date(this.now()).toISOString();
+    this.transaction(() => {
+      const { changes } = this.db.prepare(`UPDATE issue_candidates SET reason = ?, updated_at = ? WHERE id = ? AND reason IS NOT ?`)
+        .run(reason ?? null, at, id, reason ?? null);
+      if (changes === 1) this.appendEvent('candidate.updated', { candidate: this.getCandidate(id)! }, at);
+    });
+  }
+
+  /**
+   * 评估完成后放入建议区。
+   * @param expectedVersion 评估所依据的源版本；期间来源又变了则不动，等下一轮按新版本评估
+   */
+  suggestCandidate(id: string, expectedVersion: string, reason: string): boolean {
+    const at = new Date(this.now()).toISOString();
+    let moved = false;
+    this.transaction(() => {
+      const { changes } = this.db.prepare(`
+        UPDATE issue_candidates SET status = 'suggested', reason = ?, updated_at = ? WHERE id = ? AND status = 'pending' AND source_version = ?
+      `).run(reason, at, id, expectedVersion);
+      moved = changes === 1;
+      if (moved) this.appendEvent('candidate.updated', { candidate: this.getCandidate(id)! }, at);
+    });
+    return moved;
+  }
+
+  /**
+   * 准入候选：同一事务内生成工作项并把候选记为 admitted，因此一个候选最多生成一个工作项。
+   * @param from 允许的当前状态：自动准入只接受 pending，管理员批准接受 suggested / pending
+   * @param expectedVersion 依据的源版本；不一致（来源又变了）时不准入
+   * @returns 新工作项；条件不满足时返回 undefined
+   */
+  admitCandidate(id: string, input: {
+    from: CandidateStatus[]; expectedVersion?: string; workItem: NewWorkItem; decidedBy: string; note?: string;
+  }): WorkItem | undefined {
+    const at = new Date(this.now()).toISOString();
+    let workItemId: string | undefined;
+    this.transaction(() => {
+      const candidate = this.getCandidate(id);
+      if (!candidate || candidate.workItemId || !input.from.includes(candidate.status)) return;
+      if (input.expectedVersion && candidate.sourceVersion !== input.expectedVersion) return;
+      workItemId = this.insertWorkItem(input.workItem, at);
+      this.db.prepare(`
+        UPDATE issue_candidates SET status = 'admitted', work_item_id = ?, reason = NULL, decided_by = ?, decision_note = ?, decided_at = ?, updated_at = ?
+        WHERE id = ?
+      `).run(workItemId, input.decidedBy, input.note ?? null, at, at, id);
+      this.appendEvent('candidate.updated', { candidate: this.getCandidate(id)! }, at);
+    });
+    return workItemId ? this.getWorkItem(workItemId) : undefined;
+  }
+
+  /**
+   * 管理员拒绝或要求重评。拒绝只针对待评估 / 建议区的候选；
+   * 要求重评把轮次 +1 并回到待评估，下一轮同步时重新评分（原评分保留，不被改写）。
+   */
+  decideCandidate(id: string, decision: 'rejected' | 'rescore', decidedBy: string, note?: string): IssueCandidate | undefined {
+    const at = new Date(this.now()).toISOString();
+    let decided: IssueCandidate | undefined;
+    this.transaction(() => {
+      const { changes } = decision === 'rejected'
+        ? this.db.prepare(`
+            UPDATE issue_candidates SET status = 'rejected', reason = NULL, decided_by = ?, decision_note = ?, decided_at = ?, updated_at = ?
+            WHERE id = ? AND status IN ('pending', 'suggested')
+          `).run(decidedBy, note ?? null, at, at, id)
+        : this.db.prepare(`
+            UPDATE issue_candidates SET status = 'pending', reason = NULL, score_round = score_round + 1, decided_by = ?, decision_note = ?,
+              decided_at = ?, updated_at = ?
+            WHERE id = ? AND status IN ('suggested', 'rejected') AND issue_state = 'open'
+          `).run(decidedBy, note ?? null, at, at, id);
+      if (changes !== 1) return;
+      decided = this.getCandidate(id)!;
+      this.appendEvent('candidate.updated', { candidate: decided }, at);
+    });
+    return decided;
+  }
+
+  /** 某项目的增量同步游标 */
+  intakeCursor(projectId: string): string | undefined {
+    const row = this.db.prepare('SELECT since FROM intake_cursors WHERE project_id = ?').get(projectId) as { since: string } | undefined;
+    return row?.since;
+  }
+
+  setIntakeCursor(projectId: string, since: string): void {
+    this.db.prepare(`
+      INSERT INTO intake_cursors (project_id, since, updated_at) VALUES (?, ?, ?)
+      ON CONFLICT (project_id) DO UPDATE SET since = excluded.since, updated_at = excluded.updated_at
+    `).run(projectId, since, new Date(this.now()).toISOString());
   }
 
   /** 记录工作项的草稿 PR（交付成功后调用） */

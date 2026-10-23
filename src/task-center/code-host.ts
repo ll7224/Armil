@@ -87,10 +87,33 @@ export interface WorkflowRun {
   actor?: string;
 }
 
+/** 代码平台上的一个 Issue（不含 PR） */
+export interface IssueInfo {
+  number: number;
+  url: string;
+  title: string;
+  body: string;
+  labels: string[];
+  /** 作者登录名 */
+  author: string;
+  state: 'open' | 'closed';
+  /** 最近更新时间（ISO 8601），用作增量同步游标 */
+  updatedAt: string;
+}
+
+/** 某用户在仓库中的角色；不是协作者时为 none */
+export type RepoRole = 'admin' | 'maintain' | 'write' | 'triage' | 'read' | 'none';
+
 /** 合并方式 */
 export type MergeMethod = 'merge' | 'squash' | 'rebase';
 
 export interface CodeHost {
+  /** 仓库的稳定 id：仓库改名或转移后不变，用于候选的唯一标识 */
+  repositoryId(repo: RepoRef): Promise<string>;
+  /** 在 since 之后（含）更新过的 Issue，按更新时间升序；不含 PR。since 缺省时返回全部 */
+  listIssuesUpdatedSince(repo: RepoRef, since?: string): Promise<IssueInfo[]>;
+  /** 某用户在仓库中的角色，用于判断 Issue 是否由维护者创建 */
+  userRole(repo: RepoRef, login: string): Promise<RepoRole>;
   /** 读取 PR 当前状态 */
   getPullRequest(repo: RepoRef, number: number): Promise<PullRequestState>;
   /** 草稿 PR 转为可审阅（草稿不能合并） */
@@ -207,6 +230,44 @@ export class GitHubAppCodeHost implements CodeHost {
   private async repoApi<T>(repo: RepoRef, method: string, path: string, body?: unknown) {
     const token = await this.installationToken(repo);
     return this.api<T>(method, `/repos/${repo.owner}/${repo.repo}${path}`, `Bearer ${token}`, body);
+  }
+
+  async repositoryId(repo: RepoRef): Promise<string> {
+    const { status, data } = await this.repoApi<{ id: number }>(repo, 'GET', '');
+    if (status === 404) throw new CodeHostError(404, `仓库 ${repo.owner}/${repo.repo} 不存在或 App 无权访问`);
+    return String(data.id);
+  }
+
+  async listIssuesUpdatedSince(repo: RepoRef, since?: string): Promise<IssueInfo[]> {
+    const issues: IssueInfo[] = [];
+    // 单次同步最多翻 10 页（1000 条），其余留给下一轮：游标只推进到已处理的最后一条
+    for (let page = 1; page <= 10; page++) {
+      const query = `state=all&sort=updated&direction=asc&per_page=100&page=${page}${since ? `&since=${encodeURIComponent(since)}` : ''}`;
+      const { data } = await this.repoApi<Array<{
+        number: number; html_url: string; title: string; body: string | null; state: 'open' | 'closed'; updated_at: string;
+        user: { login: string } | null; labels: Array<string | { name?: string }>; pull_request?: unknown;
+      }>>(repo, 'GET', `/issues?${query}`);
+      for (const issue of data ?? []) {
+        // GitHub 的 Issue 列表也包含 PR，排除掉
+        if (issue.pull_request) continue;
+        issues.push({
+          number: issue.number, url: issue.html_url, title: issue.title, body: issue.body ?? '', state: issue.state,
+          updatedAt: issue.updated_at, author: issue.user?.login ?? 'ghost',
+          labels: issue.labels.map(label => (typeof label === 'string' ? label : label.name ?? '')).filter(Boolean),
+        });
+      }
+      if ((data ?? []).length < 100) break;
+    }
+    return issues;
+  }
+
+  async userRole(repo: RepoRef, login: string): Promise<RepoRole> {
+    const { status, data } = await this.repoApi<{ role_name?: string; permission?: string }>(
+      repo, 'GET', `/collaborators/${encodeURIComponent(login)}/permission`,
+    );
+    if (status === 404) return 'none';
+    const role = data.role_name ?? data.permission ?? 'none';
+    return (['admin', 'maintain', 'write', 'triage', 'read'] as const).find(known => known === role) ?? 'none';
   }
 
   async ciStatus(repo: RepoRef, sha: string): Promise<CiStatus> {

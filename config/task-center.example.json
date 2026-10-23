@@ -157,6 +157,20 @@
         "pollIntervalMs": 15000,
         "timeoutMs": 1800000,
         "noChecksGraceMs": 120000
+      },
+      "issues": {
+        "pollIntervalMs": 300000,
+        "threshold": 80,
+        "trustedLabels": [
+          "agent-ok"
+        ],
+        "maintainerRoles": [
+          "admin",
+          "maintain",
+          "write"
+        ],
+        "goal": "<一两句话说明仓库目标，评分时作为「值得做」的参照>",
+        "maxScoresPerRun": 20
       }
     }
   ],
@@ -165,7 +179,8 @@
       "id": "classifier",
       "role": "分类员",
       "capabilities": [
-        "classify"
+        "classify",
+        "score"
       ],
       "engine": "direct",
       "provider": "anthropic",

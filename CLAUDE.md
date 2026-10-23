@@ -52,6 +52,7 @@
 - `src/task-center/executor.ts` — 阶段执行器：经 `runCli` 执行，含回放 Claude 事件流的模拟 CLI；`inspectInterrupted` 判定中断的尝试应重跑、回填还是待人处理（有副作用的执行器默认待人处理）
 - `src/task-center/scheduler.ts` — 调度循环：项目间轮转认领、全局与项目并发上限、按 1/3 租约周期续租、失去租约即中止；每轮先核对中断的认领（他人持有或租约过期）再填充空位
 - `src/task-center/agents.ts` — Agent 注册表：按阶段能力与项目挑选有空闲并发的 Agent，没有合格 Agent 时给出可展示的原因
+- `src/task-center/intake.ts` — GitHub Issue 收录：按项目周期增量同步（游标 + 「平台 + 仓库 id + 编号」唯一），来源授权（维护者或可信标签）与源版本摘要；评分 Agent（direct）经模型代理评分、费用计入项目预算，同一源版本同一轮只评一次；来源获准且达到阈值自动生成工作项（含糊的先进产品阶段），其余进建议区；开工后来源变化只打「来源已更新」标记
 - `src/task-center/classifier.ts` — 手动任务分类：direct 引擎经模型代理用官方 SDK（结构化输出）判断类型与清晰度，模板由核心按确定性规则选定并追加后续阶段
 - `src/task-center/docker.ts` — Docker 命令行封装：运行时与镜像自检、带标签后台启动容器、跟随日志、按标签查找
 - `src/task-center/git-workspace.ts` — Worker 工作区：项目裸镜像（无远端凭证）+ 每次尝试独立 worktree，同一工作项共用分支 `agent-os/<id>`
@@ -65,7 +66,7 @@
 - `src/task-center/merge-gate.ts` — 合并门禁（core 引擎）：审批绑定 PR 头提交与 CI / 测试证据，头提交变化则旧审批作废；批准后草稿转可审阅并带期望头提交合并；平台拒绝合并时作废该批准、按同一提交重新开审批
 - `src/task-center/release-gate.ts` — 发布门禁与核验（core 引擎）：审批绑定合并提交 + 环境 + 流水线配置；先落「准备触发」记录再 workflow_dispatch，按记录找回运行并轮询核验，重启或重复执行都不再触发
 - `src/task-center/workflow-triggers.ts` — 发布闸门检查：解析工作流顶层 `on:`，发布工作流只能 workflow_dispatch，仓库里不能有推送即发布的工作流
-- `src/task-center/code-host.ts` — 代码平台适配器：平台中立接口 + GitHub App 实现（JWT 换仓库级安装令牌，令牌经环境变量注入 git，不进命令行与仓库配置）
+- `src/task-center/code-host.ts` — 代码平台适配器：平台中立接口（含 Issue 增量读取、仓库稳定 id、用户角色）+ GitHub App 实现（JWT 换仓库级安装令牌，令牌经环境变量注入 git，不进命令行与仓库配置）
 - `src/task-center/model-proxy.ts` — 模型代理（独立端口）：按执行尝试签发临时令牌，剥离客户端凭证并注入 `.env` 中的真实 Key，透传 Anthropic Messages / OpenAI Responses（含 SSE），准入校验价格表、预算、封禁并在拒绝时暂停阶段
 - `src/task-center/model-usage.ts` — 用量计量：统一两种协议的 usage（JSON 与流式累积），按价格表换算微美元，发送前保守预留
 - `src/task-center/budget.ts` — 预算账本：`model_usage` 持久化已用费用、内存记录在途预留，项目/全局上限检查，「无法计量」封禁与解除
@@ -82,7 +83,7 @@
 - `desktop/src/sse.ts` — 用 fetch 读 SSE（EventSource 不能带 Authorization 头）与增量帧解析
 - `desktop/src/board.ts` — 看板纯函数：快照 + 按序号应用事件（重复/过期事件忽略），卡片的阶段、负责人、阻塞原因、下一步
 - `desktop/src/live-board.ts` — 实时看板：快照 → 带序号订阅 → 断线退避重连，收到 `reset` 重拉快照，令牌无效停止重连
-- `desktop/src/decisions.ts` — 「需要我决定」条目：待作答澄清、待定门禁审批（方案 / 合并 / 发布）、越界请求，以及各门禁可用的决定
+- `desktop/src/decisions.ts` — 「需要我决定」条目：待作答澄清、待定门禁审批（方案 / 合并 / 发布）、越界请求，以及各门禁可用的决定；建议区候选（批准开发 / 拒绝 / 要求重评）排在其后
 - `desktop/src/main.ts` — 界面：连接画面、发布表单、需要我决定、跨项目看板；关闭窗口不影响独立运行的核心
 - 核心 `listen.corsOrigins` 默认只放行 `tauri://localhost`、`http://tauri.localhost` 与开发服务器 `http://localhost:1420`
 

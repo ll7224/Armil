@@ -58,6 +58,24 @@ const ProjectSchema = z.object({
     /** 合并门禁批准后的合并方式 */
     mergeMethod: z.enum(['merge', 'squash', 'rebase']).default('squash'),
   }).optional(),
+  /**
+   * GitHub Issue 收录；需要同时配置 repository。未配置时不同步 Issue，只接受手动发布。
+   * 只有「来源获准」（维护者创建，或带可信标签）且评分达到阈值的 Issue 自动生成工作项，其余进入建议区。
+   */
+  issues: z.object({
+    /** 增量同步与评分的周期，默认 5 分钟 */
+    pollIntervalMs: z.number().int().min(10_000).default(5 * 60_000),
+    /** 自动准入阈值（0–100） */
+    threshold: z.number().int().min(0).max(100).default(80),
+    /** 可信标签：带其中任一标签的 Issue 视为来源获准（由有标签权限的人显式授权） */
+    trustedLabels: z.array(z.string().min(1)).default([]),
+    /** 视为维护者的仓库角色（GitHub 的 role_name） */
+    maintainerRoles: z.array(z.enum(['admin', 'maintain', 'write', 'triage', 'read'])).default(['admin', 'maintain', 'write']),
+    /** 仓库目标说明，评分时作为「值得做」的参照 */
+    goal: z.string().max(4_000).optional(),
+    /** 每轮最多评分几个候选，避免一次性涌入大量 Issue 时集中消耗预算 */
+    maxScoresPerRun: z.number().int().min(1).default(20),
+  }).optional(),
   /** 交付前对工作项改动的检查规则（路径支持 * 匹配单段、** 匹配任意层级） */
   delivery: z.object({
     /** 允许改动的路径；缺省不限制。配置后，任何不匹配的改动都会触发越界请求 */
@@ -133,7 +151,7 @@ export const NATIVE_ENGINE_PROVIDER: Record<Exclude<AgentEngine, 'direct' | 'cor
 };
 
 /** 只能由 direct 引擎执行的能力：这些阶段不需要、也不允许启动能改代码的 CLI */
-export const DIRECT_ONLY_CAPABILITIES = new Set(['classify']);
+export const DIRECT_ONLY_CAPABILITIES = new Set(['classify', 'score']);
 
 /** 由核心内置执行的能力：配置里的 Agent 不能声明这些能力 */
 export const CORE_CAPABILITIES = new Set(['deliver', 'ci', 'merge', 'release']);
@@ -302,6 +320,9 @@ const TaskCenterConfigSchema = z.object({
       ctx.addIssue({ code: 'custom', path: ['projects', index, 'id'], message: `项目 id 重复: ${project.id}` });
     }
     seen.add(project.id);
+    if (project.issues && !project.repository) {
+      ctx.addIssue({ code: 'custom', path: ['projects', index, 'issues'], message: `项目 ${project.id} 配置了 Issue 收录，但没有配置 repository` });
+    }
   }
 });
 

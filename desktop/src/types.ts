@@ -33,6 +33,10 @@ export interface WorkItem {
   pullRequest?: { number: number; url: string; headSha: string; mergedSha?: string; previewUrl?: string };
   /** 管理员批准的方案（产品产物 id） */
   approvedPlanId?: string;
+  /** 来源 Issue（手动发布的没有） */
+  source?: { kind: 'issue'; repo: string; number: number; url: string };
+  /** 「来源已更新」：开工后来源 Issue 有变化的时间 */
+  sourceUpdatedAt?: string;
   createdAt: string;
   updatedAt: string;
 }
@@ -49,7 +53,25 @@ export type TaskEvent =
   | { seq: number; type: 'work_item.created'; payload: { workItem: WorkItem; stages: StageTask[] } }
   | { seq: number; type: 'work_item.updated'; payload: { workItem: WorkItem } }
   | { seq: number; type: 'stage_task.updated'; payload: { stageTask: StageTask } }
-  | { seq: number; type: 'escalation.updated' | 'gate.updated' | 'artifact.updated'; payload: unknown };
+  | { seq: number; type: 'escalation.updated' | 'gate.updated' | 'artifact.updated' | 'candidate.updated'; payload: unknown };
+
+/** Issue 候选（建议区只用到这些字段） */
+export interface IssueCandidate {
+  id: string;
+  projectId: string;
+  repo: string;
+  number: number;
+  url: string;
+  title: string;
+  author: string;
+  sourceAuthorized: boolean;
+  authorizationReason: string;
+  status: 'pending' | 'suggested' | 'admitted' | 'rejected' | 'closed';
+  /** 进入建议区的原因 */
+  reason?: string;
+  latestScore?: { score: number; verdict: { summary: string; reasoning: string; clarity: 'clear' | 'ambiguous'; risk: string } };
+  createdAt: string;
+}
 
 /** 门禁审批：方案审核 / 合并 / 发布 */
 export interface GateApproval {

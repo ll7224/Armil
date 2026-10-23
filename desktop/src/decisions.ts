@@ -1,7 +1,8 @@
 /**
  * 需要我决定 (Decisions)
  *
- * 把核心返回的待定门禁审批、待作答澄清与待处理越界请求整理成界面直接渲染的条目，按创建时间先后排列。
+ * 把核心返回的待定门禁审批、待作答澄清、待处理越界请求与建议区候选整理成界面直接渲染的条目：
+ * 需要我决定的事项在前（按创建时间先后），建议区候选在后（按评分从高到低）。
  * 这里只有纯函数，不依赖界面，便于测试。
  */
 import type { PendingDecisions } from './api.js';
@@ -12,7 +13,12 @@ import type { GateAction, GateApproval } from './types.js';
 export type Decision =
   | { kind: 'clarification'; id: string; workItemId: string; workItemTitle: string; title: string; questions: string[]; createdAt: string }
   | { kind: 'gate'; id: string; workItemId: string; workItemTitle: string; title: string; body: string; actions: GateAction[]; createdAt: string }
-  | { kind: 'escalation'; id: string; workItemId: string; workItemTitle: string; title: string; body: string; createdAt: string };
+  | { kind: 'escalation'; id: string; workItemId: string; workItemTitle: string; title: string; body: string; createdAt: string }
+  | { kind: 'candidate'; id: string; projectId: string; title: string; body: string; url: string; score: number; createdAt: string };
+
+/** 建议区的决定 */
+export const CANDIDATE_ACTIONS = ['approve', 'reject', 'rescore'] as const;
+export const CANDIDATE_ACTION_LABELS: Record<(typeof CANDIDATE_ACTIONS)[number], string> = { approve: '批准开发', reject: '拒绝', rescore: '要求重评' };
 
 /** 各门禁可用的决定：发布门禁时代码已合并，不支持「要求修改」 */
 export const GATE_ACTIONS: Record<GateApproval['gate'], GateAction[]> = {
@@ -63,5 +69,19 @@ export function toDecisions(pending: PendingDecisions, board: Board): Decision[]
       title: `越界请求（${ESCALATION_KINDS[escalation.kind]}）：${escalation.subject}`, body: escalation.detail ?? '', createdAt: escalation.createdAt,
     })),
   ];
-  return decisions.sort((a, b) => a.createdAt.localeCompare(b.createdAt));
+  decisions.sort((a, b) => a.createdAt.localeCompare(b.createdAt));
+  const suggestions: Decision[] = pending.candidates.map(candidate => {
+    const verdict = candidate.latestScore?.verdict;
+    return {
+      kind: 'candidate' as const, id: candidate.id, projectId: candidate.projectId, url: candidate.url,
+      score: candidate.latestScore?.score ?? 0, createdAt: candidate.createdAt,
+      title: `建议区：${candidate.repo}#${candidate.number} ${candidate.title}（评分 ${candidate.latestScore?.score ?? '—'}）`,
+      body: [
+        `未自动准入：${candidate.reason ?? '—'}`,
+        `来源：${candidate.authorizationReason}`,
+        ...(verdict ? [`清晰度：${verdict.clarity === 'clear' ? '明确' : '含糊（批准后先进入产品阶段）'}；风险：${verdict.risk}`, `理由：${verdict.reasoning}`] : []),
+      ].join('\n'),
+    };
+  }).sort((a, b) => (b as { score: number }).score - (a as { score: number }).score);
+  return [...decisions, ...suggestions];
 }

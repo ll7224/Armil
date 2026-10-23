@@ -2,13 +2,15 @@
  * 核心管理 API 客户端：所有请求都带管理员令牌（Bearer）。
  */
 import { AuthError } from './sse.js';
-import type { BoardItem, Escalation, GateAction, GateApproval, NewWorkItem, ProductArtifact, ProjectSummary, Snapshot } from './types.js';
+import type { BoardItem, Escalation, GateAction, GateApproval, IssueCandidate, NewWorkItem, ProductArtifact, ProjectSummary, Snapshot } from './types.js';
 
 /** 待管理员处理的全部事项 */
 export interface PendingDecisions {
   gates: GateApproval[];
   clarifications: ProductArtifact[];
   escalations: Escalation[];
+  /** 建议区：未自动准入的 Issue 候选 */
+  candidates: IssueCandidate[];
 }
 
 export class CoreClient {
@@ -53,12 +55,13 @@ export class CoreClient {
 
   /** 「需要我决定」：待定的门禁审批、待作答的澄清、待处理的越界请求 */
   async pendingDecisions(): Promise<PendingDecisions> {
-    const [{ gates }, { clarifications }, { escalations }] = await Promise.all([
+    const [{ gates }, { clarifications }, { escalations }, { candidates }] = await Promise.all([
       this.request<{ gates: GateApproval[] }>('/api/v1/gates?status=pending'),
       this.request<{ clarifications: ProductArtifact[] }>('/api/v1/clarifications?status=pending'),
       this.request<{ escalations: Escalation[] }>('/api/v1/escalations?status=pending'),
+      this.request<{ candidates: IssueCandidate[] }>('/api/v1/candidates?status=suggested'),
     ]);
-    return { gates, clarifications, escalations };
+    return { gates, clarifications, escalations, candidates };
   }
 
   /** 回答一轮澄清；answers 与问题一一对应 */
@@ -69,6 +72,11 @@ export class CoreClient {
   /** 对门禁审批作决定；note 在要求修改时作为修改意见 */
   decideGate(id: string, action: GateAction, note?: string): Promise<GateApproval> {
     return this.request(`/api/v1/gates/${encodeURIComponent(id)}/${action}`, { method: 'POST', body: JSON.stringify(note ? { note } : {}) });
+  }
+
+  /** 建议区：批准生成工作项、拒绝或要求重评 */
+  decideCandidate(id: string, action: 'approve' | 'reject' | 'rescore', note?: string): Promise<IssueCandidate> {
+    return this.request(`/api/v1/candidates/${encodeURIComponent(id)}/${action}`, { method: 'POST', body: JSON.stringify(note ? { note } : {}) });
   }
 
   /** 批准或拒绝越界请求 */

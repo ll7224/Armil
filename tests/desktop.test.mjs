@@ -129,6 +129,25 @@ test('cards show the current stage, owner, blocker and next step', () => {
   assert.deepEqual([failed.blocker, failed.next], ['越界请求被拒绝', '已失败，需要人工查看原因']);
 });
 
+test('suggestion area: candidates follow the decisions, highest score first; cards show the 来源已更新 mark', () => {
+  const board = fromSnapshot({ seq: 1, workItems: [] });
+  const candidate = (id, score) => ({
+    id, projectId: 'demo', repo: 'acme/b', number: score, url: `https://gh/${id}`, title: `Issue ${id}`, author: 'eve',
+    sourceAuthorized: false, authorizationReason: 'eve（非协作者）创建，且没有可信标签', status: 'suggested', reason: '来源未授权',
+    latestScore: { score, verdict: { summary: '', reasoning: '有用', clarity: 'ambiguous', risk: 'low' } }, createdAt: `2026-10-0${score % 9}`,
+  });
+  const decisions = toDecisions({
+    gates: [], escalations: [], candidates: [candidate('low', 40), candidate('high', 95)],
+    clarifications: [{ id: 'c1', workItemId: 'w', stageId: 's', kind: 'clarification', version: 1, content: '', questions: ['?'], status: 'pending', createdAt: '2026-10-09' }],
+  }, board);
+  assert.deepEqual(decisions.map(d => d.id), ['c1', 'high', 'low']);
+  assert.match(decisions[1].title, /acme\/b#95 Issue high（评分 95）/);
+  assert.match(decisions[1].body, /批准后先进入产品阶段/);
+  const item = { id: 'w', projectId: 'demo', template: 'development', title: 't', goal: 'g', status: 'running', createdAt: 'a', updatedAt: 'a', stages: [],
+    source: { kind: 'issue', repo: 'acme/b', number: 2, url: 'https://gh/2' }, sourceUpdatedAt: '2026-10-23' };
+  assert.deepEqual([toCard(item).sourceUpdated, toCard(item).sourceUrl], [true, 'https://gh/2']);
+});
+
 test('SSE parser handles split chunks, comments, multi-line data and CRLF', () => {
   const parser = new SseParser();
   assert.deepEqual(parser.push('retry: 2000\n\n: ping\n\nid: 1\nevent: work_item.cre'), []);

@@ -10,7 +10,7 @@
  */
 import { CoreClient, type PendingDecisions } from './api.js';
 import { COLUMNS, groupCards, type Board, type BoardCard } from './board.js';
-import { ACTION_LABELS, toDecisions, type Decision } from './decisions.js';
+import { ACTION_LABELS, CANDIDATE_ACTION_LABELS, CANDIDATE_ACTIONS, toDecisions, type Decision } from './decisions.js';
 import { deleteToken, inTauri, loadToken, rememberCoreUrl, saveToken, savedCoreUrl } from './credentials.js';
 import { LiveBoard, type ConnectionState } from './live-board.js';
 import { AuthError } from './sse.js';
@@ -132,12 +132,12 @@ async function renderBoard(client: CoreClient): Promise<void> {
     if (!pending || !board) return;
     const current = board;
     const decisions = toDecisions(pending, current)
-      .filter(decision => !filter || current.items.get(decision.workItemId)?.projectId === filter);
+      .filter(decision => !filter || (decision.kind === 'candidate' ? decision.projectId : current.items.get(decision.workItemId)?.projectId) === filter);
     const key = `${filter}|${decisions.map(decision => decision.id).join(',')}`;
     if (key === drawnKey) return;
     drawnKey = key;
     decisionsEl.hidden = decisions.length === 0;
-    decisionsEl.innerHTML = `<h2>需要我决定 <span class="muted">${decisions.length}</span></h2>${decisions.map(renderDecision).join('')}`;
+    decisionsEl.innerHTML = `<h2>需要我决定 · 建议区 <span class="muted">${decisions.length}</span></h2>${decisions.map(renderDecision).join('')}`;
   };
   /** 拉取待处理事项；连续的事件只触发一次请求 */
   let refreshTimer: ReturnType<typeof setTimeout> | undefined;
@@ -164,9 +164,10 @@ async function renderBoard(client: CoreClient): Promise<void> {
       article.querySelector('.error')!.textContent = '要求修改时请写明修改意见';
       return;
     }
-    await act(article, () => (article.dataset.kind === 'escalation'
-      ? client.decideEscalation(article.dataset.id!, action as 'approve' | 'reject', note)
-      : client.decideGate(article.dataset.id!, action as GateAction, note)));
+    const id = article.dataset.id!;
+    await act(article, () => (article.dataset.kind === 'escalation' ? client.decideEscalation(id, action as 'approve' | 'reject', note)
+      : article.dataset.kind === 'candidate' ? client.decideCandidate(id, action as 'approve' | 'reject' | 'rescore', note)
+      : client.decideGate(id, action as GateAction, note)));
   });
   /** 提交一个决定：期间禁用按钮，失败时在条目内显示原因，成功后刷新列表 */
   const act = async (article: HTMLElement, send: () => Promise<unknown>) => {
@@ -250,6 +251,16 @@ async function renderBoard(client: CoreClient): Promise<void> {
 
 /** 渲染一条待处理事项；按钮与表单的处理在 renderBoard 里用事件委托完成 */
 function renderDecision(decision: Decision): string {
+  if (decision.kind === 'candidate') {
+    return `<article class="decision suggestion" data-kind="candidate" data-id="${escape(decision.id)}">
+      <div class="title">${escape(decision.title)}</div>
+      <pre class="doc">${escape(decision.body)}</pre>
+      <a href="${escape(decision.url)}" target="_blank" rel="noreferrer">查看 Issue</a>
+      <textarea name="note" placeholder="说明（可选）"></textarea>
+      <p class="error"></p>
+      <div class="actions">${CANDIDATE_ACTIONS.map(action => `<button data-action="${action}" class="${action === 'approve' ? 'primary' : ''}">${CANDIDATE_ACTION_LABELS[action]}</button>`).join('')}</div>
+    </article>`;
+  }
   const head = `<div class="title">${escape(decision.title)}</div><div class="muted">工作项：${escape(decision.workItemTitle)}</div>`;
   if (decision.kind === 'clarification') {
     return `<article class="decision" data-kind="clarification" data-id="${escape(decision.id)}">${head}
@@ -271,8 +282,10 @@ function renderCard(card: BoardCard, projects: ProjectSummary[]): string {
   return `<article class="card ${cls}">
     <div class="title">${escape(card.title)}</div>
     <div class="meta"><span class="tag">${escape(project)}</span>${card.stage ? `<span class="tag">${escape(card.stage)}</span>` : ''}${card.owner ? `<span class="tag">负责人：${escape(card.owner)}</span>` : ''}</div>
+    ${card.sourceUpdated ? '<div class="blocker">来源已更新：Issue 在开工后有改动，当前仍按开工时的内容执行</div>' : ''}
     ${card.blocker ? `<div class="blocker">${escape(card.blocker)}</div>` : ''}
     <div class="next">下一步：${escape(card.next)}</div>
+    ${card.sourceUrl ? `<a href="${escape(card.sourceUrl)}" target="_blank" rel="noreferrer">来源 Issue</a>` : ''}
     ${card.prUrl ? `<a href="${escape(card.prUrl)}" target="_blank" rel="noreferrer">查看 PR</a>` : ''}
   </article>`;
 }
