@@ -74,6 +74,10 @@ export interface BoardCard {
   next: string;
   updatedAt: string;
   prUrl?: string;
+  /** 来源 Issue 的地址 */
+  sourceUrl?: string;
+  /** 开工后来源 Issue 有变化 */
+  sourceUpdated: boolean;
 }
 
 /** 阶段标识的中文名 */
@@ -98,6 +102,8 @@ export function toCard(item: BoardItem): BoardCard {
     next: nextStep(item, current, label),
     updatedAt: item.updatedAt,
     prUrl: item.pullRequest?.url,
+    sourceUrl: item.source?.url,
+    sourceUpdated: Boolean(item.sourceUpdatedAt),
   };
 }
 

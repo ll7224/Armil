@@ -7,6 +7,7 @@
  */
 import { z } from 'zod/v4';
 import { ClassificationSchema } from './classifier.js';
+import { IssueScoreSchema } from './intake.js';
 import { STAGE_TEMPLATE_IDS, WORK_ITEM_TEMPLATES } from './templates.js';
 
 /** 所有错误响应的统一结构 */
@@ -42,6 +43,16 @@ export const WorkItemSchema = z.object({
   repairRounds: z.number().int().describe('已自动退回研发的次数（测试 / CI 失败），人工批准继续后清零'),
   reworkFeedback: z.string().optional().describe('最近一次退回研发的原因'),
   approvedPlanId: z.string().optional().describe('管理员批准的方案（产品产物 id）；研发等后续阶段以这一版为输入'),
+  source: z.object({
+    kind: z.literal('issue'),
+    candidateId: z.string(),
+    platform: z.string(),
+    repo: z.string().describe('owner/repo'),
+    number: z.number().int(),
+    url: z.string(),
+    sourceVersion: z.string().describe('生成工作项时的源版本'),
+  }).optional().describe('来源 Issue；手动发布的工作项没有'),
+  sourceUpdatedAt: z.string().optional().describe('「来源已更新」：开工后来源 Issue 有变化的时间；工作项的输入保持开工时的快照'),
   createdAt: z.string(),
   updatedAt: z.string(),
 }).meta({ id: 'WorkItem' });
@@ -132,6 +143,57 @@ export const ProductArtifactSchema = z.object({
   answeredAt: z.string().optional(),
 }).meta({ id: 'ProductArtifact' });
 
+/** Issue 候选的一次评分 */
+export const CandidateScoreSchema = z.object({
+  id: z.string(),
+  candidateId: z.string(),
+  sourceVersion: z.string(),
+  round: z.number().int().describe('管理员要求重评的轮次'),
+  score: z.number().int(),
+  verdict: IssueScoreSchema,
+  provider: z.string(),
+  model: z.string(),
+  promptVersion: z.string(),
+  createdAt: z.string(),
+}).meta({ id: 'CandidateScore' });
+
+/** Issue 候选 */
+export const IssueCandidateSchema = z.object({
+  id: z.string(),
+  projectId: z.string(),
+  platform: z.string(),
+  repoId: z.string().describe('仓库稳定 id'),
+  repo: z.string().describe('owner/repo'),
+  number: z.number().int(),
+  url: z.string(),
+  title: z.string(),
+  body: z.string(),
+  labels: z.array(z.string()),
+  author: z.string(),
+  authorRole: z.string().describe('作者在仓库中的角色；none 表示非协作者'),
+  sourceAuthorized: z.boolean().describe('来源授权：维护者创建，或带可信标签'),
+  authorizationReason: z.string(),
+  issueState: z.enum(['open', 'closed']),
+  sourceVersion: z.string(),
+  sourceUpdatedAt: z.string(),
+  status: z.enum(['pending', 'suggested', 'admitted', 'rejected', 'closed']).describe('pending 待评估；suggested 建议区；admitted 已生成工作项；rejected 已拒绝；closed 准入前已关闭'),
+  reason: z.string().optional().describe('进入建议区的原因，或待评估卡住的原因'),
+  scoreRound: z.number().int(),
+  latestScore: CandidateScoreSchema.optional(),
+  scoreCurrent: z.boolean().describe('latestScore 是否针对当前源版本与轮次'),
+  workItemId: z.string().optional(),
+  decidedBy: z.string().optional().describe('auto 表示自动准入'),
+  decisionNote: z.string().optional(),
+  decidedAt: z.string().optional(),
+  createdAt: z.string(),
+  updatedAt: z.string(),
+}).meta({ id: 'IssueCandidate' });
+
+/** 对候选作决定的请求体 */
+export const CandidateDecisionSchema = z.object({
+  note: z.string().trim().max(2_000).optional(),
+}).meta({ id: 'CandidateDecision' });
+
 /** 回答一轮澄清的请求体 */
 export const ClarificationAnswerSchema = z.object({
   answers: z.array(z.string().trim().min(1, '每个问题都需要回答').max(4_000)).min(1).describe('与问题一一对应'),
@@ -208,6 +270,7 @@ export const TaskEventSchema = z.discriminatedUnion('type', [
   z.object({ seq: z.number().int(), type: z.literal('escalation.updated'), createdAt: z.string(), payload: z.object({ escalation: EscalationSchema }) }),
   z.object({ seq: z.number().int(), type: z.literal('gate.updated'), createdAt: z.string(), payload: z.object({ gate: GateApprovalSchema }) }),
   z.object({ seq: z.number().int(), type: z.literal('artifact.updated'), createdAt: z.string(), payload: z.object({ artifact: ProductArtifactSchema }) }),
+  z.object({ seq: z.number().int(), type: z.literal('candidate.updated'), createdAt: z.string(), payload: z.object({ candidate: IssueCandidateSchema }) }),
 ]).meta({ id: 'TaskEvent' });
 
 /** SSE reset 事件：无法补发时发送，客户端应重新拉取快照 */
@@ -221,7 +284,8 @@ const SCHEMAS = [
   ErrorSchema, NewWorkItemSchema, WorkItemSchema, StageTaskSchema, WorkItemDetailSchema,
   ProjectSummarySchema, SnapshotSchema, ProjectUsageSchema, StageLogSchema, TokenSchema,
   EscalationSchema, NetworkDenialSchema, EscalationDecisionSchema, GateApprovalSchema, GateDecisionSchema,
-  ProductArtifactSchema, ClarificationAnswerSchema, TaskEventSchema, ResetEventSchema,
+  ProductArtifactSchema, ClarificationAnswerSchema, CandidateScoreSchema, IssueCandidateSchema, CandidateDecisionSchema,
+  TaskEventSchema, ResetEventSchema,
 ];
 
 /** OpenAPI 引用与常用响应片段的简写 */
@@ -232,7 +296,7 @@ const errors = {
   401: { description: '缺少或无效的管理员令牌', ...json('Error') },
 };
 
-const REQUEST_SCHEMAS = new Set<z.ZodType>([NewWorkItemSchema, EscalationDecisionSchema, GateDecisionSchema, ClarificationAnswerSchema]);
+const REQUEST_SCHEMAS = new Set<z.ZodType>([NewWorkItemSchema, EscalationDecisionSchema, GateDecisionSchema, ClarificationAnswerSchema, CandidateDecisionSchema]);
 
 function componentSchemas(): Record<string, unknown> {
   // Requests are described as clients send them (defaults optional), responses as the core returns them.
@@ -296,6 +360,34 @@ export function buildOpenApiDocument(version: string): Record<string, unknown> {
           ],
           requestBody: { required: false, ...json('GateDecision') },
           responses: { 200: { description: '决定后的审批', ...json('GateApproval') }, 401: errors[401], 404: { description: '不存在', ...json('Error') }, 409: { description: '已决定或已作废', ...json('Error') } },
+        },
+      },
+      '/api/v1/candidates': {
+        get: {
+          summary: 'Issue 候选列表（桌面端「建议区」取 status=suggested）',
+          parameters: [
+            { name: 'projectId', in: 'query', required: false, schema: { type: 'string' } },
+            { name: 'status', in: 'query', required: false, schema: { type: 'string', enum: ['pending', 'suggested', 'admitted', 'rejected', 'closed'] } },
+          ],
+          responses: { 200: { description: '候选', content: { 'application/json': { schema: { type: 'object', properties: { candidates: { type: 'array', items: ref('IssueCandidate') } }, required: ['candidates'] } } } }, 401: errors[401] },
+        },
+      },
+      '/api/v1/candidates/{id}/{decision}': {
+        post: {
+          summary: '对候选作决定：approve 生成工作项（不改写原评分）、reject 拒绝、rescore 要求重评（下一轮收录时重新评分）',
+          parameters: [
+            { name: 'id', in: 'path', required: true, schema: { type: 'string' } },
+            { name: 'decision', in: 'path', required: true, schema: { type: 'string', enum: ['approve', 'reject', 'rescore'] } },
+          ],
+          requestBody: { required: false, ...json('CandidateDecision') },
+          responses: { 200: { description: '决定后的候选', ...json('IssueCandidate') }, 401: errors[401], 404: { description: '不存在', ...json('Error') }, 409: { description: '当前状态不能作此决定', ...json('Error') } },
+        },
+      },
+      '/api/v1/projects/{id}/issues/sync': {
+        post: {
+          summary: '立即执行一轮 Issue 收录（同步、评分、准入）',
+          parameters: [{ name: 'id', in: 'path', required: true, schema: { type: 'string' } }],
+          responses: { 204: { description: '已完成' }, 401: errors[401], 404: { description: '项目没有配置 Issue 收录', ...json('Error') } },
         },
       },
       '/api/v1/clarifications': {

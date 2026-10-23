@@ -420,6 +420,73 @@ export const MIGRATIONS: ReadonlyArray<{ version: number; sql: string }> = [
       ALTER TABLE work_items ADD COLUMN approved_plan_id TEXT;
     `,
   },
+  {
+    version: 12,
+    sql: `
+      -- Issue 候选：平台 + 仓库稳定 id + Issue 编号唯一，重复同步只更新同一行
+      CREATE TABLE issue_candidates (
+        id TEXT PRIMARY KEY,
+        project_id TEXT NOT NULL,
+        platform TEXT NOT NULL,
+        repo_id TEXT NOT NULL,
+        issue_number INTEGER NOT NULL,
+        -- owner/repo，仅用于展示（仓库改名后以 repo_id 为准）
+        repo TEXT NOT NULL,
+        url TEXT NOT NULL,
+        title TEXT NOT NULL,
+        body TEXT NOT NULL,
+        labels TEXT NOT NULL,
+        author TEXT NOT NULL,
+        author_role TEXT NOT NULL,
+        -- 来源授权：维护者创建或带可信标签（1 / 0）与说明
+        source_authorized INTEGER NOT NULL,
+        authorization_reason TEXT NOT NULL,
+        issue_state TEXT NOT NULL CHECK (issue_state IN ('open', 'closed')),
+        -- 源版本：标题、正文、标签与作者授权状态的摘要；变化即为新版本
+        source_version TEXT NOT NULL,
+        source_updated_at TEXT NOT NULL,
+        status TEXT NOT NULL CHECK (status IN ('pending', 'suggested', 'admitted', 'rejected', 'closed')),
+        -- 进入建议区的原因，或待评分卡住的原因
+        reason TEXT,
+        -- 管理员每要求重评一次 +1；同一源版本同一轮只评一次分
+        score_round INTEGER NOT NULL DEFAULT 0,
+        work_item_id TEXT REFERENCES work_items (id),
+        decided_by TEXT,
+        decision_note TEXT,
+        decided_at TEXT,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL,
+        UNIQUE (platform, repo_id, issue_number)
+      );
+      CREATE INDEX issue_candidates_status ON issue_candidates (project_id, status, created_at);
+
+      -- 评分记录：只追加；管理员的决定不改写评分
+      CREATE TABLE candidate_scores (
+        id TEXT PRIMARY KEY,
+        candidate_id TEXT NOT NULL REFERENCES issue_candidates (id),
+        source_version TEXT NOT NULL,
+        round INTEGER NOT NULL,
+        score INTEGER NOT NULL CHECK (score BETWEEN 0 AND 100),
+        verdict TEXT NOT NULL,
+        provider TEXT NOT NULL,
+        model TEXT NOT NULL,
+        prompt_version TEXT NOT NULL,
+        created_at TEXT NOT NULL,
+        UNIQUE (candidate_id, source_version, round)
+      );
+
+      -- 每个项目的增量同步游标（最后处理的 Issue 更新时间）
+      CREATE TABLE intake_cursors (
+        project_id TEXT PRIMARY KEY,
+        since TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      );
+
+      -- 工作项来源（JSON，Issue 准入时记录）与「来源已更新」标记时间
+      ALTER TABLE work_items ADD COLUMN source TEXT;
+      ALTER TABLE work_items ADD COLUMN source_updated_at TEXT;
+    `,
+  },
 ];
 
 /** 当前代码期望的结构版本 */

@@ -8,11 +8,12 @@
 import { readFileSync } from 'node:fs';
 import { createServer, type IncomingMessage, type RequestListener, type Server, type ServerResponse } from 'node:http';
 import { createServer as createHttpsServer } from 'node:https';
-import { buildOpenApiDocument, ClarificationAnswerSchema, EscalationDecisionSchema, GateDecisionSchema, NewWorkItemSchema } from './api-contract.js';
+import { buildOpenApiDocument, CandidateDecisionSchema, ClarificationAnswerSchema, EscalationDecisionSchema, GateDecisionSchema, NewWorkItemSchema } from './api-contract.js';
 import { bearerToken, type AdminTokenStore } from './auth.js';
 import type { BudgetLedger } from './budget.js';
 import { MODEL_PROVIDERS, type ModelProvider, type ProjectConfig, type TaskCenterConfig } from './config.js';
-import type { GateApproval, GateDecision, ProductArtifact, StageTask, TaskEvent, TaskStore } from './store.js';
+import { workItemFromCandidate } from './intake.js';
+import type { CandidateStatus, GateApproval, GateDecision, ProductArtifact, StageTask, TaskEvent, TaskStore } from './store.js';
 
 /** JSON 请求体上限（字节） */
 const MAX_BODY_BYTES = 64 * 1024;
@@ -26,6 +27,8 @@ const GATE_DECISIONS: Record<string, GateDecision> = {
 const GATE_STATUS_TEXT: Record<GateApproval['status'], string> = {
   pending: '待定', approved: '批准', rejected: '拒绝', changes_requested: '要求修改', stopped: '停止', superseded: '作废',
 };
+/** 候选状态的全部取值 */
+const CANDIDATE_STATUSES: CandidateStatus[] = ['pending', 'suggested', 'admitted', 'rejected', 'closed'];
 /** 日志接口单次最多返回的字符数，超出时只返回末尾 */
 const MAX_LOG_CHARS = 1_000_000;
 /** 写入 OpenAPI 文档的接口版本 */
@@ -43,6 +46,8 @@ export interface TaskCenterApiDeps {
   corsOrigins?: readonly string[];
   /** 读取阶段日志（由 Docker 执行器落盘）；未提供时日志接口一律返回 404 */
   readLog?: (stage: StageTask, attempt?: number) => Promise<{ attempt: number; text: string } | undefined>;
+  /** 立即执行某项目的一轮 Issue 收录；未提供时同步接口返回 404 */
+  syncIssues?: (projectId: string) => Promise<void>;
   /** SSE 心跳间隔（毫秒），防止代理或浏览器因空闲断开；默认 15 秒 */
   heartbeatMs?: number;
 }
@@ -200,6 +205,43 @@ export function createTaskCenterHandler(deps: TaskCenterApiDeps): RequestListene
       const decided = store.decideEscalation(id, decision[2] === 'approve' ? 'approved' : 'rejected', parsed.data.note);
       if (!decided) throw new HttpError(409, '越界请求已被并发决定');
       return send(res, 200, decided);
+    }
+
+    if (path === '/api/v1/candidates' && method === 'GET') {
+      const status = url.searchParams.get('status');
+      if (status && !CANDIDATE_STATUSES.includes(status as CandidateStatus)) throw new HttpError(400, `未知状态: ${status}`);
+      return send(res, 200, { candidates: store.listCandidates({ projectId: url.searchParams.get('projectId') ?? undefined, status: (status ?? undefined) as CandidateStatus | undefined }) });
+    }
+    const candidateDecision = /^\/api\/v1\/candidates\/([^/]+)\/(approve|reject|rescore)$/.exec(path);
+    if (candidateDecision && method === 'POST') {
+      const id = decodeURIComponent(candidateDecision[1]);
+      const existing = store.getCandidate(id);
+      if (!existing) throw new HttpError(404, `候选不存在: ${id}`);
+      const raw = req.headers['content-length'] === '0' || !req.headers['content-type'] ? {} : await readJson(req);
+      const parsed = CandidateDecisionSchema.safeParse(raw);
+      if (!parsed.success) throw new HttpError(400, parsed.error.issues.map(issue => issue.message).join('；'));
+      const action = candidateDecision[2];
+      if (action === 'approve') {
+        if (!['pending', 'suggested'].includes(existing.status)) throw new HttpError(409, `候选当前为 ${existing.status}，不能批准`);
+        if (existing.issueState !== 'open') throw new HttpError(409, 'Issue 已关闭，不能批准');
+        // 有当前版本的评分时按评分确定模板；否则先经分类阶段
+        const score = existing.scoreCurrent ? existing.latestScore!.verdict : undefined;
+        const workItem = store.admitCandidate(id, { from: ['pending', 'suggested'], decidedBy: ADMIN_ACTOR, note: parsed.data.note, workItem: workItemFromCandidate(existing, score) });
+        if (!workItem) throw new HttpError(409, '候选已被并发处理');
+        return send(res, 200, store.getCandidate(id));
+      }
+      const decided = store.decideCandidate(id, action === 'reject' ? 'rejected' : 'rescore', ADMIN_ACTOR, parsed.data.note);
+      if (!decided) throw new HttpError(409, action === 'reject' ? `候选当前为 ${existing.status}，不能拒绝` : `候选当前为 ${existing.status}${existing.issueState === 'closed' ? '（Issue 已关闭）' : ''}，不能要求重评`);
+      return send(res, 200, decided);
+    }
+    const sync = /^\/api\/v1\/projects\/([^/]+)\/issues\/sync$/.exec(path);
+    if (sync && method === 'POST') {
+      const projectId = decodeURIComponent(sync[1]);
+      const project = projects.find(candidate => candidate.id === projectId);
+      if (!project?.issues || !deps.syncIssues) throw new HttpError(404, `项目 ${projectId} 没有配置 Issue 收录`);
+      await deps.syncIssues(projectId);
+      res.writeHead(204).end();
+      return;
     }
 
     if (path === '/api/v1/clarifications' && method === 'GET') {
