@@ -39,11 +39,13 @@ export function costMicros(usage: NormalizedUsage, price: ModelPrice): number {
   const cacheWrite = price.cacheWritePerMTok ?? price.inputPerMTok;
   const cacheWrite1h = price.cacheWrite1hPerMTok ?? cacheWrite;
   const cacheWrite1hTokens = usage.cacheWrite1hTokens ?? 0;
+  // 上游给出的合计小于 1 小时明细时（字段不一致），合计至少按 1 小时部分算，5 分钟部分不会变成负数
+  const cacheWriteTokens = Math.max(usage.cacheWriteTokens, cacheWrite1hTokens);
   return Math.ceil(
     usage.inputTokens * price.inputPerMTok
     + usage.outputTokens * price.outputPerMTok
     + usage.cacheReadTokens * cacheRead
-    + (usage.cacheWriteTokens - cacheWrite1hTokens) * cacheWrite
+    + (cacheWriteTokens - cacheWrite1hTokens) * cacheWrite
     + cacheWrite1hTokens * cacheWrite1h,
   );
 }
@@ -73,8 +75,9 @@ function anthropicUsage(raw: Json): Partial<NormalizedUsage> {
     inputTokens: num(raw.input_tokens),
     outputTokens: num(raw.output_tokens),
     cacheReadTokens: num(raw.cache_read_input_tokens),
+    // 没有合计时用明细推算；只给了其中一档时另一档按 0 计，避免把已用的缓存写入算成 0
     cacheWriteTokens: num(raw.cache_creation_input_tokens)
-      ?? (cacheWrite5m !== undefined && cacheWrite1h !== undefined ? cacheWrite5m + cacheWrite1h : undefined),
+      ?? (cacheWrite5m !== undefined || cacheWrite1h !== undefined ? (cacheWrite5m ?? 0) + (cacheWrite1h ?? 0) : undefined),
     cacheWrite1hTokens: cacheWrite1h,
   };
 }

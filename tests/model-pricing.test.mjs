@@ -79,6 +79,25 @@ test('TTL totals can be derived from the complete breakdown when aggregate cache
   assert.equal(costMicros(meter.finish(), price), 1240);
 });
 
+test('a partial TTL breakdown without an aggregate still bills every cache write (missing tier counts as zero)', () => {
+  for (const [creation, expectedTotal, expectedCost] of [
+    // 只有 1 小时明细：1000 × 8 = 8000（修复前合计被当成 0，只计 3000）
+    [{ ephemeral_1h_input_tokens: 1000 }, 1000, 8000],
+    // 只有 5 分钟明细：1000 × 5 = 5000
+    [{ ephemeral_5m_input_tokens: 1000 }, 1000, 5000],
+  ]) {
+    const meter = new UsageAccumulator('anthropic', false);
+    meter.push(new TextEncoder().encode(JSON.stringify({ usage: { input_tokens: 0, output_tokens: 0, cache_creation: creation } })));
+    assert.equal(meter.finish().cacheWriteTokens, expectedTotal, JSON.stringify(creation));
+    assert.equal(costMicros(meter.finish(), price), expectedCost, JSON.stringify(creation));
+  }
+});
+
+test('an aggregate smaller than the one-hour breakdown never yields a negative five-minute share', () => {
+  const usage = { inputTokens: 0, outputTokens: 0, cacheReadTokens: 0, cacheWriteTokens: 100, cacheWrite1hTokens: 1000 };
+  assert.equal(costMicros(usage, price), 8000, 'billed as at least the one-hour tokens');
+});
+
 test('legacy prices and usage retain their original cache-write billing', () => {
   const { cacheWrite1hPerMTok, ...legacy } = price;
   const usage = { inputTokens: 100, outputTokens: 50, cacheReadTokens: 1000, cacheWriteTokens: 200 };

@@ -28,6 +28,7 @@
 - `cacheWritePerMTok`：5 分钟缓存写入单价；上游只返回合计缓存写入量时，也沿用该单价。
 - `cacheWrite1hPerMTok`：1 小时缓存写入单价。上游返回 `usage.cache_creation.ephemeral_1h_input_tokens` 时，按此单价计算这部分 token，其余缓存写入按 `cacheWritePerMTok` 计算。账本仍展示所有 TTL 的缓存写入合计，金额按 TTL 分别计算。
 - 旧价格配置未填写 `cacheWrite1hPerMTok` 时，仍沿用原缓存写入单价。
+- 上游没有返回合计 `cache_creation_input_tokens` 时，用 5 分钟与 1 小时明细相加推出，缺的那一档按 0 计；合计小于 1 小时明细（字段不一致）时，合计至少按 1 小时部分计。两种情况都不会少算缓存写入。
 
 ## 尚缺的档位信息
 
