@@ -21,6 +21,7 @@ import type { CliEvent } from '../cli/types.js';
 import type { AgentConfig, AgentEngine, TaskCenterConfig } from './config.js';
 import { DockerCli } from './docker.js';
 import {
+  claudeCodeModelEnv,
   isShutdown,
   stagePrompt,
   type InterruptedAttempt,
@@ -111,7 +112,7 @@ export class DockerStageExecutor implements StageExecutor {
         needsAttention: `测试要检验的提交 ${pinned.slice(0, 8)} 与工作项分支当前提交 ${workspace.baseCommit.slice(0, 8)} 不一致`,
       };
     }
-    const env = workerEnv(modelAccess, this.options.worker.gatewayName);
+    const env = { ...workerEnv(modelAccess, this.options.worker.gatewayName), ...claudeCodeModelEnv(agent) };
     // 产品阶段只读：不提交改动，方案与澄清由核心从输出中解析
     const suffix = stage.stageKey === 'product' ? READ_ONLY_WORKER_PROMPT_SUFFIX : WORKER_PROMPT_SUFFIX;
     const prompt = stagePrompt(workItem, stage, agent, execution.approvals, execution.briefing) + suffix;

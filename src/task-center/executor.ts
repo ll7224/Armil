@@ -58,6 +58,25 @@ export function isShutdown(signal: AbortSignal): boolean {
 }
 
 /**
+ * 固定 Claude Code 可能请求的所有模型：主模型、子代理与各档位别名都用 Agent 的 model，后台小事用 smallModel（缺省同 model）。
+ * 不固定时 Claude Code 会按内置默认值请求其他模型，它们不在价格表里会被模型代理拒绝，阶段随即暂停。
+ * 其他引擎返回空对象。
+ */
+export function claudeCodeModelEnv(agent: Pick<AgentConfig, 'engine' | 'model' | 'smallModel'>): Record<string, string> {
+  if (agent.engine !== 'claude-code') return {};
+  const small = agent.smallModel ?? agent.model;
+  return {
+    ANTHROPIC_MODEL: agent.model,
+    ANTHROPIC_DEFAULT_FABLE_MODEL: agent.model,
+    ANTHROPIC_DEFAULT_OPUS_MODEL: agent.model,
+    ANTHROPIC_DEFAULT_SONNET_MODEL: agent.model,
+    ANTHROPIC_DEFAULT_HAIKU_MODEL: small,
+    ANTHROPIC_SMALL_FAST_MODEL: small,
+    CLAUDE_CODE_SUBAGENT_MODEL: agent.model,
+  };
+}
+
+/**
  * 把模型代理入口转换为 CLI 环境变量。
  * 同时覆盖 API_KEY 与 AUTH_TOKEN，确保宿主进程环境里的真实 Key 不会被 CLI 读到并发往代理。
  */
@@ -176,7 +195,7 @@ export class CliStageExecutor implements StageExecutor {
 
   async run({ workItem, stage, project, agent, signal, modelAccess, approvals, briefing, onEvent, onActivity }: StageExecution): Promise<StageResult> {
     const result = await runCli({
-      env: modelAccess ? modelAccessEnv(modelAccess) : undefined,
+      env: modelAccess ? { ...modelAccessEnv(modelAccess), ...claudeCodeModelEnv(agent) } : undefined,
       adapter: this.adapterFor(stage),
       prompt: stagePrompt(workItem, stage, agent, approvals, briefing),
       cwd: project.workspaceDir,

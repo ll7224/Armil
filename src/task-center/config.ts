@@ -211,6 +211,11 @@ const AgentSchema = z.object({
   provider: z.enum(MODEL_PROVIDERS),
   /** 模型名，必须出现在价格表中 */
   model: z.string().min(1),
+  /**
+   * Claude Code 做后台小事（如生成标题、摘要）用的小模型，必须出现在价格表中；缺省与 model 相同。
+   * 只对 claude-code 引擎有意义：不固定的话 Claude Code 会请求内置的默认小模型，它不在价格表里就会被代理拒绝并暂停阶段。
+   */
+  smallModel: z.string().min(1).optional(),
   /** 追加到阶段提示词前的角色说明 */
   prompt: z.string().optional(),
   /** 该 Agent 需要的 Skills 名称（交给 CLI 加载，direct 引擎忽略） */
@@ -369,6 +374,13 @@ const TaskCenterConfigSchema = z.object({
     }
     if (!pricedModels.has(`${agent.provider}/${agent.model}`)) {
       ctx.addIssue({ code: 'custom', path: at('model'), message: `Agent ${agent.id} 的模型 ${agent.provider}/${agent.model} 不在价格表中` });
+    }
+    if (agent.smallModel !== undefined) {
+      if (agent.engine !== 'claude-code') {
+        ctx.addIssue({ code: 'custom', path: at('smallModel'), message: `Agent ${agent.id} 的 smallModel 只对 claude-code 引擎有效` });
+      } else if (!pricedModels.has(`${agent.provider}/${agent.smallModel}`)) {
+        ctx.addIssue({ code: 'custom', path: at('smallModel'), message: `Agent ${agent.id} 的小模型 ${agent.provider}/${agent.smallModel} 不在价格表中` });
+      }
     }
     // 显式列出的项目必须存在，且配置了该 Agent 所需厂商的上游
     for (const projectId of agent.projects ?? []) {
