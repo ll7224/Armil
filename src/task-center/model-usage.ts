@@ -13,7 +13,10 @@ export interface NormalizedUsage {
   inputTokens: number;
   outputTokens: number;
   cacheReadTokens: number;
+  /** 所有 TTL 的缓存写入总量，保持账本与 API 的合计口径 */
   cacheWriteTokens: number;
+  /** 缓存写入总量中的 1 小时部分；仅在上游返回 TTL 明细时提供 */
+  cacheWrite1hTokens?: number;
 }
 
 /** 1 美元对应的微美元数 */
@@ -34,11 +37,14 @@ export function microsToUsd(micros: number): number {
 export function costMicros(usage: NormalizedUsage, price: ModelPrice): number {
   const cacheRead = price.cacheReadPerMTok ?? price.inputPerMTok;
   const cacheWrite = price.cacheWritePerMTok ?? price.inputPerMTok;
+  const cacheWrite1h = price.cacheWrite1hPerMTok ?? cacheWrite;
+  const cacheWrite1hTokens = usage.cacheWrite1hTokens ?? 0;
   return Math.ceil(
     usage.inputTokens * price.inputPerMTok
     + usage.outputTokens * price.outputPerMTok
     + usage.cacheReadTokens * cacheRead
-    + usage.cacheWriteTokens * cacheWrite,
+    + (usage.cacheWriteTokens - cacheWrite1hTokens) * cacheWrite
+    + cacheWrite1hTokens * cacheWrite1h,
   );
 }
 
@@ -49,7 +55,7 @@ export function costMicros(usage: NormalizedUsage, price: ModelPrice): number {
  */
 export function reservationMicros(bodyBytes: number, maxOutputTokens: number, price: ModelPrice): number {
   const inputTokens = Math.ceil(bodyBytes / 3);
-  const priciestInput = Math.max(price.inputPerMTok, price.cacheWritePerMTok ?? 0);
+  const priciestInput = Math.max(price.inputPerMTok, price.cacheWritePerMTok ?? 0, price.cacheWrite1hPerMTok ?? 0);
   return Math.ceil(inputTokens * priciestInput + maxOutputTokens * price.outputPerMTok);
 }
 
@@ -58,13 +64,18 @@ type Json = Record<string, unknown>;
 const num = (value: unknown): number | undefined => (typeof value === 'number' && Number.isFinite(value) ? value : undefined);
 const obj = (value: unknown): Json | undefined => (value && typeof value === 'object' ? (value as Json) : undefined);
 
-/** Anthropic usage 对象：input_tokens 已不含缓存部分，四个字段直接对应 */
+/** Anthropic input_tokens 不含缓存；cache_creation 给出缓存写入总量中的 TTL 明细 */
 function anthropicUsage(raw: Json): Partial<NormalizedUsage> {
+  const creation = obj(raw.cache_creation);
+  const cacheWrite5m = num(creation?.ephemeral_5m_input_tokens);
+  const cacheWrite1h = num(creation?.ephemeral_1h_input_tokens);
   return {
     inputTokens: num(raw.input_tokens),
     outputTokens: num(raw.output_tokens),
     cacheReadTokens: num(raw.cache_read_input_tokens),
-    cacheWriteTokens: num(raw.cache_creation_input_tokens),
+    cacheWriteTokens: num(raw.cache_creation_input_tokens)
+      ?? (cacheWrite5m !== undefined && cacheWrite1h !== undefined ? cacheWrite5m + cacheWrite1h : undefined),
+    cacheWrite1hTokens: cacheWrite1h,
   };
 }
 
@@ -150,6 +161,7 @@ export class UsageAccumulator {
       outputTokens: this.seen.outputTokens ?? 0,
       cacheReadTokens: this.seen.cacheReadTokens ?? 0,
       cacheWriteTokens: this.seen.cacheWriteTokens ?? 0,
+      ...(this.seen.cacheWrite1hTokens !== undefined ? { cacheWrite1hTokens: this.seen.cacheWrite1hTokens } : {}),
     };
   }
 

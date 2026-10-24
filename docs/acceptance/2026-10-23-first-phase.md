@@ -21,6 +21,8 @@
 
 `.env` 里填好各项目 `models.*.apiKeyEnv` 对应的 Key 与 GitHub App 凭证。
 
+Claude 模型单价与缓存 TTL 字段见 [Claude 价格表](../model-pricing.md)；带档位条件但报价不完整的模型先不加入可调用价格表。
+
 ### 0.2 B 仓库的预置 Issue
 
 | 类型 | 要求 | 预期 |
