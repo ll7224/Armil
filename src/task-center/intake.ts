@@ -26,11 +26,11 @@ import type { ModelAccessRegistry } from './model-proxy.js';
 import type { CandidateSnapshot, IntakeState, IssueCandidate, NewWorkItem, TaskStore } from './store.js';
 
 /** 评分提示词版本：提示词有实质修改时递增，评分记录据此区分新旧口径 */
-export const SCORE_PROMPT_VERSION = 'issue-score-v1';
+export const SCORE_PROMPT_VERSION = 'issue-score-v2';
 
 /** 评分 Agent 的结构化输出 */
 export const IssueScoreSchema = z.object({
-  /** 0–100：值得做的程度，综合仓库目标、用户价值、影响与可行性 */
+  /** 0–100：值得做的程度，只看与仓库目标的契合度、用户价值与影响范围；可行性与风险另记，不计入分数 */
   score: z.number().int().min(0).max(100),
   /** 一句话概括 */
   summary: z.string(),
@@ -51,8 +51,10 @@ export type IssueScore = z.infer<typeof IssueScoreSchema>;
 export const SCORER_SYSTEM_PROMPT = [
   '你是软件团队的需求评估员。阅读 <issue> 中的 GitHub Issue，判断它是否值得做，并给出 0–100 分。',
   '',
-  '评分依据：与仓库目标的契合度、用户价值、影响范围、实现可行性。分数只表示「值不值得做」，与需求是否清楚无关：',
-  '需求清楚与否另用 clarity 表示（ambiguous 时把关键歧义写进 openQuestions）。',
+  '评分依据只有三项：与仓库目标的契合度、用户价值、影响范围。分数只表示「值不值得做」：',
+  '- 与需求是否清楚无关：需求含糊时，按「澄清后最合理的那个版本」估计它的价值，不因缺少范围、样例或验收标准扣分；',
+  '  需求清楚与否另用 clarity 表示（ambiguous 时把关键歧义写进 openQuestions），交给后续的产品阶段澄清。',
+  '- 与实现难度、可行性无关：难做、范围大或技术上不确定的，写进 risk / riskNotes，不要从分数里扣。',
   '',
   'taskType：bug 修复缺陷；feature 新增或修改行为；test 只需测试验证；analysis 只需产品分析、不改代码。',
   'risk：实施风险（low / medium / high），在 riskNotes 中说明。',
