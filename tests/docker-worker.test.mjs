@@ -8,7 +8,7 @@ import { openDatabase } from '../src/task-center/db.ts';
 import { TaskStore } from '../src/task-center/store.ts';
 import { TaskScheduler } from '../src/task-center/scheduler.ts';
 import { AgentRegistry } from '../src/task-center/agents.ts';
-import { RoutingExecutor, createMockExecutor } from '../src/task-center/executor.ts';
+import { RoutingExecutor, claudeCodeModelEnv, createMockExecutor } from '../src/task-center/executor.ts';
 import { DirectStageExecutor } from '../src/task-center/classifier.ts';
 import { DockerCli } from '../src/task-center/docker.ts';
 import { DockerStageExecutor, readStageLog } from '../src/task-center/docker-executor.ts';
@@ -268,6 +268,10 @@ test('the container has no real API key, no GitHub credentials and no host home 
   assert.match(dump.env.ANTHROPIC_API_KEY, /^aos_px_/, 'only the attempt-scoped proxy token');
   assert.equal(dump.env.ANTHROPIC_BASE_URL, 'http://agent-os-test-gateway:7421/anthropic');
   assert.equal(dump.env.OPENAI_BASE_URL, 'http://agent-os-test-gateway:7421/openai/v1');
+  // Claude Code 可能请求的各档位模型都固定为 Agent 的模型，不会落到价格表外的内置默认模型
+  for (const name of ['ANTHROPIC_MODEL', 'ANTHROPIC_DEFAULT_OPUS_MODEL', 'ANTHROPIC_DEFAULT_SONNET_MODEL', 'ANTHROPIC_DEFAULT_HAIKU_MODEL', 'ANTHROPIC_SMALL_FAST_MODEL', 'CLAUDE_CODE_SUBAGENT_MODEL']) {
+    assert.equal(dump.env[name], 'claude-opus-5-5', name);
+  }
   assert.match(dump.env.HTTPS_PROXY, /^http:\/\/agent-os:aos_px_[^@]+@agent-os-test-gateway:7422$/);
   assert.equal(dump.hostHome, false, 'host /Users is not mounted');
   assert.ok(!dump.home.includes('.claude.json') && !dump.home.includes('.codex') && !dump.home.includes('.ssh'));
@@ -357,6 +361,35 @@ test('a container that finished while the core was down is backfilled from its e
   assert.match(done.result, /add hello/);
   assert.equal(reran, false);
   assert.equal(await docker.state(record.container), undefined, 'container removed after backfill');
+});
+
+test('Claude Code is pinned to priced models: every tier and subagents use the agent model, background work uses smallModel', () => {
+  const pinned = claudeCodeModelEnv({ engine: 'claude-code', model: 'vm2api/claude-opus-5-5' });
+  assert.deepEqual(new Set(Object.values(pinned)), new Set(['vm2api/claude-opus-5-5']));
+  assert.ok(['ANTHROPIC_SMALL_FAST_MODEL', 'ANTHROPIC_DEFAULT_HAIKU_MODEL', 'CLAUDE_CODE_SUBAGENT_MODEL'].every(name => name in pinned));
+
+  const withSmall = claudeCodeModelEnv({ engine: 'claude-code', model: 'claude-opus-5-5', smallModel: 'claude-haiku-5-5' });
+  assert.equal(withSmall.ANTHROPIC_SMALL_FAST_MODEL, 'claude-haiku-5-5');
+  assert.equal(withSmall.ANTHROPIC_DEFAULT_HAIKU_MODEL, 'claude-haiku-5-5');
+  assert.equal(withSmall.ANTHROPIC_DEFAULT_SONNET_MODEL, 'claude-opus-5-5');
+  assert.equal(withSmall.CLAUDE_CODE_SUBAGENT_MODEL, 'claude-opus-5-5');
+
+  assert.deepEqual(claudeCodeModelEnv({ engine: 'codex', model: 'gpt-test' }), {});
+});
+
+test('smallModel must be priced and only applies to claude-code agents', () => {
+  const config = agent => ({
+    dataDir: '/tmp/tc',
+    pricing: [
+      { provider: 'anthropic', model: 'claude-opus-5-5', inputPerMTok: 4, outputPerMTok: 20 },
+      { provider: 'anthropic', model: 'claude-haiku-5-5', inputPerMTok: 0.1, outputPerMTok: 0.5 },
+    ],
+    projects: [{ id: 'p', name: 'p', workspaceDir: '.', models: { anthropic: { apiKeyEnv: 'K' } } }],
+    agents: [{ id: 'a', role: 'r', capabilities: ['develop'], engine: 'claude-code', provider: 'anthropic', model: 'claude-opus-5-5', ...agent }],
+  });
+  assert.doesNotThrow(() => parseTaskCenterConfig(config({ smallModel: 'claude-haiku-5-5' }), '/'));
+  assert.throws(() => parseTaskCenterConfig(config({ smallModel: 'claude-haiku-4-5' }), '/'), /小模型 anthropic\/claude-haiku-4-5 不在价格表中/);
+  assert.throws(() => parseTaskCenterConfig(config({ engine: 'direct', capabilities: ['classify'], smallModel: 'claude-haiku-5-5' }), '/'), /smallModel 只对 claude-code 引擎有效/);
 });
 
 test('worker command never uses permission-bypass flags', () => {
