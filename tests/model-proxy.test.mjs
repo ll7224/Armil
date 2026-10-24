@@ -20,15 +20,21 @@ import { parseTaskCenterConfig } from '../src/task-center/config.ts';
 const ANTHROPIC_KEY = 'sk-ant-REAL-SECRET-0001';
 const OPENAI_KEY = 'sk-openai-REAL-SECRET-0002';
 
-/** 价格（美元 / 百万 token）：Anthropic 测试模型 4 / 20，缓存读 0.2，缓存写 5；OpenAI 测试模型 2 / 8，缓存读 0.5 */
+/** 价格（美元 / 百万 token）：Anthropic 测试模型 4 / 20，缓存读 0.2，5m 写 5、1h 写 8；OpenAI 测试模型 2 / 8，缓存读 0.5 */
 const pricing = [
-  { provider: 'anthropic', model: 'claude-test', inputPerMTok: 4, outputPerMTok: 20, cacheReadPerMTok: 0.2, cacheWritePerMTok: 5 },
+  { provider: 'anthropic', model: 'claude-test', inputPerMTok: 4, outputPerMTok: 20, cacheReadPerMTok: 0.2, cacheWritePerMTok: 5, cacheWrite1hPerMTok: 8 },
   { provider: 'openai', model: 'gpt-test', inputPerMTok: 2, outputPerMTok: 8, cacheReadPerMTok: 0.5 },
 ];
 
 /** 100 输入 + 50 输出 + 1000 缓存读 + 200 缓存写 = 400 + 1000 + 200 + 1000 = 2600 微美元 */
 const ANTHROPIC_USAGE = { input_tokens: 100, output_tokens: 50, cache_read_input_tokens: 1000, cache_creation_input_tokens: 200 };
 const ANTHROPIC_COST_USD = 0.0026;
+const ANTHROPIC_TTL_USAGE = {
+  ...ANTHROPIC_USAGE,
+  cache_creation: { ephemeral_5m_input_tokens: 120, ephemeral_1h_input_tokens: 80 },
+};
+/** 100×4 + 50×20 + 1000×0.2 + 120×5 + 80×8 = 2840 微美元 */
+const ANTHROPIC_TTL_COST_USD = 0.00284;
 /** 输入 1100 其中 1000 命中缓存：100×2 + 50×8 + 1000×0.5 = 1100 微美元 */
 const OPENAI_USAGE = { input_tokens: 1100, input_tokens_details: { cached_tokens: 1000 }, output_tokens: 50 };
 const OPENAI_COST_USD = 0.0011;
@@ -39,6 +45,11 @@ const ANTHROPIC_STREAM = sse([
   ['message_start', { type: 'message_start', message: { id: 'm1', usage: { ...ANTHROPIC_USAGE, output_tokens: 1 } } }],
   ['content_block_delta', { type: 'content_block_delta', index: 0, delta: { type: 'text_delta', text: '你好' } }],
   ['message_delta', { type: 'message_delta', delta: { stop_reason: 'end_turn' }, usage: { output_tokens: 50 } }],
+  ['message_stop', { type: 'message_stop' }],
+]);
+const ANTHROPIC_TTL_STREAM = sse([
+  ['message_start', { type: 'message_start', message: { id: 'm1', usage: { ...ANTHROPIC_TTL_USAGE, output_tokens: 1 } } }],
+  ['message_delta', { type: 'message_delta', usage: { output_tokens: 50 } }],
   ['message_stop', { type: 'message_stop' }],
 ]);
 const OPENAI_STREAM = sse([
@@ -61,6 +72,8 @@ async function fakeUpstream(t) {
     switch (body.scenario) {
       case 'anthropic-json': return json(200, { id: 'm1', content: [{ type: 'text', text: 'hi' }], usage: ANTHROPIC_USAGE });
       case 'anthropic-sse': res.writeHead(200, { 'content-type': 'text/event-stream' }); return res.end(ANTHROPIC_STREAM);
+      case 'anthropic-ttl-json': return json(200, { id: 'm1', content: [], usage: ANTHROPIC_TTL_USAGE });
+      case 'anthropic-ttl-sse': res.writeHead(200, { 'content-type': 'text/event-stream' }); return res.end(ANTHROPIC_TTL_STREAM);
       case 'openai-json': return json(200, { id: 'r1', output: [], usage: OPENAI_USAGE });
       case 'openai-sse': res.writeHead(200, { 'content-type': 'text/event-stream' }); return res.end(OPENAI_STREAM);
       case 'no-usage': return json(200, { id: 'm1', content: [] });
@@ -215,6 +228,23 @@ test('OpenAI JSON usage subtracts cached tokens from billable input', async t =>
   await (await call(env, 'openai', openaiBody('openai-json'))).json();
   const [record] = env.ledger.summary('sandbox-a').recent;
   assert.deepEqual([record.inputTokens, record.cacheReadTokens, record.outputTokens, record.costUsd], [100, 1000, 50, OPENAI_COST_USD]);
+});
+
+test('Anthropic JSON and SSE bill mixed cache TTLs separately and keep aggregate usage in the ledger', async t => {
+  const env = await setup(t);
+  const json = await call(env, 'anthropic', anthropicBody('anthropic-ttl-json'));
+  assert.equal(json.status, 200);
+  assert.deepEqual((await json.json()).usage, ANTHROPIC_TTL_USAGE);
+  const stream = await call(env, 'anthropic', { ...anthropicBody('anthropic-ttl-sse'), stream: true });
+  assert.equal(stream.status, 200);
+  assert.equal(await stream.text(), ANTHROPIC_TTL_STREAM);
+
+  const summary = env.ledger.summary('sandbox-a');
+  assert.equal(summary.spentUsd, ANTHROPIC_TTL_COST_USD * 2);
+  assert.equal(summary.reservedUsd, 0);
+  assert.deepEqual(summary.recent.map(record => [record.cacheWriteTokens, record.costUsd]), [
+    [200, ANTHROPIC_TTL_COST_USD], [200, ANTHROPIC_TTL_COST_USD],
+  ]);
 });
 
 test('when the budget runs out, new calls are refused and the stage is paused with a reason', async t => {
