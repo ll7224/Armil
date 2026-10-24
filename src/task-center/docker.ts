@@ -6,6 +6,13 @@
  */
 import { execFile, spawn, type ChildProcessWithoutNullStreams } from 'node:child_process';
 
+/**
+ * 自检的重试：Docker Desktop 偶尔对存在的镜像返回 No such image（完整测试并发时会连续十几秒），
+ * 失败时间隔 2 秒重试，共 5 次再判定不可用。
+ */
+const IMAGE_CHECK_ATTEMPTS = 5;
+const IMAGE_CHECK_DELAY_MS = 2_000;
+
 /** docker 命令执行结果 */
 export interface DockerResult {
   code: number;
@@ -62,20 +69,31 @@ export class DockerCli {
     if (version.code !== 0) {
       return `自动执行不可用：未检测到可用的 Docker（${(version.stderr || version.stdout).trim().split('\n')[0] || 'docker 命令不存在'}）`;
     }
-    const inspect = await this.execWithRetry(['image', 'inspect', image, '--format', '{{.Id}}']);
-    if (inspect.code !== 0) {
-      // 带上 docker 的原始报错，便于区分「镜像确实没构建」与「Docker 一时查不到」
-      const detail = (inspect.stderr || inspect.stdout).trim().split('\n')[0];
-      return `自动执行不可用：Worker 镜像 ${image} 不存在，请先运行 pnpm center:worker-image${detail ? `（docker：${detail}）` : ''}`;
+    let inspect!: DockerResult;
+    for (let attempt = 1; attempt <= IMAGE_CHECK_ATTEMPTS; attempt++) {
+      if (attempt > 1) await new Promise(resolve => setTimeout(resolve, IMAGE_CHECK_DELAY_MS));
+      inspect = await this.exec(['image', 'inspect', image, '--format', '{{.Id}}'], 15_000);
+      if (inspect.code === 0 || await this.listedImage(image)) return undefined;
     }
-    return undefined;
+    // 带上 docker 的原始报错，便于区分「镜像确实没构建」与「Docker 一时查不到」
+    const detail = (inspect.stderr || inspect.stdout).trim().split('\n')[0];
+    return `自动执行不可用：Worker 镜像 ${image} 不存在，请先运行 pnpm center:worker-image${detail ? `（docker：${detail}）` : ''}`;
+  }
+
+  /**
+   * 用 docker image ls 确认镜像是否存在。Docker Desktop（containerd 镜像存储）有时对存在的镜像按标签 inspect
+   * 持续返回 No such image，而 image ls 能列出、docker run 也能正常启动它；只要 ls 能列出就视为存在。
+   */
+  private async listedImage(image: string): Promise<boolean> {
+    const listed = await this.exec(['image', 'ls', '--quiet', image], 15_000);
+    return listed.code === 0 && listed.stdout.trim() !== '';
   }
 
   /**
    * 自检用：失败时间隔重试。Docker Desktop（containerd 镜像存储）偶尔会对存在的镜像返回 No such image，
    * 只查一次会把短暂抖动误判成「自动执行不可用」。
    */
-  private async execWithRetry(args: string[], attempts = 5, delayMs = 2_000): Promise<DockerResult> {
+  private async execWithRetry(args: string[], attempts = IMAGE_CHECK_ATTEMPTS, delayMs = IMAGE_CHECK_DELAY_MS): Promise<DockerResult> {
     let result = await this.exec(args, 15_000);
     for (let attempt = 1; attempt < attempts && result.code !== 0; attempt++) {
       await new Promise(resolve => setTimeout(resolve, delayMs));
