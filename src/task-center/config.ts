@@ -20,13 +20,42 @@ export const DEFAULT_PROVIDER_BASE_URLS: Record<ModelProvider, string> = {
   openai: 'https://api.openai.com/v1',
 };
 
+/** 代理自己设置、不允许在 headers 里覆盖的请求头 */
+const RESERVED_UPSTREAM_HEADERS = new Set(['authorization', 'x-api-key', 'host', 'content-length', 'content-type', 'accept-encoding', 'connection', 'transfer-encoding']);
+
 /** 项目对某个厂商的上游配置；API Key 只通过环境变量名引用，配置文件里不出现明文 */
 const ProjectUpstreamSchema = z.object({
   /** 上游地址（官方或中转），缺省使用 DEFAULT_PROVIDER_BASE_URLS */
   baseUrl: z.string().url().optional(),
   /** 保存 API Key 的环境变量名（写在 .env 里），例如 SANDBOX_A_ANTHROPIC_KEY */
   apiKeyEnv: z.string().regex(/^[A-Z_][A-Z0-9_]*$/, 'apiKeyEnv 应为环境变量名，例如 SANDBOX_A_ANTHROPIC_KEY'),
+  /**
+   * Key 的携带方式：x-api-key 头或 Authorization: Bearer。
+   * 缺省按厂商官方约定（Anthropic 为 x-api-key，OpenAI 为 bearer）；不少中转只认 bearer。
+   */
+  auth: z.enum(['x-api-key', 'bearer']).optional(),
+  /**
+   * 每次转发都附带的固定请求头，例如中转要求的路由标识。
+   * 配置文件可能被共享，这里只能放非机密的值；鉴权头由 apiKeyEnv 与 auth 决定，不能在这里覆盖。
+   */
+  headers: z.record(
+    z.string().regex(/^[A-Za-z0-9-]+$/, '请求头名只能包含字母、数字与连字符')
+      .refine(name => !RESERVED_UPSTREAM_HEADERS.has(name.toLowerCase()), name => ({ message: `请求头 ${name} 由代理设置，不能在 headers 中配置` })),
+    z.string(),
+  ).default({}),
 });
+
+/** 项目某厂商上游的完整配置（含缺省值） */
+export type ProjectUpstream = z.infer<typeof ProjectUpstreamSchema>;
+
+/**
+ * 发往上游的鉴权与固定请求头：先放 headers，再按 auth 写入 Key。
+ * 模型代理转发与验收自检共用，保证两边行为一致。
+ */
+export function upstreamAuthHeaders(provider: ModelProvider, upstream: Pick<ProjectUpstream, 'auth' | 'headers'>, apiKey: string): Record<string, string> {
+  const auth = upstream.auth ?? (provider === 'anthropic' ? 'x-api-key' : 'bearer');
+  return { ...upstream.headers, ...(auth === 'x-api-key' ? { 'x-api-key': apiKey } : { authorization: `Bearer ${apiKey}` }) };
+}
 
 const ProjectSchema = z.object({
   id: z.string().regex(/^[a-z0-9][a-z0-9-]*$/, '项目 id 只能包含小写字母、数字和连字符'),

@@ -16,6 +16,7 @@ import { createServer, type IncomingHttpHeaders, type IncomingMessage, type Serv
 import type { BudgetLedger, UsageAttribution } from './budget.js';
 import {
   DEFAULT_PROVIDER_BASE_URLS,
+  upstreamAuthHeaders,
   type ModelPrice,
   type ModelProvider,
   type ProjectConfig,
@@ -177,12 +178,12 @@ export function createModelProxyServer(deps: ModelProxyDeps): Server {
    * 解析项目在该厂商下的上游；未配置或 Key 缺失属于可修复的配置问题，拒绝并暂停阶段（而不是让任务失败）。
    * 错误信息只提环境变量名，不提值。
    */
-  function upstreamFor(context: ModelAccessContext, project: ProjectConfig, provider: ModelProvider): { baseUrl: string; apiKey: string } {
+  function upstreamFor(context: ModelAccessContext, project: ProjectConfig, provider: ModelProvider): { baseUrl: string; headers: Record<string, string> } {
     const upstream = project.models[provider];
     if (!upstream) deny(context, 403, 'provider_not_configured', `项目 ${project.id} 未配置 ${provider} 上游`, true);
     const apiKey = env[upstream.apiKeyEnv];
     if (!apiKey) deny(context, 403, 'api_key_missing', `环境变量 ${upstream.apiKeyEnv} 未设置，无法调用 ${provider}`, true);
-    return { baseUrl: upstream.baseUrl ?? DEFAULT_PROVIDER_BASE_URLS[provider], apiKey };
+    return { baseUrl: upstream.baseUrl ?? DEFAULT_PROVIDER_BASE_URLS[provider], headers: upstreamAuthHeaders(provider, upstream, apiKey) };
   }
 
   /** 拒绝请求；pause 为 true 时（预算、计量、配置类原因）同时通知调度器暂停阶段，等待管理员处理 */
@@ -238,8 +239,8 @@ export function createModelProxyServer(deps: ModelProxyDeps): Server {
         headers.set(name, Array.isArray(value) ? value.join(', ') : value);
       }
       headers.set('accept-encoding', 'identity');
-      if (provider === 'anthropic') headers.set('x-api-key', upstream.apiKey);
-      else headers.set('authorization', `Bearer ${upstream.apiKey}`);
+      // 鉴权与项目配置的固定请求头最后写入，覆盖客户端同名头
+      for (const [name, value] of Object.entries(upstream.headers)) headers.set(name, value);
       upstreamRes = await fetchImpl(upstreamUrl(upstream.baseUrl, route.upstreamPath, url.search), {
         method: 'POST', headers, body: new Uint8Array(body), signal: upstreamAbort.signal,
       });
