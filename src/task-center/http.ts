@@ -1,7 +1,7 @@
 /**
  * 任务中心管理 API (`/api/v1`)
  *
- * - 除 health 与 openapi.json 外，所有接口都要求管理员 Bearer 令牌；
+ * - 除 health、openapi.json 与通知用的跳转页 /open/task/<id> 外，所有接口都要求管理员 Bearer 令牌；
  * - /snapshot 返回看板快照与对应事件序号，/events 以 SSE 推送其后的事件；
  * - 请求与响应结构以 api-contract.ts 为准。
  */
@@ -64,6 +64,40 @@ function send(res: ServerResponse, status: number, body: unknown): void {
   const payload = JSON.stringify(body);
   res.writeHead(status, { 'content-type': 'application/json; charset=utf-8', 'content-length': Buffer.byteLength(payload) });
   res.end(payload);
+}
+
+/** 工作项 id 的合法字符；与桌面端 deep-link.ts 的校验一致，核心生成的是 UUID */
+const WORK_ITEM_ID = /^[A-Za-z0-9-]{1,64}$/;
+
+/**
+ * 「在指挥台打开」跳转页：飞书等通知平台不处理卡片里的 agent-os:// 自定义协议链接，按钮改指向本页，
+ * 由浏览器把 agent-os://task/<id> 交给系统唤起桌面端。页面只含转交用的链接，不查也不透露任务内容，因此不要求令牌。
+ * @param workItemId 已通过 WORK_ITEM_ID 校验的工作项 id
+ */
+export function openTaskPage(workItemId: string): string {
+  const deepLink = `agent-os://task/${workItemId}`;
+  return `<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>打开 Agent OS 指挥台</title>
+<style>
+  body { font: 15px/1.6 -apple-system, BlinkMacSystemFont, "PingFang SC", sans-serif; max-width: 520px; margin: 15vh auto; padding: 0 16px; color: #1f2328; background: #fff; }
+  a.button { display: inline-block; padding: 8px 16px; border-radius: 6px; background: #2f6fed; color: #fff; text-decoration: none; }
+  code { font-size: 13px; word-break: break-all; }
+  p.muted { color: #656d76; font-size: 13px; }
+</style>
+</head>
+<body>
+<h1>正在打开 Agent OS 指挥台…</h1>
+<p><a class="button" href="${deepLink}">没有自动打开？点这里</a></p>
+<p class="muted">如果仍然没有反应：请在系统浏览器（Safari / Chrome）中打开本页，或复制下面的链接到浏览器地址栏。</p>
+<p><code>${deepLink}</code></p>
+<script>location.href = ${JSON.stringify(deepLink)};</script>
+</body>
+</html>
+`;
 }
 
 /** 读取并解析 JSON 请求体；超限返回 413，格式错误返回 400 */
@@ -182,6 +216,22 @@ export function createTaskCenterHandler(deps: TaskCenterApiDeps): RequestListene
 
     if (path === '/api/v1/health' && method === 'GET') return send(res, 200, { ok: true });
     if (path === '/api/v1/openapi.json' && method === 'GET') return send(res, 200, openApi);
+    const open = /^\/open\/task\/([^/]+)$/.exec(path);
+    if (open && method === 'GET') {
+      const id = decodeURIComponent(open[1]);
+      if (!WORK_ITEM_ID.test(id)) throw new HttpError(404, '无效的任务链接');
+      const page = openTaskPage(id);
+      res.writeHead(200, {
+        'content-type': 'text/html; charset=utf-8',
+        'content-length': Buffer.byteLength(page),
+        'cache-control': 'no-store',
+        'referrer-policy': 'no-referrer',
+        'x-content-type-options': 'nosniff',
+        // 只允许页内的这段跳转脚本与样式，不加载任何外部资源
+        'content-security-policy': "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'",
+      });
+      return void res.end(page);
+    }
 
     if (!tokens.verify(bearerToken(req.headers.authorization))) throw new HttpError(401, '缺少或无效的管理员令牌');
 

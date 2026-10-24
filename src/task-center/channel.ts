@@ -15,6 +15,8 @@ export interface ChannelEvent {
   body: string;
   /** 桌面深链接 agent-os://task/<id>；与具体任务无关的通知（例如项目预算耗尽）没有 */
   link?: string;
+  /** 关联的工作项；有它且通道配置了核心地址时，按钮指向核心的跳转页 */
+  workItemId?: string;
   /** 项目名称，显示在消息里 */
   projectName: string;
 }
@@ -38,21 +40,30 @@ export interface FeishuChannelOptions {
   appSecret: string;
   /** 开放平台地址，例如 https://open.feishu.cn */
   baseUrl: string;
+  /** 核心对浏览器的访问地址，例如 http://127.0.0.1:7420；按钮指向其中的跳转页 /open/task/<id> */
+  openBaseUrl?: string;
   fetchImpl?: typeof fetch;
 }
 
 /** 卡片标题颜色：需要决定为橙色、失败为红色、预算为紫色、发布完成为绿色 */
 const HEADER_COLORS: Record<NotificationKind, string> = { decision: 'orange', failed: 'red', budget: 'purple', released: 'green' };
 
-/** 飞书交互式卡片：标题、正文、项目，以及「在指挥台打开」按钮与深链接原文（按钮打不开时可复制） */
-export function feishuCard(event: ChannelEvent): Record<string, unknown> {
+/**
+ * 飞书交互式卡片：标题、正文、项目，以及「在指挥台打开」按钮与深链接原文（按钮打不开时可复制）。
+ * 飞书不处理卡片按钮里的 agent-os:// 自定义协议链接（点击无反应），有核心地址时按钮改指向核心的跳转页，由浏览器唤起桌面端。
+ * @param openBaseUrl 核心对浏览器的访问地址；缺省时按钮直接用深链接
+ */
+export function feishuCard(event: ChannelEvent, openBaseUrl?: string): Record<string, unknown> {
+  const buttonUrl = openBaseUrl && event.workItemId
+    ? `${openBaseUrl.replace(/\/+$/, '')}/open/task/${encodeURIComponent(event.workItemId)}`
+    : event.link;
   return {
     config: { wide_screen_mode: true },
     header: { title: { tag: 'plain_text', content: event.title }, template: HEADER_COLORS[event.kind] },
     elements: [
       { tag: 'markdown', content: `${event.body}\n\n**项目**：${event.projectName}` },
       ...(event.link ? [
-        { tag: 'action', actions: [{ tag: 'button', text: { tag: 'plain_text', content: '在指挥台打开' }, type: 'primary', multi_url: { url: event.link, pc_url: event.link, android_url: '', ios_url: '' } }] },
+        { tag: 'action', actions: [{ tag: 'button', text: { tag: 'plain_text', content: '在指挥台打开' }, type: 'primary', multi_url: { url: buttonUrl, pc_url: buttonUrl, android_url: '', ios_url: '' } }] },
         { tag: 'note', elements: [{ tag: 'plain_text', content: event.link }] },
       ] : []),
     ],
@@ -73,7 +84,7 @@ export class FeishuChannel implements Channel {
     const body = await this.call(`/open-apis/im/v1/messages?receive_id_type=${encodeURIComponent(target.idType)}`, {
       receive_id: target.id,
       msg_type: 'interactive',
-      content: JSON.stringify(feishuCard(event)),
+      content: JSON.stringify(feishuCard(event, this.options.openBaseUrl)),
     }, token);
     if (body.code !== 0) {
       // 令牌失效时清掉缓存，下次重试会重新获取

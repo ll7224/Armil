@@ -11,7 +11,7 @@
  * 发送失败按指数退避重试，达到上限后记为 failed。
  */
 import { FeishuChannel, type Channel, type ChannelTarget } from './channel.js';
-import type { ProjectConfig, TaskCenterConfig } from './config.js';
+import { corePublicUrl, type ProjectConfig, type TaskCenterConfig } from './config.js';
 import type { ModelAccessContext } from './model-proxy.js';
 import { GATE_NAMES, type NotificationKind, type TaskEvent, type TaskStore, type WorkItem } from './store.js';
 
@@ -211,7 +211,7 @@ export class Notifier {
       const projectName = projects.find(project => project.id === notification.projectId)?.name ?? notification.projectId;
       try {
         await route.channel.notify(
-          { kind: notification.kind, title: notification.title, body: notification.body, link: notification.link, projectName },
+          { kind: notification.kind, title: notification.title, body: notification.body, link: notification.link, workItemId: notification.workItemId, projectName },
           route.targetFor(notification.projectId),
         );
         store.recordNotificationAttempt(notification.key, { ok: true });
@@ -229,7 +229,7 @@ export class Notifier {
  * @param env 读取凭证的环境变量，默认 process.env
  */
 export function channelRouteFromConfig(
-  config: Pick<TaskCenterConfig, 'channels' | 'projects'>,
+  config: Pick<TaskCenterConfig, 'channels' | 'projects' | 'listen'>,
   env: NodeJS.ProcessEnv = process.env,
   fetchImpl?: typeof fetch,
 ): { route: ChannelRoute } | { unavailable: string } {
@@ -240,7 +240,7 @@ export function channelRouteFromConfig(
   if (!appId || !appSecret) return { unavailable: `环境变量 ${feishu.appIdEnv} / ${feishu.appSecretEnv} 未设置，飞书通知已停用` };
   return {
     route: {
-      channel: new FeishuChannel({ appId, appSecret, baseUrl: feishu.baseUrl, ...(fetchImpl ? { fetchImpl } : {}) }),
+      channel: new FeishuChannel({ appId, appSecret, baseUrl: feishu.baseUrl, openBaseUrl: corePublicUrl(config.listen), ...(fetchImpl ? { fetchImpl } : {}) }),
       kinds: feishu.events,
       targetFor: projectId => ({
         idType: feishu.receiveIdType,

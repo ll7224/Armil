@@ -234,6 +234,16 @@ export function isLoopbackHost(host: string): boolean {
   return host === 'localhost' || host === '::1' || /^127(\.\d{1,3}){3}$/.test(host);
 }
 
+/**
+ * 核心对浏览器的访问地址（不含末尾斜杠）：优先用 listen.publicUrl，否则按监听配置推出；
+ * 监听全部网卡（0.0.0.0 / ::）时用本机回环地址。
+ */
+export function corePublicUrl(listen: Pick<TaskCenterConfig['listen'], 'host' | 'port' | 'tls' | 'publicUrl'>): string {
+  if (listen.publicUrl) return listen.publicUrl.replace(/\/+$/, '');
+  const host = listen.host === '0.0.0.0' || listen.host === '::' ? '127.0.0.1' : listen.host;
+  return `${listen.tls ? 'https' : 'http'}://${host.includes(':') ? `[${host}]` : host}:${listen.port}`;
+}
+
 const TaskCenterConfigSchema = z.object({
   /** 管理 API 监听地址；默认只监听本机，远端访问需配置 tls 或走 Tailscale / 反向代理 */
   listen: z.object({
@@ -246,6 +256,11 @@ const TaskCenterConfigSchema = z.object({
      * 默认只放行 Tauri 应用自身（macOS 为 tauri://localhost，其他平台为 http://tauri.localhost）与本地开发服务器。
      */
     corsOrigins: z.array(z.string().min(1)).default(['tauri://localhost', 'http://tauri.localhost', 'http://localhost:1420']),
+    /**
+     * 从管理员的浏览器访问核心时用的地址，用于通知里的「在指挥台打开」跳转页；缺省按 host / port / tls 推出。
+     * 经反向代理或 Tailscale 访问时填对外地址，例如 https://core.example.ts.net。
+     */
+    publicUrl: z.string().url().optional(),
   }).default({}),
   /**
    * 清理与保留策略（天数均可调整）。清理操作按业务键记录，重启后重放不会重复执行或出错。
