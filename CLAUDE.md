@@ -73,12 +73,12 @@
 - `src/task-center/budget.ts` — 预算账本：`model_usage` 持久化已用费用、内存记录在途预留，项目/全局上限检查，「无法计量」封禁与解除
 - `src/task-center/retention.ts` — 清理与保留：被管理员停止 / 拒绝的任务关闭草稿 PR（附说明）、分支保留 7 天后删除；任务结束后先存提交与 diff 摘要，worktree 保留 3 天（磁盘超限时从最早结束的提前删）；日志压缩后保留 30 天；数据库每日快照保留 7 份。清理按「种类:工作项」业务键登记，执行前先查现状，重放安全
 - `src/task-center/core-lock.ts` — 单核心数据库锁：同机 pid 已死或心跳过期即接管，因此启动时他人持有的认领都可立即核对
-- `src/task-center/channel.ts` — 通信通道（只出站）：`Channel.notify(event, target)` 统一接口 + 飞书实现（自建应用 tenant_access_token，发交互式卡片，附「在指挥台打开」深链接 `agent-os://task/<id>`）；不提供任何入站操作，审批只在桌面端
+- `src/task-center/channel.ts` — 通信通道（只出站）：`Channel.notify(event, target)` 统一接口 + 飞书实现（自建应用 tenant_access_token，发交互式卡片。飞书不处理卡片按钮里的自定义协议链接，「在指挥台打开」按钮指向核心的跳转页 `/open/task/<id>`，由浏览器唤起 `agent-os://task/<id>`；卡片底部保留深链接原文）；不提供任何入站操作，审批只在桌面端
 - `src/task-center/notifier.ts` — 出站通知器：订阅看板事件，把「需要我决定」（门禁、越界请求、澄清、其他待人处理）、执行失败、预算耗尽、发布完成转成通知；按业务键只登记一次、持久化事件游标（重启不重发不漏发，首次启用不补发历史），以数据库当前状态判断是否仍待处理；发送失败指数退避重试；未配置通道或缺凭证时不启用
 - `src/task-center/auth.ts` — 单管理员 Bearer 令牌：只存 SHA-256 哈希，签发即吊销旧令牌
 - `src/task-center/token-cli.ts` — `center:token rotate` 命令行与令牌一次性打印
 - `src/task-center/api-contract.ts` — 接口契约（`zod/v4`）：请求/响应/事件 Schema 与 OpenAPI 3.1 生成
-- `src/task-center/http.ts` — `/api/v1` HTTP(S) 接口：令牌认证、快照、SSE 事件流（`Last-Event-ID` 补发，缺口返回 `reset`）、发布与查询工作项
+- `src/task-center/http.ts` — `/api/v1` HTTP(S) 接口：令牌认证（health、openapi.json 与通知跳转页 `/open/task/<id>` 除外；跳转页只转交 `agent-os://` 链接、不含任务内容，地址取 `listen.publicUrl` 或按监听配置推出）、快照、SSE 事件流（`Last-Event-ID` 补发，缺口返回 `reset`）、发布与查询工作项
 
 ### 5.1 验收脚本 (`scripts/acceptance/`)
 - `scripts/acceptance/preflight.ts` — 只读自检：配置、预算（建议 ≤ 5 美元）、模型 Key（只报是否设置；`--probe` 时直连上游各发一个最小请求，核对鉴权、模型名与用量字段）、各路径所需 Agent 能力、Docker 镜像、GitHub App 对 A / B 仓库的访问、发布工作流只能手动触发、B 仓库预置 Issue、飞书凭证

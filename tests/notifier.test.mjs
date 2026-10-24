@@ -5,7 +5,10 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { openDatabase } from '../src/task-center/db.ts';
 import { TaskStore } from '../src/task-center/store.ts';
-import { parseTaskCenterConfig } from '../src/task-center/config.ts';
+import { corePublicUrl, parseTaskCenterConfig } from '../src/task-center/config.ts';
+import { AdminTokenStore } from '../src/task-center/auth.ts';
+import { BudgetLedger } from '../src/task-center/budget.ts';
+import { createTaskCenterServer } from '../src/task-center/http.ts';
 import { FeishuChannel, feishuCard } from '../src/task-center/channel.ts';
 import { channelRouteFromConfig, Notifier, taskLink } from '../src/task-center/notifier.ts';
 
@@ -284,4 +287,63 @@ test('门禁审批待定时通知一次；发布阶段核验完成推送 release
     ['released', '发布完成：上线新功能'],
   ]);
   assert.match(fake.sent[0].event.body, /环境 production，合并提交 abcdef12/);
+});
+
+test('飞书卡片按钮指向核心跳转页（飞书不处理 agent-os:// 链接），卡片底部仍保留深链接原文', () => {
+  const id = '3f2b8c1e-9a4d-4e6f-8b7a-1c2d3e4f5a6b';
+  const event = { kind: 'decision', title: '待合并审批：x', body: 'b', link: taskLink(id), workItemId: id, projectName: 'P' };
+  const card = JSON.stringify(feishuCard(event, 'http://127.0.0.1:7420/'));
+  assert.match(card, new RegExp(`"url":"http://127.0.0.1:7420/open/task/${id}","pc_url":"http://127.0.0.1:7420/open/task/${id}"`));
+  assert.match(card, new RegExp(`"content":"agent-os://task/${id}"`), 'the raw deep link stays in the note for copying');
+  // 没有核心地址时退回直接用深链接；与任务无关的通知没有按钮
+  assert.match(JSON.stringify(feishuCard(event)), new RegExp(`"url":"agent-os://task/${id}"`));
+  assert.ok(!JSON.stringify(feishuCard({ kind: 'budget', title: '预算耗尽', body: 'b', projectName: 'P' }, 'http://127.0.0.1:7420')).includes('button'));
+});
+
+test('核心对浏览器的地址：publicUrl 优先，否则按监听配置推出', () => {
+  assert.equal(corePublicUrl({ host: '127.0.0.1', port: 7420 }), 'http://127.0.0.1:7420');
+  assert.equal(corePublicUrl({ host: '0.0.0.0', port: 7420 }), 'http://127.0.0.1:7420');
+  assert.equal(corePublicUrl({ host: '::1', port: 7420, tls: { certPath: 'c', keyPath: 'k' } }), 'https://[::1]:7420');
+  assert.equal(corePublicUrl({ host: '127.0.0.1', port: 7420, publicUrl: 'https://core.example.ts.net/' }), 'https://core.example.ts.net');
+});
+
+test('通知发出时按钮带上由监听配置推出的跳转页地址', async () => {
+  const sent = [];
+  const fetchImpl = async (url, init) => {
+    if (url.endsWith('/tenant_access_token/internal')) return new Response(JSON.stringify({ code: 0, tenant_access_token: 't', expire: 7200 }));
+    sent.push(JSON.parse(JSON.parse(init.body).content));
+    return new Response(JSON.stringify({ code: 0 }));
+  };
+  const config = parseTaskCenterConfig({
+    dataDir: '/tmp/tc', listen: { host: '127.0.0.1', port: 7999 }, projects,
+    channels: { feishu: { receiveId: 'oc_x' } },
+  }, process.cwd());
+  const { route } = channelRouteFromConfig(config, { TASK_CENTER_FEISHU_APP_ID: 'a', TASK_CENTER_FEISHU_APP_SECRET: 'b' }, fetchImpl);
+  await route.channel.notify({ kind: 'decision', title: 't', body: 'b', link: taskLink('abc'), workItemId: 'abc', projectName: 'P' }, route.targetFor('demo'));
+  assert.match(JSON.stringify(sent[0]), /"pc_url":"http:\/\/127.0.0.1:7999\/open\/task\/abc"/);
+});
+
+test('跳转页不需要令牌，把浏览器转交给 agent-os://；不合法的 id 一律 404', async t => {
+  const { open } = database(t);
+  const { db, store } = open();
+  const server = createTaskCenterServer({ store, tokens: new AdminTokenStore(db), projects, ledger: new BudgetLedger(db, { projects, budget: {} }) });
+  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+  t.after(() => { server.closeAllConnections(); server.close(); });
+  const base = `http://127.0.0.1:${server.address().port}`;
+
+  const id = '3f2b8c1e-9a4d-4e6f-8b7a-1c2d3e4f5a6b';
+  const res = await fetch(`${base}/open/task/${id}`);
+  assert.equal(res.status, 200);
+  assert.match(res.headers.get('content-type'), /text\/html/);
+  assert.match(res.headers.get('content-security-policy'), /default-src 'none'/);
+  assert.equal(res.headers.get('cache-control'), 'no-store');
+  const html = await res.text();
+  assert.match(html, new RegExp(`location.href = "agent-os://task/${id}"`));
+  assert.match(html, new RegExp(`href="agent-os://task/${id}"`));
+
+  for (const bad of ['a%3Cscript%3E', 'x%22onload%3D1', 'a%2Fb', '%20']) {
+    assert.equal((await fetch(`${base}/open/task/${bad}`)).status, 404, bad);
+  }
+  // 其余接口仍要求令牌
+  assert.equal((await fetch(`${base}/api/v1/snapshot`)).status, 401);
 });
