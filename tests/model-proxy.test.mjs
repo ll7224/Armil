@@ -15,6 +15,7 @@ import { AgentRegistry } from '../src/task-center/agents.ts';
 import { AdminTokenStore } from '../src/task-center/auth.ts';
 import { createTaskCenterServer } from '../src/task-center/http.ts';
 import { ProjectUsageSchema } from '../src/task-center/api-contract.ts';
+import { parseTaskCenterConfig } from '../src/task-center/config.ts';
 
 const ANTHROPIC_KEY = 'sk-ant-REAL-SECRET-0001';
 const OPENAI_KEY = 'sk-openai-REAL-SECRET-0002';
@@ -153,6 +154,42 @@ test('Anthropic JSON: body passes through, the real key is injected, cost is boo
     { projectId: 'sandbox-a', workItemId: 'w1', stageId: 's1', provider: 'anthropic', model: 'claude-test', statusCode: 200,
       inputTokens: 100, outputTokens: 50, cacheReadTokens: 1000, cacheWriteTokens: 200, costUsd: ANTHROPIC_COST_USD, metering: 'metered', createdAt: undefined },
   );
+});
+
+test('relay upstreams: Bearer auth for Anthropic and fixed routing headers override whatever the client sent', async t => {
+  const env = await setup(t, {
+    models: {
+      anthropic: { baseUrl: 'http://placeholder', apiKeyEnv: 'TEST_ANTHROPIC_KEY', auth: 'bearer', headers: {} },
+      openai: { baseUrl: 'http://placeholder', apiKeyEnv: 'TEST_OPENAI_KEY', headers: { 'x-openai-actor-authorization': 'magpie' } },
+    },
+  });
+  // setup 先建上游再建项目：把占位地址换成假上游
+  env.project.models.anthropic.baseUrl = env.upstream.base;
+  env.project.models.openai.baseUrl = `${env.upstream.base}/v1`;
+
+  assert.equal((await call(env, 'anthropic', anthropicBody('anthropic-json'))).status, 200);
+  const openai = await fetch(`${env.origin}/openai/v1/responses`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json', authorization: `Bearer ${env.token}`, 'x-openai-actor-authorization': 'spoofed' },
+    body: JSON.stringify(openaiBody('openai-json')),
+  });
+  assert.equal(openai.status, 200);
+
+  const [anthropicReq, openaiReq] = env.upstream.requests;
+  assert.equal(anthropicReq.headers.authorization, `Bearer ${ANTHROPIC_KEY}`);
+  assert.equal(anthropicReq.headers['x-api-key'], undefined);
+  assert.equal(openaiReq.headers.authorization, `Bearer ${OPENAI_KEY}`);
+  assert.equal(openaiReq.headers['x-openai-actor-authorization'], 'magpie', 'configured header wins over the client');
+});
+
+test('upstream config rejects headers that would override auth or framing', () => {
+  const base = { dataDir: '/tmp/tc', projects: [{ id: 'p', name: 'p', workspaceDir: '.', models: { anthropic: { apiKeyEnv: 'K', headers: {} } } }] };
+  const withHeaders = headers => ({ ...base, projects: [{ ...base.projects[0], models: { anthropic: { apiKeyEnv: 'K', headers } } }] });
+  assert.doesNotThrow(() => parseTaskCenterConfig(withHeaders({ 'X-Route': 'a' }), '/'));
+  for (const name of ['Authorization', 'x-api-key', 'Host', 'bad header']) {
+    assert.throws(() => parseTaskCenterConfig(withHeaders({ [name]: 'v' }), '/'), /请求头/, name);
+  }
+  assert.throws(() => parseTaskCenterConfig({ ...base, projects: [{ ...base.projects[0], models: { anthropic: { apiKeyEnv: 'K', auth: 'basic' } } }] }, '/'));
 });
 
 test('Anthropic and OpenAI SSE streams are relayed byte-for-byte and metered', async t => {

@@ -4,12 +4,17 @@
  * 真实端到端验收开始前，逐项核对配置、凭证、Docker 与两个沙箱仓库是否就绪：
  * - A 仓库（带 release 配置）：手动开发任务走完 PR → 测试 → 人工合并 → 受控发布；
  * - B 仓库（带 issues 配置）：高分含糊、低分、非维护者三类 Issue。
- * 只读：会调用 GitHub 接口查询仓库与工作流，不写任何东西，不调用模型。凭证只报告「已设置 / 未设置」，不打印取值。
+ * 只读：会调用 GitHub 接口查询仓库与工作流，不写任何东西。凭证只报告「已设置 / 未设置」，不打印取值。
+ * 默认不调用模型；加 --probe 时用配置里的上游与 .env 里的 Key，对每个项目的 Agent 用到的模型各发一个最小请求
+ * （只要 1 个 token 左右的输出），核对鉴权、模型名与响应里的用量字段。这几次调用直连上游、不经代理，不计入项目预算。
  * 有 ✗ 时退出码为 1。
  */
 import { AgentRegistry } from '../../src/task-center/agents.js';
 import { githubCodeHostFromEnv } from '../../src/task-center/code-host.js';
+import { DEFAULT_PROVIDER_BASE_URLS, MODEL_PROVIDERS, upstreamAuthHeaders, type ModelProvider, type ProjectUpstream } from '../../src/task-center/config.js';
 import { DockerCli } from '../../src/task-center/docker.js';
+import { upstreamUrl } from '../../src/task-center/model-proxy.js';
+import { extractUsage } from '../../src/task-center/model-usage.js';
 import { parseWorkflowTriggers } from '../../src/task-center/workflow-triggers.js';
 import { configPath, loadConfig } from './shared.js';
 
@@ -102,6 +107,59 @@ else {
       else warn(`B 仓库只有 ${open.length} 个打开的 Issue，请预置高分含糊、低分、非维护者三类`);
     }
   }
+}
+
+/**
+ * 直连上游发一个最小请求。
+ * @returns 失败原因；成功时返回用量说明
+ */
+async function probeModel(provider: ModelProvider, upstream: ProjectUpstream, apiKey: string, model: string): Promise<{ ok: boolean; detail: string }> {
+  const anthropic = provider === 'anthropic';
+  const url = upstreamUrl(upstream.baseUrl ?? DEFAULT_PROVIDER_BASE_URLS[provider], anthropic ? '/v1/messages' : '/responses', '');
+  const body = anthropic
+    ? { model, max_tokens: 1, messages: [{ role: 'user', content: 'ping' }] }
+    : { model, max_output_tokens: 16, input: 'ping' };
+  try {
+    const res = await fetch(url, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', ...(anthropic ? { 'anthropic-version': '2023-06-01' } : {}), ...upstreamAuthHeaders(provider, upstream, apiKey) },
+      body: JSON.stringify(body),
+      signal: AbortSignal.timeout(60_000),
+    });
+    const text = await res.text();
+    let payload: Record<string, unknown> | undefined;
+    try { payload = JSON.parse(text); } catch { /* 非 JSON 响应 */ }
+    if (!res.ok) {
+      const error = payload?.error as { message?: string } | string | undefined;
+      const message = typeof error === 'string' ? error : error?.message ?? text;
+      return { ok: false, detail: `HTTP ${res.status}：${message.slice(0, 200)}` };
+    }
+    const usage = payload && extractUsage(provider, payload);
+    if (!usage) return { ok: false, detail: '响应里没有用量字段，代理会判定「无法计量」并暂停该项目的调用' };
+    return { ok: true, detail: `用量：输入 ${usage.inputTokens ?? 0}，输出 ${usage.outputTokens ?? 0}` };
+  } catch (error) {
+    return { ok: false, detail: `请求失败：${(error as Error).message}` };
+  }
+}
+
+// 模型连通性（--probe）
+if (process.argv.includes('--probe')) {
+  for (const project of [projectA, projectB].filter(Boolean) as NonNullable<typeof projectA>[]) {
+    for (const provider of MODEL_PROVIDERS) {
+      const upstream = project.models[provider];
+      const apiKey = upstream && process.env[upstream.apiKeyEnv];
+      if (!upstream || !apiKey) continue;
+      const models = new Set(config.agents
+        .filter(agent => agent.provider === provider && (!agent.projects || agent.projects.includes(project.id)))
+        .map(agent => agent.model));
+      for (const model of models) {
+        const { ok: passed, detail } = await probeModel(provider, upstream, apiKey, model);
+        (passed ? ok : fail)(`项目 ${project.id} 调用 ${provider}/${model}：${detail}`);
+      }
+    }
+  }
+} else {
+  warn('未加 --probe：没有实际调用模型，鉴权、模型名与用量字段未核对');
 }
 
 // 飞书通知（可选）
