@@ -105,7 +105,11 @@ function fakeCli(mode) {
         const direct = await fetch('https://registry.npmjs.org/is-number', { signal: AbortSignal.timeout(5000) })
           .then(r => 'OK ' + r.status).catch(e => 'FAIL ' + (e.cause?.code || e.name));
         const npm = execSync('npm view is-number version', { encoding: 'utf8' }).trim();
-        fs.writeFileSync('egress-result.json', JSON.stringify({ direct, npm }));
+        // curl 读取 HTTPS_PROXY，经依赖代理访问白名单内的源；--noproxy 强制直连则应失败
+        const curl = args => { try { return execSync('curl -sS --max-time 10 -o /dev/null -w %{http_code} ' + args, { encoding: 'utf8' }).trim(); } catch (e) { return 'FAIL ' + e.status; } };
+        const curlProxy = curl('https://registry.npmjs.org/is-number');
+        const curlDirect = curl("--noproxy '*' https://registry.npmjs.org/is-number");
+        fs.writeFileSync('egress-result.json', JSON.stringify({ direct, npm, curlProxy, curlDirect }));
       }
       if (${JSON.stringify(mode)} === 'needs-example') {
         // 经代理访问白名单外的 example.com：首次被拒（随后容器被暂停终止），批准后的重跑能访问
@@ -462,6 +466,8 @@ test('the worker cannot reach the internet directly, but can install allowlisted
   const result = JSON.parse(readFileSync(join(record.worktree, 'egress-result.json'), 'utf8'));
   assert.match(result.direct, /^FAIL/, `direct internet must fail, got ${result.direct}`);
   assert.match(result.npm, /^\d+\.\d+\.\d+$/, 'npm reached registry.npmjs.org through the proxy');
+  assert.equal(result.curlProxy, '200', 'curl is installed and reaches an allowlisted host through the proxy');
+  assert.match(result.curlDirect, /^FAIL/, `curl without the proxy must fail, got ${result.curlDirect}`);
   assert.deepEqual(h.store.listNetworkDenials(item.id), []);
 });
 
