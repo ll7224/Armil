@@ -8,7 +8,7 @@
 - `pnpm start`（开发 watch 模式，热重载 `.env` 与 `config/*.json`）
 - `pnpm start:once`（单次启动）
 - `pnpm start:center`（任务中心核心，读 `config/task-center.json`，可用 `TASK_CENTER_CONFIG` 覆盖；模板见 `config/task-center.example.json`；首次启动打印一次管理员令牌）
-- `pnpm center:worker-image`（构建 Docker Worker 镜像 `agent-os-worker:latest`，内置 Claude Code 与 Codex；`executor: "docker"` 时必需）
+- `pnpm center:worker-image`（构建 Docker Worker 镜像 `agent-os-worker:latest`，内置 Claude Code、Codex 与 git / python3 / curl；`executor: "docker"` 时必需）
 - `pnpm center:token rotate`（吊销全部管理员令牌并生成新令牌，核心运行中也立即生效）
 - `pnpm desktop:dev` / `pnpm desktop:build`（macOS 指挥台，Tauri 2，需要 Rust 工具链；产物在 `desktop/src-tauri/target/release/bundle/macos/`）
 - `pnpm build`（TypeScript 编译）
