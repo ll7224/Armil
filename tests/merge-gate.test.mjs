@@ -229,6 +229,28 @@ test('reject and stop both end the task with the reason, and a decided gate cann
   }
 });
 
+test('a merge interrupted after its bookkeeping started is superseded once a later attempt merges (#43)', async t => {
+  const h = harness(t);
+  t.after(() => h.db.close());
+  const item = h.publish();
+  await h.scheduler.runUntilIdle();
+  const [gate] = h.store.listGates({ status: 'pending' });
+  h.store.decideGate(gate.id, 'approved', 'admin');
+  // 模拟上一次尝试写下「准备合并」后核心被杀：留下第 1 次尝试的待确认记录
+  const stage = mergeStage(h.store, item);
+  const staleKey = `${item.id}:${stage.id}:1:merge`;
+  h.store.recordOperation({ key: staleKey, workItemId: item.id, kind: 'merge', status: 'pending', result: { headSha: 'sha-1', gateId: gate.id } });
+  await h.scheduler.runUntilIdle();
+
+  assert.equal(h.store.getWorkItem(item.id).status, 'completed');
+  const merges = h.store.listOperations(item.id, 'merge');
+  assert.deepEqual(merges.filter(op => op.status === 'pending'), []);
+  const done = merges.find(op => op.key !== staleKey);
+  assert.equal(h.store.getOperation(staleKey).result.supersededBy, done.key);
+  assert.equal(done.result.mergedSha, 'merge-of-sha-1');
+  assert.equal(h.host.calls.merge.length, 1);
+});
+
 test('a PR already merged when the stage reruns is recorded, not merged twice; a closed PR needs a human', async t => {
   const h = harness(t);
   t.after(() => h.db.close());

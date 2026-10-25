@@ -234,6 +234,12 @@ test('a crash after pushing but before bookkeeping neither pushes twice nor open
   assert.match(first.output, /创建草稿 PR #1/);
   assert.equal(h.host.calls.push, 1, 'the remote already had this commit, so no second push');
   assert.equal(h.host.calls.create, 1);
+  // #43：被中断的第 1 次尝试留下的待确认推送，由第 2 次尝试的确认了结，并指明被谁取代
+  const pushes = h.store.listOperations(item.id, 'push');
+  assert.deepEqual(pushes.filter(op => op.status === 'pending'), [], 'no push stays pending after the retry confirmed the remote');
+  const stale = pushes.find(op => op.key.endsWith(':1:push'));
+  assert.equal(stale.result.supersededBy, pushes.find(op => op.key.endsWith(':2:push')).key);
+  assert.ok(stale.result.headSha, 'the original result is kept');
 
   // 再崩一次、再跑一次：既不推送也不新建 PR，只更新已有 PR
   const again = await h.deliveryExecutor.run({ workItem: h.store.getWorkItem(item.id), stage: { ...deliver, attempts: 3 }, project, agent: undefined, signal: new AbortController().signal });
@@ -321,4 +327,32 @@ test('config: agents cannot use the core engine or declare built-in capabilities
   const agent = { id: 'a', role: 'r', capabilities: ['develop'], engine: 'claude-code', provider: 'anthropic', model: 'm' };
   assert.throws(() => parseTaskCenterConfig({ ...base, agents: [{ ...agent, engine: 'core' }] }, '/'), /不能使用 core 引擎/);
   assert.throws(() => parseTaskCenterConfig({ ...base, agents: [{ ...agent, capabilities: ['deliver'] }] }, '/'), /由核心内置执行/);
+});
+
+test('superseding only touches pending records of the same work item, stage and kind (#43)', t => {
+  const dir = mkdtempSync(join(tmpdir(), 'supersede-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const { db } = openDatabase(join(dir, 'tc.db'));
+  t.after(() => db.close());
+  const store = new TaskStore(db);
+  const a = store.createWorkItem({ projectId: 'p', template: 'development', title: 'a', goal: 'g' });
+  const b = store.createWorkItem({ projectId: 'p', template: 'development', title: 'b', goal: 'g' });
+  const record = (key, workItemId, kind, status, result) => store.recordOperation({ key, workItemId, kind, status, ...(result ? { result } : {}) });
+  record(`${a.id}:s1:1:push`, a.id, 'push', 'pending', { headSha: 'h1' });
+  record(`${a.id}:s1:2:push`, a.id, 'push', 'done', { headSha: 'h1' });
+  record(`${a.id}:s1:1:pull_request`, a.id, 'pull_request', 'pending');
+  record(`${a.id}:s2:1:push`, a.id, 'push', 'pending', { headSha: 'other-stage' });
+  record(`${b.id}:s1:1:push`, b.id, 'push', 'pending', { headSha: 'other-item' });
+
+  const changed = store.supersedeOperations({ workItemId: a.id, kind: 'push', keyPrefix: `${a.id}:s1:`, by: `${a.id}:s1:3:push` });
+  assert.equal(changed, 1, 'only the stale push of the same item and stage');
+  assert.deepEqual(store.getOperation(`${a.id}:s1:1:push`).result, { headSha: 'h1', supersededBy: `${a.id}:s1:3:push` });
+  assert.equal(store.getOperation(`${a.id}:s1:1:push`).status, 'done');
+  assert.equal(store.getOperation(`${a.id}:s1:2:push`).result.supersededBy, undefined, 'already done records are left alone');
+  assert.equal(store.getOperation(`${a.id}:s1:1:pull_request`).status, 'pending', 'other kinds are left alone');
+  assert.equal(store.getOperation(`${a.id}:s2:1:push`).status, 'pending', 'other stages are left alone');
+  assert.equal(store.getOperation(`${b.id}:s1:1:push`).status, 'pending', 'other work items are left alone');
+  // 没有 result 的待确认记录也能补上 supersededBy
+  store.supersedeOperations({ workItemId: a.id, kind: 'pull_request', keyPrefix: `${a.id}:s1:`, by: `${a.id}:s1:3:pull_request` });
+  assert.deepEqual(store.getOperation(`${a.id}:s1:1:pull_request`).result, { supersededBy: `${a.id}:s1:3:pull_request` });
 });

@@ -61,6 +61,7 @@ export interface OperationRow {
  * - 同一工作项合并成功多次：error；
  * - 同一工作项对应多个不同的发布运行：error（重复发布）；
  * - 仍是 pending 的操作：warn（结果未确认，核心在跑时可能正常）。
+ * 被后续尝试取代的记录（result.supersededBy）是中断后留下的旧记录，不算一次独立的操作。
  */
 export function checkOperations(operations: OperationRow[]): Finding[] {
   const findings: Finding[] = [];
@@ -71,7 +72,7 @@ export function checkOperations(operations: OperationRow[]): Finding[] {
       new Set(rows.filter(row => row.kind === kind && row.result?.[field] !== undefined).map(row => String(row.result![field])));
     const prs = distinct('pull_request', 'number');
     if (prs.size > 1) findings.push({ level: 'error', message: `工作项 ${item} 开了多个 PR：#${[...prs].join('、#')}` });
-    const merges = rows.filter(row => row.kind === 'merge' && row.status === 'done');
+    const merges = rows.filter(row => row.kind === 'merge' && row.status === 'done' && row.result?.supersededBy === undefined);
     const mergedShas = new Set(merges.map(row => String(row.result?.mergedSha ?? row.key)));
     if (mergedShas.size > 1) findings.push({ level: 'error', message: `工作项 ${item} 合并成功 ${mergedShas.size} 次` });
     const runs = distinct('release', 'runId');
