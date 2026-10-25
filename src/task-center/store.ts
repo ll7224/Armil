@@ -1757,6 +1757,22 @@ export class TaskStore {
     `).run(op.key, op.workItemId, op.kind, op.status, op.result ? JSON.stringify(op.result) : null, at, at);
   }
 
+  /**
+   * 把同一工作项同一阶段先前尝试遗留的「待确认」外部操作记为已被取代：中断后的新尝试已核对远端现状并完成了同一操作，
+   * 旧记录不会再有人确认（#43）。只改仍是 pending 的记录，原结果保留，补上 supersededBy。
+   * @param keyPrefix 同一工作项同一阶段的业务键前缀（工作项:阶段:）
+   * @param by 完成该操作的新记录的业务键
+   * @returns 被取代的记录数
+   */
+  supersedeOperations(input: { workItemId: string; kind: ExternalOperation['kind']; keyPrefix: string; by: string }): number {
+    const { changes } = this.db.prepare(`
+      UPDATE external_operations
+      SET status = 'done', result = json_set(COALESCE(result, '{}'), '$.supersededBy', ?), updated_at = ?
+      WHERE work_item_id = ? AND kind = ? AND status = 'pending' AND key <> ? AND substr(key, 1, length(?)) = ?
+    `).run(input.by, new Date(this.now()).toISOString(), input.workItemId, input.kind, input.by, input.keyPrefix, input.keyPrefix);
+    return Number(changes);
+  }
+
   /** 记录依赖代理的一次拒绝（同一尝试同一目标累加次数） */
   recordNetworkDenial(stageId: string, attempt: number, host: string, port: number): void {
     const at = new Date(this.now()).toISOString();

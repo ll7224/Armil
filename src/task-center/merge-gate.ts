@@ -10,7 +10,7 @@
 import type { CodeHost, MergeMethod, PullRequestState, RepoRef } from './code-host.js';
 import { CodeHostError } from './code-host.js';
 import type { InterruptedAttempt, StageExecution, StageExecutor, StageResult } from './executor.js';
-import { operationKey } from './delivery.js';
+import { operationKey, operationKeyPrefix } from './delivery.js';
 import type { StageTask, TaskStore, WorkItem } from './store.js';
 
 export interface MergeGateExecutorOptions {
@@ -92,10 +92,13 @@ export class MergeGateExecutor implements StageExecutor {
   /** 记下合并结果并完成阶段 */
   private recordMerged(workItem: WorkItem, stage: StageTask, pr: PullRequestState, mergedSha: string, gateId?: string): StageResult {
     const { store } = this.options;
+    const key = operationKey(workItem, stage, 'merge');
     store.recordOperation({
-      key: operationKey(workItem, stage, 'merge'), workItemId: workItem.id, kind: 'merge', status: 'done',
+      key, workItemId: workItem.id, kind: 'merge', status: 'done',
       result: { mergedSha, headSha: pr.headSha, ...(gateId ? { gateId } : {}) },
     });
+    // 合并已确认：先前尝试在合并前后被中断留下的待确认记录随之了结
+    store.supersedeOperations({ workItemId: workItem.id, kind: 'merge', keyPrefix: operationKeyPrefix(workItem, stage), by: key });
     const ref = store.getWorkItem(workItem.id)!.pullRequest!;
     store.setPullRequest(workItem.id, { ...ref, mergedSha });
     return { output: `PR #${pr.number} 已合并（头提交 ${pr.headSha.slice(0, 8)} → 合并提交 ${mergedSha.slice(0, 8)}）` };

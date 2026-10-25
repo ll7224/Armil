@@ -24,7 +24,12 @@ export interface DeliveryExecutorOptions {
 
 /** 外部操作的业务键 */
 export function operationKey(workItem: WorkItem, stage: StageTask, operation: 'push' | 'pull_request' | 'merge'): string {
-  return `${workItem.id}:${stage.id}:${stage.attempts}:${operation}`;
+  return `${operationKeyPrefix(workItem, stage)}${stage.attempts}:${operation}`;
+}
+
+/** 同一工作项同一阶段所有尝试共用的业务键前缀 */
+export function operationKeyPrefix(workItem: WorkItem, stage: StageTask): string {
+  return `${workItem.id}:${stage.id}:`;
 }
 
 /** 草稿 PR 正文：目标、背景、分类结论与提交列表 */
@@ -73,6 +78,8 @@ export class DeliveryExecutor implements StageExecutor {
       await codeHost.pushBranch(repo, range.mirror, range.branch);
     }
     store.recordOperation({ key: pushKey, workItemId: workItem.id, kind: 'push', status: 'done', result: { headSha: range.head } });
+    // 本次已核对远端并完成推送：先前被中断的尝试遗留的待确认记录随之了结
+    store.supersedeOperations({ workItemId: workItem.id, kind: 'push', keyPrefix: operationKeyPrefix(workItem, stage), by: pushKey });
 
     // 草稿 PR：已有打开中的 PR 则更新正文，否则新建
     const prKey = operationKey(workItem, stage, 'pull_request');
@@ -84,6 +91,7 @@ export class DeliveryExecutor implements StageExecutor {
       ? await codeHost.updatePullRequest(repo, existing.number, content)
       : await codeHost.createDraftPullRequest(repo, { branch: range.branch, base: project.repository.baseBranch, ...content });
     store.recordOperation({ key: prKey, workItemId: workItem.id, kind: 'pull_request', status: 'done', result: { number: pr.number, url: pr.url, created: !existing } });
+    store.supersedeOperations({ workItemId: workItem.id, kind: 'pull_request', keyPrefix: operationKeyPrefix(workItem, stage), by: prKey });
     store.setPullRequest(workItem.id, { number: pr.number, url: pr.url, branch: range.branch, headSha: range.head });
 
     return { output: `已推送 ${range.branch}（${range.head.slice(0, 8)}），${existing ? '更新' : '创建'}草稿 PR #${pr.number}：${pr.url}` };

@@ -60,6 +60,11 @@ test('外部操作：同一工作项多个 PR、多次合并、多个发布运�
     ['error', '工作项 w2 对应多个发布运行'],
     ['warn', '外部操作 w2:release:v2（release）仍未确认结果'],
   ]);
+  // 中断后被取代的合并记录（没有合并提交）不算再合并一次（#43）
+  assert.deepEqual(checkOperations([
+    { key: 'w1:merge:1:merge', workItemId: 'w1', kind: 'merge', status: 'done', result: { headSha: 'h', supersededBy: 'w1:merge:2:merge' } },
+    { key: 'w1:merge:2:merge', workItemId: 'w1', kind: 'merge', status: 'done', result: { mergedSha: 'aaa' } },
+  ]), []);
   // 同一个 PR 被多次尝试更新、同一次发布被反复核验都不算重复
   assert.deepEqual(checkOperations([
     { key: 'w1:release:v1', workItemId: 'w1', kind: 'release', status: 'done', result: { runId: 11 } },
