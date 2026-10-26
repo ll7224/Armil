@@ -573,6 +573,13 @@ export const MIGRATIONS: ReadonlyArray<{ version: number; sql: string }> = [
       );
     `,
   },
+  {
+    version: 16,
+    sql: `
+      -- 持有锁的进程启动标识：同机 pid 被无关进程复用（重启电脑、容器内固定 PID 1）时据此识别旧核心已退出
+      ALTER TABLE core_lock ADD COLUMN process_started TEXT;
+    `,
+  },
 ];
 
 /** 当前代码期望的结构版本 */
