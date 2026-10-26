@@ -1,0 +1,182 @@
+/**
+ * 任务详情：展开的进程单。
+ *
+ * 自上而下：字段格（呼号、标题、项目、来源、模板、状态、PR）→ 阶段轨道 → 批注时间线 → 放行板。
+ * 放行板是整个界面唯一的反白区域，固定在底部，放的是这个任务当前等你决定的那件事；
+ * 紧凑模式下只展示、不提供操作，避免在小窗口里误点。
+ */
+import { STAGE_LABELS } from '../board.js';
+import { ACTION_LABELS, CANDIDATE_ACTION_LABELS, CANDIDATE_ACTIONS, type Decision } from '../decisions.js';
+import { actorOf, type TimelineEntry } from '../timeline.js';
+import type { StageTask, WorkItemDetail } from '../types.js';
+import { callsign, clock, esc, isLong, since } from './dom.js';
+import { ICONS } from './icons.js';
+
+export const TEMPLATE_NAMES: Record<string, string> = {
+  development: '开发', 'product-analysis': '产品分析', 'standalone-test': '独立测试', triage: '待分类',
+};
+export const STATUS_NAMES: Record<WorkItemDetail['status'], string> = {
+  pending: '待开始', running: '进行中', needs_attention: '待人处理', completed: '已完成', failed: '已失败',
+};
+
+/** 放行板的状态：正在提交、提交失败、刚刚放行（播放红笔落笔） */
+export interface PlateState {
+  busy?: boolean;
+  error?: string;
+  cleared?: string;
+}
+
+/** 红笔落笔：放行成功后在放行板上画一道 */
+const GREASE_STROKE = '<svg class="stroke" viewBox="0 0 240 40" aria-hidden="true"><path d="M6 28c30-14 62-20 96-17 22 2 30 9 52 6 28-4 46-15 80-17" /></svg>';
+
+function field(label: string, value: string, mono = false): string {
+  return `<div class="field"><dt>${esc(label)}</dt><dd${mono ? ' class="mono"' : ''}>${value}</dd></div>`;
+}
+
+function stageCell(stage: StageTask, current?: StageTask): string {
+  const state = stage.status === 'completed' ? 'done' : stage.status === 'failed' ? 'failed' : stage.status === 'needs_attention' ? 'attention' : stage === current ? 'current' : 'future';
+  return `<li class="stage stage-${state}">
+    <span class="stage-name">${esc(STAGE_LABELS[stage.stageKey] ?? stage.stageKey)}</span>
+    <span class="stage-who">${stage.agentId ? esc(actorOf(stage.agentId)) : '&nbsp;'}${stage.attempts > 1 ? `<span class="attempts">×${stage.attempts}</span>` : ''}</span>
+  </li>`;
+}
+
+function logEntry(entry: TimelineEntry): string {
+  const detail = entry.detail
+    ? (isLong(entry.detail)
+      ? `<details class="log-detail" data-key="${entry.seq}"><summary>展开</summary><div class="prose">${esc(entry.detail)}</div></details>`
+      : `<div class="prose">${esc(entry.detail)}</div>`)
+    : '';
+  return `<li class="log-row tone-${entry.tone}">
+    <time class="log-time" datetime="${esc(entry.at)}">${esc(clock(entry.at))}</time>
+    <span class="log-actor">${esc(entry.actor)}</span>
+    <div class="log-text"><p>${esc(entry.text)}</p>${detail}</div>
+  </li>`;
+}
+
+/**
+ * 放行板：这个任务等你决定的事。
+ * @param more 同一任务还在排队等你的其他事项数
+ */
+/** 刚刚放行：放行板上落一道红笔，随后收起 */
+export function clearedPlate(message: string): string {
+  return `<section class="plate is-cleared" aria-live="polite"><p class="plate-title">${esc(message)}</p>${GREASE_STROKE}</section>`;
+}
+
+/**
+ * 执行受阻：任务转为待人处理，但没有可在桌面端作出的决定（例如预算耗尽、阶段失败后待人查看）。
+ * 核心目前没有重试或停止单个阶段的接口，这里如实说明原因，不提供按钮。
+ */
+export function blockedPlate(reason: string): string {
+  return `<section class="plate is-readonly" aria-live="polite">
+    <header class="plate-head"><h2 class="plate-title">需要你处理</h2></header>
+    <div class="plate-body prose">${esc(reason)}</div>
+    <p class="plate-hint">桌面端暂不支持直接重试或停止这一步；按上面的原因处理后，可重新发布任务。</p>
+  </section>`;
+}
+
+export function plate(decision: Decision, state: PlateState, compact: boolean, more: number): string {
+  const key = `${decision.kind}:${decision.id}`;
+  const head = `<header class="plate-head">
+    <h2 class="plate-title">${esc(decision.title)}</h2>
+    ${more > 0 ? `<span class="plate-more">还有 ${more} 项等你</span>` : ''}
+    <span class="plate-age">等了 ${esc(since(decision.createdAt))}</span>
+  </header>`;
+  const body = 'body' in decision && decision.body ? `<div class="plate-body prose">${esc(decision.body)}</div>` : '';
+  if (compact) {
+    return `<section class="plate is-readonly" data-plate="${esc(key)}">${head}${body}<p class="plate-hint">拉宽窗口后在这里处理。</p></section>`;
+  }
+  const disabled = state.busy ? ' disabled' : '';
+  const error = state.error ? `<p class="plate-error" role="alert">${esc(state.error)}</p>` : '';
+  if (decision.kind === 'clarification') {
+    return `<form class="plate" data-plate="${esc(key)}">${head}
+      <ol class="plate-questions">${decision.questions.map((question, i) => `<li><label for="answer-${i}">${esc(question)}</label><textarea id="answer-${i}" name="answer" rows="2" required${disabled}></textarea></li>`).join('')}</ol>
+      ${error}<div class="plate-actions"><button class="btn-grease" type="submit"${disabled}>提交回答</button></div>
+    </form>`;
+  }
+  const actions = decision.kind === 'gate' ? decision.actions
+    : decision.kind === 'escalation' ? (['approve', 'reject'] as const)
+    : decision.kind === 'candidate' ? CANDIDATE_ACTIONS : [];
+  const label = (action: string) => (decision.kind === 'candidate' ? CANDIDATE_ACTION_LABELS[action as 'approve'] : ACTION_LABELS[action as 'approve']);
+  const extra = decision.kind === 'candidate' ? `<a class="plate-link" href="${esc(decision.url)}" target="_blank" rel="noreferrer">在 GitHub 查看 Issue ${ICONS.external}</a>` : '';
+  return `<form class="plate" data-plate="${esc(key)}">${head}${body}${extra}
+    <label class="plate-note"><span>说明</span><textarea name="note" rows="2" placeholder="可选；要求修改时必填，会交给 Agent"${disabled}></textarea></label>
+    ${error}
+    <div class="plate-actions">${actions.map(action => `<button type="button" data-act="${action}" class="${action === 'approve' ? 'btn-grease' : 'btn-plate'}"${disabled}>${esc(label(action))}</button>`).join('')}</div>
+  </form>`;
+}
+
+/** 影子模式：校准表与确认 / 跳过 */
+export function intakePlate(decision: Extract<Decision, { kind: 'intake' }>, state: PlateState, compact: boolean): string {
+  const key = `intake:${decision.id}`;
+  const table = decision.rows.some(row => row.wouldAdmit + row.misses > 0)
+    ? `<table class="calibration"><thead><tr><th>阈值</th><th>会自动准入</th><th>误放</th><th>漏放</th></tr></thead><tbody>${
+      decision.rows.map(row => `<tr${row.threshold === decision.suggested ? ' class="is-suggested"' : ''}><td>${row.threshold}</td><td>${row.wouldAdmit}</td><td>${row.falseAdmits}</td><td>${row.misses}</td></tr>`).join('')
+    }</tbody></table>`
+    : '<p class="plate-hint">还没有足够的批准 / 拒绝记录，先在建议区处理几个候选。</p>';
+  if (compact) return `<section class="plate is-readonly" data-plate="${esc(key)}"><h2 class="plate-title">${esc(decision.title)}</h2>${table}<p class="plate-hint">拉宽窗口后在这里处理。</p></section>`;
+  const disabled = state.busy ? ' disabled' : '';
+  return `<form class="plate" data-plate="${esc(key)}">
+    <header class="plate-head"><h2 class="plate-title">${esc(decision.title)}</h2></header>
+    <div class="plate-body prose">${esc(decision.body)}</div>${table}
+    <label class="plate-note is-inline"><span>自动准入阈值</span><input name="threshold" type="number" min="0" max="100" value="${decision.suggested}"${disabled}></label>
+    ${state.error ? `<p class="plate-error" role="alert">${esc(state.error)}</p>` : ''}
+    <div class="plate-actions">
+      <button type="button" data-act="confirm" class="btn-grease"${decision.complete ? disabled : ' disabled title="影子模式尚未结束"'}>确认阈值并开启自动准入</button>
+      <button type="button" data-act="skip" class="btn-plate"${disabled}>跳过影子模式（用 ${decision.configThreshold} 分）</button>
+    </div>
+  </form>`;
+}
+
+/** 任务详情 */
+export function taskSheet(
+  detail: WorkItemDetail,
+  timeline: { entries: TimelineEntry[]; truncated: boolean } | undefined,
+  projectName: string,
+  options: { compact: boolean; back: boolean },
+): string {
+  const stages = [...detail.stages].sort((a, b) => a.seq - b.seq);
+  const current = stages.find(stage => stage.status !== 'completed');
+  const paper = detail.source ? 'paper-blue' : 'paper-buff';
+  const source = detail.source
+    ? `<a href="${esc(detail.source.url)}" target="_blank" rel="noreferrer">${esc(`${detail.source.repo}#${detail.source.number}`)} ${ICONS.external}</a>${detail.sourceUpdatedAt ? '<span class="flag">来源已更新</span>' : ''}`
+    : '手动发布';
+  const pr = detail.pullRequest
+    ? `<a href="${esc(detail.pullRequest.url)}" target="_blank" rel="noreferrer">#${detail.pullRequest.number} ${ICONS.external}</a>${detail.pullRequest.mergedSha ? ` <span class="mono">→ ${esc(detail.pullRequest.mergedSha.slice(0, 8))}</span>` : ''}`
+    : '—';
+  const log = timeline
+    ? `${timeline.truncated ? '<p class="log-note">仅显示最近的记录；更早的记录未包含在本次加载中或已清理。</p>' : ''}<ol class="log">${timeline.entries.map(logEntry).join('')}</ol>`
+    : '<ol class="log is-loading" aria-busy="true"><li class="log-skeleton"></li><li class="log-skeleton"></li><li class="log-skeleton"></li></ol>';
+  return `<article class="sheet" data-sheet="${esc(detail.id)}">
+    <header class="sheet-head ${paper}">
+      ${options.back ? `<button type="button" class="btn-ghost back" data-back>${ICONS.back}<span>返回</span></button>` : ''}
+      <div class="sheet-call mono">${esc(callsign(detail.id))}</div>
+      <h1 class="sheet-title">${esc(detail.title)}</h1>
+      <dl class="fields">
+        ${field('项目', esc(projectName))}
+        ${field('来源', source)}
+        ${field('类型', esc(TEMPLATE_NAMES[detail.template] ?? detail.template))}
+        ${field('状态', `<span class="status status-${detail.status}">${esc(STATUS_NAMES[detail.status])}</span>`)}
+        ${field('PR', pr)}
+        ${field('更新', esc(clock(detail.updatedAt)), true)}
+      </dl>
+      ${detail.stopReason ? `<p class="sheet-stop">${esc(detail.stopReason)}</p>` : ''}
+    </header>
+    <ol class="rail" aria-label="阶段">${stages.map(stage => stageCell(stage, current)).join('')}</ol>
+    <section class="sheet-log" aria-label="记录">
+      <details class="goal"${timeline ? '' : ' open'}><summary>目标${detail.background ? '与背景' : ''}</summary><div class="prose">${esc(detail.goal)}${detail.background ? `\n\n${esc(detail.background)}` : ''}</div></details>
+      ${log}
+    </section>
+  </article>`;
+}
+
+/** 与任务无关的条目（建议区候选、影子模式项目）的详情页头 */
+export function looseSheet(title: string, subtitle: string, back: boolean): string {
+  return `<article class="sheet">
+    <header class="sheet-head paper-blue">
+      ${back ? `<button type="button" class="btn-ghost back" data-back>${ICONS.back}<span>返回</span></button>` : ''}
+      <h1 class="sheet-title">${esc(title)}</h1>
+      <p class="sheet-sub">${esc(subtitle)}</p>
+    </header>
+  </article>`;
+}

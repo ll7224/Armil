@@ -2,7 +2,8 @@
  * 核心管理 API 客户端：所有请求都带管理员令牌（Bearer）。
  */
 import { AuthError } from './sse.js';
-import type { BoardItem, Escalation, GateAction, GateApproval, IntakeReport, IssueCandidate, NewWorkItem, ProductArtifact, ProjectSummary, Snapshot } from './types.js';
+import type { HistoryEvent } from './timeline.js';
+import type { BoardItem, Escalation, GateAction, GateApproval, IntakeReport, IssueCandidate, NewWorkItem, ProductArtifact, ProjectSummary, Snapshot, WorkItemDetail } from './types.js';
 
 /** 待管理员处理的全部事项 */
 export interface PendingDecisions {
@@ -49,6 +50,21 @@ export class CoreClient {
 
   snapshot(): Promise<Snapshot> {
     return this.request('/api/v1/snapshot');
+  }
+
+  /** 工作项详情：阶段、门禁、越界请求、产品产物与改动摘要 */
+  workItem(id: string): Promise<WorkItemDetail> {
+    return this.request(`/api/v1/work-items/${encodeURIComponent(id)}`);
+  }
+
+  /** 工作项的事件历史，供任务详情的时间线使用 */
+  workItemEvents(id: string): Promise<{ events: HistoryEvent[]; truncated: boolean }> {
+    return this.request(`/api/v1/work-items/${encodeURIComponent(id)}/events`);
+  }
+
+  /** 项目用量；global 为所有项目合计，用于侧栏底部的累计花费 */
+  usage(projectId: string): Promise<{ spentUsd: number; global: { limitUsd: number | null; spentUsd: number } }> {
+    return this.request(`/api/v1/projects/${encodeURIComponent(projectId)}/usage`);
   }
 
   publish(input: NewWorkItem): Promise<BoardItem> {
