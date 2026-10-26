@@ -29,3 +29,7 @@ src/*.html
 # 6. 操作系统隐藏文件
 .DS_Store
 Thumbs.db
+
+# 7. 界面设计审查的截图与决策页数据（本地证据，不入库）
+desktop/.impeccable/review/
+desktop/.impeccable/questions/
