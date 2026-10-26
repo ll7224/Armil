@@ -85,6 +85,35 @@ test('retry preserves task/history, is version-bound, and a restarted scheduler 
   assert.equal(c.store.listWorkItems().length, 1);
 });
 
+test('a manual retry restarts the automatic retry budget: the next interruption is inspected, not parked', async t => {
+  const inspected = [];
+  const c = harness(t, { executor: { run: async () => ({ output: 'ok' }), inspectInterrupted: async stage => { inspected.push(stage.attempts); return { kind: 'completed', output: '容器已完成' }; } } });
+  const { item, stage } = c.blocked();
+  // The stage already used up the automatic retries (default cap 3) before the admin stepped in.
+  c.db.prepare('UPDATE stage_tasks SET attempts = 3 WHERE id = ?').run(stage.id);
+  await c.scheduler.controlWorkItem(item.id, 'retry', { stageId: stage.id, attempt: 3 }, 'admin');
+  assert.equal(c.store.getStageTask(stage.id).retryBase, 3);
+  // The retried attempt runs on a core that then dies, leaving its claim behind.
+  c.store.claimStage(stage.id, 'old-core', 90_000, 'tester');
+  assert.equal(c.store.getStageTask(stage.id).attempts, 4);
+  await c.scheduler.tick();
+  assert.deepEqual(inspected, [4]);
+  assert.equal(c.store.getStageTask(stage.id).status, 'completed');
+  assert.equal(c.store.getStageTask(stage.id).result, '容器已完成');
+});
+
+test('after a manual retry the cap counts only attempts since that retry', async t => {
+  const c = harness(t);
+  const { item, stage } = c.blocked();
+  c.db.prepare('UPDATE stage_tasks SET attempts = 3 WHERE id = ?').run(stage.id);
+  await c.scheduler.controlWorkItem(item.id, 'retry', { stageId: stage.id, attempt: 3 }, 'admin');
+  c.db.prepare('UPDATE stage_tasks SET attempts = 5 WHERE id = ?').run(stage.id);
+  c.store.claimStage(stage.id, 'old-core', 90_000, 'tester');
+  await c.scheduler.tick();
+  assert.equal(c.store.getStageTask(stage.id).status, 'needs_attention');
+  assert.match(c.store.getStageTask(stage.id).attentionReason, /已中断 3 次（自上次手动重试起），超过自动重试上限 3/);
+});
+
 test('retry waits for old execution, serializes simultaneous requests and rejects changed attempts', async t => {
   let finish;
   const c = harness(t, { executor: { run: async () => ({ output: 'ok' }), inspectInterrupted: async () => ({ kind: 'restart' }), ensureStopped: () => new Promise(resolve => { finish = resolve; }) } });

@@ -71,6 +71,7 @@ export const StageTaskSchema = z.object({
   owner: z.string().optional(),
   leaseExpiresAt: z.number().int().optional().describe('毫秒时间戳；续租不产生事件，看板上的值可能滞后'),
   attempts: z.number().int(),
+  retryBase: z.number().int().optional().describe('最近一次手动重试时的认领次数；自动重试上限只统计这之后的尝试'),
   agentId: z.string().optional().describe('最近一次执行该阶段的 Agent'),
   waitingReason: z.string().optional().describe('就绪却无法开始的原因，例如没有合适 Agent'),
   result: z.string().optional(),

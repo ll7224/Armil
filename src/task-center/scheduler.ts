@@ -391,8 +391,11 @@ export class TaskScheduler {
       const previousOwner = stage.owner!;
       this.recovering.add(stage.id);
       try {
-        if (stage.attempts >= maxAttempts) {
-          this.store.markNeedsAttention(stage.id, previousOwner, `已中断 ${stage.attempts} 次，超过自动重试上限 ${maxAttempts}`);
+        // 手动重试相当于管理员重新授权：上限只统计最近一次手动重试之后的尝试
+        const interruptions = stage.attempts - (stage.retryBase ?? 0);
+        if (interruptions >= maxAttempts) {
+          const since = stage.retryBase ? '（自上次手动重试起）' : '';
+          this.store.markNeedsAttention(stage.id, previousOwner, `已中断 ${interruptions} 次${since}，超过自动重试上限 ${maxAttempts}`);
           continue;
         }
         const workItem = this.store.getWorkItem(stage.workItemId)!;
