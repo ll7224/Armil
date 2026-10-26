@@ -1,0 +1,65 @@
+/**
+ * 连接画面：输入核心地址与管理员令牌，校验通过后令牌存入钥匙串。
+ * 画面本身是一张横放在空架子上的进程单：还没有任何任务，只有这一张要你填。
+ */
+import { CoreClient } from '../api.js';
+import { inTauri, rememberCoreUrl, saveToken, savedCoreUrl } from '../credentials.js';
+import { AuthError } from '../sse.js';
+import { esc } from './dom.js';
+
+function normalizeUrl(url: string): string {
+  return url.trim().replace(/\/+$/, '');
+}
+
+/**
+ * 画出连接画面；连接成功后回调。
+ * @param message 上一次失败的原因
+ */
+export function renderConnect(root: HTMLElement, onConnected: (client: CoreClient) => void, message?: string): void {
+  root.innerHTML = `<main class="connect-room">
+    <form class="connect paper-buff" novalidate>
+      <div class="connect-call">
+        <span class="brand-name">偃师</span>
+        <span class="brand-sub">Agent OS</span>
+      </div>
+      <div class="connect-body">
+        <h1 class="connect-title">连接任务中心</h1>
+        <p class="connect-text">核心是独立运行的进程（<code>pnpm start:center</code>）。首次连接时输入它启动时打印的管理员令牌，令牌会保存在${inTauri() ? ' macOS 钥匙串' : '内存里（浏览器调试模式，关掉页面就丢失）'}。</p>
+        <label class="input"><span>核心地址</span><input name="url" required autocomplete="url" value="${esc(savedCoreUrl())}"></label>
+        <label class="input"><span>管理员令牌</span><input name="token" required type="password" placeholder="aos_…" autocomplete="off"></label>
+        <p class="plate-error" role="alert"${message ? '' : ' hidden'}>${esc(message ?? '')}</p>
+        <div class="compose-actions"><button class="btn-ink" type="submit">连接</button></div>
+      </div>
+    </form>
+  </main>`;
+  const form = root.querySelector<HTMLFormElement>('form')!;
+  const error = form.querySelector<HTMLElement>('.plate-error')!;
+  form.querySelector<HTMLInputElement>('input[name=token]')!.focus();
+  form.addEventListener('submit', async event => {
+    event.preventDefault();
+    const data = new FormData(form);
+    const url = normalizeUrl(String(data.get('url')));
+    const token = String(data.get('token')).trim();
+    if (!url || !token) {
+      error.textContent = '核心地址和令牌都要填写。';
+      error.hidden = false;
+      return;
+    }
+    const button = form.querySelector<HTMLButtonElement>('button')!;
+    button.disabled = true;
+    button.textContent = '连接中…';
+    const client = new CoreClient(url, token);
+    try {
+      if (!(await client.health())) throw new Error(`连不上 ${url}，请确认核心已启动（pnpm start:center）`);
+      await client.projects();
+      await saveToken(url, token);
+      rememberCoreUrl(url);
+      onConnected(client);
+    } catch (failure) {
+      error.textContent = failure instanceof AuthError ? '令牌不正确或已被吊销。用 pnpm center:token rotate 重新生成。' : (failure as Error).message;
+      error.hidden = false;
+      button.disabled = false;
+      button.textContent = '连接';
+    }
+  });
+}

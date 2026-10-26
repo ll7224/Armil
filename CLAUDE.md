@@ -85,16 +85,23 @@
 - `scripts/acceptance/fault.ts` — 故障注入：只读轮询数据库，等脚本启动后新出现的节点（阶段认领、外部操作准备 / 完成、门禁待定 / 批准）再 SIGKILL 核心（按核心锁 pid）或 kill 该阶段的容器；`watch` 监视同一阶段的并发容器
 - `scripts/acceptance/invariants.ts` / `audit.ts` — 事后审计：回放认领事件、核对外部操作与通知，查询 GitHub 上每个工作项分支的 PR 数与发布工作流运行次数
 
-### 6. 指挥台桌面端 (`desktop/`，Tauri 2，pnpm workspace 包 `agent-os-desktop`)
+### 6. 偃师桌面端 (`desktop/`，Tauri 2，pnpm workspace 包 `agent-os-desktop`；产品事实见 `desktop/PRODUCT.md`，视觉系统见 `desktop/DESIGN.md`)
 - `desktop/src-tauri/src/lib.rs` — Rust 外壳：只提供 `save_token` / `load_token` / `delete_token` 三个命令读写 macOS 钥匙串（服务名 `agent-os.task-center`，账户为核心地址）；注册 deep-link 插件，`tauri.conf.json` 声明 `agent-os` 协议（打包后写入 Info.plist，`tauri dev` 下 macOS 不会路由该协议）
 - `desktop/src/credentials.ts` — 令牌只进钥匙串（浏览器调试时只留内存），核心地址存 localStorage
-- `desktop/src/api.ts` — 核心管理 API 客户端（Bearer 令牌）：健康检查、项目、快照、发布工作项
+- `desktop/src/api.ts` — 核心管理 API 客户端（Bearer 令牌）：健康检查、项目、快照、工作项详情与事件历史、用量、发布工作项与各类决定
 - `desktop/src/sse.ts` — 用 fetch 读 SSE（EventSource 不能带 Authorization 头）与增量帧解析
 - `desktop/src/board.ts` — 看板纯函数：快照 + 按序号应用事件（重复/过期事件忽略），卡片的阶段、负责人、阻塞原因、下一步
 - `desktop/src/live-board.ts` — 实时看板：快照 → 带序号订阅 → 断线退避重连，收到 `reset` 重拉快照，令牌无效停止重连
 - `desktop/src/deep-link.ts` — 深链接：解析 `agent-os://task/<id>`（只认 task、id 只允许字母数字与连字符），冷启动用 `getCurrent`、运行中用 `onOpenUrl`
 - `desktop/src/decisions.ts` — 「需要我决定」条目：待作答澄清、待定门禁审批（方案 / 合并 / 发布）、越界请求，以及各门禁可用的决定；建议区候选（批准开发 / 拒绝 / 要求重评）排在其后
-- `desktop/src/main.ts` — 界面：连接画面、发布表单、需要我决定、跨项目看板；深链接打开时切回全部项目、滚动到该任务的待决定事项或卡片并高亮（未连上核心时连上后再定位）；关闭窗口不影响独立运行的核心
+- `desktop/src/timeline.ts` — 任务时间线纯函数：对比同一实体的前后版本，把事件历史整理成「谁、何时、做了什么」的批注（阶段认领 / 完成 / 失败 / 待人处理、门禁与越界请求的开出与决定、方案与澄清）
+- 任务时间线接口返回最近 2000 条事件并按序号升序排列；较早记录被清理或超出本次加载范围时，`truncated` 为 true，桌面端显示提示。
+- `desktop/src/inbox.ts` — 待我决定的分组纯函数：门禁 → 越界请求 → 待澄清 → 执行受阻（待人处理却没有可作出的决定）→ 影子模式 → 建议区
+- `desktop/src/main.ts` — 入口：有令牌进主界面，否则连接画面；深链接在主界面就绪前先记下
+- `desktop/src/ui/app.ts` — 主界面（三栏：导航与项目 / 进程单架 / 展开的进程单）：实时数据驱动、按区域重画（放行板只在所代表的决定变化时重画，不冲掉正在填写的内容）、进程单换槽的 FLIP 动画、⌘N 新建、⌘K 跳转、窄于 760px 的紧凑模式（单栏、放行板只读）
+- `desktop/src/ui/detail.ts` / `strips.ts` / `connect.ts` — 任务详情与放行板（全界面唯一反白，红色只给人的决定）、进程单渲染、连接画面
+- 视觉方向「进程单塔台」：石墨色进程单架 + 纸质进程单，契约写在 `desktop/index.html` 的 body 开头注释里
+- `desktop/.impeccable/design.json` — `DESIGN.md` 的配套设计数据（schemaVersion 2）：阴影、动效、断点、叙述规则与可独立渲染的组件示例；颜色与排版原始 token 仍以 `DESIGN.md` frontmatter 为准。
 - 核心 `listen.corsOrigins` 默认只放行 `tauri://localhost`、`http://tauri.localhost` 与开发服务器 `http://localhost:1420`
 
 ## 约定

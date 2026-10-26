@@ -1,7 +1,7 @@
 /**
  * 桌面深链接 (Deep Link)
  *
- * 飞书通知里的「在指挥台打开」按钮指向 agent-os://task/<工作项 id>。应用由 macOS 按 Info.plist 注册该协议，
+ * 飞书通知里的「在偃师中打开」按钮指向 agent-os://task/<工作项 id>。应用由 macOS 按 Info.plist 注册该协议，
  * 冷启动时的链接用 getCurrent 取，运行中收到的用 onOpenUrl 取；这里只解析出工作项 id，定位由界面完成。
  * 链接来自外部，只接受 task 一种形式，id 只允许字母、数字与连字符，其余一律忽略。
  */

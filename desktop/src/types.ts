@@ -43,6 +43,16 @@ export interface WorkItem {
 
 export type BoardItem = WorkItem & { stages: StageTask[] };
 
+/** 工作项详情：看板字段之外，还有门禁、越界请求、产品产物与改动摘要 */
+export interface WorkItemDetail extends BoardItem {
+  /** 被管理员停止或拒绝时的原因 */
+  stopReason?: string;
+  gates: GateApproval[];
+  escalations: Escalation[];
+  artifacts: ProductArtifact[];
+  diffSummary?: { commits: Array<{ sha: string; subject: string }>; files: Array<{ status: string; path: string }>; stat: string };
+}
+
 export interface Snapshot {
   seq: number;
   workItems: BoardItem[];

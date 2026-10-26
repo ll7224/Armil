@@ -1,0 +1,739 @@
+/**
+ * 偃师主界面 (App)
+ *
+ * 三栏：左栏导航与项目、中栏进程单架（待我决定 / 任务）、右栏展开的进程单（任务详情与放行板）。
+ * 窗口窄于 760px 时进入紧凑模式：单栏，点开条目后整栏展示详情，放行板只读。
+ *
+ * 数据：实时看板（快照 + SSE）驱动列表与导航；看板一变就去刷新「待我决定」与选中任务的详情。
+ * 渲染按区域进行：导航、列表、详情各自重画；放行板只在它代表的决定或状态变化时才重画，
+ * 正在填写的回答和说明不会被实时更新冲掉。列表重画时用 FLIP 让进程单滑到新槽位。
+ */
+import { CoreClient, type PendingDecisions } from '../api.js';
+import { STAGE_LABELS, type Board } from '../board.js';
+import { toDecisions, type Decision } from '../decisions.js';
+import { deleteToken } from '../credentials.js';
+import { buildInbox, decisionWorkItem, urgentCount } from '../inbox.js';
+import { LiveBoard, type ConnectionState } from '../live-board.js';
+import { buildTimeline, type TimelineEntry } from '../timeline.js';
+import type { BoardItem, GateAction, ProjectSummary, WorkItemDetail } from '../types.js';
+import { blockedPlate, clearedPlate, intakePlate, looseSheet, plate, STATUS_NAMES, taskSheet, type PlateState } from './detail.js';
+import { callsign, esc, usd } from './dom.js';
+import { ICONS } from './icons.js';
+import { inboxStrip, miniStrip, taskStrip } from './strips.js';
+
+type View = 'inbox' | 'tasks';
+type Selection = { kind: 'task'; id: string } | { kind: 'decision'; key: string } | { kind: 'new' };
+
+/** 任务列表的槽位：按状态分组，待人处理的排最前 */
+const TASK_BAYS: Array<{ status: BoardItem['status']; title: string }> = [
+  { status: 'needs_attention', title: '待人处理' },
+  { status: 'running', title: '进行中' },
+  { status: 'pending', title: '待开始' },
+  { status: 'failed', title: '已失败' },
+  { status: 'completed', title: '已完成' },
+];
+
+/** 流转视图的列：模板里出现过的阶段，按流程顺序 */
+const FLOW_ORDER = ['classify', 'product', 'develop', 'deliver', 'ci', 'test', 'merge', 'release', 'report'];
+
+/** 紧凑模式的宽度阈值 */
+const COMPACT_QUERY = '(max-width: 760px)';
+
+export class App {
+  private board: Board = { seq: 0, items: new Map() };
+  private pending?: PendingDecisions;
+  private decisions: Decision[] = [];
+  private projects: ProjectSummary[] = [];
+  private spend?: { spentUsd: number; limitUsd: number | null };
+  private connection: ConnectionState = { kind: 'connecting' };
+  private view: View = 'inbox';
+  private tasksMode: 'list' | 'flow' = 'list';
+  private project?: string;
+  private selection?: Selection;
+  /** 紧凑模式下是否正在看详情（单栏时列表与详情二选一） */
+  private stacked = false;
+  private compact = matchMedia(COMPACT_QUERY).matches;
+  private details = new Map<string, { detail: WorkItemDetail; timeline?: { entries: TimelineEntry[]; truncated: boolean } }>();
+  private plates = new Map<string, PlateState & { workItemId?: string }>();
+  private drawnPlate = '';
+  private timers = new Map<string, ReturnType<typeof setTimeout>>();
+  private live?: LiveBoard;
+  /** 首次拿到待决定事项时自动打开第一项，只做一次 */
+  private landed = false;
+  private readonly root: HTMLElement;
+
+  constructor(private readonly client: CoreClient, mount: HTMLElement, private readonly onSignOut: (message?: string) => void) {
+    this.root = mount;
+  }
+
+  // ───────────── 启动与数据 ─────────────
+
+  async start(): Promise<void> {
+    this.root.innerHTML = this.shell();
+    this.bind();
+    matchMedia(COMPACT_QUERY).addEventListener('change', event => {
+      this.compact = event.matches;
+      this.drawnPlate = '';
+      this.renderAll();
+    });
+    await this.loadProjects();
+    void this.refreshUsage();
+    this.live = new LiveBoard(this.client, {
+      onBoard: board => this.onBoard(board),
+      onState: state => this.onConnection(state),
+    });
+    void this.live.start();
+    this.renderAll();
+  }
+
+  stop(): void {
+    this.live?.stop();
+    for (const timer of this.timers.values()) clearTimeout(timer);
+  }
+
+  /** 深链接与外部跳转：打开某个任务并让放行板可见 */
+  focusTask(id: string): void {
+    this.select({ kind: 'task', id });
+  }
+
+  private async loadProjects(): Promise<void> {
+    try {
+      this.projects = (await this.client.projects()).projects;
+    } catch {
+      // 核心未启动时项目列表为空，连上后在 onConnection 里补拉
+    }
+  }
+
+  private onBoard(board: Board): void {
+    const selected = this.selection?.kind === 'task' ? this.selection.id : undefined;
+    const before = selected ? this.board.items.get(selected)?.updatedAt : undefined;
+    const stagesBefore = selected ? JSON.stringify(this.board.items.get(selected)?.stages) : '';
+    this.board = board;
+    this.renderNav();
+    this.renderList();
+    this.debounce('decisions', 200, () => void this.refreshDecisions());
+    this.debounce('usage', 3_000, () => void this.refreshUsage());
+    if (selected) {
+      const item = board.items.get(selected);
+      if (item && (item.updatedAt !== before || JSON.stringify(item.stages) !== stagesBefore)) this.debounce('detail', 300, () => void this.loadDetail(selected));
+    }
+  }
+
+  private onConnection(state: ConnectionState): void {
+    this.connection = state;
+    if (state.kind === 'live' && this.projects.length === 0) {
+      void this.loadProjects().then(() => { this.renderNav(); this.renderList(); void this.refreshUsage(); });
+    }
+    if (state.kind === 'unauthorized') {
+      this.stop();
+      void deleteToken(this.client.baseUrl).then(() => this.onSignOut('令牌已失效，请重新输入'));
+      return;
+    }
+    this.renderStatus();
+  }
+
+  private async refreshDecisions(): Promise<void> {
+    try {
+      this.pending = await this.client.pendingDecisions(this.projects.filter(p => p.issues).map(p => p.id));
+      this.decisions = toDecisions(this.pending, this.board, id => this.projectName(id));
+      if (!this.landed && !this.selection && this.view === 'inbox' && !this.compact) {
+        this.landed = true;
+        const first = buildInbox(this.decisions, this.board)[0]?.entries[0];
+        if (first) {
+          if (first.kind === 'blocked') {
+            this.selection = { kind: 'task', id: first.item.id };
+          } else {
+            const id = decisionWorkItem(first.decision);
+            this.selection = id ? { kind: 'task', id } : { kind: 'decision', key: `${first.decision.kind}:${first.decision.id}` };
+          }
+          if (this.selection.kind === 'task') {
+            const item = this.board.items.get(this.selection.id);
+            if (item) this.details.set(item.id, { detail: { ...item, gates: [], escalations: [], artifacts: [] } });
+            void this.loadDetail(this.selection.id);
+          }
+          this.renderPane();
+        }
+      }
+      this.renderNav();
+      this.renderList();
+      if (!this.selection || this.selection.kind === 'decision') this.renderPane();
+      this.renderPlate();
+    } catch {
+      // 连接问题由实时看板的状态展示；这里静默等待下一次刷新
+    }
+  }
+
+  private async refreshUsage(): Promise<void> {
+    const first = this.projects[0];
+    if (!first) return;
+    try {
+      const usage = await this.client.usage(first.id);
+      this.spend = { spentUsd: usage.global.spentUsd, limitUsd: usage.global.limitUsd };
+      this.renderStatus();
+    } catch {
+      // 用量只是参考信息，取不到时不显示
+    }
+  }
+
+  private async loadDetail(id: string): Promise<void> {
+    try {
+      const [detail, history] = await Promise.all([this.client.workItem(id), this.client.workItemEvents(id)]);
+      this.details.set(id, { detail, timeline: { entries: buildTimeline(history.events), truncated: history.truncated } });
+    } catch (error) {
+      if (!this.details.has(id)) return this.renderPaneMessage('打不开这个任务', (error as Error).message);
+    }
+    if (this.selection?.kind === 'task' && this.selection.id === id) this.renderPane();
+  }
+
+  // ───────────── 选择与导航 ─────────────
+
+  private select(selection: Selection): void {
+    this.selection = selection;
+    this.stacked = true;
+    if (selection.kind === 'task') {
+      const item = this.board.items.get(selection.id);
+      if (item && !this.details.has(selection.id)) {
+        // 先用看板里的字段立刻画出页头，时间线到了再补上
+        this.details.set(selection.id, { detail: { ...item, gates: [], escalations: [], artifacts: [] } });
+      }
+      void this.loadDetail(selection.id);
+    }
+    this.drawnPlate = '';
+    this.renderList();
+    this.renderPane();
+    this.root.querySelector<HTMLElement>('.pane')?.focus({ preventScroll: true });
+  }
+
+  private setView(view: View): void {
+    this.view = view;
+    this.stacked = false;
+    this.renderNav();
+    this.renderList();
+    this.renderPane();
+  }
+
+  private projectName(id: string): string {
+    return this.projects.find(project => project.id === id)?.name ?? id;
+  }
+
+  /** 某个任务正在等你决定的事项，先到先办 */
+  private decisionsFor(workItemId: string): Decision[] {
+    return this.decisions.filter(decision => decisionWorkItem(decision) === workItemId);
+  }
+
+  // ───────────── 渲染 ─────────────
+
+  private shell(): string {
+    return `<div class="shell">
+      <aside class="nav" aria-label="导航"></aside>
+      <section class="bay" aria-label="进程单架">
+        <header class="bay-head"></header>
+        <div class="bay-body" tabindex="-1"></div>
+      </section>
+      <section class="pane" tabindex="-1" aria-label="详情">
+        <div class="pane-scroll">
+          <div class="sheet-slot"></div>
+          <div class="plate-slot"></div>
+        </div>
+      </section>
+    </div>
+    <dialog class="palette" aria-label="跳转"></dialog>`;
+  }
+
+  private renderAll(): void {
+    this.renderNav();
+    this.renderList();
+    this.renderPane();
+  }
+
+  private renderNav(): void {
+    const nav = this.root.querySelector<HTMLElement>('.nav');
+    if (!nav) return;
+    const urgent = urgentCount(buildInbox(this.decisions, this.board));
+    const counts = (projectId: string) => {
+      const items = [...this.board.items.values()].filter(item => item.projectId === projectId);
+      return { running: items.filter(item => item.status === 'running').length, attention: items.filter(item => item.status === 'needs_attention').length };
+    };
+    nav.innerHTML = `
+      <div class="brand"><span class="brand-name">偃师</span><span class="brand-sub">Agent OS</span></div>
+      <nav class="nav-main">
+        <button type="button" class="nav-item${this.view === 'inbox' ? ' is-active' : ''}" data-view="inbox">${ICONS.inbox}<span>待我决定</span>${urgent ? `<span class="badge">${urgent}</span>` : ''}</button>
+        <button type="button" class="nav-item${this.view === 'tasks' ? ' is-active' : ''}" data-view="tasks">${ICONS.strips}<span>任务</span></button>
+      </nav>
+      <div class="nav-section">
+        <h2 class="nav-label">项目</h2>
+        <button type="button" class="nav-project${!this.project ? ' is-active' : ''}" data-project="">全部项目</button>
+        ${this.projects.map(project => {
+          const c = counts(project.id);
+          return `<button type="button" class="nav-project${this.project === project.id ? ' is-active' : ''}" data-project="${esc(project.id)}">
+            <span class="nav-project-name">${esc(project.name)}</span>
+            ${c.attention ? `<span class="pip pip-attention" title="${c.attention} 个待人处理">${c.attention}</span>` : ''}
+            ${c.running ? `<span class="pip pip-live" title="${c.running} 个进行中">${c.running}</span>` : ''}
+          </button>`;
+        }).join('')}
+      </div>
+      <div class="nav-foot"></div>`;
+    this.renderStatus();
+  }
+
+  /** 左栏底部：连接状态与累计花费；连接异常时同时在顶部显示一条状态带 */
+  private renderStatus(): void {
+    const foot = this.root.querySelector<HTMLElement>('.nav-foot');
+    if (!foot) return;
+    const state = this.connection;
+    const text = state.kind === 'live' ? '核心已连接'
+      : state.kind === 'connecting' ? '连接中…'
+      : state.kind === 'reconnecting' ? `已断开，${Math.ceil(state.retryInMs / 1000)} 秒后重连`
+      : '需要重新连接';
+    foot.innerHTML = `
+      <div class="conn conn-${state.kind}" title="${esc(state.kind === 'reconnecting' ? state.reason : this.client.baseUrl)}"><i class="conn-dot"></i><span>${esc(text)}</span></div>
+      <div class="spend"><span>累计花费</span><span class="mono">${this.spend ? `${usd(this.spend.spentUsd)}${this.spend.limitUsd != null ? ` / ${usd(this.spend.limitUsd)}` : ''}` : '—'}</span></div>
+      <button type="button" class="btn-ghost signout" data-signout title="从钥匙串删除令牌并断开">${ICONS.logout}<span>断开</span></button>`;
+    const shell = this.root.querySelector<HTMLElement>('.shell');
+    shell?.classList.toggle('is-offline', state.kind === 'reconnecting');
+  }
+
+  private renderList(): void {
+    const head = this.root.querySelector<HTMLElement>('.bay-head');
+    const body = this.root.querySelector<HTMLElement>('.bay-body');
+    if (!head || !body) return;
+    const shell = this.root.querySelector<HTMLElement>('.shell')!;
+    shell.classList.toggle('is-stacked', this.compact && this.stacked && Boolean(this.selection));
+    shell.classList.toggle('is-flow', this.view === 'tasks' && this.tasksMode === 'flow');
+    const projectLabel = this.project ? ` · ${this.projectName(this.project)}` : '';
+    const flowToggle = this.view === 'tasks'
+      ? `<div class="seg" role="group" aria-label="显示方式">
+          <button type="button" class="seg-item${this.tasksMode === 'list' ? ' is-active' : ''}" data-mode="list" title="按状态分槽">${ICONS.strips}<span class="sr">列表</span></button>
+          <button type="button" class="seg-item${this.tasksMode === 'flow' ? ' is-active' : ''}" data-mode="flow" title="按阶段分列">${ICONS.columns}<span class="sr">流转</span></button>
+        </div>` : '';
+    head.innerHTML = `
+      <h1 class="bay-title">${this.view === 'inbox' ? '待我决定' : '任务'}<span class="bay-scope">${esc(projectLabel)}</span></h1>
+      <div class="bay-tools">
+        ${flowToggle}
+        <button type="button" class="btn-ghost" data-palette title="跳转（⌘K）">${ICONS.search}<span class="sr">跳转</span></button>
+        <button type="button" class="btn-ink" data-new title="新建任务（⌘N）">${ICONS.plus}<span>新建</span></button>
+      </div>`;
+    const positions = this.capturePositions(body);
+    body.classList.toggle('is-flow', this.view === 'tasks' && this.tasksMode === 'flow');
+    body.innerHTML = this.view === 'inbox' ? this.inboxHtml() : this.tasksMode === 'flow' ? this.flowHtml() : this.tasksHtml();
+    this.playFlip(body, positions);
+  }
+
+  private selectedKey(): string | undefined {
+    if (!this.selection) return undefined;
+    return this.selection.kind === 'task' ? `task:${this.selection.id}` : this.selection.kind === 'decision' ? this.selection.key : undefined;
+  }
+
+  private inboxHtml(): string {
+    const groups = buildInbox(this.decisions, this.board, this.project);
+    if (groups.length === 0) {
+      const running = [...this.board.items.values()].filter(item => item.status === 'running' && (!this.project || item.projectId === this.project));
+      return `<div class="empty">
+        <p class="empty-title">没有需要你决定的事</p>
+        <p class="empty-text">${running.length ? `${running.length} 个任务正在推进，有需要你放行的事会出现在这里，飞书也会通知你。` : '任务需要你审批、作答或处理越界时，会出现在这里。'}</p>
+      </div>${running.length ? `<section class="slot"><h2 class="slot-title">进行中<span class="count">${running.length}</span></h2>${running.map(item => taskStrip(item, this.projectName(item.projectId), { selected: this.selectedKey() === `task:${item.id}` })).join('')}</section>` : ''}`;
+    }
+    const seen = new Set<string>();
+    return groups.map(group => {
+      const strips = group.entries.map(entry => {
+        const workItemId = entry.kind === 'blocked' ? entry.item.id : decisionWorkItem(entry.decision);
+        // 同一任务的多项决定只出一张进程单，其余在放行板里排队
+        if (workItemId) {
+          if (seen.has(workItemId)) return '';
+          seen.add(workItemId);
+        }
+        return inboxStrip(entry, workItemId ? this.board.items.get(workItemId) : undefined, id => this.projectName(id), this.selectedKey());
+      }).join('');
+      if (!strips) return '';
+      return `<section class="slot slot-${group.key}"><h2 class="slot-title">${esc(group.title)}<span class="count">${group.entries.length}</span></h2>${strips}</section>`;
+    }).join('');
+  }
+
+  private visibleItems(): BoardItem[] {
+    return [...this.board.items.values()].filter(item => !this.project || item.projectId === this.project);
+  }
+
+  private tasksHtml(): string {
+    const items = this.visibleItems();
+    if (items.length === 0) return this.emptyTasks();
+    return TASK_BAYS.map(bay => {
+      const strips = items.filter(item => item.status === bay.status).sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
+      if (strips.length === 0) return '';
+      return `<section class="slot slot-${bay.status}"><h2 class="slot-title">${bay.title}<span class="count">${strips.length}</span></h2>${
+        strips.map(item => taskStrip(item, this.projectName(item.projectId), { selected: this.selectedKey() === `task:${item.id}` })).join('')
+      }</section>`;
+    }).join('');
+  }
+
+  /** 流转视图：每个阶段一列（空列也保留，看得出流程的全貌），未结束的任务停在当前阶段；最后一列是最近结束的 */
+  private flowHtml(): string {
+    const all = this.visibleItems();
+    if (all.length === 0) return this.emptyTasks();
+    const active = all.filter(item => item.status !== 'completed' && item.status !== 'failed');
+    const ended = all.filter(item => item.status === 'completed' || item.status === 'failed')
+      .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt)).slice(0, 8);
+    const stageOf = (item: BoardItem) => (item.stages.find(stage => stage.status !== 'completed') ?? item.stages.at(-1))?.stageKey ?? 'classify';
+    const keys = FLOW_ORDER.filter(key => all.some(item => item.stages.some(stage => stage.stageKey === key)));
+    const lane = (title: string, items: BoardItem[], extra = '') => `<section class="lane${extra}"><h2 class="lane-title">${esc(title)}<span class="count">${items.length || ''}</span></h2>${
+      items.map(item => miniStrip(item, this.selectedKey() === `task:${item.id}`)).join('')
+    }</section>`;
+    return keys.map(key => lane(STAGE_LABELS[key] ?? key, active.filter(item => stageOf(item) === key))).join('')
+      + lane('最近结束', ended, ' lane-end');
+  }
+
+  private emptyTasks(): string {
+    return `<div class="empty">
+      <p class="empty-title">${this.project ? '这个项目还没有任务' : '还没有任务'}</p>
+      <p class="empty-text">新建一个任务，或者等 GitHub Issue 收录进来。明确的小需求会直接派给研发 Agent。</p>
+      <button type="button" class="btn-ink" data-new>${ICONS.plus}<span>新建任务</span></button>
+    </div>`;
+  }
+
+  private renderPane(): void {
+    const scroll = this.root.querySelector<HTMLElement>('.sheet-slot');
+    const scroller = this.root.querySelector<HTMLElement>('.pane-scroll');
+    if (!scroll || !scroller) return;
+    const selection = this.selection;
+    const back = this.compact;
+    this.root.querySelector('.pane')?.classList.toggle('is-loose', selection?.kind === 'decision');
+    if (!selection) {
+      scroll.innerHTML = this.paneIdle();
+      this.renderPlate();
+      return;
+    }
+    if (selection.kind === 'new') {
+      scroll.innerHTML = this.newTaskHtml(back);
+      this.renderPlate();
+      scroll.querySelector<HTMLInputElement>('input[name=title]')?.focus();
+      return;
+    }
+    if (selection.kind === 'task') {
+      const cached = this.details.get(selection.id);
+      if (!cached) {
+        scroll.innerHTML = '<div class="empty"><p class="empty-title">正在打开…</p></div>';
+      } else {
+        // 实时刷新时保留滚动位置与已展开的记录
+        const keep = scroller.scrollTop;
+        const sameTask = scroll.querySelector<HTMLElement>('[data-sheet]')?.dataset.sheet === selection.id;
+        const open = new Set([...scroll.querySelectorAll<HTMLDetailsElement>('details[open][data-key]')].map(d => d.dataset.key!));
+        scroll.innerHTML = taskSheet(cached.detail, cached.timeline, this.projectName(cached.detail.projectId), { compact: this.compact, back });
+        for (const details of scroll.querySelectorAll<HTMLDetailsElement>('details[data-key]')) details.open = open.has(details.dataset.key!);
+        scroller.scrollTop = sameTask ? keep : 0;
+      }
+      this.renderPlate();
+      return;
+    }
+    const decision = this.decisions.find(d => `${d.kind}:${d.id}` === selection.key);
+    if (!decision) {
+      scroll.innerHTML = looseSheet('这件事已经处理完了', '可能在别处被处理，或者刚刚完成。', back);
+    } else if (decision.kind === 'candidate') {
+      scroll.innerHTML = looseSheet(decision.title.replace(/^建议区：/, ''), `${this.projectName(decision.projectId)} · 建议区`, back);
+    } else if (decision.kind === 'intake') {
+      scroll.innerHTML = looseSheet(decision.title, '影子模式只评分、不自动准入。确认阈值后开启自动准入。', back);
+    }
+    this.renderPlate();
+  }
+
+  /** 放行板：选中的任务或条目当前等你决定的那件事 */
+  private renderPlate(): void {
+    const slot = this.root.querySelector<HTMLElement>('.plate-slot');
+    if (!slot) return;
+    const selection = this.selection;
+    let decision: Decision | undefined;
+    let more = 0;
+    let blocked: string | undefined;
+    if (selection?.kind === 'task') {
+      const queue = this.decisionsFor(selection.id);
+      decision = queue[0];
+      more = queue.length - 1;
+      const item = this.board.items.get(selection.id);
+      if (!decision && item?.status === 'needs_attention') {
+        const stage = item.stages.find(s => s.status === 'needs_attention');
+        blocked = stage?.attentionReason ?? '这个任务在等人处理。';
+      }
+    } else if (selection?.kind === 'decision') {
+      decision = this.decisions.find(d => `${d.kind}:${d.id}` === selection.key);
+    }
+    const key = decision ? `${decision.kind}:${decision.id}` : '';
+    // 决定已从待办消失时仍播放落笔，但只显示属于当前任务或条目的反馈。
+    const cleared = [...this.plates.entries()].find(([plateKey, state]) => state.cleared && (
+      selection?.kind === 'task' ? state.workItemId === selection.id
+        : selection?.kind === 'decision' && plateKey === selection.key
+    ));
+    const drawKey = cleared ? `cleared:${cleared[0]}` : key;
+    const state = this.plates.get(key) ?? {};
+    const signature = `${drawKey}|${state.busy ? 1 : 0}|${state.error ?? ''}|${this.compact ? 1 : 0}|${more}|${blocked ?? ''}`;
+    if (signature === this.drawnPlate) return;
+    this.drawnPlate = signature;
+    this.root.querySelector('.pane')?.classList.toggle('has-plate', Boolean(cleared || decision || blocked));
+    if (cleared) {
+      slot.innerHTML = clearedPlate(cleared[1].cleared!);
+      return;
+    }
+    if (!decision) {
+      slot.innerHTML = blocked ? blockedPlate(blocked) : '';
+      return;
+    }
+    slot.innerHTML = decision.kind === 'intake' ? intakePlate(decision, state, this.compact) : plate(decision, state, this.compact, more);
+  }
+
+  private paneIdle(): string {
+    const groups = buildInbox(this.decisions, this.board, this.project);
+    const urgent = urgentCount(groups);
+    const suggestions = groups.find(group => group.key === 'candidate')?.entries.length ?? 0;
+    const running = this.visibleItems().filter(item => item.status === 'running').length;
+    const title = urgent ? `${urgent} 件事等你处理` : suggestions ? `没有紧急的事，建议区有 ${suggestions} 条待看` : '没有等你处理的事';
+    return `<div class="idle">
+      <p class="idle-title">${title}</p>
+      <p class="idle-text">${running ? `${running} 个任务正在推进。` : ''}从左边选一张进程单查看，或按 <kbd>⌘</kbd><kbd>N</kbd> 新建任务、<kbd>⌘</kbd><kbd>K</kbd> 跳转。</p>
+    </div>`;
+  }
+
+  private renderPaneMessage(title: string, text: string): void {
+    const scroll = this.root.querySelector<HTMLElement>('.sheet-slot');
+    if (scroll) scroll.innerHTML = `<div class="empty"><p class="empty-title">${esc(title)}</p><p class="empty-text">${esc(text)}</p></div>`;
+  }
+
+  private newTaskHtml(back: boolean): string {
+    const options = this.projects.map(project => `<option value="${esc(project.id)}"${project.id === this.project ? ' selected' : ''}>${esc(project.name)}</option>`).join('');
+    return `<form class="sheet compose" data-compose>
+      <header class="sheet-head paper-buff">
+        ${back ? `<button type="button" class="btn-ghost back" data-back>${ICONS.back}<span>返回</span></button>` : ''}
+        <h1 class="sheet-title">新建任务</h1>
+      </header>
+      <div class="compose-body">
+        <label class="input"><span>项目</span><select name="projectId" required>${options}</select></label>
+        <label class="input"><span>标题</span><input name="title" required maxlength="200" placeholder="一句话说清要做什么"></label>
+        <label class="input"><span>目标</span><textarea name="goal" required rows="4" placeholder="做完之后应该是什么样；验收标准写得越具体，Agent 越少走弯路"></textarea></label>
+        <label class="input"><span>背景（可选）</span><textarea name="background" rows="3"></textarea></label>
+        <label class="input"><span>类型</span><select name="template">
+          <option value="">自动判断：明确的直接研发，含糊的先产品拆解</option>
+          <option value="development">开发</option>
+          <option value="product-analysis">产品分析</option>
+          <option value="standalone-test">独立测试</option>
+        </select></label>
+        <p class="plate-error" role="alert" hidden></p>
+        <div class="compose-actions"><button type="submit" class="btn-ink">派发</button></div>
+      </div>
+    </form>`;
+  }
+
+  // ───────────── 动效 ─────────────
+
+  private capturePositions(container: HTMLElement): Map<string, DOMRect> {
+    const positions = new Map<string, DOMRect>();
+    for (const el of container.querySelectorAll<HTMLElement>('[data-flip]')) positions.set(el.dataset.flip!, el.getBoundingClientRect());
+    return positions;
+  }
+
+  /** 进程单换槽：从旧位置滑到新位置；新出现的从左侧推入 */
+  private playFlip(container: HTMLElement, before: Map<string, DOMRect>): void {
+    if (before.size === 0 || matchMedia('(prefers-reduced-motion: reduce)').matches) return;
+    for (const el of container.querySelectorAll<HTMLElement>('[data-flip]')) {
+      const old = before.get(el.dataset.flip!);
+      const now = el.getBoundingClientRect();
+      if (!old) {
+        el.animate([{ transform: 'translateX(-28px)' }, { transform: 'none' }], { duration: 240, easing: 'cubic-bezier(.2,.8,.2,1)' });
+        continue;
+      }
+      const dx = old.left - now.left;
+      const dy = old.top - now.top;
+      if (Math.abs(dx) < 1 && Math.abs(dy) < 1) continue;
+      el.animate([{ transform: `translate(${dx}px, ${dy}px)` }, { transform: 'none' }], { duration: 240, easing: 'cubic-bezier(.2,.8,.2,1)' });
+    }
+  }
+
+  // ───────────── 交互 ─────────────
+
+  private bind(): void {
+    this.root.addEventListener('click', event => void this.onClick(event));
+    this.root.addEventListener('submit', event => void this.onSubmit(event));
+    window.addEventListener('keydown', event => this.onKey(event));
+  }
+
+  private async onClick(event: Event): Promise<void> {
+    const target = event.target as HTMLElement;
+    const hit = <T extends HTMLElement>(selector: string) => target.closest<T>(selector);
+    const view = hit('[data-view]');
+    if (view) return this.setView(view.dataset.view as View);
+    const project = hit('[data-project]');
+    if (project) {
+      this.project = project.dataset.project || undefined;
+      this.renderNav();
+      this.renderList();
+      if (!this.selection) this.renderPane();
+      return;
+    }
+    const mode = hit('[data-mode]');
+    if (mode) {
+      this.tasksMode = mode.dataset.mode as 'list' | 'flow';
+      return this.renderList();
+    }
+    const task = hit('[data-task]');
+    if (task) return this.select({ kind: 'task', id: task.dataset.task! });
+    const loose = hit('[data-decision]');
+    if (loose) return this.select({ kind: 'decision', key: loose.dataset.decision! });
+    if (hit('[data-new]')) return this.select({ kind: 'new' });
+    if (hit('[data-palette]')) return this.openPalette();
+    if (hit('[data-back]')) {
+      this.stacked = false;
+      this.renderList();
+      return;
+    }
+    if (hit('[data-signout]')) {
+      this.stop();
+      await deleteToken(this.client.baseUrl);
+      return this.onSignOut();
+    }
+    const act = hit<HTMLButtonElement>('[data-act]');
+    if (act) {
+      const form = act.closest<HTMLFormElement>('[data-plate]')!;
+      return this.decide(form.dataset.plate!, act.dataset.act!, form);
+    }
+    const jump = hit('[data-jump]');
+    if (jump) {
+      this.root.querySelector<HTMLDialogElement>('.palette')?.close();
+      const [kind, id] = jump.dataset.jump!.split(':');
+      if (kind === 'task') return this.select({ kind: 'task', id });
+      if (kind === 'view') return this.setView(id as View);
+    }
+  }
+
+  private async onSubmit(event: Event): Promise<void> {
+    const form = event.target as HTMLFormElement;
+    event.preventDefault();
+    if (form.matches('[data-compose]')) return this.publish(form);
+    if (form.matches('[data-plate]') && form.dataset.plate!.startsWith('clarification:')) return this.decide(form.dataset.plate!, 'answer', form);
+  }
+
+  private async publish(form: HTMLFormElement): Promise<void> {
+    const data = new FormData(form);
+    const error = form.querySelector<HTMLElement>('.plate-error')!;
+    const submit = form.querySelector<HTMLButtonElement>('button[type=submit]')!;
+    submit.disabled = true;
+    error.hidden = true;
+    try {
+      const template = String(data.get('template'));
+      const background = String(data.get('background') ?? '').trim();
+      const created = await this.client.publish({
+        projectId: String(data.get('projectId')),
+        title: String(data.get('title')).trim(),
+        goal: String(data.get('goal')).trim(),
+        ...(background ? { background } : {}),
+        ...(template ? { template: template as 'development' } : {}),
+      });
+      this.view = 'tasks';
+      this.renderNav();
+      this.select({ kind: 'task', id: created.id });
+    } catch (failure) {
+      error.textContent = `没能派发：${(failure as Error).message}`;
+      error.hidden = false;
+      submit.disabled = false;
+    }
+  }
+
+  /** 在放行板上作决定；成功后播一次红笔落笔，再刷新 */
+  private async decide(key: string, action: string, form: HTMLFormElement): Promise<void> {
+    // 请求期间 SSE 可能移除决定、用户也可能切换任务；提前保存实际决定的归属。
+    const decision = this.decisions.find(item => `${item.kind}:${item.id}` === key);
+    const workItemId = decision ? decisionWorkItem(decision) : undefined;
+    const [kind, ...rest] = key.split(':');
+    const id = rest.join(':');
+    const note = form.querySelector<HTMLTextAreaElement>('textarea[name=note]')?.value.trim() || undefined;
+    if (action === 'request-changes' && !note) {
+      this.plates.set(key, { error: '要求修改时请写明修改意见，它会交给 Agent。' });
+      return this.renderPlate();
+    }
+    this.plates.set(key, { busy: true });
+    this.renderPlate();
+    try {
+      let done = '';
+      if (kind === 'gate') {
+        await this.client.decideGate(id, action as GateAction, note);
+        done = { approve: '已放行', reject: '已拒绝', 'request-changes': '已退回修改', stop: '已停止任务' }[action as GateAction];
+      } else if (kind === 'escalation') {
+        await this.client.decideEscalation(id, action as 'approve' | 'reject', note);
+        done = action === 'approve' ? '已批准越界请求' : '已拒绝越界请求';
+      } else if (kind === 'candidate') {
+        await this.client.decideCandidate(id, action as 'approve' | 'reject' | 'rescore', note);
+        done = { approve: '已批准开发', reject: '已拒绝', rescore: '已要求重评' }[action as 'approve'];
+      } else if (kind === 'clarification') {
+        const answers = [...form.querySelectorAll<HTMLTextAreaElement>('textarea[name=answer]')].map(input => input.value.trim());
+        await this.client.answerClarification(id, answers);
+        done = '已回答，产品经理会接着推进';
+      } else if (kind === 'intake') {
+        const threshold = Number(form.querySelector<HTMLInputElement>('input[name=threshold]')!.value);
+        await (action === 'skip' ? this.client.skipShadow(id) : this.client.confirmThreshold(id, threshold));
+        done = '已开启自动准入';
+      }
+      this.plates.delete(key);
+      this.plates.set(key, { cleared: done, workItemId });
+      this.renderPlate();
+      await new Promise(resolve => setTimeout(resolve, 900));
+      this.plates.delete(key);
+      await this.refreshDecisions();
+      if (this.selection?.kind === 'task') void this.loadDetail(this.selection.id);
+      this.renderPlate();
+    } catch (failure) {
+      this.plates.set(key, { error: `没能提交：${(failure as Error).message}` });
+      this.renderPlate();
+    }
+  }
+
+  private onKey(event: KeyboardEvent): void {
+    const mod = event.metaKey || event.ctrlKey;
+    if (mod && event.key.toLowerCase() === 'n') {
+      event.preventDefault();
+      this.select({ kind: 'new' });
+    } else if (mod && event.key.toLowerCase() === 'k') {
+      event.preventDefault();
+      this.openPalette();
+    }
+  }
+
+  // ───────────── 跳转面板 ─────────────
+
+  private openPalette(): void {
+    const dialog = this.root.querySelector<HTMLDialogElement>('.palette');
+    if (!dialog) return;
+    dialog.innerHTML = `<div class="palette-box">
+      <label class="palette-input">${ICONS.search}<input type="search" placeholder="输入任务标题、呼号或项目" aria-label="跳转到"></label>
+      <ul class="palette-list" role="listbox"></ul>
+    </div>`;
+    const input = dialog.querySelector('input')!;
+    const list = dialog.querySelector('ul')!;
+    const draw = () => {
+      const q = input.value.trim().toLowerCase();
+      const views = [{ key: 'view:inbox', label: '待我决定', hint: '视图' }, { key: 'view:tasks', label: '任务', hint: '视图' }];
+      const tasks = [...this.board.items.values()]
+        .filter(item => !q || item.title.toLowerCase().includes(q) || callsign(item.id).toLowerCase().includes(q) || this.projectName(item.projectId).toLowerCase().includes(q))
+        .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt))
+        .slice(0, 12)
+        .map(item => ({ key: `task:${item.id}`, label: item.title, hint: `${callsign(item.id)} · ${STATUS_NAMES[item.status]}` }));
+      const rows = [...views.filter(v => !q || v.label.includes(q)), ...tasks];
+      list.innerHTML = rows.length
+        ? rows.map((row, i) => `<li><button type="button" class="palette-row${i === 0 ? ' is-first' : ''}" data-jump="${esc(row.key)}"><span>${esc(row.label)}</span><span class="hint">${esc(row.hint)}</span></button></li>`).join('')
+        : '<li class="palette-empty">没有匹配的任务</li>';
+    };
+    input.addEventListener('input', draw);
+    input.addEventListener('keydown', event => {
+      if (event.key === 'Enter') dialog.querySelector<HTMLButtonElement>('.palette-row')?.click();
+      // 搜索框默认按 Esc 只清空内容，这里直接关闭面板
+      if (event.key === 'Escape') {
+        event.preventDefault();
+        dialog.close();
+      }
+    });
+    dialog.addEventListener('click', event => { if (event.target === dialog) dialog.close(); }, { once: true });
+    draw();
+    dialog.showModal();
+    input.focus();
+  }
+
+  // ───────────── 工具 ─────────────
+
+  private debounce(key: string, ms: number, fn: () => void): void {
+    clearTimeout(this.timers.get(key));
+    this.timers.set(key, setTimeout(fn, ms));
+  }
+}

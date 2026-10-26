@@ -70,7 +70,7 @@ function send(res: ServerResponse, status: number, body: unknown): void {
 const WORK_ITEM_ID = /^[A-Za-z0-9-]{1,64}$/;
 
 /**
- * 「在指挥台打开」跳转页：飞书等通知平台不处理卡片里的 agent-os:// 自定义协议链接，按钮改指向本页，
+ * 「在偃师中打开」跳转页：飞书等通知平台不处理卡片里的 agent-os:// 自定义协议链接，按钮改指向本页，
  * 由浏览器把 agent-os://task/<id> 交给系统唤起桌面端。页面只含转交用的链接，不查也不透露任务内容，因此不要求令牌。
  * @param workItemId 已通过 WORK_ITEM_ID 校验的工作项 id
  */
@@ -81,7 +81,7 @@ export function openTaskPage(workItemId: string): string {
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>打开 Agent OS 指挥台</title>
+<title>打开偃师</title>
 <style>
   body { font: 15px/1.6 -apple-system, BlinkMacSystemFont, "PingFang SC", sans-serif; max-width: 520px; margin: 15vh auto; padding: 0 16px; color: #1f2328; background: #fff; }
   a.button { display: inline-block; padding: 8px 16px; border-radius: 6px; background: #2f6fed; color: #fff; text-decoration: none; }
@@ -90,7 +90,7 @@ export function openTaskPage(workItemId: string): string {
 </style>
 </head>
 <body>
-<h1>正在打开 Agent OS 指挥台…</h1>
+<h1>正在打开偃师…</h1>
 <p><a class="button" href="${deepLink}">没有自动打开？点这里</a></p>
 <p class="muted">如果仍然没有反应：请在系统浏览器（Safari / Chrome）中打开本页，或复制下面的链接到浏览器地址栏。</p>
 <p><code>${deepLink}</code></p>
@@ -400,6 +400,16 @@ export function createTaskCenterHandler(deps: TaskCenterApiDeps): RequestListene
         return send(res, 201, workItemView(store.createWorkItem(parsed.data).id));
       }
       throw new HttpError(405, '不支持的请求方法');
+    }
+    const history = /^\/api\/v1\/work-items\/([^/]+)\/events$/.exec(path);
+    if (history && method === 'GET') {
+      const id = decodeURIComponent(history[1]);
+      const workItem = store.getWorkItem(id);
+      if (!workItem) throw new HttpError(404, `工作项不存在: ${id}`);
+      const events = store.listWorkItemEvents(id);
+      // 创建事件不在结果中：较早事件已清理，或未包含在最近 2000 条中。
+      const truncated = events[0]?.type !== 'work_item.created';
+      return send(res, 200, { events, truncated });
     }
     const match = /^\/api\/v1\/work-items\/([^/]+)$/.exec(path);
     if (match) {

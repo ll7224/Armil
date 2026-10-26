@@ -353,6 +353,12 @@ export const TaskEventSchema = z.discriminatedUnion('type', [
   z.object({ seq: z.number().int(), type: z.literal('intake.updated'), createdAt: z.string(), payload: z.object({ intake: IntakeStateSchema }) }),
 ]).meta({ id: 'TaskEvent' });
 
+/** 某个工作项最近 2000 条事件，按序号升序排列；用于任务详情的时间线 */
+export const WorkItemEventsSchema = z.object({
+  events: z.array(TaskEventSchema),
+  truncated: z.boolean().describe('较早的事件已清理或超出最近 2000 条，时间线开头不完整'),
+}).meta({ id: 'WorkItemEvents' });
+
 /** SSE reset 事件：无法补发时发送，客户端应重新拉取快照 */
 export const ResetEventSchema = z.object({
   reason: z.enum(['gap', 'ahead']).describe('gap：所需事件已被清理；ahead：序号超过核心的最新序号（数据库被重置）'),
@@ -366,7 +372,7 @@ const SCHEMAS = [
   EscalationSchema, NetworkDenialSchema, EscalationDecisionSchema, GateApprovalSchema, GateDecisionSchema,
   ProductArtifactSchema, ClarificationAnswerSchema, CandidateScoreSchema, IssueCandidateSchema, CandidateDecisionSchema,
   IntakeStateSchema, IntakeReportSchema, ThresholdConfirmSchema, DiffSummarySchema, CleanupTaskSchema,
-  TaskEventSchema, ResetEventSchema,
+  TaskEventSchema, WorkItemEventsSchema, ResetEventSchema,
 ];
 
 /** OpenAPI 引用与常用响应片段的简写 */
@@ -570,6 +576,13 @@ export function buildOpenApiDocument(version: string): Record<string, unknown> {
           summary: '工作项详情',
           parameters: [{ name: 'id', in: 'path', required: true, schema: { type: 'string' } }],
           responses: { 200: { description: '详情', ...json('WorkItemDetail') }, 401: errors[401], 404: { description: '不存在', ...json('Error') } },
+        },
+      },
+      '/api/v1/work-items/{id}/events': {
+        get: {
+          summary: '工作项的事件历史（任务详情时间线）',
+          parameters: [{ name: 'id', in: 'path', required: true, schema: { type: 'string' } }],
+          responses: { 200: { description: '按序号排列的事件', ...json('WorkItemEvents') }, 401: errors[401], 404: { description: '不存在', ...json('Error') } },
         },
       },
     },

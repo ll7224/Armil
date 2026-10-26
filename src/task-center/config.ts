@@ -257,7 +257,7 @@ const TaskCenterConfigSchema = z.object({
      */
     corsOrigins: z.array(z.string().min(1)).default(['tauri://localhost', 'http://tauri.localhost', 'http://localhost:1420']),
     /**
-     * 从管理员的浏览器访问核心时用的地址，用于通知里的「在指挥台打开」跳转页；缺省按 host / port / tls 推出。
+     * 从管理员的浏览器访问核心时用的地址，用于通知里的「在偃师中打开」跳转页；缺省按 host / port / tls 推出。
      * 经反向代理或 Tailscale 访问时填对外地址，例如 https://core.example.ts.net。
      */
     publicUrl: z.string().url().optional(),
