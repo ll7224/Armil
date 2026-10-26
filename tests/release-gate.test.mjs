@@ -285,3 +285,22 @@ test('a pre-trigger problem after approval voids the approval instead of looping
   assert.equal(h.store.listGates({ workItemId: item.id })[0].status, 'superseded');
   assert.equal(h.host.dispatches.length, 0);
 });
+
+test('manual retry rechecks an already-dispatched release without dispatching again', async t => {
+  const h = harness(t, { host: fakeHost({ conclusion: 'failure' }) });
+  t.after(() => h.db.close());
+  const item = h.publish();
+  await h.scheduler.runUntilIdle();
+  h.store.decideGate(h.store.listGates({ status: 'pending' })[0].id, 'approved', 'admin');
+  await h.scheduler.runUntilIdle();
+  const stage = releaseStage(h.store, item);
+  assert.equal(stage.status, 'needs_attention');
+  assert.equal(h.host.dispatches.length, 1);
+  const oldOperations = h.store.listOperations(item.id, 'release').map(op => op.key);
+  await h.scheduler.controlWorkItem(item.id, 'retry', { stageId: stage.id, attempt: stage.attempts }, 'admin');
+  await h.scheduler.runUntilIdle();
+  assert.equal(h.host.dispatches.length, 1, 'recovery must not duplicate the release');
+  assert.deepEqual(h.store.listOperations(item.id, 'release').map(op => op.key), oldOperations);
+  assert.equal(releaseStage(h.store, item).status, 'needs_attention');
+  assert.equal(releaseStage(h.store, item).attempts, stage.attempts + 1);
+});

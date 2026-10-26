@@ -119,6 +119,10 @@ export function stageBriefing(store: TaskStore, workItem: WorkItem, stage: Stage
 export class ProductFlowExecutor implements StageExecutor {
   constructor(private readonly store: TaskStore, private readonly inner: StageExecutor) {}
 
+  async ensureStopped(stage: StageTask, agent?: AgentConfig): Promise<void> {
+    await this.inner.ensureStopped?.(stage, agent);
+  }
+
   async run(execution: StageExecution): Promise<StageResult> {
     const briefed = this.brief(execution);
     return this.afterProduct(briefed.stage, await this.inner.run(briefed));

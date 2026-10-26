@@ -17,6 +17,7 @@ export type HistoryEvent =
   | { seq: number; createdAt: string; type: 'escalation.updated'; payload: { escalation: Escalation & { decisionNote?: string } } }
   | { seq: number; createdAt: string; type: 'gate.updated'; payload: { gate: GateApproval & { decidedBy?: string; decisionNote?: string } } }
   | { seq: number; createdAt: string; type: 'artifact.updated'; payload: { artifact: ProductArtifact } }
+  | { seq: number; createdAt: string; type: 'work_item.controlled'; payload: { workItemId: string; stageId: string; attempt: number; action: 'retry' | 'stop'; actor: string; note?: string } }
   | { seq: number; createdAt: string; type: 'candidate.updated'; payload: { candidate: { repo: string; number: number; status: string } } };
 
 /**
@@ -151,6 +152,9 @@ export function buildTimeline(events: HistoryEvent[]): TimelineEntry[] {
         }
         break;
       }
+      case 'work_item.controlled':
+        push(event, { actor: person(event.payload.actor), tone: 'human', text: event.payload.action === 'retry' ? '要求重试当前阶段' : '停止了工作项', detail: event.payload.note });
+        break;
       case 'candidate.updated':
         if (event.payload.candidate.status === 'admitted') {
           push(event, { actor: '核心', tone: 'quiet', text: `Issue ${event.payload.candidate.repo}#${event.payload.candidate.number} 准入` });

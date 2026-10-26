@@ -106,6 +106,7 @@ const scheduler = new TaskScheduler(store, executor, config.projects, {
   pollIntervalMs: config.pollIntervalMs,
   globalConcurrency: config.concurrency.global,
   maxStageAttempts: config.maxStageAttempts,
+  retryBlockedReason: (project, agent) => agent.engine === 'core' ? undefined : ledger.retryBlockReason(project.id, agent.provider),
   maxRepairRounds: config.maxRepairRounds,
   modelAccess: {
     registry: modelAccess,
@@ -134,6 +135,7 @@ const notifier = 'route' in channel ? new Notifier({
 }) : undefined;
 const server = createTaskCenterServer({
   store, tokens, projects: config.projects, ledger,
+  controls: scheduler,
   syncIssues: projectId => intake.syncProject(projectId),
   corsOrigins: config.listen.corsOrigins,
   readLog: (stage, attempt) => readStageLog(config.dataDir, stage, attempt),

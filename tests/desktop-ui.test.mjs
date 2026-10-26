@@ -157,3 +157,48 @@ test('candidate feedback is scoped to the selected candidate, not another item o
   t.mock.timers.tick(900);
   await pending;
 });
+
+test('blocked controls render core eligibility, require stop confirmation and stay read-only on narrow screens', async () => {
+  const { blockedPlate } = await import('../desktop/src/ui/detail.ts');
+  const controls = { stageId: 's', attempt: 2, retry: false, stop: true, reason: '项目预算不足' };
+  const html = blockedPlate('执行受阻', controls);
+  assert.match(html, /项目预算不足/);
+  assert.match(html, /data-control="retry" disabled/);
+  assert.match(html, /data-control="confirm-stop"/);
+  assert.doesNotMatch(html, /data-control="stop"/);
+  const confirmed = blockedPlate('执行受阻', controls, { confirmStop: true });
+  assert.match(confirmed, /data-control="stop"/);
+  assert.match(confirmed, /不会撤销/);
+  assert.doesNotMatch(blockedPlate('执行受阻', controls, {}, true), /data-control=/);
+  assert.doesNotMatch(blockedPlate('执行受阻'), /data-control=/);
+});
+
+test('manual retry and stop are visible as human decisions in the timeline', () => {
+  const entries = buildTimeline(['retry', 'stop'].map((action, i) => ({ seq: i + 1, createdAt: T(i), type: 'work_item.controlled', payload: { workItemId: 'w', stageId: 's', attempt: 1, action, actor: 'admin', note: '已排查' } })));
+  assert.deepEqual(entries.map(e => [e.actor, e.tone, e.text, e.detail]), [['你', 'human', '要求重试当前阶段', '已排查'], ['你', 'human', '停止了工作项', '已排查']]);
+});
+
+test('stop requires confirmation and the control request retains the original task when selection changes', async t => {
+  const { app, slot, form } = await decisionHarness(t, { kind: 'task', id: 'a' }, []);
+  const controls = { stageId: 'sa', attempt: 3, retry: true, stop: true };
+  app.details = new Map([['a', { detail: { controls } }]]);
+  app.board.items.set('a', { status: 'needs_attention', stages: [] });
+  const requests = [];
+  let resolve;
+  app.client.controlWorkItem = (...args) => { requests.push(args); return new Promise(done => { resolve = done; }); };
+  await app.controlTask('stop', form);
+  assert.equal(requests.length, 0);
+  await app.controlTask('confirm-stop', form);
+  assert.match(slot.innerHTML, /确认停止工作项/);
+  const operation = app.controlTask('stop', form);
+  await app.controlTask('stop', form);
+  assert.equal(requests.length, 1);
+  assert.deepEqual(requests[0], ['a', 'stop', { stageId: 'sa', attempt: 3, note: undefined }]);
+  app.selection = { kind: 'new' };
+  resolve({ id: 'a', status: 'failed', stoppedAt: T(3) });
+  await Promise.resolve();
+  await Promise.resolve();
+  assert.doesNotMatch(slot.innerHTML, /已停止工作项/);
+  t.mock.timers.tick(900);
+  await operation;
+});

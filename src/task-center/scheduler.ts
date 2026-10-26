@@ -6,6 +6,7 @@
  * 2. 再按项目轮转填补空闲槽位，同时受项目级与全局并发上限约束；
  * 3. 每个运行中的阶段按租约 1/3 周期续租，续租失败（被接管）立即中止执行。
  */
+import { WorkItemControlError, type WorkItemControlAction, type WorkItemControlInput, type WorkItemControls } from './work-item-control.js';
 import type { AgentRegistry } from './agents.js';
 import type { AgentConfig, AgentEngine, ProjectConfig } from './config.js';
 import type { ModelAccess, StageExecutor, StopReason } from './executor.js';
@@ -42,6 +43,8 @@ export interface SchedulerOptions {
   engineUnavailable?: (engine: AgentEngine) => string | undefined;
   /** tick 内部异常回调（例如数据库错误），用于日志 */
   onError?: (error: unknown) => void;
+  /** 手动重试的预算/封禁检查；正常调度仍由模型代理执行最终准入。 */
+  retryBlockedReason?: (project: ProjectConfig, agent: AgentConfig) => string | undefined;
 }
 
 /** 本核心正在执行的一个阶段 */
@@ -88,6 +91,7 @@ export class TaskScheduler {
   private readonly runs = new Map<string, Run>();
   /** 正在核对中的中断认领，防止两轮 tick 重复核对同一阶段 */
   private readonly recovering = new Set<string>();
+  private readonly controls = new Set<string>();
   /** 下一轮从哪个项目开始找就绪阶段（轮转指针） */
   private nextProject = 0;
   private timer?: NodeJS.Timeout;
@@ -118,6 +122,52 @@ export class TaskScheduler {
     run.pauseReason = reason;
     run.abort.abort(stop('paused', reason));
     return true;
+  }
+
+  /** 核心返回可执行动作；界面不自行推断授权。 */
+  workItemControls(workItemId: string): WorkItemControls | undefined {
+    const item = this.store.getWorkItem(workItemId);
+    const stage = this.store.listStageTasks(workItemId).find(s => s.status !== 'completed');
+    if (!item || item.stoppedAt || !stage || !['needs_attention', 'failed'].includes(item.status)
+      || !['needs_attention', 'failed'].includes(stage.status)) return undefined;
+    const busy = this.controls.has(workItemId) || this.runs.has(stage.id) || this.recovering.has(stage.id);
+    const reason = busy ? '旧执行正在退出或核对，请稍后重试' : this.retryReason(stage);
+    return { stageId: stage.id, attempt: stage.attempts, retry: !reason, stop: !busy, ...(reason ? { reason } : {}) };
+  }
+
+  private retryReason(stage: StageTask): string | undefined {
+    const reason = this.store.retryBlockReason(stage);
+    if (reason) return reason;
+    const item = this.store.getWorkItem(stage.workItemId)!;
+    const project = this.projects.find(p => p.id === item.projectId);
+    if (!project) return '项目已不在核心配置中';
+    // 检查资格而非当前并发；繁忙的合格 Agent 可以正常排队。
+    const pick = this.options.agents.pick(stage.capability, project.id, new Map(), this.options.engineUnavailable);
+    if (pick.kind === 'none') return pick.reason;
+    if (pick.kind === 'picked') return this.options.retryBlockedReason?.(project, pick.agent);
+    return undefined;
+  }
+
+  async controlWorkItem(workItemId: string, action: WorkItemControlAction, input: WorkItemControlInput, actor: string): Promise<void> {
+    if (this.stopping || this.controls.has(workItemId)) throw new WorkItemControlError(409, '正在处理该任务，请稍后刷新');
+    this.controls.add(workItemId);
+    try {
+      const stage = this.store.blockedStage(workItemId, input);
+      if (this.runs.has(stage.id) || this.recovering.has(stage.id)) throw new WorkItemControlError(409, '旧执行正在退出或核对，请稍后重试');
+      if (action === 'retry') {
+        const reason = this.retryReason(stage);
+        if (reason) throw new WorkItemControlError(409, reason);
+      }
+      try { await this.executor.ensureStopped?.(stage, stage.agentId ? this.options.agents.get(stage.agentId) : undefined); }
+      catch (error) { throw new WorkItemControlError(409, `旧执行未确认退出：${(error as Error).message}`); }
+      // 等待容器期间审批或预算可能变化，提交前再校验；事务内再次核对阶段/尝试。
+      if (this.stopping) throw new WorkItemControlError(409, '核心正在停止，请稍后重试');
+      if (action === 'retry') {
+        const reason = this.retryReason(stage);
+        if (reason) throw new WorkItemControlError(409, reason);
+      }
+      this.store.controlWorkItem(workItemId, action, input, actor);
+    } finally { this.controls.delete(workItemId); }
   }
 
   /** 立即执行一轮，然后按 pollIntervalMs 周期执行 */
@@ -180,6 +230,7 @@ export class TaskScheduler {
       const project = this.projects[index];
       if (this.runningIn(project.id) >= project.maxConcurrency) continue;
       for (const ready of this.store.listReadyStages(project.id)) {
+        if (this.controls.has(ready.workItemId)) continue;
         const pick = agents.pick(ready.capability, project.id, agentLoad, this.options.engineUnavailable);
         if (pick.kind === 'none') {
           this.store.setWaitingReason(ready.id, pick.reason);

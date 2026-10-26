@@ -103,6 +103,8 @@ export class RetentionService {
       }
       if (existsSync(this.options.workspaces.worktreeDir(item.id))) {
         await this.recordDiff(item);
+        // 读取 diff 期间管理员可能重试失败任务；不能给已恢复的任务登记删除。
+        if (store.getWorkItem(item.id)?.endedAt !== item.endedAt) continue;
         store.scheduleCleanup({ workItemId: item.id, kind: 'remove_worktrees', dueAt: iso(endedAt + retention.worktreeDays * DAY_MS) });
       }
     }

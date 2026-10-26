@@ -101,6 +101,19 @@ export class BudgetLedger {
     );
   }
 
+  /** 手动重试的快速检查；实际请求仍按输入和最大输出重新预留额度。 */
+  retryBlockReason(projectId: string, provider: ModelProvider): string | undefined {
+    const block = this.blockReason(projectId, provider);
+    if (block) return `模型调用仍被封禁：${block}；请先确认计量并解除封禁`;
+    const summary = this.summary(projectId, 0);
+    if (summary.limitUsd === null) return '项目未配置预算，请先配置预算并重启核心';
+    if (summary.remainingUsd === 0) return '项目预算不足，请先调整预算并重启核心';
+    if (summary.global.limitUsd !== null && summary.global.spentUsd + summary.global.reservedUsd >= summary.global.limitUsd) {
+      return '全局预算不足，请先调整预算并重启核心';
+    }
+    return undefined;
+  }
+
   /** 预留额（未结算时的估算费用），用于结算「无法计量」或中断的调用 */
   reservedAmount(reservationId: number): number {
     return this.reservations.get(reservationId)?.micros ?? 0;
