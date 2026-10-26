@@ -2,7 +2,7 @@
  * 单核心数据库锁 (Core Lock)
  *
  * core_lock 表只有一行（id = 1），记录持有者、pid、主机名与心跳时间。
- * 启动时若已有持有者：同机 pid 已不存在或心跳过期则接管，否则拒绝启动。
+ * 同机只有在旧 pid 已退出后才能接管；不能仅因心跳超时接管仍存活的进程。
  */
 import { hostname } from 'node:os';
 import type { DatabaseSync } from 'node:sqlite';
@@ -80,10 +80,9 @@ export class CoreLock {
     this.db.prepare('DELETE FROM core_lock WHERE id = 1 AND owner = ?').run(this.owner);
   }
 
-  /** 判断现有持有者是否仍然存活：心跳新鲜，且（跨主机无法探测 pid 时）视为存活，同机则看 pid */
+  /** 同机进程仍存活时不能接管：暂停/繁忙的旧核心恢复后仍可能启动 Worker。 */
   private heldByLiveCore(held: LockRow): boolean {
-    if (this.now() - held.heartbeat_at > this.staleMs) return false;
-    // 同一台机器上 pid 已不存在，说明上一个核心已崩溃，无需等心跳过期
-    return held.hostname !== this.host || this.isAlive(held.pid);
+    if (held.hostname === this.host) return this.isAlive(held.pid);
+    return this.now() - held.heartbeat_at <= this.staleMs;
   }
 }
