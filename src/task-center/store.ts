@@ -90,6 +90,8 @@ export interface StageTask {
   leaseExpiresAt?: number;
   /** 已认领次数，每次认领 +1 */
   attempts: number;
+  /** 最近一次手动重试时的认领次数；自动重试上限只统计这之后的尝试。没有手动重试过时缺省 */
+  retryBase?: number;
   /** 最近一次认领该阶段的 Agent */
   agentId?: string;
   /** 就绪却无法开始的原因（例如没有合适 Agent）；开始执行后清空 */
@@ -621,6 +623,7 @@ function toStageTask(row: Row): StageTask {
     ...(row.owner != null ? { owner: row.owner as string } : {}),
     ...(row.lease_expires_at != null ? { leaseExpiresAt: row.lease_expires_at as number } : {}),
     attempts: row.attempts as number,
+    ...(row.retry_base ? { retryBase: row.retry_base as number } : {}),
     ...(row.agent_id != null ? { agentId: row.agent_id as string } : {}),
     ...(row.waiting_reason != null ? { waitingReason: row.waiting_reason as string } : {}),
     ...(row.result != null ? { result: row.result as string } : {}),
@@ -735,7 +738,7 @@ export class TaskStore {
       if (action === 'retry') {
         const reason = this.retryBlockReason(stage);
         if (reason) throw new WorkItemControlError(409, reason);
-        this.db.prepare(`UPDATE stage_tasks SET status = 'ready', owner = NULL, lease_expires_at = NULL,
+        this.db.prepare(`UPDATE stage_tasks SET status = 'ready', owner = NULL, lease_expires_at = NULL, retry_base = attempts,
           attention_reason = NULL, waiting_reason = NULL, error = NULL, result = NULL, updated_at = ? WHERE id = ?`).run(at, stage.id);
         // 撤销未到期的 worktree 删除，并丢弃旧 diff 摘要，任务再次结束时按新提交重新登记
         this.db.prepare(`DELETE FROM cleanup_tasks WHERE work_item_id = ? AND kind = 'remove_worktrees' AND status = 'pending' AND due_at > ?`)

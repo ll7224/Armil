@@ -580,6 +580,13 @@ export const MIGRATIONS: ReadonlyArray<{ version: number; sql: string }> = [
       ALTER TABLE core_lock ADD COLUMN process_started TEXT;
     `,
   },
+  {
+    version: 17,
+    sql: `
+      -- 最近一次手动重试时的认领次数：自动重试上限只统计这之后的尝试
+      ALTER TABLE stage_tasks ADD COLUMN retry_base INTEGER NOT NULL DEFAULT 0;
+    `,
+  },
 ];
 
 /** 当前代码期望的结构版本 */
