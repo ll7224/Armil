@@ -89,12 +89,15 @@ export class AgentRegistry {
    * 挑一个有空闲并发的 Agent；多个都空闲时取当前负载最低的，负载相同按配置顺序。
    * @param running 每个 Agent 当前在执行的阶段数（agentId → 数量）
    * @param engineUnavailable 引擎当前不可用的原因（例如没有 Docker 时 CLI 引擎不可用）；可用时返回 undefined
+   * @param usable 优先条件（例如厂商未被封禁、预算未耗尽）：有满足的 Agent 时只在其中挑，即使它们都在忙也等待，
+   *   不退而选会被模型代理拒绝的 Agent；都不满足时照常挑选，由模型代理给出拒绝原因
    */
   pick(
     capability: string,
     projectId: string,
     running: ReadonlyMap<string, number>,
     engineUnavailable: (engine: AgentEngine) => string | undefined = () => undefined,
+    usable: (agent: AgentConfig) => boolean = () => true,
   ): AgentPick {
     const eligible = this.eligible(capability, projectId);
     if (eligible.length === 0) {
@@ -103,7 +106,9 @@ export class AgentRegistry {
     const candidates = eligible.filter(agent => !engineUnavailable(agent.engine));
     // 合格 Agent 的引擎全都不可用：不降级到别的执行方式，直接说明原因
     if (candidates.length === 0) return { kind: 'none', reason: engineUnavailable(eligible[0].engine)! };
-    const free = candidates.filter(agent => (running.get(agent.id) ?? 0) < agent.maxConcurrency);
+    const preferred = candidates.filter(usable);
+    const pool = preferred.length > 0 ? preferred : candidates;
+    const free = pool.filter(agent => (running.get(agent.id) ?? 0) < agent.maxConcurrency);
     if (free.length === 0) return { kind: 'busy' };
     const load = (agent: AgentConfig) => (running.get(agent.id) ?? 0) / agent.maxConcurrency;
     const agent = free.reduce((best, candidate) => (load(candidate) < load(best) ? candidate : best));

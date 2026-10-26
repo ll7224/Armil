@@ -315,3 +315,48 @@ test('when the budget cannot cover classification, the stage pauses instead of f
   assert.match(stage.attentionReason, /预算已用尽/);
   assert.equal(upstream.requests.length, 0);
 });
+
+/** 同一能力的两个 Agent 分属不同厂商；openai 的排在前面，用来证明优先条件而非配置顺序决定挑选结果 */
+const twoTesters = [
+  { id: 'tester-openai', role: '测试员', capabilities: ['test', 'report'], engine: 'codex', provider: 'openai', model: 'gpt-test' },
+  { id: 'tester-anthropic', role: '测试员', capabilities: ['test', 'report'], engine: 'claude-code', provider: 'anthropic', model: 'claude-opus-5-5' },
+];
+
+test('registry: a usable agent is preferred; when the usable ones are busy the stage waits; with none usable picking is unchanged', () => {
+  const config = configWith(twoTesters);
+  const registry = new AgentRegistry(config.agents, config.projects);
+  const anthropicOnly = agent => agent.provider === 'anthropic';
+  assert.equal(registry.pick('test', 'sandbox-a', new Map()).agent.id, 'tester-openai');
+  assert.equal(registry.pick('test', 'sandbox-a', new Map(), undefined, anthropicOnly).agent.id, 'tester-anthropic');
+  assert.equal(registry.pick('test', 'sandbox-a', new Map([['tester-anthropic', 1]]), undefined, anthropicOnly).kind, 'busy');
+  assert.equal(registry.pick('test', 'sandbox-a', new Map(), undefined, () => false).agent.id, 'tester-openai');
+});
+
+test('retry eligibility passes when any eligible agent can call its model, and normal scheduling claims with that agent', async t => {
+  const dir = mkdtempSync(join(tmpdir(), 'agents-retry-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const { db } = openDatabase(join(dir, 'tc.db'));
+  t.after(() => db.close());
+  const config = configWith(twoTesters);
+  const store = new TaskStore(db);
+  const ledger = new BudgetLedger(db, config);
+  const scheduler = new TaskScheduler(store, createMockExecutor(1), config.projects, {
+    owner: 'core', agents: new AgentRegistry(config.agents, config.projects), leaseMs: 90_000, pollIntervalMs: 20,
+    retryBlockedReason: (project, agent) => ledger.retryBlockReason(project.id, agent.provider),
+  });
+  t.after(() => scheduler.stop());
+  const item = store.createWorkItem({ projectId: 'sandbox-a', template: 'standalone-test', title: 't', goal: 'g' });
+  const [stage] = store.listStageTasks(item.id);
+  store.claimStage(stage.id, 'old-core', 90_000, 'tester-openai');
+  store.markNeedsAttention(stage.id, 'old-core', '模型调用被封禁');
+
+  ledger.block('sandbox-a', 'openai', '无法计量');
+  assert.equal(scheduler.workItemControls(item.id).retry, true, 'the anthropic tester can still run it');
+  ledger.block('sandbox-a', 'anthropic', '无法计量');
+  assert.match(scheduler.workItemControls(item.id).reason, /模型调用仍被封禁/);
+  ledger.unblock('sandbox-a', 'anthropic');
+
+  await scheduler.controlWorkItem(item.id, 'retry', { stageId: stage.id, attempt: 1 }, 'admin');
+  await scheduler.runUntilIdle();
+  assert.equal(store.getStageTask(stage.id).agentId, 'tester-anthropic');
+});
