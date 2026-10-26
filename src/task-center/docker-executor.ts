@@ -98,6 +98,22 @@ export class DockerStageExecutor implements StageExecutor {
     this.commandFor = options.commandFor ?? workerCommand;
   }
 
+  /** 手动控制必须等旧容器真正退出，包含核心重启遗留的尝试；日志与 worktree 保留。 */
+  async ensureStopped(stage: StageTask): Promise<void> {
+    const labels = { 'agent-os.managed': 'true', 'agent-os.stage': stage.id };
+    const containers = await this.docker.findByLabel(labels);
+    for (const container of containers) {
+      if (container.state === 'exited' || container.state === 'dead') continue;
+      // 已创建但没能启动的容器 stop 后仍是 created，从未执行过，直接删除
+      const args = container.state === 'created' ? ['rm', '--force', container.id] : ['stop', '--time', '5', container.id];
+      const result = await this.docker.exec(args);
+      if (result.code !== 0) throw new Error(`无法停止旧容器：${(result.stderr ?? '').trim()}`);
+    }
+    if ((await this.docker.findByLabel(labels)).some(c => c.state !== 'exited' && c.state !== 'dead')) {
+      throw new Error('旧容器尚未退出，请稍后重试');
+    }
+  }
+
   /** 新建 worktree 并启动容器，然后跟随到容器结束 */
   async run(execution: StageExecution): Promise<StageResult> {
     const { workItem, stage, project, agent, modelAccess } = execution;

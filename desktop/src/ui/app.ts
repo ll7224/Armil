@@ -442,19 +442,24 @@ export class App {
     let decision: Decision | undefined;
     let more = 0;
     let blocked: string | undefined;
+    let controls: WorkItemDetail['controls'];
     if (selection?.kind === 'task') {
       const queue = this.decisionsFor(selection.id);
       decision = queue[0];
       more = queue.length - 1;
       const item = this.board.items.get(selection.id);
-      if (!decision && item?.status === 'needs_attention') {
-        const stage = item.stages.find(s => s.status === 'needs_attention');
-        blocked = stage?.attentionReason ?? '这个任务在等人处理。';
+      const itemControls = () => this.details.get(selection.id)?.detail.controls;
+      // 待人处理的任务总要显示；失败任务已结束，只有核心确认还能重试时才占用放行板
+      const blockedItem = item && !item.stoppedAt && (item.status === 'needs_attention' || (item.status === 'failed' && itemControls()?.retry));
+      if (!decision && blockedItem) {
+        const stage = item.stages.find(s => s.status === 'needs_attention' || s.status === 'failed');
+        blocked = stage?.attentionReason ?? stage?.error ?? '这个任务在等人处理。';
+        controls = itemControls();
       }
     } else if (selection?.kind === 'decision') {
       decision = this.decisions.find(d => `${d.kind}:${d.id}` === selection.key);
     }
-    const key = decision ? `${decision.kind}:${decision.id}` : '';
+    const key = decision ? `${decision.kind}:${decision.id}` : blocked && selection?.kind === 'task' ? `control:${selection.id}` : '';
     // 决定已从待办消失时仍播放落笔，但只显示属于当前任务或条目的反馈。
     const cleared = [...this.plates.entries()].find(([plateKey, state]) => state.cleared && (
       selection?.kind === 'task' ? state.workItemId === selection.id
@@ -462,7 +467,7 @@ export class App {
     ));
     const drawKey = cleared ? `cleared:${cleared[0]}` : key;
     const state = this.plates.get(key) ?? {};
-    const signature = `${drawKey}|${state.busy ? 1 : 0}|${state.error ?? ''}|${this.compact ? 1 : 0}|${more}|${blocked ?? ''}`;
+    const signature = `${drawKey}|${state.busy ? 1 : 0}|${state.error ?? ''}|${this.compact ? 1 : 0}|${more}|${blocked ?? ''}|${JSON.stringify(controls)}|${state.confirmStop ? 1 : 0}`;
     if (signature === this.drawnPlate) return;
     this.drawnPlate = signature;
     this.root.querySelector('.pane')?.classList.toggle('has-plate', Boolean(cleared || decision || blocked));
@@ -471,7 +476,7 @@ export class App {
       return;
     }
     if (!decision) {
-      slot.innerHTML = blocked ? blockedPlate(blocked) : '';
+      slot.innerHTML = blocked ? blockedPlate(blocked, controls, state, this.compact) : '';
       return;
     }
     slot.innerHTML = decision.kind === 'intake' ? intakePlate(decision, state, this.compact) : plate(decision, state, this.compact, more);
@@ -548,6 +553,7 @@ export class App {
   private bind(): void {
     this.root.addEventListener('click', event => void this.onClick(event));
     this.root.addEventListener('submit', event => void this.onSubmit(event));
+    this.root.addEventListener('input', event => this.rememberNote(event.target as HTMLTextAreaElement));
     window.addEventListener('keydown', event => this.onKey(event));
   }
 
@@ -585,6 +591,8 @@ export class App {
       await deleteToken(this.client.baseUrl);
       return this.onSignOut();
     }
+    const control = hit<HTMLButtonElement>('[data-control]');
+    if (control) return this.controlTask(control.dataset.control!, control.closest<HTMLElement>('[data-recovery]')!);
     const act = hit<HTMLButtonElement>('[data-act]');
     if (act) {
       const form = act.closest<HTMLFormElement>('[data-plate]')!;
@@ -676,6 +684,49 @@ export class App {
       this.renderPlate();
     } catch (failure) {
       this.plates.set(key, { error: `没能提交：${(failure as Error).message}` });
+      this.renderPlate();
+    }
+  }
+
+  /** 受阻放行板的处理说明随输入记下：后台事件让放行板重画时，不冲掉正在填写的内容 */
+  private rememberNote(target: HTMLTextAreaElement): void {
+    if (target.name !== 'note' || !target.closest?.('[data-recovery]') || this.selection?.kind !== 'task') return;
+    const key = `control:${this.selection.id}`;
+    this.plates.set(key, { ...this.plates.get(key), note: target.value });
+  }
+
+  private async controlTask(action: string, form: HTMLElement): Promise<void> {
+    if (this.compact || this.selection?.kind !== 'task') return;
+    const id = this.selection.id;
+    const key = `control:${id}`;
+    if (this.plates.get(key)?.busy) return;
+    if (action === 'refresh') { await this.loadDetail(id); return; }
+    const controls = this.details.get(id)?.detail.controls;
+    if (!controls) return;
+    const note = form.querySelector<HTMLTextAreaElement>('textarea[name=note]')?.value.trim() || undefined;
+    if (action === 'confirm-stop' || action === 'cancel-stop') {
+      this.plates.set(key, { confirmStop: action === 'confirm-stop', note });
+      this.renderPlate();
+      return;
+    }
+    if (action !== 'retry' && action !== 'stop') return;
+    if ((action === 'retry' && !controls.retry) || (action === 'stop' && (!controls.stop || !this.plates.get(key)?.confirmStop))) return;
+    this.plates.set(key, { busy: true, note });
+    this.renderPlate();
+    try {
+      const detail = await this.client.controlWorkItem(id, action, { stageId: controls.stageId, attempt: controls.attempt, note });
+      // 保留已加载的时间线，等 loadDetail 换成新的，避免详情里的时间线闪一下
+      this.details.set(id, { ...this.details.get(id), detail });
+      this.plates.set(key, { cleared: action === 'retry' ? '已重新排队，保留原任务历史' : '已停止工作项', workItemId: id });
+      this.renderPlate();
+      await this.loadDetail(id);
+      await new Promise(resolve => setTimeout(resolve, 900));
+      this.plates.delete(key);
+      await this.refreshDecisions();
+      this.renderPlate();
+    } catch (error) {
+      this.plates.set(key, { error: (error as Error).message, note });
+      await this.loadDetail(id);
       this.renderPlate();
     }
   }

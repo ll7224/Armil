@@ -62,6 +62,10 @@ export class CoreClient {
     return this.request(`/api/v1/work-items/${encodeURIComponent(id)}/events`);
   }
 
+  controlWorkItem(id: string, action: 'retry' | 'stop', input: { stageId: string; attempt: number; note?: string }): Promise<WorkItemDetail> {
+    return this.request(`/api/v1/work-items/${encodeURIComponent(id)}/${action}`, { method: 'POST', body: JSON.stringify(input) });
+  }
+
   /** 项目用量；global 为所有项目合计，用于侧栏底部的累计花费 */
   usage(projectId: string): Promise<{ spentUsd: number; global: { limitUsd: number | null; spentUsd: number } }> {
     return this.request(`/api/v1/projects/${encodeURIComponent(projectId)}/usage`);

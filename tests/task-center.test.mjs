@@ -576,7 +576,7 @@ test('a stage interrupted too many times stops retrying', async t => {
   assert.match(store.getStageTask(stage.id).attentionReason, /超过自动重试上限 3/);
 });
 
-test('core lock: a live core blocks a second one; a dead or stale one is taken over', t => {
+test('core lock: a live same-host core blocks takeover even after heartbeat expiry; a dead one is taken over', t => {
   const { db } = openDatabase(tempDbPath(t));
   t.after(() => db.close());
   let now = 10_000;
@@ -604,6 +604,9 @@ test('core lock: a live core blocks a second one; a dead or stale one is taken o
 
   alive.add(222);
   now += leaseMs + 1;                               // core-b hung: alive but no heartbeat
+  assert.throws(() => lockAs('core-c', 333).acquire(), /另一个任务中心核心正在使用/);
+  assert.equal(b.lock.heartbeat(), true, 'a delayed core still owns the lock');
+  alive.delete(222);
   assert.deepEqual(lockAs('core-c', 333).acquire(), { previousOwner: 'core-b' });
 });
 

@@ -8,7 +8,9 @@
 import { readFileSync } from 'node:fs';
 import { createServer, type IncomingMessage, type RequestListener, type Server, type ServerResponse } from 'node:http';
 import { createServer as createHttpsServer } from 'node:https';
-import { buildOpenApiDocument, CandidateDecisionSchema, ClarificationAnswerSchema, EscalationDecisionSchema, GateDecisionSchema, NewWorkItemSchema, ThresholdConfirmSchema } from './api-contract.js';
+import { buildOpenApiDocument, WorkItemControlSchema, CandidateDecisionSchema, ClarificationAnswerSchema, EscalationDecisionSchema, GateDecisionSchema, NewWorkItemSchema, ThresholdConfirmSchema } from './api-contract.js';
+import { WorkItemControlError } from './work-item-control.js';
+import type { TaskScheduler } from './scheduler.js';
 import { bearerToken, type AdminTokenStore } from './auth.js';
 import type { BudgetLedger } from './budget.js';
 import { MODEL_PROVIDERS, type ModelProvider, type ProjectConfig, type TaskCenterConfig } from './config.js';
@@ -50,6 +52,7 @@ export interface TaskCenterApiDeps {
   syncIssues?: (projectId: string) => Promise<void>;
   /** SSE 心跳间隔（毫秒），防止代理或浏览器因空闲断开；默认 15 秒 */
   heartbeatMs?: number;
+  controls?: Pick<TaskScheduler, 'workItemControls' | 'controlWorkItem'>;
 }
 
 /** 携带 HTTP 状态码的业务错误，由路由统一转成 `{ error }` 响应 */
@@ -205,6 +208,7 @@ export function createTaskCenterHandler(deps: TaskCenterApiDeps): RequestListene
       networkDenials: store.listNetworkDenials(id),
       ...(diffSummary ? { diffSummary } : {}),
       cleanups: store.listCleanups({ workItemId: id }),
+      controls: deps.controls?.workItemControls(id),
     };
   };
 
@@ -401,6 +405,16 @@ export function createTaskCenterHandler(deps: TaskCenterApiDeps): RequestListene
       }
       throw new HttpError(405, '不支持的请求方法');
     }
+    const control = /^\/api\/v1\/work-items\/([^/]+)\/(retry|stop)$/.exec(path);
+    if (control) {
+      if (method !== 'POST') throw new HttpError(405, '不支持的请求方法');
+      if (!deps.controls) throw new HttpError(503, '该核心未启用任务控制');
+      const parsed = WorkItemControlSchema.safeParse(await readJson(req));
+      if (!parsed.success) throw new HttpError(400, parsed.error.issues.map(issue => issue.message).join('；'));
+      const id = decodeURIComponent(control[1]);
+      await deps.controls.controlWorkItem(id, control[2] as 'retry' | 'stop', parsed.data, ADMIN_ACTOR);
+      return send(res, 200, workItemView(id));
+    }
     const history = /^\/api\/v1\/work-items\/([^/]+)\/events$/.exec(path);
     if (history && method === 'GET') {
       const id = decodeURIComponent(history[1]);
@@ -436,7 +450,7 @@ export function createTaskCenterHandler(deps: TaskCenterApiDeps): RequestListene
     }
     route(req, res).catch(error => {
       if (res.headersSent) return void res.destroy();
-      if (error instanceof HttpError) return send(res, error.status, { error: error.message });
+      if (error instanceof HttpError || error instanceof WorkItemControlError) return send(res, error.status, { error: error.message });
       console.error('[task-center] 请求处理失败', error);
       send(res, 500, { error: '内部错误' });
     });

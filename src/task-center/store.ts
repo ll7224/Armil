@@ -8,6 +8,7 @@
  */
 import { createHash, randomUUID } from 'node:crypto';
 import type { DatabaseSync } from 'node:sqlite';
+import { isBlockedStage, isBlockedStatus, WorkItemControlError, type WorkItemControlAction, type WorkItemControlInput } from './work-item-control.js';
 import type { Classification } from './classifier.js';
 import type { IssueScore } from './intake.js';
 import {
@@ -24,7 +25,7 @@ import {
  * - pending：已发布，尚无阶段被认领
  * - running：至少一个阶段开始执行
  * - needs_attention：某阶段待人处理（重启无法确认结果、预算耗尽等），不会自动推进
- * - completed / failed：终态
+ * - completed：完成；failed：失败（未被管理员停止且未进入清理时可手动重试）
  */
 export type WorkItemStatus = 'pending' | 'running' | 'needs_attention' | 'completed' | 'failed';
 
@@ -34,7 +35,7 @@ export type WorkItemStatus = 'pending' | 'running' | 'needs_attention' | 'comple
  * - ready：可被认领
  * - claimed：已被某核心认领、执行中（受租约保护）
  * - needs_attention：待人处理，原因见 attentionReason
- * - completed / failed：终态
+ * - completed：完成；failed：失败（未被管理员停止且未进入清理时可手动重试）
  */
 export type StageTaskStatus = 'blocked' | 'ready' | 'claimed' | 'needs_attention' | 'completed' | 'failed';
 
@@ -456,6 +457,7 @@ export type TaskEvent =
   | { seq: number; type: 'gate.updated'; createdAt: string; payload: { gate: GateApproval } }
   | { seq: number; type: 'artifact.updated'; createdAt: string; payload: { artifact: ProductArtifact } }
   | { seq: number; type: 'candidate.updated'; createdAt: string; payload: { candidate: IssueCandidate } }
+  | { seq: number; type: 'work_item.controlled'; createdAt: string; payload: { workItemId: string; stageId: string; attempt: number; action: WorkItemControlAction; actor: string; note?: string } }
   | { seq: number; type: 'intake.updated'; createdAt: string; payload: { intake: IntakeState } };
 
 export type TaskEventType = TaskEvent['type'];
@@ -587,6 +589,11 @@ function toNotification(row: Row): Notification {
 }
 
 /** 数据库行 → CleanupTask */
+/** 尚未到期的 worktree 删除登记：清理扫描只执行到期的条目，磁盘超限时也会先把到期时间提前到当前，因此它一定还没开始执行 */
+function isRevocableCleanup(cleanup: CleanupTask, now: string): boolean {
+  return cleanup.kind === 'remove_worktrees' && cleanup.status === 'pending' && cleanup.dueAt > now;
+}
+
 function toCleanup(row: Row): CleanupTask {
   return {
     key: row.key as string,
@@ -691,6 +698,77 @@ export class TaskStore {
   getStageTask(id: string): StageTask | undefined {
     const row = this.db.prepare('SELECT * FROM stage_tasks WHERE id = ?').get(id) as Row | undefined;
     return row ? toStageTask(row) : undefined;
+  }
+
+  /** 只允许处理当前受阻阶段，不允许把审批、已停止任务或运行中的租约当作重试入口。 */
+  blockedStage(workItemId: string, input: WorkItemControlInput): StageTask {
+    const item = this.getWorkItem(workItemId);
+    if (!item) throw new WorkItemControlError(404, '工作项不存在');
+    if (item.stoppedAt || !isBlockedStatus(item.status)) {
+      throw new WorkItemControlError(409, '任务已不在可处理的受阻状态，请刷新后重试');
+    }
+    const stages = this.listStageTasks(workItemId);
+    const stage = stages.find(s => s.status !== 'completed');
+    if (!stage || stage.id !== input.stageId || stage.attempts !== input.attempt || !isBlockedStage(stage)
+      || stages.some(s => s.status === 'claimed')) {
+      throw new WorkItemControlError(409, '阶段或执行尝试已变化，请刷新后重试');
+    }
+    return stage;
+  }
+
+  retryBlockReason(stage: StageTask): string | undefined {
+    const id = stage.workItemId;
+    if (this.listGates({ workItemId: id, status: 'pending' }).length) return '请先处理待定门禁审批';
+    if (this.listEscalations({ workItemId: id, status: 'pending' }).length) return '请先处理越界请求';
+    if (this.listArtifacts({ workItemId: id }).some(a => a.kind === 'clarification' && a.status === 'pending')) return '请先回答澄清问题';
+    // 结束后清理扫描会给 worktree 登记延期删除；尚未到期的这一条可以随重试撤销，其余清理（含已到期、可能正在执行的）不能回退
+    const now = new Date(this.now()).toISOString();
+    if (this.listCleanups({ workItemId: id }).some(c => !isRevocableCleanup(c, now))) return '任务已进入清理流程，无法安全重试；请重新发布任务';
+    return undefined;
+  }
+
+  /** 执行器确认旧尝试已退出后调用；状态、审计事件与停止标记在同一事务提交。 */
+  controlWorkItem(workItemId: string, action: WorkItemControlAction, input: WorkItemControlInput, actor: string): WorkItem {
+    const at = new Date(this.now()).toISOString();
+    this.transaction(() => {
+      const stage = this.blockedStage(workItemId, input);
+      if (action === 'retry') {
+        const reason = this.retryBlockReason(stage);
+        if (reason) throw new WorkItemControlError(409, reason);
+        this.db.prepare(`UPDATE stage_tasks SET status = 'ready', owner = NULL, lease_expires_at = NULL,
+          attention_reason = NULL, waiting_reason = NULL, error = NULL, result = NULL, updated_at = ? WHERE id = ?`).run(at, stage.id);
+        // 撤销未到期的 worktree 删除，并丢弃旧 diff 摘要，任务再次结束时按新提交重新登记
+        this.db.prepare(`DELETE FROM cleanup_tasks WHERE work_item_id = ? AND kind = 'remove_worktrees' AND status = 'pending' AND due_at > ?`)
+          .run(workItemId, at);
+        this.db.prepare('DELETE FROM work_item_diffs WHERE work_item_id = ?').run(workItemId);
+        this.appendEvent('stage_task.updated', { stageTask: this.getStageTask(stage.id)! }, at);
+        this.setWorkItemStatus(workItemId, 'running', at);
+      } else {
+        const reason = `管理员停止了任务${input.note ? `：${input.note}` : ''}`;
+        for (const pending of this.listStageTasks(workItemId).filter(s => s.status !== 'completed')) {
+          this.db.prepare(`UPDATE stage_tasks SET status = 'failed', owner = NULL, lease_expires_at = NULL,
+            attention_reason = NULL, waiting_reason = NULL, error = ?, updated_at = ? WHERE id = ?`).run(reason, at, pending.id);
+          this.appendEvent('stage_task.updated', { stageTask: this.getStageTask(pending.id)! }, at);
+        }
+        for (const gate of this.listGates({ workItemId }).filter(g => g.status === 'pending' || g.status === 'approved')) {
+          this.db.prepare(`UPDATE gate_approvals SET status = 'superseded', decision_note = ?, decided_at = ? WHERE id = ?`)
+            .run(reason, at, gate.id);
+          this.appendEvent('gate.updated', { gate: this.getGate(gate.id)! }, at);
+        }
+        for (const escalation of this.listEscalations({ workItemId, status: 'pending' })) {
+          this.db.prepare(`UPDATE escalations SET status = 'rejected', decision_note = ?, decided_at = ? WHERE id = ?`)
+            .run(reason, at, escalation.id);
+          this.appendEvent('escalation.updated', { escalation: this.getEscalation(escalation.id)! }, at);
+        }
+        for (const artifact of this.listArtifacts({ workItemId }).filter(a => a.status === 'pending')) {
+          this.db.prepare(`UPDATE product_artifacts SET status = 'superseded' WHERE id = ?`).run(artifact.id);
+          this.appendEvent('artifact.updated', { artifact: this.getArtifact(artifact.id)! }, at);
+        }
+        this.stopWorkItem(workItemId, reason, at);
+      }
+      this.appendEvent('work_item.controlled', { workItemId, stageId: stage.id, attempt: stage.attempts, action, actor, ...(input.note ? { note: input.note } : {}) }, at);
+    });
+    return this.getWorkItem(workItemId)!;
   }
 
   /**
@@ -1933,6 +2011,7 @@ export class TaskStore {
       SELECT * FROM events
       WHERE COALESCE(
         json_extract(payload, '$.workItem.id'),
+        json_extract(payload, '$.workItemId'),
         json_extract(payload, '$.stageTask.workItemId'),
         json_extract(payload, '$.escalation.workItemId'),
         json_extract(payload, '$.gate.workItemId'),

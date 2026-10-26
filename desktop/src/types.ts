@@ -30,6 +30,8 @@ export interface WorkItem {
   background?: string;
   status: WorkItemStatus;
   repairRounds?: number;
+  stoppedAt?: string;
+  stopReason?: string;
   pullRequest?: { number: number; url: string; headSha: string; mergedSha?: string; previewUrl?: string };
   /** 管理员批准的方案（产品产物 id） */
   approvedPlanId?: string;
@@ -47,6 +49,7 @@ export type BoardItem = WorkItem & { stages: StageTask[] };
 export interface WorkItemDetail extends BoardItem {
   /** 被管理员停止或拒绝时的原因 */
   stopReason?: string;
+  controls?: { stageId: string; attempt: number; retry: boolean; stop: boolean; reason?: string };
   gates: GateApproval[];
   escalations: Escalation[];
   artifacts: ProductArtifact[];
@@ -63,7 +66,7 @@ export type TaskEvent =
   | { seq: number; type: 'work_item.created'; payload: { workItem: WorkItem; stages: StageTask[] } }
   | { seq: number; type: 'work_item.updated'; payload: { workItem: WorkItem } }
   | { seq: number; type: 'stage_task.updated'; payload: { stageTask: StageTask } }
-  | { seq: number; type: 'escalation.updated' | 'gate.updated' | 'artifact.updated' | 'candidate.updated' | 'intake.updated'; payload: unknown };
+  | { seq: number; type: 'escalation.updated' | 'gate.updated' | 'artifact.updated' | 'candidate.updated' | 'intake.updated' | 'work_item.controlled'; payload: unknown };
 
 /** Issue 候选（建议区只用到这些字段） */
 export interface IssueCandidate {

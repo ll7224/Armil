@@ -133,6 +133,8 @@ export function applyTestVerdict(result: StageResult): StageResult {
 }
 
 export interface StageExecutor {
+  /** 手动重试/停止前确认旧 Worker 已退出；不得把查询失败视为已退出。 */
+  ensureStopped?(stage: StageTask, agent?: AgentConfig): Promise<void>;
   /** 执行阶段并返回结果；抛错视为阶段失败 */
   run(execution: StageExecution): Promise<StageResult>;
   /** 核心重启或租约过期后，判断上一次尝试如何收尾 */
@@ -266,6 +268,11 @@ export function createMockExecutor(stepDelayMs?: number): StageExecutor {
 export class RoutingExecutor implements StageExecutor {
   /** @param byEngine core 为核心内置步骤的执行器，按阶段能力分派（deliver、ci）；缺少时对应阶段失败并说明原因 */
   constructor(private readonly byEngine: { direct: StageExecutor; cli: StageExecutor; core?: Record<string, StageExecutor> }) {}
+
+  async ensureStopped(stage: StageTask, agent?: AgentConfig): Promise<void> {
+    if (agent?.engine === 'core' || agent?.engine === 'direct') return;
+    await this.byEngine.cli.ensureStopped?.(stage, agent);
+  }
 
   private target(agent: AgentConfig, stage: StageTask): StageExecutor {
     if (agent.engine === 'core') {

@@ -24,6 +24,8 @@ export interface PlateState {
   busy?: boolean;
   error?: string;
   cleared?: string;
+  confirmStop?: boolean;
+  note?: string;
 }
 
 /** 红笔落笔：放行成功后在放行板上画一道 */
@@ -63,15 +65,20 @@ export function clearedPlate(message: string): string {
   return `<section class="plate is-cleared" aria-live="polite"><p class="plate-title">${esc(message)}</p>${GREASE_STROKE}</section>`;
 }
 
-/**
- * 执行受阻：任务转为待人处理，但没有可在桌面端作出的决定（例如预算耗尽、阶段失败后待人查看）。
- * 核心目前没有重试或停止单个阶段的接口，这里如实说明原因，不提供按钮。
- */
-export function blockedPlate(reason: string): string {
-  return `<section class="plate is-readonly" aria-live="polite">
+/** 受阻阶段的手动控制；资格由核心返回，紧凑模式只读。 */
+export function blockedPlate(reason: string, controls?: WorkItemDetail['controls'], state: PlateState = {}, compact = false): string {
+  const disabled = state.busy ? ' disabled' : '';
+  const actions = !compact && controls ? `<label class="plate-note"><span>处理说明（可选）</span><textarea name="note" rows="2"${disabled}>${esc(state.note ?? '')}</textarea></label>
+    ${state.confirmStop ? `<p class="plate-hint">停止后不能重试此任务。已推送、合并或触发的发布不会撤销；未合并的草稿 PR 将进入清理流程。</p>
+      <div class="plate-actions"><button type="button" class="btn-grease" data-control="stop"${disabled}>确认停止工作项</button><button type="button" class="btn-plate" data-control="cancel-stop"${disabled}>返回</button></div>`
+      : `<div class="plate-actions"><button type="button" class="btn-grease" data-control="retry"${disabled || (!controls.retry ? ' disabled' : '')}>重试当前阶段</button><button type="button" class="btn-plate" data-control="confirm-stop"${disabled || (!controls.stop ? ' disabled' : '')}>停止工作项</button><button type="button" class="btn-plate" data-control="refresh"${disabled}>刷新条件</button></div>`}` : '';
+  return `<section class="plate${compact ? ' is-readonly' : ''}" aria-live="polite" data-recovery>
     <header class="plate-head"><h2 class="plate-title">需要你处理</h2></header>
     <div class="plate-body prose">${esc(reason)}</div>
-    <p class="plate-hint">桌面端暂不支持直接重试或停止这一步；按上面的原因处理后，可重新发布任务。</p>
+    ${controls?.reason ? `<p class="plate-hint">${esc(controls.reason)}</p>` : ''}
+    ${state.error ? `<p class="plate-error" role="alert">${esc(state.error)}</p>` : ''}
+    ${compact ? '<p class="plate-hint">拉宽窗口后在这里处理。</p>' : !controls ? '<p class="plate-hint">当前核心未提供可用操作，请刷新任务详情。</p>' : '<p class="plate-hint">重试保留历史与审批；已触发的发布只重新核验，不再次触发。</p>'}
+    ${actions}
   </section>`;
 }
 

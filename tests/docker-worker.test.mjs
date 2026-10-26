@@ -527,3 +527,23 @@ test('the development test stage refuses to run on a commit other than the one t
   assert.match(result.needsAttention, /测试要检验的提交 ffffffff 与工作项分支当前提交 [0-9a-f]{8} 不一致/);
   assert.deepEqual(await docker.findByLabel({ 'agent-os.work-item': item.id }), [], 'no container was started');
 });
+
+test('manual retry after core restart stops an orphan worker before creating another attempt', needsDocker, async t => {
+  const h = harness(t, { mode: 'wait' });
+  t.after(() => h.db.close());
+  const item = publish(h.store, t);
+  h.scheduler.start();
+  const stage = await until(() => h.store.listStageTasks(item.id).find(s => s.status === 'claimed'));
+  await until(async () => (await docker.findByLabel({ 'agent-os.stage': stage.id })).some(c => c.state === 'running'));
+  await h.scheduler.stop(); // shutdown detaches the container.
+  h.store.markNeedsAttention(stage.id, 'core-1', '自动接续次数已达上限');
+  const next = harness(t, { dataDir: h.data, dbPath: join(h.data, 'tc.db'), owner: 'core-2' });
+  t.after(() => next.db.close());
+  await next.scheduler.controlWorkItem(item.id, 'retry', { stageId: stage.id, attempt: 1 }, 'admin');
+  const old = await docker.findByLabel({ 'agent-os.stage': stage.id });
+  assert.ok(old.every(c => c.state === 'exited' || c.state === 'dead'), 'no old writer remains when retry is accepted');
+  await next.scheduler.runUntilIdle();
+  assert.equal(next.store.getStageTask(stage.id).attempts, 2);
+  assert.equal(next.store.getWorkItem(item.id).status, 'completed');
+  assert.ok(await readStageLog(h.data, stage, 1), 'old attempt log remains readable');
+});

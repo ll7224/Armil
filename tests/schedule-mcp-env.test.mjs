@@ -12,7 +12,7 @@ import { CodexAdapter } from '../src/cli/codex-adapter.ts';
 // Uses the installed Codex transport without starting a model turn or creating
 // a real schedule. Removing MCP environment forwarding must break this test.
 for (const resume of [false, true]) {
-  test(`schedule MCP receives runtime context (${resume ? 'resume' : 'new'})`, { timeout: 45000 }, async () => {
+  test(`schedule MCP receives runtime context (${resume ? 'resume' : 'new'})`, { timeout: 120000 }, async () => {
     const requests = [];
     const api = createServer(async (req, res) => {
       let body = '';
@@ -66,16 +66,17 @@ for (const resume of [false, true]) {
         if (message.error) waiter.reject(new Error(JSON.stringify(message.error)));
         else waiter.resolve(message.result);
       });
-      const rpc = (method, params) => new Promise((resolve, reject) => {
+      // 首次列出 MCP 状态要等 agent_os 服务经 tsx 冷启动，完整测试并发时可能超过 15 秒。
+      const rpc = (method, params, timeoutMs = 15000) => new Promise((resolve, reject) => {
         const id = ++nextId;
-        const timer = setTimeout(() => { pending.delete(id); reject(new Error(`Timed out: ${method}`)); }, 15000);
+        const timer = setTimeout(() => { pending.delete(id); reject(new Error(`Timed out: ${method}`)); }, timeoutMs);
         pending.set(id, { resolve, reject, timer });
         child.stdin.write(JSON.stringify({ id, method, params }) + '\n');
       });
       await rpc('initialize', { clientInfo: { name: 'schedule-env-test', version: '1' }, capabilities: { experimentalApi: true, requestAttestation: false } });
       child.stdin.write(JSON.stringify({ method: 'initialized' }) + '\n');
       const { thread } = await rpc('thread/start', { cwd, ephemeral: true });
-      await rpc('mcpServerStatus/list', { threadId: thread.id });
+      await rpc('mcpServerStatus/list', { threadId: thread.id }, 60000);
       const result = await rpc('mcpServer/tool/call', {
         threadId: thread.id, server: 'agent_os', tool: 'schedule_manage', arguments: { action: 'list' },
       });

@@ -254,3 +254,39 @@ test('one database snapshot per day, never more than the retention limit', async
   assert.ok(db.prepare('SELECT COUNT(*) AS n FROM work_items').get());
   db.close();
 });
+
+test('manual stop of a blocked task reuses PR cleanup and branch retention', async t => {
+  const h = harness(t);
+  const item = h.store.createWorkItem({ projectId: 'demo', template: 'development', title: '受阻任务', goal: 'g' });
+  const [stage] = h.store.listStageTasks(item.id);
+  h.store.claimStage(stage.id, 'core', 90000);
+  h.store.markNeedsAttention(stage.id, 'core', '预算不足');
+  h.store.setPullRequest(item.id, { number: 77, url: 'https://gh/pull/77', branch: `agent-os/${item.id}`, headSha: 'h' });
+  h.host.prs.set(77, { number: 77, state: 'open', merged: false, draft: true, headSha: 'h' });
+  h.store.controlWorkItem(item.id, 'stop', { stageId: stage.id, attempt: 1, note: '不再推进' }, 'admin');
+  await h.service.sweep();
+  assert.equal(h.host.prs.get(77).state, 'closed');
+  assert.equal(h.host.calls.comments.length, 1);
+  assert.equal(h.store.getCleanup(`delete_branch:${item.id}`).status, 'pending');
+  h.advance(7 * DAY + 1);
+  await h.service.sweep();
+  assert.deepEqual(h.host.calls.deletes, [`agent-os/${item.id}`]);
+});
+
+test('retention does not schedule worktree deletion if a failed task resumes while diff is collected', async t => {
+  const h = harness(t);
+  const item = h.store.createWorkItem({ projectId: 'demo', template: 'standalone-test', title: 'retry', goal: 'g' });
+  const [stage] = h.store.listStageTasks(item.id);
+  h.store.claimStage(stage.id, 'core', 90000);
+  h.store.failStage(stage.id, 'core', 'failed');
+  await h.withCode(item);
+  const record = h.service.recordDiff.bind(h.service);
+  h.service.recordDiff = async current => {
+    await record(current);
+    h.store.controlWorkItem(item.id, 'retry', { stageId: stage.id, attempt: 1 }, 'admin');
+  };
+  await h.service.sweep();
+  assert.equal(h.store.getWorkItem(item.id).status, 'running');
+  assert.equal(h.store.getCleanup(`remove_worktrees:${item.id}`), undefined);
+  assert.ok(existsSync(h.workspaces.worktreeDir(item.id)));
+});

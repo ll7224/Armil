@@ -277,6 +277,15 @@ export const CleanupTaskSchema = z.object({
   updatedAt: z.string(),
 }).meta({ id: 'CleanupTask' });
 
+export const WorkItemControlSchema = z.object({
+  stageId: z.string().min(1),
+  attempt: z.number().int().nonnegative(),
+  note: z.string().trim().max(2000).optional(),
+}).strict().meta({ id: 'WorkItemControl' });
+export const WorkItemControlsSchema = z.object({
+  stageId: z.string(), attempt: z.number().int(), retry: z.boolean(), stop: z.boolean(), reason: z.string().optional(),
+}).meta({ id: 'WorkItemControls' });
+
 /** 工作项详情：带全部阶段、越界请求、门禁审批与网络拒绝记录 */
 export const WorkItemDetailSchema = WorkItemSchema.extend({
   stages: z.array(StageTaskSchema),
@@ -286,6 +295,7 @@ export const WorkItemDetailSchema = WorkItemSchema.extend({
   networkDenials: z.array(NetworkDenialSchema),
   diffSummary: DiffSummarySchema.optional().describe('工作项结束后记录；worktree 删除后仍可查看'),
   cleanups: z.array(CleanupTaskSchema),
+  controls: WorkItemControlsSchema.optional(),
 }).meta({ id: 'WorkItemDetail' });
 
 export const ProjectSummarySchema = z.object({
@@ -350,6 +360,7 @@ export const TaskEventSchema = z.discriminatedUnion('type', [
   z.object({ seq: z.number().int(), type: z.literal('gate.updated'), createdAt: z.string(), payload: z.object({ gate: GateApprovalSchema }) }),
   z.object({ seq: z.number().int(), type: z.literal('artifact.updated'), createdAt: z.string(), payload: z.object({ artifact: ProductArtifactSchema }) }),
   z.object({ seq: z.number().int(), type: z.literal('candidate.updated'), createdAt: z.string(), payload: z.object({ candidate: IssueCandidateSchema }) }),
+  z.object({ seq: z.number().int(), type: z.literal('work_item.controlled'), createdAt: z.string(), payload: z.object({ workItemId: z.string(), stageId: z.string(), attempt: z.number().int(), action: z.enum(['retry', 'stop']), actor: z.string(), note: z.string().optional() }) }),
   z.object({ seq: z.number().int(), type: z.literal('intake.updated'), createdAt: z.string(), payload: z.object({ intake: IntakeStateSchema }) }),
 ]).meta({ id: 'TaskEvent' });
 
@@ -367,7 +378,7 @@ export const ResetEventSchema = z.object({
 
 /** 写入 components.schemas 的全部结构，顺序即文档中的顺序 */
 const SCHEMAS = [
-  ErrorSchema, NewWorkItemSchema, WorkItemSchema, StageTaskSchema, WorkItemDetailSchema,
+  WorkItemControlSchema, WorkItemControlsSchema, ErrorSchema, NewWorkItemSchema, WorkItemSchema, StageTaskSchema, WorkItemDetailSchema,
   ProjectSummarySchema, SnapshotSchema, ProjectUsageSchema, StageLogSchema, TokenSchema,
   EscalationSchema, NetworkDenialSchema, EscalationDecisionSchema, GateApprovalSchema, GateDecisionSchema,
   ProductArtifactSchema, ClarificationAnswerSchema, CandidateScoreSchema, IssueCandidateSchema, CandidateDecisionSchema,
@@ -383,7 +394,7 @@ const errors = {
   401: { description: '缺少或无效的管理员令牌', ...json('Error') },
 };
 
-const REQUEST_SCHEMAS = new Set<z.ZodType>([NewWorkItemSchema, EscalationDecisionSchema, GateDecisionSchema, ClarificationAnswerSchema, CandidateDecisionSchema, ThresholdConfirmSchema]);
+const REQUEST_SCHEMAS = new Set<z.ZodType>([WorkItemControlSchema, NewWorkItemSchema, EscalationDecisionSchema, GateDecisionSchema, ClarificationAnswerSchema, CandidateDecisionSchema, ThresholdConfirmSchema]);
 
 function componentSchemas(): Record<string, unknown> {
   // Requests are described as clients send them (defaults optional), responses as the core returns them.
@@ -578,6 +589,17 @@ export function buildOpenApiDocument(version: string): Record<string, unknown> {
           responses: { 200: { description: '详情', ...json('WorkItemDetail') }, 401: errors[401], 404: { description: '不存在', ...json('Error') } },
         },
       },
+      ...Object.fromEntries(['retry', 'stop'].map(action => [`/api/v1/work-items/{id}/${action}`, {
+        post: {
+          summary: action === 'retry' ? '重试当前受阻阶段（新尝试，保留历史与审批）' : '停止受阻工作项（不撤销已发生的外部操作）',
+          parameters: [{ name: 'id', in: 'path', required: true, schema: { type: 'string' } }],
+          requestBody: { required: true, ...json('WorkItemControl') },
+          responses: { 200: { description: '更新后的详情', ...json('WorkItemDetail') }, ...errors,
+            404: { description: '工作项不存在', ...json('Error') },
+            409: { description: '状态已变化、等待审批或前置条件未满足', ...json('Error') },
+            503: { description: '核心未启用任务控制', ...json('Error') } },
+        },
+      }])),
       '/api/v1/work-items/{id}/events': {
         get: {
           summary: '工作项的事件历史（任务详情时间线）',
