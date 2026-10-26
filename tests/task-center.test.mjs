@@ -5,7 +5,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { openDatabase, LATEST_SCHEMA_VERSION, MIGRATIONS } from '../src/task-center/db.ts';
-import { CoreLock } from '../src/task-center/core-lock.ts';
+import { CoreLock, processStartedAt } from '../src/task-center/core-lock.ts';
 import { AgentRegistry } from '../src/task-center/agents.ts';
 import { TaskStore } from '../src/task-center/store.ts';
 import { TaskScheduler } from '../src/task-center/scheduler.ts';
@@ -608,6 +608,34 @@ test('core lock: a live same-host core blocks takeover even after heartbeat expi
   assert.equal(b.lock.heartbeat(), true, 'a delayed core still owns the lock');
   alive.delete(222);
   assert.deepEqual(lockAs('core-c', 333).acquire(), { previousOwner: 'core-b' });
+});
+
+test('core lock: a same-host pid reused by an unrelated process is taken over; an unreadable start keeps the lock', t => {
+  const { db } = openDatabase(tempDbPath(t));
+  t.after(() => db.close());
+  // Every core runs under this process's pid and it stays alive, as in a container where each core is PID 1.
+  const pid = process.pid;
+  const started = new Map([[pid, 'boot-a:100']]);
+  const lockAs = owner => new CoreLock(db, owner, leaseMs, () => 10_000, () => true, pid => started.get(pid));
+
+  assert.deepEqual(lockAs('core-a').acquire(), {});
+  assert.equal(db.prepare('SELECT process_started FROM core_lock').get().process_started, 'boot-a:100');
+  assert.throws(() => lockAs('core-b').acquire(), /另一个任务中心核心正在使用/, 'the same process still holds it');
+
+  started.set(pid, 'boot-b:100');                     // rebooted or new container: same pid, different process
+  assert.deepEqual(lockAs('core-b').acquire(), { previousOwner: 'core-a' });
+
+  started.delete(pid);                                // start time unreadable: cannot prove reuse
+  assert.throws(() => lockAs('core-c').acquire(), /另一个任务中心核心正在使用/);
+  db.prepare('UPDATE core_lock SET process_started = NULL').run();
+  started.set(pid, 'boot-c:100');                     // lock written by an older version without a start time
+  assert.throws(() => lockAs('core-c').acquire(), /另一个任务中心核心正在使用/);
+});
+
+test('process start identity is readable for this process and missing for an absent pid', () => {
+  assert.ok(processStartedAt(process.pid));
+  assert.equal(processStartedAt(process.pid), processStartedAt(process.pid));
+  assert.equal(processStartedAt(2 ** 22 + 12345), undefined);
 });
 
 test('migration v3 keeps existing work items and stages', t => {
