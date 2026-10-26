@@ -76,6 +76,7 @@ export function blockedPlate(reason: string, controls?: WorkItemDetail['controls
     <header class="plate-head"><h2 class="plate-title">需要你处理</h2></header>
     <div class="plate-body prose">${esc(reason)}</div>
     ${controls?.reason ? `<p class="plate-hint">${esc(controls.reason)}</p>` : ''}
+    ${controls?.exitUnconfirmed ? `<p class="plate-hint">上次没能确认旧 Worker 已退出：${esc(controls.exitUnconfirmed)}。恢复 Docker 后再操作。</p>` : ''}
     ${state.error ? `<p class="plate-error" role="alert">${esc(state.error)}</p>` : ''}
     ${compact ? '<p class="plate-hint">拉宽窗口后在这里处理。</p>' : !controls ? '<p class="plate-hint">当前核心未提供可用操作，请刷新任务详情。</p>' : '<p class="plate-hint">重试保留历史与审批；已触发的发布只重新核验，不再次触发。</p>'}
     ${actions}

@@ -233,3 +233,11 @@ test('a successful control keeps the loaded timeline until the detail reloads', 
   t.mock.timers.tick(900);
   await operation;
 });
+
+test('the blocked plate explains an unconfirmed worker exit while keeping the buttons usable', async () => {
+  const { blockedPlate } = await import('../desktop/src/ui/detail.ts');
+  const html = blockedPlate('执行受阻', { stageId: 's', attempt: 1, retry: true, stop: true, exitUnconfirmed: '查询容器失败：daemon down' });
+  assert.match(html, /没能确认旧 Worker 已退出：查询容器失败：daemon down/);
+  assert.doesNotMatch(html, /data-control="retry" disabled/);
+  assert.doesNotMatch(html, /data-control="confirm-stop" disabled/);
+});

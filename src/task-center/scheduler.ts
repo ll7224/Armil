@@ -92,6 +92,8 @@ export class TaskScheduler {
   /** 正在核对中的中断认领，防止两轮 tick 重复核对同一阶段 */
   private readonly recovering = new Set<string>();
   private readonly controls = new Set<string>();
+  /** 阶段 id → 最近一次重试 / 停止时没能确认旧 Worker 退出的原因，确认成功后清除 */
+  private readonly exitUnconfirmed = new Map<string, string>();
   /** 下一轮从哪个项目开始找就绪阶段（轮转指针） */
   private nextProject = 0;
   private timer?: NodeJS.Timeout;
@@ -131,7 +133,11 @@ export class TaskScheduler {
     if (!item || item.stoppedAt || !stage || !isBlockedStatus(item.status) || !isBlockedStage(stage)) return undefined;
     const busy = this.controls.has(workItemId) || this.runs.has(stage.id) || this.recovering.has(stage.id);
     const reason = busy ? '旧执行正在退出或核对，请稍后重试' : this.retryReason(stage);
-    return { stageId: stage.id, attempt: stage.attempts, retry: !reason, stop: !busy, ...(reason ? { reason } : {}) };
+    const unconfirmed = this.exitUnconfirmed.get(stage.id);
+    return {
+      stageId: stage.id, attempt: stage.attempts, retry: !reason, stop: !busy,
+      ...(reason ? { reason } : {}), ...(unconfirmed ? { exitUnconfirmed: unconfirmed } : {}),
+    };
   }
 
   private retryReason(stage: StageTask): string | undefined {
@@ -157,8 +163,13 @@ export class TaskScheduler {
         const reason = this.retryReason(stage);
         if (reason) throw new WorkItemControlError(409, reason);
       }
-      try { await this.executor.ensureStopped?.(stage, stage.agentId ? this.options.agents.get(stage.agentId) : undefined); }
-      catch (error) { throw new WorkItemControlError(409, `旧执行未确认退出：${(error as Error).message}`); }
+      try {
+        await this.executor.ensureStopped?.(stage, stage.agentId ? this.options.agents.get(stage.agentId) : undefined);
+        this.exitUnconfirmed.delete(stage.id);
+      } catch (error) {
+        this.exitUnconfirmed.set(stage.id, (error as Error).message);
+        throw new WorkItemControlError(409, `旧执行未确认退出：${(error as Error).message}；恢复 Docker 后再操作`);
+      }
       // 等待容器期间审批或预算可能变化，提交前再校验；事务内再次核对阶段/尝试。
       if (this.stopping) throw new WorkItemControlError(409, '核心正在停止，请稍后重试');
       if (action === 'retry') {

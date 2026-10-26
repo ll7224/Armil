@@ -16,6 +16,8 @@ export interface WorkItemControls {
   retry: boolean;
   stop: boolean;
   reason?: string;
+  /** 上一次操作没能确认旧 Worker 已退出的原因（例如 Docker 不可用）；按钮仍可用，恢复后再操作即可 */
+  exitUnconfirmed?: string;
 }
 /** 工作项与阶段共用的「受阻」状态：待人处理或失败 */
 export const isBlockedStatus = (status: string) => status === 'needs_attention' || status === 'failed';

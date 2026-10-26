@@ -284,6 +284,7 @@ export const WorkItemControlSchema = z.object({
 }).strict().meta({ id: 'WorkItemControl' });
 export const WorkItemControlsSchema = z.object({
   stageId: z.string(), attempt: z.number().int(), retry: z.boolean(), stop: z.boolean(), reason: z.string().optional(),
+  exitUnconfirmed: z.string().optional().describe('上一次重试或停止没能确认旧 Worker 已退出的原因；恢复执行环境后可再次操作'),
 }).meta({ id: 'WorkItemControls' });
 
 /** 工作项详情：带全部阶段、越界请求、门禁审批与网络拒绝记录 */
