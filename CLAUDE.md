@@ -53,7 +53,7 @@
 - `src/task-center/executor.ts` — 阶段执行器：经 `runCli` 执行，含回放 Claude 事件流的模拟 CLI；`inspectInterrupted` 判定中断的尝试应重跑、回填还是待人处理（有副作用的执行器默认待人处理）
 - `src/task-center/work-item-control.ts` — 受阻任务控制的动作、版本输入与业务错误；API 经调度器确认旧执行退出、事务内再次核对阶段与尝试，重试不绕过待定决定，停止复用既有清理。使用说明见 `docs/blocked-task-controls.md`。
 - `src/task-center/scheduler.ts` — 调度循环：项目间轮转认领、全局与项目并发上限、按 1/3 租约周期续租、失去租约即中止；每轮先核对中断的认领（他人持有或租约过期）再填充空位；中断的自动重试上限只统计最近一次手动重试（`retry_base`）之后的尝试
-- `src/task-center/agents.ts` — Agent 注册表：按阶段能力与项目挑选有空闲并发的 Agent，没有合格 Agent 时给出可展示的原因
+- `src/task-center/agents.ts` — Agent 注册表：按阶段能力与项目挑选有空闲并发的 Agent，优先选厂商未被封禁、预算未耗尽的（这些都在忙时等待，都不可用时照常挑选、由模型代理拒绝），没有合格 Agent 时给出可展示的原因
 - `src/task-center/intake.ts` — GitHub Issue 收录：按项目周期增量同步（游标 + 「平台 + 仓库 id + 编号」唯一），来源授权（维护者或可信标签）与源版本摘要；评分 Agent（direct）经模型代理评分（只衡量价值，清晰度与可行性不计入分数）、费用计入项目预算，同一源版本同一轮只评一次；来源获准且达到阈值自动生成工作项（含糊的先进产品阶段），其余进建议区；开工后来源变化只打「来源已更新」标记；新项目先进影子模式（只评分、不自动准入，按管理员的批准 / 拒绝统计各阈值的误放与漏放，达到天数或候选数后确认阈值，或跳过直接用配置阈值）
 - `src/task-center/classifier.ts` — 手动任务分类：direct 引擎经模型代理用官方 SDK（结构化输出）判断类型与清晰度，模板由核心按确定性规则选定并追加后续阶段
 - `src/task-center/docker.ts` — Docker 命令行封装：运行时与镜像自检、带标签后台启动容器、跟随日志、按标签查找

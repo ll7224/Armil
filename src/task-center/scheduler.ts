@@ -43,7 +43,10 @@ export interface SchedulerOptions {
   engineUnavailable?: (engine: AgentEngine) => string | undefined;
   /** tick 内部异常回调（例如数据库错误），用于日志 */
   onError?: (error: unknown) => void;
-  /** 手动重试的预算/封禁检查；正常调度仍由模型代理执行最终准入。 */
+  /**
+   * Agent 当前能否调用模型的快速检查（厂商封禁、预算）。手动重试据此判断资格，正常调度据此优先挑可用厂商的 Agent；
+   * 最终准入仍由模型代理执行。
+   */
   retryBlockedReason?: (project: ProjectConfig, agent: AgentConfig) => string | undefined;
 }
 
@@ -146,11 +149,17 @@ export class TaskScheduler {
     const item = this.store.getWorkItem(stage.workItemId)!;
     const project = this.projects.find(p => p.id === item.projectId);
     if (!project) return '项目已不在核心配置中';
-    // 检查资格而非当前并发；繁忙的合格 Agent 可以正常排队。
-    const pick = this.options.agents.pick(stage.capability, project.id, new Map(), this.options.engineUnavailable);
+    // 检查资格而非当前并发；繁忙的合格 Agent 可以正常排队。任意一个合格 Agent 可用即可重试，都不可用时给出挑中者的原因
+    const pick = this.options.agents.pick(stage.capability, project.id, new Map(), this.options.engineUnavailable, this.usableFor(project));
     if (pick.kind === 'none') return pick.reason;
     if (pick.kind === 'picked') return this.options.retryBlockedReason?.(project, pick.agent);
     return undefined;
+  }
+
+  /** 挑选 Agent 时的优先条件：模型调用的快速检查能通过 */
+  private usableFor(project: ProjectConfig): (agent: AgentConfig) => boolean {
+    const check = this.options.retryBlockedReason;
+    return check ? agent => !check(project, agent) : () => true;
   }
 
   async controlWorkItem(workItemId: string, action: WorkItemControlAction, input: WorkItemControlInput, actor: string): Promise<void> {
@@ -241,7 +250,7 @@ export class TaskScheduler {
       if (this.runningIn(project.id) >= project.maxConcurrency) continue;
       for (const ready of this.store.listReadyStages(project.id)) {
         if (this.controls.has(ready.workItemId)) continue;
-        const pick = agents.pick(ready.capability, project.id, agentLoad, this.options.engineUnavailable);
+        const pick = agents.pick(ready.capability, project.id, agentLoad, this.options.engineUnavailable, this.usableFor(project));
         if (pick.kind === 'none') {
           this.store.setWaitingReason(ready.id, pick.reason);
           continue;
