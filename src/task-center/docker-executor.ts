@@ -100,6 +100,9 @@ export class DockerStageExecutor implements StageExecutor {
 
   /** 手动控制必须等旧容器真正退出，包含核心重启遗留的尝试；日志与 worktree 保留。 */
   async ensureStopped(stage: StageTask): Promise<void> {
+    // 执行记录先于 docker run 落盘，本次尝试没有记录说明从未启动过容器（例如准备 worktree 或核对提交时就受阻）；
+    // 较早的尝试只有在容器已退出或已不存在时才会开启新尝试，因此无需查询 Docker，Docker 不可用时也能停止
+    if (!(await this.loadRecord(stage))) return;
     const labels = { 'agent-os.managed': 'true', 'agent-os.stage': stage.id };
     const containers = await this.docker.findByLabel(labels);
     for (const container of containers) {

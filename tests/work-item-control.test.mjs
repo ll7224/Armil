@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { openDatabase } from '../src/task-center/db.ts';
@@ -15,6 +15,15 @@ import { DockerStageExecutor } from '../src/task-center/docker-executor.ts';
 import { RoutingExecutor } from '../src/task-center/executor.ts';
 import { ProductFlowExecutor } from '../src/task-center/product.ts';
 import { CoreClient } from '../desktop/src/api.ts';
+
+/** 在临时数据目录写入某次尝试的执行记录，模拟容器曾经启动过 */
+function attemptDir(t, stage = { id: 'stage', attempts: 1 }) {
+  const dataDir = mkdtempSync(join(tmpdir(), 'item-control-data-'));
+  t.after(() => rmSync(dataDir, { recursive: true, force: true }));
+  mkdirSync(join(dataDir, 'attempts', stage.id), { recursive: true });
+  writeFileSync(join(dataDir, 'attempts', stage.id, `attempt-${stage.attempts}.json`), JSON.stringify({ container: `aos-${stage.id}` }));
+  return dataDir;
+}
 
 function harness(t, { executor: supplied, budgetCheck = false } = {}) {
   const dir = mkdtempSync(join(tmpdir(), 'item-control-'));
@@ -106,6 +115,30 @@ test('stop failure leaves task blocked; budget/usage blocks cannot be bypassed b
   assert.equal(c.store.getStageTask(stage.id).status, 'needs_attention');
 });
 
+test('an attempt that never started a container stops without querying Docker', async t => {
+  const docker = { findByLabel: async () => { throw new Error('daemon down'); }, exec: async () => { throw new Error('must not run docker'); } };
+  const worker = new DockerStageExecutor({ dataDir: attemptDir(t, { id: 'other', attempts: 1 }), worker: {}, docker });
+  await worker.ensureStopped({ id: 'stage', attempts: 1 });
+  await worker.ensureStopped({ id: 'stage', attempts: 0 });
+  await assert.rejects(worker.ensureStopped({ id: 'other', attempts: 1 }), /daemon down/);
+});
+
+test('an unconfirmed worker exit is reported in controls and cleared once confirmed', async t => {
+  let fail = true;
+  const c = harness(t, { executor: { run: async () => ({ output: 'ok' }), inspectInterrupted: async () => ({ kind: 'restart' }), ensureStopped: async () => { if (fail) throw new Error('查询容器失败：daemon down'); } } });
+  const { item, input } = c.blocked();
+  await assert.rejects(c.scheduler.controlWorkItem(item.id, 'stop', input, 'admin'), /旧执行未确认退出.*恢复 Docker 后再操作/);
+  const controls = c.scheduler.workItemControls(item.id);
+  assert.equal(controls.stop, true, 'the button stays usable so the admin can try again after Docker recovers');
+  assert.equal(controls.retry, true);
+  assert.equal(controls.exitUnconfirmed, '查询容器失败：daemon down');
+  const { client } = await c.api();
+  assert.equal(WorkItemDetailSchema.parse(await client.workItem(item.id)).controls.exitUnconfirmed, '查询容器失败：daemon down');
+  fail = false;
+  await c.scheduler.controlWorkItem(item.id, 'stop', input, 'admin');
+  assert.ok(c.store.getWorkItem(item.id).stoppedAt);
+});
+
 test('pending gates/escalations/clarification cannot be bypassed; stop closes pending decisions', async t => {
   for (const kind of ['gate', 'escalation', 'clarification']) {
     const c = harness(t);
@@ -176,31 +209,31 @@ test('a failed task keeps retry while its worktree removal is only scheduled, an
   assert.equal(c.store.getDiffSummary(item.id), undefined);
 });
 
-test('Docker removes a container that was created but never started instead of waiting for it to exit', async () => {
+test('Docker removes a container that was created but never started instead of waiting for it to exit', async t => {
   const calls = [];
   let containers = [{ id: 'old', state: 'created' }];
   const docker = {
     findByLabel: async () => containers,
     exec: async args => { calls.push(args); if (args[0] === 'rm') containers = []; return { code: 0 }; },
   };
-  await new DockerStageExecutor({ dataDir: '/tmp', worker: {}, docker }).ensureStopped({ id: 'stage' });
+  await new DockerStageExecutor({ dataDir: attemptDir(t), worker: {}, docker }).ensureStopped({ id: 'stage', attempts: 1 });
   assert.deepEqual(calls, [['rm', '--force', 'old']]);
 });
 
-test('Docker confirms only labeled old containers stopped and propagates daemon errors through wrappers', async () => {
+test('Docker confirms only labeled old containers stopped and propagates daemon errors through wrappers', async t => {
   const calls = [];
   let state = 'running';
   const docker = {
     findByLabel: async labels => { calls.push(labels); return [{ id: 'old', state }]; },
     exec: async args => { calls.push(args); state = 'exited'; return { code: 0 }; },
   };
-  const worker = new DockerStageExecutor({ dataDir: '/tmp', worker: {}, docker });
+  const worker = new DockerStageExecutor({ dataDir: attemptDir(t), worker: {}, docker });
   const wrapped = new ProductFlowExecutor({}, new RoutingExecutor({ cli: worker, direct: worker }));
-  await wrapped.ensureStopped({ id: 'stage' });
+  await wrapped.ensureStopped({ id: 'stage', attempts: 1 });
   assert.deepEqual(calls[0], { 'agent-os.managed': 'true', 'agent-os.stage': 'stage' });
   assert.deepEqual(calls[1], ['stop', '--time', '5', 'old']);
   docker.findByLabel = async () => { throw new Error('daemon down'); };
-  await assert.rejects(wrapped.ensureStopped({ id: 'stage' }), /daemon down/);
+  await assert.rejects(wrapped.ensureStopped({ id: 'stage', attempts: 1 }), /daemon down/);
 });
 
 test('core and direct controls do not require Docker; a budget change during exit confirmation is rechecked', async t => {

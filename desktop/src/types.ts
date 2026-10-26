@@ -49,7 +49,7 @@ export type BoardItem = WorkItem & { stages: StageTask[] };
 export interface WorkItemDetail extends BoardItem {
   /** 被管理员停止或拒绝时的原因 */
   stopReason?: string;
-  controls?: { stageId: string; attempt: number; retry: boolean; stop: boolean; reason?: string };
+  controls?: { stageId: string; attempt: number; retry: boolean; stop: boolean; reason?: string; exitUnconfirmed?: string };
   gates: GateApproval[];
   escalations: Escalation[];
   artifacts: ProductArtifact[];
