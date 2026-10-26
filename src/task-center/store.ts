@@ -8,7 +8,7 @@
  */
 import { createHash, randomUUID } from 'node:crypto';
 import type { DatabaseSync } from 'node:sqlite';
-import { isBlockedStage, WorkItemControlError, type WorkItemControlAction, type WorkItemControlInput } from './work-item-control.js';
+import { isBlockedStage, isBlockedStatus, WorkItemControlError, type WorkItemControlAction, type WorkItemControlInput } from './work-item-control.js';
 import type { Classification } from './classifier.js';
 import type { IssueScore } from './intake.js';
 import {
@@ -589,6 +589,11 @@ function toNotification(row: Row): Notification {
 }
 
 /** 数据库行 → CleanupTask */
+/** 尚未到期的 worktree 删除登记：清理扫描只执行到期的条目，磁盘超限时也会先把到期时间提前到当前，因此它一定还没开始执行 */
+function isRevocableCleanup(cleanup: CleanupTask, now: string): boolean {
+  return cleanup.kind === 'remove_worktrees' && cleanup.status === 'pending' && cleanup.dueAt > now;
+}
+
 function toCleanup(row: Row): CleanupTask {
   return {
     key: row.key as string,
@@ -699,7 +704,7 @@ export class TaskStore {
   blockedStage(workItemId: string, input: WorkItemControlInput): StageTask {
     const item = this.getWorkItem(workItemId);
     if (!item) throw new WorkItemControlError(404, '工作项不存在');
-    if (item.stoppedAt || !['needs_attention', 'failed'].includes(item.status)) {
+    if (item.stoppedAt || !isBlockedStatus(item.status)) {
       throw new WorkItemControlError(409, '任务已不在可处理的受阻状态，请刷新后重试');
     }
     const stages = this.listStageTasks(workItemId);
@@ -716,7 +721,9 @@ export class TaskStore {
     if (this.listGates({ workItemId: id, status: 'pending' }).length) return '请先处理待定门禁审批';
     if (this.listEscalations({ workItemId: id, status: 'pending' }).length) return '请先处理越界请求';
     if (this.listArtifacts({ workItemId: id }).some(a => a.kind === 'clarification' && a.status === 'pending')) return '请先回答澄清问题';
-    if (this.listCleanups({ workItemId: id }).length) return '任务已进入清理流程，无法安全重试；请重新发布任务';
+    // 结束后清理扫描会给 worktree 登记延期删除；尚未到期的这一条可以随重试撤销，其余清理（含已到期、可能正在执行的）不能回退
+    const now = new Date(this.now()).toISOString();
+    if (this.listCleanups({ workItemId: id }).some(c => !isRevocableCleanup(c, now))) return '任务已进入清理流程，无法安全重试；请重新发布任务';
     return undefined;
   }
 
@@ -730,7 +737,10 @@ export class TaskStore {
         if (reason) throw new WorkItemControlError(409, reason);
         this.db.prepare(`UPDATE stage_tasks SET status = 'ready', owner = NULL, lease_expires_at = NULL,
           attention_reason = NULL, waiting_reason = NULL, error = NULL, result = NULL, updated_at = ? WHERE id = ?`).run(at, stage.id);
-        this.db.prepare('UPDATE work_items SET ended_at = NULL WHERE id = ?').run(workItemId);
+        // 撤销未到期的 worktree 删除，并丢弃旧 diff 摘要，任务再次结束时按新提交重新登记
+        this.db.prepare(`DELETE FROM cleanup_tasks WHERE work_item_id = ? AND kind = 'remove_worktrees' AND status = 'pending' AND due_at > ?`)
+          .run(workItemId, at);
+        this.db.prepare('DELETE FROM work_item_diffs WHERE work_item_id = ?').run(workItemId);
         this.appendEvent('stage_task.updated', { stageTask: this.getStageTask(stage.id)! }, at);
         this.setWorkItemStatus(workItemId, 'running', at);
       } else {

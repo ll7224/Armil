@@ -202,3 +202,34 @@ test('stop requires confirmation and the control request retains the original ta
   t.mock.timers.tick(900);
   await operation;
 });
+
+test('failed tasks take the plate only while the core allows retry; a typed note survives a background redraw', async t => {
+  const { app, slot } = await decisionHarness(t, { kind: 'task', id: 'a' }, []);
+  const stages = [{ status: 'failed', error: 'exit 137' }];
+  app.board.items.set('a', { status: 'failed', stages });
+  app.details = new Map([['a', { detail: { controls: { stageId: 'sa', attempt: 1, retry: false, stop: true, reason: '已进入清理' } } }]]);
+  app.renderPlate();
+  assert.equal(slot.innerHTML, '');
+  app.details.set('a', { detail: { controls: { stageId: 'sa', attempt: 1, retry: true, stop: true } } });
+  app.renderPlate();
+  assert.match(slot.innerHTML, /exit 137/);
+  app.rememberNote({ name: 'note', value: '已换镜像', closest: () => ({}) });
+  app.details.set('a', { detail: { controls: { stageId: 'sa', attempt: 1, retry: true, stop: false, reason: '旧执行正在退出' } } });
+  app.renderPlate();
+  assert.match(slot.innerHTML, /旧执行正在退出/);
+  assert.match(slot.innerHTML, /<textarea name="note"[^>]*>已换镜像<\/textarea>/);
+});
+
+test('a successful control keeps the loaded timeline until the detail reloads', async t => {
+  const { app, form } = await decisionHarness(t, { kind: 'task', id: 'a' }, []);
+  const timeline = { entries: [{ text: '旧记录' }], truncated: false };
+  app.details = new Map([['a', { detail: { controls: { stageId: 'sa', attempt: 1, retry: true, stop: true } }, timeline }]]);
+  app.board.items.set('a', { status: 'needs_attention', stages: [] });
+  app.client.controlWorkItem = async () => ({ id: 'a', status: 'running' });
+  const operation = app.controlTask('retry', form);
+  await Promise.resolve();
+  await Promise.resolve();
+  assert.equal(app.details.get('a').timeline, timeline);
+  t.mock.timers.tick(900);
+  await operation;
+});

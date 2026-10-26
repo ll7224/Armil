@@ -448,10 +448,13 @@ export class App {
       decision = queue[0];
       more = queue.length - 1;
       const item = this.board.items.get(selection.id);
-      if (!decision && item && !item.stoppedAt && ['needs_attention', 'failed'].includes(item.status)) {
+      const itemControls = () => this.details.get(selection.id)?.detail.controls;
+      // 待人处理的任务总要显示；失败任务已结束，只有核心确认还能重试时才占用放行板
+      const blockedItem = item && !item.stoppedAt && (item.status === 'needs_attention' || (item.status === 'failed' && itemControls()?.retry));
+      if (!decision && blockedItem) {
         const stage = item.stages.find(s => s.status === 'needs_attention' || s.status === 'failed');
         blocked = stage?.attentionReason ?? stage?.error ?? '这个任务在等人处理。';
-        controls = this.details.get(selection.id)?.detail.controls;
+        controls = itemControls();
       }
     } else if (selection?.kind === 'decision') {
       decision = this.decisions.find(d => `${d.kind}:${d.id}` === selection.key);
@@ -550,6 +553,7 @@ export class App {
   private bind(): void {
     this.root.addEventListener('click', event => void this.onClick(event));
     this.root.addEventListener('submit', event => void this.onSubmit(event));
+    this.root.addEventListener('input', event => this.rememberNote(event.target as HTMLTextAreaElement));
     window.addEventListener('keydown', event => this.onKey(event));
   }
 
@@ -684,6 +688,13 @@ export class App {
     }
   }
 
+  /** 受阻放行板的处理说明随输入记下：后台事件让放行板重画时，不冲掉正在填写的内容 */
+  private rememberNote(target: HTMLTextAreaElement): void {
+    if (target.name !== 'note' || !target.closest?.('[data-recovery]') || this.selection?.kind !== 'task') return;
+    const key = `control:${this.selection.id}`;
+    this.plates.set(key, { ...this.plates.get(key), note: target.value });
+  }
+
   private async controlTask(action: string, form: HTMLElement): Promise<void> {
     if (this.compact || this.selection?.kind !== 'task') return;
     const id = this.selection.id;
@@ -704,7 +715,8 @@ export class App {
     this.renderPlate();
     try {
       const detail = await this.client.controlWorkItem(id, action, { stageId: controls.stageId, attempt: controls.attempt, note });
-      this.details.set(id, { detail });
+      // 保留已加载的时间线，等 loadDetail 换成新的，避免详情里的时间线闪一下
+      this.details.set(id, { ...this.details.get(id), detail });
       this.plates.set(key, { cleared: action === 'retry' ? '已重新排队，保留原任务历史' : '已停止工作项', workItemId: id });
       this.renderPlate();
       await this.loadDetail(id);

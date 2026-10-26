@@ -6,7 +6,7 @@
  * 2. 再按项目轮转填补空闲槽位，同时受项目级与全局并发上限约束；
  * 3. 每个运行中的阶段按租约 1/3 周期续租，续租失败（被接管）立即中止执行。
  */
-import { WorkItemControlError, type WorkItemControlAction, type WorkItemControlInput, type WorkItemControls } from './work-item-control.js';
+import { isBlockedStage, isBlockedStatus, WorkItemControlError, type WorkItemControlAction, type WorkItemControlInput, type WorkItemControls } from './work-item-control.js';
 import type { AgentRegistry } from './agents.js';
 import type { AgentConfig, AgentEngine, ProjectConfig } from './config.js';
 import type { ModelAccess, StageExecutor, StopReason } from './executor.js';
@@ -128,8 +128,7 @@ export class TaskScheduler {
   workItemControls(workItemId: string): WorkItemControls | undefined {
     const item = this.store.getWorkItem(workItemId);
     const stage = this.store.listStageTasks(workItemId).find(s => s.status !== 'completed');
-    if (!item || item.stoppedAt || !stage || !['needs_attention', 'failed'].includes(item.status)
-      || !['needs_attention', 'failed'].includes(stage.status)) return undefined;
+    if (!item || item.stoppedAt || !stage || !isBlockedStatus(item.status) || !isBlockedStage(stage)) return undefined;
     const busy = this.controls.has(workItemId) || this.runs.has(stage.id) || this.recovering.has(stage.id);
     const reason = busy ? '旧执行正在退出或核对，请稍后重试' : this.retryReason(stage);
     return { stageId: stage.id, attempt: stage.attempts, retry: !reason, stop: !busy, ...(reason ? { reason } : {}) };

@@ -17,4 +17,6 @@ export interface WorkItemControls {
   stop: boolean;
   reason?: string;
 }
-export const isBlockedStage = (stage: StageTask) => stage.status === 'needs_attention' || stage.status === 'failed';
+/** 工作项与阶段共用的「受阻」状态：待人处理或失败 */
+export const isBlockedStatus = (status: string) => status === 'needs_attention' || status === 'failed';
+export const isBlockedStage = (stage: StageTask) => isBlockedStatus(stage.status);

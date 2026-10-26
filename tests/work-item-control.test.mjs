@@ -163,6 +163,30 @@ test('tasks already in cleanup cannot resume but can stop', async t => {
   assert.ok(c.store.getWorkItem(item.id).stoppedAt);
 });
 
+test('a failed task keeps retry while its worktree removal is only scheduled, and retry revokes it', async t => {
+  const c = harness(t);
+  const { item, input } = c.blocked({ failed: true });
+  const later = new Date(Date.now() + 3 * 86_400_000).toISOString();
+  c.store.scheduleCleanup({ workItemId: item.id, kind: 'remove_worktrees', dueAt: later });
+  c.store.recordDiffSummary({ workItemId: item.id, branch: 'agent-os/x', base: 'a', head: 'b', commits: [], files: [], stat: '' });
+  assert.equal(c.scheduler.workItemControls(item.id).retry, true);
+  await c.scheduler.controlWorkItem(item.id, 'retry', input, 'admin');
+  assert.equal(c.store.getWorkItem(item.id).status, 'running');
+  assert.deepEqual(c.store.listCleanups({ workItemId: item.id }), []);
+  assert.equal(c.store.getDiffSummary(item.id), undefined);
+});
+
+test('Docker removes a container that was created but never started instead of waiting for it to exit', async () => {
+  const calls = [];
+  let containers = [{ id: 'old', state: 'created' }];
+  const docker = {
+    findByLabel: async () => containers,
+    exec: async args => { calls.push(args); if (args[0] === 'rm') containers = []; return { code: 0 }; },
+  };
+  await new DockerStageExecutor({ dataDir: '/tmp', worker: {}, docker }).ensureStopped({ id: 'stage' });
+  assert.deepEqual(calls, [['rm', '--force', 'old']]);
+});
+
 test('Docker confirms only labeled old containers stopped and propagates daemon errors through wrappers', async () => {
   const calls = [];
   let state = 'running';
