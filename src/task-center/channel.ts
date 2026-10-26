@@ -49,7 +49,7 @@ export interface FeishuChannelOptions {
 const HEADER_COLORS: Record<NotificationKind, string> = { decision: 'orange', failed: 'red', budget: 'purple', released: 'green' };
 
 /**
- * 飞书交互式卡片：标题、正文、项目，以及「在指挥台打开」按钮与深链接原文（按钮打不开时可复制）。
+ * 飞书交互式卡片：标题、正文、项目，以及「在偃师中打开」按钮与深链接原文（按钮打不开时可复制）。
  * 飞书不处理卡片按钮里的 agent-os:// 自定义协议链接（点击无反应），有核心地址时按钮改指向核心的跳转页，由浏览器唤起桌面端。
  * @param openBaseUrl 核心对浏览器的访问地址；缺省时按钮直接用深链接
  */
@@ -63,7 +63,7 @@ export function feishuCard(event: ChannelEvent, openBaseUrl?: string): Record<st
     elements: [
       { tag: 'markdown', content: `${event.body}\n\n**项目**：${event.projectName}` },
       ...(event.link ? [
-        { tag: 'action', actions: [{ tag: 'button', text: { tag: 'plain_text', content: '在指挥台打开' }, type: 'primary', multi_url: { url: buttonUrl, pc_url: buttonUrl, android_url: '', ios_url: '' } }] },
+        { tag: 'action', actions: [{ tag: 'button', text: { tag: 'plain_text', content: '在偃师中打开' }, type: 'primary', multi_url: { url: buttonUrl, pc_url: buttonUrl, android_url: '', ios_url: '' } }] },
         { tag: 'note', elements: [{ tag: 'plain_text', content: event.link }] },
       ] : []),
     ],

@@ -1924,6 +1924,31 @@ export class TaskStore {
     }) as TaskEvent);
   }
 
+  /**
+   * 某个工作项的最近 limit 条事件，按序号升序返回：工作项本身、阶段、越界请求、门禁、产品产物，以及准入它的候选。
+   * 事件内容里都带着所属工作项 id，按 JSON 字段筛选；事件表受保留数限制，最多上万行，整表扫描可以接受。
+   */
+  listWorkItemEvents(workItemId: string, limit = 2000): TaskEvent[] {
+    const rows = this.db.prepare(`
+      SELECT * FROM events
+      WHERE COALESCE(
+        json_extract(payload, '$.workItem.id'),
+        json_extract(payload, '$.stageTask.workItemId'),
+        json_extract(payload, '$.escalation.workItemId'),
+        json_extract(payload, '$.gate.workItemId'),
+        json_extract(payload, '$.artifact.workItemId'),
+        json_extract(payload, '$.candidate.workItemId')
+      ) = ?
+      ORDER BY seq DESC LIMIT ?
+    `).all(workItemId, limit) as Row[];
+    return rows.reverse().map(row => ({
+      seq: row.seq as number,
+      type: row.type as TaskEventType,
+      createdAt: row.created_at as string,
+      payload: JSON.parse(row.payload as string),
+    }) as TaskEvent);
+  }
+
   /** 只保留最新的 keep 条事件；返回删除条数 */
   pruneEvents(keep: number): number {
     const { changes } = this.db.prepare('DELETE FROM events WHERE seq <= ?').run(this.latestEventSeq() - keep);
