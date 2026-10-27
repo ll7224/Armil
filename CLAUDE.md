@@ -88,7 +88,7 @@
 - `scripts/acceptance/invariants.ts` / `audit.ts` — 事后审计：回放认领事件、核对外部操作与通知，查询 GitHub 上每个工作项分支的 PR 数与发布工作流运行次数
 
 ### 6. 偃师桌面端 (`desktop/`，Tauri 2，pnpm workspace 包 `agent-os-desktop`；产品事实见 `desktop/PRODUCT.md`，视觉系统见 `desktop/DESIGN.md`)
-- `desktop/src-tauri/src/lib.rs` — Rust 外壳：`save_token` / `load_token` / `delete_token` 读写 macOS 钥匙串（服务名 `agent-os.task-center`，账户为核心地址），`detect_local_cli` 只检查本机 `claude` / `codex` 可执行文件路径（不读凭证、不执行）；注册 deep-link 插件，`tauri.conf.json` 声明 `agent-os` 协议（打包后写入 Info.plist，`tauri dev` 下 macOS 不会路由该协议）
+- `desktop/src-tauri/src/lib.rs` — Rust 外壳：`save_token` / `load_token` / `delete_token` 读写 macOS 钥匙串（服务名 `agent-os.task-center`，账户为核心地址），`detect_local_cli`（`local_cli.rs`）查找本机 `claude` / `codex` 并按白名单读取 `~/.claude/settings.json`、`~/.codex/config.toml` 中的非机密项（地址、凭证种类、Key 变量名、模型、协议），凭证的值不出 Rust、含凭证的地址与额外请求头整项不导入；注册 deep-link 插件，`tauri.conf.json` 声明 `agent-os` 协议（打包后写入 Info.plist，`tauri dev` 下 macOS 不会路由该协议）
 - `desktop/src/credentials.ts` — 令牌只进钥匙串（浏览器调试时只留内存），核心地址存 localStorage
 - `desktop/src/api.ts` — 核心管理 API 客户端（Bearer 令牌）：健康检查、项目、快照、工作项详情与事件历史、用量、发布工作项与各类决定、接入配置读写与仓库访问检查
 - `desktop/src/sse.ts` — 用 fetch 读 SSE（EventSource 不能带 Authorization 头）与增量帧解析
@@ -101,7 +101,8 @@
 - `desktop/src/inbox.ts` — 待我决定的分组纯函数：门禁 → 越界请求 → 待澄清 → 执行受阻（待人处理却没有可作出的决定）→ 影子模式 → 建议区
 - `desktop/src/main.ts` — 入口：有令牌进主界面，否则连接画面；深链接在主界面就绪前先记下
 - `desktop/src/ui/app.ts` — 主界面（三栏：导航与项目 / 进程单架 / 展开的进程单）：实时数据驱动、按区域重画（放行板只在所代表的决定变化时重画，不冲掉正在填写的内容）、进程单换槽的 FLIP 动画、⌘N 新建、⌘K 跳转、窄于 760px 的紧凑模式（单栏、放行板只读）
-- `desktop/src/ui/setup.ts` — 「接入」页：模型连接、Agent、项目的列表与表单（Key 用密码框、不显示已保存的值，也可只填核心环境变量名），本机 CLI 检测结果，配置变更后提示「待重启生效」
+- `desktop/src/local-setup.ts` — 本机 CLI 导入与按角色推荐（纯函数）：检测结果 → 连接与 Agent 草稿及注意事项（别名 / 未定价模型、账号登录、Chat 协议不能导入）；为未被承担的能力推荐角色，模型按系列取价格表中最新版本
+- `desktop/src/ui/setup.ts` — 「接入」页：模型连接、Agent、项目的列表与表单（Key 用密码框、不显示已保存的值，也可只填核心环境变量名），本机 CLI 检测与「导入为连接」、建议补充的角色，草稿预填与注意事项，配置变更后提示「待重启生效」
 - `desktop/src/ui/detail.ts` / `strips.ts` / `connect.ts` — 任务详情与放行板（全界面唯一反白，红色只给人的决定）、进程单渲染、连接画面
 - 视觉方向「进程单塔台」：石墨色进程单架 + 纸质进程单，契约写在 `desktop/index.html` 的 body 开头注释里
 - `desktop/.impeccable/design.json` — `DESIGN.md` 的配套设计数据（schemaVersion 2）：阴影、动效、断点、叙述规则与可独立渲染的组件示例；颜色与排版原始 token 仍以 `DESIGN.md` frontmatter 为准。

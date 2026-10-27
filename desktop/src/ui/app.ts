@@ -16,16 +16,17 @@ import { deleteToken, inTauri } from '../credentials.js';
 import { buildInbox, decisionWorkItem, urgentCount } from '../inbox.js';
 import { LiveBoard, type ConnectionState } from '../live-board.js';
 import { buildTimeline, type TimelineEntry } from '../timeline.js';
-import type { BoardItem, GateAction, ModelProvider, ProjectSummary, SetupChange, SetupPrice, SetupSnapshot, WorkItemDetail } from '../types.js';
+import type { BoardItem, GateAction, LocalCli, ModelProvider, ProjectSummary, SetupChange, SetupPrice, SetupSnapshot, WorkItemDetail } from '../types.js';
 import { blockedPlate, clearedPlate, intakePlate, looseSheet, plate, STATUS_NAMES, taskSheet, type PlateState } from './detail.js';
 import { callsign, esc, usd } from './dom.js';
 import { ICONS } from './icons.js';
 import { inboxStrip, miniStrip, taskStrip } from './strips.js';
-import { setupList, setupSheet, type LocalCli, type SetupKind } from './setup.js';
+import { setupList, setupSheet, type SetupKind } from './setup.js';
+import { engineDraft, localImport, recommendRoles, type SetupDraft } from '../local-setup.js';
 
 type View = 'inbox' | 'tasks' | 'setup';
 type Selection = { kind: 'task'; id: string } | { kind: 'decision'; key: string } | { kind: 'new' }
-  | { kind: 'setup'; section: SetupKind; id?: string; template?: string };
+  | { kind: 'setup'; section: SetupKind; id?: string; draft?: SetupDraft };
 
 /** 任务列表的槽位：按状态分组，待人处理的排最前 */
 const TASK_BAYS: Array<{ status: BoardItem['status']; title: string }> = [
@@ -67,6 +68,8 @@ export class App {
   private setupData?: SetupSnapshot;
   private setupError?: string;
   private localCli?: LocalCli[];
+  /** 导入的连接保存后，「继续添加 Agent」要用的草稿 */
+  private continueDraft?: SetupDraft;
 
   constructor(private readonly client: CoreClient, mount: HTMLElement, private readonly onSignOut: (message?: string) => void) {
     this.root = mount;
@@ -420,7 +423,7 @@ export class App {
       if (!this.setupData) {
         scroll.innerHTML = this.setupError ? looseSheet('无法打开接入配置', this.setupError, back) : '';
       } else if (!scroll.querySelector('[data-setup-form]')) {
-        scroll.innerHTML = setupSheet(chosen.section, this.setupData, chosen.id, chosen.template);
+        scroll.innerHTML = setupSheet(chosen.section, this.setupData, chosen.id, chosen.draft);
       }
       this.renderPlate();
       return;
@@ -601,8 +604,20 @@ export class App {
     if (view) return this.setView(view.dataset.view as View);
     const setup = hit('[data-setup-open]');
     if (setup && this.setupData) return this.openSetup(setup.dataset.setupOpen as SetupKind, setup.dataset.setupId);
-    const template = hit('[data-setup-template]');
-    if (template && this.setupData) return this.openSetup('agent', undefined, template.dataset.setupTemplate);
+    const imported = hit('[data-setup-import]');
+    if (imported && this.setupData) {
+      const cli = this.localCli?.find(item => item.engine === imported.dataset.setupImport);
+      const draft = cli && localImport(cli, this.setupData)?.draft;
+      if (draft) return this.openSetup('connection', undefined, draft);
+    }
+    const engine = hit('[data-setup-engine]');
+    if (engine && this.setupData) return this.openSetup('agent', undefined, engineDraft(engine.dataset.setupEngine as 'claude-code' | 'codex', this.setupData));
+    const recommended = hit('[data-setup-recommend]');
+    if (recommended && this.setupData) {
+      const draft = recommendRoles(this.setupData)[Number(recommended.dataset.setupRecommend)]?.draft;
+      if (draft) return this.openSetup('agent', undefined, draft);
+    }
+    if (hit('[data-setup-continue]') && this.continueDraft) return this.openSetup('agent', undefined, this.continueDraft);
     if (hit('[data-setup-refresh]')) return this.loadSetup();
     if (hit('[data-setup-detect]')) return this.detectLocalCli();
     if (hit('[data-setup-check-repo]')) return this.checkSetupRepository(hit('[data-setup-check-repo]')!.closest<HTMLFormElement>('form')!);
@@ -675,12 +690,12 @@ export class App {
     if (this.view === 'setup') { this.renderList(); this.renderPane(); }
   }
 
-  private openSetup(section: SetupKind, id?: string, template?: string): void {
+  private openSetup(section: SetupKind, id?: string, draft?: SetupDraft): void {
     if (!this.setupData) return;
-    this.selection = { kind: 'setup', section, id, template };
+    this.selection = { kind: 'setup', section, id, draft };
     this.stacked = true;
     const slot = this.root.querySelector<HTMLElement>('.sheet-slot');
-    if (slot) slot.innerHTML = setupSheet(section, this.setupData, id, template);
+    if (slot) slot.innerHTML = setupSheet(section, this.setupData, id, draft);
     const scroller = this.root.querySelector<HTMLElement>('.pane-scroll');
     if (scroller) scroller.scrollTop = 0;
     this.renderList();
@@ -754,9 +769,12 @@ export class App {
       this.renderList();
       if (form.isConnected) {
         const id = change.kind === 'connection' ? change.connection.id : change.kind === 'agent' ? change.agent.id : change.project.id;
+        // 从本机导入的连接：保存后可接着用导入的模型添加 Agent（连接 ID 以实际保存的为准）
+        const imported = change.kind === 'connection' && change.mode === 'create' && this.selection?.kind === 'setup' ? this.selection.draft?.agent : undefined;
+        this.continueDraft = imported ? { agent: { ...imported, connectionId: id }, notes: [] } : undefined;
         this.selection = { kind: 'setup', section: kind as SetupKind, id };
         const slot = this.root.querySelector<HTMLElement>('.sheet-slot');
-        if (slot) slot.innerHTML = setupSheet(kind as SetupKind, updated, id, undefined, { message: '已保存。重启核心后生效；当前任务不受影响。' });
+        if (slot) slot.innerHTML = setupSheet(kind as SetupKind, updated, id, undefined, { message: '已保存。重启核心后生效；当前任务不受影响。', continueAgent: Boolean(imported) });
       }
     } catch (error) {
       feedback.textContent = `未能保存：${(error as Error).message}`;

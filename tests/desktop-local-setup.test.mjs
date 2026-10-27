@@ -1,0 +1,125 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { engineDraft, latestClaude, localImport, recommendRoles, uniqueId } from '../desktop/src/local-setup.ts';
+import { setupList, setupSheet } from '../desktop/src/ui/setup.ts';
+
+const price = (model, provider = 'anthropic') => ({ provider, model, inputPerMTok: 1, outputPerMTok: 2 });
+const snapshot = (over = {}) => ({
+  revision: 'r1', restartRequired: false, connections: [], agents: [], projects: [],
+  pricing: [price('claude-opus-4-5-20251101'), price('claude-opus-5-5'), price('claude-opus-5'), price('claude-sonnet-5-5'), price('claude-haiku-4-5'), price('claude-haiku-4-5-20251001')],
+  ...over,
+});
+const config = (over = {}) => ({ file: '/h/.claude/settings.json', providerId: null, baseUrl: null, credential: null, apiKeyEnv: null, model: null, smallModel: null, wireApi: null, skipped: [], ...over });
+const claude = over => ({ engine: 'claude-code', path: '/usr/local/bin/claude', config: config(over), configError: null });
+const codex = over => ({ engine: 'codex', path: '/usr/local/bin/codex', config: config({ file: '/h/.codex/config.toml', providerId: 'openai', ...over }), configError: null });
+
+test('latest model per family prefers higher versions and undated aliases', () => {
+  const models = snapshot().pricing.map(p => p.model);
+  assert.equal(latestClaude(models, 'opus'), 'claude-opus-5-5');
+  assert.equal(latestClaude(models, 'haiku'), 'claude-haiku-4-5');
+  assert.equal(latestClaude(['claude-sonnet-4-5-20250929'], 'sonnet'), 'claude-sonnet-4-5-20250929');
+  assert.equal(latestClaude(['gpt-5'], 'opus'), undefined);
+  assert.equal(uniqueId('coder', ['coder', 'coder-2']), 'coder-3');
+});
+
+test('Claude Code relay import maps auth kind and models without any credential value', () => {
+  const result = localImport(claude({ baseUrl: 'https://relay.example.com', credential: 'auth-token', model: 'claude-opus-5-5', smallModel: 'claude-haiku-4-5' }), snapshot());
+  assert.equal(result.blocker, undefined);
+  assert.deepEqual(result.draft.connection, { id: 'local-claude', provider: 'anthropic', baseUrl: 'https://relay.example.com', auth: 'bearer' });
+  assert.deepEqual(result.draft.agent, { id: 'coder', role: '程序员', capabilities: ['develop'], engine: 'claude-code', provider: 'anthropic',
+    model: 'claude-opus-5-5', smallModel: 'claude-haiku-4-5', connectionId: 'local-claude' });
+  assert.ok(result.draft.notes.some(note => note.includes('不会导入')));
+  assert.ok(result.draft.notes.some(note => note.includes('第三方中转')));
+});
+
+test('aliases, unpriced models, login and skipped items become notes; IDs avoid collisions', () => {
+  const data = snapshot({ connections: [{ id: 'local-claude', provider: 'anthropic', apiKeyEnv: 'X', headers: {}, pricing: [], keyConfigured: true, keySource: 'environment' }],
+    agents: [{ id: 'coder', role: 'r', capabilities: ['develop'], engine: 'claude-code', provider: 'anthropic', model: 'm', maxConcurrency: 1 }] });
+  const result = localImport(claude({ model: 'opus[1m]', smallModel: 'claude-haiku-9', skipped: ['base-url-unsafe', 'extra-headers'] }), data);
+  assert.equal(result.draft.connection.id, 'local-claude-2');
+  assert.equal(result.draft.agent.id, 'coder-2');
+  assert.equal(result.draft.agent.model, '');
+  const notes = result.draft.notes.join('\n');
+  assert.match(notes, /别名或带有上下文后缀/);
+  assert.match(notes, /claude-haiku-9 不在价格表中/);
+  assert.match(notes, /账号登录/);
+  assert.match(notes, /用户名密码/);
+  assert.match(notes, /额外请求头/);
+  // 官方地址与已有连接相同时提示可直接引用
+  assert.match(notes, /已有连接 local-claude/);
+});
+
+test('loopback upstream warns that it only works when core runs on the same machine', () => {
+  const notes = localImport(claude({ baseUrl: 'http://127.0.0.1:3425', credential: 'auth-token', model: 'vm2api/claude-opus-5-5[1m]' }), snapshot()).draft.notes.join('\n');
+  assert.match(notes, /回环地址/);
+  assert.doesNotMatch(notes, /第三方中转/);
+  assert.match(notes, /vm2api\/claude-opus-5-5\[1m\]」是别名或带有上下文后缀/);
+});
+
+test('Codex: chat wire protocol is blocked; env key name is prefilled; login is not importable as credential', () => {
+  assert.match(localImport(codex({ wireApi: 'chat' }), snapshot()).blocker, /Responses/);
+  const relay = localImport(codex({ providerId: 'relay', baseUrl: 'https://relay.example.com/v1', credential: 'env-key', apiKeyEnv: 'RELAY_KEY', model: 'gpt-5', wireApi: 'responses' }), snapshot());
+  assert.deepEqual(relay.draft.connection, { id: 'local-codex', provider: 'openai', baseUrl: 'https://relay.example.com/v1', apiKeyEnv: 'RELAY_KEY' });
+  assert.equal(relay.draft.agent.engine, 'codex');
+  assert.equal(relay.draft.agent.smallModel, undefined);
+  assert.match(relay.draft.notes.join('\n'), /gpt-5 不在价格表中/);
+  const login = localImport(codex({ credential: 'login' }), snapshot());
+  assert.match(login.draft.notes.join('\n'), /账号登录暂不能用于无人值守/);
+  assert.equal(localImport({ engine: 'codex', path: null, config: null, configError: null }, snapshot()), undefined);
+});
+
+test('role recommendations fill only uncovered capabilities with priced models and a keyed connection', () => {
+  const all = recommendRoles(snapshot());
+  assert.deepEqual(all.map(r => [r.role, r.capabilities.join(','), r.draft.agent.engine, r.draft.agent.model]), [
+    ['分类员', 'classify,score', 'direct', 'claude-sonnet-5-5'],
+    ['产品经理', 'product', 'claude-code', 'claude-opus-5-5'],
+    ['程序员', 'develop', 'claude-code', 'claude-opus-5-5'],
+    ['测试工程师', 'test,report', 'claude-code', 'claude-sonnet-5-5'],
+  ]);
+  assert.equal(all[0].draft.agent.smallModel, undefined);
+  assert.equal(all[2].draft.agent.smallModel, 'claude-haiku-4-5');
+  assert.match(all[0].draft.notes.join('\n'), /还没有配好 Key/);
+
+  const connections = [{ id: 'missing-key', provider: 'anthropic', apiKeyEnv: 'A', headers: {}, pricing: [], keyConfigured: false, keySource: 'environment' },
+    { id: 'relay', provider: 'anthropic', apiKeyEnv: 'B', headers: {}, pricing: [{ model: 'claude-opus-6', inputPerMTok: 1, outputPerMTok: 2 }], keyConfigured: true, keySource: 'managed' }];
+  const agents = [{ id: 'classifier', role: '分类员', capabilities: ['classify', 'score'], engine: 'direct', provider: 'anthropic', model: 'm', maxConcurrency: 1 },
+    { id: 'tester', role: '测试', capabilities: ['test'], engine: 'claude-code', provider: 'anthropic', model: 'm', maxConcurrency: 1 }];
+  const partial = recommendRoles(snapshot({ connections, agents }));
+  assert.deepEqual(partial.map(r => [r.role, r.capabilities.join(','), r.draft.agent.id]), [['产品经理', 'product', 'pm'], ['程序员', 'develop', 'coder'], ['测试工程师', 'report', 'tester-2']]);
+  // 连接单价里的新模型也参与挑选；只引用配好 Key 的连接
+  assert.equal(partial[1].draft.agent.model, 'claude-opus-6');
+  assert.equal(partial[1].draft.agent.connectionId, 'relay');
+
+  const none = recommendRoles(snapshot({ pricing: [] }));
+  assert.equal(none[0].draft.agent.model, '');
+  assert.match(none[0].draft.notes.join('\n'), /价格表中没有 Claude 模型/);
+  assert.equal(engineDraft('codex', snapshot()).agent.provider, 'openai');
+  assert.match(engineDraft('codex', snapshot()).notes.join('\n'), /OpenAI/);
+});
+
+test('setup page renders import actions, blockers and drafts escaped, and prefills only non-secret fields', () => {
+  const data = snapshot();
+  const local = [claude({ baseUrl: 'https://relay.example.com', credential: 'auth-token', model: 'claude-opus-5-5' }), codex({ wireApi: 'chat' })];
+  const list = setupList(data, local);
+  assert.match(list, /data-setup-import="claude-code"/);
+  assert.doesNotMatch(list, /data-setup-import="codex"/);
+  assert.match(list, /Responses/);
+  assert.match(list, /建议补充的角色/);
+  assert.match(list, /data-setup-recommend="3"/);
+  const onlyPath = setupList(data, [{ engine: 'codex', path: '/bin/codex', config: null, configError: '无法读取 <x>' }]);
+  assert.match(onlyPath, /data-setup-engine="codex"/);
+  assert.match(onlyPath, /无法读取 &lt;x&gt;/);
+
+  const draft = localImport(local[0], data).draft;
+  const sheet = setupSheet('connection', data, undefined, draft);
+  assert.match(sheet, /value="local-claude"/);
+  assert.match(sheet, /value="https:\/\/relay.example.com"/);
+  assert.match(sheet, /<option value="bearer" selected>/);
+  assert.match(sheet, /class="setup-notes"/);
+  assert.match(sheet, /data-mode="create"/);
+  assert.doesNotMatch(sheet, /data-setup-continue/);
+  assert.match(setupSheet('connection', data, undefined, draft, { message: 'ok', continueAgent: true }), /data-setup-continue/);
+  const agentSheet = setupSheet('agent', data, undefined, { agent: { ...draft.agent, role: '<b>' }, notes: [] });
+  assert.match(agentSheet, /value="&lt;b&gt;"/);
+  assert.match(agentSheet, /<option value="claude-code" selected>/);
+});
