@@ -17,6 +17,7 @@ import { MODEL_PROVIDERS, type ModelProvider, type ProjectConfig, type TaskCente
 import { intakeReport, workItemFromCandidate } from './intake.js';
 import { DiscussionError, type CandidateStatus, type GateApproval, type GateDecision, type ProductArtifact, type StageTask, type TaskEvent, type TaskStore } from './store.js';
 import { SetupChangeSchema, SetupError, type SetupService } from './setup.js';
+import { ConnectionDiagnosticsSchema, type ConnectionDiagnostics } from './connection-diagnostics.js';
 import type { DiscussionService } from './discussion.js';
 
 /** JSON 请求体上限（字节） */
@@ -57,6 +58,7 @@ export interface TaskCenterApiDeps {
   controls?: Pick<TaskScheduler, 'workItemControls' | 'controlWorkItem'>;
   /** 桌面接入配置；旧核心与只读调用者可以不启用 */
   setup?: SetupService;
+  connectionDiagnostics?: ConnectionDiagnostics;
   /** 工作项讨论区；未启用时只能读取历史消息 */
   discussion?: DiscussionService;
 }
@@ -256,6 +258,15 @@ export function createTaskCenterHandler(deps: TaskCenterApiDeps): RequestListene
         return send(res, 200, deps.setup.save(parsed.data));
       }
       throw new HttpError(405, '不支持的请求方法');
+    }
+    if (path === '/api/v1/setup/connection-diagnostics' && method === 'POST') {
+      if (!deps.connectionDiagnostics) throw new HttpError(503, '核心未启用连接诊断');
+      res.setHeader('cache-control', 'no-store');
+      const parsed = ConnectionDiagnosticsSchema.safeParse(await readJson(req));
+      if (!parsed.success) throw new HttpError(400, '请检查连接、项目及模型参数（单批最多 10 个模型）');
+      const controller = new AbortController();
+      res.on('close', () => { if (!res.writableFinished) controller.abort(); });
+      return send(res, 200, await deps.connectionDiagnostics.run(parsed.data, controller.signal));
     }
     if (path === '/api/v1/setup/check-repository' && method === 'POST') {
       if (!deps.setup) throw new HttpError(503, '当前核心未启用桌面接入配置');

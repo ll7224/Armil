@@ -10,6 +10,7 @@
  * 4. 透传：请求体原样转发，响应（含 SSE 流）边读边转发给客户端，同时累积用量；
  * 5. 结算：按实际用量扣费；成功响应却没有用量时封禁该厂商并暂停对应阶段。
  */
+import { settleModelCall, ZERO_USAGE } from './model-settlement.js';
 import { randomBytes } from 'node:crypto';
 import { once } from 'node:events';
 import { createServer, type IncomingHttpHeaders, type IncomingMessage, type Server, type ServerResponse } from 'node:http';
@@ -23,7 +24,7 @@ import {
   type ProjectConfig,
   type TaskCenterConfig,
 } from './config.js';
-import { costMicros, reservationMicros, UsageAccumulator, type NormalizedUsage } from './model-usage.js';
+import { reservationMicros, UsageAccumulator } from './model-usage.js';
 
 /** 代理接受的最大请求体（字节）；Claude Code 带长上下文时请求体可达数 MB */
 const MAX_REQUEST_BYTES = 32 * 1024 * 1024;
@@ -170,8 +171,6 @@ export function upstreamUrl(baseUrl: string, upstreamPath: string, search: strin
   return `${baseUrl.replace(/\/+$/, '')}${upstreamPath}${search}`;
 }
 
-const ZERO_USAGE: NormalizedUsage = { inputTokens: 0, outputTokens: 0, cacheReadTokens: 0, cacheWriteTokens: 0 };
-
 export function createModelProxyServer(deps: ModelProxyDeps): Server {
   const env = deps.env ?? process.env;
   const fetchImpl = deps.fetchImpl ?? fetch;
@@ -235,7 +234,6 @@ export function createModelProxyServer(deps: ModelProxyDeps): Server {
     const record = { ...context, provider, model };
     /** 结算闭包中使用的已确认非空值 */
     const pricing = price!;
-    const projectId = project.id;
     const accessContext = context;
     /** 客户端断开时中止上游请求，避免继续产生费用 */
     const upstreamAbort = new AbortController();
@@ -252,7 +250,7 @@ export function createModelProxyServer(deps: ModelProxyDeps): Server {
       // 鉴权与项目配置的固定请求头最后写入，覆盖客户端同名头
       for (const [name, value] of Object.entries(upstream.headers)) headers.set(name, value);
       upstreamRes = await fetchImpl(upstreamUrl(upstream.baseUrl, route.upstreamPath, url.search), {
-        method: 'POST', headers, body: new Uint8Array(body), signal: upstreamAbort.signal,
+        method: 'POST', headers, body: new Uint8Array(body), signal: upstreamAbort.signal, redirect: 'error',
       });
     } catch (error) {
       // 上游连不上：没有产生费用，释放预留
@@ -287,31 +285,9 @@ export function createModelProxyServer(deps: ModelProxyDeps): Server {
 
     /** 结算本次调用：区分正常计量、中断估算、成功却无用量三种情况 */
     function settle(): void {
-      const ok = upstreamRes.status >= 200 && upstreamRes.status < 300;
-      const usage = completed ? meter.finish() : meter.current();
-      const reserved = reservationId === undefined ? 0 : deps.ledger.reservedAmount(reservationId);
-      if (completed && ok && route.metered && !usage) {
-        // 成功响应却没有用量：按预留额扣费，封禁该厂商并暂停阶段，等待管理员确认
-        const reason = `${provider}/${model} 的成功响应中没有用量字段，无法计量费用`;
-        deps.ledger.settle(reservationId, { ...record, statusCode: upstreamRes.status, usage: ZERO_USAGE, costMicros: reserved, metering: 'unmeterable' });
-        deps.ledger.block(projectId, provider, reason);
-        deps.onPause?.(accessContext, reason, 'unmeterable');
-        return;
-      }
-      if (!completed && route.metered) {
-        // 中途断开：上游可能已按完整输出计费，取「已知用量费用」与预留额中的较大者
-        const known = usage ? costMicros(usage, pricing) : 0;
-        deps.ledger.settle(reservationId, { ...record, statusCode: upstreamRes.status, usage: usage ?? ZERO_USAGE, costMicros: Math.max(known, reserved), metering: 'estimated' });
-        return;
-      }
-      // 正常结束：有用量按用量计；失败响应（4xx/5xx）通常不计费，没有用量即记 0
-      deps.ledger.settle(reservationId, {
-        ...record,
-        statusCode: upstreamRes.status,
-        usage: usage ?? ZERO_USAGE,
-        costMicros: route.metered && usage ? costMicros(usage, pricing) : 0,
-        metering: 'metered',
-      });
+      const outcome = settleModelCall(deps.ledger, { reservationId, record: { ...record, statusCode: upstreamRes.status },
+        price: pricing, usage: completed ? meter.finish() : meter.current(), completed, metered: route.metered });
+      if (outcome.blockReason) deps.onPause?.(accessContext, outcome.blockReason, 'unmeterable');
     }
     return provider;
   }

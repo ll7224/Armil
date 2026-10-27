@@ -191,7 +191,7 @@ const PriceSchema = z.object({
 export type ModelPrice = z.infer<typeof PriceSchema>;
 
 /** Agent 可复用的连接；可为中转设置实际单价，未覆盖的模型沿用全局价格。 */
-const ModelConnectionSchema = ProjectUpstreamSchema.extend({
+export const ModelConnectionSchema = ProjectUpstreamSchema.extend({
   id: z.string().regex(/^[a-z0-9][a-z0-9-]*$/, '连接 id 只能包含小写字母、数字和连字符'),
   provider: z.enum(MODEL_PROVIDERS),
   baseUrl: z.string().url().refine(value => {
@@ -201,6 +201,8 @@ const ModelConnectionSchema = ProjectUpstreamSchema.extend({
     } catch { return false; }
   }, '连接地址须为不含凭证、查询参数或片段的 HTTP(S) URL').optional(),
   pricing: z.array(PriceSchema.omit({ provider: true })).default([]),
+  /** 管理员选中的模型目录，仅用于推荐；旧 Agent 与手填模型仍按单价校验。 */
+  models: z.array(z.string().trim().min(1).max(200)).max(500).optional(),
 }).strict();
 export type ModelConnection = z.infer<typeof ModelConnectionSchema>;
 

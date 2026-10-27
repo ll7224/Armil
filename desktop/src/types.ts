@@ -166,10 +166,10 @@ export interface ProjectSummary {
 
 export type ModelProvider = 'anthropic' | 'openai';
 export interface SetupPrice { model: string; inputPerMTok: number; outputPerMTok: number; cacheReadPerMTok?: number; cacheWritePerMTok?: number; cacheWrite1hPerMTok?: number; }
-export interface SetupConnection { id: string; provider: ModelProvider; baseUrl?: string; apiKeyEnv: string; auth?: 'bearer' | 'x-api-key'; headers: Record<string, string>; pricing: SetupPrice[]; keyConfigured: boolean; keySource: 'managed' | 'environment'; }
+export interface SetupConnection { id: string; provider: ModelProvider; baseUrl?: string; apiKeyEnv: string; auth?: 'bearer' | 'x-api-key'; headers: Record<string, string>; pricing: SetupPrice[]; models?: string[]; keyConfigured: boolean; keySource: 'managed' | 'environment'; }
 export interface SetupAgent { id: string; role: string; capabilities: string[]; engine: 'direct' | 'claude-code' | 'codex'; provider: ModelProvider; model: string; smallModel?: string; connectionId?: string; projects?: string[]; maxConcurrency: number; }
 export interface SetupProject { id: string; name: string; workspaceDir: string; limitUsd: number | null; repository: { owner: string; repo: string; baseBranch: string } | null; issuesEnabled: boolean; }
-export interface SetupSnapshot { revision: string; restartRequired: boolean; connections: SetupConnection[]; agents: SetupAgent[]; projects: SetupProject[]; pricing: Array<SetupPrice & { provider: ModelProvider }>; }
+export interface SetupSnapshot { revision: string; restartRequired: boolean; activeProjectIds?: string[]; connections: SetupConnection[]; agents: SetupAgent[]; projects: SetupProject[]; pricing: Array<SetupPrice & { provider: ModelProvider }>; }
 /** 桌面外壳 detect_local_cli 的结果：程序路径与配置文件中的非机密项（不含任何凭证的值） */
 export interface LocalCliConfig {
   baseUrl: string | null;
@@ -213,3 +213,8 @@ export interface NewWorkItem {
   /** 不填则由分类 Agent 判断 */
   template?: 'development' | 'product-analysis' | 'standalone-test';
 }
+
+
+export type ConnectionDiagnosticRequest = Omit<Extract<SetupChange, {kind: 'connection'}>, 'kind'> & { action: 'check' | 'models' | 'probe'; projectId?: string; models?: string[] };
+export interface ConnectionDiagnosticResult { ok: boolean; kind: string; message: string; latencyMs: number; status?: number; models?: string[]; truncated?: boolean; projectId?: string;
+  results?: Array<{ model: string; ok: boolean; kind: string; message: string; latencyMs: number; status?: number; costUsd?: number; metering?: string; usage?: { inputTokens: number; outputTokens: number; cacheReadTokens: number; cacheWriteTokens: number } }>; }

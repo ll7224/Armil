@@ -9,16 +9,17 @@ import { z } from 'zod/v4';
 import { ClassificationSchema } from './classifier.js';
 import { IssueScoreSchema } from './intake.js';
 import { STAGE_TEMPLATE_IDS, WORK_ITEM_TEMPLATES } from './templates.js';
+import { ConnectionDiagnosticsSchema } from './connection-diagnostics.js';
 import { SetupChangeSchema } from './setup.js';
 
 /** 所有错误响应的统一结构 */
 export const ErrorSchema = z.object({ error: z.string() }).meta({ id: 'Error' });
 export const SetupSnapshotSchema = z.object({
-  revision: z.string(), restartRequired: z.boolean(),
+  revision: z.string(), restartRequired: z.boolean(), activeProjectIds: z.array(z.string()).optional(),
   connections: z.array(z.object({ id: z.string(), provider: z.enum(['anthropic', 'openai']), baseUrl: z.string().optional(),
     apiKeyEnv: z.string(), auth: z.enum(['bearer', 'x-api-key']).optional(), headers: z.record(z.string(), z.string()),
     pricing: z.array(z.object({ model: z.string(), inputPerMTok: z.number(), outputPerMTok: z.number() }).passthrough()),
-    keyConfigured: z.boolean(), keySource: z.enum(['managed', 'environment']) })),
+    models: z.array(z.string()).optional(), keyConfigured: z.boolean(), keySource: z.enum(['managed', 'environment']) })),
   agents: z.array(z.object({ id: z.string(), role: z.string(), capabilities: z.array(z.string()), engine: z.string(), provider: z.string(),
     model: z.string(), connectionId: z.string().optional(), projects: z.array(z.string()).optional(), maxConcurrency: z.number() }).passthrough()),
   projects: z.array(z.object({ id: z.string(), name: z.string(), workspaceDir: z.string(), limitUsd: z.number().nullable(),
@@ -27,6 +28,13 @@ export const SetupSnapshotSchema = z.object({
 }).meta({ id: 'SetupSnapshot' });
 export const RepositoryCheckSchema = z.object({ url: z.string() }).meta({ id: 'RepositoryCheck' });
 export const RepositoryCheckResultSchema = z.object({ ok: z.boolean(), message: z.string() }).meta({ id: 'RepositoryCheckResult' });
+
+const DiagnosticUsageSchema = z.object({ inputTokens: z.number(), outputTokens: z.number(), cacheReadTokens: z.number(), cacheWriteTokens: z.number() });
+export const ConnectionDiagnosticsResultSchema = z.object({ ok: z.boolean(), kind: z.string(), message: z.string(), latencyMs: z.number(), status: z.number().optional(),
+  models: z.array(z.string()).optional(), truncated: z.boolean().optional(), projectId: z.string().optional(),
+  results: z.array(z.object({ model: z.string(), ok: z.boolean(), kind: z.string(), message: z.string(), latencyMs: z.number(), status: z.number().optional(),
+    costUsd: z.number().optional(), metering: z.enum(['metered', 'estimated', 'unmeterable']).optional(), usage: DiagnosticUsageSchema.optional() })).optional(),
+}).meta({ id: 'ConnectionDiagnosticsResult' });
 
 /** 手动发布工作项的请求体；不指定 template 时先由分类 Agent 判断类型与清晰度，再由核心确定模板 */
 export const NewWorkItemSchema = z.object({
@@ -425,7 +433,7 @@ export const ResetEventSchema = z.object({
 
 /** 写入 components.schemas 的全部结构，顺序即文档中的顺序 */
 const SCHEMAS = [
-  SetupChangeSchema, SetupSnapshotSchema, RepositoryCheckSchema, RepositoryCheckResultSchema,
+  ConnectionDiagnosticsSchema, ConnectionDiagnosticsResultSchema, SetupChangeSchema, SetupSnapshotSchema, RepositoryCheckSchema, RepositoryCheckResultSchema,
   DiscussionMessageSchema, DiscussionSchema, DiscussionPostSchema,
   WorkItemControlSchema, WorkItemControlsSchema, ErrorSchema, NewWorkItemSchema, WorkItemSchema, StageTaskSchema, WorkItemDetailSchema,
   ProjectSummarySchema, SnapshotSchema, ProjectUsageSchema, StageLogSchema, TokenSchema,
@@ -443,7 +451,7 @@ const errors = {
   401: { description: '缺少或无效的管理员令牌', ...json('Error') },
 };
 
-const REQUEST_SCHEMAS = new Set<z.ZodType>([DiscussionPostSchema, SetupChangeSchema, RepositoryCheckSchema, WorkItemControlSchema, NewWorkItemSchema, EscalationDecisionSchema, GateDecisionSchema, ClarificationAnswerSchema, CandidateDecisionSchema, ThresholdConfirmSchema]);
+const REQUEST_SCHEMAS = new Set<z.ZodType>([ConnectionDiagnosticsSchema, DiscussionPostSchema, SetupChangeSchema, RepositoryCheckSchema, WorkItemControlSchema, NewWorkItemSchema, EscalationDecisionSchema, GateDecisionSchema, ClarificationAnswerSchema, CandidateDecisionSchema, ThresholdConfirmSchema]);
 
 function componentSchemas(): Record<string, unknown> {
   // Requests are described as clients send them (defaults optional), responses as the core returns them.
@@ -478,6 +486,9 @@ export function buildOpenApiDocument(version: string): Record<string, unknown> {
         post: { summary: '保存连接、Agent 或项目配置；重启核心后生效', requestBody: { required: true, ...json('SetupChange') },
           responses: { 200: { description: '保存后的配置', ...json('SetupSnapshot') }, ...errors, 409: { description: '配置已变化', ...json('Error') } } },
       },
+      '/api/v1/setup/connection-diagnostics': { post: { summary: '检测草稿连接、获取模型列表或按生效项目预算测试模型（不保存草稿）', requestBody: { required: true, ...json('ConnectionDiagnostics') },
+        responses: { 200: { description: '诊断结果；上游失败也以结构化结果返回', ...json('ConnectionDiagnosticsResult') }, ...errors,
+          409: { description: '配置已变化或项目已有测试在执行', ...json('Error') }, 503: { description: '未启用连接诊断', ...json('Error') } } } },
       '/api/v1/setup/check-repository': { post: { summary: '检查 GitHub App 是否能访问仓库', requestBody: { required: true, ...json('RepositoryCheck') },
         responses: { 200: { description: '检查结果', ...json('RepositoryCheckResult') }, ...errors } } },
       '/api/v1/projects': { get: { summary: '项目列表', responses: { 200: { description: '项目', content: { 'application/json': { schema: { type: 'object', properties: { projects: { type: 'array', items: ref('ProjectSummary') } }, required: ['projects'] } } } }, 401: errors[401] } } },
