@@ -19,7 +19,9 @@ import { DeliveryExecutor } from './delivery.js';
 import { MergeGateExecutor } from './merge-gate.js';
 import { ReleaseGateExecutor } from './release-gate.js';
 import { DockerStageExecutor, readStageLog } from './docker-executor.js';
-import { GitWorkspaces } from './git-workspace.js';
+import { GitRepoReader, GitWorkspaces } from './git-workspace.js';
+import { DiscussionService } from './discussion.js';
+import { maskCodeSecrets, sensitiveFileLabel } from './delivery-checks.js';
 import { createEgressProxyServer } from './egress-proxy.js';
 import { ensureGateway } from './gateway.js';
 import { loadTaskCenterConfig, modelEnvironment } from './config.js';
@@ -101,6 +103,7 @@ const coreSteps = {
 const executor = new ProductFlowExecutor(store, new RoutingExecutor({ direct: new DirectStageExecutor(), cli: cliExecutor, core: coreSteps }));
 if (config.agents.length === 0) console.warn('[task-center] 未配置任何 Agent，所有阶段都会停在「没有合适 Agent」');
 
+let discussion: DiscussionService | undefined;
 const scheduler = new TaskScheduler(store, executor, config.projects, {
   owner,
   agents,
@@ -109,6 +112,7 @@ const scheduler = new TaskScheduler(store, executor, config.projects, {
   leaseMs: config.leaseMs,
   pollIntervalMs: config.pollIntervalMs,
   globalConcurrency: config.concurrency.global,
+  externalRuns: () => discussion?.activeRuns ?? [],
   maxStageAttempts: config.maxStageAttempts,
   retryBlockedReason: (project, agent, estimate) => agent.engine === 'core' ? undefined : ledger.retryBlockReason(project.id, agent.provider, estimate),
   maxRepairRounds: config.maxRepairRounds,
@@ -130,6 +134,18 @@ const retention = new RetentionService({
   store, workspaces, codeHost, projects: config.projects, retention: config.retention, dataDir: config.dataDir,
   onError: error => console.error('[task-center] 清理失败', error),
 });
+/**
+ * 工作项讨论区：产品经理直连模型即时回复，只读查看目标分支已提交的代码。
+ * 上次停机时还在回复中的消息已随进程中断，先标为失败，由管理员重试。
+ */
+const interrupted = store.failPendingDiscussionReplies('核心重启，回复已中断；请重试');
+if (interrupted > 0) console.warn(`[task-center] ${interrupted} 条讨论回复因上次停机中断，已标为失败`);
+discussion = new DiscussionService({
+  store, agents, projects: config.projects,
+  stageRuns: () => scheduler.activeRuns, globalConcurrency: config.concurrency.global,
+  modelAccess: { registry: modelAccess, anthropicBaseUrl: `${proxyOrigin}/anthropic`, openaiBaseUrl: `${proxyOrigin}/openai/v1` },
+  openRepo: project => GitRepoReader.open(workspaces, project.id, project.workspaceDir, project.baseRef ?? 'HEAD', maskCodeSecrets, sensitiveFileLabel),
+});
 /** 出站通知：需要我决定、执行失败、预算耗尽、发布完成；未配置通道时不启用 */
 const channel = channelRouteFromConfig(config);
 if ('unavailable' in channel) console.warn(`[task-center] ${channel.unavailable}`);
@@ -141,6 +157,7 @@ const server = createTaskCenterServer({
   store, tokens, projects: config.projects, ledger,
   setup: new SetupService(configPath, config, codeHost, process.env, configAtStart, projectId => projectHasHistory(store, projectId)),
   controls: scheduler,
+  discussion,
   syncIssues: projectId => intake.syncProject(projectId),
   corsOrigins: config.listen.corsOrigins,
   readLog: (stage, attempt) => readStageLog(config.dataDir, stage, attempt),
@@ -203,6 +220,7 @@ async function shutdown(signal: string): Promise<void> {
   retention.stop();
   notifier?.stop();
   server.close();
+  await discussion?.stop();
   server.closeAllConnections();
   proxy.close();
   proxy.closeAllConnections();

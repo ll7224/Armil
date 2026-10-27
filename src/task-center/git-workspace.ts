@@ -86,20 +86,24 @@ export class GitWorkspaces {
     return join(this.dataDir, 'repos', `${projectId}.git`);
   }
 
+  /** 确保项目裸镜像存在，并把用户仓库最新的分支同步到镜像的 refs/remotes/origin/*（不会覆盖 agent-os/* 工作分支） */
+  async syncMirror(projectId: string, sourceDir: string): Promise<string> {
+    const mirror = this.mirrorPath(projectId);
+    if (!existsSync(mirror)) {
+      await mkdir(join(this.dataDir, 'repos'), { recursive: true });
+      await git(['clone', '--bare', '--quiet', sourceDir, mirror]);
+    }
+    await git(['fetch', '--quiet', sourceDir, '+refs/heads/*:refs/remotes/origin/*'], mirror);
+    return mirror;
+  }
+
   /**
    * 准备一次尝试的 worktree：同步镜像 → 必要时从 baseRef 建工作项分支 → 移除该分支的旧 worktree → 新建 worktree。
    * @param sourceDir 项目在本机的仓库目录（只读取已提交的内容，未提交的改动不会进入 Worker）
    * @param baseRef 首次建分支时的起点，例如 HEAD 或 main
    */
   async prepare(projectId: string, sourceDir: string, baseRef: string, workItemId: string, attemptKey: string): Promise<AttemptWorkspace> {
-    const mirror = this.mirrorPath(projectId);
-    if (!existsSync(mirror)) {
-      await mkdir(join(this.dataDir, 'repos'), { recursive: true });
-      await git(['clone', '--bare', '--quiet', sourceDir, mirror]);
-    }
-    // 把用户仓库最新的分支同步到镜像的 refs/remotes/origin/*，不会覆盖 agent-os/* 工作分支
-    await git(['fetch', '--quiet', sourceDir, '+refs/heads/*:refs/remotes/origin/*'], mirror);
-
+    const mirror = await this.syncMirror(projectId, sourceDir);
     const branch = workItemBranch(workItemId);
     const exists = await git(['rev-parse', '--verify', '--quiet', `refs/heads/${branch}`], mirror).then(() => true, () => false);
     if (!exists) {
@@ -241,6 +245,105 @@ export class GitWorkspaces {
     }
     await git(['worktree', 'prune'], mirror);
   }
+}
+
+/** 讨论区只读工具的输出上限 */
+const READ_LIMITS = { entries: 500, fileBytes: 200_000, lines: 400, matches: 100 } as const;
+
+/**
+ * 只读查看项目某个提交里已提交的代码（讨论区产品经理的工具）：只读 git 对象，不检出、不执行任何代码，
+ * 工作区里未提交的文件（如本地 .env）不可见。敏感文件不读取，读到的内容先打码疑似密钥。
+ */
+export class GitRepoReader {
+  /**
+   * @param mirror 项目裸镜像
+   * @param commit 查看的提交（研发起点 baseRef 解析出的提交）
+   * @param mask 输出前的打码函数（delivery-checks 的 maskSecrets）
+   * @param sensitive 判断敏感文件，返回说明或 undefined
+   */
+  constructor(
+    private readonly mirror: string,
+    readonly commit: string,
+    private readonly mask: (text: string) => string,
+    private readonly sensitive: (path: string) => string | undefined,
+  ) {}
+
+  /**
+   * 同步镜像后，按研发起点（与 Worker 建分支时相同的 baseRef，在本机仓库解析）创建读取器。
+   * @param baseRef 例如 HEAD 或 main
+   */
+  static async open(workspaces: GitWorkspaces, projectId: string, sourceDir: string, baseRef: string,
+    mask: (text: string) => string, sensitive: (path: string) => string | undefined): Promise<GitRepoReader> {
+    const mirror = await workspaces.syncMirror(projectId, sourceDir);
+    const commit = (await git(['rev-parse', '--verify', `${baseRef}^{commit}`], sourceDir)
+      .catch(() => { throw new Error(`本机仓库里找不到 ${baseRef}`); })).trim();
+    // baseRef 可能是分离的提交或标签，确保镜像里有这个对象
+    await git(['fetch', '--quiet', sourceDir, commit], mirror);
+    return new GitRepoReader(mirror, commit, mask, sensitive);
+  }
+
+  /** 列出目录下的条目（目录以 / 结尾）；path 为空表示仓库根 */
+  async list(path = ''): Promise<string> {
+    const dir = normalizeRepoPath(path);
+    const out = await git(['ls-tree', '--name-only', this.commit, '--', dir ? `${dir}/` : '.'], this.mirror);
+    const types = await git(['ls-tree', this.commit, '--', dir ? `${dir}/` : '.'], this.mirror);
+    const isTree = new Set(types.split('\n').filter(line => line.includes(' tree ')).map(line => line.split('\t')[1]));
+    const entries = out.split('\n').filter(Boolean).map(name => isTree.has(name) ? `${name}/` : name);
+    if (entries.length === 0) throw new Error(`目录不存在或为空：${dir || '/'}`);
+    const shown = entries.slice(0, READ_LIMITS.entries);
+    return shown.join('\n') + (entries.length > shown.length ? `\n…（共 ${entries.length} 项，只列出前 ${shown.length} 项）` : '');
+  }
+
+  /** 读取文件（可指定起止行，从 1 开始）；过长时截断并说明 */
+  async read(path: string, startLine = 1, endLine?: number): Promise<string> {
+    const file = normalizeRepoPath(path);
+    if (!file) throw new Error('请给出文件路径');
+    const label = this.sensitive(file);
+    if (label) throw new Error(`${file} 是${label}，不读取`);
+    const content = await git(['show', `${this.commit}:${file}`], this.mirror).catch(() => { throw new Error(`文件不存在：${file}`); });
+    if (content.includes('\0')) throw new Error(`${file} 是二进制文件，不读取`);
+    if (/-----BEGIN (?:RSA |EC |DSA |OPENSSH |ENCRYPTED )?PRIVATE KEY-----/.test(content)) throw new Error(`${file} 包含私钥，不读取`);
+    const lines = content.slice(0, READ_LIMITS.fileBytes).split('\n');
+    const from = Math.max(1, Math.floor(startLine));
+    const to = Math.min(lines.length, endLine ? Math.floor(endLine) : lines.length, from + READ_LIMITS.lines - 1);
+    const body = lines.slice(from - 1, to).map((line, index) => `${from + index}\t${line}`).join('\n');
+    const more = to < lines.length || content.length > READ_LIMITS.fileBytes ? `\n…（只显示第 ${from}～${to} 行，可指定行号继续读）` : '';
+    return this.mask(body) + more;
+  }
+
+  /** 按字面量搜索（不区分大小写），返回「路径:行号:内容」；敏感文件里的匹配不返回 */
+  async search(query: string, path = ''): Promise<string> {
+    if (!query.trim()) throw new Error('请给出要搜索的内容');
+    const dir = normalizeRepoPath(path);
+    const out = await gitGrep(['grep', '-n', '-I', '-i', '-F', '-e', query, this.commit, '--', dir || '.'], this.mirror);
+    const prefix = `${this.commit}:`;
+    // 不返回包含 PEM 私钥的文件里的任何搜索行，避免只隐藏头部却泄露正文。
+    const privateKeyFiles = await gitGrep(['grep', '-l', '-I', '-e', '-----BEGIN .*PRIVATE KEY-----', this.commit, '--', dir || '.'], this.mirror);
+    const excluded = new Set(privateKeyFiles.split('\n').filter(Boolean).map(line => line.startsWith(prefix) ? line.slice(prefix.length) : line));
+    const matches = out.split('\n').filter(Boolean).map(line => line.startsWith(prefix) ? line.slice(prefix.length) : line)
+      .filter(line => !this.sensitive(line.split(':')[0]) && !excluded.has(line.split(':')[0]));
+    if (matches.length === 0) return '没有找到匹配';
+    const shown = matches.slice(0, READ_LIMITS.matches).map(line => line.length > 300 ? `${line.slice(0, 300)}…` : line);
+    return this.mask(shown.join('\n')) + (matches.length > shown.length ? `\n…（共 ${matches.length} 处，只列出前 ${shown.length} 处）` : '');
+  }
+}
+
+/** 仓库内相对路径：去掉首尾斜杠与 ./，拒绝绝对路径与 .. */
+export function normalizeRepoPath(path: string): string {
+  const trimmed = path.trim().replace(/^\.\/+/, '').replace(/^\/+|\/+$/g, '');
+  if (trimmed === '' || trimmed === '.') return '';
+  if (trimmed.split('/').some(part => part === '..' || part === '') || trimmed.startsWith('-')) throw new Error(`路径无效：${path}`);
+  return trimmed;
+}
+
+/** git grep：没有匹配时退出码为 1，不算错误 */
+function gitGrep(args: string[], cwd: string): Promise<string> {
+  return new Promise((resolve, reject) => {
+    execFile('git', args, { cwd, maxBuffer: 16 * 1024 * 1024 }, (error, stdout, stderr) => {
+      if (error && error.code !== 1) reject(new Error(`搜索失败：${String(stderr).trim() || error.message}`));
+      else resolve(String(stdout));
+    });
+  });
 }
 
 /** 目录总大小（字节），不跟随符号链接；目录不存在时为 0 */

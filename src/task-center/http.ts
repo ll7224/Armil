@@ -8,15 +8,16 @@
 import { readFileSync } from 'node:fs';
 import { createServer, type IncomingMessage, type RequestListener, type Server, type ServerResponse } from 'node:http';
 import { createServer as createHttpsServer } from 'node:https';
-import { buildOpenApiDocument, WorkItemControlSchema, CandidateDecisionSchema, ClarificationAnswerSchema, EscalationDecisionSchema, GateDecisionSchema, NewWorkItemSchema, ThresholdConfirmSchema } from './api-contract.js';
+import { buildOpenApiDocument, DiscussionPostSchema, WorkItemControlSchema, CandidateDecisionSchema, ClarificationAnswerSchema, EscalationDecisionSchema, GateDecisionSchema, NewWorkItemSchema, ThresholdConfirmSchema } from './api-contract.js';
 import { WorkItemControlError } from './work-item-control.js';
 import type { TaskScheduler } from './scheduler.js';
 import { bearerToken, type AdminTokenStore } from './auth.js';
 import type { BudgetLedger } from './budget.js';
 import { MODEL_PROVIDERS, type ModelProvider, type ProjectConfig, type TaskCenterConfig } from './config.js';
 import { intakeReport, workItemFromCandidate } from './intake.js';
-import type { CandidateStatus, GateApproval, GateDecision, ProductArtifact, StageTask, TaskEvent, TaskStore } from './store.js';
+import { DiscussionError, type CandidateStatus, type GateApproval, type GateDecision, type ProductArtifact, type StageTask, type TaskEvent, type TaskStore } from './store.js';
 import { SetupChangeSchema, SetupError, type SetupService } from './setup.js';
+import type { DiscussionService } from './discussion.js';
 
 /** JSON 请求体上限（字节） */
 const MAX_BODY_BYTES = 64 * 1024;
@@ -56,6 +57,8 @@ export interface TaskCenterApiDeps {
   controls?: Pick<TaskScheduler, 'workItemControls' | 'controlWorkItem'>;
   /** 桌面接入配置；旧核心与只读调用者可以不启用 */
   setup?: SetupService;
+  /** 工作项讨论区；未启用时只能读取历史消息 */
+  discussion?: DiscussionService;
 }
 
 /** 携带 HTTP 状态码的业务错误，由路由统一转成 `{ error }` 响应 */
@@ -435,6 +438,20 @@ export function createTaskCenterHandler(deps: TaskCenterApiDeps): RequestListene
       await deps.controls.controlWorkItem(id, control[2] as 'retry' | 'stop', parsed.data, ADMIN_ACTOR);
       return send(res, 200, workItemView(id));
     }
+    const discussion = /^\/api\/v1\/work-items\/([^/]+)\/discussion(\/retry)?$/.exec(path);
+    if (discussion) {
+      const id = decodeURIComponent(discussion[1]);
+      if (!store.getWorkItem(id)) throw new HttpError(404, `工作项不存在: ${id}`);
+      if (!discussion[2] && method === 'GET') {
+        return send(res, 200, { messages: store.listDiscussion(id), canSubmitPlan: Boolean(store.discussionStage(id)) });
+      }
+      if (method !== 'POST') throw new HttpError(405, '不支持的请求方法');
+      if (!deps.discussion) throw new HttpError(503, '该核心未启用讨论区');
+      if (discussion[2]) return send(res, 202, deps.discussion.retry(id));
+      const parsed = DiscussionPostSchema.safeParse(await readJson(req));
+      if (!parsed.success) throw new HttpError(400, parsed.error.issues.map(issue => issue.message).join('；'));
+      return send(res, 202, deps.discussion.post(id, parsed.data.body));
+    }
     const history = /^\/api\/v1\/work-items\/([^/]+)\/events$/.exec(path);
     if (history && method === 'GET') {
       const id = decodeURIComponent(history[1]);
@@ -470,7 +487,7 @@ export function createTaskCenterHandler(deps: TaskCenterApiDeps): RequestListene
     }
     route(req, res).catch(error => {
       if (res.headersSent) return void res.destroy();
-      if (error instanceof HttpError || error instanceof WorkItemControlError || error instanceof SetupError) return send(res, error.status, { error: error.message });
+      if (error instanceof HttpError || error instanceof WorkItemControlError || error instanceof SetupError || error instanceof DiscussionError) return send(res, error.status, { error: error.message });
       // 配置提交可能包含模型 Key；不要把请求相关异常对象写入日志。
       if ((req.url ?? '').startsWith('/api/v1/setup')) console.error('[task-center] 接入配置处理失败');
       else console.error('[task-center] 请求处理失败', error);

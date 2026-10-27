@@ -66,7 +66,34 @@ export type TaskEvent =
   | { seq: number; type: 'work_item.created'; payload: { workItem: WorkItem; stages: StageTask[] } }
   | { seq: number; type: 'work_item.updated'; payload: { workItem: WorkItem } }
   | { seq: number; type: 'stage_task.updated'; payload: { stageTask: StageTask } }
+  | { seq: number; type: 'discussion.updated'; payload: { message: DiscussionMessage } }
   | { seq: number; type: 'escalation.updated' | 'gate.updated' | 'artifact.updated' | 'candidate.updated' | 'intake.updated' | 'work_item.controlled'; payload: unknown };
+
+/** 工作项讨论区的一条消息 */
+export interface DiscussionMessage {
+  id: string;
+  projectId: string;
+  workItemId: string;
+  seq: number;
+  role: 'admin' | 'agent';
+  agentId?: string;
+  body: string;
+  /** 回复时调用的只读工具：只有工具名与参数 */
+  toolCalls?: Array<{ name: string; input: Record<string, unknown> }>;
+  /** 这条回复提交的方案 */
+  artifactId?: string;
+  replyStatus?: 'pending' | 'replied' | 'failed';
+  replyError?: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
+/** 工作项讨论区 */
+export interface Discussion {
+  messages: DiscussionMessage[];
+  /** 产品阶段正在等待讨论：产品经理可以在讨论中直接给出方案 */
+  canSubmitPlan: boolean;
+}
 
 /** Issue 候选（建议区只用到这些字段） */
 export interface IssueCandidate {
@@ -145,15 +172,13 @@ export interface SetupProject { id: string; name: string; workspaceDir: string; 
 export interface SetupSnapshot { revision: string; restartRequired: boolean; connections: SetupConnection[]; agents: SetupAgent[]; projects: SetupProject[]; pricing: Array<SetupPrice & { provider: ModelProvider }>; }
 /** 桌面外壳 detect_local_cli 的结果：程序路径与配置文件中的非机密项（不含任何凭证的值） */
 export interface LocalCliConfig {
-  file: string;
-  providerId: string | null;
   baseUrl: string | null;
   /** 凭证种类：auth-token / api-key / key-helper / env-key / inline-token / login */
   credential: 'auth-token' | 'api-key' | 'key-helper' | 'env-key' | 'inline-token' | 'login' | null;
   apiKeyEnv: string | null;
   model: string | null;
   smallModel: string | null;
-  wireApi: string | null;
+  wireApi: 'responses' | 'chat' | 'unsupported' | null;
   /** 出于安全没有导入的项 */
   skipped: Array<'base-url-unsafe' | 'query-params' | 'extra-headers'>;
 }

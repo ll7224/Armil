@@ -1,6 +1,6 @@
 //! 本机 AI CLI 检测：找程序路径，并从 CLI 配置文件里按白名单取出可以导入成「连接」的非机密项。
 //!
-//! 边界：Key、令牌等凭证的值一律不读出、不返回，只报告「用了哪种凭证」；
+//! 点击检测后在本机读取配置；凭证值不返回、不保存、不上传，只报告凭证种类；
 //! 带用户名密码或查询参数的地址、额外请求头都可能夹带凭证，整项不导入，只在 `skipped` 里说明。
 //! 不执行 CLI，也不读取 Codex 的 auth.json 内容（只看文件是否存在）。
 
@@ -26,8 +26,10 @@ pub struct LocalCli {
 #[serde(rename_all = "camelCase")]
 pub struct LocalCliConfig {
     /// 读取的配置文件路径
+    #[serde(skip_serializing)]
     pub file: String,
     /// Codex 的 model_provider（Claude Code 无此项）
+    #[serde(skip_serializing)]
     pub provider_id: Option<String>,
     /// 上游地址；含凭证、查询参数或片段时不导入
     pub base_url: Option<String>,
@@ -56,7 +58,12 @@ pub fn detect() -> Vec<LocalCli> {
     let claude_dir = config_dir("CLAUDE_CONFIG_DIR", ".claude");
     let codex_dir = config_dir("CODEX_HOME", ".codex");
 
-    let mut claude = LocalCli { engine: "claude-code", path: find_executable(&dirs, "claude"), config: None, config_error: None };
+    detect_in(&dirs, claude_dir.as_deref(), codex_dir.as_deref())
+}
+
+/// 注入目录供隔离测试，不依赖运行机器上的用户配置。
+fn detect_in(dirs: &[PathBuf], claude_dir: Option<&Path>, codex_dir: Option<&Path>) -> Vec<LocalCli> {
+    let mut claude = LocalCli { engine: "claude-code", path: find_executable(dirs, "claude"), config: None, config_error: None };
     if let Some(dir) = claude_dir {
         let file = dir.join("settings.json");
         match read_optional(&file) {
@@ -69,7 +76,7 @@ pub fn detect() -> Vec<LocalCli> {
         }
     }
 
-    let mut codex = LocalCli { engine: "codex", path: find_executable(&dirs, "codex"), config: None, config_error: None };
+    let mut codex = LocalCli { engine: "codex", path: find_executable(dirs, "codex"), config: None, config_error: None };
     if let Some(dir) = codex_dir {
         let file = dir.join("config.toml");
         let logged_in = dir.join("auth.json").is_file();
@@ -123,7 +130,10 @@ fn safe_env_name(value: &str) -> Option<String> {
 /// 模型名只是标识符；过长或带空白的值不导入
 fn safe_model(value: &str) -> Option<String> {
     let value = value.trim();
-    (!value.is_empty() && value.len() <= 200 && !value.chars().any(char::is_whitespace)).then(|| value.to_string())
+    let lowered = value.to_ascii_lowercase();
+    (!value.is_empty() && value.len() <= 200 && !value.chars().any(char::is_whitespace)
+        && !["sk-", "ghp_", "github_pat_", "npm_", "xoxb-"].iter().any(|prefix| lowered.starts_with(prefix)))
+        .then(|| value.to_string())
 }
 
 /// Claude Code 的 settings.json：顶层 model、apiKeyHelper 与 env 中的 ANTHROPIC_* 变量
@@ -132,9 +142,16 @@ pub fn parse_claude_settings(text: &str, file: &str) -> Result<LocalCliConfig, S
     let env = json.get("env").and_then(|env| env.as_object());
     let env_str = |key: &str| env.and_then(|env| env.get(key)).and_then(|value| value.as_str()).filter(|value| !value.is_empty());
     let mut config = LocalCliConfig { file: file.to_string(), ..Default::default() };
+    let mut sensitive: Vec<&str> = [env_str("ANTHROPIC_AUTH_TOKEN"), env_str("ANTHROPIC_API_KEY"),
+        env_str("ANTHROPIC_CUSTOM_HEADERS"), json.get("apiKeyHelper").and_then(|v| v.as_str())]
+        .into_iter().flatten().filter(|s| !s.is_empty()).collect();
+    if let Some(headers) = env_str("ANTHROPIC_CUSTOM_HEADERS") {
+        sensitive.extend(headers.lines().filter_map(|line| line.split_once(':').map(|(_, value)| value.trim())).filter(|value| !value.is_empty()));
+    }
+    let safe = |value: &str| !sensitive.iter().any(|secret| value.contains(secret));
 
     if let Some(url) = env_str("ANTHROPIC_BASE_URL") {
-        config.base_url = safe_base_url(url);
+        config.base_url = safe(url).then(|| safe_base_url(url)).flatten();
         if config.base_url.is_none() { config.skipped.push("base-url-unsafe"); }
     }
     // 只判断存在与否，值留在本机
@@ -143,8 +160,8 @@ pub fn parse_claude_settings(text: &str, file: &str) -> Result<LocalCliConfig, S
         else if json.get("apiKeyHelper").and_then(|value| value.as_str()).is_some_and(|value| !value.is_empty()) { Some("key-helper") }
         else { None };
     if env_str("ANTHROPIC_CUSTOM_HEADERS").is_some() { config.skipped.push("extra-headers"); }
-    config.model = env_str("ANTHROPIC_MODEL").or_else(|| json.get("model").and_then(|value| value.as_str())).and_then(safe_model);
-    config.small_model = env_str("ANTHROPIC_DEFAULT_HAIKU_MODEL").or_else(|| env_str("ANTHROPIC_SMALL_FAST_MODEL")).and_then(safe_model);
+    config.model = env_str("ANTHROPIC_MODEL").or_else(|| json.get("model").and_then(|value| value.as_str())).filter(|v| safe(v)).and_then(safe_model);
+    config.small_model = env_str("ANTHROPIC_DEFAULT_HAIKU_MODEL").or_else(|| env_str("ANTHROPIC_SMALL_FAST_MODEL")).filter(|v| safe(v)).and_then(safe_model);
     Ok(config)
 }
 
@@ -165,7 +182,21 @@ pub fn parse_codex_config(text: &str, file: &str, logged_in: bool) -> Result<Loc
             if config.base_url.is_none() { config.skipped.push("base-url-unsafe"); }
         }
         config.api_key_env = str_of(Some(provider), "env_key").as_deref().and_then(safe_env_name);
-        config.wire_api = str_of(Some(provider), "wire_api");
+        config.wire_api = str_of(Some(provider), "wire_api").map(|value| match value.as_str() {
+            "responses" => "responses".into(), "chat" => "chat".into(), _ => "unsupported".into(),
+        });
+        let mut secrets = Vec::new();
+        if let Some(secret) = provider.get("experimental_bearer_token").and_then(|v| v.as_str()).filter(|v| !v.is_empty()) { secrets.push(secret); }
+        for field in ["http_headers", "query_params"] {
+            if let Some(table) = provider.get(field).and_then(|value| value.as_table()) {
+                secrets.extend(table.values().filter_map(|value| value.as_str()).filter(|value| !value.is_empty()));
+            }
+        }
+        for secret in secrets {
+            if config.base_url.as_ref().is_some_and(|value| value.contains(secret)) { config.base_url = None; config.skipped.push("base-url-unsafe"); }
+            if config.model.as_ref().is_some_and(|value| value.contains(secret)) { config.model = None; }
+            if config.api_key_env.as_ref().is_some_and(|value| value.contains(secret)) { config.api_key_env = None; }
+        }
         if provider.contains_key("query_params") { config.skipped.push("query-params"); }
         if provider.contains_key("http_headers") || provider.contains_key("env_http_headers") { config.skipped.push("extra-headers"); }
         config.credential = if config.api_key_env.is_some() { Some("env-key") }
@@ -253,4 +284,58 @@ mod tests {
         assert!(parse_codex_config("not = [valid", "c", false).is_err());
         assert!(parse_claude_settings("{", "s").is_err());
     }
+    #[test]
+    fn known_secret_is_never_returned_in_other_fields_or_metadata() {
+        let secret = "fake-test-key-123456";
+        let text = format!(r#"{{"model":"{secret}","env":{{"ANTHROPIC_API_KEY":"{secret}","ANTHROPIC_BASE_URL":"https://example.test/{secret}"}}}}"#);
+        let value = parse_claude_settings(&text, secret).unwrap();
+        let out = serde_json::to_string(&value).unwrap();
+        assert!(!out.contains(secret));
+        assert_eq!(value.model, None);
+        assert_eq!(value.base_url, None);
+        let text = format!("model_provider = \"{secret}\"\nmodel = \"{secret}\"\n[model_providers.{secret}]\nexperimental_bearer_token = \"{secret}\"\nwire_api = \"{secret}\"\n");
+        let value = parse_codex_config(&text, secret, false).unwrap();
+        assert!(!serde_json::to_string(&value).unwrap().contains(secret));
+        assert_eq!(value.wire_api.as_deref(), Some("unsupported"));
+    }
+
+    #[test]
+    fn scanning_returns_no_credentials_and_never_reads_auth_json() {
+        let dir = std::env::temp_dir().join(format!("agent-os-local-cli-{}-{}", std::process::id(), std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
+        let claude = dir.join("claude"); let codex = dir.join("codex");
+        std::fs::create_dir_all(&claude).unwrap(); std::fs::create_dir_all(&codex).unwrap();
+        let secret = "LOCAL_SENTINEL_SECRET_123";
+        std::fs::write(claude.join("settings.json"), format!(r#"{{"env":{{"ANTHROPIC_API_KEY":"{secret}","ANTHROPIC_MODEL":"claude-test"}}}}"#)).unwrap();
+        std::fs::write(codex.join("auth.json"), format!("not-json-{secret}")).unwrap();
+        std::fs::write(codex.join("config.toml"), "model = \"gpt-test\"\n").unwrap();
+        let result = detect_in(&[], Some(&claude), Some(&codex));
+        let serialized = serde_json::to_string(&result).unwrap();
+        assert!(!serialized.contains(secret));
+        assert!(!serialized.contains("settings.json"));
+        assert_eq!(result[0].config.as_ref().unwrap().model.as_deref(), Some("claude-test"));
+        assert_eq!(result[1].config.as_ref().unwrap().credential, Some("login"));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn short_credential_inside_url_is_not_returned() {
+        let text = r#"{"env":{"ANTHROPIC_API_KEY":"abc","ANTHROPIC_BASE_URL":"https://relay.example/v1/abc"}}"#;
+        let value = parse_claude_settings(text, "settings.json").unwrap();
+        assert_eq!(value.base_url, None);
+        assert_eq!(value.skipped, vec!["base-url-unsafe"]);
+        assert!(!serde_json::to_string(&value).unwrap().contains("abc"));
+    }
+
+    #[test]
+    fn header_secrets_are_not_repeated_in_importable_fields() {
+        let text = r#"{"env":{"ANTHROPIC_CUSTOM_HEADERS":"x-secret: abc","ANTHROPIC_BASE_URL":"https://relay.example/abc"}}"#;
+        let value = parse_claude_settings(text, "settings.json").unwrap();
+        assert_eq!(value.base_url, None);
+        assert!(!serde_json::to_string(&value).unwrap().contains("abc"));
+        let codex = "model_provider = \"relay\"\n[model_providers.relay]\nbase_url = \"https://example.com/abc\"\nhttp_headers = { token = \"abc\" }\n";
+        let value = parse_codex_config(codex, "config.toml", false).unwrap();
+        assert_eq!(value.base_url, None);
+        assert!(!serde_json::to_string(&value).unwrap().contains("abc"));
+    }
+
 }

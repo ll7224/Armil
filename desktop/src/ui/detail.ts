@@ -97,9 +97,15 @@ export function plate(decision: Decision, state: PlateState, compact: boolean, m
   const disabled = state.busy ? ' disabled' : '';
   const error = state.error ? `<p class="plate-error" role="alert">${esc(state.error)}</p>` : '';
   if (decision.kind === 'clarification') {
+    // 主路径是讨论区：产品经理会继续追问或直接给出方案；逐条作答后重新分析作为备用
     return `<form class="plate" data-plate="${esc(key)}">${head}
-      <ol class="plate-questions">${decision.questions.map((question, i) => `<li><label for="answer-${i}">${esc(question)}</label><textarea id="answer-${i}" name="answer" rows="2" required${disabled}></textarea></li>`).join('')}</ol>
-      ${error}<div class="plate-actions"><button class="btn-grease" type="submit"${disabled}>提交回答</button></div>
+      <ol class="plate-list">${decision.questions.map(question => `<li>${esc(question)}</li>`).join('')}</ol>
+      <p class="plate-hint">在任务的讨论区回答；产品经理会继续追问，或在讨论里直接给出方案。</p>
+      <div class="plate-actions"><button class="btn-grease" type="button" data-open-discussion>去讨论区回答</button></div>
+      <details class="plate-fallback"><summary>逐条回答，让产品阶段重新分析</summary>
+        <ol class="plate-questions">${decision.questions.map((question, i) => `<li><label for="answer-${i}">${esc(question)}</label><textarea id="answer-${i}" name="answer" rows="2" required${disabled}></textarea></li>`).join('')}</ol>
+        ${error}<div class="plate-actions"><button class="btn-plate" type="submit"${disabled}>提交回答</button></div>
+      </details>
     </form>`;
   }
   const actions = decision.kind === 'gate' ? decision.actions
@@ -141,7 +147,7 @@ export function taskSheet(
   detail: WorkItemDetail,
   timeline: { entries: TimelineEntry[]; truncated: boolean } | undefined,
   projectName: string,
-  options: { compact: boolean; back: boolean },
+  options: { compact: boolean; back: boolean; discussion?: string },
 ): string {
   const stages = [...detail.stages].sort((a, b) => a.seq - b.seq);
   const current = stages.find(stage => stage.status !== 'completed');
@@ -171,6 +177,7 @@ export function taskSheet(
       ${detail.stopReason ? `<p class="sheet-stop">${esc(detail.stopReason)}</p>` : ''}
     </header>
     <ol class="rail" aria-label="阶段">${stages.map(stage => stageCell(stage, current)).join('')}</ol>
+    ${options.discussion ?? ''}
     <section class="sheet-log" aria-label="记录">
       <details class="goal"${timeline ? '' : ' open'}><summary>目标${detail.background ? '与背景' : ''}</summary><div class="prose">${esc(detail.goal)}${detail.background ? `\n\n${esc(detail.background)}` : ''}</div></details>
       ${log}
