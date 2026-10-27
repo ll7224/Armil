@@ -9,20 +9,23 @@
  * 正在填写的回答和说明不会被实时更新冲掉。列表重画时用 FLIP 让进程单滑到新槽位。
  */
 import { CoreClient, type PendingDecisions } from '../api.js';
+import { invoke } from '@tauri-apps/api/core';
 import { STAGE_LABELS, type Board } from '../board.js';
 import { toDecisions, type Decision } from '../decisions.js';
-import { deleteToken } from '../credentials.js';
+import { deleteToken, inTauri } from '../credentials.js';
 import { buildInbox, decisionWorkItem, urgentCount } from '../inbox.js';
 import { LiveBoard, type ConnectionState } from '../live-board.js';
 import { buildTimeline, type TimelineEntry } from '../timeline.js';
-import type { BoardItem, GateAction, ProjectSummary, WorkItemDetail } from '../types.js';
+import type { BoardItem, GateAction, ModelProvider, ProjectSummary, SetupChange, SetupPrice, SetupSnapshot, WorkItemDetail } from '../types.js';
 import { blockedPlate, clearedPlate, intakePlate, looseSheet, plate, STATUS_NAMES, taskSheet, type PlateState } from './detail.js';
 import { callsign, esc, usd } from './dom.js';
 import { ICONS } from './icons.js';
 import { inboxStrip, miniStrip, taskStrip } from './strips.js';
+import { setupList, setupSheet, type LocalCli, type SetupKind } from './setup.js';
 
-type View = 'inbox' | 'tasks';
-type Selection = { kind: 'task'; id: string } | { kind: 'decision'; key: string } | { kind: 'new' };
+type View = 'inbox' | 'tasks' | 'setup';
+type Selection = { kind: 'task'; id: string } | { kind: 'decision'; key: string } | { kind: 'new' }
+  | { kind: 'setup'; section: SetupKind; id?: string; template?: string };
 
 /** 任务列表的槽位：按状态分组，待人处理的排最前 */
 const TASK_BAYS: Array<{ status: BoardItem['status']; title: string }> = [
@@ -61,6 +64,9 @@ export class App {
   /** 首次拿到待决定事项时自动打开第一项，只做一次 */
   private landed = false;
   private readonly root: HTMLElement;
+  private setupData?: SetupSnapshot;
+  private setupError?: string;
+  private localCli?: LocalCli[];
 
   constructor(private readonly client: CoreClient, mount: HTMLElement, private readonly onSignOut: (message?: string) => void) {
     this.root = mount;
@@ -93,6 +99,7 @@ export class App {
 
   /** 深链接与外部跳转：打开某个任务并让放行板可见 */
   focusTask(id: string): void {
+    if (this.view === 'setup') { this.view = 'inbox'; this.renderNav(); }
     this.select({ kind: 'task', id });
   }
 
@@ -124,6 +131,7 @@ export class App {
     if (state.kind === 'live' && this.projects.length === 0) {
       void this.loadProjects().then(() => { this.renderNav(); this.renderList(); void this.refreshUsage(); });
     }
+    if (state.kind === 'live' && this.view === 'setup') void this.loadSetup();
     if (state.kind === 'unauthorized') {
       this.stop();
       void deleteToken(this.client.baseUrl).then(() => this.onSignOut('令牌已失效，请重新输入'));
@@ -207,6 +215,10 @@ export class App {
   private setView(view: View): void {
     this.view = view;
     this.stacked = false;
+    if (view === 'setup') {
+      this.selection = { kind: 'setup', section: 'overview' };
+      void this.loadSetup();
+    } else if (this.selection?.kind === 'setup') this.selection = undefined;
     this.renderNav();
     this.renderList();
     this.renderPane();
@@ -259,6 +271,7 @@ export class App {
       <nav class="nav-main">
         <button type="button" class="nav-item${this.view === 'inbox' ? ' is-active' : ''}" data-view="inbox">${ICONS.inbox}<span>待我决定</span>${urgent ? `<span class="badge">${urgent}</span>` : ''}</button>
         <button type="button" class="nav-item${this.view === 'tasks' ? ' is-active' : ''}" data-view="tasks">${ICONS.strips}<span>任务</span></button>
+        <button type="button" class="nav-item${this.view === 'setup' ? ' is-active' : ''}" data-view="setup">${ICONS.settings}<span>接入</span></button>
       </nav>
       <div class="nav-section">
         <h2 class="nav-label">项目</h2>
@@ -300,6 +313,12 @@ export class App {
     const shell = this.root.querySelector<HTMLElement>('.shell')!;
     shell.classList.toggle('is-stacked', this.compact && this.stacked && Boolean(this.selection));
     shell.classList.toggle('is-flow', this.view === 'tasks' && this.tasksMode === 'flow');
+    if (this.view === 'setup') {
+      head.innerHTML = `<h1 class="bay-title">接入配置</h1><div class="bay-tools">${this.setupData?.restartRequired ? '<span class="setup-pending">待重启生效</span>' : ''}</div>`;
+      body.classList.remove('is-flow');
+      body.innerHTML = setupList(this.setupData, this.localCli, this.setupError);
+      return;
+    }
     const projectLabel = this.project ? ` · ${this.projectName(this.project)}` : '';
     const flowToggle = this.view === 'tasks'
       ? `<div class="seg" role="group" aria-label="显示方式">
@@ -396,6 +415,16 @@ export class App {
     const selection = this.selection;
     const back = this.compact;
     this.root.querySelector('.pane')?.classList.toggle('is-loose', selection?.kind === 'decision');
+    if (this.view === 'setup') {
+      const chosen = selection?.kind === 'setup' ? selection : { kind: 'setup' as const, section: 'overview' as const };
+      if (!this.setupData) {
+        scroll.innerHTML = this.setupError ? looseSheet('无法打开接入配置', this.setupError, back) : '';
+      } else if (!scroll.querySelector('[data-setup-form]')) {
+        scroll.innerHTML = setupSheet(chosen.section, this.setupData, chosen.id, chosen.template);
+      }
+      this.renderPlate();
+      return;
+    }
     if (!selection) {
       scroll.innerHTML = this.paneIdle();
       this.renderPlate();
@@ -423,6 +452,7 @@ export class App {
       this.renderPlate();
       return;
     }
+    if (selection.kind !== 'decision') return;
     const decision = this.decisions.find(d => `${d.kind}:${d.id}` === selection.key);
     if (!decision) {
       scroll.innerHTML = looseSheet('这件事已经处理完了', '可能在别处被处理，或者刚刚完成。', back);
@@ -553,7 +583,14 @@ export class App {
   private bind(): void {
     this.root.addEventListener('click', event => void this.onClick(event));
     this.root.addEventListener('submit', event => void this.onSubmit(event));
-    this.root.addEventListener('input', event => this.rememberNote(event.target as HTMLTextAreaElement));
+    this.root.addEventListener('input', event => {
+      const target = event.target as HTMLInputElement;
+      if (target.name === 'repositoryUrl') {
+        const result = target.closest('form')?.querySelector<HTMLElement>('[data-repo-result]');
+        if (result) result.textContent = '';
+      }
+      this.rememberNote(event.target as HTMLTextAreaElement);
+    });
     window.addEventListener('keydown', event => this.onKey(event));
   }
 
@@ -562,6 +599,13 @@ export class App {
     const hit = <T extends HTMLElement>(selector: string) => target.closest<T>(selector);
     const view = hit('[data-view]');
     if (view) return this.setView(view.dataset.view as View);
+    const setup = hit('[data-setup-open]');
+    if (setup && this.setupData) return this.openSetup(setup.dataset.setupOpen as SetupKind, setup.dataset.setupId);
+    const template = hit('[data-setup-template]');
+    if (template && this.setupData) return this.openSetup('agent', undefined, template.dataset.setupTemplate);
+    if (hit('[data-setup-refresh]')) return this.loadSetup();
+    if (hit('[data-setup-detect]')) return this.detectLocalCli();
+    if (hit('[data-setup-check-repo]')) return this.checkSetupRepository(hit('[data-setup-check-repo]')!.closest<HTMLFormElement>('form')!);
     const project = hit('[data-project]');
     if (project) {
       this.project = project.dataset.project || undefined;
@@ -583,6 +627,11 @@ export class App {
     if (hit('[data-palette]')) return this.openPalette();
     if (hit('[data-back]')) {
       this.stacked = false;
+      if (this.view === 'setup') {
+        this.selection = { kind: 'setup', section: 'overview' };
+        const slot = this.root.querySelector<HTMLElement>('.sheet-slot');
+        if (slot && this.setupData) slot.innerHTML = setupSheet('overview', this.setupData);
+      }
       this.renderList();
       return;
     }
@@ -610,8 +659,109 @@ export class App {
   private async onSubmit(event: Event): Promise<void> {
     const form = event.target as HTMLFormElement;
     event.preventDefault();
+    if (form.matches('[data-setup-form]')) return this.saveSetup(form);
     if (form.matches('[data-compose]')) return this.publish(form);
     if (form.matches('[data-plate]') && form.dataset.plate!.startsWith('clarification:')) return this.decide(form.dataset.plate!, 'answer', form);
+  }
+
+  /** 接入配置只保存到核心，不改变当前运行中的调度器。 */
+  private async loadSetup(): Promise<void> {
+    try {
+      this.setupData = await this.client.setup();
+      this.setupError = undefined;
+    } catch (error) {
+      this.setupError = (error as Error).message;
+    }
+    if (this.view === 'setup') { this.renderList(); this.renderPane(); }
+  }
+
+  private openSetup(section: SetupKind, id?: string, template?: string): void {
+    if (!this.setupData) return;
+    this.selection = { kind: 'setup', section, id, template };
+    this.stacked = true;
+    const slot = this.root.querySelector<HTMLElement>('.sheet-slot');
+    if (slot) slot.innerHTML = setupSheet(section, this.setupData, id, template);
+    const scroller = this.root.querySelector<HTMLElement>('.pane-scroll');
+    if (scroller) scroller.scrollTop = 0;
+    this.renderList();
+    this.renderPlate();
+    this.root.querySelector<HTMLElement>('.pane')?.focus({ preventScroll: true });
+  }
+
+  private async detectLocalCli(): Promise<void> {
+    if (!inTauri()) {
+      this.setupError = '请在偃师桌面应用中检测本机 CLI；浏览器不读取本机程序。';
+      this.localCli = undefined;
+      this.renderList();
+      return;
+    }
+    try { this.localCli = await invoke<LocalCli[]>('detect_local_cli'); this.setupError = undefined; }
+    catch (error) { this.setupError = `检测失败：${(error as Error).message}`; }
+    this.renderList();
+  }
+
+  private async checkSetupRepository(form: HTMLFormElement): Promise<void> {
+    const result = form.querySelector<HTMLElement>('[data-repo-result]');
+    const button = form.querySelector<HTMLButtonElement>('[data-setup-check-repo]');
+    if (!result || !button) return;
+    button.disabled = true; result.textContent = '正在检查…';
+    const input = form.querySelector<HTMLInputElement>('input[name=repositoryUrl]')!;
+    const url = input.value.trim();
+    try {
+      const check = await this.client.checkRepository(url);
+      if (input.value.trim() === url) result.textContent = check.message;
+    } catch (error) { if (input.value.trim() === url) result.textContent = `检查失败：${(error as Error).message}`; }
+    finally { button.disabled = false; }
+  }
+
+  private async saveSetup(form: HTMLFormElement): Promise<void> {
+    if (!this.setupData) return;
+    const data = new FormData(form);
+    const value = (key: string) => String(data.get(key) ?? '').trim();
+    const kind = form.dataset.setupForm;
+    const revision = form.dataset.revision!;
+    const mode = form.dataset.mode as 'create' | 'edit';
+    const identity = { mode, ...(form.dataset.expectedId ? { expectedId: form.dataset.expectedId } : {}) };
+    const feedback = form.querySelector<HTMLElement>('.setup-feedback')!;
+    const submit = form.querySelector<HTMLButtonElement>('button[type=submit]')!;
+    feedback.hidden = true;
+    try {
+      let change: SetupChange;
+      if (kind === 'connection') {
+        let headers: Record<string, string>; let pricing: SetupPrice[];
+        try { headers = JSON.parse(value('headers')); pricing = JSON.parse(value('pricing')); }
+        catch { throw new Error('请求头或单价不是有效的 JSON，请检查后再保存。'); }
+        const baseUrl = value('baseUrl'); const auth = value('auth'); const apiKeyEnv = value('apiKeyEnv');
+        const apiKey = String(data.get('apiKey') ?? '');
+        change = { kind, revision, ...identity, connection: { id: value('id'), provider: value('provider') as ModelProvider,
+          baseUrl: baseUrl || null, auth: auth ? auth as 'bearer' | 'x-api-key' : null,
+          ...(apiKeyEnv ? { apiKeyEnv } : {}), headers, pricing }, ...(apiKey ? { apiKey } : {}) };
+      } else if (kind === 'agent') {
+        const scope = data.getAll('projectScope').map(String);
+        const all = data.has('allProjects');
+        if (!all && scope.length === 0) throw new Error('请选择至少一个项目，或选择全部项目。');
+        change = { kind, revision, ...identity, agent: { id: value('id'), role: value('role'), capabilities: value('capabilities').split(/[,，]/).map(s => s.trim()).filter(Boolean),
+          engine: value('engine') as 'direct' | 'claude-code' | 'codex', provider: value('provider') as ModelProvider, model: value('model'),
+          smallModel: value('smallModel') || null, connectionId: value('connectionId') || null, projects: all ? null : scope,
+          maxConcurrency: Number(value('maxConcurrency')) } };
+      } else if (kind === 'project') {
+        change = { kind, revision, ...identity, project: { id: value('id'), name: value('name'), workspaceDir: value('workspaceDir'),
+          limitUsd: Number(value('limitUsd')), repositoryUrl: value('repositoryUrl'), baseBranch: value('baseBranch'), issuesEnabled: data.has('issuesEnabled') } };
+      } else return;
+      submit.disabled = true;
+      const updated = await this.client.saveSetup(change);
+      this.setupData = updated;
+      this.renderList();
+      if (form.isConnected) {
+        const id = change.kind === 'connection' ? change.connection.id : change.kind === 'agent' ? change.agent.id : change.project.id;
+        this.selection = { kind: 'setup', section: kind as SetupKind, id };
+        const slot = this.root.querySelector<HTMLElement>('.sheet-slot');
+        if (slot) slot.innerHTML = setupSheet(kind as SetupKind, updated, id, undefined, { message: '已保存。重启核心后生效；当前任务不受影响。' });
+      }
+    } catch (error) {
+      feedback.textContent = `未能保存：${(error as Error).message}`;
+      feedback.classList.add('is-error'); feedback.hidden = false;
+    } finally { submit.disabled = false; }
   }
 
   private async publish(form: HTMLFormElement): Promise<void> {
@@ -735,6 +885,7 @@ export class App {
     const mod = event.metaKey || event.ctrlKey;
     if (mod && event.key.toLowerCase() === 'n') {
       event.preventDefault();
+      if (this.view === 'setup') this.setView('tasks');
       this.select({ kind: 'new' });
     } else if (mod && event.key.toLowerCase() === 'k') {
       event.preventDefault();

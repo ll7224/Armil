@@ -13,6 +13,7 @@ export const ICONS = {
   /** 流转视图：分列 */
   columns: icon('<rect x="2" y="2.5" width="3.2" height="11" rx=".5"/><rect x="6.4" y="2.5" width="3.2" height="7" rx=".5"/><rect x="10.8" y="2.5" width="3.2" height="9" rx=".5"/>'),
   plus: icon('<path d="M8 3v10M3 8h10"/>'),
+  settings: icon('<circle cx="8" cy="8" r="2.4"/><path d="M8 1.8v1.4M8 12.8v1.4M1.8 8h1.4M12.8 8h1.4M3.6 3.6l1 1M11.4 11.4l1 1M12.4 3.6l-1 1M4.6 11.4l-1 1"/>'),
   search: icon('<circle cx="7" cy="7" r="4.2"/><path d="m10.2 10.2 3.3 3.3"/>'),
   back: icon('<path d="M9.8 3.5 5.3 8l4.5 4.5"/>'),
   external: icon('<path d="M9 3h4v4"/><path d="M13 3 7.5 8.5"/><path d="M11.5 9.5V13H3V4.5h3.5"/>'),

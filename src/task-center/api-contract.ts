@@ -9,9 +9,24 @@ import { z } from 'zod/v4';
 import { ClassificationSchema } from './classifier.js';
 import { IssueScoreSchema } from './intake.js';
 import { STAGE_TEMPLATE_IDS, WORK_ITEM_TEMPLATES } from './templates.js';
+import { SetupChangeSchema } from './setup.js';
 
 /** 所有错误响应的统一结构 */
 export const ErrorSchema = z.object({ error: z.string() }).meta({ id: 'Error' });
+export const SetupSnapshotSchema = z.object({
+  revision: z.string(), restartRequired: z.boolean(),
+  connections: z.array(z.object({ id: z.string(), provider: z.enum(['anthropic', 'openai']), baseUrl: z.string().optional(),
+    apiKeyEnv: z.string(), auth: z.enum(['bearer', 'x-api-key']).optional(), headers: z.record(z.string(), z.string()),
+    pricing: z.array(z.object({ model: z.string(), inputPerMTok: z.number(), outputPerMTok: z.number() }).passthrough()),
+    keyConfigured: z.boolean(), keySource: z.enum(['managed', 'environment']) })),
+  agents: z.array(z.object({ id: z.string(), role: z.string(), capabilities: z.array(z.string()), engine: z.string(), provider: z.string(),
+    model: z.string(), connectionId: z.string().optional(), projects: z.array(z.string()).optional(), maxConcurrency: z.number() }).passthrough()),
+  projects: z.array(z.object({ id: z.string(), name: z.string(), workspaceDir: z.string(), limitUsd: z.number().nullable(),
+    repository: z.object({ owner: z.string(), repo: z.string(), baseBranch: z.string() }).passthrough().nullable(), issuesEnabled: z.boolean() })),
+  pricing: z.array(z.object({ provider: z.string(), model: z.string(), inputPerMTok: z.number(), outputPerMTok: z.number() }).passthrough()),
+}).meta({ id: 'SetupSnapshot' });
+export const RepositoryCheckSchema = z.object({ url: z.string() }).meta({ id: 'RepositoryCheck' });
+export const RepositoryCheckResultSchema = z.object({ ok: z.boolean(), message: z.string() }).meta({ id: 'RepositoryCheckResult' });
 
 /** 手动发布工作项的请求体；不指定 template 时先由分类 Agent 判断类型与清晰度，再由核心确定模板 */
 export const NewWorkItemSchema = z.object({
@@ -380,6 +395,7 @@ export const ResetEventSchema = z.object({
 
 /** 写入 components.schemas 的全部结构，顺序即文档中的顺序 */
 const SCHEMAS = [
+  SetupChangeSchema, SetupSnapshotSchema, RepositoryCheckSchema, RepositoryCheckResultSchema,
   WorkItemControlSchema, WorkItemControlsSchema, ErrorSchema, NewWorkItemSchema, WorkItemSchema, StageTaskSchema, WorkItemDetailSchema,
   ProjectSummarySchema, SnapshotSchema, ProjectUsageSchema, StageLogSchema, TokenSchema,
   EscalationSchema, NetworkDenialSchema, EscalationDecisionSchema, GateApprovalSchema, GateDecisionSchema,
@@ -396,7 +412,7 @@ const errors = {
   401: { description: '缺少或无效的管理员令牌', ...json('Error') },
 };
 
-const REQUEST_SCHEMAS = new Set<z.ZodType>([WorkItemControlSchema, NewWorkItemSchema, EscalationDecisionSchema, GateDecisionSchema, ClarificationAnswerSchema, CandidateDecisionSchema, ThresholdConfirmSchema]);
+const REQUEST_SCHEMAS = new Set<z.ZodType>([SetupChangeSchema, RepositoryCheckSchema, WorkItemControlSchema, NewWorkItemSchema, EscalationDecisionSchema, GateDecisionSchema, ClarificationAnswerSchema, CandidateDecisionSchema, ThresholdConfirmSchema]);
 
 function componentSchemas(): Record<string, unknown> {
   // Requests are described as clients send them (defaults optional), responses as the core returns them.
@@ -426,6 +442,13 @@ export function buildOpenApiDocument(version: string): Record<string, unknown> {
       '/api/v1/health': { get: { summary: '健康检查', security: [], responses: { 200: { description: 'OK' } } } },
       '/api/v1/openapi.json': { get: { summary: '本文档', security: [], responses: { 200: { description: 'OpenAPI 3.1' } } } },
       '/api/v1/auth/rotate': { post: { summary: '轮换管理员令牌（旧令牌立即失效，新令牌只返回这一次）', responses: { 200: { description: '新令牌', ...json('Token') }, 401: errors[401] } } },
+      '/api/v1/setup': {
+        get: { summary: '读取桌面接入配置（不返回 Key）', responses: { 200: { description: '配置', ...json('SetupSnapshot') }, 401: errors[401] } },
+        post: { summary: '保存连接、Agent 或项目配置；重启核心后生效', requestBody: { required: true, ...json('SetupChange') },
+          responses: { 200: { description: '保存后的配置', ...json('SetupSnapshot') }, ...errors, 409: { description: '配置已变化', ...json('Error') } } },
+      },
+      '/api/v1/setup/check-repository': { post: { summary: '检查 GitHub App 是否能访问仓库', requestBody: { required: true, ...json('RepositoryCheck') },
+        responses: { 200: { description: '检查结果', ...json('RepositoryCheckResult') }, ...errors } } },
       '/api/v1/projects': { get: { summary: '项目列表', responses: { 200: { description: '项目', content: { 'application/json': { schema: { type: 'object', properties: { projects: { type: 'array', items: ref('ProjectSummary') } }, required: ['projects'] } } } }, 401: errors[401] } } },
       '/api/v1/projects/{id}/usage': {
         get: {

@@ -3,7 +3,7 @@
  */
 import { AuthError } from './sse.js';
 import type { HistoryEvent } from './timeline.js';
-import type { BoardItem, Escalation, GateAction, GateApproval, IntakeReport, IssueCandidate, NewWorkItem, ProductArtifact, ProjectSummary, Snapshot, WorkItemDetail } from './types.js';
+import type { BoardItem, Escalation, GateAction, GateApproval, IntakeReport, IssueCandidate, NewWorkItem, ProductArtifact, ProjectSummary, SetupChange, SetupSnapshot, Snapshot, WorkItemDetail } from './types.js';
 
 /** 待管理员处理的全部事项 */
 export interface PendingDecisions {
@@ -46,6 +46,14 @@ export class CoreClient {
 
   projects(): Promise<{ projects: ProjectSummary[] }> {
     return this.request('/api/v1/projects');
+  }
+
+  setup(): Promise<SetupSnapshot> { return this.request('/api/v1/setup'); }
+  saveSetup(change: SetupChange): Promise<SetupSnapshot> {
+    return this.request('/api/v1/setup', { method: 'POST', body: JSON.stringify(change) });
+  }
+  checkRepository(url: string): Promise<{ ok: boolean; message: string }> {
+    return this.request('/api/v1/setup/check-repository', { method: 'POST', body: JSON.stringify({ url }) });
   }
 
   snapshot(): Promise<Snapshot> {

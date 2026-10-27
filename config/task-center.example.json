@@ -186,6 +186,7 @@
       "cacheWrite1hPerMTok": 4
     }
   ],
+  "connections": [],
   "projects": [
     {
       "id": "sandbox-a",

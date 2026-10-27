@@ -7,6 +7,27 @@
 /// 钥匙串条目的服务名；账户名为核心地址，连接不同核心各存各的令牌
 const KEYCHAIN_SERVICE: &str = "agent-os.task-center";
 
+#[derive(serde::Serialize)]
+struct LocalCli { engine: &'static str, path: Option<String> }
+
+/// 仅检查桌面所在机器的 CLI 文件，不读取登录凭证，也不执行 CLI。
+#[tauri::command]
+fn detect_local_cli() -> Vec<LocalCli> {
+    use std::os::unix::fs::PermissionsExt;
+    let mut paths: Vec<std::path::PathBuf> = std::env::var_os("PATH")
+        .map(|path| std::env::split_paths(&path).collect()).unwrap_or_default();
+    if let Some(home) = std::env::var_os("HOME") {
+        paths.push(std::path::PathBuf::from(home).join(".local/bin"));
+    }
+    paths.extend(["/opt/homebrew/bin", "/usr/local/bin", "/usr/bin"].into_iter().map(std::path::PathBuf::from));
+    [("claude-code", "claude"), ("codex", "codex")].into_iter().map(|(engine, binary)| {
+        let path = paths.iter().map(|dir| dir.join(binary)).find(|candidate| {
+            candidate.metadata().map(|metadata| metadata.is_file() && metadata.permissions().mode() & 0o111 != 0).unwrap_or(false)
+        }).map(|path| path.to_string_lossy().into_owned());
+        LocalCli { engine, path }
+    }).collect()
+}
+
 fn entry(account: &str) -> Result<keyring::Entry, String> {
     keyring::Entry::new(KEYCHAIN_SERVICE, account).map_err(|e| format!("打开钥匙串失败：{e}"))
 }
@@ -40,7 +61,7 @@ fn delete_token(account: String) -> Result<(), String> {
 pub fn run() {
     tauri::Builder::default()
         .plugin(tauri_plugin_deep_link::init())
-        .invoke_handler(tauri::generate_handler![save_token, load_token, delete_token])
+        .invoke_handler(tauri::generate_handler![save_token, load_token, delete_token, detect_local_cli])
         .run(tauri::generate_context!())
         .expect("启动 Agent OS 指挥台失败");
 }

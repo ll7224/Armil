@@ -11,7 +11,7 @@ import type { DatabaseSync } from 'node:sqlite';
 import { isBlockedStage, isBlockedStatus, WorkItemControlError, type WorkItemControlAction, type WorkItemControlInput } from './work-item-control.js';
 import type { BudgetEstimate } from './budget.js';
 import type { Classification } from './classifier.js';
-import type { AgentEngine } from './config.js';
+import type { AgentEngine, ModelRoute } from './config.js';
 import type { IssueScore } from './intake.js';
 import { usdToMicros } from './model-usage.js';
 import {
@@ -111,7 +111,7 @@ export interface StageTask {
 
 /** 新记录保存实际请求与当时 Agent 配置；旧记录只有四位小数和当时的 Agent id。 */
 export type RetryBudgetEstimate = (RecordedBudgetEstimate | { legacyAgentId: string; micros: number; approximate: true }) & { attempt: number };
-export type RecordedBudgetEstimate = BudgetEstimate & { agentId: string; agentProvider: BudgetEstimate['provider']; agentModel: string; agentEngine: AgentEngine };
+export type RecordedBudgetEstimate = BudgetEstimate & { agentId: string; agentProvider: BudgetEstimate['provider']; agentModel: string; agentEngine: AgentEngine; agentConnection?: ModelRoute };
 
 /** 工作项的来源：准入时的 Issue 快照 */
 export interface WorkItemSource {

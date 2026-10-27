@@ -11,7 +11,7 @@
  */
 import { AgentRegistry } from '../../src/task-center/agents.js';
 import { githubCodeHostFromEnv } from '../../src/task-center/code-host.js';
-import { DEFAULT_PROVIDER_BASE_URLS, MODEL_PROVIDERS, upstreamAuthHeaders, type ModelProvider, type ProjectUpstream } from '../../src/task-center/config.js';
+import { DEFAULT_PROVIDER_BASE_URLS, MODEL_PROVIDERS, modelEnvironment, upstreamAuthHeaders, type ModelProvider, type ProjectUpstream } from '../../src/task-center/config.js';
 import { DockerCli } from '../../src/task-center/docker.js';
 import { upstreamUrl } from '../../src/task-center/model-proxy.js';
 import { extractUsage } from '../../src/task-center/model-usage.js';
@@ -34,6 +34,7 @@ const config = await loadConfig().catch((error: Error) => {
   console.log(`✗ ${error.message}`);
   process.exit(1);
 });
+const modelEnv = modelEnvironment(config);
 ok(`配置校验通过：${config.projects.length} 个项目，${config.agents.length} 个 Agent，价格表 ${config.pricing.length} 项`);
 
 // 两个沙箱仓库
@@ -53,19 +54,30 @@ for (const project of [projectA, projectB].filter(Boolean) as NonNullable<typeof
   else ok(`项目 ${project.id} 预算 ${limit} 美元`);
   for (const [provider, upstream] of Object.entries(project.models)) {
     if (!upstream) continue;
-    if (process.env[upstream.apiKeyEnv]) ok(`项目 ${project.id} 的 ${provider} Key（${upstream.apiKeyEnv}）已设置${upstream.baseUrl ? `，上游 ${upstream.baseUrl}` : ''}`);
+    // 若该厂商的 Agent 都显式使用独立连接，旧项目上游不再是本次验收的凭证前置条件。
+    const matching = config.agents.filter(agent => agent.provider === provider && (!agent.projects || agent.projects.includes(project.id)));
+    if (matching.length && matching.every(agent => agent.connectionId)) continue;
+    if (modelEnv[upstream.apiKeyEnv]) ok(`项目 ${project.id} 的 ${provider} Key（${upstream.apiKeyEnv}）已设置${upstream.baseUrl ? `，上游 ${upstream.baseUrl}` : ''}`);
     else fail(`项目 ${project.id} 的 ${provider} Key 环境变量 ${upstream.apiKeyEnv} 未设置`);
   }
 }
+const acceptanceProjects = [projectA, projectB].filter(Boolean) as NonNullable<typeof projectA>[];
+for (const connection of config.connections.filter(c => config.agents.some(agent => agent.connectionId === c.id
+  && acceptanceProjects.some(project => !agent.projects || agent.projects.includes(project.id))))) {
+  if (modelEnv[connection.apiKeyEnv]) ok(`Agent 连接 ${connection.id}（${connection.provider}）的 Key（${connection.apiKeyEnv}）已设置${connection.baseUrl ? `，上游 ${connection.baseUrl}` : ''}`);
+  else fail(`Agent 连接 ${connection.id} 的 Key 环境变量 ${connection.apiKeyEnv} 未设置`);
+}
 
 // 每条路径需要的 Agent 能力（core 引擎的交付 / CI / 合并 / 发布由核心内置）
-const agents = new AgentRegistry(config.agents, config.projects);
+const agents = new AgentRegistry(config.agents, config.projects, config.connections, modelEnv);
 const needs: Array<[typeof projectA, string[]]> = [[projectA, ['classify', 'develop', 'test']], [projectB, ['score', 'product']]];
 for (const [project, capabilities] of needs) {
   if (!project) continue;
   for (const capability of capabilities) {
     const eligible = agents.eligible(capability, project.id);
-    if (eligible.length) ok(`项目 ${project.id} 的「${capability}」由 ${eligible.map(agent => agent.id).join('、')} 承担`);
+    const available = eligible.filter(agent => !agents.connectionUnavailable(agent));
+    if (available.length) ok(`项目 ${project.id} 的「${capability}」由 ${available.map(agent => agent.id).join('、')} 承担`);
+    else if (eligible.length) fail(agents.connectionUnavailable(eligible[0])!);
     else fail(`项目 ${project.id} 没有能承担「${capability}」的 Agent`);
   }
 }
@@ -147,14 +159,25 @@ if (process.argv.includes('--probe')) {
   for (const project of [projectA, projectB].filter(Boolean) as NonNullable<typeof projectA>[]) {
     for (const provider of MODEL_PROVIDERS) {
       const upstream = project.models[provider];
-      const apiKey = upstream && process.env[upstream.apiKeyEnv];
+      const apiKey = upstream && modelEnv[upstream.apiKeyEnv];
       if (!upstream || !apiKey) continue;
       const models = new Set(config.agents
-        .filter(agent => agent.provider === provider && (!agent.projects || agent.projects.includes(project.id)))
+        .filter(agent => !agent.connectionId && agent.provider === provider && (!agent.projects || agent.projects.includes(project.id)))
         .map(agent => agent.model));
       for (const model of models) {
         const { ok: passed, detail } = await probeModel(provider, upstream, apiKey, model);
         (passed ? ok : fail)(`项目 ${project.id} 调用 ${provider}/${model}：${detail}`);
+      }
+    }
+    for (const connection of config.connections) {
+      const apiKey = modelEnv[connection.apiKeyEnv];
+      if (!apiKey) continue;
+      const models = new Set(config.agents
+        .filter(agent => agent.connectionId === connection.id && (!agent.projects || agent.projects.includes(project.id)))
+        .flatMap(agent => [agent.model, ...(agent.smallModel ? [agent.smallModel] : [])]));
+      for (const model of models) {
+        const { ok: passed, detail } = await probeModel(connection.provider, connection, apiKey, model);
+        (passed ? ok : fail)(`项目 ${project.id} 经连接 ${connection.id} 调用 ${connection.provider}/${model}：${detail}`);
       }
     }
   }
