@@ -45,7 +45,8 @@
 
 ### 5. 任务中心 (`src/task-center/`，设计见 `docs/superpowers/specs/2026-10-21-swarm-task-center-design.md`，术语见 `CONTEXT.md`)
 - `src/task-center/main.ts` — 独立进程入口：加载配置、打开数据库、启动调度器与 HTTP API，不依赖飞书
-- `src/task-center/config.ts` — 任务中心配置：Zod 校验监听地址（非本机必须配 TLS）、数据目录、租约、全局/项目并发、阶段最大尝试次数、事件保留数与项目列表
+- `src/task-center/config.ts` — 任务中心配置：Zod 校验监听地址（非本机必须配 TLS）、数据目录、租约、全局/项目并发、阶段最大尝试次数、事件保留数与项目列表；顶层 `connections` 定义 Agent 可复用的模型连接（厂商、地址、鉴权、`apiKeyEnv`、固定请求头、连接级价格表），Agent 用 `connectionId` 引用，校验引用、厂商一致与价格；加载时叠加数据目录下的桌面接入覆盖，`modelEnvironment` 只把桌面托管的 Key 交给模型路由、不注入进程环境（说明见 `docs/agent-connections.md`）
+- `src/task-center/setup.ts` / `setup-overrides.ts` — 桌面接入：在数据目录 `desktop-setup.json`（0600、原子写入）保存连接 / Agent / 项目覆盖与桌面填写的 Key，按 ID 合并进原配置、`null` 表示清除；按配置文件元数据 + 覆盖版本做乐观并发检查；Key 不回显；已有任务或收录记录的项目不能改仓库与工作区；关闭 Issue 收录保留原规则；只支持 GitHub HTTPS 仓库；保存后须重启核心生效
 - `src/task-center/db.ts` — SQLite（`node:sqlite`）连接与只追加的编号迁移，迁移前自动 `VACUUM INTO` 备份
 - `src/task-center/store.ts` — 工作项、阶段任务与越界请求存储（批准后阶段重新就绪、拒绝后任务失败，决定早于暂停也能生效；CI / 测试失败按工作项累计修复轮次退回研发，达上限开 repair 请求；门禁审批按对象版本作废旧审批，批准 / 要求修改 / 拒绝 / 停止决定阶段去向；产品阶段只按当前尝试的产物决定去向，方案批准即完成阶段并记为工作项的已批准方案）：条件更新原子认领、续租、按持有者完成/失败并推进下一阶段；状态变更与事件同事务写入，提交后通知订阅者，提供一致性快照
 - `src/task-center/templates.ts` — 内置阶段模板（开发：（含糊时先产品）研发 → 交付 → CI 核对 → 测试 → 合并门禁 → 发布门禁 / 产品分析 / 独立测试）；未指定模板的任务先只有「分类」阶段
@@ -53,7 +54,7 @@
 - `src/task-center/executor.ts` — 阶段执行器：经 `runCli` 执行，含回放 Claude 事件流的模拟 CLI；`inspectInterrupted` 判定中断的尝试应重跑、回填还是待人处理（有副作用的执行器默认待人处理）
 - `src/task-center/work-item-control.ts` — 受阻任务控制的动作、版本输入与业务错误；API 经调度器确认旧执行退出、事务内再次核对阶段与尝试，重试不绕过待定决定，停止复用既有清理。使用说明见 `docs/blocked-task-controls.md`。
 - `src/task-center/scheduler.ts` — 调度循环：项目间轮转认领、全局与项目并发上限、按 1/3 租约周期续租、失去租约即中止；每轮先核对中断的认领（他人持有或租约过期）再填充空位；中断的自动重试上限只统计最近一次手动重试（`retry_base`）之后的尝试
-- `src/task-center/agents.ts` — Agent 注册表：按阶段能力与项目挑选有空闲并发的 Agent，优先选厂商未被封禁、预算未耗尽的（这些都在忙时等待，都不可用时照常挑选、由模型代理拒绝），没有合格 Agent 时给出可展示的原因
+- `src/task-center/agents.ts` — Agent 注册表：按阶段能力与项目挑选有空闲并发的 Agent，优先选厂商未被封禁、预算未耗尽的（这些都在忙时等待，都不可用时照常挑选、由模型代理拒绝），没有合格 Agent 时给出可展示的原因；引用连接的 Agent 在连接缺 Key 时不参与调度，未限定项目时可用于所有项目；`connectionFor` 给出不含 Key 的连接快照，随临时令牌绑定，接回运行中的 Worker 时沿用原快照
 - `src/task-center/intake.ts` — GitHub Issue 收录：按项目周期增量同步（游标 + 「平台 + 仓库 id + 编号」唯一），来源授权（维护者或可信标签）与源版本摘要；评分 Agent（direct）经模型代理评分（只衡量价值，清晰度与可行性不计入分数）、费用计入项目预算，同一源版本同一轮只评一次；来源获准且达到阈值自动生成工作项（含糊的先进产品阶段），其余进建议区；开工后来源变化只打「来源已更新」标记；新项目先进影子模式（只评分、不自动准入，按管理员的批准 / 拒绝统计各阈值的误放与漏放，达到天数或候选数后确认阈值，或跳过直接用配置阈值）
 - `src/task-center/classifier.ts` — 手动任务分类：direct 引擎经模型代理用官方 SDK（结构化输出）判断类型与清晰度，模板由核心按确定性规则选定并追加后续阶段
 - `src/task-center/docker.ts` — Docker 命令行封装：运行时与镜像自检、带标签后台启动容器、跟随日志、按标签查找
@@ -69,7 +70,7 @@
 - `src/task-center/release-gate.ts` — 发布门禁与核验（core 引擎）：审批绑定合并提交 + 环境 + 流水线配置；先落「准备触发」记录再 workflow_dispatch，按记录找回运行并轮询核验，重启或重复执行都不再触发
 - `src/task-center/workflow-triggers.ts` — 发布闸门检查：解析工作流顶层 `on:`，发布工作流只能 workflow_dispatch，仓库里不能有推送即发布的工作流
 - `src/task-center/code-host.ts` — 代码平台适配器：平台中立接口（含 Issue 增量读取、仓库稳定 id、用户角色）+ GitHub App 实现（JWT 换仓库级安装令牌，令牌经环境变量注入 git，不进命令行与仓库配置）
-- `src/task-center/model-proxy.ts` — 模型代理（独立端口）：按执行尝试签发临时令牌，剥离客户端凭证并注入 `.env` 中的真实 Key（按上游的 `auth` 用 `x-api-key` 或 Bearer，并附上 `headers` 里的固定请求头，以接入中转），透传 Anthropic Messages / OpenAI Responses（含 SSE），准入校验价格表、预算、封禁并在拒绝时暂停阶段
+- `src/task-center/model-proxy.ts` — 模型代理（独立端口）：按执行尝试签发临时令牌，剥离客户端凭证并注入真实 Key（令牌绑定了 Agent 连接时只走该连接、优先用连接单价，否则走项目上游；按上游的 `auth` 用 `x-api-key` 或 Bearer，并附上 `headers` 里的固定请求头，以接入中转），透传 Anthropic Messages / OpenAI Responses（含 SSE），准入校验价格表、预算、封禁并在拒绝时暂停阶段
 - `src/task-center/model-usage.ts` — 用量计量：统一两种协议的 usage（JSON 与流式累积），按价格表换算微美元，发送前保守预留
 - `src/task-center/budget.ts` — 预算账本：`model_usage` 持久化已用费用、内存记录在途预留，项目/全局上限检查，「无法计量」封禁与解除
 - `src/task-center/retention.ts` — 清理与保留：被管理员停止 / 拒绝的任务关闭草稿 PR（附说明）、分支保留 7 天后删除；任务结束后先存提交与 diff 摘要，worktree 保留 3 天（磁盘超限时从最早结束的提前删）；日志压缩后保留 30 天；数据库每日快照保留 7 份。清理按「种类:工作项」业务键登记，执行前先查现状，重放安全
@@ -79,7 +80,7 @@
 - `src/task-center/auth.ts` — 单管理员 Bearer 令牌：只存 SHA-256 哈希，签发即吊销旧令牌
 - `src/task-center/token-cli.ts` — `center:token rotate` 命令行与令牌一次性打印
 - `src/task-center/api-contract.ts` — 接口契约（`zod/v4`）：请求/响应/事件 Schema 与 OpenAPI 3.1 生成
-- `src/task-center/http.ts` — `/api/v1` HTTP(S) 接口：令牌认证（health、openapi.json 与通知跳转页 `/open/task/<id>` 除外；跳转页只转交 `agent-os://` 链接、不含任务内容，地址取 `listen.publicUrl` 或按监听配置推出）、快照、SSE 事件流（`Last-Event-ID` 补发，缺口返回 `reset`）、发布与查询工作项
+- `src/task-center/http.ts` — `/api/v1` HTTP(S) 接口：令牌认证（health、openapi.json 与通知跳转页 `/open/task/<id>` 除外；跳转页只转交 `agent-os://` 链接、不含任务内容，地址取 `listen.publicUrl` 或按监听配置推出）、快照、SSE 事件流（`Last-Event-ID` 补发，缺口返回 `reset`）、发布与查询工作项；`/api/v1/setup`（读取 / 保存接入配置，不返回 Key，该路径异常不打印请求相关对象）与 `/api/v1/setup/check-repository`（检查 GitHub App 能否访问仓库）
 
 ### 5.1 验收脚本 (`scripts/acceptance/`)
 - `scripts/acceptance/preflight.ts` — 只读自检：配置、预算（建议 ≤ 5 美元）、模型 Key（只报是否设置；`--probe` 时直连上游各发一个最小请求，核对鉴权、模型名与用量字段）、各路径所需 Agent 能力、Docker 镜像、GitHub App 对 A / B 仓库的访问、发布工作流只能手动触发、B 仓库预置 Issue、飞书凭证
@@ -87,9 +88,9 @@
 - `scripts/acceptance/invariants.ts` / `audit.ts` — 事后审计：回放认领事件、核对外部操作与通知，查询 GitHub 上每个工作项分支的 PR 数与发布工作流运行次数
 
 ### 6. 偃师桌面端 (`desktop/`，Tauri 2，pnpm workspace 包 `agent-os-desktop`；产品事实见 `desktop/PRODUCT.md`，视觉系统见 `desktop/DESIGN.md`)
-- `desktop/src-tauri/src/lib.rs` — Rust 外壳：只提供 `save_token` / `load_token` / `delete_token` 三个命令读写 macOS 钥匙串（服务名 `agent-os.task-center`，账户为核心地址）；注册 deep-link 插件，`tauri.conf.json` 声明 `agent-os` 协议（打包后写入 Info.plist，`tauri dev` 下 macOS 不会路由该协议）
+- `desktop/src-tauri/src/lib.rs` — Rust 外壳：`save_token` / `load_token` / `delete_token` 读写 macOS 钥匙串（服务名 `agent-os.task-center`，账户为核心地址），`detect_local_cli` 只检查本机 `claude` / `codex` 可执行文件路径（不读凭证、不执行）；注册 deep-link 插件，`tauri.conf.json` 声明 `agent-os` 协议（打包后写入 Info.plist，`tauri dev` 下 macOS 不会路由该协议）
 - `desktop/src/credentials.ts` — 令牌只进钥匙串（浏览器调试时只留内存），核心地址存 localStorage
-- `desktop/src/api.ts` — 核心管理 API 客户端（Bearer 令牌）：健康检查、项目、快照、工作项详情与事件历史、用量、发布工作项与各类决定
+- `desktop/src/api.ts` — 核心管理 API 客户端（Bearer 令牌）：健康检查、项目、快照、工作项详情与事件历史、用量、发布工作项与各类决定、接入配置读写与仓库访问检查
 - `desktop/src/sse.ts` — 用 fetch 读 SSE（EventSource 不能带 Authorization 头）与增量帧解析
 - `desktop/src/board.ts` — 看板纯函数：快照 + 按序号应用事件（重复/过期事件忽略），卡片的阶段、负责人、阻塞原因、下一步
 - `desktop/src/live-board.ts` — 实时看板：快照 → 带序号订阅 → 断线退避重连，收到 `reset` 重拉快照，令牌无效停止重连
@@ -100,6 +101,7 @@
 - `desktop/src/inbox.ts` — 待我决定的分组纯函数：门禁 → 越界请求 → 待澄清 → 执行受阻（待人处理却没有可作出的决定）→ 影子模式 → 建议区
 - `desktop/src/main.ts` — 入口：有令牌进主界面，否则连接画面；深链接在主界面就绪前先记下
 - `desktop/src/ui/app.ts` — 主界面（三栏：导航与项目 / 进程单架 / 展开的进程单）：实时数据驱动、按区域重画（放行板只在所代表的决定变化时重画，不冲掉正在填写的内容）、进程单换槽的 FLIP 动画、⌘N 新建、⌘K 跳转、窄于 760px 的紧凑模式（单栏、放行板只读）
+- `desktop/src/ui/setup.ts` — 「接入」页：模型连接、Agent、项目的列表与表单（Key 用密码框、不显示已保存的值，也可只填核心环境变量名），本机 CLI 检测结果，配置变更后提示「待重启生效」
 - `desktop/src/ui/detail.ts` / `strips.ts` / `connect.ts` — 任务详情与放行板（全界面唯一反白，红色只给人的决定）、进程单渲染、连接画面
 - 视觉方向「进程单塔台」：石墨色进程单架 + 纸质进程单，契约写在 `desktop/index.html` 的 body 开头注释里
 - `desktop/.impeccable/design.json` — `DESIGN.md` 的配套设计数据（schemaVersion 2）：阴影、动效、断点、叙述规则与可独立渲染的组件示例；颜色与排版原始 token 仍以 `DESIGN.md` frontmatter 为准。

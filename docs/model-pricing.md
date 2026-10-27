@@ -2,6 +2,8 @@
 
 任务中心的 `pricing` 按模型 ID 查价。修改本机 `config/task-center.json` 后，重启 `pnpm start:center` 生效；新环境从 `config/task-center.example.json` 复制。
 
+Agent 使用独立连接时，可在该连接的 `pricing` 中覆盖模型单价，以反映该中转的实际价格；未覆盖的模型继续使用全局价格表。连接配置与示例见 [Agent 连接配置](agent-connections.md)。
+
 来源：2026-10-24 管理员提供的 Anthropic 价格截图。以下数字按项目的「美元 / 百万 token」计价口径录入。
 
 | 模型 ID | 输入 | 输出 | 缓存读取 | 5 分钟写入 | 1 小时写入 | 条件 / 模式标记 |

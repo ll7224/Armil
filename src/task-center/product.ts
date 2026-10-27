@@ -7,7 +7,7 @@
  * 只有管理员批准的那一版方案会作为研发等后续阶段的输入；要求修改则按意见出新一版，旧版本的审核随之作废。
  * 等待作答或审核时阶段处于待人处理，不占执行并发，也不影响其他项目的调度。
  */
-import type { AgentConfig, ProjectConfig } from './config.js';
+import type { AgentConfig, ModelRoute, ProjectConfig } from './config.js';
 import type { InterruptedAttempt, StageExecution, StageExecutor, StageResult } from './executor.js';
 import { planObjectVersion, type StageTask, type TaskStore, type WorkItem } from './store.js';
 
@@ -136,6 +136,10 @@ export class ProductFlowExecutor implements StageExecutor {
 
   previousAccessToken(stage: StageTask, agent: AgentConfig): Promise<string | undefined> {
     return this.inner.previousAccessToken?.(stage, agent) ?? Promise.resolve(undefined);
+  }
+
+  previousModelAccess(stage: StageTask, agent: AgentConfig): Promise<{ token: string; connection?: ModelRoute } | undefined> {
+    return this.inner.previousModelAccess?.(stage, agent) ?? Promise.resolve(undefined);
   }
 
   /**

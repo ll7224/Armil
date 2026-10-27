@@ -6,10 +6,11 @@
  * 2. 再按项目轮转填补空闲槽位，同时受项目级与全局并发上限约束；
  * 3. 每个运行中的阶段按租约 1/3 周期续租，续租失败（被接管）立即中止执行。
  */
+import { isDeepStrictEqual } from 'node:util';
 import { isBlockedStage, isBlockedStatus, WorkItemControlError, type WorkItemControlAction, type WorkItemControlInput, type WorkItemControls } from './work-item-control.js';
 import type { AgentRegistry } from './agents.js';
 import type { BudgetEstimate } from './budget.js';
-import type { AgentConfig, AgentEngine, ProjectConfig } from './config.js';
+import type { AgentConfig, AgentEngine, ModelRoute, ProjectConfig } from './config.js';
 import type { ModelAccess, StageExecutor, StopReason } from './executor.js';
 import type { ModelAccessRegistry } from './model-proxy.js';
 import type { RecordedBudgetEstimate, RetryBudgetEstimate, StageTask, TaskStore } from './store.js';
@@ -124,13 +125,14 @@ export class TaskScheduler {
    * 暂停一个正在执行的阶段（例如模型代理发现预算耗尽）：中止 CLI，阶段与工作项转为「待人处理」并记录原因。
    * @returns 该阶段是否正由本核心执行
    */
-  pauseStage(stageId: string, reason: string, details?: { attempt?: number; estimate?: BudgetEstimate }): boolean {
+  pauseStage(stageId: string, reason: string, details?: { attempt?: number; estimate?: BudgetEstimate; connection?: ModelRoute }): boolean {
     const run = this.runs.get(stageId);
     if (run && details?.attempt !== undefined && details.attempt !== run.stage.attempts) return false;
     if (!run || run.pauseReason) return Boolean(run);
     run.pauseReason = reason;
     if (details?.estimate) run.pauseEstimate = {
       ...details.estimate, agentId: run.agent.id, agentProvider: run.agent.provider, agentModel: run.agent.model, agentEngine: run.agent.engine,
+      ...(details.connection ? { agentConnection: details.connection } : {}),
     };
     run.abort.abort(stop('paused', reason));
     return true;
@@ -170,7 +172,8 @@ export class TaskScheduler {
     return agent => {
       const matches = estimate && ('legacyAgentId' in estimate
         ? estimate.legacyAgentId === agent.id
-        : estimate.agentId === agent.id && estimate.agentProvider === agent.provider && estimate.agentModel === agent.model && estimate.agentEngine === agent.engine);
+        : estimate.agentId === agent.id && estimate.agentProvider === agent.provider && estimate.agentModel === agent.model && estimate.agentEngine === agent.engine
+          && isDeepStrictEqual(estimate.agentConnection, this.options.agents.connectionFor(agent)));
       return check?.(project, agent, matches ? { micros: estimate.micros, approximate: 'approximate' in estimate } : undefined);
     };
   }
@@ -360,18 +363,25 @@ export class TaskScheduler {
       workItemId: workItem.id,
       stageId: stage.id,
       attempt: stage.attempts,
+      connection: this.options.agents.connectionFor(agent),
       label: `${agent.role}（${agent.id}）执行阶段 ${stage.stageKey} 第 ${stage.attempts} 次尝试`,
     };
     let token: string | undefined;
     // 核心内置步骤不调用模型，不签发代理令牌
     const needsModel = agent.engine !== 'core';
     if (access && needsModel && run.mode === 'reattach') {
-      token = await this.executor.previousAccessToken?.(stage, agent);
-      if (token) access.registry.adopt(token, accessContext);
+      const previous = await this.executor.previousModelAccess?.(stage, agent);
+      token = previous?.token ?? await this.executor.previousAccessToken?.(stage, agent);
+      if (token) {
+        // 接回旧令牌时沿用其连接快照；旧执行器 / 旧记录没有快照时使用原项目上游，不能套用重启后的新连接。
+        // 取不到旧令牌则下面重新签发，仍按 Agent 当前连接路由。
+        accessContext.connection = previous?.connection;
+        access.registry.adopt(token, accessContext);
+      }
     }
     if (access && needsModel && !token) token = access.registry.issue(accessContext);
     const modelAccess: ModelAccess | undefined = access && token
-      ? { token, anthropicBaseUrl: access.anthropicBaseUrl, openaiBaseUrl: access.openaiBaseUrl }
+      ? { token, anthropicBaseUrl: access.anthropicBaseUrl, openaiBaseUrl: access.openaiBaseUrl, connection: accessContext.connection }
       : undefined;
 
     /** 该阶段已获批准的越界事项，带进提示词 */

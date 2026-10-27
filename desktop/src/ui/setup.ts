@@ -1,0 +1,85 @@
+/** 接入配置：沿用进程单与纸面表单，不把核心地址与模型连接混为一谈。 */
+import type { ModelProvider, SetupAgent, SetupConnection, SetupPrice, SetupProject, SetupSnapshot } from '../types.js';
+import { esc } from './dom.js';
+import { ICONS } from './icons.js';
+
+export type SetupKind = 'overview' | 'connection' | 'agent' | 'project';
+export interface LocalCli { engine: 'claude-code' | 'codex'; path: string | null; }
+const select = (value: string, current: string | undefined) => value === current ? ' selected' : '';
+const checked = (value: boolean) => value ? ' checked' : '';
+const field = (label: string, input: string, hint = '') => `<label class="input"><span>${esc(label)}</span>${input}${hint ? `<small class="setup-hint">${esc(hint)}</small>` : ''}</label>`;
+const text = (name: string, value = '', options = '') => `<input name="${name}" value="${esc(value)}" ${options}>`;
+
+export function setupList(data: SetupSnapshot | undefined, local: LocalCli[] | undefined, error?: string): string {
+  if (!data) return `<div class="empty"><p class="empty-title">${error ? '无法读取接入配置' : '正在读取接入配置…'}</p>${error ? `<p class="empty-text">${esc(error)}</p><button type="button" class="btn-ink" data-setup-refresh>重试</button>` : ''}</div>`;
+  const group = (title: string, kind: string, rows: string) => `<section class="slot"><h2 class="slot-title">${title}<button type="button" class="btn-ghost setup-add" data-setup-open="${kind}" title="添加${title}">${ICONS.plus}<span>添加</span></button></h2>${rows || '<p class="setup-empty">还没有配置</p>'}</section>`;
+  const row = (kind: string, id: string, label: string, detail: string) => `<button type="button" class="setup-row" data-setup-open="${kind}" data-setup-id="${esc(id)}"><span class="setup-row-name">${esc(label)}</span><span class="setup-row-detail">${esc(detail)}</span></button>`;
+  const scan = local ? `<div class="setup-scan-result">${local.map(cli => `<div><span>${cli.engine === 'claude-code' ? 'Claude Code' : 'Codex'}</span><span>${cli.path ? `已发现 · ${esc(cli.path)}` : '未发现'}</span><button type="button" class="btn-ghost" data-setup-template="${cli.engine}">${cli.path ? '用此引擎配置' : '按角色配置'}</button></div>`).join('')}</div>` : '';
+  return `<div class="setup-intro"><p>配置模型连接、Agent 和项目。保存后重启核心生效。</p><button type="button" class="btn-ghost" data-setup-detect>检测本机 CLI</button>${error ? `<p class="setup-note" role="status">${esc(error)}</p>` : ''}${scan}<p class="setup-note">仅检查本机程序路径，不读取登录或凭证；Worker 仍在核心的容器中运行。</p></div>
+    ${group('模型连接', 'connection', data.connections.map(c => row('connection', c.id, c.id, `${c.provider} · ${c.keyConfigured ? 'Key 已配置' : '缺少 Key'}`)).join(''))}
+    ${group('Agent', 'agent', data.agents.map(a => row('agent', a.id, a.role, `${a.engine} · ${a.model}`)).join(''))}
+    ${group('项目', 'project', data.projects.map(p => row('project', p.id, p.name, p.repository ? `${p.repository.owner}/${p.repository.repo}` : '尚未配置仓库')).join(''))}`;
+}
+
+export function setupSheet(kind: SetupKind, data: SetupSnapshot, entityId?: string, template?: string, feedback?: { message: string; error?: boolean }): string {
+  const back = `<button type="button" class="btn-ghost back" data-back>${ICONS.back}<span>返回</span></button>`;
+  if (kind === 'overview') return `<div class="sheet setup-sheet"><header class="sheet-head paper-buff">${back}<h1 class="sheet-title">接入配置</h1></header><div class="compose-body setup-body"><p class="setup-lead">让 Agent 带着自己的模型连接参与项目。</p><p>先添加模型连接，再配置 Agent 和项目。现有项目级上游会继续工作。</p><p class="setup-note">配置保存在核心所在机器；保存后重启核心生效。不会自动重启或中断任务。</p></div></div>`;
+  const existing = kind === 'connection' ? data.connections.find(c => c.id === entityId) : kind === 'agent' ? data.agents.find(a => a.id === entityId) : data.projects.find(p => p.id === entityId);
+  const heading = `${existing ? '编辑' : '添加'}${kind === 'connection' ? '模型连接' : kind === 'agent' ? ' Agent' : '项目'}`;
+  let content = '';
+  if (kind === 'connection') content = connectionFields(existing as SetupConnection | undefined);
+  else if (kind === 'agent') content = agentFields(existing as SetupAgent | undefined, data, template);
+  else content = projectFields(existing as SetupProject | undefined);
+  return `<form class="sheet compose setup-sheet" data-setup-form="${kind}" data-revision="${esc(data.revision)}" data-mode="${existing ? 'edit' : 'create'}"${existing ? ` data-expected-id="${esc(existing.id)}"` : ''}><header class="sheet-head paper-buff">${back}<h1 class="sheet-title">${heading}</h1></header><div class="compose-body setup-body">
+    ${content}<p class="setup-feedback${feedback?.error ? ' is-error' : ''}" role="status"${feedback ? '' : ' hidden'}>${esc(feedback?.message ?? '')}</p>
+    <div class="compose-actions"><button type="submit" class="btn-ink">保存配置</button></div></div></form>`;
+}
+
+function connectionFields(c?: SetupConnection): string {
+  return `<p class="setup-lead">为 Agent 指定一个官方 API 或兼容中转。</p>
+    ${field('连接 ID', text('id', c?.id, `required pattern="[a-z0-9][a-z0-9-]*" ${c ? 'readonly' : ''} placeholder="如 coding-relay"`))}
+    ${field('厂商', `<select name="provider"><option value="anthropic"${select('anthropic', c?.provider)}>Anthropic</option><option value="openai"${select('openai', c?.provider)}>OpenAI</option></select>`)}
+    ${field('上游地址（可选）', text('baseUrl', c?.baseUrl, 'type="url" placeholder="留空使用官方地址"'), '中转方可以看到提示词和项目代码。')}
+    ${field('鉴权方式', `<select name="auth"><option value="">按厂商默认</option><option value="bearer"${select('bearer', c?.auth)}>Bearer</option><option value="x-api-key"${select('x-api-key', c?.auth)}>x-api-key</option></select>`)}
+    ${field(c?.keyConfigured ? '替换 API Key（可选）' : 'API Key', '<input type="password" name="apiKey" autocomplete="new-password" placeholder="不显示已保存的 Key">', '新 Key 只存核心主机的受限文件；留空保留已配置的 Key。')}
+    ${field('核心环境变量名（可选）', text('apiKeyEnv', c?.keySource === 'environment' ? c.apiKeyEnv : '', 'placeholder="已有环境变量时填写"'), '也可以不输入 Key，直接引用核心主机已有的环境变量。')}
+    <details class="setup-advanced"><summary>中转请求头与单价</summary><div class="setup-extra">
+      ${field('固定请求头（JSON）', `<textarea name="headers" rows="2">${esc(JSON.stringify(c?.headers ?? {}, null, 2))}</textarea>`, '只填写非机密的路由头。')}
+      ${field('连接单价（JSON 数组）', `<textarea name="pricing" rows="4">${esc(JSON.stringify(c?.pricing ?? [], null, 2))}</textarea>`, '美元 / 百万 token；未覆盖的模型使用全局价格表。')}
+    </div></details>`;
+}
+
+function agentFields(a: SetupAgent | undefined, data: SetupSnapshot, template?: string): string {
+  const engine = a?.engine ?? (template === 'codex' ? 'codex' : template === 'claude-code' ? 'claude-code' : 'direct');
+  const provider: ModelProvider = a?.provider ?? (engine === 'codex' ? 'openai' : 'anthropic');
+  const role = a?.role ?? (template ? '程序员' : '');
+  const capabilities = a?.capabilities.join(', ') ?? (template ? 'develop' : '');
+  const projects = data.projects.map(p => `<label class="setup-check"><input type="checkbox" name="projectScope" value="${esc(p.id)}"${checked(a?.projects?.includes(p.id) ?? false)}> ${esc(p.name)}</label>`).join('');
+  const models = [...new Set([...data.pricing.map(p => p.model), ...data.connections.flatMap(c => c.pricing.map((p: SetupPrice) => p.model))])];
+  return `<p class="setup-lead">选择角色、执行引擎和模型连接。</p>${template ? '<p class="setup-note">建议从程序员角色开始；请确认模型和连接。CLI 需在核心 Worker 镜像中可用。</p>' : ''}
+    ${field('Agent ID', text('id', a?.id, `required pattern="[a-z0-9][a-z0-9-]*" ${a ? 'readonly' : ''} placeholder="如 coder"`))}
+    ${field('角色', text('role', role, 'required placeholder="如程序员"'))}
+    ${field('能力', text('capabilities', capabilities, 'required placeholder="develop, test"'), '用逗号分隔，例如 classify、score、develop、test、report、product。')}
+    ${field('执行引擎', `<select name="engine"><option value="direct"${select('direct', engine)}>核心直连</option><option value="claude-code"${select('claude-code', engine)}>Claude Code</option><option value="codex"${select('codex', engine)}>Codex</option></select>`)}
+    ${field('厂商', `<select name="provider"><option value="anthropic"${select('anthropic', provider)}>Anthropic</option><option value="openai"${select('openai', provider)}>OpenAI</option></select>`)}
+    ${field('模型连接', `<select name="connectionId"><option value="">沿用项目级上游</option>${data.connections.map(c => `<option value="${esc(c.id)}"${select(c.id, a?.connectionId)}>${esc(c.id)} · ${esc(c.provider)}${c.keyConfigured ? '' : '（缺少 Key）'}</option>`).join('')}</select>`)}
+    ${field('模型', `${text('model', a?.model, 'required list="setup-models" placeholder="输入价格表中的模型 ID"')}<datalist id="setup-models">${models.map(model => `<option value="${esc(model)}"></option>`).join('')}</datalist>`)}
+    ${field('小模型（可选）', text('smallModel', a?.smallModel, 'list="setup-models"'), '仅 Claude Code 使用；留空沿用主模型。')}
+    ${field('最大并发', text('maxConcurrency', String(a?.maxConcurrency ?? 1), 'type="number" min="1" max="100" required'))}
+    <fieldset class="setup-scope"><legend>参与项目</legend><label class="setup-check"><input type="checkbox" name="allProjects"${checked(!a?.projects)}> 按连接允许的全部项目</label><div class="setup-project-options">${projects}</div></fieldset>`;
+}
+
+function projectFields(p?: SetupProject): string {
+  const repo = p?.repository ? `https://github.com/${p.repository.owner}/${p.repository.repo}` : '';
+  return `<p class="setup-lead">接入已有仓库，并为项目设置费用上限。</p>
+    ${field('项目 ID', text('id', p?.id, `required pattern="[a-z0-9][a-z0-9-]*" ${p ? 'readonly' : ''} placeholder="如 my-project"`))}
+    ${field('名称', text('name', p?.name, 'required placeholder="项目名称"'))}
+    ${field('GitHub 仓库地址', text('repositoryUrl', repo, 'type="url" placeholder="https://github.com/owner/repo"'), '可留空；交付和 Issue 收录需要 GitHub。GitLab 尚未支持。')}
+    <div class="setup-check-action"><button type="button" class="btn-ghost" data-setup-check-repo>检查 GitHub App 访问</button><span data-repo-result role="status"></span></div>
+    <p class="setup-note">检查为可选操作，不阻止保存；请在启用交付前确认访问权限。</p>
+    ${field('核心主机上的仓库路径', text('workspaceDir', p?.workspaceDir, 'required placeholder="/绝对路径/仓库"'), '路径属于运行核心的机器，需事先有本地仓库；不会自动克隆。')}
+    ${field('目标分支', text('baseBranch', p?.repository?.baseBranch ?? 'main', 'required'))}
+    ${field('项目预算上限（美元）', text('limitUsd', p?.limitUsd == null ? '' : String(p.limitUsd), 'type="number" min="0.000001" step="any" required'))}
+    <label class="setup-check"><input type="checkbox" name="issuesEnabled"${checked(p?.issuesEnabled ?? false)}> 定期收录 GitHub Issue</label>
+    <p class="setup-note">启用后沿用影子模式默认规则，实际收录从核心重启后开始。</p>`;
+}

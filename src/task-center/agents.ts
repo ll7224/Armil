@@ -5,7 +5,7 @@
  * - 没有任何合格 Agent → 给出原因，阶段保持就绪并在看板上展示原因（不会降级为高权限执行）；
  * - 有合格 Agent 但并发都已占满 → 本轮跳过，等待空闲。
  */
-import type { AgentConfig, AgentEngine, ProjectConfig } from './config.js';
+import type { AgentConfig, AgentEngine, ModelConnection, ModelRoute, ProjectConfig } from './config.js';
 
 /** 挑选结果 */
 export type AgentPick =
@@ -60,19 +60,39 @@ export const BUILTIN_AGENTS: readonly AgentConfig[] = [{
 export class AgentRegistry {
   private readonly agents: readonly AgentConfig[];
   private readonly projects: Map<string, ProjectConfig>;
+  private readonly connections: Map<string, ModelConnection>;
 
-  constructor(agents: readonly AgentConfig[], projects: readonly ProjectConfig[]) {
+  constructor(agents: readonly AgentConfig[], projects: readonly ProjectConfig[], connections: readonly ModelConnection[] = [], private readonly env: NodeJS.ProcessEnv = process.env) {
     this.agents = agents;
     this.projects = new Map(projects.map(project => [project.id, project]));
+    this.connections = new Map(connections.map(connection => [connection.id, connection]));
   }
 
   get(agentId: string): AgentConfig | undefined {
     return this.agents.find(agent => agent.id === agentId) ?? BUILTIN_AGENTS.find(agent => agent.id === agentId);
   }
 
+  /** 独立连接的快照只包含环境变量名，不包含凭证值。 */
+  connectionFor(agent: AgentConfig): ModelRoute | undefined {
+    const connection = agent.connectionId ? this.connections.get(agent.connectionId) : undefined;
+    if (!connection) return undefined;
+    const { id, provider, pricing, ...upstream } = connection;
+    return { connectionId: id, provider, upstream: { ...upstream, headers: { ...upstream.headers } }, prices: pricing.map(price => ({ ...price })) };
+  }
+
+  /** 旧项目级用法仍由代理检查，不引入新的 Key 前置条件。 */
+  connectionUnavailable(agent: AgentConfig): string | undefined {
+    if (!agent.connectionId) return undefined;
+    const connection = this.connections.get(agent.connectionId);
+    if (!connection) return `Agent ${agent.id} 的连接 ${agent.connectionId} 未配置`;
+    if (connection.provider !== agent.provider) return `Agent ${agent.id} 的连接 ${connection.id} 厂商不匹配`;
+    if (!this.env[connection.apiKeyEnv]) return `Agent ${agent.id} 的连接 ${connection.id} 缺少环境变量 ${connection.apiKeyEnv}`;
+    return undefined;
+  }
+
   /**
    * 某项目里能执行某能力的全部 Agent。
-   * Agent 未显式列出项目时，只参与配置了其厂商上游的项目（否则调用必然被代理拒绝）。
+   * Agent 未显式列出项目时，独立连接可用于所有项目；旧配置仅参与配置了其厂商上游的项目。
    */
   eligible(capability: string, projectId: string): AgentConfig[] {
     const project = this.projects.get(projectId);
@@ -81,7 +101,7 @@ export class AgentRegistry {
     if (builtin.length > 0) return [...builtin];
     return this.agents.filter(agent =>
       agent.capabilities.includes(capability)
-      && (agent.projects ? agent.projects.includes(projectId) : Boolean(project.models[agent.provider])),
+      && (agent.projects ? agent.projects.includes(projectId) : Boolean(agent.connectionId || project.models[agent.provider])),
     );
   }
 
@@ -103,9 +123,11 @@ export class AgentRegistry {
     if (eligible.length === 0) {
       return { kind: 'none', reason: `没有可执行「${capability}」的 Agent（项目 ${projectId}），请在配置中添加` };
     }
-    const candidates = eligible.filter(agent => !engineUnavailable(agent.engine));
+    const connected = eligible.filter(agent => !this.connectionUnavailable(agent));
+    if (connected.length === 0) return { kind: 'none', reason: this.connectionUnavailable(eligible[0])! };
+    const candidates = connected.filter(agent => !engineUnavailable(agent.engine));
     // 合格 Agent 的引擎全都不可用：不降级到别的执行方式，直接说明原因
-    if (candidates.length === 0) return { kind: 'none', reason: engineUnavailable(eligible[0].engine)! };
+    if (candidates.length === 0) return { kind: 'none', reason: engineUnavailable(connected[0].engine)! };
     const preferred = candidates.filter(usable);
     const pool = preferred.length > 0 ? preferred : candidates;
     const free = pool.filter(agent => (running.get(agent.id) ?? 0) < agent.maxConcurrency);

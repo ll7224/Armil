@@ -22,7 +22,7 @@ import { DockerStageExecutor, readStageLog } from './docker-executor.js';
 import { GitWorkspaces } from './git-workspace.js';
 import { createEgressProxyServer } from './egress-proxy.js';
 import { ensureGateway } from './gateway.js';
-import { loadTaskCenterConfig } from './config.js';
+import { loadTaskCenterConfig, modelEnvironment } from './config.js';
 import { CoreLock } from './core-lock.js';
 import { openDatabase } from './db.js';
 import { createMockExecutor, RoutingExecutor } from './executor.js';
@@ -35,10 +35,14 @@ import { ProductFlowExecutor } from './product.js';
 import { TaskScheduler } from './scheduler.js';
 import { TaskStore } from './store.js';
 import { printTokenOnce } from './token-cli.js';
+import { SetupService, projectHasHistory } from './setup.js';
+import { readSetupOverlay, setupRevision } from './setup-overrides.js';
 
 /** 配置文件路径，可用环境变量 TASK_CENTER_CONFIG 覆盖 */
 const configPath = process.env.TASK_CENTER_CONFIG ?? 'config/task-center.json';
 const config = await loadTaskCenterConfig(configPath);
+const modelEnv = modelEnvironment(config);
+const configAtStart = setupRevision(configPath, readSetupOverlay(config.dataDir));
 
 const { db, backupPath } = openDatabase(join(config.dataDir, 'task-center.db'));
 if (backupPath) console.log(`[task-center] 迁移前已备份数据库: ${backupPath}`);
@@ -66,7 +70,7 @@ const proxyOrigin = `http://${config.modelProxy.host}:${config.modelProxy.port}`
  * Agent 池与执行器：direct 引擎经代理直连模型 API；CLI 引擎按配置在 Docker Worker 中运行，或用模拟执行器。
  * Docker 不可用时 CLI 类阶段停在就绪并展示原因，绝不退回宿主机直接执行；每分钟重新自检一次。
  */
-const agents = new AgentRegistry(config.agents, config.projects);
+const agents = new AgentRegistry(config.agents, config.projects, config.connections, modelEnv);
 const docker = new DockerCli();
 let dockerUnavailable: string | undefined;
 const checkDocker = async () => {
@@ -135,6 +139,7 @@ const notifier = 'route' in channel ? new Notifier({
 }) : undefined;
 const server = createTaskCenterServer({
   store, tokens, projects: config.projects, ledger,
+  setup: new SetupService(configPath, config, codeHost, process.env, configAtStart, projectId => projectHasHistory(store, projectId)),
   controls: scheduler,
   syncIssues: projectId => intake.syncProject(projectId),
   corsOrigins: config.listen.corsOrigins,
@@ -144,11 +149,12 @@ const proxy = createModelProxyServer({
   config,
   ledger,
   access: modelAccess,
+  env: modelEnv,
   onPause: (context, reason, kind, estimate) => {
     console.warn(`[model-proxy] 暂停 ${context.label ?? context.stageId ?? context.projectId}：${reason}`);
     // 先登记预算通知，阶段随后转待人处理时与之共用业务键，不会再通知一次
     if (kind === 'budget_exhausted') notifier?.budgetExhausted(context, reason);
-    if (context.stageId) scheduler.pauseStage(context.stageId, reason, { attempt: context.attempt, estimate });
+    if (context.stageId) scheduler.pauseStage(context.stageId, reason, { attempt: context.attempt, estimate, connection: context.connection });
   },
 });
 /** 依赖代理：Worker 的唯一出站通道，拒绝白名单外的域名并产生越界请求 */

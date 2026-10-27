@@ -137,6 +137,17 @@ export interface ProjectSummary {
   issues: boolean;
 }
 
+export type ModelProvider = 'anthropic' | 'openai';
+export interface SetupPrice { model: string; inputPerMTok: number; outputPerMTok: number; cacheReadPerMTok?: number; cacheWritePerMTok?: number; cacheWrite1hPerMTok?: number; }
+export interface SetupConnection { id: string; provider: ModelProvider; baseUrl?: string; apiKeyEnv: string; auth?: 'bearer' | 'x-api-key'; headers: Record<string, string>; pricing: SetupPrice[]; keyConfigured: boolean; keySource: 'managed' | 'environment'; }
+export interface SetupAgent { id: string; role: string; capabilities: string[]; engine: 'direct' | 'claude-code' | 'codex'; provider: ModelProvider; model: string; smallModel?: string; connectionId?: string; projects?: string[]; maxConcurrency: number; }
+export interface SetupProject { id: string; name: string; workspaceDir: string; limitUsd: number | null; repository: { owner: string; repo: string; baseBranch: string } | null; issuesEnabled: boolean; }
+export interface SetupSnapshot { revision: string; restartRequired: boolean; connections: SetupConnection[]; agents: SetupAgent[]; projects: SetupProject[]; pricing: Array<SetupPrice & { provider: ModelProvider }>; }
+export type SetupChange =
+  | { kind: 'connection'; mode: 'create' | 'edit'; expectedId?: string; revision: string; connection: Omit<Partial<SetupConnection>, 'baseUrl' | 'auth'> & Pick<SetupConnection, 'id' | 'provider'> & { baseUrl?: string | null; auth?: 'bearer' | 'x-api-key' | null }; apiKey?: string }
+  | { kind: 'agent'; mode: 'create' | 'edit'; expectedId?: string; revision: string; agent: Omit<SetupAgent, 'connectionId' | 'smallModel' | 'projects'> & { connectionId?: string | null; smallModel?: string | null; projects?: string[] | null } }
+  | { kind: 'project'; mode: 'create' | 'edit'; expectedId?: string; revision: string; project: { id: string; name: string; workspaceDir: string; limitUsd: number; repositoryUrl: string; baseBranch: string; issuesEnabled: boolean } };
+
 /** 项目的收录概况（影子模式进度与校准统计） */
 export interface IntakeReport {
   projectId: string;

@@ -16,6 +16,7 @@ import type { BudgetLedger } from './budget.js';
 import { MODEL_PROVIDERS, type ModelProvider, type ProjectConfig, type TaskCenterConfig } from './config.js';
 import { intakeReport, workItemFromCandidate } from './intake.js';
 import type { CandidateStatus, GateApproval, GateDecision, ProductArtifact, StageTask, TaskEvent, TaskStore } from './store.js';
+import { SetupChangeSchema, SetupError, type SetupService } from './setup.js';
 
 /** JSON 请求体上限（字节） */
 const MAX_BODY_BYTES = 64 * 1024;
@@ -53,6 +54,8 @@ export interface TaskCenterApiDeps {
   /** SSE 心跳间隔（毫秒），防止代理或浏览器因空闲断开；默认 15 秒 */
   heartbeatMs?: number;
   controls?: Pick<TaskScheduler, 'workItemControls' | 'controlWorkItem'>;
+  /** 桌面接入配置；旧核心与只读调用者可以不启用 */
+  setup?: SetupService;
 }
 
 /** 携带 HTTP 状态码的业务错误，由路由统一转成 `{ error }` 响应 */
@@ -240,6 +243,23 @@ export function createTaskCenterHandler(deps: TaskCenterApiDeps): RequestListene
     if (!tokens.verify(bearerToken(req.headers.authorization))) throw new HttpError(401, '缺少或无效的管理员令牌');
 
     if (path === '/api/v1/auth/rotate' && method === 'POST') return send(res, 200, { token: tokens.issue() });
+    if (path === '/api/v1/setup') {
+      if (!deps.setup) throw new HttpError(503, '当前核心未启用桌面接入配置');
+      res.setHeader('cache-control', 'no-store');
+      if (method === 'GET') return send(res, 200, deps.setup.view());
+      if (method === 'POST') {
+        const parsed = SetupChangeSchema.safeParse(await readJson(req));
+        if (!parsed.success) throw new HttpError(400, parsed.error.issues.map(issue => `${issue.path.join('.')}: ${issue.message}`).join('；'));
+        return send(res, 200, deps.setup.save(parsed.data));
+      }
+      throw new HttpError(405, '不支持的请求方法');
+    }
+    if (path === '/api/v1/setup/check-repository' && method === 'POST') {
+      if (!deps.setup) throw new HttpError(503, '当前核心未启用桌面接入配置');
+      const value = await readJson(req);
+      if (!value || typeof value !== 'object' || typeof (value as Record<string, unknown>).url !== 'string') throw new HttpError(400, '请填写 GitHub 仓库地址');
+      return send(res, 200, await deps.setup.checkRepository((value as { url: string }).url));
+    }
     if (path === '/api/v1/projects' && method === 'GET') {
       return send(res, 200, { projects: projects.map(({ id, name, issues }) => ({ id, name, issues: Boolean(issues) })) });
     }
@@ -450,8 +470,10 @@ export function createTaskCenterHandler(deps: TaskCenterApiDeps): RequestListene
     }
     route(req, res).catch(error => {
       if (res.headersSent) return void res.destroy();
-      if (error instanceof HttpError || error instanceof WorkItemControlError) return send(res, error.status, { error: error.message });
-      console.error('[task-center] 请求处理失败', error);
+      if (error instanceof HttpError || error instanceof WorkItemControlError || error instanceof SetupError) return send(res, error.status, { error: error.message });
+      // 配置提交可能包含模型 Key；不要把请求相关异常对象写入日志。
+      if ((req.url ?? '').startsWith('/api/v1/setup')) console.error('[task-center] 接入配置处理失败');
+      else console.error('[task-center] 请求处理失败', error);
       send(res, 500, { error: '内部错误' });
     });
   };

@@ -7,6 +7,7 @@
 import { readFile } from 'node:fs/promises';
 import { resolve } from 'node:path';
 import { z } from 'zod';
+import { managedKeyEnv, mergeSetupOverlay, readSetupOverlay } from './setup-overrides.js';
 
 /** 模型厂商标识：决定代理使用哪种协议（Anthropic Messages / OpenAI Responses）转发与计量 */
 export const MODEL_PROVIDERS = ['anthropic', 'openai'] as const;
@@ -47,6 +48,14 @@ const ProjectUpstreamSchema = z.object({
 
 /** 项目某厂商上游的完整配置（含缺省值） */
 export type ProjectUpstream = z.infer<typeof ProjectUpstreamSchema>;
+
+/** 已授权尝试的连接快照，不含 Key；重启接回时仍使用原上游。 */
+export interface ModelRoute {
+  connectionId: string;
+  provider: ModelProvider;
+  upstream: ProjectUpstream;
+  prices?: Array<Omit<ModelPrice, 'provider'>>;
+}
 
 /**
  * 发往上游的鉴权与固定请求头：先放 headers，再按 auth 写入 Key。
@@ -181,6 +190,20 @@ const PriceSchema = z.object({
 });
 export type ModelPrice = z.infer<typeof PriceSchema>;
 
+/** Agent 可复用的连接；可为中转设置实际单价，未覆盖的模型沿用全局价格。 */
+const ModelConnectionSchema = ProjectUpstreamSchema.extend({
+  id: z.string().regex(/^[a-z0-9][a-z0-9-]*$/, '连接 id 只能包含小写字母、数字和连字符'),
+  provider: z.enum(MODEL_PROVIDERS),
+  baseUrl: z.string().url().refine(value => {
+    try {
+      const url = new URL(value);
+      return ['http:', 'https:'].includes(url.protocol) && !url.username && !url.password && !url.search && !url.hash;
+    } catch { return false; }
+  }, '连接地址须为不含凭证、查询参数或片段的 HTTP(S) URL').optional(),
+  pricing: z.array(PriceSchema.omit({ provider: true })).default([]),
+}).strict();
+export type ModelConnection = z.infer<typeof ModelConnectionSchema>;
+
 /**
  * Agent 执行引擎：
  * - claude-code / codex：在 Worker 中启动对应 CLI，只能搭配各自厂商的原生模型
@@ -211,6 +234,8 @@ const AgentSchema = z.object({
   capabilities: z.array(z.string().min(1)).min(1),
   engine: z.enum(AGENT_ENGINES),
   provider: z.enum(MODEL_PROVIDERS),
+  /** 引用独立连接；缺省保持原有项目 × 厂商上游规则 */
+  connectionId: z.string().min(1).optional(),
   /** 模型名，必须出现在价格表中 */
   model: z.string().min(1),
   /**
@@ -222,7 +247,7 @@ const AgentSchema = z.object({
   prompt: z.string().optional(),
   /** 该 Agent 需要的 Skills 名称（交给 CLI 加载，direct 引擎忽略） */
   skills: z.array(z.string().min(1)).default([]),
-  /** 可参与的项目 id；缺省为所有配置了该厂商上游的项目 */
+  /** 可参与的项目 id；缺省时独立连接可用于所有项目，旧配置仅用于配置了该厂商上游的项目 */
   projects: z.array(z.string().min(1)).optional(),
   /** 该 Agent 同时执行的阶段数上限（跨项目合计） */
   maxConcurrency: z.number().int().min(1).default(1),
@@ -356,16 +381,35 @@ const TaskCenterConfigSchema = z.object({
   /** 请求未声明最大输出 token 时，预留额度按这个输出量估算 */
   reservation: z.object({ defaultMaxOutputTokens: z.number().int().positive().default(32_000) }).default({}),
   projects: z.array(ProjectSchema).min(1),
+  /** Agent 共享的模型连接；没有配置时旧项目级上游保持有效 */
+  connections: z.array(ModelConnectionSchema).default([]),
   /** Agent 池；没有任何 Agent 时，所有阶段都会停在「没有合适 Agent」的待处理状态 */
   agents: z.array(AgentSchema).default([]),
 }).superRefine((config, ctx) => {
   const projectsById = new Map(config.projects.map(project => [project.id, project]));
   const pricedModels = new Set(config.pricing.map(price => `${price.provider}/${price.model}`));
+  const connections = new Map<string, ModelConnection>();
+  for (const [index, connection] of config.connections.entries()) {
+    if (connections.has(connection.id)) ctx.addIssue({ code: 'custom', path: ['connections', index, 'id'], message: `连接 id 重复: ${connection.id}` });
+    connections.set(connection.id, connection);
+    const models = new Set<string>();
+    for (const [priceIndex, price] of connection.pricing.entries()) {
+      if (models.has(price.model)) ctx.addIssue({ code: 'custom', path: ['connections', index, 'pricing', priceIndex], message: `连接 ${connection.id} 的模型价格重复: ${price.model}` });
+      models.add(price.model);
+    }
+  }
   const agentIds = new Set<string>();
   for (const [index, agent] of config.agents.entries()) {
     const at = (field: string) => ['agents', index, field];
     if (agentIds.has(agent.id)) ctx.addIssue({ code: 'custom', path: at('id'), message: `Agent id 重复: ${agent.id}` });
     agentIds.add(agent.id);
+
+    const connection = agent.connectionId ? connections.get(agent.connectionId) : undefined;
+    if (agent.connectionId && !connection) {
+      ctx.addIssue({ code: 'custom', path: at('connectionId'), message: `Agent ${agent.id} 引用了不存在的连接 ${agent.connectionId}` });
+    } else if (connection && connection.provider !== agent.provider) {
+      ctx.addIssue({ code: 'custom', path: at('connectionId'), message: `连接 ${connection.id} 的厂商 ${connection.provider} 与 Agent ${agent.id} 的 ${agent.provider} 不一致` });
+    }
 
     if (agent.engine === 'core') {
       ctx.addIssue({ code: 'custom', path: at('engine'), message: `Agent ${agent.id} 不能使用 core 引擎：它只供核心内置步骤使用` });
@@ -389,13 +433,14 @@ const TaskCenterConfigSchema = z.object({
         ctx.addIssue({ code: 'custom', path: at('engine'), message: `Agent ${agent.id} 的能力 ${capability} 只能由 direct 引擎执行（不启动 CLI）` });
       }
     }
-    if (!pricedModels.has(`${agent.provider}/${agent.model}`)) {
+    const hasPrice = (model: string) => connection?.pricing.some(price => price.model === model) || pricedModels.has(`${agent.provider}/${model}`);
+    if (!hasPrice(agent.model)) {
       ctx.addIssue({ code: 'custom', path: at('model'), message: `Agent ${agent.id} 的模型 ${agent.provider}/${agent.model} 不在价格表中` });
     }
     if (agent.smallModel !== undefined) {
       if (agent.engine !== 'claude-code') {
         ctx.addIssue({ code: 'custom', path: at('smallModel'), message: `Agent ${agent.id} 的 smallModel 只对 claude-code 引擎有效` });
-      } else if (!pricedModels.has(`${agent.provider}/${agent.smallModel}`)) {
+      } else if (!hasPrice(agent.smallModel)) {
         ctx.addIssue({ code: 'custom', path: at('smallModel'), message: `Agent ${agent.id} 的小模型 ${agent.provider}/${agent.smallModel} 不在价格表中` });
       }
     }
@@ -404,7 +449,7 @@ const TaskCenterConfigSchema = z.object({
       const project = projectsById.get(projectId);
       if (!project) {
         ctx.addIssue({ code: 'custom', path: at('projects'), message: `Agent ${agent.id} 引用了不存在的项目 ${projectId}` });
-      } else if (!project.models[agent.provider]) {
+      } else if (!agent.connectionId && !project.models[agent.provider]) {
         ctx.addIssue({ code: 'custom', path: at('projects'), message: `项目 ${projectId} 未配置 ${agent.provider} 上游，Agent ${agent.id} 无法参与` });
       }
     }
@@ -469,5 +514,20 @@ export async function loadTaskCenterConfig(path: string): Promise<TaskCenterConf
     if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
     throw new Error(`找不到任务中心配置 ${path}，请先复制 config/task-center.example.json 并按需修改`);
   }
-  return parseTaskCenterConfig(JSON.parse(raw), process.cwd());
+  const base = JSON.parse(raw) as Record<string, unknown>;
+  const initial = parseTaskCenterConfig(base, process.cwd());
+  const overlay = readSetupOverlay(initial.dataDir);
+  const config = parseTaskCenterConfig(mergeSetupOverlay(base, overlay), process.cwd());
+  return config;
+}
+
+/** 托管密钥仅供模型路由使用，不注入进程环境或传给子进程。 */
+export function modelEnvironment(config: TaskCenterConfig, env: NodeJS.ProcessEnv = process.env): NodeJS.ProcessEnv {
+  const result = { ...env };
+  const { secrets } = readSetupOverlay(config.dataDir);
+  for (const connection of config.connections) {
+    const managed = managedKeyEnv(connection.id);
+    if (connection.apiKeyEnv === managed && secrets[managed] !== undefined) result[managed] = secrets[managed];
+  }
+  return result;
 }

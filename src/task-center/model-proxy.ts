@@ -1,11 +1,11 @@
 /**
  * 模型代理 (Model Proxy)
  *
- * 位置：容器 / CLI → 本代理 → 项目配置的上游（官方 API 或第三方中转）
+ * 位置：容器 / CLI → 本代理 → Agent 连接或项目上游（官方 API 或第三方中转）
  *
  * 职责：
  * 1. 鉴权：只接受核心为每次执行尝试签发的临时访问令牌，令牌决定费用归属（项目 / 工作项 / 阶段）；
- * 2. 注入凭证：剥掉客户端带来的任何鉴权头，换成项目在 .env 中配置的真实 API Key，Key 永不回传给客户端；
+ * 2. 注入凭证：剥掉客户端带来的任何鉴权头，从环境变量读取真实 API Key，Key 永不回传给客户端；
  * 3. 准入：模型必须在价格表中、项目必须配置预算、该厂商未因「无法计量」被封禁、预留额度充足；
  * 4. 透传：请求体原样转发，响应（含 SSE 流）边读边转发给客户端，同时累积用量；
  * 5. 结算：按实际用量扣费；成功响应却没有用量时封禁该厂商并暂停对应阶段。
@@ -19,6 +19,7 @@ import {
   upstreamAuthHeaders,
   type ModelPrice,
   type ModelProvider,
+  type ModelRoute,
   type ProjectConfig,
   type TaskCenterConfig,
 } from './config.js';
@@ -57,6 +58,8 @@ const ROUTES: Record<string, ProxyRoute> = {
 export interface ModelAccessContext extends UsageAttribution {
   /** 阶段执行尝试；用于避免旧请求暂停后续尝试 */
   attempt?: number;
+  /** 若有 Agent 专属连接，必须使用该连接，不回退到项目上游 */
+  connection?: ModelRoute;
   /** 便于日志排查的说明，例如「阶段 test 第 2 次尝试」 */
   label?: string;
 }
@@ -177,11 +180,14 @@ export function createModelProxyServer(deps: ModelProxyDeps): Server {
   const prices = new Map(deps.config.pricing.map(price => [`${price.provider}/${price.model}`, price]));
 
   /**
-   * 解析项目在该厂商下的上游；未配置或 Key 缺失属于可修复的配置问题，拒绝并暂停阶段（而不是让任务失败）。
+   * 解析 Agent 连接或项目在该厂商下的上游；未配置或 Key 缺失属于可修复的配置问题，拒绝并暂停阶段。
    * 错误信息只提环境变量名，不提值。
    */
   function upstreamFor(context: ModelAccessContext, project: ProjectConfig, provider: ModelProvider): { baseUrl: string; headers: Record<string, string> } {
-    const upstream = project.models[provider];
+    if (context.connection && context.connection.provider !== provider) {
+      deny(context, 403, 'connection_provider_mismatch', `连接 ${context.connection.connectionId} 不支持 ${provider}，禁止切换上游`, true);
+    }
+    const upstream = context.connection ? context.connection.upstream : project.models[provider];
     if (!upstream) deny(context, 403, 'provider_not_configured', `项目 ${project.id} 未配置 ${provider} 上游`, true);
     const apiKey = env[upstream.apiKeyEnv];
     if (!apiKey) deny(context, 403, 'api_key_missing', `环境变量 ${upstream.apiKeyEnv} 未设置，无法调用 ${provider}`, true);
@@ -209,7 +215,8 @@ export function createModelProxyServer(deps: ModelProxyDeps): Server {
     const body = await readBody(req);
     const facts = requestFacts(provider, body);
     const model = facts.model ?? '';
-    const price: ModelPrice | undefined = prices.get(`${provider}/${model}`);
+    const connectionPrice = context.connection?.prices?.find(candidate => candidate.model === model);
+    const price: ModelPrice | undefined = connectionPrice ? { ...connectionPrice, provider } : prices.get(`${provider}/${model}`);
     if (!price) deny(context, 403, 'model_not_priced', `模型 ${provider}/${model || '(未指定)'} 不在价格表中，禁止调用`, true);
 
     const blocked = deps.ledger.blockReason(project.id, provider);

@@ -360,13 +360,14 @@ export class IssueIntake {
       let score = store.getScore(candidate.id, candidate.sourceVersion, candidate.scoreRound);
       if (!score) {
         if (scored >= config.maxScoresPerRun) continue;
-        const [agent] = agents.eligible('score', project.id);
+        const eligible = agents.eligible('score', project.id);
+        const agent = eligible.find(candidate => !agents.connectionUnavailable(candidate));
         if (!agent) {
-          store.setCandidateReason(candidate.id, `没有可执行「score」的 Agent（项目 ${project.id}），请在配置中添加`);
+          store.setCandidateReason(candidate.id, eligible.length ? agents.connectionUnavailable(eligible[0])! : `没有可执行「score」的 Agent（项目 ${project.id}），请在配置中添加`);
           continue;
         }
         scored++;
-        const token = modelAccess.registry.issue({ projectId: project.id, label: `评分 ${candidate.repo}#${candidate.number}` });
+        const token = modelAccess.registry.issue({ projectId: project.id, connection: agents.connectionFor(agent), label: `评分 ${candidate.repo}#${candidate.number}` });
         try {
           const verdict = await this.score(agent, { token, anthropicBaseUrl: modelAccess.anthropicBaseUrl, openaiBaseUrl: modelAccess.openaiBaseUrl }, candidate, project);
           score = store.recordScore({

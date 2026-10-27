@@ -18,7 +18,7 @@ import { gunzipSync } from 'node:zlib';
 import { ClaudeAdapter } from '../cli/claude-adapter.js';
 import { CodexAdapter } from '../cli/codex-adapter.js';
 import type { CliEvent } from '../cli/types.js';
-import type { AgentConfig, AgentEngine, TaskCenterConfig } from './config.js';
+import type { AgentConfig, AgentEngine, ModelRoute, TaskCenterConfig } from './config.js';
 import { DockerCli } from './docker.js';
 import {
   claudeCodeModelEnv,
@@ -45,6 +45,8 @@ export interface AttemptRecord {
   startedAt: string;
   /** 该尝试的模型代理令牌；接回运行中的容器时重新登记，文件权限仅限当前用户 */
   accessToken: string;
+  /** 不含 Key；接回时沿用该尝试启动时的连接，旧记录缺省为项目上游 */
+  connection?: ModelRoute;
 }
 
 export interface DockerExecutorOptions {
@@ -142,6 +144,7 @@ export class DockerStageExecutor implements StageExecutor {
       logPath: stageLogPath(this.options.dataDir, stage.id, stage.attempts),
       startedAt: new Date().toISOString(),
       accessToken: modelAccess.token,
+      ...(modelAccess.connection ? { connection: modelAccess.connection } : {}),
     };
     // 先落盘记录再启动容器：即使核心在 docker run 之后立即崩溃，重启后也能按名字找到容器
     await this.saveRecord(stage, record);
@@ -201,6 +204,11 @@ export class DockerStageExecutor implements StageExecutor {
 
   async previousAccessToken(stage: StageTask): Promise<string | undefined> {
     return (await this.loadRecord(stage))?.accessToken;
+  }
+
+  async previousModelAccess(stage: StageTask): Promise<{ token: string; connection?: ModelRoute } | undefined> {
+    const record = await this.loadRecord(stage);
+    return record?.accessToken ? { token: record.accessToken, connection: record.connection } : undefined;
   }
 
   /** 跟随容器日志直到容器退出；被中止时，停机则脱离，其他原因则终止容器 */

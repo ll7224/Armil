@@ -7,7 +7,7 @@
 import { ClaudeAdapter } from '../cli/claude-adapter.js';
 import { runCli } from '../cli/runner.js';
 import type { CliAdapter, CliEvent } from '../cli/types.js';
-import type { AgentConfig, ProjectConfig } from './config.js';
+import type { AgentConfig, ModelRoute, ProjectConfig } from './config.js';
 import { PLAN_SECTIONS } from './product.js';
 import type { StageFollowUp, StageTask, WorkItem } from './store.js';
 
@@ -19,6 +19,8 @@ export interface ModelAccess {
   anthropicBaseUrl: string;
   /** 交给 Codex 的 OPENAI_BASE_URL，形如 http://127.0.0.1:7421/openai/v1 */
   openaiBaseUrl: string;
+  /** 本次尝试的非机密连接快照；旧项目上游使用缺省值 */
+  connection?: ModelRoute;
 }
 
 /** 一次阶段执行的全部输入 */
@@ -143,6 +145,8 @@ export interface StageExecutor {
   reattach?(execution: StageExecution): Promise<StageResult>;
   /** 接回前取回该尝试当初使用的模型代理令牌，让仍在运行的 CLI 继续可用 */
   previousAccessToken?(stage: StageTask, agent: AgentConfig): Promise<string | undefined>;
+  /** 接回时取回原连接快照；缺省 connection 表示该尝试使用旧项目上游。 */
+  previousModelAccess?(stage: StageTask, agent: AgentConfig): Promise<{ token: string; connection?: ModelRoute } | undefined>;
 }
 
 /**
@@ -301,6 +305,10 @@ export class RoutingExecutor implements StageExecutor {
 
   previousAccessToken(stage: StageTask, agent: AgentConfig): Promise<string | undefined> {
     return this.target(agent, stage).previousAccessToken?.(stage, agent) ?? Promise.resolve(undefined);
+  }
+
+  previousModelAccess(stage: StageTask, agent: AgentConfig): Promise<{ token: string; connection?: ModelRoute } | undefined> {
+    return this.target(agent, stage).previousModelAccess?.(stage, agent) ?? Promise.resolve(undefined);
   }
 
   /** 中断核对时也按「上次执行该阶段的 Agent」的引擎分派；找不到 Agent 时按 CLI 处理（最保守） */
