@@ -3,7 +3,7 @@
  */
 import { AuthError } from './sse.js';
 import type { HistoryEvent } from './timeline.js';
-import type { BoardItem, Discussion, DiscussionMessage, Escalation, GateAction, GateApproval, IntakeReport, IssueCandidate, NewWorkItem, ProductArtifact, ProjectSummary, SetupChange, SetupSnapshot, Snapshot, WorkItemDetail } from './types.js';
+import type { ConnectionDiagnosticRequest, ConnectionDiagnosticResult, BoardItem, Discussion, DiscussionMessage, Escalation, GateAction, GateApproval, IntakeReport, IssueCandidate, NewWorkItem, ProductArtifact, ProjectSummary, SetupChange, SetupSnapshot, Snapshot, WorkItemDetail } from './types.js';
 
 /** 待管理员处理的全部事项 */
 export interface PendingDecisions {
@@ -54,6 +54,13 @@ export class CoreClient {
   }
   checkRepository(url: string): Promise<{ ok: boolean; message: string }> {
     return this.request('/api/v1/setup/check-repository', { method: 'POST', body: JSON.stringify({ url }) });
+  }
+
+  connectionDiagnostics(input: ConnectionDiagnosticRequest, signal?: AbortSignal): Promise<ConnectionDiagnosticResult> {
+    return this.request('/api/v1/setup/connection-diagnostics', { method: 'POST', body: JSON.stringify(input), signal });
+  }
+  unblockModels(projectId: string, provider: string): Promise<void> {
+    return this.request(`/api/v1/projects/${encodeURIComponent(projectId)}/model-blocks/${encodeURIComponent(provider)}`, { method: 'DELETE' });
   }
 
   snapshot(): Promise<Snapshot> {

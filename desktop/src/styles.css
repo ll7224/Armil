@@ -498,3 +498,15 @@ kbd { display: inline-block; min-width: 20px; padding: 0 5px; margin: 0 1px; bor
   *, *::before, *::after { animation: none !important; transition: none !important; }
   .stroke path { stroke-dashoffset: 0; }
 }
+
+.setup-diagnostics { border-block: 1px solid var(--rule); padding: 18px 0; display: grid; gap: 12px; }
+.setup-diagnostics h2 { font-size: 16px; margin: 0; }
+.setup-diagnostic-actions { display: flex; gap: 16px; flex-wrap: wrap; }
+.setup-diagnostics .btn-ghost { justify-self: start; text-decoration: underline; text-underline-offset: 3px; }
+.setup-diagnostics [hidden] { display: none; }
+.setup-diagnostic-recovery { display: grid; gap: 10px; }
+.setup-model-list { max-height: 280px; overflow-y: auto; }
+.setup-model-row { display: flex; gap: 10px; padding: 10px 0; border-bottom: 1px dotted var(--rule); align-items: start; overflow-wrap: anywhere; }
+.setup-model-row span { min-width: 0; }
+.setup-model-row small { display: block; font-size: 12px; margin-top: 4px; color: var(--ink-2); }
+.setup-manual-model { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 10px; align-items: end; }

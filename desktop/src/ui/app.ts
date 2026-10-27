@@ -8,6 +8,7 @@
  * 渲染按区域进行：导航、列表、详情各自重画；放行板只在它代表的决定或状态变化时才重画，
  * 正在填写的回答和说明不会被实时更新冲掉。列表重画时用 FLIP 让进程单滑到新槽位。
  */
+import { ConnectionDiagnosticsUi, readConnectionForm } from '../connection-diagnostics.js';
 import { CoreClient, type PendingDecisions } from '../api.js';
 import { invoke } from '@tauri-apps/api/core';
 import { STAGE_LABELS, type Board } from '../board.js';
@@ -16,7 +17,7 @@ import { deleteToken, inTauri } from '../credentials.js';
 import { buildInbox, decisionWorkItem, urgentCount } from '../inbox.js';
 import { LiveBoard, type ConnectionState } from '../live-board.js';
 import { buildTimeline, type TimelineEntry } from '../timeline.js';
-import type { BoardItem, Discussion, GateAction, LocalCli, TaskEvent, ModelProvider, ProjectSummary, SetupChange, SetupPrice, SetupSnapshot, WorkItemDetail } from '../types.js';
+import type { BoardItem, Discussion, GateAction, LocalCli, TaskEvent, ModelProvider, ProjectSummary, SetupChange, SetupSnapshot, WorkItemDetail } from '../types.js';
 import { blockedPlate, clearedPlate, intakePlate, looseSheet, plate, STATUS_NAMES, taskSheet, type PlateState } from './detail.js';
 import { callsign, esc, usd } from './dom.js';
 import { ICONS } from './icons.js';
@@ -77,9 +78,11 @@ export class App {
   private discussionEventRevision = new Map<string, number>();
   /** 导入的连接保存后，「继续添加 Agent」要用的草稿 */
   private continueDraft?: SetupDraft;
+  private connectionDiagnostics: ConnectionDiagnosticsUi;
 
   constructor(private readonly client: CoreClient, mount: HTMLElement, private readonly onSignOut: (message?: string) => void) {
     this.root = mount;
+    this.connectionDiagnostics = new ConnectionDiagnosticsUi(client, () => this.setupData?.pricing ?? []);
   }
 
   // ───────────── 启动与数据 ─────────────
@@ -104,6 +107,7 @@ export class App {
   }
 
   stop(): void {
+    this.connectionDiagnostics.cancelAll();
     this.live?.stop();
     for (const timer of this.timers.values()) clearTimeout(timer);
   }
@@ -298,6 +302,7 @@ export class App {
   // ───────────── 选择与导航 ─────────────
 
   private select(selection: Selection): void {
+    this.connectionDiagnostics.cancelAll();
     this.selection = selection;
     this.stacked = true;
     if (selection.kind === 'task') {
@@ -315,6 +320,7 @@ export class App {
   }
 
   private setView(view: View): void {
+    this.connectionDiagnostics.cancelAll();
     this.view = view;
     this.stacked = false;
     if (view === 'setup') {
@@ -701,11 +707,17 @@ export class App {
     this.root.addEventListener('submit', event => void this.onSubmit(event));
     this.root.addEventListener('input', event => {
       const target = event.target as HTMLInputElement;
+      const connectionForm = target.closest<HTMLFormElement>('form[data-setup-form=connection]');
+      if (connectionForm) this.connectionDiagnostics.changed(connectionForm, target);
       if (target.name === 'repositoryUrl') {
         const result = target.closest('form')?.querySelector<HTMLElement>('[data-repo-result]');
         if (result) result.textContent = '';
       }
       this.rememberNote(event.target as HTMLTextAreaElement);
+    });
+    this.root.addEventListener('keydown', event => {
+      const input = event.target as HTMLInputElement;
+      if (event.key === 'Enter' && ['manualModel', 'modelSearch'].includes(input.name)) { event.preventDefault(); if (input.name === 'manualModel') this.connectionDiagnostics.addModel(input.closest<HTMLFormElement>('form')!); }
     });
     this.root.addEventListener('change', event => this.onSetupChange(event.target as HTMLInputElement));
     window.addEventListener('keydown', event => this.onKey(event));
@@ -762,6 +774,12 @@ export class App {
       field?.focus({ preventScroll: true });
       return;
     }
+    const unblock = hit('[data-diagnostic-unblock]');
+    if (unblock) return this.connectionDiagnostics.unblock(unblock.closest<HTMLFormElement>('form')!);
+    const diagnostic = hit('[data-diagnostic-action]');
+    if (diagnostic) return this.connectionDiagnostics.run(diagnostic.closest<HTMLFormElement>('form')!, diagnostic.dataset.diagnosticAction as 'check' | 'models' | 'probe');
+    const addModel = hit('[data-diagnostic-add]');
+    if (addModel) return this.connectionDiagnostics.addModel(addModel.closest<HTMLFormElement>('form')!);
     const setup = hit('[data-setup-open]');
     if (setup && this.setupData) return this.openSetup(setup.dataset.setupOpen as SetupKind, setup.dataset.setupId);
     const imported = hit('[data-setup-import]');
@@ -801,6 +819,7 @@ export class App {
     if (hit('[data-new]')) return this.select({ kind: 'new' });
     if (hit('[data-palette]')) return this.openPalette();
     if (hit('[data-back]')) {
+      this.connectionDiagnostics.cancelAll();
       this.stacked = false;
       if (this.view === 'setup') {
         this.selection = { kind: 'setup', section: 'overview' };
@@ -853,6 +872,7 @@ export class App {
 
   private openSetup(section: SetupKind, id?: string, draft?: SetupDraft): void {
     if (!this.setupData) return;
+    this.connectionDiagnostics.cancelAll();
     this.selection = { kind: 'setup', section, id, draft };
     this.stacked = true;
     const slot = this.root.querySelector<HTMLElement>('.sheet-slot');
@@ -891,7 +911,7 @@ export class App {
   }
 
   private async saveSetup(form: HTMLFormElement): Promise<void> {
-    if (!this.setupData) return;
+    if (!this.setupData || form.dataset.saving === 'true') return;
     const data = new FormData(form);
     const value = (key: string) => String(data.get(key) ?? '').trim();
     const kind = form.dataset.setupForm;
@@ -904,25 +924,7 @@ export class App {
     try {
       let change: SetupChange;
       if (kind === 'connection') {
-        let headers: Record<string, string>; let pricing: SetupPrice[];
-        try { headers = JSON.parse(value('headers')); pricing = JSON.parse(value('pricing')); }
-        catch { throw new Error('请求头或单价不是有效的 JSON，请检查后再保存。'); }
-        const newModel = value('newPriceModel'); const inputPrice = value('newPriceInput'); const outputPrice = value('newPriceOutput');
-        const cachePrices = [value('newPriceCacheRead'), value('newPriceCacheWrite'), value('newPriceCacheWrite1h')];
-        if (newModel || inputPrice || outputPrice || cachePrices.some(Boolean)) {
-          if (!newModel || !inputPrice || !outputPrice || !Number.isFinite(Number(inputPrice)) || !Number.isFinite(Number(outputPrice)) || Number(inputPrice) <= 0 || Number(outputPrice) <= 0) throw new Error('请完整填写模型 ID 和大于零的输入、输出单价。');
-          if (cachePrices.some(price => price !== '' && (!Number.isFinite(Number(price)) || Number(price) < 0))) throw new Error('缓存单价须为零或正数。');
-          if (pricing.some(price => price.model === newModel)) throw new Error('该模型已有连接单价，请在高级价格中修改。');
-          pricing.push({ model: newModel, inputPerMTok: Number(inputPrice), outputPerMTok: Number(outputPrice),
-            ...(cachePrices[0] !== '' ? { cacheReadPerMTok: Number(cachePrices[0]) } : {}),
-            ...(cachePrices[1] !== '' ? { cacheWritePerMTok: Number(cachePrices[1]) } : {}),
-            ...(cachePrices[2] !== '' ? { cacheWrite1hPerMTok: Number(cachePrices[2]) } : {}) });
-        }
-        const baseUrl = value('baseUrl'); const auth = value('auth'); const apiKeyEnv = value('apiKeyEnv');
-        const apiKey = String(data.get('apiKey') ?? '');
-        change = { kind, revision, ...identity, connection: { id: value('id'), provider: value('provider') as ModelProvider,
-          baseUrl: baseUrl || null, auth: auth ? auth as 'bearer' | 'x-api-key' : null,
-          ...(apiKeyEnv ? { apiKeyEnv } : {}), headers, pricing }, ...(apiKey ? { apiKey } : {}) };
+        change = readConnectionForm(form);
       } else if (kind === 'agent') {
         const scope = data.getAll('projectScope').map(String);
         const all = data.has('allProjects');
@@ -936,6 +938,7 @@ export class App {
           limitUsd: Number(value('limitUsd')), repositoryUrl: value('repositoryUrl'), baseBranch: value('baseBranch'), issuesEnabled: data.has('issuesEnabled') } };
       } else return;
       submit.disabled = true;
+      form.dataset.saving = 'true';
       const updated = await this.client.saveSetup(change);
       this.setupData = updated;
       this.renderList();
@@ -946,14 +949,23 @@ export class App {
         this.continueDraft = change.kind === 'connection' && change.mode === 'create'
           ? imported && imported.provider === change.connection.provider
             ? { agent: { ...imported, connectionId: id }, notes: [] } : agentDraftForConnection(updated, id) : undefined;
+        const preferred = change.kind === 'connection' ? this.connectionDiagnostics.preferredModel(form) : undefined;
+        if (this.connectionDiagnostics.hasProbeResults(form) && this.continueDraft?.agent) {
+          this.continueDraft.agent.model = preferred ?? '';
+          this.continueDraft.notes = preferred ? ['已预填本次测试通过的模型；测试仅验证非流式文本与计量。'] : ['本次没有已通过测试的模型，请先修复连接或选择其他模型。'];
+        }
         this.selection = { kind: 'setup', section: kind as SetupKind, id };
         const slot = this.root.querySelector<HTMLElement>('.sheet-slot');
-        if (slot) slot.innerHTML = setupSheet(kind as SetupKind, updated, id, undefined, { message: '已保存。重启核心后生效；当前任务不受影响。', continueAgent: Boolean(this.continueDraft) });
+        if (slot) {
+          slot.innerHTML = setupSheet(kind as SetupKind, updated, id, undefined, { message: '已保存。重启核心后生效；当前任务不受影响。', continueAgent: Boolean(this.continueDraft) });
+          const next = slot.querySelector<HTMLFormElement>('form');
+          if (change.kind === 'connection' && next) this.connectionDiagnostics.afterSave(form, next);
+        }
       }
     } catch (error) {
       feedback.textContent = `未能保存：${(error as Error).message}`;
       feedback.classList.add('is-error'); feedback.hidden = false;
-    } finally { submit.disabled = false; }
+    } finally { delete form.dataset.saving; submit.disabled = false; }
   }
 
   private async publish(form: HTMLFormElement): Promise<void> {

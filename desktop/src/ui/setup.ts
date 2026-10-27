@@ -1,6 +1,7 @@
 /** 接入配置：沿用进程单与纸面表单，不把核心地址与模型连接混为一谈。 */
 import type { LocalCli, ModelProvider, SetupAgent, SetupConnection, SetupProject, SetupSnapshot } from '../types.js';
 import { localImport, recommendRoles, modelsForConnection, ROLE_PRESETS, type AgentDraft, type ConnectionDraft, type SetupDraft } from '../local-setup.js';
+import { diagnosticsRows } from '../connection-diagnostics.js';
 import { esc } from './dom.js';
 import { ICONS } from './icons.js';
 
@@ -46,7 +47,7 @@ export function setupSheet(kind: SetupKind, data: SetupSnapshot, entityId?: stri
   const existing = kind === 'connection' ? data.connections.find(c => c.id === entityId) : kind === 'agent' ? data.agents.find(a => a.id === entityId) : data.projects.find(p => p.id === entityId);
   const heading = `${existing ? '编辑' : '添加'}${kind === 'connection' ? '模型连接' : kind === 'agent' ? ' Agent' : '项目'}`;
   let content = '';
-  if (kind === 'connection') content = connectionFields(existing as SetupConnection | undefined, existing ? undefined : draft?.connection);
+  if (kind === 'connection') content = connectionFields(data, existing as SetupConnection | undefined, existing ? undefined : draft?.connection);
   else if (kind === 'agent') content = agentFields(existing as SetupAgent | undefined, data, existing ? undefined : draft?.agent);
   else content = projectFields(existing as SetupProject | undefined);
   const notes = !existing && draft?.notes.length ? `<ul class="setup-notes">${draft.notes.map(note => `<li>${esc(note)}</li>`).join('')}</ul>` : '';
@@ -56,19 +57,35 @@ export function setupSheet(kind: SetupKind, data: SetupSnapshot, entityId?: stri
     <div class="compose-actions"><button type="submit" class="btn-ink">保存配置</button></div></div></form>`;
 }
 
-function connectionFields(existing?: SetupConnection, draft?: ConnectionDraft): string {
+function connectionFields(data: SetupSnapshot, existing?: SetupConnection, draft?: ConnectionDraft): string {
   const c = existing ?? draft;
   return `<p class="setup-lead">为 Agent 指定一个官方 API 或兼容中转。</p>
     ${field('连接 ID', text('id', c?.id, `required pattern="[a-z0-9][a-z0-9-]*" ${existing ? 'readonly' : ''} placeholder="如 coding-relay"`))}
     ${field('厂商', `<select name="provider"><option value="anthropic"${select('anthropic', c?.provider)}>Anthropic</option><option value="openai"${select('openai', c?.provider)}>OpenAI</option></select>`)}
-    ${field('上游地址（可选）', text('baseUrl', c?.baseUrl, 'type="url" placeholder="留空使用官方地址"'), '中转方可以看到提示词和项目代码。')}
+    ${field('上游地址（可选）', text('baseUrl', c?.baseUrl, 'type="url" placeholder="留空使用官方地址"'), 'Anthropic 地址不带末尾 /v1；OpenAI 通常包含 /v1。中转方可以看到提示词和项目代码。')}
     ${field('鉴权方式', `<select name="auth"><option value="">按厂商默认</option><option value="bearer"${select('bearer', c?.auth)}>Bearer</option><option value="x-api-key"${select('x-api-key', c?.auth)}>x-api-key</option></select>`)}
     ${field(existing?.keyConfigured ? '替换 API Key（可选）' : 'API Key', '<input type="password" name="apiKey" autocomplete="new-password" placeholder="不显示已保存的 Key">', '新 Key 只存核心主机的受限文件；留空保留已配置的 Key。')}
     ${field('核心环境变量名（可选）', text('apiKeyEnv', existing ? (existing.keySource === 'environment' ? existing.apiKeyEnv : '') : draft?.apiKeyEnv, 'placeholder="已有环境变量时填写"'), '也可以不输入 Key，直接引用核心主机已有的环境变量。')}
-    <details class="setup-advanced"><summary>添加价格表中没有的模型</summary><div class="setup-extra">
+    <section class="setup-diagnostics" aria-label="连接与模型检测">
+      <h2>连接与模型</h2><div class="setup-diagnostic-actions"><button type="button" class="btn-ghost" data-diagnostic-action="check">检测连接</button><button type="button" class="btn-ghost" data-diagnostic-action="models">获取模型列表</button></div>
+      <p class="setup-note">从核心检查此地址；获取列表不验证推理能力。不支持列表的中转仍可手填模型。</p>
+      <p data-diagnostic-status role="status"></p>
+      <div class="setup-diagnostic-recovery" data-diagnostic-recovery hidden>
+        <label class="setup-check"><input type="checkbox" name="confirmUnblock">我已核对上游计量；解除会恢复该项目此厂商的其他连接和 Agent 调用。</label>
+        <button type="button" class="btn-ghost" data-diagnostic-unblock disabled>解除暂停（不自动重试）</button>
+      </div>
+      <input type="hidden" name="selectedModels" value="${esc(JSON.stringify(existing?.models ?? []))}">
+      ${field('搜索模型', text('modelSearch', '', 'type="search" placeholder="按模型 ID 筛选"'))}
+      <div class="setup-model-list" data-diagnostic-list>${diagnosticsRows(existing?.models ?? [], existing?.models ?? [], new Set([...data.pricing.filter(p => p.provider === c?.provider).map(p => p.model), ...(existing?.pricing.map(p => p.model) ?? [])]), [])}</div>
+      <div class="setup-manual-model">${field('手动模型 ID', text('manualModel', '', 'placeholder="中转不提供列表时填写"'))}<button type="button" class="btn-ghost" data-diagnostic-add>添加模型</button></div>
+      ${field('测试费用归属项目', `<select name="diagnosticProject"><option value="">选择项目</option>${data.projects.map(p => `<option value="${esc(p.id)}"${data.activeProjectIds && !data.activeProjectIds.includes(p.id) ? ' disabled' : ''}>${esc(p.name)}${data.activeProjectIds && !data.activeProjectIds.includes(p.id) ? '（待重启）' : ''}</option>`).join('')}</select>`)}
+      <p class="setup-note">测试会发送最小推理请求并可能计费，使用当前生效的项目预算；单价优先用此草稿，未覆盖时用生效的全局价格。缺单价不调用；成功但缺用量会按预留额计费并暂停该项目的此厂商调用。</p>
+      <button type="button" class="btn-ghost" data-diagnostic-action="probe">测试所选模型（可能计费）</button>
+    </section>
+    <details class="setup-advanced"><summary>添加或覆盖模型单价</summary><div class="setup-extra">
       ${field('模型 ID', text('newPriceModel', '', 'placeholder="如 my-model"'))}
       ${field('输入单价（美元 / 百万 token）', text('newPriceInput', '', 'type="number" min="0.000001" step="any"'))}
-      ${field('输出单价（美元 / 百万 token）', text('newPriceOutput', '', 'type="number" min="0.000001" step="any"'), '按实际供应商价格填写；已在价格表中的模型不需要添加。')}
+      ${field('输出单价（美元 / 百万 token）', text('newPriceOutput', '', 'type="number" min="0.000001" step="any"'), '中转价格不同也请覆盖；未覆盖的模型沿用全局价格表。')}
       <p class="setup-note">如上游分别收取缓存费用，请按实际价格填写；留空按输入单价计算，可能低估实际费用。</p>
       ${field('缓存读取单价（可选）', text('newPriceCacheRead', '', 'type="number" min="0" step="any"'))}
       ${field('缓存写入单价（可选）', text('newPriceCacheWrite', '', 'type="number" min="0" step="any"'))}

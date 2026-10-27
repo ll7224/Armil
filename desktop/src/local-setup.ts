@@ -165,8 +165,8 @@ export interface RoleRecommendation {
 /** 为还没有 Agent 承担的能力推荐角色与「引擎 + 模型」；全都覆盖时返回空数组 */
 export function recommendRoles(data: SetupSnapshot): RoleRecommendation[] {
   const covered = new Set(data.agents.flatMap(agent => agent.capabilities));
-  const anthropic = pricedModels(data, 'anthropic');
   const connection = data.connections.find(c => c.provider === 'anthropic' && c.keyConfigured);
+  const anthropic = modelsForConnection(data, 'anthropic', connection?.id).filter(model => data.pricing.some(p => p.provider === 'anthropic' && p.model === model) || connection?.pricing.some(p => p.model === model));
   const takenIds = data.agents.map(agent => agent.id);
   return ROLES.flatMap(template => {
     const missing = template.capabilities.filter(capability => !covered.has(capability));
@@ -211,6 +211,7 @@ export function engineDraft(engine: 'claude-code' | 'codex', data: SetupSnapshot
 /** 只推荐全局或指定连接有单价的模型，避免引用其他连接的私有价格。 */
 export function modelsForConnection(data: SetupSnapshot, provider: ModelProvider, connectionId?: string): string[] {
   const connection = data.connections.find(item => item.id === connectionId && item.provider === provider);
+  if (connection?.models?.length) return [...new Set(connection.models)].filter(model => connection.pricing.some(price => price.model === model) || data.pricing.some(price => price.provider === provider && price.model === model));
   return [...new Set([...data.pricing.filter(price => price.provider === provider).map(price => price.model),
     ...(connection?.pricing.map(price => price.model) ?? [])])];
 }
@@ -220,7 +221,8 @@ export function agentDraftForConnection(data: SetupSnapshot, connectionId: strin
   const connection = data.connections.find(item => item.id === connectionId);
   if (!connection) throw new Error('连接不存在，请刷新后重试');
   const models = modelsForConnection(data, connection.provider, connectionId);
-  const model = connection.pricing[0]?.model ?? (connection.provider === 'anthropic' ? latestClaude(models, 'opus') ?? latestClaude(models, 'sonnet') ?? models[0] : models[0]);
+  const priced = models.filter(model => connection.pricing.some(p => p.model === model) || data.pricing.some(p => p.provider === connection.provider && p.model === model));
+  const model = connection.models?.length ? priced[0] : connection.pricing[0]?.model ?? (connection.provider === 'anthropic' ? latestClaude(priced, 'opus') ?? latestClaude(priced, 'sonnet') ?? priced[0] : priced[0]);
   return { agent: { id: uniqueId('coder', data.agents.map(a => a.id)), role: '程序员', capabilities: ['develop'],
     engine: connection.provider === 'anthropic' ? 'claude-code' : 'codex', provider: connection.provider, model: model ?? '', connectionId },
     notes: model ? ['请选择该上游实际支持的模型；价格表中有单价不代表上游已验证。'] : ['该厂商还没有可用的模型单价，请先在连接中添加模型单价。'] };
