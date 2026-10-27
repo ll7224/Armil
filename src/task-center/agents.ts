@@ -76,7 +76,7 @@ export class AgentRegistry {
   connectionFor(agent: AgentConfig): ModelRoute | undefined {
     const connection = agent.connectionId ? this.connections.get(agent.connectionId) : undefined;
     if (!connection) return undefined;
-    const { id, provider, pricing, ...upstream } = connection;
+    const { id, provider, pricing, models: _models, ...upstream } = connection;
     return { connectionId: id, provider, upstream: { ...upstream, headers: { ...upstream.headers } }, prices: pricing.map(price => ({ ...price })) };
   }
 

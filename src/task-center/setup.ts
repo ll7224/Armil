@@ -5,7 +5,7 @@ import { resolve } from 'node:path';
 import { z } from 'zod/v4';
 import type { TaskStore } from './store.js';
 import type { CodeHost, RepoRef } from './code-host.js';
-import { parseTaskCenterConfig, type TaskCenterConfig } from './config.js';
+import { ModelConnectionSchema, parseTaskCenterConfig, type ModelConnection, type TaskCenterConfig } from './config.js';
 import { managedKeyEnv, mergeSetupOverlay, readSetupOverlay, setupRevision, writeSetupOverlay, type SetupOverlay } from './setup-overrides.js';
 
 const id = z.string().regex(/^[a-z0-9][a-z0-9-]*$/).max(64);
@@ -15,11 +15,16 @@ const money = z.number().positive().finite();
 const price = z.object({ model: name, inputPerMTok: money, outputPerMTok: money,
   cacheReadPerMTok: z.number().nonnegative().optional(), cacheWritePerMTok: z.number().nonnegative().optional(),
   cacheWrite1hPerMTok: z.number().nonnegative().optional() }).strict();
+export const SetupConnectionSchema = z.object({ id, provider: z.enum(['anthropic', 'openai']),
+  baseUrl: z.string().url().nullable().optional(), auth: z.enum(['bearer', 'x-api-key']).nullable().optional(),
+  apiKeyEnv: z.string().regex(/^[A-Z_][A-Z0-9_]*$/).optional(), headers: z.record(z.string(), z.string()).optional(),
+  pricing: z.array(price).optional(), models: z.array(name).max(500).optional() }).strict();
+export const SetupKeySchema = z.string().min(1).max(8192).regex(/^[^\r\n]+$/);
+export const ConnectionDraftSchema = z.object({ ...operation, revision: z.string().min(1), connection: SetupConnectionSchema,
+  apiKey: SetupKeySchema.optional() }).strict();
+export type ConnectionDraft = z.infer<typeof ConnectionDraftSchema>;
 export const SetupChangeSchema = z.discriminatedUnion('kind', [
-  z.object({ ...operation, revision: z.string().min(1), kind: z.literal('connection'), connection: z.object({ id, provider: z.enum(['anthropic', 'openai']),
-    baseUrl: z.string().url().nullable().optional(), auth: z.enum(['bearer', 'x-api-key']).nullable().optional(), apiKeyEnv: z.string().regex(/^[A-Z_][A-Z0-9_]*$/).optional(),
-    headers: z.record(z.string(), z.string()).optional(), pricing: z.array(price).optional() }).strict(),
-    apiKey: z.string().min(1).max(8192).regex(/^[^\r\n]+$/).optional() }).strict(),
+  ConnectionDraftSchema.extend({ kind: z.literal('connection') }),
   z.object({ ...operation, revision: z.string().min(1), kind: z.literal('agent'), agent: z.object({ id, role: name, capabilities: z.array(name).min(1),
     engine: z.enum(['direct', 'claude-code', 'codex']), provider: z.enum(['anthropic', 'openai']), model: name,
     smallModel: name.nullable().optional(), connectionId: id.nullable().optional(), projects: z.array(id).nullable().optional(), maxConcurrency: z.number().int().min(1).max(100).optional() }).strict() }).strict(),
@@ -69,7 +74,7 @@ export class SetupService {
   view() {
     const { config, overlay, revision } = this.current();
     return {
-      revision, restartRequired: revision !== this.initialRevision,
+      revision, restartRequired: revision !== this.initialRevision, activeProjectIds: this.active.projects.map(project => project.id),
       connections: config.connections.map(connection => ({ ...connection,
         keyConfigured: Boolean(overlay.secrets[connection.apiKeyEnv] || this.env[connection.apiKeyEnv]),
         keySource: overlay.secrets[connection.apiKeyEnv] ? 'managed' : 'environment',
@@ -79,6 +84,27 @@ export class SetupService {
         limitUsd: project.budget?.limitUsd ?? null, repository: project.repository ?? null, issuesEnabled: Boolean(project.issues) })),
       pricing: config.pricing,
     };
+  }
+
+  /** 草稿只在本次管理请求中使用；不保存 Key、不改变运行中 Agent 配置。 */
+  resolveConnectionDraft(input: ConnectionDraft): { connection: ModelConnection; apiKey: string } {
+    const { config, overlay, revision } = this.current();
+    if (revision !== input.revision) throw new SetupError(409, '配置已变化，请刷新后重新检测');
+    const old = config.connections.find(item => item.id === input.connection.id);
+    if (input.mode === 'edit' && (!old || input.expectedId !== old.id)) throw new SetupError(409, '编辑对象已变化，请刷新后重试');
+    if (input.mode === 'create' && (old || input.expectedId)) throw new SetupError(409, '该连接 ID 已存在，请更换 ID 或编辑已有连接');
+    const apiKeyEnv = input.connection.apiKeyEnv ?? old?.apiKeyEnv ?? 'SETUP_PROBE_KEY';
+    const candidate = { ...(input.mode === 'edit' ? old : {}), ...input.connection, apiKeyEnv };
+    if (candidate.baseUrl === null) delete candidate.baseUrl;
+    if (candidate.auth === null) delete candidate.auth;
+    const parsed = ModelConnectionSchema.safeParse(candidate);
+    if (!parsed.success) throw new SetupError(400, '连接地址、请求头或单价格式无效；地址不能包含凭证或查询参数');
+    if (!input.apiKey && !input.connection.apiKeyEnv && old && (old.provider !== parsed.data.provider || (old.baseUrl ?? '') !== (parsed.data.baseUrl ?? '')))
+      throw new SetupError(400, '厂商或地址已变更，请重新填写 Key 或显式引用环境变量后检测');
+    const apiKey = input.apiKey ?? overlay.secrets[apiKeyEnv] ?? this.env[apiKeyEnv];
+    if (!apiKey) throw new SetupError(400, '请填写 API Key，或确认核心环境变量已设置');
+    if (!SetupKeySchema.safeParse(apiKey).success) throw new SetupError(400, 'Key 格式无效，请检查核心环境变量或输入');
+    return { connection: parsed.data, apiKey };
   }
 
   save(change: SetupChange): ReturnType<SetupService['view']> {

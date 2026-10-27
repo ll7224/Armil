@@ -37,6 +37,7 @@ import { ProductFlowExecutor } from './product.js';
 import { TaskScheduler } from './scheduler.js';
 import { TaskStore } from './store.js';
 import { printTokenOnce } from './token-cli.js';
+import { ConnectionDiagnostics } from './connection-diagnostics.js';
 import { SetupService, projectHasHistory } from './setup.js';
 import { readSetupOverlay, setupRevision } from './setup-overrides.js';
 
@@ -153,9 +154,12 @@ const notifier = 'route' in channel ? new Notifier({
   store, route: channel.route, projects: config.projects,
   onError: error => console.error('[task-center] 通知失败', error),
 }) : undefined;
+const setup = new SetupService(configPath, config, codeHost, process.env, configAtStart, projectId => projectHasHistory(store, projectId));
+const connectionDiagnostics = new ConnectionDiagnostics({ setup, ledger, config });
 const server = createTaskCenterServer({
   store, tokens, projects: config.projects, ledger,
-  setup: new SetupService(configPath, config, codeHost, process.env, configAtStart, projectId => projectHasHistory(store, projectId)),
+  setup,
+  connectionDiagnostics,
   controls: scheduler,
   discussion,
   syncIssues: projectId => intake.syncProject(projectId),
@@ -221,6 +225,7 @@ async function shutdown(signal: string): Promise<void> {
   notifier?.stop();
   server.close();
   await discussion?.stop();
+  await connectionDiagnostics.stop();
   server.closeAllConnections();
   proxy.close();
   proxy.closeAllConnections();

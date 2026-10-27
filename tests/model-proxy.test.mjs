@@ -78,6 +78,7 @@ async function fakeUpstream(t) {
       case 'openai-sse': res.writeHead(200, { 'content-type': 'text/event-stream' }); return res.end(OPENAI_STREAM);
       case 'no-usage': return json(200, { id: 'm1', content: [] });
       case 'bad-request': return json(400, { type: 'error', error: { type: 'invalid_request_error', message: 'bad' } });
+      case 'redirect': res.writeHead(302,{location:body.redirectTo});res.end();return;
       case 'hang': {
         res.writeHead(200, { 'content-type': 'text/event-stream' });
         res.write(sse([['message_start', { type: 'message_start', message: { usage: { input_tokens: 100, output_tokens: 1 } } }]]));
@@ -313,6 +314,15 @@ test('upstream errors are relayed and not charged', async t => {
   const [record] = env.ledger.summary('sandbox-a').recent;
   assert.deepEqual([record.statusCode, record.costUsd, record.metering], [400, 0, 'metered']);
   assert.equal(env.ledger.summary('sandbox-a').blocks.length, 0);
+});
+
+test('model proxy refuses redirects without forwarding the upstream Key to another origin', async t=>{
+  let calls=0;const target=createServer((_req,res)=>{calls++;res.end('{}')});
+  await new Promise(resolve=>target.listen(0,'127.0.0.1',resolve));t.after(()=>{target.closeAllConnections();target.close()});
+  const env=await setup(t);
+  const response=await call(env,'anthropic',{...anthropicBody('redirect'),redirectTo:`http://127.0.0.1:${target.address().port}/messages`});
+  assert.equal(response.status,502);assert.equal(calls,0);assert.equal(env.ledger.summary('sandbox-a').reservedUsd,0);
+  assert.ok(!(await response.text()).includes(ANTHROPIC_KEY));
 });
 
 test('a client that disconnects mid-stream is charged conservatively and the upstream request is aborted', async t => {
