@@ -289,6 +289,37 @@ export interface ProductArtifact {
   answeredAt?: string;
 }
 
+/** 讨论区里一次只读工具调用的摘要：只记工具名与参数，不记读到的内容 */
+export interface DiscussionToolCall {
+  name: string;
+  input: Record<string, unknown>;
+}
+
+/** 工作项讨论区的一条消息：管理员发言，或产品经理 Agent 的回复 */
+export interface DiscussionMessage {
+  id: string;
+  projectId: string;
+  workItemId: string;
+  /** 工作项内从 1 递增 */
+  seq: number;
+  role: 'admin' | 'agent';
+  agentId?: string;
+  body: string;
+  toolCalls?: DiscussionToolCall[];
+  /** 这条回复提交的方案 */
+  artifactId?: string;
+  /** 管理员消息的回复状态：回复中 / 已回复 / 失败（可重试） */
+  replyStatus?: 'pending' | 'replied' | 'failed';
+  replyError?: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
+/** 讨论区的业务错误（不存在、正在回复、阶段不在等待讨论等），带 HTTP 状态码 */
+export class DiscussionError extends Error {
+  constructor(readonly status: number, message: string) { super(message); }
+}
+
 /** 新产物的公共入参 */
 export type NewProductArtifact = Pick<ProductArtifact, 'projectId' | 'workItemId' | 'stageId' | 'attempt'>;
 
@@ -465,6 +496,7 @@ export type TaskEvent =
   | { seq: number; type: 'escalation.updated'; createdAt: string; payload: { escalation: Escalation } }
   | { seq: number; type: 'gate.updated'; createdAt: string; payload: { gate: GateApproval } }
   | { seq: number; type: 'artifact.updated'; createdAt: string; payload: { artifact: ProductArtifact } }
+  | { seq: number; type: 'discussion.updated'; createdAt: string; payload: { message: DiscussionMessage } }
   | { seq: number; type: 'candidate.updated'; createdAt: string; payload: { candidate: IssueCandidate } }
   | { seq: number; type: 'work_item.controlled'; createdAt: string; payload: { workItemId: string; stageId: string; attempt: number; action: WorkItemControlAction; actor: string; note?: string } }
   | { seq: number; type: 'intake.updated'; createdAt: string; payload: { intake: IntakeState } };
@@ -559,6 +591,25 @@ function toArtifact(row: Row): ProductArtifact {
     status: row.status as ProductArtifact['status'],
     createdAt: row.created_at as string,
     ...(row.answered_at != null ? { answeredAt: row.answered_at as string } : {}),
+  };
+}
+
+/** 数据库行 → DiscussionMessage */
+function toDiscussionMessage(row: Row): DiscussionMessage {
+  return {
+    id: row.id as string,
+    projectId: row.project_id as string,
+    workItemId: row.work_item_id as string,
+    seq: row.seq as number,
+    role: row.role as DiscussionMessage['role'],
+    ...(row.agent_id != null ? { agentId: row.agent_id as string } : {}),
+    body: row.body as string,
+    ...(row.tool_calls != null ? { toolCalls: JSON.parse(row.tool_calls as string) as DiscussionToolCall[] } : {}),
+    ...(row.artifact_id != null ? { artifactId: row.artifact_id as string } : {}),
+    ...(row.reply_status != null ? { replyStatus: row.reply_status as DiscussionMessage['replyStatus'] } : {}),
+    ...(row.reply_error != null ? { replyError: row.reply_error as string } : {}),
+    createdAt: row.created_at as string,
+    updatedAt: row.updated_at as string,
   };
 }
 
@@ -1282,27 +1333,39 @@ export class TaskStore {
   submitPlan(input: NewProductArtifact & { content: string }): { artifact: ProductArtifact; gate: GateApproval } {
     const at = new Date(this.now()).toISOString();
     let result!: { artifact: ProductArtifact; gate: GateApproval };
-    this.transaction(() => {
-      const artifact = this.insertArtifact({ ...input, kind: 'plan', status: 'submitted' }, at);
-      const previous = this.listArtifacts({ workItemId: input.workItemId, kind: 'plan' }).filter(plan => plan.id !== artifact.id).at(-1);
-      const { gate } = this.openGateIn({
-        projectId: input.projectId, workItemId: input.workItemId, stageId: input.stageId, gate: 'plan',
-        subject: { artifactId: artifact.id, version: artifact.version, content: artifact.content },
-        objectVersion: planObjectVersion(artifact),
-        evidence: previous ? { previousVersion: previous.version } : {},
-      }, at);
-      result = { artifact, gate };
-    });
+    this.transaction(() => { result = this.submitPlanIn(input, at); });
     return result;
   }
 
-  /** 产品阶段提出一轮澄清问题，等管理员作答；同阶段更早的未作答澄清作废 */
-  submitClarification(input: NewProductArtifact & { questions: string[] }): ProductArtifact {
+  /** submitPlan 的事务内部分 */
+  private submitPlanIn(input: NewProductArtifact & { content: string }, at: string): { artifact: ProductArtifact; gate: GateApproval } {
+    const artifact = this.insertArtifact({ ...input, kind: 'plan', status: 'submitted' }, at);
+    const previous = this.listArtifacts({ workItemId: input.workItemId, kind: 'plan' }).filter(plan => plan.id !== artifact.id).at(-1);
+    const { gate } = this.openGateIn({
+      projectId: input.projectId, workItemId: input.workItemId, stageId: input.stageId, gate: 'plan',
+      subject: { artifactId: artifact.id, version: artifact.version, content: artifact.content },
+      objectVersion: planObjectVersion(artifact),
+      evidence: previous ? { previousVersion: previous.version } : {},
+    }, at);
+    return { artifact, gate };
+  }
+
+  /**
+   * 产品阶段提出一轮澄清问题，等管理员作答；同阶段更早的未作答澄清作废。
+   * 同一事务内把问题作为产品经理的开场消息发进讨论区，管理员可以在讨论区里继续对话。
+   * @param agentId 提出问题的 Agent；缺省时不写讨论区（旧调用方）
+   */
+  submitClarification(input: NewProductArtifact & { questions: string[]; agentId?: string }): ProductArtifact {
     const at = new Date(this.now()).toISOString();
     let artifact!: ProductArtifact;
     this.transaction(() => {
+      const { agentId, ...rest } = input;
       const content = input.questions.map((question, index) => `${index + 1}. ${question}`).join('\n');
-      artifact = this.insertArtifact({ ...input, kind: 'clarification', content, status: 'pending' }, at);
+      artifact = this.insertArtifact({ ...rest, kind: 'clarification', content, status: 'pending' }, at);
+      if (agentId) {
+        this.insertDiscussion({ projectId: input.projectId, workItemId: input.workItemId, role: 'agent', agentId,
+          body: `开始写方案前，有几个问题需要你确认：\n\n${content}\n\n可以直接在这里回答，也可以继续追问。` }, at);
+      }
     });
     return artifact;
   }
@@ -1367,6 +1430,138 @@ export class TaskStore {
       if (stage?.status === 'needs_attention') this.settleProductStage(stage, at);
     });
     return answered;
+  }
+
+  /** 工作项的讨论记录，按序号升序 */
+  listDiscussion(workItemId: string): DiscussionMessage[] {
+    const rows = this.db.prepare('SELECT * FROM discussion_messages WHERE work_item_id = ? ORDER BY seq').all(workItemId) as Row[];
+    return rows.map(toDiscussionMessage);
+  }
+
+  getDiscussionMessage(id: string): DiscussionMessage | undefined {
+    const row = this.db.prepare('SELECT * FROM discussion_messages WHERE id = ?').get(id) as Row | undefined;
+    return row ? toDiscussionMessage(row) : undefined;
+  }
+
+  /** 在事务内追加一条讨论消息（序号取工作项内最大值 + 1）并发事件 */
+  private insertDiscussion(
+    input: Pick<DiscussionMessage, 'projectId' | 'workItemId' | 'role' | 'body'> & Partial<Pick<DiscussionMessage, 'agentId' | 'toolCalls' | 'artifactId' | 'replyStatus'>>,
+    at: string,
+  ): DiscussionMessage {
+    const { seq } = this.db.prepare('SELECT COALESCE(MAX(seq), 0) + 1 AS seq FROM discussion_messages WHERE work_item_id = ?').get(input.workItemId) as { seq: number };
+    const id = randomUUID();
+    this.db.prepare(`
+      INSERT INTO discussion_messages (id, project_id, work_item_id, seq, role, agent_id, body, tool_calls, artifact_id, reply_status, created_at, updated_at)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    `).run(id, input.projectId, input.workItemId, seq, input.role, input.agentId ?? null, input.body,
+      input.toolCalls?.length ? JSON.stringify(input.toolCalls) : null, input.artifactId ?? null, input.replyStatus ?? null, at, at);
+    const message = this.getDiscussionMessage(id)!;
+    this.appendEvent('discussion.updated', { message }, at);
+    return message;
+  }
+
+  /** 在事务内更新管理员消息的回复状态并发事件 */
+  private setReplyStatus(id: string, status: NonNullable<DiscussionMessage['replyStatus']>, error: string | null, at: string): DiscussionMessage {
+    // 即使多次状态变化发生在同一毫秒，客户端仍可按时间排序去重。
+    const previous = this.getDiscussionMessage(id)!;
+    const updatedAt = new Date(Math.max(Date.parse(at), Date.parse(previous.updatedAt) + 1)).toISOString();
+    this.db.prepare('UPDATE discussion_messages SET reply_status = ?, reply_error = ?, updated_at = ? WHERE id = ?').run(status, error, updatedAt, id);
+    const message = this.getDiscussionMessage(id)!;
+    this.appendEvent('discussion.updated', { message }, at);
+    return message;
+  }
+
+  /**
+   * 管理员在讨论区发言，消息进入「回复中」。同一工作项一次只回复一条：已有回复中的消息时拒绝。
+   * @throws DiscussionError 工作项不存在（404）或正在回复（409）
+   */
+  postDiscussion(workItemId: string, body: string): DiscussionMessage {
+    const at = new Date(this.now()).toISOString();
+    let message!: DiscussionMessage;
+    this.transaction(() => {
+      const workItem = this.getWorkItem(workItemId);
+      if (!workItem) throw new DiscussionError(404, `工作项不存在: ${workItemId}`);
+      if (this.listDiscussion(workItemId).some(m => m.replyStatus === 'pending')) throw new DiscussionError(409, '产品经理还在回复上一条消息，请稍候');
+      message = this.insertDiscussion({ projectId: workItem.projectId, workItemId, role: 'admin', body, replyStatus: 'pending' }, at);
+    });
+    return message;
+  }
+
+  /**
+   * 重新回复最近一条回复失败的管理员消息。
+   * @throws DiscussionError 没有可重试的消息或已有回复中的消息（409）
+   */
+  retryDiscussion(workItemId: string): DiscussionMessage {
+    const at = new Date(this.now()).toISOString();
+    let message!: DiscussionMessage;
+    this.transaction(() => {
+      const messages = this.listDiscussion(workItemId);
+      if (messages.some(m => m.replyStatus === 'pending')) throw new DiscussionError(409, '产品经理正在回复，请稍候');
+      const last = messages.filter(m => m.role === 'admin').at(-1);
+      if (last?.replyStatus !== 'failed') throw new DiscussionError(409, '没有需要重试的消息');
+      message = this.setReplyStatus(last.id, 'pending', null, at);
+    });
+    return message;
+  }
+
+  /**
+   * 记下产品经理对某条管理员消息的回复；该消息已不在回复中（例如核心重启后被标为失败）时丢弃，返回 undefined。
+   * @param plan 回复中提交的方案：与回复同一事务写入方案、开方案审核，并把等待讨论的产品阶段转为待方案审核
+   * @throws DiscussionError 要提交方案但产品阶段不在等待讨论（409）；此时整条回复不写入
+   */
+  recordDiscussionReply(adminMessageId: string, reply: { agentId: string; body: string; toolCalls: DiscussionToolCall[]; plan?: string }): DiscussionMessage | undefined {
+    const at = new Date(this.now()).toISOString();
+    let message: DiscussionMessage | undefined;
+    this.transaction(() => {
+      const admin = this.getDiscussionMessage(adminMessageId);
+      if (admin?.replyStatus !== 'pending') return;
+      let artifactId: string | undefined;
+      if (reply.plan !== undefined) {
+        const stage = this.discussionStage(admin.workItemId);
+        if (!stage) throw new DiscussionError(409, '产品阶段当前不在等待讨论，不能提交方案');
+        const { artifact, gate } = this.submitPlanIn({ projectId: admin.projectId, workItemId: admin.workItemId, stageId: stage.id, attempt: stage.attempts, content: reply.plan }, at);
+        artifactId = artifact.id;
+        this.db.prepare('UPDATE stage_tasks SET attention_reason = ?, updated_at = ? WHERE id = ?')
+          .run(`待方案审核：第 ${artifact.version} 版方案（审批 ${gate.id}）`, at, stage.id);
+        this.appendEvent('stage_task.updated', { stageTask: this.getStageTask(stage.id)! }, at);
+      }
+      message = this.insertDiscussion({ projectId: admin.projectId, workItemId: admin.workItemId, role: 'agent', agentId: reply.agentId,
+        body: reply.body, toolCalls: reply.toolCalls, ...(artifactId ? { artifactId } : {}) }, at);
+      this.setReplyStatus(admin.id, 'replied', null, at);
+    });
+    return message;
+  }
+
+  /** 回复失败：管理员消息转为失败，可重试；已不在回复中时不动 */
+  failDiscussionReply(adminMessageId: string, reason: string): void {
+    const at = new Date(this.now()).toISOString();
+    this.transaction(() => {
+      if (this.getDiscussionMessage(adminMessageId)?.replyStatus === 'pending') this.setReplyStatus(adminMessageId, 'failed', reason, at);
+    });
+  }
+
+  /** 核心启动时调用：上次停机时还在回复中的消息都转为失败（回复已随进程中断），由管理员重试 */
+  failPendingDiscussionReplies(reason: string): number {
+    const at = new Date(this.now()).toISOString();
+    let count = 0;
+    this.transaction(() => {
+      const rows = this.db.prepare(`SELECT id FROM discussion_messages WHERE reply_status = 'pending'`).all() as Array<{ id: string }>;
+      for (const { id } of rows) this.setReplyStatus(id, 'failed', reason, at);
+      count = rows.length;
+    });
+    return count;
+  }
+
+  /**
+   * 正在等待讨论的产品阶段：待人处理，且当前尝试最新的产物是待作答的澄清。
+   * 只有这时讨论里才能提交方案；方案提交后阶段转为待方案审核，审核照旧决定去向。
+   */
+  discussionStage(workItemId: string): StageTask | undefined {
+    return this.listStageTasks(workItemId).find(stage => {
+      if (stage.stageKey !== 'product' || stage.status !== 'needs_attention') return false;
+      const latest = this.listArtifacts({ stageId: stage.id }).filter(artifact => artifact.status !== 'superseded').at(-1);
+      return latest?.kind === 'clarification' && latest.status === 'pending' && latest.attempt === stage.attempts;
+    });
   }
 
   /**

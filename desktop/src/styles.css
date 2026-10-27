@@ -286,6 +286,31 @@ code, kbd, .mono { font-family: var(--font-data); font-variant-numeric: tabular-
 .log-skeleton { height: 38px; border-top: 1px dotted var(--rule); background: linear-gradient(90deg, transparent 0 30%, rgba(28, 30, 33, 0.06) 45%, transparent 60%) 0 0 / 300% 100%; animation: shimmer 1.4s linear infinite; }
 @keyframes shimmer { to { background-position: -300% 0; } }
 
+/* 讨论区：进程单上的批注栏。产品经理的话是纸上的墨字，管理员的话加一道墨线；不用红色（红色只给人的决定） */
+.discussion { background: var(--paper-sheet); padding: 14px 20px 6px; border-bottom: 1px solid var(--rule); }
+.discussion-title { font-size: 12.5px; font-weight: 600; letter-spacing: 0.12em; color: var(--ink-3); }
+.discussion-hint, .discussion-empty { font-size: 12.5px; color: var(--ink-3); padding: 6px 0; }
+.discussion-log { display: grid; max-height: 46vh; overflow-y: auto; }
+.msg { padding: 9px 0; border-top: 1px dotted var(--rule); }
+.msg-meta { display: flex; gap: 10px; font-size: 12.5px; color: var(--ink-2); }
+.msg-meta .mono { font-size: 12px; color: var(--ink-3); }
+.msg-admin .prose { background: transparent; border-left: 2px solid var(--ink); border-radius: 0; color: var(--ink); }
+.msg-tools { margin-top: 4px; font-size: 12px; color: var(--ink-3); }
+.msg-tools summary { cursor: pointer; width: max-content; }
+.msg-tools ul { padding: 4px 0 0 14px; display: grid; gap: 2px; }
+.msg-plan { margin-top: 6px; font-size: 13px; font-weight: 600; color: var(--ok-ink); }
+.msg-status { margin-top: 6px; font-size: 12.5px; color: var(--ink-3); }
+.msg-status.is-failed { color: var(--grease-deep); }
+.discussion [data-discussion-retry] { margin: 4px 0; padding-left: 0; text-decoration: underline; text-underline-offset: 3px; }
+.discussion-compose { display: grid; gap: 6px; padding: 10px 0; }
+.discussion-compose textarea {
+  width: 100%; resize: vertical; padding: 8px 10px; border-radius: 3px; font: inherit; font-size: 13.5px;
+  background: rgba(28, 30, 33, 0.045); border: 1px solid var(--rule); color: var(--ink);
+}
+.discussion-compose textarea:focus { outline: none; border-color: var(--ink-3); }
+.discussion-actions { display: flex; align-items: center; justify-content: flex-end; gap: 10px; }
+.discussion-error { margin-right: auto; font-size: 12.5px; color: var(--grease-deep); }
+
 /* ───────────── 放行板：全界面唯一的反白 ───────────── */
 
 .plate {
@@ -314,6 +339,9 @@ code, kbd, .mono { font-family: var(--font-data); font-variant-numeric: tabular-
 .plate-actions { display: flex; flex-wrap: wrap; gap: 8px; }
 .plate-error { color: #f3a097; font-size: 13px; }
 .plate-hint { font-size: 13px; color: var(--bay-ink-2); }
+.plate-list { display: grid; gap: 4px; padding-left: 18px; font-size: 13.5px; color: #dfe2e5; max-height: 30vh; overflow-y: auto; }
+.plate-fallback summary { cursor: pointer; font-size: 12.5px; color: var(--bay-ink-3); width: max-content; }
+.plate-fallback[open] { display: grid; gap: 10px; }
 
 .plate.is-cleared { position: relative; min-height: 64px; align-content: center; overflow: hidden; }
 .plate.is-cleared .plate-title { color: var(--paper-sheet); }
@@ -367,6 +395,10 @@ button:disabled { opacity: 0.45; }
 .setup-intro { display: grid; gap: 8px; color: var(--bay-ink-2); font-size: 13px; margin-bottom: 20px; }
 .setup-intro .btn-ghost, .setup-check-action .btn-ghost { justify-self: start; text-decoration: underline; text-underline-offset: 3px; }
 .setup-intro .btn-ghost { padding-left: 0; }
+.setup-intro .btn-ink { justify-self: start; }
+.setup-local { border-top: 1px solid var(--line); padding-top: 12px; margin-top: 6px; }
+.setup-local summary { cursor: pointer; color: var(--bay-ink-2); font-weight: 600; }
+.setup-local .setup-note { margin: 10px 0; }
 .setup-intro .setup-note { color: var(--bay-ink-3); }
 .setup-add { margin-left: auto; padding: 2px 4px; }
 .setup-row { display: grid; gap: 2px; width: 100%; text-align: left; padding: 10px 12px; margin-top: 6px; border: 0; border-radius: 3px; background: var(--paper-buff); color: var(--ink); }

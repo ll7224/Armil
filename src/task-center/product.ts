@@ -2,14 +2,15 @@
  * 产品阶段 (Product Stage)
  *
  * 需求含糊的工作项在研发前（或「产品分析」模板中）进入产品阶段，由产品 Agent 在只读 Worker 中阅读仓库后输出：
- * - 一组澄清问题 → 存为一轮澄清，阶段停在「待澄清」，管理员在桌面端作答后带着回答重新执行；
+ * - 一组澄清问题 → 存为一轮澄清并作为开场消息发进工作项讨论区，阶段停在「待澄清」；管理员在讨论区与产品经理
+ *   多轮对话（见 discussion.ts），讨论中可直接提交方案，也可按旧方式逐条作答后带着回答重新执行；
  * - 一版 Markdown 方案（问题、范围、方案、验收条件）→ 存为第 N 版方案并开方案审核，阶段停在「待方案审核」。
  * 只有管理员批准的那一版方案会作为研发等后续阶段的输入；要求修改则按意见出新一版，旧版本的审核随之作废。
  * 等待作答或审核时阶段处于待人处理，不占执行并发，也不影响其他项目的调度。
  */
 import type { AgentConfig, ModelRoute, ProjectConfig } from './config.js';
 import type { InterruptedAttempt, StageExecution, StageExecutor, StageResult } from './executor.js';
-import { planObjectVersion, type StageTask, type TaskStore, type WorkItem } from './store.js';
+import { planObjectVersion, type DiscussionMessage, type StageTask, type TaskStore, type WorkItem } from './store.js';
 
 /** 方案必须包含的章节（二级标题） */
 export const PLAN_SECTIONS = ['问题', '范围', '方案', '验收条件'] as const;
@@ -94,6 +95,8 @@ export function stageBriefing(store: TaskStore, workItem: WorkItem, stage: Stage
     }
     lines.push('');
   }
+  const discussion = discussionTranscript(store.listDiscussion(workItem.id));
+  if (discussion.length > 0) lines.push('工作项讨论区的对话记录（管理员的说法是确定的需求）：', ...discussion, '');
   const previous = store.listArtifacts({ workItemId: workItem.id, kind: 'plan' }).at(-1);
   if (previous) {
     const gate = store.listGates({ stageId: previous.stageId })
@@ -106,6 +109,22 @@ export function stageBriefing(store: TaskStore, workItem: WorkItem, stage: Stage
         '',
       );
     }
+  }
+  return lines;
+}
+
+/** 讨论记录写进提示词时的上限：只取最近的消息，总长度不超过这个字符数 */
+const MAX_TRANSCRIPT_CHARS = 30_000;
+
+/** 讨论记录 → 提示词里的文字记录（从最近往前取，超出上限时丢掉最早的） */
+export function discussionTranscript(messages: DiscussionMessage[]): string[] {
+  const lines: string[] = [];
+  let total = 0;
+  for (const message of [...messages].reverse()) {
+    const line = `${message.role === 'admin' ? '管理员' : '产品经理'}：${message.body}`;
+    if (total + line.length > MAX_TRANSCRIPT_CHARS) break;
+    lines.unshift(line);
+    total += line.length;
   }
   return lines;
 }
@@ -166,8 +185,8 @@ export class ProductFlowExecutor implements StageExecutor {
     const workItem = this.store.getWorkItem(stage.workItemId)!;
     const base = { projectId: workItem.projectId, workItemId: workItem.id, stageId: stage.id, attempt: stage.attempts };
     if (parsed.kind === 'clarify') {
-      const round = this.store.submitClarification({ ...base, questions: parsed.questions });
-      return { ...result, needsAttention: `待澄清：第 ${round.version} 轮，${parsed.questions.length} 个问题等你回答` };
+      const round = this.store.submitClarification({ ...base, questions: parsed.questions, ...(stage.agentId ? { agentId: stage.agentId } : {}) });
+      return { ...result, needsAttention: `待澄清：第 ${round.version} 轮，${parsed.questions.length} 个问题，请在讨论区回答` };
     }
     const { artifact, gate } = this.store.submitPlan({ ...base, content: parsed.content });
     return { ...result, needsAttention: `待方案审核：第 ${artifact.version} 版方案（审批 ${gate.id}）` };

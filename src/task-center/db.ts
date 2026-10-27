@@ -594,6 +594,32 @@ export const MIGRATIONS: ReadonlyArray<{ version: number; sql: string }> = [
       ALTER TABLE stage_tasks ADD COLUMN retry_budget TEXT;
     `,
   },
+  {
+    version: 19,
+    sql: `
+      -- 工作项讨论区：管理员与产品经理 Agent 的多轮对话，按工作项内序号排列
+      CREATE TABLE discussion_messages (
+        id TEXT PRIMARY KEY,
+        project_id TEXT NOT NULL,
+        work_item_id TEXT NOT NULL REFERENCES work_items (id),
+        seq INTEGER NOT NULL,
+        role TEXT NOT NULL CHECK (role IN ('admin', 'agent')),
+        -- 回复的 Agent（仅 agent）
+        agent_id TEXT,
+        body TEXT NOT NULL,
+        -- 回复过程中调用的只读工具摘要（JSON 数组，只含工具名与参数，不含读到的内容）
+        tool_calls TEXT,
+        -- 这条回复提交的方案（product_artifacts.id）
+        artifact_id TEXT,
+        -- 管理员消息等待回复的状态：pending 回复中 / replied 已回复 / failed 失败（可重试）
+        reply_status TEXT CHECK (reply_status IN ('pending', 'replied', 'failed')),
+        reply_error TEXT,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL,
+        UNIQUE (work_item_id, seq)
+      );
+    `,
+  },
 ];
 
 /** 当前代码期望的结构版本 */

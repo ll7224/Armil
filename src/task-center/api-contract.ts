@@ -162,6 +162,35 @@ export const ProductArtifactSchema = z.object({
   answeredAt: z.string().optional(),
 }).meta({ id: 'ProductArtifact' });
 
+/** 工作项讨论区的一条消息 */
+export const DiscussionMessageSchema = z.object({
+  id: z.string(),
+  projectId: z.string(),
+  workItemId: z.string(),
+  seq: z.number().int().describe('工作项内从 1 递增'),
+  role: z.enum(['admin', 'agent']),
+  agentId: z.string().optional(),
+  body: z.string(),
+  toolCalls: z.array(z.object({ name: z.string(), input: z.record(z.string(), z.unknown()) })).optional()
+    .describe('回复过程中调用的只读工具（只含工具名与参数，不含读到的内容）'),
+  artifactId: z.string().optional().describe('这条回复提交的方案'),
+  replyStatus: z.enum(['pending', 'replied', 'failed']).optional().describe('管理员消息的回复状态'),
+  replyError: z.string().optional(),
+  createdAt: z.string(),
+  updatedAt: z.string(),
+}).meta({ id: 'DiscussionMessage' });
+
+/** 工作项讨论区 */
+export const DiscussionSchema = z.object({
+  messages: z.array(DiscussionMessageSchema),
+  canSubmitPlan: z.boolean().describe('产品阶段正在等待讨论：产品经理可在讨论中提交方案'),
+}).meta({ id: 'Discussion' });
+
+/** 在讨论区发言的请求体 */
+export const DiscussionPostSchema = z.object({
+  body: z.string().trim().min(1, '请输入内容').max(8_000, '一条消息最多 8000 字'),
+}).meta({ id: 'DiscussionPost' });
+
 /** Issue 候选的一次评分 */
 export const CandidateScoreSchema = z.object({
   id: z.string(),
@@ -376,6 +405,7 @@ export const TaskEventSchema = z.discriminatedUnion('type', [
   z.object({ seq: z.number().int(), type: z.literal('escalation.updated'), createdAt: z.string(), payload: z.object({ escalation: EscalationSchema }) }),
   z.object({ seq: z.number().int(), type: z.literal('gate.updated'), createdAt: z.string(), payload: z.object({ gate: GateApprovalSchema }) }),
   z.object({ seq: z.number().int(), type: z.literal('artifact.updated'), createdAt: z.string(), payload: z.object({ artifact: ProductArtifactSchema }) }),
+  z.object({ seq: z.number().int(), type: z.literal('discussion.updated'), createdAt: z.string(), payload: z.object({ message: DiscussionMessageSchema }) }),
   z.object({ seq: z.number().int(), type: z.literal('candidate.updated'), createdAt: z.string(), payload: z.object({ candidate: IssueCandidateSchema }) }),
   z.object({ seq: z.number().int(), type: z.literal('work_item.controlled'), createdAt: z.string(), payload: z.object({ workItemId: z.string(), stageId: z.string(), attempt: z.number().int(), action: z.enum(['retry', 'stop']), actor: z.string(), note: z.string().optional() }) }),
   z.object({ seq: z.number().int(), type: z.literal('intake.updated'), createdAt: z.string(), payload: z.object({ intake: IntakeStateSchema }) }),
@@ -396,6 +426,7 @@ export const ResetEventSchema = z.object({
 /** 写入 components.schemas 的全部结构，顺序即文档中的顺序 */
 const SCHEMAS = [
   SetupChangeSchema, SetupSnapshotSchema, RepositoryCheckSchema, RepositoryCheckResultSchema,
+  DiscussionMessageSchema, DiscussionSchema, DiscussionPostSchema,
   WorkItemControlSchema, WorkItemControlsSchema, ErrorSchema, NewWorkItemSchema, WorkItemSchema, StageTaskSchema, WorkItemDetailSchema,
   ProjectSummarySchema, SnapshotSchema, ProjectUsageSchema, StageLogSchema, TokenSchema,
   EscalationSchema, NetworkDenialSchema, EscalationDecisionSchema, GateApprovalSchema, GateDecisionSchema,
@@ -412,7 +443,7 @@ const errors = {
   401: { description: '缺少或无效的管理员令牌', ...json('Error') },
 };
 
-const REQUEST_SCHEMAS = new Set<z.ZodType>([SetupChangeSchema, RepositoryCheckSchema, WorkItemControlSchema, NewWorkItemSchema, EscalationDecisionSchema, GateDecisionSchema, ClarificationAnswerSchema, CandidateDecisionSchema, ThresholdConfirmSchema]);
+const REQUEST_SCHEMAS = new Set<z.ZodType>([DiscussionPostSchema, SetupChangeSchema, RepositoryCheckSchema, WorkItemControlSchema, NewWorkItemSchema, EscalationDecisionSchema, GateDecisionSchema, ClarificationAnswerSchema, CandidateDecisionSchema, ThresholdConfirmSchema]);
 
 function componentSchemas(): Record<string, unknown> {
   // Requests are described as clients send them (defaults optional), responses as the core returns them.
@@ -625,6 +656,26 @@ export function buildOpenApiDocument(version: string): Record<string, unknown> {
             503: { description: '核心未启用任务控制', ...json('Error') } },
         },
       }])),
+      '/api/v1/work-items/{id}/discussion': {
+        get: {
+          summary: '工作项讨论区的全部消息',
+          parameters: [{ name: 'id', in: 'path', required: true, schema: { type: 'string' } }],
+          responses: { 200: { description: '讨论区', ...json('Discussion') }, 401: errors[401], 404: { description: '不存在', ...json('Error') } },
+        },
+        post: {
+          summary: '在讨论区发言；产品经理在后台回复，进度经 discussion.updated 事件推送',
+          parameters: [{ name: 'id', in: 'path', required: true, schema: { type: 'string' } }],
+          requestBody: { required: true, ...json('DiscussionPost') },
+          responses: { 202: { description: '已收下的消息（回复中）', ...json('DiscussionMessage') }, ...errors, 404: { description: '不存在', ...json('Error') }, 409: { description: '正在回复上一条', ...json('Error') }, 503: { description: '核心未启用讨论区', ...json('Error') } },
+        },
+      },
+      '/api/v1/work-items/{id}/discussion/retry': {
+        post: {
+          summary: '重新回复最近一条回复失败的消息',
+          parameters: [{ name: 'id', in: 'path', required: true, schema: { type: 'string' } }],
+          responses: { 202: { description: '重新进入回复中的消息', ...json('DiscussionMessage') }, 401: errors[401], 404: { description: '工作项不存在', ...json('Error') }, 409: { description: '没有可重试的消息或正在回复', ...json('Error') }, 503: { description: '核心未启用讨论区', ...json('Error') } },
+        },
+      },
       '/api/v1/work-items/{id}/events': {
         get: {
           summary: '工作项的事件历史（任务详情时间线）',

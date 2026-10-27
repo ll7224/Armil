@@ -26,6 +26,8 @@ export interface SchedulerOptions {
   pollIntervalMs: number;
   /** 全局同时执行的阶段数上限，缺省 1 */
   globalConcurrency?: number;
+  /** 其他占用同一并发额度的执行（例如产品讨论回复）。 */
+  externalRuns?: () => ReadonlyArray<{ projectId: string; agentId: string }>;
   /** 单个阶段最多被认领几次；达到后中断不再重试，转为待人处理。缺省 3 */
   maxStageAttempts?: number;
   /** 测试 / CI 失败后自动退回研发的上限（按工作项累计），缺省 2 */
@@ -119,6 +121,11 @@ export class TaskScheduler {
   /** 当前运行中的阶段及所属项目（供测试与观测） */
   get running(): ReadonlyArray<{ stageId: string; projectId: string }> {
     return [...this.runs.values()].map(run => ({ stageId: run.stage.id, projectId: run.projectId }));
+  }
+
+  /** 当前阶段使用的并发槽位，供讨论回复共用。 */
+  get activeRuns(): ReadonlyArray<{ projectId: string; agentId: string }> {
+    return [...this.runs.values()].map(run => ({ projectId: run.projectId, agentId: run.agent.id }));
   }
 
   /**
@@ -244,7 +251,7 @@ export class TaskScheduler {
   /** 按项目轮转填补全局空位，避免一个项目的积压占满所有槽位 */
   private fill(): void {
     const global = this.options.globalConcurrency ?? 1;
-    while (!this.stopping && this.runs.size < global) {
+    while (!this.stopping && this.runs.size + (this.options.externalRuns?.().length ?? 0) < global) {
       const claimed = this.claimFromNextProject();
       if (!claimed) return;
       this.launch(claimed.stage, claimed.agent, 'run');
@@ -293,7 +300,7 @@ export class TaskScheduler {
   /** 每个 Agent 当前在本核心上执行的阶段数 */
   private agentLoad(): Map<string, number> {
     const load = new Map<string, number>();
-    for (const run of this.runs.values()) load.set(run.agent.id, (load.get(run.agent.id) ?? 0) + 1);
+    for (const run of this.activeRuns.concat(this.options.externalRuns?.() ?? [])) load.set(run.agentId, (load.get(run.agentId) ?? 0) + 1);
     return load;
   }
 
@@ -301,7 +308,7 @@ export class TaskScheduler {
   private runningIn(projectId: string): number {
     let count = 0;
     for (const run of this.runs.values()) if (run.projectId === projectId) count++;
-    return count;
+    return count + (this.options.externalRuns?.().filter(run => run.projectId === projectId).length ?? 0);
   }
 
   /** 登记并异步启动一次执行；结束后移出 runs 并立即尝试补位 */

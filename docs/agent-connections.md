@@ -59,18 +59,18 @@
 
 ## 在桌面端配置
 
-在偃师的「接入」中依次添加模型连接、Agent 和项目。可以直接填写 API Key，或引用核心主机已有的环境变量。桌面填写的 Key 保存在核心数据目录的 `desktop-setup.json`，文件权限为 `0600`，不会在管理接口中回显；它只传给核心内的模型路由，不注入进程全局环境。请保护该数据目录及其备份。配置保存后需要在合适时间重启核心才生效，界面不会自动中断当前任务。
+在偃师的「接入」中选择「添加模型连接」，填写厂商和 Key；保存后选择「继续添加 Agent」，选择角色与模型。桌面不需要安装 CLI。价格表没有所选模型时，在连接表单中填写模型的输入、输出单价以及上游适用的缓存单价（美元 / 百万 token）；缓存单价留空按输入价计算，可能低估实际费用。项目仍需配置预算。可以直接填写 API Key，或引用核心主机已有的环境变量。桌面填写的 Key 保存在核心数据目录的 `desktop-setup.json`，文件权限为 `0600`，不会在管理接口中回显；它只传给核心内的模型路由，不注入进程全局环境。请保护该数据目录及其备份。配置保存后需要在合适时间重启核心才生效，界面不会自动中断当前任务。
 
 已有项目的任务或 Issue 收录记录绑定其仓库和工作区，有记录后不可改指向；请新建项目。关闭 Issue 收录会保留规则，重新开启时恢复。仓库访问检查是可选操作；开始交付前应确认 GitHub App 已安装并有访问权限。没有仓库的项目可以保存预算，但不能开启 Issue 收录。
 
 ### 导入本机 CLI 配置
 
-「检测本机 CLI」查找桌面所在机器上的 `claude`、`codex` 程序，并读取它们的配置文件（`~/.claude/settings.json`、`~/.codex/config.toml`，可由 `CLAUDE_CONFIG_DIR`、`CODEX_HOME` 改位置）。只取以下非机密项：
+「检测本机 CLI」查找桌面所在机器上的 `claude`、`codex` 程序，并读取它们的配置文件（`~/.claude/settings.json`、`~/.codex/config.toml`，可由 `CLAUDE_CONFIG_DIR`、`CODEX_HOME` 改位置）。点击检测后会读取完整配置文件，其中可能包含凭证；只将以下非机密项返回界面：
 
 - Claude Code：`ANTHROPIC_BASE_URL`、`ANTHROPIC_MODEL`（或顶层 `model`）、`ANTHROPIC_DEFAULT_HAIKU_MODEL` / `ANTHROPIC_SMALL_FAST_MODEL`；鉴权方式按配置了 `ANTHROPIC_AUTH_TOKEN`（Bearer）还是 `ANTHROPIC_API_KEY`（x-api-key）判断，只看有没有，不取值。
 - Codex：`model`、`model_provider`（含 `profile` 覆盖）以及所选 provider 的 `base_url`、`env_key`（只是变量名）、`wire_api`。`auth.json` 只看是否存在，用来提示本机是账号登录。
 
-Key、令牌、`apiKeyHelper` 命令都不会被读出或上传。地址里含用户名密码、查询参数或片段的，以及额外请求头，都可能夹带凭证，整项不导入，表单里会说明。Codex 用 Chat Completions 协议（`wire_api = "chat"`）的不能导入，因为模型代理只支持 Responses 协议。
+Key、令牌和 `apiKeyHelper` 命令不会作为结果展示、保存或上传；Codex 登录文件内容不会读取。地址里含用户名密码、查询参数或片段的，以及额外请求头，都可能夹带凭证，整项不导入，表单里会说明。Codex 用 Chat Completions 协议（`wire_api = "chat"`）的不能导入，因为模型代理只支持 Responses 协议。
 
 点「导入为连接」会打开预填好的连接表单，仍需填写 Key 或引用核心主机上的环境变量；保存后可以「继续添加 Agent」，用本机的模型预填一个程序员。导入的 Agent 照常在核心的 Worker 容器里经模型代理执行，检测结果也不能证明 Worker 镜像中的 CLI 已登录。模型是别名（如 `opus`）或不在价格表中时，表单会提醒补充。
 

@@ -3,7 +3,7 @@
  */
 import { AuthError } from './sse.js';
 import type { HistoryEvent } from './timeline.js';
-import type { BoardItem, Escalation, GateAction, GateApproval, IntakeReport, IssueCandidate, NewWorkItem, ProductArtifact, ProjectSummary, SetupChange, SetupSnapshot, Snapshot, WorkItemDetail } from './types.js';
+import type { BoardItem, Discussion, DiscussionMessage, Escalation, GateAction, GateApproval, IntakeReport, IssueCandidate, NewWorkItem, ProductArtifact, ProjectSummary, SetupChange, SetupSnapshot, Snapshot, WorkItemDetail } from './types.js';
 
 /** 待管理员处理的全部事项 */
 export interface PendingDecisions {
@@ -99,6 +99,17 @@ export class CoreClient {
   }
 
   /** 回答一轮澄清；answers 与问题一一对应 */
+  /** 工作项讨论区 */
+  discussion(workItemId: string): Promise<Discussion> {
+    return this.request(`/api/v1/work-items/${encodeURIComponent(workItemId)}/discussion`);
+  }
+  /** 发言；产品经理在后台回复，经 discussion.updated 事件推送 */
+  postDiscussion(workItemId: string, body: string): Promise<DiscussionMessage> {
+    return this.request(`/api/v1/work-items/${encodeURIComponent(workItemId)}/discussion`, { method: 'POST', body: JSON.stringify({ body }) });
+  }
+  retryDiscussion(workItemId: string): Promise<DiscussionMessage> {
+    return this.request(`/api/v1/work-items/${encodeURIComponent(workItemId)}/discussion/retry`, { method: 'POST' });
+  }
   answerClarification(id: string, answers: string[]): Promise<ProductArtifact> {
     return this.request(`/api/v1/clarifications/${encodeURIComponent(id)}/answer`, { method: 'POST', body: JSON.stringify({ answers }) });
   }

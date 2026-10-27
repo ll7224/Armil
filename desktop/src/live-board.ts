@@ -8,6 +8,7 @@
 import type { CoreClient } from './api.js';
 import { applyEvent, emptyBoard, fromSnapshot, type Board } from './board.js';
 import { AuthError, streamEvents } from './sse.js';
+import type { TaskEvent } from './types.js';
 
 /** 连接状态，界面据此显示指示灯 */
 export type ConnectionState =
@@ -19,6 +20,8 @@ export type ConnectionState =
 export interface LiveBoardOptions {
   onBoard(board: Board): void;
   onState(state: ConnectionState): void;
+  /** 每条新事件（应用到看板之前）；讨论区等不在看板里的数据据此更新 */
+  onEvent?(event: TaskEvent): void;
   /** 重连退避的上下限（毫秒） */
   minRetryMs?: number;
   maxRetryMs?: number;
@@ -55,7 +58,10 @@ export class LiveBoard {
             delay = min;
             this.options.onState({ kind: 'live' });
           },
-          onEvent: event => this.setBoard(applyEvent(this.board, event)),
+          onEvent: event => {
+            if (event.seq > this.board.seq) this.options.onEvent?.(event);
+            this.setBoard(applyEvent(this.board, event));
+          },
           onReset: () => { this.needSnapshot = true; },
         }, this.abort.signal);
         // 流正常结束：reset 后立刻重连；否则（核心关闭了连接）按退避重连

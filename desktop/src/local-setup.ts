@@ -77,8 +77,11 @@ export function localImport(cli: LocalCli, data: SetupSnapshot): LocalImport | u
   const name = ENGINE_NAMES[cli.engine];
   const notes: string[] = [];
 
-  if (cli.engine === 'codex' && config.wireApi === 'chat') {
-    return { engine: cli.engine, summary: `${name} · 使用 Chat Completions 协议`, blocker: '本机 Codex 使用 Chat Completions 协议；核心模型代理只支持 Responses 协议，不能导入。' };
+  if (config.skipped.includes('base-url-unsafe')) {
+    return { engine: cli.engine, summary: `${name} · 上游地址不能安全导入`, blocker: '本机上游地址可能包含凭证；请手动添加不含凭证的连接地址。' };
+  }
+  if (cli.engine === 'codex' && config.wireApi && config.wireApi !== 'responses') {
+    return { engine: cli.engine, summary: `${name} · 使用不支持的协议`, blocker: '本机 Codex 使用的协议不是 Responses；核心模型代理只支持 Responses 协议，不能导入。' };
   }
 
   // 凭证：只说明本机用了哪种，值不导入
@@ -203,3 +206,29 @@ export function engineDraft(engine: 'claude-code' | 'codex', data: SetupSnapshot
     notes,
   };
 }
+
+
+/** 只推荐全局或指定连接有单价的模型，避免引用其他连接的私有价格。 */
+export function modelsForConnection(data: SetupSnapshot, provider: ModelProvider, connectionId?: string): string[] {
+  const connection = data.connections.find(item => item.id === connectionId && item.provider === provider);
+  return [...new Set([...data.pricing.filter(price => price.provider === provider).map(price => price.model),
+    ...(connection?.pricing.map(price => price.model) ?? [])])];
+}
+
+/** 手动连接创建后，以已保存的厂商和连接预填 Agent；未定价时留空。 */
+export function agentDraftForConnection(data: SetupSnapshot, connectionId: string): SetupDraft {
+  const connection = data.connections.find(item => item.id === connectionId);
+  if (!connection) throw new Error('连接不存在，请刷新后重试');
+  const models = modelsForConnection(data, connection.provider, connectionId);
+  const model = connection.pricing[0]?.model ?? (connection.provider === 'anthropic' ? latestClaude(models, 'opus') ?? latestClaude(models, 'sonnet') ?? models[0] : models[0]);
+  return { agent: { id: uniqueId('coder', data.agents.map(a => a.id)), role: '程序员', capabilities: ['develop'],
+    engine: connection.provider === 'anthropic' ? 'claude-code' : 'codex', provider: connection.provider, model: model ?? '', connectionId },
+    notes: model ? ['请选择该上游实际支持的模型；价格表中有单价不代表上游已验证。'] : ['该厂商还没有可用的模型单价，请先在连接中添加模型单价。'] };
+}
+
+export const ROLE_PRESETS = [
+  { id: 'classifier', role: '分类员', capabilities: ['classify', 'score'] },
+  { id: 'pm', role: '产品经理', capabilities: ['product'] },
+  { id: 'coder', role: '程序员', capabilities: ['develop'] },
+  { id: 'tester', role: '测试工程师', capabilities: ['test', 'report'] },
+] as const;

@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { engineDraft, latestClaude, localImport, recommendRoles, uniqueId } from '../desktop/src/local-setup.ts';
+import { agentDraftForConnection, engineDraft, latestClaude, localImport, modelsForConnection, recommendRoles, uniqueId } from '../desktop/src/local-setup.ts';
 import { setupList, setupSheet } from '../desktop/src/ui/setup.ts';
 
 const price = (model, provider = 'anthropic') => ({ provider, model, inputPerMTok: 1, outputPerMTok: 2 });
@@ -35,7 +35,7 @@ test('Claude Code relay import maps auth kind and models without any credential 
 test('aliases, unpriced models, login and skipped items become notes; IDs avoid collisions', () => {
   const data = snapshot({ connections: [{ id: 'local-claude', provider: 'anthropic', apiKeyEnv: 'X', headers: {}, pricing: [], keyConfigured: true, keySource: 'environment' }],
     agents: [{ id: 'coder', role: 'r', capabilities: ['develop'], engine: 'claude-code', provider: 'anthropic', model: 'm', maxConcurrency: 1 }] });
-  const result = localImport(claude({ model: 'opus[1m]', smallModel: 'claude-haiku-9', skipped: ['base-url-unsafe', 'extra-headers'] }), data);
+  const result = localImport(claude({ model: 'opus[1m]', smallModel: 'claude-haiku-9', skipped: ['extra-headers'] }), data);
   assert.equal(result.draft.connection.id, 'local-claude-2');
   assert.equal(result.draft.agent.id, 'coder-2');
   assert.equal(result.draft.agent.model, '');
@@ -43,7 +43,6 @@ test('aliases, unpriced models, login and skipped items become notes; IDs avoid 
   assert.match(notes, /别名或带有上下文后缀/);
   assert.match(notes, /claude-haiku-9 不在价格表中/);
   assert.match(notes, /账号登录/);
-  assert.match(notes, /用户名密码/);
   assert.match(notes, /额外请求头/);
   // 官方地址与已有连接相同时提示可直接引用
   assert.match(notes, /已有连接 local-claude/);
@@ -122,4 +121,42 @@ test('setup page renders import actions, blockers and drafts escaped, and prefil
   const agentSheet = setupSheet('agent', data, undefined, { agent: { ...draft.agent, role: '<b>' }, notes: [] });
   assert.match(agentSheet, /value="&lt;b&gt;"/);
   assert.match(agentSheet, /<option value="claude-code" selected>/);
+});
+
+
+test('manual setup recommends only models priced for its saved connection and keeps providers separate', () => {
+  const data = snapshot({ pricing: [price('openai-model', 'openai'), price('anthropic-model')], connections: [
+    { id:'openai-relay', provider:'openai', apiKeyEnv:'X', headers:{}, pricing:[{model:'relay-model',inputPerMTok:1,outputPerMTok:2}], keyConfigured:true, keySource:'managed' },
+    { id:'other-relay', provider:'openai', apiKeyEnv:'Y', headers:{}, pricing:[{model:'other-model',inputPerMTok:1,outputPerMTok:2}], keyConfigured:true, keySource:'managed' },
+  ] });
+  assert.deepEqual(modelsForConnection(data, 'openai', 'openai-relay'), ['openai-model', 'relay-model']);
+  const draft = agentDraftForConnection(data, 'openai-relay');
+  assert.equal(draft.agent.provider, 'openai'); assert.equal(draft.agent.engine, 'codex');
+  assert.equal(draft.agent.connectionId, 'openai-relay'); assert.equal(draft.agent.model, 'relay-model');
+  assert.doesNotMatch(setupSheet('agent', data, undefined, draft), /<option value="other-model"/);
+});
+
+test('setup prioritizes manual connection and explains optional local scan before access', () => {
+  const list = setupList(snapshot());
+  assert.match(list, /无需在本机安装 CLI/);
+  assert.match(list, /data-setup-open="connection"/);
+  assert.match(list, /配置文件，其中可能包含 Key/);
+  assert.ok(list.indexOf('data-setup-open="connection"') < list.indexOf('data-setup-detect'));
+  const connection = setupSheet('connection', snapshot());
+  assert.match(connection, /name="newPriceModel"/);
+  assert.match(connection, /name="newPriceInput"/);
+  assert.match(connection, /name="newPriceOutput"/);
+  assert.match(setupSheet('agent', snapshot()), /角色预设/);
+  assert.match(setupList(snapshot(), [claude({})]), /setup-local" open/);
+});
+
+test('unknown Codex wire protocol is blocked instead of silently imported', () => {
+  assert.match(localImport(codex({ wireApi:'unsupported' }), snapshot()).blocker, /Responses/);
+});
+
+
+test('unsafe local base URL blocks import rather than defaulting to another upstream', () => {
+  const proposal = localImport(claude({ skipped:['base-url-unsafe'] }), snapshot());
+  assert.match(proposal.blocker, /凭证/);
+  assert.equal(proposal.draft, undefined);
 });

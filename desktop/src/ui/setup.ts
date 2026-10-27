@@ -1,6 +1,6 @@
 /** 接入配置：沿用进程单与纸面表单，不把核心地址与模型连接混为一谈。 */
-import type { LocalCli, ModelProvider, SetupAgent, SetupConnection, SetupPrice, SetupProject, SetupSnapshot } from '../types.js';
-import { localImport, recommendRoles, type AgentDraft, type ConnectionDraft, type SetupDraft } from '../local-setup.js';
+import type { LocalCli, ModelProvider, SetupAgent, SetupConnection, SetupProject, SetupSnapshot } from '../types.js';
+import { localImport, recommendRoles, modelsForConnection, ROLE_PRESETS, type AgentDraft, type ConnectionDraft, type SetupDraft } from '../local-setup.js';
 import { esc } from './dom.js';
 import { ICONS } from './icons.js';
 
@@ -20,7 +20,7 @@ export function setupList(data: SetupSnapshot | undefined, local: LocalCli[] | u
   const recommendations = recommendRoles(data);
   const recommended = recommendations.length ? group('建议补充的角色', '', recommendations.map((item, index) =>
     `<button type="button" class="setup-row" data-setup-recommend="${index}"><span class="setup-row-name">${esc(item.role)}</span><span class="setup-row-detail">${esc(`${item.capabilities.join('、')} · ${item.draft.agent?.engine} · ${item.draft.agent?.model || '待选模型'}`)}</span></button>`).join(''), false) : '';
-  return `<div class="setup-intro"><p>配置模型连接、Agent 和项目。保存后重启核心生效。</p><button type="button" class="btn-ghost" data-setup-detect>检测本机 CLI</button>${error ? `<p class="setup-note" role="status">${esc(error)}</p>` : ''}${scan}<p class="setup-note">只读取本机 CLI 配置中的地址、鉴权方式与模型，不读取 Key 或登录凭证；导入的 Agent 仍在核心的容器中运行。</p></div>
+  return `<div class="setup-intro"><p>先添加模型连接，再选择 Agent 角色。无需在本机安装 CLI。</p><button type="button" class="btn-ink" data-setup-open="connection">添加模型连接</button><p class="setup-note">配置保存后重启核心生效；当前任务不会自动中断。</p><details class="setup-local"${local || error ? ' open' : ''}><summary>已配置本机 CLI？可选导入</summary><p class="setup-note">检测会读取本机 CLI 配置文件，其中可能包含 Key；凭证值不会作为导入内容返回或上传。不会读取登录文件或执行 CLI。Agent 在核心容器中运行。</p><button type="button" class="btn-ghost" data-setup-detect>检测本机 CLI</button>${error ? `<p class="setup-note" role="status">${esc(error)}</p>` : ''}${scan}</details></div>
     ${recommended}
     ${group('模型连接', 'connection', data.connections.map(c => row('connection', c.id, c.id, `${c.provider} · ${c.keyConfigured ? 'Key 已配置' : '缺少 Key'}`)).join(''))}
     ${group('Agent', 'agent', data.agents.map(a => row('agent', a.id, a.role, `${a.engine} · ${a.model}`)).join(''))}
@@ -65,7 +65,16 @@ function connectionFields(existing?: SetupConnection, draft?: ConnectionDraft): 
     ${field('鉴权方式', `<select name="auth"><option value="">按厂商默认</option><option value="bearer"${select('bearer', c?.auth)}>Bearer</option><option value="x-api-key"${select('x-api-key', c?.auth)}>x-api-key</option></select>`)}
     ${field(existing?.keyConfigured ? '替换 API Key（可选）' : 'API Key', '<input type="password" name="apiKey" autocomplete="new-password" placeholder="不显示已保存的 Key">', '新 Key 只存核心主机的受限文件；留空保留已配置的 Key。')}
     ${field('核心环境变量名（可选）', text('apiKeyEnv', existing ? (existing.keySource === 'environment' ? existing.apiKeyEnv : '') : draft?.apiKeyEnv, 'placeholder="已有环境变量时填写"'), '也可以不输入 Key，直接引用核心主机已有的环境变量。')}
-    <details class="setup-advanced"><summary>中转请求头与单价</summary><div class="setup-extra">
+    <details class="setup-advanced"><summary>添加价格表中没有的模型</summary><div class="setup-extra">
+      ${field('模型 ID', text('newPriceModel', '', 'placeholder="如 my-model"'))}
+      ${field('输入单价（美元 / 百万 token）', text('newPriceInput', '', 'type="number" min="0.000001" step="any"'))}
+      ${field('输出单价（美元 / 百万 token）', text('newPriceOutput', '', 'type="number" min="0.000001" step="any"'), '按实际供应商价格填写；已在价格表中的模型不需要添加。')}
+      <p class="setup-note">如上游分别收取缓存费用，请按实际价格填写；留空按输入单价计算，可能低估实际费用。</p>
+      ${field('缓存读取单价（可选）', text('newPriceCacheRead', '', 'type="number" min="0" step="any"'))}
+      ${field('缓存写入单价（可选）', text('newPriceCacheWrite', '', 'type="number" min="0" step="any"'))}
+      ${field('一小时缓存写入单价（可选）', text('newPriceCacheWrite1h', '', 'type="number" min="0" step="any"'), '单位均为美元 / 百万 token。')}
+    </div></details>
+    <details class="setup-advanced"><summary>高级：请求头与价格 JSON</summary><div class="setup-extra">
       ${field('固定请求头（JSON）', `<textarea name="headers" rows="2">${esc(JSON.stringify(existing?.headers ?? {}, null, 2))}</textarea>`, '只填写非机密的路由头。')}
       ${field('连接单价（JSON 数组）', `<textarea name="pricing" rows="4">${esc(JSON.stringify(existing?.pricing ?? [], null, 2))}</textarea>`, '美元 / 百万 token；未覆盖的模型使用全局价格表。')}
     </div></details>`;
@@ -78,14 +87,15 @@ function agentFields(existing: SetupAgent | undefined, data: SetupSnapshot, draf
   const role = a?.role ?? '';
   const capabilities = a?.capabilities.join(', ') ?? '';
   const projects = data.projects.map(p => `<label class="setup-check"><input type="checkbox" name="projectScope" value="${esc(p.id)}"${checked(existing?.projects?.includes(p.id) ?? false)}> ${esc(p.name)}</label>`).join('');
-  const models = [...new Set([...data.pricing.map(p => p.model), ...data.connections.flatMap(c => c.pricing.map((p: SetupPrice) => p.model))])];
+  const models = modelsForConnection(data, provider, a?.connectionId);
   return `<p class="setup-lead">选择角色、执行引擎和模型连接。</p>
     ${field('Agent ID', text('id', a?.id, `required pattern="[a-z0-9][a-z0-9-]*" ${existing ? 'readonly' : ''} placeholder="如 coder"`))}
+    ${field('角色预设', `<select name="rolePreset"><option value="">自定义 / 保持当前设置</option>${ROLE_PRESETS.map(p => `<option value="${p.id}">${p.role}</option>`).join('')}</select>`, '选择后可继续调整角色、能力和引擎。')}
     ${field('角色', text('role', role, 'required placeholder="如程序员"'))}
     ${field('能力', text('capabilities', capabilities, 'required placeholder="develop, test"'), '用逗号分隔，例如 classify、score、develop、test、report、product。')}
     ${field('执行引擎', `<select name="engine"><option value="direct"${select('direct', engine)}>核心直连</option><option value="claude-code"${select('claude-code', engine)}>Claude Code</option><option value="codex"${select('codex', engine)}>Codex</option></select>`)}
     ${field('厂商', `<select name="provider"><option value="anthropic"${select('anthropic', provider)}>Anthropic</option><option value="openai"${select('openai', provider)}>OpenAI</option></select>`)}
-    ${field('模型连接', `<select name="connectionId"><option value="">沿用项目级上游</option>${data.connections.map(c => `<option value="${esc(c.id)}"${select(c.id, a?.connectionId)}>${esc(c.id)} · ${esc(c.provider)}${c.keyConfigured ? '' : '（缺少 Key）'}</option>`).join('')}</select>`)}
+    ${field('模型连接', `<select name="connectionId"><option value="">沿用项目级上游</option>${data.connections.map(c => `<option value="${esc(c.id)}" data-provider="${c.provider}"${c.provider !== provider ? ' hidden disabled' : ''}${select(c.id, a?.connectionId)}>${esc(c.id)} · ${esc(c.provider)}${c.keyConfigured ? '' : '（缺少 Key）'}</option>`).join('')}</select>`)}
     ${field('模型', `${text('model', a?.model, 'required list="setup-models" placeholder="输入价格表中的模型 ID"')}<datalist id="setup-models">${models.map(model => `<option value="${esc(model)}"></option>`).join('')}</datalist>`)}
     ${field('小模型（可选）', text('smallModel', a?.smallModel, 'list="setup-models"'), '仅 Claude Code 使用；留空沿用主模型。')}
     ${field('最大并发', text('maxConcurrency', String(existing?.maxConcurrency ?? 1), 'type="number" min="1" max="100" required'))}

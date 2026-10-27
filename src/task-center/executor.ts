@@ -243,8 +243,13 @@ export class MockCliAdapter implements CliAdapter {
   /** 生成 `node -e <脚本>` 参数：脚本按间隔逐行输出 init → assistant → result 三条事件 */
   buildArgs(prompt: string): string[] {
     const stage = /^阶段：(.+)$/m.exec(prompt)?.[1] ?? 'unknown';
-    /** 测试阶段附带通过结论，模拟开发模板中「测试通过」；产品阶段给出一版最小方案，进入方案审核 */
+    /**
+     * 测试阶段附带通过结论，模拟开发模板中「测试通过」；产品阶段给出一版最小方案，进入方案审核。
+     * 目标里写了「模拟澄清」时，产品阶段先提一个澄清问题（演示讨论区），带着讨论记录重跑时再出方案。
+     */
+    const clarify = stage === 'product' && prompt.includes('模拟澄清') && !prompt.includes('工作项讨论区的对话记录');
     const verdict = stage === 'test' ? '\nTEST_RESULT: PASS'
+      : clarify ? '\nPRODUCT_QUESTIONS_BEGIN\n- 模拟问题：需要支持哪些格式？\nPRODUCT_QUESTIONS_END'
       : stage === 'product' ? `\nPRODUCT_PLAN_BEGIN\n${PLAN_SECTIONS.map(name => `## ${name}\n模拟${name}`).join('\n')}\nPRODUCT_PLAN_END` : '';
     const events = [
       { type: 'system', subtype: 'init', session_id: `mock-${stage}` },

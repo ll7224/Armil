@@ -16,13 +16,15 @@ import { deleteToken, inTauri } from '../credentials.js';
 import { buildInbox, decisionWorkItem, urgentCount } from '../inbox.js';
 import { LiveBoard, type ConnectionState } from '../live-board.js';
 import { buildTimeline, type TimelineEntry } from '../timeline.js';
-import type { BoardItem, GateAction, LocalCli, ModelProvider, ProjectSummary, SetupChange, SetupPrice, SetupSnapshot, WorkItemDetail } from '../types.js';
+import type { BoardItem, Discussion, GateAction, LocalCli, TaskEvent, ModelProvider, ProjectSummary, SetupChange, SetupPrice, SetupSnapshot, WorkItemDetail } from '../types.js';
 import { blockedPlate, clearedPlate, intakePlate, looseSheet, plate, STATUS_NAMES, taskSheet, type PlateState } from './detail.js';
 import { callsign, esc, usd } from './dom.js';
 import { ICONS } from './icons.js';
 import { inboxStrip, miniStrip, taskStrip } from './strips.js';
 import { setupList, setupSheet, type SetupKind } from './setup.js';
-import { engineDraft, localImport, recommendRoles, type SetupDraft } from '../local-setup.js';
+import { discussionLog, discussionSection } from './discussion.js';
+import { mergeDiscussionSnapshot, replyState, upsertMessage } from '../discussion.js';
+import { agentDraftForConnection, engineDraft, localImport, modelsForConnection, recommendRoles, ROLE_PRESETS, uniqueId, type SetupDraft } from '../local-setup.js';
 
 type View = 'inbox' | 'tasks' | 'setup';
 type Selection = { kind: 'task'; id: string } | { kind: 'decision'; key: string } | { kind: 'new' }
@@ -68,6 +70,11 @@ export class App {
   private setupData?: SetupSnapshot;
   private setupError?: string;
   private localCli?: LocalCli[];
+  /** 已打开过的任务的讨论区；data 缺省表示正在读取 */
+  private discussions = new Map<string, { data?: Discussion; error?: string }>();
+  private discussionLoads = new Map<string, { events: Discussion['messages']; generation: number }>();
+  private discussionGeneration = 0;
+  private discussionEventRevision = new Map<string, number>();
   /** 导入的连接保存后，「继续添加 Agent」要用的草稿 */
   private continueDraft?: SetupDraft;
 
@@ -90,6 +97,7 @@ export class App {
     this.live = new LiveBoard(this.client, {
       onBoard: board => this.onBoard(board),
       onState: state => this.onConnection(state),
+      onEvent: event => this.onEvent(event),
     });
     void this.live.start();
     this.renderAll();
@@ -129,8 +137,99 @@ export class App {
     }
   }
 
+  /** 讨论区不在看板里：按事件合并消息；阶段变化可能改变「能否在讨论中出方案」，重新读取 */
+  private onEvent(event: TaskEvent): void {
+    if (event.type === 'discussion.updated') {
+      const { message } = event.payload;
+      this.discussionEventRevision.set(message.workItemId, (this.discussionEventRevision.get(message.workItemId) ?? 0) + 1);
+      const loading = this.discussionLoads.get(message.workItemId);
+      if (loading) loading.events.push(message);
+      const cached = this.discussions.get(message.workItemId);
+      if (!cached?.data) return;
+      cached.data = { ...cached.data, messages: upsertMessage(cached.data.messages, message) };
+      this.renderDiscussion(message.workItemId);
+      if (message.artifactId) this.debounce(`discussion:${message.workItemId}`, 300, () => void this.loadDiscussion(message.workItemId));
+    } else if (event.type === 'stage_task.updated' && this.discussions.has(event.payload.stageTask.workItemId)) {
+      const id = event.payload.stageTask.workItemId;
+      this.debounce(`discussion:${id}`, 300, () => void this.loadDiscussion(id));
+    }
+  }
+
+  private async loadDiscussion(id: string): Promise<void> {
+    if (!this.discussions.has(id)) this.discussions.set(id, {});
+    const prior = this.discussionLoads.get(id);
+    const load = { generation: ++this.discussionGeneration, events: prior?.events ?? [] };
+    this.discussionLoads.set(id, load);
+    try {
+      const data = await this.client.discussion(id);
+      if (this.discussionLoads.get(id) !== load) return;
+      this.discussions.set(id, { data: { ...data, messages: mergeDiscussionSnapshot(data.messages, load.events) } });
+    } catch (error) {
+      if (this.discussionLoads.get(id) !== load) return;
+      this.discussions.set(id, { ...this.discussions.get(id), error: (error as Error).message });
+    } finally {
+      if (this.discussionLoads.get(id) === load) this.discussionLoads.delete(id);
+    }
+    this.renderDiscussion(id);
+  }
+
+  /** 只重画消息列表与发送按钮，不碰输入框里正在写的内容 */
+  private renderDiscussion(id: string): void {
+    const section = this.root.querySelector<HTMLElement>(`[data-discussion="${CSS.escape(id)}"]`);
+    if (!section) return;
+    const cached = this.discussions.get(id);
+    const log = section.querySelector<HTMLElement>('[data-discussion-log]');
+    if (log) {
+      // 原本就停在底部（或刚打开）时跟随新消息；往上翻看记录时不打断
+      const list = log.querySelector<HTMLElement>('.discussion-log');
+      const follow = !list || list.scrollTop + list.clientHeight >= list.scrollHeight - 40;
+      log.innerHTML = discussionLog(cached?.data, cached?.error);
+      const next = log.querySelector<HTMLElement>('.discussion-log');
+      if (next) next.scrollTop = follow ? next.scrollHeight : list!.scrollTop;
+    }
+    const send = section.querySelector<HTMLButtonElement>('[data-discussion-form] button[type=submit]');
+    if (send) send.disabled = !cached?.data || replyState(cached.data.messages).kind === 'replying';
+  }
+
+  private async sendDiscussion(form: HTMLFormElement): Promise<void> {
+    const id = form.closest<HTMLElement>('[data-discussion]')?.dataset.discussion;
+    const input = form.querySelector<HTMLTextAreaElement>('textarea[name=discussion]');
+    const error = form.querySelector<HTMLElement>('.discussion-error');
+    const send = form.querySelector<HTMLButtonElement>('button[type=submit]');
+    if (!id || !input || !error || !send) return;
+    const body = input.value.trim();
+    if (!body) return;
+    send.disabled = true; error.hidden = true;
+    const revision = this.discussionEventRevision.get(id) ?? 0;
+    try {
+      const message = await this.client.postDiscussion(id, body);
+      input.value = '';
+      const cached = this.discussions.get(id);
+      if (cached?.data && (this.discussionEventRevision.get(id) ?? 0) === revision) cached.data = { ...cached.data, messages: upsertMessage(cached.data.messages, message) };
+      this.renderDiscussion(id);
+    } catch (failure) {
+      error.textContent = `没有发出：${(failure as Error).message}`;
+      error.hidden = false;
+      send.disabled = false;
+    }
+  }
+
+  private async retryDiscussion(id: string): Promise<void> {
+    const revision = this.discussionEventRevision.get(id) ?? 0;
+    try {
+      const message = await this.client.retryDiscussion(id);
+      const cached = this.discussions.get(id);
+      if (cached?.data && (this.discussionEventRevision.get(id) ?? 0) === revision) cached.data = { ...cached.data, messages: upsertMessage(cached.data.messages, message) };
+    } catch (error) {
+      this.discussions.set(id, { ...this.discussions.get(id), error: (error as Error).message });
+      void this.loadDiscussion(id);
+    }
+    this.renderDiscussion(id);
+  }
+
   private onConnection(state: ConnectionState): void {
     this.connection = state;
+    if (state.kind === 'live' && this.selection?.kind === 'task' && this.discussions.has(this.selection.id)) void this.loadDiscussion(this.selection.id);
     if (state.kind === 'live' && this.projects.length === 0) {
       void this.loadProjects().then(() => { this.renderNav(); this.renderList(); void this.refreshUsage(); });
     }
@@ -448,8 +547,22 @@ export class App {
         const keep = scroller.scrollTop;
         const sameTask = scroll.querySelector<HTMLElement>('[data-sheet]')?.dataset.sheet === selection.id;
         const open = new Set([...scroll.querySelectorAll<HTMLDetailsElement>('details[open][data-key]')].map(d => d.dataset.key!));
-        scroll.innerHTML = taskSheet(cached.detail, cached.timeline, this.projectName(cached.detail.projectId), { compact: this.compact, back });
+        // 讨论区输入框里正在写的内容、光标与焦点在重画后原样放回
+        const draft = sameTask ? scroll.querySelector<HTMLTextAreaElement>('textarea[name=discussion]') : null;
+        const kept = draft ? { value: draft.value, start: draft.selectionStart, end: draft.selectionEnd, focused: document.activeElement === draft } : undefined;
+        if (!this.discussions.has(selection.id)) void this.loadDiscussion(selection.id);
+        const talk = this.discussions.get(selection.id);
+        scroll.innerHTML = taskSheet(cached.detail, cached.timeline, this.projectName(cached.detail.projectId), { compact: this.compact, back,
+          discussion: discussionSection(selection.id, talk?.data, talk?.error) });
         for (const details of scroll.querySelectorAll<HTMLDetailsElement>('details[data-key]')) details.open = open.has(details.dataset.key!);
+        const messages = scroll.querySelector<HTMLElement>('.discussion-log');
+        if (messages) messages.scrollTop = messages.scrollHeight;
+        const input = scroll.querySelector<HTMLTextAreaElement>('textarea[name=discussion]');
+        if (input && kept) {
+          input.value = kept.value;
+          input.setSelectionRange(kept.start, kept.end);
+          if (kept.focused) input.focus({ preventScroll: true });
+        }
         scroller.scrollTop = sameTask ? keep : 0;
       }
       this.renderPlate();
@@ -594,7 +707,42 @@ export class App {
       }
       this.rememberNote(event.target as HTMLTextAreaElement);
     });
+    this.root.addEventListener('change', event => this.onSetupChange(event.target as HTMLInputElement));
     window.addEventListener('keydown', event => this.onKey(event));
+  }
+
+  private onSetupChange(target: HTMLInputElement | HTMLSelectElement): void {
+    const form = target.closest<HTMLFormElement>('form[data-setup-form="agent"]');
+    if (!form || !this.setupData) return;
+    const provider = form.querySelector<HTMLSelectElement>('select[name=provider]')!;
+    const connection = form.querySelector<HTMLSelectElement>('select[name=connectionId]')!;
+    const engine = form.querySelector<HTMLSelectElement>('select[name=engine]')!;
+    if (target.name === 'rolePreset') {
+      const preset = ROLE_PRESETS.find(item => item.id === target.value);
+      if (preset) {
+        if (form.dataset.mode === 'create') form.querySelector<HTMLInputElement>('input[name=id]')!.value = uniqueId(preset.id, this.setupData.agents.map(agent => agent.id));
+        form.querySelector<HTMLInputElement>('input[name=role]')!.value = preset.role;
+        form.querySelector<HTMLInputElement>('input[name=capabilities]')!.value = preset.capabilities.join(', ');
+        engine.value = preset.id === 'classifier' ? 'direct' : provider.value === 'openai' ? 'codex' : 'claude-code';
+        if (engine.value !== 'claude-code') form.querySelector<HTMLInputElement>('input[name=smallModel]')!.value = '';
+      }
+    }
+    if (target.name === 'provider') {
+      if (engine.value !== 'direct') engine.value = provider.value === 'openai' ? 'codex' : 'claude-code';
+      if (engine.value !== 'claude-code') form.querySelector<HTMLInputElement>('input[name=smallModel]')!.value = '';
+      for (const option of connection.options) {
+        if (!option.value) continue;
+        const incompatible = option.dataset.provider !== provider.value;
+        option.disabled = incompatible; option.hidden = incompatible;
+      }
+      if (connection.selectedOptions[0]?.disabled) connection.value = '';
+    }
+    if (target.name === 'provider' || target.name === 'connectionId') {
+      const list = form.querySelector<HTMLDataListElement>('#setup-models')!;
+      list.replaceChildren(...modelsForConnection(this.setupData, provider.value as ModelProvider, connection.value).map(model => {
+        const option = document.createElement('option'); option.value = model; return option;
+      }));
+    }
   }
 
   private async onClick(event: Event): Promise<void> {
@@ -602,6 +750,18 @@ export class App {
     const hit = <T extends HTMLElement>(selector: string) => target.closest<T>(selector);
     const view = hit('[data-view]');
     if (view) return this.setView(view.dataset.view as View);
+    const retry = hit('[data-discussion-retry]');
+    if (retry) {
+      const id = retry.closest<HTMLElement>('[data-discussion]')?.dataset.discussion;
+      if (id) return this.retryDiscussion(id);
+    }
+    const talk = hit('[data-open-discussion]');
+    if (talk) {
+      const field = this.root.querySelector<HTMLTextAreaElement>('textarea[name=discussion]');
+      field?.scrollIntoView({ behavior: 'smooth', block: 'center' });
+      field?.focus({ preventScroll: true });
+      return;
+    }
     const setup = hit('[data-setup-open]');
     if (setup && this.setupData) return this.openSetup(setup.dataset.setupOpen as SetupKind, setup.dataset.setupId);
     const imported = hit('[data-setup-import]');
@@ -676,6 +836,7 @@ export class App {
     event.preventDefault();
     if (form.matches('[data-setup-form]')) return this.saveSetup(form);
     if (form.matches('[data-compose]')) return this.publish(form);
+    if (form.matches('[data-discussion-form]')) return this.sendDiscussion(form);
     if (form.matches('[data-plate]') && form.dataset.plate!.startsWith('clarification:')) return this.decide(form.dataset.plate!, 'answer', form);
   }
 
@@ -746,6 +907,17 @@ export class App {
         let headers: Record<string, string>; let pricing: SetupPrice[];
         try { headers = JSON.parse(value('headers')); pricing = JSON.parse(value('pricing')); }
         catch { throw new Error('请求头或单价不是有效的 JSON，请检查后再保存。'); }
+        const newModel = value('newPriceModel'); const inputPrice = value('newPriceInput'); const outputPrice = value('newPriceOutput');
+        const cachePrices = [value('newPriceCacheRead'), value('newPriceCacheWrite'), value('newPriceCacheWrite1h')];
+        if (newModel || inputPrice || outputPrice || cachePrices.some(Boolean)) {
+          if (!newModel || !inputPrice || !outputPrice || !Number.isFinite(Number(inputPrice)) || !Number.isFinite(Number(outputPrice)) || Number(inputPrice) <= 0 || Number(outputPrice) <= 0) throw new Error('请完整填写模型 ID 和大于零的输入、输出单价。');
+          if (cachePrices.some(price => price !== '' && (!Number.isFinite(Number(price)) || Number(price) < 0))) throw new Error('缓存单价须为零或正数。');
+          if (pricing.some(price => price.model === newModel)) throw new Error('该模型已有连接单价，请在高级价格中修改。');
+          pricing.push({ model: newModel, inputPerMTok: Number(inputPrice), outputPerMTok: Number(outputPrice),
+            ...(cachePrices[0] !== '' ? { cacheReadPerMTok: Number(cachePrices[0]) } : {}),
+            ...(cachePrices[1] !== '' ? { cacheWritePerMTok: Number(cachePrices[1]) } : {}),
+            ...(cachePrices[2] !== '' ? { cacheWrite1hPerMTok: Number(cachePrices[2]) } : {}) });
+        }
         const baseUrl = value('baseUrl'); const auth = value('auth'); const apiKeyEnv = value('apiKeyEnv');
         const apiKey = String(data.get('apiKey') ?? '');
         change = { kind, revision, ...identity, connection: { id: value('id'), provider: value('provider') as ModelProvider,
@@ -771,10 +943,12 @@ export class App {
         const id = change.kind === 'connection' ? change.connection.id : change.kind === 'agent' ? change.agent.id : change.project.id;
         // 从本机导入的连接：保存后可接着用导入的模型添加 Agent（连接 ID 以实际保存的为准）
         const imported = change.kind === 'connection' && change.mode === 'create' && this.selection?.kind === 'setup' ? this.selection.draft?.agent : undefined;
-        this.continueDraft = imported ? { agent: { ...imported, connectionId: id }, notes: [] } : undefined;
+        this.continueDraft = change.kind === 'connection' && change.mode === 'create'
+          ? imported && imported.provider === change.connection.provider
+            ? { agent: { ...imported, connectionId: id }, notes: [] } : agentDraftForConnection(updated, id) : undefined;
         this.selection = { kind: 'setup', section: kind as SetupKind, id };
         const slot = this.root.querySelector<HTMLElement>('.sheet-slot');
-        if (slot) slot.innerHTML = setupSheet(kind as SetupKind, updated, id, undefined, { message: '已保存。重启核心后生效；当前任务不受影响。', continueAgent: Boolean(imported) });
+        if (slot) slot.innerHTML = setupSheet(kind as SetupKind, updated, id, undefined, { message: '已保存。重启核心后生效；当前任务不受影响。', continueAgent: Boolean(this.continueDraft) });
       }
     } catch (error) {
       feedback.textContent = `未能保存：${(error as Error).message}`;

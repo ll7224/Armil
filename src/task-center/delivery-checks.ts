@@ -53,12 +53,19 @@ export function pathMatches(path: string, pattern: string): boolean {
 
 /** 敏感文件：环境变量文件、私钥与证书 */
 const SENSITIVE_FILES = [
-  { pattern: /(^|\/)\.env(\.[^/]*)?$/, label: '环境变量文件' },
+  { pattern: /(^|\/)\.env(\.[^/]*)?$/i, label: '环境变量文件' },
+  { pattern: /(^|\/)(?:\.npmrc|\.pypirc|\.netrc|\.git-credentials|\.docker\/config\.json|\.aws\/credentials)$/i, label: '凭证配置文件' },
   { pattern: /(^|\/)id_(rsa|dsa|ecdsa|ed25519)$/, label: 'SSH 私钥' },
   { pattern: /\.(pem|key|p12|pfx)$/i, label: '私钥或证书' },
 ];
 /** 允许的示例文件：.env.example 之类不算敏感文件 */
-const SENSITIVE_FILE_EXCEPTIONS = [/(^|\/)\.env\.(example|sample|template)$/];
+const SENSITIVE_FILE_EXCEPTIONS = [/(^|\/)\.env\.(example|sample|template)$/i];
+
+/** 路径是否为敏感文件；返回其说明（如「环境变量文件」），不是则返回 undefined */
+export function sensitiveFileLabel(path: string): string | undefined {
+  if (SENSITIVE_FILE_EXCEPTIONS.some(rule => rule.test(path))) return undefined;
+  return SENSITIVE_FILES.find(rule => rule.pattern.test(path))?.label;
+}
 
 /** 常见凭证格式；只匹配高置信度的形态，避免把普通代码当成密钥 */
 const SECRET_PATTERNS = [
@@ -67,6 +74,7 @@ const SECRET_PATTERNS = [
   { pattern: /\bgithub_pat_[A-Za-z0-9_]{22,}\b/, label: 'GitHub Token' },
   { pattern: /\bsk-ant-[A-Za-z0-9_-]{20,}/, label: 'Anthropic API Key' },
   { pattern: /\bsk-(?:proj-)?[A-Za-z0-9_-]{32,}/, label: 'OpenAI API Key' },
+  { pattern: /\bnpm_[A-Za-z0-9]{20,}\b/, label: 'npm Token' },
   { pattern: /\bxox[abprs]-[A-Za-z0-9-]{10,}/, label: 'Slack Token' },
   { pattern: /\bAIza[0-9A-Za-z_-]{35}\b/, label: 'Google API Key' },
   { pattern: /-----BEGIN (?:RSA |EC |DSA |OPENSSH |ENCRYPTED )?PRIVATE KEY-----/, label: '私钥' },
@@ -95,9 +103,9 @@ export function checkDelivery(
     if (rules.protectedPaths.some(pattern => pathMatches(file.path, pattern))) {
       push({ kind: 'protected-path', subject: `改动 CI 配置：${file.path}`, detail: '受保护路径（默认为 CI 配置）的改动需要人工批准后才能推送' });
     }
-    const sensitive = SENSITIVE_FILES.find(rule => rule.pattern.test(file.path));
-    if (sensitive && file.status !== 'D' && !SENSITIVE_FILE_EXCEPTIONS.some(rule => rule.test(file.path))) {
-      push({ kind: 'sensitive-file', subject: `敏感文件：${file.path}`, detail: `${sensitive.label}不应提交到仓库` });
+    const sensitive = sensitiveFileLabel(file.path);
+    if (sensitive && file.status !== 'D') {
+      push({ kind: 'sensitive-file', subject: `敏感文件：${file.path}`, detail: `${sensitive}不应提交到仓库` });
     }
   }
 
@@ -122,4 +130,13 @@ export function maskSecrets(text: string): string {
     masked = masked.replace(new RegExp(rule.pattern.source, rule.pattern.flags.includes('i') ? 'gi' : 'g'), match => `${match.slice(0, 4)}****`);
   }
   return masked;
+}
+
+/** 代码工具需要保留多行及行号；逐行掩码，不能把整个文件截为 200 字符。 */
+export function maskCodeSecrets(text: string): string {
+  return text.split('\n').map(line => {
+    let masked = line;
+    for (const rule of SECRET_PATTERNS) masked = masked.replace(new RegExp(rule.pattern.source, rule.pattern.flags.includes('i') ? 'gi' : 'g'), match => `${match.slice(0, 4)}****`);
+    return masked;
+  }).join('\n');
 }

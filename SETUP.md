@@ -1,5 +1,7 @@
 ## 本地环境
 
+本页是原有 Bot / 部署 CLI 的部署流程。偃师任务中心的模型连接可在桌面「接入」中配置，桌面主机无需安装或登录 CLI；参见 [给 Agent 配置模型连接](docs/agent-connections.md)。
+
 本机需要 Node 22+、pnpm，以及部署 CLI 依赖的 pm2：
 
 ```bash
