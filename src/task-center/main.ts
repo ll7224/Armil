@@ -106,7 +106,7 @@ const scheduler = new TaskScheduler(store, executor, config.projects, {
   pollIntervalMs: config.pollIntervalMs,
   globalConcurrency: config.concurrency.global,
   maxStageAttempts: config.maxStageAttempts,
-  retryBlockedReason: (project, agent) => agent.engine === 'core' ? undefined : ledger.retryBlockReason(project.id, agent.provider),
+  retryBlockedReason: (project, agent, estimate) => agent.engine === 'core' ? undefined : ledger.retryBlockReason(project.id, agent.provider, estimate),
   maxRepairRounds: config.maxRepairRounds,
   modelAccess: {
     registry: modelAccess,
@@ -144,11 +144,11 @@ const proxy = createModelProxyServer({
   config,
   ledger,
   access: modelAccess,
-  onPause: (context, reason, kind) => {
+  onPause: (context, reason, kind, estimate) => {
     console.warn(`[model-proxy] 暂停 ${context.label ?? context.stageId ?? context.projectId}：${reason}`);
     // 先登记预算通知，阶段随后转待人处理时与之共用业务键，不会再通知一次
     if (kind === 'budget_exhausted') notifier?.budgetExhausted(context, reason);
-    if (context.stageId) scheduler.pauseStage(context.stageId, reason);
+    if (context.stageId) scheduler.pauseStage(context.stageId, reason, { attempt: context.attempt, estimate });
   },
 });
 /** 依赖代理：Worker 的唯一出站通道，拒绝白名单外的域名并产生越界请求 */

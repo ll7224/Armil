@@ -13,7 +13,7 @@
 import { randomBytes } from 'node:crypto';
 import { once } from 'node:events';
 import { createServer, type IncomingHttpHeaders, type IncomingMessage, type Server, type ServerResponse } from 'node:http';
-import type { BudgetLedger, UsageAttribution } from './budget.js';
+import type { BudgetEstimate, BudgetLedger, UsageAttribution } from './budget.js';
 import {
   DEFAULT_PROVIDER_BASE_URLS,
   upstreamAuthHeaders,
@@ -55,6 +55,8 @@ const ROUTES: Record<string, ProxyRoute> = {
 
 /** 访问令牌绑定的上下文：费用归属 + 阶段被暂停时回调的定位信息 */
 export interface ModelAccessContext extends UsageAttribution {
+  /** 阶段执行尝试；用于避免旧请求暂停后续尝试 */
+  attempt?: number;
   /** 便于日志排查的说明，例如「阶段 test 第 2 次尝试」 */
   label?: string;
 }
@@ -102,7 +104,7 @@ export interface ModelProxyDeps {
    * @param reason 面向管理员的原因说明
    * @param kind 暂停的类别，例如 budget_exhausted（预算耗尽）、unmeterable（无法计量）
    */
-  onPause?: (context: ModelAccessContext, reason: string, kind: string) => void;
+  onPause?: (context: ModelAccessContext, reason: string, kind: string, estimate?: BudgetEstimate) => void;
 }
 
 /** 代理拒绝请求时返回给 CLI 的错误；用 403 而非 429，避免 CLI 把预算耗尽当作限流反复重试 */
@@ -187,8 +189,8 @@ export function createModelProxyServer(deps: ModelProxyDeps): Server {
   }
 
   /** 拒绝请求；pause 为 true 时（预算、计量、配置类原因）同时通知调度器暂停阶段，等待管理员处理 */
-  function deny(context: ModelAccessContext, status: number, kind: string, reason: string, pause: boolean): never {
-    if (pause) deps.onPause?.(context, reason, kind);
+  function deny(context: ModelAccessContext, status: number, kind: string, reason: string, pause: boolean, estimate?: BudgetEstimate): never {
+    if (pause) deps.onPause?.(context, reason, kind, estimate);
     throw new ProxyDenied(status, kind, reason);
   }
 
@@ -217,8 +219,9 @@ export function createModelProxyServer(deps: ModelProxyDeps): Server {
     let reservationId: number | undefined;
     if (route.metered) {
       const maxOutput = facts.maxOutputTokens ?? deps.config.reservation.defaultMaxOutputTokens;
-      const reserved = deps.ledger.reserve(project.id, reservationMicros(body.length, maxOutput, price));
-      if (!reserved.ok) deny(context, 403, 'budget_exhausted', reserved.reason, true);
+      const micros = reservationMicros(body.length, maxOutput, price);
+      const reserved = deps.ledger.reserve(project.id, micros);
+      if (!reserved.ok) deny(context, 403, 'budget_exhausted', reserved.reason, true, { provider, model, micros });
       reservationId = reserved.id;
     }
 
