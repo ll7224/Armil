@@ -8,10 +8,11 @@
  */
 import { isBlockedStage, isBlockedStatus, WorkItemControlError, type WorkItemControlAction, type WorkItemControlInput, type WorkItemControls } from './work-item-control.js';
 import type { AgentRegistry } from './agents.js';
+import type { BudgetEstimate } from './budget.js';
 import type { AgentConfig, AgentEngine, ProjectConfig } from './config.js';
 import type { ModelAccess, StageExecutor, StopReason } from './executor.js';
 import type { ModelAccessRegistry } from './model-proxy.js';
-import type { StageTask, TaskStore } from './store.js';
+import type { RecordedBudgetEstimate, RetryBudgetEstimate, StageTask, TaskStore } from './store.js';
 
 export interface SchedulerOptions {
   /** 本核心实例 id，作为认领持有者写入数据库 */
@@ -47,7 +48,7 @@ export interface SchedulerOptions {
    * Agent 当前能否调用模型的快速检查（厂商封禁、预算）。手动重试据此判断资格，正常调度据此优先挑可用厂商的 Agent；
    * 最终准入仍由模型代理执行。
    */
-  retryBlockedReason?: (project: ProjectConfig, agent: AgentConfig) => string | undefined;
+  retryBlockedReason?: (project: ProjectConfig, agent: AgentConfig, estimate?: { micros: number; approximate?: boolean }) => string | undefined;
 }
 
 /** 本核心正在执行的一个阶段 */
@@ -63,6 +64,8 @@ interface Run {
   done: Promise<void>;
   /** 被 pauseStage 暂停时的原因；设置后执行结果一律不提交，阶段转为「待人处理」 */
   pauseReason?: string;
+  /** 本次暂停对应的预算拒绝预估，与暂停原因一同持久化 */
+  pauseEstimate?: RecordedBudgetEstimate;
   /** 静默超时的原因；设置后阶段标记为失败 */
   silentReason?: string;
   /** run：全新执行；reattach：接回核心重启前就在运行的执行 */
@@ -121,10 +124,14 @@ export class TaskScheduler {
    * 暂停一个正在执行的阶段（例如模型代理发现预算耗尽）：中止 CLI，阶段与工作项转为「待人处理」并记录原因。
    * @returns 该阶段是否正由本核心执行
    */
-  pauseStage(stageId: string, reason: string): boolean {
+  pauseStage(stageId: string, reason: string, details?: { attempt?: number; estimate?: BudgetEstimate }): boolean {
     const run = this.runs.get(stageId);
+    if (run && details?.attempt !== undefined && details.attempt !== run.stage.attempts) return false;
     if (!run || run.pauseReason) return Boolean(run);
     run.pauseReason = reason;
+    if (details?.estimate) run.pauseEstimate = {
+      ...details.estimate, agentId: run.agent.id, agentProvider: run.agent.provider, agentModel: run.agent.model, agentEngine: run.agent.engine,
+    };
     run.abort.abort(stop('paused', reason));
     return true;
   }
@@ -150,16 +157,22 @@ export class TaskScheduler {
     const project = this.projects.find(p => p.id === item.projectId);
     if (!project) return '项目已不在核心配置中';
     // 检查资格而非当前并发；繁忙的合格 Agent 可以正常排队。任意一个合格 Agent 可用即可重试，都不可用时给出挑中者的原因
-    const pick = this.options.agents.pick(stage.capability, project.id, new Map(), this.options.engineUnavailable, this.usableFor(project));
+    const check = this.checkFor(project, this.store.retryBudgetEstimate(stage));
+    const pick = this.options.agents.pick(stage.capability, project.id, new Map(), this.options.engineUnavailable, agent => !check(agent));
     if (pick.kind === 'none') return pick.reason;
-    if (pick.kind === 'picked') return this.options.retryBlockedReason?.(project, pick.agent);
+    if (pick.kind === 'picked') return check(pick.agent);
     return undefined;
   }
 
-  /** 挑选 Agent 时的优先条件：模型调用的快速检查能通过 */
-  private usableFor(project: ProjectConfig): (agent: AgentConfig) => boolean {
+  /** 预估只约束产生该请求且配置未变的 Agent；旧版只有 Agent id。 */
+  private checkFor(project: ProjectConfig, estimate?: RetryBudgetEstimate): (agent: AgentConfig) => string | undefined {
     const check = this.options.retryBlockedReason;
-    return check ? agent => !check(project, agent) : () => true;
+    return agent => {
+      const matches = estimate && ('legacyAgentId' in estimate
+        ? estimate.legacyAgentId === agent.id
+        : estimate.agentId === agent.id && estimate.agentProvider === agent.provider && estimate.agentModel === agent.model && estimate.agentEngine === agent.engine);
+      return check?.(project, agent, matches ? { micros: estimate.micros, approximate: 'approximate' in estimate } : undefined);
+    };
   }
 
   async controlWorkItem(workItemId: string, action: WorkItemControlAction, input: WorkItemControlInput, actor: string): Promise<void> {
@@ -250,12 +263,20 @@ export class TaskScheduler {
       if (this.runningIn(project.id) >= project.maxConcurrency) continue;
       for (const ready of this.store.listReadyStages(project.id)) {
         if (this.controls.has(ready.workItemId)) continue;
-        const pick = agents.pick(ready.capability, project.id, agentLoad, this.options.engineUnavailable, this.usableFor(project));
+        const estimate = this.store.retryBudgetEstimate(ready);
+        const check = this.checkFor(project, estimate);
+        const pick = agents.pick(ready.capability, project.id, agentLoad, this.options.engineUnavailable, agent => !check(agent));
         if (pick.kind === 'none') {
           this.store.setWaitingReason(ready.id, pick.reason);
           continue;
         }
         if (pick.kind === 'busy') continue;
+        // 手动重试获准后预算仍可能变化；若所有候选都不再可用，等待而不是回退到必然受阻的 Agent。
+        const reason = estimate && check(pick.agent);
+        if (reason) {
+          this.store.setWaitingReason(ready.id, reason);
+          continue;
+        }
         const stage = this.store.claimStage(ready.id, owner, leaseMs, pick.agent.id);
         if (stage) {
           this.nextProject = index + 1;
@@ -338,6 +359,7 @@ export class TaskScheduler {
       projectId: project.id,
       workItemId: workItem.id,
       stageId: stage.id,
+      attempt: stage.attempts,
       label: `${agent.role}（${agent.id}）执行阶段 ${stage.stageKey} 第 ${stage.attempts} 次尝试`,
     };
     let token: string | undefined;
@@ -363,7 +385,7 @@ export class TaskScheduler {
       const { output, followUp, needsAttention, rework } = run.mode === 'reattach'
         ? await this.executor.reattach!(execution)
         : await this.executor.run(execution);
-      if (run.pauseReason) this.store.markNeedsAttention(stage.id, owner, run.pauseReason);
+      if (run.pauseReason) this.store.markNeedsAttention(stage.id, owner, run.pauseReason, run.pauseEstimate);
       else if (needsAttention) this.store.markNeedsAttention(stage.id, owner, needsAttention);
       else if (rework && !leaseLost) {
         // 检验未通过：退回研发；没有研发阶段（如独立测试）时，失败报告本身就是结果
@@ -374,7 +396,7 @@ export class TaskScheduler {
       else if (!leaseLost) this.store.completeStage(stage.id, owner, output, followUp);
     } catch (error) {
       if (run.pauseReason) {
-        this.store.markNeedsAttention(stage.id, owner, run.pauseReason);
+        this.store.markNeedsAttention(stage.id, owner, run.pauseReason, run.pauseEstimate);
       } else if (run.silentReason) {
         this.store.failStage(stage.id, owner, run.silentReason);
       } else if (!leaseLost && !this.stopping) {

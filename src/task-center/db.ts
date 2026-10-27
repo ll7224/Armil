@@ -587,6 +587,13 @@ export const MIGRATIONS: ReadonlyArray<{ version: number; sql: string }> = [
       ALTER TABLE stage_tasks ADD COLUMN retry_base INTEGER NOT NULL DEFAULT 0;
     `,
   },
+  {
+    version: 18,
+    sql: `
+      -- 最近一次预算拒绝的预留额及其归属；只用于该阶段的手动重试，不计入已发生费用
+      ALTER TABLE stage_tasks ADD COLUMN retry_budget TEXT;
+    `,
+  },
 ];
 
 /** 当前代码期望的结构版本 */

@@ -9,8 +9,11 @@
 import { createHash, randomUUID } from 'node:crypto';
 import type { DatabaseSync } from 'node:sqlite';
 import { isBlockedStage, isBlockedStatus, WorkItemControlError, type WorkItemControlAction, type WorkItemControlInput } from './work-item-control.js';
+import type { BudgetEstimate } from './budget.js';
 import type { Classification } from './classifier.js';
+import type { AgentEngine } from './config.js';
 import type { IssueScore } from './intake.js';
+import { usdToMicros } from './model-usage.js';
 import {
   CLASSIFY_STAGE,
   templateStages,
@@ -105,6 +108,10 @@ export interface StageTask {
   createdAt: string;
   updatedAt: string;
 }
+
+/** 新记录保存实际请求与当时 Agent 配置；旧记录只有四位小数和当时的 Agent id。 */
+export type RetryBudgetEstimate = (RecordedBudgetEstimate | { legacyAgentId: string; micros: number; approximate: true }) & { attempt: number };
+export type RecordedBudgetEstimate = BudgetEstimate & { agentId: string; agentProvider: BudgetEstimate['provider']; agentModel: string; agentEngine: AgentEngine };
 
 /** 工作项的来源：准入时的 Issue 快照 */
 export interface WorkItemSource {
@@ -730,6 +737,18 @@ export class TaskStore {
     return undefined;
   }
 
+  /** 只读取当前受阻尝试的预估，或已获准但尚未认领的同一次手动重试。 */
+  retryBudgetEstimate(stage: StageTask): RetryBudgetEstimate | undefined {
+    if (!isBlockedStage(stage) && !(stage.status === 'ready' && stage.retryBase === stage.attempts)) return undefined;
+    const row = this.db.prepare('SELECT retry_budget FROM stage_tasks WHERE id = ?').get(stage.id) as { retry_budget: string | null } | undefined;
+    const saved = row?.retry_budget ? JSON.parse(row.retry_budget) as RetryBudgetEstimate : undefined;
+    if (saved?.attempt === stage.attempts) return saved;
+    // v17 及之前仅在项目预算错误中记录了四位小数；只把它绑定到当时的 Agent，不猜测厂商或模型。
+    if (!isBlockedStage(stage) || !stage.agentId) return undefined;
+    const match = /^项目 [^\n]+ 预算已用尽（上限 \$\d+(?:\.\d+)?，已用 \$\d+\.\d{4}，本次预估 \$(\d+\.\d{4})）$/.exec(stage.attentionReason ?? '');
+    return match ? { attempt: stage.attempts, legacyAgentId: stage.agentId, micros: usdToMicros(Number(match[1])), approximate: true } : undefined;
+  }
+
   /** 执行器确认旧尝试已退出后调用；状态、审计事件与停止标记在同一事务提交。 */
   controlWorkItem(workItemId: string, action: WorkItemControlAction, input: WorkItemControlInput, actor: string): WorkItem {
     const at = new Date(this.now()).toISOString();
@@ -738,8 +757,10 @@ export class TaskStore {
       if (action === 'retry') {
         const reason = this.retryBlockReason(stage);
         if (reason) throw new WorkItemControlError(409, reason);
+        const estimate = this.retryBudgetEstimate(stage);
         this.db.prepare(`UPDATE stage_tasks SET status = 'ready', owner = NULL, lease_expires_at = NULL, retry_base = attempts,
-          attention_reason = NULL, waiting_reason = NULL, error = NULL, result = NULL, updated_at = ? WHERE id = ?`).run(at, stage.id);
+          attention_reason = NULL, waiting_reason = NULL, error = NULL, result = NULL, retry_budget = ?, updated_at = ? WHERE id = ?`)
+          .run(estimate ? JSON.stringify(estimate) : null, at, stage.id);
         // 撤销未到期的 worktree 删除，并丢弃旧 diff 摘要，任务再次结束时按新提交重新登记
         this.db.prepare(`DELETE FROM cleanup_tasks WHERE work_item_id = ? AND kind = 'remove_worktrees' AND status = 'pending' AND due_at > ?`)
           .run(workItemId, at);
@@ -882,17 +903,21 @@ export class TaskStore {
    * 把阶段与所属工作项转为「待人处理」，记录原因；之后不会再被自动认领。
    * @param expectedOwner 必须仍是该持有者
    */
-  markNeedsAttention(stageId: string, expectedOwner: string, reason: string): boolean {
+  markNeedsAttention(stageId: string, expectedOwner: string, reason: string, budgetEstimate?: RecordedBudgetEstimate): boolean {
     const at = new Date(this.now()).toISOString();
     let marked = false;
     this.transaction(() => {
       const { changes } = this.db.prepare(`
-        UPDATE stage_tasks SET status = 'needs_attention', attention_reason = ?, lease_expires_at = NULL, updated_at = ?
+        UPDATE stage_tasks SET status = 'needs_attention', attention_reason = ?, retry_budget = NULL, lease_expires_at = NULL, updated_at = ?
         WHERE id = ? AND owner = ? AND status = 'claimed'
       `).run(reason, at, stageId, expectedOwner);
       marked = changes === 1;
       if (!marked) return;
       const stage = this.getStageTask(stageId)!;
+      if (budgetEstimate) {
+        this.db.prepare('UPDATE stage_tasks SET retry_budget = ? WHERE id = ?')
+          .run(JSON.stringify({ ...budgetEstimate, attempt: stage.attempts }), stage.id);
+      }
       this.appendEvent('stage_task.updated', { stageTask: stage }, at);
       this.setWorkItemStatus(stage.workItemId, 'needs_attention', at);
       // 管理员可能在暂停完成前就已作出决定：这里补上「决定后的去向」

@@ -160,9 +160,10 @@ test('candidate feedback is scoped to the selected candidate, not another item o
 
 test('blocked controls render core eligibility, require stop confirmation and stay read-only on narrow screens', async () => {
   const { blockedPlate } = await import('../desktop/src/ui/detail.ts');
-  const controls = { stageId: 's', attempt: 2, retry: false, stop: true, reason: '项目预算不足' };
+  const controls = { stageId: 's', attempt: 2, retry: false, stop: true, reason: '项目预算不足：上次预估需 $0.086，当前剩余 $0.02；请调整预算并重启核心' };
   const html = blockedPlate('执行受阻', controls);
   assert.match(html, /项目预算不足/);
+  assert.match(html, /上次预估需 \$0\.086，当前剩余 \$0\.02/);
   assert.match(html, /data-control="retry" disabled/);
   assert.match(html, /data-control="confirm-stop"/);
   assert.doesNotMatch(html, /data-control="stop"/);

@@ -31,6 +31,18 @@ export interface UsageRecord extends UsageAttribution {
 /** 预留结果：成功时带回 id，用于结算时释放 */
 export type ReserveResult = { ok: true; id: number } | { ok: false; reason: string };
 
+/** 被拒绝请求的预留额：以微美元记录，避免显示文本的舍入误差。 */
+export interface BudgetEstimate {
+  provider: ModelProvider;
+  model: string;
+  micros: number;
+}
+
+/** 格式化精确的微美元，不隐藏可能影响重试资格的小数位。 */
+function formatUsd(micros: number): string {
+  return microsToUsd(micros).toFixed(6).replace(/\.?0+$/, '');
+}
+
 /** 项目预算概览（对外接口用美元表示） */
 export interface ProjectBudgetSummary {
   projectId: string;
@@ -102,14 +114,23 @@ export class BudgetLedger {
   }
 
   /** 手动重试的快速检查；实际请求仍按输入和最大输出重新预留额度。 */
-  retryBlockReason(projectId: string, provider: ModelProvider): string | undefined {
+  retryBlockReason(projectId: string, provider: ModelProvider, estimate?: { micros: number; approximate?: boolean }): string | undefined {
     const block = this.blockReason(projectId, provider);
     if (block) return `模型调用仍被封禁：${block}；请先确认计量并解除封禁`;
-    const summary = this.summary(projectId, 0);
-    if (summary.limitUsd === null) return '项目未配置预算，请先配置预算并重启核心';
-    if (summary.remainingUsd === 0) return '项目预算不足，请先调整预算并重启核心';
-    if (summary.global.limitUsd !== null && summary.global.spentUsd + summary.global.reservedUsd >= summary.global.limitUsd) {
-      return '全局预算不足，请先调整预算并重启核心';
+    const limitUsd = this.projects.get(projectId)?.budget?.limitUsd;
+    if (limitUsd === undefined) return '项目未配置预算，请先配置预算并重启核心';
+    const projectRemaining = usdToMicros(limitUsd) - this.spentMicros(projectId) - this.reservedMicros(projectId);
+    // 旧版金额四舍五入到 $0.0001；仅当余额低于该数可能的下界时，才能判断确实不足。
+    const required = estimate && (estimate.approximate ? Math.max(estimate.micros - 50, 0) : estimate.micros);
+    const insufficient = (remaining: number) => estimate?.approximate && remaining <= 0
+      ? true : required !== undefined ? remaining < required : remaining <= 0;
+    const reason = (scope: string, remaining: number) => estimate
+      ? `${scope}预算不足：上次预估${estimate.approximate ? '约' : ''}需 $${formatUsd(estimate.micros)}，当前剩余 $${formatUsd(Math.max(remaining, 0))}；请调整预算并重启核心`
+      : `${scope}预算不足，请先调整预算并重启核心`;
+    if (insufficient(projectRemaining)) return reason('项目', projectRemaining);
+    if (this.globalLimit !== undefined) {
+      const globalRemaining = this.globalLimit - this.spentMicros() - this.reservedMicros();
+      if (insufficient(globalRemaining)) return reason('全局', globalRemaining);
     }
     return undefined;
   }
