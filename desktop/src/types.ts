@@ -143,6 +143,21 @@ export interface SetupConnection { id: string; provider: ModelProvider; baseUrl?
 export interface SetupAgent { id: string; role: string; capabilities: string[]; engine: 'direct' | 'claude-code' | 'codex'; provider: ModelProvider; model: string; smallModel?: string; connectionId?: string; projects?: string[]; maxConcurrency: number; }
 export interface SetupProject { id: string; name: string; workspaceDir: string; limitUsd: number | null; repository: { owner: string; repo: string; baseBranch: string } | null; issuesEnabled: boolean; }
 export interface SetupSnapshot { revision: string; restartRequired: boolean; connections: SetupConnection[]; agents: SetupAgent[]; projects: SetupProject[]; pricing: Array<SetupPrice & { provider: ModelProvider }>; }
+/** 桌面外壳 detect_local_cli 的结果：程序路径与配置文件中的非机密项（不含任何凭证的值） */
+export interface LocalCliConfig {
+  file: string;
+  providerId: string | null;
+  baseUrl: string | null;
+  /** 凭证种类：auth-token / api-key / key-helper / env-key / inline-token / login */
+  credential: 'auth-token' | 'api-key' | 'key-helper' | 'env-key' | 'inline-token' | 'login' | null;
+  apiKeyEnv: string | null;
+  model: string | null;
+  smallModel: string | null;
+  wireApi: string | null;
+  /** 出于安全没有导入的项 */
+  skipped: Array<'base-url-unsafe' | 'query-params' | 'extra-headers'>;
+}
+export interface LocalCli { engine: 'claude-code' | 'codex'; path: string | null; config: LocalCliConfig | null; configError: string | null; }
 export type SetupChange =
   | { kind: 'connection'; mode: 'create' | 'edit'; expectedId?: string; revision: string; connection: Omit<Partial<SetupConnection>, 'baseUrl' | 'auth'> & Pick<SetupConnection, 'id' | 'provider'> & { baseUrl?: string | null; auth?: 'bearer' | 'x-api-key' | null }; apiKey?: string }
   | { kind: 'agent'; mode: 'create' | 'edit'; expectedId?: string; revision: string; agent: Omit<SetupAgent, 'connectionId' | 'smallModel' | 'projects'> & { connectionId?: string | null; smallModel?: string | null; projects?: string[] | null } }

@@ -1,0 +1,256 @@
+//! 本机 AI CLI 检测：找程序路径，并从 CLI 配置文件里按白名单取出可以导入成「连接」的非机密项。
+//!
+//! 边界：Key、令牌等凭证的值一律不读出、不返回，只报告「用了哪种凭证」；
+//! 带用户名密码或查询参数的地址、额外请求头都可能夹带凭证，整项不导入，只在 `skipped` 里说明。
+//! 不执行 CLI，也不读取 Codex 的 auth.json 内容（只看文件是否存在）。
+
+use serde::Serialize;
+use std::path::{Path, PathBuf};
+
+/// 某个 CLI 的检测结果
+#[derive(Serialize, Debug)]
+#[serde(rename_all = "camelCase")]
+pub struct LocalCli {
+    /// 对应的执行引擎：claude-code / codex
+    pub engine: &'static str,
+    /// 可执行文件路径；没找到为 None
+    pub path: Option<String>,
+    /// 从配置文件取出的非机密项；没有配置文件为 None
+    pub config: Option<LocalCliConfig>,
+    /// 配置文件存在但无法解析时的说明
+    pub config_error: Option<String>,
+}
+
+/// 可导入的非机密配置项
+#[derive(Serialize, Debug, Default, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct LocalCliConfig {
+    /// 读取的配置文件路径
+    pub file: String,
+    /// Codex 的 model_provider（Claude Code 无此项）
+    pub provider_id: Option<String>,
+    /// 上游地址；含凭证、查询参数或片段时不导入
+    pub base_url: Option<String>,
+    /// 凭证种类（不含值）：auth-token / api-key / key-helper / env-key / inline-token / login
+    pub credential: Option<&'static str>,
+    /// Codex 读取 Key 的环境变量名（只是名字）
+    pub api_key_env: Option<String>,
+    pub model: Option<String>,
+    pub small_model: Option<String>,
+    /// Codex 上游协议：responses / chat
+    pub wire_api: Option<String>,
+    /// 出于安全没有导入的项：base-url-unsafe / query-params / extra-headers
+    pub skipped: Vec<&'static str>,
+}
+
+/// 检测 Claude Code 与 Codex；HOME 下的配置目录可由 CLAUDE_CONFIG_DIR / CODEX_HOME 覆盖
+pub fn detect() -> Vec<LocalCli> {
+    let home = std::env::var_os("HOME").map(PathBuf::from);
+    let mut dirs: Vec<PathBuf> = std::env::var_os("PATH")
+        .map(|path| std::env::split_paths(&path).collect()).unwrap_or_default();
+    if let Some(home) = &home { dirs.push(home.join(".local/bin")); }
+    dirs.extend(["/opt/homebrew/bin", "/usr/local/bin", "/usr/bin"].into_iter().map(PathBuf::from));
+
+    let config_dir = |var: &str, default: &str| std::env::var_os(var).map(PathBuf::from)
+        .or_else(|| home.as_ref().map(|home| home.join(default)));
+    let claude_dir = config_dir("CLAUDE_CONFIG_DIR", ".claude");
+    let codex_dir = config_dir("CODEX_HOME", ".codex");
+
+    let mut claude = LocalCli { engine: "claude-code", path: find_executable(&dirs, "claude"), config: None, config_error: None };
+    if let Some(dir) = claude_dir {
+        let file = dir.join("settings.json");
+        match read_optional(&file) {
+            Ok(Some(text)) => match parse_claude_settings(&text, &file.to_string_lossy()) {
+                Ok(config) => claude.config = Some(config),
+                Err(error) => claude.config_error = Some(error),
+            },
+            Ok(None) => {}
+            Err(error) => claude.config_error = Some(error),
+        }
+    }
+
+    let mut codex = LocalCli { engine: "codex", path: find_executable(&dirs, "codex"), config: None, config_error: None };
+    if let Some(dir) = codex_dir {
+        let file = dir.join("config.toml");
+        let logged_in = dir.join("auth.json").is_file();
+        match read_optional(&file) {
+            Ok(Some(text)) => match parse_codex_config(&text, &file.to_string_lossy(), logged_in) {
+                Ok(config) => codex.config = Some(config),
+                Err(error) => codex.config_error = Some(error),
+            },
+            // 只登录、没写配置文件：仍报告登录状态，官方地址与默认协议
+            Ok(None) if logged_in => codex.config = Some(LocalCliConfig {
+                file: dir.join("auth.json").to_string_lossy().into_owned(), provider_id: Some("openai".into()),
+                credential: Some("login"), ..Default::default()
+            }),
+            Ok(None) => {}
+            Err(error) => codex.config_error = Some(error),
+        }
+    }
+    vec![claude, codex]
+}
+
+fn find_executable(dirs: &[PathBuf], binary: &str) -> Option<String> {
+    use std::os::unix::fs::PermissionsExt;
+    dirs.iter().map(|dir| dir.join(binary)).find(|candidate| {
+        candidate.metadata().map(|metadata| metadata.is_file() && metadata.permissions().mode() & 0o111 != 0).unwrap_or(false)
+    }).map(|path| path.to_string_lossy().into_owned())
+}
+
+fn read_optional(file: &Path) -> Result<Option<String>, String> {
+    match std::fs::read_to_string(file) {
+        Ok(text) => Ok(Some(text)),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(_) => Err(format!("无法读取 {}", file.display())),
+    }
+}
+
+/// 地址只在「http(s)、不含用户名密码、查询参数与片段」时导入，去掉末尾的斜杠
+fn safe_base_url(value: &str) -> Option<String> {
+    let rest = value.strip_prefix("https://").or_else(|| value.strip_prefix("http://"))?;
+    let authority = rest.split('/').next().unwrap_or("");
+    if authority.is_empty() || authority.contains('@') || value.contains('?') || value.contains('#') { return None; }
+    Some(value.trim_end_matches('/').to_string())
+}
+
+/// 环境变量名只接受大写字母、数字与下划线，与核心配置的 apiKeyEnv 规则一致
+fn safe_env_name(value: &str) -> Option<String> {
+    let mut chars = value.chars();
+    let first_ok = chars.next().is_some_and(|c| c.is_ascii_uppercase() || c == '_');
+    (first_ok && chars.all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == '_')).then(|| value.to_string())
+}
+
+/// 模型名只是标识符；过长或带空白的值不导入
+fn safe_model(value: &str) -> Option<String> {
+    let value = value.trim();
+    (!value.is_empty() && value.len() <= 200 && !value.chars().any(char::is_whitespace)).then(|| value.to_string())
+}
+
+/// Claude Code 的 settings.json：顶层 model、apiKeyHelper 与 env 中的 ANTHROPIC_* 变量
+pub fn parse_claude_settings(text: &str, file: &str) -> Result<LocalCliConfig, String> {
+    let json: serde_json::Value = serde_json::from_str(text).map_err(|_| format!("{file} 不是有效的 JSON"))?;
+    let env = json.get("env").and_then(|env| env.as_object());
+    let env_str = |key: &str| env.and_then(|env| env.get(key)).and_then(|value| value.as_str()).filter(|value| !value.is_empty());
+    let mut config = LocalCliConfig { file: file.to_string(), ..Default::default() };
+
+    if let Some(url) = env_str("ANTHROPIC_BASE_URL") {
+        config.base_url = safe_base_url(url);
+        if config.base_url.is_none() { config.skipped.push("base-url-unsafe"); }
+    }
+    // 只判断存在与否，值留在本机
+    config.credential = if env_str("ANTHROPIC_AUTH_TOKEN").is_some() { Some("auth-token") }
+        else if env_str("ANTHROPIC_API_KEY").is_some() { Some("api-key") }
+        else if json.get("apiKeyHelper").and_then(|value| value.as_str()).is_some_and(|value| !value.is_empty()) { Some("key-helper") }
+        else { None };
+    if env_str("ANTHROPIC_CUSTOM_HEADERS").is_some() { config.skipped.push("extra-headers"); }
+    config.model = env_str("ANTHROPIC_MODEL").or_else(|| json.get("model").and_then(|value| value.as_str())).and_then(safe_model);
+    config.small_model = env_str("ANTHROPIC_DEFAULT_HAIKU_MODEL").or_else(|| env_str("ANTHROPIC_SMALL_FAST_MODEL")).and_then(safe_model);
+    Ok(config)
+}
+
+/// Codex 的 config.toml：model / model_provider（含 profile 覆盖）与所选 provider 的地址、Key 变量名、协议
+pub fn parse_codex_config(text: &str, file: &str, logged_in: bool) -> Result<LocalCliConfig, String> {
+    let doc: toml::Table = toml::from_str(text).map_err(|_| format!("{file} 不是有效的 TOML"))?;
+    let str_of = |table: Option<&toml::Table>, key: &str| table.and_then(|table| table.get(key)).and_then(|value| value.as_str()).map(str::to_string);
+    let profile = str_of(Some(&doc), "profile")
+        .and_then(|name| doc.get("profiles").and_then(|profiles| profiles.get(&name)).and_then(|value| value.as_table()).cloned());
+    let pick = |key: &str| str_of(profile.as_ref(), key).or_else(|| str_of(Some(&doc), key));
+
+    let provider_id = pick("model_provider").unwrap_or_else(|| "openai".into());
+    let mut config = LocalCliConfig { file: file.to_string(), model: pick("model").as_deref().and_then(safe_model), ..Default::default() };
+    let provider = doc.get("model_providers").and_then(|providers| providers.get(&provider_id)).and_then(|value| value.as_table());
+    if let Some(provider) = provider {
+        if let Some(url) = str_of(Some(provider), "base_url") {
+            config.base_url = safe_base_url(&url);
+            if config.base_url.is_none() { config.skipped.push("base-url-unsafe"); }
+        }
+        config.api_key_env = str_of(Some(provider), "env_key").as_deref().and_then(safe_env_name);
+        config.wire_api = str_of(Some(provider), "wire_api");
+        if provider.contains_key("query_params") { config.skipped.push("query-params"); }
+        if provider.contains_key("http_headers") || provider.contains_key("env_http_headers") { config.skipped.push("extra-headers"); }
+        config.credential = if config.api_key_env.is_some() { Some("env-key") }
+            else if provider.contains_key("experimental_bearer_token") { Some("inline-token") }
+            else if logged_in { Some("login") } else { None };
+    } else if logged_in {
+        config.credential = Some("login");
+    }
+    config.provider_id = Some(provider_id);
+    Ok(config)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn claude_settings_keep_only_non_secret_fields() {
+        let text = r#"{
+          "model": "opus",
+          "apiKeyHelper": "~/bin/key.sh",
+          "env": {
+            "ANTHROPIC_BASE_URL": "https://relay.example.com/",
+            "ANTHROPIC_AUTH_TOKEN": "sk-secret-value",
+            "ANTHROPIC_MODEL": "claude-opus-5-5",
+            "ANTHROPIC_DEFAULT_HAIKU_MODEL": "claude-haiku-4-5"
+          }
+        }"#;
+        let config = parse_claude_settings(text, "settings.json").unwrap();
+        assert_eq!(config.base_url.as_deref(), Some("https://relay.example.com"));
+        assert_eq!(config.credential, Some("auth-token"));
+        assert_eq!(config.model.as_deref(), Some("claude-opus-5-5"));
+        assert_eq!(config.small_model.as_deref(), Some("claude-haiku-4-5"));
+        let serialized = serde_json::to_string(&config).unwrap();
+        assert!(!serialized.contains("sk-secret-value"));
+        assert!(!serialized.contains("key.sh"));
+    }
+
+    #[test]
+    fn urls_with_credentials_or_query_are_not_imported() {
+        let text = r#"{ "env": { "ANTHROPIC_BASE_URL": "https://user:pass@relay.example.com", "ANTHROPIC_CUSTOM_HEADERS": "x-key: secret" } }"#;
+        let config = parse_claude_settings(text, "settings.json").unwrap();
+        assert_eq!(config.base_url, None);
+        assert_eq!(config.skipped, vec!["base-url-unsafe", "extra-headers"]);
+        assert!(!serde_json::to_string(&config).unwrap().contains("pass"));
+        assert_eq!(safe_base_url("https://relay.example.com/v1?key=abc"), None);
+        assert_eq!(safe_base_url("ftp://relay.example.com"), None);
+    }
+
+    #[test]
+    fn codex_profile_selects_provider_and_reports_env_key_name_only() {
+        let text = r#"
+            model = "gpt-5"
+            profile = "relay"
+            [profiles.relay]
+            model = "gpt-5.5-codex"
+            model_provider = "my-relay"
+            [model_providers.my-relay]
+            base_url = "https://relay.example.com/v1"
+            env_key = "RELAY_KEY"
+            wire_api = "responses"
+            http_headers = { "x-token" = "secret-header" }
+        "#;
+        let config = parse_codex_config(text, "config.toml", true).unwrap();
+        assert_eq!(config.provider_id.as_deref(), Some("my-relay"));
+        assert_eq!(config.model.as_deref(), Some("gpt-5.5-codex"));
+        assert_eq!(config.base_url.as_deref(), Some("https://relay.example.com/v1"));
+        assert_eq!(config.api_key_env.as_deref(), Some("RELAY_KEY"));
+        assert_eq!(config.credential, Some("env-key"));
+        assert_eq!(config.wire_api.as_deref(), Some("responses"));
+        assert_eq!(config.skipped, vec!["extra-headers"]);
+        assert!(!serde_json::to_string(&config).unwrap().contains("secret-header"));
+    }
+
+    #[test]
+    fn codex_default_provider_with_login_and_invalid_files() {
+        let config = parse_codex_config("model = \"gpt-5\"\n", "config.toml", true).unwrap();
+        assert_eq!(config.provider_id.as_deref(), Some("openai"));
+        assert_eq!(config.credential, Some("login"));
+        assert_eq!(config.base_url, None);
+        let token = parse_codex_config("model_provider = \"x\"\n[model_providers.x]\nexperimental_bearer_token = \"tok\"\nenv_key = \"lower-case\"\n", "c", false).unwrap();
+        assert_eq!(token.credential, Some("inline-token"));
+        assert_eq!(token.api_key_env, None);
+        assert!(!serde_json::to_string(&token).unwrap().contains("tok\""));
+        assert!(parse_codex_config("not = [valid", "c", false).is_err());
+        assert!(parse_claude_settings("{", "s").is_err());
+    }
+}

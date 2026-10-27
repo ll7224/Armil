@@ -378,9 +378,13 @@ button:disabled { opacity: 0.45; }
 .setup-scan-result > div { display: grid; grid-template-columns: 100px 1fr; gap: 4px 8px; padding: 8px 0; border-top: 1px solid var(--line); }
 .setup-scan-result > div > span:nth-child(2) { overflow-wrap: anywhere; color: var(--bay-ink-3); }
 .setup-scan-result button { grid-column: 2; }
+.setup-scan-result > div > small { grid-column: 2; }
+.setup-scan-result .setup-hint { display: block; color: var(--bay-ink-3); }
 .setup-body { color: var(--ink); }
 .setup-lead { font-weight: 600; font-size: 15px; }
 .setup-note, .setup-hint { color: var(--ink-3); font-size: 12.5px; line-height: 1.5; }
+/* 导入 / 推荐草稿的注意事项：纸面上的批注，不用红色（红色只给人的决定） */
+.setup-notes { margin: 0; padding: 8px 0 8px 14px; border-left: 2px solid var(--rule); display: grid; gap: 4px; color: var(--ink-2); font-size: 12.5px; line-height: 1.5; list-style: none; }
 .setup-advanced { border-top: 1px solid var(--rule); padding-top: 12px; }
 .setup-advanced summary { cursor: pointer; font-weight: 600; color: var(--ink-2); }
 .setup-extra { display: grid; gap: 14px; padding-top: 12px; }

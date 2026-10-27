@@ -1,31 +1,18 @@
 //! Agent OS 指挥台的 Tauri 外壳。
 //!
-//! 只提供钥匙串读写：管理员令牌存在 macOS 钥匙串里，前端通过下面三个命令读写，
+//! 提供钥匙串读写：管理员令牌存在 macOS 钥匙串里，前端通过下面三个命令读写，
 //! 令牌不会写入任何文件或 localStorage；另注册 agent-os:// 深链接（deep-link 插件），
-//! 链接的解析与定位在前端完成。界面与业务逻辑都在前端（desktop/src）。
+//! 链接的解析与定位在前端完成；另有本机 CLI 检测（见 local_cli.rs）。界面与业务逻辑都在前端（desktop/src）。
 
 /// 钥匙串条目的服务名；账户名为核心地址，连接不同核心各存各的令牌
 const KEYCHAIN_SERVICE: &str = "agent-os.task-center";
 
-#[derive(serde::Serialize)]
-struct LocalCli { engine: &'static str, path: Option<String> }
+mod local_cli;
 
-/// 仅检查桌面所在机器的 CLI 文件，不读取登录凭证，也不执行 CLI。
+/// 检测本机 CLI：程序路径与配置文件中的非机密项；不读取凭证的值，也不执行 CLI。
 #[tauri::command]
-fn detect_local_cli() -> Vec<LocalCli> {
-    use std::os::unix::fs::PermissionsExt;
-    let mut paths: Vec<std::path::PathBuf> = std::env::var_os("PATH")
-        .map(|path| std::env::split_paths(&path).collect()).unwrap_or_default();
-    if let Some(home) = std::env::var_os("HOME") {
-        paths.push(std::path::PathBuf::from(home).join(".local/bin"));
-    }
-    paths.extend(["/opt/homebrew/bin", "/usr/local/bin", "/usr/bin"].into_iter().map(std::path::PathBuf::from));
-    [("claude-code", "claude"), ("codex", "codex")].into_iter().map(|(engine, binary)| {
-        let path = paths.iter().map(|dir| dir.join(binary)).find(|candidate| {
-            candidate.metadata().map(|metadata| metadata.is_file() && metadata.permissions().mode() & 0o111 != 0).unwrap_or(false)
-        }).map(|path| path.to_string_lossy().into_owned());
-        LocalCli { engine, path }
-    }).collect()
+fn detect_local_cli() -> Vec<local_cli::LocalCli> {
+    local_cli::detect()
 }
 
 fn entry(account: &str) -> Result<keyring::Entry, String> {

@@ -18,6 +18,7 @@ dependencies = [
  "tauri",
  "tauri-build",
  "tauri-plugin-deep-link",
+ "toml 1.1.8+spec-1.1.0",
 ]
 
 [[package]]
