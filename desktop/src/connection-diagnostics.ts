@@ -38,7 +38,7 @@ export const isCurrentDiagnostic = (state: DiagnosticsState, generation: number)
 export function diagnosticsRows(catalog: string[], selected: string[], priced: Set<string>, results: DiagnosticsState['results'], search = ''): string {
   return [...new Set([...selected, ...catalog])].filter(model => model.toLowerCase().includes(search.toLowerCase())).map(model => {
     const result = results.find(item => item.model === model);
-    const label = result ? `${result.ok ? '已验证' : '未通过'} · ${result.message} · ${result.latencyMs} ms${result.costUsd !== undefined ? ` · $${result.costUsd.toFixed(6)}` : ''}${result.usage ? ` · 输入 ${result.usage.inputTokens} / 输出 ${result.usage.outputTokens} token` : ''}`
+    const label = result ? `${result.ok ? '已验证' : '未通过'} · ${result.message} · ${result.latencyMs} ms${result.costUsd !== undefined ? ` · 费用 $${result.costUsd.toFixed(6)}` : ''}${result.reservedUsd !== undefined ? ` · 预留 $${result.reservedUsd.toFixed(6)}` : ''}${result.metering ? ` · ${result.metering==='metered'?'按上游用量计费':result.metering==='estimated'?'预估计费':'用量缺失'}` : ''}${result.usage ? ` · 输入 ${result.usage.inputTokens} / 输出 ${result.usage.outputTokens} / 缓存读 ${result.usage.cacheReadTokens} / 缓存写 ${result.usage.cacheWriteTokens} token` : ''}`
       : priced.has(model) ? '未测试' : '缺少单价 · 补齐后才能测试和调用';
     return `<label class="setup-model-row"><input type="checkbox" data-diagnostic-model value="${esc(model)}"${selected.includes(model) ? ' checked' : ''}><span>${esc(model)}<small>${esc(label)}</small></span></label>`;
   }).join('') || `<p class="setup-note">${search ? '没有匹配的模型，请更换搜索词。' : '还没有模型；获取列表或手动添加模型 ID。'}</p>`;

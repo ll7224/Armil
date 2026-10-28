@@ -217,4 +217,4 @@ export interface NewWorkItem {
 
 export type ConnectionDiagnosticRequest = Omit<Extract<SetupChange, {kind: 'connection'}>, 'kind'> & { action: 'check' | 'models' | 'probe'; projectId?: string; models?: string[] };
 export interface ConnectionDiagnosticResult { ok: boolean; kind: string; message: string; latencyMs: number; status?: number; models?: string[]; truncated?: boolean; projectId?: string;
-  results?: Array<{ model: string; ok: boolean; kind: string; message: string; latencyMs: number; status?: number; costUsd?: number; metering?: string; usage?: { inputTokens: number; outputTokens: number; cacheReadTokens: number; cacheWriteTokens: number } }>; }
+  results?: Array<{ model: string; ok: boolean; kind: string; message: string; latencyMs: number; status?: number; reservedUsd?:number;reservationExceeded?:boolean;costUsd?: number; metering?: string; usage?: { inputTokens: number; outputTokens: number; cacheReadTokens: number; cacheWriteTokens: number } }>; }

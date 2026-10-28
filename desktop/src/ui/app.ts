@@ -777,7 +777,12 @@ export class App {
     const unblock = hit('[data-diagnostic-unblock]');
     if (unblock) return this.connectionDiagnostics.unblock(unblock.closest<HTMLFormElement>('form')!);
     const diagnostic = hit('[data-diagnostic-action]');
-    if (diagnostic) return this.connectionDiagnostics.run(diagnostic.closest<HTMLFormElement>('form')!, diagnostic.dataset.diagnosticAction as 'check' | 'models' | 'probe');
+    if (diagnostic) {
+      const action = diagnostic.dataset.diagnosticAction as 'check' | 'models' | 'probe';
+      await this.connectionDiagnostics.run(diagnostic.closest<HTMLFormElement>('form')!, action);
+      if (action === 'probe') await this.refreshUsage();
+      return;
+    }
     const addModel = hit('[data-diagnostic-add]');
     if (addModel) return this.connectionDiagnostics.addModel(addModel.closest<HTMLFormElement>('form')!);
     const setup = hit('[data-setup-open]');

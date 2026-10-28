@@ -242,3 +242,10 @@ test('the blocked plate explains an unconfirmed worker exit while keeping the bu
   assert.doesNotMatch(html, /data-control="retry" disabled/);
   assert.doesNotMatch(html, /data-control="confirm-stop" disabled/);
 });
+
+test('paid diagnostic completion refreshes the sidebar from the real usage ledger',async()=>{
+ const {App}=await import('../desktop/src/ui/app.ts');const app=Object.create(App.prototype),form={};let probes=0,refreshes=0;
+ const button={dataset:{diagnosticAction:'probe'},closest:()=>form},target={closest:selector=>selector==='[data-diagnostic-action]'?button:null};
+ Object.assign(app,{connectionDiagnostics:{run:async(f,action)=>{assert.equal(f,form);assert.equal(action,'probe');probes++;}},refreshUsage:async()=>{refreshes++;}});
+ await app.onClick({target});assert.equal(probes,1);assert.equal(refreshes,1);
+});

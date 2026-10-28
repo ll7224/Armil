@@ -33,7 +33,7 @@ const DiagnosticUsageSchema = z.object({ inputTokens: z.number(), outputTokens: 
 export const ConnectionDiagnosticsResultSchema = z.object({ ok: z.boolean(), kind: z.string(), message: z.string(), latencyMs: z.number(), status: z.number().optional(),
   models: z.array(z.string()).optional(), truncated: z.boolean().optional(), projectId: z.string().optional(),
   results: z.array(z.object({ model: z.string(), ok: z.boolean(), kind: z.string(), message: z.string(), latencyMs: z.number(), status: z.number().optional(),
-    costUsd: z.number().optional(), metering: z.enum(['metered', 'estimated', 'unmeterable']).optional(), usage: DiagnosticUsageSchema.optional() })).optional(),
+    reservedUsd:z.number().optional(),reservationExceeded:z.boolean().optional(),costUsd: z.number().optional(), metering: z.enum(['metered', 'estimated', 'unmeterable']).optional(), usage: DiagnosticUsageSchema.optional() })).optional(),
 }).meta({ id: 'ConnectionDiagnosticsResult' });
 
 /** 手动发布工作项的请求体；不指定 template 时先由分类 Agent 判断类型与清晰度，再由核心确定模板 */

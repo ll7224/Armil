@@ -19,6 +19,8 @@ export type DiagnosticKind = 'ok' | 'auth' | 'rate_limit' | 'unsupported' | 'net
 export interface ModelProbeResult {
   model: string; ok: boolean; kind: DiagnosticKind; message: string; latencyMs: number; status?: number;
   costUsd?: number; metering?: 'metered' | 'estimated' | 'unmeterable';
+  reservedUsd?: number;
+  reservationExceeded?: boolean;
   usage?: { inputTokens: number; outputTokens: number; cacheReadTokens: number; cacheWriteTokens: number };
 }
 export interface ConnectionDiagnosticsResult {
@@ -77,13 +79,17 @@ export class ConnectionDiagnostics {
     this.busy.add(projectId);
     try {
       const results: ModelProbeResult[] = [];
-      for (const model of [...new Set(input.models!)]) {
+      const models = [...new Set(input.models!)];
+      for (const model of models) {
         if (signal.aborted) break;
-        results.push(await this.probe(connection, apiKey, projectId, model, signal));
+        const result = await this.probe(connection, apiKey, projectId, model, signal);
+        results.push(result);
+        // 上游可能注入请求体中没有的缓存上下文；实费照实结算，但不能继续放大预留失准的批次。
+        if (result.reservationExceeded) break;
       }
       if (!results.length) throw new SetupError(400, '测试已取消');
       return { ok: results.every(result => result.ok), kind: results.every(result => result.ok) ? 'ok' : results.find(result => !result.ok)!.kind,
-        message: `${results.filter(result => result.ok).length}/${results.length} 个模型通过（非流式文本与用量核对）`,
+        message: `${results.filter(result => result.ok).length}/${results.length} 个模型通过（非流式文本与用量核对）${results.some(result=>result.reservationExceeded) ? `；实费超出预留，本批已停止，剩余 ${models.length-results.length} 个未调用` : ''}`,
         latencyMs: results.reduce((sum, result) => sum + result.latencyMs, 0), projectId, results };
     } finally { this.busy.delete(projectId); }
   }
@@ -131,7 +137,8 @@ export class ConnectionDiagnostics {
     const anthropic = connection.provider === 'anthropic'; const maxOutput = anthropic ? 16 : 256;
     const body = JSON.stringify(anthropic ? { model, max_tokens: maxOutput, messages: [{ role: 'user', content: 'Reply only OK.' }] }
       : { model, max_output_tokens: maxOutput, input: 'Reply only OK.' });
-    const reserved = this.deps.ledger.reserve(projectId, reservationMicros(Buffer.byteLength(body), maxOutput, { ...price, provider: connection.provider }));
+    const reservedMicros = reservationMicros(Buffer.byteLength(body), maxOutput, { ...price, provider: connection.provider });
+    const reserved = this.deps.ledger.reserve(projectId, reservedMicros);
     if (!reserved.ok) return { ...base, ok: false, kind: 'budget', message: reserved.reason };
     const signal = AbortSignal.any([parent, AbortSignal.timeout(this.deps.timeoutMs ?? 35_000)]);
     const record = { projectId, provider: connection.provider, model };
@@ -156,7 +163,10 @@ export class ConnectionDiagnostics {
     const settlement = settleModelCall(this.deps.ledger, { reservationId: reserved.id, record: { ...record, statusCode: response.status },
       price: { ...price, provider: connection.provider }, usage, completed, metered: true });
     const measured = { ...base, latencyMs: Date.now() - start, status: response.status, costUsd: microsToUsd(settlement.costMicros), metering: settlement.metering,
+      reservedUsd: microsToUsd(reservedMicros),
       ...(usage ? { usage: { inputTokens: usage.inputTokens, outputTokens: usage.outputTokens, cacheReadTokens: usage.cacheReadTokens, cacheWriteTokens: usage.cacheWriteTokens } } : {}) };
+    if (settlement.costMicros > reservedMicros) return { ...measured, ok:false, kind:'budget', reservationExceeded:true,
+      message:'上游报告的费用超出请求预留；已按实费入账并停止本批后续测试，请核对缓存用量和上游计费' };
     if (!completed) return { ...measured, ok: false, kind: signal.aborted ? 'timeout' : 'protocol', message: '响应中断或过大，已按预留额保守估算费用' };
     if (!response.ok) return { ...measured, ok: false, ...statusMessage(response.status) };
     if (settlement.blockReason) return { ...measured, ok: false, kind: 'unmeterable', message: '成功响应缺少用量：已按预留额计费并暂停该项目的此厂商调用，请确认计量后解除封禁' };

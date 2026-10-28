@@ -80,6 +80,7 @@ function connectionFields(data: SetupSnapshot, existing?: SetupConnection, draft
       <div class="setup-manual-model">${field('手动模型 ID', text('manualModel', '', 'placeholder="中转不提供列表时填写"'))}<button type="button" class="btn-ghost" data-diagnostic-add>添加模型</button></div>
       ${field('测试费用归属项目', `<select name="diagnosticProject"><option value="">选择项目</option>${data.projects.map(p => `<option value="${esc(p.id)}"${data.activeProjectIds && !data.activeProjectIds.includes(p.id) ? ' disabled' : ''}>${esc(p.name)}${data.activeProjectIds && !data.activeProjectIds.includes(p.id) ? '（待重启）' : ''}</option>`).join('')}</select>`)}
       <p class="setup-note">测试会发送最小推理请求并可能计费，使用当前生效的项目预算；单价优先用此草稿，未覆盖时用生效的全局价格。缺单价不调用；成功但缺用量会按预留额计费并暂停该项目的此厂商调用。</p>
+      <p class="setup-note">首次接入建议只测 1 个模型。中转可能额外报告输入或缓存用量，费用超出预留时会照实入账并停止本批后续测试；预留不是供应商账单硬上限。</p>
       <button type="button" class="btn-ghost" data-diagnostic-action="probe">测试所选模型（可能计费）</button>
     </section>
     <details class="setup-advanced"><summary>添加或覆盖模型单价</summary><div class="setup-extra">
