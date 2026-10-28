@@ -8,9 +8,9 @@
  * 2. 注入凭证：剥掉客户端带来的任何鉴权头，从环境变量读取真实 API Key，Key 永不回传给客户端；
  * 3. 准入：模型必须在价格表中、项目必须配置预算、该厂商未因「无法计量」被封禁、预留额度充足；
  * 4. 透传：请求体原样转发，响应（含 SSE 流）边读边转发给客户端，同时累积用量；
- * 5. 结算：按实际用量扣费；成功响应却没有用量时封禁该厂商并暂停对应阶段。
+ * 5. 结算：按实际用量扣费；成功无用量或实费超出预留时封禁该厂商并暂停对应阶段。
  */
-import { settleModelCall, ZERO_USAGE } from './model-settlement.js';
+import { settleModelCall } from './model-settlement.js';
 import { randomBytes } from 'node:crypto';
 import { once } from 'node:events';
 import { createServer, type IncomingHttpHeaders, type IncomingMessage, type Server, type ServerResponse } from 'node:http';
@@ -225,7 +225,7 @@ export function createModelProxyServer(deps: ModelProxyDeps): Server {
     let reservationId: number | undefined;
     if (route.metered) {
       const maxOutput = facts.maxOutputTokens ?? deps.config.reservation.defaultMaxOutputTokens;
-      const micros = reservationMicros(body.length, maxOutput, price);
+      const micros = reservationMicros(body.length, maxOutput, price, deps.ledger.observedInputTokens(project.id, provider, model));
       const reserved = deps.ledger.reserve(project.id, micros);
       if (!reserved.ok) deny(context, 403, 'budget_exhausted', reserved.reason, true, { provider, model, micros });
       reservationId = reserved.id;
@@ -253,8 +253,9 @@ export function createModelProxyServer(deps: ModelProxyDeps): Server {
         method: 'POST', headers, body: new Uint8Array(body), signal: upstreamAbort.signal, redirect: 'error',
       });
     } catch (error) {
-      // 上游连不上：没有产生费用，释放预留
-      deps.ledger.settle(reservationId, { ...record, statusCode: 502, usage: ZERO_USAGE, costMicros: 0, metering: 'metered' });
+      // fetch 拒绝无法证明请求未到上游；与探针一样，断线/取消按预留保守结算。
+      settleModelCall(deps.ledger, { reservationId, record: { ...record, statusCode: 502 },
+        price: pricing, completed: false, metered: route.metered });
       throw new ProxyDenied(502, 'upstream_unreachable', `上游不可达: ${(error as Error).message}`);
     }
 
@@ -283,11 +284,11 @@ export function createModelProxyServer(deps: ModelProxyDeps): Server {
       settle();
     }
 
-    /** 结算本次调用：区分正常计量、中断估算、成功却无用量三种情况 */
+    /** 结算本次调用；用量缺失或实费超出预留时，持久化封禁并暂停对应阶段。 */
     function settle(): void {
       const outcome = settleModelCall(deps.ledger, { reservationId, record: { ...record, statusCode: upstreamRes.status },
         price: pricing, usage: completed ? meter.finish() : meter.current(), completed, metered: route.metered });
-      if (outcome.blockReason) deps.onPause?.(accessContext, outcome.blockReason, 'unmeterable');
+      if (outcome.blockReason) deps.onPause?.(accessContext, outcome.blockReason, outcome.reservationExceeded ? 'reservation_exceeded' : 'unmeterable');
     }
     return provider;
   }

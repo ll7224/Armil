@@ -179,8 +179,8 @@ test('HTTP client disconnect reaches the upstream and finishes one conservative 
 });
 
 test('global reservations span projects and saved budget changes do not bypass the active ledger', async t=>{
-  let calls=0;const h=harness(t,{globalLimit:0.0001,extraProjects:[{id:'q',name:'q',workspaceDir:tmpdir(),budget:{limitUsd:1}}],fetchImpl:async()=>{calls++;return json(modelResponse('anthropic'))}});
-  const reserved=h.ledger.reserve('q',99);assert.equal(reserved.ok,true);
+  let calls=0;const h=harness(t,{globalLimit:0.001,extraProjects:[{id:'q',name:'q',workspaceDir:tmpdir(),budget:{limitUsd:1}}],fetchImpl:async()=>{calls++;return json(modelResponse('anthropic'))}});
+  const reserved=h.ledger.reserve('q',999);assert.equal(reserved.ok,true);
   const denied=await h.service.run(h.draft({action:'probe',projectId:'p',models:['m']}));
   assert.equal(denied.results[0].kind,'budget');assert.match(denied.results[0].message,/全局预算/);assert.equal(calls,0);
   h.ledger.settle(reserved.id,{projectId:'q',provider:'anthropic',model:'m',statusCode:400,usage:{inputTokens:0,outputTokens:0,cacheReadTokens:0,cacheWriteTokens:0},costMicros:0,metering:'metered'});
@@ -225,5 +225,18 @@ test('unexpected upstream cache overhead records real cost and stops the remaini
  assert.equal(calls,1);assert.equal(result.ok,false);assert.equal(result.results.length,1);assert.equal(result.results[0].kind,'budget');assert.equal(result.results[0].reservationExceeded,true);
  assert.equal(result.results[0].costUsd,0.034596);assert.ok(result.results[0].reservedUsd<0.01);assert.equal(result.results[0].usage.cacheWriteTokens,8637);assert.match(result.message,/剩余 1 个未调用/);
  assert.equal(h.ledger.summary('p').spentUsd,0.034596);assert.equal(h.ledger.summary('p').recent.length,1);assert.equal(h.ledger.summary('p').reservedUsd,0);
+ assert.match(h.ledger.blockReason('p','anthropic'),/超出.*预留/);
+ const retry=await h.service.run(h.draft({action:'probe',projectId:'p',models:['m']}));
+ assert.equal(retry.results[0].kind,'blocked');assert.equal(calls,1);
  ConnectionDiagnosticsResultSchema.parse(result);
+});
+
+test('legacy cache usage raises probe reservation before sending with only $0.01 available',async t=>{
+ let calls=0;const h=harness(t,{limit:0.044596,fetchImpl:async()=>{calls++;return json(modelResponse('anthropic'));}});
+ h.ledger.settle(undefined,{projectId:'p',provider:'anthropic',model:'m',statusCode:200,
+   usage:{inputTokens:4,outputTokens:4,cacheReadTokens:0,cacheWriteTokens:8637},costMicros:34596,metering:'metered'});
+ const result=await h.service.run(h.draft({action:'probe',projectId:'p',models:['m'],connection:{id:'relay',provider:'anthropic',apiKeyEnv:'ENV_KEY',
+   pricing:[{model:'m',inputPerMTok:2,outputPerMTok:10,cacheWritePerMTok:2.5,cacheWrite1hPerMTok:4}]}}));
+ assert.equal(result.results[0].kind,'budget');assert.equal(calls,0);assert.equal(h.ledger.summary('p').recent.length,1);
+ assert.equal(h.ledger.summary('p').reservedUsd,0);
 });

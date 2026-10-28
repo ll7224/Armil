@@ -51,13 +51,14 @@ export function costMicros(usage: NormalizedUsage, price: ModelPrice): number {
 }
 
 /**
- * 发送前的保守预留额：假设输出跑满上限、输入全部按最贵的输入单价计。
- * @param bodyBytes 请求体字节数，按每 token 约 3 字节粗估输入 token 数（宁多勿少）
+ * 发送前的保守预留额：假设输出跑满上限、输入全部按最贵的输入/缓存单价计。
+ * @param bodyBytes 请求体字节数，文本按一字节一个 token 估算，避免字节 / 3 低估短词和符号
  * @param maxOutputTokens 请求声明的最大输出 token 数
+ * @param observedInputTokens 账本中同项目/厂商/模型已计量的最高总输入量，包含缓存读写
  */
-export function reservationMicros(bodyBytes: number, maxOutputTokens: number, price: ModelPrice): number {
-  const inputTokens = Math.ceil(bodyBytes / 3);
-  const priciestInput = Math.max(price.inputPerMTok, price.cacheWritePerMTok ?? 0, price.cacheWrite1hPerMTok ?? 0);
+export function reservationMicros(bodyBytes: number, maxOutputTokens: number, price: ModelPrice, observedInputTokens = 0): number {
+  const inputTokens = Math.max(bodyBytes, observedInputTokens);
+  const priciestInput = Math.max(price.inputPerMTok, price.cacheReadPerMTok ?? 0, price.cacheWritePerMTok ?? 0, price.cacheWrite1hPerMTok ?? 0);
   return Math.ceil(inputTokens * priciestInput + maxOutputTokens * price.outputPerMTok);
 }
 

@@ -291,7 +291,7 @@ test('preflight probes the agent connection instead of an unused project upstrea
   });
   await new Promise(resolve => upstream.listen(0, '127.0.0.1', resolve));
   t.after(() => { upstream.closeAllConnections(); upstream.close(); });
-  const input = { pricing: [price], connections: [{ ...connA, baseUrl: `http://127.0.0.1:${upstream.address().port}` }, { ...connB, apiKeyEnv: 'KEY_OUTSIDE' }],
+  const input = { dataDir: join(dir, 'data'), pricing: [price], connections: [{ ...connA, baseUrl: `http://127.0.0.1:${upstream.address().port}` }, { ...connB, apiKeyEnv: 'KEY_OUTSIDE' }],
     projects: [
       { ...project, models: { anthropic: { apiKeyEnv: 'UNUSED_LEGACY_KEY' } }, repository: { owner: 'x', repo: 'a' }, release: { workflow: 'release.yml' } },
       { ...project, id: 'q', models: { anthropic: { apiKeyEnv: 'UNUSED_LEGACY_KEY' } }, repository: { owner: 'x', repo: 'b' }, issues: {} },
