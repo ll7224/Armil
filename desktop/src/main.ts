@@ -37,7 +37,13 @@ async function boot(): Promise<void> {
     else pendingTask = id;
   }).catch(() => undefined);
   const url = savedCoreUrl();
-  const token = await loadToken(url).catch(() => undefined);
+  root.innerHTML = '<main class="connect-room"><div class="empty" role="status"><p class="empty-title">正在读取已保存的连接…</p><p class="empty-text">若 macOS 请求钥匙串访问，请在系统弹窗中确认。</p><button class="btn-ghost" data-manual-connect>改为手动连接</button></div></main>';
+  let manual = false;
+  root.querySelector('[data-manual-connect]')!.addEventListener('click', () => { manual = true; renderConnect(root, openApp); });
+  let token: string | undefined;
+  try { token = await loadToken(url); }
+  catch { if (!manual) renderConnect(root, openApp, '无法读取钥匙串，请在 macOS 中确认访问权限后重新打开，或手动连接。'); return; }
+  if (manual) return;
   if (token) openApp(new CoreClient(url, token));
   else renderConnect(root, openApp);
 }
