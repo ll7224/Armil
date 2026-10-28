@@ -78,4 +78,4 @@
 
 ## 发布状态
 
-真实核心当时运行 PR #67（数据库 v19）。费用修复与后续项目规划功能已推送到 `codex/project-planning` 并创建 [PR #68](https://github.com/ll7224/cheese-agent-os/pull/68)，按管理员授权暂不合并、部署或升级真实数据库；禁止为验证修复再次调用真实上游，除非管理员另行授权。
+真实核心当时运行 PR #67（数据库 v19）。费用修复与后续项目规划功能已推送到 `codex/project-planning` 并创建 [PR #68](https://github.com/ll7224/cheese-agent-os/pull/68)，当时按管理员授权暂不合并。PR #68 随后已合并（`1ad30bb`）并部署，真实数据库升级到 v20，见 `docs/superpowers/implementation/2026-10-28-project-planning.md` 的「合并与部署」。禁止为验证修复再次调用真实上游，除非管理员另行授权。
