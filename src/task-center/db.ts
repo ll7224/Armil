@@ -620,6 +620,53 @@ export const MIGRATIONS: ReadonlyArray<{ version: number; sql: string }> = [
       );
     `,
   },
+  {
+    version: 20,
+    sql: `
+      -- 项目总对话独立于工作项；既有工作项消息及其外键保持不变。
+      CREATE TABLE project_discussion_messages (
+        id TEXT PRIMARY KEY,
+        project_id TEXT NOT NULL,
+        seq INTEGER NOT NULL,
+        role TEXT NOT NULL CHECK (role IN ('admin', 'agent')),
+        agent_id TEXT,
+        body TEXT NOT NULL,
+        tool_calls TEXT,
+        reply_status TEXT CHECK (reply_status IN ('pending', 'replied', 'failed')),
+        reply_error TEXT,
+        inspection INTEGER NOT NULL DEFAULT 0,
+        inspection_commit TEXT,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL,
+        UNIQUE (project_id, seq)
+      );
+      CREATE TABLE project_plans (
+        id TEXT PRIMARY KEY,
+        project_id TEXT NOT NULL,
+        message_id TEXT NOT NULL REFERENCES project_discussion_messages(id),
+        version INTEGER NOT NULL,
+        content TEXT NOT NULL,
+        tasks TEXT NOT NULL,
+        status TEXT NOT NULL CHECK (status IN ('pending','approved','rejected','changes_requested','superseded')),
+        work_items TEXT NOT NULL DEFAULT '{}',
+        created_at TEXT NOT NULL,
+        decided_at TEXT,
+        decided_by TEXT,
+        decision_note TEXT,
+        UNIQUE(project_id, version)
+      );
+      ALTER TABLE work_items ADD COLUMN project_plan_id TEXT REFERENCES project_plans(id);
+      ALTER TABLE work_items ADD COLUMN dependencies TEXT;
+      CREATE TABLE project_suggestions (
+        id TEXT PRIMARY KEY, project_id TEXT NOT NULL,
+        message_id TEXT NOT NULL REFERENCES project_discussion_messages(id),
+        commit_ref TEXT NOT NULL, title TEXT NOT NULL, goal TEXT NOT NULL,
+        reason TEXT NOT NULL, acceptance TEXT NOT NULL,
+        status TEXT NOT NULL CHECK(status IN ('proposed','accepted','rejected')),
+        work_item_id TEXT REFERENCES work_items(id), created_at TEXT NOT NULL, decided_at TEXT
+      );
+    `,
+  },
 ];
 
 /** 当前代码期望的结构版本 */

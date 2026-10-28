@@ -270,9 +270,12 @@ export class TaskScheduler {
     for (let offset = 0; offset < this.projects.length; offset++) {
       const index = (this.nextProject + offset) % this.projects.length;
       const project = this.projects[index];
+      this.store.refreshDependencyWaits(project.id);
       if (this.runningIn(project.id) >= project.maxConcurrency) continue;
       for (const ready of this.store.listReadyStages(project.id)) {
         if (this.controls.has(ready.workItemId)) continue;
+        const dependency = this.store.dependencyReason(ready.workItemId);
+        if (dependency) { this.store.setWaitingReason(ready.id, dependency); continue; }
         const estimate = this.store.retryBudgetEstimate(ready);
         const check = this.checkFor(project, estimate);
         const pick = agents.pick(ready.capability, project.id, agentLoad, this.options.engineUnavailable, agent => !check(agent));

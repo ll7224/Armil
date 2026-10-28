@@ -3,7 +3,7 @@
  */
 import { AuthError } from './sse.js';
 import type { HistoryEvent } from './timeline.js';
-import type { ConnectionDiagnosticRequest, ConnectionDiagnosticResult, BoardItem, Discussion, DiscussionMessage, Escalation, GateAction, GateApproval, IntakeReport, IssueCandidate, NewWorkItem, ProductArtifact, ProjectSummary, SetupChange, SetupSnapshot, Snapshot, WorkItemDetail } from './types.js';
+import type { ConnectionDiagnosticRequest, ConnectionDiagnosticResult, BoardItem, Discussion, DiscussionMessage, ProjectDiscussion, ProjectPlan, ProjectSuggestion, ProjectDiscussionMessage, Escalation, GateAction, GateApproval, IntakeReport, IssueCandidate, NewWorkItem, ProductArtifact, ProjectSummary, SetupChange, SetupSnapshot, Snapshot, WorkItemDetail } from './types.js';
 
 /** 待管理员处理的全部事项 */
 export interface PendingDecisions {
@@ -107,6 +107,14 @@ export class CoreClient {
 
   /** 回答一轮澄清；answers 与问题一一对应 */
   /** 工作项讨论区 */
+  projectReviews(): Promise<{plans:ProjectPlan[];suggestions:ProjectSuggestion[]}> { return this.request('/api/v1/project-reviews'); }
+  inspectProject(projectId:string, scope:string):Promise<ProjectDiscussionMessage> {return this.request(`/api/v1/projects/${encodeURIComponent(projectId)}/inspection`,{method:'POST',body:JSON.stringify({scope})});}
+  decideSuggestions(projectId:string, ids:string[], decision:'accepted'|'rejected'):Promise<unknown> {return this.request(`/api/v1/projects/${encodeURIComponent(projectId)}/suggestions/decision`,{method:'POST',body:JSON.stringify({ids,decision})});}
+  projectDiscussion(projectId: string): Promise<ProjectDiscussion> { return this.request(`/api/v1/projects/${encodeURIComponent(projectId)}/discussion`); }
+  postProjectDiscussion(projectId: string, body: string): Promise<ProjectDiscussionMessage> { return this.request(`/api/v1/projects/${encodeURIComponent(projectId)}/discussion`, {method:'POST',body:JSON.stringify({body})}); }
+  retryProjectDiscussion(projectId: string): Promise<ProjectDiscussionMessage> { return this.request(`/api/v1/projects/${encodeURIComponent(projectId)}/discussion/retry`,{method:'POST'}); }
+  decideProjectPlan(projectId:string,id:string,version:number,decision:'approved'|'rejected'|'changes_requested',note?:string):Promise<unknown> {return this.request(`/api/v1/projects/${encodeURIComponent(projectId)}/plans/${encodeURIComponent(id)}/decision`,{method:'POST',body:JSON.stringify({version,decision,...(note?{note}:{})})});}
+
   discussion(workItemId: string): Promise<Discussion> {
     return this.request(`/api/v1/work-items/${encodeURIComponent(workItemId)}/discussion`);
   }

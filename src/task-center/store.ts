@@ -14,6 +14,8 @@ import type { Classification } from './classifier.js';
 import type { AgentEngine, ModelRoute } from './config.js';
 import type { IssueScore } from './intake.js';
 import { usdToMicros } from './model-usage.js';
+import { ProjectPlanInputSchema, type ProjectPlan, type ProjectPlanInput } from './project-plans.js';
+import {InspectionSuggestionsSchema,type InspectionSuggestionInput,type ProjectSuggestion} from './project-inspection.js';
 import {
   CLASSIFY_STAGE,
   templateStages,
@@ -62,6 +64,8 @@ export interface WorkItem {
   reworkFeedback?: string;
   /** 管理员批准的方案（产品产物 id）；研发等后续阶段以这一版为输入 */
   approvedPlanId?: string;
+  projectPlanId?: string;
+  dependencies?: string[];
   /** 来源：由 Issue 准入时记录；手动发布的工作项没有 */
   source?: WorkItemSource;
   /** 「来源已更新」：开工后来源 Issue 有变化的时间；只是标记，不改变工作项的输入 */
@@ -315,6 +319,9 @@ export interface DiscussionMessage {
   updatedAt: string;
 }
 
+/** 项目总对话不借用工作项身份；预算和历史均属于项目。 */
+export type ProjectDiscussionMessage = Omit<DiscussionMessage, 'workItemId' | 'artifactId'> & {inspection?:boolean; inspectionCommit?:string};
+
 /** 讨论区的业务错误（不存在、正在回复、阶段不在等待讨论等），带 HTTP 状态码 */
 export class DiscussionError extends Error {
   constructor(readonly status: number, message: string) { super(message); }
@@ -497,6 +504,9 @@ export type TaskEvent =
   | { seq: number; type: 'gate.updated'; createdAt: string; payload: { gate: GateApproval } }
   | { seq: number; type: 'artifact.updated'; createdAt: string; payload: { artifact: ProductArtifact } }
   | { seq: number; type: 'discussion.updated'; createdAt: string; payload: { message: DiscussionMessage } }
+  | { seq: number; type: 'project_discussion.updated'; createdAt: string; payload: { message: ProjectDiscussionMessage } }
+  | { seq: number; type: 'project_plan.updated'; createdAt: string; payload: { plan: ProjectPlan } }
+  | {seq:number;type:'project_suggestion.updated';createdAt:string;payload:{suggestion:ProjectSuggestion}}
   | { seq: number; type: 'candidate.updated'; createdAt: string; payload: { candidate: IssueCandidate } }
   | { seq: number; type: 'work_item.controlled'; createdAt: string; payload: { workItemId: string; stageId: string; attempt: number; action: WorkItemControlAction; actor: string; note?: string } }
   | { seq: number; type: 'intake.updated'; createdAt: string; payload: { intake: IntakeState } };
@@ -528,6 +538,8 @@ function toWorkItem(row: Row): WorkItem {
     repairRounds: (row.repair_rounds as number | undefined) ?? 0,
     ...(row.rework_feedback != null ? { reworkFeedback: row.rework_feedback as string } : {}),
     ...(row.approved_plan_id != null ? { approvedPlanId: row.approved_plan_id as string } : {}),
+    ...(row.project_plan_id != null ? { projectPlanId: row.project_plan_id as string } : {}),
+    ...(row.dependencies != null ? { dependencies: JSON.parse(row.dependencies as string) as string[] } : {}),
     ...(row.source != null ? { source: JSON.parse(row.source as string) as WorkItemSource } : {}),
     ...(row.source_updated_at != null ? { sourceUpdatedAt: row.source_updated_at as string } : {}),
     ...(row.ended_at != null ? { endedAt: row.ended_at as string } : {}),
@@ -611,6 +623,12 @@ function toDiscussionMessage(row: Row): DiscussionMessage {
     createdAt: row.created_at as string,
     updatedAt: row.updated_at as string,
   };
+}
+
+/** 数据库行 → 项目对话消息 */
+function toProjectDiscussionMessage(row: Row): ProjectDiscussionMessage {
+  const { workItemId: _workItemId, artifactId: _artifactId, ...message } = toDiscussionMessage(row);
+  return { ...message, ...(row.inspection ? {inspection:true} : {}), ...(row.inspection_commit ? {inspectionCommit:row.inspection_commit as string} : {}) };
 }
 
 /** 数据库行 → CandidateScore */
@@ -779,6 +797,7 @@ export class TaskStore {
 
   retryBlockReason(stage: StageTask): string | undefined {
     const id = stage.workItemId;
+    if (this.dependencyReason(id)) return this.dependencyReason(id);
     if (this.listGates({ workItemId: id, status: 'pending' }).length) return '请先处理待定门禁审批';
     if (this.listEscalations({ workItemId: id, status: 'pending' }).length) return '请先处理越界请求';
     if (this.listArtifacts({ workItemId: id }).some(a => a.kind === 'clarification' && a.status === 'pending')) return '请先回答澄清问题';
@@ -855,6 +874,8 @@ export class TaskStore {
     const now = this.now();
     let claimed = false;
     this.transaction(() => {
+      const target = this.getStageTask(stageId);
+      if (!target || this.dependencyReason(target.workItemId)) return;
       const { changes } = this.db.prepare(`
         UPDATE stage_tasks
         SET status = 'claimed', owner = :owner, lease_expires_at = :expires, agent_id = :agent,
@@ -882,7 +903,7 @@ export class TaskStore {
     const candidates = this.db.prepare(`
       SELECT s.id FROM stage_tasks s JOIN work_items w ON w.id = s.work_item_id
       WHERE s.status = 'ready' AND (:project IS NULL OR w.project_id = :project)
-      ORDER BY s.created_at, s.seq LIMIT 10
+      ORDER BY s.created_at, s.seq
     `).all({ project: projectId ?? null }) as Array<{ id: string }>;
     for (const { id } of candidates) {
       const claimed = this.claimStage(id, owner, leaseMs);
@@ -892,7 +913,7 @@ export class TaskStore {
   }
 
   /** 某项目的就绪阶段，先发布的工作项优先 */
-  listReadyStages(projectId: string, limit = 20): StageTask[] {
+  listReadyStages(projectId: string, limit = -1): StageTask[] {
     const rows = this.db.prepare(`
       SELECT s.* FROM stage_tasks s JOIN work_items w ON w.id = s.work_item_id
       WHERE s.status = 'ready' AND w.project_id = ?
@@ -1438,6 +1459,194 @@ export class TaskStore {
     return rows.map(toDiscussionMessage);
   }
 
+  listProjectDiscussion(projectId: string): ProjectDiscussionMessage[] {
+    return (this.db.prepare('SELECT * FROM project_discussion_messages WHERE project_id = ? ORDER BY seq').all(projectId) as Row[]).map(toProjectDiscussionMessage);
+  }
+
+  getProjectDiscussionMessage(id: string): ProjectDiscussionMessage | undefined {
+    const row = this.db.prepare('SELECT * FROM project_discussion_messages WHERE id = ?').get(id) as Row | undefined;
+    return row ? toProjectDiscussionMessage(row) : undefined;
+  }
+
+  private insertProjectDiscussion(input: Pick<ProjectDiscussionMessage, 'projectId' | 'role' | 'body'> & Partial<Pick<ProjectDiscussionMessage, 'agentId' | 'toolCalls' | 'replyStatus' | 'inspection'>>, at: string): ProjectDiscussionMessage {
+    const { seq } = this.db.prepare('SELECT COALESCE(MAX(seq), 0) + 1 AS seq FROM project_discussion_messages WHERE project_id = ?').get(input.projectId) as { seq: number };
+    const id = randomUUID();
+    this.db.prepare(`INSERT INTO project_discussion_messages (id, project_id, seq, role, agent_id, body, tool_calls, reply_status, inspection, created_at, updated_at)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`).run(id, input.projectId, seq, input.role, input.agentId ?? null, input.body,
+      input.toolCalls?.length ? JSON.stringify(input.toolCalls) : null, input.replyStatus ?? null, input.inspection?1:0,at, at);
+    const message = this.getProjectDiscussionMessage(id)!;
+    this.appendEvent('project_discussion.updated', { message }, at); return message;
+  }
+
+  private setProjectReplyStatus(id: string, status: NonNullable<ProjectDiscussionMessage['replyStatus']>, error: string | null, at: string): ProjectDiscussionMessage {
+    const previous = this.getProjectDiscussionMessage(id)!;
+    const updatedAt = new Date(Math.max(Date.parse(at), Date.parse(previous.updatedAt) + 1)).toISOString();
+    this.db.prepare('UPDATE project_discussion_messages SET reply_status = ?, reply_error = ?, updated_at = ? WHERE id = ?').run(status, error, updatedAt, id);
+    const message = this.getProjectDiscussionMessage(id)!;
+    this.appendEvent('project_discussion.updated', { message }, at); return message;
+  }
+
+  postProjectDiscussion(projectId: string, body: string, inspection=false): ProjectDiscussionMessage {
+    let message!: ProjectDiscussionMessage; const at = new Date(this.now()).toISOString();
+    this.transaction(() => {
+      if (this.listProjectDiscussion(projectId).some(message => message.replyStatus === 'pending')) throw new DiscussionError(409, '产品经理还在回复上一条消息，请稍候');
+      message = this.insertProjectDiscussion({ projectId, role: 'admin', body, replyStatus: 'pending', ...(inspection?{inspection:true}:{}) }, at);
+    });
+    return message;
+  }
+
+  pinInspectionCommit(id: string, commit: string): void {
+    this.transaction(() => {
+      const message = this.getProjectDiscussionMessage(id);
+      if (!message?.inspection || message.replyStatus !== 'pending') throw new DiscussionError(409, '巡检不在回复中');
+      if (message.inspectionCommit && message.inspectionCommit !== commit) throw new DiscussionError(409, '巡检提交已变化');
+      this.db.prepare('UPDATE project_discussion_messages SET inspection_commit = ? WHERE id = ?').run(commit, id);
+      this.appendEvent('project_discussion.updated', {message:this.getProjectDiscussionMessage(id)!}, new Date(this.now()).toISOString());
+    });
+  }
+
+  retryProjectDiscussion(projectId: string): ProjectDiscussionMessage {
+    let message!: ProjectDiscussionMessage; const at = new Date(this.now()).toISOString();
+    this.transaction(() => {
+      const messages = this.listProjectDiscussion(projectId);
+      if (messages.some(message => message.replyStatus === 'pending')) throw new DiscussionError(409, '产品经理正在回复，请稍候');
+      const last = messages.filter(message => message.role === 'admin').at(-1);
+      if (last?.replyStatus !== 'failed') throw new DiscussionError(409, '没有需要重试的消息');
+      message = this.setProjectReplyStatus(last.id, 'pending', null, at);
+    });
+    return message;
+  }
+
+  recordProjectDiscussionReply(adminMessageId: string, reply: Pick<ProjectDiscussionMessage, 'agentId' | 'body' | 'toolCalls'> & { plan?: ProjectPlanInput;inspection?:{commit:string;suggestions:InspectionSuggestionInput[]} }): ProjectDiscussionMessage | undefined {
+    let message: ProjectDiscussionMessage | undefined; const at = new Date(this.now()).toISOString();
+    this.transaction(() => {
+      const admin = this.getProjectDiscussionMessage(adminMessageId); if (admin?.replyStatus !== 'pending') return;
+      message = this.insertProjectDiscussion({ agentId:reply.agentId, body:reply.body, toolCalls:reply.toolCalls, projectId: admin.projectId, role: 'agent' }, at);
+      if (reply.plan) this.insertProjectPlan(admin.projectId, message.id, reply.plan, at);
+      if(reply.inspection) {
+        if(!admin.inspection)throw new DiscussionError(409,'本条消息没有授权巡检');
+        const parsed=InspectionSuggestionsSchema.safeParse({suggestions:reply.inspection.suggestions});
+        if(!parsed.success||!reply.inspection.commit||reply.inspection.commit!==admin.inspectionCommit)throw new DiscussionError(400,'巡检建议或提交引用无效');
+        for(const suggestion of parsed.data.suggestions) {
+          const id=randomUUID();this.db.prepare("INSERT INTO project_suggestions(id,project_id,message_id,commit_ref,title,goal,reason,acceptance,status,created_at) VALUES(?,?,?,?,?,?,?,?,'proposed',?)").run(id,admin.projectId,message.id,reply.inspection.commit,suggestion.title,suggestion.goal,suggestion.reason,suggestion.acceptance,at);
+          this.appendEvent('project_suggestion.updated',{suggestion:this.getProjectSuggestion(id)!},at);
+        }
+      }
+      this.setProjectReplyStatus(admin.id, 'replied', null, at);
+    });
+    return message;
+  }
+
+  listProjectPlans(projectId: string): ProjectPlan[] {
+    return (this.db.prepare('SELECT id FROM project_plans WHERE project_id = ? ORDER BY version').all(projectId) as Array<{id:string}>).map(row=>this.getProjectPlan(row.id)!);
+  }
+
+  getProjectPlan(id: string): ProjectPlan | undefined {
+    const row = this.db.prepare('SELECT * FROM project_plans WHERE id = ?').get(id) as Row | undefined;
+    return row ? { id:row.id as string, projectId:row.project_id as string, messageId:row.message_id as string, version:row.version as number,
+      content:row.content as string,tasks:JSON.parse(row.tasks as string),status:row.status as ProjectPlan['status'],workItems:JSON.parse(row.work_items as string),createdAt:row.created_at as string,
+      ...(row.decided_at ? {decidedAt:row.decided_at as string,decidedBy:row.decided_by as string,decisionNote:row.decision_note as string} : {}) } : undefined;
+  }
+
+  private insertProjectPlan(projectId: string, messageId: string, input: ProjectPlanInput, at: string): ProjectPlan {
+    const parsed=ProjectPlanInputSchema.safeParse(input); if(!parsed.success) throw new DiscussionError(400,parsed.error.issues.map(issue=>issue.message).join('；'));
+    for(const old of this.listProjectPlans(projectId).filter(plan=>plan.status==='pending')) {
+      this.db.prepare("UPDATE project_plans SET status='superseded' WHERE id=?").run(old.id);
+      this.appendEvent('project_plan.updated',{plan:this.getProjectPlan(old.id)!},at);
+    }
+    const version=(this.listProjectPlans(projectId).at(-1)?.version??0)+1,id=randomUUID();
+    this.db.prepare("INSERT INTO project_plans(id,project_id,message_id,version,content,tasks,status,created_at) VALUES(?,?,?,?,?,?,'pending',?)").run(id,projectId,messageId,version,parsed.data.content,JSON.stringify(parsed.data.tasks),at);
+    const plan=this.getProjectPlan(id)!;this.appendEvent('project_plan.updated',{plan},at);return plan;
+  }
+
+  decideProjectPlan(projectId: string, id: string, version: number, decision: 'approved'|'rejected'|'changes_requested', note?: string): ProjectPlan {
+    const at=new Date(this.now()).toISOString();
+    this.transaction(()=>{
+      const plan=this.getProjectPlan(id);if(!plan||plan.projectId!==projectId)throw new DiscussionError(404,'项目方案不存在');
+      if(plan.version!==version)throw new DiscussionError(409,'方案版本已变化，请刷新后审核');
+      if(plan.status==='approved'&&decision==='approved')return;
+      if(plan.status!=='pending')throw new DiscussionError(409,'此方案已处理或被新版本取代');
+      const workItems:Record<string,string>={};
+      if(decision==='approved') {
+        for(const task of plan.tasks) workItems[task.key]=this.insertWorkItem({projectId,title:task.title,goal:task.goal,template:task.template,
+          background:`项目方案第 ${version} 版，任务 ${task.key}\n\n验收条件：\n${task.acceptance}`},at);
+        for(const task of plan.tasks) {
+          this.db.prepare('UPDATE work_items SET project_plan_id=?, dependencies=? WHERE id=?').run(id,JSON.stringify([...new Set(task.dependsOn)].map(key=>workItems[key])),workItems[task.key]);
+          this.appendEvent('work_item.updated',{workItem:this.getWorkItem(workItems[task.key])!},at);
+        }
+      }
+      this.db.prepare('UPDATE project_plans SET status=?, work_items=?, decided_at=?, decided_by=?, decision_note=? WHERE id=?').run(decision,JSON.stringify(workItems),at,'admin',note??'',id);
+      this.appendEvent('project_plan.updated',{plan:this.getProjectPlan(id)!},at);
+    });
+    return this.getProjectPlan(id)!;
+  }
+
+  dependencyReason(workItemId: string): string | undefined {
+    const item=this.getWorkItem(workItemId);
+    for(const id of item?.dependencies??[]) {
+      const dependency=this.getWorkItem(id);
+      if(!dependency||dependency.projectId!==item!.projectId)return '前置任务不存在或不属于此项目，请检查方案';
+      if(dependency.status!=='completed')return `等待前置任务「${dependency.title}」${dependency.stoppedAt?'（已停止）':dependency.status==='failed'?'（失败，需先处理）':'完成'}`;
+    }
+    return undefined;
+  }
+
+  /** 等待中的依赖始终可见；前置失败/停止后转为可由管理员停止或重试的受阻状态。 */
+  refreshDependencyWaits(projectId: string): void {
+    const at = new Date(this.now()).toISOString();
+    this.transaction(() => {
+      for (const stage of this.listReadyStages(projectId)) {
+        const item = this.getWorkItem(stage.workItemId)!;
+        if (!item.dependencies?.length) continue;
+        const reason = this.dependencyReason(item.id);
+        const terminal = item.dependencies.some(id => {
+          const dependency = this.getWorkItem(id);
+          return !dependency || dependency.projectId !== item.projectId || dependency.status === 'failed' || Boolean(dependency.stoppedAt);
+        });
+        if (terminal) {
+          this.db.prepare("UPDATE stage_tasks SET status='needs_attention', attention_reason=?, waiting_reason=NULL, updated_at=? WHERE id=? AND status='ready'").run(reason!, at, stage.id);
+          this.appendEvent('stage_task.updated', {stageTask:this.getStageTask(stage.id)!}, at);
+          this.setWorkItemStatus(item.id, 'needs_attention', at);
+        } else {
+          const {changes} = this.db.prepare("UPDATE stage_tasks SET waiting_reason=?, updated_at=? WHERE id=? AND status='ready' AND waiting_reason IS NOT ?").run(reason??null,at,stage.id,reason??null);
+          if (changes) this.appendEvent('stage_task.updated', {stageTask:this.getStageTask(stage.id)!}, at);
+        }
+      }
+    });
+  }
+
+  getProjectSuggestion(id:string):ProjectSuggestion|undefined {
+    const row=this.db.prepare('SELECT * FROM project_suggestions WHERE id=?').get(id) as Row|undefined;
+    return row?{id:row.id as string,projectId:row.project_id as string,messageId:row.message_id as string,commit:row.commit_ref as string,title:row.title as string,goal:row.goal as string,reason:row.reason as string,acceptance:row.acceptance as string,status:row.status as ProjectSuggestion['status'],createdAt:row.created_at as string,...(row.work_item_id?{workItemId:row.work_item_id as string}:{}),...(row.decided_at?{decidedAt:row.decided_at as string}:{})}:undefined;
+  }
+
+  listProjectSuggestions(projectId:string):ProjectSuggestion[] {
+    return (this.db.prepare('SELECT id FROM project_suggestions WHERE project_id=? ORDER BY created_at,rowid').all(projectId) as Array<{id:string}>).map(row=>this.getProjectSuggestion(row.id)!);
+  }
+
+  decideProjectSuggestions(projectId:string,ids:string[],decision:'accepted'|'rejected'):ProjectSuggestion[] {
+    const at=new Date(this.now()).toISOString();const unique=[...new Set(ids)];
+    if(!unique.length||unique.length>20)throw new DiscussionError(400,'请选择1～20条建议');
+    this.transaction(()=>{
+      for(const id of unique) {
+        const suggestion=this.getProjectSuggestion(id);if(!suggestion||suggestion.projectId!==projectId)throw new DiscussionError(404,'巡检建议不存在于此项目');
+        if(suggestion.status===decision)continue;
+        if(suggestion.status!=='proposed')throw new DiscussionError(409,'建议已经处理，请刷新');
+        const workItemId=decision==='accepted'?this.insertWorkItem({projectId,title:suggestion.title,goal:suggestion.goal,
+          background:`巡检建议 ${id}\n查看的提交：${suggestion.commit}\n依据：${suggestion.reason}\n验收条件：${suggestion.acceptance}`},at):undefined;
+        this.db.prepare('UPDATE project_suggestions SET status=?,work_item_id=?,decided_at=? WHERE id=?').run(decision,workItemId??null,at,id);
+        this.appendEvent('project_suggestion.updated',{suggestion:this.getProjectSuggestion(id)!},at);
+      }
+    });
+    return unique.map(id=>this.getProjectSuggestion(id)!);
+  }
+
+  failProjectDiscussionReply(id: string, reason: string): void {
+    this.transaction(() => {
+      if (this.getProjectDiscussionMessage(id)?.replyStatus === 'pending') this.setProjectReplyStatus(id, 'failed', reason, new Date(this.now()).toISOString());
+    });
+  }
+
   getDiscussionMessage(id: string): DiscussionMessage | undefined {
     const row = this.db.prepare('SELECT * FROM discussion_messages WHERE id = ?').get(id) as Row | undefined;
     return row ? toDiscussionMessage(row) : undefined;
@@ -1547,7 +1756,9 @@ export class TaskStore {
     this.transaction(() => {
       const rows = this.db.prepare(`SELECT id FROM discussion_messages WHERE reply_status = 'pending'`).all() as Array<{ id: string }>;
       for (const { id } of rows) this.setReplyStatus(id, 'failed', reason, at);
-      count = rows.length;
+      const projectRows = this.db.prepare(`SELECT id FROM project_discussion_messages WHERE reply_status = 'pending'`).all() as Array<{ id: string }>;
+      for (const { id } of projectRows) this.setProjectReplyStatus(id, 'failed', reason, at);
+      count = rows.length + projectRows.length;
     });
     return count;
   }
@@ -2114,6 +2325,8 @@ export class TaskStore {
     const at = new Date(now).toISOString();
     let transferred = false;
     this.transaction(() => {
+      const stage=this.getStageTask(stageId);
+      if(!stage)return;
       const { changes } = this.db.prepare(`
         UPDATE stage_tasks SET owner = ?, lease_expires_at = ?, updated_at = ?
         WHERE id = ? AND owner = ? AND status = 'claimed'

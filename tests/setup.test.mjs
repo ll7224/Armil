@@ -201,3 +201,12 @@ test('real intake cursor prevents changing project repository without any work i
   assert.throws(() => setup.save(SetupChangeSchema.parse({ kind: 'project', mode: 'edit', expectedId: 'p', revision: setup.view().revision,
     project: { id: 'p', name: 'old', workspaceDir: h.dir, limitUsd: 2, repositoryUrl: 'https://github.com/new/repo', baseBranch: 'main' } })), /收录记录/);
 });
+
+test('project discussion alone protects repository identity before any work item exists',async t=>{
+ const h=harness(t),db=openDatabase(join(h.dir,'discussion-history.db')).db;t.after(()=>db.close());
+ const store=new TaskStore(db);store.postProjectDiscussion('p','只讨论，尚未创建工作项');
+ const {projectHasHistory}=await import('../src/task-center/setup.ts');assert.equal(projectHasHistory(store,'p'),true);assert.equal(store.listWorkItems('p').length,0);
+ const setup=new SetupService(h.path,h.active,'disabled',{},undefined,id=>projectHasHistory(store,id));
+ assert.throws(()=>setup.save(SetupChangeSchema.parse({kind:'project',mode:'edit',expectedId:'p',revision:setup.view().revision,
+ project:{id:'p',name:'old',workspaceDir:h.dir,limitUsd:2,repositoryUrl:'https://github.com/new/repo',baseBranch:'main'}})),/项目对话/);
+});

@@ -17,18 +17,21 @@ import { deleteToken, inTauri } from '../credentials.js';
 import { buildInbox, decisionWorkItem, urgentCount } from '../inbox.js';
 import { LiveBoard, type ConnectionState } from '../live-board.js';
 import { buildTimeline, type TimelineEntry } from '../timeline.js';
-import type { BoardItem, Discussion, GateAction, LocalCli, TaskEvent, ModelProvider, ProjectSummary, SetupChange, SetupSnapshot, WorkItemDetail } from '../types.js';
+import type { BoardItem, Conversation, GateAction, LocalCli, TaskEvent, ModelProvider, ProjectSummary, SetupChange, SetupSnapshot, WorkItemDetail } from '../types.js';
 import { blockedPlate, clearedPlate, intakePlate, looseSheet, plate, STATUS_NAMES, taskSheet, type PlateState } from './detail.js';
 import { callsign, esc, usd } from './dom.js';
 import { ICONS } from './icons.js';
 import { inboxStrip, miniStrip, taskStrip } from './strips.js';
 import { setupList, setupSheet, type SetupKind } from './setup.js';
 import { discussionLog, discussionSection } from './discussion.js';
-import { mergeDiscussionSnapshot, replyState, upsertMessage } from '../discussion.js';
+import {projectPlans} from './project-plans.js';
+import {inspectionForm,projectSuggestions} from './project-inspection.js';
+import { ConversationEditors, mergeDiscussionSnapshot, replyState, upsertMessage } from '../discussion.js';
 import { agentDraftForConnection, engineDraft, localImport, modelsForConnection, recommendRoles, ROLE_PRESETS, uniqueId, type SetupDraft } from '../local-setup.js';
 
-type View = 'inbox' | 'tasks' | 'setup';
+type View = 'inbox' | 'tasks' | 'setup' | 'project';
 type Selection = { kind: 'task'; id: string } | { kind: 'decision'; key: string } | { kind: 'new' }
+  | { kind: 'project'; id: string }
   | { kind: 'setup'; section: SetupKind; id?: string; draft?: SetupDraft };
 
 /** 任务列表的槽位：按状态分组，待人处理的排最前 */
@@ -50,6 +53,8 @@ export class App {
   private board: Board = { seq: 0, items: new Map() };
   private pending?: PendingDecisions;
   private decisions: Decision[] = [];
+  private reviews: Awaited<ReturnType<CoreClient['projectReviews']>> = {plans:[],suggestions:[]};
+  private reviewsError?: string;
   private projects: ProjectSummary[] = [];
   private spend?: { spentUsd: number; limitUsd: number | null };
   private connection: ConnectionState = { kind: 'connecting' };
@@ -72,9 +77,10 @@ export class App {
   private setupError?: string;
   private localCli?: LocalCli[];
   /** 已打开过的任务的讨论区；data 缺省表示正在读取 */
-  private discussions = new Map<string, { data?: Discussion; error?: string }>();
-  private discussionLoads = new Map<string, { events: Discussion['messages']; generation: number }>();
+  private discussions = new Map<string, { data?: Conversation; error?: string }>();
+  private discussionLoads = new Map<string, { events: Conversation['messages']; generation: number }>();
   private discussionGeneration = 0;
+  private readonly editors = new ConversationEditors();
   private discussionEventRevision = new Map<string, number>();
   /** 导入的连接保存后，「继续添加 Agent」要用的草稿 */
   private continueDraft?: SetupDraft;
@@ -114,7 +120,7 @@ export class App {
 
   /** 深链接与外部跳转：打开某个任务并让放行板可见 */
   focusTask(id: string): void {
-    if (this.view === 'setup') { this.view = 'inbox'; this.renderNav(); }
+    if (this.view === 'setup' || this.view === 'project') { this.view = 'inbox'; this.renderNav(); }
     this.select({ kind: 'task', id });
   }
 
@@ -143,16 +149,24 @@ export class App {
 
   /** 讨论区不在看板里：按事件合并消息；阶段变化可能改变「能否在讨论中出方案」，重新读取 */
   private onEvent(event: TaskEvent): void {
-    if (event.type === 'discussion.updated') {
+    if(event.type==='project_plan.updated' || event.type==='project_suggestion.updated') {
+      const projectId=event.type==='project_plan.updated'?event.payload.plan.projectId:event.payload.suggestion.projectId;
+      const id=`project:${projectId}`;
+      this.debounce('decisions',200,()=>void this.refreshDecisions());
+      if(this.discussions.has(id))void this.loadDiscussion(id);
+      return;
+    }
+    if (event.type === 'discussion.updated' || event.type === 'project_discussion.updated') {
       const { message } = event.payload;
-      this.discussionEventRevision.set(message.workItemId, (this.discussionEventRevision.get(message.workItemId) ?? 0) + 1);
-      const loading = this.discussionLoads.get(message.workItemId);
+      const id = event.type === 'project_discussion.updated' ? `project:${message.projectId}` : 'workItemId' in message ? message.workItemId : '';
+      this.discussionEventRevision.set(id, (this.discussionEventRevision.get(id) ?? 0) + 1);
+      const loading = this.discussionLoads.get(id);
       if (loading) loading.events.push(message);
-      const cached = this.discussions.get(message.workItemId);
+      const cached = this.discussions.get(id);
       if (!cached?.data) return;
       cached.data = { ...cached.data, messages: upsertMessage(cached.data.messages, message) };
-      this.renderDiscussion(message.workItemId);
-      if (message.artifactId) this.debounce(`discussion:${message.workItemId}`, 300, () => void this.loadDiscussion(message.workItemId));
+      this.renderDiscussion(id);
+      if ('artifactId' in message && message.artifactId) this.debounce(`discussion:${id}`, 300, () => void this.loadDiscussion(id));
     } else if (event.type === 'stage_task.updated' && this.discussions.has(event.payload.stageTask.workItemId)) {
       const id = event.payload.stageTask.workItemId;
       this.debounce(`discussion:${id}`, 300, () => void this.loadDiscussion(id));
@@ -165,7 +179,7 @@ export class App {
     const load = { generation: ++this.discussionGeneration, events: prior?.events ?? [] };
     this.discussionLoads.set(id, load);
     try {
-      const data = await this.client.discussion(id);
+      const data = id.startsWith('project:') ? await this.client.projectDiscussion(id.slice(8)) : await this.client.discussion(id);
       if (this.discussionLoads.get(id) !== load) return;
       this.discussions.set(id, { data: { ...data, messages: mergeDiscussionSnapshot(data.messages, load.events) } });
     } catch (error) {
@@ -182,58 +196,117 @@ export class App {
     const section = this.root.querySelector<HTMLElement>(`[data-discussion="${CSS.escape(id)}"]`);
     if (!section) return;
     const cached = this.discussions.get(id);
+    const editor=this.editors.get(id);
+    const plans=this.root.querySelector<HTMLElement>('[data-project-plans]');
+    if(plans && id.startsWith('project:')) {
+      const content=JSON.stringify(cached?.data?.plans??[]);
+      if(plans.dataset.content!==content){plans.innerHTML=projectPlans(cached?.data?.plans);plans.dataset.content=content;}
+    }
+    const suggestions=this.root.querySelector<HTMLElement>('[data-project-suggestions-slot]');
+    if(suggestions && id.startsWith('project:')) {
+      const content=JSON.stringify(cached?.data?.suggestions??[]);
+      if(suggestions.dataset.content!==content){suggestions.innerHTML=projectSuggestions(cached?.data?.suggestions);suggestions.dataset.content=content;}
+    }
     const log = section.querySelector<HTMLElement>('[data-discussion-log]');
     if (log) {
       // 原本就停在底部（或刚打开）时跟随新消息；往上翻看记录时不打断
       const list = log.querySelector<HTMLElement>('.discussion-log');
       const follow = !list || list.scrollTop + list.clientHeight >= list.scrollHeight - 40;
-      log.innerHTML = discussionLog(cached?.data, cached?.error);
+      log.innerHTML = discussionLog(cached?.data, cached?.error, id.startsWith('project:'));
       const next = log.querySelector<HTMLElement>('.discussion-log');
       if (next) next.scrollTop = follow ? next.scrollHeight : list!.scrollTop;
     }
     const send = section.querySelector<HTMLButtonElement>('[data-discussion-form] button[type=submit]');
     if (send) send.disabled = !cached?.data || replyState(cached.data.messages).kind === 'replying';
+    this.restoreEditor(id);
   }
 
-  private async sendDiscussion(form: HTMLFormElement): Promise<void> {
-    const id = form.closest<HTMLElement>('[data-discussion]')?.dataset.discussion;
-    const input = form.querySelector<HTMLTextAreaElement>('textarea[name=discussion]');
-    const error = form.querySelector<HTMLElement>('.discussion-error');
-    const send = form.querySelector<HTMLButtonElement>('button[type=submit]');
-    if (!id || !input || !error || !send) return;
-    const body = input.value.trim();
-    if (!body) return;
-    send.disabled = true; error.hidden = true;
-    const revision = this.discussionEventRevision.get(id) ?? 0;
-    try {
-      const message = await this.client.postDiscussion(id, body);
-      input.value = '';
-      const cached = this.discussions.get(id);
-      if (cached?.data && (this.discussionEventRevision.get(id) ?? 0) === revision) cached.data = { ...cached.data, messages: upsertMessage(cached.data.messages, message) };
-      this.renderDiscussion(id);
-    } catch (failure) {
-      error.textContent = `没有发出：${(failure as Error).message}`;
-      error.hidden = false;
-      send.disabled = false;
+  /** 输入与请求状态不绑 DOM，切项目、实时更新和宽度切换后仍可恢复。 */
+  private rememberEditor():void {
+    const section=this.root.querySelector<HTMLElement>('[data-discussion]');
+    if(!section)return;
+    const editor=this.editors.get(section.dataset.discussion!);
+    editor.draft=section.querySelector<HTMLTextAreaElement>('[name=discussion]')?.value??editor.draft;
+    const scope=this.root.querySelector<HTMLTextAreaElement>('[name=scope]');
+    if(scope)editor.scope=scope.value;
+    for(const plan of this.root.querySelectorAll<HTMLElement>('[data-project-plan]')) {
+      const note=plan.querySelector<HTMLTextAreaElement>('[name=planNote]');
+      if(note)editor.notes.set(plan.dataset.projectPlan!,note.value);
     }
+    const suggestions=this.root.querySelector<HTMLElement>('[data-project-suggestions-slot]');
+    if(suggestions)editor.selected=new Set([...suggestions.querySelectorAll<HTMLInputElement>('[name=suggestion]:checked')].map(input=>input.value));
+    const inspection=this.root.querySelector<HTMLDetailsElement>('.project-inspection');
+    if(inspection)editor.inspectionOpen=inspection.open;
   }
 
-  private async retryDiscussion(id: string): Promise<void> {
-    const revision = this.discussionEventRevision.get(id) ?? 0;
-    try {
-      const message = await this.client.retryDiscussion(id);
-      const cached = this.discussions.get(id);
-      if (cached?.data && (this.discussionEventRevision.get(id) ?? 0) === revision) cached.data = { ...cached.data, messages: upsertMessage(cached.data.messages, message) };
-    } catch (error) {
-      this.discussions.set(id, { ...this.discussions.get(id), error: (error as Error).message });
-      void this.loadDiscussion(id);
+  private restoreEditor(id:string):void {
+    const section=this.root.querySelector<HTMLElement>(`[data-discussion="${CSS.escape(id)}"]`);
+    if(!section)return;
+    const editor=this.editors.get(id),cached=this.discussions.get(id);
+    const input=section.querySelector<HTMLTextAreaElement>('[name=discussion]');
+    if(input && input.value!==editor.draft)input.value=editor.draft;
+    const busy=['send','inspection','retry'].some(action=>editor.pending.has(action)) || !cached?.data || replyState(cached.data.messages).kind==='replying';
+    const showError=(target:HTMLElement|null,action:string)=>{if(target){target.textContent=editor.errors.get(action)??'';target.hidden=!target.textContent;}};
+    for(const button of section.querySelectorAll<HTMLButtonElement>('[data-discussion-form] button,[data-discussion-retry]'))button.disabled=busy;
+    showError(section.querySelector('[data-discussion-form] .discussion-error'),'send');
+    if(!id.startsWith('project:'))return;
+    const scope=this.root.querySelector<HTMLTextAreaElement>('[name=scope]');
+    if(scope && scope.value!==editor.scope)scope.value=editor.scope;
+    const inspect=this.root.querySelector<HTMLButtonElement>('[data-inspection-form] button[type=submit]');if(inspect)inspect.disabled=busy;
+    const inspection=this.root.querySelector<HTMLDetailsElement>('.project-inspection');if(inspection)inspection.open=editor.inspectionOpen;
+    showError(this.root.querySelector('[data-inspection-form] .discussion-error'),'inspection');
+    for(const plan of this.root.querySelectorAll<HTMLElement>('[data-project-plan]')) {
+      const key=plan.dataset.projectPlan!,note=plan.querySelector<HTMLTextAreaElement>('[name=planNote]');
+      if(note && note.value!==(editor.notes.get(key)??''))note.value=editor.notes.get(key)??'';
+      for(const button of plan.querySelectorAll<HTMLButtonElement>('[data-plan-decision]'))button.disabled=editor.pending.has(`plan:${key}`);
+      showError(plan.querySelector('[data-plan-error]'),`plan:${key}`);
     }
+    for(const input of this.root.querySelectorAll<HTMLInputElement>('[name=suggestion]'))input.checked=editor.selected.has(input.value);
+    for(const button of this.root.querySelectorAll<HTMLButtonElement>('[data-suggestions-decision]'))button.disabled=editor.pending.has('suggestions');
+    showError(this.root.querySelector('[data-suggestions-error]'),'suggestions');
+  }
+
+  private async sendDiscussion(form:HTMLFormElement):Promise<void> {
+    const id=form.closest<HTMLElement>('[data-discussion]')?.dataset.discussion;
+    if(!id)return;
+    this.rememberEditor();const editor=this.editors.get(id),body=editor.draft.trim();
+    if(!body || !this.editors.begin(id,'send'))return;
+    this.restoreEditor(id);
+    const revision=this.discussionEventRevision.get(id)??0;
+    try {
+      const message=id.startsWith('project:')?await this.client.postProjectDiscussion(id.slice(8),body):await this.client.postDiscussion(id,body);
+      if(editor.draft.trim()===body)editor.draft='';
+      const cached=this.discussions.get(id);
+      if(cached?.data && (this.discussionEventRevision.get(id)??0)===revision)cached.data={...cached.data,messages:upsertMessage(cached.data.messages,message)};
+      this.editors.finish(id,'send');
+    }catch(error){this.editors.finish(id,'send',`没有发出：${(error as Error).message}`);}
+    this.renderDiscussion(id);
+  }
+
+  private async inspectProject(form:HTMLFormElement):Promise<void> {
+    const projectId=form.dataset.projectId!,id=`project:${projectId}`;
+    this.rememberEditor();const scope=this.editors.get(id).scope.trim();
+    if(!scope || !this.editors.begin(id,'inspection'))return;
+    this.restoreEditor(id);
+    try{await this.client.inspectProject(projectId,scope);await this.loadDiscussion(id);this.editors.finish(id,'inspection');}
+    catch(error){this.editors.finish(id,'inspection',`未开始巡检：${(error as Error).message}`);}
+    this.renderDiscussion(id);
+  }
+
+  private async retryDiscussion(id:string):Promise<void> {
+    if(!this.editors.begin(id,'retry'))return;
+    this.restoreEditor(id);
+    try{
+      if(id.startsWith('project:'))await this.client.retryProjectDiscussion(id.slice(8));else await this.client.retryDiscussion(id);
+      await this.loadDiscussion(id);this.editors.finish(id,'retry');
+    }catch(error){this.editors.finish(id,'retry');this.discussions.set(id,{...this.discussions.get(id),error:(error as Error).message});}
     this.renderDiscussion(id);
   }
 
   private onConnection(state: ConnectionState): void {
     this.connection = state;
     if (state.kind === 'live' && this.selection?.kind === 'task' && this.discussions.has(this.selection.id)) void this.loadDiscussion(this.selection.id);
+    if (state.kind === 'live' && this.selection?.kind === 'project') void this.loadDiscussion(`project:${this.selection.id}`);
     if (state.kind === 'live' && this.projects.length === 0) {
       void this.loadProjects().then(() => { this.renderNav(); this.renderList(); void this.refreshUsage(); });
     }
@@ -248,7 +321,11 @@ export class App {
 
   private async refreshDecisions(): Promise<void> {
     try {
-      this.pending = await this.client.pendingDecisions(this.projects.filter(p => p.issues).map(p => p.id));
+      const [pending, reviews] = await Promise.allSettled([this.client.pendingDecisions(this.projects.filter(p => p.issues).map(p => p.id)),this.client.projectReviews()]);
+      if (pending.status === 'rejected') throw pending.reason;
+      this.pending = pending.value;
+      if (reviews.status === 'fulfilled') { this.reviews = reviews.value; this.reviewsError = undefined; }
+      else this.reviewsError = `项目方案与巡检待审事项未能读取：${(reviews.reason as Error).message}。请确认核心已更新；原任务审批仍可使用。`;
       this.decisions = toDecisions(this.pending, this.board, id => this.projectName(id));
       if (!this.landed && !this.selection && this.view === 'inbox' && !this.compact) {
         this.landed = true;
@@ -303,8 +380,11 @@ export class App {
 
   private select(selection: Selection): void {
     this.connectionDiagnostics.cancelAll();
+    if (this.view === 'project' && selection.kind !== 'project') this.view = 'tasks';
     this.selection = selection;
     this.stacked = true;
+    if (selection.kind === 'project') { this.view='project'; this.project = selection.id; void this.loadDiscussion(`project:${selection.id}`); }
+    this.renderNav();
     if (selection.kind === 'task') {
       const item = this.board.items.get(selection.id);
       if (item && !this.details.has(selection.id)) {
@@ -326,7 +406,11 @@ export class App {
     if (view === 'setup') {
       this.selection = { kind: 'setup', section: 'overview' };
       void this.loadSetup();
-    } else if (this.selection?.kind === 'setup') this.selection = undefined;
+    } else if (view === 'project') {
+      const id = this.project ?? this.projects[0]?.id;
+      this.selection = id ? { kind:'project',id } : undefined;
+      if (id) void this.loadDiscussion(`project:${id}`);
+    } else if (this.selection?.kind === 'setup' || this.selection?.kind === 'project') this.selection = undefined;
     this.renderNav();
     this.renderList();
     this.renderPane();
@@ -369,7 +453,7 @@ export class App {
   private renderNav(): void {
     const nav = this.root.querySelector<HTMLElement>('.nav');
     if (!nav) return;
-    const urgent = urgentCount(buildInbox(this.decisions, this.board));
+    const urgent = urgentCount(buildInbox(this.decisions, this.board)) + this.reviews.plans.length;
     const counts = (projectId: string) => {
       const items = [...this.board.items.values()].filter(item => item.projectId === projectId);
       return { running: items.filter(item => item.status === 'running').length, attention: items.filter(item => item.status === 'needs_attention').length };
@@ -379,6 +463,7 @@ export class App {
       <nav class="nav-main">
         <button type="button" class="nav-item${this.view === 'inbox' ? ' is-active' : ''}" data-view="inbox">${ICONS.inbox}<span>待我决定</span>${urgent ? `<span class="badge">${urgent}</span>` : ''}</button>
         <button type="button" class="nav-item${this.view === 'tasks' ? ' is-active' : ''}" data-view="tasks">${ICONS.strips}<span>任务</span></button>
+        <button type="button" class="nav-item${this.view === 'project' ? ' is-active' : ''}" data-view="project">${ICONS.strips}<span>项目对话</span></button>
         <button type="button" class="nav-item${this.view === 'setup' ? ' is-active' : ''}" data-view="setup">${ICONS.settings}<span>接入</span></button>
       </nav>
       <div class="nav-section">
@@ -421,6 +506,11 @@ export class App {
     const shell = this.root.querySelector<HTMLElement>('.shell')!;
     shell.classList.toggle('is-stacked', this.compact && this.stacked && Boolean(this.selection));
     shell.classList.toggle('is-flow', this.view === 'tasks' && this.tasksMode === 'flow');
+    if (this.view === 'project') {
+      head.innerHTML = '<h1 class="bay-title">项目对话</h1>';
+      body.innerHTML = this.projects.map(project => `<button type="button" class="setup-row" data-project-chat="${esc(project.id)}"><span class="setup-row-name">${esc(project.name)}</span><span class="setup-row-detail">讨论目标与下一步工作</span></button>`).join('') || '<p class="empty-text">请先在接入中添加项目。</p>';
+      return;
+    }
     if (this.view === 'setup') {
       head.innerHTML = `<h1 class="bay-title">接入配置</h1><div class="bay-tools">${this.setupData?.restartRequired ? '<span class="setup-pending">待重启生效</span>' : ''}</div>`;
       body.classList.remove('is-flow');
@@ -453,7 +543,9 @@ export class App {
 
   private inboxHtml(): string {
     const groups = buildInbox(this.decisions, this.board, this.project);
-    if (groups.length === 0) {
+    const projects = this.projects.filter(project=>(!this.project || project.id===this.project) && (this.reviews.plans.some(p=>p.projectId===project.id) || this.reviews.suggestions.some(s=>s.projectId===project.id)));
+    const reviews = (this.reviewsError ? `<p class="empty-text" role="status">${esc(this.reviewsError)}</p>` : '') + (projects.length ? `<section class="slot"><h2 class="slot-title">项目方案与巡检</h2>${projects.map(project=>`<button type="button" class="setup-row" data-project-chat="${esc(project.id)}"><span class="setup-row-name">${esc(project.name)}</span><span class="setup-row-detail">${this.reviews.plans.filter(p=>p.projectId===project.id).length} 个待审方案 · ${this.reviews.suggestions.filter(s=>s.projectId===project.id).length} 条巡检建议</span></button>`).join('')}</section>` : '');
+    if (groups.length === 0 && !reviews) {
       const running = [...this.board.items.values()].filter(item => item.status === 'running' && (!this.project || item.projectId === this.project));
       return `<div class="empty">
         <p class="empty-title">没有需要你决定的事</p>
@@ -461,7 +553,7 @@ export class App {
       </div>${running.length ? `<section class="slot"><h2 class="slot-title">进行中<span class="count">${running.length}</span></h2>${running.map(item => taskStrip(item, this.projectName(item.projectId), { selected: this.selectedKey() === `task:${item.id}` })).join('')}</section>` : ''}`;
     }
     const seen = new Set<string>();
-    return groups.map(group => {
+    return reviews + groups.map(group => {
       const strips = group.entries.map(entry => {
         const workItemId = entry.kind === 'blocked' ? entry.item.id : decisionWorkItem(entry.decision);
         // 同一任务的多项决定只出一张进程单，其余在放行板里排队
@@ -517,12 +609,21 @@ export class App {
   }
 
   private renderPane(): void {
+    this.rememberEditor();
     const scroll = this.root.querySelector<HTMLElement>('.sheet-slot');
     const scroller = this.root.querySelector<HTMLElement>('.pane-scroll');
     if (!scroll || !scroller) return;
     const selection = this.selection;
     const back = this.compact;
     this.root.querySelector('.pane')?.classList.toggle('is-loose', selection?.kind === 'decision');
+    if (this.view === 'project') {
+      if (selection?.kind !== 'project') { scroll.innerHTML = looseSheet('选择一个项目', '项目对话与每个工作项的讨论分别保存。', back); this.renderPlate(); return; }
+      const id = `project:${selection.id}`;
+      const cached = this.discussions.get(id);
+      scroll.innerHTML = `<div class="sheet"><header class="sheet-head paper-buff"><h1 class="sheet-title">${esc(this.projectName(selection.id))}</h1><p class="setup-note">与产品经理讨论项目；回复按项目预算计费，代码查看只读。</p></header>${discussionSection(id, cached?.data, cached?.error, true)}${inspectionForm(selection.id, !cached?.data || replyState(cached.data.messages).kind==='replying')}<div data-project-suggestions-slot>${projectSuggestions(cached?.data?.suggestions)}</div><div data-project-plans>${projectPlans(cached?.data?.plans)}</div></div>`;
+      this.restoreEditor(id);
+      this.renderPlate(); return;
+    }
     if (this.view === 'setup') {
       const chosen = selection?.kind === 'setup' ? selection : { kind: 'setup' as const, section: 'overview' as const };
       if (!this.setupData) {
@@ -569,6 +670,7 @@ export class App {
           input.setSelectionRange(kept.start, kept.end);
           if (kept.focused) input.focus({ preventScroll: true });
         }
+        this.restoreEditor(selection.id);
         scroller.scrollTop = sameTask ? keep : 0;
       }
       this.renderPlate();
@@ -636,8 +738,8 @@ export class App {
 
   private paneIdle(): string {
     const groups = buildInbox(this.decisions, this.board, this.project);
-    const urgent = urgentCount(groups);
-    const suggestions = groups.find(group => group.key === 'candidate')?.entries.length ?? 0;
+    const urgent = urgentCount(groups)+this.reviews.plans.filter(plan=>!this.project||plan.projectId===this.project).length;
+    const suggestions = (groups.find(group => group.key === 'candidate')?.entries.length ?? 0)+this.reviews.suggestions.filter(s=>!this.project||s.projectId===this.project).length;
     const running = this.visibleItems().filter(item => item.status === 'running').length;
     const title = urgent ? `${urgent} 件事等你处理` : suggestions ? `没有紧急的事，建议区有 ${suggestions} 条待看` : '没有等你处理的事';
     return `<div class="idle">
@@ -714,12 +816,14 @@ export class App {
         if (result) result.textContent = '';
       }
       this.rememberNote(event.target as HTMLTextAreaElement);
+      this.rememberEditor();
     });
     this.root.addEventListener('keydown', event => {
       const input = event.target as HTMLInputElement;
       if (event.key === 'Enter' && ['manualModel', 'modelSearch'].includes(input.name)) { event.preventDefault(); if (input.name === 'manualModel') this.connectionDiagnostics.addModel(input.closest<HTMLFormElement>('form')!); }
     });
-    this.root.addEventListener('change', event => this.onSetupChange(event.target as HTMLInputElement));
+    this.root.addEventListener('change', event => {this.rememberEditor();this.onSetupChange(event.target as HTMLInputElement);});
+    this.root.addEventListener('toggle',()=>this.rememberEditor(),true);
     window.addEventListener('keydown', event => this.onKey(event));
   }
 
@@ -762,6 +866,29 @@ export class App {
     const hit = <T extends HTMLElement>(selector: string) => target.closest<T>(selector);
     const view = hit('[data-view]');
     if (view) return this.setView(view.dataset.view as View);
+    const projectChat = hit('[data-project-chat]');
+    if (projectChat) return this.select({kind:'project',id:projectChat.dataset.projectChat!});
+    const suggestionDecision=hit<HTMLButtonElement>('[data-suggestions-decision]');
+    if(suggestionDecision && this.selection?.kind==='project') {
+      this.rememberEditor();const projectId=this.selection.id,id=`project:${projectId}`,editor=this.editors.get(id),ids=[...editor.selected];
+      if(!ids.length){editor.errors.set('suggestions','请先选择建议。');this.restoreEditor(id);return;}
+      if(!this.editors.begin(id,'suggestions'))return;
+      this.restoreEditor(id);
+      try{await this.client.decideSuggestions(projectId,ids,suggestionDecision.dataset.suggestionsDecision as 'accepted'|'rejected');this.editors.finish(id,'suggestions');await this.loadDiscussion(id);}
+      catch(error){this.editors.finish(id,'suggestions',(error as Error).message);}
+      this.renderDiscussion(id);return;
+    }
+    const planDecision=hit<HTMLButtonElement>('[data-plan-decision]');
+    if(planDecision) {
+      this.rememberEditor();const section=planDecision.closest<HTMLElement>('[data-project-plan]')!,projectId=section.dataset.projectId!,key=section.dataset.projectPlan!,id=`project:${projectId}`,editor=this.editors.get(id),action=`plan:${key}`;
+      const decision=planDecision.dataset.planDecision as 'approved'|'rejected'|'changes_requested',note=editor.notes.get(key)?.trim();
+      if(decision==='changes_requested'&&!note){editor.errors.set(action,'请填写需要修改的内容。');this.restoreEditor(id);return;}
+      if(!this.editors.begin(id,action))return;
+      this.restoreEditor(id);
+      try{await this.client.decideProjectPlan(projectId,key,Number(section.dataset.version),decision,note);this.editors.finish(id,action);await this.loadDiscussion(id);}
+      catch(error){this.editors.finish(id,action,(error as Error).message);}
+      this.renderDiscussion(id);return;
+    }
     const retry = hit('[data-discussion-retry]');
     if (retry) {
       const id = retry.closest<HTMLElement>('[data-discussion]')?.dataset.discussion;
@@ -807,6 +934,10 @@ export class App {
     const project = hit('[data-project]');
     if (project) {
       this.project = project.dataset.project || undefined;
+      if (this.view === 'project') {
+        const id = this.project ?? this.projects[0]?.id;
+        if (id) return this.select({kind:'project',id});
+      }
       this.renderNav();
       this.renderList();
       if (!this.selection) this.renderPane();
@@ -860,6 +991,7 @@ export class App {
     event.preventDefault();
     if (form.matches('[data-setup-form]')) return this.saveSetup(form);
     if (form.matches('[data-compose]')) return this.publish(form);
+    if (form.matches('[data-inspection-form]')) return this.inspectProject(form);
     if (form.matches('[data-discussion-form]')) return this.sendDiscussion(form);
     if (form.matches('[data-plate]') && form.dataset.plate!.startsWith('clarification:')) return this.decide(form.dataset.plate!, 'answer', form);
   }

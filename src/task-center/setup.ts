@@ -48,8 +48,8 @@ export function parseRepository(value: string): RepoRef {
 }
 
 /** 任务和收录状态都绑定仓库身份，不能随项目编辑转移。 */
-export function projectHasHistory(store: Pick<TaskStore, 'listWorkItems' | 'listCandidates' | 'intakeCursor' | 'getIntakeState'>, projectId: string): boolean {
-  return store.listWorkItems(projectId).length > 0 || store.listCandidates({ projectId }).length > 0
+export function projectHasHistory(store: Pick<TaskStore, 'listWorkItems' | 'listCandidates' | 'intakeCursor' | 'getIntakeState'> & Partial<Pick<TaskStore,'listProjectDiscussion'>>, projectId: string): boolean {
+  return (store.listProjectDiscussion?.(projectId).length ?? 0) > 0 || store.listWorkItems(projectId).length > 0 || store.listCandidates({ projectId }).length > 0
     || Boolean(store.intakeCursor(projectId) || store.getIntakeState(projectId));
 }
 
@@ -149,7 +149,7 @@ export class SetupService {
       const repoChanged = Boolean(old?.repository) !== Boolean(repo) || Boolean(old?.repository && repo &&
         (old.repository.owner.toLowerCase() !== repo.owner.toLowerCase() || old.repository.repo.toLowerCase() !== repo.repo.toLowerCase()));
       if (old && this.hasProjectHistory(old.id) && (resolve(change.project.workspaceDir) !== old.workspaceDir || repoChanged)) {
-        throw new SetupError(409, '该项目已有任务或收录记录，不能更换其仓库或工作区；请添加新项目，保留原记录归属');
+        throw new SetupError(409, '该项目已有任务或收录记录，或已有项目对话，不能更换其仓库或工作区；请添加新项目，保留原记录归属');
       }
       if (change.project.issuesEnabled && !repo) throw new SetupError(400, '启用 Issue 收录前请先配置 GitHub 仓库');
       next.disabledIssues ??= {};

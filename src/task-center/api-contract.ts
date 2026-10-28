@@ -10,6 +10,8 @@ import { ClassificationSchema } from './classifier.js';
 import { IssueScoreSchema } from './intake.js';
 import { STAGE_TEMPLATE_IDS, WORK_ITEM_TEMPLATES } from './templates.js';
 import { ConnectionDiagnosticsSchema } from './connection-diagnostics.js';
+import { ProjectPlanInputSchema } from './project-plans.js';
+import { InspectionSuggestionsSchema } from './project-inspection.js';
 import { SetupChangeSchema } from './setup.js';
 
 /** 所有错误响应的统一结构 */
@@ -53,6 +55,8 @@ export const WorkItemSchema = z.object({
   title: z.string(),
   goal: z.string(),
   background: z.string().optional(),
+  projectPlanId: z.string().optional(),
+  dependencies: z.array(z.string()).optional(),
   status: z.enum(['pending', 'running', 'needs_attention', 'completed', 'failed']),
   classification: ClassificationSchema.optional().describe('分类 Agent 的结论（仅供参考，模板由核心按规则确定）'),
   pullRequest: z.object({
@@ -187,6 +191,22 @@ export const DiscussionMessageSchema = z.object({
   createdAt: z.string(),
   updatedAt: z.string(),
 }).meta({ id: 'DiscussionMessage' });
+
+export const ProjectDiscussionMessageSchema = DiscussionMessageSchema.omit({ workItemId: true, artifactId: true }).extend({inspection:z.boolean().optional(),inspectionCommit:z.string().optional()}).meta({ id: 'ProjectDiscussionMessage' });
+export const ProjectPlanSchema = z.object({ ...ProjectPlanInputSchema.shape, id:z.string(),projectId:z.string(),messageId:z.string(),version:z.number().int(),
+  status:z.enum(['pending','approved','rejected','changes_requested','superseded']),workItems:z.record(z.string(),z.string()),createdAt:z.string(),decidedAt:z.string().optional(),decidedBy:z.string().optional(),decisionNote:z.string().optional() }).meta({id:'ProjectPlan'});
+export const ProjectPlanDecisionSchema = z.object({version:z.number().int().positive(),decision:z.enum(['approved','rejected','changes_requested']),note:z.string().trim().max(4000).optional()}).strict().superRefine((input,ctx)=>{
+  if(input.decision==='changes_requested'&&!input.note)ctx.addIssue({code:'custom',path:['note'],message:'请填写需要修改的内容'});
+}).meta({id:'ProjectPlanDecision'});
+export const ProjectSuggestionSchema = InspectionSuggestionsSchema.shape.suggestions.element.extend({
+  id:z.string(),projectId:z.string(),messageId:z.string(),commit:z.string(),status:z.enum(['proposed','accepted','rejected']),
+  workItemId:z.string().optional(),createdAt:z.string(),decidedAt:z.string().optional(),
+}).meta({id:'ProjectSuggestion'});
+export const ProjectInspectionSchema = z.object({scope:z.string().trim().min(1).max(4000)}).strict().meta({id:'ProjectInspection'});
+export const ProjectSuggestionsDecisionSchema = z.object({ids:z.array(z.string().min(1)).min(1).max(20),decision:z.enum(['accepted','rejected'])}).strict().meta({id:'ProjectSuggestionsDecision'});
+export const ProjectReviewsSchema = z.object({plans:z.array(ProjectPlanSchema),suggestions:z.array(ProjectSuggestionSchema)}).meta({id:'ProjectReviews'});
+export const ProjectSuggestionsSchema = z.object({suggestions:z.array(ProjectSuggestionSchema)}).meta({id:'ProjectSuggestions'});
+export const ProjectDiscussionSchema = z.object({ messages: z.array(ProjectDiscussionMessageSchema), plans:z.array(ProjectPlanSchema), suggestions:z.array(ProjectSuggestionSchema) }).meta({ id: 'ProjectDiscussion' });
 
 /** 工作项讨论区 */
 export const DiscussionSchema = z.object({
@@ -414,6 +434,9 @@ export const TaskEventSchema = z.discriminatedUnion('type', [
   z.object({ seq: z.number().int(), type: z.literal('gate.updated'), createdAt: z.string(), payload: z.object({ gate: GateApprovalSchema }) }),
   z.object({ seq: z.number().int(), type: z.literal('artifact.updated'), createdAt: z.string(), payload: z.object({ artifact: ProductArtifactSchema }) }),
   z.object({ seq: z.number().int(), type: z.literal('discussion.updated'), createdAt: z.string(), payload: z.object({ message: DiscussionMessageSchema }) }),
+  z.object({ seq: z.number().int(), type: z.literal('project_discussion.updated'), createdAt: z.string(), payload: z.object({ message: ProjectDiscussionMessageSchema }) }),
+  z.object({seq:z.number().int(),type:z.literal('project_suggestion.updated'),createdAt:z.string(),payload:z.object({suggestion:ProjectSuggestionSchema})}),
+  z.object({ seq: z.number().int(), type: z.literal('project_plan.updated'), createdAt: z.string(), payload: z.object({ plan:ProjectPlanSchema }) }),
   z.object({ seq: z.number().int(), type: z.literal('candidate.updated'), createdAt: z.string(), payload: z.object({ candidate: IssueCandidateSchema }) }),
   z.object({ seq: z.number().int(), type: z.literal('work_item.controlled'), createdAt: z.string(), payload: z.object({ workItemId: z.string(), stageId: z.string(), attempt: z.number().int(), action: z.enum(['retry', 'stop']), actor: z.string(), note: z.string().optional() }) }),
   z.object({ seq: z.number().int(), type: z.literal('intake.updated'), createdAt: z.string(), payload: z.object({ intake: IntakeStateSchema }) }),
@@ -434,7 +457,7 @@ export const ResetEventSchema = z.object({
 /** 写入 components.schemas 的全部结构，顺序即文档中的顺序 */
 const SCHEMAS = [
   ConnectionDiagnosticsSchema, ConnectionDiagnosticsResultSchema, SetupChangeSchema, SetupSnapshotSchema, RepositoryCheckSchema, RepositoryCheckResultSchema,
-  DiscussionMessageSchema, DiscussionSchema, DiscussionPostSchema,
+  DiscussionMessageSchema, DiscussionSchema, DiscussionPostSchema, ProjectDiscussionMessageSchema, ProjectDiscussionSchema,ProjectPlanSchema,ProjectPlanDecisionSchema,ProjectSuggestionSchema,ProjectInspectionSchema,ProjectSuggestionsDecisionSchema,ProjectReviewsSchema,ProjectSuggestionsSchema,
   WorkItemControlSchema, WorkItemControlsSchema, ErrorSchema, NewWorkItemSchema, WorkItemSchema, StageTaskSchema, WorkItemDetailSchema,
   ProjectSummarySchema, SnapshotSchema, ProjectUsageSchema, StageLogSchema, TokenSchema,
   EscalationSchema, NetworkDenialSchema, EscalationDecisionSchema, GateApprovalSchema, GateDecisionSchema,
@@ -451,7 +474,7 @@ const errors = {
   401: { description: '缺少或无效的管理员令牌', ...json('Error') },
 };
 
-const REQUEST_SCHEMAS = new Set<z.ZodType>([ConnectionDiagnosticsSchema, DiscussionPostSchema, SetupChangeSchema, RepositoryCheckSchema, WorkItemControlSchema, NewWorkItemSchema, EscalationDecisionSchema, GateDecisionSchema, ClarificationAnswerSchema, CandidateDecisionSchema, ThresholdConfirmSchema]);
+const REQUEST_SCHEMAS = new Set<z.ZodType>([ProjectInspectionSchema,ProjectSuggestionsDecisionSchema,ProjectPlanDecisionSchema, ConnectionDiagnosticsSchema, DiscussionPostSchema, SetupChangeSchema, RepositoryCheckSchema, WorkItemControlSchema, NewWorkItemSchema, EscalationDecisionSchema, GateDecisionSchema, ClarificationAnswerSchema, CandidateDecisionSchema, ThresholdConfirmSchema]);
 
 function componentSchemas(): Record<string, unknown> {
   // Requests are described as clients send them (defaults optional), responses as the core returns them.
@@ -680,6 +703,27 @@ export function buildOpenApiDocument(version: string): Record<string, unknown> {
           responses: { 202: { description: '已收下的消息（回复中）', ...json('DiscussionMessage') }, ...errors, 404: { description: '不存在', ...json('Error') }, 409: { description: '正在回复上一条', ...json('Error') }, 503: { description: '核心未启用讨论区', ...json('Error') } },
         },
       },
+      '/api/v1/projects/{id}/discussion': {
+        get: { summary: '项目总对话，与工作项讨论隔离', parameters: [{ name: 'id', in: 'path', required: true, schema: { type: 'string' } }],
+          responses: { 200: { description: '项目消息', ...json('ProjectDiscussion') }, 401: errors[401], 404: { description: '项目不存在', ...json('Error') } } },
+        post: { summary: '在项目总对话中发言，按项目预算回复', parameters: [{ name: 'id', in: 'path', required: true, schema: { type: 'string' } }],
+          requestBody: { required: true, ...json('DiscussionPost') }, responses: { 202: { description: '已收下的消息', ...json('ProjectDiscussionMessage') }, ...errors,
+            404: { description: '项目不存在', ...json('Error') }, 409: { description: '正在回复', ...json('Error') }, 503: { description: '未启用讨论', ...json('Error') } } },
+      },
+      '/api/v1/projects/{id}/discussion/retry': { post: { summary: '重试项目最近一条失败回复',
+        parameters: [{ name: 'id', in: 'path', required: true, schema: { type: 'string' } }],
+        responses: { 202: { description: '等待回复的消息', ...json('ProjectDiscussionMessage') }, ...errors, 404: { description: '项目不存在', ...json('Error') },
+          409: { description: '没有失败消息或正在回复', ...json('Error') }, 503: { description: '未启用讨论', ...json('Error') } } } },
+      '/api/v1/project-reviews': {get:{summary:'全部已配置项目的待审方案与巡检建议',responses:{200:{description:'待审事项',...json('ProjectReviews')},401:errors[401]}}},
+      '/api/v1/projects/{id}/inspection': {post:{summary:'管理员主动发起只读巡检，按项目预算计费',
+        parameters:[{name:'id',in:'path',required:true,schema:{type:'string'}}],requestBody:{required:true,...json('ProjectInspection')},
+        responses:{202:{description:'巡检消息',...json('ProjectDiscussionMessage')},...errors,404:{description:'项目不存在',...json('Error')},409:{description:'已有回复进行中',...json('Error')},503:{description:'未启用讨论',...json('Error')}}}},
+      '/api/v1/projects/{id}/suggestions/decision': {post:{summary:'挑选巡检建议转需求或拒绝，批量原子且幂等',
+        parameters:[{name:'id',in:'path',required:true,schema:{type:'string'}}],requestBody:{required:true,...json('ProjectSuggestionsDecision')},
+        responses:{200:{description:'已处理建议',...json('ProjectSuggestions')},...errors,404:{description:'项目或建议不存在',...json('Error')},409:{description:'建议已处理',...json('Error')}}}},
+      '/api/v1/projects/{id}/plans/{planId}/decision': {post:{summary:'审核指定版本项目方案，批准时幂等创建任务与依赖',
+        parameters:[{name:'id',in:'path',required:true,schema:{type:'string'}},{name:'planId',in:'path',required:true,schema:{type:'string'}}],
+        requestBody:{required:true,...json('ProjectPlanDecision')},responses:{200:{description:'审核结果',...json('ProjectPlan')},...errors,404:{description:'方案不存在',...json('Error')},409:{description:'版本或状态已变化',...json('Error')}}}},
       '/api/v1/work-items/{id}/discussion/retry': {
         post: {
           summary: '重新回复最近一条回复失败的消息',
