@@ -62,7 +62,7 @@ export class ConnectionDiagnosticsUi {
     if (list) list.innerHTML = diagnosticsRows(state.catalog, this.selected(form), priced, state.results, form.querySelector<HTMLInputElement>('[name=modelSearch]')?.value ?? '');
     if (result) result.textContent = state.message;
     for (const button of form.querySelectorAll<HTMLButtonElement>('[data-diagnostic-action], [data-diagnostic-add], button[type=submit]')) button.disabled = state.busy || form.dataset.saving === 'true';
-    const blocked = state.results.some(result => ['blocked', 'unmeterable'].includes(result.kind));
+    const blocked = state.results.some(result => result.reservationExceeded || ['blocked', 'unmeterable'].includes(result.kind));
     const recovery = form.querySelector<HTMLElement>('[data-diagnostic-recovery]'); if (recovery) recovery.hidden = !blocked;
     const confirmation = form.querySelector<HTMLInputElement>('[name=confirmUnblock]'); if (confirmation && !blocked) confirmation.checked = false;
     const unblock = form.querySelector<HTMLButtonElement>('[data-diagnostic-unblock]');
@@ -101,7 +101,7 @@ export class ConnectionDiagnosticsUi {
     const projectId = form.querySelector<HTMLSelectElement>('[name=diagnosticProject]')?.value;
     const provider = form.querySelector<HTMLSelectElement>('[name=provider]')?.value;
     if (!projectId || !provider) return;
-    if (!state.results.some(result => ['blocked', 'unmeterable'].includes(result.kind)) || !form.querySelector<HTMLInputElement>('[name=confirmUnblock]')?.checked) return;
+    if (!state.results.some(result => result.reservationExceeded || ['blocked', 'unmeterable'].includes(result.kind)) || !form.querySelector<HTMLInputElement>('[name=confirmUnblock]')?.checked) return;
     const generation = state.generation;
     try {
       await this.client.unblockModels(projectId, provider);

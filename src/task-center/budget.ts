@@ -5,7 +5,7 @@
  * 1. 已发生费用持久化在 model_usage 表（微美元整数），按项目 / 全局求和；
  * 2. 在途调用的「预留额」只保存在内存：核心重启时在途调用随进程一起中断，预留自然作废；
  * 3. 发起调用前同步检查「已用 + 已预留 + 本次预留 ≤ 上限」，单线程下检查与预留是原子的；
- * 4. 出现「成功响应却没有用量」时封禁该项目的该厂商，直到管理员确认解除。
+ * 4. 成功响应无用量或实费超出预留时封禁该项目的该厂商，直到管理员确认解除。
  */
 import type { DatabaseSync } from 'node:sqlite';
 import type { ModelProvider, ProjectConfig, TaskCenterConfig } from './config.js';
@@ -53,7 +53,7 @@ export interface ProjectBudgetSummary {
   /** 剩余额度 = 上限 - 已用 - 已预留；未配置预算时为 null */
   remainingUsd: number | null;
   global: { limitUsd: number | null; spentUsd: number; reservedUsd: number };
-  /** 因无法计量被封禁的厂商 */
+  /** 因用量缺失或预留失准被封禁的厂商 */
   blocks: Array<{ provider: ModelProvider; reason: string; createdAt: string }>;
   /** 最近的调用记录（新的在前） */
   recent: Array<Omit<UsageRecord, 'usage' | 'costMicros'> & NormalizedUsage & { costUsd: number; createdAt: string }>;
@@ -140,7 +140,20 @@ export class BudgetLedger {
     return this.reservations.get(reservationId)?.micros ?? 0;
   }
 
-  /** 封禁某项目的某厂商（出现无法计量的响应时调用） */
+  /**
+   * 使用已有账本恢复输入预留下限，旧记录无需迁移。缓存读写也是输入，不能只看 input_tokens。
+   * 历史账本没有连接身份，因此在同项目/厂商/模型间共用最高值，不假定可归属某个上游。
+   * 估算和无法计量的记录不作为实测；价格仍用本次连接的配置，不复用旧费用。
+   */
+  observedInputTokens(projectId: string, provider: ModelProvider, model: string): number {
+    const row = this.db.prepare(`
+      SELECT COALESCE(MAX(input_tokens + cache_read_tokens + cache_write_tokens), 0) AS tokens
+      FROM model_usage WHERE project_id = ? AND provider = ? AND model = ? AND metering = 'metered'
+    `).get(projectId, provider, model) as { tokens: number };
+    return row.tokens;
+  }
+
+  /** 封禁某项目的某厂商（用量缺失或预留失准时调用） */
   block(projectId: string, provider: ModelProvider, reason: string): void {
     this.db.prepare(`
       INSERT INTO model_blocks (project_id, provider, reason, created_at) VALUES (?, ?, ?, ?)

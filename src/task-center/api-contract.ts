@@ -396,7 +396,7 @@ export const ProjectUsageSchema = z.object({
     provider: z.enum(['anthropic', 'openai']),
     reason: z.string(),
     createdAt: z.string(),
-  })).describe('因响应无法计量而暂停的厂商，需管理员确认后解除'),
+  })).describe('因响应无法计量或费用超出预留而暂停的厂商，需管理员确认后解除'),
   recent: z.array(z.object({
     projectId: z.string(),
     workItemId: z.string().optional(),
@@ -524,7 +524,7 @@ export function buildOpenApiDocument(version: string): Record<string, unknown> {
       },
       '/api/v1/projects/{id}/model-blocks/{provider}': {
         delete: {
-          summary: '确认后解除某厂商的「无法计量」封禁',
+          summary: '确认后解除某厂商的计量或预留异常封禁',
           parameters: [
             { name: 'id', in: 'path', required: true, schema: { type: 'string' } },
             { name: 'provider', in: 'path', required: true, schema: { type: 'string', enum: ['anthropic', 'openai'] } },

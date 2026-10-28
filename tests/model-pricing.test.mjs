@@ -110,7 +110,13 @@ test('legacy prices and usage retain their original cache-write billing', () => 
 });
 
 test('budget reservation includes the higher one-hour cache-write price', () => {
-  assert.equal(reservationMicros(300, 50, price), 1800);
+  assert.equal(reservationMicros(300, 50, price), 3400);
   const { cacheWrite1hPerMTok, ...legacy } = price;
-  assert.equal(reservationMicros(300, 50, legacy), 1500);
+  assert.equal(reservationMicros(300, 50, legacy), 2500);
+});
+
+test('reservation covers byte-heavy text, the observed total input floor and the most expensive cache tier', () => {
+  assert.equal(reservationMicros(100, 16, price, 8641), 69_448);
+  assert.equal(reservationMicros(9000, 16, price, 8641), 72_320, 'a larger request still raises the reservation');
+  assert.equal(reservationMicros(100, 16, { ...price, cacheReadPerMTok: 12 }, 8641), 104_012);
 });

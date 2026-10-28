@@ -96,3 +96,14 @@ test('probe result explains cache charges and distinguishes actual fee from rese
  const html=diagnosticsRows(['m'],['m'],new Set(['m']),[{model:'m',ok:false,kind:'budget',message:'实费超出预留，已停止本批',latencyMs:2705,costUsd:0.034596,reservedUsd:0.000296,reservationExceeded:true,metering:'metered',usage:{inputTokens:4,outputTokens:4,cacheReadTokens:0,cacheWriteTokens:8637}}]);
  assert.match(html,/费用 \$0\.034596/);assert.match(html,/预留 \$0\.000296/);assert.match(html,/缓存写 8637/);assert.match(html,/缓存读 0/);assert.match(html,/按上游用量计费/);assert.match(html,/未通过/);
 });
+
+test('reservation overrun shows recovery immediately and requires confirmation without auto-probing',async t=>{
+ const {form,confirmation,recovery,unblock,status}=formFixture(t);let probes=0,unblocks=0;
+ const ui=new ConnectionDiagnosticsUi({connectionDiagnostics:async()=>{probes++;return {ok:false,message:'超额后暂停',latencyMs:1,
+   results:[{model:'m',ok:false,kind:'budget',reservationExceeded:true,message:'超出预留',latencyMs:1}]}},
+   unblockModels:async()=>{unblocks++}},()=>[]);
+ await ui.run(form,'probe');assert.equal(recovery.hidden,false);assert.equal(unblock.disabled,true);
+ await ui.unblock(form);assert.equal(unblocks,0);
+ confirmation.checked=true;ui.changed(form,{name:'confirmUnblock'});await ui.unblock(form);
+ assert.equal(unblocks,1);assert.equal(probes,1);assert.equal(recovery.hidden,true);assert.match(status.textContent,/手动重新测试/);
+});

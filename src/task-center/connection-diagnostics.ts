@@ -137,7 +137,8 @@ export class ConnectionDiagnostics {
     const anthropic = connection.provider === 'anthropic'; const maxOutput = anthropic ? 16 : 256;
     const body = JSON.stringify(anthropic ? { model, max_tokens: maxOutput, messages: [{ role: 'user', content: 'Reply only OK.' }] }
       : { model, max_output_tokens: maxOutput, input: 'Reply only OK.' });
-    const reservedMicros = reservationMicros(Buffer.byteLength(body), maxOutput, { ...price, provider: connection.provider });
+    const reservedMicros = reservationMicros(Buffer.byteLength(body), maxOutput, { ...price, provider: connection.provider },
+      this.deps.ledger.observedInputTokens(projectId, connection.provider, model));
     const reserved = this.deps.ledger.reserve(projectId, reservedMicros);
     if (!reserved.ok) return { ...base, ok: false, kind: 'budget', message: reserved.reason };
     const signal = AbortSignal.any([parent, AbortSignal.timeout(this.deps.timeoutMs ?? 35_000)]);
@@ -165,8 +166,8 @@ export class ConnectionDiagnostics {
     const measured = { ...base, latencyMs: Date.now() - start, status: response.status, costUsd: microsToUsd(settlement.costMicros), metering: settlement.metering,
       reservedUsd: microsToUsd(reservedMicros),
       ...(usage ? { usage: { inputTokens: usage.inputTokens, outputTokens: usage.outputTokens, cacheReadTokens: usage.cacheReadTokens, cacheWriteTokens: usage.cacheWriteTokens } } : {}) };
-    if (settlement.costMicros > reservedMicros) return { ...measured, ok:false, kind:'budget', reservationExceeded:true,
-      message:'上游报告的费用超出请求预留；已按实费入账并停止本批后续测试，请核对缓存用量和上游计费' };
+    if (settlement.reservationExceeded) return { ...measured, ok:false, kind:'budget', reservationExceeded:true,
+      message:'上游报告的费用超出请求预留；已按实费入账、停止本批测试并暂停该项目此厂商的后续调用，请核对上游计费后确认解除暂停' };
     if (!completed) return { ...measured, ok: false, kind: signal.aborted ? 'timeout' : 'protocol', message: '响应中断或过大，已按预留额保守估算费用' };
     if (!response.ok) return { ...measured, ok: false, ...statusMessage(response.status) };
     if (settlement.blockReason) return { ...measured, ok: false, kind: 'unmeterable', message: '成功响应缺少用量：已按预留额计费并暂停该项目的此厂商调用，请确认计量后解除封禁' };
