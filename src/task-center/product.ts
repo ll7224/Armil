@@ -80,11 +80,18 @@ export function parseProductOutput(output: string): ProductOutput {
  * - 其他阶段：管理员批准的那一版方案（工作项记录的 approvedPlanId，而不是最新一版）。
  */
 export function stageBriefing(store: TaskStore, workItem: WorkItem, stage: StageTask): string[] {
+  const projectPlan = workItem.projectPlanId ? store.getProjectPlan(workItem.projectPlanId) : undefined;
+  const projectContext = projectPlan?.status === 'approved' ? [
+    `管理员已批准的项目方案（第 ${projectPlan.version} 版）：`, projectPlan.content,
+    '任务拆分与依赖：', ...projectPlan.tasks.map(task => `${task.key}：${task.title}；目标：${task.goal}；验收：${task.acceptance}；前置：${task.dependsOn.join('、') || '无'}`),
+    '本工作项只负责自身目标与验收条件，不能替其他任务提前交付。', '',
+  ] : [];
   if (stage.stageKey !== 'product') {
     const plan = workItem.approvedPlanId ? store.getArtifact(workItem.approvedPlanId) : undefined;
-    return plan ? [`已批准的方案（第 ${plan.version} 版），以此为准：`, plan.content, ''] : [];
+    return [...(plan ? [`已批准的方案（第 ${plan.version} 版），以此为准：`, plan.content, ''] : []),
+      ...projectContext];
   }
-  const lines = [PRODUCT_INSTRUCTIONS, ''];
+  const lines = [...projectContext, PRODUCT_INSTRUCTIONS, ''];
   const hints = workItem.classification?.openQuestions ?? [];
   if (hints.length > 0) lines.push('分类时发现的疑问（供参考）：', ...hints.map(question => `- ${question}`), '');
   const answered = store.listArtifacts({ workItemId: workItem.id, kind: 'clarification', status: 'answered' });

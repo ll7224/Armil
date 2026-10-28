@@ -91,3 +91,8 @@ test('editing during save cannot re-enable submit or launch a diagnostic with a 
  form.dataset.saving='true';ui.changed(form,{name:'baseUrl',matches:()=>false});assert.equal(buttons[0].disabled,true);
  await ui.run(form,'probe');assert.equal(calls,0);
 });
+
+test('probe result explains cache charges and distinguishes actual fee from reservation',()=>{
+ const html=diagnosticsRows(['m'],['m'],new Set(['m']),[{model:'m',ok:false,kind:'budget',message:'实费超出预留，已停止本批',latencyMs:2705,costUsd:0.034596,reservedUsd:0.000296,reservationExceeded:true,metering:'metered',usage:{inputTokens:4,outputTokens:4,cacheReadTokens:0,cacheWriteTokens:8637}}]);
+ assert.match(html,/费用 \$0\.034596/);assert.match(html,/预留 \$0\.000296/);assert.match(html,/缓存写 8637/);assert.match(html,/缓存读 0/);assert.match(html,/按上游用量计费/);assert.match(html,/未通过/);
+});

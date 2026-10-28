@@ -242,3 +242,29 @@ test('the blocked plate explains an unconfirmed worker exit while keeping the bu
   assert.doesNotMatch(html, /data-control="retry" disabled/);
   assert.doesNotMatch(html, /data-control="confirm-stop" disabled/);
 });
+
+test('new project-review API failures leave existing work-item approvals usable',async()=>{
+ const {App}=await import('../desktop/src/ui/app.ts');const app=Object.create(App.prototype);
+ const pending={gates:[],clarifications:[],escalations:[],candidates:[],intakes:[]};
+ Object.assign(app,{projects:[],client:{pendingDecisions:async()=>pending,projectReviews:async()=>{throw new Error('接口不存在')}},board:{items:new Map()},reviews:{plans:[],suggestions:[]},landed:true,
+ renderNav(){},renderList(){},renderPane(){},renderPlate(){}});
+ await app.refreshDecisions();assert.equal(app.pending,pending);assert.deepEqual(app.decisions,[]);assert.match(app.reviewsError,/原任务审批仍可使用/);
+});
+
+test('project approval in-flight guards and failures remain attached to the original plan after SSE/navigation',async()=>{
+ const {App}=await import('../desktop/src/ui/app.ts');const {ConversationEditors}=await import('../desktop/src/discussion.ts');
+ const editors=new ConversationEditors(),app=Object.create(App.prototype);let reject,calls=0;
+ const response=new Promise((resolve,fail)=>{reject=fail});const section={dataset:{projectId:'a',projectPlan:'plan-a',version:'3'}};
+ const button={dataset:{planDecision:'approved'},closest:()=>section},target={closest:selector=>selector==='[data-plan-decision]'?button:null};
+ Object.assign(app,{editors,selection:{kind:'project',id:'a'},client:{decideProjectPlan:async(...args)=>{calls++;assert.deepEqual(args,['a','plan-a',3,'approved','保留入口']);return response;}},rememberEditor(){},restoreEditor(){},renderDiscussion(){}});
+ editors.get('project:a').notes.set('plan-a','保留入口');const pending=app.onClick({target});await app.onClick({target});assert.equal(calls,1);
+ app.selection={kind:'project',id:'b'};reject(new Error('核心连接断开'));await pending;
+ assert.equal(editors.get('project:a').errors.get('plan:plan-a'),'核心连接断开');assert.equal(editors.get('project:b').errors.size,0);assert.equal(editors.get('project:a').pending.size,0);
+});
+
+test('paid diagnostic completion refreshes the sidebar from the real usage ledger',async()=>{
+ const {App}=await import('../desktop/src/ui/app.ts');const app=Object.create(App.prototype),form={};let probes=0,refreshes=0;
+ const button={dataset:{diagnosticAction:'probe'},closest:()=>form},target={closest:selector=>selector==='[data-diagnostic-action]'?button:null};
+ Object.assign(app,{connectionDiagnostics:{run:async(f,action)=>{assert.equal(f,form);assert.equal(action,'probe');probes++;}},refreshUsage:async()=>{refreshes++;}});
+ await app.onClick({target});assert.equal(probes,1);assert.equal(refreshes,1);
+});

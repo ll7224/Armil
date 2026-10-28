@@ -510,3 +510,20 @@ kbd { display: inline-block; min-width: 20px; padding: 0 5px; margin: 0 1px; bor
 .setup-model-row span { min-width: 0; }
 .setup-model-row small { display: block; font-size: 12px; margin-top: 4px; color: var(--ink-2); }
 .setup-manual-model { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 10px; align-items: end; }
+.project-plan { padding: 18px 20px; border-top: 1px solid var(--rule); display: grid; gap: 12px; color: var(--ink); background: var(--paper-sheet); }
+.project-plan summary { cursor:pointer; }
+.project-plan li { padding:12px 0; border-bottom:1px dotted var(--rule); }
+.project-inspection, .project-suggestions { padding:18px 20px; border-top:1px solid var(--rule); background:var(--paper-sheet); color:var(--ink); }
+.project-inspection summary { cursor:pointer; font-weight:600; }
+.project-inspection form { display:grid; gap:12px; margin-top:14px; }
+.project-inspection button { justify-self:start; }
+.project-suggestion { padding:14px 0; border-bottom:1px dotted var(--rule); overflow-wrap:anywhere; }
+.suggestion-choice { display:flex; align-items:start; gap:10px; }
+.suggestion-choice input { margin-top:4px; }
+.project-suggestions .setup-diagnostic-actions { margin-top:18px; }
+.compact-review-hint { display:none; }
+@media (max-width:760px) { .project-review-actions { display:none; } .compact-review-hint { display:block; color:var(--ink-2); font-size:13px; } }
+@media (max-width:760px) {
+  .nav { flex-wrap:wrap; }
+  .nav-main { order:1; flex-basis:100%; }
+}

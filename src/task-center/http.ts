@@ -8,7 +8,7 @@
 import { readFileSync } from 'node:fs';
 import { createServer, type IncomingMessage, type RequestListener, type Server, type ServerResponse } from 'node:http';
 import { createServer as createHttpsServer } from 'node:https';
-import { buildOpenApiDocument, DiscussionPostSchema, WorkItemControlSchema, CandidateDecisionSchema, ClarificationAnswerSchema, EscalationDecisionSchema, GateDecisionSchema, NewWorkItemSchema, ThresholdConfirmSchema } from './api-contract.js';
+import { buildOpenApiDocument, ProjectInspectionSchema, ProjectSuggestionsDecisionSchema, ProjectPlanDecisionSchema, DiscussionPostSchema, WorkItemControlSchema, CandidateDecisionSchema, ClarificationAnswerSchema, EscalationDecisionSchema, GateDecisionSchema, NewWorkItemSchema, ThresholdConfirmSchema } from './api-contract.js';
 import { WorkItemControlError } from './work-item-control.js';
 import type { TaskScheduler } from './scheduler.js';
 import { bearerToken, type AdminTokenStore } from './auth.js';
@@ -448,6 +448,49 @@ export function createTaskCenterHandler(deps: TaskCenterApiDeps): RequestListene
       const id = decodeURIComponent(control[1]);
       await deps.controls.controlWorkItem(id, control[2] as 'retry' | 'stop', parsed.data, ADMIN_ACTOR);
       return send(res, 200, workItemView(id));
+    }
+    if (path === '/api/v1/project-reviews' && method === 'GET') {
+      return send(res, 200, {
+        plans: [...projectIds].flatMap(id=>store.listProjectPlans(id).filter(plan=>plan.status==='pending')),
+        suggestions: [...projectIds].flatMap(id=>store.listProjectSuggestions(id).filter(suggestion=>suggestion.status==='proposed')),
+      });
+    }
+    const projectInspection = /^\/api\/v1\/projects\/([^/]+)\/inspection$/.exec(path);
+    if (projectInspection && method === 'POST') {
+      const id = decodeURIComponent(projectInspection[1]);
+      if (!projectIds.has(id)) throw new HttpError(404, '项目不存在');
+      if (!deps.discussion) throw new HttpError(503, '该核心未启用讨论区');
+      const parsed = ProjectInspectionSchema.safeParse(await readJson(req));
+      if (!parsed.success) throw new HttpError(400, parsed.error.issues.map(issue=>issue.message).join('；'));
+      return send(res, 202, deps.discussion.inspectProject(id, parsed.data.scope));
+    }
+    const suggestionDecision = /^\/api\/v1\/projects\/([^/]+)\/suggestions\/decision$/.exec(path);
+    if (suggestionDecision && method === 'POST') {
+      const id = decodeURIComponent(suggestionDecision[1]);
+      if (!projectIds.has(id)) throw new HttpError(404, '项目不存在');
+      const parsed = ProjectSuggestionsDecisionSchema.safeParse(await readJson(req));
+      if (!parsed.success) throw new HttpError(400, parsed.error.issues.map(issue=>issue.message).join('；'));
+      return send(res, 200, {suggestions:store.decideProjectSuggestions(id, parsed.data.ids, parsed.data.decision)});
+    }
+    const projectPlanDecision = /^\/api\/v1\/projects\/([^/]+)\/plans\/([^/]+)\/decision$/.exec(path);
+    if (projectPlanDecision && method === 'POST') {
+      const projectId=decodeURIComponent(projectPlanDecision[1]);
+      if(!projectIds.has(projectId))throw new HttpError(404,'项目不存在');
+      const parsed=ProjectPlanDecisionSchema.safeParse(await readJson(req));
+      if(!parsed.success)throw new HttpError(400,parsed.error.issues.map(issue=>issue.message).join('；'));
+      return send(res,200,store.decideProjectPlan(projectId,decodeURIComponent(projectPlanDecision[2]),parsed.data.version,parsed.data.decision,parsed.data.note));
+    }
+    const projectDiscussion = /^\/api\/v1\/projects\/([^/]+)\/discussion(\/retry)?$/.exec(path);
+    if (projectDiscussion) {
+      const id = decodeURIComponent(projectDiscussion[1]);
+      if (!projectIds.has(id)) throw new HttpError(404, `项目不存在: ${id}`);
+      if (!projectDiscussion[2] && method === 'GET') return send(res, 200, { messages: store.listProjectDiscussion(id), plans:store.listProjectPlans(id), suggestions:store.listProjectSuggestions(id) });
+      if (method !== 'POST') throw new HttpError(405, '不支持的请求方法');
+      if (!deps.discussion) throw new HttpError(503, '该核心未启用讨论区');
+      if (projectDiscussion[2]) return send(res, 202, deps.discussion.retryProject(id));
+      const parsed = DiscussionPostSchema.safeParse(await readJson(req));
+      if (!parsed.success) throw new HttpError(400, parsed.error.issues.map(issue => issue.message).join('；'));
+      return send(res, 202, deps.discussion.postProject(id, parsed.data.body));
     }
     const discussion = /^\/api\/v1\/work-items\/([^/]+)\/discussion(\/retry)?$/.exec(path);
     if (discussion) {

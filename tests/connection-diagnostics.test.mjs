@@ -216,3 +216,14 @@ test('catalog truncation is visible and bounded at 500 models or five pages',asy
   let calls=0;const pages=harness(t,{fetchImpl:async()=>json({data:[{id:`m-${++calls}`}],has_more:true})});
   const bounded=await pages.service.run(pages.draft());assert.equal(calls,5);assert.equal(bounded.truncated,true);assert.match(bounded.message,/截断/);
 });
+
+test('unexpected upstream cache overhead records real cost and stops the remaining probe batch',async t=>{
+ let calls=0;const rawUsage={input_tokens:4,output_tokens:4,cache_read_input_tokens:0,cache_creation_input_tokens:8637,cache_creation:{ephemeral_5m_input_tokens:0,ephemeral_1h_input_tokens:8637}};
+ const h=harness(t,{fetchImpl:async()=>{calls++;return json(modelResponse('anthropic',{usage:rawUsage,stop_reason:'end_turn'}));}});
+ const prices=['m','n'].map(model=>({model,inputPerMTok:2,outputPerMTok:10,cacheReadPerMTok:0.1,cacheWritePerMTok:2.5,cacheWrite1hPerMTok:4}));
+ const result=await h.service.run(h.draft({action:'probe',projectId:'p',models:['m','n'],connection:{id:'relay',provider:'anthropic',apiKeyEnv:'ENV_KEY',pricing:prices}}));
+ assert.equal(calls,1);assert.equal(result.ok,false);assert.equal(result.results.length,1);assert.equal(result.results[0].kind,'budget');assert.equal(result.results[0].reservationExceeded,true);
+ assert.equal(result.results[0].costUsd,0.034596);assert.ok(result.results[0].reservedUsd<0.01);assert.equal(result.results[0].usage.cacheWriteTokens,8637);assert.match(result.message,/剩余 1 个未调用/);
+ assert.equal(h.ledger.summary('p').spentUsd,0.034596);assert.equal(h.ledger.summary('p').recent.length,1);assert.equal(h.ledger.summary('p').reservedUsd,0);
+ ConnectionDiagnosticsResultSchema.parse(result);
+});

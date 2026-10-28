@@ -28,6 +28,8 @@ export interface WorkItem {
   title: string;
   goal: string;
   background?: string;
+  projectPlanId?: string;
+  dependencies?: string[];
   status: WorkItemStatus;
   repairRounds?: number;
   stoppedAt?: string;
@@ -67,6 +69,9 @@ export type TaskEvent =
   | { seq: number; type: 'work_item.updated'; payload: { workItem: WorkItem } }
   | { seq: number; type: 'stage_task.updated'; payload: { stageTask: StageTask } }
   | { seq: number; type: 'discussion.updated'; payload: { message: DiscussionMessage } }
+  | { seq: number; type: 'project_discussion.updated'; payload: { message: ProjectDiscussionMessage } }
+  | { seq:number; type:'project_plan.updated';payload:{plan:ProjectPlan} }
+  | {seq:number;type:'project_suggestion.updated';payload:{suggestion:ProjectSuggestion}}
   | { seq: number; type: 'escalation.updated' | 'gate.updated' | 'artifact.updated' | 'candidate.updated' | 'intake.updated' | 'work_item.controlled'; payload: unknown };
 
 /** 工作项讨论区的一条消息 */
@@ -94,6 +99,12 @@ export interface Discussion {
   /** 产品阶段正在等待讨论：产品经理可以在讨论中直接给出方案 */
   canSubmitPlan: boolean;
 }
+
+export type ProjectDiscussionMessage = Omit<DiscussionMessage, 'workItemId' | 'artifactId'> & {inspection?:boolean;inspectionCommit?:string};
+export interface ProjectPlan {id:string;projectId:string;messageId:string;version:number;content:string;status:'pending'|'approved'|'rejected'|'changes_requested'|'superseded';tasks:Array<{key:string;title:string;goal:string;acceptance:string;template:'development'|'product-analysis'|'standalone-test';dependsOn:string[]}>;workItems:Record<string,string>;createdAt:string;decidedAt?:string;decidedBy?:string;decisionNote?:string;}
+export interface ProjectSuggestion {id:string;projectId:string;messageId:string;commit:string;title:string;goal:string;reason:string;acceptance:string;status:'proposed'|'accepted'|'rejected';workItemId?:string;createdAt:string;decidedAt?:string;}
+export interface ProjectDiscussion { messages: ProjectDiscussionMessage[]; plans:ProjectPlan[]; suggestions:ProjectSuggestion[]; }
+export interface Conversation { messages: Array<DiscussionMessage | ProjectDiscussionMessage>; canSubmitPlan?: boolean; plans?:ProjectPlan[]; suggestions?:ProjectSuggestion[]; }
 
 /** Issue 候选（建议区只用到这些字段） */
 export interface IssueCandidate {
@@ -217,4 +228,4 @@ export interface NewWorkItem {
 
 export type ConnectionDiagnosticRequest = Omit<Extract<SetupChange, {kind: 'connection'}>, 'kind'> & { action: 'check' | 'models' | 'probe'; projectId?: string; models?: string[] };
 export interface ConnectionDiagnosticResult { ok: boolean; kind: string; message: string; latencyMs: number; status?: number; models?: string[]; truncated?: boolean; projectId?: string;
-  results?: Array<{ model: string; ok: boolean; kind: string; message: string; latencyMs: number; status?: number; costUsd?: number; metering?: string; usage?: { inputTokens: number; outputTokens: number; cacheReadTokens: number; cacheWriteTokens: number } }>; }
+  results?: Array<{ model: string; ok: boolean; kind: string; message: string; latencyMs: number; status?: number; reservedUsd?:number;reservationExceeded?:boolean;costUsd?: number; metering?: string; usage?: { inputTokens: number; outputTokens: number; cacheReadTokens: number; cacheWriteTokens: number } }>; }

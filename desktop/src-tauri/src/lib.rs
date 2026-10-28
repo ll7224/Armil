@@ -21,27 +21,32 @@ fn entry(account: &str) -> Result<keyring::Entry, String> {
 
 /// 保存（或覆盖）某个核心地址对应的管理员令牌
 #[tauri::command]
-fn save_token(account: String, token: String) -> Result<(), String> {
-    entry(&account)?.set_password(&token).map_err(|e| format!("写入钥匙串失败：{e}"))
+async fn save_token(account: String, token: String) -> Result<(), String> {
+    keychain_task(move || entry(&account)?.set_password(&token).map_err(|e| format!("写入钥匙串失败：{e}"))).await
 }
 
 /// 读取令牌；没有保存过时返回 None
 #[tauri::command]
-fn load_token(account: String) -> Result<Option<String>, String> {
-    match entry(&account)?.get_password() {
+async fn load_token(account: String) -> Result<Option<String>, String> {
+    keychain_task(move || match entry(&account)?.get_password() {
         Ok(token) => Ok(Some(token)),
         Err(keyring::Error::NoEntry) => Ok(None),
         Err(e) => Err(format!("读取钥匙串失败：{e}")),
-    }
+    }).await
 }
 
 /// 删除令牌（断开连接或令牌失效时）；本来就没有时也视为成功
 #[tauri::command]
-fn delete_token(account: String) -> Result<(), String> {
-    match entry(&account)?.delete_credential() {
+async fn delete_token(account: String) -> Result<(), String> {
+    keychain_task(move || match entry(&account)?.delete_credential() {
         Ok(()) | Err(keyring::Error::NoEntry) => Ok(()),
         Err(e) => Err(format!("删除钥匙串条目失败：{e}")),
-    }
+    }).await
+}
+
+/// 系统权限确认可能长时间等待，不能堵住 WebView 主线程或异步执行线程。
+async fn keychain_task<T: Send + 'static>(operation: impl FnOnce() -> Result<T, String> + Send + 'static) -> Result<T, String> {
+    tauri::async_runtime::spawn_blocking(operation).await.map_err(|_| "钥匙串操作已中断，请重试".to_string())?
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
@@ -60,11 +65,12 @@ mod tests {
     /// 真实读写 macOS 钥匙串：保存后能读回、能被系统 security 命令查到，删除后读不到
     #[test]
     fn token_round_trips_through_the_keychain() {
+        tauri::async_runtime::block_on(async {
         let account = format!("http://127.0.0.1:65535/agent-os-test-{}", std::process::id());
-        assert_eq!(load_token(account.clone()).unwrap(), None);
+        assert_eq!(load_token(account.clone()).await.unwrap(), None);
 
-        save_token(account.clone(), "aos_test_token".into()).unwrap();
-        assert_eq!(load_token(account.clone()).unwrap(), Some("aos_test_token".into()));
+        save_token(account.clone(), "aos_test_token".into()).await.unwrap();
+        assert_eq!(load_token(account.clone()).await.unwrap(), Some("aos_test_token".into()));
 
         // 用系统命令确认条目确实在钥匙串里（只查存在，不打印密码）
         let found = std::process::Command::new("security")
@@ -73,11 +79,23 @@ mod tests {
             .unwrap();
         assert!(found.status.success(), "钥匙串里应当有这条记录");
 
-        save_token(account.clone(), "aos_rotated".into()).unwrap();
-        assert_eq!(load_token(account.clone()).unwrap(), Some("aos_rotated".into()));
+        save_token(account.clone(), "aos_rotated".into()).await.unwrap();
+        assert_eq!(load_token(account.clone()).await.unwrap(), Some("aos_rotated".into()));
 
-        delete_token(account.clone()).unwrap();
-        assert_eq!(load_token(account.clone()).unwrap(), None);
-        delete_token(account).unwrap();
+        delete_token(account.clone()).await.unwrap();
+        assert_eq!(load_token(account.clone()).await.unwrap(), None);
+        delete_token(account).await.unwrap();
+        });
+    }
+
+    #[test]
+    fn keychain_operation_runs_off_the_calling_thread_and_returns_errors() {
+        let caller = std::thread::current().id();
+        tauri::async_runtime::block_on(async {
+            let worker = keychain_task(|| Ok(std::thread::current().id())).await.unwrap();
+            assert_ne!(caller, worker);
+            let result: Result<(), String> = keychain_task(|| Err("fixture denied".into())).await;
+            assert_eq!(result.unwrap_err(), "fixture denied");
+        });
     }
 }

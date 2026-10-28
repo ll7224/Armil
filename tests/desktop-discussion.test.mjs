@@ -74,3 +74,36 @@ test('snapshot merged with in-flight SSE events cannot leave a completed reply p
   assert.equal(replyState(result).kind, 'idle');
   assert.deepEqual(result.map(m => m.id), ['m1', 'm2']);
 });
+
+test('project conversation shares rendering and message merging without a synthetic work item',()=>{
+ const first={id:'project-message',projectId:'alpha',seq:1,role:'admin',body:'项目目标',replyStatus:'pending',createdAt:'2026-10-28T00:00:00Z',updatedAt:'2026-10-28T00:00:00Z'};
+ const settled={...first,replyStatus:'replied',updatedAt:'2026-10-28T00:00:01Z'};
+ const reply={id:'project-reply',projectId:'alpha',seq:2,role:'agent',body:'项目答复',createdAt:'2026-10-28T00:00:01Z',updatedAt:'2026-10-28T00:00:01Z'};
+ const messages=upsertMessage(upsertMessage([first],settled),reply);
+ assert.equal(replyState(messages).kind,'idle');
+ const html=discussionSection('project:alpha',{messages},undefined,true);
+ assert.match(html,/项目总对话/);assert.match(html,/项目目标/);assert.match(html,/project:alpha/);assert.doesNotMatch(html,/等你在「需要你处理」里审核/);
+});
+
+test('project plans show versions, exact dependencies and review actions; inspection requires scope and selection',async()=>{
+ const {projectPlans}=await import('../desktop/src/ui/project-plans.ts');const {inspectionForm,projectSuggestions}=await import('../desktop/src/ui/project-inspection.ts');
+ const plan={id:'plan',projectId:'p',version:3,status:'pending',content:'## 问题\n登录',tasks:[{key:'api',title:'API',goal:'goal',acceptance:'test',dependsOn:[]},{key:'ui',title:'UI',goal:'goal',acceptance:'test',dependsOn:['api']}],workItems:{}};
+ const html=projectPlans([plan]);assert.match(html,/data-version="3"/);assert.match(html,/前置：api/);assert.match(html,/批准并创建 2 个工作项/);
+ const inspection=inspectionForm('p',true);assert.match(inspection,/name="scope"/);assert.match(inspection,/可能计费/);assert.match(inspection,/disabled/);
+ const suggestions=projectSuggestions([{id:'s',projectId:'p',title:'<script>bad</script>',goal:'目标',reason:'src/a.ts:1',acceptance:'验收',commit:'abcdef',status:'proposed'}]);
+ assert.match(suggestions,/type="checkbox"/);assert.match(suggestions,/将所选转为需求/);assert.doesNotMatch(suggestions,/<script>/);assert.match(suggestions,/abcdef/);
+ const messages=[{...msg({workItemId:undefined}),inspectionCommit:'abc',toolCalls:[{name:'submit_project_plan',input:{}},{name:'submit_inspection_suggestions',input:{}},{name:'read_file',input:{path:'a.ts'}}]}];
+ assert.match(discussionLog({messages}),/查看了 1 处代码/);
+});
+
+test('conversation editing state survives view replacement and keeps in-flight actions and errors scoped',async()=>{
+ const {ConversationEditors}=await import('../desktop/src/discussion.ts');const editors=new ConversationEditors(),a=editors.get('project:a');
+ a.draft='尚未发出的消息';a.scope='只检查登录';a.notes.set('plan-a','保留原流程');a.selected.add('suggestion-a');
+ const b=editors.get('project:b');assert.equal(b.draft,'');assert.equal(b.selected.size,0);
+ assert.equal(editors.get('project:a').draft,'尚未发出的消息');assert.equal(editors.get('project:a').notes.get('plan-a'),'保留原流程');
+ assert.ok(editors.begin('project:a','send'));assert.equal(editors.begin('project:a','send'),false);
+ assert.ok(editors.get('project:a').pending.has('send'));assert.ok(!editors.get('project:b').pending.has('send'));
+ editors.finish('project:a','send','发送失败');assert.equal(editors.get('project:a').errors.get('send'),'发送失败');
+ assert.ok(editors.begin('project:a','send'));assert.ok(!editors.get('project:a').errors.has('send'));
+ editors.finish('project:a','send');assert.equal(editors.get('project:a').selected.has('suggestion-a'),true);
+});

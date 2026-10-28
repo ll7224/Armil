@@ -17,7 +17,9 @@ import type { AgentConfig, ProjectConfig } from './config.js';
 import type { ModelAccess } from './executor.js';
 import type { ModelAccessRegistry } from './model-proxy.js';
 import { parseProductOutput, PLAN_SECTIONS } from './product.js';
-import { DiscussionError, type DiscussionMessage, type DiscussionToolCall, type TaskStore, type WorkItem } from './store.js';
+import { ProjectPlanInputSchema, type ProjectPlanInput } from './project-plans.js';
+import { InspectionSuggestionsSchema, type InspectionSuggestionInput } from './project-inspection.js';
+import { DiscussionError, type DiscussionMessage, type ProjectDiscussionMessage, type DiscussionToolCall, type TaskStore, type WorkItem } from './store.js';
 
 /** 每次模型调用的输出上限 */
 const REPLY_MAX_TOKENS = 8_000;
@@ -71,6 +73,19 @@ const PLAN_TOOL: ToolSpec = {
   name: 'submit_plan',
   description: `提交一版完整的 Markdown 方案供管理员审核。必须包含 ${PLAN_SECTIONS.map(name => `「## ${name}」`).join('')}四个二级标题。只在需求已足够清楚时调用。`,
   parameters: { type: 'object', properties: { content: { type: 'string', description: 'Markdown 方案全文' } }, required: ['content'], additionalProperties: false },
+};
+
+const PROJECT_PLAN_TOOL: ToolSpec = {
+  name:'submit_project_plan',description:'提交完整项目方案和可独立验收的任务拆分。仅保存待审版本；管理员批准后才创建任务。dependsOn 只能引用本批 task 的 key，无环；无依赖任务可并行。',
+  parameters:{type:'object',properties:{content:{type:'string',description:'Markdown，含 ## 问题、## 范围、## 方案、## 验收条件'},tasks:{type:'array',minItems:1,maxItems:20,items:{type:'object',additionalProperties:false,properties:{key:{type:'string'},title:{type:'string'},goal:{type:'string'},acceptance:{type:'string'},template:{type:'string',enum:['development','product-analysis','standalone-test']},dependsOn:{type:'array',items:{type:'string'}}},required:['key','title','goal','acceptance','template','dependsOn']}}},required:['content','tasks'],additionalProperties:false},
+};
+
+const INSPECTION_TOOL: ToolSpec = {
+  name: 'submit_inspection_suggestions',
+  description: '提交本次巡检建议（可为空表示没有发现值得推进的问题）。先实际读取或搜索代码；每条说明文件/行号依据、目标与验收条件。仅保存建议，不创建任务。',
+  parameters: { type: 'object', properties: { suggestions: { type: 'array', maxItems: 10,
+    items: { type: 'object', properties: { title: {type:'string'}, goal: {type:'string'}, reason: {type:'string'}, acceptance: {type:'string'} },
+      required: ['title','goal','reason','acceptance'], additionalProperties: false } } }, required: ['suggestions'], additionalProperties: false },
 };
 
 /** 一次回复的输入 */
@@ -157,14 +172,15 @@ export const replyViaProxy: ReplyModel = request =>
   request.agent.provider === 'anthropic' ? replyViaAnthropic(request) : replyViaOpenAI(request);
 
 /** 讨论区的系统提示词 */
-export function discussionSystemPrompt(agent: AgentConfig, branch: string, allowPlan: boolean): string {
+export function discussionSystemPrompt(agent: AgentConfig, branch: string, allowPlan: boolean, projectConversation = false): string {
   return [
     agent.prompt,
-    '你是这个项目的产品经理，在桌面端的工作项讨论区与管理员对话。',
+    projectConversation ? '你是这个项目的产品经理，在项目总对话中与管理员讨论项目目标、现有实现和工作安排。不要把项目对话当作某个工作项的阶段。' : '你是这个项目的产品经理，在桌面端的工作项讨论区与管理员对话。',
     '- 用中文简洁回答。涉及现有实现时先用 list_files / read_file / search_code 查看代码，不要臆测；'
       + `工具只能读取研发起点 ${branch} 上已提交的代码。你不能修改代码，也不能执行命令。`,
     '- 管理员的说法是确定的需求；有会显著影响方案或验收的歧义时，直接提问。',
-    allowPlan
+    projectConversation ? '- 需求足够清楚且管理员希望安排执行时，调用 submit_project_plan 提交完整方案和任务依赖，等待管理员审核；不要直接创建或执行工作项。要修改待审方案时提交完整新版本。'
+    : allowPlan
       ? '- 产品阶段正在等你和管理员讨论。需求足够清楚、或管理员要求出方案时，调用 submit_plan 提交完整方案（不要只写差异），'
         + `必须包含 ${PLAN_SECTIONS.map(name => `「## ${name}」`).join('')}四个章节；提交后告诉管理员去审核。还有关键歧义时继续提问，不要提交。`
       : '- 当前不在等待方案的阶段，不能提交方案；只回答问题、给出建议。管理员想改需求时，建议他在方案审核中要求修改或新建任务。',
@@ -188,8 +204,8 @@ export function workItemContext(store: TaskStore, workItem: WorkItem): string {
 }
 
 /** 讨论记录 → 模型对话：首条为工作项背景，管理员 → user、产品经理 → assistant，相邻同角色合并；超长时丢掉最早的消息 */
-export function toModelMessages(context: string, messages: DiscussionMessage[]): Array<{ role: 'user' | 'assistant'; text: string }> {
-  const kept: DiscussionMessage[] = [];
+export function toModelMessages(context: string, messages: Array<Pick<DiscussionMessage, 'body' | 'role'>>): Array<{ role: 'user' | 'assistant'; text: string }> {
+  const kept: Array<Pick<DiscussionMessage, 'body' | 'role'>> = [];
   let total = 0;
   for (const message of [...messages].reverse()) {
     if (total + message.body.length > MAX_HISTORY_CHARS && kept.length > 0) break;
@@ -246,6 +262,29 @@ export class DiscussionService {
     return message;
   }
 
+  postProject(projectId: string, body: string): ProjectDiscussionMessage {
+    this.project(projectId);
+    const message = this.deps.store.postProjectDiscussion(projectId, body); this.start(message); return message;
+  }
+
+  inspectProject(projectId: string, scope: string): ProjectDiscussionMessage {
+    this.project(projectId);
+    const message = this.deps.store.postProjectDiscussion(projectId, `巡检范围：${scope}`, true);
+    this.start(message);
+    return message;
+  }
+
+  retryProject(projectId: string): ProjectDiscussionMessage {
+    this.project(projectId);
+    const message = this.deps.store.retryProjectDiscussion(projectId); this.start(message); return message;
+  }
+
+  private project(id: string): ProjectConfig {
+    const project = this.deps.projects.find(project => project.id === id);
+    if (!project) throw new DiscussionError(404, `项目 ${id} 不在当前配置中`);
+    return project;
+  }
+
   /** 等所有进行中的回复结束（测试与停机用） */
   async idle(): Promise<void> {
     while (this.settled.size > 0) await Promise.all([...this.settled]);
@@ -257,47 +296,77 @@ export class DiscussionService {
     await this.idle();
   }
 
-  private start(message: DiscussionMessage): void {
+  private start(message: DiscussionMessage | ProjectDiscussionMessage): void {
     const task = this.reply(message).finally(() => this.settled.delete(task));
     this.settled.add(task);
   }
 
-  private async reply(admin: DiscussionMessage): Promise<void> {
+  private async reply(admin: DiscussionMessage | ProjectDiscussionMessage): Promise<void> {
     const { store } = this.deps;
     const controller = new AbortController();
     this.running.set(admin.id, controller);
     let token: string | undefined;
+    const workItemId = 'workItemId' in admin ? admin.workItemId : undefined;
+    const fail = (reason: string) => workItemId ? store.failDiscussionReply(admin.id, reason) : store.failProjectDiscussionReply(admin.id, reason);
     try {
-      const workItem = store.getWorkItem(admin.workItemId)!;
-      const project = this.deps.projects.find(candidate => candidate.id === workItem.projectId);
-      if (!project) throw new Error(`项目 ${workItem.projectId} 不在当前配置中`);
+      const workItem = workItemId ? store.getWorkItem(workItemId)! : undefined;
+      const project = this.project(admin.projectId);
       const access = this.deps.modelAccess;
       if (!access) throw new Error('核心未配置模型代理，无法回复');
       const runs = [...(this.deps.stageRuns?.() ?? []), ...this.activeRuns];
       if (runs.length >= (this.deps.globalConcurrency ?? Number.POSITIVE_INFINITY)) throw new Error('全局并发已满，请稍后重试');
       if (runs.filter(run => run.projectId === project.id).length >= project.maxConcurrency) throw new Error('项目并发已满，请稍后重试');
-      const agent = this.pickAgent(workItem, runs);
+      const agent = this.pickAgent(project.id, runs, workItemId);
       this.slots.set(admin.id, { projectId: project.id, agentId: agent.id });
       token = access.registry.issue({
-        projectId: project.id, workItemId: workItem.id, connection: this.deps.agents.connectionFor(agent),
-        label: `${agent.role}（${agent.id}）在讨论区回复「${workItem.title}」`,
+        projectId: project.id, ...(workItemId ? { workItemId } : {}), connection: this.deps.agents.connectionFor(agent),
+        label: `${agent.role}（${agent.id}）在讨论区回复「${workItem?.title ?? project.name}」`,
       });
-      const allowPlan = Boolean(store.discussionStage(workItem.id));
+      const allowPlan = Boolean(workItemId && store.discussionStage(workItemId));
       const branch = project.baseRef ?? 'HEAD';
       const toolCalls: DiscussionToolCall[] = [];
       let plan: string | undefined;
+      let projectPlan: ProjectPlanInput | undefined;
+      const inspection = !workItemId && 'inspection' in admin && admin.inspection;
+      let suggestions: InspectionSuggestionInput[] | undefined;
+      let inspectedCode = false;
       let repo: Promise<RepoReader> | undefined;
       const openRepo = () => (repo ??= this.deps.openRepo(project));
-      const history = store.listDiscussion(workItem.id).filter(message => message.seq <= admin.seq);
+      let inspectionCommit: string | undefined;
+      if (inspection) {
+        repo = this.deps.openRepo({...project, baseRef: admin.inspectionCommit ?? project.baseRef});
+        inspectionCommit = (await repo).commit;
+        store.pinInspectionCommit(admin.id, inspectionCommit);
+      }
+      const history = (workItemId ? store.listDiscussion(workItemId) : store.listProjectDiscussion(project.id)).filter(message => message.seq <= admin.seq);
+      const context = workItem ? workItemContext(store, workItem) : [`项目：${project.name}（${project.id}）`, `项目目标：${project.issues?.goal ?? '尚未单独配置，可与管理员澄清。'}`,
+        '当前工作项（仅本项目，最多最近 20 项）：', ...store.listWorkItems(project.id).slice(-20).map(item => `- ${item.title}：${item.status}`),
+        ...store.listProjectPlans(project.id).slice(-3).map(plan=>`项目方案第${plan.version}版（${plan.status}）${plan.decisionNote?`：${plan.decisionNote}`:''}\n${plan.content}`)].join('\n');
       const text = await (this.deps.model ?? replyViaProxy)({
         agent, access: { token, anthropicBaseUrl: access.anthropicBaseUrl, openaiBaseUrl: access.openaiBaseUrl },
-        system: discussionSystemPrompt(agent, branch, allowPlan),
-        messages: toModelMessages(workItemContext(store, workItem), history),
-        tools: allowPlan ? [...READ_TOOLS, PLAN_TOOL] : READ_TOOLS,
+        system: discussionSystemPrompt(agent, branch, allowPlan, !workItemId) + (inspection
+          ? `\n本条为管理员主动授权的巡检，只检查提交 ${inspectionCommit}。先读取代码，再调用 submit_inspection_suggestions 提交有代码依据的建议（无发现提交空数组）。不要提交项目执行方案，不自动创建需求。`
+          : '\n不要主动巡检；仅在管理员从巡检入口发起时才提交巡检建议。'),
+        messages: toModelMessages(context, history),
+        tools: inspection ? [...READ_TOOLS, INSPECTION_TOOL] : !workItemId ? [...READ_TOOLS, PROJECT_PLAN_TOOL] : allowPlan ? [...READ_TOOLS, PLAN_TOOL] : READ_TOOLS,
         signal: controller.signal,
         execute: async (name, input) => {
           const str = (key: string) => typeof input[key] === 'string' ? input[key] as string : undefined;
           const num = (key: string) => typeof input[key] === 'number' ? input[key] as number : undefined;
+          if (name === 'submit_inspection_suggestions' && inspection) {
+            if (!inspectedCode) throw new Error('请先读取或搜索本次提交的代码，再提交建议');
+            const parsed = InspectionSuggestionsSchema.safeParse(input);
+            if (!parsed.success) throw new Error(parsed.error.issues.map(issue=>issue.message).join('；'));
+            suggestions = parsed.data.suggestions;
+            toolCalls.push({name,input:{}});
+            return '建议已收下，管理员挑选后才会创建需求。';
+          }
+          if (name === 'submit_project_plan' && !workItemId && !inspection) {
+            const parsed=ProjectPlanInputSchema.safeParse(input);
+            if(!parsed.success)throw new Error(parsed.error.issues.map(issue=>issue.message).join('；'));
+            projectPlan=parsed.data;toolCalls.push({name,input:{}});
+            return '方案已收下，将随本次回复保存为待审版本；请管理员在项目对话中审核。';
+          }
           if (name === 'submit_plan' && allowPlan) {
             const parsed = parseProductOutput(`PRODUCT_PLAN_BEGIN\n${str('content') ?? ''}\nPRODUCT_PLAN_END`);
             if (parsed.kind !== 'plan') throw new Error(parsed.kind === 'invalid' ? parsed.reason : '方案无效');
@@ -308,20 +377,23 @@ export class DiscussionService {
           const call = { name, input: Object.fromEntries(Object.entries(input).filter(([key, value]) => key !== 'query' && (typeof value === 'string' || typeof value === 'number')).map(([key, value]) => [key, typeof value === 'string' ? maskCodeSecrets(value) : value])) };
           toolCalls.push(call);
           if (name === 'list_files') return (await openRepo()).list(str('path'));
-          if (name === 'read_file') return (await openRepo()).read(str('path') ?? '', num('start_line'), num('end_line'));
-          if (name === 'search_code') return (await openRepo()).search(str('query') ?? '', str('path'));
+          if (name === 'read_file') { const result = await (await openRepo()).read(str('path') ?? '', num('start_line'), num('end_line')); inspectedCode = true; return result; }
+          if (name === 'search_code') { const result = await (await openRepo()).search(str('query') ?? '', str('path')); inspectedCode = true; return result; }
           throw new Error(`未知工具 ${name}`);
         },
       });
+      if (inspection && suggestions === undefined) throw new Error('巡检未提交结构化建议，请重试');
       try {
-        store.recordDiscussionReply(admin.id, { agentId: agent.id, body: text, toolCalls, ...(plan !== undefined ? { plan } : {}) });
+        if (workItemId) store.recordDiscussionReply(admin.id, { agentId: agent.id, body: text, toolCalls, ...(plan !== undefined ? { plan } : {}) });
+        else store.recordProjectDiscussionReply(admin.id, { agentId: agent.id, body: text, toolCalls, ...(projectPlan?{plan:projectPlan}:{}),
+          ...(inspectionCommit && suggestions ? {inspection:{commit:inspectionCommit,suggestions}} : {}) });
       } catch (error) {
         if (!(error instanceof DiscussionError)) throw error;
-        store.failDiscussionReply(admin.id, `回复已生成，但${error.message}；请重试`);
+        fail(`回复已生成，但${error.message}；请重试`);
       }
     } catch (error) {
       const reason = controller.signal.aborted ? (controller.signal.reason as Error)?.message ?? '回复已中断' : (error as Error).message;
-      store.failDiscussionReply(admin.id, reason.length > MAX_ERROR_CHARS ? `${reason.slice(0, MAX_ERROR_CHARS)}…` : reason);
+      fail(reason.length > MAX_ERROR_CHARS ? `${reason.slice(0, MAX_ERROR_CHARS)}…` : reason);
     } finally {
       if (token) this.deps.modelAccess?.registry.revoke(token);
       this.slots.delete(admin.id);
@@ -330,16 +402,16 @@ export class DiscussionService {
   }
 
   /** 选择回复的产品经理：优先执行过该工作项产品阶段的 Agent，其次项目里任一可用的 product Agent */
-  private pickAgent(workItem: WorkItem, runs: ReadonlyArray<{ agentId: string }>): AgentConfig {
+  private pickAgent(projectId: string, runs: ReadonlyArray<{ agentId: string }>, workItemId?: string): AgentConfig {
     const { agents, store } = this.deps;
-    const eligible = agents.eligible('product', workItem.projectId);
+    const eligible = agents.eligible('product', projectId);
     const usable = eligible.filter(agent => agent.engine !== 'core' && !agents.connectionUnavailable(agent));
     const free = usable.filter(agent => runs.filter(run => run.agentId === agent.id).length < agent.maxConcurrency);
     if (usable.length > 0 && free.length === 0) throw new Error('产品经理 Agent 并发已满，请稍后重试');
-    const previous = store.listStageTasks(workItem.id).filter(stage => stage.stageKey === 'product' && stage.agentId).at(-1)?.agentId;
+    const previous = workItemId ? store.listStageTasks(workItemId).filter(stage => stage.stageKey === 'product' && stage.agentId).at(-1)?.agentId : undefined;
     const agent = free.find(candidate => candidate.id === previous) ?? free[0];
     if (agent) return agent;
-    if (eligible.length > 0) throw new Error(agents.connectionUnavailable(eligible[0]) ?? `没有可回复的产品经理 Agent（项目 ${workItem.projectId}）`);
-    throw new Error(`没有可回复的产品经理 Agent：项目 ${workItem.projectId} 里没有具备 product 能力的 Agent，请在接入中添加`);
+    if (eligible.length > 0) throw new Error(agents.connectionUnavailable(eligible[0]) ?? `没有可回复的产品经理 Agent（项目 ${projectId}）`);
+    throw new Error(`没有可回复的产品经理 Agent：项目 ${projectId} 里没有具备 product 能力的 Agent，请在接入中添加`);
   }
 }
