@@ -59,8 +59,8 @@
 - `src/task-center/classifier.ts` — 手动任务分类：direct 引擎经模型代理用官方 SDK（结构化输出）判断类型与清晰度，模板由核心按确定性规则选定并追加后续阶段
 - `src/task-center/docker.ts` — Docker 命令行封装：运行时与镜像自检、带标签后台启动容器、跟随日志、按标签查找
 - `src/task-center/git-workspace.ts` — Worker 工作区：项目裸镜像（无远端凭证）+ 每次尝试独立 worktree，同一工作项共用分支 `agent-os/<id>`
-- `src/task-center/worker-command.ts` — 容器内 CLI 命令与环境：Claude Code 用 dontAsk + 工具白名单、Codex 用沙箱模式，均不使用跳过权限的参数；只注入代理地址与临时令牌。Claude Code 的各档位模型、子代理与后台小模型由 `executor.ts` 的 `claudeCodeModelEnv` 固定为 Agent 的 `model` / `smallModel`，不会请求价格表外的内置默认模型
-- `src/task-center/docker-executor.ts` — Docker 执行器：每次尝试一个带 `agent-os.attempt` 标签的容器，日志落盘并解析事件；停机时脱离容器，重启后接回或按退出码与提交回填
+- `src/task-center/worker-command.ts` — 容器内 CLI 命令与环境：Claude Code 用 dontAsk + 工具白名单、Codex 用沙箱模式（工具命令允许联网，以便经依赖代理装依赖，网络边界仍由内部网络与代理白名单保证），均不使用跳过权限的参数；只注入代理地址与临时令牌。Claude Code 的各档位模型、子代理与后台小模型由 `executor.ts` 的 `claudeCodeModelEnv` 固定为 Agent 的 `model` / `smallModel`，不会请求价格表外的内置默认模型
+- `src/task-center/docker-executor.ts` — Docker 执行器：每次尝试一个带 `agent-os.attempt` 标签的容器，日志落盘并解析事件；停机时脱离容器，重启后接回或按退出码与提交回填；Codex Worker 加 `--security-opt seccomp=docker/worker/seccomp-codex.json`（Docker 默认规则 + 只放行 bwrap 所需的 `clone` / `unshare` / `mount` / `umount2` / `pivot_root`），Claude Code Worker 保持 Docker 默认规则
 - `src/task-center/gateway.ts` — Worker 网关：确保 `--internal` 内部网络与网关容器，网关只把模型代理、依赖代理两个端口转发到宿主机
 - `src/task-center/egress-proxy.ts` — 依赖代理：HTTP 正向代理（含 CONNECT），按项目白名单与已批准主机放行，拒绝时记录并开网络越界请求、暂停阶段；提供 Agent 越界申请接口
 - `src/task-center/delivery-checks.ts` — 交付检查：路径越界、受保护路径（默认 CI 配置）、敏感文件、疑似密钥（只展示打码后的内容）
@@ -129,3 +129,4 @@
 - 合并门禁里，平台拒绝合并（冲突、分支保护）后阶段反复就绪、反复合并失败 → 批准仍对同一头提交有效，阶段一落到待人处理就被「已批准」立刻放回就绪 → 合并失败时作废这次批准，按同一提交重新开待定审批并在证据里附上失败原因，等管理员处理后再批准。
 - 发布门禁测试整个文件卡死（连测试超时都不触发） → 发布运行失败后阶段转待人处理，但批准仍有效，阶段被放回就绪、核验同一个结果，测试里的等待函数立即返回，形成只有微任务的死循环、阻塞了定时器 → 门禁类阶段一旦用掉批准或在用之前就需要人处理，立刻作废该批准（`voidGate` / `voidApprovedGates`），阶段停在待人处理；排查卡死时用 `perl -e 'alarm N; exec @ARGV'` 给命令加外部超时。
 - 清理测试里「关闭 PR 失败的同一轮，删除分支把 PR 当成被人重新打开，永久保留了分支」 → 分支保留期为 0 时两条清理同轮到期，删除分支看到的 PR 仍是打开状态 → 同一工作项的关闭 PR 还没完成时，删除分支先不执行（`retention.ts` 的 `runDue`）。
+- Codex Worker 执行任何工具命令都报 `bwrap: No permissions to create a new namespace` → Codex 在 Linux 上用内置 bwrap 建 user namespace 沙箱，Docker 默认 seccomp 规则不允许无 `CAP_SYS_ADMIN` 的进程建命名空间（内核本身允许，bwrap 报错里建议的 sysctl 无关；换 root 也一样） → Codex 容器使用自定义 seccomp 规则，只在 Docker 默认规则（moby/profiles@6fe7deb）上放行 `clone` / `unshare` / `mount` / `umount2` / `pivot_root`（少一个 bwrap 都会失败）；不加 `SYS_ADMIN`、不用 `seccomp=unconfined`、不改 `--sandbox danger-full-access`。升级 Docker 后如默认规则变化，按同一做法重新生成。
