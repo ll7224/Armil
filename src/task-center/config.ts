@@ -183,9 +183,9 @@ const PriceSchema = z.object({
   outputPerMTok: z.number().positive(),
   /** 缓存读取单价；缺省按输入单价计（偏保守） */
   cacheReadPerMTok: z.number().nonnegative().optional(),
-  /** 缓存写入单价（Anthropic 为 5 分钟缓存，未区分 TTL 的用量也按此计）；缺省按输入单价计 */
+  /** 缓存写入单价：Anthropic 为 5 分钟写入，OpenAI 为 30 分钟写入；未区分 TTL 的写入也按此计。缺省按输入单价计 */
   cacheWritePerMTok: z.number().nonnegative().optional(),
-  /** Anthropic 1 小时缓存写入单价；缺省沿用 cacheWritePerMTok 的计价规则 */
+  /** 长时缓存写入单价：Anthropic 为 1 小时写入，OpenAI 为 12 小时写入；缺省沿用 cacheWritePerMTok 的计价规则 */
   cacheWrite1hPerMTok: z.number().nonnegative().optional(),
 });
 export type ModelPrice = z.infer<typeof PriceSchema>;

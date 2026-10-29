@@ -194,7 +194,8 @@
       "inputPerMTok": 2,
       "outputPerMTok": 10,
       "cacheReadPerMTok": 0.1,
-      "cacheWritePerMTok": 2.5
+      "cacheWritePerMTok": 2.5,
+      "cacheWrite1hPerMTok": 5
     },
     {
       "provider": "openai",
@@ -202,7 +203,8 @@
       "inputPerMTok": 1,
       "outputPerMTok": 5,
       "cacheReadPerMTok": 0.05,
-      "cacheWritePerMTok": 1.25
+      "cacheWritePerMTok": 1.25,
+      "cacheWrite1hPerMTok": 2.5
     }
   ],
   "connections": [],
