@@ -45,6 +45,8 @@ export const NewWorkItemSchema = z.object({
   title: z.string().trim().min(1).max(200),
   goal: z.string().trim().min(1).max(10_000),
   background: z.string().trim().max(20_000).optional(),
+  agents: z.record(z.string().min(1).max(64), z.string().min(1).max(64)).optional()
+    .describe('按阶段能力指定执行 Agent（能力 → Agent id），只对该能力阶段的第一次认领有效；模板中没有的能力不生效'),
 }).meta({ id: 'NewWorkItem' });
 
 /** 工作项（不含阶段） */
@@ -70,6 +72,7 @@ export const WorkItemSchema = z.object({
   repairRounds: z.number().int().describe('已自动退回研发的次数（测试 / CI 失败），人工批准继续后清零'),
   reworkFeedback: z.string().optional().describe('最近一次退回研发的原因'),
   approvedPlanId: z.string().optional().describe('管理员批准的方案（产品产物 id）；研发等后续阶段以这一版为输入'),
+  requestedAgents: z.record(z.string(), z.string()).optional().describe('发布时按阶段能力指定的执行 Agent，只用于各阶段的第一次认领'),
   source: z.object({
     kind: z.literal('issue'),
     candidateId: z.string(),
@@ -363,6 +366,15 @@ export const WorkItemControlsSchema = z.object({
   agents: z.array(z.object({ id: z.string(), role: z.string(), engine: z.string(), provider: z.string(), model: z.string(), connectionId: z.string().optional(), reason: z.string().optional() })).optional(),
 }).meta({ id: 'WorkItemControls' });
 
+/** 发布任务时按阶段能力可选的执行 Agent（#90）；reason 为当前不可用原因 */
+export const PublishAgentOptionsSchema = z.object({
+  options: z.array(z.object({
+    capability: z.string(),
+    agents: z.array(z.object({ id: z.string(), role: z.string(), engine: z.string(), provider: z.string(), model: z.string(),
+      connectionId: z.string().optional(), reason: z.string().optional() })),
+  })),
+}).meta({ id: 'PublishAgentOptions' });
+
 /** 工作项详情：带全部阶段、越界请求、门禁审批与网络拒绝记录 */
 export const WorkItemDetailSchema = WorkItemSchema.extend({
   stages: z.array(StageTaskSchema),
@@ -471,7 +483,7 @@ export const ResetEventSchema = z.object({
 const SCHEMAS = [
   ConnectionDiagnosticsSchema, ConnectionDiagnosticsResultSchema, SetupChangeSchema, SetupSnapshotSchema, RepositoryCheckSchema, RepositoryCheckResultSchema,
   DiscussionMessageSchema, DiscussionSchema, DiscussionPostSchema, ProjectDiscussionMessageSchema, ProjectDiscussionSchema,ProjectPlanSchema,ProjectPlanDecisionSchema,ProjectSuggestionSchema,ProjectInspectionSchema,ProjectSuggestionsDecisionSchema,ProjectReviewsSchema,ProjectSuggestionsSchema,
-  WorkItemControlSchema, WorkItemControlsSchema, ErrorSchema, NewWorkItemSchema, WorkItemSchema, StageTaskSchema, WorkItemDetailSchema,
+  WorkItemControlSchema, WorkItemControlsSchema, PublishAgentOptionsSchema, ErrorSchema, NewWorkItemSchema, WorkItemSchema, StageTaskSchema, WorkItemDetailSchema,
   ProjectSummarySchema, SnapshotSchema, ProjectUsageSchema, StageLogSchema, TokenSchema,
   EscalationSchema, NetworkDenialSchema, EscalationDecisionSchema, GateApprovalSchema, GateDecisionSchema,
   ProductArtifactSchema, ClarificationAnswerSchema, CandidateScoreSchema, IssueCandidateSchema, CandidateDecisionSchema,
@@ -530,6 +542,13 @@ export function buildOpenApiDocument(version: string): Record<string, unknown> {
       '/api/v1/setup/check-repository': { post: { summary: '检查 GitHub App 是否能访问仓库', requestBody: { required: true, ...json('RepositoryCheck') },
         responses: { 200: { description: '检查结果', ...json('RepositoryCheckResult') }, ...errors } } },
       '/api/v1/projects': { get: { summary: '项目列表', responses: { 200: { description: '项目', content: { 'application/json': { schema: { type: 'object', properties: { projects: { type: 'array', items: ref('ProjectSummary') } }, required: ['projects'] } } } }, 401: errors[401] } } },
+      '/api/v1/projects/{id}/agent-options': {
+        get: {
+          summary: '发布任务时按阶段能力可选的执行 Agent',
+          parameters: [{ name: 'id', in: 'path', required: true, schema: { type: 'string' } }],
+          responses: { 200: { description: '可选 Agent', ...json('PublishAgentOptions') }, 401: errors[401], 404: { description: '项目不存在', ...json('Error') } },
+        },
+      },
       '/api/v1/projects/{id}/usage': {
         get: {
           summary: '项目模型用量统计（按官方价折算，只统计不限额）',

@@ -204,7 +204,9 @@ test('v19 migration backs up and preserves existing work-item discussion, artifa
  const {MIGRATIONS}=await import('../src/task-center/db.ts');
  const dir=mkdtempSync(join(tmpdir(),'project-upgrade-'));t.after(()=>rmSync(dir,{recursive:true,force:true}));const path=join(dir,'old.db');
  const legacy=new DatabaseSync(path);for(const migration of MIGRATIONS.filter(m=>m.version<=19))legacy.exec(migration.sql);legacy.exec('PRAGMA user_version=19');
- const oldStore=new TaskStore(legacy);const item=oldStore.createWorkItem({projectId:'a',title:'旧需求',goal:'旧目标',template:'product-analysis'});const message=oldStore.postDiscussion(item.id,'旧消息');oldStore.recordDiscussionReply(message.id,{body:'旧答复'});legacy.close();
+ // 旧库按 v19 的表结构写入工作项，不借用当前 TaskStore 的插入语句（它会写入之后版本新增的列）
+ legacy.prepare("INSERT INTO work_items (id,project_id,template,title,goal,status,created_at,updated_at) VALUES ('old-item','a','product-analysis','旧需求','旧目标','pending','2026-01-01','2026-01-01')").run();
+ const oldStore=new TaskStore(legacy);const item=oldStore.getWorkItem('old-item');const message=oldStore.postDiscussion(item.id,'旧消息');oldStore.recordDiscussionReply(message.id,{body:'旧答复'});legacy.close();
  const {db,backupPath}=openDatabase(path);t.after(()=>db.close());assert.ok(backupPath);
  const backup=new DatabaseSync(backupPath);assert.equal(backup.prepare('PRAGMA user_version').get().user_version,19);backup.close();
  const store=new TaskStore(db);assert.equal(store.getWorkItem(item.id).title,'旧需求');assert.equal(store.listDiscussion(item.id).length,2);assert.deepEqual(store.listProjectDiscussion('a'),[]);

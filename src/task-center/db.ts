@@ -773,6 +773,9 @@ export const MIGRATIONS: ReadonlyArray<{ version: number; sql: string }> = [
     `,
   },
 
+
+  // 发布时按阶段能力指定的执行 Agent（JSON：能力 → Agent id）；只用于各阶段的第一次认领（#90）
+  { version: 26, sql: `ALTER TABLE work_items ADD COLUMN requested_agents TEXT;` },
 ];
 
 /** 当前代码期望的结构版本 */

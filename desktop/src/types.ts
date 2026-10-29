@@ -40,6 +40,8 @@ export interface WorkItem {
   approvedPlanId?: string;
   /** 来源 Issue（手动发布的没有） */
   source?: { kind: 'issue'; repo: string; number: number; url: string };
+  /** 发布时按阶段能力指定的执行 Agent */
+  requestedAgents?: Record<string, string>;
   /** 「来源已更新」：开工后来源 Issue 有变化的时间 */
   sourceUpdatedAt?: string;
   createdAt: string;
@@ -238,6 +240,13 @@ export interface NewWorkItem {
   background?: string;
   /** 不填则由分类 Agent 判断 */
   template?: 'development' | 'product-analysis' | 'standalone-test';
+  /** 按阶段能力指定执行 Agent（能力 → Agent id），只对各阶段第一次认领有效 */
+  agents?: Record<string, string>;
+}
+
+/** 发布任务时按阶段能力可选的执行 Agent；reason 为当前不可用原因 */
+export interface PublishAgentOptions {
+  options: Array<{ capability: string; agents: Array<{ id: string; role: string; engine: string; provider: string; model: string; connectionId?: string; reason?: string }> }>;
 }
 
 
