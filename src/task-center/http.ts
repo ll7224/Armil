@@ -55,7 +55,7 @@ export interface TaskCenterApiDeps {
   syncIssues?: (projectId: string) => Promise<void>;
   /** SSE 心跳间隔（毫秒），防止代理或浏览器因空闲断开；默认 15 秒 */
   heartbeatMs?: number;
-  controls?: Pick<TaskScheduler, 'workItemControls' | 'controlWorkItem'>;
+  controls?: Pick<TaskScheduler, 'workItemControls' | 'controlWorkItem' | 'publishOptions' | 'requestedAgentsReason'>;
   /** 桌面接入配置；旧核心与只读调用者可以不启用 */
   setup?: SetupService;
   connectionDiagnostics?: ConnectionDiagnostics;
@@ -431,6 +431,13 @@ export function createTaskCenterHandler(deps: TaskCenterApiDeps): RequestListene
       return send(res, 200, { stageId: stage.id, attempt: log.attempt, text: truncated ? log.text.slice(-MAX_LOG_CHARS) : log.text, truncated });
     }
 
+    const agentOptions = /^\/api\/v1\/projects\/([^/]+)\/agent-options$/.exec(path);
+    if (agentOptions && method === 'GET') {
+      const projectId = decodeURIComponent(agentOptions[1]);
+      if (!projectIds.has(projectId)) throw new HttpError(404, `项目未配置: ${projectId}`);
+      if (!deps.controls) throw new HttpError(503, '该核心未启用调度');
+      return send(res, 200, { options: deps.controls.publishOptions(projectId) });
+    }
     const usage = /^\/api\/v1\/projects\/([^/]+)\/usage$/.exec(path);
     if (usage && method === 'GET') {
       const projectId = decodeURIComponent(usage[1]);
@@ -448,7 +455,13 @@ export function createTaskCenterHandler(deps: TaskCenterApiDeps): RequestListene
           throw new HttpError(400, parsed.error.issues.map(issue => `${issue.path.join('.')}: ${issue.message}`).join('；'));
         }
         if (!projectIds.has(parsed.data.projectId)) throw new HttpError(400, `项目未配置: ${parsed.data.projectId}`);
-        return send(res, 201, workItemView(store.createWorkItem(parsed.data).id));
+        const { agents: requestedAgents, ...input } = parsed.data;
+        if (requestedAgents && Object.keys(requestedAgents).length) {
+          if (!deps.controls) throw new HttpError(503, '该核心未启用调度，不能指定执行 Agent');
+          const reason = deps.controls.requestedAgentsReason(input.projectId, requestedAgents);
+          if (reason) throw new HttpError(400, reason);
+        }
+        return send(res, 201, workItemView(store.createWorkItem({ ...input, ...(requestedAgents ? { requestedAgents } : {}) }).id));
       }
       throw new HttpError(405, '不支持的请求方法');
     }

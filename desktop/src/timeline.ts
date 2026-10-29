@@ -6,6 +6,7 @@
  * 门禁开出与被决定，越界请求开出与被决定，产品经理提交方案或澄清、管理员作答。
  * 没有可读变化的事件（例如只改了等待原因）不生成条目。纯函数，不依赖界面，便于测试。
  */
+import { CAPABILITY_LABELS } from './agent-choice.js';
 import { STAGE_LABELS } from './board.js';
 import type { Escalation, GateApproval, ProductArtifact, StageTask, WorkItem } from './types.js';
 
@@ -72,7 +73,9 @@ export function buildTimeline(events: HistoryEvent[]): TimelineEntry[] {
         item = event.payload.workItem;
         for (const stage of event.payload.stages) stages.set(stage.id, stage);
         const source = item.source ? `由 Issue ${item.source.repo}#${item.source.number} 准入` : '手动发布';
-        push(event, { actor: '核心', tone: 'quiet', text: `任务创建（${source}）`, detail: item.goal });
+        const requested = Object.entries(item.requestedAgents ?? {}).map(([capability, agent]) => `${CAPABILITY_LABELS[capability] ?? capability} → ${agent}`);
+        push(event, { actor: '核心', tone: 'quiet', text: `任务创建（${source}）`,
+          detail: [item.goal, requested.length ? `指定执行（仅首次）：${requested.join('，')}` : ''].filter(Boolean).join('\n') });
         break;
       }
       case 'work_item.updated': {

@@ -89,6 +89,11 @@ export class CoreClient {
     return this.request('/api/v1/work-items', { method: 'POST', body: JSON.stringify(input) });
   }
 
+  /** 发布任务时按阶段能力可选的执行 Agent */
+  agentOptions(projectId: string): Promise<import('./types.js').PublishAgentOptions> {
+    return this.request(`/api/v1/projects/${encodeURIComponent(projectId)}/agent-options`);
+  }
+
   /**
    * 「需要我决定」：待定的门禁审批、待作答的澄清、待处理的越界请求、建议区候选，以及影子模式中的项目。
    * @param intakeProjects 配置了 Issue 收录的项目 id

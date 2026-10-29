@@ -67,6 +67,8 @@ export interface WorkItem {
   dependencies?: string[];
   /** 来源：由 Issue 准入时记录；手动发布的工作项没有 */
   source?: WorkItemSource;
+  /** 发布时按阶段能力指定的执行 Agent（能力 → Agent id）；只用于该能力阶段的第一次认领 */
+  requestedAgents?: Record<string, string>;
   /** 「来源已更新」：开工后来源 Issue 有变化的时间；只是标记，不改变工作项的输入 */
   sourceUpdatedAt?: string;
   /** 进入终态（completed / failed）的时间；清理按它计时 */
@@ -139,6 +141,8 @@ export interface NewWorkItem {
   /** 已有的分类结论（例如来自 Issue 评分），随工作项一起保存 */
   classification?: Classification;
   source?: WorkItemSource;
+  /** 按阶段能力指定执行 Agent；只对各阶段的第一次认领有效，之后恢复自动选择 */
+  requestedAgents?: Record<string, string>;
 }
 
 /**
@@ -567,6 +571,7 @@ function toWorkItem(row: Row): WorkItem {
     ...(row.project_plan_id != null ? { projectPlanId: row.project_plan_id as string } : {}),
     ...(row.dependencies != null ? { dependencies: JSON.parse(row.dependencies as string) as string[] } : {}),
     ...(row.source != null ? { source: JSON.parse(row.source as string) as WorkItemSource } : {}),
+    ...(row.requested_agents != null ? { requestedAgents: JSON.parse(row.requested_agents as string) as Record<string, string> } : {}),
     ...(row.source_updated_at != null ? { sourceUpdatedAt: row.source_updated_at as string } : {}),
     ...(row.ended_at != null ? { endedAt: row.ended_at as string } : {}),
     ...(row.stopped_at != null ? { stoppedAt: row.stopped_at as string } : {}),
@@ -773,10 +778,11 @@ export class TaskStore {
     const id = randomUUID();
     const stages = input.template ? templateStages(input.template, { needsProduct: input.needsProduct }) : [CLASSIFY_STAGE];
     this.db.prepare(`
-      INSERT INTO work_items (id, project_id, template, title, goal, background, status, classification, source, created_at, updated_at)
-      VALUES (?, ?, ?, ?, ?, ?, 'pending', ?, ?, ?, ?)
+      INSERT INTO work_items (id, project_id, template, title, goal, background, status, classification, source, requested_agents, created_at, updated_at)
+      VALUES (?, ?, ?, ?, ?, ?, 'pending', ?, ?, ?, ?, ?)
     `).run(id, input.projectId, input.template ?? TRIAGE_TEMPLATE, input.title, input.goal, input.background ?? null,
-      input.classification ? JSON.stringify(input.classification) : null, input.source ? JSON.stringify(input.source) : null, at, at);
+      input.classification ? JSON.stringify(input.classification) : null, input.source ? JSON.stringify(input.source) : null,
+      input.requestedAgents && Object.keys(input.requestedAgents).length ? JSON.stringify(input.requestedAgents) : null, at, at);
     this.insertStages(id, 0, stages, at);
     this.appendEvent('work_item.created', { workItem: this.getWorkItem(id)!, stages: this.listStageTasks(id) }, at);
     return id;

@@ -388,6 +388,9 @@ button:disabled { opacity: 0.45; }
 .input select { appearance: none; padding-right: 32px; background: #fffdf7 url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16' fill='none' stroke='%23464a50' stroke-width='1.5' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='m4.5 6.5 3.5 3.5 3.5-3.5'/%3E%3C/svg%3E") right 10px center / 14px no-repeat; }
 .input input:focus, .input textarea:focus, .input select:focus { outline: none; border-color: var(--ink); box-shadow: 0 0 0 3px rgba(28, 30, 33, 0.12); }
 .input ::placeholder { color: #8a8d92; }
+/* 新建任务的「执行 Agent」：按阶段能力分组的可选项，沿用表单字段的标题样式，不画浏览器默认边框 */
+.agent-choice { border: 0; margin: 0; padding: 0; min-width: 0; gap: 10px; }
+.agent-choice > legend { padding: 0; margin-bottom: 5px; font-size: 12.5px; font-weight: 600; color: var(--ink-2); }
 .compose-body { background: var(--paper-sheet); padding: 16px 20px 20px; border-radius: 0 0 4px 4px; display: grid; gap: 14px; }
 .compose-body .plate-error, .connect .plate-error { color: var(--grease-deep); }
 .compose-actions { display: flex; justify-content: flex-end; gap: 8px; }

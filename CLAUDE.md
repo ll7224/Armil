@@ -53,7 +53,7 @@
 - `src/task-center/product.ts` — 产品阶段：解析产品 Agent 输出的方案块 / 澄清块，存为带版本的产物；方案开方案审核（对象版本 = 版本号 + 内容摘要）、澄清等桌面端作答，阶段都停在待人处理、不占并发；`ProductFlowExecutor` 包装执行器，为各阶段补充已批准的方案、澄清问答与修改意见
 - `src/task-center/executor.ts` — 阶段执行器：经 `runCli` 执行，含回放 Claude 事件流的模拟 CLI；`inspectInterrupted` 判定中断的尝试应重跑、回填还是待人处理（有副作用的执行器默认待人处理）
 - `src/task-center/work-item-control.ts` — 受阻任务控制的动作、版本输入与业务错误；API 经调度器确认旧执行退出、事务内再次核对阶段与尝试，重试不绕过待定决定，停止复用既有清理。使用说明见 `docs/blocked-task-controls.md`。
-- `src/task-center/scheduler.ts` — 调度循环：项目间轮转认领、全局与项目并发上限、按 1/3 租约周期续租、失去租约即中止；每轮先核对中断的认领（他人持有或租约过期）再填充空位；中断的自动重试上限只统计最近一次手动重试（`retry_base`）之后的尝试
+- `src/task-center/scheduler.ts` — 调度循环：项目间轮转认领、全局与项目并发上限、按 1/3 租约周期续租、失去租约即中止；每轮先核对中断的认领（他人持有或租约过期）再填充空位；中断的自动重试上限只统计最近一次手动重试（`retry_base`）之后的尝试；认领时手动重试指定的 Agent 优先，其次是发布时按阶段能力指定的 Agent（只用于该阶段第一次认领，#90），都没有时自动挑选；`publishOptions` 给出发布时各能力可选的 Agent 与不可用原因
 - `src/task-center/agents.ts` — Agent 注册表：按阶段能力与项目挑选有空闲并发的 Agent，多个空闲时取负载最低、按配置顺序，没有合格 Agent 时给出可展示的原因（费用与单价不影响能否挑选，D21）；引用连接的 Agent 在连接缺 Key 时不参与调度，未限定项目时可用于所有项目；`connectionFor` 给出不含 Key 的连接快照，随临时令牌绑定，接回运行中的 Worker 时沿用原快照
 - `src/task-center/intake.ts` — GitHub Issue 收录：按项目周期增量同步（游标 + 「平台 + 仓库 id + 编号」唯一），来源授权（维护者或可信标签）与源版本摘要；评分 Agent（direct）经模型代理评分（只衡量价值，清晰度与可行性不计入分数）、用量计入项目统计，同一源版本同一轮只评一次；来源获准且达到阈值自动生成工作项（含糊的先进产品阶段），其余进建议区；开工后来源变化只打「来源已更新」标记；新项目先进影子模式（只评分、不自动准入，按管理员的批准 / 拒绝统计各阈值的误放与漏放，达到天数或候选数后确认阈值，或跳过直接用配置阈值）
 - `src/task-center/classifier.ts` — 手动任务分类：direct 引擎经模型代理用官方 SDK（结构化输出）判断类型与清晰度，模板由核心按确定性规则选定并追加后续阶段
@@ -82,7 +82,7 @@
 - `src/task-center/auth.ts` — 单管理员 Bearer 令牌：只存 SHA-256 哈希，签发即吊销旧令牌
 - `src/task-center/token-cli.ts` — `center:token rotate` 命令行与令牌一次性打印
 - `src/task-center/api-contract.ts` — 接口契约（`zod/v4`）：请求/响应/事件 Schema 与 OpenAPI 3.1 生成
-- `src/task-center/http.ts` — `/api/v1` HTTP(S) 接口：令牌认证（health、openapi.json 与通知跳转页 `/open/task/<id>` 除外；跳转页只转交 `agent-os://` 链接、不含任务内容，地址取 `listen.publicUrl` 或按监听配置推出）、快照、SSE 事件流（`Last-Event-ID` 补发，缺口返回 `reset`）、发布与查询工作项；`/api/v1/setup`（读取 / 保存接入配置，不返回 Key，该路径异常不打印请求相关对象）与 `/api/v1/setup/check-repository`（检查 GitHub App 能否访问仓库）
+- `src/task-center/http.ts` — `/api/v1` HTTP(S) 接口：令牌认证（health、openapi.json 与通知跳转页 `/open/task/<id>` 除外；跳转页只转交 `agent-os://` 链接、不含任务内容，地址取 `listen.publicUrl` 或按监听配置推出）、快照、SSE 事件流（`Last-Event-ID` 补发，缺口返回 `reset`）、发布与查询工作项（发布可带 `agents` 按阶段能力指定执行 Agent，`/projects/:id/agent-options` 列出可选项）；`/api/v1/setup`（读取 / 保存接入配置，不返回 Key，该路径异常不打印请求相关对象）与 `/api/v1/setup/check-repository`（检查 GitHub App 能否访问仓库）
 
 ### 5.1 验收脚本 (`scripts/acceptance/`)
 - `scripts/acceptance/preflight.ts` — 只读自检：配置、执行异常提醒阈值、模型 Key（只报是否设置；`--probe` 时直连上游各发一个最小请求，核对鉴权、模型名与用量字段）、各路径所需 Agent 能力、Docker 镜像、GitHub App 对 A / B 仓库的访问、发布工作流只能手动触发、B 仓库预置 Issue、飞书凭证
@@ -98,6 +98,7 @@
 - `desktop/src/live-board.ts` — 实时看板：快照 → 带序号订阅 → 断线退避重连，收到 `reset` 重拉快照，令牌无效停止重连
 - `desktop/src/deep-link.ts` — 深链接：解析 `agent-os://task/<id>`（只认 task、id 只允许字母数字与连字符），冷启动用 `getCurrent`、运行中用 `onOpenUrl`
 - `desktop/src/decisions.ts` — 「需要我决定」条目：待作答澄清、待定门禁审批（方案 / 合并 / 发布）、越界请求，以及各门禁可用的决定；建议区候选（批准开发 / 拒绝 / 要求重评）排在其后
+- `desktop/src/agent-choice.ts` — 新建任务时按阶段能力指定执行 Agent 的纯函数：按任务类型只列会经过的阶段能力，读出表单选择
 - `desktop/src/timeline.ts` — 任务时间线纯函数：对比同一实体的前后版本，把事件历史整理成「谁、何时、做了什么」的批注（阶段认领 / 完成 / 失败 / 待人处理、门禁与越界请求的开出与决定、方案与澄清）
 - 任务时间线接口返回最近 2000 条事件并按序号升序排列；较早记录被清理或超出本次加载范围时，`truncated` 为 true，桌面端显示提示。
 - `desktop/src/inbox.ts` — 待我决定的分组纯函数：门禁 → 越界请求 → 待澄清 → 执行受阻（待人处理却没有可作出的决定）→ 影子模式 → 建议区

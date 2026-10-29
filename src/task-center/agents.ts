@@ -68,6 +68,11 @@ export class AgentRegistry {
     this.connections = new Map(connections.map(connection => [connection.id, connection]));
   }
 
+  /** 已配置 Agent 声明的全部能力，按配置顺序去重；不含核心内置步骤 */
+  capabilities(): string[] {
+    return [...new Set(this.agents.flatMap(agent => agent.capabilities))];
+  }
+
   get(agentId: string): AgentConfig | undefined {
     return this.agents.find(agent => agent.id === agentId) ?? BUILTIN_AGENTS.find(agent => agent.id === agentId);
   }

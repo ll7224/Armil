@@ -165,6 +165,29 @@ export class TaskScheduler {
     };
   }
 
+  /**
+   * 发布任务时可选的执行 Agent：项目内每个可执行阶段能力的合格 Agent，附当前不可用原因（#90）。
+   * 核心内置步骤（交付、CI、合并、发布）不出现在这里。
+   */
+  publishOptions(projectId: string): Array<{ capability: string; agents: Array<{ id: string; role: string; engine: string; provider: string; model: string; connectionId?: string; reason?: string }> }> {
+    return this.options.agents.capabilities().map(capability => ({ capability, agents: this.options.agents.eligible(capability, projectId)
+      .filter(agent => agent.engine !== 'core')
+      .map(agent => {
+        const reason = this.agentRetryReason(agent);
+        return { id: agent.id, role: agent.role, engine: agent.engine, provider: agent.provider, model: agent.model,
+          ...(agent.connectionId ? { connectionId: agent.connectionId } : {}), ...(reason ? { reason } : {}) };
+      }) })).filter(option => option.agents.length > 0);
+  }
+
+  /** 校验发布时的指定：每个能力的 Agent 都须具备该能力并参与此项目；返回首个问题 */
+  requestedAgentsReason(projectId: string, requested: Record<string, string>): string | undefined {
+    for (const [capability, agentId] of Object.entries(requested)) {
+      if (!this.options.agents.eligible(capability, projectId).some(agent => agent.id === agentId && agent.engine !== 'core'))
+        return `Agent ${agentId} 不能执行「${capability}」阶段，或不参与项目 ${projectId}`;
+    }
+    return undefined;
+  }
+
   private agentRetryReason(agent: AgentConfig): string | undefined {
     return this.options.agents.connectionUnavailable(agent) ?? this.options.engineUnavailable?.(agent.engine);
   }
@@ -279,8 +302,11 @@ export class TaskScheduler {
         if (this.controls.has(ready.workItemId)) continue;
         const dependency = this.store.dependencyReason(ready.workItemId);
         if (dependency) { this.store.setWaitingReason(ready.id, dependency); continue; }
-        const chosen = ready.retryAgentId ? agents.eligible(ready.capability, project.id).find(agent => agent.id === ready.retryAgentId) : undefined;
-        if (ready.retryAgentId && !chosen) { this.store.setWaitingReason(ready.id, `指定 Agent ${ready.retryAgentId} 不可用或不再具备阶段资格`); continue; }
+        // 手动指定重试优先；否则阶段第一次认领时沿用发布时按能力指定的 Agent（#90），之后恢复自动选择
+        const chosenId = ready.retryAgentId
+          ?? (ready.attempts === 0 ? this.store.getWorkItem(ready.workItemId)?.requestedAgents?.[ready.capability] : undefined);
+        const chosen = chosenId ? agents.eligible(ready.capability, project.id).find(agent => agent.id === chosenId) : undefined;
+        if (chosenId && !chosen) { this.store.setWaitingReason(ready.id, `指定 Agent ${chosenId} 不可用或不再具备阶段资格`); continue; }
         if (chosen) {
           const reason = this.agentRetryReason(chosen);
           if (reason) { this.store.setWaitingReason(ready.id, reason); continue; }

@@ -17,7 +17,8 @@ import { deleteToken, inTauri } from '../credentials.js';
 import { buildInbox, decisionWorkItem, urgentCount } from '../inbox.js';
 import { LiveBoard, type ConnectionState } from '../live-board.js';
 import { buildTimeline, type TimelineEntry } from '../timeline.js';
-import type { BoardItem, Conversation, GateAction, LocalCli, TaskEvent, ModelProvider, ProjectSummary, ProjectUsage, SetupChange, SetupSnapshot, WorkItemDetail } from '../types.js';
+import type { BoardItem, Conversation, GateAction, LocalCli, TaskEvent, ModelProvider, ProjectSummary, ProjectUsage, PublishAgentOptions, SetupChange, SetupSnapshot, WorkItemDetail } from '../types.js';
+import { agentChoiceHtml, readAgentChoice } from '../agent-choice.js';
 import { blockedPlate, clearedPlate, intakePlate, looseSheet, plate, STATUS_NAMES, taskSheet, type PlateState } from './detail.js';
 import { callsign, esc, usd } from './dom.js';
 import { ICONS } from './icons.js';
@@ -75,6 +76,8 @@ export class App {
   private landed = false;
   private readonly root: HTMLElement;
   private setupData?: SetupSnapshot;
+  /** 各项目发布时可选的执行 Agent；进入新建任务时按需读取，配置在核心重启后才变化 */
+  private readonly agentOptions = new Map<string, PublishAgentOptions['options']>();
   private setupCategory: Exclude<SetupKind, 'overview'> = 'connection';
   private setupError?: string;
   private localCli?: LocalCli[];
@@ -652,6 +655,8 @@ export class App {
       scroll.innerHTML = this.newTaskHtml(back);
       this.renderPlate();
       scroll.querySelector<HTMLInputElement>('input[name=title]')?.focus();
+      const compose = scroll.querySelector<HTMLFormElement>('[data-compose]');
+      if (compose) void this.refreshAgentChoice(compose);
       return;
     }
     if (selection.kind === 'task') {
@@ -780,10 +785,28 @@ export class App {
           <option value="product-analysis">产品分析</option>
           <option value="standalone-test">独立测试</option>
         </select></label>
+        <div data-agent-choice></div>
         <p class="plate-error" role="alert" hidden></p>
         <div class="compose-actions"><button type="submit" class="btn-ink">派发</button></div>
       </div>
     </form>`;
+  }
+
+  /** 按所选项目与类型重画「执行 Agent」选择；取不到选项时不显示，派发照常按自动规则 */
+  private async refreshAgentChoice(form: HTMLFormElement): Promise<void> {
+    const slot = form.querySelector<HTMLElement>('[data-agent-choice]');
+    const projectId = form.querySelector<HTMLSelectElement>('[name=projectId]')?.value;
+    if (!slot || !projectId) return;
+    const template = form.querySelector<HTMLSelectElement>('[name=template]')?.value ?? '';
+    const chosen = readAgentChoice(new FormData(form), template);
+    let options = this.agentOptions.get(projectId);
+    if (!options) {
+      try { options = (await this.client.agentOptions(projectId)).options; this.agentOptions.set(projectId, options); }
+      catch { options = []; }
+    }
+    // 请求期间表单可能已切换项目或被关闭，只按最新状态渲染
+    if (!form.isConnected || form.querySelector<HTMLSelectElement>('[name=projectId]')?.value !== projectId) return;
+    slot.innerHTML = agentChoiceHtml(options, form.querySelector<HTMLSelectElement>('[name=template]')?.value ?? '', chosen);
   }
 
   // ───────────── 动效 ─────────────
@@ -838,6 +861,8 @@ export class App {
         const key = `control:${this.selection.id}`;
         this.plates.set(key, { ...this.plates.get(key), retryAgentId: target.value || undefined });
       }
+      const compose = target.closest<HTMLFormElement>('[data-compose]');
+      if (compose && (target.name === 'projectId' || target.name === 'template')) void this.refreshAgentChoice(compose);
       this.rememberEditor();this.onSetupChange(target);
     });
     this.root.addEventListener('toggle',()=>this.rememberEditor(),true);
@@ -1252,12 +1277,14 @@ export class App {
     try {
       const template = String(data.get('template'));
       const background = String(data.get('background') ?? '').trim();
+      const agents = readAgentChoice(data, template);
       const created = await this.client.publish({
         projectId: String(data.get('projectId')),
         title: String(data.get('title')).trim(),
         goal: String(data.get('goal')).trim(),
         ...(background ? { background } : {}),
         ...(template ? { template: template as 'development' } : {}),
+        ...(Object.keys(agents).length ? { agents } : {}),
       });
       this.view = 'tasks';
       this.renderNav();
