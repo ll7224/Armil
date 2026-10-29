@@ -400,12 +400,14 @@ export const SnapshotSchema = z.object({
 }).meta({ id: 'Snapshot' });
 
 /** 用量汇总（D21 只统计、不限额）：costUsd 只含能按官方价折算的调用，费用未知的调用单独列出 */
+const TokenTotalsSchema = z.object({ inputTokens: z.number().int(), outputTokens: z.number().int(),
+  cacheReadTokens: z.number().int(), cacheWriteTokens: z.number().int() });
 const UsageTotalsSchema = z.object({
   calls: z.number().int(),
   costUsd: z.number().describe('按官方价格表折算的费用合计；不含费用未知的调用'),
+  tokens: TokenTotalsSchema.describe('全部调用的 token 合计（含费用未知的调用）；inputTokens 只含未命中缓存的部分'),
   unmeterableCalls: z.number().int().describe('响应缺少用量、标记为无法计量的调用数'),
-  unpriced: z.object({ calls: z.number().int(), inputTokens: z.number().int(), outputTokens: z.number().int(),
-    cacheReadTokens: z.number().int(), cacheWriteTokens: z.number().int() }).describe('费用未知的调用：模型不在官方价格表中，或成功响应缺少用量、连接中断'),
+  unpriced: TokenTotalsSchema.extend({ calls: z.number().int() }).describe('费用未知的调用：模型不在官方价格表中，或成功响应缺少用量、连接中断'),
 });
 
 /** 项目模型用量概览；金额单位为美元，只用于统计 */
@@ -430,6 +432,12 @@ export const ProjectUsageSchema = UsageTotalsSchema.extend({
     createdAt: z.string(),
   })).describe('最近 20 次调用，新的在前'),
 }).meta({ id: 'ProjectUsage' });
+
+/** 用量总览：所有项目合计 + 各项目合计（没有调用记录的项目不出现） */
+export const UsageOverviewSchema = z.object({
+  global: UsageTotalsSchema,
+  projects: z.array(UsageTotalsSchema.extend({ projectId: z.string() })),
+}).meta({ id: 'UsageOverview' });
 
 /** 阶段某次尝试的执行日志（容器原始输出）；过长时只返回末尾部分 */
 export const StageLogSchema = z.object({
@@ -484,7 +492,7 @@ const SCHEMAS = [
   ConnectionDiagnosticsSchema, ConnectionDiagnosticsResultSchema, SetupChangeSchema, SetupSnapshotSchema, RepositoryCheckSchema, RepositoryCheckResultSchema,
   DiscussionMessageSchema, DiscussionSchema, DiscussionPostSchema, ProjectDiscussionMessageSchema, ProjectDiscussionSchema,ProjectPlanSchema,ProjectPlanDecisionSchema,ProjectSuggestionSchema,ProjectInspectionSchema,ProjectSuggestionsDecisionSchema,ProjectReviewsSchema,ProjectSuggestionsSchema,
   WorkItemControlSchema, WorkItemControlsSchema, PublishAgentOptionsSchema, ErrorSchema, NewWorkItemSchema, WorkItemSchema, StageTaskSchema, WorkItemDetailSchema,
-  ProjectSummarySchema, SnapshotSchema, ProjectUsageSchema, StageLogSchema, TokenSchema,
+  ProjectSummarySchema, SnapshotSchema, ProjectUsageSchema, UsageOverviewSchema, StageLogSchema, TokenSchema,
   EscalationSchema, NetworkDenialSchema, EscalationDecisionSchema, GateApprovalSchema, GateDecisionSchema,
   ProductArtifactSchema, ClarificationAnswerSchema, CandidateScoreSchema, IssueCandidateSchema, CandidateDecisionSchema,
   IntakeStateSchema, IntakeReportSchema, ThresholdConfirmSchema, DiffSummarySchema, CleanupTaskSchema,
@@ -547,6 +555,12 @@ export function buildOpenApiDocument(version: string): Record<string, unknown> {
           summary: '发布任务时按阶段能力可选的执行 Agent',
           parameters: [{ name: 'id', in: 'path', required: true, schema: { type: 'string' } }],
           responses: { 200: { description: '可选 Agent', ...json('PublishAgentOptions') }, 401: errors[401], 404: { description: '项目不存在', ...json('Error') } },
+        },
+      },
+      '/api/v1/usage': {
+        get: {
+          summary: '模型用量总览：所有项目合计与各项目合计（按官方价折算，只统计不限额）',
+          responses: { 200: { description: '用量总览', ...json('UsageOverview') }, 401: errors[401] },
         },
       },
       '/api/v1/projects/{id}/usage': {

@@ -111,6 +111,8 @@ code, kbd, .mono { font-family: var(--font-data); font-variant-numeric: tabular-
 .nav-label { font-size: 12px; font-weight: 500; color: var(--bay-ink-3); padding: 0 10px 6px; }
 .nav-project { height: 30px; padding: 0 10px; font-size: 13px; }
 .nav-project-name { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.nav-cost { font-size: 11.5px; color: var(--bay-ink-3); }
+.nav-project.is-active .nav-cost { color: var(--bay-ink-2); }
 .pip { font: 600 11px/18px var(--font-data); min-width: 18px; height: 18px; padding: 0 5px; border-radius: 9px; text-align: center; }
 .pip-attention { color: var(--grease-on); background: var(--grease); }
 .pip-live { color: var(--rail); background: var(--live); }
@@ -120,6 +122,9 @@ code, kbd, .mono { font-family: var(--font-data); font-variant-numeric: tabular-
 .conn-live .conn-dot { background: var(--live); }
 .conn-reconnecting .conn-dot, .conn-unauthorized .conn-dot { background: var(--grease); }
 .conn-reconnecting span { color: #f0a49c; }
+.usage { display: grid; gap: 4px; }
+.usage-scope { display: flex; justify-content: space-between; gap: 8px; font-weight: 500; color: var(--bay-ink-2); }
+.usage-scope-name { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--bay-ink-3); font-weight: 400; }
 .spend { display: flex; justify-content: space-between; color: var(--bay-ink-3); }
 .spend .mono { color: var(--bay-ink-2); }
 .signout { justify-self: start; margin-left: -8px; }
@@ -480,7 +485,7 @@ kbd { display: inline-block; min-width: 20px; padding: 0 5px; margin: 0 1px; bor
   .nav-main { display: flex; gap: 2px; }
   .nav-item { height: 30px; padding: 0 8px; font-size: 13px; white-space: nowrap; }
   .nav-item .badge { margin-left: 2px; }
-  .nav-section, .spend, .signout { display: none; }
+  .nav-section, .usage, .signout { display: none; }
   .nav-foot { margin: 0 0 0 auto; padding: 0; border: 0; }
   .brand-sub { display: none; }
   .bay, .pane { border-left: 0; }

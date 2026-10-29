@@ -80,7 +80,12 @@ export class CoreClient {
     return this.request(`/api/v1/work-items/${encodeURIComponent(id)}/${action}`, { method: 'POST', body: JSON.stringify(input) });
   }
 
-  /** 项目用量；global 为所有项目合计，用于侧栏底部的累计花费 */
+  /** 用量总览：所有项目合计与各项目合计，用于侧栏底部随所选项目展示 */
+  usageOverview(): Promise<import('./types.js').UsageOverview> {
+    return this.request('/api/v1/usage');
+  }
+
+  /** 项目用量与最近调用，用于任务详情 */
   usage(projectId: string): Promise<import('./types.js').ProjectUsage> {
     return this.request(`/api/v1/projects/${encodeURIComponent(projectId)}/usage`);
   }

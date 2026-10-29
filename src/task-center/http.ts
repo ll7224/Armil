@@ -438,6 +438,7 @@ export function createTaskCenterHandler(deps: TaskCenterApiDeps): RequestListene
       if (!deps.controls) throw new HttpError(503, '该核心未启用调度');
       return send(res, 200, { options: deps.controls.publishOptions(projectId) });
     }
+    if (path === '/api/v1/usage' && method === 'GET') return send(res, 200, ledger.overview());
     const usage = /^\/api\/v1\/projects\/([^/]+)\/usage$/.exec(path);
     if (usage && method === 'GET') {
       const projectId = decodeURIComponent(usage[1]);

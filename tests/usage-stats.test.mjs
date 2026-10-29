@@ -14,7 +14,7 @@ import { AgentRegistry } from '../src/task-center/agents.ts';
 import { TaskStore } from '../src/task-center/store.ts';
 import { TaskScheduler } from '../src/task-center/scheduler.ts';
 import { notificationFor } from '../src/task-center/notifier.ts';
-import { ProjectUsageSchema, TaskEventSchema } from '../src/task-center/api-contract.ts';
+import { ProjectUsageSchema, TaskEventSchema, UsageOverviewSchema } from '../src/task-center/api-contract.ts';
 import { parseTaskCenterConfig } from '../src/task-center/config.ts';
 import { SetupChangeSchema, SetupService } from '../src/task-center/setup.ts';
 import { ConnectionDiagnostics } from '../src/task-center/connection-diagnostics.ts';
@@ -95,6 +95,25 @@ test('calls run without any budget; cost uses the official price table only, unk
   assert.deepEqual(h.db.prepare('SELECT cost_micros FROM model_usage ORDER BY id').all().map(row => row.cost_micros), [2600, null]);
   assert.doesNotThrow(() => ProjectUsageSchema.parse(summary));
   assert.deepEqual(h.pauses, []);
+});
+
+test('overview sums all tokens (priced or not) globally and per project', t => {
+  const { db } = openDatabase(join(tempDir(t), 'tc.db'));
+  t.after(() => db.close());
+  const ledger = new UsageLedger(db);
+  const usage = { inputTokens: 100, outputTokens: 50, cacheReadTokens: 1000, cacheWriteTokens: 200 };
+  const base = { provider: 'anthropic', model: 'm', statusCode: 200, usage, metering: 'metered' };
+  ledger.record({ ...base, projectId: 'a', costMicros: 2600 });
+  ledger.record({ ...base, projectId: 'a', costMicros: null });
+  ledger.record({ ...base, projectId: 'b', costMicros: 1000 });
+  const overview = ledger.overview();
+  assert.doesNotThrow(() => UsageOverviewSchema.parse(overview));
+  assert.equal(overview.global.calls, 3);
+  assert.equal(overview.global.costUsd, 0.0036);
+  assert.deepEqual(overview.global.tokens, { inputTokens: 300, outputTokens: 150, cacheReadTokens: 3000, cacheWriteTokens: 600 });
+  assert.deepEqual(overview.projects.map(project => [project.projectId, project.calls, project.costUsd, project.tokens.cacheReadTokens, project.unpriced.calls]),
+    [['a', 2, 0.0026, 2000, 1], ['b', 1, 0.001, 1000, 0]]);
+  assert.deepEqual(ledger.summary('a').tokens, overview.projects[0].tokens, 'project summary carries the same token totals');
 });
 
 test('missing usage is only marked; count_tokens is not booked; nothing is ever blocked', async t => {
