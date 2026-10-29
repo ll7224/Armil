@@ -11,7 +11,7 @@ import { RoutingExecutor, createMockExecutor, stagePrompt } from '../src/task-ce
 import { followUpFor } from '../src/task-center/classifier.ts';
 import { ProductFlowExecutor, parseProductOutput, PLAN_SECTIONS } from '../src/task-center/product.ts';
 import { AdminTokenStore } from '../src/task-center/auth.ts';
-import { BudgetLedger } from '../src/task-center/budget.ts';
+import { UsageLedger } from '../src/task-center/usage-ledger.ts';
 import { createTaskCenterServer } from '../src/task-center/http.ts';
 import { ProductArtifactSchema, TaskEventSchema, WorkItemDetailSchema } from '../src/task-center/api-contract.ts';
 
@@ -203,7 +203,7 @@ test('HTTP: list and answer clarifications, review plans, artifacts in the detai
   const { db, store, scheduler } = harness(t);
   const tokens = new AdminTokenStore(db);
   const token = tokens.issue();
-  const server = createTaskCenterServer({ store, tokens, projects, ledger: new BudgetLedger(db, { projects, budget: {} }) });
+  const server = createTaskCenterServer({ store, tokens, projects, ledger: new UsageLedger(db) });
   await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
   t.after(() => new Promise(resolve => { server.closeAllConnections(); server.close(resolve); }));
   const base = `http://127.0.0.1:${server.address().port}/api/v1`;

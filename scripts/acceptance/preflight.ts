@@ -6,7 +6,7 @@
  * - B 仓库（带 issues 配置）：高分含糊、低分、非维护者三类 Issue。
  * 只读：会调用 GitHub 接口查询仓库与工作流，不写任何东西。凭证只报告「已设置 / 未设置」，不打印取值。
  * 默认不调用模型；加 --probe 时用配置里的上游与 .env 里的 Key，对每个项目的 Agent 用到的模型各发一个最小请求
- * （只要 1 个 token 左右的输出），核对鉴权、模型名与响应里的用量字段。这几次调用直连上游、不经代理，不计入项目预算。
+ * （只要 1 个 token 左右的输出），核对鉴权、模型名与响应里的用量字段。这几次调用直连上游、不经代理，不记入用量账本。
  * 有 ✗ 时退出码为 1。
  */
 import { AgentRegistry } from '../../src/task-center/agents.js';
@@ -18,8 +18,6 @@ import { extractUsage } from '../../src/task-center/model-usage.js';
 import { parseWorkflowTriggers } from '../../src/task-center/workflow-triggers.js';
 import { configPath, loadConfig } from './shared.js';
 
-/** 每次验收建议的单项目预算上限（美元） */
-const SUGGESTED_BUDGET_USD = 5;
 
 let failed = 0;
 const ok = (message: string) => console.log(`✓ ${message}`);
@@ -45,14 +43,9 @@ else fail('没有同时配置 repository 与 release 的项目（A 仓库：全�
 if (projectB) ok(`B 仓库：项目 ${projectB.id} → ${projectB.repository!.owner}/${projectB.repository!.repo}，可信标签 ${projectB.issues!.trustedLabels.join('、') || '（无）'}`);
 else fail('没有另一个同时配置 repository 与 issues 的项目（B 仓库：Issue 收录、建议区与产品澄清）');
 
-// 预算与模型凭证
-if (config.budget.globalLimitUsd === undefined) warn('未配置全局预算上限 budget.globalLimitUsd');
-for (const project of [projectA, projectB].filter(Boolean) as NonNullable<typeof projectA>[]) {
-  const limit = project.budget?.limitUsd;
-  if (limit === undefined) fail(`项目 ${project.id} 未配置预算，模型调用会全部被拒绝`);
-  else if (limit > SUGGESTED_BUDGET_USD) warn(`项目 ${project.id} 预算 ${limit} 美元，高于建议的 ${SUGGESTED_BUDGET_USD} 美元`);
-  else ok(`项目 ${project.id} 预算 ${limit} 美元`);
-  for (const [provider, upstream] of Object.entries(project.models)) {
+// 模型凭证；用量只统计不限额（D21），执行异常提醒阈值见 alerts
+ok(`执行异常提醒：单次尝试按官方价超过 $${config.alerts.attemptCostUsd}，或费用未知时 token 超过 ${config.alerts.attemptTokens}`);
+for (const project of [projectA, projectB].filter(Boolean) as NonNullable<typeof projectA>[]) {  for (const [provider, upstream] of Object.entries(project.models)) {
     if (!upstream) continue;
     // 若该厂商的 Agent 都显式使用独立连接，旧项目上游不再是本次验收的凭证前置条件。
     const matching = config.agents.filter(agent => agent.provider === provider && (!agent.projects || agent.projects.includes(project.id)));

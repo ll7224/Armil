@@ -12,7 +12,7 @@ import { RoutingExecutor, createMockExecutor } from '../src/task-center/executor
 import { ModelAccessRegistry } from '../src/task-center/model-proxy.ts';
 import { createEgressProxyServer, hostAllowed } from '../src/task-center/egress-proxy.ts';
 import { AdminTokenStore } from '../src/task-center/auth.ts';
-import { BudgetLedger } from '../src/task-center/budget.ts';
+import { UsageLedger } from '../src/task-center/usage-ledger.ts';
 import { createTaskCenterServer } from '../src/task-center/http.ts';
 import { EscalationSchema, WorkItemDetailSchema } from '../src/task-center/api-contract.ts';
 
@@ -267,7 +267,7 @@ test('pending escalations survive a core restart and are served by the API with 
   t.after(() => second.db.close());
   const tokens = new AdminTokenStore(second.db);
   const admin = tokens.issue();
-  const server = createTaskCenterServer({ store: second.store, tokens, projects: [project], ledger: new BudgetLedger(second.db, { projects: [project], budget: {} }) });
+  const server = createTaskCenterServer({ store: second.store, tokens, projects: [project], ledger: new UsageLedger(second.db) });
   const port = await listen(server);
   t.after(() => { server.closeAllConnections(); server.close(); });
   const api = (path, init = {}) => fetch(`http://127.0.0.1:${port}${path}`, { ...init, headers: { authorization: `Bearer ${admin}`, ...init.headers } });
@@ -333,7 +333,7 @@ test('administrator API validates and records loopback dismissal', async t => {
   const loop = store.openEscalation({ projectId: 'demo', workItemId: item.id, stageId: stage.id, attempt: 1, kind: 'network', subject: '127.0.0.1' }).escalation;
   store.markNeedsAttention(stage.id, 'core', '等待批准');
   const tokens = new AdminTokenStore(db); const admin = tokens.issue();
-  const server = createTaskCenterServer({ store, tokens, projects: [project], ledger: new BudgetLedger(db, { projects: [project], budget: {} }) });
+  const server = createTaskCenterServer({ store, tokens, projects: [project], ledger: new UsageLedger(db) });
   const port = await listen(server); t.after(() => { server.closeAllConnections(); server.close(); });
   const url = `http://127.0.0.1:${port}/api/v1/escalations/${loop.id}/dismiss-loopback`;
   const post = (token, note) => fetch(url, { method: 'POST', headers: { authorization: `Bearer ${token}`, 'content-type': 'application/json' }, body: JSON.stringify({ note }) });

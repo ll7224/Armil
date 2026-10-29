@@ -3,21 +3,20 @@ import assert from 'node:assert/strict';
 import { ConnectionDiagnosticsUi, diagnosticsRows, freshDiagnostics, invalidateDiagnostics, isCurrentDiagnostic, readConnectionForm } from '../desktop/src/connection-diagnostics.ts';
 import { modelsForConnection, agentDraftForConnection } from '../desktop/src/local-setup.ts';
 import { setupSheet } from '../desktop/src/ui/setup.ts';
-const data={revision:'r',restartRequired:false,connections:[],agents:[],projects:[{id:'p',name:'演示',workspaceDir:'.',limitUsd:1,repository:null,issuesEnabled:false}],pricing:[]};
+const data={revision:'r',restartRequired:false,connections:[],agents:[],projects:[{id:'p',name:'演示',workspaceDir:'.',repository:null,issuesEnabled:false}],pricing:[]};
 const formFixture=t=>{
  const Native=globalThis.FormData;globalThis.FormData=class {constructor(form){this.form=form}get(key){return this.form.values[key]??null}};t.after(()=>{globalThis.FormData=Native});
- const values={id:'relay',provider:'anthropic',baseUrl:'https://relay.test',apiKey:'fake-ui-key',headers:'{}',pricing:'[]',selectedModels:'["m"]',diagnosticProject:'p',modelSearch:'',manualModel:''};
- const list={innerHTML:''},status={textContent:''},buttons=[{disabled:false}],confirmation={checked:false},recovery={hidden:true},unblock={disabled:true};
+ const values={id:'relay',provider:'anthropic',baseUrl:'https://relay.test',apiKey:'fake-ui-key',headers:'{}',selectedModels:'["m"]',diagnosticProject:'p',modelSearch:'',manualModel:''};
+ const list={innerHTML:''},status={textContent:''},buttons=[{disabled:false}];
  const form={values,dataset:{mode:'create',revision:'r'},isConnected:true,querySelector(selector){
    if(selector==='[data-diagnostic-list]')return list;if(selector==='[data-diagnostic-status]')return status;
-   if(selector==='[name=confirmUnblock]')return confirmation;if(selector==='[data-diagnostic-recovery]')return recovery;if(selector==='[data-diagnostic-unblock]')return unblock;
    const name=/name=([^\]]+)/.exec(selector)?.[1];if(name)return {get value(){return values[name]??''},set value(v){values[name]=v}};
- },querySelectorAll(){return buttons}};return {values,form,list,status,buttons,confirmation,recovery,unblock};
+ },querySelectorAll(){return buttons}};return {values,form,list,status,buttons};
 };
 
-test('catalog rendering escapes IDs and reports verified, failed, unpriced and manual selection',()=>{
+test('catalog rendering escapes IDs and reports verified, failed, models outside the official price table and manual selection',()=>{
  const rows=diagnosticsRows(['<x>','priced','failed'],['<x>'],new Set(['priced']),[{model:'failed',ok:false,message:'<denied>',latencyMs:2,costUsd:0}]);
- assert.match(rows,/&lt;x&gt;/);assert.match(rows,/缺少单价/);assert.match(rows,/未测试/);assert.match(rows,/未通过/);assert.match(rows,/&lt;denied&gt;/);assert.doesNotMatch(rows,/<x>/);
+ assert.match(rows,/&lt;x&gt;/);assert.match(rows,/不在官方价格表，费用将记为未知/);assert.doesNotMatch(rows,/缺少单价/);assert.match(rows,/未测试/);assert.match(rows,/未通过/);assert.match(rows,/&lt;denied&gt;/);assert.doesNotMatch(rows,/<x>/);
  assert.doesNotMatch(diagnosticsRows(['a','b'],[],new Set(),[],'b'),/value="a"/);
 });
 
@@ -37,8 +36,7 @@ test('probe requests use explicit project and transient key; selection edits inv
  ui.changed(form,{name:'diagnosticProject',matches:()=>false});assert.doesNotMatch(list.innerHTML,/已验证/);
  values.manualModel='extra';ui.addModel(form);assert.deepEqual(JSON.parse(values.selectedModels),['m','extra']);assert.equal(values.manualModel,'');
  values.apiKey='';const request=readConnectionForm(form);assert.equal(request.apiKey,undefined);
- values.newPriceModel='extra';values.newPriceInput='1';values.newPriceOutput='2';values.newPriceCacheWrite='3';
- assert.equal(readConnectionForm(form).connection.pricing[0].cacheWritePerMTok,3);
+ assert.equal('pricing' in request.connection,false,'connection-level prices are no longer sent');
  assert.doesNotMatch(status.textContent,/fake-ui-key/);
 });
 
@@ -59,11 +57,14 @@ test('catalog selection stops at 500 models without discarding existing choices'
 });
 
 test('selected model catalog is independent of pricing and guides Agent choices without changing legacy connections',()=>{
- const connection={id:'c',provider:'anthropic',apiKeyEnv:'KEY',models:['chosen','unpriced'],pricing:[{model:'chosen',inputPerMTok:1,outputPerMTok:2}],headers:{},keyConfigured:true,keySource:'managed'};
- const snapshot={...data,connections:[connection],pricing:[{provider:'anthropic',model:'other',inputPerMTok:1,outputPerMTok:2}]};
- assert.deepEqual(modelsForConnection(snapshot,'anthropic','c'),['chosen']);assert.equal(agentDraftForConnection(snapshot,'c').agent.model,'chosen');
- assert.deepEqual(modelsForConnection({...snapshot,connections:[{...connection,models:undefined}]},'anthropic','c'),['other','chosen']);
- const html=setupSheet('connection',snapshot,'c');assert.match(html,/data-diagnostic-action="check"/);assert.match(html,/data-diagnostic-action="models"/);assert.match(html,/data-diagnostic-action="probe"/);assert.match(html,/缺少单价/);assert.match(html,/可能计费/);assert.match(html,/value="p"/);
+ const connection={id:'c',provider:'anthropic',apiKeyEnv:'KEY',models:['chosen','unpriced'],headers:{},keyConfigured:true,keySource:'managed'};
+ const snapshot={...data,connections:[connection],pricing:[{provider:'anthropic',model:'unpriced-not',inputPerMTok:1,outputPerMTok:2},{provider:'anthropic',model:'chosen',inputPerMTok:1,outputPerMTok:2}]};
+ assert.deepEqual(modelsForConnection(snapshot,'anthropic','c'),['chosen','unpriced'],'legacy recommendations are no longer filtered by price');
+ assert.equal(agentDraftForConnection(snapshot,'c').agent.model,'chosen','official-priced models are preferred so cost can be estimated');
+ assert.deepEqual(modelsForConnection({...snapshot,connections:[{...connection,models:undefined}]},'anthropic','c'),['unpriced-not','chosen']);
+ const html=setupSheet('connection',snapshot,'c');assert.match(html,/data-diagnostic-action="check"/);assert.match(html,/data-diagnostic-action="models"/);assert.match(html,/data-diagnostic-action="probe"/);
+ assert.match(html,/费用将记为未知/);assert.match(html,/可能计费/);assert.match(html,/value="p"/);
+ assert.doesNotMatch(html,/name="pricing"|newPriceModel|data-diagnostic-unblock|name="billing"/,'price inputs, unblock and billing controls are gone');
 });
 
 
@@ -92,15 +93,6 @@ test('leaving a form cancels the active probe and drops its late result', async 
  assert.equal(ui.hasProbeResults(form),false);assert.doesNotMatch(list.innerHTML,/已验证/);
 });
 
-test('unblock requires explicit confirmation, restores only the selected project/provider and never auto-probes',async t=>{
- const {form,status,list,confirmation,recovery,unblock}=formFixture(t);let unblocks=0;let probes=0;
- const ui=new ConnectionDiagnosticsUi({connectionDiagnostics:async()=>{probes++;return {ok:false,message:'paused',latencyMs:1,results:[{model:'m',ok:false,kind:'unmeterable',message:'缺少用量',latencyMs:1}]}},unblockModels:async(project,provider)=>{assert.equal(project,'p');assert.equal(provider,'anthropic');unblocks++}},()=>[]);
- await ui.run(form,'probe');assert.match(list.innerHTML,/未通过/);
- assert.equal(recovery.hidden,false);assert.equal(unblock.disabled,true);await ui.unblock(form);assert.equal(unblocks,0);
- confirmation.checked=true;ui.changed(form,{name:'confirmUnblock'});assert.equal(unblock.disabled,false);await ui.unblock(form);
- assert.equal(unblocks,1);assert.equal(probes,1);assert.equal(ui.hasProbeResults(form),false);assert.match(status.textContent,/已解除暂停/);assert.equal(recovery.hidden,true);assert.equal(confirmation.checked,false);
-});
-
 test('editing during save cannot re-enable submit or launch a diagnostic with a stale revision',async t=>{
  const {form,buttons}=formFixture(t);let calls=0;
  const ui=new ConnectionDiagnosticsUi({connectionDiagnostics:async()=>{calls++}},()=>[]);
@@ -108,20 +100,10 @@ test('editing during save cannot re-enable submit or launch a diagnostic with a 
  await ui.run(form,'probe');assert.equal(calls,0);
 });
 
-test('probe result explains cache charges and distinguishes actual fee from reservation',()=>{
- const html=diagnosticsRows(['m'],['m'],new Set(['m']),[{model:'m',ok:false,kind:'budget',message:'实费超出预留，已停止本批',latencyMs:2705,costUsd:0.034596,reservedUsd:0.000296,reservationExceeded:true,metering:'metered',usage:{inputTokens:4,outputTokens:4,cacheReadTokens:0,cacheWriteTokens:8637}}]);
- assert.match(html,/费用 \$0\.034596/);assert.match(html,/预留 \$0\.000296/);assert.match(html,/缓存写 8637/);assert.match(html,/缓存读 0/);assert.match(html,/按上游用量计费/);assert.match(html,/未通过/);
-});
-
-test('reservation overrun shows recovery immediately and requires confirmation without auto-probing',async t=>{
- const {form,confirmation,recovery,unblock,status}=formFixture(t);let probes=0,unblocks=0;
- const ui=new ConnectionDiagnosticsUi({connectionDiagnostics:async()=>{probes++;return {ok:false,message:'超额后暂停',latencyMs:1,
-   results:[{model:'m',ok:false,kind:'budget',reservationExceeded:true,message:'超出预留',latencyMs:1}]}},
-   unblockModels:async()=>{unblocks++}},()=>[]);
- await ui.run(form,'probe');assert.equal(recovery.hidden,false);assert.equal(unblock.disabled,true);
- await ui.unblock(form);assert.equal(unblocks,0);
- confirmation.checked=true;ui.changed(form,{name:'confirmUnblock'});await ui.unblock(form);
- assert.equal(unblocks,1);assert.equal(probes,1);assert.equal(recovery.hidden,true);assert.match(status.textContent,/手动重新测试/);
+test('probe result shows the official-price cost with cache usage, or unknown cost when it cannot be estimated',()=>{
+ const html=diagnosticsRows(['m','u'],['m','u'],new Set(['m']),[{model:'m',ok:true,kind:'ok',message:'正常',latencyMs:2705,costUsd:0.034596,metering:'metered',usage:{inputTokens:4,outputTokens:4,cacheReadTokens:0,cacheWriteTokens:8637}},
+   {model:'u',ok:true,kind:'ok',message:'正常',latencyMs:3,metering:'unmeterable'}]);
+ assert.match(html,/官方价折算 \$0\.034596/);assert.match(html,/缓存写 8637/);assert.match(html,/缓存读 0/);assert.match(html,/费用未知 · 用量缺失/);assert.doesNotMatch(html,/预留/);
 });
 
 test('refresh preserves selected models and marks only those absent from a successful catalog', async t => {

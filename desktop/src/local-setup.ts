@@ -14,24 +14,6 @@ export function affectedAgents(data: SetupSnapshot, id: string, enabled: boolean
     model && (old.enabledModels === undefined || old.enabledModels.includes(model)) && (!enabled || (models !== undefined && !models.includes(model)))));
 }
 
-/**
- * 计费方式或项目订阅计量开关变更的影响说明（D20），与核心保存时的确认规则一致：
- * 供应商影响引用它的 Agent 及这些 Agent 参与的项目；项目开关影响引用订阅供应商、参与该项目的 Agent。
- */
-export function billingImpact(data: SetupSnapshot, scope: 'connection' | 'project', id: string, next: 'metered' | 'subscription' | boolean): string {
-  const roles = (agents: SetupAgent[]) => agents.map(agent => `${agent.role}（${agent.id}）`).join('、');
-  if (scope === 'connection') {
-    const agents = data.agents.filter(agent => agent.connectionId === id);
-    const projects = data.projects.filter(project => agents.some(agent => !agent.projects || agent.projects.includes(project.id)));
-    const rule = next === 'subscription' ? '改为订阅中转：不需要单价，调用金额未知、不计入美元预算，只能在允许订阅计量的项目执行' : '改为按量计费：模型须有单价，调用计入项目与全局美元预算';
-    return `${rule}。${agents.length ? `受影响 Agent：${roles(agents)}；项目：${projects.map(project => project.name).join('、') || '无'}` : '当前没有 Agent 引用此供应商'}。`;
-  }
-  const subscribed = new Set(data.connections.filter(connection => connection.billing === 'subscription').map(connection => connection.id));
-  const agents = data.agents.filter(agent => agent.connectionId && subscribed.has(agent.connectionId) && (!agent.projects || agent.projects.includes(id)));
-  const rule = next ? '开启后，订阅供应商的调用额度由中转 Key 的上限保证，本系统不限制调用次数，也不计入美元预算' : '关闭后，订阅供应商在此项目的新尝试将被拒绝';
-  return `${rule}。${agents.length ? `受影响 Agent：${roles(agents)}` : '当前没有引用订阅供应商的 Agent'}。`;
-}
-
 /** 切换供应商时保留原值并提示失效，避免悄悄把小模型改成主模型。 */
 export function smallModelChoice(previous: string, models: string[]): { models: string[]; unavailable: boolean } {
   const unavailable = Boolean(previous && !models.includes(previous));
@@ -91,12 +73,9 @@ export function uniqueId(base: string, taken: Iterable<string>): string {
   for (let n = 2; ; n++) if (!used.has(`${base}-${n}`)) return `${base}-${n}`;
 }
 
-/** 价格表（全局 + 各连接）里某厂商可用的模型 ID */
+/** 官方价格表里某厂商的模型 ID；只用于折算费用与推荐，不限制能否执行（D21） */
 export function pricedModels(data: SetupSnapshot, provider: ModelProvider): string[] {
-  return [...new Set([
-    ...data.pricing.filter(price => price.provider === provider).map(price => price.model),
-    ...data.connections.filter(connection => connection.provider === provider).flatMap(connection => connection.pricing.map(price => price.model)),
-  ])];
+  return [...new Set(data.pricing.filter(price => price.provider === provider).map(price => price.model))];
 }
 
 const sameUrl = (a: string | undefined, b: string | undefined) => (a ?? '').replace(/\/+$/, '') === (b ?? '').replace(/\/+$/, '');
@@ -143,7 +122,7 @@ export function localImport(cli: LocalCli, data: SetupSnapshot): LocalImport | u
   const model = config.model && !(cli.engine === 'claude-code' && (CLAUDE_ALIASES.has(config.model) || config.model.includes('['))) ? config.model : undefined;
   if (config.model && !model) notes.push(`本机模型「${config.model}」是别名或带有上下文后缀（如 [1m]），请选择价格表中的具体模型 ID。`);
   for (const value of [model, cli.engine === 'claude-code' ? config.smallModel ?? undefined : undefined]) {
-    if (value && !priced.has(value)) notes.push(`模型 ${value} 不在价格表中；请在连接单价里按实际价格补充，否则调用会被拒绝。`);
+    if (value && !priced.has(value)) notes.push(`模型 ${value} 不在官方价格表中：可以执行，费用记为未知。`);
   }
 
   const baseUrl = config.baseUrl ?? undefined;
@@ -198,7 +177,7 @@ export interface RoleRecommendation {
 export function recommendRoles(data: SetupSnapshot): RoleRecommendation[] {
   const covered = new Set(data.agents.flatMap(agent => agent.capabilities));
   const connection = data.connections.find(c => c.provider === 'anthropic' && c.keyConfigured);
-  const anthropic = modelsForConnection(data, 'anthropic', connection?.id).filter(model => data.pricing.some(p => p.provider === 'anthropic' && p.model === model) || connection?.pricing.some(p => p.model === model));
+  const anthropic = modelsForConnection(data, 'anthropic', connection?.id);
   const takenIds = data.agents.map(agent => agent.id);
   return ROLES.flatMap(template => {
     const missing = template.capabilities.filter(capability => !covered.has(capability));
@@ -207,7 +186,7 @@ export function recommendRoles(data: SetupSnapshot): RoleRecommendation[] {
     const model = template.tier === 'strong'
       ? latestClaude(anthropic, 'opus') ?? latestClaude(anthropic, 'sonnet')
       : latestClaude(anthropic, 'sonnet') ?? latestClaude(anthropic, 'opus');
-    if (!model) notes.push('价格表中没有 Claude 模型；请先在价格表或连接单价中补充，再选择模型。');
+    if (!model) notes.push('官方价格表中没有 Claude 模型，请手动选择模型。');
     const smallModel = template.engine === 'claude-code' ? latestClaude(anthropic, 'haiku') : undefined;
     if (!connection) notes.push('还没有配好 Key 的 Anthropic 连接；可先添加连接，或沿用项目级上游。');
     if (template.engine !== 'direct') notes.push('Claude Code 与 Codex 已内置于核心的 Worker 镜像（pnpm center:worker-image），不需要安装到本机。');
@@ -240,25 +219,25 @@ export function engineDraft(engine: 'claude-code' | 'codex', data: SetupSnapshot
 }
 
 
-/** 只推荐全局或指定连接有单价的模型，避免引用其他连接的私有价格。 */
+/** 可选模型：启用目录优先，其次是旧版推荐目录，都没有时用官方价格表里的模型。 */
 export function modelsForConnection(data: SetupSnapshot, provider: ModelProvider, connectionId?: string): string[] {
   const connection = data.connections.find(item => item.id === connectionId && item.provider === provider);
   if (connection?.enabledModels !== undefined) return connection.enabled === false ? [] : [...connection.enabledModels];
-  if (connection?.models?.length) return [...new Set(connection.models)].filter(model => connection.pricing.some(price => price.model === model) || data.pricing.some(price => price.provider === provider && price.model === model));
-  return [...new Set([...data.pricing.filter(price => price.provider === provider).map(price => price.model),
-    ...(connection?.pricing.map(price => price.model) ?? [])])];
+  if (connection?.models?.length) return [...new Set(connection.models)];
+  return pricedModels(data, provider);
 }
 
-/** 手动连接创建后，以已保存的厂商和连接预填 Agent；未定价时留空。 */
+/** 手动连接创建后，以已保存的厂商和连接预填 Agent；优先选官方价格表中有单价的模型，便于折算费用。 */
 export function agentDraftForConnection(data: SetupSnapshot, connectionId: string): SetupDraft {
   const connection = data.connections.find(item => item.id === connectionId);
   if (!connection) throw new Error('连接不存在，请刷新后重试');
   const models = modelsForConnection(data, connection.provider, connectionId);
-  const priced = models.filter(model => connection.pricing.some(p => p.model === model) || data.pricing.some(p => p.provider === connection.provider && p.model === model));
-  const model = connection.enabledModels !== undefined ? priced[0] ?? models[0] : connection.models?.length ? priced[0] : connection.pricing[0]?.model ?? (connection.provider === 'anthropic' ? latestClaude(priced, 'opus') ?? latestClaude(priced, 'sonnet') ?? priced[0] : priced[0]);
+  const priced = models.filter(model => data.pricing.some(p => p.provider === connection.provider && p.model === model));
+  const model = connection.enabledModels !== undefined || connection.models?.length ? priced[0] ?? models[0]
+    : connection.provider === 'anthropic' ? latestClaude(priced, 'opus') ?? latestClaude(priced, 'sonnet') ?? priced[0] : priced[0];
   return { agent: { id: uniqueId('coder', data.agents.map(a => a.id)), role: '程序员', capabilities: ['develop'],
     engine: connection.provider === 'anthropic' ? 'claude-code' : 'codex', provider: connection.provider, model: model ?? '', connectionId },
-    notes: model ? [priced.includes(model) ? '请选择该上游实际支持的模型；价格表中有单价不代表上游已验证。' : '模型尚未定价；可保存配置，但补齐费用规则前不能执行。'] : ['供应商尚未开放模型，请先在供应商目录中启用。'] };
+    notes: model ? [priced.includes(model) ? '请选择该上游实际支持的模型；官方价格表中有单价只用于折算费用，不代表上游已验证。' : '模型不在官方价格表中：可以执行，费用记为未知。'] : ['供应商尚未开放模型，请先在供应商目录中启用。'] };
 }
 
 export const ROLE_PRESETS = [

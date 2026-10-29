@@ -6,7 +6,7 @@ export function inspectionForm(projectId:string, pending=false):string {
   return `<details class="project-inspection"><summary>巡检项目</summary>
     <form data-inspection-form data-project-id="${esc(projectId)}">
       <label class="input"><span>检查范围</span><textarea name="scope" rows="2" maxlength="4000" required placeholder="例如：检查登录流程中的错误恢复和遗漏测试"></textarea></label>
-      <p class="setup-note">只读查看当前研发起点的已提交代码，费用计入项目预算；建议经你挑选才转成需求。</p>
+      <p class="setup-note">只读查看当前研发起点的已提交代码，用量计入项目统计；建议经你挑选才转成需求。</p>
       <button type="submit" class="btn-ink"${pending?' disabled':''}>开始巡检（可能计费）</button>
       <p class="discussion-error" role="alert" hidden></p>
     </form></details>`;

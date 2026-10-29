@@ -6,7 +6,7 @@ import { join } from 'node:path';
 import { openDatabase } from '../src/task-center/db.ts';
 import { TaskStore } from '../src/task-center/store.ts';
 import { AdminTokenStore } from '../src/task-center/auth.ts';
-import { BudgetLedger } from '../src/task-center/budget.ts';
+import { UsageLedger } from '../src/task-center/usage-ledger.ts';
 import { createTaskCenterServer } from '../src/task-center/http.ts';
 import { WorkItemEventsSchema } from '../src/task-center/api-contract.ts';
 
@@ -21,7 +21,7 @@ async function harness(t) {
   const store = new TaskStore(db);
   const tokens = new AdminTokenStore(db);
   const admin = tokens.issue();
-  const server = createTaskCenterServer({ store, tokens, projects, ledger: new BudgetLedger(db, { projects, budget: {} }) });
+  const server = createTaskCenterServer({ store, tokens, projects, ledger: new UsageLedger(db) });
   await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
   t.after(() => { server.closeAllConnections(); server.close(); });
   const api = path => fetch(`http://127.0.0.1:${server.address().port}${path}`, { headers: { authorization: `Bearer ${admin}` } });

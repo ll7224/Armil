@@ -11,7 +11,7 @@ import { TaskStore } from '../src/task-center/store.ts';
 import { TaskScheduler } from '../src/task-center/scheduler.ts';
 import { createMockExecutor, RoutingExecutor } from '../src/task-center/executor.ts';
 import { DirectStageExecutor, classifyViaProxy, followUpFor } from '../src/task-center/classifier.ts';
-import { BudgetLedger } from '../src/task-center/budget.ts';
+import { UsageLedger } from '../src/task-center/usage-ledger.ts';
 import { createModelProxyServer, ModelAccessRegistry } from '../src/task-center/model-proxy.ts';
 import { WorkItemDetailSchema } from '../src/task-center/api-contract.ts';
 
@@ -45,7 +45,7 @@ test('config: native engine/provider pairs load; mismatches fail with a clear me
   bad({ engine: 'claude-code', provider: 'openai', model: 'gpt-test' }, /引擎 claude-code 只能搭配 anthropic 模型/);
   bad({ engine: 'codex', provider: 'anthropic' }, /引擎 codex 只能搭配 openai 模型/);
   bad({ capabilities: ['classify'] }, /能力 classify 只能由 direct 引擎执行/);
-  bad({ model: 'claude-unpriced' }, /不在价格表中/);
+  assert.doesNotThrow(() => configWith([{ ...agentDefs[1], model: 'claude-unpriced' }]), 'models outside the official price table only lose cost estimates (D21)');
   bad({ projects: ['nope'] }, /不存在的项目 nope/);
   assert.throws(() => configWith([agentDefs[1], agentDefs[1]]), /Agent id 重复/);
   assert.throws(
@@ -218,7 +218,7 @@ async function fakeModelUpstream(t, classification) {
 }
 
 for (const provider of ['anthropic', 'openai']) {
-  test(`${provider}: classification runs through the real SDK and proxy, and its cost lands in the project budget`, async t => {
+  test(`${provider}: classification runs through the real SDK and proxy, and its cost lands in the project usage`, async t => {
     const verdict = { taskType: 'bug', clarity: 'clear', summary: '修复登录', reasoning: '明确缺陷', openQuestions: [] };
     const upstream = await fakeModelUpstream(t, verdict);
     const dir = mkdtempSync(join(tmpdir(), 'agents-e2e-'));
@@ -236,7 +236,7 @@ for (const provider of ['anthropic', 'openai']) {
       reservation: { defaultMaxOutputTokens: 4096 },
     }, '/srv');
     const store = new TaskStore(db);
-    const ledger = new BudgetLedger(db, config);
+    const ledger = new UsageLedger(db);
     const access = new ModelAccessRegistry();
     let scheduler;
     const proxy = createModelProxyServer({
@@ -276,45 +276,9 @@ for (const provider of ['anthropic', 'openai']) {
     const [classifyStage] = store.listStageTasks(item.id);
     assert.deepEqual([record.stageId, record.workItemId, record.inputTokens, record.outputTokens], [classifyStage.id, item.id, 500, 100]);
     const expected = provider === 'anthropic' ? (500 * 4 + 100 * 20) / 1e6 : (500 * 2 + 100 * 8) / 1e6;
-    assert.equal(ledger.summary('sandbox-a').spentUsd, expected);
+    assert.equal(ledger.summary('sandbox-a').costUsd, expected);
   });
 }
-
-test('when the budget cannot cover classification, the stage pauses instead of failing', async t => {
-  const upstream = await fakeModelUpstream(t, {});
-  const dir = mkdtempSync(join(tmpdir(), 'agents-budget-'));
-  t.after(() => rmSync(dir, { recursive: true, force: true }));
-  const { db } = openDatabase(join(dir, 'tc.db'));
-  t.after(() => db.close());
-  const config = parseTaskCenterConfig({
-    pricing,
-    projects: [{ ...projectA, budget: { limitUsd: 0.0001 }, models: { openai: { baseUrl: `${upstream.base}/v1`, apiKeyEnv: 'A_OPENAI' } } }],
-    agents: [agentDefs[0]],
-  }, '/srv');
-  const store = new TaskStore(db);
-  const ledger = new BudgetLedger(db, config);
-  const access = new ModelAccessRegistry();
-  let scheduler;
-  const proxy = createModelProxyServer({
-    config, ledger, access, env: { A_OPENAI: 'k' },
-    onPause: (context, reason) => scheduler.pauseStage(context.stageId, reason),
-  });
-  await new Promise(resolve => proxy.listen(0, '127.0.0.1', resolve));
-  t.after(() => { proxy.closeAllConnections(); proxy.close(); });
-  const origin = `http://127.0.0.1:${proxy.address().port}`;
-  scheduler = new TaskScheduler(store, new RoutingExecutor({ direct: new DirectStageExecutor(), cli: createMockExecutor(1) }), config.projects, {
-    agents: new AgentRegistry(config.agents, config.projects),
-    owner: 'core', leaseMs: 90_000, pollIntervalMs: 10,
-    modelAccess: { registry: access, anthropicBaseUrl: `${origin}/anthropic`, openaiBaseUrl: `${origin}/openai/v1` },
-  });
-
-  const item = publish(store, '任意');
-  await scheduler.runUntilIdle();
-  const [stage] = store.listStageTasks(item.id);
-  assert.equal(stage.status, 'needs_attention');
-  assert.match(stage.attentionReason, /预算已用尽/);
-  assert.equal(upstream.requests.length, 0);
-});
 
 /** 同一能力的两个 Agent 分属不同厂商；openai 的排在前面，用来证明优先条件而非配置顺序决定挑选结果 */
 const twoTesters = [
@@ -322,41 +286,11 @@ const twoTesters = [
   { id: 'tester-anthropic', role: '测试员', capabilities: ['test', 'report'], engine: 'claude-code', provider: 'anthropic', model: 'claude-opus-5-5' },
 ];
 
-test('registry: a usable agent is preferred; when the usable ones are busy the stage waits; with none usable picking is unchanged', () => {
+test('registry: without a budget preference the least-loaded agent in configuration order is picked', () => {
   const config = configWith(twoTesters);
   const registry = new AgentRegistry(config.agents, config.projects);
-  const anthropicOnly = agent => agent.provider === 'anthropic';
   assert.equal(registry.pick('test', 'sandbox-a', new Map()).agent.id, 'tester-openai');
-  assert.equal(registry.pick('test', 'sandbox-a', new Map(), undefined, anthropicOnly).agent.id, 'tester-anthropic');
-  assert.equal(registry.pick('test', 'sandbox-a', new Map([['tester-anthropic', 1]]), undefined, anthropicOnly).kind, 'busy');
-  assert.equal(registry.pick('test', 'sandbox-a', new Map(), undefined, () => false).agent.id, 'tester-openai');
+  assert.equal(registry.pick('test', 'sandbox-a', new Map([['tester-openai', 1]])).agent.id, 'tester-anthropic');
+  assert.equal(registry.pick('test', 'sandbox-a', new Map([['tester-openai', 1], ['tester-anthropic', 1]])).kind, 'busy');
 });
 
-test('retry eligibility passes when any eligible agent can call its model, and normal scheduling claims with that agent', async t => {
-  const dir = mkdtempSync(join(tmpdir(), 'agents-retry-'));
-  t.after(() => rmSync(dir, { recursive: true, force: true }));
-  const { db } = openDatabase(join(dir, 'tc.db'));
-  t.after(() => db.close());
-  const config = configWith(twoTesters);
-  const store = new TaskStore(db);
-  const ledger = new BudgetLedger(db, config);
-  const scheduler = new TaskScheduler(store, createMockExecutor(1), config.projects, {
-    owner: 'core', agents: new AgentRegistry(config.agents, config.projects), leaseMs: 90_000, pollIntervalMs: 20,
-    retryBlockedReason: (project, agent) => ledger.retryBlockReason(project.id, agent.provider),
-  });
-  t.after(() => scheduler.stop());
-  const item = store.createWorkItem({ projectId: 'sandbox-a', template: 'standalone-test', title: 't', goal: 'g' });
-  const [stage] = store.listStageTasks(item.id);
-  store.claimStage(stage.id, 'old-core', 90_000, 'tester-openai');
-  store.markNeedsAttention(stage.id, 'old-core', '模型调用被封禁');
-
-  ledger.block('sandbox-a', 'openai', '无法计量');
-  assert.equal(scheduler.workItemControls(item.id).retry, true, 'the anthropic tester can still run it');
-  ledger.block('sandbox-a', 'anthropic', '无法计量');
-  assert.match(scheduler.workItemControls(item.id).reason, /模型调用仍被封禁/);
-  ledger.unblock('sandbox-a', 'anthropic');
-
-  await scheduler.controlWorkItem(item.id, 'retry', { stageId: stage.id, attempt: 1 }, 'admin');
-  await scheduler.runUntilIdle();
-  assert.equal(store.getStageTask(stage.id).agentId, 'tester-anthropic');
-});

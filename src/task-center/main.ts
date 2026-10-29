@@ -10,7 +10,8 @@ import { randomUUID } from 'node:crypto';
 import { join } from 'node:path';
 import { AgentRegistry } from './agents.js';
 import { AdminTokenStore } from './auth.js';
-import { BudgetLedger } from './budget.js';
+import { UsageLedger } from './usage-ledger.js';
+import { UsageAlerts } from './usage-alerts.js';
 import { DirectStageExecutor } from './classifier.js';
 import { DockerCli } from './docker.js';
 import { githubCodeHostFromEnv } from './code-host.js';
@@ -66,14 +67,16 @@ pruneEvents();
 const pruneTimer = setInterval(pruneEvents, 60 * 60 * 1000);
 
 /** 模型代理：CLI 只拿到本核心签发的临时令牌，真实 Key 从 .env 读取并由代理注入 */
-const ledger = new BudgetLedger(db, config);
+/** 用量账本只统计、不限额（D21）；执行异常提醒按单次尝试的阈值记一次 */
+const ledger = new UsageLedger(db);
+const usageAlerts = new UsageAlerts(ledger, store, config.alerts);
 const modelAccess = new ModelAccessRegistry();
 const proxyOrigin = `http://${config.modelProxy.host}:${config.modelProxy.port}`;
 /**
  * Agent 池与执行器：direct 引擎经代理直连模型 API；CLI 引擎按配置在 Docker Worker 中运行，或用模拟执行器。
  * Docker 不可用时 CLI 类阶段停在就绪并展示原因，绝不退回宿主机直接执行；每分钟重新自检一次。
  */
-const agents = new AgentRegistry(config.agents, config.projects, config.connections, modelEnv, config.pricing);
+const agents = new AgentRegistry(config.agents, config.projects, config.connections, modelEnv);
 const docker = new DockerCli();
 let dockerUnavailable: string | undefined;
 const checkDocker = async () => {
@@ -115,8 +118,6 @@ const scheduler = new TaskScheduler(store, executor, config.projects, {
   globalConcurrency: config.concurrency.global,
   externalRuns: () => discussion?.activeRuns ?? [],
   maxStageAttempts: config.maxStageAttempts,
-  // 订阅供应商不受美元预算与按量封禁约束（D20），项目开关由 Agent 注册表检查
-  retryBlockedReason: (project, agent, estimate) => agent.engine === 'core' || agents.isSubscription(agent) ? undefined : ledger.retryBlockReason(project.id, agent.provider, estimate),
   maxRepairRounds: config.maxRepairRounds,
   modelAccess: {
     registry: modelAccess,
@@ -148,15 +149,14 @@ discussion = new DiscussionService({
   modelAccess: { registry: modelAccess, anthropicBaseUrl: `${proxyOrigin}/anthropic`, openaiBaseUrl: `${proxyOrigin}/openai/v1` },
   openRepo: project => GitRepoReader.open(workspaces, project.id, project.workspaceDir, project.baseRef ?? 'HEAD', maskCodeSecrets, sensitiveFileLabel),
 });
-/** 出站通知：需要我决定、执行失败、预算耗尽、发布完成；未配置通道时不启用 */
+/** 出站通知：需要我决定、执行失败、执行用量异常、发布完成；未配置通道时不启用 */
 const channel = channelRouteFromConfig(config);
 if ('unavailable' in channel) console.warn(`[task-center] ${channel.unavailable}`);
 const notifier = 'route' in channel ? new Notifier({
   store, route: channel.route, projects: config.projects,
   onError: error => console.error('[task-center] 通知失败', error),
 }) : undefined;
-const setup = new SetupService(configPath, config, codeHost, process.env, configAtStart, projectId => projectHasHistory(store, projectId),
-  change => store.recordBillingChange({ ...change, actor: 'admin' }));
+const setup = new SetupService(configPath, config, codeHost, process.env, configAtStart, projectId => projectHasHistory(store, projectId));
 const connectionDiagnostics = new ConnectionDiagnostics({ setup, ledger, config });
 const server = createTaskCenterServer({
   store, tokens, projects: config.projects, ledger,
@@ -173,12 +173,11 @@ const proxy = createModelProxyServer({
   ledger,
   access: modelAccess,
   env: modelEnv,
-  onPause: (context, reason, kind, estimate) => {
+  onPause: (context, reason) => {
     console.warn(`[model-proxy] 暂停 ${context.label ?? context.stageId ?? context.projectId}：${reason}`);
-    // 先登记预算通知，阶段随后转待人处理时与之共用业务键，不会再通知一次
-    if (kind === 'budget_exhausted') notifier?.budgetExhausted(context, reason);
-    if (context.stageId) scheduler.pauseStage(context.stageId, reason, { attempt: context.attempt, estimate, connection: context.connection });
+    if (context.stageId) scheduler.pauseStage(context.stageId, reason, { attempt: context.attempt });
   },
+  onRecorded: context => { if (usageAlerts.check(context)) console.warn(`[model-proxy] 执行用量异常：${context.label ?? context.stageId}`); },
   onUpstreamLimit: (context, reason) => {
     if (reason) console.warn(`[model-proxy] ${context.label ?? context.stageId ?? context.projectId}：${reason}`);
     if (context.stageId) scheduler.noteUpstreamLimit(context.stageId, context.attempt, reason);

@@ -8,7 +8,7 @@ import { TaskStore } from '../src/task-center/store.ts';
 import { TaskScheduler } from '../src/task-center/scheduler.ts';
 import { AgentRegistry } from '../src/task-center/agents.ts';
 import { AdminTokenStore } from '../src/task-center/auth.ts';
-import { BudgetLedger } from '../src/task-center/budget.ts';
+import { UsageLedger } from '../src/task-center/usage-ledger.ts';
 import { createTaskCenterServer } from '../src/task-center/http.ts';
 import { WorkItemDetailSchema, WorkItemEventsSchema } from '../src/task-center/api-contract.ts';
 import { DockerStageExecutor } from '../src/task-center/docker-executor.ts';
@@ -25,7 +25,7 @@ function attemptDir(t, stage = { id: 'stage', attempts: 1 }) {
   return dataDir;
 }
 
-function harness(t, { executor: supplied, budgetCheck = false, extraAgents = [], externalRuns = () => [], globalConcurrency = 1 } = {}) {
+function harness(t, { executor: supplied, extraAgents = [], externalRuns = () => [], globalConcurrency = 1 } = {}) {
   const dir = mkdtempSync(join(tmpdir(), 'item-control-'));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   const file = join(dir, 'tc.db');
@@ -35,11 +35,10 @@ function harness(t, { executor: supplied, budgetCheck = false, extraAgents = [],
   const project = { id: 'p', name: 'p', workspaceDir: dir, maxConcurrency: 1, budget: { limitUsd: 1 }, models: {} };
   const agent = { id: 'tester', role: 'tester', capabilities: ['test', 'report', 'product'], engine: 'claude-code', provider: 'anthropic', model: 'm', skills: [], projects: ['p'], maxConcurrency: 1 };
   const registry = new AgentRegistry([agent, ...extraAgents], [project]);
-  const ledger = new BudgetLedger(db, { projects: [project], budget: {} });
+  const ledger = new UsageLedger(db);
   const executor = supplied ?? { run: async () => ({ output: 'ok' }), inspectInterrupted: async () => ({ kind: 'restart' }) };
   const makeScheduler = () => new TaskScheduler(store, executor, [project], {
     owner: 'core', agents: registry, leaseMs: 90_000, pollIntervalMs: 20, externalRuns, globalConcurrency,
-    ...(budgetCheck ? { retryBlockedReason: (p, a) => ledger.retryBlockReason(p.id, a.provider) } : {}),
   });
   const scheduler = makeScheduler();
   t.after(() => scheduler.stop());
@@ -109,14 +108,12 @@ test('specified retry persists and claims only the chosen Agent after restart an
   assert.equal(claimed.payload.stageTask.attempts,2);assert.equal(claimed.payload.route.model,'changed-after-restart');
 });
 
-test('specified retry refuses an ineligible Agent and checks the selected Agent budget', async t => {
+test('specified retry refuses an ineligible Agent; usage never makes an Agent unavailable', async t => {
   const codex={id:'codex',role:'Codex',capabilities:['test'],engine:'codex',provider:'openai',model:'new',skills:[],projects:['p'],maxConcurrency:1};
-  const c=harness(t,{extraAgents:[codex],budgetCheck:true});const {item,stage,input}=c.blocked();
+  const c=harness(t,{extraAgents:[codex]});const {item,stage,input}=c.blocked();
   await assert.rejects(c.scheduler.controlWorkItem(item.id,'retry',{...input,agentId:'unknown'},'admin'),/不具备/);
-  c.ledger.block('p','openai','missing usage');
-  assert.match(c.scheduler.workItemControls(item.id).agents.find(agent=>agent.id==='codex').reason,/封禁/);
-  await assert.rejects(c.scheduler.controlWorkItem(item.id,'retry',{...input,agentId:'codex'},'admin'),/封禁/);
   assert.equal(c.store.getStageTask(stage.id).status,'needs_attention');
+  assert.equal(c.scheduler.workItemControls(item.id).agents.find(agent=>agent.id==='codex').reason,undefined);
   await assert.rejects(c.scheduler.controlWorkItem(item.id,'stop',{...input,agentId:'codex'},'admin'),/不能指定/);
 });
 
@@ -166,15 +163,11 @@ test('retry waits for old execution, serializes simultaneous requests and reject
   await assert.rejects(c.scheduler.controlWorkItem(item.id, 'stop', input, 'admin'), /已变化/);
 });
 
-test('stop failure leaves task blocked; budget/usage blocks cannot be bypassed by retry', async t => {
-  const c = harness(t, { budgetCheck: true, executor: { run: async () => ({ output: 'ok' }), inspectInterrupted: async () => ({ kind: 'restart' }), ensureStopped: async () => { throw new Error('Docker unavailable'); } } });
+test('stop failure leaves task blocked; old metering blocks no longer gate retry', async t => {
+  const c = harness(t, { executor: { run: async () => ({ output: 'ok' }), inspectInterrupted: async () => ({ kind: 'restart' }), ensureStopped: async () => { throw new Error('Docker unavailable'); } } });
   const { item, stage, input } = c.blocked();
-  c.ledger.block('p', 'anthropic', '无法计量');
-  assert.equal(c.scheduler.workItemControls(item.id).retry, false);
-  await assert.rejects(c.scheduler.controlWorkItem(item.id, 'retry', input, 'admin'), /封禁/);
-  c.ledger.unblock('p', 'anthropic');
-  c.project.budget.limitUsd = 0;
-  await assert.rejects(c.scheduler.controlWorkItem(item.id, 'retry', input, 'admin'), /预算不足/);
+  c.store.db.prepare("INSERT INTO model_blocks (project_id, provider, reason, created_at) VALUES ('p', 'anthropic', '旧封禁', 'x')").run();
+  assert.equal(c.scheduler.workItemControls(item.id).retry, true);
   await assert.rejects(c.scheduler.controlWorkItem(item.id, 'stop', input, 'admin'), /旧执行未确认退出/);
   assert.equal(c.store.getStageTask(stage.id).status, 'needs_attention');
 });
@@ -300,16 +293,16 @@ test('Docker confirms only labeled old containers stopped and propagates daemon 
   await assert.rejects(wrapped.ensureStopped({ id: 'stage', attempts: 1 }), /daemon down/);
 });
 
-test('core and direct controls do not require Docker; a budget change during exit confirmation is rechecked', async t => {
+test('core and direct controls do not require Docker; retry waits for exit confirmation before committing', async t => {
   const routing = new RoutingExecutor({ cli: { ensureStopped: async () => { throw new Error('must not query Docker'); } }, direct: {} });
   await routing.ensureStopped({ id: 'core-stage' }, { engine: 'core' });
   await routing.ensureStopped({ id: 'direct-stage' }, { engine: 'direct' });
   let finish;
-  const c = harness(t, { budgetCheck: true, executor: { ensureStopped: () => new Promise(resolve => { finish = resolve; }) } });
+  const c = harness(t, { executor: { ensureStopped: () => new Promise(resolve => { finish = resolve; }) } });
   const { item, input } = c.blocked();
   const operation = c.scheduler.controlWorkItem(item.id, 'retry', input, 'admin');
-  c.ledger.block('p', 'anthropic', '计量缺失');
+  assert.equal(c.store.getWorkItem(item.id).status, 'needs_attention', 'nothing is committed while the old worker may still run');
   finish();
-  await assert.rejects(operation, /封禁/);
-  assert.equal(c.store.getWorkItem(item.id).status, 'needs_attention');
+  await operation;
+  assert.equal(c.store.getWorkItem(item.id).status, 'running');
 });

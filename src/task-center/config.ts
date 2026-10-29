@@ -54,15 +54,8 @@ export interface ModelRoute {
   connectionId: string;
   provider: ModelProvider;
   upstream: ProjectUpstream;
-  prices?: Array<Omit<ModelPrice, 'provider'>>;
-  /** 新目录尝试冻结选中模型的有效价格；缺项不能回退到重启后的全局价格。 */
-  pricesLocked?: boolean;
   /** 新目录规则下，本尝试可使用的主模型及小模型；旧路由缺省保持原规则。 */
   allowedModels?: string[];
-  /** 订阅计费的供应商；缺省为按量计费。随尝试快照保存，切换计费方式只影响新尝试 */
-  billing?: 'subscription';
-  /** 调度器认领时已按项目开关准入订阅调用的项目；接回在途尝试时沿用，项目开关之后的变更只影响新尝试 */
-  subscriptionAdmitted?: string;
 }
 
 /**
@@ -85,13 +78,7 @@ const ProjectSchema = z.object({
     anthropic: ProjectUpstreamSchema.optional(),
     openai: ProjectUpstreamSchema.optional(),
   }).default({}),
-  /** 项目累计模型费用上限（美元）；未配置时该项目不允许任何模型调用，避免「不限额」自动执行 */
-  budget: z.object({ limitUsd: z.number().positive() }).optional(),
-  /**
-   * 允许调用按订阅计费的供应商（D20）。订阅调用不计入美元预算，额度由中转侧 Key 的上限保证，本系统不限次数；
-   * 缺省 false：订阅供应商在该项目的调度与模型代理准入中都被拒绝。
-   */
-  subscriptionMetering: z.boolean().default(false),
+  // 模型调用只统计、不限额（D21）：旧配置里的 budget、subscriptionMetering 在解析时被丢弃，不报错。
   /** Worker 从项目仓库的哪个引用切出工作分支（首次为某工作项建分支时使用） */
   baseRef: z.string().min(1).default('HEAD'),
   /** Worker 的出站网络：只有白名单内的域名能经依赖代理访问，其余一律拒绝并产生越界请求 */
@@ -134,7 +121,7 @@ const ProjectSchema = z.object({
     maintainerRoles: z.array(z.enum(['admin', 'maintain', 'write', 'triage', 'read'])).default(['admin', 'maintain', 'write']),
     /** 仓库目标说明，评分时作为「值得做」的参照 */
     goal: z.string().max(4_000).optional(),
-    /** 每轮最多评分几个候选，避免一次性涌入大量 Issue 时集中消耗预算 */
+    /** 每轮最多评分几个候选，避免一次性涌入大量 Issue 时集中消耗模型用量 */
     maxScoresPerRun: z.number().int().min(1).default(20),
   }).optional(),
   /** 交付前对工作项改动的检查规则（路径支持 * 匹配单段、** 匹配任意层级） */
@@ -185,7 +172,7 @@ const ProjectSchema = z.object({
   }).default({}),
 });
 
-/** 价格表条目：单位为「美元 / 百万 token」，按中转或官方的实际单价填写 */
+/** 官方价格表条目：单位为「美元 / 百万 token」，按厂商官方单价填写，不按中转价换算 */
 const PriceSchema = z.object({
   provider: z.enum(MODEL_PROVIDERS),
   /** 与请求体 model 字段完全一致的模型名 */
@@ -203,8 +190,16 @@ const PriceSchema = z.object({
 });
 export type ModelPrice = z.infer<typeof PriceSchema>;
 
-/** Agent 可复用的连接；可为中转设置实际单价，未覆盖的模型沿用全局价格。 */
-export const ModelConnectionSchema = ProjectUpstreamSchema.extend({
+/** 已不再使用的连接字段（D21）：费用只按官方价格表折算，不区分计费方式。旧配置仍可读取，解析时丢弃 */
+const RETIRED_CONNECTION_FIELDS = ['pricing', 'billing'] as const;
+
+/** Agent 可复用的连接；费用一律按全局官方价格表折算。 */
+export const ModelConnectionSchema = z.preprocess(value => {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return value;
+  const copy = { ...(value as Record<string, unknown>) };
+  for (const field of RETIRED_CONNECTION_FIELDS) delete copy[field];
+  return copy;
+}, ProjectUpstreamSchema.extend({
   id: z.string().regex(/^[a-z0-9][a-z0-9-]*$/, '连接 id 只能包含小写字母、数字和连字符'),
   name: z.string().trim().min(1).max(200).optional(),
   enabled: z.boolean().default(true),
@@ -215,16 +210,10 @@ export const ModelConnectionSchema = ProjectUpstreamSchema.extend({
       return ['http:', 'https:'].includes(url.protocol) && !url.username && !url.password && !url.search && !url.hash;
     } catch { return false; }
   }, '连接地址须为不含凭证、查询参数或片段的 HTTP(S) URL').optional(),
-  pricing: z.array(PriceSchema.omit({ provider: true })).default([]),
-  /**
-   * 计费方式（D20）：metered 按价格表计美元并受预算约束；subscription 为订阅中转，金额记为未知、不需要逐模型单价，
-   * 只能在开启了 subscriptionMetering 的项目中调用。
-   */
-  billing: z.enum(['metered', 'subscription']).default('metered'),
-  /** 管理员选中的模型目录，仅用于推荐；旧 Agent 与手填模型仍按单价校验。 */
+  /** 管理员选中的模型目录，仅用于推荐，不是运行时白名单。 */
   models: z.array(z.string().trim().min(1).max(200)).max(500).optional(),
   enabledModels: z.array(z.string().trim().min(1).max(200)).max(500).transform(models => [...new Set(models)]).optional(),
-}).strict();
+}).strict());
 export type ModelConnection = z.infer<typeof ModelConnectionSchema>;
 
 /**
@@ -259,11 +248,11 @@ const AgentSchema = z.object({
   provider: z.enum(MODEL_PROVIDERS),
   /** 引用独立连接；缺省保持原有项目 × 厂商上游规则 */
   connectionId: z.string().min(1).optional(),
-  /** 模型名，必须出现在价格表中 */
+  /** 模型名；在官方价格表中时可折算费用，不在时费用记为未知 */
   model: z.string().min(1),
   /**
-   * Claude Code 做后台小事（如生成标题、摘要）用的小模型，必须出现在价格表中；缺省与 model 相同。
-   * 只对 claude-code 引擎有意义：不固定的话 Claude Code 会请求内置的默认小模型，它不在价格表里就会被代理拒绝并暂停阶段。
+   * Claude Code 做后台小事（如生成标题、摘要）用的小模型；缺省与 model 相同。
+   * 只对 claude-code 引擎有意义：固定后 Claude Code 不会请求供应商未启用的内置默认小模型。
    */
   smallModel: z.string().min(1).optional(),
   /** 追加到阶段提示词前的角色说明 */
@@ -328,7 +317,7 @@ const TaskCenterConfigSchema = z.object({
     sweepIntervalMs: z.number().int().min(60_000).default(60 * 60_000),
   }).default({}),
   /**
-   * 通信通道（只出站）：在进入「需要我决定」、执行失败、预算耗尽、发布完成时推送通知，附桌面深链接 agent-os://task/<id>。
+   * 通信通道（只出站）：在进入「需要我决定」、执行失败、执行用量异常、发布完成时推送通知，附桌面深链接 agent-os://task/<id>。
    * 未配置或凭证缺失时不发送任何通知，核心照常运行。
    */
   channels: z.object({
@@ -397,12 +386,16 @@ const TaskCenterConfigSchema = z.object({
     host: z.string().default('127.0.0.1'),
     port: z.number().int().min(1).max(65_535).default(7422),
   }).default({}),
-  /** 全局价格表；不在表中的模型一律拒绝调用 */
+  /** 官方价格表：只用于把用量折算成费用，不限制调用；表中没有的模型费用记为未知（D21） */
   pricing: z.array(PriceSchema).default([]),
-  /** 全局累计费用上限（美元），跨项目共享；缺省不设全局上限，仅受各项目上限约束 */
-  budget: z.object({ globalLimitUsd: z.number().positive().optional() }).default({}),
-  /** 请求未声明最大输出 token 时，预留额度按这个输出量估算 */
-  reservation: z.object({ defaultMaxOutputTokens: z.number().int().positive().default(32_000) }).default({}),
+  /**
+   * 执行异常提醒（D21）：单次执行尝试按官方价折算的费用超过 attemptCostUsd，或含有无法折算费用的调用且 token 总量超过
+   * attemptTokens 时，发一次通知并记在时间线上；只提醒，不中止执行。旧配置里的 budget、reservation 解析时丢弃。
+   */
+  alerts: z.object({
+    attemptCostUsd: z.number().positive().default(5),
+    attemptTokens: z.number().int().positive().default(5_000_000),
+  }).default({}),
   projects: z.array(ProjectSchema).min(1),
   /** Agent 共享的模型连接；没有配置时旧项目级上游保持有效 */
   connections: z.array(ModelConnectionSchema).default([]),
@@ -410,16 +403,10 @@ const TaskCenterConfigSchema = z.object({
   agents: z.array(AgentSchema).default([]),
 }).superRefine((config, ctx) => {
   const projectsById = new Map(config.projects.map(project => [project.id, project]));
-  const pricedModels = new Set(config.pricing.map(price => `${price.provider}/${price.model}`));
   const connections = new Map<string, ModelConnection>();
   for (const [index, connection] of config.connections.entries()) {
     if (connections.has(connection.id)) ctx.addIssue({ code: 'custom', path: ['connections', index, 'id'], message: `连接 id 重复: ${connection.id}` });
     connections.set(connection.id, connection);
-    const models = new Set<string>();
-    for (const [priceIndex, price] of connection.pricing.entries()) {
-      if (models.has(price.model)) ctx.addIssue({ code: 'custom', path: ['connections', index, 'pricing', priceIndex], message: `连接 ${connection.id} 的模型价格重复: ${price.model}` });
-      models.add(price.model);
-    }
   }
   const agentIds = new Set<string>();
   for (const [index, agent] of config.agents.entries()) {
@@ -456,16 +443,8 @@ const TaskCenterConfigSchema = z.object({
         ctx.addIssue({ code: 'custom', path: at('engine'), message: `Agent ${agent.id} 的能力 ${capability} 只能由 direct 引擎执行（不启动 CLI）` });
       }
     }
-    const hasPrice = (model: string) => connection?.billing === 'subscription' || connection?.pricing.some(price => price.model === model) || pricedModels.has(`${agent.provider}/${model}`);
-    if (!hasPrice(agent.model) && connection?.enabledModels === undefined) {
-      ctx.addIssue({ code: 'custom', path: at('model'), message: `Agent ${agent.id} 的模型 ${agent.provider}/${agent.model} 不在价格表中` });
-    }
-    if (agent.smallModel !== undefined) {
-      if (agent.engine !== 'claude-code') {
-        ctx.addIssue({ code: 'custom', path: at('smallModel'), message: `Agent ${agent.id} 的 smallModel 只对 claude-code 引擎有效` });
-      } else if (!hasPrice(agent.smallModel) && connection?.enabledModels === undefined) {
-        ctx.addIssue({ code: 'custom', path: at('smallModel'), message: `Agent ${agent.id} 的小模型 ${agent.provider}/${agent.smallModel} 不在价格表中` });
-      }
+    if (agent.smallModel !== undefined && agent.engine !== 'claude-code') {
+      ctx.addIssue({ code: 'custom', path: at('smallModel'), message: `Agent ${agent.id} 的 smallModel 只对 claude-code 引擎有效` });
     }
     // 显式列出的项目必须存在，且配置了该 Agent 所需厂商的上游
     for (const projectId of agent.projects ?? []) {

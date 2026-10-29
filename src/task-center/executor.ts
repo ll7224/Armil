@@ -61,7 +61,7 @@ export function isShutdown(signal: AbortSignal): boolean {
 
 /**
  * 固定 Claude Code 可能请求的所有模型：主模型、子代理与各档位别名都用 Agent 的 model，后台小事用 smallModel（缺省同 model）。
- * 不固定时 Claude Code 会按内置默认值请求其他模型，它们不在价格表里会被模型代理拒绝，阶段随即暂停。
+ * 不固定时 Claude Code 会按内置默认值请求其他模型，它们不在供应商启用的目录里会被模型代理拒绝，阶段随即暂停。
  * 其他引擎返回空对象。
  */
 export function claudeCodeModelEnv(agent: Pick<AgentConfig, 'engine' | 'model' | 'smallModel'>): Record<string, string> {

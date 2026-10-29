@@ -13,7 +13,7 @@ import { ReleaseGateExecutor, resolveInputs } from '../src/task-center/release-g
 import { parseWorkflowTriggers, releaseGateViolation } from '../src/task-center/workflow-triggers.ts';
 import { parseTaskCenterConfig } from '../src/task-center/config.ts';
 import { AdminTokenStore } from '../src/task-center/auth.ts';
-import { BudgetLedger } from '../src/task-center/budget.ts';
+import { UsageLedger } from '../src/task-center/usage-ledger.ts';
 import { createTaskCenterServer } from '../src/task-center/http.ts';
 
 const DISPATCH_ONLY = `name: Release
@@ -258,7 +258,7 @@ test('without a release pipeline the task ends after merging; release gates do n
   await g.scheduler.runUntilIdle();
   const tokens = new AdminTokenStore(g.db);
   const admin = tokens.issue();
-  const server = createTaskCenterServer({ store: g.store, tokens, projects: [project], ledger: new BudgetLedger(g.db, { projects: [project], budget: {} }) });
+  const server = createTaskCenterServer({ store: g.store, tokens, projects: [project], ledger: new UsageLedger(g.db) });
   await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
   t.after(() => { server.closeAllConnections(); server.close(); });
   const gate = g.store.listGates({ status: 'pending' })[0];

@@ -5,9 +5,9 @@ import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { openDatabase } from '../src/task-center/db.ts';
-import { BudgetLedger } from '../src/task-center/budget.ts';
+import { UsageLedger } from '../src/task-center/usage-ledger.ts';
 import { createModelProxyServer, ModelAccessRegistry, upstreamUrl } from '../src/task-center/model-proxy.ts';
-import { costMicros, reservationMicros, UsageAccumulator } from '../src/task-center/model-usage.ts';
+import { costMicros, UsageAccumulator } from '../src/task-center/model-usage.ts';
 import { modelAccessEnv } from '../src/task-center/executor.ts';
 import { TaskStore } from '../src/task-center/store.ts';
 import { TaskScheduler } from '../src/task-center/scheduler.ts';
@@ -132,7 +132,7 @@ async function setup(t, { budget = { limitUsd: 1 }, globalLimitUsd, models, env,
     budget: { globalLimitUsd },
     reservation: { defaultMaxOutputTokens: 1000 },
   };
-  const ledger = new BudgetLedger(db, config);
+  const ledger = new UsageLedger(db);
   const access = new ModelAccessRegistry();
   const pauses = [];
   const proxy = createModelProxyServer({
@@ -176,12 +176,11 @@ test('Anthropic JSON: body passes through, the real key is injected, cost is boo
   assert.ok(!JSON.stringify(upstreamReq.headers).includes(env.token), 'the attempt token never reaches upstream');
 
   const summary = env.ledger.summary('sandbox-a');
-  assert.equal(summary.spentUsd, ANTHROPIC_COST_USD);
-  assert.equal(summary.reservedUsd, 0, 'reservation is released after settlement');
+  assert.equal(summary.costUsd, ANTHROPIC_COST_USD);
   assert.deepEqual(
     { ...summary.recent[0], createdAt: undefined },
     { projectId: 'sandbox-a', workItemId: 'w1', stageId: 's1', provider: 'anthropic', model: 'claude-test', statusCode: 200,
-      inputTokens: 100, outputTokens: 50, cacheReadTokens: 1000, cacheWriteTokens: 200, costUsd: ANTHROPIC_COST_USD, metering: 'metered', billing: 'metered', createdAt: undefined },
+      inputTokens: 100, outputTokens: 50, cacheReadTokens: 1000, cacheWriteTokens: 200, costUsd: ANTHROPIC_COST_USD, metering: 'metered', createdAt: undefined },
   );
 });
 
@@ -234,9 +233,9 @@ test('Anthropic and OpenAI SSE streams are relayed byte-for-byte and metered', a
   assert.equal(openaiReq.headers.authorization, `Bearer ${OPENAI_KEY}`);
   assert.equal(openaiReq.headers['x-api-key'], undefined);
 
-  const { recent, spentUsd } = env.ledger.summary('sandbox-a');
+  const { recent, costUsd } = env.ledger.summary('sandbox-a');
   assert.deepEqual(recent.map(r => [r.provider, r.costUsd]), [['openai', OPENAI_COST_USD], ['anthropic', ANTHROPIC_COST_USD]]);
-  assert.equal(spentUsd, Number((OPENAI_COST_USD + ANTHROPIC_COST_USD).toFixed(6)));
+  assert.equal(costUsd, Number((OPENAI_COST_USD + ANTHROPIC_COST_USD).toFixed(6)));
 });
 
 test('enabled supplier routes preserve streaming tool calls and record supplier/attempt attribution', async t => {
@@ -270,69 +269,10 @@ test('Anthropic JSON and SSE bill mixed cache TTLs separately and keep aggregate
   assert.equal(await stream.text(), ANTHROPIC_TTL_STREAM);
 
   const summary = env.ledger.summary('sandbox-a');
-  assert.equal(summary.spentUsd, ANTHROPIC_TTL_COST_USD * 2);
-  assert.equal(summary.reservedUsd, 0);
+  assert.equal(summary.costUsd, ANTHROPIC_TTL_COST_USD * 2);
   assert.deepEqual(summary.recent.map(record => [record.cacheWriteTokens, record.costUsd]), [
     [200, ANTHROPIC_TTL_COST_USD], [200, ANTHROPIC_TTL_COST_USD],
   ]);
-});
-
-test('when the budget runs out, new calls are refused and the stage is paused with a reason', async t => {
-  // 每次预留约 1000×20 = 20000 微美元（$0.02）+ 输入估算，上限 $0.05 只够两次在途
-  const env = await setup(t, { budget: { limitUsd: 0.05 } });
-  const statuses = [];
-  for (let i = 0; i < 40; i++) {
-    const res = await call(env, 'anthropic', anthropicBody('anthropic-json'));
-    statuses.push(res.status);
-    const body = await res.json();
-    if (res.status === 403) {
-      assert.equal(body.error.type, 'permission_error', 'non-retryable, so the CLI does not spin on it');
-      assert.match(body.error.message, /预算已用尽/);
-      break;
-    }
-  }
-  assert.equal(statuses.at(-1), 403);
-  const summary = env.ledger.summary('sandbox-a');
-  assert.ok(summary.spentUsd <= 0.05, `spent ${summary.spentUsd} stays within the limit`);
-  assert.equal(env.upstream.requests.length, statuses.length - 1, 'the refused call never reached upstream');
-  assert.equal(env.pauses.length, 1);
-  assert.equal(env.pauses[0].context.stageId, 's1');
-  assert.match(env.pauses[0].reason, /预算已用尽/);
-});
-
-test('the global budget caps spending across projects', async t => {
-  const env = await setup(t, { budget: { limitUsd: 100 }, globalLimitUsd: 0.001 });
-  const body = anthropicBody('anthropic-json');
-  const res = await call(env, 'anthropic', body);
-  assert.equal(res.status, 403);
-  assert.match((await res.json()).error.message, /全局预算已用尽/);
-  assert.deepEqual(env.pauses[0].estimate, { provider: 'anthropic', model: 'claude-test',
-    micros: reservationMicros(Buffer.byteLength(JSON.stringify(body)), body.max_tokens, pricing[0]) });
-});
-
-test('a successful response without usage blocks further automatic calls until an admin unblocks', async t => {
-  const env = await setup(t);
-  const first = await call(env, 'anthropic', anthropicBody('no-usage'));
-  assert.equal(first.status, 200, 'the response itself is still delivered');
-  await first.json();
-
-  const summary = env.ledger.summary('sandbox-a');
-  assert.equal(summary.recent[0].metering, 'unmeterable');
-  assert.ok(summary.recent[0].costUsd > 0, 'charged the conservative reservation');
-  assert.equal(summary.blocks[0].provider, 'anthropic');
-  assert.match(env.pauses[0].reason, /没有用量字段/);
-
-  const second = await call(env, 'anthropic', anthropicBody('anthropic-json'));
-  assert.equal(second.status, 403);
-  assert.match((await second.json()).error.message, /无法计量/);
-  assert.equal(env.upstream.requests.length, 1, 'blocked call never reached upstream');
-
-  const openai = await call(env, 'openai', openaiBody('openai-json'));
-  assert.equal(openai.status, 200, 'only the offending provider is blocked');
-  await openai.json();
-
-  assert.equal(env.ledger.unblock('sandbox-a', 'anthropic'), true);
-  assert.equal((await call(env, 'anthropic', anthropicBody('anthropic-json'))).status, 200);
 });
 
 test('upstream errors are relayed and not charged', async t => {
@@ -342,7 +282,6 @@ test('upstream errors are relayed and not charged', async t => {
   assert.equal((await res.json()).error.type, 'invalid_request_error');
   const [record] = env.ledger.summary('sandbox-a').recent;
   assert.deepEqual([record.statusCode, record.costUsd, record.metering], [400, 0, 'metered']);
-  assert.equal(env.ledger.summary('sandbox-a').blocks.length, 0);
 });
 
 test('model proxy refuses redirects without forwarding the upstream Key to another origin', async t=>{
@@ -350,11 +289,11 @@ test('model proxy refuses redirects without forwarding the upstream Key to anoth
   await new Promise(resolve=>target.listen(0,'127.0.0.1',resolve));t.after(()=>{target.closeAllConnections();target.close()});
   const env=await setup(t);
   const response=await call(env,'anthropic',{...anthropicBody('redirect'),redirectTo:`http://127.0.0.1:${target.address().port}/messages`});
-  assert.equal(response.status,502);assert.equal(calls,0);assert.equal(env.ledger.summary('sandbox-a').reservedUsd,0);
+  assert.equal(response.status,502);assert.equal(calls,0);
   assert.ok(!(await response.text()).includes(ANTHROPIC_KEY));
 });
 
-test('a client that disconnects mid-stream is charged conservatively and the upstream request is aborted', async t => {
+test('a client that disconnects mid-stream records the partial usage and the upstream request is aborted', async t => {
   const env = await setup(t);
   const abort = new AbortController();
   const res = await fetch(`${env.origin}/anthropic/v1/messages`, {
@@ -371,27 +310,22 @@ test('a client that disconnects mid-stream is charged conservatively and the ups
   const [record] = env.ledger.summary('sandbox-a').recent;
   assert.equal(record.metering, 'estimated');
   assert.equal(record.inputTokens, 100);
-  assert.ok(record.costUsd >= 0.02, 'at least the reserved amount, since upstream may bill the full output');
-  assert.equal(env.ledger.summary('sandbox-a').reservedUsd, 0);
+  assert.equal(record.costUsd, (100 * 4 + 1 * 20) / 1e6, 'the usage received before the disconnect, at the official price');
 });
 
-test('calls are refused before reaching upstream: unpriced model, missing budget, missing key, bad token', async t => {
-  const env = await setup(t);
+test('only configuration problems refuse calls: missing key, bad token; unpriced models and missing budgets run', async t => {
+  const env = await setup(t, { budget: null });
   const unpriced = await call(env, 'anthropic', { ...anthropicBody('anthropic-json'), model: 'claude-unknown' });
-  assert.equal(unpriced.status, 403);
-  assert.match((await unpriced.json()).error.message, /不在价格表中/);
+  assert.equal(unpriced.status, 200, 'a model outside the official price table runs (D21)');
+  assert.equal(env.ledger.summary('sandbox-a').recent[0].costUsd, null);
+  assert.equal(env.upstream.requests.length, 1);
 
   assert.equal((await call(env, 'anthropic', anthropicBody('anthropic-json'), 'aos_px_forged')).status, 401);
   const revoked = env.access.issue({ projectId: 'sandbox-a' });
   env.access.revoke(revoked);
   assert.equal((await call(env, 'anthropic', anthropicBody('anthropic-json'), revoked)).status, 401);
   assert.equal((await fetch(`${env.origin}/anthropic/v1/models`, { method: 'POST', headers: { 'x-api-key': env.token } })).status, 404);
-  assert.equal(env.upstream.requests.length, 0);
-
-  const noBudget = await setup(t, { budget: null });
-  const refused = await call(noBudget, 'anthropic', anthropicBody('anthropic-json'));
-  assert.equal(refused.status, 403);
-  assert.match((await refused.json()).error.message, /未配置预算/);
+  assert.equal(env.upstream.requests.length, 1, 'bad tokens never reach upstream');
 
   const noKey = await setup(t, { env: {} });
   const missing = await call(noKey, 'openai', openaiBody('openai-json'));
@@ -436,101 +370,7 @@ test('usage accumulator: later message_delta output overrides message_start; [DO
   assert.equal(new UsageAccumulator('openai', false).finish(), undefined);
 });
 
-test('refused estimate survives core restart and controls retry through the API', async t => {
-  const env = await setup(t, { budget: { limitUsd: 0.02 } });
-  const store = new TaskStore(env.db);
-  const item = store.createWorkItem({ projectId: 'sandbox-a', template: 'standalone-test', title: 't', goal: 'g' });
-  let issuedToken;
-  const body = { ...anthropicBody('anthropic-json'), max_tokens: 4000 };
-  const estimate = reservationMicros(Buffer.byteLength(JSON.stringify(body)), body.max_tokens, pricing[0]);
-  // 模拟 CLI：用调度器交来的环境变量调用代理，被拒后像真实 CLI 一样挂着，直到被中止
-  const cliLike = {
-    async run({ modelAccess, signal }) {
-      issuedToken = modelAccess.token;
-      const vars = modelAccessEnv(modelAccess);
-      const res = await fetch(`${vars.ANTHROPIC_BASE_URL}/v1/messages`, {
-        method: 'POST', headers: { 'x-api-key': vars.ANTHROPIC_API_KEY, 'content-type': 'application/json' },
-        body: JSON.stringify(body),
-      });
-      assert.equal(res.status, 403);
-      // 代理拒绝时已同步触发暂停，信号可能在这里之前就已中止
-      if (signal.aborted) throw new Error('aborted');
-      await new Promise((_, reject) => signal.addEventListener('abort', () => reject(new Error('aborted')), { once: true }));
-    },
-    inspectInterrupted: async () => ({ kind: 'restart' }),
-  };
-  const agents = new AgentRegistry([{
-    id: 'tester', role: '测试员', capabilities: ['test', 'report'], engine: 'claude-code', provider: 'anthropic',
-    model: 'configured-alias', skills: [], maxConcurrency: 1,
-  }], [env.project]);
-  const scheduler = new TaskScheduler(store, cliLike, [env.project], {
-    agents,
-    owner: 'core', leaseMs: 90_000, pollIntervalMs: 10,
-    modelAccess: { registry: env.access, anthropicBaseUrl: `${env.origin}/anthropic`, openaiBaseUrl: `${env.origin}/openai/v1` },
-  });
-  // 把代理的暂停回调接到调度器上（main.ts 里的接线方式）
-  env.pauses.push = function (entry) {
-    scheduler.pauseStage(entry.context.stageId, entry.reason, { attempt: entry.context.attempt, estimate: entry.estimate });
-    return Array.prototype.push.call(this, entry);
-  };
-
-  await scheduler.runUntilIdle();
-  const [stage] = store.listStageTasks(item.id);
-  assert.equal(stage.status, 'needs_attention');
-  assert.match(stage.attentionReason, /预算已用尽/);
-  assert.equal(store.getWorkItem(item.id).status, 'needs_attention');
-  assert.equal(env.access.resolve(issuedToken), undefined, 'token revoked after the run');
-  assert.deepEqual(env.pauses[0].estimate, { provider: 'anthropic', model: 'claude-test', micros: estimate });
-  await scheduler.stop();
-
-  // 新连接、新账本和调度器模拟核心重启，保留实际请求模型与 Agent 配置模型不同的情况。
-  const path = env.db.prepare('PRAGMA database_list').all().find(row => row.name === 'main').file;
-  const reopened = openDatabase(path).db;
-  t.after(() => reopened.close());
-  const restartedStore = new TaskStore(reopened);
-  const ledger = new BudgetLedger(reopened, env.config);
-  const restarted = new TaskScheduler(restartedStore, cliLike, [env.project], {
-    agents, owner: 'new-core', leaseMs: 90_000, pollIntervalMs: 10,
-    retryBlockedReason: (project, agent, last) => ledger.retryBlockReason(project.id, agent.provider, last),
-  });
-  t.after(() => restarted.stop());
-  const tokens = new AdminTokenStore(reopened);
-  const token = tokens.issue();
-  const server = createTaskCenterServer({ store: restartedStore, tokens, projects: [env.project], ledger, controls: restarted });
-  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
-  t.after(() => { server.closeAllConnections(); server.close(); });
-  const base = `http://127.0.0.1:${server.address().port}/api/v1/work-items/${item.id}`;
-  const headers = { authorization: `Bearer ${token}`, 'content-type': 'application/json' };
-  const detail = () => fetch(base, { headers }).then(res => res.json());
-  let controls = (await detail()).controls;
-  assert.equal(controls.retry, false);
-  assert.match(controls.reason, /上次预估需 \$0\.08.*当前剩余 \$0\.02/);
-  const input = { stageId: stage.id, attempt: stage.attempts };
-  assert.equal((await fetch(`${base}/retry`, { method: 'POST', headers, body: JSON.stringify(input) })).status, 409);
-
-  // 恰好足够时可重试；在途预留即使只有一微美元，也必须算入余额。
-  env.project.budget.limitUsd = estimate / 1_000_000;
-  assert.equal((await detail()).controls.retry, true);
-  const inFlight = ledger.reserve('sandbox-a', 1);
-  assert.equal(inFlight.ok, true);
-  controls = (await detail()).controls;
-  assert.equal(controls.retry, false);
-  assert.match(controls.reason, /预算不足/);
-  ledger.settle(inFlight.id, { projectId: 'sandbox-a', provider: 'anthropic', model: 'claude-test', statusCode: 200,
-    usage: { inputTokens: 0, outputTokens: 0, cacheReadTokens: 0, cacheWriteTokens: 0 }, costMicros: 0, metering: 'metered' });
-  assert.equal((await detail()).controls.retry, true);
-  assert.equal((await fetch(`${base}/retry`, { method: 'POST', headers, body: JSON.stringify(input) })).status, 200);
-
-  // 点击后预算又变化时，阶段保持就绪并显示原因，不白白消耗一次执行尝试。
-  const later = ledger.reserve('sandbox-a', 1);
-  await restarted.tick();
-  assert.equal(restartedStore.getStageTask(stage.id).status, 'ready');
-  assert.match(restartedStore.getStageTask(stage.id).waitingReason, /预算不足/);
-  ledger.settle(later.id, { projectId: 'sandbox-a', provider: 'anthropic', model: 'claude-test', statusCode: 200,
-    usage: { inputTokens: 0, outputTokens: 0, cacheReadTokens: 0, cacheWriteTokens: 0 }, costMicros: 0, metering: 'metered' });
-});
-
-test('usage API reports spend and lets an admin clear a block', async t => {
+test('usage API reports official-price cost and unknown-cost calls; the old unblock endpoint is gone', async t => {
   const env = await setup(t);
   await (await call(env, 'anthropic', anthropicBody('no-usage'))).text();
   const store = new TaskStore(env.db);
@@ -543,11 +383,8 @@ test('usage API reports spend and lets an admin clear a block', async t => {
   const auth = { authorization: `Bearer ${admin}` };
 
   const usage = ProjectUsageSchema.parse(await (await fetch(`${base}/api/v1/projects/sandbox-a/usage`, { headers: auth })).json());
-  assert.equal(usage.limitUsd, 1);
-  assert.equal(usage.blocks.length, 1);
+  assert.deepEqual([usage.calls, usage.unmeterableCalls, usage.unpriced.calls, usage.recent[0].costUsd], [1, 1, 1, null]);
+  assert.equal('limitUsd' in usage, false);
   assert.equal((await fetch(`${base}/api/v1/projects/nope/usage`, { headers: auth })).status, 404);
-
-  assert.equal((await fetch(`${base}/api/v1/projects/sandbox-a/model-blocks/anthropic`, { method: 'DELETE', headers: auth })).status, 204);
   assert.equal((await fetch(`${base}/api/v1/projects/sandbox-a/model-blocks/anthropic`, { method: 'DELETE', headers: auth })).status, 404);
-  assert.equal((await fetch(`${base}/api/v1/projects/sandbox-a/model-blocks/gemini`, { method: 'DELETE', headers: auth })).status, 400);
 });

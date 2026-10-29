@@ -12,7 +12,7 @@ import {AgentRegistry} from '../src/task-center/agents.ts';
 import {DiscussionService} from '../src/task-center/discussion.ts';
 import {ModelAccessRegistry} from '../src/task-center/model-proxy.ts';
 import {AdminTokenStore} from '../src/task-center/auth.ts';
-import {BudgetLedger} from '../src/task-center/budget.ts';
+import {UsageLedger} from '../src/task-center/usage-ledger.ts';
 import {createTaskCenterServer} from '../src/task-center/http.ts';
 import {TaskEventSchema,ProjectDiscussionSchema} from '../src/task-center/api-contract.ts';
 
@@ -67,7 +67,7 @@ test('project conversations share global, project and Agent concurrency with tas
 
 test('project HTTP requires administrator, rejects unconfigured project, validates body and exposes contract',async t=>{
  const h=harness(t);const tokens=new AdminTokenStore(h.db);const token=tokens.issue();
- const server=createTaskCenterServer({store:h.store,tokens,projects:h.projects,ledger:new BudgetLedger(h.db,{projects:h.projects,budget:{}}),discussion:h.service});
+ const server=createTaskCenterServer({store:h.store,tokens,projects:h.projects,ledger:new UsageLedger(h.db),discussion:h.service});
  await new Promise(resolve=>server.listen(0,'127.0.0.1',resolve));t.after(()=>{server.closeAllConnections();server.close()});
  const root=`http://127.0.0.1:${server.address().port}/api/v1`;const url=root+'/projects/a/discussion';const headers={authorization:`Bearer ${token}`,'content-type':'application/json'};
  assert.equal((await fetch(url)).status,401);assert.equal((await fetch(root+'/projects/missing/discussion',{headers})).status,404);
@@ -181,7 +181,7 @@ test('scheduler runs independent work past dependency queue and approved plan co
 
 test('project inspection and reviews HTTP require admin and validate project, selection and exact plan version',async t=>{
  const h=harness(t,{model:async request=>{if(request.tools.some(tool=>tool.name==='submit_inspection_suggestions')){await request.execute('read_file',{path:'a.ts'});await request.execute('submit_inspection_suggestions',{suggestions:[makeSuggestion('HTTP')]});}else await request.execute('submit_project_plan',planInput());return '请审核'}});
- const tokens=new AdminTokenStore(h.db),token=tokens.issue();const server=createTaskCenterServer({store:h.store,tokens,projects:h.projects,ledger:new BudgetLedger(h.db,{projects:h.projects,budget:{}}),discussion:h.service});
+ const tokens=new AdminTokenStore(h.db),token=tokens.issue();const server=createTaskCenterServer({store:h.store,tokens,projects:h.projects,ledger:new UsageLedger(h.db),discussion:h.service});
  await new Promise(resolve=>server.listen(0,'127.0.0.1',resolve));t.after(()=>{server.closeAllConnections();server.close()});
  const root=`http://127.0.0.1:${server.address().port}/api/v1`,headers={authorization:`Bearer ${token}`,'content-type':'application/json'};
  const post=(path,body,auth=headers)=>fetch(root+path,{method:'POST',headers:auth,body:JSON.stringify(body)});
@@ -212,20 +212,19 @@ test('v19 migration backs up and preserves existing work-item discussion, artifa
  assert.throws(()=>db.prepare("INSERT INTO discussion_messages(id,project_id,seq,role,body,created_at,updated_at) VALUES('bad','a',3,'admin','body','now','now')").run(),/NOT NULL/);
 });
 
-test('project SDK replies go through the shared proxy ledger and exhausted budgets never reach upstream',async t=>{
+test('project SDK replies go through the shared proxy ledger and are booked to the right project',async t=>{
  const {createServer}=await import('node:http');const {createModelProxyServer}=await import('../src/task-center/model-proxy.ts');
  let calls=0;const upstream=createServer(async(req,res)=>{for await(const chunk of req){}calls++;res.writeHead(200,{'content-type':'application/json'});res.end(JSON.stringify({id:'fixture-message',type:'message',role:'assistant',model:'m',stop_reason:'end_turn',content:[{type:'text',text:'回复完成'}],usage:{input_tokens:10,output_tokens:5}}));});
  await new Promise(resolve=>upstream.listen(0,'127.0.0.1',resolve));t.after(()=>{upstream.closeAllConnections();upstream.close()});
  const h=harness(t,{model:undefined});for(const project of h.projects)project.models={anthropic:{baseUrl:`http://127.0.0.1:${upstream.address().port}`,apiKeyEnv:'FIXTURE_KEY'}};
- const config={projects:h.projects,pricing:[{provider:'anthropic',model:'m',inputPerMTok:1,outputPerMTok:2}],budget:{globalLimitUsd:2},reservation:{defaultMaxOutputTokens:8000}};
- const ledger=new BudgetLedger(h.db,config),proxy=createModelProxyServer({config,ledger,access:h.access,env:{FIXTURE_KEY:'fixture-only-not-real'}});
+ const config={projects:h.projects,pricing:[{provider:'anthropic',model:'m',inputPerMTok:1,outputPerMTok:2}]};
+ const ledger=new UsageLedger(h.db),proxy=createModelProxyServer({config,ledger,access:h.access,env:{FIXTURE_KEY:'fixture-only-not-real'}});
  await new Promise(resolve=>proxy.listen(0,'127.0.0.1',resolve));t.after(()=>{proxy.closeAllConnections();proxy.close()});
  const origin=`http://127.0.0.1:${proxy.address().port}`,agents=new AgentRegistry([{id:'pm',role:'产品',capabilities:['product'],engine:'direct',provider:'anthropic',model:'m',maxConcurrency:1,skills:[],projects:['a','b']}],h.projects);
  const service=new DiscussionService({store:h.store,projects:h.projects,agents,openRepo:async()=>{throw new Error('unused')},modelAccess:{registry:h.access,anthropicBaseUrl:origin+'/anthropic',openaiBaseUrl:origin+'/openai/v1'}});
  service.postProject('a','回复一次');await service.idle();assert.equal(h.store.listProjectDiscussion('a')[0].replyStatus,'replied');assert.equal(calls,1);
- assert.equal(ledger.summary('a').spentUsd,0.00002);assert.equal(ledger.summary('a').reservedUsd,0);assert.equal(ledger.summary('a').recent[0].workItemId,undefined);assert.equal(ledger.summary('b').spentUsd,0);
- const reservation=ledger.reserve('b',1_000_000);assert.ok(reservation.ok);
- service.postProject('b','预算被在途请求占满');await service.idle();assert.equal(calls,1);assert.equal(h.store.listProjectDiscussion('b')[0].replyStatus,'failed');assert.match(h.store.listProjectDiscussion('b')[0].replyError,/预算/);
+ assert.equal(ledger.summary('a').costUsd,0.00002);assert.equal(ledger.summary('a').recent[0].workItemId,undefined);assert.equal(ledger.summary('b').costUsd,0);
+ service.postProject('b','另一个项目');await service.idle();assert.equal(calls,2);assert.equal(h.store.listProjectDiscussion('b')[0].replyStatus,'replied');assert.equal(ledger.summary('b').costUsd,0.00002);
 });
 
 test('inspection without a structured submission fails without silently creating tasks',async t=>{

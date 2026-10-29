@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { parseTaskCenterConfig } from '../src/task-center/config.ts';
-import { costMicros, reservationMicros, UsageAccumulator } from '../src/task-center/model-usage.ts';
+import { costMicros, UsageAccumulator } from '../src/task-center/model-usage.ts';
 
 /** 2026-10-24 用户提供的 Claude 价格截图：美元 / 百万 token；有条件的 Haiku 5.5 另记在 docs/model-pricing.md。 */
 const expectedPrices = [
@@ -107,16 +107,4 @@ test('legacy prices and usage retain their original cache-write billing', () => 
   assert.equal(costMicros({ ...usage, cacheWrite1hTokens: 200 }, price), 3200);
   assert.equal(costMicros({ ...usage, cacheWrite1hTokens: 80 }, { ...price, cacheWrite1hPerMTok: 0 }), 2200);
   assert.equal(costMicros(usage, { provider: 'anthropic', model: 'legacy', inputPerMTok: 4, outputPerMTok: 20 }), 6200);
-});
-
-test('budget reservation includes the higher one-hour cache-write price', () => {
-  assert.equal(reservationMicros(300, 50, price), 3400);
-  const { cacheWrite1hPerMTok, ...legacy } = price;
-  assert.equal(reservationMicros(300, 50, legacy), 2500);
-});
-
-test('reservation covers byte-heavy text, the observed total input floor and the most expensive cache tier', () => {
-  assert.equal(reservationMicros(100, 16, price, 8641), 69_448);
-  assert.equal(reservationMicros(9000, 16, price, 8641), 72_320, 'a larger request still raises the reservation');
-  assert.equal(reservationMicros(100, 16, { ...price, cacheReadPerMTok: 12 }, 8641), 104_012);
 });

@@ -727,6 +727,52 @@ export const MIGRATIONS: ReadonlyArray<{ version: number; sql: string }> = [
     `,
   },
 
+  {
+    version: 25,
+    sql: `
+      -- 只统计不限额（D21）：费用按官方价折算，没有单价的调用 cost_micros 为 NULL；不再区分按量 / 订阅，去掉 billing 列。
+      -- billing 列被 CHECK 引用，不能直接 DROP COLUMN，按原列重建；金额、用量与归属原样保留。
+      -- model_blocks 与 stage_tasks.retry_budget 不再生效，保留以便审计历史。
+      CREATE TABLE model_usage_v25 (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        project_id TEXT NOT NULL,
+        work_item_id TEXT,
+        stage_id TEXT,
+        provider TEXT NOT NULL,
+        model TEXT NOT NULL,
+        status_code INTEGER NOT NULL,
+        input_tokens INTEGER NOT NULL DEFAULT 0,
+        output_tokens INTEGER NOT NULL DEFAULT 0,
+        cache_read_tokens INTEGER NOT NULL DEFAULT 0,
+        cache_write_tokens INTEGER NOT NULL DEFAULT 0,
+        cost_micros INTEGER,
+        metering TEXT NOT NULL CHECK (metering IN ('metered', 'estimated', 'unmeterable')),
+        created_at TEXT NOT NULL,
+        connection_id TEXT,
+        attempt INTEGER
+      );
+      INSERT INTO model_usage_v25 SELECT id, project_id, work_item_id, stage_id, provider, model, status_code, input_tokens, output_tokens,
+        cache_read_tokens, cache_write_tokens, cost_micros, metering, created_at, connection_id, attempt FROM model_usage;
+      DROP TABLE model_usage;
+      ALTER TABLE model_usage_v25 RENAME TO model_usage;
+      CREATE INDEX model_usage_project ON model_usage (project_id, id);
+      CREATE INDEX model_usage_attempt ON model_usage (stage_id, attempt);
+
+      -- 执行异常提醒：每个阶段的每次尝试最多一条
+      CREATE TABLE usage_alerts (
+        stage_id TEXT NOT NULL,
+        attempt INTEGER NOT NULL,
+        project_id TEXT NOT NULL,
+        work_item_id TEXT,
+        cost_micros INTEGER NOT NULL,
+        tokens INTEGER NOT NULL,
+        unpriced_calls INTEGER NOT NULL,
+        created_at TEXT NOT NULL,
+        PRIMARY KEY (stage_id, attempt)
+      );
+    `,
+  },
+
 ];
 
 /** 当前代码期望的结构版本 */

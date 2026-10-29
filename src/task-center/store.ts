@@ -9,7 +9,6 @@
 import { createHash, randomUUID } from 'node:crypto';
 import type { DatabaseSync } from 'node:sqlite';
 import { isBlockedStage, isBlockedStatus, WorkItemControlError, type WorkItemControlAction, type WorkItemControlInput } from './work-item-control.js';
-import type { BudgetEstimate } from './budget.js';
 import type { Classification } from './classifier.js';
 import type { AgentEngine, ModelRoute } from './config.js';
 import type { IssueScore } from './intake.js';
@@ -29,7 +28,7 @@ import {
  * 工作项状态：
  * - pending：已发布，尚无阶段被认领
  * - running：至少一个阶段开始执行
- * - needs_attention：某阶段待人处理（重启无法确认结果、预算耗尽等），不会自动推进
+ * - needs_attention：某阶段待人处理（重启无法确认结果、上游 429 等），不会自动推进
  * - completed：完成；failed：失败（未被管理员停止且未进入清理时可手动重试）
  */
 export type WorkItemStatus = 'pending' | 'running' | 'needs_attention' | 'completed' | 'failed';
@@ -113,10 +112,6 @@ export interface StageTask {
   createdAt: string;
   updatedAt: string;
 }
-
-/** 新记录保存实际请求与当时 Agent 配置；旧记录只有四位小数和当时的 Agent id。 */
-export type RetryBudgetEstimate = (RecordedBudgetEstimate | { legacyAgentId: string; micros: number; approximate: true }) & { attempt: number };
-export type RecordedBudgetEstimate = BudgetEstimate & { agentId: string; agentProvider: BudgetEstimate['provider']; agentModel: string; agentEngine: AgentEngine; agentConnection?: ModelRoute };
 
 /** 工作项的来源：准入时的 Issue 快照 */
 export interface WorkItemSource {
@@ -320,7 +315,7 @@ export interface DiscussionMessage {
   updatedAt: string;
 }
 
-/** 项目总对话不借用工作项身份；预算和历史均属于项目。 */
+/** 项目总对话不借用工作项身份；用量和历史均属于项目。 */
 export type ProjectDiscussionMessage = Omit<DiscussionMessage, 'workItemId' | 'artifactId'> & {inspection?:boolean; inspectionCommit?:string};
 
 /** 讨论区的业务错误（不存在、正在回复、阶段不在等待讨论等），带 HTTP 状态码 */
@@ -387,7 +382,7 @@ export interface CandidateScore {
 export interface IssueCandidate extends CandidateSnapshot {
   id: string;
   status: CandidateStatus;
-  /** 进入建议区的原因，或待评估卡住的原因（例如没有评分 Agent、预算不足） */
+  /** 进入建议区的原因，或待评估卡住的原因（例如没有评分 Agent、评分失败） */
   reason?: string;
   /** 管理员每要求重评一次 +1 */
   scoreRound: number;
@@ -453,7 +448,7 @@ export interface DiffSummary {
   recordedAt: string;
 }
 
-/** 出站通知的种类：进入「需要我决定」、执行失败、预算耗尽、发布完成 */
+/** 出站通知的种类：进入「需要我决定」、执行失败、执行用量异常（budget，沿用原名）、发布完成 */
 export type NotificationKind = 'decision' | 'failed' | 'budget' | 'released';
 
 /** 一条出站通知；业务键唯一，同一件事只通知一次 */
@@ -511,12 +506,26 @@ export type TaskEvent =
   | { seq: number; type: 'candidate.updated'; createdAt: string; payload: { candidate: IssueCandidate } }
   | { seq: number; type: 'work_item.controlled'; createdAt: string; payload: { workItemId: string; stageId: string; attempt: number; action: WorkItemControlAction; actor: string; note?: string; oldAgentId?: string; newAgentId?: string; route?: { provider: string; model: string; engine: string; connectionId?: string } } }
   | { seq: number; type: 'intake.updated'; createdAt: string; payload: { intake: IntakeState } }
-  | { seq: number; type: 'setup.billing_changed'; createdAt: string; payload: BillingChange };
+  /** D20 时期的计费变更审计；D21 起不再产生，保留类型以读取历史事件 */
+  | { seq: number; type: 'setup.billing_changed'; createdAt: string; payload: BillingChange }
+  | { seq: number; type: 'attempt.usage_alert'; createdAt: string; payload: UsageAlert };
 
-/**
- * 计费方式或项目订阅计量开关的变更审计（D20）：保存到桌面覆盖配置时记录，重启核心后才生效。
- * 只记录 ID 与前后取值，不含 Key 等配置内容。
- */
+/** 执行异常提醒（D21）：单次尝试的用量超过阈值；只提醒，不中止执行 */
+export interface UsageAlert {
+  projectId: string;
+  workItemId?: string;
+  stageId: string;
+  attempt: number;
+  /** 按官方价折算的费用合计（不含费用未知的调用） */
+  costUsd: number;
+  tokens: number;
+  /** 本次尝试中模型不在官方价格表、费用未知的调用数 */
+  unpricedCalls: number;
+  /** 触发原因，例如「按官方价折算费用 $5.12，超过提醒阈值 $5」 */
+  reason: string;
+}
+
+/** 计费方式或项目订阅计量开关的变更审计（D20 历史事件） */
 export interface BillingChange {
   actor: string;
   scope: 'connection' | 'project';
@@ -825,18 +834,6 @@ export class TaskStore {
     return undefined;
   }
 
-  /** 只读取当前受阻尝试的预估，或已获准但尚未认领的同一次手动重试。 */
-  retryBudgetEstimate(stage: StageTask): RetryBudgetEstimate | undefined {
-    if (!isBlockedStage(stage) && !(stage.status === 'ready' && stage.retryBase === stage.attempts)) return undefined;
-    const row = this.db.prepare('SELECT retry_budget FROM stage_tasks WHERE id = ?').get(stage.id) as { retry_budget: string | null } | undefined;
-    const saved = row?.retry_budget ? JSON.parse(row.retry_budget) as RetryBudgetEstimate : undefined;
-    if (saved?.attempt === stage.attempts) return saved;
-    // v17 及之前仅在项目预算错误中记录了四位小数；只把它绑定到当时的 Agent，不猜测厂商或模型。
-    if (!isBlockedStage(stage) || !stage.agentId) return undefined;
-    const match = /^项目 [^\n]+ 预算已用尽（上限 \$\d+(?:\.\d+)?，已用 \$\d+\.\d{4}，本次预估 \$(\d+\.\d{4})）$/.exec(stage.attentionReason ?? '');
-    return match ? { attempt: stage.attempts, legacyAgentId: stage.agentId, micros: usdToMicros(Number(match[1])), approximate: true } : undefined;
-  }
-
   /** 执行器确认旧尝试已退出后调用；状态、审计事件与停止标记在同一事务提交。 */
   controlWorkItem(workItemId: string, action: WorkItemControlAction, input: WorkItemControlInput, actor: string, route?: { provider: string; model: string; engine: string; connectionId?: string }): WorkItem {
     const at = new Date(this.now()).toISOString();
@@ -845,10 +842,9 @@ export class TaskStore {
       if (action === 'retry') {
         const reason = this.retryBlockReason(stage);
         if (reason) throw new WorkItemControlError(409, reason);
-        const estimate = this.retryBudgetEstimate(stage);
         this.db.prepare(`UPDATE stage_tasks SET status = 'ready', owner = NULL, lease_expires_at = NULL, retry_base = attempts,
-          attention_reason = NULL, waiting_reason = NULL, error = NULL, result = NULL, retry_budget = ?, retry_agent_id = ?, updated_at = ? WHERE id = ?`)
-          .run(estimate ? JSON.stringify(estimate) : null, input.agentId ?? null, at, stage.id);
+          attention_reason = NULL, waiting_reason = NULL, error = NULL, result = NULL, retry_agent_id = ?, updated_at = ? WHERE id = ?`)
+          .run(input.agentId ?? null, at, stage.id);
         // 撤销未到期的 worktree 删除，并丢弃旧 diff 摘要，任务再次结束时按新提交重新登记
         this.db.prepare(`DELETE FROM cleanup_tasks WHERE work_item_id = ? AND kind = 'remove_worktrees' AND status = 'pending' AND due_at > ?`)
           .run(workItemId, at);
@@ -994,21 +990,17 @@ export class TaskStore {
    * 把阶段与所属工作项转为「待人处理」，记录原因；之后不会再被自动认领。
    * @param expectedOwner 必须仍是该持有者
    */
-  markNeedsAttention(stageId: string, expectedOwner: string, reason: string, budgetEstimate?: RecordedBudgetEstimate): boolean {
+  markNeedsAttention(stageId: string, expectedOwner: string, reason: string): boolean {
     const at = new Date(this.now()).toISOString();
     let marked = false;
     this.transaction(() => {
       const { changes } = this.db.prepare(`
-        UPDATE stage_tasks SET status = 'needs_attention', attention_reason = ?, retry_budget = NULL, lease_expires_at = NULL, updated_at = ?
+        UPDATE stage_tasks SET status = 'needs_attention', attention_reason = ?, lease_expires_at = NULL, updated_at = ?
         WHERE id = ? AND owner = ? AND status = 'claimed'
       `).run(reason, at, stageId, expectedOwner);
       marked = changes === 1;
       if (!marked) return;
       const stage = this.getStageTask(stageId)!;
-      if (budgetEstimate) {
-        this.db.prepare('UPDATE stage_tasks SET retry_budget = ? WHERE id = ?')
-          .run(JSON.stringify({ ...budgetEstimate, attempt: stage.attempts }), stage.id);
-      }
       this.appendEvent('stage_task.updated', { stageTask: stage }, at);
       this.setWorkItemStatus(stage.workItemId, 'needs_attention', at);
       // 管理员可能在暂停完成前就已作出决定：这里补上「决定后的去向」
@@ -1991,7 +1983,7 @@ export class TaskStore {
     return this.getScore(input.candidateId, input.sourceVersion, input.round)!;
   }
 
-  /** 记下待评估候选卡住的原因（没有评分 Agent、预算不足等）；与现值相同时不产生事件 */
+  /** 记下待评估候选卡住的原因（没有评分 Agent、评分失败等）；与现值相同时不产生事件 */
   setCandidateReason(id: string, reason: string | undefined): void {
     const at = new Date(this.now()).toISOString();
     this.transaction(() => {
@@ -2569,9 +2561,20 @@ export class TaskStore {
    * 写事务包装：BEGIN IMMEDIATE 立即拿写锁，避免多连接并发时的升级死锁；
    * 提交成功且追加过事件时通知订阅者，回滚则不通知。
    */
-  /** 记录计费方式变更的审计事件 */
-  recordBillingChange(change: BillingChange): void {
-    this.transaction(() => this.appendEvent('setup.billing_changed', change, new Date(this.now()).toISOString()));
+  /**
+   * 记录一次执行异常提醒；同一阶段的同一次尝试只记一次。
+   * @returns 本次是否新记录（已提醒过时为 false）
+   */
+  recordUsageAlert(alert: UsageAlert): boolean {
+    const at = new Date(this.now()).toISOString();
+    let recorded = false;
+    this.transaction(() => {
+      const { changes } = this.db.prepare(`INSERT OR IGNORE INTO usage_alerts (stage_id, attempt, project_id, work_item_id, cost_micros, tokens, unpriced_calls, created_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?)`).run(alert.stageId, alert.attempt, alert.projectId, alert.workItemId ?? null, usdToMicros(alert.costUsd), alert.tokens, alert.unpricedCalls, at);
+      recorded = changes === 1;
+      if (recorded) this.appendEvent('attempt.usage_alert', alert, at);
+    });
+    return recorded;
   }
 
   private transaction(fn: () => void): void {

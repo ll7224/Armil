@@ -8,7 +8,7 @@ import { SetupService, SetupChangeSchema } from '../src/task-center/setup.ts';
 import { ConnectionDiagnostics, ConnectionDiagnosticsSchema } from '../src/task-center/connection-diagnostics.ts';
 import { ConnectionDiagnosticsResultSchema } from '../src/task-center/api-contract.ts';
 import { openDatabase } from '../src/task-center/db.ts';
-import { BudgetLedger } from '../src/task-center/budget.ts';
+import { UsageLedger } from '../src/task-center/usage-ledger.ts';
 import { TaskStore } from '../src/task-center/store.ts';
 import { AdminTokenStore } from '../src/task-center/auth.ts';
 import { createTaskCenterServer } from '../src/task-center/http.ts';
@@ -27,7 +27,7 @@ function harness(t, { provider = 'anthropic', limit = 1, globalLimit = limit, ex
     pricing:[{provider,model:'m',inputPerMTok:1,outputPerMTok:2}]};
   const path=join(dir,'config.json'); writeFileSync(path,JSON.stringify(source));
   const config=parseTaskCenterConfig(source,process.cwd()); const {db}=openDatabase(join(dir,'db'));t.after(()=>db.close());
-  const setup=new SetupService(path,config,'disabled',{ENV_KEY:KEY}); const ledger=new BudgetLedger(db,{projects:config.projects,budget:{globalLimitUsd:globalLimit}});
+  const setup=new SetupService(path,config,'disabled',{ENV_KEY:KEY}); const ledger=new UsageLedger(db);
   const service=new ConnectionDiagnostics({setup,config,ledger,fetchImpl,timeoutMs});
   const draft = overrides => ConnectionDiagnosticsSchema.parse({revision:setup.view().revision,mode:'create',connection:{id:'relay',provider,apiKeyEnv:'ENV_KEY',baseUrl:provider==='anthropic'?'https://relay.test':'https://relay.test/v1'},action:'models',...overrides});
   return {dir,path,config,setup,ledger,db,service,draft};
@@ -63,7 +63,7 @@ test('both native protocols test from draft, settle the selected project and do 
     }});
     const result=await h.service.run(h.draft({action:'probe',projectId:'p',models:['m']}));
     assert.equal(result.ok,true);assert.equal(result.results[0].costUsd,0.000008);assert.equal(result.results[0].usage.outputTokens,2);
-    assert.equal(h.ledger.summary('p').spentUsd,0.000008);assert.equal(h.ledger.summary('p').reservedUsd,0);
+    assert.equal(h.ledger.summary('p').costUsd,0.000008);
     assert.equal(h.ledger.summary('p').recent[0].projectId,'p');assert.equal(existsSync(join(h.config.dataDir,'desktop-setup.json')),false);
     ConnectionDiagnosticsResultSchema.parse(result);
   }
@@ -76,31 +76,21 @@ test('new anonymous provider cannot incur a diagnostic charge before it has a st
   assert.equal(calls,0);assert.equal(h.ledger.summary('p').recent.length,0);
 });
 
-test('unpriced, project budget, global in-flight reservation and block deny before calling provider', async t=>{
-  let calls=0;const h=harness(t,{limit:0.00001,fetchImpl:async()=>{calls++;return json({});}});
-  assert.equal((await h.service.run(h.draft({action:'probe',projectId:'p',models:['unknown']}))).results[0].kind,'unpriced');
-  assert.equal((await h.service.run(h.draft({action:'probe',projectId:'p',models:['m']}))).results[0].kind,'budget');
-  assert.equal(calls,0);h.ledger.block('p','anthropic','test');
-  assert.equal((await h.service.run(h.draft({action:'probe',projectId:'p',models:['m']}))).results[0].kind,'blocked');
-  const active=harness(t,{limit:0.0001,fetchImpl:async()=>{calls++;return json({});}});
-  assert.equal(active.ledger.reserve('p',99).ok,true);
-  assert.equal((await active.service.run(active.draft({action:'probe',projectId:'p',models:['m']}))).results[0].kind,'budget');assert.equal(calls,0);
-});
-
-test('missing usage uses the shared reservation settlement and blocks later models; invalid protocol is not a pass', async t=>{
+test('missing usage is marked with unknown cost and never blocks later models; invalid protocol is not a pass', async t=>{
   let calls=0; const h=harness(t,{fetchImpl:async()=>{calls++;return json(modelResponse('anthropic',{usage:undefined}));}});
-  const result=await h.service.run(h.draft({action:'probe',projectId:'p',models:['m','m','other'],connection:{id:'relay',provider:'anthropic',apiKeyEnv:'ENV_KEY',pricing:[{model:'other',inputPerMTok:1,outputPerMTok:2}]}}));
-  assert.equal(result.results[0].kind,'unmeterable');assert.equal(result.results[0].metering,'unmeterable');assert.ok(result.results[0].costUsd>0);
-  assert.equal(result.results[1].kind,'blocked');assert.equal(calls,1);assert.equal(h.ledger.summary('p').reservedUsd,0);
+  const result=await h.service.run(h.draft({action:'probe',projectId:'p',models:['m','other']}));
+  assert.equal(result.results[0].metering,'unmeterable');assert.equal(result.results[0].costUsd,undefined);assert.match(result.results[0].message,/缺少用量/);
+  assert.equal(result.results[1].ok,true);assert.equal(calls,2);assert.equal(h.ledger.summary('p').unpriced.calls,2);
   const invalid=harness(t,{fetchImpl:async()=>json({usage})});assert.equal((await invalid.service.run(invalid.draft({action:'probe',projectId:'p',models:['m']}))).results[0].kind,'protocol');
 });
 
-test('timeouts conservatively charge reservations and concurrent same-project probes are rejected', async t=>{
+test('timeouts are recorded as interrupted calls and concurrent same-project probes are rejected', async t=>{
   const h=harness(t,{timeoutMs:10,fetchImpl:async(_url,init)=>{await new Promise((_r,reject)=>init.signal.addEventListener('abort',()=>reject(new Error('aborted')),{once:true}));}});
   const keepAlive=setInterval(()=>{},50);t.after(()=>clearInterval(keepAlive));
   const pending=h.service.run(h.draft({action:'probe',projectId:'p',models:['m']}));
   await assert.rejects(h.service.run(h.draft({action:'probe',projectId:'p',models:['m']})),error=>error.status===409);
-  const result=await pending;assert.equal(result.results[0].kind,'timeout');assert.equal(result.results[0].metering,'estimated');assert.ok(h.ledger.summary('p').spentUsd>0);assert.equal(h.ledger.summary('p').reservedUsd,0);
+  const result=await pending;assert.equal(result.results[0].kind,'timeout');assert.equal(result.results[0].metering,'estimated');
+  assert.equal(h.ledger.summary('p').recent.length,1);assert.equal(h.ledger.summary('p').recent[0].costUsd,null,'no usage arrived, so the cost is unknown');
 });
 
 test('stored keys resolve without returning them; changed destination requires explicit credential choice and stale draft fails', async t=>{
@@ -139,38 +129,38 @@ test('cross-origin redirects never forward credentials or invoke the redirected 
   assert.equal(result.ok,false);assert.equal(leaked,0);
 });
 
-test('shutdown cancels a paid batch, settles exactly once and rejects new diagnostics', async t=>{
+test('shutdown cancels a batch, records the interrupted call exactly once and rejects new diagnostics', async t=>{
   let calls=0;
   const h=harness(t,{fetchImpl:async(_url,init)=>{
     calls++;
     await new Promise((_resolve,reject)=>init.signal.addEventListener('abort',()=>reject(new Error('cancelled')),{once:true}));
   }});
-  const pending=h.service.run(h.draft({action:'probe',projectId:'p',models:['m','next'],connection:{id:'relay',provider:'anthropic',apiKeyEnv:'ENV_KEY',pricing:[{model:'next',inputPerMTok:1,outputPerMTok:2}]}}));
-  const reserved=h.ledger.summary('p').reservedUsd;assert.ok(reserved>0);
+  const pending=h.service.run(h.draft({action:'probe',projectId:'p',models:['m','next']}));
+  await new Promise(resolve=>setImmediate(resolve));
   await h.service.stop();const result=await pending;
   assert.equal(calls,1);assert.equal(result.results.length,1);assert.equal(result.results[0].metering,'estimated');
-  const summary=h.ledger.summary('p');assert.equal(summary.spentUsd,reserved);assert.equal(summary.reservedUsd,0);assert.equal(summary.recent.length,1);
+  assert.equal(h.ledger.summary('p').recent.length,1);
   await h.service.stop();assert.equal(h.ledger.summary('p').recent.length,1);
   await assert.rejects(h.service.run(h.draft()),error=>error.status===503);
 });
 
-test('response body cancellation and transport failure conservatively settle instead of losing reservations', async t=>{
+test('response body cancellation and transport failure are recorded once as interrupted calls', async t=>{
   let ready;const reading=new Promise(resolve=>{ready=resolve});
   const h=harness(t,{fetchImpl:async(_url,init)=>new Response(new ReadableStream({
     start(controller){init.signal.addEventListener('abort',()=>controller.error(new Error('body interrupted')),{once:true});},
     pull(){ready();},
   }),{status:200})});
   const controller=new AbortController();const pending=h.service.run(h.draft({action:'probe',projectId:'p',models:['m']}),controller.signal);
-  await reading;const reserved=h.ledger.summary('p').reservedUsd;controller.abort();
+  await reading;controller.abort();
   const result=await pending;assert.equal(result.results[0].metering,'estimated');assert.equal(result.results[0].ok,false);
-  assert.equal(h.ledger.summary('p').spentUsd,reserved);assert.equal(h.ledger.summary('p').reservedUsd,0);assert.equal(h.ledger.summary('p').recent.length,1);
+  assert.equal(h.ledger.summary('p').recent.length,1);
   const disconnected=harness(t,{fetchImpl:async()=>{throw new Error('upstream reset after accepting request')}});
   const failure=await disconnected.service.run(disconnected.draft({action:'probe',projectId:'p',models:['m']}));
-  assert.equal(failure.results[0].kind,'network');assert.equal(failure.results[0].metering,'estimated');assert.ok(failure.results[0].costUsd>0);
-  assert.equal(disconnected.ledger.summary('p').reservedUsd,0);assert.equal(disconnected.ledger.summary('p').recent.length,1);
+  assert.equal(failure.results[0].kind,'network');assert.equal(failure.results[0].metering,'estimated');assert.equal(failure.results[0].costUsd,undefined);
+  assert.equal(disconnected.ledger.summary('p').recent.length,1);
 });
 
-test('HTTP client disconnect reaches the upstream and finishes one conservative settlement', async t=>{
+test('HTTP client disconnect reaches the upstream and records one interrupted call', async t=>{
   let ready;const started=new Promise(resolve=>{ready=resolve});let aborted=false;
   const h=harness(t,{fetchImpl:async(_url,init)=>{
     ready();await new Promise((_resolve,reject)=>init.signal.addEventListener('abort',()=>{aborted=true;reject(new Error('cancelled'))},{once:true}));
@@ -184,38 +174,26 @@ test('HTTP client disconnect reaches the upstream and finishes one conservative 
   // 等待服务端收到连接关闭事件；stop 仅在确认上游已取消之后作收尾。
   for(let i=0;i<50&&!aborted;i++)await new Promise(resolve=>setTimeout(resolve,10));
   assert.equal(aborted,true);await h.service.stop();
-  const summary=h.ledger.summary('p');assert.equal(summary.reservedUsd,0);assert.equal(summary.recent.length,1);assert.equal(summary.recent[0].metering,'estimated');
+  const summary=h.ledger.summary('p');assert.equal(summary.recent.length,1);assert.equal(summary.recent[0].metering,'estimated');
 });
 
-test('global reservations span projects and saved budget changes do not bypass the active ledger', async t=>{
-  let calls=0;const h=harness(t,{globalLimit:0.001,extraProjects:[{id:'q',name:'q',workspaceDir:tmpdir(),budget:{limitUsd:1}}],fetchImpl:async()=>{calls++;return json(modelResponse('anthropic'))}});
-  const reserved=h.ledger.reserve('q',999);assert.equal(reserved.ok,true);
-  const denied=await h.service.run(h.draft({action:'probe',projectId:'p',models:['m']}));
-  assert.equal(denied.results[0].kind,'budget');assert.match(denied.results[0].message,/全局预算/);assert.equal(calls,0);
-  h.ledger.settle(reserved.id,{projectId:'q',provider:'anthropic',model:'m',statusCode:400,usage:{inputTokens:0,outputTokens:0,cacheReadTokens:0,cacheWriteTokens:0},costMicros:0,metering:'metered'});
-  assert.equal((await h.service.run(h.draft({action:'probe',projectId:'p',models:['m']}))).ok,true);
-  const active=harness(t,{limit:0.00001,fetchImpl:async()=>{calls++;return json(modelResponse('anthropic'))}});
-  active.setup.save(SetupChangeSchema.parse({kind:'project',mode:'edit',expectedId:'p',revision:active.setup.view().revision,project:{id:'p',name:'p',workspaceDir:active.dir,limitUsd:10,repositoryUrl:'',baseBranch:'main'}}));
-  assert.equal(active.setup.view().projects[0].limitUsd,10);assert.equal(active.ledger.summary('p').limitUsd,0.00001);
-  assert.equal((await active.service.run(active.draft({action:'probe',projectId:'p',models:['m']}))).results[0].kind,'budget');assert.equal(calls,1);
-});
-
-test('connection prices and cache usage use the same settlement as normal model calls; incomplete replies fail', async t=>{
+test('official prices and cache usage use the same settlement as normal model calls; incomplete replies fail', async t=>{
   const rawUsage={input_tokens:10,output_tokens:2,cache_read_input_tokens:20,cache_creation_input_tokens:30,cache_creation:{ephemeral_5m_input_tokens:20,ephemeral_1h_input_tokens:10}};
-  const price={model:'m',inputPerMTok:3,outputPerMTok:4,cacheReadPerMTok:0.5,cacheWritePerMTok:5,cacheWrite1hPerMTok:8};
+  // 草稿里的连接级单价已不再使用（D21），费用只按官方价格表 1 / 2 美元折算
+  const price={model:'m',inputPerMTok:1,outputPerMTok:2};
   const h=harness(t,{fetchImpl:async()=>json(modelResponse('anthropic',{usage:rawUsage,stop_reason:'max_tokens'}))});
-  const result=await h.service.run(h.draft({action:'probe',projectId:'p',models:['m'],connection:{id:'relay',provider:'anthropic',apiKeyEnv:'ENV_KEY',pricing:[price]}}));
+  const result=await h.service.run(h.draft({action:'probe',projectId:'p',models:['m'],connection:{id:'relay',provider:'anthropic',apiKeyEnv:'ENV_KEY',pricing:[{model:'m',inputPerMTok:30,outputPerMTok:40}]}}));
   assert.equal(result.results[0].kind,'protocol');assert.equal(result.results[0].costUsd,costMicros({inputTokens:10,outputTokens:2,cacheReadTokens:20,cacheWriteTokens:30,cacheWrite1hTokens:10},price)/1_000_000);
   assert.equal(h.ledger.summary('p').recent[0].cacheWriteTokens,30);
   const openai=harness(t,{provider:'openai',fetchImpl:async()=>json(modelResponse('openai',{status:'incomplete'}))});
   assert.equal((await openai.service.run(openai.draft({action:'probe',projectId:'p',models:['m']}))).results[0].kind,'protocol');
 });
 
-test('empty, partial or invalid usage cannot pass as zero-cost inference',async t=>{
+test('empty, partial or invalid usage is recorded as unknown cost, never as zero, and never blocks',async t=>{
   for(const provider of ['anthropic','openai'])for(const bad of [{},{input_tokens:4},{input_tokens:-1,output_tokens:2}]){
     const h=harness(t,{provider,fetchImpl:async()=>json(modelResponse(provider,{usage:bad}))});
     const result=await h.service.run(h.draft({action:'probe',projectId:'p',models:['m']}));
-    assert.equal(result.results[0].kind,'unmeterable');assert.ok(result.results[0].costUsd>0);assert.equal(h.ledger.summary('p').blocks.length,1);
+    assert.equal(result.results[0].metering,'unmeterable');assert.equal(result.results[0].costUsd,undefined);assert.equal(h.ledger.summary('p').recent[0].costUsd,null);
   }
 });
 
@@ -224,30 +202,6 @@ test('catalog truncation is visible and bounded at 500 models or five pages',asy
   const result=await large.service.run(large.draft());assert.equal(result.models.length,500);assert.equal(result.truncated,true);assert.match(result.message,/截断/);
   let calls=0;const pages=harness(t,{fetchImpl:async()=>json({data:[{id:`m-${++calls}`}],has_more:true})});
   const bounded=await pages.service.run(pages.draft());assert.equal(calls,5);assert.equal(bounded.truncated,true);assert.match(bounded.message,/截断/);
-});
-
-test('unexpected upstream cache overhead records real cost and stops the remaining probe batch',async t=>{
- let calls=0;const rawUsage={input_tokens:4,output_tokens:4,cache_read_input_tokens:0,cache_creation_input_tokens:8637,cache_creation:{ephemeral_5m_input_tokens:0,ephemeral_1h_input_tokens:8637}};
- const h=harness(t,{fetchImpl:async()=>{calls++;return json(modelResponse('anthropic',{usage:rawUsage,stop_reason:'end_turn'}));}});
- const prices=['m','n'].map(model=>({model,inputPerMTok:2,outputPerMTok:10,cacheReadPerMTok:0.1,cacheWritePerMTok:2.5,cacheWrite1hPerMTok:4}));
- const result=await h.service.run(h.draft({action:'probe',projectId:'p',models:['m','n'],connection:{id:'relay',provider:'anthropic',apiKeyEnv:'ENV_KEY',pricing:prices}}));
- assert.equal(calls,1);assert.equal(result.ok,false);assert.equal(result.results.length,1);assert.equal(result.results[0].kind,'budget');assert.equal(result.results[0].reservationExceeded,true);
- assert.equal(result.results[0].costUsd,0.034596);assert.ok(result.results[0].reservedUsd<0.01);assert.equal(result.results[0].usage.cacheWriteTokens,8637);assert.match(result.message,/剩余 1 个未调用/);
- assert.equal(h.ledger.summary('p').spentUsd,0.034596);assert.equal(h.ledger.summary('p').recent.length,1);assert.equal(h.ledger.summary('p').reservedUsd,0);
- assert.match(h.ledger.blockReason('p','anthropic'),/超出.*预留/);
- const retry=await h.service.run(h.draft({action:'probe',projectId:'p',models:['m']}));
- assert.equal(retry.results[0].kind,'blocked');assert.equal(calls,1);
- ConnectionDiagnosticsResultSchema.parse(result);
-});
-
-test('legacy cache usage raises probe reservation before sending with only $0.01 available',async t=>{
- let calls=0;const h=harness(t,{limit:0.044596,fetchImpl:async()=>{calls++;return json(modelResponse('anthropic'));}});
- h.ledger.settle(undefined,{projectId:'p',provider:'anthropic',model:'m',statusCode:200,
-   usage:{inputTokens:4,outputTokens:4,cacheReadTokens:0,cacheWriteTokens:8637},costMicros:34596,metering:'metered'});
- const result=await h.service.run(h.draft({action:'probe',projectId:'p',models:['m'],connection:{id:'relay',provider:'anthropic',apiKeyEnv:'ENV_KEY',
-   pricing:[{model:'m',inputPerMTok:2,outputPerMTok:10,cacheWritePerMTok:2.5,cacheWrite1hPerMTok:4}]}}));
- assert.equal(result.results[0].kind,'budget');assert.equal(calls,0);assert.equal(h.ledger.summary('p').recent.length,1);
- assert.equal(h.ledger.summary('p').reservedUsd,0);
 });
 
 test('desktop diagnostics show field and upstream authentication errors through the real management API', async t=>{

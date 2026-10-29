@@ -12,8 +12,8 @@ import { buildOpenApiDocument, ProjectInspectionSchema, ProjectSuggestionsDecisi
 import { WorkItemControlError } from './work-item-control.js';
 import type { TaskScheduler } from './scheduler.js';
 import { bearerToken, type AdminTokenStore } from './auth.js';
-import type { BudgetLedger } from './budget.js';
-import { MODEL_PROVIDERS, type ModelProvider, type ProjectConfig, type TaskCenterConfig } from './config.js';
+import type { UsageLedger } from './usage-ledger.js';
+import type { ProjectConfig, TaskCenterConfig } from './config.js';
 import { intakeReport, workItemFromCandidate } from './intake.js';
 import { DiscussionError, type CandidateStatus, type GateApproval, type GateDecision, type ProductArtifact, type StageTask, type TaskEvent, type TaskStore } from './store.js';
 import { SetupChangeSchema, SetupError, type SetupService } from './setup.js';
@@ -46,7 +46,7 @@ export interface TaskCenterApiDeps {
   /** 已配置的项目；发布工作项时校验 projectId */
   projects: ProjectConfig[];
   /** 模型费用账本，用于用量查询与解除封禁 */
-  ledger: BudgetLedger;
+  ledger: UsageLedger;
   /** 允许跨域访问的来源（桌面端）；未提供时不发送任何 CORS 头 */
   corsOrigins?: readonly string[];
   /** 读取阶段日志（由 Docker 执行器落盘）；未提供时日志接口一律返回 404 */
@@ -436,14 +436,6 @@ export function createTaskCenterHandler(deps: TaskCenterApiDeps): RequestListene
       const projectId = decodeURIComponent(usage[1]);
       if (!projectIds.has(projectId)) throw new HttpError(404, `项目未配置: ${projectId}`);
       return send(res, 200, ledger.summary(projectId));
-    }
-    const block = /^\/api\/v1\/projects\/([^/]+)\/model-blocks\/([^/]+)$/.exec(path);
-    if (block && method === 'DELETE') {
-      const [projectId, provider] = [decodeURIComponent(block[1]), decodeURIComponent(block[2])];
-      if (!(MODEL_PROVIDERS as readonly string[]).includes(provider)) throw new HttpError(400, `未知厂商: ${provider}`);
-      if (!ledger.unblock(projectId, provider as ModelProvider)) throw new HttpError(404, `项目 ${projectId} 的 ${provider} 没有封禁`);
-      res.writeHead(204).end();
-      return;
     }
     if (path === '/api/v1/events' && method === 'GET') return streamEvents(req, res, url, deps);
     if (path === '/api/v1/work-items') {
