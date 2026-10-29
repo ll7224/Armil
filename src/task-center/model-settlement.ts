@@ -29,3 +29,17 @@ export function settleModelCall(ledger: BudgetLedger, input: {
   if (blockReason) ledger.block(record.projectId, record.provider, blockReason);
   return { costMicros: cost, metering, ...(blockReason ? { blockReason } : {}), ...(reservationExceeded ? { reservationExceeded: true } : {}) };
 }
+
+/**
+ * 订阅调用结算（D20）：金额记为未知（null），不预留、不扣美元。
+ * 响应缺少用量只标记为无法计量，不封禁；连接中断时按已收到的部分用量记为预估。
+ */
+export function settleSubscriptionCall(ledger: BudgetLedger, input: {
+  record: Omit<UsageRecord, 'usage' | 'costMicros' | 'metering' | 'billing'>; usage?: NormalizedUsage; completed: boolean; metered: boolean;
+}): { metering: UsageRecord['metering'] } {
+  const { record, usage, completed, metered } = input;
+  const ok = record.statusCode >= 200 && record.statusCode < 300;
+  const metering: UsageRecord['metering'] = !completed ? 'estimated' : ok && metered && !usage ? 'unmeterable' : 'metered';
+  ledger.settle(undefined, { ...record, usage: usage ?? ZERO_USAGE, costMicros: null, metering, billing: 'subscription' });
+  return { metering };
+}

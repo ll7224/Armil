@@ -25,7 +25,8 @@ export function readConnectionForm(form: HTMLFormElement): ConnectionChange {
     ...(form.dataset.expectedId ? { expectedId: form.dataset.expectedId } : {}),
     connection: { ...(form.dataset.expectedId ? { id: form.dataset.expectedId } : {}), ...(value('name') ? { name: value('name') } : {}), provider: value('provider') as 'anthropic' | 'openai', baseUrl: value('baseUrl') || null,
       auth: value('auth') ? value('auth') as 'bearer' | 'x-api-key' : null, ...(value('apiKeyEnv') ? { apiKeyEnv: value('apiKeyEnv') } : {}),
-      headers, pricing, ...(value('providerEnabled') ? { enabled: value('providerEnabled') === 'true' } : {}), ...(form.dataset.catalogRule === 'enabled' || value('upgradeCatalog') === 'on' ? { enabledModels: JSON.parse(value('selectedModels') || '[]') }
+      headers, pricing, ...(value('providerEnabled') ? { enabled: value('providerEnabled') === 'true' } : {}),
+      ...(value('billing') ? { billing: value('billing') as 'metered' | 'subscription' } : {}), ...(form.dataset.catalogRule === 'enabled' || value('upgradeCatalog') === 'on' ? { enabledModels: JSON.parse(value('selectedModels') || '[]') }
         : { models: JSON.parse(value('selectedModels') || '[]') }) }, ...(apiKey ? { apiKey } : {}) };
 }
 export interface DiagnosticsState { generation: number; catalog: string[]; catalogLoaded: boolean; results: NonNullable<ConnectionDiagnosticResult['results']>; message: string; busy: boolean; controller?: AbortController; action?: 'check' | 'models' | 'probe'; }
@@ -36,11 +37,12 @@ export function invalidateDiagnostics(state: DiagnosticsState): void {
   state.controller?.abort();
 }
 export const isCurrentDiagnostic = (state: DiagnosticsState, generation: number) => state.generation === generation;
-export function diagnosticsRows(catalog: string[], selected: string[], priced: Set<string>, results: DiagnosticsState['results'], search = '', catalogLoaded = false): string {
+/** @param subscription 订阅中转供应商：不需要单价，测试结果金额未知（D20） */
+export function diagnosticsRows(catalog: string[], selected: string[], priced: Set<string>, results: DiagnosticsState['results'], search = '', catalogLoaded = false, subscription = false): string {
   return [...new Set([...selected, ...catalog])].filter(model => model.toLowerCase().includes(search.toLowerCase())).map(model => {
     const result = results.find(item => item.model === model);
-    const label = result ? `${result.ok ? '已验证' : '未通过'} · ${result.message} · ${result.latencyMs} ms${result.costUsd !== undefined ? ` · 费用 $${result.costUsd.toFixed(6)}` : ''}${result.reservedUsd !== undefined ? ` · 预留 $${result.reservedUsd.toFixed(6)}` : ''}${result.metering ? ` · ${result.metering==='metered'?'按上游用量计费':result.metering==='estimated'?'预估计费':'用量缺失'}` : ''}${result.usage ? ` · 输入 ${result.usage.inputTokens} / 输出 ${result.usage.outputTokens} / 缓存读 ${result.usage.cacheReadTokens} / 缓存写 ${result.usage.cacheWriteTokens} token` : ''}`
-      : priced.has(model) ? '未测试' : '缺少单价 · 补齐后才能测试和调用';
+    const label = result ? `${result.ok ? '已验证' : '未通过'} · ${result.message} · ${result.latencyMs} ms${result.costUsd !== undefined ? ` · 费用 $${result.costUsd.toFixed(6)}` : ''}${result.reservedUsd !== undefined ? ` · 预留 $${result.reservedUsd.toFixed(6)}` : ''}${result.metering ? ` · ${subscription ? `订阅计量，金额未知${result.metering === 'unmeterable' ? '，用量缺失' : ''}` : result.metering==='metered'?'按上游用量计费':result.metering==='estimated'?'预估计费':'用量缺失'}` : ''}${result.usage ? ` · 输入 ${result.usage.inputTokens} / 输出 ${result.usage.outputTokens} / 缓存读 ${result.usage.cacheReadTokens} / 缓存写 ${result.usage.cacheWriteTokens} token` : ''}`
+      : subscription ? '未测试 · 订阅计量无需单价' : priced.has(model) ? '未测试' : '缺少单价 · 补齐后才能测试和调用';
     const catalogNote = catalogLoaded && !catalog.includes(model) ? ' · 本次列表未返回' : '';
     return `<label class="setup-model-row"><input type="checkbox" data-diagnostic-model value="${esc(model)}"${selected.includes(model) ? ' checked' : ''}><span>${esc(model)}<small>${esc(label + catalogNote)}</small></span></label>`;
   }).join('') || `<p class="setup-note">${search ? '没有匹配的模型，请更换搜索词。' : '还没有模型；获取列表或手动添加模型 ID。'}</p>`;
@@ -59,9 +61,9 @@ export class ConnectionDiagnosticsUi {
   private render(form: HTMLFormElement): void {
     const state = this.state(form); const list = form.querySelector<HTMLElement>('[data-diagnostic-list]');
     const result = form.querySelector<HTMLElement>('[data-diagnostic-status]');
-    let priced = new Set<string>();
-    try { const change = readConnectionForm(form); priced = new Set([...this.globalPrices().filter(p => p.provider === change.connection.provider).map(p => p.model), ...(change.connection.pricing ?? []).map(p => p.model)]); } catch { /* 原表单校验负责说明 */ }
-    if (list) list.innerHTML = diagnosticsRows(state.catalog, this.selected(form), priced, state.results, form.querySelector<HTMLInputElement>('[name=modelSearch]')?.value ?? '', state.catalogLoaded);
+    let priced = new Set<string>(); let subscription = false;
+    try { const change = readConnectionForm(form); subscription = change.connection.billing === 'subscription'; priced = new Set([...this.globalPrices().filter(p => p.provider === change.connection.provider).map(p => p.model), ...(change.connection.pricing ?? []).map(p => p.model)]); } catch { /* 原表单校验负责说明 */ }
+    if (list) list.innerHTML = diagnosticsRows(state.catalog, this.selected(form), priced, state.results, form.querySelector<HTMLInputElement>('[name=modelSearch]')?.value ?? '', state.catalogLoaded, subscription);
     if (result) result.textContent = state.message;
     for (const button of form.querySelectorAll<HTMLButtonElement>('[data-diagnostic-action], [data-diagnostic-add], button[type=submit]')) button.disabled = state.busy || form.dataset.saving === 'true';
     const blocked = state.results.some(result => result.reservationExceeded || ['blocked', 'unmeterable'].includes(result.kind));

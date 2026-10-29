@@ -6,6 +6,7 @@
  * 2. 在途调用的「预留额」只保存在内存：核心重启时在途调用随进程一起中断，预留自然作废；
  * 3. 发起调用前同步检查「已用 + 已预留 + 本次预留 ≤ 上限」，单线程下检查与预留是原子的；
  * 4. 成功响应无用量或实费超出预留时封禁该项目的该厂商，直到管理员确认解除。
+ * 5. 订阅调用（D20）金额未知，cost_micros 为 NULL：SUM 自动跳过，不计入美元预算，单独汇总调用次数与 token。
  */
 import type { DatabaseSync } from 'node:sqlite';
 import type { ModelProvider, ProjectConfig, TaskCenterConfig } from './config.js';
@@ -26,8 +27,22 @@ export interface UsageRecord extends UsageAttribution {
   model: string;
   statusCode: number;
   usage: NormalizedUsage;
-  costMicros: number;
+  /** 按量调用的费用（微美元）；订阅调用金额未知，为 null */
+  costMicros: number | null;
   metering: 'metered' | 'estimated' | 'unmeterable';
+  /** 计费方式；缺省为按量 */
+  billing?: 'metered' | 'subscription';
+}
+
+/** 订阅调用的用量汇总：只有次数与 token，没有金额 */
+export interface SubscriptionUsageSummary {
+  calls: number;
+  /** 响应缺少用量、只能标记为无法计量的调用数 */
+  unmeterableCalls: number;
+  inputTokens: number;
+  outputTokens: number;
+  cacheReadTokens: number;
+  cacheWriteTokens: number;
 }
 
 /** 预留结果：成功时带回 id，用于结算时释放 */
@@ -54,11 +69,13 @@ export interface ProjectBudgetSummary {
   reservedUsd: number;
   /** 剩余额度 = 上限 - 已用 - 已预留；未配置预算时为 null */
   remainingUsd: number | null;
-  global: { limitUsd: number | null; spentUsd: number; reservedUsd: number };
+  global: { limitUsd: number | null; spentUsd: number; reservedUsd: number; subscription: SubscriptionUsageSummary };
+  /** 订阅调用的用量（金额未知，不计入 spentUsd） */
+  subscription: SubscriptionUsageSummary;
   /** 因用量缺失或预留失准被封禁的厂商 */
   blocks: Array<{ provider: ModelProvider; reason: string; createdAt: string }>;
   /** 最近的调用记录（新的在前） */
-  recent: Array<Omit<UsageRecord, 'usage' | 'costMicros'> & NormalizedUsage & { costUsd: number; createdAt: string }>;
+  recent: Array<Omit<UsageRecord, 'usage' | 'costMicros' | 'billing'> & NormalizedUsage & { costUsd: number | null; billing: 'metered' | 'subscription'; createdAt: string }>;
 }
 
 export class BudgetLedger {
@@ -106,12 +123,12 @@ export class BudgetLedger {
     if (reservationId !== undefined) this.reservations.delete(reservationId);
     this.db.prepare(`
       INSERT INTO model_usage (project_id, work_item_id, stage_id, connection_id, attempt, provider, model, status_code,
-        input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, cost_micros, metering, created_at)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, cost_micros, metering, billing, created_at)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     `).run(
       record.projectId, record.workItemId ?? null, record.stageId ?? null, record.connectionId ?? null, record.attempt ?? null, record.provider, record.model, record.statusCode,
       record.usage.inputTokens, record.usage.outputTokens, record.usage.cacheReadTokens, record.usage.cacheWriteTokens,
-      record.costMicros, record.metering, new Date().toISOString(),
+      record.costMicros, record.metering, record.billing ?? 'metered', new Date().toISOString(),
     );
   }
 
@@ -150,7 +167,7 @@ export class BudgetLedger {
   observedInputTokens(projectId: string, provider: ModelProvider, model: string): number {
     const row = this.db.prepare(`
       SELECT COALESCE(MAX(input_tokens + cache_read_tokens + cache_write_tokens), 0) AS tokens
-      FROM model_usage WHERE project_id = ? AND provider = ? AND model = ? AND metering = 'metered'
+      FROM model_usage WHERE project_id = ? AND provider = ? AND model = ? AND metering = 'metered' AND billing = 'metered'
     `).get(projectId, provider, model) as { tokens: number };
     return row.tokens;
   }
@@ -198,8 +215,9 @@ export class BudgetLedger {
         outputTokens: row.output_tokens as number,
         cacheReadTokens: row.cache_read_tokens as number,
         cacheWriteTokens: row.cache_write_tokens as number,
-        costUsd: microsToUsd(row.cost_micros as number),
+        costUsd: row.cost_micros === null ? null : microsToUsd(row.cost_micros as number),
         metering: row.metering as UsageRecord['metering'],
+        billing: row.billing as 'metered' | 'subscription',
         createdAt: row.created_at as string,
       }));
     return {
@@ -212,13 +230,26 @@ export class BudgetLedger {
         limitUsd: this.globalLimit === undefined ? null : microsToUsd(this.globalLimit),
         spentUsd: microsToUsd(this.spentMicros()),
         reservedUsd: microsToUsd(this.reservedMicros()),
+        subscription: this.subscriptionUsage(),
       },
+      subscription: this.subscriptionUsage(projectId),
       blocks,
       recent,
     };
   }
 
-  /** 已发生费用（微美元）；不传 projectId 时为全局合计 */
+  /** 订阅调用的次数与 token；不传 projectId 时为全局合计 */
+  private subscriptionUsage(projectId?: string): SubscriptionUsageSummary {
+    const sql = `SELECT COUNT(*) AS calls, COALESCE(SUM(metering = 'unmeterable'), 0) AS unmeterable,
+      COALESCE(SUM(input_tokens), 0) AS input, COALESCE(SUM(output_tokens), 0) AS output,
+      COALESCE(SUM(cache_read_tokens), 0) AS cacheRead, COALESCE(SUM(cache_write_tokens), 0) AS cacheWrite
+      FROM model_usage WHERE billing = 'subscription'${projectId ? ' AND project_id = ?' : ''}`;
+    const row = (projectId ? this.db.prepare(sql).get(projectId) : this.db.prepare(sql).get()) as Record<string, number>;
+    return { calls: row.calls, unmeterableCalls: row.unmeterable, inputTokens: row.input, outputTokens: row.output,
+      cacheReadTokens: row.cacheRead, cacheWriteTokens: row.cacheWrite };
+  }
+
+  /** 已发生费用（微美元）；不传 projectId 时为全局合计。订阅调用金额为 NULL，SUM 自动跳过 */
   private spentMicros(projectId?: string): number {
     const row = (projectId
       ? this.db.prepare('SELECT COALESCE(SUM(cost_micros), 0) AS total FROM model_usage WHERE project_id = ?').get(projectId)

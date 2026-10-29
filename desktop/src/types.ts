@@ -62,10 +62,16 @@ export interface WorkItemDetail extends BoardItem {
 
 export interface ProjectUsage {
   projectId: string; limitUsd: number | null; spentUsd: number; reservedUsd: number; remainingUsd: number | null;
-  global: { limitUsd: number | null; spentUsd: number; reservedUsd: number };
+  global: { limitUsd: number | null; spentUsd: number; reservedUsd: number; subscription?: SubscriptionUsage };
+  /** 订阅调用的用量（金额未知，不计入 spentUsd）；旧核心没有这一项 */
+  subscription?: SubscriptionUsage;
   blocks: Array<{ provider: string; reason: string; createdAt: string }>;
-  recent: Array<{ projectId: string; workItemId?: string; stageId?: string; connectionId?: string; attempt?: number; provider: string; model: string; costUsd: number; metering: string; createdAt: string }>;
+  /** costUsd 为 null 表示订阅调用，金额未知 */
+  recent: Array<{ projectId: string; workItemId?: string; stageId?: string; connectionId?: string; attempt?: number; provider: string; model: string; costUsd: number | null; metering: string; billing?: 'metered' | 'subscription'; createdAt: string }>;
 }
+
+/** 订阅调用的次数与 token（D20） */
+export interface SubscriptionUsage { calls: number; unmeterableCalls: number; inputTokens: number; outputTokens: number; cacheReadTokens: number; cacheWriteTokens: number }
 
 export interface Snapshot {
   seq: number;
@@ -186,9 +192,9 @@ export interface ProjectSummary {
 
 export type ModelProvider = 'anthropic' | 'openai';
 export interface SetupPrice { model: string; inputPerMTok: number; outputPerMTok: number; cacheReadPerMTok?: number; cacheWritePerMTok?: number; cacheWrite1hPerMTok?: number; }
-export interface SetupConnection { id: string; name?: string; provider: ModelProvider; baseUrl?: string; apiKeyEnv: string; auth?: 'bearer' | 'x-api-key'; headers: Record<string, string>; pricing: SetupPrice[]; models?: string[]; enabled?: boolean; enabledModels?: string[]; keyConfigured: boolean; keySource: 'managed' | 'environment'; }
+export interface SetupConnection { id: string; name?: string; provider: ModelProvider; baseUrl?: string; apiKeyEnv: string; auth?: 'bearer' | 'x-api-key'; headers: Record<string, string>; pricing: SetupPrice[]; models?: string[]; enabled?: boolean; enabledModels?: string[]; billing?: 'metered' | 'subscription'; keyConfigured: boolean; keySource: 'managed' | 'environment'; }
 export interface SetupAgent { id: string; role: string; capabilities: string[]; engine: 'direct' | 'claude-code' | 'codex'; provider: ModelProvider; model: string; smallModel?: string; connectionId?: string; projects?: string[]; maxConcurrency: number; }
-export interface SetupProject { id: string; name: string; workspaceDir: string; limitUsd: number | null; repository: { owner: string; repo: string; baseBranch: string } | null; issuesEnabled: boolean; }
+export interface SetupProject { id: string; name: string; workspaceDir: string; limitUsd: number | null; repository: { owner: string; repo: string; baseBranch: string } | null; issuesEnabled: boolean; subscriptionMetering?: boolean; }
 export interface SetupSnapshot { revision: string; restartRequired: boolean; activeProjectIds?: string[]; createdConnectionId?: string; connections: SetupConnection[]; agents: SetupAgent[]; projects: SetupProject[]; pricing: Array<SetupPrice & { provider: ModelProvider }>; }
 /** 桌面外壳 detect_local_cli 的结果：程序路径与配置文件中的非机密项（不含任何凭证的值） */
 export interface LocalCliConfig {
@@ -206,7 +212,7 @@ export interface LocalCli { engine: 'claude-code' | 'codex'; path: string | null
 export type SetupChange =
   | { kind: 'connection'; mode: 'create' | 'edit'; expectedId?: string; revision: string; idempotencyKey?: string; confirmImpact?: boolean; connection: Omit<Partial<SetupConnection>, 'baseUrl' | 'auth'> & Pick<SetupConnection, 'provider'> & { baseUrl?: string | null; auth?: 'bearer' | 'x-api-key' | null }; apiKey?: string }
   | { kind: 'agent'; mode: 'create' | 'edit'; expectedId?: string; revision: string; catalogSelection?: boolean; agent: Omit<SetupAgent, 'connectionId' | 'smallModel' | 'projects'> & { connectionId?: string | null; smallModel?: string | null; projects?: string[] | null } }
-  | { kind: 'project'; mode: 'create' | 'edit'; expectedId?: string; revision: string; project: { id: string; name: string; workspaceDir: string; limitUsd: number; repositoryUrl: string; baseBranch: string; issuesEnabled: boolean } };
+  | { kind: 'project'; mode: 'create' | 'edit'; expectedId?: string; revision: string; confirmImpact?: boolean; project: { id: string; name: string; workspaceDir: string; limitUsd: number; repositoryUrl: string; baseBranch: string; issuesEnabled: boolean; subscriptionMetering?: boolean } };
 
 /** 项目的收录概况（影子模式进度与校准统计） */
 export interface IntakeReport {

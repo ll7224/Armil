@@ -510,7 +510,23 @@ export type TaskEvent =
   | {seq:number;type:'project_suggestion.updated';createdAt:string;payload:{suggestion:ProjectSuggestion}}
   | { seq: number; type: 'candidate.updated'; createdAt: string; payload: { candidate: IssueCandidate } }
   | { seq: number; type: 'work_item.controlled'; createdAt: string; payload: { workItemId: string; stageId: string; attempt: number; action: WorkItemControlAction; actor: string; note?: string; oldAgentId?: string; newAgentId?: string; route?: { provider: string; model: string; engine: string; connectionId?: string } } }
-  | { seq: number; type: 'intake.updated'; createdAt: string; payload: { intake: IntakeState } };
+  | { seq: number; type: 'intake.updated'; createdAt: string; payload: { intake: IntakeState } }
+  | { seq: number; type: 'setup.billing_changed'; createdAt: string; payload: BillingChange };
+
+/**
+ * 计费方式或项目订阅计量开关的变更审计（D20）：保存到桌面覆盖配置时记录，重启核心后才生效。
+ * 只记录 ID 与前后取值，不含 Key 等配置内容。
+ */
+export interface BillingChange {
+  actor: string;
+  scope: 'connection' | 'project';
+  id: string;
+  /** 供应商为计费方式（新建时 from 为 null）；项目为是否允许订阅计量 */
+  from: 'metered' | 'subscription' | boolean | null;
+  to: 'metered' | 'subscription' | boolean;
+  affectedAgents: string[];
+  affectedProjects: string[];
+}
 
 export type TaskEventType = TaskEvent['type'];
 
@@ -2553,6 +2569,11 @@ export class TaskStore {
    * 写事务包装：BEGIN IMMEDIATE 立即拿写锁，避免多连接并发时的升级死锁；
    * 提交成功且追加过事件时通知订阅者，回滚则不通知。
    */
+  /** 记录计费方式变更的审计事件 */
+  recordBillingChange(change: BillingChange): void {
+    this.transaction(() => this.appendEvent('setup.billing_changed', change, new Date(this.now()).toISOString()));
+  }
+
   private transaction(fn: () => void): void {
     this.appendedInTransaction = false;
     this.db.exec('BEGIN IMMEDIATE');

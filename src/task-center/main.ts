@@ -115,7 +115,8 @@ const scheduler = new TaskScheduler(store, executor, config.projects, {
   globalConcurrency: config.concurrency.global,
   externalRuns: () => discussion?.activeRuns ?? [],
   maxStageAttempts: config.maxStageAttempts,
-  retryBlockedReason: (project, agent, estimate) => agent.engine === 'core' ? undefined : ledger.retryBlockReason(project.id, agent.provider, estimate),
+  // 订阅供应商不受美元预算与按量封禁约束（D20），项目开关由 Agent 注册表检查
+  retryBlockedReason: (project, agent, estimate) => agent.engine === 'core' || agents.isSubscription(agent) ? undefined : ledger.retryBlockReason(project.id, agent.provider, estimate),
   maxRepairRounds: config.maxRepairRounds,
   modelAccess: {
     registry: modelAccess,
@@ -154,7 +155,8 @@ const notifier = 'route' in channel ? new Notifier({
   store, route: channel.route, projects: config.projects,
   onError: error => console.error('[task-center] 通知失败', error),
 }) : undefined;
-const setup = new SetupService(configPath, config, codeHost, process.env, configAtStart, projectId => projectHasHistory(store, projectId));
+const setup = new SetupService(configPath, config, codeHost, process.env, configAtStart, projectId => projectHasHistory(store, projectId),
+  change => store.recordBillingChange({ ...change, actor: 'admin' }));
 const connectionDiagnostics = new ConnectionDiagnostics({ setup, ledger, config });
 const server = createTaskCenterServer({
   store, tokens, projects: config.projects, ledger,
@@ -176,6 +178,10 @@ const proxy = createModelProxyServer({
     // 先登记预算通知，阶段随后转待人处理时与之共用业务键，不会再通知一次
     if (kind === 'budget_exhausted') notifier?.budgetExhausted(context, reason);
     if (context.stageId) scheduler.pauseStage(context.stageId, reason, { attempt: context.attempt, estimate, connection: context.connection });
+  },
+  onUpstreamLimit: (context, reason) => {
+    if (reason) console.warn(`[model-proxy] ${context.label ?? context.stageId ?? context.projectId}：${reason}`);
+    if (context.stageId) scheduler.noteUpstreamLimit(context.stageId, context.attempt, reason);
   },
 });
 /** 依赖代理：Worker 的唯一出站通道，拒绝白名单外的域名并产生越界请求 */

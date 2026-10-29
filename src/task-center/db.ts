@@ -692,6 +692,41 @@ export const MIGRATIONS: ReadonlyArray<{ version: number; sql: string }> = [
   { version: 22, sql: `ALTER TABLE stage_tasks ADD COLUMN retry_agent_id TEXT;` },
   { version: 23, sql: `ALTER TABLE model_usage ADD COLUMN connection_id TEXT; ALTER TABLE model_usage ADD COLUMN attempt INTEGER;` },
 
+  {
+    version: 24,
+    sql: `
+      -- 订阅计量（D20）：订阅调用的金额未知，cost_micros 为 NULL（不记作 0）；billing 区分按量与订阅。
+      -- SQLite 不能直接去掉 NOT NULL，按原列重建；已有记录全部为按量调用，金额原样保留。
+      CREATE TABLE model_usage_v24 (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        project_id TEXT NOT NULL,
+        work_item_id TEXT,
+        stage_id TEXT,
+        provider TEXT NOT NULL,
+        model TEXT NOT NULL,
+        status_code INTEGER NOT NULL,
+        input_tokens INTEGER NOT NULL DEFAULT 0,
+        output_tokens INTEGER NOT NULL DEFAULT 0,
+        cache_read_tokens INTEGER NOT NULL DEFAULT 0,
+        cache_write_tokens INTEGER NOT NULL DEFAULT 0,
+        cost_micros INTEGER,
+        metering TEXT NOT NULL CHECK (metering IN ('metered', 'estimated', 'unmeterable')),
+        created_at TEXT NOT NULL,
+        connection_id TEXT,
+        attempt INTEGER,
+        billing TEXT NOT NULL DEFAULT 'metered' CHECK (billing IN ('metered', 'subscription')),
+        CHECK ((billing = 'metered') = (cost_micros IS NOT NULL))
+      );
+      INSERT INTO model_usage_v24 (id, project_id, work_item_id, stage_id, provider, model, status_code, input_tokens, output_tokens,
+        cache_read_tokens, cache_write_tokens, cost_micros, metering, created_at, connection_id, attempt)
+      SELECT id, project_id, work_item_id, stage_id, provider, model, status_code, input_tokens, output_tokens,
+        cache_read_tokens, cache_write_tokens, cost_micros, metering, created_at, connection_id, attempt FROM model_usage;
+      DROP TABLE model_usage;
+      ALTER TABLE model_usage_v24 RENAME TO model_usage;
+      CREATE INDEX model_usage_project ON model_usage (project_id, id);
+    `,
+  },
+
 ];
 
 /** 当前代码期望的结构版本 */

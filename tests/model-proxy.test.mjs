@@ -181,7 +181,7 @@ test('Anthropic JSON: body passes through, the real key is injected, cost is boo
   assert.deepEqual(
     { ...summary.recent[0], createdAt: undefined },
     { projectId: 'sandbox-a', workItemId: 'w1', stageId: 's1', provider: 'anthropic', model: 'claude-test', statusCode: 200,
-      inputTokens: 100, outputTokens: 50, cacheReadTokens: 1000, cacheWriteTokens: 200, costUsd: ANTHROPIC_COST_USD, metering: 'metered', createdAt: undefined },
+      inputTokens: 100, outputTokens: 50, cacheReadTokens: 1000, cacheWriteTokens: 200, costUsd: ANTHROPIC_COST_USD, metering: 'metered', billing: 'metered', createdAt: undefined },
   );
 });
 

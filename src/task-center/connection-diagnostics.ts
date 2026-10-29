@@ -4,7 +4,7 @@ import { ConnectionDraftSchema, SetupError, type SetupService } from './setup.js
 import { DEFAULT_PROVIDER_BASE_URLS, upstreamAuthHeaders, type ModelConnection, type TaskCenterConfig } from './config.js';
 import type { BudgetLedger } from './budget.js';
 import { microsToUsd, reservationMicros, UsageAccumulator } from './model-usage.js';
-import { settleModelCall } from './model-settlement.js';
+import { settleModelCall, settleSubscriptionCall } from './model-settlement.js';
 import { upstreamUrl } from './model-proxy.js';
 
 export const ConnectionDiagnosticsSchema = ConnectionDraftSchema.extend({
@@ -15,7 +15,7 @@ export const ConnectionDiagnosticsSchema = ConnectionDraftSchema.extend({
     ctx.addIssue({ code: 'custom', path: ['models'], message: '请选择费用归属项目和至少一个模型（每批最多 10 个）' });
 }).meta({ id: 'ConnectionDiagnostics' });
 export type ConnectionDiagnosticsInput = z.infer<typeof ConnectionDiagnosticsSchema>;
-export type DiagnosticKind = 'ok' | 'auth' | 'rate_limit' | 'unsupported' | 'network' | 'timeout' | 'protocol' | 'upstream' | 'unpriced' | 'budget' | 'blocked' | 'unmeterable';
+export type DiagnosticKind = 'ok' | 'auth' | 'rate_limit' | 'unsupported' | 'network' | 'timeout' | 'protocol' | 'upstream' | 'unpriced' | 'budget' | 'blocked' | 'unmeterable' | 'not_allowed';
 export interface ModelProbeResult {
   model: string; ok: boolean; kind: DiagnosticKind; message: string; latencyMs: number; status?: number;
   costUsd?: number; metering?: 'metered' | 'estimated' | 'unmeterable';
@@ -131,6 +131,7 @@ export class ConnectionDiagnostics {
     const start = Date.now(); const base = { model, latencyMs: 0 };
     // 永不把凭证误填进模型字段后的值返回给桌面。
     if (model.includes(apiKey)) return { ...base, model: '(无效模型 ID)', ok: false, kind: 'protocol', message: '模型 ID 包含凭证，请检查输入' };
+    if (connection.billing === 'subscription') return this.probeSubscription(connection, apiKey, projectId, model, parent, connectionId);
     const price = connection.pricing.find(item => item.model === model) ?? this.deps.config.pricing.find(item => item.provider === connection.provider && item.model === model);
     if (!price) return { ...base, ok: false, kind: 'unpriced', message: '缺少单价，未调用；请填写模型单价后测试' };
     const blocked = this.deps.ledger.blockReason(projectId, connection.provider);
@@ -178,5 +179,49 @@ export class ConnectionDiagnostics {
         : payload?.object === 'response' && payload.status === 'completed' && payload.output?.some((item: { type: string; content?: Array<{ type: string; text?: string }> }) => item.type === 'message' && item.content?.some(text => text.type === 'output_text' && text.text?.trim()));
     } catch { /* 非协议响应 */ }
     return { ...measured, ok: Boolean(valid), kind: valid ? 'ok' : 'protocol', message: valid ? '非流式文本和用量正常；未验证流式与工具调用' : '没有有效的协议文本回复（可能输出额度不足）；未能确认该模型可用' };
+  }
+
+  /**
+   * 订阅供应商的推理测试（D20）：与模型代理同一准入——项目须开启订阅计量；不查单价、不预留美元、不受按量封禁约束。
+   * 金额记为未知；缺少用量只标记为无法计量，不暂停。
+   */
+  private async probeSubscription(connection: ModelConnection, apiKey: string, projectId: string, model: string, parent: AbortSignal, connectionId?: string): Promise<ModelProbeResult> {
+    const start = Date.now(); const base = { model, latencyMs: 0 };
+    if (!this.deps.config.projects.find(project => project.id === projectId)?.subscriptionMetering)
+      return { ...base, ok: false, kind: 'not_allowed', message: `项目 ${projectId} 未允许订阅计量，未调用；请在项目中开启后测试` };
+    const anthropic = connection.provider === 'anthropic';
+    const body = JSON.stringify(anthropic ? { model, max_tokens: 16, messages: [{ role: 'user', content: 'Reply only OK.' }] }
+      : { model, max_output_tokens: 256, input: 'Reply only OK.' });
+    const signal = AbortSignal.any([parent, AbortSignal.timeout(this.deps.timeoutMs ?? 35_000)]);
+    const record = { projectId, connectionId: connectionId ?? connection.id, provider: connection.provider, model };
+    let response: Response;
+    try {
+      response = await (this.deps.fetchImpl ?? fetch)(upstreamUrl(connection.baseUrl ?? DEFAULT_PROVIDER_BASE_URLS[connection.provider], anthropic ? '/v1/messages' : '/responses', ''),
+        { method: 'POST', headers: this.headers(connection, apiKey), body, signal, redirect: 'error' });
+    } catch {
+      const outcome = settleSubscriptionCall(this.deps.ledger, { record: { ...record, statusCode: 502 }, completed: false, metered: true });
+      return { ...base, ok: false, ...networkMessage(signal), message: `${signal.aborted ? '推理请求超时或取消' : '推理连接失败或中断'}；订阅调用金额未知`, latencyMs: Date.now() - start, metering: outcome.metering };
+    }
+    const meter = new UsageAccumulator(connection.provider, false); let raw = ''; let completed = false;
+    try { raw = await readLimited(response, 128_000, chunk => meter.push(chunk)); completed = true; } catch { /* 按中断记为预估 */ }
+    let payload: Record<string, any> | undefined;
+    try { payload = JSON.parse(raw); } catch { /* 无效正文不能提供可信用量 */ }
+    const measuredUsage = completed ? meter.finish() : meter.current();
+    const tokenCount = (value: unknown) => typeof value === 'number' && Number.isSafeInteger(value) && value >= 0;
+    const usage = completed && (!tokenCount(payload?.usage?.input_tokens) || !tokenCount(payload?.usage?.output_tokens)
+      || !measuredUsage || !Object.values(measuredUsage).every(tokenCount)) ? undefined : measuredUsage;
+    const { metering } = settleSubscriptionCall(this.deps.ledger, { record: { ...record, statusCode: response.status }, usage, completed, metered: true });
+    const measured = { ...base, latencyMs: Date.now() - start, status: response.status, metering,
+      ...(usage ? { usage: { inputTokens: usage.inputTokens, outputTokens: usage.outputTokens, cacheReadTokens: usage.cacheReadTokens, cacheWriteTokens: usage.cacheWriteTokens } } : {}) };
+    if (!completed) return { ...measured, ok: false, kind: signal.aborted ? 'timeout' : 'protocol', message: '响应中断或过大；订阅调用金额未知' };
+    if (!response.ok) return { ...measured, ok: false, ...statusMessage(response.status) };
+    let valid = false;
+    try {
+      valid = anthropic ? payload?.type === 'message' && payload.stop_reason !== 'max_tokens' && payload.content?.some((item: { type: string; text?: string }) => item.type === 'text' && item.text?.trim())
+        : payload?.object === 'response' && payload.status === 'completed' && payload.output?.some((item: { type: string; content?: Array<{ type: string; text?: string }> }) => item.type === 'message' && item.content?.some(text => text.type === 'output_text' && text.text?.trim()));
+    } catch { /* 非协议响应 */ }
+    if (!valid) return { ...measured, ok: false, kind: 'protocol', message: '没有有效的协议文本回复（可能输出额度不足）；未能确认该模型可用' };
+    return { ...measured, ok: true, kind: 'ok', message: usage ? '非流式文本和用量正常（订阅计量，金额未知）；未验证流式与工具调用'
+      : '非流式文本正常，但响应缺少用量，已标记为无法计量（订阅计量不暂停）；未验证流式与工具调用' };
   }
 }

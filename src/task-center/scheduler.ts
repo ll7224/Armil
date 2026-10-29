@@ -69,6 +69,11 @@ interface Run {
   pauseReason?: string;
   /** 本次暂停对应的预算拒绝预估，与暂停原因一同持久化 */
   pauseEstimate?: RecordedBudgetEstimate;
+  /**
+   * 订阅上游最近一次返回 429 的原因（D20）；之后有成功响应即清除。
+   * 执行结束时仍存在，说明 CLI 重试后没有恢复：阶段转为待人处理，不自动重试。
+   */
+  upstreamLimitReason?: string;
   /** 静默超时的原因；设置后阶段标记为失败 */
   silentReason?: string;
   /** run：全新执行；reattach：接回核心重启前就在运行的执行 */
@@ -132,6 +137,13 @@ export class TaskScheduler {
    * 暂停一个正在执行的阶段（例如模型代理发现预算耗尽）：中止 CLI，阶段与工作项转为「待人处理」并记录原因。
    * @returns 该阶段是否正由本核心执行
    */
+  /** 记录或清除订阅上游的 429；只影响同一次尝试，不中止执行，让 CLI 自己的重试继续 */
+  noteUpstreamLimit(stageId: string, attempt: number | undefined, reason: string | undefined): void {
+    const run = this.runs.get(stageId);
+    if (!run || (attempt !== undefined && attempt !== run.stage.attempts)) return;
+    run.upstreamLimitReason = reason;
+  }
+
   pauseStage(stageId: string, reason: string, details?: { attempt?: number; estimate?: BudgetEstimate; connection?: ModelRoute }): boolean {
     const run = this.runs.get(stageId);
     if (run && details?.attempt !== undefined && details.attempt !== run.stage.attempts) return false;
@@ -167,7 +179,7 @@ export class TaskScheduler {
   }
 
   private agentRetryReason(stage: StageTask, project: ProjectConfig, agent: AgentConfig): string | undefined {
-    return this.options.agents.connectionUnavailable(agent) ?? this.options.engineUnavailable?.(agent.engine)
+    return this.options.agents.connectionUnavailable(agent) ?? this.options.agents.projectUnavailable(agent, project.id) ?? this.options.engineUnavailable?.(agent.engine)
       ?? this.checkFor(project, this.store.retryBudgetEstimate(stage))(agent);
   }
 
@@ -330,6 +342,12 @@ export class TaskScheduler {
     return undefined;
   }
 
+  /** 新尝试的连接快照；订阅连接在认领时已通过项目开关检查，记下准入项目随尝试保存 */
+  private admittedRoute(agent: AgentConfig, projectId: string): ModelRoute | undefined {
+    const route = this.options.agents.connectionFor(agent);
+    return route?.billing === 'subscription' && !this.options.agents.projectUnavailable(agent, projectId) ? { ...route, subscriptionAdmitted: projectId } : route;
+  }
+
   /** 每个 Agent 当前在本核心上执行的阶段数 */
   private agentLoad(): Map<string, number> {
     const load = new Map<string, number>();
@@ -403,7 +421,7 @@ export class TaskScheduler {
       workItemId: workItem.id,
       stageId: stage.id,
       attempt: stage.attempts,
-      connection: this.options.agents.connectionFor(agent),
+      connection: this.admittedRoute(agent, project.id),
       label: `${agent.role}（${agent.id}）执行阶段 ${stage.stageKey} 第 ${stage.attempts} 次尝试`,
     };
     let token: string | undefined;
@@ -437,6 +455,7 @@ export class TaskScheduler {
         : await this.executor.run(execution);
       if (run.pauseReason) this.store.markNeedsAttention(stage.id, owner, run.pauseReason, run.pauseEstimate);
       else if (needsAttention) this.store.markNeedsAttention(stage.id, owner, needsAttention);
+      else if (run.upstreamLimitReason && !leaseLost) this.store.markNeedsAttention(stage.id, owner, run.upstreamLimitReason);
       else if (rework && !leaseLost) {
         // 检验未通过：退回研发；没有研发阶段（如独立测试）时，失败报告本身就是结果
         const outcome = this.store.reworkFromStage(stage.id, owner, rework.reason, this.options.maxRepairRounds ?? 2);
@@ -447,6 +466,8 @@ export class TaskScheduler {
     } catch (error) {
       if (run.pauseReason) {
         this.store.markNeedsAttention(stage.id, owner, run.pauseReason, run.pauseEstimate);
+      } else if (run.upstreamLimitReason && !leaseLost && !this.stopping) {
+        this.store.markNeedsAttention(stage.id, owner, run.upstreamLimitReason);
       } else if (run.silentReason) {
         this.store.failStage(stage.id, owner, run.silentReason);
       } else if (!leaseLost && !this.stopping) {
