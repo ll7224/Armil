@@ -76,7 +76,7 @@ export class AgentRegistry {
   connectionFor(agent: AgentConfig): ModelRoute | undefined {
     const connection = agent.connectionId ? this.connections.get(agent.connectionId) : undefined;
     if (!connection) return undefined;
-    const { id, provider, pricing, models: _models, name: _name, enabled, enabledModels, ...upstream } = connection;
+    const { id, provider, pricing, models: _models, name: _name, enabled, enabledModels, billing, ...upstream } = connection;
     const allowedModels = enabledModels === undefined && enabled !== false ? undefined : enabled !== false
       ? [agent.model, ...(agent.smallModel ? [agent.smallModel] : [])].filter(model => enabledModels?.includes(model)) : [];
     const prices = allowedModels === undefined ? pricing.map(price => ({ ...price })) : allowedModels.flatMap(model => {
@@ -89,7 +89,19 @@ export class AgentRegistry {
     });
     return { connectionId: id, provider, upstream: { ...upstream, headers: { ...upstream.headers } }, prices,
       ...(allowedModels === undefined ? {} : { pricesLocked: true }),
-      ...(allowedModels === undefined ? {} : { allowedModels }) };
+      ...(allowedModels === undefined ? {} : { allowedModels }),
+      ...(billing === 'subscription' ? { billing } : {}) };
+  }
+
+  /** Agent 引用的供应商是否按订阅计费；订阅调用不受美元预算与按量封禁约束（D20） */
+  isSubscription(agent: AgentConfig): boolean {
+    return Boolean(agent.connectionId && this.connections.get(agent.connectionId)?.billing === 'subscription');
+  }
+
+  /** 项目级限制：订阅供应商只能在开启了订阅计量的项目中使用 */
+  projectUnavailable(agent: AgentConfig, projectId: string): string | undefined {
+    if (!this.isSubscription(agent) || this.projects.get(projectId)?.subscriptionMetering) return undefined;
+    return `项目 ${projectId} 未允许订阅计量，Agent ${agent.id} 的供应商按订阅计费，不能在此项目执行`;
   }
 
   /** 旧项目级用法仍由代理检查，不引入新的 Key 前置条件。 */
@@ -101,7 +113,7 @@ export class AgentRegistry {
     if (connection.enabled === false) return `Agent ${agent.id} 的供应商已停用`;
     if (connection.enabledModels !== undefined) for (const model of [agent.model, ...(agent.smallModel ? [agent.smallModel] : [])]) {
       if (!connection.enabledModels.includes(model)) return `Agent ${agent.id} 的模型 ${model} 未启用`;
-      if (!connection.pricing.some(price => price.model === model) && !this.prices.some(price => price.provider === agent.provider && price.model === model))
+      if (connection.billing !== 'subscription' && !connection.pricing.some(price => price.model === model) && !this.prices.some(price => price.provider === agent.provider && price.model === model))
         return `Agent ${agent.id} 的模型 ${model} 缺少单价，不能执行`;
     }
     if (!this.env[connection.apiKeyEnv]) return `Agent ${agent.id} 的连接 ${connection.id} 缺少环境变量 ${connection.apiKeyEnv}`;
@@ -141,8 +153,9 @@ export class AgentRegistry {
     if (eligible.length === 0) {
       return { kind: 'none', reason: `没有可执行「${capability}」的 Agent（项目 ${projectId}），请在配置中添加` };
     }
-    const connected = eligible.filter(agent => !this.connectionUnavailable(agent));
-    if (connected.length === 0) return { kind: 'none', reason: this.connectionUnavailable(eligible[0])! };
+    const unavailable = (agent: AgentConfig) => this.connectionUnavailable(agent) ?? this.projectUnavailable(agent, projectId);
+    const connected = eligible.filter(agent => !unavailable(agent));
+    if (connected.length === 0) return { kind: 'none', reason: unavailable(eligible[0])! };
     const candidates = connected.filter(agent => !engineUnavailable(agent.engine));
     // 合格 Agent 的引擎全都不可用：不降级到别的执行方式，直接说明原因
     if (candidates.length === 0) return { kind: 'none', reason: engineUnavailable(connected[0].engine)! };

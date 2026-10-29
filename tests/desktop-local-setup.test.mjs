@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { agentDraftForConnection, engineDraft, latestClaude, localImport, modelsForConnection, recommendRoles, uniqueId } from '../desktop/src/local-setup.ts';
+import { agentDraftForConnection, billingImpact, engineDraft, latestClaude, localImport, modelsForConnection, recommendRoles, uniqueId } from '../desktop/src/local-setup.ts';
 import { setupList, setupSheet } from '../desktop/src/ui/setup.ts';
 
 const price = (model, provider = 'anthropic') => ({ provider, model, inputPerMTok: 1, outputPerMTok: 2 });
@@ -210,3 +210,30 @@ test('unsafe local base URL blocks import rather than defaulting to another upst
   assert.match(proposal.blocker, /凭证/);
   assert.equal(proposal.draft, undefined);
 });
+
+test('subscription billing: supplier form, project switch and impact texts follow the core confirmation rules', async () => {
+  const { diagnosticsRows } = await import('../desktop/src/connection-diagnostics.ts');
+  const relay = { id: 'relay', name: '订阅中转', provider: 'anthropic', apiKeyEnv: 'K', headers: {}, pricing: [], enabled: true, enabledModels: ['relay-model'], billing: 'subscription', keyConfigured: true, keySource: 'managed' };
+  const data = snapshot({ connections: [relay],
+    agents: [{ id: 'coder', role: '程序员', capabilities: ['develop'], engine: 'claude-code', provider: 'anthropic', model: 'relay-model', connectionId: 'relay', maxConcurrency: 1 }],
+    projects: [{ id: 'p', name: '沙箱', workspaceDir: '/w', limitUsd: 2, repository: null, issuesEnabled: false, subscriptionMetering: false }] });
+  const sheet = setupSheet('connection', data, 'relay');
+  assert.match(sheet, /<select name="billing" data-billing-original="subscription"><option value="metered">[^<]*<\/option><option value="subscription" selected>/);
+  assert.match(sheet, /订阅计量无需单价/, 'subscription models are not reported as missing a price');
+  assert.match(setupList(data, undefined, undefined, 'connection'), /订阅计费/);
+  assert.doesNotMatch(setupList(data, undefined, undefined, 'agent'), /缺少单价/);
+  assert.match(setupSheet('connection', snapshot()), /data-billing-original=""/, 'a new supplier has no original billing to confirm');
+
+  const project = setupSheet('project', data, 'p');
+  assert.match(project, /name="subscriptionMetering" data-subscription-original="false">/);
+  assert.match(project, /中转 Key 的上限保证/);
+
+  assert.match(billingImpact(data, 'connection', 'relay', 'metered'), /改为按量计费.*受影响 Agent：程序员（coder）；项目：沙箱/);
+  assert.match(billingImpact(data, 'project', 'p', true), /不限制调用次数.*受影响 Agent：程序员（coder）/);
+  assert.match(billingImpact(snapshot(), 'project', 'p', false), /新尝试将被拒绝。当前没有引用订阅供应商的 Agent/);
+
+  const rows = diagnosticsRows(['relay-model'], ['relay-model'], new Set(), [{ model: 'relay-model', ok: true, kind: 'ok', message: 'OK', latencyMs: 5, metering: 'metered' }], '', false, true);
+  assert.match(rows, /订阅计量，金额未知/);
+  assert.doesNotMatch(rows, /费用 \$/);
+});
+

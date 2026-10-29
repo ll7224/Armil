@@ -9,8 +9,10 @@
  * 3. 准入：模型必须在价格表中、项目必须配置预算、该厂商未因「无法计量」被封禁、预留额度充足；
  * 4. 透传：请求体原样转发，响应（含 SSE 流）边读边转发给客户端，同时累积用量；
  * 5. 结算：按实际用量扣费；成功无用量或实费超出预留时封禁该厂商并暂停对应阶段。
+ * 6. 订阅供应商（D20）：只在开启订阅计量的项目放行；不查价格表、不预留美元、不受按量封禁约束，
+ *    金额记为未知；上游 429 通知调度器，CLI 自身重试仍失败时阶段转待人处理。
  */
-import { settleModelCall } from './model-settlement.js';
+import { settleModelCall, settleSubscriptionCall } from './model-settlement.js';
 import { randomBytes } from 'node:crypto';
 import { once } from 'node:events';
 import { createServer, type IncomingHttpHeaders, type IncomingMessage, type Server, type ServerResponse } from 'node:http';
@@ -109,7 +111,15 @@ export interface ModelProxyDeps {
    * @param kind 暂停的类别，例如 budget_exhausted（预算耗尽）、unmeterable（无法计量）
    */
   onPause?: (context: ModelAccessContext, reason: string, kind: string, estimate?: BudgetEstimate) => void;
+  /**
+   * 订阅调用的上游状态：429 时带原因，之后成功响应时为 undefined（CLI 重试已恢复）。
+   * 不立即暂停，避免打断 CLI 自身的重试；由调度器在执行失败时据此转为待人处理。
+   */
+  onUpstreamLimit?: (context: ModelAccessContext, reason: string | undefined) => void;
 }
+
+/** 订阅调用被上游 429 拒绝时展示给管理员的原因 */
+export const UPSTREAM_LIMIT_REASON = '上游额度用尽或限流（429）：订阅中转拒绝了请求；请确认中转 Key 的额度或等待限流解除后手动重试，也可更换 Agent';
 
 /** 代理拒绝请求时返回给 CLI 的错误；用 403 而非 429，避免 CLI 把预算耗尽当作限流反复重试 */
 class ProxyDenied extends Error {
@@ -199,6 +209,72 @@ export function createModelProxyServer(deps: ModelProxyDeps): Server {
     throw new ProxyDenied(status, kind, reason);
   }
 
+  /** 原样转发并在结束后结算；按量与订阅共用，结算方式由 settle 决定 */
+  async function forward(req: IncomingMessage, res: ServerResponse, url: URL, route: ProxyRoute, upstream: { baseUrl: string; headers: Record<string, string> },
+    body: Buffer, onUnreachable: () => void, settle: (status: number, usage: ReturnType<UsageAccumulator['finish']>, completed: boolean) => void): Promise<void> {
+    /** 客户端断开时中止上游请求，避免继续产生费用 */
+    const upstreamAbort = new AbortController();
+    res.on('close', () => { if (!res.writableFinished) upstreamAbort.abort(); });
+
+    let upstreamRes: Response;
+    try {
+      const headers = new Headers();
+      for (const [name, value] of Object.entries(req.headers)) {
+        if (value === undefined || DROPPED_REQUEST_HEADERS.has(name)) continue;
+        headers.set(name, Array.isArray(value) ? value.join(', ') : value);
+      }
+      headers.set('accept-encoding', 'identity');
+      // 鉴权与项目配置的固定请求头最后写入，覆盖客户端同名头
+      for (const [name, value] of Object.entries(upstream.headers)) headers.set(name, value);
+      upstreamRes = await fetchImpl(upstreamUrl(upstream.baseUrl, route.upstreamPath, url.search), {
+        method: 'POST', headers, body: new Uint8Array(body), signal: upstreamAbort.signal, redirect: 'error',
+      });
+    } catch (error) {
+      onUnreachable();
+      throw new ProxyDenied(502, 'upstream_unreachable', `上游不可达: ${(error as Error).message}`);
+    }
+
+    const responseHeaders: Record<string, string> = {};
+    upstreamRes.headers.forEach((value, name) => {
+      if (!DROPPED_RESPONSE_HEADERS.has(name)) responseHeaders[name] = value;
+    });
+    res.writeHead(upstreamRes.status, responseHeaders);
+
+    const streaming = (upstreamRes.headers.get('content-type') ?? '').includes('text/event-stream');
+    const meter = new UsageAccumulator(route.provider, streaming);
+    let completed = false;
+    try {
+      if (upstreamRes.body) {
+        for await (const chunk of upstreamRes.body) {
+          meter.push(chunk);
+          // 尊重客户端背压：客户端读得慢时暂停读取上游，避免在内存中堆积整段流
+          if (!res.write(chunk)) await once(res, 'drain');
+        }
+      }
+      completed = true;
+      res.end();
+    } catch {
+      res.destroy();
+    } finally {
+      settle(upstreamRes.status, completed ? meter.finish() : meter.current(), completed);
+    }
+  }
+
+  /** 订阅调用：不查价格、不预留；只记录用量（金额未知），并把 429 / 恢复通知调度器 */
+  async function forwardSubscription(req: IncomingMessage, res: ServerResponse, url: URL, route: ProxyRoute, context: ModelAccessContext,
+    upstream: { baseUrl: string; headers: Record<string, string> }, body: Buffer, model: string): Promise<ModelProvider> {
+    const record = { ...context, connectionId: context.connection!.connectionId, provider: route.provider, model };
+    await forward(req, res, url, route, upstream, body, () => {
+      if (route.metered) settleSubscriptionCall(deps.ledger, { record: { ...record, statusCode: 502 }, completed: false, metered: true });
+    }, (status, usage, completed) => {
+      // count_tokens 等免费接口不计入订阅调用次数
+      if (route.metered) settleSubscriptionCall(deps.ledger, { record: { ...record, statusCode: status }, usage, completed, metered: true });
+      if (status === 429) deps.onUpstreamLimit?.(context, UPSTREAM_LIMIT_REASON);
+      else if (status >= 200 && status < 300 && route.metered) deps.onUpstreamLimit?.(context, undefined);
+    });
+    return route.provider;
+  }
+
   async function handle(req: IncomingMessage, res: ServerResponse): Promise<ModelProvider | undefined> {
     const url = new URL(req.url ?? '/', 'http://proxy.local');
     const route = ROUTES[url.pathname.replace(/\/+$/, '')];
@@ -216,6 +292,12 @@ export function createModelProxyServer(deps: ModelProxyDeps): Server {
     const model = facts.model ?? '';
     if (context.connection?.allowedModels && !context.connection.allowedModels.includes(model))
       deny(context, 403, 'model_not_enabled', `模型 ${model || '(未指定)'} 不在本次尝试允许的模型中`, true);
+    if (context.connection?.billing === 'subscription') {
+      // 在途尝试沿用认领时的准入；其他调用（新尝试、收录评分、讨论）按当前项目开关
+      if (!project.subscriptionMetering && context.connection.subscriptionAdmitted !== project.id)
+        deny(context, 403, 'subscription_not_allowed', `项目 ${project.id} 未允许订阅计量，不能调用订阅供应商 ${context.connection.connectionId}`, true);
+      return forwardSubscription(req, res, url, route, context, upstream, body, model);
+    }
     const connectionPrice = context.connection?.prices?.find(candidate => candidate.model === model);
     const price: ModelPrice | undefined = connectionPrice ? { ...connectionPrice, provider } : context.connection?.pricesLocked ? undefined : prices.get(`${provider}/${model}`);
     if (!price) deny(context, 403, 'model_not_priced', `模型 ${provider}/${model || '(未指定)'} 不在价格表中，禁止调用`, true);
@@ -237,61 +319,16 @@ export function createModelProxyServer(deps: ModelProxyDeps): Server {
     /** 结算闭包中使用的已确认非空值 */
     const pricing = price!;
     const accessContext = context;
-    /** 客户端断开时中止上游请求，避免继续产生费用 */
-    const upstreamAbort = new AbortController();
-    res.on('close', () => { if (!res.writableFinished) upstreamAbort.abort(); });
-
-    let upstreamRes: Response;
-    try {
-      const headers = new Headers();
-      for (const [name, value] of Object.entries(req.headers)) {
-        if (value === undefined || DROPPED_REQUEST_HEADERS.has(name)) continue;
-        headers.set(name, Array.isArray(value) ? value.join(', ') : value);
-      }
-      headers.set('accept-encoding', 'identity');
-      // 鉴权与项目配置的固定请求头最后写入，覆盖客户端同名头
-      for (const [name, value] of Object.entries(upstream.headers)) headers.set(name, value);
-      upstreamRes = await fetchImpl(upstreamUrl(upstream.baseUrl, route.upstreamPath, url.search), {
-        method: 'POST', headers, body: new Uint8Array(body), signal: upstreamAbort.signal, redirect: 'error',
-      });
-    } catch (error) {
+    await forward(req, res, url, route, upstream, body, () => {
       // fetch 拒绝无法证明请求未到上游；与探针一样，断线/取消按预留保守结算。
       settleModelCall(deps.ledger, { reservationId, record: { ...record, statusCode: 502 },
         price: pricing, completed: false, metered: route.metered });
-      throw new ProxyDenied(502, 'upstream_unreachable', `上游不可达: ${(error as Error).message}`);
-    }
-
-    const responseHeaders: Record<string, string> = {};
-    upstreamRes.headers.forEach((value, name) => {
-      if (!DROPPED_RESPONSE_HEADERS.has(name)) responseHeaders[name] = value;
-    });
-    res.writeHead(upstreamRes.status, responseHeaders);
-
-    const streaming = (upstreamRes.headers.get('content-type') ?? '').includes('text/event-stream');
-    const meter = new UsageAccumulator(provider, streaming);
-    let completed = false;
-    try {
-      if (upstreamRes.body) {
-        for await (const chunk of upstreamRes.body) {
-          meter.push(chunk);
-          // 尊重客户端背压：客户端读得慢时暂停读取上游，避免在内存中堆积整段流
-          if (!res.write(chunk)) await once(res, 'drain');
-        }
-      }
-      completed = true;
-      res.end();
-    } catch {
-      res.destroy();
-    } finally {
-      settle();
-    }
-
-    /** 结算本次调用；用量缺失或实费超出预留时，持久化封禁并暂停对应阶段。 */
-    function settle(): void {
-      const outcome = settleModelCall(deps.ledger, { reservationId, record: { ...record, statusCode: upstreamRes.status },
-        price: pricing, usage: completed ? meter.finish() : meter.current(), completed, metered: route.metered });
+    }, (status, usage, completed) => {
+      // 结算本次调用；用量缺失或实费超出预留时，持久化封禁并暂停对应阶段。
+      const outcome = settleModelCall(deps.ledger, { reservationId, record: { ...record, statusCode: status },
+        price: pricing, usage, completed, metered: route.metered });
       if (outcome.blockReason) deps.onPause?.(accessContext, outcome.blockReason, outcome.reservationExceeded ? 'reservation_exceeded' : 'unmeterable');
-    }
+    });
     return provider;
   }
 

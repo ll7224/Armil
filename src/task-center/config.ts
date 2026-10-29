@@ -59,6 +59,10 @@ export interface ModelRoute {
   pricesLocked?: boolean;
   /** 新目录规则下，本尝试可使用的主模型及小模型；旧路由缺省保持原规则。 */
   allowedModels?: string[];
+  /** 订阅计费的供应商；缺省为按量计费。随尝试快照保存，切换计费方式只影响新尝试 */
+  billing?: 'subscription';
+  /** 调度器认领时已按项目开关准入订阅调用的项目；接回在途尝试时沿用，项目开关之后的变更只影响新尝试 */
+  subscriptionAdmitted?: string;
 }
 
 /**
@@ -83,6 +87,11 @@ const ProjectSchema = z.object({
   }).default({}),
   /** 项目累计模型费用上限（美元）；未配置时该项目不允许任何模型调用，避免「不限额」自动执行 */
   budget: z.object({ limitUsd: z.number().positive() }).optional(),
+  /**
+   * 允许调用按订阅计费的供应商（D20）。订阅调用不计入美元预算，额度由中转侧 Key 的上限保证，本系统不限次数；
+   * 缺省 false：订阅供应商在该项目的调度与模型代理准入中都被拒绝。
+   */
+  subscriptionMetering: z.boolean().default(false),
   /** Worker 从项目仓库的哪个引用切出工作分支（首次为某工作项建分支时使用） */
   baseRef: z.string().min(1).default('HEAD'),
   /** Worker 的出站网络：只有白名单内的域名能经依赖代理访问，其余一律拒绝并产生越界请求 */
@@ -207,6 +216,11 @@ export const ModelConnectionSchema = ProjectUpstreamSchema.extend({
     } catch { return false; }
   }, '连接地址须为不含凭证、查询参数或片段的 HTTP(S) URL').optional(),
   pricing: z.array(PriceSchema.omit({ provider: true })).default([]),
+  /**
+   * 计费方式（D20）：metered 按价格表计美元并受预算约束；subscription 为订阅中转，金额记为未知、不需要逐模型单价，
+   * 只能在开启了 subscriptionMetering 的项目中调用。
+   */
+  billing: z.enum(['metered', 'subscription']).default('metered'),
   /** 管理员选中的模型目录，仅用于推荐；旧 Agent 与手填模型仍按单价校验。 */
   models: z.array(z.string().trim().min(1).max(200)).max(500).optional(),
   enabledModels: z.array(z.string().trim().min(1).max(200)).max(500).transform(models => [...new Set(models)]).optional(),
@@ -442,7 +456,7 @@ const TaskCenterConfigSchema = z.object({
         ctx.addIssue({ code: 'custom', path: at('engine'), message: `Agent ${agent.id} 的能力 ${capability} 只能由 direct 引擎执行（不启动 CLI）` });
       }
     }
-    const hasPrice = (model: string) => connection?.pricing.some(price => price.model === model) || pricedModels.has(`${agent.provider}/${model}`);
+    const hasPrice = (model: string) => connection?.billing === 'subscription' || connection?.pricing.some(price => price.model === model) || pricedModels.has(`${agent.provider}/${model}`);
     if (!hasPrice(agent.model) && connection?.enabledModels === undefined) {
       ctx.addIssue({ code: 'custom', path: at('model'), message: `Agent ${agent.id} 的模型 ${agent.provider}/${agent.model} 不在价格表中` });
     }

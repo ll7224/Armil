@@ -1,5 +1,7 @@
 # Claude 价格表
 
+> 价格表只用于按量计费的连接。订阅中转（连接 `billing: "subscription"`）不查价格表、不计美元，见 [给 Agent 配置模型连接](agent-connections.md#订阅中转订阅计量) 与架构 D20。
+
 任务中心的 `pricing` 按模型 ID 查价。修改本机 `config/task-center.json` 后，重启 `pnpm start:center` 生效；新环境从 `config/task-center.example.json` 复制。
 
 Agent 使用独立连接时，可在该连接的 `pricing` 中覆盖模型单价，以反映该中转的实际价格；未覆盖的模型继续使用全局价格表。连接配置与示例见 [Agent 连接配置](agent-connections.md)。

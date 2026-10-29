@@ -14,6 +14,24 @@ export function affectedAgents(data: SetupSnapshot, id: string, enabled: boolean
     model && (old.enabledModels === undefined || old.enabledModels.includes(model)) && (!enabled || (models !== undefined && !models.includes(model)))));
 }
 
+/**
+ * 计费方式或项目订阅计量开关变更的影响说明（D20），与核心保存时的确认规则一致：
+ * 供应商影响引用它的 Agent 及这些 Agent 参与的项目；项目开关影响引用订阅供应商、参与该项目的 Agent。
+ */
+export function billingImpact(data: SetupSnapshot, scope: 'connection' | 'project', id: string, next: 'metered' | 'subscription' | boolean): string {
+  const roles = (agents: SetupAgent[]) => agents.map(agent => `${agent.role}（${agent.id}）`).join('、');
+  if (scope === 'connection') {
+    const agents = data.agents.filter(agent => agent.connectionId === id);
+    const projects = data.projects.filter(project => agents.some(agent => !agent.projects || agent.projects.includes(project.id)));
+    const rule = next === 'subscription' ? '改为订阅中转：不需要单价，调用金额未知、不计入美元预算，只能在允许订阅计量的项目执行' : '改为按量计费：模型须有单价，调用计入项目与全局美元预算';
+    return `${rule}。${agents.length ? `受影响 Agent：${roles(agents)}；项目：${projects.map(project => project.name).join('、') || '无'}` : '当前没有 Agent 引用此供应商'}。`;
+  }
+  const subscribed = new Set(data.connections.filter(connection => connection.billing === 'subscription').map(connection => connection.id));
+  const agents = data.agents.filter(agent => agent.connectionId && subscribed.has(agent.connectionId) && (!agent.projects || agent.projects.includes(id)));
+  const rule = next ? '开启后，订阅供应商的调用额度由中转 Key 的上限保证，本系统不限制调用次数，也不计入美元预算' : '关闭后，订阅供应商在此项目的新尝试将被拒绝';
+  return `${rule}。${agents.length ? `受影响 Agent：${roles(agents)}` : '当前没有引用订阅供应商的 Agent'}。`;
+}
+
 /** 切换供应商时保留原值并提示失效，避免悄悄把小模型改成主模型。 */
 export function smallModelChoice(previous: string, models: string[]): { models: string[]; unavailable: boolean } {
   const unavailable = Boolean(previous && !models.includes(previous));

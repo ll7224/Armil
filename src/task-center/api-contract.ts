@@ -22,11 +22,13 @@ export const SetupSnapshotSchema = z.object({
   connections: z.array(z.object({ id: z.string(), name: z.string().optional(), provider: z.enum(['anthropic', 'openai']), baseUrl: z.string().optional(),
     apiKeyEnv: z.string(), auth: z.enum(['bearer', 'x-api-key']).optional(), headers: z.record(z.string(), z.string()),
     pricing: z.array(z.object({ model: z.string(), inputPerMTok: z.number(), outputPerMTok: z.number() }).passthrough()),
-    models: z.array(z.string()).optional(), enabled: z.boolean(), enabledModels: z.array(z.string()).optional(), keyConfigured: z.boolean(), keySource: z.enum(['managed', 'environment']) })),
+    models: z.array(z.string()).optional(), enabled: z.boolean(), enabledModels: z.array(z.string()).optional(),
+    billing: z.enum(['metered', 'subscription']).describe('计费方式；subscription 为订阅中转，金额未知（D20）'), keyConfigured: z.boolean(), keySource: z.enum(['managed', 'environment']) })),
   agents: z.array(z.object({ id: z.string(), role: z.string(), capabilities: z.array(z.string()), engine: z.string(), provider: z.string(),
     model: z.string(), connectionId: z.string().optional(), projects: z.array(z.string()).optional(), maxConcurrency: z.number() }).passthrough()),
   projects: z.array(z.object({ id: z.string(), name: z.string(), workspaceDir: z.string(), limitUsd: z.number().nullable(),
-    repository: z.object({ owner: z.string(), repo: z.string(), baseBranch: z.string() }).passthrough().nullable(), issuesEnabled: z.boolean() })),
+    repository: z.object({ owner: z.string(), repo: z.string(), baseBranch: z.string() }).passthrough().nullable(), issuesEnabled: z.boolean(),
+    subscriptionMetering: z.boolean().describe('是否允许调用订阅计费的供应商') })),
   pricing: z.array(z.object({ provider: z.string(), model: z.string(), inputPerMTok: z.number(), outputPerMTok: z.number() }).passthrough()),
 }).meta({ id: 'SetupSnapshot' });
 export const RepositoryCheckSchema = z.object({ url: z.string() }).meta({ id: 'RepositoryCheck' });
@@ -388,14 +390,21 @@ export const SnapshotSchema = z.object({
   workItems: z.array(WorkItemSchema.extend({ stages: z.array(StageTaskSchema) })),
 }).meta({ id: 'Snapshot' });
 
+/** 订阅调用的用量汇总（D20）：只有次数与 token，金额未知，不计入 spentUsd */
+const SubscriptionUsageSchema = z.object({
+  calls: z.number().int(), unmeterableCalls: z.number().int().describe('响应缺少用量、标记为无法计量的调用数'),
+  inputTokens: z.number().int(), outputTokens: z.number().int(), cacheReadTokens: z.number().int(), cacheWriteTokens: z.number().int(),
+}).meta({ id: 'SubscriptionUsage' });
+
 /** 项目模型费用概览；金额单位均为美元 */
 export const ProjectUsageSchema = z.object({
   projectId: z.string(),
   limitUsd: z.number().nullable().describe('项目上限；null 表示未配置预算，该项目禁止模型调用'),
-  spentUsd: z.number(),
+  spentUsd: z.number().describe('已核实的美元费用；不含订阅调用'),
   reservedUsd: z.number().describe('在途调用的预留额'),
   remainingUsd: z.number().nullable(),
-  global: z.object({ limitUsd: z.number().nullable(), spentUsd: z.number(), reservedUsd: z.number() }),
+  global: z.object({ limitUsd: z.number().nullable(), spentUsd: z.number(), reservedUsd: z.number(), subscription: SubscriptionUsageSchema }),
+  subscription: SubscriptionUsageSchema,
   blocks: z.array(z.object({
     provider: z.enum(['anthropic', 'openai']),
     reason: z.string(),
@@ -414,8 +423,9 @@ export const ProjectUsageSchema = z.object({
     outputTokens: z.number().int(),
     cacheReadTokens: z.number().int(),
     cacheWriteTokens: z.number().int(),
-    costUsd: z.number(),
+    costUsd: z.number().nullable().describe('订阅调用金额未知，为 null'),
     metering: z.enum(['metered', 'estimated', 'unmeterable']),
+    billing: z.enum(['metered', 'subscription']),
     createdAt: z.string(),
   })).describe('最近 20 次调用，新的在前'),
 }).meta({ id: 'ProjectUsage' });
@@ -446,6 +456,10 @@ export const TaskEventSchema = z.discriminatedUnion('type', [
   z.object({ seq: z.number().int(), type: z.literal('candidate.updated'), createdAt: z.string(), payload: z.object({ candidate: IssueCandidateSchema }) }),
   z.object({ seq: z.number().int(), type: z.literal('work_item.controlled'), createdAt: z.string(), payload: z.object({ workItemId: z.string(), stageId: z.string(), attempt: z.number().int(), action: z.enum(['retry', 'stop']), actor: z.string(), note: z.string().optional(), oldAgentId: z.string().optional(), newAgentId: z.string().optional(), route: z.object({provider:z.string(),model:z.string(),engine:z.string(),connectionId:z.string().optional()}).optional() }) }),
   z.object({ seq: z.number().int(), type: z.literal('intake.updated'), createdAt: z.string(), payload: z.object({ intake: IntakeStateSchema }) }),
+  z.object({ seq: z.number().int(), type: z.literal('setup.billing_changed'), createdAt: z.string(), payload: z.object({
+    actor: z.string(), scope: z.enum(['connection', 'project']), id: z.string(),
+    from: z.union([z.enum(['metered', 'subscription']), z.boolean()]).nullable(), to: z.union([z.enum(['metered', 'subscription']), z.boolean()]),
+    affectedAgents: z.array(z.string()), affectedProjects: z.array(z.string()) }).describe('计费方式或项目订阅计量开关的变更审计（D20），重启核心后生效') }),
 ]).meta({ id: 'TaskEvent' });
 
 /** 某个工作项最近 2000 条事件，按序号升序排列；用于任务详情的时间线 */

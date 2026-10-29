@@ -45,7 +45,7 @@
 
 ### 5. 任务中心 (`src/task-center/`，设计见 `docs/superpowers/specs/2026-10-21-swarm-task-center-design.md`，术语见 `CONTEXT.md`)
 - `src/task-center/main.ts` — 独立进程入口：加载配置、打开数据库、启动调度器与 HTTP API，不依赖飞书
-- `src/task-center/config.ts` — 任务中心配置：Zod 校验监听地址（非本机必须配 TLS）、数据目录、租约、全局/项目并发、阶段最大尝试次数、事件保留数与项目列表；顶层 `connections` 定义 Agent 可复用的模型连接（厂商、地址、鉴权、`apiKeyEnv`、固定请求头、连接级价格表），Agent 用 `connectionId` 引用，校验引用、厂商一致与价格；加载时叠加数据目录下的桌面接入覆盖，`modelEnvironment` 只把桌面托管的 Key 交给模型路由、不注入进程环境（说明见 `docs/agent-connections.md`）
+- `src/task-center/config.ts` — 任务中心配置：Zod 校验监听地址（非本机必须配 TLS）、数据目录、租约、全局/项目并发、阶段最大尝试次数、事件保留数与项目列表；顶层 `connections` 定义 Agent 可复用的模型连接（厂商、地址、鉴权、`apiKeyEnv`、固定请求头、连接级价格表），Agent 用 `connectionId` 引用，校验引用、厂商一致与价格；连接 `billing` 为 `subscription` 时不要求单价，项目须 `subscriptionMetering: true` 才能调用（D20）；加载时叠加数据目录下的桌面接入覆盖，`modelEnvironment` 只把桌面托管的 Key 交给模型路由、不注入进程环境（说明见 `docs/agent-connections.md`）
 - `src/task-center/setup.ts` / `setup-overrides.ts` — 桌面接入：在数据目录 `desktop-setup.json`（0600、原子写入）保存连接 / Agent / 项目覆盖与桌面填写的 Key，按 ID 合并进原配置、`null` 表示清除；按配置文件元数据 + 覆盖版本做乐观并发检查；Key 不回显；已有任务或收录记录的项目不能改仓库与工作区；关闭 Issue 收录保留原规则；只支持 GitHub HTTPS 仓库；保存后须重启核心生效
 - `src/task-center/db.ts` — SQLite（`node:sqlite`）连接与只追加的编号迁移，迁移前自动 `VACUUM INTO` 备份
 - `src/task-center/store.ts` — 工作项、阶段任务与越界请求存储（批准后阶段重新就绪、拒绝后任务失败，决定早于暂停也能生效；CI / 测试失败按工作项累计修复轮次退回研发，达上限开 repair 请求；门禁审批按对象版本作废旧审批，批准 / 要求修改 / 拒绝 / 停止决定阶段去向；产品阶段只按当前尝试的产物决定去向，方案批准即完成阶段并记为工作项的已批准方案）：条件更新原子认领、续租、按持有者完成/失败并推进下一阶段；状态变更与事件同事务写入，提交后通知订阅者，提供一致性快照
@@ -70,9 +70,9 @@
 - `src/task-center/release-gate.ts` — 发布门禁与核验（core 引擎）：审批绑定合并提交 + 环境 + 流水线配置；先落「准备触发」记录再 workflow_dispatch，按记录找回运行并轮询核验，重启或重复执行都不再触发
 - `src/task-center/workflow-triggers.ts` — 发布闸门检查：解析工作流顶层 `on:`，发布工作流只能 workflow_dispatch，仓库里不能有推送即发布的工作流
 - `src/task-center/code-host.ts` — 代码平台适配器：平台中立接口（含 Issue 增量读取、仓库稳定 id、用户角色）+ GitHub App 实现（JWT 换仓库级安装令牌，令牌经环境变量注入 git，不进命令行与仓库配置）
-- `src/task-center/model-proxy.ts` — 模型代理（独立端口）：按执行尝试签发临时令牌，剥离客户端凭证并注入真实 Key（令牌绑定了 Agent 连接时只走该连接、优先用连接单价，否则走项目上游；按上游的 `auth` 用 `x-api-key` 或 Bearer，并附上 `headers` 里的固定请求头，以接入中转），透传 Anthropic Messages / OpenAI Responses（含 SSE），准入校验价格表、预算、封禁并在拒绝时暂停阶段
+- `src/task-center/model-proxy.ts` — 模型代理（独立端口）：按执行尝试签发临时令牌，剥离客户端凭证并注入真实 Key（令牌绑定了 Agent 连接时只走该连接、优先用连接单价，否则走项目上游；按上游的 `auth` 用 `x-api-key` 或 Bearer，并附上 `headers` 里的固定请求头，以接入中转），透传 Anthropic Messages / OpenAI Responses（含 SSE），准入校验价格表、预算、封禁并在拒绝时暂停阶段；订阅连接只检查项目是否允许订阅计量，不查价格、不预留，金额记为未知，上游 429 通知调度器（CLI 重试后仍失败才转待人处理）
 - `src/task-center/model-usage.ts` — 用量计量：统一两种协议的 usage（JSON 与流式累积），按价格表换算微美元，发送前保守预留
-- `src/task-center/budget.ts` — 预算账本：`model_usage` 持久化已用费用、内存记录在途预留，项目/全局上限检查，「无法计量」封禁与解除
+- `src/task-center/budget.ts` — 预算账本：`model_usage` 持久化已用费用、内存记录在途预留，项目/全局上限检查，「无法计量」封禁与解除；订阅调用 `cost_micros` 为 NULL（`billing = 'subscription'`），不计入美元合计，单独汇总次数与 token
 - `src/task-center/retention.ts` — 清理与保留：被管理员停止 / 拒绝的任务关闭草稿 PR（附说明）、分支保留 7 天后删除；任务结束后先存提交与 diff 摘要，worktree 保留 3 天（磁盘超限时从最早结束的提前删）；日志压缩后保留 30 天；数据库每日快照保留 7 份。清理按「种类:工作项」业务键登记，执行前先查现状，重放安全
 - `src/task-center/core-lock.ts` — 单核心数据库锁：同机仅在旧进程已退出后接管，不因心跳过期抢占仍存活的核心；锁里记下进程启动标识（Linux 为开机 id + 启动时刻，其他平台为 `ps` 启动时间），pid 被无关进程复用（重启电脑、容器内固定 PID 1）时据此识别并接管，读不到标识时保守视为仍存活。因此启动时他人持有的认领都可立即核对
 - `src/task-center/channel.ts` — 通信通道（只出站）：`Channel.notify(event, target)` 统一接口 + 飞书实现（自建应用 tenant_access_token，发交互式卡片。飞书不处理卡片按钮里的自定义协议链接，「在指挥台打开」按钮指向核心的跳转页 `/open/task/<id>`，由浏览器唤起 `agent-os://task/<id>`；卡片底部保留深链接原文）；不提供任何入站操作，审批只在桌面端
