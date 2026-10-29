@@ -1,10 +1,12 @@
-# Claude 价格表
+# 模型价格表
 
 > 价格表只用于把用量折算成参考费用，不限制调用（架构 D21）：只填厂商官方单价，不按中转价换算；表中没有的模型照常执行，费用记为未知。
 
 任务中心的 `pricing` 按模型 ID 查价。修改本机 `config/task-center.json` 后，重启 `pnpm start:center` 生效；新环境从 `config/task-center.example.json` 复制。
 
 连接不再有自己的单价；无论经官方 API 还是中转调用，费用都按这张官方表折算。连接配置与示例见 [Agent 连接配置](agent-connections.md)。
+
+## Anthropic
 
 来源：2026-10-24 管理员提供的 Anthropic 价格截图。以下数字按项目的「美元 / 百万 token」计价口径录入。
 
@@ -26,10 +28,24 @@
 | `claude-sonnet-5` | 2 | 10 | 0.2 | 2.5 | 4 | — |
 | `claude-sonnet-5-5` | 2 | 10 | 0.1 | 2.5 | 4 | — |
 
+## OpenAI
+
+来源：2026-10-29 [OpenAI 官方定价页](https://developers.openai.com/api/docs/pricing)，Standard 档、短上下文（Short）。
+
+| 模型 ID | 输入 | 输出 | 缓存读取 | 30 分钟写入 | 12 小时写入 |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| `gpt-6.1-sol` | 2 | 10 | 0.1 | 2.5 | 5 |
+| `gpt-6.1-terra` | 1 | 5 | 0.05 | 1.25 | 2.5 |
+
+- 只录入 Standard 档。Batch / Flex（约半价）、Fast（约 2 倍）、Ultrafast 是其他调用模式，Worker 经普通 Responses 接口调用，按 Standard 计。
+- 定价页另有长上下文（Long）档位，当时页面静态内容未给出具体数字；价格表也不能按上下文长度选价，超长上下文的调用会按短上下文价格折算，可能偏低。
+- 配置里 `cacheReadPerMTok` 对应「缓存读取」，`cacheWritePerMTok` 对应「30 分钟写入」，12 小时写入不录。目前 OpenAI 响应只拆出缓存读取（`input_tokens_details.cached_tokens`），没有单独的缓存写入用量，写入部分按普通输入单价计入，`cacheWritePerMTok` 暂不生效。
+- 同页的 `gpt-6-astra`、`gpt-6-luna` 未录入；需要时按同样方式补充。
+
 ## 缓存计费
 
 - `cacheReadPerMTok`：缓存读取单价。
-- `cacheWritePerMTok`：5 分钟缓存写入单价；上游只返回合计缓存写入量时，也沿用该单价。
+- `cacheWritePerMTok`：Anthropic 为 5 分钟缓存写入单价，OpenAI 为 30 分钟写入单价（见上）；上游只返回合计缓存写入量时，也沿用该单价。
 - `cacheWrite1hPerMTok`：1 小时缓存写入单价。上游返回 `usage.cache_creation.ephemeral_1h_input_tokens` 时，按此单价计算这部分 token，其余缓存写入按 `cacheWritePerMTok` 计算。账本仍展示所有 TTL 的缓存写入合计，金额按 TTL 分别计算。
 - 旧价格配置未填写 `cacheWrite1hPerMTok` 时，仍沿用原缓存写入单价。
 - 上游没有返回合计 `cache_creation_input_tokens` 时，用 5 分钟与 1 小时明细相加推出，缺的那一档按 0 计；合计小于 1 小时明细（字段不一致）时，合计至少按 1 小时部分计。两种情况都不会少算缓存写入。
