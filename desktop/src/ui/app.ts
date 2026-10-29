@@ -1277,8 +1277,8 @@ export class App {
     const [kind, ...rest] = key.split(':');
     const id = rest.join(':');
     const note = form.querySelector<HTMLTextAreaElement>('textarea[name=note]')?.value.trim() || undefined;
-    if (action === 'request-changes' && !note) {
-      this.plates.set(key, { error: '要求修改时请写明修改意见，它会交给 Agent。' });
+    if ((action === 'request-changes' || action === 'dismiss-loopback') && !note) {
+      this.plates.set(key, { error: action === 'dismiss-loopback' ? '请填写误报原因。' : '要求修改时请写明修改意见，它会交给 Agent。' });
       return this.renderPlate();
     }
     this.plates.set(key, { busy: true });
@@ -1289,8 +1289,8 @@ export class App {
         await this.client.decideGate(id, action as GateAction, note);
         done = { approve: '已放行', reject: '已拒绝', 'request-changes': '已退回修改', stop: '已停止任务' }[action as GateAction];
       } else if (kind === 'escalation') {
-        await this.client.decideEscalation(id, action as 'approve' | 'reject', note);
-        done = action === 'approve' ? '已批准越界请求' : '已拒绝越界请求';
+        await this.client.decideEscalation(id, action as 'approve' | 'reject' | 'dismiss-loopback', note);
+        done = action === 'approve' ? '已批准越界请求' : action === 'dismiss-loopback' ? '已标记误报并重试' : '已拒绝越界请求';
       } else if (kind === 'candidate') {
         await this.client.decideCandidate(id, action as 'approve' | 'reject' | 'rescore', note);
         done = { approve: '已批准开发', reject: '已拒绝', rescore: '已要求重评' }[action as 'approve'];

@@ -100,6 +100,20 @@ function fakeCli(mode) {
         fs.unlinkSync('release.flag');
       }
       if (${JSON.stringify(mode)} === 'silent') await new Promise(r => setTimeout(r, 120000));
+      if (${JSON.stringify(mode)} === 'loopback') {
+        const http = require('http');
+        const server = http.createServer((req, res) => res.end('loopback-ok'));
+        await new Promise((resolve, reject) => server.listen(3123, '::', resolve).on('error', reject));
+        const result = {};
+        const execFile = require('util').promisify(require('child_process').execFile);
+        for (const host of ['localhost', '127.0.0.1', '[::1]']) {
+          result[host] = (await execFile('curl', ['-fsS', '--max-time', '3', 'http://' + host + ':3123/health'])).stdout.trim();
+        }
+        // 网关需绕过依赖代理；连接到其端口的结果不经过认证代理。
+        result.gateway = execSync('curl -sS --max-time 3 -o /dev/null -w %{http_code} http://agent-os-test-gateway:7422/', { encoding: 'utf8' }).trim();
+        fs.writeFileSync('loopback-result.json', JSON.stringify(result));
+        await new Promise(resolve => server.close(resolve));
+      }
       if (${JSON.stringify(mode)} === 'egress') {
         // 直连外网（不走代理）应当失败；经依赖代理访问白名单内的 npm 源应当成功
         const direct = await fetch('https://registry.npmjs.org/is-number', { signal: AbortSignal.timeout(5000) })
@@ -409,7 +423,8 @@ test('worker command never uses permission-bypass flags', () => {
   const env = workerEnv({ token: 'aos_px_t', anthropicBaseUrl: 'http://127.0.0.1:9999/anthropic', openaiBaseUrl: 'http://127.0.0.1:9999/openai/v1' }, 'agent-os-gateway');
   assert.equal(env.ANTHROPIC_BASE_URL, 'http://agent-os-gateway:7421/anthropic', 'host port is replaced by the fixed gateway port');
   assert.equal(env.HTTPS_PROXY, 'http://agent-os:aos_px_t@agent-os-gateway:7422');
-  assert.equal(env.NO_PROXY, 'agent-os-gateway');
+  assert.equal(env.NO_PROXY, 'agent-os-gateway,localhost,127.0.0.1,::1');
+  assert.equal(env.no_proxy, env.NO_PROXY);
 });
 
 test('logs API returns the latest attempt log, a specific attempt, or 404', async t => {
@@ -452,6 +467,21 @@ test('logs API returns the latest attempt log, a specific attempt, or 404', asyn
   assert.equal((await (await get(`/api/v1/stages/${stage.id}/logs?attempt=1`)).json()).text, '第 1 次尝试的日志\n');
   assert.equal((await get(`/api/v1/stages/${stage.id}/logs?attempt=3`)).status, 404);
   assert.equal((await get('/api/v1/stages/nope/logs')).status, 404);
+});
+
+test('container loopback and gateway bypass the proxy without a network escalation', needsDocker, async t => {
+  const h = harness(t, { mode: 'loopback' });
+  t.after(() => h.db.close());
+  await startEgress(t, h);
+  const item = publish(h.store, t);
+  await h.scheduler.runUntilIdle();
+  const [stage] = h.store.listStageTasks(item.id);
+  assert.equal(stage.status, 'completed', `${stage.error ?? ''}\n${(await readStageLog(h.data, stage))?.text ?? ''}`);
+  const record = JSON.parse(readFileSync(join(h.data, 'attempts', stage.id, 'attempt-1.json'), 'utf8'));
+  const result = JSON.parse(readFileSync(join(record.worktree, 'loopback-result.json'), 'utf8'));
+  for (const host of ['localhost', '127.0.0.1', '[::1]']) assert.equal(result[host], 'loopback-ok', host);
+  assert.equal(result.gateway, '400', 'direct request reaches the gateway proxy without proxy authentication');
+  assert.deepEqual(h.store.listEscalations({ workItemId: item.id }), []);
 });
 
 test('the worker cannot reach the internet directly, but can install allowlisted dependencies through the proxy', needsDocker, async t => {

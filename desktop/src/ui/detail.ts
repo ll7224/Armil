@@ -110,12 +110,13 @@ export function plate(decision: Decision, state: PlateState, compact: boolean, m
     </form>`;
   }
   const actions = decision.kind === 'gate' ? decision.actions
-    : decision.kind === 'escalation' ? (['approve', 'reject'] as const)
+    : decision.kind === 'escalation' ? (decision.loopback ? ['approve', 'reject', 'dismiss-loopback'] : ['approve', 'reject'])
     : decision.kind === 'candidate' ? CANDIDATE_ACTIONS : [];
-  const label = (action: string) => (decision.kind === 'candidate' ? CANDIDATE_ACTION_LABELS[action as 'approve'] : ACTION_LABELS[action as 'approve']);
+  const label = (action: string) => action === 'dismiss-loopback' ? '标记误报并重试' : (decision.kind === 'candidate' ? CANDIDATE_ACTION_LABELS[action as 'approve'] : ACTION_LABELS[action as 'approve']);
   const extra = decision.kind === 'candidate' ? `<a class="plate-link" href="${esc(decision.url)}" target="_blank" rel="noreferrer">在 GitHub 查看 Issue ${ICONS.external}</a>` : '';
   return `<form class="plate" data-plate="${esc(key)}">${head}${body}${extra}
     <label class="plate-note"><span>说明</span><textarea name="note" rows="2" placeholder="可选；要求修改时必填，会交给 Agent"${disabled}></textarea></label>
+    ${decision.kind === 'escalation' && decision.loopback ? '<p class="plate-hint">仅在回环路由已修复时标记误报；请填写原因。此操作不会授予网络权限。</p>' : ''}
     ${error}
     <div class="plate-actions">${actions.map(action => `<button type="button" data-act="${action}" class="${action === 'approve' ? 'btn-grease' : 'btn-plate'}"${disabled}>${esc(label(action))}</button>`).join('')}</div>
   </form>`;

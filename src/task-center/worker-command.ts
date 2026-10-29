@@ -49,14 +49,15 @@ export function workerEnv(access: ModelAccess, gateway: string): Record<string, 
   const openai = viaGateway(access.openaiBaseUrl, gateway, GATEWAY_MODEL_PORT);
   /** 依赖代理：令牌放在代理 URL 的密码位，npm / pip / git / curl 都会带上 Proxy-Authorization */
   const egress = `http://agent-os:${access.token}@${gateway}:${GATEWAY_EGRESS_PORT}`;
+  const noProxy = [gateway, 'localhost', '127.0.0.1', '::1'].join(',');
   return {
     HTTP_PROXY: egress,
     HTTPS_PROXY: egress,
     http_proxy: egress,
     https_proxy: egress,
-    // 访问网关本身（模型代理、越界申请）不走依赖代理
-    NO_PROXY: gateway,
-    no_proxy: gateway,
+    // 网关与容器自身回环地址直连；不会放开外网代理或宿主机访问
+    NO_PROXY: noProxy,
+    no_proxy: noProxy,
     AGENT_OS_ESCALATION_URL: `http://${gateway}:${GATEWAY_EGRESS_PORT}/agent-os/escalations`,
     AGENT_OS_TOKEN: access.token,
     ANTHROPIC_BASE_URL: anthropic,

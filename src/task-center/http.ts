@@ -299,10 +299,10 @@ export function createTaskCenterHandler(deps: TaskCenterApiDeps): RequestListene
 
     if (path === '/api/v1/escalations' && method === 'GET') {
       const status = url.searchParams.get('status');
-      if (status && !['pending', 'approved', 'rejected'].includes(status)) throw new HttpError(400, `未知状态: ${status}`);
+      if (status && !['pending', 'approved', 'rejected', 'dismissed'].includes(status)) throw new HttpError(400, `未知状态: ${status}`);
       return send(res, 200, { escalations: store.listEscalations({ status: (status ?? undefined) as 'pending' | undefined }) });
     }
-    const decision = /^\/api\/v1\/escalations\/([^/]+)\/(approve|reject)$/.exec(path);
+    const decision = /^\/api\/v1\/escalations\/([^/]+)\/(approve|reject|dismiss-loopback)$/.exec(path);
     if (decision && method === 'POST') {
       const id = decodeURIComponent(decision[1]);
       const existing = store.getEscalation(id);
@@ -311,8 +311,11 @@ export function createTaskCenterHandler(deps: TaskCenterApiDeps): RequestListene
       const raw = req.headers['content-length'] === '0' || !req.headers['content-type'] ? {} : await readJson(req);
       const parsed = EscalationDecisionSchema.safeParse(raw);
       if (!parsed.success) throw new HttpError(400, parsed.error.issues.map(issue => issue.message).join('；'));
-      const decided = store.decideEscalation(id, decision[2] === 'approve' ? 'approved' : 'rejected', parsed.data.note);
-      if (!decided) throw new HttpError(409, '越界请求已被并发决定');
+      if (decision[2] === 'dismiss-loopback' && !parsed.data.note) throw new HttpError(400, '请填写误报原因');
+      const decided = decision[2] === 'dismiss-loopback'
+        ? store.dismissLoopbackEscalation(id, parsed.data.note!)
+        : store.decideEscalation(id, decision[2] === 'approve' ? 'approved' : 'rejected', parsed.data.note);
+      if (!decided) throw new HttpError(409, '越界请求已被并发决定，或不符合回环误报处理条件');
       return send(res, 200, decided);
     }
 
