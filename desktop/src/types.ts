@@ -13,6 +13,7 @@ export interface StageTask {
   capability: string;
   status: StageStatus;
   agentId?: string;
+  retryAgentId?: string;
   attempts: number;
   result?: string;
   error?: string;
@@ -51,11 +52,19 @@ export type BoardItem = WorkItem & { stages: StageTask[] };
 export interface WorkItemDetail extends BoardItem {
   /** 被管理员停止或拒绝时的原因 */
   stopReason?: string;
-  controls?: { stageId: string; attempt: number; retry: boolean; stop: boolean; reason?: string; exitUnconfirmed?: string };
+  controls?: { stageId: string; attempt: number; retry: boolean; stop: boolean; reason?: string; exitUnconfirmed?: string;
+    agents?: Array<{ id: string; role: string; engine: string; provider: string; model: string; connectionId?: string; reason?: string }> };
   gates: GateApproval[];
   escalations: Escalation[];
   artifacts: ProductArtifact[];
   diffSummary?: { commits: Array<{ sha: string; subject: string }>; files: Array<{ status: string; path: string }>; stat: string };
+}
+
+export interface ProjectUsage {
+  projectId: string; limitUsd: number | null; spentUsd: number; reservedUsd: number; remainingUsd: number | null;
+  global: { limitUsd: number | null; spentUsd: number; reservedUsd: number };
+  blocks: Array<{ provider: string; reason: string; createdAt: string }>;
+  recent: Array<{ projectId: string; workItemId?: string; stageId?: string; connectionId?: string; attempt?: number; provider: string; model: string; costUsd: number; metering: string; createdAt: string }>;
 }
 
 export interface Snapshot {
@@ -177,10 +186,10 @@ export interface ProjectSummary {
 
 export type ModelProvider = 'anthropic' | 'openai';
 export interface SetupPrice { model: string; inputPerMTok: number; outputPerMTok: number; cacheReadPerMTok?: number; cacheWritePerMTok?: number; cacheWrite1hPerMTok?: number; }
-export interface SetupConnection { id: string; provider: ModelProvider; baseUrl?: string; apiKeyEnv: string; auth?: 'bearer' | 'x-api-key'; headers: Record<string, string>; pricing: SetupPrice[]; models?: string[]; keyConfigured: boolean; keySource: 'managed' | 'environment'; }
+export interface SetupConnection { id: string; name?: string; provider: ModelProvider; baseUrl?: string; apiKeyEnv: string; auth?: 'bearer' | 'x-api-key'; headers: Record<string, string>; pricing: SetupPrice[]; models?: string[]; enabled?: boolean; enabledModels?: string[]; keyConfigured: boolean; keySource: 'managed' | 'environment'; }
 export interface SetupAgent { id: string; role: string; capabilities: string[]; engine: 'direct' | 'claude-code' | 'codex'; provider: ModelProvider; model: string; smallModel?: string; connectionId?: string; projects?: string[]; maxConcurrency: number; }
 export interface SetupProject { id: string; name: string; workspaceDir: string; limitUsd: number | null; repository: { owner: string; repo: string; baseBranch: string } | null; issuesEnabled: boolean; }
-export interface SetupSnapshot { revision: string; restartRequired: boolean; activeProjectIds?: string[]; connections: SetupConnection[]; agents: SetupAgent[]; projects: SetupProject[]; pricing: Array<SetupPrice & { provider: ModelProvider }>; }
+export interface SetupSnapshot { revision: string; restartRequired: boolean; activeProjectIds?: string[]; createdConnectionId?: string; connections: SetupConnection[]; agents: SetupAgent[]; projects: SetupProject[]; pricing: Array<SetupPrice & { provider: ModelProvider }>; }
 /** 桌面外壳 detect_local_cli 的结果：程序路径与配置文件中的非机密项（不含任何凭证的值） */
 export interface LocalCliConfig {
   baseUrl: string | null;
@@ -195,8 +204,8 @@ export interface LocalCliConfig {
 }
 export interface LocalCli { engine: 'claude-code' | 'codex'; path: string | null; config: LocalCliConfig | null; configError: string | null; }
 export type SetupChange =
-  | { kind: 'connection'; mode: 'create' | 'edit'; expectedId?: string; revision: string; connection: Omit<Partial<SetupConnection>, 'baseUrl' | 'auth'> & Pick<SetupConnection, 'id' | 'provider'> & { baseUrl?: string | null; auth?: 'bearer' | 'x-api-key' | null }; apiKey?: string }
-  | { kind: 'agent'; mode: 'create' | 'edit'; expectedId?: string; revision: string; agent: Omit<SetupAgent, 'connectionId' | 'smallModel' | 'projects'> & { connectionId?: string | null; smallModel?: string | null; projects?: string[] | null } }
+  | { kind: 'connection'; mode: 'create' | 'edit'; expectedId?: string; revision: string; idempotencyKey?: string; confirmImpact?: boolean; connection: Omit<Partial<SetupConnection>, 'baseUrl' | 'auth'> & Pick<SetupConnection, 'provider'> & { baseUrl?: string | null; auth?: 'bearer' | 'x-api-key' | null }; apiKey?: string }
+  | { kind: 'agent'; mode: 'create' | 'edit'; expectedId?: string; revision: string; catalogSelection?: boolean; agent: Omit<SetupAgent, 'connectionId' | 'smallModel' | 'projects'> & { connectionId?: string | null; smallModel?: string | null; projects?: string[] | null } }
   | { kind: 'project'; mode: 'create' | 'edit'; expectedId?: string; revision: string; project: { id: string; name: string; workspaceDir: string; limitUsd: number; repositoryUrl: string; baseBranch: string; issuesEnabled: boolean } };
 
 /** 项目的收录概况（影子模式进度与校准统计） */

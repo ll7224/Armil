@@ -16,6 +16,8 @@ export interface UsageAttribution {
   projectId: string;
   workItemId?: string;
   stageId?: string;
+  connectionId?: string;
+  attempt?: number;
 }
 
 /** 写入账本的一条用量记录 */
@@ -103,11 +105,11 @@ export class BudgetLedger {
   settle(reservationId: number | undefined, record: UsageRecord): void {
     if (reservationId !== undefined) this.reservations.delete(reservationId);
     this.db.prepare(`
-      INSERT INTO model_usage (project_id, work_item_id, stage_id, provider, model, status_code,
+      INSERT INTO model_usage (project_id, work_item_id, stage_id, connection_id, attempt, provider, model, status_code,
         input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, cost_micros, metering, created_at)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     `).run(
-      record.projectId, record.workItemId ?? null, record.stageId ?? null, record.provider, record.model, record.statusCode,
+      record.projectId, record.workItemId ?? null, record.stageId ?? null, record.connectionId ?? null, record.attempt ?? null, record.provider, record.model, record.statusCode,
       record.usage.inputTokens, record.usage.outputTokens, record.usage.cacheReadTokens, record.usage.cacheWriteTokens,
       record.costMicros, record.metering, new Date().toISOString(),
     );
@@ -187,6 +189,8 @@ export class BudgetLedger {
         projectId: row.project_id as string,
         ...(row.work_item_id != null ? { workItemId: row.work_item_id as string } : {}),
         ...(row.stage_id != null ? { stageId: row.stage_id as string } : {}),
+        ...(row.connection_id != null ? { connectionId: row.connection_id as string } : {}),
+        ...(row.attempt != null ? { attempt: row.attempt as number } : {}),
         provider: row.provider as ModelProvider,
         model: row.model as string,
         statusCode: row.status_code as number,

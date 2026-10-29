@@ -13,11 +13,11 @@ import type { Escalation, GateApproval, ProductArtifact, StageTask, WorkItem } f
 export type HistoryEvent =
   | { seq: number; createdAt: string; type: 'work_item.created'; payload: { workItem: WorkItem; stages: StageTask[] } }
   | { seq: number; createdAt: string; type: 'work_item.updated'; payload: { workItem: WorkItem & { stopReason?: string } } }
-  | { seq: number; createdAt: string; type: 'stage_task.updated'; payload: { stageTask: StageTask } }
+  | { seq: number; createdAt: string; type: 'stage_task.updated'; payload: { stageTask: StageTask; route?: { provider: string; model: string; engine: string; connectionId?: string } } }
   | { seq: number; createdAt: string; type: 'escalation.updated'; payload: { escalation: Escalation & { decisionNote?: string } } }
   | { seq: number; createdAt: string; type: 'gate.updated'; payload: { gate: GateApproval & { decidedBy?: string; decisionNote?: string } } }
   | { seq: number; createdAt: string; type: 'artifact.updated'; payload: { artifact: ProductArtifact } }
-  | { seq: number; createdAt: string; type: 'work_item.controlled'; payload: { workItemId: string; stageId: string; attempt: number; action: 'retry' | 'stop'; actor: string; note?: string } }
+  | { seq: number; createdAt: string; type: 'work_item.controlled'; payload: { workItemId: string; stageId: string; attempt: number; action: 'retry' | 'stop'; actor: string; note?: string; oldAgentId?: string; newAgentId?: string; route?: { provider: string; model: string; engine: string; connectionId?: string } } }
   | { seq: number; createdAt: string; type: 'candidate.updated'; payload: { candidate: { repo: string; number: number; status: string } } };
 
 /**
@@ -91,7 +91,9 @@ export function buildTimeline(events: HistoryEvent[]): TimelineEntry[] {
         const agent = actorOf(next.agentId);
         if (next.status === 'claimed' && (previous?.status !== 'claimed' || previous.attempts !== next.attempts)) {
           const start = joinZh('开始', name);
-          push(event, { actor: agent, tone: 'quiet', text: next.attempts > 1 ? `${start}（第 ${next.attempts} 次）` : start });
+          const route = event.payload.route;
+          push(event, { actor: agent, tone: 'quiet', text: next.attempts > 1 ? `${start}（第 ${next.attempts} 次）` : start,
+            ...(route ? { detail: `实际路由：${route.engine} · ${route.provider} / ${route.model} · ${route.connectionId ?? '项目上游'}` } : {}) });
         } else if (next.status === 'completed' && previous?.status !== 'completed') {
           push(event, { actor: agent, tone: 'agent', text: `${name}完成`, ...(next.result ? { detail: next.result } : {}) });
         } else if (next.status === 'failed' && previous?.status !== 'failed') {
@@ -153,7 +155,7 @@ export function buildTimeline(events: HistoryEvent[]): TimelineEntry[] {
         break;
       }
       case 'work_item.controlled':
-        push(event, { actor: person(event.payload.actor), tone: 'human', text: event.payload.action === 'retry' ? '要求重试当前阶段' : '停止了工作项', detail: event.payload.note });
+        push(event, { actor: person(event.payload.actor), tone: 'human', text: event.payload.action === 'retry' ? event.payload.newAgentId ? `指定 ${event.payload.newAgentId} 重试当前阶段` : '要求重试当前阶段' : '停止了工作项', detail: [event.payload.note, event.payload.route ? `选择时：${event.payload.oldAgentId ?? '未知'} → ${event.payload.newAgentId} · ${event.payload.route.engine} · ${event.payload.route.provider} / ${event.payload.route.model}${event.payload.route.connectionId ? ` · ${event.payload.route.connectionId}` : ''}` : ''].filter(Boolean).join('\n') || undefined });
         break;
       case 'candidate.updated':
         if (event.payload.candidate.status === 'admitted') {

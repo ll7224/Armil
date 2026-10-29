@@ -42,8 +42,8 @@ async function proxy(t, config, db, registry) {
   });
   await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
   t.after(() => { server.closeAllConnections(); server.close(); });
-  const call = (token, path = '/anthropic/v1/messages') => fetch(`http://127.0.0.1:${server.address().port}${path}`, {
-    method: 'POST', headers: { 'x-api-key': token, 'content-type': 'application/json' }, body: JSON.stringify({ model: 'm', max_tokens: 10, messages: [] }),
+  const call = (token, path = '/anthropic/v1/messages', model = 'm') => fetch(`http://127.0.0.1:${server.address().port}${path}`, {
+    method: 'POST', headers: { 'x-api-key': token, 'content-type': 'application/json' }, body: JSON.stringify({ model, max_tokens: 10, messages: [] }),
   });
   return { calls, ledger, call };
 }
@@ -79,6 +79,37 @@ test('connection-specific prices are used for both reservation and project settl
   config.projects[0].budget.limitUsd = 0.0007;
   assert.equal((await p.call(token)).status, 403, 'higher per-connection reservation exceeds remaining balance');
   assert.equal(p.calls.length, 1);
+});
+
+test('explicit catalog admits only enabled selected models while legacy routes retain their contract', async t => {
+  const { db } = database(t);
+  const config = configFor({ pricing: [price, { ...price, model: 'other' }], connections: [{ ...connA, enabledModels: [' m ', 'm', 'other'] }, connB] });
+  assert.deepEqual(config.connections[0].enabledModels, ['m', 'other']);
+  const agents = new AgentRegistry(config.agents, config.projects, config.connections, env, config.pricing);
+  assert.equal(agents.connectionUnavailable(config.agents[0]), undefined);
+  assert.deepEqual(agents.connectionFor(config.agents[0]).allowedModels, ['m']);
+  const registry = new ModelAccessRegistry(); const token = registry.issue({ projectId: 'p', connection: agents.connectionFor(config.agents[0]) });
+  const p = await proxy(t, config, db, registry);
+  assert.equal((await p.call(token)).status, 200);
+  assert.equal((await p.call(token, undefined, 'other')).status, 403);
+  assert.equal(p.calls.length, 1, 'a priced but unselected model is not sent upstream');
+  assert.match(agents.connectionUnavailable({ ...config.agents[0], model: 'missing' }), /未启用/);
+  const disabled = new AgentRegistry(config.agents, config.projects, [{ ...config.connections[0], enabled: false }], env, config.pricing);
+  assert.match(disabled.connectionUnavailable(config.agents[0]), /停用/);
+});
+
+test('new catalog route snapshots the effective global price across a core restart', async t => {
+  const {db}=database(t);
+  const original=configFor({connections:[{...connA,enabledModels:['m']}],pricing:[price]});
+  const agent=new AgentRegistry(original.agents,original.projects,original.connections,env,original.pricing);
+  const snapshot=agent.connectionFor(original.agents[0]);
+  assert.equal(snapshot.pricesLocked,true);assert.equal(snapshot.prices[0].inputPerMTok,2);
+  const updated=configFor({connections:[{...connA,enabledModels:['m']}],pricing:[{...price,inputPerMTok:20,outputPerMTok:50}]});
+  const registry=new ModelAccessRegistry();const token=registry.issue({projectId:'p',connection:snapshot});
+  const p=await proxy(t,updated,db,registry);assert.equal((await p.call(token)).status,200);
+  assert.equal(p.ledger.summary('p').spentUsd,(10*2+5*5)/1e6);
+  const absent={...snapshot,prices:[]};const denied=registry.issue({projectId:'p',connection:absent});
+  assert.equal((await p.call(denied)).status,403);assert.equal(p.calls.length,1);
 });
 
 test('only connected agents with a present key participate; old project-based agents keep their original contract', () => {
@@ -127,6 +158,9 @@ test('a blocked stage reevaluates its old estimate when the same connection conf
   const make = agents => new TaskScheduler(store, { run: async () => ({ output: 'ok' }), inspectInterrupted: async () => ({ kind: 'restart' }) }, config.projects, { owner: 'new', agents, leaseMs: 90000, pollIntervalMs: 100, retryBlockedReason: (p, a, estimate) => ledger.retryBlockReason(p.id, a.provider, estimate) });
   const before = make(originalAgents);
   assert.equal(before.workItemControls(item.id).retry, false);
+  const renamed = new AgentRegistry(config.agents, config.projects, config.connections.map(c => c.id === 'a' ? { ...c, name: '新名称' } : c), env);
+  assert.deepEqual(renamed.connectionFor(config.agents[0]), originalAgents.connectionFor(config.agents[0]));
+  assert.equal(make(renamed).workItemControls(item.id).retry, false, 'display name does not invalidate the earlier budget estimate');
   const changed = new AgentRegistry(config.agents, config.projects, config.connections.map(c => c.id === 'a' ? { ...c, baseUrl: 'https://changed.example' } : c), env);
   assert.equal(make(changed).workItemControls(item.id).retry, true);
 });
@@ -136,7 +170,7 @@ test('same project routes each token to its own connection while legacy traffic 
   const config = configFor();
   const registry = new ModelAccessRegistry();
   const agents = new AgentRegistry(config.agents, config.projects, config.connections, env);
-  const a = registry.issue({ projectId: 'p', connection: agents.connectionFor(config.agents[0]) });
+  const a = registry.issue({ projectId: 'p', workItemId:'work', stageId:'stage', attempt:2, connection: agents.connectionFor(config.agents[0]) });
   const b = registry.issue({ projectId: 'p', connection: agents.connectionFor({ ...config.agents[0], connectionId: 'b' }) });
   const legacy = registry.issue({ projectId: 'p' });
   const p = await proxy(t, config, db, registry);
@@ -147,6 +181,7 @@ test('same project routes each token to its own connection while legacy traffic 
     ['https://legacy.example/v1/messages', undefined, 'fake-secret-legacy', undefined],
   ]);
   assert.equal(p.ledger.summary('p').recent.length, 3);
+  assert.deepEqual(p.ledger.summary('p').recent.map(row=>[row.connectionId,row.attempt]), [[undefined,undefined],['b',undefined],['a',2]]);
   assert.ok(p.ledger.summary('p').spentUsd > 0);
   assert.equal((await p.call(a, '/openai/v1/responses')).status, 403, 'token cannot fall back to another provider');
   assert.equal(p.calls.length, 3);

@@ -179,6 +179,41 @@ test('manual retry and stop are visible as human decisions in the timeline', () 
   assert.deepEqual(entries.map(e => [e.actor, e.tone, e.text, e.detail]), [['你', 'human', '要求重试当前阶段', '已排查'], ['你', 'human', '停止了工作项', '已排查']]);
 });
 
+test('explicit retry selection shows availability and preserves the selected route in the timeline', async t => {
+  const { blockedPlate } = await import('../desktop/src/ui/detail.ts');
+  const controls={stageId:'s',attempt:1,retry:true,stop:true,agents:[{id:'codex',role:'程序员',engine:'codex',provider:'openai',model:'gpt'},
+    {id:'bad',role:'旧 Agent',engine:'claude-code',provider:'anthropic',model:'m',reason:'缺少 Key'}]};
+  const html=blockedPlate('受阻',controls,{retryAgentId:'codex'});
+  assert.match(html,/value="codex" selected/);assert.match(html,/value="bad" disabled/);assert.match(html,/缺少 Key/);
+  const events=[{seq:1,createdAt:T(1),type:'work_item.controlled',payload:{workItemId:'w',stageId:'s',attempt:1,action:'retry',actor:'admin',oldAgentId:'old',newAgentId:'codex',route:{engine:'codex',provider:'openai',model:'gpt',connectionId:'relay'}}}];
+  assert.match(buildTimeline(events)[0].text,/指定 codex/);assert.match(buildTimeline(events)[0].detail,/old → codex · codex · openai \/ gpt · relay/);
+  const {app,form}=await decisionHarness(t,{kind:'task',id:'a'},[]);
+  app.details=new Map([['a',{detail:{controls}}]]);app.board.items.set('a',{status:'needs_attention',stages:[]});
+  form.querySelector=selector=>selector==='select[name=retryAgentId]'?{value:'codex'}:null;
+  let sent;app.client.controlWorkItem=async(_id,_action,input)=>{sent=input;return {id:'a',status:'running'}};
+  const pending=app.controlTask('retry',form);await Promise.resolve();await Promise.resolve();
+  assert.equal(sent.agentId,'codex');t.mock.timers.tick(900);await pending;
+});
+
+test('ready task explains why its specified retry is waiting', async () => {
+  const {taskStrip}=await import('../desktop/src/ui/strips.ts'); const {taskSheet}=await import('../desktop/src/ui/detail.ts');
+  const waiting=stage({status:'ready',retryAgentId:'codex',agentId:'old',waitingReason:'等待指定 Agent codex 空闲'});
+  const detail={...item({status:'running'}),stages:[waiting],gates:[],escalations:[],artifacts:[]};
+  assert.match(taskStrip(detail,'项目'),/等待指定 Agent codex 空闲/);
+  assert.match(taskSheet(detail,{entries:[],truncated:false},'项目',{compact:false,back:false}),/等待指定 Agent codex 空闲/);
+});
+
+test('task detail distinguishes recent supplier attribution, unknown history and in-flight reservation', async () => {
+  const {taskSheet}=await import('../desktop/src/ui/detail.ts');
+  const usage={projectId:'p',limitUsd:2,spentUsd:0.1,reservedUsd:0.02,remainingUsd:1.88,global:{limitUsd:null,spentUsd:0.1,reservedUsd:0.02},blocks:[],recent:[
+    {projectId:'p',workItemId:'w1',stageId:'s',attempt:2,connectionId:'relay',provider:'openai',model:'gpt',costUsd:0.02,metering:'metered',createdAt:T(0)},
+    {projectId:'p',workItemId:'w1',provider:'anthropic',model:'old',costUsd:0.08,metering:'estimated',createdAt:T(0)},
+    {projectId:'p',workItemId:'other',provider:'openai',model:'private',costUsd:0,metering:'metered',createdAt:T(0)},
+  ]};
+  const html=taskSheet({...item(),stages:[],gates:[],escalations:[],artifacts:[]},{entries:[],truncated:false},'项目',{compact:false,back:false,usage});
+  assert.match(html,/在途预留 \$0\.020000/);assert.match(html,/供应商 relay/);assert.match(html,/尝试 2/);assert.match(html,/供应商 未知/);assert.match(html,/预估/);assert.doesNotMatch(html,/private/);
+});
+
 test('stop requires confirmation and the control request retains the original task when selection changes', async t => {
   const { app, slot, form } = await decisionHarness(t, { kind: 'task', id: 'a' }, []);
   const controls = { stageId: 'sa', attempt: 3, retry: true, stop: true };
@@ -267,4 +302,42 @@ test('paid diagnostic completion refreshes the sidebar from the real usage ledge
  const button={dataset:{diagnosticAction:'probe'},closest:()=>form},target={closest:selector=>selector==='[data-diagnostic-action]'?button:null};
  Object.assign(app,{connectionDiagnostics:{run:async(f,action)=>{assert.equal(f,form);assert.equal(action,'probe');probes++;}},refreshUsage:async()=>{refreshes++;}});
  await app.onClick({target});assert.equal(probes,1);assert.equal(refreshes,1);
+});
+
+test('provider save freezes edits and does not prefill an imported model the user removed', async t => {
+ const {App}=await import('../desktop/src/ui/app.ts'); const app=Object.create(App.prototype);
+ const Native=globalThis.FormData; globalThis.FormData=class {constructor(){} get(){return null} has(){return false}}; t.after(()=>{globalThis.FormData=Native});
+ let resolve; const response=new Promise(done=>{resolve=done}); const fieldset={disabled:false}; const submit={disabled:false};
+ const feedback={hidden:false,textContent:'',classList:{add(){}}}; const slot={innerHTML:'',querySelector(){return null}};
+ const form={dataset:{setupForm:'connection',mode:'create',revision:'r',catalogRule:'enabled'},isConnected:true,querySelector(selector){
+   if(selector==='[data-setup-edit-fields]') return fieldset; if(selector==='button[type=submit]') return submit;
+   if(selector==='.setup-feedback') return feedback; return null;
+ }};
+ // The form reader requires its fields; the fake FormData represents the submitted values.
+ globalThis.FormData=class {constructor(){} get(k){return ({name:'Relay',provider:'anthropic',headers:'{}',pricing:'[]',selectedModels:'["small"]',providerEnabled:'true'})[k]??null} has(){return false}};
+ const draft={agent:{id:'coder',role:'程序员',capabilities:['develop'],engine:'claude-code',provider:'anthropic',model:'main',smallModel:'small'},notes:[]};
+ const snapshot={revision:'r2',restartRequired:true,createdConnectionId:'provider-new',connections:[{id:'provider-new',name:'Relay',provider:'anthropic',enabled:true,enabledModels:['small'],pricing:[],headers:{},keyConfigured:true}],agents:[],projects:[],pricing:[]};
+ Object.assign(app,{setupData:{...snapshot,revision:'r'},selection:{kind:'setup',section:'connection',draft},client:{saveSetup:()=>response},root:{querySelector:()=>slot},renderList(){},connectionDiagnostics:{preferredModel(){},hasProbeResults(){return false}}});
+ const pending=app.saveSetup(form); assert.equal(fieldset.disabled,true); assert.equal(submit.disabled,true);
+ resolve(snapshot); await pending; assert.equal(fieldset.disabled,false); assert.equal(app.continueDraft.agent.model,'');
+ assert.equal(app.continueDraft.agent.smallModel,'small'); assert.match(app.continueDraft.notes.join(''),/重新选择模型/);
+});
+
+test('provider address suggests a visible name only for untouched new forms', async () => {
+ const {App}=await import('../desktop/src/ui/app.ts');const {providerNameFromUrl,setupSheet}=await import('../desktop/src/ui/setup.ts');
+ const app=Object.create(App.prototype);app.setupData=undefined;
+ const name={value:''},address={name:'baseUrl',value:'https://relay.example:8443/v1'};
+ const form={dataset:{mode:'create'},querySelector(selector){return selector==='[name=name]'?name:selector==='[name=baseUrl]'?address:null}};
+ address.closest=()=>form;
+ app.onSetupChange(address);assert.equal(name.value,'relay.example:8443');
+ address.value='https://updated.example/v1';app.onSetupChange(address);assert.equal(name.value,'updated.example');
+ address.value='not-a-url';app.onSetupChange(address);assert.equal(name.value,'');
+ address.value='https://relay.example';app.onSetupChange(address);assert.equal(name.value,'relay.example');
+ name.value='我的名称';address.value='https://other.example';app.onSetupChange(address);assert.equal(name.value,'我的名称');
+ name.value='';form.dataset.nameTouched='true';app.onSetupChange(address);assert.equal(name.value,'');
+ delete form.dataset.nameTouched;form.dataset.mode='edit';app.onSetupChange(address);assert.equal(name.value,'');
+ assert.equal(providerNameFromUrl('https://user:secret@relay.example/'), '');assert.equal(providerNameFromUrl('https://relay.example/?token=secret'), '');assert.equal(providerNameFromUrl('not a URL'), '');
+ const data={revision:'r',connections:[],agents:[],projects:[],pricing:[]};
+ const html=setupSheet('connection',data,undefined,{connection:{id:'internal-id',provider:'openai',baseUrl:'https://relay.example/v1'},notes:[]});
+ assert.match(html,/data-suggested-name="relay\.example"/);assert.match(html,/name="name" value="relay\.example"/);assert.doesNotMatch(html,/name="name" value="internal-id"/);
 });

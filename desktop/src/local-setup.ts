@@ -6,6 +6,20 @@
  */
 import type { LocalCli, ModelProvider, SetupAgent, SetupSnapshot } from './types.js';
 
+/** 即将失去可用资格的现有绑定；保留其历史与配置，不自动切换。 */
+export function affectedAgents(data: SetupSnapshot, id: string, enabled: boolean, models?: string[]): SetupAgent[] {
+  const old = data.connections.find(connection => connection.id === id);
+  if (!old || old.enabled === false) return [];
+  return data.agents.filter(agent => agent.connectionId === id && [agent.model, agent.smallModel].some(model =>
+    model && (old.enabledModels === undefined || old.enabledModels.includes(model)) && (!enabled || (models !== undefined && !models.includes(model)))));
+}
+
+/** 切换供应商时保留原值并提示失效，避免悄悄把小模型改成主模型。 */
+export function smallModelChoice(previous: string, models: string[]): { models: string[]; unavailable: boolean } {
+  const unavailable = Boolean(previous && !models.includes(previous));
+  return { models: unavailable ? [...models, previous] : [...models], unavailable };
+}
+
 export type AgentEngineChoice = SetupAgent['engine'];
 
 /** 连接表单的预填值 */
@@ -211,6 +225,7 @@ export function engineDraft(engine: 'claude-code' | 'codex', data: SetupSnapshot
 /** 只推荐全局或指定连接有单价的模型，避免引用其他连接的私有价格。 */
 export function modelsForConnection(data: SetupSnapshot, provider: ModelProvider, connectionId?: string): string[] {
   const connection = data.connections.find(item => item.id === connectionId && item.provider === provider);
+  if (connection?.enabledModels !== undefined) return connection.enabled === false ? [] : [...connection.enabledModels];
   if (connection?.models?.length) return [...new Set(connection.models)].filter(model => connection.pricing.some(price => price.model === model) || data.pricing.some(price => price.provider === provider && price.model === model));
   return [...new Set([...data.pricing.filter(price => price.provider === provider).map(price => price.model),
     ...(connection?.pricing.map(price => price.model) ?? [])])];
@@ -222,10 +237,10 @@ export function agentDraftForConnection(data: SetupSnapshot, connectionId: strin
   if (!connection) throw new Error('连接不存在，请刷新后重试');
   const models = modelsForConnection(data, connection.provider, connectionId);
   const priced = models.filter(model => connection.pricing.some(p => p.model === model) || data.pricing.some(p => p.provider === connection.provider && p.model === model));
-  const model = connection.models?.length ? priced[0] : connection.pricing[0]?.model ?? (connection.provider === 'anthropic' ? latestClaude(priced, 'opus') ?? latestClaude(priced, 'sonnet') ?? priced[0] : priced[0]);
+  const model = connection.enabledModels !== undefined ? priced[0] ?? models[0] : connection.models?.length ? priced[0] : connection.pricing[0]?.model ?? (connection.provider === 'anthropic' ? latestClaude(priced, 'opus') ?? latestClaude(priced, 'sonnet') ?? priced[0] : priced[0]);
   return { agent: { id: uniqueId('coder', data.agents.map(a => a.id)), role: '程序员', capabilities: ['develop'],
     engine: connection.provider === 'anthropic' ? 'claude-code' : 'codex', provider: connection.provider, model: model ?? '', connectionId },
-    notes: model ? ['请选择该上游实际支持的模型；价格表中有单价不代表上游已验证。'] : ['该厂商还没有可用的模型单价，请先在连接中添加模型单价。'] };
+    notes: model ? [priced.includes(model) ? '请选择该上游实际支持的模型；价格表中有单价不代表上游已验证。' : '模型尚未定价；可保存配置，但补齐费用规则前不能执行。'] : ['供应商尚未开放模型，请先在供应商目录中启用。'] };
 }
 
 export const ROLE_PRESETS = [

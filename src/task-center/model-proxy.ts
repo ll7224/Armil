@@ -214,8 +214,10 @@ export function createModelProxyServer(deps: ModelProxyDeps): Server {
     const body = await readBody(req);
     const facts = requestFacts(provider, body);
     const model = facts.model ?? '';
+    if (context.connection?.allowedModels && !context.connection.allowedModels.includes(model))
+      deny(context, 403, 'model_not_enabled', `模型 ${model || '(未指定)'} 不在本次尝试允许的模型中`, true);
     const connectionPrice = context.connection?.prices?.find(candidate => candidate.model === model);
-    const price: ModelPrice | undefined = connectionPrice ? { ...connectionPrice, provider } : prices.get(`${provider}/${model}`);
+    const price: ModelPrice | undefined = connectionPrice ? { ...connectionPrice, provider } : context.connection?.pricesLocked ? undefined : prices.get(`${provider}/${model}`);
     if (!price) deny(context, 403, 'model_not_priced', `模型 ${provider}/${model || '(未指定)'} 不在价格表中，禁止调用`, true);
 
     const blocked = deps.ledger.blockReason(project.id, provider);
@@ -231,7 +233,7 @@ export function createModelProxyServer(deps: ModelProxyDeps): Server {
       reservationId = reserved.id;
     }
 
-    const record = { ...context, provider, model };
+    const record = { ...context, ...(context.connection ? { connectionId: context.connection.connectionId } : {}), provider, model };
     /** 结算闭包中使用的已确认非空值 */
     const pricing = price!;
     const accessContext = context;

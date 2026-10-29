@@ -111,7 +111,8 @@ test('setup page renders import actions, blockers and drafts escaped, and prefil
 
   const draft = localImport(local[0], data).draft;
   const sheet = setupSheet('connection', data, undefined, draft);
-  assert.match(sheet, /value="local-claude"/);
+  assert.match(sheet, /name="name" value="relay\.example\.com"/);
+  assert.doesNotMatch(sheet, /value="local-claude"/);
   assert.match(sheet, /value="https:\/\/relay.example.com"/);
   assert.match(sheet, /<option value="bearer" selected>/);
   assert.match(sheet, /class="setup-notes"/);
@@ -148,6 +149,55 @@ test('setup prioritizes manual connection and explains optional local scan befor
   assert.match(connection, /name="newPriceOutput"/);
   assert.match(setupSheet('agent', snapshot()), /角色预设/);
   assert.match(setupList(snapshot(), [claude({})]), /setup-local" open/);
+});
+
+test('setup categories keep providers, agents and projects in separate lists', () => {
+  const data = snapshot({ restartRequired:true, connections: [{ id:'internal', name:'我的中转', provider:'anthropic', baseUrl:'https://relay.test/v1', enabled:false, enabledModels:['m'], apiKeyEnv:'K', headers:{}, pricing:[], keyConfigured:true, keySource:'environment' }] });
+  const providers = setupList(data, undefined, undefined, 'connection');
+  assert.match(providers, /我的中转/); assert.doesNotMatch(providers, /建议补充的角色/);
+  assert.match(providers, /relay.test · 已停用 · 1 个启用模型/);assert.match(providers, /待重启生效/);
+  assert.doesNotMatch(providers, /data-setup-open="project"/);
+  assert.match(setupList(data, undefined, undefined, 'agent'), /建议补充的角色/);
+  assert.doesNotMatch(setupList(data, undefined, undefined, 'project'), /data-setup-open="connection"/);
+});
+
+test('agent selector groups enabled models by provider and retains the old project path', async () => {
+  const { modelRefOptions } = await import('../desktop/src/ui/setup.ts');
+  const c = { apiKeyEnv:'K', headers:{}, pricing:[], keyConfigured:true, keySource:'environment', enabled:true };
+  const data = snapshot({ pricing: [price('priced', 'openai')], connections: [
+    { ...c, id:'a', name:'中转', provider:'openai', baseUrl:'https://one.test/v1', enabledModels:['priced','unpriced'] },
+    { ...c, id:'b', name:'中转', provider:'openai', baseUrl:'https://two.test/v1', enabledModels:['unpriced'] },
+    { ...c, id:'old', name:'旧连接', provider:'anthropic', models:['legacy'] },
+    { ...c, id:'off', name:'停用', provider:'openai', enabled:false, enabledModels:['off-model'] },
+  ] });
+  assert.deepEqual(modelsForConnection(data, 'openai', 'a'), ['priced','unpriced']);
+  assert.deepEqual(modelsForConnection(data, 'openai', 'off'), []);
+  const html = modelRefOptions(data, 'codex', { connectionId:'a', model:'unpriced' });
+  assert.match(html, /中转 · one\.test/); assert.match(html, /中转 · two\.test/);
+  assert.match(html, /待补费用规则，不能执行/); assert.match(html, /沿用项目上游或旧版连接/);
+  assert.match(html, /off-model · 不可用/);
+  assert.doesNotMatch(html, /value="other-model"/);
+  const sheet = setupSheet('agent', data, undefined, { agent:{id:'x',role:'程序员',capabilities:['develop'],engine:'codex',provider:'openai',connectionId:'a',model:'unpriced'}, notes:[] });
+  assert.match(sheet, /name="modelRef"/); assert.match(sheet, /&quot;a&quot;,&quot;unpriced&quot;/);
+});
+
+test('upgrading an old catalog preselects referenced main and small models and reports affected agents', async () => {
+ const { affectedAgents } = await import('../desktop/src/local-setup.ts');
+ const connection={id:'old',provider:'anthropic',apiKeyEnv:'K',headers:{},pricing:[],models:['recommended'],keyConfigured:true,keySource:'environment'};
+ const agent={id:'coder',role:'程序员',capabilities:['develop'],engine:'claude-code',provider:'anthropic',model:'main',smallModel:'small',connectionId:'old',maxConcurrency:1};
+ const data=snapshot({connections:[connection],agents:[agent]});
+ const html=setupSheet('connection',data,'old');
+ assert.match(html,/升级为启用目录/);assert.match(html,/recommended.*main.*small/);
+ assert.deepEqual(affectedAgents(data,'old',true,['recommended','main']).map(a=>a.id),['coder']);
+ assert.deepEqual(affectedAgents(data,'old',false,['recommended','main','small']).map(a=>a.id),['coder']);
+ assert.deepEqual(affectedAgents(data,'old',true,['recommended','main','small']),[]);
+});
+
+test('changing suppliers keeps an unavailable small model visible rather than silently clearing it', async () => {
+ const {smallModelChoice}=await import('../desktop/src/local-setup.ts');
+ assert.deepEqual(smallModelChoice('haiku',['sonnet']),{models:['sonnet','haiku'],unavailable:true});
+ assert.deepEqual(smallModelChoice('haiku',['sonnet','haiku']),{models:['sonnet','haiku'],unavailable:false});
+ assert.deepEqual(smallModelChoice('', ['sonnet']),{models:['sonnet'],unavailable:false});
 });
 
 test('unknown Codex wire protocol is blocked instead of silently imported', () => {

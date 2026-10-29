@@ -12,6 +12,8 @@ export interface SetupOverlay {
   secrets: Record<string, string>;
   /** 暂停 Issue 收录时保留原有规则，以便恢复。 */
   disabledIssues?: Record<string, Record<string, unknown>>;
+  /** 创建请求的重放记录；密钥仍只存于 secrets。 */
+  connectionCreations?: Record<string, { id: string; request: string; usedApiKey: boolean }>;
 }
 
 const empty = (): SetupOverlay => ({ revision: 'initial', connections: [], agents: [], projects: [], secrets: {} });

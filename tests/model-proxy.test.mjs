@@ -57,6 +57,19 @@ const OPENAI_STREAM = sse([
   ['response.output_text.delta', { type: 'response.output_text.delta', delta: '你好' }],
   ['response.completed', { type: 'response.completed', response: { id: 'r1', usage: OPENAI_USAGE } }],
 ]);
+const ANTHROPIC_TOOL_STREAM = sse([
+  ['message_start', { type:'message_start', message:{id:'m1',usage:{...ANTHROPIC_USAGE,output_tokens:1}} }],
+  ['content_block_start', {type:'content_block_start',index:0,content_block:{type:'tool_use',id:'tool1',name:'read',input:{}}}],
+  ['content_block_delta', {type:'content_block_delta',index:0,delta:{type:'input_json_delta',partial_json:'{"path":"a"}'}}],
+  ['message_delta', {type:'message_delta',delta:{stop_reason:'tool_use'},usage:{output_tokens:50}}],
+  ['message_stop', {type:'message_stop'}],
+]);
+const OPENAI_TOOL_STREAM = sse([
+  ['response.created', {type:'response.created',response:{id:'r1'}}],
+  ['response.output_item.added', {type:'response.output_item.added',item:{type:'function_call',id:'f1',call_id:'c1',name:'read',arguments:''}}],
+  ['response.function_call_arguments.delta', {type:'response.function_call_arguments.delta',delta:'{"path":"a"}'}],
+  ['response.completed', {type:'response.completed',response:{id:'r1',usage:OPENAI_USAGE}}],
+]);
 
 /**
  * 假上游：按请求体里的 scenario 字段决定响应，并记录收到的请求以便断言凭证注入。
@@ -76,6 +89,8 @@ async function fakeUpstream(t) {
       case 'anthropic-ttl-sse': res.writeHead(200, { 'content-type': 'text/event-stream' }); return res.end(ANTHROPIC_TTL_STREAM);
       case 'openai-json': return json(200, { id: 'r1', output: [], usage: OPENAI_USAGE });
       case 'openai-sse': res.writeHead(200, { 'content-type': 'text/event-stream' }); return res.end(OPENAI_STREAM);
+      case 'anthropic-tool-sse': res.writeHead(200, { 'content-type': 'text/event-stream' }); return res.end(ANTHROPIC_TOOL_STREAM);
+      case 'openai-tool-sse': res.writeHead(200, { 'content-type': 'text/event-stream' }); return res.end(OPENAI_TOOL_STREAM);
       case 'no-usage': return json(200, { id: 'm1', content: [] });
       case 'bad-request': return json(400, { type: 'error', error: { type: 'invalid_request_error', message: 'bad' } });
       case 'redirect': res.writeHead(302,{location:body.redirectTo});res.end();return;
@@ -222,6 +237,20 @@ test('Anthropic and OpenAI SSE streams are relayed byte-for-byte and metered', a
   const { recent, spentUsd } = env.ledger.summary('sandbox-a');
   assert.deepEqual(recent.map(r => [r.provider, r.costUsd]), [['openai', OPENAI_COST_USD], ['anthropic', ANTHROPIC_COST_USD]]);
   assert.equal(spentUsd, Number((OPENAI_COST_USD + ANTHROPIC_COST_USD).toFixed(6)));
+});
+
+test('enabled supplier routes preserve streaming tool calls and record supplier/attempt attribution', async t => {
+  const env=await setup(t);
+  const connection=(provider,model,apiKeyEnv,baseUrl)=>({connectionId:`relay-${provider}`,provider,upstream:{apiKeyEnv,baseUrl,headers:{}},
+    allowedModels:[model],pricesLocked:true,prices:pricing.filter(item=>item.provider===provider).map(({provider,...item})=>item)});
+  const a=env.access.issue({projectId:'sandbox-a',workItemId:'w1',stageId:'s1',attempt:2,connection:connection('anthropic','claude-test','TEST_ANTHROPIC_KEY',`${env.upstream.base}/relay`)});
+  const o=env.access.issue({projectId:'sandbox-a',workItemId:'w1',stageId:'s1',attempt:3,connection:connection('openai','gpt-test','TEST_OPENAI_KEY',`${env.upstream.base}/v1`)});
+  const anthropic={...anthropicBody('anthropic-tool-sse'),stream:true,tools:[{name:'read',input_schema:{type:'object'}}]};
+  const openai={...openaiBody('openai-tool-sse'),stream:true,tools:[{type:'function',name:'read',parameters:{type:'object'}}]};
+  assert.equal(await (await call(env,'anthropic',anthropic,a)).text(),ANTHROPIC_TOOL_STREAM);
+  assert.equal(await (await call(env,'openai',openai,o)).text(),OPENAI_TOOL_STREAM);
+  assert.deepEqual(env.upstream.requests.map(request=>request.body.tools),[anthropic.tools,openai.tools]);
+  assert.deepEqual(env.ledger.summary('sandbox-a').recent.map(row=>[row.connectionId,row.attempt]),[['relay-openai',3],['relay-anthropic',2]]);
 });
 
 test('OpenAI JSON usage subtracts cached tokens from billable input', async t => {

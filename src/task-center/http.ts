@@ -247,6 +247,14 @@ export function createTaskCenterHandler(deps: TaskCenterApiDeps): RequestListene
 
     if (!tokens.verify(bearerToken(req.headers.authorization))) throw new HttpError(401, '缺少或无效的管理员令牌');
 
+    const creation = /^\/api\/v1\/setup\/connection-creations\/([0-9a-f-]+)$/i.exec(path);
+    if (creation && method === 'GET') {
+      if (!deps.setup) throw new HttpError(503, '当前核心未启用桌面接入配置');
+      if (!/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(creation[1])) throw new HttpError(400, '创建请求标识无效');
+      res.setHeader('cache-control', 'no-store');
+      return send(res, 200, deps.setup.creationStatus(creation[1]));
+    }
+
     if (path === '/api/v1/auth/rotate' && method === 'POST') return send(res, 200, { token: tokens.issue() });
     if (path === '/api/v1/setup') {
       if (!deps.setup) throw new HttpError(503, '当前核心未启用桌面接入配置');
@@ -263,7 +271,17 @@ export function createTaskCenterHandler(deps: TaskCenterApiDeps): RequestListene
       if (!deps.connectionDiagnostics) throw new HttpError(503, '核心未启用连接诊断');
       res.setHeader('cache-control', 'no-store');
       const parsed = ConnectionDiagnosticsSchema.safeParse(await readJson(req));
-      if (!parsed.success) throw new HttpError(400, '请检查连接、项目及模型参数（单批最多 10 个模型）');
+      if (!parsed.success) {
+        const issue = parsed.error.issues[0];
+        const field = issue.path.join('.');
+        const message = field === 'connection.name' ? '请填写 1～200 字符的供应商名称'
+          : field === 'connection.baseUrl' ? '请填写有效的上游地址'
+          : field === 'connection.provider' ? '请选择有效的接口类型'
+          : field === 'apiKey' ? 'API Key 格式无效'
+          : field === 'models' ? '请选择费用归属项目和 1～10 个模型后测试'
+          : `${field || '请求'}：${issue.message}`;
+        throw new HttpError(400, message);
+      }
       const controller = new AbortController();
       res.on('close', () => { if (!res.writableFinished) controller.abort(); });
       return send(res, 200, await deps.connectionDiagnostics.run(parsed.data, controller.signal));

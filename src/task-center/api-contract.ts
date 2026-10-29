@@ -18,10 +18,11 @@ import { SetupChangeSchema } from './setup.js';
 export const ErrorSchema = z.object({ error: z.string() }).meta({ id: 'Error' });
 export const SetupSnapshotSchema = z.object({
   revision: z.string(), restartRequired: z.boolean(), activeProjectIds: z.array(z.string()).optional(),
-  connections: z.array(z.object({ id: z.string(), provider: z.enum(['anthropic', 'openai']), baseUrl: z.string().optional(),
+  createdConnectionId: z.string().optional(),
+  connections: z.array(z.object({ id: z.string(), name: z.string().optional(), provider: z.enum(['anthropic', 'openai']), baseUrl: z.string().optional(),
     apiKeyEnv: z.string(), auth: z.enum(['bearer', 'x-api-key']).optional(), headers: z.record(z.string(), z.string()),
     pricing: z.array(z.object({ model: z.string(), inputPerMTok: z.number(), outputPerMTok: z.number() }).passthrough()),
-    models: z.array(z.string()).optional(), keyConfigured: z.boolean(), keySource: z.enum(['managed', 'environment']) })),
+    models: z.array(z.string()).optional(), enabled: z.boolean(), enabledModels: z.array(z.string()).optional(), keyConfigured: z.boolean(), keySource: z.enum(['managed', 'environment']) })),
   agents: z.array(z.object({ id: z.string(), role: z.string(), capabilities: z.array(z.string()), engine: z.string(), provider: z.string(),
     model: z.string(), connectionId: z.string().optional(), projects: z.array(z.string()).optional(), maxConcurrency: z.number() }).passthrough()),
   projects: z.array(z.object({ id: z.string(), name: z.string(), workspaceDir: z.string(), limitUsd: z.number().nullable(),
@@ -100,6 +101,7 @@ export const StageTaskSchema = z.object({
   attempts: z.number().int(),
   retryBase: z.number().int().optional().describe('最近一次手动重试时的认领次数；自动重试上限只统计这之后的尝试'),
   agentId: z.string().optional().describe('最近一次执行该阶段的 Agent'),
+  retryAgentId: z.string().optional().describe('等待下次认领的指定 Agent'),
   waitingReason: z.string().optional().describe('就绪却无法开始的原因，例如没有合适 Agent'),
   result: z.string().optional(),
   error: z.string().optional(),
@@ -354,10 +356,12 @@ export const WorkItemControlSchema = z.object({
   stageId: z.string().min(1),
   attempt: z.number().int().nonnegative(),
   note: z.string().trim().max(2000).optional(),
+  agentId: z.string().min(1).max(64).optional(),
 }).strict().meta({ id: 'WorkItemControl' });
 export const WorkItemControlsSchema = z.object({
   stageId: z.string(), attempt: z.number().int(), retry: z.boolean(), stop: z.boolean(), reason: z.string().optional(),
   exitUnconfirmed: z.string().optional().describe('上一次重试或停止没能确认旧 Worker 已退出的原因；恢复执行环境后可再次操作'),
+  agents: z.array(z.object({ id: z.string(), role: z.string(), engine: z.string(), provider: z.string(), model: z.string(), connectionId: z.string().optional(), reason: z.string().optional() })).optional(),
 }).meta({ id: 'WorkItemControls' });
 
 /** 工作项详情：带全部阶段、越界请求、门禁审批与网络拒绝记录 */
@@ -401,6 +405,8 @@ export const ProjectUsageSchema = z.object({
     projectId: z.string(),
     workItemId: z.string().optional(),
     stageId: z.string().optional(),
+    connectionId: z.string().optional(),
+    attempt: z.number().int().optional(),
     provider: z.enum(['anthropic', 'openai']),
     model: z.string(),
     statusCode: z.number().int(),
@@ -429,7 +435,7 @@ export const TokenSchema = z.object({ token: z.string() }).meta({ id: 'Token' })
 export const TaskEventSchema = z.discriminatedUnion('type', [
   z.object({ seq: z.number().int(), type: z.literal('work_item.created'), createdAt: z.string(), payload: z.object({ workItem: WorkItemSchema, stages: z.array(StageTaskSchema) }) }),
   z.object({ seq: z.number().int(), type: z.literal('work_item.updated'), createdAt: z.string(), payload: z.object({ workItem: WorkItemSchema }) }),
-  z.object({ seq: z.number().int(), type: z.literal('stage_task.updated'), createdAt: z.string(), payload: z.object({ stageTask: StageTaskSchema }) }),
+  z.object({ seq: z.number().int(), type: z.literal('stage_task.updated'), createdAt: z.string(), payload: z.object({ stageTask: StageTaskSchema, route: z.object({provider:z.string(),model:z.string(),engine:z.string(),connectionId:z.string().optional()}).optional() }) }),
   z.object({ seq: z.number().int(), type: z.literal('escalation.updated'), createdAt: z.string(), payload: z.object({ escalation: EscalationSchema }) }),
   z.object({ seq: z.number().int(), type: z.literal('gate.updated'), createdAt: z.string(), payload: z.object({ gate: GateApprovalSchema }) }),
   z.object({ seq: z.number().int(), type: z.literal('artifact.updated'), createdAt: z.string(), payload: z.object({ artifact: ProductArtifactSchema }) }),
@@ -438,7 +444,7 @@ export const TaskEventSchema = z.discriminatedUnion('type', [
   z.object({seq:z.number().int(),type:z.literal('project_suggestion.updated'),createdAt:z.string(),payload:z.object({suggestion:ProjectSuggestionSchema})}),
   z.object({ seq: z.number().int(), type: z.literal('project_plan.updated'), createdAt: z.string(), payload: z.object({ plan:ProjectPlanSchema }) }),
   z.object({ seq: z.number().int(), type: z.literal('candidate.updated'), createdAt: z.string(), payload: z.object({ candidate: IssueCandidateSchema }) }),
-  z.object({ seq: z.number().int(), type: z.literal('work_item.controlled'), createdAt: z.string(), payload: z.object({ workItemId: z.string(), stageId: z.string(), attempt: z.number().int(), action: z.enum(['retry', 'stop']), actor: z.string(), note: z.string().optional() }) }),
+  z.object({ seq: z.number().int(), type: z.literal('work_item.controlled'), createdAt: z.string(), payload: z.object({ workItemId: z.string(), stageId: z.string(), attempt: z.number().int(), action: z.enum(['retry', 'stop']), actor: z.string(), note: z.string().optional(), oldAgentId: z.string().optional(), newAgentId: z.string().optional(), route: z.object({provider:z.string(),model:z.string(),engine:z.string(),connectionId:z.string().optional()}).optional() }) }),
   z.object({ seq: z.number().int(), type: z.literal('intake.updated'), createdAt: z.string(), payload: z.object({ intake: IntakeStateSchema }) }),
 ]).meta({ id: 'TaskEvent' });
 
@@ -509,6 +515,8 @@ export function buildOpenApiDocument(version: string): Record<string, unknown> {
         post: { summary: '保存连接、Agent 或项目配置；重启核心后生效', requestBody: { required: true, ...json('SetupChange') },
           responses: { 200: { description: '保存后的配置', ...json('SetupSnapshot') }, ...errors, 409: { description: '配置已变化', ...json('Error') } } },
       },
+      '/api/v1/setup/connection-creations/{key}': { get: { summary: '按幂等键检查供应商创建结果', parameters: [{ name:'key', in:'path', required:true, schema:{type:'string',format:'uuid'} }],
+        responses: { 200: { description:'当前配置；若创建成功含 createdConnectionId', ...json('SetupSnapshot') }, ...errors } } },
       '/api/v1/setup/connection-diagnostics': { post: { summary: '检测草稿连接、获取模型列表或按生效项目预算测试模型（不保存草稿）', requestBody: { required: true, ...json('ConnectionDiagnostics') },
         responses: { 200: { description: '诊断结果；上游失败也以结构化结果返回', ...json('ConnectionDiagnosticsResult') }, ...errors,
           409: { description: '配置已变化或项目已有测试在执行', ...json('Error') }, 503: { description: '未启用连接诊断', ...json('Error') } } } },

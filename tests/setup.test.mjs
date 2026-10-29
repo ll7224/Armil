@@ -92,6 +92,16 @@ test('setup HTTP endpoints require admin auth, never return API keys and return 
   assert.equal((await fetch(base, { method: 'POST', headers, body: JSON.stringify(change) })).status, 409);
   const doc = await (await fetch(`http://127.0.0.1:${server.address().port}/api/v1/openapi.json`)).json();
   assert.ok(doc.paths['/api/v1/setup']);
+  assert.ok(doc.paths['/api/v1/setup/connection-creations/{key}']);
+  const key='5b0c4977-d184-4e4c-a4a0-414d71375373';
+  assert.equal((await fetch(`${base}/connection-creations/${key}`)).status,401);
+  const fresh=await (await fetch(base,{headers})).json();
+  const create={kind:'connection',mode:'create',revision:fresh.revision,idempotencyKey:key,connection:{name:'新供应商',provider:'openai'},apiKey:'private-key'};
+  const created=await (await fetch(base,{method:'POST',headers,body:JSON.stringify(create)})).json();
+  const check=await fetch(`${base}/connection-creations/${key}`,{headers});
+  assert.equal(check.headers.get('cache-control'),'no-store');const body=await check.text();
+  assert.equal(JSON.parse(body).createdConnectionId,created.createdConnectionId);assert.ok(!body.includes('private-key'));
+  assert.equal((await fetch(`${base}/connection-creations/bad`,{headers})).status,400);
 });
 
 test('editing multiple base agents preserves previous overlay and clears scope without mutating source objects', t => {
@@ -170,6 +180,66 @@ test('creation cannot overwrite and editing requires an existing unchanged ident
   }
 });
 
+test('provider creation generates a stable identity and persists idempotent retries', t => {
+  const h = harness(t);
+  const change = SetupChangeSchema.parse({ kind: 'connection', mode: 'create', revision: h.setup.view().revision,
+    idempotencyKey: '5b0c4977-d184-4e4c-a4a0-414d71375373',
+    connection: { name: '我的中转', provider: 'openai', baseUrl: 'https://relay.example' }, apiKey: 'provider-secret' });
+  const draft = h.setup.resolveConnectionDraft(change);
+  assert.equal(draft.connection.id, 'draft');
+  assert.equal(h.setup.view().connections.length, 0);
+  const saved = h.setup.save(change);
+  assert.match(saved.connections[0].id, /^provider-[0-9a-f-]{36}$/);
+  assert.equal(saved.createdConnectionId, saved.connections[0].id);
+  assert.equal(saved.connections[0].name, '我的中转');
+  assert.deepEqual(saved.connections[0].enabledModels, []);
+  const restarted = new SetupService(h.path, h.active, 'disabled');
+  const retry = restarted.save(change);
+  assert.equal(retry.connections.length, 1);
+  assert.equal(retry.connections[0].id, saved.connections[0].id);
+  assert.equal(retry.createdConnectionId, saved.createdConnectionId);
+  assert.equal(restarted.creationStatus(change.idempotencyKey).createdConnectionId, saved.createdConnectionId);
+  assert.equal(restarted.creationStatus('6b0c4977-d184-4e4c-a4a0-414d71375373').createdConnectionId, undefined);
+  assert.ok(!JSON.stringify(restarted.creationStatus(change.idempotencyKey)).includes('provider-secret'));
+  assert.throws(() => restarted.save({ ...change, connection: { ...change.connection, name: '不同名称' } }), /创建请求标识/);
+  assert.throws(() => restarted.save({ ...change, apiKey: 'different-secret' }), /创建请求标识/);
+  assert.ok(!JSON.stringify(retry).includes('provider-secret'));
+  const edited = restarted.save(SetupChangeSchema.parse({ kind: 'connection', mode: 'edit', expectedId: saved.connections[0].id,
+    revision: retry.revision, connection: { id: saved.connections[0].id, name: '新名称', provider: 'openai', baseUrl: 'https://relay.example' } }));
+  assert.equal(edited.connections[0].id, saved.connections[0].id);
+  assert.equal(edited.connections[0].name, '新名称');
+  assert.throws(() => restarted.save(SetupChangeSchema.parse({ kind: 'connection', mode: 'edit', expectedId: saved.connections[0].id,
+    revision: edited.revision, connection: { id: saved.connections[0].id, name: '新名称', provider: 'openai', baseUrl: 'https://other.example' } })), /重新填写 Key/);
+});
+
+test('provider model removal and disable require explicit impact confirmation without losing bindings', t => {
+  const h = harness(t);
+  let view = h.setup.save(SetupChangeSchema.parse({kind:'connection',mode:'create',revision:h.setup.view().revision,
+    connection:{id:'relay',provider:'anthropic',apiKeyEnv:'KEY',enabledModels:['m','small']},}));
+  view = h.setup.save(SetupChangeSchema.parse({kind:'agent',mode:'create',revision:view.revision,
+    agent:{id:'coder',role:'程序员',capabilities:['develop'],engine:'claude-code',provider:'anthropic',model:'m',connectionId:'relay'}}));
+  const edit = {kind:'connection',mode:'edit',expectedId:'relay',revision:view.revision,
+    connection:{id:'relay',provider:'anthropic',enabledModels:['small']}};
+  assert.throws(() => h.setup.save(SetupChangeSchema.parse(edit)), /影响 Agent.*程序员/);
+  view = h.setup.save(SetupChangeSchema.parse({...edit,confirmImpact:true}));
+  assert.equal(view.agents.find(agent=>agent.id==='coder').model,'m');
+  assert.deepEqual(view.connections.find(connection=>connection.id==='relay').enabledModels,['small']);
+  const disable = {...edit,revision:view.revision,connection:{id:'relay',provider:'anthropic',enabled:false}};
+  view = h.setup.save(SetupChangeSchema.parse(disable));
+  assert.equal(view.connections.find(connection=>connection.id==='relay').enabled,false);
+  assert.equal(view.agents.find(agent=>agent.id==='coder').connectionId,'relay');
+});
+
+test('catalog-aware Agent creation cannot newly bind a legacy directory; old API and existing binding remain compatible', t => {
+  const h=harness(t);
+  let view=h.setup.save(SetupChangeSchema.parse({kind:'connection',mode:'create',revision:h.setup.view().revision,connection:{id:'legacy',provider:'anthropic',apiKeyEnv:'KEY',models:['other']}}));
+  const agent={id:'coder',role:'程序员',capabilities:['develop'],engine:'claude-code',provider:'anthropic',model:'m',connectionId:'legacy'};
+  assert.throws(()=>h.setup.save(SetupChangeSchema.parse({kind:'agent',mode:'create',revision:view.revision,catalogSelection:true,agent})),/先升级/);
+  view=h.setup.save(SetupChangeSchema.parse({kind:'agent',mode:'create',revision:view.revision,agent}));
+  view=h.setup.save(SetupChangeSchema.parse({kind:'agent',mode:'edit',expectedId:'coder',revision:view.revision,catalogSelection:true,agent:{...agent,role:'开发'}}));
+  assert.equal(view.agents.find(item=>item.id==='coder').connectionId,'legacy');
+});
+
 test('repository-less projects can update budget without inventing a repository', async t => {
   const h = harness(t);
   h.source.projects[0].repository = undefined;
@@ -209,4 +279,25 @@ test('project discussion alone protects repository identity before any work item
  const setup=new SetupService(h.path,h.active,'disabled',{},undefined,id=>projectHasHistory(store,id));
  assert.throws(()=>setup.save(SetupChangeSchema.parse({kind:'project',mode:'edit',expectedId:'p',revision:setup.view().revision,
  project:{id:'p',name:'old',workspaceDir:h.dir,limitUsd:2,repositoryUrl:'https://github.com/new/repo',baseBranch:'main'}})),/项目对话/);
+});
+
+test('diagnostic draft reports the offending connection field without echoing input', t => {
+  const h = harness(t);
+  const base = { mode:'create', revision:h.setup.view().revision, connection:{provider:'anthropic'}, apiKey:'secret-value' };
+  assert.throws(() => h.setup.resolveConnectionDraft({...base, connection:{...base.connection,baseUrl:'https://relay.example/?secret=value'}}), error => /连接地址/.test(error.message) && !error.message.includes('secret'));
+  assert.throws(() => h.setup.resolveConnectionDraft({...base, connection:{...base.connection,headers:{Authorization:'secret-value'}}}), error => /请求头/.test(error.message) && !error.message.includes('secret-value'));
+});
+
+test('removing only the small model or disabling an active provider requires impact confirmation', t => {
+  const h=harness(t);
+  let view=h.setup.save(SetupChangeSchema.parse({kind:'connection',mode:'create',revision:h.setup.view().revision,
+    connection:{id:'relay',provider:'anthropic',apiKeyEnv:'KEY',enabledModels:['m','small']}}));
+  view=h.setup.save(SetupChangeSchema.parse({kind:'agent',mode:'create',revision:view.revision,
+    agent:{id:'coder',role:'程序员',capabilities:['develop'],engine:'claude-code',provider:'anthropic',model:'m',smallModel:'small',connectionId:'relay'}}));
+  const change={kind:'connection',mode:'edit',expectedId:'relay',revision:view.revision,connection:{id:'relay',provider:'anthropic',enabledModels:['m']}};
+  assert.throws(()=>h.setup.save(SetupChangeSchema.parse(change)),/影响 Agent.*程序员/);
+  assert.throws(()=>h.setup.save(SetupChangeSchema.parse({...change,connection:{id:'relay',provider:'anthropic',enabled:false}})),/影响 Agent.*程序员/);
+  view=h.setup.save(SetupChangeSchema.parse({...change,confirmImpact:true}));
+  assert.equal(view.agents.find(agent=>agent.id==='coder').smallModel,'small');
+  assert.deepEqual(view.connections.find(connection=>connection.id==='relay').enabledModels,['m']);
 });

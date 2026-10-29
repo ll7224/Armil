@@ -667,6 +667,31 @@ export const MIGRATIONS: ReadonlyArray<{ version: number; sql: string }> = [
       );
     `,
   },
+
+  {
+    version: 21,
+    sql: `
+      -- 管理员可将已修复的回环代理误报标记为无效，不产生网络授权。
+      CREATE TABLE escalations_v21 (
+        id TEXT PRIMARY KEY, project_id TEXT NOT NULL,
+        work_item_id TEXT NOT NULL REFERENCES work_items (id),
+        stage_id TEXT NOT NULL REFERENCES stage_tasks (id), attempt INTEGER NOT NULL,
+        kind TEXT NOT NULL CHECK (kind IN ('network', 'agent', 'delivery', 'repair')),
+        subject TEXT NOT NULL, detail TEXT,
+        status TEXT NOT NULL CHECK (status IN ('pending', 'approved', 'rejected', 'dismissed')),
+        decision_note TEXT, created_at TEXT NOT NULL, decided_at TEXT
+      );
+      INSERT INTO escalations_v21 SELECT * FROM escalations;
+      DROP TABLE escalations;
+      ALTER TABLE escalations_v21 RENAME TO escalations;
+      CREATE INDEX escalations_status ON escalations (status, created_at);
+      CREATE INDEX escalations_stage ON escalations (stage_id);
+    `,
+  },
+
+  { version: 22, sql: `ALTER TABLE stage_tasks ADD COLUMN retry_agent_id TEXT;` },
+  { version: 23, sql: `ALTER TABLE model_usage ADD COLUMN connection_id TEXT; ALTER TABLE model_usage ADD COLUMN attempt INTEGER;` },
+
 ];
 
 /** 当前代码期望的结构版本 */

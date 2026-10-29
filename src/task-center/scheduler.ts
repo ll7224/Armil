@@ -153,18 +153,35 @@ export class TaskScheduler {
     const busy = this.controls.has(workItemId) || this.runs.has(stage.id) || this.recovering.has(stage.id);
     const reason = busy ? '旧执行正在退出或核对，请稍后重试' : this.retryReason(stage);
     const unconfirmed = this.exitUnconfirmed.get(stage.id);
+    const project = this.projects.find(p => p.id === item.projectId);
+    const agents = project ? this.options.agents.eligible(stage.capability, project.id).map(agent => {
+      const unavailable = this.agentRetryReason(stage, project, agent);
+      return { id: agent.id, role: agent.role, engine: agent.engine, provider: agent.provider, model: agent.model,
+        ...(agent.connectionId ? { connectionId: agent.connectionId } : {}), ...(unavailable ? { reason: unavailable } : {}) };
+    }) : [];
     return {
       stageId: stage.id, attempt: stage.attempts, retry: !reason, stop: !busy,
+      agents,
       ...(reason ? { reason } : {}), ...(unconfirmed ? { exitUnconfirmed: unconfirmed } : {}),
     };
   }
 
-  private retryReason(stage: StageTask): string | undefined {
+  private agentRetryReason(stage: StageTask, project: ProjectConfig, agent: AgentConfig): string | undefined {
+    return this.options.agents.connectionUnavailable(agent) ?? this.options.engineUnavailable?.(agent.engine)
+      ?? this.checkFor(project, this.store.retryBudgetEstimate(stage))(agent);
+  }
+
+  private retryReason(stage: StageTask, agentId?: string): string | undefined {
     const reason = this.store.retryBlockReason(stage);
     if (reason) return reason;
     const item = this.store.getWorkItem(stage.workItemId)!;
     const project = this.projects.find(p => p.id === item.projectId);
     if (!project) return '项目已不在核心配置中';
+    if (agentId) {
+      const agent = this.options.agents.eligible(stage.capability, project.id).find(item => item.id === agentId);
+      if (!agent) return `Agent ${agentId} 不具备该阶段能力或不参与此项目`;
+      return this.agentRetryReason(stage, project, agent);
+    }
     // 检查资格而非当前并发；繁忙的合格 Agent 可以正常排队。任意一个合格 Agent 可用即可重试，都不可用时给出挑中者的原因
     const check = this.checkFor(project, this.store.retryBudgetEstimate(stage));
     const pick = this.options.agents.pick(stage.capability, project.id, new Map(), this.options.engineUnavailable, agent => !check(agent));
@@ -186,13 +203,14 @@ export class TaskScheduler {
   }
 
   async controlWorkItem(workItemId: string, action: WorkItemControlAction, input: WorkItemControlInput, actor: string): Promise<void> {
+    if (action === 'stop' && input.agentId) throw new WorkItemControlError(400, '停止任务不能指定重试 Agent');
     if (this.stopping || this.controls.has(workItemId)) throw new WorkItemControlError(409, '正在处理该任务，请稍后刷新');
     this.controls.add(workItemId);
     try {
       const stage = this.store.blockedStage(workItemId, input);
       if (this.runs.has(stage.id) || this.recovering.has(stage.id)) throw new WorkItemControlError(409, '旧执行正在退出或核对，请稍后重试');
       if (action === 'retry') {
-        const reason = this.retryReason(stage);
+        const reason = this.retryReason(stage, input.agentId);
         if (reason) throw new WorkItemControlError(409, reason);
       }
       try {
@@ -205,10 +223,12 @@ export class TaskScheduler {
       // 等待容器期间审批或预算可能变化，提交前再校验；事务内再次核对阶段/尝试。
       if (this.stopping) throw new WorkItemControlError(409, '核心正在停止，请稍后重试');
       if (action === 'retry') {
-        const reason = this.retryReason(stage);
+        const reason = this.retryReason(stage, input.agentId);
         if (reason) throw new WorkItemControlError(409, reason);
       }
-      this.store.controlWorkItem(workItemId, action, input, actor);
+      const agent = input.agentId ? this.options.agents.get(input.agentId) : undefined;
+      const route = agent ? { engine: agent.engine, provider: agent.provider, model: agent.model, ...(agent.connectionId ? { connectionId: agent.connectionId } : {}) } : undefined;
+      this.store.controlWorkItem(workItemId, action, input, actor, route);
     } finally { this.controls.delete(workItemId); }
   }
 
@@ -278,6 +298,16 @@ export class TaskScheduler {
         if (dependency) { this.store.setWaitingReason(ready.id, dependency); continue; }
         const estimate = this.store.retryBudgetEstimate(ready);
         const check = this.checkFor(project, estimate);
+        const chosen = ready.retryAgentId ? agents.eligible(ready.capability, project.id).find(agent => agent.id === ready.retryAgentId) : undefined;
+        if (ready.retryAgentId && !chosen) { this.store.setWaitingReason(ready.id, `指定 Agent ${ready.retryAgentId} 不可用或不再具备阶段资格`); continue; }
+        if (chosen) {
+          const reason = this.agentRetryReason(ready, project, chosen);
+          if (reason) { this.store.setWaitingReason(ready.id, reason); continue; }
+          if ((agentLoad.get(chosen.id) ?? 0) >= chosen.maxConcurrency) { this.store.setWaitingReason(ready.id, `等待指定 Agent ${chosen.id} 空闲`); continue; }
+          const stage = this.store.claimStage(ready.id, owner, leaseMs, chosen.id, { engine: chosen.engine, provider: chosen.provider, model: chosen.model, ...(chosen.connectionId ? { connectionId: chosen.connectionId } : {}) });
+          if (stage) { this.nextProject = index + 1; return { stage, agent: chosen }; }
+          continue;
+        }
         const pick = agents.pick(ready.capability, project.id, agentLoad, this.options.engineUnavailable, agent => !check(agent));
         if (pick.kind === 'none') {
           this.store.setWaitingReason(ready.id, pick.reason);

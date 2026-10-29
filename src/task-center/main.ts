@@ -73,7 +73,7 @@ const proxyOrigin = `http://${config.modelProxy.host}:${config.modelProxy.port}`
  * Agent 池与执行器：direct 引擎经代理直连模型 API；CLI 引擎按配置在 Docker Worker 中运行，或用模拟执行器。
  * Docker 不可用时 CLI 类阶段停在就绪并展示原因，绝不退回宿主机直接执行；每分钟重新自检一次。
  */
-const agents = new AgentRegistry(config.agents, config.projects, config.connections, modelEnv);
+const agents = new AgentRegistry(config.agents, config.projects, config.connections, modelEnv, config.pricing);
 const docker = new DockerCli();
 let dockerUnavailable: string | undefined;
 const checkDocker = async () => {

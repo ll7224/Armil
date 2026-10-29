@@ -41,6 +41,7 @@ export interface AttemptRecord {
   mirror: string;
   branch: string;
   baseCommit: string;
+  recoveryPaths?: string[];
   logPath: string;
   startedAt: string;
   /** 该尝试的模型代理令牌；接回运行中的容器时重新登记，文件权限仅限当前用户 */
@@ -125,12 +126,13 @@ export class DockerStageExecutor implements StageExecutor {
     if (!modelAccess) throw new Error('Worker 需要经模型代理访问模型，但调度器未配置模型代理');
     const key = attemptKey(stage);
     const workspace = await this.workspaces.prepare(project.id, project.workspaceDir, project.baseRef ?? 'HEAD', workItem.id, key);
+    try {
     // 开发模板的测试阶段必须检验已推送、已过 CI 的那个提交；分支上若多出别的提交，说明检验对象对不上，交给人判断
     const pinned = workItem.template === 'development' && stage.capability === 'test' ? workItem.pullRequest?.headSha : undefined;
     if (pinned && workspace.baseCommit !== pinned) {
       return {
         output: '',
-        needsAttention: `测试要检验的提交 ${pinned.slice(0, 8)} 与工作项分支当前提交 ${workspace.baseCommit.slice(0, 8)} 不一致`,
+        needsAttention: `测试要检验的提交 ${pinned.slice(0, 8)} 与工作项分支当前提交 ${workspace.baseCommit.slice(0, 8)} 不一致${workspace.recoveryPaths?.length ? `；旧尝试未提交文件保留于 ${workspace.recoveryPaths.join('、')}，恢复说明在同级 recovery.json` : ''}`,
       };
     }
     const env = { ...workerEnv(modelAccess, this.options.worker.gatewayName), ...claudeCodeModelEnv(agent) };
@@ -171,7 +173,11 @@ export class DockerStageExecutor implements StageExecutor {
       memory: this.options.worker.memory,
       cpus: this.options.worker.cpus,
     });
-    return this.follow(execution, record);
+    return await this.follow(execution, record);
+    } catch (error) {
+      if (workspace.recoveryPaths?.length) throw new Error(`${(error as Error).message}；旧尝试未提交文件保留于 ${workspace.recoveryPaths.join('、')}，恢复说明在同级 recovery.json`, { cause: error });
+      throw error;
+    }
   }
 
   /** 接回仍在运行的容器：从头重放日志（覆盖日志文件），再跟随到结束 */
@@ -280,6 +286,7 @@ export class DockerStageExecutor implements StageExecutor {
         ? `分支 ${record.branch} 新增提交：\n${commits.map(commit => `- ${commit.sha.slice(0, 8)} ${commit.subject}`).join('\n')}`
         : `分支 ${record.branch} 本次没有新提交`,
       ...(dirty ? ['注意：worktree 中还有未提交的改动'] : []),
+      ...(record.recoveryPaths?.length ? [`旧尝试未提交文件保留于：${record.recoveryPaths.join('、')}；恢复说明在同级 recovery.json`] : []),
     ];
     return { output: lines.join('\n') };
   }

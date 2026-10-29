@@ -8,7 +8,7 @@
 import { STAGE_LABELS } from '../board.js';
 import { ACTION_LABELS, CANDIDATE_ACTION_LABELS, CANDIDATE_ACTIONS, type Decision } from '../decisions.js';
 import { actorOf, type TimelineEntry } from '../timeline.js';
-import type { StageTask, WorkItemDetail } from '../types.js';
+import type { ProjectUsage, StageTask, WorkItemDetail } from '../types.js';
 import { callsign, clock, esc, isLong, since } from './dom.js';
 import { ICONS } from './icons.js';
 
@@ -26,6 +26,7 @@ export interface PlateState {
   cleared?: string;
   confirmStop?: boolean;
   note?: string;
+  retryAgentId?: string;
 }
 
 /** 红笔落笔：放行成功后在放行板上画一道 */
@@ -39,7 +40,7 @@ function stageCell(stage: StageTask, current?: StageTask): string {
   const state = stage.status === 'completed' ? 'done' : stage.status === 'failed' ? 'failed' : stage.status === 'needs_attention' ? 'attention' : stage === current ? 'current' : 'future';
   return `<li class="stage stage-${state}">
     <span class="stage-name">${esc(STAGE_LABELS[stage.stageKey] ?? stage.stageKey)}</span>
-    <span class="stage-who">${stage.agentId ? esc(actorOf(stage.agentId)) : '&nbsp;'}${stage.attempts > 1 ? `<span class="attempts">×${stage.attempts}</span>` : ''}</span>
+    <span class="stage-who">${stage.retryAgentId ? `等待 ${esc(stage.retryAgentId)}` : stage.agentId ? esc(actorOf(stage.agentId)) : '&nbsp;'}${stage.attempts > 1 ? `<span class="attempts">×${stage.attempts}</span>` : ''}${stage.waitingReason ? `<small> · ${esc(stage.waitingReason)}</small>` : ''}</span>
   </li>`;
 }
 
@@ -71,7 +72,7 @@ export function blockedPlate(reason: string, controls?: WorkItemDetail['controls
   const actions = !compact && controls ? `<label class="plate-note"><span>处理说明（可选）</span><textarea name="note" rows="2"${disabled}>${esc(state.note ?? '')}</textarea></label>
     ${state.confirmStop ? `<p class="plate-hint">停止后不能重试此任务。已推送、合并或触发的发布不会撤销；未合并的草稿 PR 将进入清理流程。</p>
       <div class="plate-actions"><button type="button" class="btn-grease" data-control="stop"${disabled}>确认停止工作项</button><button type="button" class="btn-plate" data-control="cancel-stop"${disabled}>返回</button></div>`
-      : `<div class="plate-actions"><button type="button" class="btn-grease" data-control="retry"${disabled || (!controls.retry ? ' disabled' : '')}>重试当前阶段</button><button type="button" class="btn-plate" data-control="confirm-stop"${disabled || (!controls.stop ? ' disabled' : '')}>停止工作项</button><button type="button" class="btn-plate" data-control="refresh"${disabled}>刷新条件</button></div>`}` : '';
+      : `${controls.agents?.length ? `<label class="plate-note"><span>执行 Agent</span><select name="retryAgentId"${disabled}><option value="">自动选择</option>${controls.agents.map(agent => `<option value="${esc(agent.id)}"${agent.id === state.retryAgentId ? ' selected' : ''}${agent.reason ? ' disabled' : ''}>${esc(`${agent.role} (${agent.id}) · ${agent.engine} · ${agent.provider} / ${agent.model} · ${agent.connectionId ?? '项目上游'}${agent.reason ? `（${agent.reason}）` : ''}`)}</option>`).join('')}</select></label>` : ''}<div class="plate-actions"><button type="button" class="btn-grease" data-control="retry"${disabled || (!controls.retry ? ' disabled' : '')}>重试当前阶段</button><button type="button" class="btn-plate" data-control="confirm-stop"${disabled || (!controls.stop ? ' disabled' : '')}>停止工作项</button><button type="button" class="btn-plate" data-control="refresh"${disabled}>刷新条件</button></div>`}` : '';
   return `<section class="plate${compact ? ' is-readonly' : ''}" aria-live="polite" data-recovery>
     <header class="plate-head"><h2 class="plate-title">需要你处理</h2></header>
     <div class="plate-body prose">${esc(reason)}</div>
@@ -147,7 +148,7 @@ export function taskSheet(
   detail: WorkItemDetail,
   timeline: { entries: TimelineEntry[]; truncated: boolean } | undefined,
   projectName: string,
-  options: { compact: boolean; back: boolean; discussion?: string },
+  options: { compact: boolean; back: boolean; discussion?: string; usage?: ProjectUsage },
 ): string {
   const stages = [...detail.stages].sort((a, b) => a.seq - b.seq);
   const current = stages.find(stage => stage.status !== 'completed');
@@ -161,6 +162,9 @@ export function taskSheet(
   const log = timeline
     ? `${timeline.truncated ? '<p class="log-note">仅显示最近的记录；更早的记录未包含在本次加载中或已清理。</p>' : ''}<ol class="log">${timeline.entries.map(logEntry).join('')}</ol>`
     : '<ol class="log is-loading" aria-busy="true"><li class="log-skeleton"></li><li class="log-skeleton"></li><li class="log-skeleton"></li></ol>';
+  const usage = options.usage;
+  const calls = usage?.recent.filter(call => call.workItemId === detail.id) ?? [];
+  const usageSection = usage ? `<details class="goal" data-key="usage"><summary>项目用量与本任务调用</summary><div class="prose">项目已发生 $${usage.spentUsd.toFixed(6)} · 在途预留 $${usage.reservedUsd.toFixed(6)}${usage.limitUsd === null ? ' · 未配置预算' : ` · 上限 $${usage.limitUsd.toFixed(2)}`}。<p>以下仅显示项目最近 20 次调用中属于本任务的记录。</p>${calls.length ? `<ul>${calls.map(call => `<li>${esc(call.provider)} / ${esc(call.model)} · 供应商 ${esc(call.connectionId ?? '未知')} · 阶段 ${esc(call.stageId ?? '未知')} · 尝试 ${esc(call.attempt ?? '未知')} · $${call.costUsd.toFixed(6)}（${call.metering === 'metered' ? '按用量' : call.metering === 'estimated' ? '预估' : '无法计量'}）</li>`).join('')}</ul>` : '<p>最近记录中没有本任务的调用。</p>'}</div></details>` : '';
   return `<article class="sheet" data-sheet="${esc(detail.id)}">
     <header class="sheet-head ${paper}">
       ${options.back ? `<button type="button" class="btn-ghost back" data-back>${ICONS.back}<span>返回</span></button>` : ''}
@@ -180,6 +184,7 @@ export function taskSheet(
     ${options.discussion ?? ''}
     <section class="sheet-log" aria-label="记录">
       <details class="goal"${timeline ? '' : ' open'}><summary>目标${detail.background ? '与背景' : ''}</summary><div class="prose">${esc(detail.goal)}${detail.background ? `\n\n${esc(detail.background)}` : ''}</div></details>
+      ${usageSection}
       ${log}
     </section>
   </article>`;

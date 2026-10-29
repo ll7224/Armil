@@ -54,7 +54,7 @@ function ownerOf(item: BoardItem): string {
 export function taskStrip(item: BoardItem, projectName: string, options: { selected?: boolean; line?: string } = {}): string {
   const card = toCard(item);
   const paper = item.source ? 'paper-blue' : 'paper-buff';
-  const second = options.line ?? (card.blocker && item.status !== 'running' ? card.blocker : card.next);
+  const second = options.line ?? card.blocker ?? card.next;
   return `<button type="button" class="strip ${paper} ${stateClass(item)}${options.selected ? ' is-selected' : ''}" data-task="${esc(item.id)}" data-flip="${esc(item.id)}">
     <span class="strip-call">
       <span class="call">${esc(callsign(item.id))}${item.status === 'needs_attention' ? GREASE_RING : ''}</span>

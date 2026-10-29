@@ -23,24 +23,26 @@ export function readConnectionForm(form: HTMLFormElement): ConnectionChange {
   const apiKey = String(data.get('apiKey') ?? '');
   return { kind: 'connection', mode: form.dataset.mode as 'create' | 'edit', revision: form.dataset.revision!,
     ...(form.dataset.expectedId ? { expectedId: form.dataset.expectedId } : {}),
-    connection: { id: value('id'), provider: value('provider') as 'anthropic' | 'openai', baseUrl: value('baseUrl') || null,
+    connection: { ...(form.dataset.expectedId ? { id: form.dataset.expectedId } : {}), ...(value('name') ? { name: value('name') } : {}), provider: value('provider') as 'anthropic' | 'openai', baseUrl: value('baseUrl') || null,
       auth: value('auth') ? value('auth') as 'bearer' | 'x-api-key' : null, ...(value('apiKeyEnv') ? { apiKeyEnv: value('apiKeyEnv') } : {}),
-      headers, pricing, models: JSON.parse(value('selectedModels') || '[]') }, ...(apiKey ? { apiKey } : {}) };
+      headers, pricing, ...(value('providerEnabled') ? { enabled: value('providerEnabled') === 'true' } : {}), ...(form.dataset.catalogRule === 'enabled' || value('upgradeCatalog') === 'on' ? { enabledModels: JSON.parse(value('selectedModels') || '[]') }
+        : { models: JSON.parse(value('selectedModels') || '[]') }) }, ...(apiKey ? { apiKey } : {}) };
 }
-export interface DiagnosticsState { generation: number; catalog: string[]; results: NonNullable<ConnectionDiagnosticResult['results']>; message: string; busy: boolean; controller?: AbortController; action?: 'check' | 'models' | 'probe'; }
-export const freshDiagnostics = (models: string[] = []): DiagnosticsState => ({ generation: 0, catalog: models, results: [], message: '', busy: false });
+export interface DiagnosticsState { generation: number; catalog: string[]; catalogLoaded: boolean; results: NonNullable<ConnectionDiagnosticResult['results']>; message: string; busy: boolean; controller?: AbortController; action?: 'check' | 'models' | 'probe'; }
+export const freshDiagnostics = (models: string[] = []): DiagnosticsState => ({ generation: 0, catalog: models, catalogLoaded: false, results: [], message: '', busy: false });
 export function invalidateDiagnostics(state: DiagnosticsState): void {
   state.generation++; state.results = [];
   state.message = state.busy ? `正在取消旧请求${state.action === 'probe' ? '；可能已产生费用，请在项目用量中核对。' : '…'}` : '配置已变更，请重新检测。';
   state.controller?.abort();
 }
 export const isCurrentDiagnostic = (state: DiagnosticsState, generation: number) => state.generation === generation;
-export function diagnosticsRows(catalog: string[], selected: string[], priced: Set<string>, results: DiagnosticsState['results'], search = ''): string {
+export function diagnosticsRows(catalog: string[], selected: string[], priced: Set<string>, results: DiagnosticsState['results'], search = '', catalogLoaded = false): string {
   return [...new Set([...selected, ...catalog])].filter(model => model.toLowerCase().includes(search.toLowerCase())).map(model => {
     const result = results.find(item => item.model === model);
     const label = result ? `${result.ok ? '已验证' : '未通过'} · ${result.message} · ${result.latencyMs} ms${result.costUsd !== undefined ? ` · 费用 $${result.costUsd.toFixed(6)}` : ''}${result.reservedUsd !== undefined ? ` · 预留 $${result.reservedUsd.toFixed(6)}` : ''}${result.metering ? ` · ${result.metering==='metered'?'按上游用量计费':result.metering==='estimated'?'预估计费':'用量缺失'}` : ''}${result.usage ? ` · 输入 ${result.usage.inputTokens} / 输出 ${result.usage.outputTokens} / 缓存读 ${result.usage.cacheReadTokens} / 缓存写 ${result.usage.cacheWriteTokens} token` : ''}`
       : priced.has(model) ? '未测试' : '缺少单价 · 补齐后才能测试和调用';
-    return `<label class="setup-model-row"><input type="checkbox" data-diagnostic-model value="${esc(model)}"${selected.includes(model) ? ' checked' : ''}><span>${esc(model)}<small>${esc(label)}</small></span></label>`;
+    const catalogNote = catalogLoaded && !catalog.includes(model) ? ' · 本次列表未返回' : '';
+    return `<label class="setup-model-row"><input type="checkbox" data-diagnostic-model value="${esc(model)}"${selected.includes(model) ? ' checked' : ''}><span>${esc(model)}<small>${esc(label + catalogNote)}</small></span></label>`;
   }).join('') || `<p class="setup-note">${search ? '没有匹配的模型，请更换搜索词。' : '还没有模型；获取列表或手动添加模型 ID。'}</p>`;
 }
 
@@ -59,7 +61,7 @@ export class ConnectionDiagnosticsUi {
     const result = form.querySelector<HTMLElement>('[data-diagnostic-status]');
     let priced = new Set<string>();
     try { const change = readConnectionForm(form); priced = new Set([...this.globalPrices().filter(p => p.provider === change.connection.provider).map(p => p.model), ...(change.connection.pricing ?? []).map(p => p.model)]); } catch { /* 原表单校验负责说明 */ }
-    if (list) list.innerHTML = diagnosticsRows(state.catalog, this.selected(form), priced, state.results, form.querySelector<HTMLInputElement>('[name=modelSearch]')?.value ?? '');
+    if (list) list.innerHTML = diagnosticsRows(state.catalog, this.selected(form), priced, state.results, form.querySelector<HTMLInputElement>('[name=modelSearch]')?.value ?? '', state.catalogLoaded);
     if (result) result.textContent = state.message;
     for (const button of form.querySelectorAll<HTMLButtonElement>('[data-diagnostic-action], [data-diagnostic-add], button[type=submit]')) button.disabled = state.busy || form.dataset.saving === 'true';
     const blocked = state.results.some(result => result.reservationExceeded || ['blocked', 'unmeterable'].includes(result.kind));
@@ -71,11 +73,16 @@ export class ConnectionDiagnosticsUi {
   changed(form: HTMLFormElement, target: HTMLInputElement): void {
     if (target.name === 'modelSearch' || target.name === 'confirmUnblock') return this.render(form);
     if (target.matches('[data-diagnostic-model]')) {
-      const set = new Set(this.selected(form)); if (target.checked) set.add(target.value); else set.delete(target.value);
+      const set = new Set(this.selected(form));
+      if (target.checked && !set.has(target.value) && set.size >= 500) {
+        target.checked = false; this.state(form).message = '最多选择 500 个模型；请先取消其他模型。';
+        return this.render(form);
+      }
+      if (target.checked) set.add(target.value); else set.delete(target.value);
       form.querySelector<HTMLInputElement>('[name=selectedModels]')!.value = JSON.stringify([...set]);
     } else if (target.name === 'manualModel' || target.name === 'selectedModels') return;
     const state = this.state(form); invalidateDiagnostics(state);
-    if (['provider', 'baseUrl', 'auth', 'apiKey', 'apiKeyEnv', 'headers', 'id'].includes(target.name)) state.catalog = this.selected(form);
+    if (['provider', 'baseUrl', 'auth', 'apiKey', 'apiKeyEnv', 'headers', 'id'].includes(target.name)) { state.catalog = this.selected(form); state.catalogLoaded = false; }
     this.render(form);
   }
   addModel(form: HTMLFormElement): void {
@@ -121,7 +128,7 @@ export class ConnectionDiagnosticsUi {
       const result = await this.client.connectionDiagnostics({ ...draft, action, ...(action === 'probe' ? { projectId, models } : {}) }, controller.signal);
       if (!form.isConnected || !isCurrentDiagnostic(state, generation)) return;
       state.message = `${result.message} · ${result.latencyMs} ms`;
-      if (action === 'models' && result.models) state.catalog = result.models;
+      if (action === 'models' && result.ok && result.models) { state.catalog = result.models; state.catalogLoaded = true; }
       if (action === 'probe') state.results = result.results ?? [];
     } catch (error) { if (isCurrentDiagnostic(state, generation)) state.message = (error as Error).message; }
     finally {
