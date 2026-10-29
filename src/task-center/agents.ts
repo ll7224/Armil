@@ -5,7 +5,7 @@
  * - 没有任何合格 Agent → 给出原因，阶段保持就绪并在看板上展示原因（不会降级为高权限执行）；
  * - 有合格 Agent 但并发都已占满 → 本轮跳过，等待空闲。
  */
-import type { AgentConfig, AgentEngine, ModelConnection, ModelRoute, ProjectConfig } from './config.js';
+import type { AgentConfig, AgentEngine, ModelConnection, ModelPrice, ModelRoute, ProjectConfig } from './config.js';
 
 /** 挑选结果 */
 export type AgentPick =
@@ -62,7 +62,7 @@ export class AgentRegistry {
   private readonly projects: Map<string, ProjectConfig>;
   private readonly connections: Map<string, ModelConnection>;
 
-  constructor(agents: readonly AgentConfig[], projects: readonly ProjectConfig[], connections: readonly ModelConnection[] = [], private readonly env: NodeJS.ProcessEnv = process.env) {
+  constructor(agents: readonly AgentConfig[], projects: readonly ProjectConfig[], connections: readonly ModelConnection[] = [], private readonly env: NodeJS.ProcessEnv = process.env, private readonly prices: readonly ModelPrice[] = []) {
     this.agents = agents;
     this.projects = new Map(projects.map(project => [project.id, project]));
     this.connections = new Map(connections.map(connection => [connection.id, connection]));
@@ -76,8 +76,20 @@ export class AgentRegistry {
   connectionFor(agent: AgentConfig): ModelRoute | undefined {
     const connection = agent.connectionId ? this.connections.get(agent.connectionId) : undefined;
     if (!connection) return undefined;
-    const { id, provider, pricing, models: _models, ...upstream } = connection;
-    return { connectionId: id, provider, upstream: { ...upstream, headers: { ...upstream.headers } }, prices: pricing.map(price => ({ ...price })) };
+    const { id, provider, pricing, models: _models, name: _name, enabled, enabledModels, ...upstream } = connection;
+    const allowedModels = enabledModels === undefined && enabled !== false ? undefined : enabled !== false
+      ? [agent.model, ...(agent.smallModel ? [agent.smallModel] : [])].filter(model => enabledModels?.includes(model)) : [];
+    const prices = allowedModels === undefined ? pricing.map(price => ({ ...price })) : allowedModels.flatMap(model => {
+      const local = pricing.find(price => price.model === model);
+      const global = this.prices.find(price => price.provider === provider && price.model === model);
+      if (local) return [{ ...local }];
+      if (!global) return [];
+      const { provider: _provider, ...price } = global;
+      return [price];
+    });
+    return { connectionId: id, provider, upstream: { ...upstream, headers: { ...upstream.headers } }, prices,
+      ...(allowedModels === undefined ? {} : { pricesLocked: true }),
+      ...(allowedModels === undefined ? {} : { allowedModels }) };
   }
 
   /** 旧项目级用法仍由代理检查，不引入新的 Key 前置条件。 */
@@ -86,6 +98,12 @@ export class AgentRegistry {
     const connection = this.connections.get(agent.connectionId);
     if (!connection) return `Agent ${agent.id} 的连接 ${agent.connectionId} 未配置`;
     if (connection.provider !== agent.provider) return `Agent ${agent.id} 的连接 ${connection.id} 厂商不匹配`;
+    if (connection.enabled === false) return `Agent ${agent.id} 的供应商已停用`;
+    if (connection.enabledModels !== undefined) for (const model of [agent.model, ...(agent.smallModel ? [agent.smallModel] : [])]) {
+      if (!connection.enabledModels.includes(model)) return `Agent ${agent.id} 的模型 ${model} 未启用`;
+      if (!connection.pricing.some(price => price.model === model) && !this.prices.some(price => price.provider === agent.provider && price.model === model))
+        return `Agent ${agent.id} 的模型 ${model} 缺少单价，不能执行`;
+    }
     if (!this.env[connection.apiKeyEnv]) return `Agent ${agent.id} 的连接 ${connection.id} 缺少环境变量 ${connection.apiKeyEnv}`;
     return undefined;
   }

@@ -101,6 +101,7 @@ export interface StageTask {
   retryBase?: number;
   /** 最近一次认领该阶段的 Agent */
   agentId?: string;
+  retryAgentId?: string;
   /** 就绪却无法开始的原因（例如没有合适 Agent）；开始执行后清空 */
   waitingReason?: string;
   /** 完成时的输出 */
@@ -499,7 +500,7 @@ export type NewEscalation = Pick<Escalation, 'projectId' | 'workItemId' | 'stage
 export type TaskEvent =
   | { seq: number; type: 'work_item.created'; createdAt: string; payload: { workItem: WorkItem; stages: StageTask[] } }
   | { seq: number; type: 'work_item.updated'; createdAt: string; payload: { workItem: WorkItem } }
-  | { seq: number; type: 'stage_task.updated'; createdAt: string; payload: { stageTask: StageTask } }
+  | { seq: number; type: 'stage_task.updated'; createdAt: string; payload: { stageTask: StageTask; route?: { provider: string; model: string; engine: string; connectionId?: string } } }
   | { seq: number; type: 'escalation.updated'; createdAt: string; payload: { escalation: Escalation } }
   | { seq: number; type: 'gate.updated'; createdAt: string; payload: { gate: GateApproval } }
   | { seq: number; type: 'artifact.updated'; createdAt: string; payload: { artifact: ProductArtifact } }
@@ -508,7 +509,7 @@ export type TaskEvent =
   | { seq: number; type: 'project_plan.updated'; createdAt: string; payload: { plan: ProjectPlan } }
   | {seq:number;type:'project_suggestion.updated';createdAt:string;payload:{suggestion:ProjectSuggestion}}
   | { seq: number; type: 'candidate.updated'; createdAt: string; payload: { candidate: IssueCandidate } }
-  | { seq: number; type: 'work_item.controlled'; createdAt: string; payload: { workItemId: string; stageId: string; attempt: number; action: WorkItemControlAction; actor: string; note?: string } }
+  | { seq: number; type: 'work_item.controlled'; createdAt: string; payload: { workItemId: string; stageId: string; attempt: number; action: WorkItemControlAction; actor: string; note?: string; oldAgentId?: string; newAgentId?: string; route?: { provider: string; model: string; engine: string; connectionId?: string } } }
   | { seq: number; type: 'intake.updated'; createdAt: string; payload: { intake: IntakeState } };
 
 export type TaskEventType = TaskEvent['type'];
@@ -701,6 +702,7 @@ function toStageTask(row: Row): StageTask {
     attempts: row.attempts as number,
     ...(row.retry_base ? { retryBase: row.retry_base as number } : {}),
     ...(row.agent_id != null ? { agentId: row.agent_id as string } : {}),
+    ...(row.retry_agent_id != null ? { retryAgentId: row.retry_agent_id as string } : {}),
     ...(row.waiting_reason != null ? { waitingReason: row.waiting_reason as string } : {}),
     ...(row.result != null ? { result: row.result as string } : {}),
     ...(row.error != null ? { error: row.error as string } : {}),
@@ -820,7 +822,7 @@ export class TaskStore {
   }
 
   /** 执行器确认旧尝试已退出后调用；状态、审计事件与停止标记在同一事务提交。 */
-  controlWorkItem(workItemId: string, action: WorkItemControlAction, input: WorkItemControlInput, actor: string): WorkItem {
+  controlWorkItem(workItemId: string, action: WorkItemControlAction, input: WorkItemControlInput, actor: string, route?: { provider: string; model: string; engine: string; connectionId?: string }): WorkItem {
     const at = new Date(this.now()).toISOString();
     this.transaction(() => {
       const stage = this.blockedStage(workItemId, input);
@@ -829,8 +831,8 @@ export class TaskStore {
         if (reason) throw new WorkItemControlError(409, reason);
         const estimate = this.retryBudgetEstimate(stage);
         this.db.prepare(`UPDATE stage_tasks SET status = 'ready', owner = NULL, lease_expires_at = NULL, retry_base = attempts,
-          attention_reason = NULL, waiting_reason = NULL, error = NULL, result = NULL, retry_budget = ?, updated_at = ? WHERE id = ?`)
-          .run(estimate ? JSON.stringify(estimate) : null, at, stage.id);
+          attention_reason = NULL, waiting_reason = NULL, error = NULL, result = NULL, retry_budget = ?, retry_agent_id = ?, updated_at = ? WHERE id = ?`)
+          .run(estimate ? JSON.stringify(estimate) : null, input.agentId ?? null, at, stage.id);
         // 撤销未到期的 worktree 删除，并丢弃旧 diff 摘要，任务再次结束时按新提交重新登记
         this.db.prepare(`DELETE FROM cleanup_tasks WHERE work_item_id = ? AND kind = 'remove_worktrees' AND status = 'pending' AND due_at > ?`)
           .run(workItemId, at);
@@ -860,7 +862,8 @@ export class TaskStore {
         }
         this.stopWorkItem(workItemId, reason, at);
       }
-      this.appendEvent('work_item.controlled', { workItemId, stageId: stage.id, attempt: stage.attempts, action, actor, ...(input.note ? { note: input.note } : {}) }, at);
+      this.appendEvent('work_item.controlled', { workItemId, stageId: stage.id, attempt: stage.attempts, action, actor, ...(input.note ? { note: input.note } : {}),
+        ...(action === 'retry' && input.agentId ? { ...(stage.agentId ? { oldAgentId: stage.agentId } : {}), newAgentId: input.agentId, ...(route ? { route } : {}) } : {}) }, at);
     });
     return this.getWorkItem(workItemId)!;
   }
@@ -870,7 +873,7 @@ export class TaskStore {
    * 首次认领时把工作项从 pending 推进到 running。
    * @returns 认领后的阶段；未抢到返回 undefined
    */
-  claimStage(stageId: string, owner: string, leaseMs: number, agentId?: string): StageTask | undefined {
+  claimStage(stageId: string, owner: string, leaseMs: number, agentId?: string, route?: { provider: string; model: string; engine: string; connectionId?: string }): StageTask | undefined {
     const now = this.now();
     let claimed = false;
     this.transaction(() => {
@@ -878,15 +881,15 @@ export class TaskStore {
       if (!target || this.dependencyReason(target.workItemId)) return;
       const { changes } = this.db.prepare(`
         UPDATE stage_tasks
-        SET status = 'claimed', owner = :owner, lease_expires_at = :expires, agent_id = :agent,
+        SET status = 'claimed', owner = :owner, lease_expires_at = :expires, agent_id = :agent, retry_agent_id = NULL,
             waiting_reason = NULL, attempts = attempts + 1, updated_at = :at
-        WHERE id = :id AND ${CLAIMABLE}
+        WHERE id = :id AND ${CLAIMABLE} AND (retry_agent_id IS NULL OR retry_agent_id = :agent)
       `).run({ id: stageId, owner, expires: now + leaseMs, agent: agentId ?? null, now, at: new Date(now).toISOString() });
       claimed = changes === 1;
       if (!claimed) return;
       const at = new Date(now).toISOString();
       const stage = this.getStageTask(stageId)!;
-      this.appendEvent('stage_task.updated', { stageTask: stage }, at);
+      this.appendEvent('stage_task.updated', { stageTask: stage, ...(route ? { route } : {}) }, at);
       const { changes: started } = this.db.prepare(`
         UPDATE work_items SET status = 'running', updated_at = ? WHERE id = ? AND status = 'pending'
       `).run(at, stage.workItemId);

@@ -328,11 +328,11 @@ code, kbd, .mono { font-family: var(--font-data); font-variant-numeric: tabular-
 .plate-link { display: inline-flex; align-items: center; gap: 4px; font-size: 13px; color: var(--bay-ink-2); width: max-content; }
 .plate-note { display: grid; gap: 5px; font-size: 12.5px; color: var(--bay-ink-2); }
 .plate-note.is-inline { grid-template-columns: auto 90px; align-items: center; justify-content: start; gap: 10px; }
-.plate textarea, .plate input {
+.plate textarea, .plate input, .plate select {
   width: 100%; resize: vertical; padding: 8px 10px; border-radius: 4px;
   background: #25282c; border: 1px solid #40454b; color: var(--bay-ink); caret-color: var(--bay-ink);
 }
-.plate textarea:focus, .plate input:focus { outline: none; border-color: var(--bay-ink-2); }
+.plate textarea:focus, .plate input:focus, .plate select:focus { outline: none; border-color: var(--bay-ink-2); }
 .plate-questions { display: grid; gap: 10px; counter-reset: q; max-height: 40vh; overflow-y: auto; padding-right: 4px; }
 .plate-questions li { display: grid; gap: 5px; font-size: 13.5px; }
 .plate-questions label { color: #dfe2e5; }
@@ -360,6 +360,7 @@ code, kbd, .mono { font-family: var(--font-data); font-variant-numeric: tabular-
   border-radius: 4px; font-size: 13px; font-weight: 600; white-space: nowrap;
   transition: background-color 150ms var(--ease), border-color 150ms var(--ease), color 150ms var(--ease), opacity 150ms var(--ease);
 }
+.btn-ghost[hidden] { display: none; }
 .btn-grease { padding: 8px 18px; border: 0; background: var(--grease); color: var(--grease-on); }
 .btn-grease:hover:not(:disabled) { background: var(--grease-deep); }
 .btn-plate { padding: 7px 14px; border: 1px solid #4b5056; background: transparent; color: var(--bay-ink); }
@@ -423,6 +424,7 @@ button:disabled { opacity: 0.45; }
 .setup-scope { margin: 0; padding: 0; border: 0; display: grid; gap: 7px; }
 .setup-scope legend { padding: 0 0 5px; font-size: 12.5px; font-weight: 600; color: var(--ink-2); }
 .setup-check { display: flex; align-items: baseline; gap: 8px; font-size: 13px; }
+.setup-check[hidden] { display: none; }
 .setup-check input { accent-color: var(--ink); }
 .setup-project-options { display: flex; flex-wrap: wrap; gap: 8px 18px; padding-left: 20px; }
 .setup-check-action { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 10px; font-size: 12.5px; color: var(--ink-2); }
@@ -527,3 +529,7 @@ kbd { display: inline-block; min-width: 20px; padding: 0 5px; margin: 0 1px; bor
   .nav { flex-wrap:wrap; }
   .nav-main { order:1; flex-basis:100%; }
 }
+
+/* 保存期间锁定编辑区域，避免异步重绘覆盖未提交的输入。 */
+.setup-edit-fields { border: 0; padding: 0; margin: 0; min-width: 0; }
+.setup-edit-content { display: grid; gap: 14px; }

@@ -25,7 +25,7 @@ function attemptDir(t, stage = { id: 'stage', attempts: 1 }) {
   return dataDir;
 }
 
-function harness(t, { executor: supplied, budgetCheck = false } = {}) {
+function harness(t, { executor: supplied, budgetCheck = false, extraAgents = [], externalRuns = () => [], globalConcurrency = 1 } = {}) {
   const dir = mkdtempSync(join(tmpdir(), 'item-control-'));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   const file = join(dir, 'tc.db');
@@ -34,11 +34,11 @@ function harness(t, { executor: supplied, budgetCheck = false } = {}) {
   const store = new TaskStore(db);
   const project = { id: 'p', name: 'p', workspaceDir: dir, maxConcurrency: 1, budget: { limitUsd: 1 }, models: {} };
   const agent = { id: 'tester', role: 'tester', capabilities: ['test', 'report', 'product'], engine: 'claude-code', provider: 'anthropic', model: 'm', skills: [], projects: ['p'], maxConcurrency: 1 };
-  const registry = new AgentRegistry([agent], [project]);
+  const registry = new AgentRegistry([agent, ...extraAgents], [project]);
   const ledger = new BudgetLedger(db, { projects: [project], budget: {} });
   const executor = supplied ?? { run: async () => ({ output: 'ok' }), inspectInterrupted: async () => ({ kind: 'restart' }) };
   const makeScheduler = () => new TaskScheduler(store, executor, [project], {
-    owner: 'core', agents: registry, leaseMs: 90_000, pollIntervalMs: 20,
+    owner: 'core', agents: registry, leaseMs: 90_000, pollIntervalMs: 20, externalRuns, globalConcurrency,
     ...(budgetCheck ? { retryBlockedReason: (p, a) => ledger.retryBlockReason(p.id, a.provider) } : {}),
   });
   const scheduler = makeScheduler();
@@ -83,6 +83,41 @@ test('retry preserves task/history, is version-bound, and a restarted scheduler 
   assert.equal(c.store.getStageTask(stage.id).attempts, 2);
   assert.equal(c.store.getWorkItem(item.id).status, 'completed');
   assert.equal(c.store.listWorkItems().length, 1);
+});
+
+test('specified retry persists and claims only the chosen Agent after restart and busy wait', async t => {
+  const codex = { id:'codex',role:'Codex',capabilities:['test','report'],engine:'codex',provider:'openai',model:'new',skills:[],projects:['p'],maxConcurrency:1 };
+  let busy = true; const observed = [];
+  const c = harness(t, { extraAgents:[codex], globalConcurrency:2, externalRuns:()=>busy ? [{projectId:'p',agentId:'codex'}] : [],
+    executor:{run:async ({agent})=>{observed.push(agent.id);return {output:'ok'}},inspectInterrupted:async()=>({kind:'restart'})} });
+  c.project.maxConcurrency=2;
+  const {item,stage,input}=c.blocked(); const {client}=await c.api();
+  const controls=(await client.workItem(item.id)).controls;
+  assert.ok(controls.agents.some(agent=>agent.id==='codex' && !agent.reason));
+  const detail=WorkItemDetailSchema.parse(await client.controlWorkItem(item.id,'retry',{...input,agentId:'codex'}));
+  assert.equal(detail.stages[0].agentId,'tester'); assert.equal(detail.stages[0].retryAgentId,'codex');
+  assert.equal(c.store.claimStage(stage.id,'competitor',90000,'tester'),undefined);
+  const reopened=openDatabase(c.file).db;assert.equal(new TaskStore(reopened).getStageTask(stage.id).retryAgentId,'codex');reopened.close();
+  const restarted=c.makeScheduler();await restarted.tick();
+  assert.equal(c.store.getStageTask(stage.id).retryAgentId,'codex');assert.match(c.store.getStageTask(stage.id).waitingReason,/等待指定 Agent/);assert.deepEqual(observed,[]);
+  codex.model='changed-after-restart';
+  busy=false; await restarted.runUntilIdle();await restarted.stop();
+  assert.equal(observed[0],'codex');assert.equal(c.store.getStageTask(stage.id).retryAgentId,undefined);
+  const event=WorkItemEventsSchema.parse(await client.workItemEvents(item.id)).events.find(e=>e.type==='work_item.controlled');
+  assert.equal(event.payload.oldAgentId,'tester');assert.equal(event.payload.newAgentId,'codex');assert.deepEqual(event.payload.route,{engine:'codex',provider:'openai',model:'new'});
+  const claimed=WorkItemEventsSchema.parse(await client.workItemEvents(item.id)).events.find(e=>e.type==='stage_task.updated' && e.payload.route);
+  assert.equal(claimed.payload.stageTask.attempts,2);assert.equal(claimed.payload.route.model,'changed-after-restart');
+});
+
+test('specified retry refuses an ineligible Agent and checks the selected Agent budget', async t => {
+  const codex={id:'codex',role:'Codex',capabilities:['test'],engine:'codex',provider:'openai',model:'new',skills:[],projects:['p'],maxConcurrency:1};
+  const c=harness(t,{extraAgents:[codex],budgetCheck:true});const {item,stage,input}=c.blocked();
+  await assert.rejects(c.scheduler.controlWorkItem(item.id,'retry',{...input,agentId:'unknown'},'admin'),/不具备/);
+  c.ledger.block('p','openai','missing usage');
+  assert.match(c.scheduler.workItemControls(item.id).agents.find(agent=>agent.id==='codex').reason,/封禁/);
+  await assert.rejects(c.scheduler.controlWorkItem(item.id,'retry',{...input,agentId:'codex'},'admin'),/封禁/);
+  assert.equal(c.store.getStageTask(stage.id).status,'needs_attention');
+  await assert.rejects(c.scheduler.controlWorkItem(item.id,'stop',{...input,agentId:'codex'},'admin'),/不能指定/);
 });
 
 test('a manual retry restarts the automatic retry budget: the next interruption is inspected, not parked', async t => {

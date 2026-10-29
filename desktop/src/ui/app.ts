@@ -17,17 +17,17 @@ import { deleteToken, inTauri } from '../credentials.js';
 import { buildInbox, decisionWorkItem, urgentCount } from '../inbox.js';
 import { LiveBoard, type ConnectionState } from '../live-board.js';
 import { buildTimeline, type TimelineEntry } from '../timeline.js';
-import type { BoardItem, Conversation, GateAction, LocalCli, TaskEvent, ModelProvider, ProjectSummary, SetupChange, SetupSnapshot, WorkItemDetail } from '../types.js';
+import type { BoardItem, Conversation, GateAction, LocalCli, TaskEvent, ModelProvider, ProjectSummary, ProjectUsage, SetupChange, SetupSnapshot, WorkItemDetail } from '../types.js';
 import { blockedPlate, clearedPlate, intakePlate, looseSheet, plate, STATUS_NAMES, taskSheet, type PlateState } from './detail.js';
 import { callsign, esc, usd } from './dom.js';
 import { ICONS } from './icons.js';
 import { inboxStrip, miniStrip, taskStrip } from './strips.js';
-import { setupList, setupSheet, type SetupKind } from './setup.js';
+import { modelRefOptions, setupList, setupSheet, suggestProviderName, type SetupKind } from './setup.js';
 import { discussionLog, discussionSection } from './discussion.js';
 import {projectPlans} from './project-plans.js';
 import {inspectionForm,projectSuggestions} from './project-inspection.js';
 import { ConversationEditors, mergeDiscussionSnapshot, replyState, upsertMessage } from '../discussion.js';
-import { agentDraftForConnection, engineDraft, localImport, modelsForConnection, recommendRoles, ROLE_PRESETS, uniqueId, type SetupDraft } from '../local-setup.js';
+import { affectedAgents, agentDraftForConnection, engineDraft, localImport, modelsForConnection, recommendRoles, ROLE_PRESETS, smallModelChoice, uniqueId, type SetupDraft } from '../local-setup.js';
 
 type View = 'inbox' | 'tasks' | 'setup' | 'project';
 type Selection = { kind: 'task'; id: string } | { kind: 'decision'; key: string } | { kind: 'new' }
@@ -65,7 +65,7 @@ export class App {
   /** 紧凑模式下是否正在看详情（单栏时列表与详情二选一） */
   private stacked = false;
   private compact = matchMedia(COMPACT_QUERY).matches;
-  private details = new Map<string, { detail: WorkItemDetail; timeline?: { entries: TimelineEntry[]; truncated: boolean } }>();
+  private details = new Map<string, { detail: WorkItemDetail; timeline?: { entries: TimelineEntry[]; truncated: boolean }; usage?: ProjectUsage }>();
   private plates = new Map<string, PlateState & { workItemId?: string }>();
   private drawnPlate = '';
   private timers = new Map<string, ReturnType<typeof setTimeout>>();
@@ -74,6 +74,7 @@ export class App {
   private landed = false;
   private readonly root: HTMLElement;
   private setupData?: SetupSnapshot;
+  private setupCategory: Exclude<SetupKind, 'overview'> = 'connection';
   private setupError?: string;
   private localCli?: LocalCli[];
   /** 已打开过的任务的讨论区；data 缺省表示正在读取 */
@@ -369,7 +370,8 @@ export class App {
   private async loadDetail(id: string): Promise<void> {
     try {
       const [detail, history] = await Promise.all([this.client.workItem(id), this.client.workItemEvents(id)]);
-      this.details.set(id, { detail, timeline: { entries: buildTimeline(history.events), truncated: history.truncated } });
+      const usage = await this.client.usage(detail.projectId).catch(() => undefined);
+      this.details.set(id, { detail, timeline: { entries: buildTimeline(history.events), truncated: history.truncated }, ...(usage ? { usage } : {}) });
     } catch (error) {
       if (!this.details.has(id)) return this.renderPaneMessage('打不开这个任务', (error as Error).message);
     }
@@ -405,6 +407,8 @@ export class App {
     this.stacked = false;
     if (view === 'setup') {
       this.selection = { kind: 'setup', section: 'overview' };
+      const slot = this.root.querySelector<HTMLElement>('.sheet-slot');
+      if (slot) slot.innerHTML = '';
       void this.loadSetup();
     } else if (view === 'project') {
       const id = this.project ?? this.projects[0]?.id;
@@ -464,7 +468,9 @@ export class App {
         <button type="button" class="nav-item${this.view === 'inbox' ? ' is-active' : ''}" data-view="inbox">${ICONS.inbox}<span>待我决定</span>${urgent ? `<span class="badge">${urgent}</span>` : ''}</button>
         <button type="button" class="nav-item${this.view === 'tasks' ? ' is-active' : ''}" data-view="tasks">${ICONS.strips}<span>任务</span></button>
         <button type="button" class="nav-item${this.view === 'project' ? ' is-active' : ''}" data-view="project">${ICONS.strips}<span>项目对话</span></button>
-        <button type="button" class="nav-item${this.view === 'setup' ? ' is-active' : ''}" data-view="setup">${ICONS.settings}<span>接入</span></button>
+        <button type="button" class="nav-item${this.view === 'setup' && this.setupCategory === 'connection' ? ' is-active' : ''}" data-setup-category="connection">${ICONS.settings}<span>供应商</span></button>
+        <button type="button" class="nav-item${this.view === 'setup' && this.setupCategory === 'agent' ? ' is-active' : ''}" data-setup-category="agent">${ICONS.settings}<span>Agent</span></button>
+        <button type="button" class="nav-item${this.view === 'setup' && this.setupCategory === 'project' ? ' is-active' : ''}" data-setup-category="project">${ICONS.settings}<span>项目配置</span></button>
       </nav>
       <div class="nav-section">
         <h2 class="nav-label">项目</h2>
@@ -512,9 +518,10 @@ export class App {
       return;
     }
     if (this.view === 'setup') {
-      head.innerHTML = `<h1 class="bay-title">接入配置</h1><div class="bay-tools">${this.setupData?.restartRequired ? '<span class="setup-pending">待重启生效</span>' : ''}</div>`;
+      const title = this.setupCategory === 'connection' ? '供应商' : this.setupCategory === 'agent' ? 'Agent' : '项目配置';
+      head.innerHTML = `<h1 class="bay-title">${title}</h1><div class="bay-tools">${this.setupData?.restartRequired ? '<span class="setup-pending">待重启生效</span>' : ''}</div>`;
       body.classList.remove('is-flow');
-      body.innerHTML = setupList(this.setupData, this.localCli, this.setupError);
+      body.innerHTML = setupList(this.setupData, this.localCli, this.setupError, this.setupCategory);
       return;
     }
     const projectLabel = this.project ? ` · ${this.projectName(this.project)}` : '';
@@ -660,7 +667,7 @@ export class App {
         if (!this.discussions.has(selection.id)) void this.loadDiscussion(selection.id);
         const talk = this.discussions.get(selection.id);
         scroll.innerHTML = taskSheet(cached.detail, cached.timeline, this.projectName(cached.detail.projectId), { compact: this.compact, back,
-          discussion: discussionSection(selection.id, talk?.data, talk?.error) });
+          discussion: discussionSection(selection.id, talk?.data, talk?.error), usage: cached.usage });
         for (const details of scroll.querySelectorAll<HTMLDetailsElement>('details[data-key]')) details.open = open.has(details.dataset.key!);
         const messages = scroll.querySelector<HTMLElement>('.discussion-log');
         if (messages) messages.scrollTop = messages.scrollHeight;
@@ -810,7 +817,8 @@ export class App {
     this.root.addEventListener('input', event => {
       const target = event.target as HTMLInputElement;
       const connectionForm = target.closest<HTMLFormElement>('form[data-setup-form=connection]');
-      if (connectionForm) this.connectionDiagnostics.changed(connectionForm, target);
+      if (connectionForm && target.name === 'name') connectionForm.dataset.nameTouched = 'true';
+      if (connectionForm && target.name !== 'confirmImpact') { this.connectionDiagnostics.changed(connectionForm, target); this.updateProviderImpact(connectionForm); }
       if (target.name === 'repositoryUrl') {
         const result = target.closest('form')?.querySelector<HTMLElement>('[data-repo-result]');
         if (result) result.textContent = '';
@@ -822,17 +830,41 @@ export class App {
       const input = event.target as HTMLInputElement;
       if (event.key === 'Enter' && ['manualModel', 'modelSearch'].includes(input.name)) { event.preventDefault(); if (input.name === 'manualModel') this.connectionDiagnostics.addModel(input.closest<HTMLFormElement>('form')!); }
     });
-    this.root.addEventListener('change', event => {this.rememberEditor();this.onSetupChange(event.target as HTMLInputElement);});
+    this.root.addEventListener('change', event => {
+      const target = event.target as HTMLInputElement;
+      if (target.name === 'retryAgentId' && target.closest('[data-recovery]') && this.selection?.kind === 'task') {
+        const key = `control:${this.selection.id}`;
+        this.plates.set(key, { ...this.plates.get(key), retryAgentId: target.value || undefined });
+      }
+      this.rememberEditor();this.onSetupChange(target);
+    });
     this.root.addEventListener('toggle',()=>this.rememberEditor(),true);
     window.addEventListener('keydown', event => this.onKey(event));
   }
 
   private onSetupChange(target: HTMLInputElement | HTMLSelectElement): void {
+    const providerForm = target.closest<HTMLFormElement>('form[data-setup-form="connection"]');
+    if (providerForm) {
+      if (target.name === 'baseUrl') suggestProviderName(providerForm);
+      if (target.name === 'confirmImpact') return;
+      if (target.name === 'upgradeCatalog') {
+        const box = target as HTMLInputElement;
+        const selected = providerForm.querySelector<HTMLInputElement>('[name=selectedModels]')!;
+        if (box.checked) {
+          providerForm.dataset.legacySelection = selected.value;
+          selected.value = JSON.stringify([...new Set([...JSON.parse(selected.value), ...JSON.parse(box.dataset.upgradeModels ?? '[]')])]);
+        } else if (providerForm.dataset.legacySelection !== undefined) selected.value = providerForm.dataset.legacySelection;
+        this.connectionDiagnostics.changed(providerForm, { name: 'modelSearch' } as HTMLInputElement);
+      }
+      this.updateProviderImpact(providerForm);
+      return;
+    }
     const form = target.closest<HTMLFormElement>('form[data-setup-form="agent"]');
     if (!form || !this.setupData) return;
     const provider = form.querySelector<HTMLSelectElement>('select[name=provider]')!;
     const connection = form.querySelector<HTMLSelectElement>('select[name=connectionId]')!;
     const engine = form.querySelector<HTMLSelectElement>('select[name=engine]')!;
+    const modelRef = form.querySelector<HTMLSelectElement>('select[name=modelRef]')!;
     if (target.name === 'rolePreset') {
       const preset = ROLE_PRESETS.find(item => item.id === target.value);
       if (preset) {
@@ -859,11 +891,62 @@ export class App {
         const option = document.createElement('option'); option.value = model; return option;
       }));
     }
+    if (target.name === 'engine' || target.name === 'rolePreset') {
+      const previous = modelRef.value;
+      modelRef.innerHTML = modelRefOptions(this.setupData, engine.value as 'direct' | 'claude-code' | 'codex');
+      modelRef.value = previous;
+      const incompatibleLegacy = previous === 'legacy' && engine.value !== 'direct' &&
+        (engine.value === 'codex' ? provider.value !== 'openai' : provider.value !== 'anthropic');
+      if (incompatibleLegacy || modelRef.selectedOptions[0]?.disabled || modelRef.selectedIndex < 0) {
+        modelRef.value = '';
+        form.querySelector<HTMLElement>('[data-model-ref-status]')!.textContent = '执行引擎已更改，请重新选择兼容的供应商和模型。';
+      }
+    }
+    if (['modelRef', 'engine', 'rolePreset', 'catalogSmallModel'].includes(target.name)) {
+      const legacy = modelRef.value === 'legacy';
+      form.querySelector<HTMLElement>('[data-legacy-model]')!.hidden = !legacy;
+      const smallSection = form.querySelector<HTMLElement>('[data-catalog-small]')!;
+      smallSection.hidden = legacy || !modelRef.value || engine.value !== 'claude-code';
+      const small = form.querySelector<HTMLSelectElement>('select[name=catalogSmallModel]')!;
+      const oldSmall = small.value;
+      let selectedConnection;
+      if (modelRef.value && !legacy) {
+        const [connectionId] = JSON.parse(modelRef.value) as [string, string];
+        selectedConnection = this.setupData.connections.find(item => item.id === connectionId);
+      }
+      if (selectedConnection) {
+        provider.value = selectedConnection.provider;
+        const choice = smallModelChoice(oldSmall, selectedConnection.enabledModels ?? []);
+        small.replaceChildren(new Option('沿用主模型', ''), ...choice.models.map(model => new Option(`${model}${choice.unavailable && model === oldSmall ? '（未在当前供应商启用，请重新选择）' : ''}`, model)));
+        small.value = oldSmall;
+        const status = form.querySelector<HTMLElement>('[data-model-ref-status]')!;
+        status.textContent = [choice.unavailable ? '原小模型未在当前供应商启用，请重新选择小模型或选择沿用主模型。' : '',
+          selectedConnection.keyConfigured ? '' : '供应商尚未配置 Key；配置保存后不能执行。'].filter(Boolean).join(' ');
+      } else if (legacy) {
+        form.querySelector<HTMLElement>('[data-model-ref-status]')!.textContent = '旧版目录继续使用原有规则。';
+      }
+    }
+  }
+
+  private updateProviderImpact(form: HTMLFormElement): void {
+    const status = form.querySelector<HTMLElement>('[data-provider-impact]');
+    const confirmation = form.querySelector<HTMLElement>('[data-confirm-impact]');
+    if (!status || !confirmation || !this.setupData) return;
+    const input = new FormData(form);
+    const rule = form.dataset.catalogRule === 'enabled' || input.has('upgradeCatalog');
+    const models = rule ? JSON.parse(String(input.get('selectedModels') ?? '[]')) as string[] : undefined;
+    const affected = affectedAgents(this.setupData, form.dataset.expectedId ?? '', input.get('providerEnabled') !== 'false', models);
+    status.textContent = affected.length ? `保存后受影响的 Agent：${affected.map(agent => `${agent.role}（${agent.id}）`).join('、')}。重启后新尝试不可执行，已有绑定和在途尝试保留。` : '';
+    confirmation.hidden = affected.length === 0;
+    const checkbox = confirmation.querySelector<HTMLInputElement>('input');
+    if (checkbox) checkbox.checked = false;
   }
 
   private async onClick(event: Event): Promise<void> {
     const target = event.target as HTMLElement;
     const hit = <T extends HTMLElement>(selector: string) => target.closest<T>(selector);
+    const category = hit('[data-setup-category]');
+    if (category) { this.setupCategory = category.dataset.setupCategory as Exclude<SetupKind, 'overview'>; return this.setView('setup'); }
     const view = hit('[data-view]');
     if (view) return this.setView(view.dataset.view as View);
     const projectChat = hit('[data-project-chat]');
@@ -911,7 +994,7 @@ export class App {
       return;
     }
     const addModel = hit('[data-diagnostic-add]');
-    if (addModel) return this.connectionDiagnostics.addModel(addModel.closest<HTMLFormElement>('form')!);
+    if (addModel) { const form = addModel.closest<HTMLFormElement>('form')!; this.connectionDiagnostics.addModel(form); this.updateProviderImpact(form); return; }
     const setup = hit('[data-setup-open]');
     if (setup && this.setupData) return this.openSetup(setup.dataset.setupOpen as SetupKind, setup.dataset.setupId);
     const imported = hit('[data-setup-import]');
@@ -929,6 +1012,8 @@ export class App {
     }
     if (hit('[data-setup-continue]') && this.continueDraft) return this.openSetup('agent', undefined, this.continueDraft);
     if (hit('[data-setup-refresh]')) return this.loadSetup();
+    const reconcile = hit<HTMLButtonElement>('[data-setup-reconcile]');
+    if (reconcile) return this.reconcileConnectionCreation(reconcile.closest<HTMLFormElement>('form')!);
     if (hit('[data-setup-detect]')) return this.detectLocalCli();
     if (hit('[data-setup-check-repo]')) return this.checkSetupRepository(hit('[data-setup-check-repo]')!.closest<HTMLFormElement>('form')!);
     const project = hit('[data-project]');
@@ -1062,13 +1147,30 @@ export class App {
       let change: SetupChange;
       if (kind === 'connection') {
         change = readConnectionForm(form);
+        const affected = affectedAgents(this.setupData, form.dataset.expectedId ?? '', change.connection.enabled !== false, change.connection.enabledModels);
+        if (affected.length && !data.has('confirmImpact')) throw new Error('请确认受影响的 Agent 后保存。');
+        if (affected.length) change.confirmImpact = true;
+        if (mode === 'create') {
+          form.dataset.idempotencyKey ??= crypto.randomUUID();
+          change.idempotencyKey = form.dataset.idempotencyKey;
+        }
       } else if (kind === 'agent') {
         const scope = data.getAll('projectScope').map(String);
         const all = data.has('allProjects');
         if (!all && scope.length === 0) throw new Error('请选择至少一个项目，或选择全部项目。');
-        change = { kind, revision, ...identity, agent: { id: value('id'), role: value('role'), capabilities: value('capabilities').split(/[,，]/).map(s => s.trim()).filter(Boolean),
-          engine: value('engine') as 'direct' | 'claude-code' | 'codex', provider: value('provider') as ModelProvider, model: value('model'),
-          smallModel: value('smallModel') || null, connectionId: value('connectionId') || null, projects: all ? null : scope,
+        const modelRef = value('modelRef');
+        if (!modelRef) throw new Error('请选择供应商和模型，或选择沿用旧版配置。');
+        let selected = { provider: value('provider') as ModelProvider, model: value('model'), connectionId: value('connectionId') || null,
+          smallModel: value('smallModel') || null };
+        if (modelRef !== 'legacy') {
+          const [connectionId, model] = JSON.parse(modelRef) as [string, string];
+          const provider = this.setupData.connections.find(item => item.id === connectionId);
+          if (!provider) throw new Error('供应商不存在，请刷新后重试。');
+          selected = { provider: provider.provider, model, connectionId, smallModel: value('engine') === 'claude-code' ? value('catalogSmallModel') || null : null };
+        }
+        if (!selected.model) throw new Error('请填写模型 ID。');
+        change = { kind, revision, ...identity, catalogSelection: true, agent: { id: value('id'), role: value('role'), capabilities: value('capabilities').split(/[,，]/).map(s => s.trim()).filter(Boolean),
+          engine: value('engine') as 'direct' | 'claude-code' | 'codex', ...selected, projects: all ? null : scope,
           maxConcurrency: Number(value('maxConcurrency')) } };
       } else if (kind === 'project') {
         change = { kind, revision, ...identity, project: { id: value('id'), name: value('name'), workspaceDir: value('workspaceDir'),
@@ -1076,16 +1178,24 @@ export class App {
       } else return;
       submit.disabled = true;
       form.dataset.saving = 'true';
+      const fields = form.querySelector<HTMLFieldSetElement>('[data-setup-edit-fields]');
+      if (fields) fields.disabled = true;
       const updated = await this.client.saveSetup(change);
       this.setupData = updated;
       this.renderList();
       if (form.isConnected) {
-        const id = change.kind === 'connection' ? change.connection.id : change.kind === 'agent' ? change.agent.id : change.project.id;
+        const id = change.kind === 'connection' ? change.connection.id ?? updated.createdConnectionId : change.kind === 'agent' ? change.agent.id : change.project.id;
+        if (!id) throw new Error('供应商已保存，但核心没有返回其标识；请刷新配置后查看。');
         // 从本机导入的连接：保存后可接着用导入的模型添加 Agent（连接 ID 以实际保存的为准）
         const imported = change.kind === 'connection' && change.mode === 'create' && this.selection?.kind === 'setup' ? this.selection.draft?.agent : undefined;
         this.continueDraft = change.kind === 'connection' && change.mode === 'create'
           ? imported && imported.provider === change.connection.provider
             ? { agent: { ...imported, connectionId: id }, notes: [] } : agentDraftForConnection(updated, id) : undefined;
+        if (imported && this.continueDraft?.agent && change.kind === 'connection') {
+          const enabled = change.connection.enabled === false ? [] : change.connection.enabledModels ?? [];
+          if (!enabled.includes(imported.model)) { this.continueDraft.agent.model = ''; this.continueDraft.notes.push('导入的主模型未在供应商目录启用，请重新选择模型。'); }
+          if (imported.smallModel && !enabled.includes(imported.smallModel)) { this.continueDraft.agent.smallModel = undefined; this.continueDraft.notes.push('导入的小模型未在供应商目录启用，请重新选择小模型或沿用主模型。'); }
+        }
         const preferred = change.kind === 'connection' ? this.connectionDiagnostics.preferredModel(form) : undefined;
         if (this.connectionDiagnostics.hasProbeResults(form) && this.continueDraft?.agent) {
           this.continueDraft.agent.model = preferred ?? '';
@@ -1102,7 +1212,35 @@ export class App {
     } catch (error) {
       feedback.textContent = `未能保存：${(error as Error).message}`;
       feedback.classList.add('is-error'); feedback.hidden = false;
-    } finally { delete form.dataset.saving; submit.disabled = false; }
+      const reconcile = form.querySelector<HTMLButtonElement>('[data-setup-reconcile]');
+      if (reconcile && form.dataset.idempotencyKey) { reconcile.hidden = false; feedback.textContent += ' 如保存结果不确定，可检查上次保存结果，再继续编辑。'; }
+    } finally { delete form.dataset.saving; submit.disabled = false; const fields = form.querySelector<HTMLFieldSetElement>('[data-setup-edit-fields]'); if (fields) fields.disabled = false; }
+  }
+
+  private async reconcileConnectionCreation(form: HTMLFormElement): Promise<void> {
+    const key = form.dataset.idempotencyKey;
+    if (!key || form.dataset.saving === 'true') return;
+    const feedback = form.querySelector<HTMLElement>('.setup-feedback')!;
+    const button = form.querySelector<HTMLButtonElement>('[data-setup-reconcile]')!;
+    button.disabled = true;
+    try {
+      const snapshot = await this.client.connectionCreation(key);
+      if (!form.isConnected) return;
+      if (!snapshot.createdConnectionId) {
+        feedback.textContent = snapshot.revision === form.dataset.revision ? '核心未记录此创建请求；当前表单保留，可继续重试保存。'
+          : '核心未记录此创建请求，但配置已在别处更改；请刷新配置后重新创建。';
+      } else {
+        this.setupData = snapshot;
+        form.dataset.mode = 'edit'; form.dataset.expectedId = snapshot.createdConnectionId; form.dataset.revision = snapshot.revision;
+        this.selection = { kind: 'setup', section: 'connection', id: snapshot.createdConnectionId };
+        const heading = form.querySelector<HTMLElement>('.sheet-title'); if (heading) heading.textContent = '编辑供应商';
+        this.renderList(); button.hidden = true;
+        feedback.textContent = '供应商已保存；当前表单内容保留，可继续修改并保存。';
+      }
+      feedback.classList.remove('is-error'); feedback.hidden = false;
+    } catch (error) {
+      feedback.textContent = `无法检查保存结果：${(error as Error).message}`; feedback.classList.add('is-error'); feedback.hidden = false;
+    } finally { button.disabled = false; }
   }
 
   private async publish(form: HTMLFormElement): Promise<void> {
@@ -1195,6 +1333,7 @@ export class App {
     const controls = this.details.get(id)?.detail.controls;
     if (!controls) return;
     const note = form.querySelector<HTMLTextAreaElement>('textarea[name=note]')?.value.trim() || undefined;
+    const agentId = form.querySelector<HTMLSelectElement>('select[name=retryAgentId]')?.value || undefined;
     if (action === 'confirm-stop' || action === 'cancel-stop') {
       this.plates.set(key, { confirmStop: action === 'confirm-stop', note });
       this.renderPlate();
@@ -1202,10 +1341,10 @@ export class App {
     }
     if (action !== 'retry' && action !== 'stop') return;
     if ((action === 'retry' && !controls.retry) || (action === 'stop' && (!controls.stop || !this.plates.get(key)?.confirmStop))) return;
-    this.plates.set(key, { busy: true, note });
+    this.plates.set(key, { busy: true, note, retryAgentId: agentId });
     this.renderPlate();
     try {
-      const detail = await this.client.controlWorkItem(id, action, { stageId: controls.stageId, attempt: controls.attempt, note });
+      const detail = await this.client.controlWorkItem(id, action, { stageId: controls.stageId, attempt: controls.attempt, note, ...(action === 'retry' && agentId ? { agentId } : {}) });
       // 保留已加载的时间线，等 loadDetail 换成新的，避免详情里的时间线闪一下
       this.details.set(id, { ...this.details.get(id), detail });
       this.plates.set(key, { cleared: action === 'retry' ? '已重新排队，保留原任务历史' : '已停止工作项', workItemId: id });
@@ -1216,7 +1355,7 @@ export class App {
       await this.refreshDecisions();
       this.renderPlate();
     } catch (error) {
-      this.plates.set(key, { error: (error as Error).message, note });
+      this.plates.set(key, { error: (error as Error).message, note, retryAgentId: agentId });
       await this.loadDetail(id);
       this.renderPlate();
     }

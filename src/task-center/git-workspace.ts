@@ -11,7 +11,8 @@
  */
 import { execFile } from 'node:child_process';
 import { existsSync } from 'node:fs';
-import { lstat, mkdir, readdir, realpath, rm } from 'node:fs/promises';
+import { lstat, mkdir, readdir, realpath, rm, writeFile } from 'node:fs/promises';
+import { randomUUID } from 'node:crypto';
 import { join } from 'node:path';
 
 /** 执行 git 命令；失败时抛出带 stderr 的错误 */
@@ -34,6 +35,8 @@ export interface AttemptWorkspace {
   branch: string;
   /** 本次尝试开始时分支的提交；之后的提交即本次尝试的产物 */
   baseCommit: string;
+  /** 先前尝试的未提交文件保留位置，位于常规 worktree 清理目录之外。 */
+  recoveryPaths?: string[];
 }
 
 /** worktree 中的一个提交 */
@@ -114,13 +117,14 @@ export class GitWorkspaces {
     }
 
     await this.removeWorktreesOf(mirror, branch);
+    const recoveryPaths = await this.recoveryWorktrees(workItemId);
     const worktree = join(this.dataDir, 'worktrees', workItemId, attemptKey);
     await mkdir(join(this.dataDir, 'worktrees', workItemId), { recursive: true });
     await git(['worktree', 'add', '--quiet', worktree, branch], mirror);
     const baseCommit = (await git(['rev-parse', 'HEAD'], worktree)).trim();
     // git 在 .git 文件里记录的是解析符号链接后的真实路径（例如 macOS 的 /var → /private/var），
     // 容器必须按真实路径挂载，否则容器内的 git 找不到仓库
-    return { worktree: await realpath(worktree), mirror: await realpath(mirror), branch, baseCommit };
+    return { worktree: await realpath(worktree), mirror: await realpath(mirror), branch, baseCommit, ...(recoveryPaths.length ? { recoveryPaths } : {}) };
   }
 
   /** 本次尝试新增的提交（baseCommit 之后，按时间从旧到新） */
@@ -235,15 +239,46 @@ export class GitWorkspaces {
     return directorySize(join(this.dataDir, 'worktrees'));
   }
 
-  /** 移除检出了该分支的所有 worktree（上一次尝试留下的），并清理失效记录 */
-  private async removeWorktreesOf(mirror: string, branch: string): Promise<void> {
+  /** 恢复目录独立于自动删除和普通工作区限额，供管理员了解与处置。 */
+  async recoverySize(): Promise<number> {
+    return directorySize(join(this.dataDir, 'worktree-recovery'));
+  }
+
+  /** 即使上次在分离 HEAD 后崩溃，也能在新尝试记录中重新关联实际存在的恢复目录。 */
+  async recoveryWorktrees(workItemId: string): Promise<string[]> {
+    const dir = join(this.dataDir, 'worktree-recovery', workItemId);
+    if (!existsSync(dir)) return [];
+    const entries = await readdir(dir, { withFileTypes: true });
+    return entries.filter(entry => entry.isDirectory()).map(entry => join(dir, entry.name, 'worktree'))
+      .filter(path => existsSync(join(path, '.git'))).sort();
+  }
+
+  /** 旧 worktree 有未提交或忽略文件时移到清理范围之外并分离 HEAD；新尝试只从已提交基线开始。 */
+  private async removeWorktreesOf(mirror: string, branch: string): Promise<string[]> {
     const listing = await git(['worktree', 'list', '--porcelain'], mirror);
+    const recoveryPaths: string[] = [];
     let current: string | undefined;
     for (const line of listing.split('\n')) {
       if (line.startsWith('worktree ')) current = line.slice('worktree '.length);
-      if (line === `branch refs/heads/${branch}` && current) await git(['worktree', 'remove', '--force', current], mirror);
+      if (line === `branch refs/heads/${branch}` && current) {
+        const dirty = await git(['status', '--porcelain=v1', '--untracked-files=normal', '--ignored=matching'], current);
+        if (dirty.trim()) {
+          const workItemId = branch.slice('agent-os/'.length);
+          const recovery = join(this.dataDir, 'worktree-recovery', workItemId, randomUUID());
+          await mkdir(recovery, { recursive: true, mode: 0o700 });
+          const preserved = join(recovery, 'worktree');
+          const baseCommit = (await git(['rev-parse', 'HEAD'], current)).trim();
+          await writeFile(join(recovery, 'recovery.json'), JSON.stringify({ branch, baseCommit, originalWorktree: current, preservedWorktree: preserved, createdAt: new Date().toISOString() }, null, 2) + '\n', { mode: 0o600, flag: 'wx' });
+          await git(['worktree', 'move', current, preserved], mirror);
+          await git(['switch', '--detach'], preserved);
+          recoveryPaths.push(preserved);
+        } else {
+          await git(['worktree', 'remove', current], mirror);
+        }
+      }
     }
     await git(['worktree', 'prune'], mirror);
+    return recoveryPaths;
   }
 }
 

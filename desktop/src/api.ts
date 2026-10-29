@@ -49,6 +49,7 @@ export class CoreClient {
   }
 
   setup(): Promise<SetupSnapshot> { return this.request('/api/v1/setup'); }
+  connectionCreation(key: string): Promise<SetupSnapshot> { return this.request(`/api/v1/setup/connection-creations/${encodeURIComponent(key)}`); }
   saveSetup(change: SetupChange): Promise<SetupSnapshot> {
     return this.request('/api/v1/setup', { method: 'POST', body: JSON.stringify(change) });
   }
@@ -77,12 +78,12 @@ export class CoreClient {
     return this.request(`/api/v1/work-items/${encodeURIComponent(id)}/events`);
   }
 
-  controlWorkItem(id: string, action: 'retry' | 'stop', input: { stageId: string; attempt: number; note?: string }): Promise<WorkItemDetail> {
+  controlWorkItem(id: string, action: 'retry' | 'stop', input: { stageId: string; attempt: number; note?: string; agentId?: string }): Promise<WorkItemDetail> {
     return this.request(`/api/v1/work-items/${encodeURIComponent(id)}/${action}`, { method: 'POST', body: JSON.stringify(input) });
   }
 
   /** 项目用量；global 为所有项目合计，用于侧栏底部的累计花费 */
-  usage(projectId: string): Promise<{ spentUsd: number; global: { limitUsd: number | null; spentUsd: number } }> {
+  usage(projectId: string): Promise<import('./types.js').ProjectUsage> {
     return this.request(`/api/v1/projects/${encodeURIComponent(projectId)}/usage`);
   }
 

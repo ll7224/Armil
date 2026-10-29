@@ -42,6 +42,22 @@ test('probe requests use explicit project and transient key; selection edits inv
  assert.doesNotMatch(status.textContent,/fake-ui-key/);
 });
 
+test('new provider diagnostics do not require or send an internal ID', async t => {
+ const {form,values}=formFixture(t); delete values.id; values.name='我的供应商'; let request;
+ const ui=new ConnectionDiagnosticsUi({connectionDiagnostics:async input=>{request=input;return {ok:true,message:'ok',latencyMs:1,models:[]}}},()=>[]);
+ await ui.run(form,'models');
+ assert.equal(request.connection.name,'我的供应商'); assert.equal(request.connection.id,undefined);
+ const html=setupSheet('connection',data);
+ assert.match(html,/供应商名称/); assert.doesNotMatch(html,/name="id"/);
+});
+
+test('catalog selection stops at 500 models without discarding existing choices', t => {
+ const {form,values,status}=formFixture(t);const selected=Array.from({length:500},(_,index)=>`m${index}`);
+ values.selectedModels=JSON.stringify(selected);const target={name:'',value:'new-model',checked:true,matches:()=>true};
+ const ui=new ConnectionDiagnosticsUi({},()=>[]);ui.changed(form,target);
+ assert.equal(target.checked,false);assert.deepEqual(JSON.parse(values.selectedModels),selected);assert.match(status.textContent,/最多选择 500/);
+});
+
 test('selected model catalog is independent of pricing and guides Agent choices without changing legacy connections',()=>{
  const connection={id:'c',provider:'anthropic',apiKeyEnv:'KEY',models:['chosen','unpriced'],pricing:[{model:'chosen',inputPerMTok:1,outputPerMTok:2}],headers:{},keyConfigured:true,keySource:'managed'};
  const snapshot={...data,connections:[connection],pricing:[{provider:'anthropic',model:'other',inputPerMTok:1,outputPerMTok:2}]};
@@ -106,4 +122,22 @@ test('reservation overrun shows recovery immediately and requires confirmation w
  await ui.unblock(form);assert.equal(unblocks,0);
  confirmation.checked=true;ui.changed(form,{name:'confirmUnblock'});await ui.unblock(form);
  assert.equal(unblocks,1);assert.equal(probes,1);assert.equal(recovery.hidden,true);assert.match(status.textContent,/手动重新测试/);
+});
+
+test('refresh preserves selected models and marks only those absent from a successful catalog', async t => {
+ const {form,values,list}=formFixture(t); values.selectedModels='["m","manual"]'; let count=0;
+ const ui=new ConnectionDiagnosticsUi({connectionDiagnostics:async()=>{count++; return count===1 ? {ok:true,message:'ok',latencyMs:1,models:['m','new']} : {ok:false,message:'failed',latencyMs:1}}},()=>[]);
+ await ui.run(form,'models'); assert.deepEqual(JSON.parse(values.selectedModels),['m','manual']);
+ assert.match(list.innerHTML,/manual<small>[^<]*本次列表未返回/); assert.match(list.innerHTML,/value="new"(?! checked)/);
+ await ui.run(form,'models'); assert.match(list.innerHTML,/manual<small>[^<]*本次列表未返回/); assert.match(list.innerHTML,/value="new"/);
+ ui.changed(form,{name:'baseUrl',matches:()=>false}); assert.doesNotMatch(list.innerHTML,/本次列表未返回/);
+});
+
+test('imported models are visibly preselected and disabled legacy providers are labeled',()=>{
+ const draft={connection:{id:'local',provider:'anthropic'},agent:{id:'coder',role:'程序员',capabilities:['develop'],engine:'claude-code',provider:'anthropic',model:'main',smallModel:'small'},notes:[]};
+ const html=setupSheet('connection',data,undefined,draft);
+ assert.match(html,/value="main" checked/); assert.match(html,/value="small" checked/); assert.match(html,/data-setup-edit-fields/);
+ const c={id:'c',provider:'anthropic',apiKeyEnv:'KEY',pricing:[],headers:{},enabled:false,keyConfigured:true,keySource:'managed'};
+ const agent={...draft.agent,connectionId:'c'}; const snapshot={...data,connections:[c],agents:[agent]};
+ assert.match(setupSheet('agent',snapshot,'coder'),/已停用/);
 });

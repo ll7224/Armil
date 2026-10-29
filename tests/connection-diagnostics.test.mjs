@@ -69,6 +69,13 @@ test('both native protocols test from draft, settle the selected project and do 
   }
 });
 
+test('new anonymous provider cannot incur a diagnostic charge before it has a stable identity', async t=>{
+  let calls=0;const h=harness(t,{fetchImpl:async()=>{calls++;return json(modelResponse('anthropic'))}});
+  const draft=h.draft({connection:{provider:'anthropic',name:'新供应商',apiKeyEnv:'ENV_KEY'},action:'probe',projectId:'p',models:['m']});
+  await assert.rejects(h.service.run(draft),/先保存供应商/);
+  assert.equal(calls,0);assert.equal(h.ledger.summary('p').recent.length,0);
+});
+
 test('unpriced, project budget, global in-flight reservation and block deny before calling provider', async t=>{
   let calls=0;const h=harness(t,{limit:0.00001,fetchImpl:async()=>{calls++;return json({});}});
   assert.equal((await h.service.run(h.draft({action:'probe',projectId:'p',models:['unknown']}))).results[0].kind,'unpriced');
@@ -103,6 +110,8 @@ test('stored keys resolve without returning them; changed destination requires e
   await assert.rejects(h.service.run(ConnectionDiagnosticsSchema.parse({...edit,connection:{...edit.connection,baseUrl:'https://another.test'}})),/重新填写 Key/);
   await assert.rejects(h.service.run(h.draft({revision:'stale'})),error=>error.status===409);
   assert.ok(!JSON.stringify(h.setup.view()).includes(KEY));
+  await h.service.run(ConnectionDiagnosticsSchema.parse({...edit,action:'probe',projectId:'p',models:['m']}));
+  assert.equal(h.ledger.summary('p').recent[0].connectionId,'relay');
 });
 
 test('selected models survive saved setup and core reload; prior single-model Agent contract stays valid', async t=>{
@@ -239,4 +248,34 @@ test('legacy cache usage raises probe reservation before sending with only $0.01
    pricing:[{model:'m',inputPerMTok:2,outputPerMTok:10,cacheWritePerMTok:2.5,cacheWrite1hPerMTok:4}]}}));
  assert.equal(result.results[0].kind,'budget');assert.equal(calls,0);assert.equal(h.ledger.summary('p').recent.length,1);
  assert.equal(h.ledger.summary('p').reservedUsd,0);
+});
+
+test('desktop diagnostics show field and upstream authentication errors through the real management API', async t=>{
+  const {CoreClient}=await import('../desktop/src/api.ts');const {ConnectionDiagnosticsUi}=await import('../desktop/src/connection-diagnostics.ts');
+  let calls=0;const h=harness(t,{fetchImpl:async()=>{calls++;return json({error:KEY},401)}});
+  const tokens=new AdminTokenStore(h.db);const token=tokens.issue();
+  const server=createTaskCenterServer({store:new TaskStore(h.db),tokens,projects:h.config.projects,ledger:h.ledger,setup:h.setup,connectionDiagnostics:h.service});
+  await new Promise(resolve=>server.listen(0,'127.0.0.1',resolve));t.after(()=>{server.closeAllConnections();server.close()});
+  const Native=globalThis.FormData;globalThis.FormData=class {constructor(form){this.values=form.values}get(name){return this.values[name]??null}};t.after(()=>{globalThis.FormData=Native});
+  const values={provider:'anthropic',baseUrl:'not-a-url',apiKey:KEY,headers:'{}',pricing:'[]',selectedModels:'["manual"]',modelSearch:''};
+  const status={textContent:''},list={innerHTML:''};const form={values,dataset:{mode:'create',revision:h.setup.view().revision,catalogRule:'enabled'},isConnected:true,
+    querySelector(selector){if(selector==='[data-diagnostic-status]')return status;if(selector==='[data-diagnostic-list]')return list;
+      const name=/name=([^\]]+)/.exec(selector)?.[1];if(name)return {get value(){return values[name]??''},set value(value){values[name]=value}};return null},querySelectorAll(){return []}};
+  const ui=new ConnectionDiagnosticsUi(new CoreClient(`http://127.0.0.1:${server.address().port}`,token),()=>[]);
+  await ui.run(form,'models');assert.match(status.textContent,/有效的上游地址/);assert.equal(calls,0);
+  values.baseUrl='https://relay.test';values.apiKey='';await ui.run(form,'models');assert.match(status.textContent,/填写 API Key/);assert.equal(calls,0);
+  values.apiKey=KEY;await ui.run(form,'models');assert.match(status.textContent,/上游拒绝鉴权/);assert.equal(calls,1);assert.match(list.innerHTML,/value="manual" checked/);assert.doesNotMatch(status.textContent,/模型.*个/);assert.ok(!status.textContent.includes(KEY));
+});
+
+test('OpenAI model catalog handles the official unpaginated envelope and preserves compatible cursor support', async t => {
+  const officialCalls=[];
+  const official=harness(t,{provider:'openai',fetchImpl:async(url,init)=>{officialCalls.push({url,init});return json({object:'list',data:[{id:' gpt-one '},{id:'gpt-one'},{id:'gpt-two'}]})}});
+  const result=await official.service.run(official.draft());
+  assert.deepEqual(result.models,['gpt-one','gpt-two']);assert.equal(result.truncated,false);assert.equal(officialCalls.length,1);
+  assert.equal(officialCalls[0].url,'https://relay.test/v1/models');assert.equal(officialCalls[0].init.headers.authorization,`Bearer ${KEY}`);
+  assert.equal(official.ledger.summary('p').recent.length,0);assert.equal(existsSync(join(official.config.dataDir,'desktop-setup.json')),false);
+  const compatibleCalls=[];
+  const compatible=harness(t,{provider:'openai',fetchImpl:async(url)=>{compatibleCalls.push(url);return json(compatibleCalls.length===1?{data:[{id:'a'}],has_more:true,last_id:'a'}:{data:[{id:'b'}],has_more:false})}});
+  const paged=await compatible.service.run(compatible.draft());
+  assert.deepEqual(paged.models,['a','b']);assert.deepEqual(compatibleCalls,['https://relay.test/v1/models','https://relay.test/v1/models?after_id=a']);
 });

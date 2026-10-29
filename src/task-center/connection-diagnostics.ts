@@ -73,6 +73,7 @@ export class ConnectionDiagnostics {
   private async execute(input: ConnectionDiagnosticsInput, signal: AbortSignal): Promise<ConnectionDiagnosticsResult> {
     const { connection, apiKey } = this.deps.setup.resolveConnectionDraft(input);
     if (input.action !== 'probe') return this.catalog(connection, apiKey, input.action === 'models', signal);
+    if (input.mode === 'create' && !input.connection.id) throw new SetupError(400, '请先保存供应商，再进行可能计费的推理测试，以记录供应商归属');
     const projectId = input.projectId!;
     if (!this.deps.config.projects.some(project => project.id === projectId)) throw new SetupError(400, '项目尚未在核心生效，请重启后测试');
     if (this.busy.has(projectId)) throw new SetupError(409, '该项目正在测试模型，请等待本批完成');
@@ -82,7 +83,7 @@ export class ConnectionDiagnostics {
       const models = [...new Set(input.models!)];
       for (const model of models) {
         if (signal.aborted) break;
-        const result = await this.probe(connection, apiKey, projectId, model, signal);
+        const result = await this.probe(connection, apiKey, projectId, model, signal, input.mode === 'edit' ? connection.id : undefined);
         results.push(result);
         // 上游可能注入请求体中没有的缓存上下文；实费照实结算，但不能继续放大预留失准的批次。
         if (result.reservationExceeded) break;
@@ -113,7 +114,7 @@ export class ConnectionDiagnostics {
       try {
         const payload = JSON.parse(await readLimited(response, 512_000)) as { data?: Array<{ id?: unknown }>; has_more?: boolean; last_id?: unknown };
         if (!Array.isArray(payload.data)) throw new Error('invalid models');
-        for (const item of payload.data) if (typeof item?.id === 'string' && item.id.trim() && item.id.length <= 200 && !/[\u0000-\u001f\u007f]/.test(item.id) && !item.id.includes(apiKey)) ids.add(item.id);
+        for (const item of payload.data) if (typeof item?.id === 'string' && item.id.trim() && item.id.trim().length <= 200 && !/[\u0000-\u001f\u007f]/.test(item.id) && !item.id.includes(apiKey)) ids.add(item.id.trim());
         const more = payload.has_more === true;
         const truncated = more || ids.size > 500;
         if (!allPages || !more || ids.size >= 500) return { ok: true, kind: 'ok', message: allPages ? `获取到 ${Math.min(ids.size, 500)} 个模型；${truncated ? '列表已截断，可手填其他模型；' : ''}尚未验证推理能力` : '模型列表接口可访问，鉴权已接受；具体模型请另行测试',
@@ -126,7 +127,7 @@ export class ConnectionDiagnostics {
     return { ok: true, kind: 'ok', message: '已获取部分模型，列表被截断；仍可手填模型 ID', latencyMs: Date.now() - start, models: [...ids].slice(0, 500), truncated: true };
   }
 
-  private async probe(connection: ModelConnection, apiKey: string, projectId: string, model: string, parent: AbortSignal): Promise<ModelProbeResult> {
+  private async probe(connection: ModelConnection, apiKey: string, projectId: string, model: string, parent: AbortSignal, connectionId?: string): Promise<ModelProbeResult> {
     const start = Date.now(); const base = { model, latencyMs: 0 };
     // 永不把凭证误填进模型字段后的值返回给桌面。
     if (model.includes(apiKey)) return { ...base, model: '(无效模型 ID)', ok: false, kind: 'protocol', message: '模型 ID 包含凭证，请检查输入' };
@@ -142,7 +143,7 @@ export class ConnectionDiagnostics {
     const reserved = this.deps.ledger.reserve(projectId, reservedMicros);
     if (!reserved.ok) return { ...base, ok: false, kind: 'budget', message: reserved.reason };
     const signal = AbortSignal.any([parent, AbortSignal.timeout(this.deps.timeoutMs ?? 35_000)]);
-    const record = { projectId, provider: connection.provider, model };
+    const record = { projectId, ...(connectionId ? { connectionId } : {}), provider: connection.provider, model };
     let response: Response;
     try {
       response = await (this.deps.fetchImpl ?? fetch)(upstreamUrl(connection.baseUrl ?? DEFAULT_PROVIDER_BASE_URLS[connection.provider], anthropic ? '/v1/messages' : '/responses', ''),

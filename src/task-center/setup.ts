@@ -15,19 +15,20 @@ const money = z.number().positive().finite();
 const price = z.object({ model: name, inputPerMTok: money, outputPerMTok: money,
   cacheReadPerMTok: z.number().nonnegative().optional(), cacheWritePerMTok: z.number().nonnegative().optional(),
   cacheWrite1hPerMTok: z.number().nonnegative().optional() }).strict();
-export const SetupConnectionSchema = z.object({ id, provider: z.enum(['anthropic', 'openai']),
+export const SetupConnectionSchema = z.object({ id: id.optional(), name: name.optional(), provider: z.enum(['anthropic', 'openai']),
   baseUrl: z.string().url().nullable().optional(), auth: z.enum(['bearer', 'x-api-key']).nullable().optional(),
   apiKeyEnv: z.string().regex(/^[A-Z_][A-Z0-9_]*$/).optional(), headers: z.record(z.string(), z.string()).optional(),
-  pricing: z.array(price).optional(), models: z.array(name).max(500).optional() }).strict();
+  pricing: z.array(price).optional(), models: z.array(name).max(500).optional(), enabled: z.boolean().optional(),
+  enabledModels: z.array(name).max(500).optional() }).strict();
 export const SetupKeySchema = z.string().min(1).max(8192).regex(/^[^\r\n]+$/);
 export const ConnectionDraftSchema = z.object({ ...operation, revision: z.string().min(1), connection: SetupConnectionSchema,
-  apiKey: SetupKeySchema.optional() }).strict();
+  apiKey: SetupKeySchema.optional(), idempotencyKey: z.string().uuid().optional(), confirmImpact: z.boolean().optional() }).strict();
 export type ConnectionDraft = z.infer<typeof ConnectionDraftSchema>;
 export const SetupChangeSchema = z.discriminatedUnion('kind', [
   ConnectionDraftSchema.extend({ kind: z.literal('connection') }),
   z.object({ ...operation, revision: z.string().min(1), kind: z.literal('agent'), agent: z.object({ id, role: name, capabilities: z.array(name).min(1),
     engine: z.enum(['direct', 'claude-code', 'codex']), provider: z.enum(['anthropic', 'openai']), model: name,
-    smallModel: name.nullable().optional(), connectionId: id.nullable().optional(), projects: z.array(id).nullable().optional(), maxConcurrency: z.number().int().min(1).max(100).optional() }).strict() }).strict(),
+    smallModel: name.nullable().optional(), connectionId: id.nullable().optional(), projects: z.array(id).nullable().optional(), maxConcurrency: z.number().int().min(1).max(100).optional() }).strict(), catalogSelection: z.boolean().optional() }).strict(),
   z.object({ ...operation, revision: z.string().min(1), kind: z.literal('project'), project: z.object({ id, name, workspaceDir: name,
     limitUsd: money, repositoryUrl: z.string().trim().max(512), baseBranch: name, issuesEnabled: z.boolean().optional() }).strict() }).strict(),
 ]).meta({ id: 'SetupChange' });
@@ -86,6 +87,13 @@ export class SetupService {
     };
   }
 
+  /** 网络响应丢失后按创建请求标识查询结果；不返回密钥或原始请求。 */
+  creationStatus(key: string): ReturnType<SetupService['view']> & { createdConnectionId?: string } {
+    const { overlay } = this.current();
+    const created = overlay.connectionCreations?.[key];
+    return { ...this.view(), ...(created ? { createdConnectionId: created.id } : {}) };
+  }
+
   /** 草稿只在本次管理请求中使用；不保存 Key、不改变运行中 Agent 配置。 */
   resolveConnectionDraft(input: ConnectionDraft): { connection: ModelConnection; apiKey: string } {
     const { config, overlay, revision } = this.current();
@@ -94,11 +102,18 @@ export class SetupService {
     if (input.mode === 'edit' && (!old || input.expectedId !== old.id)) throw new SetupError(409, '编辑对象已变化，请刷新后重试');
     if (input.mode === 'create' && (old || input.expectedId)) throw new SetupError(409, '该连接 ID 已存在，请更换 ID 或编辑已有连接');
     const apiKeyEnv = input.connection.apiKeyEnv ?? old?.apiKeyEnv ?? 'SETUP_PROBE_KEY';
-    const candidate = { ...(input.mode === 'edit' ? old : {}), ...input.connection, apiKeyEnv };
+    const candidate = { ...(input.mode === 'edit' ? old : {}), ...input.connection, id: input.connection.id ?? 'draft', apiKeyEnv };
     if (candidate.baseUrl === null) delete candidate.baseUrl;
     if (candidate.auth === null) delete candidate.auth;
     const parsed = ModelConnectionSchema.safeParse(candidate);
-    if (!parsed.success) throw new SetupError(400, '连接地址、请求头或单价格式无效；地址不能包含凭证或查询参数');
+    if (!parsed.success) {
+      const fields = new Set(parsed.error.issues.map(issue => issue.path[0]));
+      const messages = [fields.has('baseUrl') ? '连接地址须为不含凭证、查询参数或片段的 HTTP(S) 地址' : '',
+        fields.has('headers') ? '请求头名称或值无效，且不能包含凭证类请求头' : '',
+        fields.has('pricing') ? '单价格式无效，请检查模型和价格' : '',
+        fields.has('models') || fields.has('enabledModels') ? '模型目录格式无效，请检查模型 ID 和数量' : ''].filter(Boolean);
+      throw new SetupError(400, messages.join('；') || '连接配置格式无效，请检查输入');
+    }
     if (!input.apiKey && !input.connection.apiKeyEnv && old && (old.provider !== parsed.data.provider || (old.baseUrl ?? '') !== (parsed.data.baseUrl ?? '')))
       throw new SetupError(400, '厂商或地址已变更，请重新填写 Key 或显式引用环境变量后检测');
     const apiKey = input.apiKey ?? overlay.secrets[apiKeyEnv] ?? this.env[apiKeyEnv];
@@ -107,8 +122,21 @@ export class SetupService {
     return { connection: parsed.data, apiKey };
   }
 
-  save(change: SetupChange): ReturnType<SetupService['view']> {
+  save(change: SetupChange): ReturnType<SetupService['view']> & { createdConnectionId?: string } {
     const { base, overlay, config, revision } = this.current();
+    if (change.kind === 'connection' && change.mode === 'create' && !change.connection.id) {
+      if (!change.idempotencyKey) throw new SetupError(400, '新建供应商需要创建请求标识');
+      if (!change.connection.name) throw new SetupError(400, '请填写供应商名称');
+      const request = JSON.stringify({ revision: change.revision, connection: change.connection });
+      const prior = overlay.connectionCreations?.[change.idempotencyKey];
+      if (prior) {
+        const saved = config.connections.find(connection => connection.id === prior.id);
+        if (prior.request !== request || prior.usedApiKey !== Boolean(change.apiKey) || !saved ||
+          (change.apiKey !== undefined && overlay.secrets[saved.apiKeyEnv] !== change.apiKey))
+          throw new SetupError(409, '创建请求标识已用于其他内容，请重新创建');
+        return { ...this.view(), createdConnectionId: prior.id };
+      }
+    }
     if (revision !== change.revision) throw new SetupError(409, '配置已在别处修改，请刷新后重试');
     const item = change.kind === 'connection' ? change.connection : change.kind === 'agent' ? change.agent : change.project;
     const items = change.kind === 'connection' ? config.connections : change.kind === 'agent' ? config.agents : config.projects;
@@ -117,12 +145,26 @@ export class SetupService {
     if (change.mode === 'edit' && (!change.expectedId || change.expectedId !== item.id)) throw new SetupError(400, '编辑时不能更改 ID');
     if (change.mode === 'edit' && !existing) throw new SetupError(404, '要编辑的配置不存在，请刷新后重试');
     const next: SetupOverlay = structuredClone(overlay);
+    let createdConnectionId: string | undefined;
     if (change.kind === 'connection') {
-      const old = config.connections.find(connection => connection.id === change.connection.id);
+      const connectionId = change.connection.id ?? `provider-${randomUUID()}`;
+      if (change.mode === 'create') createdConnectionId = connectionId;
+      const old = config.connections.find(connection => connection.id === connectionId);
+      if (old && (change.connection.enabled !== undefined || change.connection.enabledModels !== undefined)) {
+        const models = change.connection.enabledModels ?? old.enabledModels;
+        const enabled = change.connection.enabled ?? old.enabled;
+        const affected = config.agents.filter(agent => agent.connectionId === old.id &&
+          [agent.model, agent.smallModel].some(model => model && old.enabled && (old.enabledModels === undefined || old.enabledModels.includes(model)) &&
+            (!enabled || (models !== undefined && !models.includes(model)))));
+        if (affected.length && !change.confirmImpact) throw new SetupError(409, `此更改将影响 Agent：${affected.map(agent => agent.role).join('、')}；请确认后保存`);
+      }
+      if (old && Object.values(overlay.connectionCreations ?? {}).some(created => created.id === old.id) && !change.apiKey && !change.connection.apiKeyEnv &&
+        (old.provider !== change.connection.provider || (change.connection.baseUrl !== undefined && (old.baseUrl ?? '') !== (change.connection.baseUrl ?? ''))))
+        throw new SetupError(400, '接口类型或地址已变更，请重新填写 Key 或显式引用环境变量');
       let apiKeyEnv = change.connection.apiKeyEnv ?? old?.apiKeyEnv;
       if (change.apiKey) {
-        apiKeyEnv = managedKeyEnv(change.connection.id);
-        const collision = config.connections.some(connection => connection.id !== change.connection.id && connection.apiKeyEnv === apiKeyEnv)
+        apiKeyEnv = managedKeyEnv(connectionId);
+        const collision = config.connections.some(connection => connection.id !== connectionId && connection.apiKeyEnv === apiKeyEnv)
           || config.projects.some(project => Object.values(project.models).some(upstream => upstream?.apiKeyEnv === apiKeyEnv))
           || Boolean(this.env[apiKeyEnv] && !overlay.secrets[apiKeyEnv]);
         if (collision) throw new SetupError(409, '自动生成的密钥变量名已被其他配置使用，请使用已有环境变量名');
@@ -135,11 +177,29 @@ export class SetupService {
           || config.projects.some(project => Object.values(project.models).some(upstream => upstream?.apiKeyEnv === previousManaged));
         if (!shared) delete next.secrets[previousManaged];
       }
-      const entry = { ...old, ...change.connection, apiKeyEnv };
+      const entry = { ...old, ...change.connection, id: connectionId, apiKeyEnv,
+        ...(change.connection.enabledModels ? { enabledModels: [...new Set(change.connection.enabledModels)] }
+          : change.mode === 'create' && !change.connection.id ? { enabledModels: [] } : {}) };
       next.connections = next.connections.filter(item => item.id !== entry.id);
       next.connections.push(entry);
+      if (change.mode === 'create' && !change.connection.id && change.idempotencyKey) {
+        next.connectionCreations ??= {};
+        next.connectionCreations[change.idempotencyKey] = { id: connectionId,
+          request: JSON.stringify({ revision: change.revision, connection: change.connection }), usedApiKey: Boolean(change.apiKey) };
+      }
     } else if (change.kind === 'agent') {
       const old = config.agents.find(agent => agent.id === change.agent.id);
+      const connection = config.connections.find(item => item.id === change.agent.connectionId);
+      if (change.catalogSelection && connection && connection.enabledModels === undefined &&
+        (old?.connectionId !== connection.id || old.model !== change.agent.model || (old.smallModel ?? null) !== (change.agent.smallModel ?? null)))
+        throw new SetupError(400, '旧版连接需先升级为启用目录，才能新建或更改模型绑定');
+      if (connection?.enabledModels !== undefined) {
+        for (const [field, model] of [['model', change.agent.model], ['smallModel', change.agent.smallModel]] as const) {
+          if (!model || (old?.connectionId === connection.id && old[field] === model)) continue;
+          if (!connection.enabled || !connection.enabledModels.includes(model))
+            throw new SetupError(400, `供应商未启用模型 ${model}，无法新建绑定`);
+        }
+      }
       const entry = { ...old, ...change.agent };
       next.agents = next.agents.filter(item => item.id !== entry.id);
       next.agents.push(entry);
@@ -170,7 +230,7 @@ export class SetupService {
     // 检查后再次核对源文件，避免覆盖等待表单期间的外部改动。
     if (this.current().revision !== revision) throw new SetupError(409, '配置已在别处修改，请刷新后重试');
     writeSetupOverlay(this.active.dataDir, next);
-    return this.view();
+    return { ...this.view(), ...(createdConnectionId ? { createdConnectionId } : {}) };
   }
 
   async checkRepository(url: string): Promise<{ ok: boolean; message: string }> {

@@ -5,6 +5,7 @@ export interface WorkItemControlInput {
   stageId: string;
   attempt: number;
   note?: string;
+  agentId?: string;
 }
 export type WorkItemControlAction = 'retry' | 'stop';
 export class WorkItemControlError extends Error {
@@ -18,6 +19,7 @@ export interface WorkItemControls {
   reason?: string;
   /** 上一次操作没能确认旧 Worker 已退出的原因（例如 Docker 不可用）；按钮仍可用，恢复后再操作即可 */
   exitUnconfirmed?: string;
+  agents?: Array<{ id: string; role: string; engine: string; provider: string; model: string; connectionId?: string; reason?: string }>;
 }
 /** 工作项与阶段共用的「受阻」状态：待人处理或失败 */
 export const isBlockedStatus = (status: string) => status === 'needs_attention' || status === 'failed';

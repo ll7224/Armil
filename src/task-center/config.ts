@@ -55,6 +55,10 @@ export interface ModelRoute {
   provider: ModelProvider;
   upstream: ProjectUpstream;
   prices?: Array<Omit<ModelPrice, 'provider'>>;
+  /** 新目录尝试冻结选中模型的有效价格；缺项不能回退到重启后的全局价格。 */
+  pricesLocked?: boolean;
+  /** 新目录规则下，本尝试可使用的主模型及小模型；旧路由缺省保持原规则。 */
+  allowedModels?: string[];
 }
 
 /**
@@ -193,6 +197,8 @@ export type ModelPrice = z.infer<typeof PriceSchema>;
 /** Agent 可复用的连接；可为中转设置实际单价，未覆盖的模型沿用全局价格。 */
 export const ModelConnectionSchema = ProjectUpstreamSchema.extend({
   id: z.string().regex(/^[a-z0-9][a-z0-9-]*$/, '连接 id 只能包含小写字母、数字和连字符'),
+  name: z.string().trim().min(1).max(200).optional(),
+  enabled: z.boolean().default(true),
   provider: z.enum(MODEL_PROVIDERS),
   baseUrl: z.string().url().refine(value => {
     try {
@@ -203,6 +209,7 @@ export const ModelConnectionSchema = ProjectUpstreamSchema.extend({
   pricing: z.array(PriceSchema.omit({ provider: true })).default([]),
   /** 管理员选中的模型目录，仅用于推荐；旧 Agent 与手填模型仍按单价校验。 */
   models: z.array(z.string().trim().min(1).max(200)).max(500).optional(),
+  enabledModels: z.array(z.string().trim().min(1).max(200)).max(500).transform(models => [...new Set(models)]).optional(),
 }).strict();
 export type ModelConnection = z.infer<typeof ModelConnectionSchema>;
 
@@ -436,13 +443,13 @@ const TaskCenterConfigSchema = z.object({
       }
     }
     const hasPrice = (model: string) => connection?.pricing.some(price => price.model === model) || pricedModels.has(`${agent.provider}/${model}`);
-    if (!hasPrice(agent.model)) {
+    if (!hasPrice(agent.model) && connection?.enabledModels === undefined) {
       ctx.addIssue({ code: 'custom', path: at('model'), message: `Agent ${agent.id} 的模型 ${agent.provider}/${agent.model} 不在价格表中` });
     }
     if (agent.smallModel !== undefined) {
       if (agent.engine !== 'claude-code') {
         ctx.addIssue({ code: 'custom', path: at('smallModel'), message: `Agent ${agent.id} 的 smallModel 只对 claude-code 引擎有效` });
-      } else if (!hasPrice(agent.smallModel)) {
+      } else if (!hasPrice(agent.smallModel) && connection?.enabledModels === undefined) {
         ctx.addIssue({ code: 'custom', path: at('smallModel'), message: `Agent ${agent.id} 的小模型 ${agent.provider}/${agent.smallModel} 不在价格表中` });
       }
     }

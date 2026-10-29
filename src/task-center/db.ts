@@ -689,6 +689,9 @@ export const MIGRATIONS: ReadonlyArray<{ version: number; sql: string }> = [
     `,
   },
 
+  { version: 22, sql: `ALTER TABLE stage_tasks ADD COLUMN retry_agent_id TEXT;` },
+  { version: 23, sql: `ALTER TABLE model_usage ADD COLUMN connection_id TEXT; ALTER TABLE model_usage ADD COLUMN attempt INTEGER;` },
+
 ];
 
 /** 当前代码期望的结构版本 */

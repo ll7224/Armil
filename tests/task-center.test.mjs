@@ -118,6 +118,23 @@ test('migrating a database that already holds data backs it up first', t => {
   backup.close();
 });
 
+test('v22 ledger migration preserves costs and blocks without inventing provider attribution', t => {
+  const path=tempDbPath(t);const legacy=new DatabaseSync(path);
+  for(const migration of MIGRATIONS.filter(item=>item.version<=22)) legacy.exec(migration.sql);
+  legacy.exec(`PRAGMA user_version=22;
+    INSERT INTO model_usage (project_id,provider,model,status_code,input_tokens,output_tokens,cache_read_tokens,cache_write_tokens,cost_micros,metering,created_at) VALUES ('sandbox-a','anthropic','m',200,5,2,3,4,123,'metered','2026-01-01');
+    INSERT INTO model_blocks VALUES ('sandbox-a','anthropic','paused','2026-01-01');`);
+  legacy.close();
+  const {db,backupPath}=openDatabase(path);t.after(()=>db.close());
+  const backup=new DatabaseSync(backupPath);assert.equal(backup.prepare('PRAGMA user_version').get().user_version,22);backup.close();
+  const ledger=new BudgetLedger(db,{projects:[{...project,budget:{limitUsd:1}}],budget:{}});
+  assert.equal(ledger.summary('sandbox-a').spentUsd,0.000123);
+  assert.equal(ledger.summary('sandbox-a').recent[0].connectionId,undefined);
+  assert.equal(ledger.observedInputTokens('sandbox-a','anthropic','m'),12);
+  assert.equal(ledger.blockReason('sandbox-a','anthropic'),'paused');
+  assert.deepEqual(db.prepare('PRAGMA foreign_key_check').all(),[]);
+});
+
 test('a manually published work item runs claim → execute → complete through every stage', async t => {
   const { db } = openDatabase(tempDbPath(t));
   t.after(() => db.close());
@@ -672,4 +689,24 @@ test('an own claim whose lease lapsed without this core running it is recovered 
   now += leaseMs + 1;
   await runner.runUntilIdle();
   assert.equal(store.getStageTask(stage.id).status, 'completed');
+});
+
+test('v20 and v21 upgrades preserve escalation references, ledger and pre-migration backups', t => {
+ for (const version of [20,21]) {
+  const path=tempDbPath(t);const legacy=new DatabaseSync(path);
+  for (const migration of MIGRATIONS.filter(item=>item.version<=version)) legacy.exec(migration.sql);
+  legacy.exec(`PRAGMA user_version=${version};
+   INSERT INTO work_items (id,project_id,template,title,goal,status,created_at,updated_at) VALUES ('w','sandbox-a','standalone-test','title','goal','needs_attention','2026-01-01','2026-01-01');
+   INSERT INTO stage_tasks (id,work_item_id,seq,stage_key,capability,status,attempts,created_at,updated_at) VALUES ('s','w',0,'test','test','needs_attention',1,'2026-01-01','2026-01-01');
+   INSERT INTO escalations (id,project_id,work_item_id,stage_id,attempt,kind,subject,detail,status,created_at) VALUES ('e','sandbox-a','w','s',1,'network','example.test','detail','pending','2026-01-01');
+   INSERT INTO model_usage (project_id,work_item_id,stage_id,provider,model,status_code,input_tokens,output_tokens,cache_read_tokens,cache_write_tokens,cost_micros,metering,created_at) VALUES ('sandbox-a','w','s','anthropic','m',200,5,2,3,4,123,'metered','2026-01-01');
+   INSERT INTO model_blocks VALUES ('sandbox-a','anthropic','paused','2026-01-01');`);legacy.close();
+  const {db,backupPath}=openDatabase(path);t.after(()=>db.close());assert.ok(backupPath && existsSync(backupPath));
+  const backup=new DatabaseSync(backupPath);assert.equal(backup.prepare('PRAGMA user_version').get().user_version,version);assert.equal(backup.prepare('SELECT detail FROM escalations WHERE id=?').get('e').detail,'detail');backup.close();
+  assert.equal(db.prepare('PRAGMA user_version').get().user_version,LATEST_SCHEMA_VERSION);
+  const escalation=db.prepare('SELECT * FROM escalations WHERE id=?').get('e');assert.equal(escalation.work_item_id,'w');assert.equal(escalation.stage_id,'s');assert.equal(escalation.status,'pending');assert.equal(escalation.detail,'detail');
+  assert.deepEqual(db.prepare('PRAGMA foreign_key_check').all(),[]);assert.deepEqual(new Set(db.prepare('PRAGMA foreign_key_list(escalations)').all().map(row=>row.table)),new Set(['work_items','stage_tasks']));
+  const ledger=new BudgetLedger(db,{projects:[{...project,budget:{limitUsd:1}}],budget:{}});assert.equal(ledger.summary('sandbox-a').spentUsd,0.000123);assert.equal(ledger.observedInputTokens('sandbox-a','anthropic','m'),12);assert.equal(ledger.blockReason('sandbox-a','anthropic'),'paused');
+  const [usage]=ledger.summary('sandbox-a').recent;assert.equal(usage.connectionId,undefined);assert.equal(usage.attempt,undefined);assert.equal(usage.workItemId,'w');assert.equal(usage.stageId,'s');
+ }
 });
