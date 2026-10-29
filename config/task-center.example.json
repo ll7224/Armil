@@ -187,6 +187,22 @@
       "cacheReadPerMTok": 0.1,
       "cacheWritePerMTok": 2.5,
       "cacheWrite1hPerMTok": 4
+    },
+    {
+      "provider": "openai",
+      "model": "gpt-6.1-sol",
+      "inputPerMTok": 2,
+      "outputPerMTok": 10,
+      "cacheReadPerMTok": 0.1,
+      "cacheWritePerMTok": 2.5
+    },
+    {
+      "provider": "openai",
+      "model": "gpt-6.1-terra",
+      "inputPerMTok": 1,
+      "outputPerMTok": 5,
+      "cacheReadPerMTok": 0.05,
+      "cacheWritePerMTok": 1.25
     }
   ],
   "connections": [],

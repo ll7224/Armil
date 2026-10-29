@@ -22,6 +22,12 @@ const expectedPrices = [
   ['claude-sonnet-5-5', 2, 10, 0.1, 2.5, 4],
 ];
 
+/** 2026-10-29 OpenAI 官方定价页 Standard 档、短上下文：美元 / 百万 token；缓存写入取 30 分钟档。 */
+const expectedOpenAIPrices = [
+  ['gpt-6.1-sol', 2, 10, 0.1, 2.5, undefined],
+  ['gpt-6.1-terra', 1, 5, 0.05, 1.25, undefined],
+];
+
 const price = {
   provider: 'anthropic', model: 'claude-opus-5-5',
   inputPerMTok: 4, outputPerMTok: 20, cacheReadPerMTok: 0.2,
@@ -32,14 +38,16 @@ const parsePrice = value => parseTaskCenterConfig({
   projects: [{ id: 'p', name: 'P', workspaceDir: '.' }], pricing: [value],
 }, process.cwd()).pricing[0];
 
-test('example price table matches the supplied Claude prices without enabling the conditional Haiku tier', () => {
+test('example price table matches the official Claude and OpenAI prices without enabling the conditional Haiku tier', () => {
   const raw = JSON.parse(readFileSync(new URL('../config/task-center.example.json', import.meta.url), 'utf8'));
   // 示例的 OpenAI Agent 留有待填写的模型名；这里只验证价格表及其 schema。
   const config = parseTaskCenterConfig({ projects: [{ id: 'p', name: 'P', workspaceDir: '.' }], pricing: raw.pricing }, process.cwd());
-  assert.deepEqual(config.pricing.map(p => [
+  const rows = provider => config.pricing.filter(p => p.provider === provider).map(p => [
     p.model, p.inputPerMTok, p.outputPerMTok, p.cacheReadPerMTok, p.cacheWritePerMTok, p.cacheWrite1hPerMTok,
-  ]), expectedPrices);
-  assert.ok(config.pricing.every(p => p.provider === 'anthropic'));
+  ]);
+  assert.deepEqual(rows('anthropic'), expectedPrices);
+  assert.deepEqual(rows('openai'), expectedOpenAIPrices);
+  assert.equal(config.pricing.length, expectedPrices.length + expectedOpenAIPrices.length);
 });
 
 test('one-hour cache price is optional, nonnegative and survives config parsing', () => {
