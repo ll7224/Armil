@@ -100,7 +100,8 @@ export function workerCommand(
   if (agent.engine === 'codex') {
     const provider = 'agent_os';
     return [
-      'codex', 'exec', '--json', '--skip-git-repo-check',
+      // Worker 不使用插件；禁止 CLI 启动时同步插件目录触发无关外联和越界暂停。
+      'codex', '--disable', 'plugins', 'exec', '--json', '--skip-git-repo-check',
       '--sandbox', worker.codexSandbox,
       '--model', agent.model,
       '-c', 'approval_policy="never"',

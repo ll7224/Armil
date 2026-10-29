@@ -418,6 +418,7 @@ test('worker command never uses permission-bypass flags', () => {
     assert.ok(!command.some(arg => /dangerously|--yolo|bypassPermissions/.test(arg)), command.join(' '));
   }
   assert.deepEqual(claude.slice(claude.indexOf('--permission-mode'), claude.indexOf('--permission-mode') + 2), ['--permission-mode', 'dontAsk']);
+  assert.deepEqual(codex.slice(0, 4), ['codex', '--disable', 'plugins', 'exec']);
   assert.ok(codex.includes('model_providers.agent_os.base_url="http://h/openai/v1"'));
   assert.deepEqual(codex.slice(codex.indexOf('--sandbox'), codex.indexOf('--sandbox') + 2), ['--sandbox', 'workspace-write']);
   const env = workerEnv({ token: 'aos_px_t', anthropicBaseUrl: 'http://127.0.0.1:9999/anthropic', openaiBaseUrl: 'http://127.0.0.1:9999/openai/v1' }, 'agent-os-gateway');
