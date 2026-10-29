@@ -17,11 +17,12 @@ import { deleteToken, inTauri } from '../credentials.js';
 import { buildInbox, decisionWorkItem, urgentCount } from '../inbox.js';
 import { LiveBoard, type ConnectionState } from '../live-board.js';
 import { buildTimeline, type TimelineEntry } from '../timeline.js';
-import type { BoardItem, Conversation, GateAction, LocalCli, TaskEvent, ModelProvider, ProjectSummary, ProjectUsage, PublishAgentOptions, SetupChange, SetupSnapshot, WorkItemDetail } from '../types.js';
+import type { BoardItem, Conversation, GateAction, LocalCli, TaskEvent, ModelProvider, ProjectSummary, ProjectUsage, PublishAgentOptions, UsageOverview, SetupChange, SetupSnapshot, WorkItemDetail } from '../types.js';
 import { agentChoiceHtml, readAgentChoice } from '../agent-choice.js';
 import { blockedPlate, clearedPlate, intakePlate, looseSheet, plate, STATUS_NAMES, taskSheet, type PlateState } from './detail.js';
-import { callsign, esc, usd } from './dom.js';
+import { callsign, esc } from './dom.js';
 import { ICONS } from './icons.js';
+import { navCost, usagePanel } from './usage.js';
 import { inboxStrip, miniStrip, taskStrip } from './strips.js';
 import { modelRefOptions, setupList, setupSheet, suggestProviderName, type SetupKind } from './setup.js';
 import { discussionLog, discussionSection } from './discussion.js';
@@ -58,7 +59,8 @@ export class App {
   private reviewsError?: string;
   private projects: ProjectSummary[] = [];
   /** 全局用量（D21 只统计）：按官方价折算的费用与费用未知的调用次数分开展示，不混算 */
-  private spend?: { costUsd: number; unpricedCalls: number };
+  /** 用量总览（所有项目合计 + 各项目合计），侧栏底部按所选项目展示 */
+  private usage?: UsageOverview;
   private connection: ConnectionState = { kind: 'connecting' };
   private view: View = 'inbox';
   private tasksMode: 'list' | 'flow' = 'list';
@@ -360,12 +362,9 @@ export class App {
   }
 
   private async refreshUsage(): Promise<void> {
-    const first = this.projects[0];
-    if (!first) return;
     try {
-      const usage = await this.client.usage(first.id);
-      this.spend = { costUsd: usage.global.costUsd, unpricedCalls: usage.global.unpriced.calls };
-      this.renderStatus();
+      this.usage = await this.client.usageOverview();
+      this.renderNav();
     } catch {
       // 用量只是参考信息，取不到时不显示
     }
@@ -478,11 +477,12 @@ export class App {
       </nav>
       <div class="nav-section">
         <h2 class="nav-label">项目</h2>
-        <button type="button" class="nav-project${!this.project ? ' is-active' : ''}" data-project="">全部项目</button>
+        <button type="button" class="nav-project${!this.project ? ' is-active' : ''}" data-project=""><span class="nav-project-name">全部项目</span>${navCost(this.usage)}</button>
         ${this.projects.map(project => {
           const c = counts(project.id);
           return `<button type="button" class="nav-project${this.project === project.id ? ' is-active' : ''}" data-project="${esc(project.id)}">
             <span class="nav-project-name">${esc(project.name)}</span>
+            ${navCost(this.usage, project.id)}
             ${c.attention ? `<span class="pip pip-attention" title="${c.attention} 个待人处理">${c.attention}</span>` : ''}
             ${c.running ? `<span class="pip pip-live" title="${c.running} 个进行中">${c.running}</span>` : ''}
           </button>`;
@@ -492,7 +492,7 @@ export class App {
     this.renderStatus();
   }
 
-  /** 左栏底部：连接状态与累计花费；连接异常时同时在顶部显示一条状态带 */
+  /** 左栏底部：连接状态与所选项目的用量（费用、Token、缓存率）；连接异常时同时在顶部显示一条状态带 */
   private renderStatus(): void {
     const foot = this.root.querySelector<HTMLElement>('.nav-foot');
     if (!foot) return;
@@ -503,8 +503,7 @@ export class App {
       : '需要重新连接';
     foot.innerHTML = `
       <div class="conn conn-${state.kind}" title="${esc(state.kind === 'reconnecting' ? state.reason : this.client.baseUrl)}"><i class="conn-dot"></i><span>${esc(text)}</span></div>
-      <div class="spend" title="按官方价格表折算，只用于统计"><span>累计用量</span><span class="mono">${this.spend ? usd(this.spend.costUsd) : '—'}</span></div>
-      ${this.spend?.unpricedCalls ? `<div class="spend" title="模型不在官方价格表中，无法折算费用"><span>费用未知</span><span class="mono">${this.spend.unpricedCalls} 次调用</span></div>` : ''}
+      ${usagePanel(this.usage, this.project, this.project ? this.projectName(this.project) : '全部项目')}
       <button type="button" class="btn-ghost signout" data-signout title="从钥匙串删除令牌并断开">${ICONS.logout}<span>断开</span></button>`;
     const shell = this.root.querySelector<HTMLElement>('.shell');
     shell?.classList.toggle('is-offline', state.kind === 'reconnecting');

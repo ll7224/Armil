@@ -205,7 +205,7 @@ test('ready task explains why its specified retry is waiting', async () => {
 
 test('task detail distinguishes recent supplier attribution, unknown history and unknown cost', async () => {
   const {taskSheet}=await import('../desktop/src/ui/detail.ts');
-  const totals={calls:4,costUsd:0.1,unmeterableCalls:0,unpriced:{calls:1,inputTokens:9,outputTokens:1,cacheReadTokens:0,cacheWriteTokens:0}};
+  const totals={calls:4,costUsd:0.1,unmeterableCalls:0,tokens:{inputTokens:9,outputTokens:1,cacheReadTokens:0,cacheWriteTokens:0},unpriced:{calls:1,inputTokens:9,outputTokens:1,cacheReadTokens:0,cacheWriteTokens:0}};
   const usage={projectId:'p',...totals,global:totals,recent:[
     {projectId:'p',workItemId:'w1',stageId:'s',attempt:3,connectionId:'relay',provider:'openai',model:'relay-only',costUsd:null,metering:'metered',createdAt:T(0)},
     {projectId:'p',workItemId:'w1',stageId:'s',attempt:2,connectionId:'relay',provider:'openai',model:'gpt',costUsd:0.02,metering:'metered',createdAt:T(0)},
@@ -215,6 +215,23 @@ test('task detail distinguishes recent supplier attribution, unknown history and
   const html=taskSheet({...item(),stages:[],gates:[],escalations:[],artifacts:[]},{entries:[],truncated:false},'项目',{compact:false,back:false,usage});
   assert.match(html,/累计按官方价折算 \$0\.100000（只统计，不设上限）/);assert.match(html,/1 次调用的模型不在官方价格表中，费用未知/);assert.match(html,/费用未知（按用量）/);
   assert.doesNotMatch(html,/预留|预算/);assert.match(html,/供应商 relay/);assert.match(html,/尝试 2/);assert.match(html,/供应商 未知/);assert.match(html,/预估/);assert.doesNotMatch(html,/private/);
+});
+
+test('sidebar usage follows the selected project: cost, tokens and cache rate', async () => {
+  const {usagePanel,usageFor,cacheRate}=await import('../desktop/src/ui/usage.ts');
+  const totals=(cost,tokens,unpricedCalls=0)=>({calls:1,costUsd:cost,unmeterableCalls:0,tokens,unpriced:{calls:unpricedCalls,inputTokens:0,outputTokens:0,cacheReadTokens:0,cacheWriteTokens:0}});
+  const overview={global:totals(1.5,{inputTokens:1000,outputTokens:500,cacheReadTokens:8000,cacheWriteTokens:1000},2),
+    projects:[{projectId:'a',...totals(1.2,{inputTokens:500,outputTokens:200,cacheReadTokens:1500,cacheWriteTokens:0})}]};
+  const all=usagePanel(overview,undefined,'全部项目');
+  assert.match(all,/全部项目/);assert.match(all,/\$1\.50/);assert.match(all,/10\.5K/);assert.match(all,/80\.0%/);assert.match(all,/2 次调用/);
+  const a=usagePanel(overview,'a','项目 A');
+  assert.match(a,/项目 A/);assert.match(a,/\$1\.20/);assert.match(a,/2\.2K/);assert.match(a,/75\.0%/);assert.doesNotMatch(a,/<span>费用未知<\/span>/);
+  assert.equal(usageFor(overview,'none').calls,0,'a project without calls shows zero');
+  assert.equal(cacheRate(usageFor(overview,'none')),undefined);assert.match(usagePanel(overview,'none','空'),/缓存率<\/span><span class="mono">—/);
+  assert.match(usagePanel(undefined,undefined,'全部项目'),/费用<\/span><span class="mono">—/);
+  const {navCost}=await import('../desktop/src/ui/usage.ts');
+  assert.match(navCost(overview),/\$1\.50\+/,'total row marks unknown-cost calls with +');assert.match(navCost(overview),/另有 2 次调用费用未知/);
+  assert.match(navCost(overview,'a'),/>\$1\.20</);assert.match(navCost(overview,'none'),/>\$0\.00</);assert.equal(navCost(undefined,'a'),'');
 });
 
 test('stop requires confirmation and the control request retains the original task when selection changes', async t => {

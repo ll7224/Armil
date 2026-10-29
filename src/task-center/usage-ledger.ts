@@ -43,6 +43,8 @@ export interface TokenTotals {
 export interface UsageTotals {
   calls: number;
   costUsd: number;
+  /** 全部调用的 token 合计（含费用未知的调用），供展示总用量与缓存率 */
+  tokens: TokenTotals;
   /** 响应缺少用量、只能标记为无法计量的调用数 */
   unmeterableCalls: number;
   unpriced: TokenTotals & { calls: number };
@@ -54,6 +56,12 @@ export interface ProjectUsageSummary extends UsageTotals {
   global: UsageTotals;
   /** 最近的调用记录（新的在前） */
   recent: Array<Omit<UsageRecord, 'usage' | 'costMicros'> & NormalizedUsage & { costUsd: number | null; createdAt: string }>;
+}
+
+/** 用量总览：所有项目合计 + 各项目合计（只含有调用记录的项目） */
+export interface UsageOverview {
+  global: UsageTotals;
+  projects: Array<UsageTotals & { projectId: string }>;
 }
 
 /** 单次执行尝试的合计，供执行异常提醒判断 */
@@ -114,19 +122,35 @@ export class UsageLedger {
     return { projectId, ...this.totals(projectId), global: this.totals(), recent };
   }
 
+  /** 所有项目合计与各项目合计，供侧栏按所选项目展示 */
+  overview(): UsageOverview {
+    const rows = this.db.prepare(`SELECT project_id AS projectId, ${TOTALS_COLUMNS} FROM model_usage GROUP BY project_id ORDER BY project_id`)
+      .all() as Array<Record<string, number> & { projectId: string }>;
+    return { global: this.totals(), projects: rows.map(row => ({ projectId: row.projectId, ...totalsFromRow(row) })) };
+  }
+
   /** 用量合计；不传 projectId 时为全局 */
   private totals(projectId?: string): UsageTotals {
-    const sql = `SELECT COUNT(*) AS calls, COALESCE(SUM(cost_micros), 0) AS cost, COALESCE(SUM(metering = 'unmeterable'), 0) AS unmeterable,
-      COALESCE(SUM(cost_micros IS NULL), 0) AS unpricedCalls,
-      COALESCE(SUM(CASE WHEN cost_micros IS NULL THEN input_tokens END), 0) AS input,
-      COALESCE(SUM(CASE WHEN cost_micros IS NULL THEN output_tokens END), 0) AS output,
-      COALESCE(SUM(CASE WHEN cost_micros IS NULL THEN cache_read_tokens END), 0) AS cacheRead,
-      COALESCE(SUM(CASE WHEN cost_micros IS NULL THEN cache_write_tokens END), 0) AS cacheWrite
-      FROM model_usage${projectId ? ' WHERE project_id = ?' : ''}`;
+    const sql = `SELECT ${TOTALS_COLUMNS} FROM model_usage${projectId ? ' WHERE project_id = ?' : ''}`;
     const row = (projectId ? this.db.prepare(sql).get(projectId) : this.db.prepare(sql).get()) as Record<string, number>;
-    return {
-      calls: row.calls, costUsd: microsToUsd(row.cost), unmeterableCalls: row.unmeterable,
-      unpriced: { calls: row.unpricedCalls, inputTokens: row.input, outputTokens: row.output, cacheReadTokens: row.cacheRead, cacheWriteTokens: row.cacheWrite },
-    };
+    return totalsFromRow(row);
   }
+}
+
+/** 合计查询的列：调用数、已折算费用、全部 token，以及费用未知调用的 token */
+const TOTALS_COLUMNS = `COUNT(*) AS calls, COALESCE(SUM(cost_micros), 0) AS cost, COALESCE(SUM(metering = 'unmeterable'), 0) AS unmeterable,
+  COALESCE(SUM(input_tokens), 0) AS allInput, COALESCE(SUM(output_tokens), 0) AS allOutput,
+  COALESCE(SUM(cache_read_tokens), 0) AS allCacheRead, COALESCE(SUM(cache_write_tokens), 0) AS allCacheWrite,
+  COALESCE(SUM(cost_micros IS NULL), 0) AS unpricedCalls,
+  COALESCE(SUM(CASE WHEN cost_micros IS NULL THEN input_tokens END), 0) AS input,
+  COALESCE(SUM(CASE WHEN cost_micros IS NULL THEN output_tokens END), 0) AS output,
+  COALESCE(SUM(CASE WHEN cost_micros IS NULL THEN cache_read_tokens END), 0) AS cacheRead,
+  COALESCE(SUM(CASE WHEN cost_micros IS NULL THEN cache_write_tokens END), 0) AS cacheWrite`;
+
+function totalsFromRow(row: Record<string, number>): UsageTotals {
+  return {
+    calls: row.calls, costUsd: microsToUsd(row.cost), unmeterableCalls: row.unmeterable,
+    tokens: { inputTokens: row.allInput, outputTokens: row.allOutput, cacheReadTokens: row.allCacheRead, cacheWriteTokens: row.allCacheWrite },
+    unpriced: { calls: row.unpricedCalls, inputTokens: row.input, outputTokens: row.output, cacheReadTokens: row.cacheRead, cacheWriteTokens: row.cacheWrite },
+  };
 }

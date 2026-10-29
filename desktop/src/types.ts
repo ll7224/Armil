@@ -72,7 +72,17 @@ export interface ProjectUsage extends UsageTotals {
 /** 用量合计（D21 只统计、不限额）：costUsd 只含能按官方价折算的调用 */
 export interface UsageTotals {
   calls: number; costUsd: number; unmeterableCalls: number;
-  unpriced: { calls: number; inputTokens: number; outputTokens: number; cacheReadTokens: number; cacheWriteTokens: number };
+  /** 全部调用的 token 合计；inputTokens 只含未命中缓存的部分 */
+  tokens: TokenTotals;
+  unpriced: TokenTotals & { calls: number };
+}
+
+export interface TokenTotals { inputTokens: number; outputTokens: number; cacheReadTokens: number; cacheWriteTokens: number }
+
+/** 用量总览：所有项目合计 + 各项目合计（没有调用记录的项目不出现） */
+export interface UsageOverview {
+  global: UsageTotals;
+  projects: Array<UsageTotals & { projectId: string }>;
 }
 
 export interface Snapshot {

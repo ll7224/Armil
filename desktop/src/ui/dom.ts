@@ -35,6 +35,13 @@ export function usd(value: number): string {
   return `$${value.toFixed(2)}`;
 }
 
+/** token 数量：按千 / 百万缩写，如 12.3K、4.56M */
+export function tokenCount(value: number): string {
+  if (value >= 1_000_000) return `${(value / 1_000_000).toFixed(2)}M`;
+  if (value >= 1_000) return `${(value / 1_000).toFixed(1)}K`;
+  return String(value);
+}
+
 /** 长文本是否需要折叠 */
 export function isLong(text: string, lines = 6): boolean {
   return text.length > 280 || text.split('\n').length > lines;
