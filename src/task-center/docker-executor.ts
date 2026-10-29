@@ -14,6 +14,7 @@ import { createWriteStream, existsSync } from 'node:fs';
 import { mkdir, readFile, writeFile } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 import { createInterface } from 'node:readline';
+import { fileURLToPath } from 'node:url';
 import { gunzipSync } from 'node:zlib';
 import { ClaudeAdapter } from '../cli/claude-adapter.js';
 import { CodexAdapter } from '../cli/codex-adapter.js';
@@ -32,6 +33,13 @@ import {
 import { GitWorkspaces } from './git-workspace.js';
 import type { StageTask } from './store.js';
 import { READ_ONLY_WORKER_PROMPT_SUFFIX, WORKER_PROMPT_SUFFIX, workerCommand, workerEnv } from './worker-command.js';
+
+/**
+ * Codex Worker 的 seccomp 规则：Docker 默认规则加一条放行，供 Codex 内置的 bwrap 在容器里建 user namespace 沙箱。
+ * 默认规则不允许无 CAP_SYS_ADMIN 的进程建命名空间，Codex 执行任何工具命令都会失败。
+ * 由 docker 客户端在宿主机读取，src 与 dist 下的相对位置相同。
+ */
+export const CODEX_SECCOMP_PROFILE = fileURLToPath(new URL('../../docker/worker/seccomp-codex.json', import.meta.url));
 
 /** 一次尝试的落盘记录：重启后靠它找回容器与 worktree */
 export interface AttemptRecord {
@@ -172,6 +180,7 @@ export class DockerStageExecutor implements StageExecutor {
       command: this.commandFor(agent, prompt, this.options.worker, env.OPENAI_BASE_URL),
       memory: this.options.worker.memory,
       cpus: this.options.worker.cpus,
+      ...(agent.engine === 'codex' ? { securityOpts: [`seccomp=${CODEX_SECCOMP_PROFILE}`] } : {}),
     });
     return await this.follow(execution, record);
     } catch (error) {

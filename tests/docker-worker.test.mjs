@@ -11,7 +11,7 @@ import { AgentRegistry } from '../src/task-center/agents.ts';
 import { RoutingExecutor, claudeCodeModelEnv, createMockExecutor } from '../src/task-center/executor.ts';
 import { DirectStageExecutor } from '../src/task-center/classifier.ts';
 import { DockerCli } from '../src/task-center/docker.ts';
-import { DockerStageExecutor, readStageLog } from '../src/task-center/docker-executor.ts';
+import { CODEX_SECCOMP_PROFILE, DockerStageExecutor, readStageLog } from '../src/task-center/docker-executor.ts';
 import { ModelAccessRegistry } from '../src/task-center/model-proxy.ts';
 import { workerCommand, workerEnv } from '../src/task-center/worker-command.ts';
 import { parseTaskCenterConfig } from '../src/task-center/config.ts';
@@ -421,6 +421,7 @@ test('worker command never uses permission-bypass flags', () => {
   assert.deepEqual(codex.slice(0, 4), ['codex', '--disable', 'plugins', 'exec']);
   assert.ok(codex.includes('model_providers.agent_os.base_url="http://h/openai/v1"'));
   assert.deepEqual(codex.slice(codex.indexOf('--sandbox'), codex.indexOf('--sandbox') + 2), ['--sandbox', 'workspace-write']);
+  assert.ok(codex.includes('sandbox_workspace_write.network_access=true'), 'tool commands can reach the egress proxy');
   const env = workerEnv({ token: 'aos_px_t', anthropicBaseUrl: 'http://127.0.0.1:9999/anthropic', openaiBaseUrl: 'http://127.0.0.1:9999/openai/v1' }, 'agent-os-gateway');
   assert.equal(env.ANTHROPIC_BASE_URL, 'http://agent-os-gateway:7421/anthropic', 'host port is replaced by the fixed gateway port');
   assert.equal(env.HTTPS_PROXY, 'http://agent-os:aos_px_t@agent-os-gateway:7422');
@@ -577,4 +578,63 @@ test('manual retry after core restart stops an orphan worker before creating ano
   assert.equal(next.store.getStageTask(stage.id).attempts, 2);
   assert.equal(next.store.getWorkItem(item.id).status, 'completed');
   assert.ok(await readStageLog(h.data, stage, 1), 'old attempt log remains readable');
+});
+
+test('codex workers get the custom seccomp profile; claude-code workers keep the Docker default', async t => {
+  const dir = mkdtempSync(join(tmpdir(), 'seccomp-spec-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const specs = [];
+  const executor = new DockerStageExecutor({ dataDir: dir, worker,
+    workspaces: { prepare: async () => ({ worktree: dir, mirror: dir, branch: 'b', baseCommit: 'c' }) },
+    docker: { remove: async () => {}, runDetached: async spec => { specs.push(spec); throw new Error('stop after spec'); } }, commandFor: () => [] });
+  const agent = { id: 'a', role: 'r', capabilities: ['develop'], provider: 'openai', model: 'm', skills: [], maxConcurrency: 1 };
+  for (const [index, engine] of ['codex', 'claude-code'].entries()) {
+    await assert.rejects(executor.run({ stage: { id: `s${index}`, attempts: 1, stageKey: 'develop', capability: 'develop' },
+      workItem: { id: 'w', template: 'development', title: 't', goal: 'g' }, project: { id: 'p', workspaceDir: dir },
+      agent: { ...agent, engine }, modelAccess: { token: 't', anthropicBaseUrl: 'http://proxy/anthropic', openaiBaseUrl: 'http://proxy/openai/v1' } }), /stop after spec/);
+  }
+  assert.deepEqual(specs[0].securityOpts, [`seccomp=${CODEX_SECCOMP_PROFILE}`]);
+  assert.equal(specs[1].securityOpts, undefined);
+});
+
+test('the codex seccomp profile only adds the namespace and mount calls bwrap needs', () => {
+  const profile = JSON.parse(readFileSync(CODEX_SECCOMP_PROFILE, 'utf8'));
+  assert.equal(profile.defaultAction, 'SCMP_ACT_ERRNO');
+  const added = profile.syscalls.filter(rule => rule.comment?.startsWith('agent-os'));
+  assert.equal(added.length, 1);
+  assert.deepEqual(added[0], { ...added[0], names: ['clone', 'mount', 'pivot_root', 'umount2', 'unshare'], action: 'SCMP_ACT_ALLOW' });
+  assert.equal(added[0].includes, undefined, 'unconditional: the kernel still checks capabilities inside the new user namespace');
+  const allowedAnywhere = new Set(profile.syscalls.filter(rule => rule.action === 'SCMP_ACT_ALLOW' && !rule.includes?.caps).flatMap(rule => rule.names));
+  // 其他需要 CAP_SYS_ADMIN 的调用仍保持 Docker 默认的限制
+  for (const name of ['bpf', 'setns', 'fanotify_init', 'syslog', 'quotactl']) assert.ok(!allowedAnywhere.has(name), name);
+  const clone3 = profile.syscalls.find(rule => rule.names.includes('clone3') && rule.action === 'SCMP_ACT_ERRNO');
+  assert.equal(clone3?.errnoRet, 38, 'clone3 still returns ENOSYS so glibc falls back to the filtered clone');
+});
+
+test('inside the worker image codex can build its bwrap sandbox only with the custom profile, and isolation holds', needsDocker, () => {
+  const run = (options, script) => {
+    try {
+      return execFileSync('docker', ['run', '--rm', ...options, '--workdir', '/tmp', IMAGE, 'sh', '-c', script], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], timeout: 45_000 });
+    } catch (error) { return `${error.stdout ?? ''}${error.stderr ?? ''}`; }
+  };
+  const sandboxed = `timeout 20 codex sandbox -c 'sandbox_mode="workspace-write"' sh -c 'echo inside-ok; touch /etc/x 2>/dev/null && echo etc-writable || echo etc-blocked; touch /tmp/w && echo tmp-writable' 2>&1`;
+  assert.match(run([], sandboxed), /bwrap: No permissions to create a new namespace/, 'Docker default seccomp blocks bwrap');
+  const output = run(['--security-opt', `seccomp=${CODEX_SECCOMP_PROFILE}`], sandboxed);
+  assert.match(output, /inside-ok/);
+  assert.match(output, /etc-blocked/);
+  assert.match(output, /tmp-writable/);
+  // 容器自身（不在新建的 user namespace 里）仍不能挂载或建挂载命名空间
+  const outside = run(['--security-opt', `seccomp=${CODEX_SECCOMP_PROFILE}`],
+    'mount -t tmpfs none /mnt 2>/dev/null && echo mount-ok || echo mount-denied; unshare --mount true 2>/dev/null && echo unshare-ok || echo unshare-denied');
+  assert.match(outside, /mount-denied/);
+  assert.match(outside, /unshare-denied/);
+});
+
+test('codex sandboxed tool commands can open connections only with network access enabled', needsDocker, () => {
+  // 只用容器内回环，不依赖外网：断网时 Codex 沙箱连本机端口也不能连
+  const probe = flag => execFileSync('docker', ['run', '--rm', '--security-opt', `seccomp=${CODEX_SECCOMP_PROFILE}`, '--workdir', '/tmp', IMAGE, 'sh', '-c',
+    `node -e "require('http').createServer((q,r)=>r.end('ok')).listen(3124,'127.0.0.1')" & sleep 1; timeout 20 codex sandbox -c 'sandbox_mode="workspace-write"' ${flag} curl -sS --max-time 3 -o /dev/null -w 'code=%{http_code}' http://127.0.0.1:3124/ 2>&1; true`],
+  { encoding: 'utf8', timeout: 45_000 });
+  assert.doesNotMatch(probe(''), /code=200/);
+  assert.match(probe("-c 'sandbox_workspace_write.network_access=true'"), /code=200/);
 });

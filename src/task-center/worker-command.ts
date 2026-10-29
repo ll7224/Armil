@@ -103,6 +103,8 @@ export function workerCommand(
       // Worker 不使用插件；禁止 CLI 启动时同步插件目录触发无关外联和越界暂停。
       'codex', '--disable', 'plugins', 'exec', '--json', '--skip-git-repo-check',
       '--sandbox', worker.codexSandbox,
+      // 工具命令须经依赖代理装依赖；容器只接内部网络、出站只经代理白名单，不扩大网络边界
+      '-c', 'sandbox_workspace_write.network_access=true',
       '--model', agent.model,
       '-c', 'approval_policy="never"',
       '-c', `model_provider="${provider}"`,

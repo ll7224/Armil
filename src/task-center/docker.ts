@@ -44,6 +44,8 @@ export interface RunSpec {
   network?: string;
   memory?: string;
   cpus?: string;
+  /** 逐项转为 --security-opt；Codex Worker 用它指定自定义 seccomp 规则 */
+  securityOpts?: string[];
 }
 
 export class DockerCli {
@@ -111,6 +113,7 @@ export class DockerCli {
     if (spec.memory) args.push('--memory', spec.memory);
     if (spec.cpus) args.push('--cpus', spec.cpus);
     if (spec.network) args.push('--network', spec.network);
+    for (const option of spec.securityOpts ?? []) args.push('--security-opt', option);
     args.push(spec.image, ...spec.command);
     const result = await this.exec(args);
     if (result.code !== 0) throw new Error(`启动容器失败：${result.stderr.trim()}`);
