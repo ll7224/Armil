@@ -422,6 +422,7 @@ test('worker command never uses permission-bypass flags', () => {
   assert.ok(codex.includes('model_providers.agent_os.base_url="http://h/openai/v1"'));
   assert.deepEqual(codex.slice(codex.indexOf('--sandbox'), codex.indexOf('--sandbox') + 2), ['--sandbox', 'workspace-write']);
   assert.ok(codex.includes('sandbox_workspace_write.network_access=true'), 'tool commands can reach the egress proxy');
+  assert.ok(codex.indexOf('otel.metrics_exporter="none"') > codex.indexOf('exec'), 'metrics export is disabled after exec, where codex honours it');
   const env = workerEnv({ token: 'aos_px_t', anthropicBaseUrl: 'http://127.0.0.1:9999/anthropic', openaiBaseUrl: 'http://127.0.0.1:9999/openai/v1' }, 'agent-os-gateway');
   assert.equal(env.ANTHROPIC_BASE_URL, 'http://agent-os-gateway:7421/anthropic', 'host port is replaced by the fixed gateway port');
   assert.equal(env.HTTPS_PROXY, 'http://agent-os:aos_px_t@agent-os-gateway:7422');
@@ -638,3 +639,33 @@ test('codex sandboxed tool commands can open connections only with network acces
   assert.doesNotMatch(probe(''), /code=200/);
   assert.match(probe("-c 'sandbox_workspace_write.network_access=true'"), /code=200/);
 });
+
+test('a codex turn through the worker command makes no outbound request besides the model', needsDocker, async t => {
+  // 容器内起假的 Responses 接口与只记录目标主机的代理；任何非模型的外联都会出现在代理记录里
+  const dir = mkdtempSync(join(tmpdir(), 'codex-egress-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  writeFileSync(join(dir, 'fake.js'), `
+    const http = require('http'); const fs = require('fs');
+    const log = line => fs.appendFileSync('/tmp/hosts.log', line + '\\n');
+    const sse = (r, type, data) => r.write('event: ' + type + '\\ndata: ' + JSON.stringify({ type, ...data }) + '\\n\\n');
+    http.createServer((q, r) => { q.resume(); q.on('end', () => {
+      log('MODEL ' + q.url);
+      r.writeHead(200, { 'content-type': 'text/event-stream' });
+      sse(r, 'response.created', { response: { id: 'r' } });
+      sse(r, 'response.output_item.done', { output_index: 0, item: { id: 'm', type: 'message', role: 'assistant', status: 'completed', content: [{ type: 'output_text', text: 'done', annotations: [] }] } });
+      sse(r, 'response.completed', { response: { id: 'r', usage: { input_tokens: 1, input_tokens_details: { cached_tokens: 0 }, output_tokens: 1, output_tokens_details: { reasoning_tokens: 0 }, total_tokens: 2 } } });
+      r.end();
+    }); }).listen(9001);
+    const proxy = http.createServer((q, r) => { log('PROXY ' + q.url); r.writeHead(403); r.end(); });
+    proxy.on('connect', (q, c) => { log('PROXY ' + q.url); c.end('HTTP/1.1 403 Forbidden\\r\\n\\r\\n'); });
+    proxy.listen(8899);
+  `);
+  const agent = { id: 'a', role: 'r', capabilities: ['develop'], engine: 'codex', provider: 'openai', model: 'gpt-test', skills: [], maxConcurrency: 1 };
+  const command = workerCommand(agent, '回复 done', worker, 'http://127.0.0.1:9001/v1').map(arg => `'${arg.replaceAll("'", "'\\''")}'`).join(' ');
+  const output = execFileSync('docker', ['run', '--rm', '--security-opt', `seccomp=${CODEX_SECCOMP_PROFILE}`, '-v', `${dir}:/p:ro`, '--workdir', '/tmp',
+    '-e', 'HTTPS_PROXY=http://127.0.0.1:8899', '-e', 'HTTP_PROXY=http://127.0.0.1:8899', '-e', 'NO_PROXY=127.0.0.1,localhost', '-e', 'OPENAI_API_KEY=x', IMAGE, 'sh', '-c',
+    `node /p/fake.js & sleep 1; git init -q w && cd w && timeout 40 ${command} >/dev/null 2>&1; sleep 2; cat /tmp/hosts.log`], { encoding: 'utf8', timeout: 60_000 });
+  assert.match(output, /MODEL \/v1\/responses/);
+  assert.doesNotMatch(output, /PROXY/, output);
+});
+

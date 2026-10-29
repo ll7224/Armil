@@ -107,6 +107,8 @@ export function workerCommand(
       '-c', 'sandbox_workspace_write.network_access=true',
       '--model', agent.model,
       '-c', 'approval_policy="never"',
+      // 关闭 Codex 每轮结束后向 ab.chatgpt.com 上报的 OTLP 指标，避免无关外联触发越界暂停；须放在 exec 之后才生效
+      '-c', 'otel.metrics_exporter="none"',
       '-c', `model_provider="${provider}"`,
       '-c', `model_providers.${provider}.name="Agent OS 模型代理"`,
       '-c', `model_providers.${provider}.base_url="${openaiBaseUrl}"`,
