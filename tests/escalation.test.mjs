@@ -301,3 +301,47 @@ test('the failure reason names the request the admin rejected, not one closed al
   assert.equal(store.getStageTask(stage.id).error, '越界请求被拒绝：b.example（这个不行）');
   assert.deepEqual(store.listEscalations({ stageId: stage.id }).map(e => e.subject), ['a.example', 'b.example', 'c.example'], 'listed in creation order');
 });
+
+test('loopback false alarm is auditable and resumes only when other requests are resolved, without a network grant', async t => {
+  const { db, store } = database(t);
+  t.after(() => db.close());
+  const { item, stage } = runningStage(store, new ModelAccessRegistry());
+  const loop = store.openEscalation({ projectId: 'demo', workItemId: item.id, stageId: stage.id, attempt: 1, kind: 'network', subject: 'localhost' }).escalation;
+  const other = store.openEscalation({ projectId: 'demo', workItemId: item.id, stageId: stage.id, attempt: 1, kind: 'network', subject: 'example.com' }).escalation;
+  const fake = store.openEscalation({ projectId: 'demo', workItemId: item.id, stageId: stage.id, attempt: 1, kind: 'agent', subject: 'localhost' }).escalation;
+  assert.equal(store.dismissLoopbackEscalation(loop.id, '路由已修复'), undefined, 'cannot resume while claimed');
+  store.markNeedsAttention(stage.id, 'core', '等待批准');
+  assert.equal(store.dismissLoopbackEscalation(loop.id, '  '), undefined);
+  assert.equal(store.dismissLoopbackEscalation(other.id, '误报'), undefined);
+  assert.equal(store.dismissLoopbackEscalation(fake.id, '误报'), undefined);
+  const result = store.dismissLoopbackEscalation(loop.id, ' 回环路由已修复 ');
+  assert.equal(EscalationSchema.parse(result).status, 'dismissed');
+  assert.equal(result.decisionNote, '回环路由已修复');
+  assert.ok(result.decidedAt);
+  assert.equal(store.hasNetworkGrant(item.id, 'localhost'), false);
+  assert.equal(store.getStageTask(stage.id).status, 'needs_attention');
+  store.decideEscalation(other.id, 'approved');
+  store.decideEscalation(fake.id, 'approved');
+  assert.equal(store.getStageTask(stage.id).status, 'ready');
+  assert.equal(store.getWorkItem(item.id).status, 'running');
+  assert.equal(store.dismissLoopbackEscalation(loop.id, '再次处理'), undefined);
+});
+
+test('administrator API validates and records loopback dismissal', async t => {
+  const { db, store } = database(t); t.after(() => db.close());
+  const { item, stage } = runningStage(store, new ModelAccessRegistry());
+  const loop = store.openEscalation({ projectId: 'demo', workItemId: item.id, stageId: stage.id, attempt: 1, kind: 'network', subject: '127.0.0.1' }).escalation;
+  store.markNeedsAttention(stage.id, 'core', '等待批准');
+  const tokens = new AdminTokenStore(db); const admin = tokens.issue();
+  const server = createTaskCenterServer({ store, tokens, projects: [project], ledger: new BudgetLedger(db, { projects: [project], budget: {} }) });
+  const port = await listen(server); t.after(() => { server.closeAllConnections(); server.close(); });
+  const url = `http://127.0.0.1:${port}/api/v1/escalations/${loop.id}/dismiss-loopback`;
+  const post = (token, note) => fetch(url, { method: 'POST', headers: { authorization: `Bearer ${token}`, 'content-type': 'application/json' }, body: JSON.stringify({ note }) });
+  assert.equal((await post('invalid', '修复')).status, 401);
+  assert.equal((await post(admin, '')).status, 400);
+  const response = await post(admin, '回环路由已修复');
+  assert.equal(response.status, 200); assert.equal((await response.json()).status, 'dismissed');
+  assert.equal(store.hasNetworkGrant(item.id, '127.0.0.1'), false);
+  assert.equal(store.getStageTask(stage.id).status, 'ready');
+  assert.equal((await post(admin, '重复')).status, 409);
+});

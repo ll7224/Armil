@@ -151,7 +151,7 @@ export class CoreClient {
   }
 
   /** 批准或拒绝越界请求 */
-  decideEscalation(id: string, action: 'approve' | 'reject', note?: string): Promise<Escalation> {
+  decideEscalation(id: string, action: 'approve' | 'reject' | 'dismiss-loopback', note?: string): Promise<Escalation> {
     return this.request(`/api/v1/escalations/${encodeURIComponent(id)}/${action}`, { method: 'POST', body: JSON.stringify(note ? { note } : {}) });
   }
 }

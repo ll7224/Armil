@@ -261,7 +261,7 @@ export interface Escalation {
   /** network 为主机名；agent 为申请事项摘要；delivery 为检查发现（如「改动 CI 配置：路径」） */
   subject: string;
   detail?: string;
-  status: 'pending' | 'approved' | 'rejected';
+  status: 'pending' | 'approved' | 'rejected' | 'dismissed';
   /** 管理员批准或拒绝时的说明，会带进下一次尝试的提示词 */
   decisionNote?: string;
   createdAt: string;
@@ -1082,9 +1082,30 @@ export class TaskStore {
     return decided;
   }
 
+  /** 将回环代理误报作废并重试，不授予任何网络权限。必须记录原因。 */
+  dismissLoopbackEscalation(id: string, note: string): Escalation | undefined {
+    const reason = note.trim();
+    if (!reason) return undefined;
+    const at = new Date(this.now()).toISOString();
+    let dismissed: Escalation | undefined;
+    this.transaction(() => {
+      const current = this.getEscalation(id);
+      if (!current || current.status !== 'pending' || current.kind !== 'network'
+        || !['localhost', '127.0.0.1', '::1'].includes(current.subject.toLowerCase())) return;
+      const stage = this.getStageTask(current.stageId);
+      if (!stage || stage.status !== 'needs_attention' || stage.attempts !== current.attempt) return;
+      this.db.prepare("UPDATE escalations SET status = 'dismissed', decision_note = ?, decided_at = ? WHERE id = ? AND status = 'pending'")
+        .run(reason, at, id);
+      dismissed = this.getEscalation(id)!;
+      this.appendEvent('escalation.updated', { escalation: dismissed }, at);
+      this.settleEscalatedStage(stage, at);
+    });
+    return dismissed;
+  }
+
   /**
    * 处理因越界请求而暂停的阶段：本次尝试的请求全部有了决定后，
-   * 有任何拒绝 → 阶段与工作项失败；全部批准 → 阶段回到就绪、重新执行。还有待处理的请求时不动。
+   * 有任何拒绝 → 阶段与工作项失败；其余均批准或作废 → 阶段回到就绪、重新执行。还有待处理的请求时不动。
    * 必须在事务内、阶段处于 needs_attention 时调用。
    */
   private settleEscalatedStage(stage: StageTask, at: string): void {

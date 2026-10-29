@@ -341,3 +341,12 @@ test('provider address suggests a visible name only for untouched new forms', as
  const html=setupSheet('connection',data,undefined,{connection:{id:'internal-id',provider:'openai',baseUrl:'https://relay.example/v1'},notes:[]});
  assert.match(html,/data-suggested-name="relay\.example"/);assert.match(html,/name="name" value="relay\.example"/);assert.doesNotMatch(html,/name="name" value="internal-id"/);
 });
+
+test('dismissed loopback history remains distinct from a rejected escalation', async () => {
+ const {EscalationSchema,WorkItemEventsSchema}=await import('../src/task-center/api-contract.ts');
+ const escalation={id:'e',projectId:'p',workItemId:'w1',stageId:'s1',attempt:1,kind:'network',subject:'localhost',status:'dismissed',decisionNote:'回环已修复',createdAt:T(0),decidedAt:T(1)};
+ assert.equal(EscalationSchema.parse(escalation).status,'dismissed');
+ const event={seq:1,createdAt:T(1),type:'escalation.updated',payload:{escalation}};
+ assert.equal(WorkItemEventsSchema.parse({events:[event],truncated:false}).events[0].payload.escalation.status,'dismissed');
+ const [entry]=buildTimeline([event]);assert.match(entry.text,/标记误报并重试/);assert.doesNotMatch(entry.text,/拒绝/);assert.equal(entry.detail,'回环已修复');
+});

@@ -120,7 +120,7 @@ export const EscalationSchema = z.object({
   kind: z.enum(['network', 'agent', 'delivery', 'repair']).describe('network：依赖代理拒绝的域名；agent：Agent 主动申请；delivery：交付检查未通过；repair：自动修复达到上限'),
   subject: z.string().describe('network 为主机名；agent 为申请事项摘要；delivery 为检查发现'),
   detail: z.string().optional(),
-  status: z.enum(['pending', 'approved', 'rejected']),
+  status: z.enum(['pending', 'approved', 'rejected', 'dismissed']),
   decisionNote: z.string().optional(),
   createdAt: z.string(),
   decidedAt: z.string().optional(),

@@ -13,7 +13,7 @@ import type { GateAction, GateApproval, IntakeReport } from './types.js';
 export type Decision =
   | { kind: 'clarification'; id: string; workItemId: string; workItemTitle: string; title: string; questions: string[]; createdAt: string }
   | { kind: 'gate'; id: string; workItemId: string; workItemTitle: string; title: string; body: string; actions: GateAction[]; createdAt: string }
-  | { kind: 'escalation'; id: string; workItemId: string; workItemTitle: string; title: string; body: string; createdAt: string }
+  | { kind: 'escalation'; id: string; workItemId: string; workItemTitle: string; title: string; body: string; loopback: boolean; createdAt: string }
   | { kind: 'candidate'; id: string; projectId: string; title: string; body: string; url: string; score: number; createdAt: string }
   | {
     kind: 'intake'; id: string; projectId: string; title: string; body: string; createdAt: string;
@@ -78,7 +78,7 @@ export function toDecisions(pending: PendingDecisions, board: Board, projectName
     })),
     ...pending.escalations.map(escalation => ({
       kind: 'escalation' as const, id: escalation.id, workItemId: escalation.workItemId, workItemTitle: titleOf(escalation.workItemId),
-      title: `越界请求（${ESCALATION_KINDS[escalation.kind]}）：${escalation.subject}`, body: escalation.detail ?? '', createdAt: escalation.createdAt,
+      title: `越界请求（${ESCALATION_KINDS[escalation.kind]}）：${escalation.subject}`, body: escalation.detail ?? '', loopback: escalation.kind === 'network' && ['localhost', '127.0.0.1', '::1'].includes(escalation.subject.toLowerCase()), createdAt: escalation.createdAt,
     })),
   ];
   decisions.sort((a, b) => a.createdAt.localeCompare(b.createdAt));

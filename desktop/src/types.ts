@@ -170,7 +170,7 @@ export interface Escalation {
   kind: 'network' | 'agent' | 'delivery' | 'repair';
   subject: string;
   detail?: string;
-  status: 'pending' | 'approved' | 'rejected';
+  status: 'pending' | 'approved' | 'rejected' | 'dismissed';
   createdAt: string;
 }
 
