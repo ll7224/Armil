@@ -22,10 +22,10 @@ const expectedPrices = [
   ['claude-sonnet-5-5', 2, 10, 0.1, 2.5, 4],
 ];
 
-/** 2026-10-29 OpenAI 官方定价页 Standard 档、短上下文：美元 / 百万 token；缓存写入取 30 分钟档。 */
+/** 2026-10-29 OpenAI 官方定价页 Standard 档、短上下文：美元 / 百万 token；缓存写入为 30 分钟档，长时写入为 12 小时档。 */
 const expectedOpenAIPrices = [
-  ['gpt-6.1-sol', 2, 10, 0.1, 2.5, undefined],
-  ['gpt-6.1-terra', 1, 5, 0.05, 1.25, undefined],
+  ['gpt-6.1-sol', 2, 10, 0.1, 2.5, 5],
+  ['gpt-6.1-terra', 1, 5, 0.05, 1.25, 2.5],
 ];
 
 const price = {
@@ -116,3 +116,46 @@ test('legacy prices and usage retain their original cache-write billing', () => 
   assert.equal(costMicros({ ...usage, cacheWrite1hTokens: 80 }, { ...price, cacheWrite1hPerMTok: 0 }), 2200);
   assert.equal(costMicros(usage, { provider: 'anthropic', model: 'legacy', inputPerMTok: 4, outputPerMTok: 20 }), 6200);
 });
+
+/** gpt-6.1-terra 官方价：输入 1、输出 5、缓存读取 0.05、30 分钟写入 1.25、12 小时写入 2.5（美元 / 百万 token） */
+const terra = { provider: 'openai', model: 'gpt-6.1-terra', inputPerMTok: 1, outputPerMTok: 5, cacheReadPerMTok: 0.05, cacheWritePerMTok: 1.25, cacheWrite1hPerMTok: 2.5 };
+
+/** 按 OpenAI Prompt caching 文档的算法：普通输入 × 输入价 + 读取 × 读取价 + 30 分钟写入 × 1.25 倍 + 12 小时写入 × 2.5 倍（#92） */
+function officialOpenAICost({ input, cached, write30m, write12h, output }) {
+  const ordinary = input - cached - write30m - write12h;
+  return Math.ceil(ordinary * 1 + cached * 0.05 + write30m * 1 * 1.25 + write12h * 1 * 2.5 + output * 5);
+}
+
+test('OpenAI cache writes are split from ordinary input and priced by TTL, in JSON and fragmented SSE', () => {
+  // OpenAI 文档示例：12000 输入，其中 4000 读取、7000 写入（30 分钟 3000、12 小时 4000），普通输入 1000
+  const usage = { input_tokens: 12000, output_tokens: 100,
+    input_tokens_details: { cached_tokens: 4000, cache_write_tokens: 7000, cache_write_tokens_details: { ttl_30m_tokens: 3000, ttl_12h_tokens: 4000 } } };
+  const expected = { inputTokens: 1000, outputTokens: 100, cacheReadTokens: 4000, cacheWriteTokens: 7000, cacheWrite1hTokens: 4000 };
+  for (const streaming of [false, true]) {
+    const text = streaming
+      ? `data: ${JSON.stringify({ type: 'response.output_text.delta', delta: 'hi' })}\n\ndata: ${JSON.stringify({ type: 'response.completed', response: { usage } })}\n\n`
+      : JSON.stringify({ object: 'response', usage });
+    const meter = new UsageAccumulator('openai', streaming);
+    const bytes = new TextEncoder().encode(text);
+    for (let i = 0; i < bytes.length; i += 7) meter.push(bytes.slice(i, i + 7));
+    assert.deepEqual(meter.finish(), expected);
+    assert.equal(costMicros(meter.finish(), terra), officialOpenAICost({ input: 12000, cached: 4000, write30m: 3000, write12h: 4000, output: 100 }));
+    assert.equal(costMicros(meter.finish(), terra), 15450);
+  }
+});
+
+test('OpenAI writes without a TTL breakdown count as 30-minute writes; responses without write fields are unchanged', () => {
+  const meter = usage => { const m = new UsageAccumulator('openai', false); m.push(new TextEncoder().encode(JSON.stringify({ usage }))); return m.finish(); };
+  const total = meter({ input_tokens: 1000, output_tokens: 0, input_tokens_details: { cached_tokens: 200, cache_write_tokens: 300 } });
+  assert.deepEqual(total, { inputTokens: 500, outputTokens: 0, cacheReadTokens: 200, cacheWriteTokens: 300 });
+  assert.equal(costMicros(total, terra), officialOpenAICost({ input: 1000, cached: 200, write30m: 300, write12h: 0, output: 0 }));
+  // 只有明细、没有合计时由明细推出合计
+  assert.deepEqual(meter({ input_tokens: 1000, output_tokens: 0, input_tokens_details: { cached_tokens: 0, cache_write_tokens_details: { ttl_30m_tokens: 100, ttl_12h_tokens: 50 } } }),
+    { inputTokens: 850, outputTokens: 0, cacheReadTokens: 0, cacheWriteTokens: 150, cacheWrite1hTokens: 50 });
+  // 旧响应只有 cached_tokens：与改动前一致，写入为 0
+  assert.deepEqual(meter({ input_tokens: 1100, output_tokens: 50, input_tokens_details: { cached_tokens: 1000 } }),
+    { inputTokens: 100, outputTokens: 50, cacheReadTokens: 1000, cacheWriteTokens: 0 });
+  // 字段不一致（读写之和超过总输入）时普通输入不为负
+  assert.equal(meter({ input_tokens: 100, output_tokens: 0, input_tokens_details: { cached_tokens: 80, cache_write_tokens: 80 } }).inputTokens, 0);
+});
+

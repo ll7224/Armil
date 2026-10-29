@@ -15,7 +15,10 @@ export interface NormalizedUsage {
   cacheReadTokens: number;
   /** 所有 TTL 的缓存写入总量，保持账本与 API 的合计口径 */
   cacheWriteTokens: number;
-  /** 缓存写入总量中的 1 小时部分；仅在上游返回 TTL 明细时提供 */
+  /**
+   * 缓存写入总量中的长时部分：Anthropic 的 1 小时写入、OpenAI 的 12 小时写入，按 cacheWrite1hPerMTok 计价；
+   * 仅在上游返回 TTL 明细时提供
+   */
   cacheWrite1hTokens?: number;
 }
 
@@ -71,15 +74,29 @@ function anthropicUsage(raw: Json): Partial<NormalizedUsage> {
   };
 }
 
-/** OpenAI Responses usage：input_tokens 含缓存命中部分，需减去 cached_tokens 得到未缓存输入 */
+/**
+ * OpenAI Responses usage：input_tokens 是全部输入，含缓存读取（cached_tokens）与缓存写入（cache_write_tokens）。
+ * 普通输入 = input_tokens - cached_tokens - cache_write_tokens；写入可再拆为 ttl_30m_tokens / ttl_12h_tokens，
+ * 两者之和等于 cache_write_tokens。30 分钟写入按 cacheWritePerMTok、12 小时写入按 cacheWrite1hPerMTok 计价。
+ * 没有写入字段的旧响应按 0 写入处理，结果与原先一致。
+ */
 function openaiUsage(raw: Json): Partial<NormalizedUsage> {
   const input = num(raw.input_tokens);
-  const cached = num(obj(raw.input_tokens_details)?.cached_tokens) ?? 0;
+  const details = obj(raw.input_tokens_details);
+  const cached = num(details?.cached_tokens) ?? 0;
+  const ttl = obj(details?.cache_write_tokens_details);
+  const write30m = num(ttl?.ttl_30m_tokens);
+  const write12h = num(ttl?.ttl_12h_tokens);
+  // 没有合计时用明细推算；只给了其中一档时另一档按 0 计
+  const written = num(details?.cache_write_tokens)
+    ?? (write30m !== undefined || write12h !== undefined ? (write30m ?? 0) + (write12h ?? 0) : 0);
   return {
-    inputTokens: input === undefined ? undefined : Math.max(input - cached, 0),
+    // 字段不一致（读写之和超过总输入）时普通输入按 0 计，不出现负数
+    inputTokens: input === undefined ? undefined : Math.max(input - cached - written, 0),
     outputTokens: num(raw.output_tokens),
     cacheReadTokens: input === undefined ? undefined : cached,
-    cacheWriteTokens: 0,
+    cacheWriteTokens: input === undefined ? undefined : written,
+    ...(write12h !== undefined ? { cacheWrite1hTokens: write12h } : {}),
   };
 }
 

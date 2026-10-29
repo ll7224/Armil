@@ -39,14 +39,15 @@
 
 - 只录入 Standard 档。Batch / Flex（约半价）、Fast（约 2 倍）、Ultrafast 是其他调用模式，Worker 经普通 Responses 接口调用，按 Standard 计。
 - 定价页另有长上下文（Long）档位，当时页面静态内容未给出具体数字；价格表也不能按上下文长度选价，超长上下文的调用会按短上下文价格折算，可能偏低。
-- 配置里 `cacheReadPerMTok` 对应「缓存读取」，`cacheWritePerMTok` 对应「30 分钟写入」，12 小时写入不录。目前 OpenAI 响应只拆出缓存读取（`input_tokens_details.cached_tokens`），没有单独的缓存写入用量，写入部分按普通输入单价计入，`cacheWritePerMTok` 暂不生效。
+- 配置里 `cacheReadPerMTok` 对应「缓存读取」，`cacheWritePerMTok` 对应「30 分钟写入」，`cacheWrite1hPerMTok` 对应「12 小时写入」。
+- 按 [OpenAI Prompt caching 文档](https://developers.openai.com/api/docs/guides/prompt-caching)计费：`input_tokens` 是全部输入，普通输入 = `input_tokens - cached_tokens - cache_write_tokens`；`cache_write_tokens_details` 的 `ttl_30m_tokens`、`ttl_12h_tokens` 分别按 30 分钟、12 小时写入单价计。只有 `cache_write_tokens`、没有明细时按 30 分钟写入计；没有写入字段的旧响应写入按 0 计。
 - 同页的 `gpt-6-astra`、`gpt-6-luna` 未录入；需要时按同样方式补充。
 
 ## 缓存计费
 
 - `cacheReadPerMTok`：缓存读取单价。
 - `cacheWritePerMTok`：Anthropic 为 5 分钟缓存写入单价，OpenAI 为 30 分钟写入单价（见上）；上游只返回合计缓存写入量时，也沿用该单价。
-- `cacheWrite1hPerMTok`：1 小时缓存写入单价。上游返回 `usage.cache_creation.ephemeral_1h_input_tokens` 时，按此单价计算这部分 token，其余缓存写入按 `cacheWritePerMTok` 计算。账本仍展示所有 TTL 的缓存写入合计，金额按 TTL 分别计算。
+- `cacheWrite1hPerMTok`：长时缓存写入单价，Anthropic 为 1 小时写入，OpenAI 为 12 小时写入。上游返回 `usage.cache_creation.ephemeral_1h_input_tokens` 时，按此单价计算这部分 token，其余缓存写入按 `cacheWritePerMTok` 计算。账本仍展示所有 TTL 的缓存写入合计，金额按 TTL 分别计算。
 - 旧价格配置未填写 `cacheWrite1hPerMTok` 时，仍沿用原缓存写入单价。
 - 上游没有返回合计 `cache_creation_input_tokens` 时，用 5 分钟与 1 小时明细相加推出，缺的那一档按 0 计；合计小于 1 小时明细（字段不一致）时，合计至少按 1 小时部分计。两种情况都不会少算缓存写入。
 
