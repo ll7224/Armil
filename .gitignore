@@ -33,3 +33,4 @@ Thumbs.db
 # 7. 界面设计审查的截图与决策页数据（本地证据，不入库）
 desktop/.impeccable/review/
 desktop/.impeccable/questions/
+.gstack/
