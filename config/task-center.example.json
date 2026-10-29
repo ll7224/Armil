@@ -100,6 +100,23 @@
     },
     {
       "provider": "anthropic",
+      "model": "claude-haiku-5-5",
+      "inputPerMTok": 0.1,
+      "outputPerMTok": 0.5,
+      "cacheReadPerMTok": 0.01,
+      "cacheWritePerMTok": 0.125,
+      "cacheWrite1hPerMTok": 0.2,
+      "longContext": {
+        "thresholdTokens": 100000,
+        "inputPerMTok": 0.5,
+        "outputPerMTok": 2.5,
+        "cacheReadPerMTok": 0.05,
+        "cacheWritePerMTok": 0.625,
+        "cacheWrite1hPerMTok": 1
+      }
+    },
+    {
+      "provider": "anthropic",
       "model": "claude-opus-4-5-20251101",
       "inputPerMTok": 5,
       "outputPerMTok": 25,
@@ -195,7 +212,15 @@
       "outputPerMTok": 10,
       "cacheReadPerMTok": 0.1,
       "cacheWritePerMTok": 2.5,
-      "cacheWrite1hPerMTok": 5
+      "cacheWrite1hPerMTok": 5,
+      "longContext": {
+        "thresholdTokens": 272000,
+        "inputPerMTok": 4,
+        "outputPerMTok": 15,
+        "cacheReadPerMTok": 0.2,
+        "cacheWritePerMTok": 5,
+        "cacheWrite1hPerMTok": 10
+      }
     },
     {
       "provider": "openai",
@@ -204,7 +229,15 @@
       "outputPerMTok": 5,
       "cacheReadPerMTok": 0.05,
       "cacheWritePerMTok": 1.25,
-      "cacheWrite1hPerMTok": 2.5
+      "cacheWrite1hPerMTok": 2.5,
+      "longContext": {
+        "thresholdTokens": 272000,
+        "inputPerMTok": 2,
+        "outputPerMTok": 7.5,
+        "cacheReadPerMTok": 0.1,
+        "cacheWritePerMTok": 2.5,
+        "cacheWrite1hPerMTok": 5
+      }
     }
   ],
   "connections": [],

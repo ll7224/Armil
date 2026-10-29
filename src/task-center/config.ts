@@ -172,11 +172,8 @@ const ProjectSchema = z.object({
   }).default({}),
 });
 
-/** 官方价格表条目：单位为「美元 / 百万 token」，按厂商官方单价填写，不按中转价换算 */
-const PriceSchema = z.object({
-  provider: z.enum(MODEL_PROVIDERS),
-  /** 与请求体 model 字段完全一致的模型名 */
-  model: z.string().min(1),
+/** 一组单价：单位为「美元 / 百万 token」 */
+const PriceRatesSchema = z.object({
   /** 未命中缓存的输入单价 */
   inputPerMTok: z.number().positive(),
   /** 输出单价 */
@@ -187,6 +184,19 @@ const PriceSchema = z.object({
   cacheWritePerMTok: z.number().nonnegative().optional(),
   /** 长时缓存写入单价：Anthropic 为 1 小时写入，OpenAI 为 12 小时写入；缺省沿用 cacheWritePerMTok 的计价规则 */
   cacheWrite1hPerMTok: z.number().nonnegative().optional(),
+});
+export type PriceRates = z.infer<typeof PriceRatesSchema>;
+
+/** 官方价格表条目：单位为「美元 / 百万 token」，按厂商官方单价填写，不按中转价换算 */
+const PriceSchema = PriceRatesSchema.extend({
+  provider: z.enum(MODEL_PROVIDERS),
+  /** 与请求体 model 字段完全一致的模型名 */
+  model: z.string().min(1),
+  /**
+   * 长上下文档位（#93）：一次请求的输入 token 合计（含缓存读取与写入）超过 thresholdTokens 时，整次请求改用这组单价。
+   * 例如 Claude Haiku 5.5 超过 100,000、OpenAI gpt-6.1 系列超过 272,000。缺省表示不分档。
+   */
+  longContext: PriceRatesSchema.extend({ thresholdTokens: z.number().int().positive() }).strict().optional(),
 });
 export type ModelPrice = z.infer<typeof PriceSchema>;
 
