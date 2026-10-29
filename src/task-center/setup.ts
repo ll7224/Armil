@@ -3,7 +3,7 @@ import { readFileSync } from 'node:fs';
 import { randomUUID } from 'node:crypto';
 import { resolve } from 'node:path';
 import { z } from 'zod/v4';
-import type { BillingChange, TaskStore } from './store.js';
+import type { TaskStore } from './store.js';
 import type { CodeHost, RepoRef } from './code-host.js';
 import { ModelConnectionSchema, parseTaskCenterConfig, type ModelConnection, type TaskCenterConfig } from './config.js';
 import { managedKeyEnv, mergeSetupOverlay, readSetupOverlay, setupRevision, writeSetupOverlay, type SetupOverlay } from './setup-overrides.js';
@@ -11,15 +11,13 @@ import { managedKeyEnv, mergeSetupOverlay, readSetupOverlay, setupRevision, writ
 const id = z.string().regex(/^[a-z0-9][a-z0-9-]*$/).max(64);
 const name = z.string().trim().min(1).max(200);
 const operation = { mode: z.enum(['create', 'edit']), expectedId: id.optional() };
-const money = z.number().positive().finite();
-const price = z.object({ model: name, inputPerMTok: money, outputPerMTok: money,
-  cacheReadPerMTok: z.number().nonnegative().optional(), cacheWritePerMTok: z.number().nonnegative().optional(),
-  cacheWrite1hPerMTok: z.number().nonnegative().optional() }).strict();
+/** D21 起不再使用的字段：旧版桌面端仍可能发送，接受后在保存前丢弃（见 withoutRetired） */
+const retired = z.unknown().optional().describe('已不再使用（D21），会被忽略');
 export const SetupConnectionSchema = z.object({ id: id.optional(), name: name.optional(), provider: z.enum(['anthropic', 'openai']),
   baseUrl: z.string().url().nullable().optional(), auth: z.enum(['bearer', 'x-api-key']).nullable().optional(),
   apiKeyEnv: z.string().regex(/^[A-Z_][A-Z0-9_]*$/).optional(), headers: z.record(z.string(), z.string()).optional(),
-  pricing: z.array(price).optional(), models: z.array(name).max(500).optional(), enabled: z.boolean().optional(),
-  enabledModels: z.array(name).max(500).optional(), billing: z.enum(['metered', 'subscription']).optional() }).strict();
+  pricing: retired, models: z.array(name).max(500).optional(), enabled: z.boolean().optional(),
+  enabledModels: z.array(name).max(500).optional(), billing: retired }).strict();
 export const SetupKeySchema = z.string().min(1).max(8192).regex(/^[^\r\n]+$/);
 export const ConnectionDraftSchema = z.object({ ...operation, revision: z.string().min(1), connection: SetupConnectionSchema,
   apiKey: SetupKeySchema.optional(), idempotencyKey: z.string().uuid().optional(), confirmImpact: z.boolean().optional() }).strict();
@@ -30,10 +28,21 @@ export const SetupChangeSchema = z.discriminatedUnion('kind', [
     engine: z.enum(['direct', 'claude-code', 'codex']), provider: z.enum(['anthropic', 'openai']), model: name,
     smallModel: name.nullable().optional(), connectionId: id.nullable().optional(), projects: z.array(id).nullable().optional(), maxConcurrency: z.number().int().min(1).max(100).optional() }).strict(), catalogSelection: z.boolean().optional() }).strict(),
   z.object({ ...operation, revision: z.string().min(1), kind: z.literal('project'), project: z.object({ id, name, workspaceDir: name,
-    limitUsd: money, repositoryUrl: z.string().trim().max(512), baseBranch: name, issuesEnabled: z.boolean().optional(),
-    subscriptionMetering: z.boolean().optional() }).strict(), confirmImpact: z.boolean().optional() }).strict(),
+    limitUsd: retired, repositoryUrl: z.string().trim().max(512), baseBranch: name, issuesEnabled: z.boolean().optional(),
+    subscriptionMetering: retired }).strict(), confirmImpact: retired }).strict(),
 ]).meta({ id: 'SetupChange' });
 export type SetupChange = z.infer<typeof SetupChangeSchema>;
+
+/** 去掉旧版桌面端仍会发送的退役字段（单价、计费方式、预算、订阅开关），不写入覆盖配置 */
+function withoutRetired<T extends SetupChange | ConnectionDraft>(change: T): T {
+  if ('kind' in change && change.kind === 'project') {
+    const { limitUsd: _limit, subscriptionMetering: _subscription, ...project } = change.project;
+    const { confirmImpact: _confirm, ...rest } = change;
+    return { ...rest, project } as T;
+  }
+  const { pricing: _pricing, billing: _billing, ...connection } = (change as ConnectionDraft).connection;
+  return { ...change, connection } as T;
+}
 
 export class SetupError extends Error { constructor(readonly status: number, message: string) { super(message); } }
 
@@ -58,9 +67,7 @@ export function projectHasHistory(store: Pick<TaskStore, 'listWorkItems' | 'list
 export class SetupService {
   private readonly initialRevision: string;
   constructor(private readonly configPath: string, private readonly active: TaskCenterConfig, private readonly codeHost: CodeHost | string,
-    private readonly env: NodeJS.ProcessEnv = process.env, startupRevision?: string, private readonly hasProjectHistory: (projectId: string) => boolean = () => true,
-    /** 计费方式或项目订阅开关变更写入后的审计回调（D20） */
-    private readonly onBillingChange?: (change: Omit<BillingChange, 'actor'>) => void) {
+    private readonly env: NodeJS.ProcessEnv = process.env, startupRevision?: string, private readonly hasProjectHistory: (projectId: string) => boolean = () => true) {
     this.initialRevision = startupRevision ?? this.current().revision;
   }
 
@@ -85,8 +92,7 @@ export class SetupService {
       })),
       agents: config.agents,
       projects: config.projects.map(project => ({ id: project.id, name: project.name, workspaceDir: project.workspaceDir,
-        limitUsd: project.budget?.limitUsd ?? null, repository: project.repository ?? null, issuesEnabled: Boolean(project.issues),
-        subscriptionMetering: project.subscriptionMetering })),
+        repository: project.repository ?? null, issuesEnabled: Boolean(project.issues) })),
       pricing: config.pricing,
     };
   }
@@ -99,7 +105,8 @@ export class SetupService {
   }
 
   /** 草稿只在本次管理请求中使用；不保存 Key、不改变运行中 Agent 配置。 */
-  resolveConnectionDraft(input: ConnectionDraft): { connection: ModelConnection; apiKey: string } {
+  resolveConnectionDraft(draft: ConnectionDraft): { connection: ModelConnection; apiKey: string } {
+    const input = withoutRetired(draft);
     const { config, overlay, revision } = this.current();
     if (revision !== input.revision) throw new SetupError(409, '配置已变化，请刷新后重新检测');
     const old = config.connections.find(item => item.id === input.connection.id);
@@ -114,7 +121,6 @@ export class SetupService {
       const fields = new Set(parsed.error.issues.map(issue => issue.path[0]));
       const messages = [fields.has('baseUrl') ? '连接地址须为不含凭证、查询参数或片段的 HTTP(S) 地址' : '',
         fields.has('headers') ? '请求头名称或值无效，且不能包含凭证类请求头' : '',
-        fields.has('pricing') ? '单价格式无效，请检查模型和价格' : '',
         fields.has('models') || fields.has('enabledModels') ? '模型目录格式无效，请检查模型 ID 和数量' : ''].filter(Boolean);
       throw new SetupError(400, messages.join('；') || '连接配置格式无效，请检查输入');
     }
@@ -126,7 +132,8 @@ export class SetupService {
     return { connection: parsed.data, apiKey };
   }
 
-  save(change: SetupChange): ReturnType<SetupService['view']> & { createdConnectionId?: string } {
+  save(request: SetupChange): ReturnType<SetupService['view']> & { createdConnectionId?: string } {
+    const change = request.kind === 'agent' ? request : withoutRetired(request);
     const { base, overlay, config, revision } = this.current();
     if (change.kind === 'connection' && change.mode === 'create' && !change.connection.id) {
       if (!change.idempotencyKey) throw new SetupError(400, '新建供应商需要创建请求标识');
@@ -150,8 +157,6 @@ export class SetupService {
     if (change.mode === 'edit' && !existing) throw new SetupError(404, '要编辑的配置不存在，请刷新后重试');
     const next: SetupOverlay = structuredClone(overlay);
     let createdConnectionId: string | undefined;
-    /** 本次保存涉及的计费变更；写入成功后记审计事件 */
-    let billingChange: Omit<BillingChange, 'actor'> | undefined;
     if (change.kind === 'connection') {
       const connectionId = change.connection.id ?? `provider-${randomUUID()}`;
       if (change.mode === 'create') createdConnectionId = connectionId;
@@ -163,13 +168,6 @@ export class SetupService {
           [agent.model, agent.smallModel].some(model => model && old.enabled && (old.enabledModels === undefined || old.enabledModels.includes(model)) &&
             (!enabled || (models !== undefined && !models.includes(model)))));
         if (affected.length && !change.confirmImpact) throw new SetupError(409, `此更改将影响 Agent：${affected.map(agent => agent.role).join('、')}；请确认后保存`);
-      }
-      if (change.connection.billing !== undefined && change.connection.billing !== (old?.billing ?? null)) {
-        const agents = config.agents.filter(agent => old && agent.connectionId === old.id);
-        const projects = config.projects.filter(project => agents.some(agent => !agent.projects || agent.projects.includes(project.id)));
-        billingChange = { scope: 'connection', id: connectionId, from: old?.billing ?? null, to: change.connection.billing,
-          affectedAgents: agents.map(agent => agent.id), affectedProjects: projects.map(project => project.id) };
-        if (old && !change.confirmImpact) throw new SetupError(409, `更改计费方式将在重启核心后影响${agents.length ? ` Agent：${agents.map(agent => agent.role).join('、')}；项目：${projects.map(project => project.name).join('、') || '无'}` : '新尝试（当前没有 Agent 引用）'}；${change.connection.billing === 'subscription' ? '订阅调用不计入美元预算，只能在允许订阅计量的项目执行' : '按量调用须有单价并受美元预算约束'}。请确认后保存`);
       }
       if (old && Object.values(overlay.connectionCreations ?? {}).some(created => created.id === old.id) && !change.apiKey && !change.connection.apiKeyEnv &&
         (old.provider !== change.connection.provider || (change.connection.baseUrl !== undefined && (old.baseUrl ?? '') !== (change.connection.baseUrl ?? ''))))
@@ -230,17 +228,7 @@ export class SetupService {
       const issues = change.project.issuesEnabled === undefined ? old?.issues ?? (overlay.projects.find(item => item.id === change.project.id)?.issues === null ? null : undefined)
         : change.project.issuesEnabled ? old?.issues ?? next.disabledIssues[change.project.id] ?? {} : null;
       if (change.project.issuesEnabled) delete next.disabledIssues[change.project.id];
-      const allowSubscription = change.project.subscriptionMetering ?? old?.subscriptionMetering ?? false;
-      if (allowSubscription !== (old?.subscriptionMetering ?? false)) {
-        const subscribed = new Set(config.connections.filter(connection => connection.billing === 'subscription').map(connection => connection.id));
-        const agents = config.agents.filter(agent => agent.connectionId && subscribed.has(agent.connectionId) && (!agent.projects || agent.projects.includes(change.project.id)));
-        billingChange = { scope: 'project', id: change.project.id, from: old?.subscriptionMetering ?? false, to: allowSubscription,
-          affectedAgents: agents.map(agent => agent.id), affectedProjects: [change.project.id] };
-        if (!change.confirmImpact) throw new SetupError(409, `${allowSubscription ? '开启订阅计量后，订阅供应商的调用额度由中转 Key 的上限保证，本系统不限制调用次数，也不计入美元预算' : '关闭订阅计量后，订阅供应商在该项目的新尝试将被拒绝'}；${agents.length ? `受影响 Agent：${agents.map(agent => agent.role).join('、')}` : '当前没有引用订阅供应商的 Agent'}。重启核心后生效，请确认后保存`);
-      }
       const entry = { ...old, id: change.project.id, name: change.project.name, workspaceDir: change.project.workspaceDir,
-        subscriptionMetering: allowSubscription,
-        budget: { ...old?.budget, limitUsd: change.project.limitUsd },
         repository: repo ? { ...old?.repository, ...repo, baseBranch: change.project.baseBranch } : null,
         ...(issues === undefined ? {} : { issues }) };
       next.projects = next.projects.filter(item => item.id !== entry.id);
@@ -252,7 +240,6 @@ export class SetupService {
     // 检查后再次核对源文件，避免覆盖等待表单期间的外部改动。
     if (this.current().revision !== revision) throw new SetupError(409, '配置已在别处修改，请刷新后重试');
     writeSetupOverlay(this.active.dataDir, next);
-    if (billingChange) this.onBillingChange?.(billingChange);
     return { ...this.view(), ...(createdConnectionId ? { createdConnectionId } : {}) };
   }
 

@@ -7,7 +7,7 @@ import { parseTaskCenterConfig, loadTaskCenterConfig, modelEnvironment } from '.
 import { SetupChangeSchema, SetupService } from '../src/task-center/setup.ts';
 import { openDatabase } from '../src/task-center/db.ts';
 import { TaskStore } from '../src/task-center/store.ts';
-import { BudgetLedger } from '../src/task-center/budget.ts';
+import { UsageLedger } from '../src/task-center/usage-ledger.ts';
 import { AdminTokenStore } from '../src/task-center/auth.ts';
 import { createTaskCenterServer } from '../src/task-center/http.ts';
 
@@ -79,7 +79,7 @@ test('project and agent edits preserve existing settings, allow clearing optiona
 test('setup HTTP endpoints require admin auth, never return API keys and return conflict for stale writes', async t => {
   const h = harness(t); const db = openDatabase(join(h.dir, 'core.db')).db; t.after(() => db.close());
   const tokens = new AdminTokenStore(db); const token = tokens.issue();
-  const server = createTaskCenterServer({ store: new TaskStore(db), tokens, projects: h.active.projects, ledger: new BudgetLedger(db, h.active), setup: h.setup });
+  const server = createTaskCenterServer({ store: new TaskStore(db), tokens, projects: h.active.projects, ledger: new UsageLedger(db), setup: h.setup });
   await new Promise(resolve => server.listen(0, '127.0.0.1', resolve)); t.after(() => { server.closeAllConnections(); server.close(); });
   const base = `http://127.0.0.1:${server.address().port}/api/v1/setup`;
   assert.equal((await fetch(base)).status, 401);
@@ -240,17 +240,17 @@ test('catalog-aware Agent creation cannot newly bind a legacy directory; old API
   assert.equal(view.agents.find(item=>item.id==='coder').connectionId,'legacy');
 });
 
-test('repository-less projects can update budget without inventing a repository', async t => {
+test('repository-less projects can be edited without inventing a repository', async t => {
   const h = harness(t);
   h.source.projects[0].repository = undefined;
   h.source.projects[0].issues = undefined;
   writeFileSync(h.path, JSON.stringify(h.source));
   const setup = new SetupService(h.path, parseTaskCenterConfig(h.source, process.cwd()), 'disabled');
   setup.save(SetupChangeSchema.parse({ kind: 'project', mode: 'edit', expectedId: 'p', revision: setup.view().revision,
-    project: { id: 'p', name: 'old', workspaceDir: h.dir, limitUsd: 4, repositoryUrl: '', baseBranch: 'main', issuesEnabled: false } }));
+    project: { id: 'p', name: 'renamed', workspaceDir: h.dir, repositoryUrl: '', baseBranch: 'main', issuesEnabled: false } }));
   const project = (await loadTaskCenterConfig(h.path)).projects[0];
   assert.equal(project.repository, undefined);
-  assert.equal(project.budget.limitUsd, 4);
+  assert.equal(project.name, 'renamed');
 });
 
 test('intake candidates, cursor or state each protect project identity', async t => {

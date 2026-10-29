@@ -4,7 +4,7 @@
  * 订阅看板事件，把四类需要人知道的事转成通知并经通道推送：
  * - decision：进入「需要我决定」——门禁审批（方案 / 合并 / 发布）、越界请求、待澄清，以及其他转为待人处理的阶段；
  * - failed：工作项执行失败（含被停止或拒绝）；
- * - budget：模型代理因预算耗尽暂停了执行或评分；
+ * - budget：执行用量异常——单次执行尝试的用量超过提醒阈值（D21，只提醒、不中止；沿用原通知种类名以兼容已有配置与记录）；
  * - released：发布流水线运行成功、核验完成。
  * 每条通知按业务键只登记一次，并持久化「已处理到的事件序号」：核心重启后从断点继续，不重发也不漏发。
  * 判断是否仍待处理时以数据库当前状态为准，因此重启后补处理旧事件时，已被处理掉的事项不会再通知。
@@ -12,7 +12,6 @@
  */
 import { FeishuChannel, type Channel, type ChannelTarget } from './channel.js';
 import { corePublicUrl, type ProjectConfig, type TaskCenterConfig } from './config.js';
-import type { ModelAccessContext } from './model-proxy.js';
 import { GATE_NAMES, type NotificationKind, type TaskEvent, type TaskStore, type WorkItem } from './store.js';
 
 /** 桌面深链接 */
@@ -77,7 +76,6 @@ export function notificationFor(event: TaskEvent, store: TaskStore): PendingNoti
           || store.listEscalations({ stageId: stage.id, status: 'pending' }).some(escalation => escalation.attempt === stage.attempts)
           || store.listArtifacts({ stageId: stage.id, kind: 'clarification', status: 'pending' }).length > 0;
         if (covered) return undefined;
-        // 与预算耗尽通知同一个业务键：预算暂停先由代理登记，这里就不会再发一条
         return forItem(item, 'decision', `attention:${stage.id}:${stage.attempts}`, '需要处理', `阶段 ${stage.stageKey}：${excerpt(stage.attentionReason ?? '待人处理')}`);
       }
       if (stage.stageKey === 'release' && stage.status === 'completed'
@@ -85,6 +83,14 @@ export function notificationFor(event: TaskEvent, store: TaskStore): PendingNoti
         return forItem(item, 'released', `released:${item.id}`, '发布完成', excerpt(stage.result ?? '发布流水线运行成功，已核验'));
       }
       return undefined;
+    }
+    case 'attempt.usage_alert': {
+      const alert = event.payload;
+      const item = alert.workItemId ? store.getWorkItem(alert.workItemId) : undefined;
+      const stage = store.getStageTask(alert.stageId);
+      if (!item) return undefined;
+      return forItem(item, 'budget', `usage:${alert.stageId}:${alert.attempt}`, '执行用量异常',
+        `阶段 ${stage?.stageKey ?? alert.stageId} 第 ${alert.attempt} 次执行：${alert.reason}。执行未中止，可能卡在循环里，请在桌面端查看日志。`);
     }
     case 'work_item.updated': {
       const item = store.getWorkItem(event.payload.workItem.id);
@@ -167,25 +173,6 @@ export class Notifier {
       } while (this.again);
     })().finally(() => { this.running = undefined; });
     return this.running;
-  }
-
-  /**
-   * 模型代理暂停时调用：预算耗尽登记一条 budget 通知。
-   * 有阶段时与该阶段「需要处理」通知共用业务键，避免同一次暂停通知两次；评分等没有阶段的按项目每小时最多一条。
-   */
-  budgetExhausted(context: ModelAccessContext, reason: string): void {
-    const { store } = this.options;
-    const stage = context.stageId ? store.getStageTask(context.stageId) : undefined;
-    const item = context.workItemId ? store.getWorkItem(context.workItemId) : undefined;
-    const key = stage ? `attention:${stage.id}:${stage.attempts}` : `budget:${context.projectId}:${new Date(this.now()).toISOString().slice(0, 13)}`;
-    if (!this.options.route.kinds.includes('budget')) return;
-    store.enqueueNotification({
-      key, kind: 'budget', projectId: context.projectId,
-      ...(item ? { workItemId: item.id, link: taskLink(item.id) } : {}),
-      title: item ? `预算耗尽：${item.title}` : '预算耗尽',
-      body: `${reason}\n${stage ? `阶段 ${stage.stageKey} 已暂停，` : ''}调整预算后在桌面端处理。`,
-    });
-    void this.kick();
   }
 
   /** 把游标之后的事件转成通知并登记，然后推进游标 */

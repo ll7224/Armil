@@ -60,9 +60,7 @@ export class CoreClient {
   connectionDiagnostics(input: ConnectionDiagnosticRequest, signal?: AbortSignal): Promise<ConnectionDiagnosticResult> {
     return this.request('/api/v1/setup/connection-diagnostics', { method: 'POST', body: JSON.stringify(input), signal });
   }
-  unblockModels(projectId: string, provider: string): Promise<void> {
-    return this.request(`/api/v1/projects/${encodeURIComponent(projectId)}/model-blocks/${encodeURIComponent(provider)}`, { method: 'DELETE' });
-  }
+
 
   snapshot(): Promise<Snapshot> {
     return this.request('/api/v1/snapshot');

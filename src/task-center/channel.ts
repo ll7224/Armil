@@ -13,7 +13,7 @@ export interface ChannelEvent {
   title: string;
   /** 正文（Markdown） */
   body: string;
-  /** 桌面深链接 agent-os://task/<id>；与具体任务无关的通知（例如项目预算耗尽）没有 */
+  /** 桌面深链接 agent-os://task/<id>；与具体任务无关的通知没有 */
   link?: string;
   /** 关联的工作项；有它且通道配置了核心地址时，按钮指向核心的跳转页 */
   workItemId?: string;
@@ -45,7 +45,7 @@ export interface FeishuChannelOptions {
   fetchImpl?: typeof fetch;
 }
 
-/** 卡片标题颜色：需要决定为橙色、失败为红色、预算为紫色、发布完成为绿色 */
+/** 卡片标题颜色：需要决定为橙色、失败为红色、执行用量异常为紫色、发布完成为绿色 */
 const HEADER_COLORS: Record<NotificationKind, string> = { decision: 'orange', failed: 'red', budget: 'purple', released: 'green' };
 
 /**

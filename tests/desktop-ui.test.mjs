@@ -203,15 +203,18 @@ test('ready task explains why its specified retry is waiting', async () => {
   assert.match(taskSheet(detail,{entries:[],truncated:false},'项目',{compact:false,back:false}),/等待指定 Agent codex 空闲/);
 });
 
-test('task detail distinguishes recent supplier attribution, unknown history and in-flight reservation', async () => {
+test('task detail distinguishes recent supplier attribution, unknown history and unknown cost', async () => {
   const {taskSheet}=await import('../desktop/src/ui/detail.ts');
-  const usage={projectId:'p',limitUsd:2,spentUsd:0.1,reservedUsd:0.02,remainingUsd:1.88,global:{limitUsd:null,spentUsd:0.1,reservedUsd:0.02},blocks:[],recent:[
+  const totals={calls:4,costUsd:0.1,unmeterableCalls:0,unpriced:{calls:1,inputTokens:9,outputTokens:1,cacheReadTokens:0,cacheWriteTokens:0}};
+  const usage={projectId:'p',...totals,global:totals,recent:[
+    {projectId:'p',workItemId:'w1',stageId:'s',attempt:3,connectionId:'relay',provider:'openai',model:'relay-only',costUsd:null,metering:'metered',createdAt:T(0)},
     {projectId:'p',workItemId:'w1',stageId:'s',attempt:2,connectionId:'relay',provider:'openai',model:'gpt',costUsd:0.02,metering:'metered',createdAt:T(0)},
     {projectId:'p',workItemId:'w1',provider:'anthropic',model:'old',costUsd:0.08,metering:'estimated',createdAt:T(0)},
     {projectId:'p',workItemId:'other',provider:'openai',model:'private',costUsd:0,metering:'metered',createdAt:T(0)},
   ]};
   const html=taskSheet({...item(),stages:[],gates:[],escalations:[],artifacts:[]},{entries:[],truncated:false},'项目',{compact:false,back:false,usage});
-  assert.match(html,/在途预留 \$0\.020000/);assert.match(html,/供应商 relay/);assert.match(html,/尝试 2/);assert.match(html,/供应商 未知/);assert.match(html,/预估/);assert.doesNotMatch(html,/private/);
+  assert.match(html,/累计按官方价折算 \$0\.100000（只统计，不设上限）/);assert.match(html,/1 次调用的模型不在官方价格表中，费用未知/);assert.match(html,/费用未知（按用量）/);
+  assert.doesNotMatch(html,/预留|预算/);assert.match(html,/供应商 relay/);assert.match(html,/尝试 2/);assert.match(html,/供应商 未知/);assert.match(html,/预估/);assert.doesNotMatch(html,/private/);
 });
 
 test('stop requires confirmation and the control request retains the original task when selection changes', async t => {

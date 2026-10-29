@@ -21,14 +21,11 @@ export const SetupSnapshotSchema = z.object({
   createdConnectionId: z.string().optional(),
   connections: z.array(z.object({ id: z.string(), name: z.string().optional(), provider: z.enum(['anthropic', 'openai']), baseUrl: z.string().optional(),
     apiKeyEnv: z.string(), auth: z.enum(['bearer', 'x-api-key']).optional(), headers: z.record(z.string(), z.string()),
-    pricing: z.array(z.object({ model: z.string(), inputPerMTok: z.number(), outputPerMTok: z.number() }).passthrough()),
-    models: z.array(z.string()).optional(), enabled: z.boolean(), enabledModels: z.array(z.string()).optional(),
-    billing: z.enum(['metered', 'subscription']).describe('计费方式；subscription 为订阅中转，金额未知（D20）'), keyConfigured: z.boolean(), keySource: z.enum(['managed', 'environment']) })),
+    models: z.array(z.string()).optional(), enabled: z.boolean(), enabledModels: z.array(z.string()).optional(), keyConfigured: z.boolean(), keySource: z.enum(['managed', 'environment']) })),
   agents: z.array(z.object({ id: z.string(), role: z.string(), capabilities: z.array(z.string()), engine: z.string(), provider: z.string(),
     model: z.string(), connectionId: z.string().optional(), projects: z.array(z.string()).optional(), maxConcurrency: z.number() }).passthrough()),
-  projects: z.array(z.object({ id: z.string(), name: z.string(), workspaceDir: z.string(), limitUsd: z.number().nullable(),
-    repository: z.object({ owner: z.string(), repo: z.string(), baseBranch: z.string() }).passthrough().nullable(), issuesEnabled: z.boolean(),
-    subscriptionMetering: z.boolean().describe('是否允许调用订阅计费的供应商') })),
+  projects: z.array(z.object({ id: z.string(), name: z.string(), workspaceDir: z.string(),
+    repository: z.object({ owner: z.string(), repo: z.string(), baseBranch: z.string() }).passthrough().nullable(), issuesEnabled: z.boolean() })),
   pricing: z.array(z.object({ provider: z.string(), model: z.string(), inputPerMTok: z.number(), outputPerMTok: z.number() }).passthrough()),
 }).meta({ id: 'SetupSnapshot' });
 export const RepositoryCheckSchema = z.object({ url: z.string() }).meta({ id: 'RepositoryCheck' });
@@ -38,7 +35,7 @@ const DiagnosticUsageSchema = z.object({ inputTokens: z.number(), outputTokens: 
 export const ConnectionDiagnosticsResultSchema = z.object({ ok: z.boolean(), kind: z.string(), message: z.string(), latencyMs: z.number(), status: z.number().optional(),
   models: z.array(z.string()).optional(), truncated: z.boolean().optional(), projectId: z.string().optional(),
   results: z.array(z.object({ model: z.string(), ok: z.boolean(), kind: z.string(), message: z.string(), latencyMs: z.number(), status: z.number().optional(),
-    reservedUsd:z.number().optional(),reservationExceeded:z.boolean().optional(),costUsd: z.number().optional(), metering: z.enum(['metered', 'estimated', 'unmeterable']).optional(), usage: DiagnosticUsageSchema.optional() })).optional(),
+    costUsd: z.number().optional().describe('按官方价折算；模型不在官方价格表中时省略'), metering: z.enum(['metered', 'estimated', 'unmeterable']).optional(), usage: DiagnosticUsageSchema.optional() })).optional(),
 }).meta({ id: 'ConnectionDiagnosticsResult' });
 
 /** 手动发布工作项的请求体；不指定 template 时先由分类 Agent 判断类型与清晰度，再由核心确定模板 */
@@ -390,26 +387,19 @@ export const SnapshotSchema = z.object({
   workItems: z.array(WorkItemSchema.extend({ stages: z.array(StageTaskSchema) })),
 }).meta({ id: 'Snapshot' });
 
-/** 订阅调用的用量汇总（D20）：只有次数与 token，金额未知，不计入 spentUsd */
-const SubscriptionUsageSchema = z.object({
-  calls: z.number().int(), unmeterableCalls: z.number().int().describe('响应缺少用量、标记为无法计量的调用数'),
-  inputTokens: z.number().int(), outputTokens: z.number().int(), cacheReadTokens: z.number().int(), cacheWriteTokens: z.number().int(),
-}).meta({ id: 'SubscriptionUsage' });
+/** 用量汇总（D21 只统计、不限额）：costUsd 只含能按官方价折算的调用，费用未知的调用单独列出 */
+const UsageTotalsSchema = z.object({
+  calls: z.number().int(),
+  costUsd: z.number().describe('按官方价格表折算的费用合计；不含费用未知的调用'),
+  unmeterableCalls: z.number().int().describe('响应缺少用量、标记为无法计量的调用数'),
+  unpriced: z.object({ calls: z.number().int(), inputTokens: z.number().int(), outputTokens: z.number().int(),
+    cacheReadTokens: z.number().int(), cacheWriteTokens: z.number().int() }).describe('费用未知的调用：模型不在官方价格表中，或成功响应缺少用量、连接中断'),
+});
 
-/** 项目模型费用概览；金额单位均为美元 */
-export const ProjectUsageSchema = z.object({
+/** 项目模型用量概览；金额单位为美元，只用于统计 */
+export const ProjectUsageSchema = UsageTotalsSchema.extend({
   projectId: z.string(),
-  limitUsd: z.number().nullable().describe('项目上限；null 表示未配置预算，该项目禁止模型调用'),
-  spentUsd: z.number().describe('已核实的美元费用；不含订阅调用'),
-  reservedUsd: z.number().describe('在途调用的预留额'),
-  remainingUsd: z.number().nullable(),
-  global: z.object({ limitUsd: z.number().nullable(), spentUsd: z.number(), reservedUsd: z.number(), subscription: SubscriptionUsageSchema }),
-  subscription: SubscriptionUsageSchema,
-  blocks: z.array(z.object({
-    provider: z.enum(['anthropic', 'openai']),
-    reason: z.string(),
-    createdAt: z.string(),
-  })).describe('因响应无法计量或费用超出预留而暂停的厂商，需管理员确认后解除'),
+  global: UsageTotalsSchema,
   recent: z.array(z.object({
     projectId: z.string(),
     workItemId: z.string().optional(),
@@ -423,9 +413,8 @@ export const ProjectUsageSchema = z.object({
     outputTokens: z.number().int(),
     cacheReadTokens: z.number().int(),
     cacheWriteTokens: z.number().int(),
-    costUsd: z.number().nullable().describe('订阅调用金额未知，为 null'),
+    costUsd: z.number().nullable().describe('费用未知时为 null：模型不在官方价格表中，或响应缺少用量'),
     metering: z.enum(['metered', 'estimated', 'unmeterable']),
-    billing: z.enum(['metered', 'subscription']),
     createdAt: z.string(),
   })).describe('最近 20 次调用，新的在前'),
 }).meta({ id: 'ProjectUsage' });
@@ -459,7 +448,11 @@ export const TaskEventSchema = z.discriminatedUnion('type', [
   z.object({ seq: z.number().int(), type: z.literal('setup.billing_changed'), createdAt: z.string(), payload: z.object({
     actor: z.string(), scope: z.enum(['connection', 'project']), id: z.string(),
     from: z.union([z.enum(['metered', 'subscription']), z.boolean()]).nullable(), to: z.union([z.enum(['metered', 'subscription']), z.boolean()]),
-    affectedAgents: z.array(z.string()), affectedProjects: z.array(z.string()) }).describe('计费方式或项目订阅计量开关的变更审计（D20），重启核心后生效') }),
+    affectedAgents: z.array(z.string()), affectedProjects: z.array(z.string()) }).describe('D20 时期的计费变更审计；D21 起不再产生，保留以读取历史事件') }),
+  z.object({ seq: z.number().int(), type: z.literal('attempt.usage_alert'), createdAt: z.string(), payload: z.object({
+    projectId: z.string(), workItemId: z.string().optional(), stageId: z.string(), attempt: z.number().int(),
+    costUsd: z.number(), tokens: z.number().int(), unpricedCalls: z.number().int(), reason: z.string() })
+    .describe('执行异常提醒（D21）：单次尝试的用量超过阈值；只提醒，不中止执行') }),
 ]).meta({ id: 'TaskEvent' });
 
 /** 某个工作项最近 2000 条事件，按序号升序排列；用于任务详情的时间线 */
@@ -531,7 +524,7 @@ export function buildOpenApiDocument(version: string): Record<string, unknown> {
       },
       '/api/v1/setup/connection-creations/{key}': { get: { summary: '按幂等键检查供应商创建结果', parameters: [{ name:'key', in:'path', required:true, schema:{type:'string',format:'uuid'} }],
         responses: { 200: { description:'当前配置；若创建成功含 createdConnectionId', ...json('SetupSnapshot') }, ...errors } } },
-      '/api/v1/setup/connection-diagnostics': { post: { summary: '检测草稿连接、获取模型列表或按生效项目预算测试模型（不保存草稿）', requestBody: { required: true, ...json('ConnectionDiagnostics') },
+      '/api/v1/setup/connection-diagnostics': { post: { summary: '检测草稿连接、获取模型列表或测试模型（用量计入所选项目的统计，不保存草稿）', requestBody: { required: true, ...json('ConnectionDiagnostics') },
         responses: { 200: { description: '诊断结果；上游失败也以结构化结果返回', ...json('ConnectionDiagnosticsResult') }, ...errors,
           409: { description: '配置已变化或项目已有测试在执行', ...json('Error') }, 503: { description: '未启用连接诊断', ...json('Error') } } } },
       '/api/v1/setup/check-repository': { post: { summary: '检查 GitHub App 是否能访问仓库', requestBody: { required: true, ...json('RepositoryCheck') },
@@ -539,19 +532,9 @@ export function buildOpenApiDocument(version: string): Record<string, unknown> {
       '/api/v1/projects': { get: { summary: '项目列表', responses: { 200: { description: '项目', content: { 'application/json': { schema: { type: 'object', properties: { projects: { type: 'array', items: ref('ProjectSummary') } }, required: ['projects'] } } } }, 401: errors[401] } } },
       '/api/v1/projects/{id}/usage': {
         get: {
-          summary: '项目模型用量与预算',
+          summary: '项目模型用量统计（按官方价折算，只统计不限额）',
           parameters: [{ name: 'id', in: 'path', required: true, schema: { type: 'string' } }],
           responses: { 200: { description: '用量', ...json('ProjectUsage') }, 401: errors[401], 404: { description: '项目不存在', ...json('Error') } },
-        },
-      },
-      '/api/v1/projects/{id}/model-blocks/{provider}': {
-        delete: {
-          summary: '确认后解除某厂商的计量或预留异常封禁',
-          parameters: [
-            { name: 'id', in: 'path', required: true, schema: { type: 'string' } },
-            { name: 'provider', in: 'path', required: true, schema: { type: 'string', enum: ['anthropic', 'openai'] } },
-          ],
-          responses: { 204: { description: '已解除' }, 401: errors[401], 404: { description: '没有该封禁', ...json('Error') } },
         },
       },
       '/api/v1/gates': {
@@ -728,7 +711,7 @@ export function buildOpenApiDocument(version: string): Record<string, unknown> {
       '/api/v1/projects/{id}/discussion': {
         get: { summary: '项目总对话，与工作项讨论隔离', parameters: [{ name: 'id', in: 'path', required: true, schema: { type: 'string' } }],
           responses: { 200: { description: '项目消息', ...json('ProjectDiscussion') }, 401: errors[401], 404: { description: '项目不存在', ...json('Error') } } },
-        post: { summary: '在项目总对话中发言，按项目预算回复', parameters: [{ name: 'id', in: 'path', required: true, schema: { type: 'string' } }],
+        post: { summary: '在项目总对话中发言，用量计入项目统计', parameters: [{ name: 'id', in: 'path', required: true, schema: { type: 'string' } }],
           requestBody: { required: true, ...json('DiscussionPost') }, responses: { 202: { description: '已收下的消息', ...json('ProjectDiscussionMessage') }, ...errors,
             404: { description: '项目不存在', ...json('Error') }, 409: { description: '正在回复', ...json('Error') }, 503: { description: '未启用讨论', ...json('Error') } } },
       },
@@ -737,7 +720,7 @@ export function buildOpenApiDocument(version: string): Record<string, unknown> {
         responses: { 202: { description: '等待回复的消息', ...json('ProjectDiscussionMessage') }, ...errors, 404: { description: '项目不存在', ...json('Error') },
           409: { description: '没有失败消息或正在回复', ...json('Error') }, 503: { description: '未启用讨论', ...json('Error') } } } },
       '/api/v1/project-reviews': {get:{summary:'全部已配置项目的待审方案与巡检建议',responses:{200:{description:'待审事项',...json('ProjectReviews')},401:errors[401]}}},
-      '/api/v1/projects/{id}/inspection': {post:{summary:'管理员主动发起只读巡检，按项目预算计费',
+      '/api/v1/projects/{id}/inspection': {post:{summary:'管理员主动发起只读巡检，用量计入项目统计',
         parameters:[{name:'id',in:'path',required:true,schema:{type:'string'}}],requestBody:{required:true,...json('ProjectInspection')},
         responses:{202:{description:'巡检消息',...json('ProjectDiscussionMessage')},...errors,404:{description:'项目不存在',...json('Error')},409:{description:'已有回复进行中',...json('Error')},503:{description:'未启用讨论',...json('Error')}}}},
       '/api/v1/projects/{id}/suggestions/decision': {post:{summary:'挑选巡检建议转需求或拒绝，批量原子且幂等',

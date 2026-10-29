@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { agentDraftForConnection, billingImpact, engineDraft, latestClaude, localImport, modelsForConnection, recommendRoles, uniqueId } from '../desktop/src/local-setup.ts';
+import { agentDraftForConnection, engineDraft, latestClaude, localImport, modelsForConnection, recommendRoles, uniqueId } from '../desktop/src/local-setup.ts';
 import { setupList, setupSheet } from '../desktop/src/ui/setup.ts';
 
 const price = (model, provider = 'anthropic') => ({ provider, model, inputPerMTok: 1, outputPerMTok: 2 });
@@ -41,7 +41,7 @@ test('aliases, unpriced models, login and skipped items become notes; IDs avoid 
   assert.equal(result.draft.agent.model, '');
   const notes = result.draft.notes.join('\n');
   assert.match(notes, /别名或带有上下文后缀/);
-  assert.match(notes, /claude-haiku-9 不在价格表中/);
+  assert.match(notes, /claude-haiku-9 不在官方价格表中：可以执行，费用记为未知/);
   assert.match(notes, /账号登录/);
   assert.match(notes, /额外请求头/);
   // 官方地址与已有连接相同时提示可直接引用
@@ -61,7 +61,7 @@ test('Codex: chat wire protocol is blocked; env key name is prefilled; login is 
   assert.deepEqual(relay.draft.connection, { id: 'local-codex', provider: 'openai', baseUrl: 'https://relay.example.com/v1', apiKeyEnv: 'RELAY_KEY' });
   assert.equal(relay.draft.agent.engine, 'codex');
   assert.equal(relay.draft.agent.smallModel, undefined);
-  assert.match(relay.draft.notes.join('\n'), /gpt-5 不在价格表中/);
+  assert.match(relay.draft.notes.join('\n'), /gpt-5 不在官方价格表中/);
   const login = localImport(codex({ credential: 'login' }), snapshot());
   assert.match(login.draft.notes.join('\n'), /账号登录暂不能用于无人值守/);
   assert.equal(localImport({ engine: 'codex', path: null, config: null, configError: null }, snapshot()), undefined);
@@ -80,12 +80,12 @@ test('role recommendations fill only uncovered capabilities with priced models a
   assert.match(all[0].draft.notes.join('\n'), /还没有配好 Key/);
 
   const connections = [{ id: 'missing-key', provider: 'anthropic', apiKeyEnv: 'A', headers: {}, pricing: [], keyConfigured: false, keySource: 'environment' },
-    { id: 'relay', provider: 'anthropic', apiKeyEnv: 'B', headers: {}, pricing: [{ model: 'claude-opus-6', inputPerMTok: 1, outputPerMTok: 2 }], keyConfigured: true, keySource: 'managed' }];
+    { id: 'relay', provider: 'anthropic', apiKeyEnv: 'B', headers: {}, models: ['claude-opus-6', 'claude-sonnet-5-5'], keyConfigured: true, keySource: 'managed' }];
   const agents = [{ id: 'classifier', role: '分类员', capabilities: ['classify', 'score'], engine: 'direct', provider: 'anthropic', model: 'm', maxConcurrency: 1 },
     { id: 'tester', role: '测试', capabilities: ['test'], engine: 'claude-code', provider: 'anthropic', model: 'm', maxConcurrency: 1 }];
   const partial = recommendRoles(snapshot({ connections, agents }));
   assert.deepEqual(partial.map(r => [r.role, r.capabilities.join(','), r.draft.agent.id]), [['产品经理', 'product', 'pm'], ['程序员', 'develop', 'coder'], ['测试工程师', 'report', 'tester-2']]);
-  // 连接单价里的新模型也参与挑选；只引用配好 Key 的连接
+  // 连接目录里的新模型也参与挑选（不必有单价）；只引用配好 Key 的连接
   assert.equal(partial[1].draft.agent.model, 'claude-opus-6');
   assert.equal(partial[1].draft.agent.connectionId, 'relay');
 
@@ -125,15 +125,15 @@ test('setup page renders import actions, blockers and drafts escaped, and prefil
 });
 
 
-test('manual setup recommends only models priced for its saved connection and keeps providers separate', () => {
+test('manual setup recommends the connection catalog first, preferring official-priced models, and keeps providers separate', () => {
   const data = snapshot({ pricing: [price('openai-model', 'openai'), price('anthropic-model')], connections: [
-    { id:'openai-relay', provider:'openai', apiKeyEnv:'X', headers:{}, pricing:[{model:'relay-model',inputPerMTok:1,outputPerMTok:2}], keyConfigured:true, keySource:'managed' },
-    { id:'other-relay', provider:'openai', apiKeyEnv:'Y', headers:{}, pricing:[{model:'other-model',inputPerMTok:1,outputPerMTok:2}], keyConfigured:true, keySource:'managed' },
+    { id:'openai-relay', provider:'openai', apiKeyEnv:'X', headers:{}, models:['relay-model','openai-model'], keyConfigured:true, keySource:'managed' },
+    { id:'other-relay', provider:'openai', apiKeyEnv:'Y', headers:{}, models:['other-model'], keyConfigured:true, keySource:'managed' },
   ] });
-  assert.deepEqual(modelsForConnection(data, 'openai', 'openai-relay'), ['openai-model', 'relay-model']);
+  assert.deepEqual(modelsForConnection(data, 'openai', 'openai-relay'), ['relay-model', 'openai-model']);
   const draft = agentDraftForConnection(data, 'openai-relay');
   assert.equal(draft.agent.provider, 'openai'); assert.equal(draft.agent.engine, 'codex');
-  assert.equal(draft.agent.connectionId, 'openai-relay'); assert.equal(draft.agent.model, 'relay-model');
+  assert.equal(draft.agent.connectionId, 'openai-relay'); assert.equal(draft.agent.model, 'openai-model');
   assert.doesNotMatch(setupSheet('agent', data, undefined, draft), /<option value="other-model"/);
 });
 
@@ -144,9 +144,7 @@ test('setup prioritizes manual connection and explains optional local scan befor
   assert.match(list, /配置文件，其中可能包含 Key/);
   assert.ok(list.indexOf('data-setup-open="connection"') < list.indexOf('data-setup-detect'));
   const connection = setupSheet('connection', snapshot());
-  assert.match(connection, /name="newPriceModel"/);
-  assert.match(connection, /name="newPriceInput"/);
-  assert.match(connection, /name="newPriceOutput"/);
+  assert.doesNotMatch(connection, /name="newPriceModel"|name="pricing"/, 'relay-specific prices are no longer entered (D21)');
   assert.match(setupSheet('agent', snapshot()), /角色预设/);
   assert.match(setupList(snapshot(), [claude({})]), /setup-local" open/);
 });
@@ -174,7 +172,7 @@ test('agent selector groups enabled models by provider and retains the old proje
   assert.deepEqual(modelsForConnection(data, 'openai', 'off'), []);
   const html = modelRefOptions(data, 'codex', { connectionId:'a', model:'unpriced' });
   assert.match(html, /中转 · one\.test/); assert.match(html, /中转 · two\.test/);
-  assert.match(html, /待补费用规则，不能执行/); assert.match(html, /沿用项目上游或旧版连接/);
+  assert.match(html, /不在官方价格表，费用记为未知/); assert.match(html, /沿用项目上游或旧版连接/);
   assert.match(html, /off-model · 不可用/);
   assert.doesNotMatch(html, /value="other-model"/);
   const sheet = setupSheet('agent', data, undefined, { agent:{id:'x',role:'程序员',capabilities:['develop'],engine:'codex',provider:'openai',connectionId:'a',model:'unpriced'}, notes:[] });
@@ -211,29 +209,16 @@ test('unsafe local base URL blocks import rather than defaulting to another upst
   assert.equal(proposal.draft, undefined);
 });
 
-test('subscription billing: supplier form, project switch and impact texts follow the core confirmation rules', async () => {
-  const { diagnosticsRows } = await import('../desktop/src/connection-diagnostics.ts');
-  const relay = { id: 'relay', name: '订阅中转', provider: 'anthropic', apiKeyEnv: 'K', headers: {}, pricing: [], enabled: true, enabledModels: ['relay-model'], billing: 'subscription', keyConfigured: true, keySource: 'managed' };
+test('setup pages show no budget, price or billing controls and do not mark unpriced models as blocked (D21)', async () => {
+  const relay = { id: 'relay', name: '中转', provider: 'anthropic', apiKeyEnv: 'K', headers: {}, enabled: true, enabledModels: ['relay-model'], keyConfigured: true, keySource: 'managed' };
   const data = snapshot({ connections: [relay],
     agents: [{ id: 'coder', role: '程序员', capabilities: ['develop'], engine: 'claude-code', provider: 'anthropic', model: 'relay-model', connectionId: 'relay', maxConcurrency: 1 }],
-    projects: [{ id: 'p', name: '沙箱', workspaceDir: '/w', limitUsd: 2, repository: null, issuesEnabled: false, subscriptionMetering: false }] });
+    projects: [{ id: 'p', name: '沙箱', workspaceDir: '/w', repository: null, issuesEnabled: false }] });
   const sheet = setupSheet('connection', data, 'relay');
-  assert.match(sheet, /<select name="billing" data-billing-original="subscription"><option value="metered">[^<]*<\/option><option value="subscription" selected>/);
-  assert.match(sheet, /订阅计量无需单价/, 'subscription models are not reported as missing a price');
-  assert.match(setupList(data, undefined, undefined, 'connection'), /订阅计费/);
+  assert.doesNotMatch(sheet, /name="billing"|name="pricing"|newPriceModel|data-diagnostic-unblock/);
+  assert.match(sheet, /不在官方价格表，费用将记为未知/);
   assert.doesNotMatch(setupList(data, undefined, undefined, 'agent'), /缺少单价/);
-  assert.match(setupSheet('connection', snapshot()), /data-billing-original=""/, 'a new supplier has no original billing to confirm');
-
   const project = setupSheet('project', data, 'p');
-  assert.match(project, /name="subscriptionMetering" data-subscription-original="false">/);
-  assert.match(project, /中转 Key 的上限保证/);
-
-  assert.match(billingImpact(data, 'connection', 'relay', 'metered'), /改为按量计费.*受影响 Agent：程序员（coder）；项目：沙箱/);
-  assert.match(billingImpact(data, 'project', 'p', true), /不限制调用次数.*受影响 Agent：程序员（coder）/);
-  assert.match(billingImpact(snapshot(), 'project', 'p', false), /新尝试将被拒绝。当前没有引用订阅供应商的 Agent/);
-
-  const rows = diagnosticsRows(['relay-model'], ['relay-model'], new Set(), [{ model: 'relay-model', ok: true, kind: 'ok', message: 'OK', latencyMs: 5, metering: 'metered' }], '', false, true);
-  assert.match(rows, /订阅计量，金额未知/);
-  assert.doesNotMatch(rows, /费用 \$/);
+  assert.doesNotMatch(project, /limitUsd|预算上限|subscriptionMetering/);
+  assert.match(project, /不设费用上限/);
 });
-

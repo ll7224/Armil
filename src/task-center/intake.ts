@@ -4,7 +4,7 @@
  * 每个配置了 issues 的项目按周期执行一轮：
  * 1. 增量同步：按游标拉取更新过的 Issue，以「平台 + 仓库稳定 id + 编号」写入候选，重复同步不产生第二个候选；
  * 2. 来源授权（确定性规则）：作者是维护者，或 Issue 带可信标签；
- * 3. 评分：评分 Agent（direct 引擎）经模型代理调用官方 SDK，费用计入项目预算；同一源版本同一轮只评一次；
+ * 3. 评分：评分 Agent（direct 引擎）经模型代理调用官方 SDK，用量计入项目统计；同一源版本同一轮只评一次；
  * 4. 准入（确定性规则）：来源获准且评分达到阈值 → 生成工作项（模板按评分里的类型与清晰度确定，含糊的先进产品阶段）；
  *    否则进入建议区，由管理员批准、拒绝或要求重评。模型输出只是建议，不授予任何权限。
  * 新项目首次收录时进入影子模式：只评分、一律进建议区；管理员的批准 / 拒绝记录用来统计不同阈值下的误放与漏放，
@@ -83,7 +83,7 @@ export function scorerInput(candidate: Pick<IssueCandidate, 'repo' | 'number' | 
 
 /**
  * 调用一次评分模型。抽成函数便于测试替换。
- * @throws 模型拒绝、输出无法解析，或代理拒绝（预算不足、模型不在价格表）时抛错
+ * @throws 模型拒绝、输出无法解析，或代理拒绝（缺 Key、模型未启用）时抛错
  */
 export type ScoreFn = (agent: AgentConfig, access: ModelAccess, candidate: IssueCandidate, project: ProjectConfig) => Promise<IssueScore>;
 
@@ -375,7 +375,7 @@ export class IssueIntake {
             provider: agent.provider, model: agent.model, promptVersion: SCORE_PROMPT_VERSION,
           });
         } catch (error) {
-          // 评分失败（预算不足、模型拒绝等）：候选留在待评估并展示原因，下一轮再试
+          // 评分失败（模型拒绝、配置问题等）：候选留在待评估并展示原因，下一轮再试
           store.setCandidateReason(candidate.id, `评分失败：${error instanceof Error ? error.message : String(error)}`);
           continue;
         } finally {

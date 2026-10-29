@@ -40,14 +40,14 @@ export function setupList(data: SetupSnapshot | undefined, local: LocalCli[] | u
     let host = '官方地址';
     try { if (c.baseUrl) host = new URL(c.baseUrl).host; } catch { host = c.baseUrl ?? host; }
     const models = c.enabledModels === undefined ? '旧版目录规则' : `${c.enabledModels.length} 个启用模型`;
-    return `${host} · ${c.enabled === false ? '已停用' : '已启用'} · ${models}${c.billing === 'subscription' ? ' · 订阅计费' : ''} · ${c.keyConfigured ? 'Key 已配置' : '缺少 Key'}${data.restartRequired ? ' · 已保存，待重启生效' : ' · 当前生效'}`;
+    return `${host} · ${c.enabled === false ? '已停用' : '已启用'} · ${models} · ${c.keyConfigured ? 'Key 已配置' : '缺少 Key'}${data.restartRequired ? ' · 已保存，待重启生效' : ' · 当前生效'}`;
   };
   const agentDetail = (a: SetupAgent) => {
     const c = data.connections.find(item => item.id === a.connectionId);
     const models = [a.model, ...(a.smallModel ? [a.smallModel] : [])];
     const status = c ? [c.enabled === false ? '供应商已停用' : '', !c.keyConfigured ? '缺少 Key' : '',
       c.enabledModels !== undefined && models.some(model => !c.enabledModels!.includes(model)) ? '模型未启用' : '',
-      c.billing !== 'subscription' && models.some(model => !c.pricing.some(price => price.model === model) && !data.pricing.some(price => price.provider === a.provider && price.model === model)) ? '缺少单价' : ''] : [];
+      ] : [];
     return `${a.engine} · ${a.model}${status.filter(Boolean).map(value => ` · ${value}`).join('')}`;
   };
   const scan = local ? `<div class="setup-scan-result">${local.map(cli => scanRow(cli, data)).join('')}</div>` : '';
@@ -102,8 +102,6 @@ function connectionFields(data: SetupSnapshot, existing?: SetupConnection, draft
   return `<p class="setup-lead">为 Agent 指定一个官方 API 或兼容中转。</p>
     ${field('供应商名称', text('name', existing?.name ?? existing?.id ?? providerNameFromUrl(draft?.baseUrl ?? ''), 'required maxlength="200" placeholder="如我的模型中转"'))}
     ${field('接口类型', `<select name="provider"><option value="anthropic"${select('anthropic', c?.provider)}>Anthropic 兼容</option><option value="openai"${select('openai', c?.provider)}>OpenAI 兼容</option></select>`)}
-    ${field('计费方式', `<select name="billing" data-billing-original="${existing ? esc(existing.billing ?? 'metered') : ''}"><option value="metered"${select('metered', existing?.billing ?? 'metered')}>按量计费（按单价计美元，受项目预算约束）</option><option value="subscription"${select('subscription', existing?.billing ?? 'metered')}>订阅中转（无需单价，金额未知）</option></select>`, '订阅中转的额度由中转 Key 的上限保证，本系统不限次数；只能在允许订阅计量的项目执行。多个项目共用同一 Key 会互相占用额度，需要隔离时请为项目分开配置 Key。')}
-    <div class="setup-impact" data-billing-impact hidden><p class="setup-note" data-billing-impact-text></p><label class="setup-check"><input type="checkbox" name="confirmBilling">我已了解计费方式变更的影响，重启核心后对新尝试生效</label></div>
     ${field('供应商状态', `<select name="providerEnabled"><option value="true"${select('true', String(existing?.enabled !== false))}>启用</option><option value="false"${select('false', String(existing?.enabled !== false))}>停用</option></select>`, '停用在重启核心后阻止新尝试，不会中止已在途的尝试。')}
     ${field('上游地址（可选）', text('baseUrl', c?.baseUrl, 'type="url" placeholder="留空使用官方地址"'), 'Anthropic 地址不带末尾 /v1；OpenAI 通常包含 /v1。中转方可以看到提示词和项目代码。')}
     ${field('鉴权方式', `<select name="auth"><option value="">按厂商默认</option><option value="bearer"${select('bearer', c?.auth)}>Bearer</option><option value="x-api-key"${select('x-api-key', c?.auth)}>x-api-key</option></select>`)}
@@ -113,33 +111,18 @@ function connectionFields(data: SetupSnapshot, existing?: SetupConnection, draft
       <h2>连接与模型</h2><div class="setup-diagnostic-actions"><button type="button" class="btn-ghost" data-diagnostic-action="check">检测连接</button><button type="button" class="btn-ghost" data-diagnostic-action="models">获取模型列表</button></div>
       <p class="setup-note">从核心检查此地址；获取列表不验证推理能力。不支持列表的中转仍可手填模型。</p>
       <p data-diagnostic-status role="status"></p>
-      <div class="setup-diagnostic-recovery" data-diagnostic-recovery hidden>
-        <label class="setup-check"><input type="checkbox" name="confirmUnblock">我已核对上游计量；解除会恢复该项目此厂商的其他连接和 Agent 调用。</label>
-        <button type="button" class="btn-ghost" data-diagnostic-unblock disabled>解除暂停（不自动重试）</button>
-      </div>
-      ${existing && existing.enabledModels === undefined ? `<p class="setup-note">旧版目录规则：所选模型仅用于推荐，不限制原有调用。升级后只允许已启用模型。</p><label class="setup-check"><input type="checkbox" name="upgradeCatalog" data-upgrade-models="${esc(JSON.stringify(upgradeModels))}">升级为启用目录（预选当前推荐及 Agent 引用的主模型和小模型）</label>` : '<p class="setup-note">勾选要开放给 Agent 的模型；按量计费时未定价模型保存后仍不能执行，订阅中转不需要单价。</p>'}
+      ${existing && existing.enabledModels === undefined ? `<p class="setup-note">旧版目录规则：所选模型仅用于推荐，不限制原有调用。升级后只允许已启用模型。</p><label class="setup-check"><input type="checkbox" name="upgradeCatalog" data-upgrade-models="${esc(JSON.stringify(upgradeModels))}">升级为启用目录（预选当前推荐及 Agent 引用的主模型和小模型）</label>` : '<p class="setup-note">勾选要开放给 Agent 的模型；不在官方价格表中的模型也能执行，费用记为未知。</p>'}
       <input type="hidden" name="selectedModels" value="${esc(JSON.stringify(selected))}">
       ${field('搜索模型', text('modelSearch', '', 'type="search" placeholder="按模型 ID 筛选"'))}
-      <div class="setup-model-list" data-diagnostic-list>${diagnosticsRows(selected, selected, new Set([...data.pricing.filter(p => p.provider === c?.provider).map(p => p.model), ...(existing?.pricing.map(p => p.model) ?? [])]), [], '', false, existing?.billing === 'subscription')}</div>
+      <div class="setup-model-list" data-diagnostic-list>${diagnosticsRows(selected, selected, new Set(data.pricing.filter(p => p.provider === c?.provider).map(p => p.model)), [])}</div>
       <div class="setup-manual-model">${field('手动模型 ID', text('manualModel', '', 'placeholder="中转不提供列表时填写"'))}<button type="button" class="btn-ghost" data-diagnostic-add>添加模型</button></div>
-      ${field('测试费用归属项目', `<select name="diagnosticProject"><option value="">选择项目</option>${data.projects.map(p => `<option value="${esc(p.id)}"${data.activeProjectIds && !data.activeProjectIds.includes(p.id) ? ' disabled' : ''}>${esc(p.name)}${data.activeProjectIds && !data.activeProjectIds.includes(p.id) ? '（待重启）' : ''}</option>`).join('')}</select>`)}
-      <p class="setup-note">测试会发送最小推理请求并可能计费，使用当前生效的项目预算；单价优先用此草稿，未覆盖时用生效的全局价格。缺单价不调用；成功但缺用量会按预留额计费并暂停该项目的此厂商调用。</p>
-      <p class="setup-note">首次接入建议只测 1 个模型。预留参考请求大小与同项目同模型的历史最高总输入；超额会照实入账、停止本批测试并暂停该项目此厂商的后续调用，核对后须手动解除。预留不是供应商账单硬上限。</p>
+      <p class="setup-note">测试会发送最小推理请求，可能产生上游费用；用量计入所选项目的统计，费用按官方价格表折算，不在表中的模型记为未知。</p>
+      ${field('测试用量归属项目', `<select name="diagnosticProject"><option value="">选择项目</option>${data.projects.map(p => `<option value="${esc(p.id)}"${data.activeProjectIds && !data.activeProjectIds.includes(p.id) ? ' disabled' : ''}>${esc(p.name)}${data.activeProjectIds && !data.activeProjectIds.includes(p.id) ? '（待重启）' : ''}</option>`).join('')}</select>`)}
       ${existing ? '<button type="button" class="btn-ghost" data-diagnostic-action="probe">测试所选模型（可能计费）</button>' : '<p class="setup-note">保存供应商后可进行可能计费的推理测试，以便记录供应商归属。</p>'}
     </section>
     <p class="setup-note" data-provider-impact role="status"></p><label class="setup-check" data-confirm-impact hidden><input type="checkbox" name="confirmImpact">我已了解影响，确认保存；不会自动切换或重试 Agent。</label>
-    <details class="setup-advanced"><summary>添加或覆盖模型单价</summary><div class="setup-extra">
-      ${field('模型 ID', text('newPriceModel', '', 'placeholder="如 my-model"'))}
-      ${field('输入单价（美元 / 百万 token）', text('newPriceInput', '', 'type="number" min="0.000001" step="any"'))}
-      ${field('输出单价（美元 / 百万 token）', text('newPriceOutput', '', 'type="number" min="0.000001" step="any"'), '中转价格不同也请覆盖；未覆盖的模型沿用全局价格表。')}
-      <p class="setup-note">如上游分别收取缓存费用，请按实际价格填写；留空按输入单价计算，可能低估实际费用。</p>
-      ${field('缓存读取单价（可选）', text('newPriceCacheRead', '', 'type="number" min="0" step="any"'))}
-      ${field('缓存写入单价（可选）', text('newPriceCacheWrite', '', 'type="number" min="0" step="any"'))}
-      ${field('一小时缓存写入单价（可选）', text('newPriceCacheWrite1h', '', 'type="number" min="0" step="any"'), '单位均为美元 / 百万 token。')}
-    </div></details>
-    <details class="setup-advanced"><summary>高级：请求头与价格 JSON</summary><div class="setup-extra">
+    <details class="setup-advanced"><summary>高级：固定请求头</summary><div class="setup-extra">
       ${field('固定请求头（JSON）', `<textarea name="headers" rows="2">${esc(JSON.stringify(existing?.headers ?? {}, null, 2))}</textarea>`, '只填写非机密的路由头。')}
-      ${field('连接单价（JSON 数组）', `<textarea name="pricing" rows="4">${esc(JSON.stringify(existing?.pricing ?? [], null, 2))}</textarea>`, '美元 / 百万 token；未覆盖的模型使用全局价格表。')}
     </div></details>`;
 }
 
@@ -158,8 +141,8 @@ export function modelRefOptions(data: SetupSnapshot, engine: SetupAgent['engine'
       const value = JSON.stringify([c.id, model]);
       const current = selected?.connectionId === c.id && selected.model === model;
       const available = c.enabled !== false && Boolean(c.enabledModels?.includes(model)) && compatible;
-      const priced = c.pricing.some(price => price.model === model) || data.pricing.some(price => price.provider === c.provider && price.model === model);
-      return `<option value="${esc(value)}"${current ? ' selected' : ''}${!available && !current ? ' disabled' : ''}>${esc(model)}${!available ? ' · 不可用' : !priced ? ' · 待补费用规则，不能执行' : ''}</option>`;
+      const priced = data.pricing.some(price => price.provider === c.provider && price.model === model);
+      return `<option value="${esc(value)}"${current ? ' selected' : ''}${!available && !current ? ' disabled' : ''}>${esc(model)}${!available ? ' · 不可用' : !priced ? ' · 不在官方价格表，费用记为未知' : ''}</option>`;
     }).join('')}</optgroup>`;
   }).join('');
   return `<option value="">请选择供应商与模型</option>${options}<option value="legacy">沿用项目上游或旧版连接</option>`;
@@ -196,7 +179,7 @@ function agentFields(existing: SetupAgent | undefined, data: SetupSnapshot, draf
 
 function projectFields(p?: SetupProject): string {
   const repo = p?.repository ? `https://github.com/${p.repository.owner}/${p.repository.repo}` : '';
-  return `<p class="setup-lead">接入已有仓库，并为项目设置费用上限。</p>
+  return `<p class="setup-lead">接入已有仓库；模型用量按项目统计，不设费用上限。</p>
     ${field('项目 ID', text('id', p?.id, `required pattern="[a-z0-9][a-z0-9-]*" ${p ? 'readonly' : ''} placeholder="如 my-project"`))}
     ${field('名称', text('name', p?.name, 'required placeholder="项目名称"'))}
     ${field('GitHub 仓库地址', text('repositoryUrl', repo, 'type="url" placeholder="https://github.com/owner/repo"'), '可留空；交付和 Issue 收录需要 GitHub。GitLab 尚未支持。')}
@@ -204,10 +187,6 @@ function projectFields(p?: SetupProject): string {
     <p class="setup-note">检查为可选操作，不阻止保存；请在启用交付前确认访问权限。</p>
     ${field('核心主机上的仓库路径', text('workspaceDir', p?.workspaceDir, 'required placeholder="/绝对路径/仓库"'), '路径属于运行核心的机器，需事先有本地仓库；不会自动克隆。')}
     ${field('目标分支', text('baseBranch', p?.repository?.baseBranch ?? 'main', 'required'))}
-    ${field('项目预算上限（美元）', text('limitUsd', p?.limitUsd == null ? '' : String(p.limitUsd), 'type="number" min="0.000001" step="any" required'))}
     <label class="setup-check"><input type="checkbox" name="issuesEnabled"${checked(p?.issuesEnabled ?? false)}> 定期收录 GitHub Issue</label>
-    <p class="setup-note">启用后沿用影子模式默认规则，实际收录从核心重启后开始。</p>
-    <label class="setup-check"><input type="checkbox" name="subscriptionMetering" data-subscription-original="${String(p?.subscriptionMetering ?? false)}"${checked(p?.subscriptionMetering ?? false)}> 允许订阅计量</label>
-    <p class="setup-note">开启后，此项目可以调用订阅中转供应商：调用额度由中转 Key 的上限保证，本系统不限次数，费用记为未知、不计入上方美元预算。中转返回 429 时阶段暂停，等待处理。</p>
-    <div class="setup-impact" data-subscription-impact hidden><p class="setup-note" data-subscription-impact-text></p><label class="setup-check"><input type="checkbox" name="confirmSubscription">我已了解订阅计量的影响，重启核心后对新尝试生效</label></div>`;
+    <p class="setup-note">启用后沿用影子模式默认规则，实际收录从核心重启后开始。</p>`;
 }

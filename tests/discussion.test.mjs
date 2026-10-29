@@ -18,7 +18,7 @@ import { GitRepoReader, GitWorkspaces, normalizeRepoPath } from '../src/task-cen
 import { maskCodeSecrets, sensitiveFileLabel } from '../src/task-center/delivery-checks.ts';
 import { ModelAccessRegistry } from '../src/task-center/model-proxy.ts';
 import { AdminTokenStore } from '../src/task-center/auth.ts';
-import { BudgetLedger } from '../src/task-center/budget.ts';
+import { UsageLedger } from '../src/task-center/usage-ledger.ts';
 import { createTaskCenterServer } from '../src/task-center/http.ts';
 import { DiscussionSchema, DiscussionMessageSchema, TaskEventSchema } from '../src/task-center/api-contract.ts';
 
@@ -344,7 +344,7 @@ test('HTTP: read, post, conflict while replying, retry, auth and event schema', 
   const h = harness(t, { model: async () => { await gate; if (failNext) throw new Error('模拟失败'); return '收到'; } });
   const tokens = new AdminTokenStore(h.db);
   const token = tokens.issue();
-  const server = createTaskCenterServer({ store: h.store, tokens, projects, discussion: h.discussion, ledger: new BudgetLedger(h.db, { projects, budget: {} }) });
+  const server = createTaskCenterServer({ store: h.store, tokens, projects, discussion: h.discussion, ledger: new UsageLedger(h.db) });
   await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
   t.after(() => new Promise(resolve => { server.closeAllConnections(); server.close(resolve); }));
   const base = `http://127.0.0.1:${server.address().port}/api/v1`;

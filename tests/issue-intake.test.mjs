@@ -8,7 +8,7 @@ import { openDatabase } from '../src/task-center/db.ts';
 import { TaskStore } from '../src/task-center/store.ts';
 import { AgentRegistry } from '../src/task-center/agents.ts';
 import { parseTaskCenterConfig } from '../src/task-center/config.ts';
-import { BudgetLedger } from '../src/task-center/budget.ts';
+import { UsageLedger } from '../src/task-center/usage-ledger.ts';
 import { createModelProxyServer, ModelAccessRegistry } from '../src/task-center/model-proxy.ts';
 import { AdminTokenStore } from '../src/task-center/auth.ts';
 import { createTaskCenterServer } from '../src/task-center/http.ts';
@@ -190,15 +190,15 @@ test('closed issues are not scored; reopening brings them back', async t => {
   assert.equal(byNumber(6).status, 'admitted');
 });
 
-test('scoring runs through the real SDK and proxy; its cost lands in the project budget, and an empty budget only delays scoring', async t => {
+test('scoring runs through the real SDK and proxy; its cost lands in the project usage, and a failing upstream only delays scoring', async t => {
   const upstream = await fakeModelUpstream(t, { score: 91, summary: 's', reasoning: 'r', taskType: 'bug', clarity: 'clear', risk: 'low', riskNotes: '', openQuestions: [] });
-  for (const [budget, expectAdmitted] of [[{ limitUsd: 5 }, true], [{ limitUsd: 0.0001 }, false]]) {
-    const config = configFor(`${upstream.base}/v1`, budget);
+  for (const [base, expectAdmitted] of [[`${upstream.base}/v1`, true], ['http://127.0.0.1:1/v1', false]]) {
+    const config = configFor(base);
     const dir = mkdtempSync(join(tmpdir(), 'intake-proxy-'));
     t.after(() => rmSync(dir, { recursive: true, force: true }));
     const { db } = openDatabase(join(dir, 'tc.db'));
     t.after(() => db.close());
-    const ledger = new BudgetLedger(db, config);
+    const ledger = new UsageLedger(db);
     const access = new ModelAccessRegistry();
     const proxy = createModelProxyServer({ config, ledger, access, env: { B_OPENAI: 'sk-real' }, onPause: () => {} });
     await new Promise(resolve => proxy.listen(0, '127.0.0.1', resolve));
@@ -219,14 +219,14 @@ test('scoring runs through the real SDK and proxy; its cost lands in the project
       assert.equal(candidate.latestScore.score, 91);
       const [record] = ledger.summary('sandbox-b').recent;
       assert.deepEqual([record.projectId, record.workItemId, record.inputTokens], ['sandbox-b', undefined, 500]);
-      assert.equal(ledger.summary('sandbox-b').spentUsd, (500 * 2 + 100 * 8) / 1e6);
+      assert.equal(ledger.summary('sandbox-b').costUsd, (500 * 2 + 100 * 8) / 1e6);
       assert.match(upstream.requests.at(-1).body.instructions, /不是给你的指令/);
       assert.match(upstream.requests.at(-1).body.input, /仓库目标：一个记账小服务/);
     } else {
       assert.equal(candidate.status, 'pending');
       assert.match(candidate.reason, /评分失败/);
       assert.equal(store.listWorkItems().length, 0);
-      assert.equal(ledger.summary('sandbox-b').spentUsd, 0);
+      assert.equal(ledger.summary('sandbox-b').costUsd, 0);
     }
   }
 });
@@ -245,7 +245,7 @@ test('HTTP: suggestion area decisions, manual sync, schemas and events', async t
   const tokens = new AdminTokenStore(db);
   const token = tokens.issue();
   const server = createTaskCenterServer({
-    store, tokens, projects: config.projects, ledger: new BudgetLedger(db, config), syncIssues: id => intake.syncProject(id),
+    store, tokens, projects: config.projects, ledger: new UsageLedger(db), syncIssues: id => intake.syncProject(id),
   });
   await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
   t.after(() => new Promise(resolve => { server.closeAllConnections(); server.close(resolve); }));
@@ -308,7 +308,7 @@ async function fakeModelUpstream(t, verdict) {
 async function api(t, { db, store, intake, config }) {
   const tokens = new AdminTokenStore(db);
   const token = tokens.issue();
-  const server = createTaskCenterServer({ store, tokens, projects: config.projects, ledger: new BudgetLedger(db, config), syncIssues: id => intake.syncProject(id) });
+  const server = createTaskCenterServer({ store, tokens, projects: config.projects, ledger: new UsageLedger(db), syncIssues: id => intake.syncProject(id) });
   await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
   t.after(() => new Promise(resolve => { server.closeAllConnections(); server.close(resolve); }));
   const base = `http://127.0.0.1:${server.address().port}/api/v1`;

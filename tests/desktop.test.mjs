@@ -9,7 +9,7 @@ import { TaskScheduler } from '../src/task-center/scheduler.ts';
 import { AgentRegistry } from '../src/task-center/agents.ts';
 import { createMockExecutor, RoutingExecutor } from '../src/task-center/executor.ts';
 import { AdminTokenStore } from '../src/task-center/auth.ts';
-import { BudgetLedger } from '../src/task-center/budget.ts';
+import { UsageLedger } from '../src/task-center/usage-ledger.ts';
 import { createTaskCenterServer } from '../src/task-center/http.ts';
 import { applyEvent, emptyBoard, fromSnapshot, groupCards, toCard } from '../desktop/src/board.ts';
 import { SseParser } from '../desktop/src/sse.ts';
@@ -54,7 +54,7 @@ async function core(t, { cli } = {}) {
     const tokens = new AdminTokenStore(db);
     token ??= tokens.issue();
     const server = createTaskCenterServer({
-      store, tokens, projects: [project], ledger: new BudgetLedger(db, { projects: [project], budget: {} }),
+      store, tokens, projects: [project], ledger: new UsageLedger(db),
       corsOrigins: ['tauri://localhost'], heartbeatMs: 200,
     });
     await new Promise(resolve => server.listen(port, '127.0.0.1', resolve));

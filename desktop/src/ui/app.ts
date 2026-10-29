@@ -27,7 +27,7 @@ import { discussionLog, discussionSection } from './discussion.js';
 import {projectPlans} from './project-plans.js';
 import {inspectionForm,projectSuggestions} from './project-inspection.js';
 import { ConversationEditors, mergeDiscussionSnapshot, replyState, upsertMessage } from '../discussion.js';
-import { affectedAgents, agentDraftForConnection, billingImpact, engineDraft, localImport, modelsForConnection, recommendRoles, ROLE_PRESETS, smallModelChoice, uniqueId, type SetupDraft } from '../local-setup.js';
+import { affectedAgents, agentDraftForConnection, engineDraft, localImport, modelsForConnection, recommendRoles, ROLE_PRESETS, smallModelChoice, uniqueId, type SetupDraft } from '../local-setup.js';
 
 type View = 'inbox' | 'tasks' | 'setup' | 'project';
 type Selection = { kind: 'task'; id: string } | { kind: 'decision'; key: string } | { kind: 'new' }
@@ -56,8 +56,8 @@ export class App {
   private reviews: Awaited<ReturnType<CoreClient['projectReviews']>> = {plans:[],suggestions:[]};
   private reviewsError?: string;
   private projects: ProjectSummary[] = [];
-  /** 全局用量：已核实美元与订阅调用次数分开展示，不混算（D20） */
-  private spend?: { spentUsd: number; limitUsd: number | null; subscriptionCalls: number };
+  /** 全局用量（D21 只统计）：按官方价折算的费用与费用未知的调用次数分开展示，不混算 */
+  private spend?: { costUsd: number; unpricedCalls: number };
   private connection: ConnectionState = { kind: 'connecting' };
   private view: View = 'inbox';
   private tasksMode: 'list' | 'flow' = 'list';
@@ -361,7 +361,7 @@ export class App {
     if (!first) return;
     try {
       const usage = await this.client.usage(first.id);
-      this.spend = { spentUsd: usage.global.spentUsd, limitUsd: usage.global.limitUsd, subscriptionCalls: usage.global.subscription?.calls ?? 0 };
+      this.spend = { costUsd: usage.global.costUsd, unpricedCalls: usage.global.unpriced.calls };
       this.renderStatus();
     } catch {
       // 用量只是参考信息，取不到时不显示
@@ -500,8 +500,8 @@ export class App {
       : '需要重新连接';
     foot.innerHTML = `
       <div class="conn conn-${state.kind}" title="${esc(state.kind === 'reconnecting' ? state.reason : this.client.baseUrl)}"><i class="conn-dot"></i><span>${esc(text)}</span></div>
-      <div class="spend"><span>已核实花费</span><span class="mono">${this.spend ? `${usd(this.spend.spentUsd)}${this.spend.limitUsd != null ? ` / ${usd(this.spend.limitUsd)}` : ''}` : '—'}</span></div>
-      ${this.spend?.subscriptionCalls ? `<div class="spend" title="订阅中转调用的金额未知，不计入美元花费"><span>订阅用量</span><span class="mono">${this.spend.subscriptionCalls} 次 · 金额未知</span></div>` : ''}
+      <div class="spend" title="按官方价格表折算，只用于统计"><span>累计用量</span><span class="mono">${this.spend ? usd(this.spend.costUsd) : '—'}</span></div>
+      ${this.spend?.unpricedCalls ? `<div class="spend" title="模型不在官方价格表中，无法折算费用"><span>费用未知</span><span class="mono">${this.spend.unpricedCalls} 次调用</span></div>` : ''}
       <button type="button" class="btn-ghost signout" data-signout title="从钥匙串删除令牌并断开">${ICONS.logout}<span>断开</span></button>`;
     const shell = this.root.querySelector<HTMLElement>('.shell');
     shell?.classList.toggle('is-offline', state.kind === 'reconnecting');
@@ -629,7 +629,7 @@ export class App {
       if (selection?.kind !== 'project') { scroll.innerHTML = looseSheet('选择一个项目', '项目对话与每个工作项的讨论分别保存。', back); this.renderPlate(); return; }
       const id = `project:${selection.id}`;
       const cached = this.discussions.get(id);
-      scroll.innerHTML = `<div class="sheet"><header class="sheet-head paper-buff"><h1 class="sheet-title">${esc(this.projectName(selection.id))}</h1><p class="setup-note">与产品经理讨论项目；回复按项目预算计费，代码查看只读。</p></header>${discussionSection(id, cached?.data, cached?.error, true)}${inspectionForm(selection.id, !cached?.data || replyState(cached.data.messages).kind==='replying')}<div data-project-suggestions-slot>${projectSuggestions(cached?.data?.suggestions)}</div><div data-project-plans>${projectPlans(cached?.data?.plans)}</div></div>`;
+      scroll.innerHTML = `<div class="sheet"><header class="sheet-head paper-buff"><h1 class="sheet-title">${esc(this.projectName(selection.id))}</h1><p class="setup-note">与产品经理讨论项目；回复的用量计入项目统计，代码查看只读。</p></header>${discussionSection(id, cached?.data, cached?.error, true)}${inspectionForm(selection.id, !cached?.data || replyState(cached.data.messages).kind==='replying')}<div data-project-suggestions-slot>${projectSuggestions(cached?.data?.suggestions)}</div><div data-project-plans>${projectPlans(cached?.data?.plans)}</div></div>`;
       this.restoreEditor(id);
       this.renderPlate(); return;
     }
@@ -820,8 +820,7 @@ export class App {
       const target = event.target as HTMLInputElement;
       const connectionForm = target.closest<HTMLFormElement>('form[data-setup-form=connection]');
       if (connectionForm && target.name === 'name') connectionForm.dataset.nameTouched = 'true';
-      if (connectionForm && target.name !== 'confirmImpact' && target.name !== 'confirmBilling') { this.connectionDiagnostics.changed(connectionForm, target); this.updateProviderImpact(connectionForm); }
-      if (target.name === 'billing' || target.name === 'subscriptionMetering') this.updateBillingImpact(target.closest<HTMLFormElement>('form')!);
+      if (connectionForm && target.name !== 'confirmImpact') { this.connectionDiagnostics.changed(connectionForm, target); this.updateProviderImpact(connectionForm); }
       if (target.name === 'repositoryUrl') {
         const result = target.closest('form')?.querySelector<HTMLElement>('[data-repo-result]');
         if (result) result.textContent = '';
@@ -931,25 +930,6 @@ export class App {
     }
   }
 
-  /** 计费方式或订阅计量开关与保存前不同时，展示影响并要求确认（D20） */
-  private updateBillingImpact(form: HTMLFormElement): void {
-    if (!this.setupData) return;
-    const connection = form.dataset.setupForm === 'connection';
-    const control = form.querySelector<HTMLInputElement | HTMLSelectElement>(connection ? '[name=billing]' : '[name=subscriptionMetering]');
-    const box = form.querySelector<HTMLElement>(connection ? '[data-billing-impact]' : '[data-subscription-impact]');
-    if (!control || !box) return;
-    const next = connection ? control.value as 'metered' | 'subscription' : (control as HTMLInputElement).checked;
-    const original = connection ? control.dataset.billingOriginal : control.dataset.subscriptionOriginal;
-    // 新建供应商没有原值，不需要确认；新建项目开启订阅计量同样需要确认
-    const changed = connection ? Boolean(original) && original !== next : String(next) !== original;
-    box.hidden = !changed;
-    const text = box.querySelector<HTMLElement>('[data-billing-impact-text], [data-subscription-impact-text]');
-    const id = connection ? form.dataset.expectedId ?? '' : String(new FormData(form).get('id') ?? '');
-    if (text) text.textContent = changed ? billingImpact(this.setupData, connection ? 'connection' : 'project', id, next) : '';
-    const checkbox = box.querySelector<HTMLInputElement>('input[type=checkbox]');
-    if (checkbox) checkbox.checked = false;
-  }
-
   private updateProviderImpact(form: HTMLFormElement): void {
     const status = form.querySelector<HTMLElement>('[data-provider-impact]');
     const confirmation = form.querySelector<HTMLElement>('[data-confirm-impact]');
@@ -1006,8 +986,6 @@ export class App {
       field?.focus({ preventScroll: true });
       return;
     }
-    const unblock = hit('[data-diagnostic-unblock]');
-    if (unblock) return this.connectionDiagnostics.unblock(unblock.closest<HTMLFormElement>('form')!);
     const diagnostic = hit('[data-diagnostic-action]');
     if (diagnostic) {
       const action = diagnostic.dataset.diagnosticAction as 'check' | 'models' | 'probe';
@@ -1172,11 +1150,6 @@ export class App {
         const affected = affectedAgents(this.setupData, form.dataset.expectedId ?? '', change.connection.enabled !== false, change.connection.enabledModels);
         if (affected.length && !data.has('confirmImpact')) throw new Error('请确认受影响的 Agent 后保存。');
         if (affected.length) change.confirmImpact = true;
-        const billing = form.querySelector<HTMLSelectElement>('[name=billing]');
-        if (billing?.dataset.billingOriginal && billing.dataset.billingOriginal !== billing.value) {
-          if (!data.has('confirmBilling')) throw new Error('请确认计费方式变更的影响后保存。');
-          change.confirmImpact = true;
-        }
         if (mode === 'create') {
           form.dataset.idempotencyKey ??= crypto.randomUUID();
           change.idempotencyKey = form.dataset.idempotencyKey;
@@ -1200,12 +1173,8 @@ export class App {
           engine: value('engine') as 'direct' | 'claude-code' | 'codex', ...selected, projects: all ? null : scope,
           maxConcurrency: Number(value('maxConcurrency')) } };
       } else if (kind === 'project') {
-        const subscription = data.has('subscriptionMetering');
-        const switched = String(subscription) !== form.querySelector<HTMLInputElement>('[name=subscriptionMetering]')?.dataset.subscriptionOriginal;
-        if (switched && !data.has('confirmSubscription')) throw new Error('请确认订阅计量开关变更的影响后保存。');
-        change = { kind, revision, ...identity, ...(switched ? { confirmImpact: true } : {}), project: { id: value('id'), name: value('name'), workspaceDir: value('workspaceDir'),
-          limitUsd: Number(value('limitUsd')), repositoryUrl: value('repositoryUrl'), baseBranch: value('baseBranch'), issuesEnabled: data.has('issuesEnabled'),
-          subscriptionMetering: subscription } };
+        change = { kind, revision, ...identity, project: { id: value('id'), name: value('name'), workspaceDir: value('workspaceDir'),
+          repositoryUrl: value('repositoryUrl'), baseBranch: value('baseBranch'), issuesEnabled: data.has('issuesEnabled') } };
       } else return;
       submit.disabled = true;
       form.dataset.saving = 'true';

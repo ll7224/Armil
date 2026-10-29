@@ -13,7 +13,7 @@ import { TaskScheduler } from '../src/task-center/scheduler.ts';
 import { DockerStageExecutor } from '../src/task-center/docker-executor.ts';
 import { RoutingExecutor } from '../src/task-center/executor.ts';
 import { ProductFlowExecutor } from '../src/task-center/product.ts';
-import { BudgetLedger } from '../src/task-center/budget.ts';
+import { UsageLedger } from '../src/task-center/usage-ledger.ts';
 import { ModelAccessRegistry, createModelProxyServer } from '../src/task-center/model-proxy.ts';
 import { IssueIntake } from '../src/task-center/intake.ts';
 import { DirectStageExecutor } from '../src/task-center/classifier.ts';
@@ -36,7 +36,7 @@ function database(t) {
 
 async function proxy(t, config, db, registry) {
   const calls = [];
-  const ledger = new BudgetLedger(db, config);
+  const ledger = new UsageLedger(db);
   const server = createModelProxyServer({ config, ledger, access: registry, env,
     fetchImpl: async (url, init) => { calls.push({ url, headers: Object.fromEntries(init.headers.entries()) }); return new Response(JSON.stringify({ usage: { input_tokens: 10, output_tokens: 5 }, content: [] }), { status: 200, headers: { 'content-type': 'application/json' } }); },
   });
@@ -60,32 +60,29 @@ test('connection definitions validate reference, provider, uniqueness and prohib
   assert.throws(() => configFor({ connections: [{ ...connA, headers: { Authorization: 'bad' } }] }), /不能在 headers 中配置/);
   assert.throws(() => configFor({ connections: [{ ...connA, baseUrl: 'https://user:password@a.example' }] }), /不含凭证/);
   assert.throws(() => configFor({ connections: [{ ...connA, baseUrl: 'https://a.example?token=secret' }] }), /查询参数/);
+  // 连接级单价已不再使用（D21）：旧配置可读取并被丢弃，未定价的模型也能配置
   const localPrice = { model: 'connection-only', inputPerMTok: 7, outputPerMTok: 8 };
-  assert.doesNotThrow(() => configFor({ connections: [{ ...connA, pricing: [localPrice] }], agents: [{ ...classifier, model: 'connection-only' }] }));
-  assert.throws(() => configFor({ connections: [{ ...connA, pricing: [localPrice, localPrice] }] }), /模型价格重复/);
+  const legacy = configFor({ connections: [{ ...connA, pricing: [localPrice, localPrice], billing: 'subscription' }], agents: [{ ...classifier, model: 'connection-only' }] });
+  assert.equal(legacy.connections[0].pricing, undefined);
   assert.throws(() => configFor({ agents: [{ ...classifier, projects: ['unknown'] }] }), /不存在的项目/);
 });
 
-test('connection-specific prices are used for both reservation and project settlement', async t => {
+test('relay connections are costed with the official price, never a relay-specific one', async t => {
   const { db } = database(t);
-  const localPrice = { model: 'm', inputPerMTok: 20, outputPerMTok: 50 };
-  const config = configFor({ connections: [{ ...connA, pricing: [localPrice] }, connB] });
+  const config = configFor({ connections: [{ ...connA, pricing: [{ model: 'm', inputPerMTok: 20, outputPerMTok: 50 }] }, connB] });
   const registry = new ModelAccessRegistry();
   const agents = new AgentRegistry(config.agents, config.projects, config.connections, env);
   const token = registry.issue({ projectId: 'p', connection: agents.connectionFor(config.agents[0]) });
   const p = await proxy(t, config, db, registry);
-  assert.equal((await p.call(token)).status, 200);
-  assert.equal(p.ledger.summary('p').spentUsd, (10 * 20 + 5 * 50) / 1e6);
-  config.projects[0].budget.limitUsd = 0.0007;
-  assert.equal((await p.call(token)).status, 403, 'higher per-connection reservation exceeds remaining balance');
-  assert.equal(p.calls.length, 1);
+  for (let i = 0; i < 3; i++) assert.equal((await p.call(token)).status, 200, 'no budget stops repeated calls');
+  assert.equal(p.ledger.summary('p').costUsd, 3 * (10 * 2 + 5 * 5) / 1e6);
 });
 
 test('explicit catalog admits only enabled selected models while legacy routes retain their contract', async t => {
   const { db } = database(t);
   const config = configFor({ pricing: [price, { ...price, model: 'other' }], connections: [{ ...connA, enabledModels: [' m ', 'm', 'other'] }, connB] });
   assert.deepEqual(config.connections[0].enabledModels, ['m', 'other']);
-  const agents = new AgentRegistry(config.agents, config.projects, config.connections, env, config.pricing);
+  const agents = new AgentRegistry(config.agents, config.projects, config.connections, env);
   assert.equal(agents.connectionUnavailable(config.agents[0]), undefined);
   assert.deepEqual(agents.connectionFor(config.agents[0]).allowedModels, ['m']);
   const registry = new ModelAccessRegistry(); const token = registry.issue({ projectId: 'p', connection: agents.connectionFor(config.agents[0]) });
@@ -94,22 +91,17 @@ test('explicit catalog admits only enabled selected models while legacy routes r
   assert.equal((await p.call(token, undefined, 'other')).status, 403);
   assert.equal(p.calls.length, 1, 'a priced but unselected model is not sent upstream');
   assert.match(agents.connectionUnavailable({ ...config.agents[0], model: 'missing' }), /未启用/);
-  const disabled = new AgentRegistry(config.agents, config.projects, [{ ...config.connections[0], enabled: false }], env, config.pricing);
+  const disabled = new AgentRegistry(config.agents, config.projects, [{ ...config.connections[0], enabled: false }], env);
   assert.match(disabled.connectionUnavailable(config.agents[0]), /停用/);
 });
 
-test('new catalog route snapshots the effective global price across a core restart', async t => {
+test('an attempt snapshot from before D21 with frozen prices still routes; cost uses the current official table', async t => {
   const {db}=database(t);
-  const original=configFor({connections:[{...connA,enabledModels:['m']}],pricing:[price]});
-  const agent=new AgentRegistry(original.agents,original.projects,original.connections,env,original.pricing);
-  const snapshot=agent.connectionFor(original.agents[0]);
-  assert.equal(snapshot.pricesLocked,true);assert.equal(snapshot.prices[0].inputPerMTok,2);
-  const updated=configFor({connections:[{...connA,enabledModels:['m']}],pricing:[{...price,inputPerMTok:20,outputPerMTok:50}]});
+  const config=configFor({connections:[{...connA,enabledModels:['m']}],pricing:[{...price,inputPerMTok:20,outputPerMTok:50}]});
+  const snapshot={...new AgentRegistry(config.agents,config.projects,config.connections,env).connectionFor(config.agents[0]),prices:[],pricesLocked:true};
   const registry=new ModelAccessRegistry();const token=registry.issue({projectId:'p',connection:snapshot});
-  const p=await proxy(t,updated,db,registry);assert.equal((await p.call(token)).status,200);
-  assert.equal(p.ledger.summary('p').spentUsd,(10*2+5*5)/1e6);
-  const absent={...snapshot,prices:[]};const denied=registry.issue({projectId:'p',connection:absent});
-  assert.equal((await p.call(denied)).status,403);assert.equal(p.calls.length,1);
+  const p=await proxy(t,config,db,registry);assert.equal((await p.call(token)).status,200);
+  assert.equal(p.ledger.summary('p').costUsd,(10*20+5*50)/1e6);
 });
 
 test('only connected agents with a present key participate; old project-based agents keep their original contract', () => {
@@ -145,26 +137,6 @@ test('a missing connection key leaves work visible and lets another scorer handl
   assert.equal(store.listCandidates()[0].status, 'suggested');
 });
 
-test('a blocked stage reevaluates its old estimate when the same connection configuration changes', async t => {
-  const { db } = database(t);
-  const config = configFor({ agents: [{ ...classifier, capabilities: ['test'] }], projects: [{ ...project, budget: { limitUsd: 0.02 } }] });
-  const originalAgents = new AgentRegistry(config.agents, config.projects, config.connections, env);
-  const store = new TaskStore(db);
-  const item = store.createWorkItem({ projectId: 'p', template: 'standalone-test', title: 't', goal: 'g' });
-  const [stage] = store.listStageTasks(item.id);
-  store.claimStage(stage.id, 'old', 90000, classifier.id);
-  store.markNeedsAttention(stage.id, 'old', '预算不足', { provider: 'anthropic', model: 'm', micros: 86000, agentId: classifier.id, agentProvider: 'anthropic', agentModel: 'm', agentEngine: 'direct', agentConnection: originalAgents.connectionFor(config.agents[0]) });
-  const ledger = new BudgetLedger(db, config);
-  const make = agents => new TaskScheduler(store, { run: async () => ({ output: 'ok' }), inspectInterrupted: async () => ({ kind: 'restart' }) }, config.projects, { owner: 'new', agents, leaseMs: 90000, pollIntervalMs: 100, retryBlockedReason: (p, a, estimate) => ledger.retryBlockReason(p.id, a.provider, estimate) });
-  const before = make(originalAgents);
-  assert.equal(before.workItemControls(item.id).retry, false);
-  const renamed = new AgentRegistry(config.agents, config.projects, config.connections.map(c => c.id === 'a' ? { ...c, name: '新名称' } : c), env);
-  assert.deepEqual(renamed.connectionFor(config.agents[0]), originalAgents.connectionFor(config.agents[0]));
-  assert.equal(make(renamed).workItemControls(item.id).retry, false, 'display name does not invalidate the earlier budget estimate');
-  const changed = new AgentRegistry(config.agents, config.projects, config.connections.map(c => c.id === 'a' ? { ...c, baseUrl: 'https://changed.example' } : c), env);
-  assert.equal(make(changed).workItemControls(item.id).retry, true);
-});
-
 test('same project routes each token to its own connection while legacy traffic and project metering remain intact', async t => {
   const { db } = database(t);
   const config = configFor();
@@ -182,7 +154,7 @@ test('same project routes each token to its own connection while legacy traffic 
   ]);
   assert.equal(p.ledger.summary('p').recent.length, 3);
   assert.deepEqual(p.ledger.summary('p').recent.map(row=>[row.connectionId,row.attempt]), [[undefined,undefined],['b',undefined],['a',2]]);
-  assert.ok(p.ledger.summary('p').spentUsd > 0);
+  assert.ok(p.ledger.summary('p').costUsd > 0);
   assert.equal((await p.call(a, '/openai/v1/responses')).status, 403, 'token cannot fall back to another provider');
   assert.equal(p.calls.length, 3);
   const missing = registry.issue({ projectId: 'p', connection: { connectionId: 'missing', provider: 'anthropic', upstream: { apiKeyEnv: 'UNSET', headers: {} } } });
@@ -220,7 +192,7 @@ test('real classification and scoring SDK calls use different connections and ch
   const config = configFor({ agents: [classifier, { ...classifier, id: 'scorer', capabilities: ['score'], connectionId: 'b' }], projects: [{ ...project, models: {}, repository: { owner: 'x', repo: 'y' }, issues: { shadow: { enabled: false } } }] });
   const agents = new AgentRegistry(config.agents, config.projects, config.connections, env);
   const registry = new ModelAccessRegistry();
-  const ledger = new BudgetLedger(db, config);
+  const ledger = new UsageLedger(db);
   const requests = [];
   const server = createModelProxyServer({ config, ledger, access: registry, env, fetchImpl: async (url, init) => {
     const input = JSON.parse(Buffer.from(init.body).toString());

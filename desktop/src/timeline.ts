@@ -17,6 +17,7 @@ export type HistoryEvent =
   | { seq: number; createdAt: string; type: 'escalation.updated'; payload: { escalation: Escalation & { decisionNote?: string } } }
   | { seq: number; createdAt: string; type: 'gate.updated'; payload: { gate: GateApproval & { decidedBy?: string; decisionNote?: string } } }
   | { seq: number; createdAt: string; type: 'artifact.updated'; payload: { artifact: ProductArtifact } }
+  | { seq: number; createdAt: string; type: 'attempt.usage_alert'; payload: { workItemId?: string; stageId: string; attempt: number; costUsd: number; tokens: number; unpricedCalls: number; reason: string } }
   | { seq: number; createdAt: string; type: 'work_item.controlled'; payload: { workItemId: string; stageId: string; attempt: number; action: 'retry' | 'stop'; actor: string; note?: string; oldAgentId?: string; newAgentId?: string; route?: { provider: string; model: string; engine: string; connectionId?: string } } }
   | { seq: number; createdAt: string; type: 'candidate.updated'; payload: { candidate: { repo: string; number: number; status: string } } };
 
@@ -157,6 +158,13 @@ export function buildTimeline(events: HistoryEvent[]): TimelineEntry[] {
       case 'work_item.controlled':
         push(event, { actor: person(event.payload.actor), tone: 'human', text: event.payload.action === 'retry' ? event.payload.newAgentId ? `指定 ${event.payload.newAgentId} 重试当前阶段` : '要求重试当前阶段' : '停止了工作项', detail: [event.payload.note, event.payload.route ? `选择时：${event.payload.oldAgentId ?? '未知'} → ${event.payload.newAgentId} · ${event.payload.route.engine} · ${event.payload.route.provider} / ${event.payload.route.model}${event.payload.route.connectionId ? ` · ${event.payload.route.connectionId}` : ''}` : ''].filter(Boolean).join('\n') || undefined });
         break;
+      case 'attempt.usage_alert': {
+        // 执行异常提醒（D21）：只提示这次执行可能有问题，不中止执行
+        const stage = stages.get(event.payload.stageId);
+        push(event, { actor: '核心', tone: 'attention', text: `执行用量异常：${stage ? `阶段 ${stage.stageKey} ` : ''}第 ${event.payload.attempt} 次执行`,
+          detail: `${event.payload.reason}。执行未中止，可能卡在循环里，请查看日志。` });
+        break;
+      }
       case 'candidate.updated':
         if (event.payload.candidate.status === 'admitted') {
           push(event, { actor: '核心', tone: 'quiet', text: `Issue ${event.payload.candidate.repo}#${event.payload.candidate.number} 准入` });

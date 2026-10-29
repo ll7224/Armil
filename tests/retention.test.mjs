@@ -11,7 +11,7 @@ import { RetentionService } from '../src/task-center/retention.ts';
 import { readStageLog, stageLogPath } from '../src/task-center/docker-executor.ts';
 import { parseTaskCenterConfig } from '../src/task-center/config.ts';
 import { AdminTokenStore } from '../src/task-center/auth.ts';
-import { BudgetLedger } from '../src/task-center/budget.ts';
+import { UsageLedger } from '../src/task-center/usage-ledger.ts';
 import { createTaskCenterServer } from '../src/task-center/http.ts';
 import { WorkItemDetailSchema } from '../src/task-center/api-contract.ts';
 
@@ -186,7 +186,7 @@ test('worktrees are removed 3 days after the task ends, and the diff summary sta
 
   const tokens = new AdminTokenStore(h.db);
   const token = tokens.issue();
-  const server = createTaskCenterServer({ store: h.store, tokens, projects: h.config.projects, ledger: new BudgetLedger(h.db, h.config) });
+  const server = createTaskCenterServer({ store: h.store, tokens, projects: h.config.projects, ledger: new UsageLedger(h.db) });
   await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
   t.after(() => new Promise(resolve => { server.closeAllConnections(); server.close(resolve); }));
   const res = await fetch(`http://127.0.0.1:${server.address().port}/api/v1/work-items/${item.id}`, { headers: { authorization: `Bearer ${token}` } });

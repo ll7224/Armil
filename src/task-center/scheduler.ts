@@ -6,14 +6,12 @@
  * 2. 再按项目轮转填补空闲槽位，同时受项目级与全局并发上限约束；
  * 3. 每个运行中的阶段按租约 1/3 周期续租，续租失败（被接管）立即中止执行。
  */
-import { isDeepStrictEqual } from 'node:util';
 import { isBlockedStage, isBlockedStatus, WorkItemControlError, type WorkItemControlAction, type WorkItemControlInput, type WorkItemControls } from './work-item-control.js';
 import type { AgentRegistry } from './agents.js';
-import type { BudgetEstimate } from './budget.js';
-import type { AgentConfig, AgentEngine, ModelRoute, ProjectConfig } from './config.js';
+import type { AgentConfig, AgentEngine, ProjectConfig } from './config.js';
 import type { ModelAccess, StageExecutor, StopReason } from './executor.js';
 import type { ModelAccessRegistry } from './model-proxy.js';
-import type { RecordedBudgetEstimate, RetryBudgetEstimate, StageTask, TaskStore } from './store.js';
+import type { StageTask, TaskStore } from './store.js';
 
 export interface SchedulerOptions {
   /** 本核心实例 id，作为认领持有者写入数据库 */
@@ -47,11 +45,6 @@ export interface SchedulerOptions {
   engineUnavailable?: (engine: AgentEngine) => string | undefined;
   /** tick 内部异常回调（例如数据库错误），用于日志 */
   onError?: (error: unknown) => void;
-  /**
-   * Agent 当前能否调用模型的快速检查（厂商封禁、预算）。手动重试据此判断资格，正常调度据此优先挑可用厂商的 Agent；
-   * 最终准入仍由模型代理执行。
-   */
-  retryBlockedReason?: (project: ProjectConfig, agent: AgentConfig, estimate?: { micros: number; approximate?: boolean }) => string | undefined;
 }
 
 /** 本核心正在执行的一个阶段 */
@@ -67,8 +60,6 @@ interface Run {
   done: Promise<void>;
   /** 被 pauseStage 暂停时的原因；设置后执行结果一律不提交，阶段转为「待人处理」 */
   pauseReason?: string;
-  /** 本次暂停对应的预算拒绝预估，与暂停原因一同持久化 */
-  pauseEstimate?: RecordedBudgetEstimate;
   /**
    * 订阅上游最近一次返回 429 的原因（D20）；之后有成功响应即清除。
    * 执行结束时仍存在，说明 CLI 重试后没有恢复：阶段转为待人处理，不自动重试。
@@ -134,7 +125,7 @@ export class TaskScheduler {
   }
 
   /**
-   * 暂停一个正在执行的阶段（例如模型代理发现预算耗尽）：中止 CLI，阶段与工作项转为「待人处理」并记录原因。
+   * 暂停一个正在执行的阶段（例如模型代理发现缺 Key 或模型未启用）：中止 CLI，阶段与工作项转为「待人处理」并记录原因。
    * @returns 该阶段是否正由本核心执行
    */
   /** 记录或清除订阅上游的 429；只影响同一次尝试，不中止执行，让 CLI 自己的重试继续 */
@@ -144,15 +135,11 @@ export class TaskScheduler {
     run.upstreamLimitReason = reason;
   }
 
-  pauseStage(stageId: string, reason: string, details?: { attempt?: number; estimate?: BudgetEstimate; connection?: ModelRoute }): boolean {
+  pauseStage(stageId: string, reason: string, details?: { attempt?: number }): boolean {
     const run = this.runs.get(stageId);
     if (run && details?.attempt !== undefined && details.attempt !== run.stage.attempts) return false;
     if (!run || run.pauseReason) return Boolean(run);
     run.pauseReason = reason;
-    if (details?.estimate) run.pauseEstimate = {
-      ...details.estimate, agentId: run.agent.id, agentProvider: run.agent.provider, agentModel: run.agent.model, agentEngine: run.agent.engine,
-      ...(details.connection ? { agentConnection: details.connection } : {}),
-    };
     run.abort.abort(stop('paused', reason));
     return true;
   }
@@ -167,7 +154,7 @@ export class TaskScheduler {
     const unconfirmed = this.exitUnconfirmed.get(stage.id);
     const project = this.projects.find(p => p.id === item.projectId);
     const agents = project ? this.options.agents.eligible(stage.capability, project.id).map(agent => {
-      const unavailable = this.agentRetryReason(stage, project, agent);
+      const unavailable = this.agentRetryReason(agent);
       return { id: agent.id, role: agent.role, engine: agent.engine, provider: agent.provider, model: agent.model,
         ...(agent.connectionId ? { connectionId: agent.connectionId } : {}), ...(unavailable ? { reason: unavailable } : {}) };
     }) : [];
@@ -178,9 +165,8 @@ export class TaskScheduler {
     };
   }
 
-  private agentRetryReason(stage: StageTask, project: ProjectConfig, agent: AgentConfig): string | undefined {
-    return this.options.agents.connectionUnavailable(agent) ?? this.options.agents.projectUnavailable(agent, project.id) ?? this.options.engineUnavailable?.(agent.engine)
-      ?? this.checkFor(project, this.store.retryBudgetEstimate(stage))(agent);
+  private agentRetryReason(agent: AgentConfig): string | undefined {
+    return this.options.agents.connectionUnavailable(agent) ?? this.options.engineUnavailable?.(agent.engine);
   }
 
   private retryReason(stage: StageTask, agentId?: string): string | undefined {
@@ -192,26 +178,11 @@ export class TaskScheduler {
     if (agentId) {
       const agent = this.options.agents.eligible(stage.capability, project.id).find(item => item.id === agentId);
       if (!agent) return `Agent ${agentId} 不具备该阶段能力或不参与此项目`;
-      return this.agentRetryReason(stage, project, agent);
+      return this.agentRetryReason(agent);
     }
-    // 检查资格而非当前并发；繁忙的合格 Agent 可以正常排队。任意一个合格 Agent 可用即可重试，都不可用时给出挑中者的原因
-    const check = this.checkFor(project, this.store.retryBudgetEstimate(stage));
-    const pick = this.options.agents.pick(stage.capability, project.id, new Map(), this.options.engineUnavailable, agent => !check(agent));
-    if (pick.kind === 'none') return pick.reason;
-    if (pick.kind === 'picked') return check(pick.agent);
-    return undefined;
-  }
-
-  /** 预估只约束产生该请求且配置未变的 Agent；旧版只有 Agent id。 */
-  private checkFor(project: ProjectConfig, estimate?: RetryBudgetEstimate): (agent: AgentConfig) => string | undefined {
-    const check = this.options.retryBlockedReason;
-    return agent => {
-      const matches = estimate && ('legacyAgentId' in estimate
-        ? estimate.legacyAgentId === agent.id
-        : estimate.agentId === agent.id && estimate.agentProvider === agent.provider && estimate.agentModel === agent.model && estimate.agentEngine === agent.engine
-          && isDeepStrictEqual(estimate.agentConnection, this.options.agents.connectionFor(agent)));
-      return check?.(project, agent, matches ? { micros: estimate.micros, approximate: 'approximate' in estimate } : undefined);
-    };
+    // 检查资格而非当前并发；繁忙的合格 Agent 可以正常排队。任意一个合格 Agent 可用即可重试，都不可用时给出原因
+    const pick = this.options.agents.pick(stage.capability, project.id, new Map(), this.options.engineUnavailable);
+    return pick.kind === 'none' ? pick.reason : undefined;
   }
 
   async controlWorkItem(workItemId: string, action: WorkItemControlAction, input: WorkItemControlInput, actor: string): Promise<void> {
@@ -232,7 +203,7 @@ export class TaskScheduler {
         this.exitUnconfirmed.set(stage.id, (error as Error).message);
         throw new WorkItemControlError(409, `旧执行未确认退出：${(error as Error).message}；恢复 Docker 后再操作`);
       }
-      // 等待容器期间审批或预算可能变化，提交前再校验；事务内再次核对阶段/尝试。
+      // 等待容器期间审批或配置可能变化，提交前再校验；事务内再次核对阶段/尝试。
       if (this.stopping) throw new WorkItemControlError(409, '核心正在停止，请稍后重试');
       if (action === 'retry') {
         const reason = this.retryReason(stage, input.agentId);
@@ -308,30 +279,22 @@ export class TaskScheduler {
         if (this.controls.has(ready.workItemId)) continue;
         const dependency = this.store.dependencyReason(ready.workItemId);
         if (dependency) { this.store.setWaitingReason(ready.id, dependency); continue; }
-        const estimate = this.store.retryBudgetEstimate(ready);
-        const check = this.checkFor(project, estimate);
         const chosen = ready.retryAgentId ? agents.eligible(ready.capability, project.id).find(agent => agent.id === ready.retryAgentId) : undefined;
         if (ready.retryAgentId && !chosen) { this.store.setWaitingReason(ready.id, `指定 Agent ${ready.retryAgentId} 不可用或不再具备阶段资格`); continue; }
         if (chosen) {
-          const reason = this.agentRetryReason(ready, project, chosen);
+          const reason = this.agentRetryReason(chosen);
           if (reason) { this.store.setWaitingReason(ready.id, reason); continue; }
           if ((agentLoad.get(chosen.id) ?? 0) >= chosen.maxConcurrency) { this.store.setWaitingReason(ready.id, `等待指定 Agent ${chosen.id} 空闲`); continue; }
           const stage = this.store.claimStage(ready.id, owner, leaseMs, chosen.id, { engine: chosen.engine, provider: chosen.provider, model: chosen.model, ...(chosen.connectionId ? { connectionId: chosen.connectionId } : {}) });
           if (stage) { this.nextProject = index + 1; return { stage, agent: chosen }; }
           continue;
         }
-        const pick = agents.pick(ready.capability, project.id, agentLoad, this.options.engineUnavailable, agent => !check(agent));
+        const pick = agents.pick(ready.capability, project.id, agentLoad, this.options.engineUnavailable);
         if (pick.kind === 'none') {
           this.store.setWaitingReason(ready.id, pick.reason);
           continue;
         }
         if (pick.kind === 'busy') continue;
-        // 手动重试获准后预算仍可能变化；若所有候选都不再可用，等待而不是回退到必然受阻的 Agent。
-        const reason = estimate && check(pick.agent);
-        if (reason) {
-          this.store.setWaitingReason(ready.id, reason);
-          continue;
-        }
         const stage = this.store.claimStage(ready.id, owner, leaseMs, pick.agent.id);
         if (stage) {
           this.nextProject = index + 1;
@@ -340,12 +303,6 @@ export class TaskScheduler {
       }
     }
     return undefined;
-  }
-
-  /** 新尝试的连接快照；订阅连接在认领时已通过项目开关检查，记下准入项目随尝试保存 */
-  private admittedRoute(agent: AgentConfig, projectId: string): ModelRoute | undefined {
-    const route = this.options.agents.connectionFor(agent);
-    return route?.billing === 'subscription' && !this.options.agents.projectUnavailable(agent, projectId) ? { ...route, subscriptionAdmitted: projectId } : route;
   }
 
   /** 每个 Agent 当前在本核心上执行的阶段数 */
@@ -421,7 +378,7 @@ export class TaskScheduler {
       workItemId: workItem.id,
       stageId: stage.id,
       attempt: stage.attempts,
-      connection: this.admittedRoute(agent, project.id),
+      connection: this.options.agents.connectionFor(agent),
       label: `${agent.role}（${agent.id}）执行阶段 ${stage.stageKey} 第 ${stage.attempts} 次尝试`,
     };
     let token: string | undefined;
@@ -453,7 +410,7 @@ export class TaskScheduler {
       const { output, followUp, needsAttention, rework } = run.mode === 'reattach'
         ? await this.executor.reattach!(execution)
         : await this.executor.run(execution);
-      if (run.pauseReason) this.store.markNeedsAttention(stage.id, owner, run.pauseReason, run.pauseEstimate);
+      if (run.pauseReason) this.store.markNeedsAttention(stage.id, owner, run.pauseReason);
       else if (needsAttention) this.store.markNeedsAttention(stage.id, owner, needsAttention);
       else if (run.upstreamLimitReason && !leaseLost) this.store.markNeedsAttention(stage.id, owner, run.upstreamLimitReason);
       else if (rework && !leaseLost) {
@@ -465,7 +422,7 @@ export class TaskScheduler {
       else if (!leaseLost) this.store.completeStage(stage.id, owner, output, followUp);
     } catch (error) {
       if (run.pauseReason) {
-        this.store.markNeedsAttention(stage.id, owner, run.pauseReason, run.pauseEstimate);
+        this.store.markNeedsAttention(stage.id, owner, run.pauseReason);
       } else if (run.upstreamLimitReason && !leaseLost && !this.stopping) {
         this.store.markNeedsAttention(stage.id, owner, run.upstreamLimitReason);
       } else if (run.silentReason) {

@@ -8,7 +8,7 @@ import { SetupService, SetupChangeSchema } from '../src/task-center/setup.ts';
 import { ConnectionDiagnostics } from '../src/task-center/connection-diagnostics.ts';
 import { openDatabase } from '../src/task-center/db.ts';
 import { TaskStore } from '../src/task-center/store.ts';
-import { BudgetLedger } from '../src/task-center/budget.ts';
+import { UsageLedger } from '../src/task-center/usage-ledger.ts';
 import { AgentRegistry } from '../src/task-center/agents.ts';
 import { ModelAccessRegistry, createModelProxyServer } from '../src/task-center/model-proxy.ts';
 import { TaskScheduler } from '../src/task-center/scheduler.ts';
@@ -19,7 +19,7 @@ test('draft catalog to saved shared provider, scheduled stages and attributed se
    {provider:'anthropic',model:'main',inputPerMTok:2,outputPerMTok:5}, {provider:'anthropic',model:'report',inputPerMTok:4,outputPerMTok:10}]};
  writeFileSync(path,JSON.stringify(source)); const active=parseTaskCenterConfig(source,process.cwd());
  const setup=new SetupService(path,active,'disabled',{}); const db=openDatabase(join(dir,'db')).db; t.after(()=>db.close());
- const ledger=new BudgetLedger(db,active); let catalogCalls=0;
+ const ledger=new UsageLedger(db); let catalogCalls=0;
  const diagnostics=new ConnectionDiagnostics({setup,ledger,config:active,fetchImpl:async(_url,init)=>{catalogCalls++;assert.equal(init.method,'GET');return new Response(JSON.stringify({data:[{id:'main'},{id:'report'},{id:'unpriced'}]}),{status:200})}});
  const draft={mode:'create',revision:setup.view().revision,connection:{name:'Shared',provider:'anthropic',baseUrl:'https://relay.example'},apiKey:'fake-test-key'};
  const catalog=await diagnostics.run({...draft,action:'models'}); assert.deepEqual(catalog.models,['main','report','unpriced']);
@@ -28,10 +28,10 @@ test('draft catalog to saved shared provider, scheduled stages and attributed se
  const connectionId=saved.createdConnectionId;
  for (const [id,model,capability] of [['tester','main','test'],['reporter','report','report']]) setup.save(SetupChangeSchema.parse({kind:'agent',mode:'create',revision:setup.view().revision,catalogSelection:true,
    agent:{id,role:id,engine:'direct',provider:'anthropic',model,connectionId,capabilities:[capability]}}));
- const config=await loadTaskCenterConfig(path); const env=modelEnvironment(config,{}); const agents=new AgentRegistry(config.agents,config.projects,config.connections,env,config.pricing);
- assert.match(agents.connectionUnavailable({...config.agents[0],model:'unpriced'}),/单价/);
+ const config=await loadTaskCenterConfig(path); const env=modelEnvironment(config,{}); const agents=new AgentRegistry(config.agents,config.projects,config.connections,env);
+ assert.equal(agents.connectionUnavailable({...config.agents[0],model:'unpriced'}),undefined,'an enabled model without an official price still runs (D21)');
  assert.match(agents.connectionUnavailable({...config.agents[0],model:'not-enabled'}),/未启用/);
- const registry=new ModelAccessRegistry(), calls=[]; const actualLedger=new BudgetLedger(db,config);
+ const registry=new ModelAccessRegistry(), calls=[]; const actualLedger=new UsageLedger(db);
  const proxy=createModelProxyServer({config,ledger:actualLedger,access:registry,env,fetchImpl:async(url,init)=>{calls.push({url,body:JSON.parse(Buffer.from(init.body).toString())});return new Response(JSON.stringify({content:[],usage:{input_tokens:10,output_tokens:5}}),{headers:{'content-type':'application/json'}})}});
  await new Promise(resolve=>proxy.listen(0,'127.0.0.1',resolve)); t.after(()=>{proxy.closeAllConnections();proxy.close()});
  const origin=`http://127.0.0.1:${proxy.address().port}`; const executions=[];
@@ -44,7 +44,7 @@ test('draft catalog to saved shared provider, scheduled stages and attributed se
  const store=new TaskStore(db); const scheduler=new TaskScheduler(store,executor,config.projects,{owner:'test',agents,leaseMs:90000,pollIntervalMs:10,modelAccess:{registry,anthropicBaseUrl:`${origin}/anthropic`,openaiBaseUrl:`${origin}/openai/v1`}});t.after(()=>scheduler.stop());
  const item=store.createWorkItem({projectId:'p',template:'standalone-test',title:'test',goal:'verify'}); await scheduler.runUntilIdle();
  assert.deepEqual(executions.map(e=>e.agent),['tester','reporter']); assert.deepEqual(calls.map(c=>c.body.model),['main','report']);
- const usage=actualLedger.summary('p').recent; assert.equal(usage.length,2); assert.equal(actualLedger.summary('p').spentUsd,0.000135);
+ const usage=actualLedger.summary('p').recent; assert.equal(usage.length,2); assert.equal(actualLedger.summary('p').costUsd,0.000135);
  for(const execution of executions) { const row=usage.find(row=>row.stageId===execution.stage); assert.equal(row.projectId,'p');assert.equal(row.workItemId,item.id);assert.equal(row.connectionId,connectionId);assert.equal(row.attempt,execution.attempt); }
 });
 
@@ -56,11 +56,11 @@ test('blocked Claude stage retries specifically on Codex and settles through its
    agents:[{id:'old',role:'Claude',capabilities:['product'],engine:'claude-code',provider:'anthropic',model:'claude',connectionId:'claude'},
      {id:'new',role:'Codex',capabilities:['product'],engine:'codex',provider:'openai',model:'gpt',connectionId:'codex'}],
    pricing:[{provider:'anthropic',model:'claude',inputPerMTok:1,outputPerMTok:2},{provider:'openai',model:'gpt',inputPerMTok:2,outputPerMTok:8}]},process.cwd());
- const env={A_KEY:'fake-a',O_KEY:'fake-o'};const store=new TaskStore(db), ledger=new BudgetLedger(db,config),access=new ModelAccessRegistry();let calls=0;
+ const env={A_KEY:'fake-a',O_KEY:'fake-o'};const store=new TaskStore(db), ledger=new UsageLedger(db),access=new ModelAccessRegistry();let calls=0;
  const proxy=createModelProxyServer({config,ledger,access,env,fetchImpl:async(url,init)=>{calls++;assert.equal(url,'https://relay.example/v1/responses');assert.equal(init.headers.get('authorization'),'Bearer fake-o');
    return new Response(JSON.stringify({output:[],usage:{input_tokens:10,output_tokens:5}}),{headers:{'content-type':'application/json'}})}});
  await new Promise(resolve=>proxy.listen(0,'127.0.0.1',resolve));t.after(()=>{proxy.closeAllConnections();proxy.close()});
- const origin=`http://127.0.0.1:${proxy.address().port}`;const agents=new AgentRegistry(config.agents,config.projects,config.connections,env,config.pricing);
+ const origin=`http://127.0.0.1:${proxy.address().port}`;const agents=new AgentRegistry(config.agents,config.projects,config.connections,env);
  const scheduler=new TaskScheduler(store,{run:async({agent,modelAccess})=>{assert.equal(agent.id,'new');const res=await fetch(`${origin}/openai/v1/responses`,{method:'POST',headers:{authorization:`Bearer ${modelAccess.token}`,'content-type':'application/json'},body:JSON.stringify({model:'gpt',max_output_tokens:10,input:'test'})});assert.equal(res.status,200);return {output:'ok'}},inspectInterrupted:async()=>({kind:'restart'})},config.projects,
    {owner:'test',agents,leaseMs:90000,pollIntervalMs:10,modelAccess:{registry:access,anthropicBaseUrl:`${origin}/anthropic`,openaiBaseUrl:`${origin}/openai/v1`}});t.after(()=>scheduler.stop());
  const item=store.createWorkItem({projectId:'p',template:'product-analysis',title:'retry',goal:'recover'});const stage=store.listStageTasks(item.id)[0];
@@ -79,11 +79,11 @@ test('disabled provider blocks new work but reattached attempt retains its route
    agents:[{id:'agent',role:'Worker',capabilities:['product'],engine:'claude-code',provider:'anthropic',model:'main',smallModel:'small',connectionId:'relay'}],
    pricing:['main','small'].map(model=>({provider:'anthropic',model,inputPerMTok:2,outputPerMTok:5}))};
  const original=parseTaskCenterConfig(source,process.cwd());const env={KEY:'fake-key'};
- const oldAgents=new AgentRegistry(original.agents,original.projects,original.connections,env,original.pricing);
+ const oldAgents=new AgentRegistry(original.agents,original.projects,original.connections,env);
  const oldRoute=oldAgents.connectionFor(original.agents[0]);
  const disabled=parseTaskCenterConfig({...source,connections:[{...source.connections[0],enabled:false}]},process.cwd());
- const disabledAgents=new AgentRegistry(disabled.agents,disabled.projects,disabled.connections,env,disabled.pricing);
- const store=new TaskStore(db),ledger=new BudgetLedger(db,disabled),access=new ModelAccessRegistry();let upstream=0,reattached=0,runs=0;
+ const disabledAgents=new AgentRegistry(disabled.agents,disabled.projects,disabled.connections,env);
+ const store=new TaskStore(db),ledger=new UsageLedger(db),access=new ModelAccessRegistry();let upstream=0,reattached=0,runs=0;
  const proxy=createModelProxyServer({config:disabled,ledger,access,env,fetchImpl:async()=>{upstream++;return new Response(JSON.stringify({content:[],usage:{input_tokens:10,output_tokens:5}}),{headers:{'content-type':'application/json'}})}});
  await new Promise(resolve=>proxy.listen(0,'127.0.0.1',resolve));t.after(()=>{proxy.closeAllConnections();proxy.close()});const origin=`http://127.0.0.1:${proxy.address().port}`;
  const call=token=>fetch(`${origin}/anthropic/v1/messages`,{method:'POST',headers:{'x-api-key':token,'content-type':'application/json'},body:JSON.stringify({model:'main',max_tokens:10,messages:[]})});

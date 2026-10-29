@@ -1,45 +1,24 @@
-/** 模型代理与桌面探针共用结算规则，费用和无法计量的封禁语义保持一致。 */
-import type { BudgetLedger, UsageRecord } from './budget.js';
+/** 模型代理与供应商诊断共用的结算规则：按官方价折算费用并记账，只统计、不封禁（D21）。 */
+import type { UsageLedger, UsageRecord } from './usage-ledger.js';
 import type { ModelPrice } from './config.js';
-import { costMicros, microsToUsd, type NormalizedUsage } from './model-usage.js';
+import { costMicros, type NormalizedUsage } from './model-usage.js';
 
 export const ZERO_USAGE: NormalizedUsage = { inputTokens: 0, outputTokens: 0, cacheReadTokens: 0, cacheWriteTokens: 0 };
 
-export function settleModelCall(ledger: BudgetLedger, input: {
-  reservationId?: number; record: Omit<UsageRecord, 'usage' | 'costMicros' | 'metering'>;
-  price: ModelPrice; usage?: NormalizedUsage; completed: boolean; metered: boolean;
-}): { costMicros: number; metering: UsageRecord['metering']; blockReason?: string; reservationExceeded?: true } {
-  const { reservationId, record, price, usage, completed, metered } = input;
-  const reserved = reservationId === undefined ? 0 : ledger.reservedAmount(reservationId);
-  const ok = record.statusCode >= 200 && record.statusCode < 300;
-  let cost = metered && usage ? costMicros(usage, price) : 0;
-  let metering: UsageRecord['metering'] = 'metered';
-  let blockReason: string | undefined;
-  if (completed && ok && metered && !usage) {
-    cost = reserved; metering = 'unmeterable';
-    blockReason = `${record.provider}/${record.model} 的成功响应中没有用量字段，无法计量费用`;
-  } else if (!completed && metered) {
-    cost = Math.max(cost, reserved); metering = 'estimated';
-  }
-  const reservationExceeded = metered && reservationId !== undefined && cost > reserved;
-  if (reservationExceeded) {
-    blockReason = `${record.provider}/${record.model} 的上游费用 $${microsToUsd(cost).toFixed(6)} 超出请求预留 $${microsToUsd(reserved).toFixed(6)}；已暂停后续调用，请核对上游输入、缓存用量和单价后确认解除暂停`;
-  }
-  ledger.settle(reservationId, { ...record, usage: usage ?? ZERO_USAGE, costMicros: cost, metering });
-  if (blockReason) ledger.block(record.projectId, record.provider, blockReason);
-  return { costMicros: cost, metering, ...(blockReason ? { blockReason } : {}), ...(reservationExceeded ? { reservationExceeded: true } : {}) };
-}
-
 /**
- * 订阅调用结算（D20）：金额记为未知（null），不预留、不扣美元。
- * 响应缺少用量只标记为无法计量，不封禁；连接中断时按已收到的部分用量记为预估。
+ * 记录一次调用。
+ * @param price 官方价格；缺省表示模型不在官方价格表中，费用记为 null（不是 $0）
+ * @param usage 响应用量；缺省表示无法计量，费用同样记为 null
+ * @param completed 响应是否完整读完；中断时按已收到的部分用量记为 estimated
  */
-export function settleSubscriptionCall(ledger: BudgetLedger, input: {
-  record: Omit<UsageRecord, 'usage' | 'costMicros' | 'metering' | 'billing'>; usage?: NormalizedUsage; completed: boolean; metered: boolean;
-}): { metering: UsageRecord['metering'] } {
-  const { record, usage, completed, metered } = input;
+export function settleModelCall(ledger: UsageLedger, input: {
+  record: Omit<UsageRecord, 'usage' | 'costMicros' | 'metering'>; price?: ModelPrice; usage?: NormalizedUsage; completed: boolean;
+}): { costMicros: number | null; metering: UsageRecord['metering'] } {
+  const { record, price, usage, completed } = input;
   const ok = record.statusCode >= 200 && record.statusCode < 300;
-  const metering: UsageRecord['metering'] = !completed ? 'estimated' : ok && metered && !usage ? 'unmeterable' : 'metered';
-  ledger.settle(undefined, { ...record, usage: usage ?? ZERO_USAGE, costMicros: null, metering, billing: 'subscription' });
-  return { metering };
+  const metering: UsageRecord['metering'] = !completed ? 'estimated' : ok && !usage ? 'unmeterable' : 'metered';
+  // 成功响应缺用量、或连接在收到用量前中断，都算不出费用，记为未知而不是 $0；上游明确返回错误且没有用量时按 $0 计
+  const cost = !price ? null : usage ? costMicros(usage, price) : completed && !ok ? 0 : null;
+  ledger.record({ ...record, usage: usage ?? ZERO_USAGE, costMicros: cost, metering });
+  return { costMicros: cost, metering };
 }

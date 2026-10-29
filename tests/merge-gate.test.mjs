@@ -11,7 +11,7 @@ import { RoutingExecutor, createMockExecutor } from '../src/task-center/executor
 import { MergeGateExecutor } from '../src/task-center/merge-gate.ts';
 import { CodeHostError } from '../src/task-center/code-host.ts';
 import { AdminTokenStore } from '../src/task-center/auth.ts';
-import { BudgetLedger } from '../src/task-center/budget.ts';
+import { UsageLedger } from '../src/task-center/usage-ledger.ts';
 import { createTaskCenterServer } from '../src/task-center/http.ts';
 import { GateApprovalSchema, WorkItemDetailSchema } from '../src/task-center/api-contract.ts';
 
@@ -279,7 +279,7 @@ test('gates API: list pending, decide with a note, 409 on repeats, decisions vis
   await h.scheduler.runUntilIdle();
   const tokens = new AdminTokenStore(h.db);
   const admin = tokens.issue();
-  const server = createTaskCenterServer({ store: h.store, tokens, projects: [project], ledger: new BudgetLedger(h.db, { projects: [project], budget: {} }) });
+  const server = createTaskCenterServer({ store: h.store, tokens, projects: [project], ledger: new UsageLedger(h.db) });
   await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
   t.after(() => { server.closeAllConnections(); server.close(); });
   const base = `http://127.0.0.1:${server.address().port}`;

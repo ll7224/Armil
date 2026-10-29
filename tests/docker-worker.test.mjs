@@ -395,7 +395,7 @@ test('Claude Code is pinned to priced models: every tier and subagents use the a
   assert.deepEqual(claudeCodeModelEnv({ engine: 'codex', model: 'gpt-test' }), {});
 });
 
-test('smallModel must be priced and only applies to claude-code agents', () => {
+test('smallModel only applies to claude-code agents and need not be in the official price table', () => {
   const config = agent => ({
     dataDir: '/tmp/tc',
     pricing: [
@@ -406,7 +406,7 @@ test('smallModel must be priced and only applies to claude-code agents', () => {
     agents: [{ id: 'a', role: 'r', capabilities: ['develop'], engine: 'claude-code', provider: 'anthropic', model: 'claude-opus-5-5', ...agent }],
   });
   assert.doesNotThrow(() => parseTaskCenterConfig(config({ smallModel: 'claude-haiku-5-5' }), '/'));
-  assert.throws(() => parseTaskCenterConfig(config({ smallModel: 'claude-haiku-4-5' }), '/'), /小模型 anthropic\/claude-haiku-4-5 不在价格表中/);
+  assert.doesNotThrow(() => parseTaskCenterConfig(config({ smallModel: 'claude-haiku-4-5' }), '/'), 'an unpriced small model only loses its cost estimate (D21)');
   assert.throws(() => parseTaskCenterConfig(config({ engine: 'direct', capabilities: ['classify'], smallModel: 'claude-haiku-5-5' }), '/'), /smallModel 只对 claude-code 引擎有效/);
 });
 
@@ -432,7 +432,7 @@ test('worker command never uses permission-bypass flags', () => {
 
 test('logs API returns the latest attempt log, a specific attempt, or 404', async t => {
   const { AdminTokenStore } = await import('../src/task-center/auth.ts');
-  const { BudgetLedger } = await import('../src/task-center/budget.ts');
+  const { UsageLedger } = await import('../src/task-center/usage-ledger.ts');
   const { createTaskCenterServer } = await import('../src/task-center/http.ts');
   const { StageLogSchema } = await import('../src/task-center/api-contract.ts');
   const { stageLogPath } = await import('../src/task-center/docker-executor.ts');
@@ -457,7 +457,7 @@ test('logs API returns the latest attempt log, a specific attempt, or 404', asyn
   const tokens = new AdminTokenStore(db);
   const admin = tokens.issue();
   const server = createTaskCenterServer({
-    store, tokens, projects: [project], ledger: new BudgetLedger(db, { projects: [project], budget: {} }),
+    store, tokens, projects: [project], ledger: new UsageLedger(db),
     readLog: (s, attempt) => readStageLog(dir, s, attempt),
   });
   await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));

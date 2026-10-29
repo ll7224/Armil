@@ -48,15 +48,18 @@
       "baseUrl": "https://open.feishu.cn",
       "receiveIdType": "chat_id",
       "receiveId": "oc_xxxxxxxxxxxxxxxx",
-      "events": ["decision", "failed", "budget", "released"]
+      "events": [
+        "decision",
+        "failed",
+        "budget",
+        "released"
+      ]
     }
   },
   "eventRetention": 10000,
-  "budget": {
-    "globalLimitUsd": 50
-  },
-  "reservation": {
-    "defaultMaxOutputTokens": 32000
+  "alerts": {
+    "attemptCostUsd": 5,
+    "attemptTokens": 5000000
   },
   "pricing": [
     {
@@ -193,9 +196,6 @@
       "name": "沙箱仓库 A",
       "workspaceDir": ".",
       "maxConcurrency": 1,
-      "budget": {
-        "limitUsd": 20
-      },
       "models": {
         "anthropic": {
           "apiKeyEnv": "SANDBOX_A_ANTHROPIC_KEY"
@@ -252,9 +252,6 @@
       "name": "沙箱仓库 B",
       "workspaceDir": ".",
       "maxConcurrency": 1,
-      "budget": {
-        "limitUsd": 20
-      },
       "models": {
         "anthropic": {
           "apiKeyEnv": "SANDBOX_B_ANTHROPIC_KEY"

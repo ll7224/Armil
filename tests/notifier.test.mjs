@@ -7,7 +7,7 @@ import { openDatabase } from '../src/task-center/db.ts';
 import { TaskStore } from '../src/task-center/store.ts';
 import { corePublicUrl, parseTaskCenterConfig } from '../src/task-center/config.ts';
 import { AdminTokenStore } from '../src/task-center/auth.ts';
-import { BudgetLedger } from '../src/task-center/budget.ts';
+import { UsageLedger } from '../src/task-center/usage-ledger.ts';
 import { createTaskCenterServer } from '../src/task-center/http.ts';
 import { FeishuChannel, feishuCard } from '../src/task-center/channel.ts';
 import { channelRouteFromConfig, Notifier, taskLink } from '../src/task-center/notifier.ts';
@@ -197,7 +197,7 @@ test('首次启用不补发启用前的历史事件', async t => {
   assert.equal(fake.sent.length, 0);
 });
 
-test('预算耗尽：有阶段时与随后的「需要处理」共用业务键，只通知一次；无阶段时按项目每小时一条', async t => {
+test('执行用量异常：每次尝试只通知一次，执行不中止，深链接指向任务', async t => {
   const { open, clock } = database(t);
   const { store } = open();
   const fake = fakeChannel();
@@ -206,17 +206,16 @@ test('预算耗尽：有阶段时与随后的「需要处理」共用业务键�
   t.after(() => n.stop());
 
   const { item, stage } = claimedStage(store);
-  n.budgetExhausted({ projectId: 'demo', workItemId: item.id, stageId: stage.id }, '项目 demo 预算已用完');
-  store.markNeedsAttention(stage.id, 'core', '项目 demo 预算已用完');
-  n.budgetExhausted({ projectId: 'demo' }, '评分预算已用完');
-  n.budgetExhausted({ projectId: 'demo' }, '评分预算已用完');
+  const alert = { projectId: 'demo', workItemId: item.id, stageId: stage.id, attempt: 1, costUsd: 6.2, tokens: 1_200_000, unpricedCalls: 0, reason: '本次执行按官方价折算费用 $6.20，超过提醒阈值 $5' };
+  assert.equal(store.recordUsageAlert(alert), true);
+  assert.equal(store.recordUsageAlert(alert), false, 'the same attempt alerts only once');
   await n.kick();
 
-  assert.deepEqual(fake.sent.map(s => [s.event.kind, s.event.title]), [['budget', '预算耗尽：修复登录'], ['budget', '预算耗尽']]);
+  assert.deepEqual(fake.sent.map(s => [s.event.kind, s.event.title]), [['budget', '执行用量异常：修复登录']]);
+  assert.match(fake.sent[0].event.body, /超过提醒阈值 \$5.*执行未中止/);
   assert.equal(fake.sent[0].event.link, taskLink(item.id));
-  assert.equal(fake.sent[1].event.link, undefined);
+  assert.equal(store.getStageTask(stage.id).status, 'claimed', 'the alert never changes the stage');
 });
-
 test('飞书通道：获取并缓存 tenant_access_token，以交互式卡片发送；接口报错时抛出', async () => {
   const calls = [];
   let messageCode = 0;
@@ -326,7 +325,7 @@ test('通知发出时按钮带上由监听配置推出的跳转页地址', async
 test('跳转页不需要令牌，把浏览器转交给 agent-os://；不合法的 id 一律 404', async t => {
   const { open } = database(t);
   const { db, store } = open();
-  const server = createTaskCenterServer({ store, tokens: new AdminTokenStore(db), projects, ledger: new BudgetLedger(db, { projects, budget: {} }) });
+  const server = createTaskCenterServer({ store, tokens: new AdminTokenStore(db), projects, ledger: new UsageLedger(db) });
   await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
   t.after(() => { server.closeAllConnections(); server.close(); });
   const base = `http://127.0.0.1:${server.address().port}`;

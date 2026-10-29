@@ -1,10 +1,10 @@
-/** 管理员主动执行的连接诊断。网络、Key 与预算都在核心处理，草稿不落盘。 */
+/** 管理员主动执行的连接诊断。网络与 Key 都在核心处理，草稿不落盘；推理测试的用量计入项目统计。 */
 import { z } from 'zod/v4';
 import { ConnectionDraftSchema, SetupError, type SetupService } from './setup.js';
 import { DEFAULT_PROVIDER_BASE_URLS, upstreamAuthHeaders, type ModelConnection, type TaskCenterConfig } from './config.js';
-import type { BudgetLedger } from './budget.js';
-import { microsToUsd, reservationMicros, UsageAccumulator } from './model-usage.js';
-import { settleModelCall, settleSubscriptionCall } from './model-settlement.js';
+import type { UsageLedger } from './usage-ledger.js';
+import { microsToUsd, UsageAccumulator } from './model-usage.js';
+import { settleModelCall } from './model-settlement.js';
 import { upstreamUrl } from './model-proxy.js';
 
 export const ConnectionDiagnosticsSchema = ConnectionDraftSchema.extend({
@@ -15,12 +15,11 @@ export const ConnectionDiagnosticsSchema = ConnectionDraftSchema.extend({
     ctx.addIssue({ code: 'custom', path: ['models'], message: '请选择费用归属项目和至少一个模型（每批最多 10 个）' });
 }).meta({ id: 'ConnectionDiagnostics' });
 export type ConnectionDiagnosticsInput = z.infer<typeof ConnectionDiagnosticsSchema>;
-export type DiagnosticKind = 'ok' | 'auth' | 'rate_limit' | 'unsupported' | 'network' | 'timeout' | 'protocol' | 'upstream' | 'unpriced' | 'budget' | 'blocked' | 'unmeterable' | 'not_allowed';
+export type DiagnosticKind = 'ok' | 'auth' | 'rate_limit' | 'unsupported' | 'network' | 'timeout' | 'protocol' | 'upstream';
 export interface ModelProbeResult {
   model: string; ok: boolean; kind: DiagnosticKind; message: string; latencyMs: number; status?: number;
+  /** 按官方价折算的费用；模型不在官方价格表中时省略 */
   costUsd?: number; metering?: 'metered' | 'estimated' | 'unmeterable';
-  reservedUsd?: number;
-  reservationExceeded?: boolean;
   usage?: { inputTokens: number; outputTokens: number; cacheReadTokens: number; cacheWriteTokens: number };
 }
 export interface ConnectionDiagnosticsResult {
@@ -56,7 +55,7 @@ export class ConnectionDiagnostics {
   private readonly controllers = new Set<AbortController>();
   private readonly tasks = new Set<Promise<ConnectionDiagnosticsResult>>();
   private stopping = false;
-  constructor(private readonly deps: { setup: SetupService; ledger: BudgetLedger;
+  constructor(private readonly deps: { setup: SetupService; ledger: UsageLedger;
     config: Pick<TaskCenterConfig, 'projects' | 'pricing'>; fetchImpl?: typeof fetch; timeoutMs?: number }) {}
 
   run(input: ConnectionDiagnosticsInput, parent?: AbortSignal): Promise<ConnectionDiagnosticsResult> {
@@ -85,12 +84,10 @@ export class ConnectionDiagnostics {
         if (signal.aborted) break;
         const result = await this.probe(connection, apiKey, projectId, model, signal, input.mode === 'edit' ? connection.id : undefined);
         results.push(result);
-        // 上游可能注入请求体中没有的缓存上下文；实费照实结算，但不能继续放大预留失准的批次。
-        if (result.reservationExceeded) break;
       }
       if (!results.length) throw new SetupError(400, '测试已取消');
       return { ok: results.every(result => result.ok), kind: results.every(result => result.ok) ? 'ok' : results.find(result => !result.ok)!.kind,
-        message: `${results.filter(result => result.ok).length}/${results.length} 个模型通过（非流式文本与用量核对）${results.some(result=>result.reservationExceeded) ? `；实费超出预留，本批已停止，剩余 ${models.length-results.length} 个未调用` : ''}`,
+        message: `${results.filter(result => result.ok).length}/${results.length} 个模型通过（非流式文本与用量核对）`,
         latencyMs: results.reduce((sum, result) => sum + result.latencyMs, 0), projectId, results };
     } finally { this.busy.delete(projectId); }
   }
@@ -127,80 +124,26 @@ export class ConnectionDiagnostics {
     return { ok: true, kind: 'ok', message: '已获取部分模型，列表被截断；仍可手填模型 ID', latencyMs: Date.now() - start, models: [...ids].slice(0, 500), truncated: true };
   }
 
+  /** 最小非流式推理：只统计用量，费用按官方价折算（模型不在官方表中时记为未知），不预留、不封禁（D21） */
   private async probe(connection: ModelConnection, apiKey: string, projectId: string, model: string, parent: AbortSignal, connectionId?: string): Promise<ModelProbeResult> {
     const start = Date.now(); const base = { model, latencyMs: 0 };
     // 永不把凭证误填进模型字段后的值返回给桌面。
     if (model.includes(apiKey)) return { ...base, model: '(无效模型 ID)', ok: false, kind: 'protocol', message: '模型 ID 包含凭证，请检查输入' };
-    if (connection.billing === 'subscription') return this.probeSubscription(connection, apiKey, projectId, model, parent, connectionId);
-    const price = connection.pricing.find(item => item.model === model) ?? this.deps.config.pricing.find(item => item.provider === connection.provider && item.model === model);
-    if (!price) return { ...base, ok: false, kind: 'unpriced', message: '缺少单价，未调用；请填写模型单价后测试' };
-    const blocked = this.deps.ledger.blockReason(projectId, connection.provider);
-    if (blocked) return { ...base, ok: false, kind: 'blocked', message: '该项目的此厂商因计量异常已暂停，请先确认并解除封禁' };
-    const anthropic = connection.provider === 'anthropic'; const maxOutput = anthropic ? 16 : 256;
-    const body = JSON.stringify(anthropic ? { model, max_tokens: maxOutput, messages: [{ role: 'user', content: 'Reply only OK.' }] }
-      : { model, max_output_tokens: maxOutput, input: 'Reply only OK.' });
-    const reservedMicros = reservationMicros(Buffer.byteLength(body), maxOutput, { ...price, provider: connection.provider },
-      this.deps.ledger.observedInputTokens(projectId, connection.provider, model));
-    const reserved = this.deps.ledger.reserve(projectId, reservedMicros);
-    if (!reserved.ok) return { ...base, ok: false, kind: 'budget', message: reserved.reason };
-    const signal = AbortSignal.any([parent, AbortSignal.timeout(this.deps.timeoutMs ?? 35_000)]);
-    const record = { projectId, ...(connectionId ? { connectionId } : {}), provider: connection.provider, model };
-    let response: Response;
-    try {
-      response = await (this.deps.fetchImpl ?? fetch)(upstreamUrl(connection.baseUrl ?? DEFAULT_PROVIDER_BASE_URLS[connection.provider], anthropic ? '/v1/messages' : '/responses', ''),
-        { method: 'POST', headers: this.headers(connection, apiKey), body, signal, redirect: 'error' });
-    } catch {
-      // fetch 拒绝不能证明请求未到达上游；断线、取消均按预留额估算，避免漏记可能的费用。
-      const outcome = settleModelCall(this.deps.ledger, { reservationId: reserved.id, record: { ...record, statusCode: 502 }, price: { ...price, provider: connection.provider }, completed: false, metered: true });
-      return { ...base, ok: false, ...networkMessage(signal), message: `${signal.aborted ? '推理请求超时或取消' : '推理连接失败或中断'}，可能已产生费用；已按预留额估算`, latencyMs: Date.now() - start, costUsd: microsToUsd(outcome.costMicros), metering: outcome.metering };
-    }
-    const meter = new UsageAccumulator(connection.provider, false); let raw = ''; let completed = false;
-    try { raw = await readLimited(response, 128_000, chunk => meter.push(chunk)); completed = true; } catch { /* 按中断保守结算 */ }
-    let payload: Record<string, any> | undefined;
-    try { payload = JSON.parse(raw); } catch { /* 无效正文不能提供可信用量 */ }
-    const measuredUsage = completed ? meter.finish() : meter.current();
-    const tokenCount = (value: unknown) => typeof value === 'number' && Number.isSafeInteger(value) && value >= 0;
-    // 空 usage 或缺失必需计数不能被累积器的默认零值误判为免费成功。
-    const usage = completed && (!tokenCount(payload?.usage?.input_tokens) || !tokenCount(payload?.usage?.output_tokens)
-      || !measuredUsage || !Object.values(measuredUsage).every(tokenCount)) ? undefined : measuredUsage;
-    const settlement = settleModelCall(this.deps.ledger, { reservationId: reserved.id, record: { ...record, statusCode: response.status },
-      price: { ...price, provider: connection.provider }, usage, completed, metered: true });
-    const measured = { ...base, latencyMs: Date.now() - start, status: response.status, costUsd: microsToUsd(settlement.costMicros), metering: settlement.metering,
-      reservedUsd: microsToUsd(reservedMicros),
-      ...(usage ? { usage: { inputTokens: usage.inputTokens, outputTokens: usage.outputTokens, cacheReadTokens: usage.cacheReadTokens, cacheWriteTokens: usage.cacheWriteTokens } } : {}) };
-    if (settlement.reservationExceeded) return { ...measured, ok:false, kind:'budget', reservationExceeded:true,
-      message:'上游报告的费用超出请求预留；已按实费入账、停止本批测试并暂停该项目此厂商的后续调用，请核对上游计费后确认解除暂停' };
-    if (!completed) return { ...measured, ok: false, kind: signal.aborted ? 'timeout' : 'protocol', message: '响应中断或过大，已按预留额保守估算费用' };
-    if (!response.ok) return { ...measured, ok: false, ...statusMessage(response.status) };
-    if (settlement.blockReason) return { ...measured, ok: false, kind: 'unmeterable', message: '成功响应缺少用量：已按预留额计费并暂停该项目的此厂商调用，请确认计量后解除封禁' };
-    let valid = false;
-    try {
-      valid = anthropic ? payload?.type === 'message' && payload.stop_reason !== 'max_tokens' && payload.content?.some((item: { type: string; text?: string }) => item.type === 'text' && item.text?.trim())
-        : payload?.object === 'response' && payload.status === 'completed' && payload.output?.some((item: { type: string; content?: Array<{ type: string; text?: string }> }) => item.type === 'message' && item.content?.some(text => text.type === 'output_text' && text.text?.trim()));
-    } catch { /* 非协议响应 */ }
-    return { ...measured, ok: Boolean(valid), kind: valid ? 'ok' : 'protocol', message: valid ? '非流式文本和用量正常；未验证流式与工具调用' : '没有有效的协议文本回复（可能输出额度不足）；未能确认该模型可用' };
-  }
-
-  /**
-   * 订阅供应商的推理测试（D20）：与模型代理同一准入——项目须开启订阅计量；不查单价、不预留美元、不受按量封禁约束。
-   * 金额记为未知；缺少用量只标记为无法计量，不暂停。
-   */
-  private async probeSubscription(connection: ModelConnection, apiKey: string, projectId: string, model: string, parent: AbortSignal, connectionId?: string): Promise<ModelProbeResult> {
-    const start = Date.now(); const base = { model, latencyMs: 0 };
-    if (!this.deps.config.projects.find(project => project.id === projectId)?.subscriptionMetering)
-      return { ...base, ok: false, kind: 'not_allowed', message: `项目 ${projectId} 未允许订阅计量，未调用；请在项目中开启后测试` };
+    const price = this.deps.config.pricing.find(item => item.provider === connection.provider && item.model === model);
     const anthropic = connection.provider === 'anthropic';
     const body = JSON.stringify(anthropic ? { model, max_tokens: 16, messages: [{ role: 'user', content: 'Reply only OK.' }] }
       : { model, max_output_tokens: 256, input: 'Reply only OK.' });
     const signal = AbortSignal.any([parent, AbortSignal.timeout(this.deps.timeoutMs ?? 35_000)]);
-    const record = { projectId, connectionId: connectionId ?? connection.id, provider: connection.provider, model };
+    const record = { projectId, ...(connectionId ? { connectionId } : {}), provider: connection.provider, model };
+    const cost = (micros: number | null) => micros === null ? {} : { costUsd: microsToUsd(micros) };
     let response: Response;
     try {
       response = await (this.deps.fetchImpl ?? fetch)(upstreamUrl(connection.baseUrl ?? DEFAULT_PROVIDER_BASE_URLS[connection.provider], anthropic ? '/v1/messages' : '/responses', ''),
         { method: 'POST', headers: this.headers(connection, apiKey), body, signal, redirect: 'error' });
     } catch {
-      const outcome = settleSubscriptionCall(this.deps.ledger, { record: { ...record, statusCode: 502 }, completed: false, metered: true });
-      return { ...base, ok: false, ...networkMessage(signal), message: `${signal.aborted ? '推理请求超时或取消' : '推理连接失败或中断'}；订阅调用金额未知`, latencyMs: Date.now() - start, metering: outcome.metering };
+      // fetch 拒绝不能证明请求未到达上游；记一条中断的调用，便于核对
+      const outcome = settleModelCall(this.deps.ledger, { record: { ...record, statusCode: 502 }, price, completed: false });
+      return { ...base, ok: false, ...networkMessage(signal), message: `${signal.aborted ? '推理请求超时或取消' : '推理连接失败或中断'}，可能已产生费用`, latencyMs: Date.now() - start, ...cost(outcome.costMicros), metering: outcome.metering };
     }
     const meter = new UsageAccumulator(connection.provider, false); let raw = ''; let completed = false;
     try { raw = await readLimited(response, 128_000, chunk => meter.push(chunk)); completed = true; } catch { /* 按中断记为预估 */ }
@@ -208,12 +151,13 @@ export class ConnectionDiagnostics {
     try { payload = JSON.parse(raw); } catch { /* 无效正文不能提供可信用量 */ }
     const measuredUsage = completed ? meter.finish() : meter.current();
     const tokenCount = (value: unknown) => typeof value === 'number' && Number.isSafeInteger(value) && value >= 0;
+    // 空 usage 或缺失必需计数不能被累积器的默认零值误判为有用量。
     const usage = completed && (!tokenCount(payload?.usage?.input_tokens) || !tokenCount(payload?.usage?.output_tokens)
       || !measuredUsage || !Object.values(measuredUsage).every(tokenCount)) ? undefined : measuredUsage;
-    const { metering } = settleSubscriptionCall(this.deps.ledger, { record: { ...record, statusCode: response.status }, usage, completed, metered: true });
-    const measured = { ...base, latencyMs: Date.now() - start, status: response.status, metering,
+    const settlement = settleModelCall(this.deps.ledger, { record: { ...record, statusCode: response.status }, price, usage, completed });
+    const measured = { ...base, latencyMs: Date.now() - start, status: response.status, ...cost(settlement.costMicros), metering: settlement.metering,
       ...(usage ? { usage: { inputTokens: usage.inputTokens, outputTokens: usage.outputTokens, cacheReadTokens: usage.cacheReadTokens, cacheWriteTokens: usage.cacheWriteTokens } } : {}) };
-    if (!completed) return { ...measured, ok: false, kind: signal.aborted ? 'timeout' : 'protocol', message: '响应中断或过大；订阅调用金额未知' };
+    if (!completed) return { ...measured, ok: false, kind: signal.aborted ? 'timeout' : 'protocol', message: '响应中断或过大，只记录了已收到的用量' };
     if (!response.ok) return { ...measured, ok: false, ...statusMessage(response.status) };
     let valid = false;
     try {
@@ -221,7 +165,7 @@ export class ConnectionDiagnostics {
         : payload?.object === 'response' && payload.status === 'completed' && payload.output?.some((item: { type: string; content?: Array<{ type: string; text?: string }> }) => item.type === 'message' && item.content?.some(text => text.type === 'output_text' && text.text?.trim()));
     } catch { /* 非协议响应 */ }
     if (!valid) return { ...measured, ok: false, kind: 'protocol', message: '没有有效的协议文本回复（可能输出额度不足）；未能确认该模型可用' };
-    return { ...measured, ok: true, kind: 'ok', message: usage ? '非流式文本和用量正常（订阅计量，金额未知）；未验证流式与工具调用'
-      : '非流式文本正常，但响应缺少用量，已标记为无法计量（订阅计量不暂停）；未验证流式与工具调用' };
+    const notes = [usage ? '' : '响应缺少用量，已标记为无法计量', price ? '' : '模型不在官方价格表中，费用记为未知'].filter(Boolean);
+    return { ...measured, ok: true, kind: 'ok', message: `非流式文本正常${notes.length ? `；${notes.join('；')}` : '，用量已记录'}；未验证流式与工具调用` };
   }
 }
