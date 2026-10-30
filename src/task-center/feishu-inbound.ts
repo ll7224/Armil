@@ -10,7 +10,7 @@
  * → 对象版本与卡片一致且仍待处理。核对失败不执行，也不写业务事件。
  */
 import * as Lark from '@larksuiteoapi/node-sdk';
-import { answerFieldName, choiceFieldName, resultCard, type CardActionValue } from './channel.js';
+import { answerFieldName, checkerFieldName, choiceFieldName, resultCard, type CardActionValue } from './channel.js';
 import type { AnswerKind, ProductArtifact, QuestionOptions, TaskStore } from './store.js';
 
 /** 允许在飞书操作的人（open_id 按应用区分） */
@@ -66,18 +66,27 @@ const answersText = (artifact: ProductArtifact) => (artifact.questions ?? [])
     return `**${index + 1}. ${question}**\n${artifact.answers?.[index] ?? '（未回答）'}${kind && artifact.questionOptions?.[index] ? KIND_LABELS[kind] : ''}`;
   }).join('\n\n');
 
+/** 表单里一个问题的作答结果：回答文字，或不能作答的原因 */
+type FormAnswer = { answer: string } | { error: string };
+
 /**
- * 表单里一个问题的回答：自己填写的内容优先；带选项的问题其次取所选选项，
- * 单选框没有回传值时按卡片默认选中的推荐项处理。
- * @returns 回答文字；没有回答返回空串，选项值无效返回 undefined
+ * 表单里一个问题的回答：自己填写的内容优先；带选项的问题其次看勾选器，必须正好勾一项。
+ * 勾选器都没有回传时按卡片默认勾选的推荐项处理；旧卡片的下拉单选（choice_<题号>，值为选项下标）照旧解析。
  */
-function formAnswer(form: Record<string, unknown>, index: number, options: QuestionOptions | null | undefined): string | undefined {
+function formAnswer(form: Record<string, unknown>, index: number, options: QuestionOptions | null | undefined): FormAnswer {
   const custom = String(form[answerFieldName(index)] ?? '').trim();
-  if (custom || !options) return custom;
-  const raw = form[choiceFieldName(index)];
-  if (raw === undefined || raw === null || raw === '') return options.choices[options.recommended];
-  const picked = Number(raw);
-  return Number.isInteger(picked) && picked >= 0 && picked < options.choices.length ? options.choices[picked] : undefined;
+  if (custom || !options) return custom ? { answer: custom } : { error: '每个问题都需要回答' };
+  const legacy = form[choiceFieldName(index)];
+  if (legacy !== undefined && legacy !== null && legacy !== '') {
+    const picked = Number(legacy);
+    return Number.isInteger(picked) && picked >= 0 && picked < options.choices.length ? { answer: options.choices[picked] } : { error: '选项无效，请重新选择' };
+  }
+  const reported = options.choices.map((_, at) => form[checkerFieldName(index, at)]);
+  if (reported.every(value => value === undefined)) return { answer: options.choices[options.recommended] };
+  const checked = reported.flatMap((value, at) => (value === true || value === 'true' ? [at] : []));
+  if (checked.length === 0) return { error: `第 ${index + 1} 题请勾选一项，或自己填写` };
+  if (checked.length > 1) return { error: `第 ${index + 1} 题只能勾选一项` };
+  return { answer: options.choices[checked[0]] };
 }
 
 /** 作答人的显示：feishu:<名字> → <名字>（飞书），admin → 管理员（偃师） */
@@ -144,12 +153,16 @@ export class FeishuInbound {
     }
 
     const form = isRecord(action.form_value) ? action.form_value : {};
-    const answers = current.questions!.map((_, index) => formAnswer(form, index, current.questionOptions?.[index]));
-    if (answers.some(answer => answer === undefined)) return { toast: { type: 'error', content: '选项无效，请重新选择' } };
-    if (answers.some(answer => !answer)) return { toast: { type: 'error', content: '每个问题都需要回答' } };
-    if (answers.some(answer => answer!.length > 4_000)) return { toast: { type: 'error', content: '回答太长，请控制在 4000 字以内' } };
+    const results = current.questions!.map((_, index) => formAnswer(form, index, current.questionOptions?.[index]));
+    // 只记勾选器的状态（不记填写内容），用来核对飞书在表单里回传勾选器的方式
+    const checkers = Object.entries(form).filter(([key]) => /^choice_\d+_\d+$/.test(key)).map(([key, value]) => `${key}=${String(value)}`);
+    if (checkers.length > 0) this.options.log?.(`[feishu-inbound] 澄清表单勾选器：${checkers.join(' ')}`);
+    const failed = results.find((result): result is { error: string } => 'error' in result);
+    if (failed) return { toast: { type: 'error', content: failed.error } };
+    const answers = results.map(result => (result as { answer: string }).answer);
+    if (answers.some(answer => answer.length > 4_000)) return { toast: { type: 'error', content: '回答太长，请控制在 4000 字以内' } };
 
-    const answered = store.answerClarification(current.id, answers as string[], `feishu:${operator.name}`, value.version);
+    const answered = store.answerClarification(current.id, answers, `feishu:${operator.name}`, value.version);
     // 两边同时作答时只有先提交的生效
     if (!answered) return { toast: { type: 'warning', content: '这轮澄清已被处理' }, card: { type: 'raw', data: staleClarificationCard(store.getArtifact(current.id)) } };
     this.options.log?.(`[feishu-inbound] ${operator.name} 在飞书回答了澄清 ${answered.id}（第 ${answered.version} 轮）`);

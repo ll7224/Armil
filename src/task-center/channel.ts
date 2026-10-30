@@ -96,8 +96,16 @@ export function feishuCard(event: ChannelEvent, openBaseUrl?: string): Record<st
 
 /** 澄清表单里第 index 个回答的输入框名；带选项的问题里它是「自己填写」，填了以它为准 */
 export const answerFieldName = (index: number) => `answer_${index}`;
-/** 澄清表单里第 index 个问题的单选框名，值为选项下标 */
+/** 旧版澄清卡片（下拉单选）里第 index 个问题的单选框名，值为选项下标；已发出的旧卡片仍按它解析 */
 export const choiceFieldName = (index: number) => `choice_${index}`;
+/** 澄清卡片里第 index 个问题第 at 个选项的勾选器名；飞书没有单选组件，由核心校验每题只勾一项 */
+export const checkerFieldName = (index: number, at: number) => `choice_${index}_${at}`;
+
+/** 多行输入框：占满宽度，作答区域足够写几句话 */
+const answerInput = (name: string, required: boolean, placeholder: string) => ({
+  tag: 'input', name, required, input_type: 'multiline_text', rows: 3, auto_resize: true, max_rows: 8, width: 'fill', max_length: 1000,
+  placeholder: { tag: 'plain_text', content: placeholder },
+});
 
 /** 卡片 2.0 的标题与正文骨架；update_multi 让卡片更新对群里所有人生效 */
 function card2(title: string, template: string, elements: unknown[]): Record<string, unknown> {
@@ -116,23 +124,24 @@ function openUrl(event: Pick<ChannelEvent, 'link' | 'workItemId'>, openBaseUrl?:
     : event.link;
 }
 
-/** 澄清卡片里的一个问题：有选项时为单选（默认选中推荐项）加选填的「自己填写」，否则为必填输入框 */
+/**
+ * 澄清卡片里的一个问题。有选项时每个选项一行勾选器、全文可见，推荐项默认勾上，下面是选填的「自己填写」；
+ * 飞书卡片没有单选组件，「每题只勾一项」由核心在提交时校验。没有选项时为必填的多行输入框。
+ */
 function questionElements(question: string, index: number, options: QuestionOptions | null | undefined): unknown[] {
   if (!options) {
     return [
       { tag: 'markdown', content: `**${index + 1}. ${question}**` },
-      { tag: 'input', name: answerFieldName(index), required: true, max_length: 1000, placeholder: { tag: 'plain_text', content: '写下你的回答' } },
+      answerInput(answerFieldName(index), true, '写下你的回答'),
     ];
   }
-  const recommended = options.choices[options.recommended];
   return [
-    { tag: 'markdown', content: `**${index + 1}. ${question}**\n推荐：${recommended}${options.reason ? `——${options.reason}` : ''}` },
-    {
-      tag: 'select_static', name: choiceFieldName(index), initial_option: String(options.recommended),
-      placeholder: { tag: 'plain_text', content: '选择一项' },
-      options: options.choices.map((choice, at) => ({ text: { tag: 'plain_text', content: at === options.recommended ? `${choice}（推荐）` : choice }, value: String(at) })),
-    },
-    { tag: 'input', name: answerFieldName(index), required: false, max_length: 1000, placeholder: { tag: 'plain_text', content: '都不合适？在这里自己填写（填了以这里为准）' } },
+    { tag: 'markdown', content: `**${index + 1}. ${question}**${options.reason ? `\n<font color='grey'>推荐理由：${options.reason}</font>` : ''}` },
+    ...options.choices.map((choice, at) => ({
+      tag: 'checker', name: checkerFieldName(index, at), checked: at === options.recommended,
+      text: { tag: 'plain_text', content: at === options.recommended ? `${choice}（推荐）` : choice },
+    })),
+    answerInput(answerFieldName(index), false, '都不合适？在这里自己填写，填了以这里为准'),
   ];
 }
 
@@ -146,7 +155,7 @@ export function clarificationCard(event: ChannelEvent & { clarification: Clarifi
   const value: CardActionValue = { action: 'answer_clarification', artifactId: clarification.artifactId, version: clarification.version, notificationKey: clarification.notificationKey };
   const url = openUrl(event, openBaseUrl);
   return card2(event.title, HEADER_COLORS[event.kind], [
-    { tag: 'markdown', content: `**项目**：${event.projectName}\n产品阶段有 ${clarification.questions.length} 个问题，可以直接在下面作答，也可以在偃师中回答。${clarification.options?.some(Boolean) ? '带选项的问题已默认选中推荐项，都同意的话直接提交即可。' : ''}` },
+    { tag: 'markdown', content: `**项目**：${event.projectName}\n产品阶段有 ${clarification.questions.length} 个问题，可以直接在下面作答，也可以在偃师中回答。${clarification.options?.some(Boolean) ? '带选项的问题已默认勾选推荐项，每题只勾一项；都同意的话直接提交即可。' : ''}` },
     {
       tag: 'form',
       name: `clarification_${clarification.artifactId.slice(0, 8)}`,

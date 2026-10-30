@@ -6,7 +6,7 @@ import { join } from 'node:path';
 import { openDatabase } from '../src/task-center/db.ts';
 import { TaskStore } from '../src/task-center/store.ts';
 import { parseProductOutput, parseQuestionOptions, stageBriefing, PRODUCT_INSTRUCTIONS } from '../src/task-center/product.ts';
-import { clarificationCard, answerFieldName, choiceFieldName } from '../src/task-center/channel.ts';
+import { clarificationCard, answerFieldName, checkerFieldName, choiceFieldName } from '../src/task-center/channel.ts';
 import { notificationFor } from '../src/task-center/notifier.ts';
 import { FeishuInbound } from '../src/task-center/feishu-inbound.ts';
 import { plate } from '../desktop/src/ui/detail.ts';
@@ -108,49 +108,62 @@ const submit = (h, form, eventId = 'ev') => h.inbound.handleCardAction({
   action: { value: { action: 'answer_clarification', artifactId: h.round.id, version: h.round.version, notificationKey: h.key }, form_value: form },
 });
 
-test('Feishu: leaving the default takes the recommendation, picking another option or typing a custom answer works', t => {
-  // 都不动：单选框没有回传值时按推荐项处理；没有选项的问题仍必须填写
+test('Feishu: untouched checkers take the recommendation; one other checker, a custom answer or the legacy dropdown also work', t => {
+  // 都不动：勾选器没有回传时按推荐项处理；没有选项的问题仍必须填写
   let h = setup(t);
   assert.deepEqual(submit(h, {}).toast, { type: 'error', content: '每个问题都需要回答' });
   assert.equal(submit(h, { [answerFieldName(1)]: '不需要' }, 'ev2').toast.type, 'success');
   assert.deepEqual(h.store.getArtifact(h.round.id).answers, ['请求日志', '不需要']);
   assert.deepEqual(h.store.getArtifact(h.round.id).answerKinds, ['recommended', 'custom']);
 
-  // 改选其他项：飞书回传选项下标
-  h = setup(t);
-  submit(h, { [choiceFieldName(0)]: '2', [answerFieldName(1)]: '不需要' });
-  assert.deepEqual(h.store.getArtifact(h.round.id).answers, ['新增业务数据', '不需要']);
+  // 取消推荐、勾选另一项（飞书回传布尔值或字符串都能识别）
+  for (const checked of [true, 'true']) {
+    h = setup(t);
+    submit(h, { [checkerFieldName(0, 0)]: false, [checkerFieldName(0, 1)]: false, [checkerFieldName(0, 2)]: checked, [answerFieldName(1)]: '不需要' });
+    assert.deepEqual(h.store.getArtifact(h.round.id).answers, ['新增业务数据', '不需要']);
+  }
 
-  // 自己填写优先于所选选项
+  // 自己填写优先于勾选
   h = setup(t);
-  const response = submit(h, { [choiceFieldName(0)]: '0', [answerFieldName(0)]: ' 只导出版本号 ', [answerFieldName(1)]: '不需要' });
+  const response = submit(h, { [checkerFieldName(0, 1)]: true, [answerFieldName(0)]: ' 只导出版本号 ', [answerFieldName(1)]: '不需要' });
   assert.deepEqual(h.store.getArtifact(h.round.id).answers, ['只导出版本号', '不需要']);
   assert.deepEqual(h.store.getArtifact(h.round.id).answerKinds, ['custom', 'custom']);
   assert.match(JSON.stringify(response.card.data), /只导出版本号（自己填写）/);
 
-  // 伪造的选项下标被拒绝，澄清保持待作答
+  // 勾了多项或一项都不勾：提示是第几题，澄清保持待作答
+  h = setup(t);
+  assert.deepEqual(submit(h, { [checkerFieldName(0, 0)]: true, [checkerFieldName(0, 1)]: true, [answerFieldName(1)]: 'y' }, 'two').toast, { type: 'error', content: '第 1 题只能勾选一项' });
+  assert.deepEqual(submit(h, { [checkerFieldName(0, 0)]: false, [checkerFieldName(0, 1)]: false, [checkerFieldName(0, 2)]: false, [answerFieldName(1)]: 'y' }, 'none').toast, { type: 'error', content: '第 1 题请勾选一项，或自己填写' });
+  assert.equal(h.store.getArtifact(h.round.id).status, 'pending');
+
+  // 已经发出的旧卡片（下拉单选，回传选项下标）照旧能提交；伪造的下标被拒绝
   h = setup(t);
   for (const bad of ['7', '-1', '1.5', 'x']) assert.deepEqual(submit(h, { [choiceFieldName(0)]: bad, [answerFieldName(1)]: 'y' }, `bad-${bad}`).toast, { type: 'error', content: '选项无效，请重新选择' });
-  assert.equal(h.store.getArtifact(h.round.id).status, 'pending');
+  submit(h, { [choiceFieldName(0)]: '2', [answerFieldName(1)]: '不需要' }, 'legacy');
+  assert.deepEqual(h.store.getArtifact(h.round.id).answers, ['新增业务数据', '不需要']);
 });
 
-test('Feishu card: a single-select defaulting to the recommendation plus an optional custom input; free-text questions stay required', () => {
+test('Feishu card: one checker per option with the recommendation pre-checked, wide multi-line answer boxes, no dropdown', () => {
   const { questions, options } = parseProductOutput(OUTPUT);
   const card = clarificationCard({ kind: 'decision', title: '待澄清', body: '', projectName: '演示',
     clarification: { artifactId: 'a', version: 1, questions, options, notificationKey: 'clarification:a' } });
   const elements = card.body.elements.find(e => e.tag === 'form').elements;
-  const select = elements.find(e => e.tag === 'select_static');
-  assert.equal(select.name, choiceFieldName(0));
-  assert.equal(select.initial_option, '1');
-  assert.deepEqual(select.options.map(o => [o.value, o.text.content]), [['0', '服务自身信息'], ['1', '请求日志（推荐）'], ['2', '新增业务数据']]);
+  assert.doesNotMatch(JSON.stringify(card), /select_static/);
+  const checkers = elements.filter(e => e.tag === 'checker');
+  assert.deepEqual(checkers.map(c => [c.name, c.checked, c.text.content]), [
+    [checkerFieldName(0, 0), false, '服务自身信息'], [checkerFieldName(0, 1), true, '请求日志（推荐）'], [checkerFieldName(0, 2), false, '新增业务数据'],
+  ]);
   const inputs = elements.filter(e => e.tag === 'input');
-  assert.deepEqual(inputs.map(i => [i.name, i.required]), [[answerFieldName(0), false], [answerFieldName(1), true]]);
-  assert.match(JSON.stringify(card), /默认选中推荐项/);
+  assert.deepEqual(inputs.map(i => [i.name, i.required, i.input_type, i.rows, i.width]), [
+    [answerFieldName(0), false, 'multiline_text', 3, 'fill'], [answerFieldName(1), true, 'multiline_text', 3, 'fill'],
+  ]);
+  assert.match(JSON.stringify(card), /推荐理由：仓库目前只有固定响应/);
+  assert.match(JSON.stringify(card), /每题只勾一项/);
 
   // 旧澄清没有 options 字段：照旧每题一个必填输入框
   const legacy = clarificationCard({ kind: 'decision', title: '待澄清', body: '', projectName: '演示',
     clarification: { artifactId: 'a', version: 1, questions: ['甲？'], notificationKey: 'clarification:a' } });
-  assert.doesNotMatch(JSON.stringify(legacy), /select_static/);
+  assert.doesNotMatch(JSON.stringify(legacy), /checker/);
 });
 
 test('desktop plate: radios default to the recommendation with a custom field; free-text questions keep a required box', () => {
