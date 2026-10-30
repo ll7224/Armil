@@ -120,10 +120,14 @@ else {
  */
 async function probeModel(provider: ModelProvider, upstream: ProjectUpstream, apiKey: string, model: string): Promise<{ ok: boolean; detail: string }> {
   const anthropic = provider === 'anthropic';
-  const url = upstreamUrl(upstream.baseUrl ?? DEFAULT_PROVIDER_BASE_URLS[provider], anthropic ? '/v1/messages' : '/responses', '');
+  const google = provider === 'google';
+  // Gemini 的模型名写在路径里
+  const path = anthropic ? '/v1/messages' : google ? `/v1beta/models/${encodeURIComponent(model)}:generateContent` : '/responses';
+  const url = upstreamUrl(upstream.baseUrl ?? DEFAULT_PROVIDER_BASE_URLS[provider], path, '');
   const body = anthropic
     ? { model, max_tokens: 1, messages: [{ role: 'user', content: 'ping' }] }
-    : { model, max_output_tokens: 16, input: 'ping' };
+    : google ? { contents: [{ role: 'user', parts: [{ text: 'ping' }] }], generationConfig: { maxOutputTokens: 16 } }
+      : { model, max_output_tokens: 16, input: 'ping' };
   try {
     const res = await fetch(url, {
       method: 'POST',

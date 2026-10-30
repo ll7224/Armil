@@ -2,7 +2,7 @@
 //!
 //! 点击检测后在本机读取配置；凭证值不返回、不保存、不上传，只报告凭证种类；
 //! 带用户名密码或查询参数的地址、额外请求头都可能夹带凭证，整项不导入，只在 `skipped` 里说明。
-//! 不执行 CLI，也不读取 Codex 的 auth.json 内容（只看文件是否存在）。
+//! 不执行 CLI，也不读取 Codex 的 auth.json、Gemini CLI 的 oauth_creds.json 与 .env 内容。
 
 use serde::Serialize;
 use std::path::{Path, PathBuf};
@@ -11,7 +11,7 @@ use std::path::{Path, PathBuf};
 #[derive(Serialize, Debug)]
 #[serde(rename_all = "camelCase")]
 pub struct LocalCli {
-    /// 对应的执行引擎：claude-code / codex
+    /// 对应的执行引擎：claude-code / codex / gemini-cli
     pub engine: &'static str,
     /// 可执行文件路径；没找到为 None
     pub path: Option<String>,
@@ -45,7 +45,7 @@ pub struct LocalCliConfig {
     pub skipped: Vec<&'static str>,
 }
 
-/// 检测 Claude Code 与 Codex；HOME 下的配置目录可由 CLAUDE_CONFIG_DIR / CODEX_HOME 覆盖
+/// 检测 Claude Code、Codex 与 Gemini CLI；HOME 下的配置目录可由 CLAUDE_CONFIG_DIR / CODEX_HOME / GEMINI_CLI_HOME 覆盖
 pub fn detect() -> Vec<LocalCli> {
     let home = std::env::var_os("HOME").map(PathBuf::from);
     let mut dirs: Vec<PathBuf> = std::env::var_os("PATH")
@@ -57,8 +57,29 @@ pub fn detect() -> Vec<LocalCli> {
         .or_else(|| home.as_ref().map(|home| home.join(default)));
     let claude_dir = config_dir("CLAUDE_CONFIG_DIR", ".claude");
     let codex_dir = config_dir("CODEX_HOME", ".codex");
+    // GEMINI_CLI_HOME 替换的是 HOME，配置目录在其下的 .gemini
+    let gemini_dir = std::env::var_os("GEMINI_CLI_HOME").map(PathBuf::from).or_else(|| home.clone()).map(|home| home.join(".gemini"));
 
-    detect_in(&dirs, claude_dir.as_deref(), codex_dir.as_deref())
+    let mut found = detect_in(&dirs, claude_dir.as_deref(), codex_dir.as_deref());
+    found.push(detect_gemini(&dirs, gemini_dir.as_deref()));
+    found
+}
+
+/// Gemini CLI：只读 settings.json 的鉴权方式与模型名；地址只能来自环境变量 GOOGLE_GEMINI_BASE_URL，不在文件里，按官方地址处理
+fn detect_gemini(dirs: &[PathBuf], gemini_dir: Option<&Path>) -> LocalCli {
+    let mut gemini = LocalCli { engine: "gemini-cli", path: find_executable(dirs, "gemini"), config: None, config_error: None };
+    if let Some(dir) = gemini_dir {
+        let file = dir.join("settings.json");
+        match read_optional(&file) {
+            Ok(Some(text)) => match parse_gemini_settings(&text, &file.to_string_lossy()) {
+                Ok(config) => gemini.config = Some(config),
+                Err(error) => gemini.config_error = Some(error),
+            },
+            Ok(None) => {}
+            Err(error) => gemini.config_error = Some(error),
+        }
+    }
+    gemini
 }
 
 /// 注入目录供隔离测试，不依赖运行机器上的用户配置。
@@ -209,6 +230,21 @@ pub fn parse_codex_config(text: &str, file: &str, logged_in: bool) -> Result<Loc
     Ok(config)
 }
 
+/// Gemini CLI 的 settings.json：security.auth.selectedType（旧版为顶层 selectedAuthType）与 model.name（旧版为顶层 model）。
+/// Gemini API Key 只能来自环境变量 GEMINI_API_KEY，这里只报告变量名；账号登录与 Vertex AI 不能导入为 Key。
+pub fn parse_gemini_settings(text: &str, file: &str) -> Result<LocalCliConfig, String> {
+    let json: serde_json::Value = serde_json::from_str(text).map_err(|_| format!("{file} 不是有效的 JSON（不支持注释）"))?;
+    let auth = json.pointer("/security/auth/selectedType").or_else(|| json.get("selectedAuthType")).and_then(|value| value.as_str());
+    let model = json.pointer("/model/name").or_else(|| json.get("model")).and_then(|value| value.as_str());
+    let mut config = LocalCliConfig { file: file.to_string(), model: model.and_then(safe_model), ..Default::default() };
+    match auth {
+        Some("gemini-api-key") => { config.credential = Some("env-key"); config.api_key_env = Some("GEMINI_API_KEY".into()); }
+        Some("oauth-personal") | Some("compute-default-credentials") | Some("cloud-shell") => config.credential = Some("login"),
+        _ => {}
+    }
+    Ok(config)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -315,6 +351,20 @@ mod tests {
         assert_eq!(result[0].config.as_ref().unwrap().model.as_deref(), Some("claude-test"));
         assert_eq!(result[1].config.as_ref().unwrap().credential, Some("login"));
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn gemini_settings_report_auth_kind_and_model_only() {
+        let text = r#"{"security":{"auth":{"selectedType":"gemini-api-key"}},"model":{"name":"gemini-2.5-pro"},"mcpServers":{"x":{"env":{"TOKEN":"SENTINEL_GEMINI_SECRET"}}}}"#;
+        let value = parse_gemini_settings(text, "settings.json").unwrap();
+        assert_eq!(value.credential, Some("env-key"));
+        assert_eq!(value.api_key_env.as_deref(), Some("GEMINI_API_KEY"));
+        assert_eq!(value.model.as_deref(), Some("gemini-2.5-pro"));
+        assert!(!serde_json::to_string(&value).unwrap().contains("SENTINEL_GEMINI_SECRET"));
+        let login = parse_gemini_settings(r#"{"selectedAuthType":"oauth-personal","model":"gemini-2.5-flash"}"#, "settings.json").unwrap();
+        assert_eq!(login.credential, Some("login"));
+        assert_eq!(login.model.as_deref(), Some("gemini-2.5-flash"));
+        assert!(parse_gemini_settings("// comment\n{}", "settings.json").is_err());
     }
 
     #[test]

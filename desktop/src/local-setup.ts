@@ -5,6 +5,7 @@
  * 导入的 Agent 照常在核心的 Worker 容器中经模型代理执行，不在本机直接调用 CLI。
  */
 import type { LocalCli, ModelProvider, SetupAgent, SetupSnapshot } from './types.js';
+import { ENGINE_NAMES, ENGINE_PROVIDER, PROVIDER_ENGINE, PROVIDER_NAMES, type CliEngine } from './engines.js';
 
 /** 即将失去可用资格的现有绑定；保留其历史与配置，不自动切换。 */
 export function affectedAgents(data: SetupSnapshot, id: string, enabled: boolean, models?: string[]): SetupAgent[] {
@@ -53,7 +54,7 @@ export interface SetupDraft {
 
 /** 某个本机 CLI 的导入建议 */
 export interface LocalImport {
-  engine: 'claude-code' | 'codex';
+  engine: CliEngine;
   /** 列表里展示的一行摘要 */
   summary: string;
   /** 不能导入的原因；有值时不提供导入 */
@@ -61,10 +62,14 @@ export interface LocalImport {
   draft?: SetupDraft;
 }
 
-const ENGINE_NAMES: Record<'claude-code' | 'codex', string> = { 'claude-code': 'Claude Code', codex: 'Codex' };
-
 /** Claude Code 的模型别名不是具体模型 ID，价格表里查不到 */
 const CLAUDE_ALIASES = new Set(['default', 'opus', 'sonnet', 'haiku', 'opusplan', 'best']);
+
+/** Gemini CLI 的模型别名（自动路由或按档位挑选），不是具体模型 ID */
+const GEMINI_ALIASES = new Set(['auto', 'pro', 'flash', 'flash-lite', 'auto-gemini-2.5', 'auto-gemini-3']);
+
+/** 导入时生成的连接 ID 前缀 */
+const IMPORT_ID: Record<CliEngine, string> = { 'claude-code': 'local-claude', codex: 'local-codex', 'gemini-cli': 'local-gemini' };
 
 /** 在已有 ID 之外取一个不冲突的 ID：base、base-2、base-3… */
 export function uniqueId(base: string, taken: Iterable<string>): string {
@@ -84,7 +89,7 @@ const sameUrl = (a: string | undefined, b: string | undefined) => (a ?? '').repl
 export function localImport(cli: LocalCli, data: SetupSnapshot): LocalImport | undefined {
   const config = cli.config;
   if (!config) return undefined;
-  const provider: ModelProvider = cli.engine === 'codex' ? 'openai' : 'anthropic';
+  const provider: ModelProvider = ENGINE_PROVIDER[cli.engine];
   const name = ENGINE_NAMES[cli.engine];
   const notes: string[] = [];
 
@@ -104,7 +109,7 @@ export function localImport(cli: LocalCli, data: SetupSnapshot): LocalImport | u
     case 'key-helper': notes.push('本机用 apiKeyHelper 动态获取 Key，不会导入；请在下面填写 Key，或引用核心主机上的环境变量。'); break;
     case 'env-key':
       apiKeyEnv = config.apiKeyEnv ?? undefined;
-      notes.push(`本机 Codex 从环境变量 ${config.apiKeyEnv} 读取 Key，已预填这个变量名；核心主机上需要有同名变量，否则请直接填写 Key。`);
+      notes.push(`本机 ${name} 从环境变量 ${config.apiKeyEnv} 读取 Key，已预填这个变量名；核心主机上需要有同名变量，否则请直接填写 Key。`);
       break;
     case 'inline-token': notes.push('本机 Codex 在配置文件里直接写了令牌，不会导入；请在下面填写 Key。'); break;
     case 'login': notes.push('本机使用账号登录；账号登录暂不能用于无人值守执行，请为连接填写 API Key。'); break;
@@ -119,7 +124,9 @@ export function localImport(cli: LocalCli, data: SetupSnapshot): LocalImport | u
 
   // 模型：别名或不在价格表中都要提醒，调用会被代理拒绝
   const priced = new Set(pricedModels(data, provider));
-  const model = config.model && !(cli.engine === 'claude-code' && (CLAUDE_ALIASES.has(config.model) || config.model.includes('['))) ? config.model : undefined;
+  const alias = config.model && ((cli.engine === 'claude-code' && (CLAUDE_ALIASES.has(config.model) || config.model.includes('[')))
+    || (cli.engine === 'gemini-cli' && GEMINI_ALIASES.has(config.model)));
+  const model = config.model && !alias ? config.model : undefined;
   if (config.model && !model) notes.push(`本机模型「${config.model}」是别名或带有上下文后缀（如 [1m]），请选择价格表中的具体模型 ID。`);
   for (const value of [model, cli.engine === 'claude-code' ? config.smallModel ?? undefined : undefined]) {
     if (value && !priced.has(value)) notes.push(`模型 ${value} 不在官方价格表中：可以执行，费用记为未知。`);
@@ -129,7 +136,7 @@ export function localImport(cli: LocalCli, data: SetupSnapshot): LocalImport | u
   const existing = data.connections.find(connection => connection.provider === provider && sameUrl(connection.baseUrl, baseUrl));
   if (existing) notes.push(`已有连接 ${existing.id} 使用相同的上游地址，也可以不导入、直接在 Agent 里引用它。`);
 
-  const connectionId = uniqueId(cli.engine === 'codex' ? 'local-codex' : 'local-claude', data.connections.map(connection => connection.id));
+  const connectionId = uniqueId(IMPORT_ID[cli.engine], data.connections.map(connection => connection.id));
   return {
     engine: cli.engine,
     summary: `${name} · ${baseUrl ?? '官方地址'}${model ? ` · ${model}` : ''}`,
@@ -189,7 +196,7 @@ export function recommendRoles(data: SetupSnapshot): RoleRecommendation[] {
     if (!model) notes.push('官方价格表中没有 Claude 模型，请手动选择模型。');
     const smallModel = template.engine === 'claude-code' ? latestClaude(anthropic, 'haiku') : undefined;
     if (!connection) notes.push('还没有配好 Key 的 Anthropic 连接；可先添加连接，或沿用项目级上游。');
-    if (template.engine !== 'direct') notes.push('Claude Code 与 Codex 已内置于核心的 Worker 镜像（pnpm center:worker-image），不需要安装到本机。');
+    if (template.engine !== 'direct') notes.push('Claude Code、Codex 与 Gemini CLI 已内置于核心的 Worker 镜像（pnpm center:worker-image），不需要安装到本机。');
     const id = uniqueId(template.id, takenIds);
     takenIds.push(id);
     return [{
@@ -204,13 +211,13 @@ export function recommendRoles(data: SetupSnapshot): RoleRecommendation[] {
 }
 
 /** 只找到程序、没有可导入配置时：按该引擎预填一个程序员 */
-export function engineDraft(engine: 'claude-code' | 'codex', data: SetupSnapshot): SetupDraft {
-  const provider: ModelProvider = engine === 'codex' ? 'openai' : 'anthropic';
+export function engineDraft(engine: CliEngine, data: SetupSnapshot): SetupDraft {
+  const provider: ModelProvider = ENGINE_PROVIDER[engine];
   const models = pricedModels(data, provider);
   const model = provider === 'anthropic' ? latestClaude(models, 'opus') ?? latestClaude(models, 'sonnet') : models[0];
   const connection = data.connections.find(c => c.provider === provider && c.keyConfigured);
   const notes = ['CLI 在核心的 Worker 容器中运行；请确认模型和连接。'];
-  if (!model) notes.push(`价格表中没有 ${provider === 'openai' ? 'OpenAI' : 'Claude'} 模型；请先补充价格，再选择模型。`);
+  if (!model) notes.push(`价格表中没有 ${provider === 'anthropic' ? 'Claude' : PROVIDER_NAMES[provider]} 模型；请先补充价格，再选择模型。`);
   return {
     agent: { id: uniqueId('coder', data.agents.map(agent => agent.id)), role: '程序员', capabilities: ['develop'], engine, provider, model: model ?? '',
       ...(connection ? { connectionId: connection.id } : {}) },
@@ -236,7 +243,7 @@ export function agentDraftForConnection(data: SetupSnapshot, connectionId: strin
   const model = connection.enabledModels !== undefined || connection.models?.length ? priced[0] ?? models[0]
     : connection.provider === 'anthropic' ? latestClaude(priced, 'opus') ?? latestClaude(priced, 'sonnet') ?? priced[0] : priced[0];
   return { agent: { id: uniqueId('coder', data.agents.map(a => a.id)), role: '程序员', capabilities: ['develop'],
-    engine: connection.provider === 'anthropic' ? 'claude-code' : 'codex', provider: connection.provider, model: model ?? '', connectionId },
+    engine: PROVIDER_ENGINE[connection.provider], provider: connection.provider, model: model ?? '', connectionId },
     notes: model ? [priced.includes(model) ? '请选择该上游实际支持的模型；官方价格表中有单价只用于折算费用，不代表上游已验证。' : '模型不在官方价格表中：可以执行，费用记为未知。'] : ['供应商尚未开放模型，请先在供应商目录中启用。'] };
 }
 

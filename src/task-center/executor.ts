@@ -19,6 +19,8 @@ export interface ModelAccess {
   anthropicBaseUrl: string;
   /** 交给 Codex 的 OPENAI_BASE_URL，形如 http://127.0.0.1:7421/openai/v1 */
   openaiBaseUrl: string;
+  /** 交给 Gemini CLI 的 GOOGLE_GEMINI_BASE_URL，形如 http://127.0.0.1:7421/google；只有直连路径（分类、评分、讨论）时可省略 */
+  googleBaseUrl?: string;
   /** 本次尝试的非机密连接快照；旧项目上游使用缺省值 */
   connection?: ModelRoute;
 }
@@ -79,6 +81,15 @@ export function claudeCodeModelEnv(agent: Pick<AgentConfig, 'engine' | 'model' |
 }
 
 /**
+ * 固定 Gemini CLI 的主模型与内部任务用的小模型：镜像内的系统设置（docker/worker/gemini/settings.json）
+ * 用这两个环境变量覆盖 Gemini CLI 内置的模型别名，循环检测、编辑纠错、上下文压缩等不会请求未启用的默认模型。
+ */
+export function geminiModelEnv(agent: Pick<AgentConfig, 'engine' | 'model' | 'smallModel'>): Record<string, string> {
+  if (agent.engine !== 'gemini-cli') return {};
+  return { AGENT_OS_GEMINI_MODEL: agent.model, AGENT_OS_GEMINI_SMALL_MODEL: agent.smallModel ?? agent.model };
+}
+
+/**
  * 把模型代理入口转换为 CLI 环境变量。
  * 同时覆盖 API_KEY 与 AUTH_TOKEN，确保宿主进程环境里的真实 Key 不会被 CLI 读到并发往代理。
  */
@@ -89,6 +100,7 @@ export function modelAccessEnv(access: ModelAccess): Record<string, string> {
     ANTHROPIC_AUTH_TOKEN: access.token,
     OPENAI_BASE_URL: access.openaiBaseUrl,
     OPENAI_API_KEY: access.token,
+    ...(access.googleBaseUrl ? { GOOGLE_GEMINI_BASE_URL: access.googleBaseUrl, GEMINI_API_KEY: access.token } : {}),
   };
 }
 

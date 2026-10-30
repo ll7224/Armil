@@ -3,7 +3,8 @@
  *
  * 与宿主机上飞书路径使用的适配器参数不同：Worker 是无人值守执行，
  * 不使用 --dangerously-skip-permissions / --yolo / --dangerously-bypass-approvals-and-sandbox，
- * 而是显式声明权限（Claude Code 的 dontAsk + 工具白名单、Codex 的沙箱模式），执行边界由容器与核心代理共同保证。
+ * 而是显式声明权限（Claude Code 的 dontAsk + 工具白名单、Codex 的沙箱模式、Gemini CLI 的非交互默认拒绝 + 镜像内的管理员策略白名单），
+ * 执行边界由容器与核心代理共同保证。
  */
 import type { AgentConfig, TaskCenterConfig } from './config.js';
 import type { ModelAccess } from './executor.js';
@@ -64,6 +65,8 @@ export function workerEnv(access: ModelAccess, gateway: string): Record<string, 
     ANTHROPIC_API_KEY: access.token,
     OPENAI_BASE_URL: openai,
     OPENAI_API_KEY: access.token,
+    // Gemini CLI：设置了 GOOGLE_GEMINI_BASE_URL 后经代理调用，令牌以 x-goog-api-key 携带（见 docker/worker/gemini/settings.json）
+    ...(access.googleBaseUrl ? { GOOGLE_GEMINI_BASE_URL: viaGateway(access.googleBaseUrl, gateway, GATEWAY_MODEL_PORT), GEMINI_API_KEY: access.token } : {}),
     GIT_AUTHOR_NAME: WORKER_GIT_IDENTITY.name,
     GIT_AUTHOR_EMAIL: WORKER_GIT_IDENTITY.email,
     GIT_COMMITTER_NAME: WORKER_GIT_IDENTITY.name,
@@ -115,6 +118,18 @@ export function workerCommand(
       '-c', `model_providers.${provider}.env_key="OPENAI_API_KEY"`,
       '-c', `model_providers.${provider}.wire_api="responses"`,
       prompt,
+    ];
+  }
+  if (agent.engine === 'gemini-cli') {
+    return [
+      // -p：非交互模式。没有被策略放行的工具一律拒绝（不会等待确认，也不使用 --yolo）；
+      // 白名单与鉴权、关闭遥测和自动更新的设置都在镜像的 /etc/gemini-cli（系统级，仓库内的 .gemini 配置无法覆盖）
+      'gemini', '-p', prompt,
+      '--output-format', 'stream-json',
+      '--model', agent.model,
+      '--approval-mode', 'default',
+      // 非交互模式要求目录受信任；信任后会读取仓库内的 .gemini 配置，但同名设置以系统级为准，执行边界仍由容器与代理保证
+      '--skip-trust',
     ];
   }
   throw new Error(`引擎 ${agent.engine} 不在 Worker 中运行`);

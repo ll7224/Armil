@@ -1,6 +1,6 @@
 /** 连接诊断表单：只保存非机密的目录和结果，Key 每次从表单读取，不缓存。 */
 import type { CoreClient } from './api.js';
-import type { ConnectionDiagnosticResult, SetupChange, SetupPrice } from './types.js';
+import type { ConnectionDiagnosticResult, ModelProvider, SetupChange, SetupConnection, SetupPrice } from './types.js';
 import { esc } from './ui/dom.js';
 
 type ConnectionChange = Extract<SetupChange, { kind: 'connection' }>;
@@ -13,8 +13,8 @@ export function readConnectionForm(form: HTMLFormElement): ConnectionChange {
   const apiKey = String(data.get('apiKey') ?? '');
   return { kind: 'connection', mode: form.dataset.mode as 'create' | 'edit', revision: form.dataset.revision!,
     ...(form.dataset.expectedId ? { expectedId: form.dataset.expectedId } : {}),
-    connection: { ...(form.dataset.expectedId ? { id: form.dataset.expectedId } : {}), ...(value('name') ? { name: value('name') } : {}), provider: value('provider') as 'anthropic' | 'openai', baseUrl: value('baseUrl') || null,
-      auth: value('auth') ? value('auth') as 'bearer' | 'x-api-key' : null, ...(value('apiKeyEnv') ? { apiKeyEnv: value('apiKeyEnv') } : {}),
+    connection: { ...(form.dataset.expectedId ? { id: form.dataset.expectedId } : {}), ...(value('name') ? { name: value('name') } : {}), provider: value('provider') as ModelProvider, baseUrl: value('baseUrl') || null,
+      auth: value('auth') ? value('auth') as NonNullable<SetupConnection['auth']> : null, ...(value('apiKeyEnv') ? { apiKeyEnv: value('apiKeyEnv') } : {}),
       headers, ...(value('providerEnabled') ? { enabled: value('providerEnabled') === 'true' } : {}), ...(form.dataset.catalogRule === 'enabled' || value('upgradeCatalog') === 'on' ? { enabledModels: JSON.parse(value('selectedModels') || '[]') }
         : { models: JSON.parse(value('selectedModels') || '[]') }) }, ...(apiKey ? { apiKey } : {}) };
 }

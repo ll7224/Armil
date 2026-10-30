@@ -1,0 +1,20 @@
+{
+  "security": { "auth": { "selectedType": "gemini-api-key" } },
+  "privacy": { "usageStatisticsEnabled": false },
+  "telemetry": { "enabled": false },
+  "general": { "enableAutoUpdate": false, "enableAutoUpdateNotification": false },
+  "modelConfigs": {
+    "customOverrides": [
+      { "match": { "model": "base" }, "modelConfig": { "model": "${AGENT_OS_GEMINI_SMALL_MODEL}" } },
+      { "match": { "model": "chat-base" }, "modelConfig": { "model": "${AGENT_OS_GEMINI_MODEL}" } },
+      { "match": { "model": "chat-compression-default" }, "modelConfig": { "model": "${AGENT_OS_GEMINI_MODEL}" } },
+      { "match": { "model": "chat-compression-3-pro" }, "modelConfig": { "model": "${AGENT_OS_GEMINI_MODEL}" } },
+      { "match": { "model": "chat-compression-3-flash" }, "modelConfig": { "model": "${AGENT_OS_GEMINI_MODEL}" } },
+      { "match": { "model": "chat-compression-3.1-flash-lite" }, "modelConfig": { "model": "${AGENT_OS_GEMINI_MODEL}" } },
+      { "match": { "model": "chat-compression-2.5-pro" }, "modelConfig": { "model": "${AGENT_OS_GEMINI_MODEL}" } },
+      { "match": { "model": "chat-compression-2.5-flash" }, "modelConfig": { "model": "${AGENT_OS_GEMINI_MODEL}" } },
+      { "match": { "model": "chat-compression-2.5-flash-lite" }, "modelConfig": { "model": "${AGENT_OS_GEMINI_MODEL}" } },
+      { "match": { "model": "agent-history-provider-summarizer" }, "modelConfig": { "model": "${AGENT_OS_GEMINI_SMALL_MODEL}" } }
+    ]
+  }
+}

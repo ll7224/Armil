@@ -18,11 +18,13 @@ import { fileURLToPath } from 'node:url';
 import { gunzipSync } from 'node:zlib';
 import { ClaudeAdapter } from '../cli/claude-adapter.js';
 import { CodexAdapter } from '../cli/codex-adapter.js';
+import { GeminiEventParser } from '../cli/gemini-parser.js';
 import type { CliEvent } from '../cli/types.js';
 import type { AgentConfig, AgentEngine, ModelRoute, TaskCenterConfig } from './config.js';
 import { DockerCli } from './docker.js';
 import {
   claudeCodeModelEnv,
+  geminiModelEnv,
   isShutdown,
   stagePrompt,
   type InterruptedAttempt,
@@ -94,6 +96,11 @@ function parserFor(engine: AgentEngine): (line: string) => CliEvent[] {
     const adapter = new CodexAdapter();
     return line => adapter.parseEvents(line);
   }
+  if (engine === 'gemini-cli') {
+    // Gemini 的回复是增量片段，解析器需要累积文本，因此每次跟随日志都新建一个
+    const parser = new GeminiEventParser();
+    return line => parser.parseEvents(line);
+  }
   const adapter = new ClaudeAdapter();
   return line => adapter.parseEvents(line);
 }
@@ -132,6 +139,7 @@ export class DockerStageExecutor implements StageExecutor {
   async run(execution: StageExecution): Promise<StageResult> {
     const { workItem, stage, project, agent, modelAccess } = execution;
     if (!modelAccess) throw new Error('Worker 需要经模型代理访问模型，但调度器未配置模型代理');
+    if (agent.engine === 'gemini-cli' && !modelAccess.googleBaseUrl) throw new Error('Gemini CLI 需要经模型代理的 Gemini 入口访问模型，但调度器未配置该入口');
     const key = attemptKey(stage);
     const workspace = await this.workspaces.prepare(project.id, project.workspaceDir, project.baseRef ?? 'HEAD', workItem.id, key);
     try {
@@ -143,7 +151,7 @@ export class DockerStageExecutor implements StageExecutor {
         needsAttention: `测试要检验的提交 ${pinned.slice(0, 8)} 与工作项分支当前提交 ${workspace.baseCommit.slice(0, 8)} 不一致${workspace.recoveryPaths?.length ? `；旧尝试未提交文件保留于 ${workspace.recoveryPaths.join('、')}，恢复说明在同级 recovery.json` : ''}`,
       };
     }
-    const env = { ...workerEnv(modelAccess, this.options.worker.gatewayName), ...claudeCodeModelEnv(agent) };
+    const env = { ...workerEnv(modelAccess, this.options.worker.gatewayName), ...claudeCodeModelEnv(agent), ...geminiModelEnv(agent) };
     // 产品阶段只读：不提交改动，方案与澄清由核心从输出中解析
     const suffix = stage.stageKey === 'product' ? READ_ONLY_WORKER_PROMPT_SUFFIX : WORKER_PROMPT_SUFFIX;
     const prompt = stagePrompt(workItem, stage, agent, execution.approvals, execution.briefing) + suffix;

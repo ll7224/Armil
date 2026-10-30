@@ -133,6 +133,7 @@ const scheduler = new TaskScheduler(store, executor, config.projects, {
     registry: modelAccess,
     anthropicBaseUrl: `${proxyOrigin}/anthropic`,
     openaiBaseUrl: `${proxyOrigin}/openai/v1`,
+    googleBaseUrl: `${proxyOrigin}/google`,
   },
   onError: error => console.error('[task-center] 调度失败', error),
 });

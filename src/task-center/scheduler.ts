@@ -37,6 +37,8 @@ export interface SchedulerOptions {
     anthropicBaseUrl: string;
     /** 代理的 OpenAI 入口，例如 http://127.0.0.1:7421/openai/v1 */
     openaiBaseUrl: string;
+    /** 代理的 Gemini 入口，例如 http://127.0.0.1:7421/google；未配置时 gemini-cli 引擎无法执行 */
+    googleBaseUrl?: string;
   };
   /**
    * 引擎当前不可用的原因；例如没有 Docker 时 CLI 引擎不可用，相应阶段停在就绪并展示原因，绝不退回宿主机执行。
@@ -422,7 +424,8 @@ export class TaskScheduler {
     }
     if (access && needsModel && !token) token = access.registry.issue(accessContext);
     const modelAccess: ModelAccess | undefined = access && token
-      ? { token, anthropicBaseUrl: access.anthropicBaseUrl, openaiBaseUrl: access.openaiBaseUrl, connection: accessContext.connection }
+      ? { token, anthropicBaseUrl: access.anthropicBaseUrl, openaiBaseUrl: access.openaiBaseUrl,
+        ...(access.googleBaseUrl ? { googleBaseUrl: access.googleBaseUrl } : {}), connection: accessContext.connection }
       : undefined;
 
     /** 该阶段已获批准的越界事项，带进提示词 */

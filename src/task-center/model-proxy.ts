@@ -4,7 +4,7 @@
  * 位置：容器 / CLI → 本代理 → Agent 连接或项目上游（官方 API 或第三方中转）
  *
  * 职责：
- * 1. 鉴权：只接受核心为每次执行尝试签发的临时访问令牌，令牌决定费用归属（项目 / 工作项 / 阶段）；
+ * 1. 鉴权：只接受核心为每次执行尝试签发的临时访问令牌（x-api-key、Bearer 或 Gemini 的 x-goog-api-key），令牌决定费用归属（项目 / 工作项 / 阶段）；
  * 2. 注入凭证：剥掉客户端带来的任何鉴权头，从环境变量读取真实 API Key，Key 永不回传给客户端；
  * 3. 准入只看配置：连接与厂商一致、Key 已配置、模型在本次尝试允许的目录内；不因费用、价格或预算拒绝（D21）；
  * 4. 透传：请求体原样转发，响应（含 SSE 流）边读边转发给客户端，同时累积用量；
@@ -32,7 +32,7 @@ const MAX_REQUEST_BYTES = 32 * 1024 * 1024;
 /** 不应转发的逐跳头与会被代理重写的头 */
 const DROPPED_REQUEST_HEADERS = new Set([
   'host', 'connection', 'keep-alive', 'transfer-encoding', 'te', 'upgrade', 'proxy-connection',
-  'content-length', 'accept-encoding', 'authorization', 'x-api-key',
+  'content-length', 'accept-encoding', 'authorization', 'x-api-key', 'x-goog-api-key',
 ]);
 const DROPPED_RESPONSE_HEADERS = new Set(['connection', 'keep-alive', 'transfer-encoding', 'content-length', 'content-encoding']);
 
@@ -43,6 +43,8 @@ interface ProxyRoute {
   upstreamPath: string;
   /** false 表示免费接口（如 count_tokens），不记账 */
   metered: boolean;
+  /** 模型名写在路径里的协议（Gemini）；其他协议从请求体的 model 字段读取 */
+  model?: string;
 }
 
 /**
@@ -54,6 +56,22 @@ const ROUTES: Record<string, ProxyRoute> = {
   '/anthropic/v1/messages/count_tokens': { provider: 'anthropic', upstreamPath: '/v1/messages/count_tokens', metered: false },
   '/openai/v1/responses': { provider: 'openai', upstreamPath: '/responses', metered: true },
 };
+
+/**
+ * Gemini 的路由：Gemini CLI 的 GOOGLE_GEMINI_BASE_URL 指向 `<代理>/google`，模型名在路径里，
+ * 例如 /google/v1beta/models/gemini-2.5-pro:streamGenerateContent。模型名只允许常见字符，避免拼出别的上游路径。
+ */
+const GOOGLE_ROUTE = /^\/google\/(v1|v1beta|v1alpha)\/models\/([A-Za-z0-9][A-Za-z0-9._-]*):(generateContent|streamGenerateContent|countTokens)$/;
+
+/** 按客户端路径匹配路由；不在白名单内返回 undefined */
+function matchRoute(pathname: string): ProxyRoute | undefined {
+  const path = pathname.replace(/\/+$/, '');
+  if (ROUTES[path]) return ROUTES[path];
+  const google = GOOGLE_ROUTE.exec(path);
+  if (!google) return undefined;
+  const [, version, model, method] = google;
+  return { provider: 'google', upstreamPath: `/${version}/models/${model}:${method}`, metered: method !== 'countTokens', model };
+}
 
 /** 访问令牌绑定的上下文：费用归属 + 阶段被暂停时回调的定位信息 */
 export interface ModelAccessContext extends UsageAttribution {
@@ -132,16 +150,20 @@ class ProxyDenied extends Error {
 function sendError(res: ServerResponse, provider: ModelProvider | undefined, error: ProxyDenied): void {
   const body = provider === 'openai'
     ? { error: { message: error.message, type: error.kind, code: error.kind } }
-    : { type: 'error', error: { type: error.status === 401 ? 'authentication_error' : 'permission_error', message: error.message } };
+    : provider === 'google'
+      ? { error: { code: error.status, message: error.message, status: error.status === 401 ? 'UNAUTHENTICATED' : error.status === 404 ? 'NOT_FOUND' : 'PERMISSION_DENIED' } }
+      : { type: 'error', error: { type: error.status === 401 ? 'authentication_error' : 'permission_error', message: error.message } };
   const payload = JSON.stringify(body);
   res.writeHead(error.status, { 'content-type': 'application/json; charset=utf-8', 'content-length': Buffer.byteLength(payload) });
   res.end(payload);
 }
 
-/** 从客户端请求中取出访问令牌：Anthropic 风格的 x-api-key 或 Bearer 均可 */
+/** 从客户端请求中取出访问令牌：Anthropic 风格的 x-api-key、Gemini 风格的 x-goog-api-key 或 Bearer 均可 */
 function accessToken(headers: IncomingHttpHeaders): string | undefined {
-  const apiKey = headers['x-api-key'];
-  if (typeof apiKey === 'string' && apiKey) return apiKey;
+  for (const name of ['x-api-key', 'x-goog-api-key']) {
+    const apiKey = headers[name];
+    if (typeof apiKey === 'string' && apiKey) return apiKey;
+  }
   return /^Bearer\s+(\S+)$/i.exec(headers.authorization ?? '')?.[1];
 }
 
@@ -252,7 +274,9 @@ export function createModelProxyServer(deps: ModelProxyDeps): Server {
 
   async function handle(req: IncomingMessage, res: ServerResponse): Promise<ModelProvider | undefined> {
     const url = new URL(req.url ?? '/', 'http://proxy.local');
-    const route = ROUTES[url.pathname.replace(/\/+$/, '')];
+    const route = matchRoute(url.pathname);
+    // Gemini 也接受 ?key= 传 Key；令牌只经请求头传递，查询参数里的 key 一律去掉，不转发给上游
+    url.searchParams.delete('key');
     if (!route || req.method !== 'POST') throw new ProxyDenied(404, 'not_found', `代理不支持 ${req.method} ${url.pathname}`);
 
     const context = deps.access.resolve(accessToken(req.headers));
@@ -263,7 +287,7 @@ export function createModelProxyServer(deps: ModelProxyDeps): Server {
     const { provider } = route;
     const upstream = upstreamFor(context, project, provider);
     const body = await readBody(req);
-    const model = requestModel(body);
+    const model = route.model ?? requestModel(body);
     if (context.connection?.allowedModels && !context.connection.allowedModels.includes(model))
       deny(context, 403, 'model_not_enabled', `模型 ${model || '(未指定)'} 不在本次尝试允许的模型中`, true);
     /** 官方价格只用于折算费用；缺失时费用记为未知，不拒绝调用 */
@@ -284,7 +308,7 @@ export function createModelProxyServer(deps: ModelProxyDeps): Server {
   }
 
   return createServer((req, res) => {
-    const provider = ROUTES[new URL(req.url ?? '/', 'http://proxy.local').pathname]?.provider;
+    const provider = matchRoute(new URL(req.url ?? '/', 'http://proxy.local').pathname)?.provider;
     handle(req, res).catch(error => {
       if (res.headersSent) return void res.destroy();
       if (error instanceof ProxyDenied) return sendError(res, provider, error);
