@@ -45,8 +45,8 @@
 
 ### 5. 任务中心 (`src/task-center/`，设计见 `docs/superpowers/specs/2026-10-21-swarm-task-center-design.md`，术语见 `CONTEXT.md`)
 - `src/task-center/main.ts` — 独立进程入口：加载配置、打开数据库、启动调度器与 HTTP API，不依赖飞书
-- `src/task-center/config.ts` — 任务中心配置：Zod 校验监听地址（非本机必须配 TLS）、数据目录、租约、全局/项目并发、阶段最大尝试次数、事件保留数与项目列表；顶层 `connections` 定义 Agent 可复用的模型连接（厂商、地址、鉴权、`apiKeyEnv`、固定请求头），Agent 用 `connectionId` 引用，校验引用与厂商一致；`pricing` 只是官方价格表、用于折算费用，`alerts` 设执行异常提醒阈值；旧配置的 `budget`、`reservation`、项目 `subscriptionMetering`、连接 `pricing` / `billing` 解析时丢弃（D21）；加载时叠加数据目录下的桌面接入覆盖，`modelEnvironment` 只把桌面托管的 Key 交给模型路由、不注入进程环境（说明见 `docs/agent-connections.md`）
-- `src/task-center/setup.ts` / `setup-overrides.ts` — 桌面接入：在数据目录 `desktop-setup.json`（0600、原子写入）保存连接 / Agent / 项目覆盖与桌面填写的 Key，按 ID 合并进原配置、`null` 表示清除；按配置文件元数据 + 覆盖版本做乐观并发检查；Key 不回显；已有任务或收录记录的项目不能改仓库与工作区；关闭 Issue 收录保留原规则；只支持 GitHub HTTPS 仓库；保存后须重启核心生效
+- `src/task-center/config.ts` — 任务中心配置：项目 `workspaceDir`（本机仓库）与 `repository` 至少配一个，缺本机路径时解析为 `managedSourcePath` 并标 `managedSource`；Zod 校验监听地址（非本机必须配 TLS）、数据目录、租约、全局/项目并发、阶段最大尝试次数、事件保留数与项目列表；顶层 `connections` 定义 Agent 可复用的模型连接（厂商、地址、鉴权、`apiKeyEnv`、固定请求头），Agent 用 `connectionId` 引用，校验引用与厂商一致；`pricing` 只是官方价格表、用于折算费用，`alerts` 设执行异常提醒阈值；旧配置的 `budget`、`reservation`、项目 `subscriptionMetering`、连接 `pricing` / `billing` 解析时丢弃（D21）；加载时叠加数据目录下的桌面接入覆盖，`modelEnvironment` 只把桌面托管的 Key 交给模型路由、不注入进程环境（说明见 `docs/agent-connections.md`）
+- `src/task-center/setup.ts` / `setup-overrides.ts` — 桌面接入：在数据目录 `desktop-setup.json`（0600、原子写入）保存连接 / Agent / 项目覆盖与桌面填写的 Key，按 ID 合并进原配置、`null` 表示清除；按配置文件元数据 + 覆盖版本做乐观并发检查；Key 不回显；项目的本机仓库路径可留空（由核心自动克隆，覆盖层写 `null` 清除原路径）；已有任务或收录记录的项目不能改仓库与工作区（本机路径与自动克隆互换也算）；关闭 Issue 收录保留原规则；只支持 GitHub HTTPS 仓库；保存后须重启核心生效
 - `src/task-center/db.ts` — SQLite（`node:sqlite`）连接与只追加的编号迁移，迁移前自动 `VACUUM INTO` 备份
 - `src/task-center/store.ts` — 工作项、阶段任务与越界请求存储（批准后阶段重新就绪、拒绝后任务失败，决定早于暂停也能生效；CI / 测试失败按工作项累计修复轮次退回研发，达上限开 repair 请求；门禁审批按对象版本作废旧审批，批准 / 要求修改 / 拒绝 / 停止决定阶段去向；产品阶段只按当前尝试的产物决定去向，方案批准即完成阶段并记为工作项的已批准方案）：条件更新原子认领、续租、按持有者完成/失败并推进下一阶段；状态变更与事件同事务写入，提交后通知订阅者，提供一致性快照
 - `src/task-center/templates.ts` — 内置阶段模板（开发：（含糊时先产品）研发 → 交付 → CI 核对 → 测试 → 合并门禁 → 发布门禁 / 产品分析 / 独立测试）；未指定模板的任务先只有「分类」阶段
@@ -58,7 +58,8 @@
 - `src/task-center/intake.ts` — GitHub Issue 收录：按项目周期增量同步（游标 + 「平台 + 仓库 id + 编号」唯一），来源授权（维护者或可信标签）与源版本摘要；评分 Agent（direct）经模型代理评分（只衡量价值，清晰度与可行性不计入分数）、用量计入项目统计，同一源版本同一轮只评一次；来源获准且达到阈值自动生成工作项（含糊的先进产品阶段），其余进建议区；开工后来源变化只打「来源已更新」标记；新项目先进影子模式（只评分、不自动准入，按管理员的批准 / 拒绝统计各阈值的误放与漏放，达到天数或候选数后确认阈值，或跳过直接用配置阈值）
 - `src/task-center/classifier.ts` — 手动任务分类：direct 引擎经模型代理用官方 SDK（结构化输出）判断类型与清晰度，模板由核心按确定性规则选定并追加后续阶段
 - `src/task-center/docker.ts` — Docker 命令行封装：运行时与镜像自检、带标签后台启动容器、跟随日志、按标签查找
-- `src/task-center/git-workspace.ts` — Worker 工作区：项目裸镜像（无远端凭证）+ 每次尝试独立 worktree，同一工作项共用分支 `agent-os/<id>`
+- `src/task-center/git-workspace.ts` — Worker 工作区：项目裸镜像（无远端凭证）+ 每次尝试独立 worktree，同一工作项共用分支 `agent-os/<id>`；同步镜像前调用可选的源仓库刷新
+- `src/task-center/repository-source.ts` — 自动克隆（#112）：项目不配 `workspaceDir` 时，核心用 GitHub App 把仓库全部分支拉进数据目录 `sources/<id>.git`（裸仓库、无远端配置，令牌只经环境变量），HEAD 指向目标分支；启动时先拉一次，之后每次同步镜像前拉取，同一项目串行；拿它当「本机仓库」交给 `GitWorkspaces`，下游不变
 - `src/task-center/worker-command.ts` — 容器内 CLI 命令与环境：Claude Code 用 dontAsk + 工具白名单、Codex 用沙箱模式（工具命令允许联网，以便经依赖代理装依赖，网络边界仍由内部网络与代理白名单保证），均不使用跳过权限的参数；只注入代理地址与临时令牌。Claude Code 的各档位模型、子代理与后台小模型由 `executor.ts` 的 `claudeCodeModelEnv` 固定为 Agent 的 `model` / `smallModel`，不会请求价格表外的内置默认模型
 - `src/task-center/docker-executor.ts` — Docker 执行器：每次尝试一个带 `agent-os.attempt` 标签的容器，日志落盘并解析事件；停机时脱离容器，重启后接回或按退出码与提交回填；Codex Worker 加 `--security-opt seccomp=docker/worker/seccomp-codex.json`（Docker 默认规则 + 只放行 bwrap 所需的 `clone` / `unshare` / `mount` / `umount2` / `pivot_root`），Claude Code Worker 保持 Docker 默认规则
 - `src/task-center/gateway.ts` — Worker 网关：确保 `--internal` 内部网络与网关容器，网关只把模型代理、依赖代理两个端口转发到宿主机

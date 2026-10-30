@@ -5,7 +5,7 @@
  * 凭证不写在这里：模型 API Key 只通过 apiKeyEnv 引用 .env 中的环境变量名。
  */
 import { readFile } from 'node:fs/promises';
-import { resolve } from 'node:path';
+import { join, resolve } from 'node:path';
 import { z } from 'zod';
 import { managedKeyEnv, mergeSetupOverlay, readSetupOverlay } from './setup-overrides.js';
 
@@ -70,7 +70,11 @@ export function upstreamAuthHeaders(provider: ModelProvider, upstream: Pick<Proj
 const ProjectSchema = z.object({
   id: z.string().regex(/^[a-z0-9][a-z0-9-]*$/, '项目 id 只能包含小写字母、数字和连字符'),
   name: z.string().min(1),
-  workspaceDir: z.string().min(1),
+  /**
+   * 核心主机上已有的本地仓库；Worker 只读取其中已提交的内容。
+   * 不填时由核心用 GitHub App 把 repository 克隆到数据目录（见 managedSourcePath），此时必须配置 repository。
+   */
+  workspaceDir: z.string().min(1).optional(),
   /** 该项目同时执行的阶段数上限 */
   maxConcurrency: z.number().int().min(1).default(1),
   /** 按厂商配置的模型上游；未配置的厂商在该项目下不可调用 */
@@ -485,15 +489,27 @@ const TaskCenterConfigSchema = z.object({
       ctx.addIssue({ code: 'custom', path: ['projects', index, 'id'], message: `项目 id 重复: ${project.id}` });
     }
     seen.add(project.id);
+    if (!project.workspaceDir && !project.repository) {
+      ctx.addIssue({ code: 'custom', path: ['projects', index, 'workspaceDir'], message: `项目 ${project.id} 需要配置 workspaceDir（本机仓库路径），或配置 repository 由核心自动克隆` });
+    }
     if (project.issues && !project.repository) {
       ctx.addIssue({ code: 'custom', path: ['projects', index, 'issues'], message: `项目 ${project.id} 配置了 Issue 收录，但没有配置 repository` });
     }
   }
 });
 
+/**
+ * 解析后的项目配置：workspaceDir 总是绝对路径。
+ * managedSource 为 true 表示项目没有本地仓库，workspaceDir 指向核心自动克隆的裸仓库。
+ */
+export type ProjectConfig = Omit<z.infer<typeof ProjectSchema>, 'workspaceDir'> & { workspaceDir: string; managedSource?: boolean };
 /** 校验并补齐默认值后的完整配置 */
-export type TaskCenterConfig = z.infer<typeof TaskCenterConfigSchema>;
-export type ProjectConfig = z.infer<typeof ProjectSchema>;
+export type TaskCenterConfig = Omit<z.infer<typeof TaskCenterConfigSchema>, 'projects'> & { projects: ProjectConfig[] };
+
+/** 自动克隆的项目仓库位置：数据目录下的裸仓库，由核心用 GitHub App 凭证同步 */
+export function managedSourcePath(dataDir: string, projectId: string): string {
+  return join(dataDir, 'sources', `${projectId}.git`);
+}
 
 /**
  * 校验配置并把相对路径解析为绝对路径。
@@ -507,13 +523,16 @@ export function parseTaskCenterConfig(input: unknown, baseDir: string): TaskCent
     throw new Error(`任务中心配置无效：${issues}`);
   }
   const config = parsed.data;
+  const dataDir = resolve(baseDir, config.dataDir);
   return {
     ...config,
-    dataDir: resolve(baseDir, config.dataDir),
+    dataDir,
     listen: config.listen.tls
       ? { ...config.listen, tls: { certPath: resolve(baseDir, config.listen.tls.certPath), keyPath: resolve(baseDir, config.listen.tls.keyPath) } }
       : config.listen,
-    projects: config.projects.map(project => ({ ...project, workspaceDir: resolve(baseDir, project.workspaceDir) })),
+    projects: config.projects.map(project => project.workspaceDir
+      ? { ...project, workspaceDir: resolve(baseDir, project.workspaceDir) }
+      : { ...project, workspaceDir: managedSourcePath(dataDir, project.id), managedSource: true }),
   };
 }
 

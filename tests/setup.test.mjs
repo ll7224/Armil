@@ -253,6 +253,40 @@ test('repository-less projects can be edited without inventing a repository', as
   assert.equal(project.name, 'renamed');
 });
 
+test('a project saved without a local path is cloned by the core; switching an active project to cloning is blocked', async t => {
+  const h = harness(t);
+  const created = h.setup.save(SetupChangeSchema.parse({ kind: 'project', mode: 'create', revision: h.setup.view().revision,
+    project: { id: 'cloned', name: '自动克隆', workspaceDir: '', repositoryUrl: 'https://github.com/org/cloned', baseBranch: 'main' } }));
+  assert.equal(created.projects.find(item => item.id === 'cloned').workspaceDir, '', 'the internal clone path is not shown in the form');
+  const project = (await loadTaskCenterConfig(h.path)).projects.find(item => item.id === 'cloned');
+  assert.equal(project.managedSource, true);
+  assert.equal(project.workspaceDir, join(h.active.dataDir, 'sources', 'cloned.git'));
+
+  // 编辑时保持留空：仍是自动克隆，不会把内部路径写成本机路径
+  h.setup.save(SetupChangeSchema.parse({ kind: 'project', mode: 'edit', expectedId: 'cloned', revision: h.setup.view().revision,
+    project: { id: 'cloned', name: '改名', workspaceDir: '', repositoryUrl: 'https://github.com/org/cloned', baseBranch: 'main' } }));
+  const renamed = (await loadTaskCenterConfig(h.path)).projects.find(item => item.id === 'cloned');
+  assert.equal(renamed.managedSource, true);
+  assert.equal(renamed.name, '改名');
+
+  assert.throws(() => h.setup.save(SetupChangeSchema.parse({ kind: 'project', mode: 'create', revision: h.setup.view().revision,
+    project: { id: 'nothing', name: 'n', workspaceDir: '', repositoryUrl: '', baseBranch: 'main' } })), /仓库路径.*自动克隆/);
+  // 原配置文件里写了本机路径、已有记录的项目不能改为自动克隆（工作区会变）
+  assert.throws(() => h.setup.save(SetupChangeSchema.parse({ kind: 'project', mode: 'edit', expectedId: 'p', revision: h.setup.view().revision,
+    project: { id: 'p', name: 'old', workspaceDir: '', repositoryUrl: 'https://github.com/org/repo', baseBranch: 'main' } })), /收录记录/);
+});
+
+test('a project without history can switch from a local path to cloning, clearing the path from the config file', async t => {
+  const h = harness(t);
+  const setup = new SetupService(h.path, h.active, 'disabled', {}, undefined, () => false);
+  setup.save(SetupChangeSchema.parse({ kind: 'project', mode: 'edit', expectedId: 'p', revision: setup.view().revision,
+    project: { id: 'p', name: 'old', workspaceDir: '', repositoryUrl: 'https://github.com/org/repo', baseBranch: 'main' } }));
+  const project = (await loadTaskCenterConfig(h.path)).projects[0];
+  assert.equal(project.managedSource, true);
+  assert.equal(project.workspaceDir, join(h.active.dataDir, 'sources', 'p.git'));
+  assert.equal(project.issues.goal, 'keep-this-goal');
+});
+
 test('intake candidates, cursor or state each protect project identity', async t => {
   const { projectHasHistory } = await import('../src/task-center/setup.ts');
   const none = { listWorkItems: () => [], listCandidates: () => [], intakeCursor: () => undefined, getIntakeState: () => undefined };
