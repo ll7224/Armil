@@ -185,7 +185,7 @@ function projectFields(p?: SetupProject): string {
     ${field('GitHub 仓库地址', text('repositoryUrl', repo, 'type="url" placeholder="https://github.com/owner/repo"'), '可留空；交付和 Issue 收录需要 GitHub。GitLab 尚未支持。')}
     <div class="setup-check-action"><button type="button" class="btn-ghost" data-setup-check-repo>检查 GitHub App 访问</button><span data-repo-result role="status"></span></div>
     <p class="setup-note">检查为可选操作，不阻止保存；请在启用交付前确认访问权限。</p>
-    ${field('核心主机上的仓库路径', text('workspaceDir', p?.workspaceDir, 'required placeholder="/绝对路径/仓库"'), '路径属于运行核心的机器，需事先有本地仓库；不会自动克隆。')}
+    ${field('核心主机上的仓库路径（可选）', text('workspaceDir', p?.workspaceDir, 'placeholder="留空则由核心自动克隆"'), '留空时核心用 GitHub App 把上面的仓库克隆到数据目录，每次执行前拉取最新代码；填写则使用运行核心的机器上已有的本地仓库。')}
     ${field('目标分支', text('baseBranch', p?.repository?.baseBranch ?? 'main', 'required'))}
     <label class="setup-check"><input type="checkbox" name="issuesEnabled"${checked(p?.issuesEnabled ?? false)}> 定期收录 GitHub Issue</label>
     <p class="setup-note">启用后沿用影子模式默认规则，实际收录从核心重启后开始。</p>`;

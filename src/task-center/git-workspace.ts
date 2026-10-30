@@ -2,8 +2,8 @@
  * Worker 的 Git 工作区 (Git Workspace)
  *
  * 结构（都在 dataDir 下，不动用户自己的工作目录）：
- * - repos/<projectId>.git：项目仓库的本地裸镜像。origin 指向用户的本地目录，配置里没有任何远端凭证，
- *   因此挂进容器后容器也拿不到 GitHub Token；
+ * - repos/<projectId>.git：项目仓库的本地裸镜像。origin 指向用户的本地目录（自动克隆的项目则是核心同步的
+ *   sources/<projectId>.git，见 repository-source.ts），配置里没有任何远端凭证，因此挂进容器后容器也拿不到 GitHub Token；
  * - worktrees/<workItemId>/<attemptKey>：每次执行尝试独立的 worktree，检出工作项分支 agent-os/<workItemId>。
  *
  * 同一工作项的各阶段共用一条分支（研发的提交对测试阶段可见）；git 保证一条分支同时只能被一个 worktree 检出，
@@ -81,8 +81,11 @@ export interface DeliveryRange {
 }
 
 export class GitWorkspaces {
-  /** @param dataDir 任务中心数据目录 */
-  constructor(private readonly dataDir: string) {}
+  /**
+   * @param dataDir 任务中心数据目录
+   * @param refreshSource 同步镜像前先更新项目源仓库（自动克隆的项目从远端拉取）；本机路径的项目无需传入
+   */
+  constructor(private readonly dataDir: string, private readonly refreshSource?: (projectId: string) => Promise<void>) {}
 
   /** 项目裸镜像路径 */
   mirrorPath(projectId: string): string {
@@ -91,6 +94,7 @@ export class GitWorkspaces {
 
   /** 确保项目裸镜像存在，并把用户仓库最新的分支同步到镜像的 refs/remotes/origin/*（不会覆盖 agent-os/* 工作分支） */
   async syncMirror(projectId: string, sourceDir: string): Promise<string> {
+    await this.refreshSource?.(projectId);
     const mirror = this.mirrorPath(projectId);
     if (!existsSync(mirror)) {
       await mkdir(join(this.dataDir, 'repos'), { recursive: true });

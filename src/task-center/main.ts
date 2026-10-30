@@ -21,6 +21,7 @@ import { MergeGateExecutor } from './merge-gate.js';
 import { ReleaseGateExecutor } from './release-gate.js';
 import { DockerStageExecutor, readStageLog } from './docker-executor.js';
 import { GitRepoReader, GitWorkspaces } from './git-workspace.js';
+import { ManagedSources } from './repository-source.js';
 import { DiscussionService } from './discussion.js';
 import { maskCodeSecrets, sensitiveFileLabel } from './delivery-checks.js';
 import { createEgressProxyServer } from './egress-proxy.js';
@@ -87,15 +88,24 @@ const checkDocker = async () => {
 };
 if (config.executor === 'docker') await checkDocker();
 const dockerTimer = config.executor === 'docker' ? setInterval(() => void checkDocker(), 60_000) : undefined;
-/** Worker 与交付共用同一套镜像仓库与 worktree */
-const workspaces = new GitWorkspaces(config.dataDir);
-const cliExecutor = config.executor === 'docker'
-  ? new DockerStageExecutor({ dataDir: config.dataDir, worker: config.worker, docker, workspaces })
-  : createMockExecutor();
 /** 交付阶段用 GitHub App 推送与开 PR；未配置 App 时交付阶段停在待人处理并说明原因 */
 const github = githubCodeHostFromEnv(config.github);
 if ('unavailable' in github) console.warn(`[task-center] ${github.unavailable}`);
 const codeHost = 'host' in github ? github.host : github.unavailable;
+/** 没有本机仓库路径的项目由核心自动克隆，每次同步镜像前先从远端拉取 */
+const sources = new ManagedSources(config.projects, codeHost);
+for (const project of sources.managed) {
+  // 启动时先拉一次，尽早暴露 App 权限或分支问题；失败不影响启动，执行前会再次同步
+  sources.refresh(project.id).then(
+    () => console.log(`[task-center] 项目 ${project.id} 的仓库已同步到 ${project.workspaceDir}`),
+    error => console.error(`[task-center] 项目 ${project.id} 的仓库同步失败：${(error as Error).message}`),
+  );
+}
+/** Worker 与交付共用同一套镜像仓库与 worktree */
+const workspaces = new GitWorkspaces(config.dataDir, projectId => sources.refresh(projectId));
+const cliExecutor = config.executor === 'docker'
+  ? new DockerStageExecutor({ dataDir: config.dataDir, worker: config.worker, docker, workspaces })
+  : createMockExecutor();
 /** 核心内置步骤：交付（推送与草稿 PR）、CI / 预览核对、合并门禁、发布门禁与核验 */
 const coreSteps = {
   deliver: new DeliveryExecutor({ store, workspaces, codeHost }),

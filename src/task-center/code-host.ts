@@ -138,6 +138,8 @@ export interface CodeHost {
   branchHead(repo: RepoRef, branch: string): Promise<string | undefined>;
   /** 把本地镜像仓库的分支推送到远端同名分支（非强制推送） */
   pushBranch(repo: RepoRef, mirror: string, branch: string): Promise<void>;
+  /** 把远端全部分支同步到本地裸仓库的同名分支（强制更新，并删除远端已不存在的分支），用于自动克隆的项目 */
+  fetchBranches(repo: RepoRef, gitDir: string): Promise<void>;
   /** 以该分支为源、仍处于打开状态的 PR */
   findOpenPullRequest(repo: RepoRef, branch: string): Promise<PullRequestInfo | undefined>;
   createDraftPullRequest(repo: RepoRef, input: { branch: string; base: string; title: string; body: string }): Promise<PullRequestInfo>;
@@ -354,16 +356,29 @@ export class GitHubAppCodeHost implements CodeHost {
   }
 
   async pushBranch(repo: RepoRef, mirror: string, branch: string): Promise<void> {
+    await this.gitWithToken(repo, mirror, url => ['push', '--quiet', url, `refs/heads/${branch}:refs/heads/${branch}`], `推送 ${branch}`);
+  }
+
+  async fetchBranches(repo: RepoRef, gitDir: string): Promise<void> {
+    await this.gitWithToken(repo, gitDir, url => ['fetch', '--quiet', '--prune', url, '+refs/heads/*:refs/heads/*'], `同步 ${repo.owner}/${repo.repo}`);
+  }
+
+  /**
+   * 带安装令牌执行访问远端仓库的 git 命令。
+   * @param args 按仓库地址生成的 git 参数（地址里不含令牌）
+   * @param action 失败时错误信息里的动作描述
+   */
+  private async gitWithToken(repo: RepoRef, cwd: string, args: (url: string) => string[], action: string): Promise<void> {
     const token = await this.installationToken(repo);
     const url = `${this.options.gitBaseUrl.replace(/\/$/, '')}/${repo.owner}/${repo.repo}.git`;
     const header = `AUTHORIZATION: basic ${Buffer.from(`x-access-token:${token}`).toString('base64')}`;
     await new Promise<void>((resolve, reject) => {
-      execFile('git', ['push', '--quiet', url, `refs/heads/${branch}:refs/heads/${branch}`], {
-        cwd: mirror,
+      execFile('git', args(url), {
+        cwd,
         // 令牌只经环境变量传给 git，不进入命令行参数（ps 可见）和仓库配置
         env: { ...process.env, GIT_TERMINAL_PROMPT: '0', GIT_CONFIG_COUNT: '1', GIT_CONFIG_KEY_0: 'http.extraHeader', GIT_CONFIG_VALUE_0: header },
       }, (error, _stdout, stderr) => {
-        if (error) reject(new Error(`推送 ${branch} 失败：${String(stderr).replaceAll(token, '***').trim() || error.message}`));
+        if (error) reject(new Error(`${action} 失败：${String(stderr).replaceAll(token, '***').trim() || error.message}`));
         else resolve();
       });
     });

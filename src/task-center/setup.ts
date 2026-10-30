@@ -5,7 +5,7 @@ import { resolve } from 'node:path';
 import { z } from 'zod/v4';
 import type { TaskStore } from './store.js';
 import type { CodeHost, RepoRef } from './code-host.js';
-import { ModelConnectionSchema, parseTaskCenterConfig, type ModelConnection, type TaskCenterConfig } from './config.js';
+import { ModelConnectionSchema, managedSourcePath, parseTaskCenterConfig, type ModelConnection, type TaskCenterConfig } from './config.js';
 import { managedKeyEnv, mergeSetupOverlay, readSetupOverlay, setupRevision, writeSetupOverlay, type SetupOverlay } from './setup-overrides.js';
 
 const id = z.string().regex(/^[a-z0-9][a-z0-9-]*$/).max(64);
@@ -27,7 +27,9 @@ export const SetupChangeSchema = z.discriminatedUnion('kind', [
   z.object({ ...operation, revision: z.string().min(1), kind: z.literal('agent'), agent: z.object({ id, role: name, capabilities: z.array(name).min(1),
     engine: z.enum(['direct', 'claude-code', 'codex']), provider: z.enum(['anthropic', 'openai']), model: name,
     smallModel: name.nullable().optional(), connectionId: id.nullable().optional(), projects: z.array(id).nullable().optional(), maxConcurrency: z.number().int().min(1).max(100).optional() }).strict(), catalogSelection: z.boolean().optional() }).strict(),
-  z.object({ ...operation, revision: z.string().min(1), kind: z.literal('project'), project: z.object({ id, name, workspaceDir: name,
+  z.object({ ...operation, revision: z.string().min(1), kind: z.literal('project'), project: z.object({ id, name,
+    /** 核心主机上的本地仓库路径；留空表示由核心按 repositoryUrl 自动克隆 */
+    workspaceDir: z.string().trim().max(1024).optional(),
     limitUsd: retired, repositoryUrl: z.string().trim().max(512), baseBranch: name, issuesEnabled: z.boolean().optional(),
     subscriptionMetering: retired }).strict(), confirmImpact: retired }).strict(),
 ]).meta({ id: 'SetupChange' });
@@ -91,7 +93,8 @@ export class SetupService {
         keySource: overlay.secrets[connection.apiKeyEnv] ? 'managed' : 'environment',
       })),
       agents: config.agents,
-      projects: config.projects.map(project => ({ id: project.id, name: project.name, workspaceDir: project.workspaceDir,
+      // 自动克隆的项目不回显内部路径，表单里留空即表示继续自动克隆
+      projects: config.projects.map(project => ({ id: project.id, name: project.name, workspaceDir: project.managedSource ? '' : project.workspaceDir,
         repository: project.repository ?? null, issuesEnabled: Boolean(project.issues) })),
       pricing: config.pricing,
     };
@@ -219,7 +222,11 @@ export class SetupService {
       const repo = change.project.repositoryUrl ? parseRepository(change.project.repositoryUrl) : undefined;
       const repoChanged = Boolean(old?.repository) !== Boolean(repo) || Boolean(old?.repository && repo &&
         (old.repository.owner.toLowerCase() !== repo.owner.toLowerCase() || old.repository.repo.toLowerCase() !== repo.repo.toLowerCase()));
-      if (old && this.hasProjectHistory(old.id) && (resolve(change.project.workspaceDir) !== old.workspaceDir || repoChanged)) {
+      const workspaceDir = change.project.workspaceDir || undefined;
+      if (!workspaceDir && !repo) throw new SetupError(400, '请填写核心主机上的仓库路径，或填写 GitHub 仓库地址由核心自动克隆');
+      // 留空时项目代码来自核心自动克隆的仓库；本机路径与自动克隆之间切换同样视为更换工作区
+      const nextWorkspace = workspaceDir ? resolve(workspaceDir) : managedSourcePath(this.active.dataDir, change.project.id);
+      if (old && this.hasProjectHistory(old.id) && (nextWorkspace !== old.workspaceDir || repoChanged)) {
         throw new SetupError(409, '该项目已有任务或收录记录，或已有项目对话，不能更换其仓库或工作区；请添加新项目，保留原记录归属');
       }
       if (change.project.issuesEnabled && !repo) throw new SetupError(400, '启用 Issue 收录前请先配置 GitHub 仓库');
@@ -228,7 +235,9 @@ export class SetupService {
       const issues = change.project.issuesEnabled === undefined ? old?.issues ?? (overlay.projects.find(item => item.id === change.project.id)?.issues === null ? null : undefined)
         : change.project.issuesEnabled ? old?.issues ?? next.disabledIssues[change.project.id] ?? {} : null;
       if (change.project.issuesEnabled) delete next.disabledIssues[change.project.id];
-      const entry = { ...old, id: change.project.id, name: change.project.name, workspaceDir: change.project.workspaceDir,
+      const { managedSource: _managed, ...previous } = old ?? {};
+      // workspaceDir 为 null 时覆盖层会清除原配置文件里的路径，项目改为自动克隆
+      const entry = { ...(old ? previous : {}), id: change.project.id, name: change.project.name, workspaceDir: workspaceDir ?? null,
         repository: repo ? { ...old?.repository, ...repo, baseBranch: change.project.baseBranch } : null,
         ...(issues === undefined ? {} : { issues }) };
       next.projects = next.projects.filter(item => item.id !== entry.id);
