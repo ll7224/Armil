@@ -10,8 +10,8 @@
  * → 对象版本与卡片一致且仍待处理。核对失败不执行，也不写业务事件。
  */
 import * as Lark from '@larksuiteoapi/node-sdk';
-import { answerFieldName, resultCard, type CardActionValue } from './channel.js';
-import type { ProductArtifact, TaskStore } from './store.js';
+import { answerFieldName, choiceFieldName, resultCard, type CardActionValue } from './channel.js';
+import type { AnswerKind, ProductArtifact, QuestionOptions, TaskStore } from './store.js';
 
 /** 允许在飞书操作的人（open_id 按应用区分） */
 export interface InboundOperator {
@@ -56,9 +56,29 @@ function parseValue(value: unknown): CardActionValue | undefined {
   return { action: 'answer_clarification', artifactId, version, notificationKey };
 }
 
-/** 回答列表：问题加粗，回答缩进 */
+/** 回答来源在结果卡片上的标注 */
+const KIND_LABELS: Record<AnswerKind, string> = { recommended: '（采纳推荐）', option: '（选项）', custom: '（自己填写）' };
+
+/** 回答列表：问题加粗，回答缩进；有来源时标注采纳推荐 / 选项 / 自己填写 */
 const answersText = (artifact: ProductArtifact) => (artifact.questions ?? [])
-  .map((question, index) => `**${index + 1}. ${question}**\n${artifact.answers?.[index] ?? '（未回答）'}`).join('\n\n');
+  .map((question, index) => {
+    const kind = artifact.answerKinds?.[index];
+    return `**${index + 1}. ${question}**\n${artifact.answers?.[index] ?? '（未回答）'}${kind && artifact.questionOptions?.[index] ? KIND_LABELS[kind] : ''}`;
+  }).join('\n\n');
+
+/**
+ * 表单里一个问题的回答：自己填写的内容优先；带选项的问题其次取所选选项，
+ * 单选框没有回传值时按卡片默认选中的推荐项处理。
+ * @returns 回答文字；没有回答返回空串，选项值无效返回 undefined
+ */
+function formAnswer(form: Record<string, unknown>, index: number, options: QuestionOptions | null | undefined): string | undefined {
+  const custom = String(form[answerFieldName(index)] ?? '').trim();
+  if (custom || !options) return custom;
+  const raw = form[choiceFieldName(index)];
+  if (raw === undefined || raw === null || raw === '') return options.choices[options.recommended];
+  const picked = Number(raw);
+  return Number.isInteger(picked) && picked >= 0 && picked < options.choices.length ? options.choices[picked] : undefined;
+}
 
 /** 作答人的显示：feishu:<名字> → <名字>（飞书），admin → 管理员（偃师） */
 const actorText = (actor: string | undefined) => !actor ? '有人' : actor.startsWith('feishu:') ? `${actor.slice('feishu:'.length)}（飞书）` : actor === 'admin' ? '管理员（偃师）' : actor;
@@ -124,11 +144,12 @@ export class FeishuInbound {
     }
 
     const form = isRecord(action.form_value) ? action.form_value : {};
-    const answers = current.questions!.map((_, index) => String(form[answerFieldName(index)] ?? '').trim());
+    const answers = current.questions!.map((_, index) => formAnswer(form, index, current.questionOptions?.[index]));
+    if (answers.some(answer => answer === undefined)) return { toast: { type: 'error', content: '选项无效，请重新选择' } };
     if (answers.some(answer => !answer)) return { toast: { type: 'error', content: '每个问题都需要回答' } };
-    if (answers.some(answer => answer.length > 4_000)) return { toast: { type: 'error', content: '回答太长，请控制在 4000 字以内' } };
+    if (answers.some(answer => answer!.length > 4_000)) return { toast: { type: 'error', content: '回答太长，请控制在 4000 字以内' } };
 
-    const answered = store.answerClarification(current.id, answers, `feishu:${operator.name}`, value.version);
+    const answered = store.answerClarification(current.id, answers as string[], `feishu:${operator.name}`, value.version);
     // 两边同时作答时只有先提交的生效
     if (!answered) return { toast: { type: 'warning', content: '这轮澄清已被处理' }, card: { type: 'raw', data: staleClarificationCard(store.getArtifact(current.id)) } };
     this.options.log?.(`[feishu-inbound] ${operator.name} 在飞书回答了澄清 ${answered.id}（第 ${answered.version} 轮）`);

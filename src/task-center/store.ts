@@ -285,14 +285,46 @@ export interface ProductArtifact {
   content: string;
   /** 澄清问题（仅 clarification） */
   questions?: string[];
+  /** 各问题的单选选项，与 questions 一一对应；没有选项的问题为 null（自己填写）；旧数据没有该字段 */
+  questionOptions?: Array<QuestionOptions | null>;
   /** 管理员的回答，与 questions 一一对应 */
   answers?: string[];
+  /** 各回答的来源，与 answers 一一对应；旧数据没有该字段 */
+  answerKinds?: AnswerKind[];
   /** 方案恒为 submitted；澄清为 pending / answered，被同阶段更新的产物取代时为 superseded */
   status: 'submitted' | 'pending' | 'answered' | 'superseded';
   createdAt: string;
   answeredAt?: string;
   /** 作答人：桌面端为 admin，飞书为 feishu:<显示名> */
   answeredBy?: string;
+}
+
+/** 澄清问题的单选选项：产品经理给出 2～4 个选项并标出推荐项（#120） */
+export interface QuestionOptions {
+  choices: string[];
+  /** 推荐项在 choices 中的下标 */
+  recommended: number;
+  /** 推荐理由 */
+  reason?: string;
+}
+
+/** 一个回答的来源：采纳推荐、选了其他选项、自己填写 */
+export type AnswerKind = 'recommended' | 'option' | 'custom';
+
+/** 按回答内容判断来源：与推荐项相同为采纳推荐，与其他选项相同为选项，否则为自己填写 */
+export function answerKind(options: QuestionOptions | null | undefined, answer: string): AnswerKind {
+  const index = options ? options.choices.indexOf(answer) : -1;
+  return index < 0 ? 'custom' : index === options!.recommended ? 'recommended' : 'option';
+}
+
+/** 澄清问题列表的 Markdown：带选项的问题附上选项与推荐 */
+export function clarificationMarkdown(questions: string[], options?: Array<QuestionOptions | null>): string {
+  return questions.map((question, index) => {
+    const choice = options?.[index];
+    if (!choice) return `${index + 1}. ${question}`;
+    const recommended = choice.choices[choice.recommended];
+    return `${index + 1}. ${question}\n   选项：${choice.choices.join(' / ')}\n   推荐：${recommended}${choice.reason ? `（${choice.reason}）` : ''}`;
+  }).join('\n');
 }
 
 /** 讨论区里一次只读工具调用的摘要：只记工具名与参数，不记读到的内容 */
@@ -634,7 +666,9 @@ function toArtifact(row: Row): ProductArtifact {
     version: row.version as number,
     content: row.content as string,
     ...(row.questions != null ? { questions: JSON.parse(row.questions as string) as string[] } : {}),
+    ...(row.question_options != null ? { questionOptions: JSON.parse(row.question_options as string) as Array<QuestionOptions | null> } : {}),
     ...(row.answers != null ? { answers: JSON.parse(row.answers as string) as string[] } : {}),
+    ...(row.answer_kinds != null ? { answerKinds: JSON.parse(row.answer_kinds as string) as AnswerKind[] } : {}),
     status: row.status as ProductArtifact['status'],
     createdAt: row.created_at as string,
     ...(row.answered_at != null ? { answeredAt: row.answered_at as string } : {}),
@@ -1420,12 +1454,12 @@ export class TaskStore {
    * 同一事务内把问题作为产品经理的开场消息发进讨论区，管理员可以在讨论区里继续对话。
    * @param agentId 提出问题的 Agent；缺省时不写讨论区（旧调用方）
    */
-  submitClarification(input: NewProductArtifact & { questions: string[]; agentId?: string }): ProductArtifact {
+  submitClarification(input: NewProductArtifact & { questions: string[]; questionOptions?: Array<QuestionOptions | null>; agentId?: string }): ProductArtifact {
     const at = new Date(this.now()).toISOString();
     let artifact!: ProductArtifact;
     this.transaction(() => {
       const { agentId, ...rest } = input;
-      const content = input.questions.map((question, index) => `${index + 1}. ${question}`).join('\n');
+      const content = clarificationMarkdown(input.questions, input.questionOptions);
       artifact = this.insertArtifact({ ...rest, kind: 'clarification', content, status: 'pending' }, at);
       if (agentId) {
         this.insertDiscussion({ projectId: input.projectId, workItemId: input.workItemId, role: 'agent', agentId,
@@ -1437,7 +1471,7 @@ export class TaskStore {
 
   /** 在事务内写入一条产物（版本号取同工作项同种类的最大值 + 1），并作废同阶段未作答的澄清 */
   private insertArtifact(
-    input: NewProductArtifact & Pick<ProductArtifact, 'kind' | 'content' | 'status'> & { questions?: string[] },
+    input: NewProductArtifact & Pick<ProductArtifact, 'kind' | 'content' | 'status'> & { questions?: string[]; questionOptions?: Array<QuestionOptions | null> },
     at: string,
   ): ProductArtifact {
     for (const stale of this.listArtifacts({ stageId: input.stageId, kind: 'clarification', status: 'pending' })) {
@@ -1449,10 +1483,11 @@ export class TaskStore {
     `).get(input.workItemId, input.kind) as { version: number };
     const id = randomUUID();
     this.db.prepare(`
-      INSERT INTO product_artifacts (id, project_id, work_item_id, stage_id, attempt, kind, version, content, questions, status, created_at)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      INSERT INTO product_artifacts (id, project_id, work_item_id, stage_id, attempt, kind, version, content, questions, question_options, status, created_at)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     `).run(id, input.projectId, input.workItemId, input.stageId, input.attempt, input.kind, version, input.content,
-      input.questions ? JSON.stringify(input.questions) : null, input.status, at);
+      input.questions ? JSON.stringify(input.questions) : null,
+      input.questionOptions?.some(Boolean) ? JSON.stringify(input.questionOptions) : null, input.status, at);
     const artifact = this.getArtifact(id)!;
     this.appendEvent('artifact.updated', { artifact }, at);
     return artifact;
@@ -1488,9 +1523,11 @@ export class TaskStore {
       const current = this.getArtifact(id);
       if (current?.kind !== 'clarification' || current.questions?.length !== answers.length) return;
       if (expectedVersion !== undefined && current.version !== expectedVersion) return;
+      // 回答来源按内容判断：与推荐项相同为采纳推荐，与其他选项相同为选项，否则为自己填写
+      const kinds = answers.map((answer, index) => answerKind(current.questionOptions?.[index], answer));
       const { changes } = this.db.prepare(`
-        UPDATE product_artifacts SET status = 'answered', answers = ?, answered_at = ?, answered_by = ? WHERE id = ? AND status = 'pending'
-      `).run(JSON.stringify(answers), at, answeredBy ?? null, id);
+        UPDATE product_artifacts SET status = 'answered', answers = ?, answer_kinds = ?, answered_at = ?, answered_by = ? WHERE id = ? AND status = 'pending'
+      `).run(JSON.stringify(answers), JSON.stringify(kinds), at, answeredBy ?? null, id);
       if (changes !== 1) return;
       answered = this.getArtifact(id)!;
       this.appendEvent('artifact.updated', { artifact: answered }, at);

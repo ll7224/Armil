@@ -51,7 +51,7 @@ const cardAction = (h, { eventId = 'ev_1', operator = ME.openId, chat = CHAT, va
 
 test('migration v27 adds the inbound event table, notification message id and clarification answerer', t => {
   const h = setup(t);
-  assert.equal(LATEST_SCHEMA_VERSION, 27);
+  assert.ok(LATEST_SCHEMA_VERSION >= 27);
   assert.equal(h.store.getNotification(h.key).channelMessageId, 'om_card');
   h.store.recordInboundEvent({ eventId: 'e', kind: 'card', openId: 'ou_x', response: '{"a":1}' });
   h.store.recordInboundEvent({ eventId: 'e', kind: 'card', openId: 'ou_x', response: '{"a":2}' });

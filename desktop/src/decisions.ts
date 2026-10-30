@@ -7,11 +7,11 @@
  */
 import type { PendingDecisions } from './api.js';
 import type { Board } from './board.js';
-import type { GateAction, GateApproval, IntakeReport } from './types.js';
+import type { GateAction, GateApproval, IntakeReport, QuestionOptions } from './types.js';
 
 /** 一条待处理事项 */
 export type Decision =
-  | { kind: 'clarification'; id: string; workItemId: string; workItemTitle: string; title: string; questions: string[]; createdAt: string }
+  | { kind: 'clarification'; id: string; workItemId: string; workItemTitle: string; title: string; questions: string[]; options: Array<QuestionOptions | null>; createdAt: string }
   | { kind: 'gate'; id: string; workItemId: string; workItemTitle: string; title: string; body: string; actions: GateAction[]; createdAt: string }
   | { kind: 'escalation'; id: string; workItemId: string; workItemTitle: string; title: string; body: string; loopback: boolean; createdAt: string }
   | { kind: 'candidate'; id: string; projectId: string; title: string; body: string; url: string; score: number; createdAt: string }
@@ -70,7 +70,7 @@ export function toDecisions(pending: PendingDecisions, board: Board, projectName
   const decisions: Decision[] = [
     ...pending.clarifications.map(round => ({
       kind: 'clarification' as const, id: round.id, workItemId: round.workItemId, workItemTitle: titleOf(round.workItemId),
-      title: `待澄清：第 ${round.version} 轮`, questions: round.questions ?? [], createdAt: round.createdAt,
+      title: `待澄清：第 ${round.version} 轮`, questions: round.questions ?? [], options: round.questionOptions ?? [], createdAt: round.createdAt,
     })),
     ...pending.gates.map(gate => ({
       kind: 'gate' as const, id: gate.id, workItemId: gate.workItemId, workItemTitle: titleOf(gate.workItemId),

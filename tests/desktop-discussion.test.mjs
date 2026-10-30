@@ -62,7 +62,7 @@ test('the clarification plate points to the discussion and keeps the per-questio
   const html = plate(decision, { busy: false }, false, 0);
   assert.match(html, /data-open-discussion/);
   assert.match(html, /导出 &lt;CSV&gt;？/);
-  assert.match(html, /<details class="plate-fallback">[\s\S]*name="answer"[\s\S]*提交回答/);
+  assert.match(html, /<details class="plate-fallback">[\s\S]*name="answer-0"[\s\S]*提交回答/);
 });
 
 

@@ -68,7 +68,7 @@ function harness(t, { globalConcurrency = 1 } = {}) {
 
 test('product output parsing: plan, questions, the last block wins, incomplete output is rejected', () => {
   assert.deepEqual(parseProductOutput(`分析如下\n${plan('甲')}\n其余说明`), { kind: 'plan', content: PLAN_SECTIONS.map(name => `## ${name}\n甲的${name}`).join('\n') });
-  assert.deepEqual(parseProductOutput('PRODUCT_QUESTIONS_BEGIN\n- 甲？\n2. 乙？\n无关的行\nPRODUCT_QUESTIONS_END'), { kind: 'clarify', questions: ['甲？', '乙？'] });
+  assert.deepEqual(parseProductOutput('PRODUCT_QUESTIONS_BEGIN\n- 甲？\n2. 乙？\n无关的行\nPRODUCT_QUESTIONS_END'), { kind: 'clarify', questions: ['甲？', '乙？'], options: [null, null] });
   assert.equal(parseProductOutput(`${plan('草稿')}\n还是先问清楚：\nPRODUCT_QUESTIONS_BEGIN\n- 甲？\nPRODUCT_QUESTIONS_END`).kind, 'clarify');
   assert.match(parseProductOutput('PRODUCT_PLAN_BEGIN\n## 问题\nx\n## 方案\ny\nPRODUCT_PLAN_END').reason, /缺少必需章节：范围、验收条件/);
   assert.match(parseProductOutput('我觉得可以直接做').reason, /没有给出/);

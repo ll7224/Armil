@@ -175,11 +175,22 @@ export interface ProductArtifact {
   version: number;
   content: string;
   questions?: string[];
+  /** 各问题的单选选项，与 questions 一一对应；没有选项的问题为 null（#120） */
+  questionOptions?: Array<QuestionOptions | null>;
   answers?: string[];
+  /** 各回答的来源：采纳推荐、选了其他选项、自己填写 */
+  answerKinds?: Array<'recommended' | 'option' | 'custom'>;
   status: 'submitted' | 'pending' | 'answered' | 'superseded';
   createdAt: string;
   /** 作答人：桌面端为 admin，飞书为 feishu:<显示名> */
   answeredBy?: string;
+}
+
+/** 澄清问题的单选选项：推荐项为 choices[recommended] */
+export interface QuestionOptions {
+  choices: string[];
+  recommended: number;
+  reason?: string;
 }
 
 /** 越界请求 */

@@ -792,6 +792,15 @@ export const MIGRATIONS: ReadonlyArray<{ version: number; sql: string }> = [
       );
     `,
   },
+
+  // 澄清问题的单选选项（JSON，与问题一一对应，无选项为 null）与回答来源（recommended / option / custom）（#120）
+  {
+    version: 28,
+    sql: `
+      ALTER TABLE product_artifacts ADD COLUMN question_options TEXT;
+      ALTER TABLE product_artifacts ADD COLUMN answer_kinds TEXT;
+    `,
+  },
 ];
 
 /** 当前代码期望的结构版本 */

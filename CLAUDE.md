@@ -51,7 +51,7 @@
 - `src/task-center/db.ts` — SQLite（`node:sqlite`）连接与只追加的编号迁移，迁移前自动 `VACUUM INTO` 备份
 - `src/task-center/store.ts` — 工作项、阶段任务与越界请求存储（批准后阶段重新就绪、拒绝后任务失败，决定早于暂停也能生效；CI / 测试失败按工作项累计修复轮次退回研发，达上限开 repair 请求；门禁审批按对象版本作废旧审批，批准 / 要求修改 / 拒绝 / 停止决定阶段去向；产品阶段只按当前尝试的产物决定去向，方案批准即完成阶段并记为工作项的已批准方案）：条件更新原子认领、续租、按持有者完成/失败并推进下一阶段；状态变更与事件同事务写入，提交后通知订阅者，提供一致性快照
 - `src/task-center/templates.ts` — 内置阶段模板（开发：（含糊时先产品）研发 → 交付 → CI 核对 → 测试 → 合并门禁 → 发布门禁 / 产品分析 / 独立测试）；未指定模板的任务先只有「分类」阶段
-- `src/task-center/product.ts` — 产品阶段：解析产品 Agent 输出的方案块 / 澄清块，存为带版本的产物；方案开方案审核（对象版本 = 版本号 + 内容摘要）、澄清等桌面端作答，阶段都停在待人处理、不占并发；`ProductFlowExecutor` 包装执行器，为各阶段补充已批准的方案、澄清问答与修改意见
+- `src/task-center/product.ts` — 产品阶段：解析产品 Agent 输出的方案块 / 澄清块，存为带版本的产物；澄清按 grilling 的规则提问（事实自己查、每轮只问前提已确定的问题），每题可带 2～4 个单选选项与推荐项（「选项：」「推荐：」两行，格式不对的题退回为自己填写，#120），回答来源（采纳推荐 / 选项 / 自己填写）由核心按内容判断并写进下一轮提示词；方案开方案审核（对象版本 = 版本号 + 内容摘要）、澄清等桌面端作答，阶段都停在待人处理、不占并发；`ProductFlowExecutor` 包装执行器，为各阶段补充已批准的方案、澄清问答与修改意见
 - `src/task-center/executor.ts` — 阶段执行器：经 `runCli` 执行，含回放 Claude 事件流的模拟 CLI；`inspectInterrupted` 判定中断的尝试应重跑、回填还是待人处理（有副作用的执行器默认待人处理）
 - `src/task-center/work-item-control.ts` — 受阻任务控制的动作、版本输入与业务错误；API 经调度器确认旧执行退出、事务内再次核对阶段与尝试，重试不绕过待定决定，停止复用既有清理。使用说明见 `docs/blocked-task-controls.md`。
 - `src/task-center/scheduler.ts` — 调度循环：项目间轮转认领、全局与项目并发上限、按 1/3 租约周期续租、失去租约即中止；每轮先核对中断的认领（他人持有或租约过期）再填充空位；中断的自动重试上限只统计最近一次手动重试（`retry_base`）之后的尝试；认领时手动重试指定的 Agent 优先，其次是发布时按阶段能力指定的 Agent（只用于该阶段第一次认领，#90），都没有时自动挑选；`publishOptions` 给出发布时各能力可选的 Agent 与不可用原因
@@ -80,7 +80,7 @@
 - `src/task-center/retention.ts` — 清理与保留：被管理员停止 / 拒绝的任务关闭草稿 PR（附说明）、分支保留 7 天后删除；任务结束后先存提交与 diff 摘要，worktree 保留 3 天（磁盘超限时从最早结束的提前删）；日志压缩后保留 30 天；数据库每日快照保留 7 份。清理按「种类:工作项」业务键登记，执行前先查现状，重放安全
 - `src/task-center/core-lock.ts` — 单核心数据库锁：同机仅在旧进程已退出后接管，不因心跳过期抢占仍存活的核心；锁里记下进程启动标识（Linux 为开机 id + 启动时刻，其他平台为 `ps` 启动时间），pid 被无关进程复用（重启电脑、容器内固定 PID 1）时据此识别并接管，读不到标识时保守视为仍存活。因此启动时他人持有的认领都可立即核对
 - `src/task-center/channel.ts` — 通信通道：`Channel.notify(event, target)` 统一接口（返回飞书 message_id）+ 飞书实现；开放入站时待澄清通知改发卡片 2.0 作答表单（`clarificationCard`，按钮只回传澄清 id、版本与通知键），操作后用 `resultCard` 替换（自建应用 tenant_access_token，发交互式卡片。飞书不处理卡片按钮里的自定义协议链接，「在指挥台打开」按钮指向核心的跳转页 `/open/task/<id>`，由浏览器唤起 `agent-os://task/<id>`；卡片底部保留深链接原文）；入站见 `feishu-inbound.ts`，审批仍只在桌面端
-- `src/task-center/feishu-inbound.ts` — 飞书入站（D22，#104；说明见 `docs/feishu-inbound.md`）：`channels.feishu.inbound.enabled` 显式开启后用专用应用的长连接接收卡片回调与群消息；按「白名单 open_id → 通知群 → event_id 去重（`inbound_events`）→ 卡片按核心记录的发送时间过期 → 对象版本仍待处理」核对后才执行，未授权只记日志（open_id 与次数）；目前开放回答澄清（作答人记 `feishu:<显示名>`），@ 机器人只回复说明
+- `src/task-center/feishu-inbound.ts` — 飞书入站（D22，#104；说明见 `docs/feishu-inbound.md`）：`channels.feishu.inbound.enabled` 显式开启后用专用应用的长连接接收卡片回调与群消息；按「白名单 open_id → 通知群 → event_id 去重（`inbound_events`）→ 卡片按核心记录的发送时间过期 → 对象版本仍待处理」核对后才执行，未授权只记日志（open_id 与次数）；目前开放回答澄清（作答人记 `feishu:<显示名>`；带选项的题为单选加选填的自己填写，自己填写优先，单选没回传值时按推荐项），@ 机器人只回复说明
 - `src/task-center/notifier.ts` — 出站通知器：订阅看板事件，把「需要我决定」（门禁、越界请求、澄清、其他待人处理）、执行失败、执行用量异常（沿用 `budget` 通知种类）、发布完成转成通知；按业务键只登记一次、持久化事件游标（重启不重发不漏发，首次启用不补发历史），以数据库当前状态判断是否仍待处理；发送失败指数退避重试；未配置通道或缺凭证时不启用
 - `src/task-center/auth.ts` — 单管理员 Bearer 令牌：只存 SHA-256 哈希，签发即吊销旧令牌
 - `src/task-center/token-cli.ts` — `center:token rotate` 命令行与令牌一次性打印
