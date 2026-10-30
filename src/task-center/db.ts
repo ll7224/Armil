@@ -776,6 +776,22 @@ export const MIGRATIONS: ReadonlyArray<{ version: number; sql: string }> = [
 
   // 发布时按阶段能力指定的执行 Agent（JSON：能力 → Agent id）；只用于各阶段的第一次认领（#90）
   { version: 26, sql: `ALTER TABLE work_items ADD COLUMN requested_agents TEXT;` },
+
+  // 飞书入站（D22 / #104）：通知卡片的消息 id（操作后更新卡片）、澄清的作答人、入站事件登记（重复投递只处理一次）
+  {
+    version: 27,
+    sql: `
+      ALTER TABLE notifications ADD COLUMN channel_message_id TEXT;
+      ALTER TABLE product_artifacts ADD COLUMN answered_by TEXT;
+      CREATE TABLE inbound_events (
+        event_id TEXT PRIMARY KEY,
+        kind TEXT NOT NULL,
+        open_id TEXT NOT NULL,
+        response TEXT NOT NULL,
+        created_at TEXT NOT NULL
+      );
+    `,
+  },
 ];
 
 /** 当前代码期望的结构版本 */

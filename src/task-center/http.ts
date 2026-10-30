@@ -392,7 +392,7 @@ export function createTaskCenterHandler(deps: TaskCenterApiDeps): RequestListene
       if (parsed.data.answers.length !== existing.questions!.length) {
         throw new HttpError(400, `需要回答 ${existing.questions!.length} 个问题，收到 ${parsed.data.answers.length} 个回答`);
       }
-      const answered = store.answerClarification(id, parsed.data.answers);
+      const answered = store.answerClarification(id, parsed.data.answers, ADMIN_ACTOR);
       if (!answered) throw new HttpError(409, '这轮澄清已被并发回答或已作废');
       return send(res, 200, answered);
     }

@@ -10,7 +10,7 @@
  * 判断是否仍待处理时以数据库当前状态为准，因此重启后补处理旧事件时，已被处理掉的事项不会再通知。
  * 发送失败按指数退避重试，达到上限后记为 failed。
  */
-import { FeishuChannel, type Channel, type ChannelTarget } from './channel.js';
+import { FeishuChannel, type Channel, type ChannelTarget, type ClarificationAction } from './channel.js';
 import { corePublicUrl, type ProjectConfig, type TaskCenterConfig } from './config.js';
 import { GATE_NAMES, type NotificationKind, type TaskEvent, type TaskStore, type WorkItem } from './store.js';
 
@@ -112,6 +112,8 @@ export interface ChannelRoute {
   kinds: readonly NotificationKind[];
   /** 某项目的接收方 */
   targetFor(projectId: string): ChannelTarget;
+  /** 是否开放了飞书入站（D22）：开放时待澄清通知附带作答表单 */
+  inbound?: boolean;
 }
 
 export interface NotifierOptions {
@@ -153,6 +155,11 @@ export class Notifier {
   stop(): void {
     this.unsubscribe?.();
     clearInterval(this.timer);
+  }
+
+  /** 开放入站时，待澄清通知附带作答表单 */
+  private clarificationFor(key: string): { clarification: ClarificationAction } | Record<string, never> {
+    return this.options.route.inbound ? clarificationAction(this.options.store, key) : {};
   }
 
   /** 处理新事件并发送到期的通知；并发调用会合并为一轮 */
@@ -197,11 +204,12 @@ export class Notifier {
     for (const notification of store.listNotifications({ dueOnly: true })) {
       const projectName = projects.find(project => project.id === notification.projectId)?.name ?? notification.projectId;
       try {
-        await route.channel.notify(
-          { kind: notification.kind, title: notification.title, body: notification.body, link: notification.link, workItemId: notification.workItemId, projectName },
+        const messageId = await route.channel.notify(
+          { kind: notification.kind, title: notification.title, body: notification.body, link: notification.link, workItemId: notification.workItemId, projectName,
+            ...this.clarificationFor(notification.key) },
           route.targetFor(notification.projectId),
         );
-        store.recordNotificationAttempt(notification.key, { ok: true });
+        store.recordNotificationAttempt(notification.key, { ok: true, ...(messageId ? { messageId } : {}) });
       } catch (error) {
         const attempts = notification.attempts + 1;
         const retryAt = attempts < maxAttempts ? new Date(this.now() + base * 2 ** (attempts - 1)).toISOString() : undefined;
@@ -209,6 +217,14 @@ export class Notifier {
       }
     }
   }
+}
+
+/** 业务键 clarification:<id> 的通知在开放入站时附带作答表单；发送时澄清已不再待作答则不带表单 */
+function clarificationAction(store: TaskStore, key: string): { clarification: ClarificationAction } | Record<string, never> {
+  const id = /^clarification:(.+)$/.exec(key)?.[1];
+  const artifact = id ? store.getArtifact(id) : undefined;
+  if (artifact?.kind !== 'clarification' || artifact.status !== 'pending' || !artifact.questions) return {};
+  return { clarification: { artifactId: artifact.id, version: artifact.version, questions: artifact.questions, notificationKey: key } };
 }
 
 /**
@@ -229,6 +245,7 @@ export function channelRouteFromConfig(
     route: {
       channel: new FeishuChannel({ appId, appSecret, baseUrl: feishu.baseUrl, openBaseUrl: corePublicUrl(config.listen), ...(fetchImpl ? { fetchImpl } : {}) }),
       kinds: feishu.events,
+      inbound: feishu.inbound.enabled && feishu.inbound.operators.length > 0,
       targetFor: projectId => ({
         idType: feishu.receiveIdType,
         // 项目专属接收方优先，否则用全局接收方

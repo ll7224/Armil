@@ -53,7 +53,12 @@
         "failed",
         "budget",
         "released"
-      ]
+      ],
+      "inbound": {
+        "enabled": false,
+        "operators": [],
+        "cardTtlDays": 7
+      }
     }
   },
   "eventRetention": 10000,

@@ -51,7 +51,9 @@ const joinZh = (verb: string, name: string) => (/^[A-Za-z0-9]/.test(name) ? `${v
 /** 执行者：核心内置步骤（core-*）显示为「核心」，其余显示 Agent id */
 export const actorOf = (agentId?: string) => (!agentId || agentId.startsWith('core-') ? '核心' : agentId);
 /** 管理员显示为「你」；以后多人使用时这里改成成员名 */
-const person = (decidedBy?: string) => (!decidedBy || decidedBy === 'admin' ? '你' : decidedBy);
+/** 操作者的显示：桌面端的管理员为「你」，飞书操作者为「<名字>（飞书）」 */
+const person = (decidedBy?: string) => (!decidedBy || decidedBy === 'admin' ? '你'
+  : decidedBy.startsWith('feishu:') ? `${decidedBy.slice('feishu:'.length)}（飞书）` : decidedBy);
 
 export function buildTimeline(events: HistoryEvent[]): TimelineEntry[] {
   const entries: TimelineEntry[] = [];
@@ -152,7 +154,7 @@ export function buildTimeline(events: HistoryEvent[]): TimelineEntry[] {
           });
         } else if (next.kind === 'clarification' && next.status === 'answered') {
           push(event, {
-            actor: '你', tone: 'human', text: '回答了澄清问题',
+            actor: person(next.answeredBy), tone: 'human', text: '回答了澄清问题',
             detail: (next.questions ?? []).map((question, i) => `${i + 1}. ${question}\n   ${next.answers?.[i] ?? ''}`).join('\n'),
           });
         }

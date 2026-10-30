@@ -34,6 +34,8 @@ import { createTaskCenterServer } from './http.js';
 import { createModelProxyServer, ModelAccessRegistry } from './model-proxy.js';
 import { IssueIntake } from './intake.js';
 import { channelRouteFromConfig, Notifier } from './notifier.js';
+import { FeishuChannel } from './channel.js';
+import { startFeishuInbound } from './feishu-inbound.js';
 import { RetentionService } from './retention.js';
 import { ProductFlowExecutor } from './product.js';
 import { TaskScheduler } from './scheduler.js';
@@ -219,6 +221,32 @@ scheduler.start();
 intake.start();
 retention.start();
 notifier?.start();
+/**
+ * 飞书入站（D22）：开启且通知通道可用时，用专用应用的长连接接收卡片回调与群消息。
+ * 只执行白名单内的人在通知群（含项目专属接收群）里的操作；名单为空时全部拒绝。连接失败不影响核心其他功能。
+ */
+let stopInbound: (() => void) | undefined;
+const feishu = config.channels.feishu;
+if (feishu?.inbound.enabled && 'route' in channel && channel.route.channel instanceof FeishuChannel) {
+  const outbound = channel.route.channel;
+  const chatIds = new Set(feishu.receiveIdType === 'chat_id'
+    ? [feishu.receiveId, ...config.projects.flatMap(project => project.notifications?.feishuReceiveId ? [project.notifications.feishuReceiveId] : [])]
+    : []);
+  if (chatIds.size === 0) console.warn('[task-center] 飞书入站只接受通知群里的操作，但通知接收方不是群（receiveIdType 不是 chat_id），入站未启用');
+  else {
+    startFeishuInbound({
+      store, appId: process.env[feishu.appIdEnv]!, appSecret: process.env[feishu.appSecretEnv]!, baseUrl: feishu.baseUrl,
+      operators: feishu.inbound.operators, chatIds, cardTtlMs: feishu.inbound.cardTtlDays * 24 * 3_600_000,
+      reply: (messageId, text) => outbound.replyText(messageId, text),
+      log: line => console.log(line),
+    }).then(stop => {
+      stopInbound = stop;
+      console.log(feishu.inbound.operators.length > 0
+        ? `[task-center] 飞书入站已启用（操作人 ${feishu.inbound.operators.length} 个，通知群 ${chatIds.size} 个）`
+        : '[task-center] 飞书入站已连接，但操作人名单为空：所有操作都会被拒绝，日志会记下发送者的 open_id');
+    }, error => console.error('[task-center] 飞书入站启动失败', (error as Error).message));
+  }
+}
 /** 锁心跳：与续租同频；发现锁被接管则立即停机，避免两个核心同时调度 */
 const lockHeartbeat = setInterval(() => {
   if (lock.heartbeat()) return;
@@ -239,6 +267,7 @@ async function shutdown(signal: string): Promise<void> {
   intake.stop();
   retention.stop();
   notifier?.stop();
+  stopInbound?.();
   server.close();
   await discussion?.stop();
   await connectionDiagnostics.stop();

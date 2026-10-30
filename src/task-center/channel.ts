@@ -1,8 +1,9 @@
 /**
  * 通信通道 (Channel)
  *
- * 任务中心对外通知的统一接口：Channel.notify(event, target)。首版只有出站通知，实现飞书；
- * 以后接入其他平台只需实现同一接口。通道不提供任何入站操作——发布任务、回答澄清与审批都只能在桌面端进行。
+ * 任务中心对外通知的统一接口：Channel.notify(event, target)。实现飞书；以后接入其他平台只需实现同一接口。
+ * 入站操作（D22）由 feishu-inbound.ts 处理：开放入站时，澄清通知改发带表单的卡片（clarificationCard），
+ * 操作完成后用 resultCard 更新原卡片。审批等其他决定仍只能在桌面端进行。
  * 本实现直接调用飞书开放平台 HTTP 接口（自建应用的 tenant_access_token），与旧飞书进程的 Bot 长连接互不相干。
  */
 import type { NotificationKind } from './store.js';
@@ -19,6 +20,26 @@ export interface ChannelEvent {
   workItemId?: string;
   /** 项目名称，显示在消息里 */
   projectName: string;
+  /** 开放入站时，待澄清通知附带作答表单 */
+  clarification?: ClarificationAction;
+}
+
+/** 卡片上可在飞书直接作答的一轮澄清 */
+export interface ClarificationAction {
+  artifactId: string;
+  /** 澄清版本：作答时核对，与当前版本不一致即拒绝 */
+  version: number;
+  questions: string[];
+  /** 通知的业务键：作答时据此查发送时间判断卡片是否过期 */
+  notificationKey: string;
+}
+
+/** 卡片按钮回传的值：只放对象类型、id、版本与通知键，不放任何能直接决定结果的数据（D22） */
+export interface CardActionValue {
+  action: 'answer_clarification';
+  artifactId: string;
+  version: number;
+  notificationKey: string;
 }
 
 /** 通知的接收方（不同通道含义不同；飞书为接收方类型与 id） */
@@ -30,8 +51,11 @@ export interface ChannelTarget {
 export interface Channel {
   /** 通道标识，例如 feishu */
   readonly id: string;
-  /** @throws 发送失败时抛错，由通知器重试 */
-  notify(event: ChannelEvent, target: ChannelTarget): Promise<void>;
+  /**
+   * @returns 通道里的消息 id（飞书为 message_id），供入站操作后更新卡片；通道没有消息 id 时为 undefined
+   * @throws 发送失败时抛错，由通知器重试
+   */
+  notify(event: ChannelEvent, target: ChannelTarget): Promise<string | undefined>;
 }
 
 /** 飞书通道的凭证与地址 */
@@ -54,9 +78,7 @@ const HEADER_COLORS: Record<NotificationKind, string> = { decision: 'orange', fa
  * @param openBaseUrl 核心对浏览器的访问地址；缺省时按钮直接用深链接
  */
 export function feishuCard(event: ChannelEvent, openBaseUrl?: string): Record<string, unknown> {
-  const buttonUrl = openBaseUrl && event.workItemId
-    ? `${openBaseUrl.replace(/\/+$/, '')}/open/task/${encodeURIComponent(event.workItemId)}`
-    : event.link;
+  const buttonUrl = openUrl(event, openBaseUrl);
   return {
     config: { wide_screen_mode: true },
     header: { title: { tag: 'plain_text', content: event.title }, template: HEADER_COLORS[event.kind] },
@@ -70,6 +92,60 @@ export function feishuCard(event: ChannelEvent, openBaseUrl?: string): Record<st
   };
 }
 
+/** 澄清表单里第 index 个回答的输入框名 */
+export const answerFieldName = (index: number) => `answer_${index}`;
+
+/** 卡片 2.0 的标题与正文骨架；update_multi 让卡片更新对群里所有人生效 */
+function card2(title: string, template: string, elements: unknown[]): Record<string, unknown> {
+  return {
+    schema: '2.0',
+    config: { update_multi: true, summary: { content: title } },
+    header: { template, title: { tag: 'plain_text', content: title } },
+    body: { direction: 'vertical', vertical_spacing: '12px', elements },
+  };
+}
+
+/** 「在偃师中打开」按钮的地址：有核心地址时走跳转页 */
+function openUrl(event: Pick<ChannelEvent, 'link' | 'workItemId'>, openBaseUrl?: string): string | undefined {
+  return openBaseUrl && event.workItemId
+    ? `${openBaseUrl.replace(/\/+$/, '')}/open/task/${encodeURIComponent(event.workItemId)}`
+    : event.link;
+}
+
+/**
+ * 可在飞书直接作答的澄清卡片（卡片 2.0 表单）：每个问题一个输入框，提交按钮只回传澄清 id、版本与通知键，
+ * 回答内容随表单提交。核心按 D22 核对操作人、所在群、卡片是否过期与澄清版本后才作答。
+ */
+export function clarificationCard(event: ChannelEvent & { clarification: ClarificationAction }, openBaseUrl?: string): Record<string, unknown> {
+  const { clarification } = event;
+  const value: CardActionValue = { action: 'answer_clarification', artifactId: clarification.artifactId, version: clarification.version, notificationKey: clarification.notificationKey };
+  const url = openUrl(event, openBaseUrl);
+  return card2(event.title, HEADER_COLORS[event.kind], [
+    { tag: 'markdown', content: `**项目**：${event.projectName}\n产品阶段有 ${clarification.questions.length} 个问题，可以直接在下面作答，也可以在偃师中回答。` },
+    {
+      tag: 'form',
+      name: `clarification_${clarification.artifactId.slice(0, 8)}`,
+      vertical_spacing: '8px',
+      elements: [
+        ...clarification.questions.flatMap((question, index) => [
+          { tag: 'markdown', content: `**${index + 1}. ${question}**` },
+          { tag: 'input', name: answerFieldName(index), required: true, max_length: 1000, placeholder: { tag: 'plain_text', content: '写下你的回答' } },
+        ]),
+        { tag: 'button', name: 'submit_answers', action_type: 'form_submit', type: 'primary', text: { tag: 'plain_text', content: '提交回答' }, value },
+      ],
+    },
+    ...(url ? [{ tag: 'button', type: 'default', text: { tag: 'plain_text', content: '在偃师中打开' }, behaviors: [{ type: 'open_url', default_url: url }] }] : []),
+  ]);
+}
+
+/**
+ * 入站操作之后的卡片：去掉按钮与表单，只留结果说明（谁、何时、做了什么）。
+ * @param tone 绿色为已完成，灰色为已失效 / 已过期等不再可操作的状态
+ */
+export function resultCard(title: string, body: string, tone: 'done' | 'inactive'): Record<string, unknown> {
+  return card2(title, tone === 'done' ? 'green' : 'grey', [{ tag: 'markdown', content: body }]);
+}
+
 export class FeishuChannel implements Channel {
   readonly id = 'feishu';
   private token?: { value: string; expiresAt: number };
@@ -79,18 +155,34 @@ export class FeishuChannel implements Channel {
     this.fetchImpl = options.fetchImpl ?? fetch;
   }
 
-  async notify(event: ChannelEvent, target: ChannelTarget): Promise<void> {
+  async notify(event: ChannelEvent, target: ChannelTarget): Promise<string | undefined> {
     const token = await this.tenantToken();
+    const card = event.clarification
+      ? clarificationCard({ ...event, clarification: event.clarification }, this.options.openBaseUrl)
+      : feishuCard(event, this.options.openBaseUrl);
     const body = await this.call(`/open-apis/im/v1/messages?receive_id_type=${encodeURIComponent(target.idType)}`, {
       receive_id: target.id,
       msg_type: 'interactive',
-      content: JSON.stringify(feishuCard(event, this.options.openBaseUrl)),
+      content: JSON.stringify(card),
     }, token);
     if (body.code !== 0) {
       // 令牌失效时清掉缓存，下次重试会重新获取
       if (body.code === 99991663 || body.code === 99991668) this.token = undefined;
       throw new Error(`飞书发送消息失败（${body.code}）：${body.msg ?? '未知错误'}`);
     }
+    return body.data?.message_id;
+  }
+
+  /**
+   * 回复群里的一条消息（入站：告知无权限、尚未开放等）。
+   * @throws 发送失败时抛错
+   */
+  async replyText(messageId: string, text: string): Promise<void> {
+    const token = await this.tenantToken();
+    const body = await this.call(`/open-apis/im/v1/messages/${encodeURIComponent(messageId)}/reply`, {
+      msg_type: 'text', content: JSON.stringify({ text }),
+    }, token);
+    if (body.code !== 0) throw new Error(`飞书回复消息失败（${body.code}）：${body.msg ?? '未知错误'}`);
   }
 
   /** 自建应用的 tenant_access_token，缓存到过期前 5 分钟 */
@@ -102,7 +194,7 @@ export class FeishuChannel implements Channel {
     return this.token.value;
   }
 
-  private async call(path: string, payload: unknown, token?: string): Promise<{ code: number; msg?: string; tenant_access_token?: string; expire?: number }> {
+  private async call(path: string, payload: unknown, token?: string): Promise<{ code: number; msg?: string; tenant_access_token?: string; expire?: number; data?: { message_id?: string } }> {
     const res = await this.fetchImpl(`${this.options.baseUrl.replace(/\/$/, '')}${path}`, {
       method: 'POST',
       headers: { 'content-type': 'application/json; charset=utf-8', ...(token ? { authorization: `Bearer ${token}` } : {}) },
