@@ -52,6 +52,20 @@ const FLOW_ORDER = ['classify', 'product', 'develop', 'deliver', 'ci', 'test', '
 /** 紧凑模式的宽度阈值 */
 const COMPACT_QUERY = '(max-width: 760px)';
 
+/**
+ * 读取澄清作答表单：每个问题自己填写的内容优先，其次取所选选项的文字（与飞书卡片的规则一致）。
+ * 选项文字从选中按钮旁的标签读取，提交的仍是文字回答，回答来源由核心按内容判断。
+ */
+export function clarificationAnswers(form: HTMLFormElement): string[] {
+  return [...form.querySelectorAll<HTMLElement>('[data-question]')].map(item => {
+    const index = item.dataset.question!;
+    const custom = item.querySelector<HTMLTextAreaElement>(`textarea[name="answer-${index}"]`)?.value.trim() ?? '';
+    if (custom) return custom;
+    const picked = item.querySelector<HTMLInputElement>(`input[name="choice-${index}"]:checked`);
+    return picked?.parentElement?.querySelector('span')?.textContent?.trim() ?? '';
+  });
+}
+
 export class App {
   private board: Board = { seq: 0, items: new Map() };
   private pending?: PendingDecisions;
@@ -1322,7 +1336,8 @@ export class App {
         await this.client.decideCandidate(id, action as 'approve' | 'reject' | 'rescore', note);
         done = { approve: '已批准开发', reject: '已拒绝', rescore: '已要求重评' }[action as 'approve'];
       } else if (kind === 'clarification') {
-        const answers = [...form.querySelectorAll<HTMLTextAreaElement>('textarea[name=answer]')].map(input => input.value.trim());
+        const answers = clarificationAnswers(form);
+        if (answers.some(answer => !answer)) throw new Error('每个问题都需要回答。');
         await this.client.answerClarification(id, answers);
         done = '已回答，产品经理会接着推进';
       } else if (kind === 'intake') {

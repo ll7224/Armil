@@ -341,6 +341,12 @@ code, kbd, .mono { font-family: var(--font-data); font-variant-numeric: tabular-
 .plate-questions { display: grid; gap: 10px; counter-reset: q; max-height: 40vh; overflow-y: auto; padding-right: 4px; }
 .plate-questions li { display: grid; gap: 5px; font-size: 13.5px; }
 .plate-questions label { color: #dfe2e5; }
+.plate-question { color: #dfe2e5; }
+.plate-choices { display: grid; gap: 4px; }
+.plate-choice { display: flex; align-items: baseline; gap: 8px; cursor: pointer; }
+.plate .plate-choice input { width: auto; padding: 0; margin: 0; accent-color: var(--grease); }
+.plate-choice em { font: 11px var(--font-data); font-style: normal; color: var(--grease-on); background: var(--grease); padding: 0 5px; border-radius: 3px; }
+.plate-reason { font-size: 12.5px; color: var(--bay-ink-2); }
 .plate-actions { display: flex; flex-wrap: wrap; gap: 8px; }
 .plate-error { color: #f3a097; font-size: 13px; }
 .plate-hint { font-size: 13px; color: var(--bay-ink-2); }

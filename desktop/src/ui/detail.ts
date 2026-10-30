@@ -8,7 +8,7 @@
 import { STAGE_LABELS } from '../board.js';
 import { ACTION_LABELS, CANDIDATE_ACTION_LABELS, CANDIDATE_ACTIONS, type Decision } from '../decisions.js';
 import { actorOf, type TimelineEntry } from '../timeline.js';
-import type { ProjectUsage, StageTask, WorkItemDetail } from '../types.js';
+import type { ProjectUsage, QuestionOptions, StageTask, WorkItemDetail } from '../types.js';
 import { callsign, clock, esc, isLong, since } from './dom.js';
 import { ICONS } from './icons.js';
 
@@ -84,6 +84,21 @@ export function blockedPlate(reason: string, controls?: WorkItemDetail['controls
   </section>`;
 }
 
+/**
+ * 澄清的一个问题：有选项时为单选（默认选中推荐项）加选填的「自己填写」，填了以填写为准；
+ * 没有选项时为必填的回答框。提交时按 data-question 顺序读取（见 app.ts 的 clarificationAnswers）。
+ */
+function questionField(question: string, i: number, options: QuestionOptions | null | undefined, disabled: string): string {
+  if (!options) {
+    return `<li data-question="${i}"><label for="answer-${i}">${esc(question)}</label><textarea id="answer-${i}" name="answer-${i}" rows="2" required${disabled}></textarea></li>`;
+  }
+  const choices = options.choices.map((choice, at) => `<label class="plate-choice"><input type="radio" name="choice-${i}" value="${at}"${at === options.recommended ? ' checked' : ''}${disabled}><span>${esc(choice)}</span>${at === options.recommended ? '<em>推荐</em>' : ''}</label>`).join('');
+  return `<li data-question="${i}"><span class="plate-question">${esc(question)}</span>
+    <div class="plate-choices" role="radiogroup" aria-label="${esc(question)}">${choices}</div>
+    ${options.reason ? `<p class="plate-reason">推荐理由：${esc(options.reason)}</p>` : ''}
+    <textarea name="answer-${i}" rows="1" placeholder="都不合适？自己填写（填了以这里为准）" aria-label="自己填写：${esc(question)}"${disabled}></textarea></li>`;
+}
+
 export function plate(decision: Decision, state: PlateState, compact: boolean, more: number): string {
   const key = `${decision.kind}:${decision.id}`;
   const head = `<header class="plate-head">
@@ -104,7 +119,7 @@ export function plate(decision: Decision, state: PlateState, compact: boolean, m
       <p class="plate-hint">在任务的讨论区回答；产品经理会继续追问，或在讨论里直接给出方案。</p>
       <div class="plate-actions"><button class="btn-grease" type="button" data-open-discussion>去讨论区回答</button></div>
       <details class="plate-fallback"><summary>逐条回答，让产品阶段重新分析</summary>
-        <ol class="plate-questions">${decision.questions.map((question, i) => `<li><label for="answer-${i}">${esc(question)}</label><textarea id="answer-${i}" name="answer" rows="2" required${disabled}></textarea></li>`).join('')}</ol>
+        <ol class="plate-questions">${decision.questions.map((question, i) => questionField(question, i, decision.options?.[i], disabled)).join('')}</ol>
         ${error}<div class="plate-actions"><button class="btn-plate" type="submit"${disabled}>提交回答</button></div>
       </details>
     </form>`;

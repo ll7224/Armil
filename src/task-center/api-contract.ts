@@ -173,7 +173,10 @@ export const ProductArtifactSchema = z.object({
   version: z.number().int().describe('同一工作项内按种类递增：方案第 N 版、第 N 轮澄清'),
   content: z.string().describe('Markdown：方案全文，或澄清问题列表'),
   questions: z.array(z.string()).optional().describe('澄清问题（仅 clarification）'),
+  questionOptions: z.array(z.object({ choices: z.array(z.string()), recommended: z.number().int(), reason: z.string().optional() }).nullable()).optional()
+    .describe('各问题的单选选项，与 questions 一一对应；没有选项的问题为 null'),
   answers: z.array(z.string()).optional().describe('管理员的回答，与 questions 一一对应'),
+  answerKinds: z.array(z.enum(['recommended', 'option', 'custom'])).optional().describe('各回答的来源：采纳推荐、选了其他选项、自己填写'),
   status: z.enum(['submitted', 'pending', 'answered', 'superseded']).describe('方案恒为 submitted（去向看方案审核）；澄清为 pending / answered，被同阶段更新的产物取代时为 superseded'),
   createdAt: z.string(),
   answeredAt: z.string().optional(),

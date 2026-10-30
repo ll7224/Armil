@@ -51,6 +51,9 @@ const joinZh = (verb: string, name: string) => (/^[A-Za-z0-9]/.test(name) ? `${v
 /** 执行者：核心内置步骤（core-*）显示为「核心」，其余显示 Agent id */
 export const actorOf = (agentId?: string) => (!agentId || agentId.startsWith('core-') ? '核心' : agentId);
 /** 管理员显示为「你」；以后多人使用时这里改成成员名 */
+/** 带选项的澄清回答的来源标注 */
+const ANSWER_KIND_LABELS = { recommended: '（采纳推荐）', option: '（选项）', custom: '（自己填写）' } as const;
+
 /** 操作者的显示：桌面端的管理员为「你」，飞书操作者为「<名字>（飞书）」 */
 const person = (decidedBy?: string) => (!decidedBy || decidedBy === 'admin' ? '你'
   : decidedBy.startsWith('feishu:') ? `${decidedBy.slice('feishu:'.length)}（飞书）` : decidedBy);
@@ -155,7 +158,7 @@ export function buildTimeline(events: HistoryEvent[]): TimelineEntry[] {
         } else if (next.kind === 'clarification' && next.status === 'answered') {
           push(event, {
             actor: person(next.answeredBy), tone: 'human', text: '回答了澄清问题',
-            detail: (next.questions ?? []).map((question, i) => `${i + 1}. ${question}\n   ${next.answers?.[i] ?? ''}`).join('\n'),
+            detail: (next.questions ?? []).map((question, i) => `${i + 1}. ${question}\n   ${next.answers?.[i] ?? ''}${next.questionOptions?.[i] && next.answerKinds?.[i] ? ANSWER_KIND_LABELS[next.answerKinds[i]] : ''}`).join('\n'),
           });
         }
         break;

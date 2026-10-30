@@ -6,7 +6,7 @@
  * 操作完成后用 resultCard 更新原卡片。审批等其他决定仍只能在桌面端进行。
  * 本实现直接调用飞书开放平台 HTTP 接口（自建应用的 tenant_access_token），与旧飞书进程的 Bot 长连接互不相干。
  */
-import type { NotificationKind } from './store.js';
+import type { NotificationKind, QuestionOptions } from './store.js';
 
 /** 一条要推送的通知 */
 export interface ChannelEvent {
@@ -30,6 +30,8 @@ export interface ClarificationAction {
   /** 澄清版本：作答时核对，与当前版本不一致即拒绝 */
   version: number;
   questions: string[];
+  /** 各问题的单选选项（#120），与 questions 一一对应；没有选项的问题为 null，旧澄清没有该字段 */
+  options?: Array<QuestionOptions | null>;
   /** 通知的业务键：作答时据此查发送时间判断卡片是否过期 */
   notificationKey: string;
 }
@@ -92,8 +94,10 @@ export function feishuCard(event: ChannelEvent, openBaseUrl?: string): Record<st
   };
 }
 
-/** 澄清表单里第 index 个回答的输入框名 */
+/** 澄清表单里第 index 个回答的输入框名；带选项的问题里它是「自己填写」，填了以它为准 */
 export const answerFieldName = (index: number) => `answer_${index}`;
+/** 澄清表单里第 index 个问题的单选框名，值为选项下标 */
+export const choiceFieldName = (index: number) => `choice_${index}`;
 
 /** 卡片 2.0 的标题与正文骨架；update_multi 让卡片更新对群里所有人生效 */
 function card2(title: string, template: string, elements: unknown[]): Record<string, unknown> {
@@ -112,25 +116,43 @@ function openUrl(event: Pick<ChannelEvent, 'link' | 'workItemId'>, openBaseUrl?:
     : event.link;
 }
 
+/** 澄清卡片里的一个问题：有选项时为单选（默认选中推荐项）加选填的「自己填写」，否则为必填输入框 */
+function questionElements(question: string, index: number, options: QuestionOptions | null | undefined): unknown[] {
+  if (!options) {
+    return [
+      { tag: 'markdown', content: `**${index + 1}. ${question}**` },
+      { tag: 'input', name: answerFieldName(index), required: true, max_length: 1000, placeholder: { tag: 'plain_text', content: '写下你的回答' } },
+    ];
+  }
+  const recommended = options.choices[options.recommended];
+  return [
+    { tag: 'markdown', content: `**${index + 1}. ${question}**\n推荐：${recommended}${options.reason ? `——${options.reason}` : ''}` },
+    {
+      tag: 'select_static', name: choiceFieldName(index), initial_option: String(options.recommended),
+      placeholder: { tag: 'plain_text', content: '选择一项' },
+      options: options.choices.map((choice, at) => ({ text: { tag: 'plain_text', content: at === options.recommended ? `${choice}（推荐）` : choice }, value: String(at) })),
+    },
+    { tag: 'input', name: answerFieldName(index), required: false, max_length: 1000, placeholder: { tag: 'plain_text', content: '都不合适？在这里自己填写（填了以这里为准）' } },
+  ];
+}
+
 /**
- * 可在飞书直接作答的澄清卡片（卡片 2.0 表单）：每个问题一个输入框，提交按钮只回传澄清 id、版本与通知键，
- * 回答内容随表单提交。核心按 D22 核对操作人、所在群、卡片是否过期与澄清版本后才作答。
+ * 可在飞书直接作答的澄清卡片（卡片 2.0 表单）：带选项的问题默认选中推荐项，也可以改选或自己填写；
+ * 没有选项的问题填写回答。提交按钮只回传澄清 id、版本与通知键，回答内容随表单提交。
+ * 核心按 D22 核对操作人、所在群、卡片是否过期与澄清版本后才作答。
  */
 export function clarificationCard(event: ChannelEvent & { clarification: ClarificationAction }, openBaseUrl?: string): Record<string, unknown> {
   const { clarification } = event;
   const value: CardActionValue = { action: 'answer_clarification', artifactId: clarification.artifactId, version: clarification.version, notificationKey: clarification.notificationKey };
   const url = openUrl(event, openBaseUrl);
   return card2(event.title, HEADER_COLORS[event.kind], [
-    { tag: 'markdown', content: `**项目**：${event.projectName}\n产品阶段有 ${clarification.questions.length} 个问题，可以直接在下面作答，也可以在偃师中回答。` },
+    { tag: 'markdown', content: `**项目**：${event.projectName}\n产品阶段有 ${clarification.questions.length} 个问题，可以直接在下面作答，也可以在偃师中回答。${clarification.options?.some(Boolean) ? '带选项的问题已默认选中推荐项，都同意的话直接提交即可。' : ''}` },
     {
       tag: 'form',
       name: `clarification_${clarification.artifactId.slice(0, 8)}`,
       vertical_spacing: '8px',
       elements: [
-        ...clarification.questions.flatMap((question, index) => [
-          { tag: 'markdown', content: `**${index + 1}. ${question}**` },
-          { tag: 'input', name: answerFieldName(index), required: true, max_length: 1000, placeholder: { tag: 'plain_text', content: '写下你的回答' } },
-        ]),
+        ...clarification.questions.flatMap((question, index) => questionElements(question, index, clarification.options?.[index])),
         { tag: 'button', name: 'submit_answers', action_type: 'form_submit', type: 'primary', text: { tag: 'plain_text', content: '提交回答' }, value },
       ],
     },

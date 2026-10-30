@@ -10,7 +10,7 @@
  */
 import type { AgentConfig, ModelRoute, ProjectConfig } from './config.js';
 import type { InterruptedAttempt, StageExecution, StageExecutor, StageResult } from './executor.js';
-import { planObjectVersion, type DiscussionMessage, type StageTask, type TaskStore, type WorkItem } from './store.js';
+import { planObjectVersion, type AnswerKind, type DiscussionMessage, type QuestionOptions, type StageTask, type TaskStore, type WorkItem } from './store.js';
 
 /** 方案必须包含的章节（二级标题） */
 export const PLAN_SECTIONS = ['问题', '范围', '方案', '验收条件'] as const;
@@ -19,15 +19,28 @@ export const PLAN_SECTIONS = ['问题', '范围', '方案', '验收条件'] as c
 const MAX_PLAN_CHARS = 50_000;
 /** 一轮澄清最多几个问题 */
 const MAX_QUESTIONS = 10;
+/** 单选选项的个数范围；超出范围的问题退回为无选项、自己填写 */
+const MIN_CHOICES = 2;
+const MAX_CHOICES = 4;
+/** 单个选项的长度上限（字符），过长视为格式不对 */
+const MAX_CHOICE_CHARS = 200;
 
 /** 交给产品 Agent 的输出约定；核心按这些标记解析，不认标记之外的文字 */
 export const PRODUCT_INSTRUCTIONS = [
   '你是产品负责人：阅读仓库与任务，只做分析，不修改任何文件，也不提交。',
   '最后只给出下面两种结果之一（标记行必须单独成行、原样输出）：',
   '',
-  '1. 存在会显著影响方案或验收的关键歧义时，提出澄清问题（每行一个，以 "- " 开头，最多 10 个）：',
+  '1. 存在会显著影响方案或验收的关键歧义时，提出澄清问题（每个问题以 "- " 开头，最多 10 个）。提问规则：',
+  '   - 能从仓库查到的事实自己查清，只把需要管理员拍板的决定拿来问；',
+  '   - 每轮只问前提已经确定的问题：答案取决于本轮另一个问题的，留到下一轮再问（回答后会带着答案重新执行）；',
+  `   - 尽量给出 ${MIN_CHOICES}～${MAX_CHOICES} 个单选选项，并写出推荐项与一句理由；管理员可以直接采用推荐，也可以选其他项或自己填写。`,
+  '     选项写在问题下一行，以「选项：」开头、用 " | " 分隔；推荐写在再下一行，以「推荐：」开头，先原样写出选项，再用 " —— " 接理由。',
+  '     确实没法给选项的问题可以只写问题。',
   'PRODUCT_QUESTIONS_BEGIN',
   '- 问题一',
+  '  选项：甲方案 | 乙方案 | 丙方案',
+  '  推荐：乙方案 —— 理由',
+  '- 问题二（没有合适选项时只写问题）',
   'PRODUCT_QUESTIONS_END',
   '',
   `2. 足够清楚时，输出 Markdown 方案，必须包含 ${PLAN_SECTIONS.map(name => `「## ${name}」`).join('')}四个章节：`,
@@ -39,8 +52,43 @@ export const PRODUCT_INSTRUCTIONS = [
 /** 产品 Agent 输出的解析结果 */
 export type ProductOutput =
   | { kind: 'plan'; content: string }
-  | { kind: 'clarify'; questions: string[] }
+  /** options 与 questions 一一对应；没有选项或选项格式不对的问题为 null */
+  | { kind: 'clarify'; questions: string[]; options: Array<QuestionOptions | null> }
   | { kind: 'invalid'; reason: string };
+
+/**
+ * 一个问题的「选项：」与「推荐：」两行 → 单选选项。
+ * 个数不在范围内、推荐项不在选项里或选项过长时返回 null：该问题退回为无选项、自己填写，不让整轮澄清失败。
+ */
+export function parseQuestionOptions(choicesLine: string | undefined, recommendLine: string | undefined): QuestionOptions | null {
+  if (choicesLine === undefined) return null;
+  const choices = choicesLine.split(/\s*[|｜]\s*/).map(choice => choice.trim()).filter(Boolean);
+  if (choices.length < MIN_CHOICES || choices.length > MAX_CHOICES || new Set(choices).size !== choices.length) return null;
+  if (choices.some(choice => choice.length > MAX_CHOICE_CHARS)) return null;
+  if (recommendLine === undefined) return null;
+  // 「推荐：选项 —— 理由」：先按破折号切出理由，再要求选项原样匹配（容忍末尾的「（推荐）」）
+  const [head, ...rest] = recommendLine.split(/\s*(?:——|--|—)\s*/);
+  const picked = head.trim().replace(/[（(]推荐[)）]$/, '').trim();
+  const recommended = choices.indexOf(picked);
+  if (recommended < 0) return null;
+  const reason = rest.join(' —— ').trim();
+  return { choices, recommended, ...(reason ? { reason } : {}) };
+}
+
+/** 澄清块的正文 → 问题与选项；「选项：」「推荐：」行归属于它们前面最近的问题 */
+function parseQuestions(body: string): { questions: string[]; options: Array<QuestionOptions | null> } {
+  const items: Array<{ question: string; choices?: string; recommend?: string }> = [];
+  for (const line of body.split('\n')) {
+    const choices = /^\s*选项\s*[:：]\s*(.+)$/.exec(line)?.[1];
+    const recommend = /^\s*推荐\s*[:：]\s*(.+)$/.exec(line)?.[1];
+    const current = items.at(-1);
+    if (choices !== undefined) { if (current) current.choices = choices; continue; }
+    if (recommend !== undefined) { if (current) current.recommend = recommend; continue; }
+    const question = /^\s*(?:[-*]|\d+[.、)])\s+(.+)$/.exec(line)?.[1]?.trim();
+    if (question) items.push({ question });
+  }
+  return { questions: items.map(item => item.question), options: items.map(item => parseQuestionOptions(item.choices, item.recommend)) };
+}
 
 /** 取最后一个 BEGIN…END 块的内容；没有完整的块返回 undefined */
 function lastBlock(output: string, name: 'PLAN' | 'QUESTIONS'): { body: string; end: number } | undefined {
@@ -58,12 +106,10 @@ export function parseProductOutput(output: string): ProductOutput {
   const plan = lastBlock(output, 'PLAN');
   const questions = lastBlock(output, 'QUESTIONS');
   if (questions && (!plan || questions.end > plan.end)) {
-    const list = questions.body.split('\n')
-      .map(line => /^\s*(?:[-*]|\d+[.、)])\s+(.+)$/.exec(line)?.[1]?.trim())
-      .filter((line): line is string => Boolean(line));
+    const { questions: list, options } = parseQuestions(questions.body);
     if (list.length === 0) return { kind: 'invalid', reason: '产品 Agent 给出了澄清块，但没有列出任何问题' };
     if (list.length > MAX_QUESTIONS) return { kind: 'invalid', reason: `产品 Agent 一次提出了 ${list.length} 个问题，超过上限 ${MAX_QUESTIONS}` };
-    return { kind: 'clarify', questions: list };
+    return { kind: 'clarify', questions: list, options };
   }
   if (plan) {
     if (plan.body.length > MAX_PLAN_CHARS) return { kind: 'invalid', reason: `方案过长（${plan.body.length} 字符，上限 ${MAX_PLAN_CHARS}）` };
@@ -98,7 +144,7 @@ export function stageBriefing(store: TaskStore, workItem: WorkItem, stage: Stage
   if (answered.length > 0) {
     lines.push('此前的澄清问答（管理员的回答是确定的需求）：');
     for (const round of answered) {
-      round.questions!.forEach((question, index) => lines.push(`问：${question}`, `答：${round.answers![index]}`));
+      round.questions!.forEach((question, index) => lines.push(`问：${question}`, `答：${round.answers![index]}${ANSWER_KIND_NOTES[round.answerKinds?.[index] ?? 'unknown']}`));
     }
     lines.push('');
   }
@@ -119,6 +165,11 @@ export function stageBriefing(store: TaskStore, workItem: WorkItem, stage: Stage
   }
   return lines;
 }
+
+/** 回答来源在提示词里的说明：让产品经理知道是采纳推荐、选了其他项，还是管理员自己写的 */
+const ANSWER_KIND_NOTES: Record<AnswerKind | 'unknown', string> = {
+  recommended: '（采纳了你的推荐）', option: '（选了其他选项）', custom: '（管理员自己填写）', unknown: '',
+};
 
 /** 讨论记录写进提示词时的上限：只取最近的消息，总长度不超过这个字符数 */
 const MAX_TRANSCRIPT_CHARS = 30_000;
@@ -192,7 +243,7 @@ export class ProductFlowExecutor implements StageExecutor {
     const workItem = this.store.getWorkItem(stage.workItemId)!;
     const base = { projectId: workItem.projectId, workItemId: workItem.id, stageId: stage.id, attempt: stage.attempts };
     if (parsed.kind === 'clarify') {
-      const round = this.store.submitClarification({ ...base, questions: parsed.questions, ...(stage.agentId ? { agentId: stage.agentId } : {}) });
+      const round = this.store.submitClarification({ ...base, questions: parsed.questions, questionOptions: parsed.options, ...(stage.agentId ? { agentId: stage.agentId } : {}) });
       return { ...result, needsAttention: `待澄清：第 ${round.version} 轮，${parsed.questions.length} 个问题，请在讨论区回答` };
     }
     const { artifact, gate } = this.store.submitPlan({ ...base, content: parsed.content });

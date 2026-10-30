@@ -64,7 +64,10 @@ export function notificationFor(event: TaskEvent, store: TaskStore): PendingNoti
       if (artifact?.kind !== 'clarification' || artifact.status !== 'pending') return undefined;
       const item = store.getWorkItem(artifact.workItemId)!;
       return forItem(item, 'decision', `clarification:${artifact.id}`, '待澄清',
-        `产品阶段有 ${artifact.questions!.length} 个问题等你回答：\n${artifact.questions!.map(question => `- ${question}`).join('\n')}`);
+        `产品阶段有 ${artifact.questions!.length} 个问题等你回答：\n${artifact.questions!.map((question, index) => {
+          const options = artifact.questionOptions?.[index];
+          return `- ${question}${options ? `（推荐：${options.choices[options.recommended]}）` : ''}`;
+        }).join('\n')}`);
     }
     case 'stage_task.updated': {
       const stage = store.getStageTask(event.payload.stageTask.id);
@@ -224,7 +227,8 @@ function clarificationAction(store: TaskStore, key: string): { clarification: Cl
   const id = /^clarification:(.+)$/.exec(key)?.[1];
   const artifact = id ? store.getArtifact(id) : undefined;
   if (artifact?.kind !== 'clarification' || artifact.status !== 'pending' || !artifact.questions) return {};
-  return { clarification: { artifactId: artifact.id, version: artifact.version, questions: artifact.questions, notificationKey: key } };
+  return { clarification: { artifactId: artifact.id, version: artifact.version, questions: artifact.questions, notificationKey: key,
+    ...(artifact.questionOptions ? { options: artifact.questionOptions } : {}) } };
 }
 
 /**
