@@ -178,6 +178,8 @@ export interface ProductArtifact {
   answers?: string[];
   status: 'submitted' | 'pending' | 'answered' | 'superseded';
   createdAt: string;
+  /** 作答人：桌面端为 admin，飞书为 feishu:<显示名> */
+  answeredBy?: string;
 }
 
 /** 越界请求 */

@@ -79,7 +79,8 @@
 - `src/task-center/model-settlement.ts` — 模型代理与供应商诊断共用的结算：按官方价折算并记账，成功缺用量或中断前无用量记为未知，上游错误无用量记 $0
 - `src/task-center/retention.ts` — 清理与保留：被管理员停止 / 拒绝的任务关闭草稿 PR（附说明）、分支保留 7 天后删除；任务结束后先存提交与 diff 摘要，worktree 保留 3 天（磁盘超限时从最早结束的提前删）；日志压缩后保留 30 天；数据库每日快照保留 7 份。清理按「种类:工作项」业务键登记，执行前先查现状，重放安全
 - `src/task-center/core-lock.ts` — 单核心数据库锁：同机仅在旧进程已退出后接管，不因心跳过期抢占仍存活的核心；锁里记下进程启动标识（Linux 为开机 id + 启动时刻，其他平台为 `ps` 启动时间），pid 被无关进程复用（重启电脑、容器内固定 PID 1）时据此识别并接管，读不到标识时保守视为仍存活。因此启动时他人持有的认领都可立即核对
-- `src/task-center/channel.ts` — 通信通道（只出站）：`Channel.notify(event, target)` 统一接口 + 飞书实现（自建应用 tenant_access_token，发交互式卡片。飞书不处理卡片按钮里的自定义协议链接，「在指挥台打开」按钮指向核心的跳转页 `/open/task/<id>`，由浏览器唤起 `agent-os://task/<id>`；卡片底部保留深链接原文）；不提供任何入站操作，审批只在桌面端
+- `src/task-center/channel.ts` — 通信通道：`Channel.notify(event, target)` 统一接口（返回飞书 message_id）+ 飞书实现；开放入站时待澄清通知改发卡片 2.0 作答表单（`clarificationCard`，按钮只回传澄清 id、版本与通知键），操作后用 `resultCard` 替换（自建应用 tenant_access_token，发交互式卡片。飞书不处理卡片按钮里的自定义协议链接，「在指挥台打开」按钮指向核心的跳转页 `/open/task/<id>`，由浏览器唤起 `agent-os://task/<id>`；卡片底部保留深链接原文）；入站见 `feishu-inbound.ts`，审批仍只在桌面端
+- `src/task-center/feishu-inbound.ts` — 飞书入站（D22，#104；说明见 `docs/feishu-inbound.md`）：`channels.feishu.inbound.enabled` 显式开启后用专用应用的长连接接收卡片回调与群消息；按「白名单 open_id → 通知群 → event_id 去重（`inbound_events`）→ 卡片按核心记录的发送时间过期 → 对象版本仍待处理」核对后才执行，未授权只记日志（open_id 与次数）；目前开放回答澄清（作答人记 `feishu:<显示名>`），@ 机器人只回复说明
 - `src/task-center/notifier.ts` — 出站通知器：订阅看板事件，把「需要我决定」（门禁、越界请求、澄清、其他待人处理）、执行失败、执行用量异常（沿用 `budget` 通知种类）、发布完成转成通知；按业务键只登记一次、持久化事件游标（重启不重发不漏发，首次启用不补发历史），以数据库当前状态判断是否仍待处理；发送失败指数退避重试；未配置通道或缺凭证时不启用
 - `src/task-center/auth.ts` — 单管理员 Bearer 令牌：只存 SHA-256 哈希，签发即吊销旧令牌
 - `src/task-center/token-cli.ts` — `center:token rotate` 命令行与令牌一次性打印

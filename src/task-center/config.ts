@@ -368,6 +368,24 @@ const TaskCenterConfigSchema = z.object({
       receiveId: z.string().min(1),
       /** 推送哪些事件，缺省全部 */
       events: z.array(z.enum(['decision', 'failed', 'budget', 'released'])).default(['decision', 'failed', 'budget', 'released']),
+      /**
+       * 飞书入站操作（D22）：只有名单内的人、在通知群里的操作才执行。
+       * open_id 按应用区分，必须是本应用下的 open_id；换应用要重新获取。
+       */
+      inbound: z.object({
+        /**
+         * 是否用长连接接收卡片回调与群消息。缺省关闭：通知应用若与旧飞书进程共用，开启会和旧进程抢事件。
+         * 开启但名单为空时，所有操作都被拒绝，日志里记下发送者的 open_id，便于取得自己的 open_id 填入名单。
+         */
+        enabled: z.boolean().default(false),
+        operators: z.array(z.object({
+          openId: z.string().regex(/^ou_[A-Za-z0-9]+$/, 'openId 应为飞书 open_id（ou_ 开头）'),
+          /** 显示名，记入事件的操作者：feishu:<显示名> */
+          name: z.string().trim().min(1).max(50),
+        })).default([]),
+        /** 卡片按钮的有效天数，按核心记录的发送时间计算 */
+        cardTtlDays: z.number().positive().max(30).default(7),
+      }).default({}),
     }).optional(),
   }).default({}),
   /** 保留最近多少条看板事件，超出的每小时清理一次 */

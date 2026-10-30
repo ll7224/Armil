@@ -177,6 +177,7 @@ export const ProductArtifactSchema = z.object({
   status: z.enum(['submitted', 'pending', 'answered', 'superseded']).describe('方案恒为 submitted（去向看方案审核）；澄清为 pending / answered，被同阶段更新的产物取代时为 superseded'),
   createdAt: z.string(),
   answeredAt: z.string().optional(),
+  answeredBy: z.string().optional().describe('作答人：桌面端为 admin，飞书为 feishu:<显示名>'),
 }).meta({ id: 'ProductArtifact' });
 
 /** 工作项讨论区的一条消息 */

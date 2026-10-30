@@ -291,6 +291,8 @@ export interface ProductArtifact {
   status: 'submitted' | 'pending' | 'answered' | 'superseded';
   createdAt: string;
   answeredAt?: string;
+  /** 作答人：桌面端为 admin，飞书为 feishu:<显示名> */
+  answeredBy?: string;
 }
 
 /** 讨论区里一次只读工具调用的摘要：只记工具名与参数，不记读到的内容 */
@@ -472,6 +474,8 @@ export interface Notification {
   nextAttemptAt: string;
   createdAt: string;
   sentAt?: string;
+  /** 通道返回的消息 id（飞书卡片），入站操作完成后据此更新卡片 */
+  channelMessageId?: string;
 }
 
 /** 依赖代理拒绝的一个目标（按尝试汇总） */
@@ -634,6 +638,7 @@ function toArtifact(row: Row): ProductArtifact {
     status: row.status as ProductArtifact['status'],
     createdAt: row.created_at as string,
     ...(row.answered_at != null ? { answeredAt: row.answered_at as string } : {}),
+    ...(row.answered_by != null ? { answeredBy: row.answered_by as string } : {}),
   };
 }
 
@@ -694,6 +699,7 @@ function toNotification(row: Row): Notification {
     nextAttemptAt: row.next_attempt_at as string,
     createdAt: row.created_at as string,
     ...(row.sent_at != null ? { sentAt: row.sent_at as string } : {}),
+    ...(row.channel_message_id != null ? { channelMessageId: row.channel_message_id as string } : {}),
   };
 }
 
@@ -1471,17 +1477,20 @@ export class TaskStore {
   /**
    * 管理员回答一轮澄清；阶段已在等待时立即回到就绪，产品阶段带着回答重新执行。
    * @param answers 与问题一一对应
-   * @returns 作答后的澄清；不存在、不是待作答的澄清或回答数量不符时返回 undefined
+   * @param answeredBy 作答人：桌面端为 admin，飞书为 feishu:<显示名>
+   * @param expectedVersion 飞书卡片上的澄清版本；与当前版本不一致时不作答
+   * @returns 作答后的澄清；不存在、不是待作答的澄清、版本不符或回答数量不符时返回 undefined
    */
-  answerClarification(id: string, answers: string[]): ProductArtifact | undefined {
+  answerClarification(id: string, answers: string[], answeredBy?: string, expectedVersion?: number): ProductArtifact | undefined {
     const at = new Date(this.now()).toISOString();
     let answered: ProductArtifact | undefined;
     this.transaction(() => {
       const current = this.getArtifact(id);
       if (current?.kind !== 'clarification' || current.questions?.length !== answers.length) return;
+      if (expectedVersion !== undefined && current.version !== expectedVersion) return;
       const { changes } = this.db.prepare(`
-        UPDATE product_artifacts SET status = 'answered', answers = ?, answered_at = ? WHERE id = ? AND status = 'pending'
-      `).run(JSON.stringify(answers), at, id);
+        UPDATE product_artifacts SET status = 'answered', answers = ?, answered_at = ?, answered_by = ? WHERE id = ? AND status = 'pending'
+      `).run(JSON.stringify(answers), at, answeredBy ?? null, id);
       if (changes !== 1) return;
       answered = this.getArtifact(id)!;
       this.appendEvent('artifact.updated', { artifact: answered }, at);
@@ -2230,16 +2239,36 @@ export class TaskStore {
     return (rows as Row[]).map(toNotification);
   }
 
-  /** 记录一次发送结果：成功记 sent；失败累计次数，未达上限则按 retryAt 重试，达到上限记 failed */
-  recordNotificationAttempt(key: string, outcome: { ok: true } | { ok: false; error: string; retryAt?: string }): void {
+  /**
+   * 记录一次发送结果：成功记 sent；失败累计次数，未达上限则按 retryAt 重试，达到上限记 failed。
+   * 成功时可带通道返回的消息 id（飞书卡片），入站操作完成后据此更新卡片。
+   */
+  recordNotificationAttempt(key: string, outcome: { ok: true; messageId?: string } | { ok: false; error: string; retryAt?: string }): void {
     const at = new Date(this.now()).toISOString();
     if (outcome.ok) {
-      this.db.prepare(`UPDATE notifications SET status = 'sent', attempts = attempts + 1, last_error = NULL, sent_at = ? WHERE key = ?`).run(at, key);
+      this.db.prepare(`UPDATE notifications SET status = 'sent', attempts = attempts + 1, last_error = NULL, sent_at = ?, channel_message_id = ? WHERE key = ?`)
+        .run(at, outcome.messageId ?? null, key);
       return;
     }
     this.db.prepare(`
       UPDATE notifications SET status = ?, attempts = attempts + 1, last_error = ?, next_attempt_at = COALESCE(?, next_attempt_at) WHERE key = ?
     `).run(outcome.retryAt ? 'pending' : 'failed', outcome.error, outcome.retryAt ?? null, key);
+  }
+
+  /**
+   * 已处理过的入站事件（飞书按 event_id 去重）：重复投递时返回上次的回应，不重复执行。
+   * @returns 上次回应（JSON 文本）；没处理过返回 undefined
+   */
+  inboundEventResponse(eventId: string): string | undefined {
+    const row = this.db.prepare('SELECT response FROM inbound_events WHERE event_id = ?').get(eventId) as { response: string } | undefined;
+    return row?.response;
+  }
+
+  /** 登记一个入站事件及其回应；同一 event_id 已登记时保持原样 */
+  recordInboundEvent(input: { eventId: string; kind: string; openId: string; response: string }): void {
+    this.db.prepare(`
+      INSERT INTO inbound_events (event_id, kind, open_id, response, created_at) VALUES (?, ?, ?, ?, ?) ON CONFLICT (event_id) DO NOTHING
+    `).run(input.eventId, input.kind, input.openId, input.response, new Date(this.now()).toISOString());
   }
 
   /** 通知器已处理到的事件序号；从未处理过时返回 undefined */
