@@ -202,10 +202,10 @@ export interface ProjectSummary {
   issues: boolean;
 }
 
-export type ModelProvider = 'anthropic' | 'openai';
+export type ModelProvider = 'anthropic' | 'openai' | 'google';
 export interface SetupPrice { model: string; inputPerMTok: number; outputPerMTok: number; cacheReadPerMTok?: number; cacheWritePerMTok?: number; cacheWrite1hPerMTok?: number; }
-export interface SetupConnection { id: string; name?: string; provider: ModelProvider; baseUrl?: string; apiKeyEnv: string; auth?: 'bearer' | 'x-api-key'; headers: Record<string, string>; models?: string[]; enabled?: boolean; enabledModels?: string[]; keyConfigured: boolean; keySource: 'managed' | 'environment'; }
-export interface SetupAgent { id: string; role: string; capabilities: string[]; engine: 'direct' | 'claude-code' | 'codex'; provider: ModelProvider; model: string; smallModel?: string; connectionId?: string; projects?: string[]; maxConcurrency: number; }
+export interface SetupConnection { id: string; name?: string; provider: ModelProvider; baseUrl?: string; apiKeyEnv: string; auth?: 'bearer' | 'x-api-key' | 'x-goog-api-key'; headers: Record<string, string>; models?: string[]; enabled?: boolean; enabledModels?: string[]; keyConfigured: boolean; keySource: 'managed' | 'environment'; }
+export interface SetupAgent { id: string; role: string; capabilities: string[]; engine: 'direct' | 'claude-code' | 'codex' | 'gemini-cli'; provider: ModelProvider; model: string; smallModel?: string; connectionId?: string; projects?: string[]; maxConcurrency: number; }
 /** workspaceDir 为空字符串表示项目由核心自动克隆仓库 */
 export interface SetupProject { id: string; name: string; workspaceDir: string; repository: { owner: string; repo: string; baseBranch: string } | null; issuesEnabled: boolean; }
 export interface SetupSnapshot { revision: string; restartRequired: boolean; activeProjectIds?: string[]; createdConnectionId?: string; connections: SetupConnection[]; agents: SetupAgent[]; projects: SetupProject[]; pricing: Array<SetupPrice & { provider: ModelProvider }>; }
@@ -221,9 +221,9 @@ export interface LocalCliConfig {
   /** 出于安全没有导入的项 */
   skipped: Array<'base-url-unsafe' | 'query-params' | 'extra-headers'>;
 }
-export interface LocalCli { engine: 'claude-code' | 'codex'; path: string | null; config: LocalCliConfig | null; configError: string | null; }
+export interface LocalCli { engine: 'claude-code' | 'codex' | 'gemini-cli'; path: string | null; config: LocalCliConfig | null; configError: string | null; }
 export type SetupChange =
-  | { kind: 'connection'; mode: 'create' | 'edit'; expectedId?: string; revision: string; idempotencyKey?: string; confirmImpact?: boolean; connection: Omit<Partial<SetupConnection>, 'baseUrl' | 'auth'> & Pick<SetupConnection, 'provider'> & { baseUrl?: string | null; auth?: 'bearer' | 'x-api-key' | null }; apiKey?: string }
+  | { kind: 'connection'; mode: 'create' | 'edit'; expectedId?: string; revision: string; idempotencyKey?: string; confirmImpact?: boolean; connection: Omit<Partial<SetupConnection>, 'baseUrl' | 'auth'> & Pick<SetupConnection, 'provider'> & { baseUrl?: string | null; auth?: 'bearer' | 'x-api-key' | 'x-goog-api-key' | null }; apiKey?: string }
   | { kind: 'agent'; mode: 'create' | 'edit'; expectedId?: string; revision: string; catalogSelection?: boolean; agent: Omit<SetupAgent, 'connectionId' | 'smallModel' | 'projects'> & { connectionId?: string | null; smallModel?: string | null; projects?: string[] | null } }
   | { kind: 'project'; mode: 'create' | 'edit'; expectedId?: string; revision: string; project: { id: string; name: string; workspaceDir: string; repositoryUrl: string; baseBranch: string; issuesEnabled: boolean } };
 

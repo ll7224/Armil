@@ -1,0 +1,15 @@
+# Agent OS Worker 的 Gemini CLI 工具白名单（管理员策略，优先级高于用户与仓库内的策略）。
+# 非交互模式下没有被放行的工具一律拒绝；这里与 Claude Code 的默认白名单对应：读、写、改、查找、搜索、运行命令。
+# 不放行 web_fetch / google_web_search：出站只经依赖代理白名单，需要访问其他域名时由 Agent 运行 agent-os-escalate 申请。
+
+[[rule]]
+toolName = ["read_file", "read_many_files", "list_directory", "glob", "grep_search", "write_file", "replace"]
+decision = "allow"
+priority = 100
+
+[[rule]]
+toolName = "run_shell_command"
+decision = "allow"
+priority = 100
+# 与 Claude Code 的 Bash 一致，允许重定向（如 > 写文件）；命令仍在容器内执行，网络只经依赖代理
+allowRedirection = true

@@ -9,8 +9,8 @@ import { join, resolve } from 'node:path';
 import { z } from 'zod';
 import { managedKeyEnv, mergeSetupOverlay, readSetupOverlay } from './setup-overrides.js';
 
-/** 模型厂商标识：决定代理使用哪种协议（Anthropic Messages / OpenAI Responses）转发与计量 */
-export const MODEL_PROVIDERS = ['anthropic', 'openai'] as const;
+/** 模型厂商标识：决定代理使用哪种协议（Anthropic Messages / OpenAI Responses / Gemini generateContent）转发与计量 */
+export const MODEL_PROVIDERS = ['anthropic', 'openai', 'google'] as const;
 export type ModelProvider = (typeof MODEL_PROVIDERS)[number];
 
 /** 各厂商官方 API 的默认上游地址；项目可用 baseUrl 改指向第三方中转 */
@@ -19,10 +19,23 @@ export const DEFAULT_PROVIDER_BASE_URLS: Record<ModelProvider, string> = {
   anthropic: 'https://api.anthropic.com',
   // OpenAI 约定 base URL 含 /v1，与 Codex / SDK 的 OPENAI_BASE_URL 一致
   openai: 'https://api.openai.com/v1',
+  // Gemini 约定 base URL 不含版本号，路径形如 /v1beta/models/<模型>:generateContent，与 Gemini CLI 的 GOOGLE_GEMINI_BASE_URL 一致
+  google: 'https://generativelanguage.googleapis.com',
+};
+
+/** 上游鉴权方式：x-api-key 头（Anthropic）、Authorization: Bearer（OpenAI 与多数中转）、x-goog-api-key 头（Gemini） */
+export const UPSTREAM_AUTH_MODES = ['x-api-key', 'bearer', 'x-goog-api-key'] as const;
+export type UpstreamAuthMode = (typeof UPSTREAM_AUTH_MODES)[number];
+
+/** 各厂商官方约定的鉴权方式；连接或项目上游未指定 auth 时使用 */
+export const DEFAULT_PROVIDER_AUTH: Record<ModelProvider, UpstreamAuthMode> = {
+  anthropic: 'x-api-key',
+  openai: 'bearer',
+  google: 'x-goog-api-key',
 };
 
 /** 代理自己设置、不允许在 headers 里覆盖的请求头 */
-const RESERVED_UPSTREAM_HEADERS = new Set(['authorization', 'x-api-key', 'host', 'content-length', 'content-type', 'accept-encoding', 'connection', 'transfer-encoding']);
+const RESERVED_UPSTREAM_HEADERS = new Set(['authorization', 'x-api-key', 'x-goog-api-key', 'host', 'content-length', 'content-type', 'accept-encoding', 'connection', 'transfer-encoding']);
 
 /** 项目对某个厂商的上游配置；API Key 只通过环境变量名引用，配置文件里不出现明文 */
 const ProjectUpstreamSchema = z.object({
@@ -31,10 +44,10 @@ const ProjectUpstreamSchema = z.object({
   /** 保存 API Key 的环境变量名（写在 .env 里），例如 SANDBOX_A_ANTHROPIC_KEY */
   apiKeyEnv: z.string().regex(/^[A-Z_][A-Z0-9_]*$/, 'apiKeyEnv 应为环境变量名，例如 SANDBOX_A_ANTHROPIC_KEY'),
   /**
-   * Key 的携带方式：x-api-key 头或 Authorization: Bearer。
-   * 缺省按厂商官方约定（Anthropic 为 x-api-key，OpenAI 为 bearer）；不少中转只认 bearer。
+   * Key 的携带方式：x-api-key 头、Authorization: Bearer 或 x-goog-api-key 头。
+   * 缺省按厂商官方约定（见 DEFAULT_PROVIDER_AUTH）；不少中转只认 bearer。
    */
-  auth: z.enum(['x-api-key', 'bearer']).optional(),
+  auth: z.enum(UPSTREAM_AUTH_MODES).optional(),
   /**
    * 每次转发都附带的固定请求头，例如中转要求的路由标识。
    * 配置文件可能被共享，这里只能放非机密的值；鉴权头由 apiKeyEnv 与 auth 决定，不能在这里覆盖。
@@ -63,8 +76,9 @@ export interface ModelRoute {
  * 模型代理转发与验收自检共用，保证两边行为一致。
  */
 export function upstreamAuthHeaders(provider: ModelProvider, upstream: Pick<ProjectUpstream, 'auth' | 'headers'>, apiKey: string): Record<string, string> {
-  const auth = upstream.auth ?? (provider === 'anthropic' ? 'x-api-key' : 'bearer');
-  return { ...upstream.headers, ...(auth === 'x-api-key' ? { 'x-api-key': apiKey } : { authorization: `Bearer ${apiKey}` }) };
+  const auth = upstream.auth ?? DEFAULT_PROVIDER_AUTH[provider];
+  const credential = auth === 'bearer' ? { authorization: `Bearer ${apiKey}` } : { [auth]: apiKey };
+  return { ...upstream.headers, ...credential };
 }
 
 const ProjectSchema = z.object({
@@ -81,6 +95,7 @@ const ProjectSchema = z.object({
   models: z.object({
     anthropic: ProjectUpstreamSchema.optional(),
     openai: ProjectUpstreamSchema.optional(),
+    google: ProjectUpstreamSchema.optional(),
   }).default({}),
   // 模型调用只统计、不限额（D21）：旧配置里的 budget、subscriptionMetering 在解析时被丢弃，不报错。
   /** Worker 从项目仓库的哪个引用切出工作分支（首次为某工作项建分支时使用） */
@@ -232,18 +247,25 @@ export type ModelConnection = z.infer<typeof ModelConnectionSchema>;
 
 /**
  * Agent 执行引擎：
- * - claude-code / codex：在 Worker 中启动对应 CLI，只能搭配各自厂商的原生模型
+ * - claude-code / codex / gemini-cli：在 Worker 中启动对应 CLI，只能搭配各自厂商的原生模型
  * - direct：不启动 CLI，由核心直接调用模型 API（分类、评分等不改代码的 Agent），可选任意厂商
  * - core：核心内置的确定性步骤（如交付检查与推送），不调用模型，只供内置 Agent 使用，不能写在配置里
  */
-export const AGENT_ENGINES = ['claude-code', 'codex', 'direct', 'core'] as const;
+export const AGENT_ENGINES = ['claude-code', 'codex', 'gemini-cli', 'direct', 'core'] as const;
 export type AgentEngine = (typeof AGENT_ENGINES)[number];
 
 /** CLI 引擎与其唯一允许的模型厂商 */
 export const NATIVE_ENGINE_PROVIDER: Record<Exclude<AgentEngine, 'direct' | 'core'>, ModelProvider> = {
   'claude-code': 'anthropic',
   codex: 'openai',
+  'gemini-cli': 'google',
 };
+
+/** 支持固定小模型的引擎：CLI 会在后台用小模型做摘要、纠错等，固定后不会请求供应商未启用的内置默认模型 */
+export const SMALL_MODEL_ENGINES = new Set<AgentEngine>(['claude-code', 'gemini-cli']);
+
+/** direct 引擎（核心直连）目前可用的厂商：核心只集成了 Anthropic 与 OpenAI 的官方 SDK */
+export const DIRECT_PROVIDERS = new Set<ModelProvider>(['anthropic', 'openai']);
 
 /** 只能由 direct 引擎执行的能力：这些阶段不需要、也不允许启动能改代码的 CLI */
 export const DIRECT_ONLY_CAPABILITIES = new Set(['classify', 'score']);
@@ -265,8 +287,8 @@ const AgentSchema = z.object({
   /** 模型名；在官方价格表中时可折算费用，不在时费用记为未知 */
   model: z.string().min(1),
   /**
-   * Claude Code 做后台小事（如生成标题、摘要）用的小模型；缺省与 model 相同。
-   * 只对 claude-code 引擎有意义：固定后 Claude Code 不会请求供应商未启用的内置默认小模型。
+   * CLI 做后台小事（Claude Code 生成标题、摘要；Gemini CLI 循环检测、编辑纠错等）用的小模型；缺省与 model 相同。
+   * 只对 claude-code 与 gemini-cli 引擎有意义：固定后 CLI 不会请求供应商未启用的内置默认模型。
    */
   smallModel: z.string().min(1).optional(),
   /** 追加到阶段提示词前的角色说明 */
@@ -457,8 +479,11 @@ const TaskCenterConfigSchema = z.object({
         ctx.addIssue({ code: 'custom', path: at('engine'), message: `Agent ${agent.id} 的能力 ${capability} 只能由 direct 引擎执行（不启动 CLI）` });
       }
     }
-    if (agent.smallModel !== undefined && agent.engine !== 'claude-code') {
-      ctx.addIssue({ code: 'custom', path: at('smallModel'), message: `Agent ${agent.id} 的 smallModel 只对 claude-code 引擎有效` });
+    if (agent.engine === 'direct' && !DIRECT_PROVIDERS.has(agent.provider)) {
+      ctx.addIssue({ code: 'custom', path: at('provider'), message: `Agent ${agent.id} 的 direct 引擎暂不支持 ${agent.provider}，只能使用 ${[...DIRECT_PROVIDERS].join(' / ')}` });
+    }
+    if (agent.smallModel !== undefined && !SMALL_MODEL_ENGINES.has(agent.engine)) {
+      ctx.addIssue({ code: 'custom', path: at('smallModel'), message: `Agent ${agent.id} 的 smallModel 只对 claude-code 与 gemini-cli 引擎有效` });
     }
     // 显式列出的项目必须存在，且配置了该 Agent 所需厂商的上游
     for (const projectId of agent.projects ?? []) {

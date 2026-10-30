@@ -13,14 +13,15 @@ import { ConnectionDiagnosticsSchema } from './connection-diagnostics.js';
 import { ProjectPlanInputSchema } from './project-plans.js';
 import { InspectionSuggestionsSchema } from './project-inspection.js';
 import { SetupChangeSchema } from './setup.js';
+import { MODEL_PROVIDERS, UPSTREAM_AUTH_MODES } from './config.js';
 
 /** 所有错误响应的统一结构 */
 export const ErrorSchema = z.object({ error: z.string() }).meta({ id: 'Error' });
 export const SetupSnapshotSchema = z.object({
   revision: z.string(), restartRequired: z.boolean(), activeProjectIds: z.array(z.string()).optional(),
   createdConnectionId: z.string().optional(),
-  connections: z.array(z.object({ id: z.string(), name: z.string().optional(), provider: z.enum(['anthropic', 'openai']), baseUrl: z.string().optional(),
-    apiKeyEnv: z.string(), auth: z.enum(['bearer', 'x-api-key']).optional(), headers: z.record(z.string(), z.string()),
+  connections: z.array(z.object({ id: z.string(), name: z.string().optional(), provider: z.enum(MODEL_PROVIDERS), baseUrl: z.string().optional(),
+    apiKeyEnv: z.string(), auth: z.enum(UPSTREAM_AUTH_MODES).optional(), headers: z.record(z.string(), z.string()),
     models: z.array(z.string()).optional(), enabled: z.boolean(), enabledModels: z.array(z.string()).optional(), keyConfigured: z.boolean(), keySource: z.enum(['managed', 'environment']) })),
   agents: z.array(z.object({ id: z.string(), role: z.string(), capabilities: z.array(z.string()), engine: z.string(), provider: z.string(),
     model: z.string(), connectionId: z.string().optional(), projects: z.array(z.string()).optional(), maxConcurrency: z.number() }).passthrough()),
@@ -420,7 +421,7 @@ export const ProjectUsageSchema = UsageTotalsSchema.extend({
     stageId: z.string().optional(),
     connectionId: z.string().optional(),
     attempt: z.number().int().optional(),
-    provider: z.enum(['anthropic', 'openai']),
+    provider: z.enum(MODEL_PROVIDERS),
     model: z.string(),
     statusCode: z.number().int(),
     inputTokens: z.number().int(),

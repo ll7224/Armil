@@ -2,7 +2,7 @@
  * 模型用量计量 (Model Usage Metering)
  *
  * 职责：
- * 1. 把 Anthropic Messages / OpenAI Responses 两种协议的响应用量统一成 NormalizedUsage；
+ * 1. 把 Anthropic Messages / OpenAI Responses / Gemini generateContent 三种协议的响应用量统一成 NormalizedUsage；
  * 2. 支持非流式 JSON 与流式 SSE 两种响应，流式时边转发边累积用量；
  * 3. 按官方价格表把用量换算为「微美元」(1 USD = 1_000_000 micros) 整数金额，只用于统计。
  */
@@ -112,9 +112,30 @@ function openaiUsage(raw: Json): Partial<NormalizedUsage> {
 }
 
 /**
+ * Gemini usageMetadata：promptTokenCount 是全部提示，含隐式 / 显式缓存命中（cachedContentTokenCount）；
+ * 工具调用结果另计在 toolUsePromptTokenCount，同样按输入计价；思考 token（thoughtsTokenCount）按输出计价。
+ * Gemini 的缓存写入不按次收费（显式缓存按存储时长另计，不在单次响应里），因此写入恒为 0。
+ */
+function googleUsage(raw: Json): Partial<NormalizedUsage> {
+  const prompt = num(raw.promptTokenCount);
+  const cached = num(raw.cachedContentTokenCount) ?? 0;
+  const toolPrompt = num(raw.toolUsePromptTokenCount) ?? 0;
+  const candidates = num(raw.candidatesTokenCount);
+  const thoughts = num(raw.thoughtsTokenCount) ?? 0;
+  return {
+    // 字段不一致（缓存命中超过提示）时普通输入按 0 计，不出现负数
+    inputTokens: prompt === undefined ? undefined : Math.max(prompt - cached, 0) + toolPrompt,
+    outputTokens: candidates === undefined && prompt === undefined ? undefined : (candidates ?? 0) + thoughts,
+    cacheReadTokens: prompt === undefined ? undefined : cached,
+    cacheWriteTokens: prompt === undefined ? undefined : 0,
+  };
+}
+
+/**
  * 从一个已解析的响应 JSON 或 SSE 事件里取出用量片段。
  * Anthropic 流式：message_start 带输入与缓存用量，message_delta 带累计的输出用量（后到的覆盖先到的）。
  * OpenAI 流式：response.completed / incomplete / failed 事件的 response.usage 为最终用量。
+ * Gemini 流式：每个分片都带截至当时的累计 usageMetadata，最后一片即最终用量。
  */
 export function extractUsage(provider: ModelProvider, payload: Json): Partial<NormalizedUsage> | undefined {
   if (provider === 'anthropic') {
@@ -124,6 +145,10 @@ export function extractUsage(provider: ModelProvider, payload: Json): Partial<No
     }
     const usage = obj(payload.usage);
     return usage && anthropicUsage(usage);
+  }
+  if (provider === 'google') {
+    const usage = obj(payload.usageMetadata);
+    return usage && googleUsage(usage);
   }
   const usage = obj(obj(payload.response)?.usage) ?? obj(payload.usage);
   return usage && openaiUsage(usage);
@@ -193,12 +218,15 @@ export class UsageAccumulator {
     } catch {
       return;
     }
-    const usage = obj(payload) && extractUsage(this.provider, payload as Json);
-    if (!usage) return;
-    for (const [key, value] of Object.entries(usage) as Array<[keyof NormalizedUsage, number | undefined]>) {
-      if (value !== undefined) {
-        this.seen[key] = value;
-        this.sawUsage = true;
+    // Gemini 不带 alt=sse 的流式接口返回一个 JSON 数组，每个元素都是一个分片
+    for (const item of Array.isArray(payload) ? payload : [payload]) {
+      const usage = obj(item) && extractUsage(this.provider, item as Json);
+      if (!usage) continue;
+      for (const [key, value] of Object.entries(usage) as Array<[keyof NormalizedUsage, number | undefined]>) {
+        if (value !== undefined) {
+          this.seen[key] = value;
+          this.sawUsage = true;
+        }
       }
     }
   }

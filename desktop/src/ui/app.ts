@@ -17,7 +17,7 @@ import { deleteToken, inTauri } from '../credentials.js';
 import { buildInbox, decisionWorkItem, urgentCount } from '../inbox.js';
 import { LiveBoard, type ConnectionState } from '../live-board.js';
 import { buildTimeline, type TimelineEntry } from '../timeline.js';
-import type { BoardItem, Conversation, GateAction, LocalCli, TaskEvent, ModelProvider, ProjectSummary, ProjectUsage, PublishAgentOptions, UsageOverview, SetupChange, SetupSnapshot, WorkItemDetail } from '../types.js';
+import type { BoardItem, Conversation, GateAction, LocalCli, TaskEvent, ModelProvider, ProjectSummary, ProjectUsage, PublishAgentOptions, UsageOverview, SetupAgent, SetupChange, SetupSnapshot, WorkItemDetail } from '../types.js';
 import { agentChoiceHtml, readAgentChoice } from '../agent-choice.js';
 import { blockedPlate, clearedPlate, intakePlate, looseSheet, plate, STATUS_NAMES, taskSheet, type PlateState } from './detail.js';
 import { callsign, esc } from './dom.js';
@@ -25,6 +25,7 @@ import { ICONS } from './icons.js';
 import { navCost, usagePanel } from './usage.js';
 import { inboxStrip, miniStrip, taskStrip } from './strips.js';
 import { modelRefOptions, setupList, setupSheet, suggestProviderName, type SetupKind } from './setup.js';
+import { ENGINE_PROVIDER, PROVIDER_ENGINE, SMALL_MODEL_ENGINES, type CliEngine } from '../engines.js';
 import { discussionLog, discussionSection } from './discussion.js';
 import {projectPlans} from './project-plans.js';
 import {inspectionForm,projectSuggestions} from './project-inspection.js';
@@ -897,13 +898,13 @@ export class App {
         if (form.dataset.mode === 'create') form.querySelector<HTMLInputElement>('input[name=id]')!.value = uniqueId(preset.id, this.setupData.agents.map(agent => agent.id));
         form.querySelector<HTMLInputElement>('input[name=role]')!.value = preset.role;
         form.querySelector<HTMLInputElement>('input[name=capabilities]')!.value = preset.capabilities.join(', ');
-        engine.value = preset.id === 'classifier' ? 'direct' : provider.value === 'openai' ? 'codex' : 'claude-code';
-        if (engine.value !== 'claude-code') form.querySelector<HTMLInputElement>('input[name=smallModel]')!.value = '';
+        engine.value = preset.id === 'classifier' ? 'direct' : PROVIDER_ENGINE[provider.value as ModelProvider];
+        if (!SMALL_MODEL_ENGINES.has(engine.value as SetupAgent['engine'])) form.querySelector<HTMLInputElement>('input[name=smallModel]')!.value = '';
       }
     }
     if (target.name === 'provider') {
-      if (engine.value !== 'direct') engine.value = provider.value === 'openai' ? 'codex' : 'claude-code';
-      if (engine.value !== 'claude-code') form.querySelector<HTMLInputElement>('input[name=smallModel]')!.value = '';
+      if (engine.value !== 'direct') engine.value = PROVIDER_ENGINE[provider.value as ModelProvider];
+      if (!SMALL_MODEL_ENGINES.has(engine.value as SetupAgent['engine'])) form.querySelector<HTMLInputElement>('input[name=smallModel]')!.value = '';
       for (const option of connection.options) {
         if (!option.value) continue;
         const incompatible = option.dataset.provider !== provider.value;
@@ -919,10 +920,10 @@ export class App {
     }
     if (target.name === 'engine' || target.name === 'rolePreset') {
       const previous = modelRef.value;
-      modelRef.innerHTML = modelRefOptions(this.setupData, engine.value as 'direct' | 'claude-code' | 'codex');
+      modelRef.innerHTML = modelRefOptions(this.setupData, engine.value as SetupAgent['engine']);
       modelRef.value = previous;
       const incompatibleLegacy = previous === 'legacy' && engine.value !== 'direct' &&
-        (engine.value === 'codex' ? provider.value !== 'openai' : provider.value !== 'anthropic');
+        ENGINE_PROVIDER[engine.value as CliEngine] !== provider.value;
       if (incompatibleLegacy || modelRef.selectedOptions[0]?.disabled || modelRef.selectedIndex < 0) {
         modelRef.value = '';
         form.querySelector<HTMLElement>('[data-model-ref-status]')!.textContent = '执行引擎已更改，请重新选择兼容的供应商和模型。';
@@ -932,7 +933,7 @@ export class App {
       const legacy = modelRef.value === 'legacy';
       form.querySelector<HTMLElement>('[data-legacy-model]')!.hidden = !legacy;
       const smallSection = form.querySelector<HTMLElement>('[data-catalog-small]')!;
-      smallSection.hidden = legacy || !modelRef.value || engine.value !== 'claude-code';
+      smallSection.hidden = legacy || !modelRef.value || !SMALL_MODEL_ENGINES.has(engine.value as SetupAgent['engine']);
       const small = form.querySelector<HTMLSelectElement>('select[name=catalogSmallModel]')!;
       const oldSmall = small.value;
       let selectedConnection;
@@ -1028,7 +1029,7 @@ export class App {
       if (draft) return this.openSetup('connection', undefined, draft);
     }
     const engine = hit('[data-setup-engine]');
-    if (engine && this.setupData) return this.openSetup('agent', undefined, engineDraft(engine.dataset.setupEngine as 'claude-code' | 'codex', this.setupData));
+    if (engine && this.setupData) return this.openSetup('agent', undefined, engineDraft(engine.dataset.setupEngine as CliEngine, this.setupData));
     const recommended = hit('[data-setup-recommend]');
     if (recommended && this.setupData) {
       const draft = recommendRoles(this.setupData)[Number(recommended.dataset.setupRecommend)]?.draft;
@@ -1190,11 +1191,11 @@ export class App {
           const [connectionId, model] = JSON.parse(modelRef) as [string, string];
           const provider = this.setupData.connections.find(item => item.id === connectionId);
           if (!provider) throw new Error('供应商不存在，请刷新后重试。');
-          selected = { provider: provider.provider, model, connectionId, smallModel: value('engine') === 'claude-code' ? value('catalogSmallModel') || null : null };
+          selected = { provider: provider.provider, model, connectionId, smallModel: SMALL_MODEL_ENGINES.has(value('engine') as SetupAgent['engine']) ? value('catalogSmallModel') || null : null };
         }
         if (!selected.model) throw new Error('请填写模型 ID。');
         change = { kind, revision, ...identity, catalogSelection: true, agent: { id: value('id'), role: value('role'), capabilities: value('capabilities').split(/[,，]/).map(s => s.trim()).filter(Boolean),
-          engine: value('engine') as 'direct' | 'claude-code' | 'codex', ...selected, projects: all ? null : scope,
+          engine: value('engine') as SetupAgent['engine'], ...selected, projects: all ? null : scope,
           maxConcurrency: Number(value('maxConcurrency')) } };
       } else if (kind === 'project') {
         change = { kind, revision, ...identity, project: { id: value('id'), name: value('name'), workspaceDir: value('workspaceDir'),

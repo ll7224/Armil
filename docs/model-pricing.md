@@ -43,6 +43,26 @@
 - 按 [OpenAI Prompt caching 文档](https://developers.openai.com/api/docs/guides/prompt-caching)计费：`input_tokens` 是全部输入，普通输入 = `input_tokens - cached_tokens - cache_write_tokens`；`cache_write_tokens_details` 的 `ttl_30m_tokens`、`ttl_12h_tokens` 分别按 30 分钟、12 小时写入单价计。只有 `cache_write_tokens`、没有明细时按 30 分钟写入计；没有写入字段的旧响应写入按 0 计。
 - 同页的 `gpt-6-astra`、`gpt-6-luna` 未录入；需要时按同样方式补充。
 
+## Google Gemini
+
+来源：2026-10-30 读取 [Gemini API 官方定价页](https://ai.google.dev/gemini-api/docs/pricing)（页面标注 2026-10-28 更新），Standard 付费档、文本输入。
+
+| 模型 ID | 输入 | 输出（含思考） | 缓存读取 | 条件 |
+| --- | ---: | ---: | ---: | --- |
+| `gemini-3.1-pro-preview` | 2 | 12 | 0.2 | ≤200,000 提示长度；超过后见「长上下文档位」 |
+| `gemini-2.5-pro` | 1.25 | 10 | 0.125 | ≤200,000 提示长度；超过后见「长上下文档位」 |
+| `gemini-3-flash-preview` | 0.5 | 3 | 0.05 | — |
+| `gemini-2.5-flash` | 0.3 | 2.5 | 0.03 | — |
+| `gemini-3.5-flash-lite` | 0.3 | 2.5 | 0.03 | — |
+| `gemini-3.1-flash-lite` | 0.25 | 1.5 | 0.025 | — |
+| `gemini-2.5-flash-lite` | 0.1 | 0.4 | 0.01 | — |
+
+- 按 usageMetadata 计费：`promptTokenCount` 含缓存命中，普通输入 = `promptTokenCount - cachedContentTokenCount` + 工具结果（`toolUsePromptTokenCount`）；输出 = `candidatesTokenCount` + 思考（`thoughtsTokenCount`）。
+- Gemini 的缓存不按次收写入费，`cacheWritePerMTok` 不填。显式缓存另按存储时长收费（每百万 token 每小时），Worker 只用隐式缓存，不涉及。
+- 同页音频输入单价更高；Worker 只发文本，按文本单价录入。
+- `gemini-4-argon`、`gemini-3.8-flash`、`gemini-3.6-flash` 未录入：官方价格分别在 2026-11-30、2026-12-31 后上调，价格表不支持按日期变价。需要时按当时的官方价手动录入，调价后记得更新。
+- `gemini-3.1-pro-preview-customtools` 与 `gemini-3.1-pro-preview` 同价，需要时照抄一行。
+
 ## 缓存计费
 
 - `cacheReadPerMTok`：缓存读取单价。
@@ -57,14 +77,17 @@
 
 ## 长上下文档位
 
-价格条目可以带 `longContext`：一次请求的提示长度超过 `thresholdTokens` 时，**整次请求**（普通输入、缓存读写和输出）改用这组单价；恰好等于阈值仍按短档。提示长度按两家官方口径都计入全部输入，即普通输入 + 缓存读取 + 缓存写入。每次请求单独判断，之前的请求不受影响。没有 `longContext` 的模型在任何长度下都用同一组单价。
+价格条目可以带 `longContext`：一次请求的提示长度超过 `thresholdTokens` 时，**整次请求**（普通输入、缓存读写和输出）改用这组单价；恰好等于阈值仍按短档。提示长度按各家官方口径都计入全部输入，即普通输入 + 缓存读取 + 缓存写入。每次请求单独判断，之前的请求不受影响。没有 `longContext` 的模型在任何长度下都用同一组单价。
 
 | 模型 ID | 阈值（提示长度超过） | 输入 | 输出 | 缓存读取 | 短时写入 | 长时写入 | 来源 |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | --- |
 | `claude-haiku-5-5` | 100,000 | 0.5 | 2.5 | 0.05 | 0.625（5 分钟） | 1（1 小时） | [Anthropic 定价页](https://platform.claude.com/docs/en/about-claude/pricing)，2026-10-30 |
 | `gpt-6.1-sol` | 272,000 | 4 | 15 | 0.2 | 5（30 分钟） | 10（12 小时，推出） | [OpenAI 定价页](https://developers.openai.com/api/docs/pricing) Long 档，2026-10-30 |
 | `gpt-6.1-terra` | 272,000 | 2 | 7.5 | 0.1 | 2.5（30 分钟） | 5（12 小时，推出） | 同上 |
+| `gemini-3.1-pro-preview` | 200,000 | 4 | 18 | 0.4 | — | — | [Gemini 定价页](https://ai.google.dev/gemini-api/docs/pricing)，2026-10-30 |
+| `gemini-2.5-pro` | 200,000 | 2.5 | 15 | 0.25 | — | — | 同上 |
 
 - Anthropic：Claude 4.6 及之后的模型（Haiku 5.5 除外）在完整 1M 上下文内同价，不需要档位。Haiku 5.5 超过 100,000 token 的请求整次按高价计，即使部分是缓存命中。
 - OpenAI：定价页以「Short：≤272K / Long：>272K input tokens」区分，这里按 272,000 个输入 token 理解。Long 档表只列了 30 分钟写入；12 小时写入按同页「12 小时写入为输入价的 2.5 倍」的规则推出，与短档（输入 2 → 写入 5、输入 1 → 写入 2.5）一致。
+- Gemini：定价页以「prompts <= 200k / > 200k tokens」区分，提示长度包含缓存命中与工具结果。Flash 系列没有档位。
 - 需要为其他模型补充档位时，取官方原文数字录入并在上表注明来源；取不到的保持不分档。

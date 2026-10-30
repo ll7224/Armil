@@ -39,7 +39,7 @@ const parsePrice = value => parseTaskCenterConfig({
   projects: [{ id: 'p', name: 'P', workspaceDir: '.' }], pricing: [value],
 }, process.cwd()).pricing[0];
 
-test('example price table matches the official Claude and OpenAI prices, including long-context tiers', () => {
+test('example price table matches the official Claude, OpenAI and Gemini prices, including long-context tiers', () => {
   const raw = JSON.parse(readFileSync(new URL('../config/task-center.example.json', import.meta.url), 'utf8'));
   // 示例的 OpenAI Agent 留有待填写的模型名；这里只验证价格表及其 schema。
   const config = parseTaskCenterConfig({ projects: [{ id: 'p', name: 'P', workspaceDir: '.' }], pricing: raw.pricing }, process.cwd());
@@ -48,13 +48,25 @@ test('example price table matches the official Claude and OpenAI prices, includi
   ]);
   assert.deepEqual(rows('anthropic'), expectedPrices);
   assert.deepEqual(rows('openai'), expectedOpenAIPrices);
-  assert.equal(config.pricing.length, expectedPrices.length + expectedOpenAIPrices.length);
+  // Gemini 官方定价页（2026-10-28 更新）Standard 档文本单价；Gemini 不按次收缓存写入费
+  assert.deepEqual(rows('google'), [
+    ['gemini-3.1-pro-preview', 2, 12, 0.2, undefined, undefined],
+    ['gemini-2.5-pro', 1.25, 10, 0.125, undefined, undefined],
+    ['gemini-3-flash-preview', 0.5, 3, 0.05, undefined, undefined],
+    ['gemini-2.5-flash', 0.3, 2.5, 0.03, undefined, undefined],
+    ['gemini-3.5-flash-lite', 0.3, 2.5, 0.03, undefined, undefined],
+    ['gemini-3.1-flash-lite', 0.25, 1.5, 0.025, undefined, undefined],
+    ['gemini-2.5-flash-lite', 0.1, 0.4, 0.01, undefined, undefined],
+  ]);
+  assert.equal(config.pricing.length, expectedPrices.length + expectedOpenAIPrices.length + 7);
   // 长上下文档位：Haiku 5.5 超过 100,000；gpt-6.1 系列超过 272,000（12 小时写入按官方「输入价 2.5 倍」规则推出）
   const tiers = Object.fromEntries(config.pricing.filter(p => p.longContext).map(p => [p.model, { ...p.longContext }]));
   assert.deepEqual(tiers, {
     'claude-haiku-5-5': { thresholdTokens: 100_000, inputPerMTok: 0.5, outputPerMTok: 2.5, cacheReadPerMTok: 0.05, cacheWritePerMTok: 0.625, cacheWrite1hPerMTok: 1 },
     'gpt-6.1-sol': { thresholdTokens: 272_000, inputPerMTok: 4, outputPerMTok: 15, cacheReadPerMTok: 0.2, cacheWritePerMTok: 5, cacheWrite1hPerMTok: 10 },
     'gpt-6.1-terra': { thresholdTokens: 272_000, inputPerMTok: 2, outputPerMTok: 7.5, cacheReadPerMTok: 0.1, cacheWritePerMTok: 2.5, cacheWrite1hPerMTok: 5 },
+    'gemini-3.1-pro-preview': { thresholdTokens: 200_000, inputPerMTok: 4, outputPerMTok: 18, cacheReadPerMTok: 0.4 },
+    'gemini-2.5-pro': { thresholdTokens: 200_000, inputPerMTok: 2.5, outputPerMTok: 15, cacheReadPerMTok: 0.25 },
   });
 });
 

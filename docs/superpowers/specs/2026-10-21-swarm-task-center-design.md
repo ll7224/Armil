@@ -84,7 +84,7 @@ GitLab 的 Issue/MR/CI/CD 适配、Windows/Linux 桌面发行以及跨机器 Wor
 - **用量可计量**：响应中必须返回可信的 token 用量，否则按本条拒绝自动执行；价格表填中转的实际单价。
 - **数据外流提示**：中转方可见全部提示词、代码与 Issue 内容；配置界面须明确提示，私有仓库启用前由管理员确认。
 
-Gemini 等非原生厂商可通过核心的直连客户端用于分类/评分 Agent；不通过协议转换驱动 Claude Code / Codex 执行研发类任务，Gemini CLI 适配器留到第二期。流程验证优先使用模拟 CLI 事件流（见 D13），真实模型只用于端到端验收。
+Gemini 等非原生厂商可通过核心的直连客户端用于分类/评分 Agent；不通过协议转换驱动 Claude Code / Codex 执行研发类任务，Gemini CLI 适配器留到第二期（后续：#111 已实现 `gemini-cli` 引擎，原生搭配 Google 模型，经模型代理透传 Gemini 协议；`direct` 引擎仍不支持 Google）。流程验证优先使用模拟 CLI 事件流（见 D13），真实模型只用于端到端验收。
 
 ### D2 Agent 定义与引擎选择
 Agent 定义 = `角色 + 引擎 + 厂商 + 模型`，按角色选择引擎（例：程序员 → Claude Code，产品经理 → Codex）。只允许原生组合：`claude-code ↔ Anthropic`、`codex ↔ OpenAI`，配置加载时校验，非法组合直接报错，不做跨厂商协议转换。分类/评分等不改代码的 Agent 不启动 CLI，由核心直接调用模型 API。

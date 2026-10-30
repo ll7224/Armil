@@ -8,7 +8,7 @@
 - `pnpm start`（开发 watch 模式，热重载 `.env` 与 `config/*.json`）
 - `pnpm start:once`（单次启动）
 - `pnpm start:center`（任务中心核心，读 `config/task-center.json`，可用 `TASK_CENTER_CONFIG` 覆盖；模板见 `config/task-center.example.json`；首次启动打印一次管理员令牌）
-- `pnpm center:worker-image`（构建 Docker Worker 镜像 `agent-os-worker:latest`，内置 Claude Code、Codex 与 git / python3 / curl；`executor: "docker"` 时必需）
+- `pnpm center:worker-image`（构建 Docker Worker 镜像 `agent-os-worker:latest`，内置 Claude Code、Codex、Gemini CLI（固定版本，系统设置与工具白名单在 `docker/worker/gemini/`）与 git / python3 / curl；`executor: "docker"` 时必需）
 - `pnpm center:token rotate`（吊销全部管理员令牌并生成新令牌，核心运行中也立即生效）
 - `pnpm desktop:dev` / `pnpm desktop:build`（macOS 指挥台，Tauri 2，需要 Rust 工具链；产物在 `desktop/src-tauri/target/release/bundle/macos/`）
 - `pnpm build`（TypeScript 编译）
@@ -42,10 +42,11 @@
 - `src/cli/spawn-cli.ts` — 跨平台进程启动与终止：处理 POSIX / Windows 差异（Windows 下 `taskkill /t /f` 杀进程树）
 - `src/cli/claude-adapter.ts` — Claude Code 适配器：组装 `-p stream-json` 参数，解析工具调用与用量
 - `src/cli/codex-adapter.ts` — OpenAI Codex 适配器：组装 `exec --json` 参数，解析 thread 与 action 事件
+- `src/cli/gemini-parser.ts` — Gemini CLI `stream-json` 事件解析（有状态：累积增量回复，result 时取最后一次工具调用之后的文本为总结；warning 级 error 忽略），只供任务中心 Worker 使用
 
 ### 5. 任务中心 (`src/task-center/`，设计见 `docs/superpowers/specs/2026-10-21-swarm-task-center-design.md`，术语见 `CONTEXT.md`)
 - `src/task-center/main.ts` — 独立进程入口：加载配置、打开数据库、启动调度器与 HTTP API，不依赖飞书
-- `src/task-center/config.ts` — 任务中心配置：项目 `workspaceDir`（本机仓库）与 `repository` 至少配一个，缺本机路径时解析为 `managedSourcePath` 并标 `managedSource`；Zod 校验监听地址（非本机必须配 TLS）、数据目录、租约、全局/项目并发、阶段最大尝试次数、事件保留数与项目列表；顶层 `connections` 定义 Agent 可复用的模型连接（厂商、地址、鉴权、`apiKeyEnv`、固定请求头），Agent 用 `connectionId` 引用，校验引用与厂商一致；`pricing` 只是官方价格表、用于折算费用，`alerts` 设执行异常提醒阈值；旧配置的 `budget`、`reservation`、项目 `subscriptionMetering`、连接 `pricing` / `billing` 解析时丢弃（D21）；加载时叠加数据目录下的桌面接入覆盖，`modelEnvironment` 只把桌面托管的 Key 交给模型路由、不注入进程环境（说明见 `docs/agent-connections.md`）
+- `src/task-center/config.ts` — 任务中心配置：项目 `workspaceDir`（本机仓库）与 `repository` 至少配一个，缺本机路径时解析为 `managedSourcePath` 并标 `managedSource`；Zod 校验监听地址（非本机必须配 TLS）、数据目录、租约、全局/项目并发、阶段最大尝试次数、事件保留数与项目列表；厂商为 anthropic / openai / google，引擎 `gemini-cli` 原生搭配 google、`direct` 暂不支持 google（`DIRECT_PROVIDERS`），`smallModel` 用于 claude-code 与 gemini-cli；顶层 `connections` 定义 Agent 可复用的模型连接（厂商、地址、鉴权 `x-api-key` / `bearer` / `x-goog-api-key`、`apiKeyEnv`、固定请求头），Agent 用 `connectionId` 引用，校验引用与厂商一致；`pricing` 只是官方价格表、用于折算费用，`alerts` 设执行异常提醒阈值；旧配置的 `budget`、`reservation`、项目 `subscriptionMetering`、连接 `pricing` / `billing` 解析时丢弃（D21）；加载时叠加数据目录下的桌面接入覆盖，`modelEnvironment` 只把桌面托管的 Key 交给模型路由、不注入进程环境（说明见 `docs/agent-connections.md`）
 - `src/task-center/setup.ts` / `setup-overrides.ts` — 桌面接入：在数据目录 `desktop-setup.json`（0600、原子写入）保存连接 / Agent / 项目覆盖与桌面填写的 Key，按 ID 合并进原配置、`null` 表示清除；按配置文件元数据 + 覆盖版本做乐观并发检查；Key 不回显；项目的本机仓库路径可留空（由核心自动克隆，覆盖层写 `null` 清除原路径）；已有任务或收录记录的项目不能改仓库与工作区（本机路径与自动克隆互换也算）；关闭 Issue 收录保留原规则；只支持 GitHub HTTPS 仓库；保存后须重启核心生效
 - `src/task-center/db.ts` — SQLite（`node:sqlite`）连接与只追加的编号迁移，迁移前自动 `VACUUM INTO` 备份
 - `src/task-center/store.ts` — 工作项、阶段任务与越界请求存储（批准后阶段重新就绪、拒绝后任务失败，决定早于暂停也能生效；CI / 测试失败按工作项累计修复轮次退回研发，达上限开 repair 请求；门禁审批按对象版本作废旧审批，批准 / 要求修改 / 拒绝 / 停止决定阶段去向；产品阶段只按当前尝试的产物决定去向，方案批准即完成阶段并记为工作项的已批准方案）：条件更新原子认领、续租、按持有者完成/失败并推进下一阶段；状态变更与事件同事务写入，提交后通知订阅者，提供一致性快照
@@ -60,7 +61,7 @@
 - `src/task-center/docker.ts` — Docker 命令行封装：运行时与镜像自检、带标签后台启动容器、跟随日志、按标签查找
 - `src/task-center/git-workspace.ts` — Worker 工作区：项目裸镜像（无远端凭证）+ 每次尝试独立 worktree，同一工作项共用分支 `agent-os/<id>`；同步镜像前调用可选的源仓库刷新
 - `src/task-center/repository-source.ts` — 自动克隆（#112）：项目不配 `workspaceDir` 时，核心用 GitHub App 把仓库全部分支拉进数据目录 `sources/<id>.git`（裸仓库、无远端配置，令牌只经环境变量），HEAD 指向目标分支；启动时先拉一次，之后每次同步镜像前拉取，同一项目串行；拿它当「本机仓库」交给 `GitWorkspaces`，下游不变
-- `src/task-center/worker-command.ts` — 容器内 CLI 命令与环境：Claude Code 用 dontAsk + 工具白名单、Codex 用沙箱模式（工具命令允许联网，以便经依赖代理装依赖，网络边界仍由内部网络与代理白名单保证），均不使用跳过权限的参数；只注入代理地址与临时令牌。Claude Code 的各档位模型、子代理与后台小模型由 `executor.ts` 的 `claudeCodeModelEnv` 固定为 Agent 的 `model` / `smallModel`，不会请求价格表外的内置默认模型
+- `src/task-center/worker-command.ts` — 容器内 CLI 命令与环境：Claude Code 用 dontAsk + 工具白名单、Codex 用沙箱模式（工具命令允许联网，以便经依赖代理装依赖，网络边界仍由内部网络与代理白名单保证），均不使用跳过权限的参数；只注入代理地址与临时令牌。Claude Code 的各档位模型、子代理与后台小模型由 `executor.ts` 的 `claudeCodeModelEnv` 固定为 Agent 的 `model` / `smallModel`，不会请求价格表外的内置默认模型。Gemini CLI 用 `-p --output-format stream-json --approval-mode default --skip-trust`（非交互默认拒绝，镜像 `/etc/gemini-cli/policies` 的管理员策略放行读写改、查找搜索与命令，不放行网页工具）；`GOOGLE_GEMINI_BASE_URL` 指向代理、临时令牌放 `GEMINI_API_KEY`，`geminiModelEnv` 经 `AGENT_OS_GEMINI_MODEL` / `AGENT_OS_GEMINI_SMALL_MODEL` 让镜像系统设置的 `customOverrides` 把全部内置别名固定为 Agent 的模型；系统设置关闭使用统计、遥测与自动更新，优先级高于仓库内 `.gemini`
 - `src/task-center/docker-executor.ts` — Docker 执行器：每次尝试一个带 `agent-os.attempt` 标签的容器，日志落盘并解析事件；停机时脱离容器，重启后接回或按退出码与提交回填；Codex Worker 加 `--security-opt seccomp=docker/worker/seccomp-codex.json`（Docker 默认规则 + 只放行 bwrap 所需的 `clone` / `unshare` / `mount` / `umount2` / `pivot_root`），Claude Code Worker 保持 Docker 默认规则
 - `src/task-center/gateway.ts` — Worker 网关：确保 `--internal` 内部网络与网关容器，网关只把模型代理、依赖代理两个端口转发到宿主机
 - `src/task-center/egress-proxy.ts` — 依赖代理：HTTP 正向代理（含 CONNECT），按项目白名单与已批准主机放行，拒绝时记录并开网络越界请求、暂停阶段；提供 Agent 越界申请接口
@@ -71,8 +72,8 @@
 - `src/task-center/release-gate.ts` — 发布门禁与核验（core 引擎）：审批绑定合并提交 + 环境 + 流水线配置；先落「准备触发」记录再 workflow_dispatch，按记录找回运行并轮询核验，重启或重复执行都不再触发
 - `src/task-center/workflow-triggers.ts` — 发布闸门检查：解析工作流顶层 `on:`，发布工作流只能 workflow_dispatch，仓库里不能有推送即发布的工作流
 - `src/task-center/code-host.ts` — 代码平台适配器：平台中立接口（含 Issue 增量读取、仓库稳定 id、用户角色）+ GitHub App 实现（JWT 换仓库级安装令牌，令牌经环境变量注入 git，不进命令行与仓库配置）
-- `src/task-center/model-proxy.ts` — 模型代理（独立端口）：按执行尝试签发临时令牌，剥离客户端凭证并注入真实 Key（令牌绑定了 Agent 连接时只走该连接，否则走项目上游；按上游的 `auth` 用 `x-api-key` 或 Bearer，并附上 `headers` 里的固定请求头，以接入中转），透传 Anthropic Messages / OpenAI Responses（含 SSE）；准入只看配置（Key、模型是否在本次尝试允许的目录内），不因费用、价格或预算拒绝；按官方价折算费用记账（无单价或无用量记为未知），记账后通知执行异常提醒检查；上游 429 通知调度器（CLI 重试后仍失败才转待人处理）（D21）
-- `src/task-center/model-usage.ts` — 用量计量：统一两种协议的 usage（JSON 与流式累积），按官方价格表换算微美元；OpenAI 的缓存写入（`cache_write_tokens`，30 分钟 / 12 小时明细）从普通输入中拆出，与 Anthropic 5 分钟 / 1 小时写入共用 `cacheWritePerMTok` / `cacheWrite1hPerMTok`；价格条目可带 `longContext`（`thresholdTokens` + 一组单价），提示长度（普通输入 + 缓存读写）超过阈值时整次请求按长档计价（#93）
+- `src/task-center/model-proxy.ts` — 模型代理（独立端口）：按执行尝试签发临时令牌，剥离客户端凭证并注入真实 Key（令牌绑定了 Agent 连接时只走该连接，否则走项目上游；按上游的 `auth` 用 `x-api-key` 或 Bearer，并附上 `headers` 里的固定请求头，以接入中转），透传 Anthropic Messages / OpenAI Responses / Gemini generateContent（含 SSE；Gemini 路由 `/google/v1beta/models/<模型>:<方法>` 从路径取模型，令牌可用 `x-goog-api-key`，查询参数里的 `key` 一律去掉）；准入只看配置（Key、模型是否在本次尝试允许的目录内），不因费用、价格或预算拒绝；按官方价折算费用记账（无单价或无用量记为未知），记账后通知执行异常提醒检查；上游 429 通知调度器（CLI 重试后仍失败才转待人处理）（D21）
+- `src/task-center/model-usage.ts` — 用量计量：统一三种协议的 usage（JSON、SSE 与 Gemini 的 JSON 数组流式累积；Gemini 普通输入 = 提示 − 缓存命中 + 工具结果，输出含思考，缓存写入为 0），按官方价格表换算微美元；OpenAI 的缓存写入（`cache_write_tokens`，30 分钟 / 12 小时明细）从普通输入中拆出，与 Anthropic 5 分钟 / 1 小时写入共用 `cacheWritePerMTok` / `cacheWrite1hPerMTok`；价格条目可带 `longContext`（`thresholdTokens` + 一组单价），提示长度（普通输入 + 缓存读写）超过阈值时整次请求按长档计价（#93）
 - `src/task-center/usage-ledger.ts` — 用量账本（只统计、不限额，D21）：`model_usage` 记录每次调用的 token、供应商、项目、阶段与尝试，费用按官方价折算；无单价或无用量时 `cost_micros` 为 NULL（不是 $0），合计分「按官方价折算」与「费用未知」，并给出全部调用的 token 合计；`overview` 给出所有项目合计与各项目合计（`GET /api/v1/usage`）；提供单次尝试合计
 - `src/task-center/usage-alerts.ts` — 执行异常提醒：单次尝试按官方价超过 `alerts.attemptCostUsd`，或含费用未知调用且 token 超过 `alerts.attemptTokens` 时记一条 `attempt.usage_alert`（每次尝试最多一次，`usage_alerts` 表去重），只提醒、不中止执行
 - `src/task-center/model-settlement.ts` — 模型代理与供应商诊断共用的结算：按官方价折算并记账，成功缺用量或中断前无用量记为未知，上游错误无用量记 $0
@@ -91,7 +92,7 @@
 - `scripts/acceptance/invariants.ts` / `audit.ts` — 事后审计：回放认领事件、核对外部操作与通知，查询 GitHub 上每个工作项分支的 PR 数与发布工作流运行次数
 
 ### 6. 偃师桌面端 (`desktop/`，Tauri 2，pnpm workspace 包 `agent-os-desktop`；产品事实见 `desktop/PRODUCT.md`，视觉系统见 `desktop/DESIGN.md`)
-- `desktop/src-tauri/src/lib.rs` — Rust 外壳：`save_token` / `load_token` / `delete_token` 读写 macOS 钥匙串（服务名 `agent-os.task-center`，账户为核心地址），`detect_local_cli`（`local_cli.rs`）查找本机 `claude` / `codex` 并按白名单读取 `~/.claude/settings.json`、`~/.codex/config.toml` 中的非机密项（地址、凭证种类、Key 变量名、模型、协议），凭证的值不出 Rust、含凭证的地址与额外请求头整项不导入；注册 deep-link 插件，`tauri.conf.json` 声明 `agent-os` 协议（打包后写入 Info.plist，`tauri dev` 下 macOS 不会路由该协议）
+- `desktop/src-tauri/src/lib.rs` — Rust 外壳：`save_token` / `load_token` / `delete_token` 读写 macOS 钥匙串（服务名 `agent-os.task-center`，账户为核心地址），`detect_local_cli`（`local_cli.rs`）查找本机 `claude` / `codex` / `gemini` 并按白名单读取 `~/.claude/settings.json`、`~/.codex/config.toml`、`~/.gemini/settings.json`（只取鉴权方式与模型名）中的非机密项（地址、凭证种类、Key 变量名、模型、协议），凭证的值不出 Rust、含凭证的地址与额外请求头整项不导入；注册 deep-link 插件，`tauri.conf.json` 声明 `agent-os` 协议（打包后写入 Info.plist，`tauri dev` 下 macOS 不会路由该协议）
 - `desktop/src/credentials.ts` — 令牌只进钥匙串（浏览器调试时只留内存），核心地址存 localStorage
 - `desktop/src/api.ts` — 核心管理 API 客户端（Bearer 令牌）：健康检查、项目、快照、工作项详情与事件历史、用量、发布工作项与各类决定、接入配置读写与仓库访问检查
 - `desktop/src/sse.ts` — 用 fetch 读 SSE（EventSource 不能带 Authorization 头）与增量帧解析
@@ -105,6 +106,7 @@
 - `desktop/src/inbox.ts` — 待我决定的分组纯函数：门禁 → 越界请求 → 待澄清 → 执行受阻（待人处理却没有可作出的决定）→ 影子模式 → 建议区
 - `desktop/src/main.ts` — 入口：有令牌进主界面，否则连接画面；深链接在主界面就绪前先记下
 - `desktop/src/ui/app.ts` — 主界面（三栏：导航与项目 / 进程单架 / 展开的进程单）：实时数据驱动、按区域重画（放行板只在所代表的决定变化时重画，不冲掉正在填写的内容）、进程单换槽的 FLIP 动画、⌘N 新建、⌘K 跳转、窄于 760px 的紧凑模式（单栏、放行板只读）
+- `desktop/src/engines.ts` — 执行引擎与模型厂商的对应关系（纯数据），与核心 `NATIVE_ENGINE_PROVIDER` / `DIRECT_PROVIDERS` 保持一致
 - `desktop/src/local-setup.ts` — 本机 CLI 导入与按角色推荐（纯函数）：检测结果 → 连接与 Agent 草稿及注意事项（别名 / 未定价模型、账号登录、Chat 协议不能导入）；为未被承担的能力推荐角色，模型优先取连接目录，其次按系列取官方价格表中最新版本
 - `desktop/src/ui/setup.ts` — 「接入」页：模型连接、Agent、项目的列表与表单（Key 用密码框、不显示已保存的值，也可只填核心环境变量名），本机 CLI 检测与「导入为连接」、建议补充的角色，草稿预填与注意事项，配置变更后提示「待重启生效」
 - `desktop/src/ui/usage.ts` — 侧栏用量（纯函数）：项目列表每个项目名旁显示该项目费用（有费用未知的调用时加「+」）；底部面板随所选项目显示费用、Token 与缓存率（缓存读取 ÷ 全部输入），「全部项目」为合计

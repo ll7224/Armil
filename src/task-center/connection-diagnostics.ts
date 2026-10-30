@@ -98,6 +98,7 @@ export class ConnectionDiagnostics {
   }
 
   private async catalog(connection: ModelConnection, apiKey: string, allPages: boolean, parent: AbortSignal): Promise<ConnectionDiagnosticsResult> {
+    if (connection.provider === 'google') return this.googleCatalog(connection, apiKey, allPages, parent);
     const start = Date.now(); const signal = AbortSignal.any([parent, AbortSignal.timeout(this.deps.timeoutMs ?? 15_000)]);
     const ids = new Set<string>(); const cursors = new Set<string>(); let after: string | undefined;
     for (let page = 0; page < 5; page++) {
@@ -124,6 +125,39 @@ export class ConnectionDiagnostics {
     return { ok: true, kind: 'ok', message: '已获取部分模型，列表被截断；仍可手填模型 ID', latencyMs: Date.now() - start, models: [...ids].slice(0, 500), truncated: true };
   }
 
+  /**
+   * Gemini 模型列表：GET /v1beta/models，按 nextPageToken 翻页，只保留支持 generateContent 的模型，
+   * 名称去掉 models/ 前缀（与 Gemini CLI 的 --model 一致）。
+   */
+  private async googleCatalog(connection: ModelConnection, apiKey: string, allPages: boolean, parent: AbortSignal): Promise<ConnectionDiagnosticsResult> {
+    const start = Date.now(); const signal = AbortSignal.any([parent, AbortSignal.timeout(this.deps.timeoutMs ?? 15_000)]);
+    const ids = new Set<string>(); const tokens = new Set<string>(); let pageToken: string | undefined;
+    for (let page = 0; page < 5; page++) {
+      let response: Response;
+      try {
+        const query = `?pageSize=1000${pageToken ? `&pageToken=${encodeURIComponent(pageToken)}` : ''}`;
+        response = await (this.deps.fetchImpl ?? fetch)(upstreamUrl(connection.baseUrl ?? DEFAULT_PROVIDER_BASE_URLS.google, '/v1beta/models', query),
+          { method: 'GET', headers: this.headers(connection, apiKey), signal, redirect: 'error' });
+      } catch { return { ok: false, ...networkMessage(signal), latencyMs: Date.now() - start }; }
+      if (!response.ok) { await response.body?.cancel().catch(() => {}); return { ok: false, ...statusMessage(response.status), status: response.status, latencyMs: Date.now() - start }; }
+      try {
+        const payload = JSON.parse(await readLimited(response, 512_000)) as { models?: Array<{ name?: unknown; supportedGenerationMethods?: unknown }>; nextPageToken?: unknown };
+        if (!Array.isArray(payload.models)) throw new Error('invalid models');
+        for (const item of payload.models) {
+          const methods = Array.isArray(item?.supportedGenerationMethods) ? item.supportedGenerationMethods : undefined;
+          if (methods && !methods.includes('generateContent')) continue;
+          const id = typeof item?.name === 'string' ? item.name.trim().replace(/^models\//, '') : '';
+          if (id && id.length <= 200 && !/[\u0000-\u001f\u007f]/.test(id) && !id.includes(apiKey)) ids.add(id);
+        }
+        const next = typeof payload.nextPageToken === 'string' && payload.nextPageToken && !payload.nextPageToken.includes(apiKey) ? payload.nextPageToken : undefined;
+        if (!allPages || !next || ids.size >= 500 || tokens.has(next)) return { ok: true, kind: 'ok', message: allPages ? `获取到 ${Math.min(ids.size, 500)} 个模型；${next || ids.size > 500 ? '列表已截断，可手填其他模型；' : ''}尚未验证推理能力` : '模型列表接口可访问，鉴权已接受；具体模型请另行测试',
+          latencyMs: Date.now() - start, status: response.status, ...(allPages ? { models: [...ids].slice(0, 500), truncated: Boolean(next) || ids.size > 500 } : {}) };
+        tokens.add(next); pageToken = next;
+      } catch { return { ok: false, kind: signal.aborted ? 'timeout' : 'protocol', message: '上游模型列表响应无效、过大或读取超时；可手填模型后测试', latencyMs: Date.now() - start, status: response.status }; }
+    }
+    return { ok: true, kind: 'ok', message: '已获取部分模型，列表被截断；仍可手填模型 ID', latencyMs: Date.now() - start, models: [...ids].slice(0, 500), truncated: true };
+  }
+
   /** 最小非流式推理：只统计用量，费用按官方价折算（模型不在官方表中时记为未知），不预留、不封禁（D21） */
   private async probe(connection: ModelConnection, apiKey: string, projectId: string, model: string, parent: AbortSignal, connectionId?: string): Promise<ModelProbeResult> {
     const start = Date.now(); const base = { model, latencyMs: 0 };
@@ -131,14 +165,20 @@ export class ConnectionDiagnostics {
     if (model.includes(apiKey)) return { ...base, model: '(无效模型 ID)', ok: false, kind: 'protocol', message: '模型 ID 包含凭证，请检查输入' };
     const price = this.deps.config.pricing.find(item => item.provider === connection.provider && item.model === model);
     const anthropic = connection.provider === 'anthropic';
+    const google = connection.provider === 'google';
+    // Gemini 的模型名写在路径里，只接受常见字符，避免拼出别的上游路径
+    if (google && !/^[A-Za-z0-9][A-Za-z0-9._-]*$/.test(model)) return { ...base, ok: false, kind: 'protocol', message: '模型 ID 只能包含字母、数字、点、下划线和连字符' };
+    // Gemini 思考模型的思考 token 也占输出上限，给足余量，避免没有文本回复
     const body = JSON.stringify(anthropic ? { model, max_tokens: 16, messages: [{ role: 'user', content: 'Reply only OK.' }] }
-      : { model, max_output_tokens: 256, input: 'Reply only OK.' });
+      : google ? { contents: [{ role: 'user', parts: [{ text: 'Reply only OK.' }] }], generationConfig: { maxOutputTokens: 1024 } }
+        : { model, max_output_tokens: 256, input: 'Reply only OK.' });
+    const path = anthropic ? '/v1/messages' : google ? `/v1beta/models/${model}:generateContent` : '/responses';
     const signal = AbortSignal.any([parent, AbortSignal.timeout(this.deps.timeoutMs ?? 35_000)]);
     const record = { projectId, ...(connectionId ? { connectionId } : {}), provider: connection.provider, model };
     const cost = (micros: number | null) => micros === null ? {} : { costUsd: microsToUsd(micros) };
     let response: Response;
     try {
-      response = await (this.deps.fetchImpl ?? fetch)(upstreamUrl(connection.baseUrl ?? DEFAULT_PROVIDER_BASE_URLS[connection.provider], anthropic ? '/v1/messages' : '/responses', ''),
+      response = await (this.deps.fetchImpl ?? fetch)(upstreamUrl(connection.baseUrl ?? DEFAULT_PROVIDER_BASE_URLS[connection.provider], path, ''),
         { method: 'POST', headers: this.headers(connection, apiKey), body, signal, redirect: 'error' });
     } catch {
       // fetch 拒绝不能证明请求未到达上游；记一条中断的调用，便于核对
@@ -152,8 +192,9 @@ export class ConnectionDiagnostics {
     const measuredUsage = completed ? meter.finish() : meter.current();
     const tokenCount = (value: unknown) => typeof value === 'number' && Number.isSafeInteger(value) && value >= 0;
     // 空 usage 或缺失必需计数不能被累积器的默认零值误判为有用量。
-    const usage = completed && (!tokenCount(payload?.usage?.input_tokens) || !tokenCount(payload?.usage?.output_tokens)
-      || !measuredUsage || !Object.values(measuredUsage).every(tokenCount)) ? undefined : measuredUsage;
+    const reported = google ? tokenCount(payload?.usageMetadata?.promptTokenCount)
+      : tokenCount(payload?.usage?.input_tokens) && tokenCount(payload?.usage?.output_tokens);
+    const usage = completed && (!reported || !measuredUsage || !Object.values(measuredUsage).every(tokenCount)) ? undefined : measuredUsage;
     const settlement = settleModelCall(this.deps.ledger, { record: { ...record, statusCode: response.status }, price, usage, completed });
     const measured = { ...base, latencyMs: Date.now() - start, status: response.status, ...cost(settlement.costMicros), metering: settlement.metering,
       ...(usage ? { usage: { inputTokens: usage.inputTokens, outputTokens: usage.outputTokens, cacheReadTokens: usage.cacheReadTokens, cacheWriteTokens: usage.cacheWriteTokens } } : {}) };
@@ -162,6 +203,8 @@ export class ConnectionDiagnostics {
     let valid = false;
     try {
       valid = anthropic ? payload?.type === 'message' && payload.stop_reason !== 'max_tokens' && payload.content?.some((item: { type: string; text?: string }) => item.type === 'text' && item.text?.trim())
+        : google ? payload?.candidates?.some((candidate: { finishReason?: string; content?: { parts?: Array<{ text?: string; thought?: boolean }> } }) =>
+          candidate.finishReason !== 'MAX_TOKENS' && candidate.content?.parts?.some(part => !part.thought && part.text?.trim()))
         : payload?.object === 'response' && payload.status === 'completed' && payload.output?.some((item: { type: string; content?: Array<{ type: string; text?: string }> }) => item.type === 'message' && item.content?.some(text => text.type === 'output_text' && text.text?.trim()));
     } catch { /* 非协议响应 */ }
     if (!valid) return { ...measured, ok: false, kind: 'protocol', message: '没有有效的协议文本回复（可能输出额度不足）；未能确认该模型可用' };

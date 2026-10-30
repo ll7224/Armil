@@ -1,5 +1,6 @@
 /** 接入配置：沿用进程单与纸面表单，不把核心地址与模型连接混为一谈。 */
 import type { LocalCli, ModelProvider, SetupAgent, SetupConnection, SetupProject, SetupSnapshot } from '../types.js';
+import { ENGINE_NAMES, ENGINE_PROVIDER, SMALL_MODEL_ENGINES, engineAccepts } from '../engines.js';
 import { localImport, recommendRoles, modelsForConnection, ROLE_PRESETS, type AgentDraft, type ConnectionDraft, type SetupDraft } from '../local-setup.js';
 import { diagnosticsRows } from '../connection-diagnostics.js';
 import { esc } from './dom.js';
@@ -66,7 +67,7 @@ export function setupList(data: SetupSnapshot | undefined, local: LocalCli[] | u
 
 /** 检测结果的一行：能导入的给「导入为连接」，只有程序的给「按此引擎配置」 */
 function scanRow(cli: LocalCli, data: SetupSnapshot): string {
-  const name = cli.engine === 'claude-code' ? 'Claude Code' : 'Codex';
+  const name = ENGINE_NAMES[cli.engine];
   const found = cli.path ? `已发现 · ${esc(cli.path)}` : '未发现程序';
   const proposal = localImport(cli, data);
   let action = '';
@@ -101,10 +102,10 @@ function connectionFields(data: SetupSnapshot, existing?: SetupConnection, draft
   const upgradeModels = [...new Set([...selected, ...referenced.flatMap(agent => [agent.model, ...(agent.smallModel ? [agent.smallModel] : [])])])];
   return `<p class="setup-lead">为 Agent 指定一个官方 API 或兼容中转。</p>
     ${field('供应商名称', text('name', existing?.name ?? existing?.id ?? providerNameFromUrl(draft?.baseUrl ?? ''), 'required maxlength="200" placeholder="如我的模型中转"'))}
-    ${field('接口类型', `<select name="provider"><option value="anthropic"${select('anthropic', c?.provider)}>Anthropic 兼容</option><option value="openai"${select('openai', c?.provider)}>OpenAI 兼容</option></select>`)}
+    ${field('接口类型', `<select name="provider"><option value="anthropic"${select('anthropic', c?.provider)}>Anthropic 兼容</option><option value="openai"${select('openai', c?.provider)}>OpenAI 兼容</option><option value="google"${select('google', c?.provider)}>Gemini 兼容</option></select>`)}
     ${field('供应商状态', `<select name="providerEnabled"><option value="true"${select('true', String(existing?.enabled !== false))}>启用</option><option value="false"${select('false', String(existing?.enabled !== false))}>停用</option></select>`, '停用在重启核心后阻止新尝试，不会中止已在途的尝试。')}
-    ${field('上游地址（可选）', text('baseUrl', c?.baseUrl, 'type="url" placeholder="留空使用官方地址"'), 'Anthropic 地址不带末尾 /v1；OpenAI 通常包含 /v1。中转方可以看到提示词和项目代码。')}
-    ${field('鉴权方式', `<select name="auth"><option value="">按厂商默认</option><option value="bearer"${select('bearer', c?.auth)}>Bearer</option><option value="x-api-key"${select('x-api-key', c?.auth)}>x-api-key</option></select>`)}
+    ${field('上游地址（可选）', text('baseUrl', c?.baseUrl, 'type="url" placeholder="留空使用官方地址"'), 'Anthropic 地址不带末尾 /v1；OpenAI 通常包含 /v1；Gemini 不带版本号（如 https://generativelanguage.googleapis.com）。中转方可以看到提示词和项目代码。')}
+    ${field('鉴权方式', `<select name="auth"><option value="">按厂商默认</option><option value="bearer"${select('bearer', c?.auth)}>Bearer</option><option value="x-api-key"${select('x-api-key', c?.auth)}>x-api-key</option><option value="x-goog-api-key"${select('x-goog-api-key', c?.auth)}>x-goog-api-key</option></select>`)}
     ${field(existing?.keyConfigured ? '替换 API Key（可选）' : 'API Key', '<input type="password" name="apiKey" autocomplete="new-password" placeholder="不显示已保存的 Key">', '新 Key 只存核心主机的受限文件；留空保留已配置的 Key。')}
     ${field('核心环境变量名（可选）', text('apiKeyEnv', existing ? (existing.keySource === 'environment' ? existing.apiKeyEnv : '') : draft?.apiKeyEnv, 'placeholder="已有环境变量时填写"'), '也可以不输入 Key，直接引用核心主机已有的环境变量。')}
     <section class="setup-diagnostics" aria-label="连接与模型检测">
@@ -136,7 +137,7 @@ export function modelRefOptions(data: SetupSnapshot, engine: SetupAgent['engine'
     const label = duplicate ? `${name} · ${host}` : name;
     const models = [...(c.enabledModels ?? [])];
     if (selected?.connectionId === c.id && !models.includes(selected.model)) models.push(selected.model);
-    const compatible = engine === 'direct' || (engine === 'codex' ? c.provider === 'openai' : c.provider === 'anthropic');
+    const compatible = engineAccepts(engine, c.provider);
     return `<optgroup label="${esc(label)}">${models.map(model => {
       const value = JSON.stringify([c.id, model]);
       const current = selected?.connectionId === c.id && selected.model === model;
@@ -151,7 +152,7 @@ export function modelRefOptions(data: SetupSnapshot, engine: SetupAgent['engine'
 function agentFields(existing: SetupAgent | undefined, data: SetupSnapshot, draft?: AgentDraft): string {
   const a = existing ?? draft;
   const engine = a?.engine ?? 'direct';
-  const provider: ModelProvider = a?.provider ?? (engine === 'codex' ? 'openai' : 'anthropic');
+  const provider: ModelProvider = a?.provider ?? (engine === 'direct' ? 'anthropic' : ENGINE_PROVIDER[engine]);
   const role = a?.role ?? '';
   const capabilities = a?.capabilities.join(', ') ?? '';
   const projects = data.projects.map(p => `<label class="setup-check"><input type="checkbox" name="projectScope" value="${esc(p.id)}"${checked(existing?.projects?.includes(p.id) ?? false)}> ${esc(p.name)}</label>`).join('');
@@ -164,15 +165,15 @@ function agentFields(existing: SetupAgent | undefined, data: SetupSnapshot, draf
     ${field('角色预设', `<select name="rolePreset"><option value="">自定义 / 保持当前设置</option>${ROLE_PRESETS.map(p => `<option value="${p.id}">${p.role}</option>`).join('')}</select>`, '选择后可继续调整角色、能力和引擎。')}
     ${field('角色', text('role', role, 'required placeholder="如程序员"'))}
     ${field('能力', text('capabilities', capabilities, 'required placeholder="develop, test"'), '用逗号分隔，例如 classify、score、develop、test、report、product。')}
-    ${field('执行引擎', `<select name="engine"><option value="direct"${select('direct', engine)}>核心直连</option><option value="claude-code"${select('claude-code', engine)}>Claude Code</option><option value="codex"${select('codex', engine)}>Codex</option></select>`)}
+    ${field('执行引擎', `<select name="engine"><option value="direct"${select('direct', engine)}>核心直连</option><option value="claude-code"${select('claude-code', engine)}>Claude Code</option><option value="codex"${select('codex', engine)}>Codex</option><option value="gemini-cli"${select('gemini-cli', engine)}>Gemini CLI</option></select>`)}
     ${field('供应商 / 模型', `<select name="modelRef">${modelRefOptions(data, engine, ref).replace('value="legacy"', `value="legacy"${!modern && a?.model && (existing || !a.connectionId) ? ' selected' : ''}`)}</select>`, '未定价模型可保存，补齐费用规则后才能执行。')}
     <p class="setup-note" data-model-ref-status role="status"></p>
     <div data-legacy-model${modern || !a?.model || (!existing && a?.connectionId) ? ' hidden' : ''}>
-    ${field('接口类型', `<select name="provider"><option value="anthropic"${select('anthropic', provider)}>Anthropic</option><option value="openai"${select('openai', provider)}>OpenAI</option></select>`)}
+    ${field('接口类型', `<select name="provider"><option value="anthropic"${select('anthropic', provider)}>Anthropic</option><option value="openai"${select('openai', provider)}>OpenAI</option><option value="google"${select('google', provider)}>Gemini</option></select>`)}
     ${field('旧版连接', `<select name="connectionId"><option value="">沿用项目级上游</option>${data.connections.filter(c => c.enabledModels === undefined && c.id === existing?.connectionId).map(c => `<option value="${esc(c.id)}" data-provider="${c.provider}"${c.provider !== provider ? ' hidden disabled' : ''}${select(c.id, a?.connectionId)}>${esc(c.name ?? c.id)} · ${esc(c.provider)}${c.enabled === false ? '（已停用）' : ''}${c.keyConfigured ? '' : '（缺少 Key）'}</option>`).join('')}</select>`, '旧绑定可继续使用；新绑定请先升级供应商目录。')}
     ${field('模型', `${text('model', a?.model, 'list="setup-models" placeholder="输入价格表中的模型 ID"')}<datalist id="setup-models">${models.map(model => `<option value="${esc(model)}"></option>`).join('')}</datalist>`)}
-    ${field('小模型（可选）', text('smallModel', a?.smallModel, 'list="setup-models"'), '仅 Claude Code 使用；留空沿用主模型。')}</div>
-    <div data-catalog-small${modern && engine === 'claude-code' ? '' : ' hidden'}>${field('小模型（可选）', `<select name="catalogSmallModel"><option value="">沿用主模型</option>${[...new Set([...(connection?.enabledModels ?? []), ...(a?.smallModel ? [a.smallModel] : [])])].map(model => `<option value="${esc(model)}"${select(model, a?.smallModel)}>${esc(model)}${!connection?.enabledModels?.includes(model) ? ' · 不可用' : ''}</option>`).join('')}</select>`, '仅 Claude Code 使用。')}</div>
+    ${field('小模型（可选）', text('smallModel', a?.smallModel, 'list="setup-models"'), '仅 Claude Code 与 Gemini CLI 使用；留空沿用主模型。')}</div>
+    <div data-catalog-small${modern && SMALL_MODEL_ENGINES.has(engine) ? '' : ' hidden'}>${field('小模型（可选）', `<select name="catalogSmallModel"><option value="">沿用主模型</option>${[...new Set([...(connection?.enabledModels ?? []), ...(a?.smallModel ? [a.smallModel] : [])])].map(model => `<option value="${esc(model)}"${select(model, a?.smallModel)}>${esc(model)}${!connection?.enabledModels?.includes(model) ? ' · 不可用' : ''}</option>`).join('')}</select>`, '仅 Claude Code 与 Gemini CLI 使用。')}</div>
     ${field('最大并发', text('maxConcurrency', String(existing?.maxConcurrency ?? 1), 'type="number" min="1" max="100" required'))}
     <fieldset class="setup-scope"><legend>参与项目</legend><label class="setup-check"><input type="checkbox" name="allProjects"${checked(!existing?.projects)}> 按连接允许的全部项目</label><div class="setup-project-options">${projects}</div></fieldset>`;
 }

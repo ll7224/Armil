@@ -40,8 +40,8 @@
 
 ## 连接规则
 
-- `provider` 必须和 Agent 厂商一致。连接 ID 必须唯一；重复、引用不存在的连接、厂商不匹配或在连接中填写未知字段会在启动校验时报错。支持的厂商是 `anthropic` 和 `openai`。
-- `baseUrl` 可省略以使用厂商官方地址；Anthropic 地址不带 `/v1`，OpenAI 地址带 `/v1`。地址不能包含用户名、密码、查询参数或片段。`auth` 可选 `x-api-key` 或 `bearer`，缺省按厂商协议。`headers` 只能放非机密固定路由头，不能覆盖鉴权、请求体或连接头。第三方中转可看到提示词和项目代码，使用私有仓库前请确认数据外流范围。
+- `provider` 必须和 Agent 厂商一致。连接 ID 必须唯一；重复、引用不存在的连接、厂商不匹配或在连接中填写未知字段会在启动校验时报错。支持的厂商是 `anthropic`、`openai` 和 `google`（Gemini）。
+- `baseUrl` 可省略以使用厂商官方地址；Anthropic 地址不带 `/v1`，OpenAI 地址带 `/v1`，Gemini 地址不带版本号（官方为 `https://generativelanguage.googleapis.com`）。地址不能包含用户名、密码、查询参数或片段。`auth` 可选 `x-api-key`、`bearer` 或 `x-goog-api-key`，缺省按厂商协议（Gemini 为 `x-goog-api-key`）。`headers` 只能放非机密固定路由头，不能覆盖鉴权、请求体或连接头。第三方中转可看到提示词和项目代码，使用私有仓库前请确认数据外流范围。
 - 费用只按全局 `pricing`（厂商官方单价）折算，不按中转价换算；连接不再有自己的单价，旧配置里的连接 `pricing`、`billing` 读取时忽略。模型不在官方价格表中也能配置和执行，费用记为未知。
 - `models` 是可选的已选模型 ID 数组（最多 500 个），供桌面添加 Agent 时推荐。它不是运行时白名单。
 - `enabledModels` 是显式启用目录：空数组表示不开放模型；缺少字段表示继续使用旧版目录规则，不把旧 `models` 变成白名单。启用目录后的尝试只允许该 Agent 已选择的主模型和小模型。`enabled` 缺省为 true；停用或取消被引用模型后，绑定保留但新尝试受阻。
@@ -51,6 +51,22 @@
 - 核心重启后接回运行中的 Worker 时，继续使用该次尝试原来的连接地址、鉴权方式与环境变量名；Key 值只从新核心的环境读取，不写入执行记录。旧版本执行记录继续使用原项目上游。
 
 支持的是 API Key 和兼容对应厂商协议的中转，包括按套餐收费的中转。订阅账号登录（OAuth 令牌）仍不支持，不要把登录令牌填进连接。
+
+## Gemini CLI
+
+`engine: "gemini-cli"` 的 Agent 在 Worker 容器里运行 Gemini CLI，只能搭配 `provider: "google"` 的模型；`direct` 引擎（分类、评分、讨论）暂不支持 Google。
+
+```json
+{ "id": "gemini-coder", "role": "程序员", "capabilities": ["develop"], "engine": "gemini-cli",
+  "provider": "google", "model": "gemini-2.5-pro", "smallModel": "gemini-2.5-flash", "connectionId": "gemini-official" }
+```
+
+- Gemini CLI 经核心模型代理调用（`GOOGLE_GEMINI_BASE_URL` 指向代理，临时令牌放在 `GEMINI_API_KEY`），真实 Key 只在核心。
+- Gemini CLI 会在后台用其他模型做循环检测、编辑纠错、上下文压缩等。镜像里的系统设置把这些内部任务固定为 Agent 的 `smallModel`（缺省为 `model`），上下文压缩固定为 `model`，不会请求未启用的模型；供应商启用目录时，记得把 `smallModel` 一起启用。
+- 工具白名单写在镜像的管理员策略里：读、写、改文件，查找、搜索，运行命令；不放行 `web_fetch` 与 `google_web_search`，需要访问其他域名时由 Agent 申请越界。不使用 `--yolo`。
+- 系统设置关闭了使用统计、遥测与自动更新，优先级高于仓库里的 `.gemini/settings.json`。Gemini CLI 在非交互模式下要求信任工作目录，Worker 用 `--skip-trust`，因此仍会读取仓库内 `.gemini` 下的其他配置（与 Claude Code 读取仓库内 `.claude` 配置相同）；执行边界由容器、内部网络与代理白名单保证。
+- 镜像固定 Gemini CLI 版本（`docker/worker/Dockerfile` 的 `GEMINI_CLI_VERSION`）。升级后先跑 `tests/docker-worker.test.mjs`：它会在镜像里核对所有内置模型别名都被固定，有新别名时补进 `docker/worker/gemini/settings.json`。
+- 本机检测会读取 `~/.gemini/settings.json` 的鉴权方式与模型名；用 API Key 时只预填变量名 `GEMINI_API_KEY`，账号登录不能用于无人值守执行。
 
 ## 用量统计与执行异常提醒
 

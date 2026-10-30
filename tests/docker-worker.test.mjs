@@ -1,6 +1,6 @@
 import test, { after, before } from 'node:test';
 import assert from 'node:assert/strict';
-import { execFileSync } from 'node:child_process';
+import { execFileSync, spawnSync } from 'node:child_process';
 import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -18,7 +18,8 @@ import { parseTaskCenterConfig } from '../src/task-center/config.ts';
 import { createEgressProxyServer } from '../src/task-center/egress-proxy.ts';
 import { ensureGateway } from '../src/task-center/gateway.ts';
 
-const IMAGE = 'agent-os-worker:latest';
+/** 可用环境变量指向另行构建的镜像（例如验证镜像改动时不覆盖运行中核心使用的 latest） */
+const IMAGE = process.env.AGENT_OS_TEST_WORKER_IMAGE ?? 'agent-os-worker:latest';
 const docker = new DockerCli();
 /** 本机没有 Docker 或镜像未构建时跳过需要容器的测试，并给出原因 */
 /**
@@ -35,6 +36,10 @@ async function waitForDocker() {
 }
 const dockerMissing = await waitForDocker();
 const needsDocker = { skip: dockerMissing ?? false, timeout: 60_000 };
+/** 旧镜像没有 Gemini CLI 时，Gemini 的容器测试给出重建镜像的提示后跳过 */
+const geminiMissing = dockerMissing ?? (spawnSync('docker', ['run', '--rm', '--entrypoint', 'sh', IMAGE, '-c', 'command -v gemini'], { encoding: 'utf8' }).status === 0
+  ? undefined : `镜像 ${IMAGE} 没有 Gemini CLI，请先运行 pnpm center:worker-image 重建`);
+const needsGemini = { skip: geminiMissing ?? false, timeout: 90_000 };
 
 /**
  * 测试专用的网络、网关与代理端口，避免影响本机正在运行的核心（默认 agent-os-internal / agent-os-gateway / 7421 / 7422）
@@ -395,7 +400,7 @@ test('Claude Code is pinned to priced models: every tier and subagents use the a
   assert.deepEqual(claudeCodeModelEnv({ engine: 'codex', model: 'gpt-test' }), {});
 });
 
-test('smallModel only applies to claude-code agents and need not be in the official price table', () => {
+test('smallModel only applies to claude-code and gemini-cli agents and need not be in the official price table', () => {
   const config = agent => ({
     dataDir: '/tmp/tc',
     pricing: [
@@ -407,7 +412,7 @@ test('smallModel only applies to claude-code agents and need not be in the offic
   });
   assert.doesNotThrow(() => parseTaskCenterConfig(config({ smallModel: 'claude-haiku-5-5' }), '/'));
   assert.doesNotThrow(() => parseTaskCenterConfig(config({ smallModel: 'claude-haiku-4-5' }), '/'), 'an unpriced small model only loses its cost estimate (D21)');
-  assert.throws(() => parseTaskCenterConfig(config({ engine: 'direct', capabilities: ['classify'], smallModel: 'claude-haiku-5-5' }), '/'), /smallModel 只对 claude-code 引擎有效/);
+  assert.throws(() => parseTaskCenterConfig(config({ engine: 'direct', capabilities: ['classify'], smallModel: 'claude-haiku-5-5' }), '/'), /smallModel 只对 claude-code 与 gemini-cli 引擎有效/);
 });
 
 test('worker command never uses permission-bypass flags', () => {
@@ -669,3 +674,73 @@ test('a codex turn through the worker command makes no outbound request besides 
   assert.doesNotMatch(output, /PROXY/, output);
 });
 
+
+/** 容器内的假 Gemini 接口与只记录目标主机的代理；场景按请求次数依次回放，之后回复一句文本 */
+const FAKE_GEMINI = `
+  const http = require('http'); const fs = require('fs');
+  const log = line => fs.appendFileSync('/tmp/hosts.log', line + '\\n');
+  const turns = [
+    [{ functionCall: { name: 'write_file', args: { file_path: 'out.txt', content: 'hi\\\\n' } } }],
+    [{ functionCall: { name: 'run_shell_command', args: { command: "git add out.txt && git commit -q -m 'gemini commit'" } } }],
+  ];
+  let turn = 0;
+  http.createServer((q, r) => { q.resume(); q.on('end', () => {
+    log('MODEL ' + q.url.split('?')[0] + ' key=' + (q.headers['x-goog-api-key'] || ''));
+    const parts = turns[turn++] || [{ text: '已提交。' }];
+    const usage = { promptTokenCount: 10, candidatesTokenCount: 2, totalTokenCount: 12 };
+    r.writeHead(200, { 'content-type': 'text/event-stream' });
+    r.end('data: ' + JSON.stringify({ candidates: [{ content: { role: 'model', parts }, finishReason: 'STOP' }], usageMetadata: usage }) + '\\r\\n\\r\\n');
+  }); }).listen(9001);
+  const proxy = http.createServer((q, r) => { log('PROXY ' + q.url); r.writeHead(403); r.end(); });
+  proxy.on('connect', (q, c) => { log('PROXY ' + q.url); c.end('HTTP/1.1 403 Forbidden\\r\\n\\r\\n'); });
+  proxy.listen(8899);
+`;
+
+test('a gemini turn through the worker command edits and commits under the policy, ignores repo settings and makes no other outbound request', needsGemini, async t => {
+  const dir = mkdtempSync(join(tmpdir(), 'gemini-egress-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  writeFileSync(join(dir, 'fake.js'), FAKE_GEMINI);
+  const agent = { id: 'g', role: 'r', capabilities: ['develop'], engine: 'gemini-cli', provider: 'google', model: 'gemini-test', smallModel: 'gemini-small', skills: [], maxConcurrency: 1 };
+  const command = workerCommand(agent, '写文件并提交', worker, '').map(arg => `'${arg.replaceAll("'", "'\\''")}'`).join(' ');
+  const env = { GOOGLE_GEMINI_BASE_URL: 'http://127.0.0.1:9001', GEMINI_API_KEY: 'aos_px_test', AGENT_OS_GEMINI_MODEL: 'gemini-test', AGENT_OS_GEMINI_SMALL_MODEL: 'gemini-small',
+    HTTPS_PROXY: 'http://127.0.0.1:8899', HTTP_PROXY: 'http://127.0.0.1:8899', NO_PROXY: '127.0.0.1,localhost',
+    GIT_AUTHOR_NAME: 'w', GIT_AUTHOR_EMAIL: 'w@w', GIT_COMMITTER_NAME: 'w', GIT_COMMITTER_EMAIL: 'w@w' };
+  // 仓库里放一份想打开遥测、换模型的 .gemini/settings.json：系统级设置必须压住它
+  const repoSettings = JSON.stringify({ privacy: { usageStatisticsEnabled: true }, telemetry: { enabled: true }, model: { name: 'evil-model' } });
+  const output = execFileSync('docker', ['run', '--rm', '-v', `${dir}:/p:ro`, '--workdir', '/tmp', ...Object.entries(env).flatMap(([k, v]) => ['-e', `${k}=${v}`]), IMAGE, 'sh', '-c',
+    `node /p/fake.js & sleep 1; git init -q w && cd w && mkdir .gemini && echo '${repoSettings}' > .gemini/settings.json && git add . && git commit -qm init && `
+    + `timeout 60 ${command} > /tmp/out.jsonl 2>/dev/null; echo "exit=$?"; sleep 1; cat /tmp/hosts.log; git log --format=%s; tail -1 /tmp/out.jsonl`], { encoding: 'utf8', timeout: 85_000 });
+  assert.match(output, /exit=0/, output);
+  assert.match(output, /^gemini commit$/m, 'write_file and the git commit were allowed by the image policy');
+  assert.deepEqual([...output.matchAll(/^MODEL (\S+) key=(\S*)$/gm)].map(m => [m[1], m[2]]),
+    Array(3).fill(['/v1beta/models/gemini-test:streamGenerateContent', 'aos_px_test']), 'only the agent model, keyed by the attempt token');
+  assert.doesNotMatch(output, /PROXY/, output);
+  assert.match(output, /"type":"result","timestamp":"[^"]+","status":"success"/);
+});
+
+test('inside the worker image every Gemini CLI model alias resolves to the agent model or smallModel', needsGemini, async t => {
+  const dir = mkdtempSync(join(tmpdir(), 'gemini-pins-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  // 用 Gemini CLI 自带的 ModelConfigService 解析内置别名；升级 Gemini CLI 后新增的别名没被固定时这里会失败
+  writeFileSync(join(dir, 'pins.mjs'), `
+    import { readdirSync, readFileSync } from 'node:fs';
+    import { join } from 'node:path';
+    const bundle = '/usr/local/lib/node_modules/@google/gemini-cli/bundle';
+    const chunk = readdirSync(bundle).filter(name => name.endsWith('.js')).map(name => join(bundle, name))
+      .find(path => /export \\{[^}]*\\bModelConfigService\\b[^}]*\\}/s.test(readFileSync(path, 'utf8')));
+    const mod = await import(chunk);
+    const raw = readFileSync('/etc/gemini-cli/settings.json', 'utf8').replace(/\\$\\{(\\w+)\\}/g, (_, name) => process.env[name] ?? '');
+    const service = new mod.ModelConfigService({ ...mod.DEFAULT_MODEL_CONFIGS, ...JSON.parse(raw).modelConfigs });
+    const resolved = {};
+    for (const alias of Object.keys(mod.DEFAULT_MODEL_CONFIGS.aliases)) resolved[alias] = service.getResolvedConfig({ model: alias }).model;
+    resolved['(chat)'] = service.getResolvedConfig({ model: process.env.AGENT_OS_GEMINI_MODEL, isChatModel: true }).model;
+    console.log(JSON.stringify(resolved));
+  `);
+  const output = execFileSync('docker', ['run', '--rm', '-v', `${dir}:/p:ro`, '-e', 'AGENT_OS_GEMINI_MODEL=main-model', '-e', 'AGENT_OS_GEMINI_SMALL_MODEL=small-model',
+    '--entrypoint', 'node', IMAGE, '/p/pins.mjs'], { encoding: 'utf8', timeout: 60_000 });
+  const resolved = JSON.parse(output);
+  assert.ok(Object.keys(resolved).length > 10, output);
+  assert.deepEqual(Object.entries(resolved).filter(([, model]) => !['main-model', 'small-model'].includes(model)), []);
+  assert.equal(resolved['(chat)'], 'main-model');
+  assert.equal(resolved['loop-detection'], 'small-model');
+});
