@@ -80,7 +80,9 @@
 
 真实核心当时运行 PR #67（数据库 v19）。费用修复与后续项目规划功能已推送到 `codex/project-planning` 并创建 [PR #68](https://github.com/ll7224/cheese-agent-os/pull/68)，当时按管理员授权暂不合并。PR #68 随后已合并（`1ad30bb`）并部署，真实数据库升级到 v20，见 `docs/superpowers/implementation/2026-10-28-project-planning.md` 的「合并与部署」。禁止为验证修复再次调用真实上游，除非管理员另行授权。
 
-## 后续修复：请求前预留与超额暂停（尚未部署）
+## 后续修复：请求前预留与超额暂停
+
+> 后续：本节修复经 PR #70 合并；之后架构 D21（PR #88）取消了项目预算、请求前预留与超额封禁，本节描述的预留与暂停机制已不再生效，仅作历史记录。现行规则见 `docs/model-pricing.md`。
 
 分支 `codex/cache-cost-reservation`：
 
