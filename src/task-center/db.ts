@@ -804,6 +804,9 @@ export const MIGRATIONS: ReadonlyArray<{ version: number; sql: string }> = [
 
   // 越界请求的决定人：桌面端为 admin，飞书为 feishu:<显示名>（D22 / #106）；旧记录为空
   { version: 29, sql: `ALTER TABLE escalations ADD COLUMN decided_by TEXT;` },
+
+  // 工作项的发布人：在飞书发布的记为 feishu:<显示名>（#105）；桌面端发布与旧记录为空
+  { version: 30, sql: `ALTER TABLE work_items ADD COLUMN published_by TEXT;` },
 ];
 
 /** 当前代码期望的结构版本 */
