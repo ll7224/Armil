@@ -17,13 +17,14 @@ import { deleteToken, inTauri } from '../credentials.js';
 import { buildInbox, decisionWorkItem, urgentCount } from '../inbox.js';
 import { LiveBoard, type ConnectionState } from '../live-board.js';
 import { buildTimeline, type TimelineEntry } from '../timeline.js';
-import type { BoardItem, Conversation, GateAction, LocalCli, TaskEvent, ModelProvider, ProjectSummary, ProjectUsage, PublishAgentOptions, UsageOverview, SetupAgent, SetupChange, SetupSnapshot, WorkItemDetail } from '../types.js';
+import type { BoardItem, Conversation, GateAction, LocalCli, TaskEvent, ModelProvider, ProjectSummary, ProjectUsage, PublishAgentOptions, UsageOverview, SetupAgent, SetupChange, SetupSnapshot, WorkItemDetail, JoinCode, Machines } from '../types.js';
 import { agentChoiceHtml, readAgentChoice } from '../agent-choice.js';
 import { blockedPlate, clearedPlate, intakePlate, looseSheet, plate, STATUS_NAMES, taskSheet, type PlateState } from './detail.js';
 import { callsign, esc } from './dom.js';
 import { ICONS } from './icons.js';
 import { navCost, usagePanel } from './usage.js';
 import { inboxStrip, miniStrip, taskStrip } from './strips.js';
+import { machineList, machineSheet, readMachineForm } from './machines.js';
 import { isGitlabUrl, modelRefOptions, setupList, setupSheet, suggestProviderName, type SetupKind } from './setup.js';
 import { ENGINE_PROVIDER, PROVIDER_ENGINE, SMALL_MODEL_ENGINES, type CliEngine } from '../engines.js';
 import { discussionLog, discussionSection } from './discussion.js';
@@ -32,10 +33,12 @@ import {inspectionForm,projectSuggestions} from './project-inspection.js';
 import { ConversationEditors, mergeDiscussionSnapshot, replyState, upsertMessage } from '../discussion.js';
 import { affectedAgents, agentDraftForConnection, engineDraft, localImport, modelsForConnection, recommendRoles, ROLE_PRESETS, smallModelChoice, uniqueId, type SetupDraft } from '../local-setup.js';
 
-type View = 'inbox' | 'tasks' | 'setup' | 'project';
+type View = 'inbox' | 'tasks' | 'setup' | 'project' | 'machines';
 type Selection = { kind: 'task'; id: string } | { kind: 'decision'; key: string } | { kind: 'new' }
   | { kind: 'project'; id: string }
-  | { kind: 'setup'; section: SetupKind; id?: string; draft?: SetupDraft };
+  | { kind: 'setup'; section: SetupKind; id?: string; draft?: SetupDraft }
+  /** 远端机器（D24）：id 为空表示添加机器 */
+  | { kind: 'machine'; id?: string };
 
 /** 任务列表的槽位：按状态分组，待人处理的排最前 */
 const TASK_BAYS: Array<{ status: BoardItem['status']; title: string }> = [
@@ -98,6 +101,12 @@ export class App {
   private setupCategory: Exclude<SetupKind, 'overview'> = 'connection';
   private setupError?: string;
   private localCli?: LocalCli[];
+  /** 「机器」页（D24）：列表、读取错误、刚生成的加入码（只显示这一次）与保存结果 */
+  private machinesData?: Machines;
+  private machinesError?: string;
+  private joinCode?: JoinCode;
+  private machineFeedback?: { message: string; error?: boolean };
+  private machinesTimer?: ReturnType<typeof setInterval>;
   /** 已打开过的任务的讨论区；data 缺省表示正在读取 */
   private discussions = new Map<string, { data?: Conversation; error?: string }>();
   private discussionLoads = new Map<string, { events: Conversation['messages']; generation: number }>();
@@ -138,11 +147,12 @@ export class App {
     this.connectionDiagnostics.cancelAll();
     this.live?.stop();
     for (const timer of this.timers.values()) clearTimeout(timer);
+    this.leaveMachines();
   }
 
   /** 深链接与外部跳转：打开某个任务并让放行板可见 */
   focusTask(id: string): void {
-    if (this.view === 'setup' || this.view === 'project') { this.view = 'inbox'; this.renderNav(); }
+    if (this.view === 'setup' || this.view === 'project' || this.view === 'machines') { this.leaveMachines(); this.view = 'inbox'; this.renderNav(); }
     this.select({ kind: 'task', id });
   }
 
@@ -423,16 +433,22 @@ export class App {
     this.connectionDiagnostics.cancelAll();
     this.view = view;
     this.stacked = false;
+    this.leaveMachines();
     if (view === 'setup') {
       this.selection = { kind: 'setup', section: 'overview' };
       const slot = this.root.querySelector<HTMLElement>('.sheet-slot');
       if (slot) slot.innerHTML = '';
       void this.loadSetup();
+    } else if (view === 'machines') {
+      this.selection = undefined;
+      void this.loadMachines();
+      // 在线状态随心跳变化，停留在本页时定时刷新
+      this.machinesTimer = setInterval(() => void this.loadMachines(), 10_000);
     } else if (view === 'project') {
       const id = this.project ?? this.projects[0]?.id;
       this.selection = id ? { kind:'project',id } : undefined;
       if (id) void this.loadDiscussion(`project:${id}`);
-    } else if (this.selection?.kind === 'setup' || this.selection?.kind === 'project') this.selection = undefined;
+    } else if (this.selection?.kind === 'setup' || this.selection?.kind === 'project' || this.selection?.kind === 'machine') this.selection = undefined;
     this.renderNav();
     this.renderList();
     this.renderPane();
@@ -489,6 +505,7 @@ export class App {
         <button type="button" class="nav-item${this.view === 'setup' && this.setupCategory === 'connection' ? ' is-active' : ''}" data-setup-category="connection">${ICONS.settings}<span>供应商</span></button>
         <button type="button" class="nav-item${this.view === 'setup' && this.setupCategory === 'agent' ? ' is-active' : ''}" data-setup-category="agent">${ICONS.settings}<span>Agent</span></button>
         <button type="button" class="nav-item${this.view === 'setup' && this.setupCategory === 'project' ? ' is-active' : ''}" data-setup-category="project">${ICONS.settings}<span>项目配置</span></button>
+        <button type="button" class="nav-item${this.view === 'machines' ? ' is-active' : ''}" data-view="machines">${ICONS.settings}<span>机器</span></button>
       </nav>
       <div class="nav-section">
         <h2 class="nav-label">项目</h2>
@@ -534,6 +551,12 @@ export class App {
     if (this.view === 'project') {
       head.innerHTML = '<h1 class="bay-title">项目对话</h1>';
       body.innerHTML = this.projects.map(project => `<button type="button" class="setup-row" data-project-chat="${esc(project.id)}"><span class="setup-row-name">${esc(project.name)}</span><span class="setup-row-detail">讨论目标与下一步工作</span></button>`).join('') || '<p class="empty-text">请先在接入中添加项目。</p>';
+      return;
+    }
+    if (this.view === 'machines') {
+      head.innerHTML = '<h1 class="bay-title">机器</h1>';
+      body.classList.remove('is-flow');
+      body.innerHTML = machineList(this.machinesData, this.projects, this.machinesError);
       return;
     }
     if (this.view === 'setup') {
@@ -649,6 +672,19 @@ export class App {
       scroll.innerHTML = `<div class="sheet"><header class="sheet-head paper-buff"><h1 class="sheet-title">${esc(this.projectName(selection.id))}</h1><p class="setup-note">与产品经理讨论项目；回复的用量计入项目统计，代码查看只读。</p></header>${discussionSection(id, cached?.data, cached?.error, true)}${inspectionForm(selection.id, !cached?.data || replyState(cached.data.messages).kind==='replying')}<div data-project-suggestions-slot>${projectSuggestions(cached?.data?.suggestions)}</div><div data-project-plans>${projectPlans(cached?.data?.plans)}</div></div>`;
       this.restoreEditor(id);
       this.renderPlate(); return;
+    }
+    if (this.view === 'machines') {
+      if (selection?.kind !== 'machine') {
+        scroll.innerHTML = looseSheet('选择一台机器', '远端机器执行研发等 CLI 阶段；添加后在那台机器上运行加入命令。', back);
+      } else if (!scroll.querySelector('[data-machine-form]') || this.joinCode || this.machineFeedback) {
+        // 正在填写的表单不被定时刷新冲掉；生成加入码或保存后才重画
+        const machine = selection.id ? this.machinesData?.machines.find(item => item.id === selection.id) : undefined;
+        const backButton = back ? `<button type="button" class="btn-ghost back" data-back>${ICONS.back}<span>返回</span></button>` : '';
+        scroll.innerHTML = machineSheet(machine, this.projects, backButton, this.joinCode, this.machineFeedback, !selection.id);
+        this.machineFeedback = undefined;
+      }
+      this.renderPlate();
+      return;
     }
     if (this.view === 'setup') {
       const chosen = selection?.kind === 'setup' ? selection : { kind: 'setup' as const, section: 'overview' as const };
@@ -993,6 +1029,24 @@ export class App {
     if (category) { this.setupCategory = category.dataset.setupCategory as Exclude<SetupKind, 'overview'>; return this.setView('setup'); }
     const view = hit('[data-view]');
     if (view) return this.setView(view.dataset.view as View);
+    const machineOpen = hit('[data-machine-open]');
+    if (machineOpen) {
+      this.joinCode = undefined;
+      this.selection = { kind: 'machine', ...(machineOpen.dataset.machineOpen ? { id: machineOpen.dataset.machineOpen } : {}) };
+      this.stacked = true;
+      const slot = this.root.querySelector<HTMLElement>('.sheet-slot');
+      if (slot) slot.innerHTML = '';
+      this.renderList();
+      return this.renderPane();
+    }
+    if (hit('[data-machines-refresh]')) return this.loadMachines();
+    if (hit('[data-machine-copy]')) {
+      const command = this.root.querySelector<HTMLElement>('[data-machine-command]')?.textContent ?? '';
+      await navigator.clipboard?.writeText(command).catch(() => undefined);
+      return;
+    }
+    const revoke = hit<HTMLButtonElement>('[data-machine-revoke]');
+    if (revoke) return this.revokeMachine(revoke.dataset.machineRevoke!);
     const projectChat = hit('[data-project-chat]');
     if (projectChat) return this.select({kind:'project',id:projectChat.dataset.projectChat!});
     const suggestionDecision=hit<HTMLButtonElement>('[data-suggestions-decision]');
@@ -1117,10 +1171,63 @@ export class App {
     const form = event.target as HTMLFormElement;
     event.preventDefault();
     if (form.matches('[data-setup-form]')) return this.saveSetup(form);
+    if (form.matches('[data-machine-form]')) return this.saveMachine(form);
     if (form.matches('[data-compose]')) return this.publish(form);
     if (form.matches('[data-inspection-form]')) return this.inspectProject(form);
     if (form.matches('[data-discussion-form]')) return this.sendDiscussion(form);
     if (form.matches('[data-plate]') && form.dataset.plate!.startsWith('clarification:')) return this.decide(form.dataset.plate!, 'answer', form);
+  }
+
+  /** 读取远端机器；只在「机器」页时重画 */
+  private async loadMachines(): Promise<void> {
+    try {
+      this.machinesData = await this.client.machines();
+      this.machinesError = undefined;
+    } catch (error) {
+      this.machinesError = (error as Error).message;
+    }
+    if (this.view === 'machines') { this.renderList(); this.renderPane(); }
+  }
+
+  /** 离开「机器」页：停止刷新，丢弃只显示一次的加入码 */
+  private leaveMachines(): void {
+    clearInterval(this.machinesTimer);
+    this.machinesTimer = undefined;
+    this.joinCode = undefined;
+  }
+
+  /** 添加机器（生成加入码）或保存机器设置；机器设置立即生效 */
+  private async saveMachine(form: HTMLFormElement): Promise<void> {
+    const submit = form.querySelector<HTMLButtonElement>('button[type=submit]');
+    const settings = readMachineForm(form);
+    if (submit) submit.disabled = true;
+    try {
+      if (form.dataset.machineForm === 'create') {
+        this.joinCode = await this.client.createJoinCode(settings);
+      } else {
+        await this.client.updateMachine(form.dataset.machineId!, settings);
+        this.machineFeedback = { message: '已保存，立即生效' };
+      }
+      await this.loadMachines();
+    } catch (error) {
+      const feedback = form.querySelector<HTMLElement>('.setup-feedback');
+      if (feedback) { feedback.hidden = false; feedback.classList.add('is-error'); feedback.textContent = (error as Error).message; }
+    } finally {
+      if (submit) submit.disabled = false;
+    }
+  }
+
+  private async revokeMachine(id: string): Promise<void> {
+    const machine = this.machinesData?.machines.find(item => item.id === id);
+    if (!window.confirm(`吊销「${machine?.name ?? id}」？凭证立即失效，正在执行的尝试作废并重新指派；已吊销的机器不能恢复。`)) return;
+    try {
+      await this.client.revokeMachine(id);
+      this.machineFeedback = { message: '已吊销' };
+      await this.loadMachines();
+    } catch (error) {
+      this.machineFeedback = { message: (error as Error).message, error: true };
+      this.renderPane();
+    }
   }
 
   /** 接入配置只保存到核心，不改变当前运行中的调度器。 */

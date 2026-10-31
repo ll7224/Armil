@@ -547,3 +547,12 @@ kbd { display: inline-block; min-width: 20px; padding: 0 5px; margin: 0 1px; bor
 /* 保存期间锁定编辑区域，避免异步重绘覆盖未提交的输入。 */
 .setup-edit-fields { border: 0; padding: 0; margin: 0; min-width: 0; }
 .setup-edit-content { display: grid; gap: 14px; }
+
+/* 「机器」页（D24）：状态只用在线 / 注意 / 熄灭三档，红色仍只给人的决定 */
+.machine-state.is-ok { color: var(--live); }
+.machine-state.is-warn { color: var(--warn); }
+.machine-state.is-off { color: var(--bay-ink-3); }
+.machine-command {
+  margin: 8px 0; padding: 10px 12px; border: 1px solid var(--rule); border-radius: 4px;
+  font-family: var(--font-data); font-size: 12px; color: var(--ink); white-space: pre-wrap; word-break: break-all; user-select: all;
+}

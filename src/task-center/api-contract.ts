@@ -488,6 +488,10 @@ export const TaskEventSchema = z.discriminatedUnion('type', [
     projectId: z.string(), workItemId: z.string().optional(), stageId: z.string(), attempt: z.number().int(),
     costUsd: z.number(), tokens: z.number().int(), unpricedCalls: z.number().int(), reason: z.string() })
     .describe('执行异常提醒（D21）：单次尝试的用量超过阈值；只提醒，不中止执行') }),
+  z.object({ seq: z.number().int(), type: z.literal('attempt.machine'), createdAt: z.string(), payload: z.object({
+    workItemId: z.string(), stageId: z.string(), attempt: z.number().int(), machineId: z.string(), machineName: z.string(),
+    action: z.enum(['assigned', 'result', 'voided']), reason: z.string().optional() })
+    .describe('执行尝试在远端机器上的经过（D24）：派给机器、收下结果，或因失联、吊销、中止而作废') }),
 ]).meta({ id: 'TaskEvent' });
 
 /** 某个工作项最近 2000 条事件，按序号升序排列；用于任务详情的时间线 */
@@ -502,6 +506,34 @@ export const ResetEventSchema = z.object({
   latestSeq: z.number().int(),
 }).meta({ id: 'ResetEvent' });
 
+/** 远端机器的设置（D24）：名称、最大并发与可执行的项目（null 或不填表示全部项目） */
+export const MachineSettingsSchema = z.object({
+  name: z.string().trim().min(1).max(100),
+  maxConcurrency: z.number().int().min(1).max(32),
+  projects: z.array(z.string().min(1)).max(200).nullable().optional(),
+}).meta({ id: 'MachineSettings' });
+
+/** 远端机器（不含凭证） */
+export const MachineSchema = z.object({
+  id: z.string(), name: z.string(), maxConcurrency: z.number().int(), projects: z.array(z.string()).optional(),
+  createdAt: z.string(), revokedAt: z.string().optional(), lastSeenAt: z.string().optional(),
+  status: z.object({ ready: z.boolean(), reason: z.string().optional(), version: z.string().optional(), platform: z.string().optional() }).optional()
+    .describe('守护进程最近一次自检：Docker 与 Worker 镜像是否可用'),
+  online: z.boolean().describe('未吊销、最近联络在租约时长内且自检通过'),
+  running: z.array(z.object({ stageId: z.string(), workItemId: z.string(), attempt: z.number().int() })),
+}).meta({ id: 'Machine' });
+
+export const MachinesSchema = z.object({
+  enabled: z.boolean().describe('核心是否配置了 Worker 入口并使用 Docker 执行器'),
+  entryUrl: z.string().optional().describe('守护进程连核心用的地址'),
+  machines: z.array(MachineSchema),
+}).meta({ id: 'Machines' });
+
+/** 一次性加入码：只返回这一次 */
+export const JoinCodeSchema = z.object({
+  code: z.string(), expiresAt: z.string(), command: z.string().describe('在远端机器上运行的加入命令'),
+}).meta({ id: 'JoinCode' });
+
 /** 写入 components.schemas 的全部结构，顺序即文档中的顺序 */
 const SCHEMAS = [
   ConnectionDiagnosticsSchema, ConnectionDiagnosticsResultSchema, SetupChangeSchema, SetupSnapshotSchema, RepositoryCheckSchema, RepositoryCheckResultSchema,
@@ -511,7 +543,7 @@ const SCHEMAS = [
   EscalationSchema, NetworkDenialSchema, EscalationDecisionSchema, GateApprovalSchema, GateDecisionSchema,
   ProductArtifactSchema, ClarificationAnswerSchema, CandidateScoreSchema, IssueCandidateSchema, CandidateDecisionSchema,
   IntakeStateSchema, IntakeReportSchema, ThresholdConfirmSchema, DiffSummarySchema, CleanupTaskSchema,
-  TaskEventSchema, WorkItemEventsSchema, ResetEventSchema,
+  TaskEventSchema, WorkItemEventsSchema, ResetEventSchema, MachineSettingsSchema, MachineSchema, MachinesSchema, JoinCodeSchema,
 ];
 
 /** OpenAPI 引用与常用响应片段的简写 */
@@ -522,7 +554,7 @@ const errors = {
   401: { description: '缺少或无效的管理员令牌', ...json('Error') },
 };
 
-const REQUEST_SCHEMAS = new Set<z.ZodType>([ProjectInspectionSchema,ProjectSuggestionsDecisionSchema,ProjectPlanDecisionSchema, ConnectionDiagnosticsSchema, DiscussionPostSchema, SetupChangeSchema, RepositoryCheckSchema, WorkItemControlSchema, NewWorkItemSchema, EscalationDecisionSchema, GateDecisionSchema, ClarificationAnswerSchema, CandidateDecisionSchema, ThresholdConfirmSchema]);
+const REQUEST_SCHEMAS = new Set<z.ZodType>([ProjectInspectionSchema,ProjectSuggestionsDecisionSchema,ProjectPlanDecisionSchema, ConnectionDiagnosticsSchema, DiscussionPostSchema, SetupChangeSchema, RepositoryCheckSchema, WorkItemControlSchema, NewWorkItemSchema, EscalationDecisionSchema, GateDecisionSchema, ClarificationAnswerSchema, CandidateDecisionSchema, ThresholdConfirmSchema, MachineSettingsSchema]);
 
 function componentSchemas(): Record<string, unknown> {
   // Requests are described as clients send them (defaults optional), responses as the core returns them.
@@ -564,6 +596,13 @@ export function buildOpenApiDocument(version: string): Record<string, unknown> {
           409: { description: '配置已变化或项目已有测试在执行', ...json('Error') }, 503: { description: '未启用连接诊断', ...json('Error') } } } },
       '/api/v1/setup/check-repository': { post: { summary: '检查 GitHub App 是否能访问仓库', requestBody: { required: true, ...json('RepositoryCheck') },
         responses: { 200: { description: '检查结果', ...json('RepositoryCheckResult') }, ...errors } } },
+      '/api/v1/machines': { get: { summary: '远端机器列表（D24）', responses: { 200: { description: '机器', ...json('Machines') }, 401: errors[401] } } },
+      '/api/v1/machines/join-codes': { post: { summary: '生成一次性加入码（10 分钟内有效，只返回这一次）', requestBody: { required: true, ...json('MachineSettings') },
+        responses: { 200: { description: '加入码', ...json('JoinCode') }, ...errors, 503: { description: '未配置 Worker 入口', ...json('Error') } } } },
+      '/api/v1/machines/{id}': { put: { summary: '修改机器的名称、最大并发与可执行的项目（立即生效）', parameters: [{ name: 'id', in: 'path', required: true, schema: { type: 'string' } }],
+        requestBody: { required: true, ...json('MachineSettings') }, responses: { 200: { description: '修改后的机器', ...json('Machine') }, ...errors, 404: { description: '机器不存在或已吊销', ...json('Error') } } } },
+      '/api/v1/machines/{id}/revoke': { post: { summary: '吊销机器：凭证立即失效，运行中的尝试作废并重新指派', parameters: [{ name: 'id', in: 'path', required: true, schema: { type: 'string' } }],
+        responses: { 200: { description: '吊销后的机器', ...json('Machine') }, ...errors, 404: { description: '机器不存在', ...json('Error') } } } },
       '/api/v1/projects': { get: { summary: '项目列表', responses: { 200: { description: '项目', content: { 'application/json': { schema: { type: 'object', properties: { projects: { type: 'array', items: ref('ProjectSummary') } }, required: ['projects'] } } } }, 401: errors[401] } } },
       '/api/v1/projects/{id}/agent-options': {
         get: {

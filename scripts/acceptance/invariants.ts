@@ -46,6 +46,44 @@ export function checkClaims(events: ClaimEvent[]): Finding[] {
   return findings;
 }
 
+/** 远端机器事件（D24）：执行尝试派给机器、收下结果或作废 */
+export interface PlacementEvent {
+  seq: number;
+  type: string;
+  payload: { workItemId: string; stageId: string; attempt: number; machineId: string; machineName?: string; action: 'assigned' | 'result' | 'voided' };
+}
+
+/**
+ * 远端执行检查：按事件顺序回放每次尝试在远端机器上的经过。
+ * - 同一尝试先后派给两台机器：error（双重指派）；
+ * - 收下的结果不是来自被指派的机器：error；
+ * - 作废后又收下结果：error（作废的尝试必须拒收上传）；
+ * - 同一尝试收下多次结果：error（双重完成）。
+ */
+export function checkPlacements(events: PlacementEvent[]): Finding[] {
+  const findings: Finding[] = [];
+  const attempts = new Map<string, { assigned?: string; voided: boolean; results: number }>();
+  for (const event of [...events].filter(e => e.type === 'attempt.machine').sort((a, b) => a.seq - b.seq)) {
+    const { stageId, attempt, machineId, action } = event.payload;
+    const key = `${stageId}#${attempt}`;
+    const state = attempts.get(key) ?? { voided: false, results: 0 };
+    attempts.set(key, state);
+    const label = `阶段 ${stageId} 第 ${attempt} 次尝试`;
+    if (action === 'assigned') {
+      if (state.assigned && state.assigned !== machineId) findings.push({ level: 'error', message: `${label}先后派给 ${state.assigned} 与 ${machineId}（事件 ${event.seq}）` });
+      state.assigned ??= machineId;
+    } else if (action === 'voided') {
+      state.voided = true;
+    } else {
+      state.results++;
+      if (state.assigned !== machineId) findings.push({ level: 'error', message: `${label}派给 ${state.assigned ?? '（无）'}，却收下了 ${machineId} 的结果（事件 ${event.seq}）` });
+      else if (state.voided) findings.push({ level: 'error', message: `${label}作废后又收下了结果（事件 ${event.seq}）` });
+      else if (state.results > 1) findings.push({ level: 'error', message: `${label}收下了 ${state.results} 次结果（事件 ${event.seq}）` });
+    }
+  }
+  return findings;
+}
+
 /** 外部操作记录 */
 export interface OperationRow {
   key: string;

@@ -20,7 +20,8 @@ export type HistoryEvent =
   | { seq: number; createdAt: string; type: 'artifact.updated'; payload: { artifact: ProductArtifact } }
   | { seq: number; createdAt: string; type: 'attempt.usage_alert'; payload: { workItemId?: string; stageId: string; attempt: number; costUsd: number; tokens: number; unpricedCalls: number; reason: string } }
   | { seq: number; createdAt: string; type: 'work_item.controlled'; payload: { workItemId: string; stageId: string; attempt: number; action: 'retry' | 'stop'; actor: string; note?: string; oldAgentId?: string; newAgentId?: string; route?: { provider: string; model: string; engine: string; connectionId?: string } } }
-  | { seq: number; createdAt: string; type: 'candidate.updated'; payload: { candidate: { repo: string; number: number; status: string } } };
+  | { seq: number; createdAt: string; type: 'candidate.updated'; payload: { candidate: { repo: string; number: number; status: string } } }
+  | { seq: number; createdAt: string; type: 'attempt.machine'; payload: { workItemId: string; stageId: string; attempt: number; machineId: string; machineName: string; action: 'assigned' | 'result' | 'voided'; reason?: string } };
 
 /**
  * 时间线条目：
@@ -172,6 +173,16 @@ export function buildTimeline(events: HistoryEvent[]): TimelineEntry[] {
         const stage = stages.get(event.payload.stageId);
         push(event, { actor: '核心', tone: 'attention', text: `执行用量异常：${stage ? `阶段 ${stage.stageKey} ` : ''}第 ${event.payload.attempt} 次执行`,
           detail: `${event.payload.reason}。执行未中止，可能卡在循环里，请查看日志。` });
+        break;
+      }
+      case 'attempt.machine': {
+        // 远端机器（D24）：派给哪台机器、何时交回结果、为什么作废
+        const stage = stages.get(event.payload.stageId);
+        const what = `${stage ? `阶段 ${stage.stageKey} ` : ''}第 ${event.payload.attempt} 次执行`;
+        const { action, machineName, reason } = event.payload;
+        if (action === 'assigned') push(event, { actor: '核心', tone: 'quiet', text: `${what}派给远端机器「${machineName}」` });
+        else if (action === 'result') push(event, { actor: machineName, tone: 'quiet', text: `远端机器交回${what}的结果` });
+        else push(event, { actor: '核心', tone: 'attention', text: `${what}在远端机器「${machineName}」上作废`, detail: `${reason ?? ''}${reason ? '。' : ''}之后它的上传一律拒收，阶段按中断重试上限重新指派。` });
         break;
       }
       case 'candidate.updated':

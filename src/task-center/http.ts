@@ -8,7 +8,7 @@
 import { readFileSync } from 'node:fs';
 import { createServer, type IncomingMessage, type RequestListener, type Server, type ServerResponse } from 'node:http';
 import { createServer as createHttpsServer } from 'node:https';
-import { buildOpenApiDocument, RepositoryCheckSchema, ProjectInspectionSchema, ProjectSuggestionsDecisionSchema, ProjectPlanDecisionSchema, DiscussionPostSchema, WorkItemControlSchema, CandidateDecisionSchema, ClarificationAnswerSchema, EscalationDecisionSchema, GateDecisionSchema, NewWorkItemSchema, ThresholdConfirmSchema } from './api-contract.js';
+import { buildOpenApiDocument, RepositoryCheckSchema, ProjectInspectionSchema, ProjectSuggestionsDecisionSchema, ProjectPlanDecisionSchema, DiscussionPostSchema, WorkItemControlSchema, CandidateDecisionSchema, ClarificationAnswerSchema, EscalationDecisionSchema, GateDecisionSchema, NewWorkItemSchema, ThresholdConfirmSchema, MachineSettingsSchema } from './api-contract.js';
 import { WorkItemControlError } from './work-item-control.js';
 import type { TaskScheduler } from './scheduler.js';
 import { bearerToken, type AdminTokenStore } from './auth.js';
@@ -19,6 +19,8 @@ import { DiscussionError, type CandidateStatus, type GateApproval, type GateDeci
 import { SetupChangeSchema, SetupError, type SetupService } from './setup.js';
 import { ConnectionDiagnosticsSchema, type ConnectionDiagnostics } from './connection-diagnostics.js';
 import type { DiscussionService } from './discussion.js';
+import { MachineError, type MachineStore, type WorkerMachine } from './machines.js';
+import type { RemoteStageExecutor } from './remote-executor.js';
 
 /** JSON 请求体上限（字节） */
 const MAX_BODY_BYTES = 64 * 1024;
@@ -61,6 +63,15 @@ export interface TaskCenterApiDeps {
   connectionDiagnostics?: ConnectionDiagnostics;
   /** 工作项讨论区；未启用时只能读取历史消息 */
   discussion?: DiscussionService;
+  /** 远端机器（D24）；未提供时机器接口只读出空列表 */
+  machines?: {
+    store: MachineStore;
+    remote: RemoteStageExecutor;
+    /** 守护进程连核心用的地址；未配置 Worker 入口时为 undefined，不能添加机器 */
+    entryUrl?: string;
+    /** 吊销后断开该机器的隧道 */
+    onRevoke?: (machineId: string) => void;
+  };
 }
 
 /** 携带 HTTP 状态码的业务错误，由路由统一转成 `{ error }` 响应 */
@@ -220,6 +231,21 @@ export function createTaskCenterHandler(deps: TaskCenterApiDeps): RequestListene
     };
   };
 
+  /** 远端机器的展示视图：在线状态与正在执行的尝试 */
+  const machineView = (machine: WorkerMachine) => ({
+    ...machine,
+    online: deps.machines?.remote.isOnline(machine) ?? false,
+    running: deps.machines?.remote.running(machine.id) ?? [],
+  });
+  /** 校验机器设置：项目必须是核心配置里的项目 */
+  const machineSettings = (body: unknown) => {
+    const parsed = MachineSettingsSchema.safeParse(body);
+    if (!parsed.success) throw new HttpError(400, `机器设置无效：${parsed.error.issues[0]?.message ?? ''}`);
+    const unknown = parsed.data.projects?.find(id => !projectIds.has(id));
+    if (unknown) throw new HttpError(400, `项目不存在：${unknown}`);
+    return parsed.data;
+  };
+
   /** 路由分发；抛出的 HttpError 由外层统一转为错误响应 */
   async function route(req: IncomingMessage, res: ServerResponse): Promise<void> {
     const url = new URL(req.url ?? '/', 'http://localhost');
@@ -292,6 +318,33 @@ export function createTaskCenterHandler(deps: TaskCenterApiDeps): RequestListene
       if (!parsed.success) throw new HttpError(400, '请填写仓库地址；GitLab 令牌、环境变量名或地址格式无效');
       const { url, ...gitlab } = parsed.data;
       return send(res, 200, await deps.setup.checkRepository(url, gitlab));
+    }
+    if (path === '/api/v1/machines' && method === 'GET') {
+      const machines = deps.machines;
+      return send(res, 200, {
+        enabled: Boolean(machines?.entryUrl), ...(machines?.entryUrl ? { entryUrl: machines.entryUrl } : {}),
+        machines: machines ? machines.store.list().map(machineView) : [],
+      });
+    }
+    if (path === '/api/v1/machines/join-codes' && method === 'POST') {
+      const machines = deps.machines;
+      if (!machines?.entryUrl) throw new HttpError(503, '核心没有配置 Worker 入口（workerEntry）或没有使用 Docker 执行器，不能添加远端机器');
+      const settings = machineSettings(await readJson(req));
+      const { code, expiresAt } = machines.store.createJoinCode(settings);
+      res.setHeader('cache-control', 'no-store');
+      return send(res, 200, { code, expiresAt, command: `pnpm worker join --core ${machines.entryUrl} --code ${code}` });
+    }
+    const machinePath = /^\/api\/v1\/machines\/([0-9a-f-]+)(\/revoke)?$/i.exec(path);
+    if (machinePath && deps.machines) {
+      const [, id, revoke] = machinePath;
+      if (!revoke && method === 'PUT') return send(res, 200, machineView(deps.machines.store.update(id, machineSettings(await readJson(req)))));
+      if (revoke && method === 'POST') {
+        if (!deps.machines.store.get(id)) throw new HttpError(404, `机器不存在：${id}`);
+        deps.machines.store.revoke(id);
+        deps.machines.remote.revokeMachine(id);
+        deps.machines.onRevoke?.(id);
+        return send(res, 200, machineView(deps.machines.store.get(id)!));
+      }
     }
     if (path === '/api/v1/projects' && method === 'GET') {
       return send(res, 200, { projects: projects.map(({ id, name, issues }) => ({ id, name, issues: Boolean(issues) })) });
@@ -560,7 +613,7 @@ export function createTaskCenterHandler(deps: TaskCenterApiDeps): RequestListene
       res.setHeader('access-control-allow-origin', origin);
       res.setHeader('vary', 'Origin');
       res.setHeader('access-control-allow-headers', 'authorization, content-type, last-event-id');
-      res.setHeader('access-control-allow-methods', 'GET, POST, DELETE, OPTIONS');
+      res.setHeader('access-control-allow-methods', 'GET, POST, PUT, DELETE, OPTIONS');
       res.setHeader('access-control-max-age', '600');
     }
     if (req.method === 'OPTIONS') {
@@ -569,7 +622,7 @@ export function createTaskCenterHandler(deps: TaskCenterApiDeps): RequestListene
     }
     route(req, res).catch(error => {
       if (res.headersSent) return void res.destroy();
-      if (error instanceof HttpError || error instanceof WorkItemControlError || error instanceof SetupError || error instanceof DiscussionError) return send(res, error.status, { error: error.message });
+      if (error instanceof HttpError || error instanceof WorkItemControlError || error instanceof SetupError || error instanceof DiscussionError || error instanceof MachineError) return send(res, error.status, { error: error.message });
       // 配置提交可能包含模型 Key；不要把请求相关异常对象写入日志。
       if ((req.url ?? '').startsWith('/api/v1/setup')) console.error('[task-center] 接入配置处理失败');
       else console.error('[task-center] 请求处理失败', error);

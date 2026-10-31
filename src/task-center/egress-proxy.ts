@@ -98,7 +98,7 @@ export function createEgressProxyServer(deps: EgressProxyDeps): Server {
     if (req.url?.startsWith('/agent-os/escalations')) {
       if (req.method !== 'POST') return reply(405, '只支持 POST');
       const token = /^Bearer\s+(\S+)$/i.exec(req.headers.authorization ?? '')?.[1];
-      const context = deps.access.resolve(token);
+      const context = deps.access.resolve(token, req.socket);
       const stage = context?.stageId ? deps.store.getStageTask(context.stageId) : undefined;
       if (!context || !stage || !context.workItemId) return reply(401, '缺少或无效的访问令牌');
       let body = '';
@@ -134,7 +134,7 @@ export function createEgressProxyServer(deps: EgressProxyDeps): Server {
       return reply(400, '只接受代理形式的请求（绝对 URL）或 CONNECT');
     }
     if (target.protocol !== 'http:') return reply(400, `不支持的协议 ${target.protocol}`);
-    const context = deps.access.resolve(proxyToken(req.headers['proxy-authorization']));
+    const context = deps.access.resolve(proxyToken(req.headers['proxy-authorization']), req.socket);
     if (!context) {
       res.writeHead(407, { 'proxy-authenticate': 'Basic realm="agent-os"', 'content-type': 'text/plain; charset=utf-8' });
       return void res.end('缺少或无效的代理令牌\n');
@@ -175,7 +175,7 @@ export function createEgressProxyServer(deps: EgressProxyDeps): Server {
     client.on('error', () => client.destroy());
     const authority = parseAuthority(req.url ?? '');
     if (!authority) return deny('400 Bad Request', 'CONNECT 目标格式应为 host:port');
-    const context = deps.access.resolve(proxyToken(req.headers['proxy-authorization']));
+    const context = deps.access.resolve(proxyToken(req.headers['proxy-authorization']), req.socket);
     if (!context) return deny('407 Proxy Authentication Required', '缺少或无效的代理令牌', 'proxy-authenticate: Basic realm="agent-os"\r\n');
     const denied = check(context, authority.host, authority.port);
     if (denied) return deny('403 Forbidden', `Agent OS 依赖代理拒绝访问：${denied}`);
