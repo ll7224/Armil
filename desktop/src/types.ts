@@ -202,6 +202,8 @@ export interface Escalation {
   subject: string;
   detail?: string;
   status: 'pending' | 'approved' | 'rejected' | 'dismissed';
+  /** 决定人：桌面端为 admin，飞书为 feishu:<显示名>（连带拒绝与旧记录为空） */
+  decidedBy?: string;
   createdAt: string;
 }
 

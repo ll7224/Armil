@@ -10,7 +10,7 @@
  * 判断是否仍待处理时以数据库当前状态为准，因此重启后补处理旧事件时，已被处理掉的事项不会再通知。
  * 发送失败按指数退避重试，达到上限后记为 failed。
  */
-import { FeishuChannel, type Channel, type ChannelTarget, type ClarificationAction } from './channel.js';
+import { feishuDecisions, FeishuChannel, type Channel, type ChannelTarget, type ClarificationAction, type DecisionAction } from './channel.js';
 import { corePublicUrl, type ProjectConfig, type TaskCenterConfig } from './config.js';
 import { GATE_NAMES, type NotificationKind, type TaskEvent, type TaskStore, type WorkItem } from './store.js';
 
@@ -50,7 +50,7 @@ export function notificationFor(event: TaskEvent, store: TaskStore): PendingNoti
       const subject = gate.gate === 'plan' ? `第 ${gate.subject.version} 版方案`
         : gate.gate === 'merge' ? `PR #${gate.subject.prNumber}（提交 ${String(gate.subject.headSha).slice(0, 8)}）`
         : `环境 ${gate.subject.environment}，合并提交 ${String(gate.subject.mergedSha).slice(0, 8)}`;
-      return forItem(item, 'decision', `gate:${gate.id}`, `待${GATE_NAMES[gate.gate]}`, `${subject}等你决定。审批只能在桌面端操作。`);
+      return forItem(item, 'decision', `gate:${gate.id}`, `待${GATE_NAMES[gate.gate]}`, `${subject}等你决定。`);
     }
     case 'escalation.updated': {
       const escalation = store.getEscalation(event.payload.escalation.id);
@@ -68,6 +68,14 @@ export function notificationFor(event: TaskEvent, store: TaskStore): PendingNoti
           const options = artifact.questionOptions?.[index];
           return `- ${question}${options ? `（推荐：${options.choices[options.recommended]}）` : ''}`;
         }).join('\n')}`);
+    }
+    case 'project_plan.updated': {
+      const plan = store.getProjectPlan(event.payload.plan.id);
+      if (plan?.status !== 'pending') return undefined;
+      return {
+        key: `project_plan:${plan.id}`, kind: 'decision', projectId: plan.projectId, title: `待审核项目方案：第 ${plan.version} 版`,
+        body: `产品经理在项目对话里提交了第 ${plan.version} 版方案，拆成 ${plan.tasks.length} 个任务：\n${plan.tasks.map(task => `- ${task.title}`).join('\n')}`,
+      };
     }
     case 'stage_task.updated': {
       const stage = store.getStageTask(event.payload.stageTask.id);
@@ -160,9 +168,10 @@ export class Notifier {
     clearInterval(this.timer);
   }
 
-  /** 开放入站时，待澄清通知附带作答表单 */
-  private clarificationFor(key: string): { clarification: ClarificationAction } | Record<string, never> {
-    return this.options.route.inbound ? clarificationAction(this.options.store, key) : {};
+  /** 开放入站时，待澄清通知附带作答表单，待决定的门禁、越界请求与项目方案附带决定按钮 */
+  private actionFor(key: string): { clarification: ClarificationAction } | { decision: DecisionAction } | Record<string, never> {
+    if (!this.options.route.inbound) return {};
+    return key.startsWith('clarification:') ? clarificationAction(this.options.store, key) : decisionAction(this.options.store, key);
   }
 
   /** 处理新事件并发送到期的通知；并发调用会合并为一轮 */
@@ -209,7 +218,7 @@ export class Notifier {
       try {
         const messageId = await route.channel.notify(
           { kind: notification.kind, title: notification.title, body: notification.body, link: notification.link, workItemId: notification.workItemId, projectName,
-            ...this.clarificationFor(notification.key) },
+            ...this.actionFor(notification.key) },
           route.targetFor(notification.projectId),
         );
         store.recordNotificationAttempt(notification.key, { ok: true, ...(messageId ? { messageId } : {}) });
@@ -220,6 +229,39 @@ export class Notifier {
       }
     }
   }
+}
+
+/** 卡片上展示的方案正文摘要上限（字符），完整内容在偃师中查看 */
+const DETAIL_EXCERPT = 1_500;
+const detailExcerpt = (text: string) => (text.length > DETAIL_EXCERPT ? `${text.slice(0, DETAIL_EXCERPT)}…\n\n（内容较长，完整版本请在偃师中查看）` : text);
+
+/**
+ * 业务键 gate:<id>、escalation:<id>、project_plan:<id> 的通知在开放入站时附带可在飞书做的决定（D22）；
+ * 发送时对象已不再待决定则不带。允许的决定由 feishuDecisions 给出，入站提交时还会再核对一次。
+ */
+function decisionAction(store: TaskStore, key: string): { decision: DecisionAction } | Record<string, never> {
+  const [, prefix, id] = /^(gate|escalation|project_plan):(.+)$/.exec(key) ?? [];
+  if (prefix === 'gate') {
+    const gate = store.getGate(id);
+    if (gate?.status !== 'pending') return {};
+    const content = gate.gate === 'plan' ? String(gate.subject.content ?? '') : '';
+    const pr = gate.gate !== 'plan' && gate.subject.prUrl ? `[PR #${String(gate.subject.prNumber)}](${String(gate.subject.prUrl)})` : '';
+    return { decision: { object: 'gate', id, version: gate.objectVersion, ...feishuDecisions('gate', gate.gate), notificationKey: key,
+      ...(content ? { detail: `**方案摘要**\n${detailExcerpt(content)}` } : pr ? { detail: pr } : {}) } };
+  }
+  if (prefix === 'escalation') {
+    const escalation = store.getEscalation(id);
+    if (escalation?.status !== 'pending') return {};
+    return { decision: { object: 'escalation', id, ...feishuDecisions('escalation'), notificationKey: key } };
+  }
+  if (prefix === 'project_plan') {
+    const plan = store.getProjectPlan(id);
+    if (plan?.status !== 'pending') return {};
+    const tasks = plan.tasks.map(task => `- **${task.title}**${task.dependsOn.length ? `（前置：${task.dependsOn.join('、')}）` : ''}`).join('\n');
+    return { decision: { object: 'project_plan', id, version: String(plan.version), ...feishuDecisions('project_plan'), notificationKey: key,
+      detail: `**任务拆分**\n${tasks}\n\n**方案摘要**\n${detailExcerpt(plan.content)}` } };
+  }
+  return {};
 }
 
 /** 业务键 clarification:<id> 的通知在开放入站时附带作答表单；发送时澄清已不再待作答则不带表单 */

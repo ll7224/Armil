@@ -3,15 +3,20 @@
  *
  * 按设计文档 D22 接收飞书里的操作：任务中心专用的自建应用用长连接（WSClient）只订阅卡片回调与群消息，
  * 核心仍只监听本机，不提供 HTTP 回调地址。目前开放的操作：
- * - 回答澄清（#104）：在待澄清通知卡片的表单里作答。
+ * - 回答澄清（#104）：在待澄清通知卡片的表单里作答；
+ * - 决定（#106）：方案审核（工作项方案门禁、项目方案）可批准、要求修改、拒绝；合并门禁可要求修改、拒绝、停止；
+ *   发布门禁可拒绝、停止；越界请求只能拒绝。会放行代码、发布或网络的批准只在偃师中做（见 channel.ts 的 feishuDecisions）。
  * 群里 @ 机器人的消息暂不执行任何操作（发布任务见 #105），只回复说明；未授权的发送者记入日志，便于管理员取得自己的 open_id。
  *
  * 每个操作按顺序核对：操作人在白名单内 → 来自通知群 → 同一事件没处理过 → 卡片未过期（按核心记录的发送时间）
  * → 对象版本与卡片一致且仍待处理。核对失败不执行，也不写业务事件。
  */
 import * as Lark from '@larksuiteoapi/node-sdk';
-import { answerFieldName, checkerFieldName, choiceFieldName, resultCard, type CardActionValue } from './channel.js';
-import type { AnswerKind, ProductArtifact, QuestionOptions, TaskStore } from './store.js';
+import {
+  answerFieldName, checkerFieldName, choiceFieldName, DECISION_LABELS, feishuDecisions, NOTE_FIELD, resultCard,
+  type CardActionValue, type DecisionActionValue, type DecisionObject, type FeishuDecision,
+} from './channel.js';
+import { GATE_NAMES, type AnswerKind, type GateApproval, type GateDecision, type ProductArtifact, type QuestionOptions, type TaskStore } from './store.js';
 
 /** 允许在飞书操作的人（open_id 按应用区分） */
 export interface InboundOperator {
@@ -58,6 +63,33 @@ function parseValue(value: unknown): CardActionValue | undefined {
 
 /** 回答来源在结果卡片上的标注 */
 const KIND_LABELS: Record<AnswerKind, string> = { recommended: '（采纳推荐）', option: '（选项）', custom: '（自己填写）' };
+
+const DECISIONS: readonly FeishuDecision[] = ['approve', 'request_changes', 'reject', 'stop'];
+const OBJECTS: readonly DecisionObject[] = ['gate', 'escalation', 'project_plan'];
+
+/** 决定按钮回传的值；格式不对时返回 undefined */
+function parseDecision(value: unknown): DecisionActionValue | undefined {
+  if (!isRecord(value) || value.action !== 'decide') return undefined;
+  const { object, id, version, decision, notificationKey } = value;
+  if (!OBJECTS.includes(object as DecisionObject) || !DECISIONS.includes(decision as FeishuDecision)) return undefined;
+  if (typeof id !== 'string' || !id || typeof notificationKey !== 'string' || (version !== undefined && typeof version !== 'string')) return undefined;
+  return { action: 'decide', object: object as DecisionObject, id, ...(version !== undefined ? { version } : {}), decision: decision as FeishuDecision, notificationKey };
+}
+
+/** 飞书的决定 → 门禁审批的状态 */
+const GATE_DECISION: Record<FeishuDecision, GateDecision> = { approve: 'approved', request_changes: 'changes_requested', reject: 'rejected', stop: 'stopped' };
+/** 已决定对象的状态说明 */
+const STATUS_TEXT: Record<string, string> = {
+  approved: '批准', rejected: '拒绝', changes_requested: '要求修改', stopped: '停止', superseded: '作废', dismissed: '标记为误报',
+};
+
+/** 对象已不能在这张卡片上决定时的卡片：已被人决定，或对象已更新 */
+function staleDecisionCard(name: string, status: string | undefined, decidedBy: string | undefined, decidedAt: string | undefined): Record<string, unknown> {
+  if (status && status !== 'pending' && status !== 'superseded' && decidedAt) {
+    return resultCard(`${name}已处理`, `${actorText(decidedBy)}已于 ${timeText(decidedAt)} ${STATUS_TEXT[status] ?? status}。`, 'done');
+  }
+  return resultCard(`${name}已失效`, '对象已更新或已作废，这张卡片不能再操作。请在偃师中查看最新状态。', 'inactive');
+}
 
 /** 回答列表：问题加粗，回答缩进；有来源时标注采纳推荐 / 选项 / 自己填写 */
 const answersText = (artifact: ProductArtifact) => (artifact.questions ?? [])
@@ -134,17 +166,94 @@ export class FeishuInbound {
   private cardResponse(operatorId: string, chatId: string, action: Record<string, unknown>): CardCallbackResponse {
     const operator = this.authorize(operatorId, chatId);
     if (!operator) return { toast: { type: 'error', content: FORBIDDEN } };
+    const form = isRecord(action.form_value) ? action.form_value : {};
+    const decision = parseDecision(action.value);
+    if (decision) {
+      if (decision.notificationKey !== `${decision.object}:${decision.id}`) return { toast: { type: 'error', content: '无法识别的操作，请在偃师中处理' } };
+      return this.expired(decision.notificationKey) ?? this.decide(operator, decision, form);
+    }
     const value = parseValue(action.value);
     if (!value || value.notificationKey !== `clarification:${value.artifactId}`) return { toast: { type: 'error', content: '无法识别的操作，请在偃师中处理' } };
+    return this.expired(value.notificationKey) ?? this.answer(operator, value, form);
+  }
 
-    const { store } = this.options;
-    const notification = store.getNotification(value.notificationKey);
+  /** 卡片没有通知记录或已过期（按核心记录的发送时间）时的回应；有效时返回 undefined */
+  private expired(notificationKey: string): CardCallbackResponse | undefined {
+    const notification = this.options.store.getNotification(notificationKey);
     if (!notification?.sentAt) return { toast: { type: 'error', content: '找不到这张卡片的通知记录，请在偃师中处理' } };
-    if (this.now() - Date.parse(notification.sentAt) > this.options.cardTtlMs) {
-      return { toast: { type: 'warning', content: '卡片已过期，请在偃师中处理' },
-        card: { type: 'raw', data: resultCard('卡片已过期', '这张卡片已超过有效期，按钮不再可用。请在偃师中处理。', 'inactive') } };
+    if (this.now() - Date.parse(notification.sentAt) <= this.options.cardTtlMs) return undefined;
+    return { toast: { type: 'warning', content: '卡片已过期，请在偃师中处理' },
+      card: { type: 'raw', data: resultCard('卡片已过期', '这张卡片已超过有效期，按钮不再可用。请在偃师中处理。', 'inactive') } };
+  }
+
+  /**
+   * 在飞书做一个决定：按服务端当前的对象重新计算允许的决定（不信任卡片），核对对象仍待决定且版本与卡片一致，
+   * 要求修改必须写说明；决定人记为 feishu:<显示名>。桌面端与飞书同时操作时只有先提交的生效。
+   */
+  private decide(operator: InboundOperator, value: DecisionActionValue, form: Record<string, unknown>): CardCallbackResponse {
+    const { store } = this.options;
+    const note = String(form[NOTE_FIELD] ?? '').trim();
+    if (note.length > 4_000) return { toast: { type: 'error', content: '说明太长，请控制在 4000 字以内' } };
+    const actor = `feishu:${operator.name}`;
+    const label = DECISION_LABELS[value.decision];
+    const refuse = (allowed: FeishuDecision[]) => (allowed.includes(value.decision) ? undefined
+      : { toast: { type: 'error' as const, content: `「${label}」请在偃师中操作` } });
+    const needsNote = value.decision === 'request_changes' && !note ? { toast: { type: 'error' as const, content: '要求修改时请填写说明，会交给 Agent' } } : undefined;
+    const done = (title: string, what: string): CardCallbackResponse => {
+      this.options.log?.(`[feishu-inbound] ${operator.name} 在飞书${label}：${what}`);
+      return { toast: { type: 'success', content: `已${label}` },
+        card: { type: 'raw', data: resultCard(title, `${operator.name}（飞书）于 ${timeText(new Date(this.now()).toISOString())} ${label}：${what}${note ? `\n\n**说明**：${note}` : ''}`, 'done') } };
+    };
+
+    if (value.object === 'gate') {
+      const gate = store.getGate(value.id);
+      if (!gate) return { toast: { type: 'error', content: '门禁审批不存在，请在偃师中处理' } };
+      const name = GATE_NAMES[gate.gate];
+      const stale = (current: GateApproval | undefined): CardCallbackResponse => ({ toast: { type: 'warning', content: `${name}已处理或已作废` },
+        card: { type: 'raw', data: staleDecisionCard(name, current?.status, current?.decidedBy, current?.decidedAt) } });
+      const denied = refuse(feishuDecisions('gate', gate.gate).allowed);
+      if (denied) return denied;
+      if (gate.status !== 'pending' || gate.objectVersion !== value.version) return stale(gate);
+      if (needsNote) return needsNote;
+      const decided = store.decideGate(gate.id, GATE_DECISION[value.decision], actor, note || undefined);
+      if (!decided) return stale(store.getGate(gate.id));
+      const item = store.getWorkItem(gate.workItemId);
+      return done(`${name}：已${label}`, `${name}${item ? `（${item.title}）` : ''}`);
     }
 
+    if (value.object === 'escalation') {
+      const escalation = store.getEscalation(value.id);
+      if (!escalation) return { toast: { type: 'error', content: '越界请求不存在，请在偃师中处理' } };
+      const stale = (current = store.getEscalation(value.id)): CardCallbackResponse => ({ toast: { type: 'warning', content: '越界请求已处理' },
+        card: { type: 'raw', data: staleDecisionCard('越界请求', current?.status, current?.decidedBy, current?.decidedAt) } });
+      const denied = refuse(feishuDecisions('escalation').allowed);
+      if (denied) return denied;
+      if (escalation.status !== 'pending') return stale(escalation);
+      const decided = store.decideEscalation(escalation.id, 'rejected', note || undefined, actor);
+      return decided ? done(`越界请求：已${label}`, `越界请求「${escalation.subject}」`) : stale();
+    }
+
+    const plan = store.getProjectPlan(value.id);
+    if (!plan) return { toast: { type: 'error', content: '项目方案不存在，请在偃师中处理' } };
+    const stale = (current = store.getProjectPlan(value.id)): CardCallbackResponse => ({ toast: { type: 'warning', content: '项目方案已处理或已被新版本取代' },
+      card: { type: 'raw', data: staleDecisionCard('项目方案', current?.status, current?.decidedBy, current?.decidedAt) } });
+    const denied = refuse(feishuDecisions('project_plan').allowed);
+    if (denied) return denied;
+    if (plan.status !== 'pending' || String(plan.version) !== value.version) return stale(plan);
+    if (needsNote) return needsNote;
+    try {
+      const decided = store.decideProjectPlan(plan.projectId, plan.id, plan.version, GATE_DECISION[value.decision] as 'approved' | 'rejected' | 'changes_requested', note || undefined, actor);
+      const created = Object.keys(decided.workItems).length;
+      return done(`项目方案：已${label}`, `第 ${plan.version} 版项目方案${value.decision === 'approve' ? `，已创建 ${created} 个任务` : ''}`);
+    } catch {
+      // 并发决定或版本被取代：store 在事务里拒绝，卡片换成当前状态
+      return stale();
+    }
+  }
+
+  /** 在飞书回答一轮澄清 */
+  private answer(operator: InboundOperator, value: CardActionValue, form: Record<string, unknown>): CardCallbackResponse {
+    const { store } = this.options;
     const current = store.getArtifact(value.artifactId);
     if (current?.kind !== 'clarification') return { toast: { type: 'error', content: '澄清不存在，请在偃师中处理' } };
     if (current.status !== 'pending' || current.version !== value.version) {
@@ -152,7 +261,6 @@ export class FeishuInbound {
         card: { type: 'raw', data: staleClarificationCard(current) } };
     }
 
-    const form = isRecord(action.form_value) ? action.form_value : {};
     const results = current.questions!.map((_, index) => formAnswer(form, index, current.questionOptions?.[index]));
     // 只记勾选器的状态（不记填写内容），用来核对飞书在表单里回传勾选器的方式
     const checkers = Object.entries(form).filter(([key]) => /^choice_\d+_\d+$/.test(key)).map(([key, value]) => `${key}=${String(value)}`);
