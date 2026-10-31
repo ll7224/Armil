@@ -3,7 +3,7 @@
  */
 import { AuthError } from './sse.js';
 import type { HistoryEvent } from './timeline.js';
-import type { ConnectionDiagnosticRequest, ConnectionDiagnosticResult, BoardItem, Discussion, DiscussionMessage, ProjectDiscussion, ProjectPlan, ProjectSuggestion, ProjectDiscussionMessage, Escalation, GateAction, GateApproval, IntakeReport, IssueCandidate, NewWorkItem, ProductArtifact, ProjectSummary, SetupChange, SetupSnapshot, Snapshot, WorkItemDetail } from './types.js';
+import type { ConnectionDiagnosticRequest, ConnectionDiagnosticResult, BoardItem, Discussion, DiscussionMessage, ProjectDiscussion, ProjectPlan, ProjectSuggestion, ProjectDiscussionMessage, Escalation, GateAction, GateApproval, IntakeReport, IssueCandidate, NewWorkItem, ProductArtifact, ProjectSummary, SetupChange, SetupSnapshot, Snapshot, WorkItemDetail, Machine, Machines, MachineSettings, JoinCode } from './types.js';
 
 /** 待管理员处理的全部事项 */
 export interface PendingDecisions {
@@ -56,6 +56,18 @@ export class CoreClient {
   /** 检查仓库访问；GitLab 项目带上表单里的令牌（或环境变量名）与实例字段，都不填时核心用已配置的令牌 */
   checkRepository(url: string, gitlab: { token?: string; tokenEnv?: string; apiBaseUrl?: string; caFile?: string; baseBranch?: string; projectId?: string } = {}): Promise<{ ok: boolean; message: string; expiresAt?: string }> {
     return this.request('/api/v1/setup/check-repository', { method: 'POST', body: JSON.stringify({ url, ...gitlab }) });
+  }
+
+  /** 远端机器（D24）：列表、生成加入码、修改设置、吊销 */
+  machines(): Promise<Machines> { return this.request('/api/v1/machines'); }
+  createJoinCode(settings: MachineSettings): Promise<JoinCode> {
+    return this.request('/api/v1/machines/join-codes', { method: 'POST', body: JSON.stringify(settings) });
+  }
+  updateMachine(id: string, settings: MachineSettings): Promise<Machine> {
+    return this.request(`/api/v1/machines/${encodeURIComponent(id)}`, { method: 'PUT', body: JSON.stringify(settings) });
+  }
+  revokeMachine(id: string): Promise<Machine> {
+    return this.request(`/api/v1/machines/${encodeURIComponent(id)}/revoke`, { method: 'POST' });
   }
 
   connectionDiagnostics(input: ConnectionDiagnosticRequest, signal?: AbortSignal): Promise<ConnectionDiagnosticResult> {

@@ -10,6 +10,7 @@
     "start:once": "tsx src/index.ts",
     "start:center": "tsx src/task-center/main.ts",
     "center:token": "tsx src/task-center/token-cli.ts",
+    "worker": "tsx src/task-center/worker-main.ts",
     "center:worker-image": "docker build -t agent-os-worker:latest docker/worker",
     "build": "tsc",
     "test": "tsx --test tests/*.test.mjs",

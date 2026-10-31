@@ -1,0 +1,364 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { createServer, request } from 'node:http';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { openDatabase } from '../src/task-center/db.ts';
+import { TaskStore } from '../src/task-center/store.ts';
+import { GitWorkspaces } from '../src/task-center/git-workspace.ts';
+import { AgentRegistry } from '../src/task-center/agents.ts';
+import { TaskScheduler } from '../src/task-center/scheduler.ts';
+import { RoutingExecutor, createMockExecutor } from '../src/task-center/executor.ts';
+import { ModelAccessRegistry } from '../src/task-center/model-proxy.ts';
+import { MachineStore, JOIN_CODE_TTL_MS } from '../src/task-center/machines.ts';
+import { PlacedCliExecutor, RemoteStageExecutor } from '../src/task-center/remote-executor.ts';
+import { createWorkerEntryServer } from '../src/task-center/worker-entry.ts';
+import { WorkerDaemon } from '../src/task-center/worker-daemon.ts';
+import { checkPlacements } from '../scripts/acceptance/invariants.ts';
+
+const git = (cwd, ...args) => execFileSync('git', args, { cwd, encoding: 'utf8' }).trim();
+const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
+async function waitFor(check, what, timeoutMs = 20_000) {
+  const deadline = Date.now() + timeoutMs;
+  for (;;) {
+    const value = await check();
+    if (value) return value;
+    if (Date.now() > deadline) throw new Error(`等待超时：${what}`);
+    await sleep(25);
+  }
+}
+const listen = server => new Promise(resolve => server.listen(0, '127.0.0.1', () => resolve(server.address().port)));
+
+test('machines: a join code works once within 10 minutes; credentials are stored hashed and stop working when revoked', () => {
+  const { db } = openDatabase(':memory:');
+  const clock = { now: Date.parse('2026-11-01T00:00:00Z') };
+  const machines = new MachineStore(db, () => clock.now);
+  const { code } = machines.createJoinCode({ name: '书房 Mac mini', maxConcurrency: 2, projects: ['demo'] });
+  const { machine, credential } = machines.redeem(code);
+  assert.deepEqual([machine.name, machine.maxConcurrency, machine.projects], ['书房 Mac mini', 2, ['demo']]);
+  assert.throws(() => machines.redeem(code), /已被使用/);
+  assert.equal(machines.authenticate(credential).id, machine.id);
+  const stored = JSON.stringify(db.prepare('SELECT * FROM worker_machines').all()) + JSON.stringify(db.prepare('SELECT * FROM worker_join_codes').all());
+  assert.ok(!stored.includes(credential) && !stored.includes(code), 'only hashes are stored');
+
+  const late = machines.createJoinCode({ name: 'late', maxConcurrency: 1 });
+  clock.now += JOIN_CODE_TTL_MS + 1;
+  assert.throws(() => machines.redeem(late.code), /已过期/);
+  assert.equal(machines.update(machine.id, { name: '书房', maxConcurrency: 1, projects: null }).projects, undefined);
+  assert.ok(machines.revoke(machine.id));
+  assert.equal(machines.authenticate(credential), undefined);
+  assert.throws(() => machines.update(machine.id, { name: 'x', maxConcurrency: 1 }), /已吊销/);
+  db.close();
+});
+
+test('token binding: a remote attempt token only works through that machine tunnel; local tokens never work through a tunnel', () => {
+  const access = new ModelAccessRegistry();
+  const remoteToken = access.issue({ projectId: 'p', machineId: 'm1' });
+  const localToken = access.issue({ projectId: 'p' });
+  access.bindOrigin('127.0.0.1', 50001, 'm1');
+  access.bindOrigin('127.0.0.1', 50002, 'm2');
+  const via = port => ({ remoteAddress: '::ffff:127.0.0.1', remotePort: port });
+  assert.ok(access.resolve(remoteToken, via(50001)));
+  assert.equal(access.resolve(remoteToken, via(50002)), undefined, 'another machine');
+  assert.equal(access.resolve(remoteToken, via(40000)), undefined, 'not through a tunnel');
+  assert.equal(access.resolve(localToken, via(50001)), undefined, 'local token through a tunnel');
+  assert.ok(access.resolve(localToken, via(40000)));
+  access.unbindOrigin('127.0.0.1', 50001);
+  assert.equal(access.resolve(remoteToken, via(50001)), undefined);
+});
+
+/** 不需要 Docker 的容器替身：在 worktree 里提交一个文件、输出 Claude 的结果行；hang 时一直等到被中止 */
+function fakeRunner({ hang = false, file = 'export.js' } = {}) {
+  const runs = [];
+  return {
+    runs,
+    async check() { return undefined; },
+    async run({ name, spec, mirror, worktree, onLine, signal }) {
+      runs.push({ name, spec, mirror, worktree });
+      onLine({ stream: 'stdout', text: JSON.stringify({ type: 'system', subtype: 'init', session_id: 's' }) });
+      if (hang) {
+        await new Promise((_resolve, reject) => signal.addEventListener('abort', () => reject(new Error('aborted')), { once: true }));
+      }
+      writeFileSync(join(worktree, file), 'export const x = 1;\n');
+      git(worktree, 'add', '.');
+      git(worktree, '-c', 'user.name=w', '-c', 'user.email=w@w', 'commit', '-q', '-m', '远端提交');
+      onLine({ stream: 'stderr', text: 'warn: 示例' });
+      onLine({ stream: 'stdout', text: JSON.stringify({ type: 'result', subtype: 'success', result: '远端完成导出', session_id: 's' }) });
+      return 0;
+    },
+  };
+}
+
+async function harness(t, { leaseMs = 3_000, localReady = false } = {}) {
+  const root = mkdtempSync(join(tmpdir(), 'remote-worker-'));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const source = join(root, 'source');
+  execFileSync('git', ['init', '-q', '-b', 'main', source]);
+  writeFileSync(join(source, 'README.md'), '# demo\n');
+  git(source, 'add', '.');
+  git(source, '-c', 'user.name=t', '-c', 'user.email=t@t', 'commit', '-q', '-m', 'init');
+
+  const { db } = openDatabase(join(root, 'tc.db'));
+  t.after(() => db.close());
+  const store = new TaskStore(db);
+  const dataDir = join(root, 'core');
+  const workspaces = new GitWorkspaces(dataDir);
+  const machines = new MachineStore(db);
+  const access = new ModelAccessRegistry();
+  const worker = { image: 'agent-os-worker:latest', internalNetwork: 'n', gatewayName: 'g', claudeAllowedTools: ['Read'], codexSandbox: 'workspace-write', memory: '1g', cpus: '1' };
+  const remote = new RemoteStageExecutor({ dataDir, worker, workspaces, store, machines, leaseMs });
+  remote.localCliReady = localReady;
+  const project = { id: 'demo', name: 'demo', workspaceDir: source, maxConcurrency: 2, models: {}, baseRef: 'HEAD' };
+  const agents = new AgentRegistry([
+    { id: 'coder', role: '程序员', capabilities: ['develop'], engine: 'claude-code', provider: 'anthropic', model: 'm', skills: [], projects: ['demo'], maxConcurrency: 2 },
+  ], [project]);
+  const localRuns = [];
+  const local = { async run(execution) { localRuns.push(execution.stage.id); return { output: '本机执行' }; }, async inspectInterrupted() { return { kind: 'restart' }; } };
+  const stopAtDelivery = { async run() { return { output: '', needsAttention: '测试到交付为止' }; }, async inspectInterrupted() { return { kind: 'restart' }; } };
+  const scheduler = new TaskScheduler(store, new RoutingExecutor({ direct: createMockExecutor(1), cli: new PlacedCliExecutor(local, remote), core: { deliver: stopAtDelivery, ci: stopAtDelivery, merge: stopAtDelivery, release: stopAtDelivery } }), [project], {
+    agents, owner: 'core', leaseMs, pollIntervalMs: 50, globalConcurrency: 1, machines: remote,
+    modelAccess: { registry: access, anthropicBaseUrl: 'http://127.0.0.1:7421/anthropic', openaiBaseUrl: 'http://127.0.0.1:7421/openai/v1' },
+  });
+  t.after(() => scheduler.stop());
+
+  // 假的模型代理：按连接来源核对令牌，回显结果
+  const fakeProxy = createServer((req, res) => {
+    const context = access.resolve(req.headers['x-api-key'], req.socket);
+    res.writeHead(context ? 200 : 401, { 'content-type': 'application/json' });
+    res.end(JSON.stringify({ stageId: context?.stageId ?? null }));
+  });
+  const proxyPort = await listen(fakeProxy);
+  t.after(() => { fakeProxy.closeAllConnections(); fakeProxy.close(); });
+  const entry = createWorkerEntryServer({ machines, remote, access, modelProxy: { host: '127.0.0.1', port: proxyPort }, egressProxy: { host: '127.0.0.1', port: proxyPort }, leaseMs });
+  const entryPort = await listen(entry);
+  t.after(() => { entry.closeAllConnections(); entry.close(); });
+  const coreUrl = `http://127.0.0.1:${entryPort}`;
+
+  const joinMachine = async () => {
+    const { code } = machines.createJoinCode({ name: '远端一号', maxConcurrency: 1 });
+    const reply = await post(coreUrl, '/worker/v1/join', { code });
+    return reply.body;
+  };
+  const daemon = (credential, runner, extra = {}) => {
+    const d = new WorkerDaemon({ coreUrl, credential, dataDir: join(root, `daemon-${Math.random().toString(36).slice(2)}`), listenHost: '127.0.0.1', modelPort: 0, egressPort: 0,
+      runner, version: 'test', pollMs: 50, heartbeatMs: 300, log: () => {}, ...extra });
+    t.after(() => d.stop());
+    return d;
+  };
+  const publish = () => store.createWorkItem({ projectId: 'demo', template: 'development', title: '加导出', goal: '支持导出 CSV' });
+  return { root, db, store, machines, remote, scheduler, access, coreUrl, join: joinMachine, daemon, publish, localRuns, workspaces, entry };
+}
+
+/** 发 JSON 请求，返回状态码与解析后的响应 */
+function post(base, path, body, credential) {
+  const payload = JSON.stringify(body);
+  return new Promise((resolve, reject) => {
+    const req = request(new URL(path, base), { method: 'POST', headers: { 'content-type': 'application/json', ...(credential ? { authorization: `Bearer ${credential}` } : {}) } }, async res => {
+      let text = '';
+      for await (const chunk of res) text += chunk;
+      resolve({ status: res.statusCode, body: text ? JSON.parse(text) : {} });
+    });
+    req.on('error', reject);
+    req.end(payload);
+  });
+}
+
+const develop = (store, item) => store.listStageTasks(item.id).find(stage => stage.stageKey === 'develop');
+
+test('remote develop stage: the core assigns it to the machine, code goes there and back as bundles, logs are parsed, and delivery continues on the core', async t => {
+  const h = await harness(t);
+  const { credential, machineId } = await h.join();
+  const runner = fakeRunner();
+  const daemon = h.daemon(credential, runner);
+  await daemon.start();
+  await waitFor(() => h.remote.anyOnline(), 'machine online');
+  const item = h.publish();
+  h.scheduler.start();
+
+  await waitFor(() => develop(h.store, item).status === 'completed', 'develop completed');
+  const stage = develop(h.store, item);
+  assert.match(stage.result, /远端完成导出/);
+  assert.match(stage.result, /新增提交：\n- [0-9a-f]{8} 远端提交/);
+  assert.deepEqual(h.localRuns, [], 'nothing ran on the core host');
+
+  // 提交已经回到核心的分支上，交付照常在核心继续
+  const branch = `agent-os/${item.id}`;
+  const mirror = h.workspaces.mirrorPath('demo');
+  assert.equal(git(mirror, 'log', '-1', '--format=%s', branch), '远端提交');
+  assert.equal(git(mirror, 'show', `${branch}:export.js`), 'export const x = 1;');
+  await waitFor(() => h.store.listStageTasks(item.id).find(s => s.stageKey === 'deliver')?.status === 'needs_attention', 'delivery reached on the core');
+
+  // 容器规格与本机相同：代理地址指向远端网关、只带临时令牌；日志落盘在核心
+  const { spec, worktree } = runner.runs[0];
+  assert.equal(spec.env.ANTHROPIC_BASE_URL, 'http://agent-os-gateway:7421/anthropic');
+  assert.match(spec.env.ANTHROPIC_API_KEY, /^aos_px_/);
+  assert.equal(spec.env.ANTHROPIC_MODEL, 'm');
+  assert.ok(!JSON.stringify(spec).includes(credential), 'the machine credential is not given to the container');
+  assert.ok(worktree.includes('daemon-'));
+  const log = readFileSync(join(h.root, 'core', 'logs', stage.id, 'attempt-1.log'), 'utf8');
+  assert.match(log, /\[stderr\] warn: 示例/);
+  assert.match(log, /"result":"远端完成导出"/);
+
+  // 时间线与审计：派给机器、收下结果
+  const events = h.store.listWorkItemEvents(item.id).filter(e => e.type === 'attempt.machine').map(e => [e.payload.action, e.payload.machineId, e.payload.attempt]);
+  assert.deepEqual(events, [['assigned', machineId, 1], ['result', machineId, 1]]);
+  assert.deepEqual(checkPlacements(h.store.listWorkItemEvents(item.id)), []);
+});
+
+test('lost contact: no heartbeat for the lease voids the attempt, its late results are refused, and the stage is reassigned', async t => {
+  const h = await harness(t);
+  const first = await h.join();
+  // 上线但不启动定时心跳：领到指派后就「断网」
+  const frozen = h.daemon(first.credential, fakeRunner({ hang: true }));
+  await frozen.checkStatus();
+  await frozen.pollOnce();
+  const item = h.publish();
+  h.scheduler.start();
+  await waitFor(() => h.remote.running(first.machineId).length === 1, 'assigned to the frozen machine');
+  await frozen.pollOnce();
+  await waitFor(() => frozen.attempts.length === 1, 'frozen daemon picked it up');
+  const key = frozen.attempts[0];
+
+  await waitFor(() => h.store.listWorkItemEvents(item.id).some(e => e.type === 'attempt.machine' && e.payload.action === 'voided'), 'voided', 15_000);
+  const voided = h.store.listWorkItemEvents(item.id).find(e => e.type === 'attempt.machine' && e.payload.action === 'voided');
+  assert.match(voided.payload.reason, /失联/);
+  // 作废后的上传一律拒收；下次心跳被告知终止容器
+  assert.equal((await post(h.coreUrl, `/worker/v1/attempts/${key}/result`, { exitCode: 0 }, first.credential)).status, 409);
+  // 「恢复网络」时自检不通过，避免这台机器又被指派
+  frozen.status = { ready: false, reason: '测试：断网后不再接任务' };
+  await frozen.heartbeat();
+  await waitFor(() => frozen.attempts.length === 0, 'frozen container stopped');
+
+  // 另一台机器上线后接手重跑
+  const second = await h.join();
+  const daemon = h.daemon(second.credential, fakeRunner());
+  await daemon.start();
+  await waitFor(() => develop(h.store, item).status === 'completed', 'rerun completed', 20_000);
+  assert.equal(develop(h.store, item).attempts, 2);
+  const actions = h.store.listWorkItemEvents(item.id).filter(e => e.type === 'attempt.machine').map(e => `${e.payload.attempt}:${e.payload.action}:${e.payload.machineId === first.machineId ? 'A' : 'B'}`);
+  assert.deepEqual(actions, ['1:assigned:A', '1:voided:A', '2:assigned:B', '2:result:B']);
+  assert.deepEqual(checkPlacements(h.store.listWorkItemEvents(item.id)), []);
+});
+
+test('revoking a machine voids its running attempt immediately and its credential stops working', async t => {
+  const h = await harness(t);
+  const { credential, machineId } = await h.join();
+  const daemon = h.daemon(credential, fakeRunner({ hang: true }));
+  await daemon.start();
+  await waitFor(() => h.remote.anyOnline(), 'online');
+  const item = h.publish();
+  h.scheduler.start();
+  await waitFor(() => daemon.attempts.length === 1, 'running remotely');
+  h.machines.revoke(machineId);
+  h.remote.revokeMachine(machineId);
+  await waitFor(() => h.store.listWorkItemEvents(item.id).some(e => e.type === 'attempt.machine' && e.payload.action === 'voided'), 'voided');
+  assert.equal((await post(h.coreUrl, '/worker/v1/poll', {}, credential)).status, 401);
+  // 没有其他机器、本机也不可用：阶段放回就绪等待
+  await waitFor(() => develop(h.store, item).status === 'ready', 'back to ready');
+  assert.equal(h.remote.anyOnline(), false);
+});
+
+test('tunnel: the daemon forwards proxy traffic through the entry, and only the assigned machine can use an attempt token', async t => {
+  const h = await harness(t);
+  const { credential, machineId } = await h.join();
+  const daemon = h.daemon(credential, fakeRunner(), { modelPort: 0 });
+  await daemon.start();
+  const port = daemon.tunnelPorts.model;
+  const bound = h.access.issue({ projectId: 'demo', stageId: 's-remote', machineId });
+  const other = h.access.issue({ projectId: 'demo', stageId: 's-other', machineId: 'someone-else' });
+  const local = h.access.issue({ projectId: 'demo', stageId: 's-local' });
+  const call = token => new Promise((resolve, reject) => {
+    const req = request({ host: '127.0.0.1', port, path: '/anthropic/v1/messages', method: 'POST', headers: { 'x-api-key': token } }, async res => {
+      let text = '';
+      for await (const chunk of res) text += chunk;
+      resolve({ status: res.statusCode, body: JSON.parse(text) });
+    });
+    req.on('error', reject);
+    req.end('{}');
+  });
+  assert.deepEqual(await call(bound), { status: 200, body: { stageId: 's-remote' } });
+  assert.equal((await call(other)).status, 401);
+  assert.equal((await call(local)).status, 401);
+
+  // 吊销后隧道断开，新的隧道也打不开
+  h.machines.revoke(machineId);
+  h.entry.dropMachine(machineId);
+  await assert.rejects(call(bound));
+});
+
+test('audit: placements catch double assignment, results from the wrong machine and results after voiding', () => {
+  const event = (seq, attempt, action, machineId) => ({ seq, type: 'attempt.machine', createdAt: '', payload: { workItemId: 'w', stageId: 's', attempt, machineId, machineName: machineId, action } });
+  assert.deepEqual(checkPlacements([event(1, 1, 'assigned', 'A'), event(2, 1, 'result', 'A')]), []);
+  const findings = checkPlacements([
+    event(1, 1, 'assigned', 'A'), event(2, 1, 'assigned', 'B'),
+    event(3, 2, 'assigned', 'A'), event(4, 2, 'result', 'B'),
+    event(5, 3, 'assigned', 'A'), event(6, 3, 'voided', 'A'), event(7, 3, 'result', 'A'),
+    event(8, 4, 'assigned', 'A'), event(9, 4, 'result', 'A'), event(10, 4, 'result', 'A'),
+  ]).map(f => f.message);
+  assert.equal(findings.length, 4);
+  assert.match(findings[0], /第 1 次尝试先后派给 A 与 B/);
+  assert.match(findings[1], /第 2 次尝试派给 A，却收下了 B 的结果/);
+  assert.match(findings[2], /第 3 次尝试作废后又收下了结果/);
+  assert.match(findings[3], /第 4 次尝试收下了 2 次结果/);
+});
+
+test('admin API: machines are listed with online state, join codes come with the command, and settings validate projects', async t => {
+  const { createTaskCenterHandler } = await import('../src/task-center/http.ts');
+  const { AdminTokenStore } = await import('../src/task-center/auth.ts');
+  const h = await harness(t);
+  const tokens = new AdminTokenStore(h.db);
+  const token = tokens.issue();
+  const server = createServer(createTaskCenterHandler({ store: h.store, tokens, projects: [{ id: 'demo' }], ledger: {}, machines: { store: h.machines, remote: h.remote, entryUrl: h.coreUrl, onRevoke: id => h.entry.dropMachine(id) } }));
+  const port = await listen(server);
+  t.after(() => { server.closeAllConnections(); server.close(); });
+  const api = (method, path, body) => new Promise((resolve, reject) => {
+    const req = request({ host: '127.0.0.1', port, path, method, headers: { authorization: `Bearer ${token}`, 'content-type': 'application/json' } }, async res => {
+      let text = '';
+      for await (const chunk of res) text += chunk;
+      resolve({ status: res.statusCode, body: JSON.parse(text) });
+    });
+    req.on('error', reject);
+    req.end(body ? JSON.stringify(body) : undefined);
+  });
+  assert.equal((await api('POST', '/api/v1/machines/join-codes', { name: 'x', maxConcurrency: 1, projects: ['nope'] })).status, 400);
+  const created = await api('POST', '/api/v1/machines/join-codes', { name: '机房', maxConcurrency: 2 });
+  assert.equal(created.status, 200);
+  assert.equal(created.body.command, `pnpm worker join --core ${h.coreUrl} --code ${created.body.code}`);
+  const joined = await post(h.coreUrl, '/worker/v1/join', { code: created.body.code });
+  await post(h.coreUrl, '/worker/v1/poll', { status: { ready: true, version: 't' } }, joined.body.credential);
+  const listed = await api('GET', '/api/v1/machines');
+  assert.deepEqual([listed.body.enabled, listed.body.machines[0].name, listed.body.machines[0].online], [true, '机房', true]);
+  assert.ok(!JSON.stringify(listed.body).includes(joined.body.credential));
+  const edited = await api('PUT', `/api/v1/machines/${joined.body.machineId}`, { name: '机房 2', maxConcurrency: 1, projects: ['demo'] });
+  assert.deepEqual([edited.body.name, edited.body.projects], ['机房 2', ['demo']]);
+  const revoked = await api('POST', `/api/v1/machines/${joined.body.machineId}/revoke`);
+  assert.deepEqual([revoked.status, Boolean(revoked.body.revokedAt), revoked.body.online], [200, true, false]);
+});
+
+test('desktop machines page: states read clearly, revoked machines are separated, and the form reads project scope', async () => {
+  const { machineState, machineList, readMachineForm } = await import('../desktop/src/ui/machines.ts');
+  const now = Date.parse('2026-11-01T10:00:00Z');
+  const base = { id: 'm1', name: '书房', maxConcurrency: 2, createdAt: '2026-11-01T00:00:00Z', running: [], online: false };
+  assert.equal(machineState({ ...base, online: true, running: [{ stageId: 's', workItemId: 'w', attempt: 1 }] }, now).label, '在线 · 执行中 1/2');
+  assert.equal(machineState(base, now).label, '等待守护进程首次连接');
+  assert.equal(machineState({ ...base, lastSeenAt: '2026-11-01T09:58:00Z', status: { ready: false, reason: 'Worker 镜像不存在' } }, now).label, '自检未通过：Worker 镜像不存在');
+  assert.equal(machineState({ ...base, lastSeenAt: '2026-11-01T09:00:00Z', status: { ready: true } }, now).label, '离线 · 最后联络 1 小时前');
+  assert.equal(machineState({ ...base, revokedAt: '2026-11-01T09:00:00Z' }, now).tone, 'off');
+
+  const html = machineList({ enabled: true, machines: [{ ...base, projects: ['demo'] }, { ...base, id: 'm2', name: '旧机器', revokedAt: 'x' }] }, [{ id: 'demo', name: '演示项目' }], undefined, now);
+  assert.match(html, /演示项目/);
+  assert.match(html, /已吊销<\/h2>.*旧机器/s);
+  assert.match(machineList({ enabled: false, machines: [] }, []), /还没有配置 Worker 入口/);
+
+  const form = data => ({ entries: data });
+  const fake = values => {
+    const map = new Map(Object.entries(values));
+    globalThis.FormData = class { constructor() {} get(key) { const v = map.get(key); return Array.isArray(v) ? v[0] : v ?? null; } getAll(key) { const v = map.get(key); return Array.isArray(v) ? v : v === undefined ? [] : [v]; } };
+    return form(values);
+  };
+  assert.deepEqual(readMachineForm(fake({ name: ' 机房 ', maxConcurrency: '3', machineProject: ['a', 'b'] })), { name: '机房', maxConcurrency: 3, projects: ['a', 'b'] });
+  assert.deepEqual(readMachineForm(fake({ name: 'x', maxConcurrency: '1', allProjects: 'on', machineProject: ['a'] })), { name: 'x', maxConcurrency: 1, projects: null });
+  delete globalThis.FormData;
+});

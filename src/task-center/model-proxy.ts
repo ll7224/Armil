@@ -81,7 +81,18 @@ export interface ModelAccessContext extends UsageAttribution {
   connection?: ModelRoute;
   /** 便于日志排查的说明，例如「阶段 test 第 2 次尝试」 */
   label?: string;
+  /** 派给远端机器的尝试（D24）：令牌只能经这台机器的隧道使用 */
+  machineId?: string;
 }
+
+/** 连接来源：代理收到的 TCP 连接的对端地址与端口 */
+export interface ConnectionOrigin {
+  remoteAddress?: string;
+  remotePort?: number;
+}
+
+/** 规范化回环地址，IPv4 映射的 IPv6 形式与 IPv4 视为同一个 */
+const originKey = (address: string | undefined, port: number | undefined) => `${(address ?? '').replace(/^::ffff:/, '')}:${port ?? ''}`;
 
 /**
  * 执行尝试级别的临时访问令牌注册表。
@@ -90,6 +101,11 @@ export interface ModelAccessContext extends UsageAttribution {
  */
 export class ModelAccessRegistry {
   private readonly tokens = new Map<string, ModelAccessContext>();
+  /**
+   * Worker 入口转发远端隧道时，核心在本机连向代理所用的「地址:端口」→ 机器 id。
+   * 代理按连接的对端地址查到它来自哪台机器，远端尝试的令牌只在来源一致时有效（D24）。
+   */
+  private readonly origins = new Map<string, string>();
 
   /** 为一次执行尝试签发令牌；执行结束务必 revoke */
   issue(context: ModelAccessContext): string {
@@ -107,8 +123,24 @@ export class ModelAccessRegistry {
     this.tokens.delete(token);
   }
 
-  resolve(token: string | undefined): ModelAccessContext | undefined {
-    return token ? this.tokens.get(token) : undefined;
+  /**
+   * 查找令牌对应的尝试。
+   * @param origin 连接来源；派给远端机器的令牌只在经该机器的隧道连入时有效，本机尝试的令牌经任何隧道连入都无效
+   */
+  resolve(token: string | undefined, origin?: ConnectionOrigin): ModelAccessContext | undefined {
+    const context = token ? this.tokens.get(token) : undefined;
+    if (!context) return undefined;
+    const machine = origin ? this.origins.get(originKey(origin.remoteAddress, origin.remotePort)) : undefined;
+    return context.machineId === machine ? context : undefined;
+  }
+
+  /** 登记一条隧道在本机连向代理的本端地址，连接关闭时务必 unbindOrigin */
+  bindOrigin(localAddress: string | undefined, localPort: number | undefined, machineId: string): void {
+    this.origins.set(originKey(localAddress, localPort), machineId);
+  }
+
+  unbindOrigin(localAddress: string | undefined, localPort: number | undefined): void {
+    this.origins.delete(originKey(localAddress, localPort));
   }
 }
 
@@ -279,7 +311,7 @@ export function createModelProxyServer(deps: ModelProxyDeps): Server {
     url.searchParams.delete('key');
     if (!route || req.method !== 'POST') throw new ProxyDenied(404, 'not_found', `代理不支持 ${req.method} ${url.pathname}`);
 
-    const context = deps.access.resolve(accessToken(req.headers));
+    const context = deps.access.resolve(accessToken(req.headers), req.socket);
     if (!context) throw new ProxyDenied(401, 'invalid_access_token', '缺少或无效的模型访问令牌');
     const project = projects.get(context.projectId);
     if (!project) throw new ProxyDenied(403, 'project_not_configured', `项目未配置: ${context.projectId}`);

@@ -32,7 +32,7 @@ import {
   type StageExecutor,
   type StageResult,
 } from './executor.js';
-import { GitWorkspaces } from './git-workspace.js';
+import { GitWorkspaces, type AttemptWorkspace, type WorktreeCommit } from './git-workspace.js';
 import type { StageTask } from './store.js';
 import { READ_ONLY_WORKER_PROMPT_SUFFIX, WORKER_PROMPT_SUFFIX, workerCommand, workerEnv } from './worker-command.js';
 
@@ -105,6 +105,77 @@ function parserFor(engine: AgentEngine): (line: string) => CliEvent[] {
   return line => adapter.parseEvents(line);
 }
 
+/**
+ * 开发模板的测试阶段必须检验已推送、已过 CI 的那个提交；分支上若多出别的提交，说明检验对象对不上，交给人判断。
+ * @returns 对不上时给出待人处理的原因
+ */
+export function pinnedCommitMismatch(execution: Pick<StageExecution, 'workItem' | 'stage'>, workspace: Pick<AttemptWorkspace, 'baseCommit' | 'recoveryPaths'>): string | undefined {
+  const { workItem, stage } = execution;
+  const pinned = workItem.template === 'development' && stage.capability === 'test' ? workItem.pullRequest?.headSha : undefined;
+  if (!pinned || workspace.baseCommit === pinned) return undefined;
+  return `测试要检验的提交 ${pinned.slice(0, 8)} 与工作项分支当前提交 ${workspace.baseCommit.slice(0, 8)} 不一致${recoveryNote(workspace.recoveryPaths)}`;
+}
+
+/** 旧尝试未提交文件的保留位置说明；没有时为空串 */
+export function recoveryNote(recoveryPaths: string[] | undefined): string {
+  return recoveryPaths?.length ? `；旧尝试未提交文件保留于 ${recoveryPaths.join('、')}，恢复说明在同级 recovery.json` : '';
+}
+
+/**
+ * Worker 容器的环境变量与命令：环境里只有代理地址、临时令牌与固定模型的变量，经名为 gatewayName 的网关访问核心代理。
+ * 本机与远端机器（D24）用同一份，保证两边的执行边界一致。
+ */
+export function workerLaunch(execution: StageExecution, worker: TaskCenterConfig['worker'], gatewayName: string, commandFor: typeof workerCommand = workerCommand): { env: Record<string, string>; command: string[] } {
+  const { workItem, stage, agent, modelAccess } = execution;
+  if (!modelAccess) throw new Error('Worker 需要经模型代理访问模型，但调度器未配置模型代理');
+  if (agent.engine === 'gemini-cli' && !modelAccess.googleBaseUrl) throw new Error('Gemini CLI 需要经模型代理的 Gemini 入口访问模型，但调度器未配置该入口');
+  const env = { ...workerEnv(modelAccess, gatewayName), ...claudeCodeModelEnv(agent), ...geminiModelEnv(agent) };
+  // 产品阶段只读：不提交改动，方案与澄清由核心从输出中解析
+  const suffix = stage.stageKey === 'product' ? READ_ONLY_WORKER_PROMPT_SUFFIX : WORKER_PROMPT_SUFFIX;
+  const prompt = stagePrompt(workItem, stage, agent, execution.approvals, execution.briefing) + suffix;
+  return { env, command: commandFor(agent, prompt, worker, env.OPENAI_BASE_URL) };
+}
+
+/** 成功结束的尝试的输出：CLI 总结 + 本次尝试的提交列表（以及是否有未提交的改动） */
+export function attemptOutput(input: { answer: string; branch: string; commits: WorktreeCommit[]; dirty: boolean; recoveryPaths?: string[] }): string {
+  return [
+    input.answer || '（CLI 没有返回总结）',
+    '',
+    input.commits.length > 0
+      ? `分支 ${input.branch} 新增提交：\n${input.commits.map(commit => `- ${commit.sha.slice(0, 8)} ${commit.subject}`).join('\n')}`
+      : `分支 ${input.branch} 本次没有新提交`,
+    ...(input.dirty ? ['注意：worktree 中还有未提交的改动'] : []),
+    ...(input.recoveryPaths?.length ? [`旧尝试未提交文件保留于：${input.recoveryPaths.join('、')}；恢复说明在同级 recovery.json`] : []),
+  ].join('\n');
+}
+
+/** 容器日志的一行：stdout 原样，stderr 带前缀，与本机日志文件格式一致 */
+export function logLine(stream: 'stdout' | 'stderr', text: string): string {
+  return stream === 'stderr' ? `[stderr] ${text}` : text;
+}
+
+/**
+ * 按引擎解析容器日志：stdout 行交给 CLI 事件解析，返回最后一次 result 的总结与 CLI 报告的错误。
+ * 本机跟随日志与远端上传的日志共用。
+ */
+export function logParser(engine: AgentEngine, onEvent?: (event: CliEvent) => void): { line(stream: 'stdout' | 'stderr', text: string): void; answer(): string; cliError(): string | undefined } {
+  const parse = parserFor(engine);
+  let answer = '';
+  let cliError: string | undefined;
+  return {
+    line(stream, text) {
+      if (stream !== 'stdout') return;
+      for (const event of parse(text)) {
+        onEvent?.(event);
+        if (event.type === 'result' && event.answer) answer = event.answer;
+        if (event.type === 'error') cliError = event.message;
+      }
+    },
+    answer: () => answer,
+    cliError: () => cliError,
+  };
+}
+
 export class DockerStageExecutor implements StageExecutor {
   private readonly docker: DockerCli;
   private readonly workspaces: GitWorkspaces;
@@ -138,31 +209,21 @@ export class DockerStageExecutor implements StageExecutor {
   /** 新建 worktree 并启动容器，然后跟随到容器结束 */
   async run(execution: StageExecution): Promise<StageResult> {
     const { workItem, stage, project, agent, modelAccess } = execution;
-    if (!modelAccess) throw new Error('Worker 需要经模型代理访问模型，但调度器未配置模型代理');
-    if (agent.engine === 'gemini-cli' && !modelAccess.googleBaseUrl) throw new Error('Gemini CLI 需要经模型代理的 Gemini 入口访问模型，但调度器未配置该入口');
+    // 先校验能否组装命令（缺模型代理等），再准备 worktree
+    const { env, command } = workerLaunch(execution, this.options.worker, this.options.worker.gatewayName, this.commandFor);
     const key = attemptKey(stage);
     const workspace = await this.workspaces.prepare(project.id, project.workspaceDir, project.baseRef ?? 'HEAD', workItem.id, key);
     try {
-    // 开发模板的测试阶段必须检验已推送、已过 CI 的那个提交；分支上若多出别的提交，说明检验对象对不上，交给人判断
-    const pinned = workItem.template === 'development' && stage.capability === 'test' ? workItem.pullRequest?.headSha : undefined;
-    if (pinned && workspace.baseCommit !== pinned) {
-      return {
-        output: '',
-        needsAttention: `测试要检验的提交 ${pinned.slice(0, 8)} 与工作项分支当前提交 ${workspace.baseCommit.slice(0, 8)} 不一致${workspace.recoveryPaths?.length ? `；旧尝试未提交文件保留于 ${workspace.recoveryPaths.join('、')}，恢复说明在同级 recovery.json` : ''}`,
-      };
-    }
-    const env = { ...workerEnv(modelAccess, this.options.worker.gatewayName), ...claudeCodeModelEnv(agent), ...geminiModelEnv(agent) };
-    // 产品阶段只读：不提交改动，方案与澄清由核心从输出中解析
-    const suffix = stage.stageKey === 'product' ? READ_ONLY_WORKER_PROMPT_SUFFIX : WORKER_PROMPT_SUFFIX;
-    const prompt = stagePrompt(workItem, stage, agent, execution.approvals, execution.briefing) + suffix;
+    const mismatch = pinnedCommitMismatch(execution, workspace);
+    if (mismatch) return { output: '', needsAttention: mismatch };
     const record: AttemptRecord = {
       container: `aos-${key}`,
       engine: agent.engine,
       ...workspace,
       logPath: stageLogPath(this.options.dataDir, stage.id, stage.attempts),
       startedAt: new Date().toISOString(),
-      accessToken: modelAccess.token,
-      ...(modelAccess.connection ? { connection: modelAccess.connection } : {}),
+      accessToken: modelAccess!.token,
+      ...(modelAccess!.connection ? { connection: modelAccess!.connection } : {}),
     };
     // 先落盘记录再启动容器：即使核心在 docker run 之后立即崩溃，重启后也能按名字找到容器
     await this.saveRecord(stage, record);
@@ -185,14 +246,14 @@ export class DockerStageExecutor implements StageExecutor {
       // 只接入内部网络：没有外网路由，出站只能经网关到核心的模型代理与依赖代理
       network: this.options.worker.internalNetwork,
       env,
-      command: this.commandFor(agent, prompt, this.options.worker, env.OPENAI_BASE_URL),
+      command,
       memory: this.options.worker.memory,
       cpus: this.options.worker.cpus,
       ...(agent.engine === 'codex' ? { securityOpts: [`seccomp=${CODEX_SECCOMP_PROFILE}`] } : {}),
     });
     return await this.follow(execution, record);
     } catch (error) {
-      if (workspace.recoveryPaths?.length) throw new Error(`${(error as Error).message}；旧尝试未提交文件保留于 ${workspace.recoveryPaths.join('、')}，恢复说明在同级 recovery.json`, { cause: error });
+      if (workspace.recoveryPaths?.length) throw new Error(`${(error as Error).message}${recoveryNote(workspace.recoveryPaths)}`, { cause: error });
       throw error;
     }
   }
@@ -239,11 +300,7 @@ export class DockerStageExecutor implements StageExecutor {
     const { signal, onEvent, onActivity } = execution;
     await mkdir(dirname(record.logPath), { recursive: true });
     const log = createWriteStream(record.logPath, { flags: 'w' });
-    const parse = parserFor(record.engine);
-    /** 最后一个 result 事件中的总结 */
-    let answer = '';
-    /** CLI 报告的错误（error 事件） */
-    let cliError: string | undefined;
+    const parser = logParser(record.engine, onEvent);
 
     const proc = this.docker.followLogs(record.container);
     const onAbort = () => {
@@ -255,17 +312,13 @@ export class DockerStageExecutor implements StageExecutor {
 
     const stdout = createInterface({ input: proc.stdout });
     stdout.on('line', line => {
-      log.write(`${line}\n`);
+      log.write(`${logLine('stdout', line)}\n`);
       onActivity?.();
-      for (const event of parse(line)) {
-        onEvent?.(event);
-        if (event.type === 'result' && event.answer) answer = event.answer;
-        if (event.type === 'error') cliError = event.message;
-      }
+      parser.line('stdout', line);
     });
     const stderr = createInterface({ input: proc.stderr });
     stderr.on('line', line => {
-      log.write(`[stderr] ${line}\n`);
+      log.write(`${logLine('stderr', line)}\n`);
       onActivity?.();
     });
 
@@ -275,7 +328,7 @@ export class DockerStageExecutor implements StageExecutor {
     if (signal.aborted) throw new Error(isShutdown(signal) ? '核心停机，已脱离容器' : '执行已中止');
 
     const exitCode = await this.docker.wait(record.container);
-    return this.finish(record, exitCode, answer, cliError);
+    return this.finish(record, exitCode, parser.answer(), parser.cliError());
   }
 
   /** 读取已退出容器的完整日志并得出结果（核心重启后回填用） */
@@ -296,16 +349,7 @@ export class DockerStageExecutor implements StageExecutor {
     const commits = await this.workspaces.commitsSince(record.worktree, record.baseCommit);
     const dirty = await this.workspaces.hasUncommittedChanges(record.worktree);
     await this.docker.remove(record.container);
-    const lines = [
-      answer || '（CLI 没有返回总结）',
-      '',
-      commits.length > 0
-        ? `分支 ${record.branch} 新增提交：\n${commits.map(commit => `- ${commit.sha.slice(0, 8)} ${commit.subject}`).join('\n')}`
-        : `分支 ${record.branch} 本次没有新提交`,
-      ...(dirty ? ['注意：worktree 中还有未提交的改动'] : []),
-      ...(record.recoveryPaths?.length ? [`旧尝试未提交文件保留于：${record.recoveryPaths.join('、')}；恢复说明在同级 recovery.json`] : []),
-    ];
-    return { output: lines.join('\n') };
+    return { output: attemptOutput({ answer, branch: record.branch, commits, dirty, recoveryPaths: record.recoveryPaths }) };
   }
 
   private recordPath(stage: Pick<StageTask, 'id' | 'attempts'>): string {

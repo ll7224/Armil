@@ -44,6 +44,8 @@ export interface StageExecution {
   onEvent?: (event: CliEvent) => void;
   /** 每当执行有任何输出时调用；调度器据此续租并判断静默超时 */
   onActivity?: () => void;
+  /** 调度器把尝试派给的远端机器（D24）；未设置时在本机执行 */
+  machineId?: string;
 }
 
 /**
@@ -129,6 +131,11 @@ export interface StageResult {
   needsAttention?: string;
   /** 设置时表示检验未通过（CI 或测试失败），由调度器退回研发；工作项没有研发阶段时按普通完成处理 */
   rework?: { reason: string };
+  /**
+   * 设置时表示这次尝试已作废、没有留下结果（例如远端机器失联，D24）：调度器放回就绪重新指派，
+   * 计入中断的自动重试上限，超过上限转待人处理。
+   */
+  interrupted?: string;
 }
 
 /** 测试结论行：测试 Agent 输出的最后一个 TEST_RESULT 行决定结论 */

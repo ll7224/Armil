@@ -10,7 +10,7 @@
  */
 import { execFileSync } from 'node:child_process';
 import type { ProjectConfig } from '../../src/task-center/config.js';
-import { checkClaims, checkNotifications, checkOperations, type ClaimEvent, type Finding, type NotificationRow, type OperationRow } from './invariants.js';
+import { checkClaims, checkNotifications, checkOperations, checkPlacements, type ClaimEvent, type Finding, type NotificationRow, type OperationRow, type PlacementEvent } from './invariants.js';
 import { loadConfig, openReadOnly, parseFlags } from './shared.js';
 
 const { flags } = parseFlags(process.argv.slice(2));
@@ -31,6 +31,11 @@ const claimEvents: ClaimEvent[] = (db.prepare(`SELECT seq, created_at, payload F
   .map(row => ({ seq: row.seq, createdAt: row.created_at, stage: JSON.parse(row.payload).stageTask }))
   .filter(event => items.has(event.stage.workItemId));
 add('认领', checkClaims(claimEvents));
+// 远端机器（D24）：每次尝试最多派给一台机器，结果只从被指派的机器收下，作废后不再收结果
+const placementEvents: PlacementEvent[] = (db.prepare(`SELECT seq, type, payload FROM events WHERE type = 'attempt.machine' ORDER BY seq`).all() as Array<{ seq: number; type: string; payload: string }>)
+  .map(row => ({ seq: row.seq, type: row.type, payload: JSON.parse(row.payload) }))
+  .filter(event => items.has(event.payload.workItemId));
+add('远端执行', checkPlacements(placementEvents));
 
 // 2. 外部操作
 const operations: OperationRow[] = (db.prepare('SELECT key, work_item_id, kind, status, result FROM external_operations').all() as Array<Record<string, string | null>>)

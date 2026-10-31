@@ -47,7 +47,24 @@ export interface SchedulerOptions {
   engineUnavailable?: (engine: AgentEngine) => string | undefined;
   /** tick 内部异常回调（例如数据库错误），用于日志 */
   onError?: (error: unknown) => void;
+  /** 远端机器（D24）：CLI 阶段优先派给有空位的远端机器，本机的全局并发上限只限制本机执行 */
+  machines?: MachinePlacement;
 }
+
+/** 调度器向远端机器池要的能力 */
+export interface MachinePlacement {
+  /** 为某项目的一个 CLI 阶段占用一台在线、有空位、允许该项目的机器；没有时返回 undefined */
+  reserve(projectId: string, stageId: string): string | undefined;
+  /** 阶段执行结束后释放占用 */
+  release(stageId: string): void;
+  /** 是否还有机器能接这个项目的阶段（不占用） */
+  canTake(projectId: string): boolean;
+  /** 本机能否执行 CLI 阶段（例如本机 Docker 不可用时为 false） */
+  localReady(): boolean;
+}
+
+/** 在 Worker 中运行、可以派给远端机器的引擎 */
+const isCliEngine = (engine: AgentEngine) => engine !== 'core' && engine !== 'direct';
 
 /** 本核心正在执行的一个阶段 */
 interface Run {
@@ -75,6 +92,8 @@ interface Run {
   startedAt: number;
   /** 最后一次有输出的时间，用于静默超时 */
   lastActivity: number;
+  /** 派给的远端机器；未设置时在本机执行，占本机的全局并发 */
+  machineId?: string;
 }
 
 /** 项目未配置时间限制时的默认值（与配置默认值一致） */
@@ -278,12 +297,39 @@ export class TaskScheduler {
 
   /** 按项目轮转填补全局空位，避免一个项目的积压占满所有槽位 */
   private fill(): void {
-    const global = this.options.globalConcurrency ?? 1;
-    while (!this.stopping && this.runs.size + (this.options.externalRuns?.().length ?? 0) < global) {
+    while (!this.stopping) {
+      // 本机与远端都没有空位时不必逐个项目查看就绪阶段
+      if (!this.localSlotFree() && !this.projects.some(project => this.options.machines?.canTake(project.id))) return;
       const claimed = this.claimFromNextProject();
       if (!claimed) return;
-      this.launch(claimed.stage, claimed.agent, 'run');
+      this.launch(claimed.stage, claimed.agent, 'run', claimed.machineId);
     }
+  }
+
+  /** 本机还有没有空位：本机执行的阶段加上占用同一额度的其他执行，不超过全局并发上限 */
+  private localSlotFree(): boolean {
+    let local = 0;
+    for (const run of this.runs.values()) if (!run.machineId) local++;
+    return local + (this.options.externalRuns?.().length ?? 0) < (this.options.globalConcurrency ?? 1);
+  }
+
+  /**
+   * 认领前确定在哪执行：CLI 阶段优先派给远端机器（D24），其次本机；其他引擎只在本机执行。
+   * @returns 'local'、机器 id（已占用该机器的一个位置），或 undefined（现在没有地方执行）
+   */
+  private place(projectId: string, engine: AgentEngine, stageId: string): string | undefined {
+    const machines = this.options.machines;
+    if (machines && isCliEngine(engine)) {
+      const machineId = machines.reserve(projectId, stageId);
+      if (machineId) return machineId;
+      if (!machines.localReady()) return undefined;
+    }
+    return this.localSlotFree() ? 'local' : undefined;
+  }
+
+  /** 现在是否还可能为该项目执行任何阶段；都不可能时不必逐个查看就绪阶段 */
+  private anySlotFor(projectId: string): boolean {
+    return this.localSlotFree() || Boolean(this.options.machines?.canTake(projectId));
   }
 
   /**
@@ -292,14 +338,14 @@ export class TaskScheduler {
    * - 没有合格 Agent → 把原因写到阶段上（看板可见），继续看下一个阶段；
    * - 合格 Agent 都忙 → 跳过，等待空闲。
    */
-  private claimFromNextProject(): { stage: StageTask; agent: AgentConfig } | undefined {
+  private claimFromNextProject(): { stage: StageTask; agent: AgentConfig; machineId?: string } | undefined {
     const { owner, leaseMs, agents } = this.options;
     const agentLoad = this.agentLoad();
     for (let offset = 0; offset < this.projects.length; offset++) {
       const index = (this.nextProject + offset) % this.projects.length;
       const project = this.projects[index];
       this.store.refreshDependencyWaits(project.id);
-      if (this.runningIn(project.id) >= project.maxConcurrency) continue;
+      if (this.runningIn(project.id) >= project.maxConcurrency || !this.anySlotFor(project.id)) continue;
       for (const ready of this.store.listReadyStages(project.id)) {
         if (this.controls.has(ready.workItemId)) continue;
         const dependency = this.store.dependencyReason(ready.workItemId);
@@ -313,8 +359,11 @@ export class TaskScheduler {
           const reason = this.agentRetryReason(chosen);
           if (reason) { this.store.setWaitingReason(ready.id, reason); continue; }
           if ((agentLoad.get(chosen.id) ?? 0) >= chosen.maxConcurrency) { this.store.setWaitingReason(ready.id, `等待指定 Agent ${chosen.id} 空闲`); continue; }
+          const placement = this.place(project.id, chosen.engine, ready.id);
+          if (!placement) continue;
           const stage = this.store.claimStage(ready.id, owner, leaseMs, chosen.id, { engine: chosen.engine, provider: chosen.provider, model: chosen.model, ...(chosen.connectionId ? { connectionId: chosen.connectionId } : {}) });
-          if (stage) { this.nextProject = index + 1; return { stage, agent: chosen }; }
+          if (stage) { this.nextProject = index + 1; return { stage, agent: chosen, ...(placement !== 'local' ? { machineId: placement } : {}) }; }
+          if (placement !== 'local') this.options.machines?.release(ready.id);
           continue;
         }
         const pick = agents.pick(ready.capability, project.id, agentLoad, this.options.engineUnavailable);
@@ -323,11 +372,14 @@ export class TaskScheduler {
           continue;
         }
         if (pick.kind === 'busy') continue;
+        const placement = this.place(project.id, pick.agent.engine, ready.id);
+        if (!placement) continue;
         const stage = this.store.claimStage(ready.id, owner, leaseMs, pick.agent.id);
         if (stage) {
           this.nextProject = index + 1;
-          return { stage, agent: pick.agent };
+          return { stage, agent: pick.agent, ...(placement !== 'local' ? { machineId: placement } : {}) };
         }
+        if (placement !== 'local') this.options.machines?.release(ready.id);
       }
     }
     return undefined;
@@ -348,14 +400,15 @@ export class TaskScheduler {
   }
 
   /** 登记并异步启动一次执行；结束后移出 runs 并立即尝试补位 */
-  private launch(stage: StageTask, agent: AgentConfig, mode: Run['mode']): void {
+  private launch(stage: StageTask, agent: AgentConfig, mode: Run['mode'], machineId?: string): void {
     const workItem = this.store.getWorkItem(stage.workItemId)!;
     const abort = new AbortController();
     const now = Date.now();
-    const run: Run = { stage, projectId: workItem.projectId, agent, abort, done: Promise.resolve(), mode, startedAt: now, lastActivity: now };
+    const run: Run = { stage, projectId: workItem.projectId, agent, abort, done: Promise.resolve(), mode, startedAt: now, lastActivity: now, ...(machineId ? { machineId } : {}) };
     this.runs.set(stage.id, run);
     run.done = this.execute(run).finally(() => {
       this.runs.delete(stage.id);
+      if (machineId) this.options.machines?.release(stage.id);
       if (!this.stopping) this.fill();
     });
   }
@@ -408,6 +461,8 @@ export class TaskScheduler {
       attempt: stage.attempts,
       connection: this.options.agents.connectionFor(agent),
       label: `${agent.role}（${agent.id}）执行阶段 ${stage.stageKey} 第 ${stage.attempts} 次尝试`,
+      // 派给远端机器的尝试：令牌只能经这台机器的隧道使用（D24）
+      ...(run.machineId ? { machineId: run.machineId } : {}),
     };
     let token: string | undefined;
     // 核心内置步骤不调用模型，不签发代理令牌
@@ -434,12 +489,14 @@ export class TaskScheduler {
     const execution = {
       workItem, stage, project, agent, signal: abort.signal, modelAccess, approvals,
       onActivity: () => { run.lastActivity = Date.now(); },
+      ...(run.machineId ? { machineId: run.machineId } : {}),
     };
     try {
-      const { output, followUp, needsAttention, rework } = run.mode === 'reattach'
+      const { output, followUp, needsAttention, rework, interrupted } = run.mode === 'reattach'
         ? await this.executor.reattach!(execution)
         : await this.executor.run(execution);
       if (run.pauseReason) this.store.markNeedsAttention(stage.id, owner, run.pauseReason);
+      else if (interrupted && !leaseLost) this.retryInterrupted(stage, owner, interrupted);
       else if (needsAttention) this.store.markNeedsAttention(stage.id, owner, needsAttention);
       else if (run.upstreamLimitReason && !leaseLost) this.store.markNeedsAttention(stage.id, owner, run.upstreamLimitReason);
       else if (rework && !leaseLost) {
@@ -463,6 +520,20 @@ export class TaskScheduler {
     } finally {
       clearInterval(watchdog);
       if (token) access?.registry.revoke(token);
+    }
+  }
+
+  /**
+   * 作废的尝试（例如远端机器失联）：没超过中断的自动重试上限就放回就绪重新指派，否则转待人处理。
+   * 上限与核对中断认领相同，只统计最近一次手动重试之后的尝试。
+   */
+  private retryInterrupted(stage: StageTask, owner: string, reason: string): void {
+    const maxAttempts = this.options.maxStageAttempts ?? 3;
+    const interruptions = stage.attempts - (stage.retryBase ?? 0);
+    if (interruptions >= maxAttempts) {
+      this.store.markNeedsAttention(stage.id, owner, `${reason}；已中断 ${interruptions} 次${stage.retryBase ? '（自上次手动重试起）' : ''}，超过自动重试上限 ${maxAttempts}`);
+    } else {
+      this.store.releaseStage(stage.id, owner);
     }
   }
 

@@ -1,0 +1,426 @@
+/**
+ * 远端 Worker 守护进程 (Worker Daemon，D24)
+ *
+ * 运行在远端机器上，只向核心的 Worker 入口发 HTTPS，不开放任何对外端口：
+ * - 定时领取指派、心跳上报运行中的尝试与新日志、按需拉取 / 上传 git bundle、上报退出码；
+ * - 在本机监听两个端口给网关容器转发，每个连接经 Worker 入口的隧道（TLS + 机器凭证）回到核心的模型代理与依赖代理；
+ * - Worker 容器与核心本机的完全相同：只接 --internal 内部网络，出站只能经网关回到核心的两个代理，
+ *   环境里只有代理地址与该尝试的临时令牌。这台机器上没有模型 Key、代码平台凭证或项目配置里的密钥。
+ *
+ * 代码：每个项目一个缓存裸镜像（无远端配置），核心的提交以 refs/remotes/core/* 保存；每次尝试独立 worktree，
+ * 检出工作项分支 agent-os/<id>。结束后把「基准提交..HEAD」打成 bundle 上传，推送与开 PR 只由核心做。
+ */
+import { execFile } from 'node:child_process';
+import { createReadStream, createWriteStream, existsSync, readFileSync } from 'node:fs';
+import { mkdir, readdir, realpath, rm, stat } from 'node:fs/promises';
+import { request as httpRequest, type IncomingMessage, type RequestOptions } from 'node:http';
+import { request as httpsRequest } from 'node:https';
+import { createServer, type Server, type Socket } from 'node:net';
+import { join } from 'node:path';
+import { createInterface } from 'node:readline';
+import { pipeline } from 'node:stream/promises';
+import { rootCertificates } from 'node:tls';
+import { CODEX_SECCOMP_PROFILE } from './docker-executor.js';
+import { DockerCli } from './docker.js';
+import { ensureGateway } from './gateway.js';
+import type { MachineStatus } from './machines.js';
+import { REMOTE_GATEWAY_NAME, resultRef, type RemoteAssignment, type RemoteContainerSpec, type RemoteLogLine } from './remote-executor.js';
+import { TUNNEL_PROTOCOL } from './worker-entry.js';
+
+/** 一次心跳最多带多少行日志；更多的留到下一次 */
+const MAX_LINES_PER_HEARTBEAT = 5_000;
+/** 核心暂时连不上时每个尝试最多缓存的日志行数，超出时丢弃最早的并留下标记 */
+const MAX_BUFFERED_LINES = 50_000;
+
+/** 守护进程启动容器的方式；测试中替换成不需要 Docker 的实现 */
+export interface ContainerRunner {
+  /** 自检 Docker、Worker 镜像与网关；可用时返回 undefined */
+  check(): Promise<string | undefined>;
+  /** 启动容器并跟随日志直到退出，返回退出码；signal 中止时终止并删除容器 */
+  run(input: { name: string; spec: RemoteContainerSpec; mirror: string; worktree: string; onLine: (line: RemoteLogLine) => void; signal: AbortSignal }): Promise<number>;
+}
+
+/** 用 Docker 运行 Worker 容器：与核心本机的 DockerStageExecutor 相同的网络、挂载与限制 */
+export class DockerContainerRunner implements ContainerRunner {
+  constructor(private readonly options: { image: string; internalNetwork: string; modelPort: number; egressPort: number; docker?: DockerCli }) {}
+
+  private get docker(): DockerCli {
+    return this.options.docker ?? (this.cached ??= new DockerCli());
+  }
+  private cached?: DockerCli;
+
+  async check(): Promise<string | undefined> {
+    return await this.docker.unavailableReason(this.options.image) ?? await ensureGateway(this.docker, {
+      worker: { image: this.options.image, internalNetwork: this.options.internalNetwork, gatewayName: REMOTE_GATEWAY_NAME } as Parameters<typeof ensureGateway>[1]['worker'],
+      modelProxy: { host: '127.0.0.1', port: this.options.modelPort },
+      egressProxy: { host: '127.0.0.1', port: this.options.egressPort },
+    });
+  }
+
+  async run(input: Parameters<ContainerRunner['run']>[0]): Promise<number> {
+    const { name, spec, mirror, worktree, onLine, signal } = input;
+    await this.docker.remove(name);
+    await this.docker.runDetached({
+      name, image: spec.image, labels: spec.labels,
+      mounts: [{ host: mirror, container: mirror }, { host: worktree, container: worktree }],
+      workdir: worktree, network: this.options.internalNetwork, env: spec.env, command: spec.command,
+      memory: spec.memory, cpus: spec.cpus,
+      ...(spec.codexSeccomp ? { securityOpts: [`seccomp=${CODEX_SECCOMP_PROFILE}`] } : {}),
+    });
+    const proc = this.docker.followLogs(name);
+    const onAbort = () => { proc.kill(); void this.docker.kill(name).then(() => this.docker.remove(name)); };
+    signal.addEventListener('abort', onAbort, { once: true });
+    createInterface({ input: proc.stdout }).on('line', text => onLine({ stream: 'stdout', text }));
+    createInterface({ input: proc.stderr }).on('line', text => onLine({ stream: 'stderr', text }));
+    await new Promise<void>(resolve => proc.once('close', () => resolve()));
+    signal.removeEventListener('abort', onAbort);
+    if (signal.aborted) throw new Error('尝试已作废，容器已终止');
+    const code = await this.docker.wait(name);
+    await this.docker.remove(name);
+    return code;
+  }
+}
+
+export interface WorkerDaemonOptions {
+  /** 核心 Worker 入口地址，例如 https://core.example.ts.net:7443 */
+  coreUrl: string;
+  credential: string;
+  /** 核心证书由内部 CA 签发时的 CA 文件（只追加信任，不跳过校验） */
+  caFile?: string;
+  /** 缓存镜像、worktree 与日志所在目录 */
+  dataDir: string;
+  /** 给网关转发的本机监听地址与端口 */
+  listenHost: string;
+  modelPort: number;
+  egressPort: number;
+  runner: ContainerRunner;
+  version: string;
+  /** 自检间隔（毫秒） */
+  checkIntervalMs?: number;
+  /** 领取与心跳间隔（毫秒）；缺省用核心建议的值，测试中调短 */
+  pollMs?: number;
+  heartbeatMs?: number;
+  log?: (message: string) => void;
+}
+
+/** 执行 git；失败时带上 stderr */
+function git(cwd: string, args: string[]): Promise<string> {
+  return new Promise((resolve, reject) => {
+    execFile('git', args, { cwd, maxBuffer: 16 * 1024 * 1024 }, (error, stdout, stderr) => {
+      if (error) reject(new Error(`git ${args[0]} 失败：${String(stderr).trim() || error.message}`));
+      else resolve(String(stdout).trim());
+    });
+  });
+}
+
+/** 核心返回的错误：带状态码，409 表示尝试已作废 */
+export class CoreError extends Error {
+  constructor(readonly status: number, message: string) {
+    super(message);
+  }
+}
+
+/** 一次运行中的尝试 */
+interface RunningAttempt {
+  assignment: RemoteAssignment;
+  abort: AbortController;
+  /** 还没上报的日志 */
+  lines: RemoteLogLine[];
+  dropped: number;
+}
+
+export class WorkerDaemon {
+  private readonly running = new Map<string, RunningAttempt>();
+  private readonly listeners: Server[] = [];
+  private readonly timers: NodeJS.Timeout[] = [];
+  private status: MachineStatus = { ready: false, reason: '正在自检' };
+  private readonly ca?: string[];
+  private stopped = false;
+  private pollMs = 3_000;
+  private heartbeatMs = 30_000;
+  /** 同一项目的镜像操作串行，避免并行尝试同时 fetch 同一个仓库 */
+  private readonly mirrorLocks = new Map<string, Promise<unknown>>();
+
+  constructor(private readonly options: WorkerDaemonOptions) {
+    this.ca = options.caFile ? [...rootCertificates, readFileSync(options.caFile, 'utf8')] : undefined;
+  }
+
+  private log(message: string): void {
+    (this.options.log ?? (text => console.log(`[worker] ${text}`)))(message);
+  }
+
+  /** 启动：先自检、打开隧道端口，再开始领取指派与心跳 */
+  async start(): Promise<void> {
+    await this.checkStatus();
+    await Promise.all([
+      this.listen(this.options.modelPort, 'model'),
+      this.listen(this.options.egressPort, 'egress'),
+    ]);
+    const first = await this.pollOnce().catch(error => { this.log(`领取指派失败：${(error as Error).message}`); return undefined; });
+    if (first) { this.pollMs = first.pollMs; this.heartbeatMs = first.heartbeatMs; }
+    this.pollMs = this.options.pollMs ?? this.pollMs;
+    this.heartbeatMs = this.options.heartbeatMs ?? this.heartbeatMs;
+    this.timers.push(setInterval(() => void this.pollOnce().catch(error => this.log(`领取指派失败：${(error as Error).message}`)), this.pollMs));
+    this.timers.push(setInterval(() => void this.heartbeat(), this.heartbeatMs));
+    this.timers.push(setInterval(() => void this.checkStatus(), this.options.checkIntervalMs ?? 60_000));
+  }
+
+  /** 停止：不再领取新指派，终止运行中的容器（核心那边这些尝试会因失联作废、重新指派） */
+  async stop(): Promise<void> {
+    this.stopped = true;
+    for (const timer of this.timers) clearInterval(timer);
+    for (const attempt of this.running.values()) attempt.abort.abort();
+    await Promise.all(this.listeners.map(server => new Promise<void>(resolve => server.close(() => resolve()))));
+  }
+
+  /** 给网关转发的两个端口实际监听在哪（端口填 0 时由系统分配） */
+  readonly tunnelPorts: { model?: number; egress?: number } = {};
+
+  /** 当前运行中的尝试（供测试） */
+  get attempts(): string[] {
+    return [...this.running.keys()];
+  }
+
+  private async checkStatus(): Promise<void> {
+    const reason = await this.options.runner.check().catch(error => (error as Error).message);
+    this.status = { ready: !reason, ...(reason ? { reason } : {}), version: this.options.version, platform: `${process.platform}-${process.arch}` };
+    if (reason) this.log(`自检未通过：${reason}`);
+  }
+
+  /** 领取一次指派并启动 */
+  async pollOnce(): Promise<{ pollMs: number; heartbeatMs: number }> {
+    const reply = await this.json<{ assignments: RemoteAssignment[]; pollMs: number; heartbeatMs: number }>('POST', '/worker/v1/poll', { status: this.status });
+    for (const assignment of reply.assignments) {
+      if (this.stopped || this.running.has(assignment.key)) continue;
+      const attempt: RunningAttempt = { assignment, abort: new AbortController(), lines: [], dropped: 0 };
+      this.running.set(assignment.key, attempt);
+      this.log(`开始执行 ${assignment.key}（项目 ${assignment.projectId}）`);
+      void this.execute(attempt).finally(() => this.running.delete(assignment.key));
+    }
+    return { pollMs: reply.pollMs, heartbeatMs: reply.heartbeatMs };
+  }
+
+  /** 心跳：带上各尝试的新日志；核心让停止的尝试立即终止 */
+  async heartbeat(): Promise<void> {
+    const reports = [...this.running.values()].map(attempt => {
+      const lines = attempt.lines.splice(0, MAX_LINES_PER_HEARTBEAT);
+      if (attempt.dropped) {
+        lines.unshift({ stream: 'stderr', text: `[agent-os] 核心连不上期间日志过多，丢弃了最早的 ${attempt.dropped} 行` });
+        attempt.dropped = 0;
+      }
+      return { attempt, lines };
+    });
+    try {
+      const reply = await this.json<{ cancel: string[] }>('POST', '/worker/v1/heartbeat', {
+        status: this.status, attempts: reports.map(({ attempt, lines }) => ({ key: attempt.assignment.key, lines })),
+      });
+      for (const key of reply.cancel) {
+        const attempt = this.running.get(key);
+        if (attempt && !attempt.abort.signal.aborted) {
+          this.log(`核心已作废 ${key}，终止容器`);
+          attempt.abort.abort();
+        }
+      }
+    } catch (error) {
+      // 核心暂时连不上：日志放回去，下次心跳再带
+      for (const { attempt, lines } of reports) this.buffer(attempt, lines, true);
+      this.log(`心跳失败：${(error as Error).message}`);
+    }
+  }
+
+  /** 缓存日志，超过上限丢弃最早的 */
+  private buffer(attempt: RunningAttempt, lines: RemoteLogLine[], front = false): void {
+    if (front) attempt.lines.unshift(...lines); else attempt.lines.push(...lines);
+    const excess = attempt.lines.length - MAX_BUFFERED_LINES;
+    if (excess > 0) { attempt.lines.splice(0, excess); attempt.dropped += excess; }
+  }
+
+  /** 执行一次尝试：同步代码 → 运行容器 → 上传结果 */
+  private async execute(attempt: RunningAttempt): Promise<void> {
+    const { assignment, abort } = attempt;
+    let result: { exitCode: number; dirty?: boolean; error?: string };
+    try {
+      const { mirror, worktree } = await this.prepare(assignment);
+      const exitCode = await this.options.runner.run({
+        name: `aos-${assignment.key}`, spec: assignment.spec, mirror, worktree, signal: abort.signal,
+        onLine: line => this.buffer(attempt, [line]),
+      });
+      // 把容器退出前的最后几行日志先送到，再上报结果
+      await this.heartbeat();
+      const dirty = (await git(worktree, ['status', '--porcelain'])).length > 0;
+      const head = await git(worktree, ['rev-parse', 'HEAD']);
+      if (exitCode === 0 && head !== assignment.baseCommit) await this.uploadBundle(assignment, mirror, head);
+      result = { exitCode, dirty };
+    } catch (error) {
+      if (abort.signal.aborted) return;
+      await this.heartbeat();
+      result = { exitCode: -1, error: `远端执行失败：${(error as Error).message}` };
+    }
+    if (abort.signal.aborted) return;
+    try {
+      await this.json('POST', `/worker/v1/attempts/${assignment.key}/result`, result);
+      this.log(`已上报 ${assignment.key}（退出码 ${result.exitCode}）`);
+    } catch (error) {
+      this.log(`上报 ${assignment.key} 失败：${(error as Error).message}`);
+    }
+  }
+
+  /**
+   * 准备代码：拉取核心的增量 bundle 进缓存镜像，再为这次尝试新建 worktree。
+   * 同一工作项旧尝试的 worktree 先移除（一条分支同时只能有一个 worktree）。
+   */
+  private async prepare(assignment: RemoteAssignment): Promise<{ mirror: string; worktree: string }> {
+    const mirror = join(this.options.dataDir, 'mirrors', `${assignment.projectId}.git`);
+    const itemDir = join(this.options.dataDir, 'worktrees', assignment.workItemId);
+    const worktree = join(itemDir, assignment.key);
+    await this.withMirror(assignment.projectId, async () => {
+      if (!existsSync(mirror)) {
+        await mkdir(mirror, { recursive: true });
+        await git(mirror, ['init', '--quiet', '--bare']);
+      }
+      if (!(await git(mirror, ['cat-file', '-e', `${assignment.baseCommit}^{commit}`]).then(() => true, () => false))) {
+        const haves = (await git(mirror, ['for-each-ref', '--format=%(objectname)'])).split('\n').filter(Boolean);
+        const bundle = join(this.options.dataDir, 'bundles', `${assignment.key}-base.bundle`);
+        await mkdir(join(this.options.dataDir, 'bundles'), { recursive: true });
+        const received = await this.download(`/worker/v1/attempts/${assignment.key}/bundle?have=${[...new Set(haves)].join(',')}`, bundle);
+        if (received) {
+          try {
+            await git(mirror, ['bundle', 'verify', '--quiet', bundle]);
+            await git(mirror, ['fetch', '--quiet', '--no-tags', bundle, '+refs/heads/*:refs/remotes/core/*']);
+          } finally {
+            await rm(bundle, { force: true });
+          }
+        }
+        await git(mirror, ['cat-file', '-e', `${assignment.baseCommit}^{commit}`]).catch(() => {
+          throw new Error(`拿不到基准提交 ${assignment.baseCommit.slice(0, 8)}`);
+        });
+      }
+      await git(mirror, ['worktree', 'prune']);
+      if (existsSync(itemDir)) {
+        for (const old of await readdir(itemDir)) {
+          await git(mirror, ['worktree', 'remove', '--force', join(itemDir, old)]).catch(() => rm(join(itemDir, old), { recursive: true, force: true }));
+        }
+        await git(mirror, ['worktree', 'prune']);
+      }
+      await mkdir(itemDir, { recursive: true });
+      await git(mirror, ['worktree', 'add', '--quiet', '--force', '-B', assignment.branch, worktree, assignment.baseCommit]);
+    });
+    // macOS 的 /var 是 /private/var 的符号链接；worktree 的 .git 里记的是真实路径，挂载也必须用真实路径
+    return { mirror: await realpath(mirror), worktree: await realpath(worktree) };
+  }
+
+  /** 把「基准提交..HEAD」打成 bundle 上传 */
+  private async uploadBundle(assignment: RemoteAssignment, mirror: string, head: string): Promise<void> {
+    const ref = resultRef(assignment.key);
+    const bundle = join(this.options.dataDir, 'bundles', `${assignment.key}-result.bundle`);
+    await mkdir(join(this.options.dataDir, 'bundles'), { recursive: true });
+    await this.withMirror(assignment.projectId, async () => {
+      await git(mirror, ['update-ref', ref, head]);
+      await git(mirror, ['bundle', 'create', bundle, ref, `^${assignment.baseCommit}`]);
+    });
+    try {
+      const { size } = await stat(bundle);
+      await this.send('PUT', `/worker/v1/attempts/${assignment.key}/bundle`, { 'content-type': 'application/octet-stream', 'content-length': String(size) }, createReadStream(bundle));
+    } finally {
+      await rm(bundle, { force: true });
+      await git(mirror, ['update-ref', '-d', ref]).catch(() => undefined);
+    }
+  }
+
+  private withMirror<T>(projectId: string, task: () => Promise<T>): Promise<T> {
+    const previous = this.mirrorLocks.get(projectId) ?? Promise.resolve();
+    const next = previous.then(task, task);
+    this.mirrorLocks.set(projectId, next.catch(() => undefined));
+    return next;
+  }
+
+  // —— 与核心通信 ——
+
+  private requestOptions(method: string, path: string, headers: Record<string, string> = {}): { url: URL; options: RequestOptions } {
+    const url = new URL(path, `${this.options.coreUrl.replace(/\/+$/, '')}/`);
+    return {
+      url,
+      options: {
+        method,
+        headers: { authorization: `Bearer ${this.options.credential}`, ...headers },
+        ...(this.ca && url.protocol === 'https:' ? { ca: this.ca } : {}),
+        timeout: 120_000,
+      },
+    };
+  }
+
+  /** 发请求；body 为可读流时原样上传 */
+  private send(method: string, path: string, headers: Record<string, string>, body?: string | NodeJS.ReadableStream): Promise<IncomingMessage> {
+    const { url, options } = this.requestOptions(method, path, headers);
+    const send = url.protocol === 'https:' ? httpsRequest : httpRequest;
+    return new Promise((resolve, reject) => {
+      const req = send(url, options, async res => {
+        if ((res.statusCode ?? 0) >= 400) {
+          let text = '';
+          for await (const chunk of res) text += chunk;
+          let message = text;
+          try { message = (JSON.parse(text) as { error?: string }).error ?? text; } catch { /* 原样展示 */ }
+          return reject(new CoreError(res.statusCode ?? 0, message || `核心返回 ${res.statusCode}`));
+        }
+        resolve(res);
+      });
+      req.on('timeout', () => req.destroy(new Error('请求超时')));
+      req.on('error', reject);
+      if (body === undefined) req.end();
+      else if (typeof body === 'string') req.end(body);
+      else body.pipe(req);
+    });
+  }
+
+  private async json<T = unknown>(method: string, path: string, body: unknown): Promise<T> {
+    const payload = JSON.stringify(body);
+    const res = await this.send(method, path, { 'content-type': 'application/json', 'content-length': String(Buffer.byteLength(payload)) }, payload);
+    let text = '';
+    for await (const chunk of res) text += chunk;
+    return (text ? JSON.parse(text) : {}) as T;
+  }
+
+  /** 下载到文件；204（没有需要的内容）时返回 false */
+  private async download(path: string, target: string): Promise<boolean> {
+    const res = await this.send('GET', path, {});
+    if (res.statusCode === 204) { res.resume(); return false; }
+    await pipeline(res, createWriteStream(target, { mode: 0o600 }));
+    return true;
+  }
+
+  /** 在本机监听给网关转发的端口：每个连接经隧道回到核心对应的代理 */
+  private listen(port: number, target: 'model' | 'egress'): Promise<void> {
+    const server = createServer(client => this.tunnel(client, target));
+    this.listeners.push(server);
+    return new Promise((resolve, reject) => {
+      server.once('error', reject);
+      server.listen(port, this.options.listenHost, () => {
+        server.off('error', reject);
+        this.tunnelPorts[target] = (server.address() as { port: number }).port;
+        resolve();
+      });
+    });
+  }
+
+  private tunnel(client: Socket, target: 'model' | 'egress'): void {
+    client.pause();
+    const { url, options } = this.requestOptions('GET', `/worker/v1/tunnel/${target}`, { connection: 'Upgrade', upgrade: TUNNEL_PROTOCOL });
+    const send = url.protocol === 'https:' ? httpsRequest : httpRequest;
+    const req = send(url, { ...options, timeout: 30_000 });
+    req.on('upgrade', (_res, upstream, head) => {
+      if (head.length) client.write(head);
+      upstream.pipe(client).pipe(upstream);
+      client.resume();
+      const close = () => { upstream.destroy(); client.destroy(); };
+      upstream.on('error', close);
+      client.on('error', close);
+      upstream.on('close', close);
+      client.on('close', close);
+    });
+    req.on('response', res => { res.resume(); client.destroy(); });
+    req.on('timeout', () => req.destroy());
+    req.on('error', () => client.destroy());
+    client.on('error', () => req.destroy());
+    req.end();
+  }
+}

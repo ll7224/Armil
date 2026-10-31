@@ -807,6 +807,35 @@ export const MIGRATIONS: ReadonlyArray<{ version: number; sql: string }> = [
 
   // 工作项的发布人：在飞书发布的记为 feishu:<显示名>（#105）；桌面端发布与旧记录为空
   { version: 30, sql: `ALTER TABLE work_items ADD COLUMN published_by TEXT;` },
+
+  // 远端机器（D24 / #110）：机器凭证与一次性加入码只存 SHA-256 哈希；projects 为 JSON 数组，NULL 表示全部项目；
+  // status 为守护进程最近一次自检（JSON）
+  {
+    version: 31,
+    sql: `
+      CREATE TABLE worker_machines (
+        id TEXT PRIMARY KEY,
+        name TEXT NOT NULL,
+        credential_hash TEXT NOT NULL UNIQUE,
+        max_concurrency INTEGER NOT NULL,
+        projects TEXT,
+        created_at TEXT NOT NULL,
+        revoked_at TEXT,
+        last_seen_at TEXT,
+        status TEXT
+      );
+      CREATE TABLE worker_join_codes (
+        code_hash TEXT PRIMARY KEY,
+        name TEXT NOT NULL,
+        max_concurrency INTEGER NOT NULL,
+        projects TEXT,
+        created_at TEXT NOT NULL,
+        expires_at TEXT NOT NULL,
+        used_at TEXT,
+        machine_id TEXT
+      );
+    `,
+  },
 ];
 
 /** 当前代码期望的结构版本 */

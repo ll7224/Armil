@@ -324,6 +324,13 @@ export function isLoopbackHost(host: string): boolean {
  * 核心对浏览器的访问地址（不含末尾斜杠）：优先用 listen.publicUrl，否则按监听配置推出；
  * 监听全部网卡（0.0.0.0 / ::）时用本机回环地址。
  */
+/** 守护进程连 Worker 入口用的地址：publicUrl，或按监听配置推出 */
+export function workerEntryUrl(entry: NonNullable<TaskCenterConfig['workerEntry']>): string {
+  if (entry.publicUrl) return entry.publicUrl.replace(/\/+$/, '');
+  const host = entry.host === '0.0.0.0' || entry.host === '::' ? '127.0.0.1' : entry.host;
+  return `${entry.tls ? 'https' : 'http'}://${host.includes(':') ? `[${host}]` : host}:${entry.port}`;
+}
+
 export function corePublicUrl(listen: Pick<TaskCenterConfig['listen'], 'host' | 'port' | 'tls' | 'publicUrl'>): string {
   if (listen.publicUrl) return listen.publicUrl.replace(/\/+$/, '');
   const host = listen.host === '0.0.0.0' || listen.host === '::' ? '127.0.0.1' : listen.host;
@@ -453,6 +460,16 @@ const TaskCenterConfigSchema = z.object({
     host: z.string().default('127.0.0.1'),
     port: z.number().int().min(1).max(65_535).default(7422),
   }).default({}),
+  /**
+   * Worker 入口（D24）：远端机器的守护进程只连这个端口（领取指派、心跳、代码 bundle、代理隧道）。
+   * 未配置时不接受远端机器；监听非本机地址时必须配置 tls。publicUrl 是守护进程连核心用的地址，偃师据此显示加入命令。
+   */
+  workerEntry: z.object({
+    host: z.string().default('127.0.0.1'),
+    port: z.number().int().min(1).max(65_535).default(7443),
+    tls: z.object({ certPath: z.string().min(1), keyPath: z.string().min(1) }).optional(),
+    publicUrl: z.string().url().optional(),
+  }).optional(),
   /** 官方价格表：只用于把用量折算成费用，不限制调用；表中没有的模型费用记为未知（D21） */
   pricing: z.array(PriceSchema).default([]),
   /**
@@ -539,6 +556,13 @@ const TaskCenterConfigSchema = z.object({
       message: `监听 ${config.listen.host} 不是本机地址，必须配置 listen.tls；或保持 127.0.0.1，用 Tailscale serve / 反向代理提供 TLS`,
     });
   }
+  if (config.workerEntry && !isLoopbackHost(config.workerEntry.host) && !config.workerEntry.tls) {
+    ctx.addIssue({
+      code: 'custom',
+      path: ['workerEntry', 'host'],
+      message: `Worker 入口监听 ${config.workerEntry.host} 不是本机地址，必须配置 workerEntry.tls`,
+    });
+  }
   const seen = new Set<string>();
   for (const [index, project] of config.projects.entries()) {
     if (seen.has(project.id)) {
@@ -608,6 +632,9 @@ export function parseTaskCenterConfig(input: unknown, baseDir: string): TaskCent
     listen: config.listen.tls
       ? { ...config.listen, tls: { certPath: resolve(baseDir, config.listen.tls.certPath), keyPath: resolve(baseDir, config.listen.tls.keyPath) } }
       : config.listen,
+    ...(config.workerEntry ? { workerEntry: config.workerEntry.tls
+      ? { ...config.workerEntry, tls: { certPath: resolve(baseDir, config.workerEntry.tls.certPath), keyPath: resolve(baseDir, config.workerEntry.tls.keyPath) } }
+      : config.workerEntry } : {}),
     projects: config.projects.map(project => ({ ...project, repository: resolveRepository(project.repository, baseDir) })).map(project => project.workspaceDir
       ? { ...project, workspaceDir: resolve(baseDir, project.workspaceDir) }
       : { ...project, workspaceDir: managedSourcePath(dataDir, project.id), managedSource: true }),

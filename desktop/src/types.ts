@@ -288,3 +288,40 @@ export interface PublishAgentOptions {
 export type ConnectionDiagnosticRequest = Omit<Extract<SetupChange, {kind: 'connection'}>, 'kind'> & { action: 'check' | 'models' | 'probe'; projectId?: string; models?: string[] };
 export interface ConnectionDiagnosticResult { ok: boolean; kind: string; message: string; latencyMs: number; status?: number; models?: string[]; truncated?: boolean; projectId?: string;
   results?: Array<{ model: string; ok: boolean; kind: string; message: string; latencyMs: number; status?: number; costUsd?: number; metering?: string; usage?: { inputTokens: number; outputTokens: number; cacheReadTokens: number; cacheWriteTokens: number } }>; }
+
+/** 远端机器（D24）：不含凭证 */
+export interface Machine {
+  id: string;
+  name: string;
+  maxConcurrency: number;
+  /** 可执行的项目；未设置表示全部项目 */
+  projects?: string[];
+  createdAt: string;
+  revokedAt?: string;
+  lastSeenAt?: string;
+  /** 守护进程最近一次自检 */
+  status?: { ready: boolean; reason?: string; version?: string; platform?: string };
+  online: boolean;
+  running: Array<{ stageId: string; workItemId: string; attempt: number }>;
+}
+
+export interface Machines {
+  /** 核心是否配置了 Worker 入口并使用 Docker 执行器 */
+  enabled: boolean;
+  entryUrl?: string;
+  machines: Machine[];
+}
+
+export interface MachineSettings {
+  name: string;
+  maxConcurrency: number;
+  /** null 表示全部项目 */
+  projects: string[] | null;
+}
+
+/** 一次性加入码：只返回这一次 */
+export interface JoinCode {
+  code: string;
+  expiresAt: string;
+  command: string;
+}

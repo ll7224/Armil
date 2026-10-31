@@ -554,7 +554,23 @@ export type TaskEvent =
   | { seq: number; type: 'intake.updated'; createdAt: string; payload: { intake: IntakeState } }
   /** D20 时期的计费变更审计；D21 起不再产生，保留类型以读取历史事件 */
   | { seq: number; type: 'setup.billing_changed'; createdAt: string; payload: BillingChange }
-  | { seq: number; type: 'attempt.usage_alert'; createdAt: string; payload: UsageAlert };
+  | { seq: number; type: 'attempt.usage_alert'; createdAt: string; payload: UsageAlert }
+  | { seq: number; type: 'attempt.machine'; createdAt: string; payload: AttemptMachineEvent };
+
+/**
+ * 执行尝试在远端机器上的经过（D24）：派给机器、核心收下结果、或因失联 / 吊销 / 中止而作废。
+ * 审计脚本据此核对：每次尝试最多派给一台机器，结果只从被指派的机器收下，作废后不再收结果。
+ */
+export interface AttemptMachineEvent {
+  workItemId: string;
+  stageId: string;
+  attempt: number;
+  machineId: string;
+  machineName: string;
+  action: 'assigned' | 'result' | 'voided';
+  /** 作废的原因 */
+  reason?: string;
+}
 
 /** 执行异常提醒（D21）：单次尝试的用量超过阈值；只提醒，不中止执行 */
 export interface UsageAlert {
@@ -2674,6 +2690,12 @@ export class TaskStore {
       if (recorded) this.appendEvent('attempt.usage_alert', alert, at);
     });
     return recorded;
+  }
+
+  /** 记录执行尝试在远端机器上的经过（只追加事件，不改阶段状态） */
+  recordAttemptMachine(event: AttemptMachineEvent): void {
+    const at = new Date(this.now()).toISOString();
+    this.transaction(() => this.appendEvent('attempt.machine', event, at));
   }
 
   private transaction(fn: () => void): void {

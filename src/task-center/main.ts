@@ -22,13 +22,16 @@ import { DeliveryExecutor } from './delivery.js';
 import { MergeGateExecutor } from './merge-gate.js';
 import { ReleaseGateExecutor } from './release-gate.js';
 import { DockerStageExecutor, readStageLog } from './docker-executor.js';
+import { MachineStore } from './machines.js';
+import { PlacedCliExecutor, RemoteStageExecutor } from './remote-executor.js';
+import { createWorkerEntryServer } from './worker-entry.js';
 import { GitRepoReader, GitWorkspaces } from './git-workspace.js';
 import { ManagedSources } from './repository-source.js';
 import { DiscussionService } from './discussion.js';
 import { maskCodeSecrets, sensitiveFileLabel } from './delivery-checks.js';
 import { createEgressProxyServer } from './egress-proxy.js';
 import { ensureGateway } from './gateway.js';
-import { codeHostEnvironment, corePublicUrl, loadTaskCenterConfig, modelEnvironment } from './config.js';
+import { codeHostEnvironment, corePublicUrl, loadTaskCenterConfig, modelEnvironment, workerEntryUrl } from './config.js';
 import { CoreLock } from './core-lock.js';
 import { openDatabase } from './db.js';
 import { createMockExecutor, RoutingExecutor } from './executor.js';
@@ -84,11 +87,16 @@ const proxyOrigin = `http://${config.modelProxy.host}:${config.modelProxy.port}`
 const agents = new AgentRegistry(config.agents, config.projects, config.connections, modelEnv);
 const docker = new DockerCli();
 let dockerUnavailable: string | undefined;
+/** 远端机器（D24）：配置了 Worker 入口且使用 Docker 执行器时启用；在下方准备好工作区后创建 */
+let remote: RemoteStageExecutor | undefined;
+const machines = new MachineStore(db);
 const checkDocker = async () => {
   // 运行时与镜像可用后，再确保内部网络与网关就绪；任何一步不行都视为自动执行不可用
   const reason = await docker.unavailableReason(config.worker.image) ?? await ensureGateway(docker, config);
   if (reason !== dockerUnavailable) console.warn(`[task-center] ${reason ?? 'Docker Worker 已可用'}`);
   dockerUnavailable = reason;
+  // 本机 Docker 不可用时 CLI 阶段仍可派给在线的远端机器（D24）
+  if (remote) remote.localCliReady = !reason;
 };
 if (config.executor === 'docker') await checkDocker();
 const dockerTimer = config.executor === 'docker' ? setInterval(() => void checkDocker(), 60_000) : undefined;
@@ -114,9 +122,15 @@ for (const project of sources.managed) {
 }
 /** Worker 与交付共用同一套镜像仓库与 worktree */
 const workspaces = new GitWorkspaces(config.dataDir, projectId => sources.refresh(projectId));
-const cliExecutor = config.executor === 'docker'
+remote = config.executor === 'docker' && config.workerEntry
+  ? new RemoteStageExecutor({ dataDir: config.dataDir, worker: config.worker, workspaces, store, machines, leaseMs: config.leaseMs })
+  : undefined;
+if (remote) remote.localCliReady = !dockerUnavailable;
+const localCli = config.executor === 'docker'
   ? new DockerStageExecutor({ dataDir: config.dataDir, worker: config.worker, docker, workspaces })
   : createMockExecutor();
+/** CLI 阶段：调度器指派了远端机器就交给远端执行器，否则在本机的 Docker Worker 中执行 */
+const cliExecutor = remote ? new PlacedCliExecutor(localCli, remote) : localCli;
 /** 核心内置步骤：交付（推送与草稿 PR）、CI / 预览核对、合并门禁、发布门禁与核验 */
 const coreSteps = {
   deliver: new DeliveryExecutor({ store, workspaces, codeHost }),
@@ -133,7 +147,9 @@ const scheduler = new TaskScheduler(store, executor, config.projects, {
   owner,
   agents,
   // 只有在 Worker 中运行的 CLI 引擎依赖 Docker；direct 与核心内置步骤不受影响
-  engineUnavailable: engine => (engine === 'direct' || engine === 'core' ? undefined : dockerUnavailable),
+  // 有在线的远端机器时，本机 Docker 不可用也不妨碍 CLI 阶段（会派给远端）
+  engineUnavailable: engine => (engine === 'direct' || engine === 'core' || remote?.anyOnline() ? undefined : dockerUnavailable),
+  ...(remote ? { machines: remote } : {}),
   leaseMs: config.leaseMs,
   pollIntervalMs: config.pollIntervalMs,
   globalConcurrency: config.concurrency.global,
@@ -189,7 +205,14 @@ const server = createTaskCenterServer({
   syncIssues: projectId => intake.syncProject(projectId),
   corsOrigins: config.listen.corsOrigins,
   readLog: (stage, attempt) => readStageLog(config.dataDir, stage, attempt),
+  ...(remote ? { machines: { store: machines, remote, entryUrl: workerEntryUrl(config.workerEntry!), onRevoke: id => workerEntry?.dropMachine(id) } } : {}),
 }, config.listen.tls);
+/** Worker 入口：远端机器的守护进程只连这个端口（D24） */
+const workerEntry = remote && config.workerEntry ? createWorkerEntryServer({
+  machines, remote, access: modelAccess, modelProxy: config.modelProxy, egressProxy: config.egressProxy, leaseMs: config.leaseMs,
+  onError: error => console.error('[worker-entry] 请求处理失败', error),
+}, config.workerEntry.tls) : undefined;
+if (config.workerEntry && !remote) console.warn('[task-center] 已配置 Worker 入口，但执行器不是 docker，不接受远端机器');
 const proxy = createModelProxyServer({
   config,
   ledger,
@@ -222,6 +245,11 @@ proxy.listen(config.modelProxy.port, config.modelProxy.host, () => {
   console.log(`[task-center] 模型代理已启动 ${proxyOrigin}（价格表 ${config.pricing.length} 项）`);
 });
 
+if (workerEntry && config.workerEntry) {
+  workerEntry.listen(config.workerEntry.port, config.workerEntry.host, () => {
+    console.log(`[task-center] Worker 入口已启动 ${workerEntryUrl(config.workerEntry!)}（机器 ${machines.list().filter(m => !m.revokedAt).length} 台）`);
+  });
+}
 server.listen(config.listen.port, config.listen.host, () => {
   const scheme = config.listen.tls ? 'https' : 'http';
   console.log(`[task-center] 已启动 ${scheme}://${config.listen.host}:${config.listen.port}（项目 ${config.projects.length} 个，Agent ${config.agents.length} 个，全局并发 ${config.concurrency.global}，执行器 ${config.executor}）`);
@@ -290,6 +318,8 @@ async function shutdown(signal: string): Promise<void> {
   proxy.closeAllConnections();
   egress.close();
   egress.closeAllConnections();
+  workerEntry?.close();
+  workerEntry?.closeAllConnections();
   await scheduler.stop();
   lock.release();
   db.close();
