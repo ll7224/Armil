@@ -4,6 +4,7 @@ import { execFileSync, spawnSync } from 'node:child_process';
 import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { createServer } from 'node:http';
 import { openDatabase } from '../src/task-center/db.ts';
 import { TaskStore } from '../src/task-center/store.ts';
 import { TaskScheduler } from '../src/task-center/scheduler.ts';
@@ -73,25 +74,28 @@ after(async () => {
  * - wait：每 100ms 输出一行，直到 worktree 里出现 release.flag
  * - silent：什么都不输出，一直挂着
  * - env：把环境变量与 HOME 目录内容写进 env-dump.txt（不提交）
+ * - needs-target：经依赖代理访问 options.target（host:port，宿主机上的本地 HTTP 服务，不访问外网）
+ * @param options.target needs-target 模式访问的目标
  */
-function fakeCli(mode) {
+function fakeCli(mode, options = {}) {
   const script = `
     const fs = require('fs'); const { execSync } = require('child_process');
     const out = o => process.stdout.write(JSON.stringify(o) + '\\n');
-    /** 经 HTTPS_PROXY 建 CONNECT 隧道访问 host:443，返回 HTTP 状态行或代理拒绝的状态 */
-    const viaProxy = host => new Promise((resolve, reject) => {
-      const http = require('http'); const tls = require('tls');
+    /** 经 HTTPS_PROXY 建 CONNECT 隧道访问 host:port 上的明文 HTTP 服务，返回 HTTP 状态行或代理的状态 */
+    const viaProxyPlain = target => new Promise((resolve, reject) => {
+      const http = require('http');
       const proxy = new URL(process.env.HTTPS_PROXY);
       const auth = Buffer.from(decodeURIComponent(proxy.username) + ':' + decodeURIComponent(proxy.password)).toString('base64');
-      const req = http.request({ host: proxy.hostname, port: proxy.port, method: 'CONNECT', path: host + ':443', headers: { 'proxy-authorization': 'Basic ' + auth } });
+      const req = http.request({ host: proxy.hostname, port: proxy.port, method: 'CONNECT', path: target, headers: { 'proxy-authorization': 'Basic ' + auth }, timeout: 10000 });
       req.on('connect', (res, socket) => {
         if (res.statusCode !== 200) return resolve('proxy ' + res.statusCode);
-        const secure = tls.connect({ socket, servername: host }, () => secure.write('GET / HTTP/1.1\\r\\nHost: ' + host + '\\r\\nConnection: close\\r\\n\\r\\n'));
+        socket.write('GET / HTTP/1.1\\r\\nHost: ' + target + '\\r\\nConnection: close\\r\\n\\r\\n');
         let data = '';
-        secure.on('data', chunk => { data += chunk; });
-        secure.on('end', () => resolve(data.split('\\r\\n')[0]));
-        secure.on('error', reject);
+        socket.on('data', chunk => { data += chunk; });
+        socket.on('end', () => resolve(data.split('\\r\\n')[0]));
+        socket.on('error', reject);
       });
+      req.on('timeout', () => req.destroy(new Error('连接代理超时')));
       req.on('error', reject);
       req.end();
     });
@@ -130,12 +134,16 @@ function fakeCli(mode) {
         const curlDirect = curl("--noproxy '*' https://registry.npmjs.org/is-number");
         fs.writeFileSync('egress-result.json', JSON.stringify({ direct, npm, curlProxy, curlDirect }));
       }
-      if (${JSON.stringify(mode)} === 'needs-example') {
-        // 经代理访问白名单外的 example.com：首次被拒（随后容器被暂停终止），批准后的重跑能访问
-        const status = await viaProxy('example.com');
-        out({ type: 'assistant', message: { content: [{ type: 'text', text: 'example.com -> ' + status }] } });
-        if (!status.startsWith('HTTP/1.1 200')) await new Promise(r => setTimeout(r, 120000));
-        fs.writeFileSync('example.txt', status + '\\n');
+      if (${JSON.stringify(mode)} === 'needs-target') {
+        // 经代理访问白名单外的本地目标：首次被代理拒绝（随后阶段被暂停、容器被终止），批准后的重跑能访问。
+        // 目标是宿主机上的本地 HTTP 服务，不依赖外网（#125）
+        const target = ${JSON.stringify(options.target ?? '')};
+        const status = await viaProxyPlain(target).catch(error => 'error ' + error.message);
+        out({ type: 'assistant', message: { content: [{ type: 'text', text: target + ' -> ' + status }] } });
+        // 被代理拒绝：等阶段被暂停后终止容器（最多 30 秒）；其他意外结果立即失败并说明原因，不再干等
+        if (status.startsWith('proxy 403')) await new Promise(r => setTimeout(r, 30000));
+        if (!status.startsWith('HTTP/1.1 200')) { process.stderr.write('访问 ' + target + ' 的结果不是 200：' + status + '\\n'); process.exit(3); }
+        fs.writeFileSync('target.txt', status + '\\n');
       }
       if (${JSON.stringify(mode)} === 'escalate') {
         const reply = execSync('agent-os-escalate "需要访问生产数据库" "排查线上数据"', { encoding: 'utf8' });
@@ -159,7 +167,7 @@ function fakeCli(mode) {
  * 测试环境：临时 git 仓库（项目源码）+ 数据目录 + 调度器。
  * @param mode 假 CLI 模式
  */
-function harness(t, { mode = 'plain', limits, dataDir, dbPath, owner = 'core-1' } = {}) {
+function harness(t, { mode = 'plain', limits, dataDir, dbPath, owner = 'core-1', cliOptions } = {}) {
   const root = dataDir ? undefined : mkdtempSync(join(tmpdir(), 'docker-worker-'));
   if (root) t.after(() => rmSync(root, { recursive: true, force: true }));
   const data = dataDir ?? join(root, 'data');
@@ -177,7 +185,7 @@ function harness(t, { mode = 'plain', limits, dataDir, dbPath, owner = 'core-1' 
     model: 'claude-opus-5-5', skills: [], projects: ['demo'], maxConcurrency: 1,
   }], [project]);
   const access = new ModelAccessRegistry();
-  const executor = new DockerStageExecutor({ dataDir: data, worker, docker, commandFor: fakeCli(mode) });
+  const executor = new DockerStageExecutor({ dataDir: data, worker, docker, commandFor: fakeCli(mode, cliOptions) });
   const store = new TaskStore(db);
   const scheduler = new TaskScheduler(store, new RoutingExecutor({ direct: new DirectStageExecutor(), cli: executor }), [project], {
     agents, owner, leaseMs: 90_000, pollIntervalMs: 50,
@@ -190,11 +198,15 @@ function harness(t, { mode = 'plain', limits, dataDir, dbPath, owner = 'core-1' 
   return { root, data, repo, db, store, scheduler, access, project };
 }
 
-/** 在测试端口上启动依赖代理（经测试网关可达），拒绝时暂停对应阶段 */
-async function startEgress(t, h) {
+/**
+ * 在测试端口上启动依赖代理（经测试网关可达），拒绝时暂停对应阶段。
+ * @param extraPorts 额外放行的端口（本地测试目标的端口）；缺省只放行 80 / 443
+ */
+async function startEgress(t, h, extraPorts = []) {
   const proxy = createEgressProxyServer({
     store: h.store, access: h.access, projects: [{ ...h.project, egress: { allow: ['registry.npmjs.org'] } }],
     onPause: (context, reason) => h.scheduler.pauseStage(context.stageId, reason),
+    ...(extraPorts.length ? { allowedPorts: [80, 443, ...extraPorts] } : {}),
   });
   await new Promise(resolve => proxy.listen(TEST_PORTS.egressProxy, '127.0.0.1', resolve));
   t.after(() => new Promise(resolve => { proxy.closeAllConnections(); proxy.close(resolve); }));
@@ -509,26 +521,34 @@ test('the worker cannot reach the internet directly, but can install allowlisted
   assert.deepEqual(h.store.listNetworkDenials(item.id), []);
 });
 
-test('a non-allowlisted domain pauses the stage; after approval the rerun can reach it', needsDocker, async t => {
-  const h = harness(t, { mode: 'needs-example' });
+test('a non-allowlisted host pauses the stage; after approval the rerun can reach it', needsDocker, async t => {
+  // 目标是宿主机上的本地 HTTP 服务（不在白名单里），依赖代理在宿主机上替容器连接它；不访问外网（#125）
+  const target = createServer((req, res) => res.end('target-ok'));
+  await new Promise(resolve => target.listen(0, '127.0.0.1', resolve));
+  t.after(() => new Promise(resolve => { target.closeAllConnections(); target.close(resolve); }));
+  const host = `127.0.0.1:${target.address().port}`;
+  const h = harness(t, { mode: 'needs-target', cliOptions: { target: host } });
   t.after(() => h.db.close());
-  await startEgress(t, h);
+  await startEgress(t, h, [target.address().port]);
   const item = publish(h.store, t);
   await h.scheduler.runUntilIdle();
 
+  /** 断言失败时附上阶段日志，直接看到假 CLI 访问目标的结果与代理的回应 */
+  const logOf = async stage => (await readStageLog(h.data, stage).catch(() => undefined))?.text ?? '（没有日志）';
   const [stage] = h.store.listStageTasks(item.id);
-  assert.equal(stage.status, 'needs_attention', stage.error);
-  assert.match(stage.attentionReason, /访问 example\.com/);
-  assert.deepEqual(h.store.listNetworkDenials(item.id).map(d => [d.host, d.port]), [['example.com', 443]]);
+  assert.equal(stage.status, 'needs_attention', `${stage.error ?? ''}\n${await logOf(stage)}`);
+  assert.match(stage.attentionReason, /访问 127\.0\.0\.1/);
+  assert.deepEqual(h.store.listNetworkDenials(item.id).map(d => [d.host, d.port]), [['127.0.0.1', target.address().port]]);
   await until(async () => (await docker.findByLabel({ 'agent-os.stage': stage.id })).length === 0);
 
   const [escalation] = h.store.listEscalations({ status: 'pending' });
-  h.store.decideEscalation(escalation.id, 'approved', '允许读取 example.com');
+  h.store.decideEscalation(escalation.id, 'approved', '允许访问本地测试目标');
   await h.scheduler.runUntilIdle();
   const done = h.store.getStageTask(stage.id);
-  assert.equal(done.status, 'completed', done.error);
+  const log = await logOf(done);
+  assert.equal(done.status, 'completed', `${done.error ?? ''}\n${log}`);
   assert.equal(done.attempts, 2);
-  assert.match((await readStageLog(h.data, done)).text, /example\.com -> HTTP\/1\.1 200/);
+  assert.match(log, new RegExp(`${host.replaceAll('.', '\\.')} -> HTTP/1\\.1 200`));
 });
 
 test('an agent-initiated escalation pauses the stage; rejecting it stops the task', needsDocker, async t => {
