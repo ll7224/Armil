@@ -90,7 +90,7 @@
 
 如果保存时连接中断，先点「检查上次保存结果」。核心已完成创建时，表单转为编辑该供应商并保留当前输入；若核心没有记录且配置未变化，可用同一请求标识重试，避免重复创建。
 
-项目的「核心主机上的仓库路径」可以留空：留空时核心用 GitHub App 把所填仓库克隆到数据目录的 `sources/<项目 ID>.git`，启动时和每次执行前拉取最新代码，研发分支从目标分支的最新提交切出；需要先配置 GitHub App 并安装到该仓库。填写路径则沿用核心主机上已有的本地仓库，只读取已提交的内容。仓库地址与路径不能都留空。
+项目的「核心主机上的仓库路径」可以留空：留空时核心用 GitHub App（GitLab 项目用项目访问令牌）把所填仓库克隆到数据目录的 `sources/<项目 ID>.git`，启动时和每次执行前拉取最新代码，研发分支从目标分支的最新提交切出；需要先配置 GitHub App 并安装到该仓库。填写路径则沿用核心主机上已有的本地仓库，只读取已提交的内容。仓库地址与路径不能都留空。
 
 已有项目的任务、Issue 收录记录及项目对话绑定其仓库和工作区，有记录后不可改指向（本机路径与自动克隆互换也算）；请新建项目。关闭 Issue 收录会保留规则，重新开启时恢复。仓库访问检查是可选操作；开始交付前应确认 GitHub App 已安装并有访问权限。没有仓库的项目可以保存，但不能开启 Issue 收录。
 
@@ -123,4 +123,31 @@ Key、令牌和 `apiKeyHelper` 命令不会作为结果展示、保存或上传�
 
 接入页会为还没有 Agent 承担的能力（classify、score、product、develop、test、report）推荐角色：分类员用核心直连，产品经理、程序员、测试工程师用 Claude Code。模型优先取所选连接的目录，没有时从官方价格表里按系列取最新版本：分类员与测试工程师用 Sonnet，产品经理与程序员用 Opus，Claude Code 的小模型用 Haiku；连接默认选一个已配好 Key 的 Anthropic 连接。推荐只是预填表单，保存前可以改。Claude Code 与 Codex 已内置于 Worker 镜像（`pnpm center:worker-image`），不需要装到本机。
 
-GitLab 平台适配尚未实现，当前只支持 GitHub 仓库。账号登录能否用于无人值守仍待确定。
+账号登录能否用于无人值守仍待确定。
+
+## GitLab 项目（#99）
+
+仓库地址的主机名决定平台：`github.com` 用 GitHub App，其他 HTTPS 主机都按 GitLab 处理（GitLab.com 或自建实例，地址可以带子组，例如 `https://gitlab.example.com/team/sub/demo`）。凭证与权限的决定见设计文档 D23。
+
+- **令牌**：在 GitLab 项目「设置 → 访问令牌」创建项目访问令牌，角色 **Maintainer**，权限范围只选 `api` 与 `write_repository`，并设到期日。GitLab.com 免费版没有项目令牌时，可以用只加进该项目的机器人账号的个人令牌。
+- **保存方式**：在偃师接入页的项目表单里填令牌（保存在 `desktop-setup.json`，只交给核心的代码平台适配器，不注入进程环境，也不进 Worker 容器），或填核心主机上已有的环境变量名。配置文件里只写 `repository.tokenEnv`。
+- **自建实例**：接口地址前缀缺省为 `https://<主机名>/api/v4`；内部 CA 填核心主机上的 PEM 文件路径（`repository.caFile`），只在系统根证书之外追加信任，不会跳过证书校验。
+- **检查访问**：核对令牌是否有效、权限范围、令牌在项目里的角色（需 Maintainer 及以上）与目标分支，读得到时显示并自动填入令牌到期日。
+- **到期提醒**：核心每 12 小时读取令牌到期日（读不到时用接入页填写的日期），到期前 30 天、7 天与过期当天各发一次飞书通知；项目列表显示剩余天数。不做自动轮换：在 GitLab 生成新令牌、填进偃师，保存后重启核心。令牌过期或被吊销时，该项目的交付与清理停在待人处理并说明原因，其他项目不受影响。
+
+直接写配置文件时，项目的 `repository` 写法如下（`host` 缺省为 `gitlab.com`；`apiBaseUrl`、`caFile`、`tokenExpiresAt` 可选，`caFile` 相对配置文件所在目录）：
+
+```json
+"repository": {
+  "platform": "gitlab",
+  "host": "gitlab.example.com",
+  "owner": "team/sub",
+  "repo": "demo",
+  "baseBranch": "main",
+  "tokenEnv": "DEMO_GITLAB_TOKEN",
+  "tokenExpiresAt": "2027-10-31",
+  "caFile": "certs/internal-ca.pem"
+}
+```
+
+目前 GitLab 项目支持：自动克隆、推送分支 `agent-os/<任务 id>`、开草稿 MR（标题前缀 `Draft: `，重跑只更新、不重复开）、被停止任务的 MR 关闭与分支清理。交付检查的受保护路径缺省为 `.gitlab-ci.yml` 与 `.gitlab/**`。CI 核对与合并门禁（#100）、发布门禁（#101）、Issue 收录（#102）还未支持：配置里给 GitLab 项目开 `release` 或 `issues` 会被拒绝；任务走到 CI 核对时停在待人处理，提示「GitLab 尚未支持 CI 核对（见 #100）」，可以在 GitLab 上自行审阅、合并草稿 MR 后停止任务。

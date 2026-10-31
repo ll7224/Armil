@@ -53,8 +53,9 @@ export class CoreClient {
   saveSetup(change: SetupChange): Promise<SetupSnapshot> {
     return this.request('/api/v1/setup', { method: 'POST', body: JSON.stringify(change) });
   }
-  checkRepository(url: string): Promise<{ ok: boolean; message: string }> {
-    return this.request('/api/v1/setup/check-repository', { method: 'POST', body: JSON.stringify({ url }) });
+  /** 检查仓库访问；GitLab 项目带上表单里的令牌（或环境变量名）与实例字段，都不填时核心用已配置的令牌 */
+  checkRepository(url: string, gitlab: { token?: string; tokenEnv?: string; apiBaseUrl?: string; caFile?: string; baseBranch?: string; projectId?: string } = {}): Promise<{ ok: boolean; message: string; expiresAt?: string }> {
+    return this.request('/api/v1/setup/check-repository', { method: 'POST', body: JSON.stringify({ url, ...gitlab }) });
   }
 
   connectionDiagnostics(input: ConnectionDiagnosticRequest, signal?: AbortSignal): Promise<ConnectionDiagnosticResult> {

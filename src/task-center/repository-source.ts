@@ -1,7 +1,7 @@
 /**
  * 自动克隆的项目仓库 (Managed Repository Source)
  *
- * 没有配置本机仓库路径（workspaceDir）的项目，由核心用 GitHub App 把 repository 同步到数据目录下的裸仓库
+ * 没有配置本机仓库路径（workspaceDir）的项目，由核心用代码平台凭证（GitHub App 或 GitLab 项目令牌）把 repository 同步到数据目录下的裸仓库
  * （managedSourcePath），再把它当作「本机仓库」交给 GitWorkspaces：镜像、worktree 与讨论区只读查看的逻辑都不变。
  *
  * - 每次同步镜像前先从远端拉取全部分支，HEAD 指向项目的目标分支，因此 baseRef 默认的 HEAD 即目标分支的最新提交；
@@ -12,7 +12,7 @@ import { execFile } from 'node:child_process';
 import { existsSync } from 'node:fs';
 import { mkdir } from 'node:fs/promises';
 import { dirname } from 'node:path';
-import type { CodeHost } from './code-host.js';
+import { codeHostUnavailable, repoRefOf, type CodeHost } from './code-host.js';
 import type { ProjectConfig } from './config.js';
 
 /** 执行 git 命令；失败时抛出带 stderr 的错误 */
@@ -58,13 +58,15 @@ export class ManagedSources {
     const repository = project.repository;
     // 配置校验保证自动克隆的项目一定有 repository；这里防御手工构造的配置
     if (!repository) throw new Error(`项目 ${project.id} 没有配置本机仓库路径，也没有配置 GitHub 仓库，无法获取代码`);
-    if (typeof this.codeHost === 'string') throw new Error(`项目 ${project.id} 需要由核心自动克隆仓库，但${this.codeHost}`);
+    const repo = repoRefOf(repository);
+    const unavailable = codeHostUnavailable(this.codeHost, repo);
+    if (unavailable || typeof this.codeHost === 'string') throw new Error(`项目 ${project.id} 需要由核心自动克隆仓库，但${unavailable ?? String(this.codeHost)}`);
     const dir = project.workspaceDir;
     if (!existsSync(dir)) {
       await mkdir(dirname(dir), { recursive: true });
       await git(['init', '--bare', '--quiet', dir]);
     }
-    await this.codeHost.fetchBranches({ owner: repository.owner, repo: repository.repo }, dir);
+    await this.codeHost.fetchBranches(repo, dir);
     const branch = `refs/heads/${repository.baseBranch}`;
     const exists = await git(['rev-parse', '--verify', '--quiet', branch], dir).then(() => true, () => false);
     if (!exists) throw new Error(`仓库 ${repository.owner}/${repository.repo} 没有目标分支 ${repository.baseBranch}`);

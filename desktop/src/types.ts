@@ -224,7 +224,13 @@ export interface SetupPrice { model: string; inputPerMTok: number; outputPerMTok
 export interface SetupConnection { id: string; name?: string; provider: ModelProvider; baseUrl?: string; apiKeyEnv: string; auth?: 'bearer' | 'x-api-key' | 'x-goog-api-key'; headers: Record<string, string>; models?: string[]; enabled?: boolean; enabledModels?: string[]; keyConfigured: boolean; keySource: 'managed' | 'environment'; }
 export interface SetupAgent { id: string; role: string; capabilities: string[]; engine: 'direct' | 'claude-code' | 'codex' | 'gemini-cli'; provider: ModelProvider; model: string; smallModel?: string; connectionId?: string; projects?: string[]; maxConcurrency: number; }
 /** workspaceDir 为空字符串表示项目由核心自动克隆仓库 */
-export interface SetupProject { id: string; name: string; workspaceDir: string; repository: { owner: string; repo: string; baseBranch: string } | null; issuesEnabled: boolean; }
+export interface SetupProject {
+  id: string; name: string; workspaceDir: string; issuesEnabled: boolean;
+  /** 仓库；GitLab 项目带实例与令牌配置（D23），令牌本身不回显 */
+  repository: { owner: string; repo: string; baseBranch: string; platform?: 'github' | 'gitlab'; host?: string; tokenEnv?: string; apiBaseUrl?: string; caFile?: string; tokenExpiresAt?: string } | null;
+  gitlabTokenConfigured?: boolean;
+  gitlabTokenSource?: 'managed' | 'environment';
+}
 export interface SetupSnapshot { revision: string; restartRequired: boolean; activeProjectIds?: string[]; createdConnectionId?: string; connections: SetupConnection[]; agents: SetupAgent[]; projects: SetupProject[]; pricing: Array<SetupPrice & { provider: ModelProvider }>; }
 /** 桌面外壳 detect_local_cli 的结果：程序路径与配置文件中的非机密项（不含任何凭证的值） */
 export interface LocalCliConfig {
@@ -242,7 +248,8 @@ export interface LocalCli { engine: 'claude-code' | 'codex' | 'gemini-cli'; path
 export type SetupChange =
   | { kind: 'connection'; mode: 'create' | 'edit'; expectedId?: string; revision: string; idempotencyKey?: string; confirmImpact?: boolean; connection: Omit<Partial<SetupConnection>, 'baseUrl' | 'auth'> & Pick<SetupConnection, 'provider'> & { baseUrl?: string | null; auth?: 'bearer' | 'x-api-key' | 'x-goog-api-key' | null }; apiKey?: string }
   | { kind: 'agent'; mode: 'create' | 'edit'; expectedId?: string; revision: string; catalogSelection?: boolean; agent: Omit<SetupAgent, 'connectionId' | 'smallModel' | 'projects'> & { connectionId?: string | null; smallModel?: string | null; projects?: string[] | null } }
-  | { kind: 'project'; mode: 'create' | 'edit'; expectedId?: string; revision: string; project: { id: string; name: string; workspaceDir: string; repositoryUrl: string; baseBranch: string; issuesEnabled: boolean } };
+  | { kind: 'project'; mode: 'create' | 'edit'; expectedId?: string; revision: string; project: { id: string; name: string; workspaceDir: string; repositoryUrl: string; baseBranch: string; issuesEnabled: boolean;
+    gitlabToken?: string; gitlabTokenEnv?: string; gitlabApiBaseUrl?: string | null; gitlabCaFile?: string | null; gitlabTokenExpiresAt?: string | null } };
 
 /** 项目的收录概况（影子模式进度与校准统计） */
 export interface IntakeReport {

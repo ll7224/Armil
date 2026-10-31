@@ -10,7 +10,7 @@
  *    待定 → 开（或沿用）审批，阶段待人处理。
  */
 import { createHash } from 'node:crypto';
-import type { CodeHost, RepoRef, WorkflowRun } from './code-host.js';
+import { codeHostUnavailable, repoRefOf, type CodeHost, type RepoRef, type WorkflowRun, withCodeHostAttention } from './code-host.js';
 import type { ProjectConfig } from './config.js';
 import type { InterruptedAttempt, StageExecution, StageExecutor, StageResult } from './executor.js';
 import type { ExternalOperation, TaskStore, WorkItem } from './store.js';
@@ -58,7 +58,12 @@ export class ReleaseGateExecutor implements StageExecutor {
     this.now = options.now ?? Date.now;
   }
 
-  async run({ workItem, stage, project, signal, onActivity }: StageExecution): Promise<StageResult> {
+  /** 代码平台的令牌失效、权限不足、尚未支持或不可用时转为待人处理（见 codeHostAttention） */
+  run(execution: StageExecution): Promise<StageResult> {
+    return withCodeHostAttention(() => this.execute(execution));
+  }
+
+  private async execute({ workItem, stage, project, signal, onActivity }: StageExecution): Promise<StageResult> {
     const { store, codeHost } = this.options;
     const release = project.release;
     if (!release) return { output: '项目未配置发布流水线，合并后结束' };
@@ -69,8 +74,9 @@ export class ReleaseGateExecutor implements StageExecutor {
     };
     const mergedSha = workItem.pullRequest?.mergedSha;
     if (!mergedSha || !project.repository) return blocked('没有合并提交，无法发布');
-    if (typeof codeHost === 'string') return blocked(codeHost);
-    const repo: RepoRef = { owner: project.repository.owner, repo: project.repository.repo };
+    const repo = repoRefOf(project.repository);
+    const unavailable = codeHostUnavailable(codeHost, repo);
+    if (unavailable || typeof codeHost === 'string') return blocked(unavailable ?? String(codeHost));
     const path = `.github/workflows/${release.workflow}`;
 
     // 已触发过的发布：只核验，不再触发

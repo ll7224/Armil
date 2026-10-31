@@ -7,7 +7,7 @@
 import { readFile } from 'node:fs/promises';
 import { join, resolve } from 'node:path';
 import { z } from 'zod';
-import { managedKeyEnv, mergeSetupOverlay, readSetupOverlay } from './setup-overrides.js';
+import { managedGitlabTokenEnv, managedKeyEnv, mergeSetupOverlay, readSetupOverlay } from './setup-overrides.js';
 
 /** 模型厂商标识：决定代理使用哪种协议（Anthropic Messages / OpenAI Responses / Gemini generateContent）转发与计量 */
 export const MODEL_PROVIDERS = ['anthropic', 'openai', 'google'] as const;
@@ -108,8 +108,21 @@ const ProjectSchema = z.object({
   }).default({}),
   /** 项目在代码平台上的仓库；未配置时交付阶段会停在「待人处理」 */
   repository: z.object({
+    /** 代码平台：github（GitHub App）或 gitlab（项目访问令牌，D23） */
+    platform: z.enum(['github', 'gitlab']).default('github'),
+    /** GitHub 为 owner；GitLab 为命名空间路径（组 / 子组，如 team/backend） */
     owner: z.string().min(1),
     repo: z.string().min(1),
+    /** GitLab 实例的主机名，缺省 gitlab.com；只对 gitlab 有效 */
+    host: z.string().regex(/^[a-z0-9.-]+(:\d+)?$/i, '主机名格式应为 gitlab.example.com').optional(),
+    /** GitLab 接口地址前缀，缺省 https://<host>/api/v4；只对 gitlab 有效 */
+    apiBaseUrl: z.string().url().optional(),
+    /** 自建 GitLab 使用内部 CA 时的 CA 证书文件（PEM）；只追加信任，不跳过证书校验 */
+    caFile: z.string().min(1).optional(),
+    /** 保存 GitLab 项目访问令牌的环境变量名（Maintainer，权限范围 api + write_repository）；只对 gitlab 有效 */
+    tokenEnv: z.string().regex(/^[A-Z_][A-Z0-9_]*$/, 'tokenEnv 应为环境变量名').optional(),
+    /** 令牌到期日（YYYY-MM-DD）：读不到令牌信息时由管理员填写，用于到期提醒 */
+    tokenExpiresAt: z.string().regex(/^\d{4}-\d{2}-\d{2}$/, '到期日格式应为 YYYY-MM-DD').optional(),
     /** 草稿 PR 的目标分支 */
     baseBranch: z.string().min(1).default('main'),
     /** 合并门禁批准后的合并方式 */
@@ -147,8 +160,8 @@ const ProjectSchema = z.object({
   delivery: z.object({
     /** 允许改动的路径；缺省不限制。配置后，任何不匹配的改动都会触发越界请求 */
     allowedPaths: z.array(z.string().min(1)).optional(),
-    /** 受保护路径：改动一律需要人工批准，默认是 CI 配置 */
-    protectedPaths: z.array(z.string().min(1)).default(['.github/workflows/**', '.github/actions/**']),
+    /** 受保护路径：改动一律需要人工批准；不填时按代码平台用 CI 配置的路径（见 defaultProtectedPaths） */
+    protectedPaths: z.array(z.string().min(1)).optional(),
   }).default({}),
   /**
    * 生产发布流水线；未配置时合并后即结束，不发布。
@@ -535,6 +548,15 @@ const TaskCenterConfigSchema = z.object({
     if (!project.workspaceDir && !project.repository) {
       ctx.addIssue({ code: 'custom', path: ['projects', index, 'workspaceDir'], message: `项目 ${project.id} 需要配置 workspaceDir（本机仓库路径），或配置 repository 由核心自动克隆` });
     }
+    const repository = project.repository;
+    if (repository && repository.platform === 'github' && (repository.host || repository.apiBaseUrl || repository.caFile || repository.tokenEnv || repository.tokenExpiresAt)) {
+      ctx.addIssue({ code: 'custom', path: ['projects', index, 'repository'], message: `项目 ${project.id} 是 GitHub 仓库，host / apiBaseUrl / caFile / tokenEnv / tokenExpiresAt 只对 GitLab 有效` });
+    }
+    if (repository?.platform === 'gitlab') {
+      if (!repository.tokenEnv) ctx.addIssue({ code: 'custom', path: ['projects', index, 'repository', 'tokenEnv'], message: `项目 ${project.id} 是 GitLab 仓库，需要配置项目访问令牌（tokenEnv）` });
+      if (project.issues) ctx.addIssue({ code: 'custom', path: ['projects', index, 'issues'], message: `项目 ${project.id}：GitLab Issue 收录尚未支持（见 #102）` });
+      if (project.release) ctx.addIssue({ code: 'custom', path: ['projects', index, 'release'], message: `项目 ${project.id}：GitLab 发布门禁尚未支持（见 #101）` });
+    }
     if (project.issues && !project.repository) {
       ctx.addIssue({ code: 'custom', path: ['projects', index, 'issues'], message: `项目 ${project.id} 配置了 Issue 收录，但没有配置 repository` });
     }
@@ -548,6 +570,19 @@ const TaskCenterConfigSchema = z.object({
 export type ProjectConfig = Omit<z.infer<typeof ProjectSchema>, 'workspaceDir'> & { workspaceDir: string; managedSource?: boolean };
 /** 校验并补齐默认值后的完整配置 */
 export type TaskCenterConfig = Omit<z.infer<typeof TaskCenterConfigSchema>, 'projects'> & { projects: ProjectConfig[] };
+
+/**
+ * 交付检查的缺省受保护路径（D4：改动 CI 配置一律需要人工批准）：
+ * GitHub 为工作流与 Actions 目录，GitLab 为 .gitlab-ci.yml 与 .gitlab 目录（D23）；项目可用 delivery.protectedPaths 覆盖。
+ */
+export function defaultProtectedPaths(platform: 'github' | 'gitlab' | undefined): string[] {
+  return platform === 'gitlab' ? ['.gitlab-ci.yml', '.gitlab/**'] : ['.github/workflows/**', '.github/actions/**'];
+}
+
+/** 自建 GitLab 的 CA 证书文件按配置文件所在目录解析为绝对路径 */
+function resolveRepository<T extends { caFile?: string } | undefined>(repository: T, baseDir: string): T {
+  return repository?.caFile ? { ...repository, caFile: resolve(baseDir, repository.caFile) } : repository;
+}
 
 /** 自动克隆的项目仓库位置：数据目录下的裸仓库，由核心用 GitHub App 凭证同步 */
 export function managedSourcePath(dataDir: string, projectId: string): string {
@@ -573,7 +608,7 @@ export function parseTaskCenterConfig(input: unknown, baseDir: string): TaskCent
     listen: config.listen.tls
       ? { ...config.listen, tls: { certPath: resolve(baseDir, config.listen.tls.certPath), keyPath: resolve(baseDir, config.listen.tls.keyPath) } }
       : config.listen,
-    projects: config.projects.map(project => project.workspaceDir
+    projects: config.projects.map(project => ({ ...project, repository: resolveRepository(project.repository, baseDir) })).map(project => project.workspaceDir
       ? { ...project, workspaceDir: resolve(baseDir, project.workspaceDir) }
       : { ...project, workspaceDir: managedSourcePath(dataDir, project.id), managedSource: true }),
   };
@@ -593,6 +628,17 @@ export async function loadTaskCenterConfig(path: string): Promise<TaskCenterConf
   const overlay = readSetupOverlay(initial.dataDir);
   const config = parseTaskCenterConfig(mergeSetupOverlay(base, overlay), process.cwd());
   return config;
+}
+
+/** 桌面托管的 GitLab 项目令牌只交给代码平台适配器使用，不注入进程环境或传给子进程（D23）。 */
+export function codeHostEnvironment(config: TaskCenterConfig, env: NodeJS.ProcessEnv = process.env): NodeJS.ProcessEnv {
+  const result = { ...env };
+  const { secrets } = readSetupOverlay(config.dataDir);
+  for (const project of config.projects) {
+    const managed = managedGitlabTokenEnv(project.id);
+    if (project.repository?.tokenEnv === managed && secrets[managed] !== undefined) result[managed] = secrets[managed];
+  }
+  return result;
 }
 
 /** 托管密钥仅供模型路由使用，不注入进程环境或传给子进程。 */

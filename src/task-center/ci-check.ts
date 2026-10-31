@@ -8,7 +8,7 @@
  *    推送后一段时间仍没有任何检查 → 视为仓库没有 CI 并放行；超过等待上限 → 待人处理；
  * 4. 每次轮询都上报活动，避免被静默超时误杀。
  */
-import type { CodeHost, RepoRef } from './code-host.js';
+import { codeHostUnavailable, repoRefOf, type CodeHost, withCodeHostAttention } from './code-host.js';
 import type { InterruptedAttempt, StageExecution, StageExecutor, StageResult } from './executor.js';
 import type { CiResult, TaskStore } from './store.js';
 
@@ -49,12 +49,18 @@ export class CiCheckExecutor implements StageExecutor {
     this.now = options.now ?? Date.now;
   }
 
-  async run({ workItem, project, signal, onActivity }: StageExecution): Promise<StageResult> {
+  /** 代码平台的令牌失效、权限不足、尚未支持或不可用时转为待人处理（见 codeHostAttention） */
+  run(execution: StageExecution): Promise<StageResult> {
+    return withCodeHostAttention(() => this.execute(execution));
+  }
+
+  private async execute({ workItem, project, signal, onActivity }: StageExecution): Promise<StageResult> {
     const { store, codeHost } = this.options;
     const pr = workItem.pullRequest;
     if (!pr || !project.repository) return { output: '没有草稿 PR，跳过 CI 核对' };
-    if (typeof codeHost === 'string') return { output: '', needsAttention: codeHost };
-    const repo: RepoRef = { owner: project.repository.owner, repo: project.repository.repo };
+    const repo = repoRefOf(project.repository);
+    const unavailable = codeHostUnavailable(codeHost, repo);
+    if (unavailable || typeof codeHost === 'string') return { output: '', needsAttention: unavailable ?? String(codeHost) };
     // 项目配置经 Zod 补齐默认值；测试里直接构造的项目可能没有 ci 字段，这里给同样的默认值
     const settings = project.ci ?? { pollIntervalMs: 15_000, timeoutMs: 30 * 60_000, noChecksGraceMs: 2 * 60_000 };
 

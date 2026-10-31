@@ -26,11 +26,19 @@ export const SetupSnapshotSchema = z.object({
   agents: z.array(z.object({ id: z.string(), role: z.string(), capabilities: z.array(z.string()), engine: z.string(), provider: z.string(),
     model: z.string(), connectionId: z.string().optional(), projects: z.array(z.string()).optional(), maxConcurrency: z.number() }).passthrough()),
   projects: z.array(z.object({ id: z.string(), name: z.string(), workspaceDir: z.string(),
-    repository: z.object({ owner: z.string(), repo: z.string(), baseBranch: z.string() }).passthrough().nullable(), issuesEnabled: z.boolean() })),
+    repository: z.object({ owner: z.string(), repo: z.string(), baseBranch: z.string(), platform: z.enum(['github', 'gitlab']).optional(), host: z.string().optional() }).passthrough().nullable(),
+    issuesEnabled: z.boolean(),
+    gitlabTokenConfigured: z.boolean().optional().describe('GitLab 项目令牌是否已配置（不回显值）'),
+    gitlabTokenSource: z.enum(['managed', 'environment']).optional() })),
   pricing: z.array(z.object({ provider: z.string(), model: z.string(), inputPerMTok: z.number(), outputPerMTok: z.number() }).passthrough()),
 }).meta({ id: 'SetupSnapshot' });
-export const RepositoryCheckSchema = z.object({ url: z.string() }).meta({ id: 'RepositoryCheck' });
-export const RepositoryCheckResultSchema = z.object({ ok: z.boolean(), message: z.string() }).meta({ id: 'RepositoryCheckResult' });
+export const RepositoryCheckSchema = z.object({
+  url: z.string(),
+  /** GitLab（D23）：表单里的令牌或环境变量名；都不填时用该项目已配置的令牌 */
+  token: z.string().min(1).max(8192).optional(), tokenEnv: z.string().regex(/^[A-Z_][A-Z0-9_]*$/).optional(),
+  apiBaseUrl: z.string().url().optional(), caFile: z.string().min(1).max(1024).optional(), baseBranch: z.string().min(1).max(200).optional(), projectId: z.string().optional(),
+}).meta({ id: 'RepositoryCheck' });
+export const RepositoryCheckResultSchema = z.object({ ok: z.boolean(), message: z.string(), expiresAt: z.string().optional().describe('GitLab 令牌到期日（YYYY-MM-DD）') }).meta({ id: 'RepositoryCheckResult' });
 
 const DiagnosticUsageSchema = z.object({ inputTokens: z.number(), outputTokens: z.number(), cacheReadTokens: z.number(), cacheWriteTokens: z.number() });
 export const ConnectionDiagnosticsResultSchema = z.object({ ok: z.boolean(), kind: z.string(), message: z.string(), latencyMs: z.number(), status: z.number().optional(),

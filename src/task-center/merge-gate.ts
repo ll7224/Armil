@@ -8,7 +8,7 @@
  * 4. 管理员的决定由存储层处理阶段去向：批准 → 回到就绪再次执行本步合并；要求修改 → 退回研发；拒绝 / 停止 → 失败。
  */
 import type { CodeHost, MergeMethod, PullRequestState, RepoRef } from './code-host.js';
-import { CodeHostError } from './code-host.js';
+import { CodeHostError, codeHostUnavailable, repoRefOf, withCodeHostAttention } from './code-host.js';
 import type { InterruptedAttempt, StageExecution, StageExecutor, StageResult } from './executor.js';
 import { operationKey, operationKeyPrefix } from './delivery.js';
 import type { StageTask, TaskStore, WorkItem } from './store.js';
@@ -36,12 +36,18 @@ export function mergeEvidence(store: TaskStore, workItem: WorkItem, pr: PullRequ
 export class MergeGateExecutor implements StageExecutor {
   constructor(private readonly options: MergeGateExecutorOptions) {}
 
-  async run({ workItem, stage, project }: StageExecution): Promise<StageResult> {
+  /** 代码平台的令牌失效、权限不足、尚未支持或不可用时转为待人处理（见 codeHostAttention） */
+  run(execution: StageExecution): Promise<StageResult> {
+    return withCodeHostAttention(() => this.execute(execution));
+  }
+
+  private async execute({ workItem, stage, project }: StageExecution): Promise<StageResult> {
     const { store, codeHost } = this.options;
     const ref = workItem.pullRequest;
     if (!ref || !project.repository) return { output: '没有草稿 PR，无需合并' };
-    if (typeof codeHost === 'string') return { output: '', needsAttention: codeHost };
-    const repo: RepoRef = { owner: project.repository.owner, repo: project.repository.repo };
+    const repo = repoRefOf(project.repository);
+    const unavailable = codeHostUnavailable(codeHost, repo);
+    if (unavailable || typeof codeHost === 'string') return { output: '', needsAttention: unavailable ?? String(codeHost) };
 
     const pr = await codeHost.getPullRequest(repo, ref.number);
     if (pr.merged) return this.recordMerged(workItem, stage, pr, pr.mergeCommitSha ?? '');
