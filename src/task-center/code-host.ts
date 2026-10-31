@@ -1,7 +1,8 @@
 /**
  * 代码平台适配器 (Code Host)
  *
- * 业务流程只依赖 CodeHost 接口（平台中立：仓库、分支、PR），GitLab 以后实现同一接口即可。
+ * 业务流程只依赖 CodeHost 接口（平台中立：仓库、分支、PR）。GitHub 由 GitHubAppCodeHost 实现，GitLab 由 gitlab-host.ts 实现（D23）；
+ * CodeHostRouter 按仓库的平台分派，业务代码只拿到一个 CodeHost。
  * GitHubAppCodeHost 以 GitHub App 身份操作：
  * - App 私钥签 JWT（RS256）→ 换取仅限目标仓库的安装令牌（约 1 小时有效，缓存并提前刷新）；
  * - 推送时令牌经环境变量注入 git 的 HTTP 头，不出现在命令行参数里，也不写进镜像仓库配置；
@@ -14,8 +15,29 @@ import type { TaskCenterConfig } from './config.js';
 
 /** 代码平台上的仓库 */
 export interface RepoRef {
+  /** GitHub 为 owner；GitLab 为命名空间路径（组 / 子组） */
   owner: string;
   repo: string;
+  /** 代码平台，缺省 github */
+  platform?: 'github' | 'gitlab';
+  /** GitLab 实例主机名，缺省 gitlab.com */
+  host?: string;
+}
+
+/** 项目的仓库配置 → 仓库标识（带平台与实例），各业务模块统一用它生成 */
+export function repoRefOf(repository: { owner: string; repo: string; platform?: 'github' | 'gitlab'; host?: string }): RepoRef {
+  return repository.platform === 'gitlab'
+    ? { owner: repository.owner, repo: repository.repo, platform: 'gitlab', host: repository.host ?? 'gitlab.com' }
+    : { owner: repository.owner, repo: repository.repo };
+}
+
+/**
+ * 某仓库的代码平台不可用的原因（例如未配置 GitHub App、GitLab 令牌未设置）；可用时返回 undefined。
+ * 执行器在开头调用它，不可用时停在待人处理并说明原因。
+ */
+export function codeHostUnavailable(codeHost: CodeHost | string, repo: RepoRef): string | undefined {
+  if (typeof codeHost === 'string') return codeHost;
+  return codeHost instanceof CodeHostRouter ? codeHost.unavailableReason(repo) : undefined;
 }
 
 /** 代码平台上的 PR */
@@ -150,6 +172,72 @@ export interface CodeHost {
   closePullRequest(repo: RepoRef, number: number): Promise<void>;
   /** 删除远端分支；分支已不存在时视为成功 */
   deleteBranch(repo: RepoRef, branch: string): Promise<void>;
+}
+
+/**
+ * 按仓库平台分派的代码平台：GitHub 仓库交给 GitHub App，GitLab 仓库交给对应实例与项目的 GitLab 适配器。
+ * 某个平台不可用时（返回原因字符串），只影响该平台的仓库，调用时抛出带原因的错误。
+ */
+export class CodeHostRouter implements CodeHost {
+  /**
+   * @param github GitHub App 适配器，或不可用的原因
+   * @param gitlab 按仓库取 GitLab 适配器，或不可用的原因（例如令牌未设置）
+   */
+  constructor(private readonly github: CodeHost | string, private readonly gitlab: (repo: RepoRef) => CodeHost | string) {}
+
+  unavailableReason(repo: RepoRef): string | undefined {
+    const host = repo.platform === 'gitlab' ? this.gitlab(repo) : this.github;
+    return typeof host === 'string' ? host : undefined;
+  }
+
+  /** 该仓库的适配器；不可用时抛出带原因的错误 */
+  forRepo(repo: RepoRef): CodeHost {
+    const host = repo.platform === 'gitlab' ? this.gitlab(repo) : this.github;
+    if (typeof host === 'string') throw new CodeHostError(503, host);
+    return host;
+  }
+
+  async repositoryId(repo: RepoRef) { return this.forRepo(repo).repositoryId(repo); }
+  async listIssuesUpdatedSince(repo: RepoRef, since?: string) { return this.forRepo(repo).listIssuesUpdatedSince(repo, since); }
+  async userRole(repo: RepoRef, login: string) { return this.forRepo(repo).userRole(repo, login); }
+  async getPullRequest(repo: RepoRef, number: number) { return this.forRepo(repo).getPullRequest(repo, number); }
+  async markReadyForReview(repo: RepoRef, pr: PullRequestState) { return this.forRepo(repo).markReadyForReview(repo, pr); }
+  async mergePullRequest(repo: RepoRef, number: number, expectedHeadSha: string, method: MergeMethod) { return this.forRepo(repo).mergePullRequest(repo, number, expectedHeadSha, method); }
+  async listWorkflows(repo: RepoRef) { return this.forRepo(repo).listWorkflows(repo); }
+  async getWorkflowFile(repo: RepoRef, path: string, ref: string) { return this.forRepo(repo).getWorkflowFile(repo, path, ref); }
+  async dispatchWorkflow(repo: RepoRef, workflow: string, ref: string, inputs: Record<string, string>) { return this.forRepo(repo).dispatchWorkflow(repo, workflow, ref, inputs); }
+  async listDispatchRuns(repo: RepoRef, workflow: string, createdAfter: string) { return this.forRepo(repo).listDispatchRuns(repo, workflow, createdAfter); }
+  async getWorkflowRun(repo: RepoRef, runId: number) { return this.forRepo(repo).getWorkflowRun(repo, runId); }
+  async ciStatus(repo: RepoRef, sha: string) { return this.forRepo(repo).ciStatus(repo, sha); }
+  async branchHead(repo: RepoRef, branch: string) { return this.forRepo(repo).branchHead(repo, branch); }
+  async pushBranch(repo: RepoRef, mirror: string, branch: string) { return this.forRepo(repo).pushBranch(repo, mirror, branch); }
+  async fetchBranches(repo: RepoRef, gitDir: string) { return this.forRepo(repo).fetchBranches(repo, gitDir); }
+  async findOpenPullRequest(repo: RepoRef, branch: string) { return this.forRepo(repo).findOpenPullRequest(repo, branch); }
+  async createDraftPullRequest(repo: RepoRef, input: { branch: string; base: string; title: string; body: string }) { return this.forRepo(repo).createDraftPullRequest(repo, input); }
+  async updatePullRequest(repo: RepoRef, number: number, input: { title: string; body: string }) { return this.forRepo(repo).updatePullRequest(repo, number, input); }
+  async commentOnPullRequest(repo: RepoRef, number: number, body: string) { return this.forRepo(repo).commentOnPullRequest(repo, number, body); }
+  async closePullRequest(repo: RepoRef, number: number) { return this.forRepo(repo).closePullRequest(repo, number); }
+  async deleteBranch(repo: RepoRef, branch: string) { return this.forRepo(repo).deleteBranch(repo, branch); }
+}
+
+/**
+ * 应转为「待人处理」而不是让阶段失败的代码平台错误：令牌无效或已过期（401）、权限不足（403）、
+ * 平台尚未支持（501，例如 GitLab 的 CI 核对见 #100）、平台不可用（503，例如未配置凭证）。
+ * @returns 给管理员看的原因；其他错误返回 undefined，照常让阶段失败或重试
+ */
+export function codeHostAttention(error: unknown): string | undefined {
+  return error instanceof CodeHostError && [401, 403, 501, 503].includes(error.status) ? error.message : undefined;
+}
+
+/** 包一层核心步骤：代码平台的上述错误转为待人处理 */
+export async function withCodeHostAttention(run: () => Promise<{ output: string; needsAttention?: string }>): Promise<{ output: string; needsAttention?: string }> {
+  try {
+    return await run();
+  } catch (error) {
+    const reason = codeHostAttention(error);
+    if (reason) return { output: '', needsAttention: reason };
+    throw error;
+  }
 }
 
 /** GitHub API 返回非 2xx 时抛出 */

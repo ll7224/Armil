@@ -24,7 +24,7 @@ import { callsign, esc } from './dom.js';
 import { ICONS } from './icons.js';
 import { navCost, usagePanel } from './usage.js';
 import { inboxStrip, miniStrip, taskStrip } from './strips.js';
-import { modelRefOptions, setupList, setupSheet, suggestProviderName, type SetupKind } from './setup.js';
+import { isGitlabUrl, modelRefOptions, setupList, setupSheet, suggestProviderName, type SetupKind } from './setup.js';
 import { ENGINE_PROVIDER, PROVIDER_ENGINE, SMALL_MODEL_ENGINES, type CliEngine } from '../engines.js';
 import { discussionLog, discussionSection } from './discussion.js';
 import {projectPlans} from './project-plans.js';
@@ -861,6 +861,9 @@ export class App {
       if (target.name === 'repositoryUrl') {
         const result = target.closest('form')?.querySelector<HTMLElement>('[data-repo-result]');
         if (result) result.textContent = '';
+        // GitLab 地址时展开令牌与实例字段
+        const gitlab = target.closest('form')?.querySelector<HTMLElement>('[data-gitlab-fields]');
+        if (gitlab) gitlab.hidden = !isGitlabUrl(target.value);
       }
       this.rememberNote(event.target as HTMLTextAreaElement);
       this.rememberEditor();
@@ -1164,9 +1167,18 @@ export class App {
     button.disabled = true; result.textContent = '正在检查…';
     const input = form.querySelector<HTMLInputElement>('input[name=repositoryUrl]')!;
     const url = input.value.trim();
+    const field = (name: string) => form.querySelector<HTMLInputElement>(`[name=${name}]`)?.value.trim() || undefined;
+    const gitlab = isGitlabUrl(url) ? {
+      token: field('gitlabToken'), tokenEnv: field('gitlabTokenEnv'), apiBaseUrl: field('gitlabApiBaseUrl'), caFile: field('gitlabCaFile'),
+      baseBranch: field('baseBranch'), projectId: field('id'),
+    } : {};
     try {
-      const check = await this.client.checkRepository(url);
-      if (input.value.trim() === url) result.textContent = check.message;
+      const check = await this.client.checkRepository(url, Object.fromEntries(Object.entries(gitlab).filter(([, value]) => value !== undefined)));
+      if (input.value.trim() !== url) return;
+      result.textContent = check.message;
+      // 读到令牌到期日时填进表单，保存后到期提醒与剩余天数按它计算
+      const expires = form.querySelector<HTMLInputElement>('[name=gitlabTokenExpiresAt]');
+      if (check.expiresAt && expires) expires.value = check.expiresAt;
     } catch (error) { if (input.value.trim() === url) result.textContent = `检查失败：${(error as Error).message}`; }
     finally { button.disabled = false; }
   }
@@ -1212,8 +1224,14 @@ export class App {
           engine: value('engine') as SetupAgent['engine'], ...selected, projects: all ? null : scope,
           maxConcurrency: Number(value('maxConcurrency')) } };
       } else if (kind === 'project') {
+        // GitLab 字段只在 GitLab 地址时提交；令牌留空表示沿用，可选字段留空表示清除
+        const gitlab = isGitlabUrl(value('repositoryUrl')) ? {
+          ...(value('gitlabToken') ? { gitlabToken: String(data.get('gitlabToken')) } : {}),
+          ...(value('gitlabTokenEnv') ? { gitlabTokenEnv: value('gitlabTokenEnv') } : {}),
+          gitlabApiBaseUrl: value('gitlabApiBaseUrl') || null, gitlabCaFile: value('gitlabCaFile') || null, gitlabTokenExpiresAt: value('gitlabTokenExpiresAt') || null,
+        } : {};
         change = { kind, revision, ...identity, project: { id: value('id'), name: value('name'), workspaceDir: value('workspaceDir'),
-          repositoryUrl: value('repositoryUrl'), baseBranch: value('baseBranch'), issuesEnabled: data.has('issuesEnabled') } };
+          repositoryUrl: value('repositoryUrl'), baseBranch: value('baseBranch'), issuesEnabled: data.has('issuesEnabled'), ...gitlab } };
       } else return;
       submit.disabled = true;
       form.dataset.saving = 'true';

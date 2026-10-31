@@ -63,7 +63,7 @@ test('invalid configuration and stale edits cannot overwrite valid setup or othe
     project: { id: 'p', name: 'stale', workspaceDir: h.dir, limitUsd: 4, repositoryUrl: 'https://github.com/org/repo', baseBranch: 'main' } })), /别处修改/);
   assert.equal(h.setup.view().projects[0].name, 'renamed');
   assert.throws(() => h.setup.save(SetupChangeSchema.parse({ kind: 'project', mode: 'create', revision: updated.revision,
-    project: { id: 'x', name: 'x', workspaceDir: h.dir, limitUsd: 1, repositoryUrl: 'https://gitlab.com/org/repo', baseBranch: 'main' } })), /只支持 GitHub/);
+    project: { id: 'x', name: 'x', workspaceDir: h.dir, limitUsd: 1, repositoryUrl: 'http://gitlab.com/org/repo', baseBranch: 'main' } })), /只支持不含凭证、查询参数或片段的 HTTPS/);
 });
 
 test('project and agent edits preserve existing settings, allow clearing optional scope and review repository permissions', async t => {

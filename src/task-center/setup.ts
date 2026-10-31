@@ -6,7 +6,8 @@ import { z } from 'zod/v4';
 import type { TaskStore } from './store.js';
 import type { CodeHost, RepoRef } from './code-host.js';
 import { MODEL_PROVIDERS, UPSTREAM_AUTH_MODES, ModelConnectionSchema, managedSourcePath, parseTaskCenterConfig, type ModelConnection, type TaskCenterConfig } from './config.js';
-import { managedKeyEnv, mergeSetupOverlay, readSetupOverlay, setupRevision, writeSetupOverlay, type SetupOverlay } from './setup-overrides.js';
+import { managedGitlabTokenEnv, managedKeyEnv, mergeSetupOverlay, readSetupOverlay, setupRevision, writeSetupOverlay, type SetupOverlay } from './setup-overrides.js';
+import { GitLabCodeHost } from './gitlab-host.js';
 
 const id = z.string().regex(/^[a-z0-9][a-z0-9-]*$/).max(64);
 const name = z.string().trim().min(1).max(200);
@@ -31,6 +32,15 @@ export const SetupChangeSchema = z.discriminatedUnion('kind', [
     /** 核心主机上的本地仓库路径；留空表示由核心按 repositoryUrl 自动克隆 */
     workspaceDir: z.string().trim().max(1024).optional(),
     limitUsd: retired, repositoryUrl: z.string().trim().max(512), baseBranch: name, issuesEnabled: z.boolean().optional(),
+    /** GitLab 项目访问令牌（D23）：直接填写时保存为托管密钥，不回显；与 gitlabTokenEnv 二选一，都不填则沿用已配置的令牌 */
+    gitlabToken: SetupKeySchema.optional(),
+    /** 核心主机上保存 GitLab 令牌的环境变量名 */
+    gitlabTokenEnv: z.string().regex(/^[A-Z_][A-Z0-9_]*$/).optional(),
+    /** 自建 GitLab 的接口地址前缀与 CA 证书文件；null 表示清除 */
+    gitlabApiBaseUrl: z.string().url().nullable().optional(),
+    gitlabCaFile: z.string().trim().min(1).max(1024).nullable().optional(),
+    /** 令牌到期日（YYYY-MM-DD），读不到令牌信息时填写；null 表示清除 */
+    gitlabTokenExpiresAt: z.string().regex(/^\d{4}-\d{2}-\d{2}$/).nullable().optional(),
     subscriptionMetering: retired }).strict(), confirmImpact: retired }).strict(),
 ]).meta({ id: 'SetupChange' });
 export type SetupChange = z.infer<typeof SetupChangeSchema>;
@@ -48,16 +58,31 @@ function withoutRetired<T extends SetupChange | ConnectionDraft>(change: T): T {
 
 export class SetupError extends Error { constructor(readonly status: number, message: string) { super(message); } }
 
-/** 只支持 GitHub；GitLab 不应当被误记为 GitHub 仓库。 */
+/** 仓库条目：GitHub 去掉 GitLab 专用字段；GitLab 合入令牌与实例字段，值为 null / undefined 的字段（被清除的）直接去掉 */
+function githubOrGitlab(repository: Record<string, unknown>, gitlab: Record<string, unknown> | undefined): Record<string, unknown> {
+  if (gitlab) return Object.fromEntries(Object.entries({ ...repository, ...gitlab }).filter(([, value]) => value !== null && value !== undefined));
+  const { platform: _platform, host: _host, apiBaseUrl: _api, caFile: _ca, tokenEnv: _token, tokenExpiresAt: _expires, ...github } = repository;
+  return github;
+}
+
+/**
+ * 仓库地址 → 仓库标识：github.com 为 GitHub；其他主机按 GitLab 处理（D23：主机名决定实例），路径可以带子组。
+ * 只接受不含凭证、查询参数与片段的 HTTPS 地址。
+ */
 export function parseRepository(value: string): RepoRef {
   let url: URL;
-  try { url = new URL(value); } catch { throw new SetupError(400, '请填写完整的 GitHub 仓库地址，例如 https://github.com/owner/repo'); }
-  if (url.protocol !== 'https:' || url.hostname !== 'github.com' || url.port || url.username || url.password || url.search || url.hash) {
-    throw new SetupError(400, '目前只支持 GitHub HTTPS 仓库地址；GitLab 接入尚未实现');
+  try { url = new URL(value); } catch { throw new SetupError(400, '请填写完整的仓库地址，例如 https://github.com/owner/repo 或 https://gitlab.com/group/project'); }
+  if (url.protocol !== 'https:' || url.username || url.password || url.search || url.hash) {
+    throw new SetupError(400, '只支持不含凭证、查询参数或片段的 HTTPS 仓库地址');
   }
-  const match = /^\/([A-Za-z0-9_.-]+)\/([A-Za-z0-9_.-]+?)(?:\.git)?\/?$/.exec(url.pathname);
-  if (!match || ['.', '..'].includes(match[1]) || ['.', '..'].includes(match[2])) throw new SetupError(400, '仓库地址应为 https://github.com/owner/repo');
-  return { owner: match[1], repo: match[2] };
+  const segments = url.pathname.replace(/\/+$/, '').replace(/\.git$/, '').split('/').slice(1);
+  const valid = (segment: string) => /^[A-Za-z0-9_.-]+$/.test(segment) && !['.', '..'].includes(segment);
+  if (url.hostname === 'github.com' && !url.port) {
+    if (segments.length !== 2 || !segments.every(valid)) throw new SetupError(400, 'GitHub 仓库地址应为 https://github.com/owner/repo');
+    return { owner: segments[0], repo: segments[1] };
+  }
+  if (segments.length < 2 || !segments.every(valid) || segments.includes('-')) throw new SetupError(400, 'GitLab 项目地址应为 https://<主机名>/<组>/<项目>，可以带子组');
+  return { platform: 'gitlab', host: url.host.toLowerCase(), owner: segments.slice(0, -1).join('/'), repo: segments.at(-1)! };
 }
 
 /** 任务和收录状态都绑定仓库身份，不能随项目编辑转移。 */
@@ -95,7 +120,12 @@ export class SetupService {
       agents: config.agents,
       // 自动克隆的项目不回显内部路径，表单里留空即表示继续自动克隆
       projects: config.projects.map(project => ({ id: project.id, name: project.name, workspaceDir: project.managedSource ? '' : project.workspaceDir,
-        repository: project.repository ?? null, issuesEnabled: Boolean(project.issues) })),
+        repository: project.repository ?? null, issuesEnabled: Boolean(project.issues),
+        // GitLab 令牌只报告是否已配置、来自桌面托管还是环境变量，不回显值
+        ...(project.repository?.platform === 'gitlab' && project.repository.tokenEnv ? {
+          gitlabTokenConfigured: Boolean(overlay.secrets[project.repository.tokenEnv] || this.env[project.repository.tokenEnv]),
+          gitlabTokenSource: overlay.secrets[project.repository.tokenEnv] ? 'managed' as const : 'environment' as const,
+        } : {}) })),
       pricing: config.pricing,
     };
   }
@@ -221,15 +251,18 @@ export class SetupService {
       const old = config.projects.find(project => project.id === change.project.id);
       const repo = change.project.repositoryUrl ? parseRepository(change.project.repositoryUrl) : undefined;
       const repoChanged = Boolean(old?.repository) !== Boolean(repo) || Boolean(old?.repository && repo &&
-        (old.repository.owner.toLowerCase() !== repo.owner.toLowerCase() || old.repository.repo.toLowerCase() !== repo.repo.toLowerCase()));
+        (old.repository.owner.toLowerCase() !== repo.owner.toLowerCase() || old.repository.repo.toLowerCase() !== repo.repo.toLowerCase()
+          || (old.repository.platform ?? 'github') !== (repo.platform ?? 'github') || (old.repository.host ?? '') !== (repo.host ?? '')));
       const workspaceDir = change.project.workspaceDir || undefined;
-      if (!workspaceDir && !repo) throw new SetupError(400, '请填写核心主机上的仓库路径，或填写 GitHub 仓库地址由核心自动克隆');
+      if (!workspaceDir && !repo) throw new SetupError(400, '请填写核心主机上的仓库路径，或填写仓库地址由核心自动克隆');
       // 留空时项目代码来自核心自动克隆的仓库；本机路径与自动克隆之间切换同样视为更换工作区
       const nextWorkspace = workspaceDir ? resolve(workspaceDir) : managedSourcePath(this.active.dataDir, change.project.id);
       if (old && this.hasProjectHistory(old.id) && (nextWorkspace !== old.workspaceDir || repoChanged)) {
         throw new SetupError(409, '该项目已有任务或收录记录，或已有项目对话，不能更换其仓库或工作区；请添加新项目，保留原记录归属');
       }
-      if (change.project.issuesEnabled && !repo) throw new SetupError(400, '启用 Issue 收录前请先配置 GitHub 仓库');
+      if (change.project.issuesEnabled && !repo) throw new SetupError(400, '启用 Issue 收录前请先配置仓库');
+      if (change.project.issuesEnabled && repo?.platform === 'gitlab') throw new SetupError(400, 'GitLab Issue 收录尚未支持（见 #102）');
+      const gitlab = repo?.platform === 'gitlab' ? this.gitlabFields(change.project, old?.repository, next, overlay) : undefined;
       next.disabledIssues ??= {};
       if (change.project.issuesEnabled === false && old?.issues) next.disabledIssues[old.id] = old.issues;
       const issues = change.project.issuesEnabled === undefined ? old?.issues ?? (overlay.projects.find(item => item.id === change.project.id)?.issues === null ? null : undefined)
@@ -238,7 +271,7 @@ export class SetupService {
       const { managedSource: _managed, ...previous } = old ?? {};
       // workspaceDir 为 null 时覆盖层会清除原配置文件里的路径，项目改为自动克隆
       const entry = { ...(old ? previous : {}), id: change.project.id, name: change.project.name, workspaceDir: workspaceDir ?? null,
-        repository: repo ? { ...old?.repository, ...repo, baseBranch: change.project.baseBranch } : null,
+        repository: repo ? githubOrGitlab({ ...old?.repository, ...repo, baseBranch: change.project.baseBranch }, gitlab) : null,
         ...(issues === undefined ? {} : { issues }) };
       next.projects = next.projects.filter(item => item.id !== entry.id);
       next.projects.push(entry);
@@ -252,8 +285,51 @@ export class SetupService {
     return { ...this.view(), ...(createdConnectionId ? { createdConnectionId } : {}) };
   }
 
-  async checkRepository(url: string): Promise<{ ok: boolean; message: string }> {
+  /**
+   * GitLab 项目的令牌与实例字段（D23）：直接填写的令牌保存为托管密钥（只用于该项目），
+   * 否则用填写的环境变量名，都没填时沿用已配置的令牌；三者都没有时报错。
+   */
+  private gitlabFields(project: SetupChange & { kind: 'project' } extends { project: infer P } ? P : never, old: TaskCenterConfig['projects'][number]['repository'],
+    next: SetupOverlay, overlay: SetupOverlay): Record<string, unknown> {
+    const managed = managedGitlabTokenEnv(project.id);
+    let tokenEnv = project.gitlabTokenEnv ?? (old?.platform === 'gitlab' ? old.tokenEnv : undefined);
+    if (project.gitlabToken) {
+      tokenEnv = managed;
+      next.secrets[managed] = project.gitlabToken;
+    }
+    if (!tokenEnv) throw new SetupError(400, '请填写 GitLab 项目访问令牌，或核心主机上保存令牌的环境变量名');
+    // 改用环境变量后，原托管令牌没人用了就删掉
+    if (tokenEnv !== managed && overlay.secrets[managed] !== undefined) delete next.secrets[managed];
+    const keep = <T>(value: T | null | undefined, previous: T | undefined) => (value === null ? null : value ?? previous);
+    return {
+      tokenEnv,
+      apiBaseUrl: keep(project.gitlabApiBaseUrl, old?.apiBaseUrl),
+      caFile: keep(project.gitlabCaFile, old?.caFile),
+      tokenExpiresAt: keep(project.gitlabTokenExpiresAt, old?.tokenExpiresAt),
+    };
+  }
+
+  /**
+   * 「检查访问」：GitHub 仓库检查 GitHub App 能否访问；GitLab 项目用表单里的令牌（或已配置的令牌）
+   * 核对令牌有效、角色为 Maintainer、权限范围、目标分支，并给出到期日（D23）。令牌不回显。
+   */
+  async checkRepository(url: string, gitlab: { token?: string; tokenEnv?: string; apiBaseUrl?: string; caFile?: string; baseBranch?: string; projectId?: string } = {}): Promise<{ ok: boolean; message: string; expiresAt?: string }> {
     const repo = parseRepository(url);
+    if (repo.platform === 'gitlab') {
+      const configured = gitlab.projectId ? this.current().config.projects.find(project => project.id === gitlab.projectId)?.repository : undefined;
+      const tokenEnv = gitlab.tokenEnv ?? (configured?.platform === 'gitlab' ? configured.tokenEnv : undefined);
+      const secrets = readSetupOverlay(this.active.dataDir).secrets;
+      const token = gitlab.token ?? (tokenEnv ? secrets[tokenEnv] ?? this.env[tokenEnv] : undefined);
+      if (!token) return { ok: false, message: '请填写 GitLab 项目访问令牌，或核心主机上已设置的环境变量名' };
+      try {
+        const host = new GitLabCodeHost({ host: repo.host!, token, dataDir: this.active.dataDir,
+          ...(gitlab.apiBaseUrl ?? configured?.apiBaseUrl ? { apiBaseUrl: gitlab.apiBaseUrl ?? configured!.apiBaseUrl! } : {}),
+          ...(gitlab.caFile ?? configured?.caFile ? { caFile: resolve(gitlab.caFile ?? configured!.caFile!) } : {}) });
+        return await host.inspectAccess(repo, gitlab.baseBranch ?? configured?.baseBranch ?? 'main');
+      } catch (error) {
+        return { ok: false, message: `无法检查 GitLab 项目：${(error as Error).message}` };
+      }
+    }
     if (typeof this.codeHost === 'string') return { ok: false, message: this.codeHost };
     try { await this.codeHost.repositoryId(repo); return { ok: true, message: `GitHub App 可以访问 ${repo.owner}/${repo.repo}` }; }
     catch { return { ok: false, message: `无法确认 GitHub App 对 ${repo.owner}/${repo.repo} 的访问；请检查仓库地址和 App 安装权限` }; }

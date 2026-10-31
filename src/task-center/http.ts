@@ -8,7 +8,7 @@
 import { readFileSync } from 'node:fs';
 import { createServer, type IncomingMessage, type RequestListener, type Server, type ServerResponse } from 'node:http';
 import { createServer as createHttpsServer } from 'node:https';
-import { buildOpenApiDocument, ProjectInspectionSchema, ProjectSuggestionsDecisionSchema, ProjectPlanDecisionSchema, DiscussionPostSchema, WorkItemControlSchema, CandidateDecisionSchema, ClarificationAnswerSchema, EscalationDecisionSchema, GateDecisionSchema, NewWorkItemSchema, ThresholdConfirmSchema } from './api-contract.js';
+import { buildOpenApiDocument, RepositoryCheckSchema, ProjectInspectionSchema, ProjectSuggestionsDecisionSchema, ProjectPlanDecisionSchema, DiscussionPostSchema, WorkItemControlSchema, CandidateDecisionSchema, ClarificationAnswerSchema, EscalationDecisionSchema, GateDecisionSchema, NewWorkItemSchema, ThresholdConfirmSchema } from './api-contract.js';
 import { WorkItemControlError } from './work-item-control.js';
 import type { TaskScheduler } from './scheduler.js';
 import { bearerToken, type AdminTokenStore } from './auth.js';
@@ -288,9 +288,10 @@ export function createTaskCenterHandler(deps: TaskCenterApiDeps): RequestListene
     }
     if (path === '/api/v1/setup/check-repository' && method === 'POST') {
       if (!deps.setup) throw new HttpError(503, '当前核心未启用桌面接入配置');
-      const value = await readJson(req);
-      if (!value || typeof value !== 'object' || typeof (value as Record<string, unknown>).url !== 'string') throw new HttpError(400, '请填写 GitHub 仓库地址');
-      return send(res, 200, await deps.setup.checkRepository((value as { url: string }).url));
+      const parsed = RepositoryCheckSchema.safeParse(await readJson(req));
+      if (!parsed.success) throw new HttpError(400, '请填写仓库地址；GitLab 令牌、环境变量名或地址格式无效');
+      const { url, ...gitlab } = parsed.data;
+      return send(res, 200, await deps.setup.checkRepository(url, gitlab));
     }
     if (path === '/api/v1/projects' && method === 'GET') {
       return send(res, 200, { projects: projects.map(({ id, name, issues }) => ({ id, name, issues: Boolean(issues) })) });

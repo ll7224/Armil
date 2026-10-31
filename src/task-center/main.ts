@@ -14,7 +14,9 @@ import { UsageLedger } from './usage-ledger.js';
 import { UsageAlerts } from './usage-alerts.js';
 import { DirectStageExecutor } from './classifier.js';
 import { DockerCli } from './docker.js';
-import { githubCodeHostFromEnv } from './code-host.js';
+import { CodeHostRouter, githubCodeHostFromEnv } from './code-host.js';
+import { gitlabHostsFromConfig } from './gitlab-host.js';
+import { GitLabTokenAlerts } from './gitlab-token-alerts.js';
 import { CiCheckExecutor } from './ci-check.js';
 import { DeliveryExecutor } from './delivery.js';
 import { MergeGateExecutor } from './merge-gate.js';
@@ -26,7 +28,7 @@ import { DiscussionService } from './discussion.js';
 import { maskCodeSecrets, sensitiveFileLabel } from './delivery-checks.js';
 import { createEgressProxyServer } from './egress-proxy.js';
 import { ensureGateway } from './gateway.js';
-import { corePublicUrl, loadTaskCenterConfig, modelEnvironment } from './config.js';
+import { codeHostEnvironment, corePublicUrl, loadTaskCenterConfig, modelEnvironment } from './config.js';
 import { CoreLock } from './core-lock.js';
 import { openDatabase } from './db.js';
 import { createMockExecutor, RoutingExecutor } from './executor.js';
@@ -93,7 +95,14 @@ const dockerTimer = config.executor === 'docker' ? setInterval(() => void checkD
 /** 交付阶段用 GitHub App 推送与开 PR；未配置 App 时交付阶段停在待人处理并说明原因 */
 const github = githubCodeHostFromEnv(config.github);
 if ('unavailable' in github) console.warn(`[task-center] ${github.unavailable}`);
-const codeHost = 'host' in github ? github.host : github.unavailable;
+/** 按仓库平台分派：GitHub 仓库用 GitHub App，GitLab 仓库用各项目的项目访问令牌（D23）；某个平台不可用只影响它的仓库 */
+const gitlabHosts = gitlabHostsFromConfig(config.projects, codeHostEnvironment(config), config.dataDir);
+const codeHost = new CodeHostRouter('host' in github ? github.host : github.unavailable, gitlabHosts);
+/** GitLab 令牌到期提醒：到期前 30 天、7 天与过期后各提醒一次（D23） */
+const gitlabTokenAlerts = new GitLabTokenAlerts({
+  store, projects: config.projects, hostFor: gitlabHosts,
+  onError: (projectId, error) => console.error(`[task-center] 项目 ${projectId} 的 GitLab 令牌到期检查失败`, (error as Error).message),
+});
 /** 没有本机仓库路径的项目由核心自动克隆，每次同步镜像前先从远端拉取 */
 const sources = new ManagedSources(config.projects, codeHost);
 for (const project of sources.managed) {
@@ -221,6 +230,7 @@ scheduler.start();
 intake.start();
 retention.start();
 notifier?.start();
+if (config.projects.some(project => project.repository?.platform === 'gitlab')) gitlabTokenAlerts.start();
 /**
  * 飞书入站（D22）：开启且通知通道可用时，用专用应用的长连接接收卡片回调与群消息。
  * 只执行白名单内的人在通知群（含项目专属接收群）里的操作；名单为空时全部拒绝。连接失败不影响核心其他功能。
@@ -270,6 +280,7 @@ async function shutdown(signal: string): Promise<void> {
   intake.stop();
   retention.stop();
   notifier?.stop();
+  gitlabTokenAlerts.stop();
   stopInbound?.();
   server.close();
   await discussion?.stop();

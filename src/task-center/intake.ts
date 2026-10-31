@@ -19,7 +19,7 @@ import { zodTextFormat } from 'openai/helpers/zod';
 import { z } from 'zod/v4';
 import type { AgentRegistry } from './agents.js';
 import { templateForClassification } from './classifier.js';
-import type { CodeHost, IssueInfo, RepoRef, RepoRole } from './code-host.js';
+import { codeHostUnavailable, repoRefOf, type CodeHost, type IssueInfo, type RepoRole } from './code-host.js';
 import type { AgentConfig, ProjectConfig } from './config.js';
 import type { ModelAccess } from './executor.js';
 import type { ModelAccessRegistry } from './model-proxy.js';
@@ -317,7 +317,8 @@ export class IssueIntake {
     this.running.add(project.id);
     try {
       const { codeHost } = this.options;
-      if (typeof codeHost === 'string') throw new Error(codeHost);
+      const unavailable = codeHostUnavailable(codeHost, repoRefOf(project.repository!));
+      if (unavailable || typeof codeHost === 'string') throw new Error(unavailable ?? String(codeHost));
       await this.sync(project, codeHost);
       await this.evaluate(project);
     } finally {
@@ -328,7 +329,7 @@ export class IssueIntake {
   /** 增量同步：处理游标之后更新过的 Issue，处理完再推进游标（GitHub 的 since 含边界，重复的那条由唯一键去重） */
   private async sync(project: ProjectConfig, codeHost: CodeHost): Promise<void> {
     const { store } = this.options;
-    const repo: RepoRef = { owner: project.repository!.owner, repo: project.repository!.repo };
+    const repo = repoRefOf(project.repository!);
     const repoId = await codeHost.repositoryId(repo);
     const issues = await codeHost.listIssuesUpdatedSince(repo, store.intakeCursor(project.id));
     /** 本轮内作者角色的缓存，同一作者只查一次 */

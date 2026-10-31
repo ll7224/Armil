@@ -20,6 +20,8 @@ const empty = (): SetupOverlay => ({ revision: 'initial', connections: [], agent
 export const setupOverlayPath = (dataDir: string) => join(dataDir, 'desktop-setup.json');
 /** 桌面直接填写 Key 时，该连接使用的托管变量名；保存与读取两侧共用。 */
 export const managedKeyEnv = (connectionId: string) => `AGENT_OS_CONNECTION_${connectionId.replace(/-/g, '_').toUpperCase()}_KEY`;
+/** 桌面直接填写 GitLab 项目令牌时，该项目使用的托管变量名（D23）；保存与读取两侧共用。 */
+export const managedGitlabTokenEnv = (projectId: string) => `AGENT_OS_GITLAB_${projectId.replace(/-/g, '_').toUpperCase()}_TOKEN`;
 
 export function readSetupOverlay(dataDir: string): SetupOverlay {
   try {

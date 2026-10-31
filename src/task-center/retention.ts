@@ -15,7 +15,7 @@ import { existsSync } from 'node:fs';
 import { mkdir, readdir, readFile, rm, stat, utimes, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { gzipSync } from 'node:zlib';
-import type { CodeHost, RepoRef } from './code-host.js';
+import { codeHostUnavailable, repoRefOf, type CodeHost } from './code-host.js';
 import type { ProjectConfig, TaskCenterConfig } from './config.js';
 import type { GitWorkspaces } from './git-workspace.js';
 import type { CleanupTask, TaskStore, WorkItem } from './store.js';
@@ -160,9 +160,10 @@ export class RetentionService {
       return { removed: await workspaces.removeWorkItemWorktrees(item.projectId, item.id) };
     }
     const { codeHost } = this.options;
-    if (typeof codeHost === 'string') throw new Error(codeHost);
     if (!project?.repository || !item.pullRequest) return { skipped: '项目没有配置仓库或工作项没有 PR' };
-    const repo: RepoRef = { owner: project.repository.owner, repo: project.repository.repo };
+    const repo = repoRefOf(project.repository);
+    const unavailable = codeHostUnavailable(codeHost, repo);
+    if (unavailable || typeof codeHost === 'string') throw new Error(unavailable ?? String(codeHost));
     const pr = await codeHost.getPullRequest(repo, item.pullRequest.number);
     if (cleanup.kind === 'close_pr') {
       if (pr.merged) return { skipped: `PR #${pr.number} 已合并，不关闭` };

@@ -8,8 +8,8 @@
  * 4. 草稿 PR：先查同分支的打开中 PR，有则更新、无则新建（不会重复开 PR）；
  * 5. 每个外部操作按业务键「工作项:阶段:尝试:操作」记录 pending → done，供审计与排查。
  */
-import type { ProjectConfig } from './config.js';
-import type { CodeHost, RepoRef } from './code-host.js';
+import { defaultProtectedPaths, type ProjectConfig } from './config.js';
+import { codeHostUnavailable, repoRefOf, type CodeHost, withCodeHostAttention } from './code-host.js';
 import { checkDelivery } from './delivery-checks.js';
 import type { InterruptedAttempt, StageExecution, StageExecutor, StageResult } from './executor.js';
 import type { GitWorkspaces, WorktreeCommit } from './git-workspace.js';
@@ -46,11 +46,17 @@ export function pullRequestBody(workItem: WorkItem, commits: readonly WorktreeCo
 export class DeliveryExecutor implements StageExecutor {
   constructor(private readonly options: DeliveryExecutorOptions) {}
 
-  async run({ workItem, stage, project }: StageExecution): Promise<StageResult> {
+  /** 代码平台的令牌失效、权限不足、尚未支持或不可用时转为待人处理（见 codeHostAttention） */
+  run(execution: StageExecution): Promise<StageResult> {
+    return withCodeHostAttention(() => this.execute(execution));
+  }
+
+  private async execute({ workItem, stage, project }: StageExecution): Promise<StageResult> {
     const { store, workspaces, codeHost } = this.options;
     if (!project.repository) return { output: '', needsAttention: `项目 ${project.id} 未配置 repository（代码仓库），无法交付` };
-    if (typeof codeHost === 'string') return { output: '', needsAttention: codeHost };
-    const repo: RepoRef = { owner: project.repository.owner, repo: project.repository.repo };
+    const repo = repoRefOf(project.repository);
+    const unavailable = codeHostUnavailable(codeHost, repo);
+    if (unavailable || typeof codeHost === 'string') return { output: '', needsAttention: unavailable ?? String(codeHost) };
 
     const range = await workspaces.deliveryRange(project.id, workItem.id);
     if (!range) return { output: '工作项还没有代码分支（研发阶段没有在 Worker 中执行），跳过交付' };
@@ -107,6 +113,6 @@ export class DeliveryExecutor implements StageExecutor {
 function rulesOf(project: ProjectConfig) {
   return {
     allowedPaths: project.delivery?.allowedPaths,
-    protectedPaths: project.delivery?.protectedPaths ?? ['.github/workflows/**', '.github/actions/**'],
+    protectedPaths: project.delivery?.protectedPaths ?? defaultProtectedPaths(project.repository?.platform),
   };
 }

@@ -57,12 +57,12 @@ export function setupList(data: SetupSnapshot | undefined, local: LocalCli[] | u
     `<button type="button" class="setup-row" data-setup-recommend="${index}"><span class="setup-row-name">${esc(item.role)}</span><span class="setup-row-detail">${esc(`${item.capabilities.join('、')} · ${item.draft.agent?.engine} · ${item.draft.agent?.model || '待选模型'}`)}</span></button>`).join(''), false) : '';
   if (category === 'connection') return `<p class="setup-note">供应商可由多个 Agent 共用。保存后重启核心生效。</p>${group('供应商', 'connection', data.connections.map(c => row('connection', c.id, c.name ?? c.id, providerDetail(c))).join(''))}<details class="setup-local"${local || error ? ' open' : ''}><summary>已配置本机 CLI？可选导入</summary><p class="setup-note">检测会读取本机 CLI 配置文件；凭证值不会导入或上传。</p><button type="button" class="btn-ghost" data-setup-detect>检测本机 CLI</button>${error ? `<p class="setup-note" role="status">${esc(error)}</p>` : ''}${scan}</details>`;
   if (category === 'agent') return `${group('Agent', 'agent', data.agents.map(a => row('agent', a.id, a.role, agentDetail(a))).join(''))}${recommended}`;
-  if (category === 'project') return group('项目', 'project', data.projects.map(p => row('project', p.id, p.name, p.repository ? `${p.repository.owner}/${p.repository.repo}` : '尚未配置仓库')).join(''));
+  if (category === 'project') return group('项目', 'project', data.projects.map(p => row('project', p.id, p.name, projectSummary(p))).join(''));
   return `<div class="setup-intro"><p>先添加模型连接，再选择 Agent 角色。无需在本机安装 CLI。</p><button type="button" class="btn-ink" data-setup-open="connection">添加模型连接</button><p class="setup-note">配置保存后重启核心生效；当前任务不会自动中断。</p><details class="setup-local"${local || error ? ' open' : ''}><summary>已配置本机 CLI？可选导入</summary><p class="setup-note">检测会读取本机 CLI 配置文件，其中可能包含 Key；凭证值不会作为导入内容返回或上传。不会读取登录文件或执行 CLI。Agent 在核心容器中运行。</p><button type="button" class="btn-ghost" data-setup-detect>检测本机 CLI</button>${error ? `<p class="setup-note" role="status">${esc(error)}</p>` : ''}${scan}</details></div>
     ${recommended}
     ${group('供应商', 'connection', data.connections.map(c => row('connection', c.id, c.name ?? c.id, providerDetail(c))).join(''))}
     ${group('Agent', 'agent', data.agents.map(a => row('agent', a.id, a.role, agentDetail(a))).join(''))}
-    ${group('项目', 'project', data.projects.map(p => row('project', p.id, p.name, p.repository ? `${p.repository.owner}/${p.repository.repo}` : '尚未配置仓库')).join(''))}`;
+    ${group('项目', 'project', data.projects.map(p => row('project', p.id, p.name, projectSummary(p))).join(''))}`;
 }
 
 /** 检测结果的一行：能导入的给「导入为连接」，只有程序的给「按此引擎配置」 */
@@ -178,16 +178,49 @@ function agentFields(existing: SetupAgent | undefined, data: SetupSnapshot, draf
     <fieldset class="setup-scope"><legend>参与项目</legend><label class="setup-check"><input type="checkbox" name="allProjects"${checked(!existing?.projects)}> 按连接允许的全部项目</label><div class="setup-project-options">${projects}</div></fieldset>`;
 }
 
+/** 项目列表的副标题：仓库，GitLab 项目附令牌剩余天数（按接入页填写的到期日，D23） */
+export function projectSummary(p: SetupProject, now = Date.now()): string {
+  if (!p.repository) return '尚未配置仓库';
+  const name = `${p.repository.owner}/${p.repository.repo}`;
+  if (p.repository.platform !== 'gitlab') return name;
+  const expiresAt = p.repository.tokenExpiresAt;
+  if (!expiresAt) return `GitLab · ${name}`;
+  const days = Math.ceil((Date.parse(`${expiresAt}T00:00:00Z`) - now) / 86_400_000);
+  return `GitLab · ${name} · ${days > 0 ? `令牌剩 ${days} 天` : '令牌已过期'}`;
+}
+
+/** 仓库地址是否指向 GitLab：github.com 以外的 HTTPS 主机都按 GitLab 处理（D23）；地址无效时为 false */
+export function isGitlabUrl(value: string): boolean {
+  try { const url = new URL(value.trim()); return url.protocol === 'https:' && url.hostname !== 'github.com'; } catch { return false; }
+}
+
+/** 已配置仓库 → 表单里的地址 */
+function repositoryUrl(repository: SetupProject['repository']): string {
+  if (!repository) return '';
+  return repository.platform === 'gitlab' ? `https://${repository.host ?? 'gitlab.com'}/${repository.owner}/${repository.repo}` : `https://github.com/${repository.owner}/${repository.repo}`;
+}
+
 function projectFields(p?: SetupProject): string {
-  const repo = p?.repository ? `https://github.com/${p.repository.owner}/${p.repository.repo}` : '';
+  const repo = repositoryUrl(p?.repository ?? null);
+  const gitlab = p?.repository?.platform === 'gitlab' ? p.repository : undefined;
+  const tokenState = p?.gitlabTokenConfigured ? `已配置（${p.gitlabTokenSource === 'managed' ? '偃师保存' : `环境变量 ${esc(gitlab?.tokenEnv ?? '')}`}），留空则沿用` : '尚未配置';
   return `<p class="setup-lead">接入已有仓库；模型用量按项目统计，不设费用上限。</p>
     ${field('项目 ID', text('id', p?.id, `required pattern="[a-z0-9][a-z0-9-]*" ${p ? 'readonly' : ''} placeholder="如 my-project"`))}
     ${field('名称', text('name', p?.name, 'required placeholder="项目名称"'))}
-    ${field('GitHub 仓库地址', text('repositoryUrl', repo, 'type="url" placeholder="https://github.com/owner/repo"'), '可留空；交付和 Issue 收录需要 GitHub。GitLab 尚未支持。')}
-    <div class="setup-check-action"><button type="button" class="btn-ghost" data-setup-check-repo>检查 GitHub App 访问</button><span data-repo-result role="status"></span></div>
-    <p class="setup-note">检查为可选操作，不阻止保存；请在启用交付前确认访问权限。</p>
-    ${field('核心主机上的仓库路径（可选）', text('workspaceDir', p?.workspaceDir, 'placeholder="留空则由核心自动克隆"'), '留空时核心用 GitHub App 把上面的仓库克隆到数据目录，每次执行前拉取最新代码；填写则使用运行核心的机器上已有的本地仓库。')}
+    ${field('仓库地址', text('repositoryUrl', repo, 'type="url" placeholder="https://github.com/owner/repo 或 https://gitlab.com/group/project"'), '可留空；交付需要仓库。github.com 为 GitHub（用 GitHub App），其他主机按 GitLab 处理（用项目访问令牌，可以带子组）。')}
+    <div class="setup-gitlab" data-gitlab-fields${gitlab || isGitlabUrl(repo) ? '' : ' hidden'}>
+      ${field('GitLab 项目访问令牌', `<input type="password" name="gitlabToken" autocomplete="new-password" placeholder="${tokenState}">`, '在 GitLab 项目「设置 → 访问令牌」创建：角色 Maintainer，权限范围 api 与 write_repository。只保存在核心主机的受限文件里，不回显。')}
+      ${field('或：核心环境变量名（可选）', text('gitlabTokenEnv', gitlab && p?.gitlabTokenSource === 'environment' ? gitlab.tokenEnv : '', 'placeholder="核心主机上已设置令牌时填写"'))}
+      ${field('令牌到期日（可选）', text('gitlabTokenExpiresAt', gitlab?.tokenExpiresAt, 'type="date"'), '能从 GitLab 读到时自动使用；读不到时按这里的日期在到期前 30 天、7 天提醒。')}
+      <details class="setup-advanced"${gitlab?.apiBaseUrl || gitlab?.caFile ? ' open' : ''}><summary>自建实例（可选）</summary><div class="setup-extra">
+        ${field('接口地址前缀', text('gitlabApiBaseUrl', gitlab?.apiBaseUrl, 'type="url" placeholder="缺省 https://<主机名>/api/v4"'))}
+        ${field('CA 证书文件（核心主机上的路径）', text('gitlabCaFile', gitlab?.caFile, 'placeholder="/path/to/internal-ca.pem"'), '只在系统根证书之外追加信任，不会跳过证书校验。')}
+      </div></details>
+    </div>
+    <div class="setup-check-action"><button type="button" class="btn-ghost" data-setup-check-repo>检查访问</button><span data-repo-result role="status"></span></div>
+    <p class="setup-note">检查为可选操作，不阻止保存；请在启用交付前确认访问权限。GitLab 会核对令牌角色、权限范围、目标分支并显示到期日。</p>
+    ${field('核心主机上的仓库路径（可选）', text('workspaceDir', p?.workspaceDir, 'placeholder="留空则由核心自动克隆"'), '留空时核心用仓库凭证把上面的仓库克隆到数据目录，每次执行前拉取最新代码；填写则使用运行核心的机器上已有的本地仓库。')}
     ${field('目标分支', text('baseBranch', p?.repository?.baseBranch ?? 'main', 'required'))}
-    <label class="setup-check"><input type="checkbox" name="issuesEnabled"${checked(p?.issuesEnabled ?? false)}> 定期收录 GitHub Issue</label>
+    <label class="setup-check"><input type="checkbox" name="issuesEnabled"${checked(p?.issuesEnabled ?? false)}> 定期收录 Issue（目前只支持 GitHub）</label>
     <p class="setup-note">启用后沿用影子模式默认规则，实际收录从核心重启后开始。</p>`;
 }
