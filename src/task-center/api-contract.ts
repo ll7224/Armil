@@ -125,6 +125,7 @@ export const EscalationSchema = z.object({
   detail: z.string().optional(),
   status: z.enum(['pending', 'approved', 'rejected', 'dismissed']),
   decisionNote: z.string().optional(),
+  decidedBy: z.string().optional().describe('决定人：桌面端为 admin，飞书为 feishu:<显示名>'),
   createdAt: z.string(),
   decidedAt: z.string().optional(),
 }).meta({ id: 'Escalation' });

@@ -263,6 +263,8 @@ export interface Escalation {
   status: 'pending' | 'approved' | 'rejected' | 'dismissed';
   /** 管理员批准或拒绝时的说明，会带进下一次尝试的提示词 */
   decisionNote?: string;
+  /** 决定人：桌面端为 admin，飞书为 feishu:<显示名>；连带拒绝与旧记录为空 */
+  decidedBy?: string;
   createdAt: string;
   decidedAt?: string;
 }
@@ -630,6 +632,7 @@ function toEscalation(row: Row): Escalation {
     ...(row.detail != null ? { detail: row.detail as string } : {}),
     status: row.status as Escalation['status'],
     ...(row.decision_note != null ? { decisionNote: row.decision_note as string } : {}),
+    ...(row.decided_by != null ? { decidedBy: row.decided_by as string } : {}),
     createdAt: row.created_at as string,
     ...(row.decided_at != null ? { decidedAt: row.decided_at as string } : {}),
   };
@@ -1103,15 +1106,16 @@ export class TaskStore {
    * - 批准网络请求：对该工作项开放该主机；
    * - 拒绝：同一次尝试的其他待处理请求一并拒绝（任务已停止，不再需要决定）；
    * 若阶段已暂停，立即按决定处理阶段去向（见 settleEscalatedStage）。
+   * @param decidedBy 决定人：桌面端为 admin，飞书为 feishu:<显示名>
    * @returns 决定后的请求；请求不存在或已决定过时返回 undefined
    */
-  decideEscalation(id: string, decision: 'approved' | 'rejected', note?: string): Escalation | undefined {
+  decideEscalation(id: string, decision: 'approved' | 'rejected', note?: string, decidedBy = 'admin'): Escalation | undefined {
     const at = new Date(this.now()).toISOString();
     let decided: Escalation | undefined;
     this.transaction(() => {
       const { changes } = this.db.prepare(`
-        UPDATE escalations SET status = ?, decision_note = ?, decided_at = ? WHERE id = ? AND status = 'pending'
-      `).run(decision, note ?? null, at, id);
+        UPDATE escalations SET status = ?, decision_note = ?, decided_at = ?, decided_by = ? WHERE id = ? AND status = 'pending'
+      `).run(decision, note ?? null, at, decidedBy, id);
       if (changes !== 1) return;
       const current = this.getEscalation(id)!;
       decided = current;
@@ -1643,7 +1647,8 @@ export class TaskStore {
     const plan=this.getProjectPlan(id)!;this.appendEvent('project_plan.updated',{plan},at);return plan;
   }
 
-  decideProjectPlan(projectId: string, id: string, version: number, decision: 'approved'|'rejected'|'changes_requested', note?: string): ProjectPlan {
+  /** @param decidedBy 决定人：桌面端为 admin，飞书为 feishu:<显示名> */
+  decideProjectPlan(projectId: string, id: string, version: number, decision: 'approved'|'rejected'|'changes_requested', note?: string, decidedBy = 'admin'): ProjectPlan {
     const at=new Date(this.now()).toISOString();
     this.transaction(()=>{
       const plan=this.getProjectPlan(id);if(!plan||plan.projectId!==projectId)throw new DiscussionError(404,'项目方案不存在');
@@ -1659,7 +1664,7 @@ export class TaskStore {
           this.appendEvent('work_item.updated',{workItem:this.getWorkItem(workItems[task.key])!},at);
         }
       }
-      this.db.prepare('UPDATE project_plans SET status=?, work_items=?, decided_at=?, decided_by=?, decision_note=? WHERE id=?').run(decision,JSON.stringify(workItems),at,'admin',note??'',id);
+      this.db.prepare('UPDATE project_plans SET status=?, work_items=?, decided_at=?, decided_by=?, decision_note=? WHERE id=?').run(decision,JSON.stringify(workItems),at,decidedBy,note??'',id);
       this.appendEvent('project_plan.updated',{plan:this.getProjectPlan(id)!},at);
     });
     return this.getProjectPlan(id)!;

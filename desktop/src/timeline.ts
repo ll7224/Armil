@@ -137,7 +137,7 @@ export function buildTimeline(events: HistoryEvent[]): TimelineEntry[] {
         if (previous?.status === next.status) break;
         if (next.status === 'pending') push(event, { actor: '核心', tone: 'attention', text: `越界请求：${next.subject}`, ...(next.detail ? { detail: next.detail } : {}) });
         else push(event, {
-          actor: '你', tone: 'human', text: `${next.status === 'approved' ? '批准了' : next.status === 'dismissed' ? '标记误报并重试' : '拒绝了'}越界请求：${next.subject}`,
+          actor: person(next.decidedBy), tone: 'human', text: `${next.status === 'approved' ? '批准了' : next.status === 'dismissed' ? '标记误报并重试' : '拒绝了'}越界请求：${next.subject}`,
           ...(next.decisionNote ? { detail: next.decisionNote } : {}),
         });
         break;

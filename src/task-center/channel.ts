@@ -6,7 +6,7 @@
  * 操作完成后用 resultCard 更新原卡片。审批等其他决定仍只能在桌面端进行。
  * 本实现直接调用飞书开放平台 HTTP 接口（自建应用的 tenant_access_token），与旧飞书进程的 Bot 长连接互不相干。
  */
-import type { NotificationKind, QuestionOptions } from './store.js';
+import type { GateKind, NotificationKind, QuestionOptions } from './store.js';
 
 /** 一条要推送的通知 */
 export interface ChannelEvent {
@@ -22,6 +22,51 @@ export interface ChannelEvent {
   projectName: string;
   /** 开放入站时，待澄清通知附带作答表单 */
   clarification?: ClarificationAction;
+  /** 开放入站时，门禁、越界请求与项目方案的通知附带可在飞书做的决定（D22） */
+  decision?: DecisionAction;
+}
+
+/** 可以在飞书做决定的对象 */
+export type DecisionObject = 'gate' | 'escalation' | 'project_plan';
+/** 飞书里的决定：批准、要求修改、拒绝、停止任务 */
+export type FeishuDecision = 'approve' | 'request_changes' | 'reject' | 'stop';
+
+export const DECISION_LABELS: Record<FeishuDecision, string> = { approve: '批准', request_changes: '要求修改', reject: '拒绝', stop: '停止任务' };
+
+/**
+ * 各类对象在飞书里允许的决定（D22：飞书只能做「不放行更多东西」的决定）。
+ * 方案（工作项方案门禁、项目方案）只决定「做什么」，可以批准；合并、发布与越界请求的批准会放行代码、发布或网络，只在偃师中做。
+ * 发布门禁不支持要求修改（代码已合并，与桌面端一致）。卡片按它放按钮，提交时也按它再核对一次。
+ */
+export function feishuDecisions(object: DecisionObject, gate?: GateKind): { allowed: FeishuDecision[]; desktopOnly: FeishuDecision[] } {
+  if (object === 'project_plan' || gate === 'plan') return { allowed: ['approve', 'request_changes', 'reject'], desktopOnly: [] };
+  if (object === 'escalation') return { allowed: ['reject'], desktopOnly: ['approve'] };
+  if (gate === 'merge') return { allowed: ['request_changes', 'reject', 'stop'], desktopOnly: ['approve'] };
+  return { allowed: ['reject', 'stop'], desktopOnly: ['approve'] };
+}
+
+/** 卡片上可在飞书做决定的一个对象 */
+export interface DecisionAction {
+  object: DecisionObject;
+  id: string;
+  /** 对象版本：门禁为 objectVersion，项目方案为版本号；越界请求没有版本 */
+  version?: string;
+  allowed: FeishuDecision[];
+  desktopOnly: FeishuDecision[];
+  /** 卡片上额外展示的内容，例如方案正文摘要 */
+  detail?: string;
+  /** 通知的业务键：提交时据此查发送时间判断卡片是否过期 */
+  notificationKey: string;
+}
+
+/** 决定按钮回传的值：只放对象、id、版本、决定与通知键，说明随表单提交 */
+export interface DecisionActionValue {
+  action: 'decide';
+  object: DecisionObject;
+  id: string;
+  version?: string;
+  decision: FeishuDecision;
+  notificationKey: string;
 }
 
 /** 卡片上可在飞书直接作答的一轮澄清 */
@@ -43,6 +88,9 @@ export interface CardActionValue {
   version: number;
   notificationKey: string;
 }
+
+/** 决定卡片里「说明」输入框的名字 */
+export const NOTE_FIELD = 'note';
 
 /** 通知的接收方（不同通道含义不同；飞书为接收方类型与 id） */
 export interface ChannelTarget {
@@ -170,6 +218,37 @@ export function clarificationCard(event: ChannelEvent & { clarification: Clarifi
 }
 
 /**
+ * 可在飞书做决定的卡片（卡片 2.0 表单）：正文、选填的「说明」（要求修改时必填，会交给 Agent），以及允许的决定按钮。
+ * 批准、拒绝、停止这类难以撤回的决定点击后先弹确认框。只能在偃师做的决定在卡片上写明。
+ */
+export function decisionCard(event: ChannelEvent & { decision: DecisionAction }, openBaseUrl?: string): Record<string, unknown> {
+  const { decision } = event;
+  const url = openUrl(event, openBaseUrl);
+  const desktopOnly = decision.desktopOnly.length > 0 ? `\n<font color='grey'>${decision.desktopOnly.map(choice => DECISION_LABELS[choice]).join('、')}请在偃师中操作。</font>` : '';
+  const buttons = decision.allowed.map(choice => {
+    const value: DecisionActionValue = { action: 'decide', object: decision.object, id: decision.id, ...(decision.version !== undefined ? { version: decision.version } : {}), decision: choice, notificationKey: decision.notificationKey };
+    return {
+      tag: 'button', name: `decide_${choice}`, action_type: 'form_submit', type: choice === 'approve' ? 'primary' : choice === 'request_changes' ? 'default' : 'danger',
+      text: { tag: 'plain_text', content: DECISION_LABELS[choice] }, value,
+      ...(choice === 'request_changes' ? {} : { confirm: { title: { tag: 'plain_text', content: `确认${DECISION_LABELS[choice]}？` }, text: { tag: 'plain_text', content: `${event.title}\n提交后不能在飞书撤回。` } } }),
+    };
+  });
+  return card2(event.title, HEADER_COLORS[event.kind], [
+    { tag: 'markdown', content: `**项目**：${event.projectName}\n${event.body}${desktopOnly}` },
+    ...(decision.detail ? [{ tag: 'markdown', content: decision.detail }] : []),
+    {
+      tag: 'form', name: `decide_${decision.id.slice(0, 8)}`, vertical_spacing: '8px',
+      elements: [
+        answerInput(NOTE_FIELD, false, decision.allowed.includes('request_changes') ? '说明（要求修改时必填，会交给 Agent；其他决定选填）' : '说明（选填）'),
+        // 提交按钮直接放在表单里（与已实测的澄清卡片相同的结构），不嵌进分栏
+        ...buttons,
+      ],
+    },
+    ...(url ? [{ tag: 'button', type: 'default', text: { tag: 'plain_text', content: '在偃师中打开' }, behaviors: [{ type: 'open_url', default_url: url }] }] : []),
+  ]);
+}
+
+/**
  * 入站操作之后的卡片：去掉按钮与表单，只留结果说明（谁、何时、做了什么）。
  * @param tone 绿色为已完成，灰色为已失效 / 已过期等不再可操作的状态
  */
@@ -190,7 +269,9 @@ export class FeishuChannel implements Channel {
     const token = await this.tenantToken();
     const card = event.clarification
       ? clarificationCard({ ...event, clarification: event.clarification }, this.options.openBaseUrl)
-      : feishuCard(event, this.options.openBaseUrl);
+      : event.decision
+        ? decisionCard({ ...event, decision: event.decision }, this.options.openBaseUrl)
+        : feishuCard(event, this.options.openBaseUrl);
     const body = await this.call(`/open-apis/im/v1/messages?receive_id_type=${encodeURIComponent(target.idType)}`, {
       receive_id: target.id,
       msg_type: 'interactive',
