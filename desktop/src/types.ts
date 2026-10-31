@@ -44,6 +44,8 @@ export interface WorkItem {
   requestedAgents?: Record<string, string>;
   /** 「来源已更新」：开工后来源 Issue 有变化的时间 */
   sourceUpdatedAt?: string;
+  /** 发布人：在飞书发布的为 feishu:<显示名> */
+  publishedBy?: string;
   createdAt: string;
   updatedAt: string;
 }

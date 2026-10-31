@@ -26,7 +26,7 @@ import { DiscussionService } from './discussion.js';
 import { maskCodeSecrets, sensitiveFileLabel } from './delivery-checks.js';
 import { createEgressProxyServer } from './egress-proxy.js';
 import { ensureGateway } from './gateway.js';
-import { loadTaskCenterConfig, modelEnvironment } from './config.js';
+import { corePublicUrl, loadTaskCenterConfig, modelEnvironment } from './config.js';
 import { CoreLock } from './core-lock.js';
 import { openDatabase } from './db.js';
 import { createMockExecutor, RoutingExecutor } from './executor.js';
@@ -238,6 +238,9 @@ if (feishu?.inbound.enabled && 'route' in channel && channel.route.channel insta
       store, appId: process.env[feishu.appIdEnv]!, appSecret: process.env[feishu.appSecretEnv]!, baseUrl: feishu.baseUrl,
       operators: feishu.inbound.operators, chatIds, cardTtlMs: feishu.inbound.cardTtlDays * 24 * 3_600_000,
       reply: (messageId, text) => outbound.replyText(messageId, text),
+      // 发布任务（#105）：可选的项目与回复里「在偃师中查看」的跳转地址
+      projects: config.projects.map(({ id, name }) => ({ id, name })),
+      openBaseUrl: corePublicUrl(config.listen),
       log: line => console.log(line),
     }).then(stop => {
       stopInbound = stop;

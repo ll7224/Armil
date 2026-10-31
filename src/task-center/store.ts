@@ -71,6 +71,8 @@ export interface WorkItem {
   requestedAgents?: Record<string, string>;
   /** 「来源已更新」：开工后来源 Issue 有变化的时间；只是标记，不改变工作项的输入 */
   sourceUpdatedAt?: string;
+  /** 发布人：在飞书发布的为 feishu:<显示名>（#105）；桌面端发布与旧记录没有 */
+  publishedBy?: string;
   /** 进入终态（completed / failed）的时间；清理按它计时 */
   endedAt?: string;
   /** 被管理员停止或拒绝的时间与原因；据此关闭草稿 PR、按期删除远端分支 */
@@ -143,6 +145,8 @@ export interface NewWorkItem {
   source?: WorkItemSource;
   /** 按阶段能力指定执行 Agent；只对各阶段的第一次认领有效，之后恢复自动选择 */
   requestedAgents?: Record<string, string>;
+  /** 发布人：在飞书发布的为 feishu:<显示名>；桌面端发布不填 */
+  publishedBy?: string;
 }
 
 /**
@@ -610,6 +614,7 @@ function toWorkItem(row: Row): WorkItem {
     ...(row.dependencies != null ? { dependencies: JSON.parse(row.dependencies as string) as string[] } : {}),
     ...(row.source != null ? { source: JSON.parse(row.source as string) as WorkItemSource } : {}),
     ...(row.requested_agents != null ? { requestedAgents: JSON.parse(row.requested_agents as string) as Record<string, string> } : {}),
+    ...(row.published_by != null ? { publishedBy: row.published_by as string } : {}),
     ...(row.source_updated_at != null ? { sourceUpdatedAt: row.source_updated_at as string } : {}),
     ...(row.ended_at != null ? { endedAt: row.ended_at as string } : {}),
     ...(row.stopped_at != null ? { stoppedAt: row.stopped_at as string } : {}),
@@ -816,16 +821,33 @@ export class TaskStore {
     return this.getWorkItem(id)!;
   }
 
+  /**
+   * 从入站消息发布工作项（#105）：「创建工作项」与「登记这条消息」在同一事务内，
+   * 同一条消息重复投递或核心在两步之间崩溃都不会重复创建。
+   * @param eventKey 消息的去重键（message:<message_id>）
+   * @returns 新建的工作项；这条消息处理过时返回 undefined
+   */
+  publishFromInbound(eventKey: string, openId: string, input: NewWorkItem, response: (workItem: WorkItem) => string): WorkItem | undefined {
+    const at = new Date(this.now()).toISOString();
+    let created: WorkItem | undefined;
+    this.transaction(() => {
+      if (this.inboundEventResponse(eventKey)) return;
+      created = this.getWorkItem(this.insertWorkItem(input, at))!;
+      this.recordInboundEvent({ eventId: eventKey, kind: 'message', openId, response: response(created) });
+    });
+    return created;
+  }
+
   /** createWorkItem 的事务内实现；返回新工作项 id */
   private insertWorkItem(input: NewWorkItem, at: string): string {
     const id = randomUUID();
     const stages = input.template ? templateStages(input.template, { needsProduct: input.needsProduct }) : [CLASSIFY_STAGE];
     this.db.prepare(`
-      INSERT INTO work_items (id, project_id, template, title, goal, background, status, classification, source, requested_agents, created_at, updated_at)
-      VALUES (?, ?, ?, ?, ?, ?, 'pending', ?, ?, ?, ?, ?)
+      INSERT INTO work_items (id, project_id, template, title, goal, background, status, classification, source, requested_agents, published_by, created_at, updated_at)
+      VALUES (?, ?, ?, ?, ?, ?, 'pending', ?, ?, ?, ?, ?, ?)
     `).run(id, input.projectId, input.template ?? TRIAGE_TEMPLATE, input.title, input.goal, input.background ?? null,
       input.classification ? JSON.stringify(input.classification) : null, input.source ? JSON.stringify(input.source) : null,
-      input.requestedAgents && Object.keys(input.requestedAgents).length ? JSON.stringify(input.requestedAgents) : null, at, at);
+      input.requestedAgents && Object.keys(input.requestedAgents).length ? JSON.stringify(input.requestedAgents) : null, input.publishedBy ?? null, at, at);
     this.insertStages(id, 0, stages, at);
     this.appendEvent('work_item.created', { workItem: this.getWorkItem(id)!, stages: this.listStageTasks(id) }, at);
     return id;

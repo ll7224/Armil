@@ -84,6 +84,7 @@ export const WorkItemSchema = z.object({
     sourceVersion: z.string().describe('生成工作项时的源版本'),
   }).optional().describe('来源 Issue；手动发布的工作项没有'),
   sourceUpdatedAt: z.string().optional().describe('「来源已更新」：开工后来源 Issue 有变化的时间；工作项的输入保持开工时的快照'),
+  publishedBy: z.string().optional().describe('发布人：在飞书发布的为 feishu:<显示名>；桌面端发布没有'),
   endedAt: z.string().optional().describe('进入终态的时间；清理按它计时'),
   stoppedAt: z.string().optional().describe('被管理员停止或拒绝的时间；据此关闭草稿 PR、按期删除远端分支'),
   stopReason: z.string().optional(),

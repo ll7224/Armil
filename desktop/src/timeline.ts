@@ -77,7 +77,8 @@ export function buildTimeline(events: HistoryEvent[]): TimelineEntry[] {
       case 'work_item.created': {
         item = event.payload.workItem;
         for (const stage of event.payload.stages) stages.set(stage.id, stage);
-        const source = item.source ? `由 Issue ${item.source.repo}#${item.source.number} 准入` : '手动发布';
+        const source = item.source ? `由 Issue ${item.source.repo}#${item.source.number} 准入`
+          : item.publishedBy?.startsWith('feishu:') ? `${item.publishedBy.slice('feishu:'.length)}在飞书发布` : '手动发布';
         const requested = Object.entries(item.requestedAgents ?? {}).map(([capability, agent]) => `${CAPABILITY_LABELS[capability] ?? capability} → ${agent}`);
         push(event, { actor: '核心', tone: 'quiet', text: `任务创建（${source}）`,
           detail: [item.goal, requested.length ? `指定执行（仅首次）：${requested.join('，')}` : ''].filter(Boolean).join('\n') });

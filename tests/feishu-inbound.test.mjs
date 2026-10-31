@@ -135,7 +135,7 @@ test('a superseded clarification cannot be answered from its old card', t => {
   assert.match(JSON.stringify(response.card.data), /澄清已失效/);
 });
 
-test('@ messages: whitelisted users are told publishing is not open yet, others are refused and their open_id is logged', async t => {
+test('@ messages: an empty message from a whitelisted user gets the publishing format; others are refused and their open_id is logged', async t => {
   const h = setup(t);
   const message = (eventId, sender, extra = {}) => ({ event_id: eventId, sender: { sender_type: 'user', sender_id: { open_id: sender } },
     message: { message_id: `om_${eventId}`, chat_id: CHAT, chat_type: 'group', mentions: [{ id: { open_id: 'ou_bot' } }], ...extra } });
@@ -145,7 +145,7 @@ test('@ messages: whitelisted users are told publishing is not open yet, others 
   await h.inbound.handleMessage(message('m3', ME.openId, { mentions: [{ id: { open_id: 'ou_someone_else' } }] }));
   await h.inbound.handleMessage(message('m4', ME.openId, { chat_type: 'p2p' }));
   assert.deepEqual(h.replies, [
-    { messageId: 'om_m1', text: '已收到。在飞书发布任务还未开放，请在偃师中新建任务。' },
+    { messageId: 'om_m1', text: '发布任务的格式：@机器人 后第一行写「项目：<项目名称或 ID>」，下一行写标题，后面写目标和背景。可选项目：' },
     { messageId: 'om_m2', text: '无权限，请在偃师中处理。' },
   ], 'one reply per message; messages that do not @ the bot and private chats are ignored');
   assert.match(h.logs.join('\n'), /open_id=ou_new_person/);

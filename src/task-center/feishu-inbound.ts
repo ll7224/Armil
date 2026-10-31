@@ -6,7 +6,8 @@
  * - 回答澄清（#104）：在待澄清通知卡片的表单里作答；
  * - 决定（#106）：方案审核（工作项方案门禁、项目方案）可批准、要求修改、拒绝；合并门禁可要求修改、拒绝、停止；
  *   发布门禁可拒绝、停止；越界请求只能拒绝。会放行代码、发布或网络的批准只在偃师中做（见 channel.ts 的 feishuDecisions）。
- * 群里 @ 机器人的消息暂不执行任何操作（发布任务见 #105），只回复说明；未授权的发送者记入日志，便于管理员取得自己的 open_id。
+ * - 发布任务（#105）：在通知群里 @ 机器人发消息，「项目：」一行指定项目，其余第一行为标题、全文为目标；
+ *   创建后进入正常的分类流程，指定模板与执行 Agent 仍只在偃师中做。未授权的发送者记入日志，便于管理员取得自己的 open_id。
  *
  * 每个操作按顺序核对：操作人在白名单内 → 来自通知群 → 同一事件没处理过 → 卡片未过期（按核心记录的发送时间）
  * → 对象版本与卡片一致且仍待处理。核对失败不执行，也不写业务事件。
@@ -41,8 +42,64 @@ export interface FeishuInboundOptions {
   botOpenId?: string;
   /** 回复群里的一条消息；失败只记日志 */
   reply?: (messageId: string, text: string) => Promise<void>;
+  /** 可发布任务的项目（id 与名称）；只有一个时消息可以不写项目 */
+  projects?: ReadonlyArray<{ id: string; name: string }>;
+  /** 核心对浏览器的访问地址；回复里的链接指向其中的跳转页 /open/task/<id>，缺省用 agent-os:// 深链接 */
+  openBaseUrl?: string;
   log?: (line: string) => void;
   now?: () => number;
+}
+
+/** 标题的长度上限（与发布接口一致） */
+const MAX_TITLE = 200;
+/** 目标的长度上限（与发布接口一致） */
+const MAX_GOAL = 10_000;
+
+/**
+ * 飞书消息的纯文本：文字消息取 text，富文本取各段的文字与链接文字；@ 的占位符（@_user_1）与 @ 元素去掉。
+ * 其他类型（图片、文件等）返回空串。
+ */
+export function messageText(messageType: unknown, content: unknown): string {
+  let parsed: unknown;
+  try { parsed = JSON.parse(String(content ?? '')); } catch { return ''; }
+  if (!isRecord(parsed)) return '';
+  let text = '';
+  if (messageType === 'text') text = typeof parsed.text === 'string' ? parsed.text : '';
+  else if (messageType === 'post') {
+    // 富文本可能直接是 { title, content }，也可能按语言包一层（zh_cn / en_us），标题和正文都在这层里
+    const locale = isRecord(parsed.zh_cn) ? parsed.zh_cn : isRecord(parsed.en_us) ? parsed.en_us : parsed;
+    const paragraphs = Array.isArray(locale.content) ? locale.content as unknown[] : [];
+    const title = typeof locale.title === 'string' && locale.title.trim() ? [locale.title.trim()] : [];
+    text = [...title, ...paragraphs.map(paragraph => (Array.isArray(paragraph) ? paragraph : [])
+      .map(element => (isRecord(element) && (element.tag === 'text' || element.tag === 'a') && typeof element.text === 'string' ? element.text : '')).join('').trim())]
+      .filter(Boolean).join('\n');
+  }
+  return text.replace(/@_user_\d+|@_all/g, '').trim();
+}
+
+/** 发布消息的解析结果 */
+export type PublishRequest = { projectId: string; title: string; goal: string } | { error: string };
+
+/**
+ * 解析发布任务的消息：「项目：<名称或 id>」一行指定项目（只有一个项目时可省略），
+ * 其余内容的第一行为标题、全部为目标。项目按 id 或名称精确匹配（不区分大小写）。
+ */
+export function parsePublish(text: string, projects: ReadonlyArray<{ id: string; name: string }>): PublishRequest {
+  const lines = text.split('\n').map(line => line.trim());
+  const projectLine = lines.findIndex(line => /^项目\s*[:：]/.test(line));
+  const wanted = projectLine >= 0 ? lines[projectLine].replace(/^项目\s*[:：]\s*/, '').trim() : undefined;
+  const rest = lines.filter((line, index) => index !== projectLine && line);
+  const choices = projects.map(project => `${project.name}（${project.id}）`).join('、');
+  const usage = `发布任务的格式：@机器人 后第一行写「项目：<项目名称或 ID>」，下一行写标题，后面写目标和背景。可选项目：${choices}`;
+  if (rest.length === 0) return { error: usage };
+  let projectId: string | undefined;
+  if (wanted) {
+    const key = wanted.toLowerCase();
+    projectId = projects.find(project => project.id.toLowerCase() === key || project.name.toLowerCase() === key)?.id;
+    if (!projectId) return { error: `找不到项目「${wanted}」。可选项目：${choices}` };
+  } else if (projects.length === 1) projectId = projects[0].id;
+  else return { error: `请写明项目。${usage}` };
+  return { projectId, title: rest[0].slice(0, MAX_TITLE), goal: rest.join('\n').slice(0, MAX_GOAL) };
 }
 
 /** 无权限时的统一说明：不透露名单、群或对象的任何信息 */
@@ -283,6 +340,13 @@ export class FeishuInbound {
    * @param data SDK 合并后的消息事件：header 字段（event_id）与 event 字段（sender、message）
    */
   async handleMessage(data: Record<string, unknown>): Promise<void> {
+    const reply = async (messageId: string, text: string) => {
+      try {
+        await this.options.reply?.(messageId, text);
+      } catch (error) {
+        this.options.log?.(`[feishu-inbound] 回复消息失败：${(error as Error).message}`);
+      }
+    };
     const message = (data.message ?? {}) as Record<string, unknown>;
     const sender = (data.sender ?? {}) as Record<string, unknown>;
     const senderId = String((sender.sender_id as Record<string, unknown> | undefined)?.open_id ?? '');
@@ -292,16 +356,28 @@ export class FeishuInbound {
     const atBot = mentions.some(mention => !this.options.botOpenId || (mention.id as Record<string, unknown> | undefined)?.open_id === this.options.botOpenId);
     if (!atBot) return;
 
-    const eventId = typeof data.event_id === 'string' && data.event_id ? data.event_id : `message:${messageId}`;
-    if (this.options.store.inboundEventResponse(eventId)) return;
+    // 同一条消息只处理一次：按 message_id 去重（飞书重投时 event_id 可能不同）
+    const eventKey = `message:${messageId}`;
+    const { store } = this.options;
+    if (store.inboundEventResponse(eventKey)) return;
     const operator = this.authorize(senderId, String(message.chat_id ?? ''));
-    const text = operator ? '已收到。在飞书发布任务还未开放，请在偃师中新建任务。' : `${FORBIDDEN}。`;
-    this.options.store.recordInboundEvent({ eventId, kind: 'message', openId: senderId, response: JSON.stringify({ text }) });
-    try {
-      await this.options.reply?.(messageId, text);
-    } catch (error) {
-      this.options.log?.(`[feishu-inbound] 回复消息失败：${(error as Error).message}`);
-    }
+    const refuse = async (text: string) => {
+      store.recordInboundEvent({ eventId: eventKey, kind: 'message', openId: senderId, response: JSON.stringify({ text }) });
+      await reply(messageId, text);
+    };
+    if (!operator) return refuse(`${FORBIDDEN}。`);
+
+    const request = parsePublish(messageText(message.message_type, message.content), this.options.projects ?? []);
+    if ('error' in request) return refuse(request.error);
+    const projectName = this.options.projects?.find(project => project.id === request.projectId)?.name ?? request.projectId;
+    const link = (id: string) => (this.options.openBaseUrl ? `${this.options.openBaseUrl.replace(/\/+$/, '')}/open/task/${encodeURIComponent(id)}` : `agent-os://task/${id}`);
+    const confirmation = (item: { id: string; title: string }) => `已创建任务「${item.title}」（${projectName}），先由分类员判断类型。在偃师中查看：${link(item.id)}`;
+    const created = store.publishFromInbound(eventKey, senderId,
+      { projectId: request.projectId, title: request.title, goal: request.goal, publishedBy: `feishu:${operator.name}` },
+      item => JSON.stringify({ text: confirmation(item) }));
+    if (!created) return;
+    this.options.log?.(`[feishu-inbound] ${operator.name} 在飞书发布了任务 ${created.id}（${projectName}）`);
+    await reply(messageId, confirmation(created));
   }
 
   /** 操作人在白名单内且来自通知群时返回操作人；否则记日志（open_id 与次数），返回 undefined */
