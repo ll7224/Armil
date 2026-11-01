@@ -59,6 +59,7 @@ export class DockerContainerRunner implements ContainerRunner {
 
   async run(input: Parameters<ContainerRunner['run']>[0]): Promise<number> {
     const { name, spec, mirror, worktree, onLine, signal } = input;
+    if (signal.aborted) throw new Error('尝试已作废，未启动容器');
     await this.docker.remove(name);
     await this.docker.runDetached({
       name, image: spec.image, labels: spec.labels,
@@ -127,11 +128,15 @@ interface RunningAttempt {
   /** 还没上报的日志 */
   lines: RemoteLogLine[];
   dropped: number;
+  /** 执行结束（含被中止）时 resolve；停机时等它，保证不再有后台的 git 或文件操作 */
+  done?: Promise<void>;
 }
 
 export class WorkerDaemon {
   private readonly running = new Map<string, RunningAttempt>();
   private readonly listeners: Server[] = [];
+  /** 网关经本机端口打开的连接；停机时断开，否则监听服务关不掉 */
+  private readonly clients = new Set<Socket>();
   private readonly timers: NodeJS.Timeout[] = [];
   private status: MachineStatus = { ready: false, reason: '正在自检' };
   private readonly ca?: string[];
@@ -165,11 +170,18 @@ export class WorkerDaemon {
     this.timers.push(setInterval(() => void this.checkStatus(), this.options.checkIntervalMs ?? 60_000));
   }
 
-  /** 停止：不再领取新指派，终止运行中的容器（核心那边这些尝试会因失联作废、重新指派） */
+  /**
+   * 停止：不再领取新指派，终止运行中的容器并等这些尝试真正结束（核心那边会因失联作废、重新指派），
+   * 再断开网关连接、关闭监听端口。返回后守护进程不再有任何后台操作。
+   */
   async stop(): Promise<void> {
     this.stopped = true;
     for (const timer of this.timers) clearInterval(timer);
-    for (const attempt of this.running.values()) attempt.abort.abort();
+    const running = [...this.running.values()];
+    for (const attempt of running) attempt.abort.abort();
+    // 容器终止通常几秒内完成；最多等 30 秒，避免守护进程因个别尝试卡住而无法退出
+    await Promise.race([Promise.allSettled(running.map(attempt => attempt.done)), new Promise(resolve => setTimeout(resolve, 30_000).unref())]);
+    for (const client of this.clients) client.destroy();
     await Promise.all(this.listeners.map(server => new Promise<void>(resolve => server.close(() => resolve()))));
   }
 
@@ -195,7 +207,7 @@ export class WorkerDaemon {
       const attempt: RunningAttempt = { assignment, abort: new AbortController(), lines: [], dropped: 0 };
       this.running.set(assignment.key, attempt);
       this.log(`开始执行 ${assignment.key}（项目 ${assignment.projectId}）`);
-      void this.execute(attempt).finally(() => this.running.delete(assignment.key));
+      attempt.done = this.execute(attempt).finally(() => { this.running.delete(assignment.key); });
     }
     return { pollMs: reply.pollMs, heartbeatMs: reply.heartbeatMs };
   }
@@ -241,6 +253,8 @@ export class WorkerDaemon {
     let result: { exitCode: number; dirty?: boolean; error?: string };
     try {
       const { mirror, worktree } = await this.prepare(assignment);
+      // 准备代码期间被作废或停机：不再启动容器（中止信号已经发过，容器收不到）
+      if (abort.signal.aborted) return;
       const exitCode = await this.options.runner.run({
         name: `aos-${assignment.key}`, spec: assignment.spec, mirror, worktree, signal: abort.signal,
         onLine: line => this.buffer(attempt, [line]),
@@ -403,6 +417,8 @@ export class WorkerDaemon {
   }
 
   private tunnel(client: Socket, target: 'model' | 'egress'): void {
+    this.clients.add(client);
+    client.once('close', () => this.clients.delete(client));
     client.pause();
     const { url, options } = this.requestOptions('GET', `/worker/v1/tunnel/${target}`, { connection: 'Upgrade', upgrade: TUNNEL_PROTOCOL });
     const send = url.protocol === 'https:' ? httpsRequest : httpRequest;
