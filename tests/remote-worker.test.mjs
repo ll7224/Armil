@@ -79,7 +79,10 @@ function fakeRunner({ hang = false, file = 'export.js' } = {}) {
       runs.push({ name, spec, mirror, worktree });
       onLine({ stream: 'stdout', text: JSON.stringify({ type: 'system', subtype: 'init', session_id: 's' }) });
       if (hang) {
-        await new Promise((_resolve, reject) => signal.addEventListener('abort', () => reject(new Error('aborted')), { once: true }));
+        await new Promise((_resolve, reject) => {
+          if (signal.aborted) return reject(new Error('aborted'));
+          signal.addEventListener('abort', () => reject(new Error('aborted')), { once: true });
+        });
       }
       writeFileSync(join(worktree, file), 'export const x = 1;\n');
       git(worktree, 'add', '.');
@@ -93,7 +96,20 @@ function fakeRunner({ hang = false, file = 'export.js' } = {}) {
 
 async function harness(t, { leaseMs = 3_000, localReady = false } = {}) {
   const root = mkdtempSync(join(tmpdir(), 'remote-worker-'));
-  t.after(() => rmSync(root, { recursive: true, force: true }));
+  /**
+   * 收尾按创建的倒序执行：先停守护进程与调度器，再关服务与数据库，最后删目录。
+   * 不能各自注册 t.after：node 按注册顺序执行，先删目录时守护进程可能还在写文件（ENOTEMPTY），
+   * 一个收尾失败后其余的不再执行，留下的服务与定时器让测试进程无法退出（#134）。
+   */
+  const cleanups = [() => rmSync(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 })];
+  t.after(async () => {
+    // 某项收尾失败也继续执行其余各项，最后再报出第一个错误
+    const errors = [];
+    for (const cleanup of cleanups.reverse()) {
+      try { await cleanup(); } catch (error) { errors.push(error); }
+    }
+    if (errors.length) throw errors[0];
+  });
   const source = join(root, 'source');
   execFileSync('git', ['init', '-q', '-b', 'main', source]);
   writeFileSync(join(source, 'README.md'), '# demo\n');
@@ -101,7 +117,7 @@ async function harness(t, { leaseMs = 3_000, localReady = false } = {}) {
   git(source, '-c', 'user.name=t', '-c', 'user.email=t@t', 'commit', '-q', '-m', 'init');
 
   const { db } = openDatabase(join(root, 'tc.db'));
-  t.after(() => db.close());
+  cleanups.push(() => db.close());
   const store = new TaskStore(db);
   const dataDir = join(root, 'core');
   const workspaces = new GitWorkspaces(dataDir);
@@ -121,7 +137,7 @@ async function harness(t, { leaseMs = 3_000, localReady = false } = {}) {
     agents, owner: 'core', leaseMs, pollIntervalMs: 50, globalConcurrency: 1, machines: remote,
     modelAccess: { registry: access, anthropicBaseUrl: 'http://127.0.0.1:7421/anthropic', openaiBaseUrl: 'http://127.0.0.1:7421/openai/v1' },
   });
-  t.after(() => scheduler.stop());
+  cleanups.push(() => scheduler.stop());
 
   // 假的模型代理：按连接来源核对令牌，回显结果
   const fakeProxy = createServer((req, res) => {
@@ -130,10 +146,10 @@ async function harness(t, { leaseMs = 3_000, localReady = false } = {}) {
     res.end(JSON.stringify({ stageId: context?.stageId ?? null }));
   });
   const proxyPort = await listen(fakeProxy);
-  t.after(() => { fakeProxy.closeAllConnections(); fakeProxy.close(); });
+  cleanups.push(() => { fakeProxy.closeAllConnections(); fakeProxy.close(); });
   const entry = createWorkerEntryServer({ machines, remote, access, modelProxy: { host: '127.0.0.1', port: proxyPort }, egressProxy: { host: '127.0.0.1', port: proxyPort }, leaseMs });
   const entryPort = await listen(entry);
-  t.after(() => { entry.closeAllConnections(); entry.close(); });
+  cleanups.push(() => { entry.closeAllConnections(); entry.close(); });
   const coreUrl = `http://127.0.0.1:${entryPort}`;
 
   const joinMachine = async () => {
@@ -144,7 +160,7 @@ async function harness(t, { leaseMs = 3_000, localReady = false } = {}) {
   const daemon = (credential, runner, extra = {}) => {
     const d = new WorkerDaemon({ coreUrl, credential, dataDir: join(root, `daemon-${Math.random().toString(36).slice(2)}`), listenHost: '127.0.0.1', modelPort: 0, egressPort: 0,
       runner, version: 'test', pollMs: 50, heartbeatMs: 300, log: () => {}, ...extra });
-    t.after(() => d.stop());
+    cleanups.push(() => d.stop());
     return d;
   };
   const publish = () => store.createWorkItem({ projectId: 'demo', template: 'development', title: '加导出', goal: '支持导出 CSV' });
