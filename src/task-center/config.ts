@@ -580,6 +580,8 @@ const TaskCenterConfigSchema = z.object({
       if (!repository.tokenEnv) ctx.addIssue({ code: 'custom', path: ['projects', index, 'repository', 'tokenEnv'], message: `项目 ${project.id} 是 GitLab 仓库，需要配置项目访问令牌（tokenEnv）` });
       if (project.issues) ctx.addIssue({ code: 'custom', path: ['projects', index, 'issues'], message: `项目 ${project.id}：GitLab Issue 收录尚未支持（见 #102）` });
       if (project.release) ctx.addIssue({ code: 'custom', path: ['projects', index, 'release'], message: `项目 ${project.id}：GitLab 发布门禁尚未支持（见 #101）` });
+      // GitLab 的合并方式是项目设置，合并请求只能选是否压缩（#100）
+      if (project.repository?.mergeMethod === 'rebase') ctx.addIssue({ code: 'custom', path: ['projects', index, 'repository', 'mergeMethod'], message: `项目 ${project.id}：GitLab 不支持按请求选择 rebase 合并，请用 merge 或 squash，并在 GitLab 项目设置里选择合并方式` });
     }
     if (project.issues && !project.repository) {
       ctx.addIssue({ code: 'custom', path: ['projects', index, 'issues'], message: `项目 ${project.id} 配置了 Issue 收录，但没有配置 repository` });
