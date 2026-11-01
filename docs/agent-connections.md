@@ -123,7 +123,7 @@ Key、令牌和 `apiKeyHelper` 命令不会作为结果展示、保存或上传�
 
 接入页会为还没有 Agent 承担的能力（classify、score、product、develop、test、report）推荐角色：分类员用核心直连，产品经理、程序员、测试工程师用 Claude Code。模型优先取所选连接的目录，没有时从官方价格表里按系列取最新版本：分类员与测试工程师用 Sonnet，产品经理与程序员用 Opus，Claude Code 的小模型用 Haiku；连接默认选一个已配好 Key 的 Anthropic 连接。推荐只是预填表单，保存前可以改。Claude Code 与 Codex 已内置于 Worker 镜像（`pnpm center:worker-image`），不需要装到本机。
 
-账号登录能否用于无人值守仍待确定。
+账号登录（Claude / ChatGPT / Google 订阅）不用于无人值守执行（设计文档 D25）：Worker 只经模型代理使用 API Key 或中转 Key；本机 CLI 照常可以用账号交互。导入本机 CLI 时检测到账号登录会提示改填 Key。
 
 ## GitLab 项目（#99）
 

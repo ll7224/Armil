@@ -63,7 +63,7 @@ test('Codex: chat wire protocol is blocked; env key name is prefilled; login is 
   assert.equal(relay.draft.agent.smallModel, undefined);
   assert.match(relay.draft.notes.join('\n'), /gpt-5 不在官方价格表中/);
   const login = localImport(codex({ credential: 'login' }), snapshot());
-  assert.match(login.draft.notes.join('\n'), /账号登录暂不能用于无人值守/);
+  assert.match(login.draft.notes.join('\n'), /账号登录（订阅）不用于无人值守执行/);
   assert.equal(localImport({ engine: 'codex', path: null, config: null, configError: null }, snapshot()), undefined);
 });
 

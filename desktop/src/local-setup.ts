@@ -8,6 +8,12 @@ import type { LocalCli, ModelProvider, SetupAgent, SetupSnapshot } from './types
 import { ENGINE_NAMES, ENGINE_PROVIDER, PROVIDER_ENGINE, PROVIDER_NAMES, type CliEngine } from './engines.js';
 
 /** 即将失去可用资格的现有绑定；保留其历史与配置，不自动切换。 */
+/**
+ * 账号登录（订阅）不用于无人值守执行（D25）：订阅令牌进容器会暴露个人账号，由核心代为转发又触及厂商对第三方产品的限制；
+ * Worker 只用 API Key 或中转 Key，账号登录留给本机交互使用。
+ */
+export const LOGIN_NOTE = '本机使用账号登录；账号登录（订阅）不用于无人值守执行，Worker 只经模型代理使用 API Key 或中转 Key。请为连接填写 Key，本机 CLI 仍可照常用账号交互。';
+
 export function affectedAgents(data: SetupSnapshot, id: string, enabled: boolean, models?: string[]): SetupAgent[] {
   const old = data.connections.find(connection => connection.id === id);
   if (!old || old.enabled === false) return [];
@@ -112,8 +118,8 @@ export function localImport(cli: LocalCli, data: SetupSnapshot): LocalImport | u
       notes.push(`本机 ${name} 从环境变量 ${config.apiKeyEnv} 读取 Key，已预填这个变量名；核心主机上需要有同名变量，否则请直接填写 Key。`);
       break;
     case 'inline-token': notes.push('本机 Codex 在配置文件里直接写了令牌，不会导入；请在下面填写 Key。'); break;
-    case 'login': notes.push('本机使用账号登录；账号登录暂不能用于无人值守执行，请为连接填写 API Key。'); break;
-    default: notes.push('配置里没有发现 Key，本机可能使用账号登录；账号登录暂不能用于无人值守执行，请为连接填写 API Key。');
+    case 'login': notes.push(LOGIN_NOTE); break;
+    default: notes.push(`配置里没有发现 Key，本机可能使用账号登录。${LOGIN_NOTE.replace('本机使用账号登录；', '')}`);
   }
   if (config.skipped.includes('base-url-unsafe')) notes.push('本机上游地址含用户名密码、查询参数或片段，可能带有凭证，没有导入；请手动填写不含凭证的地址。');
   if (config.skipped.includes('query-params')) notes.push('本机 Codex 的上游需要查询参数，核心连接不支持，没有导入；请确认中转不依赖查询参数。');
