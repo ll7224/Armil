@@ -14,6 +14,8 @@ import { openDatabase } from '../src/task-center/db.ts';
 import { TaskStore } from '../src/task-center/store.ts';
 import { GitWorkspaces } from '../src/task-center/git-workspace.ts';
 import { DeliveryExecutor } from '../src/task-center/delivery.ts';
+import { CiCheckExecutor } from '../src/task-center/ci-check.ts';
+import { MergeGateExecutor } from '../src/task-center/merge-gate.ts';
 
 const TOKEN = '{{SECRET_uvdo4xld}}';
 const PROJECT = 'team/sub/demo';
@@ -46,6 +48,10 @@ test('repository URLs: github.com is GitHub; any other host is GitLab, with subg
 async function fakeGitLab(t, remote, { role = 40, scopes = ['api', 'write_repository'], expiresAt = '2026-12-01', selfStatus = 200 } = {}) {
   const requests = [];
   const mrs = [];
+  /** 按提交 sha 登记的流水线、部署记录；merge 设置下一次合并接口的行为 */
+  const pipelines = [];
+  const deployments = [];
+  const merge = { reject: undefined, squashSha: 'squash-sha', mergeCommit: true };
   const projectPath = `/api/v4/projects/${encodeURIComponent(PROJECT)}`;
   const server = createServer(async (req, res) => {
     let body = '';
@@ -75,6 +81,24 @@ async function fakeGitLab(t, remote, { role = 40, scopes = ['api', 'write_reposi
       mrs.push(mr);
       return json(201, mr);
     }
+    if (url.startsWith(`${projectPath}/pipelines?`)) {
+      const sha = new URL(url, 'http://x').searchParams.get('sha');
+      return json(200, pipelines.filter(p => p.sha === sha).sort((a, b) => b.id - a.id));
+    }
+    const commitMrs = /\/repository\/commits\/([^/]+)\/merge_requests$/.exec(url);
+    if (commitMrs) return json(200, mrs.filter(mr => mr.sha === commitMrs[1]).map(({ iid, sha, state }) => ({ iid, sha, state })));
+    if (url.startsWith(`${projectPath}/deployments?`)) return json(200, deployments);
+    const merging = /\/merge_requests\/(\d+)\/merge$/.exec(url);
+    if (merging && req.method === 'PUT') {
+      const mr = mrs.find(item => item.iid === Number(merging[1]));
+      const input = JSON.parse(body);
+      merge.calls = [...(merge.calls ?? []), input];
+      if (merge.reject) { const status = merge.reject; merge.reject = undefined; return json(status, { message: `${status} rejected` }); }
+      if (mr.draft) return json(405, { message: '405 Method Not Allowed' });
+      if (input.sha !== mr.sha) return json(409, { message: 'SHA does not match HEAD of source branch' });
+      Object.assign(mr, { state: 'merged', squash_commit_sha: input.squash ? merge.squashSha : null, merge_commit_sha: merge.mergeCommit ? `merge-of-${mr.sha}` : null });
+      return json(200, mr);
+    }
     const one = /\/merge_requests\/(\d+)(\/notes)?$/.exec(url);
     if (one) {
       const mr = mrs.find(item => item.iid === Number(one[1]));
@@ -83,7 +107,7 @@ async function fakeGitLab(t, remote, { role = 40, scopes = ['api', 'write_reposi
       if (req.method === 'PUT') {
         const input = JSON.parse(body);
         if (input.state_event === 'close') mr.state = 'closed';
-        if (input.title) { mr.title = input.title; mr.draft = input.title.startsWith('Draft: '); }
+        if (input.title) { mr.title = input.title; mr.draft = /^(draft:|\[draft\])/i.test(input.title); }
         if (input.description) mr.description = input.description;
       }
       return json(200, mr);
@@ -92,7 +116,7 @@ async function fakeGitLab(t, remote, { role = 40, scopes = ['api', 'write_reposi
   });
   await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
   t.after(() => { server.closeAllConnections(); server.close(); });
-  return { requests, mrs, apiBaseUrl: `http://127.0.0.1:${server.address().port}/api/v4` };
+  return { requests, mrs, pipelines, deployments, merge, apiBaseUrl: `http://127.0.0.1:${server.address().port}/api/v4` };
 }
 
 /** 本地远端（扮演 gitlab 上的 team/sub/demo.git）与用户仓库 */
@@ -157,8 +181,8 @@ test('GitLab adapter: bad tokens and unsupported steps fail with readable reason
   const api = await fakeGitLab(t, remote);
   const host = new GitLabCodeHost({ host: 'gitlab.example', apiBaseUrl: api.apiBaseUrl, token: 'wrong' });
   await assert.rejects(host.repositoryId(repo), error => error instanceof CodeHostError && error.status === 401 && /令牌无效或已过期/.test(error.message) && !error.message.includes('wrong'));
-  await assert.rejects(host.ciStatus(repo, 'abc'), /GitLab 尚未支持CI 核对（见 #100）/);
-  await assert.rejects(host.mergePullRequest(repo, 1, 'abc', 'squash'), /#100/);
+  await assert.rejects(host.listWorkflows(repo), /GitLab 尚未支持发布门禁（见 #101）/);
+  await assert.rejects(host.listIssuesUpdatedSince(repo), /#102/);
   assert.deepEqual(await withCodeHostAttention(() => host.repositoryId(repo)), { output: '', needsAttention: 'GitLab 令牌无效或已过期（gitlab.example）' });
   await assert.rejects(withCodeHostAttention(async () => { throw new CodeHostError(422, 'other'); }), /other/, 'other platform errors still fail the stage');
 });
@@ -301,4 +325,129 @@ test('desktop: GitLab URLs show the GitLab fields, and the project list shows ho
   assert.equal(projectSummary(gitlab(), now), 'GitLab · team/sub/demo');
   assert.equal(projectSummary({ id: 'g', name: 'g', repository: { owner: 'a', repo: 'b', baseBranch: 'main' } }), 'a/b');
   assert.equal(projectSummary({ id: 'n', name: 'n', repository: null }), '尚未配置仓库');
+});
+
+test('GitLab CI status: the latest pipeline per source counts, merged-results pipelines are found through the MR, and a broken pipeline is a failure', async t => {
+  const { root, remote, source } = repos(t);
+  const api = await fakeGitLab(t, remote);
+  const host = new GitLabCodeHost({ host: 'gitlab.example', apiBaseUrl: api.apiBaseUrl, gitBaseUrl: `file://${join(root, 'remote')}`, token: TOKEN });
+  const sha = git(source, 'rev-parse', 'HEAD');
+  assert.deepEqual(await host.ciStatus(repo, sha), { state: 'none', checks: [] });
+
+  // 同一来源重跑过：只看最新一次；外部系统写入的状态归在 external 流水线里
+  api.pipelines.push(
+    { id: 10, sha, ref: 'main', status: 'failed', source: 'push', web_url: 'https://gl/p/10' },
+    { id: 12, sha, ref: 'main', status: 'running', source: 'push', web_url: 'https://gl/p/12' },
+    { id: 11, sha, ref: 'main', status: 'success', source: 'external' },
+  );
+  const running = await host.ciStatus(repo, sha);
+  assert.equal(running.state, 'pending');
+  assert.deepEqual(running.checks.map(c => [c.name, c.conclusion]), [['流水线 #12（push）', 'pending'], ['流水线 #11（external）', 'success']]);
+  api.pipelines[1].status = 'success';
+  assert.equal((await host.ciStatus(repo, sha)).state, 'success');
+
+  // 合并结果流水线跑在临时合并提交上，经 MR 的头流水线找到；它失败则整体未通过
+  git(source, 'branch', 'agent-os/ci');
+  await host.pushBranch(repo, source, 'agent-os/ci');
+  await host.createDraftPullRequest(repo, { branch: 'agent-os/ci', base: 'main', title: 'CI', body: '' });
+  api.mrs[0].head_pipeline = { id: 20, sha: 'temp-merge-commit', ref: 'refs/merge-requests/1/merge', status: 'failed', source: 'merge_request_event', web_url: 'https://gl/p/20' };
+  const failed = await host.ciStatus(repo, sha);
+  assert.equal(failed.state, 'failure');
+  assert.ok(failed.checks.some(c => c.name === '流水线 #20（merge_request_event）' && c.conclusion === 'failure' && c.url === 'https://gl/p/20'));
+  api.mrs[0].head_pipeline.status = 'canceled';
+  assert.equal((await host.ciStatus(repo, sha)).state, 'failure', 'a cancelled pipeline does not pass');
+
+  // 通过时附上该提交成功部署的预览环境
+  api.mrs[0].head_pipeline.status = 'success';
+  api.deployments.push({ sha: 'other', status: 'success', environment: { name: 'review/x', external_url: 'https://old.example' } },
+    { sha, status: 'success', environment: { name: 'review/agent-os-ci', external_url: 'https://preview.example' } });
+  assert.equal((await host.ciStatus(repo, sha)).previewUrl, 'https://preview.example');
+});
+
+test('GitLab merge: drafts become ready by dropping the title prefix, merges carry the expected head, and refusals explain themselves', async t => {
+  const { root, remote, source } = repos(t);
+  const api = await fakeGitLab(t, remote);
+  const host = new GitLabCodeHost({ host: 'gitlab.example', apiBaseUrl: api.apiBaseUrl, gitBaseUrl: `file://${join(root, 'remote')}`, token: TOKEN });
+  git(source, 'branch', 'agent-os/m');
+  await host.pushBranch(repo, source, 'agent-os/m');
+  await host.createDraftPullRequest(repo, { branch: 'agent-os/m', base: 'main', title: '导出', body: '' });
+  const head = api.mrs[0].sha;
+
+  await assert.rejects(host.mergePullRequest(repo, 1, head, 'squash'), /MR 当前不可合并（可能仍是草稿/);
+  const pr = await host.getPullRequest(repo, 1);
+  await host.markReadyForReview(repo, pr);
+  assert.deepEqual([api.mrs[0].title, api.mrs[0].draft], ['导出', false]);
+  await host.markReadyForReview(repo, await host.getPullRequest(repo, 1)); // 已可审阅：不做任何事
+
+  await assert.rejects(host.mergePullRequest(repo, 1, 'stale-sha', 'squash'), error => error.status === 409 && /头提交已变化/.test(error.message));
+  api.merge.reject = 406;
+  await assert.rejects(host.mergePullRequest(repo, 1, head, 'squash'), /MR 有冲突/);
+  await assert.rejects(host.mergePullRequest(repo, 1, head, 'rebase'), /不支持按请求选择 rebase/);
+
+  // 快进合并（没有合并提交、不压缩）：结果提交就是头提交
+  api.merge.mergeCommit = false;
+  assert.deepEqual(await host.mergePullRequest(repo, 1, head, 'merge'), { sha: head });
+  assert.deepEqual(api.merge.calls.at(-1), { sha: head, squash: false });
+  const merged = await host.getPullRequest(repo, 1);
+  assert.deepEqual([merged.merged, merged.state, merged.mergeCommitSha], [true, 'closed', head]);
+
+  const base = { dataDir: 'data', projects: [{ id: 'p', name: 'p', workspaceDir: '.', repository: { platform: 'gitlab', owner: 'a', repo: 'b', tokenEnv: 'T', mergeMethod: 'rebase' } }] };
+  assert.throws(() => parseTaskCenterConfig(base, '/'), /GitLab 不支持按请求选择 rebase/);
+});
+
+test('GitLab end to end: CI waits for the pipeline and records it once, the merge gate binds the head commit, merges once, and reopens after a refusal', async t => {
+  const { root, remote, source } = repos(t);
+  const api = await fakeGitLab(t, remote);
+  const { db } = openDatabase(join(root, 'tc.db'));
+  t.after(() => db.close());
+  const store = new TaskStore(db);
+  const workspaces = new GitWorkspaces(join(root, 'data'));
+  const project = { id: 'demo', name: 'demo', workspaceDir: source, maxConcurrency: 1, models: {}, baseRef: 'HEAD',
+    ci: { pollIntervalMs: 1, timeoutMs: 60_000, noChecksGraceMs: 0 },
+    repository: { platform: 'gitlab', host: 'gitlab.example', owner: 'team/sub', repo: 'demo', baseBranch: 'main', mergeMethod: 'squash', tokenEnv: 'GL' } };
+  const host = new GitLabCodeHost({ host: 'gitlab.example', apiBaseUrl: api.apiBaseUrl, gitBaseUrl: `file://${join(root, 'remote')}`, token: TOKEN });
+  const router = new CodeHostRouter('未配置 GitHub App', () => host);
+
+  const item = store.createWorkItem({ projectId: 'demo', template: 'development', title: '加导出', goal: 'g' });
+  const work = await workspaces.prepare('demo', source, 'HEAD', item.id, 'a1');
+  writeFileSync(join(work.worktree, 'export.js'), 'export const x = 1;\n');
+  git(work.worktree, 'add', '.');
+  git(work.worktree, '-c', 'user.name=w', '-c', 'user.email=w@w', 'commit', '-q', '-m', 'work');
+  const stageOf = key => store.getStageTask(store.listStageTasks(item.id).find(s => s.stageKey === key).id);
+  const exec = key => ({ workItem: store.getWorkItem(item.id), stage: stageOf(key), project, signal: new AbortController().signal });
+  await new DeliveryExecutor({ store, workspaces, codeHost: router }).run(exec('deliver'));
+  const head = store.getWorkItem(item.id).pullRequest.headSha;
+
+  // CI：流水线先在跑，第二次轮询时通过；结论按（工作项, 提交）只记一次
+  api.pipelines.push({ id: 1, sha: head, ref: `agent-os/${item.id}`, status: 'running', source: 'push', web_url: 'https://gl/p/1' });
+  let polls = 0;
+  const ci = new CiCheckExecutor({ store, codeHost: router, sleep: async () => { polls++; api.pipelines[0].status = 'success'; } });
+  assert.match((await ci.run(exec('ci'))).output, /CI 全部通过（提交 .{8}，1 项检查）/);
+  assert.equal(polls, 1);
+  api.pipelines[0].status = 'failed';
+  assert.match((await ci.run(exec('ci'))).output, /CI 全部通过/, 'the first verdict for this commit stands');
+
+  // 合并门禁：先开绑定头提交的审批，批准后取消草稿并带期望头提交合并
+  const merge = new MergeGateExecutor({ store, codeHost: router });
+  assert.match((await merge.run(exec('merge'))).needsAttention, /等待合并审批：PR #1/);
+  const [gate] = store.listGates({ status: 'pending' });
+  assert.equal(gate.objectVersion, head);
+  assert.equal(gate.evidence.ci.state, 'success');
+
+  // 平台拒绝（例如缺少 GitLab 审批）：作废批准，按同一提交重新开审批并附上原因
+  store.decideGate(gate.id, 'approved', 'admin');
+  api.merge.reject = 405;
+  assert.match((await merge.run(exec('merge'))).needsAttention, /合并失败，需要处理后重新审批.*MR 当前不可合并/);
+  assert.equal(store.getGate(gate.id).status, 'superseded');
+  const [reopened] = store.listGates({ status: 'pending' });
+  assert.deepEqual([reopened.objectVersion, /MR 当前不可合并/.test(reopened.evidence.mergeError)], [head, true]);
+  assert.equal(api.mrs[0].draft, false, 'the draft was already marked ready before the refused merge');
+
+  store.decideGate(reopened.id, 'approved', 'admin');
+  assert.match((await merge.run(exec('merge'))).output, /PR #1 已合并（头提交 .{8} → 合并提交 merge-of/);
+  assert.deepEqual(api.merge.calls.map(call => call.sha), [head, head]);
+  assert.equal(store.getWorkItem(item.id).pullRequest.mergedSha, `merge-of-${head}`);
+  // 重跑（例如重启后）：先查到已合并，不会再调用合并接口
+  assert.match((await merge.run(exec('merge'))).output, /已合并/);
+  assert.equal(api.merge.calls.length, 2);
 });

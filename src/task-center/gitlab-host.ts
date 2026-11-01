@@ -6,7 +6,8 @@
  * - 令牌只在核心使用：接口请求放在 PRIVATE-TOKEN 头里，git 推送 / 拉取经环境变量注入 HTTP 头，
  *   不出现在命令行参数、仓库配置或 Worker 容器里；
  * - 「PR」在 GitLab 上是 MR（以 iid 编号）；草稿用标题前缀 Draft: 表示，更新正文时保持草稿状态。
- * #99 实现交付与清理用到的方法；CI 核对、合并、发布与 Issue 收录见 #100～#102，在那之前调用会给出明确的「尚未支持」。
+ * #99 实现交付与清理用到的方法，#100 实现 CI 核对（头提交的流水线）与合并（取消草稿后带期望头提交合并）；
+ * 发布与 Issue 收录见 #101、#102，在那之前调用会给出明确的「尚未支持」。
  */
 import { execFile } from 'node:child_process';
 import { createHash } from 'node:crypto';
@@ -16,7 +17,7 @@ import { request as httpsRequest } from 'node:https';
 import { join } from 'node:path';
 import { rootCertificates } from 'node:tls';
 import {
-  CodeHostError,
+  CodeHostError, summarizeChecks,
   type CiStatus, type CodeHost, type IssueInfo, type MergeMethod, type PullRequestInfo, type PullRequestState, type RepoRef, type RepoRole,
   type WorkflowFile, type WorkflowInfo, type WorkflowRun,
 } from './code-host.js';
@@ -62,6 +63,31 @@ interface GitLabMergeRequest {
   merge_commit_sha?: string | null;
   squash_commit_sha?: string | null;
   title: string;
+  /** MR 头提交的流水线（含运行在临时合并提交上的「合并结果」流水线） */
+  head_pipeline?: GitLabPipeline | null;
+}
+
+/** GitLab 的流水线（接口返回的部分字段） */
+interface GitLabPipeline {
+  id: number;
+  sha: string;
+  ref: string;
+  status: string;
+  source?: string;
+  web_url?: string;
+}
+
+/**
+ * 流水线状态 → 检查结论（与 summarizeChecks 的约定一致）：
+ * - 仍在进行（含等待手动作业的 manual、定时的 scheduled）→ pending，超时后由 CI 核对转待人处理；
+ * - success → success；skipped → skipped（视为通过）；failed、canceled → 未通过。
+ * 允许失败（allow_failure）的作业不影响流水线结论，由 GitLab 自己汇总。
+ */
+function pipelineConclusion(status: string): string {
+  if (status === 'success') return 'success';
+  if (status === 'skipped') return 'skipped';
+  if (status === 'failed' || status === 'canceled') return status === 'failed' ? 'failure' : 'cancelled';
+  return 'pending';
 }
 
 /** 尚未支持的方法统一的错误（以被拒绝的 Promise 返回，与其他方法一致）：说明由哪个 Issue 实现 */
@@ -165,7 +191,7 @@ export class GitLabCodeHost implements CodeHost {
 
   async getPullRequest(repo: RepoRef, number: number): Promise<PullRequestState> {
     const mr = await this.mergeRequest(repo, number);
-    const mergeCommitSha = mr.merge_commit_sha ?? mr.squash_commit_sha ?? undefined;
+    const mergeCommitSha = mr.state === 'merged' ? mergedSha(mr) : undefined;
     return {
       number: mr.iid, url: mr.web_url, state: mr.state === 'opened' || mr.state === 'locked' ? 'open' : 'closed', merged: mr.state === 'merged',
       draft: isDraft(mr), headSha: mr.sha, ...(mergeCommitSha ? { mergeCommitSha } : {}),
@@ -185,10 +211,97 @@ export class GitLabCodeHost implements CodeHost {
     await this.api('DELETE', `${this.projectPath(repo)}/repository/branches/${encodeURIComponent(branch)}`);
   }
 
-  // —— 以下由 #100～#102 实现 ——
-  markReadyForReview(): Promise<void> { return notYet('把草稿 MR 转为可审阅', '#100'); }
-  mergePullRequest(_repo: RepoRef, _number: number, _sha: string, _method: MergeMethod): Promise<{ sha: string }> { return notYet('合并 MR', '#100'); }
-  ciStatus(): Promise<CiStatus> { return notYet('CI 核对', '#100'); }
+  /**
+   * 头提交的 CI 状态（#100）：该提交上每种来源（push、merge_request_event、external 等）最新一次流水线各算一项检查；
+   * 再加上 MR 的头流水线，覆盖运行在临时合并提交上的「合并结果」流水线。外部系统写入的提交状态也归在 external 流水线里。
+   * 没有任何流水线时为 none，由 CI 核对按宽限期放行；YAML 写错的流水线以 failed 出现，不会被当成没有 CI。
+   */
+  async ciStatus(repo: RepoRef, sha: string): Promise<CiStatus> {
+    const { data } = await this.api<GitLabPipeline[]>('GET', `${this.projectPath(repo)}/pipelines?sha=${encodeURIComponent(sha)}&order_by=id&sort=desc&per_page=50`);
+    const latest = new Map<string, GitLabPipeline>();
+    for (const pipeline of Array.isArray(data) ? data : []) {
+      const key = `${pipeline.source ?? 'unknown'}:${pipeline.ref}`;
+      if (!latest.has(key)) latest.set(key, pipeline);
+    }
+    for (const pipeline of await this.mergeRequestHeadPipelines(repo, sha)) {
+      if (![...latest.values()].some(item => item.id === pipeline.id)) latest.set(`head:${pipeline.id}`, pipeline);
+    }
+    const checks = [...latest.values()].map(pipeline => ({
+      name: `流水线 #${pipeline.id}（${pipeline.source ?? pipeline.ref}）`,
+      conclusion: pipelineConclusion(pipeline.status),
+      ...(pipeline.web_url ? { url: pipeline.web_url } : {}),
+    }));
+    const status = summarizeChecks(checks);
+    const previewUrl = status.state === 'success' ? await this.previewUrl(repo, sha) : undefined;
+    return previewUrl ? { ...status, previewUrl } : status;
+  }
+
+  /** 头提交为 sha 的打开 MR 的头流水线（合并结果流水线的提交是临时合并提交，按 sha 查不到） */
+  private async mergeRequestHeadPipelines(repo: RepoRef, sha: string): Promise<GitLabPipeline[]> {
+    const { data } = await this.api<Array<{ iid: number; sha: string; state: string }>>('GET', `${this.projectPath(repo)}/repository/commits/${encodeURIComponent(sha)}/merge_requests`);
+    const pipelines: GitLabPipeline[] = [];
+    for (const mr of (Array.isArray(data) ? data : []).filter(item => item.state === 'opened' && item.sha === sha)) {
+      const detail = await this.mergeRequest(repo, mr.iid);
+      if (detail.head_pipeline && detail.sha === sha) pipelines.push(detail.head_pipeline);
+    }
+    return pipelines;
+  }
+
+  /** 预览环境：该提交成功部署、名称含 preview 或 review 的环境地址；读不到时不影响 CI 结论 */
+  private async previewUrl(repo: RepoRef, sha: string): Promise<string | undefined> {
+    try {
+      const { data } = await this.api<Array<{ sha: string; status: string; environment?: { name: string; external_url?: string | null } }>>(
+        'GET', `${this.projectPath(repo)}/deployments?status=success&order_by=id&sort=desc&per_page=50`);
+      const hit = (Array.isArray(data) ? data : []).find(item => item.sha === sha && /preview|review/i.test(item.environment?.name ?? '') && item.environment?.external_url);
+      return hit?.environment?.external_url ?? undefined;
+    } catch {
+      return undefined;
+    }
+  }
+
+  /** 草稿转可审阅：去掉标题里的草稿前缀（GitLab 以标题前缀标记草稿）；已可审阅时不做任何事 */
+  async markReadyForReview(repo: RepoRef, pr: PullRequestState): Promise<void> {
+    if (!pr.draft) return;
+    const current = await this.mergeRequest(repo, pr.number);
+    if (!isDraft(current)) return;
+    let title = current.title;
+    while (DRAFT_TITLE.test(title)) title = title.replace(DRAFT_TITLE, '');
+    await this.api('PUT', `${this.projectPath(repo)}/merge_requests/${pr.number}`, { title: title || current.title });
+    if (isDraft(await this.mergeRequest(repo, pr.number))) throw new CodeHostError(422, `MR !${pr.number} 转为可审阅失败：GitLab 仍把它标为草稿`);
+  }
+
+  /**
+   * 带期望头提交合并（#100）：sha 与 MR 当前头提交不一致时 GitLab 返回 409，不会合并别的提交。
+   * GitLab 的合并方式（合并提交 / 半线性 / 快进）是项目设置，请求只能选是否压缩：squash → 压缩，merge → 不压缩；
+   * rebase 无法按请求选择，配置校验已拒绝。返回目标分支上的结果提交：合并提交，没有时为压缩提交，快进合并时为头提交。
+   */
+  async mergePullRequest(repo: RepoRef, number: number, expectedHeadSha: string, method: MergeMethod): Promise<{ sha: string }> {
+    if (method === 'rebase') throw new CodeHostError(422, 'GitLab 不支持按请求选择 rebase 合并，请在项目配置里改用 merge 或 squash，并在 GitLab 项目设置里选择合并方式');
+    let merged: GitLabMergeRequest;
+    try {
+      ({ data: merged } = await this.api<GitLabMergeRequest>('PUT', `${this.projectPath(repo)}/merge_requests/${number}/merge`, {
+        sha: expectedHeadSha, squash: method === 'squash',
+      }));
+    } catch (error) {
+      if (!(error instanceof CodeHostError)) throw error;
+      const reason = error.status === 409 ? '头提交已变化，GitLab 拒绝合并旧提交'
+        : error.status === 405 ? 'MR 当前不可合并（可能仍是草稿、流水线未通过、缺少审批或分支受保护）'
+        : error.status === 406 ? 'MR 有冲突，无法合并'
+        : error.status === 422 ? `GitLab 拒绝合并：${error.message}`
+        : undefined;
+      if (!reason || error.status === 401 || error.status === 403) throw error;
+      throw new CodeHostError(error.status, `合并 MR !${number} 失败：${reason}`);
+    }
+    // 合并通常同步完成；偶尔接口先返回、状态稍后才变为 merged，短暂等待后再确认
+    for (let attempt = 0; merged?.state !== 'merged' && attempt < 5; attempt++) {
+      await new Promise(resolve => setTimeout(resolve, 1_000));
+      merged = await this.mergeRequest(repo, number);
+    }
+    if (merged?.state !== 'merged') throw new CodeHostError(409, `合并 MR !${number} 失败：GitLab 没有完成合并（当前状态 ${merged?.state ?? '未知'}）`);
+    return { sha: mergedSha(merged) };
+  }
+
+  // —— 以下由 #101、#102 实现 ——
   listWorkflows(): Promise<WorkflowInfo[]> { return notYet('发布门禁', '#101'); }
   getWorkflowFile(): Promise<WorkflowFile | undefined> { return notYet('发布门禁', '#101'); }
   dispatchWorkflow(): Promise<void> { return notYet('发布门禁', '#101'); }
@@ -274,9 +387,17 @@ export class GitLabCodeHost implements CodeHost {
   }
 }
 
+/** GitLab 识别的草稿标题前缀 */
+const DRAFT_TITLE = /^\s*(draft:|\[draft\]|\(draft\)|draft\s*-)\s*/i;
+
 /** MR 是否为草稿：新版接口有 draft 字段，旧版为 work_in_progress，再旧的只看标题前缀 */
 function isDraft(mr: Pick<GitLabMergeRequest, 'draft' | 'work_in_progress' | 'title'>): boolean {
-  return mr.draft ?? mr.work_in_progress ?? /^(draft:|\[draft\]|\(draft\))/i.test(mr.title);
+  return mr.draft ?? mr.work_in_progress ?? DRAFT_TITLE.test(mr.title);
+}
+
+/** 已合并 MR 在目标分支上的结果提交：合并提交，没有时为压缩提交，快进合并时就是头提交 */
+function mergedSha(mr: Pick<GitLabMergeRequest, 'merge_commit_sha' | 'squash_commit_sha' | 'sha'>): string {
+  return mr.merge_commit_sha ?? mr.squash_commit_sha ?? mr.sha;
 }
 
 /** GitLab 项目的仓库配置（只取适配器需要的字段） */
