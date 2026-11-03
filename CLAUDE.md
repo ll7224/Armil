@@ -12,6 +12,7 @@
 - `pnpm center:token rotate`（吊销全部管理员令牌并生成新令牌，核心运行中也立即生效）
 - `pnpm worker join --core <Worker 入口> --code <加入码>` / `pnpm worker run`（在远端机器上加入核心、运行 Worker 守护进程；需要 Docker 与 Worker 镜像，不需要 Key；说明见 `docs/remote-workers.md`）
 - `pnpm desktop:dev` / `pnpm desktop:build`（macOS 指挥台，Tauri 2，需要 Rust 工具链；产物在 `desktop/src-tauri/target/release/bundle/macos/`）
+- `pnpm desktop:build` 的签名（`scripts/desktop-build.sh`，#138）：登录钥匙串里有「Apple Development」证书（免费 Apple ID 在 Xcode → 设置 → Accounts → Manage Certificates → + → Apple Development 生成）时按指纹用它签名，钥匙串按团队 ID 认偃师，重新构建后不再要求授权；没有时 ad-hoc 签名并提示；`APPLE_SIGNING_IDENTITY` 可覆盖
 - `pnpm build`（TypeScript 编译）
 - `pnpm probe:cli`（CLI 事件流解析与时间线探针）
 - `pnpm acceptance:preflight` / `acceptance:fault` / `acceptance:audit`（首期端到端验收：前置条件自检、在指定节点杀核心或容器、事后核对重复推送 / 发布与双重认领；手册见 `docs/acceptance/2026-10-23-first-phase.md`）
@@ -151,3 +152,4 @@
 - Codex Worker 每轮结束都开一条 `ab.chatgpt.com` 网络越界请求、阶段暂停 → Codex 默认向 `https://ab.chatgpt.com/otlp/v1/metrics` 上报 OTLP 指标（与插件同步是两回事；`analytics.enabled=false` 无效） → Worker 命令加 `-c otel.metrics_exporter="none"`，且必须放在 `exec` 之后（放在 `codex` 与 `exec` 之间不生效）；容器内用假 Responses 接口 + 只记录主机的代理验证一轮内除模型外没有外联。
 - 完整测试偶发卡住，从某个文件起后面的文件全都没有输出，单独重跑却都通过（#134） → node 测试运行器要等一个测试文件的子进程退出才输出它的结果（连已通过的也不输出），并按文件顺序输出，所以第一个「没输出」的文件就是卡住的那个。`remote-worker` 的测试环境各自注册 `t.after`，node 按注册顺序执行，最先注册的删临时目录跑在停守护进程之前；守护进程还在写 worktree 时删除报 `ENOTEMPTY`，这个收尾失败后其余收尾不再执行，留下的服务与定时器让进程无法退出 → 测试环境的收尾集中在一个 `t.after` 里按创建的倒序执行（先停进程、再关服务、最后删目录），单项失败也继续，删目录带 `maxRetries`；守护进程的 `stop()` 等运行中的尝试真正结束并断开隧道连接再返回。排查这类卡住：直接 `node --import tsx <文件>` 反复跑，同时挂 `--test-reporter=tap --test-reporter-destination=<文件>` 拿到失败详情，在文件末尾的 `after` 里打印 `process.getActiveResourcesInfo()` 看留下了什么。
 - 偃师里点「全部归档」没有任何反应，核心也没收到请求 → 确认用了 `window.confirm`，偃师（Tauri 2）在 macOS 的 WKWebView 里不弹系统对话框，`confirm` 直接按「取消」处理，`alert` 也不显示；纯函数测试覆盖不到 → 桌面端一律用界面内确认（按钮换成「确认 / 取消」，或第一次点击只说明后果、再点一次才执行），结果与错误写在界面上；`tests/desktop-native-dialogs.test.mjs` 禁止在 `desktop/src` 里调用 `confirm` / `alert` / `prompt`。
+- 想用自签名代码签名证书让偃师重新构建后不再要求钥匙串授权，结果第二次构建仍弹授权（#138） → 钥匙串条目除了信任的程序列表（按签名规则，自签名也能保持不变），还有分区列表 `partition_id`：带 Apple 团队 ID 的签名登记为 `teamid:<团队>`，没有团队 ID 的（ad-hoc、自签名）只能按每个构建的 `cdhash:` 登记，换构建就要重新授权 → 用带团队 ID 的证书签名（免费 Apple ID 在 Xcode 生成 Apple Development 即可）。排查时用 `security dump-keychain -a` 看该条目的 `partition_id` 一项（不加 `-d` 不会输出密钥值）。

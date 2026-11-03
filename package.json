@@ -18,7 +18,7 @@
     "acceptance:fault": "tsx scripts/acceptance/fault.ts",
     "acceptance:audit": "tsx scripts/acceptance/audit.ts",
     "desktop:dev": "pnpm --filter agent-os-desktop app:dev",
-    "desktop:build": "pnpm --filter agent-os-desktop app:build",
+    "desktop:build": "sh scripts/desktop-build.sh",
     "demo:server": "pnpm --filter agent-os-demo-server start",
     "demo:traffic": "pnpm --filter agent-os-demo-server traffic",
     "start:prod": "node dist/index.js",
