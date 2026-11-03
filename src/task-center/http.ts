@@ -8,7 +8,7 @@
 import { readFileSync } from 'node:fs';
 import { createServer, type IncomingMessage, type RequestListener, type Server, type ServerResponse } from 'node:http';
 import { createServer as createHttpsServer } from 'node:https';
-import { buildOpenApiDocument, RepositoryCheckSchema, ProjectInspectionSchema, ProjectSuggestionsDecisionSchema, ProjectPlanDecisionSchema, DiscussionPostSchema, WorkItemControlSchema, CandidateDecisionSchema, ClarificationAnswerSchema, EscalationDecisionSchema, GateDecisionSchema, NewWorkItemSchema, ThresholdConfirmSchema, MachineSettingsSchema } from './api-contract.js';
+import { buildOpenApiDocument, RepositoryCheckSchema, ProjectInspectionSchema, ProjectSuggestionsDecisionSchema, ProjectPlanDecisionSchema, DiscussionPostSchema, WorkItemControlSchema, CandidateDecisionSchema, ClarificationAnswerSchema, EscalationDecisionSchema, GateDecisionSchema, NewWorkItemSchema, ThresholdConfirmSchema, MachineSettingsSchema, WorkItemArchiveSchema } from './api-contract.js';
 import { WorkItemControlError } from './work-item-control.js';
 import type { TaskScheduler } from './scheduler.js';
 import { bearerToken, type AdminTokenStore } from './auth.js';
@@ -519,6 +519,11 @@ export function createTaskCenterHandler(deps: TaskCenterApiDeps): RequestListene
         return send(res, 201, workItemView(store.createWorkItem({ ...input, ...(requestedAgents ? { requestedAgents } : {}) }).id));
       }
       throw new HttpError(405, '不支持的请求方法');
+    }
+    if (path === '/api/v1/work-items/archive' && method === 'POST') {
+      const parsed = WorkItemArchiveSchema.safeParse(await readJson(req));
+      if (!parsed.success) throw new HttpError(400, `归档请求无效：${parsed.error.issues[0]?.message ?? ''}`);
+      return send(res, 200, store.archiveWorkItems(parsed.data.ids, parsed.data.archived, ADMIN_ACTOR));
     }
     const control = /^\/api\/v1\/work-items\/([^/]+)\/(retry|stop)$/.exec(path);
     if (control) {

@@ -35,6 +35,8 @@ export interface WorkItem {
   repairRounds?: number;
   stoppedAt?: string;
   stopReason?: string;
+  /** 归档时间：已结束的任务从看板收起；没有表示未归档 */
+  archivedAt?: string;
   pullRequest?: { number: number; url: string; headSha: string; mergedSha?: string; previewUrl?: string };
   /** 管理员批准的方案（产品产物 id） */
   approvedPlanId?: string;
@@ -101,7 +103,7 @@ export type TaskEvent =
   | { seq: number; type: 'project_discussion.updated'; payload: { message: ProjectDiscussionMessage } }
   | { seq:number; type:'project_plan.updated';payload:{plan:ProjectPlan} }
   | {seq:number;type:'project_suggestion.updated';payload:{suggestion:ProjectSuggestion}}
-  | { seq: number; type: 'escalation.updated' | 'gate.updated' | 'artifact.updated' | 'candidate.updated' | 'intake.updated' | 'work_item.controlled' | 'attempt.usage_alert' | 'setup.billing_changed'; payload: unknown };
+  | { seq: number; type: 'escalation.updated' | 'gate.updated' | 'artifact.updated' | 'candidate.updated' | 'intake.updated' | 'work_item.controlled' | 'work_item.archived' | 'attempt.usage_alert' | 'setup.billing_changed'; payload: unknown };
 
 /** 工作项讨论区的一条消息 */
 export interface DiscussionMessage {

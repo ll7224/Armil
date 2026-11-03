@@ -5,6 +5,7 @@
  * 放行板是整个界面唯一的反白区域，固定在底部，放的是这个任务当前等你决定的那件事；
  * 紧凑模式下只展示、不提供操作，避免在小窗口里误点。
  */
+import { isEnded } from '../archive.js';
 import { STAGE_LABELS } from '../board.js';
 import { ACTION_LABELS, CANDIDATE_ACTION_LABELS, CANDIDATE_ACTIONS, type Decision } from '../decisions.js';
 import { actorOf, type TimelineEntry } from '../timeline.js';
@@ -195,6 +196,7 @@ export function taskSheet(
         ${field('更新', esc(clock(detail.updatedAt)), true)}
       </dl>
       ${detail.stopReason ? `<p class="sheet-stop">${esc(detail.stopReason)}</p>` : ''}
+      ${isEnded(detail) ? `<div class="sheet-tools">${detail.archivedAt ? `<span class="flag">已归档 · ${esc(clock(detail.archivedAt))}</span>` : ''}<button type="button" class="btn-ghost" data-archive="${esc(detail.id)}" data-archived="${detail.archivedAt ? 'false' : 'true'}">${detail.archivedAt ? '取消归档' : '归档'}</button></div>` : ''}
     </header>
     <ol class="rail" aria-label="阶段">${stages.map(stage => stageCell(stage, current)).join('')}</ol>
     ${options.discussion ?? ''}

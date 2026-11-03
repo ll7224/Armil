@@ -836,6 +836,9 @@ export const MIGRATIONS: ReadonlyArray<{ version: number; sql: string }> = [
       );
     `,
   },
+
+  // 归档已结束的任务：只是从看板收起，不改变状态与清理计时；为空表示未归档
+  { version: 32, sql: `ALTER TABLE work_items ADD COLUMN archived_at TEXT;` },
 ];
 
 /** 当前代码期望的结构版本 */

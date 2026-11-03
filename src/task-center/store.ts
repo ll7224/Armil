@@ -78,6 +78,8 @@ export interface WorkItem {
   /** 被管理员停止或拒绝的时间与原因；据此关闭草稿 PR、按期删除远端分支 */
   stoppedAt?: string;
   stopReason?: string;
+  /** 归档时间：已结束的任务从看板收起；不改变状态与清理计时，重新进入执行时自动取消 */
+  archivedAt?: string;
   /** ISO 8601 时间 */
   createdAt: string;
   updatedAt: string;
@@ -555,7 +557,8 @@ export type TaskEvent =
   /** D20 时期的计费变更审计；D21 起不再产生，保留类型以读取历史事件 */
   | { seq: number; type: 'setup.billing_changed'; createdAt: string; payload: BillingChange }
   | { seq: number; type: 'attempt.usage_alert'; createdAt: string; payload: UsageAlert }
-  | { seq: number; type: 'attempt.machine'; createdAt: string; payload: AttemptMachineEvent };
+  | { seq: number; type: 'attempt.machine'; createdAt: string; payload: AttemptMachineEvent }
+  | { seq: number; type: 'work_item.archived'; createdAt: string; payload: { workItemId: string; archived: boolean; actor: string } };
 
 /**
  * 执行尝试在远端机器上的经过（D24）：派给机器、核心收下结果、或因失联 / 吊销 / 中止而作废。
@@ -635,6 +638,7 @@ function toWorkItem(row: Row): WorkItem {
     ...(row.ended_at != null ? { endedAt: row.ended_at as string } : {}),
     ...(row.stopped_at != null ? { stoppedAt: row.stopped_at as string } : {}),
     ...(row.stop_reason != null ? { stopReason: row.stop_reason as string } : {}),
+    ...(row.archived_at != null ? { archivedAt: row.archived_at as string } : {}),
     createdAt: row.created_at as string,
     updatedAt: row.updated_at as string,
   };
@@ -2659,10 +2663,14 @@ export class TaskStore {
     this.appendedInTransaction = true;
   }
 
-  /** 更新工作项状态并追加事件；进入终态时记下结束时间。必须在事务内调用 */
+  /**
+   * 更新工作项状态并追加事件；进入终态时记下结束时间。必须在事务内调用。
+   * 归档只适用于已结束的任务：重新进入执行（例如被重开）时同时取消归档，保证归档的任务一定已结束。
+   */
   private setWorkItemStatus(id: string, status: WorkItemStatus, at: string): void {
     const ended = status === 'completed' || status === 'failed' ? at : null;
-    this.db.prepare('UPDATE work_items SET status = ?, ended_at = ?, updated_at = ? WHERE id = ?').run(status, ended, at, id);
+    this.db.prepare(`UPDATE work_items SET status = ?, ended_at = ?, updated_at = ?,
+      archived_at = CASE WHEN ? IS NULL THEN NULL ELSE archived_at END WHERE id = ?`).run(status, ended, at, ended, id);
     this.appendEvent('work_item.updated', { workItem: this.getWorkItem(id)! }, at);
   }
 
@@ -2690,6 +2698,33 @@ export class TaskStore {
       if (recorded) this.appendEvent('attempt.usage_alert', alert, at);
     });
     return recorded;
+  }
+
+  /**
+   * 归档或取消归档已结束的任务（可以一次多个）。归档只是从看板收起：不改变状态、不影响清理与保留。
+   * 每个任务在同一事务内更新并追加 work_item.updated（看板据此收起）与 work_item.archived（时间线记下操作人）。
+   * @returns changed 为本次实际变化的任务；skipped 为没有变化的任务及原因（不存在、未结束、已是目标状态）
+   */
+  archiveWorkItems(ids: string[], archived: boolean, actor: string): { changed: WorkItem[]; skipped: Array<{ id: string; reason: string }> } {
+    const at = new Date(this.now()).toISOString();
+    const changed: WorkItem[] = [];
+    const skipped: Array<{ id: string; reason: string }> = [];
+    this.transaction(() => {
+      for (const id of [...new Set(ids)]) {
+        const item = this.getWorkItem(id);
+        if (!item) { skipped.push({ id, reason: '任务不存在' }); continue; }
+        if (item.status !== 'completed' && item.status !== 'failed') { skipped.push({ id, reason: '任务还没结束，不能归档' }); continue; }
+        if (Boolean(item.archivedAt) === archived) { skipped.push({ id, reason: archived ? '已经归档' : '没有归档' }); continue; }
+        const { changes } = this.db.prepare(`UPDATE work_items SET archived_at = ?, updated_at = ?
+          WHERE id = ? AND status IN ('completed', 'failed') AND (archived_at IS NULL) = ?`).run(archived ? at : null, at, id, archived ? 1 : 0);
+        if (changes !== 1) { skipped.push({ id, reason: '任务状态已变化，请刷新' }); continue; }
+        const updated = this.getWorkItem(id)!;
+        this.appendEvent('work_item.updated', { workItem: updated }, at);
+        this.appendEvent('work_item.archived', { workItemId: id, archived, actor }, at);
+        changed.push(updated);
+      }
+    });
+    return { changed, skipped };
   }
 
   /** 记录执行尝试在远端机器上的经过（只追加事件，不改阶段状态） */

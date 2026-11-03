@@ -3,7 +3,7 @@
  */
 import { AuthError } from './sse.js';
 import type { HistoryEvent } from './timeline.js';
-import type { ConnectionDiagnosticRequest, ConnectionDiagnosticResult, BoardItem, Discussion, DiscussionMessage, ProjectDiscussion, ProjectPlan, ProjectSuggestion, ProjectDiscussionMessage, Escalation, GateAction, GateApproval, IntakeReport, IssueCandidate, NewWorkItem, ProductArtifact, ProjectSummary, SetupChange, SetupSnapshot, Snapshot, WorkItemDetail, Machine, Machines, MachineSettings, JoinCode } from './types.js';
+import type { ConnectionDiagnosticRequest, ConnectionDiagnosticResult, BoardItem, Discussion, DiscussionMessage, ProjectDiscussion, ProjectPlan, ProjectSuggestion, ProjectDiscussionMessage, Escalation, GateAction, GateApproval, IntakeReport, IssueCandidate, NewWorkItem, ProductArtifact, ProjectSummary, SetupChange, SetupSnapshot, Snapshot, WorkItemDetail, WorkItem, Machine, Machines, MachineSettings, JoinCode } from './types.js';
 
 /** 待管理员处理的全部事项 */
 export interface PendingDecisions {
@@ -56,6 +56,11 @@ export class CoreClient {
   /** 检查仓库访问；GitLab 项目带上表单里的令牌（或环境变量名）与实例字段，都不填时核心用已配置的令牌 */
   checkRepository(url: string, gitlab: { token?: string; tokenEnv?: string; apiBaseUrl?: string; caFile?: string; baseBranch?: string; projectId?: string } = {}): Promise<{ ok: boolean; message: string; expiresAt?: string }> {
     return this.request('/api/v1/setup/check-repository', { method: 'POST', body: JSON.stringify({ url, ...gitlab }) });
+  }
+
+  /** 归档或取消归档已结束的任务（一次可以多个）；没变化的任务在 skipped 里给出原因 */
+  archiveWorkItems(ids: string[], archived: boolean): Promise<{ changed: WorkItem[]; skipped: Array<{ id: string; reason: string }> }> {
+    return this.request('/api/v1/work-items/archive', { method: 'POST', body: JSON.stringify({ ids, archived }) });
   }
 
   /** 远端机器（D24）：列表、生成加入码、修改设置、吊销 */

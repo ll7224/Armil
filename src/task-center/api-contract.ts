@@ -96,6 +96,7 @@ export const WorkItemSchema = z.object({
   endedAt: z.string().optional().describe('进入终态的时间；清理按它计时'),
   stoppedAt: z.string().optional().describe('被管理员停止或拒绝的时间；据此关闭草稿 PR、按期删除远端分支'),
   stopReason: z.string().optional(),
+  archivedAt: z.string().optional().describe('归档时间：已结束的任务从看板收起，不改变状态与清理；没有表示未归档'),
   createdAt: z.string(),
   updatedAt: z.string(),
 }).meta({ id: 'WorkItem' });
@@ -478,6 +479,8 @@ export const TaskEventSchema = z.discriminatedUnion('type', [
   z.object({seq:z.number().int(),type:z.literal('project_suggestion.updated'),createdAt:z.string(),payload:z.object({suggestion:ProjectSuggestionSchema})}),
   z.object({ seq: z.number().int(), type: z.literal('project_plan.updated'), createdAt: z.string(), payload: z.object({ plan:ProjectPlanSchema }) }),
   z.object({ seq: z.number().int(), type: z.literal('candidate.updated'), createdAt: z.string(), payload: z.object({ candidate: IssueCandidateSchema }) }),
+  z.object({ seq: z.number().int(), type: z.literal('work_item.archived'), createdAt: z.string(), payload: z.object({ workItemId: z.string(), archived: z.boolean(), actor: z.string() })
+    .describe('归档或取消归档已结束的任务；工作项本身的变化另见 work_item.updated') }),
   z.object({ seq: z.number().int(), type: z.literal('work_item.controlled'), createdAt: z.string(), payload: z.object({ workItemId: z.string(), stageId: z.string(), attempt: z.number().int(), action: z.enum(['retry', 'stop']), actor: z.string(), note: z.string().optional(), oldAgentId: z.string().optional(), newAgentId: z.string().optional(), route: z.object({provider:z.string(),model:z.string(),engine:z.string(),connectionId:z.string().optional()}).optional() }) }),
   z.object({ seq: z.number().int(), type: z.literal('intake.updated'), createdAt: z.string(), payload: z.object({ intake: IntakeStateSchema }) }),
   z.object({ seq: z.number().int(), type: z.literal('setup.billing_changed'), createdAt: z.string(), payload: z.object({
@@ -505,6 +508,18 @@ export const ResetEventSchema = z.object({
   reason: z.enum(['gap', 'ahead']).describe('gap：所需事件已被清理；ahead：序号超过核心的最新序号（数据库被重置）'),
   latestSeq: z.number().int(),
 }).meta({ id: 'ResetEvent' });
+
+/** 归档或取消归档已结束的任务（一次最多 500 个） */
+export const WorkItemArchiveSchema = z.object({
+  ids: z.array(z.string().min(1).max(100)).min(1).max(500),
+  archived: z.boolean().describe('true 归档，false 取消归档'),
+}).meta({ id: 'WorkItemArchive' });
+
+/** 归档结果：实际变化的任务，以及没有变化的任务与原因 */
+export const WorkItemArchiveResultSchema = z.object({
+  changed: z.array(WorkItemSchema),
+  skipped: z.array(z.object({ id: z.string(), reason: z.string() })),
+}).meta({ id: 'WorkItemArchiveResult' });
 
 /** 远端机器的设置（D24）：名称、最大并发与可执行的项目（null 或不填表示全部项目） */
 export const MachineSettingsSchema = z.object({
@@ -543,7 +558,7 @@ const SCHEMAS = [
   EscalationSchema, NetworkDenialSchema, EscalationDecisionSchema, GateApprovalSchema, GateDecisionSchema,
   ProductArtifactSchema, ClarificationAnswerSchema, CandidateScoreSchema, IssueCandidateSchema, CandidateDecisionSchema,
   IntakeStateSchema, IntakeReportSchema, ThresholdConfirmSchema, DiffSummarySchema, CleanupTaskSchema,
-  TaskEventSchema, WorkItemEventsSchema, ResetEventSchema, MachineSettingsSchema, MachineSchema, MachinesSchema, JoinCodeSchema,
+  TaskEventSchema, WorkItemEventsSchema, ResetEventSchema, MachineSettingsSchema, MachineSchema, MachinesSchema, JoinCodeSchema, WorkItemArchiveSchema, WorkItemArchiveResultSchema,
 ];
 
 /** OpenAPI 引用与常用响应片段的简写 */
@@ -554,7 +569,7 @@ const errors = {
   401: { description: '缺少或无效的管理员令牌', ...json('Error') },
 };
 
-const REQUEST_SCHEMAS = new Set<z.ZodType>([ProjectInspectionSchema,ProjectSuggestionsDecisionSchema,ProjectPlanDecisionSchema, ConnectionDiagnosticsSchema, DiscussionPostSchema, SetupChangeSchema, RepositoryCheckSchema, WorkItemControlSchema, NewWorkItemSchema, EscalationDecisionSchema, GateDecisionSchema, ClarificationAnswerSchema, CandidateDecisionSchema, ThresholdConfirmSchema, MachineSettingsSchema]);
+const REQUEST_SCHEMAS = new Set<z.ZodType>([ProjectInspectionSchema,ProjectSuggestionsDecisionSchema,ProjectPlanDecisionSchema, ConnectionDiagnosticsSchema, DiscussionPostSchema, SetupChangeSchema, RepositoryCheckSchema, WorkItemControlSchema, NewWorkItemSchema, EscalationDecisionSchema, GateDecisionSchema, ClarificationAnswerSchema, CandidateDecisionSchema, ThresholdConfirmSchema, MachineSettingsSchema, WorkItemArchiveSchema]);
 
 function componentSchemas(): Record<string, unknown> {
   // Requests are described as clients send them (defaults optional), responses as the core returns them.
@@ -752,6 +767,8 @@ export function buildOpenApiDocument(version: string): Record<string, unknown> {
           responses: { 200: { description: 'text/event-stream', content: { 'text/event-stream': { schema: { oneOf: [ref('TaskEvent'), ref('ResetEvent')] } } } }, 401: errors[401] },
         },
       },
+      '/api/v1/work-items/archive': { post: { summary: '归档或取消归档已结束的任务（只是从看板收起，不改变状态与清理）', requestBody: { required: true, ...json('WorkItemArchive') },
+        responses: { 200: { description: '实际变化与没有变化的任务', ...json('WorkItemArchiveResult') }, ...errors } } },
       '/api/v1/work-items': {
         get: {
           summary: '工作项列表',
