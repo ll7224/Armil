@@ -85,6 +85,13 @@ export class App {
   private tasksMode: 'list' | 'flow' = 'list';
   /** 任务列表底部的「已归档」区是否展开 */
   private showArchived = false;
+  /**
+   * 「全部归档」的界面内确认：点按钮后在槽位标题里换成「确认 / 取消」，再点确认才发请求。
+   * 偃师运行在 WKWebView 里，window.confirm / alert 不会弹出（confirm 直接视为取消），不能用。
+   */
+  private archiveConfirm?: BoardItem['status'];
+  /** 归档的结果或失败原因，显示在任务列表顶部；下一次操作或离开任务页时清除 */
+  private archiveNotice?: { message: string; error?: boolean };
   private project?: string;
   private selection?: Selection;
   /** 紧凑模式下是否正在看详情（单栏时列表与详情二选一） */
@@ -434,6 +441,8 @@ export class App {
 
   private setView(view: View): void {
     this.connectionDiagnostics.cancelAll();
+    this.archiveConfirm = undefined;
+    this.archiveNotice = undefined;
     this.view = view;
     this.stacked = false;
     this.leaveMachines();
@@ -636,15 +645,19 @@ export class App {
     const bays = TASK_BAYS.map(bay => {
       const strips = items.filter(item => item.status === bay.status).sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
       if (strips.length === 0) return '';
-      // 已结束的槽位可以一次收起
-      const bulk = bay.status === 'completed' || bay.status === 'failed'
-        ? `<button type="button" class="btn-ghost slot-action" data-archive-bay="${bay.status}" title="把这一栏的任务全部归档">全部归档</button>` : '';
+      // 已结束的槽位可以一次收起；先在标题里确认数量
+      const ended = bay.status === 'completed' || bay.status === 'failed';
+      const bulk = !ended ? ''
+        : this.archiveConfirm === bay.status
+          ? `<span class="slot-confirm" role="group" aria-label="确认归档">归档这 ${strips.length} 个？<button type="button" class="btn-ghost" data-archive-confirm="${bay.status}">确认归档</button><button type="button" class="btn-ghost" data-archive-cancel>取消</button></span>`
+          : `<button type="button" class="btn-ghost slot-action" data-archive-bay="${bay.status}" title="把这一栏的任务全部归档；归档只是收起，可随时恢复">全部归档</button>`;
       return `<section class="slot slot-${bay.status}"><h2 class="slot-title">${bay.title}<span class="count">${strips.length}</span>${bulk}</h2>${strips.map(strip).join('')}</section>`;
     }).join('');
     const shelf = archived.length
       ? `<section class="slot slot-archived"><h2 class="slot-title"><button type="button" class="slot-toggle" data-archived-toggle aria-expanded="${this.showArchived}">${this.showArchived ? '收起已归档' : '已归档'}<span class="count">${archived.length}</span></button></h2>${this.showArchived ? archived.map(strip).join('') : ''}</section>`
       : '';
-    return (bays || `<p class="empty-text">${this.project ? '这个项目' : ''}没有未归档的任务。</p>`) + shelf;
+    const notice = this.archiveNotice ? `<p class="archive-notice${this.archiveNotice.error ? ' is-error' : ''}" role="status">${esc(this.archiveNotice.message)}</p>` : '';
+    return notice + (bays || `<p class="empty-text">${this.project ? '这个项目' : ''}没有未归档的任务。</p>`) + shelf;
   }
 
   /** 流转视图：每个阶段一列（空列也保留，看得出流程的全貌），未结束的任务停在当前阶段；最后一列是最近结束的 */
@@ -1060,12 +1073,15 @@ export class App {
       return;
     }
     const revoke = hit<HTMLButtonElement>('[data-machine-revoke]');
-    if (revoke) return this.revokeMachine(revoke.dataset.machineRevoke!);
+    if (revoke) return this.revokeMachine(revoke);
     if (hit('[data-archived-toggle]')) { this.showArchived = !this.showArchived; return this.renderList(); }
     const archiveBay = hit<HTMLButtonElement>('[data-archive-bay]');
-    if (archiveBay) return this.archiveBay(archiveBay.dataset.archiveBay as BoardItem['status'], archiveBay);
+    if (archiveBay) { this.archiveConfirm = archiveBay.dataset.archiveBay as BoardItem['status']; this.archiveNotice = undefined; return this.renderList(); }
+    if (hit('[data-archive-cancel]')) { this.archiveConfirm = undefined; return this.renderList(); }
+    const archiveConfirm = hit<HTMLButtonElement>('[data-archive-confirm]');
+    if (archiveConfirm) return this.archiveBay(archiveConfirm.dataset.archiveConfirm as BoardItem['status'], archiveConfirm);
     const archiveOne = hit<HTMLButtonElement>('[data-archive]');
-    if (archiveOne) return this.archive([archiveOne.dataset.archive!], archiveOne.dataset.archived === 'true', archiveOne);
+    if (archiveOne) return this.archiveFromSheet(archiveOne);
     const projectChat = hit('[data-project-chat]');
     if (projectChat) return this.select({kind:'project',id:projectChat.dataset.projectChat!});
     const suggestionDecision=hit<HTMLButtonElement>('[data-suggestions-decision]');
@@ -1198,28 +1214,37 @@ export class App {
   }
 
   /**
-   * 归档或取消归档；结果随 SSE 的 work_item.updated 回到看板，这里只处理失败提示。
-   * @param button 操作期间禁用，失败时把原因写在它的 title 上并弹出提示
+   * 归档或取消归档；看板随 SSE 的 work_item.updated 更新，这里只给出结果说明。
+   * @param button 操作期间禁用
+   * @returns 结果说明（失败或部分没有变化时 error 为 true）
    */
-  private async archive(ids: string[], archived: boolean, button?: HTMLButtonElement): Promise<void> {
+  private async archive(ids: string[], archived: boolean, button?: HTMLButtonElement): Promise<{ message: string; error?: boolean }> {
+    const verb = archived ? '归档' : '取消归档';
     if (button) button.disabled = true;
     try {
       const { changed, skipped } = await this.client.archiveWorkItems(ids, archived);
-      if (changed.length === 0 && skipped.length) window.alert(`没有${archived ? '归档' : '取消归档'}任何任务：${skipped[0].reason}`);
+      if (skipped.length) return { message: `已${verb} ${changed.length} 个；${skipped.length} 个没有变化：${skipped[0].reason}`, error: changed.length === 0 };
+      return { message: `已${verb} ${changed.length} 个任务${archived ? '，可在底部「已归档」里恢复' : ''}` };
     } catch (error) {
-      window.alert(`${archived ? '归档' : '取消归档'}失败：${(error as Error).message}`);
+      return { message: `${verb}失败：${(error as Error).message}`, error: true };
     } finally {
       if (button) button.disabled = false;
     }
   }
 
-  /** 把某个已结束槽位（当前项目范围内）的任务全部归档，先确认数量 */
+  /** 「全部归档」确认后：归档该槽位（当前项目范围内）未归档的任务，结果显示在列表顶部 */
   private async archiveBay(status: BoardItem['status'], button: HTMLButtonElement): Promise<void> {
     const targets = archivableIn(this.visibleItems(), status);
-    if (targets.length === 0) return;
-    const label = status === 'completed' ? '已完成' : '已失败';
-    if (!window.confirm(`把「${label}」的 ${targets.length} 个任务全部归档？归档只是从看板收起，不改变任务状态，可以在「已归档」里随时恢复。`)) return;
-    await this.archive(targets.map(item => item.id), true, button);
+    this.archiveConfirm = undefined;
+    this.archiveNotice = targets.length ? await this.archive(targets.map(item => item.id), true, button) : { message: '这一栏没有可以归档的任务' };
+    this.renderList();
+  }
+
+  /** 任务详情里的「归档 / 取消归档」：失败原因写在按钮旁边 */
+  private async archiveFromSheet(button: HTMLButtonElement): Promise<void> {
+    const result = await this.archive([button.dataset.archive!], button.dataset.archived === 'true', button);
+    const note = button.parentElement?.querySelector<HTMLElement>('.sheet-tools-note');
+    if (note) { note.hidden = !result.error; note.textContent = result.error ? result.message : ''; }
   }
 
   /** 读取远端机器；只在「机器」页时重画 */
@@ -1261,9 +1286,19 @@ export class App {
     }
   }
 
-  private async revokeMachine(id: string): Promise<void> {
-    const machine = this.machinesData?.machines.find(item => item.id === id);
-    if (!window.confirm(`吊销「${machine?.name ?? id}」？凭证立即失效，正在执行的尝试作废并重新指派；已吊销的机器不能恢复。`)) return;
+  /**
+   * 吊销机器：第一次点击只把按钮换成「确认吊销」并说明后果，再点一次才吊销（不用 window.confirm，原因见 archiveConfirm）。
+   */
+  private async revokeMachine(button: HTMLButtonElement): Promise<void> {
+    const id = button.dataset.machineRevoke!;
+    if (button.dataset.armed !== 'true') {
+      button.dataset.armed = 'true';
+      button.textContent = '确认吊销';
+      const feedback = button.closest('form')?.querySelector<HTMLElement>('.setup-feedback');
+      if (feedback) { feedback.hidden = false; feedback.classList.add('is-error'); feedback.textContent = '再点一次「确认吊销」：凭证立即失效，正在执行的尝试作废并重新指派；已吊销的机器不能恢复。'; }
+      return;
+    }
+    button.disabled = true;
     try {
       await this.client.revokeMachine(id);
       this.machineFeedback = { message: '已吊销' };

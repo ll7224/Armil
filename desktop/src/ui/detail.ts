@@ -196,7 +196,7 @@ export function taskSheet(
         ${field('更新', esc(clock(detail.updatedAt)), true)}
       </dl>
       ${detail.stopReason ? `<p class="sheet-stop">${esc(detail.stopReason)}</p>` : ''}
-      ${isEnded(detail) ? `<div class="sheet-tools">${detail.archivedAt ? `<span class="flag">已归档 · ${esc(clock(detail.archivedAt))}</span>` : ''}<button type="button" class="btn-ghost" data-archive="${esc(detail.id)}" data-archived="${detail.archivedAt ? 'false' : 'true'}">${detail.archivedAt ? '取消归档' : '归档'}</button></div>` : ''}
+      ${isEnded(detail) ? `<div class="sheet-tools">${detail.archivedAt ? `<span class="flag">已归档 · ${esc(clock(detail.archivedAt))}</span>` : ''}<button type="button" class="btn-ghost" data-archive="${esc(detail.id)}" data-archived="${detail.archivedAt ? 'false' : 'true'}">${detail.archivedAt ? '取消归档' : '归档'}</button><span class="sheet-tools-note" role="status" hidden></span></div>` : ''}
     </header>
     <ol class="rail" aria-label="阶段">${stages.map(stage => stageCell(stage, current)).join('')}</ol>
     ${options.discussion ?? ''}
