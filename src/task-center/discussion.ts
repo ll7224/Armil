@@ -340,7 +340,7 @@ export class DiscussionService {
       }
       const history = (workItemId ? store.listDiscussion(workItemId) : store.listProjectDiscussion(project.id)).filter(message => message.seq <= admin.seq);
       const context = workItem ? workItemContext(store, workItem) : [`项目：${project.name}（${project.id}）`, `项目目标：${project.issues?.goal ?? '尚未单独配置，可与管理员澄清。'}`,
-        '当前工作项（仅本项目，最多最近 20 项）：', ...store.listWorkItems(project.id).slice(-20).map(item => `- ${item.title}：${item.status}`),
+        '当前工作项（仅本项目，最多最近 20 项）：', ...store.listWorkItems(project.id).filter(item => !item.archivedAt).slice(-20).map(item => `- ${item.title}：${item.status}`),
         ...store.listProjectPlans(project.id).slice(-3).map(plan=>`项目方案第${plan.version}版（${plan.status}）${plan.decisionNote?`：${plan.decisionNote}`:''}\n${plan.content}`)].join('\n');
       const text = await (this.deps.model ?? replyViaProxy)({
         agent, access: { token, anthropicBaseUrl: access.anthropicBaseUrl, openaiBaseUrl: access.openaiBaseUrl },

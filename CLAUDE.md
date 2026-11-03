@@ -50,7 +50,7 @@
 - `src/task-center/config.ts` — 任务中心配置：项目 `workspaceDir`（本机仓库）与 `repository` 至少配一个，缺本机路径时解析为 `managedSourcePath` 并标 `managedSource`；Zod 校验监听地址（非本机必须配 TLS）、数据目录、租约、全局/项目并发、阶段最大尝试次数、事件保留数与项目列表；厂商为 anthropic / openai / google，引擎 `gemini-cli` 原生搭配 google、`direct` 暂不支持 google（`DIRECT_PROVIDERS`），`smallModel` 用于 claude-code 与 gemini-cli；顶层 `connections` 定义 Agent 可复用的模型连接（厂商、地址、鉴权 `x-api-key` / `bearer` / `x-goog-api-key`、`apiKeyEnv`、固定请求头），Agent 用 `connectionId` 引用，校验引用与厂商一致；`pricing` 只是官方价格表、用于折算费用，`alerts` 设执行异常提醒阈值；`workerEntry` 开远端机器的 Worker 入口（非本机监听必须配 TLS，`publicUrl` 用于加入命令）；旧配置的 `budget`、`reservation`、项目 `subscriptionMetering`、连接 `pricing` / `billing` 解析时丢弃（D21）；加载时叠加数据目录下的桌面接入覆盖，`modelEnvironment` 只把桌面托管的 Key 交给模型路由、不注入进程环境（说明见 `docs/agent-connections.md`）
 - `src/task-center/setup.ts` / `setup-overrides.ts` — 桌面接入：在数据目录 `desktop-setup.json`（0600、原子写入）保存连接 / Agent / 项目覆盖与桌面填写的 Key，按 ID 合并进原配置、`null` 表示清除；按配置文件元数据 + 覆盖版本做乐观并发检查；Key 不回显；项目的本机仓库路径可留空（由核心自动克隆，覆盖层写 `null` 清除原路径）；已有任务或收录记录的项目不能改仓库与工作区（本机路径与自动克隆互换也算）；关闭 Issue 收录保留原规则；github.com 为 GitHub，其他 HTTPS 主机按 GitLab（项目令牌同样存为托管密钥，只交给代码平台适配器；GitLab 项目暂不能开 Issue 收录）；保存后须重启核心生效
 - `src/task-center/db.ts` — SQLite（`node:sqlite`）连接与只追加的编号迁移，迁移前自动 `VACUUM INTO` 备份
-- `src/task-center/store.ts` — 工作项、阶段任务与越界请求存储（批准后阶段重新就绪、拒绝后任务失败，决定早于暂停也能生效；CI / 测试失败按工作项累计修复轮次退回研发，达上限开 repair 请求；门禁审批按对象版本作废旧审批，批准 / 要求修改 / 拒绝 / 停止决定阶段去向；产品阶段只按当前尝试的产物决定去向，方案批准即完成阶段并记为工作项的已批准方案）：条件更新原子认领、续租、按持有者完成/失败并推进下一阶段；状态变更与事件同事务写入，提交后通知订阅者，提供一致性快照
+- `src/task-center/store.ts` — 工作项、阶段任务与越界请求存储（批准后阶段重新就绪、拒绝后任务失败，决定早于暂停也能生效；CI / 测试失败按工作项累计修复轮次退回研发，达上限开 repair 请求；门禁审批按对象版本作废旧审批，批准 / 要求修改 / 拒绝 / 停止决定阶段去向；产品阶段只按当前尝试的产物决定去向，方案批准即完成阶段并记为工作项的已批准方案）：条件更新原子认领、续租、按持有者完成/失败并推进下一阶段；`archiveWorkItems` 归档 / 取消归档已结束的任务（v32 `archived_at`，只是从看板收起，不改变状态与清理计时；重新进入执行时自动取消归档；事件 `work_item.updated` + `work_item.archived`，接口 `POST /api/v1/work-items/archive`）；状态变更与事件同事务写入，提交后通知订阅者，提供一致性快照
 - `src/task-center/templates.ts` — 内置阶段模板（开发：（含糊时先产品）研发 → 交付 → CI 核对 → 测试 → 合并门禁 → 发布门禁 / 产品分析 / 独立测试）；未指定模板的任务先只有「分类」阶段
 - `src/task-center/product.ts` — 产品阶段：解析产品 Agent 输出的方案块 / 澄清块，存为带版本的产物；澄清按 grilling 的规则提问（事实自己查、每轮只问前提已确定的问题），每题可带 2～4 个单选选项与推荐项（「选项：」「推荐：」两行，格式不对的题退回为自己填写，#120），回答来源（采纳推荐 / 选项 / 自己填写）由核心按内容判断并写进下一轮提示词；方案开方案审核（对象版本 = 版本号 + 内容摘要）、澄清等桌面端作答，阶段都停在待人处理、不占并发；`ProductFlowExecutor` 包装执行器，为各阶段补充已批准的方案、澄清问答与修改意见
 - `src/task-center/executor.ts` — 阶段执行器：经 `runCli` 执行，含回放 Claude 事件流的模拟 CLI；`inspectInterrupted` 判定中断的尝试应重跑、回填还是待人处理（有副作用的执行器默认待人处理）
@@ -109,6 +109,7 @@
 - `desktop/src/deep-link.ts` — 深链接：解析 `agent-os://task/<id>`（只认 task、id 只允许字母数字与连字符），冷启动用 `getCurrent`、运行中用 `onOpenUrl`
 - `desktop/src/decisions.ts` — 「需要我决定」条目：待作答澄清、待定门禁审批（方案 / 合并 / 发布）、越界请求，以及各门禁可用的决定；建议区候选（批准开发 / 拒绝 / 要求重评）排在其后
 - `desktop/src/agent-choice.ts` — 新建任务时按阶段能力指定执行 Agent 的纯函数：按任务类型只列会经过的阶段能力，读出表单选择
+- `desktop/src/archive.ts` — 归档（纯函数）：已结束（完成 / 失败）的任务可以收起；任务列表与流转视图不显示已归档的，任务列表底部「已归档」区可展开查看，已结束的槽位有「全部归档」，任务详情可归档 / 取消归档；⌘K 仍能搜到（标「已归档」）
 - `desktop/src/timeline.ts` — 任务时间线纯函数：对比同一实体的前后版本，把事件历史整理成「谁、何时、做了什么」的批注（阶段认领 / 完成 / 失败 / 待人处理、门禁与越界请求的开出与决定、方案与澄清）
 - 任务时间线接口返回最近 2000 条事件并按序号升序排列；较早记录被清理或超出本次加载范围时，`truncated` 为 true，桌面端显示提示。
 - `desktop/src/inbox.ts` — 待我决定的分组纯函数：门禁 → 越界请求 → 待澄清 → 执行受阻（待人处理却没有可作出的决定）→ 影子模式 → 建议区

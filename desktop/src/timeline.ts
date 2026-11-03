@@ -21,6 +21,7 @@ export type HistoryEvent =
   | { seq: number; createdAt: string; type: 'attempt.usage_alert'; payload: { workItemId?: string; stageId: string; attempt: number; costUsd: number; tokens: number; unpricedCalls: number; reason: string } }
   | { seq: number; createdAt: string; type: 'work_item.controlled'; payload: { workItemId: string; stageId: string; attempt: number; action: 'retry' | 'stop'; actor: string; note?: string; oldAgentId?: string; newAgentId?: string; route?: { provider: string; model: string; engine: string; connectionId?: string } } }
   | { seq: number; createdAt: string; type: 'candidate.updated'; payload: { candidate: { repo: string; number: number; status: string } } }
+  | { seq: number; createdAt: string; type: 'work_item.archived'; payload: { workItemId: string; archived: boolean; actor: string } }
   | { seq: number; createdAt: string; type: 'attempt.machine'; payload: { workItemId: string; stageId: string; attempt: number; machineId: string; machineName: string; action: 'assigned' | 'result' | 'voided'; reason?: string } };
 
 /**
@@ -175,6 +176,9 @@ export function buildTimeline(events: HistoryEvent[]): TimelineEntry[] {
           detail: `${event.payload.reason}。执行未中止，可能卡在循环里，请查看日志。` });
         break;
       }
+      case 'work_item.archived':
+        push(event, { actor: person(event.payload.actor), tone: 'quiet', text: event.payload.archived ? '归档了任务' : '取消了归档' });
+        break;
       case 'attempt.machine': {
         // 远端机器（D24）：派给哪台机器、何时交回结果、为什么作废
         const stage = stages.get(event.payload.stageId);

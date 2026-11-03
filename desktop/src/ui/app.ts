@@ -25,6 +25,7 @@ import { ICONS } from './icons.js';
 import { navCost, usagePanel } from './usage.js';
 import { inboxStrip, miniStrip, taskStrip } from './strips.js';
 import { machineList, machineSheet, readMachineForm } from './machines.js';
+import { archivableIn, splitArchived } from '../archive.js';
 import { isGitlabUrl, modelRefOptions, setupList, setupSheet, suggestProviderName, type SetupKind } from './setup.js';
 import { ENGINE_PROVIDER, PROVIDER_ENGINE, SMALL_MODEL_ENGINES, type CliEngine } from '../engines.js';
 import { discussionLog, discussionSection } from './discussion.js';
@@ -82,6 +83,8 @@ export class App {
   private connection: ConnectionState = { kind: 'connecting' };
   private view: View = 'inbox';
   private tasksMode: 'list' | 'flow' = 'list';
+  /** 任务列表底部的「已归档」区是否展开 */
+  private showArchived = false;
   private project?: string;
   private selection?: Selection;
   /** 紧凑模式下是否正在看详情（单栏时列表与详情二选一） */
@@ -617,20 +620,31 @@ export class App {
     }).join('');
   }
 
+  /** 当前项目范围内的任务，按归档拆开；看板与流转视图只显示 active */
+  private scopedItems(): { active: BoardItem[]; archived: BoardItem[] } {
+    return splitArchived([...this.board.items.values()].filter(item => !this.project || item.projectId === this.project));
+  }
+
   private visibleItems(): BoardItem[] {
-    return [...this.board.items.values()].filter(item => !this.project || item.projectId === this.project);
+    return this.scopedItems().active;
   }
 
   private tasksHtml(): string {
-    const items = this.visibleItems();
-    if (items.length === 0) return this.emptyTasks();
-    return TASK_BAYS.map(bay => {
+    const { active: items, archived } = this.scopedItems();
+    if (items.length === 0 && archived.length === 0) return this.emptyTasks();
+    const strip = (item: BoardItem) => taskStrip(item, this.projectName(item.projectId), { selected: this.selectedKey() === `task:${item.id}` });
+    const bays = TASK_BAYS.map(bay => {
       const strips = items.filter(item => item.status === bay.status).sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
       if (strips.length === 0) return '';
-      return `<section class="slot slot-${bay.status}"><h2 class="slot-title">${bay.title}<span class="count">${strips.length}</span></h2>${
-        strips.map(item => taskStrip(item, this.projectName(item.projectId), { selected: this.selectedKey() === `task:${item.id}` })).join('')
-      }</section>`;
+      // 已结束的槽位可以一次收起
+      const bulk = bay.status === 'completed' || bay.status === 'failed'
+        ? `<button type="button" class="btn-ghost slot-action" data-archive-bay="${bay.status}" title="把这一栏的任务全部归档">全部归档</button>` : '';
+      return `<section class="slot slot-${bay.status}"><h2 class="slot-title">${bay.title}<span class="count">${strips.length}</span>${bulk}</h2>${strips.map(strip).join('')}</section>`;
     }).join('');
+    const shelf = archived.length
+      ? `<section class="slot slot-archived"><h2 class="slot-title"><button type="button" class="slot-toggle" data-archived-toggle aria-expanded="${this.showArchived}">${this.showArchived ? '收起已归档' : '已归档'}<span class="count">${archived.length}</span></button></h2>${this.showArchived ? archived.map(strip).join('') : ''}</section>`
+      : '';
+    return (bays || `<p class="empty-text">${this.project ? '这个项目' : ''}没有未归档的任务。</p>`) + shelf;
   }
 
   /** 流转视图：每个阶段一列（空列也保留，看得出流程的全貌），未结束的任务停在当前阶段；最后一列是最近结束的 */
@@ -1047,6 +1061,11 @@ export class App {
     }
     const revoke = hit<HTMLButtonElement>('[data-machine-revoke]');
     if (revoke) return this.revokeMachine(revoke.dataset.machineRevoke!);
+    if (hit('[data-archived-toggle]')) { this.showArchived = !this.showArchived; return this.renderList(); }
+    const archiveBay = hit<HTMLButtonElement>('[data-archive-bay]');
+    if (archiveBay) return this.archiveBay(archiveBay.dataset.archiveBay as BoardItem['status'], archiveBay);
+    const archiveOne = hit<HTMLButtonElement>('[data-archive]');
+    if (archiveOne) return this.archive([archiveOne.dataset.archive!], archiveOne.dataset.archived === 'true', archiveOne);
     const projectChat = hit('[data-project-chat]');
     if (projectChat) return this.select({kind:'project',id:projectChat.dataset.projectChat!});
     const suggestionDecision=hit<HTMLButtonElement>('[data-suggestions-decision]');
@@ -1176,6 +1195,31 @@ export class App {
     if (form.matches('[data-inspection-form]')) return this.inspectProject(form);
     if (form.matches('[data-discussion-form]')) return this.sendDiscussion(form);
     if (form.matches('[data-plate]') && form.dataset.plate!.startsWith('clarification:')) return this.decide(form.dataset.plate!, 'answer', form);
+  }
+
+  /**
+   * 归档或取消归档；结果随 SSE 的 work_item.updated 回到看板，这里只处理失败提示。
+   * @param button 操作期间禁用，失败时把原因写在它的 title 上并弹出提示
+   */
+  private async archive(ids: string[], archived: boolean, button?: HTMLButtonElement): Promise<void> {
+    if (button) button.disabled = true;
+    try {
+      const { changed, skipped } = await this.client.archiveWorkItems(ids, archived);
+      if (changed.length === 0 && skipped.length) window.alert(`没有${archived ? '归档' : '取消归档'}任何任务：${skipped[0].reason}`);
+    } catch (error) {
+      window.alert(`${archived ? '归档' : '取消归档'}失败：${(error as Error).message}`);
+    } finally {
+      if (button) button.disabled = false;
+    }
+  }
+
+  /** 把某个已结束槽位（当前项目范围内）的任务全部归档，先确认数量 */
+  private async archiveBay(status: BoardItem['status'], button: HTMLButtonElement): Promise<void> {
+    const targets = archivableIn(this.visibleItems(), status);
+    if (targets.length === 0) return;
+    const label = status === 'completed' ? '已完成' : '已失败';
+    if (!window.confirm(`把「${label}」的 ${targets.length} 个任务全部归档？归档只是从看板收起，不改变任务状态，可以在「已归档」里随时恢复。`)) return;
+    await this.archive(targets.map(item => item.id), true, button);
   }
 
   /** 读取远端机器；只在「机器」页时重画 */
@@ -1558,7 +1602,7 @@ export class App {
         .filter(item => !q || item.title.toLowerCase().includes(q) || callsign(item.id).toLowerCase().includes(q) || this.projectName(item.projectId).toLowerCase().includes(q))
         .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt))
         .slice(0, 12)
-        .map(item => ({ key: `task:${item.id}`, label: item.title, hint: `${callsign(item.id)} · ${STATUS_NAMES[item.status]}` }));
+        .map(item => ({ key: `task:${item.id}`, label: item.title, hint: `${callsign(item.id)} · ${STATUS_NAMES[item.status]}${item.archivedAt ? ' · 已归档' : ''}` }));
       const rows = [...views.filter(v => !q || v.label.includes(q)), ...tasks];
       list.innerHTML = rows.length
         ? rows.map((row, i) => `<li><button type="button" class="palette-row${i === 0 ? ' is-first' : ''}" data-jump="${esc(row.key)}"><span>${esc(row.label)}</span><span class="hint">${esc(row.hint)}</span></button></li>`).join('')
