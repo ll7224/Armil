@@ -23,6 +23,7 @@ import { MergeGateExecutor } from './merge-gate.js';
 import { ReleaseGateExecutor } from './release-gate.js';
 import { DockerStageExecutor, readStageLog } from './docker-executor.js';
 import { MachineStore } from './machines.js';
+import { SharedCliSlots } from '../cli/shared-slots.js';
 import { PlacedCliExecutor, RemoteStageExecutor } from './remote-executor.js';
 import { createWorkerEntryServer } from './worker-entry.js';
 import { GitRepoReader, GitWorkspaces } from './git-workspace.js';
@@ -142,6 +143,14 @@ const coreSteps = {
 const executor = new ProductFlowExecutor(store, new RoutingExecutor({ direct: new DirectStageExecutor(), cli: cliExecutor, core: coreSteps }));
 if (config.agents.length === 0) console.warn('[task-center] 未配置任何 Agent，所有阶段都会停在「没有合适 Agent」');
 
+/**
+ * 与同机旧飞书进程共享的 CLI 额度（#114）：只在 Docker 执行器下启用（模拟执行器不跑真实 CLI）。
+ */
+const cliSlots = config.executor === 'docker' && config.concurrency.sharedCli
+  ? new SharedCliSlots({ owner: 'task-center', limit: config.concurrency.sharedCli.limit, ...(config.concurrency.sharedCli.dir ? { dir: config.concurrency.sharedCli.dir } : {}) })
+  : undefined;
+if (cliSlots) console.log(`[task-center] 与飞书进程共享 CLI 并发额度：上限 ${cliSlots.limit}，目录 ${cliSlots.dir}`);
+
 let discussion: DiscussionService | undefined;
 const scheduler = new TaskScheduler(store, executor, config.projects, {
   owner,
@@ -150,6 +159,7 @@ const scheduler = new TaskScheduler(store, executor, config.projects, {
   // 有在线的远端机器时，本机 Docker 不可用也不妨碍 CLI 阶段（会派给远端）
   engineUnavailable: engine => (engine === 'direct' || engine === 'core' || remote?.anyOnline() ? undefined : dockerUnavailable),
   ...(remote ? { machines: remote } : {}),
+  ...(cliSlots ? { cliSlots } : {}),
   leaseMs: config.leaseMs,
   pollIntervalMs: config.pollIntervalMs,
   globalConcurrency: config.concurrency.global,

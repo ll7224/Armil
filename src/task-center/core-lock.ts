@@ -5,8 +5,6 @@
  * 同机只有在旧进程已退出后才能接管；不能仅因心跳超时接管仍存活的进程。
  * pid 仍存在但启动标识不同，说明该 pid 已被无关进程复用（重启电脑、容器内固定 PID 1），视为旧核心已退出。
  */
-import { execFileSync } from 'node:child_process';
-import { readFileSync } from 'node:fs';
 import { hostname } from 'node:os';
 import type { DatabaseSync } from 'node:sqlite';
 
@@ -21,37 +19,10 @@ interface LockRow {
   heartbeat_at: number;
 }
 
-/** 用 signal 0 探测进程是否存在；EPERM 表示进程存在但属于其他用户 */
-function processAlive(pid: number): boolean {
-  try {
-    process.kill(pid, 0);
-    return true;
-  } catch (error) {
-    return (error as NodeJS.ErrnoException).code === 'EPERM';
-  }
-}
+import { processAlive, processStartedAt } from '../core/process-identity.js';
 
-/**
- * 读取进程启动标识；进程不存在或无法读取时返回 undefined。
- * Linux 用「开机 id + /proc/<pid>/stat 的启动时刻」，重启电脑或换容器都会变化；其他平台用 ps 的启动时间（秒级）。
- */
-export function processStartedAt(pid: number): string | undefined {
-  try {
-    if (process.platform === 'linux') {
-      const stat = readFileSync(`/proc/${pid}/stat`, 'utf8');
-      // 第 2 个字段是可能含空格与括号的进程名，从最后一个 ')' 之后按空格切分，第 22 个字段 starttime 位于其中第 20 个
-      const starttime = stat.slice(stat.lastIndexOf(')') + 2).split(' ')[19];
-      const bootId = readFileSync('/proc/sys/kernel/random/boot_id', 'utf8').trim();
-      return starttime ? `${bootId}:${starttime}` : undefined;
-    }
-    const started = execFileSync('ps', ['-o', 'lstart=', '-p', String(pid)], {
-      encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'], timeout: 2000, env: { ...process.env, LC_ALL: 'C' },
-    }).trim();
-    return started || undefined;
-  } catch {
-    return undefined;
-  }
-}
+/** 兼容旧的导入位置 */
+export { processAlive, processStartedAt };
 
 /**
  * 保证一个数据库只有一个调度核心。正因为只能有一个持有者，
