@@ -42,6 +42,8 @@
 - `src/cli/registry.ts` — CLI 引擎注册中心：管理与分发支持的 AI CLI 适配器实例
 - `src/cli/runner.ts` — 通用进程执行引擎：管理 CLI 进程生命周期、行流式读取、超时控制与进程树强杀
 - `src/cli/spawn-cli.ts` — 跨平台进程启动与终止：处理 POSIX / Windows 差异（Windows 下 `taskkill /t /f` 杀进程树）
+- `src/cli/shared-slots.ts` — 跨进程 CLI 额度（#114）：旧飞书进程与任务中心同机时合计不超过同一个上限；共享目录（缺省 `~/.agent-os/cli-slots`）里每个额度一个 `slot-<n>.json`，O_EXCL 原子创建即占用、删除即释放，持有进程已退出（pid 不在或启动标识对不上）时任一进程可收回（先改名为墓碑再核对内容，避免误收回）；飞书进程由 `AGENT_OS_SHARED_CLI_LIMIT` / `AGENT_OS_SHARED_CLI_DIR` 启用（`cli-execution.ts` 与定时任务执行器在调用 CLI 前占额度、满时排队），任务中心由 `concurrency.sharedCli` 启用（调度器只对本机执行的 CLI 阶段 `tryAcquire`，满时阶段停在就绪并写明谁占着额度）；不配置时行为不变
+- `src/core/process-identity.ts` — 进程身份：`processAlive` + `processStartedAt`（Linux 开机 id + 启动时刻，其他平台 `ps` 启动时间），单核心锁与 CLI 额度共用
 - `src/cli/claude-adapter.ts` — Claude Code 适配器：组装 `-p stream-json` 参数，解析工具调用与用量
 - `src/cli/codex-adapter.ts` — OpenAI Codex 适配器：组装 `exec --json` 参数，解析 thread 与 action 事件
 - `src/cli/gemini-parser.ts` — Gemini CLI `stream-json` 事件解析（有状态：累积增量回复，result 时取最后一次工具调用之后的文本为总结；warning 级 error 忽略），只供任务中心 Worker 使用

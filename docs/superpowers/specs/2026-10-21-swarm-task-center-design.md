@@ -92,6 +92,8 @@ Agent 定义 = `角色 + 引擎 + 厂商 + 模型`，按角色选择引擎（例
 ### D3 进程关系
 同一仓库、两个独立进程：新增任务中心入口（如 `src/task-center/main.ts`，`pnpm start:center`），启动不依赖飞书凭证，复用 `src/cli/` 与 `src/app/cli-execution.ts`；旧飞书进程不改动。两者各自管理并发，同机运行时 CLI 总并发为两者之和，首版不做跨进程全局限流。后续以桌面端/任务中心为主线。
 
+> 增补（#114）：可选的跨进程 CLI 额度。两边配置同一个共享目录与上限后（任务中心 `concurrency.sharedCli`，飞书进程环境变量 `AGENT_OS_SHARED_CLI_LIMIT` / `AGENT_OS_SHARED_CLI_DIR`），每次本机 CLI 执行先以原子创建额度文件占一个额度，结束删除；持有进程已退出（pid 不在或被复用）的额度由任一进程收回。只计本机执行的 CLI（飞书进程的会话与定时任务、任务中心本机 Worker），核心步骤、direct 引擎与远端机器不计。不配置时行为不变。
+
 ### D4 代码推送
 Worker 只在挂载的 worktree 内本地提交，容器内无 GitHub 凭证、无法访问 github.com。阶段结束或 Agent 调用「提交产物」时，核心检查新增提交（越界路径、敏感文件、疑似密钥），通过后用 **GitHub App** 安装令牌推送分支并创建/更新草稿 PR，外部操作业务键为 `工作项ID + 阶段尝试`。检查不通过即暂停并发起越界请求。**改动 `.github/workflows/` 等 CI 配置一律需要人工批准。**
 

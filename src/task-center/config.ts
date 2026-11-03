@@ -435,7 +435,19 @@ const TaskCenterConfigSchema = z.object({
   /** 认领租约时长（毫秒），每 1/3 周期续租一次 */
   leaseMs: z.number().int().min(1_000).default(90_000),
   /** 全局同时执行的阶段数上限 */
-  concurrency: z.object({ global: z.number().int().min(1).default(2) }).default({}),
+  concurrency: z.object({
+    global: z.number().int().min(1).default(2),
+    /**
+     * 与同机的旧飞书进程共享 CLI 并发额度（#114）：本机 Worker 与飞书进程的 CLI 合计不超过 limit。
+     * 飞书进程用环境变量 AGENT_OS_SHARED_CLI_LIMIT（与 AGENT_OS_SHARED_CLI_DIR）配置同一个值；未配置时两边各自管理。
+     * 只计本机执行的 CLI 阶段，交付、CI 等核心步骤、direct 引擎与派给远端机器的阶段不占额度。
+     */
+    sharedCli: z.object({
+      limit: z.number().int().min(1).max(64),
+      /** 共享目录，缺省 ~/.agent-os/cli-slots；两个进程必须相同 */
+      dir: z.string().min(1).optional(),
+    }).optional(),
+  }).default({}),
   /** 单个阶段最多被认领的次数，超过后中断不再自动重试 */
   maxStageAttempts: z.number().int().min(1).default(3),
   /** 测试 / CI 失败后自动退回研发的上限（按工作项累计）；超过后转人工 */

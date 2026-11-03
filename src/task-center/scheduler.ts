@@ -12,6 +12,7 @@ import type { AgentConfig, AgentEngine, ProjectConfig } from './config.js';
 import type { ModelAccess, StageExecutor, StopReason } from './executor.js';
 import type { ModelAccessRegistry } from './model-proxy.js';
 import type { StageTask, TaskStore } from './store.js';
+import type { CliSlot, SharedCliSlots } from '../cli/shared-slots.js';
 
 export interface SchedulerOptions {
   /** 本核心实例 id，作为认领持有者写入数据库 */
@@ -49,6 +50,8 @@ export interface SchedulerOptions {
   onError?: (error: unknown) => void;
   /** 远端机器（D24）：CLI 阶段优先派给有空位的远端机器，本机的全局并发上限只限制本机执行 */
   machines?: MachinePlacement;
+  /** 与同机其他进程（旧飞书进程）共享的 CLI 额度（#114）：本机执行的 CLI 阶段先占额度，满了就等待 */
+  cliSlots?: Pick<SharedCliSlots, 'tryAcquire' | 'describe'>;
 }
 
 /** 调度器向远端机器池要的能力 */
@@ -61,6 +64,12 @@ export interface MachinePlacement {
   canTake(projectId: string): boolean;
   /** 本机能否执行 CLI 阶段（例如本机 Docker 不可用时为 false） */
   localReady(): boolean;
+}
+
+/** 阶段在哪执行：派给远端机器，或在本机执行（本机 CLI 阶段附带占用的共享额度） */
+interface Placement {
+  machineId?: string;
+  slot?: CliSlot;
 }
 
 /** 在 Worker 中运行、可以派给远端机器的引擎 */
@@ -94,6 +103,8 @@ interface Run {
   lastActivity: number;
   /** 派给的远端机器；未设置时在本机执行，占本机的全局并发 */
   machineId?: string;
+  /** 本机 CLI 阶段占用的共享额度，执行结束时释放 */
+  slot?: CliSlot;
 }
 
 /** 项目未配置时间限制时的默认值（与配置默认值一致） */
@@ -302,7 +313,7 @@ export class TaskScheduler {
       if (!this.localSlotFree() && !this.projects.some(project => this.options.machines?.canTake(project.id))) return;
       const claimed = this.claimFromNextProject();
       if (!claimed) return;
-      this.launch(claimed.stage, claimed.agent, 'run', claimed.machineId);
+      this.launch(claimed.stage, claimed.agent, 'run', claimed.placement);
     }
   }
 
@@ -317,14 +328,30 @@ export class TaskScheduler {
    * 认领前确定在哪执行：CLI 阶段优先派给远端机器（D24），其次本机；其他引擎只在本机执行。
    * @returns 'local'、机器 id（已占用该机器的一个位置），或 undefined（现在没有地方执行）
    */
-  private place(projectId: string, engine: AgentEngine, stageId: string): string | undefined {
+  private place(projectId: string, engine: AgentEngine, stageId: string): Placement | undefined {
     const machines = this.options.machines;
     if (machines && isCliEngine(engine)) {
       const machineId = machines.reserve(projectId, stageId);
-      if (machineId) return machineId;
+      if (machineId) return { machineId };
       if (!machines.localReady()) return undefined;
     }
-    return this.localSlotFree() ? 'local' : undefined;
+    if (!this.localSlotFree()) return undefined;
+    // 本机执行的 CLI 阶段还要占与飞书进程共享的额度（#114）；核心步骤与 direct 不占
+    if (this.options.cliSlots && isCliEngine(engine)) {
+      const slot = this.options.cliSlots.tryAcquire(`任务中心阶段 ${stageId}`);
+      if (!slot) {
+        this.store.setWaitingReason(stageId, this.options.cliSlots.describe());
+        return undefined;
+      }
+      return { slot };
+    }
+    return {};
+  }
+
+  /** 认领失败时退回 place 占用的机器位置或共享额度 */
+  private unplace(stageId: string, placement: Placement): void {
+    if (placement.machineId) this.options.machines?.release(stageId);
+    placement.slot?.release();
   }
 
   /** 现在是否还可能为该项目执行任何阶段；都不可能时不必逐个查看就绪阶段 */
@@ -338,7 +365,7 @@ export class TaskScheduler {
    * - 没有合格 Agent → 把原因写到阶段上（看板可见），继续看下一个阶段；
    * - 合格 Agent 都忙 → 跳过，等待空闲。
    */
-  private claimFromNextProject(): { stage: StageTask; agent: AgentConfig; machineId?: string } | undefined {
+  private claimFromNextProject(): { stage: StageTask; agent: AgentConfig; placement: Placement } | undefined {
     const { owner, leaseMs, agents } = this.options;
     const agentLoad = this.agentLoad();
     for (let offset = 0; offset < this.projects.length; offset++) {
@@ -362,8 +389,8 @@ export class TaskScheduler {
           const placement = this.place(project.id, chosen.engine, ready.id);
           if (!placement) continue;
           const stage = this.store.claimStage(ready.id, owner, leaseMs, chosen.id, { engine: chosen.engine, provider: chosen.provider, model: chosen.model, ...(chosen.connectionId ? { connectionId: chosen.connectionId } : {}) });
-          if (stage) { this.nextProject = index + 1; return { stage, agent: chosen, ...(placement !== 'local' ? { machineId: placement } : {}) }; }
-          if (placement !== 'local') this.options.machines?.release(ready.id);
+          if (stage) { this.nextProject = index + 1; return { stage, agent: chosen, placement }; }
+          this.unplace(ready.id, placement);
           continue;
         }
         const pick = agents.pick(ready.capability, project.id, agentLoad, this.options.engineUnavailable);
@@ -377,9 +404,9 @@ export class TaskScheduler {
         const stage = this.store.claimStage(ready.id, owner, leaseMs, pick.agent.id);
         if (stage) {
           this.nextProject = index + 1;
-          return { stage, agent: pick.agent, ...(placement !== 'local' ? { machineId: placement } : {}) };
+          return { stage, agent: pick.agent, placement };
         }
-        if (placement !== 'local') this.options.machines?.release(ready.id);
+        this.unplace(ready.id, placement);
       }
     }
     return undefined;
@@ -400,15 +427,18 @@ export class TaskScheduler {
   }
 
   /** 登记并异步启动一次执行；结束后移出 runs 并立即尝试补位 */
-  private launch(stage: StageTask, agent: AgentConfig, mode: Run['mode'], machineId?: string): void {
+  private launch(stage: StageTask, agent: AgentConfig, mode: Run['mode'], placement: Placement = {}): void {
     const workItem = this.store.getWorkItem(stage.workItemId)!;
     const abort = new AbortController();
     const now = Date.now();
-    const run: Run = { stage, projectId: workItem.projectId, agent, abort, done: Promise.resolve(), mode, startedAt: now, lastActivity: now, ...(machineId ? { machineId } : {}) };
+    const { machineId, slot } = placement;
+    const run: Run = { stage, projectId: workItem.projectId, agent, abort, done: Promise.resolve(), mode, startedAt: now, lastActivity: now,
+      ...(machineId ? { machineId } : {}), ...(slot ? { slot } : {}) };
     this.runs.set(stage.id, run);
     run.done = this.execute(run).finally(() => {
       this.runs.delete(stage.id);
       if (machineId) this.options.machines?.release(stage.id);
+      slot?.release();
       if (!this.stopping) this.fill();
     });
   }
@@ -574,7 +604,9 @@ export class TaskScheduler {
           }
           // 接管认领但不计新尝试，然后接上仍在运行的执行
           const taken = this.store.transferClaim(stage.id, previousOwner, this.options.owner, this.options.leaseMs);
-          if (taken) this.launch(taken, lastAgent, 'reattach');
+          // 接回的容器已经在运行：能占到共享额度就占上；占不到也照常接回（不能为等额度而放弃仍在执行的容器）
+          const slot = taken && isCliEngine(lastAgent.engine) ? this.options.cliSlots?.tryAcquire(`任务中心阶段 ${stage.id}（接回）`) : undefined;
+          if (taken) this.launch(taken, lastAgent, 'reattach', slot ? { slot } : {});
         } else if (verdict.kind === 'completed') {
           this.store.completeStage(stage.id, previousOwner, verdict.output);
         } else if (verdict.kind === 'failed') {

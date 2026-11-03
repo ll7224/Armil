@@ -8,6 +8,8 @@
  * 4. 驱动 AI CLI 执行巡检任务，记录产生的 CLI Session ID 并保证执行完毕后将会话重置为空闲态。
  */
 import { runCli } from '../cli/runner.js';
+import { withCliSlot } from '../cli/shared-slots.js';
+import { feishuCliSlots } from './cli-execution.js';
 import { getCliAdapter } from '../cli/registry.js';
 import { resolveAllowedTools } from '../cli/app-tools.js';
 import { buildBotPrompt } from '../core/bot-registry.js';
@@ -63,7 +65,7 @@ export async function runScheduledTaskDirectly(options: {
   const allowedTools = resolveAllowedTools(target);
   const run = new AbortController();
   try {
-    const result = await runCli({
+    const result = await withCliSlot(feishuCliSlots(), `定时任务 ${task.id}`, run.signal, () => runCli({
       adapter,
       prompt,
       cwd: session.workspaceDir,
@@ -79,7 +81,7 @@ export async function runScheduledTaskDirectly(options: {
           console.log(`[定时] ${task.id} 开始 ${event.label}${'detail' in event && event.detail ? ` ${event.detail}` : ''}`);
         }
       },
-    });
+    }), () => console.log(`[定时] ${task.id} 等待 CLI 并发额度`));
     if (result.sessionId) {
       await runtime.sessions.setCliSessionId(session.id, result.sessionId);
     }
