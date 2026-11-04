@@ -28,6 +28,7 @@ import { PlacedCliExecutor, RemoteStageExecutor } from './remote-executor.js';
 import { createWorkerEntryServer } from './worker-entry.js';
 import { GitRepoReader, GitWorkspaces } from './git-workspace.js';
 import { ManagedSources } from './repository-source.js';
+import { CoordinationService } from './coordination.js';
 import { DiscussionService } from './discussion.js';
 import { maskCodeSecrets, sensitiveFileLabel } from './delivery-checks.js';
 import { createEgressProxyServer } from './egress-proxy.js';
@@ -197,6 +198,9 @@ discussion = new DiscussionService({
   modelAccess: { registry: modelAccess, anthropicBaseUrl: `${proxyOrigin}/anthropic`, openaiBaseUrl: `${proxyOrigin}/openai/v1` },
   openRepo: project => GitRepoReader.open(workspaces, project.id, project.workspaceDir, project.baseRef ?? 'HEAD', maskCodeSecrets, sensitiveFileLabel),
 });
+const coordination = new CoordinationService({ db, store, agents, projects: config.projects,
+  modelAccess: { registry: modelAccess, anthropicBaseUrl: `${proxyOrigin}/anthropic`, openaiBaseUrl: `${proxyOrigin}/openai/v1` },
+});
 /** 出站通知：需要我决定、执行失败、执行用量异常、发布完成；未配置通道时不启用 */
 const channel = channelRouteFromConfig(config);
 if ('unavailable' in channel) console.warn(`[task-center] ${channel.unavailable}`);
@@ -211,7 +215,7 @@ const server = createTaskCenterServer({
   setup,
   connectionDiagnostics,
   controls: scheduler,
-  discussion,
+  discussion, coordination,
   syncIssues: projectId => intake.syncProject(projectId),
   corsOrigins: config.listen.corsOrigins,
   readLog: (stage, attempt) => readStageLog(config.dataDir, stage, attempt),
@@ -264,6 +268,7 @@ server.listen(config.listen.port, config.listen.host, () => {
   const scheme = config.listen.tls ? 'https' : 'http';
   console.log(`[task-center] 已启动 ${scheme}://${config.listen.host}:${config.listen.port}（项目 ${config.projects.length} 个，Agent ${config.agents.length} 个，全局并发 ${config.concurrency.global}，执行器 ${config.executor}）`);
 });
+coordination.start();
 scheduler.start();
 intake.start();
 retention.start();
@@ -321,6 +326,7 @@ async function shutdown(signal: string): Promise<void> {
   gitlabTokenAlerts.stop();
   stopInbound?.();
   server.close();
+  await coordination.stop();
   await discussion?.stop();
   await connectionDiagnostics.stop();
   server.closeAllConnections();

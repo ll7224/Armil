@@ -18,6 +18,8 @@ import { intakeReport, workItemFromCandidate } from './intake.js';
 import { DiscussionError, type CandidateStatus, type GateApproval, type GateDecision, type ProductArtifact, type StageTask, type TaskEvent, type TaskStore } from './store.js';
 import { SetupChangeSchema, SetupError, type SetupService } from './setup.js';
 import { ConnectionDiagnosticsSchema, type ConnectionDiagnostics } from './connection-diagnostics.js';
+import { CoordinationError } from './coordination-contract.js';
+import type { CoordinationService } from './coordination.js';
 import type { DiscussionService } from './discussion.js';
 import { MachineError, type MachineStore, type WorkerMachine } from './machines.js';
 import type { RemoteStageExecutor } from './remote-executor.js';
@@ -63,6 +65,7 @@ export interface TaskCenterApiDeps {
   connectionDiagnostics?: ConnectionDiagnostics;
   /** 工作项讨论区；未启用时只能读取历史消息 */
   discussion?: DiscussionService;
+  coordination?: CoordinationService;
   /** 远端机器（D24）；未提供时机器接口只读出空列表 */
   machines?: {
     store: MachineStore;
@@ -272,6 +275,31 @@ export function createTaskCenterHandler(deps: TaskCenterApiDeps): RequestListene
     }
 
     if (!tokens.verify(bearerToken(req.headers.authorization))) throw new HttpError(401, '缺少或无效的管理员令牌');
+    if (path.startsWith('/api/v1/coordination/')) {
+      const service = deps.coordination;
+      if (!service) throw new HttpError(503, '总协调未启用');
+      if (path === '/api/v1/coordination/conversations') {
+        if (method === 'GET') return send(res, 200, { conversations: service.list(), agents: service.options() });
+        if (method === 'POST') return send(res, 201, service.create(await readJson(req)));
+      }
+      const messages = /^\/api\/v1\/coordination\/conversations\/([^/]+)\/messages$/.exec(path);
+      if (messages) {
+        const id = decodeURIComponent(messages[1]);
+        if (method === 'GET') {
+          const before = url.searchParams.has('before') ? Number(url.searchParams.get('before')) : undefined;
+          if (before !== undefined && (!Number.isSafeInteger(before) || before < 1)) throw new HttpError(400, '无效的历史游标');
+          return send(res, 200, service.history(id, before));
+        }
+        if (method === 'POST') return send(res, 202, service.post(id, await readJson(req)));
+      }
+      const retry = /^\/api\/v1\/coordination\/conversations\/([^/]+)\/messages\/([^/]+)\/retry$/.exec(path);
+      if (retry && method === 'POST') {
+        service.retry(decodeURIComponent(retry[1]), decodeURIComponent(retry[2]));
+        return send(res, 202, { ok: true });
+      }
+      throw new HttpError(404, '协调接口不存在');
+    }
+
 
     const creation = /^\/api\/v1\/setup\/connection-creations\/([0-9a-f-]+)$/i.exec(path);
     if (creation && method === 'GET') {
@@ -627,7 +655,7 @@ export function createTaskCenterHandler(deps: TaskCenterApiDeps): RequestListene
     }
     route(req, res).catch(error => {
       if (res.headersSent) return void res.destroy();
-      if (error instanceof HttpError || error instanceof WorkItemControlError || error instanceof SetupError || error instanceof DiscussionError || error instanceof MachineError) return send(res, error.status, { error: error.message });
+      if (error instanceof CoordinationError || error instanceof HttpError || error instanceof WorkItemControlError || error instanceof SetupError || error instanceof DiscussionError || error instanceof MachineError) return send(res, error.status, { error: error.message });
       // 配置提交可能包含模型 Key；不要把请求相关异常对象写入日志。
       if ((req.url ?? '').startsWith('/api/v1/setup')) console.error('[task-center] 接入配置处理失败');
       else console.error('[task-center] 请求处理失败', error);

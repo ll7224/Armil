@@ -281,7 +281,7 @@ export const SMALL_MODEL_ENGINES = new Set<AgentEngine>(['claude-code', 'gemini-
 export const DIRECT_PROVIDERS = new Set<ModelProvider>(['anthropic', 'openai']);
 
 /** 只能由 direct 引擎执行的能力：这些阶段不需要、也不允许启动能改代码的 CLI */
-export const DIRECT_ONLY_CAPABILITIES = new Set(['classify', 'score']);
+export const DIRECT_ONLY_CAPABILITIES = new Set(['classify', 'score', 'coordinate']);
 
 /** 由核心内置执行的能力：配置里的 Agent 不能声明这些能力 */
 export const CORE_CAPABILITIES = new Set(['deliver', 'ci', 'merge', 'release']);
@@ -525,6 +525,9 @@ const TaskCenterConfigSchema = z.object({
       if (CORE_CAPABILITIES.has(capability)) {
         ctx.addIssue({ code: 'custom', path: at('capabilities'), message: `能力 ${capability} 由核心内置执行，Agent ${agent.id} 不能声明` });
       }
+    }
+    if (agent.capabilities.includes('coordinate') && (!agent.connectionId || agent.capabilities.length !== 1)) {
+      ctx.addIssue({ code: 'custom', path: at('capabilities'), message: '协调 Agent 必须使用显式连接，并独立承担 coordinate 能力' });
     }
     // 原生组合校验：CLI 引擎只能搭配自己厂商的模型，不做跨厂商协议转换
     if (agent.engine !== 'direct' && NATIVE_ENGINE_PROVIDER[agent.engine] !== agent.provider) {

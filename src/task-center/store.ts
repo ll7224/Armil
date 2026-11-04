@@ -47,6 +47,8 @@ export type StageTaskStatus = 'blocked' | 'ready' | 'claimed' | 'needs_attention
 export interface WorkItem {
   id: string;
   projectId: string;
+  inputRevision: number;
+  controlVersion: number;
   /** 套用的内置阶段模板；尚未分类时为 triage */
   template: WorkItemTemplate;
   title: string;
@@ -541,6 +543,7 @@ export type NewEscalation = Pick<Escalation, 'projectId' | 'workItemId' | 'stage
 
 /** 看板事件：每条带单调递增的 seq，payload 为变更后的完整实体，客户端直接覆盖即可 */
 export type TaskEvent =
+  | { seq: number; type: 'coordination.updated'; createdAt: string; payload: { conversationId: string } }
   | { seq: number; type: 'work_item.created'; createdAt: string; payload: { workItem: WorkItem; stages: StageTask[] } }
   | { seq: number; type: 'work_item.updated'; createdAt: string; payload: { workItem: WorkItem } }
   | { seq: number; type: 'stage_task.updated'; createdAt: string; payload: { stageTask: StageTask; route?: { provider: string; model: string; engine: string; connectionId?: string } } }
@@ -620,6 +623,8 @@ function toWorkItem(row: Row): WorkItem {
     id: row.id as string,
     projectId: row.project_id as string,
     template: row.template as WorkItemTemplate,
+    inputRevision: (row.input_revision as number) ?? 1,
+    controlVersion: (row.control_version as number) ?? 1,
     title: row.title as string,
     goal: row.goal as string,
     ...(row.background != null ? { background: row.background as string } : {}),
@@ -856,6 +861,42 @@ export class TaskStore {
       this.recordInboundEvent({ eventId: eventKey, kind: 'message', openId, response: response(created) });
     });
     return created;
+  }
+
+  /** 协调数据与其 SSE 通知同事务提交；调用方只操作协调表。 */
+  coordinationChange(conversationId: string, change: () => void): void {
+    this.transaction(() => {
+      change();
+      this.appendEvent('coordination.updated', { conversationId }, new Date(this.now()).toISOString());
+    });
+  }
+
+  /** 已登记动作的业务结果与创建同事务，重启只取原结果。 */
+  executeCoordinationAction(messageId: string, actor: string): string {
+    let result = '';
+    this.transaction(() => {
+      const row = this.db.prepare('SELECT * FROM coordination_actions WHERE message_id = ?').get(messageId) as Row | undefined;
+      if (!row) throw new DiscussionError(404, '协调动作不存在');
+      if (row.status === 'done') { result = row.result as string; return; }
+      const message = this.db.prepare('SELECT * FROM coordination_messages WHERE id = ?').get(messageId) as Row;
+      if (message.actor !== actor || actor !== 'admin') throw new DiscussionError(403, '此动作缺少管理员授权');
+      const input = JSON.parse(row.input as string);
+      const at = new Date(this.now()).toISOString();
+      if (row.kind === 'publish') {
+        if (message.intent !== 'delegate') throw new DiscussionError(403, '本条消息只允许讨论');
+        const id = this.insertWorkItem({ projectId: input.projectId, title: input.title, goal: input.goal,
+          background: `总协调消息 ${messageId}\n原始要求：${message.body}`, publishedBy: actor }, at);
+        result = JSON.stringify({ workItemId: id });
+      } else if (row.kind === 'plan') {
+        const latest = this.listProjectPlans(input.projectId).at(-1)?.version ?? 0;
+        if (latest !== input.expectedVersion) throw new DiscussionError(409, '项目方案已变化，请重新讨论');
+        const reference = this.insertProjectDiscussion({ projectId: input.projectId, role: 'agent', body: `来自总协调消息 ${messageId} 的待审方案` }, at);
+        result = JSON.stringify({ planId: this.insertProjectPlan(input.projectId, reference.id, input.plan, at).id });
+      } else throw new DiscussionError(400, '不支持的协调动作');
+      this.db.prepare("UPDATE coordination_actions SET status='done',result=? WHERE message_id=?").run(result, messageId);
+      this.appendEvent('coordination.updated', { conversationId: message.conversation_id as string }, at);
+    });
+    return result;
   }
 
   /** createWorkItem 的事务内实现；返回新工作项 id */

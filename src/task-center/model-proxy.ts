@@ -236,12 +236,12 @@ export function createModelProxyServer(deps: ModelProxyDeps): Server {
    * 解析 Agent 连接或项目在该厂商下的上游；未配置或 Key 缺失属于可修复的配置问题，拒绝并暂停阶段。
    * 错误信息只提环境变量名，不提值。
    */
-  function upstreamFor(context: ModelAccessContext, project: ProjectConfig, provider: ModelProvider): { baseUrl: string; headers: Record<string, string> } {
+  function upstreamFor(context: ModelAccessContext, project: ProjectConfig | undefined, provider: ModelProvider): { baseUrl: string; headers: Record<string, string> } {
     if (context.connection && context.connection.provider !== provider) {
       deny(context, 403, 'connection_provider_mismatch', `连接 ${context.connection.connectionId} 不支持 ${provider}，禁止切换上游`, true);
     }
-    const upstream = context.connection ? context.connection.upstream : project.models[provider];
-    if (!upstream) deny(context, 403, 'provider_not_configured', `项目 ${project.id} 未配置 ${provider} 上游`, true);
+    const upstream = context.connection ? context.connection.upstream : project?.models[provider];
+    if (!upstream) deny(context, 403, 'provider_not_configured', `项目 ${project?.id ?? '协调连接'} 未配置 ${provider} 上游`, true);
     const apiKey = env[upstream.apiKeyEnv];
     if (!apiKey) deny(context, 403, 'api_key_missing', `环境变量 ${upstream.apiKeyEnv} 未设置，无法调用 ${provider}`, true);
     return { baseUrl: upstream.baseUrl ?? DEFAULT_PROVIDER_BASE_URLS[provider], headers: upstreamAuthHeaders(provider, upstream, apiKey) };
@@ -313,8 +313,8 @@ export function createModelProxyServer(deps: ModelProxyDeps): Server {
 
     const context = deps.access.resolve(accessToken(req.headers), req.socket);
     if (!context) throw new ProxyDenied(401, 'invalid_access_token', '缺少或无效的模型访问令牌');
-    const project = projects.get(context.projectId);
-    if (!project) throw new ProxyDenied(403, 'project_not_configured', `项目未配置: ${context.projectId}`);
+    const project = context.projectId ? projects.get(context.projectId) : undefined;
+    if (!project && !(context.scope === 'coordination' && context.connection && context.conversationId && context.messageId && !context.stageId && !context.workItemId && !context.machineId)) throw new ProxyDenied(403, 'project_not_configured', `项目未配置: ${context.projectId}`);
 
     const { provider } = route;
     const upstream = upstreamFor(context, project, provider);

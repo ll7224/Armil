@@ -1,3 +1,4 @@
+import { CoordinationActionInput, CoordinationConversationInput, CoordinationMessageInput } from './coordination-contract.js';
 /**
  * 管理 API 契约 (API Contract)
  *
@@ -60,6 +61,7 @@ export const NewWorkItemSchema = z.object({
 
 /** 工作项（不含阶段） */
 export const WorkItemSchema = z.object({
+  inputRevision: z.number().int().default(1), controlVersion: z.number().int().default(1),
   id: z.string(),
   projectId: z.string(),
   template: z.enum(WORK_ITEM_TEMPLATES).describe('triage 表示尚未分类'),
@@ -452,6 +454,7 @@ export const ProjectUsageSchema = UsageTotalsSchema.extend({
 /** 用量总览：所有项目合计 + 各项目合计（没有调用记录的项目不出现） */
 export const UsageOverviewSchema = z.object({
   global: UsageTotalsSchema,
+  coordination: UsageTotalsSchema,
   projects: z.array(UsageTotalsSchema.extend({ projectId: z.string() })),
 }).meta({ id: 'UsageOverview' });
 
@@ -468,6 +471,7 @@ export const TokenSchema = z.object({ token: z.string() }).meta({ id: 'Token' })
 
 /** SSE 事件：payload 为变更后的完整实体；stage_task.updated 按「有则更新、无则插入」处理 */
 export const TaskEventSchema = z.discriminatedUnion('type', [
+  z.object({ seq:z.number().int(), type:z.literal('coordination.updated'), createdAt:z.string(), payload:z.object({conversationId:z.string()}) }),
   z.object({ seq: z.number().int(), type: z.literal('work_item.created'), createdAt: z.string(), payload: z.object({ workItem: WorkItemSchema, stages: z.array(StageTaskSchema) }) }),
   z.object({ seq: z.number().int(), type: z.literal('work_item.updated'), createdAt: z.string(), payload: z.object({ workItem: WorkItemSchema }) }),
   z.object({ seq: z.number().int(), type: z.literal('stage_task.updated'), createdAt: z.string(), payload: z.object({ stageTask: StageTaskSchema, route: z.object({provider:z.string(),model:z.string(),engine:z.string(),connectionId:z.string().optional()}).optional() }) }),
@@ -549,8 +553,23 @@ export const JoinCodeSchema = z.object({
   code: z.string(), expiresAt: z.string(), command: z.string().describe('在远端机器上运行的加入命令'),
 }).meta({ id: 'JoinCode' });
 
+export const CoordinationConversationSchema = CoordinationConversationInput.extend({id:z.string(),createdAt:z.string()}).meta({id:'CoordinationConversation'});
+export const CoordinationPostSchema = CoordinationMessageInput.meta({id:'CoordinationPost'});
+export const CoordinationCreateSchema = CoordinationConversationInput.meta({id:'CoordinationCreate'});
+export const CoordinationMessageSchema = CoordinationMessageInput.extend({clientKey:z.string(),body:z.string(),id:z.string(),seq:z.number().int(),conversationId:z.string(),role:z.enum(['admin','agent','system']),status:z.enum(['queued','processing','replied','failed']),actor:z.string(),error:z.string().optional(),createdAt:z.string()}).meta({id:'CoordinationMessage'});
+export const CoordinationIndexSchema = z.object({
+  conversations:z.array(CoordinationConversationSchema),
+  agents:z.array(z.object({id:z.string(),role:z.string(),unavailable:z.string().optional(),projects:z.array(z.object({id:z.string(),name:z.string()}))})),
+}).meta({id:'CoordinationIndex'});
+export const CoordinationSnapshotSchema = z.object({
+  conversation:CoordinationConversationSchema,messages:z.array(CoordinationMessageSchema),nextBefore:z.number().int().nullable(),seq:z.number().int(),
+  actions:z.array(z.object({messageId:z.string(),kind:z.enum(['publish','plan']),status:z.enum(['pending','done']),input:CoordinationActionInput,
+    result:z.object({workItemId:z.string().optional(),planId:z.string().optional()}).nullable()})),
+  workItems:z.array(WorkItemSchema),
+}).meta({id:'CoordinationSnapshot'});
 /** 写入 components.schemas 的全部结构，顺序即文档中的顺序 */
 const SCHEMAS = [
+  CoordinationIndexSchema, CoordinationSnapshotSchema, CoordinationConversationSchema, CoordinationCreateSchema, CoordinationPostSchema, CoordinationMessageSchema,
   ConnectionDiagnosticsSchema, ConnectionDiagnosticsResultSchema, SetupChangeSchema, SetupSnapshotSchema, RepositoryCheckSchema, RepositoryCheckResultSchema,
   DiscussionMessageSchema, DiscussionSchema, DiscussionPostSchema, ProjectDiscussionMessageSchema, ProjectDiscussionSchema,ProjectPlanSchema,ProjectPlanDecisionSchema,ProjectSuggestionSchema,ProjectInspectionSchema,ProjectSuggestionsDecisionSchema,ProjectReviewsSchema,ProjectSuggestionsSchema,
   WorkItemControlSchema, WorkItemControlsSchema, PublishAgentOptionsSchema, ErrorSchema, NewWorkItemSchema, WorkItemSchema, StageTaskSchema, WorkItemDetailSchema,
@@ -569,7 +588,7 @@ const errors = {
   401: { description: '缺少或无效的管理员令牌', ...json('Error') },
 };
 
-const REQUEST_SCHEMAS = new Set<z.ZodType>([ProjectInspectionSchema,ProjectSuggestionsDecisionSchema,ProjectPlanDecisionSchema, ConnectionDiagnosticsSchema, DiscussionPostSchema, SetupChangeSchema, RepositoryCheckSchema, WorkItemControlSchema, NewWorkItemSchema, EscalationDecisionSchema, GateDecisionSchema, ClarificationAnswerSchema, CandidateDecisionSchema, ThresholdConfirmSchema, MachineSettingsSchema, WorkItemArchiveSchema]);
+const REQUEST_SCHEMAS = new Set<z.ZodType>([CoordinationPostSchema, CoordinationCreateSchema,ProjectInspectionSchema,ProjectSuggestionsDecisionSchema,ProjectPlanDecisionSchema, ConnectionDiagnosticsSchema, DiscussionPostSchema, SetupChangeSchema, RepositoryCheckSchema, WorkItemControlSchema, NewWorkItemSchema, EscalationDecisionSchema, GateDecisionSchema, ClarificationAnswerSchema, CandidateDecisionSchema, ThresholdConfirmSchema, MachineSettingsSchema, WorkItemArchiveSchema]);
 
 function componentSchemas(): Record<string, unknown> {
   // Requests are described as clients send them (defaults optional), responses as the core returns them.
@@ -596,6 +615,18 @@ export function buildOpenApiDocument(version: string): Record<string, unknown> {
     },
     security: [{ adminToken: [] }],
     paths: {
+      '/api/v1/coordination/conversations': {
+        get: { summary:'总协调对话及可用 Agent',responses:{200:{description:'对话列表与 Agent 的获准项目',...json('CoordinationIndex')},401:errors[401]} },
+        post: { summary:'创建总协调对话',requestBody:{required:true,...json('CoordinationCreate')},responses:{201:{description:'对话',...json('CoordinationConversation')},...errors} },
+      },
+      '/api/v1/coordination/conversations/{id}/messages': {
+        parameters:[{name:'id',in:'path',required:true,schema:{type:'string'}}],
+        get:{summary:'协调快照：消息、动作和关联任务；nextBefore 为较早历史游标',parameters:[{name:'before',in:'query',schema:{type:'integer',minimum:1}}],responses:{200:{description:'快照与事件序号',...json('CoordinationSnapshot')},...errors}},
+        post:{summary:'持久接收消息；discuss 只讨论，delegate 明确允许单任务发布',requestBody:{required:true,...json('CoordinationPost')},responses:{202:{description:'已收到',...json('CoordinationMessage')},...errors,409:{description:'幂等键冲突'}}},
+      },
+      '/api/v1/coordination/conversations/{id}/messages/{messageId}/retry': {
+        post:{summary:'重试失败消息，沿用已保存动作',parameters:[{name:'id',in:'path',required:true,schema:{type:'string'}},{name:'messageId',in:'path',required:true,schema:{type:'string'}}],responses:{202:{description:'已排队'},...errors,409:{description:'当前不能重试'}}},
+      },
       '/api/v1/health': { get: { summary: '健康检查', security: [], responses: { 200: { description: 'OK' } } } },
       '/api/v1/openapi.json': { get: { summary: '本文档', security: [], responses: { 200: { description: 'OpenAPI 3.1' } } } },
       '/api/v1/auth/rotate': { post: { summary: '轮换管理员令牌（旧令牌立即失效，新令牌只返回这一次）', responses: { 200: { description: '新令牌', ...json('Token') }, 401: errors[401] } } },

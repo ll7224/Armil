@@ -1,0 +1,197 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import {mkdtempSync,rmSync} from 'node:fs';
+import {tmpdir} from 'node:os';
+import {join} from 'node:path';
+import {openDatabase} from '../src/task-center/db.ts';
+import {TaskStore} from '../src/task-center/store.ts';
+import {AgentRegistry} from '../src/task-center/agents.ts';
+import {ModelAccessRegistry,createModelProxyServer} from '../src/task-center/model-proxy.ts';
+import {CoordinationService} from '../src/task-center/coordination.ts';
+import {CoordinationSnapshotSchema,TaskEventSchema,buildOpenApiDocument} from '../src/task-center/api-contract.ts';
+import {UsageLedger} from '../src/task-center/usage-ledger.ts';
+import {AdminTokenStore} from '../src/task-center/auth.ts';
+import {createTaskCenterServer} from '../src/task-center/http.ts';
+import {TaskScheduler} from '../src/task-center/scheduler.ts';
+
+function fixture(t,model=async()=> '已收到') {
+ const dir=mkdtempSync(join(tmpdir(),'coordination-'));const path=join(dir,'test.db');const {db}=openDatabase(path);
+ const store=new TaskStore(db),access=new ModelAccessRegistry();
+ const projects=['a','b'].map(id=>({id,name:id,workspaceDir:dir,maxConcurrency:1,models:{}}));
+ const agent={id:'coordinator',role:'协调',capabilities:['coordinate'],engine:'direct',provider:'anthropic',model:'m',connectionId:'connection',maxConcurrency:1,skills:[],projects:['a']};
+ const agents=new AgentRegistry([agent],projects,[{id:'connection',provider:'anthropic',apiKeyEnv:'TEST_KEY',headers:{}}],{TEST_KEY:'test-only'});
+ const deps={db,store,agents,projects,modelAccess:{registry:access,anthropicBaseUrl:'http://invalid',openaiBaseUrl:'http://invalid/v1'},model};
+ const service=new CoordinationService(deps); const c=service.create({title:'协调',agentId:agent.id,projectIds:['a']});
+ t.after(async()=>{await service.stop();db.close();rmSync(dir,{recursive:true,force:true});});
+ return {dir,path,db,store,access,projects,agents,agent,deps,service,c,post:(body='修复登录',intent='delegate',key=body)=>service.post(c.id,{body,intent,clientKey:key})};
+}
+const publish={projectId:'a',title:'修复登录',goal:'修复登录失败，补回归测试'};
+
+test('explicit delegation creates once; read-only discussion, scope and forged tools cannot publish',async t=>{
+ let h;h=fixture(t,async r=>{
+  const context=h.access.resolve(r.access.token);assert.equal(context.scope,'coordination');assert.equal(context.projectId,undefined);
+  assert.doesNotMatch(JSON.stringify(r.messages),/private-b/);
+  await assert.rejects(r.execute('publish',{...publish,projectId:'b'}),/授权项目/);
+  if(!r.tools.some(t=>t.name==='publish')) {await assert.rejects(r.execute('publish',publish),/仅授权讨论/);return '讨论';}
+  const one=await r.execute('publish',publish);assert.equal(await r.execute('publish',publish),one);
+  await assert.rejects(r.execute('publish',{...publish,title:'other'}),/不同动作/);return '已派工';
+ });
+ h.store.createWorkItem({projectId:'b',title:'private-b',goal:'secret'});
+ assert.throws(()=>h.service.create({title:'越界',agentId:h.agent.id,projectIds:['b']}),/无权访问/);
+ h.service.start();h.post('只问进度','discuss');await h.service.idle();assert.equal(h.store.listWorkItems('a').length,0);
+ const first=h.post();assert.equal(h.post().id,first.id);assert.throws(()=>h.post('changed','delegate','修复登录'),/不同内容/);
+ await h.service.idle();assert.equal(h.store.listWorkItems('a').length,1);assert.equal(h.store.listWorkItems('a')[0].template,'triage');
+ CoordinationSnapshotSchema.parse(h.service.history(h.c.id));
+ assert.equal(h.service.history(h.c.id).workItems.length,1);
+ for(const e of h.store.listEventsAfter(0))TaskEventSchema.parse(e);
+});
+
+test('in-flight reply accepts second message; one independent slot consumes in order',async t=>{
+ let finish;let calls=0;
+ const h=fixture(t,async()=>{calls++;if(calls===1)await new Promise(r=>finish=r);return `reply ${calls}`;});
+ h.service.start();h.post('first','discuss');await new Promise(r=>setTimeout(r,0));
+ const second=h.post('second','discuss');assert.equal(second.status,'queued');assert.equal(calls,1);
+ finish();await h.service.idle();assert.equal(calls,2);
+ assert.deepEqual(h.service.history(h.c.id).messages.filter(m=>m.role==='agent').map(m=>m.body),['reply 1','reply 2']);
+});
+
+test('saved pending/done action survives fresh service restart without generating a new action',async t=>{
+ for(const done of [false,true]) {
+  const h=fixture(t,async()=>{throw new Error('must not call model on replay')});const m=h.post();
+  h.db.prepare('INSERT INTO coordination_actions(message_id,kind,input,created_at) VALUES(?,?,?,?)').run(m.id,'publish',JSON.stringify({kind:'publish',...publish}),new Date().toISOString());
+  if(done)h.store.executeCoordinationAction(m.id,'admin');
+  h.db.prepare("UPDATE coordination_messages SET status='processing' WHERE id=?").run(m.id);
+  const reopened=openDatabase(h.path).db;const resumed=new CoordinationService({...h.deps,db:reopened,store:new TaskStore(reopened)});
+  resumed.start();await resumed.idle();await resumed.stop();reopened.close();
+  assert.equal(h.store.listWorkItems('a').length,1);assert.equal(h.service.history(h.c.id).messages.filter(m=>m.role==='agent').length,1);
+ }
+});
+
+test('a failed conversation does not hold unrelated conversations, retry preserves original action',async t=>{
+ let calls=0;const h=fixture(t,async r=>{calls++;if(calls===1){await r.execute('publish',publish);throw new Error('reply lost');}return 'OK';});
+ const other=h.service.create({title:'独立',agentId:h.agent.id,projectIds:['a']});
+ h.service.start();const m=h.post();h.service.post(other.id,{body:'进度',clientKey:'other',intent:'discuss'});await h.service.idle();
+ assert.equal(h.service.history(h.c.id).messages[0].status,'failed');assert.equal(h.service.history(other.id).messages[0].status,'replied');
+ h.service.retry(h.c.id,m.id);await h.service.idle();assert.equal(h.store.listWorkItems('a').length,1);assert.equal(calls,2);
+});
+
+test('task result returns from actual scheduler and is deduplicated across restart/event pruning',async t=>{
+ const h=fixture(t,async r=>{await r.execute('publish',publish);return '派工成功'});h.service.start();h.post();await h.service.idle();
+ const worker={id:'classifier',role:'分类',capabilities:['classify'],engine:'direct',provider:'anthropic',model:'m',skills:[],maxConcurrency:1};
+ const projects=h.projects.map(p=>({...p,models:{anthropic:{apiKeyEnv:'TEST'}}}));
+ const scheduler=new TaskScheduler(h.store,{run:async()=>({output:'回归测试通过'})},projects,{owner:'test',agents:new AgentRegistry([worker],projects),leaseMs:30000,pollIntervalMs:100,globalConcurrency:1});
+ await scheduler.runUntilIdle();await h.service.idle();
+ const read=()=>h.service.history(h.c.id).messages.filter(m=>m.role==='system');
+ assert.equal(read().length,1);assert.match(read()[0].body,/回归测试通过/);
+ await h.service.stop();h.store.pruneEvents(0);h.service.start();await h.service.idle();assert.equal(read().length,1);
+});
+
+test('history paginates without dropping earlier records',async t=>{
+ const h=fixture(t);for(let i=0;i<55;i++)h.post(`m${i}`,'discuss');
+ const latest=h.service.history(h.c.id);assert.equal(latest.messages.length,50);assert.ok(latest.nextBefore);
+ const old=h.service.history(h.c.id,latest.nextBefore);assert.equal(old.messages.length,5);assert.equal(old.nextBefore,null);
+});
+
+test('HTTP validates auth and inputs, persists queued message and documents endpoints',async t=>{
+ const h=fixture(t);const tokens=new AdminTokenStore(h.db);const token=tokens.issue();const server=createTaskCenterServer({store:h.store,tokens,projects:h.projects,ledger:new UsageLedger(h.db),coordination:h.service});
+ await new Promise(r=>server.listen(0,'127.0.0.1',r));t.after(()=>{server.closeAllConnections();server.close()});
+ const root=`http://127.0.0.1:${server.address().port}/api/v1/coordination/conversations`;const headers={authorization:`Bearer ${token}`,'content-type':'application/json'};
+ assert.equal((await fetch(root)).status,401);
+ assert.equal((await fetch(root,{method:'POST',headers,body:'{}'})).status,400);
+ const url=`${root}/${h.c.id}/messages`;
+ assert.equal((await fetch(url,{headers,method:'POST',body:JSON.stringify({body:'hi',clientKey:'1'})})).status,202);
+ assert.equal((await fetch(`${url}?before=NaN`,{headers})).status,400);
+ assert.equal((await(await fetch(url,{headers})).json()).messages[0].status,'queued');
+ assert.ok(buildOpenApiDocument('test').paths['/api/v1/coordination/conversations']);
+});
+
+test('coordination proxy uses only explicit route and separately attributes usage',async t=>{
+ const h=fixture(t);const ledger=new UsageLedger(h.db);
+ const usage={inputTokens:2,outputTokens:3,cacheReadTokens:0,cacheWriteTokens:0};
+ ledger.record({projectId:'a',provider:'anthropic',model:'m',statusCode:200,usage,costMicros:10,metering:'metered'});
+ const proxy=createModelProxyServer({config:{projects:h.projects,pricing:[]},access:h.access,ledger,env:{TEST_KEY:'test-only'},fetchImpl:async()=>new Response(JSON.stringify({usage:{input_tokens:2,output_tokens:3}}),{headers:{'content-type':'application/json'}})});
+ await new Promise(r=>proxy.listen(0,'127.0.0.1',r));t.after(()=>{proxy.closeAllConnections();proxy.close()});
+ const token=h.access.issue({scope:'coordination',conversationId:h.c.id,messageId:'message',connection:h.agents.connectionFor(h.agent)});
+ const res=await fetch(`http://127.0.0.1:${proxy.address().port}/anthropic/v1/messages`,{method:'POST',headers:{'x-api-key':token},body:JSON.stringify({model:'m'})});await res.text();assert.equal(res.status,200);
+ const overview=ledger.overview();assert.equal(overview.global.calls,2);assert.equal(overview.coordination.calls,1);assert.equal(overview.coordination.unpriced.calls,1);assert.equal(overview.projects[0].calls,1);assert.equal(overview.projects.length,1);
+ assert.throws(()=>ledger.record({provider:'anthropic',model:'m',statusCode:200,usage,costMicros:null,metering:'unmeterable'}),/CHECK/);
+});
+
+test('plan submission uses existing versioned approval, without creating placeholder tasks',async t=>{
+ const plan={content:'## 问题\n登录\n## 范围\n网站\n## 方案\n修复\n## 验收条件\n通过',tasks:[{key:'login',title:'登录',goal:'修复登录',acceptance:'回归通过',template:'standalone-test',dependsOn:[]}]};
+ let h;h=fixture(t,async r=>{const result=await r.execute('plan',{projectId:'a',expectedVersion:0,plan});assert.ok(JSON.parse(result).planId);return '方案待审';});
+ h.service.start();h.post('先给方案','discuss');await h.service.idle();assert.equal(h.store.listWorkItems('a').length,0);
+ const p=h.store.listProjectPlans('a')[0];assert.equal(p.status,'pending');
+ h.store.decideProjectPlan('a',p.id,p.version,'approved');await h.service.idle();assert.equal(h.service.history(h.c.id).workItems.length,1);
+});
+
+test('internal result keys cannot collide with administrator-supplied client keys',async t=>{
+ const h=fixture(t);const m=h.post('first','discuss');h.post('second','discuss',`reply:${m.id}`);h.service.start();await h.service.idle();
+ assert.equal(h.service.history(h.c.id).messages.filter(m=>m.role==='agent').length,2);
+});
+
+test('v32 migration preserves legacy ledger attribution and tasks, adds version defaults',async t=>{
+ const {DatabaseSync}=await import('node:sqlite');const {MIGRATIONS}=await import('../src/task-center/db.ts');
+ const dir=mkdtempSync(join(tmpdir(),'coordination-migration-'));t.after(()=>rmSync(dir,{recursive:true,force:true}));const path=join(dir,'db');
+ const old=new DatabaseSync(path);for(const m of MIGRATIONS.filter(m=>m.version<=32))old.exec(m.sql);old.exec('PRAGMA user_version=32');
+ old.prepare("INSERT INTO model_usage(project_id,provider,model,status_code,cost_micros,metering,created_at) VALUES('a','anthropic','old',200,NULL,'unmeterable','2026-01-01')").run();
+ const task=new TaskStore(old).createWorkItem({projectId:'a',title:'旧任务',goal:'保留原目标'});old.close();
+ const {db,backupPath}=openDatabase(path);t.after(()=>db.close());assert.ok(backupPath);
+ const work=new TaskStore(db).getWorkItem(task.id);assert.equal(work.inputRevision,1);assert.equal(work.controlVersion,1);assert.equal(work.goal,'保留原目标');
+ assert.equal(new UsageLedger(db).summary('a').unpriced.calls,1);assert.equal(new UsageLedger(db).overview().coordination.calls,0);
+ assert.equal(db.prepare('PRAGMA foreign_key_check').all().length,0);
+});
+
+test('coordinate configuration is optional and dedicated to its own direct Agent',async()=>{
+ const {parseTaskCenterConfig:parse}=await import('../src/task-center/config.ts');
+ const parseTaskCenterConfig=input=>parse(input,process.cwd());
+ const projects=[{id:'a',name:'A',workspaceDir:process.cwd(),models:{}}];
+ assert.doesNotThrow(()=>parseTaskCenterConfig({projects,agents:[]}));
+ const agent={id:'coord',role:'协调',capabilities:['coordinate'],engine:'direct',provider:'anthropic',model:'m',connectionId:'c'};
+ const base={projects,connections:[{id:'c',provider:'anthropic',apiKeyEnv:'COORD_TEST_KEY'}]};
+ assert.doesNotThrow(()=>parseTaskCenterConfig({...base,agents:[agent]}));
+ assert.throws(()=>parseTaskCenterConfig({...base,agents:[{...agent,connectionId:undefined}]}),/独立承担/);
+ assert.throws(()=>parseTaskCenterConfig({...base,agents:[{...agent,capabilities:['coordinate','classify']}]}),/独立承担/);
+ assert.throws(()=>parseTaskCenterConfig({...base,agents:[{...agent,engine:'claude-code'}]}),/direct/);
+});
+
+test('coordination token cannot use the dependency proxy even with forged project context',async t=>{
+ const {createEgressProxyServer}=await import('../src/task-center/egress-proxy.ts');const {request}=await import('node:http');
+ const h=fixture(t);const proxy=createEgressProxyServer({store:h.store,access:h.access,projects:h.projects});await new Promise(r=>proxy.listen(0,'127.0.0.1',r));t.after(()=>{proxy.closeAllConnections();proxy.close()});
+ const token=h.access.issue({scope:'coordination',projectId:'a',conversationId:h.c.id,messageId:'m',connection:h.agents.connectionFor(h.agent)});
+ const status=await new Promise((resolve,reject)=>{const req=request({host:'127.0.0.1',port:proxy.address().port,path:'http://example.com/',headers:{'proxy-authorization':`Basic ${Buffer.from(`proxy:${token}`).toString('base64')}`}},res=>{res.resume();resolve(res.statusCode)});req.on('error',reject);req.end()});
+ assert.equal(status,407);
+});
+
+test('both SDK protocols publish through proxy and record coordination usage, without live credentials',async t=>{
+ for(const provider of ['anthropic','openai']) {
+  const h=fixture(t);const ledger=new UsageLedger(h.db);let requests=0;
+  const agent={...h.agent,provider};
+  const agents=new AgentRegistry([agent],h.projects,[{id:'connection',provider,apiKeyEnv:'SDK_TEST_KEY',headers:{}}],{SDK_TEST_KEY:'local-fixture-only'});
+  const proxy=createModelProxyServer({config:{projects:h.projects,pricing:[]},ledger,access:h.access,env:{SDK_TEST_KEY:'local-fixture-only'},fetchImpl:async(_url,init)=>{
+   const body=JSON.parse(Buffer.from(init.body).toString());requests++;
+   assert.ok(body.tools.some(t=>t.name==='publish'));assert.doesNotMatch(JSON.stringify(body),/private-b/);
+   const payload=provider==='anthropic'
+    ? {id:'msg',type:'message',role:'assistant',model:'m',stop_reason:requests===1?'tool_use':'end_turn',usage:{input_tokens:5,output_tokens:5},content:requests===1?[{type:'tool_use',id:'call',name:'publish',input:publish}]:[{type:'text',text:'已派工'}]}
+    : {id:'resp',object:'response',status:'completed',model:'m',usage:{input_tokens:5,output_tokens:5,total_tokens:10},output:requests===1?[{type:'function_call',id:'fc',call_id:'call',name:'publish',arguments:JSON.stringify(publish),status:'completed'}]:[{type:'message',id:'msg',role:'assistant',status:'completed',content:[{type:'output_text',text:'已派工',annotations:[]}]}]};
+   return new Response(JSON.stringify(payload),{headers:{'content-type':'application/json'}});
+  }});
+  await new Promise(r=>proxy.listen(0,'127.0.0.1',r));t.after(()=>{proxy.closeAllConnections();proxy.close()});
+  const origin=`http://127.0.0.1:${proxy.address().port}`;
+  const service=new CoordinationService({...h.deps,agents,model:undefined,modelAccess:{registry:h.access,anthropicBaseUrl:`${origin}/anthropic`,openaiBaseUrl:`${origin}/openai/v1`}});
+  service.start();h.post();await service.idle();await service.stop();
+  assert.equal(h.store.listWorkItems('a').length,1);assert.equal(requests,2);assert.equal(ledger.overview().coordination.calls,2);assert.equal(ledger.overview().projects.length,0);
+  assert.equal(h.service.history(h.c.id).messages[0].status,'replied');
+ }
+});
+
+test('a full worker slot does not prevent a coordination reply',async t=>{
+ let release;const h=fixture(t);
+ const projects=h.projects.map(p=>({...p,models:{anthropic:{apiKeyEnv:'TEST'}}}));
+ const worker={id:'worker',role:'执行',capabilities:['test'],engine:'direct',provider:'anthropic',model:'m',skills:[],maxConcurrency:1};
+ h.store.createWorkItem({projectId:'a',template:'standalone-test',title:'满载任务',goal:'占用槽位'});
+ const scheduler=new TaskScheduler(h.store,{run:async()=>{await new Promise(r=>release=r);return {output:'完成'};}},projects,{owner:'full',agents:new AgentRegistry([worker],projects),leaseMs:30000,pollIntervalMs:100,globalConcurrency:1});
+ await scheduler.tick();await new Promise(r=>setTimeout(r,0));assert.equal(scheduler.activeRuns.length,1);
+ h.service.start();h.post('查进度','discuss');await h.service.idle();assert.equal(h.service.history(h.c.id).messages[0].status,'replied');assert.equal(scheduler.activeRuns.length,1);
+ release();await scheduler.stop();
+});

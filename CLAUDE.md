@@ -97,6 +97,8 @@
 - `src/task-center/api-contract.ts` — 接口契约（`zod/v4`）：请求/响应/事件 Schema 与 OpenAPI 3.1 生成
 - `src/task-center/http.ts` — `/api/v1` HTTP(S) 接口：令牌认证（health、openapi.json 与通知跳转页 `/open/task/<id>` 除外；跳转页只转交 `agent-os://` 链接、不含任务内容，地址取 `listen.publicUrl` 或按监听配置推出）、快照、SSE 事件流（`Last-Event-ID` 补发，缺口返回 `reset`）、发布与查询工作项（发布可带 `agents` 按阶段能力指定执行 Agent，`/projects/:id/agent-options` 列出可选项）；`/api/v1/setup`（读取 / 保存接入配置，不返回 Key，该路径异常不打印请求相关对象）与 `/api/v1/setup/check-repository`（检查 GitHub App 能否访问仓库）
 
+- `src/task-center/coordination.ts` / `coordination-contract.ts` — 总协调（PC-01 / #142）：独立 direct `coordinate` Agent，持久消息队列与单消息动作；发布和项目方案经 TaskStore 同事务登记结果，重启重放不重复；按授权项目读取，结果／待决定按对象版本回流；v33 增加协调归属与工作项输入／控制版本。桌面 `ui/coordination.ts` 提供讨论／委托、关联任务、失败重试、分页历史；说明见 `docs/personal-coordination.md`。
+
 ### 5.1 验收脚本 (`scripts/acceptance/`)
 - `scripts/acceptance/preflight.ts` — 只读自检：配置、执行异常提醒阈值、模型 Key（只报是否设置；`--probe` 时直连上游各发一个最小请求，核对鉴权、模型名与用量字段）、各路径所需 Agent 能力、Docker 镜像、GitHub App 对 A / B 仓库的访问、发布工作流只能手动触发、B 仓库预置 Issue、飞书凭证
 - `scripts/acceptance/fault.ts` — 故障注入：只读轮询数据库，等脚本启动后新出现的节点（阶段认领、外部操作准备 / 完成、门禁待定 / 批准）再 SIGKILL 核心（按核心锁 pid）或 kill 该阶段的容器；`watch` 监视同一阶段的并发容器

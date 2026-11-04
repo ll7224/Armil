@@ -44,6 +44,12 @@ export class CoreClient {
     }
   }
 
+  coordinationIndex(): Promise<import('./coordination.js').CoordinationIndex> { return this.request('/api/v1/coordination/conversations'); }
+  coordinationCreate(input: Omit<import('./coordination.js').CoordinationConversation,'id'|'createdAt'>): Promise<import('./coordination.js').CoordinationConversation> { return this.request('/api/v1/coordination/conversations',{method:'POST',body:JSON.stringify(input)}); }
+  coordinationHistory(id:string,before?:number): Promise<import('./coordination.js').CoordinationSnapshot> { return this.request(`/api/v1/coordination/conversations/${encodeURIComponent(id)}/messages${before?`?before=${before}`:''}`); }
+  coordinationPost(id:string,input:{body:string;clientKey:string;intent:'discuss'|'delegate'}): Promise<import('./coordination.js').CoordinationMessage> { return this.request(`/api/v1/coordination/conversations/${encodeURIComponent(id)}/messages`,{method:'POST',body:JSON.stringify(input)}); }
+  coordinationRetry(id:string,messageId:string): Promise<{ok:boolean}> { return this.request(`/api/v1/coordination/conversations/${encodeURIComponent(id)}/messages/${encodeURIComponent(messageId)}/retry`,{method:'POST'}); }
+
   projects(): Promise<{ projects: ProjectSummary[] }> {
     return this.request('/api/v1/projects');
   }

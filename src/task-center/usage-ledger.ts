@@ -12,7 +12,10 @@ import { microsToUsd, type NormalizedUsage } from './model-usage.js';
 
 /** 一次调用的归属：哪个项目、哪个工作项的哪个阶段的第几次尝试 */
 export interface UsageAttribution {
-  projectId: string;
+  projectId?: string;
+  scope?: 'project' | 'coordination';
+  conversationId?: string;
+  messageId?: string;
   workItemId?: string;
   stageId?: string;
   connectionId?: string;
@@ -61,6 +64,7 @@ export interface ProjectUsageSummary extends UsageTotals {
 /** 用量总览：所有项目合计 + 各项目合计（只含有调用记录的项目） */
 export interface UsageOverview {
   global: UsageTotals;
+  coordination: UsageTotals;
   projects: Array<UsageTotals & { projectId: string }>;
 }
 
@@ -78,13 +82,13 @@ export class UsageLedger {
   record(record: UsageRecord): void {
     this.db.prepare(`
       INSERT INTO model_usage (project_id, work_item_id, stage_id, connection_id, attempt, provider, model, status_code,
-        input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, cost_micros, metering, created_at)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, cost_micros, metering, created_at, scope, conversation_id, message_id)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     `).run(
-      record.projectId, record.workItemId ?? null, record.stageId ?? null, record.connectionId ?? null, record.attempt ?? null,
+      record.projectId ?? null, record.workItemId ?? null, record.stageId ?? null, record.connectionId ?? null, record.attempt ?? null,
       record.provider, record.model, record.statusCode,
       record.usage.inputTokens, record.usage.outputTokens, record.usage.cacheReadTokens, record.usage.cacheWriteTokens,
-      record.costMicros, record.metering, new Date().toISOString(),
+      record.costMicros, record.metering, new Date().toISOString(), record.scope ?? 'project', record.conversationId ?? null, record.messageId ?? null,
     );
   }
 
@@ -124,9 +128,9 @@ export class UsageLedger {
 
   /** 所有项目合计与各项目合计，供侧栏按所选项目展示 */
   overview(): UsageOverview {
-    const rows = this.db.prepare(`SELECT project_id AS projectId, ${TOTALS_COLUMNS} FROM model_usage GROUP BY project_id ORDER BY project_id`)
+    const rows = this.db.prepare(`SELECT project_id AS projectId, ${TOTALS_COLUMNS} FROM model_usage WHERE scope = 'project' GROUP BY project_id ORDER BY project_id`)
       .all() as Array<Record<string, number> & { projectId: string }>;
-    return { global: this.totals(), projects: rows.map(row => ({ projectId: row.projectId, ...totalsFromRow(row) })) };
+    return { global: this.totals(), coordination: totalsFromRow(this.db.prepare(`SELECT ${TOTALS_COLUMNS} FROM model_usage WHERE scope = 'coordination'`).get() as Record<string, number>), projects: rows.map(row => ({ projectId: row.projectId, ...totalsFromRow(row) })) };
   }
 
   /** 用量合计；不传 projectId 时为全局 */

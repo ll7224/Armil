@@ -50,6 +50,7 @@ export function usagePanel(overview: UsageOverview | undefined, projectId: strin
   return `<div class="usage" aria-label="用量">
       <div class="usage-scope"><span>用量</span><span class="usage-scope-name">${esc(scopeName)}</span></div>
       <div class="spend" title="按官方价格表折算，只用于统计；不含费用未知的调用"><span>费用</span><span class="mono">${totals ? usd(totals.costUsd) : '—'}</span></div>
+      ${!projectId && overview?.coordination ? `<div class="spend"><span>其中协调</span><span class="mono">${usd(overview.coordination.costUsd)}${overview.coordination.unpriced.calls ? '+' : ''}</span></div>` : ''}
       <div class="spend" title="${esc(tokenTitle)}"><span>Token</span><span class="mono">${totals ? tokenCount(all) : '—'}</span></div>
       <div class="spend" title="缓存读取占全部输入（含缓存读写）的比例"><span>缓存率</span><span class="mono">${rate === undefined ? '—' : `${(rate * 100).toFixed(1)}%`}</span></div>
       ${totals?.unpriced.calls ? `<div class="spend" title="模型不在官方价格表中或响应缺少用量，无法折算费用"><span>费用未知</span><span class="mono">${totals.unpriced.calls} 次调用</span></div>` : ''}
