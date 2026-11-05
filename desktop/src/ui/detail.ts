@@ -8,6 +8,7 @@
 import { isEnded } from '../archive.js';
 import { STAGE_LABELS } from '../board.js';
 import { ACTION_LABELS, CANDIDATE_ACTION_LABELS, CANDIDATE_ACTIONS, type Decision } from '../decisions.js';
+import { canInstruct, INSTRUCTION_MODE_LABELS, INSTRUCTION_STATUS_LABELS, instructionProgress, instructionTone, pausedNote, type InstructionDraft } from '../instructions.js';
 import { actorOf, type TimelineEntry } from '../timeline.js';
 import type { ProjectUsage, QuestionOptions, StageTask, WorkItemDetail } from '../types.js';
 import { callsign, clock, esc, isLong, since } from './dom.js';
@@ -126,6 +127,7 @@ export function plate(decision: Decision, state: PlateState, compact: boolean, m
     </form>`;
   }
   const actions = decision.kind === 'gate' ? decision.actions
+    : decision.kind === 'instruction' ? ['approve', 'reject']
     : decision.kind === 'escalation' ? (decision.loopback ? ['approve', 'reject', 'dismiss-loopback'] : ['approve', 'reject'])
     : decision.kind === 'candidate' ? CANDIDATE_ACTIONS : [];
   const label = (action: string) => action === 'dismiss-loopback' ? '标记误报并重试' : (decision.kind === 'candidate' ? CANDIDATE_ACTION_LABELS[action as 'approve'] : ACTION_LABELS[action as 'approve']);
@@ -136,6 +138,45 @@ export function plate(decision: Decision, state: PlateState, compact: boolean, m
     ${error}
     <div class="plate-actions">${actions.map(action => `<button type="button" data-act="${action}" class="${action === 'approve' ? 'btn-grease' : 'btn-plate'}"${disabled}>${esc(label(action))}</button>`).join('')}</div>
   </form>`;
+}
+
+/** 追加要求区的状态：草稿（含幂等键）、正在提交、错误与刚刚发送的说明 */
+export interface InstructionFormState {
+  draft: InstructionDraft;
+  busy?: boolean;
+  error?: string;
+  sent?: string;
+}
+
+/**
+ * 运行中追加的要求（PC-02）：每条要求按核心记录的状态显示进展，下方是追加表单。
+ * 紧凑模式只读；已停止的任务、等待来源要求审批的修正任务不显示表单。没有要求也不能追加时返回空串。
+ */
+export function instructionSection(detail: WorkItemDetail, form: InstructionFormState, compact: boolean): string {
+  const list = detail.instructions ?? [];
+  const paused = pausedNote(detail, list);
+  const rows = list.map(i => `<li class="instruction tone-${instructionTone(i)}">
+    <div class="instruction-head"><span class="flag">${esc(INSTRUCTION_MODE_LABELS[i.mode])}</span><span class="instruction-status">${esc(INSTRUCTION_STATUS_LABELS[i.status])}</span>${i.inputRevision ? `<span class="mono">第 ${i.inputRevision} 版</span>` : ''}<time datetime="${esc(i.createdAt)}">${esc(clock(i.createdAt))}</time></div>
+    <div class="prose">${esc(i.body)}</div>
+    <p class="instruction-progress">${esc(instructionProgress(i, detail.id))}</p>
+    ${i.targetWorkItemId !== detail.id ? `<button type="button" class="btn-ghost" data-jump="task:${esc(i.targetWorkItemId)}">打开修正任务</button>` : ''}
+  </li>`).join('');
+  const disabled = form.busy ? ' disabled' : '';
+  const composer = !canInstruct(detail, list) ? ''
+    : compact ? '<p class="plate-hint">拉宽窗口后可以追加执行要求。</p>'
+    : `<form class="instruction-form" data-instruction-form="${esc(detail.id)}">
+      <label for="instruction-body">追加执行要求</label>
+      <textarea id="instruction-body" name="instruction" rows="3" maxlength="20000" required placeholder="例如：不要改数据库结构"${disabled}>${esc(form.draft.body)}</textarea>
+      <div class="instruction-send"><select name="mode" aria-label="方式"${disabled}>
+        <option value="constraint"${form.draft.mode === 'constraint' ? ' selected' : ''}>补充约束：旧执行退出后直接载入</option>
+        <option value="replan"${form.draft.mode === 'replan' ? ' selected' : ''}>改变方案：旧执行退出后等你批准</option>
+      </select><button type="submit" class="btn-ink"${disabled}>发送</button></div>
+      <p class="setup-note">发送后先暂停旧执行，确认它已退出再按新要求重新开始；未提交的改动不会带进新尝试。已合并或已完成的任务不倒退，另建修正任务。</p>
+      ${form.error ? `<p class="form-error" role="alert">${esc(form.error)}</p>` : ''}
+      ${form.sent ? `<p class="setup-note" role="status">${esc(form.sent)}</p>` : ''}
+    </form>`;
+  if (!list.length && !composer) return '';
+  return `<section class="sheet-instructions" aria-label="追加要求">${paused ? `<p class="sheet-paused">${esc(paused)}</p>` : ''}${list.length ? `<ol class="instructions">${rows}</ol>` : ''}${composer}</section>`;
 }
 
 /** 影子模式：校准表与确认 / 跳过 */
@@ -165,7 +206,7 @@ export function taskSheet(
   detail: WorkItemDetail,
   timeline: { entries: TimelineEntry[]; truncated: boolean } | undefined,
   projectName: string,
-  options: { compact: boolean; back: boolean; discussion?: string; usage?: ProjectUsage },
+  options: { compact: boolean; back: boolean; discussion?: string; usage?: ProjectUsage; instructions?: string },
 ): string {
   const stages = [...detail.stages].sort((a, b) => a.seq - b.seq);
   const current = stages.find(stage => stage.status !== 'completed');
@@ -199,6 +240,7 @@ export function taskSheet(
       ${isEnded(detail) ? `<div class="sheet-tools">${detail.archivedAt ? `<span class="flag">已归档 · ${esc(clock(detail.archivedAt))}</span>` : ''}<button type="button" class="btn-ghost" data-archive="${esc(detail.id)}" data-archived="${detail.archivedAt ? 'false' : 'true'}">${detail.archivedAt ? '取消归档' : '归档'}</button><span class="sheet-tools-note" role="status" hidden></span></div>` : ''}
     </header>
     <ol class="rail" aria-label="阶段">${stages.map(stage => stageCell(stage, current)).join('')}</ol>
+    ${options.instructions ?? ''}
     ${options.discussion ?? ''}
     <section class="sheet-log" aria-label="记录">
       <details class="goal"${timeline ? '' : ' open'}><summary>目标${detail.background ? '与背景' : ''}</summary><div class="prose">${esc(detail.goal)}${detail.background ? `\n\n${esc(detail.background)}` : ''}</div></details>

@@ -103,6 +103,7 @@
 ### 5.1 验收脚本 (`scripts/acceptance/`)
 - `scripts/acceptance/preflight.ts` — 只读自检：配置、执行异常提醒阈值、模型 Key（只报是否设置；`--probe` 时直连上游各发一个最小请求，核对鉴权、模型名与用量字段）、各路径所需 Agent 能力、Docker 镜像、GitHub App 对 A / B 仓库的访问、发布工作流只能手动触发、B 仓库预置 Issue、飞书凭证
 - `scripts/acceptance/fault.ts` — 故障注入：只读轮询数据库，等脚本启动后新出现的节点（阶段认领、外部操作准备 / 完成、门禁待定 / 批准）再 SIGKILL 核心（按核心锁 pid）或 kill 该阶段的容器；`watch` 监视同一阶段的并发容器
+- `scripts/acceptance/correction.ts` — PC-02 真实验收（`--live`）：隔离数据库与网络，真实 Claude Code Worker 执行研发阶段，运行中追加「不要修改 package.json」，再核对分支改动、断网容器里的 `npm test` 与 `/version` 实际行为；不推送、不发布
 - `scripts/acceptance/invariants.ts` / `audit.ts` — 事后审计：回放认领事件、核对远端执行（`checkPlacements`：每次尝试只派给一台机器、结果只从被指派的机器收下、作废后不再收结果）、核对外部操作与通知，查询 GitHub 上每个工作项分支的 PR 数与发布工作流运行次数
 
 ### 6. 偃师桌面端 (`desktop/`，Tauri 2，pnpm workspace 包 `agent-os-desktop`；产品事实见 `desktop/PRODUCT.md`，视觉系统见 `desktop/DESIGN.md`)
@@ -115,6 +116,7 @@
 - `desktop/src/deep-link.ts` — 深链接：解析 `agent-os://task/<id>`（只认 task、id 只允许字母数字与连字符），冷启动用 `getCurrent`、运行中用 `onOpenUrl`
 - `desktop/src/decisions.ts` — 「需要我决定」条目：待作答澄清、待定门禁审批（方案 / 合并 / 发布）、越界请求，以及各门禁可用的决定；建议区候选（批准开发 / 拒绝 / 要求重评）排在其后
 - `desktop/src/agent-choice.ts` — 新建任务时按阶段能力指定执行 Agent 的纯函数：按任务类型只列会经过的阶段能力，读出表单选择
+- `desktop/src/instructions.ts` — 运行中纠正（PC-02）的纯函数：要求的状态说法与色调、进展说明（「已载入」不等于已完成）、暂停提示、追加草稿（幂等键随草稿保存，发送成功才换新）、能否追加；任务详情的「追加执行要求」区由 `ui/detail.ts` 的 `instructionSection` 渲染，「待我决定」的「改变方案」组由 `decisions.ts` / `inbox.ts` 整理，时间线记下每一步与被作废的迟到结果
 - `desktop/src/archive.ts` — 归档（纯函数）：已结束（完成 / 失败）的任务可以收起；任务列表与流转视图不显示已归档的，任务列表底部「已归档」区可展开查看，已结束的槽位有「全部归档」，任务详情可归档 / 取消归档；⌘K 仍能搜到（标「已归档」）
 - `desktop/src/timeline.ts` — 任务时间线纯函数：对比同一实体的前后版本，把事件历史整理成「谁、何时、做了什么」的批注（阶段认领 / 完成 / 失败 / 待人处理、门禁与越界请求的开出与决定、方案与澄清）
 - 任务时间线接口返回最近 2000 条事件并按序号升序排列；较早记录被清理或超出本次加载范围时，`truncated` 为 true，桌面端显示提示。

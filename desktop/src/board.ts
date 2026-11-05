@@ -111,6 +111,8 @@ function nextStep(item: BoardItem, current: StageTask | undefined, label: string
   if (item.status === 'completed') return '已完成';
   if (item.status === 'failed') return '已失败，需要人工查看原因';
   if (!current) return '等待生成阶段';
+  // 运行中纠正（PC-02）：暂停期间不会开始新尝试，详情里有每条要求的进展
+  if (item.pausedByInstruction) return '暂停中：正在应用追加的要求';
   if (current.status === 'needs_attention') {
     if (current.attentionReason?.startsWith('待澄清')) return '需要你回答澄清问题';
     if (current.attentionReason?.startsWith('待方案审核')) return '需要你审核方案';

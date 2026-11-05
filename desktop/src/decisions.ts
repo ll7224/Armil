@@ -14,6 +14,8 @@ export type Decision =
   | { kind: 'clarification'; id: string; workItemId: string; workItemTitle: string; title: string; questions: string[]; options: Array<QuestionOptions | null>; createdAt: string }
   | { kind: 'gate'; id: string; workItemId: string; workItemTitle: string; title: string; body: string; actions: GateAction[]; createdAt: string }
   | { kind: 'escalation'; id: string; workItemId: string; workItemTitle: string; title: string; body: string; loopback: boolean; createdAt: string }
+  /** 待批准的改变方案（运行中纠正，PC-02）：批准后载入，拒绝则按原要求继续 */
+  | { kind: 'instruction'; id: string; workItemId: string; workItemTitle: string; title: string; body: string; createdAt: string }
   | { kind: 'candidate'; id: string; projectId: string; title: string; body: string; url: string; score: number; createdAt: string }
   | {
     kind: 'intake'; id: string; projectId: string; title: string; body: string; createdAt: string;
@@ -43,6 +45,9 @@ export const GATE_ACTIONS: Record<GateApproval['gate'], GateAction[]> = {
 export const ACTION_LABELS: Record<GateAction, string> = {
   approve: '批准', 'request-changes': '要求修改', reject: '拒绝', stop: '停止任务',
 };
+
+/** 改变方案的决定 */
+export const INSTRUCTION_ACTIONS = ['approve', 'reject'] as const;
 
 /** 越界请求种类的中文名 */
 const ESCALATION_KINDS = { network: '网络访问', agent: 'Agent 申请', delivery: '交付检查', repair: '修复上限' } as const;
@@ -79,6 +84,18 @@ export function toDecisions(pending: PendingDecisions, board: Board, projectName
     ...pending.escalations.map(escalation => ({
       kind: 'escalation' as const, id: escalation.id, workItemId: escalation.workItemId, workItemTitle: titleOf(escalation.workItemId),
       title: `越界请求（${ESCALATION_KINDS[escalation.kind]}）：${escalation.subject}`, body: escalation.detail ?? '', loopback: escalation.kind === 'network' && ['localhost', '127.0.0.1', '::1'].includes(escalation.subject.toLowerCase()), createdAt: escalation.createdAt,
+    })),
+    ...(pending.instructions ?? []).map(instruction => ({
+      kind: 'instruction' as const, id: instruction.id, workItemId: instruction.workItemId, workItemTitle: titleOf(instruction.workItemId),
+      title: `改变方案：${instruction.body.split('\n')[0].slice(0, 60)}`,
+      body: [
+        instruction.body,
+        '',
+        instruction.targetWorkItemId === instruction.workItemId
+          ? '旧执行已停止，任务暂停中。批准后按新方案重新执行；拒绝则按原要求继续。'
+          : '原任务已合并或完成，不会倒退。批准后执行修正任务；拒绝则不执行修正任务，原任务的发布照常。',
+      ].join('\n'),
+      createdAt: instruction.createdAt,
     })),
   ];
   decisions.sort((a, b) => a.createdAt.localeCompare(b.createdAt));

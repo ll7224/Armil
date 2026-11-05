@@ -450,3 +450,38 @@ for (const phase of ['merged', 'completed']) for (const decision of ['approved',
     }
   });
 }
+
+test('notifications: a replan awaiting approval and an unconfirmed exit each become one decision notification', async t => {
+  const { notificationFor } = await import('../src/task-center/notifier.ts');
+  const c = harness(t);
+  const item = c.store.createWorkItem({ projectId: 'p', template: 'standalone-test', title: '修登录', goal: 'g' });
+  const { instruction: plan } = c.store.receiveInstruction(item.id, instruction('改用 GraphQL', 'r', { mode: 'replan' }), 'admin');
+  c.store.noteInstructionExit(item.id, 'Docker 查询失败');
+  c.store.noteInstructionExit(item.id, 'Docker 查询失败');
+  c.store.settleInstructions(item.id);
+  const notes = c.store.listEventsAfter(0).map(event => notificationFor(event, c.store)).filter(Boolean);
+  const keys = notes.map(n => n.key);
+  assert.ok(keys.includes(`instruction:${plan.id}`));
+  // 事件发生时已不再 pausing：按数据库当前状态判断，不再提醒退出问题
+  assert.ok(!keys.includes(`instruction-exit:${plan.id}`));
+  assert.equal(notes.find(n => n.key === `instruction:${plan.id}`).kind, 'decision');
+
+  const other = c.store.createWorkItem({ projectId: 'p', template: 'standalone-test', title: '另一个', goal: 'g' });
+  const { instruction: stuck } = c.store.receiveInstruction(other.id, instruction(), 'admin');
+  const seq = c.store.latestEventSeq();
+  c.store.noteInstructionExit(other.id, 'Docker 查询失败');
+  const exit = c.store.listEventsAfter(seq).map(event => notificationFor(event, c.store)).filter(Boolean);
+  assert.deepEqual(exit.map(n => n.key), [`instruction-exit:${stuck.id}`]);
+});
+
+test('HTTP: pending replans are listed for the inbox', async t => {
+  const c = harness(t, { executor: controllable(() => false) });
+  const request = await c.api();
+  const item = c.store.createWorkItem({ projectId: 'p', template: 'standalone-test', title: 't', goal: 'g' });
+  const { instruction: plan } = c.store.receiveInstruction(item.id, instruction('改用 GraphQL', 'r', { mode: 'replan' }), 'admin');
+  assert.deepEqual((await (await request('/instructions')).json()).instructions, []);
+  c.store.settleInstructions(item.id);
+  const listed = (await (await request('/instructions')).json()).instructions;
+  assert.deepEqual(listed.map(i => i.id), [plan.id]);
+  assert.equal((await request('/instructions?status=nope')).status, 400);
+});

@@ -2,7 +2,15 @@
 
 任务执行到一半，你说「不要改数据库结构」，核心会先挡住旧方向，再中止旧执行、确认它已退出，然后带着新要求重新开始。每一步都写进数据库，不会把「已收到」说成「已生效」。
 
-这是 PC-02（#143）的核心与接口部分；桌面端入口、总协调的「补充执行要求」动作与本机容器实测在后续 PR 交付。
+这是 PC-02（#143）。远端机器上的纠正由 PC-04（#145）交付。
+
+## 在哪里追加
+
+- **偃师任务详情**：阶段轨道下方的「追加执行要求」。选方式、写要求、发送；上方逐条显示每条要求的进展。紧凑模式（窄于 760px）只读。已停止的任务、等待来源要求审批的修正任务不显示表单。
+- **总协调对话**：选「委托任务」发送，例如「网站项目的登录修复不要改数据库结构」。协调 Agent 用 `instruct` 动作提交，幂等键绑定来源消息，进展（未确认退出、等你批准、已载入、已核验、被拒绝、不再生效）回到原对话。「讨论 / 查进度」的消息不能追加要求。
+- **接口**：见下文。
+
+「改变方案」等你批准时进入「待我决定」的「改变方案」一组，也会发「需要我决定」通知；没能确认旧执行退出时同样通知一次。决定只在偃师里作出。任务卡片在暂停期间显示「暂停中：正在应用追加的要求」，时间线记下每一步与被作废的迟到结果。
 
 ## 两种方式
 
@@ -77,7 +85,12 @@
   返回 202 与 `{ instruction, workItem }`，此时要求通常还是 `pausing`；之后的进展看 `instruction.status` 与 `work_item.instruction` 事件。
 
 - `POST /api/v1/work-items/{id}/instructions/{instructionId}/decision`：`{ "decision": "approved" | "rejected", "note": "可选" }`，只对 `awaiting_approval` 有效。
+- `GET /api/v1/instructions?status=awaiting_approval`：按状态列出要求（缺省为待批准的改变方案），只含核心配置里的项目；「待我决定」用它。
 
 工作项详情多了 `instructions`（按收到的顺序）以及 `pausedByInstruction`、`correctionCount`、`correctsWorkItemId`；阶段多了认领时的 `inputRevision` 与 `controlVersion`。暂停期间详情不返回受阻任务的 `controls`，原来的重试 / 停止接口返回 409。
 
 数据库迁移 v34；迁移前的认领没有版本记录，按初始版本 1 处理，照常完成。
+
+## 真实验收
+
+`node --import tsx scripts/acceptance/correction.ts --live --project sandbox-a`（会调用真实模型并产生费用）：隔离数据库与网络，真实 Claude Code Worker 执行研发阶段；容器运行 `--delay`（缺省 25）秒后追加「不要修改 package.json」，最后核对任务分支的改动、在断网容器里跑 `npm test`、实际调用 `/version`。只跑到研发阶段，不推送、不开 PR、不合并、不发布。结果见 `docs/acceptance/2026-11-06-pc02.md`。

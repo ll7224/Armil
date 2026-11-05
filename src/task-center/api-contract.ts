@@ -605,8 +605,8 @@ export const CoordinationIndexSchema = z.object({
 }).meta({id:'CoordinationIndex'});
 export const CoordinationSnapshotSchema = z.object({
   conversation:CoordinationConversationSchema,messages:z.array(CoordinationMessageSchema),nextBefore:z.number().int().nullable(),seq:z.number().int(),
-  actions:z.array(z.object({messageId:z.string(),kind:z.enum(['publish','plan']),status:z.enum(['pending','done']),input:CoordinationActionInput,
-    result:z.object({workItemId:z.string().optional(),planId:z.string().optional()}).nullable()})),
+  actions:z.array(z.object({messageId:z.string(),kind:z.enum(['publish','plan','instruct']),status:z.enum(['pending','done']),input:CoordinationActionInput,
+    result:z.object({workItemId:z.string().optional(),planId:z.string().optional(),instructionId:z.string().optional()}).nullable()})),
   workItems:z.array(WorkItemSchema),
 }).meta({id:'CoordinationSnapshot'});
 /** 写入 components.schemas 的全部结构，顺序即文档中的顺序 */
@@ -872,6 +872,14 @@ export function buildOpenApiDocument(version: string): Record<string, unknown> {
             503: { description: '核心未启用任务控制', ...json('Error') } },
         },
       }])),
+      '/api/v1/instructions': {
+        get: {
+          summary: '按状态列出运行中纠正的要求（缺省为待批准的改变方案），供「待我决定」使用',
+          parameters: [{ name: 'status', in: 'query', required: false, schema: { type: 'string', enum: ['pausing', 'awaiting_approval', 'applied', 'loaded', 'verified', 'rejected', 'superseded'] } }],
+          responses: { 200: { description: '要求', content: { 'application/json': { schema: { type: 'object', properties: { instructions: { type: 'array', items: ref('WorkItemInstruction') } }, required: ['instructions'] } } } },
+            400: errors[400], 401: errors[401] },
+        },
+      },
       '/api/v1/work-items/{id}/instructions': {
         post: {
           summary: '给任务追加执行要求（运行中纠正）：立即阻挡旧方向，确认旧执行退出后再载入；已合并或已完成的任务改为新建修正任务',

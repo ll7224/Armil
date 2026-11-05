@@ -20,7 +20,8 @@ import { LiveBoard, type ConnectionState } from '../live-board.js';
 import { buildTimeline, type TimelineEntry } from '../timeline.js';
 import type { BoardItem, Conversation, GateAction, LocalCli, TaskEvent, ModelProvider, ProjectSummary, ProjectUsage, PublishAgentOptions, UsageOverview, SetupAgent, SetupChange, SetupSnapshot, WorkItemDetail, JoinCode, Machines } from '../types.js';
 import { agentChoiceHtml, readAgentChoice } from '../agent-choice.js';
-import { blockedPlate, clearedPlate, intakePlate, looseSheet, plate, STATUS_NAMES, taskSheet, type PlateState } from './detail.js';
+import { blockedPlate, clearedPlate, instructionSection, intakePlate, looseSheet, plate, STATUS_NAMES, taskSheet, type InstructionFormState, type PlateState } from './detail.js';
+import { INSTRUCTION_STATUS_LABELS, newInstructionDraft } from '../instructions.js';
 import { callsign, esc } from './dom.js';
 import { ICONS } from './icons.js';
 import { navCost, usagePanel } from './usage.js';
@@ -100,6 +101,8 @@ export class App {
   private compact = matchMedia(COMPACT_QUERY).matches;
   private details = new Map<string, { detail: WorkItemDetail; timeline?: { entries: TimelineEntry[]; truncated: boolean }; usage?: ProjectUsage }>();
   private plates = new Map<string, PlateState & { workItemId?: string }>();
+  /** 各任务「追加执行要求」的草稿与提交状态；草稿带幂等键，发送失败重试沿用同一个键 */
+  private instructionForms = new Map<string, InstructionFormState>();
   private drawnPlate = '';
   private timers = new Map<string, ReturnType<typeof setTimeout>>();
   private live?: LiveBoard;
@@ -195,6 +198,13 @@ export class App {
 
   /** 讨论区不在看板里：按事件合并消息；阶段变化可能改变「能否在讨论中出方案」，重新读取 */
   private onEvent(event: TaskEvent): void {
+    if (event.type === 'work_item.instruction') {
+      const { instruction } = event.payload;
+      this.debounce('decisions', 200, () => void this.refreshDecisions());
+      const selected = this.selection?.kind === 'task' ? this.selection.id : undefined;
+      if (selected && (selected === instruction.workItemId || selected === instruction.targetWorkItemId)) this.debounce('detail', 300, () => void this.loadDetail(selected));
+      return;
+    }
     if (this.view === 'coordination' && (event.type === 'coordination.updated' || (event.type === 'work_item.updated' && this.coordination.links(event.payload.workItem.id))))
       this.debounce('coordination',100,()=>void this.coordination.refresh());
     if(event.type==='project_plan.updated' || event.type==='project_suggestion.updated') {
@@ -770,10 +780,16 @@ export class App {
         // 讨论区输入框里正在写的内容、光标与焦点在重画后原样放回
         const draft = sameTask ? scroll.querySelector<HTMLTextAreaElement>('textarea[name=discussion]') : null;
         const kept = draft ? { value: draft.value, start: draft.selectionStart, end: draft.selectionEnd, focused: document.activeElement === draft } : undefined;
+        // 追加要求的草稿在状态里，重画时由 instructionSection 放回；这里只放回光标与焦点
+        const instructionInput = sameTask ? scroll.querySelector<HTMLTextAreaElement>('textarea[name=instruction]') : null;
+        const instructionCaret = instructionInput && document.activeElement === instructionInput ? { start: instructionInput.selectionStart, end: instructionInput.selectionEnd } : undefined;
         if (!this.discussions.has(selection.id)) void this.loadDiscussion(selection.id);
         const talk = this.discussions.get(selection.id);
         scroll.innerHTML = taskSheet(cached.detail, cached.timeline, this.projectName(cached.detail.projectId), { compact: this.compact, back,
-          discussion: discussionSection(selection.id, talk?.data, talk?.error), usage: cached.usage });
+          discussion: discussionSection(selection.id, talk?.data, talk?.error), usage: cached.usage,
+          instructions: instructionSection(cached.detail, this.instructionForm(selection.id), this.compact) });
+        const instructionAgain = scroll.querySelector<HTMLTextAreaElement>('textarea[name=instruction]');
+        if (instructionAgain && instructionCaret) { instructionAgain.focus({ preventScroll: true }); instructionAgain.setSelectionRange(instructionCaret.start, instructionCaret.end); }
         for (const details of scroll.querySelectorAll<HTMLDetailsElement>('details[data-key]')) details.open = open.has(details.dataset.key!);
         const messages = scroll.querySelector<HTMLElement>('.discussion-log');
         if (messages) messages.scrollTop = messages.scrollHeight;
@@ -951,6 +967,7 @@ export class App {
         if (gitlab) gitlab.hidden = !isGitlabUrl(target.value);
       }
       this.rememberNote(event.target as HTMLTextAreaElement);
+      this.rememberInstruction(target);
       this.rememberEditor();
     });
     this.root.addEventListener('keydown', event => {
@@ -1232,6 +1249,7 @@ export class App {
     if (form.matches('[data-compose]')) return this.publish(form);
     if (form.matches('[data-inspection-form]')) return this.inspectProject(form);
     if (form.matches('[data-discussion-form]')) return this.sendDiscussion(form);
+    if (form.matches('[data-instruction-form]')) return this.sendInstruction(form);
     if (form.matches('[data-plate]') && form.dataset.plate!.startsWith('clarification:')) return this.decide(form.dataset.plate!, 'answer', form);
   }
 
@@ -1555,6 +1573,10 @@ export class App {
       if (kind === 'gate') {
         await this.client.decideGate(id, action as GateAction, note);
         done = { approve: '已放行', reject: '已拒绝', 'request-changes': '已退回修改', stop: '已停止任务' }[action as GateAction];
+      } else if (kind === 'instruction') {
+        if (!workItemId) throw new Error('这件事已经处理完了，请刷新。');
+        await this.client.decideInstruction(workItemId, id, action === 'approve' ? 'approved' : 'rejected', note);
+        done = action === 'approve' ? '已批准，按新方案重新执行' : '已拒绝，按原要求继续';
       } else if (kind === 'escalation') {
         await this.client.decideEscalation(id, action as 'approve' | 'reject' | 'dismiss-loopback', note);
         done = action === 'approve' ? '已批准越界请求' : action === 'dismiss-loopback' ? '已标记误报并重试' : '已拒绝越界请求';
@@ -1583,6 +1605,46 @@ export class App {
       this.plates.set(key, { error: `没能提交：${(failure as Error).message}` });
       this.renderPlate();
     }
+  }
+
+  private instructionForm(id: string): InstructionFormState {
+    let state = this.instructionForms.get(id);
+    if (!state) this.instructionForms.set(id, state = { draft: newInstructionDraft() });
+    return state;
+  }
+
+  /** 追加要求的内容与方式随输入记下：后台事件让详情重画时不冲掉；改了内容就清掉上次的结果说明 */
+  private rememberInstruction(target: HTMLInputElement): void {
+    const form = target.closest?.<HTMLFormElement>('[data-instruction-form]');
+    if (!form) return;
+    const state = this.instructionForm(form.dataset.instructionForm!);
+    if (target.name === 'instruction') state.draft.body = target.value;
+    if (target.name === 'mode') state.draft.mode = target.value === 'replan' ? 'replan' : 'constraint';
+    state.sent = undefined;
+  }
+
+  /**
+   * 发送追加要求：带上详情里的控制版本，他人刚改过时核心返回冲突，草稿与幂等键保留，刷新后可重发。
+   * 返回 202 只代表已收到并建立阻挡，进展以要求的状态为准。
+   */
+  private async sendInstruction(form: HTMLFormElement): Promise<void> {
+    const id = form.dataset.instructionForm!;
+    const state = this.instructionForm(id);
+    const body = state.draft.body.trim();
+    if (!body || state.busy) return;
+    const expectedControlVersion = this.details.get(id)?.detail.controlVersion ?? 1;
+    this.instructionForms.set(id, { ...state, busy: true, error: undefined, sent: undefined });
+    this.renderPane();
+    try {
+      const { instruction, workItem } = await this.client.instructWorkItem(id, { clientKey: state.draft.clientKey, expectedControlVersion, body, mode: state.draft.mode });
+      this.instructionForms.set(id, { draft: newInstructionDraft(), sent: `已收到：${INSTRUCTION_STATUS_LABELS[instruction.status]}。生效进展见上方。` });
+      this.details.set(id, { ...this.details.get(id), detail: workItem });
+      await this.loadDetail(id);
+    } catch (error) {
+      this.instructionForms.set(id, { ...this.instructionForm(id), busy: false, error: `没有发出：${(error as Error).message}` });
+      await this.loadDetail(id);
+    }
+    this.renderPane();
   }
 
   /** 受阻放行板的处理说明随输入记下：后台事件让放行板重画时，不冲掉正在填写的内容 */

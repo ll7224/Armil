@@ -2,7 +2,8 @@
  * 出站通知器 (Notifier)
  *
  * 订阅看板事件，把四类需要人知道的事转成通知并经通道推送：
- * - decision：进入「需要我决定」——门禁审批（方案 / 合并 / 发布）、越界请求、待澄清，以及其他转为待人处理的阶段；
+ * - decision：进入「需要我决定」——门禁审批（方案 / 合并 / 发布）、越界请求、待澄清、待批准的改变方案、
+ *   没能确认旧执行退出的运行中纠正，以及其他转为待人处理的阶段；
  * - failed：工作项执行失败（含被停止或拒绝）；
  * - budget：执行用量异常——单次执行尝试的用量超过提醒阈值（D21，只提醒、不中止；沿用原通知种类名以兼容已有配置与记录）；
  * - released：发布流水线运行成功、核验完成。
@@ -93,6 +94,19 @@ export function notificationFor(event: TaskEvent, store: TaskStore): PendingNoti
         && store.listOperations(item.id, 'release').some(operation => operation.status === 'done')) {
         return forItem(item, 'released', `released:${item.id}`, '发布完成', excerpt(stage.result ?? '发布流水线运行成功，已核验'));
       }
+      return undefined;
+    }
+    case 'work_item.instruction': {
+      const instruction = store.getInstruction(event.payload.instruction.id);
+      if (!instruction) return undefined;
+      const item = store.getWorkItem(instruction.workItemId)!;
+      if (instruction.status === 'awaiting_approval')
+        return forItem(item, 'decision', `instruction:${instruction.id}`, '改变方案待批准',
+          `**${excerpt(instruction.body)}**\n${instruction.targetWorkItemId === item.id ? '旧执行已停止，任务暂停中' : '原任务已合并，修正任务暂停中'}，等你在偃师批准或拒绝。`);
+      // 没能确认旧执行退出：任务一直暂停，每条要求只提醒一次（之后自动再试）
+      if (instruction.status === 'pausing' && instruction.exitError)
+        return forItem(item, 'decision', `instruction-exit:${instruction.id}`, '追加要求未能生效',
+          `没能确认旧执行已退出：${excerpt(instruction.exitError)}\n任务保持暂停，核心会自动再试；恢复执行环境后即可继续。`);
       return undefined;
     }
     case 'attempt.usage_alert': {
