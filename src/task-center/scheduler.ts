@@ -335,6 +335,9 @@ export class TaskScheduler {
       const agent = stage.agentId ? this.options.agents.get(stage.agentId) : undefined;
       try {
         await this.executor.ensureStopped?.(stage, agent, 'instruction');
+        const project = this.projects.find(p => p.id === item.projectId);
+        if (!project) throw new Error(`项目未配置: ${item.projectId}`);
+        await this.executor.reconcileInstruction?.(stage, project);
       } catch (error) {
         this.store.noteInstructionExit(workItemId, (error as Error).message);
         return;
@@ -529,7 +532,7 @@ export class TaskScheduler {
     const workItem = this.store.getWorkItem(stage.workItemId)!;
     const project = this.projects.find(candidate => candidate.id === workItem.projectId);
     if (!project) {
-      this.store.failStage(stage.id, owner, `项目未配置: ${workItem.projectId}`);
+      this.store.failStage(stage, owner, `项目未配置: ${workItem.projectId}`);
       return;
     }
 
@@ -603,29 +606,29 @@ export class TaskScheduler {
         : await this.executor.run(execution);
       // 被运行中纠正中止：结果作废，阶段由指令流程放回就绪（store 层的控制版本核对兜底迟到的写回）
       if (run.instructed) return;
-      if (run.pauseReason) this.store.markNeedsAttention(stage.id, owner, run.pauseReason);
+      if (run.pauseReason) this.store.markNeedsAttention(stage, owner, run.pauseReason);
       else if (interrupted && !leaseLost) this.retryInterrupted(stage, owner, interrupted);
-      else if (needsAttention) this.store.markNeedsAttention(stage.id, owner, needsAttention);
-      else if (run.upstreamLimitReason && !leaseLost) this.store.markNeedsAttention(stage.id, owner, run.upstreamLimitReason);
+      else if (needsAttention) this.store.markNeedsAttention(stage, owner, needsAttention);
+      else if (run.upstreamLimitReason && !leaseLost) this.store.markNeedsAttention(stage, owner, run.upstreamLimitReason);
       else if (rework && !leaseLost) {
         // 检验未通过：退回研发；没有研发阶段（如独立测试）时，失败报告本身就是结果
-        const outcome = this.store.reworkFromStage(stage.id, owner, rework.reason, this.options.maxRepairRounds ?? 2);
-        if (outcome.kind === 'no-develop') this.store.completeStage(stage.id, owner, output);
+        const outcome = this.store.reworkFromStage(stage, owner, rework.reason, this.options.maxRepairRounds ?? 2);
+        if (outcome.kind === 'no-develop') this.store.completeStage(stage, owner, output);
       }
-      else if (run.silentReason) this.store.failStage(stage.id, owner, run.silentReason);
-      else if (!leaseLost) this.store.completeStage(stage.id, owner, output, followUp);
+      else if (run.silentReason) this.store.failStage(stage, owner, run.silentReason);
+      else if (!leaseLost) this.store.completeStage(stage, owner, output, followUp);
     } catch (error) {
       if (run.instructed) {
         // 同上：被运行中纠正中止的执行不写回
       } else if (run.pauseReason) {
-        this.store.markNeedsAttention(stage.id, owner, run.pauseReason);
+        this.store.markNeedsAttention(stage, owner, run.pauseReason);
       } else if (run.upstreamLimitReason && !leaseLost && !this.stopping) {
-        this.store.markNeedsAttention(stage.id, owner, run.upstreamLimitReason);
+        this.store.markNeedsAttention(stage, owner, run.upstreamLimitReason);
       } else if (run.silentReason) {
-        this.store.failStage(stage.id, owner, run.silentReason);
+        this.store.failStage(stage, owner, run.silentReason);
       } else if (!leaseLost && !this.stopping) {
         // 停机时保留认领，由下一个核心经 recoverInterrupted 核对
-        this.store.failStage(stage.id, owner, error instanceof Error ? error.message : String(error));
+        this.store.failStage(stage, owner, error instanceof Error ? error.message : String(error));
       }
     } finally {
       clearInterval(watchdog);
@@ -641,9 +644,9 @@ export class TaskScheduler {
     const maxAttempts = this.options.maxStageAttempts ?? 3;
     const interruptions = stage.attempts - (stage.retryBase ?? 0);
     if (interruptions >= maxAttempts) {
-      this.store.markNeedsAttention(stage.id, owner, `${reason}；已中断 ${interruptions} 次${stage.retryBase ? '（自上次手动重试起）' : ''}，超过自动重试上限 ${maxAttempts}`);
+      this.store.markNeedsAttention(stage, owner, `${reason}；已中断 ${interruptions} 次${stage.retryBase ? '（自上次手动重试起）' : ''}，超过自动重试上限 ${maxAttempts}`);
     } else {
-      this.store.releaseStage(stage.id, owner);
+      this.store.releaseStage(stage, owner);
     }
   }
 
@@ -664,22 +667,22 @@ export class TaskScheduler {
         const interruptions = stage.attempts - (stage.retryBase ?? 0);
         if (interruptions >= maxAttempts) {
           const since = stage.retryBase ? '（自上次手动重试起）' : '';
-          this.store.markNeedsAttention(stage.id, previousOwner, `已中断 ${interruptions} 次${since}，超过自动重试上限 ${maxAttempts}`);
+          this.store.markNeedsAttention(stage, previousOwner, `已中断 ${interruptions} 次${since}，超过自动重试上限 ${maxAttempts}`);
           continue;
         }
         const workItem = this.store.getWorkItem(stage.workItemId)!;
         const project = this.projects.find(candidate => candidate.id === workItem.projectId);
         if (!project) {
-          this.store.markNeedsAttention(stage.id, previousOwner, `项目未配置: ${workItem.projectId}`);
+          this.store.markNeedsAttention(stage, previousOwner, `项目未配置: ${workItem.projectId}`);
           continue;
         }
         const lastAgent = stage.agentId ? this.options.agents.get(stage.agentId) : undefined;
         const verdict = await this.executor.inspectInterrupted(stage, project, lastAgent);
         if (verdict.kind === 'restart') {
-          this.store.releaseStage(stage.id, previousOwner);
+          this.store.releaseStage(stage, previousOwner);
         } else if (verdict.kind === 'reattach') {
           if (!lastAgent || !this.executor.reattach) {
-            this.store.markNeedsAttention(stage.id, previousOwner, '执行仍在进行，但无法接回（Agent 已从配置移除或执行器不支持接回）');
+            this.store.markNeedsAttention(stage, previousOwner, '执行仍在进行，但无法接回（Agent 已从配置移除或执行器不支持接回）');
             continue;
           }
           // 接管认领但不计新尝试，然后接上仍在运行的执行
@@ -688,11 +691,11 @@ export class TaskScheduler {
           const slot = taken && isCliEngine(lastAgent.engine) ? this.options.cliSlots?.tryAcquire(`任务中心阶段 ${stage.id}（接回）`) : undefined;
           if (taken) this.launch(taken, lastAgent, 'reattach', slot ? { slot } : {});
         } else if (verdict.kind === 'completed') {
-          this.store.completeStage(stage.id, previousOwner, verdict.output);
+          this.store.completeStage(stage, previousOwner, verdict.output);
         } else if (verdict.kind === 'failed') {
-          this.store.failStage(stage.id, previousOwner, verdict.error);
+          this.store.failStage(stage, previousOwner, verdict.error);
         } else {
-          this.store.markNeedsAttention(stage.id, previousOwner, verdict.reason);
+          this.store.markNeedsAttention(stage, previousOwner, verdict.reason);
         }
       } finally {
         this.recovering.delete(stage.id);

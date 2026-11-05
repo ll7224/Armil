@@ -401,3 +401,52 @@ test('HTTP: posting an instruction returns 202 with the detail; conflicts are 40
   assert.ok(doc.paths['/api/v1/work-items/{id}/instructions'].post);
   assert.ok(doc.paths['/api/v1/work-items/{id}/instructions/{instructionId}/decision'].post);
 });
+
+test('old attempt identity cannot borrow a new claim even with the same owner', t => {
+  const c = harness(t);
+  const item = c.store.createWorkItem({ projectId: 'p', template: 'standalone-test', title: 't', goal: 'g' });
+  const old = c.store.claimStage(c.store.listStageTasks(item.id)[0].id, 'core', 90_000, 'worker');
+  c.store.receiveInstruction(item.id, instruction(), 'admin');
+  c.store.settleInstructions(item.id);
+  const current = c.store.claimStage(old.id, 'core', 90_000, 'worker');
+  assert.throws(() => assertCurrentAttempt(c.store, old), /取代/);
+  assert.doesNotThrow(() => assertCurrentAttempt(c.store, current));
+  for (const ref of [old, old.id]) {
+    assert.equal(c.store.completeStage(ref, 'core', 'OLD RESULT'), false);
+    assert.equal(c.store.failStage(ref, 'core', 'old failure'), false);
+    assert.equal(c.store.markNeedsAttention(ref, 'core', 'old attention'), false);
+    assert.equal(c.store.releaseStage(ref, 'core'), false);
+    assert.equal(c.store.reworkFromStage(ref, 'core', 'old rework', 2).kind, 'not-owner');
+  }
+  assert.equal(c.store.getStageTask(old.id).status, 'claimed');
+  const events = c.store.listWorkItemEvents(item.id).filter(e => e.type === 'stage_task.stale_result');
+  assert.ok(events.slice(0, 5).every(e => e.payload.attempt === old.attempts));
+  assert.equal(c.store.completeStage(current, 'core', 'new result'), true);
+});
+
+for (const phase of ['merged', 'completed']) for (const decision of ['approved', 'rejected']) {
+  test(`${phase} replan blocks its linked task until ${decision}, preserving original release`, t => {
+    const c = harness(t);
+    const item = c.store.createWorkItem({ projectId: 'p', template: 'development', title: 't', goal: 'g' });
+    for (const stage of c.store.listStageTasks(item.id).slice(0, phase === 'merged' ? 5 : 6)) {
+      const claim = c.store.claimStage(stage.id, 'core', 90_000, 'worker');
+      c.store.completeStage(claim, 'core', 'done');
+    }
+    const received = c.store.receiveInstruction(item.id, instruction('改用 GraphQL', 'replan', { mode: 'replan' }), 'admin').instruction;
+    assert.equal(received.status, 'awaiting_approval');
+    assert.equal(received.inputRevision, undefined);
+    const first = c.store.listStageTasks(received.targetWorkItemId)[0];
+    assert.equal(c.store.claimStage(first.id, 'core', 90_000, 'worker'), undefined);
+    assert.throws(() => c.store.receiveInstruction(received.targetWorkItemId, instruction('补充约束'), 'admin'), /等待来源要求/);
+    assert.equal(c.store.getWorkItem(item.id).pausedByInstruction, undefined);
+    assert.equal(c.store.receiveInstruction(item.id, instruction('改用 GraphQL', 'replan', { mode: 'replan' }), 'admin').instruction.id, received.id);
+    c.store.decideInstruction(item.id, received.id, decision, undefined, 'admin');
+    const claimed = c.store.claimStage(first.id, 'core', 90_000, 'worker');
+    assert.equal(!!claimed, decision === 'approved');
+    assert.equal(c.store.getInstruction(received.id).status, decision === 'approved' ? 'loaded' : 'rejected');
+    if (phase === 'merged') {
+      const release = c.store.listStageTasks(item.id)[5];
+      assert.ok(c.store.claimStage(release.id, 'core', 90_000, 'worker'));
+    }
+  });
+}

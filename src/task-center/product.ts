@@ -225,6 +225,10 @@ export class ProductFlowExecutor implements StageExecutor {
     await this.inner.ensureStopped?.(stage, agent, purpose);
   }
 
+  async reconcileInstruction(stage: StageTask, project: ProjectConfig): Promise<void> {
+    await this.inner.reconcileInstruction?.(stage, project);
+  }
+
   async run(execution: StageExecution): Promise<StageResult> {
     const briefed = this.brief(execution);
     return this.afterProduct(briefed.stage, await this.inner.run(briefed));

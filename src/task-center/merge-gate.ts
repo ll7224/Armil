@@ -7,6 +7,7 @@
  * 3. 否则开（或沿用）该版本的待定审批，附 CI 与测试证据，阶段待人处理；旧版本的审批自动作废；
  * 4. 管理员的决定由存储层处理阶段去向：批准 → 回到就绪再次执行本步合并；要求修改 → 退回研发；拒绝 / 停止 → 失败。
  */
+import type { ProjectConfig } from './config.js';
 import type { CodeHost, MergeMethod, PullRequestState, RepoRef } from './code-host.js';
 import { CodeHostError, codeHostUnavailable, repoRefOf, withCodeHostAttention } from './code-host.js';
 import type { InterruptedAttempt, StageExecution, StageExecutor, StageResult } from './executor.js';
@@ -69,6 +70,7 @@ export class MergeGateExecutor implements StageExecutor {
       store.recordOperation({ key, workItemId: workItem.id, kind: 'merge', status: 'pending', result: { headSha: pr.headSha, gateId: approved.id } });
       try {
         await codeHost.markReadyForReview(repo, pr);
+        assertCurrentAttempt(store, stage);
         const method: MergeMethod = project.repository.mergeMethod ?? 'squash';
         const merged = await codeHost.mergePullRequest(repo, pr.number, pr.headSha, method);
         return this.recordMerged(workItem, stage, pr, merged.sha, approved.id);
@@ -109,6 +111,22 @@ export class MergeGateExecutor implements StageExecutor {
     const ref = store.getWorkItem(workItem.id)!.pullRequest!;
     store.setPullRequest(workItem.id, { ...ref, mergedSha });
     return { output: `PR #${pr.number} 已合并（头提交 ${pr.headSha.slice(0, 8)} → 合并提交 ${mergedSha.slice(0, 8)}）` };
+  }
+
+  /** 纠正恢复前只查询外部事实，不再次发起合并；查询失败由调度器保持暂停。 */
+  async reconcileInstruction(stage: StageTask, project: ProjectConfig): Promise<void> {
+    const { store, codeHost } = this.options;
+    const item = store.getWorkItem(stage.workItemId)!;
+    if (!item.pullRequest) return;
+    if (!project.repository || typeof codeHost === 'string') throw new Error('无法核对纠正前的合并结果');
+    const repo = repoRefOf(project.repository);
+    const unavailable = codeHostUnavailable(codeHost, repo);
+    if (unavailable) throw new Error(unavailable);
+    const pr = await codeHost.getPullRequest(repo, item.pullRequest.number);
+    if (pr.merged) {
+      if (!pr.mergeCommitSha) throw new Error('代码平台尚未返回合并提交，等待核对');
+      this.recordMerged(item, stage, pr, pr.mergeCommitSha);
+    }
   }
 
   /** 合并前先查询 PR 是否已合并，结论与审批都已持久化，中断后直接重跑即可 */

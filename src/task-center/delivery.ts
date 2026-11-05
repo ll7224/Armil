@@ -104,6 +104,7 @@ export class DeliveryExecutor implements StageExecutor {
     assertCurrentAttempt(store, stage);
     store.recordOperation({ key: prKey, workItemId: workItem.id, kind: 'pull_request', status: 'pending' });
     const existing = await codeHost.findOpenPullRequest(repo, range.branch);
+    assertCurrentAttempt(store, stage);
     const pr = existing
       ? await codeHost.updatePullRequest(repo, existing.number, content)
       : await codeHost.createDraftPullRequest(repo, { branch: range.branch, base: project.repository.baseBranch, ...content });

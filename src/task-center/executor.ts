@@ -158,6 +158,8 @@ export function applyTestVerdict(result: StageResult): StageResult {
 }
 
 export interface StageExecutor {
+  /** 纠正恢复前核对已发出的外部操作；失败不得解除暂停。 */
+  reconcileInstruction?(stage: StageTask, project: ProjectConfig): Promise<void>;
   /**
    * 手动重试/停止前确认旧 Worker 已退出；不得把查询失败视为已退出。
    * @param purpose instruction 表示运行中纠正（PC-02）：远端尝试在 PC-04 之前无法确认退出，必须拒绝
@@ -307,6 +309,10 @@ export class RoutingExecutor implements StageExecutor {
   async ensureStopped(stage: StageTask, agent?: AgentConfig, purpose?: StopPurpose): Promise<void> {
     if (agent?.engine === 'core' || agent?.engine === 'direct') return;
     await this.byEngine.cli.ensureStopped?.(stage, agent, purpose);
+  }
+
+  async reconcileInstruction(stage: StageTask, project: ProjectConfig): Promise<void> {
+    await this.byEngine.core?.[stage.capability]?.reconcileInstruction?.(stage, project);
   }
 
   private target(agent: AgentConfig, stage: StageTask): StageExecutor {
