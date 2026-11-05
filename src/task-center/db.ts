@@ -895,6 +895,50 @@ export const MIGRATIONS: ReadonlyArray<{ version: number; sql: string }> = [
       CREATE INDEX model_usage_project ON model_usage(project_id,id);
       CREATE INDEX model_usage_attempt ON model_usage(stage_id,attempt);
   ` },
+  // PC-02（#143）：运行中纠正。指令先建立阻挡（控制版本 +1、暂停），确认旧执行退出后才载入新输入版本
+  { version: 34, sql: `
+      CREATE TABLE work_item_instructions (
+        id TEXT PRIMARY KEY,
+        work_item_id TEXT NOT NULL REFERENCES work_items(id),
+        -- 调用方的幂等键：同键同内容返回原指令，同键不同内容冲突
+        client_key TEXT NOT NULL,
+        body TEXT NOT NULL,
+        -- constraint：补充约束，确认退出后直接载入；replan：改变方案，确认退出后等管理员批准差异
+        mode TEXT NOT NULL CHECK (mode IN ('constraint', 'replan')),
+        actor TEXT NOT NULL,
+        -- 本指令建立的控制版本；之前认领的尝试据此判为过期
+        control_version INTEGER NOT NULL,
+        -- 载入后的输入版本；应用前为空
+        input_revision INTEGER,
+        status TEXT NOT NULL CHECK (status IN ('pausing', 'awaiting_approval', 'applied', 'loaded', 'verified', 'rejected', 'superseded')),
+        -- 被中止的尝试（没有在执行的尝试时为空）
+        stopped_stage_id TEXT,
+        stopped_attempt INTEGER,
+        -- 最近一次没能确认旧执行退出的原因；确认后清除
+        exit_error TEXT,
+        exit_confirmed_at TEXT,
+        -- 载入本指令的新尝试；已合并 / 已发布的任务改为修正任务时，载入的是修正任务
+        target_work_item_id TEXT NOT NULL REFERENCES work_items(id),
+        loaded_stage_id TEXT,
+        loaded_attempt INTEGER,
+        verified_note TEXT,
+        decided_by TEXT,
+        decision_note TEXT,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL,
+        UNIQUE (work_item_id, client_key)
+      );
+      CREATE INDEX work_item_instructions_target ON work_item_instructions (target_work_item_id, status);
+      -- 正在应用的指令：非空时该任务不能被认领，旧尝试的结果也不能推进
+      ALTER TABLE work_items ADD COLUMN paused_by_instruction TEXT;
+      -- 纠正次数，与故障重试（retry_base / attempts）分开统计
+      ALTER TABLE work_items ADD COLUMN correction_count INTEGER NOT NULL DEFAULT 0;
+      -- 修正任务的来源：已合并 / 已发布后才收到纠正的原任务
+      ALTER TABLE work_items ADD COLUMN corrects_work_item_id TEXT;
+      -- 认领时依据的输入版本与控制版本；迁移前的认领为空，按初始版本 1 处理
+      ALTER TABLE stage_tasks ADD COLUMN input_revision INTEGER;
+      ALTER TABLE stage_tasks ADD COLUMN control_version INTEGER;
+  ` },
 ];
 
 /** 当前代码期望的结构版本 */

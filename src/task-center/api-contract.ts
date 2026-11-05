@@ -99,6 +99,9 @@ export const WorkItemSchema = z.object({
   stoppedAt: z.string().optional().describe('被管理员停止或拒绝的时间；据此关闭草稿 PR、按期删除远端分支'),
   stopReason: z.string().optional(),
   archivedAt: z.string().optional().describe('归档时间：已结束的任务从看板收起，不改变状态与清理；没有表示未归档'),
+  pausedByInstruction: z.string().optional().describe('正在应用的运行中纠正（指令 id）：有值时任务不会被认领，旧尝试的结果也不会推进'),
+  correctionCount: z.number().int().default(0).describe('已应用的纠正次数，与故障重试分开统计'),
+  correctsWorkItemId: z.string().optional().describe('修正任务的来源：已合并或已完成后才收到纠正的原任务'),
   createdAt: z.string(),
   updatedAt: z.string(),
 }).meta({ id: 'WorkItem' });
@@ -114,7 +117,9 @@ export const StageTaskSchema = z.object({
   owner: z.string().optional(),
   leaseExpiresAt: z.number().int().optional().describe('毫秒时间戳；续租不产生事件，看板上的值可能滞后'),
   attempts: z.number().int(),
-  retryBase: z.number().int().optional().describe('最近一次手动重试时的认领次数；自动重试上限只统计这之后的尝试'),
+  inputRevision: z.number().int().optional().describe('最近一次认领时依据的输入版本；迁移前的认领没有'),
+  controlVersion: z.number().int().optional().describe('最近一次认领时的控制版本；与工作项当前值不同说明这次尝试已被运行中纠正取代'),
+  retryBase: z.number().int().optional().describe('最近一次手动重试时的认领次数；自动重试上限只统计这之后的尝试（被纠正中止的尝试也不计入）'),
   agentId: z.string().optional().describe('最近一次执行该阶段的 Agent'),
   retryAgentId: z.string().optional().describe('等待下次认领的指定 Agent'),
   waitingReason: z.string().optional().describe('就绪却无法开始的原因，例如没有合适 Agent'),
@@ -384,6 +389,37 @@ export const WorkItemControlsSchema = z.object({
   agents: z.array(z.object({ id: z.string(), role: z.string(), engine: z.string(), provider: z.string(), model: z.string(), connectionId: z.string().optional(), reason: z.string().optional() })).optional(),
 }).meta({ id: 'WorkItemControls' });
 
+/** 追加执行要求（PC-02）：先阻挡旧方向，确认旧执行退出后再载入 */
+export const WorkItemInstructionInputSchema = z.object({
+  clientKey: z.string().trim().min(1).max(200).describe('幂等键：网络重试沿用原键；同键不同内容返回 409'),
+  expectedControlVersion: z.number().int().positive().describe('调用方看到的工作项 controlVersion；与当前不符返回 409，不会覆盖他人的修改'),
+  body: z.string().trim().min(1).max(20_000),
+  mode: z.enum(['constraint', 'replan']).default('constraint')
+    .describe('constraint：补充约束，旧执行退出后直接载入；replan：改变方案，旧执行退出后等管理员批准'),
+}).strict().meta({ id: 'WorkItemInstructionInput' });
+
+export const WorkItemInstructionSchema = z.object({
+  id: z.string(), workItemId: z.string(), clientKey: z.string(), body: z.string(),
+  mode: z.enum(['constraint', 'replan']), actor: z.string(),
+  controlVersion: z.number().int().describe('本指令建立的控制版本'),
+  inputRevision: z.number().int().optional().describe('载入的输入版本；应用前没有'),
+  status: z.enum(['pausing', 'awaiting_approval', 'applied', 'loaded', 'verified', 'rejected', 'superseded'])
+    .describe('pausing：已阻挡、正在中止并确认旧执行退出；awaiting_approval：等批准改变方案；applied：等新尝试；loaded：新尝试已带着要求开始（不是已完成）；verified：载入后测试通过或任务完成；rejected：改变方案被拒绝；superseded：任务被停止'),
+  stoppedStageId: z.string().optional(), stoppedAttempt: z.number().int().optional().describe('被中止的尝试'),
+  exitError: z.string().optional().describe('最近一次没能确认旧执行退出的原因；任务保持暂停，之后自动再试'),
+  exitConfirmedAt: z.string().optional(),
+  targetWorkItemId: z.string().describe('载入本指令的工作项：通常是原任务；已合并或已完成的任务为新建的修正任务'),
+  loadedStageId: z.string().optional(), loadedAttempt: z.number().int().optional(),
+  verifiedNote: z.string().optional().describe('核验依据'),
+  decidedBy: z.string().optional(), decisionNote: z.string().optional(),
+  createdAt: z.string(), updatedAt: z.string(),
+}).meta({ id: 'WorkItemInstruction' });
+
+export const WorkItemInstructionDecisionSchema = z.object({
+  decision: z.enum(['approved', 'rejected']),
+  note: z.string().trim().max(2000).optional(),
+}).strict().meta({ id: 'WorkItemInstructionDecision' });
+
 /** 发布任务时按阶段能力可选的执行 Agent（#90）；reason 为当前不可用原因 */
 export const PublishAgentOptionsSchema = z.object({
   options: z.array(z.object({
@@ -403,6 +439,7 @@ export const WorkItemDetailSchema = WorkItemSchema.extend({
   diffSummary: DiffSummarySchema.optional().describe('工作项结束后记录；worktree 删除后仍可查看'),
   cleanups: z.array(CleanupTaskSchema),
   controls: WorkItemControlsSchema.optional(),
+  instructions: z.array(WorkItemInstructionSchema).default([]).describe('运行中追加的要求，按收到的顺序'),
 }).meta({ id: 'WorkItemDetail' });
 
 export const ProjectSummarySchema = z.object({
@@ -487,6 +524,11 @@ export const TaskEventSchema = z.discriminatedUnion('type', [
     .describe('归档或取消归档已结束的任务；工作项本身的变化另见 work_item.updated') }),
   z.object({ seq: z.number().int(), type: z.literal('work_item.controlled'), createdAt: z.string(), payload: z.object({ workItemId: z.string(), stageId: z.string(), attempt: z.number().int(), action: z.enum(['retry', 'stop']), actor: z.string(), note: z.string().optional(), oldAgentId: z.string().optional(), newAgentId: z.string().optional(), route: z.object({provider:z.string(),model:z.string(),engine:z.string(),connectionId:z.string().optional()}).optional() }) }),
   z.object({ seq: z.number().int(), type: z.literal('intake.updated'), createdAt: z.string(), payload: z.object({ intake: IntakeStateSchema }) }),
+  z.object({ seq: z.number().int(), type: z.literal('work_item.instruction'), createdAt: z.string(), payload: z.object({ instruction: WorkItemInstructionSchema }) }),
+  z.object({ seq: z.number().int(), type: z.literal('stage_task.stale_result'), createdAt: z.string(), payload: z.object({
+    workItemId: z.string(), stageId: z.string(), attempt: z.number().int(),
+    outcome: z.enum(['completed', 'failed', 'needs_attention', 'rework', 'released']), detail: z.string().optional(),
+  }).describe('被运行中纠正取代的旧尝试迟到的结果：只留作历史证据，不推进工作项') }),
   z.object({ seq: z.number().int(), type: z.literal('setup.billing_changed'), createdAt: z.string(), payload: z.object({
     actor: z.string(), scope: z.enum(['connection', 'project']), id: z.string(),
     from: z.union([z.enum(['metered', 'subscription']), z.boolean()]).nullable(), to: z.union([z.enum(['metered', 'subscription']), z.boolean()]),
@@ -572,7 +614,7 @@ const SCHEMAS = [
   CoordinationIndexSchema, CoordinationSnapshotSchema, CoordinationConversationSchema, CoordinationCreateSchema, CoordinationPostSchema, CoordinationMessageSchema,
   ConnectionDiagnosticsSchema, ConnectionDiagnosticsResultSchema, SetupChangeSchema, SetupSnapshotSchema, RepositoryCheckSchema, RepositoryCheckResultSchema,
   DiscussionMessageSchema, DiscussionSchema, DiscussionPostSchema, ProjectDiscussionMessageSchema, ProjectDiscussionSchema,ProjectPlanSchema,ProjectPlanDecisionSchema,ProjectSuggestionSchema,ProjectInspectionSchema,ProjectSuggestionsDecisionSchema,ProjectReviewsSchema,ProjectSuggestionsSchema,
-  WorkItemControlSchema, WorkItemControlsSchema, PublishAgentOptionsSchema, ErrorSchema, NewWorkItemSchema, WorkItemSchema, StageTaskSchema, WorkItemDetailSchema,
+  WorkItemControlSchema, WorkItemControlsSchema, WorkItemInstructionInputSchema, WorkItemInstructionSchema, WorkItemInstructionDecisionSchema, PublishAgentOptionsSchema, ErrorSchema, NewWorkItemSchema, WorkItemSchema, StageTaskSchema, WorkItemDetailSchema,
   ProjectSummarySchema, SnapshotSchema, ProjectUsageSchema, UsageOverviewSchema, StageLogSchema, TokenSchema,
   EscalationSchema, NetworkDenialSchema, EscalationDecisionSchema, GateApprovalSchema, GateDecisionSchema,
   ProductArtifactSchema, ClarificationAnswerSchema, CandidateScoreSchema, IssueCandidateSchema, CandidateDecisionSchema,
@@ -588,7 +630,7 @@ const errors = {
   401: { description: '缺少或无效的管理员令牌', ...json('Error') },
 };
 
-const REQUEST_SCHEMAS = new Set<z.ZodType>([CoordinationPostSchema, CoordinationCreateSchema,ProjectInspectionSchema,ProjectSuggestionsDecisionSchema,ProjectPlanDecisionSchema, ConnectionDiagnosticsSchema, DiscussionPostSchema, SetupChangeSchema, RepositoryCheckSchema, WorkItemControlSchema, NewWorkItemSchema, EscalationDecisionSchema, GateDecisionSchema, ClarificationAnswerSchema, CandidateDecisionSchema, ThresholdConfirmSchema, MachineSettingsSchema, WorkItemArchiveSchema]);
+const REQUEST_SCHEMAS = new Set<z.ZodType>([CoordinationPostSchema, CoordinationCreateSchema,ProjectInspectionSchema,ProjectSuggestionsDecisionSchema,ProjectPlanDecisionSchema, ConnectionDiagnosticsSchema, DiscussionPostSchema, SetupChangeSchema, RepositoryCheckSchema, WorkItemControlSchema, WorkItemInstructionInputSchema, WorkItemInstructionDecisionSchema, NewWorkItemSchema, EscalationDecisionSchema, GateDecisionSchema, ClarificationAnswerSchema, CandidateDecisionSchema, ThresholdConfirmSchema, MachineSettingsSchema, WorkItemArchiveSchema]);
 
 function componentSchemas(): Record<string, unknown> {
   // Requests are described as clients send them (defaults optional), responses as the core returns them.
@@ -830,6 +872,29 @@ export function buildOpenApiDocument(version: string): Record<string, unknown> {
             503: { description: '核心未启用任务控制', ...json('Error') } },
         },
       }])),
+      '/api/v1/work-items/{id}/instructions': {
+        post: {
+          summary: '给任务追加执行要求（运行中纠正）：立即阻挡旧方向，确认旧执行退出后再载入；已合并或已完成的任务改为新建修正任务',
+          parameters: [{ name: 'id', in: 'path', required: true, schema: { type: 'string' } }],
+          requestBody: { required: true, ...json('WorkItemInstructionInput') },
+          responses: { 202: { description: '已收到并建立阻挡；之后的进展见 instruction.status 与 work_item.instruction 事件',
+            content: { 'application/json': { schema: { type: 'object', properties: { instruction: ref('WorkItemInstruction'), workItem: ref('WorkItemDetail') }, required: ['instruction', 'workItem'] } } } }, ...errors,
+            404: { description: '工作项不存在', ...json('Error') },
+            409: { description: '控制版本已变化（他人刚修改过）、同键不同内容、任务已停止或已进入清理', ...json('Error') },
+            503: { description: '核心未启用任务控制', ...json('Error') } },
+        },
+      },
+      '/api/v1/work-items/{id}/instructions/{instructionId}/decision': {
+        post: {
+          summary: '批准或拒绝「改变方案」的要求；拒绝后任务按原要求继续',
+          parameters: [{ name: 'id', in: 'path', required: true, schema: { type: 'string' } }, { name: 'instructionId', in: 'path', required: true, schema: { type: 'string' } }],
+          requestBody: { required: true, ...json('WorkItemInstructionDecision') },
+          responses: { 200: { description: '更新后的详情', ...json('WorkItemDetail') }, ...errors,
+            404: { description: '要求不存在', ...json('Error') },
+            409: { description: '这条要求当前不需要审批', ...json('Error') },
+            503: { description: '核心未启用任务控制', ...json('Error') } },
+        },
+      },
       '/api/v1/work-items/{id}/discussion': {
         get: {
           summary: '工作项讨论区的全部消息',

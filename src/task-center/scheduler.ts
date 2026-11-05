@@ -7,6 +7,7 @@
  * 3. 每个运行中的阶段按租约 1/3 周期续租，续租失败（被接管）立即中止执行。
  */
 import { isBlockedStage, isBlockedStatus, WorkItemControlError, type WorkItemControlAction, type WorkItemControlInput, type WorkItemControls } from './work-item-control.js';
+import type { NewInstruction, WorkItemInstruction } from './work-item-instruction.js';
 import type { AgentRegistry } from './agents.js';
 import type { AgentConfig, AgentEngine, ProjectConfig } from './config.js';
 import type { ModelAccess, StageExecutor, StopReason } from './executor.js';
@@ -88,6 +89,8 @@ interface Run {
   done: Promise<void>;
   /** 被 pauseStage 暂停时的原因；设置后执行结果一律不提交，阶段转为「待人处理」 */
   pauseReason?: string;
+  /** 被运行中纠正中止（PC-02）：结果一律不写回，阶段由指令流程放回就绪 */
+  instructed?: boolean;
   /**
    * 订阅上游最近一次返回 429 的原因（D20）；之后有成功响应即清除。
    * 执行结束时仍存在，说明 CLI 重试后没有恢复：阶段转为待人处理，不自动重试。
@@ -131,6 +134,10 @@ export class TaskScheduler {
   private readonly controls = new Set<string>();
   /** 阶段 id → 最近一次重试 / 停止时没能确认旧 Worker 退出的原因，确认成功后清除 */
   private readonly exitUnconfirmed = new Map<string, string>();
+  /** 正在推进运行中纠正的工作项（中止、确认退出、应用），同一任务同时只推进一次 */
+  private readonly instructing = new Map<string, Promise<void>>();
+  /** 推进期间又收到新指令的工作项：本次结束后再推进一次 */
+  private readonly instructAgain = new Set<string>();
   /** 下一轮从哪个项目开始找就绪阶段（轮转指针） */
   private nextProject = 0;
   private timer?: NodeJS.Timeout;
@@ -180,7 +187,7 @@ export class TaskScheduler {
   workItemControls(workItemId: string): WorkItemControls | undefined {
     const item = this.store.getWorkItem(workItemId);
     const stage = this.store.listStageTasks(workItemId).find(s => s.status !== 'completed');
-    if (!item || item.stoppedAt || !stage || !isBlockedStatus(item.status) || !isBlockedStage(stage)) return undefined;
+    if (!item || item.stoppedAt || item.pausedByInstruction || !stage || !isBlockedStatus(item.status) || !isBlockedStage(stage)) return undefined;
     const busy = this.controls.has(workItemId) || this.runs.has(stage.id) || this.recovering.has(stage.id);
     const reason = busy ? '旧执行正在退出或核对，请稍后重试' : this.retryReason(stage);
     const unconfirmed = this.exitUnconfirmed.get(stage.id);
@@ -270,6 +277,73 @@ export class TaskScheduler {
     } finally { this.controls.delete(workItemId); }
   }
 
+  /**
+   * 追加执行要求（PC-02）：登记指令并建立阻挡后立即返回；中止旧尝试、确认退出与应用在后台推进，
+   * 进展以指令状态与事件为准。与受阻任务的重试 / 停止是两条路径。
+   */
+  instructWorkItem(workItemId: string, input: NewInstruction, actor: string): WorkItemInstruction {
+    if (this.stopping) throw new WorkItemControlError(409, '核心正在停止，请稍后重试');
+    const { instruction } = this.store.receiveInstruction(workItemId, input, actor);
+    this.advanceInstruction(workItemId);
+    return this.store.getInstruction(instruction.id)!;
+  }
+
+  /** 管理员对「改变方案」的要求作决定；批准或拒绝后没有其他待处理的要求时，任务重新就绪 */
+  decideInstruction(workItemId: string, instructionId: string, decision: 'approved' | 'rejected', note: string | undefined, actor: string): WorkItemInstruction {
+    const instruction = this.store.decideInstruction(workItemId, instructionId, decision, note, actor);
+    if (!this.stopping) this.fill();
+    return instruction;
+  }
+
+  /** 等后台推进的运行中纠正告一段落（测试与停机用） */
+  async instructionsIdle(): Promise<void> {
+    while (this.instructing.size) await Promise.all(this.instructing.values());
+  }
+
+  private advanceInstruction(workItemId: string): void {
+    if (this.stopping) return;
+    if (this.instructing.has(workItemId)) { this.instructAgain.add(workItemId); return; }
+    const done = this.applyInstruction(workItemId)
+      .catch(error => this.options.onError?.(error))
+      .finally(() => {
+        this.instructing.delete(workItemId);
+        if (this.instructAgain.delete(workItemId)) this.advanceInstruction(workItemId);
+        else if (!this.stopping) this.fill();
+      });
+    this.instructing.set(workItemId, done);
+  }
+
+  /**
+   * 按顺序推进一个暂停中的任务：中止本核心上的旧尝试并等它结束 → 确认旧执行已退出 → 应用指令。
+   * 查询失败、远端无法回执都不算退出：记下原因，任务保持暂停，下一轮再试；核心重启后同样从这里继续。
+   */
+  private async applyInstruction(workItemId: string): Promise<void> {
+    const item = this.store.getWorkItem(workItemId);
+    if (!item?.pausedByInstruction) return;
+    // 只剩待审批的「改变方案」时，旧执行已在此前确认退出
+    if (!this.store.listInstructions(workItemId).some(instruction => instruction.status === 'pausing')) return;
+    const stage = this.store.listStageTasks(workItemId).find(s => s.status !== 'completed');
+    // 正在核对中断认领的阶段：等核对结束，下一轮再推进
+    if (stage && this.recovering.has(stage.id)) return;
+    const run = stage ? this.runs.get(stage.id) : undefined;
+    if (run) {
+      run.instructed = true;
+      run.abort.abort(stop('instruction', '管理员追加了执行要求，旧尝试终止'));
+      await run.done;
+    }
+    if (stage && stage.attempts > 0) {
+      const agent = stage.agentId ? this.options.agents.get(stage.agentId) : undefined;
+      try {
+        await this.executor.ensureStopped?.(stage, agent, 'instruction');
+      } catch (error) {
+        this.store.noteInstructionExit(workItemId, (error as Error).message);
+        return;
+      }
+    }
+    if (this.stopping) return;
+    this.store.settleInstructions(workItemId);
+  }
+
   /** 立即执行一轮，然后按 pollIntervalMs 周期执行 */
   start(): void {
     this.stopping = false;
@@ -283,13 +357,15 @@ export class TaskScheduler {
     clearInterval(this.timer);
     // 停机原因让执行器「脱离」而不是终止：容器继续运行，由下一个核心接回
     for (const run of this.runs.values()) run.abort.abort(stop('shutdown', '核心停机'));
-    await Promise.all([...this.runs.values()].map(run => run.done));
+    await Promise.all([...this.runs.values()].map(run => run.done).concat([...this.instructing.values()]));
   }
 
   /** 核对中断认领，再填补空闲槽位。只等核对完成就返回，不等阶段执行结束 */
   async tick(): Promise<void> {
     if (this.stopping) return;
     try {
+      // 暂停中的任务（含核心重启前没推进完的）先推进；中断认领的核对会跳过它们
+      for (const id of this.store.pausedWorkItemIds()) this.advanceInstruction(id);
       await this.recoverInterrupted();
       this.fill();
     } catch (error) {
@@ -525,6 +601,8 @@ export class TaskScheduler {
       const { output, followUp, needsAttention, rework, interrupted } = run.mode === 'reattach'
         ? await this.executor.reattach!(execution)
         : await this.executor.run(execution);
+      // 被运行中纠正中止：结果作废，阶段由指令流程放回就绪（store 层的控制版本核对兜底迟到的写回）
+      if (run.instructed) return;
       if (run.pauseReason) this.store.markNeedsAttention(stage.id, owner, run.pauseReason);
       else if (interrupted && !leaseLost) this.retryInterrupted(stage, owner, interrupted);
       else if (needsAttention) this.store.markNeedsAttention(stage.id, owner, needsAttention);
@@ -537,7 +615,9 @@ export class TaskScheduler {
       else if (run.silentReason) this.store.failStage(stage.id, owner, run.silentReason);
       else if (!leaseLost) this.store.completeStage(stage.id, owner, output, followUp);
     } catch (error) {
-      if (run.pauseReason) {
+      if (run.instructed) {
+        // 同上：被运行中纠正中止的执行不写回
+      } else if (run.pauseReason) {
         this.store.markNeedsAttention(stage.id, owner, run.pauseReason);
       } else if (run.upstreamLimitReason && !leaseLost && !this.stopping) {
         this.store.markNeedsAttention(stage.id, owner, run.upstreamLimitReason);

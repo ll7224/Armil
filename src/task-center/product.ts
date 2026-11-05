@@ -9,7 +9,8 @@
  * 等待作答或审核时阶段处于待人处理，不占执行并发，也不影响其他项目的调度。
  */
 import type { AgentConfig, ModelRoute, ProjectConfig } from './config.js';
-import type { InterruptedAttempt, StageExecution, StageExecutor, StageResult } from './executor.js';
+import type { InterruptedAttempt, StageExecution, StageExecutor, StageResult, StopPurpose } from './executor.js';
+import { isEffectiveInstruction } from './work-item-instruction.js';
 import { planObjectVersion, type AnswerKind, type DiscussionMessage, type QuestionOptions, type StageTask, type TaskStore, type WorkItem } from './store.js';
 
 /** 方案必须包含的章节（二级标题） */
@@ -121,11 +122,35 @@ export function parseProductOutput(output: string): ProductOutput {
 }
 
 /**
+ * 运行中追加的要求（PC-02）：已载入当前输入版本的指令，按版本先后排列，后面的优先。
+ * 本阶段上一次尝试是被纠正中止的，再说明旧现场怎么处理：已提交的保留、未提交的不带入。
+ */
+export function instructionBriefing(store: TaskStore, workItem: WorkItem, stage: StageTask): string[] {
+  const instructions = store.listInstructions(workItem.id)
+    .filter(i => i.targetWorkItemId === workItem.id && isEffectiveInstruction(i.status) && (i.inputRevision ?? 0) <= workItem.inputRevision)
+    .sort((a, b) => (a.inputRevision ?? 0) - (b.inputRevision ?? 0));
+  if (instructions.length === 0) return [];
+  return [
+    '管理员在执行过程中追加的要求（按先后排列，后面的优先；与任务目标或已批准方案冲突时以这里为准）：',
+    ...instructions.map(i => `- 第 ${i.inputRevision} 版：${i.body}`),
+    ...(instructions.some(i => i.stoppedStageId === stage.id)
+      ? ['本阶段上一次尝试因追加要求被中止：已提交到分支的改动保留，请先对照新要求检查并按需修改；未提交的文件已移到恢复目录，不会带入本次尝试，需要的话请重做。']
+      : []),
+    '',
+  ];
+}
+
+/**
  * 核心为阶段补充的输入，写进提示词：
+ * - 所有阶段：运行中追加的要求（instructionBriefing）；
  * - 产品阶段：输出约定、分类时发现的疑问、此前的澄清问答、上一版方案与修改意见；
  * - 其他阶段：管理员批准的那一版方案（工作项记录的 approvedPlanId，而不是最新一版）。
  */
 export function stageBriefing(store: TaskStore, workItem: WorkItem, stage: StageTask): string[] {
+  return [...baseBriefing(store, workItem, stage), ...instructionBriefing(store, workItem, stage)];
+}
+
+function baseBriefing(store: TaskStore, workItem: WorkItem, stage: StageTask): string[] {
   const projectPlan = workItem.projectPlanId ? store.getProjectPlan(workItem.projectPlanId) : undefined;
   const projectContext = projectPlan?.status === 'approved' ? [
     `管理员已批准的项目方案（第 ${projectPlan.version} 版）：`, projectPlan.content,
@@ -196,8 +221,8 @@ export function discussionTranscript(messages: DiscussionMessage[]): string[] {
 export class ProductFlowExecutor implements StageExecutor {
   constructor(private readonly store: TaskStore, private readonly inner: StageExecutor) {}
 
-  async ensureStopped(stage: StageTask, agent?: AgentConfig): Promise<void> {
-    await this.inner.ensureStopped?.(stage, agent);
+  async ensureStopped(stage: StageTask, agent?: AgentConfig, purpose?: StopPurpose): Promise<void> {
+    await this.inner.ensureStopped?.(stage, agent, purpose);
   }
 
   async run(execution: StageExecution): Promise<StageResult> {

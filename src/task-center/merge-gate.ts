@@ -10,7 +10,7 @@
 import type { CodeHost, MergeMethod, PullRequestState, RepoRef } from './code-host.js';
 import { CodeHostError, codeHostUnavailable, repoRefOf, withCodeHostAttention } from './code-host.js';
 import type { InterruptedAttempt, StageExecution, StageExecutor, StageResult } from './executor.js';
-import { operationKey, operationKeyPrefix } from './delivery.js';
+import { assertCurrentAttempt, operationKey, operationKeyPrefix } from './delivery.js';
 import type { StageTask, TaskStore, WorkItem } from './store.js';
 
 export interface MergeGateExecutorOptions {
@@ -65,6 +65,7 @@ export class MergeGateExecutor implements StageExecutor {
     const approved = store.listGates({ stageId: stage.id, status: 'approved' }).find(gate => gate.objectVersion === pr.headSha);
     if (approved) {
       const key = operationKey(workItem, stage, 'merge');
+      assertCurrentAttempt(store, stage);
       store.recordOperation({ key, workItemId: workItem.id, kind: 'merge', status: 'pending', result: { headSha: pr.headSha, gateId: approved.id } });
       try {
         await codeHost.markReadyForReview(repo, pr);

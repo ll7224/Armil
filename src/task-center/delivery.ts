@@ -23,6 +23,15 @@ export interface DeliveryExecutorOptions {
 }
 
 /** 外部操作的业务键 */
+/**
+ * 外部操作（推送、开 PR、合并）前核对这次尝试仍然有效：运行中纠正（PC-02）建立阻挡之后不再发起新的外部操作。
+ * 已经发出的操作不能撤回，之后的尝试按外部操作记录核对真实结果。
+ */
+export function assertCurrentAttempt(store: Pick<TaskStore, 'controlStaleReason'>, stage: StageTask): void {
+  const reason = store.controlStaleReason(stage);
+  if (reason) throw new Error(reason);
+}
+
 export function operationKey(workItem: WorkItem, stage: StageTask, operation: 'push' | 'pull_request' | 'merge'): string {
   return `${operationKeyPrefix(workItem, stage)}${stage.attempts}:${operation}`;
 }
@@ -80,6 +89,7 @@ export class DeliveryExecutor implements StageExecutor {
     // 推送：远端分支已是同一提交时跳过
     const pushKey = operationKey(workItem, stage, 'push');
     if (await codeHost.branchHead(repo, range.branch) !== range.head) {
+      assertCurrentAttempt(store, stage);
       store.recordOperation({ key: pushKey, workItemId: workItem.id, kind: 'push', status: 'pending', result: { headSha: range.head } });
       await codeHost.pushBranch(repo, range.mirror, range.branch);
     }
@@ -91,6 +101,7 @@ export class DeliveryExecutor implements StageExecutor {
     const prKey = operationKey(workItem, stage, 'pull_request');
     const commits = await workspaces.commitsInRange(range);
     const content = { title: workItem.title, body: pullRequestBody(workItem, commits) };
+    assertCurrentAttempt(store, stage);
     store.recordOperation({ key: prKey, workItemId: workItem.id, kind: 'pull_request', status: 'pending' });
     const existing = await codeHost.findOpenPullRequest(repo, range.branch);
     const pr = existing

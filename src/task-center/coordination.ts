@@ -24,7 +24,8 @@ const conversationFrom = (r: Row): CoordinationConversation => ({ id: r.id, titl
 
 /** 事件所属的工作项 id；字段与 TaskStore.listWorkItemEvents 的筛选一致 */
 const workItemOf = (payload: Row): string | undefined => payload.workItem?.id ?? payload.workItemId ?? payload.stageTask?.workItemId
-  ?? payload.escalation?.workItemId ?? payload.gate?.workItemId ?? payload.artifact?.workItemId ?? payload.candidate?.workItemId;
+  ?? payload.escalation?.workItemId ?? payload.gate?.workItemId ?? payload.artifact?.workItemId ?? payload.candidate?.workItemId
+  ?? payload.instruction?.workItemId;
 
 export class CoordinationService {
   private unsubscribe?: () => void;
