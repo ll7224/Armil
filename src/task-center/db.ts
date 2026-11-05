@@ -839,6 +839,62 @@ export const MIGRATIONS: ReadonlyArray<{ version: number; sql: string }> = [
 
   // 归档已结束的任务：只是从看板收起，不改变状态与清理计时；为空表示未归档
   { version: 32, sql: `ALTER TABLE work_items ADD COLUMN archived_at TEXT;` },
+  // PC-01: durable coordination inbox/actions; project attribution remains unchanged.
+  { version: 33, sql: `
+      ALTER TABLE work_items ADD COLUMN input_revision INTEGER NOT NULL DEFAULT 1;
+      ALTER TABLE work_items ADD COLUMN control_version INTEGER NOT NULL DEFAULT 1;
+      CREATE TABLE coordination_conversations (
+        id TEXT PRIMARY KEY, title TEXT NOT NULL, agent_id TEXT NOT NULL,
+        project_ids TEXT NOT NULL, work_item_ids TEXT NOT NULL, created_at TEXT NOT NULL
+      );
+      CREATE TABLE coordination_messages (
+        seq INTEGER PRIMARY KEY AUTOINCREMENT, id TEXT NOT NULL UNIQUE,
+        conversation_id TEXT NOT NULL REFERENCES coordination_conversations(id),
+        role TEXT NOT NULL CHECK(role IN ('admin','agent','system')), body TEXT NOT NULL,
+        intent TEXT NOT NULL DEFAULT 'discuss' CHECK(intent IN ('discuss','delegate')),
+        status TEXT NOT NULL CHECK(status IN ('queued','processing','replied','failed')),
+        actor TEXT NOT NULL, client_key TEXT NOT NULL, error TEXT, created_at TEXT NOT NULL,
+        UNIQUE(conversation_id, client_key)
+      );
+      CREATE TABLE coordination_actions (
+        message_id TEXT PRIMARY KEY REFERENCES coordination_messages(id),
+        kind TEXT NOT NULL, input TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'pending',
+        result TEXT, created_at TEXT NOT NULL
+      );
+      CREATE TABLE coordination_receipts (
+        conversation_id TEXT NOT NULL REFERENCES coordination_conversations(id),
+        object_key TEXT NOT NULL, PRIMARY KEY(conversation_id, object_key)
+      );
+      CREATE TABLE model_usage_v33 (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        project_id TEXT,
+        work_item_id TEXT,
+        stage_id TEXT,
+        provider TEXT NOT NULL,
+        model TEXT NOT NULL,
+        status_code INTEGER NOT NULL,
+        input_tokens INTEGER NOT NULL DEFAULT 0,
+        output_tokens INTEGER NOT NULL DEFAULT 0,
+        cache_read_tokens INTEGER NOT NULL DEFAULT 0,
+        cache_write_tokens INTEGER NOT NULL DEFAULT 0,
+        cost_micros INTEGER,
+        metering TEXT NOT NULL CHECK (metering IN ('metered', 'estimated', 'unmeterable')),
+        created_at TEXT NOT NULL,
+        connection_id TEXT,
+        attempt INTEGER,
+        scope TEXT NOT NULL DEFAULT 'project' CHECK(scope IN ('project','coordination')),
+        conversation_id TEXT,
+        message_id TEXT,
+        CHECK ((scope = 'project' AND project_id IS NOT NULL) OR (scope = 'coordination' AND project_id IS NULL AND conversation_id IS NOT NULL AND message_id IS NOT NULL AND connection_id IS NOT NULL))
+      );
+
+      INSERT INTO model_usage_v33 (id,project_id,work_item_id,stage_id,provider,model,status_code,input_tokens,output_tokens,cache_read_tokens,cache_write_tokens,cost_micros,metering,created_at,connection_id,attempt)
+      SELECT id,project_id,work_item_id,stage_id,provider,model,status_code,input_tokens,output_tokens,cache_read_tokens,cache_write_tokens,cost_micros,metering,created_at,connection_id,attempt FROM model_usage;
+      DROP TABLE model_usage;
+      ALTER TABLE model_usage_v33 RENAME TO model_usage;
+      CREATE INDEX model_usage_project ON model_usage(project_id,id);
+      CREATE INDEX model_usage_attempt ON model_usage(stage_id,attempt);
+  ` },
 ];
 
 /** 当前代码期望的结构版本 */

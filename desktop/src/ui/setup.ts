@@ -164,7 +164,7 @@ function agentFields(existing: SetupAgent | undefined, data: SetupSnapshot, draf
     ${field('Agent ID', text('id', a?.id, `required pattern="[a-z0-9][a-z0-9-]*" ${existing ? 'readonly' : ''} placeholder="如 coder"`))}
     ${field('角色预设', `<select name="rolePreset"><option value="">自定义 / 保持当前设置</option>${ROLE_PRESETS.map(p => `<option value="${p.id}">${p.role}</option>`).join('')}</select>`, '选择后可继续调整角色、能力和引擎。')}
     ${field('角色', text('role', role, 'required placeholder="如程序员"'))}
-    ${field('能力', text('capabilities', capabilities, 'required placeholder="develop, test"'), '用逗号分隔，例如 classify、score、develop、test、report、product。')}
+    ${field('能力', text('capabilities', capabilities, 'required placeholder="develop, test"'), '用逗号分隔，例如 classify、score、develop、test、report、product；协调员只填写 coordinate，使用独立连接和核心直连。')}
     ${field('执行引擎', `<select name="engine"><option value="direct"${select('direct', engine)}>核心直连</option><option value="claude-code"${select('claude-code', engine)}>Claude Code</option><option value="codex"${select('codex', engine)}>Codex</option><option value="gemini-cli"${select('gemini-cli', engine)}>Gemini CLI</option></select>`)}
     ${field('供应商 / 模型', `<select name="modelRef">${modelRefOptions(data, engine, ref).replace('value="legacy"', `value="legacy"${!modern && a?.model && (existing || !a.connectionId) ? ' selected' : ''}`)}</select>`, '未定价模型可保存，补齐费用规则后才能执行。')}
     <p class="setup-note" data-model-ref-status role="status"></p>

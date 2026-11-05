@@ -254,6 +254,7 @@ export function agentDraftForConnection(data: SetupSnapshot, connectionId: strin
 }
 
 export const ROLE_PRESETS = [
+  { id: 'coordinator', role: '研发协调员', capabilities: ['coordinate'] },
   { id: 'classifier', role: '分类员', capabilities: ['classify', 'score'] },
   { id: 'pm', role: '产品经理', capabilities: ['product'] },
   { id: 'coder', role: '程序员', capabilities: ['develop'] },

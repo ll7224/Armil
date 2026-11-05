@@ -85,6 +85,7 @@ export interface TokenTotals { inputTokens: number; outputTokens: number; cacheR
 
 /** 用量总览：所有项目合计 + 各项目合计（没有调用记录的项目不出现） */
 export interface UsageOverview {
+  coordination?: UsageTotals;
   global: UsageTotals;
   projects: Array<UsageTotals & { projectId: string }>;
 }
@@ -96,6 +97,7 @@ export interface Snapshot {
 
 /** SSE 推送的看板事件；越界请求、门禁审批与产品产物事件不改变看板，但会推进序号并触发刷新「需要我决定」 */
 export type TaskEvent =
+  | { seq:number;type:'coordination.updated';createdAt:string;payload:{conversationId:string} }
   | { seq: number; type: 'work_item.created'; payload: { workItem: WorkItem; stages: StageTask[] } }
   | { seq: number; type: 'work_item.updated'; payload: { workItem: WorkItem } }
   | { seq: number; type: 'stage_task.updated'; payload: { stageTask: StageTask } }

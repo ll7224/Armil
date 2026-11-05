@@ -1,3 +1,4 @@
+import './coordination.css';
 /**
  * 偃师桌面端入口
  *

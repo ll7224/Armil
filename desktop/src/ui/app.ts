@@ -1,3 +1,4 @@
+import { CoordinationUi } from './coordination.js';
 /**
  * 偃师主界面 (App)
  *
@@ -34,8 +35,8 @@ import {inspectionForm,projectSuggestions} from './project-inspection.js';
 import { ConversationEditors, mergeDiscussionSnapshot, replyState, upsertMessage } from '../discussion.js';
 import { affectedAgents, agentDraftForConnection, engineDraft, localImport, modelsForConnection, recommendRoles, ROLE_PRESETS, smallModelChoice, uniqueId, type SetupDraft } from '../local-setup.js';
 
-type View = 'inbox' | 'tasks' | 'setup' | 'project' | 'machines';
-type Selection = { kind: 'task'; id: string } | { kind: 'decision'; key: string } | { kind: 'new' }
+type View = 'coordination' | 'inbox' | 'tasks' | 'setup' | 'project' | 'machines';
+type Selection = { kind:'coordination' } | { kind: 'task'; id: string } | { kind: 'decision'; key: string } | { kind: 'new' }
   | { kind: 'project'; id: string }
   | { kind: 'setup'; section: SetupKind; id?: string; draft?: SetupDraft }
   /** 远端机器（D24）：id 为空表示添加机器 */
@@ -126,9 +127,11 @@ export class App {
   /** 导入的连接保存后，「继续添加 Agent」要用的草稿 */
   private continueDraft?: SetupDraft;
   private connectionDiagnostics: ConnectionDiagnosticsUi;
+  private coordination: CoordinationUi;
 
   constructor(private readonly client: CoreClient, mount: HTMLElement, private readonly onSignOut: (message?: string) => void) {
     this.root = mount;
+    this.coordination = new CoordinationUi(client,id=>this.focusTask(id),()=>{this.selection={kind:'coordination'};this.stacked=true;this.renderList();});
     this.connectionDiagnostics = new ConnectionDiagnosticsUi(client, () => this.setupData?.pricing ?? []);
   }
 
@@ -155,6 +158,7 @@ export class App {
 
   stop(): void {
     this.connectionDiagnostics.cancelAll();
+    this.coordination.detach();
     this.live?.stop();
     for (const timer of this.timers.values()) clearTimeout(timer);
     this.leaveMachines();
@@ -162,7 +166,7 @@ export class App {
 
   /** 深链接与外部跳转：打开某个任务并让放行板可见 */
   focusTask(id: string): void {
-    if (this.view === 'setup' || this.view === 'project' || this.view === 'machines') { this.leaveMachines(); this.view = 'inbox'; this.renderNav(); }
+    if (this.view === 'coordination' || this.view === 'setup' || this.view === 'project' || this.view === 'machines') { this.coordination.detach(); this.leaveMachines(); this.view = 'inbox'; this.renderNav(); }
     this.select({ kind: 'task', id });
   }
 
@@ -191,6 +195,8 @@ export class App {
 
   /** 讨论区不在看板里：按事件合并消息；阶段变化可能改变「能否在讨论中出方案」，重新读取 */
   private onEvent(event: TaskEvent): void {
+    if (this.view === 'coordination' && (event.type === 'coordination.updated' || (event.type === 'work_item.updated' && this.coordination.links(event.payload.workItem.id))))
+      this.debounce('coordination',100,()=>void this.coordination.refresh());
     if(event.type==='project_plan.updated' || event.type==='project_suggestion.updated') {
       const projectId=event.type==='project_plan.updated'?event.payload.plan.projectId:event.payload.suggestion.projectId;
       const id=`project:${projectId}`;
@@ -347,6 +353,7 @@ export class App {
 
   private onConnection(state: ConnectionState): void {
     this.connection = state;
+    if(state.kind==='live' && this.view==='coordination')void this.coordination.refresh();
     if (state.kind === 'live' && this.selection?.kind === 'task' && this.discussions.has(this.selection.id)) void this.loadDiscussion(this.selection.id);
     if (state.kind === 'live' && this.selection?.kind === 'project') void this.loadDiscussion(`project:${this.selection.id}`);
     if (state.kind === 'live' && this.projects.length === 0) {
@@ -440,13 +447,18 @@ export class App {
   }
 
   private setView(view: View): void {
+    if(this.view==='coordination')this.coordination.detach();
     this.connectionDiagnostics.cancelAll();
     this.archiveConfirm = undefined;
     this.archiveNotice = undefined;
     this.view = view;
     this.stacked = false;
     this.leaveMachines();
-    if (view === 'setup') {
+    if (view === 'coordination') {
+      this.selection = {kind:'coordination'};
+      const slot=this.root.querySelector<HTMLElement>('.sheet-slot');if(slot)slot.innerHTML='';
+      void this.coordination.refresh();
+    } else if (view === 'setup') {
       this.selection = { kind: 'setup', section: 'overview' };
       const slot = this.root.querySelector<HTMLElement>('.sheet-slot');
       if (slot) slot.innerHTML = '';
@@ -460,7 +472,7 @@ export class App {
       const id = this.project ?? this.projects[0]?.id;
       this.selection = id ? { kind:'project',id } : undefined;
       if (id) void this.loadDiscussion(`project:${id}`);
-    } else if (this.selection?.kind === 'setup' || this.selection?.kind === 'project' || this.selection?.kind === 'machine') this.selection = undefined;
+    } else if (this.selection?.kind === 'setup' || this.selection?.kind === 'project' || this.selection?.kind === 'machine' || this.selection?.kind === 'coordination') this.selection = undefined;
     this.renderNav();
     this.renderList();
     this.renderPane();
@@ -512,6 +524,7 @@ export class App {
       <div class="brand"><span class="brand-name">偃师</span><span class="brand-sub">Agent OS</span></div>
       <nav class="nav-main">
         <button type="button" class="nav-item${this.view === 'inbox' ? ' is-active' : ''}" data-view="inbox">${ICONS.inbox}<span>待我决定</span>${urgent ? `<span class="badge">${urgent}</span>` : ''}</button>
+        <button type="button" class="nav-item${this.view === 'coordination' ? ' is-active' : ''}" data-view="coordination">${ICONS.strips}<span>总协调</span></button>
         <button type="button" class="nav-item${this.view === 'tasks' ? ' is-active' : ''}" data-view="tasks">${ICONS.strips}<span>任务</span></button>
         <button type="button" class="nav-item${this.view === 'project' ? ' is-active' : ''}" data-view="project">${ICONS.strips}<span>项目对话</span></button>
         <button type="button" class="nav-item${this.view === 'setup' && this.setupCategory === 'connection' ? ' is-active' : ''}" data-setup-category="connection">${ICONS.settings}<span>供应商</span></button>
@@ -560,6 +573,11 @@ export class App {
     const shell = this.root.querySelector<HTMLElement>('.shell')!;
     shell.classList.toggle('is-stacked', this.compact && this.stacked && Boolean(this.selection));
     shell.classList.toggle('is-flow', this.view === 'tasks' && this.tasksMode === 'flow');
+    if (this.view === 'coordination') {
+      head.innerHTML='<h1 class="bay-title">总协调</h1>';
+      const pane=this.root.querySelector<HTMLElement>('.sheet-slot');if(pane)this.coordination.mount(body,pane);
+      return;
+    }
     if (this.view === 'project') {
       head.innerHTML = '<h1 class="bay-title">项目对话</h1>';
       body.innerHTML = this.projects.map(project => `<button type="button" class="setup-row" data-project-chat="${esc(project.id)}"><span class="setup-row-name">${esc(project.name)}</span><span class="setup-row-detail">讨论目标与下一步工作</span></button>`).join('') || '<p class="empty-text">请先在接入中添加项目。</p>';
@@ -691,6 +709,10 @@ export class App {
     if (!scroll || !scroller) return;
     const selection = this.selection;
     const back = this.compact;
+    if(this.view==='coordination') {
+      const list=this.root.querySelector<HTMLElement>('.bay-body');if(list)this.coordination.mount(list,scroll);
+      this.renderPlate();return;
+    }
     this.root.querySelector('.pane')?.classList.toggle('is-loose', selection?.kind === 'decision');
     if (this.view === 'project') {
       if (selection?.kind !== 'project') { scroll.innerHTML = looseSheet('选择一个项目', '项目对话与每个工作项的讨论分别保存。', back); this.renderPlate(); return; }
@@ -978,7 +1000,7 @@ export class App {
         if (form.dataset.mode === 'create') form.querySelector<HTMLInputElement>('input[name=id]')!.value = uniqueId(preset.id, this.setupData.agents.map(agent => agent.id));
         form.querySelector<HTMLInputElement>('input[name=role]')!.value = preset.role;
         form.querySelector<HTMLInputElement>('input[name=capabilities]')!.value = preset.capabilities.join(', ');
-        engine.value = preset.id === 'classifier' ? 'direct' : PROVIDER_ENGINE[provider.value as ModelProvider];
+        engine.value = (preset.id === 'classifier' || preset.id === 'coordinator') ? 'direct' : PROVIDER_ENGINE[provider.value as ModelProvider];
         if (!SMALL_MODEL_ENGINES.has(engine.value as SetupAgent['engine'])) form.querySelector<HTMLInputElement>('input[name=smallModel]')!.value = '';
       }
     }

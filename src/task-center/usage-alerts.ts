@@ -21,7 +21,7 @@ export class UsageAlerts {
 
   /** 一次调用记账后检查所属尝试；没有阶段归属的调用（评分、讨论、诊断）不检查 */
   check(context: Pick<ModelAccessContext, 'projectId' | 'workItemId' | 'stageId' | 'attempt'>): boolean {
-    if (!context.stageId || context.attempt === undefined) return false;
+    if (!context.projectId || !context.stageId || context.attempt === undefined) return false;
     const totals = this.ledger.attemptTotals(context.stageId, context.attempt);
     const costUsd = microsToUsd(totals.costMicros);
     const reason = totals.costMicros > usdToMicros(this.thresholds.attemptCostUsd)
