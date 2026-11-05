@@ -8,7 +8,7 @@
 import { readFileSync } from 'node:fs';
 import { createServer, type IncomingMessage, type RequestListener, type Server, type ServerResponse } from 'node:http';
 import { createServer as createHttpsServer } from 'node:https';
-import { buildOpenApiDocument, RepositoryCheckSchema, ProjectInspectionSchema, ProjectSuggestionsDecisionSchema, ProjectPlanDecisionSchema, DiscussionPostSchema, WorkItemControlSchema, CandidateDecisionSchema, ClarificationAnswerSchema, EscalationDecisionSchema, GateDecisionSchema, NewWorkItemSchema, ThresholdConfirmSchema, MachineSettingsSchema, WorkItemArchiveSchema } from './api-contract.js';
+import { buildOpenApiDocument, RepositoryCheckSchema, ProjectInspectionSchema, ProjectSuggestionsDecisionSchema, ProjectPlanDecisionSchema, DiscussionPostSchema, WorkItemControlSchema, WorkItemInstructionInputSchema, WorkItemInstructionDecisionSchema, CandidateDecisionSchema, ClarificationAnswerSchema, EscalationDecisionSchema, GateDecisionSchema, NewWorkItemSchema, ThresholdConfirmSchema, MachineSettingsSchema, WorkItemArchiveSchema } from './api-contract.js';
 import { WorkItemControlError } from './work-item-control.js';
 import type { TaskScheduler } from './scheduler.js';
 import { bearerToken, type AdminTokenStore } from './auth.js';
@@ -59,7 +59,7 @@ export interface TaskCenterApiDeps {
   syncIssues?: (projectId: string) => Promise<void>;
   /** SSE 心跳间隔（毫秒），防止代理或浏览器因空闲断开；默认 15 秒 */
   heartbeatMs?: number;
-  controls?: Pick<TaskScheduler, 'workItemControls' | 'controlWorkItem' | 'publishOptions' | 'requestedAgentsReason'>;
+  controls?: Pick<TaskScheduler, 'workItemControls' | 'controlWorkItem' | 'publishOptions' | 'requestedAgentsReason' | 'instructWorkItem' | 'decideInstruction'>;
   /** 桌面接入配置；旧核心与只读调用者可以不启用 */
   setup?: SetupService;
   connectionDiagnostics?: ConnectionDiagnostics;
@@ -231,6 +231,7 @@ export function createTaskCenterHandler(deps: TaskCenterApiDeps): RequestListene
       ...(diffSummary ? { diffSummary } : {}),
       cleanups: store.listCleanups({ workItemId: id }),
       controls: deps.controls?.workItemControls(id),
+      instructions: store.listInstructions(id),
     };
   };
 
@@ -552,6 +553,26 @@ export function createTaskCenterHandler(deps: TaskCenterApiDeps): RequestListene
       const parsed = WorkItemArchiveSchema.safeParse(await readJson(req));
       if (!parsed.success) throw new HttpError(400, `归档请求无效：${parsed.error.issues[0]?.message ?? ''}`);
       return send(res, 200, store.archiveWorkItems(parsed.data.ids, parsed.data.archived, ADMIN_ACTOR));
+    }
+    const instructions = /^\/api\/v1\/work-items\/([^/]+)\/instructions$/.exec(path);
+    if (instructions) {
+      if (method !== 'POST') throw new HttpError(405, '不支持的请求方法');
+      if (!deps.controls) throw new HttpError(503, '该核心未启用任务控制');
+      const parsed = WorkItemInstructionInputSchema.safeParse(await readJson(req));
+      if (!parsed.success) throw new HttpError(400, parsed.error.issues.map(issue => issue.message).join('；'));
+      const id = decodeURIComponent(instructions[1]);
+      const instruction = deps.controls.instructWorkItem(id, parsed.data, ADMIN_ACTOR);
+      return send(res, 202, { instruction, workItem: workItemView(id) });
+    }
+    const instructionDecision = /^\/api\/v1\/work-items\/([^/]+)\/instructions\/([^/]+)\/decision$/.exec(path);
+    if (instructionDecision) {
+      if (method !== 'POST') throw new HttpError(405, '不支持的请求方法');
+      if (!deps.controls) throw new HttpError(503, '该核心未启用任务控制');
+      const parsed = WorkItemInstructionDecisionSchema.safeParse(await readJson(req));
+      if (!parsed.success) throw new HttpError(400, parsed.error.issues.map(issue => issue.message).join('；'));
+      const id = decodeURIComponent(instructionDecision[1]);
+      deps.controls.decideInstruction(id, decodeURIComponent(instructionDecision[2]), parsed.data.decision, parsed.data.note, ADMIN_ACTOR);
+      return send(res, 200, workItemView(id));
     }
     const control = /^\/api\/v1\/work-items\/([^/]+)\/(retry|stop)$/.exec(path);
     if (control) {

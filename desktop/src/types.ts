@@ -105,7 +105,7 @@ export type TaskEvent =
   | { seq: number; type: 'project_discussion.updated'; payload: { message: ProjectDiscussionMessage } }
   | { seq:number; type:'project_plan.updated';payload:{plan:ProjectPlan} }
   | {seq:number;type:'project_suggestion.updated';payload:{suggestion:ProjectSuggestion}}
-  | { seq: number; type: 'escalation.updated' | 'gate.updated' | 'artifact.updated' | 'candidate.updated' | 'intake.updated' | 'work_item.controlled' | 'work_item.archived' | 'attempt.usage_alert' | 'setup.billing_changed'; payload: unknown };
+  | { seq: number; type: 'escalation.updated' | 'gate.updated' | 'artifact.updated' | 'candidate.updated' | 'intake.updated' | 'work_item.controlled' | 'work_item.archived' | 'work_item.instruction' | 'stage_task.stale_result' | 'attempt.usage_alert' | 'setup.billing_changed'; payload: unknown };
 
 /** 工作项讨论区的一条消息 */
 export interface DiscussionMessage {

@@ -316,3 +316,74 @@ test('a PR closed after approval voids the approval instead of looping', async t
   assert.match(mergeStage(h.store, item).attentionReason, /已在流程之外被关闭/);
   assert.equal(h.store.listGates({ workItemId: item.id })[0].status, 'superseded');
 });
+
+const correction = { clientKey: 'correction', expectedControlVersion: 1, body: '不要修改数据库结构', mode: 'constraint' };
+
+async function approvedMerge(h) {
+  const item = h.publish();
+  await h.scheduler.runUntilIdle();
+  const gate = h.store.listGates({ workItemId: item.id, status: 'pending' })[0];
+  h.store.decideGate(gate.id, 'approved', 'admin');
+  return item;
+}
+
+test('correction during mark-ready prevents the subsequent merge request', async t => {
+  const h = harness(t);
+  t.after(() => h.db.close());
+  const item = await approvedMerge(h);
+  h.host.markReadyForReview = async () => { h.store.receiveInstruction(item.id, correction, 'admin'); };
+  const stage = h.store.claimStage(mergeStage(h.store, item).id, 'core', 90_000);
+  await assert.rejects(h.merge.run({ workItem: h.store.getWorkItem(item.id), stage, project }), /取代/);
+  assert.equal(h.host.calls.merge.length, 0);
+});
+
+test('an in-flight merge is reconciled before correction, original release continues exactly once', async t => {
+  const h = harness(t);
+  t.after(() => h.db.close());
+  const item = await approvedMerge(h);
+  const merge = h.host.mergePullRequest.bind(h.host);
+  h.host.mergePullRequest = async (...args) => {
+    h.scheduler.instructWorkItem(item.id, correction, 'admin');
+    return merge(...args);
+  };
+  await h.scheduler.runUntilIdle();
+  await h.scheduler.instructionsIdle();
+  await h.scheduler.runUntilIdle();
+  const original = h.store.getWorkItem(item.id);
+  assert.equal(original.status, 'completed');
+  assert.equal(mergeStage(h.store, item).attempts, 2); // one approval wait, one actual merge
+  assert.equal(h.store.listStageTasks(item.id)[0].attempts, 1); // never roll back develop
+  assert.equal(h.host.calls.merge.length, 1);
+  const received = h.store.listInstructions(item.id)[0];
+  assert.notEqual(received.targetWorkItemId, item.id);
+  assert.equal(h.store.getWorkItem(received.targetWorkItemId).correctsWorkItemId, item.id);
+  assert.ok(received.exitConfirmedAt);
+});
+
+test('restart with unknown merge outcome stays paused on query failure and reconciles on retry', async t => {
+  const h = harness(t);
+  t.after(() => h.db.close());
+  const item = await approvedMerge(h);
+  const stage = h.store.claimStage(mergeStage(h.store, item).id, 'old-core', 90_000);
+  h.store.recordOperation({ key: `${item.id}:${stage.id}:${stage.attempts}:merge`, workItemId: item.id, kind: 'merge', status: 'pending' });
+  Object.assign(h.host.pr, { merged: true, state: 'closed', mergeCommitSha: 'already-merged' });
+  h.store.receiveInstruction(item.id, correction, 'admin');
+  const read = h.host.getPullRequest.bind(h.host);
+  h.host.getPullRequest = async () => { throw new Error('query failed'); };
+  await h.scheduler.tick();
+  await h.scheduler.instructionsIdle();
+  assert.ok(h.store.getWorkItem(item.id).pausedByInstruction);
+  assert.match(h.store.listInstructions(item.id)[0].exitError, /query failed/);
+  assert.equal(h.store.listStageTasks(item.id)[0].attempts, 1);
+  h.host.getPullRequest = read;
+  await h.scheduler.tick();
+  await h.scheduler.instructionsIdle();
+  await h.scheduler.runUntilIdle();
+  assert.equal(h.store.getWorkItem(item.id).status, 'completed');
+  assert.equal(h.store.getWorkItem(item.id).pullRequest.mergedSha, 'already-merged');
+  assert.equal(h.host.calls.merge.length, 0);
+  assert.notEqual(h.store.listInstructions(item.id)[0].targetWorkItemId, item.id);
+  await h.scheduler.tick();
+  await h.scheduler.instructionsIdle();
+  assert.equal(h.store.listWorkItems().filter(w => w.correctsWorkItemId === item.id).length, 1);
+});

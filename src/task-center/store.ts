@@ -9,6 +9,7 @@
 import { createHash, randomUUID } from 'node:crypto';
 import type { DatabaseSync } from 'node:sqlite';
 import { isBlockedStage, isBlockedStatus, WorkItemControlError, type WorkItemControlAction, type WorkItemControlInput } from './work-item-control.js';
+import { isOpenInstruction, type InstructionMode, type InstructionStatus, type NewInstruction, type WorkItemInstruction } from './work-item-instruction.js';
 import type { Classification } from './classifier.js';
 import type { AgentEngine, ModelRoute } from './config.js';
 import type { IssueScore } from './intake.js';
@@ -82,6 +83,12 @@ export interface WorkItem {
   stopReason?: string;
   /** 归档时间：已结束的任务从看板收起；不改变状态与清理计时，重新进入执行时自动取消 */
   archivedAt?: string;
+  /** 正在应用的运行中纠正（指令 id）：有值时任务不能被认领，旧尝试的结果也不能推进（PC-02） */
+  pausedByInstruction?: string;
+  /** 已应用的纠正次数；与故障重试分开统计 */
+  correctionCount: number;
+  /** 修正任务的来源：已合并 / 已完成后才收到纠正的原任务 */
+  correctsWorkItemId?: string;
   /** ISO 8601 时间 */
   createdAt: string;
   updatedAt: string;
@@ -104,6 +111,9 @@ export interface StageTask {
   leaseExpiresAt?: number;
   /** 已认领次数，每次认领 +1 */
   attempts: number;
+  /** 最近一次认领时依据的输入版本与控制版本（PC-02）；迁移前的认领没有，按 1 处理 */
+  inputRevision?: number;
+  controlVersion?: number;
   /** 最近一次手动重试时的认领次数；自动重试上限只统计这之后的尝试。没有手动重试过时缺省 */
   retryBase?: number;
   /** 最近一次认领该阶段的 Agent */
@@ -561,7 +571,11 @@ export type TaskEvent =
   | { seq: number; type: 'setup.billing_changed'; createdAt: string; payload: BillingChange }
   | { seq: number; type: 'attempt.usage_alert'; createdAt: string; payload: UsageAlert }
   | { seq: number; type: 'attempt.machine'; createdAt: string; payload: AttemptMachineEvent }
-  | { seq: number; type: 'work_item.archived'; createdAt: string; payload: { workItemId: string; archived: boolean; actor: string } };
+  | { seq: number; type: 'work_item.archived'; createdAt: string; payload: { workItemId: string; archived: boolean; actor: string } }
+  /** 运行中纠正的指令有了进展（PC-02） */
+  | { seq: number; type: 'work_item.instruction'; createdAt: string; payload: { instruction: WorkItemInstruction } }
+  /** 被纠正取代的旧尝试迟到的结果：只留作历史证据，不推进工作项 */
+  | { seq: number; type: 'stage_task.stale_result'; createdAt: string; payload: { workItemId: string; stageId: string; attempt: number; outcome: 'completed' | 'failed' | 'needs_attention' | 'rework' | 'released'; detail?: string } };
 
 /**
  * 执行尝试在远端机器上的经过（D24）：派给机器、核心收下结果、或因失联 / 吊销 / 中止而作废。
@@ -644,6 +658,33 @@ function toWorkItem(row: Row): WorkItem {
     ...(row.stopped_at != null ? { stoppedAt: row.stopped_at as string } : {}),
     ...(row.stop_reason != null ? { stopReason: row.stop_reason as string } : {}),
     ...(row.archived_at != null ? { archivedAt: row.archived_at as string } : {}),
+    ...(row.paused_by_instruction != null ? { pausedByInstruction: row.paused_by_instruction as string } : {}),
+    correctionCount: (row.correction_count as number | undefined) ?? 0,
+    ...(row.corrects_work_item_id != null ? { correctsWorkItemId: row.corrects_work_item_id as string } : {}),
+    createdAt: row.created_at as string,
+    updatedAt: row.updated_at as string,
+  };
+}
+
+function toInstruction(row: Row): WorkItemInstruction {
+  return {
+    id: row.id as string,
+    workItemId: row.work_item_id as string,
+    clientKey: row.client_key as string,
+    body: row.body as string,
+    mode: row.mode as InstructionMode,
+    actor: row.actor as string,
+    controlVersion: row.control_version as number,
+    ...(row.input_revision != null ? { inputRevision: row.input_revision as number } : {}),
+    status: row.status as InstructionStatus,
+    ...(row.stopped_stage_id != null ? { stoppedStageId: row.stopped_stage_id as string, stoppedAttempt: row.stopped_attempt as number } : {}),
+    ...(row.exit_error != null ? { exitError: row.exit_error as string } : {}),
+    ...(row.exit_confirmed_at != null ? { exitConfirmedAt: row.exit_confirmed_at as string } : {}),
+    targetWorkItemId: row.target_work_item_id as string,
+    ...(row.loaded_stage_id != null ? { loadedStageId: row.loaded_stage_id as string, loadedAttempt: row.loaded_attempt as number } : {}),
+    ...(row.verified_note != null ? { verifiedNote: row.verified_note as string } : {}),
+    ...(row.decided_by != null ? { decidedBy: row.decided_by as string } : {}),
+    ...(row.decision_note != null ? { decisionNote: row.decision_note as string } : {}),
     createdAt: row.created_at as string,
     updatedAt: row.updated_at as string,
   };
@@ -803,6 +844,8 @@ function toStageTask(row: Row): StageTask {
     ...(row.owner != null ? { owner: row.owner as string } : {}),
     ...(row.lease_expires_at != null ? { leaseExpiresAt: row.lease_expires_at as number } : {}),
     attempts: row.attempts as number,
+    ...(row.input_revision != null ? { inputRevision: row.input_revision as number } : {}),
+    ...(row.control_version != null ? { controlVersion: row.control_version as number } : {}),
     ...(row.retry_base ? { retryBase: row.retry_base as number } : {}),
     ...(row.agent_id != null ? { agentId: row.agent_id as string } : {}),
     ...(row.retry_agent_id != null ? { retryAgentId: row.retry_agent_id as string } : {}),
@@ -817,6 +860,12 @@ function toStageTask(row: Row): StageTask {
 
 /** 可被 claimStage 认领的条件：就绪，或已认领但租约过期（需配合 :now 参数） */
 const CLAIMABLE = `(status = 'ready' OR (status = 'claimed' AND lease_expires_at < :now))`;
+
+/**
+ * 认领时依据的控制版本仍是工作项当前的控制版本（PC-02）：运行中纠正建立阻挡后，旧尝试的写回一律不生效。
+ * 迁移前的认领没有记录，按初始版本 1 处理。只用于 UPDATE stage_tasks 语句。
+ */
+const CURRENT_CONTROL = `COALESCE(control_version, 1) = (SELECT w.control_version FROM work_items w WHERE w.id = stage_tasks.work_item_id)`;
 
 export class TaskStore {
   /** 事件订阅者：在追加了事件的事务提交后调用 */
@@ -962,6 +1011,7 @@ export class TaskStore {
     if (item.stoppedAt || !isBlockedStatus(item.status)) {
       throw new WorkItemControlError(409, '任务已不在可处理的受阻状态，请刷新后重试');
     }
+    if (item.pausedByInstruction) throw new WorkItemControlError(409, '任务正在应用追加的执行要求，请等它重新开始后再操作');
     const stages = this.listStageTasks(workItemId);
     const stage = stages.find(s => s.status !== 'completed');
     if (!stage || stage.id !== input.stageId || stage.attempts !== input.attempt || !isBlockedStage(stage)
@@ -1029,6 +1079,292 @@ export class TaskStore {
     return this.getWorkItem(workItemId)!;
   }
 
+  // —— 运行中纠正（PC-02）：先阻挡旧方向，确认旧执行退出后再载入新要求 ——
+
+  /**
+   * 收下一条追加要求并建立阻挡：核对期望的控制版本，控制版本 +1 并暂停任务，与登记指令同事务。
+   * 已合并或已完成的任务不倒退（之后的发布照常），改为新建修正任务。
+   * @returns 指令，以及是否为本次新建；同键同内容的重复请求返回原指令
+   */
+  receiveInstruction(workItemId: string, input: NewInstruction, actor: string): { instruction: WorkItemInstruction; created: boolean } {
+    const at = new Date(this.now()).toISOString();
+    let result!: { instruction: WorkItemInstruction; created: boolean };
+    this.transaction(() => {
+      const item = this.getWorkItem(workItemId);
+      if (!item) throw new WorkItemControlError(404, '工作项不存在');
+      const existing = this.db.prepare('SELECT * FROM work_item_instructions WHERE work_item_id = ? AND client_key = ?').get(workItemId, input.clientKey) as Row | undefined;
+      if (existing) {
+        if (existing.body !== input.body || existing.mode !== input.mode) throw new WorkItemControlError(409, '相同发送键对应了不同的要求');
+        result = { instruction: toInstruction(existing), created: false };
+        return;
+      }
+      if (item.pausedByInstruction && this.getInstruction(item.pausedByInstruction)?.workItemId !== workItemId)
+        throw new WorkItemControlError(409, '修正任务正在等待来源要求的审批，请先处理该决定');
+      if (item.stoppedAt) throw new WorkItemControlError(409, '任务已停止，不能再追加要求；请发布新任务');
+      // 两个入口同时修改同一任务：后到的看到的是旧版本，返回冲突而不是覆盖
+      if (item.controlVersion !== input.expectedControlVersion)
+        throw new WorkItemControlError(409, `任务已被其他操作更新（当前控制版本 ${item.controlVersion}），请查看最新状态后重新发送`);
+      const stages = this.listStageTasks(workItemId);
+      const id = randomUUID();
+      if (item.status === 'completed' || stages.some(s => s.stageKey === 'merge' && s.status === 'completed')) {
+        // 原任务继续走完（含发布），不改变它的控制版本，修正要求由新任务另行交付
+        this.createCorrection(item, id, input, actor, at);
+        this.db.prepare('UPDATE work_items SET correction_count = correction_count + 1, updated_at = ? WHERE id = ?').run(at, workItemId);
+      } else {
+        if (item.status === 'failed' && this.listCleanups({ workItemId }).some(c => !isRevocableCleanup(c, at)))
+          throw new WorkItemControlError(409, '任务已进入清理流程，无法安全重新开始；请发布新任务');
+        const claimed = stages.find(s => s.status === 'claimed');
+        this.insertInstruction({ id, workItemId, input, actor, controlVersion: item.controlVersion + 1, status: 'pausing', target: workItemId, stopped: claimed }, at);
+        this.db.prepare('UPDATE work_items SET control_version = ?, paused_by_instruction = ?, updated_at = ? WHERE id = ?')
+          .run(item.controlVersion + 1, id, at, workItemId);
+      }
+      this.appendEvent('work_item.updated', { workItem: this.getWorkItem(workItemId)! }, at);
+      const instruction = this.getInstruction(id)!;
+      this.appendEvent('work_item.instruction', { instruction }, at);
+      result = { instruction, created: true };
+    });
+    return result;
+  }
+
+  private createCorrection(item: WorkItem, id: string, input: NewInstruction, actor: string, at: string): void {
+    const target = this.insertWorkItem({
+      projectId: item.projectId,
+      ...(item.template !== TRIAGE_TEMPLATE ? { template: item.template as StageTemplateId } : {}),
+      title: `修正：${item.title}`.slice(0, 200),
+      goal: `${item.goal}\n\n修正要求：${input.body}`,
+      background: `修正${item.status === 'completed' ? '已完成' : '已合并'}的任务 ${item.id}（${item.title}）。原任务不回退，本任务另行交付。${item.background ? `\n原背景：${item.background}` : ''}`,
+    }, at);
+    this.db.prepare('UPDATE work_items SET corrects_work_item_id = ? WHERE id = ?').run(item.id, target);
+    const status = input.mode === 'replan' ? 'awaiting_approval' : 'applied';
+    const inputRevision = input.mode === 'replan' ? undefined : 1;
+    if (this.getInstruction(id)) {
+      this.updateInstruction(id, { target_work_item_id: target, status, input_revision: inputRevision ?? null, exit_error: null, exit_confirmed_at: at }, at);
+    } else {
+      this.insertInstruction({ id, workItemId: item.id, input, actor, controlVersion: item.controlVersion, status, inputRevision, target }, at);
+    }
+    if (input.mode === 'replan') this.db.prepare('UPDATE work_items SET paused_by_instruction = ? WHERE id = ?').run(id, target);
+    this.appendEvent('work_item.updated', { workItem: this.getWorkItem(target)! }, at);
+  }
+
+  getInstruction(id: string): WorkItemInstruction | undefined {
+    const row = this.db.prepare('SELECT * FROM work_item_instructions WHERE id = ?').get(id) as Row | undefined;
+    return row ? toInstruction(row) : undefined;
+  }
+
+  /** 工作项收到的追加要求，按收到的顺序 */
+  listInstructions(workItemId: string): WorkItemInstruction[] {
+    return (this.db.prepare('SELECT * FROM work_item_instructions WHERE work_item_id = ? ORDER BY created_at, rowid').all(workItemId) as Row[]).map(toInstruction);
+  }
+
+  /** 正在应用运行中纠正的工作项 */
+  pausedWorkItemIds(): string[] {
+    return (this.db.prepare('SELECT id FROM work_items WHERE paused_by_instruction IS NOT NULL ORDER BY created_at, id').all() as Row[]).map(r => r.id as string);
+  }
+
+  /** 没能确认旧执行已退出（查询失败不等于已退出）：记下原因，任务保持暂停，调度器之后再试 */
+  noteInstructionExit(workItemId: string, error: string): void {
+    const at = new Date(this.now()).toISOString();
+    this.transaction(() => {
+      for (const instruction of this.listInstructions(workItemId).filter(i => i.status === 'pausing' && i.exitError !== error))
+        this.updateInstruction(instruction.id, { exit_error: error }, at);
+    });
+  }
+
+  /**
+   * 调度器确认旧执行已退出后调用：被中止的尝试放回就绪（不计入故障重试），
+   * 补充约束分配新的输入版本，改变方案转待审批；没有待审批时从合适的阶段重新开始。
+   */
+  settleInstructions(workItemId: string): void {
+    const at = new Date(this.now()).toISOString();
+    this.transaction(() => {
+      const item = this.getWorkItem(workItemId);
+      if (!item?.pausedByInstruction) return;
+      const pausing = this.listInstructions(workItemId).filter(i => i.status === 'pausing');
+      if (!pausing.length) return;
+      if (item.pullRequest?.mergedSha) {
+        for (const instruction of pausing) {
+          this.createCorrection(item, instruction.id, { clientKey: instruction.clientKey, body: instruction.body, mode: instruction.mode, expectedControlVersion: item.controlVersion }, instruction.actor, at);
+        }
+        const merge = this.listStageTasks(workItemId).find(s => s.stageKey === 'merge')!;
+        this.db.prepare("UPDATE stage_tasks SET status = 'completed', result = ?, lease_expires_at = NULL, updated_at = ? WHERE id = ?").run(`已核对合并提交 ${item.pullRequest.mergedSha}`, at, merge.id);
+        this.appendEvent('stage_task.updated', { stageTask: this.getStageTask(merge.id)! }, at);
+        this.db.prepare('UPDATE work_items SET paused_by_instruction = NULL, correction_count = correction_count + 1 WHERE id = ?').run(workItemId);
+        this.unlockNext(merge, at);
+        this.setWorkItemStatus(workItemId, this.listStageTasks(workItemId).every(s => s.status === 'completed') ? 'completed' : 'running', at);
+        return;
+      }
+      const claimed = this.listStageTasks(workItemId).find(s => s.status === 'claimed');
+      if (claimed) {
+        // 这次尝试是被纠正中止的，不算故障中断：自动重试上限照常只统计故障
+        this.db.prepare(`UPDATE stage_tasks SET status = 'ready', owner = NULL, lease_expires_at = NULL, retry_base = retry_base + 1, updated_at = ? WHERE id = ?`)
+          .run(at, claimed.id);
+        this.appendEvent('stage_task.updated', { stageTask: this.getStageTask(claimed.id)! }, at);
+      }
+      let revision = item.inputRevision;
+      for (const instruction of pausing) {
+        if (instruction.mode === 'constraint') this.updateInstruction(instruction.id, { status: 'applied', input_revision: ++revision, exit_error: null, exit_confirmed_at: at }, at);
+        else this.updateInstruction(instruction.id, { status: 'awaiting_approval', exit_error: null, exit_confirmed_at: at }, at);
+      }
+      if (revision !== item.inputRevision) this.db.prepare('UPDATE work_items SET input_revision = ?, updated_at = ? WHERE id = ?').run(revision, at, workItemId);
+      this.restartIfSettled(workItemId, at);
+    });
+  }
+
+  /** 管理员对「改变方案」的要求作决定：批准后载入，拒绝后按原要求继续；都在旧执行确认退出之后 */
+  decideInstruction(workItemId: string, instructionId: string, decision: 'approved' | 'rejected', note: string | undefined, actor: string): WorkItemInstruction {
+    const at = new Date(this.now()).toISOString();
+    this.transaction(() => {
+      const instruction = this.getInstruction(instructionId);
+      if (!instruction || instruction.workItemId !== workItemId) throw new WorkItemControlError(404, '要求不存在');
+      if (instruction.status !== 'awaiting_approval') throw new WorkItemControlError(409, '这条要求当前不需要审批，请刷新后查看');
+      if (instruction.targetWorkItemId !== workItemId) {
+        const target = instruction.targetWorkItemId;
+        this.updateInstruction(instructionId, { decided_by: actor, decision_note: note ?? null, input_revision: decision === 'approved' ? 1 : null, status: decision === 'approved' ? 'applied' : 'rejected' }, at);
+        this.db.prepare('UPDATE work_items SET paused_by_instruction = NULL WHERE id = ?').run(target);
+        if (decision === 'rejected') {
+          for (const stage of this.listStageTasks(target)) {
+            this.db.prepare("UPDATE stage_tasks SET status = 'failed', error = ?, updated_at = ? WHERE id = ?").run(note ?? '修正方案被拒绝', at, stage.id);
+            this.appendEvent('stage_task.updated', { stageTask: this.getStageTask(stage.id)! }, at);
+          }
+          this.stopWorkItem(target, note ?? '修正方案被拒绝', at);
+        }
+        this.appendEvent('work_item.updated', { workItem: this.getWorkItem(target)! }, at);
+        return;
+      }
+      const decided = { decided_by: actor, decision_note: note ?? null };
+      if (decision === 'approved') {
+        const revision = this.getWorkItem(workItemId)!.inputRevision + 1;
+        this.updateInstruction(instructionId, { ...decided, status: 'applied', input_revision: revision }, at);
+        this.db.prepare('UPDATE work_items SET input_revision = ?, updated_at = ? WHERE id = ?').run(revision, at, workItemId);
+      } else this.updateInstruction(instructionId, { ...decided, status: 'rejected' }, at);
+      this.restartIfSettled(workItemId, at);
+    });
+    return this.getInstruction(instructionId)!;
+  }
+
+  /**
+   * 交付、合并、发布等外部操作前调用：该尝试已被运行中纠正取代（或任务正暂停）时返回原因，调用方不得再执行外部操作。
+   * 已经发出的外部操作不能撤回，之后的尝试仍按外部操作记录核对真实结果。
+   */
+  controlStaleReason(stage: Pick<StageTask, 'id' | 'attempts' | 'controlVersion'>): string | undefined {
+    const current = this.getStageTask(stage.id);
+    if (!current) return '阶段不存在';
+    if (current.attempts !== stage.attempts || (current.controlVersion ?? 1) !== (stage.controlVersion ?? 1) || this.getWorkItem(current.workItemId)!.pausedByInstruction || this.isStaleClaim(current))
+      return '管理员追加了执行要求，这次尝试已被取代，不再执行外部操作';
+    return undefined;
+  }
+
+  /** 新纠正路径必须携带认领快照；从未发生运行中纠正的旧调用仍可传阶段 ID。事务内检查，避免同 owner 的新认领接收旧结果。 */
+  private acceptAttempt(ref: string | StageTask, owner: string, outcome: Extract<TaskEvent, { type: 'stage_task.stale_result' }>['payload']['outcome']): boolean {
+    const current = this.getStageTask(typeof ref === 'string' ? ref : ref.id);
+    if (!current) return false;
+    const item = this.getWorkItem(current.workItemId)!;
+    const valid = typeof ref === 'string'
+      ? !this.db.prepare('SELECT 1 FROM work_item_instructions WHERE work_item_id = ? AND control_version > 1 LIMIT 1').get(item.id)
+      : !this.controlStaleReason(ref);
+    if (!valid) this.appendEvent('stage_task.stale_result', {
+      workItemId: current.workItemId, stageId: current.id,
+      attempt: typeof ref === 'string' ? current.attempts : ref.attempts, outcome,
+    }, new Date(this.now()).toISOString());
+    return valid && current.owner === owner;
+  }
+
+  /** 认领时的控制版本已不是工作项当前的控制版本 */
+  private isStaleClaim(stage: StageTask): boolean {
+    return (stage.controlVersion ?? 1) !== this.getWorkItem(stage.workItemId)!.controlVersion;
+  }
+
+  /** 旧尝试的写回因控制版本过期没有生效：留一条历史事件作证据。必须在事务内调用 */
+  private noteStaleResult(stageId: string, owner: string, outcome: Extract<TaskEvent, { type: 'stage_task.stale_result' }>['payload']['outcome'], detail: string | undefined, at: string): void {
+    const stage = this.getStageTask(stageId);
+    if (!stage || stage.status !== 'claimed' || stage.owner !== owner || !this.isStaleClaim(stage)) return;
+    this.appendEvent('stage_task.stale_result', { workItemId: stage.workItemId, stageId, attempt: stage.attempts, outcome,
+      ...(detail ? { detail: detail.slice(0, 2000) } : {}) }, at);
+  }
+
+  /**
+   * 没有仍在阻挡的指令时解除暂停，从合适的阶段重新开始。必须在事务内调用。
+   * - 研发阶段之后（交付、CI、测试、合并门禁）才纠正：退回研发，后续阶段等研发完成，旧审批与待决定事项作废；
+   * - 其他情况：当前阶段重新就绪。
+   * 纠正不计入修复轮次，也不清零故障计数。
+   */
+  private restartIfSettled(workItemId: string, at: string): void {
+    const instructions = this.listInstructions(workItemId);
+    if (instructions.some(i => isOpenInstruction(i.status))) return;
+    const item = this.getWorkItem(workItemId)!;
+    const stages = this.listStageTasks(workItemId);
+    const current = stages.find(s => s.status !== 'completed');
+    const note = '管理员追加了执行要求，按新要求重新执行';
+    if (current) {
+      const develop = item.template === 'development' ? this.findDevelopStage(current) : undefined;
+      const reset = develop ? stages.filter(s => s.seq >= develop.seq) : [current];
+      for (const stage of reset) {
+        this.db.prepare(`UPDATE stage_tasks SET status = ?, owner = NULL, lease_expires_at = NULL, attention_reason = NULL,
+          waiting_reason = NULL, error = NULL, result = NULL, updated_at = ? WHERE id = ?`)
+          .run(stage.id === (develop ?? current).id ? 'ready' : 'blocked', at, stage.id);
+        this.appendEvent('stage_task.updated', { stageTask: this.getStageTask(stage.id)! }, at);
+      }
+      for (const gate of this.listGates({ workItemId }).filter(g => g.status === 'pending' || g.status === 'approved')) {
+        this.db.prepare(`UPDATE gate_approvals SET status = 'superseded', decision_note = ?, decided_at = ? WHERE id = ?`).run(note, at, gate.id);
+        this.appendEvent('gate.updated', { gate: this.getGate(gate.id)! }, at);
+      }
+      for (const escalation of this.listEscalations({ workItemId, status: 'pending' })) {
+        this.db.prepare(`UPDATE escalations SET status = 'dismissed', decision_note = ?, decided_at = ? WHERE id = ?`).run(note, at, escalation.id);
+        this.appendEvent('escalation.updated', { escalation: this.getEscalation(escalation.id)! }, at);
+      }
+      for (const artifact of this.listArtifacts({ workItemId }).filter(a => a.status === 'pending')) {
+        this.db.prepare(`UPDATE product_artifacts SET status = 'superseded' WHERE id = ?`).run(artifact.id);
+        this.appendEvent('artifact.updated', { artifact: this.getArtifact(artifact.id)! }, at);
+      }
+      // 与手动重试相同：撤销未到期的 worktree 删除，丢弃旧 diff 摘要
+      this.db.prepare(`DELETE FROM cleanup_tasks WHERE work_item_id = ? AND kind = 'remove_worktrees' AND status = 'pending' AND due_at > ?`).run(workItemId, at);
+      this.db.prepare('DELETE FROM work_item_diffs WHERE work_item_id = ?').run(workItemId);
+    }
+    const corrected = instructions.some(i => i.status === 'applied' && i.targetWorkItemId === workItemId);
+    this.db.prepare(`UPDATE work_items SET paused_by_instruction = NULL, correction_count = correction_count + ?, updated_at = ? WHERE id = ?`)
+      .run(corrected ? 1 : 0, at, workItemId);
+    const status = !current ? item.status : stages.some(s => s.attempts > 0) ? 'running' : 'pending';
+    this.setWorkItemStatus(workItemId, status, at);
+  }
+
+  /** 新尝试认领时：输入版本已覆盖的指令记为已载入。必须在事务内调用 */
+  private markInstructionsLoaded(stage: StageTask, revision: number, at: string): void {
+    const rows = this.db.prepare(`SELECT id FROM work_item_instructions WHERE target_work_item_id = ? AND status = 'applied' AND input_revision <= ?`)
+      .all(stage.workItemId, revision) as Row[];
+    for (const { id } of rows) this.updateInstruction(id as string, { status: 'loaded', loaded_stage_id: stage.id, loaded_attempt: stage.attempts }, at);
+  }
+
+  /**
+   * 阶段完成后核验已载入的指令：开发任务的测试阶段通过（失败会退回研发，不走到这里），或任务完成。
+   * 这只说明按新要求执行后通过了原有的测试与门禁；要求本身是否被遵守，以测试与交付结果为准。必须在事务内调用
+   */
+  private verifyInstructions(stage: StageTask, at: string): void {
+    const item = this.getWorkItem(stage.workItemId)!;
+    const passedTest = item.template === 'development' && stage.capability === 'test';
+    if (!passedTest && item.status !== 'completed') return;
+    const revision = stage.inputRevision ?? 1;
+    const rows = this.db.prepare(`SELECT id FROM work_item_instructions WHERE target_work_item_id = ? AND status = 'loaded' AND input_revision <= ?`)
+      .all(stage.workItemId, revision) as Row[];
+    const note = passedTest ? `测试阶段第 ${stage.attempts} 次尝试通过（输入第 ${revision} 版）` : `任务完成（${stage.stageKey} 阶段第 ${stage.attempts} 次尝试，输入第 ${revision} 版）`;
+    for (const { id } of rows) this.updateInstruction(id as string, { status: 'verified', verified_note: note }, at);
+  }
+
+  private insertInstruction(input: { id: string; workItemId: string; input: NewInstruction; actor: string; controlVersion: number; status: InstructionStatus;
+    inputRevision?: number; target: string; stopped?: StageTask }, at: string): void {
+    this.db.prepare(`INSERT INTO work_item_instructions (id, work_item_id, client_key, body, mode, actor, control_version, input_revision, status,
+      stopped_stage_id, stopped_attempt, target_work_item_id, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
+      .run(input.id, input.workItemId, input.input.clientKey, input.input.body, input.input.mode, input.actor, input.controlVersion,
+        input.inputRevision ?? null, input.status, input.stopped?.id ?? null, input.stopped?.attempts ?? null, input.target, at, at);
+  }
+
+  /** 更新指令的若干列并追加事件。必须在事务内调用 */
+  private updateInstruction(id: string, fields: Record<string, string | number | null>, at: string): void {
+    const columns = Object.keys(fields);
+    this.db.prepare(`UPDATE work_item_instructions SET ${columns.map(c => `${c} = ?`).join(', ')}, updated_at = ? WHERE id = ?`)
+      .run(...columns.map(c => fields[c]), at, id);
+    this.appendEvent('work_item.instruction', { instruction: this.getInstruction(id)! }, at);
+  }
+
   /**
    * 原子认领：仅当阶段就绪、或上一个租约已过期时成功；靠条件 UPDATE 的影响行数判断是否抢到。
    * 首次认领时把工作项从 pending 推进到 running。
@@ -1040,16 +1376,21 @@ export class TaskStore {
     this.transaction(() => {
       const target = this.getStageTask(stageId);
       if (!target || this.dependencyReason(target.workItemId)) return;
+      const item = this.getWorkItem(target.workItemId)!;
+      // 正在应用运行中纠正：确认旧执行退出、载入新要求之前不开始新尝试
+      if (item.pausedByInstruction) return;
       const { changes } = this.db.prepare(`
         UPDATE stage_tasks
         SET status = 'claimed', owner = :owner, lease_expires_at = :expires, agent_id = :agent, retry_agent_id = NULL,
-            waiting_reason = NULL, attempts = attempts + 1, updated_at = :at
+            waiting_reason = NULL, attempts = attempts + 1, input_revision = :revision, control_version = :control, updated_at = :at
         WHERE id = :id AND ${CLAIMABLE} AND (retry_agent_id IS NULL OR retry_agent_id = :agent)
-      `).run({ id: stageId, owner, expires: now + leaseMs, agent: agentId ?? null, now, at: new Date(now).toISOString() });
+      `).run({ id: stageId, owner, expires: now + leaseMs, agent: agentId ?? null, now, at: new Date(now).toISOString(),
+        revision: item.inputRevision, control: item.controlVersion });
       claimed = changes === 1;
       if (!claimed) return;
       const at = new Date(now).toISOString();
       const stage = this.getStageTask(stageId)!;
+      this.markInstructionsLoaded(stage, item.inputRevision, at);
       this.appendEvent('stage_task.updated', { stageTask: stage, ...(route ? { route } : {}) }, at);
       const { changes: started } = this.db.prepare(`
         UPDATE work_items SET status = 'running', updated_at = ? WHERE id = ? AND status = 'pending'
@@ -1066,7 +1407,7 @@ export class TaskStore {
   claimNext(owner: string, leaseMs: number, projectId?: string): StageTask | undefined {
     const candidates = this.db.prepare(`
       SELECT s.id FROM stage_tasks s JOIN work_items w ON w.id = s.work_item_id
-      WHERE s.status = 'ready' AND (:project IS NULL OR w.project_id = :project)
+      WHERE s.status = 'ready' AND (:project IS NULL OR w.project_id = :project) AND w.paused_by_instruction IS NULL
       ORDER BY s.created_at, s.seq
     `).all({ project: projectId ?? null }) as Array<{ id: string }>;
     for (const { id } of candidates) {
@@ -1080,7 +1421,7 @@ export class TaskStore {
   listReadyStages(projectId: string, limit = -1): StageTask[] {
     const rows = this.db.prepare(`
       SELECT s.* FROM stage_tasks s JOIN work_items w ON w.id = s.work_item_id
-      WHERE s.status = 'ready' AND w.project_id = ?
+      WHERE s.status = 'ready' AND w.project_id = ? AND w.paused_by_instruction IS NULL
       ORDER BY s.created_at, s.seq LIMIT ?
     `).all(projectId, limit) as Row[];
     return rows.map(toStageTask);
@@ -1112,6 +1453,7 @@ export class TaskStore {
     const rows = this.db.prepare(`
       SELECT * FROM stage_tasks
       WHERE status = 'claimed' AND (owner IS NOT ? OR lease_expires_at < ?)
+        AND NOT EXISTS (SELECT 1 FROM work_items w WHERE w.id = stage_tasks.work_item_id AND w.paused_by_instruction IS NOT NULL)
       ORDER BY created_at, seq
     `).all(currentOwner, this.now()) as Row[];
     return rows.map(toStageTask);
@@ -1121,16 +1463,19 @@ export class TaskStore {
    * 把中断的阶段放回队列；下一次认领记为新的一次尝试。
    * @param expectedOwner 必须仍是该持有者，防止释放别人刚接手的认领
    */
-  releaseStage(stageId: string, expectedOwner: string): boolean {
+  releaseStage(ref: string | StageTask, expectedOwner: string): boolean {
+    const stageId = typeof ref === 'string' ? ref : ref.id;
     const at = new Date(this.now()).toISOString();
     let released = false;
     this.transaction(() => {
+      if (!this.acceptAttempt(ref, expectedOwner, 'released')) return;
       const { changes } = this.db.prepare(`
         UPDATE stage_tasks SET status = 'ready', owner = NULL, lease_expires_at = NULL, updated_at = ?
-        WHERE id = ? AND owner = ? AND status = 'claimed'
+        WHERE id = ? AND owner = ? AND status = 'claimed' AND ${CURRENT_CONTROL}
       `).run(at, stageId, expectedOwner);
       released = changes === 1;
       if (released) this.appendEvent('stage_task.updated', { stageTask: this.getStageTask(stageId)! }, at);
+      else this.noteStaleResult(stageId, expectedOwner, 'released', undefined, at);
     });
     return released;
   }
@@ -1139,16 +1484,18 @@ export class TaskStore {
    * 把阶段与所属工作项转为「待人处理」，记录原因；之后不会再被自动认领。
    * @param expectedOwner 必须仍是该持有者
    */
-  markNeedsAttention(stageId: string, expectedOwner: string, reason: string): boolean {
+  markNeedsAttention(ref: string | StageTask, expectedOwner: string, reason: string): boolean {
+    const stageId = typeof ref === 'string' ? ref : ref.id;
     const at = new Date(this.now()).toISOString();
     let marked = false;
     this.transaction(() => {
+      if (!this.acceptAttempt(ref, expectedOwner, 'needs_attention')) return;
       const { changes } = this.db.prepare(`
         UPDATE stage_tasks SET status = 'needs_attention', attention_reason = ?, lease_expires_at = NULL, updated_at = ?
-        WHERE id = ? AND owner = ? AND status = 'claimed'
+        WHERE id = ? AND owner = ? AND status = 'claimed' AND ${CURRENT_CONTROL}
       `).run(reason, at, stageId, expectedOwner);
       marked = changes === 1;
-      if (!marked) return;
+      if (!marked) { this.noteStaleResult(stageId, expectedOwner, 'needs_attention', reason, at); return; }
       const stage = this.getStageTask(stageId)!;
       this.appendEvent('stage_task.updated', { stageTask: stage }, at);
       this.setWorkItemStatus(stage.workItemId, 'needs_attention', at);
@@ -1306,12 +1653,15 @@ export class TaskStore {
    * 修复轮次按工作项累计，只计这一条回边。
    * @param maxRounds 自动修复上限（默认配置为 2）
    */
-  reworkFromStage(stageId: string, owner: string, reason: string, maxRounds: number): ReworkOutcome {
+  reworkFromStage(ref: string | StageTask, owner: string, reason: string, maxRounds: number): ReworkOutcome {
+    const stageId = typeof ref === 'string' ? ref : ref.id;
     const at = new Date(this.now()).toISOString();
     let outcome: ReworkOutcome = { kind: 'not-owner' };
     this.transaction(() => {
+      if (!this.acceptAttempt(ref, owner, 'rework')) return;
       const stage = this.getStageTask(stageId);
       if (!stage || stage.status !== 'claimed' || stage.owner !== owner) return;
+      if (this.isStaleClaim(stage)) { this.noteStaleResult(stageId, owner, 'rework', reason, at); return; }
       if (!this.findDevelopStage(stage)) {
         outcome = { kind: 'no-develop' };
         return;
@@ -2560,32 +2910,34 @@ export class TaskStore {
    * 提交阶段结果并解锁下一阶段；返回 false 表示调用方已不再持有认领，结果必须丢弃。
    * @param followUp 分类阶段的后续安排：同一事务内写入模板、分类结论并追加阶段
    */
-  completeStage(stageId: string, owner: string, result: string, followUp?: StageFollowUp): boolean {
-    return this.finishStage(stageId, owner, 'completed', { result, followUp });
+  completeStage(ref: string | StageTask, owner: string, result: string, followUp?: StageFollowUp): boolean {
+    return this.finishStage(ref, owner, 'completed', { result, followUp });
   }
 
   /** 标记阶段失败，工作项随之失败；后续阶段保持 blocked */
-  failStage(stageId: string, owner: string, error: string): boolean {
-    return this.finishStage(stageId, owner, 'failed', { error });
+  failStage(ref: string | StageTask, owner: string, error: string): boolean {
+    return this.finishStage(ref, owner, 'failed', { error });
   }
 
   /** completeStage / failStage 的公共实现：带持有者条件写入终态，并推进或结束工作项 */
   private finishStage(
-    stageId: string,
+    ref: string | StageTask,
     owner: string,
     status: 'completed' | 'failed',
     outcome: { result?: string; error?: string; followUp?: StageFollowUp },
   ): boolean {
+    const stageId = typeof ref === 'string' ? ref : ref.id;
     const at = new Date(this.now()).toISOString();
     let finished = false;
     this.transaction(() => {
+      if (!this.acceptAttempt(ref, owner, status)) return;
       const { changes } = this.db.prepare(`
         UPDATE stage_tasks
         SET status = ?, result = ?, error = ?, lease_expires_at = NULL, updated_at = ?
-        WHERE id = ? AND owner = ? AND status = 'claimed'
+        WHERE id = ? AND owner = ? AND status = 'claimed' AND ${CURRENT_CONTROL}
       `).run(status, outcome.result ?? null, outcome.error ?? null, at, stageId, owner);
       finished = changes === 1;
-      if (!finished) return;
+      if (!finished) { this.noteStaleResult(stageId, owner, status, outcome.result ?? outcome.error, at); return; }
 
       const stage = this.getStageTask(stageId)!;
       this.appendEvent('stage_task.updated', { stageTask: stage }, at);
@@ -2595,6 +2947,7 @@ export class TaskStore {
       }
       if (outcome.followUp) this.applyFollowUp(stage, outcome.followUp, at);
       this.unlockNext(stage, at);
+      this.verifyInstructions(stage, at);
     });
     return finished;
   }
@@ -2661,7 +3014,8 @@ export class TaskStore {
         json_extract(payload, '$.escalation.workItemId'),
         json_extract(payload, '$.gate.workItemId'),
         json_extract(payload, '$.artifact.workItemId'),
-        json_extract(payload, '$.candidate.workItemId')
+        json_extract(payload, '$.candidate.workItemId'),
+        json_extract(payload, '$.instruction.workItemId')
       ) = ?
       ORDER BY seq DESC LIMIT ?
     `).all(workItemId, limit) as Row[];
@@ -2734,7 +3088,9 @@ export class TaskStore {
 
   /** 管理员停止或拒绝导致的失败：记下停止时间与原因（清理据此关闭 PR、删除分支）。必须在事务内调用 */
   private stopWorkItem(id: string, reason: string, at: string): void {
-    this.db.prepare('UPDATE work_items SET stopped_at = ?, stop_reason = ? WHERE id = ?').run(at, reason, id);
+    this.db.prepare('UPDATE work_items SET stopped_at = ?, stop_reason = ?, paused_by_instruction = NULL WHERE id = ?').run(at, reason, id);
+    for (const instruction of this.listInstructions(id).filter(i => isOpenInstruction(i.status) || i.status === 'applied'))
+      this.updateInstruction(instruction.id, { status: 'superseded', decision_note: reason }, at);
     this.setWorkItemStatus(id, 'failed', at);
   }
 

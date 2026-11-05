@@ -53,8 +53,12 @@ export interface StageExecution {
  * - shutdown：核心正常停机，执行器应「脱离」而不是终止，让下一个核心接回仍在运行的容器；
  * - 其他：失去租约、被暂停、静默超时等，执行器应终止执行。
  */
+/** 确认旧执行退出的用途：受阻任务的重试 / 停止，或运行中纠正 */
+export type StopPurpose = 'control' | 'instruction';
+
 export interface StopReason {
-  kind: 'shutdown' | 'lease-lost' | 'paused' | 'silent';
+  /** instruction：管理员追加了执行要求（PC-02），旧尝试终止、结果不再写回 */
+  kind: 'shutdown' | 'lease-lost' | 'paused' | 'silent' | 'instruction';
   message: string;
 }
 
@@ -154,8 +158,13 @@ export function applyTestVerdict(result: StageResult): StageResult {
 }
 
 export interface StageExecutor {
-  /** 手动重试/停止前确认旧 Worker 已退出；不得把查询失败视为已退出。 */
-  ensureStopped?(stage: StageTask, agent?: AgentConfig): Promise<void>;
+  /** 纠正恢复前核对已发出的外部操作；失败不得解除暂停。 */
+  reconcileInstruction?(stage: StageTask, project: ProjectConfig): Promise<void>;
+  /**
+   * 手动重试/停止前确认旧 Worker 已退出；不得把查询失败视为已退出。
+   * @param purpose instruction 表示运行中纠正（PC-02）：远端尝试在 PC-04 之前无法确认退出，必须拒绝
+   */
+  ensureStopped?(stage: StageTask, agent?: AgentConfig, purpose?: StopPurpose): Promise<void>;
   /** 执行阶段并返回结果；抛错视为阶段失败 */
   run(execution: StageExecution): Promise<StageResult>;
   /** 核心重启或租约过期后，判断上一次尝试如何收尾 */
@@ -297,9 +306,13 @@ export class RoutingExecutor implements StageExecutor {
   /** @param byEngine core 为核心内置步骤的执行器，按阶段能力分派（deliver、ci）；缺少时对应阶段失败并说明原因 */
   constructor(private readonly byEngine: { direct: StageExecutor; cli: StageExecutor; core?: Record<string, StageExecutor> }) {}
 
-  async ensureStopped(stage: StageTask, agent?: AgentConfig): Promise<void> {
+  async ensureStopped(stage: StageTask, agent?: AgentConfig, purpose?: StopPurpose): Promise<void> {
     if (agent?.engine === 'core' || agent?.engine === 'direct') return;
-    await this.byEngine.cli.ensureStopped?.(stage, agent);
+    await this.byEngine.cli.ensureStopped?.(stage, agent, purpose);
+  }
+
+  async reconcileInstruction(stage: StageTask, project: ProjectConfig): Promise<void> {
+    await this.byEngine.core?.[stage.capability]?.reconcileInstruction?.(stage, project);
   }
 
   private target(agent: AgentConfig, stage: StageTask): StageExecutor {

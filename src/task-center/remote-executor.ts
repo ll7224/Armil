@@ -19,7 +19,7 @@ import { mkdir, rm, writeFile } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 import type { AgentConfig, TaskCenterConfig } from './config.js';
 import { attemptKey, attemptOutput, logLine, logParser, pinnedCommitMismatch, recoveryNote, stageLogPath, workerLaunch } from './docker-executor.js';
-import { isShutdown, type InterruptedAttempt, type StageExecution, type StageExecutor, type StageResult } from './executor.js';
+import { isShutdown, type InterruptedAttempt, type StageExecution, type StageExecutor, type StageResult, type StopPurpose } from './executor.js';
 import type { GitWorkspaces } from './git-workspace.js';
 import type { MachineStatus, MachineStore, WorkerMachine } from './machines.js';
 import type { MachinePlacement } from './scheduler.js';
@@ -457,9 +457,13 @@ export class PlacedCliExecutor implements StageExecutor {
     return (await this.remote.isRemoteAttempt(stage)) ? this.remote.inspectInterrupted() : this.local.inspectInterrupted(stage, project, agent);
   }
 
-  async ensureStopped(stage: StageTask, agent?: AgentConfig): Promise<void> {
-    if (await this.remote.isRemoteAttempt(stage)) return this.remote.ensureStopped();
-    return this.local.ensureStopped?.(stage, agent);
+  async ensureStopped(stage: StageTask, agent?: AgentConfig, purpose?: StopPurpose): Promise<void> {
+    if (await this.remote.isRemoteAttempt(stage)) {
+      // 远端作废不等于物理退出：在守护进程能回执退出之前（PC-04，#145），运行中纠正不能当作已退出
+      if (purpose === 'instruction') throw new Error('远端机器上的执行还不能确认已退出，运行中纠正需要 PC-04（#145）支持；任务保持暂停');
+      return this.remote.ensureStopped();
+    }
+    return this.local.ensureStopped?.(stage, agent, purpose);
   }
 
   reattach(execution: StageExecution): Promise<StageResult> {

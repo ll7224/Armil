@@ -229,7 +229,8 @@ test('a crash after pushing but before bookkeeping neither pushes twice nor open
   // 重启后重新执行交付（管理员重试 / 核心重跑同一步骤）
   const workItem = h.store.getWorkItem(item.id);
   const project = h.project;
-  const retry = { ...deliver, attempts: 2 };
+  h.store.controlWorkItem(item.id, 'retry', { stageId: deliver.id, attempt: deliver.attempts }, 'admin');
+  const retry = h.store.claimStage(deliver.id, 'core', 90_000);
   const first = await h.deliveryExecutor.run({ workItem, stage: retry, project, agent: undefined, signal: new AbortController().signal });
   assert.match(first.output, /创建草稿 PR #1/);
   assert.equal(h.host.calls.push, 1, 'the remote already had this commit, so no second push');
@@ -242,7 +243,9 @@ test('a crash after pushing but before bookkeeping neither pushes twice nor open
   assert.ok(stale.result.headSha, 'the original result is kept');
 
   // 再崩一次、再跑一次：既不推送也不新建 PR，只更新已有 PR
-  const again = await h.deliveryExecutor.run({ workItem: h.store.getWorkItem(item.id), stage: { ...deliver, attempts: 3 }, project, agent: undefined, signal: new AbortController().signal });
+  h.store.releaseStage(retry, 'core');
+  const third = h.store.claimStage(deliver.id, 'core', 90_000);
+  const again = await h.deliveryExecutor.run({ workItem: h.store.getWorkItem(item.id), stage: third, project, agent: undefined, signal: new AbortController().signal });
   assert.match(again.output, /更新草稿 PR #1/);
   assert.deepEqual(h.host.calls, { push: 1, create: 1, update: 1 });
 });
@@ -355,4 +358,22 @@ test('superseding only touches pending records of the same work item, stage and 
   // 没有 result 的待确认记录也能补上 supersededBy
   store.supersedeOperations({ workItemId: a.id, kind: 'pull_request', keyPrefix: `${a.id}:s1:`, by: `${a.id}:s1:3:pull_request` });
   assert.deepEqual(store.getOperation(`${a.id}:s1:1:pull_request`).result, { supersededBy: `${a.id}:s1:3:pull_request` });
+});
+
+for (const exists of [false, true]) test(`correction during PR lookup blocks ${exists ? 'update' : 'create'}`, async t => {
+  const h = harness(t);
+  const item = h.publish();
+  h.host.crashOnceAfterPush();
+  await h.scheduler.runUntilIdle();
+  const failed = stageOf(h.store, item, 'deliver');
+  h.store.controlWorkItem(item.id, 'retry', { stageId: failed.id, attempt: failed.attempts }, 'admin');
+  const stage = h.store.claimStage(failed.id, 'core', 90_000);
+  h.host.findOpenPullRequest = async () => {
+    h.store.receiveInstruction(item.id, { clientKey: 'during-lookup', expectedControlVersion: 1, body: '不要修改数据库', mode: 'constraint' }, 'admin');
+    return exists ? { number: 7, url: 'https://example.test/pull/7' } : undefined;
+  };
+  await assert.rejects(h.deliveryExecutor.run({ workItem: h.store.getWorkItem(item.id), stage, project: h.project }), /取代/);
+  assert.equal(h.host.calls.create, 0);
+  assert.equal(h.host.calls.update, 0);
+  assert.ok(h.store.getWorkItem(item.id).pausedByInstruction);
 });

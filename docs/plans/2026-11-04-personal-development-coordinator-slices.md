@@ -2,7 +2,7 @@
 
 日期：2026-11-04
 
-状态：待实施；已建远程 Issue #142～#148（见下表），尚未修改业务代码或部署。
+状态：实施中。PC-01（#142）已由 PR #149 交付，审查遗留转入 #150、#151；PC-02（#143）分两个 PR：核心控制流程、迁移与 API 先交付（`docs/running-corrections.md`），桌面端、总协调动作与本机容器实测随后。尚未部署。
 
 总设计：[持续在线的个人研发协调代理](../superpowers/specs/2026-11-04-personal-development-coordinator-design.md)。
 
