@@ -871,10 +871,22 @@ export class TaskStore {
     });
   }
 
-  /** 已登记动作的业务结果与创建同事务，重启只取原结果。 */
-  executeCoordinationAction(messageId: string, actor: string): string {
+  /**
+   * 登记（可选）并执行协调动作，登记、业务结果与创建同事务：执行失败整体回滚，不留下带着错误输入的待执行记录，
+   * 模型改正后可以重新调用，管理员重试也不会重放失败的输入。已完成的动作只取原结果，重启不重复。
+   * @param register 新动作的种类与输入；省略时执行已登记的动作（重启后恢复）
+   */
+  executeCoordinationAction(messageId: string, actor: string, register?: { kind: string; input: string }): string {
     let result = '';
     this.transaction(() => {
+      if (register) {
+        const old = this.db.prepare('SELECT status, input FROM coordination_actions WHERE message_id = ?').get(messageId) as Row | undefined;
+        if (old?.status === 'done' && old.input !== register.input) throw new DiscussionError(409, '本条消息已有不同动作，请发送新消息');
+        // 未完成的旧记录从未生效（升级前遗留或执行中断），以本次输入为准
+        if (old && old.status !== 'done') this.db.prepare('UPDATE coordination_actions SET kind = ?, input = ? WHERE message_id = ?').run(register.kind, register.input, messageId);
+        if (!old) this.db.prepare('INSERT INTO coordination_actions(message_id, kind, input, created_at) VALUES(?, ?, ?, ?)')
+          .run(messageId, register.kind, register.input, new Date(this.now()).toISOString());
+      }
       const row = this.db.prepare('SELECT * FROM coordination_actions WHERE message_id = ?').get(messageId) as Row | undefined;
       if (!row) throw new DiscussionError(404, '协调动作不存在');
       if (row.status === 'done') { result = row.result as string; return; }
@@ -897,6 +909,11 @@ export class TaskStore {
       this.appendEvent('coordination.updated', { conversationId: message.conversation_id as string }, at);
     });
     return result;
+  }
+
+  /** 放弃从未生效的待执行动作（重放时业务校验不通过），重试改由模型重新判断；已完成的动作不受影响。 */
+  discardPendingCoordinationAction(messageId: string): void {
+    this.db.prepare("DELETE FROM coordination_actions WHERE message_id = ? AND status <> 'done'").run(messageId);
   }
 
   /** createWorkItem 的事务内实现；返回新工作项 id */

@@ -22,13 +22,24 @@ const messageFrom = (r: Row): CoordinationMessage => ({ id: r.id, seq: r.seq, co
 const conversationFrom = (r: Row): CoordinationConversation => ({ id: r.id, title: r.title, agentId: r.agent_id,
   projectIds: JSON.parse(r.project_ids), workItemIds: JSON.parse(r.work_item_ids), createdAt: r.created_at });
 
+/** 事件所属的工作项 id；字段与 TaskStore.listWorkItemEvents 的筛选一致 */
+const workItemOf = (payload: Row): string | undefined => payload.workItem?.id ?? payload.workItemId ?? payload.stageTask?.workItemId
+  ?? payload.escalation?.workItemId ?? payload.gate?.workItemId ?? payload.artifact?.workItemId ?? payload.candidate?.workItemId;
+
 export class CoordinationService {
-  private timer?: ReturnType<typeof setInterval>;
   private unsubscribe?: () => void;
+  /** 收件箱处理循环（含模型调用）；与结果回流分开，模型慢不拖住回流 */
   private running?: Promise<void>;
+  /** 结果回流核对（同步、只读本地数据库） */
+  private reconciling?: Promise<void>;
   private abort?: AbortController;
   private stopped = true;
   private dirty = false;
+  private reconcileDirty = false;
+  /** 已核对到的事件序号：只核对此后变化过的关联任务 */
+  private cursor = 0;
+  /** 启动或事件有缺口（已被清理）时全量核对一次，回执去重保证不重复回流 */
+  private fullReconcile = true;
   constructor(private readonly deps: Deps) {}
 
   options() {
@@ -76,15 +87,21 @@ export class CoordinationService {
       .all(id, before ?? Number.MAX_SAFE_INTEGER) as Row[];
     const more = rows.length > 50; const messages = rows.slice(0,50).reverse().map(messageFrom);
     const actions = this.deps.db.prepare(`SELECT a.* FROM coordination_actions a JOIN coordination_messages m ON m.id=a.message_id WHERE m.conversation_id=? ORDER BY m.seq`).all(id) as Row[];
-    const workIds = new Set(c.workItemIds);
-    for (const a of actions) if (a.result) {
-      const r = JSON.parse(a.result);
-      if (r.workItemId) workIds.add(r.workItemId);
-      if (r.planId) for (const v of Object.values(this.deps.store.getProjectPlan(r.planId)?.workItems ?? {})) workIds.add(v as string);
-    }
     return { conversation: c, messages, nextBefore: more ? messages[0].seq : null, seq: this.deps.store.latestEventSeq(),
       actions: actions.map(a => ({ messageId:a.message_id, kind:a.kind, status:a.status, input:JSON.parse(a.input), result:a.result ? JSON.parse(a.result) : null })),
-      workItems: [...workIds].map(key => this.checkItem(c,key)) };
+      workItems: this.linkedWorkItems(c).map(key => this.checkItem(c,key)) };
+  }
+  /** 对话关联的工作项：创建时指定的、派工发布的、已批准方案生成的 */
+  private linkedWorkItems(c: CoordinationConversation): string[] {
+    const ids = new Set(c.workItemIds);
+    const results = this.deps.db.prepare(`SELECT a.result FROM coordination_actions a JOIN coordination_messages m ON m.id=a.message_id
+      WHERE m.conversation_id=? AND a.result IS NOT NULL ORDER BY m.seq`).all(c.id) as Row[];
+    for (const { result } of results) {
+      const r = JSON.parse(result);
+      if (r.workItemId) ids.add(r.workItemId);
+      if (r.planId) for (const v of Object.values(this.deps.store.getProjectPlan(r.planId)?.workItems ?? {})) ids.add(v as string);
+    }
+    return [...ids];
   }
   post(id: string, input: unknown) {
     this.get(id);
@@ -120,12 +137,26 @@ export class CoordinationService {
     if (!this.stopped) return;
     this.stopped = false;
     this.deps.db.prepare("UPDATE coordination_messages SET status='queued' WHERE status='processing'").run();
-    this.unsubscribe = this.deps.store.onEvents(() => this.wake());
-    this.timer = setInterval(() => this.wake(), 1000);
+    this.cursor = this.deps.store.latestEventSeq(); this.fullReconcile = true;
+    // 核心的状态变化都经事件通知；收件箱只由发送、重试与启动唤醒，不需要轮询
+    this.unsubscribe = this.deps.store.onEvents(() => this.scheduleReconcile());
+    this.scheduleReconcile();
     this.wake();
   }
-  async stop() { this.stopped = true; clearInterval(this.timer); this.unsubscribe?.(); this.abort?.abort(); await this.running; }
-  async idle() { while (this.running) await this.running; }
+  async stop() { this.stopped = true; this.unsubscribe?.(); this.abort?.abort(); await Promise.all([this.running, this.reconciling]); }
+  async idle() { while (this.running || this.reconciling) await Promise.all([this.running, this.reconciling]); }
+  private scheduleReconcile() {
+    if (this.stopped) return;
+    this.reconcileDirty = true;
+    if (this.reconciling) return;
+    // 推迟到发出事件的事务之后；回流自身写入的 coordination.updated 只会再跑一轮空核对
+    this.reconciling = Promise.resolve().then(() => {
+      while (this.reconcileDirty && !this.stopped) { this.reconcileDirty = false; this.reconcile(); }
+    }).catch(error => { console.error('[coordination] 结果回流失败', (error as Error).message); }).finally(() => {
+      // 循环结束到这里之间到达的事件只置了标记，需要再排一轮
+      this.reconciling = undefined; if (this.reconcileDirty) this.scheduleReconcile();
+    });
+  }
   private wake() {
     if (this.stopped) return;
     this.dirty = true;
@@ -133,10 +164,9 @@ export class CoordinationService {
     // Defer to after the emitting transaction; listeners never mutate state reentrantly.
     this.running = Promise.resolve().then(async () => {
       do { this.dirty = false; await this.drain(); } while (this.dirty && !this.stopped);
-    }).catch(error => { console.error('[coordination] 状态核对失败', (error as Error).message); }).finally(() => { this.running = undefined; });
+    }).catch(error => { console.error('[coordination] 收件处理失败', (error as Error).message); }).finally(() => { this.running = undefined; if (this.dirty) this.wake(); });
   }
   private async drain() {
-    this.reconcile();
     while (!this.stopped) {
       // Failed messages remain visible and retryable; they do not prevent a new clarification.
       const row = this.deps.db.prepare(`SELECT m.* FROM coordination_messages m WHERE m.status='queued' AND NOT EXISTS
@@ -153,7 +183,13 @@ export class CoordinationService {
         const saved = this.deps.db.prepare('SELECT * FROM coordination_actions WHERE message_id=?').get(m.id) as Row | undefined;
         let text: string;
         if (saved) {
-          const result = this.execute(c,m,JSON.parse(saved.input));
+          let result: string;
+          try { result = this.deps.store.executeCoordinationAction(m.id,m.actor); }
+          catch (e) {
+            // 遗留的待执行动作重放不通过（如方案版本已变）：放弃它，重试时由模型按当前状态重新判断
+            if (saved.status !== 'done') this.deps.store.discardPendingCoordinationAction(m.id);
+            throw e;
+          }
           const reference=JSON.parse(result);
           text=reference.workItemId ? '已恢复原派工记录，关联任务见下方。' : '已恢复原方案记录，请在待我决定中查看。';
         } else {
@@ -185,10 +221,13 @@ export class CoordinationService {
           this.deps.db.prepare("UPDATE coordination_messages SET status='replied',error=NULL WHERE id=?").run(m.id);
         });
       } catch (e) {
+        // 停机放回队列等重启处理，不留错误（否则桌面端会显示服务端不接受的重试）；
+        // 超时的原因在 signal.reason 里，SDK 抛出的只是通用的「Request was aborted.」
+        const reason = controller.signal.reason;
+        const error = this.stopped ? null : maskCodeSecrets(reason instanceof Error ? reason.message : (e as Error).message).slice(0,300);
         this.deps.store.coordinationChange(m.conversationId, () => this.deps.db.prepare("UPDATE coordination_messages SET status=?,error=? WHERE id=?")
-          .run(this.stopped ? 'queued' : 'failed',maskCodeSecrets((e as Error).message).slice(0,300),m.id));
+          .run(this.stopped ? 'queued' : 'failed',error,m.id));
       } finally { clearTimeout(timeout); if (token) this.deps.modelAccess.registry.revoke(token); this.abort = undefined; }
-      this.reconcile();
     }
   }
   private snapshot(c: CoordinationConversation) {
@@ -207,12 +246,8 @@ export class CoordinationService {
     const action = CoordinationActionInput.parse(raw); this.check(c);
     if (!c.projectIds.includes(action.projectId)) throw new CoordinationError(403,'动作目标不在授权项目中');
     if (action.kind === 'publish' && m.intent !== 'delegate') throw new CoordinationError(403,'本条消息仅授权讨论；请使用“委托任务”发送明确要求');
-    this.deps.store.coordinationChange(c.id, () => {
-      const old = this.deps.db.prepare('SELECT input FROM coordination_actions WHERE message_id=?').get(m.id) as Row | undefined;
-      if (old) { if (old.input !== JSON.stringify(action)) throw new CoordinationError(409,'本条消息已有不同动作，请发送新消息'); return; }
-      this.deps.db.prepare('INSERT INTO coordination_actions(message_id,kind,input,created_at) VALUES(?,?,?,?)').run(m.id,action.kind,JSON.stringify(action),new Date().toISOString());
-    });
-    return this.deps.store.executeCoordinationAction(m.id,m.actor);
+    // 登记与执行同事务：执行失败不留记录，模型可改正后重新调用
+    return this.deps.store.executeCoordinationAction(m.id,m.actor,{kind:action.kind,input:JSON.stringify(action)});
   }
   private tools(m: CoordinationMessage): ReplyRequest['tools'] {
     const tools: ReplyRequest['tools'] = [{name:'read_task',description:'按任务 ID 读取完整任务、阶段、审批和产物，仅限对话授权项目。',parameters:{type:'object',properties:{id:{type:'string'}},required:['id'],additionalProperties:false}},{name:'read_state',description:'读取授权项目的真实任务与待审方案。',parameters:{type:'object',properties:{},required:[],additionalProperties:false}},
@@ -222,14 +257,31 @@ export class CoordinationService {
   }
   /** Object/version receipts survive event pruning and restart; SSE only refreshes the UI. */
   private reconcile() {
+    const latest = this.deps.store.latestEventSeq();
+    if (!this.fullReconcile && latest === this.cursor) return;
+    const oldest = this.deps.store.oldestEventSeq();
+    /** 本轮要核对的工作项；undefined 表示全部关联任务 */
+    let changed: Set<string> | undefined;
+    if (!this.fullReconcile && oldest !== undefined && oldest <= this.cursor + 1) {
+      changed = new Set();
+      for (let events = this.deps.store.listEventsAfter(this.cursor); events.length; events = this.deps.store.listEventsAfter(this.cursor)) {
+        for (const e of events) { this.cursor = e.seq; const id = workItemOf(e.payload as Row); if (id) changed.add(id); }
+      }
+    }
+    this.cursor = latest; this.fullReconcile = false;
+    if (changed && !changed.size) return;
     for (const c of this.list()) {
-      const view = this.history(c.id);
-      for (const w of view.workItems) {
+      for (const id of this.linkedWorkItems(c)) {
+        if (changed && !changed.has(id)) continue;
+        const w = this.checkItem(c, id);
+        const stages = this.deps.store.listStageTasks(w.id);
         const entries: Array<{key:string;body:string}> = [];
-        if (['completed','failed','needs_attention'].includes(w.status)) entries.push({key:`task:${w.id}:${w.status}:${JSON.stringify(this.deps.store.listStageTasks(w.id).map(s=>[s.id,s.attempts,s.status,s.attentionReason,s.error,s.result]))}`,body:`「${w.title}」${({completed:'已完成',failed:'已失败',needs_attention:'需要处理'} as Record<string,string>)[w.status]}。\n${this.deps.store.listStageTasks(w.id).map(s=>s.result??s.attentionReason??s.error??'').filter(Boolean).join('\n')}`});
         for (const g of this.deps.store.listGates({workItemId:w.id}).filter(g=>g.status==='pending')) entries.push({key:`gate:${g.id}:${g.objectVersion}`,body:`「${w.title}」等待审批：${g.subject}。请在任务详情作决定。`});
         for (const e of this.deps.store.listEscalations({workItemId:w.id}).filter(e=>e.status==='pending')) entries.push({key:`escalation:${e.id}`,body:`「${w.title}」需要决定：${e.subject}。请在任务详情处理。`});
         for (const a of this.deps.store.listArtifacts({workItemId:w.id}).filter(a=>a.kind==='clarification'&&a.status==='pending')) entries.push({key:`clarification:${a.id}:${a.version}`,body:`「${w.title}」需要澄清：${a.content}`});
+        // 有具体的待决定事项时不再另发笼统的「需要处理」；按各阶段的尝试次数去重，阶段文字变化不重发
+        if (w.status === 'completed' || w.status === 'failed' || (w.status === 'needs_attention' && !entries.length))
+          entries.push({key:`task:${w.id}:${w.status}:${stages.map(s=>`${s.id}#${s.attempts}`).join(',')}`,body:`「${w.title}」${({completed:'已完成',failed:'已失败',needs_attention:'需要处理'} as Record<string,string>)[w.status]}。\n${stages.map(s=>s.result??s.attentionReason??s.error??'').filter(Boolean).join('\n')}`});
         for (const entry of entries) {
           if (this.deps.db.prepare('SELECT 1 FROM coordination_receipts WHERE conversation_id=? AND object_key=?').get(c.id,entry.key)) continue;
           this.deps.store.coordinationChange(c.id, () => {

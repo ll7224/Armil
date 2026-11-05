@@ -68,7 +68,7 @@ test('saved pending/done action survives fresh service restart without generatin
 });
 
 test('a failed conversation does not hold unrelated conversations, retry preserves original action',async t=>{
- let calls=0;const h=fixture(t,async r=>{calls++;if(calls===1){await r.execute('publish',publish);throw new Error('reply lost');}return 'OK';});
+ let calls=0,h;h=fixture(t,async r=>{calls++;if(calls===1){await r.execute('publish',publish);throw new Error('reply lost');}return 'OK';});
  const other=h.service.create({title:'独立',agentId:h.agent.id,projectIds:['a']});
  h.service.start();const m=h.post();h.service.post(other.id,{body:'进度',clientKey:'other',intent:'discuss'});await h.service.idle();
  assert.equal(h.service.history(h.c.id).messages[0].status,'failed');assert.equal(h.service.history(other.id).messages[0].status,'replied');
@@ -194,4 +194,37 @@ test('a full worker slot does not prevent a coordination reply',async t=>{
  await scheduler.tick();await new Promise(r=>setTimeout(r,0));assert.equal(scheduler.activeRuns.length,1);
  h.service.start();h.post('查进度','discuss');await h.service.idle();assert.equal(h.service.history(h.c.id).messages[0].status,'replied');assert.equal(scheduler.activeRuns.length,1);
  release();await scheduler.stop();
+});
+
+test('a failed action leaves no record: the model can correct it, and a stale saved action falls back to the model on retry',async t=>{
+ const plan={content:'## 问题\n登录\n## 范围\n网站\n## 方案\n修复\n## 验收条件\n通过',tasks:[{key:'login',title:'登录',goal:'修复登录',acceptance:'回归通过',template:'standalone-test',dependsOn:[]}]};
+ const status=id=>({...h.db.prepare('SELECT status,error FROM coordination_messages WHERE id=?').get(id)});
+ let calls=0,h;h=fixture(t,async r=>{calls++;
+  await assert.rejects(r.execute('plan',{projectId:'a',expectedVersion:5,plan}),/已变化/);
+  assert.ok(JSON.parse(await r.execute('plan',{projectId:'a',expectedVersion:h.store.listProjectPlans('a').at(-1)?.version??0,plan})).planId);return '方案待审';});
+ const first=h.post('先给方案','discuss');const stale=h.post('再给一版','discuss');
+ // 升级前遗留的待执行动作：重放不通过时放弃它，重试改由模型按当前状态判断
+ h.db.prepare('INSERT INTO coordination_actions(message_id,kind,input,created_at) VALUES(?,?,?,?)').run(stale.id,'plan',JSON.stringify({kind:'plan',projectId:'a',expectedVersion:9,plan}),new Date().toISOString());
+ h.service.start();await h.service.idle();
+ assert.deepEqual(status(first.id),{status:'replied',error:null});assert.equal(calls,1);
+ assert.equal(status(stale.id).status,'failed');assert.equal(h.store.listProjectPlans('a').length,1);
+ h.service.retry(h.c.id,stale.id);await h.service.idle();
+ assert.deepEqual(status(stale.id),{status:'replied',error:null});assert.equal(calls,2);assert.equal(h.store.listProjectPlans('a').length,2);
+});
+
+test('a pending escalation flows back once, without a generic needs-attention message',async t=>{
+ const h=fixture(t,async r=>{await r.execute('publish',publish);return '派工成功'});h.service.start();h.post();await h.service.idle();
+ const stage=h.store.claimNext('worker',30000);
+ h.store.openEscalation({projectId:'a',workItemId:stage.workItemId,stageId:stage.id,attempt:stage.attempts,kind:'network',subject:'example.com'});
+ h.store.markNeedsAttention(stage.id,'worker','等待越界决定');await h.service.idle();
+ const system=h.service.history(h.c.id).messages.filter(m=>m.role==='system');
+ assert.equal(system.length,1);assert.match(system[0].body,/需要决定：example.com/);
+});
+
+test('stopping mid-reply requeues the message without an error that would offer a rejected retry',async t=>{
+ let started;const ready=new Promise(r=>started=r);
+ const h=fixture(t,r=>new Promise((_,reject)=>{started();r.signal.addEventListener('abort',()=>reject(new Error('Request was aborted.')));}));
+ h.service.start();const m=h.post('查进度','discuss');await ready;await h.service.stop();
+ const saved=h.db.prepare('SELECT status,error FROM coordination_messages WHERE id=?').get(m.id);
+ assert.equal(saved.status,'queued');assert.equal(saved.error,null);
 });

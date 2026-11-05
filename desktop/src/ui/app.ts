@@ -195,7 +195,8 @@ export class App {
 
   /** 讨论区不在看板里：按事件合并消息；阶段变化可能改变「能否在讨论中出方案」，重新读取 */
   private onEvent(event: TaskEvent): void {
-    if (this.view === 'coordination' && event.type === 'coordination.updated') this.debounce('coordination',100,()=>void this.coordination.refresh());
+    if (this.view === 'coordination' && (event.type === 'coordination.updated' || (event.type === 'work_item.updated' && this.coordination.links(event.payload.workItem.id))))
+      this.debounce('coordination',100,()=>void this.coordination.refresh());
     if(event.type==='project_plan.updated' || event.type==='project_suggestion.updated') {
       const projectId=event.type==='project_plan.updated'?event.payload.plan.projectId:event.payload.suggestion.projectId;
       const id=`project:${projectId}`;
