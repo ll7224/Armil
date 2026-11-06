@@ -3,7 +3,7 @@
  */
 import { AuthError } from './sse.js';
 import type { HistoryEvent } from './timeline.js';
-import type { ConnectionDiagnosticRequest, ConnectionDiagnosticResult, BoardItem, Discussion, DiscussionMessage, ProjectDiscussion, ProjectPlan, ProjectSuggestion, ProjectDiscussionMessage, Escalation, GateAction, GateApproval, IntakeReport, IssueCandidate, NewWorkItem, ProductArtifact, ProjectSummary, SetupChange, SetupSnapshot, Snapshot, WorkItemDetail, WorkItem, WorkItemInstruction, Machine, Machines, MachineSettings, JoinCode } from './types.js';
+import type { ConnectionDiagnosticRequest, ConnectionDiagnosticResult, BoardItem, Discussion, DiscussionMessage, ProjectDiscussion, ProjectPlan, ProjectSuggestion, ProjectDiscussionMessage, Escalation, GateAction, GateApproval, IntakeReport, IssueCandidate, NewWorkItem, ProductArtifact, ProjectSummary, SetupChange, SetupSnapshot, Snapshot, WorkItemDetail, WorkItem, WorkItemInstruction, WorkItemRelation, Machine, Machines, MachineSettings, JoinCode } from './types.js';
 
 /** 待管理员处理的全部事项 */
 export interface PendingDecisions {
@@ -16,6 +16,8 @@ export interface PendingDecisions {
   intakes: IntakeReport[];
   /** 待批准的改变方案（运行中纠正，PC-02）；旧核心没有该接口时为空 */
   instructions: WorkItemInstruction[];
+  /** 等批准的任务关系（PC-03）；旧核心没有该接口时为空 */
+  relations?: WorkItemRelation[];
 }
 
 export class CoreClient {
@@ -107,6 +109,19 @@ export class CoreClient {
     return this.request(`/api/v1/work-items/${encodeURIComponent(id)}/instructions`, { method: 'POST', body: JSON.stringify(input) });
   }
 
+  /** 登记任务关系：返回 201 的关系；会成环、重复、目标已完成或停止时核心返回 409 并说明原因 */
+  createRelation(input: { kind: WorkItemRelation['kind']; sourceWorkItemId: string; targetWorkItemId: string; reason: string; affectsCommitments?: boolean; clientKey?: string }): Promise<WorkItemRelation> {
+    return this.request('/api/v1/work-item-relations', { method: 'POST', body: JSON.stringify(input) });
+  }
+
+  decideRelation(id: string, decision: 'approved' | 'rejected', note?: string): Promise<WorkItemRelation> {
+    return this.request(`/api/v1/work-item-relations/${encodeURIComponent(id)}/decision`, { method: 'POST', body: JSON.stringify({ decision, ...(note ? { note } : {}) }) });
+  }
+
+  removeRelation(id: string, reason: string): Promise<WorkItemRelation> {
+    return this.request(`/api/v1/work-item-relations/${encodeURIComponent(id)}/remove`, { method: 'POST', body: JSON.stringify({ reason }) });
+  }
+
   decideInstruction(workItemId: string, instructionId: string, decision: 'approved' | 'rejected', note?: string): Promise<WorkItemDetail> {
     return this.request(`/api/v1/work-items/${encodeURIComponent(workItemId)}/instructions/${encodeURIComponent(instructionId)}/decision`,
       { method: 'POST', body: JSON.stringify({ decision, ...(note ? { note } : {}) }) });
@@ -150,7 +165,9 @@ export class CoreClient {
     // 旧核心没有运行中纠正的接口：不影响其他待决定事项
     const instructions = await this.request<{ instructions: WorkItemInstruction[] }>('/api/v1/instructions?status=awaiting_approval')
       .then(result => result.instructions, () => []);
-    return { gates, clarifications, escalations, candidates, intakes: reports.filter(report => report.mode === 'shadow'), instructions };
+    const relations = await this.request<{ relations: WorkItemRelation[] }>('/api/v1/work-item-relations?status=awaiting_decision')
+      .then(result => result.relations, () => []);
+    return { gates, clarifications, escalations, candidates, intakes: reports.filter(report => report.mode === 'shadow'), instructions, relations };
   }
 
   /** 回答一轮澄清；answers 与问题一一对应 */

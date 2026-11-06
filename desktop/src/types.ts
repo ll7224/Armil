@@ -64,6 +64,28 @@ export interface WorkItem {
   updatedAt: string;
 }
 
+/** 任务之间的关系（PC-03）：context 交来源结论的固定版本，depends_on 等来源完整完成；可跨项目 */
+export interface WorkItemRelation {
+  id: string;
+  kind: 'context' | 'depends_on';
+  sourceWorkItemId: string;
+  targetWorkItemId: string;
+  reason: string;
+  origin: 'admin' | 'coordination';
+  evidence?: string;
+  actor: string;
+  status: 'awaiting_decision' | 'active' | 'rejected' | 'removed';
+  decidedBy?: string;
+  decisionNote?: string;
+  pinned?: { stageId: string; attempt: number; digest: string; summary: string; at: string };
+  sourceChangedAt?: string;
+  delivered?: { stageId: string; attempt: number; inputRevision: number; digest: string; at: string };
+  adopted?: { stageId: string; attempt: number; evidence: string; at: string };
+  removedReason?: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
 /** 运行中追加的一条要求（PC-02）；状态含义见 instructions.ts */
 export interface WorkItemInstruction {
   id: string;
@@ -105,6 +127,8 @@ export interface WorkItemDetail extends BoardItem {
   diffSummary?: { commits: Array<{ sha: string; subject: string }>; files: Array<{ status: string; path: string }>; stat: string };
   /** 运行中追加的要求，按收到的顺序；旧核心没有 */
   instructions?: WorkItemInstruction[];
+  /** 本任务是来源或目标的关系；旧核心没有 */
+  relations?: WorkItemRelation[];
 }
 
 export interface ProjectUsage extends UsageTotals {
@@ -147,7 +171,8 @@ export type TaskEvent =
   | { seq:number; type:'project_plan.updated';payload:{plan:ProjectPlan} }
   | {seq:number;type:'project_suggestion.updated';payload:{suggestion:ProjectSuggestion}}
   | { seq: number; type: 'escalation.updated' | 'gate.updated' | 'artifact.updated' | 'candidate.updated' | 'intake.updated' | 'work_item.controlled' | 'work_item.archived' | 'stage_task.stale_result' | 'attempt.usage_alert' | 'setup.billing_changed'; payload: unknown }
-  | { seq: number; type: 'work_item.instruction'; payload: { instruction: WorkItemInstruction } };
+  | { seq: number; type: 'work_item.instruction'; payload: { instruction: WorkItemInstruction } }
+  | { seq: number; type: 'work_item.relation'; payload: { relation: WorkItemRelation } };
 
 /** 工作项讨论区的一条消息 */
 export interface DiscussionMessage {
