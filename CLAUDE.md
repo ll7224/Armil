@@ -68,11 +68,11 @@
 - `src/task-center/repository-source.ts` — 自动克隆（#112）：项目不配 `workspaceDir` 时，核心用 GitHub App（GitLab 用项目令牌）把仓库全部分支拉进数据目录 `sources/<id>.git`（裸仓库、无远端配置，令牌只经环境变量），HEAD 指向目标分支；启动时先拉一次，之后每次同步镜像前拉取，同一项目串行；拿它当「本机仓库」交给 `GitWorkspaces`，下游不变
 - `src/task-center/worker-command.ts` — 容器内 CLI 命令与环境：Claude Code 用 dontAsk + 工具白名单、Codex 用沙箱模式（工具命令允许联网，以便经依赖代理装依赖，网络边界仍由内部网络与代理白名单保证），均不使用跳过权限的参数；只注入代理地址与临时令牌。Claude Code 的各档位模型、子代理与后台小模型由 `executor.ts` 的 `claudeCodeModelEnv` 固定为 Agent 的 `model` / `smallModel`，不会请求价格表外的内置默认模型。Gemini CLI 用 `-p --output-format stream-json --approval-mode default --skip-trust`（非交互默认拒绝，镜像 `/etc/gemini-cli/policies` 的管理员策略放行读写改、查找搜索与命令，不放行网页工具）；`GOOGLE_GEMINI_BASE_URL` 指向代理、临时令牌放 `GEMINI_API_KEY`，`geminiModelEnv` 经 `AGENT_OS_GEMINI_MODEL` / `AGENT_OS_GEMINI_SMALL_MODEL` 让镜像系统设置的 `customOverrides` 把全部内置别名固定为 Agent 的模型；系统设置关闭使用统计、遥测与自动更新，优先级高于仓库内 `.gemini`
 - `src/task-center/docker-executor.ts` — Docker 执行器：每次尝试一个带 `agent-os.attempt` 标签的容器，日志落盘并解析事件；停机时脱离容器，重启后接回或按退出码与提交回填；Codex Worker 加 `--security-opt seccomp=docker/worker/seccomp-codex.json`（Docker 默认规则 + 只放行 bwrap 所需的 `clone` / `unshare` / `mount` / `umount2` / `pivot_root`），Claude Code Worker 保持 Docker 默认规则
-- `src/task-center/machines.ts` — 远端机器注册表（D24，#110）：一次性加入码（10 分钟、只用一次）换长期机器凭证，两者都只存 SHA-256 哈希；名称、最大并发、可执行的项目存数据库（v31），修改与吊销立即生效
+- `src/task-center/machines.ts` — 远端机器注册表（D24，#110）：一次性加入码（10 分钟、只用一次）换长期机器凭证，两者都只存 SHA-256 哈希；名称、最大并发、可执行的项目存数据库（v31），修改与吊销立即生效。任务可绑定机器（PC-04，`work_items.machine_id`，v36）：发布时核对机器存在、未吊销、允许该项目；调度器的 CLI 阶段只经 `MachinePlacement.reserve(…, machineId)` 派给它，接不了时按 `bindingReason` 写等待原因、不退回本机或别的机器；失联重排与重试同样遵守，修正任务沿用绑定
 - `src/task-center/remote-executor.ts` — 远端执行器 + 机器池：按负载为 CLI 阶段占用在线机器；核心照常准备 worktree，指派进机器的待领队列，心跳带回的日志写入同一日志文件、用同一解析器；代码经 git bundle 往返（核心发增量基准、远端上传 `refs/agent-os/results/<尝试>`，校验快进后合入核心 worktree）；超过租约无心跳、机器吊销或被中止时作废（`attempt.machine` 事件），之后的上传按尝试拒收（结果导入合并前再核对一次，导入途中被作废的不进核心 worktree）；核心重启后远端尝试一律重跑；`PlacedCliExecutor` 按是否指派了机器分派本机 / 远端。运行中纠正（PC-04 / #145）：`ensureStopped(…, 'instruction')` 作废尝试并登记持久停止命令（`remote_stop_requests`，v35），领取与心跳回复下发 `stops`，只认原机器 / 尝试 / 控制版本的 `POST /worker/v1/attempts/<尝试>/stopped` 回执；离线、吊销、守护进程未声明 `stop-receipt-v1` 时说明原因并保持暂停
 - `src/task-center/worker-entry.ts` — Worker 入口（`workerEntry`，非本机监听必须配 TLS）：守护进程的加入、领取、心跳、bundle 下载 / 上传、结果接口，以及 Upgrade 隧道把远端网关的流量转到本机模型代理 / 依赖代理，并按本端地址登记来源机器（`ModelAccessRegistry.bindOrigin`），代理只认该机器的尝试令牌
 - `src/task-center/worker-daemon.ts` / `worker-main.ts` — 远端守护进程与命令行：只向核心发 HTTPS；本机监听两个端口给网关，经隧道回核心；每项目一个缓存裸镜像（核心提交存 `refs/remotes/core/*`），每次尝试独立 worktree；容器与本机相同（内部网络、网关、同一镜像与 seccomp）；核心连不上时缓存日志（上限 5 万行），被告知作废即终止容器；收到停止命令时 `ContainerRunner.ensureStopped` 按尝试标签确认容器已停止（查询失败不回执），未提交文件整个 worktree 移到 `recovery/<工作项>/<尝试>`，回执先写 `receipts/` 再发，重启后补报
-- `src/task-center/gateway.ts` — Worker 网关：确保 `--internal` 内部网络与网关容器，网关只把模型代理、依赖代理两个端口转发到宿主机
+- `src/task-center/gateway.ts` — Worker 网关：确保 `--internal` 内部网络与网关容器，网关只把模型代理、依赖代理两个端口转发到宿主机；可选别名（守护进程与核心同机时换容器名，以别名 `agent-os-gateway` 接入自己的内部网络，不改动核心的网关；不带别名时标签与旧版相同）
 - `src/task-center/egress-proxy.ts` — 依赖代理：HTTP 正向代理（含 CONNECT），按项目白名单与已批准主机放行，拒绝时记录并开网络越界请求、暂停阶段；提供 Agent 越界申请接口
 - `src/task-center/delivery-checks.ts` — 交付检查：路径越界、受保护路径（默认 CI 配置：GitHub 为 `.github/workflows/**` 与 `.github/actions/**`，GitLab 为 `.gitlab-ci.yml` 与 `.gitlab/**`）、敏感文件、疑似密钥（只展示打码后的内容）
 - `src/task-center/delivery.ts` — 交付阶段（core 引擎）：检查不过开「交付」越界请求；推送与开草稿 PR 都先查远端现状，重启补做不重复；外部操作按业务键记录，被中断的尝试遗留的待确认记录由后续尝试确认后标为已被取代（合并门禁同理）
@@ -103,6 +103,7 @@
 ### 5.1 验收脚本 (`scripts/acceptance/`)
 - `scripts/acceptance/preflight.ts` — 只读自检：配置、执行异常提醒阈值、模型 Key（只报是否设置；`--probe` 时直连上游各发一个最小请求，核对鉴权、模型名与用量字段）、各路径所需 Agent 能力、Docker 镜像、GitHub App 对 A / B 仓库的访问、发布工作流只能手动触发、B 仓库预置 Issue、飞书凭证
 - `scripts/acceptance/fault.ts` — 故障注入：只读轮询数据库，等脚本启动后新出现的节点（阶段认领、外部操作准备 / 完成、门禁待定 / 批准）再 SIGKILL 核心（按核心锁 pid）或 kill 该阶段的容器；`watch` 监视同一阶段的并发容器
+- `scripts/acceptance/remote-correction.ts` — PC-04 两机真实验收（`--live`）：隔离核心 + 两个守护进程（A 只证明不被派任务；B 真实 Docker、专属网络与网关别名，不碰本机核心的网关），覆盖绑定离线等待、旧协议保持暂停、断开后以新协议重连补报回执、第 2 次尝试在 B 上完成与禁止项核对
 - `scripts/acceptance/correction.ts` — PC-02 真实验收（`--live`）：隔离数据库与网络，真实 Claude Code Worker 执行研发阶段，运行中追加「不要修改 package.json」，再核对分支改动、断网容器里的 `npm test` 与 `/version` 实际行为；不推送、不发布
 - `scripts/acceptance/invariants.ts` / `audit.ts` — 事后审计：回放认领事件、核对远端执行（`checkPlacements`：每次尝试只派给一台机器、结果只从被指派的机器收下、作废后不再收结果）、核对外部操作与通知，查询 GitHub 上每个工作项分支的 PR 数与发布工作流运行次数
 

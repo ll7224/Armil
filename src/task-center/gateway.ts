@@ -30,12 +30,15 @@ function forwarderScript(modelPort: number, egressPort: number): string {
 }
 
 /**
- * 确保内部网络与网关容器就绪；配置（目标端口、镜像）变化时重建网关。
+ * 确保内部网络与网关容器就绪；配置（目标端口、镜像、别名）变化时重建网关。
+ * @param options.alias 网关在内部网络上的别名：同一台主机上已有同名网关（例如核心本机的网关）时，
+ *   守护进程用另一个容器名、以别名 agent-os-gateway 接入自己的内部网络，Worker 照样按原名访问
  * @returns 不可用的原因；就绪时返回 undefined
  */
 export async function ensureGateway(
   docker: DockerCli,
   config: Pick<TaskCenterConfig, 'worker' | 'modelProxy' | 'egressProxy'>,
+  options: { alias?: string } = {},
 ): Promise<string | undefined> {
   const { internalNetwork, gatewayName, image } = config.worker;
   const network = await docker.exec(['network', 'inspect', internalNetwork, '--format', '{{.Internal}}']);
@@ -47,7 +50,8 @@ export async function ensureGateway(
   }
 
   /** 网关的期望配置；与容器标签不一致时重建 */
-  const desired = `${config.modelProxy.port}:${config.egressProxy.port}:${image}`;
+  // 不带别名时与旧标签相同：已有网关升级后不会因此重建
+  const desired = `${config.modelProxy.port}:${config.egressProxy.port}:${image}${options.alias ? `:${options.alias}` : ''}`;
   const current = await docker.exec(['inspect', gatewayName, '--format', '{{index .Config.Labels "agent-os.gateway-config"}} {{.State.Running}}']);
   if (current.code === 0) {
     const [label, running] = current.stdout.trim().split(' ');
@@ -66,7 +70,7 @@ export async function ensureGateway(
     image, 'node', '-e', forwarderScript(config.modelProxy.port, config.egressProxy.port),
   ]);
   if (run.code !== 0) return `无法启动 Worker 网关：${run.stderr.trim()}`;
-  const connected = await docker.exec(['network', 'connect', internalNetwork, gatewayName]);
+  const connected = await docker.exec(['network', 'connect', ...(options.alias ? ['--alias', options.alias] : []), internalNetwork, gatewayName]);
   if (connected.code !== 0) return `无法把网关接入内部网络：${connected.stderr.trim()}`;
   return undefined;
 }

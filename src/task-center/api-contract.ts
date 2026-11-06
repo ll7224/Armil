@@ -57,6 +57,8 @@ export const NewWorkItemSchema = z.object({
   background: z.string().trim().max(20_000).optional(),
   agents: z.record(z.string().min(1).max(64), z.string().min(1).max(64)).optional()
     .describe('按阶段能力指定执行 Agent（能力 → Agent id），只对该能力阶段的第一次认领有效；模板中没有的能力不生效'),
+  machineId: z.string().min(1).max(64).optional()
+    .describe('绑定一台远端机器（必须存在、未吊销且允许该项目）：研发等 CLI 阶段只在它上面执行，它离线时任务等待'),
 }).meta({ id: 'NewWorkItem' });
 
 /** 工作项（不含阶段） */
@@ -95,6 +97,7 @@ export const WorkItemSchema = z.object({
   }).optional().describe('来源 Issue；手动发布的工作项没有'),
   sourceUpdatedAt: z.string().optional().describe('「来源已更新」：开工后来源 Issue 有变化的时间；工作项的输入保持开工时的快照'),
   publishedBy: z.string().optional().describe('发布人：在飞书发布的为 feishu:<显示名>；桌面端发布没有'),
+  machineId: z.string().optional().describe('绑定的远端机器：CLI 阶段只派给它，离线、满载或不再允许该项目时等待，不退回本机或别的机器'),
   endedAt: z.string().optional().describe('进入终态的时间；清理按它计时'),
   stoppedAt: z.string().optional().describe('被管理员停止或拒绝的时间；据此关闭草稿 PR、按期删除远端分支'),
   stopReason: z.string().optional(),

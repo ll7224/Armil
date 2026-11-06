@@ -962,6 +962,8 @@ export const MIGRATIONS: ReadonlyArray<{ version: number; sql: string }> = [
       -- 旧执行实际停在哪里：远端未提交的文件留在那台机器上，不是核心副本
       ALTER TABLE work_item_instructions ADD COLUMN exit_location TEXT;
   ` },
+  // PC-04（#145）：任务可绑定一台远端机器；绑定后 CLI 阶段只派给它，离线时等待，不退回本机或别的机器
+  { version: 36, sql: `ALTER TABLE work_items ADD COLUMN machine_id TEXT;` },
 ];
 
 /** 当前代码期望的结构版本 */

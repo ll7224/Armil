@@ -26,7 +26,7 @@ import { callsign, esc } from './dom.js';
 import { ICONS } from './icons.js';
 import { navCost, usagePanel } from './usage.js';
 import { inboxStrip, miniStrip, taskStrip } from './strips.js';
-import { machineList, machineSheet, readMachineForm } from './machines.js';
+import { boundMachineLabel, machineChoiceHtml, machineList, machineSheet, readMachineForm } from './machines.js';
 import { archivableIn, splitArchived } from '../archive.js';
 import { isGitlabUrl, modelRefOptions, setupList, setupSheet, suggestProviderName, type SetupKind } from './setup.js';
 import { ENGINE_PROVIDER, PROVIDER_ENGINE, SMALL_MODEL_ENGINES, type CliEngine } from '../engines.js';
@@ -426,6 +426,8 @@ export class App {
     try {
       const [detail, history] = await Promise.all([this.client.workItem(id), this.client.workItemEvents(id)]);
       const usage = await this.client.usage(detail.projectId).catch(() => undefined);
+      // 绑定了机器的任务显示机器名与状态：还没读过机器列表时读一次，取不到就显示 id
+      if (detail.machineId && !this.machinesData) this.machinesData = await this.client.machines().catch(() => undefined);
       this.details.set(id, { detail, timeline: { entries: buildTimeline(history.events), truncated: history.truncated }, ...(usage ? { usage } : {}) });
     } catch (error) {
       if (!this.details.has(id)) return this.renderPaneMessage('打不开这个任务', (error as Error).message);
@@ -765,7 +767,7 @@ export class App {
       this.renderPlate();
       scroll.querySelector<HTMLInputElement>('input[name=title]')?.focus();
       const compose = scroll.querySelector<HTMLFormElement>('[data-compose]');
-      if (compose) void this.refreshAgentChoice(compose);
+      if (compose) { void this.refreshAgentChoice(compose); void this.refreshMachineChoice(compose); }
       return;
     }
     if (selection.kind === 'task') {
@@ -787,7 +789,8 @@ export class App {
         const talk = this.discussions.get(selection.id);
         scroll.innerHTML = taskSheet(cached.detail, cached.timeline, this.projectName(cached.detail.projectId), { compact: this.compact, back,
           discussion: discussionSection(selection.id, talk?.data, talk?.error), usage: cached.usage,
-          instructions: instructionSection(cached.detail, this.instructionForm(selection.id), this.compact) });
+          instructions: instructionSection(cached.detail, this.instructionForm(selection.id), this.compact),
+          ...(cached.detail.machineId ? { machine: boundMachineLabel(this.machinesData, cached.detail.machineId) } : {}) });
         const instructionAgain = scroll.querySelector<HTMLTextAreaElement>('textarea[name=instruction]');
         if (instructionAgain && instructionCaret) { instructionAgain.focus({ preventScroll: true }); instructionAgain.setSelectionRange(instructionCaret.start, instructionCaret.end); }
         for (const details of scroll.querySelectorAll<HTMLDetailsElement>('details[data-key]')) details.open = open.has(details.dataset.key!);
@@ -901,6 +904,7 @@ export class App {
           <option value="standalone-test">独立测试</option>
         </select></label>
         <div data-agent-choice></div>
+        <div data-machine-choice></div>
         <p class="plate-error" role="alert" hidden></p>
         <div class="compose-actions"><button type="submit" class="btn-ink">派发</button></div>
       </div>
@@ -922,6 +926,17 @@ export class App {
     // 请求期间表单可能已切换项目或被关闭，只按最新状态渲染
     if (!form.isConnected || form.querySelector<HTMLSelectElement>('[name=projectId]')?.value !== projectId) return;
     slot.innerHTML = agentChoiceHtml(options, form.querySelector<HTMLSelectElement>('[name=template]')?.value ?? '', chosen);
+  }
+
+  /** 按所选项目重画「执行机器」；取不到机器列表时不显示，派发照常按现有规则放置 */
+  private async refreshMachineChoice(form: HTMLFormElement): Promise<void> {
+    const slot = form.querySelector<HTMLElement>('[data-machine-choice]');
+    const projectId = form.querySelector<HTMLSelectElement>('[name=projectId]')?.value;
+    if (!slot || !projectId) return;
+    const chosen = form.querySelector<HTMLSelectElement>('[name=machineId]')?.value ?? '';
+    if (!this.machinesData) { try { this.machinesData = await this.client.machines(); } catch { return; } }
+    if (!form.isConnected || form.querySelector<HTMLSelectElement>('[name=projectId]')?.value !== projectId) return;
+    slot.innerHTML = machineChoiceHtml(this.machinesData, projectId, chosen);
   }
 
   // ───────────── 动效 ─────────────
@@ -982,6 +997,7 @@ export class App {
       }
       const compose = target.closest<HTMLFormElement>('[data-compose]');
       if (compose && (target.name === 'projectId' || target.name === 'template')) void this.refreshAgentChoice(compose);
+      if (compose && target.name === 'projectId') void this.refreshMachineChoice(compose);
       this.rememberEditor();this.onSetupChange(target);
     });
     this.root.addEventListener('toggle',()=>this.rememberEditor(),true);
@@ -1536,6 +1552,7 @@ export class App {
       const template = String(data.get('template'));
       const background = String(data.get('background') ?? '').trim();
       const agents = readAgentChoice(data, template);
+      const machineId = String(data.get('machineId') ?? '');
       const created = await this.client.publish({
         projectId: String(data.get('projectId')),
         title: String(data.get('title')).trim(),
@@ -1543,6 +1560,7 @@ export class App {
         ...(background ? { background } : {}),
         ...(template ? { template: template as 'development' } : {}),
         ...(Object.keys(agents).length ? { agents } : {}),
+        ...(machineId ? { machineId } : {}),
       });
       this.view = 'tasks';
       this.renderNav();

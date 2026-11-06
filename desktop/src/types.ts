@@ -58,6 +58,8 @@ export interface WorkItem {
   correctionCount?: number;
   /** 修正任务的来源：已合并或已完成后才收到要求的原任务 */
   correctsWorkItemId?: string;
+  /** 绑定的远端机器：研发等 CLI 阶段只在它上面执行，离线时等待 */
+  machineId?: string;
   createdAt: string;
   updatedAt: string;
 }
@@ -321,6 +323,8 @@ export interface NewWorkItem {
   template?: 'development' | 'product-analysis' | 'standalone-test';
   /** 按阶段能力指定执行 Agent（能力 → Agent id），只对各阶段第一次认领有效 */
   agents?: Record<string, string>;
+  /** 绑定一台远端机器（必须未吊销且允许该项目） */
+  machineId?: string;
 }
 
 /** 发布任务时按阶段能力可选的执行 Agent；reason 为当前不可用原因 */

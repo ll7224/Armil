@@ -161,8 +161,8 @@ async function harness(t, { leaseMs = 3_000, localReady = false } = {}) {
   cleanups.push(() => { entry.closeAllConnections(); entry.close(); });
   const coreUrl = `http://127.0.0.1:${entryPort}`;
 
-  const joinMachine = async () => {
-    const { code } = machines.createJoinCode({ name: '远端一号', maxConcurrency: 1 });
+  const joinMachine = async (name = '远端一号', projects) => {
+    const { code } = machines.createJoinCode({ name, maxConcurrency: 1, ...(projects ? { projects } : {}) });
     const reply = await post(coreUrl, '/worker/v1/join', { code });
     return reply.body;
   };
@@ -172,7 +172,7 @@ async function harness(t, { leaseMs = 3_000, localReady = false } = {}) {
     cleanups.push(() => d.stop());
     return d;
   };
-  const publish = () => store.createWorkItem({ projectId: 'demo', template: 'development', title: '加导出', goal: '支持导出 CSV' });
+  const publish = (extra = {}) => store.createWorkItem({ projectId: 'demo', template: 'development', title: '加导出', goal: '支持导出 CSV', ...extra });
   return { root, db, store, machines, remote, scheduler, access, coreUrl, join: joinMachine, daemon, publish, localRuns, workspaces, entry };
 }
 
@@ -527,4 +527,137 @@ test('blocked-task retry and stop on a remote attempt keep the original contract
   await h.remote.ensureStopped(stage, undefined, 'control');
   await h.remote.ensureStopped(stage);
   assert.equal(h.store.getRemoteStop(daemon.attempts[0]), undefined);
+});
+
+// —— PC-04：任务绑定机器 ——
+
+const placements = (store, item) => store.listWorkItemEvents(item.id).filter(e => e.type === 'attempt.machine').map(e => `${e.payload.attempt}:${e.payload.action}:${e.payload.machineName}`);
+
+test('a task bound to an offline machine waits with the reason; other machines and the core host stay idle until it comes online', async t => {
+  const h = await harness(t, { localReady: true });
+  const a = await h.join('远端一号');
+  const b = await h.join('远端二号');
+  const runnerA = fakeRunner();
+  await h.daemon(a.credential, runnerA).start();
+  await waitFor(() => h.remote.anyOnline(), 'machine A online');
+  const item = h.publish({ machineId: b.machineId });
+  const free = h.publish();
+  h.scheduler.start();
+  await waitFor(() => develop(h.store, item).waitingReason, 'waiting reason');
+  assert.equal(develop(h.store, item).waitingReason, '等待指定的机器「远端二号」上线');
+  // 没绑定的任务照常执行；绑定的任务不改到 A 或本机
+  await waitFor(() => develop(h.store, free).status === 'completed', 'unbound task runs elsewhere');
+  await sleep(300);
+  assert.equal(develop(h.store, item).status, 'ready');
+  assert.equal(develop(h.store, item).attempts, 0);
+  assert.ok(!h.localRuns.includes(develop(h.store, item).id));
+
+  const runnerB = fakeRunner();
+  await h.daemon(b.credential, runnerB).start();
+  await waitFor(() => develop(h.store, item).status === 'completed', 'runs on B once online', 20_000);
+  assert.deepEqual(placements(h.store, item), ['1:assigned:远端二号', '1:result:远端二号']);
+  assert.equal(runnerB.runs.length, 1);
+});
+
+test('after losing contact a bound task is rerun only on its machine, not on another online machine', async t => {
+  const h = await harness(t);
+  const a = await h.join('远端一号');
+  const b = await h.join('远端二号');
+  const frozen = h.daemon(b.credential, fakeRunner({ hang: true }));
+  await frozen.checkStatus();
+  await frozen.pollOnce();
+  await h.daemon(a.credential, fakeRunner()).start();
+  const item = h.publish({ machineId: b.machineId });
+  h.scheduler.start();
+  await waitFor(() => h.remote.running(b.machineId).length === 1, 'assigned to B');
+  await frozen.pollOnce();
+  await waitFor(() => placements(h.store, item).includes('1:voided:远端二号'), 'voided after losing contact', 15_000);
+  await waitFor(() => develop(h.store, item).status === 'ready' && develop(h.store, item).waitingReason, 'waiting again');
+  await sleep(300);
+  assert.equal(h.remote.running(a.machineId).length, 0);
+  assert.match(develop(h.store, item).waitingReason, /远端二号/);
+  // B 恢复：在 B 上重跑
+  const back = h.daemon(b.credential, fakeRunner(), { dataDir: frozen.options.dataDir });
+  await back.start();
+  await waitFor(() => develop(h.store, item).status === 'completed', 'rerun on B', 20_000);
+  assert.deepEqual(placements(h.store, item), ['1:assigned:远端二号', '1:voided:远端二号', '2:assigned:远端二号', '2:result:远端二号']);
+  assert.deepEqual(checkPlacements(h.store.listWorkItemEvents(item.id)), []);
+});
+
+test('binding: revoked machines and project scope are reported; corrections keep the binding; publishing validates the machine', async t => {
+  const { createTaskCenterHandler } = await import('../src/task-center/http.ts');
+  const { AdminTokenStore } = await import('../src/task-center/auth.ts');
+  const h = await harness(t);
+  const b = await h.join('远端二号');
+  const scoped = await h.join('别的项目', ['other']);
+  assert.equal(h.remote.bindingReason(scoped.machineId, 'demo'), '指定的机器「别的项目」不再允许执行项目 demo');
+  h.machines.revoke(b.machineId);
+  assert.equal(h.remote.bindingReason(b.machineId, 'demo'), '指定的机器「远端二号」已吊销');
+  assert.equal(h.remote.bindingReason('missing', 'demo'), '指定的机器 missing 不存在');
+
+  const tokens = new AdminTokenStore(h.db);
+  const token = tokens.issue();
+  const server = createServer(createTaskCenterHandler({ store: h.store, tokens, projects: [{ id: 'demo' }], ledger: {}, machines: { store: h.machines, remote: h.remote, entryUrl: h.coreUrl } }));
+  const port = await listen(server);
+  t.after(() => { server.closeAllConnections(); server.close(); });
+  const publish = machineId => new Promise((resolve, reject) => {
+    const req = request({ host: '127.0.0.1', port, path: '/api/v1/work-items', method: 'POST', headers: { authorization: `Bearer ${token}`, 'content-type': 'application/json' } }, async res => {
+      let text = '';
+      for await (const chunk of res) text += chunk;
+      resolve({ status: res.statusCode, body: JSON.parse(text) });
+    });
+    req.on('error', reject);
+    req.end(JSON.stringify({ projectId: 'demo', template: 'development', title: 't', goal: 'g', machineId }));
+  });
+  assert.equal((await publish('missing')).status, 400);
+  assert.match((await publish(b.machineId)).body.error, /已吊销/);
+  assert.match((await publish(scoped.machineId)).body.error, /不允许执行项目 demo/);
+  const ok = await h.join('远端三号');
+  const created = await publish(ok.machineId);
+  assert.equal(created.status, 201);
+  assert.equal(created.body.machineId, ok.machineId);
+
+  // 已完成任务的纠正改建修正任务：沿用原任务绑定的机器
+  const item = h.store.createWorkItem({ projectId: 'demo', template: 'standalone-test', title: 't', goal: 'g', machineId: ok.machineId });
+  for (const stage of h.store.listStageTasks(item.id)) {
+    const claim = h.store.claimStage(stage.id, 'core', 90_000);
+    h.store.completeStage(claim, 'core', 'ok');
+  }
+  const { instruction } = h.store.receiveInstruction(item.id, { clientKey: 'k', expectedControlVersion: 1, body: '补充', mode: 'constraint' }, 'admin');
+  assert.equal(h.store.getWorkItem(instruction.targetWorkItemId).machineId, ok.machineId);
+});
+
+test('desktop: the machine choice lists only usable machines for the project and the detail names the bound machine', async () => {
+  const { machineChoiceHtml, boundMachineLabel } = await import('../desktop/src/ui/machines.ts');
+  const now = Date.parse('2026-11-01T10:00:00Z');
+  const base = { maxConcurrency: 1, createdAt: '2026-11-01T00:00:00Z', running: [], online: false };
+  const data = { enabled: true, machines: [
+    { ...base, id: 'a', name: '书房', online: true },
+    { ...base, id: 'b', name: '机房', lastSeenAt: '2026-11-01T09:50:00Z' },
+    { ...base, id: 'c', name: '旧机器', revokedAt: '2026-11-01T01:00:00Z' },
+    { ...base, id: 'd', name: '只做 other', projects: ['other'] },
+  ] };
+  const html = machineChoiceHtml(data, 'demo', 'b', now);
+  assert.match(html, /不指定：优先空闲的远端机器，其次本机/);
+  assert.match(html, /只在「书房」上执行 · 在线 · 空闲/);
+  assert.match(html, /<option value="b" selected>只在「机房」上执行 · 离线/);
+  assert.doesNotMatch(html, /旧机器|只做 other/);
+  assert.equal(machineChoiceHtml({ enabled: false, machines: data.machines }, 'demo'), '');
+  assert.equal(boundMachineLabel(data, 'a', now), '书房（在线 · 空闲）');
+  assert.equal(boundMachineLabel(undefined, 'x'), 'x');
+});
+
+test('gateway: a daemon next to a core uses its own gateway name and joins its network under the agent-os-gateway alias', async () => {
+  const { ensureGateway } = await import('../src/task-center/gateway.ts');
+  const calls = [];
+  const fake = { async exec(args) { calls.push(args); return args[0] === 'network' && args[1] === 'inspect' ? { code: 0, stdout: 'true', stderr: '' } : args[0] === 'inspect' ? { code: 1, stdout: '', stderr: 'no such' } : { code: 0, stdout: '', stderr: '' }; }, async remove() {} };
+  const config = { worker: { image: 'img', internalNetwork: 'worker-net', gatewayName: 'worker-gateway' }, modelProxy: { port: 17421 }, egressProxy: { port: 17422 } };
+  assert.equal(await ensureGateway(fake, config, { alias: 'agent-os-gateway' }), undefined);
+  assert.deepEqual(calls.find(args => args[0] === 'network' && args[1] === 'connect'), ['network', 'connect', '--alias', 'agent-os-gateway', 'worker-net', 'worker-gateway']);
+  assert.ok(calls.find(args => args[0] === 'run').includes('agent-os.gateway-config=17421:17422:img:agent-os-gateway'));
+  // 不带别名时标签与旧版本相同：已有网关不会因升级重建
+  calls.length = 0;
+  await ensureGateway(fake, config);
+  assert.ok(calls.find(args => args[0] === 'run').includes('agent-os.gateway-config=17421:17422:img'));
+  assert.deepEqual(calls.find(args => args[0] === 'network' && args[1] === 'connect'), ['network', 'connect', 'worker-net', 'worker-gateway']);
 });

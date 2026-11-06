@@ -89,6 +89,8 @@ export interface WorkItem {
   correctionCount: number;
   /** 修正任务的来源：已合并 / 已完成后才收到纠正的原任务 */
   correctsWorkItemId?: string;
+  /** 绑定的远端机器（PC-04）：CLI 阶段只派给它，离线时等待；没有表示按现有策略放置 */
+  machineId?: string;
   /** ISO 8601 时间 */
   createdAt: string;
   updatedAt: string;
@@ -161,6 +163,8 @@ export interface NewWorkItem {
   requestedAgents?: Record<string, string>;
   /** 发布人：在飞书发布的为 feishu:<显示名>；桌面端发布不填 */
   publishedBy?: string;
+  /** 绑定的远端机器（PC-04）；调用方先核对机器存在、未吊销且允许该项目 */
+  machineId?: string;
 }
 
 /**
@@ -661,6 +665,7 @@ function toWorkItem(row: Row): WorkItem {
     ...(row.paused_by_instruction != null ? { pausedByInstruction: row.paused_by_instruction as string } : {}),
     correctionCount: (row.correction_count as number | undefined) ?? 0,
     ...(row.corrects_work_item_id != null ? { correctsWorkItemId: row.corrects_work_item_id as string } : {}),
+    ...(row.machine_id != null ? { machineId: row.machine_id as string } : {}),
     createdAt: row.created_at as string,
     updatedAt: row.updated_at as string,
   };
@@ -1014,11 +1019,11 @@ export class TaskStore {
     const id = randomUUID();
     const stages = input.template ? templateStages(input.template, { needsProduct: input.needsProduct }) : [CLASSIFY_STAGE];
     this.db.prepare(`
-      INSERT INTO work_items (id, project_id, template, title, goal, background, status, classification, source, requested_agents, published_by, created_at, updated_at)
-      VALUES (?, ?, ?, ?, ?, ?, 'pending', ?, ?, ?, ?, ?, ?)
+      INSERT INTO work_items (id, project_id, template, title, goal, background, status, classification, source, requested_agents, published_by, machine_id, created_at, updated_at)
+      VALUES (?, ?, ?, ?, ?, ?, 'pending', ?, ?, ?, ?, ?, ?, ?)
     `).run(id, input.projectId, input.template ?? TRIAGE_TEMPLATE, input.title, input.goal, input.background ?? null,
       input.classification ? JSON.stringify(input.classification) : null, input.source ? JSON.stringify(input.source) : null,
-      input.requestedAgents && Object.keys(input.requestedAgents).length ? JSON.stringify(input.requestedAgents) : null, input.publishedBy ?? null, at, at);
+      input.requestedAgents && Object.keys(input.requestedAgents).length ? JSON.stringify(input.requestedAgents) : null, input.publishedBy ?? null, input.machineId ?? null, at, at);
     this.insertStages(id, 0, stages, at);
     this.appendEvent('work_item.created', { workItem: this.getWorkItem(id)!, stages: this.listStageTasks(id) }, at);
     return id;
@@ -1180,6 +1185,8 @@ export class TaskStore {
   private createCorrection(item: WorkItem, id: string, input: NewInstruction, actor: string, at: string): void {
     const target = this.insertWorkItem({
       projectId: item.projectId,
+      // 修正任务沿用原任务绑定的机器（设备约束不因纠正放宽）
+      ...(item.machineId ? { machineId: item.machineId } : {}),
       ...(item.template !== TRIAGE_TEMPLATE ? { template: item.template as StageTemplateId } : {}),
       title: `修正：${item.title}`.slice(0, 200),
       goal: `${item.goal}\n\n修正要求：${input.body}`,

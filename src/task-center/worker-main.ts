@@ -31,9 +31,10 @@ interface MachineFile {
 const USAGE = `用法:
   pnpm worker join --core <Worker 入口地址> --code <加入码> [--ca <CA 文件>] [--data-dir <目录>]
   pnpm worker run [--data-dir <目录>] [--listen-host 127.0.0.1] [--model-port 7421] [--egress-port 7422]
-                  [--image agent-os-worker:latest] [--network agent-os-internal]
+                  [--image agent-os-worker:latest] [--network agent-os-internal] [--gateway-name agent-os-gateway]
 
-  数据目录缺省 ~/.agent-os-worker。Linux 上网关容器经 host-gateway 访问本机，--listen-host 需改为 docker0 的地址（通常 172.17.0.1）。`;
+  数据目录缺省 ~/.agent-os-worker。Linux 上网关容器经 host-gateway 访问本机，--listen-host 需改为 docker0 的地址（通常 172.17.0.1）。
+  与核心在同一台主机时，--network、--gateway-name 与两个端口都换成核心没用的值，网关以别名 agent-os-gateway 接入，不会改动核心的网关。`;
 
 /** 用加入码换取机器凭证；只把凭证写进 0600 的文件，不打印 */
 async function join_(options: { core: string; code: string; ca?: string; dataDir: string }): Promise<void> {
@@ -69,7 +70,7 @@ async function main(): Promise<void> {
       core: { type: 'string' }, code: { type: 'string' }, ca: { type: 'string' },
       'data-dir': { type: 'string' }, 'listen-host': { type: 'string' },
       'model-port': { type: 'string' }, 'egress-port': { type: 'string' },
-      image: { type: 'string' }, network: { type: 'string' },
+      image: { type: 'string' }, network: { type: 'string' }, 'gateway-name': { type: 'string' },
     },
   });
   const dataDir = resolve(values['data-dir'] ?? join(homedir(), '.agent-os-worker'));
@@ -86,7 +87,8 @@ async function main(): Promise<void> {
   const daemon = new WorkerDaemon({
     coreUrl: machine.coreUrl, credential: machine.credential, ...(machine.caFile ? { caFile: machine.caFile } : {}),
     dataDir, listenHost: values['listen-host'] ?? '127.0.0.1', modelPort, egressPort, version: VERSION,
-    runner: new DockerContainerRunner({ image: values.image ?? 'agent-os-worker:latest', internalNetwork: values.network ?? 'agent-os-internal', modelPort, egressPort }),
+    runner: new DockerContainerRunner({ image: values.image ?? 'agent-os-worker:latest', internalNetwork: values.network ?? 'agent-os-internal', modelPort, egressPort,
+      ...(values['gateway-name'] ? { gatewayName: values['gateway-name'] } : {}) }),
   });
   await daemon.start();
   console.log(`[worker] 机器「${machine.name}」已连接 ${machine.coreUrl}，等待指派（Ctrl+C 停止）`);

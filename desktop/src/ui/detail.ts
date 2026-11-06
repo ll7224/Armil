@@ -206,7 +206,7 @@ export function taskSheet(
   detail: WorkItemDetail,
   timeline: { entries: TimelineEntry[]; truncated: boolean } | undefined,
   projectName: string,
-  options: { compact: boolean; back: boolean; discussion?: string; usage?: ProjectUsage; instructions?: string },
+  options: { compact: boolean; back: boolean; discussion?: string; usage?: ProjectUsage; instructions?: string; machine?: string },
 ): string {
   const stages = [...detail.stages].sort((a, b) => a.seq - b.seq);
   const current = stages.find(stage => stage.status !== 'completed');
@@ -234,6 +234,7 @@ export function taskSheet(
         ${field('类型', esc(TEMPLATE_NAMES[detail.template] ?? detail.template))}
         ${field('状态', `<span class="status status-${detail.status}">${esc(STATUS_NAMES[detail.status])}</span>`)}
         ${field('PR', pr)}
+        ${detail.machineId ? field('执行机器', esc(options.machine ?? detail.machineId)) : ''}
         ${field('更新', esc(clock(detail.updatedAt)), true)}
       </dl>
       ${detail.stopReason ? `<p class="sheet-stop">${esc(detail.stopReason)}</p>` : ''}

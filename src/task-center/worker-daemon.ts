@@ -52,7 +52,11 @@ export interface ContainerRunner {
 
 /** 用 Docker 运行 Worker 容器：与核心本机的 DockerStageExecutor 相同的网络、挂载与限制 */
 export class DockerContainerRunner implements ContainerRunner {
-  constructor(private readonly options: { image: string; internalNetwork: string; modelPort: number; egressPort: number; docker?: DockerCli }) {}
+  /**
+   * @param options.gatewayName 网关容器名，缺省 agent-os-gateway；与核心在同一台主机时换一个名字，
+   *   网关以别名 agent-os-gateway 接入守护进程自己的内部网络（也要换一个），不会改动核心的网关
+   */
+  constructor(private readonly options: { image: string; internalNetwork: string; modelPort: number; egressPort: number; gatewayName?: string; docker?: DockerCli }) {}
 
   private get docker(): DockerCli {
     return this.options.docker ?? (this.cached ??= new DockerCli());
@@ -60,11 +64,12 @@ export class DockerContainerRunner implements ContainerRunner {
   private cached?: DockerCli;
 
   async check(): Promise<string | undefined> {
+    const gatewayName = this.options.gatewayName ?? REMOTE_GATEWAY_NAME;
     return await this.docker.unavailableReason(this.options.image) ?? await ensureGateway(this.docker, {
-      worker: { image: this.options.image, internalNetwork: this.options.internalNetwork, gatewayName: REMOTE_GATEWAY_NAME } as Parameters<typeof ensureGateway>[1]['worker'],
+      worker: { image: this.options.image, internalNetwork: this.options.internalNetwork, gatewayName } as Parameters<typeof ensureGateway>[1]['worker'],
       modelProxy: { host: '127.0.0.1', port: this.options.modelPort },
       egressProxy: { host: '127.0.0.1', port: this.options.egressPort },
-    });
+    }, gatewayName === REMOTE_GATEWAY_NAME ? {} : { alias: REMOTE_GATEWAY_NAME });
   }
 
   async ensureStopped(attemptKey: string): Promise<void> {
