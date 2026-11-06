@@ -109,6 +109,20 @@ export function notificationFor(event: TaskEvent, store: TaskStore): PendingNoti
           `没能确认旧执行已退出：${excerpt(instruction.exitError)}\n任务保持暂停，核心会自动再试；恢复执行环境后即可继续。`);
       return undefined;
     }
+    case 'work_item.relation': {
+      const relation = store.getRelation(event.payload.relation.id);
+      if (!relation) return undefined;
+      const target = store.getWorkItem(relation.targetWorkItemId)!;
+      const source = store.getWorkItem(relation.sourceWorkItemId)!;
+      const what = relation.kind === 'depends_on' ? `前置依赖：先完成「${source.title}」（项目 ${source.projectId}）` : `资料关联：来自「${source.title}」（项目 ${source.projectId}）`;
+      if (relation.status === 'awaiting_decision')
+        return forItem(target, 'decision', `relation:${relation.id}`, '关系安排待批准', `${what}\n原因：${excerpt(relation.reason)}${relation.evidence ? `\n依据：${excerpt(relation.evidence)}` : ''}\n会改变目标、优先级或交付承诺，批准前不生效。`);
+      // 已送达后来源又有了新结论：不替换已载入的版本，由人决定是否给目标追加要求
+      if (relation.status === 'active' && relation.delivered && relation.sourceChangedAt)
+        return forItem(target, 'decision', `relation-changed:${relation.id}`, '交给它的资料已有新版本',
+          `${what}\n目标已载入旧版本（第 ${relation.delivered.attempt} 次尝试），新版本没有替换进去。需要时给目标追加要求。`);
+      return undefined;
+    }
     case 'attempt.usage_alert': {
       const alert = event.payload;
       const item = alert.workItemId ? store.getWorkItem(alert.workItemId) : undefined;

@@ -10,6 +10,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import type { DatabaseSync } from 'node:sqlite';
 import { isBlockedStage, isBlockedStatus, WorkItemControlError, type WorkItemControlAction, type WorkItemControlInput } from './work-item-control.js';
 import { isOpenInstruction, type InstructionMode, type InstructionStatus, type NewInstruction, type WorkItemInstruction } from './work-item-instruction.js';
+import { adoptedRelations, sourceConclusion, type NewRelation, type RelationKind, type RelationOrigin, type RelationStatus, type WorkItemRelation } from './work-item-relations.js';
 import type { Classification } from './classifier.js';
 import type { AgentEngine, ModelRoute } from './config.js';
 import type { IssueScore } from './intake.js';
@@ -578,6 +579,8 @@ export type TaskEvent =
   | { seq: number; type: 'work_item.archived'; createdAt: string; payload: { workItemId: string; archived: boolean; actor: string } }
   /** 运行中纠正的指令有了进展（PC-02） */
   | { seq: number; type: 'work_item.instruction'; createdAt: string; payload: { instruction: WorkItemInstruction } }
+  /** 任务关系有了变化（PC-03）：登记、批准 / 拒绝、结论固定、送达、采用、来源更新、移除 */
+  | { seq: number; type: 'work_item.relation'; createdAt: string; payload: { relation: WorkItemRelation } }
   /** 被纠正取代的旧尝试迟到的结果：只留作历史证据，不推进工作项 */
   | { seq: number; type: 'stage_task.stale_result'; createdAt: string; payload: { workItemId: string; stageId: string; attempt: number; outcome: 'completed' | 'failed' | 'needs_attention' | 'rework' | 'released'; detail?: string } };
 
@@ -704,6 +707,24 @@ function toRemoteStop(row: Row): RemoteStopRequest {
     controlVersion: row.control_version as number, reason: row.reason as string, requestedAt: row.requested_at as string,
     ...(row.confirmed_at != null ? { confirmedAt: row.confirmed_at as string } : {}),
     ...(row.receipt != null ? { receipt: JSON.parse(row.receipt as string) as RemoteStopReceipt } : {}),
+  };
+}
+
+function toRelation(row: Row): WorkItemRelation {
+  return {
+    id: row.id as string, kind: row.kind as RelationKind,
+    sourceWorkItemId: row.source_work_item_id as string, targetWorkItemId: row.target_work_item_id as string,
+    reason: row.reason as string, origin: row.origin as RelationOrigin, actor: row.actor as string, status: row.status as RelationStatus,
+    ...(row.evidence != null ? { evidence: row.evidence as string } : {}),
+    ...(row.client_key != null ? { clientKey: row.client_key as string } : {}),
+    ...(row.decided_by != null ? { decidedBy: row.decided_by as string } : {}),
+    ...(row.decision_note != null ? { decisionNote: row.decision_note as string } : {}),
+    ...(row.pinned_digest != null ? { pinned: { stageId: row.pinned_stage_id as string, attempt: row.pinned_attempt as number, digest: row.pinned_digest as string, summary: row.pinned_summary as string, at: row.pinned_at as string } } : {}),
+    ...(row.source_changed_at != null ? { sourceChangedAt: row.source_changed_at as string } : {}),
+    ...(row.delivered_digest != null ? { delivered: { stageId: row.delivered_stage_id as string, attempt: row.delivered_attempt as number, inputRevision: row.delivered_input_revision as number, digest: row.delivered_digest as string, at: row.delivered_at as string } } : {}),
+    ...(row.adopted_at != null ? { adopted: { stageId: row.adopted_stage_id as string, attempt: row.adopted_attempt as number, evidence: row.adopted_evidence as string, at: row.adopted_at as string } } : {}),
+    ...(row.removed_reason != null ? { removedReason: row.removed_reason as string } : {}),
+    createdAt: row.created_at as string, updatedAt: row.updated_at as string,
   };
 }
 
@@ -1002,6 +1023,14 @@ export class TaskStore {
           clientKey: `coordination:${messageId}`, expectedControlVersion: input.expectedControlVersion, body: input.body, mode: input.mode,
         }, actor, at);
         result = JSON.stringify({ workItemId: input.workItemId, instructionId: instruction.id });
+      } else if (row.kind === 'relate') {
+        if (message.intent !== 'delegate') throw new DiscussionError(403, '本条消息只允许讨论');
+        // 两端都必须在对话授权的项目内（与协调服务的核对相同，这里在存储层再核对一次）
+        const conversation = this.db.prepare('SELECT project_ids FROM coordination_conversations WHERE id = ?').get(message.conversation_id as string) as Row;
+        const { relation } = this.createRelationIn({ kind: input.relationKind, sourceWorkItemId: input.sourceWorkItemId, targetWorkItemId: input.targetWorkItemId,
+          reason: input.reason, evidence: input.evidence, affectsCommitments: input.affectsCommitments, clientKey: `coordination:${messageId}` },
+          'coordination', actor, new Set(JSON.parse(conversation.project_ids as string) as string[]), at);
+        result = JSON.stringify({ workItemId: input.targetWorkItemId, relationId: relation.id });
       } else throw new DiscussionError(400, '不支持的协调动作');
       this.db.prepare("UPDATE coordination_actions SET status='done',result=? WHERE message_id=?").run(result, messageId);
       this.appendEvent('coordination.updated', { conversationId: message.conversation_id as string }, at);
@@ -1217,6 +1246,192 @@ export class TaskStore {
   /** 某状态的全部要求（例如「待我决定」读取待批准的改变方案），按收到的顺序 */
   listInstructionsByStatus(status: InstructionStatus): WorkItemInstruction[] {
     return (this.db.prepare('SELECT * FROM work_item_instructions WHERE status = ? ORDER BY created_at, rowid').all(status) as Row[]).map(toInstruction);
+  }
+
+  // —— 任务关系（PC-03）——
+
+  /**
+   * 登记任务关系：核对两端存在、在授权的项目内、不是同一个任务；depends_on 不能成环（连同旧 dependencies 一起算），
+   * 目标不能已完成或已停止。会改变目标、优先级或交付承诺的先等批准；其余直接生效。
+   * @param projects 允许的项目（总协调为对话授权的项目，管理员为核心配置的项目）
+   * @returns 关系，以及是否为本次新建（同幂等键返回原关系）
+   */
+  createRelation(input: NewRelation, origin: RelationOrigin, actor: string, projects: Iterable<string>): { relation: WorkItemRelation; created: boolean } {
+    const at = new Date(this.now()).toISOString();
+    let result!: { relation: WorkItemRelation; created: boolean };
+    this.transaction(() => { result = this.createRelationIn(input, origin, actor, new Set(projects), at); });
+    return result;
+  }
+
+  getRelation(id: string): WorkItemRelation | undefined {
+    const row = this.db.prepare('SELECT * FROM work_item_relations WHERE id = ?').get(id) as Row | undefined;
+    return row ? toRelation(row) : undefined;
+  }
+
+  /** 与某任务相关的全部关系（它是来源或目标），按登记顺序 */
+  listRelations(workItemId: string): WorkItemRelation[] {
+    return (this.db.prepare('SELECT * FROM work_item_relations WHERE source_work_item_id = ? OR target_work_item_id = ? ORDER BY created_at, rowid')
+      .all(workItemId, workItemId) as Row[]).map(toRelation);
+  }
+
+  /** 某状态的全部关系（「待我决定」读取等批准的关系） */
+  listRelationsByStatus(status: RelationStatus): WorkItemRelation[] {
+    return (this.db.prepare('SELECT * FROM work_item_relations WHERE status = ? ORDER BY created_at, rowid').all(status) as Row[]).map(toRelation);
+  }
+
+  /** 管理员批准或拒绝等决定的关系；批准后按生效时的状态处理（固定结论、已开始的目标走运行中纠正） */
+  decideRelation(id: string, decision: 'approved' | 'rejected', note: string | undefined, actor: string): WorkItemRelation {
+    const at = new Date(this.now()).toISOString();
+    this.transaction(() => {
+      const relation = this.getRelation(id);
+      if (!relation) throw new WorkItemControlError(404, '关系不存在');
+      if (relation.status !== 'awaiting_decision') throw new WorkItemControlError(409, '这条关系当前不需要决定，请刷新后查看');
+      this.updateRelation(id, { status: decision === 'approved' ? 'active' : 'rejected', decided_by: actor, decision_note: note ?? null }, at);
+      if (decision === 'approved') this.activateRelation(this.getRelation(id)!, actor, at);
+    });
+    return this.getRelation(id)!;
+  }
+
+  /**
+   * 移除关系：前置依赖不再阻止目标；已送达的资料不会从已执行的尝试里撤回（需要时给目标追加要求）。
+   */
+  removeRelation(id: string, reason: string, actor: string): WorkItemRelation {
+    const at = new Date(this.now()).toISOString();
+    this.transaction(() => {
+      const relation = this.getRelation(id);
+      if (!relation) throw new WorkItemControlError(404, '关系不存在');
+      if (relation.status === 'removed' || relation.status === 'rejected') throw new WorkItemControlError(409, '这条关系已不再生效');
+      this.updateRelation(id, { status: 'removed', removed_reason: `${reason}（${actor}）` }, at);
+    });
+    return this.getRelation(id)!;
+  }
+
+  private createRelationIn(input: NewRelation, origin: RelationOrigin, actor: string, projects: Set<string>, at: string): { relation: WorkItemRelation; created: boolean } {
+    if (input.clientKey) {
+      const existing = this.db.prepare('SELECT * FROM work_item_relations WHERE client_key = ?').get(input.clientKey) as Row | undefined;
+      if (existing) {
+        const relation = toRelation(existing);
+        if (relation.kind !== input.kind || relation.sourceWorkItemId !== input.sourceWorkItemId || relation.targetWorkItemId !== input.targetWorkItemId)
+          throw new WorkItemControlError(409, '相同发送键对应了不同的关系');
+        return { relation, created: false };
+      }
+    }
+    const source = this.getWorkItem(input.sourceWorkItemId);
+    const target = this.getWorkItem(input.targetWorkItemId);
+    if (!source || !target) throw new WorkItemControlError(404, '关系的来源或目标任务不存在');
+    // 引用不能突破项目边界：两端都必须在授权的项目内
+    if (!projects.has(source.projectId) || !projects.has(target.projectId)) throw new WorkItemControlError(403, '关系的来源或目标不在授权的项目内');
+    if (source.id === target.id) throw new WorkItemControlError(400, '任务不能与自己建立关系');
+    if (origin === 'coordination' && !input.evidence?.trim()) throw new WorkItemControlError(400, '总协调识别的关系必须附依据');
+    if (target.stoppedAt) throw new WorkItemControlError(409, '目标任务已停止，不能再建立关系');
+    if (target.status === 'completed') throw new WorkItemControlError(409, '目标任务已完成，不能再建立关系；需要时给它追加要求或另建任务');
+    if (this.db.prepare(`SELECT 1 FROM work_item_relations WHERE kind = ? AND source_work_item_id = ? AND target_work_item_id = ? AND status IN ('awaiting_decision', 'active')`)
+      .get(input.kind, source.id, target.id)) throw new WorkItemControlError(409, '已有相同的关系');
+    if (input.kind === 'depends_on' && this.waitsFor(source.id, target.id))
+      throw new WorkItemControlError(409, `会形成循环依赖：「${source.title}」已经（直接或间接）依赖「${target.title}」`);
+    const id = randomUUID();
+    this.db.prepare(`INSERT INTO work_item_relations (id, kind, source_work_item_id, target_work_item_id, reason, origin, evidence, actor, client_key, status, created_at, updated_at)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`).run(id, input.kind, source.id, target.id, input.reason, origin, input.evidence ?? null, actor,
+      input.clientKey ?? null, input.affectsCommitments ? 'awaiting_decision' : 'active', at, at);
+    const relation = this.getRelation(id)!;
+    this.appendEvent('work_item.relation', { relation }, at);
+    if (relation.status === 'active') this.activateRelation(relation, actor, at);
+    return { relation: this.getRelation(id)!, created: true };
+  }
+
+  /**
+   * 关系生效：资料关联在来源已完成时立即固定结论；前置依赖加给已经开始执行的目标时，经运行中纠正（PC-02）暂停、
+   * 确认旧执行退出后再按依赖等待——不能在后台改一条关系却让旧执行继续。必须在事务内调用
+   */
+  private activateRelation(relation: WorkItemRelation, actor: string, at: string): void {
+    if (relation.kind === 'context') return this.pinContextsFrom(relation.sourceWorkItemId, at);
+    const target = this.getWorkItem(relation.targetWorkItemId)!;
+    const source = this.getWorkItem(relation.sourceWorkItemId)!;
+    const started = this.listStageTasks(target.id).some(s => s.attempts > 0);
+    if (!started || target.pausedByInstruction || source.status === 'completed') return;
+    this.receiveInstructionIn(target.id, {
+      clientKey: `relation:${relation.id}`, expectedControlVersion: target.controlVersion, mode: 'constraint',
+      body: `新增前置任务「${source.title}」（项目 ${source.projectId}）：在它完成前暂停，完成后再按原要求继续。原因：${relation.reason}`,
+    }, actor, at);
+  }
+
+  /** from 是否（直接或经旧 dependencies / 前置关系间接）等待 to */
+  private waitsFor(from: string, to: string): boolean {
+    const seen = new Set<string>();
+    const stack = [from];
+    while (stack.length) {
+      const id = stack.pop()!;
+      if (id === to) return true;
+      if (seen.has(id)) continue;
+      seen.add(id);
+      stack.push(...(this.getWorkItem(id)?.dependencies ?? []));
+      for (const relation of this.activeRelations(id, 'depends_on', true)) stack.push(relation.sourceWorkItemId);
+    }
+    return false;
+  }
+
+  /** 以该任务为目标、仍生效的关系；includePending 时连等批准的也算（成环检查用） */
+  private activeRelations(targetId: string, kind: RelationKind, includePending = false): WorkItemRelation[] {
+    return (this.db.prepare(`SELECT * FROM work_item_relations WHERE target_work_item_id = ? AND kind = ? AND status IN (${includePending ? "'active', 'awaiting_decision'" : "'active'"}) ORDER BY created_at, rowid`)
+      .all(targetId, kind) as Row[]).map(toRelation);
+  }
+
+  /**
+   * 来源任务完成（或资料关联生效时来源已完成）：固定它的结论。目标还没载入时替换为新版本；
+   * 已载入时不替换，只标「来源已更新」，由管理员决定是否给目标追加要求。必须在事务内调用
+   */
+  private pinContextsFrom(sourceId: string, at: string): void {
+    const source = this.getWorkItem(sourceId)!;
+    if (source.status !== 'completed') return;
+    const final = this.listStageTasks(sourceId).filter(s => s.status === 'completed' && s.result).at(-1);
+    if (!final) return;
+    const conclusion = sourceConclusion({ projectId: source.projectId, title: source.title, stage: { id: final.id, stageKey: final.stageKey, attempts: final.attempts, result: final.result! },
+      ...(source.pullRequest ? { pullRequest: source.pullRequest } : {}) });
+    for (const row of this.db.prepare(`SELECT * FROM work_item_relations WHERE source_work_item_id = ? AND kind = 'context' AND status = 'active'`).all(sourceId) as Row[]) {
+      const relation = toRelation(row);
+      if (relation.pinned?.digest === conclusion.digest) continue;
+      if (relation.delivered) {
+        if (!relation.sourceChangedAt) this.updateRelation(relation.id, { source_changed_at: at }, at);
+        continue;
+      }
+      this.updateRelation(relation.id, { pinned_stage_id: final.id, pinned_attempt: final.attempts, pinned_digest: conclusion.digest, pinned_summary: conclusion.summary, pinned_at: at }, at);
+    }
+  }
+
+  /** 认领时送达已固定的资料，并在阶段上记下这次尝试的输入清单（输入版本 + 资料版本）。必须在事务内调用 */
+  private deliverContexts(stage: StageTask, inputRevision: number, at: string): void {
+    const contexts = this.activeRelations(stage.workItemId, 'context').filter(relation => relation.pinned);
+    for (const relation of contexts.filter(relation => !relation.delivered))
+      this.updateRelation(relation.id, { delivered_stage_id: stage.id, delivered_attempt: stage.attempts, delivered_input_revision: inputRevision, delivered_digest: relation.pinned!.digest, delivered_at: at }, at);
+    const manifest = { inputRevision, contexts: contexts.map(relation => ({ relationId: relation.id, sourceWorkItemId: relation.sourceWorkItemId,
+      sourceStageId: relation.pinned!.stageId, sourceAttempt: relation.pinned!.attempt, digest: relation.pinned!.digest })) };
+    this.db.prepare('UPDATE stage_tasks SET input_manifest = ? WHERE id = ?').run(JSON.stringify(manifest), stage.id);
+  }
+
+  /** 阶段完成时：结果里声明 CONTEXT_USED 的、确实送达给这次尝试的资料记为已采用。必须在事务内调用 */
+  private adoptContexts(stage: StageTask, result: string, at: string): void {
+    const declared = adoptedRelations(result);
+    if (!declared.size) return;
+    const manifest = this.inputManifest(stage.id);
+    for (const entry of manifest?.contexts ?? []) {
+      const line = declared.get(entry.relationId.toLowerCase());
+      const relation = line ? this.getRelation(entry.relationId) : undefined;
+      if (!relation || relation.adopted || relation.status !== 'active') continue;
+      this.updateRelation(relation.id, { adopted_stage_id: stage.id, adopted_attempt: stage.attempts, adopted_evidence: line!, adopted_at: at }, at);
+    }
+  }
+
+  /** 某阶段最近一次尝试的输入清单 */
+  inputManifest(stageId: string): { inputRevision: number; contexts: Array<{ relationId: string; sourceWorkItemId: string; sourceStageId: string; sourceAttempt: number; digest: string }> } | undefined {
+    const row = this.db.prepare('SELECT input_manifest FROM stage_tasks WHERE id = ?').get(stageId) as Row | undefined;
+    return row?.input_manifest ? JSON.parse(row.input_manifest as string) : undefined;
+  }
+
+  /** 更新关系的若干列并追加事件。必须在事务内调用 */
+  private updateRelation(id: string, fields: Record<string, string | number | null>, at: string): void {
+    const columns = Object.keys(fields);
+    this.db.prepare(`UPDATE work_item_relations SET ${columns.map(c => `${c} = ?`).join(', ')}, updated_at = ? WHERE id = ?`).run(...columns.map(c => fields[c]), at, id);
+    this.appendEvent('work_item.relation', { relation: this.getRelation(id)! }, at);
   }
 
   // —— 远端尝试的停止命令（PC-04）——
@@ -1502,6 +1717,7 @@ export class TaskStore {
       const at = new Date(now).toISOString();
       const stage = this.getStageTask(stageId)!;
       this.markInstructionsLoaded(stage, item.inputRevision, at);
+      this.deliverContexts(stage, item.inputRevision, at);
       this.appendEvent('stage_task.updated', { stageTask: stage, ...(route ? { route } : {}) }, at);
       const { changes: started } = this.db.prepare(`
         UPDATE work_items SET status = 'running', updated_at = ? WHERE id = ? AND status = 'pending'
@@ -2238,6 +2454,11 @@ export class TaskStore {
       if(!dependency||dependency.projectId!==item!.projectId)return '前置任务不存在或不属于此项目，请检查方案';
       if(dependency.status!=='completed')return `等待前置任务「${dependency.title}」${dependency.stoppedAt?'（已停止）':dependency.status==='failed'?'（失败，需先处理）':'完成'}`;
     }
+    // 任务关系的前置依赖（PC-03，可跨项目）：只认前置工作项完整完成，不认中间产物或「自称完成」
+    for (const relation of this.activeRelations(workItemId, 'depends_on')) {
+      const source = this.getWorkItem(relation.sourceWorkItemId)!;
+      if (source.status !== 'completed') return `等待前置任务「${source.title}」（项目 ${source.projectId}）${source.stoppedAt ? '：已停止，后置工作不会启动' : source.status === 'failed' ? '：已失败，后置工作不会启动' : '完成'}`;
+    }
     return undefined;
   }
 
@@ -2247,11 +2468,16 @@ export class TaskStore {
     this.transaction(() => {
       for (const stage of this.listReadyStages(projectId)) {
         const item = this.getWorkItem(stage.workItemId)!;
-        if (!item.dependencies?.length) continue;
+        const relations = this.activeRelations(item.id, 'depends_on');
+        if (!item.dependencies?.length && !relations.length) continue;
         const reason = this.dependencyReason(item.id);
-        const terminal = item.dependencies.some(id => {
+        // 前置失败或停止：后置转待人处理并写明原因，不启动错误的后置工作
+        const terminal = (item.dependencies ?? []).some(id => {
           const dependency = this.getWorkItem(id);
           return !dependency || dependency.projectId !== item.projectId || dependency.status === 'failed' || Boolean(dependency.stoppedAt);
+        }) || relations.some(relation => {
+          const source = this.getWorkItem(relation.sourceWorkItemId)!;
+          return source.status === 'failed' || Boolean(source.stoppedAt);
         });
         if (terminal) {
           this.db.prepare("UPDATE stage_tasks SET status='needs_attention', attention_reason=?, waiting_reason=NULL, updated_at=? WHERE id=? AND status='ready'").run(reason!, at, stage.id);
@@ -3057,6 +3283,7 @@ export class TaskStore {
         return;
       }
       if (outcome.followUp) this.applyFollowUp(stage, outcome.followUp, at);
+      if (outcome.result) this.adoptContexts(stage, outcome.result, at);
       this.unlockNext(stage, at);
       this.verifyInstructions(stage, at);
     });
@@ -3126,10 +3353,11 @@ export class TaskStore {
         json_extract(payload, '$.gate.workItemId'),
         json_extract(payload, '$.artifact.workItemId'),
         json_extract(payload, '$.candidate.workItemId'),
-        json_extract(payload, '$.instruction.workItemId')
-      ) = ?
+        json_extract(payload, '$.instruction.workItemId'),
+        json_extract(payload, '$.relation.targetWorkItemId')
+      ) = ? OR json_extract(payload, '$.relation.sourceWorkItemId') = ?
       ORDER BY seq DESC LIMIT ?
-    `).all(workItemId, limit) as Row[];
+    `).all(workItemId, workItemId, limit) as Row[];
     return rows.reverse().map(row => ({
       seq: row.seq as number,
       type: row.type as TaskEventType,
@@ -3195,6 +3423,8 @@ export class TaskStore {
     this.db.prepare(`UPDATE work_items SET status = ?, ended_at = ?, updated_at = ?,
       archived_at = CASE WHEN ? IS NULL THEN NULL ELSE archived_at END WHERE id = ?`).run(status, ended, at, ended, id);
     this.appendEvent('work_item.updated', { workItem: this.getWorkItem(id)! }, at);
+    // 任务完成即有了可交给其他任务的结论（PC-03）
+    if (status === 'completed') this.pinContextsFrom(id, at);
   }
 
   /** 管理员停止或拒绝导致的失败：记下停止时间与原因（清理据此关闭 PR、删除分支）。必须在事务内调用 */

@@ -16,6 +16,9 @@ export const CoordinationActionInput = z.discriminatedUnion('kind', [
   // PC-02：给授权项目里的任务补充执行要求，走运行中纠正（先阻挡、确认旧执行退出后再载入）
   z.object({ kind: z.literal('instruct'), workItemId: z.string(), expectedControlVersion: z.number().int().positive(),
     body: z.string().trim().min(1).max(20000), mode: z.enum(['constraint', 'replan']).default('constraint') }),
+  // PC-03：在授权项目的两个任务之间登记资料关联或前置依赖，必须附依据
+  z.object({ kind: z.literal('relate'), relationKind: z.enum(['context', 'depends_on']), sourceWorkItemId: z.string(), targetWorkItemId: z.string(),
+    reason: z.string().trim().min(1).max(2000), evidence: z.string().trim().min(1).max(4000), affectsCommitments: z.boolean().default(false) }),
 ]);
 export type CoordinationAction = z.infer<typeof CoordinationActionInput>;
 export interface CoordinationConversation extends z.infer<typeof CoordinationConversationInput> { id: string; createdAt: string }

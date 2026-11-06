@@ -260,3 +260,25 @@ test('delegated instruct corrects an authorized running task once; discuss and o
  await h.service.stop();h.service.start();await h.service.idle();
  assert.equal(h.store.listInstructions(item.id).length,1);assert.equal(calls,2);
 });
+
+test('delegated relate links authorized tasks once, requires evidence, and cannot reach unauthorized projects', async t => {
+ let h,calls=0;h=fixture(t,async r=>{calls++;
+  const [a1,a2]=h.store.listWorkItems('a');const b=h.store.listWorkItems('b')[0];
+  if(!r.tools.some(t=>t.name==='relate'))return '只讨论';
+  await assert.rejects(r.execute('relate',{relationKind:'depends_on',sourceWorkItemId:b.id,targetWorkItemId:a1.id,reason:'r',evidence:'e',affectsCommitments:false}),/授权项目/);
+  await assert.rejects(r.execute('relate',{relationKind:'depends_on',sourceWorkItemId:a1.id,targetWorkItemId:a2.id,reason:'r',evidence:'',affectsCommitments:false}));
+  const result=JSON.parse(await r.execute('relate',{relationKind:'depends_on',sourceWorkItemId:a1.id,targetWorkItemId:a2.id,reason:'先迁移数据',evidence:'a2 读取 a1 新增的表',affectsCommitments:false}));
+  assert.ok(result.relationId);return '已登记前置依赖';
+ });
+ const a1=h.store.createWorkItem({projectId:'a',template:'standalone-test',title:'迁移',goal:'g'});
+ const a2=h.store.createWorkItem({projectId:'a',template:'standalone-test',title:'使用',goal:'g'});
+ h.store.createWorkItem({projectId:'b',title:'private-b',goal:'secret'});
+ h.service.start();h.post('看看关系','discuss');const m=h.post('a2 依赖 a1','delegate');await h.service.idle();
+ const [relation]=h.store.listRelations(a2.id);
+ assert.equal(relation.origin,'coordination');assert.equal(relation.clientKey,`coordination:${m.id}`);assert.equal(relation.evidence,'a2 读取 a1 新增的表');
+ assert.match(h.store.dependencyReason(a2.id),/等待前置任务「迁移」/);
+ CoordinationSnapshotSchema.parse(h.service.history(h.c.id));
+ h.db.prepare("UPDATE coordination_messages SET status='queued' WHERE id=?").run(m.id);
+ await h.service.stop();h.service.start();await h.service.idle();
+ assert.equal(h.store.listRelations(a2.id).length,1);assert.equal(calls,2);
+});
