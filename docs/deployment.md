@@ -1,0 +1,59 @@
+# 部署到常开服务器
+
+把任务中心核心放到一台常开的主机上：关掉偃师、让个人电脑休眠，服务器上的任务照常推进；偃师和远端机器通过加密连接访问它。仍是单核心、SQLite，不需要多核心或 Kubernetes（PC-06，设计见 `docs/superpowers/specs/2026-11-04-personal-development-coordinator-design.md` 第 9 节）。
+
+## 准备
+
+- **主机**：Linux（例如 Ubuntu 22.04），Node 22+、pnpm、git、Docker；一个专用用户 `agent-os`，加入 `docker` 组。
+- **持久磁盘**：配置里的 `dataDir`（数据库、日志、尝试记录、仓库镜像、worktree、恢复现场）必须在持久磁盘上，不能落在会随容器或实例销毁的临时层。备份目录（默认 `/var/backups/agent-os`）最好在另一块盘或同步到别处。
+- **网络**：默认走私有网络（例如 Tailscale）或受控的 TLS 入口，不无认证地暴露服务。
+  - 核心的 `listen.host` 不是本机地址时必须配 `listen.tls`；
+  - 开 Worker 入口（`workerEntry`）同样必须配 TLS，`publicUrl` 填远端机器实际访问的地址；
+  - 偃师连接时填 HTTPS 地址。偃师用 macOS 系统的证书校验，界面里没有单独的信任设置：用内部 CA 签发的证书时，要先把 CA 加进钥匙串并设为信任；更省事的是用私有网络自带的受信任证书（例如 Tailscale 的 HTTPS 证书）。
+- **凭证**：模型 Key、GitHub App 私钥、飞书凭证只放在 `/opt/agent-os/.env`（0600，只有 `agent-os` 可读）；配置文件里只写环境变量名（D25：只用 API Key 或中转 Key，不用账号登录）。
+- **Worker 镜像**：`pnpm center:worker-image`。
+
+保留的既有决定：D21（用量只统计、不限额）、D22（飞书入站的权限边界）、D24（远端机器隔离执行）、D25（Key 接入方式）。
+
+## 安装
+
+```bash
+sudo mkdir -p /opt/agent-os && sudo chown agent-os: /opt/agent-os
+sudo -u agent-os git clone <仓库地址> /opt/agent-os && cd /opt/agent-os
+sudo -u agent-os pnpm install --frozen-lockfile
+sudo -u agent-os pnpm center:worker-image
+# 写 config/task-center.json 与 .env（见上文），然后：
+sudo cp deploy/systemd/agent-os-*.service deploy/systemd/agent-os-*.timer /etc/systemd/system/
+sudo systemctl daemon-reload
+sudo systemctl enable --now agent-os-core.service agent-os-backup.timer agent-os-health.timer
+journalctl -u agent-os-core -f   # 首次启动会打印一次管理员令牌
+```
+
+单元文件里的路径（`/opt/agent-os`、`/var/lib/agent-os-worker`、`/var/backups/agent-os`）按实际部署修改。
+
+- `agent-os-core.service`：核心；异常退出由 systemd 重启，核心按数据库恢复（单核心锁保证不会有第二个写入者）。
+- `agent-os-backup.timer`：每天 03:30 `pnpm center:backup --root /var/backups/agent-os --keep 14`。
+- `agent-os-health.timer`：每 5 分钟 `pnpm center:health`；核心健康有问题时退出码为 1（journal 里可见、可接入告警），不做自动修复。
+- `agent-os-worker.service`：远端机器上的 Worker 守护进程（先 `pnpm worker join`）。与核心在同一台主机时换一套网络、网关名与端口，见 [远端机器](remote-workers.md)。
+
+## 运维命令
+
+- `pnpm center:health`：分开报告核心健康（接口、单核心锁心跳、数据库快速检查、磁盘、最近一次每日快照）、任务进展（执行中、过期未核对的认领）与待人工决定（门禁、越界请求、澄清、改变方案、关系安排、待人处理）。
+- `pnpm center:backup [--out <新目录> | --root <目录> --keep <份数>] [--with-data]`：数据库 `VACUUM INTO` 一致副本 + 完整性检查，写 `manifest.json`；`--with-data` 把执行资料（不含数据库与旧快照）打包，迁移时先停核心再用。备份文件 0600。
+- `pnpm center:migrate record | check-stopped | changes-since --at <时间>`：见下文。
+
+## 从现有核心迁移
+
+1. **记录现状**（旧核心可以在运行）：`pnpm center:migrate record --out migrate-record.json`。记下运行版本与路径、数据库版本、活动任务与阶段、运行中的 Worker 容器、待决定事项、最新事件序号。
+2. **停止旧核心写入**：停掉旧核心（服务管理器或 Ctrl+C），然后 `pnpm center:migrate check-stopped`；它确认锁的持有进程已退出，仍在运行时拒绝继续。还有运行中的 Worker 容器时会提示：新核心启动后按记录接回或核对；整机搬迁时请等它们结束。
+3. **一致性备份**：`pnpm center:backup --out <新目录> --with-data`。
+4. **在新主机恢复**：把备份的 `task-center.db` 放到新 `dataDir`，解开 `data.tar.gz`；同步 `.env` 与配置（`workspaceDir` 等本机路径要按新主机调整，或改用自动克隆）。
+5. **启动并验证**：启动新核心（它会按需前向迁移数据库，迁移前自动备份），`pnpm center:health` 全部正常、`pnpm acceptance:audit` 没有错误、活动任务与记录一致后，再把偃师切到新地址。记下切换时间。
+6. **旧核心保持停止**，不要两边同时写。
+
+### 回退
+
+数据库只能前向迁移，旧版本代码打不开新版本的数据库；切换后新产生的任务与决定也不能被旧数据库覆盖。
+
+- **新版本代码有问题、数据没问题**：在新数据库上换回上一个能读它的版本（同一数据库版本或更新），不要还原旧数据库。
+- **必须回到旧核心**：先在新核心上 `pnpm center:migrate changes-since --at <切换时间>`，列出切换后新增或变化的工作项、门禁与越界请求决定、澄清回答、追加的要求、任务关系、总协调消息与外部操作；再用迁移前的备份恢复旧核心，按清单人工补回（重新发布、重新决定）。已经发生在代码平台上的推送、PR、合并、发布不能撤回，按外部操作记录核对。

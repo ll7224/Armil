@@ -8,6 +8,7 @@
  * 默认不调用模型；加 --probe 时用配置里的上游与 .env 里的 Key，对每个项目的 Agent 用到的模型各发一个最小请求
  * （只要 1 个 token 左右的输出），核对鉴权、模型名与响应里的用量字段。这几次调用直连上游、不经代理，不记入用量账本。
  * 有 ✗ 时退出码为 1。
+ * --pc06：个人研发协调代理的服务器验收（PC-06）——协调 Agent、TLS 监听、Worker 入口与三个验收仓库缺一项即为 ✗；不加时只提示。
  */
 import { AgentRegistry } from '../../src/task-center/agents.js';
 import { githubCodeHostFromEnv } from '../../src/task-center/code-host.js';
@@ -73,6 +74,24 @@ for (const [project, capabilities] of needs) {
     else if (eligible.length) fail(agents.connectionUnavailable(eligible[0])!);
     else fail(`项目 ${project.id} 没有能承担「${capability}」的 Agent`);
   }
+}
+
+// 个人研发协调代理（PC-06）：总协调、跨机器纠正与三个验收仓库
+{
+  const strict = process.argv.includes('--pc06');
+  const need = (message: string) => (strict ? fail(message) : warn(message));
+  const coordinators = config.agents.filter(agent => agent.capabilities.length === 1 && agent.capabilities[0] === 'coordinate');
+  const usable = coordinators.filter(agent => agent.engine === 'direct' && agent.connectionId && !agents.connectionUnavailable(agent));
+  if (usable.length) ok(`协调 Agent：${usable.map(agent => `${agent.id}（连接 ${agent.connectionId}）`).join('、')}`);
+  else need(coordinators.length ? `协调 Agent ${coordinators[0].id} 不可用：${agents.connectionUnavailable(coordinators[0]) ?? '需要 direct 引擎与独立连接'}` : '没有独立承担 coordinate 能力的 direct Agent（总协调不可用）');
+  const local = ['127.0.0.1', 'localhost', '::1'].includes(config.listen.host);
+  if (local) need(`核心只监听本机 ${config.listen.host}:${config.listen.port}：偃师与远端机器从别的主机连不上（常开服务器需要私有网络或 TLS 监听）`);
+  else ok(`核心监听 ${config.listen.host}:${config.listen.port}${config.listen.tls ? '，已配 TLS' : ''}`);
+  if (config.workerEntry) ok(`Worker 入口：${config.workerEntry.host}:${config.workerEntry.port}${config.workerEntry.tls ? '，已配 TLS' : ''}`);
+  else need('没有配置 Worker 入口（workerEntry）：远端纠正与机器绑定无法验收');
+  const withRepository = config.projects.filter(project => project.repository);
+  if (withRepository.length >= 3) ok(`配置了代码仓库的项目 ${withRepository.length} 个：${withRepository.map(project => project.id).join('、')}`);
+  else need(`配置了代码仓库的项目只有 ${withRepository.length} 个，三项目六任务需要 3 个（例如 sandbox-a、sandbox-b、sandbox-c）`);
 }
 
 // Docker Worker

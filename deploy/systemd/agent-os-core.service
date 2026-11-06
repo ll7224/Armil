@@ -1,0 +1,32 @@
+# 任务中心核心（PC-06）：常开服务器上用 systemd 管理进程重启；核心按数据库恢复（单核心锁 + SQLite）。
+# 安装：sudo cp deploy/systemd/agent-os-*.{service,timer} /etc/systemd/system/ && sudo systemctl daemon-reload
+#       sudo systemctl enable --now agent-os-core.service
+# 路径按实际部署修改：代码在 /opt/agent-os，数据目录（config 里的 dataDir）必须在持久磁盘上。
+[Unit]
+Description=Agent OS 任务中心核心
+After=network-online.target docker.service
+Wants=network-online.target
+Requires=docker.service
+
+[Service]
+Type=simple
+User=agent-os
+Group=agent-os
+# 需要调用 Docker 启动 Worker 容器
+SupplementaryGroups=docker
+WorkingDirectory=/opt/agent-os
+# 凭证只放 .env（0600，只有 agent-os 可读）；配置文件里只写环境变量名
+EnvironmentFile=/opt/agent-os/.env
+Environment=NODE_ENV=production TASK_CENTER_CONFIG=/opt/agent-os/config/task-center.json
+ExecStart=/usr/bin/env pnpm start:center
+# 核心收到 SIGTERM 后按相反顺序停止：停调度、脱离运行中的容器（下次启动接回）
+KillSignal=SIGTERM
+TimeoutStopSec=60
+Restart=on-failure
+RestartSec=5
+# 进程异常退出后由 systemd 重启；不要配置会抢锁的第二个实例
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=multi-user.target

@@ -15,7 +15,9 @@
 - `pnpm desktop:build` 的签名（`scripts/desktop-build.sh`，#138）：登录钥匙串里有「Apple Development」证书（免费 Apple ID 在 Xcode → 设置 → Accounts → Manage Certificates → + → Apple Development 生成）时按指纹用它签名，钥匙串按团队 ID 认偃师，重新构建后不再要求授权；没有时 ad-hoc 签名并提示；`APPLE_SIGNING_IDENTITY` 可覆盖
 - `pnpm build`（TypeScript 编译）
 - `pnpm probe:cli`（CLI 事件流解析与时间线探针）
-- `pnpm acceptance:preflight` / `acceptance:fault` / `acceptance:audit`（首期端到端验收：前置条件自检、在指定节点杀核心或容器、事后核对重复推送 / 发布与双重认领；手册见 `docs/acceptance/2026-10-23-first-phase.md`）
+- `pnpm acceptance:preflight` / `acceptance:fault` / `acceptance:audit`（首期端到端验收：前置条件自检、在指定节点杀核心或容器、事后核对重复推送 / 发布与双重认领；手册见 `docs/acceptance/2026-10-23-first-phase.md`；PC-06 起 `fault` 增加纠正 / 协调动作 / 远端停止的节点，`audit` 增加纠正、远端停止回执与协调动作幂等的核对）
+- `pnpm acceptance:interventions`（介入记录：催办、人工转述、必要审批、失败介入的次数与出处，另报协调调用开销；只读）
+- `pnpm center:health` / `center:backup` / `center:migrate`（运维：分开报告核心健康 / 任务进展 / 待人工决定；数据库一致性备份；迁移的记录、确认停写与切换后变化清单；systemd 单元在 `deploy/systemd/`，说明见 `docs/deployment.md`，PC-06 验收手册见 `docs/acceptance/pc06-runbook.md`）
 
 ## 模块地图（按职责清晰分层）
 
