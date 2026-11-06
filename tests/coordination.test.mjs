@@ -263,7 +263,8 @@ test('delegated instruct corrects an authorized running task once; discuss and o
 
 test('delegated relate links authorized tasks once, requires evidence, and cannot reach unauthorized projects', async t => {
  let h,calls=0;h=fixture(t,async r=>{calls++;
-  const [a1,a2]=h.store.listWorkItems('a');const b=h.store.listWorkItems('b')[0];
+  // 按标题取：同一毫秒创建的任务按随机 id 排序，不能按列表顺序取
+  const byTitle=title=>h.store.listWorkItems('a').find(w=>w.title===title);const a1=byTitle('迁移'),a2=byTitle('使用');const b=h.store.listWorkItems('b')[0];
   if(!r.tools.some(t=>t.name==='relate'))return '只讨论';
   await assert.rejects(r.execute('relate',{relationKind:'depends_on',sourceWorkItemId:b.id,targetWorkItemId:a1.id,reason:'r',evidence:'e',affectsCommitments:false}),/授权项目/);
   await assert.rejects(r.execute('relate',{relationKind:'depends_on',sourceWorkItemId:a1.id,targetWorkItemId:a2.id,reason:'r',evidence:'',affectsCommitments:false}));

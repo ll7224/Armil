@@ -1,11 +1,47 @@
 import type { CoreClient } from '../api.js';
-import type { CoordinationIndex, CoordinationSnapshot } from '../coordination.js';
+import { isFollowupMessage, LABEL_NAMES, type CoordinationFollowup, type CoordinationIndex, type CoordinationLabel, type CoordinationMessage, type CoordinationSnapshot, type CoordinationStatus } from '../coordination.js';
 import { esc } from './dom.js';
+
+/**
+ * 协调运行状态（PC-05）：是否暂停（暂停只停协调，不停任务中心与 Worker）、正在处理、排队数量、失败的跟进（可重试）。
+ * 旧核心没有状态接口时返回空串。
+ */
+export function coordinationStatusHtml(status: CoordinationStatus | undefined): string {
+  if (!status) return '';
+  const processing = status.processing ? `正在处理：${status.processing.kind === 'message' ? '你的消息' : '后台跟进'}` : '空闲';
+  const head = status.paused
+    ? `<p class="coordination-state is-paused"><strong>协调已暂停</strong>${status.paused.reason ? `：${esc(status.paused.reason)}` : ''}。不调用协调模型、不往对话回流；你的消息照常排队，任务中心与 Worker 照常运行。</p>
+       <button type="button" class="btn-ink" data-coordination-resume>恢复协调</button>`
+    : `<p class="coordination-state"><strong>协调运行中</strong> · ${esc(processing)}</p>
+       <button type="button" class="btn-ghost" data-coordination-pause>暂停协调</button>`;
+  const queued = status.queued.messages || status.queued.followups ? `<p class="setup-note">排队：${status.queued.messages} 条消息 · ${status.queued.followups} 条后台跟进${status.paused ? '（恢复后处理）' : ''}</p>` : '';
+  const failed = status.failed.followups.map(f => `<div class="coordination-failed"><span>后台跟进失败：${esc(f.error ?? '原因未知')}</span><button type="button" class="btn-ghost" data-coordination-followup-retry="${esc(f.id)}">重试</button></div>`).join('');
+  const failedMessages = status.failed.messages.length ? `<p class="setup-note">${status.failed.messages.length} 条消息处理失败，在原对话里重试。</p>` : '';
+  return `<section class="coordination-status" aria-label="协调状态">${head}${queued}${failed}${failedMessages}</section>`;
+}
+
+/**
+ * 你发出的消息的介入标注：显示当前标签（自动推断的注明「自动」），可以改成其他标签或清除；不要求每句都标。
+ */
+export function labelSelectHtml(message: Pick<CoordinationMessage, 'id' | 'role' | 'label' | 'labelSource'>): string {
+  if (message.role !== 'admin') return '';
+  const options = (Object.keys(LABEL_NAMES) as CoordinationLabel[]).map(label => `<option value="${label}"${message.label === label ? ' selected' : ''}>${LABEL_NAMES[label]}${message.label === label && message.labelSource === 'auto' ? '（自动）' : ''}</option>`).join('');
+  return `<label class="coordination-label"><span>标注</span><select data-coordination-label="${esc(message.id)}"><option value=""${message.label ? '' : ' selected'}>未标注</option>${options}</select></label>`;
+}
+
+/** 后台跟进的计数说明：完成、合并与失败分开说 */
+export function followupSummary(followups: CoordinationFollowup[]): string {
+  if (!followups.length) return '';
+  const count = (status: CoordinationFollowup['status']) => followups.filter(f => f.status === status).length;
+  return `后台跟进 ${followups.length} 条：完成 ${count('done')}，合并 ${count('merged')}，失败 ${count('failed')}，排队 ${count('queued') + count('processing')}`;
+}
 
 /** Separate editor lifetime from SSE refreshes so an incoming result cannot erase a draft. */
 export class CoordinationUi {
   private index?: CoordinationIndex;
   private data?: CoordinationSnapshot;
+  private status?: CoordinationStatus;
+  private followups: CoordinationFollowup[] = [];
   private id?:string;
   private list?:HTMLElement;
   private pane?:HTMLElement;
@@ -24,7 +60,10 @@ export class CoordinationUi {
     const version=++this.generation;
     try {
       const index=await this.client.coordinationIndex();
+      // 状态与跟进是 PC-05 的接口；旧核心没有时不显示
+      const status=await Promise.resolve().then(()=>this.client.coordinationStatus()).catch(()=>undefined);
       const selectedId=this.id;
+      const followups=selectedId ? await Promise.resolve().then(()=>this.client.coordinationFollowups(selectedId)).then(r=>r.followups,()=>[]) : [];
       let data=selectedId ? await this.client.coordinationHistory(selectedId) : undefined;
       const oldest=this.data?.conversation.id===selectedId ? this.data?.messages[0]?.seq : undefined;
       // Re-fetch the loaded range: reconnect may have inserted more than one page,
@@ -37,7 +76,7 @@ export class CoordinationUi {
         }
       }
       if(version!==this.generation)return;
-      this.index=index;this.error='';
+      this.index=index;this.error='';this.status=status;this.followups=followups;
       if(data)this.data=data;
       this.renderList();
       if(this.pane?.querySelector('[data-coordination-log]')&&this.data) this.renderLog();
@@ -50,7 +89,11 @@ export class CoordinationUi {
   }
   private renderList() {
     if(!this.list)return;
-    this.list.innerHTML=`<button type="button" class="btn-ink" data-coordination-new>新建协调对话</button>${this.error?`<p class="form-error" role="alert">${esc(this.error)}</p>`:''}<div class="coordination-list">${this.index?.conversations.map(c=>`<button type="button" class="setup-row${c.id===this.id?' is-active':''}" data-coordination-open="${esc(c.id)}"><span class="setup-row-name">${esc(c.title)}</span><span class="setup-row-detail">${c.projectIds.length} 个项目 · ${esc(c.agentId)}</span></button>`).join('')??'<p class="empty-text">正在读取对话…</p>'}</div>`;
+    this.list.innerHTML=`${coordinationStatusHtml(this.status)}<button type="button" class="btn-ink" data-coordination-new>新建协调对话</button>${this.error?`<p class="form-error" role="alert">${esc(this.error)}</p>`:''}<div class="coordination-list">${this.index?.conversations.map(c=>`<button type="button" class="setup-row${c.id===this.id?' is-active':''}" data-coordination-open="${esc(c.id)}"><span class="setup-row-name">${esc(c.title)}</span><span class="setup-row-detail">${c.projectIds.length} 个项目 · ${esc(c.agentId)}</span></button>`).join('')??'<p class="empty-text">正在读取对话…</p>'}</div>`;
+    // 暂停 / 恢复走确定性接口，不经过协调模型排队
+    this.list.querySelector('[data-coordination-pause]')?.addEventListener('click',async()=>{try{this.status=await this.client.coordinationPause();this.renderList();}catch(e){this.error=(e as Error).message;this.renderList();}});
+    this.list.querySelector('[data-coordination-resume]')?.addEventListener('click',async()=>{try{this.status=await this.client.coordinationResume();await this.refresh();}catch(e){this.error=(e as Error).message;this.renderList();}});
+    this.list.querySelectorAll<HTMLElement>('[data-coordination-followup-retry]').forEach(b=>b.addEventListener('click',async()=>{try{await this.client.coordinationRetryFollowup(b.dataset.coordinationFollowupRetry!);await this.refresh();}catch(e){this.error=(e as Error).message;this.renderList();}}));
     this.list.querySelector('[data-coordination-new]')?.addEventListener('click',()=>{this.save();this.generation++;this.id=undefined;this.data=undefined;this.renderPane();this.selected();});
     this.list.querySelectorAll<HTMLElement>('[data-coordination-open]').forEach(el=>el.addEventListener('click',()=>{this.save();this.id=el.dataset.coordinationOpen;this.data=undefined;this.renderPane();this.selected();void this.refresh();}));
   }
@@ -84,8 +127,12 @@ export class CoordinationUi {
   private renderLog() {
     const log=this.pane?.querySelector<HTMLElement>('[data-coordination-log]');if(!log||!this.data)return;
     const status={queued:'已收到 · 排队中',processing:'正在处理',replied:'已处理',failed:'处理失败'};
-    log.innerHTML=`${this.data.nextBefore?'<button type="button" class="btn-ghost" data-coordination-older>加载更早消息</button>':''}${this.data.messages.map(m=>`<article class="coordination-message"><div class="coordination-meta"><strong>${m.role==='admin'?'你':m.role==='system'?'任务中心':'协调 Agent'}</strong><span>${m.role==='admin'?status[m.status]:new Date(m.createdAt).toLocaleTimeString('zh-CN',{hour:'2-digit',minute:'2-digit'})}</span></div><div class="coordination-body">${esc(m.body)}</div>${m.status==='failed'&&m.error?`<p class="form-error">${esc(m.error)}</p><button type="button" class="btn-ghost" data-coordination-retry="${esc(m.id)}">重试本条消息</button>`:''}</article>`).join('')||'<p class="empty-text">对话已就绪。可以先讨论安排，或选择“委托任务”开始一件工作。</p>'}<div class="coordination-linked">${this.data.workItems.map(w=>`<button type="button" class="setup-row" data-coordination-task="${esc(w.id)}"><span class="setup-row-name">${esc(w.title)}</span><span class="setup-row-detail">${({pending:'待开始',running:'执行中',needs_attention:'待我决定',completed:'已完成',failed:'已失败'} as Record<string,string>)[w.status]}</span></button>`).join('')}${this.data.actions.filter(a=>a.result?.planId).map(a=>'<p>已提交待审项目方案，请到「待我决定」审核。</p>').join('')}</div>`;
+    log.innerHTML=`${this.data.nextBefore?'<button type="button" class="btn-ghost" data-coordination-older>加载更早消息</button>':''}${followupSummary(this.followups)?`<p class="setup-note">${esc(followupSummary(this.followups))}</p>`:''}${this.data.messages.map(m=>`<article class="coordination-message${isFollowupMessage(m)?' is-followup':''}"><div class="coordination-meta"><strong>${m.role==='admin'?'你':m.role==='system'?'任务中心':isFollowupMessage(m)?'协调 Agent · 跟进':'协调 Agent'}</strong><span>${m.role==='admin'?status[m.status]:new Date(m.createdAt).toLocaleTimeString('zh-CN',{hour:'2-digit',minute:'2-digit'})}</span></div><div class="coordination-body">${esc(isFollowupMessage(m)?m.body.slice('【跟进】'.length):m.body)}</div>${labelSelectHtml(m)}${m.status==='failed'&&m.error?`<p class="form-error">${esc(m.error)}</p><button type="button" class="btn-ghost" data-coordination-retry="${esc(m.id)}">重试本条消息</button>`:''}</article>`).join('')||'<p class="empty-text">对话已就绪。可以先讨论安排，或选择“委托任务”开始一件工作。</p>'}<div class="coordination-linked">${this.data.workItems.map(w=>`<button type="button" class="setup-row" data-coordination-task="${esc(w.id)}"><span class="setup-row-name">${esc(w.title)}</span><span class="setup-row-detail">${({pending:'待开始',running:'执行中',needs_attention:'待我决定',completed:'已完成',failed:'已失败'} as Record<string,string>)[w.status]}</span></button>`).join('')}${this.data.actions.filter(a=>a.result?.planId).map(a=>'<p>已提交待审项目方案，请到「待我决定」审核。</p>').join('')}</div>`;
     log.querySelectorAll<HTMLElement>('[data-coordination-task]').forEach(b=>b.addEventListener('click',()=>this.openTask(b.dataset.coordinationTask!)));
+    log.querySelectorAll<HTMLSelectElement>('[data-coordination-label]').forEach(select=>select.addEventListener('change',async()=>{
+      try{await this.client.coordinationLabel(this.id!,select.dataset.coordinationLabel!,(select.value||null) as CoordinationLabel|null);await this.refresh();}
+      catch(e){this.error=(e as Error).message;this.renderList();}
+    }));
     log.querySelectorAll<HTMLElement>('[data-coordination-retry]').forEach(b=>b.addEventListener('click',async()=>{try{await this.client.coordinationRetry(this.id!,b.dataset.coordinationRetry!);await this.refresh();}catch(e){this.error=(e as Error).message;this.renderList();}}));
     log.querySelector('[data-coordination-older]')?.addEventListener('click',async()=>{const id=this.id;try{const old=await this.client.coordinationHistory(id!,this.data!.nextBefore!);if(this.id!==id)return;const ids=new Set(this.data!.messages.map(m=>m.id));this.data={...this.data!,messages:[...old.messages.filter(m=>!ids.has(m.id)),...this.data!.messages],nextBefore:old.nextBefore};this.renderLog();}catch(e){this.error=(e as Error).message;this.renderList();}});
   }
