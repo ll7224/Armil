@@ -939,6 +939,29 @@ export const MIGRATIONS: ReadonlyArray<{ version: number; sql: string }> = [
       ALTER TABLE stage_tasks ADD COLUMN input_revision INTEGER;
       ALTER TABLE stage_tasks ADD COLUMN control_version INTEGER;
   ` },
+  // PC-04（#145）：远端尝试的运行中纠正。停止命令持久化，守护进程确认容器停止后回执；
+  // 回执只确认「这台机器上的这次尝试已停止」，与结果上传走不同的路径，不会让作废的结果重新有效
+  { version: 35, sql: `
+      CREATE TABLE remote_stop_requests (
+        -- 尝试标识（阶段 id + 尝试号），与指派给守护进程的 key 相同
+        attempt_key TEXT PRIMARY KEY,
+        machine_id TEXT NOT NULL,
+        project_id TEXT NOT NULL,
+        work_item_id TEXT NOT NULL REFERENCES work_items(id),
+        stage_id TEXT NOT NULL,
+        attempt INTEGER NOT NULL,
+        -- 发出停止命令时工作项的控制版本；回执必须带同一版本
+        control_version INTEGER NOT NULL,
+        reason TEXT NOT NULL,
+        requested_at TEXT NOT NULL,
+        confirmed_at TEXT,
+        -- 回执（JSON）：未提交文件是否保留、保留在那台机器上的位置、分支头
+        receipt TEXT
+      );
+      CREATE INDEX remote_stop_requests_machine ON remote_stop_requests (machine_id, confirmed_at);
+      -- 旧执行实际停在哪里：远端未提交的文件留在那台机器上，不是核心副本
+      ALTER TABLE work_item_instructions ADD COLUMN exit_location TEXT;
+  ` },
 ];
 
 /** 当前代码期望的结构版本 */

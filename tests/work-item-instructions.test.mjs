@@ -324,13 +324,16 @@ test('an approved replan is loaded with its own input revision', async t => {
   assert.ok(c.executor.calls[0].briefing.some(line => line.includes('第 2 版：改测 API')));
 });
 
-test('remote attempts cannot be confirmed as exited for a correction until PC-04', async () => {
-  const remote = { isRemoteAttempt: async () => true, ensureStopped: async () => {} };
+test('remote attempts are confirmed by the remote executor with the correction purpose, never by the local one', async () => {
+  // PC-04：远端尝试的退出确认交给远端执行器（等守护进程回执），用途原样传过去
+  const purposes = [];
+  const remote = { isRemoteAttempt: async () => true, ensureStopped: async (_stage, _agent, purpose) => { purposes.push(purpose); } };
   const local = { ensureStopped: async () => { throw new Error('should not reach local'); } };
   const placed = new PlacedCliExecutor(local, remote);
   const stage = { id: 's', attempts: 1 };
-  await assert.rejects(placed.ensureStopped(stage, undefined, 'instruction'), /PC-04/);
+  await placed.ensureStopped(stage, undefined, 'instruction');
   await placed.ensureStopped(stage, undefined, 'control');
+  assert.deepEqual(purposes, ['instruction', 'control']);
 });
 
 test('stopping a task while a correction is pending supersedes its open instructions', t => {

@@ -69,16 +69,23 @@ test('token binding: a remote attempt token only works through that machine tunn
   assert.equal(access.resolve(remoteToken, via(50001)), undefined);
 });
 
-/** 不需要 Docker 的容器替身：在 worktree 里提交一个文件、输出 Claude 的结果行；hang 时一直等到被中止 */
-function fakeRunner({ hang = false, file = 'export.js' } = {}) {
+/**
+ * 不需要 Docker 的容器替身：在 worktree 里提交一个文件、输出 Claude 的结果行；hang 时一直等到被中止。
+ * receipts 为 false 时模拟不支持停止回执的旧守护进程；scratch 为挂起前留下的未提交文件。
+ */
+function fakeRunner({ hang = false, file = 'export.js', receipts = true, scratch } = {}) {
   const runs = [];
-  return {
+  const runner = {
     runs,
+    /** 确认过停止的尝试；stopFailure 设置时模拟 Docker 查询失败 */
+    stopped: [],
+    stopFailure: undefined,
     async check() { return undefined; },
     async run({ name, spec, mirror, worktree, onLine, signal }) {
       runs.push({ name, spec, mirror, worktree });
       onLine({ stream: 'stdout', text: JSON.stringify({ type: 'system', subtype: 'init', session_id: 's' }) });
-      if (hang) {
+      if (hang && scratch && runs.length === 1) writeFileSync(join(worktree, scratch), '还没提交的草稿\n');
+      if (hang && runs.length === 1) {
         await new Promise((_resolve, reject) => {
           if (signal.aborted) return reject(new Error('aborted'));
           signal.addEventListener('abort', () => reject(new Error('aborted')), { once: true });
@@ -92,6 +99,8 @@ function fakeRunner({ hang = false, file = 'export.js' } = {}) {
       return 0;
     },
   };
+  if (receipts) runner.ensureStopped = async key => { if (runner.stopFailure) throw new Error(runner.stopFailure); runner.stopped.push(key); };
+  return runner;
 }
 
 async function harness(t, { leaseMs = 3_000, localReady = false } = {}) {
@@ -377,4 +386,145 @@ test('desktop machines page: states read clearly, revoked machines are separated
   assert.deepEqual(readMachineForm(fake({ name: ' 机房 ', maxConcurrency: '3', machineProject: ['a', 'b'] })), { name: '机房', maxConcurrency: 3, projects: ['a', 'b'] });
   assert.deepEqual(readMachineForm(fake({ name: 'x', maxConcurrency: '1', allProjects: 'on', machineProject: ['a'] })), { name: 'x', maxConcurrency: 1, projects: null });
   delete globalThis.FormData;
+});
+
+// —— PC-04：远端尝试的运行中纠正 ——
+
+const instruction = (item, body = '不要改数据库结构') => ({ clientKey: body, expectedControlVersion: item.controlVersion ?? 1, body, mode: 'constraint' });
+const instructionOf = (store, item) => store.listInstructions(item.id)[0];
+
+test('remote correction: the core voids the attempt, waits for the daemon receipt, keeps remote scratch files there, then restarts once', async t => {
+  const h = await harness(t);
+  const { credential, machineId } = await h.join();
+  const runner = fakeRunner({ hang: true, scratch: 'draft.txt' });
+  const daemon = h.daemon(credential, runner);
+  await daemon.start();
+  await waitFor(() => h.remote.anyOnline(), 'online');
+  const item = h.publish();
+  h.scheduler.start();
+  await waitFor(() => runner.runs.length === 1, 'container running remotely');
+  const key = daemon.attempts[0];
+
+  h.scheduler.instructWorkItem(item.id, instruction(h.store.getWorkItem(item.id)), 'admin');
+  // 回执之前：任务暂停，不报告已退出，新尝试不开始
+  await waitFor(() => instructionOf(h.store, item).exitError, 'waiting for the receipt');
+  assert.match(instructionOf(h.store, item).exitError, /等待它确认容器已停止|已通知/);
+  assert.equal(develop(h.store, item).attempts, 1);
+  // 守护进程领到停止命令：终止容器、保留未提交文件、回执；核心确认后才重新开始
+  await waitFor(() => develop(h.store, item).status === 'completed', 'restarted and completed', 20_000);
+  const done = instructionOf(h.store, item);
+  assert.equal(done.status, 'loaded');
+  assert.ok(done.exitConfirmedAt);
+  assert.deepEqual(runner.stopped, [key]);
+  assert.match(done.exitLocation, /远端机器「远端一号」已停止旧执行；未提交的文件保留在那台机器的 .*recovery.*（不是核心副本/);
+  const recovered = /保留在那台机器的 (.+?)（/.exec(done.exitLocation)[1];
+  assert.equal(readFileSync(join(recovered, 'draft.txt'), 'utf8'), '还没提交的草稿\n');
+  // 核心分支只有第 2 次尝试的提交，远端的草稿没有被带回核心
+  const mirror = h.workspaces.mirrorPath('demo');
+  assert.equal(git(mirror, 'log', '-1', '--format=%s', `agent-os/${item.id}`), '远端提交');
+  assert.throws(() => git(mirror, 'show', `agent-os/${item.id}:draft.txt`));
+  assert.equal(develop(h.store, item).attempts, 2);
+  const actions = h.store.listWorkItemEvents(item.id).filter(e => e.type === 'attempt.machine').map(e => `${e.payload.attempt}:${e.payload.action}`);
+  assert.deepEqual(actions, ['1:assigned', '1:voided', '2:assigned', '2:result']);
+  assert.deepEqual(checkPlacements(h.store.listWorkItemEvents(item.id)), []);
+  assert.equal(h.store.getRemoteStop(key).machineId, machineId);
+  // 作废尝试的结果永不收下
+  assert.equal((await post(h.coreUrl, `/worker/v1/attempts/${key}/result`, { exitCode: 0 }, credential)).status, 409);
+});
+
+test('an old daemon without stop receipts keeps the task paused with an upgrade hint, while its container is still terminated', async t => {
+  const h = await harness(t);
+  const { credential } = await h.join();
+  const runner = fakeRunner({ hang: true, receipts: false });
+  const daemon = h.daemon(credential, runner);
+  await daemon.start();
+  await waitFor(() => h.remote.anyOnline(), 'online');
+  const item = h.publish();
+  h.scheduler.start();
+  await waitFor(() => runner.runs.length === 1, 'container running remotely');
+  h.scheduler.instructWorkItem(item.id, instruction(h.store.getWorkItem(item.id)), 'admin');
+  await waitFor(() => /不支持退出回执/.test(instructionOf(h.store, item).exitError ?? ''), 'upgrade hint');
+  // 心跳仍让旧守护进程终止容器，但不能据此当作已退出
+  await waitFor(() => daemon.attempts.length === 0, 'old container terminated');
+  await sleep(400);
+  assert.equal(instructionOf(h.store, item).status, 'pausing');
+  assert.equal(develop(h.store, item).attempts, 1);
+  assert.ok(h.store.getWorkItem(item.id).pausedByInstruction);
+});
+
+test('an offline machine shows waiting, and a restarted daemon still reports the stop; receipts must match machine, attempt and control version', async t => {
+  const h = await harness(t);
+  const { credential } = await h.join();
+  const runner = fakeRunner({ hang: true });
+  const first = h.daemon(credential, runner);
+  await first.start();
+  await waitFor(() => h.remote.anyOnline(), 'online');
+  const item = h.publish();
+  h.scheduler.start();
+  await waitFor(() => runner.runs.length === 1, 'container running remotely');
+  const key = first.attempts[0];
+  // 守护进程停机（容器随之终止），机器离线
+  await first.stop();
+  h.scheduler.instructWorkItem(item.id, instruction(h.store.getWorkItem(item.id)), 'admin');
+  await waitFor(() => /离线/.test(instructionOf(h.store, item).exitError ?? ''), 'offline is reported', 15_000);
+  assert.equal(instructionOf(h.store, item).status, 'pausing');
+
+  // 回执校验：不认识的尝试、错误的控制版本、别的机器都拒收
+  const other = await h.join();
+  assert.equal((await post(h.coreUrl, `/worker/v1/attempts/${key}/stopped`, { controlVersion: 2, dirty: false }, other.credential)).status, 404);
+  assert.equal((await post(h.coreUrl, `/worker/v1/attempts/${key}/stopped`, { controlVersion: 9, dirty: false }, credential)).status, 409);
+  assert.equal((await post(h.coreUrl, '/worker/v1/attempts/nope-a1/stopped', { controlVersion: 2, dirty: false }, credential)).status, 404);
+  h.machines.revoke(other.machineId);
+
+  // 同一台机器的守护进程重启：领到仍未回执的停止命令，确认容器已停止后补报
+  const second = h.daemon(credential, runner, { dataDir: first.options.dataDir });
+  await second.start();
+  await waitFor(() => develop(h.store, item).status === 'completed', 'resumed after the receipt', 20_000);
+  assert.ok(instructionOf(h.store, item).exitConfirmedAt);
+  assert.match(instructionOf(h.store, item).exitLocation, /没有未提交的文件/);
+  // 重复回执幂等，不再改动
+  const confirmed = h.store.getRemoteStop(key).confirmedAt;
+  assert.equal((await post(h.coreUrl, `/worker/v1/attempts/${key}/stopped`, { controlVersion: 2, dirty: false }, credential)).status, 200);
+  assert.equal(h.store.getRemoteStop(key).confirmedAt, confirmed);
+});
+
+test('a failed Docker check on the daemon is not a receipt; stop requests survive a core restart', async t => {
+  const h = await harness(t);
+  const { credential, machineId } = await h.join();
+  const runner = fakeRunner({ hang: true });
+  runner.stopFailure = 'Docker 查询失败';
+  const daemon = h.daemon(credential, runner);
+  await daemon.start();
+  await waitFor(() => h.remote.anyOnline(), 'online');
+  const item = h.publish();
+  h.scheduler.start();
+  await waitFor(() => runner.runs.length === 1, 'container running remotely');
+  const key = daemon.attempts[0];
+  h.scheduler.instructWorkItem(item.id, instruction(h.store.getWorkItem(item.id)), 'admin');
+  await waitFor(() => h.store.getRemoteStop(key), 'stop requested');
+  await sleep(500);
+  assert.equal(h.store.getRemoteStop(key).confirmedAt, undefined);
+  assert.equal(instructionOf(h.store, item).status, 'pausing');
+  // 核心重启：新的执行器实例照样下发这条停止命令
+  const restarted = new RemoteStageExecutor({ dataDir: join(h.root, 'core'), worker: { image: 'i', internalNetwork: 'n', gatewayName: 'g', claudeAllowedTools: [], codexSandbox: 'workspace-write', memory: '1g', cpus: '1' },
+    workspaces: h.workspaces, store: h.store, machines: h.machines, leaseMs: 3_000 });
+  assert.deepEqual(restarted.stopsFor(h.machines.get(machineId)).map(s => s.key), [key]);
+  runner.stopFailure = undefined;
+  await waitFor(() => develop(h.store, item).status === 'completed', 'resumed once Docker answers', 20_000);
+  assert.deepEqual(restarted.stopsFor(h.machines.get(machineId)), []);
+});
+
+test('blocked-task retry and stop on a remote attempt keep the original contract and do not wait for a receipt', async t => {
+  const h = await harness(t);
+  const { credential } = await h.join();
+  const daemon = h.daemon(credential, fakeRunner({ hang: true }));
+  await daemon.start();
+  await waitFor(() => h.remote.anyOnline(), 'online');
+  const item = h.publish();
+  h.scheduler.start();
+  await waitFor(() => daemon.attempts.length === 1, 'running remotely');
+  const stage = develop(h.store, item);
+  await h.remote.ensureStopped(stage, undefined, 'control');
+  await h.remote.ensureStopped(stage);
+  assert.equal(h.store.getRemoteStop(daemon.attempts[0]), undefined);
 });

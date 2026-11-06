@@ -34,6 +34,12 @@ export function instructionTone(instruction: WorkItemInstruction): 'attention' |
  * @param workItemId 正在查看的任务；要求转给修正任务时据此说明去向
  */
 export function instructionProgress(instruction: WorkItemInstruction, workItemId: string): string {
+  const progress = statusProgress(instruction, workItemId);
+  // 远端尝试的停止回执：未提交的文件在那台机器上，不是核心副本
+  return instruction.exitLocation && instruction.status !== 'pausing' ? `${progress}\n${instruction.exitLocation}。` : progress;
+}
+
+function statusProgress(instruction: WorkItemInstruction, workItemId: string): string {
   switch (instruction.status) {
     case 'pausing':
       return instruction.exitError

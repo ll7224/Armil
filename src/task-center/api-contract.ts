@@ -408,6 +408,7 @@ export const WorkItemInstructionSchema = z.object({
   stoppedStageId: z.string().optional(), stoppedAttempt: z.number().int().optional().describe('被中止的尝试'),
   exitError: z.string().optional().describe('最近一次没能确认旧执行退出的原因；任务保持暂停，之后自动再试'),
   exitConfirmedAt: z.string().optional(),
+  exitLocation: z.string().optional().describe('旧执行实际停在哪里：远端尝试的未提交文件保留在那台机器上的位置（不是核心副本）'),
   targetWorkItemId: z.string().describe('载入本指令的工作项：通常是原任务；已合并或已完成的任务为新建的修正任务'),
   loadedStageId: z.string().optional(), loadedAttempt: z.number().int().optional(),
   verifiedNote: z.string().optional().describe('核验依据'),

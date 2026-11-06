@@ -6,6 +6,7 @@
  * - POST /worker/v1/poll、/heartbeat：领取指派；心跳并上传日志，返回应停止的尝试；
  * - GET / PUT /worker/v1/attempts/<尝试>/bundle：拉取基准提交的增量 bundle / 上传结果 bundle；
  * - POST /worker/v1/attempts/<尝试>/result：上报退出码，核心校验并收下结果；
+ * - POST /worker/v1/attempts/<尝试>/stopped：运行中纠正的停止回执（PC-04），确认容器已停止、未提交文件保留在哪里；
  * - GET /worker/v1/tunnel/model|egress（Upgrade）：远端网关的代理隧道，原样转到本机的模型代理 / 依赖代理。
  *   隧道在本机连向代理时登记来源机器，代理据此只认这台机器的尝试令牌。
  * 不提供任何管理接口；机器凭证拿不到管理员令牌能做的事。
@@ -33,6 +34,7 @@ const StatusSchema = z.object({
   reason: z.string().max(2_000).optional(),
   version: z.string().max(100).optional(),
   platform: z.string().max(100).optional(),
+  capabilities: z.array(z.string().max(100)).max(50).optional(),
 });
 const JoinSchema = z.object({ code: z.string().min(1).max(200) });
 const PollSchema = z.object({ status: StatusSchema.optional() });
@@ -44,6 +46,13 @@ const HeartbeatSchema = z.object({
   })).max(100),
 });
 const ResultSchema = z.object({ exitCode: z.number().int(), dirty: z.boolean().optional(), error: z.string().max(10_000).optional() });
+/** 停止回执（PC-04）：确认容器停止后才发；未提交的文件保留在守护进程这边 */
+const StoppedSchema = z.object({
+  controlVersion: z.number().int().positive(),
+  dirty: z.boolean(),
+  recoveryPath: z.string().max(4_096).optional(),
+  head: z.string().regex(/^[0-9a-f]{40}$/).optional(),
+});
 
 export interface WorkerEntryDeps {
   machines: MachineStore;
@@ -113,13 +122,13 @@ export function createWorkerEntryHandler(deps: WorkerEntryDeps) {
     const machine = machineOf(req);
     if (path === '/worker/v1/poll' && method === 'POST') {
       const { status } = parse(PollSchema, await readJson(req));
-      return send(res, 200, { assignments: remote.poll(machine, status), pollMs: REMOTE_POLL_MS, heartbeatMs: Math.max(1_000, Math.floor(deps.leaseMs / 3)) });
+      return send(res, 200, { assignments: remote.poll(machine, status), stops: remote.stopsFor(machine), pollMs: REMOTE_POLL_MS, heartbeatMs: Math.max(1_000, Math.floor(deps.leaseMs / 3)) });
     }
     if (path === '/worker/v1/heartbeat' && method === 'POST') {
       const { status, attempts } = parse(HeartbeatSchema, await readJson(req));
-      return send(res, 200, remote.heartbeat(machine, attempts, status));
+      return send(res, 200, { ...remote.heartbeat(machine, attempts, status), stops: remote.stopsFor(machine) });
     }
-    const attempt = /^\/worker\/v1\/attempts\/([A-Za-z0-9-]+)\/(bundle|result)$/.exec(path);
+    const attempt = /^\/worker\/v1\/attempts\/([A-Za-z0-9-]+)\/(bundle|result|stopped)$/.exec(path);
     if (attempt) {
       const [, key, part] = attempt;
       if (part === 'bundle' && method === 'GET') {
@@ -152,6 +161,9 @@ export function createWorkerEntryHandler(deps: WorkerEntryDeps) {
         }
         remote.bundleUploaded(machine, key, target);
         return send(res, 200, { received: size });
+      }
+      if (part === 'stopped' && method === 'POST') {
+        return send(res, 200, remote.confirmStopped(machine, key, parse(StoppedSchema, await readJson(req))));
       }
       if (part === 'result' && method === 'POST') {
         await remote.submitResult(machine, key, parse(ResultSchema, await readJson(req)));

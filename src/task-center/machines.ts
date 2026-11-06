@@ -27,6 +27,8 @@ export interface MachineStatus {
   /** 守护进程版本与平台，便于排查 */
   version?: string;
   platform?: string;
+  /** 守护进程支持的协议能力（如 stop-receipt-v1，PC-04）；旧版本没有 */
+  capabilities?: string[];
 }
 
 export interface WorkerMachine {

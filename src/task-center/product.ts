@@ -130,11 +130,14 @@ export function instructionBriefing(store: TaskStore, workItem: WorkItem, stage:
     .filter(i => i.targetWorkItemId === workItem.id && isEffectiveInstruction(i.status) && (i.inputRevision ?? 0) <= workItem.inputRevision)
     .sort((a, b) => (a.inputRevision ?? 0) - (b.inputRevision ?? 0));
   if (instructions.length === 0) return [];
+  const stopped = instructions.filter(i => i.stoppedStageId === stage.id).at(-1);
   return [
     '管理员在执行过程中追加的要求（按先后排列，后面的优先；与任务目标或已批准方案冲突时以这里为准）：',
     ...instructions.map(i => `- 第 ${i.inputRevision} 版：${i.body}`),
-    ...(instructions.some(i => i.stoppedStageId === stage.id)
-      ? ['本阶段上一次尝试因追加要求被中止：已提交到分支的改动保留，请先对照新要求检查并按需修改；未提交的文件已移到恢复目录，不会带入本次尝试，需要的话请重做。']
+    ...(stopped
+      // 远端尝试（PC-04）的未提交文件留在那台机器上，这里说明实际位置，不说成已经带过来
+      ? [`本阶段上一次尝试因追加要求被中止：已提交到分支的改动保留，请先对照新要求检查并按需修改；${stopped.exitLocation
+        ? `${stopped.exitLocation}，需要的话请重做。` : '未提交的文件已移到恢复目录，不会带入本次尝试，需要的话请重做。'}`]
       : []),
     '',
   ];

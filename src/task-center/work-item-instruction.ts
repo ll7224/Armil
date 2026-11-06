@@ -37,6 +37,8 @@ export interface WorkItemInstruction {
   /** 最近一次没能确认旧执行退出的原因；确认后清除 */
   exitError?: string;
   exitConfirmedAt?: string;
+  /** 旧执行实际停在哪里（PC-04）：远端尝试的未提交文件保留在那台机器上的位置，不是核心副本 */
+  exitLocation?: string;
   /** 载入本指令的工作项：通常是原任务，已合并 / 已完成的任务改为新建的修正任务 */
   targetWorkItemId: string;
   loadedStageId?: string;
