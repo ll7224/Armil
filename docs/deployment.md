@@ -10,6 +10,13 @@
   - 核心的 `listen.host` 不是本机地址时必须配 `listen.tls`；
   - 开 Worker 入口（`workerEntry`）同样必须配 TLS，`publicUrl` 填远端机器实际访问的地址；
   - 偃师连接时填 HTTPS 地址。偃师用 macOS 系统的证书校验，界面里没有单独的信任设置：用内部 CA 签发的证书时，要先把 CA 加进钥匙串并设为信任；更省事的是用私有网络自带的受信任证书（例如 Tailscale 的 HTTPS 证书）。
+  - **反向代理**（主机上已有 nginx 时最省事）：核心与 Worker 入口都只监听 `127.0.0.1`，nginx 用 Let's Encrypt 证书终止 TLS，`/worker/` 转 Worker 入口、其余转管理 API（SSE 不能缓冲，隧道要转发 Upgrade）；`listen.publicUrl` 与 `workerEntry.publicUrl` 都写 `https://<域名>`。示例见 `deploy/nginx/agent-os.conf`。
+- **Linux 上的模型代理与依赖代理**：网关容器经 `host.docker.internal:host-gateway` 访问宿主机，Linux 上这个地址是 docker0（通常 `172.17.0.1`），访问不到宿主机的 `127.0.0.1`。`modelProxy.host` 与 `egressProxy.host` 要写 docker0 的地址（公网访问不到它）。主机防火墙的 INPUT 链末尾有 `REJECT` 时（例如 Oracle 云的 Ubuntu 镜像），还要在它之前放行 docker0 上到这两个端口的连接，并写进持久规则（`/etc/iptables/rules.v4`）：
+  ```bash
+  sudo iptables -I INPUT 1 -i docker0 -s 172.17.0.0/16 -d 172.17.0.1/32 -p tcp -m multiport --dports 7421,7422 -m comment --comment agent-os-gateway -j ACCEPT
+  ```
+  验证：`docker run --rm --network <internalNetwork> --entrypoint curl agent-os-worker:latest -sv -o /dev/null -x http://agent-os-gateway:7422 https://registry.npmjs.org/ 2>&1 | grep '^< HTTP'` 应看到 `407 Proxy Authentication Required`（依赖代理只认执行尝试的临时令牌，这里没带令牌；能收到 407 说明容器 → 网关 → 宿主机代理已连通）。连不通时 curl 报连接失败或超时，`-w '%{http_code}'` 会显示 000，看不出差别，所以用 `-v`。
+- **Docker BuildKit**：Worker 镜像的 Dockerfile 用了 `COPY --chmod`，需要 buildx 插件；Ubuntu 自带的 `docker.io` 不含它，要另装 `docker-buildx`（只是命令行插件，不重启守护进程）。
 - **凭证**：模型 Key、GitHub App 私钥、飞书凭证只放在 `/opt/agent-os/.env`（0600，只有 `agent-os` 可读）；配置文件里只写环境变量名（D25：只用 API Key 或中转 Key，不用账号登录）。
 - **Worker 镜像**：`pnpm center:worker-image`。
 

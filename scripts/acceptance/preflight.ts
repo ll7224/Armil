@@ -12,7 +12,7 @@
  */
 import { AgentRegistry } from '../../src/task-center/agents.js';
 import { githubCodeHostFromEnv } from '../../src/task-center/code-host.js';
-import { DEFAULT_PROVIDER_BASE_URLS, MODEL_PROVIDERS, modelEnvironment, upstreamAuthHeaders, type ModelProvider, type ProjectUpstream } from '../../src/task-center/config.js';
+import { DEFAULT_PROVIDER_BASE_URLS, MODEL_PROVIDERS, isLoopbackHost, modelEnvironment, upstreamAuthHeaders, type ModelProvider, type ProjectUpstream } from '../../src/task-center/config.js';
 import { DockerCli } from '../../src/task-center/docker.js';
 import { upstreamUrl } from '../../src/task-center/model-proxy.js';
 import { extractUsage } from '../../src/task-center/model-usage.js';
@@ -42,6 +42,8 @@ const projectB = config.projects.find(project => project.repository && project.i
 if (projectA) ok(`A 仓库：项目 ${projectA.id} → ${projectA.repository!.owner}/${projectA.repository!.repo}，发布工作流 ${projectA.release!.workflow}`);
 else fail('没有同时配置 repository 与 release 的项目（A 仓库：全链路含受控发布）');
 if (projectB) ok(`B 仓库：项目 ${projectB.id} → ${projectB.repository!.owner}/${projectB.repository!.repo}，可信标签 ${projectB.issues!.trustedLabels.join('、') || '（无）'}`);
+// Issue 收录只属于首期验收；PC-06 的三项目六任务不用它，服务器上通常也不开（避免自动生成任务干扰验收）
+else if (process.argv.includes('--pc06')) warn('没有同时配置 repository 与 issues 的项目：首期验收的 Issue 收录项不检查（PC-06 不需要）');
 else fail('没有另一个同时配置 repository 与 issues 的项目（B 仓库：Issue 收录、建议区与产品澄清）');
 
 // 模型凭证；用量只统计不限额（D21），执行异常提醒阈值见 alerts
@@ -84,11 +86,17 @@ for (const [project, capabilities] of needs) {
   const usable = coordinators.filter(agent => agent.engine === 'direct' && agent.connectionId && !agents.connectionUnavailable(agent));
   if (usable.length) ok(`协调 Agent：${usable.map(agent => `${agent.id}（连接 ${agent.connectionId}）`).join('、')}`);
   else need(coordinators.length ? `协调 Agent ${coordinators[0].id} 不可用：${agents.connectionUnavailable(coordinators[0]) ?? '需要 direct 引擎与独立连接'}` : '没有独立承担 coordinate 能力的 direct Agent（总协调不可用）');
-  const local = ['127.0.0.1', 'localhost', '::1'].includes(config.listen.host);
-  if (local) need(`核心只监听本机 ${config.listen.host}:${config.listen.port}：偃师与远端机器从别的主机连不上（常开服务器需要私有网络或 TLS 监听）`);
-  else ok(`核心监听 ${config.listen.host}:${config.listen.port}${config.listen.tls ? '，已配 TLS' : ''}`);
-  if (config.workerEntry) ok(`Worker 入口：${config.workerEntry.host}:${config.workerEntry.port}${config.workerEntry.tls ? '，已配 TLS' : ''}`);
-  else need('没有配置 Worker 入口（workerEntry）：远端纠正与机器绑定无法验收');
+  /** 只监听本机、由反向代理（nginx / Tailscale serve）提供 TLS 时，publicUrl 是别的主机实际访问的 HTTPS 地址 */
+  const proxied = (publicUrl: string | undefined) => publicUrl?.startsWith('https://') ? publicUrl : undefined;
+  const coreProxy = proxied(config.listen.publicUrl);
+  if (!isLoopbackHost(config.listen.host)) ok(`核心监听 ${config.listen.host}:${config.listen.port}${config.listen.tls ? '，已配 TLS' : ''}`);
+  else if (coreProxy) ok(`核心只监听本机 ${config.listen.host}:${config.listen.port}，经反向代理 ${coreProxy} 提供 TLS`);
+  else need(`核心只监听本机 ${config.listen.host}:${config.listen.port}：偃师与远端机器从别的主机连不上（常开服务器需要私有网络、TLS 监听，或反向代理并配 listen.publicUrl 为 HTTPS 地址）`);
+  const entry = config.workerEntry;
+  if (!entry) need('没有配置 Worker 入口（workerEntry）：远端纠正与机器绑定无法验收');
+  else if (!isLoopbackHost(entry.host)) ok(`Worker 入口：${entry.host}:${entry.port}${entry.tls ? '，已配 TLS' : ''}`);
+  else if (proxied(entry.publicUrl)) ok(`Worker 入口只监听本机 ${entry.host}:${entry.port}，经反向代理 ${entry.publicUrl} 提供 TLS`);
+  else need(`Worker 入口只监听本机 ${entry.host}:${entry.port}：远端机器连不上（反向代理时把 workerEntry.publicUrl 配成 HTTPS 地址）`);
   const withRepository = config.projects.filter(project => project.repository);
   if (withRepository.length >= 3) ok(`配置了代码仓库的项目 ${withRepository.length} 个：${withRepository.map(project => project.id).join('、')}`);
   else need(`配置了代码仓库的项目只有 ${withRepository.length} 个，三项目六任务需要 3 个（例如 sandbox-a、sandbox-b、sandbox-c）`);
