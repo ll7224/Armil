@@ -337,6 +337,26 @@ test('SDK tool loops: Anthropic tool_use → tool_result and OpenAI function_cal
   assert.deepEqual(executed.map(([, input]) => input.path), ['src/export.ts', 'missing', 'src/export.ts']);
 });
 
+test('Anthropic tool loop sends back only standard block fields, dropping relay extras such as _inputJson', async t => {
+  const tools = [{ name: 'list_tasks', description: 'd', parameters: { type: 'object', properties: {}, additionalProperties: false } }];
+  const usage = { input_tokens: 1, output_tokens: 1 };
+  // 中转对无参数的工具调用附带 `_inputJson: ""`，原样交回会被官方接口以 Extra inputs are not permitted 拒绝
+  const upstream = await fakeUpstream(t, [
+    { id: 'm1', type: 'message', role: 'assistant', model: 'm', stop_reason: 'tool_use', usage,
+      content: [{ type: 'text', text: '先看任务', citations: null, relayNote: 'x' }, { type: 'tool_use', id: 'tu1', name: 'list_tasks', input: {}, caller: { type: 'direct' }, _inputJson: '' }] },
+    { id: 'm2', type: 'message', role: 'assistant', model: 'm', stop_reason: 'end_turn', usage, content: [{ type: 'text', text: '没有任务。' }] },
+  ]);
+  const text = await replyViaProxy({
+    agent: { provider: 'anthropic', model: 'claude-opus-5-5' }, access: { token: 'tok', anthropicBaseUrl: upstream.origin, openaiBaseUrl: '' },
+    system: 's', messages: [{ role: 'user', text: '有哪些任务？' }], tools, execute: async () => '[]', signal: new AbortController().signal,
+  });
+  assert.equal(text, '没有任务。');
+  assert.deepEqual(upstream.bodies[1].body.messages[1], {
+    role: 'assistant',
+    content: [{ type: 'text', text: '先看任务' }, { type: 'tool_use', id: 'tu1', name: 'list_tasks', input: {} }],
+  });
+});
+
 test('HTTP: read, post, conflict while replying, retry, auth and event schema', async t => {
   let release;
   const gate = new Promise(resolve => { release = resolve; });

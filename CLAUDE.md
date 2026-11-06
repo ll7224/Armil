@@ -8,7 +8,7 @@
 - `pnpm start`（开发 watch 模式，热重载 `.env` 与 `config/*.json`）
 - `pnpm start:once`（单次启动）
 - `pnpm start:center`（任务中心核心，读 `config/task-center.json`，可用 `TASK_CENTER_CONFIG` 覆盖；模板见 `config/task-center.example.json`；首次启动打印一次管理员令牌）
-- `pnpm center:worker-image`（构建 Docker Worker 镜像 `agent-os-worker:latest`，内置 Claude Code、Codex、Gemini CLI（固定版本，系统设置与工具白名单在 `docker/worker/gemini/`）与 git / python3 / curl；`executor: "docker"` 时必需）
+- `pnpm center:worker-image`（`scripts/ops/worker-image.ts`；Linux 上按执行者的 uid / gid 构建，须由运行核心或守护进程的用户执行；构建 Docker Worker 镜像 `agent-os-worker:latest`，内置 Claude Code、Codex、Gemini CLI（固定版本，系统设置与工具白名单在 `docker/worker/gemini/`）与 git / python3 / curl；`executor: "docker"` 时必需）
 - `pnpm center:token rotate`（吊销全部管理员令牌并生成新令牌，核心运行中也立即生效）
 - `pnpm worker join --core <Worker 入口> --code <加入码>` / `pnpm worker run`（在远端机器上加入核心、运行 Worker 守护进程；需要 Docker 与 Worker 镜像，不需要 Key；说明见 `docs/remote-workers.md`）
 - `pnpm desktop:dev` / `pnpm desktop:build`（macOS 指挥台，Tauri 2，需要 Rust 工具链；产物在 `desktop/src-tauri/target/release/bundle/macos/`）
@@ -169,3 +169,5 @@
 - 偃师里点「全部归档」没有任何反应，核心也没收到请求 → 确认用了 `window.confirm`，偃师（Tauri 2）在 macOS 的 WKWebView 里不弹系统对话框，`confirm` 直接按「取消」处理，`alert` 也不显示；纯函数测试覆盖不到 → 桌面端一律用界面内确认（按钮换成「确认 / 取消」，或第一次点击只说明后果、再点一次才执行），结果与错误写在界面上；`tests/desktop-native-dialogs.test.mjs` 禁止在 `desktop/src` 里调用 `confirm` / `alert` / `prompt`。
 - 想用自签名代码签名证书让偃师重新构建后不再要求钥匙串授权，结果第二次构建仍弹授权（#138） → 钥匙串条目除了信任的程序列表（按签名规则，自签名也能保持不变），还有分区列表 `partition_id`：带 Apple 团队 ID 的签名登记为 `teamid:<团队>`，没有团队 ID 的（ad-hoc、自签名）只能按每个构建的 `cdhash:` 登记，换构建就要重新授权 → 用带团队 ID 的证书签名（免费 Apple ID 在 Xcode 生成 Apple Development 即可）。排查时用 `security dump-keychain -a` 看该条目的 `partition_id` 一项（不加 `-d` 不会输出密钥值）。
 - 部署到 Linux 服务器（Oracle 云 Ubuntu）后，Worker 容器经网关访问模型代理 / 依赖代理一律失败（curl 返回 000），macOS 上从没出现过 → 网关容器经 `host.docker.internal:host-gateway` 连宿主机，Docker Desktop 把它映射到宿主机回环，Linux 上却是 docker0 的 `172.17.0.1`；代理只监听 `127.0.0.1` 时连不上，改监听 `172.17.0.1` 后又被 INPUT 链末尾的 `REJECT --reject-with icmp-host-prohibited` 拒绝 → Linux 上 `modelProxy.host` / `egressProxy.host` 写 docker0 地址，并在 REJECT 之前放行 docker0 上到这两个端口的连接（见 `docs/deployment.md`）；部署后先用内部网络里的容器经网关访问一次 npm 验证。同一次部署里 Ubuntu 自带的 `docker.io` 没有 buildx，`COPY --chmod` 构建失败，需另装 `docker-buildx`。
+- 服务器（Linux）上研发阶段一开始就以「worktree 对执行用户只读」申请越界、停在待人处理，macOS 上从没出现过 → 镜像以 uid 1000 的 node 用户运行 CLI，核心用户 agent-os（uid 992）建的 worktree 是 755；Docker Desktop 不按 uid 判断挂载目录的权限，Linux 按宿主 uid 判断 → `pnpm center:worker-image` 改为脚本，Linux 上用 `WORKER_UID` / `WORKER_GID` 把 node 用户换成执行者的 uid / gid，须由运行核心（或守护进程）的用户构建，`acceptance:preflight` 核对镜像用户与当前用户一致。
+- 总协调委托跨项目任务时整条消息失败：`messages.1.content.0.tool_use._inputJson: Extra inputs are not permitted` → 中转（vm2api）给无参数的工具调用块附带 `_inputJson: ""`，`discussion.ts` 把模型回复块原样交回下一轮请求，官方接口拒绝未知字段；有参数的工具调用不带它，所以只在先调用无参数读取工具时出现 → 交回前按请求形状重建文字与工具调用块（`assistantContent`），只保留官方请求字段。

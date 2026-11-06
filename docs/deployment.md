@@ -18,7 +18,7 @@
   验证：`docker run --rm --network <internalNetwork> --entrypoint curl agent-os-worker:latest -sv -o /dev/null -x http://agent-os-gateway:7422 https://registry.npmjs.org/ 2>&1 | grep '^< HTTP'` 应看到 `407 Proxy Authentication Required`（依赖代理只认执行尝试的临时令牌，这里没带令牌；能收到 407 说明容器 → 网关 → 宿主机代理已连通）。连不通时 curl 报连接失败或超时，`-w '%{http_code}'` 会显示 000，看不出差别，所以用 `-v`。
 - **Docker BuildKit**：Worker 镜像的 Dockerfile 用了 `COPY --chmod`，需要 buildx 插件；Ubuntu 自带的 `docker.io` 不含它，要另装 `docker-buildx`（只是命令行插件，不重启守护进程）。
 - **凭证**：模型 Key、GitHub App 私钥、飞书凭证只放在 `/opt/agent-os/.env`（0600，只有 `agent-os` 可读）；配置文件里只写环境变量名（D25：只用 API Key 或中转 Key，不用账号登录）。
-- **Worker 镜像**：`pnpm center:worker-image`。
+- **Worker 镜像**：用运行核心的用户执行 `pnpm center:worker-image`。Linux 上容器按宿主 uid 判断 worktree 的写权限，脚本会把镜像里的 node 用户换成执行者的 uid / gid（以 root 执行会被拒绝）；用别的用户构建或直接 `docker build` 时，研发阶段会以「worktree 只读」申请越界。`pnpm acceptance:preflight` 在 Linux 上核对这一点。
 
 保留的既有决定：D21（用量只统计、不限额）、D22（飞书入站的权限边界）、D24（远端机器隔离执行）、D25（Key 接入方式）。
 

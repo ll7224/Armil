@@ -10,6 +10,7 @@
  * 有 ✗ 时退出码为 1。
  * --pc06：个人研发协调代理的服务器验收（PC-06）——协调 Agent、TLS 监听、Worker 入口与三个验收仓库缺一项即为 ✗；不加时只提示。
  */
+import { execFileSync } from 'node:child_process';
 import { AgentRegistry } from '../../src/task-center/agents.js';
 import { githubCodeHostFromEnv } from '../../src/task-center/code-host.js';
 import { DEFAULT_PROVIDER_BASE_URLS, MODEL_PROVIDERS, isLoopbackHost, modelEnvironment, upstreamAuthHeaders, type ModelProvider, type ProjectUpstream } from '../../src/task-center/config.js';
@@ -17,6 +18,7 @@ import { DockerCli } from '../../src/task-center/docker.js';
 import { upstreamUrl } from '../../src/task-center/model-proxy.js';
 import { extractUsage } from '../../src/task-center/model-usage.js';
 import { parseWorkflowTriggers } from '../../src/task-center/workflow-triggers.js';
+import { workerImageUserMismatch } from '../../src/task-center/worker-image.js';
 import { configPath, loadConfig } from './shared.js';
 
 
@@ -107,7 +109,17 @@ if (config.executor !== 'docker') fail(`executor 为 ${config.executor}，真实
 else {
   const reason = await new DockerCli().unavailableReason(config.worker.image);
   if (reason) fail(reason);
-  else ok(`Docker 可用，Worker 镜像 ${config.worker.image} 存在`);
+  else {
+    ok(`Docker 可用，Worker 镜像 ${config.worker.image} 存在`);
+    // Linux 上容器按宿主 uid 判断 worktree 的写权限：镜像里的 node 用户要与运行核心的用户一致
+    if (process.platform === 'linux') {
+      const id = (flag: string) => Number(execFileSync('docker', ['run', '--rm', '--network', 'none', '--entrypoint', 'id', config.worker.image, flag], { encoding: 'utf8' }).trim());
+      const host = { platform: process.platform, uid: process.getuid?.(), gid: process.getgid?.() };
+      const mismatch = workerImageUserMismatch(host, id('-u'), id('-g'));
+      if (mismatch) fail(mismatch);
+      else ok(`Worker 镜像里的 node 用户与当前用户一致（${host.uid}:${host.gid}），worktree 可写`);
+    }
+  }
 }
 
 // GitHub App 与仓库

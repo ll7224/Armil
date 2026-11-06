@@ -113,6 +113,19 @@ async function runTool(request: ReplyRequest, name: string, input: unknown): Pro
   }
 }
 
+/**
+ * 把模型回复里的文字与工具调用块换成请求用的形状再交回：只保留官方请求字段。
+ * 中转可能在响应块上附带额外字段（例如无参数的工具调用带 `_inputJson: ""`），原样交回会被官方接口以
+ * Extra inputs are not permitted 拒绝，整条消息处理失败。
+ */
+function assistantContent(blocks: Anthropic.ContentBlock[]): Array<Anthropic.TextBlockParam | Anthropic.ToolUseBlockParam> {
+  return blocks.flatMap((block): Array<Anthropic.TextBlockParam | Anthropic.ToolUseBlockParam> => {
+    if (block.type === 'text') return [{ type: 'text', text: block.text }];
+    if (block.type === 'tool_use') return [{ type: 'tool_use', id: block.id, name: block.name, input: block.input }];
+    return [];
+  });
+}
+
 /** Anthropic Messages：stop_reason 为 tool_use 时执行工具，把 tool_result 交回，直到给出文字回复 */
 async function replyViaAnthropic(request: ReplyRequest): Promise<string> {
   const client = new Anthropic({ baseURL: request.access.anthropicBaseUrl, apiKey: request.access.token, maxRetries: 1 });
@@ -129,7 +142,7 @@ async function replyViaAnthropic(request: ReplyRequest): Promise<string> {
       if (!text) throw new Error(`模型没有给出文字回复（stop_reason: ${response.stop_reason}）`);
       return text;
     }
-    messages.push({ role: 'assistant', content: response.content.filter(block => block.type === 'text' || block.type === 'tool_use') });
+    messages.push({ role: 'assistant', content: assistantContent(response.content) });
     const results: Anthropic.ToolResultBlockParam[] = [];
     for (const use of uses) {
       const result = await runTool(request, use.name, use.input);

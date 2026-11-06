@@ -1,5 +1,5 @@
 # Agent OS Worker 基础镜像：每次执行尝试一个容器，内置 Claude Code、Codex 与 Gemini CLI。
-# 构建：pnpm center:worker-image（等价于 docker build -t agent-os-worker:latest docker/worker）
+# 构建：pnpm center:worker-image（scripts/worker-image.ts；Linux 上按执行者的 uid / gid 传 WORKER_UID / WORKER_GID）
 FROM node:22-bookworm-slim
 
 # curl：Agent 写代码、调试时常用；出站仍只能经依赖代理（读取 HTTPS_PROXY）并受项目白名单约束
@@ -28,6 +28,15 @@ ENV DISABLE_AUTOUPDATER=1 \
     CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1 \
     GIT_TERMINAL_PROMPT=0
 
-# node 镜像自带 uid 1000 的 node 用户；以非 root 身份运行 CLI
+# node 镜像自带 uid 1000 的 node 用户；以非 root 身份运行 CLI。
+# Linux 上挂载进来的 worktree 按宿主 uid 判断权限（Docker Desktop 不判断），核心用户不是 1000 时容器只能读、不能写；
+# 构建时用 WORKER_UID / WORKER_GID 把 node 用户换成核心用户的 uid / gid（-o 允许与镜像里已有的 id 重复）
+ARG WORKER_UID=1000
+ARG WORKER_GID=1000
+RUN if [ "$WORKER_UID" != "1000" ] || [ "$WORKER_GID" != "1000" ]; then \
+      groupmod -o -g "$WORKER_GID" node \
+      && usermod -o -u "$WORKER_UID" -g "$WORKER_GID" node \
+      && chown -R node:node /home/node; \
+    fi
 USER node
 WORKDIR /home/node
