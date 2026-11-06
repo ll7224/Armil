@@ -52,6 +52,13 @@ export class CoreClient {
   coordinationCreate(input: Omit<import('./coordination.js').CoordinationConversation,'id'|'createdAt'>): Promise<import('./coordination.js').CoordinationConversation> { return this.request('/api/v1/coordination/conversations',{method:'POST',body:JSON.stringify(input)}); }
   coordinationHistory(id:string,before?:number): Promise<import('./coordination.js').CoordinationSnapshot> { return this.request(`/api/v1/coordination/conversations/${encodeURIComponent(id)}/messages${before?`?before=${before}`:''}`); }
   coordinationPost(id:string,input:{body:string;clientKey:string;intent:'discuss'|'delegate'}): Promise<import('./coordination.js').CoordinationMessage> { return this.request(`/api/v1/coordination/conversations/${encodeURIComponent(id)}/messages`,{method:'POST',body:JSON.stringify(input)}); }
+  /** 协调的运行状态（PC-05）：是否暂停、正在处理、排队与失败的输入 */
+  coordinationStatus(): Promise<import('./coordination.js').CoordinationStatus> { return this.request('/api/v1/coordination/status'); }
+  coordinationPause(reason?:string): Promise<import('./coordination.js').CoordinationStatus> { return this.request('/api/v1/coordination/pause',{method:'POST',body:JSON.stringify(reason?{reason}:{})}); }
+  coordinationResume(): Promise<import('./coordination.js').CoordinationStatus> { return this.request('/api/v1/coordination/resume',{method:'POST',body:'{}'}); }
+  coordinationFollowups(id:string): Promise<{followups:import('./coordination.js').CoordinationFollowup[]}> { return this.request(`/api/v1/coordination/conversations/${encodeURIComponent(id)}/followups`); }
+  coordinationRetryFollowup(id:string): Promise<{ok:boolean}> { return this.request(`/api/v1/coordination/followups/${encodeURIComponent(id)}/retry`,{method:'POST'}); }
+  coordinationLabel(id:string,messageId:string,label:import('./coordination.js').CoordinationLabel|null): Promise<import('./coordination.js').CoordinationMessage> { return this.request(`/api/v1/coordination/conversations/${encodeURIComponent(id)}/messages/${encodeURIComponent(messageId)}/label`,{method:'POST',body:JSON.stringify({label})}); }
   coordinationRetry(id:string,messageId:string): Promise<{ok:boolean}> { return this.request(`/api/v1/coordination/conversations/${encodeURIComponent(id)}/messages/${encodeURIComponent(messageId)}/retry`,{method:'POST'}); }
 
   projects(): Promise<{ projects: ProjectSummary[] }> {
