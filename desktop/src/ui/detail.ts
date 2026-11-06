@@ -9,8 +9,9 @@ import { isEnded } from '../archive.js';
 import { STAGE_LABELS } from '../board.js';
 import { ACTION_LABELS, CANDIDATE_ACTION_LABELS, CANDIDATE_ACTIONS, type Decision } from '../decisions.js';
 import { canInstruct, INSTRUCTION_MODE_LABELS, INSTRUCTION_STATUS_LABELS, instructionProgress, instructionTone, pausedNote, type InstructionDraft } from '../instructions.js';
+import { otherEnd, RELATION_CHOICES, relationCandidates, relationDirection, relationLabel, relationTone } from '../relations.js';
 import { actorOf, type TimelineEntry } from '../timeline.js';
-import type { ProjectUsage, QuestionOptions, StageTask, WorkItemDetail } from '../types.js';
+import type { BoardItem, ProjectUsage, QuestionOptions, StageTask, WorkItemDetail } from '../types.js';
 import { callsign, clock, esc, isLong, since } from './dom.js';
 import { ICONS } from './icons.js';
 
@@ -127,7 +128,7 @@ export function plate(decision: Decision, state: PlateState, compact: boolean, m
     </form>`;
   }
   const actions = decision.kind === 'gate' ? decision.actions
-    : decision.kind === 'instruction' ? ['approve', 'reject']
+    : decision.kind === 'instruction' || decision.kind === 'relation' ? ['approve', 'reject']
     : decision.kind === 'escalation' ? (decision.loopback ? ['approve', 'reject', 'dismiss-loopback'] : ['approve', 'reject'])
     : decision.kind === 'candidate' ? CANDIDATE_ACTIONS : [];
   const label = (action: string) => action === 'dismiss-loopback' ? '标记误报并重试' : (decision.kind === 'candidate' ? CANDIDATE_ACTION_LABELS[action as 'approve'] : ACTION_LABELS[action as 'approve']);
@@ -179,6 +180,73 @@ export function instructionSection(detail: WorkItemDetail, form: InstructionForm
   return `<section class="sheet-instructions" aria-label="追加要求">${paused ? `<p class="sheet-paused">${esc(paused)}</p>` : ''}${list.length ? `<ol class="instructions">${rows}</ol>` : ''}${composer}</section>`;
 }
 
+/** 关联区的状态：新建表单的草稿（含幂等键）、提交状态，以及正在确认移除的关系 */
+export interface RelationFormState {
+  choice: string;
+  other: string;
+  reason: string;
+  affects: boolean;
+  clientKey: string;
+  busy?: boolean;
+  error?: string;
+  sent?: string;
+  /** 正在确认移除的关系与理由：第一次点击只展开确认，不直接移除 */
+  confirmRemove?: string;
+  removeReason?: string;
+}
+
+/**
+ * 任务之间的关系（PC-03）：每条关系的方向与状态（送达与采用分开），另一端可跳转；下方是新建表单。
+ * 紧凑模式只读；已停止的任务不显示表单。没有关系也不能新建时返回空串。
+ */
+export function relationSection(detail: WorkItemDetail, items: Map<string, BoardItem>, form: RelationFormState, compact: boolean): string {
+  const relations = detail.relations ?? [];
+  const disabled = form.busy ? ' disabled' : '';
+  const rows = relations.map(relation => {
+    const other = items.get(otherEnd(relation, detail.id));
+    const source = items.get(relation.sourceWorkItemId);
+    const removable = !compact && (relation.status === 'active' || relation.status === 'awaiting_decision');
+    const confirming = form.confirmRemove === relation.id;
+    const facts = [
+      `原因：${relation.reason}`,
+      ...(relation.evidence ? [`依据：${relation.evidence}`] : []),
+      ...(relation.origin === 'coordination' ? ['由总协调登记'] : []),
+      ...(relation.pinned ? [`结论版本 ${relation.pinned.digest}（来源第 ${relation.pinned.attempt} 次尝试）`] : []),
+      ...(relation.adopted ? [`采用声明：${relation.adopted.evidence}`] : []),
+      ...(relation.sourceChangedAt ? ['来源之后有了新结论，已载入的版本没有被替换；需要时给目标追加要求'] : []),
+    ];
+    return `<li class="instruction tone-${relationTone(relation, source)}">
+      <div class="instruction-head"><span class="flag">${relation.kind === 'depends_on' ? '前置依赖' : '资料'}</span><span class="instruction-status">${esc(relationLabel(relation, source))}</span><time datetime="${esc(relation.createdAt)}">${esc(clock(relation.createdAt))}</time></div>
+      <div class="prose">${esc(relationDirection(relation, detail.id, other))}</div>
+      <p class="instruction-progress">${esc(facts.join('\n'))}</p>
+      ${relation.pinned && relation.sourceWorkItemId !== detail.id ? `<details class="log-detail" data-key="relation-${esc(relation.id)}"><summary>查看交来的结论</summary><div class="prose">${esc(relation.pinned.summary)}</div></details>` : ''}
+      <div class="relation-actions">
+        ${other ? `<button type="button" class="btn-ghost" data-jump="task:${esc(other.id)}">打开另一端</button>` : ''}
+        ${removable && !confirming ? `<button type="button" class="btn-ghost" data-relation-remove="${esc(relation.id)}"${disabled}>移除</button>` : ''}
+      </div>
+      ${confirming ? `<div class="relation-confirm"><label>移除原因<input name="relationRemoveReason" value="${esc(form.removeReason ?? '')}" maxlength="2000"${disabled}></label>
+        <p class="setup-note">${relation.kind === 'depends_on' ? '移除后目标不再等它。' : '已经送达的资料不会从已执行的尝试里撤回。'}</p>
+        <div class="relation-actions"><button type="button" class="btn-ink" data-relation-remove-confirm="${esc(relation.id)}"${disabled}>确认移除</button><button type="button" class="btn-ghost" data-relation-remove-cancel${disabled}>取消</button></div></div>` : ''}
+    </li>`;
+  }).join('');
+  const candidates = relationCandidates([...items.values()], detail.id);
+  const composer = compact ? (relations.length ? '<p class="plate-hint">拉宽窗口后可以登记或移除关系。</p>' : '')
+    : detail.stoppedAt || !candidates.length ? ''
+    : `<form class="instruction-form" data-relation-form="${esc(detail.id)}">
+      <label for="relation-choice">登记关系</label>
+      <div class="instruction-send"><select id="relation-choice" name="relationChoice"${disabled}>${RELATION_CHOICES.map(choice => `<option value="${choice.value}"${choice.value === form.choice ? ' selected' : ''}>${esc(choice.label)}</option>`).join('')}</select>
+        <select name="relationOther" aria-label="另一端的任务" required${disabled}><option value="">选择任务…</option>${candidates.map(item => `<option value="${esc(item.id)}"${item.id === form.other ? ' selected' : ''}>${esc(`${item.projectId} · ${item.title}`)}</option>`).join('')}</select></div>
+      <textarea name="relationReason" rows="2" maxlength="2000" required placeholder="为什么：例如 B 要读 A 新增的表"${disabled}>${esc(form.reason)}</textarea>
+      <label class="plate-choice"><input type="checkbox" name="relationAffects"${form.affects ? ' checked' : ''}${disabled}><span>会改变目标、优先级或交付承诺（先等批准）</span></label>
+      <div class="instruction-send"><button type="submit" class="btn-ink"${disabled}>登记</button></div>
+      <p class="setup-note">资料只交来源完成后固定版本的结论摘要，不给来源仓库的访问；前置依赖只认对方完整完成。可以跨项目。</p>
+      ${form.error ? `<p class="form-error" role="alert">${esc(form.error)}</p>` : ''}
+      ${form.sent ? `<p class="setup-note" role="status">${esc(form.sent)}</p>` : ''}
+    </form>`;
+  if (!relations.length && !composer) return '';
+  return `<section class="sheet-instructions sheet-relations" aria-label="任务关系">${relations.length ? `<ol class="instructions">${rows}</ol>` : ''}${composer}</section>`;
+}
+
 /** 影子模式：校准表与确认 / 跳过 */
 export function intakePlate(decision: Extract<Decision, { kind: 'intake' }>, state: PlateState, compact: boolean): string {
   const key = `intake:${decision.id}`;
@@ -206,7 +274,7 @@ export function taskSheet(
   detail: WorkItemDetail,
   timeline: { entries: TimelineEntry[]; truncated: boolean } | undefined,
   projectName: string,
-  options: { compact: boolean; back: boolean; discussion?: string; usage?: ProjectUsage; instructions?: string; machine?: string },
+  options: { compact: boolean; back: boolean; discussion?: string; usage?: ProjectUsage; instructions?: string; relations?: string; machine?: string },
 ): string {
   const stages = [...detail.stages].sort((a, b) => a.seq - b.seq);
   const current = stages.find(stage => stage.status !== 'completed');
@@ -242,6 +310,7 @@ export function taskSheet(
     </header>
     <ol class="rail" aria-label="阶段">${stages.map(stage => stageCell(stage, current)).join('')}</ol>
     ${options.instructions ?? ''}
+    ${options.relations ?? ''}
     ${options.discussion ?? ''}
     <section class="sheet-log" aria-label="记录">
       <details class="goal"${timeline ? '' : ' open'}><summary>目标${detail.background ? '与背景' : ''}</summary><div class="prose">${esc(detail.goal)}${detail.background ? `\n\n${esc(detail.background)}` : ''}</div></details>

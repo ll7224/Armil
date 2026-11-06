@@ -20,7 +20,8 @@ import { LiveBoard, type ConnectionState } from '../live-board.js';
 import { buildTimeline, type TimelineEntry } from '../timeline.js';
 import type { BoardItem, Conversation, GateAction, LocalCli, TaskEvent, ModelProvider, ProjectSummary, ProjectUsage, PublishAgentOptions, UsageOverview, SetupAgent, SetupChange, SetupSnapshot, WorkItemDetail, JoinCode, Machines } from '../types.js';
 import { agentChoiceHtml, readAgentChoice } from '../agent-choice.js';
-import { blockedPlate, clearedPlate, instructionSection, intakePlate, looseSheet, plate, STATUS_NAMES, taskSheet, type InstructionFormState, type PlateState } from './detail.js';
+import { blockedPlate, clearedPlate, instructionSection, intakePlate, looseSheet, plate, relationSection, STATUS_NAMES, taskSheet, type InstructionFormState, type PlateState, type RelationFormState } from './detail.js';
+import { relationRequest } from '../relations.js';
 import { INSTRUCTION_STATUS_LABELS, newInstructionDraft } from '../instructions.js';
 import { callsign, esc } from './dom.js';
 import { ICONS } from './icons.js';
@@ -103,6 +104,8 @@ export class App {
   private plates = new Map<string, PlateState & { workItemId?: string }>();
   /** 各任务「追加执行要求」的草稿与提交状态；草稿带幂等键，发送失败重试沿用同一个键 */
   private instructionForms = new Map<string, InstructionFormState>();
+  /** 各任务关联区的新建草稿与移除确认；草稿带幂等键，登记成功后才换新 */
+  private relationForms = new Map<string, RelationFormState>();
   private drawnPlate = '';
   private timers = new Map<string, ReturnType<typeof setTimeout>>();
   private live?: LiveBoard;
@@ -198,6 +201,13 @@ export class App {
 
   /** 讨论区不在看板里：按事件合并消息；阶段变化可能改变「能否在讨论中出方案」，重新读取 */
   private onEvent(event: TaskEvent): void {
+    if (event.type === 'work_item.relation') {
+      const { relation } = event.payload;
+      this.debounce('decisions', 200, () => void this.refreshDecisions());
+      const selected = this.selection?.kind === 'task' ? this.selection.id : undefined;
+      if (selected && (selected === relation.sourceWorkItemId || selected === relation.targetWorkItemId)) this.debounce('detail', 300, () => void this.loadDetail(selected));
+      return;
+    }
     if (event.type === 'work_item.instruction') {
       const { instruction } = event.payload;
       this.debounce('decisions', 200, () => void this.refreshDecisions());
@@ -790,6 +800,7 @@ export class App {
         scroll.innerHTML = taskSheet(cached.detail, cached.timeline, this.projectName(cached.detail.projectId), { compact: this.compact, back,
           discussion: discussionSection(selection.id, talk?.data, talk?.error), usage: cached.usage,
           instructions: instructionSection(cached.detail, this.instructionForm(selection.id), this.compact),
+          relations: relationSection(cached.detail, this.board.items, this.relationForm(selection.id), this.compact),
           ...(cached.detail.machineId ? { machine: boundMachineLabel(this.machinesData, cached.detail.machineId) } : {}) });
         const instructionAgain = scroll.querySelector<HTMLTextAreaElement>('textarea[name=instruction]');
         if (instructionAgain && instructionCaret) { instructionAgain.focus({ preventScroll: true }); instructionAgain.setSelectionRange(instructionCaret.start, instructionCaret.end); }
@@ -983,6 +994,7 @@ export class App {
       }
       this.rememberNote(event.target as HTMLTextAreaElement);
       this.rememberInstruction(target);
+      this.rememberRelation(target);
       this.rememberEditor();
     });
     this.root.addEventListener('keydown', event => {
@@ -1241,6 +1253,18 @@ export class App {
       await deleteToken(this.client.baseUrl);
       return this.onSignOut();
     }
+    const removeRelation = hit<HTMLButtonElement>('[data-relation-remove]');
+    if (removeRelation && this.selection?.kind === 'task') {
+      // 第一次点击只展开确认（偃师不弹系统对话框）
+      this.relationForms.set(this.selection.id, { ...this.relationForm(this.selection.id), confirmRemove: removeRelation.dataset.relationRemove, removeReason: '', error: undefined });
+      return this.renderPane();
+    }
+    if (hit('[data-relation-remove-cancel]') && this.selection?.kind === 'task') {
+      this.relationForms.set(this.selection.id, { ...this.relationForm(this.selection.id), confirmRemove: undefined, removeReason: undefined });
+      return this.renderPane();
+    }
+    const confirmRemove = hit<HTMLButtonElement>('[data-relation-remove-confirm]');
+    if (confirmRemove && this.selection?.kind === 'task') return this.removeRelation(this.selection.id, confirmRemove.dataset.relationRemoveConfirm!);
     const control = hit<HTMLButtonElement>('[data-control]');
     if (control) return this.controlTask(control.dataset.control!, control.closest<HTMLElement>('[data-recovery]')!);
     const act = hit<HTMLButtonElement>('[data-act]');
@@ -1266,6 +1290,7 @@ export class App {
     if (form.matches('[data-inspection-form]')) return this.inspectProject(form);
     if (form.matches('[data-discussion-form]')) return this.sendDiscussion(form);
     if (form.matches('[data-instruction-form]')) return this.sendInstruction(form);
+    if (form.matches('[data-relation-form]')) return this.sendRelation(form);
     if (form.matches('[data-plate]') && form.dataset.plate!.startsWith('clarification:')) return this.decide(form.dataset.plate!, 'answer', form);
   }
 
@@ -1591,6 +1616,9 @@ export class App {
       if (kind === 'gate') {
         await this.client.decideGate(id, action as GateAction, note);
         done = { approve: '已放行', reject: '已拒绝', 'request-changes': '已退回修改', stop: '已停止任务' }[action as GateAction];
+      } else if (kind === 'relation') {
+        await this.client.decideRelation(id, action === 'approve' ? 'approved' : 'rejected', note);
+        done = action === 'approve' ? '已批准，关系生效' : '已拒绝，不登记这条关系';
       } else if (kind === 'instruction') {
         if (!workItemId) throw new Error('这件事已经处理完了，请刷新。');
         await this.client.decideInstruction(workItemId, id, action === 'approve' ? 'approved' : 'rejected', note);
@@ -1623,6 +1651,57 @@ export class App {
       this.plates.set(key, { error: `没能提交：${(failure as Error).message}` });
       this.renderPlate();
     }
+  }
+
+  private relationForm(id: string): RelationFormState {
+    let state = this.relationForms.get(id);
+    if (!state) this.relationForms.set(id, state = { choice: 'wait-for', other: '', reason: '', affects: false, clientKey: crypto.randomUUID() });
+    return state;
+  }
+
+  /** 关联区的输入随输入记下：后台事件让详情重画时不冲掉 */
+  private rememberRelation(target: HTMLInputElement): void {
+    if (this.selection?.kind !== 'task' || !target.closest?.('.sheet-relations')) return;
+    const state = this.relationForm(this.selection.id);
+    if (target.name === 'relationChoice') state.choice = target.value;
+    if (target.name === 'relationOther') state.other = target.value;
+    if (target.name === 'relationReason') state.reason = target.value;
+    if (target.name === 'relationAffects') state.affects = target.checked;
+    if (target.name === 'relationRemoveReason') state.removeReason = target.value;
+    state.sent = undefined;
+  }
+
+  /** 登记关系：会成环、重复、目标已完成等由核心拒绝并说明原因，草稿与幂等键保留 */
+  private async sendRelation(form: HTMLFormElement): Promise<void> {
+    const id = form.dataset.relationForm!;
+    const state = this.relationForm(id);
+    const request = relationRequest(state.choice, id, state.other);
+    if (!request || !state.reason.trim() || state.busy) return;
+    this.relationForms.set(id, { ...state, busy: true, error: undefined, sent: undefined });
+    this.renderPane();
+    try {
+      const relation = await this.client.createRelation({ ...request, reason: state.reason.trim(), affectsCommitments: state.affects, clientKey: state.clientKey });
+      this.relationForms.set(id, { choice: state.choice, other: '', reason: '', affects: false, clientKey: crypto.randomUUID(),
+        sent: relation.status === 'awaiting_decision' ? '已登记，等批准后生效' : '已登记' });
+    } catch (error) {
+      this.relationForms.set(id, { ...this.relationForm(id), busy: false, error: `没有登记：${(error as Error).message}` });
+    }
+    await this.loadDetail(id);
+  }
+
+  private async removeRelation(viewing: string, relationId: string): Promise<void> {
+    const state = this.relationForm(viewing);
+    const reason = state.removeReason?.trim();
+    if (!reason) { this.relationForms.set(viewing, { ...state, error: '请写明移除原因。' }); return this.renderPane(); }
+    this.relationForms.set(viewing, { ...state, busy: true, error: undefined });
+    this.renderPane();
+    try {
+      await this.client.removeRelation(relationId, reason);
+      this.relationForms.set(viewing, { ...this.relationForm(viewing), busy: false, confirmRemove: undefined, removeReason: undefined, sent: '已移除' });
+    } catch (error) {
+      this.relationForms.set(viewing, { ...this.relationForm(viewing), busy: false, error: `没有移除：${(error as Error).message}` });
+    }
+    await this.loadDetail(viewing);
   }
 
   private instructionForm(id: string): InstructionFormState {

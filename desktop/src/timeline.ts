@@ -9,7 +9,7 @@
 import { CAPABILITY_LABELS } from './agent-choice.js';
 import { STAGE_LABELS } from './board.js';
 import { INSTRUCTION_MODE_LABELS } from './instructions.js';
-import type { Escalation, GateApproval, ProductArtifact, StageTask, WorkItem, WorkItemInstruction } from './types.js';
+import type { Escalation, GateApproval, ProductArtifact, StageTask, WorkItem, WorkItemInstruction, WorkItemRelation } from './types.js';
 
 /** 时间线里的一个事件（核心 /work-items/{id}/events 返回的完整事件） */
 export type HistoryEvent =
@@ -25,6 +25,7 @@ export type HistoryEvent =
   | { seq: number; createdAt: string; type: 'work_item.archived'; payload: { workItemId: string; archived: boolean; actor: string } }
   | { seq: number; createdAt: string; type: 'attempt.machine'; payload: { workItemId: string; stageId: string; attempt: number; machineId: string; machineName: string; action: 'assigned' | 'result' | 'voided'; reason?: string } }
   | { seq: number; createdAt: string; type: 'work_item.instruction'; payload: { instruction: WorkItemInstruction } }
+  | { seq: number; createdAt: string; type: 'work_item.relation'; payload: { relation: WorkItemRelation } }
   | { seq: number; createdAt: string; type: 'stage_task.stale_result'; payload: { workItemId: string; stageId: string; attempt: number; outcome: 'completed' | 'failed' | 'needs_attention' | 'rework' | 'released'; detail?: string } };
 
 /**
@@ -70,6 +71,7 @@ export function buildTimeline(events: HistoryEvent[]): TimelineEntry[] {
   const escalations = new Map<string, Escalation>();
   const artifacts = new Map<string, ProductArtifact>();
   const instructions = new Map<string, WorkItemInstruction>();
+  const relations = new Map<string, WorkItemRelation>();
   let item: WorkItem | undefined;
   const push = (event: HistoryEvent, entry: Omit<TimelineEntry, 'seq' | 'at'>) => entries.push({ seq: event.seq, at: event.createdAt, ...entry });
   /** 同一事务里刚记过一条待处理（门禁、越界请求或澄清），阶段随之转待人处理时不再重复记一条 */
@@ -209,6 +211,32 @@ export function buildTimeline(events: HistoryEvent[]): TimelineEntry[] {
         else if (next.status === 'verified') push(event, { actor: '核心', tone: 'success', text: `第 ${next.inputRevision} 版要求已核验`, ...(next.verifiedNote ? { detail: next.verifiedNote } : {}) });
         else if (next.status === 'rejected') push(event, { actor: person(next.decidedBy), tone: 'human', text: '拒绝了改变方案，按原要求继续', ...(next.decisionNote ? { detail: next.decisionNote } : {}) });
         else if (next.status === 'superseded') push(event, { actor: '核心', tone: 'quiet', text: '任务已停止，追加的要求不再生效' });
+        break;
+      }
+      case 'work_item.relation': {
+        // 任务关系（PC-03）：登记与决定是人的动作，固定、送达、采用与来源更新是核心记下的事实
+        const next = event.payload.relation;
+        const previous = relations.get(next.id);
+        relations.set(next.id, next);
+        const what = next.kind === 'depends_on' ? '前置依赖' : '资料关联';
+        const who = next.origin === 'coordination' ? '总协调' : person(next.actor);
+        if (!previous) {
+          push(event, next.status === 'awaiting_decision'
+            ? { actor: who, tone: 'attention', text: `提出${what}，会改变目标、优先级或交付承诺，等你批准`, detail: [next.reason, next.evidence].filter(Boolean).join('\n') }
+            : { actor: who, tone: 'human', text: `登记了${what}`, detail: [next.reason, next.evidence].filter(Boolean).join('\n') });
+        } else if (previous.status !== next.status) {
+          if (next.status === 'active') push(event, { actor: person(next.decidedBy), tone: 'human', text: `批准了${what}` });
+          else if (next.status === 'rejected') push(event, { actor: person(next.decidedBy), tone: 'human', text: `拒绝了${what}`, ...(next.decisionNote ? { detail: next.decisionNote } : {}) });
+          else if (next.status === 'removed') push(event, { actor: '你', tone: 'human', text: `移除了${what}`, ...(next.removedReason ? { detail: next.removedReason } : {}) });
+        } else if (next.adopted && !previous.adopted) {
+          push(event, { actor: '核心', tone: 'success', text: `交来的资料已被采用（第 ${next.adopted.attempt} 次尝试）`, detail: next.adopted.evidence });
+        } else if (next.delivered && !previous.delivered) {
+          push(event, { actor: '核心', tone: 'quiet', text: `资料已送达第 ${next.delivered.attempt} 次尝试（版本 ${next.delivered.digest}）` });
+        } else if (next.sourceChangedAt && !previous.sourceChangedAt) {
+          push(event, { actor: '核心', tone: 'attention', text: '来源有了新结论，已载入的版本没有被替换', detail: '需要时给目标追加要求。' });
+        } else if (next.pinned && next.pinned.digest !== previous.pinned?.digest) {
+          push(event, { actor: '核心', tone: 'quiet', text: `来源结论已固定（版本 ${next.pinned.digest}）`, detail: next.pinned.summary });
+        }
         break;
       }
       case 'stage_task.stale_result': {

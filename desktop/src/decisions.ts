@@ -16,6 +16,8 @@ export type Decision =
   | { kind: 'escalation'; id: string; workItemId: string; workItemTitle: string; title: string; body: string; loopback: boolean; createdAt: string }
   /** 待批准的改变方案（运行中纠正，PC-02）：批准后载入，拒绝则按原要求继续 */
   | { kind: 'instruction'; id: string; workItemId: string; workItemTitle: string; title: string; body: string; createdAt: string }
+  /** 等批准的任务关系（PC-03）：会改变目标、优先级或交付承诺，批准前不阻止也不送达 */
+  | { kind: 'relation'; id: string; workItemId: string; workItemTitle: string; title: string; body: string; createdAt: string }
   | { kind: 'candidate'; id: string; projectId: string; title: string; body: string; url: string; score: number; createdAt: string }
   | {
     kind: 'intake'; id: string; projectId: string; title: string; body: string; createdAt: string;
@@ -84,6 +86,13 @@ export function toDecisions(pending: PendingDecisions, board: Board, projectName
     ...pending.escalations.map(escalation => ({
       kind: 'escalation' as const, id: escalation.id, workItemId: escalation.workItemId, workItemTitle: titleOf(escalation.workItemId),
       title: `越界请求（${ESCALATION_KINDS[escalation.kind]}）：${escalation.subject}`, body: escalation.detail ?? '', loopback: escalation.kind === 'network' && ['localhost', '127.0.0.1', '::1'].includes(escalation.subject.toLowerCase()), createdAt: escalation.createdAt,
+    })),
+    ...(pending.relations ?? []).map(relation => ({
+      kind: 'relation' as const, id: relation.id, workItemId: relation.targetWorkItemId, workItemTitle: titleOf(relation.targetWorkItemId),
+      title: `关系安排：${relation.kind === 'depends_on' ? `「${titleOf(relation.targetWorkItemId)}」等「${titleOf(relation.sourceWorkItemId)}」完成` : `把「${titleOf(relation.sourceWorkItemId)}」的结论交给「${titleOf(relation.targetWorkItemId)}」`}`,
+      body: [`原因：${relation.reason}`, ...(relation.evidence ? [`依据：${relation.evidence}`] : []),
+        `提出方：${relation.origin === 'coordination' ? '总协调' : relation.actor}`, '', '提出方标明会改变目标、优先级或交付承诺。批准后生效；拒绝则不登记。'].join('\n'),
+      createdAt: relation.createdAt,
     })),
     ...(pending.instructions ?? []).map(instruction => ({
       kind: 'instruction' as const, id: instruction.id, workItemId: instruction.workItemId, workItemTitle: titleOf(instruction.workItemId),
