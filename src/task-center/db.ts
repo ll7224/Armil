@@ -964,6 +964,55 @@ export const MIGRATIONS: ReadonlyArray<{ version: number; sql: string }> = [
   ` },
   // PC-04（#145）：任务可绑定一台远端机器；绑定后 CLI 阶段只派给它，离线时等待，不退回本机或别的机器
   { version: 36, sql: `ALTER TABLE work_items ADD COLUMN machine_id TEXT;` },
+  // PC-03（#144）：任务关系。context 把来源任务固定版本的结论交给目标（不阻止执行），
+  // depends_on 让目标等来源完整完成；可以跨项目。旧的同项目 dependencies 数组语义不变
+  { version: 37, sql: `
+      CREATE TABLE work_item_relations (
+        id TEXT PRIMARY KEY,
+        kind TEXT NOT NULL CHECK (kind IN ('context', 'depends_on')),
+        source_work_item_id TEXT NOT NULL REFERENCES work_items(id),
+        target_work_item_id TEXT NOT NULL REFERENCES work_items(id),
+        reason TEXT NOT NULL,
+        -- admin：管理员明确安排；coordination：总协调识别的技术依赖（须附依据）
+        origin TEXT NOT NULL CHECK (origin IN ('admin', 'coordination')),
+        evidence TEXT,
+        actor TEXT NOT NULL,
+        -- 调用方的幂等键（总协调为 coordination:<消息 id>）
+        client_key TEXT UNIQUE,
+        -- awaiting_decision：会改变目标、优先级或交付承诺，等管理员批准；生效前不阻止也不送达
+        status TEXT NOT NULL CHECK (status IN ('awaiting_decision', 'active', 'rejected', 'removed')),
+        decided_by TEXT,
+        decision_note TEXT,
+        -- context：来源结论的固定版本（来源任务完成后固定；目标载入后不再替换）
+        pinned_stage_id TEXT,
+        pinned_attempt INTEGER,
+        pinned_digest TEXT,
+        pinned_summary TEXT,
+        pinned_at TEXT,
+        -- 目标已载入后来源又产生了不同的结论：只标记，不替换
+        source_changed_at TEXT,
+        -- 已送达：目标的哪次尝试载入了哪个版本
+        delivered_stage_id TEXT,
+        delivered_attempt INTEGER,
+        delivered_input_revision INTEGER,
+        delivered_digest TEXT,
+        delivered_at TEXT,
+        -- 已采用：目标在结果里声明 CONTEXT_USED 的那次尝试与原文
+        adopted_stage_id TEXT,
+        adopted_attempt INTEGER,
+        adopted_evidence TEXT,
+        adopted_at TEXT,
+        removed_reason TEXT,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      );
+      CREATE UNIQUE INDEX work_item_relations_pair ON work_item_relations (kind, source_work_item_id, target_work_item_id)
+        WHERE status IN ('awaiting_decision', 'active');
+      CREATE INDEX work_item_relations_target ON work_item_relations (target_work_item_id, status);
+      CREATE INDEX work_item_relations_source ON work_item_relations (source_work_item_id, status);
+      -- 每次尝试的输入清单：输入版本与载入的资料固定版本（执行结果据此说明用了哪些输入）
+      ALTER TABLE stage_tasks ADD COLUMN input_manifest TEXT;
+  ` },
 ];
 
 /** 当前代码期望的结构版本 */

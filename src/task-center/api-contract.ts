@@ -424,6 +424,40 @@ export const WorkItemInstructionDecisionSchema = z.object({
   note: z.string().trim().max(2000).optional(),
 }).strict().meta({ id: 'WorkItemInstructionDecision' });
 
+/** 任务关系（PC-03）：context 交付来源结论的固定版本（不阻止执行），depends_on 等来源完整完成；可以跨项目 */
+export const WorkItemRelationInputSchema = z.object({
+  kind: z.enum(['context', 'depends_on']),
+  sourceWorkItemId: z.string().min(1),
+  targetWorkItemId: z.string().min(1),
+  reason: z.string().trim().min(1).max(2_000),
+  evidence: z.string().trim().max(4_000).optional(),
+  affectsCommitments: z.boolean().optional().describe('会改变目标、业务优先级或交付承诺：先等管理员批准'),
+  clientKey: z.string().trim().min(1).max(200).optional().describe('幂等键：同键同内容返回原关系，同键不同内容 409'),
+}).strict().meta({ id: 'WorkItemRelationInput' });
+
+export const WorkItemRelationSchema = z.object({
+  id: z.string(), kind: z.enum(['context', 'depends_on']), sourceWorkItemId: z.string(), targetWorkItemId: z.string(),
+  reason: z.string(), origin: z.enum(['admin', 'coordination']), evidence: z.string().optional(), actor: z.string(), clientKey: z.string().optional(),
+  status: z.enum(['awaiting_decision', 'active', 'rejected', 'removed']),
+  decidedBy: z.string().optional(), decisionNote: z.string().optional(),
+  pinned: z.object({ stageId: z.string(), attempt: z.number().int(), digest: z.string(), summary: z.string(), at: z.string() }).optional()
+    .describe('来源结论的固定版本：来源任务完成后固定；目标载入后不再替换'),
+  sourceChangedAt: z.string().optional().describe('目标载入后来源又产生了不同的结论：只标记，不替换'),
+  delivered: z.object({ stageId: z.string(), attempt: z.number().int(), inputRevision: z.number().int(), digest: z.string(), at: z.string() }).optional()
+    .describe('已送达：目标的哪次尝试载入了哪个版本'),
+  adopted: z.object({ stageId: z.string(), attempt: z.number().int(), evidence: z.string(), at: z.string() }).optional()
+    .describe('已采用：目标在结果里声明 CONTEXT_USED 的那次尝试与原文；只送达不算采用'),
+  removedReason: z.string().optional(),
+  createdAt: z.string(), updatedAt: z.string(),
+}).meta({ id: 'WorkItemRelation' });
+
+export const WorkItemRelationDecisionSchema = z.object({
+  decision: z.enum(['approved', 'rejected']),
+  note: z.string().trim().max(2000).optional(),
+}).strict().meta({ id: 'WorkItemRelationDecision' });
+
+export const WorkItemRelationRemoveSchema = z.object({ reason: z.string().trim().min(1).max(2000) }).strict().meta({ id: 'WorkItemRelationRemove' });
+
 /** 发布任务时按阶段能力可选的执行 Agent（#90）；reason 为当前不可用原因 */
 export const PublishAgentOptionsSchema = z.object({
   options: z.array(z.object({
@@ -444,6 +478,10 @@ export const WorkItemDetailSchema = WorkItemSchema.extend({
   cleanups: z.array(CleanupTaskSchema),
   controls: WorkItemControlsSchema.optional(),
   instructions: z.array(WorkItemInstructionSchema).default([]).describe('运行中追加的要求，按收到的顺序'),
+  relations: z.array(WorkItemRelationSchema).default([]).describe('与本任务相关的关系（本任务是来源或目标），按登记顺序'),
+  inputManifests: z.record(z.string(), z.object({ inputRevision: z.number().int(), contexts: z.array(z.object({
+    relationId: z.string(), sourceWorkItemId: z.string(), sourceStageId: z.string(), sourceAttempt: z.number().int(), digest: z.string() })) }))
+    .default({}).describe('各阶段最近一次尝试的输入清单：输入版本与载入的资料固定版本'),
 }).meta({ id: 'WorkItemDetail' });
 
 export const ProjectSummarySchema = z.object({
@@ -529,6 +567,7 @@ export const TaskEventSchema = z.discriminatedUnion('type', [
   z.object({ seq: z.number().int(), type: z.literal('work_item.controlled'), createdAt: z.string(), payload: z.object({ workItemId: z.string(), stageId: z.string(), attempt: z.number().int(), action: z.enum(['retry', 'stop']), actor: z.string(), note: z.string().optional(), oldAgentId: z.string().optional(), newAgentId: z.string().optional(), route: z.object({provider:z.string(),model:z.string(),engine:z.string(),connectionId:z.string().optional()}).optional() }) }),
   z.object({ seq: z.number().int(), type: z.literal('intake.updated'), createdAt: z.string(), payload: z.object({ intake: IntakeStateSchema }) }),
   z.object({ seq: z.number().int(), type: z.literal('work_item.instruction'), createdAt: z.string(), payload: z.object({ instruction: WorkItemInstructionSchema }) }),
+  z.object({ seq: z.number().int(), type: z.literal('work_item.relation'), createdAt: z.string(), payload: z.object({ relation: WorkItemRelationSchema }) }),
   z.object({ seq: z.number().int(), type: z.literal('stage_task.stale_result'), createdAt: z.string(), payload: z.object({
     workItemId: z.string(), stageId: z.string(), attempt: z.number().int(),
     outcome: z.enum(['completed', 'failed', 'needs_attention', 'rework', 'released']), detail: z.string().optional(),
@@ -609,8 +648,8 @@ export const CoordinationIndexSchema = z.object({
 }).meta({id:'CoordinationIndex'});
 export const CoordinationSnapshotSchema = z.object({
   conversation:CoordinationConversationSchema,messages:z.array(CoordinationMessageSchema),nextBefore:z.number().int().nullable(),seq:z.number().int(),
-  actions:z.array(z.object({messageId:z.string(),kind:z.enum(['publish','plan','instruct']),status:z.enum(['pending','done']),input:CoordinationActionInput,
-    result:z.object({workItemId:z.string().optional(),planId:z.string().optional(),instructionId:z.string().optional()}).nullable()})),
+  actions:z.array(z.object({messageId:z.string(),kind:z.enum(['publish','plan','instruct','relate']),status:z.enum(['pending','done']),input:CoordinationActionInput,
+    result:z.object({workItemId:z.string().optional(),planId:z.string().optional(),instructionId:z.string().optional(),relationId:z.string().optional()}).nullable()})),
   workItems:z.array(WorkItemSchema),
 }).meta({id:'CoordinationSnapshot'});
 /** 写入 components.schemas 的全部结构，顺序即文档中的顺序 */
@@ -618,7 +657,7 @@ const SCHEMAS = [
   CoordinationIndexSchema, CoordinationSnapshotSchema, CoordinationConversationSchema, CoordinationCreateSchema, CoordinationPostSchema, CoordinationMessageSchema,
   ConnectionDiagnosticsSchema, ConnectionDiagnosticsResultSchema, SetupChangeSchema, SetupSnapshotSchema, RepositoryCheckSchema, RepositoryCheckResultSchema,
   DiscussionMessageSchema, DiscussionSchema, DiscussionPostSchema, ProjectDiscussionMessageSchema, ProjectDiscussionSchema,ProjectPlanSchema,ProjectPlanDecisionSchema,ProjectSuggestionSchema,ProjectInspectionSchema,ProjectSuggestionsDecisionSchema,ProjectReviewsSchema,ProjectSuggestionsSchema,
-  WorkItemControlSchema, WorkItemControlsSchema, WorkItemInstructionInputSchema, WorkItemInstructionSchema, WorkItemInstructionDecisionSchema, PublishAgentOptionsSchema, ErrorSchema, NewWorkItemSchema, WorkItemSchema, StageTaskSchema, WorkItemDetailSchema,
+  WorkItemControlSchema, WorkItemControlsSchema, WorkItemInstructionInputSchema, WorkItemInstructionSchema, WorkItemInstructionDecisionSchema, WorkItemRelationInputSchema, WorkItemRelationSchema, WorkItemRelationDecisionSchema, WorkItemRelationRemoveSchema, PublishAgentOptionsSchema, ErrorSchema, NewWorkItemSchema, WorkItemSchema, StageTaskSchema, WorkItemDetailSchema,
   ProjectSummarySchema, SnapshotSchema, ProjectUsageSchema, UsageOverviewSchema, StageLogSchema, TokenSchema,
   EscalationSchema, NetworkDenialSchema, EscalationDecisionSchema, GateApprovalSchema, GateDecisionSchema,
   ProductArtifactSchema, ClarificationAnswerSchema, CandidateScoreSchema, IssueCandidateSchema, CandidateDecisionSchema,
@@ -634,7 +673,7 @@ const errors = {
   401: { description: '缺少或无效的管理员令牌', ...json('Error') },
 };
 
-const REQUEST_SCHEMAS = new Set<z.ZodType>([CoordinationPostSchema, CoordinationCreateSchema,ProjectInspectionSchema,ProjectSuggestionsDecisionSchema,ProjectPlanDecisionSchema, ConnectionDiagnosticsSchema, DiscussionPostSchema, SetupChangeSchema, RepositoryCheckSchema, WorkItemControlSchema, WorkItemInstructionInputSchema, WorkItemInstructionDecisionSchema, NewWorkItemSchema, EscalationDecisionSchema, GateDecisionSchema, ClarificationAnswerSchema, CandidateDecisionSchema, ThresholdConfirmSchema, MachineSettingsSchema, WorkItemArchiveSchema]);
+const REQUEST_SCHEMAS = new Set<z.ZodType>([CoordinationPostSchema, CoordinationCreateSchema,ProjectInspectionSchema,ProjectSuggestionsDecisionSchema,ProjectPlanDecisionSchema, ConnectionDiagnosticsSchema, DiscussionPostSchema, SetupChangeSchema, RepositoryCheckSchema, WorkItemControlSchema, WorkItemInstructionInputSchema, WorkItemInstructionDecisionSchema, WorkItemRelationInputSchema, WorkItemRelationDecisionSchema, WorkItemRelationRemoveSchema, NewWorkItemSchema, EscalationDecisionSchema, GateDecisionSchema, ClarificationAnswerSchema, CandidateDecisionSchema, ThresholdConfirmSchema, MachineSettingsSchema, WorkItemArchiveSchema]);
 
 function componentSchemas(): Record<string, unknown> {
   // Requests are described as clients send them (defaults optional), responses as the core returns them.
@@ -876,6 +915,36 @@ export function buildOpenApiDocument(version: string): Record<string, unknown> {
             503: { description: '核心未启用任务控制', ...json('Error') } },
         },
       }])),
+      '/api/v1/work-item-relations': {
+        get: {
+          summary: '按状态列出任务关系（缺省为等批准的），供「待我决定」使用',
+          parameters: [{ name: 'status', in: 'query', required: false, schema: { type: 'string', enum: ['awaiting_decision', 'active', 'rejected', 'removed'] } }],
+          responses: { 200: { description: '关系', content: { 'application/json': { schema: { type: 'object', properties: { relations: { type: 'array', items: ref('WorkItemRelation') } }, required: ['relations'] } } } }, 400: errors[400], 401: errors[401] },
+        },
+        post: {
+          summary: '登记任务关系（可跨项目）：context 交付来源结论的固定版本，depends_on 等来源完整完成；给已开始的目标加前置依赖会经运行中纠正暂停',
+          requestBody: { required: true, ...json('WorkItemRelationInput') },
+          responses: { 201: { description: '已登记', ...json('WorkItemRelation') }, ...errors,
+            403: { description: '来源或目标不在核心配置的项目内', ...json('Error') }, 404: { description: '来源或目标不存在', ...json('Error') },
+            409: { description: '会形成循环、已有相同关系、目标已完成或已停止、同键不同内容', ...json('Error') } },
+        },
+      },
+      '/api/v1/work-item-relations/{id}/decision': {
+        post: {
+          summary: '批准或拒绝等决定的关系',
+          parameters: [{ name: 'id', in: 'path', required: true, schema: { type: 'string' } }],
+          requestBody: { required: true, ...json('WorkItemRelationDecision') },
+          responses: { 200: { description: '更新后的关系', ...json('WorkItemRelation') }, ...errors, 404: { description: '不存在', ...json('Error') }, 409: { description: '当前不需要决定', ...json('Error') } },
+        },
+      },
+      '/api/v1/work-item-relations/{id}/remove': {
+        post: {
+          summary: '移除关系：前置依赖不再阻止目标；已送达的资料不会从已执行的尝试里撤回',
+          parameters: [{ name: 'id', in: 'path', required: true, schema: { type: 'string' } }],
+          requestBody: { required: true, ...json('WorkItemRelationRemove') },
+          responses: { 200: { description: '更新后的关系', ...json('WorkItemRelation') }, ...errors, 404: { description: '不存在', ...json('Error') }, 409: { description: '已不再生效', ...json('Error') } },
+        },
+      },
       '/api/v1/instructions': {
         get: {
           summary: '按状态列出运行中纠正的要求（缺省为待批准的改变方案），供「待我决定」使用',

@@ -150,7 +150,23 @@ export function instructionBriefing(store: TaskStore, workItem: WorkItem, stage:
  * - 其他阶段：管理员批准的那一版方案（工作项记录的 approvedPlanId，而不是最新一版）。
  */
 export function stageBriefing(store: TaskStore, workItem: WorkItem, stage: StageTask): string[] {
-  return [...baseBriefing(store, workItem, stage), ...instructionBriefing(store, workItem, stage)];
+  return [...baseBriefing(store, workItem, stage), ...contextBriefing(store, workItem), ...instructionBriefing(store, workItem, stage)];
+}
+
+/**
+ * 其他任务交给本任务的资料（PC-03）：只给固定版本的结论摘要与出处，不给来源仓库的访问；
+ * 要求执行者在实际采用时写 CONTEXT_USED 声明，核心据此记「已采用」（只送达不算采用）。
+ */
+export function contextBriefing(store: TaskStore, workItem: WorkItem): string[] {
+  const contexts = store.listRelations(workItem.id)
+    .filter(relation => relation.kind === 'context' && relation.status === 'active' && relation.targetWorkItemId === workItem.id && relation.pinned);
+  if (contexts.length === 0) return [];
+  return [
+    '其他任务交给你的资料（固定版本，只作参考；与你的目标或管理员追加的要求冲突时以后者为准；你没有来源仓库的访问权）：',
+    ...contexts.flatMap(relation => [`【资料 ${relation.id}】原因：${relation.reason}`, relation.pinned!.summary, '']),
+    '如果实际采用了某条资料，在最后的总结里单独写一行 CONTEXT_USED: <资料编号>（采用几条写几行）；没有采用就不写。',
+    '',
+  ];
 }
 
 function baseBriefing(store: TaskStore, workItem: WorkItem, stage: StageTask): string[] {

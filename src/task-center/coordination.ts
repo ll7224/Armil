@@ -25,7 +25,7 @@ const conversationFrom = (r: Row): CoordinationConversation => ({ id: r.id, titl
 /** 事件所属的工作项 id；字段与 TaskStore.listWorkItemEvents 的筛选一致 */
 const workItemOf = (payload: Row): string | undefined => payload.workItem?.id ?? payload.workItemId ?? payload.stageTask?.workItemId
   ?? payload.escalation?.workItemId ?? payload.gate?.workItemId ?? payload.artifact?.workItemId ?? payload.candidate?.workItemId
-  ?? payload.instruction?.workItemId;
+  ?? payload.instruction?.workItemId ?? payload.relation?.targetWorkItemId;
 
 export class CoordinationService {
   private unsubscribe?: () => void;
@@ -192,7 +192,7 @@ export class CoordinationService {
             throw e;
           }
           const reference=JSON.parse(result);
-          text=reference.instructionId ? '已恢复原追加要求记录，生效进展会回到这里。' : reference.workItemId ? '已恢复原派工记录，关联任务见下方。' : '已恢复原方案记录，请在待我决定中查看。';
+          text=reference.relationId ? '已恢复原关系记录，关联任务见下方。' : reference.instructionId ? '已恢复原追加要求记录，生效进展会回到这里。' : reference.workItemId ? '已恢复原派工记录，关联任务见下方。' : '已恢复原方案记录，请在待我决定中查看。';
         } else {
           const unavailable = this.deps.agents.connectionUnavailable(agent);
           if (unavailable) throw new CoordinationError(409,unavailable);
@@ -245,15 +245,17 @@ export class CoordinationService {
 
   private execute(c: CoordinationConversation, m: CoordinationMessage, raw: CoordinationAction) {
     const action = CoordinationActionInput.parse(raw); this.check(c);
-    const projectId = action.kind === 'instruct' ? this.deps.store.getWorkItem(action.workItemId)?.projectId : action.projectId;
-    if (!projectId || !c.projectIds.includes(projectId)) throw new CoordinationError(403,'动作目标不在授权项目中');
-    if ((action.kind === 'publish' || action.kind === 'instruct') && m.intent !== 'delegate') throw new CoordinationError(403,'本条消息仅授权讨论；请使用“委托任务”发送明确要求');
+    const targets = action.kind === 'instruct' ? [action.workItemId] : action.kind === 'relate' ? [action.sourceWorkItemId, action.targetWorkItemId] : [];
+    const projectIds = action.kind === 'publish' || action.kind === 'plan' ? [action.projectId] : targets.map(id => this.deps.store.getWorkItem(id)?.projectId);
+    if (projectIds.some(id => !id || !c.projectIds.includes(id))) throw new CoordinationError(403,'动作目标不在授权项目中');
+    if ((action.kind === 'publish' || action.kind === 'instruct' || action.kind === 'relate') && m.intent !== 'delegate') throw new CoordinationError(403,'本条消息仅授权讨论；请使用“委托任务”发送明确要求');
     // 登记与执行同事务：执行失败不留记录，模型可改正后重新调用
     return this.deps.store.executeCoordinationAction(m.id,m.actor,{kind:action.kind,input:JSON.stringify(action)});
   }
   private tools(m: CoordinationMessage): ReplyRequest['tools'] {
     const tools: ReplyRequest['tools'] = [{name:'read_task',description:'按任务 ID 读取完整任务、阶段、审批和产物，仅限对话授权项目。',parameters:{type:'object',properties:{id:{type:'string'}},required:['id'],additionalProperties:false}},{name:'read_state',description:'读取授权项目的真实任务与待审方案。',parameters:{type:'object',properties:{},required:[],additionalProperties:false}},
       {name:'plan',description:'提交一个项目的待审方案，不批准、不执行。expectedVersion 使用当前最新项目方案版本，无方案时为0。',parameters:{type:'object',properties:{projectId:{type:'string'},expectedVersion:{type:'integer'},plan:{type:'object',properties:{content:{type:'string'},tasks:{type:'array',items:{type:'object',properties:{key:{type:'string'},title:{type:'string'},goal:{type:'string'},acceptance:{type:'string'},template:{type:'string',enum:['development','product-analysis','standalone-test']},dependsOn:{type:'array',items:{type:'string'}}},required:['key','title','goal','acceptance','template','dependsOn'],additionalProperties:false}}},required:['content','tasks'],additionalProperties:false}},required:['projectId','expectedVersion','plan'],additionalProperties:false}}];
+    if (m.intent==='delegate') tools.push({name:'relate',description:'在授权项目的两个任务之间登记关系（可跨项目）：context 把来源任务完成后的结论交给目标任务作参考，depends_on 让目标等来源完整完成。必须附依据；会改变目标、优先级或交付承诺时 affectsCommitments 设为 true（需管理员批准）。',parameters:{type:'object',properties:{relationKind:{type:'string',enum:['context','depends_on']},sourceWorkItemId:{type:'string'},targetWorkItemId:{type:'string'},reason:{type:'string'},evidence:{type:'string'},affectsCommitments:{type:'boolean'}},required:['relationKind','sourceWorkItemId','targetWorkItemId','reason','evidence','affectsCommitments'],additionalProperties:false}});
     if (m.intent==='delegate') tools.push({name:'instruct',description:'给授权项目里已有的任务补充执行要求（运行中纠正）：核心先暂停旧执行、确认退出后再按新要求重新执行。补充约束用 constraint，改变目标或范围用 replan（需管理员批准）。',parameters:{type:'object',properties:{workItemId:{type:'string'},expectedControlVersion:{type:'integer'},body:{type:'string'},mode:{type:'string',enum:['constraint','replan']}},required:['workItemId','expectedControlVersion','body','mode'],additionalProperties:false}});
     if (m.intent==='delegate') tools.push({name:'publish',description:'发布管理员明确委托的单个任务，走原有分类、执行和审批流程。讨论或含糊需求不能发布。',parameters:{type:'object',properties:{projectId:{type:'string'},title:{type:'string'},goal:{type:'string'}},required:['projectId','title','goal'],additionalProperties:false}});
     return tools;

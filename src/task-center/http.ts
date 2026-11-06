@@ -8,7 +8,7 @@
 import { readFileSync } from 'node:fs';
 import { createServer, type IncomingMessage, type RequestListener, type Server, type ServerResponse } from 'node:http';
 import { createServer as createHttpsServer } from 'node:https';
-import { buildOpenApiDocument, RepositoryCheckSchema, ProjectInspectionSchema, ProjectSuggestionsDecisionSchema, ProjectPlanDecisionSchema, DiscussionPostSchema, WorkItemControlSchema, WorkItemInstructionInputSchema, WorkItemInstructionDecisionSchema, WorkItemInstructionSchema, CandidateDecisionSchema, ClarificationAnswerSchema, EscalationDecisionSchema, GateDecisionSchema, NewWorkItemSchema, ThresholdConfirmSchema, MachineSettingsSchema, WorkItemArchiveSchema } from './api-contract.js';
+import { buildOpenApiDocument, RepositoryCheckSchema, ProjectInspectionSchema, ProjectSuggestionsDecisionSchema, ProjectPlanDecisionSchema, DiscussionPostSchema, WorkItemControlSchema, WorkItemInstructionInputSchema, WorkItemInstructionDecisionSchema, WorkItemInstructionSchema, WorkItemRelationInputSchema, WorkItemRelationSchema, WorkItemRelationDecisionSchema, WorkItemRelationRemoveSchema, CandidateDecisionSchema, ClarificationAnswerSchema, EscalationDecisionSchema, GateDecisionSchema, NewWorkItemSchema, ThresholdConfirmSchema, MachineSettingsSchema, WorkItemArchiveSchema } from './api-contract.js';
 import { WorkItemControlError } from './work-item-control.js';
 import type { TaskScheduler } from './scheduler.js';
 import { bearerToken, type AdminTokenStore } from './auth.js';
@@ -232,6 +232,8 @@ export function createTaskCenterHandler(deps: TaskCenterApiDeps): RequestListene
       cleanups: store.listCleanups({ workItemId: id }),
       controls: deps.controls?.workItemControls(id),
       instructions: store.listInstructions(id),
+      relations: store.listRelations(id),
+      inputManifests: Object.fromEntries(store.listStageTasks(id).flatMap(stage => { const manifest = store.inputManifest(stage.id); return manifest ? [[stage.id, manifest]] : []; })),
     };
   };
 
@@ -560,6 +562,30 @@ export function createTaskCenterHandler(deps: TaskCenterApiDeps): RequestListene
       const parsed = WorkItemArchiveSchema.safeParse(await readJson(req));
       if (!parsed.success) throw new HttpError(400, `归档请求无效：${parsed.error.issues[0]?.message ?? ''}`);
       return send(res, 200, store.archiveWorkItems(parsed.data.ids, parsed.data.archived, ADMIN_ACTOR));
+    }
+    if (path === '/api/v1/work-item-relations') {
+      if (method === 'GET') {
+        const parsed = WorkItemRelationSchema.shape.status.safeParse(url.searchParams.get('status') ?? 'awaiting_decision');
+        if (!parsed.success) throw new HttpError(400, `status 无效：${url.searchParams.get('status')}`);
+        return send(res, 200, { relations: store.listRelationsByStatus(parsed.data).filter(r => projectIds.has(store.getWorkItem(r.targetWorkItemId)?.projectId ?? '')) });
+      }
+      if (method !== 'POST') throw new HttpError(405, '不支持的请求方法');
+      const parsed = WorkItemRelationInputSchema.safeParse(await readJson(req));
+      if (!parsed.success) throw new HttpError(400, parsed.error.issues.map(issue => issue.message).join('；'));
+      return send(res, 201, store.createRelation(parsed.data, 'admin', ADMIN_ACTOR, projectIds).relation);
+    }
+    const relationAction = /^\/api\/v1\/work-item-relations\/([^/]+)\/(decision|remove)$/.exec(path);
+    if (relationAction) {
+      if (method !== 'POST') throw new HttpError(405, '不支持的请求方法');
+      const id = decodeURIComponent(relationAction[1]);
+      if (relationAction[2] === 'decision') {
+        const parsed = WorkItemRelationDecisionSchema.safeParse(await readJson(req));
+        if (!parsed.success) throw new HttpError(400, parsed.error.issues.map(issue => issue.message).join('；'));
+        return send(res, 200, store.decideRelation(id, parsed.data.decision, parsed.data.note, ADMIN_ACTOR));
+      }
+      const parsed = WorkItemRelationRemoveSchema.safeParse(await readJson(req));
+      if (!parsed.success) throw new HttpError(400, parsed.error.issues.map(issue => issue.message).join('；'));
+      return send(res, 200, store.removeRelation(id, parsed.data.reason, ADMIN_ACTOR));
     }
     if (path === '/api/v1/instructions' && method === 'GET') {
       const status = url.searchParams.get('status') ?? 'awaiting_approval';
