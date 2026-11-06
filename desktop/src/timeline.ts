@@ -8,7 +8,8 @@
  */
 import { CAPABILITY_LABELS } from './agent-choice.js';
 import { STAGE_LABELS } from './board.js';
-import type { Escalation, GateApproval, ProductArtifact, StageTask, WorkItem } from './types.js';
+import { INSTRUCTION_MODE_LABELS } from './instructions.js';
+import type { Escalation, GateApproval, ProductArtifact, StageTask, WorkItem, WorkItemInstruction } from './types.js';
 
 /** 时间线里的一个事件（核心 /work-items/{id}/events 返回的完整事件） */
 export type HistoryEvent =
@@ -22,7 +23,9 @@ export type HistoryEvent =
   | { seq: number; createdAt: string; type: 'work_item.controlled'; payload: { workItemId: string; stageId: string; attempt: number; action: 'retry' | 'stop'; actor: string; note?: string; oldAgentId?: string; newAgentId?: string; route?: { provider: string; model: string; engine: string; connectionId?: string } } }
   | { seq: number; createdAt: string; type: 'candidate.updated'; payload: { candidate: { repo: string; number: number; status: string } } }
   | { seq: number; createdAt: string; type: 'work_item.archived'; payload: { workItemId: string; archived: boolean; actor: string } }
-  | { seq: number; createdAt: string; type: 'attempt.machine'; payload: { workItemId: string; stageId: string; attempt: number; machineId: string; machineName: string; action: 'assigned' | 'result' | 'voided'; reason?: string } };
+  | { seq: number; createdAt: string; type: 'attempt.machine'; payload: { workItemId: string; stageId: string; attempt: number; machineId: string; machineName: string; action: 'assigned' | 'result' | 'voided'; reason?: string } }
+  | { seq: number; createdAt: string; type: 'work_item.instruction'; payload: { instruction: WorkItemInstruction } }
+  | { seq: number; createdAt: string; type: 'stage_task.stale_result'; payload: { workItemId: string; stageId: string; attempt: number; outcome: 'completed' | 'failed' | 'needs_attention' | 'rework' | 'released'; detail?: string } };
 
 /**
  * 时间线条目：
@@ -66,6 +69,7 @@ export function buildTimeline(events: HistoryEvent[]): TimelineEntry[] {
   const gates = new Map<string, GateApproval>();
   const escalations = new Map<string, Escalation>();
   const artifacts = new Map<string, ProductArtifact>();
+  const instructions = new Map<string, WorkItemInstruction>();
   let item: WorkItem | undefined;
   const push = (event: HistoryEvent, entry: Omit<TimelineEntry, 'seq' | 'at'>) => entries.push({ seq: event.seq, at: event.createdAt, ...entry });
   /** 同一事务里刚记过一条待处理（门禁、越界请求或澄清），阶段随之转待人处理时不再重复记一条 */
@@ -187,6 +191,30 @@ export function buildTimeline(events: HistoryEvent[]): TimelineEntry[] {
         if (action === 'assigned') push(event, { actor: '核心', tone: 'quiet', text: `${what}派给远端机器「${machineName}」` });
         else if (action === 'result') push(event, { actor: machineName, tone: 'quiet', text: `远端机器交回${what}的结果` });
         else push(event, { actor: '核心', tone: 'attention', text: `${what}在远端机器「${machineName}」上作废`, detail: `${reason ?? ''}${reason ? '。' : ''}之后它的上传一律拒收，阶段按中断重试上限重新指派。` });
+        break;
+      }
+      case 'work_item.instruction': {
+        // 运行中纠正（PC-02）：每条要求的每一步都按核心记录写一条；同一状态只在原因变化时再写
+        const next = event.payload.instruction;
+        const previous = instructions.get(next.id);
+        instructions.set(next.id, next);
+        if (previous?.status === next.status && previous.exitError === next.exitError) break;
+        const mode = INSTRUCTION_MODE_LABELS[next.mode];
+        if (next.status === 'pausing' && !previous) push(event, { actor: person(next.actor), tone: 'human', text: `追加了要求（${mode}），旧方向已挡住`, detail: next.body });
+        else if (next.status === 'pausing' && next.exitError) push(event, { actor: '核心', tone: 'attention', text: '没能确认旧执行已退出，任务保持暂停', detail: `${next.exitError}。核心会自动再试，确认退出前不会开始新的尝试。` });
+        else if (next.status === 'awaiting_approval') push(event, { actor: '核心', tone: 'attention', text: !previous ? `收到改变方案，等你批准（${mode}）` : '旧执行已停止，改变方案等你批准', ...(!previous ? { detail: next.body } : {}) });
+        else if (next.status === 'applied' && next.targetWorkItemId !== next.workItemId) push(event, { actor: '核心', tone: 'quiet', text: '任务已合并或完成，不倒退；要求转为修正任务', detail: next.body });
+        else if (next.status === 'applied') push(event, { actor: next.decidedBy ? person(next.decidedBy) : '核心', tone: next.decidedBy ? 'human' : 'quiet', text: next.decidedBy ? `批准了改变方案，载入第 ${next.inputRevision} 版输入` : `旧执行已退出，载入第 ${next.inputRevision} 版输入` });
+        else if (next.status === 'loaded') push(event, { actor: '核心', tone: 'quiet', text: `第 ${next.loadedAttempt} 次尝试带着第 ${next.inputRevision} 版要求开始（尚未完成）` });
+        else if (next.status === 'verified') push(event, { actor: '核心', tone: 'success', text: `第 ${next.inputRevision} 版要求已核验`, ...(next.verifiedNote ? { detail: next.verifiedNote } : {}) });
+        else if (next.status === 'rejected') push(event, { actor: person(next.decidedBy), tone: 'human', text: '拒绝了改变方案，按原要求继续', ...(next.decisionNote ? { detail: next.decisionNote } : {}) });
+        else if (next.status === 'superseded') push(event, { actor: '核心', tone: 'quiet', text: '任务已停止，追加的要求不再生效' });
+        break;
+      }
+      case 'stage_task.stale_result': {
+        const stage = stages.get(event.payload.stageId);
+        push(event, { actor: '核心', tone: 'quiet', text: `${stage ? `阶段 ${stageName(stage)} ` : ''}第 ${event.payload.attempt} 次执行的迟到结果已作废（只留作记录）`,
+          ...(event.payload.detail ? { detail: event.payload.detail } : {}) });
         break;
       }
       case 'candidate.updated':

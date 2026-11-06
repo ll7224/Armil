@@ -48,6 +48,41 @@ export interface WorkItem {
   sourceUpdatedAt?: string;
   /** 发布人：在飞书发布的为 feishu:<显示名> */
   publishedBy?: string;
+  /** 控制版本：追加要求时原样带回，与核心不符说明刚被他人修改（PC-02） */
+  controlVersion?: number;
+  /** 当前输入版本：每载入一条追加要求加 1 */
+  inputRevision?: number;
+  /** 正在应用的追加要求（指令 id）：有值时任务暂停，不会开始新的尝试 */
+  pausedByInstruction?: string;
+  /** 已应用的纠正次数，与故障重试分开统计 */
+  correctionCount?: number;
+  /** 修正任务的来源：已合并或已完成后才收到要求的原任务 */
+  correctsWorkItemId?: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
+/** 运行中追加的一条要求（PC-02）；状态含义见 instructions.ts */
+export interface WorkItemInstruction {
+  id: string;
+  workItemId: string;
+  clientKey: string;
+  body: string;
+  mode: 'constraint' | 'replan';
+  actor: string;
+  controlVersion: number;
+  inputRevision?: number;
+  status: 'pausing' | 'awaiting_approval' | 'applied' | 'loaded' | 'verified' | 'rejected' | 'superseded';
+  stoppedStageId?: string;
+  stoppedAttempt?: number;
+  exitError?: string;
+  exitConfirmedAt?: string;
+  targetWorkItemId: string;
+  loadedStageId?: string;
+  loadedAttempt?: number;
+  verifiedNote?: string;
+  decidedBy?: string;
+  decisionNote?: string;
   createdAt: string;
   updatedAt: string;
 }
@@ -64,6 +99,8 @@ export interface WorkItemDetail extends BoardItem {
   escalations: Escalation[];
   artifacts: ProductArtifact[];
   diffSummary?: { commits: Array<{ sha: string; subject: string }>; files: Array<{ status: string; path: string }>; stat: string };
+  /** 运行中追加的要求，按收到的顺序；旧核心没有 */
+  instructions?: WorkItemInstruction[];
 }
 
 export interface ProjectUsage extends UsageTotals {
@@ -105,7 +142,8 @@ export type TaskEvent =
   | { seq: number; type: 'project_discussion.updated'; payload: { message: ProjectDiscussionMessage } }
   | { seq:number; type:'project_plan.updated';payload:{plan:ProjectPlan} }
   | {seq:number;type:'project_suggestion.updated';payload:{suggestion:ProjectSuggestion}}
-  | { seq: number; type: 'escalation.updated' | 'gate.updated' | 'artifact.updated' | 'candidate.updated' | 'intake.updated' | 'work_item.controlled' | 'work_item.archived' | 'work_item.instruction' | 'stage_task.stale_result' | 'attempt.usage_alert' | 'setup.billing_changed'; payload: unknown };
+  | { seq: number; type: 'escalation.updated' | 'gate.updated' | 'artifact.updated' | 'candidate.updated' | 'intake.updated' | 'work_item.controlled' | 'work_item.archived' | 'stage_task.stale_result' | 'attempt.usage_alert' | 'setup.billing_changed'; payload: unknown }
+  | { seq: number; type: 'work_item.instruction'; payload: { instruction: WorkItemInstruction } };
 
 /** 工作项讨论区的一条消息 */
 export interface DiscussionMessage {

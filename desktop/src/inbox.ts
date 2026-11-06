@@ -1,7 +1,7 @@
 /**
  * 待我决定 (Inbox)
  *
- * 把待处理事项分组，决定「待我决定」视图的顺序：门禁审批 → 越界请求 → 待澄清 → 执行受阻 → 影子模式 → 建议区。
+ * 把待处理事项分组，决定「待我决定」视图的顺序：门禁审批 → 改变方案 → 越界请求 → 待澄清 → 执行受阻 → 影子模式 → 建议区。
  * 「执行受阻」是转为待人处理、却没有对应门禁 / 越界请求 / 澄清的任务，例如上游 429、阶段失败后待人查看；
  * 不单独列出它们，这些任务就会从收件箱里漏掉。纯函数，不依赖界面，便于测试。
  */
@@ -9,7 +9,7 @@ import type { Board } from './board.js';
 import type { Decision } from './decisions.js';
 import type { BoardItem } from './types.js';
 
-export type InboxGroupKey = 'gate' | 'escalation' | 'clarification' | 'blocked' | 'intake' | 'candidate';
+export type InboxGroupKey = 'gate' | 'instruction' | 'escalation' | 'clarification' | 'blocked' | 'intake' | 'candidate';
 
 /** 收件箱的一条：要么是一项决定，要么是一个受阻的任务 */
 export type InboxEntry = { kind: 'decision'; decision: Decision } | { kind: 'blocked'; item: BoardItem; reason: string };
@@ -22,6 +22,7 @@ export interface InboxGroup {
 
 export const INBOX_GROUPS: Array<{ key: InboxGroupKey; title: string }> = [
   { key: 'gate', title: '门禁审批' },
+  { key: 'instruction', title: '改变方案' },
   { key: 'escalation', title: '越界请求' },
   { key: 'clarification', title: '待澄清' },
   { key: 'blocked', title: '执行受阻' },

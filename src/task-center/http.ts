@@ -8,7 +8,7 @@
 import { readFileSync } from 'node:fs';
 import { createServer, type IncomingMessage, type RequestListener, type Server, type ServerResponse } from 'node:http';
 import { createServer as createHttpsServer } from 'node:https';
-import { buildOpenApiDocument, RepositoryCheckSchema, ProjectInspectionSchema, ProjectSuggestionsDecisionSchema, ProjectPlanDecisionSchema, DiscussionPostSchema, WorkItemControlSchema, WorkItemInstructionInputSchema, WorkItemInstructionDecisionSchema, CandidateDecisionSchema, ClarificationAnswerSchema, EscalationDecisionSchema, GateDecisionSchema, NewWorkItemSchema, ThresholdConfirmSchema, MachineSettingsSchema, WorkItemArchiveSchema } from './api-contract.js';
+import { buildOpenApiDocument, RepositoryCheckSchema, ProjectInspectionSchema, ProjectSuggestionsDecisionSchema, ProjectPlanDecisionSchema, DiscussionPostSchema, WorkItemControlSchema, WorkItemInstructionInputSchema, WorkItemInstructionDecisionSchema, WorkItemInstructionSchema, CandidateDecisionSchema, ClarificationAnswerSchema, EscalationDecisionSchema, GateDecisionSchema, NewWorkItemSchema, ThresholdConfirmSchema, MachineSettingsSchema, WorkItemArchiveSchema } from './api-contract.js';
 import { WorkItemControlError } from './work-item-control.js';
 import type { TaskScheduler } from './scheduler.js';
 import { bearerToken, type AdminTokenStore } from './auth.js';
@@ -553,6 +553,12 @@ export function createTaskCenterHandler(deps: TaskCenterApiDeps): RequestListene
       const parsed = WorkItemArchiveSchema.safeParse(await readJson(req));
       if (!parsed.success) throw new HttpError(400, `归档请求无效：${parsed.error.issues[0]?.message ?? ''}`);
       return send(res, 200, store.archiveWorkItems(parsed.data.ids, parsed.data.archived, ADMIN_ACTOR));
+    }
+    if (path === '/api/v1/instructions' && method === 'GET') {
+      const status = url.searchParams.get('status') ?? 'awaiting_approval';
+      const parsed = WorkItemInstructionSchema.shape.status.safeParse(status);
+      if (!parsed.success) throw new HttpError(400, `status 无效：${status}`);
+      return send(res, 200, { instructions: store.listInstructionsByStatus(parsed.data).filter(i => projectIds.has(store.getWorkItem(i.workItemId)?.projectId ?? '')) });
     }
     const instructions = /^\/api\/v1\/work-items\/([^/]+)\/instructions$/.exec(path);
     if (instructions) {

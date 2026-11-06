@@ -3,7 +3,7 @@
  */
 import { AuthError } from './sse.js';
 import type { HistoryEvent } from './timeline.js';
-import type { ConnectionDiagnosticRequest, ConnectionDiagnosticResult, BoardItem, Discussion, DiscussionMessage, ProjectDiscussion, ProjectPlan, ProjectSuggestion, ProjectDiscussionMessage, Escalation, GateAction, GateApproval, IntakeReport, IssueCandidate, NewWorkItem, ProductArtifact, ProjectSummary, SetupChange, SetupSnapshot, Snapshot, WorkItemDetail, WorkItem, Machine, Machines, MachineSettings, JoinCode } from './types.js';
+import type { ConnectionDiagnosticRequest, ConnectionDiagnosticResult, BoardItem, Discussion, DiscussionMessage, ProjectDiscussion, ProjectPlan, ProjectSuggestion, ProjectDiscussionMessage, Escalation, GateAction, GateApproval, IntakeReport, IssueCandidate, NewWorkItem, ProductArtifact, ProjectSummary, SetupChange, SetupSnapshot, Snapshot, WorkItemDetail, WorkItem, WorkItemInstruction, Machine, Machines, MachineSettings, JoinCode } from './types.js';
 
 /** 待管理员处理的全部事项 */
 export interface PendingDecisions {
@@ -14,6 +14,8 @@ export interface PendingDecisions {
   candidates: IssueCandidate[];
   /** 仍处于影子模式的项目的收录概况 */
   intakes: IntakeReport[];
+  /** 待批准的改变方案（运行中纠正，PC-02）；旧核心没有该接口时为空 */
+  instructions: WorkItemInstruction[];
 }
 
 export class CoreClient {
@@ -100,6 +102,16 @@ export class CoreClient {
     return this.request(`/api/v1/work-items/${encodeURIComponent(id)}/events`);
   }
 
+  /** 追加执行要求：返回 202 时只是已收到并建立阻挡，之后的进展看要求的状态 */
+  instructWorkItem(id: string, input: { clientKey: string; expectedControlVersion: number; body: string; mode: WorkItemInstruction['mode'] }): Promise<{ instruction: WorkItemInstruction; workItem: WorkItemDetail }> {
+    return this.request(`/api/v1/work-items/${encodeURIComponent(id)}/instructions`, { method: 'POST', body: JSON.stringify(input) });
+  }
+
+  decideInstruction(workItemId: string, instructionId: string, decision: 'approved' | 'rejected', note?: string): Promise<WorkItemDetail> {
+    return this.request(`/api/v1/work-items/${encodeURIComponent(workItemId)}/instructions/${encodeURIComponent(instructionId)}/decision`,
+      { method: 'POST', body: JSON.stringify({ decision, ...(note ? { note } : {}) }) });
+  }
+
   controlWorkItem(id: string, action: 'retry' | 'stop', input: { stageId: string; attempt: number; note?: string; agentId?: string }): Promise<WorkItemDetail> {
     return this.request(`/api/v1/work-items/${encodeURIComponent(id)}/${action}`, { method: 'POST', body: JSON.stringify(input) });
   }
@@ -135,7 +147,10 @@ export class CoreClient {
       this.request<{ candidates: IssueCandidate[] }>('/api/v1/candidates?status=suggested'),
     ]);
     const reports = await Promise.all(intakeProjects.map(id => this.request<IntakeReport>(`/api/v1/projects/${encodeURIComponent(id)}/intake`)));
-    return { gates, clarifications, escalations, candidates, intakes: reports.filter(report => report.mode === 'shadow') };
+    // 旧核心没有运行中纠正的接口：不影响其他待决定事项
+    const instructions = await this.request<{ instructions: WorkItemInstruction[] }>('/api/v1/instructions?status=awaiting_approval')
+      .then(result => result.instructions, () => []);
+    return { gates, clarifications, escalations, candidates, intakes: reports.filter(report => report.mode === 'shadow'), instructions };
   }
 
   /** 回答一轮澄清；answers 与问题一一对应 */

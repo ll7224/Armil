@@ -228,3 +228,34 @@ test('stopping mid-reply requeues the message without an error that would offer 
  const saved=h.db.prepare('SELECT status,error FROM coordination_messages WHERE id=?').get(m.id);
  assert.equal(saved.status,'queued');assert.equal(saved.error,null);
 });
+
+test('delegated instruct corrects an authorized running task once; discuss and other projects cannot, and progress flows back', async t => {
+ let h,calls=0;h=fixture(t,async r=>{calls++;
+  const target=h.store.listWorkItems('a')[0];
+  if(!r.tools.some(t=>t.name==='instruct')){await assert.rejects(r.execute('instruct',{workItemId:target.id,expectedControlVersion:1,body:'x',mode:'constraint'}),/仅授权讨论/);return '只讨论';}
+  await assert.rejects(r.execute('instruct',{workItemId:h.store.listWorkItems('b')[0].id,expectedControlVersion:1,body:'x',mode:'constraint'}),/授权项目/);
+  // 控制版本对不上：事务回滚、不留记录，模型改正后可以重新调用
+  await assert.rejects(r.execute('instruct',{workItemId:target.id,expectedControlVersion:9,body:'不要改数据库结构',mode:'constraint'}),/控制版本 1/);
+  const result=JSON.parse(await r.execute('instruct',{workItemId:target.id,expectedControlVersion:1,body:'不要改数据库结构',mode:'constraint'}));
+  assert.equal(result.workItemId,target.id);
+  return '已收到，正在暂停旧执行';
+ });
+ const item=h.store.createWorkItem({projectId:'a',template:'standalone-test',title:'修登录',goal:'g'});
+ h.store.createWorkItem({projectId:'b',title:'private-b',goal:'secret'});
+ const stage=h.store.listStageTasks(item.id)[0];h.store.claimStage(stage.id,'core',90_000);
+ h.service.start();h.post('查一下','discuss');const m=h.post('不要改数据库结构','delegate');await h.service.idle();
+ const [instruction]=h.store.listInstructions(item.id);
+ assert.equal(instruction.clientKey,`coordination:${m.id}`);assert.equal(instruction.status,'pausing');
+ assert.ok(h.store.getWorkItem(item.id).pausedByInstruction);
+ CoordinationSnapshotSchema.parse(h.service.history(h.c.id));
+ assert.ok(h.service.history(h.c.id).workItems.some(w=>w.id===item.id));
+ // 进展回流：已载入只发一次，「已收到」不由回流重复
+ h.store.settleInstructions(item.id);h.store.claimStage(stage.id,'core',90_000);await h.service.idle();
+ h.store.markNeedsAttention(h.store.getStageTask(stage.id),'core','受阻');await h.service.idle();
+ const system=h.service.history(h.c.id).messages.filter(x=>x.role==='system').map(x=>x.body);
+ assert.equal(system.filter(b=>b.includes('第 2 版要求开始执行')).length,1);
+ // 重启重放已完成的动作不产生第二条要求
+ h.db.prepare("UPDATE coordination_messages SET status='queued' WHERE id=?").run(m.id);
+ await h.service.stop();h.service.start();await h.service.idle();
+ assert.equal(h.store.listInstructions(item.id).length,1);assert.equal(calls,2);
+});

@@ -953,6 +953,13 @@ export class TaskStore {
         if (latest !== input.expectedVersion) throw new DiscussionError(409, '项目方案已变化，请重新讨论');
         const reference = this.insertProjectDiscussion({ projectId: input.projectId, role: 'agent', body: `来自总协调消息 ${messageId} 的待审方案` }, at);
         result = JSON.stringify({ planId: this.insertProjectPlan(input.projectId, reference.id, input.plan, at).id });
+      } else if (row.kind === 'instruct') {
+        if (message.intent !== 'delegate') throw new DiscussionError(403, '本条消息只允许讨论');
+        // 幂等键绑定来源消息：重放与重试复用同一条要求；控制版本冲突照常返回 409
+        const { instruction } = this.receiveInstructionIn(input.workItemId, {
+          clientKey: `coordination:${messageId}`, expectedControlVersion: input.expectedControlVersion, body: input.body, mode: input.mode,
+        }, actor, at);
+        result = JSON.stringify({ workItemId: input.workItemId, instructionId: instruction.id });
       } else throw new DiscussionError(400, '不支持的协调动作');
       this.db.prepare("UPDATE coordination_actions SET status='done',result=? WHERE message_id=?").run(result, messageId);
       this.appendEvent('coordination.updated', { conversationId: message.conversation_id as string }, at);
@@ -1089,7 +1096,14 @@ export class TaskStore {
   receiveInstruction(workItemId: string, input: NewInstruction, actor: string): { instruction: WorkItemInstruction; created: boolean } {
     const at = new Date(this.now()).toISOString();
     let result!: { instruction: WorkItemInstruction; created: boolean };
-    this.transaction(() => {
+    this.transaction(() => { result = this.receiveInstructionIn(workItemId, input, actor, at); });
+    return result;
+  }
+
+  /** receiveInstruction 的事务内实现；总协调的「补充执行要求」与登记动作同事务调用 */
+  private receiveInstructionIn(workItemId: string, input: NewInstruction, actor: string, at: string): { instruction: WorkItemInstruction; created: boolean } {
+    let result!: { instruction: WorkItemInstruction; created: boolean };
+    (() => {
       const item = this.getWorkItem(workItemId);
       if (!item) throw new WorkItemControlError(404, '工作项不存在');
       const existing = this.db.prepare('SELECT * FROM work_item_instructions WHERE work_item_id = ? AND client_key = ?').get(workItemId, input.clientKey) as Row | undefined;
@@ -1122,7 +1136,7 @@ export class TaskStore {
       const instruction = this.getInstruction(id)!;
       this.appendEvent('work_item.instruction', { instruction }, at);
       result = { instruction, created: true };
-    });
+    })();
     return result;
   }
 
@@ -1154,6 +1168,11 @@ export class TaskStore {
   /** 工作项收到的追加要求，按收到的顺序 */
   listInstructions(workItemId: string): WorkItemInstruction[] {
     return (this.db.prepare('SELECT * FROM work_item_instructions WHERE work_item_id = ? ORDER BY created_at, rowid').all(workItemId) as Row[]).map(toInstruction);
+  }
+
+  /** 某状态的全部要求（例如「待我决定」读取待批准的改变方案），按收到的顺序 */
+  listInstructionsByStatus(status: InstructionStatus): WorkItemInstruction[] {
+    return (this.db.prepare('SELECT * FROM work_item_instructions WHERE status = ? ORDER BY created_at, rowid').all(status) as Row[]).map(toInstruction);
   }
 
   /** 正在应用运行中纠正的工作项 */
