@@ -1,0 +1,13 @@
+# 一致性备份：数据库 VACUUM INTO + 完整性检查（核心运行中也可以）。备份目录放在另一块盘或同步到别处。
+[Unit]
+Description=Agent OS 数据库备份
+
+[Service]
+Type=oneshot
+User=agent-os
+Group=agent-os
+WorkingDirectory=/opt/agent-os
+EnvironmentFile=/opt/agent-os/.env
+Environment=TASK_CENTER_CONFIG=/opt/agent-os/config/task-center.json
+# 每次在 /var/backups/agent-os 下新建一个时间戳目录，只保留最近 14 份
+ExecStart=/usr/bin/env pnpm center:backup --root /var/backups/agent-os --keep 14

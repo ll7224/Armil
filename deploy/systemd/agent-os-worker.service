@@ -1,0 +1,26 @@
+# 远端 Worker 守护进程（D24）：只向核心的 Worker 入口发 HTTPS，不开放对外端口。
+# 先在这台机器上运行一次 pnpm worker join --core <Worker 入口> --code <加入码>，凭证存在数据目录（0600）。
+# 与核心在同一台主机时，改用 --network / --gateway-name / --model-port / --egress-port 换一套，不改动核心的网关。
+[Unit]
+Description=Agent OS 远端 Worker 守护进程
+After=network-online.target docker.service
+Wants=network-online.target
+Requires=docker.service
+
+[Service]
+Type=simple
+User=agent-os
+Group=agent-os
+SupplementaryGroups=docker
+WorkingDirectory=/opt/agent-os
+ExecStart=/usr/bin/env pnpm worker run --data-dir /var/lib/agent-os-worker
+KillSignal=SIGTERM
+# 停止时终止运行中的容器并等它们结束（最多 30 秒）
+TimeoutStopSec=60
+Restart=on-failure
+RestartSec=10
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=multi-user.target

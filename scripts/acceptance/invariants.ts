@@ -143,3 +143,100 @@ export function checkNotifications(rows: NotificationRow[]): Finding[] {
   }
   return findings;
 }
+
+// —— 个人研发协调代理（PC-02 / PC-04 / PC-01）的不变量 ——
+
+/** 一条运行中纠正的要求（数据库行的必要字段） */
+export interface InstructionRow {
+  id: string;
+  targetWorkItemId: string;
+  status: string;
+  controlVersion: number;
+  createdAt: string;
+  exitConfirmedAt?: string;
+  loadedStageId?: string;
+  loadedAttempt?: number;
+}
+
+/** 认领事件里带控制版本的阶段快照 */
+export interface VersionedClaim {
+  seq: number;
+  createdAt: string;
+  stage: { id: string; workItemId: string; status: string; attempts: number; controlVersion?: number };
+}
+
+/**
+ * 纠正检查：
+ * - 要求登记之后、确认旧执行退出之前，目标任务不能有新的尝试被认领（error）；还没确认退出的，之后都不能有；
+ * - 已载入的那次尝试，认领时的控制版本不能低于这条要求建立的版本（error：旧方向的尝试冒充载入）。
+ * 修正任务（目标不是原任务）没有「旧执行」，不检查第一条。
+ */
+export function checkInstructions(instructions: InstructionRow[], claims: VersionedClaim[]): Finding[] {
+  const findings: Finding[] = [];
+  const claimed = claims.filter(claim => claim.stage.status === 'claimed').sort((a, b) => a.seq - b.seq);
+  for (const instruction of instructions) {
+    const until = instruction.exitConfirmedAt ?? '￿';
+    const early = claimed.find(claim => claim.stage.workItemId === instruction.targetWorkItemId
+      && claim.createdAt > instruction.createdAt && claim.createdAt < until
+      && (claim.stage.controlVersion ?? 1) >= instruction.controlVersion);
+    if (early) findings.push({ level: 'error', message: `要求 ${instruction.id} 在确认旧执行退出前，任务 ${instruction.targetWorkItemId} 已开始第 ${early.stage.attempts} 次尝试（事件 ${early.seq}）` });
+    if (instruction.loadedStageId) {
+      const load = claimed.find(claim => claim.stage.id === instruction.loadedStageId && claim.stage.attempts === instruction.loadedAttempt);
+      if (!load) findings.push({ level: 'warn', message: `要求 ${instruction.id} 记为已载入，但找不到第 ${instruction.loadedAttempt} 次尝试的认领事件（可能已被清理）` });
+      else if ((load.stage.controlVersion ?? 1) < instruction.controlVersion)
+        findings.push({ level: 'error', message: `要求 ${instruction.id} 记为由第 ${instruction.loadedAttempt} 次尝试载入，但那次认领的控制版本 ${load.stage.controlVersion ?? 1} 低于要求的 ${instruction.controlVersion}` });
+    }
+  }
+  return findings;
+}
+
+/** 远端停止命令（数据库行的必要字段） */
+export interface RemoteStopRow {
+  attemptKey: string;
+  stageId: string;
+  attempt: number;
+  machineId: string;
+  requestedAt: string;
+  confirmedAt?: string;
+}
+
+/**
+ * 远端退出检查：停止命令发出后，那台机器回执确认之前，同一阶段不能开始新的尝试（error）；
+ * 一直没有回执的，之后都不能有新尝试。回执不替代结果：这里只看认领，不看结果。
+ */
+export function checkRemoteStops(stops: RemoteStopRow[], claims: VersionedClaim[]): Finding[] {
+  const findings: Finding[] = [];
+  for (const stop of stops) {
+    const until = stop.confirmedAt ?? '￿';
+    const early = claims.find(claim => claim.stage.id === stop.stageId && claim.stage.status === 'claimed'
+      && claim.stage.attempts > stop.attempt && claim.createdAt < until);
+    if (early) findings.push({ level: 'error', message: `远端尝试 ${stop.attemptKey} 在机器 ${stop.machineId} 回执停止前，阶段已开始第 ${early.stage.attempts} 次尝试（事件 ${early.seq}）` });
+    if (!stop.confirmedAt) findings.push({ level: 'warn', message: `远端尝试 ${stop.attemptKey} 的停止命令还没有回执（机器 ${stop.machineId}）` });
+  }
+  return findings;
+}
+
+/** 总协调动作与它们产生的对象 */
+export interface CoordinationActionRow {
+  messageId: string;
+  kind: string;
+  status: string;
+}
+
+/**
+ * 协调动作幂等：每条消息最多一个动作（表的主键已保证，这里核对结果）；
+ * 同一条消息发布的工作项只能有一个（发布的背景里记着来源消息 id），否则是重放重复派工（error）；
+ * 已登记却一直没执行完的动作给 warn。
+ */
+export function checkCoordinationActions(actions: CoordinationActionRow[], publishedFrom: Array<{ messageId: string; workItemId: string }>): Finding[] {
+  const findings: Finding[] = [];
+  const byMessage = new Map<string, string[]>();
+  for (const row of publishedFrom) byMessage.set(row.messageId, [...(byMessage.get(row.messageId) ?? []), row.workItemId]);
+  for (const [messageId, items] of byMessage) {
+    if (items.length > 1) findings.push({ level: 'error', message: `协调消息 ${messageId} 发布了 ${items.length} 个工作项：${items.join('、')}` });
+  }
+  for (const action of actions) {
+    if (action.status !== 'done') findings.push({ level: 'warn', message: `协调消息 ${action.messageId} 的 ${action.kind} 动作已登记但没有执行完` });
+  }
+  return findings;
+}

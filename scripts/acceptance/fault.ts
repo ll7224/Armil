@@ -11,6 +11,9 @@
  *   op-done:<种类>         外部操作已确认完成
  *   gate-pending:<门禁>    门禁审批待定（plan / merge / release）
  *   gate-approved:<门禁>   门禁审批已批准、尚未执行
+ *   instruction:<状态>     运行中纠正的要求到了某状态：pausing（已阻挡、等旧执行退出）/ applied（已应用、新尝试未开始）
+ *   coordination-action:done  总协调的动作已执行、回复还没写回对话（持久动作与回复之间）
+ *   remote-stop:requested  远端停止命令已发出、还没收到回执
  * watch 持续监视：同一阶段同时有两个运行中的容器（双重认领）即报警，Ctrl+C 结束时汇总。
  * kill-core 用 SIGKILL 模拟崩溃（不走正常停机），之后由你手动重新运行 pnpm start:center 观察接续。
  */
@@ -51,6 +54,21 @@ function matcher(condition: string): (db: DatabaseSync, item?: string) => Match[
       return (db, item) => filterItem((db.prepare(`
         SELECT id || ':' || status AS key, work_item_id AS workItemId, stage_id AS stageId FROM gate_approvals WHERE gate = ? AND status = ?
       `).all(arg, kind === 'gate-pending' ? 'pending' : 'approved') as unknown as Match[]), item);
+    case 'instruction':
+      return (db, item) => filterItem((db.prepare(`
+        SELECT id || ':' || status AS key, target_work_item_id AS workItemId, stopped_stage_id AS stageId FROM work_item_instructions WHERE status = ?
+      `).all(arg) as unknown as Match[]), item);
+    case 'coordination-action':
+      if (arg !== 'done') throw new Error('coordination-action 只支持 done');
+      return (db, item) => filterItem((db.prepare(`
+        SELECT a.message_id AS key, COALESCE(json_extract(a.result, '$.workItemId'), '') AS workItemId FROM coordination_actions a
+        JOIN coordination_messages m ON m.id = a.message_id WHERE a.status = 'done' AND m.status = 'processing'
+      `).all() as unknown as Match[]), item);
+    case 'remote-stop':
+      if (arg !== 'requested') throw new Error('remote-stop 只支持 requested');
+      return (db, item) => filterItem((db.prepare(`
+        SELECT attempt_key AS key, work_item_id AS workItemId, stage_id AS stageId FROM remote_stop_requests WHERE confirmed_at IS NULL
+      `).all() as unknown as Match[]), item);
     default:
       throw new Error(`不认识的条件 ${condition}`);
   }

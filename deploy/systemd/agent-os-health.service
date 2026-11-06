@@ -1,0 +1,13 @@
+# 健康检查：核心健康有问题时退出码 1（journal 里可见、可接入监控告警）；任务进展与待决定只报告。
+# 不做自动修复：进程重启交给 agent-os-core.service 的 Restart=on-failure。
+[Unit]
+Description=Agent OS 健康检查
+
+[Service]
+Type=oneshot
+User=agent-os
+Group=agent-os
+WorkingDirectory=/opt/agent-os
+EnvironmentFile=/opt/agent-os/.env
+Environment=TASK_CENTER_CONFIG=/opt/agent-os/config/task-center.json
+ExecStart=/usr/bin/env pnpm center:health

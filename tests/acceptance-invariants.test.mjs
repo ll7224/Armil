@@ -83,3 +83,24 @@ test('通知：重试后才成功的提示人工核对是否重复，发送失�
   assert.match(findings[0].message, /通知 b 重试 2 次后才成功/);
   assert.match(findings[1].message, /网络中断/);
 });
+
+test('coordinator invariants: no new attempt before exit is confirmed, loads carry the new control version, remote stops wait for receipts, publishes are not duplicated', async () => {
+  const { checkInstructions, checkRemoteStops, checkCoordinationActions } = await import('../scripts/acceptance/invariants.ts');
+  const claim = (seq, createdAt, attempts, controlVersion, stage = 's', workItemId = 'w') => ({ seq, createdAt, stage: { id: stage, workItemId, status: 'claimed', attempts, controlVersion } });
+  const instruction = { id: 'i', targetWorkItemId: 'w', status: 'loaded', controlVersion: 2, createdAt: '2026-01-01T00:00:10Z', exitConfirmedAt: '2026-01-01T00:00:20Z', loadedStageId: 's', loadedAttempt: 2 };
+  assert.deepEqual(checkInstructions([instruction], [claim(1, '2026-01-01T00:00:00Z', 1, 1), claim(5, '2026-01-01T00:00:30Z', 2, 2)]), []);
+  assert.match(checkInstructions([instruction], [claim(1, '2026-01-01T00:00:00Z', 1, 1), claim(3, '2026-01-01T00:00:15Z', 2, 2)])[0].message, /确认旧执行退出前/);
+  assert.match(checkInstructions([instruction], [claim(5, '2026-01-01T00:00:30Z', 2, 1)])[0].message, /控制版本 1 低于要求的 2/);
+  // 没确认退出的要求：之后任何新尝试都是违规
+  assert.equal(checkInstructions([{ ...instruction, exitConfirmedAt: undefined, loadedStageId: undefined }], [claim(9, '2026-01-02T00:00:00Z', 2, 2)]).length, 1);
+
+  const stop = { attemptKey: 's-a1', stageId: 's', attempt: 1, machineId: 'm', requestedAt: '2026-01-01T00:00:10Z', confirmedAt: '2026-01-01T00:00:20Z' };
+  assert.deepEqual(checkRemoteStops([stop], [claim(5, '2026-01-01T00:00:30Z', 2, 2)]), []);
+  assert.match(checkRemoteStops([stop], [claim(4, '2026-01-01T00:00:15Z', 2, 2)])[0].message, /回执停止前/);
+  const pending = checkRemoteStops([{ ...stop, confirmedAt: undefined }], []);
+  assert.deepEqual(pending.map(f => f.level), ['warn']);
+
+  assert.deepEqual(checkCoordinationActions([{ messageId: 'm1', kind: 'publish', status: 'done' }], [{ messageId: 'm1', workItemId: 'w1' }]), []);
+  assert.match(checkCoordinationActions([], [{ messageId: 'm1', workItemId: 'w1' }, { messageId: 'm1', workItemId: 'w2' }])[0].message, /发布了 2 个工作项/);
+  assert.equal(checkCoordinationActions([{ messageId: 'm2', kind: 'relate', status: 'pending' }], [])[0].level, 'warn');
+});
