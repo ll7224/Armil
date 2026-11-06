@@ -540,6 +540,13 @@ export function createTaskCenterHandler(deps: TaskCenterApiDeps): RequestListene
         }
         if (!projectIds.has(parsed.data.projectId)) throw new HttpError(400, `项目未配置: ${parsed.data.projectId}`);
         const { agents: requestedAgents, ...input } = parsed.data;
+        if (input.machineId) {
+          // 机器准入在发布时核对一次；之后机器被吊销或改了项目范围，调度时停在等待并写明原因
+          const machine = deps.machines?.store.get(input.machineId);
+          if (!deps.machines?.entryUrl || !machine) throw new HttpError(400, `指定的机器不存在：${input.machineId}`);
+          if (machine.revokedAt) throw new HttpError(400, `指定的机器「${machine.name}」已吊销`);
+          if (machine.projects && !machine.projects.includes(input.projectId)) throw new HttpError(400, `指定的机器「${machine.name}」不允许执行项目 ${input.projectId}`);
+        }
         if (requestedAgents && Object.keys(requestedAgents).length) {
           if (!deps.controls) throw new HttpError(503, '该核心未启用调度，不能指定执行 Agent');
           const reason = deps.controls.requestedAgentsReason(input.projectId, requestedAgents);

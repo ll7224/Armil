@@ -57,8 +57,13 @@ export interface SchedulerOptions {
 
 /** 调度器向远端机器池要的能力 */
 export interface MachinePlacement {
-  /** 为某项目的一个 CLI 阶段占用一台在线、有空位、允许该项目的机器；没有时返回 undefined */
-  reserve(projectId: string, stageId: string): string | undefined;
+  /**
+   * 为某项目的一个 CLI 阶段占用一台在线、有空位、允许该项目的机器；没有时返回 undefined。
+   * @param machineId 任务绑定的机器（PC-04）：只考虑这一台
+   */
+  reserve(projectId: string, stageId: string, machineId?: string): string | undefined;
+  /** 绑定的机器现在为什么接不了这个阶段（离线、满载、已吊销、不允许该项目）；能接时返回 undefined */
+  bindingReason(machineId: string, projectId: string): string | undefined;
   /** 阶段执行结束后释放占用 */
   release(stageId: string): void;
   /** 是否还有机器能接这个项目的阶段（不占用） */
@@ -407,8 +412,14 @@ export class TaskScheduler {
    * 认领前确定在哪执行：CLI 阶段优先派给远端机器（D24），其次本机；其他引擎只在本机执行。
    * @returns 'local'、机器 id（已占用该机器的一个位置），或 undefined（现在没有地方执行）
    */
-  private place(projectId: string, engine: AgentEngine, stageId: string): Placement | undefined {
+  private place(projectId: string, engine: AgentEngine, stageId: string, boundMachine?: string): Placement | undefined {
     const machines = this.options.machines;
+    // 绑定了机器的任务（PC-04）：CLI 阶段只派给那台机器，接不了就等，不退回本机或别的机器
+    if (boundMachine && isCliEngine(engine)) {
+      const machineId = machines?.reserve(projectId, stageId, boundMachine);
+      if (!machineId) this.store.setWaitingReason(stageId, machines?.bindingReason(boundMachine, projectId) ?? '核心没有开启 Worker 入口，绑定机器的任务无法执行');
+      return machineId ? { machineId } : undefined;
+    }
     if (machines && isCliEngine(engine)) {
       const machineId = machines.reserve(projectId, stageId);
       if (machineId) return { machineId };
@@ -454,6 +465,7 @@ export class TaskScheduler {
       if (this.runningIn(project.id) >= project.maxConcurrency || !this.anySlotFor(project.id)) continue;
       for (const ready of this.store.listReadyStages(project.id)) {
         if (this.controls.has(ready.workItemId)) continue;
+        const boundMachine = this.store.getWorkItem(ready.workItemId)?.machineId;
         const dependency = this.store.dependencyReason(ready.workItemId);
         if (dependency) { this.store.setWaitingReason(ready.id, dependency); continue; }
         // 手动指定重试优先；否则阶段第一次认领时沿用发布时按能力指定的 Agent（#90），之后恢复自动选择
@@ -465,7 +477,7 @@ export class TaskScheduler {
           const reason = this.agentRetryReason(chosen);
           if (reason) { this.store.setWaitingReason(ready.id, reason); continue; }
           if ((agentLoad.get(chosen.id) ?? 0) >= chosen.maxConcurrency) { this.store.setWaitingReason(ready.id, `等待指定 Agent ${chosen.id} 空闲`); continue; }
-          const placement = this.place(project.id, chosen.engine, ready.id);
+          const placement = this.place(project.id, chosen.engine, ready.id, boundMachine);
           if (!placement) continue;
           const stage = this.store.claimStage(ready.id, owner, leaseMs, chosen.id, { engine: chosen.engine, provider: chosen.provider, model: chosen.model, ...(chosen.connectionId ? { connectionId: chosen.connectionId } : {}) });
           if (stage) { this.nextProject = index + 1; return { stage, agent: chosen, placement }; }
@@ -478,7 +490,7 @@ export class TaskScheduler {
           continue;
         }
         if (pick.kind === 'busy') continue;
-        const placement = this.place(project.id, pick.agent.engine, ready.id);
+        const placement = this.place(project.id, pick.agent.engine, ready.id, boundMachine);
         if (!placement) continue;
         const stage = this.store.claimStage(ready.id, owner, leaseMs, pick.agent.id);
         if (stage) {

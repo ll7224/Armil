@@ -360,10 +360,11 @@ test('claims made before the v34 migration keep working with the default control
   const old = new DatabaseSync(path);
   for (const m of MIGRATIONS.filter(m => m.version <= 33)) old.exec(m.sql);
   old.exec('PRAGMA user_version=33');
-  const legacy = new TaskStore(old);
-  const item = legacy.createWorkItem({ projectId: 'p', template: 'standalone-test', title: '旧任务', goal: 'g' });
-  const stage = legacy.listStageTasks(item.id)[0];
-  old.prepare("UPDATE stage_tasks SET status='claimed', owner='core', attempts=1, lease_expires_at=? WHERE id=?").run(Date.now() + 90_000, stage.id);
+  // 按旧表结构直接写入：新代码的插入语句会带上后来新增的列
+  const item = { id: 'legacy-item' }, stage = { id: 'legacy-stage' };
+  old.prepare("INSERT INTO work_items (id, project_id, template, title, goal, status, created_at, updated_at) VALUES (?, 'p', 'standalone-test', '旧任务', 'g', 'running', '2026-01-01', '2026-01-01')").run(item.id);
+  old.prepare("INSERT INTO stage_tasks (id, work_item_id, seq, stage_key, capability, status, owner, attempts, lease_expires_at, created_at, updated_at) VALUES (?, ?, 0, 'test', 'test', 'claimed', 'core', 1, ?, '2026-01-01', '2026-01-01')")
+    .run(stage.id, item.id, Date.now() + 90_000);
   old.close();
   const { db, backupPath } = openDatabase(path);
   t.after(() => db.close());

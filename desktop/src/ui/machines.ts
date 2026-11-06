@@ -29,6 +29,26 @@ function scope(machine: Machine, projects: ProjectSummary[]): string {
   return machine.projects.map(id => projects.find(project => project.id === id)?.name ?? id).join('、');
 }
 
+/**
+ * 新建任务时的「执行机器」（PC-04）：只列未吊销且允许该项目的机器，附当前状态；离线的也能选，任务会等它上线。
+ * 核心没有开 Worker 入口或没有可选机器时返回空串，表单不显示这一项。
+ */
+export function machineChoiceHtml(data: Machines | undefined, projectId: string, chosen = '', now = Date.now()): string {
+  const eligible = (data?.enabled ? data.machines : []).filter(machine => !machine.revokedAt && (!machine.projects || machine.projects.includes(projectId)));
+  if (!eligible.length) return '';
+  return `<label class="input"><span>执行机器（可选）</span><select name="machineId">
+    <option value="">不指定：优先空闲的远端机器，其次本机</option>
+    ${eligible.map(machine => `<option value="${esc(machine.id)}"${machine.id === chosen ? ' selected' : ''}>${esc(`只在「${machine.name}」上执行 · ${machineState(machine, now).label}`)}</option>`).join('')}
+  </select></label>
+  <p class="setup-note">指定后研发等执行阶段只派给这台机器；它离线时任务等待，不会改到本机或别的机器。</p>`;
+}
+
+/** 详情里的「执行机器」：显示名称与当前状态；机器已从列表里消失时显示 id */
+export function boundMachineLabel(data: Machines | undefined, machineId: string, now = Date.now()): string {
+  const machine = data?.machines.find(item => item.id === machineId);
+  return machine ? `${machine.name}（${machineState(machine, now).label}）` : machineId;
+}
+
 /** 中栏：机器列表 */
 export function machineList(data: Machines | undefined, projects: ProjectSummary[], error?: string, now = Date.now()): string {
   if (!data) return `<div class="empty"><p class="empty-title">${error ? '无法读取机器' : '正在读取机器…'}</p>${error ? `<p class="empty-text">${esc(error)}</p><button type="button" class="btn-ink" data-machines-refresh>重试</button>` : ''}</div>`;

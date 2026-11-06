@@ -182,10 +182,11 @@ export class RemoteStageExecutor implements StageExecutor, MachinePlacement {
       .map(({ assignment }) => ({ stageId: assignment.stageId, workItemId: assignment.workItemId, attempt: assignment.attempt }));
   }
 
-  /** 有空位、允许该项目的在线机器，按负载从低到高、添加顺序 */
-  private candidates(projectId: string): WorkerMachine[] {
+  /** 有空位、允许该项目的在线机器，按负载从低到高、添加顺序；绑定了机器时只看那一台 */
+  private candidates(projectId: string, machineId?: string): WorkerMachine[] {
     return this.options.machines.list()
-      .filter(machine => this.isOnline(machine) && (!machine.projects || machine.projects.includes(projectId)) && this.load(machine.id) < machine.maxConcurrency)
+      .filter(machine => (!machineId || machine.id === machineId)
+        && this.isOnline(machine) && (!machine.projects || machine.projects.includes(projectId)) && this.load(machine.id) < machine.maxConcurrency)
       .sort((a, b) => this.load(a.id) / a.maxConcurrency - this.load(b.id) / b.maxConcurrency);
   }
 
@@ -193,10 +194,21 @@ export class RemoteStageExecutor implements StageExecutor, MachinePlacement {
     return this.candidates(projectId).length > 0;
   }
 
-  reserve(projectId: string, stageId: string): string | undefined {
-    const machine = this.candidates(projectId)[0];
+  reserve(projectId: string, stageId: string, machineId?: string): string | undefined {
+    const machine = this.candidates(projectId, machineId)[0];
     if (machine) this.reserved.set(stageId, machine.id);
     return machine?.id;
+  }
+
+  bindingReason(machineId: string, projectId: string): string | undefined {
+    const machine = this.options.machines.get(machineId);
+    if (!machine) return `指定的机器 ${machineId} 不存在`;
+    if (machine.revokedAt) return `指定的机器「${machine.name}」已吊销`;
+    if (machine.projects && !machine.projects.includes(projectId)) return `指定的机器「${machine.name}」不再允许执行项目 ${projectId}`;
+    if (!this.isOnline(machine)) return machine.status && !machine.status.ready && machine.lastSeenAt
+      ? `等待指定的机器「${machine.name}」自检通过：${machine.status.reason ?? '未就绪'}` : `等待指定的机器「${machine.name}」上线`;
+    if (this.load(machine.id) >= machine.maxConcurrency) return `等待指定的机器「${machine.name}」空出位置`;
+    return undefined;
   }
 
   release(stageId: string): void {

@@ -135,7 +135,8 @@ test('v32 migration preserves legacy ledger attribution and tasks, adds version 
  const dir=mkdtempSync(join(tmpdir(),'coordination-migration-'));t.after(()=>rmSync(dir,{recursive:true,force:true}));const path=join(dir,'db');
  const old=new DatabaseSync(path);for(const m of MIGRATIONS.filter(m=>m.version<=32))old.exec(m.sql);old.exec('PRAGMA user_version=32');
  old.prepare("INSERT INTO model_usage(project_id,provider,model,status_code,cost_micros,metering,created_at) VALUES('a','anthropic','old',200,NULL,'unmeterable','2026-01-01')").run();
- const task=new TaskStore(old).createWorkItem({projectId:'a',title:'旧任务',goal:'保留原目标'});old.close();
+ // 按旧表结构直接写入：新代码的插入语句会带上后来新增的列
+ const task={id:'legacy-task'};old.prepare("INSERT INTO work_items(id,project_id,template,title,goal,status,created_at,updated_at) VALUES(?,'a','triage','旧任务','保留原目标','pending','2026-01-01','2026-01-01')").run(task.id);old.close();
  const {db,backupPath}=openDatabase(path);t.after(()=>db.close());assert.ok(backupPath);
  const work=new TaskStore(db).getWorkItem(task.id);assert.equal(work.inputRevision,1);assert.equal(work.controlVersion,1);assert.equal(work.goal,'保留原目标');
  assert.equal(new UsageLedger(db).summary('a').unpriced.calls,1);assert.equal(new UsageLedger(db).overview().coordination.calls,0);
