@@ -1013,6 +1013,35 @@ export const MIGRATIONS: ReadonlyArray<{ version: number; sql: string }> = [
       -- 每次尝试的输入清单：输入版本与载入的资料固定版本（执行结果据此说明用了哪些输入）
       ALTER TABLE stage_tasks ADD COLUMN input_manifest TEXT;
   ` },
+  // PC-05（#146）：持续跟进而不持续打扰。全局暂停持久化；关联任务失败或无具体决定的待人处理时，
+  // 按「对话 + 对象键」只登记一次后台跟进（只读推荐，不执行写动作）；管理员消息可带介入标签
+  { version: 38, sql: `
+      CREATE TABLE coordination_state (
+        id INTEGER PRIMARY KEY CHECK (id = 1),
+        paused_at TEXT,
+        paused_by TEXT,
+        pause_reason TEXT
+      );
+      CREATE TABLE coordination_followups (
+        id TEXT PRIMARY KEY,
+        conversation_id TEXT NOT NULL REFERENCES coordination_conversations(id),
+        -- 与回流回执相同的对象键：同一对象同一状态只跟进一次（重启、重复事件、快照补齐都不重复）
+        object_key TEXT NOT NULL,
+        work_item_id TEXT NOT NULL REFERENCES work_items(id),
+        trigger TEXT NOT NULL CHECK (trigger IN ('failed', 'needs_attention')),
+        -- merged：同一任务有更新的跟进时合并，不再单独推理
+        status TEXT NOT NULL CHECK (status IN ('queued', 'processing', 'done', 'failed', 'merged')),
+        error TEXT,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL,
+        UNIQUE (conversation_id, object_key)
+      );
+      CREATE INDEX coordination_followups_status ON coordination_followups (status, created_at);
+      -- 管理员消息的介入标签：urge 催办、context 背景转述、approval 审批、intervention 故障介入、other 其他
+      ALTER TABLE coordination_messages ADD COLUMN label TEXT CHECK (label IN ('urge', 'context', 'approval', 'intervention', 'other'));
+      -- auto：由协调动作推断；admin：管理员标注
+      ALTER TABLE coordination_messages ADD COLUMN label_source TEXT CHECK (label_source IN ('auto', 'admin'));
+  ` },
 ];
 
 /** 当前代码期望的结构版本 */
