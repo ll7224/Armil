@@ -11,7 +11,7 @@
     "start:center": "tsx src/task-center/main.ts",
     "center:token": "tsx src/task-center/token-cli.ts",
     "worker": "tsx src/task-center/worker-main.ts",
-    "center:worker-image": "docker build -t agent-os-worker:latest docker/worker",
+    "center:worker-image": "tsx scripts/ops/worker-image.ts",
     "build": "tsc",
     "test": "tsx --test tests/*.test.mjs",
     "acceptance:preflight": "tsx scripts/acceptance/preflight.ts",

@@ -41,13 +41,14 @@
 
 ```bash
 pnpm install
-pnpm center:worker-image                 # 构建 Worker 镜像 agent-os-worker:latest
+pnpm center:worker-image                 # 构建 Worker 镜像 agent-os-worker:latest（Linux 上用运行守护进程的用户执行，见下）
 pnpm worker join --core https://core.tailnet-name.ts.net:7443 --code aos_join_…
 pnpm worker run
 ```
 
 - `join` 把机器凭证保存在 `~/.agent-os-worker/machine.json`（仅当前用户可读），不打印；`--data-dir` 可换目录。
 - 核心证书由内部 CA 签发时，`join` 加 `--ca <CA 文件>`，只追加信任，不跳过校验。
+- Linux 上容器按宿主 uid 判断 worktree 的写权限：用运行守护进程的用户执行 `pnpm center:worker-image`，镜像里的 node 用户会换成该用户的 uid / gid；macOS 的 Docker Desktop 不受影响。
 - `run` 先自检 Docker、Worker 镜像，并确保内部网络与网关容器 `agent-os-gateway` 就绪；自检不通过的机器在偃师显示原因，不参与指派。
 - 守护进程在本机 `127.0.0.1:7421 / 7422` 监听给网关转发，端口可用 `--model-port` / `--egress-port` 改。**Linux 上**网关容器经 `host-gateway` 访问宿主机，需要 `--listen-host 172.17.0.1`（docker0 的地址）。
 - 镜像名与网络名可用 `--image` / `--network` 改；核心按自己的 `worker.image` 下发镜像名，两边请保持一致。
