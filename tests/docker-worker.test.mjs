@@ -18,6 +18,7 @@ import { workerCommand, workerEnv } from '../src/task-center/worker-command.ts';
 import { parseTaskCenterConfig } from '../src/task-center/config.ts';
 import { createEgressProxyServer } from '../src/task-center/egress-proxy.ts';
 import { ensureGateway } from '../src/task-center/gateway.ts';
+import { DockerContainerRunner } from '../src/task-center/worker-daemon.ts';
 
 /** 可用环境变量指向另行构建的镜像（例如验证镜像改动时不覆盖运行中核心使用的 latest） */
 const IMAGE = process.env.AGENT_OS_TEST_WORKER_IMAGE ?? 'agent-os-worker:latest';
@@ -763,4 +764,21 @@ test('inside the worker image every Gemini CLI model alias resolves to the agent
   assert.deepEqual(Object.entries(resolved).filter(([, model]) => !['main-model', 'small-model'].includes(model)), []);
   assert.equal(resolved['(chat)'], 'main-model');
   assert.equal(resolved['loop-detection'], 'small-model');
+});
+
+test('the daemon only reports a remote attempt as stopped after its real container has stopped; a Docker query failure is not a stop', needsDocker, async t => {
+  const key = `pc04-${Date.now()}-a1`;
+  const name = `aos-${key}`;
+  t.after(() => docker.remove(name));
+  await docker.runDetached({ name, image: IMAGE, labels: { 'agent-os.managed': 'true', 'agent-os.attempt': key }, mounts: [], workdir: '/tmp',
+    network: worker.internalNetwork, env: {}, command: ['sleep', '300'] });
+  assert.equal((await docker.state(name)).state, 'running');
+  const runner = new DockerContainerRunner({ image: IMAGE, internalNetwork: worker.internalNetwork, modelPort: TEST_PORTS.modelProxy, egressPort: TEST_PORTS.egressProxy, docker });
+  await runner.ensureStopped(key);
+  assert.notEqual((await docker.state(name)).state, 'running');
+  // 再次确认（重复回执）不报错
+  await runner.ensureStopped(key);
+  // docker 命令不可用：查询失败必须抛错，不能当成已停止
+  const broken = new DockerContainerRunner({ image: IMAGE, internalNetwork: worker.internalNetwork, modelPort: 1, egressPort: 2, docker: new DockerCli('/nonexistent/docker') });
+  await assert.rejects(broken.ensureStopped(key), /查询容器失败/);
 });

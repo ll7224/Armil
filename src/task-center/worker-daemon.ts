@@ -9,14 +9,18 @@
  *
  * 代码：每个项目一个缓存裸镜像（无远端配置），核心的提交以 refs/remotes/core/* 保存；每次尝试独立 worktree，
  * 检出工作项分支 agent-os/<id>。结束后把「基准提交..HEAD」打成 bundle 上传，推送与开 PR 只由核心做。
+ *
+ * 运行中纠正（PC-04）：核心在领取指派与心跳的回复里下发停止命令。守护进程终止容器并确认它已停止，
+ * 有未提交的文件就把整个 worktree 移到 recovery/<工作项>/<尝试>（不上传、不当成提交），
+ * 回执先落盘再发给核心，守护进程重启后照样补报；确认不了停止（Docker 查询失败等）就不回执。
  */
 import { execFile } from 'node:child_process';
 import { createReadStream, createWriteStream, existsSync, readFileSync } from 'node:fs';
-import { mkdir, readdir, realpath, rm, stat } from 'node:fs/promises';
+import { mkdir, readdir, readFile, realpath, rename, rm, stat, writeFile } from 'node:fs/promises';
 import { request as httpRequest, type IncomingMessage, type RequestOptions } from 'node:http';
 import { request as httpsRequest } from 'node:https';
 import { createServer, type Server, type Socket } from 'node:net';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import { createInterface } from 'node:readline';
 import { pipeline } from 'node:stream/promises';
 import { rootCertificates } from 'node:tls';
@@ -24,7 +28,8 @@ import { CODEX_SECCOMP_PROFILE } from './docker-executor.js';
 import { DockerCli } from './docker.js';
 import { ensureGateway } from './gateway.js';
 import type { MachineStatus } from './machines.js';
-import { REMOTE_GATEWAY_NAME, resultRef, type RemoteAssignment, type RemoteContainerSpec, type RemoteLogLine } from './remote-executor.js';
+import { REMOTE_GATEWAY_NAME, resultRef, STOP_RECEIPT_CAPABILITY, type RemoteAssignment, type RemoteContainerSpec, type RemoteLogLine, type RemoteStopCommand } from './remote-executor.js';
+import type { RemoteStopReceipt } from './store.js';
 import { TUNNEL_PROTOCOL } from './worker-entry.js';
 
 /** 一次心跳最多带多少行日志；更多的留到下一次 */
@@ -38,6 +43,11 @@ export interface ContainerRunner {
   check(): Promise<string | undefined>;
   /** 启动容器并跟随日志直到退出，返回退出码；signal 中止时终止并删除容器 */
   run(input: { name: string; spec: RemoteContainerSpec; mirror: string; worktree: string; onLine: (line: RemoteLogLine) => void; signal: AbortSignal }): Promise<number>;
+  /**
+   * 确认某次尝试的容器已停止（运行中纠正的停止回执用，PC-04）：仍在运行的先终止；查询或终止失败必须抛错，不能当作已停止。
+   * 没有实现时守护进程不声明回执能力。
+   */
+  ensureStopped?(attemptKey: string): Promise<void>;
 }
 
 /** 用 Docker 运行 Worker 容器：与核心本机的 DockerStageExecutor 相同的网络、挂载与限制 */
@@ -55,6 +65,17 @@ export class DockerContainerRunner implements ContainerRunner {
       modelProxy: { host: '127.0.0.1', port: this.options.modelPort },
       egressProxy: { host: '127.0.0.1', port: this.options.egressPort },
     });
+  }
+
+  async ensureStopped(attemptKey: string): Promise<void> {
+    // 按尝试标签查：findByLabel 查询失败会抛错（state() 把失败当成不存在，不能用来确认停止）
+    const labels = { 'agent-os.managed': 'true', 'agent-os.attempt': attemptKey };
+    for (const container of await this.docker.findByLabel(labels)) {
+      if (container.state === 'exited' || container.state === 'dead') continue;
+      const result = await this.docker.exec(container.state === 'created' ? ['rm', '--force', container.id] : ['kill', container.id]);
+      if (result.code !== 0) throw new Error(`无法终止容器 ${container.name}：${result.stderr.trim()}`);
+    }
+    if ((await this.docker.findByLabel(labels)).some(c => c.state !== 'exited' && c.state !== 'dead')) throw new Error('容器尚未停止');
   }
 
   async run(input: Parameters<ContainerRunner['run']>[0]): Promise<number> {
@@ -145,6 +166,8 @@ export class WorkerDaemon {
   private heartbeatMs = 30_000;
   /** 同一项目的镜像操作串行，避免并行尝试同时 fetch 同一个仓库 */
   private readonly mirrorLocks = new Map<string, Promise<unknown>>();
+  /** 正在处理的停止命令（尝试标识），同一命令同时只处理一次 */
+  private readonly stopping = new Set<string>();
 
   constructor(private readonly options: WorkerDaemonOptions) {
     this.ca = options.caFile ? [...rootCertificates, readFileSync(options.caFile, 'utf8')] : undefined;
@@ -195,13 +218,16 @@ export class WorkerDaemon {
 
   private async checkStatus(): Promise<void> {
     const reason = await this.options.runner.check().catch(error => (error as Error).message);
-    this.status = { ready: !reason, ...(reason ? { reason } : {}), version: this.options.version, platform: `${process.platform}-${process.arch}` };
+    this.status = { ready: !reason, ...(reason ? { reason } : {}), version: this.options.version, platform: `${process.platform}-${process.arch}`,
+      // 能确认容器停止才声明回执能力；旧版本不声明，核心不会把它的纠正当作已退出
+      ...(this.options.runner.ensureStopped ? { capabilities: [STOP_RECEIPT_CAPABILITY] } : {}) };
     if (reason) this.log(`自检未通过：${reason}`);
   }
 
   /** 领取一次指派并启动 */
   async pollOnce(): Promise<{ pollMs: number; heartbeatMs: number }> {
-    const reply = await this.json<{ assignments: RemoteAssignment[]; pollMs: number; heartbeatMs: number }>('POST', '/worker/v1/poll', { status: this.status });
+    const reply = await this.json<{ assignments: RemoteAssignment[]; stops?: RemoteStopCommand[]; pollMs: number; heartbeatMs: number }>('POST', '/worker/v1/poll', { status: this.status });
+    this.handleStops(reply.stops);
     for (const assignment of reply.assignments) {
       if (this.stopped || this.running.has(assignment.key)) continue;
       const attempt: RunningAttempt = { assignment, abort: new AbortController(), lines: [], dropped: 0 };
@@ -223,9 +249,10 @@ export class WorkerDaemon {
       return { attempt, lines };
     });
     try {
-      const reply = await this.json<{ cancel: string[] }>('POST', '/worker/v1/heartbeat', {
+      const reply = await this.json<{ cancel: string[]; stops?: RemoteStopCommand[] }>('POST', '/worker/v1/heartbeat', {
         status: this.status, attempts: reports.map(({ attempt, lines }) => ({ key: attempt.assignment.key, lines })),
       });
+      this.handleStops(reply.stops);
       for (const key of reply.cancel) {
         const attempt = this.running.get(key);
         if (attempt && !attempt.abort.signal.aborted) {
@@ -238,6 +265,74 @@ export class WorkerDaemon {
       for (const { attempt, lines } of reports) this.buffer(attempt, lines, true);
       this.log(`心跳失败：${(error as Error).message}`);
     }
+  }
+
+  /** 处理核心下发的停止命令；核心在收到回执前会一直下发，这里按尝试去重 */
+  private handleStops(stops: RemoteStopCommand[] = []): void {
+    for (const stop of stops) {
+      if (this.stopping.has(stop.key)) continue;
+      this.stopping.add(stop.key);
+      void this.stopAndReceipt(stop).finally(() => this.stopping.delete(stop.key));
+    }
+  }
+
+  private receiptPath(key: string): string {
+    return join(this.options.dataDir, 'receipts', `${key}.json`);
+  }
+
+  /**
+   * 停止一次尝试并回执：已有落盘的同版本回执就直接重发（守护进程重启、上次发送失败）；
+   * 核心明确拒收（不认识或版本不符）时删除回执，不再重试。
+   */
+  private async stopAndReceipt(stop: RemoteStopCommand): Promise<void> {
+    const path = this.receiptPath(stop.key);
+    try {
+      const saved = existsSync(path) ? JSON.parse(await readFile(path, 'utf8')) as RemoteStopReceipt : undefined;
+      const receipt = saved?.controlVersion === stop.controlVersion ? saved : await this.stopAttempt(stop);
+      if (!receipt) return;
+      await this.json('POST', `/worker/v1/attempts/${stop.key}/stopped`, receipt);
+      this.log(`已回执 ${stop.key} 停止${receipt.recoveryPath ? `，未提交的文件保留在 ${receipt.recoveryPath}` : ''}`);
+      await rm(path, { force: true });
+    } catch (error) {
+      if (error instanceof CoreError && (error.status === 404 || error.status === 409)) await rm(path, { force: true });
+      this.log(`停止 ${stop.key} 未完成：${(error as Error).message}`);
+    }
+  }
+
+  /**
+   * 终止并确认容器已停止，保留未提交的文件，写下回执。确认不了停止（不支持或 Docker 查询失败）时不回执。
+   * 有未提交（含未跟踪、忽略）文件时，整个 worktree 移到 recovery/<工作项>/<尝试>/worktree，
+   * 之后同一工作项的新尝试清理 worktrees/ 目录时不会删到它。
+   */
+  private async stopAttempt(stop: RemoteStopCommand): Promise<RemoteStopReceipt | undefined> {
+    const ensureStopped = this.options.runner.ensureStopped?.bind(this.options.runner);
+    if (!ensureStopped) return undefined;
+    const running = this.running.get(stop.key);
+    if (running) { running.abort.abort(); await running.done; }
+    await ensureStopped(stop.key);
+    const worktree = join(this.options.dataDir, 'worktrees', stop.workItemId, stop.key);
+    let dirty = false;
+    let head: string | undefined;
+    let recoveryPath: string | undefined;
+    if (existsSync(worktree)) {
+      await this.withMirror(stop.projectId, async () => {
+        head = await git(worktree, ['rev-parse', 'HEAD']).catch(() => undefined);
+        dirty = (await git(worktree, ['status', '--porcelain=v1', '--untracked-files=normal', '--ignored=matching'])).length > 0;
+        if (!dirty) return;
+        const recovery = join(this.options.dataDir, 'recovery', stop.workItemId, stop.key);
+        await mkdir(recovery, { recursive: true, mode: 0o700 });
+        recoveryPath = join(recovery, 'worktree');
+        await rename(worktree, recoveryPath);
+        await writeFile(join(recovery, 'recovery.json'), `${JSON.stringify({ key: stop.key, workItemId: stop.workItemId, head, originalWorktree: worktree, preservedWorktree: recoveryPath, createdAt: new Date().toISOString() }, null, 2)}\n`, { mode: 0o600 });
+        const mirror = join(this.options.dataDir, 'mirrors', `${stop.projectId}.git`);
+        if (existsSync(mirror)) await git(mirror, ['worktree', 'prune']);
+      });
+    }
+    const receipt: RemoteStopReceipt = { controlVersion: stop.controlVersion, dirty, ...(recoveryPath ? { recoveryPath } : {}), ...(head ? { head } : {}) };
+    const path = this.receiptPath(stop.key);
+    await mkdir(dirname(path), { recursive: true });
+    await writeFile(path, JSON.stringify(receipt), { mode: 0o600 });
+    return receipt;
   }
 
   /** 缓存日志，超过上限丢弃最早的 */

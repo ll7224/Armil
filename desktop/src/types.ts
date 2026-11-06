@@ -77,6 +77,8 @@ export interface WorkItemInstruction {
   stoppedAttempt?: number;
   exitError?: string;
   exitConfirmedAt?: string;
+  /** 旧执行实际停在哪里：远端尝试的未提交文件保留在那台机器上（不是核心副本） */
+  exitLocation?: string;
   targetWorkItemId: string;
   loadedStageId?: string;
   loadedAttempt?: number;

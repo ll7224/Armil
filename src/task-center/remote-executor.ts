@@ -15,7 +15,7 @@
  */
 import { execFile } from 'node:child_process';
 import { createWriteStream, existsSync, type WriteStream } from 'node:fs';
-import { mkdir, rm, writeFile } from 'node:fs/promises';
+import { mkdir, readFile, rm, writeFile } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 import type { AgentConfig, TaskCenterConfig } from './config.js';
 import { attemptKey, attemptOutput, logLine, logParser, pinnedCommitMismatch, recoveryNote, stageLogPath, workerLaunch } from './docker-executor.js';
@@ -23,7 +23,7 @@ import { isShutdown, type InterruptedAttempt, type StageExecution, type StageExe
 import type { GitWorkspaces } from './git-workspace.js';
 import type { MachineStatus, MachineStore, WorkerMachine } from './machines.js';
 import type { MachinePlacement } from './scheduler.js';
-import type { StageTask, TaskStore } from './store.js';
+import type { RemoteStopReceipt, StageTask, TaskStore } from './store.js';
 import { workerCommand } from './worker-command.js';
 
 /** 远端机器上的网关容器名：核心按它组装 Worker 的代理地址，守护进程用同名网关 */
@@ -32,6 +32,20 @@ export const REMOTE_GATEWAY_NAME = 'agent-os-gateway';
 export const resultRef = (key: string) => `refs/agent-os/results/${key}`;
 /** 守护进程领取指派的间隔建议（毫秒） */
 export const REMOTE_POLL_MS = 3_000;
+/**
+ * 守护进程在自检状态里声明的能力：能在确认容器停止后回执（PC-04）。
+ * 没有声明的旧守护进程照常执行任务，但运行中纠正不能当作已退出，任务保持暂停等它升级。
+ */
+export const STOP_RECEIPT_CAPABILITY = 'stop-receipt-v1';
+
+/** 下发给守护进程的停止命令：确认容器停止、保留未提交文件后，带同一控制版本回执 */
+export interface RemoteStopCommand {
+  key: string;
+  projectId: string;
+  workItemId: string;
+  controlVersion: number;
+}
+
 /** 上传的结果 bundle 上限 */
 export const MAX_RESULT_BUNDLE_BYTES = 512 * 1024 * 1024;
 
@@ -95,6 +109,8 @@ interface ActiveAttempt {
   bundlePath?: string;
   settle: (outcome: { result: StageResult } | { error: Error }) => void;
   settled: boolean;
+  /** 已开始收下结果：之后的作废不再生效（结果先到、纠正后到，按「结果先完成」处理） */
+  accepting?: boolean;
 }
 
 /** 远端相关的业务错误，携带 HTTP 状态码 */
@@ -262,8 +278,49 @@ export class RemoteStageExecutor implements StageExecutor, MachinePlacement {
     return { kind: 'restart' };
   }
 
-  /** 手动重试 / 停止前：这次尝试已不在进行（核心只在内存里跟踪），之后的上传都会被拒收 */
-  async ensureStopped(): Promise<void> {}
+  /**
+   * 确认远端尝试已停止。
+   * - 受阻任务的重试 / 停止：这次尝试已不在进行（核心只在内存里跟踪），之后的上传都会被拒收，不等物理退出（D24 原契约）；
+   * - 运行中纠正（PC-04）：作废这次尝试并登记持久的停止命令，等那台机器回执「容器已停止」才算退出。
+   *   离线、吊销、守护进程不支持回执时都不算退出：抛错说明原因，任务保持暂停，调度器之后再试。
+   */
+  async ensureStopped(stage?: StageTask, _agent?: AgentConfig, purpose?: StopPurpose): Promise<void> {
+    if (!stage || purpose !== 'instruction') return;
+    const record = await this.loadRecord(stage);
+    if (!record) return;
+    const key = attemptKey(stage);
+    const active = this.active.get(key);
+    // 先作废、拒收结果，再等回执：之后这次尝试的任何上传都按尝试标识拒收
+    if (active && !active.settled) this.void(active, '管理员追加了执行要求，远端尝试作废');
+    const item = this.options.store.getWorkItem(stage.workItemId)!;
+    const request = this.options.store.requestRemoteStop({ attemptKey: key, machineId: record.machineId, projectId: item.projectId, workItemId: item.id,
+      stageId: stage.id, attempt: stage.attempts, controlVersion: item.controlVersion, reason: '管理员追加了执行要求' });
+    if (request.confirmedAt) return;
+    const machine = this.options.machines.get(record.machineId);
+    const name = machine?.name ?? record.machineId;
+    if (!machine || machine.revokedAt) throw new Error(`远端机器「${name}」已吊销，无法确认旧执行已退出；任务保持暂停。确认那台机器上的容器已停止后，可以停止这个任务并重新发布`);
+    if (!machine.status?.capabilities?.includes(STOP_RECEIPT_CAPABILITY))
+      throw new Error(`远端机器「${name}」的守护进程${machine.status?.version ? `（${machine.status.version}）` : ''}不支持退出回执，请升级；在此之前任务保持暂停`);
+    if (!this.isOnline(machine)) throw new Error(`远端机器「${name}」离线，等它恢复联络并确认旧执行已退出；任务保持暂停`);
+    throw new Error(`已通知远端机器「${name}」停止旧执行，等待它确认容器已停止`);
+  }
+
+  /** 发给这台机器、还没回执的停止命令（领取指派与心跳时下发；核心重启后照常下发） */
+  stopsFor(machine: WorkerMachine): RemoteStopCommand[] {
+    return this.options.store.pendingRemoteStops(machine.id)
+      .map(request => ({ key: request.attemptKey, projectId: request.projectId, workItemId: request.workItemId, controlVersion: request.controlVersion }));
+  }
+
+  /**
+   * 收下停止回执（PC-04）：与结果上传是两条路径，只确认「这台机器上的这次尝试已停止」，不会让作废的结果重新有效。
+   * 只接受原机器、原尝试与原控制版本；重复回执幂等。
+   */
+  confirmStopped(machine: WorkerMachine, key: string, receipt: RemoteStopReceipt): { confirmed: boolean } {
+    const outcome = this.options.store.confirmRemoteStop(machine, key, receipt);
+    if (outcome === 'unknown') throw new RemoteError(404, `没有发给这台机器的停止命令：${key}`);
+    if (outcome === 'mismatch') throw new RemoteError(409, `停止回执的控制版本与命令不符：${key}`);
+    return { confirmed: true };
+  }
 
   /** 该阶段这次尝试是否派给过远端机器 */
   async isRemoteAttempt(stage: Pick<StageTask, 'id' | 'attempts'>): Promise<boolean> {
@@ -291,8 +348,10 @@ export class RemoteStageExecutor implements StageExecutor, MachinePlacement {
    */
   heartbeat(machine: WorkerMachine, attempts: Array<{ key: string; lines?: RemoteLogLine[] }>, status?: MachineStatus): { cancel: string[] } {
     this.options.machines.touch(machine.id, status);
-    const cancel: string[] = [];
+    // 停止命令里的尝试也列进 cancel：不支持回执的旧守护进程至少会终止容器
+    const cancel: string[] = this.options.store.pendingRemoteStops(machine.id).map(request => request.attemptKey);
     for (const report of attempts) {
+      if (cancel.includes(report.key)) continue;
       const attempt = this.active.get(report.key);
       if (!attempt || attempt.machineId !== machine.id || attempt.settled || attempt.logClosed) { cancel.push(report.key); continue; }
       attempt.lastContact = this.now();
@@ -350,7 +409,9 @@ export class RemoteStageExecutor implements StageExecutor, MachinePlacement {
     // 先停止失联检查的计时，再做可能较慢的导入
     attempt.lastContact = Number.POSITIVE_INFINITY;
     try {
+      // 关日志、读 bundle 期间可能被作废；作废之后不再收下（见 importBundle 在合并前的再次核对）
       await closeLog(attempt);
+      if (attempt.settled) throw new RemoteError(409, `尝试 ${key} 已作废`);
       const cliError = attempt.parser.cliError();
       if (result.exitCode !== 0 || cliError || result.error) {
         const reason = result.error ?? `容器以退出码 ${result.exitCode} 结束${cliError ? `：${cliError}` : ''}`;
@@ -363,6 +424,8 @@ export class RemoteStageExecutor implements StageExecutor, MachinePlacement {
       this.event(assignment, machine, 'result');
       attempt.settle({ result: { output: attemptOutput({ answer: attempt.parser.answer(), branch: assignment.branch, commits, dirty: Boolean(result.dirty), recoveryPaths: attempt.recoveryPaths }) } });
     } catch (error) {
+      // 已作废的尝试：原样拒收（409），不改变已作废的结局
+      if (error instanceof RemoteError) throw error;
       attempt.settle({ error: new Error(`远端结果无法导入：${(error as Error).message}${recoveryNote(attempt.recoveryPaths)}`) });
       throw new RemoteError(422, (error as Error).message);
     }
@@ -389,7 +452,7 @@ export class RemoteStageExecutor implements StageExecutor, MachinePlacement {
    * @param errorMessage 设置时按错误结束（核心停机时保留认领、由下一个核心核对；被中止时由调度器按原因处理）
    */
   private void(attempt: ActiveAttempt, reason: string, errorMessage?: string): void {
-    if (attempt.settled) return;
+    if (attempt.settled || attempt.accepting) return;
     const machine = this.options.machines.get(attempt.machineId);
     this.event(attempt.assignment, machine ?? { id: attempt.machineId, name: attempt.machineName }, 'voided', reason);
     attempt.settle(errorMessage ? { error: new Error(errorMessage) } : { result: { output: '', interrupted: reason } });
@@ -406,6 +469,10 @@ export class RemoteStageExecutor implements StageExecutor, MachinePlacement {
       await git(worktree, ['merge-base', '--is-ancestor', assignment.baseCommit, head]).catch(() => {
         throw new Error(`远端提交 ${head.slice(0, 8)} 不是从基准提交 ${assignment.baseCommit.slice(0, 8)} 延续下来的`);
       });
+      // 合并进核心 worktree 之前最后核对一次：导入途中被作废（如运行中纠正）的结果永不导入；
+      // 核对通过即占住这次结果，之后的作废不再生效
+      if (attempt.settled) throw new RemoteError(409, `尝试 ${assignment.key} 已作废，结果不导入`);
+      attempt.accepting = true;
       await git(worktree, ['merge', '--ff-only', '--quiet', head]);
     } finally {
       await git(worktree, ['update-ref', '-d', ref]).catch(() => undefined);
@@ -426,6 +493,11 @@ export class RemoteStageExecutor implements StageExecutor, MachinePlacement {
 
   private recordPath(stage: Pick<StageTask, 'id' | 'attempts'>): string {
     return join(this.options.dataDir, 'remote-attempts', stage.id, `attempt-${stage.attempts}.json`);
+  }
+
+  private async loadRecord(stage: Pick<StageTask, 'id' | 'attempts'>): Promise<RemoteAttemptRecord | undefined> {
+    const path = this.recordPath(stage);
+    return existsSync(path) ? JSON.parse(await readFile(path, 'utf8')) as RemoteAttemptRecord : undefined;
   }
 
   private async saveRecord(stage: StageTask, record: RemoteAttemptRecord): Promise<void> {
@@ -458,11 +530,8 @@ export class PlacedCliExecutor implements StageExecutor {
   }
 
   async ensureStopped(stage: StageTask, agent?: AgentConfig, purpose?: StopPurpose): Promise<void> {
-    if (await this.remote.isRemoteAttempt(stage)) {
-      // 远端作废不等于物理退出：在守护进程能回执退出之前（PC-04，#145），运行中纠正不能当作已退出
-      if (purpose === 'instruction') throw new Error('远端机器上的执行还不能确认已退出，运行中纠正需要 PC-04（#145）支持；任务保持暂停');
-      return this.remote.ensureStopped();
-    }
+    // 远端作废不等于物理退出：运行中纠正要等那台机器回执，见 RemoteStageExecutor.ensureStopped
+    if (await this.remote.isRemoteAttempt(stage)) return this.remote.ensureStopped(stage, agent, purpose);
     return this.local.ensureStopped?.(stage, agent, purpose);
   }
 

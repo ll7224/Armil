@@ -666,6 +666,42 @@ function toWorkItem(row: Row): WorkItem {
   };
 }
 
+/** 远端尝试的停止命令（PC-04） */
+export interface RemoteStopRequest {
+  attemptKey: string;
+  machineId: string;
+  projectId: string;
+  workItemId: string;
+  stageId: string;
+  attempt: number;
+  controlVersion: number;
+  reason: string;
+  requestedAt: string;
+  confirmedAt?: string;
+  receipt?: RemoteStopReceipt;
+}
+
+/** 守护进程的停止回执：确认容器已停止后才发 */
+export interface RemoteStopReceipt {
+  controlVersion: number;
+  /** 停止时工作区是否有未提交（含未跟踪、忽略）的文件 */
+  dirty: boolean;
+  /** 有未提交文件时，保留在远端机器上的位置 */
+  recoveryPath?: string;
+  /** 停止时远端工作区的分支头 */
+  head?: string;
+}
+
+function toRemoteStop(row: Row): RemoteStopRequest {
+  return {
+    attemptKey: row.attempt_key as string, machineId: row.machine_id as string, projectId: row.project_id as string,
+    workItemId: row.work_item_id as string, stageId: row.stage_id as string, attempt: row.attempt as number,
+    controlVersion: row.control_version as number, reason: row.reason as string, requestedAt: row.requested_at as string,
+    ...(row.confirmed_at != null ? { confirmedAt: row.confirmed_at as string } : {}),
+    ...(row.receipt != null ? { receipt: JSON.parse(row.receipt as string) as RemoteStopReceipt } : {}),
+  };
+}
+
 function toInstruction(row: Row): WorkItemInstruction {
   return {
     id: row.id as string,
@@ -680,6 +716,7 @@ function toInstruction(row: Row): WorkItemInstruction {
     ...(row.stopped_stage_id != null ? { stoppedStageId: row.stopped_stage_id as string, stoppedAttempt: row.stopped_attempt as number } : {}),
     ...(row.exit_error != null ? { exitError: row.exit_error as string } : {}),
     ...(row.exit_confirmed_at != null ? { exitConfirmedAt: row.exit_confirmed_at as string } : {}),
+    ...(row.exit_location != null ? { exitLocation: row.exit_location as string } : {}),
     targetWorkItemId: row.target_work_item_id as string,
     ...(row.loaded_stage_id != null ? { loadedStageId: row.loaded_stage_id as string, loadedAttempt: row.loaded_attempt as number } : {}),
     ...(row.verified_note != null ? { verifiedNote: row.verified_note as string } : {}),
@@ -1173,6 +1210,54 @@ export class TaskStore {
   /** 某状态的全部要求（例如「待我决定」读取待批准的改变方案），按收到的顺序 */
   listInstructionsByStatus(status: InstructionStatus): WorkItemInstruction[] {
     return (this.db.prepare('SELECT * FROM work_item_instructions WHERE status = ? ORDER BY created_at, rowid').all(status) as Row[]).map(toInstruction);
+  }
+
+  // —— 远端尝试的停止命令（PC-04）——
+
+  /**
+   * 登记远端尝试的停止命令；同一尝试只登记一次（之后的调用返回原记录，控制版本不变）。
+   * 守护进程在领取指派与心跳时收到它，确认容器停止后回执。
+   */
+  requestRemoteStop(input: Omit<RemoteStopRequest, 'requestedAt' | 'confirmedAt' | 'receipt'>): RemoteStopRequest {
+    this.db.prepare(`INSERT OR IGNORE INTO remote_stop_requests (attempt_key, machine_id, project_id, work_item_id, stage_id, attempt, control_version, reason, requested_at)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`).run(input.attemptKey, input.machineId, input.projectId, input.workItemId, input.stageId, input.attempt,
+      input.controlVersion, input.reason, new Date(this.now()).toISOString());
+    return this.getRemoteStop(input.attemptKey)!;
+  }
+
+  getRemoteStop(attemptKey: string): RemoteStopRequest | undefined {
+    const row = this.db.prepare('SELECT * FROM remote_stop_requests WHERE attempt_key = ?').get(attemptKey) as Row | undefined;
+    return row ? toRemoteStop(row) : undefined;
+  }
+
+  /** 某台机器还没回执的停止命令 */
+  pendingRemoteStops(machineId: string): RemoteStopRequest[] {
+    return (this.db.prepare('SELECT * FROM remote_stop_requests WHERE machine_id = ? AND confirmed_at IS NULL ORDER BY requested_at, rowid').all(machineId) as Row[]).map(toRemoteStop);
+  }
+
+  /**
+   * 收下守护进程的停止回执：只接受原机器、原尝试、原控制版本；重复回执不再改动。
+   * 确认后在对应的指令上记下旧执行停在哪里（远端未提交文件的实际位置）。
+   * @returns accepted：本次确认；duplicate：已确认过；其余为拒收原因
+   */
+  confirmRemoteStop(machine: { id: string; name: string }, attemptKey: string, receipt: RemoteStopReceipt): 'accepted' | 'duplicate' | 'unknown' | 'mismatch' {
+    const at = new Date(this.now()).toISOString();
+    let outcome: 'accepted' | 'duplicate' | 'unknown' | 'mismatch' = 'unknown';
+    this.transaction(() => {
+      const request = this.getRemoteStop(attemptKey);
+      if (!request || request.machineId !== machine.id) { outcome = 'unknown'; return; }
+      if (request.controlVersion !== receipt.controlVersion) { outcome = 'mismatch'; return; }
+      if (request.confirmedAt) { outcome = 'duplicate'; return; }
+      this.db.prepare('UPDATE remote_stop_requests SET confirmed_at = ?, receipt = ? WHERE attempt_key = ?').run(at, JSON.stringify(receipt), attemptKey);
+      const location = receipt.recoveryPath
+        ? `远端机器「${machine.name}」已停止旧执行；未提交的文件保留在那台机器的 ${receipt.recoveryPath}（不是核心副本，不会带入新尝试）`
+        : `远端机器「${machine.name}」已停止旧执行；没有未提交的文件`;
+      for (const instruction of this.listInstructions(request.workItemId)
+        .filter(i => i.stoppedStageId === request.stageId && i.stoppedAttempt === request.attempt && i.exitLocation !== location))
+        this.updateInstruction(instruction.id, { exit_location: location }, at);
+      outcome = 'accepted';
+    });
+    return outcome;
   }
 
   /** 正在应用运行中纠正的工作项 */
