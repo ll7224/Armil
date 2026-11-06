@@ -18,7 +18,7 @@ import { intakeReport, workItemFromCandidate } from './intake.js';
 import { DiscussionError, type CandidateStatus, type GateApproval, type GateDecision, type ProductArtifact, type StageTask, type TaskEvent, type TaskStore } from './store.js';
 import { SetupChangeSchema, SetupError, type SetupService } from './setup.js';
 import { ConnectionDiagnosticsSchema, type ConnectionDiagnostics } from './connection-diagnostics.js';
-import { CoordinationError } from './coordination-contract.js';
+import { CoordinationError, CoordinationLabelInput, CoordinationPauseInput } from './coordination-contract.js';
 import type { CoordinationService } from './coordination.js';
 import type { DiscussionService } from './discussion.js';
 import { MachineError, type MachineStore, type WorkerMachine } from './machines.js';
@@ -299,6 +299,25 @@ export function createTaskCenterHandler(deps: TaskCenterApiDeps): RequestListene
       if (retry && method === 'POST') {
         service.retry(decodeURIComponent(retry[1]), decodeURIComponent(retry[2]));
         return send(res, 202, { ok: true });
+      }
+      // PC-05：暂停 / 恢复、运行状态、后台跟进与介入标注
+      if (path === '/api/v1/coordination/status' && method === 'GET') return send(res, 200, service.status());
+      if (path === '/api/v1/coordination/pause' && method === 'POST') {
+        const parsed = CoordinationPauseInput.safeParse(await readJson(req));
+        if (!parsed.success) throw new HttpError(400, parsed.error.issues[0]?.message ?? '请求无效');
+        return send(res, 200, service.pause(ADMIN_ACTOR, parsed.data.reason));
+      }
+      if (path === '/api/v1/coordination/resume' && method === 'POST') return send(res, 200, service.resume());
+      if (path === '/api/v1/coordination/interventions' && method === 'GET') return send(res, 200, service.interventions(url.searchParams.get('conversationId') ?? undefined));
+      const followups = /^\/api\/v1\/coordination\/conversations\/([^/]+)\/followups$/.exec(path);
+      if (followups && method === 'GET') return send(res, 200, { followups: service.followups(decodeURIComponent(followups[1])) });
+      const followupRetry = /^\/api\/v1\/coordination\/followups\/([^/]+)\/retry$/.exec(path);
+      if (followupRetry && method === 'POST') { service.retryFollowup(decodeURIComponent(followupRetry[1])); return send(res, 202, { ok: true }); }
+      const label = /^\/api\/v1\/coordination\/conversations\/([^/]+)\/messages\/([^/]+)\/label$/.exec(path);
+      if (label && method === 'POST') {
+        const parsed = CoordinationLabelInput.safeParse(await readJson(req));
+        if (!parsed.success) throw new HttpError(400, parsed.error.issues[0]?.message ?? '请求无效');
+        return send(res, 200, service.setLabel(decodeURIComponent(label[1]), decodeURIComponent(label[2]), parsed.data.label));
       }
       throw new HttpError(404, '协调接口不存在');
     }

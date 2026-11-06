@@ -641,7 +641,17 @@ export const JoinCodeSchema = z.object({
 export const CoordinationConversationSchema = CoordinationConversationInput.extend({id:z.string(),createdAt:z.string()}).meta({id:'CoordinationConversation'});
 export const CoordinationPostSchema = CoordinationMessageInput.meta({id:'CoordinationPost'});
 export const CoordinationCreateSchema = CoordinationConversationInput.meta({id:'CoordinationCreate'});
-export const CoordinationMessageSchema = CoordinationMessageInput.extend({clientKey:z.string(),body:z.string(),id:z.string(),seq:z.number().int(),conversationId:z.string(),role:z.enum(['admin','agent','system']),status:z.enum(['queued','processing','replied','failed']),actor:z.string(),error:z.string().optional(),createdAt:z.string()}).meta({id:'CoordinationMessage'});
+export const CoordinationMessageSchema = CoordinationMessageInput.extend({clientKey:z.string(),body:z.string(),id:z.string(),seq:z.number().int(),conversationId:z.string(),role:z.enum(['admin','agent','system']),status:z.enum(['queued','processing','replied','failed']),actor:z.string(),error:z.string().optional(),
+  label:z.enum(['urge','context','approval','intervention','other']).optional().describe('介入标签：催办、背景转述、审批、故障介入、其他'),labelSource:z.enum(['auto','admin']).optional(),createdAt:z.string()}).meta({id:'CoordinationMessage'});
+/** 后台跟进（PC-05）：关联任务失败或待人处理时，协调 Agent 只读地给出原因、证据与推荐 */
+export const CoordinationFollowupSchema = z.object({ id:z.string(), conversationId:z.string(), objectKey:z.string(), workItemId:z.string(), trigger:z.enum(['failed','needs_attention']),
+  status:z.enum(['queued','processing','done','failed','merged']), error:z.string().optional(), createdAt:z.string(), updatedAt:z.string() }).meta({id:'CoordinationFollowup'});
+export const CoordinationStatusSchema = z.object({
+  paused: z.object({ at:z.string(), by:z.string(), reason:z.string().optional() }).optional().describe('暂停中：不调用协调模型、不回流，用户消息照常排队；任务中心照常运行'),
+  processing: z.object({ kind:z.enum(['message','followup']), id:z.string(), conversationId:z.string(), workItemId:z.string().optional() }).optional(),
+  queued: z.object({ messages:z.number().int(), followups:z.number().int() }),
+  failed: z.object({ messages:z.array(z.object({ id:z.string(), conversationId:z.string(), error:z.string().optional(), createdAt:z.string() })), followups:z.array(CoordinationFollowupSchema) }),
+}).meta({id:'CoordinationStatus'});
 export const CoordinationIndexSchema = z.object({
   conversations:z.array(CoordinationConversationSchema),
   agents:z.array(z.object({id:z.string(),role:z.string(),unavailable:z.string().optional(),projects:z.array(z.object({id:z.string(),name:z.string()}))})),
@@ -654,7 +664,7 @@ export const CoordinationSnapshotSchema = z.object({
 }).meta({id:'CoordinationSnapshot'});
 /** 写入 components.schemas 的全部结构，顺序即文档中的顺序 */
 const SCHEMAS = [
-  CoordinationIndexSchema, CoordinationSnapshotSchema, CoordinationConversationSchema, CoordinationCreateSchema, CoordinationPostSchema, CoordinationMessageSchema,
+  CoordinationIndexSchema, CoordinationSnapshotSchema, CoordinationFollowupSchema, CoordinationStatusSchema, CoordinationConversationSchema, CoordinationCreateSchema, CoordinationPostSchema, CoordinationMessageSchema,
   ConnectionDiagnosticsSchema, ConnectionDiagnosticsResultSchema, SetupChangeSchema, SetupSnapshotSchema, RepositoryCheckSchema, RepositoryCheckResultSchema,
   DiscussionMessageSchema, DiscussionSchema, DiscussionPostSchema, ProjectDiscussionMessageSchema, ProjectDiscussionSchema,ProjectPlanSchema,ProjectPlanDecisionSchema,ProjectSuggestionSchema,ProjectInspectionSchema,ProjectSuggestionsDecisionSchema,ProjectReviewsSchema,ProjectSuggestionsSchema,
   WorkItemControlSchema, WorkItemControlsSchema, WorkItemInstructionInputSchema, WorkItemInstructionSchema, WorkItemInstructionDecisionSchema, WorkItemRelationInputSchema, WorkItemRelationSchema, WorkItemRelationDecisionSchema, WorkItemRelationRemoveSchema, PublishAgentOptionsSchema, ErrorSchema, NewWorkItemSchema, WorkItemSchema, StageTaskSchema, WorkItemDetailSchema,
@@ -709,6 +719,13 @@ export function buildOpenApiDocument(version: string): Record<string, unknown> {
         get:{summary:'协调快照：消息、动作和关联任务；nextBefore 为较早历史游标',parameters:[{name:'before',in:'query',schema:{type:'integer',minimum:1}}],responses:{200:{description:'快照与事件序号',...json('CoordinationSnapshot')},...errors}},
         post:{summary:'持久接收消息；discuss 只讨论，delegate 明确允许单任务发布',requestBody:{required:true,...json('CoordinationPost')},responses:{202:{description:'已收到',...json('CoordinationMessage')},...errors,409:{description:'幂等键冲突'}}},
       },
+      '/api/v1/coordination/status': { get: { summary: '协调的运行状态：是否暂停、正在处理什么、排队与失败的输入', responses: { 200: { description: '状态', ...json('CoordinationStatus') }, 401: errors[401] } } },
+      '/api/v1/coordination/pause': { post: { summary: '暂停协调：不再调用协调模型、不再回流；用户消息照常排队，任务中心与 Worker 照常运行', responses: { 200: { description: '状态', ...json('CoordinationStatus') }, ...errors } } },
+      '/api/v1/coordination/resume': { post: { summary: '恢复协调：全量核对补齐暂停期间的状态，再处理排队的输入', responses: { 200: { description: '状态', ...json('CoordinationStatus') }, 401: errors[401] } } },
+      '/api/v1/coordination/interventions': { get: { summary: '介入记录：各标签的消息数、未标注的管理员消息数与后台跟进的状态分布', parameters: [{ name: 'conversationId', in: 'query', required: false, schema: { type: 'string' } }], responses: { 200: { description: '统计' }, 401: errors[401] } } },
+      '/api/v1/coordination/conversations/{id}/followups': { get: { summary: '对话的后台跟进', parameters: [{ name: 'id', in: 'path', required: true, schema: { type: 'string' } }], responses: { 200: { description: '跟进', content: { 'application/json': { schema: { type: 'object', properties: { followups: { type: 'array', items: ref('CoordinationFollowup') } }, required: ['followups'] } } } }, 401: errors[401], 404: { description: '对话不存在', ...json('Error') } } } },
+      '/api/v1/coordination/followups/{id}/retry': { post: { summary: '重试失败的后台跟进', parameters: [{ name: 'id', in: 'path', required: true, schema: { type: 'string' } }], responses: { 202: { description: '已排队' }, ...errors, 409: { description: '当前不能重试' } } } },
+      '/api/v1/coordination/conversations/{id}/messages/{messageId}/label': { post: { summary: '标注自己发出的消息的介入类型（null 清除）', parameters: [{ name: 'id', in: 'path', required: true, schema: { type: 'string' } }, { name: 'messageId', in: 'path', required: true, schema: { type: 'string' } }], responses: { 200: { description: '更新后的消息', ...json('CoordinationMessage') }, ...errors, 404: { description: '只能标注自己发出的消息', ...json('Error') } } } },
       '/api/v1/coordination/conversations/{id}/messages/{messageId}/retry': {
         post:{summary:'重试失败消息，沿用已保存动作',parameters:[{name:'id',in:'path',required:true,schema:{type:'string'}},{name:'messageId',in:'path',required:true,schema:{type:'string'}}],responses:{202:{description:'已排队'},...errors,409:{description:'当前不能重试'}}},
       },

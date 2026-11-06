@@ -1033,6 +1033,9 @@ export class TaskStore {
         result = JSON.stringify({ workItemId: input.targetWorkItemId, relationId: relation.id });
       } else throw new DiscussionError(400, '不支持的协调动作');
       this.db.prepare("UPDATE coordination_actions SET status='done',result=? WHERE message_id=?").run(result, messageId);
+      // 介入标签（PC-05）：追加要求是故障介入、登记关系是背景转述；管理员已标注的不覆盖
+      const label = row.kind === 'instruct' ? 'intervention' : row.kind === 'relate' ? 'context' : undefined;
+      if (label) this.db.prepare("UPDATE coordination_messages SET label = ?, label_source = 'auto' WHERE id = ? AND label IS NULL").run(label, messageId);
       this.appendEvent('coordination.updated', { conversationId: message.conversation_id as string }, at);
     });
     return result;

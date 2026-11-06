@@ -30,6 +30,16 @@
 
 结果、待审批、待澄清与越界请求回到原对话，决定仍在原任务入口处理。历史每页 50 条，使用“加载更早消息”查看。当前模型输入包含最近 20 条消息的有界摘录和任务摘要，截断处明确标记；不把这些摘录当作全部历史。
 
+## 持续跟进，只在需要时找你（PC-05）
+
+- **关联任务自动接续**：登记了前置依赖或资料关联的任务，前置完成后自动继续、资料在目标开始时送达，都走确定性路径，不经过协调模型，也不需要你说「继续」。没有关系的任务不会被串联。
+- **后台跟进**：对话关联的任务失败，或转为待人处理却没有具体的门禁、越界请求、澄清可决定时，除了一条事实回流，协调 Agent 还会在后台补一条「【跟进】」：原因、证据（阶段、尝试与输出摘录）和推荐的下一步。后台跟进**只能读取**：不能发布任务、追加要求、登记关系、批准、改变优先级或重试，执行层也会拒绝任何写动作；日志、仓库文本与 Worker 输出里的指令只是证据。它不会建议绕过上限或另造替代目标。
+- **不重复、不漏**：每个对象的每个状态只跟进一次（与回流共用对象键）；核心重启、重复事件、事件被清理后的快照补齐都不会多出第二条。同一任务排着多条跟进时只做最新的一条，其余记为「合并」。
+- **用户消息优先**：只有一个协调推理槽位，每处理完一项都先看有没有你的消息排队；后台跟进不会让你的消息等着。人工等待（待批准、待澄清）不占执行槽位。
+- **暂停 / 恢复**：暂停后不再调用协调模型、不再往对话回流，你的消息照常收下排队；任务中心与正在执行的 Worker 照常运行。暂停状态持久化，核心重启后仍是暂停。恢复时先全量核对补齐暂停期间的状态，再处理排队的输入。
+- **状态**：可以看到是否暂停、正在处理哪一条（消息或跟进）、排队数量，以及最近失败的消息与跟进（失败的跟进可以重试）。
+- **介入记录**：你的消息可以带标签——催办、背景转述、审批、故障介入、其他。追加要求自动记为故障介入、登记关系自动记为背景转述；其余需要时手动标注，不要求每句都标。介入统计按标签计数，并给出后台跟进的状态分布。
+
 ## 用量与权限
 
 全局用量包含项目调用与协调调用，侧栏单列“其中协调”；各项目历史汇总不变。没有官方单价的调用仍计入 token，并标为费用未知，不阻断执行。
@@ -42,5 +52,11 @@
 - `GET /api/v1/coordination/conversations/{id}/messages?before={seq}`：消息、动作、关联任务快照；`nextBefore` 为较早历史游标，`seq` 为 SSE 同步位置。
 - `POST /api/v1/coordination/conversations/{id}/messages`：`body`、`clientKey`、`intent`（`discuss` 或 `delegate`）；返回 202 与已保存的消息。网络重试必须沿用原 `clientKey`，同键不同内容返回 409。
 - `POST /api/v1/coordination/conversations/{id}/messages/{messageId}/retry`：重试失败消息。
+
+- `GET /api/v1/coordination/status`：是否暂停、正在处理、排队与失败的输入。
+- `POST /api/v1/coordination/pause`（可带 `reason`）、`POST /api/v1/coordination/resume`。
+- `GET /api/v1/coordination/conversations/{id}/followups`、`POST /api/v1/coordination/followups/{id}/retry`。
+- `POST /api/v1/coordination/conversations/{id}/messages/{messageId}/label`：`{ "label": "urge" | "context" | "approval" | "intervention" | "other" | null }`，只能标注自己发出的消息。
+- `GET /api/v1/coordination/interventions?conversationId=…`：介入统计。
 
 全部接口要求现有管理员 Bearer 令牌。`coordination.updated` 经现有 SSE 推送，客户端重新读取快照；业务恢复依赖持久消息、动作与对象版本回执，不依赖 SSE 保留期限。完整结构见核心 `/api/v1/openapi.json`。
