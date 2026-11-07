@@ -10,7 +10,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import type { DatabaseSync } from 'node:sqlite';
 import { isBlockedStage, isBlockedStatus, WorkItemControlError, type WorkItemControlAction, type WorkItemControlInput } from './work-item-control.js';
 import { isOpenInstruction, type InstructionMode, type InstructionStatus, type NewInstruction, type WorkItemInstruction } from './work-item-instruction.js';
-import { adoptedRelations, sourceConclusion, type NewRelation, type RelationKind, type RelationOrigin, type RelationStatus, type WorkItemRelation } from './work-item-relations.js';
+import { adoptedRelations, conclusionStage, sourceConclusion, type NewRelation, type RelationKind, type RelationOrigin, type RelationStatus, type WorkItemRelation } from './work-item-relations.js';
 import type { Classification } from './classifier.js';
 import type { AgentEngine, ModelRoute } from './config.js';
 import type { IssueScore } from './intake.js';
@@ -201,6 +201,13 @@ export type GateKind = 'plan' | 'merge' | 'release';
 
 /** 门禁的中文名，用于失败原因等展示 */
 export const GATE_NAMES: Record<GateKind, string> = { plan: '方案审核', merge: '合并审批', release: '发布审批' };
+
+/** 门禁审批对象的一句话说明（通知与总协调回流共用）；subject 是结构化对象，不能直接拼进文字 */
+export function gateSubjectText(gate: Pick<GateApproval, 'gate' | 'subject'>): string {
+  if (gate.gate === 'plan') return `第 ${gate.subject.version} 版方案`;
+  if (gate.gate === 'merge') return `PR #${gate.subject.prNumber}（提交 ${String(gate.subject.headSha).slice(0, 8)}）`;
+  return `环境 ${gate.subject.environment}，合并提交 ${String(gate.subject.mergedSha).slice(0, 8)}`;
+}
 
 /** 门禁审批：方案 / 合并 / 发布三道门 */
 export interface GateApproval {
@@ -1386,7 +1393,7 @@ export class TaskStore {
   private pinContextsFrom(sourceId: string, at: string): void {
     const source = this.getWorkItem(sourceId)!;
     if (source.status !== 'completed') return;
-    const final = this.listStageTasks(sourceId).filter(s => s.status === 'completed' && s.result).at(-1);
+    const final = conclusionStage(this.listStageTasks(sourceId));
     if (!final) return;
     const conclusion = sourceConclusion({ projectId: source.projectId, title: source.title, stage: { id: final.id, stageKey: final.stageKey, attempts: final.attempts, result: final.result! },
       ...(source.pullRequest ? { pullRequest: source.pullRequest } : {}) });
