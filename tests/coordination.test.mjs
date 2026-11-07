@@ -222,6 +222,15 @@ test('a pending escalation flows back once, without a generic needs-attention me
  assert.equal(system.length,1);assert.match(system[0].body,/需要决定：example.com/);
 });
 
+test('a pending merge gate flows back with readable wording instead of [object Object]',async t=>{
+ const h=fixture(t,async r=>{await r.execute('publish',publish);return '派工成功'});h.service.start();h.post();await h.service.idle();
+ const stage=h.store.claimNext('worker',30000);
+ h.store.openGate({projectId:'a',workItemId:stage.workItemId,stageId:stage.id,gate:'merge',subject:{prNumber:7,prUrl:'https://github.com/o/r/pull/7',headSha:'70b2bf0e04383797'},objectVersion:'head-70b2bf0e',evidence:{}});
+ h.store.markNeedsAttention(stage.id,'worker','等待合并审批');await h.service.idle();
+ const system=h.service.history(h.c.id).messages.filter(m=>m.role==='system');
+ assert.equal(system.length,1);assert.match(system[0].body,/等待合并审批：PR #7（提交 70b2bf0e）。/);assert.doesNotMatch(system[0].body,/object Object/);
+});
+
 test('stopping mid-reply requeues the message without an error that would offer a rejected retry',async t=>{
  let started;const ready=new Promise(r=>started=r);
  const h=fixture(t,r=>new Promise((_,reject)=>{started();r.signal.addEventListener('abort',()=>reject(new Error('Request was aborted.')));}));

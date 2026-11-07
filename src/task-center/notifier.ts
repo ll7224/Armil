@@ -13,7 +13,7 @@
  */
 import { feishuDecisions, FeishuChannel, type Channel, type ChannelTarget, type ClarificationAction, type DecisionAction } from './channel.js';
 import { corePublicUrl, type ProjectConfig, type TaskCenterConfig } from './config.js';
-import { GATE_NAMES, type NotificationKind, type TaskEvent, type TaskStore, type WorkItem } from './store.js';
+import { GATE_NAMES, gateSubjectText, type NotificationKind, type TaskEvent, type TaskStore, type WorkItem } from './store.js';
 
 /** 桌面深链接 */
 export function taskLink(workItemId: string): string {
@@ -48,9 +48,7 @@ export function notificationFor(event: TaskEvent, store: TaskStore): PendingNoti
       const gate = store.getGate(event.payload.gate.id);
       if (gate?.status !== 'pending') return undefined;
       const item = store.getWorkItem(gate.workItemId)!;
-      const subject = gate.gate === 'plan' ? `第 ${gate.subject.version} 版方案`
-        : gate.gate === 'merge' ? `PR #${gate.subject.prNumber}（提交 ${String(gate.subject.headSha).slice(0, 8)}）`
-        : `环境 ${gate.subject.environment}，合并提交 ${String(gate.subject.mergedSha).slice(0, 8)}`;
+      const subject = gateSubjectText(gate);
       return forItem(item, 'decision', `gate:${gate.id}`, `待${GATE_NAMES[gate.gate]}`, `${subject}等你决定。`);
     }
     case 'escalation.updated': {

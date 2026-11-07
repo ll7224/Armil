@@ -202,6 +202,13 @@ export type GateKind = 'plan' | 'merge' | 'release';
 /** 门禁的中文名，用于失败原因等展示 */
 export const GATE_NAMES: Record<GateKind, string> = { plan: '方案审核', merge: '合并审批', release: '发布审批' };
 
+/** 门禁审批对象的一句话说明（通知与总协调回流共用）；subject 是结构化对象，不能直接拼进文字 */
+export function gateSubjectText(gate: Pick<GateApproval, 'gate' | 'subject'>): string {
+  if (gate.gate === 'plan') return `第 ${gate.subject.version} 版方案`;
+  if (gate.gate === 'merge') return `PR #${gate.subject.prNumber}（提交 ${String(gate.subject.headSha).slice(0, 8)}）`;
+  return `环境 ${gate.subject.environment}，合并提交 ${String(gate.subject.mergedSha).slice(0, 8)}`;
+}
+
 /** 门禁审批：方案 / 合并 / 发布三道门 */
 export interface GateApproval {
   id: string;

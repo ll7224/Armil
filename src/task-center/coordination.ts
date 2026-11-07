@@ -5,7 +5,7 @@ import type { AgentConfig, ProjectConfig } from './config.js';
 import type { AgentRegistry } from './agents.js';
 import { replyViaProxy, type ReplyModel, type ReplyRequest } from './discussion.js';
 import type { ModelAccessRegistry } from './model-proxy.js';
-import type { TaskStore } from './store.js';
+import { GATE_NAMES, gateSubjectText, type TaskStore } from './store.js';
 import { maskCodeSecrets } from './delivery-checks.js';
 import { CoordinationActionInput, CoordinationConversationInput, CoordinationError, CoordinationMessageInput,
   type CoordinationAction, type CoordinationConversation, type CoordinationFollowup, type CoordinationLabel, type CoordinationMessage, type CoordinationStatus } from './coordination-contract.js';
@@ -462,7 +462,7 @@ export class CoordinationService {
         const w = this.checkItem(c, id);
         const stages = this.deps.store.listStageTasks(w.id);
         const entries: Array<{key:string;body:string}> = [];
-        for (const g of this.deps.store.listGates({workItemId:w.id}).filter(g=>g.status==='pending')) entries.push({key:`gate:${g.id}:${g.objectVersion}`,body:`「${w.title}」等待审批：${g.subject}。请在任务详情作决定。`});
+        for (const g of this.deps.store.listGates({workItemId:w.id}).filter(g=>g.status==='pending')) entries.push({key:`gate:${g.id}:${g.objectVersion}`,body:`「${w.title}」等待${GATE_NAMES[g.gate]}：${gateSubjectText(g)}。请在任务详情作决定。`});
         for (const e of this.deps.store.listEscalations({workItemId:w.id}).filter(e=>e.status==='pending')) entries.push({key:`escalation:${e.id}`,body:`「${w.title}」需要决定：${e.subject}。请在任务详情处理。`});
         for (const a of this.deps.store.listArtifacts({workItemId:w.id}).filter(a=>a.kind==='clarification'&&a.status==='pending')) entries.push({key:`clarification:${a.id}:${a.version}`,body:`「${w.title}」需要澄清：${a.content}`});
         // 运行中纠正的进展（PC-02）：每条要求每个状态只回流一次；「已收到」由派工回复说明，这里不重复
