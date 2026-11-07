@@ -3,6 +3,7 @@
  * 这里只有类型与纯函数：结论摘要、采用声明的解析、给人看的状态。存储与校验见 TaskStore 的 relation 方法。
  */
 import { createHash } from 'node:crypto';
+import { CORE_CAPABILITIES } from './config.js';
 import { maskCodeSecrets } from './delivery-checks.js';
 
 export type RelationKind = 'context' | 'depends_on';
@@ -54,6 +55,17 @@ export const MAX_CONCLUSION_CHARS = 6_000;
  * 来源任务结论的固定版本：最后完成的阶段结果 + 交付信息与出处，打码密钥后截断；摘要哈希标识版本。
  * 不含讨论记录、方案全文之外的会话内容，也不给目标任何访问来源仓库的手段。
  */
+/**
+ * 结论取自哪个阶段：最后一个由 Agent 完成且有结果的阶段。
+ * 交付、CI、合并、发布是核心的确定性步骤，结果只有「已推送」「已合并」「发布成功」这类记录，
+ * 拿它当结论，消费方就拿不到真正的产出（例如接口格式）；交付信息另由「交付」一行给出。
+ * 没有 Agent 阶段的结果时退回最后一个完成的阶段。
+ */
+export function conclusionStage<T extends { capability: string; status: string; result?: string | null }>(stages: T[]): T | undefined {
+  const done = stages.filter(stage => stage.status === 'completed' && stage.result);
+  return done.filter(stage => !CORE_CAPABILITIES.has(stage.capability) && stage.capability !== 'classify').at(-1) ?? done.at(-1);
+}
+
 export function sourceConclusion(input: {
   projectId: string; projectName?: string; title: string;
   stage: { id: string; stageKey: string; attempts: number; result: string };

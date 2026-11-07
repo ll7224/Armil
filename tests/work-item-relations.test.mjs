@@ -13,7 +13,7 @@ import { createTaskCenterServer } from '../src/task-center/http.ts';
 import { TaskEventSchema, WorkItemDetailSchema, WorkItemRelationSchema, buildOpenApiDocument } from '../src/task-center/api-contract.ts';
 import { ProductFlowExecutor, contextBriefing } from '../src/task-center/product.ts';
 import { notificationFor } from '../src/task-center/notifier.ts';
-import { relationState } from '../src/task-center/work-item-relations.ts';
+import { conclusionStage, relationState } from '../src/task-center/work-item-relations.ts';
 
 /**
  * 两个项目 a、b 与一个执行器：按任务标题给出结果；gate 里的标题要等放行才结束；
@@ -254,3 +254,14 @@ async function waitFor(check, what, timeoutMs = 10_000) {
     await sleep(20);
   }
 }
+
+test('the pinned conclusion comes from the last stage an agent ran, not from core delivery, merge or release steps', () => {
+  const stage = (capability, result, status = 'completed') => ({ id: capability, stageKey: capability, capability, status, attempts: 1, result });
+  // 开发任务：发布阶段的结果只有「发布成功」，响应格式写在研发 / 测试的结果里
+  const development = [stage('classify', 'feature/clear'), stage('develop', '/health 返回 {ok, uptime}'), stage('deliver', '已推送并开草稿 PR'),
+    stage('ci', 'CI 全部通过'), stage('test', '格式：ok 布尔、uptime 整数秒'), stage('merge', 'PR #7 已合并'), stage('release', '已核验：发布到 production 成功')];
+  assert.equal(conclusionStage(development).capability, 'test');
+  // 没有 Agent 阶段的结果时退回最后一个完成的阶段；没有完成的阶段时为空
+  assert.equal(conclusionStage([stage('deliver', '已推送'), stage('merge', '已合并')]).capability, 'merge');
+  assert.equal(conclusionStage([stage('develop', 'x', 'failed')]), undefined);
+});

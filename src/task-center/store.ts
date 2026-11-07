@@ -10,7 +10,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import type { DatabaseSync } from 'node:sqlite';
 import { isBlockedStage, isBlockedStatus, WorkItemControlError, type WorkItemControlAction, type WorkItemControlInput } from './work-item-control.js';
 import { isOpenInstruction, type InstructionMode, type InstructionStatus, type NewInstruction, type WorkItemInstruction } from './work-item-instruction.js';
-import { adoptedRelations, sourceConclusion, type NewRelation, type RelationKind, type RelationOrigin, type RelationStatus, type WorkItemRelation } from './work-item-relations.js';
+import { adoptedRelations, conclusionStage, sourceConclusion, type NewRelation, type RelationKind, type RelationOrigin, type RelationStatus, type WorkItemRelation } from './work-item-relations.js';
 import type { Classification } from './classifier.js';
 import type { AgentEngine, ModelRoute } from './config.js';
 import type { IssueScore } from './intake.js';
@@ -1393,7 +1393,7 @@ export class TaskStore {
   private pinContextsFrom(sourceId: string, at: string): void {
     const source = this.getWorkItem(sourceId)!;
     if (source.status !== 'completed') return;
-    const final = this.listStageTasks(sourceId).filter(s => s.status === 'completed' && s.result).at(-1);
+    const final = conclusionStage(this.listStageTasks(sourceId));
     if (!final) return;
     const conclusion = sourceConclusion({ projectId: source.projectId, title: source.title, stage: { id: final.id, stageKey: final.stageKey, attempts: final.attempts, result: final.result! },
       ...(source.pullRequest ? { pullRequest: source.pullRequest } : {}) });
