@@ -14,8 +14,8 @@ import { RoutingExecutor, createMockExecutor } from '../src/task-center/executor
 import { ModelAccessRegistry } from '../src/task-center/model-proxy.ts';
 import { MachineStore, JOIN_CODE_TTL_MS } from '../src/task-center/machines.ts';
 import { PlacedCliExecutor, RemoteStageExecutor } from '../src/task-center/remote-executor.ts';
-import { createWorkerEntryServer } from '../src/task-center/worker-entry.ts';
-import { WorkerDaemon } from '../src/task-center/worker-daemon.ts';
+import { createWorkerEntryServer, proxyConnectOptions } from '../src/task-center/worker-entry.ts';
+import { DockerContainerRunner, WorkerDaemon } from '../src/task-center/worker-daemon.ts';
 import { checkPlacements } from '../scripts/acceptance/invariants.ts';
 
 const git = (cwd, ...args) => execFileSync('git', args, { cwd, encoding: 'utf8' }).trim();
@@ -660,4 +660,24 @@ test('gateway: a daemon next to a core uses its own gateway name and joins its n
   await ensureGateway(fake, config);
   assert.ok(calls.find(args => args[0] === 'run').includes('agent-os.gateway-config=17421:17422:img'));
   assert.deepEqual(calls.find(args => args[0] === 'network' && args[1] === 'connect'), ['network', 'connect', 'worker-net', 'worker-gateway']);
+});
+
+test('tunnel: connecting to a proxy on a non-loopback host address uses a loopback source so NAT cannot rewrite it', () => {
+  // Linux 上 Docker 的 `-s 172.17.0.0/16 ! -o docker0 -j MASQUERADE` 会把核心连自己 172.17.0.1 的来源改成主机主地址，
+  // 代理按「对端地址:端口」查不到隧道登记的来源，远端尝试的令牌一律 401；从 127.0.0.1 出发则不受影响
+  assert.deepEqual(proxyConnectOptions('172.17.0.1', 7421), { host: '172.17.0.1', port: 7421, localAddress: '127.0.0.1' });
+  assert.deepEqual(proxyConnectOptions('127.0.0.1', 7421), { host: '127.0.0.1', port: 7421 });
+  assert.deepEqual(proxyConnectOptions('0.0.0.0', 7421), { host: '127.0.0.1', port: 7421 });
+  assert.deepEqual(proxyConnectOptions('::', 7421), { host: '::1', port: 7421 });
+  assert.deepEqual(proxyConnectOptions('localhost', 7421), { host: 'localhost', port: 7421 });
+});
+
+test('daemon runs attempts with its own worker image, not the image name configured on the core', async () => {
+  // 每台机器自己构建镜像（Linux 上还按本机用户的 uid），自检的也是本机镜像；核心配置的镜像名在别的机器上可能是旧镜像或不存在
+  let started;
+  const docker = { async remove() {}, async runDetached(spec) { started = spec; throw new Error('stop after recording'); } };
+  const runner = new DockerContainerRunner({ image: 'agent-os-worker:pc06', internalNetwork: 'n', modelPort: 7431, egressPort: 7432, docker });
+  const spec = { image: 'agent-os-worker:latest', labels: {}, env: {}, command: ['true'], memory: '1g', cpus: '1' };
+  await assert.rejects(runner.run({ name: 'aos-x', spec, mirror: '/m', worktree: '/w', onLine() {}, signal: new AbortController().signal }), /stop after recording/);
+  assert.equal(started.image, 'agent-os-worker:pc06');
 });

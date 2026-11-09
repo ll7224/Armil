@@ -15,7 +15,7 @@ import { createReadStream, createWriteStream, readFileSync } from 'node:fs';
 import { rm, stat } from 'node:fs/promises';
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http';
 import { createServer as createHttpsServer } from 'node:https';
-import { connect, type Socket } from 'node:net';
+import { connect, isIPv4, type Socket } from 'node:net';
 import type { Duplex } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
 import { z } from 'zod';
@@ -94,8 +94,17 @@ function parse<T>(schema: z.ZodType<T>, value: unknown): T {
   return parsed.data;
 }
 
-/** 代理监听在通配地址时，本机用回环地址连接 */
-const connectHost = (host: string) => (host === '0.0.0.0' ? '127.0.0.1' : host === '::' ? '::1' : host);
+/**
+ * 隧道连向本机代理的地址。代理监听在通配地址时用回环地址连接。
+ * 代理监听在非回环的 IPv4 地址（Linux 上是 docker0 的 172.17.0.1）时，从 127.0.0.1 出发：Docker 的
+ * `-s 172.17.0.0/16 ! -o docker0 -j MASQUERADE` 会把核心连自己 172.17.0.1 的来源改成主机主地址，
+ * 代理按「对端地址:端口」查不到隧道登记的来源，远端尝试的令牌就会被一律拒绝（401）。回环来源不经这条规则。
+ */
+export function proxyConnectOptions(host: string, port: number): { host: string; port: number; localAddress?: string } {
+  if (host === '0.0.0.0') return { host: '127.0.0.1', port };
+  if (host === '::') return { host: '::1', port };
+  return isIPv4(host) && !host.startsWith('127.') ? { host, port, localAddress: '127.0.0.1' } : { host, port };
+}
 
 export function createWorkerEntryHandler(deps: WorkerEntryDeps) {
   const { machines, remote } = deps;
@@ -183,7 +192,7 @@ export function createWorkerEntryHandler(deps: WorkerEntryDeps) {
     const machine = machines.authenticate(bearerToken(req.headers.authorization));
     if (!machine) return reject(401, '机器凭证无效或机器已被吊销');
     const proxy = target[1] === 'model' ? deps.modelProxy : deps.egressProxy;
-    const upstream: Socket = connect(proxy.port, connectHost(proxy.host));
+    const upstream: Socket = connect(proxyConnectOptions(proxy.host, proxy.port));
     let local: { address?: string; port?: number } | undefined;
     const set = tunnels.get(machine.id) ?? new Set<Duplex>();
     tunnels.set(machine.id, set);
