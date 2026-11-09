@@ -88,7 +88,8 @@ export class DockerContainerRunner implements ContainerRunner {
     if (signal.aborted) throw new Error('尝试已作废，未启动容器');
     await this.docker.remove(name);
     await this.docker.runDetached({
-      name, image: spec.image, labels: spec.labels,
+      // 用本机自检过的镜像：每台机器自己构建（Linux 上按本机用户的 uid），核心配置的镜像名在这里可能是旧镜像或不存在
+      name, image: this.options.image, labels: spec.labels,
       mounts: [{ host: mirror, container: mirror }, { host: worktree, container: worktree }],
       workdir: worktree, network: this.options.internalNetwork, env: spec.env, command: spec.command,
       memory: spec.memory, cpus: spec.cpus,
