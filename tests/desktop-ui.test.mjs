@@ -100,7 +100,7 @@ async function decisionHarness(t, selection, decisions) {
   Object.assign(app, {
     root: { querySelector: selector => selector === '.plate-slot' ? slot : { classList: { toggle() {} } } },
     client: { decideGate: () => response, decideCandidate: () => response },
-    selection, decisions, board: { items: new Map() }, plates: new Map(), drawnPlate: '', compact: false,
+    selection, decisions, board: { items: new Map() }, details: new Map(), plates: new Map(), drawnPlate: '', compact: false,
     refreshDecisions: async () => {}, loadDetail: async () => {},
   });
   t.mock.timers.enable({ apis: ['setTimeout'] });
@@ -172,6 +172,45 @@ test('blocked controls render core eligibility, require stop confirmation and st
   assert.match(confirmed, /不会撤销/);
   assert.doesNotMatch(blockedPlate('执行受阻', controls, {}, true), /data-control=/);
   assert.doesNotMatch(blockedPlate('执行受阻'), /data-control=/);
+});
+
+test('a task waiting on a decision can still be stopped from below that decision, with confirmation', async t => {
+  const { plate } = await import('../desktop/src/ui/detail.ts');
+  const controls = { stageId: 's', attempt: 1, retry: false, stop: true, reason: '请先处理待定门禁审批' };
+  const review = { kind: 'gate', id: 'g', workItemId: 'a', title: '方案审核', actions: ['approve', 'request-changes', 'reject'], createdAt: T(0) };
+  const html = plate(review, {}, false, 0, { controls, state: {} });
+  assert.match(html, /data-act="reject"/, 'the decision itself stays');
+  assert.match(html, /data-recovery[^]*data-control="confirm-stop"/);
+  assert.doesNotMatch(html, /data-control="stop"/, 'stopping needs a second click');
+  const confirming = plate(review, {}, false, 0, { controls, state: { confirmStop: true, error: '旧执行正在退出' } });
+  assert.match(confirming, /data-control="stop"[^]*data-control="cancel-stop"/);
+  assert.match(confirming, /待定的决定一并撤销/);
+  assert.match(confirming, /旧执行正在退出/);
+  // 核心不允许停止、门禁自带「停止」、没有传入控制、紧凑模式：都不出现停止区
+  assert.doesNotMatch(plate(review, {}, false, 0, { controls: { ...controls, stop: false }, state: {} }), /data-control=/);
+  assert.doesNotMatch(plate({ ...review, actions: ['approve', 'reject', 'stop'] }, {}, false, 0, { controls, state: {} }), /data-control=/);
+  assert.doesNotMatch(plate(review, {}, false, 0), /data-control=/);
+  assert.doesNotMatch(plate(review, {}, true, 0, { controls, state: {} }), /data-control=/);
+  const clarification = { kind: 'clarification', id: 'c', workItemId: 'a', workItemTitle: 't', title: '待澄清', questions: ['甲？'], options: [], createdAt: T(0) };
+  assert.match(plate(clarification, {}, false, 0, { controls, state: {} }), /data-control="confirm-stop"/);
+
+  // 任务详情：决定下方出现停止区，确认后按核心给的阶段与尝试停止，并显示停止完成
+  const { app, slot } = await decisionHarness(t, { kind: 'task', id: 'a' }, [review]);
+  app.details = new Map([['a', { detail: { controls } }]]);
+  app.board.items.set('a', { status: 'needs_attention', stages: [] });
+  app.renderPlate();
+  assert.match(slot.innerHTML, /data-plate="gate:g"[^]*data-control="confirm-stop"/);
+  const recovery = { querySelector: selector => selector === 'textarea[name=note]' ? { value: '需求取消了' } : null };
+  await app.controlTask('confirm-stop', { querySelector: () => null });
+  assert.match(slot.innerHTML, /确认停止工作项/);
+  let sent;
+  app.client.controlWorkItem = async (id, action, input) => { sent = { id, action, input }; return { id, status: 'failed', stoppedAt: T(1) }; };
+  const pending = app.controlTask('stop', recovery);
+  await Promise.resolve(); await Promise.resolve();
+  assert.deepEqual(sent, { id: 'a', action: 'stop', input: { stageId: 's', attempt: 1, note: '需求取消了' } });
+  assert.match(slot.innerHTML, /已停止工作项/);
+  t.mock.timers.tick(900);
+  await pending;
 });
 
 test('manual retry and stop are visible as human decisions in the timeline', () => {

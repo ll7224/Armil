@@ -350,6 +350,7 @@ code, kbd, .mono { font-family: var(--font-data); font-variant-numeric: tabular-
 .plate-actions { display: flex; flex-wrap: wrap; gap: 8px; }
 .plate-error { color: #f3a097; font-size: 13px; }
 .plate-hint { font-size: 13px; color: var(--bay-ink-2); }
+.plate-stop { display: grid; gap: 8px; padding-top: 10px; border-top: 1px solid rgba(255, 255, 255, 0.08); }
 .plate-list { display: grid; gap: 4px; padding-left: 18px; font-size: 13.5px; color: #dfe2e5; max-height: 30vh; overflow-y: auto; }
 .plate-fallback summary { cursor: pointer; font-size: 12.5px; color: var(--bay-ink-3); width: max-content; }
 .plate-fallback[open] { display: grid; gap: 10px; }
