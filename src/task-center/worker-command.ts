@@ -32,6 +32,20 @@ export const READ_ONLY_WORKER_PROMPT_SUFFIX = [
   '- 按上面的输出约定给出最终结果。',
 ].join('\n');
 
+/**
+ * 开发模板测试阶段的 Worker 约定：检验研发已推送的提交，可以装依赖、构建、运行测试，但不改动仓库、不提交。
+ * 结束后核心会核对工作区，改动过已跟踪文件或新增了提交的结论不作数（见 executor.ts 的 verificationChanges）。
+ */
+export const VERIFY_WORKER_PROMPT_SUFFIX = [
+  '',
+  '工作约定：',
+  '- 当前目录是该任务专属的 git worktree，里面就是待检验的提交；只检验、不修改：不要改动、删除或新增仓库里的文件，不要 git commit，也不要 push；',
+  '- 可以安装依赖（用不改动锁文件的方式，例如 npm ci、pnpm install --frozen-lockfile）、构建、运行测试、启动服务；临时脚本与测试数据写到 /tmp 下；',
+  '- 发现问题不要自己修，在结论里写清楚现象、复现步骤与原因，由研发阶段修复；',
+  '- 网络只能访问项目白名单内的依赖源；需要访问其他域名时，运行 agent-os-escalate "一句话说明" "详细原因" 申请，提交后本次执行会暂停；',
+  '- 按上面的要求最后单独输出一行 TEST_RESULT 结论。',
+].join('\n');
+
 /** 把宿主机视角的代理地址（127.0.0.1:端口/路径）改写为容器经网关访问的地址（网关:固定端口/路径） */
 export function viaGateway(url: string, gateway: string, port: number): string {
   const parsed = new URL(url);

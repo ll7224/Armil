@@ -140,6 +140,11 @@ export class GitWorkspaces {
     });
   }
 
+  /** worktree 中未提交改动的已跟踪文件（已暂存与未暂存；不含未跟踪文件） */
+  async modifiedFiles(worktree: string): Promise<string[]> {
+    return (await git(['diff', '--name-only', '-z', 'HEAD'], worktree)).split('\0').filter(Boolean);
+  }
+
   /** worktree 中是否还有未提交的改动 */
   async hasUncommittedChanges(worktree: string): Promise<boolean> {
     return (await git(['status', '--porcelain'], worktree)).trim().length > 0;

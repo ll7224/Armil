@@ -7,7 +7,7 @@ import { openDatabase } from '../src/task-center/db.ts';
 import { TaskStore } from '../src/task-center/store.ts';
 import { TaskScheduler } from '../src/task-center/scheduler.ts';
 import { AgentRegistry } from '../src/task-center/agents.ts';
-import { RoutingExecutor, applyTestVerdict, createMockExecutor, stagePrompt } from '../src/task-center/executor.ts';
+import { RoutingExecutor, applyTestVerdict, createMockExecutor, stagePrompt, verificationChanges } from '../src/task-center/executor.ts';
 import { CiCheckExecutor } from '../src/task-center/ci-check.ts';
 import { summarizeChecks } from '../src/task-center/code-host.ts';
 import { WorkItemDetailSchema } from '../src/task-center/api-contract.ts';
@@ -29,7 +29,8 @@ const agents = new AgentRegistry([
  * - CI 由 ciPlan 决定每个提交的结论；测试阶段由 testPlan 决定每轮的结论行；
  * - 时钟与等待都是虚拟的，轮询不会真的等待。
  */
-function harness(t, { ciPlan = () => 'success', testPlan = () => 'TEST_RESULT: PASS', maxRepairRounds = 2 } = {}) {
+/** testChanges(n)：第 n 次测试尝试对工作区的改动（Worker 执行器上报的 changes），缺省没有改动 */
+function harness(t, { ciPlan = () => 'success', testPlan = () => 'TEST_RESULT: PASS', testChanges = () => undefined, maxRepairRounds = 2 } = {}) {
   const dir = mkdtempSync(join(tmpdir(), 'ci-repair-'));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   const { db } = openDatabase(join(dir, 'tc.db'));
@@ -48,9 +49,11 @@ function harness(t, { ciPlan = () => 'success', testPlan = () => 'TEST_RESULT: P
         log.push(`develop→sha-${commits}`);
         return { output: `研发完成 sha-${commits}` };
       }
-      const verdict = testPlan(log.filter(entry => entry.startsWith('test')).length + 1);
+      const n = log.filter(entry => entry.startsWith('test')).length + 1;
+      const verdict = testPlan(n);
       log.push(`test(${workItem.pullRequest?.headSha ?? '无 PR'}):${verdict}`);
-      return { output: `检验结果\n${verdict}` };
+      const changes = testChanges(n);
+      return { output: `检验结果\n${verdict}`, ...(changes ? { changes } : {}) };
     },
     inspectInterrupted: async () => ({ kind: 'restart' }),
   };
@@ -226,6 +229,57 @@ test('no checks after the grace period means the repository has no CI; waiting t
   const waiting = stuck.publish();
   await stuck.scheduler.runUntilIdle();
   assert.match(stage(stuck.store, waiting, 'ci').attentionReason, /等待 CI 超过 1 分钟仍无结论/);
+});
+
+test('a test agent that changed code gets no verdict: the stage waits for a human, and a clean retry passes', async t => {
+  const h = harness(t, {
+    testPlan: n => (n === 1 ? 'TEST_RESULT: FAIL: 登录仍报 500' : 'TEST_RESULT: PASS'),
+    testChanges: n => (n === 1 ? { commits: [], modified: ['src/app.js'] } : { commits: [], modified: [] }),
+  });
+  const item = h.publish();
+  await h.scheduler.runUntilIdle();
+
+  const verifying = stage(h.store, item, 'test');
+  assert.equal(verifying.status, 'needs_attention');
+  assert.match(verifying.attentionReason, /测试阶段改动了代码，这次的测试结论不作数/);
+  assert.match(verifying.attentionReason, /未提交的改动 src\/app\.js/);
+  assert.equal(h.store.getWorkItem(item.id).repairRounds, 0, 'the FAIL from a tampered run does not send the task back to development');
+  assert.equal(stage(h.store, item, 'develop').attempts, 1);
+  assert.equal(stage(h.store, item, 'merge').status, 'blocked');
+
+  h.store.controlWorkItem(item.id, 'retry', { stageId: verifying.id, attempt: verifying.attempts }, 'admin');
+  await h.scheduler.runUntilIdle();
+  assert.equal(stage(h.store, item, 'test').status, 'completed');
+  assert.equal(h.store.getWorkItem(item.id).status, 'completed');
+});
+
+test('verification changes: commits and tracked edits void the verdict; untracked-only or unknown do not', () => {
+  assert.equal(verificationChanges(undefined), undefined);
+  assert.equal(verificationChanges({ commits: [], modified: [] }), undefined);
+  assert.equal(verificationChanges({ commits: [] }), undefined, 'an old daemon that does not report edits only gets its commits checked');
+  const committed = verificationChanges({ commits: [{ sha: 'abcdef1234567890', subject: '顺手修了登录' }] });
+  assert.match(committed, /新增提交 abcdef12 顺手修了登录，已留在工作项分支上，重试测试会因分支与待检验的提交不一致再次停住/);
+  assert.match(committed, /追加执行要求（退回研发）/);
+  const many = verificationChanges({ commits: [], modified: Array.from({ length: 12 }, (_, i) => `f${i}.js`) });
+  assert.match(many, /f9\.js 等 12 项/);
+  assert.doesNotMatch(many, /f10\.js/);
+});
+
+test('only the development test stage gets the verify-only worker rules', async () => {
+  const { workerLaunch } = await import('../src/task-center/docker-executor.ts');
+  const { VERIFY_WORKER_PROMPT_SUFFIX, WORKER_PROMPT_SUFFIX } = await import('../src/task-center/worker-command.ts');
+  const agent = { id: 'a', role: '测试', capabilities: ['test', 'develop'], engine: 'claude-code', provider: 'anthropic', model: 'm', skills: [], maxConcurrency: 1 };
+  const modelAccess = { anthropicBaseUrl: 'http://127.0.0.1:7421/anthropic', openaiBaseUrl: 'http://127.0.0.1:7421/openai/v1', token: 't' };
+  const promptOf = (template, capability) => {
+    let prompt;
+    workerLaunch({ workItem: { template, title: 't', goal: 'g' }, stage: { stageKey: capability, capability }, agent, modelAccess }, {}, 'gw', (_agent, p) => { prompt = p; return []; });
+    return prompt;
+  };
+  assert.ok(promptOf('development', 'test').endsWith(VERIFY_WORKER_PROMPT_SUFFIX));
+  assert.match(VERIFY_WORKER_PROMPT_SUFFIX, /不要 git commit/);
+  assert.match(VERIFY_WORKER_PROMPT_SUFFIX, /\/tmp/);
+  assert.ok(promptOf('development', 'develop').endsWith(WORKER_PROMPT_SUFFIX));
+  assert.ok(promptOf('test', 'test').endsWith(WORKER_PROMPT_SUFFIX), 'a standalone test task may still write and commit tests');
 });
 
 test('standalone test failures are the report itself, not a rework', async t => {

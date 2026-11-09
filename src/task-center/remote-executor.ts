@@ -415,7 +415,7 @@ export class RemoteStageExecutor implements StageExecutor, MachinePlacement {
    * 收下结果：校验 bundle、快进到核心的 worktree，按退出码得出阶段结果。
    * 作废、不属于这台机器或已收下过的尝试一律拒收（409），保证不会双重完成。
    */
-  async submitResult(machine: WorkerMachine, key: string, result: { exitCode: number; dirty?: boolean; error?: string }): Promise<void> {
+  async submitResult(machine: WorkerMachine, key: string, result: { exitCode: number; dirty?: boolean; modified?: string[]; error?: string }): Promise<void> {
     const attempt = this.owned(machine, key);
     const { assignment } = attempt;
     // 先停止失联检查的计时，再做可能较慢的导入
@@ -434,7 +434,8 @@ export class RemoteStageExecutor implements StageExecutor, MachinePlacement {
       if (attempt.bundlePath) await this.importBundle(attempt, attempt.bundlePath);
       const commits = await this.options.workspaces.commitsSince(attempt.worktree, assignment.baseCommit);
       this.event(assignment, machine, 'result');
-      attempt.settle({ result: { output: attemptOutput({ answer: attempt.parser.answer(), branch: assignment.branch, commits, dirty: Boolean(result.dirty), recoveryPaths: attempt.recoveryPaths }) } });
+      // 未提交的改动留在远端机器上，由守护进程上报改动的已跟踪文件；旧版守护进程不报时为 undefined
+      attempt.settle({ result: { output: attemptOutput({ answer: attempt.parser.answer(), branch: assignment.branch, commits, dirty: Boolean(result.dirty), recoveryPaths: attempt.recoveryPaths }), changes: { commits, modified: result.modified } } });
     } catch (error) {
       // 已作废的尝试：原样拒收（409），不改变已作废的结局
       if (error instanceof RemoteError) throw error;

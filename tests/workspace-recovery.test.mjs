@@ -46,3 +46,20 @@ test('a detached recovery worktree created before a crash is reattached to later
   const resumed=await workspaces.prepare('p',repo,'HEAD','item','second');
   assert.deepEqual(resumed.recoveryPaths,[preserved]);assert.equal(readFileSync(join(preserved,'tracked'),'utf8'),'not committed');
 });
+
+test('modified files list staged, unstaged and deleted tracked files, but not untracked or ignored ones', async t => {
+  const dir=mkdtempSync(join(tmpdir(),'workspace-modified-'));t.after(()=>rmSync(dir,{recursive:true,force:true}));
+  const repo=join(dir,'repo'),git=(...args)=>execFileSync('git',args,{encoding:'utf8'});
+  git('init','-q','-b','main',repo);
+  for (const name of ['staged.js','edited.js','gone.js','中文.md']) writeFileSync(join(repo,name),'base\n');
+  writeFileSync(join(repo,'.gitignore'),'dist/\n');
+  git('-C',repo,'add','.');git('-C',repo,'-c','user.name=t','-c','user.email=t@t','commit','-qm','initial');
+  const workspaces=new GitWorkspaces(join(dir,'data'));
+  const ws=await workspaces.prepare('p',repo,'HEAD','item','a1');
+  assert.deepEqual(await workspaces.modifiedFiles(ws.worktree),[]);
+  writeFileSync(join(ws.worktree,'staged.js'),'x\n');git('-C',ws.worktree,'add','staged.js');
+  writeFileSync(join(ws.worktree,'edited.js'),'x\n');writeFileSync(join(ws.worktree,'中文.md'),'x\n');
+  rmSync(join(ws.worktree,'gone.js'));
+  writeFileSync(join(ws.worktree,'scratch.js'),'x\n');mkdirSync(join(ws.worktree,'dist'));writeFileSync(join(ws.worktree,'dist','out.js'),'x\n');
+  assert.deepEqual((await workspaces.modifiedFiles(ws.worktree)).sort(),['edited.js','gone.js','staged.js','中文.md'].sort());
+});

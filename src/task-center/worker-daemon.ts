@@ -351,7 +351,7 @@ export class WorkerDaemon {
   /** 执行一次尝试：同步代码 → 运行容器 → 上传结果 */
   private async execute(attempt: RunningAttempt): Promise<void> {
     const { assignment, abort } = attempt;
-    let result: { exitCode: number; dirty?: boolean; error?: string };
+    let result: { exitCode: number; dirty?: boolean; modified?: string[]; error?: string };
     try {
       const { mirror, worktree } = await this.prepare(assignment);
       // 准备代码期间被作废或停机：不再启动容器（中止信号已经发过，容器收不到）
@@ -363,9 +363,11 @@ export class WorkerDaemon {
       // 把容器退出前的最后几行日志先送到，再上报结果
       await this.heartbeat();
       const dirty = (await git(worktree, ['status', '--porcelain'])).length > 0;
+      // 未提交改动的已跟踪文件：只检验的测试阶段据此判断结论是否作数（上限与核心的接口校验一致）
+      const modified = (await git(worktree, ['diff', '--name-only', '-z', 'HEAD'])).split('\0').filter(path => path && path.length <= 4_096).slice(0, 1_000);
       const head = await git(worktree, ['rev-parse', 'HEAD']);
       if (exitCode === 0 && head !== assignment.baseCommit) await this.uploadBundle(assignment, mirror, head);
-      result = { exitCode, dirty };
+      result = { exitCode, dirty, modified };
     } catch (error) {
       if (abort.signal.aborted) return;
       await this.heartbeat();

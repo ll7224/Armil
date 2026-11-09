@@ -71,9 +71,10 @@ test('token binding: a remote attempt token only works through that machine tunn
 
 /**
  * 不需要 Docker 的容器替身：在 worktree 里提交一个文件、输出 Claude 的结果行；hang 时一直等到被中止。
- * receipts 为 false 时模拟不支持停止回执的旧守护进程；scratch 为挂起前留下的未提交文件。
+ * receipts 为 false 时模拟不支持停止回执的旧守护进程；scratch 为挂起前留下的未提交文件；
+ * edit 为 true 时提交后再改动已跟踪的文件、不提交（守护进程应上报为未提交的改动）。
  */
-function fakeRunner({ hang = false, file = 'export.js', receipts = true, scratch } = {}) {
+function fakeRunner({ hang = false, file = 'export.js', receipts = true, scratch, edit = false } = {}) {
   const runs = [];
   const runner = {
     runs,
@@ -94,6 +95,7 @@ function fakeRunner({ hang = false, file = 'export.js', receipts = true, scratch
       writeFileSync(join(worktree, file), 'export const x = 1;\n');
       git(worktree, 'add', '.');
       git(worktree, '-c', 'user.name=w', '-c', 'user.email=w@w', 'commit', '-q', '-m', '远端提交');
+      if (edit) writeFileSync(join(worktree, file), 'export const x = 2;\n');
       onLine({ stream: 'stderr', text: 'warn: 示例' });
       onLine({ stream: 'stdout', text: JSON.stringify({ type: 'result', subtype: 'success', result: '远端完成导出', session_id: 's' }) });
       return 0;
@@ -195,8 +197,12 @@ const develop = (store, item) => store.listStageTasks(item.id).find(stage => sta
 test('remote develop stage: the core assigns it to the machine, code goes there and back as bundles, logs are parsed, and delivery continues on the core', async t => {
   const h = await harness(t);
   const { credential, machineId } = await h.join();
-  const runner = fakeRunner();
+  const runner = fakeRunner({ edit: true });
   const daemon = h.daemon(credential, runner);
+  // 记下远端执行器交给调度器的结果，核对守护进程上报的改动
+  const results = [];
+  const run = h.remote.run.bind(h.remote);
+  h.remote.run = async execution => { const result = await run(execution); results.push(result); return result; };
   await daemon.start();
   await waitFor(() => h.remote.anyOnline(), 'machine online');
   const item = h.publish();
@@ -206,6 +212,8 @@ test('remote develop stage: the core assigns it to the machine, code goes there 
   const stage = develop(h.store, item);
   assert.match(stage.result, /远端完成导出/);
   assert.match(stage.result, /新增提交：\n- [0-9a-f]{8} 远端提交/);
+  assert.deepEqual(results[0].changes.commits.map(c => c.subject), ['远端提交']);
+  assert.deepEqual(results[0].changes.modified, ['export.js'], 'uncommitted edits stay remote, but the daemon reports which tracked files changed');
   assert.deepEqual(h.localRuns, [], 'nothing ran on the core host');
 
   // 提交已经回到核心的分支上，交付照常在核心继续
