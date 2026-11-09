@@ -78,7 +78,7 @@
 - `src/task-center/gateway.ts` — Worker 网关：确保 `--internal` 内部网络与网关容器，网关只把模型代理、依赖代理两个端口转发到宿主机；可选别名（守护进程与核心同机时换容器名，以别名 `agent-os-gateway` 接入自己的内部网络，不改动核心的网关；不带别名时标签与旧版相同）
 - `src/task-center/egress-proxy.ts` — 依赖代理：HTTP 正向代理（含 CONNECT），按项目白名单与已批准主机放行，拒绝时记录并开网络越界请求、暂停阶段；提供 Agent 越界申请接口
 - `src/task-center/delivery-checks.ts` — 交付检查：路径越界、受保护路径（默认 CI 配置：GitHub 为 `.github/workflows/**` 与 `.github/actions/**`，GitLab 为 `.gitlab-ci.yml` 与 `.gitlab/**`）、敏感文件、疑似密钥（只展示打码后的内容）
-- `src/task-center/delivery.ts` — 交付阶段（core 引擎）：检查不过开「交付」越界请求；推送与开草稿 PR 都先查远端现状，重启补做不重复；外部操作按业务键记录，被中断的尝试遗留的待确认记录由后续尝试确认后标为已被取代（合并门禁同理）
+- `src/task-center/delivery.ts` — 交付阶段（core 引擎）：研发在工作项分支上没有任何提交时待人处理（不以「已完成」收尾）；检查不过开「交付」越界请求；推送与开草稿 PR 都先查远端现状，重启补做不重复；外部操作按业务键记录，被中断的尝试遗留的待确认记录由后续尝试确认后标为已被取代（合并门禁同理）
 - `src/task-center/ci-check.ts` — CI / 预览核对阶段（core 引擎）：轮询 PR 头提交的检查项，结论按（工作项, 提交）只记第一次；失败退回研发，没有 CI 则宽限后放行，超时待人处理
 - `src/task-center/merge-gate.ts` — 合并门禁（core 引擎）：审批绑定 PR 头提交与 CI / 测试证据，头提交变化则旧审批作废；批准后草稿转可审阅并带期望头提交合并；平台拒绝合并时作废该批准、按同一提交重新开审批
 - `src/task-center/release-gate.ts` — 发布门禁与核验（core 引擎）：审批绑定合并提交 + 环境 + 流水线配置；先落「准备触发」记录再 workflow_dispatch，按记录找回运行并轮询核验，重启或重复执行都不再触发
