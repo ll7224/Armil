@@ -125,6 +125,65 @@ test('plan submission uses existing versioned approval, without creating placeho
  h.store.decideProjectPlan('a',p.id,p.version,'approved');await h.service.idle();assert.equal(h.service.history(h.c.id).workItems.length,1);
 });
 
+const planOf=(title)=>({content:'## 问题\n登录\n## 范围\n网站\n## 方案\n修复\n## 验收条件\n通过',tasks:[{key:'login',title,goal:'修复登录',acceptance:'回归通过',template:'standalone-test',dependsOn:[]}]});
+
+test('plan results flow back once each with the admin note, survive restart and pruning, and feed the next model turn (#150)',async t=>{
+ const requests=[];let h;h=fixture(t,async r=>{requests.push(r);
+  const input=JSON.parse(r.messages[0].text);
+  if(input.currentMessage.startsWith('出方案')){const v=input.state[0].latestPlanVersion;await r.execute('plan',{projectId:'a',expectedVersion:v,plan:planOf(`登录 v${v+1}`)});return '方案待审';}
+  return '好的';});
+ h.service.start();
+ const system=()=>h.service.history(h.c.id).messages.filter(m=>m.role==='system').map(m=>m.body);
+ // 第 1 版：要求修改（带说明）
+ h.post('出方案 1','discuss');await h.service.idle();
+ const v1=h.store.listProjectPlans('a')[0];
+ h.store.decideProjectPlan('a',v1.id,1,'changes_requested','先只做网页端，不要动移动端');await h.service.idle();
+ assert.equal(system().length,1);
+ assert.match(system()[0],/方案第 1 版被要求修改/);assert.match(system()[0],/先只做网页端，不要动移动端/);
+ // 下一轮模型输入里有这条意见，提示词说明先讨论再按最新版本重新提交
+ h.post('那改成只做网页端吧','discuss');await h.service.idle();
+ const turn=requests.at(-1);const input=JSON.parse(turn.messages[0].text);
+ assert.deepEqual(input.submittedPlans.map(p=>[p.version,p.status,p.decisionNote]),[[1,'changes_requested','先只做网页端，不要动移动端']]);
+ assert.equal(input.state[0].plans[0].decisionNote,'先只做网页端，不要动移动端');
+ assert.match(turn.system,/先就 decisionNote 里的修改意见和管理员讨论/);assert.match(turn.system,/不要原样再提交/);
+ // 第 2 版：拒绝；第 3 版：批准
+ h.post('出方案 2','discuss');await h.service.idle();
+ const v2=h.store.listProjectPlans('a')[1];h.store.decideProjectPlan('a',v2.id,2,'rejected','范围还是太大');await h.service.idle();
+ h.post('出方案 3','discuss');await h.service.idle();
+ const v3=h.store.listProjectPlans('a')[2];h.store.decideProjectPlan('a',v3.id,3,'approved');await h.service.idle();
+ assert.equal(system().length,3);
+ assert.match(system()[1],/方案第 2 版被拒绝，不会创建任务。\n管理员说明：范围还是太大/);
+ assert.match(system()[2],/方案第 3 版已批准，创建了 1 个任务：「登录 v3」/);
+ // 桌面关联区：按实际状态，不再一律「请到待我决定审核」
+ const view=h.service.history(h.c.id);
+ assert.ok(CoordinationSnapshotSchema.safeParse(view).success);
+ assert.deepEqual(view.plans.map(p=>p.status),['changes_requested','rejected','approved']);
+ assert.equal(view.plans[2].workItems[0].title,'登录 v3');
+ // 重启 + 事件清理：不重复回流
+ await h.service.stop();h.store.pruneEvents(0);h.service.start();await h.service.idle();
+ assert.equal(system().length,3);
+});
+
+test('a plan replaced from another entry shows as superseded, not rejected; replacing it ourselves stays quiet (#150)',async t=>{
+ let h;h=fixture(t,async r=>{const input=JSON.parse(r.messages[0].text);
+  if(input.currentMessage.startsWith('出方案')){await r.execute('plan',{projectId:'a',expectedVersion:input.state[0].latestPlanVersion,plan:planOf('登录')});return '方案待审';}
+  return '好的';});
+ h.service.start();
+ const system=()=>h.service.history(h.c.id).messages.filter(m=>m.role==='system').map(m=>m.body);
+ h.post('出方案 1','discuss');await h.service.idle();
+ // 本对话再次提交：第 1 版被自己的第 2 版取代，不回流
+ h.post('出方案 2','discuss');await h.service.idle();
+ assert.deepEqual(system(),[]);
+ // 项目对话（其他入口）提交第 3 版：第 2 版被取代，回流一次，说明不是被拒绝
+ const admin=h.store.postProjectDiscussion('a','按项目对话的意见改一下方案');
+ h.store.recordProjectDiscussionReply(admin.id,{agentId:'pm',body:'新版本',toolCalls:[],plan:planOf('登录（项目对话版）')});
+ await h.service.idle();
+ assert.equal(system().length,1);
+ assert.match(system()[0],/方案第 2 版已被第 3 版取代（来自其他入口），不再审核；它没有被拒绝/);
+ assert.doesNotMatch(system()[0],/被拒绝，/);
+ assert.deepEqual(h.service.history(h.c.id).plans.map(p=>[p.version,p.status,p.supersededBy]),[[1,'superseded',2],[2,'superseded',3]]);
+});
+
 test('internal result keys cannot collide with administrator-supplied client keys',async t=>{
  const h=fixture(t);const m=h.post('first','discuss');h.post('second','discuss',`reply:${m.id}`);h.service.start();await h.service.idle();
  assert.equal(h.service.history(h.c.id).messages.filter(m=>m.role==='agent').length,2);

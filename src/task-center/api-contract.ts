@@ -661,6 +661,10 @@ export const CoordinationSnapshotSchema = z.object({
   actions:z.array(z.object({messageId:z.string(),kind:z.enum(['publish','plan','instruct','relate']),status:z.enum(['pending','done']),input:CoordinationActionInput,
     result:z.object({workItemId:z.string().optional(),planId:z.string().optional(),instructionId:z.string().optional(),relationId:z.string().optional()}).nullable()})),
   workItems:z.array(WorkItemSchema),
+  plans:z.array(z.object({id:z.string(),projectId:z.string(),version:z.number().int(),status:z.enum(['pending','approved','rejected','changes_requested','superseded']),
+    decisionNote:z.string().optional(),decidedAt:z.string().optional(),supersededBy:z.number().int().optional().describe('被取代时，取代它的新版本号'),
+    workItems:z.array(z.object({id:z.string(),title:z.string()})).optional().describe('批准后创建的工作项')})).optional()
+    .describe('对话提交过的项目方案的当前结果（#150）；旧核心不返回'),
 }).meta({id:'CoordinationSnapshot'});
 /** 写入 components.schemas 的全部结构，顺序即文档中的顺序 */
 const SCHEMAS = [

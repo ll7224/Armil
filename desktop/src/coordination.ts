@@ -16,4 +16,22 @@ export interface CoordinationStatus {
 /** 后台跟进的回复以「【跟进】」开头，界面单独标出 */
 export const isFollowupMessage = (m: Pick<CoordinationMessage,'role'|'body'>) => m.role==='agent' && m.body.startsWith('【跟进】');
 export interface CoordinationIndex { conversations:CoordinationConversation[]; agents:Array<{id:string;role:string;unavailable?:string;projects:Array<{id:string;name:string}>}> }
-export interface CoordinationSnapshot { conversation:CoordinationConversation; messages:CoordinationMessage[]; nextBefore:number|null; seq:number; workItems:WorkItem[]; actions:Array<{messageId:string;kind:string;status:string;input:{projectId:string};result:{workItemId?:string;planId?:string}|null}> }
+/** 对话提交过的项目方案的当前结果（#150）；旧核心不返回 */
+export interface CoordinationPlanResult { id:string; projectId:string; version:number; status:'pending'|'approved'|'rejected'|'changes_requested'|'superseded'; decisionNote?:string; decidedAt?:string; supersededBy?:number; workItems?:Array<{id:string;title:string}> }
+export interface CoordinationSnapshot { conversation:CoordinationConversation; messages:CoordinationMessage[]; nextBefore:number|null; seq:number; workItems:WorkItem[]; actions:Array<{messageId:string;kind:string;status:string;input:{projectId:string};result:{workItemId?:string;planId?:string}|null}>; plans?:CoordinationPlanResult[] }
+
+/**
+ * 关联区里一条方案的说法：按方案的实际状态，不再一律「请到待我决定审核」。
+ * @returns 文字与色调（pending 等你、done 已结束、muted 不再有效）
+ */
+export function planStatusLine(plan: CoordinationPlanResult): { text: string; tone: 'pending'|'done'|'muted' } {
+  const name = `项目 ${plan.projectId} 的方案第 ${plan.version} 版`;
+  const note = plan.decisionNote ? `：${plan.decisionNote}` : '';
+  switch (plan.status) {
+    case 'pending': return { text: `${name}等你审核，请到「待我决定」处理。`, tone: 'pending' };
+    case 'approved': return { text: `${name}已批准，创建了 ${plan.workItems?.length ?? 0} 个任务。`, tone: 'done' };
+    case 'changes_requested': return { text: `${name}被要求修改${note}。协调 Agent 会先和你讨论，再提交新版本。`, tone: 'done' };
+    case 'rejected': return { text: `${name}已拒绝${note}。`, tone: 'muted' };
+    case 'superseded': return { text: `${name}已被${plan.supersededBy ? `第 ${plan.supersededBy} 版` : '新版本'}取代，不再审核。`, tone: 'muted' };
+  }
+}

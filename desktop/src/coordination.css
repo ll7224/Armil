@@ -15,6 +15,9 @@
 .coordination-linked { margin:18px 0; }
 .coordination-linked .setup-row { color:var(--ink); background:var(--paper-buff); }
 .coordination-linked .setup-row-detail { color:var(--ink-2); }
+.coordination-plan { margin:8px 0 0; font-size:13px; color:var(--ink-2); }
+.coordination-plan.tone-pending { color:var(--ink); font-weight:600; }
+.coordination-plan.tone-muted { color:var(--ink-3); }
 [data-coordination-log] { margin-bottom:18px; }
 @media(max-width:760px) { .coordination-content {padding:14px;} .coordination-meta {flex-wrap:wrap;} }
 
