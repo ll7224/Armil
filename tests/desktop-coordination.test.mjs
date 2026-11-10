@@ -36,3 +36,12 @@ test('linked plans show their actual result instead of always asking for review 
  assert.match(html,/已被第 2 版取代，不再审核/);
  assert.equal((html.match(/请到「待我决定」/g)??[]).length,1,'only the pending plan points to the inbox');
 });
+
+test('a reply to an earlier message names it, and retrying an earlier failure explains what happens (#151)',async()=>{
+ const {replyToHtml,retryHintHtml}=await import('../desktop/src/ui/coordination.ts');
+ assert.equal(replyToHtml({}),'');
+ const html=replyToHtml({replyTo:{messageId:'m1',createdAt:'2026-11-11T02:00:00.000Z',excerpt:'修复 <登录>'}});
+ assert.match(html,/↳ 回复你 \d{2}:\d{2} 的消息「修复 &lt;登录&gt;」/);
+ assert.equal(retryHintHtml({seq:3},[{seq:1},{seq:3}]),'','nothing after it: no hint, same as before');
+ assert.match(retryHintHtml({seq:1},[{seq:1},{seq:2}]),/以后来的决定为准/);
+});

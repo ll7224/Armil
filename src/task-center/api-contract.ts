@@ -642,7 +642,8 @@ export const CoordinationConversationSchema = CoordinationConversationInput.exte
 export const CoordinationPostSchema = CoordinationMessageInput.meta({id:'CoordinationPost'});
 export const CoordinationCreateSchema = CoordinationConversationInput.meta({id:'CoordinationCreate'});
 export const CoordinationMessageSchema = CoordinationMessageInput.extend({clientKey:z.string(),body:z.string(),id:z.string(),seq:z.number().int(),conversationId:z.string(),role:z.enum(['admin','agent','system']),status:z.enum(['queued','processing','replied','failed']),actor:z.string(),error:z.string().optional(),
-  label:z.enum(['urge','context','approval','intervention','other']).optional().describe('介入标签：催办、背景转述、审批、故障介入、其他'),labelSource:z.enum(['auto','admin']).optional(),createdAt:z.string()}).meta({id:'CoordinationMessage'});
+  label:z.enum(['urge','context','approval','intervention','other']).optional().describe('介入标签：催办、背景转述、审批、故障介入、其他'),labelSource:z.enum(['auto','admin']).optional(),
+  replyTo:z.object({messageId:z.string(),createdAt:z.string(),excerpt:z.string()}).optional().describe('回复对应的原消息：只在两者之间隔着管理员的其他消息时给出（#151）'),createdAt:z.string()}).meta({id:'CoordinationMessage'});
 /** 后台跟进（PC-05）：关联任务失败或待人处理时，协调 Agent 只读地给出原因、证据与推荐 */
 export const CoordinationFollowupSchema = z.object({ id:z.string(), conversationId:z.string(), objectKey:z.string(), workItemId:z.string(), trigger:z.enum(['failed','needs_attention']),
   status:z.enum(['queued','processing','done','failed','merged']), error:z.string().optional(), createdAt:z.string(), updatedAt:z.string() }).meta({id:'CoordinationFollowup'});

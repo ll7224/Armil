@@ -3,7 +3,8 @@ export interface CoordinationConversation { id:string; title:string; agentId:str
 /** 管理员消息的介入标签（PC-05）：auto 由协调动作推断，admin 由你标注 */
 export type CoordinationLabel = 'urge'|'context'|'approval'|'intervention'|'other';
 export const LABEL_NAMES: Record<CoordinationLabel,string> = { urge:'催办', context:'背景转述', approval:'审批', intervention:'故障介入', other:'其他' };
-export interface CoordinationMessage { id:string; seq:number; conversationId:string; role:'admin'|'agent'|'system'; body:string; status:'queued'|'processing'|'replied'|'failed'; error?:string; label?:CoordinationLabel; labelSource?:'auto'|'admin'; createdAt:string }
+/** replyTo：回复对应的原消息，只在两者之间隔着你的其他消息时由核心给出（#151） */
+export interface CoordinationMessage { id:string; seq:number; conversationId:string; role:'admin'|'agent'|'system'; body:string; status:'queued'|'processing'|'replied'|'failed'; error?:string; label?:CoordinationLabel; labelSource?:'auto'|'admin'; replyTo?:{messageId:string;createdAt:string;excerpt:string}; createdAt:string }
 /** 后台跟进：关联任务失败或待人处理时，协调 Agent 只读地给出原因、证据与推荐 */
 export interface CoordinationFollowup { id:string; conversationId:string; objectKey:string; workItemId:string; trigger:'failed'|'needs_attention'; status:'queued'|'processing'|'done'|'failed'|'merged'; error?:string; createdAt:string; updatedAt:string }
 /** 协调的运行状态：旧核心没有该接口 */
