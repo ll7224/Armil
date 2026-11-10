@@ -12,7 +12,7 @@ import { TaskScheduler } from '../src/task-center/scheduler.ts';
 import { AgentRegistry } from '../src/task-center/agents.ts';
 import { RoutingExecutor, createMockExecutor } from '../src/task-center/executor.ts';
 import { GitWorkspaces } from '../src/task-center/git-workspace.ts';
-import { DeliveryExecutor, operationKey } from '../src/task-center/delivery.ts';
+import { DeliveryExecutor, noCommitsReason, operationKey } from '../src/task-center/delivery.ts';
 import { checkDelivery, maskSecrets, pathMatches } from '../src/task-center/delivery-checks.ts';
 import { GitHubAppCodeHost, githubCodeHostFromEnv } from '../src/task-center/code-host.ts';
 import { parseTaskCenterConfig } from '../src/task-center/config.ts';
@@ -60,9 +60,11 @@ function fakeCodeHost(remote) {
 
 /**
  * 测试环境：用户仓库、远端裸仓库、数据目录、调度器。
- * 「研发」阶段由一个模拟 Worker 执行：在工作项 worktree 里写入 files 并提交。
+ * 「研发」阶段由一个模拟 Worker 执行：在工作项 worktree 里写入 files 并提交；files 为空时什么都不提交。
+ * 返回的 worker.files 可在测试中途替换，模拟下一次研发尝试的产出。
  */
 function harness(t, { files = { 'src/hello.js': 'export const hello = "hi";\n' }, delivery } = {}) {
+  const worker = { files };
   const root = mkdtempSync(join(tmpdir(), 'delivery-'));
   t.after(() => rmSync(root, { recursive: true, force: true }));
   const repo = join(root, 'repo');
@@ -93,7 +95,8 @@ function harness(t, { files = { 'src/hello.js': 'export const hello = "hi";\n' }
     async run({ stage, workItem }) {
       if (stage.stageKey !== 'develop') return { output: '测试通过\nTEST_RESULT: PASS' };
       const ws = await workspaces.prepare('demo', repo, 'HEAD', workItem.id, `${stage.id}-a${stage.attempts}`);
-      for (const [path, content] of Object.entries(files)) {
+      if (Object.keys(worker.files).length === 0) return { output: '看过了，不需要改动' };
+      for (const [path, content] of Object.entries(worker.files)) {
         mkdirSync(dirname(join(ws.worktree, path)), { recursive: true });
         writeFileSync(join(ws.worktree, path), content);
       }
@@ -110,7 +113,7 @@ function harness(t, { files = { 'src/hello.js': 'export const hello = "hi";\n' }
     agents, owner: 'core', leaseMs: 90_000, pollIntervalMs: 10,
   });
   const publish = () => store.createWorkItem({ projectId: 'demo', template: 'development', title: '加一个 hello 模块', goal: '导出 hello 常量' });
-  return { root, repo, remote, db, store, workspaces, host, project, scheduler, deliveryExecutor, publish };
+  return { root, repo, remote, db, store, workspaces, host, project, scheduler, deliveryExecutor, publish, worker };
 }
 
 const stageOf = (store, item, key) => store.listStageTasks(item.id).find(s => s.stageKey === key);
@@ -174,6 +177,30 @@ test('a clean change is pushed by the core and gets a draft PR; the test stage t
   const workItem = h.store.getWorkItem(item.id);
   assert.equal(h.store.getOperation(operationKey(workItem, deliver, 'push')).status, 'done');
   assert.deepEqual(h.store.getOperation(operationKey(workItem, deliver, 'pull_request')).result, { number: 1, url: pr.url, created: true });
+});
+
+test('development without any commit waits for a human instead of completing the task', async t => {
+  const h = harness(t, { files: {} });
+  const item = h.publish();
+  await h.scheduler.runUntilIdle();
+
+  const deliver = stageOf(h.store, item, 'deliver');
+  assert.equal(deliver.status, 'needs_attention');
+  assert.equal(deliver.attentionReason, noCommitsReason(`agent-os/${item.id}`));
+  assert.deepEqual(h.host.calls, { push: 0, create: 0, update: 0 });
+  assert.equal(h.host.pulls.length, 0);
+  assert.equal(stageOf(h.store, item, 'test').status, 'blocked');
+  assert.notEqual(h.store.getWorkItem(item.id).status, 'completed');
+
+  // 追加执行要求退回研发；这次研发有了提交，任务照常交付并走完
+  h.worker.files = { 'src/hello.js': 'export const hello = "hi";\n' };
+  h.scheduler.instructWorkItem(item.id, { clientKey: 'redo', expectedControlVersion: 1, body: '按目标新增 hello 模块并提交', mode: 'constraint' }, 'admin');
+  await h.scheduler.instructionsIdle();
+  await h.scheduler.runUntilIdle();
+  assert.equal(stageOf(h.store, item, 'develop').attempts, 2);
+  assert.equal(stageOf(h.store, item, 'deliver').status, 'completed');
+  assert.equal(h.host.pulls.length, 1);
+  assert.equal(h.store.getWorkItem(item.id).status, 'completed');
 });
 
 test('changing CI config pauses delivery until a human approves; nothing is pushed before that', async t => {

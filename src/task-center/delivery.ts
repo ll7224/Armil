@@ -2,7 +2,7 @@
  * 交付阶段执行器 (Delivery Executor，core 引擎)
  *
  * 研发阶段之后由核心执行，不调用模型：
- * 1. 取工作项分支的交付范围（分支起点..当前提交），没有新提交则直接完成；
+ * 1. 取工作项分支的交付范围（分支起点..当前提交）；研发没有留下任何提交时待人处理，不让任务以「已完成」收尾；
  * 2. 交付检查（路径、CI 配置、敏感文件、疑似密钥）；有未批准的发现 → 逐条开「交付」越界请求，阶段待人处理；
  * 3. 推送分支：先查远端分支，已是同一提交则跳过（重启后补做也不会重复推送）；
  * 4. 草稿 PR：先查同分支的打开中 PR，有则更新、无则新建（不会重复开 PR）；
@@ -69,7 +69,8 @@ export class DeliveryExecutor implements StageExecutor {
 
     const range = await workspaces.deliveryRange(project.id, workItem.id);
     if (!range) return { output: '工作项还没有代码分支（研发阶段没有在 Worker 中执行），跳过交付' };
-    if (range.head === range.base) return { output: `分支 ${range.branch} 没有新提交，无需交付` };
+    // 开发任务的产出就是提交：零提交多半是研发没做成（写不进 worktree、Agent 认为无需改动等），交给人判断
+    if (range.head === range.base) return { output: '', needsAttention: noCommitsReason(range.branch) };
 
     // 交付检查：已批准过的发现不再拦截
     const approved = new Set(store.listEscalations({ stageId: stage.id, status: 'approved' })
@@ -119,6 +120,14 @@ export class DeliveryExecutor implements StageExecutor {
   async inspectInterrupted(): Promise<InterruptedAttempt> {
     return { kind: 'restart' };
   }
+}
+
+/**
+ * 研发没有在工作项分支上留下任何提交时的待人处理原因。
+ * 重试交付只会得到同样的结果，所以给出能让研发重做的出路。
+ */
+export function noCommitsReason(branch: string): string {
+  return `研发阶段没有在分支 ${branch} 上留下任何提交，没有可交付的改动。请查看研发阶段的输出：需要重做时追加执行要求（退回研发），不再需要时停止任务`;
 }
 
 /** 项目的交付检查规则 */

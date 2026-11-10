@@ -1,6 +1,8 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
+import { EventEmitter } from 'node:events';
+import { PassThrough } from 'node:stream';
 import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { createServer, request } from 'node:http';
 import { tmpdir } from 'node:os';
@@ -71,9 +73,10 @@ test('token binding: a remote attempt token only works through that machine tunn
 
 /**
  * 不需要 Docker 的容器替身：在 worktree 里提交一个文件、输出 Claude 的结果行；hang 时一直等到被中止。
- * receipts 为 false 时模拟不支持停止回执的旧守护进程；scratch 为挂起前留下的未提交文件。
+ * receipts 为 false 时模拟不支持停止回执的旧守护进程；scratch 为挂起前留下的未提交文件；
+ * edit 为 true 时提交后再改动已跟踪的文件、不提交（守护进程应上报为未提交的改动）。
  */
-function fakeRunner({ hang = false, file = 'export.js', receipts = true, scratch } = {}) {
+function fakeRunner({ hang = false, file = 'export.js', receipts = true, scratch, edit = false } = {}) {
   const runs = [];
   const runner = {
     runs,
@@ -94,6 +97,7 @@ function fakeRunner({ hang = false, file = 'export.js', receipts = true, scratch
       writeFileSync(join(worktree, file), 'export const x = 1;\n');
       git(worktree, 'add', '.');
       git(worktree, '-c', 'user.name=w', '-c', 'user.email=w@w', 'commit', '-q', '-m', '远端提交');
+      if (edit) writeFileSync(join(worktree, file), 'export const x = 2;\n');
       onLine({ stream: 'stderr', text: 'warn: 示例' });
       onLine({ stream: 'stdout', text: JSON.stringify({ type: 'result', subtype: 'success', result: '远端完成导出', session_id: 's' }) });
       return 0;
@@ -195,8 +199,12 @@ const develop = (store, item) => store.listStageTasks(item.id).find(stage => sta
 test('remote develop stage: the core assigns it to the machine, code goes there and back as bundles, logs are parsed, and delivery continues on the core', async t => {
   const h = await harness(t);
   const { credential, machineId } = await h.join();
-  const runner = fakeRunner();
+  const runner = fakeRunner({ edit: true });
   const daemon = h.daemon(credential, runner);
+  // 记下远端执行器交给调度器的结果，核对守护进程上报的改动
+  const results = [];
+  const run = h.remote.run.bind(h.remote);
+  h.remote.run = async execution => { const result = await run(execution); results.push(result); return result; };
   await daemon.start();
   await waitFor(() => h.remote.anyOnline(), 'machine online');
   const item = h.publish();
@@ -206,6 +214,8 @@ test('remote develop stage: the core assigns it to the machine, code goes there 
   const stage = develop(h.store, item);
   assert.match(stage.result, /远端完成导出/);
   assert.match(stage.result, /新增提交：\n- [0-9a-f]{8} 远端提交/);
+  assert.deepEqual(results[0].changes.commits.map(c => c.subject), ['远端提交']);
+  assert.deepEqual(results[0].changes.modified, ['export.js'], 'uncommitted edits stay remote, but the daemon reports which tracked files changed');
   assert.deepEqual(h.localRuns, [], 'nothing ran on the core host');
 
   // 提交已经回到核心的分支上，交付照常在核心继续
@@ -670,6 +680,48 @@ test('tunnel: connecting to a proxy on a non-loopback host address uses a loopba
   assert.deepEqual(proxyConnectOptions('0.0.0.0', 7421), { host: '127.0.0.1', port: 7421 });
   assert.deepEqual(proxyConnectOptions('::', 7421), { host: '::1', port: 7421 });
   assert.deepEqual(proxyConnectOptions('localhost', 7421), { host: 'localhost', port: 7421 });
+});
+
+test('stopping a container that already stopped between the query and the kill is not a failure; one still running is', async () => {
+  // PC-06：作废先停掉了容器，停止回执再 kill 时 Docker 报 is not running，守护进程误记「停止未完成」
+  const states = [];
+  const docker = {
+    async findByLabel() { return [{ id: 'c1', name: 'aos-k', state: states.shift() ?? 'exited' }]; },
+    async exec() { return { code: 1, stdout: '', stderr: 'Error response from daemon: container c1 is not running' }; },
+  };
+  const runner = new DockerContainerRunner({ image: 'i', internalNetwork: 'n', modelPort: 1, egressPort: 2, docker });
+  states.push('running', 'exited');
+  await runner.ensureStopped('k');
+  const gone = new DockerContainerRunner({ image: 'i', internalNetwork: 'n', modelPort: 1, egressPort: 2,
+    docker: { ...docker, findByLabel: async () => (states.shift() === 'running' ? [{ id: 'c1', name: 'aos-k', state: 'running' }] : []) } });
+  states.push('running', 'gone', 'gone');
+  await gone.ensureStopped('k');
+  states.push('running', 'running');
+  await assert.rejects(runner.ensureStopped('k'), /无法终止容器 aos-k：.*is not running/);
+});
+
+test('a voided run returns only after its own kill and removal finished', async () => {
+  const calls = [];
+  let finishKill;
+  const proc = Object.assign(new EventEmitter(), { stdout: new PassThrough(), stderr: new PassThrough(), kill() { this.stdout.end(); this.stderr.end(); setImmediate(() => this.emit('close')); } });
+  const docker = {
+    async remove(name) { calls.push(`rm ${name}`); },
+    async runDetached() {},
+    followLogs() { return proc; },
+    kill(name) { calls.push(`kill ${name}`); return new Promise(resolve => { finishKill = resolve; }); },
+  };
+  const runner = new DockerContainerRunner({ image: 'i', internalNetwork: 'n', modelPort: 1, egressPort: 2, docker });
+  const abort = new AbortController();
+  const spec = { labels: {}, env: {}, command: ['true'], memory: '1g', cpus: '1' };
+  let settled = false;
+  const running = runner.run({ name: 'aos-k', spec, mirror: '/m', worktree: '/w', onLine() {}, signal: abort.signal }).catch(error => { settled = true; return error; });
+  await new Promise(resolve => setImmediate(resolve));
+  abort.abort();
+  await new Promise(resolve => setTimeout(resolve, 20));
+  assert.equal(settled, false, 'still waiting for docker kill');
+  finishKill();
+  assert.match((await running).message, /已作废/);
+  assert.deepEqual(calls, ['rm aos-k', 'kill aos-k', 'rm aos-k']);
 });
 
 test('daemon runs attempts with its own worker image, not the image name configured on the core', async () => {

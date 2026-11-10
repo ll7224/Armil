@@ -140,6 +140,34 @@ export interface StageResult {
    * 计入中断的自动重试上限，超过上限转待人处理。
    */
   interrupted?: string;
+  /**
+   * Worker 执行器给出的这次尝试对工作区的改动：新增的提交与未提交的已跟踪文件。
+   * modified 为 undefined 表示无法得知（旧版守护进程没有上报）；只检验的阶段据此核对有没有改动代码。
+   */
+  changes?: { commits: Array<{ sha: string; subject: string }>; modified?: string[] };
+}
+
+/** 开发模板中由 Agent 执行的测试阶段：只检验研发的提交，按 TEST_RESULT 行判定是否通过 */
+export function isVerifyingStage(stage: Pick<StageTask, 'capability'>, workItem: Pick<WorkItem, 'template'>): boolean {
+  return stage.capability === 'test' && workItem.template === 'development';
+}
+
+/**
+ * 只检验的测试阶段改动了代码：结论检验的已不是研发的那个提交，不作数，交给人判断。
+ * 未跟踪的文件（构建产物、缓存）不算改动，避免误报。
+ * @returns 改动了时给出待人处理的原因
+ */
+export function verificationChanges(changes: StageResult['changes']): string | undefined {
+  if (!changes) return undefined;
+  const modified = changes.modified ?? [];
+  if (changes.commits.length === 0 && modified.length === 0) return undefined;
+  const list = (items: string[]) => items.slice(0, 10).join('、') + (items.length > 10 ? ` 等 ${items.length} 项` : '');
+  return [
+    '测试阶段改动了代码，这次的测试结论不作数（测试阶段只检验、不修改）：',
+    ...(changes.commits.length ? [`新增提交 ${list(changes.commits.map(c => `${c.sha.slice(0, 8)} ${c.subject}`))}，已留在工作项分支上，重试测试会因分支与待检验的提交不一致再次停住；`] : []),
+    ...(modified.length ? [`未提交的改动 ${list(modified)}，不会带进下一次尝试；`] : []),
+    '请查看测试阶段的输出：问题需要修复时追加执行要求（退回研发），否则重试测试阶段。',
+  ].join('');
 }
 
 /** 测试结论行：测试 Agent 输出的最后一个 TEST_RESULT 行决定结论 */
@@ -184,7 +212,7 @@ export interface StageExecutor {
 export function stagePrompt(workItem: WorkItem, stage: StageTask, agent?: AgentConfig, approvals: string[] = [], briefing: string[] = []): string {
   const pr = workItem.pullRequest;
   /** 开发模板中的测试阶段：检验固定提交，并要求给出机器可读的结论 */
-  const verifying = stage.capability === 'test' && workItem.template === 'development';
+  const verifying = isVerifyingStage(stage, workItem);
   return [
     ...(agent?.prompt ? [agent.prompt, ''] : []),
     ...(stage.stageKey === 'develop' && workItem.reworkFeedback
@@ -324,10 +352,12 @@ export class RoutingExecutor implements StageExecutor {
     return agent.engine === 'direct' ? this.byEngine.direct : this.byEngine.cli;
   }
 
-  /** 开发模板中由 Agent 执行的测试阶段：按 TEST_RESULT 行判定是否通过 */
+  /** 开发模板中由 Agent 执行的测试阶段：先核对没有改动代码，再按 TEST_RESULT 行判定是否通过 */
   private judge(execution: StageExecution, result: StageResult): StageResult {
-    const needsVerdict = execution.stage.capability === 'test' && execution.workItem.template === 'development' && execution.agent.engine !== 'core';
-    return needsVerdict && !result.needsAttention ? applyTestVerdict(result) : result;
+    const needsVerdict = isVerifyingStage(execution.stage, execution.workItem) && execution.agent.engine !== 'core';
+    if (!needsVerdict || result.needsAttention) return result;
+    const changed = verificationChanges(result.changes);
+    return changed ? { ...result, needsAttention: changed } : applyTestVerdict(result);
   }
 
   async run(execution: StageExecution): Promise<StageResult> {

@@ -26,6 +26,7 @@ import {
   claudeCodeModelEnv,
   geminiModelEnv,
   isShutdown,
+  isVerifyingStage,
   stagePrompt,
   type InterruptedAttempt,
   type StageExecution,
@@ -34,7 +35,7 @@ import {
 } from './executor.js';
 import { GitWorkspaces, type AttemptWorkspace, type WorktreeCommit } from './git-workspace.js';
 import type { StageTask } from './store.js';
-import { READ_ONLY_WORKER_PROMPT_SUFFIX, WORKER_PROMPT_SUFFIX, workerCommand, workerEnv } from './worker-command.js';
+import { READ_ONLY_WORKER_PROMPT_SUFFIX, VERIFY_WORKER_PROMPT_SUFFIX, WORKER_PROMPT_SUFFIX, workerCommand, workerEnv } from './worker-command.js';
 
 /**
  * Codex Worker 的 seccomp 规则：Docker 默认规则加一条放行，供 Codex 内置的 bwrap 在容器里建 user namespace 沙箱。
@@ -130,8 +131,9 @@ export function workerLaunch(execution: StageExecution, worker: TaskCenterConfig
   if (!modelAccess) throw new Error('Worker 需要经模型代理访问模型，但调度器未配置模型代理');
   if (agent.engine === 'gemini-cli' && !modelAccess.googleBaseUrl) throw new Error('Gemini CLI 需要经模型代理的 Gemini 入口访问模型，但调度器未配置该入口');
   const env = { ...workerEnv(modelAccess, gatewayName), ...claudeCodeModelEnv(agent), ...geminiModelEnv(agent) };
-  // 产品阶段只读：不提交改动，方案与澄清由核心从输出中解析
-  const suffix = stage.stageKey === 'product' ? READ_ONLY_WORKER_PROMPT_SUFFIX : WORKER_PROMPT_SUFFIX;
+  // 产品阶段只读：不提交改动，方案与澄清由核心从输出中解析；开发任务的测试阶段只检验、不修改
+  const suffix = stage.stageKey === 'product' ? READ_ONLY_WORKER_PROMPT_SUFFIX
+    : isVerifyingStage(stage, workItem) ? VERIFY_WORKER_PROMPT_SUFFIX : WORKER_PROMPT_SUFFIX;
   const prompt = stagePrompt(workItem, stage, agent, execution.approvals, execution.briefing) + suffix;
   return { env, command: commandFor(agent, prompt, worker, env.OPENAI_BASE_URL) };
 }
@@ -348,8 +350,9 @@ export class DockerStageExecutor implements StageExecutor {
     }
     const commits = await this.workspaces.commitsSince(record.worktree, record.baseCommit);
     const dirty = await this.workspaces.hasUncommittedChanges(record.worktree);
+    const modified = await this.workspaces.modifiedFiles(record.worktree);
     await this.docker.remove(record.container);
-    return { output: attemptOutput({ answer, branch: record.branch, commits, dirty, recoveryPaths: record.recoveryPaths }) };
+    return { output: attemptOutput({ answer, branch: record.branch, commits, dirty, recoveryPaths: record.recoveryPaths }), changes: { commits, modified } };
   }
 
   private recordPath(stage: Pick<StageTask, 'id' | 'attempts'>): string {

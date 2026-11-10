@@ -45,7 +45,8 @@ const HeartbeatSchema = z.object({
     lines: z.array(z.object({ stream: z.enum(['stdout', 'stderr']), text: z.string().max(1_000_000) })).max(20_000).optional(),
   })).max(100),
 });
-const ResultSchema = z.object({ exitCode: z.number().int(), dirty: z.boolean().optional(), error: z.string().max(10_000).optional() });
+/** modified：未提交改动的已跟踪文件（只检验的测试阶段据此核对），旧版守护进程不带 */
+const ResultSchema = z.object({ exitCode: z.number().int(), dirty: z.boolean().optional(), modified: z.array(z.string().max(4_096)).max(1_000).optional(), error: z.string().max(10_000).optional() });
 /** 停止回执（PC-04）：确认容器停止后才发；未提交的文件保留在守护进程这边 */
 const StoppedSchema = z.object({
   controlVersion: z.number().int().positive(),

@@ -851,8 +851,9 @@ export class App {
       if (!decision && blockedItem) {
         const stage = item.stages.find(s => s.status === 'needs_attention' || s.status === 'failed');
         blocked = stage?.attentionReason ?? stage?.error ?? '这个任务在等人处理。';
-        controls = itemControls();
       }
+      // 有待定决定时也取核心给的控制：决定下方可直接停止任务
+      if (decision || blocked) controls = itemControls();
     } else if (selection?.kind === 'decision') {
       decision = this.decisions.find(d => `${d.kind}:${d.id}` === selection.key);
     }
@@ -864,7 +865,10 @@ export class App {
     ));
     const drawKey = cleared ? `cleared:${cleared[0]}` : key;
     const state = this.plates.get(key) ?? {};
-    const signature = `${drawKey}|${state.busy ? 1 : 0}|${state.error ?? ''}|${this.compact ? 1 : 0}|${more}|${blocked ?? ''}|${JSON.stringify(controls)}|${state.confirmStop ? 1 : 0}`;
+    // 决定下方停止区的状态按受阻控制的键记，与决定本身的状态分开；
+    // 决定的放行板只看「能否停止」，不随 Agent 可用性等其他控制变化重画，以免冲掉正在填写的说明
+    const stopState = decision && selection?.kind === 'task' ? this.plates.get(`control:${selection.id}`) ?? {} : undefined;
+    const signature = `${drawKey}|${state.busy ? 1 : 0}|${state.error ?? ''}|${this.compact ? 1 : 0}|${more}|${blocked ?? ''}|${decision ? (controls?.stop ? 'stop' : '') : JSON.stringify(controls)}|${state.confirmStop ? 1 : 0}|${stopState ? `${stopState.busy ? 1 : 0}${stopState.confirmStop ? 1 : 0}${stopState.error ?? ''}` : ''}`;
     if (signature === this.drawnPlate) return;
     this.drawnPlate = signature;
     this.root.querySelector('.pane')?.classList.toggle('has-plate', Boolean(cleared || decision || blocked));
@@ -876,7 +880,8 @@ export class App {
       slot.innerHTML = blocked ? blockedPlate(blocked, controls, state, this.compact) : '';
       return;
     }
-    slot.innerHTML = decision.kind === 'intake' ? intakePlate(decision, state, this.compact) : plate(decision, state, this.compact, more);
+    slot.innerHTML = decision.kind === 'intake' ? intakePlate(decision, state, this.compact)
+      : plate(decision, state, this.compact, more, stopState && { controls, state: stopState });
   }
 
   private paneIdle(): string {

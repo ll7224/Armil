@@ -69,11 +69,31 @@ export function clearedPlate(message: string): string {
   return `<section class="plate is-cleared" aria-live="polite"><p class="plate-title">${esc(message)}</p>${GREASE_STROKE}</section>`;
 }
 
+/** 停止工作项的后果说明，受阻放行板与决定下方的停止区共用 */
+const STOP_CONSEQUENCE = '停止后不能重试此任务。已推送、合并或触发的发布不会撤销；未合并的草稿 PR 将进入清理流程。';
+
+/**
+ * 决定下方的「停止工作项」：任务有待定决定时也能直接停止，不必绕道「拒绝」。
+ * 资格由核心的 controls.stop 给出；两步确认，确认时一并撤销待定的决定。
+ * 带 data-recovery，由 app.ts 的 controlTask 处理，与受阻放行板同一条路径。
+ * @param state 受阻控制的状态（键为 control:<任务>），不是这条决定的状态
+ */
+function stopSection(controls: WorkItemDetail['controls'], state: PlateState): string {
+  if (!controls?.stop) return '';
+  const disabled = state.busy ? ' disabled' : '';
+  const error = state.error ? `<p class="plate-error" role="alert">${esc(state.error)}</p>` : '';
+  return `<div class="plate-stop" data-recovery>${state.confirmStop
+    ? `<label class="plate-note"><span>停止说明（可选）</span><textarea name="note" rows="2"${disabled}>${esc(state.note ?? '')}</textarea></label>
+      <p class="plate-hint">${STOP_CONSEQUENCE}待定的决定一并撤销。</p>${error}
+      <div class="plate-actions"><button type="button" class="btn-grease" data-control="stop"${disabled}>确认停止工作项</button><button type="button" class="btn-plate" data-control="cancel-stop"${disabled}>返回</button></div>`
+    : `${error}<div class="plate-actions"><button type="button" class="btn-ghost" data-control="confirm-stop"${disabled}>不再推进？停止工作项</button></div>`}</div>`;
+}
+
 /** 受阻阶段的手动控制；资格由核心返回，紧凑模式只读。 */
 export function blockedPlate(reason: string, controls?: WorkItemDetail['controls'], state: PlateState = {}, compact = false): string {
   const disabled = state.busy ? ' disabled' : '';
   const actions = !compact && controls ? `<label class="plate-note"><span>处理说明（可选）</span><textarea name="note" rows="2"${disabled}>${esc(state.note ?? '')}</textarea></label>
-    ${state.confirmStop ? `<p class="plate-hint">停止后不能重试此任务。已推送、合并或触发的发布不会撤销；未合并的草稿 PR 将进入清理流程。</p>
+    ${state.confirmStop ? `<p class="plate-hint">${STOP_CONSEQUENCE}</p>
       <div class="plate-actions"><button type="button" class="btn-grease" data-control="stop"${disabled}>确认停止工作项</button><button type="button" class="btn-plate" data-control="cancel-stop"${disabled}>返回</button></div>`
       : `${controls.agents?.length ? `<label class="plate-note"><span>执行 Agent</span><select name="retryAgentId"${disabled}><option value="">自动选择</option>${controls.agents.map(agent => `<option value="${esc(agent.id)}"${agent.id === state.retryAgentId ? ' selected' : ''}${agent.reason ? ' disabled' : ''}>${esc(`${agent.role} (${agent.id}) · ${agent.engine} · ${agent.provider} / ${agent.model} · ${agent.connectionId ?? '项目上游'}${agent.reason ? `（${agent.reason}）` : ''}`)}</option>`).join('')}</select></label>` : ''}<div class="plate-actions"><button type="button" class="btn-grease" data-control="retry"${disabled || (!controls.retry ? ' disabled' : '')}>重试当前阶段</button><button type="button" class="btn-plate" data-control="confirm-stop"${disabled || (!controls.stop ? ' disabled' : '')}>停止工作项</button><button type="button" class="btn-plate" data-control="refresh"${disabled}>刷新条件</button></div>`}` : '';
   return `<section class="plate${compact ? ' is-readonly' : ''}" aria-live="polite" data-recovery>
@@ -102,7 +122,10 @@ function questionField(question: string, i: number, options: QuestionOptions | n
     <textarea name="answer-${i}" rows="1" placeholder="都不合适？自己填写（填了以这里为准）" aria-label="自己填写：${esc(question)}"${disabled}></textarea></li>`;
 }
 
-export function plate(decision: Decision, state: PlateState, compact: boolean, more: number): string {
+/**
+ * @param stop 任务详情里选中任务时传入：核心允许停止就在决定下方给出停止区（门禁自带「停止」时不重复）
+ */
+export function plate(decision: Decision, state: PlateState, compact: boolean, more: number, stop?: { controls: WorkItemDetail['controls']; state: PlateState }): string {
   const key = `${decision.kind}:${decision.id}`;
   const head = `<header class="plate-head">
     <h2 class="plate-title">${esc(decision.title)}</h2>
@@ -115,6 +138,7 @@ export function plate(decision: Decision, state: PlateState, compact: boolean, m
   }
   const disabled = state.busy ? ' disabled' : '';
   const error = state.error ? `<p class="plate-error" role="alert">${esc(state.error)}</p>` : '';
+  const stopHtml = stop && !(decision.kind === 'gate' && decision.actions.includes('stop')) ? stopSection(stop.controls, stop.state) : '';
   if (decision.kind === 'clarification') {
     // 主路径是讨论区：产品经理会继续追问或直接给出方案；逐条作答后重新分析作为备用
     return `<form class="plate" data-plate="${esc(key)}">${head}
@@ -124,7 +148,7 @@ export function plate(decision: Decision, state: PlateState, compact: boolean, m
       <details class="plate-fallback"><summary>逐条回答，让产品阶段重新分析</summary>
         <ol class="plate-questions">${decision.questions.map((question, i) => questionField(question, i, decision.options?.[i], disabled)).join('')}</ol>
         ${error}<div class="plate-actions"><button class="btn-plate" type="submit"${disabled}>提交回答</button></div>
-      </details>
+      </details>${stopHtml}
     </form>`;
   }
   const actions = decision.kind === 'gate' ? decision.actions
@@ -137,7 +161,7 @@ export function plate(decision: Decision, state: PlateState, compact: boolean, m
     <label class="plate-note"><span>说明</span><textarea name="note" rows="2" placeholder="可选；要求修改时必填，会交给 Agent"${disabled}></textarea></label>
     ${decision.kind === 'escalation' && decision.loopback ? '<p class="plate-hint">仅在回环路由已修复时标记误报；请填写原因。此操作不会授予网络权限。</p>' : ''}
     ${error}
-    <div class="plate-actions">${actions.map(action => `<button type="button" data-act="${action}" class="${action === 'approve' ? 'btn-grease' : 'btn-plate'}"${disabled}>${esc(label(action))}</button>`).join('')}</div>
+    <div class="plate-actions">${actions.map(action => `<button type="button" data-act="${action}" class="${action === 'approve' ? 'btn-grease' : 'btn-plate'}"${disabled}>${esc(label(action))}</button>`).join('')}</div>${stopHtml}
   </form>`;
 }
 

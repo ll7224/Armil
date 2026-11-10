@@ -22,10 +22,13 @@ const human = (by: unknown) => typeof by === 'string' && (by === 'admin' || by.s
 
 const categories: Record<'urge' | 'context' | 'approval' | 'intervention', Entry[]> = { urge: [], context: [], approval: [], intervention: [] };
 
+/** 已按标签计入的总协调消息 id：由它生成的追加要求（client_key 为 coordination:<消息 id>）不再重复计入 */
+const countedMessages = new Set<string>();
 // 总协调消息上的标签（PC-05）
 if (hasColumn('coordination_messages', 'label')) {
   for (const row of rows("SELECT id, label, label_source, created_at, body FROM coordination_messages WHERE role = 'admin' AND label IS NOT NULL AND created_at >= ?", since)) {
     const key = row.label === 'approval' ? 'approval' : row.label === 'other' ? undefined : row.label as keyof typeof categories;
+    if (key) countedMessages.add(String(row.id));
     if (key) categories[key].push({ source: `协调消息（${row.label_source === 'auto' ? '自动标注' : '你标注'}）`, id: String(row.id), at: String(row.created_at), detail: String(row.body).slice(0, 80) });
   }
 }
@@ -53,8 +56,9 @@ for (const row of rows("SELECT seq, created_at, payload FROM events WHERE type =
   if (human(payload.actor)) categories.intervention.push({ source: payload.action === 'retry' ? '重试受阻任务' : '停止任务', id: `事件 ${row.seq}`, at: String(row.created_at), detail: `${payload.workItemId}${payload.note ? `：${payload.note.slice(0, 60)}` : ''}` });
 }
 if (hasTable('work_item_instructions')) for (const row of rows("SELECT id, work_item_id, mode, body, actor, created_at, client_key FROM work_item_instructions WHERE created_at >= ?", since)) {
-  // 由关系自动追加的（relation:<id>）不是你的介入
-  if (human(row.actor) && !String(row.client_key).startsWith('relation:'))
+  // 由关系自动追加的（relation:<id>）不是你的介入；经总协调委托的已按那条消息计入
+  const key = String(row.client_key);
+  if (human(row.actor) && !key.startsWith('relation:') && !countedMessages.has(key.replace(/^coordination:/, '')))
     categories.intervention.push({ source: `追加要求（${row.mode === 'replan' ? '改变方案' : '补充约束'}）`, id: String(row.id), at: String(row.created_at), detail: String(row.body).slice(0, 80) });
 }
 
