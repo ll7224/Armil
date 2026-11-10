@@ -75,12 +75,18 @@ export class DockerContainerRunner implements ContainerRunner {
   async ensureStopped(attemptKey: string): Promise<void> {
     // 按尝试标签查：findByLabel 查询失败会抛错（state() 把失败当成不存在，不能用来确认停止）
     const labels = { 'agent-os.managed': 'true', 'agent-os.attempt': attemptKey };
+    const stopped = (state: string) => state === 'exited' || state === 'dead';
     for (const container of await this.docker.findByLabel(labels)) {
-      if (container.state === 'exited' || container.state === 'dead') continue;
+      if (stopped(container.state)) continue;
       const result = await this.docker.exec(container.state === 'created' ? ['rm', '--force', container.id] : ['kill', container.id]);
-      if (result.code !== 0) throw new Error(`无法终止容器 ${container.name}：${result.stderr.trim()}`);
+      if (result.code === 0) continue;
+      // 查询之后容器自己退出或被别处终止（例如作废时 run 的终止），kill 会报 is not running / No such container：
+      // 再查一次，已停止或已删除就不算失败，免得把已经停下的容器记成「停止未完成」
+      const now = (await this.docker.findByLabel(labels)).find(c => c.id === container.id);
+      if (!now || stopped(now.state)) continue;
+      throw new Error(`无法终止容器 ${container.name}：${result.stderr.trim()}`);
     }
-    if ((await this.docker.findByLabel(labels)).some(c => c.state !== 'exited' && c.state !== 'dead')) throw new Error('容器尚未停止');
+    if ((await this.docker.findByLabel(labels)).some(c => !stopped(c.state))) throw new Error('容器尚未停止');
   }
 
   async run(input: Parameters<ContainerRunner['run']>[0]): Promise<number> {
@@ -96,13 +102,19 @@ export class DockerContainerRunner implements ContainerRunner {
       ...(spec.codexSeccomp ? { securityOpts: [`seccomp=${CODEX_SECCOMP_PROFILE}`] } : {}),
     });
     const proc = this.docker.followLogs(name);
-    const onAbort = () => { proc.kill(); void this.docker.kill(name).then(() => this.docker.remove(name)); };
+    /** 作废时的终止与删除；run 等它结束再返回，停止回执的 ensureStopped 不会与它抢着 kill 同一个容器 */
+    let terminating: Promise<void> | undefined;
+    const onAbort = () => { proc.kill(); terminating = this.docker.kill(name).then(() => this.docker.remove(name)); };
     signal.addEventListener('abort', onAbort, { once: true });
     createInterface({ input: proc.stdout }).on('line', text => onLine({ stream: 'stdout', text }));
     createInterface({ input: proc.stderr }).on('line', text => onLine({ stream: 'stderr', text }));
     await new Promise<void>(resolve => proc.once('close', () => resolve()));
     signal.removeEventListener('abort', onAbort);
-    if (signal.aborted) throw new Error('尝试已作废，容器已终止');
+    if (signal.aborted) {
+      // 终止失败不在这里报：停止回执由 ensureStopped 按标签再确认
+      await terminating?.catch(() => undefined);
+      throw new Error('尝试已作废，容器已终止');
+    }
     const code = await this.docker.wait(name);
     await this.docker.remove(name);
     return code;

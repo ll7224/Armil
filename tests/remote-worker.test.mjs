@@ -1,6 +1,8 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
+import { EventEmitter } from 'node:events';
+import { PassThrough } from 'node:stream';
 import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { createServer, request } from 'node:http';
 import { tmpdir } from 'node:os';
@@ -678,6 +680,48 @@ test('tunnel: connecting to a proxy on a non-loopback host address uses a loopba
   assert.deepEqual(proxyConnectOptions('0.0.0.0', 7421), { host: '127.0.0.1', port: 7421 });
   assert.deepEqual(proxyConnectOptions('::', 7421), { host: '::1', port: 7421 });
   assert.deepEqual(proxyConnectOptions('localhost', 7421), { host: 'localhost', port: 7421 });
+});
+
+test('stopping a container that already stopped between the query and the kill is not a failure; one still running is', async () => {
+  // PC-06：作废先停掉了容器，停止回执再 kill 时 Docker 报 is not running，守护进程误记「停止未完成」
+  const states = [];
+  const docker = {
+    async findByLabel() { return [{ id: 'c1', name: 'aos-k', state: states.shift() ?? 'exited' }]; },
+    async exec() { return { code: 1, stdout: '', stderr: 'Error response from daemon: container c1 is not running' }; },
+  };
+  const runner = new DockerContainerRunner({ image: 'i', internalNetwork: 'n', modelPort: 1, egressPort: 2, docker });
+  states.push('running', 'exited');
+  await runner.ensureStopped('k');
+  const gone = new DockerContainerRunner({ image: 'i', internalNetwork: 'n', modelPort: 1, egressPort: 2,
+    docker: { ...docker, findByLabel: async () => (states.shift() === 'running' ? [{ id: 'c1', name: 'aos-k', state: 'running' }] : []) } });
+  states.push('running', 'gone', 'gone');
+  await gone.ensureStopped('k');
+  states.push('running', 'running');
+  await assert.rejects(runner.ensureStopped('k'), /无法终止容器 aos-k：.*is not running/);
+});
+
+test('a voided run returns only after its own kill and removal finished', async () => {
+  const calls = [];
+  let finishKill;
+  const proc = Object.assign(new EventEmitter(), { stdout: new PassThrough(), stderr: new PassThrough(), kill() { this.stdout.end(); this.stderr.end(); setImmediate(() => this.emit('close')); } });
+  const docker = {
+    async remove(name) { calls.push(`rm ${name}`); },
+    async runDetached() {},
+    followLogs() { return proc; },
+    kill(name) { calls.push(`kill ${name}`); return new Promise(resolve => { finishKill = resolve; }); },
+  };
+  const runner = new DockerContainerRunner({ image: 'i', internalNetwork: 'n', modelPort: 1, egressPort: 2, docker });
+  const abort = new AbortController();
+  const spec = { labels: {}, env: {}, command: ['true'], memory: '1g', cpus: '1' };
+  let settled = false;
+  const running = runner.run({ name: 'aos-k', spec, mirror: '/m', worktree: '/w', onLine() {}, signal: abort.signal }).catch(error => { settled = true; return error; });
+  await new Promise(resolve => setImmediate(resolve));
+  abort.abort();
+  await new Promise(resolve => setTimeout(resolve, 20));
+  assert.equal(settled, false, 'still waiting for docker kill');
+  finishKill();
+  assert.match((await running).message, /已作废/);
+  assert.deepEqual(calls, ['rm aos-k', 'kill aos-k', 'rm aos-k']);
 });
 
 test('daemon runs attempts with its own worker image, not the image name configured on the core', async () => {
