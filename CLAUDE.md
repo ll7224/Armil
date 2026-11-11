@@ -145,6 +145,7 @@
 
 - ESM only，Node 22+，pnpm
 - 凭证只放 .env（已 gitignore），绝不硬编码、绝不提交；任务中心配置里只写 `apiKeyEnv` 环境变量名
+- Worker 镜像里的 Claude Code 与 Codex 有意不固定版本（`latest`，2026-11-12 决定），各机器、各次构建的版本可能不同，且重建会复用缓存、不一定升级；排查 Worker 异常（尤其「本机正常、服务器异常」或重建镜像后出现的问题）时先核对两边的 CLI 版本，方法见 `docs/deployment.md`「Worker 镜像里的 CLI 版本」
 - 新的无人值守 Worker 不得使用 `--dangerously-skip-permissions` / `--yolo` / `--dangerously-bypass-approvals-and-sandbox`；执行边界由容器与核心代理保证
 - 任务中心价格表只填厂商官方单价，仅用于折算费用；模型调用只统计、不限额，不设预算、不因费用拦截（D21），费用失控由中转 Key 额度兜底
 - 话题隔离：一个飞书 Thread 绑定一个独立的 CLI 会话，保持上下文连贯

@@ -49,6 +49,24 @@ journalctl -u agent-os-core -f   # 首次启动会打印一次管理员令牌
 - `pnpm center:backup [--out <新目录> | --root <目录> --keep <份数>] [--with-data]`：数据库 `VACUUM INTO` 一致副本 + 完整性检查，写 `manifest.json`；`--with-data` 把执行资料（不含数据库与旧快照）打包，迁移时先停核心再用。备份文件 0600。
 - `pnpm center:migrate record | check-stopped | changes-since --at <时间>`：见下文。
 
+### Worker 镜像里的 CLI 版本（排查用）
+
+Worker 镜像里的 Claude Code 与 Codex 没有固定版本（Dockerfile 里是 `latest`，2026-11-12 决定暂不固定），只有 Gemini CLI 固定。所以：
+
+- **不同机器、不同时间构建的镜像，CLI 版本可能不同**。例如 2026-11-11 时，本机是 Claude Code 2.1.314 / Codex 0.166.0，服务器是 2.1.318 / 0.167.0。本机测试通过，不代表服务器上一样。
+- **重新构建不一定升级**：`latest` 这一层会被 Docker 构建缓存复用，镜像里是缓存建立那一刻的版本。要取当时的最新版，用 `pnpm center:worker-image --no-cache`。
+
+Worker 出现「本机正常、别处异常」，或升级、重建镜像后突然出现的问题时（事件解析不对、权限参数行为变了、多出外联、接管协议不认等），先核对版本：
+
+- 查看镜像里的版本与构建时间（核心主机与每台远端机器各查一次）：
+  ```bash
+  docker run --rm --entrypoint sh agent-os-worker:latest -c 'claude --version; codex --version; gemini --version'
+  docker image inspect agent-os-worker:latest --format '{{.Created}}'
+  ```
+- 查看某次尝试实际用的版本：Claude Code 写在该尝试日志开头的 init 事件里（`"claude_code_version"`）；Codex 与 Gemini CLI 的日志不记版本，只能按镜像查。
+- 怀疑是新版本引起的：用旧版本重建镜像对照，例如 `pnpm center:worker-image --build-arg CLAUDE_CODE_VERSION=2.1.314 --build-arg CODEX_VERSION=0.166.0`；需要的话再跑 `pnpm test` 的 Docker 测试与 `scripts/probes/pc07/run.sh` 对照。
+- 确认是版本问题后，在 CLAUDE.md 错题本记下版本号与现象。若决定固定版本，改 Dockerfile 里的 `ARG` 默认值。
+
 ## 从现有核心迁移
 
 1. **记录现状**（旧核心可以在运行）：`pnpm center:migrate record --out migrate-record.json`。记下运行版本与路径、数据库版本、活动任务与阶段、运行中的 Worker 容器、待决定事项、最新事件序号。

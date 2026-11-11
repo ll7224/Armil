@@ -8,6 +8,8 @@ RUN apt-get update \
   && rm -rf /var/lib/apt/lists/*
 
 # 版本固定在构建参数里，升级 CLI 时显式改这里并重建镜像
+# Claude Code 与 Codex 有意不固定版本（2026-11-12 决定），随构建取 latest。代价：不同机器、不同时间构建的镜像版本不同，
+# 而且 latest 的这一层会被构建缓存复用，重新构建不一定升级。排查 Worker 异常时先核对版本，见 docs/deployment.md「Worker 镜像里的 CLI 版本」。
 ARG CLAUDE_CODE_VERSION=latest
 ARG CODEX_VERSION=latest
 # Gemini CLI 固定版本：gemini/settings.json 按该版本的内置模型别名固定主模型与小模型，升级时须重新核对别名（见 tests/docker-worker.test.mjs）
