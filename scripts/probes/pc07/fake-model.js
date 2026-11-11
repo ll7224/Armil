@@ -1,0 +1,75 @@
+// PC-07 核实用的假模型：同时提供 Anthropic Messages、OpenAI Responses、Gemini streamGenerateContent。
+// 每个请求的路径与正文追加到 /work/requests.jsonl，供核对 CLI 实际发出的上下文。
+// 规则：最后一条用户输入含 RUN-TOOL 且还没有工具结果时，要求执行一次 `sleep 6; echo slept`（给运行中输入留时间）；
+// 其余情况回复一句带请求序号的文本。DELAY_MS 让每个回复晚一些结束。
+const http = require('http'); const fs = require('fs');
+const LOG = process.env.LOG || '/work/requests.jsonl';
+const DELAY = Number(process.env.DELAY_MS || 0);
+const CMD = process.env.TOOL_CMD || 'sleep 6; echo slept';
+let n = 0;
+const text = body => JSON.stringify(body);
+const has = (body, s) => text(body).includes(s);
+http.createServer((q, r) => {
+  let raw = ''; q.on('data', c => raw += c); q.on('end', () => {
+    const id = ++n; let body = {}; try { body = JSON.parse(raw); } catch {}
+    fs.appendFileSync(LOG, JSON.stringify({ id, method: q.method, url: q.url.split('?')[0], body }) + '\n');
+    const path = q.url.split('?')[0];
+    setTimeout(() => {
+      if (path.endsWith('/count_tokens')) { r.writeHead(200, { 'content-type': 'application/json' }); return r.end('{"input_tokens":1}'); }
+      if (path.includes('/v1/messages')) return anthropic(body, id, r);
+      if (path.includes('/responses')) return responses(body, id, r);
+      if (path.includes(':streamGenerateContent') || path.includes(':generateContent')) return gemini(body, id, r, path.includes('stream'));
+      r.writeHead(404); r.end();
+    }, DELAY);
+  });
+}).listen(9001, '127.0.0.1');
+
+function anthropic(body, id, r) {
+  const msgs = (body.messages || []).filter(m => m.role !== 'system'); const last = msgs[msgs.length - 1] || {};
+  const lastHasToolResult = Array.isArray(last.content) && last.content.some(c => c.type === 'tool_result');
+  const wantTool = !lastHasToolResult && has(last, 'RUN-TOOL') && (body.tools || []).some(t => t.name === 'Bash');
+  const sse = (type, data) => r.write(`event: ${type}\ndata: ${JSON.stringify({ type, ...data })}\n\n`);
+  r.writeHead(200, { 'content-type': 'text/event-stream' });
+  sse('message_start', { message: { id: `msg_${id}`, type: 'message', role: 'assistant', model: body.model, content: [], stop_reason: null, usage: { input_tokens: 1, output_tokens: 1 } } });
+  if (wantTool) {
+    sse('content_block_start', { index: 0, content_block: { type: 'tool_use', id: `toolu_${id}`, name: 'Bash', input: {} } });
+    sse('content_block_delta', { index: 0, delta: { type: 'input_json_delta', partial_json: JSON.stringify({ command: CMD, description: 'wait' }) } });
+    sse('content_block_stop', { index: 0 });
+    sse('message_delta', { delta: { stop_reason: 'tool_use' }, usage: { output_tokens: 1 } });
+  } else {
+    sse('content_block_start', { index: 0, content_block: { type: 'text', text: '' } });
+    sse('content_block_delta', { index: 0, delta: { type: 'text_delta', text: `ACK-${id}` } });
+    sse('content_block_stop', { index: 0 });
+    sse('message_delta', { delta: { stop_reason: 'end_turn' }, usage: { output_tokens: 1 } });
+  }
+  sse('message_stop', {}); r.end();
+}
+
+function responses(body, id, r) {
+  const input = body.input || []; const last = input[input.length - 1] || {};
+  const wantTool = last.type !== 'function_call_output' && last.type !== 'custom_tool_call_output' && has(last, 'RUN-TOOL');
+  const sse = (type, data) => r.write(`event: ${type}\ndata: ${JSON.stringify({ type, ...data })}\n\n`);
+  const usage = { input_tokens: 1, input_tokens_details: { cached_tokens: 0 }, output_tokens: 1, output_tokens_details: { reasoning_tokens: 0 }, total_tokens: 2 };
+  r.writeHead(200, { 'content-type': 'text/event-stream' });
+  sse('response.created', { response: { id: `r${id}` } });
+  const tool = (body.tools || []).find(t => ['shell', 'exec_command', 'shell_command'].includes(t.name));
+  if (wantTool && tool) {
+    const args = tool.name === 'exec_command' ? { cmd: CMD } : tool.name === 'shell_command' ? { command: CMD } : { command: ['bash', '-lc', CMD] };
+    sse('response.output_item.done', { output_index: 0, item: { id: `fc${id}`, type: 'function_call', call_id: `call_${id}`, name: tool.name, arguments: JSON.stringify(args), status: 'completed' } });
+  } else {
+    sse('response.output_item.done', { output_index: 0, item: { id: `m${id}`, type: 'message', role: 'assistant', status: 'completed', content: [{ type: 'output_text', text: `ACK-${id}`, annotations: [] }] } });
+  }
+  sse('response.completed', { response: { id: `r${id}`, usage } }); r.end();
+}
+
+function gemini(body, id, r, stream) {
+  const contents = body.contents || []; const last = contents[contents.length - 1] || {};
+  const lastIsToolResult = (last.parts || []).some(p => p.functionResponse);
+  const tool = process.env.GEMINI_TOOL || 'run_shell_command';
+  const wantTool = !lastIsToolResult && has(last, 'RUN-TOOL') && text(body.tools || []).includes(tool);
+  const args = tool === 'web_fetch' ? { prompt: 'summarize https://example.com' } : { command: CMD };
+  const parts = wantTool ? [{ functionCall: { name: tool, args } }] : [{ text: `ACK-${id}` }];
+  const chunk = { candidates: [{ content: { role: 'model', parts }, finishReason: 'STOP' }], usageMetadata: { promptTokenCount: 1, candidatesTokenCount: 1, totalTokenCount: 2 } };
+  if (stream) { r.writeHead(200, { 'content-type': 'text/event-stream' }); r.end(`data: ${JSON.stringify(chunk)}\r\n\r\n`); }
+  else { r.writeHead(200, { 'content-type': 'application/json' }); r.end(JSON.stringify(chunk)); }
+}
