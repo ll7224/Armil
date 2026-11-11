@@ -73,9 +73,76 @@ PC-07 要让人从偃师进入执行会话、接手后再交还协调器。动�
 - 多个客户端同时连同一个 app-server 时的行为（PC-07 只允许一个控制方，核心应是唯一客户端）。
 - Codex `turn/interrupt` 没有单独实测（`turn/steer` 与审批已实测）。
 
+## 原型：容器输入通道与会话保存
+
+针对上面第 2、3 条约束做了原型（`scripts/probes/pc07/relay/`），三个引擎都走通。
+
+### 输入通道：容器内转发进程 + 控制目录里的文件
+
+先试了 Docker 自带的做法：容器带 `-i` 启动，核心用 `docker attach` 写 stdin。attach 进程被强杀后容器 stdin 不关、下一次 attach 还能写，但 attach 在自己的 stdin 关闭后不退出、普通终止信号也停不下，而且核心无法知道一条输入是否已送到 CLI，重启时只能猜（可能丢，也可能重复）。不采用。
+
+采用的做法：
+
+- **容器内**：`agent-os-relay.cjs <控制目录> -- <CLI 命令>` 作为入口启动 CLI。CLI 的 stdout / stderr 原样透传，`docker logs` 与现有解析器不变；stdin 由它写。
+- **控制目录**（挂进容器的 `/agent-os/control`）：
+  - 核心把每条输入写成 `inbox/<序号>.json`（先写临时文件再改名，原子出现）。
+  - 转发进程按序号逐条写进 CLI 的 stdin，写入完成后把已送达的最大序号写进 `ack.json`。
+  - `inbox/close` 表示送完已有输入后关闭 stdin。
+  - `state.json` 记录 CLI 进程与退出码。
+  - 只用轮询（100ms），不用文件事件：Docker Desktop 的挂载目录上文件事件不可靠，远端机器也一样。
+- **核心一侧**（`inbox.cjs`）：状态都在文件里，核心重启后新建实例即可从文件恢复序号与送达情况。一个控制目录同时只能有一个写入方，这正好对应 PC-07「唯一控制权」。JSON-RPC 的请求 id 直接用输入序号，重启前后不会撞号。
+- **核心重启后恢复状态**：原生会话标识（Codex 线程 id、Gemini 会话 id）与正在进行的一轮 id 从 `docker logs` 里的协议输出读出，不需要核心事先记在内存里。
+
+### 会话保存：按工作项挂各 CLI 的目录
+
+只挂各自的目录，不挂整个家目录：
+
+- Claude Code：`~/.claude`（不需要家目录根下的 `~/.claude.json`）；
+- Codex：`~/.codex`；
+- Gemini CLI：`~/.gemini`。
+
+镜像的家目录里原本没有这些目录，挂载不会盖掉任何配置。Gemini CLI 会在 `~/.gemini` 写一份用户级 `settings.json`；系统级设置（`/etc/gemini-cli`）优先级更高，不受影响。
+
+Gemini CLI 换工作目录恢复：只改 `projects.json` 的映射不行，它会核对 `tmp/<名字>/.project_root` 里记的原目录，对不上就另建项目。原型的做法是启动新容器前，按它的结构给新目录建好项目（映射 + `.project_root` + `chats/`），把这个会话的记录复制过去。这依赖 Gemini CLI 的内部目录结构，升级后可能失效；另一种做法是让 Gemini 的尝试固定容器内的工作目录。
+
+### 验证结果
+
+`node scripts/probes/pc07/relay/proto.cjs <claude|codex|gemini>`：像核心一样 `docker run -d`（不带 `-i`）启动，全部断网、用假模型。流程如下：
+
+1. 「核心 1」（独立进程）写第一条输入，看到 CLI 开始执行工具后直接退出，模拟崩溃；
+2. 「核心 2」（新进程）只凭控制目录与 `docker logs` 接手，趁工具还在跑追加输入，等这一轮结束后正常关闭；
+3. 新容器（新的控制目录、不同的工作目录）挂同一个会话目录恢复会话，再问一轮。
+
+| 核对项 | 本机（Docker Desktop） | 服务器（Linux，uid 992，目录 0700） |
+|---|---|---|
+| 核心 1 退出后 CLI 仍在运行 | 三者 ✅ | Claude Code、Gemini CLI ✅ |
+| 核心 2 从文件接着发：送达序号连续、没有重复 | 三者 ✅ | Claude Code、Gemini CLI ✅ |
+| 关闭输入后 CLI 正常退出（退出码 0） | 三者 ✅ | Claude Code、Gemini CLI ✅ |
+| 核心 2 从日志读出原生会话标识 | 三者 ✅ | Claude Code、Gemini CLI ✅ |
+| 追加输入只出现一次（Claude Code、Codex 并入当前一轮；Gemini CLI 打断后重开） | 三者 ✅ | Claude Code、Gemini CLI ✅ |
+| 新容器、不同工作目录恢复会话，请求带上一轮内容 | 三者 ✅ | Claude Code、Gemini CLI ✅ |
+
+输入从写入到送达 26～54ms（本机，最后一条输入）。
+
+### 发现的另一个问题：服务器上 Codex 的沙箱起不来
+
+服务器上 Codex 的原型在第一步就停住：Codex 收到了全部输入，但没有执行命令。单独运行 `codex sandbox`（带 Worker 的 seccomp 规则）报 `bwrap: Failed to make / slave: Permission denied`。
+
+服务器是 Ubuntu 26.04，`kernel.apparmor_restrict_unprivileged_userns = 1`。推测是 Docker 默认的 AppArmor 规则挡住了 bwrap 的挂载操作；本机的 Docker Desktop 没有 AppArmor，所以没暴露。这意味着 **Codex Worker 在这台服务器上执行不了任何命令**。PC-06 用的 Agent 全是 Claude Code，所以没有发现。
+
+用 `apparmor=unconfined` 诊断的命令被权限检查拒绝，没有执行。根因与修法要单独处理：不能用 `seccomp=unconfined`、`--sandbox danger-full-access` 这类放宽边界的做法（见 CLAUDE.md 约定）。可能的方向是为 Codex 容器写一个只放行 bwrap 所需挂载的 AppArmor 规则。它和 PC-07 无关，但会影响在 Linux 服务器上使用 Codex Agent。
+
+### 原型没有覆盖的
+
+- 远端机器：核心经心跳把输入交给守护进程，守护进程写进它本地的控制目录、在心跳里带回送达序号。文件协议可以直接对应过去，但没有实现。
+- 真实核心：原型是独立脚本，没有接进 `DockerStageExecutor`、调度器与租约；没有处理一次尝试中途被作废时的控制目录清理。
+- 会话目录的保留期、清理与磁盘占用；会话记录里敏感内容的处理。
+- 真实模型下的行为。
+
 ## 下一步要定的
 
-- 容器输入通道的做法，以及核心重启、远端机器下的接回方式（先做一个原型验证）。
-- 会话目录的保存位置、权限与保留期。
+- 输入通道已按原型选定（转发进程 + 控制目录文件），远端机器的接回方式待实现时设计。
+- 会话目录的保存位置、保留期与清理；Gemini CLI 换目录恢复用「复制会话记录」还是「固定工作目录」。
+- 服务器上 Codex 沙箱起不来的问题，是否单独开 Issue 处理。
 - Gemini CLI 是否在第一版接管里支持，还是先只支持 Claude Code 与 Codex。
 - Codex 采用 experimental 的 app-server，还是退一步只用 `exec resume`（不支持运行中输入）。
