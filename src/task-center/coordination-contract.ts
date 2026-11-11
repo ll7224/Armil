@@ -33,6 +33,8 @@ export interface CoordinationMessage extends z.infer<typeof CoordinationMessageI
   status: 'queued' | 'processing' | 'replied' | 'failed'; actor: string; error?: string; createdAt: string;
   /** 介入标签：auto 由协调动作推断，admin 由管理员标注；没有标签不代表无关 */
   label?: CoordinationLabel; labelSource?: 'auto' | 'admin';
+  /** 回复对应的原消息（#151）：只在两者之间隔着管理员的其他消息时给出 */
+  replyTo?: { messageId: string; createdAt: string; excerpt: string };
 }
 
 /** 后台跟进（PC-05）：关联任务失败或待人处理时，协调 Agent 只读地给出原因、证据与推荐 */

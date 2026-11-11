@@ -184,6 +184,48 @@ test('a plan replaced from another entry shows as superseded, not rejected; repl
  assert.deepEqual(h.service.history(h.c.id).plans.map(p=>[p.version,p.status,p.supersededBy]),[[1,'superseded',2],[2,'superseded',3]]);
 });
 
+test('retrying an earlier failed message shows the model what happened since, and marks which message the reply answers (#151)',async t=>{
+ // #151 的例子：消息 1「修复登录」失败；消息 2 说先别做登录了，消息 3 问进度；之后重试消息 1
+ const inputs=[];let failFirst=true;let h;h=fixture(t,async r=>{
+  const input=JSON.parse(r.messages[0].text);inputs.push({input,system:r.system});
+  if(input.currentMessage==='修复登录'&&failFirst){failFirst=false;throw new Error('上游 502');}
+  if(input.currentMessage==='修复登录'){
+   if((input.laterMessages??[]).some(x=>x.body.includes('先别做登录了')))return '这是对你较早那条「修复登录」的回复：你之后说先别做登录了，所以这次不派工。';
+   await r.execute('publish',publish);return '已派工';
+  }
+  return input.currentMessage==='先别做登录了'?'好的，登录先放着':'目前没有进行中的任务';});
+ h.service.start();
+ const first=h.post('修复登录','delegate');await h.service.idle();
+ assert.equal(h.service.history(h.c.id).messages[0].status,'failed');
+ h.post('先别做登录了','discuss');await h.service.idle();
+ h.post('看看进度','discuss');await h.service.idle();
+ h.service.retry(h.c.id,first.id);await h.service.idle();
+
+ assert.equal(h.store.listWorkItems('a').length,0,'the cancelled work is not dispatched');
+ const retried=inputs.at(-1);
+ assert.deepEqual(retried.input.laterMessages.map(x=>[x.role,x.body]),[['admin','先别做登录了'],['agent','好的，登录先放着'],['admin','看看进度'],['agent','目前没有进行中的任务']]);
+ assert.deepEqual(retried.input.history,[],'history still only holds what came before the retried message');
+ assert.match(retried.system,/对一条较早失败消息的重试/);assert.match(retried.system,/以后来的决定为准/);
+ // 回复在对话末尾，标出回复的是哪条；紧挨着原消息的回复不标
+ const messages=h.service.history(h.c.id).messages;
+ const reply=messages.at(-1);
+ assert.equal(reply.role,'agent');
+ assert.deepEqual([reply.replyTo.messageId,reply.replyTo.excerpt],[first.id,'修复登录']);
+ assert.ok(messages.filter(m=>m.role==='agent').slice(0,-1).every(m=>!m.replyTo));
+ assert.ok(CoordinationSnapshotSchema.safeParse(h.service.history(h.c.id)).success);
+});
+
+test('retrying the only failed message with nothing after it behaves as before (#151)',async t=>{
+ const inputs=[];let fail=true;let h;h=fixture(t,async r=>{inputs.push(JSON.parse(r.messages[0].text));if(fail){fail=false;throw new Error('上游 502');}return '好的';});
+ h.service.start();
+ const m=h.post('讨论一下登录','discuss');await h.service.idle();
+ h.service.retry(h.c.id,m.id);await h.service.idle();
+ assert.equal('laterMessages' in inputs.at(-1),false);
+ const messages=h.service.history(h.c.id).messages;
+ assert.deepEqual(messages.map(x=>[x.role,x.status]),[['admin','replied'],['agent','replied']]);
+ assert.equal(messages[1].replyTo,undefined);
+});
+
 test('internal result keys cannot collide with administrator-supplied client keys',async t=>{
  const h=fixture(t);const m=h.post('first','discuss');h.post('second','discuss',`reply:${m.id}`);h.service.start();await h.service.idle();
  assert.equal(h.service.history(h.c.id).messages.filter(m=>m.role==='agent').length,2);

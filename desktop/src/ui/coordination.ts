@@ -6,6 +6,20 @@ import { esc } from './dom.js';
  * 协调运行状态（PC-05）：是否暂停（暂停只停协调，不停任务中心与 Worker）、正在处理、排队数量、失败的跟进（可重试）。
  * 旧核心没有状态接口时返回空串。
  */
+const clockOf = (at: string) => new Date(at).toLocaleTimeString('zh-CN', { hour: '2-digit', minute: '2-digit' });
+
+/** 回复对应较早的消息时（#151），在回复上标出回的是哪一条；核心只在中间隔着你的其他消息时给出 */
+export function replyToHtml(m: Pick<CoordinationMessage, 'replyTo'>): string {
+  return m.replyTo ? `<p class="coordination-reply-to">↳ 回复你 ${esc(clockOf(m.replyTo.createdAt))} 的消息「${esc(m.replyTo.excerpt)}」</p>` : '';
+}
+
+/** 失败消息之后已经有新的对话时，说明重试会怎么处理（#151） */
+export function retryHintHtml(m: Pick<CoordinationMessage, 'seq'>, messages: Array<Pick<CoordinationMessage, 'seq'>>): string {
+  return messages.some(other => other.seq > m.seq)
+    ? '<p class="setup-note">之后已有新的对话。重试时协调 Agent 会一并看到之后的内容，以后来的决定为准；回复显示在对话末尾，并标明回复的是这条消息。</p>'
+    : '';
+}
+
 /**
  * 关联区里的项目方案：按核心给出的实际状态逐条显示；旧核心不返回 plans 时沿用原来的提示。
  */
@@ -135,7 +149,7 @@ export class CoordinationUi {
   private renderLog() {
     const log=this.pane?.querySelector<HTMLElement>('[data-coordination-log]');if(!log||!this.data)return;
     const status={queued:'已收到 · 排队中',processing:'正在处理',replied:'已处理',failed:'处理失败'};
-    log.innerHTML=`${this.data.nextBefore?'<button type="button" class="btn-ghost" data-coordination-older>加载更早消息</button>':''}${followupSummary(this.followups)?`<p class="setup-note">${esc(followupSummary(this.followups))}</p>`:''}${this.data.messages.map(m=>`<article class="coordination-message${isFollowupMessage(m)?' is-followup':''}"><div class="coordination-meta"><strong>${m.role==='admin'?'你':m.role==='system'?'任务中心':isFollowupMessage(m)?'协调 Agent · 跟进':'协调 Agent'}</strong><span>${m.role==='admin'?status[m.status]:new Date(m.createdAt).toLocaleTimeString('zh-CN',{hour:'2-digit',minute:'2-digit'})}</span></div><div class="coordination-body">${esc(isFollowupMessage(m)?m.body.slice('【跟进】'.length):m.body)}</div>${labelSelectHtml(m)}${m.status==='failed'&&m.error?`<p class="form-error">${esc(m.error)}</p><button type="button" class="btn-ghost" data-coordination-retry="${esc(m.id)}">重试本条消息</button>`:''}</article>`).join('')||'<p class="empty-text">对话已就绪。可以先讨论安排，或选择“委托任务”开始一件工作。</p>'}<div class="coordination-linked">${this.data.workItems.map(w=>`<button type="button" class="setup-row" data-coordination-task="${esc(w.id)}"><span class="setup-row-name">${esc(w.title)}</span><span class="setup-row-detail">${({pending:'待开始',running:'执行中',needs_attention:'待我决定',completed:'已完成',failed:'已失败'} as Record<string,string>)[w.status]}</span></button>`).join('')}${linkedPlansHtml(this.data)}</div>`;
+    log.innerHTML=`${this.data.nextBefore?'<button type="button" class="btn-ghost" data-coordination-older>加载更早消息</button>':''}${followupSummary(this.followups)?`<p class="setup-note">${esc(followupSummary(this.followups))}</p>`:''}${this.data.messages.map(m=>`<article class="coordination-message${isFollowupMessage(m)?' is-followup':''}"><div class="coordination-meta"><strong>${m.role==='admin'?'你':m.role==='system'?'任务中心':isFollowupMessage(m)?'协调 Agent · 跟进':'协调 Agent'}</strong><span>${m.role==='admin'?status[m.status]:new Date(m.createdAt).toLocaleTimeString('zh-CN',{hour:'2-digit',minute:'2-digit'})}</span></div>${replyToHtml(m)}<div class="coordination-body">${esc(isFollowupMessage(m)?m.body.slice('【跟进】'.length):m.body)}</div>${labelSelectHtml(m)}${m.status==='failed'&&m.error?`<p class="form-error">${esc(m.error)}</p>${retryHintHtml(m,this.data?.messages??[])}<button type="button" class="btn-ghost" data-coordination-retry="${esc(m.id)}">重试本条消息</button>`:''}</article>`).join('')||'<p class="empty-text">对话已就绪。可以先讨论安排，或选择“委托任务”开始一件工作。</p>'}<div class="coordination-linked">${this.data.workItems.map(w=>`<button type="button" class="setup-row" data-coordination-task="${esc(w.id)}"><span class="setup-row-name">${esc(w.title)}</span><span class="setup-row-detail">${({pending:'待开始',running:'执行中',needs_attention:'待我决定',completed:'已完成',failed:'已失败'} as Record<string,string>)[w.status]}</span></button>`).join('')}${linkedPlansHtml(this.data)}</div>`;
     log.querySelectorAll<HTMLElement>('[data-coordination-task]').forEach(b=>b.addEventListener('click',()=>this.openTask(b.dataset.coordinationTask!)));
     log.querySelectorAll<HTMLSelectElement>('[data-coordination-label]').forEach(select=>select.addEventListener('change',async()=>{
       try{await this.client.coordinationLabel(this.id!,select.dataset.coordinationLabel!,(select.value||null) as CoordinationLabel|null);await this.refresh();}
