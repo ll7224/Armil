@@ -16,7 +16,7 @@
 - `pnpm build`（TypeScript 编译）
 - `pnpm probe:cli`（CLI 事件流解析与时间线探针）
 - `pnpm acceptance:preflight` / `acceptance:fault` / `acceptance:audit`（首期端到端验收：前置条件自检、在指定节点杀核心或容器、事后核对重复推送 / 发布与双重认领；手册见 `docs/acceptance/2026-10-23-first-phase.md`；PC-06 起 `fault` 增加纠正 / 协调动作 / 远端停止的节点，`audit` 增加纠正、远端停止回执与协调动作幂等的核对）
-- `scripts/probes/pc07/run.sh [镜像]`（PC-07 / #148：在 Worker 镜像里用假模型、断网核实三个 CLI 的运行中输入、工具审批、中断与跨容器恢复；CLI 升级后重跑，结论见 `docs/superpowers/specs/2026-11-11-pc07-cli-takeover-verification.md`）
+- `scripts/probes/pc07/run.sh [镜像]`（PC-07 / #148：在 Worker 镜像里用假模型、断网核实三个 CLI 的运行中输入、工具审批、中断与跨容器恢复；CLI 升级后重跑，结论见 `docs/superpowers/specs/2026-11-11-pc07-cli-takeover-verification.md`）；`node scripts/probes/pc07/relay/proto.cjs <claude|codex|gemini> [镜像]`（容器输入通道 + 会话保存的原型：容器内 `agent-os-relay.cjs` 按控制目录里的序号文件写 CLI stdin 并记回执，模拟核心崩溃后由新进程接手，再在新容器里恢复会话）
 - `pnpm acceptance:interventions`（介入记录：催办、人工转述、必要审批、失败介入的次数与出处，另报协调调用开销；只读）
 - `pnpm center:health` / `center:backup` / `center:migrate`（运维：分开报告核心健康 / 任务进展 / 待人工决定；数据库一致性备份；迁移的记录、确认停写与切换后变化清单；systemd 单元在 `deploy/systemd/`，说明见 `docs/deployment.md`，PC-06 验收手册见 `docs/acceptance/pc06-runbook.md`）
 
