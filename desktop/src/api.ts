@@ -51,8 +51,12 @@ export class CoreClient {
   coordinationIndex(): Promise<import('./coordination.js').CoordinationIndex> { return this.request('/api/v1/coordination/conversations'); }
   coordinationCreate(input: Omit<import('./coordination.js').CoordinationConversation,'id'|'createdAt'>): Promise<import('./coordination.js').CoordinationConversation> { return this.request('/api/v1/coordination/conversations',{method:'POST',body:JSON.stringify(input)}); }
   coordinationHistory(id:string,before?:number): Promise<import('./coordination.js').CoordinationSnapshot> { return this.request(`/api/v1/coordination/conversations/${encodeURIComponent(id)}/messages${before?`?before=${before}`:''}`); }
-  coordinationPost(id:string,input:{body:string;clientKey:string;intent:'discuss'|'delegate'}): Promise<import('./coordination.js').CoordinationMessage> { return this.request(`/api/v1/coordination/conversations/${encodeURIComponent(id)}/messages`,{method:'POST',body:JSON.stringify(input)}); }
+  coordinationPost(id:string,input:{body:string;clientKey:string;intent?:'discuss'|'delegate';scope?:string|null}): Promise<import('./coordination.js').CoordinationMessage> { return this.request(`/api/v1/coordination/conversations/${encodeURIComponent(id)}/messages`,{method:'POST',body:JSON.stringify(input)}); }
   /** 协调的运行状态（PC-05）：是否暂停、正在处理、排队与失败的输入 */
+  /** 取得（必要时创建）总管对话（大厅 L3） */
+  coordinationMain(): Promise<import('./coordination.js').CoordinationConversation> { return this.request('/api/v1/coordination/main',{method:'POST',body:'{}'}); }
+  /** 确认或作废总管的提议 */
+  coordinationProposal(id:string,decision:'confirm'|'decline'): Promise<import('./coordination.js').CoordinationProposal> { return this.request(`/api/v1/coordination/proposals/${encodeURIComponent(id)}/${decision}`,{method:'POST',body:'{}'}); }
   coordinationStatus(): Promise<import('./coordination.js').CoordinationStatus> { return this.request('/api/v1/coordination/status'); }
   coordinationPause(reason?:string): Promise<import('./coordination.js').CoordinationStatus> { return this.request('/api/v1/coordination/pause',{method:'POST',body:JSON.stringify(reason?{reason}:{})}); }
   coordinationResume(): Promise<import('./coordination.js').CoordinationStatus> { return this.request('/api/v1/coordination/resume',{method:'POST',body:'{}'}); }

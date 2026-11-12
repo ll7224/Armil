@@ -3,13 +3,14 @@
  *
  * - 管理员令牌：只存 macOS 钥匙串（经 Tauri 命令调用 Rust 的 keyring），绝不写入 localStorage 或文件；
  * - 核心地址：不是机密，存 localStorage，下次打开自动填好；
- * - 明暗偏好：同样不是机密，也存 localStorage（本地存储只在这个文件里使用，测试据此守住令牌不落盘）。
+ * - 明暗偏好与「上次在场」时刻：同样不是机密，也存 localStorage（本地存储只在这个文件里使用，测试据此守住令牌不落盘）。
  * 在普通浏览器里调试时（没有 Tauri），令牌只留在内存，关掉页面即丢失。
  */
 import { invoke } from '@tauri-apps/api/core';
 
 const URL_KEY = 'agent-os.coreUrl';
 const THEME_KEY = 'agent-os.theme';
+const SEEN_KEY = 'agent-os.lastSeen';
 
 /** 是否运行在 Tauri 应用里 */
 export function inTauri(): boolean {
@@ -51,6 +52,24 @@ export function rememberTheme(theme: 'system' | 'light' | 'dark'): void {
     else localStorage.setItem(THEME_KEY, theme);
   } catch {
     // 存不下时只是下次打开回到跟随系统
+  }
+}
+
+/** 上次在场（偃师在前台）的时刻，「你离开期间」从这里算起；按核心地址区分，读不到时为空 */
+export function savedLastSeen(coreUrl: string): string | undefined {
+  try {
+    const value = localStorage.getItem(`${SEEN_KEY}:${coreUrl}`);
+    return value && !Number.isNaN(Date.parse(value)) ? value : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+export function rememberLastSeen(coreUrl: string, at: string): void {
+  try {
+    localStorage.setItem(`${SEEN_KEY}:${coreUrl}`, at);
+  } catch {
+    // 存不下时只是下次不显示「你离开期间」
   }
 }
 

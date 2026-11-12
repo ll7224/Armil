@@ -249,12 +249,15 @@ code, kbd, .mono { font-family: var(--mono); font-size: 12px; }
 .coordination-content fieldset { border: 1px solid var(--grid-strong); border-radius: 4px; padding: 8px 10px; }
 .coordination-content .coordination-check { display: flex; align-items: center; gap: 6px; font-size: 13.5px; color: var(--ink); }
 [data-coordination-log] { flex: 1; padding: 10px 0; display: grid; gap: 4px; align-content: start; }
-[data-coordination-compose] { position: sticky; bottom: 0; background: var(--panel); border-top: 1px solid var(--grid-strong); padding: 10px 0 13.5px; }
+[data-coordination-compose] { flex: none; background: var(--panel); border-top: 1px solid var(--grid-strong); padding: 10px 16px 13.5px; display: grid; gap: 6px; }
+[data-coordination-compose] label { font-size: 12px; color: var(--ink-3); }
+[data-coordination-compose] textarea { width: 100%; resize: none; min-height: 54px; border: 1px solid var(--grid-strong); border-radius: 4px; padding: 7px 10px; background: var(--field); color: var(--ink); }
+[data-coordination-compose] textarea:focus { outline: none; border-color: var(--run); }
 .coordination-send { display: flex; gap: 8px; justify-content: space-between; align-items: center; }
 .coordination-send select { width: auto !important; font-size: 12px; padding: 4px 8px !important; }
 .coordination-message { padding: 8px 0; border-bottom: 1px solid var(--grid); }
 .coordination-message.is-followup { border-left: 2px solid var(--grid-strong); padding-left: 10px; }
-.coordination-meta { display: flex; justify-content: space-between; gap: 10px; color: var(--ink-3); font-size: 12px; margin-bottom: 2px; }
+.coordination-meta { display: flex; align-items: baseline; gap: 8px; color: var(--ink-3); font-size: 12px; margin-bottom: 2px; }
 .coordination-meta strong { font-size: 12px; font-weight: 600; color: var(--ink-2); }
 .coordination-body { white-space: pre-wrap; overflow-wrap: anywhere; line-height: 1.6; }
 .coordination-reply-to { margin: 2px 0; font-size: 12px; color: var(--ink-3); }
@@ -264,6 +267,34 @@ code, kbd, .mono { font-family: var(--mono); font-size: 12px; }
 .coordination-plan { font-size: 12px; color: var(--ink-2); }
 .coordination-plan.tone-pending { color: var(--stop); font-weight: 600; }
 .coordination-plan.tone-muted { color: var(--ink-3); }
+
+/* 总管（大厅 L3）：你离开期间、范围、提议卡 */
+.side-away { padding: 0 16px 8px; }
+.handover { border-top: 2px solid var(--ink); border-bottom: 1px solid var(--grid-strong); padding: 8px 0 10px; display: grid; gap: 6px; }
+.handover-head { display: flex; align-items: baseline; gap: 8px; }
+.handover-head b { font-weight: 650; }
+.handover-head .btn-ghost { margin-left: auto; font-size: 12px; padding: 2px 6px; }
+.handover ol { margin: 0; padding-left: 18px; list-style: decimal; display: grid; gap: 3px; color: var(--ink-2); }
+.coordination-links { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 12px; font-size: 12px; }
+.coordination-links:empty { display: none; }
+.coordination-history { display: inline-flex; align-items: center; gap: 6px; color: var(--ink-3); }
+.coordination-history select { background: var(--field); border: 1px solid var(--grid-strong); border-radius: 4px; padding: 2px 6px; font-size: 12px; max-width: 160px; }
+.link { border: 0; background: none; padding: 0; color: var(--run); text-decoration: underline; text-underline-offset: 3px; font: inherit; }
+.coordination-message.role-admin .coordination-meta strong, .coordination-message.role-admin .coordination-body { color: var(--run); }
+.coordination-message.role-system .coordination-body { font-size: 12px; color: var(--ink-2); }
+.coordination-meta time { font-weight: 500; }
+.coordination-scope-tag { font-size: 11px; padding: 0 5px; border: 1px solid var(--grid-strong); border-radius: 3px; color: var(--ink-3); }
+.proposal { margin: 4px 0 8px 0; padding: 10px 12px; border: 1px solid var(--grid-strong); border-left: 3px solid var(--ink); border-radius: 4px; background: var(--paper); display: grid; gap: 6px; }
+.proposal-kind { font-size: 12px; color: var(--ink-3); }
+.proposal-summary { white-space: pre-wrap; overflow-wrap: anywhere; }
+.proposal-acts { display: flex; gap: 6px; }
+.proposal-state { font-size: 12px; color: var(--ink-2); }
+.proposal-state.is-failed { color: var(--ink); font-weight: 600; }
+.proposal.is-declined, .proposal.is-failed { border-left-color: var(--done); }
+.proposal.is-declined .proposal-summary { color: var(--ink-3); text-decoration: line-through; text-decoration-thickness: 1px; }
+.proposal.is-confirmed { border-left-color: var(--run); }
+.coordination-linked summary { cursor: pointer; font-size: 12px; color: var(--ink-3); }
+.coordination-content.is-history { padding: 12px 18px 20px; overflow: visible; }
 
 /* ───────────── 抽屉：任务详情、新建、项目对话、配置 ───────────── */
 
@@ -293,7 +324,7 @@ code, kbd, .mono { font-family: var(--mono); font-size: 12px; }
 .status-needs_attention { color: var(--stop); }
 .status-running { color: var(--run); }
 .status-completed, .status-failed { color: var(--ink-2); }
-.sheet-tools { display: flex; align-items: center; gap: 10px; margin-top: 10px; }
+.sheet-tools { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; margin-top: 10px; }
 .sheet-tools-note { font-size: 12px; color: var(--ink-2); }
 
 /* 阶段表 */

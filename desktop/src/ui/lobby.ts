@@ -65,7 +65,7 @@ function projectScope(projects: ProjectSummary[], selected?: string): string {
 
 /**
  * 进度：有进度图时画进度图（按时间展开）；核心还没有进度接口时退回阶段行——每一行是一个阶段，任务停在哪一行就列在哪一行。
- * @param projectId 只看某个项目时，额外给出和产品经理讨论这个项目的入口
+ * @param projectId 只看某个项目时传入（项目对话从总管的范围进入）
  * @param graph 进度图的 HTML（见 progress-graph.ts）
  */
 export function progressHtml(lanes: Lane[], projects: ProjectSummary[], projectId?: string, graph?: string): string {
@@ -76,9 +76,8 @@ export function progressHtml(lanes: Lane[], projects: ProjectSummary[], projectI
         <i class="sig" aria-hidden="true"></i><span class="cs n">${esc(callsign(entry.item.id))}</span><span class="state">${esc(entry.text)}</span><span class="t">${esc(entry.item.title)}</span>
       </button></li>`).join('')}${lane.more ? `<li class="lane-more">还有 ${lane.more} 个，按 ⌘K 搜索</li>` : ''}${!lane.entries.length && !lane.more ? '<li class="lane-empty" aria-hidden="true"></li>' : ''}</ul>
     </div>`).join('');
-  const discuss = projectId ? `<button type="button" class="btn-line" data-project-chat="${esc(projectId)}">和产品经理讨论这个项目</button>` : '';
   return `<section class="progress" aria-labelledby="progress-title">
-    <div class="desk-head"><h2 id="progress-title">进度<span class="sub">${graph ? '每条线是一个任务：竖线是很快通过的阶段，横线是停在某个阶段；红色段在等你处理（最近 7 天）。点一条线看详情。' : '每一行是一个阶段；红色在等你处理，蓝色正在执行，灰色已结束（最近 7 天）。点一个任务看详情。'}</span></h2>${discuss}</div>
+    <div class="desk-head"><h2 id="progress-title">进度<span class="sub">${graph ? '每条线是一个任务：竖线是很快通过的阶段，横线是停在某个阶段；红色段在等你处理（最近 7 天）。点一条线看详情。' : '每一行是一个阶段；红色在等你处理，蓝色正在执行，灰色已结束（最近 7 天）。点一个任务看详情。'}</span></h2></div>
     ${projectScope(projects, projectId)}
     ${total ? graph ?? `<div class="lanes">${rows}</div>` : `<div class="empty"><p class="empty-title">${projectId ? '这个项目最近没有任务' : '还没有任务'}</p><p class="empty-text">新建一个任务，或者在右边对总管说要做什么。明确的小需求会直接派给研发 Agent。</p><button type="button" class="btn-ink" data-new>${ICONS.plus}<span>新建任务</span></button></div>`}
   </section>`;

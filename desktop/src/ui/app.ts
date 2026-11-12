@@ -9,14 +9,14 @@
  * 渲染按区域进行：顶栏、桌面（大厅或设置）、抽屉各自重画；抽屉里的决定区（放行板）只在它代表的决定或状态变化时才重画，
  * 正在填写的回答和说明不会被实时更新冲掉。
  */
-import { CoordinationUi } from './coordination.js';
+import { CoordinationUi, historyHtml } from './coordination.js';
 import { ConnectionDiagnosticsUi, readConnectionForm } from '../connection-diagnostics.js';
 import { CoreClient, type PendingDecisions } from '../api.js';
 import { invoke } from '@tauri-apps/api/core';
 import type { Board } from '../board.js';
 import { decisionWorkItem, toDecisions, type Decision } from '../decisions.js';
-import { deleteToken, inTauri, rememberTheme, savedTheme } from '../credentials.js';
-import { lanes, mergeInOrder, orderGroups, startOfToday, topCounts, waitingCount, type OrderGroup, type OrderKey } from '../lobby.js';
+import { deleteToken, inTauri, rememberLastSeen, rememberTheme, savedLastSeen, savedTheme } from '../credentials.js';
+import { AWAY_MIN_MS, awaySummary, lanes, mergeInOrder, orderGroups, startOfToday, topCounts, waitingCount, type OrderGroup, type OrderKey } from '../lobby.js';
 import { LiveBoard, type ConnectionState } from '../live-board.js';
 import { buildTimeline, type TimelineEntry } from '../timeline.js';
 import type { BoardItem, Conversation, GateAction, LocalCli, TaskEvent, ModelProvider, ProgressSnapshot, ProjectSummary, ProjectUsage, PublishAgentOptions, UsageOverview, SetupAgent, SetupChange, SetupSnapshot, WorkItemDetail, JoinCode, Machines } from '../types.js';
@@ -26,7 +26,7 @@ import { agentChoiceHtml, readAgentChoice } from '../agent-choice.js';
 import { blockedPlate, clearedPlate, instructionSection, intakePlate, looseSheet, plate, relationSection, STATUS_NAMES, taskSheet, type InstructionFormState, type PlateState, type RelationFormState } from './detail.js';
 import { relationRequest } from '../relations.js';
 import { INSTRUCTION_STATUS_LABELS, newInstructionDraft } from '../instructions.js';
-import { callsign, esc } from './dom.js';
+import { callsign, clock, esc } from './dom.js';
 import { ICONS } from './icons.js';
 import { usagePanel } from './usage.js';
 import { ordersHtml, progressHtml, settingsHtml, taskRow, topBar, type BatchState, type SettingsTab, type Theme } from './lobby.js';
@@ -44,6 +44,8 @@ import { affectedAgents, agentDraftForConnection, engineDraft, localImport, mode
 type View = 'lobby' | 'settings';
 /** 抽屉里打开的东西；没有时抽屉收起 */
 type Selection = { kind: 'task'; id: string } | { kind: 'decision'; key: string } | { kind: 'new' }
+  /** 只读的历史协调对话 */
+  | { kind: 'history'; id: string }
   | { kind: 'project'; id: string }
   | { kind: 'setup'; section: SetupKind; id?: string; draft?: SetupDraft }
   /** 远端机器（D24）：id 为空表示添加机器 */
@@ -84,6 +86,8 @@ export class App {
   /** 本机当天 0 点起的用量：顶栏的「今日花费」 */
   private todayUsage?: UsageOverview;
   private connection: ConnectionState = { kind: 'connecting' };
+  /** 你离开期间：从上次在场的时刻算起；看过（点「知道了」）后清空 */
+  private awaySince?: string;
   /** 进度图的数据（最近 7 天）；核心没有进度接口（旧核心）时为空，进度退回阶段行 */
   private progress?: ProgressSnapshot;
   private view: View = 'lobby';
@@ -142,7 +146,7 @@ export class App {
 
   constructor(private readonly client: CoreClient, mount: HTMLElement, private readonly onSignOut: (message?: string) => void) {
     this.root = mount;
-    this.coordination = new CoordinationUi(client, id => this.focusTask(id), () => undefined);
+    this.coordination = new CoordinationUi(client, id => this.focusTask(id), id => this.select({ kind: 'history', id }), id => this.projectName(id), id => this.select({ kind: 'project', id }));
     this.connectionDiagnostics = new ConnectionDiagnosticsUi(client, () => this.setupData?.pricing ?? []);
   }
 
@@ -164,11 +168,27 @@ export class App {
     const head = this.root.querySelector<HTMLElement>('.side-head');
     const body = this.root.querySelector<HTMLElement>('.side-body');
     if (head && body) { this.coordination.mount(head, body); void this.coordination.refresh(); }
-    this.clockTimer = setInterval(() => { this.renderTop(); if (this.view === 'lobby') this.renderDesk(); }, 60_000);
+    // 你离开期间：上次在场的时刻；之后在前台时每分钟记一次，切到后台时再记一次
+    this.awaySince = savedLastSeen(this.client.baseUrl);
+    this.markSeen();
+    document.addEventListener('visibilitychange', this.onVisibility);
+    this.clockTimer = setInterval(() => { this.renderTop(); if (this.view === 'lobby') this.renderDesk(); this.markSeen(); }, 60_000);
     this.renderAll();
   }
 
+  /** 回到前台：从上次在场算「你离开期间」；切到后台：记下此刻 */
+  private readonly onVisibility = () => {
+    if (document.visibilityState === 'visible') { this.awaySince = savedLastSeen(this.client.baseUrl) ?? this.awaySince; this.renderAway(); }
+    this.markSeen(true);
+  };
+
+  /** 在前台时记下「上次在场」；force 用于切到后台的那一刻 */
+  private markSeen(force = false): void {
+    if (force || document.visibilityState === 'visible') rememberLastSeen(this.client.baseUrl, new Date().toISOString());
+  }
+
   stop(): void {
+    document.removeEventListener('visibilitychange', this.onVisibility);
     this.connectionDiagnostics.cancelAll();
     this.coordination.detach();
     this.live?.stop();
@@ -408,6 +428,7 @@ export class App {
       else this.reviewsError = `项目方案与巡检待审事项未能读取：${(reviews.reason as Error).message}。请确认核心已更新；原任务审批仍可使用。`;
       this.decisions = toDecisions(this.pending, this.board, id => this.projectName(id));
       this.renderTop();
+      this.renderAway();
       this.renderDesk();
       if (this.selection?.kind === 'decision') this.renderPane();
       this.renderPlate();
@@ -547,7 +568,8 @@ export class App {
       <main class="main">
         <section class="desk" tabindex="-1" aria-label="大厅"></section>
         <aside class="side" aria-label="总管">
-          <header class="side-title"><h2>总管</h2><span class="side-note">讨论安排、委托任务、接收结果</span></header>
+          <header class="side-title"><h2>总管</h2><span class="side-note">统筹全部项目，分发工作、汇总进展</span></header>
+          <div class="side-away" hidden></div>
           <div class="side-head"></div>
           <div class="side-body"></div>
         </aside>
@@ -586,6 +608,18 @@ export class App {
       connection: { kind: state.kind, text, title: state.kind === 'reconnecting' ? state.reason : this.client.baseUrl },
     });
     this.root.querySelector('.lobby')?.classList.toggle('is-offline', state.kind === 'reconnecting');
+  }
+
+  /** 你离开期间：离开超过 10 分钟且有变化时，在总管上方列出；确定性的列表，不经过模型 */
+  private renderAway(): void {
+    const slot = this.root.querySelector<HTMLElement>('.side-away');
+    if (!slot) return;
+    const since = this.awaySince;
+    const lines = since && Date.now() - Date.parse(since) >= AWAY_MIN_MS ? awaySummary(this.board, this.decisions, this.reviews, since, callsign) : [];
+    const changed = slot.hidden !== !lines.length;
+    slot.hidden = !lines.length;
+    slot.innerHTML = lines.length ? `<div class="handover"><div class="handover-head"><b>你离开期间</b><span class="setup-note">${esc(clock(since!))} 起</span><button type="button" class="btn-ghost" data-away-dismiss>知道了</button></div><ol>${lines.map(line => `<li>${esc(line)}</li>`).join('')}</ol></div>` : '';
+    if (changed) this.coordination.scrollToEnd();
   }
 
   /** 桌面：大厅（进度 + 等你处理）或设置页 */
@@ -645,11 +679,11 @@ export class App {
     pane.hidden = !open;
     scrim.hidden = !open;
     const selection = this.selection;
-    const label = !selection ? '' : selection.kind === 'task' ? '任务详情' : selection.kind === 'new' ? '新建任务' : selection.kind === 'project' ? '项目对话'
+    const label = !selection ? '' : selection.kind === 'task' ? '任务详情' : selection.kind === 'new' ? '新建任务' : selection.kind === 'project' ? '项目对话' : selection.kind === 'history' ? '历史对话'
       : selection.kind === 'setup' ? '接入配置' : selection.kind === 'machine' ? '远端机器' : '待处理事项';
     const head = pane.querySelector<HTMLElement>('.drawer-label');
     if (head) head.textContent = label;
-    pane.classList.toggle('is-wide', selection?.kind === 'project');
+    pane.classList.toggle('is-wide', selection?.kind === 'project' || selection?.kind === 'history');
   }
 
   private renderPane(): void {
@@ -664,6 +698,16 @@ export class App {
       scroll.innerHTML = '';
       this.renderPlate();
       return;
+    }
+    if (selection.kind === 'history') {
+      const id = selection.id;
+      if (!scroll.querySelector(`[data-history="${CSS.escape(id)}"]`)) {
+        scroll.innerHTML = `<div data-history="${esc(id)}"><div class="empty"><p class="empty-title">正在读取…</p></div></div>`;
+        void historyHtml(this.client, id, projectId => this.projectName(projectId))
+          .then(html => html, error => `<div class="empty"><p class="empty-title">打不开这条对话</p><p class="empty-text">${esc((error as Error).message)}</p></div>`)
+          .then(html => { const box = scroll.querySelector<HTMLElement>(`[data-history="${CSS.escape(id)}"]`); if (box && this.selection?.kind === 'history' && this.selection.id === id) box.innerHTML = html; });
+      }
+      this.renderPlate(); return;
     }
     if (selection.kind === 'project') {
       const id = `project:${selection.id}`;
@@ -1038,6 +1082,18 @@ export class App {
     const target = event.target as HTMLElement;
     const hit = <T extends HTMLElement>(selector: string) => target.closest<T>(selector);
     if (hit('[data-close]')) return this.closeDrawer();
+    if (hit('[data-away-dismiss]')) { this.awaySince = undefined; return this.renderAway(); }
+    const handOff = hit('[data-hand-off]');
+    if (handOff) {
+      const item = this.board.items.get(handOff.dataset.handOff!) ?? this.details.get(handOff.dataset.handOff!)?.detail;
+      if (!item) return;
+      this.closeDrawer();
+      this.root.querySelector('.side')?.scrollIntoView({ behavior: matchMedia('(prefers-reduced-motion: reduce)').matches ? 'auto' : 'smooth', block: 'nearest' });
+      return this.coordination.handOff(item.projectId, item.id);
+    }
+    // 历史对话（抽屉里）里的关联任务；总管面板里的由 CoordinationUi 自己处理
+    const historyTask = hit('.pane [data-coordination-task]');
+    if (historyTask) return this.select({ kind: 'task', id: historyTask.dataset.coordinationTask! });
     if (hit('[data-scroll-orders]')) {
       if (this.view !== 'lobby') this.setView('lobby');
       this.root.querySelector('#orders')?.scrollIntoView({ behavior: matchMedia('(prefers-reduced-motion: reduce)').matches ? 'auto' : 'smooth', block: 'start' });
@@ -1095,8 +1151,6 @@ export class App {
     if (archiveConfirm) return this.archiveBay(archiveConfirm.dataset.archiveConfirm as BoardItem['status'], archiveConfirm);
     const archiveOne = hit<HTMLButtonElement>('[data-archive]');
     if (archiveOne) return this.archiveFromSheet(archiveOne);
-    const projectChat = hit('[data-project-chat]');
-    if (projectChat) return this.select({kind:'project',id:projectChat.dataset.projectChat!});
     const suggestionDecision=hit<HTMLButtonElement>('[data-suggestions-decision]');
     if(suggestionDecision && this.selection?.kind==='project') {
       this.rememberEditor();const projectId=this.selection.id,id=`project:${projectId}`,editor=this.editors.get(id),ids=[...editor.selected];

@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { existsSync, readFileSync } from 'node:fs';
 import { fromSnapshot } from '../desktop/src/board.ts';
 import { mergeReady, toDecisions } from '../desktop/src/decisions.ts';
-import { duration, laneEntry, laneOf, lanes, LANE_LIMIT, mergeInOrder, orderGroups, SERIF_TEXT, startOfToday, topCounts, waitingCount } from '../desktop/src/lobby.ts';
+import { awaySummary, duration, laneEntry, laneOf, lanes, LANE_LIMIT, mergeInOrder, orderGroups, SERIF_TEXT, startOfToday, topCounts, waitingCount } from '../desktop/src/lobby.ts';
 import { ordersHtml, progressHtml, topBar } from '../desktop/src/ui/lobby.ts';
 
 const NOW = Date.parse('2026-11-12T10:00:00.000Z');
@@ -159,4 +159,30 @@ test('bundled fonts exist and the serif subset covers every serif label', () => 
   const subset = readFileSync('desktop/src/fonts/serif-text.txt', 'utf8');
   const missing = [...new Set(SERIF_TEXT)].filter(char => !subset.includes(char));
   assert.deepEqual(missing, [], '改了衬线文字后运行 pnpm desktop:fonts 重新生成子集');
+});
+
+test('while you were away: what finished, what now waits for you, failures and escalations, all from the board', () => {
+  const since = ago(120);
+  const items = [
+    item({ id: 'done1', title: '加 /echo', status: 'completed', updatedAt: ago(30) }),
+    item({ id: 'old', title: '旧的', status: 'completed', updatedAt: ago(500) }),
+    item({ id: 'bad', title: '迁移', status: 'failed', updatedAt: ago(20) }),
+    item({ id: 'stopped', title: '停掉的', status: 'failed', stoppedAt: ago(10), updatedAt: ago(10) }),
+    item({ id: 'w1', status: 'needs_attention' }),
+  ];
+  const decisions = [
+    gate({ id: 'g1', workItemId: 'w1', createdAt: ago(60) }),
+    { kind: 'escalation', id: 'e1', workItemId: 'w1', workItemTitle: '任务', title: '越界', body: '', loopback: false, createdAt: ago(40) },
+    gate({ id: 'g0', workItemId: 'w1', createdAt: ago(300) }),
+    { kind: 'candidate', id: 'k', projectId: 'p', title: '建议区', body: '', url: 'u', score: 50, createdAt: ago(5) },
+  ];
+  const plans = [{ id: 'plan', projectId: 'p', version: 1, status: 'pending', tasks: [], createdAt: ago(50) }];
+  assert.deepEqual(awaySummary(board(items), decisions, { plans }, since, id => id.toUpperCase()), [
+    '完成了 1 个任务：DONE1「加 /echo」。',
+    '新出现 3 件等你处理的事（合并 1、方案 1、越界 1）。',
+    '1 个任务失败：BAD「迁移」。',
+  ]);
+  assert.deepEqual(awaySummary(board([item({ id: 'x', status: 'completed', updatedAt: ago(5) })]), [], { plans: [] }, since, id => id),
+    ['完成了 1 个任务：x「任务」。', '没有新的等你处理的事。', '没有失败的任务，没有越界请求。']);
+  assert.deepEqual(awaySummary(board(items), [], { plans: [] }, ago(1), id => id), [], 'nothing happened: no block');
 });
