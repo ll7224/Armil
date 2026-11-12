@@ -5,6 +5,7 @@
  * 红色只给需要你决定的事与对应按钮。数据整理在 ../lobby.ts，这里只负责拼 HTML。
  */
 import type { BatchResult, Lane, OrderGroup, OrderKey } from '../lobby.js';
+import type { CoordinationAdvice } from '../coordination.js';
 import { duration } from '../lobby.js';
 import type { BoardItem, ProjectSummary, UsageOverview } from '../types.js';
 import { callsign, clock, esc, usd } from './dom.js';
@@ -93,9 +94,21 @@ export interface BatchState {
   labels: Map<string, string>;
 }
 
+/**
+ * 总管对这一组的建议：一句话写在标题下（替换固定说明），依据在逐个看时列出；
+ * 组里的事项变了时注明「总管还没看过最新版本」；还在写、写失败也照实说。
+ */
+function adviceLine(group: OrderGroup, advice: CoordinationAdvice | undefined): string {
+  if (!advice) return esc(group.sub);
+  if (advice.status === 'failed' && !advice.text) return `${esc(group.sub)}<span class="advice-note">总管的建议没写成：${esc(advice.error ?? '')} <button type="button" class="link" data-advice-retry="${advice.group}">重试</button></span>`;
+  if (!advice.text) return `${esc(group.sub)}<span class="advice-note">总管正在看…</span>`;
+  return `<span class="advice">总管：${esc(advice.text)}</span>${advice.fresh ? '' : '<span class="advice-note">总管还没看过最新版本</span>'}`;
+}
+
 /** 一组里逐个列出的事 */
-function orderDetail(group: OrderGroup, batch: BatchState | undefined, now: number): string {
-  return `<ol class="detail">${group.entries.map(entry => {
+function orderDetail(group: OrderGroup, batch: BatchState | undefined, now: number, advice?: CoordinationAdvice): string {
+  const basis = advice?.text && advice.basis?.length ? `<ul class="advice-basis">${advice.basis.map(line => `<li>${esc(line)}</li>`).join('')}</ul>` : '';
+  return `${basis}<ol class="detail">${group.entries.map(entry => {
     const result = entry.gateId ? batch?.results.get(entry.gateId) : undefined;
     const outcome = result ? `<span class="outcome${result.ok ? ' is-ok' : ' is-error'}">${result.ok ? '已批准，等合并结果' : `没有批准：${esc(result.error ?? '')}`}</span>` : '';
     return `<li><button type="button" data-open="${esc(entry.open)}"><span class="n">${esc(entry.label)}</span><span class="d-title">${esc(entry.title)}<small>${esc(entry.note)}</small></span><span class="w n">${esc(duration(entry.createdAt, now))}</span></button>${outcome}</li>`;
@@ -103,7 +116,7 @@ function orderDetail(group: OrderGroup, batch: BatchState | undefined, now: numb
 }
 
 /** 一组：要做什么、涉及的任务、最久已等、主操作与「逐个看」 */
-function orderRow(group: OrderGroup, expanded: boolean, batch: BatchState | undefined, now: number): string {
+function orderRow(group: OrderGroup, expanded: boolean, batch: BatchState | undefined, now: number, advice?: CoordinationAdvice): string {
   const mine = batch?.key === group.key ? batch : undefined;
   const open = expanded || Boolean(mine);
   const labels = group.entries.slice(0, 6).map(entry => `<span>${esc(entry.label)}</span>`).join('') + (group.entries.length > 6 ? `<span>等 ${group.entries.length} 个</span>` : '');
@@ -114,11 +127,11 @@ function orderRow(group: OrderGroup, expanded: boolean, batch: BatchState | unde
     : '';
   return `<article class="order${group.low ? ' is-low' : ''}" data-order="${group.key}">
     <i class="lamp${group.low ? ' ok' : ''}" aria-hidden="true"></i>
-    <div class="what">${esc(group.title)}<small>${esc(group.sub)}</small></div>
+    <div class="what">${esc(group.title)}<small>${adviceLine(group, advice)}</small></div>
     <div class="trains n">${labels}</div>
     <div class="waited"><span class="n">${esc(duration(group.oldest, now))}</span><small>最久已等</small></div>
     <div class="acts">${primary}<button type="button" class="btn-line" data-order-toggle="${group.key}" aria-expanded="${open}">${open ? '收起' : '逐个看'}</button></div>
-    ${open ? orderDetail(group, mine, now) : ''}
+    ${open ? orderDetail(group, mine, now, advice) : ''}
   </article>`;
 }
 
@@ -127,16 +140,17 @@ function orderRow(group: OrderGroup, expanded: boolean, batch: BatchState | unde
  * @param notice 上一次成组合并的结果说明
  * @param running 正在推进的任务数，没有等你处理的事时说明
  */
-export function ordersHtml(groups: OrderGroup[], expanded: Set<OrderKey>, batch: BatchState | undefined, notice: { message: string; error?: boolean } | undefined, running: number, now: number, reviewsError?: string): string {
+export function ordersHtml(groups: OrderGroup[], expanded: Set<OrderKey>, batch: BatchState | undefined, notice: { message: string; error?: boolean } | undefined, running: number, now: number, reviewsError?: string,
+  advice: Map<string, CoordinationAdvice> = new Map()): string {
   const urgent = groups.filter(group => !group.low);
   const low = groups.filter(group => group.low);
   const lowCount = low.reduce((sum, group) => sum + group.entries.length, 0);
   const clear = urgent.length ? '' : `<p class="all-clear"><i class="lamp ok" aria-hidden="true"></i>没有等你处理的事。${running ? `${running} 个任务正在推进，有需要你决定的事会出现在这里，飞书也会通知你。` : ''}</p>`;
   return `<section class="orders-wrap" id="orders" aria-labelledby="orders-title">
-    <div class="desk-head"><h2 id="orders-title">等你处理<span class="sub">同一类事合成一行；成组处理按顺序逐个调用，任何一个变了只有它被拒</span></h2></div>
+    <div class="desk-head"><h2 id="orders-title">等你处理<span class="sub">同一类事合成一行，总管的建议写在每行下面；成组处理按顺序逐个调用，任何一个变了只有它被拒</span></h2></div>
     ${notice ? `<p class="orders-notice${notice.error ? ' is-error' : ''}" role="status">${esc(notice.message)}</p>` : ''}
     ${reviewsError ? `<p class="orders-notice is-error" role="status">${esc(reviewsError)}</p>` : ''}
-    <div class="orders">${urgent.map(group => orderRow(group, expanded.has(group.key), batch, now)).join('')}${clear}</div>
+    <div class="orders">${urgent.map(group => orderRow(group, expanded.has(group.key), batch, now, advice.get(group.key))).join('')}${clear}</div>
     ${low.length ? `<details class="orders-low"${low.some(group => expanded.has(group.key)) ? ' open' : ''}><summary>其他 ${lowCount} 条：${esc(low.map(group => group.title).join('、'))}</summary><div class="orders">${low.map(group => orderRow(group, expanded.has(group.key), batch, now)).join('')}</div></details>` : ''}
   </section>`;
 }

@@ -60,6 +60,27 @@ export interface CoordinationFollowup {
   status: 'queued' | 'processing' | 'done' | 'failed' | 'merged'; error?: string; createdAt: string; updatedAt: string;
 }
 
+/** 处理建议的分组，与偃师「等你处理」的行一致 */
+export const ADVICE_GROUPS = ['merge-ready', 'merge', 'release', 'plan', 'clarification', 'escalation'] as const;
+export type AdviceGroup = typeof ADVICE_GROUPS[number];
+
+/**
+ * 总管对一组待决定事项的处理建议（大厅 L4）：只是建议，任何决定仍由管理员在原入口作出。
+ * fresh 为 false 表示组里的事项或版本在建议写好之后变了（「总管还没看过最新版本」）。
+ */
+export interface CoordinationAdvice {
+  group: AdviceGroup;
+  /** 组里当前的事项（对象键：gate:<id>:<版本>、escalation:<id>、clarification:<id>:<版本>、plan:<id>:<版本>） */
+  objects: string[];
+  status: 'queued' | 'processing' | 'done' | 'failed';
+  fresh: boolean;
+  /** 一句话建议与依据（最近一次写好的） */
+  text?: string; basis?: string[];
+  /** 建议的处理顺序（合并组为门禁 id） */
+  order?: string[];
+  error?: string; updatedAt: string;
+}
+
 /** 协调的运行状态：是否暂停、正在处理什么、排队与失败的输入 */
 export interface CoordinationStatus {
   paused?: { at: string; by: string; reason?: string };

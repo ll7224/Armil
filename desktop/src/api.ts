@@ -53,6 +53,9 @@ export class CoreClient {
   coordinationHistory(id:string,before?:number): Promise<import('./coordination.js').CoordinationSnapshot> { return this.request(`/api/v1/coordination/conversations/${encodeURIComponent(id)}/messages${before?`?before=${before}`:''}`); }
   coordinationPost(id:string,input:{body:string;clientKey:string;intent?:'discuss'|'delegate';scope?:string|null}): Promise<import('./coordination.js').CoordinationMessage> { return this.request(`/api/v1/coordination/conversations/${encodeURIComponent(id)}/messages`,{method:'POST',body:JSON.stringify(input)}); }
   /** 协调的运行状态（PC-05）：是否暂停、正在处理、排队与失败的输入 */
+  /** 总管对每组待决定事项的处理建议（大厅 L4） */
+  coordinationAdvice(): Promise<{advice:import('./coordination.js').CoordinationAdvice[]}> { return this.request('/api/v1/coordination/advice'); }
+  coordinationRetryAdvice(group:string): Promise<{ok:boolean}> { return this.request(`/api/v1/coordination/advice/${encodeURIComponent(group)}/retry`,{method:'POST',body:'{}'}); }
   /** 取得（必要时创建）总管对话（大厅 L3） */
   coordinationMain(): Promise<import('./coordination.js').CoordinationConversation> { return this.request('/api/v1/coordination/main',{method:'POST',body:'{}'}); }
   /** 确认或作废总管的提议 */

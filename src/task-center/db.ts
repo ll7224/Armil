@@ -1063,6 +1063,22 @@ export const MIGRATIONS: ReadonlyArray<{ version: number; sql: string }> = [
       );
       CREATE INDEX coordination_proposals_conversation ON coordination_proposals (conversation_id, created_at);
   ` },
+  // 偃师大厅 L4：总管对每组待决定事项的处理建议。version 是组内对象及其版本的摘要，
+  // advised_version 是已写好的建议所对应的版本；两者不同即「总管还没看过最新版本」
+  { version: 40, sql: `
+      CREATE TABLE coordination_advice (
+        group_key TEXT PRIMARY KEY CHECK (group_key IN ('merge-ready', 'merge', 'release', 'plan', 'clarification', 'escalation')),
+        version TEXT NOT NULL,
+        objects TEXT NOT NULL,
+        status TEXT NOT NULL CHECK (status IN ('queued', 'processing', 'done', 'failed')),
+        advised_version TEXT,
+        text TEXT,
+        basis TEXT,
+        ordering TEXT,
+        error TEXT,
+        updated_at TEXT NOT NULL
+      );
+  ` },
 ];
 
 /** 当前代码期望的结构版本 */

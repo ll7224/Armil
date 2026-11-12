@@ -684,6 +684,16 @@ export const CoordinationProposalSchema = z.object({
   error:z.string().optional().describe('确认时业务校验不通过的原因'),
   createdAt:z.string(), decidedAt:z.string().optional(), decidedBy:z.string().optional(),
 }).meta({id:'CoordinationProposal'});
+/** 总管对一组待决定事项的处理建议（大厅 L4）：只是建议，决定仍由管理员在原入口作出 */
+export const CoordinationAdviceSchema = z.object({
+  group:z.enum(['merge-ready','merge','release','plan','clarification','escalation']),
+  objects:z.array(z.string()).describe('组里当前的事项（对象键，含版本）'),
+  status:z.enum(['queued','processing','done','failed']),
+  fresh:z.boolean().describe('false：组里的事项或版本在建议写好之后变了，总管还没看过最新版本'),
+  text:z.string().optional().describe('一句话建议'), basis:z.array(z.string()).optional().describe('依据'),
+  order:z.array(z.string()).optional().describe('建议的处理顺序（合并组为门禁 id）'),
+  error:z.string().optional(), updatedAt:z.string(),
+}).meta({id:'CoordinationAdvice'});
 export const CoordinationIndexSchema = z.object({
   mainId:z.string().optional().describe('总管对话（常驻、覆盖协调 Agent 获准的全部项目）；其余对话是只读的历史对话'),
   conversations:z.array(CoordinationConversationSchema),
@@ -703,7 +713,7 @@ export const CoordinationSnapshotSchema = z.object({
 }).meta({id:'CoordinationSnapshot'});
 /** 写入 components.schemas 的全部结构，顺序即文档中的顺序 */
 const SCHEMAS = [
-  CoordinationIndexSchema, CoordinationSnapshotSchema, CoordinationProposalSchema, CoordinationFollowupSchema, CoordinationStatusSchema, CoordinationConversationSchema, CoordinationCreateSchema, CoordinationPostSchema, CoordinationMessageSchema,
+  CoordinationIndexSchema, CoordinationSnapshotSchema, CoordinationProposalSchema, CoordinationAdviceSchema, CoordinationFollowupSchema, CoordinationStatusSchema, CoordinationConversationSchema, CoordinationCreateSchema, CoordinationPostSchema, CoordinationMessageSchema,
   ConnectionDiagnosticsSchema, ConnectionDiagnosticsResultSchema, SetupChangeSchema, SetupSnapshotSchema, RepositoryCheckSchema, RepositoryCheckResultSchema,
   DiscussionMessageSchema, DiscussionSchema, DiscussionPostSchema, ProjectDiscussionMessageSchema, ProjectDiscussionSchema,ProjectPlanSchema,ProjectPlanDecisionSchema,ProjectSuggestionSchema,ProjectInspectionSchema,ProjectSuggestionsDecisionSchema,ProjectReviewsSchema,ProjectSuggestionsSchema,
   WorkItemControlSchema, WorkItemControlsSchema, WorkItemInstructionInputSchema, WorkItemInstructionSchema, WorkItemInstructionDecisionSchema, WorkItemRelationInputSchema, WorkItemRelationSchema, WorkItemRelationDecisionSchema, WorkItemRelationRemoveSchema, PublishAgentOptionsSchema, ErrorSchema, NewWorkItemSchema, WorkItemSchema, StageTaskSchema, WorkItemDetailSchema,
@@ -758,6 +768,8 @@ export function buildOpenApiDocument(version: string): Record<string, unknown> {
         get:{summary:'协调快照：消息、动作和关联任务；nextBefore 为较早历史游标',parameters:[{name:'before',in:'query',schema:{type:'integer',minimum:1}}],responses:{200:{description:'快照与事件序号',...json('CoordinationSnapshot')},...errors}},
         post:{summary:'持久接收消息。总管对话：scope 为这条消息的项目范围，写动作先出提议卡；旧对话：discuss 只讨论，delegate 明确允许单任务发布（有总管对话后旧对话只读，返回 409）',requestBody:{required:true,...json('CoordinationPost')},responses:{202:{description:'已收到',...json('CoordinationMessage')},...errors,409:{description:'幂等键冲突'}}},
       },
+      '/api/v1/coordination/advice': { get: { summary: '总管对每组待决定事项的处理建议（只含现在还有事项的组）；fresh 为 false 表示总管还没看过最新版本', responses: { 200: { description: '建议', content: { 'application/json': { schema: { type: 'object', properties: { advice: { type: 'array', items: ref('CoordinationAdvice') } }, required: ['advice'] } } } }, 401: errors[401] } } },
+      '/api/v1/coordination/advice/{group}/retry': { post: { summary: '重试写失败的处理建议', parameters: [{ name: 'group', in: 'path', required: true, schema: { type: 'string' } }], responses: { 202: { description: '已排队' }, ...errors } } },
       '/api/v1/coordination/main': { post: { summary: '取得（必要时创建）总管对话：常驻、覆盖协调 Agent 获准的全部项目；之后其余对话只读', responses: { 200: { description: '总管对话', ...json('CoordinationConversation') }, ...errors } } },
       '/api/v1/coordination/proposals/{id}/confirm': { post: { summary: '确认总管的提议：同一事务里登记并执行写动作，重复确认返回同一结果；业务校验不通过时提议记为失败', parameters: [{ name: 'id', in: 'path', required: true, schema: { type: 'string' } }], responses: { 200: { description: '提议', ...json('CoordinationProposal') }, ...errors } } },
       '/api/v1/coordination/proposals/{id}/decline': { post: { summary: '作废总管的提议（「先不」）', parameters: [{ name: 'id', in: 'path', required: true, schema: { type: 'string' } }], responses: { 200: { description: '提议', ...json('CoordinationProposal') }, ...errors } } },

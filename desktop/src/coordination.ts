@@ -22,6 +22,9 @@ export interface CoordinationPlanResult { id:string; projectId:string; version:n
 export interface CoordinationSnapshot { conversation:CoordinationConversation; messages:CoordinationMessage[]; nextBefore:number|null; seq:number; workItems:WorkItem[]; actions:Array<{messageId:string;kind:string;status:string;input:{projectId:string};result:{workItemId?:string;planId?:string}|null}>; plans?:CoordinationPlanResult[];
   /** 是否总管对话；有总管对话时其余对话只读（大厅 L3） */
   main?:boolean; proposals?:CoordinationProposal[] }
+/** 总管对一组待决定事项的处理建议（大厅 L4）；fresh 为 false 表示总管还没看过最新版本 */
+export interface CoordinationAdvice { group:'merge-ready'|'merge'|'release'|'plan'|'clarification'|'escalation'; objects:string[]; status:'queued'|'processing'|'done'|'failed';
+  fresh:boolean; text?:string; basis?:string[]; order?:string[]; error?:string; updatedAt:string }
 /** 总管的提议卡：管理员点「建吧」才执行，「先不」作废；确认时情况已变则记为失败（大厅 L3） */
 export interface CoordinationProposal { id:string; conversationId:string; messageId:string; kind:'publish'|'instruct'|'relate'; summary:string;
   status:'proposed'|'confirmed'|'declined'|'failed'; result?:{workItemId?:string;instructionId?:string;relationId?:string}; error?:string; createdAt:string; decidedAt?:string }
