@@ -1,0 +1,156 @@
+/**
+ * 大厅的渲染（纯函数，返回 HTML）：顶栏、进度、等你处理、设置页。
+ *
+ * 颜色只有四种语义：进行中（信号蓝）、等你处理（红）、经过的阶段（墨）、已结束（淡灰）。
+ * 红色只给需要你决定的事与对应按钮。数据整理在 ../lobby.ts，这里只负责拼 HTML。
+ */
+import type { BatchResult, Lane, OrderGroup, OrderKey } from '../lobby.js';
+import { duration } from '../lobby.js';
+import type { BoardItem, ProjectSummary, UsageOverview } from '../types.js';
+import { callsign, clock, esc, usd } from './dom.js';
+import { ICONS } from './icons.js';
+import { STATUS_NAMES } from './detail.js';
+
+/** 明暗：跟随系统，或固定白天 / 夜间 */
+export type Theme = 'system' | 'light' | 'dark';
+const THEMES: Array<[Theme, string]> = [['system', '跟随系统'], ['light', '白天'], ['dark', '夜间']];
+
+/** 设置页的分页 */
+export type SettingsTab = 'connection' | 'agent' | 'project' | 'machines' | 'usage' | 'archive';
+export const SETTINGS_TABS: Array<[SettingsTab, string]> = [
+  ['connection', '供应商'], ['agent', 'Agent'], ['project', '项目配置'], ['machines', '机器'], ['usage', '用量'], ['archive', '任务归档'],
+];
+
+export interface TopBarState {
+  now: Date;
+  running: number;
+  waiting: number;
+  doneToday: number;
+  /** 今日花费（本机当天 0 点起）；还没取到时不显示金额 */
+  today?: UsageOverview;
+  connection: { kind: string; text: string; title: string };
+  inSettings: boolean;
+  theme: Theme;
+}
+
+/** 顶栏：品牌与截至时刻、四个计数、工具 */
+export function topBar(state: TopBarState): string {
+  const today = state.today?.global;
+  const spend = today ? `${usd(today.costUsd)}${today.unpriced.calls ? '+' : ''}` : '—';
+  const spendTitle = today ? `本机今天 0 点起，按官方价折算${today.unpriced.calls ? `；另有 ${today.unpriced.calls} 次调用费用未知` : ''}` : '用量还没有取到';
+  return `<div class="brand"><strong>偃师</strong><span>Agent OS</span></div>
+    <div class="clock"><small>截至</small><span class="n">${esc(clock(state.now.toISOString(), state.now))}</span></div>
+    <div class="board-status">
+      <span><i class="lamp run"></i>进行中 <b class="n">${state.running}</b></span>
+      ${state.waiting ? `<button type="button" class="stopped" data-scroll-orders><i class="lamp"></i>等你处理 <b class="n">${state.waiting}</b></button>` : '<span><i class="lamp ok"></i>等你处理 <b class="n">0</b></span>'}
+      <span>今日完成 <b class="n">${state.doneToday}</b></span>
+      <span title="${esc(spendTitle)}">今日花费 <b class="n">${esc(spend)}</b></span>
+    </div>
+    <div class="tools">
+      <span class="conn conn-${esc(state.connection.kind)}" title="${esc(state.connection.title)}"><i class="conn-dot"></i><span>${esc(state.connection.text)}</span></span>
+      <button type="button" class="btn-ghost" data-palette title="跳转（⌘K）">${ICONS.search}<span class="sr">跳转</span></button>
+      <button type="button" class="btn-ink" data-new title="新建任务（⌘N）">${ICONS.plus}<span>新建</span></button>
+      <button type="button" class="btn-ghost" data-view="${state.inSettings ? 'lobby' : 'settings'}">${state.inSettings ? `${ICONS.back}<span>大厅</span>` : `${ICONS.settings}<span>设置</span>`}</button>
+      <div class="seg" role="group" aria-label="明暗">${THEMES.map(([value, label]) => `<button type="button" class="seg-item" data-theme-pick="${value}" aria-pressed="${state.theme === value}">${label}</button>`).join('')}</div>
+      <button type="button" class="btn-ghost" data-signout title="从钥匙串删除令牌并断开">${ICONS.logout}<span class="sr">断开</span></button>
+    </div>`;
+}
+
+/** 项目范围：全部项目或某一个；进度与等你处理都按它筛选 */
+function projectScope(projects: ProjectSummary[], selected?: string): string {
+  if (projects.length < 2) return '';
+  const chip = (id: string, name: string) => `<button type="button" data-project="${esc(id)}" aria-pressed="${(selected ?? '') === id}">${esc(name)}</button>`;
+  return `<div class="scope" role="group" aria-label="项目">${chip('', '全部项目')}${projects.map(project => chip(project.id, project.name)).join('')}</div>`;
+}
+
+/**
+ * 进度：每一行是一个阶段，任务停在哪一行就画在哪一行（按时间展开的运行图在 L2）。
+ * @param projectId 只看某个项目时，额外给出和产品经理讨论这个项目的入口
+ */
+export function progressHtml(lanes: Lane[], projects: ProjectSummary[], projectId?: string): string {
+  const total = lanes.reduce((sum, lane) => sum + lane.entries.length + lane.more, 0);
+  const rows = lanes.map(lane => `<div class="lane-row lane-${lane.key}">
+      <h3 class="lane-name">${esc(lane.label)}</h3>
+      <ul class="lane-list">${lane.entries.map(entry => `<li><button type="button" class="train tone-${entry.tone}${entry.stopped ? ' is-stopped' : ''}" data-task="${esc(entry.item.id)}" title="${esc(entry.item.title)}">
+        <i class="sig" aria-hidden="true"></i><span class="cs n">${esc(callsign(entry.item.id))}</span><span class="state">${esc(entry.text)}</span><span class="t">${esc(entry.item.title)}</span>
+      </button></li>`).join('')}${lane.more ? `<li class="lane-more">还有 ${lane.more} 个，按 ⌘K 搜索</li>` : ''}${!lane.entries.length && !lane.more ? '<li class="lane-empty" aria-hidden="true"></li>' : ''}</ul>
+    </div>`).join('');
+  const discuss = projectId ? `<button type="button" class="btn-line" data-project-chat="${esc(projectId)}">和产品经理讨论这个项目</button>` : '';
+  return `<section class="progress" aria-labelledby="progress-title">
+    <div class="desk-head"><h2 id="progress-title">进度<span class="sub">每一行是一个阶段；红色在等你处理，蓝色正在执行，灰色已结束（最近 7 天）。点一个任务看详情。</span></h2>${discuss}</div>
+    ${projectScope(projects, projectId)}
+    ${total ? `<div class="lanes">${rows}</div>` : `<div class="empty"><p class="empty-title">${projectId ? '这个项目最近没有任务' : '还没有任务'}</p><p class="empty-text">新建一个任务，或者在右边对总管说要做什么。明确的小需求会直接派给研发 Agent。</p><button type="button" class="btn-ink" data-new>${ICONS.plus}<span>新建任务</span></button></div>`}
+  </section>`;
+}
+
+/** 成组合并的进度：正在合并哪一组、每个门禁的结果 */
+export interface BatchState {
+  key: OrderKey;
+  running: boolean;
+  /** 门禁 id → 结果；还没轮到的没有 */
+  results: Map<string, BatchResult>;
+  /** 门禁 id → 编号，结果说明里用 */
+  labels: Map<string, string>;
+}
+
+/** 一组里逐个列出的事 */
+function orderDetail(group: OrderGroup, batch: BatchState | undefined, now: number): string {
+  return `<ol class="detail">${group.entries.map(entry => {
+    const result = entry.gateId ? batch?.results.get(entry.gateId) : undefined;
+    const outcome = result ? `<span class="outcome${result.ok ? ' is-ok' : ' is-error'}">${result.ok ? '已批准，等合并结果' : `没有批准：${esc(result.error ?? '')}`}</span>` : '';
+    return `<li><button type="button" data-open="${esc(entry.open)}"><span class="n">${esc(entry.label)}</span><span class="d-title">${esc(entry.title)}<small>${esc(entry.note)}</small></span><span class="w n">${esc(duration(entry.createdAt, now))}</span></button>${outcome}</li>`;
+  }).join('')}</ol>`;
+}
+
+/** 一组：要做什么、涉及的任务、最久已等、主操作与「逐个看」 */
+function orderRow(group: OrderGroup, expanded: boolean, batch: BatchState | undefined, now: number): string {
+  const mine = batch?.key === group.key ? batch : undefined;
+  const open = expanded || Boolean(mine);
+  const labels = group.entries.slice(0, 6).map(entry => `<span>${esc(entry.label)}</span>`).join('') + (group.entries.length > 6 ? `<span>等 ${group.entries.length} 个</span>` : '');
+  const primary = group.primary
+    ? mine?.running
+      ? `<button type="button" class="btn-grease" disabled>正在合并 ${mine.results.size}/${mine.labels.size}</button>`
+      : `<button type="button" class="btn-grease" data-merge-all="${group.key}">${esc(group.primary.label)}</button>`
+    : '';
+  return `<article class="order${group.low ? ' is-low' : ''}" data-order="${group.key}">
+    <i class="lamp${group.low ? ' ok' : ''}" aria-hidden="true"></i>
+    <div class="what">${esc(group.title)}<small>${esc(group.sub)}</small></div>
+    <div class="trains n">${labels}</div>
+    <div class="waited"><span class="n">${esc(duration(group.oldest, now))}</span><small>最久已等</small></div>
+    <div class="acts">${primary}<button type="button" class="btn-line" data-order-toggle="${group.key}" aria-expanded="${open}">${open ? '收起' : '逐个看'}</button></div>
+    ${open ? orderDetail(group, mine, now) : ''}
+  </article>`;
+}
+
+/**
+ * 等你处理：同一类事合成一行，低优先级的（建议区、巡检建议、影子模式）折叠在最后。
+ * @param notice 上一次成组合并的结果说明
+ * @param running 正在推进的任务数，没有等你处理的事时说明
+ */
+export function ordersHtml(groups: OrderGroup[], expanded: Set<OrderKey>, batch: BatchState | undefined, notice: { message: string; error?: boolean } | undefined, running: number, now: number, reviewsError?: string): string {
+  const urgent = groups.filter(group => !group.low);
+  const low = groups.filter(group => group.low);
+  const lowCount = low.reduce((sum, group) => sum + group.entries.length, 0);
+  const clear = urgent.length ? '' : `<p class="all-clear"><i class="lamp ok" aria-hidden="true"></i>没有等你处理的事。${running ? `${running} 个任务正在推进，有需要你决定的事会出现在这里，飞书也会通知你。` : ''}</p>`;
+  return `<section class="orders-wrap" id="orders" aria-labelledby="orders-title">
+    <div class="desk-head"><h2 id="orders-title">等你处理<span class="sub">同一类事合成一行；成组处理按顺序逐个调用，任何一个变了只有它被拒</span></h2></div>
+    ${notice ? `<p class="orders-notice${notice.error ? ' is-error' : ''}" role="status">${esc(notice.message)}</p>` : ''}
+    ${reviewsError ? `<p class="orders-notice is-error" role="status">${esc(reviewsError)}</p>` : ''}
+    <div class="orders">${urgent.map(group => orderRow(group, expanded.has(group.key), batch, now)).join('')}${clear}</div>
+    ${low.length ? `<details class="orders-low"${low.some(group => expanded.has(group.key)) ? ' open' : ''}><summary>其他 ${lowCount} 条：${esc(low.map(group => group.title).join('、'))}</summary><div class="orders">${low.map(group => orderRow(group, expanded.has(group.key), batch, now)).join('')}</div></details>` : ''}
+  </section>`;
+}
+
+/** 设置页的一个任务行：编号、标题、项目、状态 */
+export function taskRow(item: BoardItem, projectName: string): string {
+  return `<button type="button" class="setup-row task-row" data-task="${esc(item.id)}"><span class="setup-row-name"><span class="n">${esc(callsign(item.id))}</span> ${esc(item.title)}</span><span class="setup-row-detail">${esc(projectName)} · ${esc(STATUS_NAMES[item.status])}${item.stoppedAt ? ' · 已停止' : ''} · ${esc(clock(item.updatedAt))}</span></button>`;
+}
+
+/** 设置页：分页按钮 + 内容 */
+export function settingsHtml(tab: SettingsTab, content: string, restartRequired: boolean): string {
+  return `<section class="settings" aria-labelledby="settings-title">
+    <div class="desk-head"><h2 id="settings-title">设置${restartRequired ? '<span class="setup-pending">配置已保存，待重启核心生效</span>' : ''}</h2></div>
+    <nav class="tabs" aria-label="设置分页">${SETTINGS_TABS.map(([key, label]) => `<button type="button" data-settings-tab="${key}" aria-current="${tab === key ? 'page' : 'false'}">${label}</button>`).join('')}</nav>
+    <div class="settings-body">${content}</div>
+  </section>`;
+}

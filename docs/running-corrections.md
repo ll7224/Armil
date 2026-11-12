@@ -10,7 +10,7 @@
 - **总协调对话**：选「委托任务」发送，例如「网站项目的登录修复不要改数据库结构」。协调 Agent 用 `instruct` 动作提交，幂等键绑定来源消息，进展（未确认退出、等你批准、已载入、已核验、被拒绝、不再生效）回到原对话。「讨论 / 查进度」的消息不能追加要求。
 - **接口**：见下文。
 
-「改变方案」等你批准时进入「待我决定」的「改变方案」一组，也会发「需要我决定」通知；没能确认旧执行退出时同样通知一次。决定只在偃师里作出。任务卡片在暂停期间显示「暂停中：正在应用追加的要求」，时间线记下每一步与被作废的迟到结果。
+「改变方案」等你批准时进入「等你处理」的「改变方案」一行，也会发「需要我决定」通知；没能确认旧执行退出时同样通知一次。决定只在偃师里作出。任务卡片在暂停期间显示「暂停中：正在应用追加的要求」，时间线记下每一步与被作废的迟到结果。
 
 ## 两种方式
 
@@ -85,7 +85,7 @@
   返回 202 与 `{ instruction, workItem }`，此时要求通常还是 `pausing`；之后的进展看 `instruction.status` 与 `work_item.instruction` 事件。
 
 - `POST /api/v1/work-items/{id}/instructions/{instructionId}/decision`：`{ "decision": "approved" | "rejected", "note": "可选" }`，只对 `awaiting_approval` 有效。
-- `GET /api/v1/instructions?status=awaiting_approval`：按状态列出要求（缺省为待批准的改变方案），只含核心配置里的项目；「待我决定」用它。
+- `GET /api/v1/instructions?status=awaiting_approval`：按状态列出要求（缺省为待批准的改变方案），只含核心配置里的项目；「等你处理」用它。
 
 工作项详情多了 `instructions`（按收到的顺序）以及 `pausedByInstruction`、`correctionCount`、`correctsWorkItemId`；阶段多了认领时的 `inputRevision` 与 `controlVersion`。暂停期间详情不返回受阻任务的 `controls`，原来的重试 / 停止接口返回 409。
 

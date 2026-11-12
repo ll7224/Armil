@@ -1,6 +1,6 @@
 /**
  * 连接画面：输入核心地址与管理员令牌，校验通过后令牌存入钥匙串。
- * 画面本身是一张横放在空架子上的进程单：还没有任何任务，只有这一张要你填。
+ * 画面是图纸上的一张表：左边品牌，右边要填的两项。
  */
 import { CoreClient } from '../api.js';
 import { inTauri, rememberCoreUrl, saveToken, savedCoreUrl } from '../credentials.js';
@@ -17,7 +17,7 @@ function normalizeUrl(url: string): string {
  */
 export function renderConnect(root: HTMLElement, onConnected: (client: CoreClient) => void, message?: string): void {
   root.innerHTML = `<main class="connect-room">
-    <form class="connect paper-buff" novalidate>
+    <form class="connect" novalidate>
       <div class="connect-call">
         <span class="brand-name">偃师</span>
         <span class="brand-sub">Agent OS</span>

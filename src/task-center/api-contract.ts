@@ -767,7 +767,8 @@ export function buildOpenApiDocument(version: string): Record<string, unknown> {
       '/api/v1/usage': {
         get: {
           summary: '模型用量总览：所有项目合计与各项目合计（按官方价折算，只统计不限额）',
-          responses: { 200: { description: '用量总览', ...json('UsageOverview') }, 401: errors[401] },
+          parameters: [{ name: 'since', in: 'query', required: false, description: '只统计该时刻（ISO 时间）及之后的调用；缺省为全部', schema: { type: 'string', format: 'date-time' } }],
+          responses: { 200: { description: '用量总览', ...json('UsageOverview') }, 400: errors[400], 401: errors[401] },
         },
       },
       '/api/v1/projects/{id}/usage': {

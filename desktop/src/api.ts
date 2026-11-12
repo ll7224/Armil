@@ -138,9 +138,12 @@ export class CoreClient {
     return this.request(`/api/v1/work-items/${encodeURIComponent(id)}/${action}`, { method: 'POST', body: JSON.stringify(input) });
   }
 
-  /** 用量总览：所有项目合计与各项目合计，用于侧栏底部随所选项目展示 */
-  usageOverview(): Promise<import('./types.js').UsageOverview> {
-    return this.request('/api/v1/usage');
+  /**
+   * 用量总览：所有项目合计与各项目合计，用于设置里的「用量」。
+   * @param since 只统计该时刻（ISO）及之后的调用，顶栏的「今日花费」传本机当天 0 点
+   */
+  usageOverview(since?: string): Promise<import('./types.js').UsageOverview> {
+    return this.request(`/api/v1/usage${since ? `?since=${encodeURIComponent(since)}` : ''}`);
   }
 
   /** 项目用量与最近调用，用于任务详情 */

@@ -1,0 +1,162 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { existsSync, readFileSync } from 'node:fs';
+import { fromSnapshot } from '../desktop/src/board.ts';
+import { mergeReady, toDecisions } from '../desktop/src/decisions.ts';
+import { duration, laneEntry, laneOf, lanes, LANE_LIMIT, mergeInOrder, orderGroups, SERIF_TEXT, startOfToday, topCounts, waitingCount } from '../desktop/src/lobby.ts';
+import { ordersHtml, progressHtml, topBar } from '../desktop/src/ui/lobby.ts';
+
+const NOW = Date.parse('2026-11-12T10:00:00.000Z');
+const ago = minutes => new Date(NOW - minutes * 60_000).toISOString();
+const stage = (over = {}) => ({ id: 's1', workItemId: 'w1', seq: 0, stageKey: 'develop', capability: 'develop', status: 'blocked', attempts: 0, updatedAt: ago(10), ...over });
+const item = (over = {}) => ({ id: 'w1', projectId: 'p', template: 'development', title: '任务', goal: 'g', status: 'pending', createdAt: ago(600), updatedAt: ago(10), stages: [], ...over });
+const board = items => fromSnapshot({ seq: 1, workItems: items });
+const helpers = { callsign: id => id.toUpperCase(), projectName: id => `项目${id}` };
+const noReviews = { plans: [], suggestions: [] };
+const gate = (over = {}) => ({ kind: 'gate', id: 'g1', workItemId: 'w1', workItemTitle: '任务', title: '合并审批：PR #1', body: '', actions: ['approve'], createdAt: ago(60), gate: 'merge', ready: true, ...over });
+
+test('lanes: core stage keys map onto the six lobby rows', () => {
+  const at = (stageKey, status = 'running') => laneOf(item({ status, stages: [stage({ stageKey, status: 'claimed' })] }));
+  assert.deepEqual(['classify', 'product', 'develop', 'deliver', 'ci', 'test', 'report', 'merge', 'release'].map(key => at(key)),
+    ['plan', 'plan', 'develop', 'deliver', 'deliver', 'test', 'test', 'approve', 'approve']);
+  assert.equal(at('merge', 'completed'), 'done', 'a completed item sits in 完成 whatever its last stage');
+  assert.equal(laneOf(item({ stages: [] })), 'plan', 'an item without stages yet is still being classified');
+  // 已完成的阶段之后的第一个未完成阶段才是当前位置
+  assert.equal(laneOf(item({ status: 'running', stages: [stage({ stageKey: 'develop', status: 'completed' }), stage({ id: 's2', seq: 1, stageKey: 'test', status: 'ready' })] })), 'test');
+});
+
+test('lane entries: waiting for you is red with how long, running names who and since when, the core runs merges', () => {
+  const waiting = item({ status: 'needs_attention', stages: [stage({ stageKey: 'merge', status: 'needs_attention' })] });
+  assert.deepEqual(laneEntry(waiting, [gate({ createdAt: ago(3 * 1440 + 18 * 60) })], NOW), { item: waiting, tone: 'stop', text: '已等 3 天 18 时', stopped: false });
+  const running = item({ status: 'running', stages: [stage({ status: 'claimed', agentId: 'coder', updatedAt: ago(65) })] });
+  assert.equal(laneEntry(running, [], NOW).text, 'coder · 研发 已 1 时 5 分');
+  assert.equal(laneEntry(running, [], NOW).tone, 'run');
+  const merging = item({ status: 'running', stages: [stage({ stageKey: 'merge', status: 'claimed' })] });
+  assert.equal(laneEntry(merging, [], NOW).text, '核心 · 合并中');
+  // 执行受阻：没有待决定事项也算等你处理，从受阻阶段转为待人处理的时刻算起
+  const blocked = item({ status: 'needs_attention', stages: [stage({ status: 'needs_attention', updatedAt: ago(30) })] });
+  assert.deepEqual([laneEntry(blocked, [], NOW).tone, laneEntry(blocked, [], NOW).text], ['stop', '已等 30 分']);
+  const stopped = item({ status: 'failed', stoppedAt: ago(5), stages: [stage({ status: 'failed' })] });
+  assert.deepEqual([laneEntry(stopped, [], NOW).tone, laneEntry(stopped, [], NOW).text, laneEntry(stopped, [], NOW).stopped], ['done', '已停止', true]);
+  assert.equal(laneEntry(item({ stages: [stage({ status: 'ready', waitingReason: '等待指定 Agent codex 空闲' })] }), [], NOW).text, '等待指定 Agent codex 空闲');
+});
+
+test('lanes: archived and old finished items drop out, waiting items lead, long rows fold into 还有 N 个', () => {
+  const items = [
+    item({ id: 'old', status: 'completed', updatedAt: ago(8 * 1440) }),
+    item({ id: 'recent', status: 'completed', updatedAt: ago(60) }),
+    item({ id: 'archived', status: 'completed', updatedAt: ago(5), archivedAt: ago(5) }),
+    item({ id: 'run', status: 'running', stages: [stage({ workItemId: 'run', status: 'claimed', agentId: 'coder' })] }),
+    item({ id: 'late', status: 'needs_attention', stages: [stage({ workItemId: 'late', status: 'needs_attention', updatedAt: ago(5) })] }),
+    item({ id: 'early', status: 'needs_attention', stages: [stage({ workItemId: 'early', status: 'needs_attention', updatedAt: ago(500) })] }),
+    item({ id: 'other', projectId: 'q', status: 'running', stages: [stage({ workItemId: 'other', status: 'claimed' })] }),
+  ];
+  const rows = lanes(board(items), [], NOW);
+  assert.deepEqual(rows.map(row => row.label), ['方案', '研发', '交付 · CI', '测试', '审批', '完成']);
+  assert.deepEqual(rows.find(row => row.key === 'done').entries.map(entry => entry.item.id), ['recent']);
+  assert.deepEqual(rows.find(row => row.key === 'develop').entries.map(entry => entry.item.id), ['early', 'late', 'run', 'other']);
+  assert.deepEqual(lanes(board(items), [], NOW, 'q').find(row => row.key === 'develop').entries.map(entry => entry.item.id), ['other']);
+  const crowd = Array.from({ length: LANE_LIMIT + 3 }, (_, i) => item({ id: `c${i}`, status: 'running', stages: [stage({ workItemId: `c${i}`, status: 'claimed' })] }));
+  const develop = lanes(board(crowd), [], NOW).find(row => row.key === 'develop');
+  assert.equal(develop.entries.length, LANE_LIMIT);
+  assert.equal(develop.more, 3);
+});
+
+test('duration and today: two units at most; today starts at local midnight', () => {
+  assert.equal(duration(ago(0.5), NOW), '刚刚');
+  assert.equal(duration(ago(12), NOW), '12 分');
+  assert.equal(duration(ago(120), NOW), '2 时');
+  assert.equal(duration(ago(1440 + 30), NOW), '1 天');
+  assert.equal(duration(ago(2 * 1440 + 22 * 60 + 59), NOW), '2 天 22 时');
+  const now = new Date(2026, 10, 12, 9, 30);
+  assert.equal(startOfToday(now), new Date(2026, 10, 12).toISOString());
+  const counts = topCounts(board([
+    item({ id: 'a', status: 'running' }),
+    item({ id: 'b', status: 'completed', updatedAt: new Date(2026, 10, 12, 8).toISOString() }),
+    item({ id: 'c', status: 'completed', updatedAt: new Date(2026, 10, 11, 23).toISOString() }),
+  ]), now);
+  assert.deepEqual(counts, { running: 1, doneToday: 1 });
+});
+
+test('merge gates are ready only with green CI, a completed test stage and no rejected merge', () => {
+  const merge = (evidence, kind = 'merge') => ({ id: 'g', projectId: 'p', workItemId: 'w', stageId: 's', gate: kind, subject: {}, evidence, status: 'pending', createdAt: ago(1) });
+  assert.equal(mergeReady(merge({ ci: { state: 'success' }, test: { status: 'completed' } })), true);
+  assert.equal(mergeReady(merge({ ci: { state: 'none' }, test: { status: 'completed' } })), false);
+  assert.equal(mergeReady(merge({ ci: { state: 'success' }, test: null })), false);
+  assert.equal(mergeReady(merge({ ci: { state: 'success' }, test: { status: 'completed' }, mergeError: '冲突' })), false);
+  assert.equal(mergeReady(merge({ ci: { state: 'success' }, test: { status: 'completed' } }, 'release')), false);
+  const pending = { clarifications: [], escalations: [], candidates: [], intakes: [],
+    gates: [merge({ ci: { state: 'success' }, test: { status: 'completed' }, mergeError: '有冲突' })] };
+  const [decision] = toDecisions(pending, board([]));
+  assert.deepEqual([decision.gate, decision.ready, decision.mergeError], ['merge', false, '有冲突']);
+});
+
+test('waiting orders: like decisions merge into one row with the oldest wait and a single primary action', () => {
+  const items = ['w1', 'w2', 'w3', 'w4', 'w5'].map(id => item({ id, status: 'needs_attention' }));
+  const decisions = [
+    gate({ id: 'g2', workItemId: 'w2', createdAt: ago(30) }),
+    gate({ id: 'g1', workItemId: 'w1', createdAt: ago(90) }),
+    gate({ id: 'g3', workItemId: 'w3', ready: false, mergeError: '合并冲突' }),
+    gate({ id: 'g4', workItemId: 'w4', gate: 'release', ready: false }),
+    { kind: 'clarification', id: 'c1', workItemId: 'w5', workItemTitle: '任务', title: '待澄清', questions: ['甲？', '乙？', '丙？'], options: [], createdAt: ago(20) },
+    { kind: 'candidate', id: 'k1', projectId: 'p', title: '建议区：o/r#1 加缓存（评分 60）', body: '未自动准入：分数不够', url: 'u', score: 60, createdAt: ago(10) },
+  ];
+  const reviews = { plans: [{ id: 'plan', projectId: 'p', version: 2, status: 'pending', tasks: [{ title: '甲' }, { title: '乙' }], createdAt: ago(5) }], suggestions: [] };
+  const groups = orderGroups(decisions, board(items), reviews, helpers);
+  assert.deepEqual(groups.map(group => [group.key, group.title]), [
+    ['merge-ready', '2 个 PR 可以合并'], ['merge', '1 个合并等你审'], ['release', '1 个发布等你批准'],
+    ['plan', '1 份方案等你审'], ['clarification', '3 个问题等你回答'], ['candidate', '建议区 1 条'],
+  ]);
+  const ready = groups[0];
+  assert.deepEqual(ready.entries.map(entry => entry.gateId), ['g1', 'g2'], 'the longest wait goes first');
+  assert.equal(ready.oldest, ago(90));
+  assert.deepEqual(ready.primary, { label: '合并这 2 个', action: 'merge' });
+  assert.equal(groups[1].entries[0].note, '上次合并被拒：合并冲突');
+  assert.equal(groups[1].primary, undefined, 'merges that are not green are looked at one by one');
+  assert.equal(groups[3].entries[0].open, 'project:p', 'project plans open the project conversation');
+  assert.equal(groups.at(-1).low, true);
+  assert.equal(groups.at(-1).entries[0].open, 'decision:candidate:k1');
+  assert.equal(waitingCount(groups), 6, 'low-priority rows are not counted as waiting');
+});
+
+test('merging a group approves in order and keeps going after one is rejected', async () => {
+  const calls = [];
+  const seen = [];
+  const results = await mergeInOrder(['a', 'b', 'c'], async id => {
+    calls.push(id);
+    if (id === 'b') throw new Error('头提交已变化，审批作废');
+  }, result => seen.push(result.gateId));
+  assert.deepEqual(calls, ['a', 'b', 'c']);
+  assert.deepEqual(seen, ['a', 'b', 'c']);
+  assert.deepEqual(results, [{ gateId: 'a', ok: true }, { gateId: 'b', ok: false, error: '头提交已变化，审批作废' }, { gateId: 'c', ok: true }]);
+});
+
+test('lobby HTML: red goes only to waiting items and decision buttons; results show per item', () => {
+  const items = [item({ id: 'w1', status: 'needs_attention' }), item({ id: 'w2', status: 'running', stages: [stage({ workItemId: 'w2', status: 'claimed', agentId: 'coder' })] })];
+  const decisions = [gate({ id: 'g1', workItemId: 'w1' })];
+  const groups = orderGroups(decisions, board(items), noReviews, helpers);
+  const html = ordersHtml(groups, new Set(), { key: 'merge-ready', running: false, results: new Map([['g1', { gateId: 'g1', ok: false, error: '头提交已变化' }]]), labels: new Map([['g1', 'W1']]) }, undefined, 1, NOW);
+  assert.match(html, /data-merge-all="merge-ready"/);
+  assert.match(html, /class="btn-grease"/);
+  assert.match(html, /没有批准：头提交已变化/, 'a finished batch keeps its group open with per-item results');
+  assert.match(ordersHtml([], new Set(), undefined, undefined, 2, NOW), /没有等你处理的事。2 个任务正在推进/);
+  const progress = progressHtml(lanes(board(items), decisions, NOW), [{ id: 'p', name: '甲' }]);
+  assert.match(progress, /train tone-stop[^"]*" data-task="w1"/);
+  assert.match(progress, /train tone-run[^"]*" data-task="w2"/);
+  assert.match(progress, /coder · 研发 已 10 分/);
+  const top = topBar({ now: new Date(NOW), running: 1, waiting: 3, doneToday: 0, connection: { kind: 'live', text: '核心已连接', title: '' }, inSettings: false, theme: 'dark' });
+  assert.match(top, /data-scroll-orders/);
+  assert.match(top, /今日花费 <b class="n">—<\/b>/, 'spend shows a dash until usage arrives');
+  assert.match(top, /data-theme-pick="dark" aria-pressed="true"/);
+});
+
+test('bundled fonts exist and the serif subset covers every serif label', () => {
+  const css = readFileSync('desktop/src/styles.css', 'utf8');
+  const urls = [...css.matchAll(/url\("\.\/(fonts\/[^"]+)"\)/g)].map(match => match[1]);
+  assert.equal(urls.length, 5);
+  for (const url of urls) assert.ok(existsSync(`desktop/src/${url}`), url);
+  assert.ok(!/fonts\.googleapis|fonts\.gstatic/.test(css), 'no external font source (CSP only allows self)');
+  const subset = readFileSync('desktop/src/fonts/serif-text.txt', 'utf8');
+  const missing = [...new Set(SERIF_TEXT)].filter(char => !subset.includes(char));
+  assert.deepEqual(missing, [], '改了衬线文字后运行 pnpm desktop:fonts 重新生成子集');
+});

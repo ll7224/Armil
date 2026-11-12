@@ -12,6 +12,7 @@
 - `pnpm center:token rotate`（吊销全部管理员令牌并生成新令牌，核心运行中也立即生效）
 - `pnpm worker join --core <Worker 入口> --code <加入码>` / `pnpm worker run`（在远端机器上加入核心、运行 Worker 守护进程；需要 Docker 与 Worker 镜像，不需要 Key；说明见 `docs/remote-workers.md`）
 - `pnpm desktop:dev` / `pnpm desktop:build`（macOS 指挥台，Tauri 2，需要 Rust 工具链；产物在 `desktop/src-tauri/target/release/bundle/macos/`）
+- `pnpm desktop:fonts`（`scripts/desktop-fonts.ts`：从 Google Fonts 按 `text=` 生成偃师打包的字体到 `desktop/src/fonts/`——Barlow Semi Condensed latin 500/600/700 与 Noto Serif SC 只含 `lobby.ts` 的 `SERIF_TEXT` 的子集，附 OFL 许可证；改了衬线文字后重跑并提交产物，测试会核对子集覆盖）
 - `pnpm desktop:build` 的签名（`scripts/desktop-build.sh`，#138）：登录钥匙串里有「Apple Development」证书（免费 Apple ID 在 Xcode → 设置 → Accounts → Manage Certificates → + → Apple Development 生成）时按指纹用它签名，钥匙串按团队 ID 认偃师，重新构建后不再要求授权；没有时 ad-hoc 签名并提示；`APPLE_SIGNING_IDENTITY` 可覆盖
 - `pnpm build`（TypeScript 编译）
 - `pnpm probe:cli`（CLI 事件流解析与时间线探针）
@@ -89,7 +90,7 @@
 - `src/task-center/gitlab-token-alerts.ts` — GitLab 令牌到期提醒：每 12 小时读到期日（读不到用配置的 `tokenExpiresAt`），到期前 30 天、7 天与过期各发一次通知（按项目 + 到期日 + 档位去重），只提醒、不自动轮换
 - `src/task-center/model-proxy.ts` — 模型代理（独立端口）：按执行尝试签发临时令牌，剥离客户端凭证并注入真实 Key（令牌绑定了 Agent 连接时只走该连接，否则走项目上游；按上游的 `auth` 用 `x-api-key` 或 Bearer，并附上 `headers` 里的固定请求头，以接入中转；派给远端机器的尝试令牌只在经该机器隧道连入时有效，D24），透传 Anthropic Messages / OpenAI Responses / Gemini generateContent（含 SSE；Gemini 路由 `/google/v1beta/models/<模型>:<方法>` 从路径取模型，令牌可用 `x-goog-api-key`，查询参数里的 `key` 一律去掉）；准入只看配置（Key、模型是否在本次尝试允许的目录内），不因费用、价格或预算拒绝；按官方价折算费用记账（无单价或无用量记为未知），记账后通知执行异常提醒检查；上游 429 通知调度器（CLI 重试后仍失败才转待人处理）（D21）
 - `src/task-center/model-usage.ts` — 用量计量：统一三种协议的 usage（JSON、SSE 与 Gemini 的 JSON 数组流式累积；Gemini 普通输入 = 提示 − 缓存命中 + 工具结果，输出含思考，缓存写入为 0），按官方价格表换算微美元；OpenAI 的缓存写入（`cache_write_tokens`，30 分钟 / 12 小时明细）从普通输入中拆出，与 Anthropic 5 分钟 / 1 小时写入共用 `cacheWritePerMTok` / `cacheWrite1hPerMTok`；价格条目可带 `longContext`（`thresholdTokens` + 一组单价），提示长度（普通输入 + 缓存读写）超过阈值时整次请求按长档计价（#93）
-- `src/task-center/usage-ledger.ts` — 用量账本（只统计、不限额，D21）：`model_usage` 记录每次调用的 token、供应商、项目、阶段与尝试，费用按官方价折算；无单价或无用量时 `cost_micros` 为 NULL（不是 $0），合计分「按官方价折算」与「费用未知」，并给出全部调用的 token 合计；`overview` 给出所有项目合计与各项目合计（`GET /api/v1/usage`）；提供单次尝试合计
+- `src/task-center/usage-ledger.ts` — 用量账本（只统计、不限额，D21）：`model_usage` 记录每次调用的 token、供应商、项目、阶段与尝试，费用按官方价折算；无单价或无用量时 `cost_micros` 为 NULL（不是 $0），合计分「按官方价折算」与「费用未知」，并给出全部调用的 token 合计；`overview` 给出所有项目合计与各项目合计（`GET /api/v1/usage`，可带 `since` 只统计该时刻及之后的调用）；提供单次尝试合计
 - `src/task-center/usage-alerts.ts` — 执行异常提醒：单次尝试按官方价超过 `alerts.attemptCostUsd`，或含费用未知调用且 token 超过 `alerts.attemptTokens` 时记一条 `attempt.usage_alert`（每次尝试最多一次，`usage_alerts` 表去重），只提醒、不中止执行
 - `src/task-center/model-settlement.ts` — 模型代理与供应商诊断共用的结算：按官方价折算并记账，成功缺用量或中断前无用量记为未知，上游错误无用量记 $0
 - `src/task-center/retention.ts` — 清理与保留：被管理员停止 / 拒绝的任务关闭草稿 PR（附说明）、分支保留 7 天后删除；任务结束后先存提交与 diff 摘要，worktree 保留 3 天（磁盘超限时从最早结束的提前删）；日志压缩后保留 30 天；数据库每日快照保留 7 份。清理按「种类:工作项」业务键登记，执行前先查现状，重放安全
@@ -115,29 +116,30 @@
 
 ### 6. 偃师桌面端 (`desktop/`，Tauri 2，pnpm workspace 包 `agent-os-desktop`；产品事实见 `desktop/PRODUCT.md`，视觉系统见 `desktop/DESIGN.md`)
 - `desktop/src-tauri/src/lib.rs` — Rust 外壳：`save_token` / `load_token` / `delete_token` 读写 macOS 钥匙串（服务名 `agent-os.task-center`，账户为核心地址），`detect_local_cli`（`local_cli.rs`）查找本机 `claude` / `codex` / `gemini` 并按白名单读取 `~/.claude/settings.json`、`~/.codex/config.toml`、`~/.gemini/settings.json`（只取鉴权方式与模型名）中的非机密项（地址、凭证种类、Key 变量名、模型、协议），凭证的值不出 Rust、含凭证的地址与额外请求头整项不导入；注册 deep-link 插件，`tauri.conf.json` 声明 `agent-os` 协议（打包后写入 Info.plist，`tauri dev` 下 macOS 不会路由该协议）
-- `desktop/src/credentials.ts` — 令牌只进钥匙串（浏览器调试时只留内存），核心地址存 localStorage
+- `desktop/src/credentials.ts` — 令牌只进钥匙串（浏览器调试时只留内存），核心地址与明暗偏好存 localStorage（本地存储只在这个文件里使用）
 - `desktop/src/api.ts` — 核心管理 API 客户端（Bearer 令牌）：健康检查、项目、快照、工作项详情与事件历史、用量、发布工作项与各类决定、接入配置读写与仓库访问检查
 - `desktop/src/sse.ts` — 用 fetch 读 SSE（EventSource 不能带 Authorization 头）与增量帧解析
 - `desktop/src/board.ts` — 看板纯函数：快照 + 按序号应用事件（重复/过期事件忽略），卡片的阶段、负责人、阻塞原因、下一步
 - `desktop/src/live-board.ts` — 实时看板：快照 → 带序号订阅 → 断线退避重连，收到 `reset` 重拉快照，令牌无效停止重连
 - `desktop/src/deep-link.ts` — 深链接：解析 `agent-os://task/<id>`（只认 task、id 只允许字母数字与连字符），冷启动用 `getCurrent`、运行中用 `onOpenUrl`
-- `desktop/src/decisions.ts` — 「需要我决定」条目：待作答澄清、待定门禁审批（方案 / 合并 / 发布）、越界请求，以及各门禁可用的决定；建议区候选（批准开发 / 拒绝 / 要求重评）排在其后
+- `desktop/src/decisions.ts` — 「等你处理」的条目：待作答澄清、待定门禁审批（方案 / 合并 / 发布，带门禁种类；合并门禁 CI 为 success、测试阶段已完成且没有 `mergeError` 时 `ready`）、越界请求，以及各门禁可用的决定；建议区候选（批准开发 / 拒绝 / 要求重评）排在其后；`decisionWorkItem` 取条目所属任务
 - `desktop/src/agent-choice.ts` — 新建任务时按阶段能力指定执行 Agent 的纯函数：按任务类型只列会经过的阶段能力，读出表单选择
-- `desktop/src/instructions.ts` — 运行中纠正（PC-02）的纯函数：要求的状态说法与色调、进展说明（「已载入」不等于已完成）、暂停提示、追加草稿（幂等键随草稿保存，发送成功才换新）、能否追加；任务详情的「追加执行要求」区由 `ui/detail.ts` 的 `instructionSection` 渲染，「待我决定」的「改变方案」组由 `decisions.ts` / `inbox.ts` 整理，时间线记下每一步与被作废的迟到结果
-- `desktop/src/relations.ts` — 任务关系（PC-03）的纯函数：从正在查看的任务看关系的方向、状态与色调（送达与采用分开）、新建表单的四种安排到来源 / 目标的换算、可选的另一端任务；任务详情的关联区由 `ui/detail.ts` 的 `relationSection` 渲染（移除先展开确认），「待我决定」的「关系安排」组由 `decisions.ts` / `inbox.ts` 整理
-- `desktop/src/archive.ts` — 归档（纯函数）：已结束（完成 / 失败）的任务可以收起；任务列表与流转视图不显示已归档的，任务列表底部「已归档」区可展开查看，已结束的槽位有「全部归档」，任务详情可归档 / 取消归档；⌘K 仍能搜到（标「已归档」）
+- `desktop/src/instructions.ts` — 运行中纠正（PC-02）的纯函数：要求的状态说法与色调、进展说明（「已载入」不等于已完成）、暂停提示、追加草稿（幂等键随草稿保存，发送成功才换新）、能否追加；任务详情的「追加执行要求」区由 `ui/detail.ts` 的 `instructionSection` 渲染，「等你处理」的「改变方案」一行由 `decisions.ts` / `inbox.ts` 整理，时间线记下每一步与被作废的迟到结果
+- `desktop/src/relations.ts` — 任务关系（PC-03）的纯函数：从正在查看的任务看关系的方向、状态与色调（送达与采用分开）、新建表单的四种安排到来源 / 目标的换算、可选的另一端任务；任务详情的关联区由 `ui/detail.ts` 的 `relationSection` 渲染（移除先展开确认），「等你处理」的「关系安排」一行由 `decisions.ts` / `inbox.ts` 整理
+- `desktop/src/archive.ts` — 归档（纯函数）：已结束（完成 / 失败）的任务可以收起；大厅不显示已归档的，设置的「任务归档」分页列出已归档的任务，已结束的每类有「全部归档」，任务详情可归档 / 取消归档；⌘K 仍能搜到（标「已归档」）
 - `desktop/src/timeline.ts` — 任务时间线纯函数：对比同一实体的前后版本，把事件历史整理成「谁、何时、做了什么」的批注（阶段认领 / 完成 / 失败 / 待人处理、门禁与越界请求的开出与决定、方案与澄清）
 - 任务时间线接口返回最近 2000 条事件并按序号升序排列；较早记录被清理或超出本次加载范围时，`truncated` 为 true，桌面端显示提示。
-- `desktop/src/inbox.ts` — 待我决定的分组纯函数：门禁 → 越界请求 → 待澄清 → 执行受阻（待人处理却没有可作出的决定）→ 影子模式 → 建议区
+- `desktop/src/lobby.ts` — 大厅的纯函数（设计见 `docs/superpowers/specs/2026-11-12-lobby-design.md`，L1）：`LANES` 把 stageKey 映射到六个阶段行（方案 / 研发 / 交付 · CI / 测试 / 审批 / 完成），`laneEntry` 给出状态色与标签（「已等 3 天 18 时」「coder · 研发 已 1 时」「核心 · 合并中」），`lanes` 只取未归档、已结束的限最近 7 天、每行最多 8 条；`orderGroups` 把待决定事项、执行受阻、项目方案与巡检建议合成「等你处理」各组（可以合并的 PR / 合并等你审 / 发布 / 方案 / 问题 / 越界 / 改变方案 / 关系 / 受阻，建议区等为低优先级）；`mergeInOrder` 成组合并时按等待时间逐个调用门禁批准，一个被拒不影响其余（不加批量接口）；`startOfToday` / `topCounts` 给顶栏
 - `desktop/src/main.ts` — 入口：有令牌进主界面，否则连接画面；深链接在主界面就绪前先记下
-- `desktop/src/ui/app.ts` — 主界面（三栏：导航与项目 / 进程单架 / 展开的进程单）：实时数据驱动、按区域重画（放行板只在所代表的决定变化时重画，不冲掉正在填写的内容）、进程单换槽的 FLIP 动画、⌘N 新建、⌘K 跳转、窄于 760px 的紧凑模式（单栏、放行板只读）
+- `desktop/src/ui/app.ts` — 主界面：一个大厅（顶栏 + 进度 + 等你处理，右侧常驻总管），点任务、待办、配置项都在右侧抽屉打开（Esc 关闭），接入 / 机器 / 用量 / 任务归档收在「设置」页；实时数据驱动、按区域重画（抽屉底部的决定区只在所代表的决定变化时重画，不冲掉正在填写的内容）、⌘N 新建、⌘K 跳转、深链接打开抽屉；明暗跟随系统或手动固定（偏好经 `credentials.ts` 存 localStorage）；窄于 1000px 上下排列，≤ 620px 进度改为纵向、抽屉占满
 - `desktop/src/engines.ts` — 执行引擎与模型厂商的对应关系（纯数据），与核心 `NATIVE_ENGINE_PROVIDER` / `DIRECT_PROVIDERS` 保持一致
 - `desktop/src/local-setup.ts` — 本机 CLI 导入与按角色推荐（纯函数）：检测结果 → 连接与 Agent 草稿及注意事项（别名 / 未定价模型、账号登录、Chat 协议不能导入）；为未被承担的能力推荐角色，模型优先取连接目录，其次按系列取官方价格表中最新版本
 - `desktop/src/ui/setup.ts` — 「接入」页：模型连接、Agent、项目的列表与表单（Key 用密码框、不显示已保存的值，也可只填核心环境变量名），本机 CLI 检测与「导入为连接」、建议补充的角色，草稿预填与注意事项，配置变更后提示「待重启生效」
 - `desktop/src/ui/machines.ts` — 「机器」页（纯函数）：远端机器列表与状态（在线 / 自检未通过 / 离线 / 已吊销）、添加（生成只显示一次的加入码与命令）、修改名称 / 并发 / 项目范围、吊销；停留时每 10 秒刷新
-- `desktop/src/ui/usage.ts` — 侧栏用量（纯函数）：项目列表每个项目名旁显示该项目费用（有费用未知的调用时加「+」）；底部面板随所选项目显示费用、Token 与缓存率（缓存读取 ÷ 全部输入），「全部项目」为合计
-- `desktop/src/ui/detail.ts` / `strips.ts` / `connect.ts` — 任务详情与放行板（全界面唯一反白，红色只给人的决定）、进程单渲染、连接画面
-- 视觉方向「进程单塔台」：石墨色进程单架 + 纸质进程单，契约写在 `desktop/index.html` 的 body 开头注释里
+- `desktop/src/ui/usage.ts` — 用量面板（纯函数）：设置的「用量」分页按全部项目与各项目显示费用、Token 与缓存率（缓存读取 ÷ 全部输入）；顶栏「今日花费」取 `GET /api/v1/usage?since=<本机当天 0 点>`
+- `desktop/src/ui/lobby.ts` — 大厅的渲染（纯函数）：顶栏、进度、等你处理（成组合并的逐项结果）、设置页分页
+- `desktop/src/ui/detail.ts` / `connect.ts` — 任务详情与决定区（红色只给人的决定）、连接画面
+- 视觉方向「图纸大厅」：亮为白天的图纸、暗为夜间的晒图深蓝，四种语义色（进行中信号蓝、等你处理红、经过墨色、已完成淡灰），契约写在 `desktop/index.html` 的 body 开头注释里；`DESIGN.md` 仍是旧的「进程单塔台」，待大厅各切片完成后按实际界面重写
 - `desktop/.impeccable/design.json` — `DESIGN.md` 的配套设计数据（schemaVersion 2）：阴影、动效、断点、叙述规则与可独立渲染的组件示例；颜色与排版原始 token 仍以 `DESIGN.md` frontmatter 为准。
 - 核心 `listen.corsOrigins` 默认只放行 `tauri://localhost`、`http://tauri.localhost` 与开发服务器 `http://localhost:1420`
 

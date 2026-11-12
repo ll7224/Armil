@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { readdirSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { buildTimeline, actorOf } from '../desktop/src/timeline.ts';
-import { buildInbox, urgentCount } from '../desktop/src/inbox.ts';
+import { orderGroups, waitingCount } from '../desktop/src/lobby.ts';
 import { fromSnapshot } from '../desktop/src/board.ts';
 
 const T = n => `2026-10-25T08:00:${String(n).padStart(2, '0')}.000Z`;
@@ -66,7 +66,7 @@ test('timeline: clarifications, plans, retries and stops', () => {
   assert.equal(actorOf(undefined), '核心');
 });
 
-test('inbox: groups by urgency, catches blocked tasks with no pending decision, filters by project', () => {
+test('waiting orders: groups by urgency, catches blocked tasks with no pending decision, filters by project', () => {
   const board = fromSnapshot({ seq: 1, workItems: [
     { ...item({ id: 'w1', projectId: 'a', status: 'needs_attention' }), stages: [stage({ workItemId: 'w1', status: 'needs_attention', attentionReason: '等待合并审批' })] },
     { ...item({ id: 'w2', projectId: 'a', status: 'needs_attention' }), stages: [stage({ id: 's9', workItemId: 'w2', status: 'needs_attention', attentionReason: '项目预算已用尽' })] },
@@ -76,11 +76,11 @@ test('inbox: groups by urgency, catches blocked tasks with no pending decision, 
     { kind: 'candidate', id: 'c1', projectId: 'b', title: '建议区', body: '', url: 'u', score: 60, createdAt: T(1) },
     { kind: 'gate', id: 'g1', workItemId: 'w1', workItemTitle: 't', title: '合并审批', body: '', actions: ['approve'], createdAt: T(2) },
   ];
-  const groups = buildInbox(decisions, board);
-  assert.deepEqual(groups.map(g => [g.key, g.entries.length]), [['gate', 1], ['blocked', 1], ['candidate', 1]]);
-  assert.equal(groups[1].entries[0].reason, '项目预算已用尽', 'a budget pause shows up although nothing is pending');
-  assert.equal(urgentCount(groups), 2, 'suggestions do not count as urgent');
-  assert.deepEqual(buildInbox(decisions, board, 'b').map(g => g.key), ['candidate']);
+  const groups = orderGroups(decisions, board, { plans: [], suggestions: [] }, { callsign: id => id, projectName: id => id });
+  assert.deepEqual(groups.map(g => [g.key, g.entries.length]), [['plan', 1], ['blocked', 1], ['candidate', 1]]);
+  assert.equal(groups[1].entries[0].note, '项目预算已用尽', 'a budget pause shows up although nothing is pending');
+  assert.equal(waitingCount(groups), 2, 'suggestions do not count as urgent');
+  assert.deepEqual(orderGroups(decisions, board, { plans: [], suggestions: [] }, { callsign: id => id, projectName: id => id }, 'b').map(g => g.key), ['candidate']);
 });
 
 test('the desktop app never writes the admin token outside the keychain module', () => {
@@ -235,10 +235,9 @@ test('explicit retry selection shows availability and preserves the selected rou
 });
 
 test('ready task explains why its specified retry is waiting', async () => {
-  const {taskStrip}=await import('../desktop/src/ui/strips.ts'); const {taskSheet}=await import('../desktop/src/ui/detail.ts');
+  const {taskSheet}=await import('../desktop/src/ui/detail.ts');
   const waiting=stage({status:'ready',retryAgentId:'codex',agentId:'old',waitingReason:'等待指定 Agent codex 空闲'});
   const detail={...item({status:'running'}),stages:[waiting],gates:[],escalations:[],artifacts:[]};
-  assert.match(taskStrip(detail,'项目'),/等待指定 Agent codex 空闲/);
   assert.match(taskSheet(detail,{entries:[],truncated:false},'项目',{compact:false,back:false}),/等待指定 Agent codex 空闲/);
 });
 
@@ -376,7 +375,7 @@ test('provider save freezes edits and does not prefill an imported model the use
  globalThis.FormData=class {constructor(){} get(k){return ({name:'Relay',provider:'anthropic',headers:'{}',pricing:'[]',selectedModels:'["small"]',providerEnabled:'true'})[k]??null} has(){return false}};
  const draft={agent:{id:'coder',role:'程序员',capabilities:['develop'],engine:'claude-code',provider:'anthropic',model:'main',smallModel:'small'},notes:[]};
  const snapshot={revision:'r2',restartRequired:true,createdConnectionId:'provider-new',connections:[{id:'provider-new',name:'Relay',provider:'anthropic',enabled:true,enabledModels:['small'],pricing:[],headers:{},keyConfigured:true}],agents:[],projects:[],pricing:[]};
- Object.assign(app,{setupData:{...snapshot,revision:'r'},selection:{kind:'setup',section:'connection',draft},client:{saveSetup:()=>response},root:{querySelector:()=>slot},renderList(){},connectionDiagnostics:{preferredModel(){},hasProbeResults(){return false}}});
+ Object.assign(app,{setupData:{...snapshot,revision:'r'},selection:{kind:'setup',section:'connection',draft},client:{saveSetup:()=>response},root:{querySelector:()=>slot},renderDesk(){},connectionDiagnostics:{preferredModel(){},hasProbeResults(){return false}}});
  const pending=app.saveSetup(form); assert.equal(fieldset.disabled,true); assert.equal(submit.disabled,true);
  resolve(snapshot); await pending; assert.equal(fieldset.disabled,false); assert.equal(app.continueDraft.agent.model,'');
  assert.equal(app.continueDraft.agent.smallModel,'small'); assert.match(app.continueDraft.notes.join(''),/重新选择模型/);

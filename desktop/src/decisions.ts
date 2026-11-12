@@ -12,7 +12,15 @@ import type { GateAction, GateApproval, IntakeReport, QuestionOptions } from './
 /** 一条待处理事项 */
 export type Decision =
   | { kind: 'clarification'; id: string; workItemId: string; workItemTitle: string; title: string; questions: string[]; options: Array<QuestionOptions | null>; createdAt: string }
-  | { kind: 'gate'; id: string; workItemId: string; workItemTitle: string; title: string; body: string; actions: GateAction[]; createdAt: string }
+  | {
+    kind: 'gate'; id: string; workItemId: string; workItemTitle: string; title: string; body: string; actions: GateAction[]; createdAt: string;
+    /** 哪道门禁；旧数据没有时按方案审核处理 */
+    gate?: GateApproval['gate'];
+    /** 合并门禁的 CI 与测试都已通过、上次合并也没有被平台拒绝：大厅里可以和同类一起合并 */
+    ready?: boolean;
+    /** 上次合并被平台拒绝的原因（冲突、分支保护）：核心已作废批准、按同一提交重开了审批 */
+    mergeError?: string;
+  }
   | { kind: 'escalation'; id: string; workItemId: string; workItemTitle: string; title: string; body: string; loopback: boolean; createdAt: string }
   /** 待批准的改变方案（运行中纠正，PC-02）：批准后载入，拒绝则按原要求继续 */
   | { kind: 'instruction'; id: string; workItemId: string; workItemTitle: string; title: string; body: string; createdAt: string }
@@ -51,6 +59,11 @@ export const ACTION_LABELS: Record<GateAction, string> = {
 /** 改变方案的决定 */
 export const INSTRUCTION_ACTIONS = ['approve', 'reject'] as const;
 
+/** 与工作项绑定的决定才有 workItemId */
+export function decisionWorkItem(decision: Decision): string | undefined {
+  return 'workItemId' in decision ? decision.workItemId : undefined;
+}
+
 /** 越界请求种类的中文名 */
 const ESCALATION_KINDS = { network: '网络访问', agent: 'Agent 申请', delivery: '交付检查', repair: '修复上限' } as const;
 
@@ -71,6 +84,17 @@ function describeGate(gate: GateApproval): { title: string; body: string } {
   return { title: `发布审批：${subject.environment ?? ''}（合并提交 ${short(subject.mergedSha)}）`, body: `流水线：${subject.workflow ?? ''}` };
 }
 
+/**
+ * 合并门禁是否可以直接合并：证据里 CI 为 success、测试阶段已完成，且没有上次合并失败的记录。
+ * 只用于界面分组（「N 个 PR 可以合并」）；批准仍走门禁接口，头提交变了核心会拒绝。
+ */
+export function mergeReady(gate: GateApproval): boolean {
+  if (gate.gate !== 'merge') return false;
+  const ci = gate.evidence.ci as { state?: string } | undefined;
+  const testResult = gate.evidence.test as { status?: string } | null | undefined;
+  return ci?.state === 'success' && testResult?.status === 'completed' && !gate.evidence.mergeError;
+}
+
 /** 整理待处理事项；工作项标题取自看板，看板里还没有时显示工作项 id */
 export function toDecisions(pending: PendingDecisions, board: Board, projectName: (id: string) => string = id => id): Decision[] {
   const titleOf = (id: string) => board.items.get(id)?.title ?? id;
@@ -81,7 +105,8 @@ export function toDecisions(pending: PendingDecisions, board: Board, projectName
     })),
     ...pending.gates.map(gate => ({
       kind: 'gate' as const, id: gate.id, workItemId: gate.workItemId, workItemTitle: titleOf(gate.workItemId),
-      ...describeGate(gate), actions: GATE_ACTIONS[gate.gate], createdAt: gate.createdAt,
+      ...describeGate(gate), actions: GATE_ACTIONS[gate.gate], createdAt: gate.createdAt, gate: gate.gate, ready: mergeReady(gate),
+      ...(typeof gate.evidence.mergeError === 'string' ? { mergeError: gate.evidence.mergeError } : {}),
     })),
     ...pending.escalations.map(escalation => ({
       kind: 'escalation' as const, id: escalation.id, workItemId: escalation.workItemId, workItemTitle: titleOf(escalation.workItemId),
