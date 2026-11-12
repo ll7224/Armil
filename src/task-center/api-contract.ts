@@ -537,6 +537,28 @@ export const UsageOverviewSchema = z.object({
   projects: z.array(UsageTotalsSchema.extend({ projectId: z.string() })),
 }).meta({ id: 'UsageOverview' });
 
+/** 进度图（偃师大厅）：每个任务停在哪个阶段、什么状态、从何时到何时；由核心从事件历史重放得出 */
+export const ProgressSchema = z.object({
+  since: z.string(),
+  now: z.string().describe('生成快照的时刻：最后一段画到这里'),
+  items: z.array(z.object({
+    id: z.string(), projectId: z.string(), title: z.string(), status: z.enum(['pending', 'running', 'needs_attention', 'completed', 'failed']),
+    stoppedAt: z.string().optional(), archivedAt: z.string().optional(), createdAt: z.string(), updatedAt: z.string(),
+    incomplete: z.boolean().describe('较早的事件已清理，起点之前的时刻不完整'),
+    reason: z.string().optional().describe('当前等待或待人处理的原因'),
+    segments: z.array(z.object({
+      stageKey: z.string().describe('核心的阶段标识；任务完成后为 done'),
+      state: z.enum(['queued', 'running', 'waiting', 'failed', 'done']),
+      attempt: z.number().int(),
+      agentId: z.string().optional(),
+      startedAt: z.string(),
+      endedAt: z.string().nullable().describe('还在这一段时为 null'),
+      returned: z.string().optional().describe('这一段之后退回了更早的阶段（返工）的原因'),
+    })),
+  })),
+  relations: z.array(WorkItemRelationSchema.pick({ id: true, kind: true, sourceWorkItemId: true, targetWorkItemId: true, status: true })),
+}).meta({ id: 'Progress' });
+
 /** 阶段某次尝试的执行日志（容器原始输出）；过长时只返回末尾部分 */
 export const StageLogSchema = z.object({
   stageId: z.string(),
@@ -673,7 +695,7 @@ const SCHEMAS = [
   ConnectionDiagnosticsSchema, ConnectionDiagnosticsResultSchema, SetupChangeSchema, SetupSnapshotSchema, RepositoryCheckSchema, RepositoryCheckResultSchema,
   DiscussionMessageSchema, DiscussionSchema, DiscussionPostSchema, ProjectDiscussionMessageSchema, ProjectDiscussionSchema,ProjectPlanSchema,ProjectPlanDecisionSchema,ProjectSuggestionSchema,ProjectInspectionSchema,ProjectSuggestionsDecisionSchema,ProjectReviewsSchema,ProjectSuggestionsSchema,
   WorkItemControlSchema, WorkItemControlsSchema, WorkItemInstructionInputSchema, WorkItemInstructionSchema, WorkItemInstructionDecisionSchema, WorkItemRelationInputSchema, WorkItemRelationSchema, WorkItemRelationDecisionSchema, WorkItemRelationRemoveSchema, PublishAgentOptionsSchema, ErrorSchema, NewWorkItemSchema, WorkItemSchema, StageTaskSchema, WorkItemDetailSchema,
-  ProjectSummarySchema, SnapshotSchema, ProjectUsageSchema, UsageOverviewSchema, StageLogSchema, TokenSchema,
+  ProjectSummarySchema, SnapshotSchema, ProjectUsageSchema, UsageOverviewSchema, ProgressSchema, StageLogSchema, TokenSchema,
   EscalationSchema, NetworkDenialSchema, EscalationDecisionSchema, GateApprovalSchema, GateDecisionSchema,
   ProductArtifactSchema, ClarificationAnswerSchema, CandidateScoreSchema, IssueCandidateSchema, CandidateDecisionSchema,
   IntakeStateSchema, IntakeReportSchema, ThresholdConfirmSchema, DiffSummarySchema, CleanupTaskSchema,
@@ -762,6 +784,17 @@ export function buildOpenApiDocument(version: string): Record<string, unknown> {
           summary: '发布任务时按阶段能力可选的执行 Agent',
           parameters: [{ name: 'id', in: 'path', required: true, schema: { type: 'string' } }],
           responses: { 200: { description: '可选 Agent', ...json('PublishAgentOptions') }, 401: errors[401], 404: { description: '项目不存在', ...json('Error') } },
+        },
+      },
+      '/api/v1/progress': {
+        get: {
+          summary: '进度图：未归档、还没结束或 since 之后有变化的任务，每个任务按阶段的时间段；以及它们之间的关系',
+          parameters: [
+            { name: 'since', in: 'query', required: false, description: '缺省为 7 天前', schema: { type: 'string', format: 'date-time' } },
+            { name: 'project', in: 'query', required: false, schema: { type: 'string' } },
+            { name: 'workItemId', in: 'query', required: false, description: '只要这一个任务（含已归档的），用于按事件增量更新', schema: { type: 'string' } },
+          ],
+          responses: { 200: { description: '进度', ...json('Progress') }, 400: errors[400], 401: errors[401], 404: { description: '项目未配置', ...json('Error') } },
         },
       },
       '/api/v1/usage': {

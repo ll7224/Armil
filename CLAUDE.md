@@ -91,6 +91,7 @@
 - `src/task-center/model-proxy.ts` — 模型代理（独立端口）：按执行尝试签发临时令牌，剥离客户端凭证并注入真实 Key（令牌绑定了 Agent 连接时只走该连接，否则走项目上游；按上游的 `auth` 用 `x-api-key` 或 Bearer，并附上 `headers` 里的固定请求头，以接入中转；派给远端机器的尝试令牌只在经该机器隧道连入时有效，D24），透传 Anthropic Messages / OpenAI Responses / Gemini generateContent（含 SSE；Gemini 路由 `/google/v1beta/models/<模型>:<方法>` 从路径取模型，令牌可用 `x-goog-api-key`，查询参数里的 `key` 一律去掉）；准入只看配置（Key、模型是否在本次尝试允许的目录内），不因费用、价格或预算拒绝；按官方价折算费用记账（无单价或无用量记为未知），记账后通知执行异常提醒检查；上游 429 通知调度器（CLI 重试后仍失败才转待人处理）（D21）
 - `src/task-center/model-usage.ts` — 用量计量：统一三种协议的 usage（JSON、SSE 与 Gemini 的 JSON 数组流式累积；Gemini 普通输入 = 提示 − 缓存命中 + 工具结果，输出含思考，缓存写入为 0），按官方价格表换算微美元；OpenAI 的缓存写入（`cache_write_tokens`，30 分钟 / 12 小时明细）从普通输入中拆出，与 Anthropic 5 分钟 / 1 小时写入共用 `cacheWritePerMTok` / `cacheWrite1hPerMTok`；价格条目可带 `longContext`（`thresholdTokens` + 一组单价），提示长度（普通输入 + 缓存读写）超过阈值时整次请求按长档计价（#93）
 - `src/task-center/usage-ledger.ts` — 用量账本（只统计、不限额，D21）：`model_usage` 记录每次调用的 token、供应商、项目、阶段与尝试，费用按官方价折算；无单价或无用量时 `cost_micros` 为 NULL（不是 $0），合计分「按官方价折算」与「费用未知」，并给出全部调用的 token 合计；`overview` 给出所有项目合计与各项目合计（`GET /api/v1/usage`，可带 `since` 只统计该时刻及之后的调用）；提供单次尝试合计
+- `src/task-center/progress.ts` — 进度图的时间线（偃师大厅 L2）：`buildProgress` 按时刻成组重放 `work_item.created` / `work_item.updated` / `stage_task.updated`，每次取当前位置（第一个未完成的阶段，完成后为 done），位置、状态或尝试一变就开新一段（queued / running / waiting / failed / done，执行中带执行者）；退回更早的阶段时上一段标 `returned`（原因取失败阶段的 error）；看不到创建事件时标 `incomplete`、只画看得到的部分，最后一段以数据库当前状态为准。`progressSnapshot` 取未归档、还没结束或 since 之后有变化的任务及它们之间有效 / 等批准的关系（`GET /api/v1/progress?since=&project=&workItemId=`，since 缺省 7 天前；`workItemId` 只要一个任务，供桌面端按事件增量更新）；事件经 `TaskStore.listProgressEvents` 读取
 - `src/task-center/usage-alerts.ts` — 执行异常提醒：单次尝试按官方价超过 `alerts.attemptCostUsd`，或含费用未知调用且 token 超过 `alerts.attemptTokens` 时记一条 `attempt.usage_alert`（每次尝试最多一次，`usage_alerts` 表去重），只提醒、不中止执行
 - `src/task-center/model-settlement.ts` — 模型代理与供应商诊断共用的结算：按官方价折算并记账，成功缺用量或中断前无用量记为未知，上游错误无用量记 $0
 - `src/task-center/retention.ts` — 清理与保留：被管理员停止 / 拒绝的任务关闭草稿 PR（附说明）、分支保留 7 天后删除；任务结束后先存提交与 diff 摘要，worktree 保留 3 天（磁盘超限时从最早结束的提前删）；日志压缩后保留 30 天；数据库每日快照保留 7 份。清理按「种类:工作项」业务键登记，执行前先查现状，重放安全
@@ -130,14 +131,16 @@
 - `desktop/src/timeline.ts` — 任务时间线纯函数：对比同一实体的前后版本，把事件历史整理成「谁、何时、做了什么」的批注（阶段认领 / 完成 / 失败 / 待人处理、门禁与越界请求的开出与决定、方案与澄清）
 - 任务时间线接口返回最近 2000 条事件并按序号升序排列；较早记录被清理或超出本次加载范围时，`truncated` 为 true，桌面端显示提示。
 - `desktop/src/lobby.ts` — 大厅的纯函数（设计见 `docs/superpowers/specs/2026-11-12-lobby-design.md`，L1）：`LANES` 把 stageKey 映射到六个阶段行（方案 / 研发 / 交付 · CI / 测试 / 审批 / 完成），`laneEntry` 给出状态色与标签（「已等 3 天 18 时」「coder · 研发 已 1 时」「核心 · 合并中」），`lanes` 只取未归档、已结束的限最近 7 天、每行最多 8 条；`orderGroups` 把待决定事项、执行受阻、项目方案与巡检建议合成「等你处理」各组（可以合并的 PR / 合并等你审 / 发布 / 方案 / 问题 / 越界 / 改变方案 / 关系 / 受阻，建议区等为低优先级）；`mergeInOrder` 成组合并时按等待时间逐个调用门禁批准，一个被拒不影响其余（不加批量接口）；`startOfToday` / `topCounts` 给顶栏
+- `desktop/src/progress.ts` — 进度图模型（纯函数）：`timeScale` 把所有可见任务都没有变化、超过 6 小时的时段压成一小段（只改宽度、不改时刻）；`buildGraph` 按当前所在行每行最多取 8 条（其余记「还有 N 个」），同一行时间重叠的任务各占一条道、不重叠的共用，算出每条线、执行中 / 等你处理的标记段、关系虚线（来源终点 → 目标起点）与本机每天 0 点的网格；`mergeProgress` 按 SSE 增量换掉一个任务及与它有关的关系，已归档或已结束且早于起点的移出
+- `desktop/src/ui/progress-graph.ts` — 进度图的 SVG：每个任务一个可聚焦的 `<g class="train">`（回车打开详情），悬停 / 聚焦时其余淡出（CSS `:has`），当前未结束的任务在「现在」右侧写编号、状态与标题；断轴记号、关系虚线与「较早记录已清理」的点线开头
 - `desktop/src/main.ts` — 入口：有令牌进主界面，否则连接画面；深链接在主界面就绪前先记下
-- `desktop/src/ui/app.ts` — 主界面：一个大厅（顶栏 + 进度 + 等你处理，右侧常驻总管），点任务、待办、配置项都在右侧抽屉打开（Esc 关闭），接入 / 机器 / 用量 / 任务归档收在「设置」页；实时数据驱动、按区域重画（抽屉底部的决定区只在所代表的决定变化时重画，不冲掉正在填写的内容）、⌘N 新建、⌘K 跳转、深链接打开抽屉；明暗跟随系统或手动固定（偏好经 `credentials.ts` 存 localStorage）；窄于 1000px 上下排列，≤ 620px 进度改为纵向、抽屉占满
+- `desktop/src/ui/app.ts` — 主界面：一个大厅（顶栏 + 进度 + 等你处理，右侧常驻总管），点任务、待办、配置项都在右侧抽屉打开（Esc 关闭），接入 / 机器 / 用量 / 任务归档收在「设置」页；进度图启动与重连时整份读取，之后按 `work_item.*` / `stage_task.updated` / 关系事件只重取变化的那一个任务，窄屏横向滚动、默认停在「现在」；实时数据驱动、按区域重画（抽屉底部的决定区只在所代表的决定变化时重画，不冲掉正在填写的内容）、⌘N 新建、⌘K 跳转、深链接打开抽屉；明暗跟随系统或手动固定（偏好经 `credentials.ts` 存 localStorage）；窄于 1000px 上下排列，≤ 620px 进度改为纵向、抽屉占满
 - `desktop/src/engines.ts` — 执行引擎与模型厂商的对应关系（纯数据），与核心 `NATIVE_ENGINE_PROVIDER` / `DIRECT_PROVIDERS` 保持一致
 - `desktop/src/local-setup.ts` — 本机 CLI 导入与按角色推荐（纯函数）：检测结果 → 连接与 Agent 草稿及注意事项（别名 / 未定价模型、账号登录、Chat 协议不能导入）；为未被承担的能力推荐角色，模型优先取连接目录，其次按系列取官方价格表中最新版本
 - `desktop/src/ui/setup.ts` — 「接入」页：模型连接、Agent、项目的列表与表单（Key 用密码框、不显示已保存的值，也可只填核心环境变量名），本机 CLI 检测与「导入为连接」、建议补充的角色，草稿预填与注意事项，配置变更后提示「待重启生效」
 - `desktop/src/ui/machines.ts` — 「机器」页（纯函数）：远端机器列表与状态（在线 / 自检未通过 / 离线 / 已吊销）、添加（生成只显示一次的加入码与命令）、修改名称 / 并发 / 项目范围、吊销；停留时每 10 秒刷新
 - `desktop/src/ui/usage.ts` — 用量面板（纯函数）：设置的「用量」分页按全部项目与各项目显示费用、Token 与缓存率（缓存读取 ÷ 全部输入）；顶栏「今日花费」取 `GET /api/v1/usage?since=<本机当天 0 点>`
-- `desktop/src/ui/lobby.ts` — 大厅的渲染（纯函数）：顶栏、进度、等你处理（成组合并的逐项结果）、设置页分页
+- `desktop/src/ui/lobby.ts` — 大厅的渲染（纯函数）：顶栏、进度（有进度图时画进度图，旧核心没有进度接口时退回阶段行）、等你处理（成组合并的逐项结果）、设置页分页
 - `desktop/src/ui/detail.ts` / `connect.ts` — 任务详情与决定区（红色只给人的决定）、连接画面
 - 视觉方向「图纸大厅」：亮为白天的图纸、暗为夜间的晒图深蓝，四种语义色（进行中信号蓝、等你处理红、经过墨色、已完成淡灰），契约写在 `desktop/index.html` 的 body 开头注释里；`DESIGN.md` 仍是旧的「进程单塔台」，待大厅各切片完成后按实际界面重写
 - `desktop/.impeccable/design.json` — `DESIGN.md` 的配套设计数据（schemaVersion 2）：阴影、动效、断点、叙述规则与可独立渲染的组件示例；颜色与排版原始 token 仍以 `DESIGN.md` frontmatter 为准。

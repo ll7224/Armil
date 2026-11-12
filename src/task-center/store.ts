@@ -3376,6 +3376,33 @@ export class TaskStore {
     }) as TaskEvent);
   }
 
+  /**
+   * 进度图要重放的事件：工作项创建 / 更新与阶段更新，按工作项分组、序号升序。
+   * @param workItemId 只要某一个工作项时传入
+   */
+  listProgressEvents(workItemId?: string): Map<string, TaskEvent[]> {
+    const owner = `COALESCE(json_extract(payload, '$.workItem.id'), json_extract(payload, '$.stageTask.workItemId'))`;
+    const rows = this.db.prepare(`
+      SELECT *, ${owner} AS owner FROM events
+      WHERE type IN ('work_item.created', 'work_item.updated', 'stage_task.updated')${workItemId ? ` AND ${owner} = ?` : ''}
+      ORDER BY seq
+    `).all(...(workItemId ? [workItemId] : [])) as Row[];
+    const byItem = new Map<string, TaskEvent[]>();
+    for (const row of rows) {
+      const list = byItem.get(row.owner as string) ?? [];
+      list.push({ seq: row.seq as number, type: row.type as TaskEventType, createdAt: row.created_at as string, payload: JSON.parse(row.payload as string) } as TaskEvent);
+      byItem.set(row.owner as string, list);
+    }
+    return byItem;
+  }
+
+  /** 若干工作项之间仍有效或等批准的关系 */
+  listRelationsAmong(workItemIds: string[]): WorkItemRelation[] {
+    const ids = new Set(workItemIds);
+    return (this.db.prepare(`SELECT * FROM work_item_relations WHERE status IN ('active', 'awaiting_decision') ORDER BY created_at, rowid`).all() as Row[])
+      .map(toRelation).filter(relation => ids.has(relation.sourceWorkItemId) && ids.has(relation.targetWorkItemId));
+  }
+
   /** 只保留最新的 keep 条事件；返回删除条数 */
   pruneEvents(keep: number): number {
     const { changes } = this.db.prepare('DELETE FROM events WHERE seq <= ?').run(this.latestEventSeq() - keep);

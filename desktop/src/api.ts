@@ -139,6 +139,15 @@ export class CoreClient {
   }
 
   /**
+   * 进度图：since 之后有变化或还没结束的任务的阶段时间段与关系。
+   * @param workItemId 只要这一个任务（按 SSE 事件增量更新时用）
+   */
+  progress(options: { since?: string; workItemId?: string } = {}): Promise<import('./types.js').ProgressSnapshot> {
+    const query = new URLSearchParams(Object.entries(options).filter((entry): entry is [string, string] => Boolean(entry[1])));
+    return this.request(`/api/v1/progress${query.size ? `?${query}` : ''}`);
+  }
+
+  /**
    * 用量总览：所有项目合计与各项目合计，用于设置里的「用量」。
    * @param since 只统计该时刻（ISO）及之后的调用，顶栏的「今日花费」传本机当天 0 点
    */
