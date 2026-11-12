@@ -64,10 +64,11 @@ function projectScope(projects: ProjectSummary[], selected?: string): string {
 }
 
 /**
- * 进度：每一行是一个阶段，任务停在哪一行就画在哪一行（按时间展开的运行图在 L2）。
+ * 进度：有进度图时画进度图（按时间展开）；核心还没有进度接口时退回阶段行——每一行是一个阶段，任务停在哪一行就列在哪一行。
  * @param projectId 只看某个项目时，额外给出和产品经理讨论这个项目的入口
+ * @param graph 进度图的 HTML（见 progress-graph.ts）
  */
-export function progressHtml(lanes: Lane[], projects: ProjectSummary[], projectId?: string): string {
+export function progressHtml(lanes: Lane[], projects: ProjectSummary[], projectId?: string, graph?: string): string {
   const total = lanes.reduce((sum, lane) => sum + lane.entries.length + lane.more, 0);
   const rows = lanes.map(lane => `<div class="lane-row lane-${lane.key}">
       <h3 class="lane-name">${esc(lane.label)}</h3>
@@ -77,9 +78,9 @@ export function progressHtml(lanes: Lane[], projects: ProjectSummary[], projectI
     </div>`).join('');
   const discuss = projectId ? `<button type="button" class="btn-line" data-project-chat="${esc(projectId)}">和产品经理讨论这个项目</button>` : '';
   return `<section class="progress" aria-labelledby="progress-title">
-    <div class="desk-head"><h2 id="progress-title">进度<span class="sub">每一行是一个阶段；红色在等你处理，蓝色正在执行，灰色已结束（最近 7 天）。点一个任务看详情。</span></h2>${discuss}</div>
+    <div class="desk-head"><h2 id="progress-title">进度<span class="sub">${graph ? '每条线是一个任务：竖线是很快通过的阶段，横线是停在某个阶段；红色段在等你处理（最近 7 天）。点一条线看详情。' : '每一行是一个阶段；红色在等你处理，蓝色正在执行，灰色已结束（最近 7 天）。点一个任务看详情。'}</span></h2>${discuss}</div>
     ${projectScope(projects, projectId)}
-    ${total ? `<div class="lanes">${rows}</div>` : `<div class="empty"><p class="empty-title">${projectId ? '这个项目最近没有任务' : '还没有任务'}</p><p class="empty-text">新建一个任务，或者在右边对总管说要做什么。明确的小需求会直接派给研发 Agent。</p><button type="button" class="btn-ink" data-new>${ICONS.plus}<span>新建任务</span></button></div>`}
+    ${total ? graph ?? `<div class="lanes">${rows}</div>` : `<div class="empty"><p class="empty-title">${projectId ? '这个项目最近没有任务' : '还没有任务'}</p><p class="empty-text">新建一个任务，或者在右边对总管说要做什么。明确的小需求会直接派给研发 Agent。</p><button type="button" class="btn-ink" data-new>${ICONS.plus}<span>新建任务</span></button></div>`}
   </section>`;
 }
 

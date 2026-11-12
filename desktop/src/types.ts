@@ -155,6 +155,33 @@ export interface UsageOverview {
   projects: Array<UsageTotals & { projectId: string }>;
 }
 
+/** 进度图的一个任务：按阶段的时间段，由核心从事件历史重放（GET /api/v1/progress） */
+export interface ProgressItem {
+  id: string; projectId: string; title: string; status: WorkItemStatus;
+  stoppedAt?: string; archivedAt?: string; createdAt: string; updatedAt: string;
+  /** 较早的事件已清理，起点之前的时刻不完整 */
+  incomplete: boolean;
+  /** 当前等待或待人处理的原因 */
+  reason?: string;
+  segments: Array<{
+    /** 核心的阶段标识；任务完成后为 done */
+    stageKey: string;
+    state: 'queued' | 'running' | 'waiting' | 'failed' | 'done';
+    attempt: number; agentId?: string; startedAt: string;
+    /** 还在这一段时为 null */
+    endedAt: string | null;
+    /** 这一段之后退回了更早的阶段（返工）的原因 */
+    returned?: string;
+  }>;
+}
+
+export interface ProgressSnapshot {
+  since: string;
+  now: string;
+  items: ProgressItem[];
+  relations: Array<Pick<WorkItemRelation, 'id' | 'kind' | 'sourceWorkItemId' | 'targetWorkItemId' | 'status'>>;
+}
+
 export interface Snapshot {
   seq: number;
   workItems: BoardItem[];

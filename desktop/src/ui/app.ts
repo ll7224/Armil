@@ -19,7 +19,9 @@ import { deleteToken, inTauri, rememberTheme, savedTheme } from '../credentials.
 import { lanes, mergeInOrder, orderGroups, startOfToday, topCounts, waitingCount, type OrderGroup, type OrderKey } from '../lobby.js';
 import { LiveBoard, type ConnectionState } from '../live-board.js';
 import { buildTimeline, type TimelineEntry } from '../timeline.js';
-import type { BoardItem, Conversation, GateAction, LocalCli, TaskEvent, ModelProvider, ProjectSummary, ProjectUsage, PublishAgentOptions, UsageOverview, SetupAgent, SetupChange, SetupSnapshot, WorkItemDetail, JoinCode, Machines } from '../types.js';
+import type { BoardItem, Conversation, GateAction, LocalCli, TaskEvent, ModelProvider, ProgressSnapshot, ProjectSummary, ProjectUsage, PublishAgentOptions, UsageOverview, SetupAgent, SetupChange, SetupSnapshot, WorkItemDetail, JoinCode, Machines } from '../types.js';
+import { buildGraph, mergeProgress } from '../progress.js';
+import { progressGraph } from './progress-graph.js';
 import { agentChoiceHtml, readAgentChoice } from '../agent-choice.js';
 import { blockedPlate, clearedPlate, instructionSection, intakePlate, looseSheet, plate, relationSection, STATUS_NAMES, taskSheet, type InstructionFormState, type PlateState, type RelationFormState } from './detail.js';
 import { relationRequest } from '../relations.js';
@@ -82,6 +84,8 @@ export class App {
   /** 本机当天 0 点起的用量：顶栏的「今日花费」 */
   private todayUsage?: UsageOverview;
   private connection: ConnectionState = { kind: 'connecting' };
+  /** 进度图的数据（最近 7 天）；核心没有进度接口（旧核心）时为空，进度退回阶段行 */
+  private progress?: ProgressSnapshot;
   private view: View = 'lobby';
   private settingsTab: SettingsTab = 'connection';
   private theme: Theme = savedTheme();
@@ -150,6 +154,7 @@ export class App {
     this.bind();
     await this.loadProjects();
     void this.refreshUsage();
+    void this.loadProgress();
     this.live = new LiveBoard(this.client, {
       onBoard: board => this.onBoard(board),
       onState: state => this.onConnection(state),
@@ -202,6 +207,11 @@ export class App {
 
   /** 讨论区不在看板里：按事件合并消息；阶段变化可能改变「能否在讨论中出方案」，重新读取 */
   private onEvent(event: TaskEvent): void {
+    // 进度图只重取变化的那一个任务，不拉全量
+    const changed = event.type === 'work_item.created' || event.type === 'work_item.updated' ? event.payload.workItem.id
+      : event.type === 'stage_task.updated' ? event.payload.stageTask.workItemId
+      : event.type === 'work_item.relation' ? event.payload.relation.targetWorkItemId : undefined;
+    if (changed && this.progress) this.debounce(`progress:${changed}`, 300, () => void this.refreshProgressItem(changed));
     if (event.type === 'work_item.relation') {
       const { relation } = event.payload;
       this.debounce('decisions', 200, () => void this.refreshDecisions());
@@ -374,7 +384,7 @@ export class App {
 
   private onConnection(state: ConnectionState): void {
     this.connection = state;
-    if (state.kind === 'live') void this.coordination.refresh();
+    if (state.kind === 'live') { void this.coordination.refresh(); void this.loadProgress(); }
     if (state.kind === 'live' && this.selection?.kind === 'task' && this.discussions.has(this.selection.id)) void this.loadDiscussion(this.selection.id);
     if (state.kind === 'live' && this.selection?.kind === 'project') void this.loadDiscussion(`project:${this.selection.id}`);
     if (state.kind === 'live' && this.projects.length === 0) {
@@ -413,6 +423,28 @@ export class App {
     if (today.status === 'fulfilled') this.todayUsage = today.value;
     this.renderTop();
     if (this.view === 'settings' && this.settingsTab === 'usage') this.renderDesk();
+  }
+
+  /** 读取最近 7 天的进度；断线重连后整份重读。取不到（旧核心）时进度退回阶段行 */
+  private async loadProgress(): Promise<void> {
+    try {
+      this.progress = await this.client.progress({ since: new Date(Date.now() - 7 * 86_400_000).toISOString() });
+    } catch {
+      this.progress = undefined;
+    }
+    if (this.view === 'lobby') this.renderDesk();
+  }
+
+  /** 按事件重取一个任务的进度并合并 */
+  private async refreshProgressItem(id: string): Promise<void> {
+    try {
+      const update = await this.client.progress({ workItemId: id });
+      if (!this.progress) return;
+      this.progress = mergeProgress(this.progress, update, id);
+      if (this.view === 'lobby') this.renderDesk();
+    } catch {
+      // 下一次事件或重连时再取
+    }
   }
 
   private async loadDetail(id: string): Promise<void> {
@@ -563,8 +595,17 @@ export class App {
     if (this.view === 'settings') { desk.innerHTML = settingsHtml(this.settingsTab, this.settingsContent(), Boolean(this.setupData?.restartRequired)); return; }
     const now = Date.now();
     const running = [...this.board.items.values()].filter(item => item.status === 'running' && (!this.project || item.projectId === this.project)).length;
-    desk.innerHTML = progressHtml(lanes(this.board, this.decisions, now, this.project), this.projects, this.project)
+    // 重画前记下进度图的横向滚动：停在「现在」的保持在「现在」，往回翻看的不打断
+    const scroller = desk.querySelector<HTMLElement>('[data-graph-scroll]');
+    const atNow = !scroller || scroller.scrollLeft + scroller.clientWidth >= scroller.scrollWidth - 8;
+    const left = scroller?.scrollLeft ?? 0;
+    const focused = (document.activeElement as HTMLElement | null)?.closest?.<HTMLElement>('.train')?.dataset.task;
+    const graph = this.progress ? progressGraph(buildGraph(this.progress, now, this.project)) : undefined;
+    desk.innerHTML = progressHtml(lanes(this.board, this.decisions, now, this.project), this.projects, this.project, graph)
       + ordersHtml(this.groups(), this.expanded, this.batch, this.batchNotice, running, now, this.reviewsError);
+    const next = desk.querySelector<HTMLElement>('[data-graph-scroll]');
+    if (next) next.scrollLeft = atNow ? next.scrollWidth : left;
+    if (focused) desk.querySelector<SVGGElement>(`.train[data-task="${CSS.escape(focused)}"]`)?.focus({ preventScroll: true });
   }
 
   /** 设置页各分页的内容 */
@@ -886,6 +927,11 @@ export class App {
     });
     this.root.addEventListener('toggle',()=>this.rememberEditor(),true);
     window.addEventListener('keydown', event => this.onKey(event));
+    // 窗口变窄时进度图横向滚动，默认停在「现在」
+    window.addEventListener('resize', () => this.debounce('graph-scroll', 120, () => {
+      const scroller = this.root.querySelector<HTMLElement>('[data-graph-scroll]');
+      if (scroller) scroller.scrollLeft = scroller.scrollWidth;
+    }));
   }
 
   private onSetupChange(target: HTMLInputElement | HTMLSelectElement): void {
@@ -1668,6 +1714,12 @@ export class App {
 
   private onKey(event: KeyboardEvent): void {
     const mod = event.metaKey || event.ctrlKey;
+    // 进度图上聚焦的任务线：回车或空格打开详情
+    const train = (event.target as Element | null)?.closest?.<SVGGElement>('.train[data-task]');
+    if (train && (event.key === 'Enter' || event.key === ' ')) {
+      event.preventDefault();
+      return this.select({ kind: 'task', id: train.dataset.task! });
+    }
     if (mod && event.key.toLowerCase() === 'n') {
       event.preventDefault();
       this.select({ kind: 'new' });

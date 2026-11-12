@@ -134,6 +134,52 @@ code, kbd, .mono { font-family: var(--mono); font-size: 12px; }
 .train.is-stopped .sig { width: auto; height: auto; background: none; box-shadow: none; color: var(--done); font: 600 13.5px/1 var(--din); }
 .train.is-stopped .sig::before { content: "×"; }
 
+/* 进度图：竖轴阶段、横轴时间，每条线是一个任务 */
+.graph-wrap { overflow-x: auto; border: 1px solid var(--grid-strong); border-radius: 4px; background: var(--paper); }
+.graph { display: block; min-width: 860px; width: 100%; height: auto; }
+.graph text { font-family: var(--din); font-size: 12px; fill: var(--ink-3); font-variant-numeric: tabular-nums; }
+.graph .st { font-family: var(--serif); font-weight: 600; font-size: 13.5px; fill: var(--ink); letter-spacing: 0.04em; }
+.graph .more { font-family: var(--ui); font-size: 11px; }
+.graph .band { fill: transparent; }
+.graph .band.alt { fill: var(--panel); }
+.graph .hgrid { stroke: var(--grid-strong); stroke-width: 1; }
+.graph .vgrid { stroke: var(--grid); stroke-width: 1; }
+.graph .vgrid.day { stroke: var(--grid-strong); stroke-dasharray: 1 3; }
+.graph .gap { fill: var(--sunk); opacity: 0.8; }
+.graph .gap-mark { stroke: var(--ink-3); stroke-width: 1.2; fill: none; }
+.graph .gap-label { font-family: var(--ui); font-size: 11px; }
+.graph .now { stroke: var(--run); stroke-width: 1.5; stroke-dasharray: 3 3; }
+.graph .now-label { fill: var(--run); font-weight: 600; }
+.graph .relay { stroke: var(--done); stroke-width: 1.2; stroke-dasharray: 2 4; fill: none; }
+.train { cursor: pointer; outline: none; }
+.train path { fill: none; stroke-linecap: round; stroke-linejoin: round; transition: opacity 160ms var(--ease); }
+.train .hit { stroke: transparent; stroke-width: 14; }
+.train .line { stroke: var(--ink-2); stroke-width: 1.8; }
+.train .lead { stroke: var(--ink-3); stroke-width: 1.4; stroke-dasharray: 1 3; }
+.train .mark-run { stroke: var(--run); stroke-width: 2.4; }
+.train .mark-stop { stroke: var(--stop); stroke-width: 3.4; }
+.train .sig { fill: var(--ink-2); }
+.train.tone-run .sig { fill: var(--run); }
+.train.tone-stop .sig { fill: var(--stop); }
+.train.tone-done .line { stroke: var(--done); stroke-width: 1.4; }
+.train .cross { stroke: var(--done); stroke-width: 1.6; }
+.train .label { font-weight: 600; fill: var(--ink); }
+.train .label .cs { font-weight: 600; fill: var(--ink); }
+.train .label .state { fill: var(--ink-2); }
+.train.tone-run .label .state { fill: var(--run); }
+.train.tone-stop .label .state { fill: var(--stop); }
+.train .label .t { font-family: var(--ui); font-weight: 400; fill: var(--ink-2); }
+.train .done-label { font-weight: 500; fill: var(--ink-3); font-size: 11px; }
+/* 悬停或聚焦一条线时其余淡出 */
+.graph:has(.train:hover, .train:focus-visible) .train:not(:hover, :focus-visible) path { opacity: 0.22; }
+.graph:has(.train:hover, .train:focus-visible) .train:not(:hover, :focus-visible) text { opacity: 0.35; }
+.train:hover .line, .train:focus-visible .line { stroke-width: 2.8; }
+.train:focus-visible .hit { stroke: var(--select); }
+.graph-foot { display: flex; flex-wrap: wrap; gap: 6px 18px; font-size: 12px; color: var(--ink-3); }
+.graph-foot span { display: inline-flex; gap: 6px; align-items: center; }
+.key { width: 22px; height: 0; border-top: 2px solid var(--ink-2); display: inline-block; }
+.key.run { border-color: var(--run); } .key.stop { border-top-width: 3px; border-color: var(--stop); } .key.done { border-color: var(--done); } .key.relay { border-top: 1.5px dashed var(--done); }
+
 /* 等你处理：同类合成一行 */
 .orders { border-top: 2px solid var(--ink); }
 .order { display: grid; grid-template-columns: 18px minmax(0, 1.4fr) minmax(0, 1fr) 96px auto; gap: 6px 13.5px; align-items: center; padding: 11px 2px; border-bottom: 1px solid var(--grid-strong); }

@@ -13,6 +13,7 @@ import { WorkItemControlError } from './work-item-control.js';
 import type { TaskScheduler } from './scheduler.js';
 import { bearerToken, type AdminTokenStore } from './auth.js';
 import type { UsageLedger } from './usage-ledger.js';
+import { progressSnapshot } from './progress.js';
 import type { ProjectConfig, TaskCenterConfig } from './config.js';
 import { intakeReport, workItemFromCandidate } from './intake.js';
 import { DiscussionError, type CandidateStatus, type GateApproval, type GateDecision, type ProductArtifact, type StageTask, type TaskEvent, type TaskStore } from './store.js';
@@ -541,6 +542,15 @@ export function createTaskCenterHandler(deps: TaskCenterApiDeps): RequestListene
       if (!projectIds.has(projectId)) throw new HttpError(404, `项目未配置: ${projectId}`);
       if (!deps.controls) throw new HttpError(503, '该核心未启用调度');
       return send(res, 200, { options: deps.controls.publishOptions(projectId) });
+    }
+    if (path === '/api/v1/progress' && method === 'GET') {
+      // 进度图：since 缺省为 7 天前；workItemId 只要一个任务（SSE 增量）
+      const since = url.searchParams.get('since') ?? new Date(Date.now() - 7 * 86_400_000).toISOString();
+      if (Number.isNaN(Date.parse(since))) throw new HttpError(400, 'since 必须是 ISO 时间');
+      const projectId = url.searchParams.get('project') ?? undefined;
+      if (projectId && !projectIds.has(projectId)) throw new HttpError(404, `项目未配置: ${projectId}`);
+      const workItemId = url.searchParams.get('workItemId') ?? undefined;
+      return send(res, 200, progressSnapshot(store, { since: new Date(since).toISOString(), projectIds, projectId, workItemId }));
     }
     if (path === '/api/v1/usage' && method === 'GET') {
       // since：只统计该时刻及之后的调用（桌面端顶栏的「今日花费」）；统一成 ISO 时间再与 created_at 比较
