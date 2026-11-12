@@ -2,12 +2,14 @@
  * 连接信息保存 (Credentials)
  *
  * - 管理员令牌：只存 macOS 钥匙串（经 Tauri 命令调用 Rust 的 keyring），绝不写入 localStorage 或文件；
- * - 核心地址：不是机密，存 localStorage，下次打开自动填好。
+ * - 核心地址：不是机密，存 localStorage，下次打开自动填好；
+ * - 明暗偏好：同样不是机密，也存 localStorage（本地存储只在这个文件里使用，测试据此守住令牌不落盘）。
  * 在普通浏览器里调试时（没有 Tauri），令牌只留在内存，关掉页面即丢失。
  */
 import { invoke } from '@tauri-apps/api/core';
 
 const URL_KEY = 'agent-os.coreUrl';
+const THEME_KEY = 'agent-os.theme';
 
 /** 是否运行在 Tauri 应用里 */
 export function inTauri(): boolean {
@@ -30,6 +32,25 @@ export function rememberCoreUrl(url: string): void {
     localStorage.setItem(URL_KEY, url);
   } catch {
     // 无法使用 localStorage 时只是下次需要重新填写地址
+  }
+}
+
+/** 明暗偏好：跟随系统、白天或夜间；读不到时跟随系统 */
+export function savedTheme(): 'system' | 'light' | 'dark' {
+  try {
+    const value = localStorage.getItem(THEME_KEY);
+    return value === 'light' || value === 'dark' ? value : 'system';
+  } catch {
+    return 'system';
+  }
+}
+
+export function rememberTheme(theme: 'system' | 'light' | 'dark'): void {
+  try {
+    if (theme === 'system') localStorage.removeItem(THEME_KEY);
+    else localStorage.setItem(THEME_KEY, theme);
+  } catch {
+    // 存不下时只是下次打开回到跟随系统
   }
 }
 

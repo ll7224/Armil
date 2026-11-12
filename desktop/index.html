@@ -4,17 +4,16 @@
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
     <title>偃师</title>
-    <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'%3E%3Crect width='16' height='16' rx='3' fill='%23272a2e'/%3E%3Crect x='3' y='4' width='10' height='3' rx='.5' fill='%23ede2be'/%3E%3Crect x='4.5' y='9' width='10' height='3' rx='.5' fill='%23ede2be'/%3E%3Ccircle cx='5.5' cy='10.5' r='1' fill='%23c63a2e'/%3E%3C/svg%3E" />
+    <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'%3E%3Crect width='16' height='16' rx='3' fill='%230c2236'/%3E%3Cpath d='M3 4h10M3 8h10M3 12h10' stroke='%2327506e'/%3E%3Cpath d='M3 4 6 8h4l3 4' fill='none' stroke='%238cc8ff' stroke-width='1.5'/%3E%3Ccircle cx='10' cy='8' r='1.6' fill='%23ff7d5e'/%3E%3C/svg%3E" />
     <link rel="stylesheet" href="/src/styles.css" />
   </head>
   <body>
     <!--
-      THESIS: 每个任务是一张纸质进程单，在石墨色进程单架的槽位间被推着走，人只在放行时落红笔；拒绝开发者仪表盘的卡片网格、霓虹强调与米色杂志风。
-      OWN-WORLD: 石墨阳极铝架（#1e2124 / #272a2e / #2d3135），米黄与浅蓝纸质进程单（#ede2be / #d6e3ec），墨字 #1c1e21，红色油性笔 #c63a2e 只给人的决定；固定字段格、等宽呼号、无卡片边框，纸边与槽位就是结构。
-      STORY: 打开即见等你放行的进程单；点开一张读阶段轨道与批注时间线，在全界面唯一反白的放行板上落笔，进程单随即滑向下一个槽位。
-      FIRST VIEWPORT: 左栏 212px 导航与项目；中栏按类别分槽的进程单，待决定的斜插凸出、呼号被红笔圈出；右栏是展开的进程单，底部固定反白放行板。
-      FORM: 进程单塔台，自有候选第 4 位，seed 4ad92f09。
-      FINISH: unreviewed and undocumented is unfinished; this build ends with the finish review, the verdict, DESIGN.md, and every shipping raster carrying its provenance
+      THESIS: 一个大厅回答「谁在做、卡在哪、等了多久、哪些事等你」：任务按阶段排成行，同类待办合成一行，总管常驻右侧；点任何东西都从右侧滑出详情，不跳页。拒绝普通 SaaS 后台的卡片网格、花哨装饰与铁路术语。
+      OWN-WORLD: 亮为白天的图纸（#fafbf9 / #f2f4f1 / #e8ece8），暗为夜间的晒图深蓝（#0c2236 / #112b42 / #081a2a）；一种墨，四种语义色：进行中信号蓝 #1f5fae、等你处理红 #cf2f24（只给人的决定）、经过的阶段墨色、已完成淡灰 #8a9399。
+      TYPE: 数字与编号 Barlow Semi Condensed，品牌、章节与阶段名 Noto Serif SC 子集，正文系统字体，命令与路径系统等宽；字号 12 / 13.5 / 17 / 22。
+      STORY: 打开即见进度与等你处理；「合并这 N 个」逐个批准，哪个变了只拒它；点编号滑出任务详情，在底部的决定区作答，Esc 回到大厅。
+      SOURCE: docs/superpowers/specs/2026-11-12-lobby-design.md 与 docs/superpowers/specs/assets/2026-11-12-lobby-prototype.html
     -->
     <div id="app"></div>
     <script type="module" src="/src/main.ts"></script>

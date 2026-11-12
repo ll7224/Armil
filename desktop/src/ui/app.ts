@@ -1,21 +1,22 @@
-import { CoordinationUi } from './coordination.js';
 /**
- * 偃师主界面 (App)
+ * 偃师主界面 (App)：一个大厅。
  *
- * 三栏：左栏导航与项目、中栏进程单架（待我决定 / 任务）、右栏展开的进程单（任务详情与放行板）。
- * 窗口窄于 760px 时进入紧凑模式：单栏，点开条目后整栏展示详情，放行板只读。
+ * 一屏四块：顶栏（截至时刻、进行中 / 等你处理 / 今日完成 / 今日花费）、进度（各阶段上的任务）、
+ * 等你处理（同类合成一行，可成组合并）、右侧常驻的总管。点任何任务、待办或配置项都从右侧滑出抽屉，Esc 返回；
+ * 接入、机器、用量与任务归档收在「设置」页。设计见 docs/superpowers/specs/2026-11-12-lobby-design.md。
  *
- * 数据：实时看板（快照 + SSE）驱动列表与导航；看板一变就去刷新「待我决定」与选中任务的详情。
- * 渲染按区域进行：导航、列表、详情各自重画；放行板只在它代表的决定或状态变化时才重画，
- * 正在填写的回答和说明不会被实时更新冲掉。列表重画时用 FLIP 让进程单滑到新槽位。
+ * 数据：实时看板（快照 + SSE）驱动大厅；看板一变就去刷新「等你处理」与抽屉里的任务详情。
+ * 渲染按区域进行：顶栏、桌面（大厅或设置）、抽屉各自重画；抽屉里的决定区（放行板）只在它代表的决定或状态变化时才重画，
+ * 正在填写的回答和说明不会被实时更新冲掉。
  */
+import { CoordinationUi } from './coordination.js';
 import { ConnectionDiagnosticsUi, readConnectionForm } from '../connection-diagnostics.js';
 import { CoreClient, type PendingDecisions } from '../api.js';
 import { invoke } from '@tauri-apps/api/core';
-import { STAGE_LABELS, type Board } from '../board.js';
-import { toDecisions, type Decision } from '../decisions.js';
-import { deleteToken, inTauri } from '../credentials.js';
-import { buildInbox, decisionWorkItem, urgentCount } from '../inbox.js';
+import type { Board } from '../board.js';
+import { decisionWorkItem, toDecisions, type Decision } from '../decisions.js';
+import { deleteToken, inTauri, rememberTheme, savedTheme } from '../credentials.js';
+import { lanes, mergeInOrder, orderGroups, startOfToday, topCounts, waitingCount, type OrderGroup, type OrderKey } from '../lobby.js';
 import { LiveBoard, type ConnectionState } from '../live-board.js';
 import { buildTimeline, type TimelineEntry } from '../timeline.js';
 import type { BoardItem, Conversation, GateAction, LocalCli, TaskEvent, ModelProvider, ProjectSummary, ProjectUsage, PublishAgentOptions, UsageOverview, SetupAgent, SetupChange, SetupSnapshot, WorkItemDetail, JoinCode, Machines } from '../types.js';
@@ -25,8 +26,8 @@ import { relationRequest } from '../relations.js';
 import { INSTRUCTION_STATUS_LABELS, newInstructionDraft } from '../instructions.js';
 import { callsign, esc } from './dom.js';
 import { ICONS } from './icons.js';
-import { navCost, usagePanel } from './usage.js';
-import { inboxStrip, miniStrip, taskStrip } from './strips.js';
+import { usagePanel } from './usage.js';
+import { ordersHtml, progressHtml, settingsHtml, taskRow, topBar, type BatchState, type SettingsTab, type Theme } from './lobby.js';
 import { boundMachineLabel, machineChoiceHtml, machineList, machineSheet, readMachineForm } from './machines.js';
 import { archivableIn, splitArchived } from '../archive.js';
 import { isGitlabUrl, modelRefOptions, setupList, setupSheet, suggestProviderName, type SetupKind } from './setup.js';
@@ -37,27 +38,23 @@ import {inspectionForm,projectSuggestions} from './project-inspection.js';
 import { ConversationEditors, mergeDiscussionSnapshot, replyState, upsertMessage } from '../discussion.js';
 import { affectedAgents, agentDraftForConnection, engineDraft, localImport, modelsForConnection, recommendRoles, ROLE_PRESETS, smallModelChoice, uniqueId, type SetupDraft } from '../local-setup.js';
 
-type View = 'coordination' | 'inbox' | 'tasks' | 'setup' | 'project' | 'machines';
-type Selection = { kind:'coordination' } | { kind: 'task'; id: string } | { kind: 'decision'; key: string } | { kind: 'new' }
+/** 桌面：大厅，或设置页 */
+type View = 'lobby' | 'settings';
+/** 抽屉里打开的东西；没有时抽屉收起 */
+type Selection = { kind: 'task'; id: string } | { kind: 'decision'; key: string } | { kind: 'new' }
   | { kind: 'project'; id: string }
   | { kind: 'setup'; section: SetupKind; id?: string; draft?: SetupDraft }
   /** 远端机器（D24）：id 为空表示添加机器 */
   | { kind: 'machine'; id?: string };
 
-/** 任务列表的槽位：按状态分组，待人处理的排最前 */
-const TASK_BAYS: Array<{ status: BoardItem['status']; title: string }> = [
-  { status: 'needs_attention', title: '待人处理' },
-  { status: 'running', title: '进行中' },
-  { status: 'pending', title: '待开始' },
-  { status: 'failed', title: '已失败' },
+/** 归档页按状态分组：已结束的才能归档 */
+const ARCHIVE_BAYS: Array<{ status: BoardItem['status']; title: string }> = [
   { status: 'completed', title: '已完成' },
+  { status: 'failed', title: '已失败' },
 ];
 
-/** 流转视图的列：模板里出现过的阶段，按流程顺序 */
-const FLOW_ORDER = ['classify', 'product', 'develop', 'deliver', 'ci', 'test', 'merge', 'release', 'report'];
-
-/** 紧凑模式的宽度阈值 */
-const COMPACT_QUERY = '(max-width: 760px)';
+/** 设置页里属于接入配置的分页 */
+const SETUP_TABS = new Set<SettingsTab>(['connection', 'agent', 'project']);
 
 /**
  * 读取澄清作答表单：每个问题自己填写的内容优先，其次取所选选项的文字（与飞书卡片的规则一致）。
@@ -80,26 +77,31 @@ export class App {
   private reviews: Awaited<ReturnType<CoreClient['projectReviews']>> = {plans:[],suggestions:[]};
   private reviewsError?: string;
   private projects: ProjectSummary[] = [];
-  /** 全局用量（D21 只统计）：按官方价折算的费用与费用未知的调用次数分开展示，不混算 */
-  /** 用量总览（所有项目合计 + 各项目合计），侧栏底部按所选项目展示 */
+  /** 用量总览（D21 只统计）：累计值在设置的「用量」里按项目展示 */
   private usage?: UsageOverview;
+  /** 本机当天 0 点起的用量：顶栏的「今日花费」 */
+  private todayUsage?: UsageOverview;
   private connection: ConnectionState = { kind: 'connecting' };
-  private view: View = 'inbox';
-  private tasksMode: 'list' | 'flow' = 'list';
-  /** 任务列表底部的「已归档」区是否展开 */
-  private showArchived = false;
+  private view: View = 'lobby';
+  private settingsTab: SettingsTab = 'connection';
+  private theme: Theme = savedTheme();
+  /** 「等你处理」里展开逐个看的组 */
+  private expanded = new Set<OrderKey>();
+  /** 正在进行或刚结束的成组合并；结束后的说明留在 batchNotice，直到下一次成组操作 */
+  private batch?: BatchState;
+  private batchNotice?: { message: string; error?: boolean };
   /**
-   * 「全部归档」的界面内确认：点按钮后在槽位标题里换成「确认 / 取消」，再点确认才发请求。
+   * 「全部归档」的界面内确认：点按钮后在分组标题里换成「确认 / 取消」，再点确认才发请求。
    * 偃师运行在 WKWebView 里，window.confirm / alert 不会弹出（confirm 直接视为取消），不能用。
    */
   private archiveConfirm?: BoardItem['status'];
-  /** 归档的结果或失败原因，显示在任务列表顶部；下一次操作或离开任务页时清除 */
+  /** 归档的结果或失败原因，显示在任务归档页顶部；下一次操作或离开设置页时清除 */
   private archiveNotice?: { message: string; error?: boolean };
+  /** 项目范围：进度与等你处理只看这个项目；没有表示全部项目 */
   private project?: string;
   private selection?: Selection;
-  /** 紧凑模式下是否正在看详情（单栏时列表与详情二选一） */
-  private stacked = false;
-  private compact = matchMedia(COMPACT_QUERY).matches;
+  /** 抽屉不分窄屏宽屏都能操作；保留这个开关给详情渲染函数，始终为 false */
+  private readonly compact = false;
   private details = new Map<string, { detail: WorkItemDetail; timeline?: { entries: TimelineEntry[]; truncated: boolean }; usage?: ProjectUsage }>();
   private plates = new Map<string, PlateState & { workItemId?: string }>();
   /** 各任务「追加执行要求」的草稿与提交状态；草稿带幂等键，发送失败重试沿用同一个键 */
@@ -108,17 +110,16 @@ export class App {
   private relationForms = new Map<string, RelationFormState>();
   private drawnPlate = '';
   private timers = new Map<string, ReturnType<typeof setTimeout>>();
+  /** 每分钟重画一次顶栏与大厅：「已等多久」「截至」随时间变化 */
+  private clockTimer?: ReturnType<typeof setInterval>;
   private live?: LiveBoard;
-  /** 首次拿到待决定事项时自动打开第一项，只做一次 */
-  private landed = false;
   private readonly root: HTMLElement;
   private setupData?: SetupSnapshot;
   /** 各项目发布时可选的执行 Agent；进入新建任务时按需读取，配置在核心重启后才变化 */
   private readonly agentOptions = new Map<string, PublishAgentOptions['options']>();
-  private setupCategory: Exclude<SetupKind, 'overview'> = 'connection';
   private setupError?: string;
   private localCli?: LocalCli[];
-  /** 「机器」页（D24）：列表、读取错误、刚生成的加入码（只显示这一次）与保存结果 */
+  /** 「机器」分页（D24）：列表、读取错误、刚生成的加入码（只显示这一次）与保存结果 */
   private machinesData?: Machines;
   private machinesError?: string;
   private joinCode?: JoinCode;
@@ -137,20 +138,16 @@ export class App {
 
   constructor(private readonly client: CoreClient, mount: HTMLElement, private readonly onSignOut: (message?: string) => void) {
     this.root = mount;
-    this.coordination = new CoordinationUi(client,id=>this.focusTask(id),()=>{this.selection={kind:'coordination'};this.stacked=true;this.renderList();});
+    this.coordination = new CoordinationUi(client, id => this.focusTask(id), () => undefined);
     this.connectionDiagnostics = new ConnectionDiagnosticsUi(client, () => this.setupData?.pricing ?? []);
   }
 
   // ───────────── 启动与数据 ─────────────
 
   async start(): Promise<void> {
+    this.applyTheme();
     this.root.innerHTML = this.shell();
     this.bind();
-    matchMedia(COMPACT_QUERY).addEventListener('change', event => {
-      this.compact = event.matches;
-      this.drawnPlate = '';
-      this.renderAll();
-    });
     await this.loadProjects();
     void this.refreshUsage();
     this.live = new LiveBoard(this.client, {
@@ -159,6 +156,10 @@ export class App {
       onEvent: event => this.onEvent(event),
     });
     void this.live.start();
+    const head = this.root.querySelector<HTMLElement>('.side-head');
+    const body = this.root.querySelector<HTMLElement>('.side-body');
+    if (head && body) { this.coordination.mount(head, body); void this.coordination.refresh(); }
+    this.clockTimer = setInterval(() => { this.renderTop(); if (this.view === 'lobby') this.renderDesk(); }, 60_000);
     this.renderAll();
   }
 
@@ -167,12 +168,12 @@ export class App {
     this.coordination.detach();
     this.live?.stop();
     for (const timer of this.timers.values()) clearTimeout(timer);
+    clearInterval(this.clockTimer);
     this.leaveMachines();
   }
 
-  /** 深链接与外部跳转：打开某个任务并让放行板可见 */
+  /** 深链接、⌘K 与外部跳转：在抽屉里打开某个任务 */
   focusTask(id: string): void {
-    if (this.view === 'coordination' || this.view === 'setup' || this.view === 'project' || this.view === 'machines') { this.coordination.detach(); this.leaveMachines(); this.view = 'inbox'; this.renderNav(); }
     this.select({ kind: 'task', id });
   }
 
@@ -189,8 +190,8 @@ export class App {
     const before = selected ? this.board.items.get(selected)?.updatedAt : undefined;
     const stagesBefore = selected ? JSON.stringify(this.board.items.get(selected)?.stages) : '';
     this.board = board;
-    this.renderNav();
-    this.renderList();
+    this.renderTop();
+    this.renderDesk();
     this.debounce('decisions', 200, () => void this.refreshDecisions());
     this.debounce('usage', 3_000, () => void this.refreshUsage());
     if (selected) {
@@ -215,7 +216,8 @@ export class App {
       if (selected && (selected === instruction.workItemId || selected === instruction.targetWorkItemId)) this.debounce('detail', 300, () => void this.loadDetail(selected));
       return;
     }
-    if (this.view === 'coordination' && (event.type === 'coordination.updated' || (event.type === 'work_item.updated' && this.coordination.links(event.payload.workItem.id))))
+    // 总管常驻在大厅右侧：对话或它关联的任务变化时刷新
+    if (event.type === 'coordination.updated' || (event.type === 'work_item.updated' && this.coordination.links(event.payload.workItem.id)))
       this.debounce('coordination',100,()=>void this.coordination.refresh());
     if(event.type==='project_plan.updated' || event.type==='project_suggestion.updated') {
       const projectId=event.type==='project_plan.updated'?event.payload.plan.projectId:event.payload.suggestion.projectId;
@@ -264,7 +266,6 @@ export class App {
     const section = this.root.querySelector<HTMLElement>(`[data-discussion="${CSS.escape(id)}"]`);
     if (!section) return;
     const cached = this.discussions.get(id);
-    const editor=this.editors.get(id);
     const plans=this.root.querySelector<HTMLElement>('[data-project-plans]');
     if(plans && id.startsWith('project:')) {
       const content=JSON.stringify(cached?.data?.plans??[]);
@@ -373,19 +374,19 @@ export class App {
 
   private onConnection(state: ConnectionState): void {
     this.connection = state;
-    if(state.kind==='live' && this.view==='coordination')void this.coordination.refresh();
+    if (state.kind === 'live') void this.coordination.refresh();
     if (state.kind === 'live' && this.selection?.kind === 'task' && this.discussions.has(this.selection.id)) void this.loadDiscussion(this.selection.id);
     if (state.kind === 'live' && this.selection?.kind === 'project') void this.loadDiscussion(`project:${this.selection.id}`);
     if (state.kind === 'live' && this.projects.length === 0) {
-      void this.loadProjects().then(() => { this.renderNav(); this.renderList(); void this.refreshUsage(); });
+      void this.loadProjects().then(() => { this.renderAll(); void this.refreshUsage(); });
     }
-    if (state.kind === 'live' && this.view === 'setup') void this.loadSetup();
+    if (state.kind === 'live' && this.view === 'settings' && SETUP_TABS.has(this.settingsTab)) void this.loadSetup();
     if (state.kind === 'unauthorized') {
       this.stop();
       void deleteToken(this.client.baseUrl).then(() => this.onSignOut('令牌已失效，请重新输入'));
       return;
     }
-    this.renderStatus();
+    this.renderTop();
   }
 
   private async refreshDecisions(): Promise<void> {
@@ -396,40 +397,22 @@ export class App {
       if (reviews.status === 'fulfilled') { this.reviews = reviews.value; this.reviewsError = undefined; }
       else this.reviewsError = `项目方案与巡检待审事项未能读取：${(reviews.reason as Error).message}。请确认核心已更新；原任务审批仍可使用。`;
       this.decisions = toDecisions(this.pending, this.board, id => this.projectName(id));
-      if (!this.landed && !this.selection && this.view === 'inbox' && !this.compact) {
-        this.landed = true;
-        const first = buildInbox(this.decisions, this.board)[0]?.entries[0];
-        if (first) {
-          if (first.kind === 'blocked') {
-            this.selection = { kind: 'task', id: first.item.id };
-          } else {
-            const id = decisionWorkItem(first.decision);
-            this.selection = id ? { kind: 'task', id } : { kind: 'decision', key: `${first.decision.kind}:${first.decision.id}` };
-          }
-          if (this.selection.kind === 'task') {
-            const item = this.board.items.get(this.selection.id);
-            if (item) this.details.set(item.id, { detail: { ...item, gates: [], escalations: [], artifacts: [] } });
-            void this.loadDetail(this.selection.id);
-          }
-          this.renderPane();
-        }
-      }
-      this.renderNav();
-      this.renderList();
-      if (!this.selection || this.selection.kind === 'decision') this.renderPane();
+      this.renderTop();
+      this.renderDesk();
+      if (this.selection?.kind === 'decision') this.renderPane();
       this.renderPlate();
     } catch {
       // 连接问题由实时看板的状态展示；这里静默等待下一次刷新
     }
   }
 
+  /** 累计用量（设置里的「用量」）与今日用量（顶栏）；只是参考信息，取不到时不显示 */
   private async refreshUsage(): Promise<void> {
-    try {
-      this.usage = await this.client.usageOverview();
-      this.renderNav();
-    } catch {
-      // 用量只是参考信息，取不到时不显示
-    }
+    const [all, today] = await Promise.allSettled([this.client.usageOverview(), this.client.usageOverview(startOfToday())]);
+    if (all.status === 'fulfilled') this.usage = all.value;
+    if (today.status === 'fulfilled') this.todayUsage = today.value;
+    this.renderTop();
+    if (this.view === 'settings' && this.settingsTab === 'usage') this.renderDesk();
   }
 
   private async loadDetail(id: string): Promise<void> {
@@ -447,13 +430,11 @@ export class App {
 
   // ───────────── 选择与导航 ─────────────
 
+  /** 在抽屉里打开一样东西 */
   private select(selection: Selection): void {
     this.connectionDiagnostics.cancelAll();
-    if (this.view === 'project' && selection.kind !== 'project') this.view = 'tasks';
     this.selection = selection;
-    this.stacked = true;
-    if (selection.kind === 'project') { this.view='project'; this.project = selection.id; void this.loadDiscussion(`project:${selection.id}`); }
-    this.renderNav();
+    if (selection.kind === 'project') void this.loadDiscussion(`project:${selection.id}`);
     if (selection.kind === 'task') {
       const item = this.board.items.get(selection.id);
       if (item && !this.details.has(selection.id)) {
@@ -462,42 +443,48 @@ export class App {
       }
       void this.loadDetail(selection.id);
     }
+    if (selection.kind === 'machine') this.joinCode = undefined;
+    const slot = this.root.querySelector<HTMLElement>('.sheet-slot');
+    if (slot) slot.innerHTML = '';
     this.drawnPlate = '';
-    this.renderList();
     this.renderPane();
+    const scroller = this.root.querySelector<HTMLElement>('.pane-scroll');
+    if (scroller) scroller.scrollTop = 0;
     this.root.querySelector<HTMLElement>('.pane')?.focus({ preventScroll: true });
   }
 
+  /** 收起抽屉，焦点回到大厅 */
+  private closeDrawer(): void {
+    if (!this.selection) return;
+    this.connectionDiagnostics.cancelAll();
+    this.rememberEditor();
+    this.selection = undefined;
+    this.joinCode = undefined;
+    this.drawnPlate = '';
+    this.renderPane();
+    this.root.querySelector<HTMLElement>('.desk')?.focus({ preventScroll: true });
+  }
+
   private setView(view: View): void {
-    if(this.view==='coordination')this.coordination.detach();
     this.connectionDiagnostics.cancelAll();
     this.archiveConfirm = undefined;
     this.archiveNotice = undefined;
-    this.view = view;
-    this.stacked = false;
     this.leaveMachines();
-    if (view === 'coordination') {
-      this.selection = {kind:'coordination'};
-      const slot=this.root.querySelector<HTMLElement>('.sheet-slot');if(slot)slot.innerHTML='';
-      void this.coordination.refresh();
-    } else if (view === 'setup') {
-      this.selection = { kind: 'setup', section: 'overview' };
-      const slot = this.root.querySelector<HTMLElement>('.sheet-slot');
-      if (slot) slot.innerHTML = '';
-      void this.loadSetup();
-    } else if (view === 'machines') {
-      this.selection = undefined;
+    this.view = view;
+    if (view === 'settings') this.enterSettingsTab();
+    this.renderTop();
+    this.renderDesk();
+  }
+
+  /** 进入设置的某个分页：按需读取它的数据；机器的在线状态随心跳变化，停留时定时刷新 */
+  private enterSettingsTab(): void {
+    this.leaveMachines();
+    if (SETUP_TABS.has(this.settingsTab)) void this.loadSetup();
+    if (this.settingsTab === 'machines') {
       void this.loadMachines();
-      // 在线状态随心跳变化，停留在本页时定时刷新
       this.machinesTimer = setInterval(() => void this.loadMachines(), 10_000);
-    } else if (view === 'project') {
-      const id = this.project ?? this.projects[0]?.id;
-      this.selection = id ? { kind:'project',id } : undefined;
-      if (id) void this.loadDiscussion(`project:${id}`);
-    } else if (this.selection?.kind === 'setup' || this.selection?.kind === 'project' || this.selection?.kind === 'machine' || this.selection?.kind === 'coordination') this.selection = undefined;
-    this.renderNav();
-    this.renderList();
-    this.renderPane();
+    }
+    if (this.settingsTab === 'usage') void this.refreshUsage();
   }
 
   private projectName(id: string): string {
@@ -509,275 +496,168 @@ export class App {
     return this.decisions.filter(decision => decisionWorkItem(decision) === workItemId);
   }
 
+  /** 当前项目范围内「等你处理」的各组 */
+  private groups(): OrderGroup[] {
+    return orderGroups(this.decisions, this.board, this.reviews, { callsign, projectName: id => this.projectName(id) }, this.project);
+  }
+
+  /** 明暗：跟随系统时不设 data-theme，由 prefers-color-scheme 决定 */
+  private applyTheme(): void {
+    if (this.theme === 'system') delete document.documentElement.dataset.theme;
+    else document.documentElement.dataset.theme = this.theme;
+  }
+
   // ───────────── 渲染 ─────────────
 
   private shell(): string {
-    return `<div class="shell">
-      <aside class="nav" aria-label="导航"></aside>
-      <section class="bay" aria-label="进程单架">
-        <header class="bay-head"></header>
-        <div class="bay-body" tabindex="-1"></div>
-      </section>
-      <section class="pane" tabindex="-1" aria-label="详情">
-        <div class="pane-scroll">
-          <div class="sheet-slot"></div>
-          <div class="plate-slot"></div>
-        </div>
-      </section>
+    return `<div class="lobby">
+      <header class="top"></header>
+      <main class="main">
+        <section class="desk" tabindex="-1" aria-label="大厅"></section>
+        <aside class="side" aria-label="总管">
+          <header class="side-title"><h2>总管</h2><span class="side-note">讨论安排、委托任务、接收结果</span></header>
+          <div class="side-head"></div>
+          <div class="side-body"></div>
+        </aside>
+      </main>
     </div>
+    <div class="scrim" data-close hidden></div>
+    <section class="pane" tabindex="-1" aria-label="详情" hidden>
+      <header class="drawer-head"><span class="drawer-label"></span><button type="button" class="btn-ghost" data-close title="关闭（Esc）">${ICONS.close}<span>关闭</span></button></header>
+      <div class="pane-scroll">
+        <div class="sheet-slot"></div>
+        <div class="plate-slot"></div>
+      </div>
+    </section>
     <dialog class="palette" aria-label="跳转"></dialog>`;
   }
 
   private renderAll(): void {
-    this.renderNav();
-    this.renderList();
+    this.renderTop();
+    this.renderDesk();
     this.renderPane();
   }
 
-  private renderNav(): void {
-    const nav = this.root.querySelector<HTMLElement>('.nav');
-    if (!nav) return;
-    const urgent = urgentCount(buildInbox(this.decisions, this.board)) + this.reviews.plans.length;
-    const counts = (projectId: string) => {
-      const items = [...this.board.items.values()].filter(item => item.projectId === projectId);
-      return { running: items.filter(item => item.status === 'running').length, attention: items.filter(item => item.status === 'needs_attention').length };
-    };
-    nav.innerHTML = `
-      <div class="brand"><span class="brand-name">偃师</span><span class="brand-sub">Agent OS</span></div>
-      <nav class="nav-main">
-        <button type="button" class="nav-item${this.view === 'inbox' ? ' is-active' : ''}" data-view="inbox">${ICONS.inbox}<span>待我决定</span>${urgent ? `<span class="badge">${urgent}</span>` : ''}</button>
-        <button type="button" class="nav-item${this.view === 'coordination' ? ' is-active' : ''}" data-view="coordination">${ICONS.strips}<span>总协调</span></button>
-        <button type="button" class="nav-item${this.view === 'tasks' ? ' is-active' : ''}" data-view="tasks">${ICONS.strips}<span>任务</span></button>
-        <button type="button" class="nav-item${this.view === 'project' ? ' is-active' : ''}" data-view="project">${ICONS.strips}<span>项目对话</span></button>
-        <button type="button" class="nav-item${this.view === 'setup' && this.setupCategory === 'connection' ? ' is-active' : ''}" data-setup-category="connection">${ICONS.settings}<span>供应商</span></button>
-        <button type="button" class="nav-item${this.view === 'setup' && this.setupCategory === 'agent' ? ' is-active' : ''}" data-setup-category="agent">${ICONS.settings}<span>Agent</span></button>
-        <button type="button" class="nav-item${this.view === 'setup' && this.setupCategory === 'project' ? ' is-active' : ''}" data-setup-category="project">${ICONS.settings}<span>项目配置</span></button>
-        <button type="button" class="nav-item${this.view === 'machines' ? ' is-active' : ''}" data-view="machines">${ICONS.settings}<span>机器</span></button>
-      </nav>
-      <div class="nav-section">
-        <h2 class="nav-label">项目</h2>
-        <button type="button" class="nav-project${!this.project ? ' is-active' : ''}" data-project=""><span class="nav-project-name">全部项目</span>${navCost(this.usage)}</button>
-        ${this.projects.map(project => {
-          const c = counts(project.id);
-          return `<button type="button" class="nav-project${this.project === project.id ? ' is-active' : ''}" data-project="${esc(project.id)}">
-            <span class="nav-project-name">${esc(project.name)}</span>
-            ${navCost(this.usage, project.id)}
-            ${c.attention ? `<span class="pip pip-attention" title="${c.attention} 个待人处理">${c.attention}</span>` : ''}
-            ${c.running ? `<span class="pip pip-live" title="${c.running} 个进行中">${c.running}</span>` : ''}
-          </button>`;
-        }).join('')}
-      </div>
-      <div class="nav-foot"></div>`;
-    this.renderStatus();
-  }
-
-  /** 左栏底部：连接状态与所选项目的用量（费用、Token、缓存率）；连接异常时同时在顶部显示一条状态带 */
-  private renderStatus(): void {
-    const foot = this.root.querySelector<HTMLElement>('.nav-foot');
-    if (!foot) return;
+  /** 顶栏：计数随看板与「等你处理」变化；连接异常时整条加一道提醒色 */
+  private renderTop(): void {
+    const top = this.root.querySelector<HTMLElement>('.top');
+    if (!top) return;
     const state = this.connection;
     const text = state.kind === 'live' ? '核心已连接'
       : state.kind === 'connecting' ? '连接中…'
       : state.kind === 'reconnecting' ? `已断开，${Math.ceil(state.retryInMs / 1000)} 秒后重连`
       : '需要重新连接';
-    foot.innerHTML = `
-      <div class="conn conn-${state.kind}" title="${esc(state.kind === 'reconnecting' ? state.reason : this.client.baseUrl)}"><i class="conn-dot"></i><span>${esc(text)}</span></div>
-      ${usagePanel(this.usage, this.project, this.project ? this.projectName(this.project) : '全部项目')}
-      <button type="button" class="btn-ghost signout" data-signout title="从钥匙串删除令牌并断开">${ICONS.logout}<span>断开</span></button>`;
-    const shell = this.root.querySelector<HTMLElement>('.shell');
-    shell?.classList.toggle('is-offline', state.kind === 'reconnecting');
+    const counts = topCounts(this.board);
+    top.innerHTML = topBar({
+      now: new Date(), running: counts.running, waiting: waitingCount(orderGroups(this.decisions, this.board, this.reviews, { callsign, projectName: id => this.projectName(id) })),
+      doneToday: counts.doneToday, today: this.todayUsage, inSettings: this.view === 'settings', theme: this.theme,
+      connection: { kind: state.kind, text, title: state.kind === 'reconnecting' ? state.reason : this.client.baseUrl },
+    });
+    this.root.querySelector('.lobby')?.classList.toggle('is-offline', state.kind === 'reconnecting');
   }
 
-  private renderList(): void {
-    const head = this.root.querySelector<HTMLElement>('.bay-head');
-    const body = this.root.querySelector<HTMLElement>('.bay-body');
-    if (!head || !body) return;
-    const shell = this.root.querySelector<HTMLElement>('.shell')!;
-    shell.classList.toggle('is-stacked', this.compact && this.stacked && Boolean(this.selection));
-    shell.classList.toggle('is-flow', this.view === 'tasks' && this.tasksMode === 'flow');
-    if (this.view === 'coordination') {
-      head.innerHTML='<h1 class="bay-title">总协调</h1>';
-      const pane=this.root.querySelector<HTMLElement>('.sheet-slot');if(pane)this.coordination.mount(body,pane);
-      return;
-    }
-    if (this.view === 'project') {
-      head.innerHTML = '<h1 class="bay-title">项目对话</h1>';
-      body.innerHTML = this.projects.map(project => `<button type="button" class="setup-row" data-project-chat="${esc(project.id)}"><span class="setup-row-name">${esc(project.name)}</span><span class="setup-row-detail">讨论目标与下一步工作</span></button>`).join('') || '<p class="empty-text">请先在接入中添加项目。</p>';
-      return;
-    }
-    if (this.view === 'machines') {
-      head.innerHTML = '<h1 class="bay-title">机器</h1>';
-      body.classList.remove('is-flow');
-      body.innerHTML = machineList(this.machinesData, this.projects, this.machinesError);
-      return;
-    }
-    if (this.view === 'setup') {
-      const title = this.setupCategory === 'connection' ? '供应商' : this.setupCategory === 'agent' ? 'Agent' : '项目配置';
-      head.innerHTML = `<h1 class="bay-title">${title}</h1><div class="bay-tools">${this.setupData?.restartRequired ? '<span class="setup-pending">待重启生效</span>' : ''}</div>`;
-      body.classList.remove('is-flow');
-      body.innerHTML = setupList(this.setupData, this.localCli, this.setupError, this.setupCategory);
-      return;
-    }
-    const projectLabel = this.project ? ` · ${this.projectName(this.project)}` : '';
-    const flowToggle = this.view === 'tasks'
-      ? `<div class="seg" role="group" aria-label="显示方式">
-          <button type="button" class="seg-item${this.tasksMode === 'list' ? ' is-active' : ''}" data-mode="list" title="按状态分槽">${ICONS.strips}<span class="sr">列表</span></button>
-          <button type="button" class="seg-item${this.tasksMode === 'flow' ? ' is-active' : ''}" data-mode="flow" title="按阶段分列">${ICONS.columns}<span class="sr">流转</span></button>
-        </div>` : '';
-    head.innerHTML = `
-      <h1 class="bay-title">${this.view === 'inbox' ? '待我决定' : '任务'}<span class="bay-scope">${esc(projectLabel)}</span></h1>
-      <div class="bay-tools">
-        ${flowToggle}
-        <button type="button" class="btn-ghost" data-palette title="跳转（⌘K）">${ICONS.search}<span class="sr">跳转</span></button>
-        <button type="button" class="btn-ink" data-new title="新建任务（⌘N）">${ICONS.plus}<span>新建</span></button>
-      </div>`;
-    const positions = this.capturePositions(body);
-    body.classList.toggle('is-flow', this.view === 'tasks' && this.tasksMode === 'flow');
-    body.innerHTML = this.view === 'inbox' ? this.inboxHtml() : this.tasksMode === 'flow' ? this.flowHtml() : this.tasksHtml();
-    this.playFlip(body, positions);
+  /** 桌面：大厅（进度 + 等你处理）或设置页 */
+  private renderDesk(): void {
+    const desk = this.root.querySelector<HTMLElement>('.desk');
+    if (!desk) return;
+    if (this.view === 'settings') { desk.innerHTML = settingsHtml(this.settingsTab, this.settingsContent(), Boolean(this.setupData?.restartRequired)); return; }
+    const now = Date.now();
+    const running = [...this.board.items.values()].filter(item => item.status === 'running' && (!this.project || item.projectId === this.project)).length;
+    desk.innerHTML = progressHtml(lanes(this.board, this.decisions, now, this.project), this.projects, this.project)
+      + ordersHtml(this.groups(), this.expanded, this.batch, this.batchNotice, running, now, this.reviewsError);
   }
 
-  private selectedKey(): string | undefined {
-    if (!this.selection) return undefined;
-    return this.selection.kind === 'task' ? `task:${this.selection.id}` : this.selection.kind === 'decision' ? this.selection.key : undefined;
+  /** 设置页各分页的内容 */
+  private settingsContent(): string {
+    if (SETUP_TABS.has(this.settingsTab)) return setupList(this.setupData, this.localCli, this.setupError, this.settingsTab as Exclude<SetupKind, 'overview'>);
+    if (this.settingsTab === 'machines') return machineList(this.machinesData, this.projects, this.machinesError);
+    if (this.settingsTab === 'usage') {
+      return `<p class="setup-note">按官方价格表折算，只统计、不设上限；费用未知的调用另计。</p><div class="usage-grid">${[
+        usagePanel(this.usage, undefined, '全部项目'), ...this.projects.map(project => usagePanel(this.usage, project.id, project.name)),
+      ].join('')}</div>`;
+    }
+    return this.archiveHtml();
   }
 
-  private inboxHtml(): string {
-    const groups = buildInbox(this.decisions, this.board, this.project);
-    const projects = this.projects.filter(project=>(!this.project || project.id===this.project) && (this.reviews.plans.some(p=>p.projectId===project.id) || this.reviews.suggestions.some(s=>s.projectId===project.id)));
-    const reviews = (this.reviewsError ? `<p class="empty-text" role="status">${esc(this.reviewsError)}</p>` : '') + (projects.length ? `<section class="slot"><h2 class="slot-title">项目方案与巡检</h2>${projects.map(project=>`<button type="button" class="setup-row" data-project-chat="${esc(project.id)}"><span class="setup-row-name">${esc(project.name)}</span><span class="setup-row-detail">${this.reviews.plans.filter(p=>p.projectId===project.id).length} 个待审方案 · ${this.reviews.suggestions.filter(s=>s.projectId===project.id).length} 条巡检建议</span></button>`).join('')}</section>` : '');
-    if (groups.length === 0 && !reviews) {
-      const running = [...this.board.items.values()].filter(item => item.status === 'running' && (!this.project || item.projectId === this.project));
-      return `<div class="empty">
-        <p class="empty-title">没有需要你决定的事</p>
-        <p class="empty-text">${running.length ? `${running.length} 个任务正在推进，有需要你放行的事会出现在这里，飞书也会通知你。` : '任务需要你审批、作答或处理越界时，会出现在这里。'}</p>
-      </div>${running.length ? `<section class="slot"><h2 class="slot-title">进行中<span class="count">${running.length}</span></h2>${running.map(item => taskStrip(item, this.projectName(item.projectId), { selected: this.selectedKey() === `task:${item.id}` })).join('')}</section>` : ''}`;
-    }
-    const seen = new Set<string>();
-    return reviews + groups.map(group => {
-      const strips = group.entries.map(entry => {
-        const workItemId = entry.kind === 'blocked' ? entry.item.id : decisionWorkItem(entry.decision);
-        // 同一任务的多项决定只出一张进程单，其余在放行板里排队
-        if (workItemId) {
-          if (seen.has(workItemId)) return '';
-          seen.add(workItemId);
-        }
-        return inboxStrip(entry, workItemId ? this.board.items.get(workItemId) : undefined, id => this.projectName(id), this.selectedKey());
-      }).join('');
-      if (!strips) return '';
-      return `<section class="slot slot-${group.key}"><h2 class="slot-title">${esc(group.title)}<span class="count">${group.entries.length}</span></h2>${strips}</section>`;
+  /** 任务归档：已结束、未归档的可以一次收起；已归档的可以打开后取消归档 */
+  private archiveHtml(): string {
+    const { active, archived } = splitArchived([...this.board.items.values()]);
+    const row = (item: BoardItem) => taskRow(item, this.projectName(item.projectId));
+    const bays = ARCHIVE_BAYS.map(bay => {
+      const items = active.filter(item => item.status === bay.status).sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
+      if (items.length === 0) return '';
+      const bulk = this.archiveConfirm === bay.status
+        ? `<span class="slot-confirm" role="group" aria-label="确认归档">归档这 ${items.length} 个？<button type="button" class="btn-ghost" data-archive-confirm="${bay.status}">确认归档</button><button type="button" class="btn-ghost" data-archive-cancel>取消</button></span>`
+        : `<button type="button" class="btn-ghost slot-action" data-archive-bay="${bay.status}" title="把这一栏的任务全部归档；归档只是收起，可随时恢复">全部归档</button>`;
+      return `<section class="slot"><h3 class="slot-title">${bay.title}<span class="count">${items.length}</span>${bulk}</h3>${items.map(row).join('')}</section>`;
     }).join('');
-  }
-
-  /** 当前项目范围内的任务，按归档拆开；看板与流转视图只显示 active */
-  private scopedItems(): { active: BoardItem[]; archived: BoardItem[] } {
-    return splitArchived([...this.board.items.values()].filter(item => !this.project || item.projectId === this.project));
-  }
-
-  private visibleItems(): BoardItem[] {
-    return this.scopedItems().active;
-  }
-
-  private tasksHtml(): string {
-    const { active: items, archived } = this.scopedItems();
-    if (items.length === 0 && archived.length === 0) return this.emptyTasks();
-    const strip = (item: BoardItem) => taskStrip(item, this.projectName(item.projectId), { selected: this.selectedKey() === `task:${item.id}` });
-    const bays = TASK_BAYS.map(bay => {
-      const strips = items.filter(item => item.status === bay.status).sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
-      if (strips.length === 0) return '';
-      // 已结束的槽位可以一次收起；先在标题里确认数量
-      const ended = bay.status === 'completed' || bay.status === 'failed';
-      const bulk = !ended ? ''
-        : this.archiveConfirm === bay.status
-          ? `<span class="slot-confirm" role="group" aria-label="确认归档">归档这 ${strips.length} 个？<button type="button" class="btn-ghost" data-archive-confirm="${bay.status}">确认归档</button><button type="button" class="btn-ghost" data-archive-cancel>取消</button></span>`
-          : `<button type="button" class="btn-ghost slot-action" data-archive-bay="${bay.status}" title="把这一栏的任务全部归档；归档只是收起，可随时恢复">全部归档</button>`;
-      return `<section class="slot slot-${bay.status}"><h2 class="slot-title">${bay.title}<span class="count">${strips.length}</span>${bulk}</h2>${strips.map(strip).join('')}</section>`;
-    }).join('');
-    const shelf = archived.length
-      ? `<section class="slot slot-archived"><h2 class="slot-title"><button type="button" class="slot-toggle" data-archived-toggle aria-expanded="${this.showArchived}">${this.showArchived ? '收起已归档' : '已归档'}<span class="count">${archived.length}</span></button></h2>${this.showArchived ? archived.map(strip).join('') : ''}</section>`
-      : '';
     const notice = this.archiveNotice ? `<p class="archive-notice${this.archiveNotice.error ? ' is-error' : ''}" role="status">${esc(this.archiveNotice.message)}</p>` : '';
-    return notice + (bays || `<p class="empty-text">${this.project ? '这个项目' : ''}没有未归档的任务。</p>`) + shelf;
+    return `${notice}<p class="setup-note">归档只是从大厅收起，不改变状态与清理计时；⌘K 仍能搜到。</p>${bays}<section class="slot"><h3 class="slot-title">已归档<span class="count">${archived.length}</span></h3>${archived.map(row).join('') || '<p class="setup-empty">还没有归档的任务</p>'}</section>`;
   }
 
-  /** 流转视图：每个阶段一列（空列也保留，看得出流程的全貌），未结束的任务停在当前阶段；最后一列是最近结束的 */
-  private flowHtml(): string {
-    const all = this.visibleItems();
-    if (all.length === 0) return this.emptyTasks();
-    const active = all.filter(item => item.status !== 'completed' && item.status !== 'failed');
-    const ended = all.filter(item => item.status === 'completed' || item.status === 'failed')
-      .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt)).slice(0, 8);
-    const stageOf = (item: BoardItem) => (item.stages.find(stage => stage.status !== 'completed') ?? item.stages.at(-1))?.stageKey ?? 'classify';
-    const keys = FLOW_ORDER.filter(key => all.some(item => item.stages.some(stage => stage.stageKey === key)));
-    const lane = (title: string, items: BoardItem[], extra = '') => `<section class="lane${extra}"><h2 class="lane-title">${esc(title)}<span class="count">${items.length || ''}</span></h2>${
-      items.map(item => miniStrip(item, this.selectedKey() === `task:${item.id}`)).join('')
-    }</section>`;
-    return keys.map(key => lane(STAGE_LABELS[key] ?? key, active.filter(item => stageOf(item) === key))).join('')
-      + lane('最近结束', ended, ' lane-end');
-  }
-
-  private emptyTasks(): string {
-    return `<div class="empty">
-      <p class="empty-title">${this.project ? '这个项目还没有任务' : '还没有任务'}</p>
-      <p class="empty-text">新建一个任务，或者等 GitHub Issue 收录进来。明确的小需求会直接派给研发 Agent。</p>
-      <button type="button" class="btn-ink" data-new>${ICONS.plus}<span>新建任务</span></button>
-    </div>`;
+  /** 抽屉：有选中的东西才展开 */
+  private syncDrawer(): void {
+    const open = Boolean(this.selection);
+    const pane = this.root.querySelector<HTMLElement>('.pane');
+    const scrim = this.root.querySelector<HTMLElement>('.scrim');
+    if (!pane || !scrim) return;
+    pane.hidden = !open;
+    scrim.hidden = !open;
+    const selection = this.selection;
+    const label = !selection ? '' : selection.kind === 'task' ? '任务详情' : selection.kind === 'new' ? '新建任务' : selection.kind === 'project' ? '项目对话'
+      : selection.kind === 'setup' ? '接入配置' : selection.kind === 'machine' ? '远端机器' : '待处理事项';
+    const head = pane.querySelector<HTMLElement>('.drawer-label');
+    if (head) head.textContent = label;
+    pane.classList.toggle('is-wide', selection?.kind === 'project');
   }
 
   private renderPane(): void {
     this.rememberEditor();
+    this.syncDrawer();
     const scroll = this.root.querySelector<HTMLElement>('.sheet-slot');
     const scroller = this.root.querySelector<HTMLElement>('.pane-scroll');
     if (!scroll || !scroller) return;
     const selection = this.selection;
-    const back = this.compact;
-    if(this.view==='coordination') {
-      const list=this.root.querySelector<HTMLElement>('.bay-body');if(list)this.coordination.mount(list,scroll);
-      this.renderPlate();return;
-    }
     this.root.querySelector('.pane')?.classList.toggle('is-loose', selection?.kind === 'decision');
-    if (this.view === 'project') {
-      if (selection?.kind !== 'project') { scroll.innerHTML = looseSheet('选择一个项目', '项目对话与每个工作项的讨论分别保存。', back); this.renderPlate(); return; }
+    if (!selection) {
+      scroll.innerHTML = '';
+      this.renderPlate();
+      return;
+    }
+    if (selection.kind === 'project') {
       const id = `project:${selection.id}`;
       const cached = this.discussions.get(id);
-      scroll.innerHTML = `<div class="sheet"><header class="sheet-head paper-buff"><h1 class="sheet-title">${esc(this.projectName(selection.id))}</h1><p class="setup-note">与产品经理讨论项目；回复的用量计入项目统计，代码查看只读。</p></header>${discussionSection(id, cached?.data, cached?.error, true)}${inspectionForm(selection.id, !cached?.data || replyState(cached.data.messages).kind==='replying')}<div data-project-suggestions-slot>${projectSuggestions(cached?.data?.suggestions)}</div><div data-project-plans>${projectPlans(cached?.data?.plans)}</div></div>`;
+      scroll.innerHTML = `<div class="sheet"><header class="sheet-head"><h1 class="sheet-title">${esc(this.projectName(selection.id))}</h1><p class="setup-note">与产品经理讨论项目；回复的用量计入项目统计，代码查看只读。</p></header>${discussionSection(id, cached?.data, cached?.error, true)}${inspectionForm(selection.id, !cached?.data || replyState(cached.data.messages).kind==='replying')}<div data-project-suggestions-slot>${projectSuggestions(cached?.data?.suggestions)}</div><div data-project-plans>${projectPlans(cached?.data?.plans)}</div></div>`;
       this.restoreEditor(id);
       this.renderPlate(); return;
     }
-    if (this.view === 'machines') {
-      if (selection?.kind !== 'machine') {
-        scroll.innerHTML = looseSheet('选择一台机器', '远端机器执行研发等 CLI 阶段；添加后在那台机器上运行加入命令。', back);
-      } else if (!scroll.querySelector('[data-machine-form]') || this.joinCode || this.machineFeedback) {
+    if (selection.kind === 'machine') {
+      if (!scroll.querySelector('[data-machine-form]') || this.joinCode || this.machineFeedback) {
         // 正在填写的表单不被定时刷新冲掉；生成加入码或保存后才重画
         const machine = selection.id ? this.machinesData?.machines.find(item => item.id === selection.id) : undefined;
-        const backButton = back ? `<button type="button" class="btn-ghost back" data-back>${ICONS.back}<span>返回</span></button>` : '';
-        scroll.innerHTML = machineSheet(machine, this.projects, backButton, this.joinCode, this.machineFeedback, !selection.id);
+        scroll.innerHTML = machineSheet(machine, this.projects, '', this.joinCode, this.machineFeedback, !selection.id);
         this.machineFeedback = undefined;
       }
       this.renderPlate();
       return;
     }
-    if (this.view === 'setup') {
-      const chosen = selection?.kind === 'setup' ? selection : { kind: 'setup' as const, section: 'overview' as const };
+    if (selection.kind === 'setup') {
       if (!this.setupData) {
-        scroll.innerHTML = this.setupError ? looseSheet('无法打开接入配置', this.setupError, back) : '';
+        scroll.innerHTML = this.setupError ? looseSheet('无法打开接入配置', this.setupError, false) : '';
       } else if (!scroll.querySelector('[data-setup-form]')) {
-        scroll.innerHTML = setupSheet(chosen.section, this.setupData, chosen.id, chosen.draft);
+        scroll.innerHTML = setupSheet(selection.section, this.setupData, selection.id, selection.draft);
       }
       this.renderPlate();
       return;
     }
-    if (!selection) {
-      scroll.innerHTML = this.paneIdle();
-      this.renderPlate();
-      return;
-    }
     if (selection.kind === 'new') {
-      scroll.innerHTML = this.newTaskHtml(back);
+      if (!scroll.querySelector('[data-compose]')) {
+        scroll.innerHTML = this.newTaskHtml();
+        scroll.querySelector<HTMLInputElement>('input[name=title]')?.focus();
+        const compose = scroll.querySelector<HTMLFormElement>('[data-compose]');
+        if (compose) { void this.refreshAgentChoice(compose); void this.refreshMachineChoice(compose); }
+      }
       this.renderPlate();
-      scroll.querySelector<HTMLInputElement>('input[name=title]')?.focus();
-      const compose = scroll.querySelector<HTMLFormElement>('[data-compose]');
-      if (compose) { void this.refreshAgentChoice(compose); void this.refreshMachineChoice(compose); }
       return;
     }
     if (selection.kind === 'task') {
@@ -797,7 +677,7 @@ export class App {
         const instructionCaret = instructionInput && document.activeElement === instructionInput ? { start: instructionInput.selectionStart, end: instructionInput.selectionEnd } : undefined;
         if (!this.discussions.has(selection.id)) void this.loadDiscussion(selection.id);
         const talk = this.discussions.get(selection.id);
-        scroll.innerHTML = taskSheet(cached.detail, cached.timeline, this.projectName(cached.detail.projectId), { compact: this.compact, back,
+        scroll.innerHTML = taskSheet(cached.detail, cached.timeline, this.projectName(cached.detail.projectId), { compact: this.compact, back: false,
           discussion: discussionSection(selection.id, talk?.data, talk?.error), usage: cached.usage,
           instructions: instructionSection(cached.detail, this.instructionForm(selection.id), this.compact),
           relations: relationSection(cached.detail, this.board.items, this.relationForm(selection.id), this.compact),
@@ -819,14 +699,13 @@ export class App {
       this.renderPlate();
       return;
     }
-    if (selection.kind !== 'decision') return;
     const decision = this.decisions.find(d => `${d.kind}:${d.id}` === selection.key);
     if (!decision) {
-      scroll.innerHTML = looseSheet('这件事已经处理完了', '可能在别处被处理，或者刚刚完成。', back);
+      scroll.innerHTML = looseSheet('这件事已经处理完了', '可能在别处被处理，或者刚刚完成。', false);
     } else if (decision.kind === 'candidate') {
-      scroll.innerHTML = looseSheet(decision.title.replace(/^建议区：/, ''), `${this.projectName(decision.projectId)} · 建议区`, back);
+      scroll.innerHTML = looseSheet(decision.title.replace(/^建议区：/, ''), `${this.projectName(decision.projectId)} · 建议区`, false);
     } else if (decision.kind === 'intake') {
-      scroll.innerHTML = looseSheet(decision.title, '影子模式只评分、不自动准入。确认阈值后开启自动准入。', back);
+      scroll.innerHTML = looseSheet(decision.title, '影子模式只评分、不自动准入。确认阈值后开启自动准入。', false);
     }
     this.renderPlate();
   }
@@ -884,28 +763,15 @@ export class App {
       : plate(decision, state, this.compact, more, stopState && { controls, state: stopState });
   }
 
-  private paneIdle(): string {
-    const groups = buildInbox(this.decisions, this.board, this.project);
-    const urgent = urgentCount(groups)+this.reviews.plans.filter(plan=>!this.project||plan.projectId===this.project).length;
-    const suggestions = (groups.find(group => group.key === 'candidate')?.entries.length ?? 0)+this.reviews.suggestions.filter(s=>!this.project||s.projectId===this.project).length;
-    const running = this.visibleItems().filter(item => item.status === 'running').length;
-    const title = urgent ? `${urgent} 件事等你处理` : suggestions ? `没有紧急的事，建议区有 ${suggestions} 条待看` : '没有等你处理的事';
-    return `<div class="idle">
-      <p class="idle-title">${title}</p>
-      <p class="idle-text">${running ? `${running} 个任务正在推进。` : ''}从左边选一张进程单查看，或按 <kbd>⌘</kbd><kbd>N</kbd> 新建任务、<kbd>⌘</kbd><kbd>K</kbd> 跳转。</p>
-    </div>`;
-  }
-
   private renderPaneMessage(title: string, text: string): void {
     const scroll = this.root.querySelector<HTMLElement>('.sheet-slot');
     if (scroll) scroll.innerHTML = `<div class="empty"><p class="empty-title">${esc(title)}</p><p class="empty-text">${esc(text)}</p></div>`;
   }
 
-  private newTaskHtml(back: boolean): string {
+  private newTaskHtml(): string {
     const options = this.projects.map(project => `<option value="${esc(project.id)}"${project.id === this.project ? ' selected' : ''}>${esc(project.name)}</option>`).join('');
     return `<form class="sheet compose" data-compose>
-      <header class="sheet-head paper-buff">
-        ${back ? `<button type="button" class="btn-ghost back" data-back>${ICONS.back}<span>返回</span></button>` : ''}
+      <header class="sheet-head">
         <h1 class="sheet-title">新建任务</h1>
       </header>
       <div class="compose-body">
@@ -955,29 +821,30 @@ export class App {
     slot.innerHTML = machineChoiceHtml(this.machinesData, projectId, chosen);
   }
 
-  // ───────────── 动效 ─────────────
-
-  private capturePositions(container: HTMLElement): Map<string, DOMRect> {
-    const positions = new Map<string, DOMRect>();
-    for (const el of container.querySelectorAll<HTMLElement>('[data-flip]')) positions.set(el.dataset.flip!, el.getBoundingClientRect());
-    return positions;
-  }
-
-  /** 进程单换槽：从旧位置滑到新位置；新出现的从左侧推入 */
-  private playFlip(container: HTMLElement, before: Map<string, DOMRect>): void {
-    if (before.size === 0 || matchMedia('(prefers-reduced-motion: reduce)').matches) return;
-    for (const el of container.querySelectorAll<HTMLElement>('[data-flip]')) {
-      const old = before.get(el.dataset.flip!);
-      const now = el.getBoundingClientRect();
-      if (!old) {
-        el.animate([{ transform: 'translateX(-28px)' }, { transform: 'none' }], { duration: 240, easing: 'cubic-bezier(.2,.8,.2,1)' });
-        continue;
-      }
-      const dx = old.left - now.left;
-      const dy = old.top - now.top;
-      if (Math.abs(dx) < 1 && Math.abs(dy) < 1) continue;
-      el.animate([{ transform: `translate(${dx}px, ${dy}px)` }, { transform: 'none' }], { duration: 240, easing: 'cubic-bezier(.2,.8,.2,1)' });
-    }
+  /**
+   * 成组合并：按等待时间（最久的先）逐个批准合并门禁。每个门禁绑定了自己的头提交，
+   * 任何一个在你看到之后变了，核心只拒绝它，其余照常；结果逐项写在这一组下面。
+   */
+  private async mergeGroup(key: OrderKey): Promise<void> {
+    if (this.batch?.running) return;
+    const group = this.groups().find(item => item.key === key);
+    const entries = group?.entries.filter(entry => entry.gateId) ?? [];
+    if (!entries.length) return;
+    this.batchNotice = undefined;
+    this.batch = { key, running: true, results: new Map(), labels: new Map(entries.map(entry => [entry.gateId!, entry.label])) };
+    this.renderDesk();
+    const results = await mergeInOrder(entries.map(entry => entry.gateId!), gateId => this.client.decideGate(gateId, 'approve'), result => {
+      this.batch?.results.set(result.gateId, result);
+      this.renderDesk();
+    });
+    const failed = results.filter(result => !result.ok);
+    const labels = this.batch.labels;
+    this.batchNotice = failed.length
+      ? { message: `批准了 ${results.length - failed.length} 个；${failed.length} 个没有批准：${failed.map(result => `${labels.get(result.gateId)}（${result.error}）`).join('；')}`, error: true }
+      : { message: `批准了 ${results.length} 个合并，核心按顺序合并；平台拒绝合并的会回到这里并写明原因。` };
+    this.batch = { ...this.batch, running: false };
+    this.renderDesk();
+    await this.refreshDecisions();
   }
 
   // ───────────── 交互 ─────────────
@@ -1124,20 +991,49 @@ export class App {
   private async onClick(event: Event): Promise<void> {
     const target = event.target as HTMLElement;
     const hit = <T extends HTMLElement>(selector: string) => target.closest<T>(selector);
-    const category = hit('[data-setup-category]');
-    if (category) { this.setupCategory = category.dataset.setupCategory as Exclude<SetupKind, 'overview'>; return this.setView('setup'); }
+    if (hit('[data-close]')) return this.closeDrawer();
+    if (hit('[data-scroll-orders]')) {
+      if (this.view !== 'lobby') this.setView('lobby');
+      this.root.querySelector('#orders')?.scrollIntoView({ behavior: matchMedia('(prefers-reduced-motion: reduce)').matches ? 'auto' : 'smooth', block: 'start' });
+      return;
+    }
     const view = hit('[data-view]');
     if (view) return this.setView(view.dataset.view as View);
-    const machineOpen = hit('[data-machine-open]');
-    if (machineOpen) {
-      this.joinCode = undefined;
-      this.selection = { kind: 'machine', ...(machineOpen.dataset.machineOpen ? { id: machineOpen.dataset.machineOpen } : {}) };
-      this.stacked = true;
-      const slot = this.root.querySelector<HTMLElement>('.sheet-slot');
-      if (slot) slot.innerHTML = '';
-      this.renderList();
-      return this.renderPane();
+    const tab = hit('[data-settings-tab]');
+    if (tab) {
+      this.settingsTab = tab.dataset.settingsTab as SettingsTab;
+      this.archiveConfirm = undefined;
+      this.archiveNotice = undefined;
+      this.enterSettingsTab();
+      return this.renderDesk();
     }
+    const theme = hit('[data-theme-pick]');
+    if (theme) {
+      this.theme = theme.dataset.themePick as Theme;
+      rememberTheme(this.theme);
+      this.applyTheme();
+      return this.renderTop();
+    }
+    const toggle = hit('[data-order-toggle]');
+    if (toggle) {
+      const key = toggle.dataset.orderToggle as OrderKey;
+      // 收起刚成组处理过的那一组时，一并清掉逐项结果
+      if (this.expanded.has(key) || (this.batch?.key === key && !this.batch.running)) { this.expanded.delete(key); if (this.batch?.key === key) this.batch = undefined; }
+      else this.expanded.add(key);
+      return this.renderDesk();
+    }
+    const mergeAll = hit('[data-merge-all]');
+    if (mergeAll) return this.mergeGroup(mergeAll.dataset.mergeAll as OrderKey);
+    const opened = hit('[data-open]');
+    if (opened) {
+      const [kind, ...rest] = opened.dataset.open!.split(':');
+      const id = rest.join(':');
+      if (kind === 'task') return this.select({ kind: 'task', id });
+      if (kind === 'project') return this.select({ kind: 'project', id });
+      if (kind === 'decision') return this.select({ kind: 'decision', key: id });
+    }
+    const machineOpen = hit('[data-machine-open]');
+    if (machineOpen) return this.select({ kind: 'machine', ...(machineOpen.dataset.machineOpen ? { id: machineOpen.dataset.machineOpen } : {}) });
     if (hit('[data-machines-refresh]')) return this.loadMachines();
     if (hit('[data-machine-copy]')) {
       const command = this.root.querySelector<HTMLElement>('[data-machine-command]')?.textContent ?? '';
@@ -1146,10 +1042,9 @@ export class App {
     }
     const revoke = hit<HTMLButtonElement>('[data-machine-revoke]');
     if (revoke) return this.revokeMachine(revoke);
-    if (hit('[data-archived-toggle]')) { this.showArchived = !this.showArchived; return this.renderList(); }
     const archiveBay = hit<HTMLButtonElement>('[data-archive-bay]');
-    if (archiveBay) { this.archiveConfirm = archiveBay.dataset.archiveBay as BoardItem['status']; this.archiveNotice = undefined; return this.renderList(); }
-    if (hit('[data-archive-cancel]')) { this.archiveConfirm = undefined; return this.renderList(); }
+    if (archiveBay) { this.archiveConfirm = archiveBay.dataset.archiveBay as BoardItem['status']; this.archiveNotice = undefined; return this.renderDesk(); }
+    if (hit('[data-archive-cancel]')) { this.archiveConfirm = undefined; return this.renderDesk(); }
     const archiveConfirm = hit<HTMLButtonElement>('[data-archive-confirm]');
     if (archiveConfirm) return this.archiveBay(archiveConfirm.dataset.archiveConfirm as BoardItem['status'], archiveConfirm);
     const archiveOne = hit<HTMLButtonElement>('[data-archive]');
@@ -1222,19 +1117,7 @@ export class App {
     const project = hit('[data-project]');
     if (project) {
       this.project = project.dataset.project || undefined;
-      if (this.view === 'project') {
-        const id = this.project ?? this.projects[0]?.id;
-        if (id) return this.select({kind:'project',id});
-      }
-      this.renderNav();
-      this.renderList();
-      if (!this.selection) this.renderPane();
-      return;
-    }
-    const mode = hit('[data-mode]');
-    if (mode) {
-      this.tasksMode = mode.dataset.mode as 'list' | 'flow';
-      return this.renderList();
+      return this.renderDesk();
     }
     const task = hit('[data-task]');
     if (task) return this.select({ kind: 'task', id: task.dataset.task! });
@@ -1242,17 +1125,7 @@ export class App {
     if (loose) return this.select({ kind: 'decision', key: loose.dataset.decision! });
     if (hit('[data-new]')) return this.select({ kind: 'new' });
     if (hit('[data-palette]')) return this.openPalette();
-    if (hit('[data-back]')) {
-      this.connectionDiagnostics.cancelAll();
-      this.stacked = false;
-      if (this.view === 'setup') {
-        this.selection = { kind: 'setup', section: 'overview' };
-        const slot = this.root.querySelector<HTMLElement>('.sheet-slot');
-        if (slot && this.setupData) slot.innerHTML = setupSheet('overview', this.setupData);
-      }
-      this.renderList();
-      return;
-    }
+    if (hit('[data-back]')) return this.closeDrawer();
     if (hit('[data-signout]')) {
       this.stop();
       await deleteToken(this.client.baseUrl);
@@ -1318,12 +1191,12 @@ export class App {
     }
   }
 
-  /** 「全部归档」确认后：归档该槽位（当前项目范围内）未归档的任务，结果显示在列表顶部 */
+  /** 「全部归档」确认后：归档这一栏未归档的任务，结果显示在任务归档页顶部 */
   private async archiveBay(status: BoardItem['status'], button: HTMLButtonElement): Promise<void> {
-    const targets = archivableIn(this.visibleItems(), status);
+    const targets = archivableIn([...this.board.items.values()], status);
     this.archiveConfirm = undefined;
     this.archiveNotice = targets.length ? await this.archive(targets.map(item => item.id), true, button) : { message: '这一栏没有可以归档的任务' };
-    this.renderList();
+    this.renderDesk();
   }
 
   /** 任务详情里的「归档 / 取消归档」：失败原因写在按钮旁边 */
@@ -1333,7 +1206,7 @@ export class App {
     if (note) { note.hidden = !result.error; note.textContent = result.error ? result.message : ''; }
   }
 
-  /** 读取远端机器；只在「机器」页时重画 */
+  /** 读取远端机器；停在「机器」分页时重画列表，抽屉开着机器时重画表单（正在填写的不被冲掉） */
   private async loadMachines(): Promise<void> {
     try {
       this.machinesData = await this.client.machines();
@@ -1341,7 +1214,8 @@ export class App {
     } catch (error) {
       this.machinesError = (error as Error).message;
     }
-    if (this.view === 'machines') { this.renderList(); this.renderPane(); }
+    if (this.view === 'settings' && this.settingsTab === 'machines') this.renderDesk();
+    if (this.selection?.kind === 'machine') this.renderPane();
   }
 
   /** 离开「机器」页：停止刷新，丢弃只显示一次的加入码 */
@@ -1403,19 +1277,20 @@ export class App {
     } catch (error) {
       this.setupError = (error as Error).message;
     }
-    if (this.view === 'setup') { this.renderList(); this.renderPane(); }
+    if (this.view === 'settings' && SETUP_TABS.has(this.settingsTab)) this.renderDesk();
+    if (this.selection?.kind === 'setup') this.renderPane();
   }
 
   private openSetup(section: SetupKind, id?: string, draft?: SetupDraft): void {
     if (!this.setupData) return;
     this.connectionDiagnostics.cancelAll();
     this.selection = { kind: 'setup', section, id, draft };
-    this.stacked = true;
+    this.syncDrawer();
     const slot = this.root.querySelector<HTMLElement>('.sheet-slot');
     if (slot) slot.innerHTML = setupSheet(section, this.setupData, id, draft);
     const scroller = this.root.querySelector<HTMLElement>('.pane-scroll');
     if (scroller) scroller.scrollTop = 0;
-    this.renderList();
+    this.renderDesk();
     this.renderPlate();
     this.root.querySelector<HTMLElement>('.pane')?.focus({ preventScroll: true });
   }
@@ -1424,12 +1299,12 @@ export class App {
     if (!inTauri()) {
       this.setupError = '请在偃师桌面应用中检测本机 CLI；浏览器不读取本机程序。';
       this.localCli = undefined;
-      this.renderList();
+      this.renderDesk();
       return;
     }
     try { this.localCli = await invoke<LocalCli[]>('detect_local_cli'); this.setupError = undefined; }
     catch (error) { this.setupError = `检测失败：${(error as Error).message}`; }
-    this.renderList();
+    this.renderDesk();
   }
 
   private async checkSetupRepository(form: HTMLFormElement): Promise<void> {
@@ -1511,7 +1386,7 @@ export class App {
       if (fields) fields.disabled = true;
       const updated = await this.client.saveSetup(change);
       this.setupData = updated;
-      this.renderList();
+      this.renderDesk();
       if (form.isConnected) {
         const id = change.kind === 'connection' ? change.connection.id ?? updated.createdConnectionId : change.kind === 'agent' ? change.agent.id : change.project.id;
         if (!id) throw new Error('供应商已保存，但核心没有返回其标识；请刷新配置后查看。');
@@ -1563,7 +1438,7 @@ export class App {
         form.dataset.mode = 'edit'; form.dataset.expectedId = snapshot.createdConnectionId; form.dataset.revision = snapshot.revision;
         this.selection = { kind: 'setup', section: 'connection', id: snapshot.createdConnectionId };
         const heading = form.querySelector<HTMLElement>('.sheet-title'); if (heading) heading.textContent = '编辑供应商';
-        this.renderList(); button.hidden = true;
+        this.renderDesk(); button.hidden = true;
         feedback.textContent = '供应商已保存；当前表单内容保留，可继续修改并保存。';
       }
       feedback.classList.remove('is-error'); feedback.hidden = false;
@@ -1592,8 +1467,6 @@ export class App {
         ...(Object.keys(agents).length ? { agents } : {}),
         ...(machineId ? { machineId } : {}),
       });
-      this.view = 'tasks';
-      this.renderNav();
       this.select({ kind: 'task', id: created.id });
     } catch (failure) {
       error.textContent = `没能派发：${(failure as Error).message}`;
@@ -1757,7 +1630,7 @@ export class App {
   }
 
   private async controlTask(action: string, form: HTMLElement): Promise<void> {
-    if (this.compact || this.selection?.kind !== 'task') return;
+    if (this.selection?.kind !== 'task') return;
     const id = this.selection.id;
     const key = `control:${id}`;
     if (this.plates.get(key)?.busy) return;
@@ -1797,11 +1670,15 @@ export class App {
     const mod = event.metaKey || event.ctrlKey;
     if (mod && event.key.toLowerCase() === 'n') {
       event.preventDefault();
-      if (this.view === 'setup') this.setView('tasks');
       this.select({ kind: 'new' });
     } else if (mod && event.key.toLowerCase() === 'k') {
       event.preventDefault();
       this.openPalette();
+    } else if (event.key === 'Escape' && this.selection && !this.root.querySelector<HTMLDialogElement>('.palette')?.open) {
+      // 抽屉里的下拉框、输入法候选会自己处理 Esc；只在没被拦下时收起抽屉
+      if (event.defaultPrevented) return;
+      event.preventDefault();
+      this.closeDrawer();
     }
   }
 
@@ -1818,7 +1695,7 @@ export class App {
     const list = dialog.querySelector('ul')!;
     const draw = () => {
       const q = input.value.trim().toLowerCase();
-      const views = [{ key: 'view:inbox', label: '待我决定', hint: '视图' }, { key: 'view:tasks', label: '任务', hint: '视图' }];
+      const views = [{ key: 'view:lobby', label: '大厅', hint: '页面' }, { key: 'view:settings', label: '设置', hint: '页面' }];
       const tasks = [...this.board.items.values()]
         .filter(item => !q || item.title.toLowerCase().includes(q) || callsign(item.id).toLowerCase().includes(q) || this.projectName(item.projectId).toLowerCase().includes(q))
         .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt))

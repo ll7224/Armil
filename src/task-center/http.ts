@@ -542,7 +542,12 @@ export function createTaskCenterHandler(deps: TaskCenterApiDeps): RequestListene
       if (!deps.controls) throw new HttpError(503, '该核心未启用调度');
       return send(res, 200, { options: deps.controls.publishOptions(projectId) });
     }
-    if (path === '/api/v1/usage' && method === 'GET') return send(res, 200, ledger.overview());
+    if (path === '/api/v1/usage' && method === 'GET') {
+      // since：只统计该时刻及之后的调用（桌面端顶栏的「今日花费」）；统一成 ISO 时间再与 created_at 比较
+      const since = url.searchParams.get('since');
+      if (since !== null && Number.isNaN(Date.parse(since))) throw new HttpError(400, 'since 必须是 ISO 时间');
+      return send(res, 200, ledger.overview(since === null ? undefined : new Date(since).toISOString()));
+    }
     const usage = /^\/api\/v1\/projects\/([^/]+)\/usage$/.exec(path);
     if (usage && method === 'GET') {
       const projectId = decodeURIComponent(usage[1]);

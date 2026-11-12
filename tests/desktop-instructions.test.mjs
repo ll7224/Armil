@@ -13,7 +13,7 @@ import { AgentRegistry } from '../src/task-center/agents.ts';
 import { CoreClient } from '../desktop/src/api.ts';
 import { fromSnapshot, toCard } from '../desktop/src/board.ts';
 import { toDecisions } from '../desktop/src/decisions.ts';
-import { buildInbox } from '../desktop/src/inbox.ts';
+import { orderGroups } from '../desktop/src/lobby.ts';
 import { buildTimeline } from '../desktop/src/timeline.ts';
 import { canInstruct, instructionProgress, newInstructionDraft, pausedNote } from '../desktop/src/instructions.ts';
 import { instructionSection, plate } from '../desktop/src/ui/detail.ts';
@@ -90,7 +90,7 @@ test('a replan waiting for approval appears in the inbox and is decided from the
   const decision = decisions.find(d => d.kind === 'instruction');
   assert.equal(decision.workItemTitle, '修登录');
   assert.match(decision.title, /改变方案：改用 GraphQL/);
-  assert.deepEqual(buildInbox(decisions, board).map(group => group.key), ['instruction']);
+  assert.deepEqual(orderGroups(decisions, board, { plans: [], suggestions: [] }, { callsign: id => id, projectName: id => id }).map(group => group.key), ['instruction']);
   const rendered = plate(decision, {}, false, 0);
   assert.match(rendered, /data-act="approve"/);
   assert.match(rendered, /data-act="reject"/);

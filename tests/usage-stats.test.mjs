@@ -116,6 +116,28 @@ test('overview sums all tokens (priced or not) globally and per project', t => {
   assert.deepEqual(ledger.summary('a').tokens, overview.projects[0].tokens, 'project summary carries the same token totals');
 });
 
+test('overview since only counts calls at or after the given time (today\'s spend)', t => {
+  const { db } = openDatabase(join(tempDir(t), 'tc.db'));
+  t.after(() => db.close());
+  const ledger = new UsageLedger(db);
+  const usage = { inputTokens: 10, outputTokens: 5, cacheReadTokens: 0, cacheWriteTokens: 0 };
+  const base = { provider: 'anthropic', model: 'm', statusCode: 200, usage, metering: 'metered' };
+  ledger.record({ ...base, projectId: 'a', costMicros: 1000 });
+  ledger.record({ ...base, projectId: 'b', costMicros: 2000 });
+  ledger.record({ ...base, projectId: null, costMicros: 4000, scope: 'coordination', conversationId: 'c', messageId: 'm', connectionId: 'k' });
+  ledger.record({ ...base, projectId: 'a', costMicros: 8000 });
+  // 前三条记到昨天，只有最后一条在「今天」
+  db.prepare("UPDATE model_usage SET created_at = '2026-11-11T10:00:00.000Z' WHERE id <= 3").run();
+  db.prepare("UPDATE model_usage SET created_at = '2026-11-12T01:00:00.000Z' WHERE id = 4").run();
+  const today = ledger.overview('2026-11-11T16:00:00.000Z');
+  assert.doesNotThrow(() => UsageOverviewSchema.parse(today));
+  assert.equal(today.global.calls, 1);
+  assert.equal(today.global.costUsd, 0.008);
+  assert.equal(today.coordination.calls, 0);
+  assert.deepEqual(today.projects.map(project => [project.projectId, project.costUsd]), [['a', 0.008]]);
+  assert.equal(ledger.overview().global.calls, 4, 'without since everything is counted');
+});
+
 test('missing usage is only marked; count_tokens is not booked; nothing is ever blocked', async t => {
   const h = await proxyHarness(t);
   const token = h.issue();

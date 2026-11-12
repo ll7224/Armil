@@ -24,7 +24,7 @@ test('coordination refresh preserves an in-progress new conversation form',async
 test('linked plans show their actual result instead of always asking for review (#150)',async()=>{
  const {linkedPlansHtml}=await import('../desktop/src/ui/coordination.ts');
  const actions=[{messageId:'m',kind:'plan',status:'done',input:{projectId:'a'},result:{planId:'p1'}}];
- assert.match(linkedPlansHtml({actions}),/请到「待我决定」审核/,'an older core without plans keeps the old hint');
+ assert.match(linkedPlansHtml({actions}),/请到「等你处理」审核/,'an older core without plans keeps the old hint');
  const plan=(status,extra={})=>({id:status,projectId:'a',version:1,status,...extra});
  const html=linkedPlansHtml({actions,plans:[
   plan('pending'),plan('approved',{workItems:[{id:'w',title:'登录'}]}),plan('changes_requested',{decisionNote:'只做网页端 <b>'}),
@@ -34,7 +34,7 @@ test('linked plans show their actual result instead of always asking for review 
  assert.match(html,/被要求修改：只做网页端 &lt;b&gt;。协调 Agent 会先和你讨论/);
  assert.match(html,/tone-muted">项目 a 的方案第 1 版已拒绝：太大/);
  assert.match(html,/已被第 2 版取代，不再审核/);
- assert.equal((html.match(/请到「待我决定」/g)??[]).length,1,'only the pending plan points to the inbox');
+ assert.equal((html.match(/请到「等你处理」/g)??[]).length,1,'only the pending plan points to the inbox');
 });
 
 test('a reply to an earlier message names it, and retrying an earlier failure explains what happens (#151)',async()=>{

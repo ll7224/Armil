@@ -278,8 +278,8 @@ test('CORS: only the Tauri app origins are allowed, and the token is still requi
 test('the desktop app never writes the token to localStorage or files', () => {
   const credentials = readFileSync('desktop/src/credentials.ts', 'utf8');
   const main = readFileSync('desktop/src/main.ts', 'utf8');
-  // localStorage 只用来记核心地址
-  assert.deepEqual([...credentials.matchAll(/localStorage\.setItem\(([^,]+),/g)].map(m => m[1]), ['URL_KEY']);
+  // localStorage 只用来记核心地址与明暗偏好
+  assert.deepEqual([...credentials.matchAll(/localStorage\.setItem\(([^,]+),/g)].map(m => m[1]), ['URL_KEY', 'THEME_KEY']);
   assert.ok(!/localStorage|sessionStorage|indexedDB/.test(main));
   const rust = readFileSync('desktop/src-tauri/src/lib.rs', 'utf8');
   assert.ok(/keyring::Entry::new/.test(rust) && !/std::fs/.test(rust), 'the Rust side only talks to the keychain');

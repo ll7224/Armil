@@ -126,17 +126,24 @@ export class UsageLedger {
     return { projectId, ...this.totals(projectId), global: this.totals(), recent };
   }
 
-  /** 所有项目合计与各项目合计，供侧栏按所选项目展示 */
-  overview(): UsageOverview {
-    const rows = this.db.prepare(`SELECT project_id AS projectId, ${TOTALS_COLUMNS} FROM model_usage WHERE scope = 'project' GROUP BY project_id ORDER BY project_id`)
-      .all() as Array<Record<string, number> & { projectId: string }>;
-    return { global: this.totals(), coordination: totalsFromRow(this.db.prepare(`SELECT ${TOTALS_COLUMNS} FROM model_usage WHERE scope = 'coordination'`).get() as Record<string, number>), projects: rows.map(row => ({ projectId: row.projectId, ...totalsFromRow(row) })) };
+  /**
+   * 所有项目合计与各项目合计，供侧栏按所选项目展示。
+   * @param since 只统计这个时刻（ISO 时间）及之后的调用，例如桌面端顶栏的「今日花费」传本机当天 0 点；缺省为全部
+   */
+  overview(since?: string): UsageOverview {
+    const range = since ? ' AND created_at >= ?' : '';
+    const args = since ? [since] : [];
+    const rows = this.db.prepare(`SELECT project_id AS projectId, ${TOTALS_COLUMNS} FROM model_usage WHERE scope = 'project'${range} GROUP BY project_id ORDER BY project_id`)
+      .all(...args) as Array<Record<string, number> & { projectId: string }>;
+    const coordination = this.db.prepare(`SELECT ${TOTALS_COLUMNS} FROM model_usage WHERE scope = 'coordination'${range}`).get(...args) as Record<string, number>;
+    return { global: this.totals(undefined, since), coordination: totalsFromRow(coordination), projects: rows.map(row => ({ projectId: row.projectId, ...totalsFromRow(row) })) };
   }
 
-  /** 用量合计；不传 projectId 时为全局 */
-  private totals(projectId?: string): UsageTotals {
-    const sql = `SELECT ${TOTALS_COLUMNS} FROM model_usage${projectId ? ' WHERE project_id = ?' : ''}`;
-    const row = (projectId ? this.db.prepare(sql).get(projectId) : this.db.prepare(sql).get()) as Record<string, number>;
+  /** 用量合计；不传 projectId 时为全局，传 since 时只统计该时刻及之后的调用 */
+  private totals(projectId?: string, since?: string): UsageTotals {
+    const where = [...(projectId ? ['project_id = ?'] : []), ...(since ? ['created_at >= ?'] : [])];
+    const sql = `SELECT ${TOTALS_COLUMNS} FROM model_usage${where.length ? ` WHERE ${where.join(' AND ')}` : ''}`;
+    const row = this.db.prepare(sql).get(...[projectId, since].filter((value): value is string => value !== undefined)) as Record<string, number>;
     return totalsFromRow(row);
   }
 }

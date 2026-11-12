@@ -1,5 +1,3 @@
-import './coordination.css';
-import './instructions.css';
 /**
  * 偃师桌面端入口
  *

@@ -29,7 +29,7 @@ export function planStatusLine(plan: CoordinationPlanResult): { text: string; to
   const name = `项目 ${plan.projectId} 的方案第 ${plan.version} 版`;
   const note = plan.decisionNote ? `：${plan.decisionNote}` : '';
   switch (plan.status) {
-    case 'pending': return { text: `${name}等你审核，请到「待我决定」处理。`, tone: 'pending' };
+    case 'pending': return { text: `${name}等你审核，请到「等你处理」处理。`, tone: 'pending' };
     case 'approved': return { text: `${name}已批准，创建了 ${plan.workItems?.length ?? 0} 个任务。`, tone: 'done' };
     case 'changes_requested': return { text: `${name}被要求修改${note}。协调 Agent 会先和你讨论，再提交新版本。`, tone: 'done' };
     case 'rejected': return { text: `${name}已拒绝${note}。`, tone: 'muted' };

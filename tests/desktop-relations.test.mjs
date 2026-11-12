@@ -11,7 +11,7 @@ import { createTaskCenterServer } from '../src/task-center/http.ts';
 import { CoreClient } from '../desktop/src/api.ts';
 import { fromSnapshot } from '../desktop/src/board.ts';
 import { toDecisions } from '../desktop/src/decisions.ts';
-import { buildInbox } from '../desktop/src/inbox.ts';
+import { orderGroups } from '../desktop/src/lobby.ts';
 import { buildTimeline } from '../desktop/src/timeline.ts';
 import { relationCandidates, relationDirection, relationLabel, relationRequest } from '../desktop/src/relations.ts';
 import { plate, relationSection } from '../desktop/src/ui/detail.ts';
@@ -80,7 +80,7 @@ test('a relation that affects commitments waits in the inbox and is decided from
   const decision = decisions.find(d => d.kind === 'relation');
   assert.equal(decision.title, '关系安排：「B」等「A」完成');
   assert.equal(decision.workItemId, b.id);
-  assert.deepEqual(buildInbox(decisions, board).map(group => group.key), ['relation']);
+  assert.deepEqual(orderGroups(decisions, board, { plans: [], suggestions: [] }, { callsign: id => id, projectName: id => id }).map(group => group.key), ['relation']);
   const rendered = plate(decision, {}, false, 0);
   assert.match(rendered, /data-act="approve"/);
   assert.match(rendered, /data-act="reject"/);

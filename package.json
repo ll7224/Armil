@@ -23,6 +23,7 @@
     "center:migrate": "tsx scripts/ops/migrate.ts",
     "desktop:dev": "pnpm --filter agent-os-desktop app:dev",
     "desktop:build": "sh scripts/desktop-build.sh",
+    "desktop:fonts": "tsx scripts/desktop-fonts.ts",
     "demo:server": "pnpm --filter agent-os-demo-server start",
     "demo:traffic": "pnpm --filter agent-os-demo-server traffic",
     "start:prod": "node dist/index.js",
