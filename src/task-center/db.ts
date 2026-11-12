@@ -1042,6 +1042,27 @@ export const MIGRATIONS: ReadonlyArray<{ version: number; sql: string }> = [
       -- auto：由协调动作推断；admin：管理员标注
       ALTER TABLE coordination_messages ADD COLUMN label_source TEXT CHECK (label_source IN ('auto', 'admin'));
   ` },
+  // 偃师大厅 L3：常驻的总管对话、每条消息的项目范围、写动作的提议卡（确认后才执行）
+  { version: 39, sql: `
+      ALTER TABLE coordination_state ADD COLUMN main_conversation_id TEXT REFERENCES coordination_conversations(id);
+      ALTER TABLE coordination_messages ADD COLUMN scope_project_id TEXT;
+      CREATE TABLE coordination_proposals (
+        id TEXT PRIMARY KEY,
+        conversation_id TEXT NOT NULL REFERENCES coordination_conversations(id),
+        -- 每条消息最多一个写动作，所以最多一张提议
+        message_id TEXT NOT NULL UNIQUE REFERENCES coordination_messages(id),
+        kind TEXT NOT NULL CHECK (kind IN ('publish', 'instruct', 'relate')),
+        input TEXT NOT NULL,
+        summary TEXT NOT NULL,
+        status TEXT NOT NULL CHECK (status IN ('proposed', 'confirmed', 'declined', 'failed')),
+        result TEXT,
+        error TEXT,
+        created_at TEXT NOT NULL,
+        decided_at TEXT,
+        decided_by TEXT
+      );
+      CREATE INDEX coordination_proposals_conversation ON coordination_proposals (conversation_id, created_at);
+  ` },
 ];
 
 /** 当前代码期望的结构版本 */

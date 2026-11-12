@@ -675,7 +675,17 @@ export const CoordinationStatusSchema = z.object({
   queued: z.object({ messages:z.number().int(), followups:z.number().int() }),
   failed: z.object({ messages:z.array(z.object({ id:z.string(), conversationId:z.string(), error:z.string().optional(), createdAt:z.string() })), followups:z.array(CoordinationFollowupSchema) }),
 }).meta({id:'CoordinationStatus'});
+/** 总管的提议卡：管理员确认后才执行写动作（大厅 L3） */
+export const CoordinationProposalSchema = z.object({
+  id:z.string(), conversationId:z.string(), messageId:z.string().describe('提出它的那条管理员消息'),
+  kind:z.enum(['publish','instruct','relate']), input:CoordinationActionInput, summary:z.string().describe('卡片上写明会做什么'),
+  status:z.enum(['proposed','confirmed','declined','failed']),
+  result:z.object({workItemId:z.string().optional(),instructionId:z.string().optional(),relationId:z.string().optional()}).optional(),
+  error:z.string().optional().describe('确认时业务校验不通过的原因'),
+  createdAt:z.string(), decidedAt:z.string().optional(), decidedBy:z.string().optional(),
+}).meta({id:'CoordinationProposal'});
 export const CoordinationIndexSchema = z.object({
+  mainId:z.string().optional().describe('总管对话（常驻、覆盖协调 Agent 获准的全部项目）；其余对话是只读的历史对话'),
   conversations:z.array(CoordinationConversationSchema),
   agents:z.array(z.object({id:z.string(),role:z.string(),unavailable:z.string().optional(),projects:z.array(z.object({id:z.string(),name:z.string()}))})),
 }).meta({id:'CoordinationIndex'});
@@ -688,10 +698,12 @@ export const CoordinationSnapshotSchema = z.object({
     decisionNote:z.string().optional(),decidedAt:z.string().optional(),supersededBy:z.number().int().optional().describe('被取代时，取代它的新版本号'),
     workItems:z.array(z.object({id:z.string(),title:z.string()})).optional().describe('批准后创建的工作项')})).optional()
     .describe('对话提交过的项目方案的当前结果（#150）；旧核心不返回'),
+  main:z.boolean().optional().describe('是否总管对话；有总管对话时其余对话只读'),
+  proposals:z.array(CoordinationProposalSchema).optional().describe('总管的提议卡，按提出顺序'),
 }).meta({id:'CoordinationSnapshot'});
 /** 写入 components.schemas 的全部结构，顺序即文档中的顺序 */
 const SCHEMAS = [
-  CoordinationIndexSchema, CoordinationSnapshotSchema, CoordinationFollowupSchema, CoordinationStatusSchema, CoordinationConversationSchema, CoordinationCreateSchema, CoordinationPostSchema, CoordinationMessageSchema,
+  CoordinationIndexSchema, CoordinationSnapshotSchema, CoordinationProposalSchema, CoordinationFollowupSchema, CoordinationStatusSchema, CoordinationConversationSchema, CoordinationCreateSchema, CoordinationPostSchema, CoordinationMessageSchema,
   ConnectionDiagnosticsSchema, ConnectionDiagnosticsResultSchema, SetupChangeSchema, SetupSnapshotSchema, RepositoryCheckSchema, RepositoryCheckResultSchema,
   DiscussionMessageSchema, DiscussionSchema, DiscussionPostSchema, ProjectDiscussionMessageSchema, ProjectDiscussionSchema,ProjectPlanSchema,ProjectPlanDecisionSchema,ProjectSuggestionSchema,ProjectInspectionSchema,ProjectSuggestionsDecisionSchema,ProjectReviewsSchema,ProjectSuggestionsSchema,
   WorkItemControlSchema, WorkItemControlsSchema, WorkItemInstructionInputSchema, WorkItemInstructionSchema, WorkItemInstructionDecisionSchema, WorkItemRelationInputSchema, WorkItemRelationSchema, WorkItemRelationDecisionSchema, WorkItemRelationRemoveSchema, PublishAgentOptionsSchema, ErrorSchema, NewWorkItemSchema, WorkItemSchema, StageTaskSchema, WorkItemDetailSchema,
@@ -744,8 +756,11 @@ export function buildOpenApiDocument(version: string): Record<string, unknown> {
       '/api/v1/coordination/conversations/{id}/messages': {
         parameters:[{name:'id',in:'path',required:true,schema:{type:'string'}}],
         get:{summary:'协调快照：消息、动作和关联任务；nextBefore 为较早历史游标',parameters:[{name:'before',in:'query',schema:{type:'integer',minimum:1}}],responses:{200:{description:'快照与事件序号',...json('CoordinationSnapshot')},...errors}},
-        post:{summary:'持久接收消息；discuss 只讨论，delegate 明确允许单任务发布',requestBody:{required:true,...json('CoordinationPost')},responses:{202:{description:'已收到',...json('CoordinationMessage')},...errors,409:{description:'幂等键冲突'}}},
+        post:{summary:'持久接收消息。总管对话：scope 为这条消息的项目范围，写动作先出提议卡；旧对话：discuss 只讨论，delegate 明确允许单任务发布（有总管对话后旧对话只读，返回 409）',requestBody:{required:true,...json('CoordinationPost')},responses:{202:{description:'已收到',...json('CoordinationMessage')},...errors,409:{description:'幂等键冲突'}}},
       },
+      '/api/v1/coordination/main': { post: { summary: '取得（必要时创建）总管对话：常驻、覆盖协调 Agent 获准的全部项目；之后其余对话只读', responses: { 200: { description: '总管对话', ...json('CoordinationConversation') }, ...errors } } },
+      '/api/v1/coordination/proposals/{id}/confirm': { post: { summary: '确认总管的提议：同一事务里登记并执行写动作，重复确认返回同一结果；业务校验不通过时提议记为失败', parameters: [{ name: 'id', in: 'path', required: true, schema: { type: 'string' } }], responses: { 200: { description: '提议', ...json('CoordinationProposal') }, ...errors } } },
+      '/api/v1/coordination/proposals/{id}/decline': { post: { summary: '作废总管的提议（「先不」）', parameters: [{ name: 'id', in: 'path', required: true, schema: { type: 'string' } }], responses: { 200: { description: '提议', ...json('CoordinationProposal') }, ...errors } } },
       '/api/v1/coordination/status': { get: { summary: '协调的运行状态：是否暂停、正在处理什么、排队与失败的输入', responses: { 200: { description: '状态', ...json('CoordinationStatus') }, 401: errors[401] } } },
       '/api/v1/coordination/pause': { post: { summary: '暂停协调：不再调用协调模型、不再回流；用户消息照常排队，任务中心与 Worker 照常运行', responses: { 200: { description: '状态', ...json('CoordinationStatus') }, ...errors } } },
       '/api/v1/coordination/resume': { post: { summary: '恢复协调：全量核对补齐暂停期间的状态，再处理排队的输入', responses: { 200: { description: '状态', ...json('CoordinationStatus') }, 401: errors[401] } } },

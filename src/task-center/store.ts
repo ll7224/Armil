@@ -997,55 +997,114 @@ export class TaskStore {
    */
   executeCoordinationAction(messageId: string, actor: string, register?: { kind: string; input: string }): string {
     let result = '';
-    this.transaction(() => {
-      if (register) {
-        const old = this.db.prepare('SELECT status, input FROM coordination_actions WHERE message_id = ?').get(messageId) as Row | undefined;
-        if (old?.status === 'done' && old.input !== register.input) throw new DiscussionError(409, '本条消息已有不同动作，请发送新消息');
-        // 未完成的旧记录从未生效（升级前遗留或执行中断），以本次输入为准
-        if (old && old.status !== 'done') this.db.prepare('UPDATE coordination_actions SET kind = ?, input = ? WHERE message_id = ?').run(register.kind, register.input, messageId);
-        if (!old) this.db.prepare('INSERT INTO coordination_actions(message_id, kind, input, created_at) VALUES(?, ?, ?, ?)')
-          .run(messageId, register.kind, register.input, new Date(this.now()).toISOString());
-      }
-      const row = this.db.prepare('SELECT * FROM coordination_actions WHERE message_id = ?').get(messageId) as Row | undefined;
-      if (!row) throw new DiscussionError(404, '协调动作不存在');
-      if (row.status === 'done') { result = row.result as string; return; }
-      const message = this.db.prepare('SELECT * FROM coordination_messages WHERE id = ?').get(messageId) as Row;
-      if (message.actor !== actor || actor !== 'admin') throw new DiscussionError(403, '此动作缺少管理员授权');
-      const input = JSON.parse(row.input as string);
-      const at = new Date(this.now()).toISOString();
-      if (row.kind === 'publish') {
-        if (message.intent !== 'delegate') throw new DiscussionError(403, '本条消息只允许讨论');
-        const id = this.insertWorkItem({ projectId: input.projectId, title: input.title, goal: input.goal,
-          background: `总协调消息 ${messageId}\n原始要求：${message.body}`, publishedBy: actor }, at);
-        result = JSON.stringify({ workItemId: id });
-      } else if (row.kind === 'plan') {
-        const latest = this.listProjectPlans(input.projectId).at(-1)?.version ?? 0;
-        if (latest !== input.expectedVersion) throw new DiscussionError(409, '项目方案已变化，请重新讨论');
-        const reference = this.insertProjectDiscussion({ projectId: input.projectId, role: 'agent', body: `来自总协调消息 ${messageId} 的待审方案` }, at);
-        result = JSON.stringify({ planId: this.insertProjectPlan(input.projectId, reference.id, input.plan, at).id });
-      } else if (row.kind === 'instruct') {
-        if (message.intent !== 'delegate') throw new DiscussionError(403, '本条消息只允许讨论');
-        // 幂等键绑定来源消息：重放与重试复用同一条要求；控制版本冲突照常返回 409
-        const { instruction } = this.receiveInstructionIn(input.workItemId, {
-          clientKey: `coordination:${messageId}`, expectedControlVersion: input.expectedControlVersion, body: input.body, mode: input.mode,
-        }, actor, at);
-        result = JSON.stringify({ workItemId: input.workItemId, instructionId: instruction.id });
-      } else if (row.kind === 'relate') {
-        if (message.intent !== 'delegate') throw new DiscussionError(403, '本条消息只允许讨论');
-        // 两端都必须在对话授权的项目内（与协调服务的核对相同，这里在存储层再核对一次）
-        const conversation = this.db.prepare('SELECT project_ids FROM coordination_conversations WHERE id = ?').get(message.conversation_id as string) as Row;
-        const { relation } = this.createRelationIn({ kind: input.relationKind, sourceWorkItemId: input.sourceWorkItemId, targetWorkItemId: input.targetWorkItemId,
-          reason: input.reason, evidence: input.evidence, affectsCommitments: input.affectsCommitments, clientKey: `coordination:${messageId}` },
-          'coordination', actor, new Set(JSON.parse(conversation.project_ids as string) as string[]), at);
-        result = JSON.stringify({ workItemId: input.targetWorkItemId, relationId: relation.id });
-      } else throw new DiscussionError(400, '不支持的协调动作');
-      this.db.prepare("UPDATE coordination_actions SET status='done',result=? WHERE message_id=?").run(result, messageId);
-      // 介入标签（PC-05）：追加要求是故障介入、登记关系是背景转述；管理员已标注的不覆盖
-      const label = row.kind === 'instruct' ? 'intervention' : row.kind === 'relate' ? 'context' : undefined;
-      if (label) this.db.prepare("UPDATE coordination_messages SET label = ?, label_source = 'auto' WHERE id = ? AND label IS NULL").run(label, messageId);
-      this.appendEvent('coordination.updated', { conversationId: message.conversation_id as string }, at);
-    });
+    this.transaction(() => { result = this.coordinationActionIn(messageId, actor, register, false); });
     return result;
+  }
+
+  /**
+   * 协调动作的事务内实现：登记（可选）并执行。
+   * @param confirmed 管理员已确认总管的提议：确认本身就是授权，不再看消息的 discuss / delegate
+   */
+  private coordinationActionIn(messageId: string, actor: string, register: { kind: string; input: string } | undefined, confirmed: boolean): string {
+    let result = '';
+    if (register) {
+      const old = this.db.prepare('SELECT status, input FROM coordination_actions WHERE message_id = ?').get(messageId) as Row | undefined;
+      if (old?.status === 'done' && old.input !== register.input) throw new DiscussionError(409, '本条消息已有不同动作，请发送新消息');
+      // 未完成的旧记录从未生效（升级前遗留或执行中断），以本次输入为准
+      if (old && old.status !== 'done') this.db.prepare('UPDATE coordination_actions SET kind = ?, input = ? WHERE message_id = ?').run(register.kind, register.input, messageId);
+      if (!old) this.db.prepare('INSERT INTO coordination_actions(message_id, kind, input, created_at) VALUES(?, ?, ?, ?)')
+        .run(messageId, register.kind, register.input, new Date(this.now()).toISOString());
+    }
+    const row = this.db.prepare('SELECT * FROM coordination_actions WHERE message_id = ?').get(messageId) as Row | undefined;
+    if (!row) throw new DiscussionError(404, '协调动作不存在');
+    if (row.status === 'done') return row.result as string;
+    const message = this.db.prepare('SELECT * FROM coordination_messages WHERE id = ?').get(messageId) as Row;
+    if (message.actor !== actor || actor !== 'admin') throw new DiscussionError(403, '此动作缺少管理员授权');
+    const input = JSON.parse(row.input as string);
+    const at = new Date(this.now()).toISOString();
+    if (row.kind === 'publish') {
+      if (!confirmed && message.intent !== 'delegate') throw new DiscussionError(403, '本条消息只允许讨论');
+      const id = this.insertWorkItem({ projectId: input.projectId, title: input.title, goal: input.goal,
+        background: `总协调消息 ${messageId}\n原始要求：${message.body}`, publishedBy: actor }, at);
+      result = JSON.stringify({ workItemId: id });
+    } else if (row.kind === 'plan') {
+      const latest = this.listProjectPlans(input.projectId).at(-1)?.version ?? 0;
+      if (latest !== input.expectedVersion) throw new DiscussionError(409, '项目方案已变化，请重新讨论');
+      const reference = this.insertProjectDiscussion({ projectId: input.projectId, role: 'agent', body: `来自总协调消息 ${messageId} 的待审方案` }, at);
+      result = JSON.stringify({ planId: this.insertProjectPlan(input.projectId, reference.id, input.plan, at).id });
+    } else if (row.kind === 'instruct') {
+      if (!confirmed && message.intent !== 'delegate') throw new DiscussionError(403, '本条消息只允许讨论');
+      // 幂等键绑定来源消息：重放与重试复用同一条要求；控制版本冲突照常返回 409
+      const { instruction } = this.receiveInstructionIn(input.workItemId, {
+        clientKey: `coordination:${messageId}`, expectedControlVersion: input.expectedControlVersion, body: input.body, mode: input.mode,
+      }, actor, at);
+      result = JSON.stringify({ workItemId: input.workItemId, instructionId: instruction.id });
+    } else if (row.kind === 'relate') {
+      if (!confirmed && message.intent !== 'delegate') throw new DiscussionError(403, '本条消息只允许讨论');
+      // 两端都必须在对话授权的项目内（与协调服务的核对相同，这里在存储层再核对一次）
+      const conversation = this.db.prepare('SELECT project_ids FROM coordination_conversations WHERE id = ?').get(message.conversation_id as string) as Row;
+      const { relation } = this.createRelationIn({ kind: input.relationKind, sourceWorkItemId: input.sourceWorkItemId, targetWorkItemId: input.targetWorkItemId,
+        reason: input.reason, evidence: input.evidence, affectsCommitments: input.affectsCommitments, clientKey: `coordination:${messageId}` },
+        'coordination', actor, new Set(JSON.parse(conversation.project_ids as string) as string[]), at);
+      result = JSON.stringify({ workItemId: input.targetWorkItemId, relationId: relation.id });
+    } else throw new DiscussionError(400, '不支持的协调动作');
+    this.db.prepare("UPDATE coordination_actions SET status='done',result=? WHERE message_id=?").run(result, messageId);
+    // 介入标签（PC-05）：追加要求是故障介入、登记关系是背景转述；管理员已标注的不覆盖
+    const label = row.kind === 'instruct' ? 'intervention' : row.kind === 'relate' ? 'context' : undefined;
+    if (label) this.db.prepare("UPDATE coordination_messages SET label = ?, label_source = 'auto' WHERE id = ? AND label IS NULL").run(label, messageId);
+    this.appendEvent('coordination.updated', { conversationId: message.conversation_id as string }, at);
+    return result;
+  }
+
+  /**
+   * 确认总管的提议（大厅 L3）：提议状态、动作登记与执行在同一事务里，重复确认返回同一结果。
+   * 业务校验不通过（版本已变、目标已完成等）时事务回滚，提议记为 failed 并写明原因，再抛出。
+   * @param projectIds 提议所在对话授权的项目：确认时再核对一次
+   */
+  confirmCoordinationProposal(id: string, actor: string, projectIds: Set<string>): Row {
+    try {
+      this.transaction(() => {
+        const proposal = this.db.prepare('SELECT * FROM coordination_proposals WHERE id = ?').get(id) as Row | undefined;
+        if (!proposal) throw new DiscussionError(404, '提议不存在');
+        if (proposal.status === 'confirmed') return;
+        if (proposal.status !== 'proposed') throw new DiscussionError(409, proposal.status === 'declined' ? '这张提议已作废' : '这张提议执行失败，请让总管重新提议');
+        const input = JSON.parse(proposal.input as string);
+        const targets = proposal.kind === 'publish' ? [input.projectId]
+          : (proposal.kind === 'instruct' ? [input.workItemId] : [input.sourceWorkItemId, input.targetWorkItemId]).map((w: string) => this.getWorkItem(w)?.projectId);
+        if (targets.some((p: string | undefined) => !p || !projectIds.has(p))) throw new DiscussionError(403, '提议的目标不在授权项目中');
+        const at = new Date(this.now()).toISOString();
+        const result = this.coordinationActionIn(proposal.message_id as string, actor, { kind: proposal.kind as string, input: proposal.input as string }, true);
+        this.db.prepare("UPDATE coordination_proposals SET status = 'confirmed', result = ?, error = NULL, decided_at = ?, decided_by = ? WHERE id = ?").run(result, at, actor, id);
+        this.appendEvent('coordination.updated', { conversationId: proposal.conversation_id as string }, at);
+      });
+    } catch (error) {
+      const status = (error as { status?: number }).status;
+      // 业务上不能执行（4xx，除了「不存在」「已作废」这类提议本身的状态）：记下原因，卡片显示失败
+      if (status && status >= 400 && status < 500 && status !== 404) {
+        this.transaction(() => {
+          const changed = this.db.prepare("UPDATE coordination_proposals SET status = 'failed', error = ?, decided_at = ?, decided_by = ? WHERE id = ? AND status = 'proposed'")
+            .run((error as Error).message.slice(0, 500), new Date(this.now()).toISOString(), actor, id);
+          const row = this.db.prepare('SELECT conversation_id FROM coordination_proposals WHERE id = ?').get(id) as Row | undefined;
+          if (changed.changes && row) this.appendEvent('coordination.updated', { conversationId: row.conversation_id as string }, new Date(this.now()).toISOString());
+        });
+      }
+      throw error;
+    }
+    return this.db.prepare('SELECT * FROM coordination_proposals WHERE id = ?').get(id) as Row;
+  }
+
+  /** 作废总管的提议（「先不」）；已执行的不能作废 */
+  declineCoordinationProposal(id: string, actor: string): Row {
+    this.transaction(() => {
+      const proposal = this.db.prepare('SELECT * FROM coordination_proposals WHERE id = ?').get(id) as Row | undefined;
+      if (!proposal) throw new DiscussionError(404, '提议不存在');
+      if (proposal.status === 'declined') return;
+      if (proposal.status !== 'proposed') throw new DiscussionError(409, proposal.status === 'confirmed' ? '这张提议已经执行，不能作废' : '这张提议已失败');
+      const at = new Date(this.now()).toISOString();
+      this.db.prepare("UPDATE coordination_proposals SET status = 'declined', decided_at = ?, decided_by = ? WHERE id = ?").run(at, actor, id);
+      this.appendEvent('coordination.updated', { conversationId: proposal.conversation_id as string }, at);
+    });
+    return this.db.prepare('SELECT * FROM coordination_proposals WHERE id = ?').get(id) as Row;
   }
 
   /** 放弃从未生效的待执行动作（重放时业务校验不通过），重试改由模型重新判断；已完成的动作不受影响。 */
