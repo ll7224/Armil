@@ -142,6 +142,7 @@
 - `desktop/src/ui/usage.ts` — 用量面板（纯函数）：设置的「用量」分页按全部项目与各项目显示费用、Token 与缓存率（缓存读取 ÷ 全部输入）；顶栏「今日花费」取 `GET /api/v1/usage?since=<本机当天 0 点>`
 - `desktop/src/ui/lobby.ts` — 大厅的渲染（纯函数）：顶栏、进度（有进度图时画进度图，旧核心没有进度接口时退回阶段行）、等你处理（成组合并的逐项结果）、设置页分页
 - `desktop/src/ui/coordination.ts` — 大厅右侧常驻的总管（L3）：启动时 `POST /coordination/main` 取得总管对话；上方是协调状态、范围按钮（全部项目 / 各项目，作为这条消息的 `scope`）、所选项目的「项目对话与巡检」入口与「历史对话（只读）」选择；对话里提议卡跟在提出它的那条回复后面（`proposalCard`：建吧 / 先不，已执行附任务编号，失败写明原因）；`handOff` 实现任务详情的「交给总管」（范围切到该项目、输入框预填「关于 <编号>：」）；`historyHtml` 在抽屉里只读显示以前的协调对话。「你离开期间」由 `lobby.ts` 的 `awaySummary` 按上次在场时刻（`credentials.ts` 按核心地址存 localStorage）从看板与待办确定性地列出，离开不足 10 分钟或没有变化时不显示
+- `desktop/src/ui/discussion.ts` — 与产品经理的多轮对话：项目对话用紧凑形式；任务的「直接和它对话」（大厅 L5，`talkSheet`）在加宽的抽屉里打开，顶部蓝色横幅「你在直接和 <Agent> 对话，总管只旁观」与「交还总管」（收起抽屉并交给总管）、读了哪些代码按时间展开在回复上方、正在回复时可「打断这一步」（`POST /api/v1/work-items/<id>/discussion/interrupt`，核心 `DiscussionService.interrupt` 中止这次回复、记为「你打断了这一步」，可重试）；任务详情只放入口（`talkEntry`：最近一条摘要 + 「直接和它对话」），决定区照常跟着这个任务
 - `desktop/src/ui/detail.ts` / `connect.ts` — 任务详情与决定区（红色只给人的决定）、连接画面
 - 视觉方向「图纸大厅」：亮为白天的图纸、暗为夜间的晒图深蓝，四种语义色（进行中信号蓝、等你处理红、经过墨色、已完成淡灰），契约写在 `desktop/index.html` 的 body 开头注释里；`DESIGN.md` 仍是旧的「进程单塔台」，待大厅各切片完成后按实际界面重写
 - `desktop/.impeccable/design.json` — `DESIGN.md` 的配套设计数据（schemaVersion 2）：阴影、动效、断点、叙述规则与可独立渲染的组件示例；颜色与排版原始 token 仍以 `DESIGN.md` frontmatter 为准。

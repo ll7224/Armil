@@ -35,7 +35,7 @@ import { boundMachineLabel, machineChoiceHtml, machineList, machineSheet, readMa
 import { archivableIn, splitArchived } from '../archive.js';
 import { isGitlabUrl, modelRefOptions, setupList, setupSheet, suggestProviderName, type SetupKind } from './setup.js';
 import { ENGINE_PROVIDER, PROVIDER_ENGINE, SMALL_MODEL_ENGINES, type CliEngine } from '../engines.js';
-import { discussionLog, discussionSection } from './discussion.js';
+import { discussionLog, discussionSection, talkEntry, talkSheet } from './discussion.js';
 import {projectPlans} from './project-plans.js';
 import {inspectionForm,projectSuggestions} from './project-inspection.js';
 import { ConversationEditors, mergeDiscussionSnapshot, replyState, upsertMessage } from '../discussion.js';
@@ -47,6 +47,8 @@ type View = 'lobby' | 'settings';
 type Selection = { kind: 'task'; id: string } | { kind: 'decision'; key: string } | { kind: 'new' }
   /** 只读的历史协调对话 */
   | { kind: 'history'; id: string }
+  /** 直接和它对话：任务的产品经理（大厅 L5） */
+  | { kind: 'talk'; id: string }
   | { kind: 'project'; id: string }
   | { kind: 'setup'; section: SetupKind; id?: string; draft?: SetupDraft }
   /** 远端机器（D24）：id 为空表示添加机器 */
@@ -214,7 +216,7 @@ export class App {
   }
 
   private onBoard(board: Board): void {
-    const selected = this.selection?.kind === 'task' ? this.selection.id : undefined;
+    const selected = this.taskId();
     const before = selected ? this.board.items.get(selected)?.updatedAt : undefined;
     const stagesBefore = selected ? JSON.stringify(this.board.items.get(selected)?.stages) : '';
     this.board = board;
@@ -272,6 +274,8 @@ export class App {
       if (!cached?.data) return;
       cached.data = { ...cached.data, messages: upsertMessage(cached.data.messages, message) };
       this.renderDiscussion(id);
+      // 任务详情里只有对话入口（最近一条的摘要），跟着重画
+      if (this.selection?.kind === 'task' && this.selection.id === id) this.debounce('talk-entry', 300, () => this.renderPane());
       if ('artifactId' in message && message.artifactId) this.debounce(`discussion:${id}`, 300, () => void this.loadDiscussion(id));
     } else if (event.type === 'stage_task.updated' && this.discussions.has(event.payload.stageTask.workItemId)) {
       const id = event.payload.stageTask.workItemId;
@@ -317,7 +321,7 @@ export class App {
       // 原本就停在底部（或刚打开）时跟随新消息；往上翻看记录时不打断
       const list = log.querySelector<HTMLElement>('.discussion-log');
       const follow = !list || list.scrollTop + list.clientHeight >= list.scrollHeight - 40;
-      log.innerHTML = discussionLog(cached?.data, cached?.error, id.startsWith('project:'));
+      log.innerHTML = discussionLog(cached?.data, cached?.error, id.startsWith('project:'), log.hasAttribute('data-talk-log'));
       const next = log.querySelector<HTMLElement>('.discussion-log');
       if (next) next.scrollTop = follow ? next.scrollHeight : list!.scrollTop;
     }
@@ -411,7 +415,8 @@ export class App {
   private onConnection(state: ConnectionState): void {
     this.connection = state;
     if (state.kind === 'live') { void this.coordination.refresh(); void this.loadProgress(); void this.refreshAdvice(); }
-    if (state.kind === 'live' && this.selection?.kind === 'task' && this.discussions.has(this.selection.id)) void this.loadDiscussion(this.selection.id);
+    const viewing = this.taskId();
+    if (state.kind === 'live' && viewing && this.discussions.has(viewing)) void this.loadDiscussion(viewing);
     if (state.kind === 'live' && this.selection?.kind === 'project') void this.loadDiscussion(`project:${this.selection.id}`);
     if (state.kind === 'live' && this.projects.length === 0) {
       void this.loadProjects().then(() => { this.renderAll(); void this.refreshUsage(); });
@@ -484,7 +489,7 @@ export class App {
     } catch (error) {
       if (!this.details.has(id)) return this.renderPaneMessage('打不开这个任务', (error as Error).message);
     }
-    if (this.selection?.kind === 'task' && this.selection.id === id) this.renderPane();
+    if (this.taskId() === id) this.renderPane();
   }
 
   // ───────────── 选择与导航 ─────────────
@@ -494,6 +499,7 @@ export class App {
     this.connectionDiagnostics.cancelAll();
     this.selection = selection;
     if (selection.kind === 'project') void this.loadDiscussion(`project:${selection.id}`);
+    if (selection.kind === 'talk') { void this.loadDiscussion(selection.id); if (!this.details.has(selection.id)) void this.loadDetail(selection.id); }
     if (selection.kind === 'task') {
       const item = this.board.items.get(selection.id);
       if (item && !this.details.has(selection.id)) {
@@ -510,6 +516,11 @@ export class App {
     const scroller = this.root.querySelector<HTMLElement>('.pane-scroll');
     if (scroller) scroller.scrollTop = 0;
     this.root.querySelector<HTMLElement>('.pane')?.focus({ preventScroll: true });
+  }
+
+  /** 抽屉里正在看的任务：任务详情或与它直接对话 */
+  private taskId(): string | undefined {
+    return this.selection?.kind === 'task' || this.selection?.kind === 'talk' ? this.selection.id : undefined;
   }
 
   /** 收起抽屉，焦点回到大厅 */
@@ -696,11 +707,11 @@ export class App {
     pane.hidden = !open;
     scrim.hidden = !open;
     const selection = this.selection;
-    const label = !selection ? '' : selection.kind === 'task' ? '任务详情' : selection.kind === 'new' ? '新建任务' : selection.kind === 'project' ? '项目对话' : selection.kind === 'history' ? '历史对话'
+    const label = !selection ? '' : selection.kind === 'task' ? '任务详情' : selection.kind === 'new' ? '新建任务' : selection.kind === 'project' ? '项目对话' : selection.kind === 'history' ? '历史对话' : selection.kind === 'talk' ? '直接对话'
       : selection.kind === 'setup' ? '接入配置' : selection.kind === 'machine' ? '远端机器' : '待处理事项';
     const head = pane.querySelector<HTMLElement>('.drawer-label');
     if (head) head.textContent = label;
-    pane.classList.toggle('is-wide', selection?.kind === 'project' || selection?.kind === 'history');
+    pane.classList.toggle('is-wide', selection?.kind === 'project' || selection?.kind === 'history' || selection?.kind === 'talk');
   }
 
   private renderPane(): void {
@@ -715,6 +726,21 @@ export class App {
       scroll.innerHTML = '';
       this.renderPlate();
       return;
+    }
+    if (selection.kind === 'talk') {
+      const id = selection.id;
+      const title = this.board.items.get(id)?.title ?? this.details.get(id)?.detail.title ?? '';
+      // 已经画过就只重画消息，不冲掉输入框里正在写的内容
+      if (scroll.querySelector(`.talk [data-discussion="${CSS.escape(id)}"]`)) this.renderDiscussion(id);
+      else {
+        const talk = this.discussions.get(id);
+        scroll.innerHTML = talkSheet(id, title, talk?.data, talk?.error);
+        this.restoreEditor(id);
+        const log = scroll.querySelector<HTMLElement>('.discussion-log');
+        if (log) log.scrollTop = log.scrollHeight;
+        scroll.querySelector<HTMLTextAreaElement>('textarea[name=discussion]')?.focus({ preventScroll: true });
+      }
+      this.renderPlate(); return;
     }
     if (selection.kind === 'history') {
       const id = selection.id;
@@ -780,7 +806,7 @@ export class App {
         if (!this.discussions.has(selection.id)) void this.loadDiscussion(selection.id);
         const talk = this.discussions.get(selection.id);
         scroll.innerHTML = taskSheet(cached.detail, cached.timeline, this.projectName(cached.detail.projectId), { compact: this.compact, back: false,
-          discussion: discussionSection(selection.id, talk?.data, talk?.error), usage: cached.usage,
+          discussion: talkEntry(selection.id, talk?.data), usage: cached.usage,
           instructions: instructionSection(cached.detail, this.instructionForm(selection.id), this.compact),
           relations: relationSection(cached.detail, this.board.items, this.relationForm(selection.id), this.compact),
           ...(cached.detail.machineId ? { machine: boundMachineLabel(this.machinesData, cached.detail.machineId) } : {}) });
@@ -816,7 +842,8 @@ export class App {
   private renderPlate(): void {
     const slot = this.root.querySelector<HTMLElement>('.plate-slot');
     if (!slot) return;
-    const selection = this.selection;
+    // 直接对话时决定区照常跟着这个任务（产品经理在对话里出了方案，审核就在下面）
+    const selection: Selection | undefined = this.selection?.kind === 'talk' ? { kind: 'task', id: this.selection.id } : this.selection;
     let decision: Decision | undefined;
     let more = 0;
     let blocked: string | undefined;
@@ -977,8 +1004,9 @@ export class App {
     });
     this.root.addEventListener('change', event => {
       const target = event.target as HTMLInputElement;
-      if (target.name === 'retryAgentId' && target.closest('[data-recovery]') && this.selection?.kind === 'task') {
-        const key = `control:${this.selection.id}`;
+      const viewingTask = this.taskId();
+      if (target.name === 'retryAgentId' && target.closest('[data-recovery]') && viewingTask) {
+        const key = `control:${viewingTask}`;
         this.plates.set(key, { ...this.plates.get(key), retryAgentId: target.value || undefined });
       }
       const compose = target.closest<HTMLFormElement>('[data-compose]');
@@ -1196,12 +1224,26 @@ export class App {
       const id = retry.closest<HTMLElement>('[data-discussion]')?.dataset.discussion;
       if (id) return this.retryDiscussion(id);
     }
-    const talk = hit('[data-open-discussion]');
-    if (talk) {
-      const field = this.root.querySelector<HTMLTextAreaElement>('textarea[name=discussion]');
-      field?.scrollIntoView({ behavior: 'smooth', block: 'center' });
-      field?.focus({ preventScroll: true });
+    // 直接和它对话（大厅 L5）：进入、回到任务详情、交还总管、打断这一步
+    const talkOpen = hit('[data-talk]');
+    if (talkOpen) return this.select({ kind: 'talk', id: talkOpen.dataset.talk! });
+    if (hit('[data-open-discussion]')) { const id = this.taskId(); if (id) return this.select({ kind: 'talk', id }); return; }
+    const talkClose = hit('[data-talk-close]');
+    if (talkClose) return this.select({ kind: 'task', id: talkClose.dataset.talkClose! });
+    const talkReturn = hit('[data-talk-return]');
+    if (talkReturn) {
+      const item = this.board.items.get(talkReturn.dataset.talkReturn!) ?? this.details.get(talkReturn.dataset.talkReturn!)?.detail;
+      this.closeDrawer();
+      if (item) this.coordination.handOff(item.projectId, item.id);
       return;
+    }
+    const interrupt = hit<HTMLButtonElement>('[data-discussion-interrupt]');
+    if (interrupt) {
+      const id = interrupt.closest<HTMLElement>('[data-discussion]')?.dataset.discussion;
+      if (!id) return;
+      interrupt.disabled = true;
+      await this.client.interruptDiscussion(id).catch(() => undefined);
+      return this.loadDiscussion(id);
     }
     const diagnostic = hit('[data-diagnostic-action]');
     if (diagnostic) {
@@ -1642,7 +1684,8 @@ export class App {
       await new Promise(resolve => setTimeout(resolve, 900));
       this.plates.delete(key);
       await this.refreshDecisions();
-      if (this.selection?.kind === 'task') void this.loadDetail(this.selection.id);
+      const viewing = this.taskId();
+      if (viewing) void this.loadDetail(viewing);
       this.renderPlate();
     } catch (failure) {
       this.plates.set(key, { error: `没能提交：${(failure as Error).message}` });
@@ -1743,14 +1786,15 @@ export class App {
 
   /** 受阻放行板的处理说明随输入记下：后台事件让放行板重画时，不冲掉正在填写的内容 */
   private rememberNote(target: HTMLTextAreaElement): void {
-    if (target.name !== 'note' || !target.closest?.('[data-recovery]') || this.selection?.kind !== 'task') return;
-    const key = `control:${this.selection.id}`;
+    const viewing = this.taskId();
+    if (target.name !== 'note' || !target.closest?.('[data-recovery]') || !viewing) return;
+    const key = `control:${viewing}`;
     this.plates.set(key, { ...this.plates.get(key), note: target.value });
   }
 
   private async controlTask(action: string, form: HTMLElement): Promise<void> {
-    if (this.selection?.kind !== 'task') return;
-    const id = this.selection.id;
+    const id = this.taskId();
+    if (!id) return;
     const key = `control:${id}`;
     if (this.plates.get(key)?.busy) return;
     if (action === 'refresh') { await this.loadDetail(id); return; }

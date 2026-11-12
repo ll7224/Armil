@@ -716,6 +716,15 @@ export function createTaskCenterHandler(deps: TaskCenterApiDeps): RequestListene
       if (!parsed.success) throw new HttpError(400, parsed.error.issues.map(issue => issue.message).join('；'));
       return send(res, 202, deps.discussion.postProject(id, parsed.data.body));
     }
+    const interrupt = /^\/api\/v1\/work-items\/([^/]+)\/discussion\/interrupt$/.exec(path);
+    if (interrupt && method === 'POST') {
+      const id = decodeURIComponent(interrupt[1]);
+      if (!store.getWorkItem(id)) throw new HttpError(404, `工作项不存在: ${id}`);
+      if (!deps.discussion) throw new HttpError(503, '该核心未启用讨论区');
+      const stopped = deps.discussion.interrupt(id);
+      if (!stopped) throw new HttpError(409, '没有正在生成的回复');
+      return send(res, 202, { ok: true });
+    }
     const discussion = /^\/api\/v1\/work-items\/([^/]+)\/discussion(\/retry)?$/.exec(path);
     if (discussion) {
       const id = decodeURIComponent(discussion[1]);

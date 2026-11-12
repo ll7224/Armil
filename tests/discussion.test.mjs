@@ -221,6 +221,19 @@ test('stop aborts an in-flight reply and marks it failed', async t => {
   assert.match(h.store.listDiscussion(item.id)[0].replyError, /核心停止/);
 });
 
+test('interrupting a step aborts only the reply in flight and leaves it retryable', async t => {
+  const h = harness(t, { model: request => new Promise((_, reject) => request.signal.addEventListener('abort', () => reject(new Error('aborted')))) });
+  const item = h.store.createWorkItem({ projectId: 'alpha', template: 'standalone-test', title: 't', goal: 'g' });
+  assert.equal(h.discussion.interrupt(item.id), undefined, 'nothing to interrupt');
+  const message = h.discussion.post(item.id, '慢慢想');
+  assert.equal(h.discussion.interrupt(item.id).id, message.id);
+  await h.discussion.idle();
+  const after = h.store.listDiscussion(item.id)[0];
+  assert.deepEqual([after.replyStatus, after.replyError], ['failed', '你打断了这一步']);
+  assert.equal(h.store.retryDiscussion(item.id).replyStatus, 'pending', 'it can be retried');
+  await h.discussion.stop();
+});
+
 test('history mapping merges same-role messages and keeps the newest ones under the size limit', () => {
   const msg = (seq, role, body) => ({ seq, role, body });
   const result = toModelMessages('背景', [msg(1, 'agent', '问题'), msg(2, 'agent', '补充'), msg(3, 'admin', '回答')]);

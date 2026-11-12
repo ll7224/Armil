@@ -143,8 +143,8 @@ export function plate(decision: Decision, state: PlateState, compact: boolean, m
     // 主路径是讨论区：产品经理会继续追问或直接给出方案；逐条作答后重新分析作为备用
     return `<form class="plate" data-plate="${esc(key)}">${head}
       <ol class="plate-list">${decision.questions.map(question => `<li>${esc(question)}</li>`).join('')}</ol>
-      <p class="plate-hint">在任务的讨论区回答；产品经理会继续追问，或在讨论里直接给出方案。</p>
-      <div class="plate-actions"><button class="btn-grease" type="button" data-open-discussion>去讨论区回答</button></div>
+      <p class="plate-hint">直接和产品经理对话回答；它会继续追问，或在对话里直接给出方案。</p>
+      <div class="plate-actions"><button class="btn-grease" type="button" data-open-discussion>直接和它对话</button></div>
       <details class="plate-fallback"><summary>逐条回答，让产品阶段重新分析</summary>
         <ol class="plate-questions">${decision.questions.map((question, i) => questionField(question, i, decision.options?.[i], disabled)).join('')}</ol>
         ${error}<div class="plate-actions"><button class="btn-plate" type="submit"${disabled}>提交回答</button></div>

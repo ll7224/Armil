@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { mergeDiscussionSnapshot, replyState, toolSummary, upsertMessage } from '../desktop/src/discussion.ts';
-import { discussionLog, discussionSection } from '../desktop/src/ui/discussion.ts';
+import { discussionLog, discussionSection, talkEntry, talkSheet } from '../desktop/src/ui/discussion.ts';
 import { plate } from '../desktop/src/ui/detail.ts';
 
 const T = n => `2026-10-27T08:00:${String(n).padStart(2, '0')}.000Z`;
@@ -106,4 +106,26 @@ test('conversation editing state survives view replacement and keeps in-flight a
  editors.finish('project:a','send','发送失败');assert.equal(editors.get('project:a').errors.get('send'),'发送失败');
  assert.ok(editors.begin('project:a','send'));assert.ok(!editors.get('project:a').errors.has('send'));
  editors.finish('project:a','send');assert.equal(editors.get('project:a').selected.has('suggestion-a'),true);
+});
+
+test('直接和它对话: a wide view that names the agent, shows each code read in order and can interrupt the step in flight', () => {
+  const discussion = { canSubmitPlan: true, messages: [
+    msg({ id: 'a', seq: 1, body: '导出要支持哪些格式？', replyStatus: 'replied' }),
+    msg({ id: 'b', seq: 2, role: 'agent', agentId: 'pm-1', body: '看过现有实现，建议先做 CSV',
+      toolCalls: [{ name: 'list_files', input: { path: 'src' } }, { name: 'read_file', input: { path: 'src/export.ts', start_line: 1, end_line: 80 } }] }),
+    msg({ id: 'c', seq: 3, body: '好，那 Excel 呢', replyStatus: 'pending' }),
+  ] };
+  const html = talkSheet('w1', '导出 <报表>', discussion);
+  assert.match(html, /你在直接和 pm-1 对话，总管只旁观/);
+  assert.match(html, /data-talk-return="w1"[^>]*>交还总管/);
+  assert.match(html, /导出 &lt;报表&gt;/);
+  assert.match(html, /<ol class="msg-steps"><li class="mono">列出 src<\/li><li class="mono">读取 src\/export\.ts 第 1～80 行<\/li><\/ol><div class="prose">看过现有实现/, 'steps come before the reply, in order');
+  assert.match(html, /产品经理正在回复… <button[^>]*data-discussion-interrupt>打断这一步/);
+  assert.match(html, /<button type="submit" class="btn-ink" disabled>/, 'no second message while replying');
+  assert.doesNotMatch(discussionLog(discussion), /data-discussion-interrupt/, 'the project conversation keeps its compact form');
+  const entry = talkEntry('w1', discussion);
+  assert.match(entry, /你：好，那 Excel 呢/);
+  assert.match(entry, /正在回复/);
+  assert.match(entry, /data-talk="w1"[^>]*>直接和它对话/);
+  assert.match(talkEntry('w2', { messages: [] }), /还没有对话/);
 });
