@@ -16,7 +16,8 @@ import { invoke } from '@tauri-apps/api/core';
 import type { Board } from '../board.js';
 import { decisionWorkItem, toDecisions, type Decision } from '../decisions.js';
 import { deleteToken, inTauri, rememberLastSeen, rememberTheme, savedLastSeen, savedTheme } from '../credentials.js';
-import { AWAY_MIN_MS, awaySummary, lanes, mergeInOrder, orderGroups, startOfToday, topCounts, waitingCount, type OrderGroup, type OrderKey } from '../lobby.js';
+import { AWAY_MIN_MS, awaySummary, lanes, mergeInOrder, orderGroups, startOfToday, topCounts, waitingCount, withAdviceOrder, type OrderGroup, type OrderKey } from '../lobby.js';
+import type { CoordinationAdvice } from '../coordination.js';
 import { LiveBoard, type ConnectionState } from '../live-board.js';
 import { buildTimeline, type TimelineEntry } from '../timeline.js';
 import type { BoardItem, Conversation, GateAction, LocalCli, TaskEvent, ModelProvider, ProgressSnapshot, ProjectSummary, ProjectUsage, PublishAgentOptions, UsageOverview, SetupAgent, SetupChange, SetupSnapshot, WorkItemDetail, JoinCode, Machines } from '../types.js';
@@ -86,6 +87,8 @@ export class App {
   /** 本机当天 0 点起的用量：顶栏的「今日花费」 */
   private todayUsage?: UsageOverview;
   private connection: ConnectionState = { kind: 'connecting' };
+  /** 总管对每组待决定事项的处理建议（L4）；旧核心或没有协调 Agent 时为空 */
+  private advice = new Map<string, CoordinationAdvice>();
   /** 你离开期间：从上次在场的时刻算起；看过（点「知道了」）后清空 */
   private awaySince?: string;
   /** 进度图的数据（最近 7 天）；核心没有进度接口（旧核心）时为空，进度退回阶段行 */
@@ -249,6 +252,9 @@ export class App {
     // 总管常驻在大厅右侧：对话或它关联的任务变化时刷新
     if (event.type === 'coordination.updated' || (event.type === 'work_item.updated' && this.coordination.links(event.payload.workItem.id)))
       this.debounce('coordination',100,()=>void this.coordination.refresh());
+    // 建议写好、或待决定事项变了（门禁、越界、澄清、方案）都可能改变建议
+    if (event.type === 'coordination.updated' || event.type === 'gate.updated' || event.type === 'escalation.updated' || event.type === 'artifact.updated' || event.type === 'project_plan.updated')
+      this.debounce('advice', 400, () => void this.refreshAdvice());
     if(event.type==='project_plan.updated' || event.type==='project_suggestion.updated') {
       const projectId=event.type==='project_plan.updated'?event.payload.plan.projectId:event.payload.suggestion.projectId;
       const id=`project:${projectId}`;
@@ -404,7 +410,7 @@ export class App {
 
   private onConnection(state: ConnectionState): void {
     this.connection = state;
-    if (state.kind === 'live') { void this.coordination.refresh(); void this.loadProgress(); }
+    if (state.kind === 'live') { void this.coordination.refresh(); void this.loadProgress(); void this.refreshAdvice(); }
     if (state.kind === 'live' && this.selection?.kind === 'task' && this.discussions.has(this.selection.id)) void this.loadDiscussion(this.selection.id);
     if (state.kind === 'live' && this.selection?.kind === 'project') void this.loadDiscussion(`project:${this.selection.id}`);
     if (state.kind === 'live' && this.projects.length === 0) {
@@ -549,9 +555,20 @@ export class App {
     return this.decisions.filter(decision => decisionWorkItem(decision) === workItemId);
   }
 
-  /** 当前项目范围内「等你处理」的各组 */
+  /** 当前项目范围内「等你处理」的各组；总管的建议给了顺序时按建议排 */
   private groups(): OrderGroup[] {
-    return orderGroups(this.decisions, this.board, this.reviews, { callsign, projectName: id => this.projectName(id) }, this.project);
+    return orderGroups(this.decisions, this.board, this.reviews, { callsign, projectName: id => this.projectName(id) }, this.project)
+      .map(group => withAdviceOrder(group, this.advice.get(group.key)));
+  }
+
+  /** 读取总管的处理建议；取不到（旧核心、没有协调 Agent）时不显示 */
+  private async refreshAdvice(): Promise<void> {
+    try {
+      this.advice = new Map((await this.client.coordinationAdvice()).advice.map(item => [item.group, item]));
+    } catch {
+      this.advice = new Map();
+    }
+    if (this.view === 'lobby') this.renderDesk();
   }
 
   /** 明暗：跟随系统时不设 data-theme，由 prefers-color-scheme 决定 */
@@ -636,7 +653,7 @@ export class App {
     const focused = (document.activeElement as HTMLElement | null)?.closest?.<HTMLElement>('.train')?.dataset.task;
     const graph = this.progress ? progressGraph(buildGraph(this.progress, now, this.project)) : undefined;
     desk.innerHTML = progressHtml(lanes(this.board, this.decisions, now, this.project), this.projects, this.project, graph)
-      + ordersHtml(this.groups(), this.expanded, this.batch, this.batchNotice, running, now, this.reviewsError);
+      + ordersHtml(this.groups(), this.expanded, this.batch, this.batchNotice, running, now, this.reviewsError, this.advice);
     const next = desk.querySelector<HTMLElement>('[data-graph-scroll]');
     if (next) next.scrollLeft = atNow ? next.scrollWidth : left;
     if (focused) desk.querySelector<SVGGElement>(`.train[data-task="${CSS.escape(focused)}"]`)?.focus({ preventScroll: true });
@@ -907,7 +924,7 @@ export class App {
   }
 
   /**
-   * 成组合并：按等待时间（最久的先）逐个批准合并门禁。每个门禁绑定了自己的头提交，
+   * 成组合并：按总管建议的顺序（没有或已过期时按等待时间，最久的先）逐个批准合并门禁。每个门禁绑定了自己的头提交，
    * 任何一个在你看到之后变了，核心只拒绝它，其余照常；结果逐项写在这一组下面。
    */
   private async mergeGroup(key: OrderKey): Promise<void> {
@@ -1124,6 +1141,8 @@ export class App {
       else this.expanded.add(key);
       return this.renderDesk();
     }
+    const adviceRetry = hit('[data-advice-retry]');
+    if (adviceRetry) { await this.client.coordinationRetryAdvice(adviceRetry.dataset.adviceRetry!).catch(() => undefined); return this.refreshAdvice(); }
     const mergeAll = hit('[data-merge-all]');
     if (mergeAll) return this.mergeGroup(mergeAll.dataset.mergeAll as OrderKey);
     const opened = hit('[data-open]');

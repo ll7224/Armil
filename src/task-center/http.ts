@@ -19,7 +19,7 @@ import { intakeReport, workItemFromCandidate } from './intake.js';
 import { DiscussionError, type CandidateStatus, type GateApproval, type GateDecision, type ProductArtifact, type StageTask, type TaskEvent, type TaskStore } from './store.js';
 import { SetupChangeSchema, SetupError, type SetupService } from './setup.js';
 import { ConnectionDiagnosticsSchema, type ConnectionDiagnostics } from './connection-diagnostics.js';
-import { CoordinationError, CoordinationLabelInput, CoordinationPauseInput } from './coordination-contract.js';
+import { ADVICE_GROUPS, CoordinationError, CoordinationLabelInput, CoordinationPauseInput, type AdviceGroup } from './coordination-contract.js';
 import type { CoordinationService } from './coordination.js';
 import type { DiscussionService } from './discussion.js';
 import { MachineError, type MachineStore, type WorkerMachine } from './machines.js';
@@ -299,6 +299,15 @@ export function createTaskCenterHandler(deps: TaskCenterApiDeps): RequestListene
       const retry = /^\/api\/v1\/coordination\/conversations\/([^/]+)\/messages\/([^/]+)\/retry$/.exec(path);
       if (retry && method === 'POST') {
         service.retry(decodeURIComponent(retry[1]), decodeURIComponent(retry[2]));
+        return send(res, 202, { ok: true });
+      }
+      // 大厅 L4：总管对每组待决定事项的处理建议
+      if (path === '/api/v1/coordination/advice' && method === 'GET') return send(res, 200, { advice: service.advice() });
+      const adviceRetry = /^\/api\/v1\/coordination\/advice\/([^/]+)\/retry$/.exec(path);
+      if (adviceRetry && method === 'POST') {
+        const group = decodeURIComponent(adviceRetry[1]);
+        if (!(ADVICE_GROUPS as readonly string[]).includes(group)) throw new HttpError(404, '没有这一组建议');
+        service.retryAdvice(group as AdviceGroup);
         return send(res, 202, { ok: true });
       }
       // 大厅 L3：常驻的总管对话与提议卡

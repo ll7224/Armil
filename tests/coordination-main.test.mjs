@@ -162,3 +162,73 @@ test('HTTP: POST /coordination/main, the index names it, proposals are confirmed
   assert.equal((await call('POST', `/proposals/${card.id}/decline`)).status, 409);
   assert.equal((await call('POST', '/proposals/none/confirm')).status, 404);
 });
+
+/** 给任务开一道合并门禁；green 时 CI 与测试都通过 */
+function mergeGate(store, title, green = true) {
+  const item = store.createWorkItem({ projectId: 'a', template: 'development', title, goal: 'g' });
+  const stage = store.listStageTasks(item.id).find(s => s.stageKey === 'merge');
+  return store.openGate({ projectId: 'a', workItemId: item.id, stageId: stage.id, gate: 'merge', subject: { prNumber: 1, headSha: `sha-${title}` }, objectVersion: `v-${title}`,
+    evidence: green ? { ci: { state: 'success' }, test: { status: 'completed' } } : { ci: { state: 'failure' }, test: null } }).gate;
+}
+
+test('总管 writes one read-only piece of advice per group of waiting decisions and marks it stale when the group changes', async t => {
+  const requests = [];
+  let gates = [];
+  const h = fixture(t, async request => {
+    requests.push(request);
+    const input = JSON.parse(request.messages[0].text);
+    await assert.rejects(request.execute('publish', { projectId: 'a', title: 'x', goal: 'y' }), /只能读取/);
+    if (input.group === 'merge-ready') return `都只改 README，可以按顺序合并\n- ${input.items.length} 个 PR 的 CI 与测试都通过\n顺序：${gates[1].id}, ${gates[0].id}, 不存在的`;
+    return `需要逐个看\n- CI 没通过`;
+  });
+  h.service.main();
+  h.service.start();
+  gates = [mergeGate(h.store, 'README 一'), mergeGate(h.store, 'README 二')];
+  mergeGate(h.store, '红的', false);
+  await new Promise(resolve => setTimeout(resolve, 20));
+  await h.service.idle();
+  const advice = h.service.advice();
+  assert.deepEqual(advice.map(a => [a.group, a.status, a.fresh, a.objects.length]), [['merge', 'done', true, 1], ['merge-ready', 'done', true, 2]]);
+  const ready = advice.find(a => a.group === 'merge-ready');
+  assert.equal(ready.text, '都只改 README，可以按顺序合并');
+  assert.deepEqual(ready.basis, ['2 个 PR 的 CI 与测试都通过']);
+  assert.deepEqual(ready.order, [gates[1].id, gates[0].id], 'unknown ids are dropped from the order');
+  assert.equal(JSON.parse(requests.find(r => JSON.parse(r.messages[0].text).group === 'merge-ready').messages[0].text).items[0].ci, 'success');
+  assert.deepEqual(requests[0].tools.map(tool => tool.name).sort(), ['read_state', 'read_task'], 'only read tools');
+  // 组里多了一个：先显示过期，之后重写
+  h.service.pause('admin');
+  mergeGate(h.store, 'README 三');
+  await new Promise(resolve => setTimeout(resolve, 20));
+  await h.service.idle();
+  const stale = h.service.advice().find(a => a.group === 'merge-ready');
+  assert.deepEqual([stale.fresh, stale.status, stale.text, stale.objects.length], [false, 'queued', '都只改 README，可以按顺序合并', 3], 'paused: the old advice stays, marked stale');
+  h.service.resume();
+  await h.service.idle();
+  assert.equal(h.service.advice().find(a => a.group === 'merge-ready').fresh, true);
+  // 决定之后组空了，建议随之消失
+  for (const gate of h.store.listGates({ status: 'pending' })) h.store.decideGate(gate.id, 'rejected', 'admin', '不合了');
+  await new Promise(resolve => setTimeout(resolve, 20));
+  await h.service.idle();
+  assert.deepEqual(h.service.advice(), []);
+});
+
+test('advice without a 总管 conversation is not written, and a failed advice can be retried', async t => {
+  let fail = true;
+  const h = fixture(t, async () => { if (fail) throw new Error('上游 503'); return '可以合并\n- 都通过'; });
+  h.service.start();
+  mergeGate(h.store, 'A');
+  await new Promise(resolve => setTimeout(resolve, 20));
+  await h.service.idle();
+  assert.deepEqual(h.service.advice(), [], 'no main conversation, no advice');
+  h.service.main();
+  mergeGate(h.store, 'B');
+  await new Promise(resolve => setTimeout(resolve, 20));
+  await h.service.idle();
+  const failed = h.service.advice()[0];
+  assert.deepEqual([failed.status, failed.error, failed.fresh], ['failed', '上游 503', false]);
+  fail = false;
+  h.service.retryAdvice('merge-ready');
+  await h.service.idle();
+  assert.deepEqual([h.service.advice()[0].status, h.service.advice()[0].text], ['done', '可以合并']);
+  assert.throws(() => h.service.retryAdvice('merge-ready'), /不能重试/);
+});

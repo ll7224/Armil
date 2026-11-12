@@ -299,6 +299,17 @@ export function orderGroups(
   });
 }
 
+/**
+ * 按总管的处理建议排序一组事项：建议还是最新的、并给了顺序时，按建议的门禁顺序排，没提到的按原顺序排在后面。
+ * @param advice 这一组的建议
+ */
+export function withAdviceOrder(group: OrderGroup, advice?: { fresh: boolean; order?: string[] }): OrderGroup {
+  if (!advice?.fresh || !advice.order?.length) return group;
+  const rank = new Map(advice.order.map((id, i) => [id, i]));
+  const at = (entry: OrderEntry) => (entry.gateId !== undefined && rank.has(entry.gateId) ? rank.get(entry.gateId)! : Number.MAX_SAFE_INTEGER);
+  return { ...group, entries: group.entries.map((entry, i) => ({ entry, i })).sort((a, b) => at(a.entry) - at(b.entry) || a.i - b.i).map(({ entry }) => entry) };
+}
+
 /** 「等你处理」的件数：低优先级的不算 */
 export function waitingCount(groups: OrderGroup[]): number {
   return groups.filter(group => !group.low).reduce((sum, group) => sum + group.entries.length, 0);

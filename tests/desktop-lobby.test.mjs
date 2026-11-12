@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { existsSync, readFileSync } from 'node:fs';
 import { fromSnapshot } from '../desktop/src/board.ts';
 import { mergeReady, toDecisions } from '../desktop/src/decisions.ts';
-import { awaySummary, duration, laneEntry, laneOf, lanes, LANE_LIMIT, mergeInOrder, orderGroups, SERIF_TEXT, startOfToday, topCounts, waitingCount } from '../desktop/src/lobby.ts';
+import { awaySummary, withAdviceOrder, duration, laneEntry, laneOf, lanes, LANE_LIMIT, mergeInOrder, orderGroups, SERIF_TEXT, startOfToday, topCounts, waitingCount } from '../desktop/src/lobby.ts';
 import { ordersHtml, progressHtml, topBar } from '../desktop/src/ui/lobby.ts';
 
 const NOW = Date.parse('2026-11-12T10:00:00.000Z');
@@ -185,4 +185,20 @@ test('while you were away: what finished, what now waits for you, failures and e
   assert.deepEqual(awaySummary(board([item({ id: 'x', status: 'completed', updatedAt: ago(5) })]), [], { plans: [] }, since, id => id),
     ['完成了 1 个任务：x「任务」。', '没有新的等你处理的事。', '没有失败的任务，没有越界请求。']);
   assert.deepEqual(awaySummary(board(items), [], { plans: [] }, ago(1), id => id), [], 'nothing happened: no block');
+});
+
+test('总管 advice: replaces the fixed line, orders a merge group while fresh, and says when it is stale or failed', () => {
+  const items = ['w1', 'w2', 'w3'].map(id => item({ id, status: 'needs_attention' }));
+  const decisions = [gate({ id: 'g1', workItemId: 'w1', createdAt: ago(90) }), gate({ id: 'g2', workItemId: 'w2', createdAt: ago(60) }), gate({ id: 'g3', workItemId: 'w3', createdAt: ago(30) })];
+  const [group] = orderGroups(decisions, board(items), noReviews, helpers);
+  const fresh = { group: 'merge-ready', objects: [], status: 'done', fresh: true, text: '都只改 README，先合 W3', basis: ['W3 最小'], order: ['g3', 'g1'], updatedAt: ago(1) };
+  assert.deepEqual(withAdviceOrder(group, fresh).entries.map(e => e.gateId), ['g3', 'g1', 'g2'], 'advised order first, the rest keep waiting order');
+  assert.deepEqual(withAdviceOrder(group, { ...fresh, fresh: false }).entries.map(e => e.gateId), ['g1', 'g2', 'g3'], 'stale advice does not reorder');
+  const html = ordersHtml([withAdviceOrder(group, fresh)], new Set(['merge-ready']), undefined, undefined, 0, NOW, undefined, new Map([['merge-ready', fresh]]));
+  assert.match(html, /总管：都只改 README，先合 W3/);
+  assert.doesNotMatch(html, /CI 与测试都已通过；按等待时间/, 'the advice replaces the fixed explanation');
+  assert.match(html, /advice-basis"><li>W3 最小/);
+  assert.match(ordersHtml([group], new Set(), undefined, undefined, 0, NOW, undefined, new Map([['merge-ready', { ...fresh, fresh: false }]])), /总管还没看过最新版本/);
+  assert.match(ordersHtml([group], new Set(), undefined, undefined, 0, NOW, undefined, new Map([['merge-ready', { group: 'merge-ready', objects: [], status: 'failed', fresh: false, error: '上游 503', updatedAt: ago(1) }]])), /总管的建议没写成：上游 503.*data-advice-retry="merge-ready"/);
+  assert.match(ordersHtml([group], new Set(), undefined, undefined, 0, NOW, undefined, new Map([['merge-ready', { group: 'merge-ready', objects: [], status: 'processing', fresh: false, updatedAt: ago(1) }]])), /总管正在看…/);
 });

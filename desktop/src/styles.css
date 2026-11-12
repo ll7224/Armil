@@ -205,6 +205,9 @@ code, kbd, .mono { font-family: var(--mono); font-size: 12px; }
 .all-clear { padding: 12px 2px; color: var(--ink-3); border-bottom: 1px solid var(--grid-strong); display: flex; gap: 8px; align-items: center; }
 .orders-notice { padding: 6px 10px; border-left: 2px solid var(--run); color: var(--ink-2); font-size: 12px; background: var(--run-soft); }
 .orders-notice.is-error { border-left-color: var(--ink); background: var(--panel); color: var(--ink); }
+.order .what .advice { color: var(--ink); }
+.advice-note { display: inline-block; margin-left: 8px; color: var(--ink-3); }
+.advice-basis { grid-column: 2 / -1; margin: 0 0 4px; padding-left: 18px; list-style: disc; font-size: 12px; color: var(--ink-2); display: grid; gap: 2px; }
 .orders-low > summary { cursor: pointer; padding: 8px 2px; font-size: 12px; color: var(--ink-3); }
 .orders-low > summary:hover { color: var(--ink); }
 
