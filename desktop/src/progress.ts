@@ -200,8 +200,10 @@ export function buildGraph(snapshot: ProgressSnapshot, now: number, projectId?: 
     if (scale.gaps.some(gap => t > gap.from && t < gap.to)) continue;
     ticks.push({ x: fmt(scale.x(t)), label: `${String(day.getMonth() + 1).padStart(2, '0')}-${String(day.getDate()).padStart(2, '0')}` });
   }
+  // 太靠近「现在」的日期刻度会和「现在」两个字叠在一起，不画标签
+  const nowX = fmt(scale.x(end));
   return {
-    width: GRAPH.width, height: y + GRAPH.bottom, plot, nowX: fmt(scale.x(end)), lanes, ticks,
+    width: GRAPH.width, height: y + GRAPH.bottom, plot, nowX, lanes, ticks: ticks.filter(tick => nowX - tick.x > 34),
     gaps: scale.gaps.map(gap => ({ x0: fmt(gap.x0), x1: fmt(gap.x1) })), trains, relations,
     incomplete: trains.some(train => train.item.incomplete),
   };

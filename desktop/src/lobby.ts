@@ -132,6 +132,40 @@ export function lanes(board: Board, decisions: Decision[], now = Date.now(), pro
   });
 }
 
+/** 离开多久以内不算「离开」 */
+export const AWAY_MIN_MS = 10 * 60_000;
+
+/**
+ * 你离开期间（设计第 6 节）：从上次在场到现在，完成了什么、新出现了哪些等你处理的事、有没有失败或越界。
+ * 确定性的列表，不经过模型；什么都没发生时返回空数组。
+ * @param since 上次在场的时刻
+ */
+export function awaySummary(board: Board, decisions: Decision[], reviews: { plans: ProjectPlan[] }, since: string, callsign: (id: string) => string): string[] {
+  const items = [...board.items.values()];
+  const named = (list: BoardItem[]) => list.slice(0, 3).map(item => `${callsign(item.id)}「${item.title}」`).join('、') + (list.length > 3 ? ` 等 ${list.length} 个` : '');
+  const done = items.filter(item => item.status === 'completed' && item.updatedAt > since);
+  const failed = items.filter(item => item.status === 'failed' && !item.stoppedAt && item.updatedAt > since);
+  const fresh = decisions.filter(decision => decision.kind !== 'candidate' && decision.kind !== 'intake' && decision.createdAt > since);
+  const plans = reviews.plans.filter(plan => plan.createdAt > since);
+  const escalations = fresh.filter(decision => decision.kind === 'escalation').length;
+  const kinds: Array<[string, number]> = [
+    ['合并', fresh.filter(d => d.kind === 'gate' && d.gate === 'merge').length],
+    ['发布', fresh.filter(d => d.kind === 'gate' && d.gate === 'release').length],
+    ['方案', fresh.filter(d => d.kind === 'gate' && (d.gate ?? 'plan') === 'plan').length + plans.length],
+    ['问题', fresh.filter(d => d.kind === 'clarification').length],
+    ['越界', escalations],
+    ['改变方案', fresh.filter(d => d.kind === 'instruction').length],
+    ['关系', fresh.filter(d => d.kind === 'relation').length],
+  ];
+  const waiting = fresh.length + plans.length;
+  if (!done.length && !failed.length && !waiting) return [];
+  return [
+    done.length ? `完成了 ${done.length} 个任务：${named(done)}。` : '没有新完成的任务。',
+    waiting ? `新出现 ${waiting} 件等你处理的事（${kinds.filter(([, n]) => n).map(([name, n]) => `${name} ${n}`).join('、')}）。` : '没有新的等你处理的事。',
+    failed.length ? `${failed.length} 个任务失败：${named(failed)}。` : escalations ? '没有失败的任务。' : '没有失败的任务，没有越界请求。',
+  ];
+}
+
 /** 本机当天 0 点（ISO）：「今日完成」「今日花费」都从这里算 */
 export function startOfToday(now = new Date()): string {
   return new Date(now.getFullYear(), now.getMonth(), now.getDate()).toISOString();

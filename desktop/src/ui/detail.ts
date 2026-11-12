@@ -330,7 +330,7 @@ export function taskSheet(
         ${field('更新', esc(clock(detail.updatedAt)), true)}
       </dl>
       ${detail.stopReason ? `<p class="sheet-stop">${esc(detail.stopReason)}</p>` : ''}
-      ${isEnded(detail) ? `<div class="sheet-tools">${detail.archivedAt ? `<span class="flag">已归档 · ${esc(clock(detail.archivedAt))}</span>` : ''}<button type="button" class="btn-ghost" data-archive="${esc(detail.id)}" data-archived="${detail.archivedAt ? 'false' : 'true'}">${detail.archivedAt ? '取消归档' : '归档'}</button><span class="sheet-tools-note" role="status" hidden></span></div>` : ''}
+      <div class="sheet-tools"><button type="button" class="btn-line" data-hand-off="${esc(detail.id)}" title="把总管的范围切到这个项目，并在输入框里预填这个任务的编号">交给总管</button>${isEnded(detail) ? `${detail.archivedAt ? `<span class="flag">已归档 · ${esc(clock(detail.archivedAt))}</span>` : ''}<button type="button" class="btn-ghost" data-archive="${esc(detail.id)}" data-archived="${detail.archivedAt ? 'false' : 'true'}">${detail.archivedAt ? '取消归档' : '归档'}</button><span class="sheet-tools-note" role="status" hidden></span>` : ''}</div>
     </header>
     <ol class="rail" aria-label="阶段">${stages.map(stage => stageCell(stage, current)).join('')}</ol>
     ${options.instructions ?? ''}

@@ -141,6 +141,7 @@
 - `desktop/src/ui/machines.ts` — 「机器」页（纯函数）：远端机器列表与状态（在线 / 自检未通过 / 离线 / 已吊销）、添加（生成只显示一次的加入码与命令）、修改名称 / 并发 / 项目范围、吊销；停留时每 10 秒刷新
 - `desktop/src/ui/usage.ts` — 用量面板（纯函数）：设置的「用量」分页按全部项目与各项目显示费用、Token 与缓存率（缓存读取 ÷ 全部输入）；顶栏「今日花费」取 `GET /api/v1/usage?since=<本机当天 0 点>`
 - `desktop/src/ui/lobby.ts` — 大厅的渲染（纯函数）：顶栏、进度（有进度图时画进度图，旧核心没有进度接口时退回阶段行）、等你处理（成组合并的逐项结果）、设置页分页
+- `desktop/src/ui/coordination.ts` — 大厅右侧常驻的总管（L3）：启动时 `POST /coordination/main` 取得总管对话；上方是协调状态、范围按钮（全部项目 / 各项目，作为这条消息的 `scope`）、所选项目的「项目对话与巡检」入口与「历史对话（只读）」选择；对话里提议卡跟在提出它的那条回复后面（`proposalCard`：建吧 / 先不，已执行附任务编号，失败写明原因）；`handOff` 实现任务详情的「交给总管」（范围切到该项目、输入框预填「关于 <编号>：」）；`historyHtml` 在抽屉里只读显示以前的协调对话。「你离开期间」由 `lobby.ts` 的 `awaySummary` 按上次在场时刻（`credentials.ts` 按核心地址存 localStorage）从看板与待办确定性地列出，离开不足 10 分钟或没有变化时不显示
 - `desktop/src/ui/detail.ts` / `connect.ts` — 任务详情与决定区（红色只给人的决定）、连接画面
 - 视觉方向「图纸大厅」：亮为白天的图纸、暗为夜间的晒图深蓝，四种语义色（进行中信号蓝、等你处理红、经过墨色、已完成淡灰），契约写在 `desktop/index.html` 的 body 开头注释里；`DESIGN.md` 仍是旧的「进程单塔台」，待大厅各切片完成后按实际界面重写
 - `desktop/.impeccable/design.json` — `DESIGN.md` 的配套设计数据（schemaVersion 2）：阴影、动效、断点、叙述规则与可独立渲染的组件示例；颜色与排版原始 token 仍以 `DESIGN.md` frontmatter 为准。
