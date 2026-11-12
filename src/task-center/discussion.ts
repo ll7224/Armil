@@ -275,6 +275,18 @@ export class DiscussionService {
     return message;
   }
 
+  /**
+   * 打断这一步（大厅 L5）：中止这个任务正在生成的回复，那条消息记为「回复失败：你打断了这一步」，可以重试或换个说法。
+   * @returns 被打断的管理员消息；没有正在生成的回复时返回 undefined
+   */
+  interrupt(workItemId: string): DiscussionMessage | undefined {
+    const pending = this.deps.store.listDiscussion(workItemId).filter(message => message.role === 'admin' && message.replyStatus === 'pending').at(-1);
+    const controller = pending && this.running.get(pending.id);
+    if (!pending || !controller) return undefined;
+    controller.abort(new Error('你打断了这一步'));
+    return pending;
+  }
+
   postProject(projectId: string, body: string): ProjectDiscussionMessage {
     this.project(projectId);
     const message = this.deps.store.postProjectDiscussion(projectId, body); this.start(message); return message;

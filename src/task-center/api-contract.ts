@@ -1059,6 +1059,13 @@ export function buildOpenApiDocument(version: string): Record<string, unknown> {
             503: { description: '核心未启用任务控制', ...json('Error') } },
         },
       },
+      '/api/v1/work-items/{id}/discussion/interrupt': {
+        post: {
+          summary: '打断这一步：中止这个任务正在生成的产品经理回复，那条消息记为回复失败（可重试）',
+          parameters: [{ name: 'id', in: 'path', required: true, schema: { type: 'string' } }],
+          responses: { 202: { description: '已打断' }, 401: errors[401], 404: { description: '工作项不存在', ...json('Error') }, 409: { description: '没有正在生成的回复', ...json('Error') } },
+        },
+      },
       '/api/v1/work-items/{id}/discussion': {
         get: {
           summary: '工作项讨论区的全部消息',
