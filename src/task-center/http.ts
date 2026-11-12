@@ -283,7 +283,7 @@ export function createTaskCenterHandler(deps: TaskCenterApiDeps): RequestListene
       const service = deps.coordination;
       if (!service) throw new HttpError(503, '总协调未启用');
       if (path === '/api/v1/coordination/conversations') {
-        if (method === 'GET') return send(res, 200, { conversations: service.list(), agents: service.options() });
+        if (method === 'GET') { const mainId = service.mainId(); return send(res, 200, { ...(mainId ? { mainId } : {}), conversations: service.list(), agents: service.options() }); }
         if (method === 'POST') return send(res, 201, service.create(await readJson(req)));
       }
       const messages = /^\/api\/v1\/coordination\/conversations\/([^/]+)\/messages$/.exec(path);
@@ -300,6 +300,13 @@ export function createTaskCenterHandler(deps: TaskCenterApiDeps): RequestListene
       if (retry && method === 'POST') {
         service.retry(decodeURIComponent(retry[1]), decodeURIComponent(retry[2]));
         return send(res, 202, { ok: true });
+      }
+      // 大厅 L3：常驻的总管对话与提议卡
+      if (path === '/api/v1/coordination/main' && method === 'POST') return send(res, 200, service.main());
+      const proposal = /^\/api\/v1\/coordination\/proposals\/([^/]+)\/(confirm|decline)$/.exec(path);
+      if (proposal && method === 'POST') {
+        const id = decodeURIComponent(proposal[1]);
+        return send(res, 200, proposal[2] === 'confirm' ? service.confirm(id, ADMIN_ACTOR) : service.decline(id, ADMIN_ACTOR));
       }
       // PC-05：暂停 / 恢复、运行状态、后台跟进与介入标注
       if (path === '/api/v1/coordination/status' && method === 'GET') return send(res, 200, service.status());

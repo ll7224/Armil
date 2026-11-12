@@ -8,7 +8,10 @@ export const CoordinationConversationInput = z.object({
 });
 export const CoordinationMessageInput = z.object({
   body: z.string().trim().min(1).max(20000), clientKey: z.string().min(1).max(200),
+  /** 旧的多对话方式：discuss 只讨论，delegate 明确允许单任务发布。总管对话不看它，写动作一律先出提议 */
   intent: z.enum(['discuss', 'delegate']).default('discuss'),
+  /** 总管对话里这条消息的范围：某个项目，或缺省 / null 表示全部授权项目；只作为上下文与读取、提议范围 */
+  scope: z.string().min(1).nullable().optional(),
 });
 export const CoordinationActionInput = z.discriminatedUnion('kind', [
   z.object({ kind: z.literal('publish'), projectId: z.string(), title: z.string().trim().min(1).max(200), goal: z.string().trim().min(1).max(20000) }),
@@ -21,6 +24,18 @@ export const CoordinationActionInput = z.discriminatedUnion('kind', [
     reason: z.string().trim().min(1).max(2000), evidence: z.string().trim().min(1).max(4000), affectsCommitments: z.boolean().default(false) }),
 ]);
 export type CoordinationAction = z.infer<typeof CoordinationActionInput>;
+
+/**
+ * 总管的提议（大厅 L3）：总管要发布任务、追加要求或登记关系时先登记一张提议卡，
+ * 管理员点「建吧」才在同一事务里登记并执行动作（只执行一次）；「先不」作废。执行时业务校验不通过记为 failed。
+ */
+export interface CoordinationProposal {
+  id: string; conversationId: string; messageId: string;
+  kind: 'publish' | 'instruct' | 'relate'; input: CoordinationAction; summary: string;
+  status: 'proposed' | 'confirmed' | 'declined' | 'failed';
+  result?: { workItemId?: string; instructionId?: string; relationId?: string }; error?: string;
+  createdAt: string; decidedAt?: string; decidedBy?: string;
+}
 export interface CoordinationConversation extends z.infer<typeof CoordinationConversationInput> { id: string; createdAt: string }
 /** 管理员消息的介入标签（PC-05）：催办、背景转述、审批、故障介入、其他 */
 export const COORDINATION_LABELS = ['urge', 'context', 'approval', 'intervention', 'other'] as const;
@@ -33,6 +48,8 @@ export interface CoordinationMessage extends z.infer<typeof CoordinationMessageI
   status: 'queued' | 'processing' | 'replied' | 'failed'; actor: string; error?: string; createdAt: string;
   /** 介入标签：auto 由协调动作推断，admin 由管理员标注；没有标签不代表无关 */
   label?: CoordinationLabel; labelSource?: 'auto' | 'admin';
+  /** 总管对话里这条消息的范围（项目 id）；没有表示全部授权项目 */
+  scope?: string;
   /** 回复对应的原消息（#151）：只在两者之间隔着管理员的其他消息时给出 */
   replyTo?: { messageId: string; createdAt: string; excerpt: string };
 }
