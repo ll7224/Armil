@@ -22,6 +22,8 @@ import { ConnectionDiagnosticsSchema, type ConnectionDiagnostics } from './conne
 import { ADVICE_GROUPS, CoordinationError, CoordinationLabelInput, CoordinationPauseInput, type AdviceGroup } from './coordination-contract.js';
 import type { CoordinationService } from './coordination.js';
 import { POLICY_CATALOG, PolicyError, type PolicyEngine } from './policies.js';
+import { parseActivity, TAKEOVER_UNAVAILABLE } from './activity.js';
+import type { AgentEngine } from './config.js';
 import type { DiscussionService } from './discussion.js';
 import { MachineError, type MachineStore, type WorkerMachine } from './machines.js';
 import type { RemoteStageExecutor } from './remote-executor.js';
@@ -57,6 +59,8 @@ export interface TaskCenterApiDeps {
   corsOrigins?: readonly string[];
   /** 读取阶段日志（由 Docker 执行器落盘）；未提供时日志接口一律返回 404 */
   readLog?: (stage: StageTask, attempt?: number) => Promise<{ attempt: number; text: string } | undefined>;
+  /** Agent 的执行引擎（阶段活动按它选择解析器，大厅 L6）；缺省时按 Claude Code 解析 */
+  engineOf?: (agentId: string) => AgentEngine | undefined;
   /** 立即执行某项目的一轮 Issue 收录；未提供时同步接口返回 404 */
   syncIssues?: (projectId: string) => Promise<void>;
   /** SSE 心跳间隔（毫秒），防止代理或浏览器因空闲断开；默认 15 秒 */
@@ -553,6 +557,21 @@ export function createTaskCenterHandler(deps: TaskCenterApiDeps): RequestListene
       if (!log) throw new HttpError(404, `阶段 ${stage.id} 没有日志`);
       const truncated = log.text.length > MAX_LOG_CHARS;
       return send(res, 200, { stageId: stage.id, attempt: log.attempt, text: truncated ? log.text.slice(-MAX_LOG_CHARS) : log.text, truncated });
+    }
+
+    // 执行中的 Agent 在做什么（大厅 L6 的第一步：旁观）；接管随 PC-07
+    const activity = /^\/api\/v1\/stages\/([^/]+)\/activity$/.exec(path);
+    if (activity && method === 'GET') {
+      const stage = store.getStageTask(decodeURIComponent(activity[1]));
+      if (!stage) throw new HttpError(404, `阶段不存在: ${activity[1]}`);
+      const log = await deps.readLog?.(stage, parseSeq(url.searchParams.get('attempt')));
+      const engine = (stage.agentId && deps.engineOf?.(stage.agentId)) || 'claude-code';
+      return send(res, 200, {
+        stageId: stage.id, stageKey: stage.stageKey, attempt: log?.attempt ?? stage.attempts, ...(stage.agentId ? { agentId: stage.agentId } : {}), engine,
+        running: stage.status === 'claimed' && (log?.attempt ?? stage.attempts) === stage.attempts,
+        steps: log ? parseActivity(engine, log.text.length > MAX_LOG_CHARS ? log.text.slice(-MAX_LOG_CHARS) : log.text) : [],
+        takeover: { available: false, reason: TAKEOVER_UNAVAILABLE },
+      });
     }
 
     const agentOptions = /^\/api\/v1\/projects\/([^/]+)\/agent-options$/.exec(path);

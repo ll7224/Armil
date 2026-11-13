@@ -571,6 +571,19 @@ export const StageLogSchema = z.object({
 export const TokenSchema = z.object({ token: z.string() }).meta({ id: 'Token' });
 
 /** SSE 事件：payload 为变更后的完整实体；stage_task.updated 按「有则更新、无则插入」处理 */
+/** 执行中的 Agent 在做什么（大厅 L6 的第一步：旁观） */
+export const StageActivitySchema = z.object({
+  stageId: z.string(), stageKey: z.string(), attempt: z.number().int(), agentId: z.string().optional(), engine: z.string(),
+  running: z.boolean().describe('这次尝试是否还在执行'),
+  steps: z.array(z.discriminatedUnion('kind', [
+    z.object({ kind: z.literal('text'), text: z.string() }),
+    z.object({ kind: z.literal('tool'), id: z.string(), label: z.string(), detail: z.string().optional(), status: z.enum(['running', 'ok', 'failed']) }),
+    z.object({ kind: z.literal('result'), text: z.string() }),
+    z.object({ kind: z.literal('error'), text: z.string() }),
+  ])),
+  takeover: z.object({ available: z.boolean(), reason: z.string() }).describe('运行中输入、工具审批与接管；PC-07 之前不可用'),
+}).meta({ id: 'StageActivity' });
+
 /** 审批规则的一条代办（大厅 L7）：命中的条件、证据快照，以及登记 / 执行 / 撤销 / 跳过 */
 export const PolicyActionSchema = z.object({
   id: z.string(), projectId: z.string(), workItemId: z.string(),
@@ -744,7 +757,7 @@ const SCHEMAS = [
   ConnectionDiagnosticsSchema, ConnectionDiagnosticsResultSchema, SetupChangeSchema, SetupSnapshotSchema, RepositoryCheckSchema, RepositoryCheckResultSchema,
   DiscussionMessageSchema, DiscussionSchema, DiscussionPostSchema, ProjectDiscussionMessageSchema, ProjectDiscussionSchema,ProjectPlanSchema,ProjectPlanDecisionSchema,ProjectSuggestionSchema,ProjectInspectionSchema,ProjectSuggestionsDecisionSchema,ProjectReviewsSchema,ProjectSuggestionsSchema,
   WorkItemControlSchema, WorkItemControlsSchema, WorkItemInstructionInputSchema, WorkItemInstructionSchema, WorkItemInstructionDecisionSchema, WorkItemRelationInputSchema, WorkItemRelationSchema, WorkItemRelationDecisionSchema, WorkItemRelationRemoveSchema, PublishAgentOptionsSchema, ErrorSchema, NewWorkItemSchema, WorkItemSchema, StageTaskSchema, WorkItemDetailSchema,
-  ProjectSummarySchema, SnapshotSchema, ProjectUsageSchema, UsageOverviewSchema, ProgressSchema, PoliciesSchema, PolicyActionSchema, StageLogSchema, TokenSchema,
+  ProjectSummarySchema, SnapshotSchema, ProjectUsageSchema, UsageOverviewSchema, ProgressSchema, StageActivitySchema, PoliciesSchema, PolicyActionSchema, StageLogSchema, TokenSchema,
   EscalationSchema, NetworkDenialSchema, EscalationDecisionSchema, GateApprovalSchema, GateDecisionSchema,
   ProductArtifactSchema, ClarificationAnswerSchema, CandidateScoreSchema, IssueCandidateSchema, CandidateDecisionSchema,
   IntakeStateSchema, IntakeReportSchema, ThresholdConfirmSchema, DiffSummarySchema, CleanupTaskSchema,
@@ -840,6 +853,9 @@ export function buildOpenApiDocument(version: string): Record<string, unknown> {
           responses: { 200: { description: '可选 Agent', ...json('PublishAgentOptions') }, 401: errors[401], 404: { description: '项目不存在', ...json('Error') } },
         },
       },
+      '/api/v1/stages/{id}/activity': { get: { summary: '执行中的 Agent 在做什么：这次尝试的日志按引擎解析成按时间排列的步骤（说的话、工具调用与成败、结论）；只读，接管随 PC-07',
+        parameters: [{ name: 'id', in: 'path', required: true, schema: { type: 'string' } }, { name: 'attempt', in: 'query', required: false, schema: { type: 'integer' } }],
+        responses: { 200: { description: '活动', ...json('StageActivity') }, 401: errors[401], 404: { description: '阶段不存在', ...json('Error') } } } },
       '/api/v1/policies': {
         get: { summary: '审批规则（总管代办）：规则表、各项目开关与最近 100 条代办', responses: { 200: { description: '审批规则', ...json('Policies') }, 401: errors[401] } },
         put: { summary: '打开或关闭某个项目的一条规则；锁定的类别不能打开；关闭时撤销这条规则还没执行的代办', requestBody: { required: true, ...json('PolicySet') },

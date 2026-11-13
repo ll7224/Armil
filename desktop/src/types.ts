@@ -155,6 +155,15 @@ export interface UsageOverview {
   projects: Array<UsageTotals & { projectId: string }>;
 }
 
+/** 执行中的 Agent 在做什么（大厅 L6 的第一步：旁观）；接管随 PC-07 */
+export interface StageActivity {
+  stageId: string; stageKey: string; attempt: number; agentId?: string; engine: string;
+  /** 这次尝试是否还在执行 */
+  running: boolean;
+  steps: Array<{ kind: 'text'; text: string } | { kind: 'tool'; id: string; label: string; detail?: string; status: 'running' | 'ok' | 'failed' } | { kind: 'result'; text: string } | { kind: 'error'; text: string }>;
+  takeover: { available: boolean; reason: string };
+}
+
 /** 审批规则的一条代办（大厅 L7）：scheduled 到 executeAt 再核对一次才执行，期间可撤销 */
 export interface PolicyAction {
   id: string; projectId: string; workItemId: string;
