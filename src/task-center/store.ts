@@ -10,6 +10,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import type { DatabaseSync } from 'node:sqlite';
 import { isBlockedStage, isBlockedStatus, WorkItemControlError, type WorkItemControlAction, type WorkItemControlInput } from './work-item-control.js';
 import { isOpenInstruction, type InstructionMode, type InstructionStatus, type NewInstruction, type WorkItemInstruction } from './work-item-instruction.js';
+import type { PolicyAction } from './policies.js';
 import { adoptedRelations, conclusionStage, sourceConclusion, type NewRelation, type RelationKind, type RelationOrigin, type RelationStatus, type WorkItemRelation } from './work-item-relations.js';
 import type { Classification } from './classifier.js';
 import type { AgentEngine, ModelRoute } from './config.js';
@@ -588,6 +589,8 @@ export type TaskEvent =
   | { seq: number; type: 'work_item.instruction'; createdAt: string; payload: { instruction: WorkItemInstruction } }
   /** 任务关系有了变化（PC-03）：登记、批准 / 拒绝、结论固定、送达、采用、来源更新、移除 */
   | { seq: number; type: 'work_item.relation'; createdAt: string; payload: { relation: WorkItemRelation } }
+  /** 审批规则的代办（大厅 L7）：登记待执行、执行、撤销或跳过 */
+  | { seq: number; type: 'policy_action.updated'; createdAt: string; payload: { action: PolicyAction } }
   /** 被纠正取代的旧尝试迟到的结果：只留作历史证据，不推进工作项 */
   | { seq: number; type: 'stage_task.stale_result'; createdAt: string; payload: { workItemId: string; stageId: string; attempt: number; outcome: 'completed' | 'failed' | 'needs_attention' | 'rework' | 'released'; detail?: string } };
 
@@ -983,6 +986,19 @@ export class TaskStore {
   }
 
   /** 协调数据与其 SSE 通知同事务提交；调用方只操作协调表。 */
+  /**
+   * 审批规则代办的变化（大厅 L7）：在一个事务里写 policy_actions 并追加 policy_action.updated 事件。
+   * @param change 写入并返回变化后的代办；返回 undefined 时不追加事件
+   */
+  policyChange(change: () => PolicyAction | undefined): PolicyAction | undefined {
+    let action: PolicyAction | undefined;
+    this.transaction(() => {
+      action = change();
+      if (action) this.appendEvent('policy_action.updated', { action }, new Date(this.now()).toISOString());
+    });
+    return action;
+  }
+
   coordinationChange(conversationId: string, change: () => void): void {
     this.transaction(() => {
       change();

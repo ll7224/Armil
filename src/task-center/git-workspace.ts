@@ -203,6 +203,26 @@ export class GitWorkspaces {
     return lines;
   }
 
+  /**
+   * 工作项分支相对起点的改动规模（审批规则「低风险合并」用）：文件数、新增 + 删除行数、是否含二进制文件。
+   * @returns 镜像或分支不存在时 undefined
+   */
+  async diffSize(projectId: string, workItemId: string): Promise<{ headSha: string; files: number; lines: number; binary: boolean } | undefined> {
+    if (!existsSync(this.mirrorPath(projectId))) return undefined;
+    const range = await this.deliveryRange(projectId, workItemId).catch(() => undefined);
+    if (!range) return undefined;
+    const out = range.base === range.head ? '' : await git(['diff', '--numstat', '--no-renames', range.base, range.head], range.mirror);
+    let lines = 0; let files = 0; let binary = false;
+    for (const row of out.trim().split('\n').filter(Boolean)) {
+      const [added, removed] = row.split('\t');
+      files++;
+      // 二进制文件的 numstat 是「-」
+      if (added === '-' || removed === '-') binary = true;
+      else lines += Number(added) + Number(removed);
+    }
+    return { headSha: range.head, files, lines, binary };
+  }
+
   /** 某工作项全部 worktree 所在目录 */
   worktreeDir(workItemId: string): string {
     return join(this.dataDir, 'worktrees', workItemId);

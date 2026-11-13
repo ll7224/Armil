@@ -8,7 +8,7 @@
 import { readFileSync } from 'node:fs';
 import { createServer, type IncomingMessage, type RequestListener, type Server, type ServerResponse } from 'node:http';
 import { createServer as createHttpsServer } from 'node:https';
-import { buildOpenApiDocument, RepositoryCheckSchema, ProjectInspectionSchema, ProjectSuggestionsDecisionSchema, ProjectPlanDecisionSchema, DiscussionPostSchema, WorkItemControlSchema, WorkItemInstructionInputSchema, WorkItemInstructionDecisionSchema, WorkItemInstructionSchema, WorkItemRelationInputSchema, WorkItemRelationSchema, WorkItemRelationDecisionSchema, WorkItemRelationRemoveSchema, CandidateDecisionSchema, ClarificationAnswerSchema, EscalationDecisionSchema, GateDecisionSchema, NewWorkItemSchema, ThresholdConfirmSchema, MachineSettingsSchema, WorkItemArchiveSchema } from './api-contract.js';
+import { buildOpenApiDocument, RepositoryCheckSchema, ProjectInspectionSchema, ProjectSuggestionsDecisionSchema, ProjectPlanDecisionSchema, DiscussionPostSchema, WorkItemControlSchema, WorkItemInstructionInputSchema, WorkItemInstructionDecisionSchema, WorkItemInstructionSchema, WorkItemRelationInputSchema, WorkItemRelationSchema, WorkItemRelationDecisionSchema, WorkItemRelationRemoveSchema, CandidateDecisionSchema, ClarificationAnswerSchema, EscalationDecisionSchema, GateDecisionSchema, NewWorkItemSchema, ThresholdConfirmSchema, MachineSettingsSchema, WorkItemArchiveSchema, PolicySetSchema } from './api-contract.js';
 import { WorkItemControlError } from './work-item-control.js';
 import type { TaskScheduler } from './scheduler.js';
 import { bearerToken, type AdminTokenStore } from './auth.js';
@@ -21,6 +21,7 @@ import { SetupChangeSchema, SetupError, type SetupService } from './setup.js';
 import { ConnectionDiagnosticsSchema, type ConnectionDiagnostics } from './connection-diagnostics.js';
 import { ADVICE_GROUPS, CoordinationError, CoordinationLabelInput, CoordinationPauseInput, type AdviceGroup } from './coordination-contract.js';
 import type { CoordinationService } from './coordination.js';
+import { POLICY_CATALOG, PolicyError, type PolicyEngine } from './policies.js';
 import type { DiscussionService } from './discussion.js';
 import { MachineError, type MachineStore, type WorkerMachine } from './machines.js';
 import type { RemoteStageExecutor } from './remote-executor.js';
@@ -67,6 +68,8 @@ export interface TaskCenterApiDeps {
   /** 工作项讨论区；未启用时只能读取历史消息 */
   discussion?: DiscussionService;
   coordination?: CoordinationService;
+  /** 审批规则（大厅 L7）；未启用时相关接口返回 503 */
+  policies?: PolicyEngine;
   /** 远端机器（D24）；未提供时机器接口只读出空列表 */
   machines?: {
     store: MachineStore;
@@ -559,6 +562,24 @@ export function createTaskCenterHandler(deps: TaskCenterApiDeps): RequestListene
       if (!deps.controls) throw new HttpError(503, '该核心未启用调度');
       return send(res, 200, { options: deps.controls.publishOptions(projectId) });
     }
+    // 审批规则（大厅 L7）：规则表、各项目开关、代办记录与撤销
+    if (path.startsWith('/api/v1/policies')) {
+      const policies = deps.policies;
+      if (!policies) throw new HttpError(503, '该核心未启用审批规则');
+      if (path === '/api/v1/policies' && method === 'GET') {
+        return send(res, 200, { catalog: POLICY_CATALOG, policies: policies.policies(), actions: policies.actions({ limit: 100 }) });
+      }
+      if (path === '/api/v1/policies' && method === 'PUT') {
+        const parsed = PolicySetSchema.safeParse(await readJson(req));
+        if (!parsed.success) throw new HttpError(400, parsed.error.issues[0]?.message ?? '请求无效');
+        policies.setPolicy(parsed.data.projectId, parsed.data.rule, parsed.data.enabled, ADMIN_ACTOR);
+        deps.coordination?.nudge();
+        return send(res, 200, { policies: policies.policies() });
+      }
+      const revoke = /^\/api\/v1\/policies\/actions\/([^/]+)\/revoke$/.exec(path);
+      if (revoke && method === 'POST') return send(res, 200, policies.revoke(decodeURIComponent(revoke[1]), ADMIN_ACTOR));
+      throw new HttpError(404, '接口不存在');
+    }
     if (path === '/api/v1/progress' && method === 'GET') {
       // 进度图：since 缺省为 7 天前；workItemId 只要一个任务（SSE 增量）
       const since = url.searchParams.get('since') ?? new Date(Date.now() - 7 * 86_400_000).toISOString();
@@ -774,7 +795,7 @@ export function createTaskCenterHandler(deps: TaskCenterApiDeps): RequestListene
     }
     route(req, res).catch(error => {
       if (res.headersSent) return void res.destroy();
-      if (error instanceof CoordinationError || error instanceof HttpError || error instanceof WorkItemControlError || error instanceof SetupError || error instanceof DiscussionError || error instanceof MachineError) return send(res, error.status, { error: error.message });
+      if (error instanceof CoordinationError || error instanceof PolicyError || error instanceof HttpError || error instanceof WorkItemControlError || error instanceof SetupError || error instanceof DiscussionError || error instanceof MachineError) return send(res, error.status, { error: error.message });
       // 配置提交可能包含模型 Key；不要把请求相关异常对象写入日志。
       if ((req.url ?? '').startsWith('/api/v1/setup')) console.error('[task-center] 接入配置处理失败');
       else console.error('[task-center] 请求处理失败', error);
