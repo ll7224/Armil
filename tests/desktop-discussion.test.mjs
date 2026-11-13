@@ -129,3 +129,21 @@ test('直接和它对话: a wide view that names the agent, shows each code read
   assert.match(entry, /data-talk="w1"[^>]*>直接和它对话/);
   assert.match(talkEntry('w2', { messages: [] }), /还没有对话/);
 });
+
+test('watching an executing agent: steps in order, a disabled input that says why, and an entry only for agent-run stages', async () => {
+  const { watchEntry, watchSheet, watchableStage } = await import('../desktop/src/ui/activity.ts');
+  const stage = (over) => ({ id: 's', workItemId: 'w1', seq: 0, stageKey: 'develop', capability: 'develop', status: 'completed', attempts: 1, updatedAt: T(0), ...over });
+  const stages = [stage({ id: 'd', agentId: 'coder', status: 'claimed', attempts: 2 }), stage({ id: 'm', seq: 4, stageKey: 'merge', agentId: 'core-merge', status: 'blocked' })];
+  assert.equal(watchableStage(stages).id, 'd', 'core-run stages are not watched');
+  assert.match(watchEntry({ id: 'w1', stages }), /coder 正在执行研发（第 2 次）.*data-watch="w1"/);
+  assert.equal(watchEntry({ id: 'w2', stages: [stage({ agentId: 'core-ci', stageKey: 'ci' })] }), '');
+  const reason = '运行中输入、工具审批、打断与接管随 PC-07（#148）提供';
+  const activity = { stageId: 'd', stageKey: 'develop', attempt: 2, agentId: 'coder', engine: 'claude-code', running: true, takeover: { available: false, reason },
+    steps: [{ kind: 'text', text: '先看 <echo>' }, { kind: 'tool', id: 't1', label: '读取文件', detail: 'src/echo.ts', status: 'ok' }, { kind: 'tool', id: 't2', label: '运行命令', detail: 'npm test', status: 'running' }] };
+  const html = watchSheet('w1', '加 HEAD', activity);
+  assert.match(html, /你在旁观 coder 执行研发（第 2 次，进行中）/);
+  assert.match(html, /先看 &lt;echo&gt;[\s\S]*读取文件[\s\S]*src\/echo\.ts[\s\S]*is-running/);
+  assert.match(html, /<textarea rows="2" disabled[^>]*placeholder="暂时只能旁观"><\/textarea>\s*<p class="setup-note">运行中输入、工具审批、打断与接管随 PC-07（#148）提供/);
+  assert.match(html, /data-talk-return="w1">交给总管/);
+  assert.match(watchSheet('w1', 't', { ...activity, running: false, steps: [] }), /这次尝试没有留下可读的输出/);
+});

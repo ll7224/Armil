@@ -92,7 +92,7 @@ export async function readStageLog(dataDir: string, stage: Pick<StageTask, 'id' 
 }
 
 /** 按引擎选择事件解析器：与宿主机路径共用同一套解析，保证事件语义一致 */
-function parserFor(engine: AgentEngine): (line: string) => CliEvent[] {
+export function parserFor(engine: AgentEngine): (line: string) => CliEvent[] {
   if (engine === 'codex') {
     const adapter = new CodexAdapter();
     return line => adapter.parseEvents(line);

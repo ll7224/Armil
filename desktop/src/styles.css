@@ -420,6 +420,19 @@ code, kbd, .mono { font-family: var(--mono); font-size: 12px; }
 .talk-preview { min-width: 0; color: var(--ink-2); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .msg-status .btn-line { margin-left: 8px; padding: 1px 8px; font-size: 12px; }
 
+/* 旁观执行中的 Agent（大厅 L6 第一步）：步骤按时间排列，工具调用一行一步 */
+.watch-steps { display: grid; gap: 2px; padding: 8px 0; }
+.watch-tool { display: flex; flex-wrap: wrap; align-items: baseline; gap: 4px 10px; padding: 4px 0 4px 10px; border-left: 2px solid var(--grid-strong); }
+.watch-tool code { color: var(--ink-3); overflow-wrap: anywhere; }
+.watch-mark { font-size: 12px; color: var(--ink-3); min-width: 3em; }
+.watch-tool.is-running { border-left-color: var(--run); }
+.watch-tool.is-running .watch-mark { color: var(--run); font-weight: 600; }
+.watch-tool.is-failed .watch-mark, .watch-tool.is-failed .watch-label { color: var(--ink); font-weight: 600; }
+.watch-text .prose, .watch-result .prose { margin: 6px 0; }
+.watch-result .prose { border-left: 2px solid var(--ink); border-radius: 0; background: transparent; color: var(--ink); }
+.watch-error .prose { color: var(--ink); font-weight: 600; }
+.watch textarea:disabled { opacity: 0.7; cursor: not-allowed; }
+
 /* ───────────── 决定区（放行板）：这个任务等你决定的事 ───────────── */
 
 .plate { display: grid; gap: 10px; padding: 14px 18px 16px; color: var(--ink); }

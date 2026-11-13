@@ -20,7 +20,7 @@ import { AWAY_MIN_MS, awaySummary, lanes, mergeInOrder, orderGroups, startOfToda
 import type { CoordinationAdvice } from '../coordination.js';
 import { LiveBoard, type ConnectionState } from '../live-board.js';
 import { buildTimeline, type TimelineEntry } from '../timeline.js';
-import type { BoardItem, Conversation, GateAction, LocalCli, TaskEvent, ModelProvider, Policies, ProgressSnapshot, ProjectSummary, ProjectUsage, PublishAgentOptions, UsageOverview, SetupAgent, SetupChange, SetupSnapshot, WorkItemDetail, JoinCode, Machines } from '../types.js';
+import type { BoardItem, Conversation, GateAction, LocalCli, TaskEvent, ModelProvider, Policies, StageActivity, ProgressSnapshot, ProjectSummary, ProjectUsage, PublishAgentOptions, UsageOverview, SetupAgent, SetupChange, SetupSnapshot, WorkItemDetail, JoinCode, Machines } from '../types.js';
 import { buildGraph, mergeProgress } from '../progress.js';
 import { progressGraph } from './progress-graph.js';
 import { agentChoiceHtml, readAgentChoice } from '../agent-choice.js';
@@ -36,6 +36,7 @@ import { archivableIn, splitArchived } from '../archive.js';
 import { isGitlabUrl, modelRefOptions, setupList, setupSheet, suggestProviderName, type SetupKind } from './setup.js';
 import { ENGINE_PROVIDER, PROVIDER_ENGINE, SMALL_MODEL_ENGINES, type CliEngine } from '../engines.js';
 import { discussionLog, discussionSection, talkEntry, talkSheet } from './discussion.js';
+import { watchableStage, watchEntry, watchSheet } from './activity.js';
 import {projectPlans} from './project-plans.js';
 import {inspectionForm,projectSuggestions} from './project-inspection.js';
 import { ConversationEditors, mergeDiscussionSnapshot, replyState, upsertMessage } from '../discussion.js';
@@ -49,6 +50,8 @@ type Selection = { kind: 'task'; id: string } | { kind: 'decision'; key: string 
   | { kind: 'history'; id: string }
   /** 直接和它对话：任务的产品经理（大厅 L5） */
   | { kind: 'talk'; id: string }
+  /** 看执行中的 Agent 在做什么（大厅 L6 的第一步：旁观） */
+  | { kind: 'watch'; id: string }
   | { kind: 'project'; id: string }
   | { kind: 'setup'; section: SetupKind; id?: string; draft?: SetupDraft }
   /** 远端机器（D24）：id 为空表示添加机器 */
@@ -89,6 +92,9 @@ export class App {
   /** 本机当天 0 点起的用量：顶栏的「今日花费」 */
   private todayUsage?: UsageOverview;
   private connection: ConnectionState = { kind: 'connecting' };
+  /** 旁观视图的数据（按任务）与执行中的定时刷新 */
+  private activity = new Map<string, { data?: StageActivity; error?: string }>();
+  private watchTimer?: ReturnType<typeof setInterval>;
   /** 审批规则（L7）：规则表、各项目开关与最近的代办；旧核心没有时为空 */
   private policies?: Policies;
   private policiesError?: string;
@@ -204,6 +210,7 @@ export class App {
     this.live?.stop();
     for (const timer of this.timers.values()) clearTimeout(timer);
     clearInterval(this.clockTimer);
+    clearInterval(this.watchTimer);
     this.leaveMachines();
   }
 
@@ -242,6 +249,7 @@ export class App {
       : event.type === 'stage_task.updated' ? event.payload.stageTask.workItemId
       : event.type === 'work_item.relation' ? event.payload.relation.targetWorkItemId : undefined;
     if (changed && this.progress) this.debounce(`progress:${changed}`, 300, () => void this.refreshProgressItem(changed));
+    if (changed && this.selection?.kind === 'watch' && this.selection.id === changed) this.debounce('watch', 500, () => void this.loadActivity(changed));
     if (event.type === 'work_item.relation') {
       const { relation } = event.payload;
       this.debounce('decisions', 200, () => void this.refreshDecisions());
@@ -506,6 +514,8 @@ export class App {
     this.selection = selection;
     if (selection.kind === 'project') void this.loadDiscussion(`project:${selection.id}`);
     if (selection.kind === 'talk') { void this.loadDiscussion(selection.id); if (!this.details.has(selection.id)) void this.loadDetail(selection.id); }
+    clearInterval(this.watchTimer); this.watchTimer = undefined;
+    if (selection.kind === 'watch') void this.loadActivity(selection.id);
     if (selection.kind === 'task') {
       const item = this.board.items.get(selection.id);
       if (item && !this.details.has(selection.id)) {
@@ -524,9 +534,22 @@ export class App {
     this.root.querySelector<HTMLElement>('.pane')?.focus({ preventScroll: true });
   }
 
-  /** 抽屉里正在看的任务：任务详情或与它直接对话 */
+  /** 抽屉里正在看的任务：任务详情、与它直接对话或旁观它执行 */
   private taskId(): string | undefined {
-    return this.selection?.kind === 'task' || this.selection?.kind === 'talk' ? this.selection.id : undefined;
+    return this.selection?.kind === 'task' || this.selection?.kind === 'talk' || this.selection?.kind === 'watch' ? this.selection.id : undefined;
+  }
+
+  /** 读取任务最近一个由 Agent 执行的阶段的活动；执行中时每 4 秒再读一次，离开旁观视图就停 */
+  private async loadActivity(id: string): Promise<void> {
+    const item = this.board.items.get(id) ?? this.details.get(id)?.detail;
+    const stage = item && watchableStage(item.stages);
+    if (!stage) { this.activity.set(id, { error: '这个任务还没有由 Agent 执行过的阶段' }); return this.renderPane(); }
+    try { this.activity.set(id, { data: await this.client.stageActivity(stage.id) }); }
+    catch (error) { this.activity.set(id, { ...this.activity.get(id), error: (error as Error).message }); }
+    if (this.selection?.kind !== 'watch' || this.selection.id !== id) return;
+    clearInterval(this.watchTimer);
+    this.watchTimer = this.activity.get(id)?.data?.running ? setInterval(() => void this.loadActivity(id), 4_000) : undefined;
+    this.renderPane();
   }
 
   /** 收起抽屉，焦点回到大厅 */
@@ -536,6 +559,7 @@ export class App {
     this.rememberEditor();
     this.selection = undefined;
     this.joinCode = undefined;
+    clearInterval(this.watchTimer); this.watchTimer = undefined;
     this.drawnPlate = '';
     this.renderPane();
     this.root.querySelector<HTMLElement>('.desk')?.focus({ preventScroll: true });
@@ -740,11 +764,11 @@ export class App {
     pane.hidden = !open;
     scrim.hidden = !open;
     const selection = this.selection;
-    const label = !selection ? '' : selection.kind === 'task' ? '任务详情' : selection.kind === 'new' ? '新建任务' : selection.kind === 'project' ? '项目对话' : selection.kind === 'history' ? '历史对话' : selection.kind === 'talk' ? '直接对话'
+    const label = !selection ? '' : selection.kind === 'task' ? '任务详情' : selection.kind === 'new' ? '新建任务' : selection.kind === 'project' ? '项目对话' : selection.kind === 'history' ? '历史对话' : selection.kind === 'talk' ? '直接对话' : selection.kind === 'watch' ? '旁观执行'
       : selection.kind === 'setup' ? '接入配置' : selection.kind === 'machine' ? '远端机器' : '待处理事项';
     const head = pane.querySelector<HTMLElement>('.drawer-label');
     if (head) head.textContent = label;
-    pane.classList.toggle('is-wide', selection?.kind === 'project' || selection?.kind === 'history' || selection?.kind === 'talk');
+    pane.classList.toggle('is-wide', selection?.kind === 'project' || selection?.kind === 'history' || selection?.kind === 'talk' || selection?.kind === 'watch');
   }
 
   private renderPane(): void {
@@ -759,6 +783,18 @@ export class App {
       scroll.innerHTML = '';
       this.renderPlate();
       return;
+    }
+    if (selection.kind === 'watch') {
+      const id = selection.id;
+      const title = this.board.items.get(id)?.title ?? this.details.get(id)?.detail.title ?? '';
+      const cached = this.activity.get(id);
+      // 执行中刷新时保留滚动位置；原本停在底部时跟到最新一步
+      const follow = scroller.scrollTop + scroller.clientHeight >= scroller.scrollHeight - 40;
+      const keep = scroller.scrollTop;
+      const same = scroll.querySelector<HTMLElement>('[data-watch-sheet]')?.dataset.watchSheet === id;
+      scroll.innerHTML = watchSheet(id, title, cached?.data, cached?.error);
+      scroller.scrollTop = same && !follow ? keep : scroller.scrollHeight;
+      this.renderPlate(); return;
     }
     if (selection.kind === 'talk') {
       const id = selection.id;
@@ -839,7 +875,7 @@ export class App {
         if (!this.discussions.has(selection.id)) void this.loadDiscussion(selection.id);
         const talk = this.discussions.get(selection.id);
         scroll.innerHTML = taskSheet(cached.detail, cached.timeline, this.projectName(cached.detail.projectId), { compact: this.compact, back: false,
-          discussion: talkEntry(selection.id, talk?.data), usage: cached.usage,
+          discussion: talkEntry(selection.id, talk?.data) + watchEntry(cached.detail), usage: cached.usage,
           instructions: instructionSection(cached.detail, this.instructionForm(selection.id), this.compact),
           relations: relationSection(cached.detail, this.board.items, this.relationForm(selection.id), this.compact),
           ...(cached.detail.machineId ? { machine: boundMachineLabel(this.machinesData, cached.detail.machineId) } : {}) });
@@ -876,7 +912,7 @@ export class App {
     const slot = this.root.querySelector<HTMLElement>('.plate-slot');
     if (!slot) return;
     // 直接对话时决定区照常跟着这个任务（产品经理在对话里出了方案，审核就在下面）
-    const selection: Selection | undefined = this.selection?.kind === 'talk' ? { kind: 'task', id: this.selection.id } : this.selection;
+    const selection: Selection | undefined = this.selection?.kind === 'talk' || this.selection?.kind === 'watch' ? { kind: 'task', id: this.selection.id } : this.selection;
     let decision: Decision | undefined;
     let more = 0;
     let blocked: string | undefined;
@@ -1266,6 +1302,8 @@ export class App {
       if (id) return this.retryDiscussion(id);
     }
     // 直接和它对话（大厅 L5）：进入、回到任务详情、交还总管、打断这一步
+    const watchOpen = hit('[data-watch]');
+    if (watchOpen) return this.select({ kind: 'watch', id: watchOpen.dataset.watch! });
     const talkOpen = hit('[data-talk]');
     if (talkOpen) return this.select({ kind: 'talk', id: talkOpen.dataset.talk! });
     if (hit('[data-open-discussion]')) { const id = this.taskId(); if (id) return this.select({ kind: 'talk', id }); return; }

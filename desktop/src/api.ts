@@ -53,6 +53,8 @@ export class CoreClient {
   coordinationHistory(id:string,before?:number): Promise<import('./coordination.js').CoordinationSnapshot> { return this.request(`/api/v1/coordination/conversations/${encodeURIComponent(id)}/messages${before?`?before=${before}`:''}`); }
   coordinationPost(id:string,input:{body:string;clientKey:string;intent?:'discuss'|'delegate';scope?:string|null}): Promise<import('./coordination.js').CoordinationMessage> { return this.request(`/api/v1/coordination/conversations/${encodeURIComponent(id)}/messages`,{method:'POST',body:JSON.stringify(input)}); }
   /** 协调的运行状态（PC-05）：是否暂停、正在处理、排队与失败的输入 */
+  /** 执行中的 Agent 在做什么（大厅 L6 的第一步：旁观） */
+  stageActivity(stageId:string,attempt?:number): Promise<import('./types.js').StageActivity> { return this.request(`/api/v1/stages/${encodeURIComponent(stageId)}/activity${attempt?`?attempt=${attempt}`:''}`); }
   /** 审批规则（大厅 L7）：规则表、各项目开关与最近的代办 */
   policies(): Promise<import('./types.js').Policies> { return this.request('/api/v1/policies'); }
   setPolicy(projectId:string,rule:string,enabled:boolean): Promise<unknown> { return this.request('/api/v1/policies',{method:'PUT',body:JSON.stringify({projectId,rule,enabled})}); }
