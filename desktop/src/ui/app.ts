@@ -20,7 +20,7 @@ import { AWAY_MIN_MS, awaySummary, lanes, mergeInOrder, orderGroups, startOfToda
 import type { CoordinationAdvice } from '../coordination.js';
 import { LiveBoard, type ConnectionState } from '../live-board.js';
 import { buildTimeline, type TimelineEntry } from '../timeline.js';
-import type { BoardItem, Conversation, GateAction, LocalCli, TaskEvent, ModelProvider, ProgressSnapshot, ProjectSummary, ProjectUsage, PublishAgentOptions, UsageOverview, SetupAgent, SetupChange, SetupSnapshot, WorkItemDetail, JoinCode, Machines } from '../types.js';
+import type { BoardItem, Conversation, GateAction, LocalCli, TaskEvent, ModelProvider, Policies, ProgressSnapshot, ProjectSummary, ProjectUsage, PublishAgentOptions, UsageOverview, SetupAgent, SetupChange, SetupSnapshot, WorkItemDetail, JoinCode, Machines } from '../types.js';
 import { buildGraph, mergeProgress } from '../progress.js';
 import { progressGraph } from './progress-graph.js';
 import { agentChoiceHtml, readAgentChoice } from '../agent-choice.js';
@@ -30,7 +30,7 @@ import { INSTRUCTION_STATUS_LABELS, newInstructionDraft } from '../instructions.
 import { callsign, clock, esc } from './dom.js';
 import { ICONS } from './icons.js';
 import { usagePanel } from './usage.js';
-import { ordersHtml, progressHtml, settingsHtml, taskRow, topBar, type BatchState, type SettingsTab, type Theme } from './lobby.js';
+import { ordersHtml, pendingPolicyHtml, progressHtml, rulesHtml, settingsHtml, taskRow, topBar, type BatchState, type SettingsTab, type Theme } from './lobby.js';
 import { boundMachineLabel, machineChoiceHtml, machineList, machineSheet, readMachineForm } from './machines.js';
 import { archivableIn, splitArchived } from '../archive.js';
 import { isGitlabUrl, modelRefOptions, setupList, setupSheet, suggestProviderName, type SetupKind } from './setup.js';
@@ -89,6 +89,11 @@ export class App {
   /** 本机当天 0 点起的用量：顶栏的「今日花费」 */
   private todayUsage?: UsageOverview;
   private connection: ConnectionState = { kind: 'connecting' };
+  /** 审批规则（L7）：规则表、各项目开关与最近的代办；旧核心没有时为空 */
+  private policies?: Policies;
+  private policiesError?: string;
+  /** 正在保存的「项目:规则」 */
+  private policyBusy?: string;
   /** 总管对每组待决定事项的处理建议（L4）；旧核心或没有协调 Agent 时为空 */
   private advice = new Map<string, CoordinationAdvice>();
   /** 你离开期间：从上次在场的时刻算起；看过（点「知道了」）后清空 */
@@ -254,6 +259,7 @@ export class App {
     // 总管常驻在大厅右侧：对话或它关联的任务变化时刷新
     if (event.type === 'coordination.updated' || (event.type === 'work_item.updated' && this.coordination.links(event.payload.workItem.id)))
       this.debounce('coordination',100,()=>void this.coordination.refresh());
+    if (event.type === 'policy_action.updated') this.debounce('policies', 300, () => void this.refreshPolicies());
     // 建议写好、或待决定事项变了（门禁、越界、澄清、方案）都可能改变建议
     if (event.type === 'coordination.updated' || event.type === 'gate.updated' || event.type === 'escalation.updated' || event.type === 'artifact.updated' || event.type === 'project_plan.updated')
       this.debounce('advice', 400, () => void this.refreshAdvice());
@@ -414,7 +420,7 @@ export class App {
 
   private onConnection(state: ConnectionState): void {
     this.connection = state;
-    if (state.kind === 'live') { void this.coordination.refresh(); void this.loadProgress(); void this.refreshAdvice(); }
+    if (state.kind === 'live') { void this.coordination.refresh(); void this.loadProgress(); void this.refreshAdvice(); void this.refreshPolicies(); }
     const viewing = this.taskId();
     if (state.kind === 'live' && viewing && this.discussions.has(viewing)) void this.loadDiscussion(viewing);
     if (state.kind === 'live' && this.selection?.kind === 'project') void this.loadDiscussion(`project:${this.selection.id}`);
@@ -555,6 +561,7 @@ export class App {
       this.machinesTimer = setInterval(() => void this.loadMachines(), 10_000);
     }
     if (this.settingsTab === 'usage') void this.refreshUsage();
+    if (this.settingsTab === 'rules') void this.refreshPolicies();
   }
 
   private projectName(id: string): string {
@@ -570,6 +577,29 @@ export class App {
   private groups(): OrderGroup[] {
     return orderGroups(this.decisions, this.board, this.reviews, { callsign, projectName: id => this.projectName(id) }, this.project)
       .map(group => withAdviceOrder(group, this.advice.get(group.key)));
+  }
+
+  /** 读取审批规则与代办；旧核心没有时不显示 */
+  private async refreshPolicies(): Promise<void> {
+    try {
+      this.policies = await this.client.policies();
+      this.policiesError = undefined;
+    } catch (error) {
+      this.policies = undefined;
+      this.policiesError = (error as Error).message;
+    }
+    this.renderDesk();
+  }
+
+  /** 打开或关闭一条规则；失败原因写在规则页 */
+  private async togglePolicy(key: string, enabled: boolean): Promise<void> {
+    const [projectId, rule] = key.split(':');
+    this.policyBusy = key;
+    this.renderDesk();
+    try { await this.client.setPolicy(projectId, rule, enabled); this.policiesError = undefined; }
+    catch (error) { this.policiesError = `没有保存：${(error as Error).message}`; }
+    this.policyBusy = undefined;
+    await this.refreshPolicies();
   }
 
   /** 读取总管的处理建议；取不到（旧核心、没有协调 Agent）时不显示 */
@@ -631,7 +661,7 @@ export class App {
       : '需要重新连接';
     const counts = topCounts(this.board);
     top.innerHTML = topBar({
-      now: new Date(), running: counts.running, waiting: waitingCount(orderGroups(this.decisions, this.board, this.reviews, { callsign, projectName: id => this.projectName(id) })),
+      now: new Date(), running: counts.running, waiting: this.pending ? waitingCount(orderGroups(this.decisions, this.board, this.reviews, { callsign, projectName: id => this.projectName(id) })) : undefined,
       doneToday: counts.doneToday, today: this.todayUsage, inSettings: this.view === 'settings', theme: this.theme,
       connection: { kind: state.kind, text, title: state.kind === 'reconnecting' ? state.reason : this.client.baseUrl },
     });
@@ -664,7 +694,9 @@ export class App {
     const focused = (document.activeElement as HTMLElement | null)?.closest?.<HTMLElement>('.train')?.dataset.task;
     const graph = this.progress ? progressGraph(buildGraph(this.progress, now, this.project)) : undefined;
     desk.innerHTML = progressHtml(lanes(this.board, this.decisions, now, this.project), this.projects, this.project, graph)
-      + ordersHtml(this.groups(), this.expanded, this.batch, this.batchNotice, running, now, this.reviewsError, this.advice);
+      + pendingPolicyHtml(this.policies?.actions.filter(action => !this.project || action.projectId === this.project) ?? [], id => callsign(id), now)
+      // 待决定事项读回来之前不分组：否则所有待人处理的任务会先被算成「执行受阻」
+      + ordersHtml(this.pending ? this.groups() : undefined, this.expanded, this.batch, this.batchNotice, running, now, this.reviewsError, this.advice);
     const next = desk.querySelector<HTMLElement>('[data-graph-scroll]');
     if (next) next.scrollLeft = atNow ? next.scrollWidth : left;
     if (focused) desk.querySelector<SVGGElement>(`.train[data-task="${CSS.escape(focused)}"]`)?.focus({ preventScroll: true });
@@ -674,6 +706,7 @@ export class App {
   private settingsContent(): string {
     if (SETUP_TABS.has(this.settingsTab)) return setupList(this.setupData, this.localCli, this.setupError, this.settingsTab as Exclude<SetupKind, 'overview'>);
     if (this.settingsTab === 'machines') return machineList(this.machinesData, this.projects, this.machinesError);
+    if (this.settingsTab === 'rules') return rulesHtml(this.policies, this.projects, id => callsign(id), Date.now(), this.policyBusy, this.policiesError);
     if (this.settingsTab === 'usage') {
       return `<p class="setup-note">按官方价格表折算，只统计、不设上限；费用未知的调用另计。</p><div class="usage-grid">${[
         usagePanel(this.usage, undefined, '全部项目'), ...this.projects.map(project => usagePanel(this.usage, project.id, project.name)),
@@ -1012,6 +1045,7 @@ export class App {
       const compose = target.closest<HTMLFormElement>('[data-compose]');
       if (compose && (target.name === 'projectId' || target.name === 'template')) void this.refreshAgentChoice(compose);
       if (compose && target.name === 'projectId') void this.refreshMachineChoice(compose);
+      if (target.dataset.policyToggle) { void this.togglePolicy(target.dataset.policyToggle, target.checked); return; }
       this.rememberEditor();this.onSetupChange(target);
     });
     this.root.addEventListener('toggle',()=>this.rememberEditor(),true);
@@ -1127,6 +1161,13 @@ export class App {
     const target = event.target as HTMLElement;
     const hit = <T extends HTMLElement>(selector: string) => target.closest<T>(selector);
     if (hit('[data-close]')) return this.closeDrawer();
+    if (hit('[data-open-rules]')) { this.settingsTab = 'rules'; return this.setView('settings'); }
+    const revokePolicy = hit<HTMLButtonElement>('[data-policy-revoke]');
+    if (revokePolicy) {
+      revokePolicy.disabled = true;
+      await this.client.revokePolicyAction(revokePolicy.dataset.policyRevoke!).catch(error => { this.policiesError = `没有撤销：${(error as Error).message}`; });
+      return this.refreshPolicies();
+    }
     if (hit('[data-away-dismiss]')) { this.awaySince = undefined; return this.renderAway(); }
     const handOff = hit('[data-hand-off]');
     if (handOff) {

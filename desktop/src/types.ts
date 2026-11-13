@@ -155,6 +155,23 @@ export interface UsageOverview {
   projects: Array<UsageTotals & { projectId: string }>;
 }
 
+/** 审批规则的一条代办（大厅 L7）：scheduled 到 executeAt 再核对一次才执行，期间可撤销 */
+export interface PolicyAction {
+  id: string; projectId: string; workItemId: string;
+  rule: 'clarification' | 'merge-low-risk' | 'escalation-known-host' | 'blocked-retry';
+  objectKey: string; action: 'approve-gate' | 'approve-escalation' | 'retry' | 'answer'; targetId: string;
+  input?: Record<string, unknown>; conditions: string[]; evidence: Record<string, unknown>;
+  status: 'scheduled' | 'done' | 'revoked' | 'skipped'; executeAt: string; reason?: string;
+  createdAt: string; decidedAt?: string; decidedBy?: string;
+}
+
+/** 审批规则：规则表（含只能你决定与锁定的类别）、各项目开关、最近的代办 */
+export interface Policies {
+  catalog: Array<{ category: string; rule?: PolicyAction['rule']; locked?: boolean; condition: string }>;
+  policies: Array<{ projectId: string; rule: PolicyAction['rule']; enabled: boolean; updatedAt?: string; updatedBy?: string }>;
+  actions: PolicyAction[];
+}
+
 /** 进度图的一个任务：按阶段的时间段，由核心从事件历史重放（GET /api/v1/progress） */
 export interface ProgressItem {
   id: string; projectId: string; title: string; status: WorkItemStatus;
@@ -199,7 +216,8 @@ export type TaskEvent =
   | {seq:number;type:'project_suggestion.updated';payload:{suggestion:ProjectSuggestion}}
   | { seq: number; type: 'escalation.updated' | 'gate.updated' | 'artifact.updated' | 'candidate.updated' | 'intake.updated' | 'work_item.controlled' | 'work_item.archived' | 'stage_task.stale_result' | 'attempt.usage_alert' | 'setup.billing_changed'; payload: unknown }
   | { seq: number; type: 'work_item.instruction'; payload: { instruction: WorkItemInstruction } }
-  | { seq: number; type: 'work_item.relation'; payload: { relation: WorkItemRelation } };
+  | { seq: number; type: 'work_item.relation'; payload: { relation: WorkItemRelation } }
+  | { seq: number; type: 'policy_action.updated'; payload: { action: PolicyAction } };
 
 /** 工作项讨论区的一条消息 */
 export interface DiscussionMessage {
