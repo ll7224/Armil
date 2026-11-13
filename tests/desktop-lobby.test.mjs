@@ -239,3 +239,18 @@ test('approval rules: the table shows which categories can be delegated per proj
     ['总管', '规则「低风险合并」没有代办：头提交已变化'],
   ]);
 });
+
+test('按建议批准: only the plans the fresh advice lists, in its order; stale advice keeps one-by-one', async () => {
+  const { withPlanApproval, batchId } = await import('../desktop/src/lobby.ts');
+  const items = [item({ id: 'w1', status: 'needs_attention' })];
+  const decisions = [gate({ id: 'pg', workItemId: 'w1', gate: 'plan', ready: false, title: '方案审核：第 1 版' })];
+  const reviews = { plans: [{ id: 'pp', projectId: 'p', version: 3, status: 'pending', tasks: [{ title: 'A' }], createdAt: ago(10) }], suggestions: [] };
+  const [plans] = orderGroups(decisions, board(items), reviews, helpers);
+  assert.deepEqual(plans.entries.map(batchId), ['pg', 'pp']);
+  assert.deepEqual(plans.entries[1].plan, { projectId: 'p', id: 'pp', version: 3 });
+  const advised = withPlanApproval(plans, { fresh: true, approve: ['pp', 'unknown'] });
+  assert.deepEqual([advised.primary, advised.approve], [{ label: '按建议批准 1 份', action: 'approve-plans' }, ['pp']]);
+  assert.equal(withPlanApproval(plans, { fresh: false, approve: ['pp'] }).primary, undefined);
+  assert.equal(withPlanApproval(plans, { fresh: true, approve: [] }).primary, undefined);
+  assert.match(ordersHtml([advised], new Set(), undefined, undefined, 0, NOW), /data-merge-all="plan">按建议批准 1 份/);
+});

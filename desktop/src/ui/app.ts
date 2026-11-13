@@ -16,7 +16,7 @@ import { invoke } from '@tauri-apps/api/core';
 import type { Board } from '../board.js';
 import { decisionWorkItem, toDecisions, type Decision } from '../decisions.js';
 import { deleteToken, inTauri, rememberLastSeen, rememberTheme, savedLastSeen, savedTheme } from '../credentials.js';
-import { AWAY_MIN_MS, awaySummary, lanes, mergeInOrder, orderGroups, startOfToday, topCounts, waitingCount, withAdviceOrder, type OrderGroup, type OrderKey } from '../lobby.js';
+import { AWAY_MIN_MS, awaySummary, batchId, lanes, mergeInOrder, orderGroups, startOfToday, topCounts, waitingCount, withAdviceOrder, withPlanApproval, type OrderGroup, type OrderKey } from '../lobby.js';
 import type { CoordinationAdvice } from '../coordination.js';
 import { LiveBoard, type ConnectionState } from '../live-board.js';
 import { buildTimeline, type TimelineEntry } from '../timeline.js';
@@ -92,6 +92,8 @@ export class App {
   /** 本机当天 0 点起的用量：顶栏的「今日花费」 */
   private todayUsage?: UsageOverview;
   private connection: ConnectionState = { kind: 'connecting' };
+  /** 已经播过「驶向下一阶段」的变化（任务 + 新一段的起点）：大厅重画时不重播 */
+  private departed = new Set<string>();
   /** 旁观视图的数据（按任务）与执行中的定时刷新 */
   private activity = new Map<string, { data?: StageActivity; error?: string }>();
   private watchTimer?: ReturnType<typeof setInterval>;
@@ -613,7 +615,7 @@ export class App {
   /** 当前项目范围内「等你处理」的各组；总管的建议给了顺序时按建议排 */
   private groups(): OrderGroup[] {
     return orderGroups(this.decisions, this.board, this.reviews, { callsign, projectName: id => this.projectName(id) }, this.project)
-      .map(group => withAdviceOrder(group, this.advice.get(group.key)));
+      .map(group => withPlanApproval(withAdviceOrder(group, this.advice.get(group.key)), this.advice.get(group.key)));
   }
 
   /** 读取审批规则与代办；旧核心没有时不显示 */
@@ -729,7 +731,16 @@ export class App {
     const atNow = !scroller || scroller.scrollLeft + scroller.clientWidth >= scroller.scrollWidth - 8;
     const left = scroller?.scrollLeft ?? 0;
     const focused = (document.activeElement as HTMLElement | null)?.closest?.<HTMLElement>('.train')?.dataset.task;
-    const graph = this.progress ? progressGraph(buildGraph(this.progress, now, this.project)) : undefined;
+    let graph: string | undefined;
+    if (this.progress) {
+      const model = buildGraph(this.progress, now, this.project);
+      for (const train of model.trains) {
+        if (!train.depart) continue;
+        const key = `${train.item.id}:${train.item.segments.at(-1)?.startedAt}`;
+        if (this.departed.has(key)) delete train.depart; else this.departed.add(key);
+      }
+      graph = progressGraph(model);
+    }
     desk.innerHTML = progressHtml(lanes(this.board, this.decisions, now, this.project), this.projects, this.project, graph)
       + pendingPolicyHtml(this.policies?.actions.filter(action => !this.project || action.projectId === this.project) ?? [], id => callsign(id), now)
       // 待决定事项读回来之前不分组：否则所有待人处理的任务会先被算成「执行受阻」
@@ -1047,12 +1058,18 @@ export class App {
   private async mergeGroup(key: OrderKey): Promise<void> {
     if (this.batch?.running) return;
     const group = this.groups().find(item => item.key === key);
-    const entries = group?.entries.filter(entry => entry.gateId) ?? [];
-    if (!entries.length) return;
+    // 方案组只批准总管建议的那几份，按建议的先后；合并组是整组
+    const entries = (group?.approve ? group.approve.map(id => group.entries.find(entry => batchId(entry) === id)!) : group?.entries.filter(entry => entry.gateId)) ?? [];
+    if (!entries.length || !group) return;
     this.batchNotice = undefined;
-    this.batch = { key, running: true, results: new Map(), labels: new Map(entries.map(entry => [entry.gateId!, entry.label])) };
+    this.batch = { key, running: true, results: new Map(), labels: new Map(entries.map(entry => [batchId(entry)!, entry.label])) };
+    this.expanded.add(key);
     this.renderDesk();
-    const results = await mergeInOrder(entries.map(entry => entry.gateId!), gateId => this.client.decideGate(gateId, 'approve'), result => {
+    const approve = (id: string) => {
+      const entry = entries.find(item => batchId(item) === id)!;
+      return entry.plan ? this.client.decideProjectPlan(entry.plan.projectId, entry.plan.id, entry.plan.version, 'approved') : this.client.decideGate(id, 'approve');
+    };
+    const results = await mergeInOrder(entries.map(entry => batchId(entry)!), approve, result => {
       this.batch?.results.set(result.gateId, result);
       this.renderDesk();
     });
@@ -1060,7 +1077,7 @@ export class App {
     const labels = this.batch.labels;
     this.batchNotice = failed.length
       ? { message: `批准了 ${results.length - failed.length} 个；${failed.length} 个没有批准：${failed.map(result => `${labels.get(result.gateId)}（${result.error}）`).join('；')}`, error: true }
-      : { message: `批准了 ${results.length} 个合并，核心按顺序合并；平台拒绝合并的会回到这里并写明原因。` };
+      : { message: key === 'plan' ? `按总管的建议批准了 ${results.length} 份方案，其余的仍在这里等你逐个看。` : `批准了 ${results.length} 个合并，核心按顺序合并；平台拒绝合并的会回到这里并写明原因。` };
     this.batch = { ...this.batch, running: false };
     this.renderDesk();
     await this.refreshDecisions();
