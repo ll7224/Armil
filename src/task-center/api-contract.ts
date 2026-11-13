@@ -570,7 +570,6 @@ export const StageLogSchema = z.object({
 /** 轮换后返回的新管理员令牌 */
 export const TokenSchema = z.object({ token: z.string() }).meta({ id: 'Token' });
 
-/** SSE 事件：payload 为变更后的完整实体；stage_task.updated 按「有则更新、无则插入」处理 */
 /** 给执行中的 Agent 补充一条消息（PC-07 第一片） */
 export const StageInputSchema = z.object({ body: z.string().trim().min(1).max(8000) }).strict().meta({ id: 'StageInput' });
 
@@ -615,6 +614,7 @@ export const PoliciesSchema = z.object({
   actions: z.array(PolicyActionSchema),
 }).meta({ id: 'Policies' });
 
+/** SSE 事件：payload 为变更后的完整实体；stage_task.updated 按「有则更新、无则插入」处理 */
 export const TaskEventSchema = z.discriminatedUnion('type', [
   z.object({ seq:z.number().int(), type:z.literal('coordination.updated'), createdAt:z.string(), payload:z.object({conversationId:z.string()}) }),
   z.object({ seq: z.number().int(), type: z.literal('work_item.created'), createdAt: z.string(), payload: z.object({ workItem: WorkItemSchema, stages: z.array(StageTaskSchema) }) }),
