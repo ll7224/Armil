@@ -3439,6 +3439,7 @@ export class TaskStore {
         json_extract(payload, '$.artifact.workItemId'),
         json_extract(payload, '$.candidate.workItemId'),
         json_extract(payload, '$.instruction.workItemId'),
+        json_extract(payload, '$.action.workItemId'),
         json_extract(payload, '$.relation.targetWorkItemId')
       ) = ? OR json_extract(payload, '$.relation.sourceWorkItemId') = ?
       ORDER BY seq DESC LIMIT ?

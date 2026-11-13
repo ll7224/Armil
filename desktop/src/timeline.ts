@@ -9,7 +9,7 @@
 import { CAPABILITY_LABELS } from './agent-choice.js';
 import { STAGE_LABELS } from './board.js';
 import { INSTRUCTION_MODE_LABELS } from './instructions.js';
-import type { Escalation, GateApproval, ProductArtifact, StageTask, WorkItem, WorkItemInstruction, WorkItemRelation } from './types.js';
+import type { Escalation, GateApproval, PolicyAction, ProductArtifact, StageTask, WorkItem, WorkItemInstruction, WorkItemRelation } from './types.js';
 
 /** 时间线里的一个事件（核心 /work-items/{id}/events 返回的完整事件） */
 export type HistoryEvent =
@@ -26,6 +26,7 @@ export type HistoryEvent =
   | { seq: number; createdAt: string; type: 'attempt.machine'; payload: { workItemId: string; stageId: string; attempt: number; machineId: string; machineName: string; action: 'assigned' | 'result' | 'voided'; reason?: string } }
   | { seq: number; createdAt: string; type: 'work_item.instruction'; payload: { instruction: WorkItemInstruction } }
   | { seq: number; createdAt: string; type: 'work_item.relation'; payload: { relation: WorkItemRelation } }
+  | { seq: number; createdAt: string; type: 'policy_action.updated'; payload: { action: PolicyAction } }
   | { seq: number; createdAt: string; type: 'stage_task.stale_result'; payload: { workItemId: string; stageId: string; attempt: number; outcome: 'completed' | 'failed' | 'needs_attention' | 'rework' | 'released'; detail?: string } };
 
 /**
@@ -60,9 +61,20 @@ export const actorOf = (agentId?: string) => (!agentId || agentId.startsWith('co
 /** 带选项的澄清回答的来源标注 */
 const ANSWER_KIND_LABELS = { recommended: '（采纳推荐）', option: '（选项）', custom: '（自己填写）' } as const;
 
-/** 操作者的显示：桌面端的管理员为「你」，飞书操作者为「<名字>（飞书）」 */
+/** 审批规则的名字（大厅 L7） */
+export const POLICY_RULE_NAMES: Record<PolicyAction['rule'], string> = {
+  clarification: '澄清问题', 'merge-low-risk': '低风险合并', 'escalation-known-host': '以前批准过的主机', 'blocked-retry': '可重试的受阻',
+};
+
+/** 代办要做的事 */
+export const POLICY_ACTION_TEXT: Record<PolicyAction['action'], string> = {
+  'approve-gate': '批准合并', 'approve-escalation': '批准越界请求', retry: '重试当前阶段', answer: '回答澄清问题',
+};
+
+/** 操作者的显示：桌面端的管理员为「你」，飞书操作者为「<名字>（飞书）」，审批规则为「总管（规则：…）」 */
 const person = (decidedBy?: string) => (!decidedBy || decidedBy === 'admin' ? '你'
-  : decidedBy.startsWith('feishu:') ? `${decidedBy.slice('feishu:'.length)}（飞书）` : decidedBy);
+  : decidedBy.startsWith('feishu:') ? `${decidedBy.slice('feishu:'.length)}（飞书）`
+  : decidedBy.startsWith('policy:') ? `总管（规则：${POLICY_RULE_NAMES[decidedBy.slice('policy:'.length) as PolicyAction['rule']] ?? decidedBy.slice('policy:'.length)}）` : decidedBy);
 
 export function buildTimeline(events: HistoryEvent[]): TimelineEntry[] {
   const entries: TimelineEntry[] = [];
@@ -237,6 +249,16 @@ export function buildTimeline(events: HistoryEvent[]): TimelineEntry[] {
         } else if (next.pinned && next.pinned.digest !== previous.pinned?.digest) {
           push(event, { actor: '核心', tone: 'quiet', text: `来源结论已固定（版本 ${next.pinned.digest}）`, detail: next.pinned.summary });
         }
+        break;
+      }
+      case 'policy_action.updated': {
+        // 审批规则的代办（大厅 L7）：登记、执行、撤销、跳过各记一条；执行本身由对应的门禁 / 越界 / 澄清 / 重试事件记下
+        const action = event.payload.action;
+        const rule = POLICY_RULE_NAMES[action.rule] ?? action.rule;
+        const what = POLICY_ACTION_TEXT[action.action];
+        if (action.status === 'scheduled') push(event, { actor: '总管', tone: 'quiet', text: `按规则「${rule}」准备代办：${what}（到期前可撤销）`, detail: action.conditions.join('\n') });
+        else if (action.status === 'revoked') push(event, { actor: person(action.decidedBy), tone: 'human', text: `撤销了规则「${rule}」的代办${action.reason ? `：${action.reason}` : ''}` });
+        else if (action.status === 'skipped') push(event, { actor: '总管', tone: 'quiet', text: `规则「${rule}」没有代办：${action.reason ?? '条件不再满足'}` });
         break;
       }
       case 'stage_task.stale_result': {

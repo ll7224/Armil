@@ -7,7 +7,8 @@
 import type { BatchResult, Lane, OrderGroup, OrderKey } from '../lobby.js';
 import type { CoordinationAdvice } from '../coordination.js';
 import { duration } from '../lobby.js';
-import type { BoardItem, ProjectSummary, UsageOverview } from '../types.js';
+import type { BoardItem, Policies, PolicyAction, ProjectSummary, UsageOverview } from '../types.js';
+import { POLICY_ACTION_TEXT, POLICY_RULE_NAMES } from '../timeline.js';
 import { callsign, clock, esc, usd } from './dom.js';
 import { ICONS } from './icons.js';
 import { STATUS_NAMES } from './detail.js';
@@ -17,15 +18,16 @@ export type Theme = 'system' | 'light' | 'dark';
 const THEMES: Array<[Theme, string]> = [['system', '跟随系统'], ['light', '白天'], ['dark', '夜间']];
 
 /** 设置页的分页 */
-export type SettingsTab = 'connection' | 'agent' | 'project' | 'machines' | 'usage' | 'archive';
+export type SettingsTab = 'connection' | 'agent' | 'project' | 'machines' | 'rules' | 'usage' | 'archive';
 export const SETTINGS_TABS: Array<[SettingsTab, string]> = [
-  ['connection', '供应商'], ['agent', 'Agent'], ['project', '项目配置'], ['machines', '机器'], ['usage', '用量'], ['archive', '任务归档'],
+  ['connection', '供应商'], ['agent', 'Agent'], ['project', '项目配置'], ['machines', '机器'], ['rules', '审批规则'], ['usage', '用量'], ['archive', '任务归档'],
 ];
 
 export interface TopBarState {
   now: Date;
   running: number;
-  waiting: number;
+  /** 待决定事项还没读回来时为空 */
+  waiting?: number;
   doneToday: number;
   /** 今日花费（本机当天 0 点起）；还没取到时不显示金额 */
   today?: UsageOverview;
@@ -43,7 +45,7 @@ export function topBar(state: TopBarState): string {
     <div class="clock"><small>截至</small><span class="n">${esc(clock(state.now.toISOString(), state.now))}</span></div>
     <div class="board-status">
       <span><i class="lamp run"></i>进行中 <b class="n">${state.running}</b></span>
-      ${state.waiting ? `<button type="button" class="stopped" data-scroll-orders><i class="lamp"></i>等你处理 <b class="n">${state.waiting}</b></button>` : '<span><i class="lamp ok"></i>等你处理 <b class="n">0</b></span>'}
+      ${state.waiting === undefined ? '<span>等你处理 <b class="n">…</b></span>' : state.waiting ? `<button type="button" class="stopped" data-scroll-orders><i class="lamp"></i>等你处理 <b class="n">${state.waiting}</b></button>` : '<span><i class="lamp ok"></i>等你处理 <b class="n">0</b></span>'}
       <span>今日完成 <b class="n">${state.doneToday}</b></span>
       <span title="${esc(spendTitle)}">今日花费 <b class="n">${esc(spend)}</b></span>
     </div>
@@ -51,6 +53,7 @@ export function topBar(state: TopBarState): string {
       <span class="conn conn-${esc(state.connection.kind)}" title="${esc(state.connection.title)}"><i class="conn-dot"></i><span>${esc(state.connection.text)}</span></span>
       <button type="button" class="btn-ghost" data-palette title="跳转（⌘K）">${ICONS.search}<span class="sr">跳转</span></button>
       <button type="button" class="btn-ink" data-new title="新建任务（⌘N）">${ICONS.plus}<span>新建</span></button>
+      <button type="button" class="btn-ghost" data-open-rules title="哪些事可以由总管代办">审批规则</button>
       <button type="button" class="btn-ghost" data-view="${state.inSettings ? 'lobby' : 'settings'}">${state.inSettings ? `${ICONS.back}<span>大厅</span>` : `${ICONS.settings}<span>设置</span>`}</button>
       <div class="seg" role="group" aria-label="明暗">${THEMES.map(([value, label]) => `<button type="button" class="seg-item" data-theme-pick="${value}" aria-pressed="${state.theme === value}">${label}</button>`).join('')}</div>
       <button type="button" class="btn-ghost" data-signout title="从钥匙串删除令牌并断开">${ICONS.logout}<span class="sr">断开</span></button>
@@ -140,8 +143,9 @@ function orderRow(group: OrderGroup, expanded: boolean, batch: BatchState | unde
  * @param notice 上一次成组合并的结果说明
  * @param running 正在推进的任务数，没有等你处理的事时说明
  */
-export function ordersHtml(groups: OrderGroup[], expanded: Set<OrderKey>, batch: BatchState | undefined, notice: { message: string; error?: boolean } | undefined, running: number, now: number, reviewsError?: string,
+export function ordersHtml(groups: OrderGroup[] | undefined, expanded: Set<OrderKey>, batch: BatchState | undefined, notice: { message: string; error?: boolean } | undefined, running: number, now: number, reviewsError?: string,
   advice: Map<string, CoordinationAdvice> = new Map()): string {
+  if (!groups) return `<section class="orders-wrap" id="orders" aria-labelledby="orders-title"><div class="desk-head"><h2 id="orders-title">等你处理</h2></div><p class="all-clear" role="status">正在读取等你处理的事…</p></section>`;
   const urgent = groups.filter(group => !group.low);
   const low = groups.filter(group => group.low);
   const lowCount = low.reduce((sum, group) => sum + group.entries.length, 0);
@@ -167,4 +171,57 @@ export function settingsHtml(tab: SettingsTab, content: string, restartRequired:
     <nav class="tabs" aria-label="设置分页">${SETTINGS_TABS.map(([key, label]) => `<button type="button" data-settings-tab="${key}" aria-current="${tab === key ? 'page' : 'false'}">${label}</button>`).join('')}</nav>
     <div class="settings-body">${content}</div>
   </section>`;
+}
+
+/** 代办离执行还有多久：「3 分钟后」「即将」 */
+function countdown(executeAt: string, now: number): string {
+  const minutes = Math.ceil((Date.parse(executeAt) - now) / 60_000);
+  return minutes > 0 ? `${minutes} 分钟后` : '即将';
+}
+
+/** 代办的状态说法 */
+const POLICY_STATUS: Record<PolicyAction['status'], string> = { scheduled: '准备代办', done: '已代办', revoked: '已撤销', skipped: '没有代办' };
+
+/**
+ * 「等你处理」上方的「总管准备代办」：到期前可以撤销；没有时为空串。
+ * @param label 任务 id → 编号
+ */
+export function pendingPolicyHtml(actions: PolicyAction[], label: (workItemId: string) => string, now: number): string {
+  const scheduled = actions.filter(action => action.status === 'scheduled').sort((a, b) => a.executeAt.localeCompare(b.executeAt));
+  if (!scheduled.length) return '';
+  return `<section class="policy-pending" aria-label="总管准备代办">
+    <p class="policy-pending-title">总管准备按审批规则代办 ${scheduled.length} 件，到期前可以撤销</p>
+    <ul>${scheduled.map(action => `<li><button type="button" class="n link" data-task="${esc(action.workItemId)}">${esc(label(action.workItemId))}</button>
+      <span>${esc(POLICY_ACTION_TEXT[action.action])} · 规则「${esc(POLICY_RULE_NAMES[action.rule])}」</span>
+      <span class="policy-when">${esc(countdown(action.executeAt, now))}执行</span>
+      <button type="button" class="btn-line" data-policy-revoke="${esc(action.id)}">撤销</button>
+      <details><summary>为什么</summary><ul class="advice-basis">${action.conditions.map(c => `<li>${esc(c)}</li>`).join('')}</ul></details></li>`).join('')}</ul>
+  </section>`;
+}
+
+/**
+ * 设置里的「审批规则」：每类待决定事项一行，各项目一列；能打开的给开关，只能你决定的与锁定的写明。
+ * 下面是最近的代办记录。
+ * @param busy 正在保存的「项目:规则」
+ */
+export function rulesHtml(data: Policies | undefined, projects: ProjectSummary[], label: (workItemId: string) => string, now: number, busy?: string, error?: string): string {
+  if (!data) return `<div class="empty"><p class="empty-title">${error ? '无法读取审批规则' : '正在读取审批规则…'}</p>${error ? `<p class="empty-text">${esc(error)}</p>` : ''}</div>`;
+  const on = new Map(data.policies.map(p => [`${p.projectId}:${p.rule}`, p.enabled]));
+  const head = `<tr><th>类别</th><th>条件</th>${projects.map(p => `<th>${esc(p.name)}</th>`).join('')}</tr>`;
+  const rows = data.catalog.map(entry => `<tr${entry.locked ? ' class="is-locked"' : ''}><th scope="row">${esc(entry.category)}</th><td>${esc(entry.condition)}</td>${projects.map(project => {
+    if (!entry.rule) return `<td class="rule-fixed">${entry.locked ? '锁定 · 你批准' : '你批准'}</td>`;
+    const key = `${project.id}:${entry.rule}`;
+    return `<td><label class="rule-toggle"><input type="checkbox" data-policy-toggle="${esc(key)}"${on.get(key) ? ' checked' : ''}${busy === key ? ' disabled' : ''}><span>${on.get(key) ? '总管代办' : '你批准'}</span></label></td>`;
+  }).join('')}</tr>`).join('');
+  const log = data.actions.slice(0, 30).map(action => `<li class="policy-log is-${action.status}">
+      <time class="n">${esc(new Date(action.createdAt).toLocaleString('zh-CN', { month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit' }))}</time>
+      <button type="button" class="n link" data-task="${esc(action.workItemId)}">${esc(label(action.workItemId))}</button>
+      <span>${esc(POLICY_ACTION_TEXT[action.action])} · 「${esc(POLICY_RULE_NAMES[action.rule])}」</span>
+      <span class="policy-status">${esc(POLICY_STATUS[action.status])}${action.status === 'scheduled' ? ` · ${esc(countdown(action.executeAt, now))}执行` : ''}${action.reason ? `：${esc(action.reason)}` : ''}</span>
+      ${action.status === 'scheduled' ? `<button type="button" class="btn-line" data-policy-revoke="${esc(action.id)}">撤销</button>` : ''}
+    </li>`).join('');
+  return `<p class="setup-note">条件由核心按写死的规则判定，不由模型判定；默认全部「你批准」，按项目逐条打开。代办先登记，5 分钟后再核对一次才执行，期间可以撤销；决定人记为规则，进时间线。</p>
+    ${error ? `<p class="orders-notice is-error" role="alert">${esc(error)}</p>` : ''}
+    <div class="rules-wrap"><table class="rules">${head}${rows}</table></div>
+    <section class="slot"><h3 class="slot-title">最近的代办<span class="count">${data.actions.length}</span></h3>${log ? `<ul class="policy-logs">${log}</ul>` : '<p class="setup-empty">还没有代办</p>'}</section>`;
 }

@@ -202,3 +202,40 @@ test('总管 advice: replaces the fixed line, orders a merge group while fresh, 
   assert.match(ordersHtml([group], new Set(), undefined, undefined, 0, NOW, undefined, new Map([['merge-ready', { group: 'merge-ready', objects: [], status: 'failed', fresh: false, error: '上游 503', updatedAt: ago(1) }]])), /总管的建议没写成：上游 503.*data-advice-retry="merge-ready"/);
   assert.match(ordersHtml([group], new Set(), undefined, undefined, 0, NOW, undefined, new Map([['merge-ready', { group: 'merge-ready', objects: [], status: 'processing', fresh: false, updatedAt: ago(1) }]])), /总管正在看…/);
 });
+
+test('approval rules: the table shows which categories can be delegated per project, scheduled actions can be revoked, and the timeline names the rule', async () => {
+  const { rulesHtml, pendingPolicyHtml } = await import('../desktop/src/ui/lobby.ts');
+  const { buildTimeline } = await import('../desktop/src/timeline.ts');
+  const catalog = [
+    { category: '发布', locked: true, condition: '影响线上' },
+    { category: '合并：低风险改动', rule: 'merge-low-risk', condition: 'CI 与测试通过、改动不超过 200 行' },
+    { category: '方案审核', condition: '始终由你批准' },
+  ];
+  const action = { id: 'p1', projectId: 'p', workItemId: 'w1', rule: 'merge-low-risk', objectKey: 'gate:g:v', action: 'approve-gate', targetId: 'g',
+    conditions: ['CI 通过', '改动 37 行（2 个文件），不超过 200 行'], evidence: {}, status: 'scheduled', executeAt: new Date(NOW + 3 * 60_000).toISOString(), createdAt: ago(2) };
+  const data = { catalog, policies: [{ projectId: 'p', rule: 'merge-low-risk', enabled: true }, { projectId: 'q', rule: 'merge-low-risk', enabled: false }], actions: [action] };
+  const html = rulesHtml(data, [{ id: 'p', name: '甲' }, { id: 'q', name: '乙' }], id => id.toUpperCase(), NOW);
+  assert.match(html, /锁定 · 你批准/);
+  assert.match(html, /data-policy-toggle="p:merge-low-risk" checked><span>总管代办/);
+  assert.match(html, /data-policy-toggle="q:merge-low-risk"><span>你批准/);
+  assert.match(html, /准备代办 · 3 分钟后执行/);
+  assert.match(html, /data-policy-revoke="p1"/);
+  const strip = pendingPolicyHtml([action, { ...action, id: 'p2', status: 'done' }], id => id.toUpperCase(), NOW);
+  assert.match(strip, /总管准备按审批规则代办 1 件/);
+  assert.match(strip, /批准合并 · 规则「低风险合并」/);
+  assert.match(strip, /改动 37 行/);
+  assert.equal(pendingPolicyHtml([{ ...action, status: 'revoked' }], id => id, NOW), '');
+  const T0 = '2026-11-13T10:00:00.000Z';
+  const events = [
+    { seq: 1, createdAt: T0, type: 'policy_action.updated', payload: { action } },
+    { seq: 2, createdAt: T0, type: 'gate.updated', payload: { gate: { id: 'g', gate: 'merge', status: 'pending', workItemId: 'w1' } } },
+    { seq: 3, createdAt: T0, type: 'gate.updated', payload: { gate: { id: 'g', gate: 'merge', status: 'approved', decidedBy: 'policy:merge-low-risk', decisionNote: '按审批规则代办：CI 通过', workItemId: 'w1' } } },
+    { seq: 4, createdAt: T0, type: 'policy_action.updated', payload: { action: { ...action, id: 'p3', status: 'skipped', reason: '头提交已变化' } } },
+  ];
+  assert.deepEqual(buildTimeline(events).map(e => [e.actor, e.text]), [
+    ['总管', '按规则「低风险合并」准备代办：批准合并（到期前可撤销）'],
+    ['核心', '等待合并审批'],
+    ['总管（规则：低风险合并）', '批准了合并审批'],
+    ['总管', '规则「低风险合并」没有代办：头提交已变化'],
+  ]);
+});

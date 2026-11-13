@@ -98,6 +98,7 @@ test('low-risk merges are scheduled with their conditions, can be revoked in the
   assert.equal(h.engine.actions({ workItemId: next.item.id })[0].status, 'done');
   assert.throws(() => h.engine.revoke(h.engine.actions({ workItemId: next.item.id })[0].id, 'admin'), /已经执行，不能撤销/);
   for (const event of h.store.listEventsAfter(0)) TaskEventSchema.parse(event);
+  assert.ok(h.store.listWorkItemEvents(next.item.id).some(event => event.type === 'policy_action.updated'), 'the task history carries its policy actions');
 });
 
 test('a scheduled action re-checks its object before executing: changed versions and turned-off rules are skipped', async t => {
