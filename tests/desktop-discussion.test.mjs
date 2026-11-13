@@ -143,7 +143,32 @@ test('watching an executing agent: steps in order, a disabled input that says wh
   const html = watchSheet('w1', '加 HEAD', activity);
   assert.match(html, /你在旁观 coder 执行研发（第 2 次，进行中）/);
   assert.match(html, /先看 &lt;echo&gt;[\s\S]*读取文件[\s\S]*src\/echo\.ts[\s\S]*is-running/);
-  assert.match(html, /<textarea rows="2" disabled[^>]*placeholder="暂时只能旁观"><\/textarea>\s*<p class="setup-note">运行中输入、工具审批、打断与接管随 PC-07（#148）提供/);
+  assert.match(html, /<textarea name="input"[^>]* disabled placeholder="暂时只能旁观"><\/textarea>[\s\S]*<button type="submit" class="btn-ink" disabled>发送[\s\S]*data-watch-note>运行中输入、工具审批、打断与接管随 PC-07（#148）提供/, 'an older core without input keeps the input disabled');
   assert.match(html, /data-talk-return="w1">交给总管/);
   assert.match(watchSheet('w1', 't', { ...activity, running: false, steps: [] }), /这次尝试没有留下可读的输出/);
+});
+
+test('watching with live input on: the input is enabled, says when it lands, and lists what you added with delivery', async () => {
+  const { watchSheet, watchLogHtml, watchInputNote } = await import('../desktop/src/ui/activity.ts');
+  const { buildTimeline } = await import('../desktop/src/timeline.ts');
+  const activity = { stageId: 'd', stageKey: 'develop', attempt: 1, agentId: 'coder', engine: 'claude-code', running: true, steps: [],
+    takeover: { available: false, reason: '工具审批、打断这一步与接管 / 交还随 PC-07（#148）后续提供' },
+    input: { available: true, sent: [{ seq: 2, text: '顺便补 <测试>', at: T(1), actor: 'admin', delivered: true }, { seq: 3, text: '用中文注释', at: T(2), actor: 'admin', delivered: false }] } };
+  const html = watchSheet('w1', '加 HEAD', activity);
+  assert.match(html, /data-watch-input="d"/);
+  assert.match(html, /<textarea name="input"[^>]*placeholder="补充给 coder 的话[^"]*"><\/textarea>/);
+  assert.doesNotMatch(html, /<textarea[^>]* disabled/);
+  assert.match(watchInputNote(activity), /^coder 做完当前这一步后会看到。工具审批/);
+  assert.match(watchLogHtml(activity), /已送达<\/span><div class="prose">顺便补 &lt;测试&gt;[\s\S]*等待送达<\/span><div class="prose">用中文注释/);
+  const closed = { ...activity, input: { available: false, reason: '这次执行已经给出结论或已结束，补充的消息不会再送达', sent: [] } };
+  assert.equal(watchInputNote(closed), '这次执行已经给出结论或已结束，补充的消息不会再送达');
+  assert.match(watchSheet('w1', 't', closed), /<textarea name="input"[^>]* disabled/);
+
+  const stages = [{ id: 'd', workItemId: 'w1', seq: 0, stageKey: 'develop', capability: 'develop', status: 'claimed', attempts: 1, updatedAt: T(0) }];
+  const workItem = { id: 'w1', projectId: 'p', title: '加 HEAD', goal: 'g', status: 'running', template: 'development', createdAt: T(0), updatedAt: T(0) };
+  const entries = buildTimeline([
+    { seq: 1, createdAt: T(0), type: 'work_item.created', payload: { workItem, stages } },
+    { seq: 2, createdAt: T(1), type: 'stage_task.input', payload: { workItemId: 'w1', stageId: 'd', attempt: 1, inputSeq: 2, body: '顺便补一条 HEAD 的测试', actor: 'admin' } },
+  ]);
+  assert.deepEqual(entries.filter(e => e.seq === 2).map(e => [e.actor, e.tone, e.text]), [['你', 'human', '在研发第 1 次执行中补充：顺便补一条 HEAD 的测试']]);
 });

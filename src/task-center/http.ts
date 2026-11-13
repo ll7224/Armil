@@ -8,7 +8,7 @@
 import { readFileSync } from 'node:fs';
 import { createServer, type IncomingMessage, type RequestListener, type Server, type ServerResponse } from 'node:http';
 import { createServer as createHttpsServer } from 'node:https';
-import { buildOpenApiDocument, RepositoryCheckSchema, ProjectInspectionSchema, ProjectSuggestionsDecisionSchema, ProjectPlanDecisionSchema, DiscussionPostSchema, WorkItemControlSchema, WorkItemInstructionInputSchema, WorkItemInstructionDecisionSchema, WorkItemInstructionSchema, WorkItemRelationInputSchema, WorkItemRelationSchema, WorkItemRelationDecisionSchema, WorkItemRelationRemoveSchema, CandidateDecisionSchema, ClarificationAnswerSchema, EscalationDecisionSchema, GateDecisionSchema, NewWorkItemSchema, ThresholdConfirmSchema, MachineSettingsSchema, WorkItemArchiveSchema, PolicySetSchema } from './api-contract.js';
+import { buildOpenApiDocument, RepositoryCheckSchema, ProjectInspectionSchema, ProjectSuggestionsDecisionSchema, ProjectPlanDecisionSchema, DiscussionPostSchema, WorkItemControlSchema, WorkItemInstructionInputSchema, WorkItemInstructionDecisionSchema, WorkItemInstructionSchema, WorkItemRelationInputSchema, WorkItemRelationSchema, WorkItemRelationDecisionSchema, WorkItemRelationRemoveSchema, CandidateDecisionSchema, ClarificationAnswerSchema, EscalationDecisionSchema, GateDecisionSchema, NewWorkItemSchema, ThresholdConfirmSchema, MachineSettingsSchema, WorkItemArchiveSchema, PolicySetSchema, StageInputSchema } from './api-contract.js';
 import { WorkItemControlError } from './work-item-control.js';
 import type { TaskScheduler } from './scheduler.js';
 import { bearerToken, type AdminTokenStore } from './auth.js';
@@ -59,6 +59,8 @@ export interface TaskCenterApiDeps {
   corsOrigins?: readonly string[];
   /** 读取阶段日志（由 Docker 执行器落盘）；未提供时日志接口一律返回 404 */
   readLog?: (stage: StageTask, attempt?: number) => Promise<{ attempt: number; text: string } | undefined>;
+  /** 运行中输入（PC-07 第一片）：本机 Docker 执行器；没有时一律不可用 */
+  liveInput?: { liveState(stage: StageTask): Promise<{ available: boolean; reason?: string; inputs: Array<{ seq: number; text: string; at: string; actor?: string; delivered: boolean }> }>; sendInput(stage: StageTask, text: string, actor: string): Promise<number> };
   /** Agent 的执行引擎（阶段活动按它选择解析器，大厅 L6）；缺省时按 Claude Code 解析 */
   engineOf?: (agentId: string) => AgentEngine | undefined;
   /** 立即执行某项目的一轮 Issue 收录；未提供时同步接口返回 404 */
@@ -566,12 +568,29 @@ export function createTaskCenterHandler(deps: TaskCenterApiDeps): RequestListene
       if (!stage) throw new HttpError(404, `阶段不存在: ${activity[1]}`);
       const log = await deps.readLog?.(stage, parseSeq(url.searchParams.get('attempt')));
       const engine = (stage.agentId && deps.engineOf?.(stage.agentId)) || 'claude-code';
+      const attempt = log?.attempt ?? stage.attempts;
+      // 运行中输入只对最新一次尝试有意义；接管的其余部分（工具审批、打断、交还）仍随 PC-07 后续
+      const live = attempt === stage.attempts && deps.liveInput ? await deps.liveInput.liveState(stage) : undefined;
       return send(res, 200, {
-        stageId: stage.id, stageKey: stage.stageKey, attempt: log?.attempt ?? stage.attempts, ...(stage.agentId ? { agentId: stage.agentId } : {}), engine,
-        running: stage.status === 'claimed' && (log?.attempt ?? stage.attempts) === stage.attempts,
+        stageId: stage.id, stageKey: stage.stageKey, attempt, ...(stage.agentId ? { agentId: stage.agentId } : {}), engine,
+        running: stage.status === 'claimed' && attempt === stage.attempts,
         steps: log ? parseActivity(engine, log.text.length > MAX_LOG_CHARS ? log.text.slice(-MAX_LOG_CHARS) : log.text) : [],
+        input: { available: Boolean(live?.available), ...(live?.available ? {} : { reason: live?.reason ?? '核心没有打开运行中输入（worker.liveInput）' }), sent: live?.inputs ?? [] },
         takeover: { available: false, reason: TAKEOVER_UNAVAILABLE },
       });
+    }
+    const input = /^\/api\/v1\/stages\/([^/]+)\/input$/.exec(path);
+    if (input && method === 'POST') {
+      const stage = store.getStageTask(decodeURIComponent(input[1]));
+      if (!stage) throw new HttpError(404, `阶段不存在: ${input[1]}`);
+      if (!deps.liveInput) throw new HttpError(409, '核心没有打开运行中输入（worker.liveInput）');
+      const parsed = StageInputSchema.safeParse(await readJson(req));
+      if (!parsed.success) throw new HttpError(400, parsed.error.issues[0]?.message ?? '请求无效');
+      let seq: number;
+      try { seq = await deps.liveInput.sendInput(stage, parsed.data.body, ADMIN_ACTOR); }
+      catch (error) { throw new HttpError(409, (error as Error).message); }
+      store.recordStageInput(stage, seq, parsed.data.body, ADMIN_ACTOR);
+      return send(res, 202, { seq });
     }
 
     const agentOptions = /^\/api\/v1\/projects\/([^/]+)\/agent-options$/.exec(path);

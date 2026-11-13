@@ -223,6 +223,7 @@ const server = createTaskCenterServer({
   corsOrigins: config.listen.corsOrigins,
   readLog: (stage, attempt) => readStageLog(config.dataDir, stage, attempt),
   engineOf: agentId => agents.get(agentId)?.engine,
+  ...(localCli instanceof DockerStageExecutor ? { liveInput: localCli } : {}),
   ...(remote ? { machines: { store: machines, remote, entryUrl: workerEntryUrl(config.workerEntry!), onRevoke: id => workerEntry?.dropMachine(id) } } : {}),
 }, config.listen.tls);
 /** Worker 入口：远端机器的守护进程只连这个端口（D24） */

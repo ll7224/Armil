@@ -27,6 +27,7 @@ export type HistoryEvent =
   | { seq: number; createdAt: string; type: 'work_item.instruction'; payload: { instruction: WorkItemInstruction } }
   | { seq: number; createdAt: string; type: 'work_item.relation'; payload: { relation: WorkItemRelation } }
   | { seq: number; createdAt: string; type: 'policy_action.updated'; payload: { action: PolicyAction } }
+  | { seq: number; createdAt: string; type: 'stage_task.input'; payload: { workItemId: string; stageId: string; attempt: number; inputSeq: number; body: string; actor: string } }
   | { seq: number; createdAt: string; type: 'stage_task.stale_result'; payload: { workItemId: string; stageId: string; attempt: number; outcome: 'completed' | 'failed' | 'needs_attention' | 'rework' | 'released'; detail?: string } };
 
 /**
@@ -259,6 +260,12 @@ export function buildTimeline(events: HistoryEvent[]): TimelineEntry[] {
         if (action.status === 'scheduled') push(event, { actor: '总管', tone: 'quiet', text: `按规则「${rule}」准备代办：${what}（到期前可撤销）`, detail: action.conditions.join('\n') });
         else if (action.status === 'revoked') push(event, { actor: person(action.decidedBy), tone: 'human', text: `撤销了规则「${rule}」的代办${action.reason ? `：${action.reason}` : ''}` });
         else if (action.status === 'skipped') push(event, { actor: '总管', tone: 'quiet', text: `规则「${rule}」没有代办：${action.reason ?? '条件不再满足'}` });
+        break;
+      }
+      case 'stage_task.input': {
+        // 运行中输入（PC-07 第一片）：人在执行中补充的消息；是否送达看旁观视图
+        const stage = stages.get(event.payload.stageId);
+        push(event, { actor: person(event.payload.actor), tone: 'human', text: `在${stage ? `${stageName(stage)}` : ''}第 ${event.payload.attempt} 次执行中补充：${event.payload.body.replace(/\s+/g, ' ').slice(0, 60)}${event.payload.body.length > 60 ? '…' : ''}`, detail: event.payload.body });
         break;
       }
       case 'stage_task.stale_result': {

@@ -55,6 +55,8 @@ export class CoreClient {
   /** 协调的运行状态（PC-05）：是否暂停、正在处理、排队与失败的输入 */
   /** 执行中的 Agent 在做什么（大厅 L6 的第一步：旁观） */
   stageActivity(stageId:string,attempt?:number): Promise<import('./types.js').StageActivity> { return this.request(`/api/v1/stages/${encodeURIComponent(stageId)}/activity${attempt?`?attempt=${attempt}`:''}`); }
+  /** 给执行中的 Agent 补充一条消息（PC-07 第一片）；不能补充时核心以 409 说明原因 */
+  sendStageInput(stageId:string,body:string): Promise<{seq:number}> { return this.request(`/api/v1/stages/${encodeURIComponent(stageId)}/input`,{method:'POST',body:JSON.stringify({body})}); }
   /** 审批规则（大厅 L7）：规则表、各项目开关与最近的代办 */
   policies(): Promise<import('./types.js').Policies> { return this.request('/api/v1/policies'); }
   setPolicy(projectId:string,rule:string,enabled:boolean): Promise<unknown> { return this.request('/api/v1/policies',{method:'PUT',body:JSON.stringify({projectId,rule,enabled})}); }

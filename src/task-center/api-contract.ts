@@ -570,7 +570,9 @@ export const StageLogSchema = z.object({
 /** 轮换后返回的新管理员令牌 */
 export const TokenSchema = z.object({ token: z.string() }).meta({ id: 'Token' });
 
-/** SSE 事件：payload 为变更后的完整实体；stage_task.updated 按「有则更新、无则插入」处理 */
+/** 给执行中的 Agent 补充一条消息（PC-07 第一片） */
+export const StageInputSchema = z.object({ body: z.string().trim().min(1).max(8000) }).strict().meta({ id: 'StageInput' });
+
 /** 执行中的 Agent 在做什么（大厅 L6 的第一步：旁观） */
 export const StageActivitySchema = z.object({
   stageId: z.string(), stageKey: z.string(), attempt: z.number().int(), agentId: z.string().optional(), engine: z.string(),
@@ -581,7 +583,10 @@ export const StageActivitySchema = z.object({
     z.object({ kind: z.literal('result'), text: z.string() }),
     z.object({ kind: z.literal('error'), text: z.string() }),
   ])),
-  takeover: z.object({ available: z.boolean(), reason: z.string() }).describe('运行中输入、工具审批与接管；PC-07 之前不可用'),
+  input: z.object({ available: z.boolean(), reason: z.string().optional(),
+    sent: z.array(z.object({ seq: z.number().int(), text: z.string(), at: z.string(), actor: z.string().optional(), delivered: z.boolean() })) })
+    .optional().describe('运行中输入（PC-07 第一片）：能否补充消息、不能时的原因，以及补充过的消息与是否已送达'),
+  takeover: z.object({ available: z.boolean(), reason: z.string() }).describe('工具审批、打断与接管 / 交还；PC-07 后续提供'),
 }).meta({ id: 'StageActivity' });
 
 /** 审批规则的一条代办（大厅 L7）：命中的条件、证据快照，以及登记 / 执行 / 撤销 / 跳过 */
@@ -609,6 +614,7 @@ export const PoliciesSchema = z.object({
   actions: z.array(PolicyActionSchema),
 }).meta({ id: 'Policies' });
 
+/** SSE 事件：payload 为变更后的完整实体；stage_task.updated 按「有则更新、无则插入」处理 */
 export const TaskEventSchema = z.discriminatedUnion('type', [
   z.object({ seq:z.number().int(), type:z.literal('coordination.updated'), createdAt:z.string(), payload:z.object({conversationId:z.string()}) }),
   z.object({ seq: z.number().int(), type: z.literal('work_item.created'), createdAt: z.string(), payload: z.object({ workItem: WorkItemSchema, stages: z.array(StageTaskSchema) }) }),
@@ -640,6 +646,9 @@ export const TaskEventSchema = z.discriminatedUnion('type', [
     projectId: z.string(), workItemId: z.string().optional(), stageId: z.string(), attempt: z.number().int(),
     costUsd: z.number(), tokens: z.number().int(), unpricedCalls: z.number().int(), reason: z.string() })
     .describe('执行异常提醒（D21）：单次尝试的用量超过阈值；只提醒，不中止执行') }),
+  z.object({ seq: z.number().int(), type: z.literal('stage_task.input'), createdAt: z.string(), payload: z.object({
+    workItemId: z.string(), stageId: z.string(), attempt: z.number().int(), inputSeq: z.number().int(), body: z.string(), actor: z.string() })
+    .describe('人在执行中补充的消息（PC-07 第一片）：写进了这次尝试的控制目录，送达见阶段活动的 input.sent') }),
   z.object({ seq: z.number().int(), type: z.literal('policy_action.updated'), createdAt: z.string(), payload: z.object({ action: PolicyActionSchema })
     .describe('审批规则的代办（大厅 L7）：登记待执行、执行、撤销或跳过') }),
   z.object({ seq: z.number().int(), type: z.literal('attempt.machine'), createdAt: z.string(), payload: z.object({
@@ -772,7 +781,7 @@ const errors = {
   401: { description: '缺少或无效的管理员令牌', ...json('Error') },
 };
 
-const REQUEST_SCHEMAS = new Set<z.ZodType>([PolicySetSchema, CoordinationPostSchema, CoordinationCreateSchema,ProjectInspectionSchema,ProjectSuggestionsDecisionSchema,ProjectPlanDecisionSchema, ConnectionDiagnosticsSchema, DiscussionPostSchema, SetupChangeSchema, RepositoryCheckSchema, WorkItemControlSchema, WorkItemInstructionInputSchema, WorkItemInstructionDecisionSchema, WorkItemRelationInputSchema, WorkItemRelationDecisionSchema, WorkItemRelationRemoveSchema, NewWorkItemSchema, EscalationDecisionSchema, GateDecisionSchema, ClarificationAnswerSchema, CandidateDecisionSchema, ThresholdConfirmSchema, MachineSettingsSchema, WorkItemArchiveSchema]);
+const REQUEST_SCHEMAS = new Set<z.ZodType>([StageInputSchema, PolicySetSchema, CoordinationPostSchema, CoordinationCreateSchema,ProjectInspectionSchema,ProjectSuggestionsDecisionSchema,ProjectPlanDecisionSchema, ConnectionDiagnosticsSchema, DiscussionPostSchema, SetupChangeSchema, RepositoryCheckSchema, WorkItemControlSchema, WorkItemInstructionInputSchema, WorkItemInstructionDecisionSchema, WorkItemRelationInputSchema, WorkItemRelationDecisionSchema, WorkItemRelationRemoveSchema, NewWorkItemSchema, EscalationDecisionSchema, GateDecisionSchema, ClarificationAnswerSchema, CandidateDecisionSchema, ThresholdConfirmSchema, MachineSettingsSchema, WorkItemArchiveSchema]);
 
 function componentSchemas(): Record<string, unknown> {
   // Requests are described as clients send them (defaults optional), responses as the core returns them.
@@ -856,6 +865,9 @@ export function buildOpenApiDocument(version: string): Record<string, unknown> {
       '/api/v1/stages/{id}/activity': { get: { summary: '执行中的 Agent 在做什么：这次尝试的日志按引擎解析成按时间排列的步骤（说的话、工具调用与成败、结论）；只读，接管随 PC-07',
         parameters: [{ name: 'id', in: 'path', required: true, schema: { type: 'string' } }, { name: 'attempt', in: 'query', required: false, schema: { type: 'integer' } }],
         responses: { 200: { description: '活动', ...json('StageActivity') }, 401: errors[401], 404: { description: '阶段不存在', ...json('Error') } } } },
+      '/api/v1/stages/{id}/input': { post: { summary: '给执行中的 Agent 补充一条消息（PC-07 第一片，只支持本机执行的 Claude Code 且须打开 worker.liveInput）：并入当前一轮，它做完当前这一步后看到',
+        parameters: [{ name: 'id', in: 'path', required: true, schema: { type: 'string' } }], requestBody: { required: true, ...json('StageInput') },
+        responses: { 202: { description: '已写进控制目录（送达见阶段活动）' }, ...errors, 409: { description: '这次执行不能补充消息，原因见 error', ...json('Error') } } } },
       '/api/v1/policies': {
         get: { summary: '审批规则（总管代办）：规则表、各项目开关与最近 100 条代办', responses: { 200: { description: '审批规则', ...json('Policies') }, 401: errors[401] } },
         put: { summary: '打开或关闭某个项目的一条规则；锁定的类别不能打开；关闭时撤销这条规则还没执行的代办', requestBody: { required: true, ...json('PolicySet') },

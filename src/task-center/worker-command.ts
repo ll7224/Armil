@@ -6,6 +6,7 @@
  * 而是显式声明权限（Claude Code 的 dontAsk + 工具白名单、Codex 的沙箱模式、Gemini CLI 的非交互默认拒绝 + 镜像内的管理员策略白名单），
  * 执行边界由容器与核心代理共同保证。
  */
+import { CONTROL_MOUNT } from './live-input.js';
 import type { AgentConfig, TaskCenterConfig } from './config.js';
 import type { ModelAccess } from './executor.js';
 import { GATEWAY_EGRESS_PORT, GATEWAY_MODEL_PORT } from './gateway.js';
@@ -102,7 +103,20 @@ export function workerCommand(
   prompt: string,
   worker: TaskCenterConfig['worker'],
   openaiBaseUrl: string,
+  live = false,
 ): string[] {
+  if (agent.engine === 'claude-code' && live) {
+    // 运行中输入（PC-07）：由 agent-os-relay 启动，stdin 改为 stream-json 输入；提示词作为第 1 条输入写进控制目录，
+    // 人补充的消息并入当前一轮。其余参数与非交互时相同：dontAsk + 白名单，不跳过权限检查
+    return [
+      'agent-os-relay', CONTROL_MOUNT, '--',
+      'claude', '-p', '--input-format', 'stream-json',
+      '--output-format', 'stream-json', '--verbose',
+      '--model', agent.model,
+      '--permission-mode', 'dontAsk',
+      '--allowedTools', ...worker.claudeAllowedTools,
+    ];
+  }
   if (agent.engine === 'claude-code') {
     return [
       'claude', '-p', prompt,
