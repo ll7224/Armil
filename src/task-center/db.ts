@@ -1113,6 +1113,13 @@ export const MIGRATIONS: ReadonlyArray<{ version: number; sql: string }> = [
       CREATE INDEX policy_actions_status ON policy_actions (status, execute_at);
       CREATE INDEX policy_actions_work_item ON policy_actions (work_item_id, created_at);
   ` },
+  // PC-07 第二片：人直接接管一次执行。只对接管时的那次尝试有效（takeover_attempt = attempts 且仍在执行）；
+  // 交还时清空。不改控制版本：接管的尝试仍是当前尝试，它交还后的结论照常推进
+  { version: 42, sql: `
+      ALTER TABLE stage_tasks ADD COLUMN takeover_by TEXT;
+      ALTER TABLE stage_tasks ADD COLUMN takeover_at TEXT;
+      ALTER TABLE stage_tasks ADD COLUMN takeover_attempt INTEGER;
+  ` },
 ];
 
 /** 当前代码期望的结构版本 */

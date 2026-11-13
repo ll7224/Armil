@@ -36,7 +36,7 @@ import { archivableIn, splitArchived } from '../archive.js';
 import { isGitlabUrl, modelRefOptions, setupList, setupSheet, suggestProviderName, type SetupKind } from './setup.js';
 import { ENGINE_PROVIDER, PROVIDER_ENGINE, SMALL_MODEL_ENGINES, type CliEngine } from '../engines.js';
 import { discussionLog, discussionSection, talkEntry, talkSheet } from './discussion.js';
-import { watchableStage, watchEntry, watchInputNote, watchLogHtml, watchSheet } from './activity.js';
+import { watchableStage, watchBannerHtml, watchEntry, watchInputNote, watchLogHtml, watchPlaceholder, watchSheet, type WatchControlState } from './activity.js';
 import {projectPlans} from './project-plans.js';
 import {inspectionForm,projectSuggestions} from './project-inspection.js';
 import { ConversationEditors, mergeDiscussionSnapshot, replyState, upsertMessage } from '../discussion.js';
@@ -97,6 +97,8 @@ export class App {
   /** 旁观视图的数据（按任务）与执行中的定时刷新 */
   private activity = new Map<string, { data?: StageActivity; error?: string }>();
   private watchTimer?: ReturnType<typeof setInterval>;
+  /** 旁观视图横幅上接管操作的界面状态（PC-07）：只对这一个阶段有效，换了阶段就不再显示 */
+  private watchControl?: WatchControlState & { stageId: string };
   /** 审批规则（L7）：规则表、各项目开关与最近的代办；旧核心没有时为空 */
   private policies?: Policies;
   private policiesError?: string;
@@ -418,6 +420,21 @@ export class App {
     try{await this.client.sendStageInput(stageId,body);if(textarea.value.trim()===body)textarea.value='';}
     catch(failure){error.textContent=`没有发出：${(failure as Error).message}`;error.hidden=false;}
     delete form.dataset.sending;
+    await this.loadActivity(id);
+  }
+
+  /**
+   * 接管 / 打断这一步 / 交还总管（PC-07 第二片）：结果以重读的活动为准，失败把原因写在横幅上。
+   * 偃师断线或关掉抽屉都不会交还：接管一直保持到你点「确认交还」。
+   */
+  private async controlStage(action: 'takeover' | 'interrupt' | 'handback'): Promise<void> {
+    const id = this.selection?.kind === 'watch' ? this.selection.id : undefined;
+    const stageId = id ? this.activity.get(id)?.data?.stageId : undefined;
+    if (!id || !stageId || this.watchControl?.busy) return;
+    this.watchControl = { stageId, busy: true, confirmHandback: action === 'handback' };
+    this.renderPane();
+    try { await this.client.stageTakeover(stageId, action); this.watchControl = undefined; }
+    catch (error) { this.watchControl = { stageId, error: `没有${{ takeover: '接管', interrupt: '打断', handback: '交还' }[action]}：${(error as Error).message}` }; }
     await this.loadActivity(id);
   }
 
@@ -817,14 +834,18 @@ export class App {
       const keep = scroller.scrollTop;
       const same = scroll.querySelector<HTMLElement>('[data-watch-sheet]')?.dataset.watchSheet === id;
       const form = scroll.querySelector<HTMLFormElement>('[data-watch-input]');
-      // 已经画过且仍是同一次执行：只换过程与说明，保留输入框里正在写的内容
+      const control = this.watchControl && this.watchControl.stageId === cached?.data?.stageId ? this.watchControl : undefined;
+      // 已经画过且仍是同一次执行：只换横幅、过程与说明，保留输入框里正在写的内容
       if (same && form && form.dataset.watchInput === (cached?.data?.stageId ?? '')) {
+        scroll.querySelector<HTMLElement>('[data-watch-banner]')!.outerHTML = watchBannerHtml(id, cached?.data, control);
         scroll.querySelector<HTMLElement>('[data-watch-log]')!.innerHTML = watchLogHtml(cached?.data, cached?.error);
         scroll.querySelector<HTMLElement>('[data-watch-note]')!.innerHTML = watchInputNote(cached?.data);
         const open = Boolean(cached?.data?.input?.available);
-        form.querySelector('textarea')!.disabled = !open;
+        const textarea = form.querySelector('textarea')!;
+        textarea.disabled = !open;
+        textarea.placeholder = watchPlaceholder(cached?.data);
         if (!form.dataset.sending) form.querySelector<HTMLButtonElement>('button[type=submit]')!.disabled = !open;
-      } else scroll.innerHTML = watchSheet(id, title, cached?.data, cached?.error);
+      } else scroll.innerHTML = watchSheet(id, title, cached?.data, cached?.error, control);
       scroller.scrollTop = same && !follow ? keep : scroller.scrollHeight;
       this.renderPlate(); return;
     }
@@ -1342,6 +1363,16 @@ export class App {
     // 直接和它对话（大厅 L5）：进入、回到任务详情、交还总管、打断这一步
     const watchOpen = hit('[data-watch]');
     if (watchOpen) return this.select({ kind: 'watch', id: watchOpen.dataset.watch! });
+    // 直接接管（PC-07 第二片）：接管、打断这一步、交还总管（先在界面里确认一次）
+    if (hit('[data-watch-takeover]')) return this.controlStage('takeover');
+    if (hit('[data-watch-interrupt]')) return this.controlStage('interrupt');
+    if (hit('[data-watch-handback-confirm]')) return this.controlStage('handback');
+    const handback = hit('[data-watch-handback]'), cancelHandback = hit('[data-watch-handback-cancel]');
+    if (handback || cancelHandback) {
+      const stageId = this.selection?.kind === 'watch' ? this.activity.get(this.selection.id)?.data?.stageId : undefined;
+      if (stageId) this.watchControl = { stageId, confirmHandback: Boolean(handback) };
+      return this.renderPane();
+    }
     const talkOpen = hit('[data-talk]');
     if (talkOpen) return this.select({ kind: 'talk', id: talkOpen.dataset.talk! });
     if (hit('[data-open-discussion]')) { const id = this.taskId(); if (id) return this.select({ kind: 'talk', id }); return; }

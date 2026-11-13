@@ -553,9 +553,16 @@ export class TaskScheduler {
     /** 续租失败（认领已被他人接管）后为 true，此后结果一律丢弃 */
     let leaseLost = false;
     let lastRenew = Date.now();
+    let lastTick = lastRenew;
     // 看门狗：先判静默超时与总时长，都正常才续租——「仍有输出才续租」
     const watchdog = setInterval(() => {
       const now = Date.now();
+      // 有人直接接管（PC-07）：等人说话不算卡死，接管的时长也不计入单次执行上限；续租照常
+      if (this.store.getStageTask(stage.id)?.takeover) {
+        run.lastActivity = now;
+        run.startedAt += now - lastTick;
+      }
+      lastTick = now;
       if (now - run.lastActivity > silentTimeoutMs) {
         run.silentReason = `静默超时：连续 ${formatDuration(silentTimeoutMs)} 没有任何输出，已中止`;
         abort.abort(stop('silent', run.silentReason));

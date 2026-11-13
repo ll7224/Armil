@@ -17,8 +17,8 @@ export type ActivityStep =
   | { kind: 'result'; text: string }
   | { kind: 'error'; text: string };
 
-/** 接管的可用性：PC-07 之前一律不可用，并写明原因 */
-export const TAKEOVER_UNAVAILABLE = '工具审批、打断这一步与接管 / 交还随 PC-07（#148）后续提供；需要改变方向时给任务追加执行要求或交给总管';
+/** 核心没有运行中输入通道时，接管不可用的原因（PC-07 只支持本机 Docker 执行的 Claude Code） */
+export const TAKEOVER_UNAVAILABLE = '接管只支持本机 Docker 执行的 Claude Code，且需要核心打开运行中输入（worker.liveInput）；需要改变方向时给任务追加执行要求或交给总管';
 
 /** 单条文字最多保留的字数：完整内容在原始日志里 */
 const MAX_TEXT = 4000;

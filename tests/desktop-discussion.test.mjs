@@ -152,13 +152,13 @@ test('watching with live input on: the input is enabled, says when it lands, and
   const { watchSheet, watchLogHtml, watchInputNote } = await import('../desktop/src/ui/activity.ts');
   const { buildTimeline } = await import('../desktop/src/timeline.ts');
   const activity = { stageId: 'd', stageKey: 'develop', attempt: 1, agentId: 'coder', engine: 'claude-code', running: true, steps: [],
-    takeover: { available: false, reason: '工具审批、打断这一步与接管 / 交还随 PC-07（#148）后续提供' },
+    takeover: { available: true },
     input: { available: true, sent: [{ seq: 2, text: '顺便补 <测试>', at: T(1), actor: 'admin', delivered: true }, { seq: 3, text: '用中文注释', at: T(2), actor: 'admin', delivered: false }] } };
   const html = watchSheet('w1', '加 HEAD', activity);
   assert.match(html, /data-watch-input="d"/);
   assert.match(html, /<textarea name="input"[^>]*placeholder="补充给 coder 的话[^"]*"><\/textarea>/);
   assert.doesNotMatch(html, /<textarea[^>]* disabled/);
-  assert.match(watchInputNote(activity), /^coder 做完当前这一步后会看到。工具审批/);
+  assert.match(watchInputNote(activity), /^coder 做完当前这一步后会看到。接管后还可以打断这一步/);
   assert.match(watchLogHtml(activity), /已送达<\/span><div class="prose">顺便补 &lt;测试&gt;[\s\S]*等待送达<\/span><div class="prose">用中文注释/);
   const closed = { ...activity, input: { available: false, reason: '这次执行已经给出结论或已结束，补充的消息不会再送达', sent: [] } };
   assert.equal(watchInputNote(closed), '这次执行已经给出结论或已结束，补充的消息不会再送达');
@@ -171,4 +171,45 @@ test('watching with live input on: the input is enabled, says when it lands, and
     { seq: 2, createdAt: T(1), type: 'stage_task.input', payload: { workItemId: 'w1', stageId: 'd', attempt: 1, inputSeq: 2, body: '顺便补一条 HEAD 的测试', actor: 'admin' } },
   ]);
   assert.deepEqual(entries.filter(e => e.seq === 2).map(e => [e.actor, e.tone, e.text]), [['你', 'human', '在研发第 1 次执行中补充：顺便补一条 HEAD 的测试']]);
+});
+
+test('taking over an executing agent: the banner offers takeover, then interrupt and a confirmed hand-back; the timeline records each step', async () => {
+  const { watchBannerHtml, watchInputNote, watchPlaceholder } = await import('../desktop/src/ui/activity.ts');
+  const { buildTimeline } = await import('../desktop/src/timeline.ts');
+  const activity = { stageId: 'd', stageKey: 'develop', attempt: 1, agentId: 'coder', engine: 'claude-code', running: true, steps: [],
+    takeover: { available: true }, input: { available: true, sent: [] } };
+  const watching = watchBannerHtml('w1', activity);
+  assert.match(watching, /你在旁观 coder 执行研发（第 1 次，进行中）。<button[^>]*data-watch-takeover>接管<\/button>/);
+  assert.doesNotMatch(watching, /data-watch-interrupt|data-watch-handback/);
+  assert.doesNotMatch(watchBannerHtml('w1', { ...activity, takeover: { available: false, reason: '只支持本机' } }), /data-watch-takeover/, 'no takeover button when the core cannot take over');
+
+  const held = { ...activity, takeover: { available: true, by: 'admin', at: T(1) } };
+  const banner = watchBannerHtml('w1', held);
+  assert.match(banner, /你在直接和 coder 对话，总管只旁观。<button[^>]*data-watch-interrupt>打断这一步<\/button><button[^>]*data-watch-handback>交还总管/);
+  assert.doesNotMatch(banner, /data-talk-return/, 'while you hold it, handing back is the way out, not handing a message to the coordinator');
+  assert.doesNotMatch(watchBannerHtml('w1', { ...held, running: false }), /data-watch-interrupt/, 'nothing to interrupt once it stopped running');
+  const confirming = watchBannerHtml('w1', held, { confirmHandback: true });
+  assert.match(confirming, /交还后它做完手上这一轮就结束这次执行[\s\S]*data-watch-handback-confirm>确认交还[\s\S]*data-watch-handback-cancel>取消/);
+  assert.match(watchBannerHtml('w1', held, { busy: true }), /data-watch-interrupt disabled/);
+  assert.match(watchBannerHtml('w1', held, { error: '没有交还：分支历史被<改写>' }), /role="alert">没有交还：分支历史被&lt;改写&gt;/);
+  assert.match(watchInputNote(held), /打断这一步.*需要批准的命令仍按白名单处理/);
+  assert.equal(watchPlaceholder(held), '直接告诉 coder 接下来怎么做');
+
+  const stages = [{ id: 'd', workItemId: 'w1', seq: 0, stageKey: 'develop', capability: 'develop', status: 'claimed', attempts: 1, updatedAt: T(0) }];
+  const workItem = { id: 'w1', projectId: 'p', title: '加 HEAD', goal: 'g', status: 'running', template: 'development', createdAt: T(0), updatedAt: T(0) };
+  const step = (seq, payload) => ({ seq, createdAt: T(seq), type: 'stage_task.takeover', payload: { workItemId: 'w1', stageId: 'd', attempt: 1, actor: 'admin', ...payload } });
+  const entries = buildTimeline([
+    { seq: 1, createdAt: T(0), type: 'work_item.created', payload: { workItem, stages } },
+    step(2, { action: 'taken' }),
+    step(3, { action: 'interrupted', inputSeq: 4 }),
+    step(4, { action: 'handed_back', snapshot: { head: 'abcdef1234', commits: [{ sha: '1234567890', subject: '加 HEAD' }], modified: ['src/echo.ts'] } }),
+    step(5, { action: 'cancelled', reason: '这次执行刚好给出结论' }),
+  ]).filter(e => e.seq > 1);
+  assert.deepEqual(entries.map(e => [e.actor, e.text]), [
+    ['你', '直接接管了研发第 1 次执行，总管只旁观'],
+    ['你', '打断了研发第 1 次执行的当前这一步'],
+    ['你', '把研发第 1 次执行交还总管：1 个新提交、1 个未提交的文件（头提交 abcdef1）'],
+    ['核心', '接管研发第 1 次执行没有生效：这次执行刚好给出结论'],
+  ]);
+  assert.equal(entries[2].detail, '1234567 加 HEAD\n未提交：src/echo.ts');
 });

@@ -35,6 +35,7 @@ PC-07 要让人从偃师进入执行会话、接手后再交还协调器。动�
   - 按 Agent SDK 的做法，先发 `{"type":"control_request","request":{"subtype":"initialize"}}`，并加 `--permission-prompt-tool stdio`，CLI 就会发 `can_use_tool`（带命令与建议的规则），一直等宿主回答。拒绝时，拒绝说明作为工具结果交给模型；允许时，命令照常执行。
   - `sleep` / `echo` 这类只读命令在 default 模式下自动放行，不会问。
 - **中断**（E6）：`interrupt` 控制请求让正在跑的工具被拒绝、这一轮以 `error_during_execution` 结束；同一进程里再发消息，会话继续。
+  - 2026-11-14 补充核实（Claude Code 2.1.314，同样用假模型、断网）：不发 `initialize`、或到打断前才发，`interrupt` 一样生效。日志里先出现带同一 `request_id` 的 `control_response`，紧接着是 `is_error: true`、`subtype: error_during_execution` 的 `result`。被打断后不再发消息、直接关闭 stdin，CLI 以退出码 1 结束；再发一条消息并完成一轮后关闭，退出码为 0。第二片据此用 `request_id` 认出被打断的一轮，交还时如果最后一轮是被打断的，转待人处理而不是失败。
 - 不采用：`--bg` / `claude attach`（终端界面，只能在同一环境里接上）、`--remote-control`（连厂商的服务，绕过核心代理）。
 
 ### Codex

@@ -57,6 +57,8 @@ export class CoreClient {
   stageActivity(stageId:string,attempt?:number): Promise<import('./types.js').StageActivity> { return this.request(`/api/v1/stages/${encodeURIComponent(stageId)}/activity${attempt?`?attempt=${attempt}`:''}`); }
   /** 给执行中的 Agent 补充一条消息（PC-07 第一片）；不能补充时核心以 409 说明原因 */
   sendStageInput(stageId:string,body:string): Promise<{seq:number}> { return this.request(`/api/v1/stages/${encodeURIComponent(stageId)}/input`,{method:'POST',body:JSON.stringify({body})}); }
+  /** 直接接管 / 打断这一步 / 交还总管（PC-07 第二片）；不能时核心以 409 说明原因 */
+  stageTakeover(stageId:string,action:'takeover'|'interrupt'|'handback'): Promise<unknown> { return this.request(`/api/v1/stages/${encodeURIComponent(stageId)}/${action}`,{method:'POST'}); }
   /** 审批规则（大厅 L7）：规则表、各项目开关与最近的代办 */
   policies(): Promise<import('./types.js').Policies> { return this.request('/api/v1/policies'); }
   setPolicy(projectId:string,rule:string,enabled:boolean): Promise<unknown> { return this.request('/api/v1/policies',{method:'PUT',body:JSON.stringify({projectId,rule,enabled})}); }

@@ -11,7 +11,7 @@
  * 核心停机时只断开日志跟随、不停容器；重启后按尝试记录找回容器：仍在运行则接回，已退出则回填结果。
  */
 import { createWriteStream, existsSync, realpathSync } from 'node:fs';
-import { AttemptInbox, claudeUserLine, CONTROL_MOUNT } from './live-input.js';
+import { AttemptInbox, claudeInterruptLine, claudeUserLine, CONTROL_MOUNT, TurnTracker } from './live-input.js';
 import { mkdir, readFile, writeFile } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 import { createInterface } from 'node:readline';
@@ -35,7 +35,7 @@ import {
   type StageResult,
 } from './executor.js';
 import { GitWorkspaces, type AttemptWorkspace, type WorktreeCommit } from './git-workspace.js';
-import type { StageTask } from './store.js';
+import type { StageTask, TakeoverSnapshot } from './store.js';
 import { READ_ONLY_WORKER_PROMPT_SUFFIX, VERIFY_WORKER_PROMPT_SUFFIX, WORKER_PROMPT_SUFFIX, workerCommand, workerEnv } from './worker-command.js';
 
 /**
@@ -162,22 +162,31 @@ export function logLine(stream: 'stdout' | 'stderr', text: string): string {
 /**
  * 按引擎解析容器日志：stdout 行交给 CLI 事件解析，返回最后一次 result 的总结与 CLI 报告的错误。
  * 本机跟随日志与远端上传的日志共用。
+ * @param turns 运行中输入的 Claude Code 是多轮会话（PC-07）：每一轮结束时回调；被人打断的那一轮不算错误，
+ *   之后成功的一轮清掉之前的错误，interrupted() 说明最后一轮是否被打断
  */
-export function logParser(engine: AgentEngine, onEvent?: (event: CliEvent) => void): { line(stream: 'stdout' | 'stderr', text: string): void; answer(): string; cliError(): string | undefined } {
+export function logParser(engine: AgentEngine, onEvent?: (event: CliEvent) => void, turns?: { onTurnEnd?: (turn: { ok: boolean; interrupted: boolean }) => void }): {
+  line(stream: 'stdout' | 'stderr', text: string): void; answer(): string; cliError(): string | undefined; interrupted(): boolean;
+} {
   const parse = parserFor(engine);
+  const tracker = turns ? new TurnTracker() : undefined;
   let answer = '';
   let cliError: string | undefined;
   return {
     line(stream, text) {
       if (stream !== 'stdout') return;
+      const turn = tracker?.line(text);
       for (const event of parse(text)) {
         onEvent?.(event);
         if (event.type === 'result' && event.answer) answer = event.answer;
-        if (event.type === 'error') cliError = event.message;
+        if (event.type === 'error' && !turn?.interrupted) cliError = event.message;
       }
+      if (turn?.ok) cliError = undefined;
+      if (turn) turns?.onTurnEnd?.(turn);
     },
     answer: () => answer,
     cliError: () => cliError,
+    interrupted: () => tracker?.interrupted() ?? false,
   };
 }
 
@@ -301,7 +310,7 @@ export class DockerStageExecutor implements StageExecutor {
   }
 
   /**
-   * 运行中输入的状态（PC-07 第一片）：这次尝试能否补充消息、不能时的原因，以及人补充过的消息与送达情况。
+   * 运行中输入的状态（PC-07）：这次尝试能否补充消息（也就是能否接管）、不能时的原因，以及人补充过的消息与送达情况。
    */
   async liveState(stage: StageTask): Promise<{ available: boolean; reason?: string; inputs: ReturnType<AttemptInbox['inputs']> }> {
     const record = await this.loadRecord(stage);
@@ -316,10 +325,51 @@ export class DockerStageExecutor implements StageExecutor {
    * @returns 这条输入的序号
    */
   async sendInput(stage: StageTask, text: string, actor: string): Promise<number> {
+    return (await this.openInbox(stage)).send(claudeUserLine(text), { actor, text });
+  }
+
+  /**
+   * 人直接接管这次执行（PC-07 第二片）：之后每一轮结束都不关闭输入、等人说话，直到交还。
+   * 与运行中输入同一条通道，所以条件相同：本机 Docker 执行的 Claude Code，且输入还开着。
+   */
+  async takeOver(stage: StageTask, actor: string): Promise<void> {
+    (await this.openInbox(stage)).markTakenOver(actor);
+  }
+
+  /**
+   * 打断当前这一步：正在跑的工具被拒绝、这一轮结束，进程不退出，等接管的人再说话。只在接管期间可用。
+   * @returns 这条控制请求的输入序号
+   */
+  async interrupt(stage: StageTask, actor: string): Promise<number> {
+    const inbox = await this.openInbox(stage);
+    if (!inbox.takenOver()) throw new Error('只有接管之后才能打断这一步');
+    return inbox.send(claudeInterruptLine, { actor, kind: 'interrupt' });
+  }
+
+  /**
+   * 交还（PC-07 第二片）：先核对基线——这次尝试开始时的提交仍在分支历史里——再撤掉接管、关闭输入。
+   * CLI 做完手上这一轮（以及还没送达的消息）后正常退出，结论照常交给后续阶段。
+   * @returns 交还时的现场：头提交、新增的提交与未提交的已跟踪文件
+   * @throws 分支被改写（基线不在历史里）时拒绝交还，接管保持
+   */
+  async handBack(stage: StageTask): Promise<TakeoverSnapshot> {
+    const record = await this.loadRecord(stage);
+    if (!record?.controlDir) throw new Error('这次执行没有运行中输入，不能交还');
+    const { head, containsBase } = await this.workspaces.baseline(record.worktree, record.baseCommit);
+    if (!containsBase) throw new Error(`分支历史被改写，已不包含这次执行开始时的提交 ${record.baseCommit.slice(0, 8)}；不能直接交还，请停止任务后重新安排`);
+    const commits = await this.workspaces.commitsSince(record.worktree, record.baseCommit);
+    const modified = await this.workspaces.modifiedFiles(record.worktree);
+    const inbox = new AttemptInbox(record.controlDir);
+    inbox.releaseTakeover();
+    inbox.close();
+    return { head, commits, modified };
+  }
+
+  /** 这次尝试的控制目录，输入仍开着时才给出；否则按 liveState 的原因拒绝 */
+  private async openInbox(stage: StageTask): Promise<AttemptInbox> {
     const state = await this.liveState(stage);
     if (!state.available) throw new Error(state.reason ?? '这次执行不能补充消息');
-    const record = (await this.loadRecord(stage))!;
-    return new AttemptInbox(record.controlDir!).send(claudeUserLine(text), { actor, text });
+    return new AttemptInbox((await this.loadRecord(stage))!.controlDir!);
   }
 
   async previousAccessToken(stage: StageTask): Promise<string | undefined> {
@@ -336,9 +386,10 @@ export class DockerStageExecutor implements StageExecutor {
     const { signal, onEvent, onActivity } = execution;
     await mkdir(dirname(record.logPath), { recursive: true });
     const log = createWriteStream(record.logPath, { flags: 'w' });
-    // 运行中输入：CLI 给出结论后关闭 stdin，让它正常退出（之后再补充的输入不会送达，接口据此拒绝）
+    // 运行中输入：每一轮结束（成功或出错）时关闭 stdin，让 CLI 正常退出（之后再补充的输入不会送达，接口据此拒绝）；
+    // 有人接管时（PC-07）不关闭，等人说话，交还时再关闭
     const inbox = record.controlDir ? new AttemptInbox(record.controlDir) : undefined;
-    const parser = logParser(record.engine, event => { if (inbox && event.type === 'result') inbox.close(); onEvent?.(event); });
+    const parser = logParser(record.engine, onEvent, inbox ? { onTurnEnd: () => { if (!inbox.takenOver()) inbox.close(); } } : undefined);
 
     const proc = this.docker.followLogs(record.container);
     const onAbort = () => {
@@ -366,7 +417,7 @@ export class DockerStageExecutor implements StageExecutor {
     if (signal.aborted) throw new Error(isShutdown(signal) ? '核心停机，已脱离容器' : '执行已中止');
 
     const exitCode = await this.docker.wait(record.container);
-    return this.finish(record, exitCode, parser.answer(), parser.cliError());
+    return this.finish(record, exitCode, parser.answer(), parser.cliError(), parser.interrupted());
   }
 
   /** 读取已退出容器的完整日志并得出结果（核心重启后回填用） */
@@ -378,9 +429,10 @@ export class DockerStageExecutor implements StageExecutor {
   /**
    * 根据退出码得出阶段结果，并删除容器。
    * 成功时输出 = CLI 总结 + 本次尝试的提交列表（以及是否有未提交的改动）。
+   * @param interrupted 最后一轮被接管的人打断、之后没有再继续（CLI 因此以非零退出）：不算失败，转待人处理
    */
-  private async finish(record: AttemptRecord, exitCode: number, answer: string, cliError?: string): Promise<StageResult> {
-    if (exitCode !== 0 || cliError) {
+  private async finish(record: AttemptRecord, exitCode: number, answer: string, cliError?: string, interrupted = false): Promise<StageResult> {
+    if (!interrupted && (exitCode !== 0 || cliError)) {
       await this.docker.remove(record.container);
       throw new Error(`容器以退出码 ${exitCode} 结束${cliError ? `：${cliError}` : ''}（日志：${record.logPath}）`);
     }
@@ -388,7 +440,9 @@ export class DockerStageExecutor implements StageExecutor {
     const dirty = await this.workspaces.hasUncommittedChanges(record.worktree);
     const modified = await this.workspaces.modifiedFiles(record.worktree);
     await this.docker.remove(record.container);
-    return { output: attemptOutput({ answer, branch: record.branch, commits, dirty, recoveryPaths: record.recoveryPaths }), changes: { commits, modified } };
+    const output = attemptOutput({ answer, branch: record.branch, commits, dirty, recoveryPaths: record.recoveryPaths });
+    if (interrupted) return { output, changes: { commits, modified }, needsAttention: '接管期间最后一轮被打断后没有再继续，这次执行没有得出结论；请重试或停止任务' };
+    return { output, changes: { commits, modified } };
   }
 
   private recordPath(stage: Pick<StageTask, 'id' | 'attempts'>): string {

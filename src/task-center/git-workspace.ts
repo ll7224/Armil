@@ -151,6 +151,21 @@ export class GitWorkspaces {
   }
 
   /**
+   * 交还接管时核对基线（PC-07）：当前头提交，以及这次尝试开始时的提交是否仍在分支历史里（没有被 reset / rebase 改写）。
+   */
+  async baseline(worktree: string, baseCommit: string): Promise<{ head: string; containsBase: boolean }> {
+    const head = (await git(['rev-parse', 'HEAD'], worktree)).trim();
+    const containsBase = await new Promise<boolean>((resolve, reject) => {
+      execFile('git', ['merge-base', '--is-ancestor', baseCommit, 'HEAD'], { cwd: worktree }, (error, _stdout, stderr) => {
+        if (!error) resolve(true);
+        else if (error.code === 1) resolve(false);
+        else reject(new Error(`核对基线失败：${String(stderr).trim() || error.message}`));
+      });
+    });
+    return { head, containsBase };
+  }
+
+  /**
    * 工作项分支的交付范围（起点与当前提交）。
    * @returns 分支不存在（还没有 Worker 在这个工作项上执行过）时返回 undefined
    * @throws 分支存在但缺少起点记录时抛错
