@@ -18,7 +18,7 @@ export type ActivityStep =
   | { kind: 'error'; text: string };
 
 /** 接管的可用性：PC-07 之前一律不可用，并写明原因 */
-export const TAKEOVER_UNAVAILABLE = '运行中输入、工具审批、打断与接管随 PC-07（#148）提供；现在只能旁观，需要改变方向时给任务追加执行要求或交给总管';
+export const TAKEOVER_UNAVAILABLE = '工具审批、打断这一步与接管 / 交还随 PC-07（#148）后续提供；需要改变方向时给任务追加执行要求或交给总管';
 
 /** 单条文字最多保留的字数：完整内容在原始日志里 */
 const MAX_TEXT = 4000;

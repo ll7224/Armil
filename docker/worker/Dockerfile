@@ -25,6 +25,9 @@ RUN chmod 755 /etc/gemini-cli /etc/gemini-cli/policies \
 # 越界申请命令：Agent 需要白名单外的网络或其他越界操作时调用
 COPY --chmod=755 agent-os-escalate /usr/local/bin/agent-os-escalate
 
+# 运行中输入的转发进程（PC-07）：由它启动 CLI、按序号把核心写进控制目录的输入写进 CLI 的 stdin 并记回执
+COPY --chmod=755 agent-os-relay /usr/local/bin/agent-os-relay
+
 # 不在镜像里放任何凭证；模型请求一律走核心代理（环境变量在 docker run 时注入）
 ENV DISABLE_AUTOUPDATER=1 \
     CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1 \

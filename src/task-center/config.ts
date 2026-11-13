@@ -422,6 +422,12 @@ const TaskCenterConfigSchema = z.object({
     internalNetwork: z.string().min(1).default('agent-os-internal'),
     /** 网关容器名：同时接入内部网络与默认网络，只把模型代理与依赖代理两个端口转发到宿主机 */
     gatewayName: z.string().min(1).default('agent-os-gateway'),
+    /**
+     * 运行中输入（PC-07 / #148 第一片）：Claude Code Worker 改用双向的 stream-json 输入，由镜像里的 agent-os-relay 启动，
+     * 人可以在执行中补充消息（并入当前一轮）。默认关闭；打开前须重建 Worker 镜像（含 agent-os-relay）。
+     * 只对本机 Docker 执行的 Claude Code 生效；远端机器与其他引擎照旧。
+     */
+    liveInput: z.boolean().default(false),
     /** Claude Code 以 dontAsk 模式运行时允许的工具；不在列表里的工具一律拒绝，不使用跳过权限的参数 */
     claudeAllowedTools: z.array(z.string().min(1)).default(['Read', 'Edit', 'Write', 'Glob', 'Grep', 'Bash']),
     /** Codex 的沙箱模式；不使用 --dangerously-bypass-approvals-and-sandbox */

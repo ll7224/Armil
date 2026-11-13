@@ -589,6 +589,8 @@ export type TaskEvent =
   | { seq: number; type: 'work_item.instruction'; createdAt: string; payload: { instruction: WorkItemInstruction } }
   /** 任务关系有了变化（PC-03）：登记、批准 / 拒绝、结论固定、送达、采用、来源更新、移除 */
   | { seq: number; type: 'work_item.relation'; createdAt: string; payload: { relation: WorkItemRelation } }
+  /** 人在执行中补充的消息（PC-07 第一片）：写进了这次尝试的控制目录 */
+  | { seq: number; type: 'stage_task.input'; createdAt: string; payload: { workItemId: string; stageId: string; attempt: number; inputSeq: number; body: string; actor: string } }
   /** 审批规则的代办（大厅 L7）：登记待执行、执行、撤销或跳过 */
   | { seq: number; type: 'policy_action.updated'; createdAt: string; payload: { action: PolicyAction } }
   /** 被纠正取代的旧尝试迟到的结果：只留作历史证据，不推进工作项 */
@@ -985,7 +987,11 @@ export class TaskStore {
     return created;
   }
 
-  /** 协调数据与其 SSE 通知同事务提交；调用方只操作协调表。 */
+  /** 记下人在执行中补充的消息（PC-07）：只是记录，送达由转发进程的回执说明 */
+  recordStageInput(stage: StageTask, inputSeq: number, body: string, actor: string): void {
+    this.transaction(() => this.appendEvent('stage_task.input', { workItemId: stage.workItemId, stageId: stage.id, attempt: stage.attempts, inputSeq, body, actor }, new Date(this.now()).toISOString()));
+  }
+
   /**
    * 审批规则代办的变化（大厅 L7）：在一个事务里写 policy_actions 并追加 policy_action.updated 事件。
    * @param change 写入并返回变化后的代办；返回 undefined 时不追加事件
@@ -999,6 +1005,7 @@ export class TaskStore {
     return action;
   }
 
+  /** 协调数据与其 SSE 通知同事务提交；调用方只操作协调表。 */
   coordinationChange(conversationId: string, change: () => void): void {
     this.transaction(() => {
       change();

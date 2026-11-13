@@ -10,7 +10,8 @@
  *
  * 核心停机时只断开日志跟随、不停容器；重启后按尝试记录找回容器：仍在运行则接回，已退出则回填结果。
  */
-import { createWriteStream, existsSync } from 'node:fs';
+import { createWriteStream, existsSync, realpathSync } from 'node:fs';
+import { AttemptInbox, claudeUserLine, CONTROL_MOUNT } from './live-input.js';
 import { mkdir, readFile, writeFile } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 import { createInterface } from 'node:readline';
@@ -59,6 +60,8 @@ export interface AttemptRecord {
   accessToken: string;
   /** 不含 Key；接回时沿用该尝试启动时的连接，旧记录缺省为项目上游 */
   connection?: ModelRoute;
+  /** 运行中输入的控制目录（PC-07）；没有表示这次尝试不支持运行中输入 */
+  controlDir?: string;
 }
 
 export interface DockerExecutorOptions {
@@ -126,7 +129,7 @@ export function recoveryNote(recoveryPaths: string[] | undefined): string {
  * Worker 容器的环境变量与命令：环境里只有代理地址、临时令牌与固定模型的变量，经名为 gatewayName 的网关访问核心代理。
  * 本机与远端机器（D24）用同一份，保证两边的执行边界一致。
  */
-export function workerLaunch(execution: StageExecution, worker: TaskCenterConfig['worker'], gatewayName: string, commandFor: typeof workerCommand = workerCommand): { env: Record<string, string>; command: string[] } {
+export function workerLaunch(execution: StageExecution, worker: TaskCenterConfig['worker'], gatewayName: string, commandFor: typeof workerCommand = workerCommand, live = false): { env: Record<string, string>; command: string[]; prompt: string } {
   const { workItem, stage, agent, modelAccess } = execution;
   if (!modelAccess) throw new Error('Worker 需要经模型代理访问模型，但调度器未配置模型代理');
   if (agent.engine === 'gemini-cli' && !modelAccess.googleBaseUrl) throw new Error('Gemini CLI 需要经模型代理的 Gemini 入口访问模型，但调度器未配置该入口');
@@ -135,7 +138,7 @@ export function workerLaunch(execution: StageExecution, worker: TaskCenterConfig
   const suffix = stage.stageKey === 'product' ? READ_ONLY_WORKER_PROMPT_SUFFIX
     : isVerifyingStage(stage, workItem) ? VERIFY_WORKER_PROMPT_SUFFIX : WORKER_PROMPT_SUFFIX;
   const prompt = stagePrompt(workItem, stage, agent, execution.approvals, execution.briefing) + suffix;
-  return { env, command: commandFor(agent, prompt, worker, env.OPENAI_BASE_URL) };
+  return { env, command: commandFor(agent, prompt, worker, env.OPENAI_BASE_URL, live), prompt };
 }
 
 /** 成功结束的尝试的输出：CLI 总结 + 本次尝试的提交列表（以及是否有未提交的改动） */
@@ -212,7 +215,9 @@ export class DockerStageExecutor implements StageExecutor {
   async run(execution: StageExecution): Promise<StageResult> {
     const { workItem, stage, project, agent, modelAccess } = execution;
     // 先校验能否组装命令（缺模型代理等），再准备 worktree
-    const { env, command } = workerLaunch(execution, this.options.worker, this.options.worker.gatewayName, this.commandFor);
+    // 运行中输入（PC-07 第一片）：只对配置打开时的 Claude Code
+    const live = this.options.worker.liveInput && agent.engine === 'claude-code';
+    const { env, command, prompt } = workerLaunch(execution, this.options.worker, this.options.worker.gatewayName, this.commandFor, live);
     const key = attemptKey(stage);
     const workspace = await this.workspaces.prepare(project.id, project.workspaceDir, project.baseRef ?? 'HEAD', workItem.id, key);
     try {
@@ -227,6 +232,12 @@ export class DockerStageExecutor implements StageExecutor {
       accessToken: modelAccess!.token,
       ...(modelAccess!.connection ? { connection: modelAccess!.connection } : {}),
     };
+    if (live) {
+      // 控制目录按尝试一份、只给当前用户；提示词是第 1 条输入。macOS 的 /var 是符号链接，按真实路径挂载
+      const controlDir = join(this.options.dataDir, 'control', key);
+      new AttemptInbox(controlDir).send(claudeUserLine(prompt), { actor: 'core', text: '（任务提示词）' });
+      record.controlDir = realpathSync(controlDir);
+    }
     // 先落盘记录再启动容器：即使核心在 docker run 之后立即崩溃，重启后也能按名字找到容器
     await this.saveRecord(stage, record);
     await this.docker.remove(record.container);
@@ -243,6 +254,7 @@ export class DockerStageExecutor implements StageExecutor {
       mounts: [
         { host: workspace.mirror, container: workspace.mirror },
         { host: workspace.worktree, container: workspace.worktree },
+        ...(record.controlDir ? [{ host: record.controlDir, container: CONTROL_MOUNT }] : []),
       ],
       workdir: workspace.worktree,
       // 只接入内部网络：没有外网路由，出站只能经网关到核心的模型代理与依赖代理
@@ -288,6 +300,28 @@ export class DockerStageExecutor implements StageExecutor {
     }
   }
 
+  /**
+   * 运行中输入的状态（PC-07 第一片）：这次尝试能否补充消息、不能时的原因，以及人补充过的消息与送达情况。
+   */
+  async liveState(stage: StageTask): Promise<{ available: boolean; reason?: string; inputs: ReturnType<AttemptInbox['inputs']> }> {
+    const record = await this.loadRecord(stage);
+    if (!record?.controlDir) return { available: false, reason: this.options.worker.liveInput ? '这次执行启动时没有打开运行中输入（只支持本机执行的 Claude Code）' : '核心没有打开运行中输入（worker.liveInput）', inputs: [] };
+    const inbox = new AttemptInbox(record.controlDir);
+    if (stage.status !== 'claimed' || inbox.closed() || inbox.exited()) return { available: false, reason: '这次执行已经给出结论或已结束，补充的消息不会再送达', inputs: inbox.inputs() };
+    return { available: true, inputs: inbox.inputs() };
+  }
+
+  /**
+   * 给执行中的 Claude Code 补充一条消息：并入当前一轮，它做完当前这一步后看到。
+   * @returns 这条输入的序号
+   */
+  async sendInput(stage: StageTask, text: string, actor: string): Promise<number> {
+    const state = await this.liveState(stage);
+    if (!state.available) throw new Error(state.reason ?? '这次执行不能补充消息');
+    const record = (await this.loadRecord(stage))!;
+    return new AttemptInbox(record.controlDir!).send(claudeUserLine(text), { actor, text });
+  }
+
   async previousAccessToken(stage: StageTask): Promise<string | undefined> {
     return (await this.loadRecord(stage))?.accessToken;
   }
@@ -302,7 +336,9 @@ export class DockerStageExecutor implements StageExecutor {
     const { signal, onEvent, onActivity } = execution;
     await mkdir(dirname(record.logPath), { recursive: true });
     const log = createWriteStream(record.logPath, { flags: 'w' });
-    const parser = logParser(record.engine, onEvent);
+    // 运行中输入：CLI 给出结论后关闭 stdin，让它正常退出（之后再补充的输入不会送达，接口据此拒绝）
+    const inbox = record.controlDir ? new AttemptInbox(record.controlDir) : undefined;
+    const parser = logParser(record.engine, event => { if (inbox && event.type === 'result') inbox.close(); onEvent?.(event); });
 
     const proc = this.docker.followLogs(record.container);
     const onAbort = () => {

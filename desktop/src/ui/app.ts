@@ -36,7 +36,7 @@ import { archivableIn, splitArchived } from '../archive.js';
 import { isGitlabUrl, modelRefOptions, setupList, setupSheet, suggestProviderName, type SetupKind } from './setup.js';
 import { ENGINE_PROVIDER, PROVIDER_ENGINE, SMALL_MODEL_ENGINES, type CliEngine } from '../engines.js';
 import { discussionLog, discussionSection, talkEntry, talkSheet } from './discussion.js';
-import { watchableStage, watchEntry, watchSheet } from './activity.js';
+import { watchableStage, watchEntry, watchInputNote, watchLogHtml, watchSheet } from './activity.js';
 import {projectPlans} from './project-plans.js';
 import {inspectionForm,projectSuggestions} from './project-inspection.js';
 import { ConversationEditors, mergeDiscussionSnapshot, replyState, upsertMessage } from '../discussion.js';
@@ -404,6 +404,19 @@ export class App {
       this.editors.finish(id,'send');
     }catch(error){this.editors.finish(id,'send',`没有发出：${(error as Error).message}`);}
     this.renderDiscussion(id);
+  }
+
+  /** 旁观视图里给执行中的 Agent 补充一条消息（PC-07 第一片）：发出后清空输入框并重读活动，失败把原因写在输入框下 */
+  private async sendStageInput(form:HTMLFormElement):Promise<void> {
+    const stageId=form.dataset.watchInput,id=this.selection?.kind==='watch'?this.selection.id:undefined;
+    const textarea=form.querySelector('textarea')!,body=textarea.value.trim();
+    if(!stageId||!id||!body||form.dataset.sending)return;
+    const button=form.querySelector<HTMLButtonElement>('button[type=submit]')!,error=form.querySelector<HTMLElement>('.discussion-error')!;
+    form.dataset.sending='1';button.disabled=true;error.hidden=true;
+    try{await this.client.sendStageInput(stageId,body);if(textarea.value.trim()===body)textarea.value='';}
+    catch(failure){error.textContent=`没有发出：${(failure as Error).message}`;error.hidden=false;}
+    delete form.dataset.sending;
+    await this.loadActivity(id);
   }
 
   private async inspectProject(form:HTMLFormElement):Promise<void> {
@@ -792,7 +805,15 @@ export class App {
       const follow = scroller.scrollTop + scroller.clientHeight >= scroller.scrollHeight - 40;
       const keep = scroller.scrollTop;
       const same = scroll.querySelector<HTMLElement>('[data-watch-sheet]')?.dataset.watchSheet === id;
-      scroll.innerHTML = watchSheet(id, title, cached?.data, cached?.error);
+      const form = scroll.querySelector<HTMLFormElement>('[data-watch-input]');
+      // 已经画过且仍是同一次执行：只换过程与说明，保留输入框里正在写的内容
+      if (same && form && form.dataset.watchInput === (cached?.data?.stageId ?? '')) {
+        scroll.querySelector<HTMLElement>('[data-watch-log]')!.innerHTML = watchLogHtml(cached?.data, cached?.error);
+        scroll.querySelector<HTMLElement>('[data-watch-note]')!.innerHTML = watchInputNote(cached?.data);
+        const open = Boolean(cached?.data?.input?.available);
+        form.querySelector('textarea')!.disabled = !open;
+        if (!form.dataset.sending) form.querySelector<HTMLButtonElement>('button[type=submit]')!.disabled = !open;
+      } else scroll.innerHTML = watchSheet(id, title, cached?.data, cached?.error);
       scroller.scrollTop = same && !follow ? keep : scroller.scrollHeight;
       this.renderPlate(); return;
     }
@@ -1407,6 +1428,7 @@ export class App {
     if (form.matches('[data-compose]')) return this.publish(form);
     if (form.matches('[data-inspection-form]')) return this.inspectProject(form);
     if (form.matches('[data-discussion-form]')) return this.sendDiscussion(form);
+    if (form.matches('[data-watch-input]')) return this.sendStageInput(form);
     if (form.matches('[data-instruction-form]')) return this.sendInstruction(form);
     if (form.matches('[data-relation-form]')) return this.sendRelation(form);
     if (form.matches('[data-plate]') && form.dataset.plate!.startsWith('clarification:')) return this.decide(form.dataset.plate!, 'answer', form);

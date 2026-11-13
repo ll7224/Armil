@@ -161,6 +161,8 @@ export interface StageActivity {
   /** 这次尝试是否还在执行 */
   running: boolean;
   steps: Array<{ kind: 'text'; text: string } | { kind: 'tool'; id: string; label: string; detail?: string; status: 'running' | 'ok' | 'failed' } | { kind: 'result'; text: string } | { kind: 'error'; text: string }>;
+  /** 运行中输入（PC-07 第一片）：能否补充、不能时的原因、已补充的消息与是否已送达；旧核心没有这一项 */
+  input?: { available: boolean; reason?: string; sent: Array<{ seq: number; text: string; at: string; actor?: string; delivered: boolean }> };
   takeover: { available: boolean; reason: string };
 }
 

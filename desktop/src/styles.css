@@ -432,6 +432,11 @@ code, kbd, .mono { font-family: var(--mono); font-size: 12px; }
 .watch-result .prose { border-left: 2px solid var(--ink); border-radius: 0; background: transparent; color: var(--ink); }
 .watch-error .prose { color: var(--ink); font-weight: 600; }
 .watch textarea:disabled { opacity: 0.7; cursor: not-allowed; }
+/* 你在执行中补充的消息：和「你」在对话里的样式同一色调，送达状态用小字 */
+.watch-sent { display: grid; gap: 6px; padding: 8px 0; border-top: 1px dashed var(--grid-strong); }
+.watch-input { display: grid; justify-items: end; gap: 2px; }
+.watch-input .prose { margin: 0; max-width: 85%; }
+.watch-input .watch-mark { min-width: 0; }
 
 /* ───────────── 决定区（放行板）：这个任务等你决定的事 ───────────── */
 
