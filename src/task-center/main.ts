@@ -29,6 +29,7 @@ import { createWorkerEntryServer } from './worker-entry.js';
 import { GitRepoReader, GitWorkspaces } from './git-workspace.js';
 import { ManagedSources } from './repository-source.js';
 import { CoordinationService } from './coordination.js';
+import { PolicyEngine } from './policies.js';
 import { DiscussionService } from './discussion.js';
 import { maskCodeSecrets, sensitiveFileLabel } from './delivery-checks.js';
 import { createEgressProxyServer } from './egress-proxy.js';
@@ -137,7 +138,7 @@ const cliExecutor = remote ? new PlacedCliExecutor(localCli, remote) : localCli;
 const coreSteps = {
   deliver: new DeliveryExecutor({ store, workspaces, codeHost }),
   ci: new CiCheckExecutor({ store, codeHost }),
-  merge: new MergeGateExecutor({ store, codeHost }),
+  merge: new MergeGateExecutor({ store, codeHost, diffSize: (projectId, workItemId) => workspaces.diffSize(projectId, workItemId) }),
   release: new ReleaseGateExecutor({ store, codeHost }),
 };
 /** 产品流程包装：为各阶段补充已批准的方案等输入，并把产品阶段的输出转成方案审核或澄清 */
@@ -198,7 +199,9 @@ discussion = new DiscussionService({
   modelAccess: { registry: modelAccess, anthropicBaseUrl: `${proxyOrigin}/anthropic`, openaiBaseUrl: `${proxyOrigin}/openai/v1` },
   openRepo: project => GitRepoReader.open(workspaces, project.id, project.workspaceDir, project.baseRef ?? 'HEAD', maskCodeSecrets, sensitiveFileLabel),
 });
-const coordination = new CoordinationService({ db, store, agents, projects: config.projects,
+/** 审批规则（大厅 L7）：按项目打开的总管代办；受阻重试经调度器确认旧执行已退出 */
+const policies = new PolicyEngine({ db, store, projects: config.projects, control: (id, action, input, actor) => scheduler.controlWorkItem(id, action, input, actor) });
+const coordination = new CoordinationService({ db, store, agents, projects: config.projects, policies,
   modelAccess: { registry: modelAccess, anthropicBaseUrl: `${proxyOrigin}/anthropic`, openaiBaseUrl: `${proxyOrigin}/openai/v1` },
 });
 /** 出站通知：需要我决定、执行失败、执行用量异常、发布完成；未配置通道时不启用 */
@@ -215,7 +218,7 @@ const server = createTaskCenterServer({
   setup,
   connectionDiagnostics,
   controls: scheduler,
-  discussion, coordination,
+  discussion, coordination, policies,
   syncIssues: projectId => intake.syncProject(projectId),
   corsOrigins: config.listen.corsOrigins,
   readLog: (stage, attempt) => readStageLog(config.dataDir, stage, attempt),
@@ -269,6 +272,7 @@ server.listen(config.listen.port, config.listen.host, () => {
   console.log(`[task-center] 已启动 ${scheme}://${config.listen.host}:${config.listen.port}（项目 ${config.projects.length} 个，Agent ${config.agents.length} 个，全局并发 ${config.concurrency.global}，执行器 ${config.executor}）`);
 });
 coordination.start();
+policies.start();
 scheduler.start();
 intake.start();
 retention.start();
@@ -326,6 +330,7 @@ async function shutdown(signal: string): Promise<void> {
   gitlabTokenAlerts.stop();
   stopInbound?.();
   server.close();
+  await policies.stop();
   await coordination.stop();
   await discussion?.stop();
   await connectionDiagnostics.stop();

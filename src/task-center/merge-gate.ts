@@ -18,6 +18,8 @@ export interface MergeGateExecutorOptions {
   store: TaskStore;
   /** 代码平台；不可用时为原因字符串 */
   codeHost: CodeHost | string;
+  /** 改动规模（审批规则「低风险合并」的条件之一，写进证据）；缺省时证据里没有，规则不会代办 */
+  diffSize?: (projectId: string, workItemId: string) => Promise<{ headSha: string; files: number; lines: number; binary: boolean } | undefined>;
 }
 
 /** 收集给管理员看的证据：头提交的 CI 结论、最近一次测试结果、修复轮次 */
@@ -40,6 +42,12 @@ export class MergeGateExecutor implements StageExecutor {
   /** 代码平台的令牌失效、权限不足、尚未支持或不可用时转为待人处理（见 codeHostAttention） */
   run(execution: StageExecution): Promise<StageResult> {
     return withCodeHostAttention(() => this.execute(execution));
+  }
+
+  /** 改动规模写进证据（读不到时不写，低风险规则因此不会代办） */
+  private async diffEvidence(projectId: string, workItemId: string): Promise<{ diff?: { headSha: string; files: number; lines: number; binary: boolean } }> {
+    const diff = await this.options.diffSize?.(projectId, workItemId).catch(() => undefined);
+    return diff ? { diff } : {};
   }
 
   private async execute({ workItem, stage, project }: StageExecution): Promise<StageResult> {
@@ -83,7 +91,7 @@ export class MergeGateExecutor implements StageExecutor {
           projectId: project.id, workItemId: workItem.id, stageId: stage.id, gate: 'merge',
           subject: { prNumber: pr.number, prUrl: pr.url, headSha: pr.headSha },
           objectVersion: pr.headSha,
-          evidence: { ...mergeEvidence(store, store.getWorkItem(workItem.id)!, pr), mergeError: error.message },
+          evidence: { ...mergeEvidence(store, store.getWorkItem(workItem.id)!, pr), ...await this.diffEvidence(project.id, workItem.id), mergeError: error.message },
         });
         return { output: '', needsAttention: `合并失败，需要处理后重新审批（审批 ${gate.id}）：${error.message}` };
       }
@@ -93,7 +101,7 @@ export class MergeGateExecutor implements StageExecutor {
       projectId: project.id, workItemId: workItem.id, stageId: stage.id, gate: 'merge',
       subject: { prNumber: pr.number, prUrl: pr.url, headSha: pr.headSha },
       objectVersion: pr.headSha,
-      evidence: mergeEvidence(store, store.getWorkItem(workItem.id)!, pr),
+      evidence: { ...mergeEvidence(store, store.getWorkItem(workItem.id)!, pr), ...await this.diffEvidence(project.id, workItem.id) },
     });
     return { output: '', needsAttention: `等待合并审批：PR #${pr.number}（提交 ${pr.headSha.slice(0, 8)}，审批 ${gate.id}）` };
   }

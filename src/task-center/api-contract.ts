@@ -571,6 +571,31 @@ export const StageLogSchema = z.object({
 export const TokenSchema = z.object({ token: z.string() }).meta({ id: 'Token' });
 
 /** SSE 事件：payload 为变更后的完整实体；stage_task.updated 按「有则更新、无则插入」处理 */
+/** 审批规则的一条代办（大厅 L7）：命中的条件、证据快照，以及登记 / 执行 / 撤销 / 跳过 */
+export const PolicyActionSchema = z.object({
+  id: z.string(), projectId: z.string(), workItemId: z.string(),
+  rule: z.enum(['clarification', 'merge-low-risk', 'escalation-known-host', 'blocked-retry']),
+  objectKey: z.string().describe('对象及其版本：同一对象同一版本只代办一次'),
+  action: z.enum(['approve-gate', 'approve-escalation', 'retry', 'answer']), targetId: z.string(),
+  input: z.record(z.string(), z.unknown()).optional(),
+  conditions: z.array(z.string()).describe('命中的条件'), evidence: z.record(z.string(), z.unknown()).describe('登记时的证据快照'),
+  status: z.enum(['scheduled', 'done', 'revoked', 'skipped']).describe('scheduled：到 executeAt 再核对一次才执行，期间可撤销'),
+  executeAt: z.string(), reason: z.string().optional().describe('跳过或撤销的原因'),
+  createdAt: z.string(), decidedAt: z.string().optional(), decidedBy: z.string().optional(),
+}).meta({ id: 'PolicyAction' });
+
+/** 打开或关闭某个项目的一条审批规则 */
+export const PolicySetSchema = z.object({
+  projectId: z.string().min(1), rule: z.string().min(1), enabled: z.boolean(),
+}).strict().meta({ id: 'PolicySet' });
+
+/** 审批规则：规则表（含不能打开与锁定的类别）、各项目开关、最近的代办 */
+export const PoliciesSchema = z.object({
+  catalog: z.array(z.object({ category: z.string(), rule: z.string().optional(), locked: z.boolean().optional(), condition: z.string() })),
+  policies: z.array(z.object({ projectId: z.string(), rule: z.string(), enabled: z.boolean(), updatedAt: z.string().optional(), updatedBy: z.string().optional() })),
+  actions: z.array(PolicyActionSchema),
+}).meta({ id: 'Policies' });
+
 export const TaskEventSchema = z.discriminatedUnion('type', [
   z.object({ seq:z.number().int(), type:z.literal('coordination.updated'), createdAt:z.string(), payload:z.object({conversationId:z.string()}) }),
   z.object({ seq: z.number().int(), type: z.literal('work_item.created'), createdAt: z.string(), payload: z.object({ workItem: WorkItemSchema, stages: z.array(StageTaskSchema) }) }),
@@ -602,6 +627,8 @@ export const TaskEventSchema = z.discriminatedUnion('type', [
     projectId: z.string(), workItemId: z.string().optional(), stageId: z.string(), attempt: z.number().int(),
     costUsd: z.number(), tokens: z.number().int(), unpricedCalls: z.number().int(), reason: z.string() })
     .describe('执行异常提醒（D21）：单次尝试的用量超过阈值；只提醒，不中止执行') }),
+  z.object({ seq: z.number().int(), type: z.literal('policy_action.updated'), createdAt: z.string(), payload: z.object({ action: PolicyActionSchema })
+    .describe('审批规则的代办（大厅 L7）：登记待执行、执行、撤销或跳过') }),
   z.object({ seq: z.number().int(), type: z.literal('attempt.machine'), createdAt: z.string(), payload: z.object({
     workItemId: z.string(), stageId: z.string(), attempt: z.number().int(), machineId: z.string(), machineName: z.string(),
     action: z.enum(['assigned', 'result', 'voided']), reason: z.string().optional() })
@@ -717,7 +744,7 @@ const SCHEMAS = [
   ConnectionDiagnosticsSchema, ConnectionDiagnosticsResultSchema, SetupChangeSchema, SetupSnapshotSchema, RepositoryCheckSchema, RepositoryCheckResultSchema,
   DiscussionMessageSchema, DiscussionSchema, DiscussionPostSchema, ProjectDiscussionMessageSchema, ProjectDiscussionSchema,ProjectPlanSchema,ProjectPlanDecisionSchema,ProjectSuggestionSchema,ProjectInspectionSchema,ProjectSuggestionsDecisionSchema,ProjectReviewsSchema,ProjectSuggestionsSchema,
   WorkItemControlSchema, WorkItemControlsSchema, WorkItemInstructionInputSchema, WorkItemInstructionSchema, WorkItemInstructionDecisionSchema, WorkItemRelationInputSchema, WorkItemRelationSchema, WorkItemRelationDecisionSchema, WorkItemRelationRemoveSchema, PublishAgentOptionsSchema, ErrorSchema, NewWorkItemSchema, WorkItemSchema, StageTaskSchema, WorkItemDetailSchema,
-  ProjectSummarySchema, SnapshotSchema, ProjectUsageSchema, UsageOverviewSchema, ProgressSchema, StageLogSchema, TokenSchema,
+  ProjectSummarySchema, SnapshotSchema, ProjectUsageSchema, UsageOverviewSchema, ProgressSchema, PoliciesSchema, PolicyActionSchema, StageLogSchema, TokenSchema,
   EscalationSchema, NetworkDenialSchema, EscalationDecisionSchema, GateApprovalSchema, GateDecisionSchema,
   ProductArtifactSchema, ClarificationAnswerSchema, CandidateScoreSchema, IssueCandidateSchema, CandidateDecisionSchema,
   IntakeStateSchema, IntakeReportSchema, ThresholdConfirmSchema, DiffSummarySchema, CleanupTaskSchema,
@@ -732,7 +759,7 @@ const errors = {
   401: { description: '缺少或无效的管理员令牌', ...json('Error') },
 };
 
-const REQUEST_SCHEMAS = new Set<z.ZodType>([CoordinationPostSchema, CoordinationCreateSchema,ProjectInspectionSchema,ProjectSuggestionsDecisionSchema,ProjectPlanDecisionSchema, ConnectionDiagnosticsSchema, DiscussionPostSchema, SetupChangeSchema, RepositoryCheckSchema, WorkItemControlSchema, WorkItemInstructionInputSchema, WorkItemInstructionDecisionSchema, WorkItemRelationInputSchema, WorkItemRelationDecisionSchema, WorkItemRelationRemoveSchema, NewWorkItemSchema, EscalationDecisionSchema, GateDecisionSchema, ClarificationAnswerSchema, CandidateDecisionSchema, ThresholdConfirmSchema, MachineSettingsSchema, WorkItemArchiveSchema]);
+const REQUEST_SCHEMAS = new Set<z.ZodType>([PolicySetSchema, CoordinationPostSchema, CoordinationCreateSchema,ProjectInspectionSchema,ProjectSuggestionsDecisionSchema,ProjectPlanDecisionSchema, ConnectionDiagnosticsSchema, DiscussionPostSchema, SetupChangeSchema, RepositoryCheckSchema, WorkItemControlSchema, WorkItemInstructionInputSchema, WorkItemInstructionDecisionSchema, WorkItemRelationInputSchema, WorkItemRelationDecisionSchema, WorkItemRelationRemoveSchema, NewWorkItemSchema, EscalationDecisionSchema, GateDecisionSchema, ClarificationAnswerSchema, CandidateDecisionSchema, ThresholdConfirmSchema, MachineSettingsSchema, WorkItemArchiveSchema]);
 
 function componentSchemas(): Record<string, unknown> {
   // Requests are described as clients send them (defaults optional), responses as the core returns them.
@@ -813,6 +840,13 @@ export function buildOpenApiDocument(version: string): Record<string, unknown> {
           responses: { 200: { description: '可选 Agent', ...json('PublishAgentOptions') }, 401: errors[401], 404: { description: '项目不存在', ...json('Error') } },
         },
       },
+      '/api/v1/policies': {
+        get: { summary: '审批规则（总管代办）：规则表、各项目开关与最近 100 条代办', responses: { 200: { description: '审批规则', ...json('Policies') }, 401: errors[401] } },
+        put: { summary: '打开或关闭某个项目的一条规则；锁定的类别不能打开；关闭时撤销这条规则还没执行的代办', requestBody: { required: true, ...json('PolicySet') },
+          responses: { 200: { description: '各项目开关' }, ...errors } },
+      },
+      '/api/v1/policies/actions/{id}/revoke': { post: { summary: '撤销还没执行的代办，事情留给你', parameters: [{ name: 'id', in: 'path', required: true, schema: { type: 'string' } }],
+        responses: { 200: { description: '代办', ...json('PolicyAction') }, ...errors } } },
       '/api/v1/progress': {
         get: {
           summary: '进度图：未归档、还没结束或 since 之后有变化的任务，每个任务按阶段的时间段；以及它们之间的关系',

@@ -179,6 +179,16 @@ test('a clean change is pushed by the core and gets a draft PR; the test stage t
   assert.deepEqual(h.store.getOperation(operationKey(workItem, deliver, 'pull_request')).result, { number: 1, url: pr.url, created: true });
 });
 
+test('diff size counts added and removed lines on the work item branch (the low-risk merge rule reads it)', async t => {
+  const h = harness(t, { files: { 'src/a.js': 'one\ntwo\nthree\n', 'README.md': '# demo\nmore\n' } });
+  const item = h.publish();
+  await h.scheduler.runUntilIdle();
+  const size = await h.workspaces.diffSize('demo', item.id);
+  assert.deepEqual({ files: size.files, lines: size.lines, binary: size.binary }, { files: 2, lines: 4, binary: false }, '3 lines added in a new file + 1 added line in README');
+  assert.equal(size.headSha, (await h.workspaces.deliveryRange('demo', item.id)).head);
+  assert.equal(await h.workspaces.diffSize('demo', 'no-such-item'), undefined);
+});
+
 test('development without any commit waits for a human instead of completing the task', async t => {
   const h = harness(t, { files: {} });
   const item = h.publish();

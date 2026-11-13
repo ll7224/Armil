@@ -1079,6 +1079,40 @@ export const MIGRATIONS: ReadonlyArray<{ version: number; sql: string }> = [
         updated_at TEXT NOT NULL
       );
   ` },
+  // 偃师大厅 L7：审批规则（总管代办）。规则按项目逐条打开，默认全部关闭；锁定的类别不在规则表里。
+  // 代办先登记为 scheduled，到 execute_at 再核对一次条件才执行，期间可以撤销；决定人记为 policy:<规则>
+  { version: 41, sql: `
+      CREATE TABLE approval_policies (
+        project_id TEXT NOT NULL,
+        rule TEXT NOT NULL CHECK (rule IN ('clarification', 'merge-low-risk', 'escalation-known-host', 'blocked-retry')),
+        enabled INTEGER NOT NULL,
+        updated_at TEXT NOT NULL,
+        updated_by TEXT NOT NULL,
+        PRIMARY KEY (project_id, rule)
+      );
+      CREATE TABLE policy_actions (
+        id TEXT PRIMARY KEY,
+        project_id TEXT NOT NULL,
+        work_item_id TEXT NOT NULL REFERENCES work_items(id),
+        rule TEXT NOT NULL,
+        -- 对象及其版本：同一对象同一版本只代办一次（门禁含对象版本、澄清含轮次、受阻重试按阶段只一次）
+        object_key TEXT NOT NULL UNIQUE,
+        action TEXT NOT NULL CHECK (action IN ('approve-gate', 'approve-escalation', 'retry', 'answer')),
+        target_id TEXT NOT NULL,
+        input TEXT,
+        -- 命中的条件（给人看的文字）与当时的证据快照
+        conditions TEXT NOT NULL,
+        evidence TEXT NOT NULL,
+        status TEXT NOT NULL CHECK (status IN ('scheduled', 'done', 'revoked', 'skipped')),
+        execute_at TEXT NOT NULL,
+        reason TEXT,
+        created_at TEXT NOT NULL,
+        decided_at TEXT,
+        decided_by TEXT
+      );
+      CREATE INDEX policy_actions_status ON policy_actions (status, execute_at);
+      CREATE INDEX policy_actions_work_item ON policy_actions (work_item_id, created_at);
+  ` },
 ];
 
 /** 当前代码期望的结构版本 */
