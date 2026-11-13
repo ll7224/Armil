@@ -33,14 +33,16 @@ export function progressGraph(model: GraphModel): string {
     const id = train.item.id;
     const active = train.tone !== 'done';
     const title = train.item.title.length > TITLE_CHARS ? `${train.item.title.slice(0, TITLE_CHARS)}…` : train.item.title;
+    // 宽屏一行写编号、状态、标题；窄屏（CSS 切换）在前面加阶段名，标题换到第二行
     const label = active
-      ? `<text class="label" x="${labelX}" y="${train.end.y + 4}"><tspan class="cs">${esc(callsign(id))}</tspan><tspan class="state" dx="8">${esc(train.text)}</tspan><tspan class="t" dx="8">${esc(title)}</tspan></text>`
+      ? `<text class="label label-wide" x="${labelX}" y="${train.end.y + 4}"><tspan class="cs">${esc(callsign(id))}</tspan><tspan class="state" dx="8">${esc(train.text)}</tspan><tspan class="t" dx="8">${esc(title)}</tspan></text>`
+        + `<text class="label label-narrow" x="${labelX}" y="${train.end.y - 2}"><tspan class="cs">${esc(train.stage)} · ${esc(callsign(id))}</tspan><tspan class="state" dx="6">${esc(train.text)}</tspan><tspan class="t" x="${labelX}" dy="11">${esc(title)}</tspan></text>`
       : `<text class="label done-label" x="${train.end.x + 4}" y="${train.end.y + 13}">${esc(callsign(id))}</text>`;
     const cross = train.stopped ? `<path class="cross" d="M${train.end.x - 4} ${train.end.y - 4}l8 8M${train.end.x + 4} ${train.end.y - 4}l-8 8"/>` : '';
     const lead = train.item.incomplete ? `<path class="lead" d="M${Math.max(plot.x0, train.start.x - 18)} ${train.start.y}H${train.start.x}"/>` : '';
     const sig = active ? `<circle class="sig" cx="${train.end.x}" cy="${train.end.y}" r="3.5"/>` : '';
     return `<g class="train tone-${train.tone}" data-task="${esc(id)}" tabindex="0" role="button" aria-label="${esc(`${callsign(id)} ${train.item.title}：${train.text}`)}">
-      <path class="hit" d="${train.d}"/>${lead}<path class="line" d="${train.d}"/>${train.marks.map(mark => `<path class="mark-${mark.tone}" d="${mark.d}"/>`).join('')}${sig}${cross}${label}
+      <path class="hit" d="${train.d}"/>${lead}<path class="line" d="${train.d}"/>${train.depart ? `<path class="depart" pathLength="100" d="${train.depart}"/>` : ''}${train.marks.map(mark => `<path class="mark-${mark.tone}" d="${mark.d}"/>`).join('')}${sig}${cross}${label}
     </g>`;
   }).join('');
   const now = `<line class="now" x1="${model.nowX}" x2="${model.nowX}" y1="${GRAPH.top - 4}" y2="${model.height - GRAPH.bottom}"/><text class="now-label" x="${model.nowX}" y="${GRAPH.top - 9}" text-anchor="middle">现在</text>`;

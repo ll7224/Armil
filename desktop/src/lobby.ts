@@ -191,6 +191,8 @@ export interface OrderEntry {
   open: string;
   /** 对应的门禁 id：成组合并时逐个批准它 */
   gateId?: string;
+  /** 项目方案：按建议批准时用版本批准它 */
+  plan?: { projectId: string; id: string; version: number };
   /** 编号：任务的呼号，或项目名、评分 */
   label: string;
   title: string;
@@ -208,9 +210,11 @@ export interface OrderGroup {
   /** 最早一件的创建时间：「最久已等」 */
   oldest: string;
   /** 成组的主操作；没有时只能逐个看 */
-  primary?: { label: string; action: 'merge' };
+  primary?: { label: string; action: 'merge' | 'approve-plans' };
   /** 低优先级（建议区、巡检建议、影子模式）：放在最后，默认折叠，不计入「等你处理」 */
   low: boolean;
+  /** 方案组按建议批准时要批准的事（batchId），按建议的先后 */
+  approve?: string[];
 }
 
 /** 各组的顺序与文案；title 收到件数 n（澄清为问题数） */
@@ -279,7 +283,7 @@ export function orderGroups(
   for (const plan of reviews.plans) {
     if (projectId && plan.projectId !== projectId) continue;
     byKey.get('plan')!.push({ open: `project:${plan.projectId}`, label: helpers.projectName(plan.projectId), title: `项目方案第 ${plan.version} 版`,
-      note: `${plan.tasks.length} 个任务：${plan.tasks.map(task => task.title).join('、')}`, createdAt: plan.createdAt });
+      note: `${plan.tasks.length} 个任务：${plan.tasks.map(task => task.title).join('、')}`, createdAt: plan.createdAt, plan: { projectId: plan.projectId, id: plan.id, version: plan.version } });
   }
   const suggestions = new Map<string, ProjectSuggestion[]>();
   for (const suggestion of reviews.suggestions) if (!projectId || suggestion.projectId === projectId) suggestions.set(suggestion.projectId, [...suggestions.get(suggestion.projectId) ?? [], suggestion]);
@@ -308,6 +312,21 @@ export function withAdviceOrder(group: OrderGroup, advice?: { fresh: boolean; or
   const rank = new Map(advice.order.map((id, i) => [id, i]));
   const at = (entry: OrderEntry) => (entry.gateId !== undefined && rank.has(entry.gateId) ? rank.get(entry.gateId)! : Number.MAX_SAFE_INTEGER);
   return { ...group, entries: group.entries.map((entry, i) => ({ entry, i })).sort((a, b) => at(a.entry) - at(b.entry) || a.i - b.i).map(({ entry }) => entry) };
+}
+
+/** 成组处理时一件事的标识：门禁 id，或项目方案 id */
+export function batchId(entry: OrderEntry): string | undefined {
+  return entry.gateId ?? entry.plan?.id;
+}
+
+/**
+ * 方案组的「按建议批准」：总管的建议仍是最新、并列出了可以直接批准的方案时，主操作只批准这几份，按建议的先后。
+ * 没列出的方案仍逐个看。
+ */
+export function withPlanApproval(group: OrderGroup, advice?: { fresh: boolean; approve?: string[] }): OrderGroup {
+  if (group.key !== 'plan' || !advice?.fresh || !advice.approve?.length) return group;
+  const picked = advice.approve.filter(id => group.entries.some(entry => batchId(entry) === id));
+  return picked.length ? { ...group, primary: { label: `按建议批准 ${picked.length} 份`, action: 'approve-plans' }, approve: picked } : group;
 }
 
 /** 「等你处理」的件数：低优先级的不算 */

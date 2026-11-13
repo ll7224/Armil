@@ -98,3 +98,19 @@ test('incremental updates replace one item and its relations, and drop it once a
   const added = mergeProgress(base, snapshot([item('c', [seg('classify', 'queued', 0, null)])]), 'c');
   assert.equal(added.items.length, 3);
 });
+
+test('a task that just left a waiting stage gets one departure stroke; narrow screens get stage-first labels', () => {
+  const sec = s => new Date(NOW - s * 1000).toISOString();
+  const seg2 = (stageKey, state, from, to) => ({ stageKey, state, attempt: 1, startedAt: from, endedAt: to });
+  const left = item('l', [seg2('develop', 'running', h(5), h(2)), seg2('merge', 'waiting', h(2), sec(4)), seg2('done', 'done', sec(4), sec(4))], { status: 'completed' });
+  const within = item('w', [seg2('develop', 'running', h(5), h(2)), seg2('merge', 'waiting', h(2), sec(4)), seg2('release', 'waiting', sec(4), null)], { status: 'needs_attention' });
+  const old = item('o', [seg2('test', 'waiting', h(3), h(1)), seg2('merge', 'queued', h(1), null)]);
+  const model = buildGraph(snapshot([left, within, old]), NOW);
+  const train = id => model.trains.find(t => t.item.id === id);
+  assert.match(train('l').depart, /^M[\d.]+ [\d.]+L/, 'left 审批 for 完成 seconds ago');
+  assert.equal(train('w').depart, undefined, 'merge → release stays in the 审批 row: nothing departs');
+  assert.equal(train('o').depart, undefined, 'too long ago');
+  const html = progressGraph(model);
+  assert.match(html, /class="depart" pathLength="100"/);
+  assert.match(html, /class="label label-narrow"[^>]*><tspan class="cs">审批 · W/);
+});

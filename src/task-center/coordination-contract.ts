@@ -78,6 +78,8 @@ export interface CoordinationAdvice {
   text?: string; basis?: string[];
   /** 建议的处理顺序（合并组为门禁 id） */
   order?: string[];
+  /** 方案组：建议直接批准的方案（方案门禁 id 或项目方案 id） */
+  approve?: string[];
   error?: string; updatedAt: string;
 }
 

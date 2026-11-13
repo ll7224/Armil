@@ -201,7 +201,7 @@ discussion = new DiscussionService({
 });
 /** 审批规则（大厅 L7）：按项目打开的总管代办；受阻重试经调度器确认旧执行已退出 */
 const policies = new PolicyEngine({ db, store, projects: config.projects, control: (id, action, input, actor) => scheduler.controlWorkItem(id, action, input, actor) });
-const coordination = new CoordinationService({ db, store, agents, projects: config.projects, policies,
+const coordination = new CoordinationService({ db, store, agents, projects: config.projects, policies, discussion,
   modelAccess: { registry: modelAccess, anthropicBaseUrl: `${proxyOrigin}/anthropic`, openaiBaseUrl: `${proxyOrigin}/openai/v1` },
 });
 /** 出站通知：需要我决定、执行失败、执行用量异常、发布完成；未配置通道时不启用 */

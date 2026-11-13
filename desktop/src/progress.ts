@@ -86,7 +86,17 @@ export interface GraphTrain {
   /** 线的终点：标签与停止的叉画在这里 */
   end: { x: number; y: number };
   start: { x: number; y: number };
+  /** 当前所在阶段的名字（窄屏标签用） */
+  stage: string;
+  /**
+   * 刚从等你处理驶向下一阶段（批准后 DEPART_MS 以内）：从停留点到当前位置的那一段，界面播一次「驶出」动效。
+   * 合并要等合并结果回来：批准只让任务排队，真正离开审批行时才会出现这一段。
+   */
+  depart?: string;
 }
+
+/** 「驶向下一阶段」动效只给刚发生不久的变化 */
+export const DEPART_MS = 10_000;
 
 export interface GraphModel {
   width: number;
@@ -183,7 +193,17 @@ export function buildGraph(snapshot: ProgressSnapshot, now: number, projectId?: 
       }
     }
     const d = points.map((p, i) => `${i ? 'L' : 'M'}${p.x} ${p.y}`).join('');
-    return { item: c.item, tone: c.tone, text: c.text, stopped: c.stopped, d, marks, start: points[0], end: points.at(-1)! };
+    // 最近一次离开等你处理的地方：上一段在等你、这一段刚开始，且离开了原来那一行
+    const segments = c.item.segments;
+    const last = segments.at(-1);
+    const before = [...segments].reverse().find((s, i) => i > 0 && s.state === 'waiting' && laneOfStage(s.stageKey) !== laneOfStage(last?.stageKey ?? ''));
+    let depart: string | undefined;
+    if (last && before && now - ms(last.startedAt) < DEPART_MS && before.endedAt && now - ms(before.endedAt) < DEPART_MS) {
+      const from = { x: fmt(scale.x(ms(before.endedAt))), y: fmt(yOf(laneOfStage(before.stageKey), c.item.id)) };
+      depart = `M${from.x} ${from.y}L${points.at(-2)!.x} ${points.at(-2)!.y}L${points.at(-1)!.x} ${points.at(-1)!.y}`;
+    }
+    const stage = last?.stageKey === 'done' ? '完成' : LANES.find(lane => lane.key === laneOfStage(last?.stageKey ?? 'classify'))?.label ?? '';
+    return { item: c.item, tone: c.tone, text: c.text, stopped: c.stopped, d, marks, start: points[0], end: points.at(-1)!, stage, ...(depart ? { depart } : {}) };
   });
   const byId = new Map(trains.map(train => [train.item.id, train]));
   const relations = snapshot.relations.flatMap(relation => {

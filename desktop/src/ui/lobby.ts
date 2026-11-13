@@ -112,8 +112,9 @@ function adviceLine(group: OrderGroup, advice: CoordinationAdvice | undefined): 
 function orderDetail(group: OrderGroup, batch: BatchState | undefined, now: number, advice?: CoordinationAdvice): string {
   const basis = advice?.text && advice.basis?.length ? `<ul class="advice-basis">${advice.basis.map(line => `<li>${esc(line)}</li>`).join('')}</ul>` : '';
   return `${basis}<ol class="detail">${group.entries.map(entry => {
-    const result = entry.gateId ? batch?.results.get(entry.gateId) : undefined;
-    const outcome = result ? `<span class="outcome${result.ok ? ' is-ok' : ' is-error'}">${result.ok ? '已批准，等合并结果' : `没有批准：${esc(result.error ?? '')}`}</span>` : '';
+    const id = entry.gateId ?? entry.plan?.id;
+    const result = id ? batch?.results.get(id) : undefined;
+    const outcome = result ? `<span class="outcome${result.ok ? ' is-ok' : ' is-error'}">${result.ok ? (group.key === 'plan' ? '已批准' : '已批准，等合并结果') : `没有批准：${esc(result.error ?? '')}`}</span>` : '';
     return `<li><button type="button" data-open="${esc(entry.open)}"><span class="n">${esc(entry.label)}</span><span class="d-title">${esc(entry.title)}<small>${esc(entry.note)}</small></span><span class="w n">${esc(duration(entry.createdAt, now))}</span></button>${outcome}</li>`;
   }).join('')}</ol>`;
 }
@@ -125,7 +126,7 @@ function orderRow(group: OrderGroup, expanded: boolean, batch: BatchState | unde
   const labels = group.entries.slice(0, 6).map(entry => `<span>${esc(entry.label)}</span>`).join('') + (group.entries.length > 6 ? `<span>等 ${group.entries.length} 个</span>` : '');
   const primary = group.primary
     ? mine?.running
-      ? `<button type="button" class="btn-grease" disabled>正在合并 ${mine.results.size}/${mine.labels.size}</button>`
+      ? `<button type="button" class="btn-grease" disabled>正在批准 ${mine.results.size}/${mine.labels.size}</button>`
       : `<button type="button" class="btn-grease" data-merge-all="${group.key}">${esc(group.primary.label)}</button>`
     : '';
   return `<article class="order${group.low ? ' is-low' : ''}" data-order="${group.key}">

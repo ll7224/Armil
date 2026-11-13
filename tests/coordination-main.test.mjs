@@ -232,3 +232,41 @@ test('advice without a 总管 conversation is not written, and a failed advice c
   assert.deepEqual([h.service.advice()[0].status, h.service.advice()[0].text], ['done', '可以合并']);
   assert.throws(() => h.service.retryAdvice('merge-ready'), /不能重试/);
 });
+
+test('plan advice names the plans that can be approved directly, and only ids it was given', async t => {
+  const h = fixture(t, async request => {
+    const input = JSON.parse(request.messages[0].text);
+    const plan = input.items.find(i => i.projectPlanId);
+    return `第 2 版范围清楚，可以批准\n- 每个任务都有验收标准\n建议批准：${plan.projectPlanId}, 编造的`;
+  });
+  h.service.main();
+  h.service.start();
+  // 经协调动作的路径登记一份待审项目方案
+  const m = say(h, h.service.main().id, '提交方案');
+  h.store.executeCoordinationAction(m.id, 'admin', { kind: 'plan', input: JSON.stringify({ kind: 'plan', projectId: 'a', expectedVersion: 0, plan: { content: '## 问题\n慢\n## 范围\n导出\n## 方案\n加缓存\n## 验收条件\n变快', tasks: [{ key: 'a', title: 'A', goal: 'g', acceptance: 'ok', template: 'development', dependsOn: [] }] } }) });
+  await new Promise(resolve => setTimeout(resolve, 20));
+  await h.service.idle();
+  const advice = h.service.advice().find(a => a.group === 'plan');
+  assert.deepEqual([advice.text, advice.approve, advice.order], ['第 2 版范围清楚，可以批准', [h.store.listProjectPlans('a')[0].id], undefined]);
+});
+
+test('总管 can hand a project question to the product manager and read the project conversation back', async t => {
+  const posted = [];
+  let h;
+  h = fixture(t, async request => {
+    const names = request.tools.map(tool => tool.name);
+    assert.ok(names.includes('consult_product') && names.includes('read_project_discussion'));
+    await assert.rejects(request.execute('consult_product', { projectId: 'c', question: 'x' }), /范围/);
+    const out = JSON.parse(await request.execute('consult_product', { projectId: 'a', question: '下一步做什么？' }));
+    assert.match(out.note, /等你处理/);
+    const history = JSON.parse(await request.execute('read_project_discussion', { projectId: 'a' }));
+    assert.ok(Array.isArray(history));
+    return '已经交给项目a 的产品经理。';
+  });
+  h.deps.discussion = { postProject: (projectId, body) => { posted.push([projectId, body]); return { id: 'm1' }; } };
+  const main = h.service.main();
+  h.service.start();
+  say(h, main.id, '项目a 下一步做什么？');
+  await h.service.idle();
+  assert.deepEqual(posted, [['a', '总管转来的问题：下一步做什么？']]);
+});

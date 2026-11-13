@@ -741,6 +741,7 @@ export const CoordinationAdviceSchema = z.object({
   fresh:z.boolean().describe('false：组里的事项或版本在建议写好之后变了，总管还没看过最新版本'),
   text:z.string().optional().describe('一句话建议'), basis:z.array(z.string()).optional().describe('依据'),
   order:z.array(z.string()).optional().describe('建议的处理顺序（合并组为门禁 id）'),
+  approve:z.array(z.string()).optional().describe('方案组：建议直接批准的方案（方案门禁 id 或项目方案 id）'),
   error:z.string().optional(), updatedAt:z.string(),
 }).meta({id:'CoordinationAdvice'});
 export const CoordinationIndexSchema = z.object({
