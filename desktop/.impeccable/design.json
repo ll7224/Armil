@@ -1,551 +1,614 @@
 {
   "schemaVersion": 2,
-  "generatedAt": "2026-10-28T05:48:29.569933Z",
+  "generatedAt": "2026-11-13T06:28:28.699279+00:00",
   "title": "Design System: 偃师",
   "extensions": {
     "colorMeta": {
-      "rail": {
+      "paper": {
         "role": "neutral",
-        "displayName": "rail",
+        "displayName": "图纸",
         "tonalRamp": [
-          "oklch(from #1e2124 0.15 c h)",
-          "oklch(from #1e2124 0.26 c h)",
-          "oklch(from #1e2124 0.38 c h)",
-          "oklch(from #1e2124 0.5 c h)",
-          "oklch(from #1e2124 0.62 c h)",
-          "oklch(from #1e2124 0.74 c h)",
-          "oklch(from #1e2124 0.85 c h)",
-          "oklch(from #1e2124 0.95 c h)"
+          "oklch(from #fafbf9 0.15 c h)",
+          "oklch(from #fafbf9 0.26 c h)",
+          "oklch(from #fafbf9 0.38 c h)",
+          "oklch(from #fafbf9 0.5 c h)",
+          "oklch(from #fafbf9 0.62 c h)",
+          "oklch(from #fafbf9 0.74 c h)",
+          "oklch(from #fafbf9 0.85 c h)",
+          "oklch(from #fafbf9 0.95 c h)"
         ]
       },
-      "bay": {
+      "panel": {
         "role": "neutral",
-        "displayName": "bay",
+        "displayName": "面板",
         "tonalRamp": [
-          "oklch(from #272a2e 0.15 c h)",
-          "oklch(from #272a2e 0.26 c h)",
-          "oklch(from #272a2e 0.38 c h)",
-          "oklch(from #272a2e 0.5 c h)",
-          "oklch(from #272a2e 0.62 c h)",
-          "oklch(from #272a2e 0.74 c h)",
-          "oklch(from #272a2e 0.85 c h)",
-          "oklch(from #272a2e 0.95 c h)"
+          "oklch(from #f2f4f1 0.15 c h)",
+          "oklch(from #f2f4f1 0.26 c h)",
+          "oklch(from #f2f4f1 0.38 c h)",
+          "oklch(from #f2f4f1 0.5 c h)",
+          "oklch(from #f2f4f1 0.62 c h)",
+          "oklch(from #f2f4f1 0.74 c h)",
+          "oklch(from #f2f4f1 0.85 c h)",
+          "oklch(from #f2f4f1 0.95 c h)"
         ]
       },
-      "groove": {
+      "sunk": {
         "role": "neutral",
-        "displayName": "groove",
+        "displayName": "凹槽",
         "tonalRamp": [
-          "oklch(from #1f2225 0.15 c h)",
-          "oklch(from #1f2225 0.26 c h)",
-          "oklch(from #1f2225 0.38 c h)",
-          "oklch(from #1f2225 0.5 c h)",
-          "oklch(from #1f2225 0.62 c h)",
-          "oklch(from #1f2225 0.74 c h)",
-          "oklch(from #1f2225 0.85 c h)",
-          "oklch(from #1f2225 0.95 c h)"
+          "oklch(from #e8ece8 0.15 c h)",
+          "oklch(from #e8ece8 0.26 c h)",
+          "oklch(from #e8ece8 0.38 c h)",
+          "oklch(from #e8ece8 0.5 c h)",
+          "oklch(from #e8ece8 0.62 c h)",
+          "oklch(from #e8ece8 0.74 c h)",
+          "oklch(from #e8ece8 0.85 c h)",
+          "oklch(from #e8ece8 0.95 c h)"
         ]
       },
-      "pane": {
+      "grid": {
         "role": "neutral",
-        "displayName": "pane",
+        "displayName": "网格线",
         "tonalRamp": [
-          "oklch(from #2d3135 0.15 c h)",
-          "oklch(from #2d3135 0.26 c h)",
-          "oklch(from #2d3135 0.38 c h)",
-          "oklch(from #2d3135 0.5 c h)",
-          "oklch(from #2d3135 0.62 c h)",
-          "oklch(from #2d3135 0.74 c h)",
-          "oklch(from #2d3135 0.85 c h)",
-          "oklch(from #2d3135 0.95 c h)"
+          "oklch(from #dfe5e1 0.15 c h)",
+          "oklch(from #dfe5e1 0.26 c h)",
+          "oklch(from #dfe5e1 0.38 c h)",
+          "oklch(from #dfe5e1 0.5 c h)",
+          "oklch(from #dfe5e1 0.62 c h)",
+          "oklch(from #dfe5e1 0.74 c h)",
+          "oklch(from #dfe5e1 0.85 c h)",
+          "oklch(from #dfe5e1 0.95 c h)"
         ]
       },
-      "line": {
+      "grid-strong": {
         "role": "neutral",
-        "displayName": "line",
+        "displayName": "粗网格",
         "tonalRamp": [
-          "oklch(from rgba(255, 255, 255, 0.08) 0.15 c h)",
-          "oklch(from rgba(255, 255, 255, 0.08) 0.26 c h)",
-          "oklch(from rgba(255, 255, 255, 0.08) 0.38 c h)",
-          "oklch(from rgba(255, 255, 255, 0.08) 0.5 c h)",
-          "oklch(from rgba(255, 255, 255, 0.08) 0.62 c h)",
-          "oklch(from rgba(255, 255, 255, 0.08) 0.74 c h)",
-          "oklch(from rgba(255, 255, 255, 0.08) 0.85 c h)",
-          "oklch(from rgba(255, 255, 255, 0.08) 0.95 c h)"
+          "oklch(from #c3ccc6 0.15 c h)",
+          "oklch(from #c3ccc6 0.26 c h)",
+          "oklch(from #c3ccc6 0.38 c h)",
+          "oklch(from #c3ccc6 0.5 c h)",
+          "oklch(from #c3ccc6 0.62 c h)",
+          "oklch(from #c3ccc6 0.74 c h)",
+          "oklch(from #c3ccc6 0.85 c h)",
+          "oklch(from #c3ccc6 0.95 c h)"
         ]
       },
-      "bay-ink": {
+      "field": {
         "role": "neutral",
-        "displayName": "bay-ink",
+        "displayName": "输入底",
         "tonalRamp": [
-          "oklch(from #e8e9eb 0.15 c h)",
-          "oklch(from #e8e9eb 0.26 c h)",
-          "oklch(from #e8e9eb 0.38 c h)",
-          "oklch(from #e8e9eb 0.5 c h)",
-          "oklch(from #e8e9eb 0.62 c h)",
-          "oklch(from #e8e9eb 0.74 c h)",
-          "oklch(from #e8e9eb 0.85 c h)",
-          "oklch(from #e8e9eb 0.95 c h)"
-        ]
-      },
-      "bay-ink-2": {
-        "role": "neutral",
-        "displayName": "bay-ink-2",
-        "tonalRamp": [
-          "oklch(from #aab0b6 0.15 c h)",
-          "oklch(from #aab0b6 0.26 c h)",
-          "oklch(from #aab0b6 0.38 c h)",
-          "oklch(from #aab0b6 0.5 c h)",
-          "oklch(from #aab0b6 0.62 c h)",
-          "oklch(from #aab0b6 0.74 c h)",
-          "oklch(from #aab0b6 0.85 c h)",
-          "oklch(from #aab0b6 0.95 c h)"
-        ]
-      },
-      "bay-ink-3": {
-        "role": "neutral",
-        "displayName": "bay-ink-3",
-        "tonalRamp": [
-          "oklch(from #8f959c 0.15 c h)",
-          "oklch(from #8f959c 0.26 c h)",
-          "oklch(from #8f959c 0.38 c h)",
-          "oklch(from #8f959c 0.5 c h)",
-          "oklch(from #8f959c 0.62 c h)",
-          "oklch(from #8f959c 0.74 c h)",
-          "oklch(from #8f959c 0.85 c h)",
-          "oklch(from #8f959c 0.95 c h)"
-        ]
-      },
-      "paper-buff": {
-        "role": "neutral",
-        "displayName": "paper-buff",
-        "tonalRamp": [
-          "oklch(from #ede2be 0.15 c h)",
-          "oklch(from #ede2be 0.26 c h)",
-          "oklch(from #ede2be 0.38 c h)",
-          "oklch(from #ede2be 0.5 c h)",
-          "oklch(from #ede2be 0.62 c h)",
-          "oklch(from #ede2be 0.74 c h)",
-          "oklch(from #ede2be 0.85 c h)",
-          "oklch(from #ede2be 0.95 c h)"
-        ]
-      },
-      "paper-blue": {
-        "role": "neutral",
-        "displayName": "paper-blue",
-        "tonalRamp": [
-          "oklch(from #d6e3ec 0.15 c h)",
-          "oklch(from #d6e3ec 0.26 c h)",
-          "oklch(from #d6e3ec 0.38 c h)",
-          "oklch(from #d6e3ec 0.5 c h)",
-          "oklch(from #d6e3ec 0.62 c h)",
-          "oklch(from #d6e3ec 0.74 c h)",
-          "oklch(from #d6e3ec 0.85 c h)",
-          "oklch(from #d6e3ec 0.95 c h)"
-        ]
-      },
-      "paper-sheet": {
-        "role": "neutral",
-        "displayName": "paper-sheet",
-        "tonalRamp": [
-          "oklch(from #f3efe5 0.15 c h)",
-          "oklch(from #f3efe5 0.26 c h)",
-          "oklch(from #f3efe5 0.38 c h)",
-          "oklch(from #f3efe5 0.5 c h)",
-          "oklch(from #f3efe5 0.62 c h)",
-          "oklch(from #f3efe5 0.74 c h)",
-          "oklch(from #f3efe5 0.85 c h)",
-          "oklch(from #f3efe5 0.95 c h)"
+          "oklch(from #ffffff 0.15 c h)",
+          "oklch(from #ffffff 0.26 c h)",
+          "oklch(from #ffffff 0.38 c h)",
+          "oklch(from #ffffff 0.5 c h)",
+          "oklch(from #ffffff 0.62 c h)",
+          "oklch(from #ffffff 0.74 c h)",
+          "oklch(from #ffffff 0.85 c h)",
+          "oklch(from #ffffff 0.95 c h)"
         ]
       },
       "ink": {
         "role": "neutral",
-        "displayName": "ink",
+        "displayName": "墨",
         "tonalRamp": [
-          "oklch(from #1c1e21 0.15 c h)",
-          "oklch(from #1c1e21 0.26 c h)",
-          "oklch(from #1c1e21 0.38 c h)",
-          "oklch(from #1c1e21 0.5 c h)",
-          "oklch(from #1c1e21 0.62 c h)",
-          "oklch(from #1c1e21 0.74 c h)",
-          "oklch(from #1c1e21 0.85 c h)",
-          "oklch(from #1c1e21 0.95 c h)"
+          "oklch(from #1d2226 0.15 c h)",
+          "oklch(from #1d2226 0.26 c h)",
+          "oklch(from #1d2226 0.38 c h)",
+          "oklch(from #1d2226 0.5 c h)",
+          "oklch(from #1d2226 0.62 c h)",
+          "oklch(from #1d2226 0.74 c h)",
+          "oklch(from #1d2226 0.85 c h)",
+          "oklch(from #1d2226 0.95 c h)"
         ]
       },
       "ink-2": {
         "role": "neutral",
-        "displayName": "ink-2",
+        "displayName": "次墨",
         "tonalRamp": [
-          "oklch(from #464a50 0.15 c h)",
-          "oklch(from #464a50 0.26 c h)",
-          "oklch(from #464a50 0.38 c h)",
-          "oklch(from #464a50 0.5 c h)",
-          "oklch(from #464a50 0.62 c h)",
-          "oklch(from #464a50 0.74 c h)",
-          "oklch(from #464a50 0.85 c h)",
-          "oklch(from #464a50 0.95 c h)"
+          "oklch(from #454e56 0.15 c h)",
+          "oklch(from #454e56 0.26 c h)",
+          "oklch(from #454e56 0.38 c h)",
+          "oklch(from #454e56 0.5 c h)",
+          "oklch(from #454e56 0.62 c h)",
+          "oklch(from #454e56 0.74 c h)",
+          "oklch(from #454e56 0.85 c h)",
+          "oklch(from #454e56 0.95 c h)"
         ]
       },
       "ink-3": {
         "role": "neutral",
-        "displayName": "ink-3",
+        "displayName": "说明墨",
         "tonalRamp": [
-          "oklch(from #5a5e64 0.15 c h)",
-          "oklch(from #5a5e64 0.26 c h)",
-          "oklch(from #5a5e64 0.38 c h)",
-          "oklch(from #5a5e64 0.5 c h)",
-          "oklch(from #5a5e64 0.62 c h)",
-          "oklch(from #5a5e64 0.74 c h)",
-          "oklch(from #5a5e64 0.85 c h)",
-          "oklch(from #5a5e64 0.95 c h)"
+          "oklch(from #58616a 0.15 c h)",
+          "oklch(from #58616a 0.26 c h)",
+          "oklch(from #58616a 0.38 c h)",
+          "oklch(from #58616a 0.5 c h)",
+          "oklch(from #58616a 0.62 c h)",
+          "oklch(from #58616a 0.74 c h)",
+          "oklch(from #58616a 0.85 c h)",
+          "oklch(from #58616a 0.95 c h)"
         ]
       },
-      "rule": {
-        "role": "neutral",
-        "displayName": "rule",
-        "tonalRamp": [
-          "oklch(from rgba(28, 30, 33, 0.18) 0.15 c h)",
-          "oklch(from rgba(28, 30, 33, 0.18) 0.26 c h)",
-          "oklch(from rgba(28, 30, 33, 0.18) 0.38 c h)",
-          "oklch(from rgba(28, 30, 33, 0.18) 0.5 c h)",
-          "oklch(from rgba(28, 30, 33, 0.18) 0.62 c h)",
-          "oklch(from rgba(28, 30, 33, 0.18) 0.74 c h)",
-          "oklch(from rgba(28, 30, 33, 0.18) 0.85 c h)",
-          "oklch(from rgba(28, 30, 33, 0.18) 0.95 c h)"
-        ]
-      },
-      "grease": {
+      "run": {
         "role": "primary",
-        "displayName": "grease",
+        "displayName": "信号蓝",
         "tonalRamp": [
-          "oklch(from #c63a2e 0.15 c h)",
-          "oklch(from #c63a2e 0.26 c h)",
-          "oklch(from #c63a2e 0.38 c h)",
-          "oklch(from #c63a2e 0.5 c h)",
-          "oklch(from #c63a2e 0.62 c h)",
-          "oklch(from #c63a2e 0.74 c h)",
-          "oklch(from #c63a2e 0.85 c h)",
-          "oklch(from #c63a2e 0.95 c h)"
+          "oklch(from #1f5fae 0.15 c h)",
+          "oklch(from #1f5fae 0.26 c h)",
+          "oklch(from #1f5fae 0.38 c h)",
+          "oklch(from #1f5fae 0.5 c h)",
+          "oklch(from #1f5fae 0.62 c h)",
+          "oklch(from #1f5fae 0.74 c h)",
+          "oklch(from #1f5fae 0.85 c h)",
+          "oklch(from #1f5fae 0.95 c h)"
         ]
       },
-      "grease-deep": {
+      "on-run": {
         "role": "primary",
-        "displayName": "grease-deep",
+        "displayName": "信号蓝上的字",
         "tonalRamp": [
-          "oklch(from #a32c22 0.15 c h)",
-          "oklch(from #a32c22 0.26 c h)",
-          "oklch(from #a32c22 0.38 c h)",
-          "oklch(from #a32c22 0.5 c h)",
-          "oklch(from #a32c22 0.62 c h)",
-          "oklch(from #a32c22 0.74 c h)",
-          "oklch(from #a32c22 0.85 c h)",
-          "oklch(from #a32c22 0.95 c h)"
+          "oklch(from #ffffff 0.15 c h)",
+          "oklch(from #ffffff 0.26 c h)",
+          "oklch(from #ffffff 0.38 c h)",
+          "oklch(from #ffffff 0.5 c h)",
+          "oklch(from #ffffff 0.62 c h)",
+          "oklch(from #ffffff 0.74 c h)",
+          "oklch(from #ffffff 0.85 c h)",
+          "oklch(from #ffffff 0.95 c h)"
         ]
       },
-      "grease-on": {
+      "run-soft": {
         "role": "primary",
-        "displayName": "grease-on",
+        "displayName": "信号蓝淡底"
+      },
+      "stop": {
+        "role": "secondary",
+        "displayName": "等你处理红",
         "tonalRamp": [
-          "oklch(from #fff4ef 0.15 c h)",
-          "oklch(from #fff4ef 0.26 c h)",
-          "oklch(from #fff4ef 0.38 c h)",
-          "oklch(from #fff4ef 0.5 c h)",
-          "oklch(from #fff4ef 0.62 c h)",
-          "oklch(from #fff4ef 0.74 c h)",
-          "oklch(from #fff4ef 0.85 c h)",
-          "oklch(from #fff4ef 0.95 c h)"
+          "oklch(from #cf2f24 0.15 c h)",
+          "oklch(from #cf2f24 0.26 c h)",
+          "oklch(from #cf2f24 0.38 c h)",
+          "oklch(from #cf2f24 0.5 c h)",
+          "oklch(from #cf2f24 0.62 c h)",
+          "oklch(from #cf2f24 0.74 c h)",
+          "oklch(from #cf2f24 0.85 c h)",
+          "oklch(from #cf2f24 0.95 c h)"
         ]
       },
-      "ok-ink": {
-        "role": "neutral",
-        "displayName": "ok-ink",
+      "stop-soft": {
+        "role": "secondary",
+        "displayName": "等你处理淡底"
+      },
+      "on-stop": {
+        "role": "secondary",
+        "displayName": "红上的字",
         "tonalRamp": [
-          "oklch(from #2c6a43 0.15 c h)",
-          "oklch(from #2c6a43 0.26 c h)",
-          "oklch(from #2c6a43 0.38 c h)",
-          "oklch(from #2c6a43 0.5 c h)",
-          "oklch(from #2c6a43 0.62 c h)",
-          "oklch(from #2c6a43 0.74 c h)",
-          "oklch(from #2c6a43 0.85 c h)",
-          "oklch(from #2c6a43 0.95 c h)"
+          "oklch(from #fff7f5 0.15 c h)",
+          "oklch(from #fff7f5 0.26 c h)",
+          "oklch(from #fff7f5 0.38 c h)",
+          "oklch(from #fff7f5 0.5 c h)",
+          "oklch(from #fff7f5 0.62 c h)",
+          "oklch(from #fff7f5 0.74 c h)",
+          "oklch(from #fff7f5 0.85 c h)",
+          "oklch(from #fff7f5 0.95 c h)"
         ]
       },
-      "live": {
+      "done": {
         "role": "neutral",
-        "displayName": "live",
+        "displayName": "已结束灰",
         "tonalRamp": [
-          "oklch(from #74b585 0.15 c h)",
-          "oklch(from #74b585 0.26 c h)",
-          "oklch(from #74b585 0.38 c h)",
-          "oklch(from #74b585 0.5 c h)",
-          "oklch(from #74b585 0.62 c h)",
-          "oklch(from #74b585 0.74 c h)",
-          "oklch(from #74b585 0.85 c h)",
-          "oklch(from #74b585 0.95 c h)"
+          "oklch(from #8a9399 0.15 c h)",
+          "oklch(from #8a9399 0.26 c h)",
+          "oklch(from #8a9399 0.38 c h)",
+          "oklch(from #8a9399 0.5 c h)",
+          "oklch(from #8a9399 0.62 c h)",
+          "oklch(from #8a9399 0.74 c h)",
+          "oklch(from #8a9399 0.85 c h)",
+          "oklch(from #8a9399 0.95 c h)"
         ]
       },
-      "warn": {
+      "select": {
         "role": "neutral",
-        "displayName": "warn",
+        "displayName": "选中底"
+      },
+      "scrim": {
+        "role": "neutral",
+        "displayName": "遮罩"
+      },
+      "paper-night": {
+        "role": "neutral",
+        "displayName": "图纸（夜间）",
         "tonalRamp": [
-          "oklch(from #e2ad4a 0.15 c h)",
-          "oklch(from #e2ad4a 0.26 c h)",
-          "oklch(from #e2ad4a 0.38 c h)",
-          "oklch(from #e2ad4a 0.5 c h)",
-          "oklch(from #e2ad4a 0.62 c h)",
-          "oklch(from #e2ad4a 0.74 c h)",
-          "oklch(from #e2ad4a 0.85 c h)",
-          "oklch(from #e2ad4a 0.95 c h)"
+          "oklch(from #0c2236 0.15 c h)",
+          "oklch(from #0c2236 0.26 c h)",
+          "oklch(from #0c2236 0.38 c h)",
+          "oklch(from #0c2236 0.5 c h)",
+          "oklch(from #0c2236 0.62 c h)",
+          "oklch(from #0c2236 0.74 c h)",
+          "oklch(from #0c2236 0.85 c h)",
+          "oklch(from #0c2236 0.95 c h)"
         ]
       },
-      "focus": {
+      "panel-night": {
         "role": "neutral",
-        "displayName": "focus",
+        "displayName": "面板（夜间）",
         "tonalRamp": [
-          "oklch(from #f0c24d 0.15 c h)",
-          "oklch(from #f0c24d 0.26 c h)",
-          "oklch(from #f0c24d 0.38 c h)",
-          "oklch(from #f0c24d 0.5 c h)",
-          "oklch(from #f0c24d 0.62 c h)",
-          "oklch(from #f0c24d 0.74 c h)",
-          "oklch(from #f0c24d 0.85 c h)",
-          "oklch(from #f0c24d 0.95 c h)"
+          "oklch(from #112b42 0.15 c h)",
+          "oklch(from #112b42 0.26 c h)",
+          "oklch(from #112b42 0.38 c h)",
+          "oklch(from #112b42 0.5 c h)",
+          "oklch(from #112b42 0.62 c h)",
+          "oklch(from #112b42 0.74 c h)",
+          "oklch(from #112b42 0.85 c h)",
+          "oklch(from #112b42 0.95 c h)"
+        ]
+      },
+      "sunk-night": {
+        "role": "neutral",
+        "displayName": "凹槽（夜间）",
+        "tonalRamp": [
+          "oklch(from #081a2a 0.15 c h)",
+          "oklch(from #081a2a 0.26 c h)",
+          "oklch(from #081a2a 0.38 c h)",
+          "oklch(from #081a2a 0.5 c h)",
+          "oklch(from #081a2a 0.62 c h)",
+          "oklch(from #081a2a 0.74 c h)",
+          "oklch(from #081a2a 0.85 c h)",
+          "oklch(from #081a2a 0.95 c h)"
+        ]
+      },
+      "grid-night": {
+        "role": "neutral",
+        "displayName": "网格线（夜间）",
+        "tonalRamp": [
+          "oklch(from #19374f 0.15 c h)",
+          "oklch(from #19374f 0.26 c h)",
+          "oklch(from #19374f 0.38 c h)",
+          "oklch(from #19374f 0.5 c h)",
+          "oklch(from #19374f 0.62 c h)",
+          "oklch(from #19374f 0.74 c h)",
+          "oklch(from #19374f 0.85 c h)",
+          "oklch(from #19374f 0.95 c h)"
+        ]
+      },
+      "grid-strong-night": {
+        "role": "neutral",
+        "displayName": "粗网格（夜间）",
+        "tonalRamp": [
+          "oklch(from #27506e 0.15 c h)",
+          "oklch(from #27506e 0.26 c h)",
+          "oklch(from #27506e 0.38 c h)",
+          "oklch(from #27506e 0.5 c h)",
+          "oklch(from #27506e 0.62 c h)",
+          "oklch(from #27506e 0.74 c h)",
+          "oklch(from #27506e 0.85 c h)",
+          "oklch(from #27506e 0.95 c h)"
+        ]
+      },
+      "ink-night": {
+        "role": "neutral",
+        "displayName": "墨（夜间）",
+        "tonalRamp": [
+          "oklch(from #e8eff5 0.15 c h)",
+          "oklch(from #e8eff5 0.26 c h)",
+          "oklch(from #e8eff5 0.38 c h)",
+          "oklch(from #e8eff5 0.5 c h)",
+          "oklch(from #e8eff5 0.62 c h)",
+          "oklch(from #e8eff5 0.74 c h)",
+          "oklch(from #e8eff5 0.85 c h)",
+          "oklch(from #e8eff5 0.95 c h)"
+        ]
+      },
+      "ink-2-night": {
+        "role": "neutral",
+        "displayName": "次墨（夜间）",
+        "tonalRamp": [
+          "oklch(from #b8c8d6 0.15 c h)",
+          "oklch(from #b8c8d6 0.26 c h)",
+          "oklch(from #b8c8d6 0.38 c h)",
+          "oklch(from #b8c8d6 0.5 c h)",
+          "oklch(from #b8c8d6 0.62 c h)",
+          "oklch(from #b8c8d6 0.74 c h)",
+          "oklch(from #b8c8d6 0.85 c h)",
+          "oklch(from #b8c8d6 0.95 c h)"
+        ]
+      },
+      "ink-3-night": {
+        "role": "neutral",
+        "displayName": "说明墨（夜间）",
+        "tonalRamp": [
+          "oklch(from #9db2c4 0.15 c h)",
+          "oklch(from #9db2c4 0.26 c h)",
+          "oklch(from #9db2c4 0.38 c h)",
+          "oklch(from #9db2c4 0.5 c h)",
+          "oklch(from #9db2c4 0.62 c h)",
+          "oklch(from #9db2c4 0.74 c h)",
+          "oklch(from #9db2c4 0.85 c h)",
+          "oklch(from #9db2c4 0.95 c h)"
+        ]
+      },
+      "run-night": {
+        "role": "primary",
+        "displayName": "信号蓝（夜间）",
+        "tonalRamp": [
+          "oklch(from #8cc8ff 0.15 c h)",
+          "oklch(from #8cc8ff 0.26 c h)",
+          "oklch(from #8cc8ff 0.38 c h)",
+          "oklch(from #8cc8ff 0.5 c h)",
+          "oklch(from #8cc8ff 0.62 c h)",
+          "oklch(from #8cc8ff 0.74 c h)",
+          "oklch(from #8cc8ff 0.85 c h)",
+          "oklch(from #8cc8ff 0.95 c h)"
+        ]
+      },
+      "on-run-night": {
+        "role": "primary",
+        "displayName": "信号蓝上的字（夜间）",
+        "tonalRamp": [
+          "oklch(from #06192b 0.15 c h)",
+          "oklch(from #06192b 0.26 c h)",
+          "oklch(from #06192b 0.38 c h)",
+          "oklch(from #06192b 0.5 c h)",
+          "oklch(from #06192b 0.62 c h)",
+          "oklch(from #06192b 0.74 c h)",
+          "oklch(from #06192b 0.85 c h)",
+          "oklch(from #06192b 0.95 c h)"
+        ]
+      },
+      "stop-night": {
+        "role": "secondary",
+        "displayName": "等你处理红（夜间）",
+        "tonalRamp": [
+          "oklch(from #ff7d5e 0.15 c h)",
+          "oklch(from #ff7d5e 0.26 c h)",
+          "oklch(from #ff7d5e 0.38 c h)",
+          "oklch(from #ff7d5e 0.5 c h)",
+          "oklch(from #ff7d5e 0.62 c h)",
+          "oklch(from #ff7d5e 0.74 c h)",
+          "oklch(from #ff7d5e 0.85 c h)",
+          "oklch(from #ff7d5e 0.95 c h)"
+        ]
+      },
+      "on-stop-night": {
+        "role": "secondary",
+        "displayName": "红上的字（夜间）",
+        "tonalRamp": [
+          "oklch(from #2a0b04 0.15 c h)",
+          "oklch(from #2a0b04 0.26 c h)",
+          "oklch(from #2a0b04 0.38 c h)",
+          "oklch(from #2a0b04 0.5 c h)",
+          "oklch(from #2a0b04 0.62 c h)",
+          "oklch(from #2a0b04 0.74 c h)",
+          "oklch(from #2a0b04 0.85 c h)",
+          "oklch(from #2a0b04 0.95 c h)"
+        ]
+      },
+      "done-night": {
+        "role": "neutral",
+        "displayName": "已结束灰（夜间）",
+        "tonalRamp": [
+          "oklch(from #7e97ab 0.15 c h)",
+          "oklch(from #7e97ab 0.26 c h)",
+          "oklch(from #7e97ab 0.38 c h)",
+          "oklch(from #7e97ab 0.5 c h)",
+          "oklch(from #7e97ab 0.62 c h)",
+          "oklch(from #7e97ab 0.74 c h)",
+          "oklch(from #7e97ab 0.85 c h)",
+          "oklch(from #7e97ab 0.95 c h)"
         ]
       }
     },
     "typographyMeta": {
-      "sheet-title": {
-        "displayName": "sheet-title",
-        "purpose": "展开进程单标题"
+      "brand": {
+        "displayName": "品牌",
+        "purpose": "顶栏与连接画面的「偃师」。"
       },
-      "bay-title": {
-        "displayName": "bay-title",
-        "purpose": "中栏视图标题"
+      "section": {
+        "displayName": "章节",
+        "purpose": "进度、等你处理、总管、设置。"
       },
-      "plate-title": {
-        "displayName": "plate-title",
-        "purpose": "放行板标题"
+      "stage": {
+        "displayName": "阶段名",
+        "purpose": "进度图与阶段表。"
+      },
+      "task-title": {
+        "displayName": "任务标题",
+        "purpose": "抽屉页头。"
       },
       "body": {
-        "displayName": "body",
-        "purpose": "中文正文"
+        "displayName": "正文",
+        "purpose": "正文、按钮、对话。"
       },
-      "body-sm": {
-        "displayName": "body-sm",
-        "purpose": "字段值与时间线"
+      "note": {
+        "displayName": "说明",
+        "purpose": "标签、图例、时刻。"
       },
-      "label": {
-        "displayName": "label",
-        "purpose": "字段名与分组名"
+      "figure": {
+        "displayName": "计数",
+        "purpose": "顶栏计数、最久已等。"
       },
-      "call-sign": {
-        "displayName": "call-sign",
-        "purpose": "进程单呼号"
+      "callsign": {
+        "displayName": "编号",
+        "purpose": "任务呼号。"
       },
-      "data": {
-        "displayName": "data",
-        "purpose": "时刻、计数、金额与 Agent 名"
+      "code": {
+        "displayName": "代码",
+        "purpose": "命令与路径。"
       }
     },
     "shadows": [
       {
-        "name": "strip",
-        "value": "0 1px 1px rgba(0, 0, 0, 0.35), 0 6px 14px -8px rgba(0, 0, 0, 0.6)",
-        "purpose": "插槽纸片"
-      },
-      {
-        "name": "cocked-strip",
-        "value": "0 1px 1px rgba(0, 0, 0, 0.35), -10px 10px 18px -10px rgba(0, 0, 0, 0.75)",
-        "purpose": "待人处理的斜插进程单"
-      },
-      {
-        "name": "groove",
-        "value": "inset 0 2px 6px rgba(0, 0, 0, 0.45)",
-        "purpose": "流转视图的金属凹槽"
-      },
-      {
-        "name": "floating-paper",
-        "value": "0 1px 1px rgba(0, 0, 0, 0.35), 0 24px 48px -24px rgba(0, 0, 0, 0.8)",
-        "purpose": "连接画面的浮起纸张"
+        "name": "drawer",
+        "value": "-12px 0 32px rgba(0, 0, 0, 0.16)",
+        "purpose": "右侧抽屉。"
       },
       {
         "name": "palette",
-        "value": "0 30px 60px -20px rgba(0, 0, 0, 0.8)",
-        "purpose": "跳转面板"
+        "value": "0 30px 60px -20px rgba(0, 0, 0, 0.5)",
+        "purpose": "跳转面板。"
+      },
+      {
+        "name": "decision-dock",
+        "value": "0 -8px 20px -12px rgba(0, 0, 0, 0.25)",
+        "purpose": "贴底的决定区上沿。"
+      },
+      {
+        "name": "segment",
+        "value": "0 1px 2px rgba(0, 0, 0, 0.12)",
+        "purpose": "分段控件选中项（夜间 0.4）。"
       }
     ],
     "motion": [
       {
         "name": "ease",
-        "value": "cubic-bezier(0.2, 0.8, 0.2, 1)",
-        "purpose": "状态变化的统一缓动"
+        "value": "cubic-bezier(0.16, 1, 0.3, 1)",
+        "purpose": "抽屉滑出（260ms）与状态过渡（150ms）。"
       },
       {
-        "name": "controls",
-        "value": "150ms",
-        "purpose": "按钮与导航"
+        "name": "fade-others",
+        "value": "opacity 160ms",
+        "purpose": "悬停或聚焦一条任务线时其余淡出。"
       },
       {
-        "name": "strip",
-        "value": "180ms",
-        "purpose": "进程单悬停位移"
-      },
-      {
-        "name": "flip",
-        "value": "240ms",
-        "purpose": "进程单换槽与新单入场"
-      },
-      {
-        "name": "stroke",
-        "value": "420ms",
-        "purpose": "放行红笔描画"
+        "name": "reduced-motion",
+        "value": "prefers-reduced-motion: reduce",
+        "purpose": "关闭全部动画与过渡。"
       }
     ],
     "breakpoints": [
       {
-        "name": "compact",
-        "value": "760px"
+        "name": "stack",
+        "value": "1000px"
+      },
+      {
+        "name": "single-column-orders",
+        "value": "700px"
+      },
+      {
+        "name": "narrow",
+        "value": "620px"
       }
     ]
   },
   "components": [
     {
-      "name": "红笔按钮",
+      "name": "决定按钮",
       "kind": "button",
-      "refersTo": "button-grease",
-      "description": "用于批准、提交回答等人的决定。",
-      "html": "<div class=\"ds-preview\"><button class=\"ds-btn-grease\" type=\"button\">批准</button></div>",
-      "css": ".ds-preview, .ds-preview * { box-sizing: border-box; } .ds-preview { padding: 22px; font: 14px/1.5 var(--font-ui, -apple-system, BlinkMacSystemFont, \"PingFang SC\", \"Hiragino Sans GB\", \"Noto Sans CJK SC\", \"Microsoft YaHei\", sans-serif); color: var(--ink, #1c1e21); background: var(--paper-sheet, #f3efe5); } :where(.ds-preview) button, :where(.ds-preview) input, :where(.ds-preview) textarea { font: inherit; } .ds-preview button:focus-visible { outline: 2px solid var(--focus, #f0c24d); outline-offset: 2px; } .ds-preview button:disabled { opacity: .45; } @media (prefers-reduced-motion: reduce) { .ds-preview * { transition: none !important; animation: none !important; } }\n.ds-btn-grease {\n  display: inline-flex; align-items: center; justify-content: center; gap: 6px;\n  border-radius: 4px; font-size: 13px; font-weight: 600; white-space: nowrap;\n  transition: background-color 150ms var(--ease, cubic-bezier(0.2, 0.8, 0.2, 1)), border-color 150ms var(--ease, cubic-bezier(0.2, 0.8, 0.2, 1)), color 150ms var(--ease, cubic-bezier(0.2, 0.8, 0.2, 1)), opacity 150ms var(--ease, cubic-bezier(0.2, 0.8, 0.2, 1));\n}\n.ds-btn-grease { padding: 8px 18px; border: 0; background: var(--grease, #c63a2e); color: var(--grease-on, #fff4ef); }\n.ds-btn-grease:hover:not(:disabled) { background: var(--grease-deep, #a32c22); }\n\n"
+      "refersTo": "button-decision",
+      "description": "只用于人的决定：合并这 N 个、批准。",
+      "html": "<button class=\"ds-btn-decision\">合并这 2 个</button>",
+      "css": ".ds-btn-decision{--paper:#fafbf9;--panel:#f2f4f1;--sunk:#e8ece8;--grid:#dfe5e1;--grid-strong:#c3ccc6;--ink:#1d2226;--ink-2:#454e56;--ink-3:#58616a;--run:#1f5fae;--stop:#cf2f24;--on-stop:#fff7f5;--done:#8a9399;font-family:-apple-system,BlinkMacSystemFont,'PingFang SC',sans-serif;font-size:13.5px;background:var(--stop);color:var(--on-stop);border:0;border-radius:4px;padding:6px 14px;font-weight:650;letter-spacing:.04em;cursor:pointer;transition:filter .15s}.ds-btn-decision:hover{filter:brightness(.93)}.ds-btn-decision:focus-visible{outline:2px solid var(--run);outline-offset:2px}"
     },
     {
-      "name": "放行板次要按钮",
-      "kind": "button",
-      "refersTo": "button-plate",
-      "description": "放行板上的拒绝、要求修改等次要决定。",
-      "html": "<div class=\"ds-preview\"><div class=\"ds-plate\"><div class=\"ds-plate-actions\"><button class=\"ds-btn-plate\" type=\"button\">要求修改</button></div></div></div>",
-      "css": ".ds-preview, .ds-preview * { box-sizing: border-box; } .ds-preview { padding: 22px; font: 14px/1.5 var(--font-ui, -apple-system, BlinkMacSystemFont, \"PingFang SC\", \"Hiragino Sans GB\", \"Noto Sans CJK SC\", \"Microsoft YaHei\", sans-serif); color: var(--ink, #1c1e21); background: var(--paper-sheet, #f3efe5); } :where(.ds-preview) button, :where(.ds-preview) input, :where(.ds-preview) textarea { font: inherit; } .ds-preview button:focus-visible { outline: 2px solid var(--focus, #f0c24d); outline-offset: 2px; } .ds-preview button:disabled { opacity: .45; } @media (prefers-reduced-motion: reduce) { .ds-preview * { transition: none !important; animation: none !important; } }\n.ds-plate {\n  margin: 0;\n  display: grid; gap: 12px;\n  padding: 16px 20px 18px;\n  background: var(--ink, #1c1e21); color: var(--paper-sheet, #f3efe5);\n  border-radius: 5px;\n}\n.ds-plate textarea, .ds-plate input {\n  width: 100%; resize: vertical; padding: 8px 10px; border-radius: 4px;\n  background: #25282c; border: 1px solid #40454b; color: var(--bay-ink, #e8e9eb); caret-color: var(--bay-ink, #e8e9eb);\n}\n.ds-plate textarea:focus, .ds-plate input:focus { outline: none; border-color: var(--bay-ink-2, #aab0b6); }\n.ds-plate-actions { display: flex; flex-wrap: wrap; gap: 8px; }\n.ds-btn-plate {\n  display: inline-flex; align-items: center; justify-content: center; gap: 6px;\n  border-radius: 4px; font-size: 13px; font-weight: 600; white-space: nowrap;\n  transition: background-color 150ms var(--ease, cubic-bezier(0.2, 0.8, 0.2, 1)), border-color 150ms var(--ease, cubic-bezier(0.2, 0.8, 0.2, 1)), color 150ms var(--ease, cubic-bezier(0.2, 0.8, 0.2, 1)), opacity 150ms var(--ease, cubic-bezier(0.2, 0.8, 0.2, 1));\n}\n.ds-btn-plate { padding: 7px 14px; border: 1px solid #4b5056; background: transparent; color: var(--bay-ink, #e8e9eb); }\n.ds-btn-plate:hover:not(:disabled) { border-color: var(--bay-ink-2, #aab0b6); background: rgba(255, 255, 255, 0.05); }\n\n"
-    },
-    {
-      "name": "纸面主按钮",
+      "name": "主按钮",
       "kind": "button",
       "refersTo": "button-ink",
-      "description": "纸面表单中的派发与连接操作。",
-      "html": "<div class=\"ds-preview\"><div class=\"ds-sheet\"><button class=\"ds-btn-ink\" type=\"button\">派发</button></div></div>",
-      "css": ".ds-preview, .ds-preview * { box-sizing: border-box; } .ds-preview { padding: 22px; font: 14px/1.5 var(--font-ui, -apple-system, BlinkMacSystemFont, \"PingFang SC\", \"Hiragino Sans GB\", \"Noto Sans CJK SC\", \"Microsoft YaHei\", sans-serif); color: var(--ink, #1c1e21); background: var(--paper-sheet, #f3efe5); } :where(.ds-preview) button, :where(.ds-preview) input, :where(.ds-preview) textarea { font: inherit; } .ds-preview button:focus-visible { outline: 2px solid var(--focus, #f0c24d); outline-offset: 2px; } .ds-preview button:disabled { opacity: .45; } @media (prefers-reduced-motion: reduce) { .ds-preview * { transition: none !important; animation: none !important; } }\n.ds-sheet ::-webkit-scrollbar-thumb { background-color: rgba(28, 30, 33, 0.22); }\n.ds-sheet { color: var(--ink, #1c1e21); max-width: 880px; margin: 0 auto; }\n.ds-btn-ink {\n  display: inline-flex; align-items: center; justify-content: center; gap: 6px;\n  border-radius: 4px; font-size: 13px; font-weight: 600; white-space: nowrap;\n  transition: background-color 150ms var(--ease, cubic-bezier(0.2, 0.8, 0.2, 1)), border-color 150ms var(--ease, cubic-bezier(0.2, 0.8, 0.2, 1)), color 150ms var(--ease, cubic-bezier(0.2, 0.8, 0.2, 1)), opacity 150ms var(--ease, cubic-bezier(0.2, 0.8, 0.2, 1));\n}\n.ds-btn-ink { padding: 6px 12px; border: 0; background: var(--paper-buff, #ede2be); color: var(--ink, #1c1e21); }\n.ds-btn-ink:hover:not(:disabled) { background: #f6ecca; }\n.ds-sheet .ds-btn-ink { background: var(--ink, #1c1e21); color: var(--paper-sheet, #f3efe5); padding: 8px 18px; }\n.ds-sheet .ds-btn-ink:hover:not(:disabled) { background: #33363b; }\n\n"
+      "description": "新建、发送、建吧、派发。",
+      "html": "<button class=\"ds-btn-ink\">建吧</button>",
+      "css": ".ds-btn-ink{--paper:#fafbf9;--panel:#f2f4f1;--sunk:#e8ece8;--grid:#dfe5e1;--grid-strong:#c3ccc6;--ink:#1d2226;--ink-2:#454e56;--ink-3:#58616a;--run:#1f5fae;--stop:#cf2f24;--on-stop:#fff7f5;--done:#8a9399;font-family:-apple-system,BlinkMacSystemFont,'PingFang SC',sans-serif;font-size:13.5px;background:var(--ink);color:var(--paper);border:0;border-radius:4px;padding:6px 13.5px;font-weight:600;cursor:pointer}.ds-btn-ink:hover{filter:brightness(1.15)}.ds-btn-ink:focus-visible{outline:2px solid var(--run);outline-offset:2px}"
     },
     {
-      "name": "金属栏主按钮",
+      "name": "线框按钮",
       "kind": "button",
-      "refersTo": "button-ink-on-bay",
-      "description": "金属栏头上的新建任务入口。",
-      "html": "<div class=\"ds-preview\"><button class=\"ds-btn-ink\" type=\"button\">新建</button></div>",
-      "css": ".ds-preview, .ds-preview * { box-sizing: border-box; } .ds-preview { padding: 22px; font: 14px/1.5 var(--font-ui, -apple-system, BlinkMacSystemFont, \"PingFang SC\", \"Hiragino Sans GB\", \"Noto Sans CJK SC\", \"Microsoft YaHei\", sans-serif); color: var(--ink, #1c1e21); background: var(--paper-sheet, #f3efe5); } :where(.ds-preview) button, :where(.ds-preview) input, :where(.ds-preview) textarea { font: inherit; } .ds-preview button:focus-visible { outline: 2px solid var(--focus, #f0c24d); outline-offset: 2px; } .ds-preview button:disabled { opacity: .45; } @media (prefers-reduced-motion: reduce) { .ds-preview * { transition: none !important; animation: none !important; } }\n.ds-btn-ink {\n  display: inline-flex; align-items: center; justify-content: center; gap: 6px;\n  border-radius: 4px; font-size: 13px; font-weight: 600; white-space: nowrap;\n  transition: background-color 150ms var(--ease, cubic-bezier(0.2, 0.8, 0.2, 1)), border-color 150ms var(--ease, cubic-bezier(0.2, 0.8, 0.2, 1)), color 150ms var(--ease, cubic-bezier(0.2, 0.8, 0.2, 1)), opacity 150ms var(--ease, cubic-bezier(0.2, 0.8, 0.2, 1));\n}\n.ds-btn-ink { padding: 6px 12px; border: 0; background: var(--paper-buff, #ede2be); color: var(--ink, #1c1e21); }\n.ds-btn-ink:hover:not(:disabled) { background: #f6ecca; }\n\n.ds-preview { background: var(--bay, #272a2e); }"
+      "refersTo": "button-line",
+      "description": "逐个看、先不、撤销、交给总管。",
+      "html": "<button class=\"ds-btn-line\">逐个看</button>",
+      "css": ".ds-btn-line{--paper:#fafbf9;--panel:#f2f4f1;--sunk:#e8ece8;--grid:#dfe5e1;--grid-strong:#c3ccc6;--ink:#1d2226;--ink-2:#454e56;--ink-3:#58616a;--run:#1f5fae;--stop:#cf2f24;--on-stop:#fff7f5;--done:#8a9399;font-family:-apple-system,BlinkMacSystemFont,'PingFang SC',sans-serif;font-size:13.5px;background:transparent;color:var(--ink-2);border:1px solid var(--grid-strong);border-radius:4px;padding:5px 11px;cursor:pointer}.ds-btn-line:hover{color:var(--ink);border-color:var(--ink-3)}.ds-btn-line:focus-visible{outline:2px solid var(--run);outline-offset:2px}"
     },
     {
-      "name": "幽灵按钮",
-      "kind": "button",
-      "refersTo": "button-ghost",
-      "description": "工具栏的次要操作。",
-      "html": "<div class=\"ds-preview\"><button class=\"ds-btn-ghost\" type=\"button\">跳转</button></div>",
-      "css": ".ds-preview, .ds-preview * { box-sizing: border-box; } .ds-preview { padding: 22px; font: 14px/1.5 var(--font-ui, -apple-system, BlinkMacSystemFont, \"PingFang SC\", \"Hiragino Sans GB\", \"Noto Sans CJK SC\", \"Microsoft YaHei\", sans-serif); color: var(--ink, #1c1e21); background: var(--paper-sheet, #f3efe5); } :where(.ds-preview) button, :where(.ds-preview) input, :where(.ds-preview) textarea { font: inherit; } .ds-preview button:focus-visible { outline: 2px solid var(--focus, #f0c24d); outline-offset: 2px; } .ds-preview button:disabled { opacity: .45; } @media (prefers-reduced-motion: reduce) { .ds-preview * { transition: none !important; animation: none !important; } }\n.ds-btn-ghost {\n  display: inline-flex; align-items: center; justify-content: center; gap: 6px;\n  border-radius: 4px; font-size: 13px; font-weight: 600; white-space: nowrap;\n  transition: background-color 150ms var(--ease, cubic-bezier(0.2, 0.8, 0.2, 1)), border-color 150ms var(--ease, cubic-bezier(0.2, 0.8, 0.2, 1)), color 150ms var(--ease, cubic-bezier(0.2, 0.8, 0.2, 1)), opacity 150ms var(--ease, cubic-bezier(0.2, 0.8, 0.2, 1));\n}\n.ds-btn-ghost { padding: 6px 8px; border: 0; background: transparent; color: var(--bay-ink-2, #aab0b6); font-weight: 500; }\n.ds-btn-ghost:hover { color: var(--bay-ink, #e8e9eb); background: rgba(255, 255, 255, 0.06); }\n\n.ds-preview { background: var(--bay, #272a2e); }"
-    },
-    {
-      "name": "纸面输入",
+      "name": "输入框",
       "kind": "input",
-      "refersTo": "input-paper",
-      "description": "新建任务或连接表单的输入框。",
-      "html": "<div class=\"ds-preview\"><label class=\"ds-input\"><span>标题</span><input placeholder=\"一句话说清要做什么\" /></label></div>",
-      "css": ".ds-preview, .ds-preview * { box-sizing: border-box; } .ds-preview { padding: 22px; font: 14px/1.5 var(--font-ui, -apple-system, BlinkMacSystemFont, \"PingFang SC\", \"Hiragino Sans GB\", \"Noto Sans CJK SC\", \"Microsoft YaHei\", sans-serif); color: var(--ink, #1c1e21); background: var(--paper-sheet, #f3efe5); } :where(.ds-preview) button, :where(.ds-preview) input, :where(.ds-preview) textarea { font: inherit; } .ds-preview button:focus-visible { outline: 2px solid var(--focus, #f0c24d); outline-offset: 2px; } .ds-preview button:disabled { opacity: .45; } @media (prefers-reduced-motion: reduce) { .ds-preview * { transition: none !important; animation: none !important; } }\n.ds-input { display: grid; gap: 5px; }\n.ds-input > span { font-size: 12.5px; font-weight: 600; color: var(--ink-2, #464a50); }\n.ds-input input, .ds-input textarea, .ds-input select {\n  width: 100%; padding: 8px 10px; border-radius: 3px;\n  background: #fffdf7; border: 1px solid rgba(28, 30, 33, 0.28); color: var(--ink, #1c1e21); caret-color: var(--ink, #1c1e21);\n}\n.ds-input textarea { resize: vertical; line-height: 1.6; }\n.ds-input select { appearance: none; padding-right: 32px; background: #fffdf7 url(\"data:image/svg+xml,%3Csvg xmlns='http://www.ds-w3.ds-org/2000/svg' viewBox='0 0 16 16' fill='none' stroke='%23464a50' stroke-width='1.5' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='m4.5 6.5 3.5 3.5 3.5-3.5'/%3E%3C/svg%3E\") right 10px center / 14px no-repeat; }\n.ds-input input:focus, .ds-input textarea:focus, .ds-input select:focus { outline: none; border-color: var(--ink, #1c1e21); box-shadow: 0 0 0 3px rgba(28, 30, 33, 0.12); }\n.ds-input ::placeholder { color: #8a8d92; }\n\n"
+      "refersTo": "input",
+      "description": "白底粗网格描边，聚焦时描边变信号蓝，不加光晕。",
+      "html": "<textarea class=\"ds-input\" rows=\"3\" placeholder=\"对总管说 · 全部项目\"></textarea>",
+      "css": ".ds-input{--paper:#fafbf9;--panel:#f2f4f1;--sunk:#e8ece8;--grid:#dfe5e1;--grid-strong:#c3ccc6;--ink:#1d2226;--ink-2:#454e56;--ink-3:#58616a;--run:#1f5fae;--stop:#cf2f24;--on-stop:#fff7f5;--done:#8a9399;font-family:-apple-system,BlinkMacSystemFont,'PingFang SC',sans-serif;font-size:13.5px;width:280px;background:#fff;color:var(--ink);border:1px solid var(--grid-strong);border-radius:4px;padding:7px 10px;caret-color:var(--run);resize:none}.ds-input:focus{outline:none;border-color:var(--run)}"
     },
     {
-      "name": "导航与待办数",
-      "kind": "nav",
-      "refersTo": "nav-item",
-      "description": "左栏当前入口及待处理数量。",
-      "html": "<div class=\"ds-preview\"><nav class=\"ds-nav-main\" aria-label=\"导航示例\"><button class=\"ds-nav-item ds-is-active\" type=\"button\">待我决定<span class=\"ds-badge\">3</span></button><button class=\"ds-nav-item\" type=\"button\">任务</button><button class=\"ds-nav-item\" type=\"button\">项目对话</button><button class=\"ds-nav-item\" type=\"button\">接入</button></nav></div>",
-      "css": ".ds-preview, .ds-preview * { box-sizing: border-box; } .ds-preview { padding: 22px; font: 14px/1.5 var(--font-ui, -apple-system, BlinkMacSystemFont, \"PingFang SC\", \"Hiragino Sans GB\", \"Noto Sans CJK SC\", \"Microsoft YaHei\", sans-serif); color: var(--ink, #1c1e21); background: var(--paper-sheet, #f3efe5); } :where(.ds-preview) button, :where(.ds-preview) input, :where(.ds-preview) textarea { font: inherit; } .ds-preview button:focus-visible { outline: 2px solid var(--focus, #f0c24d); outline-offset: 2px; } .ds-preview button:disabled { opacity: .45; } @media (prefers-reduced-motion: reduce) { .ds-preview * { transition: none !important; animation: none !important; } }\n.ds-nav-main { display: grid; gap: 2px; }\n.ds-nav-item {\n  display: flex; align-items: center; gap: 9px;\n  width: 100%; border: 0; background: transparent; text-align: left;\n  color: var(--bay-ink-2, #aab0b6); border-radius: 5px;\n  transition: background-color 150ms var(--ease, cubic-bezier(0.2, 0.8, 0.2, 1)), color 150ms var(--ease, cubic-bezier(0.2, 0.8, 0.2, 1));\n}\n.ds-nav-item { height: 34px; padding: 0 10px; font-size: 14px; }\n.ds-nav-item:hover { background: rgba(255, 255, 255, 0.05); color: var(--bay-ink, #e8e9eb); }\n.ds-nav-item.ds-is-active { background: rgba(255, 255, 255, 0.08); color: var(--bay-ink, #e8e9eb); }\n.ds-badge {\n  margin-left: auto; min-width: 20px; height: 20px; padding: 0 6px;\n  display: inline-grid; place-items: center;\n  background: var(--grease, #c63a2e); color: var(--grease-on, #fff4ef);\n  font: 600 12px/1 var(--font-data, \"SF Mono\", ui-monospace, Menlo, Consolas, monospace); border-radius: 10px;\n}\n\n.ds-preview { background: var(--rail, #1e2124); }"
+      "name": "范围按钮",
+      "kind": "chip",
+      "refersTo": "scope-chip",
+      "description": "项目筛选与总管的范围；选中墨底。",
+      "html": "<div class=\"ds-scope\"><button aria-pressed=\"true\">全部项目</button><button>sandbox-a</button></div>",
+      "css": ".ds-scope{--paper:#fafbf9;--panel:#f2f4f1;--sunk:#e8ece8;--grid:#dfe5e1;--grid-strong:#c3ccc6;--ink:#1d2226;--ink-2:#454e56;--ink-3:#58616a;--run:#1f5fae;--stop:#cf2f24;--on-stop:#fff7f5;--done:#8a9399;display:flex;gap:4px}.ds-scope button{font-family:-apple-system,BlinkMacSystemFont,'PingFang SC',sans-serif;font-size:13.5px;font-size:12px;border:1px solid var(--grid-strong);background:transparent;border-radius:3px;padding:1px 9px;color:var(--ink-2);cursor:pointer}.ds-scope button[aria-pressed=true]{background:var(--ink);color:var(--paper);border-color:var(--ink)}"
     },
     {
-      "name": "进程单",
+      "name": "等你处理的一行",
+      "kind": "custom",
+      "description": "同类合成一行：红点、要做什么与总管建议、编号、最久已等、主操作。",
+      "html": "<article class=\"ds-order\"><i></i><div><b>2 个 PR 可以合并</b><small>总管：两个都只改文档，先合 B34B32</small></div><span class=\"n\">B34B32 FAE1C1</span><span class=\"w n\">3 天 16 时</span><button>合并这 2 个</button></article>",
+      "css": ".ds-order{--paper:#fafbf9;--panel:#f2f4f1;--sunk:#e8ece8;--grid:#dfe5e1;--grid-strong:#c3ccc6;--ink:#1d2226;--ink-2:#454e56;--ink-3:#58616a;--run:#1f5fae;--stop:#cf2f24;--on-stop:#fff7f5;--done:#8a9399;font-family:-apple-system,BlinkMacSystemFont,'PingFang SC',sans-serif;font-size:13.5px;display:grid;grid-template-columns:18px 1fr auto auto auto;gap:6px 13.5px;align-items:center;padding:11px 2px;border-top:2px solid var(--ink);border-bottom:1px solid var(--grid-strong);background:var(--paper);color:var(--ink);width:620px}.ds-order i{width:9px;height:9px;border-radius:50%;background:var(--stop);box-shadow:0 0 0 3px rgba(207,47,36,.09)}.ds-order small{display:block;font-size:12px;color:var(--ink);font-weight:400}.ds-order .n{font-family:'Barlow Semi Condensed','DIN Alternate','Arial Narrow',sans-serif;font-variant-numeric:tabular-nums;font-weight:600;color:var(--ink-2)}.ds-order .w{color:var(--stop);font-size:17px}.ds-order button{background:var(--stop);color:var(--on-stop);border:0;border-radius:4px;padding:6px 14px;font-weight:650;cursor:pointer}"
+    },
+    {
+      "name": "进度图的一条任务线",
+      "kind": "custom",
+      "description": "墨线经过的阶段，叠信号蓝（执行中）与加粗红（等你处理）。",
+      "html": "<svg class=\"ds-graph\" viewBox=\"0 0 320 90\"><text x=\"6\" y=\"28\">研发</text><text x=\"6\" y=\"72\">审批</text><path class=\"line\" d=\"M60 24H140V68H300\"/><path class=\"run\" d=\"M60 24H140\"/><path class=\"stop\" d=\"M180 68H300\"/><line class=\"now\" x1=\"300\" x2=\"300\" y1=\"4\" y2=\"86\"/><circle cx=\"300\" cy=\"68\" r=\"3.5\"/></svg>",
+      "css": ".ds-graph{--paper:#fafbf9;--panel:#f2f4f1;--sunk:#e8ece8;--grid:#dfe5e1;--grid-strong:#c3ccc6;--ink:#1d2226;--ink-2:#454e56;--ink-3:#58616a;--run:#1f5fae;--stop:#cf2f24;--on-stop:#fff7f5;--done:#8a9399;width:320px;background:var(--paper)}.ds-graph text{font-family:'Noto Serif SC','Songti SC',serif;font-size:13.5px;font-weight:600;fill:var(--ink)}.ds-graph path{fill:none;stroke-linecap:round;stroke-linejoin:round}.ds-graph .line{stroke:var(--ink-2);stroke-width:1.8}.ds-graph .run{stroke:var(--run);stroke-width:2.4}.ds-graph .stop{stroke:var(--stop);stroke-width:3.4}.ds-graph .now{stroke:var(--run);stroke-dasharray:3 3}.ds-graph circle{fill:var(--stop)}"
+    },
+    {
+      "name": "提议卡",
       "kind": "card",
-      "refersTo": "strip-buff",
-      "description": "纸色表示来源；固定字段展示呼号、标题与阶段。",
-      "html": "<div class=\"ds-preview\"><button class=\"ds-strip ds-paper-buff\" type=\"button\"><span class=\"ds-strip-call\"><span class=\"ds-call\">A021</span><span class=\"ds-proj\">示例项目</span></span><span class=\"ds-strip-body\"><span class=\"ds-title\">补充任务事件历史</span><span class=\"ds-line\">研发 · 正在执行</span></span><span class=\"ds-strip-meta\"><span class=\"ds-ticks\"><i class=\"ds-tick ds-tick-done\"></i><i class=\"ds-tick ds-tick-current\"></i><i class=\"ds-tick\"></i></span></span></button></div>",
-      "css": ".ds-preview, .ds-preview * { box-sizing: border-box; } .ds-preview { padding: 22px; font: 14px/1.5 var(--font-ui, -apple-system, BlinkMacSystemFont, \"PingFang SC\", \"Hiragino Sans GB\", \"Noto Sans CJK SC\", \"Microsoft YaHei\", sans-serif); color: var(--ink, #1c1e21); background: var(--paper-sheet, #f3efe5); } :where(.ds-preview) button, :where(.ds-preview) input, :where(.ds-preview) textarea { font: inherit; } .ds-preview button:focus-visible { outline: 2px solid var(--focus, #f0c24d); outline-offset: 2px; } .ds-preview button:disabled { opacity: .45; } @media (prefers-reduced-motion: reduce) { .ds-preview * { transition: none !important; animation: none !important; } }\n.ds-strip {\n  position: relative;\n  display: grid;\n  grid-template-columns: 92px minmax(0, 1fr) auto;\n  min-height: 60px; width: 100%;\n  padding: 0; border: 0; border-radius: 3px;\n  text-align: left; color: var(--ink, #1c1e21);\n  box-shadow: 0 1px 1px rgba(0, 0, 0, 0.35), 0 6px 14px -8px rgba(0, 0, 0, 0.6);\n  transition: transform 180ms var(--ease, cubic-bezier(0.2, 0.8, 0.2, 1)), box-shadow 180ms var(--ease, cubic-bezier(0.2, 0.8, 0.2, 1));\n}\n.ds-paper-buff { background: var(--paper-buff, #ede2be); }\n.ds-strip:hover { transform: translateX(3px); }\n.ds-strip-call { display: flex; flex-direction: column; justify-content: center; gap: 2px; padding: 8px 10px; border-right: 1px solid var(--rule, rgba(28, 30, 33, 0.18)); min-width: 0; }\n.ds-call { position: relative; align-self: flex-start; padding: 0 3px; margin-left: -3px; font: 700 14px/1.2 var(--font-data, \"SF Mono\", ui-monospace, Menlo, Consolas, monospace); letter-spacing: 0.04em; }\n.ds-proj { font-size: 11.5px; color: var(--ink-3, #5a5e64); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }\n.ds-strip-body { display: flex; flex-direction: column; justify-content: center; padding: 9px 12px; min-width: 0; }\n.ds-title { font-size: 14px; font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }\n.ds-line { margin-top: 2px; font-size: 12.5px; color: var(--ink-2, #464a50); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }\n.ds-strip-meta { display: flex; flex-direction: column; align-items: flex-end; justify-content: center; gap: 6px; padding: 9px 12px 9px 0; }\n.ds-ticks { display: inline-flex; gap: 2px; }\n.ds-tick { display: block; width: 9px; height: 11px; border: 1.5px solid rgba(28, 30, 33, 0.28); border-radius: 1px; }\n.ds-tick-done { background: var(--ink, #1c1e21); border-color: var(--ink, #1c1e21); }\n.ds-tick-current { border-color: var(--ink, #1c1e21); background: linear-gradient(var(--ink, #1c1e21), var(--ink, #1c1e21)) bottom / 100% 40% no-repeat; }\n\n.ds-preview { background: var(--bay, #272a2e); min-width: 340px; }"
-    },
-    {
-      "name": "放行板",
-      "kind": "custom",
-      "refersTo": "decision-plate",
-      "description": "展开进程单底部唯一反白的决定区域。",
-      "html": "<div class=\"ds-preview\"><section class=\"ds-plate\"><header class=\"ds-plate-head\"><h2 class=\"ds-plate-title\">合并审批</h2><span class=\"ds-plate-age\">等了 3 分钟</span></header><label class=\"ds-plate-note\"><span>说明</span><textarea rows=\"2\" placeholder=\"可选；要求修改时必填\"></textarea></label><div class=\"ds-plate-actions\"><button class=\"ds-btn-grease\" type=\"button\">批准</button><button class=\"ds-btn-plate\" type=\"button\">要求修改</button></div></section></div>",
-      "css": ".ds-preview, .ds-preview * { box-sizing: border-box; } .ds-preview { padding: 22px; font: 14px/1.5 var(--font-ui, -apple-system, BlinkMacSystemFont, \"PingFang SC\", \"Hiragino Sans GB\", \"Noto Sans CJK SC\", \"Microsoft YaHei\", sans-serif); color: var(--ink, #1c1e21); background: var(--paper-sheet, #f3efe5); } :where(.ds-preview) button, :where(.ds-preview) input, :where(.ds-preview) textarea { font: inherit; } .ds-preview button:focus-visible { outline: 2px solid var(--focus, #f0c24d); outline-offset: 2px; } .ds-preview button:disabled { opacity: .45; } @media (prefers-reduced-motion: reduce) { .ds-preview * { transition: none !important; animation: none !important; } }\n.ds-plate {\n  margin: 0;\n  display: grid; gap: 12px;\n  padding: 16px 20px 18px;\n  background: var(--ink, #1c1e21); color: var(--paper-sheet, #f3efe5);\n  border-radius: 5px;\n}\n.ds-plate-head { display: flex; align-items: baseline; gap: 12px; flex-wrap: wrap; }\n.ds-plate-title { font-size: 15px; font-weight: 650; flex: 1; min-width: 12em; }\n.ds-plate-age { font: 12px var(--font-data, \"SF Mono\", ui-monospace, Menlo, Consolas, monospace); color: var(--bay-ink-3, #8f959c); }\n.ds-plate-note { display: grid; gap: 5px; font-size: 12.5px; color: var(--bay-ink-2, #aab0b6); }\n.ds-plate textarea, .ds-plate input {\n  width: 100%; resize: vertical; padding: 8px 10px; border-radius: 4px;\n  background: #25282c; border: 1px solid #40454b; color: var(--bay-ink, #e8e9eb); caret-color: var(--bay-ink, #e8e9eb);\n}\n.ds-plate textarea:focus, .ds-plate input:focus { outline: none; border-color: var(--bay-ink-2, #aab0b6); }\n.ds-plate-actions { display: flex; flex-wrap: wrap; gap: 8px; }\n.ds-btn-grease, .ds-btn-plate {\n  display: inline-flex; align-items: center; justify-content: center; gap: 6px;\n  border-radius: 4px; font-size: 13px; font-weight: 600; white-space: nowrap;\n  transition: background-color 150ms var(--ease, cubic-bezier(0.2, 0.8, 0.2, 1)), border-color 150ms var(--ease, cubic-bezier(0.2, 0.8, 0.2, 1)), color 150ms var(--ease, cubic-bezier(0.2, 0.8, 0.2, 1)), opacity 150ms var(--ease, cubic-bezier(0.2, 0.8, 0.2, 1));\n}\n.ds-btn-grease { padding: 8px 18px; border: 0; background: var(--grease, #c63a2e); color: var(--grease-on, #fff4ef); }\n.ds-btn-grease:hover:not(:disabled) { background: var(--grease-deep, #a32c22); }\n.ds-btn-plate { padding: 7px 14px; border: 1px solid #4b5056; background: transparent; color: var(--bay-ink, #e8e9eb); }\n.ds-btn-plate:hover:not(:disabled) { border-color: var(--bay-ink-2, #aab0b6); background: rgba(255, 255, 255, 0.05); }\n\n.ds-plate-title { margin: 0; }"
-    },
-    {
-      "name": "项目方案审核",
-      "kind": "custom",
-      "description": "项目对话下方的带版本方案、任务依赖和审核意见；窄窗口仅可阅读审核内容。",
-      "html": "<section class=\"ds-project-plan\"><h2>方案第 1 版 · 待方案审核</h2><details open><summary>方案与 2 个工作项</summary><ol><li><strong>state · 补齐登录错误状态</strong><p>区分网络断开与令牌失效</p><p class=\"ds-note\">验收：两类失败均有回归测试</p><p class=\"ds-note\">无前置，可独立开始</p></li><li><strong>retry · 加入重试入口</strong><p>恢复后无需重启即可重连</p><p class=\"ds-note\">验收：恢复后原输入仍可用</p><p class=\"ds-note\">前置：state</p></li></ol></details><label class=\"ds-input\"><span>审核意见（要求修改时必填）</span><textarea rows=\"2\"></textarea></label><div class=\"ds-review-actions\"><button class=\"ds-btn-ink\" type=\"button\">批准并创建 2 个工作项</button><button class=\"ds-btn-ghost\" type=\"button\">要求修改</button><button class=\"ds-btn-ghost\" type=\"button\">拒绝</button></div><p class=\"ds-compact-hint\">拉宽窗口后在这里审核方案。</p></section>",
-      "css": ".ds-project-plan { padding:18px 20px; border-top:1px solid var(--rule, rgba(28,30,33,.18)); display:grid; gap:12px; color:var(--ink,#1c1e21); background:var(--paper-sheet,#f3efe5); font:14px/1.5 var(--font-ui,-apple-system,BlinkMacSystemFont,\"PingFang SC\",sans-serif); } .ds-project-plan h2,.ds-project-plan p,.ds-project-plan ol { margin:0; } .ds-project-plan h2 { font-size:12.5px; font-weight:600; letter-spacing:.12em; color:var(--ink-3,#5a5e64); } .ds-project-plan summary { cursor:pointer; } .ds-project-plan ol { padding:0; list-style:none; } .ds-project-plan li { padding:12px 0; border-bottom:1px dotted var(--rule,rgba(28,30,33,.18)); } .ds-note { color:var(--ink-2,#464a50); font-size:13px; } .ds-input { display:grid; gap:5px; font-size:12.5px; font-weight:600; } .ds-input textarea { resize:vertical; padding:8px 10px; border:1px solid rgba(28,30,33,.28); border-radius:3px; background:#fffdf7; color:var(--ink,#1c1e21); font:inherit; } .ds-input textarea:focus { outline:2px solid var(--focus,#f0c24d); outline-offset:2px; } .ds-review-actions { display:flex; flex-wrap:wrap; gap:16px; } .ds-review-actions button { padding:8px 18px; border:0; border-radius:4px; font:600 13px var(--font-ui,-apple-system,BlinkMacSystemFont,\"PingFang SC\",sans-serif); cursor:pointer; transition:opacity 150ms; } .ds-btn-ink { background:var(--ink,#1c1e21); color:var(--paper-sheet,#f3efe5); } .ds-btn-ghost { padding:6px 8px; background:transparent; color:var(--ink-2,#464a50); font-weight:500; } .ds-btn-ink:hover:not(:disabled) { background:#33363b; } .ds-btn-ghost:hover:not(:disabled) { color:var(--ink,#1c1e21); background:rgba(28,30,33,.06); } .ds-review-actions button:focus-visible { outline:2px solid var(--focus,#f0c24d); outline-offset:2px; } .ds-review-actions button:disabled { opacity:.45; cursor:default; } .ds-compact-hint { display:none; } @media (max-width:760px) { .ds-review-actions { display:none; } .ds-compact-hint { display:block; color:var(--ink-2,#464a50); font-size:13px; } } @media (prefers-reduced-motion:reduce) { .ds-review-actions button { transition:none; } }"
+      "description": "总管要做写动作时的卡片：写明会做什么，建吧 / 先不。",
+      "html": "<section class=\"ds-proposal\"><p class=\"k\">提议 · 发布任务</p><p>在 sandbox-a 发布任务「补一个 HEAD 请求的支持」</p><div><button class=\"go\">建吧</button><button>先不</button></div></section>",
+      "css": ".ds-proposal{--paper:#fafbf9;--panel:#f2f4f1;--sunk:#e8ece8;--grid:#dfe5e1;--grid-strong:#c3ccc6;--ink:#1d2226;--ink-2:#454e56;--ink-3:#58616a;--run:#1f5fae;--stop:#cf2f24;--on-stop:#fff7f5;--done:#8a9399;font-family:-apple-system,BlinkMacSystemFont,'PingFang SC',sans-serif;font-size:13.5px;width:300px;padding:10px 12px;border:1px solid var(--grid-strong);border-left:3px solid var(--ink);border-radius:4px;background:var(--paper);color:var(--ink);display:grid;gap:6px}.ds-proposal p{margin:0}.ds-proposal .k{font-size:12px;color:var(--ink-3)}.ds-proposal div{display:flex;gap:6px}.ds-proposal button{border:1px solid var(--grid-strong);background:transparent;border-radius:4px;padding:5px 11px;color:var(--ink-2);cursor:pointer}.ds-proposal .go{background:var(--ink);color:var(--paper);border:0;font-weight:600}"
     }
   ],
   "narrative": {
-    "northStar": "进程单塔台",
-    "overview": "每个任务是一张纸质进程单，插在石墨色阳极铝的进程单架上，在槽位之间被推着走；人只在放行时落下红色油性笔。界面分三层金属：最深的左栏导航、中间的进程单架、最浅的详情底板，纸张放在金属之上，靠纸色与金属色的明度反差自成结构，不需要卡片描边。\n\n密度是塔台式的：固定字段格、等宽呼号、一行一事的批注时间线，信息紧凑但每一格位置固定，扫一眼就知道该看哪。动效只表达「进程单被推动」：进程单平移、放行红笔描画、阶段刻度填充。拒绝开发者仪表盘的卡片网格、霓虹强调与米色杂志风。",
+    "northStar": "图纸大厅",
+    "overview": "偃师是一张摊开的图纸：竖轴是阶段（方案 → 研发 → 交付 · CI → 测试 → 审批 → 完成），横轴是时间，每个任务是图上的一条线——竖线是很快通过的阶段，横线是停在某个阶段，返工时线往上走回研发。画法借铁路运行图，说法一律用研发的话（「已等 3 天 18 时」「coder · 研发 已 1 时」），不用「列车」「放行」这类铁路词。\n\n一屏回答「谁在做、卡在哪、等了多久、哪些事等你、今天花了多少」：顶栏计数，左边是进度图和「等你处理」，右边常驻总管——唯一的对话对象。点任何任务都从右侧滑出抽屉，不跳页，Esc 回到大厅。白天是浅灰绿的图纸，夜间是晒图的深蓝；「偃师」的文化意味只落在品牌字和阶段名的衬线上，点到为止。\n\n要避开的：普通 SaaS 后台的卡片网格、花哨装饰与渐变、太沉闷、装饰抢了信息。",
     "keyCharacteristics": [
-      "石墨三层架 + 两种纸色（手动发布米黄、来自 Issue 浅蓝），展开的单子用更白的纸。",
-      "红色油性笔只属于人的决定与需要人处理的事。",
-      "全界面唯一的反白（墨底纸字）是放行板。",
-      "等宽字体只用于数据：呼号、时刻、编号、金额、Agent 名。",
-      "没有卡片边框：纸边、槽位、纸内的细分隔线就是结构。"
+      "四种语义色：进行中信号蓝、等你处理红、经过的阶段墨色、已结束淡灰；其余全是图纸与墨。",
+      "红色只给需要人决定的事：红色停留段、等待时长、决定按钮。",
+      "数字、编号、时刻用 Barlow Semi Condensed 等宽数字；品牌、章节与阶段名用 Noto Serif SC；正文系统字体。",
+      "没有卡片：网格线、粗细分隔线与底色深浅就是结构。",
+      "详情全在右侧抽屉；设置是同一张图纸上的另一页。"
     ],
     "rules": [
       {
-        "name": "The Red Pen Rule",
-        "body": "红色只属于人的决定和需要人处理的事。Agent 的进度、普通状态、装饰一律不用红。",
+        "name": "Red Is A Decision",
+        "body": "红色只给需要人决定的事和对应按钮；失败、错误、警告都用墨色加粗，不用红。",
         "section": "colors"
       },
       {
-        "name": "The One Reversal Rule",
-        "body": "一屏只有一处反白：放行板（墨底白纸字）。其他任何面板都不得用墨底。",
+        "name": "Four Meanings",
+        "body": "线与点只有四种颜色：蓝在执行、红在等你、墨经过、灰已结束。不加第五种状态色。",
         "section": "colors"
       },
       {
-        "name": "The Two Papers Rule",
-        "body": "纸色表示来源，不表示状态：米黄是手动发布，浅蓝是来自 Issue；状态靠刻度、红圈、勘误条、盖章表达。",
+        "name": "Night Rewrite",
+        "body": "暗色不是反相：图纸换成晒图深蓝，信号色提亮（蓝 #8cc8ff、红 #ff7d5e），其上的字改为深色；正文与说明对比度 ≥ 4.5:1。",
         "section": "colors"
       },
       {
-        "name": "The Mono-Is-Data Rule",
-        "body": "等宽字体只给呼号、时刻、编号、金额、Agent 名这类数据；标题、说明、按钮、标签一律系统 UI 字体。",
+        "name": "Four Sizes",
+        "body": "字号只用 12 / 13.5 / 17 / 22。",
         "section": "typography"
       },
       {
-        "name": "The No-Uppercase Rule",
-        "body": "不做全大写小标签；分组名就是普通的 12px 中文标签。",
+        "name": "Bundled Serif",
+        "body": "衬线字只打包用到的字（`lobby.ts` 的 `SERIF_TEXT`）；新增衬线文字后运行 `pnpm desktop:fonts` 重新生成子集。CSP 不允许外部字体源。",
         "section": "typography"
       },
       {
-        "name": "The Cocked Strip Rule",
-        "body": "待人处理不靠颜色块突出，而是让纸物理地凸出槽位，再由红笔圈出呼号。",
+        "name": "Flat Desk",
+        "body": "大厅里的东西都贴在图纸上；只有抽屉、跳转面板和决定区浮起来。",
         "section": "elevation"
       }
     ],
     "dos": [
-      "**Do** 把红色 (grease) 只用在人的决定和需要人处理的事上：批准按钮、红圈、待处理刻度、勘误条、徽标。",
-      "**Do** 让放行板保持全界面唯一的墨底反白，并作为展开单子的最后一截贴底。",
-      "**Do** 用纸色区分来源（米黄 = 手动发布，浅蓝 = 来自 Issue），用刻度、红圈、勘误条、盖章表达状态。",
-      "**Do** 呼号、时刻、编号、金额、Agent 名用等宽数据字体并开启等宽数字。",
-      "**Do** 用纸边、槽位与纸内 rule 细线做结构；需要突出的单子用物理位移（斜插凸出）而不是加框。",
-      "**Do** 在 ≤760px 时切换到单栏紧凑模式，放行板只读。"
+      "Do 红色只用于等你决定的事与决定按钮（stop #cf2f24 / 夜 #ff7d5e）。",
+      "Do 数字、编号、时刻用 Barlow Semi Condensed 等宽数字（`.n`）。",
+      "Do 详情、表单、对话都在右侧抽屉里打开，Esc 关闭。",
+      "Do 文案用研发的说法：「已等 3 天 18 时」「coder · 研发 已 1 时」「核心 · 合并中」。",
+      "Do 亮暗两套都核对对比度（正文与说明 ≥ 4.5:1），并遵守 `prefers-reduced-motion`。"
     ],
     "donts": [
-      "**Don't** 给进程单或面板加卡片描边，也不要做均匀卡片网格。",
-      "**Don't** 用红色表示 Agent 的进度、普通高亮或装饰。",
-      "**Don't** 在放行板之外再出现墨底反白面板。",
-      "**Don't** 使用霓虹色、发光阴影或渐变强调色。",
-      "**Don't** 用等宽字体排标题、说明或按钮文字。",
-      "**Don't** 做全大写小标签或在标题上方加引导小字。"
+      "Don't 用卡片网格、渐变、玻璃拟态或装饰插图——这不是 SaaS 后台。",
+      "Don't 用铁路说法（「列车」「放行」「车次」）。",
+      "Don't 加第五种状态色，也不要把失败或警告画成红色。",
+      "Don't 引用外部字体或脚本源（CSP 只允许 self）；新的衬线字要重新生成子集。",
+      "Don't 用 `window.confirm` / `alert` / `prompt`（WKWebView 不弹系统对话框）；需要确认时用界面内的两步按钮。"
     ]
   }
 }
