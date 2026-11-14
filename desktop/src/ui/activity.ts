@@ -5,11 +5,12 @@
  * 运行中输入（PC-07 第一片）：核心打开 worker.liveInput 且本机 Docker 执行 Claude Code 时，可以补充一条消息，
  * 它做完当前这一步后看到；其余情况输入框停用并写明原因。
  * 直接接管（PC-07 第二片）：同样的条件下可以接管，横幅变蓝「你在直接和 coder 对话，总管只旁观」，
- * 可以打断这一步、交还总管（先在界面里确认一次）。工具审批随 PC-07 后续切片。
+ * 可以打断这一步、交还总管（先在界面里确认一次）。
+ * 工具审批（PC-07 第三片）：接管期间白名单外的工具调用以红色卡片等你「允许这一次 / 拒绝」。
  */
 import { STAGE_LABELS } from '../board.js';
 import { actorOf } from '../timeline.js';
-import type { BoardItem, StageActivity, StageTask } from '../types.js';
+import type { BoardItem, StageActivity, StageApproval, StageTask } from '../types.js';
 import { esc } from './dom.js';
 
 /** 可以旁观的阶段：由 Agent（不是核心）执行过的最近一个；没有时 undefined */
@@ -30,7 +31,7 @@ export function watchEntry(item: Pick<BoardItem, 'id' | 'stages'>): string {
 const STATUS_MARK: Record<'running' | 'ok' | 'failed', string> = { running: '进行中', ok: '完成', failed: '失败' };
 
 /**
- * 旁观视图的过程区：步骤按时间排列，下面是你在执行中补充的消息与是否已送达。
+ * 旁观视图的过程区：步骤按时间排列，下面是你在执行中补充的消息与是否已送达，以及回答过的工具审批。
  * 单独导出：执行中每几秒刷新时只换这一块，不冲掉输入框里正在写的内容。
  */
 export function watchLogHtml(activity: StageActivity | undefined, error?: string): string {
@@ -38,9 +39,34 @@ export function watchLogHtml(activity: StageActivity | undefined, error?: string
     : !activity.steps.length ? `<p class="discussion-empty">${activity.running ? '刚开始执行，还没有输出。' : '这次尝试没有留下可读的输出。'}</p>`
     : `<ol class="watch-steps">${activity.steps.map(step => step.kind === 'tool'
         ? `<li class="watch-tool is-${step.status}"><span class="watch-mark">${STATUS_MARK[step.status]}</span><span class="watch-label">${esc(step.label)}</span>${step.detail ? `<code>${esc(step.detail)}</code>` : ''}</li>`
+        : step.kind === 'interrupted' ? '<li class="watch-tool"><span class="watch-mark">已打断</span><span class="watch-label">你打断了这一步</span></li>'
         : `<li class="watch-${step.kind}"><div class="prose">${esc(step.text)}</div></li>`).join('')}</ol>`;
   const sent = activity?.input?.sent ?? [];
-  return steps + (sent.length ? `<ol class="watch-sent" aria-label="你在执行中补充的">${sent.map(input => `<li class="watch-input"><span class="watch-mark">${input.delivered ? '已送达' : '等待送达'}</span><div class="prose">${esc(input.text)}</div></li>`).join('')}</ol>` : '');
+  const decided = (activity?.approvals ?? []).filter(approval => approval.status !== 'pending');
+  return steps + (sent.length ? `<ol class="watch-sent" aria-label="你在执行中补充的">${sent.map(input => `<li class="watch-input"><span class="watch-mark">${input.delivered ? '已送达' : '等待送达'}</span><div class="prose">${esc(input.text)}</div></li>`).join('')}</ol>` : '')
+    + (decided.length ? `<ol class="watch-sent" aria-label="回答过的审批">${decided.map(approval => `<li class="watch-tool"><span class="watch-mark">${approvalVerdict(approval)}</span><span class="watch-label">${esc(approval.tool)}</span><code>${esc(approval.detail)}</code></li>`).join('')}</ol>` : '');
+}
+
+/** 回答过的审批怎么说：谁允许 / 拒绝；core 表示没人接管或交还时按白名单拒绝 */
+function approvalVerdict(approval: StageApproval): string {
+  if (approval.by === 'core') return '按白名单拒绝';
+  return approval.status === 'allowed' ? '你允许了这一次' : '你拒绝了';
+}
+
+/**
+ * 等你批准的工具调用（PC-07 第三片）：只在你接管时出现，是这个视图里唯一的红色。
+ * 允许只放行这一次，网络与凭证仍在容器与核心代理的边界之内。单独导出：刷新时只换这一块。
+ */
+export function watchApprovalsHtml(activity: StageActivity | undefined, control: WatchControlState = {}): string {
+  if (!activity?.takeover.by) return '';
+  const pending = (activity.approvals ?? []).filter(approval => approval.status === 'pending');
+  const busy = control.busy ? ' disabled' : '';
+  return pending.map(approval => `<section class="watch-approval" aria-label="等你批准">
+    <p class="watch-approval-title">${esc(activityWho(activity))} 想用 ${esc(approval.tool)}</p>
+    <code>${esc(approval.detail)}</code>
+    <div class="plate-actions"><button type="button" class="btn-grease" data-watch-approve="${esc(approval.id)}"${busy}>允许这一次</button><button type="button" class="btn-ghost" data-watch-deny="${esc(approval.id)}"${busy}>拒绝</button></div>
+    <p class="setup-note">它在等你决定。只放行这一次；网络与凭证仍按容器和核心代理的边界。</p>
+  </section>`).join('');
 }
 
 /** 输入区的说明：能补充时说明何时生效（接管前后不同），不能时写明原因 */
@@ -48,8 +74,8 @@ export function watchInputNote(activity: StageActivity | undefined): string {
   if (!activity) return '';
   if (!activity.input?.available) return esc(activity.input?.reason ?? activity.takeover.reason ?? '');
   const who = esc(activityWho(activity));
-  if (activity.takeover.by) return `${who} 做完当前这一步后会看到；要它马上停下当前这一步，用「打断这一步」。需要批准的命令仍按白名单处理。`;
-  return `${who} 做完当前这一步后会看到。接管后还可以打断这一步，总管只旁观，直到你交还。`;
+  if (activity.takeover.by) return `${who} 做完当前这一步后会看到；要它马上停下当前这一步，用「打断这一步」。白名单外的工具会在上面等你批准。`;
+  return `${who} 做完当前这一步后会看到。接管后还可以打断这一步、批准白名单外的工具，总管只旁观，直到你交还。`;
 }
 
 /** 输入框的提示文字：接管后是直接告诉它怎么做 */
@@ -103,6 +129,7 @@ export function watchSheet(workItemId: string, title: string, activity: StageAct
     <header class="sheet-head"><h1 class="sheet-title">${esc(title)}</h1><p class="setup-note">按时间排列：它说的话、读写的文件、跑的命令与成败、最后的结论。${activity?.running ? '执行中每几秒刷新。' : ''}</p></header>
     <section class="discussion talk-body" aria-label="执行过程">
       <div data-watch-log>${watchLogHtml(activity, error)}</div>
+      <div data-watch-approvals>${watchApprovalsHtml(activity, control)}</div>
       <form class="discussion-compose" data-watch-input="${esc(activity?.stageId ?? '')}">
         <textarea name="input" rows="2" maxlength="8000" aria-label="给执行中的 Agent 的消息"${open ? '' : ' disabled'} placeholder="${esc(watchPlaceholder(activity))}"></textarea>
         <div class="discussion-actions"><p class="discussion-error" role="alert" hidden></p><button type="submit" class="btn-ink"${open ? '' : ' disabled'}>发送</button></div>

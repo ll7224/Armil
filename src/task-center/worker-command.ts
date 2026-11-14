@@ -107,13 +107,16 @@ export function workerCommand(
 ): string[] {
   if (agent.engine === 'claude-code' && live) {
     // 运行中输入（PC-07）：由 agent-os-relay 启动，stdin 改为 stream-json 输入；提示词作为第 1 条输入写进控制目录，
-    // 人补充的消息并入当前一轮。其余参数与非交互时相同：dontAsk + 白名单，不跳过权限检查
+    // 人补充的消息并入当前一轮。其余参数与非交互时相同：dontAsk + 白名单，不跳过权限检查。
+    // --permission-prompt-tool stdio 在 dontAsk 下不起作用（白名单外直接拒绝、不会来问）；接管时核心切到 default，
+    // 白名单外的调用才经它交给核心审批（PC-07 第三片）
     return [
       'agent-os-relay', CONTROL_MOUNT, '--',
       'claude', '-p', '--input-format', 'stream-json',
       '--output-format', 'stream-json', '--verbose',
       '--model', agent.model,
       '--permission-mode', 'dontAsk',
+      '--permission-prompt-tool', 'stdio',
       '--allowedTools', ...worker.claudeAllowedTools,
     ];
   }

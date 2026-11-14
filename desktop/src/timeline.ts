@@ -30,6 +30,7 @@ export type HistoryEvent =
   | { seq: number; createdAt: string; type: 'stage_task.input'; payload: { workItemId: string; stageId: string; attempt: number; inputSeq: number; body: string; actor: string } }
   | { seq: number; createdAt: string; type: 'stage_task.takeover'; payload: { workItemId: string; stageId: string; attempt: number; action: 'taken' | 'interrupted' | 'handed_back' | 'cancelled'; actor: string; inputSeq?: number;
       snapshot?: { head: string; commits: Array<{ sha: string; subject: string }>; modified: string[] }; reason?: string } }
+  | { seq: number; createdAt: string; type: 'stage_task.approval'; payload: { workItemId: string; stageId: string; attempt: number; requestId: string; tool: string; detail: string; allowed: boolean; actor: string; inputSeq: number } }
   | { seq: number; createdAt: string; type: 'stage_task.stale_result'; payload: { workItemId: string; stageId: string; attempt: number; outcome: 'completed' | 'failed' | 'needs_attention' | 'rework' | 'released'; detail?: string } };
 
 /**
@@ -268,6 +269,12 @@ export function buildTimeline(events: HistoryEvent[]): TimelineEntry[] {
         // 运行中输入（PC-07 第一片）：人在执行中补充的消息；是否送达看旁观视图
         const stage = stages.get(event.payload.stageId);
         push(event, { actor: person(event.payload.actor), tone: 'human', text: `在${stage ? `${stageName(stage)}` : ''}第 ${event.payload.attempt} 次执行中补充：${event.payload.body.replace(/\s+/g, ' ').slice(0, 60)}${event.payload.body.length > 60 ? '…' : ''}`, detail: event.payload.body });
+        break;
+      }
+      case 'stage_task.approval': {
+        // 接管期间的工具审批（PC-07 第三片）：只记人的决定；无人接管时核心按白名单拒绝的不进时间线
+        const { tool, detail, allowed } = event.payload;
+        push(event, { actor: person(event.payload.actor), tone: 'human', text: `${allowed ? '允许了这一次' : '拒绝了'} ${tool}：${detail.replace(/\s+/g, ' ').slice(0, 60)}${detail.length > 60 ? '…' : ''}`, detail });
         break;
       }
       case 'stage_task.takeover': {

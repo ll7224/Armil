@@ -158,15 +158,29 @@ export interface UsageOverview {
 }
 
 /** 执行中的 Agent 在做什么（大厅 L6 的第一步：旁观）；接管随 PC-07 */
+/** 接管期间交来的一次工具审批（PC-07 第三片） */
+export interface StageApproval {
+  id: string;
+  tool: string;
+  /** 命令、地址或文件 */
+  detail: string;
+  at: string;
+  status: 'pending' | 'allowed' | 'denied';
+  by?: string;
+  decidedAt?: string;
+}
+
 export interface StageActivity {
   stageId: string; stageKey: string; attempt: number; agentId?: string; engine: string;
   /** 这次尝试是否还在执行 */
   running: boolean;
-  steps: Array<{ kind: 'text'; text: string } | { kind: 'tool'; id: string; label: string; detail?: string; status: 'running' | 'ok' | 'failed' } | { kind: 'result'; text: string } | { kind: 'error'; text: string }>;
+  steps: Array<{ kind: 'text'; text: string } | { kind: 'tool'; id: string; label: string; detail?: string; status: 'running' | 'ok' | 'failed' } | { kind: 'result'; text: string } | { kind: 'error'; text: string } | { kind: 'interrupted' }>;
   /** 运行中输入（PC-07 第一片）：能否补充、不能时的原因、已补充的消息与是否已送达；旧核心没有这一项 */
   input?: { available: boolean; reason?: string; sent: Array<{ seq: number; text: string; at: string; actor?: string; delivered: boolean }> };
   /** 直接接管（PC-07）：能否接管、不能时的原因；by / at 表示正在被谁接管 */
   takeover: { available: boolean; reason?: string; by?: string; at?: string };
+  /** 接管期间交来的工具审批（PC-07 第三片）：pending 的等你允许这一次或拒绝；by 为 core 表示按白名单拒绝的 */
+  approvals?: StageApproval[];
 }
 
 /** 审批规则的一条代办（大厅 L7）：scheduled 到 executeAt 再核对一次才执行，期间可撤销 */

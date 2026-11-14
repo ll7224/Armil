@@ -666,3 +666,9 @@ kbd { display: inline-block; min-width: 20px; padding: 0 5px; margin: 0 1px; bor
   .stroke path { stroke-dashoffset: 0; }
   .train .depart { stroke-dashoffset: 0; }
 }
+
+/* 接管期间等你批准的工具调用（PC-07 第三片）：这个视图里唯一的红色 */
+.watch-approval { display: grid; gap: 6px; margin: 4px 0 8px; padding: 10px 12px; border-left: 3px solid var(--stop); background: var(--stop-soft); }
+.watch-approval-title { margin: 0; font-weight: 650; color: var(--stop); }
+.watch-approval code { white-space: pre-wrap; word-break: break-all; }
+.watch-approval .setup-note { margin: 0; }

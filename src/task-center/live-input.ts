@@ -6,6 +6,7 @@
  * - 转发进程按序号写进 CLI 的 stdin，写完把已送达的最大序号写进 ack.json；
  * - inbox/close 表示送完已有输入后关闭 stdin（CLI 正常结束）；state.json 记录 CLI 进程与退出码。
  * - takeover.json（PC-07 第二片）表示有人直接接管：每一轮结束时不关闭输入，等人说话，交还时删掉并关闭输入。
+ * - approvals/<请求 id>.json（PC-07 第三片）：CLI 交给核心审批的工具调用，从日志里读出后记下；回答是 inbox 里 kind 为 approval 的输入。
  * 状态全在文件里：核心重启后新建实例即可接着写，不重复、不丢。一个控制目录同时只有核心这一个写入方。
  * 原型与核实见 docs/superpowers/specs/2026-11-11-pc07-cli-takeover-verification.md。
  */
@@ -18,6 +19,66 @@ export const CONTROL_MOUNT = '/agent-os/control';
 /** Claude Code stream-json 输入的一条用户消息 */
 export function claudeUserLine(text: string): string {
   return JSON.stringify({ type: 'user', message: { role: 'user', content: [{ type: 'text', text }] }, parent_tool_use_id: null, session_id: '' });
+}
+
+/**
+ * 运行中切换 Claude Code 的权限模式（PC-07 第三片）。无人值守用 dontAsk：白名单外的工具直接拒绝、不会来问；
+ * 接管期间切到 default：白名单内照常执行，白名单外的交给核心（--permission-prompt-tool stdio），由接管的人决定。
+ * 2026-11-14 在 Worker 镜像里用假模型核实（Claude Code 2.1.314）：切换立即生效，切回 dontAsk 后又直接拒绝，不需要先发 initialize。
+ */
+export function claudeModeLine(seq: number, mode: 'dontAsk' | 'default'): string {
+  return JSON.stringify({ type: 'control_request', request_id: `mode-${seq}`, request: { subtype: 'set_permission_mode', mode } });
+}
+
+/** CLI 交给核心审批的一次工具调用 */
+export interface ApprovalRequest {
+  id: string;
+  tool: string;
+  input: Record<string, unknown>;
+  /** 读日志时的时刻（请求本身不带时间） */
+  at: string;
+}
+
+/** 给接口与界面看的审批请求：参数只给一行摘要；status 为 pending 时等接管的人决定 */
+export interface ApprovalView {
+  id: string;
+  tool: string;
+  detail: string;
+  at: string;
+  status: 'pending' | 'allowed' | 'denied';
+  /** 谁回答的：接管的人，或 core（无人接管、交还时按白名单拒绝） */
+  by?: string;
+  decidedAt?: string;
+}
+
+/** 审批请求的 id 会成为文件名：只接受 CLI 实际给出的 UUID 一类字符 */
+const REQUEST_ID = /^[A-Za-z0-9-]{1,80}$/;
+
+/** 从一行 Claude Code 输出里读出审批请求（control_request / can_use_tool）；不是时 undefined */
+export function claudeApprovalRequest(line: string): Omit<ApprovalRequest, 'at'> | undefined {
+  if (!line.startsWith('{')) return undefined;
+  let event: { type?: unknown; request_id?: unknown; request?: { subtype?: unknown; tool_name?: unknown; input?: unknown } };
+  try { event = JSON.parse(line); } catch { return undefined; }
+  if (event.type !== 'control_request' || event.request?.subtype !== 'can_use_tool') return undefined;
+  if (typeof event.request_id !== 'string' || !REQUEST_ID.test(event.request_id)) return undefined;
+  const input = event.request.input && typeof event.request.input === 'object' ? event.request.input as Record<string, unknown> : {};
+  return { id: event.request_id, tool: String(event.request.tool_name ?? '未知工具'), input };
+}
+
+/**
+ * 回答一次审批。允许只放行这一次（原样交回参数，不带「以后都允许」的规则）；拒绝时说明交给 Agent。
+ */
+export function claudeApprovalLine(request: Pick<ApprovalRequest, 'id' | 'input'>, allow: boolean, message: string): string {
+  return JSON.stringify({ type: 'control_response', response: { subtype: 'success', request_id: request.id,
+    response: allow ? { behavior: 'allow', updatedInput: request.input } : { behavior: 'deny', message } } });
+}
+
+/** 审批卡片上给人看的一行：命令、地址或文件，其余参数截断展示 */
+export function approvalDetail(request: Pick<ApprovalRequest, 'tool' | 'input'>): string {
+  const { input } = request;
+  const pick = ['command', 'url', 'file_path', 'notebook_path', 'path', 'pattern', 'query'].find(key => typeof input[key] === 'string');
+  const text = pick ? String(input[pick]) : JSON.stringify(input);
+  return text.length > 500 ? `${text.slice(0, 500)}…` : text;
 }
 
 /** 打断控制请求的 request_id 前缀：CLI 的回应带着它出现在日志里，据此认出被打断的那一轮 */
@@ -101,11 +162,11 @@ export class AttemptInbox {
 
   /**
    * 追加一条输入（一行协议消息）；已关闭时拒绝。
-   * @param line 协议消息，或按序号生成协议消息（打断请求要用序号作 request_id）
-   * @param meta.kind 控制请求（打断）不算人补充的消息，不出现在 inputs() 里
+   * @param line 协议消息，或按序号生成协议消息（打断、切换模式要用序号作 request_id）
+   * @param meta.kind 控制请求与审批回答不算人补充的消息，不出现在 inputs() 里；审批回答带上请求 id 与决定
    * @returns 这条输入的序号
    */
-  send(line: string | ((seq: number) => string), meta: { actor?: string; text?: string; kind?: 'interrupt' } = {}): number {
+  send(line: string | ((seq: number) => string), meta: { actor?: string; text?: string; kind?: 'interrupt' | 'mode' | 'approval'; requestId?: string; allow?: boolean } = {}): number {
     if (this.closed()) throw new Error('这次执行已经结束输入，不能再补充');
     const seq = this.lastSeq() + 1;
     const file = join(this.inbox, `${seq}.json`);
@@ -114,18 +175,56 @@ export class AttemptInbox {
     return seq;
   }
 
-  /** 人补充过的消息（第 1 条是任务本身的提示词，打断等控制请求也不算），带送达状态 */
-  inputs(): Array<{ seq: number; text: string; at: string; actor?: string; delivered: boolean }> {
-    const acked = this.acked();
+  /** inbox 里的全部条目（按序号） */
+  private entries(): Array<{ seq: number; at: string; actor?: string; text?: string; kind?: string; requestId?: string; allow?: boolean }> {
     return readdirSync(this.inbox).flatMap(name => {
       const seq = Number(/^(\d+)\.json$/.exec(name)?.[1] ?? 0);
-      if (seq < 2) return [];
-      try {
-        const entry = JSON.parse(readFileSync(join(this.inbox, name), 'utf8')) as { at: string; actor?: string; text?: string; kind?: string };
-        if (entry.kind) return [];
-        return [{ seq, text: entry.text ?? '', at: entry.at, ...(entry.actor ? { actor: entry.actor } : {}), delivered: seq <= acked }];
-      } catch { return []; }
+      if (!seq) return [];
+      try { return [{ ...JSON.parse(readFileSync(join(this.inbox, name), 'utf8')), seq }]; } catch { return []; }
     }).sort((a, b) => a.seq - b.seq);
+  }
+
+  /** 人补充过的消息（第 1 条是任务本身的提示词，打断、切换模式、审批回答也不算），带送达状态 */
+  inputs(): Array<{ seq: number; text: string; at: string; actor?: string; delivered: boolean }> {
+    const acked = this.acked();
+    return this.entries().filter(entry => entry.seq >= 2 && !entry.kind)
+      .map(entry => ({ seq: entry.seq, text: entry.text ?? '', at: entry.at, ...(entry.actor ? { actor: entry.actor } : {}), delivered: entry.seq <= acked }));
+  }
+
+  /** 记下 CLI 交来的审批请求；同一请求重读日志时不覆盖（保留第一次看到的时刻） */
+  recordRequest(request: Omit<ApprovalRequest, 'at'>): void {
+    const dir = join(this.dir, 'approvals');
+    mkdirSync(dir, { recursive: true, mode: 0o700 });
+    const file = join(dir, `${request.id}.json`);
+    if (existsSync(file)) return;
+    writeFileSync(`${file}.tmp`, JSON.stringify({ ...request, at: new Date().toISOString() }), { mode: 0o600 });
+    renameSync(`${file}.tmp`, file);
+  }
+
+  /** 审批请求与回答：还没回答的为 pending；回答记在 inbox 里，谁、何时、允许还是拒绝 */
+  approvals(): Array<ApprovalRequest & { status: 'pending' | 'allowed' | 'denied'; by?: string; decidedAt?: string }> {
+    const dir = join(this.dir, 'approvals');
+    if (!existsSync(dir)) return [];
+    const answers = new Map(this.entries().filter(entry => entry.kind === 'approval' && entry.requestId).map(entry => [entry.requestId!, entry]));
+    return readdirSync(dir).filter(name => name.endsWith('.json')).flatMap(name => {
+      try {
+        const request = JSON.parse(readFileSync(join(dir, name), 'utf8')) as ApprovalRequest;
+        const answer = answers.get(request.id);
+        return [{ ...request, status: !answer ? 'pending' as const : answer.allow ? 'allowed' as const : 'denied' as const,
+          ...(answer?.actor ? { by: answer.actor } : {}), ...(answer ? { decidedAt: answer.at } : {}) }];
+      } catch { return []; }
+    }).sort((a, b) => a.at.localeCompare(b.at));
+  }
+
+  /**
+   * 回答一次审批（每个请求只回答一次）。
+   * @throws 请求不存在或已经回答过
+   */
+  answer(requestId: string, allow: boolean, actor: string, message: string): number {
+    const request = this.approvals().find(candidate => candidate.id === requestId);
+    if (!request) throw new Error('没有这个审批请求');
+    if (request.status !== 'pending') throw new Error(`这个请求已经${request.status === 'allowed' ? '允许' : '拒绝'}过了`);
+    return this.send(claudeApprovalLine(request, allow, message), { actor, kind: 'approval', requestId, allow });
   }
 
   /** 请求关闭 CLI 的 stdin：转发进程送完已有输入后才关闭；重复调用无副作用 */

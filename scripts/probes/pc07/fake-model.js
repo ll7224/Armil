@@ -1,11 +1,13 @@
 // PC-07 核实用的假模型：同时提供 Anthropic Messages、OpenAI Responses、Gemini streamGenerateContent。
 // 每个请求的路径与正文追加到 /work/requests.jsonl，供核对 CLI 实际发出的上下文。
 // 规则：最后一条用户输入含 RUN-TOOL 且还没有工具结果时，要求执行一次 `sleep 6; echo slept`（给运行中输入留时间）；
+// 同时含 WRITE-A / WRITE-B 时改为往当前目录写 approved-a.txt / denied-b.txt（takeover-e2e 用来触发白名单外的审批）；
 // 其余情况回复一句带请求序号的文本。DELAY_MS 让每个回复晚一些结束。
 const http = require('http'); const fs = require('fs');
 const LOG = process.env.LOG || '/work/requests.jsonl';
 const DELAY = Number(process.env.DELAY_MS || 0);
 const CMD = process.env.TOOL_CMD || 'sleep 6; echo slept';
+const cmdFor = last => has(last, 'WRITE-A') ? 'echo a > approved-a.txt' : has(last, 'WRITE-B') ? 'echo b > denied-b.txt' : CMD;
 let n = 0;
 const text = body => JSON.stringify(body);
 const has = (body, s) => text(body).includes(s);
@@ -33,7 +35,7 @@ function anthropic(body, id, r) {
   sse('message_start', { message: { id: `msg_${id}`, type: 'message', role: 'assistant', model: body.model, content: [], stop_reason: null, usage: { input_tokens: 1, output_tokens: 1 } } });
   if (wantTool) {
     sse('content_block_start', { index: 0, content_block: { type: 'tool_use', id: `toolu_${id}`, name: 'Bash', input: {} } });
-    sse('content_block_delta', { index: 0, delta: { type: 'input_json_delta', partial_json: JSON.stringify({ command: CMD, description: 'wait' }) } });
+    sse('content_block_delta', { index: 0, delta: { type: 'input_json_delta', partial_json: JSON.stringify({ command: cmdFor(last), description: 'wait' }) } });
     sse('content_block_stop', { index: 0 });
     sse('message_delta', { delta: { stop_reason: 'tool_use' }, usage: { output_tokens: 1 } });
   } else {

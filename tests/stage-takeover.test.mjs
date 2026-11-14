@@ -134,13 +134,15 @@ test('Docker executor: a takeover keeps input open across turns, interrupts only
   const { executor, stage, running, docker, control, emit } = await runLive(t);
   await assert.rejects(executor.interrupt(stage, 'admin'), /只有接管之后/);
   await executor.takeOver(stage, 'admin');
+  // 接管时切到 default 权限模式（第三片），是第 2 条输入
+  assert.deepEqual(JSON.parse(JSON.parse(readFileSync(join(control, 'inbox', '2.json'), 'utf8')).line).request, { subtype: 'set_permission_mode', mode: 'default' });
   await emit(okTurn('第一轮做完了'));
   assert.ok(!existsSync(join(control, 'inbox', 'close')), 'a finished turn does not end a taken-over session');
   assert.equal((await executor.liveState(stage)).available, true);
-  assert.equal(await executor.sendInput(stage, '再加一条 HEAD 的测试', 'admin'), 2);
-  assert.equal(await executor.interrupt(stage, 'admin'), 3);
-  assert.equal(JSON.parse(JSON.parse(readFileSync(join(control, 'inbox', '3.json'), 'utf8')).line).request.subtype, 'interrupt');
-  await emit(interruptAck(3));
+  assert.equal(await executor.sendInput(stage, '再加一条 HEAD 的测试', 'admin'), 3);
+  assert.equal(await executor.interrupt(stage, 'admin'), 4);
+  assert.equal(JSON.parse(JSON.parse(readFileSync(join(control, 'inbox', '4.json'), 'utf8')).line).request.subtype, 'interrupt');
+  await emit(interruptAck(4));
   await emit(interruptedTurn);
   assert.ok(!existsSync(join(control, 'inbox', 'close')));
   await emit(okTurn('按你说的改好了'));
@@ -158,7 +160,7 @@ test('handing back after an interrupt with nothing more asks a human instead of 
   const interrupted = await runLive(t);
   await interrupted.executor.takeOver(interrupted.stage, 'admin');
   await interrupted.executor.interrupt(interrupted.stage, 'admin');
-  await interrupted.emit(interruptAck(2));
+  await interrupted.emit(interruptAck(3));
   await interrupted.emit(interruptedTurn);
   await interrupted.executor.handBack(interrupted.stage);
   interrupted.docker.exitCode = 1; // CLI 在被打断的一轮之后收到 EOF 以 1 退出（已核实）
