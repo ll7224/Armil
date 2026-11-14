@@ -19,6 +19,8 @@ export interface StageTask {
   error?: string;
   attentionReason?: string;
   waitingReason?: string;
+  /** 人正在直接接管这次执行（PC-07）：只在接管的那次尝试仍在执行时出现 */
+  takeover?: { by: string; at: string };
   updatedAt: string;
 }
 
@@ -163,7 +165,8 @@ export interface StageActivity {
   steps: Array<{ kind: 'text'; text: string } | { kind: 'tool'; id: string; label: string; detail?: string; status: 'running' | 'ok' | 'failed' } | { kind: 'result'; text: string } | { kind: 'error'; text: string }>;
   /** 运行中输入（PC-07 第一片）：能否补充、不能时的原因、已补充的消息与是否已送达；旧核心没有这一项 */
   input?: { available: boolean; reason?: string; sent: Array<{ seq: number; text: string; at: string; actor?: string; delivered: boolean }> };
-  takeover: { available: boolean; reason: string };
+  /** 直接接管（PC-07）：能否接管、不能时的原因；by / at 表示正在被谁接管 */
+  takeover: { available: boolean; reason?: string; by?: string; at?: string };
 }
 
 /** 审批规则的一条代办（大厅 L7）：scheduled 到 executeAt 再核对一次才执行，期间可撤销 */

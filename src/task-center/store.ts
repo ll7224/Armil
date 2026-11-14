@@ -131,8 +131,26 @@ export interface StageTask {
   error?: string;
   /** 转为待人处理的原因 */
   attentionReason?: string;
+  /** 人正在直接接管这次执行（PC-07）：只在接管的那次尝试仍在执行时出现；期间总管只旁观 */
+  takeover?: StageTakeover;
   createdAt: string;
   updatedAt: string;
+}
+
+/** 人直接接管一次执行（PC-07）：谁、何时 */
+export interface StageTakeover {
+  by: string;
+  at: string;
+}
+
+/** 人直接接管一次执行的每一步（PC-07）：接管、打断这一步、交还、接管没有生效（执行刚好结束输入） */
+export type TakeoverAction = 'taken' | 'interrupted' | 'handed_back' | 'cancelled';
+
+/** 交还时核对的现场（PC-07）：头提交、这次尝试新增的提交与未提交的已跟踪文件 */
+export interface TakeoverSnapshot {
+  head: string;
+  commits: Array<{ sha: string; subject: string }>;
+  modified: string[];
 }
 
 /** 工作项的来源：准入时的 Issue 快照 */
@@ -591,6 +609,8 @@ export type TaskEvent =
   | { seq: number; type: 'work_item.relation'; createdAt: string; payload: { relation: WorkItemRelation } }
   /** 人在执行中补充的消息（PC-07 第一片）：写进了这次尝试的控制目录 */
   | { seq: number; type: 'stage_task.input'; createdAt: string; payload: { workItemId: string; stageId: string; attempt: number; inputSeq: number; body: string; actor: string } }
+  /** 人直接接管一次执行的每一步（PC-07）：接管、打断这一步、交还（带核对的现场）、接管没有生效 */
+  | { seq: number; type: 'stage_task.takeover'; createdAt: string; payload: { workItemId: string; stageId: string; attempt: number; action: TakeoverAction; actor: string; inputSeq?: number; snapshot?: TakeoverSnapshot; reason?: string } }
   /** 审批规则的代办（大厅 L7）：登记待执行、执行、撤销或跳过 */
   | { seq: number; type: 'policy_action.updated'; createdAt: string; payload: { action: PolicyAction } }
   /** 被纠正取代的旧尝试迟到的结果：只留作历史证据，不推进工作项 */
@@ -928,6 +948,9 @@ function toStageTask(row: Row): StageTask {
     ...(row.result != null ? { result: row.result as string } : {}),
     ...(row.error != null ? { error: row.error as string } : {}),
     ...(row.attention_reason != null ? { attentionReason: row.attention_reason as string } : {}),
+    // 接管只对那次尝试有效：尝试结束（离开执行中）或开始了新尝试，接管自然失效
+    ...(row.takeover_by != null && row.status === 'claimed' && row.takeover_attempt === row.attempts
+      ? { takeover: { by: row.takeover_by as string, at: row.takeover_at as string } } : {}),
     createdAt: row.created_at as string,
     updatedAt: row.updated_at as string,
   };
@@ -990,6 +1013,55 @@ export class TaskStore {
   /** 记下人在执行中补充的消息（PC-07）：只是记录，送达由转发进程的回执说明 */
   recordStageInput(stage: StageTask, inputSeq: number, body: string, actor: string): void {
     this.transaction(() => this.appendEvent('stage_task.input', { workItemId: stage.workItemId, stageId: stage.id, attempt: stage.attempts, inputSeq, body, actor }, new Date(this.now()).toISOString()));
+  }
+
+  /**
+   * 人直接接管一次执行（PC-07）：只对指定的、仍在执行的那次尝试有效。同一个人重复接管返回原来的接管、不重复记事件。
+   * 接管期间总管与运行中纠正不再向这个任务发指令（见 receiveInstructionIn），交还前不会自动结束。
+   * @throws WorkItemControlError 阶段不在执行、尝试已换、或已被别人接管
+   */
+  takeOver(stageId: string, attempt: number, actor: string): StageTask {
+    let result!: StageTask;
+    this.transaction(() => {
+      const stage = this.getStageTask(stageId);
+      if (!stage) throw new WorkItemControlError(404, `阶段不存在: ${stageId}`);
+      if (stage.status !== 'claimed' || stage.attempts !== attempt) throw new WorkItemControlError(409, '这次执行已经结束或换了一次尝试，请看最新状态');
+      if (stage.takeover) {
+        if (stage.takeover.by !== actor) throw new WorkItemControlError(409, `这次执行已由 ${stage.takeover.by} 接管`);
+        result = stage;
+        return;
+      }
+      const at = new Date(this.now()).toISOString();
+      this.db.prepare('UPDATE stage_tasks SET takeover_by = ?, takeover_at = ?, takeover_attempt = ?, updated_at = ? WHERE id = ?').run(actor, at, attempt, at, stageId);
+      result = this.getStageTask(stageId)!;
+      this.appendEvent('stage_task.updated', { stageTask: result }, at);
+      this.appendEvent('stage_task.takeover', { workItemId: stage.workItemId, stageId, attempt, action: 'taken', actor }, at);
+    });
+    return result;
+  }
+
+  /**
+   * 结束接管（PC-07）：交还时带上核对过的现场；接管没有生效时（执行刚好结束输入）记下原因。
+   * 接管已经失效（尝试结束了）也照样清空并记下，保证历史里每次接管都有结尾。
+   */
+  endTakeover(stageId: string, attempt: number, actor: string, action: 'handed_back' | 'cancelled', detail: { snapshot?: TakeoverSnapshot; reason?: string } = {}): StageTask {
+    let result!: StageTask;
+    this.transaction(() => {
+      const stage = this.getStageTask(stageId);
+      if (!stage) throw new WorkItemControlError(404, `阶段不存在: ${stageId}`);
+      const at = new Date(this.now()).toISOString();
+      this.db.prepare('UPDATE stage_tasks SET takeover_by = NULL, takeover_at = NULL, takeover_attempt = NULL, updated_at = ? WHERE id = ?').run(at, stageId);
+      result = this.getStageTask(stageId)!;
+      this.appendEvent('stage_task.updated', { stageTask: result }, at);
+      this.appendEvent('stage_task.takeover', { workItemId: stage.workItemId, stageId, attempt, action, actor, ...detail }, at);
+    });
+    return result;
+  }
+
+  /** 记下接管期间「打断这一步」（PC-07）：控制请求的输入序号，送达与这一轮的结束见执行日志 */
+  recordTakeoverInterrupt(stage: StageTask, inputSeq: number, actor: string): void {
+    this.transaction(() => this.appendEvent('stage_task.takeover',
+      { workItemId: stage.workItemId, stageId: stage.id, attempt: stage.attempts, action: 'interrupted', actor, inputSeq }, new Date(this.now()).toISOString()));
   }
 
   /**
@@ -1278,6 +1350,9 @@ export class TaskStore {
       if (item.pausedByInstruction && this.getInstruction(item.pausedByInstruction)?.workItemId !== workItemId)
         throw new WorkItemControlError(409, '修正任务正在等待来源要求的审批，请先处理该决定');
       if (item.stoppedAt) throw new WorkItemControlError(409, '任务已停止，不能再追加要求；请发布新任务');
+      // 有人直接接管时（PC-07）只有接管的人能改变方向：总管、关系安排与追加要求都不中止这次执行
+      const held = this.listStageTasks(workItemId).find(stage => stage.takeover);
+      if (held) throw new WorkItemControlError(409, `任务正由 ${held.takeover!.by} 直接接管，总管只旁观；交还后再追加执行要求`);
       // 两个入口同时修改同一任务：后到的看到的是旧版本，返回冲突而不是覆盖
       if (item.controlVersion !== input.expectedControlVersion)
         throw new WorkItemControlError(409, `任务已被其他操作更新（当前控制版本 ${item.controlVersion}），请查看最新状态后重新发送`);

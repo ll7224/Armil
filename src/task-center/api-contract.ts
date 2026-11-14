@@ -129,9 +129,17 @@ export const StageTaskSchema = z.object({
   result: z.string().optional(),
   error: z.string().optional(),
   attentionReason: z.string().optional().describe('needs_attention 时的原因，例如重启时无法确认执行结果'),
+  takeover: z.object({ by: z.string(), at: z.string() }).optional().describe('人正在直接接管这次执行（PC-07）：只在接管的那次尝试仍在执行时出现；期间总管只旁观'),
   createdAt: z.string(),
   updatedAt: z.string(),
 }).meta({ id: 'StageTask' });
+
+/** 交还时核对的现场（PC-07）：头提交、这次尝试新增的提交与未提交的已跟踪文件 */
+export const TakeoverSnapshotSchema = z.object({
+  head: z.string(),
+  commits: z.array(z.object({ sha: z.string(), subject: z.string() })),
+  modified: z.array(z.string()),
+}).meta({ id: 'TakeoverSnapshot' });
 
 /** 越界请求 */
 export const EscalationSchema = z.object({
@@ -586,7 +594,8 @@ export const StageActivitySchema = z.object({
   input: z.object({ available: z.boolean(), reason: z.string().optional(),
     sent: z.array(z.object({ seq: z.number().int(), text: z.string(), at: z.string(), actor: z.string().optional(), delivered: z.boolean() })) })
     .optional().describe('运行中输入（PC-07 第一片）：能否补充消息、不能时的原因，以及补充过的消息与是否已送达'),
-  takeover: z.object({ available: z.boolean(), reason: z.string() }).describe('工具审批、打断与接管 / 交还；PC-07 后续提供'),
+  takeover: z.object({ available: z.boolean(), reason: z.string().optional(), by: z.string().optional(), at: z.string().optional() })
+    .describe('直接接管（PC-07）：能否接管、不能时的原因；by / at 表示正在被谁接管。工具审批随 PC-07 后续切片'),
 }).meta({ id: 'StageActivity' });
 
 /** 审批规则的一条代办（大厅 L7）：命中的条件、证据快照，以及登记 / 执行 / 撤销 / 跳过 */
@@ -649,6 +658,10 @@ export const TaskEventSchema = z.discriminatedUnion('type', [
   z.object({ seq: z.number().int(), type: z.literal('stage_task.input'), createdAt: z.string(), payload: z.object({
     workItemId: z.string(), stageId: z.string(), attempt: z.number().int(), inputSeq: z.number().int(), body: z.string(), actor: z.string() })
     .describe('人在执行中补充的消息（PC-07 第一片）：写进了这次尝试的控制目录，送达见阶段活动的 input.sent') }),
+  z.object({ seq: z.number().int(), type: z.literal('stage_task.takeover'), createdAt: z.string(), payload: z.object({
+    workItemId: z.string(), stageId: z.string(), attempt: z.number().int(), action: z.enum(['taken', 'interrupted', 'handed_back', 'cancelled']), actor: z.string(),
+    inputSeq: z.number().int().optional(), snapshot: TakeoverSnapshotSchema.optional(), reason: z.string().optional() })
+    .describe('人直接接管一次执行的每一步（PC-07 第二片）：接管、打断这一步（inputSeq 为控制请求的输入序号）、交还（snapshot 为核对过的现场）、接管没有生效（reason）') }),
   z.object({ seq: z.number().int(), type: z.literal('policy_action.updated'), createdAt: z.string(), payload: z.object({ action: PolicyActionSchema })
     .describe('审批规则的代办（大厅 L7）：登记待执行、执行、撤销或跳过') }),
   z.object({ seq: z.number().int(), type: z.literal('attempt.machine'), createdAt: z.string(), payload: z.object({
@@ -863,12 +876,21 @@ export function buildOpenApiDocument(version: string): Record<string, unknown> {
           responses: { 200: { description: '可选 Agent', ...json('PublishAgentOptions') }, 401: errors[401], 404: { description: '项目不存在', ...json('Error') } },
         },
       },
-      '/api/v1/stages/{id}/activity': { get: { summary: '执行中的 Agent 在做什么：这次尝试的日志按引擎解析成按时间排列的步骤（说的话、工具调用与成败、结论）；只读，接管随 PC-07',
+      '/api/v1/stages/{id}/activity': { get: { summary: '执行中的 Agent 在做什么：这次尝试的日志按引擎解析成按时间排列的步骤（说的话、工具调用与成败、结论），以及能否补充消息与接管（PC-07）',
         parameters: [{ name: 'id', in: 'path', required: true, schema: { type: 'string' } }, { name: 'attempt', in: 'query', required: false, schema: { type: 'integer' } }],
         responses: { 200: { description: '活动', ...json('StageActivity') }, 401: errors[401], 404: { description: '阶段不存在', ...json('Error') } } } },
       '/api/v1/stages/{id}/input': { post: { summary: '给执行中的 Agent 补充一条消息（PC-07 第一片，只支持本机执行的 Claude Code 且须打开 worker.liveInput）：并入当前一轮，它做完当前这一步后看到',
         parameters: [{ name: 'id', in: 'path', required: true, schema: { type: 'string' } }], requestBody: { required: true, ...json('StageInput') },
         responses: { 202: { description: '已写进控制目录（送达见阶段活动）' }, ...errors, 409: { description: '这次执行不能补充消息，原因见 error', ...json('Error') } } } },
+      '/api/v1/stages/{id}/takeover': { post: { summary: '直接接管这次执行（PC-07 第二片，条件同运行中输入）：之后每一轮结束都等你说话，总管、关系安排与追加要求不再中止它；不按静默超时与时长上限中止，偃师断线也不会自动交还',
+        parameters: [{ name: 'id', in: 'path', required: true, schema: { type: 'string' } }],
+        responses: { 200: { description: '已接管（同一个人重复接管返回原来的接管）', ...json('StageTask') }, ...errors, 409: { description: '不能接管，原因见 error', ...json('Error') } } } },
+      '/api/v1/stages/{id}/interrupt': { post: { summary: '打断这一步（只在接管期间）：正在跑的工具被拒绝、这一轮结束，进程不退出，等你再说话',
+        parameters: [{ name: 'id', in: 'path', required: true, schema: { type: 'string' } }],
+        responses: { 202: { description: '已写进控制目录（这一轮的结束见阶段活动）' }, ...errors, 409: { description: '没有接管或执行已结束，原因见 error', ...json('Error') } } } },
+      '/api/v1/stages/{id}/handback': { post: { summary: '交还总管：先核对这次执行开始时的提交仍在分支历史里，再关闭输入；它做完手上这一轮后正常结束，结论照常交给后续阶段。最后一轮被打断后没有再继续时，阶段转待人处理',
+        parameters: [{ name: 'id', in: 'path', required: true, schema: { type: 'string' } }],
+        responses: { 200: { description: '已交还，附核对过的现场（stageTask、snapshot）' }, ...errors, 409: { description: '没有接管，或分支历史被改写不能直接交还，原因见 error', ...json('Error') } } } },
       '/api/v1/policies': {
         get: { summary: '审批规则（总管代办）：规则表、各项目开关与最近 100 条代办', responses: { 200: { description: '审批规则', ...json('Policies') }, 401: errors[401] } },
         put: { summary: '打开或关闭某个项目的一条规则；锁定的类别不能打开；关闭时撤销这条规则还没执行的代办', requestBody: { required: true, ...json('PolicySet') },

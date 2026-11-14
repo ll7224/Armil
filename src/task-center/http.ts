@@ -16,7 +16,7 @@ import type { UsageLedger } from './usage-ledger.js';
 import { progressSnapshot } from './progress.js';
 import type { ProjectConfig, TaskCenterConfig } from './config.js';
 import { intakeReport, workItemFromCandidate } from './intake.js';
-import { DiscussionError, type CandidateStatus, type GateApproval, type GateDecision, type ProductArtifact, type StageTask, type TaskEvent, type TaskStore } from './store.js';
+import { DiscussionError, type CandidateStatus, type GateApproval, type GateDecision, type ProductArtifact, type StageTask, type TakeoverSnapshot, type TaskEvent, type TaskStore } from './store.js';
 import { SetupChangeSchema, SetupError, type SetupService } from './setup.js';
 import { ConnectionDiagnosticsSchema, type ConnectionDiagnostics } from './connection-diagnostics.js';
 import { ADVICE_GROUPS, CoordinationError, CoordinationLabelInput, CoordinationPauseInput, type AdviceGroup } from './coordination-contract.js';
@@ -59,8 +59,17 @@ export interface TaskCenterApiDeps {
   corsOrigins?: readonly string[];
   /** 读取阶段日志（由 Docker 执行器落盘）；未提供时日志接口一律返回 404 */
   readLog?: (stage: StageTask, attempt?: number) => Promise<{ attempt: number; text: string } | undefined>;
-  /** 运行中输入（PC-07 第一片）：本机 Docker 执行器；没有时一律不可用 */
-  liveInput?: { liveState(stage: StageTask): Promise<{ available: boolean; reason?: string; inputs: Array<{ seq: number; text: string; at: string; actor?: string; delivered: boolean }> }>; sendInput(stage: StageTask, text: string, actor: string): Promise<number> };
+  /**
+   * 运行中输入与直接接管（PC-07）：本机 Docker 执行器；没有时一律不可用。
+   * 接管与补充消息走同一条输入通道，所以 liveState 同时说明能否接管。
+   */
+  liveInput?: {
+    liveState(stage: StageTask): Promise<{ available: boolean; reason?: string; inputs: Array<{ seq: number; text: string; at: string; actor?: string; delivered: boolean }> }>;
+    sendInput(stage: StageTask, text: string, actor: string): Promise<number>;
+    takeOver(stage: StageTask, actor: string): Promise<void>;
+    interrupt(stage: StageTask, actor: string): Promise<number>;
+    handBack(stage: StageTask): Promise<TakeoverSnapshot>;
+  };
   /** Agent 的执行引擎（阶段活动按它选择解析器，大厅 L6）；缺省时按 Claude Code 解析 */
   engineOf?: (agentId: string) => AgentEngine | undefined;
   /** 立即执行某项目的一轮 Issue 收录；未提供时同步接口返回 404 */
@@ -561,7 +570,7 @@ export function createTaskCenterHandler(deps: TaskCenterApiDeps): RequestListene
       return send(res, 200, { stageId: stage.id, attempt: log.attempt, text: truncated ? log.text.slice(-MAX_LOG_CHARS) : log.text, truncated });
     }
 
-    // 执行中的 Agent 在做什么（大厅 L6 的第一步：旁观）；接管随 PC-07
+    // 执行中的 Agent 在做什么（大厅 L6）：旁观、补充消息与直接接管（PC-07）
     const activity = /^\/api\/v1\/stages\/([^/]+)\/activity$/.exec(path);
     if (activity && method === 'GET') {
       const stage = store.getStageTask(decodeURIComponent(activity[1]));
@@ -569,14 +578,17 @@ export function createTaskCenterHandler(deps: TaskCenterApiDeps): RequestListene
       const log = await deps.readLog?.(stage, parseSeq(url.searchParams.get('attempt')));
       const engine = (stage.agentId && deps.engineOf?.(stage.agentId)) || 'claude-code';
       const attempt = log?.attempt ?? stage.attempts;
-      // 运行中输入只对最新一次尝试有意义；接管的其余部分（工具审批、打断、交还）仍随 PC-07 后续
+      // 运行中输入与接管只对最新一次尝试有意义，两者走同一条输入通道
       const live = attempt === stage.attempts && deps.liveInput ? await deps.liveInput.liveState(stage) : undefined;
+      const unavailable = live?.reason ?? (deps.liveInput ? '这次执行已经结束' : TAKEOVER_UNAVAILABLE);
       return send(res, 200, {
         stageId: stage.id, stageKey: stage.stageKey, attempt, ...(stage.agentId ? { agentId: stage.agentId } : {}), engine,
         running: stage.status === 'claimed' && attempt === stage.attempts,
         steps: log ? parseActivity(engine, log.text.length > MAX_LOG_CHARS ? log.text.slice(-MAX_LOG_CHARS) : log.text) : [],
         input: { available: Boolean(live?.available), ...(live?.available ? {} : { reason: live?.reason ?? '核心没有打开运行中输入（worker.liveInput）' }), sent: live?.inputs ?? [] },
-        takeover: { available: false, reason: TAKEOVER_UNAVAILABLE },
+        takeover: live?.available
+          ? { available: true, ...(attempt === stage.attempts && stage.takeover ? { by: stage.takeover.by, at: stage.takeover.at } : {}) }
+          : { available: false, reason: unavailable },
       });
     }
     const input = /^\/api\/v1\/stages\/([^/]+)\/input$/.exec(path);
@@ -591,6 +603,38 @@ export function createTaskCenterHandler(deps: TaskCenterApiDeps): RequestListene
       catch (error) { throw new HttpError(409, (error as Error).message); }
       store.recordStageInput(stage, seq, parsed.data.body, ADMIN_ACTOR);
       return send(res, 202, { seq });
+    }
+    // 直接接管 / 打断这一步 / 交还（PC-07 第二片）：接管期间总管只旁观，交还前核对基线
+    const stageControl = /^\/api\/v1\/stages\/([^/]+)\/(takeover|interrupt|handback)$/.exec(path);
+    if (stageControl && method === 'POST') {
+      const stage = store.getStageTask(decodeURIComponent(stageControl[1]));
+      if (!stage) throw new HttpError(404, `阶段不存在: ${stageControl[1]}`);
+      if (!deps.liveInput) throw new HttpError(409, TAKEOVER_UNAVAILABLE);
+      const live = deps.liveInput;
+      if (stageControl[2] === 'takeover') {
+        const state = await live.liveState(stage);
+        if (!state.available) throw new HttpError(409, state.reason ?? '这次执行不能接管');
+        const held = store.takeOver(stage.id, stage.attempts, ADMIN_ACTOR);
+        // 先记下接管再写标记：标记写不进（执行刚好结束输入）时撤回接管并说明
+        try { await live.takeOver(held, ADMIN_ACTOR); }
+        catch (error) {
+          store.endTakeover(stage.id, stage.attempts, ADMIN_ACTOR, 'cancelled', { reason: (error as Error).message });
+          throw new HttpError(409, (error as Error).message);
+        }
+        return send(res, 200, { stageTask: held });
+      }
+      if (stage.takeover?.by !== ADMIN_ACTOR) throw new HttpError(409, stage.takeover ? `这次执行由 ${stage.takeover.by} 接管` : '这次执行没有被接管，先接管再打断或交还');
+      if (stageControl[2] === 'interrupt') {
+        let seq: number;
+        try { seq = await live.interrupt(stage, ADMIN_ACTOR); }
+        catch (error) { throw new HttpError(409, (error as Error).message); }
+        store.recordTakeoverInterrupt(stage, seq, ADMIN_ACTOR);
+        return send(res, 202, { seq });
+      }
+      let snapshot: TakeoverSnapshot;
+      try { snapshot = await live.handBack(stage); }
+      catch (error) { throw new HttpError(409, (error as Error).message); }
+      return send(res, 200, { stageTask: store.endTakeover(stage.id, stage.attempts, ADMIN_ACTOR, 'handed_back', { snapshot }), snapshot });
     }
 
     const agentOptions = /^\/api\/v1\/projects\/([^/]+)\/agent-options$/.exec(path);

@@ -1,10 +1,11 @@
 /**
- * 看执行中的 Agent 在做什么（偃师大厅 L6 的第一步：旁观）。
+ * 看执行中的 Agent 在做什么（偃师大厅 L6）。
  *
  * 像 Claude、Codex 桌面端那样按时间排列：Agent 说的话、读写了哪些文件、跑了什么命令与成败、最后的结论。
  * 运行中输入（PC-07 第一片）：核心打开 worker.liveInput 且本机 Docker 执行 Claude Code 时，可以补充一条消息，
- * 它做完当前这一步后看到；其余情况输入框停用并写明原因。工具审批、打断与接管 / 交还随 PC-07 后续提供，
- * 需要改变方向时给任务追加执行要求，或交给总管。
+ * 它做完当前这一步后看到；其余情况输入框停用并写明原因。
+ * 直接接管（PC-07 第二片）：同样的条件下可以接管，横幅变蓝「你在直接和 coder 对话，总管只旁观」，
+ * 可以打断这一步、交还总管（先在界面里确认一次）。工具审批随 PC-07 后续切片。
  */
 import { STAGE_LABELS } from '../board.js';
 import { actorOf } from '../timeline.js';
@@ -42,32 +43,68 @@ export function watchLogHtml(activity: StageActivity | undefined, error?: string
   return steps + (sent.length ? `<ol class="watch-sent" aria-label="你在执行中补充的">${sent.map(input => `<li class="watch-input"><span class="watch-mark">${input.delivered ? '已送达' : '等待送达'}</span><div class="prose">${esc(input.text)}</div></li>`).join('')}</ol>` : '');
 }
 
-/** 输入区的说明：能补充时说明何时生效，不能时写明原因 */
+/** 输入区的说明：能补充时说明何时生效（接管前后不同），不能时写明原因 */
 export function watchInputNote(activity: StageActivity | undefined): string {
   if (!activity) return '';
-  if (activity.input?.available) return `${esc(activityWho(activity))} 做完当前这一步后会看到。${esc(activity.takeover.reason)}`;
-  return esc(activity.input?.reason ?? activity.takeover.reason);
+  if (!activity.input?.available) return esc(activity.input?.reason ?? activity.takeover.reason ?? '');
+  const who = esc(activityWho(activity));
+  if (activity.takeover.by) return `${who} 做完当前这一步后会看到；要它马上停下当前这一步，用「打断这一步」。需要批准的命令仍按白名单处理。`;
+  return `${who} 做完当前这一步后会看到。接管后还可以打断这一步，总管只旁观，直到你交还。`;
+}
+
+/** 输入框的提示文字：接管后是直接告诉它怎么做 */
+export function watchPlaceholder(activity: StageActivity | undefined): string {
+  if (!activity?.input?.available) return '暂时只能旁观';
+  const who = activityWho(activity);
+  return activity.takeover.by ? `直接告诉 ${who} 接下来怎么做` : `补充给 ${who} 的话，例如「顺便补一条测试」`;
 }
 
 function activityWho(activity: StageActivity): string {
   return activity.agentId ? actorOf(activity.agentId) : 'Agent';
 }
 
+/** 横幅上接管操作的界面状态：正在提交、等确认交还、上一次失败的原因 */
+export interface WatchControlState {
+  busy?: boolean;
+  confirmHandback?: boolean;
+  error?: string;
+}
+
 /**
- * 旁观视图：蓝色横幅说明你在旁观谁，步骤按时间排列，底部是补充消息的输入框（不能补充时停用并写明原因）。
- * @param error 读取失败的原因
+ * 旁观视图顶部的横幅。没接管时说明你在旁观谁，能接管时给出「接管」；
+ * 接管后是「你在直接和 coder 对话，总管只旁观」与「打断这一步」「交还总管」，交还先确认一次。
+ * 单独导出：接管状态变化时只换横幅。
  */
-export function watchSheet(workItemId: string, title: string, activity: StageActivity | undefined, error?: string): string {
+export function watchBannerHtml(workItemId: string, activity: StageActivity | undefined, control: WatchControlState = {}): string {
   const who = activity ? activityWho(activity) : 'Agent';
   const stage = activity ? STAGE_LABELS[activity.stageKey] ?? activity.stageKey : '';
+  const busy = control.busy ? ' disabled' : '';
+  const back = `<button type="button" class="link" data-talk-close="${esc(workItemId)}">回到任务详情</button>`;
+  const error = control.error ? `<span class="discussion-error" role="alert">${esc(control.error)}</span>` : '';
+  if (activity?.takeover.by) {
+    const handback = control.confirmHandback
+      ? `<span class="slot-confirm" role="group" aria-label="确认交还">交还后它做完手上这一轮就结束这次执行，结论照常交给后续阶段。<button type="button" class="btn-ghost" data-watch-handback-confirm${busy}>确认交还</button><button type="button" class="btn-ghost" data-watch-handback-cancel${busy}>取消</button></span>`
+      : `<button type="button" class="link" data-watch-handback${busy}>交还总管</button>`;
+    return `<p class="talk-banner" data-watch-banner>你在直接和 ${esc(who)} 对话，总管只旁观。${activity.running ? `<button type="button" class="link" data-watch-interrupt${busy}>打断这一步</button>` : ''}${handback}${back}${error}</p>`;
+  }
+  const takeover = activity?.takeover.available ? `<button type="button" class="link" data-watch-takeover${busy}>接管</button>` : '';
+  return `<p class="talk-banner" data-watch-banner>你在旁观 ${esc(who)}${stage ? ` 执行${esc(stage)}` : ''}${activity ? `（第 ${activity.attempt} 次${activity.running ? '，进行中' : '，已结束'}）` : ''}。${takeover}<button type="button" class="link" data-talk-return="${esc(workItemId)}">交给总管</button>${back}${error}</p>`;
+}
+
+/**
+ * 旁观视图：横幅说明你在旁观谁（或正在直接对话），步骤按时间排列，底部是补充消息的输入框（不能补充时停用并写明原因）。
+ * @param error 读取失败的原因
+ * @param control 横幅上接管操作的界面状态
+ */
+export function watchSheet(workItemId: string, title: string, activity: StageActivity | undefined, error?: string, control: WatchControlState = {}): string {
   const open = Boolean(activity?.input?.available);
   return `<article class="sheet talk watch" data-watch-sheet="${esc(workItemId)}">
-    <p class="talk-banner">你在旁观 ${esc(who)}${stage ? ` 执行${esc(stage)}` : ''}${activity ? `（第 ${activity.attempt} 次${activity.running ? '，进行中' : '，已结束'}）` : ''}。<button type="button" class="link" data-talk-return="${esc(workItemId)}">交给总管</button><button type="button" class="link" data-talk-close="${esc(workItemId)}">回到任务详情</button></p>
+    ${watchBannerHtml(workItemId, activity, control)}
     <header class="sheet-head"><h1 class="sheet-title">${esc(title)}</h1><p class="setup-note">按时间排列：它说的话、读写的文件、跑的命令与成败、最后的结论。${activity?.running ? '执行中每几秒刷新。' : ''}</p></header>
     <section class="discussion talk-body" aria-label="执行过程">
       <div data-watch-log>${watchLogHtml(activity, error)}</div>
       <form class="discussion-compose" data-watch-input="${esc(activity?.stageId ?? '')}">
-        <textarea name="input" rows="2" maxlength="8000" aria-label="给执行中的 Agent 的消息"${open ? '' : ' disabled'} placeholder="${open ? `补充给 ${esc(who)} 的话，例如「顺便补一条测试」` : '暂时只能旁观'}"></textarea>
+        <textarea name="input" rows="2" maxlength="8000" aria-label="给执行中的 Agent 的消息"${open ? '' : ' disabled'} placeholder="${esc(watchPlaceholder(activity))}"></textarea>
         <div class="discussion-actions"><p class="discussion-error" role="alert" hidden></p><button type="submit" class="btn-ink"${open ? '' : ' disabled'}>发送</button></div>
         <p class="setup-note" data-watch-note>${watchInputNote(activity)}</p>
       </form>

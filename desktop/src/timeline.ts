@@ -28,6 +28,8 @@ export type HistoryEvent =
   | { seq: number; createdAt: string; type: 'work_item.relation'; payload: { relation: WorkItemRelation } }
   | { seq: number; createdAt: string; type: 'policy_action.updated'; payload: { action: PolicyAction } }
   | { seq: number; createdAt: string; type: 'stage_task.input'; payload: { workItemId: string; stageId: string; attempt: number; inputSeq: number; body: string; actor: string } }
+  | { seq: number; createdAt: string; type: 'stage_task.takeover'; payload: { workItemId: string; stageId: string; attempt: number; action: 'taken' | 'interrupted' | 'handed_back' | 'cancelled'; actor: string; inputSeq?: number;
+      snapshot?: { head: string; commits: Array<{ sha: string; subject: string }>; modified: string[] }; reason?: string } }
   | { seq: number; createdAt: string; type: 'stage_task.stale_result'; payload: { workItemId: string; stageId: string; attempt: number; outcome: 'completed' | 'failed' | 'needs_attention' | 'rework' | 'released'; detail?: string } };
 
 /**
@@ -266,6 +268,20 @@ export function buildTimeline(events: HistoryEvent[]): TimelineEntry[] {
         // 运行中输入（PC-07 第一片）：人在执行中补充的消息；是否送达看旁观视图
         const stage = stages.get(event.payload.stageId);
         push(event, { actor: person(event.payload.actor), tone: 'human', text: `在${stage ? `${stageName(stage)}` : ''}第 ${event.payload.attempt} 次执行中补充：${event.payload.body.replace(/\s+/g, ' ').slice(0, 60)}${event.payload.body.length > 60 ? '…' : ''}`, detail: event.payload.body });
+        break;
+      }
+      case 'stage_task.takeover': {
+        // 直接接管（PC-07 第二片）：接管、打断、交还各记一条；交还时附核对过的现场
+        const { action, attempt, snapshot, reason } = event.payload;
+        const stage = stages.get(event.payload.stageId);
+        const where = `${stage ? stageName(stage) : ''}第 ${attempt} 次执行`;
+        if (action === 'taken') push(event, { actor: person(event.payload.actor), tone: 'human', text: `直接接管了${where}，总管只旁观` });
+        else if (action === 'interrupted') push(event, { actor: person(event.payload.actor), tone: 'human', text: `打断了${where}的当前这一步` });
+        else if (action === 'cancelled') push(event, { actor: '核心', tone: 'quiet', text: `接管${where}没有生效：${reason ?? '执行已结束输入'}` });
+        else push(event, { actor: person(event.payload.actor), tone: 'human',
+          text: `把${where}交还总管${snapshot ? `：${snapshot.commits.length} 个新提交、${snapshot.modified.length} 个未提交的文件（头提交 ${snapshot.head.slice(0, 7)}）` : ''}`,
+          ...(snapshot && (snapshot.commits.length || snapshot.modified.length)
+            ? { detail: [...snapshot.commits.map(c => `${c.sha.slice(0, 7)} ${c.subject}`), ...snapshot.modified.map(file => `未提交：${file}`)].join('\n') } : {}) });
         break;
       }
       case 'stage_task.stale_result': {
