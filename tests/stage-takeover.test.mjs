@@ -54,6 +54,23 @@ test('the interrupt request carries its input number, and a turn ended right aft
   assert.match(single.cliError(), /API Error/);
 });
 
+test('an interrupt sent while idle (between turns) does not make the next turn\'s real error look interrupted', () => {
+  // 2026-11-14 真实验收的顺序：上一轮结束 → 打断的回应（空闲时）→ 下一轮的 system/init → 这一轮真的出错
+  const init = JSON.stringify({ type: 'system', subtype: 'init', session_id: 's' });
+  const tracker = new TurnTracker();
+  tracker.line(okTurn('上一轮'));
+  tracker.line(interruptAck(10));
+  tracker.line(init);
+  assert.deepEqual(tracker.line(failedTurn), { ok: false, interrupted: false });
+  // 一轮之中打断：init 在前、回应在后，仍认得出来
+  tracker.line(init);
+  tracker.line(interruptAck(11));
+  assert.deepEqual(tracker.line(interruptedTurn), { ok: false, interrupted: true });
+  // result 行的字段顺序随 CLI 版本变化（真实的 2.1.x 以 duration_api_ms 开头），按字段判断
+  const reordered = JSON.stringify({ duration_api_ms: 1, type: 'result', subtype: 'success', is_error: false, result: 'ok' });
+  assert.deepEqual(new TurnTracker().line(reordered), { ok: true, interrupted: false });
+});
+
 test('the inbox marks a takeover, refuses it once input is closed, and keeps interrupts out of the messages you added', t => {
   const dir = mkdtempSync(join(tmpdir(), 'takeover-inbox-'));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
