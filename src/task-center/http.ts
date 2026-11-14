@@ -8,7 +8,7 @@
 import { readFileSync } from 'node:fs';
 import { createServer, type IncomingMessage, type RequestListener, type Server, type ServerResponse } from 'node:http';
 import { createServer as createHttpsServer } from 'node:https';
-import { buildOpenApiDocument, RepositoryCheckSchema, ProjectInspectionSchema, ProjectSuggestionsDecisionSchema, ProjectPlanDecisionSchema, DiscussionPostSchema, WorkItemControlSchema, WorkItemInstructionInputSchema, WorkItemInstructionDecisionSchema, WorkItemInstructionSchema, WorkItemRelationInputSchema, WorkItemRelationSchema, WorkItemRelationDecisionSchema, WorkItemRelationRemoveSchema, CandidateDecisionSchema, ClarificationAnswerSchema, EscalationDecisionSchema, GateDecisionSchema, NewWorkItemSchema, ThresholdConfirmSchema, MachineSettingsSchema, WorkItemArchiveSchema, PolicySetSchema, StageInputSchema } from './api-contract.js';
+import { buildOpenApiDocument, RepositoryCheckSchema, ProjectInspectionSchema, ProjectSuggestionsDecisionSchema, ProjectPlanDecisionSchema, DiscussionPostSchema, WorkItemControlSchema, WorkItemInstructionInputSchema, WorkItemInstructionDecisionSchema, WorkItemInstructionSchema, WorkItemRelationInputSchema, WorkItemRelationSchema, WorkItemRelationDecisionSchema, WorkItemRelationRemoveSchema, CandidateDecisionSchema, ClarificationAnswerSchema, EscalationDecisionSchema, GateDecisionSchema, NewWorkItemSchema, ThresholdConfirmSchema, MachineSettingsSchema, WorkItemArchiveSchema, PolicySetSchema, StageInputSchema, StageApprovalDecisionSchema } from './api-contract.js';
 import { WorkItemControlError } from './work-item-control.js';
 import type { TaskScheduler } from './scheduler.js';
 import { bearerToken, type AdminTokenStore } from './auth.js';
@@ -23,6 +23,7 @@ import { ADVICE_GROUPS, CoordinationError, CoordinationLabelInput, CoordinationP
 import type { CoordinationService } from './coordination.js';
 import { POLICY_CATALOG, PolicyError, type PolicyEngine } from './policies.js';
 import { parseActivity, TAKEOVER_UNAVAILABLE } from './activity.js';
+import type { ApprovalView } from './live-input.js';
 import type { AgentEngine } from './config.js';
 import type { DiscussionService } from './discussion.js';
 import { MachineError, type MachineStore, type WorkerMachine } from './machines.js';
@@ -64,10 +65,12 @@ export interface TaskCenterApiDeps {
    * 接管与补充消息走同一条输入通道，所以 liveState 同时说明能否接管。
    */
   liveInput?: {
-    liveState(stage: StageTask): Promise<{ available: boolean; reason?: string; inputs: Array<{ seq: number; text: string; at: string; actor?: string; delivered: boolean }> }>;
+    liveState(stage: StageTask): Promise<{ available: boolean; reason?: string; inputs: Array<{ seq: number; text: string; at: string; actor?: string; delivered: boolean }>; approvals: ApprovalView[] }>;
     sendInput(stage: StageTask, text: string, actor: string): Promise<number>;
     takeOver(stage: StageTask, actor: string): Promise<void>;
     interrupt(stage: StageTask, actor: string): Promise<number>;
+    /** 工具审批（第三片）：允许这一次或拒绝；返回回答的输入序号与被回答的请求 */
+    decide(stage: StageTask, requestId: string, allow: boolean, actor: string): Promise<{ seq: number; request: ApprovalView }>;
     handBack(stage: StageTask): Promise<TakeoverSnapshot>;
   };
   /** Agent 的执行引擎（阶段活动按它选择解析器，大厅 L6）；缺省时按 Claude Code 解析 */
@@ -589,6 +592,7 @@ export function createTaskCenterHandler(deps: TaskCenterApiDeps): RequestListene
         takeover: live?.available
           ? { available: true, ...(attempt === stage.attempts && stage.takeover ? { by: stage.takeover.by, at: stage.takeover.at } : {}) }
           : { available: false, reason: unavailable },
+        approvals: live?.approvals ?? [],
       });
     }
     const input = /^\/api\/v1\/stages\/([^/]+)\/input$/.exec(path);
@@ -635,6 +639,22 @@ export function createTaskCenterHandler(deps: TaskCenterApiDeps): RequestListene
       try { snapshot = await live.handBack(stage); }
       catch (error) { throw new HttpError(409, (error as Error).message); }
       return send(res, 200, { stageTask: store.endTakeover(stage.id, stage.attempts, ADMIN_ACTOR, 'handed_back', { snapshot }), snapshot });
+    }
+    // 工具审批（PC-07 第三片）：接管期间白名单外的工具调用由接管的人允许这一次或拒绝
+    const approval = /^\/api\/v1\/stages\/([^/]+)\/approvals\/([^/]+)$/.exec(path);
+    if (approval && method === 'POST') {
+      const stage = store.getStageTask(decodeURIComponent(approval[1]));
+      if (!stage) throw new HttpError(404, `阶段不存在: ${approval[1]}`);
+      if (!deps.liveInput) throw new HttpError(409, TAKEOVER_UNAVAILABLE);
+      const parsed = StageApprovalDecisionSchema.safeParse(await readJson(req));
+      if (!parsed.success) throw new HttpError(400, parsed.error.issues[0]?.message ?? '请求无效');
+      if (stage.takeover?.by !== ADMIN_ACTOR) throw new HttpError(409, stage.takeover ? `这次执行由 ${stage.takeover.by} 接管` : '只有接管之后才能审批');
+      const allowed = parsed.data.decision === 'allow';
+      let decided: { seq: number; request: ApprovalView };
+      try { decided = await deps.liveInput.decide(stage, decodeURIComponent(approval[2]), allowed, ADMIN_ACTOR); }
+      catch (error) { throw new HttpError(409, (error as Error).message); }
+      store.recordApproval(stage, { requestId: decided.request.id, tool: decided.request.tool, detail: decided.request.detail, allowed, inputSeq: decided.seq }, ADMIN_ACTOR);
+      return send(res, 202, { seq: decided.seq, approval: decided.request });
     }
 
     const agentOptions = /^\/api\/v1\/projects\/([^/]+)\/agent-options$/.exec(path);

@@ -581,6 +581,15 @@ export const TokenSchema = z.object({ token: z.string() }).meta({ id: 'Token' })
 /** 给执行中的 Agent 补充一条消息（PC-07 第一片） */
 export const StageInputSchema = z.object({ body: z.string().trim().min(1).max(8000) }).strict().meta({ id: 'StageInput' });
 
+/** 接管的人对一次工具调用的审批（PC-07 第三片）：只允许这一次，或拒绝 */
+export const StageApprovalDecisionSchema = z.object({ decision: z.enum(['allow', 'deny']) }).strict().meta({ id: 'StageApprovalDecision' });
+
+/** 接管期间交来的一次工具审批（PC-07 第三片） */
+export const StageApprovalSchema = z.object({
+  id: z.string(), tool: z.string(), detail: z.string().describe('命令、地址或文件；其余参数截断'), at: z.string(),
+  status: z.enum(['pending', 'allowed', 'denied']), by: z.string().optional().describe('回答的人；core 表示无人接管或交还时按白名单拒绝'), decidedAt: z.string().optional(),
+}).meta({ id: 'StageApproval' });
+
 /** 执行中的 Agent 在做什么（大厅 L6 的第一步：旁观） */
 export const StageActivitySchema = z.object({
   stageId: z.string(), stageKey: z.string(), attempt: z.number().int(), agentId: z.string().optional(), engine: z.string(),
@@ -590,12 +599,14 @@ export const StageActivitySchema = z.object({
     z.object({ kind: z.literal('tool'), id: z.string(), label: z.string(), detail: z.string().optional(), status: z.enum(['running', 'ok', 'failed']) }),
     z.object({ kind: z.literal('result'), text: z.string() }),
     z.object({ kind: z.literal('error'), text: z.string() }),
+    z.object({ kind: z.literal('interrupted') }).describe('被接管的人打断的一轮（PC-07），不是执行出错'),
   ])),
   input: z.object({ available: z.boolean(), reason: z.string().optional(),
     sent: z.array(z.object({ seq: z.number().int(), text: z.string(), at: z.string(), actor: z.string().optional(), delivered: z.boolean() })) })
     .optional().describe('运行中输入（PC-07 第一片）：能否补充消息、不能时的原因，以及补充过的消息与是否已送达'),
   takeover: z.object({ available: z.boolean(), reason: z.string().optional(), by: z.string().optional(), at: z.string().optional() })
-    .describe('直接接管（PC-07）：能否接管、不能时的原因；by / at 表示正在被谁接管。工具审批随 PC-07 后续切片'),
+    .describe('直接接管（PC-07）：能否接管、不能时的原因；by / at 表示正在被谁接管'),
+  approvals: z.array(StageApprovalSchema).optional().describe('接管期间白名单外的工具调用交给人审批（PC-07 第三片）；pending 的等接管的人决定'),
 }).meta({ id: 'StageActivity' });
 
 /** 审批规则的一条代办（大厅 L7）：命中的条件、证据快照，以及登记 / 执行 / 撤销 / 跳过 */
@@ -662,6 +673,9 @@ export const TaskEventSchema = z.discriminatedUnion('type', [
     workItemId: z.string(), stageId: z.string(), attempt: z.number().int(), action: z.enum(['taken', 'interrupted', 'handed_back', 'cancelled']), actor: z.string(),
     inputSeq: z.number().int().optional(), snapshot: TakeoverSnapshotSchema.optional(), reason: z.string().optional() })
     .describe('人直接接管一次执行的每一步（PC-07 第二片）：接管、打断这一步（inputSeq 为控制请求的输入序号）、交还（snapshot 为核对过的现场）、接管没有生效（reason）') }),
+  z.object({ seq: z.number().int(), type: z.literal('stage_task.approval'), createdAt: z.string(), payload: z.object({
+    workItemId: z.string(), stageId: z.string(), attempt: z.number().int(), requestId: z.string(), tool: z.string(), detail: z.string(), allowed: z.boolean(), actor: z.string(), inputSeq: z.number().int() })
+    .describe('接管的人对一次工具调用的审批（PC-07 第三片）：允许这一次或拒绝；无人接管时核心按白名单拒绝的不记') }),
   z.object({ seq: z.number().int(), type: z.literal('policy_action.updated'), createdAt: z.string(), payload: z.object({ action: PolicyActionSchema })
     .describe('审批规则的代办（大厅 L7）：登记待执行、执行、撤销或跳过') }),
   z.object({ seq: z.number().int(), type: z.literal('attempt.machine'), createdAt: z.string(), payload: z.object({
@@ -795,7 +809,7 @@ const errors = {
   401: { description: '缺少或无效的管理员令牌', ...json('Error') },
 };
 
-const REQUEST_SCHEMAS = new Set<z.ZodType>([StageInputSchema, PolicySetSchema, CoordinationPostSchema, CoordinationCreateSchema,ProjectInspectionSchema,ProjectSuggestionsDecisionSchema,ProjectPlanDecisionSchema, ConnectionDiagnosticsSchema, DiscussionPostSchema, SetupChangeSchema, RepositoryCheckSchema, WorkItemControlSchema, WorkItemInstructionInputSchema, WorkItemInstructionDecisionSchema, WorkItemRelationInputSchema, WorkItemRelationDecisionSchema, WorkItemRelationRemoveSchema, NewWorkItemSchema, EscalationDecisionSchema, GateDecisionSchema, ClarificationAnswerSchema, CandidateDecisionSchema, ThresholdConfirmSchema, MachineSettingsSchema, WorkItemArchiveSchema]);
+const REQUEST_SCHEMAS = new Set<z.ZodType>([StageInputSchema, StageApprovalDecisionSchema, PolicySetSchema, CoordinationPostSchema, CoordinationCreateSchema,ProjectInspectionSchema,ProjectSuggestionsDecisionSchema,ProjectPlanDecisionSchema, ConnectionDiagnosticsSchema, DiscussionPostSchema, SetupChangeSchema, RepositoryCheckSchema, WorkItemControlSchema, WorkItemInstructionInputSchema, WorkItemInstructionDecisionSchema, WorkItemRelationInputSchema, WorkItemRelationDecisionSchema, WorkItemRelationRemoveSchema, NewWorkItemSchema, EscalationDecisionSchema, GateDecisionSchema, ClarificationAnswerSchema, CandidateDecisionSchema, ThresholdConfirmSchema, MachineSettingsSchema, WorkItemArchiveSchema]);
 
 function componentSchemas(): Record<string, unknown> {
   // Requests are described as clients send them (defaults optional), responses as the core returns them.
@@ -891,6 +905,10 @@ export function buildOpenApiDocument(version: string): Record<string, unknown> {
       '/api/v1/stages/{id}/handback': { post: { summary: '交还总管：先核对这次执行开始时的提交仍在分支历史里，再关闭输入；它做完手上这一轮后正常结束，结论照常交给后续阶段。最后一轮被打断后没有再继续时，阶段转待人处理',
         parameters: [{ name: 'id', in: 'path', required: true, schema: { type: 'string' } }],
         responses: { 200: { description: '已交还，附核对过的现场（stageTask、snapshot）' }, ...errors, 409: { description: '没有接管，或分支历史被改写不能直接交还，原因见 error', ...json('Error') } } } },
+      '/api/v1/stages/{id}/approvals/{requestId}': { post: { summary: '工具审批（PC-07 第三片，只在接管期间）：接管时 Claude Code 切到 default 权限模式，白名单外的工具调用交给你允许这一次或拒绝；交还时还在等的一律拒绝、切回 dontAsk。批准只在容器与核心代理的边界之内生效',
+        parameters: [{ name: 'id', in: 'path', required: true, schema: { type: 'string' } }, { name: 'requestId', in: 'path', required: true, schema: { type: 'string' } }],
+        requestBody: { required: true, ...json('StageApprovalDecision') },
+        responses: { 202: { description: '已写进控制目录（seq、approval）' }, ...errors, 409: { description: '没有接管、请求不存在或已回答，原因见 error', ...json('Error') } } } },
       '/api/v1/policies': {
         get: { summary: '审批规则（总管代办）：规则表、各项目开关与最近 100 条代办', responses: { 200: { description: '审批规则', ...json('Policies') }, 401: errors[401] } },
         put: { summary: '打开或关闭某个项目的一条规则；锁定的类别不能打开；关闭时撤销这条规则还没执行的代办', requestBody: { required: true, ...json('PolicySet') },

@@ -11,7 +11,7 @@
  * 核心停机时只断开日志跟随、不停容器；重启后按尝试记录找回容器：仍在运行则接回，已退出则回填结果。
  */
 import { createWriteStream, existsSync, realpathSync } from 'node:fs';
-import { AttemptInbox, claudeInterruptLine, claudeUserLine, CONTROL_MOUNT, TurnTracker } from './live-input.js';
+import { AttemptInbox, approvalDetail, claudeApprovalRequest, claudeInterruptLine, claudeModeLine, claudeUserLine, CONTROL_MOUNT, TurnTracker, type ApprovalView } from './live-input.js';
 import { mkdir, readFile, writeFile } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 import { createInterface } from 'node:readline';
@@ -37,6 +37,11 @@ import {
 import { GitWorkspaces, type AttemptWorkspace, type WorktreeCommit } from './git-workspace.js';
 import type { StageTask, TakeoverSnapshot } from './store.js';
 import { READ_ONLY_WORKER_PROMPT_SUFFIX, VERIFY_WORKER_PROMPT_SUFFIX, WORKER_PROMPT_SUFFIX, workerCommand, workerEnv } from './worker-command.js';
+
+/** 审批被拒绝时交给 Agent 的说明（PC-07 第三片）：接管的人拒绝、交还时还在等、没人接管 */
+const PERSON_DENIED = '接管的人拒绝了这一步。请换个做法，或停下来说明你需要什么。';
+const HANDED_BACK_DENIED = '已交还总管，按工具白名单处理：不在白名单内的工具不执行。';
+const UNATTENDED_DENIED = '没有人接管，按工具白名单处理：不在白名单内的工具不执行。';
 
 /**
  * Codex Worker 的 seccomp 规则：Docker 默认规则加一条放行，供 Codex 内置的 bwrap 在容器里建 user namespace 沙箱。
@@ -310,14 +315,16 @@ export class DockerStageExecutor implements StageExecutor {
   }
 
   /**
-   * 运行中输入的状态（PC-07）：这次尝试能否补充消息（也就是能否接管）、不能时的原因，以及人补充过的消息与送达情况。
+   * 运行中输入的状态（PC-07）：这次尝试能否补充消息（也就是能否接管）、不能时的原因，人补充过的消息与送达情况，
+   * 以及接管期间交来的审批请求与回答（第三片）。
    */
-  async liveState(stage: StageTask): Promise<{ available: boolean; reason?: string; inputs: ReturnType<AttemptInbox['inputs']> }> {
+  async liveState(stage: StageTask): Promise<{ available: boolean; reason?: string; inputs: ReturnType<AttemptInbox['inputs']>; approvals: ApprovalView[] }> {
     const record = await this.loadRecord(stage);
-    if (!record?.controlDir) return { available: false, reason: this.options.worker.liveInput ? '这次执行启动时没有打开运行中输入（只支持本机执行的 Claude Code）' : '核心没有打开运行中输入（worker.liveInput）', inputs: [] };
+    if (!record?.controlDir) return { available: false, reason: this.options.worker.liveInput ? '这次执行启动时没有打开运行中输入（只支持本机执行的 Claude Code）' : '核心没有打开运行中输入（worker.liveInput）', inputs: [], approvals: [] };
     const inbox = new AttemptInbox(record.controlDir);
-    if (stage.status !== 'claimed' || inbox.closed() || inbox.exited()) return { available: false, reason: '这次执行已经给出结论或已结束，补充的消息不会再送达', inputs: inbox.inputs() };
-    return { available: true, inputs: inbox.inputs() };
+    const approvals = inbox.approvals().map(({ input, ...request }) => ({ ...request, detail: approvalDetail({ tool: request.tool, input }) }));
+    if (stage.status !== 'claimed' || inbox.closed() || inbox.exited()) return { available: false, reason: '这次执行已经给出结论或已结束，补充的消息不会再送达', inputs: inbox.inputs(), approvals };
+    return { available: true, inputs: inbox.inputs(), approvals };
   }
 
   /**
@@ -331,9 +338,12 @@ export class DockerStageExecutor implements StageExecutor {
   /**
    * 人直接接管这次执行（PC-07 第二片）：之后每一轮结束都不关闭输入、等人说话，直到交还。
    * 与运行中输入同一条通道，所以条件相同：本机 Docker 执行的 Claude Code，且输入还开着。
+   * 接管时切到 default 权限模式（第三片）：白名单外的工具调用交给接管的人审批，而不是直接拒绝。
    */
   async takeOver(stage: StageTask, actor: string): Promise<void> {
-    (await this.openInbox(stage)).markTakenOver(actor);
+    const inbox = await this.openInbox(stage);
+    inbox.markTakenOver(actor);
+    inbox.send(seq => claudeModeLine(seq, 'default'), { actor, kind: 'mode' });
   }
 
   /**
@@ -347,7 +357,20 @@ export class DockerStageExecutor implements StageExecutor {
   }
 
   /**
+   * 回答一次审批（PC-07 第三片）：允许只放行这一次，拒绝时把说明交给 Agent。只在接管期间、请求还没回答时可用。
+   * @returns 这条回答的输入序号与被回答的请求
+   */
+  async decide(stage: StageTask, requestId: string, allow: boolean, actor: string): Promise<{ seq: number; request: ApprovalView }> {
+    const inbox = await this.openInbox(stage);
+    if (!inbox.takenOver()) throw new Error('只有接管之后才能审批');
+    const seq = inbox.answer(requestId, allow, actor, PERSON_DENIED);
+    const request = (await this.liveState(stage)).approvals.find(candidate => candidate.id === requestId)!;
+    return { seq, request };
+  }
+
+  /**
    * 交还（PC-07 第二片）：先核对基线——这次尝试开始时的提交仍在分支历史里——再撤掉接管、关闭输入。
+   * 还在等审批的请求一律拒绝，权限模式切回 dontAsk（第三片），与无人值守时一样。
    * CLI 做完手上这一轮（以及还没送达的消息）后正常退出，结论照常交给后续阶段。
    * @returns 交还时的现场：头提交、新增的提交与未提交的已跟踪文件
    * @throws 分支被改写（基线不在历史里）时拒绝交还，接管保持
@@ -359,7 +382,12 @@ export class DockerStageExecutor implements StageExecutor {
     if (!containsBase) throw new Error(`分支历史被改写，已不包含这次执行开始时的提交 ${record.baseCommit.slice(0, 8)}；不能直接交还，请停止任务后重新安排`);
     const commits = await this.workspaces.commitsSince(record.worktree, record.baseCommit);
     const modified = await this.workspaces.modifiedFiles(record.worktree);
+    // 以下同步完成，不与跟随日志时的自动回答交错：拒绝还在等的审批、切回 dontAsk、撤掉接管、关闭输入
     const inbox = new AttemptInbox(record.controlDir);
+    if (!inbox.closed()) {
+      for (const request of inbox.approvals().filter(candidate => candidate.status === 'pending')) inbox.answer(request.id, false, 'core', HANDED_BACK_DENIED);
+      inbox.send(seq => claudeModeLine(seq, 'dontAsk'), { actor: 'core', kind: 'mode' });
+    }
     inbox.releaseTakeover();
     inbox.close();
     return { head, commits, modified };
@@ -390,6 +418,15 @@ export class DockerStageExecutor implements StageExecutor {
     // 有人接管时（PC-07）不关闭，等人说话，交还时再关闭
     const inbox = record.controlDir ? new AttemptInbox(record.controlDir) : undefined;
     const parser = logParser(record.engine, onEvent, inbox ? { onTurnEnd: () => { if (!inbox.takenOver()) inbox.close(); } } : undefined);
+    // 审批请求（PC-07 第三片）：记下来给接管的人看；没人接管时（例如交还那一刻刚交来的）按白名单立即拒绝。
+    // 核心重启后重读日志：已回答的不再回答，输入已关闭的也不再写
+    const onApproval = (text: string) => {
+      const request = inbox && claudeApprovalRequest(text);
+      if (!request) return;
+      inbox.recordRequest(request);
+      if (inbox.takenOver()) return;
+      try { inbox.answer(request.id, false, 'core', UNATTENDED_DENIED); } catch { /* 已回答或输入已关闭 */ }
+    };
 
     const proc = this.docker.followLogs(record.container);
     const onAbort = () => {
@@ -404,6 +441,7 @@ export class DockerStageExecutor implements StageExecutor {
       log.write(`${logLine('stdout', line)}\n`);
       onActivity?.();
       parser.line('stdout', line);
+      onApproval(line);
     });
     const stderr = createInterface({ input: proc.stderr });
     stderr.on('line', line => {

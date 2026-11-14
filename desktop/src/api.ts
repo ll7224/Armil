@@ -59,6 +59,8 @@ export class CoreClient {
   sendStageInput(stageId:string,body:string): Promise<{seq:number}> { return this.request(`/api/v1/stages/${encodeURIComponent(stageId)}/input`,{method:'POST',body:JSON.stringify({body})}); }
   /** 直接接管 / 打断这一步 / 交还总管（PC-07 第二片）；不能时核心以 409 说明原因 */
   stageTakeover(stageId:string,action:'takeover'|'interrupt'|'handback'): Promise<unknown> { return this.request(`/api/v1/stages/${encodeURIComponent(stageId)}/${action}`,{method:'POST'}); }
+  /** 接管期间的工具审批（PC-07 第三片）：允许这一次或拒绝 */
+  decideStageApproval(stageId:string,requestId:string,decision:'allow'|'deny'): Promise<unknown> { return this.request(`/api/v1/stages/${encodeURIComponent(stageId)}/approvals/${encodeURIComponent(requestId)}`,{method:'POST',body:JSON.stringify({decision})}); }
   /** 审批规则（大厅 L7）：规则表、各项目开关与最近的代办 */
   policies(): Promise<import('./types.js').Policies> { return this.request('/api/v1/policies'); }
   setPolicy(projectId:string,rule:string,enabled:boolean): Promise<unknown> { return this.request('/api/v1/policies',{method:'PUT',body:JSON.stringify({projectId,rule,enabled})}); }

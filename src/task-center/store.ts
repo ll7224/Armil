@@ -611,6 +611,8 @@ export type TaskEvent =
   | { seq: number; type: 'stage_task.input'; createdAt: string; payload: { workItemId: string; stageId: string; attempt: number; inputSeq: number; body: string; actor: string } }
   /** 人直接接管一次执行的每一步（PC-07）：接管、打断这一步、交还（带核对的现场）、接管没有生效 */
   | { seq: number; type: 'stage_task.takeover'; createdAt: string; payload: { workItemId: string; stageId: string; attempt: number; action: TakeoverAction; actor: string; inputSeq?: number; snapshot?: TakeoverSnapshot; reason?: string } }
+  /** 接管的人对一次工具调用的审批（PC-07 第三片）：允许这一次或拒绝；无人接管时核心按白名单拒绝的不记 */
+  | { seq: number; type: 'stage_task.approval'; createdAt: string; payload: { workItemId: string; stageId: string; attempt: number; requestId: string; tool: string; detail: string; allowed: boolean; actor: string; inputSeq: number } }
   /** 审批规则的代办（大厅 L7）：登记待执行、执行、撤销或跳过 */
   | { seq: number; type: 'policy_action.updated'; createdAt: string; payload: { action: PolicyAction } }
   /** 被纠正取代的旧尝试迟到的结果：只留作历史证据，不推进工作项 */
@@ -1062,6 +1064,12 @@ export class TaskStore {
   recordTakeoverInterrupt(stage: StageTask, inputSeq: number, actor: string): void {
     this.transaction(() => this.appendEvent('stage_task.takeover',
       { workItemId: stage.workItemId, stageId: stage.id, attempt: stage.attempts, action: 'interrupted', actor, inputSeq }, new Date(this.now()).toISOString()));
+  }
+
+  /** 记下接管的人对一次工具调用的审批（PC-07 第三片）；回答本身已写进控制目录 */
+  recordApproval(stage: StageTask, decision: { requestId: string; tool: string; detail: string; allowed: boolean; inputSeq: number }, actor: string): void {
+    this.transaction(() => this.appendEvent('stage_task.approval',
+      { workItemId: stage.workItemId, stageId: stage.id, attempt: stage.attempts, ...decision, actor }, new Date(this.now()).toISOString()));
   }
 
   /**

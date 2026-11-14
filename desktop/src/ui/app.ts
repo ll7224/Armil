@@ -36,7 +36,7 @@ import { archivableIn, splitArchived } from '../archive.js';
 import { isGitlabUrl, modelRefOptions, setupList, setupSheet, suggestProviderName, type SetupKind } from './setup.js';
 import { ENGINE_PROVIDER, PROVIDER_ENGINE, SMALL_MODEL_ENGINES, type CliEngine } from '../engines.js';
 import { discussionLog, discussionSection, talkEntry, talkSheet } from './discussion.js';
-import { watchableStage, watchBannerHtml, watchEntry, watchInputNote, watchLogHtml, watchPlaceholder, watchSheet, type WatchControlState } from './activity.js';
+import { watchableStage, watchApprovalsHtml, watchBannerHtml, watchEntry, watchInputNote, watchLogHtml, watchPlaceholder, watchSheet, type WatchControlState } from './activity.js';
 import {projectPlans} from './project-plans.js';
 import {inspectionForm,projectSuggestions} from './project-inspection.js';
 import { ConversationEditors, mergeDiscussionSnapshot, replyState, upsertMessage } from '../discussion.js';
@@ -427,6 +427,18 @@ export class App {
    * 接管 / 打断这一步 / 交还总管（PC-07 第二片）：结果以重读的活动为准，失败把原因写在横幅上。
    * 偃师断线或关掉抽屉都不会交还：接管一直保持到你点「确认交还」。
    */
+  /** 接管期间回答一次工具审批（PC-07 第三片）：结果以重读的活动为准，失败把原因写在横幅上 */
+  private async decideApproval(requestId: string, decision: 'allow' | 'deny'): Promise<void> {
+    const id = this.selection?.kind === 'watch' ? this.selection.id : undefined;
+    const stageId = id ? this.activity.get(id)?.data?.stageId : undefined;
+    if (!id || !stageId || this.watchControl?.busy) return;
+    this.watchControl = { stageId, busy: true };
+    this.renderPane();
+    try { await this.client.decideStageApproval(stageId, requestId, decision); this.watchControl = undefined; }
+    catch (error) { this.watchControl = { stageId, error: `没有${decision === 'allow' ? '允许' : '拒绝'}：${(error as Error).message}` }; }
+    await this.loadActivity(id);
+  }
+
   private async controlStage(action: 'takeover' | 'interrupt' | 'handback'): Promise<void> {
     const id = this.selection?.kind === 'watch' ? this.selection.id : undefined;
     const stageId = id ? this.activity.get(id)?.data?.stageId : undefined;
@@ -839,6 +851,7 @@ export class App {
       if (same && form && form.dataset.watchInput === (cached?.data?.stageId ?? '')) {
         scroll.querySelector<HTMLElement>('[data-watch-banner]')!.outerHTML = watchBannerHtml(id, cached?.data, control);
         scroll.querySelector<HTMLElement>('[data-watch-log]')!.innerHTML = watchLogHtml(cached?.data, cached?.error);
+        scroll.querySelector<HTMLElement>('[data-watch-approvals]')!.innerHTML = watchApprovalsHtml(cached?.data, control);
         scroll.querySelector<HTMLElement>('[data-watch-note]')!.innerHTML = watchInputNote(cached?.data);
         const open = Boolean(cached?.data?.input?.available);
         const textarea = form.querySelector('textarea')!;
@@ -1367,6 +1380,9 @@ export class App {
     if (hit('[data-watch-takeover]')) return this.controlStage('takeover');
     if (hit('[data-watch-interrupt]')) return this.controlStage('interrupt');
     if (hit('[data-watch-handback-confirm]')) return this.controlStage('handback');
+    // 工具审批（PC-07 第三片）：允许这一次或拒绝
+    const approve = hit('[data-watch-approve]'), deny = hit('[data-watch-deny]');
+    if (approve || deny) return this.decideApproval(approve ? approve.dataset.watchApprove! : deny!.dataset.watchDeny!, approve ? 'allow' : 'deny');
     const handback = hit('[data-watch-handback]'), cancelHandback = hit('[data-watch-handback-cancel]');
     if (handback || cancelHandback) {
       const stageId = this.selection?.kind === 'watch' ? this.activity.get(this.selection.id)?.data?.stageId : undefined;

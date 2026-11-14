@@ -192,7 +192,7 @@ test('taking over an executing agent: the banner offers takeover, then interrupt
   assert.match(confirming, /交还后它做完手上这一轮就结束这次执行[\s\S]*data-watch-handback-confirm>确认交还[\s\S]*data-watch-handback-cancel>取消/);
   assert.match(watchBannerHtml('w1', held, { busy: true }), /data-watch-interrupt disabled/);
   assert.match(watchBannerHtml('w1', held, { error: '没有交还：分支历史被<改写>' }), /role="alert">没有交还：分支历史被&lt;改写&gt;/);
-  assert.match(watchInputNote(held), /打断这一步.*需要批准的命令仍按白名单处理/);
+  assert.match(watchInputNote(held), /打断这一步.*白名单外的工具会在上面等你批准/);
   assert.equal(watchPlaceholder(held), '直接告诉 coder 接下来怎么做');
 
   const stages = [{ id: 'd', workItemId: 'w1', seq: 0, stageKey: 'develop', capability: 'develop', status: 'claimed', attempts: 1, updatedAt: T(0) }];
@@ -212,4 +212,35 @@ test('taking over an executing agent: the banner offers takeover, then interrupt
     ['核心', '接管研发第 1 次执行没有生效：这次执行刚好给出结论'],
   ]);
   assert.equal(entries[2].detail, '1234567 加 HEAD\n未提交：src/echo.ts');
+});
+
+test('tool approvals while taken over: a red card per waiting call, answered ones read as a quiet record, and the timeline names the decision', async () => {
+  const { watchApprovalsHtml, watchLogHtml, watchSheet } = await import('../desktop/src/ui/activity.ts');
+  const { buildTimeline } = await import('../desktop/src/timeline.ts');
+  const approvals = [
+    { id: 'r1', tool: 'Bash', detail: 'npm install <left-pad>', at: T(1), status: 'pending' },
+    { id: 'r2', tool: 'WebFetch', detail: 'https://example.com', at: T(2), status: 'allowed', by: 'admin', decidedAt: T(3) },
+    { id: 'r3', tool: 'Bash', detail: 'curl x', at: T(2), status: 'denied', by: 'core', decidedAt: T(3) },
+  ];
+  const held = { stageId: 'd', stageKey: 'develop', attempt: 1, agentId: 'coder', engine: 'claude-code', running: true, steps: [{ kind: 'interrupted' }],
+    takeover: { available: true, by: 'admin', at: T(1) }, input: { available: true, sent: [] }, approvals };
+  const cards = watchApprovalsHtml(held);
+  assert.equal((cards.match(/class="watch-approval"/g) ?? []).length, 1, 'only the waiting call gets a card');
+  assert.match(cards, /coder 想用 Bash[\s\S]*npm install &lt;left-pad&gt;[\s\S]*class="btn-grease" data-watch-approve="r1">允许这一次[\s\S]*data-watch-deny="r1">拒绝/);
+  assert.match(watchApprovalsHtml(held, { busy: true }), /data-watch-approve="r1" disabled/);
+  assert.equal(watchApprovalsHtml({ ...held, takeover: { available: true } }), '', 'no cards unless you hold the takeover');
+  const log = watchLogHtml(held);
+  assert.match(log, /已打断<\/span><span class="watch-label">你打断了这一步/);
+  assert.match(log, /你允许了这一次<\/span><span class="watch-label">WebFetch[\s\S]*按白名单拒绝<\/span><span class="watch-label">Bash/);
+  assert.doesNotMatch(log, /npm install/, 'the waiting call is shown as a card, not in the record');
+  assert.match(watchSheet('w1', 't', held), /<div data-watch-approvals>[\s\S]*watch-approval[\s\S]*<\/div>\s*<form/);
+
+  const stages = [{ id: 'd', workItemId: 'w1', seq: 0, stageKey: 'develop', capability: 'develop', status: 'claimed', attempts: 1, updatedAt: T(0) }];
+  const workItem = { id: 'w1', projectId: 'p', title: 't', goal: 'g', status: 'running', template: 'development', createdAt: T(0), updatedAt: T(0) };
+  const entries = buildTimeline([
+    { seq: 1, createdAt: T(0), type: 'work_item.created', payload: { workItem, stages } },
+    { seq: 2, createdAt: T(1), type: 'stage_task.approval', payload: { workItemId: 'w1', stageId: 'd', attempt: 1, requestId: 'r1', tool: 'Bash', detail: 'npm install left-pad', allowed: true, actor: 'admin', inputSeq: 4 } },
+    { seq: 3, createdAt: T(2), type: 'stage_task.approval', payload: { workItemId: 'w1', stageId: 'd', attempt: 1, requestId: 'r2', tool: 'WebFetch', detail: 'https://example.com', allowed: false, actor: 'admin', inputSeq: 5 } },
+  ]).filter(e => e.seq > 1);
+  assert.deepEqual(entries.map(e => [e.actor, e.text]), [['你', '允许了这一次 Bash：npm install left-pad'], ['你', '拒绝了 WebFetch：https://example.com']]);
 });

@@ -34,6 +34,7 @@ PC-07 要让人从偃师进入执行会话、接手后再交还协调器。动�
   - 只加 `--permission-prompts host` 时，需要批准的命令直接以「needs approval」拒绝，不会问宿主。
   - 按 Agent SDK 的做法，先发 `{"type":"control_request","request":{"subtype":"initialize"}}`，并加 `--permission-prompt-tool stdio`，CLI 就会发 `can_use_tool`（带命令与建议的规则），一直等宿主回答。拒绝时，拒绝说明作为工具结果交给模型；允许时，命令照常执行。
   - `sleep` / `echo` 这类只读命令在 default 模式下自动放行，不会问。
+  - 2026-11-14 补充核实（Claude Code 2.1.314，假模型、断网，`--allowedTools Read`、`--permission-prompt-tool stdio`）：`dontAsk` 下白名单外的 Bash 直接拒绝，**不会**发 `can_use_tool`；`default` 下白名单内的直接执行，白名单外的发 `can_use_tool`（带 `request_id`、`tool_name`、`input`、`permission_suggestions`），回答 `allow` + 原样 `updatedInput` 执行、`deny` + `message` 把说明作为工具结果交给模型。不发 `initialize` 也一样。运行中发 `control_request` / `set_permission_mode` 立即生效（回应 `{"mode": …}`），切回 `dontAsk` 后又直接拒绝。第三片据此只在接管期间切到 `default`，无人值守时行为不变；`scripts/probes/pc07/takeover-e2e.ts` 用真实执行器与转发进程把接管、审批、打断、交还整体跑了一遍。
 - **中断**（E6）：`interrupt` 控制请求让正在跑的工具被拒绝、这一轮以 `error_during_execution` 结束；同一进程里再发消息，会话继续。
   - 2026-11-14 补充核实（Claude Code 2.1.314，同样用假模型、断网）：不发 `initialize`、或到打断前才发，`interrupt` 一样生效。日志里先出现带同一 `request_id` 的 `control_response`，紧接着是 `is_error: true`、`subtype: error_during_execution` 的 `result`。被打断后不再发消息、直接关闭 stdin，CLI 以退出码 1 结束；再发一条消息并完成一轮后关闭，退出码为 0。第二片据此用 `request_id` 认出被打断的一轮，交还时如果最后一轮是被打断的，转待人处理而不是失败。
 - 不采用：`--bg` / `claude attach`（终端界面，只能在同一环境里接上）、`--remote-control`（连厂商的服务，绕过核心代理）。
