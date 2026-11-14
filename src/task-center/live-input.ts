@@ -93,21 +93,27 @@ export function claudeInterruptLine(seq: number): string {
   return JSON.stringify({ type: 'control_request', request_id: `${INTERRUPT_ID}${seq}`, request: { subtype: 'interrupt' } });
 }
 
-/** 一行 Claude Code 输出对「轮」的意义：打断请求得到回应、这一轮成功结束、这一轮以错误结束 */
-export type TurnSignal = 'interrupt-ack' | 'turn-ok' | 'turn-error';
+/**
+ * 一行 Claude Code 输出对「轮」的意义：一轮开始（system/init）、打断请求得到回应、这一轮成功结束、这一轮以错误结束。
+ * 只按字段判断，不按文本前缀：字段顺序随 CLI 版本变化（2.1.x 的 result 行以 duration_api_ms 开头）。
+ */
+export type TurnSignal = 'turn-start' | 'interrupt-ack' | 'turn-ok' | 'turn-error';
 
 export function claudeTurnSignal(line: string): TurnSignal | undefined {
   if (!line.startsWith('{')) return undefined;
-  let event: { type?: unknown; is_error?: unknown; response?: { request_id?: unknown } };
+  let event: { type?: unknown; subtype?: unknown; is_error?: unknown; response?: { request_id?: unknown } };
   try { event = JSON.parse(line); } catch { return undefined; }
+  if (event.type === 'system' && event.subtype === 'init') return 'turn-start';
   if (event.type === 'control_response' && String(event.response?.request_id ?? '').startsWith(INTERRUPT_ID)) return 'interrupt-ack';
   if (event.type === 'result') return event.is_error ? 'turn-error' : 'turn-ok';
   return undefined;
 }
 
 /**
- * 按日志顺序跟踪多轮会话（运行中输入的 Claude Code）：打断请求得到回应后，紧接着以错误结束的那一轮是被人打断的，
+ * 按日志顺序跟踪多轮会话（运行中输入的 Claude Code）：一轮之中打断请求得到回应后，这一轮以错误结束是被人打断的，
  * 不算执行失败；之后成功的一轮清掉之前的错误。只靠日志就能得出，核心重启后重读日志结论相同。
+ * 空闲时（两轮之间）打断，回应出现在下一轮的 system/init 之前，不算数：否则下一轮真的出错会被误认成被打断
+ * （2026-11-14 真实验收里出现过空闲时打断）。
  */
 export class TurnTracker {
   private pendingInterrupt = false;
@@ -118,6 +124,7 @@ export class TurnTracker {
    */
   line(text: string): { ok: boolean; interrupted: boolean } | undefined {
     const signal = claudeTurnSignal(text);
+    if (signal === 'turn-start') { this.pendingInterrupt = false; return undefined; }
     if (signal === 'interrupt-ack') { this.pendingInterrupt = true; return undefined; }
     if (!signal) return undefined;
     const interrupted = signal === 'turn-error' && this.pendingInterrupt;
