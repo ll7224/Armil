@@ -9,7 +9,7 @@ import { readFileSync } from 'node:fs';
 import { createServer, type IncomingMessage, type RequestListener, type Server, type ServerResponse } from 'node:http';
 import { createServer as createHttpsServer } from 'node:https';
 import { buildOpenApiDocument, RepositoryCheckSchema, ProjectInspectionSchema, ProjectSuggestionsDecisionSchema, ProjectPlanDecisionSchema, DiscussionPostSchema, WorkItemControlSchema, WorkItemInstructionInputSchema, WorkItemInstructionDecisionSchema, WorkItemInstructionSchema, WorkItemRelationInputSchema, WorkItemRelationSchema, WorkItemRelationDecisionSchema, WorkItemRelationRemoveSchema, CandidateDecisionSchema, ClarificationAnswerSchema, EscalationDecisionSchema, GateDecisionSchema, NewWorkItemSchema, ThresholdConfirmSchema, MachineSettingsSchema, WorkItemArchiveSchema, PolicySetSchema, StageInputSchema, StageApprovalDecisionSchema } from './api-contract.js';
-import { WorkItemControlError } from './work-item-control.js';
+import { isBlockedStage, WorkItemControlError } from './work-item-control.js';
 import type { TaskScheduler } from './scheduler.js';
 import { bearerToken, type AdminTokenStore } from './auth.js';
 import type { UsageLedger } from './usage-ledger.js';
@@ -69,6 +69,8 @@ export interface TaskCenterApiDeps {
     sendInput(stage: StageTask, text: string, actor: string): Promise<number>;
     takeOver(stage: StageTask, actor: string): Promise<void>;
     interrupt(stage: StageTask, actor: string): Promise<number>;
+    /** 能否接着这次尝试的会话（第五片） */
+    resumeState(stage: StageTask): Promise<{ available: boolean; reason?: string }>;
     /** 工具审批（第三片）：允许这一次或拒绝；返回回答的输入序号与被回答的请求 */
     decide(stage: StageTask, requestId: string, allow: boolean, actor: string): Promise<{ seq: number; request: ApprovalView }>;
     handBack(stage: StageTask): Promise<TakeoverSnapshot>;
@@ -593,6 +595,10 @@ export function createTaskCenterHandler(deps: TaskCenterApiDeps): RequestListene
           ? { available: true, ...(attempt === stage.attempts && stage.takeover ? { by: stage.takeover.by, at: stage.takeover.at } : {}) }
           : { available: false, reason: unavailable },
         approvals: live?.approvals ?? [],
+        ...(attempt === stage.attempts && stage.resumedFrom ? { resumedFrom: stage.resumedFrom } : {}),
+        // 接着会话（第五片）：受阻、看的是最近一次尝试时才有意义
+        ...(attempt === stage.attempts && isBlockedStage(stage)
+          ? { resume: deps.liveInput ? await deps.liveInput.resumeState(stage) : { available: false, reason: TAKEOVER_UNAVAILABLE } } : {}),
       });
     }
     const input = /^\/api\/v1\/stages\/([^/]+)\/input$/.exec(path);
@@ -786,14 +792,21 @@ export function createTaskCenterHandler(deps: TaskCenterApiDeps): RequestListene
       deps.controls.decideInstruction(id, decodeURIComponent(instructionDecision[2]), parsed.data.decision, parsed.data.note, ADMIN_ACTOR);
       return send(res, 200, workItemView(id));
     }
-    const control = /^\/api\/v1\/work-items\/([^/]+)\/(retry|stop)$/.exec(path);
+    const control = /^\/api\/v1\/work-items\/([^/]+)\/(retry|stop|resume)$/.exec(path);
     if (control) {
       if (method !== 'POST') throw new HttpError(405, '不支持的请求方法');
       if (!deps.controls) throw new HttpError(503, '该核心未启用任务控制');
       const parsed = WorkItemControlSchema.safeParse(await readJson(req));
       if (!parsed.success) throw new HttpError(400, parsed.error.issues.map(issue => issue.message).join('；'));
       const id = decodeURIComponent(control[1]);
-      await deps.controls.controlWorkItem(id, control[2] as 'retry' | 'stop', parsed.data, ADMIN_ACTOR);
+      // 接着会话（PC-07 第五片）：会话记录要还在；其余校验与重试相同，由调度器负责
+      if (control[2] === 'resume') {
+        const stage = store.getStageTask(parsed.data.stageId);
+        if (!stage || stage.workItemId !== id) throw new HttpError(404, `阶段不存在: ${parsed.data.stageId}`);
+        const state = deps.liveInput ? await deps.liveInput.resumeState(stage) : { available: false, reason: TAKEOVER_UNAVAILABLE };
+        if (!state.available) throw new HttpError(409, state.reason ?? '不能接着这次会话');
+      }
+      await deps.controls.controlWorkItem(id, control[2] as 'retry' | 'stop' | 'resume', parsed.data, ADMIN_ACTOR);
       return send(res, 200, workItemView(id));
     }
     if (path === '/api/v1/project-reviews' && method === 'GET') {

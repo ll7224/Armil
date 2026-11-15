@@ -157,7 +157,11 @@ export class RetentionService {
     const project = this.options.projects.find(candidate => candidate.id === item.projectId);
     if (cleanup.kind === 'remove_worktrees') {
       await this.recordDiff(item);
-      return { removed: await workspaces.removeWorkItemWorktrees(item.projectId, item.id) };
+      // 接管用的 Claude Code 会话记录（PC-07 第五片）含工具输出，与 worktree 同期删除；目录不存在时 rm 什么也不做
+      const sessions = join(this.options.dataDir, 'sessions', item.id);
+      const hadSessions = existsSync(sessions);
+      await rm(sessions, { recursive: true, force: true });
+      return { removed: await workspaces.removeWorkItemWorktrees(item.projectId, item.id), ...(hadSessions ? { sessionsRemoved: true } : {}) };
     }
     const { codeHost } = this.options;
     if (!project?.repository || !item.pullRequest) return { skipped: '项目没有配置仓库或工作项没有 PR' };

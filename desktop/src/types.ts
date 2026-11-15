@@ -21,6 +21,10 @@ export interface StageTask {
   waitingReason?: string;
   /** 人正在直接接管这次执行（PC-07）：只在接管的那次尝试仍在执行时出现 */
   takeover?: { by: string; at: string };
+  /** 这次尝试接着第几次尝试的会话（PC-07 第五片） */
+  resumedFrom?: number;
+  /** 等待认领的续接请求 */
+  resumeRequest?: { attempt: number; by: string };
   updatedAt: string;
 }
 
@@ -181,6 +185,10 @@ export interface StageActivity {
   takeover: { available: boolean; reason?: string; by?: string; at?: string };
   /** 接管期间交来的工具审批（PC-07 第三片）：pending 的等你允许这一次或拒绝；by 为 core 表示按白名单拒绝的 */
   approvals?: StageApproval[];
+  /** 这次尝试接着第几次尝试的会话（PC-07 第五片） */
+  resumedFrom?: number;
+  /** 能否接着这次执行的会话重新执行：只在阶段受阻、看的是最近一次尝试时给出 */
+  resume?: { available: boolean; reason?: string };
 }
 
 /** 审批规则的一条代办（大厅 L7）：scheduled 到 executeAt 再核对一次才执行，期间可撤销 */

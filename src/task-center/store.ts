@@ -133,6 +133,10 @@ export interface StageTask {
   attentionReason?: string;
   /** 人正在直接接管这次执行（PC-07）：只在接管的那次尝试仍在执行时出现；期间总管只旁观 */
   takeover?: StageTakeover;
+  /** 这次尝试接着第几次尝试的会话（PC-07 第五片） */
+  resumedFrom?: number;
+  /** 等待认领的续接请求：接着第 attempt 次的会话，认领时由 by 直接接管 */
+  resumeRequest?: { attempt: number; by: string };
   createdAt: string;
   updatedAt: string;
 }
@@ -610,7 +614,7 @@ export type TaskEvent =
   /** 人在执行中补充的消息（PC-07 第一片）：写进了这次尝试的控制目录 */
   | { seq: number; type: 'stage_task.input'; createdAt: string; payload: { workItemId: string; stageId: string; attempt: number; inputSeq: number; body: string; actor: string } }
   /** 人直接接管一次执行的每一步（PC-07）：接管、打断这一步、交还（带核对的现场）、接管没有生效 */
-  | { seq: number; type: 'stage_task.takeover'; createdAt: string; payload: { workItemId: string; stageId: string; attempt: number; action: TakeoverAction; actor: string; inputSeq?: number; snapshot?: TakeoverSnapshot; reason?: string } }
+  | { seq: number; type: 'stage_task.takeover'; createdAt: string; payload: { workItemId: string; stageId: string; attempt: number; action: TakeoverAction; actor: string; inputSeq?: number; snapshot?: TakeoverSnapshot; reason?: string; resumedFrom?: number } }
   /** 接管的人对一次工具调用的审批（PC-07 第三片）：允许这一次或拒绝；无人接管时核心按白名单拒绝的不记 */
   | { seq: number; type: 'stage_task.approval'; createdAt: string; payload: { workItemId: string; stageId: string; attempt: number; requestId: string; tool: string; detail: string; allowed: boolean; actor: string; inputSeq: number } }
   /** 审批规则的代办（大厅 L7）：登记待执行、执行、撤销或跳过 */
@@ -953,6 +957,8 @@ function toStageTask(row: Row): StageTask {
     // 接管只对那次尝试有效：尝试结束（离开执行中）或开始了新尝试，接管自然失效
     ...(row.takeover_by != null && row.status === 'claimed' && row.takeover_attempt === row.attempts
       ? { takeover: { by: row.takeover_by as string, at: row.takeover_at as string } } : {}),
+    ...(row.resumed_from != null ? { resumedFrom: row.resumed_from as number } : {}),
+    ...(row.resume_request_attempt != null ? { resumeRequest: { attempt: row.resume_request_attempt as number, by: row.resume_request_by as string } } : {}),
     createdAt: row.created_at as string,
     updatedAt: row.updated_at as string,
   };
@@ -1288,12 +1294,16 @@ export class TaskStore {
     const at = new Date(this.now()).toISOString();
     this.transaction(() => {
       const stage = this.blockedStage(workItemId, input);
-      if (action === 'retry') {
+      if (action === 'retry' || action === 'resume') {
         const reason = this.retryBlockReason(stage);
         if (reason) throw new WorkItemControlError(409, reason);
+        // 续接（PC-07 第五片）：沿用原来的 Agent，登记续接哪次尝试、由谁接管；普通重试清掉之前没用上的续接请求
+        const resume = action === 'resume';
+        if (resume && !stage.agentId) throw new WorkItemControlError(409, '这个阶段还没有由 Agent 执行过，没有可以接着的会话');
         this.db.prepare(`UPDATE stage_tasks SET status = 'ready', owner = NULL, lease_expires_at = NULL, retry_base = attempts,
-          attention_reason = NULL, waiting_reason = NULL, error = NULL, result = NULL, retry_agent_id = ?, updated_at = ? WHERE id = ?`)
-          .run(input.agentId ?? null, at, stage.id);
+          attention_reason = NULL, waiting_reason = NULL, error = NULL, result = NULL, retry_agent_id = ?,
+          resume_request_attempt = ?, resume_request_by = ?, updated_at = ? WHERE id = ?`)
+          .run(resume ? stage.agentId! : input.agentId ?? null, resume ? stage.attempts : null, resume ? actor : null, at, stage.id);
         // 撤销未到期的 worktree 删除，并丢弃旧 diff 摘要，任务再次结束时按新提交重新登记
         this.db.prepare(`DELETE FROM cleanup_tasks WHERE work_item_id = ? AND kind = 'remove_worktrees' AND status = 'pending' AND due_at > ?`)
           .run(workItemId, at);
@@ -1324,7 +1334,8 @@ export class TaskStore {
         this.stopWorkItem(workItemId, reason, at);
       }
       this.appendEvent('work_item.controlled', { workItemId, stageId: stage.id, attempt: stage.attempts, action, actor, ...(input.note ? { note: input.note } : {}),
-        ...(action === 'retry' && input.agentId ? { ...(stage.agentId ? { oldAgentId: stage.agentId } : {}), newAgentId: input.agentId, ...(route ? { route } : {}) } : {}) }, at);
+        ...(action === 'retry' && input.agentId ? { ...(stage.agentId ? { oldAgentId: stage.agentId } : {}), newAgentId: input.agentId, ...(route ? { route } : {}) } : {}),
+        ...(action === 'resume' && stage.agentId ? { newAgentId: stage.agentId } : {}) }, at);
     });
     return this.getWorkItem(workItemId)!;
   }
@@ -1883,7 +1894,13 @@ export class TaskStore {
       const { changes } = this.db.prepare(`
         UPDATE stage_tasks
         SET status = 'claimed', owner = :owner, lease_expires_at = :expires, agent_id = :agent, retry_agent_id = NULL,
-            waiting_reason = NULL, attempts = attempts + 1, input_revision = :revision, control_version = :control, updated_at = :at
+            waiting_reason = NULL, attempts = attempts + 1, input_revision = :revision, control_version = :control, updated_at = :at,
+            -- 续接请求（PC-07 第五片）只用于这一次认领：这次尝试接着那次的会话，并由申请人直接接管
+            resumed_from = resume_request_attempt,
+            takeover_by = CASE WHEN resume_request_by IS NOT NULL THEN resume_request_by ELSE takeover_by END,
+            takeover_at = CASE WHEN resume_request_by IS NOT NULL THEN :at ELSE takeover_at END,
+            takeover_attempt = CASE WHEN resume_request_by IS NOT NULL THEN attempts + 1 ELSE takeover_attempt END,
+            resume_request_attempt = NULL, resume_request_by = NULL
         WHERE id = :id AND ${CLAIMABLE} AND (retry_agent_id IS NULL OR retry_agent_id = :agent)
       `).run({ id: stageId, owner, expires: now + leaseMs, agent: agentId ?? null, now, at: new Date(now).toISOString(),
         revision: item.inputRevision, control: item.controlVersion });
@@ -1894,6 +1911,8 @@ export class TaskStore {
       this.markInstructionsLoaded(stage, item.inputRevision, at);
       this.deliverContexts(stage, item.inputRevision, at);
       this.appendEvent('stage_task.updated', { stageTask: stage, ...(route ? { route } : {}) }, at);
+      if (stage.resumedFrom && stage.takeover)
+        this.appendEvent('stage_task.takeover', { workItemId: stage.workItemId, stageId, attempt: stage.attempts, action: 'taken', actor: stage.takeover.by, resumedFrom: stage.resumedFrom }, at);
       const { changes: started } = this.db.prepare(`
         UPDATE work_items SET status = 'running', updated_at = ? WHERE id = ? AND status = 'pending'
       `).run(at, stage.workItemId);

@@ -427,6 +427,21 @@ export class App {
    * 接管 / 打断这一步 / 交还总管（PC-07 第二片）：结果以重读的活动为准，失败把原因写在横幅上。
    * 偃师断线或关掉抽屉都不会交还：接管一直保持到你点「确认交还」。
    */
+  /**
+   * 接着这次会话重新执行（PC-07 第五片）：与「重试」同一个控制接口，沿用原来的 Agent，认领后即由你接管。
+   * 结果以重读的活动为准（新尝试开始后旁观视图换到它），失败把原因写在横幅上。
+   */
+  private async resumeStage(): Promise<void> {
+    const id = this.selection?.kind === 'watch' ? this.selection.id : undefined;
+    const activity = id ? this.activity.get(id)?.data : undefined;
+    if (!id || !activity || this.watchControl?.busy) return;
+    this.watchControl = { stageId: activity.stageId, busy: true };
+    this.renderPane();
+    try { await this.client.controlWorkItem(id, 'resume', { stageId: activity.stageId, attempt: activity.attempt }); this.watchControl = undefined; }
+    catch (error) { this.watchControl = { stageId: activity.stageId, error: `没有接着会话：${(error as Error).message}` }; }
+    await this.loadActivity(id);
+  }
+
   /** 接管期间回答一次工具审批（PC-07 第三片）：结果以重读的活动为准，失败把原因写在横幅上 */
   private async decideApproval(requestId: string, decision: 'allow' | 'deny'): Promise<void> {
     const id = this.selection?.kind === 'watch' ? this.selection.id : undefined;
@@ -1380,6 +1395,7 @@ export class App {
     if (hit('[data-watch-takeover]')) return this.controlStage('takeover');
     if (hit('[data-watch-interrupt]')) return this.controlStage('interrupt');
     if (hit('[data-watch-handback-confirm]')) return this.controlStage('handback');
+    if (hit('[data-watch-resume]')) return this.resumeStage();
     // 工具审批（PC-07 第三片）：允许这一次或拒绝
     const approve = hit('[data-watch-approve]'), deny = hit('[data-watch-deny]');
     if (approve || deny) return this.decideApproval(approve ? approve.dataset.watchApprove! : deny!.dataset.watchDeny!, approve ? 'allow' : 'deny');

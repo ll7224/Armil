@@ -10,8 +10,9 @@
  *
  * 核心停机时只断开日志跟随、不停容器；重启后按尝试记录找回容器：仍在运行则接回，已退出则回填结果。
  */
-import { createWriteStream, existsSync, realpathSync } from 'node:fs';
-import { AttemptInbox, approvalDetail, claudeApprovalRequest, claudeInterruptLine, claudeModeLine, claudeUserLine, CONTROL_MOUNT, TurnTracker, type ApprovalView } from './live-input.js';
+import { randomUUID } from 'node:crypto';
+import { createWriteStream, existsSync, mkdirSync, realpathSync } from 'node:fs';
+import { AttemptInbox, approvalDetail, CLAUDE_HOME_MOUNT, claudeApprovalRequest, claudeInterruptLine, claudeModeLine, claudeSessionExists, claudeUserLine, CONTROL_MOUNT, TurnTracker, type ApprovalView } from './live-input.js';
 import { mkdir, readFile, writeFile } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 import { createInterface } from 'node:readline';
@@ -67,6 +68,9 @@ export interface AttemptRecord {
   connection?: ModelRoute;
   /** 运行中输入的控制目录（PC-07）；没有表示这次尝试不支持运行中输入 */
   controlDir?: string;
+  /** Claude Code 的会话 id 与按工作项保存的会话目录（PC-07 第五片）；续接时沿用被续接那次的 id */
+  sessionId?: string;
+  claudeHome?: string;
 }
 
 export interface DockerExecutorOptions {
@@ -134,7 +138,8 @@ export function recoveryNote(recoveryPaths: string[] | undefined): string {
  * Worker 容器的环境变量与命令：环境里只有代理地址、临时令牌与固定模型的变量，经名为 gatewayName 的网关访问核心代理。
  * 本机与远端机器（D24）用同一份，保证两边的执行边界一致。
  */
-export function workerLaunch(execution: StageExecution, worker: TaskCenterConfig['worker'], gatewayName: string, commandFor: typeof workerCommand = workerCommand, live = false): { env: Record<string, string>; command: string[]; prompt: string } {
+export function workerLaunch(execution: StageExecution, worker: TaskCenterConfig['worker'], gatewayName: string, commandFor: typeof workerCommand = workerCommand, live = false,
+  session?: { id: string; resume: boolean }): { env: Record<string, string>; command: string[]; prompt: string } {
   const { workItem, stage, agent, modelAccess } = execution;
   if (!modelAccess) throw new Error('Worker 需要经模型代理访问模型，但调度器未配置模型代理');
   if (agent.engine === 'gemini-cli' && !modelAccess.googleBaseUrl) throw new Error('Gemini CLI 需要经模型代理的 Gemini 入口访问模型，但调度器未配置该入口');
@@ -143,7 +148,7 @@ export function workerLaunch(execution: StageExecution, worker: TaskCenterConfig
   const suffix = stage.stageKey === 'product' ? READ_ONLY_WORKER_PROMPT_SUFFIX
     : isVerifyingStage(stage, workItem) ? VERIFY_WORKER_PROMPT_SUFFIX : WORKER_PROMPT_SUFFIX;
   const prompt = stagePrompt(workItem, stage, agent, execution.approvals, execution.briefing) + suffix;
-  return { env, command: commandFor(agent, prompt, worker, env.OPENAI_BASE_URL, live), prompt };
+  return { env, command: commandFor(agent, prompt, worker, env.OPENAI_BASE_URL, live, session), prompt };
 }
 
 /** 成功结束的尝试的输出：CLI 总结 + 本次尝试的提交列表（以及是否有未提交的改动） */
@@ -231,7 +236,12 @@ export class DockerStageExecutor implements StageExecutor {
     // 先校验能否组装命令（缺模型代理等），再准备 worktree
     // 运行中输入（PC-07 第一片）：只对配置打开时的 Claude Code
     const live = this.options.worker.liveInput && agent.engine === 'claude-code';
-    const { env, command, prompt } = workerLaunch(execution, this.options.worker, this.options.worker.gatewayName, this.commandFor, live);
+    // 会话（PC-07 第五片）：新会话由核心预先指定 id；接着会话时沿用被续接那次的 id，用 --resume 启动
+    if (stage.resumedFrom && !live) throw new Error('核心没有打开运行中输入（worker.liveInput），不能接着会话');
+    const resumed = stage.resumedFrom ? await this.loadRecord({ id: stage.id, attempts: stage.resumedFrom }) : undefined;
+    if (stage.resumedFrom && !resumed?.sessionId) throw new Error(`找不到第 ${stage.resumedFrom} 次执行的会话记录，不能接着这次会话`);
+    const session = live ? { id: resumed?.sessionId ?? randomUUID(), resume: Boolean(resumed) } : undefined;
+    const { env, command, prompt } = workerLaunch(execution, this.options.worker, this.options.worker.gatewayName, this.commandFor, live, session);
     const key = attemptKey(stage);
     const workspace = await this.workspaces.prepare(project.id, project.workspaceDir, project.baseRef ?? 'HEAD', workItem.id, key);
     try {
@@ -246,11 +256,23 @@ export class DockerStageExecutor implements StageExecutor {
       accessToken: modelAccess!.token,
       ...(modelAccess!.connection ? { connection: modelAccess!.connection } : {}),
     };
-    if (live) {
+    if (live && session) {
       // 控制目录按尝试一份、只给当前用户；提示词是第 1 条输入。macOS 的 /var 是符号链接，按真实路径挂载
       const controlDir = join(this.options.dataDir, 'control', key);
-      new AttemptInbox(controlDir).send(claudeUserLine(prompt), { actor: 'core', text: '（任务提示词）' });
+      const inbox = new AttemptInbox(controlDir);
+      if (session.resume) {
+        // 接着会话：上下文都在会话里，不再发任务提示词；一开始就由申请人接管，切到 default 等人说话与审批
+        inbox.markTakenOver(stage.takeover?.by ?? 'admin');
+        inbox.send(seq => claudeModeLine(seq, 'default'), { actor: 'core', kind: 'mode' });
+      } else {
+        inbox.send(claudeUserLine(prompt), { actor: 'core', text: '（任务提示词）' });
+      }
       record.controlDir = realpathSync(controlDir);
+      // 会话目录按工作项一份（记录含工具输出，只给当前用户），随 worktree 一起按保留期清理
+      const claudeHome = join(this.options.dataDir, 'sessions', workItem.id, 'claude');
+      mkdirSync(claudeHome, { recursive: true, mode: 0o700 });
+      record.claudeHome = realpathSync(claudeHome);
+      record.sessionId = session.id;
     }
     // 先落盘记录再启动容器：即使核心在 docker run 之后立即崩溃，重启后也能按名字找到容器
     await this.saveRecord(stage, record);
@@ -269,6 +291,7 @@ export class DockerStageExecutor implements StageExecutor {
         { host: workspace.mirror, container: workspace.mirror },
         { host: workspace.worktree, container: workspace.worktree },
         ...(record.controlDir ? [{ host: record.controlDir, container: CONTROL_MOUNT }] : []),
+        ...(record.claudeHome ? [{ host: record.claudeHome, container: CLAUDE_HOME_MOUNT }] : []),
       ],
       workdir: workspace.worktree,
       // 只接入内部网络：没有外网路由，出站只能经网关到核心的模型代理与依赖代理
@@ -391,6 +414,18 @@ export class DockerStageExecutor implements StageExecutor {
     inbox.releaseTakeover();
     inbox.close();
     return { head, commits, modified };
+  }
+
+  /**
+   * 能否接着这次尝试的会话（PC-07 第五片）：本机执行、打开运行中输入时的 Claude Code 才保存会话，
+   * 且会话记录还没被清理。阶段是否受阻、能否重试由调用方另行核对。
+   */
+  async resumeState(stage: StageTask): Promise<{ available: boolean; reason?: string }> {
+    if (!this.options.worker.liveInput) return { available: false, reason: '核心没有打开运行中输入（worker.liveInput），没有保存会话' };
+    const record = await this.loadRecord(stage);
+    if (!record?.sessionId || !record.claudeHome) return { available: false, reason: '这次执行没有保存会话（只有本机执行、打开运行中输入的 Claude Code 才保存）' };
+    if (!claudeSessionExists(record.claudeHome, record.sessionId)) return { available: false, reason: '会话记录已清理或没有写出，不能接着这次会话；可以重试' };
+    return { available: true };
   }
 
   /** 这次尝试的控制目录，输入仍开着时才给出；否则按 liveState 的原因拒绝 */
