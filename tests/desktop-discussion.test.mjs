@@ -244,3 +244,29 @@ test('tool approvals while taken over: a red card per waiting call, answered one
   ]).filter(e => e.seq > 1);
   assert.deepEqual(entries.map(e => [e.actor, e.text]), [['你', '允许了这一次 Bash：npm install left-pad'], ['你', '拒绝了 WebFetch：https://example.com']]);
 });
+
+test('resuming a blocked attempt: the banner offers to continue its session, a resumed takeover says so, and the timeline records it', async () => {
+  const { watchBannerHtml, watchInputNote } = await import('../desktop/src/ui/activity.ts');
+  const { buildTimeline } = await import('../desktop/src/timeline.ts');
+  const ended = { stageId: 'd', stageKey: 'develop', attempt: 1, agentId: 'coder', engine: 'claude-code', running: false, steps: [],
+    takeover: { available: false, reason: '这次执行已经结束' }, input: { available: false, reason: '这次执行已经给出结论或已结束，补充的消息不会再送达', sent: [] }, resume: { available: true } };
+  assert.match(watchBannerHtml('w1', ended), /已结束）。<button type="button" class="link" data-watch-resume>接着这次会话<\/button>/);
+  assert.match(watchInputNote(ended), /「接着这次会话」会带着它的上下文重新执行，开始后由你直接接管/);
+  const gone = { ...ended, resume: { available: false, reason: '会话记录已清理' } };
+  assert.doesNotMatch(watchBannerHtml('w1', gone), /data-watch-resume/);
+  assert.equal(watchInputNote(gone), '这次执行已经给出结论或已结束，补充的消息不会再送达');
+  const resumed = { ...ended, attempt: 2, running: true, resume: undefined, resumedFrom: 1, takeover: { available: true, by: 'admin', at: T(2) }, input: { available: true, sent: [] } };
+  assert.match(watchBannerHtml('w1', resumed), /你在直接和 coder 对话（接着第 1 次的会话），总管只旁观。/);
+
+  const stages = [{ id: 'd', workItemId: 'w1', seq: 0, stageKey: 'develop', capability: 'develop', status: 'needs_attention', attempts: 1, updatedAt: T(0) }];
+  const workItem = { id: 'w1', projectId: 'p', title: 't', goal: 'g', status: 'needs_attention', template: 'development', createdAt: T(0), updatedAt: T(0) };
+  const entries = buildTimeline([
+    { seq: 1, createdAt: T(0), type: 'work_item.created', payload: { workItem, stages } },
+    { seq: 2, createdAt: T(1), type: 'work_item.controlled', payload: { workItemId: 'w1', stageId: 'd', attempt: 1, action: 'resume', actor: 'admin', newAgentId: 'coder' } },
+    { seq: 3, createdAt: T(2), type: 'stage_task.takeover', payload: { workItemId: 'w1', stageId: 'd', attempt: 2, action: 'taken', actor: 'admin', resumedFrom: 1 } },
+  ]).filter(e => e.seq > 1);
+  assert.deepEqual(entries.map(e => [e.actor, e.text]), [
+    ['你', '要求接着第 1 次执行的会话重新执行，开始后直接接管'],
+    ['你', '接着第 1 次的会话开始研发第 2 次执行，直接接管，总管只旁观'],
+  ]);
+});

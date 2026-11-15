@@ -259,8 +259,14 @@ export class TaskScheduler {
     try {
       const stage = this.store.blockedStage(workItemId, input);
       if (this.runs.has(stage.id) || this.recovering.has(stage.id)) throw new WorkItemControlError(409, '旧执行正在退出或核对，请稍后重试');
-      if (action === 'retry') {
-        const reason = this.retryReason(stage, input.agentId);
+      // 续接（PC-07 第五片）沿用原来的 Agent；会话记录在本机，绑定了远端机器的任务不能续接
+      if (action === 'resume') {
+        if (input.agentId && input.agentId !== stage.agentId) throw new WorkItemControlError(400, '接着会话只能沿用原来的 Agent');
+        if (this.store.getWorkItem(workItemId)?.machineId) throw new WorkItemControlError(409, '任务绑定了远端机器，会话记录在本机，不能接着这次会话');
+      }
+      const retryAgent = action === 'resume' ? stage.agentId : input.agentId;
+      if (action !== 'stop') {
+        const reason = this.retryReason(stage, retryAgent);
         if (reason) throw new WorkItemControlError(409, reason);
       }
       try {
@@ -272,8 +278,8 @@ export class TaskScheduler {
       }
       // 等待容器期间审批或配置可能变化，提交前再校验；事务内再次核对阶段/尝试。
       if (this.stopping) throw new WorkItemControlError(409, '核心正在停止，请稍后重试');
-      if (action === 'retry') {
-        const reason = this.retryReason(stage, input.agentId);
+      if (action !== 'stop') {
+        const reason = this.retryReason(stage, retryAgent);
         if (reason) throw new WorkItemControlError(409, reason);
       }
       const agent = input.agentId ? this.options.agents.get(input.agentId) : undefined;
@@ -412,7 +418,7 @@ export class TaskScheduler {
    * 认领前确定在哪执行：CLI 阶段优先派给远端机器（D24），其次本机；其他引擎只在本机执行。
    * @returns 'local'、机器 id（已占用该机器的一个位置），或 undefined（现在没有地方执行）
    */
-  private place(projectId: string, engine: AgentEngine, stageId: string, boundMachine?: string): Placement | undefined {
+  private place(projectId: string, engine: AgentEngine, stageId: string, boundMachine?: string, localOnly = false): Placement | undefined {
     const machines = this.options.machines;
     // 绑定了机器的任务（PC-04）：CLI 阶段只派给那台机器，接不了就等，不退回本机或别的机器
     if (boundMachine && isCliEngine(engine)) {
@@ -420,8 +426,9 @@ export class TaskScheduler {
       if (!machineId) this.store.setWaitingReason(stageId, machines?.bindingReason(boundMachine, projectId) ?? '核心没有开启 Worker 入口，绑定机器的任务无法执行');
       return machineId ? { machineId } : undefined;
     }
+    // 接着会话（PC-07 第五片）只能在本机：会话记录存在本机数据目录，不派给远端机器
     if (machines && isCliEngine(engine)) {
-      const machineId = machines.reserve(projectId, stageId);
+      const machineId = localOnly ? undefined : machines.reserve(projectId, stageId);
       if (machineId) return { machineId };
       if (!machines.localReady()) return undefined;
     }
@@ -477,7 +484,7 @@ export class TaskScheduler {
           const reason = this.agentRetryReason(chosen);
           if (reason) { this.store.setWaitingReason(ready.id, reason); continue; }
           if ((agentLoad.get(chosen.id) ?? 0) >= chosen.maxConcurrency) { this.store.setWaitingReason(ready.id, `等待指定 Agent ${chosen.id} 空闲`); continue; }
-          const placement = this.place(project.id, chosen.engine, ready.id, boundMachine);
+          const placement = this.place(project.id, chosen.engine, ready.id, boundMachine, Boolean(ready.resumeRequest));
           if (!placement) continue;
           const stage = this.store.claimStage(ready.id, owner, leaseMs, chosen.id, { engine: chosen.engine, provider: chosen.provider, model: chosen.model, ...(chosen.connectionId ? { connectionId: chosen.connectionId } : {}) });
           if (stage) { this.nextProject = index + 1; return { stage, agent: chosen, placement }; }

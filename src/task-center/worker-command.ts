@@ -104,6 +104,8 @@ export function workerCommand(
   worker: TaskCenterConfig['worker'],
   openaiBaseUrl: string,
   live = false,
+  /** 会话（PC-07 第五片）：新会话由核心预先指定 id；resume 时接着这个 id 的会话 */
+  session?: { id: string; resume: boolean },
 ): string[] {
   if (agent.engine === 'claude-code' && live) {
     // 运行中输入（PC-07）：由 agent-os-relay 启动，stdin 改为 stream-json 输入；提示词作为第 1 条输入写进控制目录，
@@ -117,6 +119,7 @@ export function workerCommand(
       '--model', agent.model,
       '--permission-mode', 'dontAsk',
       '--permission-prompt-tool', 'stdio',
+      ...(session ? [session.resume ? '--resume' : '--session-id', session.id] : []),
       '--allowedTools', ...worker.claudeAllowedTools,
     ];
   }

@@ -290,3 +290,18 @@ test('retention does not schedule worktree deletion if a failed task resumes whi
   assert.equal(h.store.getCleanup(`remove_worktrees:${item.id}`), undefined);
   assert.ok(existsSync(h.workspaces.worktreeDir(item.id)));
 });
+
+test('the Claude Code session records kept for resuming (PC-07) go with the worktrees', async t => {
+  const h = harness(t);
+  const item = h.completed();
+  await h.withCode(item);
+  const sessions = join(h.dataDir, 'sessions', item.id, 'claude', 'projects', '-wt');
+  mkdirSync(sessions, { recursive: true });
+  writeFileSync(join(sessions, 'session.jsonl'), '{"tool_result":"可能含仓库内容"}\n');
+  await h.service.sweep();
+  assert.ok(existsSync(sessions), 'kept during the retention window, so a blocked task can still be resumed');
+  h.advance(3 * DAY + 1);
+  await h.service.sweep();
+  assert.ok(!existsSync(join(h.dataDir, 'sessions', item.id)));
+  assert.equal(h.store.getCleanup(`remove_worktrees:${item.id}`).result.sessionsRemoved, true);
+});

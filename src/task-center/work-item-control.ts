@@ -7,7 +7,8 @@ export interface WorkItemControlInput {
   note?: string;
   agentId?: string;
 }
-export type WorkItemControlAction = 'retry' | 'stop';
+/** retry 重新执行当前阶段；stop 停止任务；resume 接着上一次执行的 Claude Code 会话重新执行，开始即由申请人直接接管（PC-07） */
+export type WorkItemControlAction = 'retry' | 'stop' | 'resume';
 export class WorkItemControlError extends Error {
   constructor(readonly status: number, message: string) { super(message); }
 }

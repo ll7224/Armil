@@ -130,6 +130,8 @@ export const StageTaskSchema = z.object({
   error: z.string().optional(),
   attentionReason: z.string().optional().describe('needs_attention 时的原因，例如重启时无法确认执行结果'),
   takeover: z.object({ by: z.string(), at: z.string() }).optional().describe('人正在直接接管这次执行（PC-07）：只在接管的那次尝试仍在执行时出现；期间总管只旁观'),
+  resumedFrom: z.number().int().optional().describe('这次尝试接着第几次尝试的会话（PC-07 第五片）'),
+  resumeRequest: z.object({ attempt: z.number().int(), by: z.string() }).optional().describe('等待认领的续接请求：接着第 attempt 次的会话，认领时由 by 直接接管'),
   createdAt: z.string(),
   updatedAt: z.string(),
 }).meta({ id: 'StageTask' });
@@ -607,6 +609,9 @@ export const StageActivitySchema = z.object({
   takeover: z.object({ available: z.boolean(), reason: z.string().optional(), by: z.string().optional(), at: z.string().optional() })
     .describe('直接接管（PC-07）：能否接管、不能时的原因；by / at 表示正在被谁接管'),
   approvals: z.array(StageApprovalSchema).optional().describe('接管期间白名单外的工具调用交给人审批（PC-07 第三片）；pending 的等接管的人决定'),
+  resumedFrom: z.number().int().optional().describe('这次尝试接着第几次尝试的会话（PC-07 第五片）'),
+  resume: z.object({ available: z.boolean(), reason: z.string().optional() }).optional()
+    .describe('能否接着这次执行的会话重新执行（PC-07 第五片）：只在阶段受阻、看的是最近一次尝试时给出'),
 }).meta({ id: 'StageActivity' });
 
 /** 审批规则的一条代办（大厅 L7）：命中的条件、证据快照，以及登记 / 执行 / 撤销 / 跳过 */
@@ -650,7 +655,7 @@ export const TaskEventSchema = z.discriminatedUnion('type', [
   z.object({ seq: z.number().int(), type: z.literal('candidate.updated'), createdAt: z.string(), payload: z.object({ candidate: IssueCandidateSchema }) }),
   z.object({ seq: z.number().int(), type: z.literal('work_item.archived'), createdAt: z.string(), payload: z.object({ workItemId: z.string(), archived: z.boolean(), actor: z.string() })
     .describe('归档或取消归档已结束的任务；工作项本身的变化另见 work_item.updated') }),
-  z.object({ seq: z.number().int(), type: z.literal('work_item.controlled'), createdAt: z.string(), payload: z.object({ workItemId: z.string(), stageId: z.string(), attempt: z.number().int(), action: z.enum(['retry', 'stop']), actor: z.string(), note: z.string().optional(), oldAgentId: z.string().optional(), newAgentId: z.string().optional(), route: z.object({provider:z.string(),model:z.string(),engine:z.string(),connectionId:z.string().optional()}).optional() }) }),
+  z.object({ seq: z.number().int(), type: z.literal('work_item.controlled'), createdAt: z.string(), payload: z.object({ workItemId: z.string(), stageId: z.string(), attempt: z.number().int(), action: z.enum(['retry', 'stop', 'resume']), actor: z.string(), note: z.string().optional(), oldAgentId: z.string().optional(), newAgentId: z.string().optional(), route: z.object({provider:z.string(),model:z.string(),engine:z.string(),connectionId:z.string().optional()}).optional() }) }),
   z.object({ seq: z.number().int(), type: z.literal('intake.updated'), createdAt: z.string(), payload: z.object({ intake: IntakeStateSchema }) }),
   z.object({ seq: z.number().int(), type: z.literal('work_item.instruction'), createdAt: z.string(), payload: z.object({ instruction: WorkItemInstructionSchema }) }),
   z.object({ seq: z.number().int(), type: z.literal('work_item.relation'), createdAt: z.string(), payload: z.object({ relation: WorkItemRelationSchema }) }),
@@ -671,7 +676,8 @@ export const TaskEventSchema = z.discriminatedUnion('type', [
     .describe('人在执行中补充的消息（PC-07 第一片）：写进了这次尝试的控制目录，送达见阶段活动的 input.sent') }),
   z.object({ seq: z.number().int(), type: z.literal('stage_task.takeover'), createdAt: z.string(), payload: z.object({
     workItemId: z.string(), stageId: z.string(), attempt: z.number().int(), action: z.enum(['taken', 'interrupted', 'handed_back', 'cancelled']), actor: z.string(),
-    inputSeq: z.number().int().optional(), snapshot: TakeoverSnapshotSchema.optional(), reason: z.string().optional() })
+    inputSeq: z.number().int().optional(), snapshot: TakeoverSnapshotSchema.optional(), reason: z.string().optional(),
+    resumedFrom: z.number().int().optional().describe('接着第几次尝试的会话重新执行时，认领即接管（PC-07 第五片）') })
     .describe('人直接接管一次执行的每一步（PC-07 第二片）：接管、打断这一步（inputSeq 为控制请求的输入序号）、交还（snapshot 为核对过的现场）、接管没有生效（reason）') }),
   z.object({ seq: z.number().int(), type: z.literal('stage_task.approval'), createdAt: z.string(), payload: z.object({
     workItemId: z.string(), stageId: z.string(), attempt: z.number().int(), requestId: z.string(), tool: z.string(), detail: z.string(), allowed: z.boolean(), actor: z.string(), inputSeq: z.number().int() })
@@ -1090,9 +1096,11 @@ export function buildOpenApiDocument(version: string): Record<string, unknown> {
           responses: { 200: { description: '详情', ...json('WorkItemDetail') }, 401: errors[401], 404: { description: '不存在', ...json('Error') } },
         },
       },
-      ...Object.fromEntries(['retry', 'stop'].map(action => [`/api/v1/work-items/{id}/${action}`, {
+      ...Object.fromEntries(['retry', 'stop', 'resume'].map(action => [`/api/v1/work-items/{id}/${action}`, {
         post: {
-          summary: action === 'retry' ? '重试当前受阻阶段（新尝试，保留历史与审批）' : '停止受阻工作项（不撤销已发生的外部操作）',
+          summary: action === 'retry' ? '重试当前受阻阶段（新尝试，保留历史与审批）'
+            : action === 'resume' ? '接着这次执行的 Claude Code 会话重新执行（PC-07 第五片）：校验同重试，沿用原来的 Agent、只在本机执行，认领即由你直接接管；会话记录要还在'
+            : '停止受阻工作项（不撤销已发生的外部操作）',
           parameters: [{ name: 'id', in: 'path', required: true, schema: { type: 'string' } }],
           requestBody: { required: true, ...json('WorkItemControl') },
           responses: { 200: { description: '更新后的详情', ...json('WorkItemDetail') }, ...errors,

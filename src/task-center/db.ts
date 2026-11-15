@@ -1120,6 +1120,13 @@ export const MIGRATIONS: ReadonlyArray<{ version: number; sql: string }> = [
       ALTER TABLE stage_tasks ADD COLUMN takeover_at TEXT;
       ALTER TABLE stage_tasks ADD COLUMN takeover_attempt INTEGER;
   ` },
+  // PC-07 第五片：接着上一次执行的会话。受阻时登记续接请求（续接哪次尝试、谁申请），认领时转成这次尝试的 resumed_from，
+  // 同时把接管记到申请人名下；请求只用一次，之后的自动重跑是全新的会话
+  { version: 43, sql: `
+      ALTER TABLE stage_tasks ADD COLUMN resume_request_attempt INTEGER;
+      ALTER TABLE stage_tasks ADD COLUMN resume_request_by TEXT;
+      ALTER TABLE stage_tasks ADD COLUMN resumed_from INTEGER;
+  ` },
 ];
 
 /** 当前代码期望的结构版本 */

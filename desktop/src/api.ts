@@ -155,7 +155,7 @@ export class CoreClient {
       { method: 'POST', body: JSON.stringify({ decision, ...(note ? { note } : {}) }) });
   }
 
-  controlWorkItem(id: string, action: 'retry' | 'stop', input: { stageId: string; attempt: number; note?: string; agentId?: string }): Promise<WorkItemDetail> {
+  controlWorkItem(id: string, action: 'retry' | 'stop' | 'resume', input: { stageId: string; attempt: number; note?: string; agentId?: string }): Promise<WorkItemDetail> {
     return this.request(`/api/v1/work-items/${encodeURIComponent(id)}/${action}`, { method: 'POST', body: JSON.stringify(input) });
   }
 

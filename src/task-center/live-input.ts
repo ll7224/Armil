@@ -16,6 +16,19 @@ import { join } from 'node:path';
 /** 容器内控制目录的挂载点 */
 export const CONTROL_MOUNT = '/agent-os/control';
 
+/**
+ * Claude Code 的会话目录在容器里的位置（PC-07 第五片）：Worker 镜像以 node 用户运行、家目录 /home/node，
+ * 镜像里原本没有 .claude，挂载不会盖掉任何配置。按工作项挂数据目录 sessions/<工作项>/claude，新容器、新工作目录里也能 --resume。
+ */
+export const CLAUDE_HOME_MOUNT = '/home/node/.claude';
+
+/** 会话记录是否还在：Claude Code 存在 projects/<工作目录编码>/<会话 id>.jsonl，续接后仍写回原文件 */
+export function claudeSessionExists(claudeHome: string, sessionId: string): boolean {
+  const projects = join(claudeHome, 'projects');
+  if (!existsSync(projects)) return false;
+  return readdirSync(projects).some(dir => existsSync(join(projects, dir, `${sessionId}.jsonl`)));
+}
+
 /** Claude Code stream-json 输入的一条用户消息 */
 export function claudeUserLine(text: string): string {
   return JSON.stringify({ type: 'user', message: { role: 'user', content: [{ type: 'text', text }] }, parent_tool_use_id: null, session_id: '' });

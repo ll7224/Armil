@@ -7,6 +7,7 @@
  * 直接接管（PC-07 第二片）：同样的条件下可以接管，横幅变蓝「你在直接和 coder 对话，总管只旁观」，
  * 可以打断这一步、交还总管（先在界面里确认一次）。
  * 工具审批（PC-07 第三片）：接管期间白名单外的工具调用以红色卡片等你「允许这一次 / 拒绝」。
+ * 接着会话（第五片）：执行受阻后可以「接着这次会话」，带着原来的上下文重新执行，开始即由你接管。
  */
 import { STAGE_LABELS } from '../board.js';
 import { actorOf } from '../timeline.js';
@@ -72,6 +73,7 @@ export function watchApprovalsHtml(activity: StageActivity | undefined, control:
 /** 输入区的说明：能补充时说明何时生效（接管前后不同），不能时写明原因 */
 export function watchInputNote(activity: StageActivity | undefined): string {
   if (!activity) return '';
+  if (activity.resume?.available) return `这次执行已经结束。「接着这次会话」会带着它的上下文重新执行，开始后由你直接接管，${esc(activityWho(activity))} 等你说第一句话。`;
   if (!activity.input?.available) return esc(activity.input?.reason ?? activity.takeover.reason ?? '');
   const who = esc(activityWho(activity));
   if (activity.takeover.by) return `${who} 做完当前这一步后会看到；要它马上停下当前这一步，用「打断这一步」。白名单外的工具会在上面等你批准。`;
@@ -111,10 +113,13 @@ export function watchBannerHtml(workItemId: string, activity: StageActivity | un
     const handback = control.confirmHandback
       ? `<span class="slot-confirm" role="group" aria-label="确认交还">交还后它做完手上这一轮就结束这次执行，结论照常交给后续阶段。<button type="button" class="btn-ghost" data-watch-handback-confirm${busy}>确认交还</button><button type="button" class="btn-ghost" data-watch-handback-cancel${busy}>取消</button></span>`
       : `<button type="button" class="link" data-watch-handback${busy}>交还总管</button>`;
-    return `<p class="talk-banner" data-watch-banner>你在直接和 ${esc(who)} 对话，总管只旁观。${activity.running ? `<button type="button" class="link" data-watch-interrupt${busy}>打断这一步</button>` : ''}${handback}${back}${error}</p>`;
+    const resumed = activity.resumedFrom ? `（接着第 ${activity.resumedFrom} 次的会话）` : '';
+    return `<p class="talk-banner" data-watch-banner>你在直接和 ${esc(who)} 对话${resumed}，总管只旁观。${activity.running ? `<button type="button" class="link" data-watch-interrupt${busy}>打断这一步</button>` : ''}${handback}${back}${error}</p>`;
   }
   const takeover = activity?.takeover.available ? `<button type="button" class="link" data-watch-takeover${busy}>接管</button>` : '';
-  return `<p class="talk-banner" data-watch-banner>你在旁观 ${esc(who)}${stage ? ` 执行${esc(stage)}` : ''}${activity ? `（第 ${activity.attempt} 次${activity.running ? '，进行中' : '，已结束'}）` : ''}。${takeover}<button type="button" class="link" data-talk-return="${esc(workItemId)}">交给总管</button>${back}${error}</p>`;
+  // 接着会话（PC-07 第五片）：受阻时带着这次的上下文重新执行，开始后由你直接接管
+  const resume = activity?.resume?.available ? `<button type="button" class="link" data-watch-resume${busy}>接着这次会话</button>` : '';
+  return `<p class="talk-banner" data-watch-banner>你在旁观 ${esc(who)}${stage ? ` 执行${esc(stage)}` : ''}${activity ? `（第 ${activity.attempt} 次${activity.running ? '，进行中' : '，已结束'}）` : ''}。${takeover}${resume}<button type="button" class="link" data-talk-return="${esc(workItemId)}">交给总管</button>${back}${error}</p>`;
 }
 
 /**

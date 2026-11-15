@@ -20,7 +20,7 @@ export type HistoryEvent =
   | { seq: number; createdAt: string; type: 'gate.updated'; payload: { gate: GateApproval & { decidedBy?: string; decisionNote?: string } } }
   | { seq: number; createdAt: string; type: 'artifact.updated'; payload: { artifact: ProductArtifact } }
   | { seq: number; createdAt: string; type: 'attempt.usage_alert'; payload: { workItemId?: string; stageId: string; attempt: number; costUsd: number; tokens: number; unpricedCalls: number; reason: string } }
-  | { seq: number; createdAt: string; type: 'work_item.controlled'; payload: { workItemId: string; stageId: string; attempt: number; action: 'retry' | 'stop'; actor: string; note?: string; oldAgentId?: string; newAgentId?: string; route?: { provider: string; model: string; engine: string; connectionId?: string } } }
+  | { seq: number; createdAt: string; type: 'work_item.controlled'; payload: { workItemId: string; stageId: string; attempt: number; action: 'retry' | 'stop' | 'resume'; actor: string; note?: string; oldAgentId?: string; newAgentId?: string; route?: { provider: string; model: string; engine: string; connectionId?: string } } }
   | { seq: number; createdAt: string; type: 'candidate.updated'; payload: { candidate: { repo: string; number: number; status: string } } }
   | { seq: number; createdAt: string; type: 'work_item.archived'; payload: { workItemId: string; archived: boolean; actor: string } }
   | { seq: number; createdAt: string; type: 'attempt.machine'; payload: { workItemId: string; stageId: string; attempt: number; machineId: string; machineName: string; action: 'assigned' | 'result' | 'voided'; reason?: string } }
@@ -29,7 +29,7 @@ export type HistoryEvent =
   | { seq: number; createdAt: string; type: 'policy_action.updated'; payload: { action: PolicyAction } }
   | { seq: number; createdAt: string; type: 'stage_task.input'; payload: { workItemId: string; stageId: string; attempt: number; inputSeq: number; body: string; actor: string } }
   | { seq: number; createdAt: string; type: 'stage_task.takeover'; payload: { workItemId: string; stageId: string; attempt: number; action: 'taken' | 'interrupted' | 'handed_back' | 'cancelled'; actor: string; inputSeq?: number;
-      snapshot?: { head: string; commits: Array<{ sha: string; subject: string }>; modified: string[] }; reason?: string } }
+      snapshot?: { head: string; commits: Array<{ sha: string; subject: string }>; modified: string[] }; reason?: string; resumedFrom?: number } }
   | { seq: number; createdAt: string; type: 'stage_task.approval'; payload: { workItemId: string; stageId: string; attempt: number; requestId: string; tool: string; detail: string; allowed: boolean; actor: string; inputSeq: number } }
   | { seq: number; createdAt: string; type: 'stage_task.stale_result'; payload: { workItemId: string; stageId: string; attempt: number; outcome: 'completed' | 'failed' | 'needs_attention' | 'rework' | 'released'; detail?: string } };
 
@@ -189,7 +189,8 @@ export function buildTimeline(events: HistoryEvent[]): TimelineEntry[] {
         break;
       }
       case 'work_item.controlled':
-        push(event, { actor: person(event.payload.actor), tone: 'human', text: event.payload.action === 'retry' ? event.payload.newAgentId ? `指定 ${event.payload.newAgentId} 重试当前阶段` : '要求重试当前阶段' : '停止了工作项', detail: [event.payload.note, event.payload.route ? `选择时：${event.payload.oldAgentId ?? '未知'} → ${event.payload.newAgentId} · ${event.payload.route.engine} · ${event.payload.route.provider} / ${event.payload.route.model}${event.payload.route.connectionId ? ` · ${event.payload.route.connectionId}` : ''}` : ''].filter(Boolean).join('\n') || undefined });
+        push(event, { actor: person(event.payload.actor), tone: 'human', text: event.payload.action === 'resume' ? `要求接着第 ${event.payload.attempt} 次执行的会话重新执行，开始后直接接管`
+          : event.payload.action === 'retry' ? event.payload.newAgentId ? `指定 ${event.payload.newAgentId} 重试当前阶段` : '要求重试当前阶段' : '停止了工作项', detail: [event.payload.note, event.payload.route ? `选择时：${event.payload.oldAgentId ?? '未知'} → ${event.payload.newAgentId} · ${event.payload.route.engine} · ${event.payload.route.provider} / ${event.payload.route.model}${event.payload.route.connectionId ? ` · ${event.payload.route.connectionId}` : ''}` : ''].filter(Boolean).join('\n') || undefined });
         break;
       case 'attempt.usage_alert': {
         // 执行异常提醒（D21）：只提示这次执行可能有问题，不中止执行
@@ -282,7 +283,8 @@ export function buildTimeline(events: HistoryEvent[]): TimelineEntry[] {
         const { action, attempt, snapshot, reason } = event.payload;
         const stage = stages.get(event.payload.stageId);
         const where = `${stage ? stageName(stage) : ''}第 ${attempt} 次执行`;
-        if (action === 'taken') push(event, { actor: person(event.payload.actor), tone: 'human', text: `直接接管了${where}，总管只旁观` });
+        if (action === 'taken') push(event, { actor: person(event.payload.actor), tone: 'human',
+          text: event.payload.resumedFrom ? `接着第 ${event.payload.resumedFrom} 次的会话开始${where}，直接接管，总管只旁观` : `直接接管了${where}，总管只旁观` });
         else if (action === 'interrupted') push(event, { actor: person(event.payload.actor), tone: 'human', text: `打断了${where}的当前这一步` });
         else if (action === 'cancelled') push(event, { actor: '核心', tone: 'quiet', text: `接管${where}没有生效：${reason ?? '执行已结束输入'}` });
         else push(event, { actor: person(event.payload.actor), tone: 'human',

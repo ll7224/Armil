@@ -1,7 +1,7 @@
 // PC-07（#148）接管的端到端核实：真实的 DockerStageExecutor + 仓库里的 agent-os-relay + Worker 镜像里的 Claude Code，
 // 断网、容器内假模型（fake-model.js）。不调用真实模型、不需要重建镜像（转发进程临时挂进去）。依次核对：
 // 无人接管时白名单外的命令直接被拒绝（不来问）；接管后每一轮结束不关闭输入；白名单外的命令交给人审批，允许 / 拒绝生效；
-// 打断这一步；交还后切回 dontAsk、正常结束。CLI 升级后与 run.sh 一起重跑。
+// 打断这一步；交还后切回 dontAsk、正常结束；新容器里 --resume 接着这次会话（第五片）。CLI 升级后与 run.sh 一起重跑。
 // 用法（仓库根目录）：npx tsx scripts/probes/pc07/takeover-e2e.ts [镜像]
 import { execFileSync } from 'node:child_process';
 import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
@@ -31,7 +31,8 @@ class ProbeDocker extends DockerCli {
   override runDetached(spec: RunSpec): Promise<string> {
     return super.runDetached({ ...spec, network: 'none',
       mounts: [...spec.mounts, { host: probe, container: '/probe' }, { host: join(probe, 'agent-os-relay'), container: '/usr/local/bin/agent-os-relay' }],
-      env: { ...spec.env, ANTHROPIC_BASE_URL: 'http://127.0.0.1:9001', LOG: '/tmp/requests.jsonl', TOOL_CMD: 'sleep 5' },
+      // 假模型把每个请求记到挂载的探针目录，按容器分文件，宿主机上核对续接后的请求
+      env: { ...spec.env, ANTHROPIC_BASE_URL: 'http://127.0.0.1:9001', LOG: `/probe/requests-${spec.name}.jsonl`, TOOL_CMD: 'sleep 5' },
       command: ['sh', '-c', 'node /probe/fake-model.js >/dev/null 2>&1 & sleep 1; exec "$@"', 'sh', ...spec.command] });
   }
 }
@@ -118,8 +119,27 @@ const result = await running;
 const log = readFileSync(logPath, 'utf8');
 check('交还后正常结束（不是失败、不是待人处理）', !result.needsAttention);
 check('活动里有「你打断了这一步」', parseActivity('claude-code', log).some(step => step.kind === 'interrupted'));
-const modes = [...log.matchAll(/"request_id":"mode-\d+","response":\{"mode":"(\w+)"/g)].map(match => match[1]);
+// 按字段读，不按文本：字段顺序随 CLI 版本变化
+const modesIn = (text: string) => text.split('\n').flatMap(line => { try { const e = JSON.parse(line); return e.type === 'control_response' && String(e.response?.request_id ?? '').startsWith('mode-') ? [String(e.response?.response?.mode)] : []; } catch { return []; } });
+const modes = modesIn(log);
 check(`CLI 确认的权限模式依次为 ${modes.join(' → ')}`, modes.join(',') === 'default,dontAsk');
+
+// 7. 接着这次会话（第五片）：新容器、新 worktree，用 --resume 接上第 1 次的会话，一开始就是接管
+check('第 1 次执行的会话已保存，可以接着', (await executor.resumeState(stage)).available);
+const resumedStage = { ...stage, attempts: 2, resumedFrom: 1, takeover: { by: 'admin', at: new Date().toISOString() } } as StageTask;
+const resumedRun = executor.run({ workItem: { id: 'takeover', projectId: 'p', template: 'development', title: 'takeover', goal: 'RUN-TOOL SLEEP' }, stage: resumedStage, agent,
+  project: { id: 'p', workspaceDir: repo, baseRef: 'HEAD' }, signal: new AbortController().signal, modelAccess: access } as unknown as StageExecution);
+await until('续接的输入通道就绪', async () => (await executor.liveState(resumedStage)).available);
+const resumedRecord = JSON.parse(readFileSync(join(dataDir, 'attempts', 'takeover', 'attempt-2.json'), 'utf8')) as { container: string; logPath: string; sessionId: string };
+check('续接沿用同一个会话 id', resumedRecord.sessionId === JSON.parse(readFileSync(join(dataDir, 'attempts', 'takeover', 'attempt-1.json'), 'utf8')).sessionId);
+await executor.sendInput(resumedStage, 'CONTINUE-CHECK 接着上次的做', 'admin');
+const requests = join(probe, `requests-${resumedRecord.container}.jsonl`);
+const resumedRequest = await until('续接后的模型请求', () => existsSync(requests) && readFileSync(requests, 'utf8').split('\n').find(line => line.includes('CONTINUE-CHECK')));
+check('续接后发给模型的请求带着上一次会话的内容', resumedRequest.includes('好了，收尾吧') && resumedRequest.includes('approved-a.txt'));
+await wait(2000);
+await executor.handBack(resumedStage);
+const resumedResult = await resumedRun;
+check('续接的这次交还后正常结束', !resumedResult.needsAttention && modesIn(readFileSync(resumedRecord.logPath, 'utf8')).join(',') === 'default,dontAsk');
 
 console.log(checks.every(([, ok]) => ok) ? '\n全部通过' : '\n有未通过的核对');
 process.exitCode = checks.every(([, ok]) => ok) ? 0 : 1;
