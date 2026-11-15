@@ -8,6 +8,7 @@
  * - takeover.json（PC-07 第二片）表示有人直接接管：每一轮结束时不关闭输入，等人说话，交还时删掉并关闭输入。
  * - approvals/<请求 id>.json（PC-07 第三片）：CLI 交给核心审批的工具调用，从日志里读出后记下；回答是 inbox 里 kind 为 approval 的输入。
  * 状态全在文件里：核心重启后新建实例即可接着写，不重复、不丢。一个控制目录同时只有核心这一个写入方。
+ * 本文件的协议消息是 Claude Code 的 stream-json；Codex 走 app-server 的 JSON-RPC，见 codex-live.ts。
  * 原型与核实见 docs/superpowers/specs/2026-11-11-pc07-cli-takeover-verification.md。
  */
 import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
@@ -50,6 +51,29 @@ export interface ApprovalRequest {
   input: Record<string, unknown>;
   /** 读日志时的时刻（请求本身不带时间） */
   at: string;
+  /** Codex（JSON-RPC）：原样的请求 id 与方法，回答时要用；unsupported 的由核心直接拒绝（见 codex-live.ts） */
+  rpcId?: string | number;
+  method?: string;
+  unsupported?: boolean;
+}
+
+/** 按协议回答一次审批：Claude Code 为 claudeApprovalLine，Codex 为 codex-live.ts 的 codexApprovalLine */
+export type ApprovalResponder = (request: ApprovalRequest, allow: boolean, message: string) => string;
+
+/** inbox 里的一条输入（不含协议消息本身） */
+export interface InboxEntry {
+  seq: number;
+  at: string;
+  actor?: string;
+  text?: string;
+  /** 没有 kind 的是人补充的消息；prompt 是任务提示词，protocol 是握手，retry 是被拒绝后重发的人补充的消息 */
+  kind?: string;
+  /** Codex：这条 JSON-RPC 请求的方法，按 id 对回复时用 */
+  method?: string;
+  /** retry：重发的是哪一条 */
+  retryOf?: number;
+  requestId?: string;
+  allow?: boolean;
 }
 
 /** 给接口与界面看的审批请求：参数只给一行摘要；status 为 pending 时等接管的人决定 */
@@ -110,7 +134,7 @@ export function claudeInterruptLine(seq: number): string {
  * 一行 Claude Code 输出对「轮」的意义：一轮开始（system/init）、打断请求得到回应、这一轮成功结束、这一轮以错误结束。
  * 只按字段判断，不按文本前缀：字段顺序随 CLI 版本变化（2.1.x 的 result 行以 duration_api_ms 开头）。
  */
-export type TurnSignal = 'turn-start' | 'interrupt-ack' | 'turn-ok' | 'turn-error';
+export type TurnSignal = 'turn-start' | 'interrupt-ack' | 'turn-ok' | 'turn-error' | 'turn-interrupted';
 
 export function claudeTurnSignal(line: string): TurnSignal | undefined {
   if (!line.startsWith('{')) return undefined;
@@ -132,15 +156,18 @@ export class TurnTracker {
   private pendingInterrupt = false;
   private lastInterrupted = false;
 
+  /** @param signal 按引擎认一行的意义：缺省 Claude Code；Codex 直接给出 turn-interrupted（见 codex-live.ts 的 codexTurnSignal） */
+  constructor(private readonly signal: (line: string) => TurnSignal | undefined = claudeTurnSignal) {}
+
   /**
    * @returns 这一行结束了一轮时，给出这一轮是否成功、是否被打断；否则 undefined
    */
   line(text: string): { ok: boolean; interrupted: boolean } | undefined {
-    const signal = claudeTurnSignal(text);
+    const signal = this.signal(text);
     if (signal === 'turn-start') { this.pendingInterrupt = false; return undefined; }
     if (signal === 'interrupt-ack') { this.pendingInterrupt = true; return undefined; }
     if (!signal) return undefined;
-    const interrupted = signal === 'turn-error' && this.pendingInterrupt;
+    const interrupted = signal === 'turn-interrupted' || (signal === 'turn-error' && this.pendingInterrupt);
     this.pendingInterrupt = false;
     this.lastInterrupted = interrupted;
     return { ok: signal === 'turn-ok', interrupted };
@@ -186,7 +213,7 @@ export class AttemptInbox {
    * @param meta.kind 控制请求与审批回答不算人补充的消息，不出现在 inputs() 里；审批回答带上请求 id 与决定
    * @returns 这条输入的序号
    */
-  send(line: string | ((seq: number) => string), meta: { actor?: string; text?: string; kind?: 'interrupt' | 'mode' | 'approval'; requestId?: string; allow?: boolean } = {}): number {
+  send(line: string | ((seq: number) => string), meta: Omit<InboxEntry, 'seq' | 'at'> = {}): number {
     if (this.closed()) throw new Error('这次执行已经结束输入，不能再补充');
     const seq = this.lastSeq() + 1;
     const file = join(this.inbox, `${seq}.json`);
@@ -196,7 +223,7 @@ export class AttemptInbox {
   }
 
   /** inbox 里的全部条目（按序号） */
-  private entries(): Array<{ seq: number; at: string; actor?: string; text?: string; kind?: string; requestId?: string; allow?: boolean }> {
+  entries(): InboxEntry[] {
     return readdirSync(this.inbox).flatMap(name => {
       const seq = Number(/^(\d+)\.json$/.exec(name)?.[1] ?? 0);
       if (!seq) return [];
@@ -204,7 +231,7 @@ export class AttemptInbox {
     }).sort((a, b) => a.seq - b.seq);
   }
 
-  /** 人补充过的消息（第 1 条是任务本身的提示词，打断、切换模式、审批回答也不算），带送达状态 */
+  /** 人补充过的消息（第 1 条是任务本身的提示词，打断、切换模式、审批回答、握手与重发也不算），带送达状态 */
   inputs(): Array<{ seq: number; text: string; at: string; actor?: string; delivered: boolean }> {
     const acked = this.acked();
     return this.entries().filter(entry => entry.seq >= 2 && !entry.kind)
@@ -238,13 +265,14 @@ export class AttemptInbox {
 
   /**
    * 回答一次审批（每个请求只回答一次）。
+   * @param respond 按协议生成回答，缺省 Claude Code
    * @throws 请求不存在或已经回答过
    */
-  answer(requestId: string, allow: boolean, actor: string, message: string): number {
+  answer(requestId: string, allow: boolean, actor: string, message: string, respond: ApprovalResponder = claudeApprovalLine): number {
     const request = this.approvals().find(candidate => candidate.id === requestId);
     if (!request) throw new Error('没有这个审批请求');
     if (request.status !== 'pending') throw new Error(`这个请求已经${request.status === 'allowed' ? '允许' : '拒绝'}过了`);
-    return this.send(claudeApprovalLine(request, allow, message), { actor, kind: 'approval', requestId, allow });
+    return this.send(respond(request, allow, message), { actor, kind: 'approval', requestId, allow });
   }
 
   /** 请求关闭 CLI 的 stdin：转发进程送完已有输入后才关闭；重复调用无副作用 */

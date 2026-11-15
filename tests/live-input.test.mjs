@@ -33,14 +33,14 @@ function writeAck(dir, seq) {
   writeFileSync(join(dir, 'ack.json'), JSON.stringify({ seq }));
 }
 
-test('a live Claude Code worker starts through the relay with stream-json input; other engines and the default keep their commands', () => {
+test('a live Claude Code worker starts through the relay with stream-json input; Gemini CLI and the default keep their commands', () => {
   const live = workerCommand(agent, '提示词', worker, 'http://x', true);
   assert.deepEqual(live.slice(0, 7), ['agent-os-relay', CONTROL_MOUNT, '--', 'claude', '-p', '--input-format', 'stream-json']);
   assert.ok(!live.includes('提示词'), 'the prompt goes through the inbox, not the command line');
   assert.deepEqual(live.slice(live.indexOf('--permission-mode'), live.indexOf('--permission-mode') + 2), ['--permission-mode', 'dontAsk']);
   assert.ok(!live.some(arg => /dangerously|yolo|bypass/.test(arg)));
   assert.deepEqual(workerCommand(agent, '提示词', worker, 'http://x').slice(0, 3), ['claude', '-p', '提示词']);
-  assert.equal(workerCommand({ ...agent, engine: 'codex' }, '提示词', worker, 'http://x', true)[0], 'codex', 'Codex ignores live input in this slice');
+  assert.equal(workerCommand({ ...agent, engine: 'gemini-cli' }, '提示词', worker, 'http://x', true)[0], 'gemini', 'Gemini CLI ignores live input');
 });
 
 /** 假的 Docker：记下 docker run 的参数，日志由测试逐行推送 */
