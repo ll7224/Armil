@@ -68,12 +68,22 @@ function liveExecutor(t, options = {}) {
 }
 const record = (dataDir, attempt) => JSON.parse(readFileSync(join(dataDir, 'attempts', 'st1', `attempt-${attempt}.json`), 'utf8'));
 const tick = () => new Promise(resolve => setTimeout(resolve, 30));
+/** 等条件成立：执行器准备 worktree、跟随日志都是异步的，完整测试并发时固定等待不够（最多 5 秒） */
+async function until(fn, what = '条件') {
+  const deadline = Date.now() + 5000;
+  for (;;) {
+    const value = fn();
+    if (value) return value;
+    if (Date.now() > deadline) throw new Error(`等不到：${what}`);
+    await new Promise(resolve => setTimeout(resolve, 10));
+  }
+}
 
 test('Docker executor: each live attempt saves its session per work item; resuming starts with --resume, already taken over, without the task prompt', async t => {
   const { dataDir, docker, executor, run } = liveExecutor(t);
   const first = { id: 'st1', workItemId: 'w1', seq: 0, stageKey: 'develop', capability: 'develop', status: 'claimed', attempts: 1, agentId: 'coder' };
   const running = run(first);
-  await tick();
+  await until(() => docker.procs[0], '跟随第 1 次的日志');
   const one = record(dataDir, 1);
   assert.match(one.sessionId, /^[0-9a-f-]{36}$/);
   assert.equal(one.claudeHome, join(realpathSync(dataDir), 'sessions', 'w1', 'claude'));
@@ -81,7 +91,7 @@ test('Docker executor: each live attempt saves its session per work item; resumi
   assert.deepEqual(docker.runs[0].mounts.find(m => m.container === CLAUDE_HOME_MOUNT), { host: one.claudeHome, container: CLAUDE_HOME_MOUNT });
   assert.deepEqual(docker.runs[0].command.slice(docker.runs[0].command.indexOf('--session-id'), docker.runs[0].command.indexOf('--session-id') + 2), ['--session-id', one.sessionId]);
   docker.procs[0].stdout.write(`${JSON.stringify({ type: 'result', subtype: 'success', is_error: false, result: '做完了', session_id: one.sessionId })}\n`);
-  await tick();
+  await until(() => existsSync(join(one.controlDir, 'inbox', 'close')), '第 1 次关闭输入');
   docker.finish(0);
   await running;
   assert.deepEqual(await executor.resumeState(first), { available: false, reason: '会话记录已清理或没有写出，不能接着这次会话；可以重试' }, 'the CLI writes the session file; without it there is nothing to resume');
@@ -91,7 +101,7 @@ test('Docker executor: each live attempt saves its session per work item; resumi
 
   const second = { ...first, attempts: 2, resumedFrom: 1, takeover: { by: 'admin', at: new Date().toISOString() } };
   const resumed = run(second);
-  await tick();
+  await until(() => docker.procs[1], '跟随第 2 次的日志');
   const spec = docker.runs[1];
   assert.deepEqual(spec.command.slice(spec.command.indexOf('--resume'), spec.command.indexOf('--resume') + 2), ['--resume', one.sessionId]);
   assert.equal(record(dataDir, 2).sessionId, one.sessionId, 'resuming keeps the session id, so it can be resumed again');

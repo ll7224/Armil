@@ -5,7 +5,8 @@
  * 1. 组装 Codex CLI 命令行启动参数（exec --json 流式格式、-c 动态挂载 agent_os MCP 服务与环境白名单）；
  * 2. 处理跨平台沙箱配置差异（Windows 上强制禁用沙箱并绕过确认）；
  * 3. 构造 Codex 基于 app-server 的 JSON-RPC 原生上下文压缩计划；
- * 4. 逐行解析 Codex 输出的 JSON 事件（thread.started, item.started/completed, turn.completed 等），转换为统一 CliEvent。
+ * 4. 逐行解析 Codex 输出的 JSON 事件（thread.started, item.started/completed, turn.completed 等），转换为统一 CliEvent；
+ *    任务中心运行中输入的 Worker 跑 app-server（PC-07），它的 JSON-RPC 通知（thread/started、item/started 等）同样解析。
  */
 import type { CliAdapter, CliPromptInput, CliEvent, CliRunStats } from './types.js';
 import {
@@ -94,6 +95,55 @@ function parseStats(usage: unknown): CliRunStats | undefined {
     : undefined;
 }
 
+/** app-server 的条目类型（驼峰）对应到 exec --json 的类型（下划线），共用 toolInfo */
+const APP_SERVER_ITEM_TYPES: Record<string, string> = {
+  commandExecution: 'command_execution',
+  fileChange: 'file_change',
+  webSearch: 'web_search',
+  mcpToolCall: 'mcp_tool_call',
+  agentMessage: 'agent_message',
+};
+
+/**
+ * app-server（JSON-RPC）的一条消息转成 CliEvent。只认通知：回复与服务端请求（审批）由任务中心的协议驱动处理。
+ * 用量不从这里取：任务中心的模型代理按请求计量。
+ */
+function appServerEvents(message: { method: string; id?: unknown; params?: unknown }): CliEvent[] {
+  if (message.id !== undefined || !isRecord(message.params)) return [];
+  const params = message.params;
+  if (message.method === 'thread/started' && isRecord(params.thread) && typeof params.thread.id === 'string') {
+    return [{ type: 'session', sessionId: params.thread.id }];
+  }
+  // 会自动重试的错误不算失败
+  if (message.method === 'error') {
+    if (params.willRetry === true) return [];
+    return [{ type: 'error', message: isRecord(params.error) && typeof params.error.message === 'string' ? params.error.message : 'Codex 执行失败' }];
+  }
+  if (message.method === 'turn/completed' && isRecord(params.turn) && params.turn.status === 'failed') {
+    const error = params.turn.error;
+    return [{ type: 'error', message: isRecord(error) && typeof error.message === 'string' ? error.message : 'Codex 这一轮执行失败' }];
+  }
+  if ((message.method !== 'item/started' && message.method !== 'item/completed') || !isRecord(params.item)) return [];
+  const raw = params.item;
+  const type = typeof raw.type === 'string' ? APP_SERVER_ITEM_TYPES[raw.type] : undefined;
+  if (!type) return [];
+  const item: Record<string, unknown> = { ...raw, type, ...(raw.exitCode !== undefined ? { exit_code: raw.exitCode } : {}) };
+  if (type === 'agent_message') {
+    return message.method === 'item/completed' && typeof item.text === 'string' ? [{ type: 'result', answer: item.text }] : [];
+  }
+  if (typeof item.id !== 'string') return [];
+  const tool = toolInfo(item);
+  if (!tool) return [];
+  if (message.method === 'item/started') return [{ type: 'tool_start', toolUseId: item.id, ...tool }];
+  const exitCode = asNumber(item.exit_code);
+  return [{
+    type: 'tool_end',
+    toolUseId: item.id,
+    // 被拒绝（declined）的命令没有执行，也算没成功
+    failed: item.status === 'failed' || item.status === 'declined' || (exitCode !== undefined && exitCode !== 0),
+  }];
+}
+
 function errorMessage(event: CodexEvent): string {
   if (typeof event.message === 'string') return event.message;
   if (isRecord(event.error) && typeof event.error.message === 'string') {
@@ -169,6 +219,9 @@ export class CodexAdapter implements CliAdapter {
       event = JSON.parse(line) as CodexEvent;
     } catch {
       return [];
+    }
+    if (isRecord(event) && typeof (event as { method?: unknown }).method === 'string') {
+      return appServerEvents(event as { method: string; id?: unknown; params?: unknown });
     }
 
     if (event.type === 'thread.started' && typeof event.thread_id === 'string') {

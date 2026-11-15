@@ -136,6 +136,25 @@ export function workerCommand(
   }
   if (agent.engine === 'codex') {
     const provider = 'agent_os';
+    const providerArgs = [
+      '-c', `model_provider="${provider}"`,
+      '-c', `model_providers.${provider}.name="Agent OS 模型代理"`,
+      '-c', `model_providers.${provider}.base_url="${openaiBaseUrl}"`,
+      '-c', `model_providers.${provider}.env_key="OPENAI_API_KEY"`,
+      '-c', `model_providers.${provider}.wire_api="responses"`,
+    ];
+    if (live) {
+      // 运行中输入（PC-07）：由 agent-os-relay 启动 app-server，核心经控制目录作为唯一的 JSON-RPC 客户端（见 codex-live.ts）。
+      // 沙箱与审批策略由核心在 thread/start、turn/start 里给出：沙箱同非交互时，无人值守的轮 never，接管的人开的轮 on-request
+      return [
+        'agent-os-relay', CONTROL_MOUNT, '--',
+        'codex', '--disable', 'plugins', 'app-server',
+        '-c', 'sandbox_workspace_write.network_access=true',
+        '-c', `model="${agent.model}"`,
+        '-c', 'otel.metrics_exporter="none"',
+        ...providerArgs,
+      ];
+    }
     return [
       // Worker 不使用插件；禁止 CLI 启动时同步插件目录触发无关外联和越界暂停。
       'codex', '--disable', 'plugins', 'exec', '--json', '--skip-git-repo-check',
@@ -146,11 +165,7 @@ export function workerCommand(
       '-c', 'approval_policy="never"',
       // 关闭 Codex 每轮结束后向 ab.chatgpt.com 上报的 OTLP 指标，避免无关外联触发越界暂停；须放在 exec 之后才生效
       '-c', 'otel.metrics_exporter="none"',
-      '-c', `model_provider="${provider}"`,
-      '-c', `model_providers.${provider}.name="Agent OS 模型代理"`,
-      '-c', `model_providers.${provider}.base_url="${openaiBaseUrl}"`,
-      '-c', `model_providers.${provider}.env_key="OPENAI_API_KEY"`,
-      '-c', `model_providers.${provider}.wire_api="responses"`,
+      ...providerArgs,
       prompt,
     ];
   }

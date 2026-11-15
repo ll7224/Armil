@@ -9,6 +9,7 @@
  */
 import type { AgentEngine } from './config.js';
 import { parserFor } from './docker-executor.js';
+import { codexTurnSignal } from './codex-live.js';
 import { TurnTracker } from './live-input.js';
 
 /** 一步：说话、工具调用（含状态）、结论或错误，以及被接管的人打断的一轮（PC-07） */
@@ -19,8 +20,8 @@ export type ActivityStep =
   | { kind: 'error'; text: string }
   | { kind: 'interrupted' };
 
-/** 核心没有运行中输入通道时，接管不可用的原因（PC-07 只支持本机 Docker 执行的 Claude Code） */
-export const TAKEOVER_UNAVAILABLE = '接管只支持本机 Docker 执行的 Claude Code，且需要核心打开运行中输入（worker.liveInput）；需要改变方向时给任务追加执行要求或交给总管';
+/** 核心没有运行中输入通道时，接管不可用的原因（PC-07 只支持本机 Docker 执行的 Claude Code 与 Codex） */
+export const TAKEOVER_UNAVAILABLE = '接管只支持本机 Docker 执行的 Claude Code 与 Codex，且需要核心打开运行中输入（worker.liveInput）；需要改变方向时给任务追加执行要求或交给总管';
 
 /** 单条文字最多保留的字数：完整内容在原始日志里 */
 const MAX_TEXT = 4000;
@@ -47,8 +48,8 @@ export function parseActivity(engine: AgentEngine, text: string): ActivityStep[]
   const parse = parserFor(engine);
   const steps: ActivityStep[] = [];
   const tools = new Map<string, Extract<ActivityStep, { kind: 'tool' }>>();
-  // 被打断的一轮以错误结束，但不是执行出错：按日志顺序认出来，记成「你打断了这一步」
-  const turns = engine === 'claude-code' ? new TurnTracker() : undefined;
+  // 被打断的一轮不是执行出错：按日志顺序认出来，记成「你打断了这一步」（Codex 直接标为 interrupted）
+  const turns = engine === 'claude-code' ? new TurnTracker() : engine === 'codex' ? new TurnTracker(codexTurnSignal) : undefined;
   for (const line of text.split('\n')) {
     if (!line.trim()) continue;
     if (engine === 'claude-code') for (const said of claudeText(line)) steps.push({ kind: 'text', text: said.slice(0, MAX_TEXT) });

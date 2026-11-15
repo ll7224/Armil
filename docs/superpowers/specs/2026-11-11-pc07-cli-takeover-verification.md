@@ -83,6 +83,18 @@ PC-07 要让人从偃师进入执行会话、接手后再交还协调器。动�
 
 实现：会话目录按工作项存在数据目录 `sessions/<工作项>/claude`（0700），与 worktree 同期清理；续接时不发任务提示词（上下文都在会话里），一开始就接管并切到 default，等人说第一句话。`scripts/probes/pc07/takeover-e2e.ts` 增加了续接：新容器、新 worktree 里接上第 1 次的会话，请求里带着上一次的对话与命令，交还后正常结束。
 
+## Codex 接管的实现核实（2026-11-15，Codex 0.166.0）
+
+实现 Codex 接管前，在 Worker 镜像里用假模型、断网补测了以下几点，实现据此取舍：
+
+- **`turn/interrupt`**（上面没有单独实测的一项）：回复为空对象，这一轮以 `status: "interrupted"` 结束，进程不退出，之后还能 `turn/start`。Codex 直接标出被打断，不需要像 Claude Code 那样认打断的回应。
+- **审批策略按轮生效**：`turn/start` 的 `approvalPolicy` 作用于这一轮和之后的轮，没有像 Claude Code `set_permission_mode` 那样立即切换的方法。`on-request` 下模型要求越过沙箱（`sandbox_permissions: require_escalated`）时，发 `item/commandExecution/requestApproval`（id 是从 0 起的整数），回答 `accept` 后执行；`never` 下同样的请求不来问、也不执行。实现：无人值守的轮 never，接管的人开的轮 on-request，接管那一刻正在跑的一轮照旧。
+- **空闲时 `turn/steer`** 报错 `no active turn to steer`；**一轮正在开始时 `turn/start`** 不报错，回复里是正在进行的那一轮的 id，消息并进这一轮。实现：有一轮在跑时 steer、接管期间空闲时 start，被拒绝时换另一种重发一次。
+- **一轮进行中关闭 stdin，Codex 立即退出（退出码 0），这一轮丢失**；这一点与 Claude Code 不同，Claude Code 会做完这一轮再退出。实现：只在空闲时关闭输入。交还时如果还有一轮在跑，就等它结束再关；核心重启后重放日志时，只有最新的一轮结束才可能关闭输入。
+- 用记录代理把 `HTTPS_PROXY` 指过去，`app-server` 握手加一轮执行没有任何外联（命令里带着 `-c otel.metrics_exporter="none"`）。
+
+端到端：`npx tsx scripts/probes/pc07/takeover-codex-e2e.ts`。它用真实的 `DockerStageExecutor`，加上临时挂进去的转发进程和镜像里的 Codex，10 项核对全部通过。接着会话（`thread/resume`）还没有接进执行器。
+
 ## 没有核实的
 
 - 真实模型：上面的验收只覆盖了一个小任务与 Sonnet；长任务、其他模型对运行中追加消息的理解没有核实。
@@ -90,7 +102,6 @@ PC-07 要让人从偃师进入执行会话、接手后再交还协调器。动�
 - 远端机器：守护进程转发协议消息、断线后接回。
 - 核心重启时正在运行的协议会话能否接回（取决于第 2 条的通道设计）。
 - 多个客户端同时连同一个 app-server 时的行为（PC-07 只允许一个控制方，核心应是唯一客户端）。
-- Codex `turn/interrupt` 没有单独实测（`turn/steer` 与审批已实测）。
 
 ## 原型：容器输入通道与会话保存
 

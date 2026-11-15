@@ -1,0 +1,285 @@
+/**
+ * Codex 的运行中输入与接管（PC-07 / #148）：核心经 `codex app-server`（JSON-RPC over stdio）作为唯一的协议客户端。
+ *
+ * 与 Claude Code 走同一条通道（容器内 agent-os-relay + 控制目录，见 live-input.ts），区别在于协议：
+ * - 启动时握手：initialize → initialized → thread/start（核心决定工作目录、沙箱与审批策略），线程 id 由回复给出；
+ *   拿到线程 id 后才能 turn/start 发任务提示词，所以由跟随日志的 CodexDriver 接着发；
+ * - 执行中补充消息：有正在进行的一轮时 turn/steer（并入这一轮），空闲时（只在接管期间）turn/start 开新一轮；
+ * - 打断：turn/interrupt，这一轮以 interrupted 结束，进程不退出；
+ * - 审批：审批策略按轮生效。无人值守的轮用 never（沙箱挡住的操作直接失败、不会来问）；接管的人开的轮用 on-request，
+ *   需要越过沙箱时以服务端请求（item/commandExecution/requestApproval 等）交给核心，由接管的人决定；
+ * - 关闭 stdin 时 Codex 立即退出，正在进行的一轮会丢（2026-11-15 在 Worker 镜像里核实，Codex 0.166.0），
+ *   所以只在空闲时关闭输入：交还时还有一轮在跑，就等它结束再关。
+ *
+ * JSON-RPC 请求 id 取输入序号，核心重启前后不撞号；回复按 id 对回 inbox 里的那一条。
+ * 状态都能从日志与控制目录得出：核心重启后重放日志，结论相同。核实见 docs/superpowers/specs/2026-11-11-pc07-cli-takeover-verification.md。
+ */
+import { readFileSync, renameSync, writeFileSync } from 'node:fs';
+import { join } from 'node:path';
+import type { ApprovalRequest, AttemptInbox, InboxEntry, TurnSignal } from './live-input.js';
+
+/** Codex 的会话目录在容器里的位置：按工作项挂数据目录 sessions/<工作项>/codex，新容器里也能 thread/resume */
+export const CODEX_HOME_MOUNT = '/home/node/.codex';
+
+/** 核心在握手里报的客户端信息 */
+const CLIENT_INFO = { name: 'agent-os-core', title: 'Agent OS', version: '1' };
+
+/** JSON-RPC 请求：id 取这条输入的序号 */
+export function codexRequestLine(seq: number, method: string, params: Record<string, unknown>): string {
+  return JSON.stringify({ id: seq, method, params });
+}
+
+/** 用户消息的输入项 */
+function textInput(text: string): Array<{ type: 'text'; text: string }> {
+  return [{ type: 'text', text }];
+}
+
+/** 审批策略：无人值守 never（不会来问），接管的人开的轮 on-request（越过沙箱时问人） */
+export type CodexApprovalPolicy = 'never' | 'on-request';
+
+/**
+ * 启动时的握手，写在 inbox 开头：initialize、initialized，然后开新线程或接上已有线程（第五片）。
+ * @param thread.resume 接上的线程 id；没有时开新线程
+ */
+export function codexHandshake(inbox: AttemptInbox, thread: { cwd: string; sandbox: string; approvalPolicy: CodexApprovalPolicy; resume?: string }): void {
+  inbox.send(seq => codexRequestLine(seq, 'initialize', { clientInfo: CLIENT_INFO }), { actor: 'core', kind: 'protocol', method: 'initialize' });
+  inbox.send(JSON.stringify({ method: 'initialized' }), { actor: 'core', kind: 'protocol', method: 'initialized' });
+  const params = { cwd: thread.cwd, approvalPolicy: thread.approvalPolicy, sandbox: thread.sandbox };
+  if (thread.resume) inbox.send(seq => codexRequestLine(seq, 'thread/resume', { ...params, threadId: thread.resume }), { actor: 'core', kind: 'protocol', method: 'thread/resume' });
+  else inbox.send(seq => codexRequestLine(seq, 'thread/start', params), { actor: 'core', kind: 'protocol', method: 'thread/start' });
+}
+
+/** 一行 app-server 输出里的 JSON-RPC 消息；不是 JSON 时 undefined */
+interface RpcMessage {
+  id?: string | number;
+  method?: string;
+  params?: Record<string, unknown> & { turn?: { id?: unknown; status?: unknown }; item?: Record<string, unknown> };
+  result?: Record<string, unknown> & { thread?: { id?: unknown }; turn?: { id?: unknown } };
+  error?: { message?: unknown };
+}
+
+function parseRpc(line: string): RpcMessage | undefined {
+  if (!line.startsWith('{')) return undefined;
+  try { return JSON.parse(line) as RpcMessage; } catch { return undefined; }
+}
+
+/**
+ * 一行 app-server 输出对「轮」的意义（与 live-input.ts 的 TurnTracker 配合）：
+ * turn/started 是一轮开始；turn/completed 按 status 分成功、被打断、出错。Codex 直接给出 interrupted，不需要像 Claude Code 那样认打断的回应。
+ */
+export function codexTurnSignal(line: string): TurnSignal | undefined {
+  const message = parseRpc(line);
+  if (message?.method === 'turn/started') return 'turn-start';
+  if (message?.method !== 'turn/completed') return undefined;
+  const status = message.params?.turn?.status;
+  return status === 'completed' ? 'turn-ok' : status === 'interrupted' ? 'turn-interrupted' : 'turn-error';
+}
+
+/** 交给人审批的服务端请求，以及审批时给人看的工具名 */
+const APPROVAL_METHODS: Record<string, string> = {
+  'item/commandExecution/requestApproval': '运行命令',
+  'item/fileChange/requestApproval': '修改文件',
+  'item/permissions/requestApproval': '额外权限',
+};
+
+/** Codex 交来的服务端请求：rpcId 是原样的 JSON-RPC id（回答时类型要一致），unsupported 的一律由核心拒绝 */
+export type CodexServerRequest = Omit<ApprovalRequest, 'at'> & { rpcId: string | number; method: string; unsupported?: boolean };
+
+/**
+ * 从一行输出里读出服务端请求；不是时 undefined。
+ * 审批类的交给接管的人；其他服务端请求（向用户提问、MCP 询问、动态工具、账号令牌等）Worker 用不到，不能让这一轮卡住等，核心直接以错误回答。
+ * @param fileChanges 修改文件的审批请求不带改了哪些文件，取之前 item/started 里记下的路径
+ */
+export function codexServerRequest(line: string, fileChanges: ReadonlyMap<string, string[]> = new Map()): CodexServerRequest | undefined {
+  const message = parseRpc(line);
+  if (!message?.method || message.id === undefined || message.result || message.error) return undefined;
+  // 审批请求的 id 会成为文件名：Codex 给的是从 0 起的整数
+  const id = String(message.id);
+  if (!/^[A-Za-z0-9-]{1,80}$/.test(id)) return undefined;
+  const params = message.params ?? {};
+  const tool = APPROVAL_METHODS[message.method];
+  if (!tool) return { id, rpcId: message.id, method: message.method, tool: message.method, input: {}, unsupported: true };
+  const reason = typeof params.reason === 'string' ? { reason: params.reason } : {};
+  const input = message.method === 'item/commandExecution/requestApproval'
+    ? { command: typeof params.command === 'string' ? params.command : '', ...(typeof params.cwd === 'string' ? { cwd: params.cwd } : {}), ...reason }
+    : message.method === 'item/fileChange/requestApproval'
+      ? { file_path: (fileChanges.get(String(params.itemId)) ?? []).join('、') || String(params.grantRoot ?? '（未给出文件）'), ...reason }
+      : { permissions: params.permissions ?? {}, ...reason };
+  return { id, rpcId: message.id, method: message.method, tool, input };
+}
+
+/**
+ * 回答一次服务端请求。允许只放行这一次（accept，不用 acceptForSession 或修改执行策略）；额外权限只给这一轮。
+ * Codex 的拒绝没有说明字段，message 只用于不支持的请求的错误回答。
+ */
+export function codexApprovalLine(request: Pick<ApprovalRequest, 'id' | 'rpcId' | 'method' | 'input' | 'unsupported'>, allow: boolean, message: string): string {
+  // id 的类型要与请求一致：Codex 给的是整数
+  const id = request.rpcId ?? request.id;
+  if (request.unsupported) return JSON.stringify({ id, error: { code: -32601, message } });
+  if (request.method === 'item/permissions/requestApproval') {
+    return JSON.stringify({ id, result: allow ? { permissions: request.input.permissions ?? {}, scope: 'turn' } : { permissions: {} } });
+  }
+  return JSON.stringify({ id, result: { decision: allow ? 'accept' : 'decline' } });
+}
+
+/** 控制目录里的 Codex 会话状态，由 CodexDriver 按日志写出，给补充消息、打断与交还用 */
+export interface CodexState {
+  threadId?: string;
+  /** 正在进行的一轮；空闲时没有 */
+  turnId?: string;
+  /** 已经结束（或被拒绝）的 turn/start 里最大的输入序号：比它新的 turn/start 还在路上 */
+  settledStartSeq: number;
+}
+
+const STATE_FILE = 'codex.json';
+/** 任务提示词：拿到线程 id 后由 CodexDriver 以 turn/start 发出；核心重启后从这里取 */
+const PROMPT_FILE = 'prompt.json';
+
+export function readCodexState(controlDir: string): CodexState {
+  try { return JSON.parse(readFileSync(join(controlDir, STATE_FILE), 'utf8')) as CodexState; } catch { return { settledStartSeq: 0 }; }
+}
+
+/** 记下任务提示词（只给当前用户）；接着会话时不发提示词，不调用 */
+export function saveCodexPrompt(controlDir: string, text: string): void {
+  writeFileSync(join(controlDir, PROMPT_FILE), JSON.stringify({ text }), { mode: 0o600 });
+}
+
+/** inbox 里还在路上的 turn/start：比已结束的都新、没有被拒绝 */
+function startsInFlight(entries: InboxEntry[], state: CodexState, rejected: ReadonlySet<number>): boolean {
+  return entries.some(entry => entry.method === 'turn/start' && entry.seq > state.settledStartSeq && !rejected.has(entry.seq));
+}
+
+/** 是否有一轮在跑或马上要开始：这时关闭 stdin 会让 Codex 立即退出、丢掉这一轮 */
+export function codexBusy(inbox: AttemptInbox, state: CodexState): boolean {
+  return Boolean(state.turnId) || startsInFlight(inbox.entries(), state, new Set());
+}
+
+/** 新开一轮的审批策略：有人接管时 on-request（越过沙箱时问人），否则 never */
+function policyFor(inbox: AttemptInbox): CodexApprovalPolicy {
+  return inbox.takenOver() ? 'on-request' : 'never';
+}
+
+/**
+ * 补充一条消息：有正在进行的一轮时并入（turn/steer），空闲时开新一轮（turn/start，只在接管期间）。
+ * 两者之间刚好切换（这一轮刚结束 / 刚开始）时 Codex 会拒绝，CodexDriver 换另一种再发一次。
+ * @throws 线程还没建立、或空闲且没人接管（输入马上就要关闭）
+ */
+export function codexSendText(inbox: AttemptInbox, controlDir: string, text: string, actor: string): number {
+  const state = readCodexState(controlDir);
+  if (!state.threadId) throw new Error('Codex 的会话还没建立好，请稍后再发');
+  if (state.turnId) return inbox.send(seq => codexRequestLine(seq, 'turn/steer', { threadId: state.threadId, expectedTurnId: state.turnId, input: textInput(text) }), { actor, text, method: 'turn/steer' });
+  if (!inbox.takenOver() && !codexBusy(inbox, state)) throw new Error('这次执行已经给出结论或已结束，补充的消息不会再送达');
+  return inbox.send(seq => codexRequestLine(seq, 'turn/start', { threadId: state.threadId, input: textInput(text), approvalPolicy: policyFor(inbox) }), { actor, text, method: 'turn/start' });
+}
+
+/**
+ * 打断正在进行的一轮（只在接管期间）：这一轮以 interrupted 结束，进程不退出。
+ * @throws 没有正在进行的一轮
+ */
+export function codexInterrupt(inbox: AttemptInbox, controlDir: string, actor: string): number {
+  const state = readCodexState(controlDir);
+  if (!state.threadId || !state.turnId) throw new Error('现在没有正在进行的一轮，不需要打断');
+  return inbox.send(seq => codexRequestLine(seq, 'turn/interrupt', { threadId: state.threadId, turnId: state.turnId }), { actor, kind: 'interrupt', method: 'turn/interrupt' });
+}
+
+/**
+ * 跟随日志时的 Codex 协议驱动：按 id 对回复、按通知记下线程与轮次，写进控制目录的 codex.json。
+ * - thread/start 回复给出线程 id 后，以 turn/start 发出任务提示词（核心重启后重放日志时，已发过的不再发）；
+ * - 线程没能开始 / 接上时给出致命错误，关闭输入；
+ * - 人补充的消息被拒绝（这一轮刚结束 / 刚开始）时，换另一种方式再发一次；
+ * - 一轮结束时，只有没人接管、也没有别的轮在跑或在路上，才算可以关闭输入（重放日志时，旧的一轮结束不会误关）。
+ */
+export class CodexDriver {
+  private state: CodexState;
+  /** turn/start 的回复给出的轮次 id → 那条 turn/start 的输入序号 */
+  private readonly startOf = new Map<string, number>();
+  /** 被 Codex 拒绝的 turn/start（回复是错误）：不算在路上 */
+  private readonly rejected = new Set<number>();
+  /** 修改文件的条目 id → 改动的文件，供审批卡片展示 */
+  readonly fileChanges = new Map<string, string[]>();
+  private failure: string | undefined;
+
+  constructor(private readonly inbox: AttemptInbox, private readonly controlDir: string) {
+    this.state = { settledStartSeq: 0 };
+  }
+
+  /** 线程没能开始或接上时的原因 */
+  fatal(): string | undefined {
+    return this.failure;
+  }
+
+  /**
+   * 处理一行输出。
+   * @returns 这一行结束了一轮、且现在可以关闭输入时为 true
+   */
+  line(text: string): boolean {
+    const message = parseRpc(text);
+    if (!message) return false;
+    if (message.id !== undefined && !message.method) { this.response(message); return false; }
+    if (message.method === 'turn/started') {
+      this.save({ ...this.state, turnId: String(message.params?.turn?.id ?? '') || undefined });
+    } else if (message.method === 'item/started' && message.params?.item?.type === 'fileChange') {
+      const { id, changes } = message.params.item as { id?: unknown; changes?: Array<{ path?: unknown }> };
+      if (typeof id === 'string' && Array.isArray(changes)) this.fileChanges.set(id, changes.flatMap(change => (typeof change.path === 'string' ? [change.path] : [])));
+    } else if (message.method === 'turn/completed') {
+      const turnId = String(message.params?.turn?.id ?? '');
+      const started = this.startOf.get(turnId) ?? 0;
+      this.save({ ...this.state, turnId: undefined, settledStartSeq: Math.max(this.state.settledStartSeq, started) });
+      return !this.inbox.takenOver() && !startsInFlight(this.inbox.entries(), this.state, this.rejected);
+    }
+    return false;
+  }
+
+  private response(message: RpcMessage): void {
+    const entry = this.inbox.entries().find(candidate => candidate.seq === Number(message.id));
+    if (!entry?.method) return;
+    if (entry.method === 'thread/start' || entry.method === 'thread/resume') {
+      const threadId = message.result?.thread?.id;
+      if (message.error || typeof threadId !== 'string') {
+        this.failure = `Codex 没能${entry.method === 'thread/start' ? '开始' : '接上'}会话：${String(message.error?.message ?? '回复里没有线程 id')}`;
+        this.inbox.close();
+        return;
+      }
+      this.save({ ...this.state, threadId });
+      this.sendPrompt(threadId);
+      return;
+    }
+    if (entry.method === 'turn/start') {
+      if (message.error) { this.rejected.add(entry.seq); this.retry(entry); return; }
+      const turnId = message.result?.turn?.id;
+      if (typeof turnId === 'string') this.startOf.set(turnId, entry.seq);
+      return;
+    }
+    if (entry.method === 'turn/steer' && message.error) this.retry(entry);
+  }
+
+  /** 任务提示词作为第一轮；已经发过（重放日志）或没有提示词（接着会话）时不发 */
+  private sendPrompt(threadId: string): void {
+    if (this.inbox.entries().some(entry => entry.kind === 'prompt') || this.inbox.closed()) return;
+    let prompt: string;
+    try { prompt = (JSON.parse(readFileSync(join(this.controlDir, PROMPT_FILE), 'utf8')) as { text: string }).text; } catch { return; }
+    this.inbox.send(seq => codexRequestLine(seq, 'turn/start', { threadId, input: textInput(prompt), approvalPolicy: 'never' }),
+      { actor: 'core', kind: 'prompt', text: '（任务提示词）', method: 'turn/start' });
+  }
+
+  /**
+   * 人补充的消息被拒绝：steer 时这一轮刚结束、start 时已有一轮在跑。按现在的状态换另一种再发一次（只重发一次）；
+   * 重放日志时已经重发过的不再发。
+   */
+  private retry(entry: InboxEntry): void {
+    if (entry.kind || this.inbox.closed() || !this.state.threadId) return;
+    if (this.inbox.entries().some(candidate => candidate.kind === 'retry' && candidate.retryOf === entry.seq)) return;
+    const { threadId, turnId } = this.state;
+    const text = entry.text ?? '';
+    const meta = { actor: entry.actor ?? 'core', text, kind: 'retry' as const, retryOf: entry.seq };
+    if (turnId) this.inbox.send(seq => codexRequestLine(seq, 'turn/steer', { threadId, expectedTurnId: turnId, input: textInput(text) }), { ...meta, method: 'turn/steer' });
+    else if (this.inbox.takenOver()) this.inbox.send(seq => codexRequestLine(seq, 'turn/start', { threadId, input: textInput(text), approvalPolicy: policyFor(this.inbox) }), { ...meta, method: 'turn/start' });
+  }
+
+  private save(state: CodexState): void {
+    this.state = state;
+    const file = join(this.controlDir, STATE_FILE);
+    writeFileSync(`${file}.tmp`, JSON.stringify(state), { mode: 0o600 });
+    renameSync(`${file}.tmp`, file);
+  }
+}

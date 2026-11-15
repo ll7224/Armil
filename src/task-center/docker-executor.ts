@@ -12,7 +12,8 @@
  */
 import { randomUUID } from 'node:crypto';
 import { createWriteStream, existsSync, mkdirSync, realpathSync } from 'node:fs';
-import { AttemptInbox, approvalDetail, CLAUDE_HOME_MOUNT, claudeApprovalRequest, claudeInterruptLine, claudeModeLine, claudeSessionExists, claudeUserLine, CONTROL_MOUNT, TurnTracker, type ApprovalView } from './live-input.js';
+import { AttemptInbox, approvalDetail, CLAUDE_HOME_MOUNT, claudeApprovalLine, claudeApprovalRequest, claudeInterruptLine, claudeModeLine, claudeSessionExists, claudeUserLine, CONTROL_MOUNT, TurnTracker, type ApprovalResponder, type ApprovalView } from './live-input.js';
+import { CODEX_HOME_MOUNT, codexApprovalLine, codexBusy, CodexDriver, codexHandshake, codexInterrupt, codexSendText, codexServerRequest, codexTurnSignal, readCodexState, saveCodexPrompt } from './codex-live.js';
 import { mkdir, readFile, writeFile } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 import { createInterface } from 'node:readline';
@@ -43,6 +44,18 @@ import { READ_ONLY_WORKER_PROMPT_SUFFIX, VERIFY_WORKER_PROMPT_SUFFIX, WORKER_PRO
 const PERSON_DENIED = '接管的人拒绝了这一步。请换个做法，或停下来说明你需要什么。';
 const HANDED_BACK_DENIED = '已交还总管，按工具白名单处理：不在白名单内的工具不执行。';
 const UNATTENDED_DENIED = '没有人接管，按工具白名单处理：不在白名单内的工具不执行。';
+/** Codex 交来的、Worker 用不到的服务端请求（向用户提问、MCP 询问等）：直接以错误回答，不让这一轮卡住等 */
+const UNSUPPORTED_REQUEST = 'Agent OS 的 Worker 不支持这类请求';
+
+/** 运行中输入支持的引擎（PC-07）：Claude Code 的 stream-json、Codex 的 app-server */
+function liveEngine(engine: AgentEngine): boolean {
+  return engine === 'claude-code' || engine === 'codex';
+}
+
+/** 按引擎回答审批 */
+function responderFor(engine: AgentEngine): ApprovalResponder {
+  return engine === 'codex' ? codexApprovalLine : claudeApprovalLine;
+}
 
 /**
  * Codex Worker 的 seccomp 规则：Docker 默认规则加一条放行，供 Codex 内置的 bwrap 在容器里建 user namespace 沙箱。
@@ -71,6 +84,8 @@ export interface AttemptRecord {
   /** Claude Code 的会话 id 与按工作项保存的会话目录（PC-07 第五片）；续接时沿用被续接那次的 id */
   sessionId?: string;
   claudeHome?: string;
+  /** Codex 按工作项保存的会话目录；线程 id 由 app-server 给出，记在控制目录的 codex.json */
+  codexHome?: string;
 }
 
 export interface DockerExecutorOptions {
@@ -172,14 +187,14 @@ export function logLine(stream: 'stdout' | 'stderr', text: string): string {
 /**
  * 按引擎解析容器日志：stdout 行交给 CLI 事件解析，返回最后一次 result 的总结与 CLI 报告的错误。
  * 本机跟随日志与远端上传的日志共用。
- * @param turns 运行中输入的 Claude Code 是多轮会话（PC-07）：每一轮结束时回调；被人打断的那一轮不算错误，
+ * @param turns 运行中输入的 Claude Code / Codex 是多轮会话（PC-07）：每一轮结束时回调；被人打断的那一轮不算错误，
  *   之后成功的一轮清掉之前的错误，interrupted() 说明最后一轮是否被打断
  */
 export function logParser(engine: AgentEngine, onEvent?: (event: CliEvent) => void, turns?: { onTurnEnd?: (turn: { ok: boolean; interrupted: boolean }) => void }): {
   line(stream: 'stdout' | 'stderr', text: string): void; answer(): string; cliError(): string | undefined; interrupted(): boolean;
 } {
   const parse = parserFor(engine);
-  const tracker = turns ? new TurnTracker() : undefined;
+  const tracker = turns ? new TurnTracker(engine === 'codex' ? codexTurnSignal : undefined) : undefined;
   let answer = '';
   let cliError: string | undefined;
   return {
@@ -234,13 +249,14 @@ export class DockerStageExecutor implements StageExecutor {
   async run(execution: StageExecution): Promise<StageResult> {
     const { workItem, stage, project, agent, modelAccess } = execution;
     // 先校验能否组装命令（缺模型代理等），再准备 worktree
-    // 运行中输入（PC-07 第一片）：只对配置打开时的 Claude Code
-    const live = this.options.worker.liveInput && agent.engine === 'claude-code';
+    // 运行中输入（PC-07）：配置打开时的 Claude Code 与 Codex
+    const live = this.options.worker.liveInput && liveEngine(agent.engine);
+    if (stage.resumedFrom && agent.engine !== 'claude-code') throw new Error('接着会话目前只支持 Claude Code');
     // 会话（PC-07 第五片）：新会话由核心预先指定 id；接着会话时沿用被续接那次的 id，用 --resume 启动
     if (stage.resumedFrom && !live) throw new Error('核心没有打开运行中输入（worker.liveInput），不能接着会话');
     const resumed = stage.resumedFrom ? await this.loadRecord({ id: stage.id, attempts: stage.resumedFrom }) : undefined;
     if (stage.resumedFrom && !resumed?.sessionId) throw new Error(`找不到第 ${stage.resumedFrom} 次执行的会话记录，不能接着这次会话`);
-    const session = live ? { id: resumed?.sessionId ?? randomUUID(), resume: Boolean(resumed) } : undefined;
+    const session = live && agent.engine === 'claude-code' ? { id: resumed?.sessionId ?? randomUUID(), resume: Boolean(resumed) } : undefined;
     const { env, command, prompt } = workerLaunch(execution, this.options.worker, this.options.worker.gatewayName, this.commandFor, live, session);
     const key = attemptKey(stage);
     const workspace = await this.workspaces.prepare(project.id, project.workspaceDir, project.baseRef ?? 'HEAD', workItem.id, key);
@@ -256,6 +272,18 @@ export class DockerStageExecutor implements StageExecutor {
       accessToken: modelAccess!.token,
       ...(modelAccess!.connection ? { connection: modelAccess!.connection } : {}),
     };
+    if (live && agent.engine === 'codex') {
+      // Codex（app-server）：先握手、开线程，拿到线程 id 后由 CodexDriver 以 turn/start 发出任务提示词
+      const controlDir = join(this.options.dataDir, 'control', key);
+      const inbox = new AttemptInbox(controlDir);
+      saveCodexPrompt(controlDir, prompt);
+      codexHandshake(inbox, { cwd: workspace.worktree, sandbox: this.options.worker.codexSandbox, approvalPolicy: 'never' });
+      record.controlDir = realpathSync(controlDir);
+      // 会话目录按工作项一份（记录含工具输出，只给当前用户），随 worktree 一起按保留期清理
+      const codexHome = join(this.options.dataDir, 'sessions', workItem.id, 'codex');
+      mkdirSync(codexHome, { recursive: true, mode: 0o700 });
+      record.codexHome = realpathSync(codexHome);
+    }
     if (live && session) {
       // 控制目录按尝试一份、只给当前用户；提示词是第 1 条输入。macOS 的 /var 是符号链接，按真实路径挂载
       const controlDir = join(this.options.dataDir, 'control', key);
@@ -292,6 +320,7 @@ export class DockerStageExecutor implements StageExecutor {
         { host: workspace.worktree, container: workspace.worktree },
         ...(record.controlDir ? [{ host: record.controlDir, container: CONTROL_MOUNT }] : []),
         ...(record.claudeHome ? [{ host: record.claudeHome, container: CLAUDE_HOME_MOUNT }] : []),
+        ...(record.codexHome ? [{ host: record.codexHome, container: CODEX_HOME_MOUNT }] : []),
       ],
       workdir: workspace.worktree,
       // 只接入内部网络：没有外网路由，出站只能经网关到核心的模型代理与依赖代理
@@ -343,7 +372,7 @@ export class DockerStageExecutor implements StageExecutor {
    */
   async liveState(stage: StageTask): Promise<{ available: boolean; reason?: string; inputs: ReturnType<AttemptInbox['inputs']>; approvals: ApprovalView[] }> {
     const record = await this.loadRecord(stage);
-    if (!record?.controlDir) return { available: false, reason: this.options.worker.liveInput ? '这次执行启动时没有打开运行中输入（只支持本机执行的 Claude Code）' : '核心没有打开运行中输入（worker.liveInput）', inputs: [], approvals: [] };
+    if (!record?.controlDir) return { available: false, reason: this.options.worker.liveInput ? '这次执行启动时没有打开运行中输入（只支持本机执行的 Claude Code 与 Codex）' : '核心没有打开运行中输入（worker.liveInput）', inputs: [], approvals: [] };
     const inbox = new AttemptInbox(record.controlDir);
     const approvals = inbox.approvals().map(({ input, ...request }) => ({ ...request, detail: approvalDetail({ tool: request.tool, input }) }));
     if (stage.status !== 'claimed' || inbox.closed() || inbox.exited()) return { available: false, reason: '这次执行已经给出结论或已结束，补充的消息不会再送达', inputs: inbox.inputs(), approvals };
@@ -351,22 +380,26 @@ export class DockerStageExecutor implements StageExecutor {
   }
 
   /**
-   * 给执行中的 Claude Code 补充一条消息：并入当前一轮，它做完当前这一步后看到。
+   * 给执行中的 Agent 补充一条消息：并入当前一轮，它做完当前这一步后看到。
+   * Codex 在接管期间空闲时开新一轮（见 codex-live.ts 的 codexSendText）。
    * @returns 这条输入的序号
    */
   async sendInput(stage: StageTask, text: string, actor: string): Promise<number> {
-    return (await this.openInbox(stage)).send(claudeUserLine(text), { actor, text });
+    const { inbox, record } = await this.openLive(stage);
+    if (record.engine === 'codex') return codexSendText(inbox, record.controlDir!, text, actor);
+    return inbox.send(claudeUserLine(text), { actor, text });
   }
 
   /**
    * 人直接接管这次执行（PC-07 第二片）：之后每一轮结束都不关闭输入、等人说话，直到交还。
-   * 与运行中输入同一条通道，所以条件相同：本机 Docker 执行的 Claude Code，且输入还开着。
-   * 接管时切到 default 权限模式（第三片）：白名单外的工具调用交给接管的人审批，而不是直接拒绝。
+   * 与运行中输入同一条通道，所以条件相同：本机 Docker 执行的 Claude Code 或 Codex，且输入还开着。
+   * Claude Code 接管时切到 default 权限模式（第三片）：白名单外的工具调用交给接管的人审批，而不是直接拒绝。
+   * Codex 的审批策略按轮生效：正在跑的这一轮照旧，接管的人开的轮用 on-request（见 codex-live.ts）。
    */
   async takeOver(stage: StageTask, actor: string): Promise<void> {
-    const inbox = await this.openInbox(stage);
+    const { inbox, record } = await this.openLive(stage);
     inbox.markTakenOver(actor);
-    inbox.send(seq => claudeModeLine(seq, 'default'), { actor, kind: 'mode' });
+    if (record.engine !== 'codex') inbox.send(seq => claudeModeLine(seq, 'default'), { actor, kind: 'mode' });
   }
 
   /**
@@ -374,8 +407,9 @@ export class DockerStageExecutor implements StageExecutor {
    * @returns 这条控制请求的输入序号
    */
   async interrupt(stage: StageTask, actor: string): Promise<number> {
-    const inbox = await this.openInbox(stage);
+    const { inbox, record } = await this.openLive(stage);
     if (!inbox.takenOver()) throw new Error('只有接管之后才能打断这一步');
+    if (record.engine === 'codex') return codexInterrupt(inbox, record.controlDir!, actor);
     return inbox.send(claudeInterruptLine, { actor, kind: 'interrupt' });
   }
 
@@ -384,9 +418,9 @@ export class DockerStageExecutor implements StageExecutor {
    * @returns 这条回答的输入序号与被回答的请求
    */
   async decide(stage: StageTask, requestId: string, allow: boolean, actor: string): Promise<{ seq: number; request: ApprovalView }> {
-    const inbox = await this.openInbox(stage);
+    const { inbox, record } = await this.openLive(stage);
     if (!inbox.takenOver()) throw new Error('只有接管之后才能审批');
-    const seq = inbox.answer(requestId, allow, actor, PERSON_DENIED);
+    const seq = inbox.answer(requestId, allow, actor, PERSON_DENIED, responderFor(record.engine));
     const request = (await this.liveState(stage)).approvals.find(candidate => candidate.id === requestId)!;
     return { seq, request };
   }
@@ -395,6 +429,7 @@ export class DockerStageExecutor implements StageExecutor {
    * 交还（PC-07 第二片）：先核对基线——这次尝试开始时的提交仍在分支历史里——再撤掉接管、关闭输入。
    * 还在等审批的请求一律拒绝，权限模式切回 dontAsk（第三片），与无人值守时一样。
    * CLI 做完手上这一轮（以及还没送达的消息）后正常退出，结论照常交给后续阶段。
+   * Codex 一关闭 stdin 就退出、会丢掉正在跑的一轮：这时先不关，等这一轮结束由跟随日志的 CodexDriver 关闭。
    * @returns 交还时的现场：头提交、新增的提交与未提交的已跟踪文件
    * @throws 分支被改写（基线不在历史里）时拒绝交还，接管保持
    */
@@ -407,12 +442,13 @@ export class DockerStageExecutor implements StageExecutor {
     const modified = await this.workspaces.modifiedFiles(record.worktree);
     // 以下同步完成，不与跟随日志时的自动回答交错：拒绝还在等的审批、切回 dontAsk、撤掉接管、关闭输入
     const inbox = new AttemptInbox(record.controlDir);
+    const codex = record.engine === 'codex';
     if (!inbox.closed()) {
-      for (const request of inbox.approvals().filter(candidate => candidate.status === 'pending')) inbox.answer(request.id, false, 'core', HANDED_BACK_DENIED);
-      inbox.send(seq => claudeModeLine(seq, 'dontAsk'), { actor: 'core', kind: 'mode' });
+      for (const request of inbox.approvals().filter(candidate => candidate.status === 'pending')) inbox.answer(request.id, false, 'core', HANDED_BACK_DENIED, responderFor(record.engine));
+      if (!codex) inbox.send(seq => claudeModeLine(seq, 'dontAsk'), { actor: 'core', kind: 'mode' });
     }
     inbox.releaseTakeover();
-    inbox.close();
+    if (!codex || !codexBusy(inbox, readCodexState(record.controlDir))) inbox.close();
     return { head, commits, modified };
   }
 
@@ -428,11 +464,12 @@ export class DockerStageExecutor implements StageExecutor {
     return { available: true };
   }
 
-  /** 这次尝试的控制目录，输入仍开着时才给出；否则按 liveState 的原因拒绝 */
-  private async openInbox(stage: StageTask): Promise<AttemptInbox> {
+  /** 这次尝试的控制目录与执行记录，输入仍开着时才给出；否则按 liveState 的原因拒绝 */
+  private async openLive(stage: StageTask): Promise<{ inbox: AttemptInbox; record: AttemptRecord }> {
     const state = await this.liveState(stage);
     if (!state.available) throw new Error(state.reason ?? '这次执行不能补充消息');
-    return new AttemptInbox((await this.loadRecord(stage))!.controlDir!);
+    const record = (await this.loadRecord(stage))!;
+    return { inbox: new AttemptInbox(record.controlDir!), record };
   }
 
   async previousAccessToken(stage: StageTask): Promise<string | undefined> {
@@ -452,15 +489,18 @@ export class DockerStageExecutor implements StageExecutor {
     // 运行中输入：每一轮结束（成功或出错）时关闭 stdin，让 CLI 正常退出（之后再补充的输入不会送达，接口据此拒绝）；
     // 有人接管时（PC-07）不关闭，等人说话，交还时再关闭
     const inbox = record.controlDir ? new AttemptInbox(record.controlDir) : undefined;
-    const parser = logParser(record.engine, onEvent, inbox ? { onTurnEnd: () => { if (!inbox.takenOver()) inbox.close(); } } : undefined);
+    // Codex（app-server）：握手、发提示词与关闭输入由协议驱动按日志决定，只在空闲时关闭（关闭即退出）
+    const codex = inbox && record.engine === 'codex' ? new CodexDriver(inbox, record.controlDir!) : undefined;
+    const parser = logParser(record.engine, onEvent, inbox ? { onTurnEnd: () => { if (!codex && !inbox.takenOver()) inbox.close(); } } : undefined);
+    const respond = responderFor(record.engine);
     // 审批请求（PC-07 第三片）：记下来给接管的人看；没人接管时（例如交还那一刻刚交来的）按白名单立即拒绝。
-    // 核心重启后重读日志：已回答的不再回答，输入已关闭的也不再写
+    // Codex 交来的、Worker 用不到的请求不论是否接管都直接拒绝。核心重启后重读日志：已回答的不再回答，输入已关闭的也不再写
     const onApproval = (text: string) => {
-      const request = inbox && claudeApprovalRequest(text);
+      const request = inbox && (codex ? codexServerRequest(text, codex.fileChanges) : claudeApprovalRequest(text));
       if (!request) return;
       inbox.recordRequest(request);
-      if (inbox.takenOver()) return;
-      try { inbox.answer(request.id, false, 'core', UNATTENDED_DENIED); } catch { /* 已回答或输入已关闭 */ }
+      if (inbox.takenOver() && !request.unsupported) return;
+      try { inbox.answer(request.id, false, 'core', request.unsupported ? UNSUPPORTED_REQUEST : UNATTENDED_DENIED, respond); } catch { /* 已回答或输入已关闭 */ }
     };
 
     const proc = this.docker.followLogs(record.container);
@@ -475,6 +515,7 @@ export class DockerStageExecutor implements StageExecutor {
     stdout.on('line', line => {
       log.write(`${logLine('stdout', line)}\n`);
       onActivity?.();
+      if (codex?.line(line)) inbox!.close();
       parser.line('stdout', line);
       onApproval(line);
     });
@@ -490,7 +531,7 @@ export class DockerStageExecutor implements StageExecutor {
     if (signal.aborted) throw new Error(isShutdown(signal) ? '核心停机，已脱离容器' : '执行已中止');
 
     const exitCode = await this.docker.wait(record.container);
-    return this.finish(record, exitCode, parser.answer(), parser.cliError(), parser.interrupted());
+    return this.finish(record, exitCode, parser.answer(), parser.cliError() ?? codex?.fatal(), parser.interrupted());
   }
 
   /** 读取已退出容器的完整日志并得出结果（核心重启后回填用） */

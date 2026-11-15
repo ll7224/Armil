@@ -1,7 +1,8 @@
 // PC-07 核实用的假模型：同时提供 Anthropic Messages、OpenAI Responses、Gemini streamGenerateContent。
 // 每个请求的路径与正文追加到 /work/requests.jsonl，供核对 CLI 实际发出的上下文。
 // 规则：最后一条用户输入含 RUN-TOOL 且还没有工具结果时，要求执行一次 `sleep 6; echo slept`（给运行中输入留时间）；
-// 同时含 WRITE-A / WRITE-B 时改为往当前目录写 approved-a.txt / denied-b.txt（takeover-e2e 用来触发白名单外的审批）；
+// 同时含 WRITE-A / WRITE-B 时改为往当前目录写 approved-a.txt / denied-b.txt（takeover-e2e 用来触发白名单外的审批；
+// Codex 设了 ESCALATE_DIR 时改写到那个目录并要求越过沙箱，takeover-codex-e2e 用）；
 // 其余情况回复一句带请求序号的文本。DELAY_MS 让每个回复晚一些结束。
 const http = require('http'); const fs = require('fs');
 const LOG = process.env.LOG || '/work/requests.jsonl';
@@ -56,7 +57,11 @@ function responses(body, id, r) {
   sse('response.created', { response: { id: `r${id}` } });
   const tool = (body.tools || []).find(t => ['shell', 'exec_command', 'shell_command'].includes(t.name));
   if (wantTool && tool) {
-    const args = tool.name === 'exec_command' ? { cmd: CMD } : tool.name === 'shell_command' ? { command: CMD } : { command: ['bash', '-lc', CMD] };
+    // Codex：WRITE-A / WRITE-B 时往 ESCALATE_DIR（沙箱外）写文件并要求越过沙箱，审批策略 on-request 时会交给客户端
+    const escalate = process.env.ESCALATE_DIR && (has(last, 'WRITE-A') || has(last, 'WRITE-B'));
+    const cmd = escalate ? `echo x > ${process.env.ESCALATE_DIR}/${has(last, 'WRITE-A') ? 'approved-a' : 'denied-b'}.txt` : CMD;
+    const args = tool.name === 'exec_command' ? { cmd, ...(escalate ? { sandbox_permissions: 'require_escalated', justification: 'write outside the workspace' } : {}) }
+      : tool.name === 'shell_command' ? { command: cmd } : { command: ['bash', '-lc', cmd] };
     sse('response.output_item.done', { output_index: 0, item: { id: `fc${id}`, type: 'function_call', call_id: `call_${id}`, name: tool.name, arguments: JSON.stringify(args), status: 'completed' } });
   } else {
     sse('response.output_item.done', { output_index: 0, item: { id: `m${id}`, type: 'message', role: 'assistant', status: 'completed', content: [{ type: 'output_text', text: `ACK-${id}`, annotations: [] }] } });
