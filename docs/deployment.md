@@ -49,6 +49,10 @@ journalctl -u agent-os-core -f   # 首次启动会打印一次管理员令牌
 - `pnpm center:backup [--out <新目录> | --root <目录> --keep <份数>] [--with-data]`：数据库 `VACUUM INTO` 一致副本 + 完整性检查，写 `manifest.json`；`--with-data` 把执行资料（不含数据库与旧快照）打包，迁移时先停核心再用。备份文件 0600。
 - `pnpm center:migrate record | check-stopped | changes-since --at <时间>`：见下文。
 
+### Codex 的执行策略（2026-11-15 起须重建镜像）
+
+Codex 的沙箱总把 `.git` 设成只读，镜像里的 `/etc/codex/rules/agent-os.rules`（仓库里在 `docker/worker/codex/rules/`）放行 git 的暂存与提交。旧镜像没有这个文件时，Codex Worker 在开发阶段提交不了，阶段会以「没有任何提交」待人处理。拉取新代码后用 `pnpm center:worker-image` 重建镜像（远端机器也要重建）；核对：`docker run --rm --entrypoint cat agent-os-worker:latest /etc/codex/rules/agent-os.rules`。
+
 ### Worker 镜像里的 CLI 版本（排查用）
 
 Worker 镜像里的 Claude Code 与 Codex 没有固定版本（Dockerfile 里是 `latest`，2026-11-12 决定暂不固定），只有 Gemini CLI 固定。所以：

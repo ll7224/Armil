@@ -93,7 +93,21 @@ PC-07 要让人从偃师进入执行会话、接手后再交还协调器。动�
 - **一轮进行中关闭 stdin，Codex 立即退出（退出码 0），这一轮丢失**；这一点与 Claude Code 不同，Claude Code 会做完这一轮再退出。实现：只在空闲时关闭输入。交还时如果还有一轮在跑，就等它结束再关；核心重启后重放日志时，只有最新的一轮结束才可能关闭输入。
 - 用记录代理把 `HTTPS_PROXY` 指过去，`app-server` 握手加一轮执行没有任何外联（命令里带着 `-c otel.metrics_exporter="none"`）。
 
-端到端：`npx tsx scripts/probes/pc07/takeover-codex-e2e.ts`。它用真实的 `DockerStageExecutor`，加上临时挂进去的转发进程和镜像里的 Codex，10 项核对全部通过。接着会话（`thread/resume`）还没有接进执行器。
+端到端：`npx tsx scripts/probes/pc07/takeover-codex-e2e.ts`。它用真实的 `DockerStageExecutor`，加上临时挂进去的转发进程和镜像里的 Codex，核对全部通过。接着会话（2026-11-15 第二步）：续接的尝试在新容器、新 worktree 里以 `thread/resume` 接上被续接那次的线程，线程 id 不变，回复照样给出线程 id，所以可以一直接下去；端到端里续接后的模型请求带着上一次的对话与命令结果，共 14 项核对全部通过。
+
+## Codex 提交不了：沙箱把 .git 设成只读（2026-11-15）
+
+Codex 接管的第一次真实验收（gpt-6.1-terra）里，代码按要求写好、测试也通过了，但没能提交。Codex 自己报告：「工作树对应的 Git 元数据目录是只读的，无法创建 `index.lock`」。在 Worker 镜像里用假模型核实（Codex 0.166.0）：
+
+- `workspace-write` 沙箱总把 `.git` 设成只读。普通仓库（`.git` 就在工作目录里）和 worktree（git 目录在裸镜像里）都一样。启动参数 `-c sandbox_workspace_write.writable_roots=[<裸镜像>]` 不管用，每轮的 `sandboxPolicy.writableRoots` 也不管用。所以无人值守（审批策略 `never`）的 Codex 从来就没法提交，之前没发现是因为 Agent 全是 Claude Code。
+- Codex 的执行策略（`prefix_rule(pattern = ["git", "commit"], decision = "allow")`）放在 `~/.codex/rules/` 或系统级 `/etc/codex/rules/` 都生效。命中的命令越过 Codex 沙箱执行，`app-server` 与 `exec` 下都能提交。不在规则里的命令（往工作区外写文件）仍被沙箱挡住。
+- 一条命令里每一段都命中才越过沙箱：`git add -A && git commit -m x` 可以，`git add -A && git commit -m x && echo done` 不行（整条留在沙箱里）。夹带命令替换的写法 `git commit -m "$(touch …)"` 也不放行。
+
+做法：镜像里放系统级规则 `docker/worker/codex/rules/agent-os.rules`，只放行 `git add / commit / rm / mv`，以及常和它们写在一起的只读查询 `status / diff / log / show / rev-parse`。放行的命令仍在容器里执行，与 Claude Code 白名单里的 `Bash(git:*)` 是同一条边界；不改用 `externalSandbox`。
+
+第二次真实验收里，Codex 把 `npm test && git diff --check && git status --short && git add src test && git commit …` 写成了一整条命令，打头的 `npm test` 不在规则里，整条留在沙箱里，于是用 `agent-os-escalate` 申请提交。规则没有为此放宽到 `npm test`（它会执行仓库里的任意脚本）；改为在要提交的阶段，给 Codex 的提示词另加一条约定（`worker-command.ts` 的 `CODEX_COMMIT_NOTE`）：提交时单独写一条只含 git 的命令。
+
+第三次真实验收（`scripts/acceptance/takeover-codex.ts --live --project sandbox-a`，gpt-6.1-terra，Codex 0.166.0）16 项全部通过。Codex 在第一轮无人值守时就自己提交了。补充要求并入当前一轮并落实到代码里（`/echo?text=hi` 返回 `echo: hi`）。接管后，越过沙箱的两条命令一拒一允，都生效。打断后直接交还，阶段转为待人处理。经接口接着会话，在新容器、新 worktree 里接上同一个线程，没有重发任务提示词，收尾后交还完成。断网容器里 `npm test` 通过，缺 `text` 时返回 400。这一次 13 次模型调用，按官方价折算约 $0.03。
 
 ## 没有核实的
 

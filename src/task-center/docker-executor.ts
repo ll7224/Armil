@@ -13,7 +13,7 @@
 import { randomUUID } from 'node:crypto';
 import { createWriteStream, existsSync, mkdirSync, realpathSync } from 'node:fs';
 import { AttemptInbox, approvalDetail, CLAUDE_HOME_MOUNT, claudeApprovalLine, claudeApprovalRequest, claudeInterruptLine, claudeModeLine, claudeSessionExists, claudeUserLine, CONTROL_MOUNT, TurnTracker, type ApprovalResponder, type ApprovalView } from './live-input.js';
-import { CODEX_HOME_MOUNT, codexApprovalLine, codexBusy, CodexDriver, codexHandshake, codexInterrupt, codexSendText, codexServerRequest, codexTurnSignal, readCodexState, saveCodexPrompt } from './codex-live.js';
+import { CODEX_HOME_MOUNT, codexApprovalLine, codexBusy, CodexDriver, codexHandshake, codexInterrupt, codexSendText, codexServerRequest, codexSessionExists, codexTurnSignal, readCodexState, saveCodexPrompt } from './codex-live.js';
 import { mkdir, readFile, writeFile } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 import { createInterface } from 'node:readline';
@@ -38,7 +38,7 @@ import {
 } from './executor.js';
 import { GitWorkspaces, type AttemptWorkspace, type WorktreeCommit } from './git-workspace.js';
 import type { StageTask, TakeoverSnapshot } from './store.js';
-import { READ_ONLY_WORKER_PROMPT_SUFFIX, VERIFY_WORKER_PROMPT_SUFFIX, WORKER_PROMPT_SUFFIX, workerCommand, workerEnv } from './worker-command.js';
+import { CODEX_COMMIT_NOTE, READ_ONLY_WORKER_PROMPT_SUFFIX, VERIFY_WORKER_PROMPT_SUFFIX, WORKER_PROMPT_SUFFIX, workerCommand, workerEnv } from './worker-command.js';
 
 /** 审批被拒绝时交给 Agent 的说明（PC-07 第三片）：接管的人拒绝、交还时还在等、没人接管 */
 const PERSON_DENIED = '接管的人拒绝了这一步。请换个做法，或停下来说明你需要什么。';
@@ -162,7 +162,9 @@ export function workerLaunch(execution: StageExecution, worker: TaskCenterConfig
   // 产品阶段只读：不提交改动，方案与澄清由核心从输出中解析；开发任务的测试阶段只检验、不修改
   const suffix = stage.stageKey === 'product' ? READ_ONLY_WORKER_PROMPT_SUFFIX
     : isVerifyingStage(stage, workItem) ? VERIFY_WORKER_PROMPT_SUFFIX : WORKER_PROMPT_SUFFIX;
-  const prompt = stagePrompt(workItem, stage, agent, execution.approvals, execution.briefing) + suffix;
+  // 要提交的阶段里，Codex 另有一条提交约定（见 CODEX_COMMIT_NOTE）
+  const commitNote = agent.engine === 'codex' && suffix === WORKER_PROMPT_SUFFIX ? `\n${CODEX_COMMIT_NOTE}` : '';
+  const prompt = stagePrompt(workItem, stage, agent, execution.approvals, execution.briefing) + suffix + commitNote;
   return { env, command: commandFor(agent, prompt, worker, env.OPENAI_BASE_URL, live, session), prompt };
 }
 
@@ -251,11 +253,12 @@ export class DockerStageExecutor implements StageExecutor {
     // 先校验能否组装命令（缺模型代理等），再准备 worktree
     // 运行中输入（PC-07）：配置打开时的 Claude Code 与 Codex
     const live = this.options.worker.liveInput && liveEngine(agent.engine);
-    if (stage.resumedFrom && agent.engine !== 'claude-code') throw new Error('接着会话目前只支持 Claude Code');
-    // 会话（PC-07 第五片）：新会话由核心预先指定 id；接着会话时沿用被续接那次的 id，用 --resume 启动
+    // 会话（PC-07 第五片）：Claude Code 的新会话由核心预先指定 id，接着会话时沿用被续接那次的 id，用 --resume 启动；
+    // Codex 的线程 id 由 app-server 给出、记在被续接那次的控制目录里，接着会话时以 thread/resume 接上（第六片）
     if (stage.resumedFrom && !live) throw new Error('核心没有打开运行中输入（worker.liveInput），不能接着会话');
     const resumed = stage.resumedFrom ? await this.loadRecord({ id: stage.id, attempts: stage.resumedFrom }) : undefined;
-    if (stage.resumedFrom && !resumed?.sessionId) throw new Error(`找不到第 ${stage.resumedFrom} 次执行的会话记录，不能接着这次会话`);
+    const resumedThread = agent.engine === 'codex' && resumed?.controlDir ? readCodexState(resumed.controlDir).threadId : undefined;
+    if (stage.resumedFrom && !(agent.engine === 'codex' ? resumedThread : resumed?.sessionId)) throw new Error(`找不到第 ${stage.resumedFrom} 次执行的会话记录，不能接着这次会话`);
     const session = live && agent.engine === 'claude-code' ? { id: resumed?.sessionId ?? randomUUID(), resume: Boolean(resumed) } : undefined;
     const { env, command, prompt } = workerLaunch(execution, this.options.worker, this.options.worker.gatewayName, this.commandFor, live, session);
     const key = attemptKey(stage);
@@ -273,11 +276,14 @@ export class DockerStageExecutor implements StageExecutor {
       ...(modelAccess!.connection ? { connection: modelAccess!.connection } : {}),
     };
     if (live && agent.engine === 'codex') {
-      // Codex（app-server）：先握手、开线程，拿到线程 id 后由 CodexDriver 以 turn/start 发出任务提示词
+      // Codex（app-server）：先握手、开线程，拿到线程 id 后由 CodexDriver 以 turn/start 发出任务提示词。
+      // 接着会话：上下文都在线程里，不发任务提示词；一开始就由申请人接管，在新的 worktree 里接上线程，等人说话
       const controlDir = join(this.options.dataDir, 'control', key);
       const inbox = new AttemptInbox(controlDir);
-      saveCodexPrompt(controlDir, prompt);
-      codexHandshake(inbox, { cwd: workspace.worktree, sandbox: this.options.worker.codexSandbox, approvalPolicy: 'never' });
+      if (resumedThread) inbox.markTakenOver(stage.takeover?.by ?? 'admin');
+      else saveCodexPrompt(controlDir, prompt);
+      codexHandshake(inbox, { cwd: workspace.worktree, sandbox: this.options.worker.codexSandbox,
+        approvalPolicy: resumedThread ? 'on-request' : 'never', ...(resumedThread ? { resume: resumedThread } : {}) });
       record.controlDir = realpathSync(controlDir);
       // 会话目录按工作项一份（记录含工具输出，只给当前用户），随 worktree 一起按保留期清理
       const codexHome = join(this.options.dataDir, 'sessions', workItem.id, 'codex');
@@ -453,14 +459,22 @@ export class DockerStageExecutor implements StageExecutor {
   }
 
   /**
-   * 能否接着这次尝试的会话（PC-07 第五片）：本机执行、打开运行中输入时的 Claude Code 才保存会话，
+   * 能否接着这次尝试的会话（PC-07 第五、六片）：本机执行、打开运行中输入时的 Claude Code 与 Codex 才保存会话，
    * 且会话记录还没被清理。阶段是否受阻、能否重试由调用方另行核对。
    */
   async resumeState(stage: StageTask): Promise<{ available: boolean; reason?: string }> {
     if (!this.options.worker.liveInput) return { available: false, reason: '核心没有打开运行中输入（worker.liveInput），没有保存会话' };
     const record = await this.loadRecord(stage);
-    if (!record?.sessionId || !record.claudeHome) return { available: false, reason: '这次执行没有保存会话（只有本机执行、打开运行中输入的 Claude Code 才保存）' };
-    if (!claudeSessionExists(record.claudeHome, record.sessionId)) return { available: false, reason: '会话记录已清理或没有写出，不能接着这次会话；可以重试' };
+    const unsaved = { available: false, reason: '这次执行没有保存会话（只有本机执行、打开运行中输入的 Claude Code 与 Codex 才保存）' };
+    const cleaned = { available: false, reason: '会话记录已清理或没有写出，不能接着这次会话；可以重试' };
+    if (record?.engine === 'codex') {
+      // 线程 id 在 thread/start（或上一次 thread/resume）的回复里，跟随日志时记进控制目录
+      const threadId = record.controlDir ? readCodexState(record.controlDir).threadId : undefined;
+      if (!record.codexHome || !threadId) return unsaved;
+      return codexSessionExists(record.codexHome, threadId) ? { available: true } : cleaned;
+    }
+    if (!record?.sessionId || !record.claudeHome) return unsaved;
+    if (!claudeSessionExists(record.claudeHome, record.sessionId)) return cleaned;
     return { available: true };
   }
 
