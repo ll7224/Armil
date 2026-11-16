@@ -2,11 +2,11 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { EventEmitter } from 'node:events';
 import { PassThrough } from 'node:stream';
-import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { AttemptInbox, CONTROL_MOUNT } from '../src/task-center/live-input.ts';
-import { CODEX_HOME_MOUNT, codexApprovalLine, CodexDriver, codexServerRequest, readCodexState } from '../src/task-center/codex-live.ts';
+import { CODEX_HOME_MOUNT, codexApprovalLine, CodexDriver, codexServerRequest, codexSessionExists, readCodexState } from '../src/task-center/codex-live.ts';
 import { workerCommand } from '../src/task-center/worker-command.ts';
 import { DockerStageExecutor, logParser } from '../src/task-center/docker-executor.ts';
 import { parseActivity } from '../src/task-center/activity.ts';
@@ -140,6 +140,7 @@ test('Docker executor (Codex): handshake, prompt after the thread starts, steer 
   const prompt = line(control, 4);
   assert.deepEqual([prompt.method, prompt.params.threadId, prompt.params.approvalPolicy], ['turn/start', THREAD, 'never']);
   assert.match(prompt.params.input[0].text, /给 \/echo 加 HEAD/);
+  assert.match(prompt.params.input[0].text, /单独运行一条只含 git 的命令/, 'Codex is told to commit with a git-only command');
   docker.emit(out.turnReply(4, 't1'));
   docker.emit(out.turnStarted('t1'));
   await stateAt(control, state => state.turnId === 't1');
@@ -247,4 +248,74 @@ test('Docker executor (Codex): a thread that cannot start fails the attempt with
   await fileAt(control, 'inbox/close');
   docker.finish();
   await assert.rejects(running, /Codex 没能开始会话：model provider unavailable/);
+});
+
+test('codexSessionExists finds the rollout file of the thread under the dated session folders', t => {
+  const home = mkdtempSync(join(tmpdir(), 'codex-home-'));
+  t.after(() => rmSync(home, { recursive: true, force: true }));
+  assert.equal(codexSessionExists(home, THREAD), false);
+  const day = join(home, 'sessions', '2026', '11', '15');
+  mkdirSync(day, { recursive: true });
+  writeFileSync(join(day, 'rollout-2026-11-15T09-31-08-other-thread.jsonl'), '{}\n');
+  assert.equal(codexSessionExists(home, THREAD), false);
+  writeFileSync(join(day, `rollout-2026-11-15T09-31-08-${THREAD}.jsonl`), '{}\n');
+  assert.equal(codexSessionExists(home, THREAD), true);
+});
+
+test('Docker executor (Codex): resuming reconnects the saved thread in the new worktree, already taken over, without the task prompt', async t => {
+  const { docker, executor, stage, execution } = setup(t);
+  // 第 1 次：拿到线程 id，正常结束
+  const first = executor.run(execution);
+  const control1 = await controlOf(docker);
+  docker.emit(out.threadReply(3));
+  await seqAt(control1, 4);
+  docker.emit(out.turnReply(4, 't1'));
+  docker.emit(out.turnStarted('t1'));
+  docker.emit(out.turnCompleted('t1'));
+  await fileAt(control1, 'inbox/close');
+  docker.finish();
+  await first;
+  assert.deepEqual(await executor.resumeState(stage), { available: false, reason: '会话记录已清理或没有写出，不能接着这次会话；可以重试' }, 'Codex writes the rollout file; without it there is nothing to resume');
+  const home = docker.runs[0].mounts.find(m => m.container === CODEX_HOME_MOUNT).host;
+  mkdirSync(join(home, 'sessions', '2026', '11', '15'), { recursive: true });
+  writeFileSync(join(home, 'sessions', '2026', '11', '15', `rollout-x-${THREAD}.jsonl`), '{}\n');
+  assert.deepEqual(await executor.resumeState(stage), { available: true });
+
+  // 第 2 次：接着第 1 次的线程
+  const proc2 = Object.assign(new EventEmitter(), { stdout: new PassThrough(), stderr: new PassThrough(), kill() {} });
+  docker.followLogs = () => proc2;
+  const second = { ...stage, attempts: 2, resumedFrom: 1, takeover: { by: 'admin', at: new Date().toISOString() } };
+  const resumed = executor.run({ ...execution, stage: second });
+  await until(() => docker.runs[1], '第 2 次 docker run');
+  const spec = docker.runs[1];
+  const control2 = spec.mounts.find(m => m.container === CONTROL_MOUNT).host;
+  assert.equal(spec.mounts.find(m => m.container === CODEX_HOME_MOUNT).host, home, 'the same work item session directory');
+  const resume = line(control2, 3);
+  assert.deepEqual([resume.method, resume.params.threadId, resume.params.approvalPolicy], ['thread/resume', THREAD, 'on-request']);
+  assert.ok(existsSync(join(control2, 'takeover.json')), 'starts taken over');
+  proc2.stdout.write(`${JSON.stringify(out.threadReply(3))}\n`);
+  await stateAt(control2, state => state.threadId === THREAD);
+  assert.equal(new AttemptInbox(control2).lastSeq(), 3, 'no task prompt: the context is in the thread, the person speaks first');
+  assert.equal(await executor.sendInput(second, '接着做', 'admin'), 4);
+  assert.deepEqual([line(control2, 4).method, line(control2, 4).params.approvalPolicy], ['turn/start', 'on-request']);
+  proc2.stdout.write(`${JSON.stringify(out.turnReply(4, 't2'))}\n${JSON.stringify(out.turnStarted('t2'))}\n${JSON.stringify(out.turnCompleted('t2'))}\n`);
+  await stateAt(control2, state => state.settledStartSeq === 4);
+  assert.ok(!existsSync(join(control2, 'inbox', 'close')), 'a turn ending does not close input while held');
+  assert.deepEqual(await executor.resumeState(second), { available: true }, 'the resumed attempt can be resumed again: the thread id is recorded again');
+  await executor.handBack(second);
+  assert.ok(existsSync(join(control2, 'inbox', 'close')));
+  proc2.stdout.end(); proc2.stderr.end(); setImmediate(() => proc2.emit('close'));
+  assert.equal((await resumed).needsAttention, undefined);
+});
+
+test('the Codex exec policy in the Worker image only lets git staging, commits and read-only queries past the sandbox', () => {
+  const rules = readFileSync(new URL('../docker/worker/codex/rules/agent-os.rules', import.meta.url), 'utf8');
+  const patterns = [...rules.matchAll(/^prefix_rule\(pattern = (\[[^\]]*\]), decision = "(\w+)"\)$/gm)].map(([, pattern, decision]) => [JSON.parse(pattern), decision]);
+  const ruleLines = rules.split('\n').filter(line => line.trim() && !line.startsWith('#'));
+  assert.equal(patterns.length, ruleLines.length, 'every rule line is a plain prefix_rule');
+  assert.deepEqual(patterns.map(([pattern]) => pattern.join(' ')).sort(),
+    ['git add', 'git commit', 'git diff', 'git log', 'git mv', 'git rev-parse', 'git rm', 'git show', 'git status']);
+  assert.ok(patterns.every(([, decision]) => decision === 'allow'));
+  const dockerfile = readFileSync(new URL('../docker/worker/Dockerfile', import.meta.url), 'utf8');
+  assert.match(dockerfile, /^COPY codex\/ \/etc\/codex\/$/m, 'installed as the system-level policy');
 });

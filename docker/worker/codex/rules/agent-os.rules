@@ -1,0 +1,16 @@
+# Codex Worker 的执行策略（系统级，镜像里放在 /etc/codex/rules/）。
+# Codex 的 workspace-write 沙箱总把 .git 设成只读（普通仓库与 worktree 都一样，可写目录也放不开），
+# 不放行时无人值守的 Codex 无法提交。这里只放行改动暂存区与提交所需的 git 子命令（以及只读的查询）：命中的命令越过 Codex 沙箱、
+# 仍在容器里执行（与 Claude Code 白名单的 Bash(git:*) 同一边界）；整条命令里每一段都命中才放行，
+# 夹带其他命令（包括 $(…) 命令替换）的照旧在沙箱里执行。核实见 docs/superpowers/specs/2026-11-11-pc07-cli-takeover-verification.md。
+prefix_rule(pattern = ["git", "add"], decision = "allow")
+prefix_rule(pattern = ["git", "commit"], decision = "allow")
+prefix_rule(pattern = ["git", "rm"], decision = "allow")
+prefix_rule(pattern = ["git", "mv"], decision = "allow")
+# 只读的查询也放行：模型常把它们与提交写在同一条命令里（git status && git add … && git commit …），
+# 有一段不命中整条就留在沙箱里、提交失败
+prefix_rule(pattern = ["git", "status"], decision = "allow")
+prefix_rule(pattern = ["git", "diff"], decision = "allow")
+prefix_rule(pattern = ["git", "log"], decision = "allow")
+prefix_rule(pattern = ["git", "show"], decision = "allow")
+prefix_rule(pattern = ["git", "rev-parse"], decision = "allow")

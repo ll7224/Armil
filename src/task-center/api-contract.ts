@@ -1099,7 +1099,7 @@ export function buildOpenApiDocument(version: string): Record<string, unknown> {
       ...Object.fromEntries(['retry', 'stop', 'resume'].map(action => [`/api/v1/work-items/{id}/${action}`, {
         post: {
           summary: action === 'retry' ? '重试当前受阻阶段（新尝试，保留历史与审批）'
-            : action === 'resume' ? '接着这次执行的 Claude Code 会话重新执行（PC-07 第五片）：校验同重试，沿用原来的 Agent、只在本机执行，认领即由你直接接管；会话记录要还在'
+            : action === 'resume' ? '接着这次执行的 Claude Code / Codex 会话重新执行（PC-07 第五、六片）：校验同重试，沿用原来的 Agent、只在本机执行，认领即由你直接接管；会话记录要还在'
             : '停止受阻工作项（不撤销已发生的外部操作）',
           parameters: [{ name: 'id', in: 'path', required: true, schema: { type: 'string' } }],
           requestBody: { required: true, ...json('WorkItemControl') },

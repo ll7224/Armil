@@ -22,6 +22,11 @@ COPY gemini/ /etc/gemini-cli/
 RUN chmod 755 /etc/gemini-cli /etc/gemini-cli/policies \
   && chmod 644 /etc/gemini-cli/settings.json /etc/gemini-cli/policies/agent-os.toml
 
+# Codex 的系统级执行策略：只放行 git add / commit / rm / mv 越过 Codex 沙箱（沙箱总把 .git 设成只读，不放行就提交不了），
+# 其余命令照旧在沙箱里；由 root 所有、他人不可写，仓库与 Agent 都改不了
+COPY codex/ /etc/codex/
+RUN chmod 755 /etc/codex /etc/codex/rules && chmod 644 /etc/codex/rules/agent-os.rules
+
 # 越界申请命令：Agent 需要白名单外的网络或其他越界操作时调用
 COPY --chmod=755 agent-os-escalate /usr/local/bin/agent-os-escalate
 

@@ -24,6 +24,12 @@ export const WORKER_PROMPT_SUFFIX = [
   '- 最后用一两句话总结结果。',
 ].join('\n');
 
+/**
+ * Codex 提交的补充约定：Codex 的沙箱把 .git 设成只读，镜像的执行策略只放行纯 git 命令（docker/worker/codex/rules/agent-os.rules）。
+ * 一条命令里夹带 npm test 等其他命令时整条留在沙箱里、提交失败（2026-11-15 真实验收里遇到），所以要求单独提交。
+ */
+export const CODEX_COMMIT_NOTE = '- 提交时单独运行一条只含 git 的命令（例如 git add -A && git commit -m "说明"），不要和 npm test 等其他命令连在同一条命令里：只有纯 git 命令才能写入仓库的 git 目录。';
+
 /** 只读阶段（产品分析）的 Worker 约定：可以阅读与运行只读命令，但不修改、不提交 */
 export const READ_ONLY_WORKER_PROMPT_SUFFIX = [
   '',

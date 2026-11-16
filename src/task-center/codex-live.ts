@@ -14,7 +14,7 @@
  * JSON-RPC 请求 id 取输入序号，核心重启前后不撞号；回复按 id 对回 inbox 里的那一条。
  * 状态都能从日志与控制目录得出：核心重启后重放日志，结论相同。核实见 docs/superpowers/specs/2026-11-11-pc07-cli-takeover-verification.md。
  */
-import { readFileSync, renameSync, writeFileSync } from 'node:fs';
+import { existsSync, readdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import type { ApprovalRequest, AttemptInbox, InboxEntry, TurnSignal } from './live-input.js';
 
@@ -32,6 +32,20 @@ export function codexRequestLine(seq: number, method: string, params: Record<str
 /** 用户消息的输入项 */
 function textInput(text: string): Array<{ type: 'text'; text: string }> {
   return [{ type: 'text', text }];
+}
+
+/**
+ * 会话记录是否还在：Codex 存在 sessions/<日期>/rollout-…-<线程 id>.jsonl。
+ * 接上后在新的工作目录里也能 thread/resume（2026-11-11 原型核实），续接后仍写回同一个线程。
+ */
+export function codexSessionExists(codexHome: string, threadId: string): boolean {
+  const walk = (dir: string): boolean => {
+    if (!existsSync(dir)) return false;
+    return readdirSync(dir, { withFileTypes: true }).some(entry => entry.isDirectory()
+      ? walk(join(dir, entry.name))
+      : entry.name.startsWith('rollout-') && entry.name.endsWith(`-${threadId}.jsonl`));
+  };
+  return walk(join(codexHome, 'sessions'));
 }
 
 /** 审批策略：无人值守 never（不会来问），接管的人开的轮 on-request（越过沙箱时问人） */

@@ -1,7 +1,8 @@
 // PC-07（#148）Codex 接管的端到端核实：真实的 DockerStageExecutor + 仓库里的 agent-os-relay + Worker 镜像里的 Codex（app-server），
-// 断网、容器内假模型（fake-model.js）。不调用真实模型、不需要重建镜像（转发进程临时挂进去）。依次核对：
-// 无人接管时补充的消息并入这一轮、要求越过沙箱的命令不来问也不执行；接管后一轮结束不关闭输入；
-// 接管的人开的轮里越过沙箱的命令交给人审批，允许 / 拒绝生效；打断这一步；在一轮执行中交还，等它结束后才关闭输入、正常结束。
+// 断网、容器内假模型（fake-model.js）。不调用真实模型、不需要重建镜像（转发进程与 Codex 的执行策略临时挂进去）。依次核对：
+// 无人接管时能提交（执行策略放行 git）、补充的消息并入这一轮、要求越过沙箱的命令不来问也不执行；接管后一轮结束不关闭输入；
+// 接管的人开的轮里越过沙箱的命令交给人审批，允许 / 拒绝生效；打断这一步；在一轮执行中交还，等它结束后才关闭输入、正常结束；
+// 新容器、新 worktree 里以 thread/resume 接着这次会话（第六片），一开始就是接管，模型请求带着上一次的内容。
 // CLI 升级后与 run.sh 一起重跑。用法（仓库根目录）：npx tsx scripts/probes/pc07/takeover-codex-e2e.ts [镜像]
 import { execFileSync } from 'node:child_process';
 import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
@@ -28,6 +29,10 @@ execFileSync('chmod', ['777', escalate]);
 copyFileSync(join(here, 'fake-model.js'), join(probe, 'fake-model.js'));
 copyFileSync(join(here, '..', '..', '..', 'docker', 'worker', 'agent-os-relay'), join(probe, 'agent-os-relay'));
 execFileSync('chmod', ['755', join(probe, 'agent-os-relay')]);
+/** Codex 的执行策略（镜像里在 /etc/codex/rules）：复制仓库里的这份挂进去，镜像没重建时也是新规则 */
+const rules = join(probe, 'codex-rules');
+mkdirSync(rules);
+copyFileSync(join(here, '..', '..', '..', 'docker', 'worker', 'codex', 'rules', 'agent-os.rules'), join(rules, 'agent-os.rules'));
 
 /** 真实 Docker，只改几处：断网、容器内起假模型、挂上转发进程与沙箱外的目录 */
 class ProbeDocker extends DockerCli {
@@ -35,8 +40,12 @@ class ProbeDocker extends DockerCli {
     // 模型提供方指向容器内的假模型
     const command = spec.command.map(arg => arg.replace(/base_url="[^"]*"/, 'base_url="http://127.0.0.1:9001/v1"'));
     return super.runDetached({ ...spec, network: 'none',
-      mounts: [...spec.mounts, { host: probe, container: '/probe' }, { host: escalate, container: '/escalate' }, { host: join(probe, 'agent-os-relay'), container: '/usr/local/bin/agent-os-relay' }],
-      env: { ...spec.env, LOG: `/probe/requests-${spec.name}.jsonl`, TOOL_CMD: 'sleep 5', ESCALATE_DIR: '/escalate' },
+      mounts: [...spec.mounts, { host: probe, container: '/probe' }, { host: escalate, container: '/escalate' }, { host: join(probe, 'agent-os-relay'), container: '/usr/local/bin/agent-os-relay' },
+        { host: rules, container: '/etc/codex/rules' }],
+      // 名字里带 commit 的尝试让假模型提交一次，其余跑 sleep
+      env: { ...spec.env, LOG: `/probe/requests-${spec.name}.jsonl`, ESCALATE_DIR: '/escalate',
+        // 每一段都是放行的 git 子命令才越过沙箱；夹带别的命令（例如先 echo 改文件）整条仍在沙箱里
+        TOOL_CMD: spec.name.includes('commit') ? 'git add -A && git commit -q --allow-empty -m probe-commit' : 'sleep 5' },
       command: ['sh', '-c', 'node /probe/fake-model.js >/dev/null 2>&1 & sleep 1; exec "$@"', 'sh', ...command] });
   }
 }
@@ -87,6 +96,13 @@ const commandRunning = (logPath: string, n = 1) => until('命令开始', () => e
 
 console.log(`镜像 ${image}；中间文件在 ${root}`);
 console.log(execFileSync('docker', ['run', '--rm', '--entrypoint', 'codex', image, '--version']).toString().trim());
+
+// 0. 无人接管时能提交：Codex 沙箱把 .git 设成只读，执行策略只放行 git add / commit 等
+{
+  const { running } = await attempt('unattended-commit', 'RUN-TOOL COMMIT');
+  const result = await running;
+  check('无人接管：git add && git commit 提交成功（执行策略放行）', /probe-commit/.test(result.output));
+}
 
 // 1. 无人接管：执行中补充的消息并入这一轮；要求越过沙箱的写入不来问（never），也没有写出
 {
@@ -145,6 +161,24 @@ const result = await running;
 const log = readFileSync(logPath, 'utf8');
 check('交还后这一轮做完才结束（不是失败、不是待人处理）', !result.needsAttention && count(log, m => m.method === 'turn/completed' && m.params?.turn?.status === 'completed') === 4);
 check('活动里有「你打断了这一步」', parseActivity('codex', log).some(step => step.kind === 'interrupted'));
+
+// 7. 接着这次会话：新容器、新 worktree，以 thread/resume 接上第 1 次的线程，一开始就是接管
+check('第 1 次执行的会话已保存，可以接着', (await executor.resumeState(stage)).available);
+const resumedStage = { ...stage, attempts: 2, resumedFrom: 1, takeover: { by: 'admin', at: new Date().toISOString() } } as StageTask;
+const resumedRun = executor.run({ workItem: { id: 'takeover', projectId: 'p', template: 'development', title: 'takeover', goal: 'RUN-TOOL SLEEP' }, stage: resumedStage, agent,
+  project: { id: 'p', workspaceDir: repo, baseRef: 'HEAD' }, signal: new AbortController().signal, modelAccess: access } as unknown as StageExecution);
+const resumedFile = join(dataDir, 'attempts', 'takeover', 'attempt-2.json');
+const resumedRecord = await until('续接的尝试记录', () => existsSync(resumedFile) && JSON.parse(readFileSync(resumedFile, 'utf8')) as { controlDir: string; logPath: string; container: string });
+const threadOf = (dir: string) => { try { return JSON.parse(readFileSync(join(dir, 'codex.json'), 'utf8')).threadId as string | undefined; } catch { return undefined; } };
+await until('续接的线程接上', () => threadOf(resumedRecord.controlDir));
+check('续接沿用同一个线程', threadOf(resumedRecord.controlDir) === threadOf(controlDir));
+await executor.sendInput(resumedStage, 'CONTINUE-CHECK 接着上次的做', 'admin');
+const resumedRequest = await until('续接后的模型请求', () => requestsOf(resumedRecord.container).split('\n').find(line => line.includes('CONTINUE-CHECK')));
+check('续接后发给模型的请求带着上一次会话的内容', resumedRequest.includes('RUN-TOOL SLEEP 收尾') && resumedRequest.includes('approved-a.txt'));
+await until('续接的这一轮结束', () => existsSync(resumedRecord.logPath) && count(readFileSync(resumedRecord.logPath, 'utf8'), m => m.method === 'turn/completed') >= 1);
+await executor.handBack(resumedStage);
+const resumedResult = await resumedRun;
+check('续接的这次交还后正常结束', !resumedResult.needsAttention);
 
 console.log(checks.every(([, ok]) => ok) ? '\n全部通过' : '\n有未通过的核对');
 process.exitCode = checks.every(([, ok]) => ok) ? 0 : 1;
