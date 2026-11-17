@@ -7,6 +7,9 @@ set -euo pipefail
 IMAGE="${1:-agent-os-worker:latest}"
 HERE="$(cd "$(dirname "$0")" && pwd)"
 SECCOMP="$(cd "$HERE/../../.." && pwd)/docker/worker/seccomp-codex.json"
+# 启用 AppArmor 的 Linux 上，Codex 要用专用规则 agent-os-codex（#170，安装见 docs/deployment.md）
+SECURITY=(--security-opt "seccomp=$SECCOMP")
+if docker info --format '{{json .SecurityOptions}}' | grep -q 'name=apparmor'; then SECURITY+=(--security-opt apparmor=agent-os-codex); fi
 WORK="$(mktemp -d /tmp/pc07-probe.XXXXXX)"
 mkdir -p "$WORK/work" "$WORK/home" "$WORK/fresh"
 chmod -R 777 "$WORK"
@@ -16,7 +19,7 @@ docker run --rm --entrypoint sh "$IMAGE" -c 'claude --version; codex --version; 
 # 每个实验一个新容器：断网、假模型在容器内 127.0.0.1:9001；HOME 可选持久目录（home）或全新目录（fresh）
 probe() {
   local home="$1" script="$2"; shift 2
-  docker run --rm --network none --security-opt "seccomp=$SECCOMP" -v "$HERE":/probe:ro -v "$WORK/work":/work -v "$WORK/$home":/home/node \
+  docker run --rm --network none "${SECURITY[@]}" -v "$HERE":/probe:ro -v "$WORK/work":/work -v "$WORK/$home":/home/node \
     -e ANTHROPIC_BASE_URL=http://127.0.0.1:9001 -e ANTHROPIC_API_KEY=x -e CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1 -e DISABLE_AUTOUPDATER=1 \
     -e OPENAI_API_KEY=x -e GEMINI_API_KEY=x -e GOOGLE_GEMINI_BASE_URL=http://127.0.0.1:9001 -e AGENT_OS_GEMINI_MODEL=gemini-test -e AGENT_OS_GEMINI_SMALL_MODEL=gemini-test \
     "$@" --entrypoint sh "$IMAGE" -c "mkdir -p /work/repo && cd /work/repo && git init -q . 2>/dev/null; $script" 2>&1 | grep -v unrecognized_model || true

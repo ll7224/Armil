@@ -56,7 +56,7 @@ export interface RemoteContainerSpec {
   command: string[];
   memory: string;
   cpus: string;
-  /** Codex Worker 需要放行 bwrap 的 seccomp 规则（守护进程用自己仓库里的同一份文件） */
+  /** Codex Worker 需要放行 bwrap 的 seccomp 规则，AppArmor 主机上另加专用规则（守护进程用自己仓库里的同一份文件、按自己的 Docker 判断） */
   codexSeccomp: boolean;
   labels: Record<string, string>;
 }

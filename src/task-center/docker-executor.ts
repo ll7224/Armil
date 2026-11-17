@@ -64,6 +64,21 @@ function responderFor(engine: AgentEngine): ApprovalResponder {
  */
 export const CODEX_SECCOMP_PROFILE = fileURLToPath(new URL('../../docker/worker/seccomp-codex.json', import.meta.url));
 
+/**
+ * Codex Worker 的 AppArmor 规则名（#170）：启用 AppArmor 的 Linux 上容器默认套 docker-default，
+ * 它的 `deny mount,` 让 bwrap 搭不起沙箱。规则文件在仓库 docker/worker/apparmor-codex，由管理员装进宿主机。
+ */
+export const CODEX_APPARMOR_PROFILE = 'agent-os-codex';
+export const CODEX_APPARMOR_FILE = fileURLToPath(new URL('../../docker/worker/apparmor-codex', import.meta.url));
+
+/**
+ * Codex 容器的 --security-opt：总带 seccomp 规则；宿主机 Docker 启用了 AppArmor 时再换成专用 AppArmor 规则。
+ * 本机执行器与远端守护进程共用，各按自己宿主机的 Docker 判断。
+ */
+export async function codexSecurityOpts(docker: Pick<DockerCli, 'appArmorEnabled'>): Promise<string[]> {
+  return [`seccomp=${CODEX_SECCOMP_PROFILE}`, ...(await docker.appArmorEnabled?.() ? [`apparmor=${CODEX_APPARMOR_PROFILE}`] : [])];
+}
+
 /** 一次尝试的落盘记录：重启后靠它找回容器与 worktree */
 export interface AttemptRecord {
   container: string;
@@ -335,7 +350,7 @@ export class DockerStageExecutor implements StageExecutor {
       command,
       memory: this.options.worker.memory,
       cpus: this.options.worker.cpus,
-      ...(agent.engine === 'codex' ? { securityOpts: [`seccomp=${CODEX_SECCOMP_PROFILE}`] } : {}),
+      ...(agent.engine === 'codex' ? { securityOpts: await codexSecurityOpts(this.docker) } : {}),
     });
     return await this.follow(execution, record);
     } catch (error) {

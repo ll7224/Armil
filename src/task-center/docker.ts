@@ -44,7 +44,7 @@ export interface RunSpec {
   network?: string;
   memory?: string;
   cpus?: string;
-  /** 逐项转为 --security-opt；Codex Worker 用它指定自定义 seccomp 规则 */
+  /** 逐项转为 --security-opt；Codex Worker 用它指定自定义 seccomp 与 AppArmor 规则 */
   securityOpts?: string[];
 }
 
@@ -82,6 +82,20 @@ export class DockerCli {
     return `自动执行不可用：Worker 镜像 ${image} 不存在，请先运行 pnpm center:worker-image${detail ? `（docker：${detail}）` : ''}`;
   }
 
+  /** 宿主机 Docker 是否启用了 AppArmor（Ubuntu / Debian 等 Linux 常见，Docker Desktop 没有）；查到后缓存 */
+  private appArmor?: boolean;
+
+  /**
+   * 宿主机 Docker 是否启用了 AppArmor：启用时容器默认套 docker-default，Codex 容器要换成专用规则。
+   * docker info 失败时按未启用处理、不缓存，下次再查。
+   */
+  async appArmorEnabled(): Promise<boolean> {
+    if (this.appArmor !== undefined) return this.appArmor;
+    const info = await this.exec(['info', '--format', '{{json .SecurityOptions}}'], 15_000);
+    if (info.code !== 0) return false;
+    return this.appArmor = info.stdout.includes('name=apparmor');
+  }
+
   /**
    * 用 docker image ls 确认镜像是否存在。Docker Desktop（containerd 镜像存储）有时对存在的镜像按标签 inspect
    * 持续返回 No such image，而 image ls 能列出、docker run 也能正常启动它；只要 ls 能列出就视为存在。
@@ -116,7 +130,13 @@ export class DockerCli {
     for (const option of spec.securityOpts ?? []) args.push('--security-opt', option);
     args.push(spec.image, ...spec.command);
     const result = await this.exec(args);
-    if (result.code !== 0) throw new Error(`启动容器失败：${result.stderr.trim()}`);
+    if (result.code !== 0) {
+      // 指定的 AppArmor 规则没载入时，runc 只报「unable to apply apparmor profile」，看不出缺的是哪条规则
+      const appArmor = spec.securityOpts?.find(option => option.startsWith('apparmor='))?.slice('apparmor='.length);
+      const hint = appArmor && /apparmor/i.test(result.stderr)
+        ? `（宿主机还没载入 AppArmor 规则 ${appArmor}，安装方法见 docs/deployment.md「Linux 上的 Codex」）` : '';
+      throw new Error(`启动容器失败${hint}：${result.stderr.trim()}`);
+    }
     return result.stdout.trim();
   }
 

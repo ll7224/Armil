@@ -15,6 +15,7 @@ import { AgentRegistry } from '../../src/task-center/agents.js';
 import { githubCodeHostFromEnv } from '../../src/task-center/code-host.js';
 import { DEFAULT_PROVIDER_BASE_URLS, MODEL_PROVIDERS, isLoopbackHost, modelEnvironment, upstreamAuthHeaders, type ModelProvider, type ProjectUpstream } from '../../src/task-center/config.js';
 import { DockerCli } from '../../src/task-center/docker.js';
+import { CODEX_APPARMOR_PROFILE, codexSecurityOpts } from '../../src/task-center/docker-executor.js';
 import { upstreamUrl } from '../../src/task-center/model-proxy.js';
 import { extractUsage } from '../../src/task-center/model-usage.js';
 import { parseWorkflowTriggers } from '../../src/task-center/workflow-triggers.js';
@@ -118,6 +119,22 @@ else {
       const mismatch = workerImageUserMismatch(host, id('-u'), id('-g'));
       if (mismatch) fail(mismatch);
       else ok(`Worker 镜像里的 node 用户与当前用户一致（${host.uid}:${host.gid}），worktree 可写`);
+    }
+    // Codex 的沙箱（bwrap）：启用 AppArmor 的主机上要先装专用规则（#170）；直接在断网容器里跑一次沙箱核对
+    if (config.agents.some(agent => agent.engine === 'codex')) {
+      const securityOpts = await codexSecurityOpts(new DockerCli());
+      try {
+        const output = execFileSync('docker', ['run', '--rm', '--network', 'none', ...securityOpts.flatMap(option => ['--security-opt', option]),
+          '--workdir', '/tmp', '--entrypoint', 'sh', config.worker.image, '-c', 'codex sandbox -c sandbox_mode="workspace-write" echo sandbox-ok'],
+          { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], timeout: 60_000 });
+        if (output.includes('sandbox-ok')) ok(`Codex 沙箱在 Worker 容器里可用（${securityOpts.map(option => option.split('=')[0]).join(' + ')}）`);
+        else fail(`Codex 沙箱没有输出预期结果：${output.trim().slice(0, 200)}`);
+      } catch (error) {
+        const detail = String((error as { stderr?: unknown }).stderr ?? (error as Error).message).trim().split('\n')[0];
+        fail(securityOpts.some(option => option.startsWith('apparmor='))
+          ? `Codex 沙箱不可用：宿主机启用了 AppArmor，需要先装规则 ${CODEX_APPARMOR_PROFILE}（见 docs/deployment.md「Linux 上的 Codex」）：${detail}`
+          : `Codex 沙箱不可用：${detail}`);
+      }
     }
   }
 }
