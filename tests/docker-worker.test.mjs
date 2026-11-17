@@ -12,7 +12,7 @@ import { AgentRegistry } from '../src/task-center/agents.ts';
 import { RoutingExecutor, claudeCodeModelEnv, createMockExecutor } from '../src/task-center/executor.ts';
 import { DirectStageExecutor } from '../src/task-center/classifier.ts';
 import { DockerCli } from '../src/task-center/docker.ts';
-import { CODEX_SECCOMP_PROFILE, DockerStageExecutor, readStageLog } from '../src/task-center/docker-executor.ts';
+import { CODEX_APPARMOR_FILE, CODEX_APPARMOR_PROFILE, CODEX_SECCOMP_PROFILE, DockerStageExecutor, readStageLog } from '../src/task-center/docker-executor.ts';
 import { ModelAccessRegistry } from '../src/task-center/model-proxy.ts';
 import { workerCommand, workerEnv } from '../src/task-center/worker-command.ts';
 import { parseTaskCenterConfig } from '../src/task-center/config.ts';
@@ -622,6 +622,37 @@ test('codex workers get the custom seccomp profile; claude-code workers keep the
   }
   assert.deepEqual(specs[0].securityOpts, [`seccomp=${CODEX_SECCOMP_PROFILE}`]);
   assert.equal(specs[1].securityOpts, undefined);
+});
+
+test('on an AppArmor host codex workers also get the agent-os-codex AppArmor profile; claude-code workers keep docker-default', async t => {
+  const dir = mkdtempSync(join(tmpdir(), 'apparmor-spec-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const specs = [];
+  const executor = new DockerStageExecutor({ dataDir: dir, worker,
+    workspaces: { prepare: async () => ({ worktree: dir, mirror: dir, branch: 'b', baseCommit: 'c' }) },
+    docker: { appArmorEnabled: async () => true, remove: async () => {}, runDetached: async spec => { specs.push(spec); throw new Error('stop after spec'); } }, commandFor: () => [] });
+  const agent = { id: 'a', role: 'r', capabilities: ['develop'], provider: 'openai', model: 'm', skills: [], maxConcurrency: 1 };
+  for (const [index, engine] of ['codex', 'claude-code'].entries()) {
+    await assert.rejects(executor.run({ stage: { id: `s${index}`, attempts: 1, stageKey: 'develop', capability: 'develop' },
+      workItem: { id: 'w', template: 'development', title: 't', goal: 'g' }, project: { id: 'p', workspaceDir: dir },
+      agent: { ...agent, engine }, modelAccess: { token: 't', anthropicBaseUrl: 'http://proxy/anthropic', openaiBaseUrl: 'http://proxy/openai/v1' } }), /stop after spec/);
+  }
+  assert.deepEqual(specs[0].securityOpts, [`seccomp=${CODEX_SECCOMP_PROFILE}`, `apparmor=${CODEX_APPARMOR_PROFILE}`]);
+  assert.equal(specs[1].securityOpts, undefined);
+});
+
+test('the codex AppArmor profile is docker-default with `deny mount,` replaced by the mounts bwrap needs', () => {
+  const profile = readFileSync(CODEX_APPARMOR_FILE, 'utf8');
+  const rules = profile.split('\n').map(line => line.trim()).filter(line => line && !line.startsWith('#'));
+  assert.ok(rules.includes(`profile ${CODEX_APPARMOR_PROFILE} flags=(attach_disconnected,mediate_deleted) {`));
+  assert.ok(!rules.includes('deny mount,'), 'the blanket mount deny is what breaks bwrap');
+  // 不能放开全部挂载：每条 mount 都写明了选项与目标，pivot_root 写明了新旧根
+  assert.ok(!rules.some(rule => /^(mount|pivot_root|remount)\s*,$/.test(rule)), 'no unqualified mount / pivot_root rule');
+  for (const rule of rules.filter(rule => rule.startsWith('mount '))) assert.match(rule, /options( in)?=?\s*\(.+\).* -> \/\S*,$/, rule);
+  assert.deepEqual(rules.filter(rule => rule.startsWith('pivot_root')), ['pivot_root oldroot=/tmp/oldroot/ /tmp/,', 'pivot_root oldroot=/newroot/ /newroot/,']);
+  // docker-default 的其余限制原样保留
+  for (const kept of ['deny @{PROC}/sysrq-trigger rwklx,', 'deny @{PROC}/kcore rwklx,', 'deny /sys/firmware/** rwklx,', 'deny /sys/kernel/security/** rwklx,', 'umount,'])
+    assert.ok(rules.includes(kept), kept);
 });
 
 test('the codex seccomp profile only adds the namespace and mount calls bwrap needs', () => {

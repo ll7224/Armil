@@ -1,0 +1,77 @@
+# agent-os-codex：Codex Worker 容器的 AppArmor 规则（#170）
+#
+# 来源：Docker 29.1.3 的默认规则 docker-default（moby/moby docker-v29.1.3，
+# vendor/github.com/moby/profiles/apparmor/template.go，dockerd 未受限时 peer=unconfined），
+# 只把其中的 `deny mount,` 换成 Codex 内置 bwrap 搭沙箱必需的挂载与 pivot_root，其余逐字不变。
+#
+# 为什么需要：Ubuntu 等启用 AppArmor 的 Linux 上，容器默认套 docker-default，它的 `deny mount,`
+# 让 bwrap 在第一步 `mount --make-rslave /` 就失败（bwrap: Failed to make / slave: Permission denied）；
+# 显式 deny 不写审计日志，所以内核日志里看不到拒绝记录。Docker Desktop 的虚拟机没有 AppArmor，不受影响。
+# 挂载只发生在 bwrap 自己建的 user namespace 里（seccomp-codex.json 放行建命名空间），容器仍没有 CAP_SYS_ADMIN。
+#
+# 安装（宿主机 Docker 的 `docker info` 安全选项里有 apparmor 时，核心与远端守护进程给 Codex 容器加
+# --security-opt apparmor=agent-os-codex；规则没载入时 Codex 容器启动失败）：
+#   sudo install -m 644 docker/worker/apparmor-codex /etc/apparmor.d/agent-os-codex
+#   sudo apparmor_parser -r /etc/apparmor.d/agent-os-codex
+# 放在 /etc/apparmor.d 下，开机由 apparmor 服务自动载入。改了这个文件要重新执行这两条命令。
+#
+# 下面的挂载按 2026-11-16 在服务器（Ubuntu 26.04，内核 7.0，Codex 0.167.0）上审计到的 bwrap 实际操作写成；
+# Codex / bwrap 升级后若沙箱又起不来，先看 `journalctl -k | grep agent-os-codex` 里 DENIED 的挂载再补。
+
+#include <tunables/global>
+
+profile agent-os-codex flags=(attach_disconnected,mediate_deleted) {
+  #include <abstractions/base>
+
+  network,
+  capability,
+  file,
+  umount,
+  # Host (privileged) processes may send signals to container processes.
+  signal (receive) peer=unconfined,
+  # runc may send signals to container processes (for "docker stop").
+  signal (receive) peer=runc,
+  # crun may send signals to container processes (for "docker stop" when used with crun OCI runtime).
+  signal (receive) peer=crun,
+  # dockerd may send signals to container processes (for "docker kill").
+  signal (receive) peer=unconfined,
+  # Container processes may send signals amongst themselves.
+  signal (send,receive) peer=agent-os-codex,
+
+  deny @{PROC}/* w,   # deny write for all files directly in /proc (not in a subdir)
+  # deny write to files not in /proc/<number>/** or /proc/sys/**
+  deny @{PROC}/{[^1-9],[^1-9][^0-9],[^1-9s][^0-9y][^0-9s],[^1-9][^0-9][^0-9][^0-9/]*}/** w,
+  deny @{PROC}/sys/[^k]** w,  # deny /proc/sys except /proc/sys/k* (effectively /proc/sys/kernel)
+  deny @{PROC}/sys/kernel/{?,??,[^s][^h][^m]**} w,  # deny everything except shm* in /proc/sys/kernel/
+  deny @{PROC}/sysrq-trigger rwklx,
+  deny @{PROC}/kcore rwklx,
+
+  # Codex 的沙箱（bwrap）在自己的 user namespace 里搭新的根目录：只放行它用到的挂载，其余照旧拒绝
+  # 根目录与旧根的传播方式
+  mount options=(rw, silent, rslave) -> /,
+  mount options=(rw, silent, rprivate) -> /oldroot/,
+  # 新根所在的 tmpfs，以及新根里的 tmpfs / proc / devpts
+  mount fstype=tmpfs options=(rw, nosuid, nodev) tmpfs -> /tmp/,
+  mount fstype=tmpfs options=(rw, nosuid, nodev) tmpfs -> /newroot/{,**},
+  mount fstype=proc options=(rw, nosuid, nodev, noexec) proc -> /newroot/proc/,
+  mount fstype=devpts options=(rw, nosuid, noexec) devpts -> /newroot/dev/pts/,
+  # 把旧根里的目录绑定进新根，再按只读 / 可写重新挂载
+  mount options=(rw, rbind) /tmp/newroot/ -> /tmp/newroot/,
+  mount options=(rw, rbind) /oldroot/{,**} -> /newroot/{,**},
+  mount options in (remount, bind, ro, rw, nosuid, nodev, noexec, relatime, silent) -> /newroot/{,**},
+  # 切换到新根
+  pivot_root oldroot=/tmp/oldroot/ /tmp/,
+  pivot_root oldroot=/newroot/ /newroot/,
+
+  deny /sys/[^f]*/** wklx,
+  deny /sys/f[^s]*/** wklx,
+  deny /sys/fs/[^c]*/** wklx,
+  deny /sys/fs/c[^g]*/** wklx,
+  deny /sys/fs/cg[^r]*/** wklx,
+  deny /sys/firmware/** rwklx,
+  deny /sys/devices/virtual/powercap/** rwklx,
+  deny /sys/kernel/security/** rwklx,
+
+  # suppress ptrace denials when using 'docker ps' or using 'ps' inside a container
+  ptrace (trace,read,tracedby,readby) peer=agent-os-codex,
+}

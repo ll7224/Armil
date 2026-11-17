@@ -49,6 +49,7 @@ pnpm worker run
 - `join` 把机器凭证保存在 `~/.agent-os-worker/machine.json`（仅当前用户可读），不打印；`--data-dir` 可换目录。
 - 核心证书由内部 CA 签发时，`join` 加 `--ca <CA 文件>`，只追加信任，不跳过校验。
 - Linux 上容器按宿主 uid 判断 worktree 的写权限：用运行守护进程的用户执行 `pnpm center:worker-image`，镜像里的 node 用户会换成该用户的 uid / gid；macOS 的 Docker Desktop 不受影响。
+- 要跑 Codex 的 Linux 机器，如果启用了 AppArmor（Ubuntu / Debian 默认启用），先装 Codex 的专用规则 `agent-os-codex`，否则 Codex 的沙箱起不来。安装方法见 [部署](deployment.md)「Linux 上的 Codex」。守护进程按本机 Docker 的设置自动选规则。
 - `run` 先自检 Docker、Worker 镜像，并确保内部网络与网关容器 `agent-os-gateway` 就绪；自检不通过的机器在偃师显示原因，不参与指派。执行尝试一律用这台机器的 `--image`（就是自检过的那个），核心配置里的镜像名只用于核心本机。
 - 守护进程在本机 `127.0.0.1:7421 / 7422` 监听给网关转发，端口可用 `--model-port` / `--egress-port` 改。**Linux 上**网关容器经 `host-gateway` 访问宿主机，需要 `--listen-host 172.17.0.1`（docker0 的地址）。
 - 镜像名与网络名可用 `--image` / `--network` 改；核心按自己的 `worker.image` 下发镜像名，两边请保持一致。

@@ -24,7 +24,7 @@ import { dirname, join } from 'node:path';
 import { createInterface } from 'node:readline';
 import { pipeline } from 'node:stream/promises';
 import { rootCertificates } from 'node:tls';
-import { CODEX_SECCOMP_PROFILE } from './docker-executor.js';
+import { codexSecurityOpts } from './docker-executor.js';
 import { DockerCli } from './docker.js';
 import { ensureGateway } from './gateway.js';
 import type { MachineStatus } from './machines.js';
@@ -99,7 +99,7 @@ export class DockerContainerRunner implements ContainerRunner {
       mounts: [{ host: mirror, container: mirror }, { host: worktree, container: worktree }],
       workdir: worktree, network: this.options.internalNetwork, env: spec.env, command: spec.command,
       memory: spec.memory, cpus: spec.cpus,
-      ...(spec.codexSeccomp ? { securityOpts: [`seccomp=${CODEX_SECCOMP_PROFILE}`] } : {}),
+      ...(spec.codexSeccomp ? { securityOpts: await codexSecurityOpts(this.docker) } : {}),
     });
     const proc = this.docker.followLogs(name);
     /** 作废时的终止与删除；run 等它结束再返回，停止回执的 ensureStopped 不会与它抢着 kill 同一个容器 */

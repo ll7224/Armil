@@ -29,6 +29,8 @@ sudo mkdir -p /opt/agent-os && sudo chown agent-os: /opt/agent-os
 sudo -u agent-os git clone <仓库地址> /opt/agent-os && cd /opt/agent-os
 sudo -u agent-os pnpm install --frozen-lockfile
 sudo -u agent-os pnpm center:worker-image
+# 用 Codex Agent 且主机启用了 AppArmor 时（Ubuntu / Debian 默认启用），装 Codex 的专用规则，见下文「Linux 上的 Codex」：
+sudo install -m 644 docker/worker/apparmor-codex /etc/apparmor.d/agent-os-codex && sudo apparmor_parser -r /etc/apparmor.d/agent-os-codex
 # 写 config/task-center.json 与 .env（见上文），然后：
 sudo cp deploy/systemd/agent-os-*.service deploy/systemd/agent-os-*.timer /etc/systemd/system/
 sudo systemctl daemon-reload
@@ -52,6 +54,28 @@ journalctl -u agent-os-core -f   # 首次启动会打印一次管理员令牌
 ### Codex 的执行策略（2026-11-15 起须重建镜像）
 
 Codex 的沙箱总把 `.git` 设成只读，镜像里的 `/etc/codex/rules/agent-os.rules`（仓库里在 `docker/worker/codex/rules/`）放行 git 的暂存与提交。旧镜像没有这个文件时，Codex Worker 在开发阶段提交不了，阶段会以「没有任何提交」待人处理。拉取新代码后用 `pnpm center:worker-image` 重建镜像（远端机器也要重建）；核对：`docker run --rm --entrypoint cat agent-os-worker:latest /etc/codex/rules/agent-os.rules`。
+
+### Linux 上的 Codex
+
+Codex 在容器里用内置的 bwrap 搭沙箱：建 user namespace、挂载新的根目录。seccomp 由 `docker/worker/seccomp-codex.json` 放行。启用了 AppArmor 的 Linux（Ubuntu、Debian 等）上，容器默认套用 Docker 的 `docker-default` 规则，其中的 `deny mount,` 会让 bwrap 第一步就失败：`bwrap: Failed to make / slave: Permission denied`。显式的 deny 规则不写审计日志，所以 `journalctl -k` 里查不到拒绝记录（#170）。
+
+核心和远端守护进程在宿主机 `docker info` 的安全选项里看到 `apparmor` 时，会给 Codex 容器加 `--security-opt apparmor=agent-os-codex`。这条专用规则就是 `docker-default` 原样，只把 `deny mount,` 换成 bwrap 用到的那几种挂载。Claude Code 与 Gemini CLI 的容器仍用默认规则。使用 Codex Agent 的主机（核心主机与远端机器）先装一次规则：
+
+```bash
+sudo install -m 644 docker/worker/apparmor-codex /etc/apparmor.d/agent-os-codex
+sudo apparmor_parser -r /etc/apparmor.d/agent-os-codex
+```
+
+规则放在 `/etc/apparmor.d` 下，开机时由 apparmor 服务自动载入；仓库里的规则文件更新后，要重新执行这两条命令。规则没装时，Codex 阶段启动容器就会失败，错误里会写明缺的是这条规则。
+
+核对：`pnpm acceptance:preflight` 在配置了 Codex Agent 时，会在断网容器里实际跑一次沙箱；也可以手动执行：
+
+```bash
+docker run --rm --network none --security-opt seccomp=docker/worker/seccomp-codex.json --security-opt apparmor=agent-os-codex \
+  --workdir /tmp --entrypoint sh agent-os-worker:latest -c 'codex sandbox -c sandbox_mode="workspace-write" echo sandbox-ok'
+```
+
+Codex 或 bwrap 升级后沙箱又起不来时，先查 `journalctl -k | grep agent-os-codex` 里 `DENIED` 的挂载，再按需补规则。内核审计日志默认每 5 秒最多 10 条，排查时可以临时调高 `kernel.printk_ratelimit_burst`，查完改回原值。不要改用 `apparmor=unconfined`、`--privileged` 或给容器加 `SYS_ADMIN`。
 
 ### Worker 镜像里的 CLI 版本（排查用）
 

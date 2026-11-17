@@ -19,6 +19,9 @@ const SECCOMP = path.resolve(HERE, '../../../../docker/worker/seccomp-codex.json
 const SESSION_ID = '0d6c2a52-6f1e-4c3b-9d7a-5a2e8f0b7c11';
 const docker = (...args) => execFileSync('docker', args, { encoding: 'utf8', maxBuffer: 64 * 1024 * 1024 });
 const sh = s => `'${String(s).replaceAll("'", "'\\''")}'`;
+// 启用 AppArmor 的 Linux 上，Codex 容器还要换成专用规则 agent-os-codex（#170，安装见 docs/deployment.md）
+const APPARMOR = docker('info', '--format', '{{json .SecurityOptions}}').includes('name=apparmor');
+const CODEX_OPTS = ['--security-opt', `seccomp=${SECCOMP}`, ...(APPARMOR ? ['--security-opt', 'apparmor=agent-os-codex'] : [])];
 const sleep = ms => new Promise(r => setTimeout(r, ms));
 
 /** 容器 stdout 里的 JSON 行（CLI 的协议输出经 relay 透传到 docker logs） */
@@ -141,7 +144,7 @@ function startContainer(engine, name, root, control, cwd, command, log) {
   const e = ENGINES[engine];
   const script = `LOG=/work/${log} node /probe/fake-model.js & sleep 1; mkdir -p ${cwd} && cd ${cwd} && (git init -q . 2>/dev/null; true); `
     + `exec node /probe/relay/agent-os-relay.cjs /agent-os/control -- ${command.map(sh).join(' ')}`;
-  docker('run', '-d', '--name', name, '--network', 'none', ...(e.seccomp ? ['--security-opt', `seccomp=${SECCOMP}`] : []),
+  docker('run', '-d', '--name', name, '--network', 'none', ...(e.seccomp ? CODEX_OPTS : []),
     '-v', `${PROBE}:/probe:ro`, '-v', `${root}/work:/work`, '-v', `${control}:/agent-os/control`, '-v', `${root}/sessions:/home/node/${e.home}`,
     '-e', 'ANTHROPIC_BASE_URL=http://127.0.0.1:9001', '-e', 'ANTHROPIC_API_KEY=x', '-e', 'CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1', '-e', 'DISABLE_AUTOUPDATER=1',
     '-e', 'OPENAI_API_KEY=x', '-e', 'GEMINI_API_KEY=x', '-e', 'GOOGLE_GEMINI_BASE_URL=http://127.0.0.1:9001', '-e', 'AGENT_OS_GEMINI_MODEL=gemini-test', '-e', 'AGENT_OS_GEMINI_SMALL_MODEL=gemini-test',
