@@ -3,12 +3,13 @@ import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import { EventEmitter } from 'node:events';
 import { PassThrough } from 'node:stream';
-import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { createServer, request } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { openDatabase } from '../src/task-center/db.ts';
 import { TaskStore } from '../src/task-center/store.ts';
+import { fixtureGitReader } from './helpers/worker-git.mjs';
 import { GitWorkspaces } from '../src/task-center/git-workspace.ts';
 import { AgentRegistry } from '../src/task-center/agents.ts';
 import { TaskScheduler } from '../src/task-center/scheduler.ts';
@@ -16,8 +17,8 @@ import { RoutingExecutor, createMockExecutor } from '../src/task-center/executor
 import { ModelAccessRegistry } from '../src/task-center/model-proxy.ts';
 import { MachineStore, JOIN_CODE_TTL_MS } from '../src/task-center/machines.ts';
 import { PlacedCliExecutor, RemoteStageExecutor } from '../src/task-center/remote-executor.ts';
-import { createWorkerEntryServer, proxyConnectOptions } from '../src/task-center/worker-entry.ts';
-import { DockerContainerRunner, WorkerDaemon } from '../src/task-center/worker-daemon.ts';
+import { createWorkerEntryServer, MAX_WORKER_JSON_BYTES, proxyConnectOptions } from '../src/task-center/worker-entry.ts';
+import { CoreError, DockerContainerRunner, WorkerDaemon } from '../src/task-center/worker-daemon.ts';
 import { checkPlacements } from '../scripts/acceptance/invariants.ts';
 
 const git = (cwd, ...args) => execFileSync('git', args, { cwd, encoding: 'utf8' }).trim();
@@ -79,7 +80,7 @@ test('token binding: a remote attempt token only works through that machine tunn
 function fakeRunner({ hang = false, file = 'export.js', receipts = true, scratch, edit = false } = {}) {
   const runs = [];
   const runner = {
-    runs,
+    runs, readGit: fixtureGitReader,
     /** 确认过停止的尝试；stopFailure 设置时模拟 Docker 查询失败 */
     stopped: [],
     stopFailure: undefined,
@@ -223,6 +224,9 @@ test('remote develop stage: the core assigns it to the machine, code goes there 
   const mirror = h.workspaces.mirrorPath('demo');
   assert.equal(git(mirror, 'log', '-1', '--format=%s', branch), '远端提交');
   assert.equal(git(mirror, 'show', `${branch}:export.js`), 'export const x = 1;');
+  // 核对结果包的临时仓库建在核心私有的 git-tmp 里、用完即删，不留在工作项的 worktree 目录旁
+  assert.deepEqual(readdirSync(join(h.root, 'core', 'git-tmp')), []);
+  assert.ok(!readdirSync(h.workspaces.worktreeDir(item.id)).some(name => name.startsWith('.git-import-')));
   await waitFor(() => h.store.listStageTasks(item.id).find(s => s.stageKey === 'deliver')?.status === 'needs_attention', 'delivery reached on the core');
 
   // 容器规格与本机相同：代理地址指向远端网关、只带临时令牌；日志落盘在核心
@@ -240,6 +244,128 @@ test('remote develop stage: the core assigns it to the machine, code goes there 
   const events = h.store.listWorkItemEvents(item.id).filter(e => e.type === 'attempt.machine').map(e => [e.payload.action, e.payload.machineId, e.payload.attempt]);
   assert.deepEqual(events, [['assigned', machineId, 1], ['result', machineId, 1]]);
   assert.deepEqual(checkPlacements(h.store.listWorkItemEvents(item.id)), []);
+});
+
+test('remote completion drains byte-bounded log packets and a lost reply does not append them twice', async t => {
+  const h = await harness(t, { leaseMs: 12_000 });
+  const { credential } = await h.join();
+  const runner = fakeRunner();
+  const run = runner.run.bind(runner);
+  runner.run = async input => {
+    for (let i = 0; i < 5_001; i++) input.onLine({ stream: 'stderr', text: `行号 ${i}` });
+    for (let i = 0; i < 4; i++) input.onLine({ stream: 'stderr', text: `大日志 ${i} ${'字'.repeat(900_000)}` });
+    return run(input);
+  };
+  const daemon = h.daemon(credential, runner);
+  const json = daemon.json.bind(daemon);
+  const packets = [];
+  daemon.json = async (method, path, body) => {
+    const hasLogs = path.endsWith('/heartbeat') && body.attempts.some(report => report.lines?.length);
+    if (hasLogs) {
+      assert.ok(Buffer.byteLength(JSON.stringify(body)) <= MAX_WORKER_JSON_BYTES);
+      packets.push(body);
+    }
+    const reply = await json(method, path, body);
+    if (hasLogs && packets.length === 1) throw new Error('核心收到第一批，客户端没收到回执');
+    return reply;
+  };
+  await daemon.start();
+  const item = h.publish();
+  h.scheduler.start();
+  await waitFor(() => develop(h.store, item).status === 'completed', 'large log delivered');
+  const stage = develop(h.store, item);
+  const log = readFileSync(join(h.root, 'core', 'logs', stage.id, 'attempt-1.log'), 'utf8');
+  assert.ok(packets.length >= 4);
+  assert.equal(packets[0], packets[1], 'network retry uses the same batch IDs and contents');
+  assert.equal((log.match(/\[stderr\] 行号 /g) ?? []).length, 5_001);
+  assert.equal((log.match(/\[stderr\] 大日志 /g) ?? []).length, 4);
+  assert.equal((log.match(/远端完成导出/g) ?? []).length, 1);
+  assert.match(stage.result, /远端完成导出/);
+});
+
+test('the core accepts a result only after its last log batch, and refuses non-contiguous batches without appending duplicates', async t => {
+  const h = await harness(t);
+  const { credential } = await h.join();
+  const daemon = h.daemon(credential, fakeRunner({ hang: true }));
+  await daemon.start();
+  await waitFor(() => h.remote.anyOnline(), 'online');
+  const item = h.publish();
+  h.scheduler.start();
+  await waitFor(() => daemon.attempts.length === 1, 'running remotely');
+  const key = daemon.attempts[0];
+  const stage = develop(h.store, item);
+  const logPath = join(h.root, 'core', 'logs', stage.id, 'attempt-1.log');
+  // 守护进程的第 1 批日志（init 行）已被核心收下
+  await waitFor(() => existsSync(logPath) && readFileSync(logPath, 'utf8').includes('"subtype":"init"'), 'first batch delivered');
+  const result = body => post(h.coreUrl, `/worker/v1/attempts/${key}/result`, body, credential);
+  const beat = attempts => post(h.coreUrl, '/worker/v1/heartbeat', { attempts }, credential);
+
+  // 结果声称的最后批次与核心收到的对不上：拒收，尝试仍在进行
+  const early = await result({ exitCode: 0, lastBatch: 0 });
+  assert.equal(early.status, 409);
+  assert.match(early.body.error, /最后一个日志批次尚未确认/);
+  assert.equal((await result({ exitCode: 0 })).status, 409, 'a result without lastBatch after logs were batched is refused too');
+  // 跳过一批：拒收整个心跳；重发已收下的批次：忽略，不重复写入
+  const gap = await beat([{ key, batch: 3, lines: [{ stream: 'stdout', text: '跳号的日志' }] }]);
+  assert.equal(gap.status, 409);
+  assert.match(gap.body.error, /日志批次不连续/);
+  assert.equal((await beat([{ key, batch: 1, lines: [{ stream: 'stdout', text: '重发的日志' }] }])).status, 200);
+  const log = readFileSync(logPath, 'utf8');
+  assert.ok(!log.includes('跳号的日志') && !log.includes('重发的日志'));
+  assert.equal(develop(h.store, item).status, 'claimed', 'refused uploads do not settle the attempt');
+  assert.deepEqual(daemon.attempts, [key]);
+});
+
+test('a log batch the core keeps refusing abandons only that attempt; other attempts on the machine keep flowing', async t => {
+  const h = await harness(t);
+  const { code } = h.machines.createJoinCode({ name: '双路机器', maxConcurrency: 2 });
+  const { credential } = (await post(h.coreUrl, '/worker/v1/join', { code })).body;
+  const base = fakeRunner();
+  const run = base.run.bind(base);
+  // 两个尝试都先输出日志，等两边都有待发的日志再结束：之后的心跳包同时带着两个尝试的批次
+  let emitted = 0;
+  const runner = { ...base, async run(input) {
+    input.onLine({ stream: 'stdout', text: `开始 ${input.name}` });
+    emitted++;
+    await waitFor(() => emitted >= 2, 'both attempts have logs');
+    return run(input);
+  } };
+  const daemon = h.daemon(credential, runner);
+  const errors = [];
+  const remoteRun = h.remote.run.bind(h.remote);
+  h.remote.run = async execution => {
+    try { return await remoteRun(execution); } catch (error) { errors.push({ stageId: execution.stage.id, message: error.message }); throw error; }
+  };
+  // 核心对受害尝试的日志一律回 400（模拟格式被拒、过大等再发也不会成功的拒收）
+  let victim;
+  let mixed = 0;
+  const json = daemon.json.bind(daemon);
+  daemon.json = async (method, path, body) => {
+    if (path.endsWith('/heartbeat') && victim && body.attempts.some(r => r.key === victim && r.lines?.length)) {
+      if (body.attempts.length > 1) mixed++;
+      throw new CoreError(400, '请求格式错误：测试拒收');
+    }
+    return json(method, path, body);
+  };
+  await daemon.start();
+  await waitFor(() => h.remote.anyOnline(), 'online');
+  const [a, b] = [h.publish({ title: '甲' }), h.publish({ title: '乙' })];
+  h.scheduler.start();
+  await waitFor(() => base.runs.length === 2, 'both attempts running on one machine');
+  victim = base.runs[0].name.replace(/^aos-/, '');
+  const victimItem = [a, b].find(item => develop(h.store, item).id === victim.replace(/-a1$/, ''));
+  const otherItem = victimItem === a ? b : a;
+
+  await waitFor(() => develop(h.store, otherItem).status === 'completed', 'the other attempt completed despite the refusals');
+  await waitFor(() => errors.some(e => e.stageId === develop(h.store, victimItem).id), 'victim reported as failed');
+  assert.ok(mixed >= 1, 'a packet carrying both attempts was refused at least once');
+  const failure = errors.find(e => e.stageId === develop(h.store, victimItem).id);
+  assert.match(failure.message, /核心拒收了这次尝试的日志.*测试拒收/);
+  // 被拒收的批次连同之后的日志都丢弃了，没有写进核心的日志
+  const victimLog = readFileSync(join(h.root, 'core', 'logs', develop(h.store, victimItem).id, 'attempt-1.log'), 'utf8');
+  assert.ok(!victimLog.includes('远端完成导出'));
+  assert.match(readFileSync(join(h.root, 'core', 'logs', develop(h.store, otherItem).id, 'attempt-1.log'), 'utf8'), /远端完成导出/);
+  await waitFor(() => !daemon.attempts.includes(victim), 'victim attempt left the daemon');
 });
 
 test('lost contact: no heartbeat for the lease voids the attempt, its late results are refused, and the stage is reassigned', async t => {
@@ -363,6 +489,10 @@ test('admin API: machines are listed with online state, join codes come with the
   assert.equal(created.body.command, `pnpm worker join --core ${h.coreUrl} --code ${created.body.code}`);
   const joined = await post(h.coreUrl, '/worker/v1/join', { code: created.body.code });
   await post(h.coreUrl, '/worker/v1/poll', { status: { ready: true, version: 't' } }, joined.body.credential);
+  const old = await api('GET', '/api/v1/machines');
+  assert.equal(old.body.machines[0].online, false);
+  assert.match(old.body.machines[0].status.reason, /升级/);
+  await post(h.coreUrl, '/worker/v1/poll', { status: { ready: true, capabilities: ['isolated-git-v1', 'log-batch-v1'] } }, joined.body.credential);
   const listed = await api('GET', '/api/v1/machines');
   assert.deepEqual([listed.body.enabled, listed.body.machines[0].name, listed.body.machines[0].online], [true, '机房', true]);
   assert.ok(!JSON.stringify(listed.body).includes(joined.body.credential));
@@ -660,16 +790,49 @@ test('desktop: the machine choice lists only usable machines for the project and
 test('gateway: a daemon next to a core uses its own gateway name and joins its network under the agent-os-gateway alias', async () => {
   const { ensureGateway } = await import('../src/task-center/gateway.ts');
   const calls = [];
-  const fake = { async exec(args) { calls.push(args); return args[0] === 'network' && args[1] === 'inspect' ? { code: 0, stdout: 'true', stderr: '' } : args[0] === 'inspect' ? { code: 1, stdout: '', stderr: 'no such' } : { code: 0, stdout: '', stderr: '' }; }, async remove() {} };
+  let networks = {};
+  const fake = { async exec(args) {
+    calls.push(args);
+    const ok = stdout => ({ code: 0, stderr: '', stdout });
+    if (args[0] === 'container') return { code: 1, stdout: '', stderr: 'no such' };
+    if (args[0] === 'run') { networks = {}; return ok('gateway-id'); }
+    if (args[0] === 'inspect') return ok(JSON.stringify(networks));
+    if (args[1] === 'inspect') return ok('true');
+    if (args[1] === 'connect') networks['worker-net'] = { Aliases: args[2] === '--alias' ? [args[3]] : [] };
+    return ok('');
+  }, async remove() { assert.fail('a different core gateway must be untouched'); } };
   const config = { worker: { image: 'img', internalNetwork: 'worker-net', gatewayName: 'worker-gateway' }, modelProxy: { port: 17421 }, egressProxy: { port: 17422 } };
   assert.equal(await ensureGateway(fake, config, { alias: 'agent-os-gateway' }), undefined);
-  assert.deepEqual(calls.find(args => args[0] === 'network' && args[1] === 'connect'), ['network', 'connect', '--alias', 'agent-os-gateway', 'worker-net', 'worker-gateway']);
+  assert.deepEqual(calls.find(args => args[0] === 'network' && args[1] === 'connect'), ['network', 'connect', '--alias', 'agent-os-gateway', 'worker-net', 'gateway-id']);
   assert.ok(calls.find(args => args[0] === 'run').includes('agent-os.gateway-config=17421:17422:img:agent-os-gateway'));
   // 不带别名时标签与旧版本相同：已有网关不会因升级重建
   calls.length = 0;
   await ensureGateway(fake, config);
   assert.ok(calls.find(args => args[0] === 'run').includes('agent-os.gateway-config=17421:17422:img'));
-  assert.deepEqual(calls.find(args => args[0] === 'network' && args[1] === 'connect'), ['network', 'connect', 'worker-net', 'worker-gateway']);
+  assert.deepEqual(calls.find(args => args[0] === 'network' && args[1] === 'connect'), ['network', 'connect', 'worker-net', 'gateway-id']);
+});
+
+test('gateway: refuse an unrelated name, then recover a managed gateway whose first network connection failed', async () => {
+  const { ensureGateway } = await import('../src/task-center/gateway.ts');
+  const config = { worker: { image: 'img', internalNetwork: 'worker-net', gatewayName: 'gateway' }, modelProxy: { port: 17421 }, egressProxy: { port: 17422 } };
+  let managed = false, joined = false, tries = 0;
+  const fake = { async exec(args) {
+    if (args[0] === 'container') return { code: 0, stdout: JSON.stringify({ Id: 'existing-id', State: { Running: true }, Config: { Labels: managed ? {
+      'agent-os.managed': 'true', 'agent-os.role': 'gateway', 'agent-os.gateway-config': '17421:17422:img',
+    } : {} } }) };
+    if (args[0] === 'inspect') return { code: 0, stdout: JSON.stringify(joined ? { 'worker-net': {} } : {}) };
+    if (args[1] === 'inspect') return { code: 0, stdout: 'true' };
+    assert.deepEqual(args, ['network', 'connect', 'worker-net', 'existing-id']);
+    if (++tries === 1) return { code: 1, stderr: 'temporary Docker error' };
+    joined = true;
+    return { code: 0 };
+  }, async remove() { assert.fail('must not remove an unrelated or recoverable container'); } };
+  assert.match(await ensureGateway(fake, config), /已被占用/);
+  assert.equal(tries, 0);
+  managed = true;
+  assert.match(await ensureGateway(fake, config), /接入内部网络/);
+  assert.equal(await ensureGateway(fake, config), undefined);
+  assert.equal(tries, 2);
 });
 
 test('tunnel: connecting to a proxy on a non-loopback host address uses a loopback source so NAT cannot rewrite it', () => {
@@ -732,4 +895,5 @@ test('daemon runs attempts with its own worker image, not the image name configu
   const spec = { image: 'agent-os-worker:latest', labels: {}, env: {}, command: ['true'], memory: '1g', cpus: '1' };
   await assert.rejects(runner.run({ name: 'aos-x', spec, mirror: '/m', worktree: '/w', onLine() {}, signal: new AbortController().signal }), /stop after recording/);
   assert.equal(started.image, 'agent-os-worker:pc06');
+  assert.deepEqual(started.mounts, [{ host: '/w', container: '/w' }]);
 });

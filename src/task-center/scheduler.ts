@@ -677,7 +677,7 @@ export class TaskScheduler {
   }
 
   /**
-   * 核对中断的认领：超过最大尝试次数直接待人处理，否则问执行器上一次尝试的结果。
+   * 先核对中断的认领；只有需要启动新尝试时，才按最大尝试次数转待人处理。
    * 所有写回都带「原持有者」条件，与其他写入竞争时只有一方成功。
    */
   private async recoverInterrupted(): Promise<void> {
@@ -691,11 +691,6 @@ export class TaskScheduler {
       try {
         // 手动重试相当于管理员重新授权：上限只统计最近一次手动重试之后的尝试
         const interruptions = stage.attempts - (stage.retryBase ?? 0);
-        if (interruptions >= maxAttempts) {
-          const since = stage.retryBase ? '（自上次手动重试起）' : '';
-          this.store.markNeedsAttention(stage, previousOwner, `已中断 ${interruptions} 次${since}，超过自动重试上限 ${maxAttempts}`);
-          continue;
-        }
         const workItem = this.store.getWorkItem(stage.workItemId)!;
         const project = this.projects.find(candidate => candidate.id === workItem.projectId);
         if (!project) {
@@ -705,6 +700,11 @@ export class TaskScheduler {
         const lastAgent = stage.agentId ? this.options.agents.get(stage.agentId) : undefined;
         const verdict = await this.executor.inspectInterrupted(stage, project, lastAgent);
         if (verdict.kind === 'restart') {
+          if (interruptions >= maxAttempts) {
+            const since = stage.retryBase ? '（自上次手动重试起）' : '';
+            this.store.markNeedsAttention(stage, previousOwner, `已中断 ${interruptions} 次${since}，超过自动重试上限 ${maxAttempts}`);
+            continue;
+          }
           this.store.releaseStage(stage, previousOwner);
         } else if (verdict.kind === 'reattach') {
           if (!lastAgent || !this.executor.reattach) {

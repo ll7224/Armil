@@ -85,8 +85,9 @@ import { z } from 'zod';
       this.update(id, { status: 'succeeded', taskId });
     }
   
-    markFailed(id: string, error: string): void {
+    markFailed(id: string, error: string): ScheduledRun | undefined {
       this.update(id, { status: 'failed', error });
+      return this.runs.get(id);
     }
   
     markSkipped(id: string, reason: string): void {
@@ -140,11 +141,8 @@ import { z } from 'zod';
       });
     }
   
-    override markFailed(id: string, error: string): void {
-      this.mutate(() => {
-        super.markFailed(id, error);
-        return true;
-      });
+    override markFailed(id: string, error: string): ScheduledRun | undefined {
+      return this.mutate(() => super.markFailed(id, error));
     }
   
     override markSkipped(id: string, reason: string): void {

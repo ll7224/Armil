@@ -118,6 +118,37 @@ test('migrating a database that already holds data backs it up first', t => {
   backup.close();
 });
 
+test('migration refuses to modify a live older schema, and token access cannot migrate it', t => {
+  const path = tempDbPath(t);
+  const legacy = new DatabaseSync(path);
+  t.after(() => legacy.close());
+  const prior = LATEST_SCHEMA_VERSION - 1;
+  for (const migration of MIGRATIONS.filter(m => m.version <= prior)) legacy.exec(migration.sql);
+  legacy.exec(`PRAGMA user_version=${prior}`);
+  const lock = new CoreLock(legacy, 'old-core', leaseMs);
+  lock.acquire();
+  const oldColumns = legacy.prepare('PRAGMA table_info(stage_tasks)').all().map(row => row.name);
+  assert.throws(() => openDatabase(path, { leaseMs }), /另一个任务中心核心正在使用/);
+  assert.throws(() => openDatabase(path, { currentOnly: true }), /不兼容/);
+  assert.equal(legacy.prepare('PRAGMA user_version').get().user_version, prior);
+  assert.deepEqual(legacy.prepare('PRAGMA table_info(stage_tasks)').all().map(row => row.name), oldColumns);
+  assert.equal(lock.heartbeat(), true);
+  lock.release();
+  const { db, backupPath } = openDatabase(path, { leaseMs });
+  assert.ok(backupPath);
+  assert.equal(db.prepare('PRAGMA user_version').get().user_version, LATEST_SCHEMA_VERSION);
+  db.close();
+});
+
+test('an older binary cannot open a newer database for writing', t => {
+  const path = tempDbPath(t);
+  const db = new DatabaseSync(path);
+  db.exec(`PRAGMA user_version=${LATEST_SCHEMA_VERSION + 1}`);
+  db.close();
+  assert.throws(() => openDatabase(path), /不兼容/);
+  assert.throws(() => openDatabase(path, { currentOnly: true }), /不兼容/);
+});
+
 test('v22 ledger migration preserves costs and blocks without inventing provider attribution', t => {
   const path=tempDbPath(t);const legacy=new DatabaseSync(path);
   for(const migration of MIGRATIONS.filter(item=>item.version<=22)) legacy.exec(migration.sql);
@@ -381,6 +412,59 @@ test('SSE tells the client to reload the snapshot when events were pruned or the
   assert.deepEqual(recent.map(f => Number(f.id)), [latest - 1, latest]);
 });
 
+test('an already-connected SSE stream closes after API or database token rotation', async t => {
+  const path = tempDbPath(t);
+  const { db } = openDatabase(path);
+  t.after(() => db.close());
+  // 心跳远长于测试：关闭只能来自轮换接口的立即关闭，或几秒一次的令牌核对
+  const { store, token, server } = serve(t, db, { heartbeatMs: 60_000 });
+  const base = await listen(server);
+  /** 打开事件流并在后台读：text 为已收到的内容，ended 在服务端关闭时兑现（带关闭时刻） */
+  const open = async admin => {
+    const abort = new AbortController();
+    t.after(() => abort.abort());
+    const res = await fetch(`${base}/api/v1/events`, authed(admin, { signal: abort.signal }));
+    const stream = { status: res.status, text: '', closedAt: undefined };
+    if (res.status !== 200) return stream;
+    const decoder = new TextDecoder();
+    stream.ended = (async () => {
+      try { for await (const chunk of res.body) stream.text += decoder.decode(chunk, { stream: true }); } catch { /* 测试结束时中止 */ }
+      stream.closedAt = Date.now();
+    })();
+    return stream;
+  };
+  const waitFor = async (check, what, ms = 5_000) => {
+    for (const deadline = Date.now() + ms; !check(); await new Promise(r => setTimeout(r, 10))) {
+      if (Date.now() > deadline) throw new Error(`等不到：${what}`);
+    }
+  };
+
+  const first = await open(token);
+  assert.equal(first.status, 200);
+  const rotatedAt = Date.now();
+  const { token: next } = await (await fetch(`${base}/api/v1/auth/rotate`, authed(token, { method: 'POST' }))).json();
+  await first.ended;
+  assert.ok(first.closedAt - rotatedAt < 1_000, `the old-token stream closes at once on API rotation (${first.closedAt - rotatedAt} ms)`);
+  newWorkItem(store);
+  assert.doesNotMatch(first.text, /work_item.created/);
+
+  // 新令牌打开的流不受影响，照常收到事件，也不会被核对关掉
+  const second = await open(next);
+  assert.equal(second.status, 200);
+  newWorkItem(store);
+  await waitFor(() => /work_item.created/.test(second.text), 'the new-token stream receives events');
+  await new Promise(resolve => setTimeout(resolve, 3_500));
+  assert.equal(second.closedAt, undefined, 'a stream opened with the current token stays open across token checks');
+
+  // 命令行在另一个连接（另一个进程）轮换：几秒内关闭，不等 60 秒的心跳
+  const external = openDatabase(path, { currentOnly: true }).db;
+  const externalAt = Date.now();
+  try { new AdminTokenStore(external).issue(); } finally { external.close(); }
+  await second.ended;
+  assert.ok(second.closedAt - externalAt < 4_500, `the stream closes within a few seconds of CLI rotation (${second.closedAt - externalAt} ms)`);
+  assert.equal((await open(next)).status, 401);
+});
+
 test('config refuses remote listening without TLS', () => {
   assert.throws(
     () => parseTaskCenterConfig({ listen: { host: '0.0.0.0' }, projects: [project] }, process.cwd()),
@@ -590,6 +674,30 @@ test('a stage interrupted too many times stops retrying', async t => {
   await new TaskScheduler(store, createMockExecutor(1), [project], { agents: testAgents, owner: 'core-live', leaseMs, pollIntervalMs: 10, maxStageAttempts: 3 }).tick();
   assert.equal(store.getStageTask(stage.id).status, 'needs_attention');
   assert.match(store.getStageTask(stage.id).attentionReason, /超过自动重试上限 3/);
+});
+
+test('a completed or still-running third attempt is recovered even at the restart limit', async t => {
+  for (const verdict of ['completed', 'reattach']) {
+    const { db } = openDatabase(tempDbPath(t));
+    t.after(() => db.close());
+    let now = 1_000;
+    const store = new TaskStore(db, () => now);
+    const [stage] = store.listStageTasks(publish(store, project.id).id);
+    for (let i = 0; i < 3; i++) {
+      store.claimStage(stage.id, 'old', leaseMs, 'worker');
+      now += leaseMs + 1;
+    }
+    const calls = [];
+    const executor = {
+      async inspectInterrupted() { calls.push('inspect'); return { kind: verdict, output: '旧尝试结论' }; },
+      async reattach() { calls.push('reattach'); return { output: '旧尝试结论' }; },
+      async run({ stage: next }) { assert.notEqual(next.id, stage.id); return { output: 'ok' }; },
+    };
+    await new TaskScheduler(store, executor, [project], { agents: testAgents, leaseMs, owner: 'new', pollIntervalMs: 10, maxStageAttempts: 3 }).runUntilIdle();
+    const settled = store.getStageTask(stage.id);
+    assert.deepEqual([settled.attempts, settled.status, settled.result], [3, 'completed', '旧尝试结论']);
+    assert.deepEqual(calls, verdict === 'completed' ? ['inspect'] : ['inspect', 'reattach']);
+  }
 });
 
 test('core lock: a live same-host core blocks takeover even after heartbeat expiry; a dead one is taken over', t => {

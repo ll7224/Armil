@@ -9,9 +9,9 @@
  */
 import { createHash } from 'node:crypto';
 import { execFileSync } from 'node:child_process';
-import { chmodSync, createReadStream, existsSync, mkdirSync, readdirSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { chmodSync, createReadStream, existsSync, mkdirSync, readdirSync, readFileSync, mkdtempSync, renameSync, lstatSync, realpathSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { hostname } from 'node:os';
-import { join, resolve } from 'node:path';
+import { basename, dirname, join, resolve, sep } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { processAlive } from '../../src/core/process-identity.js';
 import { loadConfig, openReadOnly, parseFlags } from '../acceptance/shared.js';
@@ -23,50 +23,85 @@ const sha256 = (path: string) => new Promise<string>((ok, fail) => {
 
 const { flags } = parseFlags(process.argv.slice(2));
 const config = await loadConfig();
-const dataDir = resolve(config.dataDir);
+const dataDir = realpathSync(config.dataDir);
 const stamp = new Date().toISOString().replace(/[:.]/g, '-');
 const root = flags.get('root') ? resolve(flags.get('root')!) : undefined;
-const out = resolve(flags.get('out') ?? join(root ?? join(dataDir, '..', 'backups'), stamp));
-// VACUUM INTO 不覆盖已有文件：每次备份都写进一个新目录
-if (existsSync(join(out, 'task-center.db'))) throw new Error(`${out} 里已有备份，请换一个目录`);
-mkdirSync(out, { recursive: true, mode: 0o700 });
-
-const db = openReadOnly(config);
-const lock = db.prepare('SELECT owner, pid, hostname, heartbeat_at FROM core_lock WHERE id = 1').get() as { owner: string; pid: number; hostname: string; heartbeat_at: number } | undefined;
-const coreRunning = Boolean(lock && lock.hostname === hostname() && processAlive(lock.pid));
-const version = (db.prepare('PRAGMA user_version').get() as { user_version: number }).user_version;
-const dbCopy = join(out, 'task-center.db');
-db.prepare('VACUUM INTO ?').run(dbCopy);
-db.close();
-// 库里有令牌哈希与用量记录：备份只给当前用户读
-chmodSync(dbCopy, 0o600);
-const copy = new DatabaseSync(dbCopy, { readOnly: true });
-const integrity = (copy.prepare('PRAGMA integrity_check').get() as { integrity_check: string }).integrity_check;
-copy.close();
-
-let data: { path: string; bytes: number } | undefined;
-if (flags.has('with-data')) {
-  if (coreRunning) console.warn('⚠️  核心仍在运行：执行资料与数据库副本不是同一时刻。迁移前请先停止核心再备份。');
-  const archive = join(out, 'data.tar.gz');
-  // 数据库另有一致的副本；以前的快照与迁移前备份不再重复打包
-  execFileSync('tar', ['-czf', archive, '-C', dataDir, '--exclude=*.db', '--exclude=*.db-wal', '--exclude=*.db-shm', '--exclude=snapshots', '.']);
-  chmodSync(archive, 0o600);
-  data = { path: archive, bytes: statSync(archive).size };
-}
-const manifest = {
-  createdAt: new Date().toISOString(), host: hostname(), dataDir, schemaVersion: version,
-  core: lock ? { owner: lock.owner, pid: lock.pid, hostname: lock.hostname, heartbeatAt: new Date(lock.heartbeat_at).toISOString(), running: coreRunning } : undefined,
-  db: { path: dbCopy, bytes: statSync(dbCopy).size, sha256: await sha256(dbCopy), integrity },
-  ...(data ? { data } : {}),
-  desktopSetup: existsSync(join(dataDir, 'desktop-setup.json')) ? '包含在 data.tar.gz（含桌面填写的 Key，注意保管，权限 0600）' : '没有',
-};
-writeFileSync(join(out, 'manifest.json'), `${JSON.stringify(manifest, null, 2)}\n`, { mode: 0o600 });
-// 定时备份只保留最近几份：按时间戳目录名排序，删掉更早的
+if (flags.has('out') && root) throw new Error('--out 与 --root 不能同时使用');
+const requested = resolve(flags.get('out') ?? join(root ?? join(dataDir, '..', 'backups'), stamp));
+const insideData = (path: string) => path === dataDir || path.startsWith(dataDir + sep);
+if (insideData(requested)) throw new Error('备份目录须在数据目录之外');
 const keep = Number(flags.get('keep') ?? 0);
-if (root && keep > 0) {
-  const backups = readdirSync(root).filter(name => /^\d{4}-\d{2}-\d{2}T/.test(name)).sort().reverse();
-  for (const old of backups.slice(keep)) rmSync(join(root, old), { recursive: true, force: true });
+if (!Number.isSafeInteger(keep) || keep < 0) throw new Error('--keep 需要非负整数');
+mkdirSync(dirname(requested), { recursive: true, mode: 0o700 });
+const parent = realpathSync(dirname(requested));
+const out = join(parent, basename(requested));
+if (insideData(out)) throw new Error('备份目录须在数据目录之外');
+if (existsSync(out)) throw new Error(`备份目录已存在：${out}`);
+const format = 'agent-os-backup-v1';
+
+function rotate(): void {
+  const fileMatches = (dir: string, name: string, meta: { path?: string; bytes?: number }) => {
+    const path = join(dir, name);
+    const file = lstatSync(path);
+    return meta.path === path && file.isFile() && file.size === meta.bytes;
+  };
+  const completed = readdirSync(parent, { withFileTypes: true }).filter(entry => {
+    if (!entry.isDirectory() || !/^\d{4}-\d{2}-\d{2}T\d{2}-\d{2}-\d{2}-\d{3}Z$/.test(entry.name)) return false;
+    const dir = join(parent, entry.name);
+    try {
+      const manifestPath = join(dir, 'manifest.json');
+      if (!lstatSync(manifestPath).isFile()) return false;
+      const m = JSON.parse(readFileSync(manifestPath, 'utf8'));
+      return m.format === format && m.dataDir === dataDir && m.db?.integrity === 'ok' && fileMatches(dir, 'task-center.db', m.db)
+        && (!m.data || fileMatches(dir, 'data.tar.gz', m.data));
+    } catch { return false; }
+  }).map(entry => entry.name).sort().reverse();
+  for (const name of completed.slice(keep)) rmSync(join(parent, name), { recursive: true, force: true });
 }
-console.log(`备份完成：${out}`);
-console.log(`数据库 v${version}，${manifest.db.bytes} 字节，完整性 ${integrity}${data ? `；执行资料 ${data.bytes} 字节` : ''}`);
-if (integrity !== 'ok') process.exit(1);
+
+const staging = mkdtempSync(join(parent, '.backup-'));
+try {
+  const dbCopy = join(staging, 'task-center.db');
+  const db = openReadOnly(config);
+  let core;
+  try {
+    const lock = db.prepare('SELECT owner, pid, hostname, heartbeat_at FROM core_lock WHERE id = 1').get() as { owner: string; pid: number; hostname: string; heartbeat_at: number } | undefined;
+    if (lock) core = { owner: lock.owner, pid: lock.pid, hostname: lock.hostname, heartbeatAt: new Date(lock.heartbeat_at).toISOString(), running: lock.hostname === hostname() && processAlive(lock.pid) };
+    db.prepare('VACUUM INTO ?').run(dbCopy);
+  } finally { db.close(); }
+  chmodSync(dbCopy, 0o600);
+  const copy = new DatabaseSync(dbCopy, { readOnly: true });
+  let version: number;
+  try {
+    const integrity = String(copy.prepare('PRAGMA integrity_check').get()?.integrity_check);
+    if (integrity !== 'ok') throw new Error(`数据库完整性检查失败：${integrity}`);
+    version = Number(copy.prepare('PRAGMA user_version').get()?.user_version);
+  } finally { copy.close(); }
+
+  let data: { path: string; bytes: number } | undefined;
+  if (flags.has('with-data')) {
+    if (core?.running) console.warn('核心仍在运行：执行资料与数据库副本不是同一时刻。迁移前请先停止核心再备份。');
+    const archive = join(staging, 'data.tar.gz');
+    // 只过滤根目录自有文件。工作区、恢复现场内的普通数据库和 snapshots 目录必须保留。
+    const entries = readdirSync(dataDir, { encoding: 'buffer' }).filter(entry => {
+      const name = entry.toString('utf8');
+      return !['task-center.db', 'task-center.db-wal', 'task-center.db-shm', 'snapshots'].includes(name) && !/^backup-v\d+-\d+\.db$/.test(name);
+    });
+    const paths = Buffer.concat(entries.flatMap(name => [Buffer.from('./'), name, Buffer.from('\0')]));
+    execFileSync('tar', ['-czf', archive, '--null', '-T', '-'], { cwd: dataDir, input: paths });
+    chmodSync(archive, 0o600);
+    data = { path: join(out, 'data.tar.gz'), bytes: statSync(archive).size };
+  }
+
+  const manifest = {
+    format, createdAt: new Date().toISOString(), host: hostname(), dataDir, schemaVersion: version, core,
+    db: { path: join(out, 'task-center.db'), bytes: statSync(dbCopy).size, sha256: await sha256(dbCopy), integrity: 'ok' },
+    ...(data ? { data } : {}),
+    desktopSetup: existsSync(join(dataDir, 'desktop-setup.json')) ? (data ? '已包含在 data.tar.gz' : '仅备份数据库，未包含') : '没有',
+  };
+  writeFileSync(join(staging, 'manifest.json'), `${JSON.stringify(manifest, null, 2)}\n`, { mode: 0o600 });
+  renameSync(staging, out);
+  if (root && keep > 0) rotate();
+  console.log(`备份完成：${out}`);
+  console.log(`数据库 v${version}，${manifest.db.bytes} 字节，完整性 ok${data ? `；执行资料 ${data.bytes} 字节` : ''}`);
+} finally { rmSync(staging, { recursive: true, force: true }); }

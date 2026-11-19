@@ -13,6 +13,7 @@ import { parseActivity } from '../../../src/task-center/activity.ts';
 import { DockerCli, type RunSpec } from '../../../src/task-center/docker.ts';
 import { DockerStageExecutor } from '../../../src/task-center/docker-executor.ts';
 import { GitWorkspaces } from '../../../src/task-center/git-workspace.ts';
+import { dockerGitReader } from '../../../src/task-center/worker-git.ts';
 import type { TaskCenterConfig } from '../../../src/task-center/config.ts';
 import type { StageExecution } from '../../../src/task-center/executor.ts';
 import type { StageTask } from '../../../src/task-center/store.ts';
@@ -46,7 +47,7 @@ class ProbeDocker extends DockerCli {
       env: { ...spec.env, LOG: `/probe/requests-${spec.name}.jsonl`, ESCALATE_DIR: '/escalate',
         // 每一段都是放行的 git 子命令才越过沙箱；夹带别的命令（例如先 echo 改文件）整条仍在沙箱里
         TOOL_CMD: spec.name.includes('commit') ? 'git add -A && git commit -q --allow-empty -m probe-commit' : 'sleep 5' },
-      command: ['sh', '-c', 'node /probe/fake-model.js >/dev/null 2>&1 & sleep 1; exec "$@"', 'sh', ...command] });
+      command: [...spec.command.slice(0, 3), 'sh', '-c', 'node /probe/fake-model.js >/dev/null 2>&1 & sleep 1; exec "$@"', 'sh', ...command.slice(3)] });
   }
 }
 
@@ -58,7 +59,7 @@ execFileSync('git', ['-C', repo, '-c', 'user.name=t', '-c', 'user.email=t@t', 'c
 
 const dataDir = join(root, 'data');
 const worker = { image, internalNetwork: 'none', gatewayName: 'gw', claudeAllowedTools: ['Read'], codexSandbox: 'workspace-write', liveInput: true } as unknown as TaskCenterConfig['worker'];
-const executor = new DockerStageExecutor({ dataDir, worker, docker: new ProbeDocker(), workspaces: new GitWorkspaces(dataDir) });
+const executor = new DockerStageExecutor({ dataDir, worker, docker: new ProbeDocker(), workspaces: new GitWorkspaces(dataDir, undefined, dockerGitReader(new DockerCli(), image)) });
 const agent = { id: 'coder', role: '程序员', capabilities: ['develop'], engine: 'codex', provider: 'openai', model: 'gpt-test', skills: [], maxConcurrency: 1 } as unknown as StageExecution['agent'];
 const access = { token: ['probe', 'token'].join('-'), anthropicBaseUrl: 'http://127.0.0.1:7421/anthropic', openaiBaseUrl: 'http://127.0.0.1:7421/openai/v1' };
 

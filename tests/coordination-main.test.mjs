@@ -93,6 +93,28 @@ test('write actions become proposal cards; confirming executes once, declining v
   assert.equal(h.store.listWorkItems('a').length, 1);
 });
 
+test('repeating a proposal is idempotent and changing it cannot reuse a visible confirmation', async t => {
+  let shown;
+  const h = fixture(t, async request => {
+    const action = { projectId: 'a', title: '原提议', goal: '先修错误提示' };
+    shown = JSON.parse(await request.execute('publish', action));
+    const same = JSON.parse(await request.execute('publish', action));
+    assert.equal(same.proposalId, shown.proposalId);
+    await assert.rejects(async () => {
+      const reply = JSON.parse(await request.execute('publish', { ...action, title: '不同提议' }));
+      if (reply.error) throw new Error(reply.error);
+    }, /已有待确认提议/);
+    return '等待确认';
+  });
+  const main = h.service.main();
+  h.service.start();
+  const message = say(h, main.id, '修复错误提示');
+  await h.service.idle();
+  assert.equal(h.service.history(main.id).messages.find(row => row.id === message.id).status, 'replied');
+  h.service.confirm(shown.proposalId, 'admin');
+  assert.deepEqual(h.store.listWorkItems('a').map(item => item.title), ['原提议']);
+});
+
 test('a confirmation that no longer applies marks the card failed and changes nothing', async t => {
   let item;
   const h = fixture(t, async request => {

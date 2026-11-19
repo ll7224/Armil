@@ -259,6 +259,8 @@ export interface GateApproval {
 
 /** 一条 CI 检查项 */
 export interface CiCheck {
+  id?: string;
+  completedAt?: string;
   name: string;
   /** success / failure / neutral / skipped / cancelled / timed_out 等；未完成时为 pending */
   conclusion: string;
@@ -616,7 +618,7 @@ export type TaskEvent =
   /** 人直接接管一次执行的每一步（PC-07）：接管、打断这一步、交还（带核对的现场）、接管没有生效 */
   | { seq: number; type: 'stage_task.takeover'; createdAt: string; payload: { workItemId: string; stageId: string; attempt: number; action: TakeoverAction; actor: string; inputSeq?: number; snapshot?: TakeoverSnapshot; reason?: string; resumedFrom?: number } }
   /** 接管的人对一次工具调用的审批（PC-07 第三片）：允许这一次或拒绝；无人接管时核心按白名单拒绝的不记 */
-  | { seq: number; type: 'stage_task.approval'; createdAt: string; payload: { workItemId: string; stageId: string; attempt: number; requestId: string; tool: string; detail: string; allowed: boolean; actor: string; inputSeq: number } }
+  | { seq: number; type: 'stage_task.approval'; createdAt: string; payload: { workItemId: string; stageId: string; attempt: number; requestId: string; tool: string; detail: string; scope?: 'turn'; allowed: boolean; actor: string; inputSeq: number } }
   /** 审批规则的代办（大厅 L7）：登记待执行、执行、撤销或跳过 */
   | { seq: number; type: 'policy_action.updated'; createdAt: string; payload: { action: PolicyAction } }
   /** 被纠正取代的旧尝试迟到的结果：只留作历史证据，不推进工作项 */
@@ -1058,7 +1060,9 @@ export class TaskStore {
       const stage = this.getStageTask(stageId);
       if (!stage) throw new WorkItemControlError(404, `阶段不存在: ${stageId}`);
       const at = new Date(this.now()).toISOString();
-      this.db.prepare('UPDATE stage_tasks SET takeover_by = NULL, takeover_at = NULL, takeover_attempt = NULL, updated_at = ? WHERE id = ?').run(at, stageId);
+      const { changes } = this.db.prepare(`UPDATE stage_tasks SET takeover_by = NULL, takeover_at = NULL, takeover_attempt = NULL, updated_at = ?
+        WHERE id = ? AND attempts = ? AND takeover_attempt = ? AND takeover_by = ?`).run(at, stageId, attempt, attempt, actor);
+      if (changes !== 1) throw new WorkItemControlError(409, '接管状态或执行尝试已变化，请刷新');
       result = this.getStageTask(stageId)!;
       this.appendEvent('stage_task.updated', { stageTask: result }, at);
       this.appendEvent('stage_task.takeover', { workItemId: stage.workItemId, stageId, attempt, action, actor, ...detail }, at);
@@ -1073,7 +1077,7 @@ export class TaskStore {
   }
 
   /** 记下接管的人对一次工具调用的审批（PC-07 第三片）；回答本身已写进控制目录 */
-  recordApproval(stage: StageTask, decision: { requestId: string; tool: string; detail: string; allowed: boolean; inputSeq: number }, actor: string): void {
+  recordApproval(stage: StageTask, decision: { requestId: string; tool: string; detail: string; scope?: 'turn'; allowed: boolean; inputSeq: number }, actor: string): void {
     this.transaction(() => this.appendEvent('stage_task.approval',
       { workItemId: stage.workItemId, stageId: stage.id, attempt: stage.attempts, ...decision, actor }, new Date(this.now()).toISOString()));
   }
@@ -2256,6 +2260,15 @@ export class TaskStore {
     return this.getCiResult(result.workItemId, result.sha)!;
   }
 
+  /** 平台重新查询得到的权威快照。推送的重复通知仍通过 recordCiResult 去重。 */
+  refreshCiResult(result: Omit<CiResult, 'recordedAt'>): CiResult {
+    this.db.prepare(`INSERT INTO ci_results (work_item_id, sha, state, checks, preview_url, recorded_at) VALUES (?, ?, ?, ?, ?, ?)
+      ON CONFLICT (work_item_id, sha) DO UPDATE SET state=excluded.state, checks=excluded.checks,
+        preview_url=excluded.preview_url, recorded_at=excluded.recorded_at`).run(result.workItemId, result.sha, result.state,
+          JSON.stringify(result.checks), result.previewUrl ?? null, new Date(this.now()).toISOString());
+    return this.getCiResult(result.workItemId, result.sha)!;
+  }
+
   getCiResult(workItemId: string, sha: string): CiResult | undefined {
     const row = this.db.prepare('SELECT * FROM ci_results WHERE work_item_id = ? AND sha = ?').get(workItemId, sha) as Row | undefined;
     if (!row) return undefined;
@@ -2322,7 +2335,7 @@ export class TaskStore {
     const at = new Date(this.now()).toISOString();
     this.transaction(() => {
       const { changes } = this.db.prepare(`
-        UPDATE gate_approvals SET status = 'superseded', decision_note = ?, decided_at = ? WHERE id = ? AND status = 'approved'
+        UPDATE gate_approvals SET status = 'superseded', decision_note = ?, decided_at = ? WHERE id = ? AND status IN ('approved','pending')
       `).run(reason, at, id);
       if (changes === 1) this.appendEvent('gate.updated', { gate: this.getGate(id)! }, at);
     });
@@ -2903,8 +2916,10 @@ export class TaskStore {
     const at = new Date(this.now()).toISOString();
     let result!: { candidate: IssueCandidate; change: 'created' | 'changed' | 'unchanged' };
     this.transaction(() => {
-      const row = this.db.prepare('SELECT id FROM issue_candidates WHERE platform = ? AND repo_id = ? AND issue_number = ?')
-        .get(input.platform, input.repoId, input.number) as { id: string } | undefined;
+      this.assertIntakeOwner(input.platform, input.repoId, input.projectId);
+      const row = this.db.prepare('SELECT id, project_id FROM issue_candidates WHERE platform = ? AND repo_id = ? AND issue_number = ?')
+        .get(input.platform, input.repoId, input.number) as { id: string; project_id: string } | undefined;
+      if (row && row.project_id !== input.projectId) throw new Error('该仓库已有其他项目收录，不能更改候选的来源授权');
       const fields = [input.repo, input.url, input.title, input.body, JSON.stringify(input.labels), input.author, input.authorRole,
         input.sourceAuthorized ? 1 : 0, input.authorizationReason, input.issueState, input.sourceVersion, input.sourceUpdatedAt];
       if (!row) {
@@ -2944,6 +2959,12 @@ export class TaskStore {
       result = { candidate, change: 'changed' };
     });
     return result;
+  }
+
+  assertIntakeOwner(platform: string, repoId: string, projectId: string): void {
+    const other = this.db.prepare('SELECT project_id FROM issue_candidates WHERE platform = ? AND repo_id = ? AND project_id <> ? LIMIT 1')
+      .get(platform, repoId, projectId);
+    if (other) throw new Error(`该仓库已有项目 ${String(other.project_id)} 收录，不能更改其候选归属或来源授权`);
   }
 
   getCandidate(id: string): IssueCandidate | undefined {
@@ -3348,6 +3369,64 @@ export class TaskStore {
     const rows = this.db.prepare('SELECT key FROM external_operations WHERE work_item_id = ? AND kind = ? ORDER BY created_at, rowid')
       .all(workItemId, kind) as Array<{ key: string }>;
     return rows.map(row => this.getOperation(row.key)!);
+  }
+
+  /** 单条 SQL 抢占一次派发。跨尝试、跨审批版本和旧记录都只能有一个实际派发者。 */
+  beginRelease(key: string, workItemId: string, intent: Record<string, unknown>): boolean {
+    const at = new Date(this.now()).toISOString();
+    return this.db.prepare(`
+      INSERT INTO external_operations (key, work_item_id, kind, status, result, created_at, updated_at)
+      SELECT ?, ?, 'release', 'pending', ?, ?, ?
+      WHERE NOT EXISTS (SELECT 1 FROM external_operations WHERE work_item_id = ? AND kind = 'release' AND json_extract(result, '$.dispatchRejected') IS NULL)
+      ON CONFLICT (key) DO NOTHING
+    `).run(key, workItemId, JSON.stringify(intent), at, at, workItemId).changes === 1;
+  }
+
+  /**
+   * 对已经核验的缺失回执做比较后写入。平台查询期间换了尝试、停止或轮换令牌时，不再写入。
+   * runId 为 null：管理员确认这条意图没有对应的运行。按平台拒绝派发记下（status done + dispatchRejected），
+   * 同时作废原批准，重试后要重新批准才会派发，绝不沿用旧批准自动再派发。
+   */
+  attachReleaseReceipt(expected: ExternalOperation, input: { stageId: string; attempt: number; runId: number | null; note: string }, actor: string, authorized: () => boolean): void {
+    this.transaction(() => {
+      if (!authorized()) throw new WorkItemControlError(401, '管理员令牌已失效');
+      const stage = this.blockedStage(expected.workItemId, input);
+      const current = this.getOperation(expected.key);
+      if (input.runId === null && current?.kind === 'release' && current.workItemId === expected.workItemId
+        && current.result?.dispatchAbsentConfirmed) return;
+      if (stage.stageKey !== 'release' || stage.status !== 'needs_attention' || !current || current.kind !== 'release'
+        || current.workItemId !== expected.workItemId || current.status !== 'pending' || current.result?.protocol !== 'github-dispatch-v2') {
+        throw new WorkItemControlError(409, '此发布意图不再等待人工关联，请刷新');
+      }
+      if (current.result.runId === input.runId && current.result.receiptAttached) return;
+      if (current.result.runId !== undefined || JSON.stringify(current.result) !== JSON.stringify(expected.result)) {
+        throw new WorkItemControlError(409, '发布意图或回执已变化，请刷新');
+      }
+      const at = new Date(this.now()).toISOString();
+      if (input.runId === null) {
+        const dispatchAbsentConfirmed = { actor, at, note: input.note, stageId: stage.id, attempt: input.attempt };
+        this.recordOperation({ ...current, status: 'done', result: { ...current.result, dispatchRejected: 'confirmed_not_dispatched', dispatchAbsentConfirmed } });
+        const reason = `管理员确认原派发没有发生：${input.note}`;
+        const gateId = current.result.gateId;
+        if (typeof gateId === 'string' && this.db.prepare(`UPDATE gate_approvals SET status = 'superseded', decision_note = ?, decided_at = ?
+          WHERE id = ? AND status IN ('approved','pending')`).run(reason, at, gateId).changes === 1) {
+          this.appendEvent('gate.updated', { gate: this.getGate(gateId)! }, at);
+        }
+        this.db.prepare('UPDATE stage_tasks SET attention_reason = ?, updated_at = ? WHERE id = ?')
+          .run('已确认原发布意图没有对应的 Actions 运行。重试当前阶段会重新开出发布审批，批准后才会再次派发。', at, stage.id);
+        this.appendEvent('stage_task.updated', { stageTask: this.getStageTask(stage.id)! }, at);
+        return;
+      }
+      if (this.db.prepare(`SELECT 1 FROM external_operations WHERE kind = 'release' AND key <> ?
+        AND json_extract(result, '$.protocol') = 'github-dispatch-v2' AND json_extract(result, '$.runId') = ?`).get(current.key, input.runId)) {
+        throw new WorkItemControlError(409, '该 Actions 运行已关联到另一条发布意图');
+      }
+      const receiptAttached = { actor, at, note: input.note, stageId: stage.id, attempt: input.attempt };
+      this.recordOperation({ ...current, result: { ...current.result, runId: input.runId, receiptAttached } });
+      this.db.prepare('UPDATE stage_tasks SET attention_reason = ?, updated_at = ? WHERE id = ?')
+        .run(`已关联发布运行 #${input.runId}。重试当前阶段以核验部署。`, receiptAttached.at, stage.id);
+      this.appendEvent('stage_task.updated', { stageTask: this.getStageTask(stage.id)! }, receiptAttached.at);
+    });
   }
 
   /** 写入或更新外部操作记录：开始时记 pending，确认完成后记 done 并附结果 */

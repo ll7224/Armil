@@ -1,7 +1,7 @@
 import test, { after, before } from 'node:test';
 import assert from 'node:assert/strict';
 import { execFileSync, spawnSync } from 'node:child_process';
-import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createServer } from 'node:http';
@@ -271,7 +271,7 @@ test('a stage runs in a labelled container on its own worktree and leaves a comm
   assert.match(stage.result, /完成：新增 hello\.txt/);
   assert.match(stage.result, new RegExp(`分支 agent-os/${item.id} 新增提交：\\n- [0-9a-f]{8} add hello`));
 
-  const mirror = join(h.data, 'repos', 'demo.git');
+  const mirror = join(h.data, 'core-repos', 'demo.git');
   assert.deepEqual(branchLog(mirror, `agent-os/${item.id}`), ['Agent OS Worker|add hello', 't|init']);
   assert.equal(execFileSync('git', ['-C', h.repo, 'branch', '--list', 'agent-os/*']).toString().trim(), '', 'the user repo is untouched');
 
@@ -348,6 +348,8 @@ test('after a core restart the still-running container is reattached, not rerun'
   assert.equal(running.name, `aos-${stage.id}-a1`);
   const recordPath = join(first.data, 'attempts', stage.id, 'attempt-1.json');
   const record = JSON.parse(readFileSync(recordPath, 'utf8'));
+  const mounts = JSON.parse((await docker.exec(['inspect', '--format', '{{json .Mounts}}', running.id])).stdout);
+  assert.deepEqual(mounts.filter(m => m.RW).map(m => m.Destination), [record.worktree]);
 
   // 核心停机：脱离容器但不停止它，认领留在数据库
   await first.scheduler.stop();
@@ -366,7 +368,7 @@ test('after a core restart the still-running container is reattached, not rerun'
   const done = second.store.getStageTask(stage.id);
   assert.equal(done.status, 'completed', done.error);
   assert.equal(done.attempts, 1, 'reattached, not a new attempt');
-  assert.deepEqual(branchLog(join(first.data, 'repos', 'demo.git'), `agent-os/${item.id}`)[0], 'Agent OS Worker|add hello');
+  assert.deepEqual(branchLog(join(first.data, 'core-repos', 'demo.git'), `agent-os/${item.id}`)[0], 'Agent OS Worker|add hello');
   assert.equal(second.access.resolve(record.accessToken), undefined);
   assert.match((await readStageLog(first.data, done)).text, /等待放行[\s\S]*"type":"result"/, 'the replayed log covers the whole run');
 });
@@ -612,13 +614,13 @@ test('codex workers get the custom seccomp profile; claude-code workers keep the
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   const specs = [];
   const executor = new DockerStageExecutor({ dataDir: dir, worker,
-    workspaces: { prepare: async () => ({ worktree: dir, mirror: dir, branch: 'b', baseCommit: 'c' }) },
+    workspaces: { prepareWorker: async () => ({ worktree: dir, mirror: dir, branch: 'b', baseCommit: 'c' }) },
     docker: { remove: async () => {}, runDetached: async spec => { specs.push(spec); throw new Error('stop after spec'); } }, commandFor: () => [] });
   const agent = { id: 'a', role: 'r', capabilities: ['develop'], provider: 'openai', model: 'm', skills: [], maxConcurrency: 1 };
   for (const [index, engine] of ['codex', 'claude-code'].entries()) {
     await assert.rejects(executor.run({ stage: { id: `s${index}`, attempts: 1, stageKey: 'develop', capability: 'develop' },
       workItem: { id: 'w', template: 'development', title: 't', goal: 'g' }, project: { id: 'p', workspaceDir: dir },
-      agent: { ...agent, engine }, modelAccess: { token: 't', anthropicBaseUrl: 'http://proxy/anthropic', openaiBaseUrl: 'http://proxy/openai/v1' } }), /stop after spec/);
+      agent: { ...agent, engine }, signal: new AbortController().signal, modelAccess: { token: 't', anthropicBaseUrl: 'http://proxy/anthropic', openaiBaseUrl: 'http://proxy/openai/v1' } }), /stop after spec/);
   }
   assert.deepEqual(specs[0].securityOpts, [`seccomp=${CODEX_SECCOMP_PROFILE}`]);
   assert.equal(specs[1].securityOpts, undefined);
@@ -629,13 +631,13 @@ test('on an AppArmor host codex workers also get the agent-os-codex AppArmor pro
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   const specs = [];
   const executor = new DockerStageExecutor({ dataDir: dir, worker,
-    workspaces: { prepare: async () => ({ worktree: dir, mirror: dir, branch: 'b', baseCommit: 'c' }) },
+    workspaces: { prepareWorker: async () => ({ worktree: dir, mirror: dir, branch: 'b', baseCommit: 'c' }) },
     docker: { appArmorEnabled: async () => true, remove: async () => {}, runDetached: async spec => { specs.push(spec); throw new Error('stop after spec'); } }, commandFor: () => [] });
   const agent = { id: 'a', role: 'r', capabilities: ['develop'], provider: 'openai', model: 'm', skills: [], maxConcurrency: 1 };
   for (const [index, engine] of ['codex', 'claude-code'].entries()) {
     await assert.rejects(executor.run({ stage: { id: `s${index}`, attempts: 1, stageKey: 'develop', capability: 'develop' },
       workItem: { id: 'w', template: 'development', title: 't', goal: 'g' }, project: { id: 'p', workspaceDir: dir },
-      agent: { ...agent, engine }, modelAccess: { token: 't', anthropicBaseUrl: 'http://proxy/anthropic', openaiBaseUrl: 'http://proxy/openai/v1' } }), /stop after spec/);
+      agent: { ...agent, engine }, signal: new AbortController().signal, modelAccess: { token: 't', anthropicBaseUrl: 'http://proxy/anthropic', openaiBaseUrl: 'http://proxy/openai/v1' } }), /stop after spec/);
   }
   assert.deepEqual(specs[0].securityOpts, [`seccomp=${CODEX_SECCOMP_PROFILE}`, `apparmor=${CODEX_APPARMOR_PROFILE}`]);
   assert.equal(specs[1].securityOpts, undefined);
@@ -812,4 +814,109 @@ test('the daemon only reports a remote attempt as stopped after its real contain
   // docker 命令不可用：查询失败必须抛错，不能当成已停止
   const broken = new DockerContainerRunner({ image: IMAGE, internalNetwork: worker.internalNetwork, modelPort: 1, egressPort: 2, docker: new DockerCli('/nonexistent/docker') });
   await assert.rejects(broken.ensureStopped(key), /查询容器失败/);
+});
+
+test('upgrade imports reviewed branches and baselines without trusting the old mirror configuration', needsDocker, async t => {
+  const { mkdirSync } = await import('node:fs');
+  const { migrateLegacyMirror } = await import('../src/task-center/legacy-mirror.ts');
+  const { GitWorkspaces } = await import('../src/task-center/git-workspace.ts');
+  const root = mkdtempSync(join(tmpdir(), 'legacy-git-migration-'));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const old = join(root, 'repos/p.git'), source = join(root, 'source');
+  mkdirSync(join(root, 'repos')); mkdirSync(source);
+  const git = (repo, ...args) => execFileSync('git', ['-C', repo, '-c', 'user.name=t', '-c', 'user.email=t@test', ...args], { encoding: 'utf8' }).trim();
+  git(source, 'init', '-q', '-b', 'main'); git(source, 'commit', '--allow-empty', '-qm', 'base');
+  const base = git(source, 'rev-parse', 'HEAD');
+  git(source, 'checkout', '-qb', 'agent-os/item'); git(source, 'commit', '--allow-empty', '-qm', 'feature');
+  const head = git(source, 'rev-parse', 'HEAD');
+  git(root, 'clone', '--bare', '-q', source, old);
+  git(old, 'update-ref', 'refs/agent-os-base/item', base); git(old, 'config', 'old.marker', 'untrusted');
+  const workspaces = new GitWorkspaces(root);
+  await assert.rejects(workspaces.deliveryRange('p', 'item'), /旧 Git 镜像/);
+  const refs = await migrateLegacyMirror(root, 'p', IMAGE);
+  assert.deepEqual(refs, { 'refs/heads/agent-os/item': head, 'refs/agent-os-base/item': base });
+  await assert.rejects(migrateLegacyMirror(root, 'p', IMAGE, {}), /清单不符/);
+  await migrateLegacyMirror(root, 'p', IMAGE, refs);
+  const range = await workspaces.deliveryRange('p', 'item');
+  assert.deepEqual([range.base, range.head], [base, head]);
+  assert.throws(() => git(range.mirror, 'config', '--get', 'old.marker'));
+  assert.equal(git(old, 'config', '--get', 'old.marker'), 'untrusted');
+});
+
+/** 写一条升级前的尝试记录（没有 gitIsolation，挂着共享镜像）；返回记录与 worktree 里的一个未提交文件 */
+function writeLegacyRecord(dataDir, stage, extra = {}) {
+  const worktree = join(dataDir, 'worktrees', stage.id);
+  mkdirSync(worktree, { recursive: true });
+  writeFileSync(join(worktree, 'draft.txt'), 'uncommitted work\n');
+  const logPath = join(dataDir, 'logs', stage.id, `attempt-${stage.attempts}.log`);
+  mkdirSync(join(dataDir, 'logs', stage.id), { recursive: true });
+  writeFileSync(logPath, '{"type":"system","subtype":"init"}\n');
+  const record = { container: `aos-${stage.id}-a${stage.attempts}`, engine: 'claude-code', worktree, mirror: join(dataDir, 'repos', 'p.git'), branch: 'agent-os/w',
+    baseCommit: 'c0ffee', logPath, startedAt: new Date().toISOString(), accessToken: ['legacy', 'attempt', 'token'].join('-'), ...extra };
+  mkdirSync(join(dataDir, 'attempts', stage.id), { recursive: true });
+  writeFileSync(join(dataDir, 'attempts', stage.id, `attempt-${stage.attempts}.json`), JSON.stringify(record));
+  return { record, worktree, logPath };
+}
+
+test('a legacy attempt found after the upgrade is stopped by its attempt label, keeping logs and worktree, then left for a human', async t => {
+  const dataDir = mkdtempSync(join(tmpdir(), 'legacy-stop-'));
+  t.after(() => rmSync(dataDir, { recursive: true, force: true }));
+  const stage = { id: 'legacy1', attempts: 2 };
+  const { worktree, logPath } = writeLegacyRecord(dataDir, stage);
+  const calls = [];
+  let state = 'running';
+  const fake = {
+    findByLabel: async labels => { calls.push(['find', labels]); return [{ id: 'cid1', name: 'aos-legacy1-a2', state }]; },
+    exec: async args => { calls.push(['exec', args]); state = 'exited'; return { code: 0, stdout: '', stderr: '' }; },
+    state: async () => { throw new Error('legacy attempts must not be reattached or backfilled'); },
+    remove: async () => { throw new Error('the container is kept so its logs stay readable'); },
+  };
+  const executor = new DockerStageExecutor({ dataDir, worker, docker: fake, workspaces: {} });
+  const verdict = await executor.inspectInterrupted(stage, {}, undefined);
+  assert.equal(verdict.kind, 'unknown');
+  assert.match(verdict.reason, /旧版尝试.*已停止旧容器.*迁移后重试/);
+  assert.deepEqual(calls[0], ['find', { 'agent-os.managed': 'true', 'agent-os.attempt': 'legacy1-a2' }]);
+  assert.deepEqual(calls[1], ['exec', ['stop', '--time', '5', 'cid1']]);
+  assert.equal(readFileSync(join(worktree, 'draft.txt'), 'utf8'), 'uncommitted work\n');
+  assert.ok(existsSync(logPath));
+
+  // 停不下来：原因里写明失败与 docker 的报错，而不是当成已停止
+  state = 'running';
+  fake.exec = async args => { calls.push(['exec', args]); return { code: 1, stdout: '', stderr: 'permission denied while trying to connect' }; };
+  const failed = await executor.inspectInterrupted(stage, {}, undefined);
+  assert.equal(failed.kind, 'unknown');
+  assert.match(failed.reason, /自动停止旧容器失败.*permission denied while trying to connect/);
+  // 停止命令返回成功但容器仍在运行，同样如实说明
+  fake.exec = async () => ({ code: 0, stdout: '', stderr: '' });
+  assert.match((await executor.inspectInterrupted(stage, {}, undefined)).reason, /自动停止旧容器失败.*aos-legacy1-a2 仍在运行/);
+  // Docker 不可用（查询失败）
+  fake.findByLabel = async () => { throw new Error('查询容器失败：Cannot connect to the Docker daemon'); };
+  assert.match((await executor.inspectInterrupted(stage, {}, undefined)).reason, /自动停止旧容器失败.*Cannot connect/);
+  // 未隔离的旧接管记录（有 gitIsolation 但 controlDir 不是隔离转发器）同样停止
+  writeLegacyRecord(dataDir, { id: 'legacy2', attempts: 1 }, { gitIsolation: 1, controlDir: join(dataDir, 'control', 'legacy2-a1') });
+  const stops = [];
+  const executor2 = new DockerStageExecutor({ dataDir, worker, workspaces: {}, docker: {
+    findByLabel: async () => (stops.length ? [{ id: 'cid2', name: 'aos-legacy2-a1', state: 'exited' }] : [{ id: 'cid2', name: 'aos-legacy2-a1', state: 'running' }]),
+    exec: async args => { stops.push(args); return { code: 0, stdout: '', stderr: '' }; },
+  } });
+  assert.match((await executor2.inspectInterrupted({ id: 'legacy2', attempts: 1 }, {}, undefined)).reason, /已停止旧容器/);
+  assert.deepEqual(stops, [['stop', '--time', '5', 'cid2']]);
+});
+
+test('with real Docker a running legacy container is stopped (not removed) when the core inspects it after the upgrade', needsDocker, async t => {
+  const dataDir = mkdtempSync(join(tmpdir(), 'legacy-stop-docker-'));
+  t.after(() => rmSync(dataDir, { recursive: true, force: true }));
+  const stage = { id: `legacy-${Date.now()}`, attempts: 1 };
+  const { record, worktree } = writeLegacyRecord(dataDir, stage);
+  t.after(() => docker.remove(record.container));
+  await docker.runDetached({ name: record.container, image: IMAGE, labels: { 'agent-os.managed': 'true', 'agent-os.attempt': `${stage.id}-a1`, 'agent-os.stage': stage.id },
+    mounts: [], workdir: '/tmp', network: worker.internalNetwork, env: {}, command: ['sh', '-c', 'echo legacy-running; sleep 300'] });
+  await until(async () => (await docker.exec(['logs', record.container])).stdout.includes('legacy-running'));
+  const executor = new DockerStageExecutor({ dataDir, worker, docker });
+  const verdict = await executor.inspectInterrupted(stage, {}, undefined);
+  assert.equal(verdict.kind, 'unknown');
+  assert.match(verdict.reason, /已停止旧容器/);
+  assert.equal((await docker.state(record.container))?.state, 'exited', 'stopped but kept');
+  assert.match((await docker.exec(['logs', record.container])).stdout, /legacy-running/, 'container logs remain readable');
+  assert.equal(readFileSync(join(worktree, 'draft.txt'), 'utf8'), 'uncommitted work\n');
 });

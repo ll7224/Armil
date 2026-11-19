@@ -10,6 +10,8 @@
 
 从 `config/task-center.example.json` 复制为 `config/task-center.json`，在示例基础上：
 
+重跑下方的代办合并与发布用例前，先按[代码平台权限与发布配置](../deployment.md#为-github-项目启用合并后的发布)准备分支规则和部署回执，再为沙箱 A 显式设置 `repository.manualMerge: false`。下方的结果表保留首期验收记录。
+
 | 项 | 要求 |
 | --- | --- |
 | `executor` | `docker`，并已运行 `pnpm center:worker-image` |

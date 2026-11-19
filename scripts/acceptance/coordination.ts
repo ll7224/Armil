@@ -15,6 +15,7 @@ import { DockerCli } from '../../src/task-center/docker.js';
 import { ensureGateway } from '../../src/task-center/gateway.js';
 import { DockerStageExecutor } from '../../src/task-center/docker-executor.js';
 import { GitWorkspaces } from '../../src/task-center/git-workspace.js';
+import { dockerGitReader } from '../../src/task-center/worker-git.js';
 import { RoutingExecutor } from '../../src/task-center/executor.js';
 import { DirectStageExecutor } from '../../src/task-center/classifier.js';
 import { ProductFlowExecutor } from '../../src/task-center/product.js';
@@ -59,7 +60,7 @@ try {
  const reason=await ensureGateway(docker,{worker,modelProxy:{...config.modelProxy,port:modelPort},egressProxy:{...config.egressProxy,port:egressPort}});
  if(reason)throw new Error(reason);
  const modelAccess={registry,anthropicBaseUrl:`http://127.0.0.1:${modelPort}/anthropic`,openaiBaseUrl:`http://127.0.0.1:${modelPort}/openai/v1`};
- const cli=new DockerStageExecutor({dataDir,worker,docker,workspaces:new GitWorkspaces(dataDir)});
+ const cli=new DockerStageExecutor({dataDir,worker,docker,workspaces:new GitWorkspaces(dataDir, undefined, dockerGitReader(docker, worker.image))});
  const executor=new ProductFlowExecutor(store,new RoutingExecutor({direct:new DirectStageExecutor(),cli,core:{}}));
  scheduler=new TaskScheduler(store,executor,[project],{owner:runId,agents,leaseMs:30000,pollIntervalMs:200,globalConcurrency:1,maxStageAttempts:1,modelAccess});
  coordination=new CoordinationService({db,store,agents,projects:[project],modelAccess});

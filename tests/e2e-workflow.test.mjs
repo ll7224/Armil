@@ -1,14 +1,9 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { resolve, join } from 'node:path';
-import { mkdtemp, rm } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { execFileSync } from 'node:child_process';
-import dotenv from 'dotenv';
-
-// 加载环境变量
-dotenv.config({ path: resolve('.env') });
-
 import { loadAgentOsConfig } from '../src/core/bot-registry.ts';
 import { TeamRegistry } from '../src/core/team-registry.ts';
 import { SessionManager } from '../src/core/session-manager.ts';
@@ -38,8 +33,22 @@ import {
 } from '../src/im/card.ts';
 import { buildMentionPostContent, extractMessageText } from '../src/im/lark.ts';
 
-test('1. 配置加载与团队技能完整性验证 (Team & Skill Integrity)', async () => {
-  const config = await loadAgentOsConfig(resolve('config/bots.json'));
+test('1. 配置加载与团队技能完整性验证 (Team & Skill Integrity)', async t => {
+  const workspace = await mkdtemp(join(tmpdir(), 'team-skills-'));
+  t.after(() => rm(workspace, { recursive: true, force: true }));
+  const path = resolve('config/bots.example.json');
+  const example = JSON.parse(await readFile(path, 'utf8'));
+  const env = {};
+  for (const bot of example.bots) {
+    env[bot.appIdEnv] = `fixture-${bot.id}`;
+    env[bot.appSecretEnv] = 'fixture';
+    for (const skill of bot.skills) {
+      const dir = join(workspace, '.agents/skills', skill);
+      await mkdir(dir, { recursive: true });
+      await writeFile(join(dir, 'SKILL.md'), `# ${skill}\n`);
+    }
+  }
+  const config = await loadAgentOsConfig(path, env, workspace);
   assert.equal(config.teamLeaderId, 'ceo-assistant');
   assert.equal(config.bots.length, 3);
 
@@ -435,7 +444,9 @@ test('9. 定时任务存储与管理 (Schedule Store)', async () => {
   }
 });
 
-test('10. 真实网络巡检探针输出校验 (Real Network Probe Output)', () => {
+test('10. 真实网络巡检探针输出校验 (Real Network Probe Output)', {
+  skip: process.env.AGENT_OS_TEST_LIVE_NETWORK !== '1' && '需要读取本机网络与代理的实际状态；仅在巡检机器上按需运行',
+}, () => {
   const outputStr = execFileSync(
     'pnpm',
     ['tsx', 'scripts/fetch-network-data.ts'],

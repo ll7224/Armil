@@ -197,6 +197,33 @@ test('首次启用不补发启用前的历史事件', async t => {
   assert.equal(fake.sent.length, 0);
 });
 
+test('Feishu gets the same message idempotency key after a lost response', async t => {
+  const { open, clock } = database(t);
+  const { store } = open();
+  const uuids = [];
+  const delivered = new Set();
+  const channel = new FeishuChannel({ appId: 'fixture', appSecret: 'fixture', baseUrl: 'https://feishu.invalid', fetchImpl: async (url, init) => {
+    if (url.endsWith('/tenant_access_token/internal')) return Response.json({ code: 0, tenant_access_token: 'fixture', expire: 7200 });
+    const { uuid } = JSON.parse(init.body);
+    assert.ok(uuid && uuid.length <= 50);
+    uuids.push(uuid);
+    delivered.add(uuid);
+    if (uuids.length === 1) throw new Error('响应丢失');
+    return Response.json({ code: 0, data: { message_id: 'om_already_received' } });
+  } });
+  const n = notifier(store, channel, clock);
+  n.start();
+  t.after(() => n.stop());
+  const { stage } = claimedStage(store);
+  store.markNeedsAttention(stage.id, 'core', '需要管理员');
+  await n.kick();
+  clock.now += 1_000;
+  await n.kick();
+  assert.equal(uuids.length, 2);
+  assert.equal(delivered.size, 1);
+  assert.equal(store.getNotification(`attention:${stage.id}:${stage.attempts}`).status, 'sent');
+});
+
 test('执行用量异常：每次尝试只通知一次，执行不中止，深链接指向任务', async t => {
   const { open, clock } = database(t);
   const { store } = open();
@@ -277,7 +304,8 @@ test('门禁审批待定时通知一次；发布阶段核验完成推送 release
   store.openGate({ projectId: 'demo', workItemId: item.id, stageId: stage.id, gate: 'release', subject, objectVersion: 'v1', evidence: {} });
   await n.kick();
   store.decideGate(gate.id, 'approved', 'admin');
-  store.recordOperation({ key: `release:${item.id}`, workItemId: item.id, kind: 'release', status: 'done' });
+  store.recordOperation({ key: `release:${item.id}`, workItemId: item.id, kind: 'release', status: 'done',
+    result: { conclusion: 'success', deploymentId: 12, verifiedAt: '2026-11-19T10:00:00Z' } });
   store.completeStage(stage.id, 'core', '发布流水线运行成功，已核验');
   await n.kick();
 

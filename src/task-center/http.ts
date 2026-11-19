@@ -28,6 +28,8 @@ import type { AgentEngine } from './config.js';
 import type { DiscussionService } from './discussion.js';
 import { MachineError, type MachineStore, type WorkerMachine } from './machines.js';
 import type { RemoteStageExecutor } from './remote-executor.js';
+import type { ReleaseGateExecutor } from './release-gate.js';
+import { ReleaseReceiptInputSchema } from './api-contract.js';
 
 /** JSON 请求体上限（字节） */
 const MAX_BODY_BYTES = 64 * 1024;
@@ -82,6 +84,7 @@ export interface TaskCenterApiDeps {
   /** SSE 心跳间隔（毫秒），防止代理或浏览器因空闲断开；默认 15 秒 */
   heartbeatMs?: number;
   controls?: Pick<TaskScheduler, 'workItemControls' | 'controlWorkItem' | 'publishOptions' | 'requestedAgentsReason' | 'instructWorkItem' | 'decideInstruction'>;
+  releaseRecovery?: Pick<ReleaseGateExecutor, 'missingReceipt' | 'attachReceipt'>;
   /** 桌面接入配置；旧核心与只读调用者可以不启用 */
   setup?: SetupService;
   connectionDiagnostics?: ConnectionDiagnostics;
@@ -207,6 +210,13 @@ function streamEvents(req: IncomingMessage, res: ServerResponse, url: URL, deps:
     }
   }
 
+  // 打开时已经过令牌认证；之后令牌是否仍有效由 SseStreams 核对（经接口轮换立即关闭，命令行轮换几秒内关闭），推送事件时不再查库
+  const token = bearerToken(req.headers.authorization);
+  const authorized = () => {
+    if (deps.tokens.verify(token)) return true;
+    res.end();
+    return false;
+  };
   /** 已写给客户端的最后一个序号；未指定起点时只推送连接之后的新事件 */
   let cursor = requested ?? latestSeq;
   /** 防止 flush 重入（写事件期间又触发通知） */
@@ -217,7 +227,10 @@ function streamEvents(req: IncomingMessage, res: ServerResponse, url: URL, deps:
     flushing = true;
     try {
       for (let batch = store.listEventsAfter(cursor); batch.length > 0; batch = store.listEventsAfter(cursor)) {
-        for (const event of batch) writeEvent(res, event);
+        for (const event of batch) {
+          if (res.writableEnded) return;
+          writeEvent(res, event);
+        }
         cursor = batch.at(-1)!.seq;
       }
     } finally {
@@ -226,12 +239,71 @@ function streamEvents(req: IncomingMessage, res: ServerResponse, url: URL, deps:
   };
 
   const unsubscribe = store.onEvents(flush);
-  const heartbeat = setInterval(() => res.write(': ping\n\n'), deps.heartbeatMs ?? 15_000);
-  req.on('close', () => {
+  const heartbeatMs = deps.heartbeatMs ?? 15_000;
+  const unregister = sseStreams(deps.tokens).add(token, () => res.end(), Math.min(heartbeatMs, SSE_TOKEN_CHECK_MS));
+  const heartbeat = setInterval(() => { if (!res.writableEnded && authorized()) res.write(': ping\n\n'); }, heartbeatMs);
+  res.on('close', () => {
     unsubscribe();
+    unregister();
     clearInterval(heartbeat);
   });
   flush();
+}
+
+/** 令牌有效性的核对间隔上限：命令行（另一个进程）轮换令牌后，旧令牌打开的事件流最迟这么久关闭 */
+const SSE_TOKEN_CHECK_MS = 3_000;
+
+/**
+ * 同一令牌存储上打开着的 SSE 事件流。
+ * - 本进程经 `/api/v1/auth/rotate` 轮换令牌：`closeExcept` 立即关闭旧令牌打开的流；
+ * - 命令行在另一个进程轮换：定时核对，每轮对每个不同的令牌只查一次库（按哈希的主键查询），推送事件时不查库。
+ * 没有打开的流时停掉定时器；定时器 unref，不阻止进程退出。
+ */
+class SseStreams {
+  private readonly streams = new Set<{ token: string | undefined; close: () => void }>();
+  private timer?: NodeJS.Timeout;
+
+  constructor(private readonly tokens: Pick<AdminTokenStore, 'verify'>) {}
+
+  /** 登记一条流；返回注销函数（流关闭时调用） */
+  add(token: string | undefined, close: () => void, checkMs: number): () => void {
+    const entry = { token, close };
+    this.streams.add(entry);
+    if (!this.timer) {
+      this.timer = setInterval(() => this.check(), checkMs);
+      this.timer.unref();
+    }
+    return () => {
+      this.streams.delete(entry);
+      if (this.streams.size === 0 && this.timer) { clearInterval(this.timer); this.timer = undefined; }
+    };
+  }
+
+  /** 关闭不是用 keep 打开的全部流（经接口轮换令牌后调用，新令牌刚签发，还没有流用它） */
+  closeExcept(keep: string): void {
+    for (const entry of [...this.streams]) if (entry.token !== keep) entry.close();
+  }
+
+  /** 核对每个令牌是否仍有效，关闭失效令牌的流；查库出错时按失效处理（宁可让客户端重连，也不放过已吊销的令牌） */
+  private check(): void {
+    const valid = new Map<string | undefined, boolean>();
+    for (const entry of [...this.streams]) {
+      if (!valid.has(entry.token)) {
+        let ok = false;
+        try { ok = this.tokens.verify(entry.token); } catch { ok = false; }
+        valid.set(entry.token, ok);
+      }
+      if (!valid.get(entry.token)) entry.close();
+    }
+  }
+}
+
+/** 按令牌存储共享事件流登记：轮换接口与事件流用同一个 AdminTokenStore 实例 */
+const sseRegistries = new WeakMap<object, SseStreams>();
+function sseStreams(tokens: Pick<AdminTokenStore, 'verify'>): SseStreams {
+  let registry = sseRegistries.get(tokens);
+  if (!registry) sseRegistries.set(tokens, registry = new SseStreams(tokens));
+  return registry;
 }
 
 /** 构造管理 API 的请求处理函数（不含监听），便于测试直接挂到任意 server 上 */
@@ -255,6 +327,7 @@ export function createTaskCenterHandler(deps: TaskCenterApiDeps): RequestListene
       ...(diffSummary ? { diffSummary } : {}),
       cleanups: store.listCleanups({ workItemId: id }),
       controls: deps.controls?.workItemControls(id),
+      missingReleaseReceipt: deps.releaseRecovery?.missingReceipt(workItem),
       instructions: store.listInstructions(id),
       relations: store.listRelations(id),
       inputManifests: Object.fromEntries(store.listStageTasks(id).flatMap(stage => { const manifest = store.inputManifest(stage.id); return manifest ? [[stage.id, manifest]] : []; })),
@@ -371,7 +444,12 @@ export function createTaskCenterHandler(deps: TaskCenterApiDeps): RequestListene
       return send(res, 200, deps.setup.creationStatus(creation[1]));
     }
 
-    if (path === '/api/v1/auth/rotate' && method === 'POST') return send(res, 200, { token: tokens.issue() });
+    if (path === '/api/v1/auth/rotate' && method === 'POST') {
+      const token = tokens.issue();
+      // 旧令牌打开的事件流立即关闭，不等下一次核对
+      sseStreams(tokens).closeExcept(token);
+      return send(res, 200, { token });
+    }
     if (path === '/api/v1/setup') {
       if (!deps.setup) throw new HttpError(503, '当前核心未启用桌面接入配置');
       res.setHeader('cache-control', 'no-store');
@@ -619,6 +697,7 @@ export function createTaskCenterHandler(deps: TaskCenterApiDeps): RequestListene
     if (stageControl && method === 'POST') {
       const stage = store.getStageTask(decodeURIComponent(stageControl[1]));
       if (!stage) throw new HttpError(404, `阶段不存在: ${stageControl[1]}`);
+      if (String(stage.attempts) !== url.searchParams.get('attempt')) throw new HttpError(409, '执行尝试已变化，请刷新后操作');
       if (!deps.liveInput) throw new HttpError(409, TAKEOVER_UNAVAILABLE);
       const live = deps.liveInput;
       if (stageControl[2] === 'takeover') {
@@ -651,6 +730,7 @@ export function createTaskCenterHandler(deps: TaskCenterApiDeps): RequestListene
     if (approval && method === 'POST') {
       const stage = store.getStageTask(decodeURIComponent(approval[1]));
       if (!stage) throw new HttpError(404, `阶段不存在: ${approval[1]}`);
+      if (String(stage.attempts) !== url.searchParams.get('attempt')) throw new HttpError(409, '执行尝试已变化，请刷新后操作');
       if (!deps.liveInput) throw new HttpError(409, TAKEOVER_UNAVAILABLE);
       const parsed = StageApprovalDecisionSchema.safeParse(await readJson(req));
       if (!parsed.success) throw new HttpError(400, parsed.error.issues[0]?.message ?? '请求无效');
@@ -659,7 +739,7 @@ export function createTaskCenterHandler(deps: TaskCenterApiDeps): RequestListene
       let decided: { seq: number; request: ApprovalView };
       try { decided = await deps.liveInput.decide(stage, decodeURIComponent(approval[2]), allowed, ADMIN_ACTOR); }
       catch (error) { throw new HttpError(409, (error as Error).message); }
-      store.recordApproval(stage, { requestId: decided.request.id, tool: decided.request.tool, detail: decided.request.detail, allowed, inputSeq: decided.seq }, ADMIN_ACTOR);
+      store.recordApproval(stage, { requestId: decided.request.id, tool: decided.request.tool, detail: decided.request.detail, scope: decided.request.scope, allowed, inputSeq: decided.seq }, ADMIN_ACTOR);
       return send(res, 202, { seq: decided.seq, approval: decided.request });
     }
 
@@ -790,6 +870,16 @@ export function createTaskCenterHandler(deps: TaskCenterApiDeps): RequestListene
       if (!parsed.success) throw new HttpError(400, parsed.error.issues.map(issue => issue.message).join('；'));
       const id = decodeURIComponent(instructionDecision[1]);
       deps.controls.decideInstruction(id, decodeURIComponent(instructionDecision[2]), parsed.data.decision, parsed.data.note, ADMIN_ACTOR);
+      return send(res, 200, workItemView(id));
+    }
+    const receipt = /^\/api\/v1\/work-items\/([^/]+)\/release-receipt$/.exec(path);
+    if (receipt && method === 'POST') {
+      if (!deps.releaseRecovery) throw new HttpError(503, '该核心未启用发布回执恢复');
+      const parsed = ReleaseReceiptInputSchema.safeParse(await readJson(req));
+      if (!parsed.success) throw new HttpError(400, parsed.error.issues.map(issue => issue.message).join('；'));
+      const id = decodeURIComponent(receipt[1]);
+      if (!projectIds.has(store.getWorkItem(id)?.projectId ?? '')) throw new HttpError(404, '工作项不属于当前项目');
+      await deps.releaseRecovery.attachReceipt(id, parsed.data, ADMIN_ACTOR, () => tokens.verify(bearerToken(req.headers.authorization)));
       return send(res, 200, workItemView(id));
     }
     const control = /^\/api\/v1\/work-items\/([^/]+)\/(retry|stop|resume)$/.exec(path);

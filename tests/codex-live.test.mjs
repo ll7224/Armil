@@ -97,9 +97,8 @@ function setup(t) {
   t.after(() => rmSync(dataDir, { recursive: true, force: true }));
   const docker = fakeDocker();
   const workspaces = {
-    prepare: async () => ({ worktree: join(dataDir, 'wt'), mirror: join(dataDir, 'mirror'), branch: 'agent-os/w1', baseCommit: 'abc' }),
-    commitsSince: async () => [], hasUncommittedChanges: async () => false, modifiedFiles: async () => [],
-    baseline: async () => ({ head: 'abc', containsBase: true }),
+    prepareWorker: async () => ({ worktree: join(dataDir, 'wt'), mirror: join(dataDir, 'mirror'), branch: 'agent-os/w1', baseCommit: 'abc' }),
+    inspectWorker: async () => ({ commits: [], dirty: false, modified: [], head: 'abc', containsBase: true }),
   };
   const executor = new DockerStageExecutor({ dataDir, worker, docker, workspaces });
   const stage = { id: 'st1', workItemId: 'w1', seq: 0, stageKey: 'develop', capability: 'develop', status: 'claimed', attempts: 1, agentId: 'coder' };
@@ -119,7 +118,7 @@ async function until(fn, what = '条件') {
   }
 }
 /** 等容器「启动」，返回控制目录 */
-const controlOf = docker => until(() => docker.runs[0], 'docker run').then(spec => spec.mounts.find(m => m.container === CONTROL_MOUNT).host);
+const controlOf = docker => until(() => docker.runs[0], 'docker run').then(spec => spec.mounts.find(m => m.container === `${CONTROL_MOUNT}/inbox`).host.replace(/\/inbox$/, ''));
 /** 推一行日志后，等核心处理到它（inbox 里出现第 seq 条，或控制目录里出现 file） */
 const seqAt = (dir, seq) => until(() => existsSync(join(dir, 'inbox', `${seq}.json`)), `第 ${seq} 条输入`);
 const fileAt = (dir, file) => until(() => existsSync(join(dir, file)), file);
@@ -288,7 +287,7 @@ test('Docker executor (Codex): resuming reconnects the saved thread in the new w
   const resumed = executor.run({ ...execution, stage: second });
   await until(() => docker.runs[1], '第 2 次 docker run');
   const spec = docker.runs[1];
-  const control2 = spec.mounts.find(m => m.container === CONTROL_MOUNT).host;
+  const control2 = spec.mounts.find(m => m.container === `${CONTROL_MOUNT}/inbox`).host.replace(/\/inbox$/, '');
   assert.equal(spec.mounts.find(m => m.container === CODEX_HOME_MOUNT).host, home, 'the same work item session directory');
   const resume = line(control2, 3);
   assert.deepEqual([resume.method, resume.params.threadId, resume.params.approvalPolicy], ['thread/resume', THREAD, 'on-request']);

@@ -127,6 +127,8 @@ export interface WorkItemDetail extends BoardItem {
   stopReason?: string;
   controls?: { stageId: string; attempt: number; retry: boolean; stop: boolean; reason?: string; exitUnconfirmed?: string;
     agents?: Array<{ id: string; role: string; engine: string; provider: string; model: string; connectionId?: string; reason?: string }> };
+  missingReleaseReceipt?: { stageId: string; attempt: number; operationKey: string; repo: string; workflow: string;
+    environment: string; sha: string; ref: string; dispatchedAt: string };
   gates: GateApproval[];
   escalations: Escalation[];
   artifacts: ProductArtifact[];
@@ -164,6 +166,7 @@ export interface UsageOverview {
 /** 执行中的 Agent 在做什么（大厅 L6 的第一步：旁观）；接管随 PC-07 */
 /** 接管期间交来的一次工具审批（PC-07 第三片） */
 export interface StageApproval {
+  scope?: 'turn';
   id: string;
   tool: string;
   /** 命令、地址或文件 */

@@ -340,7 +340,9 @@ export function createModelProxyServer(deps: ModelProxyDeps): Server {
   }
 
   return createServer((req, res) => {
-    const provider = matchRoute(new URL(req.url ?? '/', 'http://proxy.local').pathname)?.provider;
+    const url = URL.parse(req.url ?? '/', 'http://proxy.local');
+    if (!url) { res.writeHead(400).end(); return; }
+    const provider = matchRoute(url.pathname)?.provider;
     handle(req, res).catch(error => {
       if (res.headersSent) return void res.destroy();
       if (error instanceof ProxyDenied) return sendError(res, provider, error);

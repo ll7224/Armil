@@ -174,6 +174,127 @@ test('blocked controls render core eligibility, require stop confirmation and st
   assert.doesNotMatch(blockedPlate('执行受阻'), /data-control=/);
 });
 
+test('a missing release receipt binds to the attempt, then unlocks retry after association', async t => {
+  const { app, slot } = await decisionHarness(t, { kind: 'task', id: 'a' }, []);
+  const stage = { id: 'release', attempts: 2, status: 'needs_attention', attentionReason: '缺少回执' };
+  const controls = { stageId: stage.id, attempt: stage.attempts, retry: true, stop: true };
+  const missingReleaseReceipt = { stageId: stage.id, attempt: stage.attempts, operationKey: 'exact-intent', repo: 'fixture/demo',
+    workflow: '.github/workflows/release.yml', ref: 'agent-os-release/abc', environment: 'production' };
+  app.board.items.set('a', { status: 'needs_attention', stages: [stage] });
+  app.details.set('a', { detail: { controls, stages: [stage], missingReleaseReceipt } });
+  app.renderPlate();
+  assert.match(slot.innerHTML, /data-release-receipt="exact-intent" data-stage-id="release" data-attempt="2"/);
+  assert.match(slot.innerHTML, /data-control="retry" disabled/);
+  app.details.set('a', { detail: { controls, stages: [{ ...stage, attentionReason: '已关联，请重试核验' }] } });
+  app.renderPlate();
+  assert.match(slot.innerHTML, /已关联，请重试核验/);
+  assert.doesNotMatch(slot.innerHTML, /data-release-receipt|data-control="retry" disabled/);
+});
+
+test('the release receipt form only shows for the current attempt, and its drafts survive re-renders', async t => {
+  const { app, slot } = await decisionHarness(t, { kind: 'task', id: 'a' }, []);
+  const stage = { id: 'release', attempts: 3, status: 'needs_attention', attentionReason: '缺少回执' };
+  const controls = { stageId: stage.id, attempt: stage.attempts, retry: true, stop: true };
+  const missing = { stageId: stage.id, attempt: 2, operationKey: 'old-intent', repo: 'fixture/demo', workflow: 'release.yml', ref: 'r', environment: 'production' };
+  app.board.items.set('a', { status: 'needs_attention', stages: [stage] });
+  app.details.set('a', { detail: { controls, stages: [stage], missingReleaseReceipt: missing } });
+  app.renderPlate();
+  assert.doesNotMatch(slot.innerHTML, /data-release-receipt/, 'a receipt for an older attempt is not offered');
+  assert.doesNotMatch(slot.innerHTML, /data-control="retry" disabled/);
+
+  app.details.set('a', { detail: { controls, stages: [stage], missingReleaseReceipt: { ...missing, attempt: 3, operationKey: 'k' } } });
+  // 正在填写的内容随输入记下（rememberReceipt），重画（详情刷新、窗口变宽窄）后原样回来
+  const form = fakeReceiptForm({ runId: '12<3', note: '看过 <Actions>' });
+  app.rememberReceipt(form.querySelector('input[name=runId]'));
+  app.renderPlate();
+  assert.match(slot.innerHTML, /<details class="plate-fallback" data-receipt-details open>/);
+  assert.match(slot.innerHTML, /name="runId"[^>]*value="12&lt;3"/);
+  assert.match(slot.innerHTML, /name="receiptNote"[^>]*>看过 &lt;Actions&gt;<\/textarea>/);
+  app.compact = true; app.renderPlate();
+  app.compact = false; app.renderPlate();
+  assert.match(slot.innerHTML, /value="12&lt;3"/, 'the draft survives a narrow / wide round trip');
+  // 运行编号只收数字，超过 2^53 的不悄悄改成别的编号
+  await app.attachReleaseReceipt(form, false);
+  assert.match(slot.innerHTML, /role="alert">运行编号只能是数字/);
+  form.set({ runId: '9007199254740993' });
+  await app.attachReleaseReceipt(form, false);
+  assert.match(slot.innerHTML, /role="alert">运行编号超出范围/);
+  assert.match(slot.innerHTML, /看过 &lt;Actions&gt;/, 'an inline error keeps what you typed');
+});
+
+/** 回执表单的替身：querySelector 返回输入框与说明框，值可改 */
+function fakeReceiptForm(values, dataset = { releaseReceipt: 'k', stageId: 'release', attempt: '3' }) {
+  const form = { dataset, matches: () => false };
+  const runId = { name: 'runId', value: values.runId, matches: () => false, closest: () => form };
+  const note = { name: 'receiptNote', value: values.note, matches: () => false, closest: () => form };
+  form.querySelector = selector => selector.includes('runId') ? runId : selector.includes('receiptNote') ? note : null;
+  form.set = next => { if ('runId' in next) runId.value = next.runId; if ('note' in next) note.value = next.note; };
+  return form;
+}
+
+test('receipt submit goes through the api client: a numeric run id, or runId null after a two-step confirmation', async t => {
+  const { CoreClient } = await import('../desktop/src/api.ts');
+  const { app, slot } = await decisionHarness(t, { kind: 'task', id: 'a' }, []);
+  const stage = { id: 'release', attempts: 3, status: 'needs_attention', attentionReason: '缺少回执' };
+  const missing = { stageId: 'release', attempt: 3, operationKey: 'k', repo: 'fixture/demo', workflow: 'release.yml', ref: 'r', environment: 'production' };
+  const blockedDetail = { controls: { stageId: 'release', attempt: 3, retry: true, stop: true }, stages: [stage], missingReleaseReceipt: missing };
+  app.board.items.set('a', { status: 'needs_attention', stages: [stage] });
+  const requests = [];
+  const fetch = globalThis.fetch;
+  globalThis.fetch = async (url, init) => {
+    requests.push({ url, method: init.method, body: JSON.parse(init.body) });
+    return new Response(JSON.stringify({ ...blockedDetail, missingReleaseReceipt: undefined }), { status: 200 });
+  };
+  t.after(() => { globalThis.fetch = fetch; });
+  app.client = new CoreClient('http://core', 'tok');
+
+  app.details.set('a', { detail: blockedDetail });
+  const form = fakeReceiptForm({ runId: ' 9007199254740991 ', note: '  核对过了  ' });
+  await app.attachReleaseReceipt(form, false);
+  assert.deepEqual(requests.at(-1), { url: 'http://core/api/v1/work-items/a/release-receipt', method: 'POST',
+    body: { stageId: 'release', attempt: 3, operationKey: 'k', runId: 9007199254740991, note: '核对过了' } });
+  assert.equal(app.plates.get('control:a')?.receipt, undefined, 'drafts are cleared after a successful submit');
+  assert.doesNotMatch(slot.innerHTML, /data-release-receipt/);
+
+  // 确认没有派发：说明必填；第一次点击只说明后果，第二次才提交 runId: null
+  app.details.set('a', { detail: blockedDetail });
+  app.renderPlate();
+  const none = fakeReceiptForm({ runId: '', note: '' });
+  app.confirmNoRun(none, true);
+  assert.match(slot.innerHTML, /role="alert">请写明核对说明/);
+  assert.doesNotMatch(slot.innerHTML, /data-receipt-none-confirm/);
+  none.set({ note: ' Actions 里没有这次的运行 ' });
+  app.confirmNoRun(none, true);
+  assert.equal(requests.length, 1, 'the first click does not submit');
+  assert.match(slot.innerHTML, /之后需要重新审批发布，核心不会自动再次派发[\s\S]*data-receipt-none-confirm[^>]*>确认没有派发[\s\S]*data-receipt-none-cancel/);
+  await app.attachReleaseReceipt(none, false);
+  assert.equal(requests.length, 1, 'pressing Enter while confirming does not link a run');
+  await app.attachReleaseReceipt(none, true);
+  assert.deepEqual(requests.at(-1).body, { stageId: 'release', attempt: 3, operationKey: 'k', runId: null, note: 'Actions 里没有这次的运行' });
+});
+
+test('remounting App removes both old submit and old window keyboard handlers', async t => {
+  const { App } = await import('../desktop/src/ui/app.ts');
+  const mount = new EventTarget(), window = new EventTarget();
+  Object.defineProperty(globalThis, 'window', { value: window, configurable: true });
+  Object.defineProperty(globalThis, 'document', { value: new EventTarget(), configurable: true });
+  t.after(() => { delete globalThis.window; delete globalThis.document; });
+  const calls = [];
+  const app = name => {
+    const value = new App({ baseUrl: name }, mount, () => {});
+    value.onSubmit = () => calls.push(`${name}:submit`);
+    value.onKey = () => calls.push(`${name}:key`);
+    value.bind();
+    return value;
+  };
+  app('A').stop();
+  const b = app('B');
+  mount.dispatchEvent(new Event('submit'));
+  window.dispatchEvent(new Event('keydown'));
+  assert.deepEqual(calls, ['B:submit', 'B:key']);
+  b.stop();
+});
+
 test('a task waiting on a decision can still be stopped from below that decision, with confirmation', async t => {
   const { plate } = await import('../desktop/src/ui/detail.ts');
   const controls = { stageId: 's', attempt: 1, retry: false, stop: true, reason: '请先处理待定门禁审批' };

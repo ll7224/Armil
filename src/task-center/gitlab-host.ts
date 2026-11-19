@@ -18,8 +18,8 @@ import { join } from 'node:path';
 import { rootCertificates } from 'node:tls';
 import {
   CodeHostError, summarizeChecks,
-  type CiStatus, type CodeHost, type IssueInfo, type MergeMethod, type PullRequestInfo, type PullRequestState, type RepoRef, type RepoRole,
-  type WorkflowFile, type WorkflowInfo, type WorkflowRun,
+  type CiStatus, type CodeHost, type IssueFeed, type MergeMethod, type PullRequestInfo, type PullRequestState, type RepoRef, type RepoRole,
+  type DispatchReceipt, type WorkflowFile, type WorkflowInfo, type WorkflowRun,
 } from './code-host.js';
 
 /** 草稿 MR 的标题前缀（GitLab 以它识别草稿） */
@@ -54,6 +54,7 @@ export interface GitLabAccess {
 
 /** GitLab 的 MR（接口返回的部分字段） */
 interface GitLabMergeRequest {
+  target_branch: string;
   iid: number;
   web_url: string;
   state: 'opened' | 'closed' | 'merged' | 'locked';
@@ -159,16 +160,20 @@ export class GitLabCodeHost implements CodeHost {
     return status === 404 ? undefined : data.commit.id;
   }
 
-  async pushBranch(repo: RepoRef, mirror: string, branch: string): Promise<void> {
-    await this.git(repo, mirror, url => ['push', '--quiet', url, `refs/heads/${branch}:refs/heads/${branch}`], `推送 ${branch}`);
+  async pushBranch(repo: RepoRef, mirror: string, branch: string, head?: string): Promise<void> {
+    await this.git(repo, mirror, url => ['push', '--quiet', '--no-follow-tags', '--recurse-submodules=no', url, `${head ?? `refs/heads/${branch}`}:refs/heads/${branch}`], `推送 ${branch}`);
   }
 
   async fetchBranches(repo: RepoRef, gitDir: string): Promise<void> {
     await this.git(repo, gitDir, url => ['fetch', '--quiet', '--prune', url, '+refs/heads/*:refs/heads/*'], `同步 ${repo.owner}/${repo.repo}`);
   }
 
-  async findOpenPullRequest(repo: RepoRef, branch: string): Promise<PullRequestInfo | undefined> {
-    const { data } = await this.api<GitLabMergeRequest[]>('GET', `${this.projectPath(repo)}/merge_requests?state=opened&source_branch=${encodeURIComponent(branch)}`);
+  async fetchBranchObjects(repo: RepoRef, gitDir: string, branch: string): Promise<void> {
+    await this.git(repo, gitDir, url => ['fetch', '--quiet', '--no-tags', '--no-write-fetch-head', url, `refs/heads/${branch}`], `读取目标分支 ${branch}`);
+  }
+
+  async findOpenPullRequest(repo: RepoRef, branch: string, base?: string): Promise<PullRequestInfo | undefined> {
+    const { data } = await this.api<GitLabMergeRequest[]>('GET', `${this.projectPath(repo)}/merge_requests?state=opened&source_branch=${encodeURIComponent(branch)}${base ? `&target_branch=${encodeURIComponent(base)}` : ''}`);
     const [first] = Array.isArray(data) ? data : [];
     return first ? { number: first.iid, url: first.web_url } : undefined;
   }
@@ -194,7 +199,7 @@ export class GitLabCodeHost implements CodeHost {
     const mergeCommitSha = mr.state === 'merged' ? mergedSha(mr) : undefined;
     return {
       number: mr.iid, url: mr.web_url, state: mr.state === 'opened' || mr.state === 'locked' ? 'open' : 'closed', merged: mr.state === 'merged',
-      draft: isDraft(mr), headSha: mr.sha, ...(mergeCommitSha ? { mergeCommitSha } : {}),
+      baseBranch: mr.target_branch, draft: isDraft(mr), headSha: mr.sha, ...(mergeCommitSha ? { mergeCommitSha } : {}),
     };
   }
 
@@ -302,12 +307,14 @@ export class GitLabCodeHost implements CodeHost {
   }
 
   // —— 以下由 #101、#102 实现 ——
+  verifyMergeCandidate(): Promise<string> { return notYet('发布门禁', '#101'); }
+  pinRelease(): Promise<string> { return notYet('发布门禁', '#101'); }
   listWorkflows(): Promise<WorkflowInfo[]> { return notYet('发布门禁', '#101'); }
   getWorkflowFile(): Promise<WorkflowFile | undefined> { return notYet('发布门禁', '#101'); }
-  dispatchWorkflow(): Promise<void> { return notYet('发布门禁', '#101'); }
-  listDispatchRuns(): Promise<WorkflowRun[]> { return notYet('发布门禁', '#101'); }
+  dispatchWorkflow(): Promise<DispatchReceipt> { return notYet('发布门禁', '#101'); }
+  deploymentReceipt(): Promise<number | undefined> { return notYet('发布门禁', '#101'); }
   getWorkflowRun(): Promise<WorkflowRun> { return notYet('发布门禁', '#101'); }
-  listIssuesUpdatedSince(): Promise<IssueInfo[]> { return notYet('Issue 收录', '#102'); }
+  listIssuesUpdatedSince(): Promise<IssueFeed> { return notYet('Issue 收录', '#102'); }
   userRole(): Promise<RepoRole> { return notYet('Issue 收录的来源授权', '#102'); }
 
   /**

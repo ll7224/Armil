@@ -25,6 +25,7 @@ import { DockerCli } from '../../src/task-center/docker.js';
 import { ensureGateway } from '../../src/task-center/gateway.js';
 import { DockerStageExecutor, stageLogPath } from '../../src/task-center/docker-executor.js';
 import { GitWorkspaces, workItemBaseRef, workItemBranch } from '../../src/task-center/git-workspace.js';
+import { dockerGitReader } from '../../src/task-center/worker-git.js';
 import { RoutingExecutor } from '../../src/task-center/executor.js';
 import { DirectStageExecutor } from '../../src/task-center/classifier.js';
 import { ProductFlowExecutor, instructionBriefing } from '../../src/task-center/product.js';
@@ -91,7 +92,7 @@ try {
   const reason = await ensureGateway(docker, { worker, modelProxy: { ...config.modelProxy, port: modelPort }, egressProxy: { ...config.egressProxy, port: egressPort } });
   if (reason) throw new Error(reason);
   const modelAccess = { registry, anthropicBaseUrl: `http://127.0.0.1:${modelPort}/anthropic`, openaiBaseUrl: `http://127.0.0.1:${modelPort}/openai/v1` };
-  const workspaces = new GitWorkspaces(dataDir);
+  const workspaces = new GitWorkspaces(dataDir, undefined, dockerGitReader(docker, worker.image));
   const cli = new DockerStageExecutor({ dataDir, worker, docker, workspaces });
   // 交付阶段到此为止：停在待人处理，不发起任何外部操作
   const holdDelivery = { run: async () => ({ output: '', needsAttention: 'PC-02 验收到研发为止，不交付' }), inspectInterrupted: async () => ({ kind: 'restart' as const }) };

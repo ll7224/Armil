@@ -58,9 +58,9 @@ export class CoreClient {
   /** 给执行中的 Agent 补充一条消息（PC-07 第一片）；不能补充时核心以 409 说明原因 */
   sendStageInput(stageId:string,body:string): Promise<{seq:number}> { return this.request(`/api/v1/stages/${encodeURIComponent(stageId)}/input`,{method:'POST',body:JSON.stringify({body})}); }
   /** 直接接管 / 打断这一步 / 交还总管（PC-07 第二片）；不能时核心以 409 说明原因 */
-  stageTakeover(stageId:string,action:'takeover'|'interrupt'|'handback'): Promise<unknown> { return this.request(`/api/v1/stages/${encodeURIComponent(stageId)}/${action}`,{method:'POST'}); }
+  stageTakeover(stageId:string,action:'takeover'|'interrupt'|'handback',attempt:number): Promise<unknown> { return this.request(`/api/v1/stages/${encodeURIComponent(stageId)}/${action}?attempt=${attempt}`,{method:'POST'}); }
   /** 接管期间的工具审批（PC-07 第三片）：允许这一次或拒绝 */
-  decideStageApproval(stageId:string,requestId:string,decision:'allow'|'deny'): Promise<unknown> { return this.request(`/api/v1/stages/${encodeURIComponent(stageId)}/approvals/${encodeURIComponent(requestId)}`,{method:'POST',body:JSON.stringify({decision})}); }
+  decideStageApproval(stageId:string,requestId:string,decision:'allow'|'deny',attempt:number): Promise<unknown> { return this.request(`/api/v1/stages/${encodeURIComponent(stageId)}/approvals/${encodeURIComponent(requestId)}?attempt=${attempt}`,{method:'POST',body:JSON.stringify({decision})}); }
   /** 审批规则（大厅 L7）：规则表、各项目开关与最近的代办 */
   policies(): Promise<import('./types.js').Policies> { return this.request('/api/v1/policies'); }
   setPolicy(projectId:string,rule:string,enabled:boolean): Promise<unknown> { return this.request('/api/v1/policies',{method:'PUT',body:JSON.stringify({projectId,rule,enabled})}); }
@@ -92,7 +92,7 @@ export class CoreClient {
     return this.request('/api/v1/setup', { method: 'POST', body: JSON.stringify(change) });
   }
   /** 检查仓库访问；GitLab 项目带上表单里的令牌（或环境变量名）与实例字段，都不填时核心用已配置的令牌 */
-  checkRepository(url: string, gitlab: { token?: string; tokenEnv?: string; apiBaseUrl?: string; caFile?: string; baseBranch?: string; projectId?: string } = {}): Promise<{ ok: boolean; message: string; expiresAt?: string }> {
+  checkRepository(url: string, gitlab: { token?: string; tokenEnv?: string; apiBaseUrl?: string | null; caFile?: string | null; baseBranch?: string; projectId?: string } = {}): Promise<{ ok: boolean; message: string; expiresAt?: string }> {
     return this.request('/api/v1/setup/check-repository', { method: 'POST', body: JSON.stringify({ url, ...gitlab }) });
   }
 
@@ -157,6 +157,13 @@ export class CoreClient {
 
   controlWorkItem(id: string, action: 'retry' | 'stop' | 'resume', input: { stageId: string; attempt: number; note?: string; agentId?: string }): Promise<WorkItemDetail> {
     return this.request(`/api/v1/work-items/${encodeURIComponent(id)}/${action}`, { method: 'POST', body: JSON.stringify(input) });
+  }
+
+  /**
+   * 发布未收到回执时由管理员核对：runId 为原运行编号；null 表示已在 GitHub Actions 核对、这次派发没有产生运行（之后重新审批发布）。
+   */
+  attachReleaseReceipt(id: string, input: { stageId: string; attempt: number; operationKey: string; runId: number | null; note: string }): Promise<WorkItemDetail> {
+    return this.request(`/api/v1/work-items/${encodeURIComponent(id)}/release-receipt`, { method: 'POST', body: JSON.stringify(input) });
   }
 
   /**

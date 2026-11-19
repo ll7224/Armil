@@ -30,6 +30,41 @@ export interface PlateState {
   confirmStop?: boolean;
   note?: string;
   retryAgentId?: string;
+  /** 「关联原发布运行」的草稿与反馈：放行板重画（详情刷新、窗口宽窄变化）时保留 */
+  receipt?: ReceiptDraft;
+}
+
+/** 「关联原发布运行」表单的界面状态；for 为所属的「操作键:尝试号」，换了就不再沿用 */
+export interface ReceiptDraft {
+  for?: string;
+  runId?: string;
+  note?: string;
+  /** <details> 是否展开 */
+  open?: boolean;
+  error?: string;
+  busy?: boolean;
+  /** 「确认没有派发」已点过一次，等第二次确认 */
+  confirmNone?: boolean;
+}
+
+/** 回执草稿所属的对象：同一操作键的同一次尝试 */
+export const receiptFor = (receipt: { operationKey: string; attempt: number }) => `${receipt.operationKey}:${receipt.attempt}`;
+
+/**
+ * 校验「关联原发布运行」的输入。
+ * @param none true 为「确认没有派发」（runId 为 null），只要求核对说明
+ * @returns 要提交的运行编号与去掉首尾空白的说明；不合格时为界面上显示的原因
+ */
+export function receiptPayload(draft: ReceiptDraft, none: boolean): { runId: number | null; note: string } | { error: string } {
+  const note = (draft.note ?? '').trim();
+  if (!note) return { error: none ? '请写明核对说明：在 Actions 里怎么确认这次派发没有产生运行。' : '请写明核对说明。' };
+  if (none) return { runId: null, note };
+  const raw = (draft.runId ?? '').trim();
+  if (!/^[0-9]+$/.test(raw)) return { error: '运行编号只能是数字（运行页地址里 /runs/ 后面那串）。' };
+  const runId = Number(raw);
+  // 超过 2^53 的数字转成 Number 会悄悄变成别的编号
+  if (!Number.isSafeInteger(runId) || runId <= 0) return { error: '运行编号超出范围，请核对后重填。' };
+  return { runId, note };
 }
 
 /** 红笔落笔：放行成功后在放行板上画一道 */
@@ -90,21 +125,46 @@ function stopSection(controls: WorkItemDetail['controls'], state: PlateState): s
 }
 
 /** 受阻阶段的手动控制；资格由核心返回，紧凑模式只读。 */
-export function blockedPlate(reason: string, controls?: WorkItemDetail['controls'], state: PlateState = {}, compact = false): string {
+export function blockedPlate(reason: string, controls?: WorkItemDetail['controls'], state: PlateState = {}, compact = false,
+  receipt?: WorkItemDetail['missingReleaseReceipt']): string {
   const disabled = state.busy ? ' disabled' : '';
   const actions = !compact && controls ? `<label class="plate-note"><span>处理说明（可选）</span><textarea name="note" rows="2"${disabled}>${esc(state.note ?? '')}</textarea></label>
     ${state.confirmStop ? `<p class="plate-hint">${STOP_CONSEQUENCE}</p>
       <div class="plate-actions"><button type="button" class="btn-grease" data-control="stop"${disabled}>确认停止工作项</button><button type="button" class="btn-plate" data-control="cancel-stop"${disabled}>返回</button></div>`
-      : `${controls.agents?.length ? `<label class="plate-note"><span>执行 Agent</span><select name="retryAgentId"${disabled}><option value="">自动选择</option>${controls.agents.map(agent => `<option value="${esc(agent.id)}"${agent.id === state.retryAgentId ? ' selected' : ''}${agent.reason ? ' disabled' : ''}>${esc(`${agent.role} (${agent.id}) · ${agent.engine} · ${agent.provider} / ${agent.model} · ${agent.connectionId ?? '项目上游'}${agent.reason ? `（${agent.reason}）` : ''}`)}</option>`).join('')}</select></label>` : ''}<div class="plate-actions"><button type="button" class="btn-grease" data-control="retry"${disabled || (!controls.retry ? ' disabled' : '')}>重试当前阶段</button><button type="button" class="btn-plate" data-control="confirm-stop"${disabled || (!controls.stop ? ' disabled' : '')}>停止工作项</button><button type="button" class="btn-plate" data-control="refresh"${disabled}>刷新条件</button></div>`}` : '';
+      : `${controls.agents?.length ? `<label class="plate-note"><span>执行 Agent</span><select name="retryAgentId"${disabled}><option value="">自动选择</option>${controls.agents.map(agent => `<option value="${esc(agent.id)}"${agent.id === state.retryAgentId ? ' selected' : ''}${agent.reason ? ' disabled' : ''}>${esc(`${agent.role} (${agent.id}) · ${agent.engine} · ${agent.provider} / ${agent.model} · ${agent.connectionId ?? '项目上游'}${agent.reason ? `（${agent.reason}）` : ''}`)}</option>`).join('')}</select></label>` : ''}<div class="plate-actions"><button type="button" class="btn-grease" data-control="retry"${disabled || (!controls.retry || receipt ? ' disabled' : '')}>重试当前阶段</button><button type="button" class="btn-plate" data-control="confirm-stop"${disabled || (!controls.stop ? ' disabled' : '')}>停止工作项</button><button type="button" class="btn-plate" data-control="refresh"${disabled}>刷新条件</button></div>`}` : '';
   return `<section class="plate${compact ? ' is-readonly' : ''}" aria-live="polite" data-recovery>
     <header class="plate-head"><h2 class="plate-title">需要你处理</h2></header>
     <div class="plate-body prose">${esc(reason)}</div>
     ${controls?.reason ? `<p class="plate-hint">${esc(controls.reason)}</p>` : ''}
     ${controls?.exitUnconfirmed ? `<p class="plate-hint">上次没能确认旧 Worker 已退出：${esc(controls.exitUnconfirmed)}。恢复 Docker 后再操作。</p>` : ''}
     ${state.error ? `<p class="plate-error" role="alert">${esc(state.error)}</p>` : ''}
-    ${compact ? '<p class="plate-hint">拉宽窗口后在这里处理。</p>' : !controls ? '<p class="plate-hint">当前核心未提供可用操作，请刷新任务详情。</p>' : '<p class="plate-hint">重试保留历史与审批；已触发的发布只重新核验，不再次触发。</p>'}
+    ${compact ? '<p class="plate-hint">拉宽窗口后在这里处理。</p>' : !controls ? '<p class="plate-hint">当前核心未提供可用操作，请刷新任务详情。</p>' : receipt ? '<p class="plate-hint">先关联原运行，再重试核验；确认没有派发时改为重新审批发布。都不会自动再次派发。</p>' : '<p class="plate-hint">重试保留历史与审批；已触发的发布只重新核验，不再次触发。</p>'}
+    ${!compact && !state.confirmStop && receipt ? releaseReceiptForm(receipt, state.receipt?.for === receiptFor(receipt) ? state.receipt : {}) : ''}
     ${actions}
   </section>`;
+}
+
+/**
+ * 未收到回执时由管理员核对：关联原运行，或确认这次派发没有产生运行（两步确认）。
+ * 校验在 receiptPayload 里做、原因写在表单里，所以不用浏览器自带的校验（novalidate）。
+ */
+function releaseReceiptForm(receipt: NonNullable<WorkItemDetail['missingReleaseReceipt']>, draft: ReceiptDraft = {}): string {
+  const repo = receipt.repo.split('/').map(encodeURIComponent).join('/');
+  const disabled = draft.busy ? ' disabled' : '';
+  // 有反馈或等第二次确认时总是展开；否则按你上次的展开状态，没记下时有草稿就展开
+  const open = draft.error || draft.confirmNone || (draft.open ?? (draft.runId || draft.note));
+  const actions = draft.confirmNone
+    ? `<p class="plate-hint">确认这次派发没有产生运行后，之后需要重新审批发布，核心不会自动再次派发。</p>
+      <div class="plate-actions"><button type="button" class="btn-grease" data-receipt-none-confirm${disabled}>确认没有派发</button><button type="button" class="btn-plate" data-receipt-none-cancel${disabled}>返回</button></div>`
+    : `<div class="plate-actions"><button class="btn-grease" type="submit"${disabled}>关联并核对</button><button type="button" class="btn-plate" data-receipt-none${disabled}>确认没有派发</button></div>`;
+  return `<details class="plate-fallback" data-receipt-details${open ? ' open' : ''}><summary>关联原发布运行</summary>
+    <form data-release-receipt="${esc(receipt.operationKey)}" data-stage-id="${esc(receipt.stageId)}" data-attempt="${receipt.attempt}" novalidate>
+      <p class="plate-hint">在 <a href="https://github.com/${esc(repo)}/actions" target="_blank" rel="noreferrer">${esc(receipt.repo)} 的 Actions</a> 找到原运行。确认 <code>${esc(receipt.workflow)}</code> 从 <code>${esc(receipt.ref)}</code> 发布到了 <strong>${esc(receipt.environment)}</strong>。找不到这次派发的运行时，写明核对说明后点「确认没有派发」。</p>
+      <label class="plate-note"><span>Actions 运行编号</span><input name="runId" inputmode="numeric" autocomplete="off" value="${esc(draft.runId ?? '')}"${disabled}></label>
+      <label class="plate-note"><span>核对说明</span><textarea name="receiptNote" rows="2" maxlength="2000"${disabled}>${esc(draft.note ?? '')}</textarea></label>
+      <p class="plate-error" role="alert"${draft.error ? '' : ' hidden'}>${esc(draft.error ?? '')}</p>
+      ${actions}
+    </form></details>`;
 }
 
 /**

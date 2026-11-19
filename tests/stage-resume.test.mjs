@@ -57,8 +57,8 @@ function liveExecutor(t, options = {}) {
   t.after(() => rmSync(dataDir, { recursive: true, force: true }));
   const docker = fakeDocker();
   const workspaces = {
-    prepare: async (project, source, base, workItemId, key) => ({ worktree: join(dataDir, 'wt', key), mirror: join(dataDir, 'mirror'), branch: 'agent-os/w1', baseCommit: 'base1234' }),
-    commitsSince: async () => [], hasUncommittedChanges: async () => false, modifiedFiles: async () => [],
+    prepareWorker: async (project, source, base, workItemId, key) => ({ worktree: join(dataDir, 'wt', key), mirror: join(dataDir, 'mirror'), branch: 'agent-os/w1', baseCommit: 'base1234' }),
+    inspectWorker: async () => ({ commits: [], dirty: false, modified: [], containsBase: true }),
   };
   const executor = new DockerStageExecutor({ dataDir, worker: { ...worker, ...options.worker }, docker, workspaces });
   const run = stage => executor.run({ workItem: { id: 'w1', projectId: 'p', template: 'development', title: 't', goal: '给 /echo 加 HEAD' }, stage, agent,
@@ -106,7 +106,7 @@ test('Docker executor: each live attempt saves its session per work item; resumi
   assert.deepEqual(spec.command.slice(spec.command.indexOf('--resume'), spec.command.indexOf('--resume') + 2), ['--resume', one.sessionId]);
   assert.equal(record(dataDir, 2).sessionId, one.sessionId, 'resuming keeps the session id, so it can be resumed again');
   assert.deepEqual(spec.mounts.find(m => m.container === CLAUDE_HOME_MOUNT).host, one.claudeHome, 'the same work item session directory');
-  const control = spec.mounts.find(m => m.container === CONTROL_MOUNT).host;
+  const control = spec.mounts.find(m => m.container === `${CONTROL_MOUNT}/inbox`).host.replace(/\/inbox$/, '');
   const inbox = readdirSync(join(control, 'inbox')).filter(name => /^\d+\.json$/.test(name));
   assert.deepEqual(inbox, ['1.json'], 'no task prompt: the context is in the session, the person speaks first');
   assert.deepEqual(JSON.parse(JSON.parse(readFileSync(join(control, 'inbox', '1.json'), 'utf8')).line).request, { subtype: 'set_permission_mode', mode: 'default' });

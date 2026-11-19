@@ -853,8 +853,8 @@ export class CoordinationService {
     this.deps.store.coordinationChange(c.id, () => {
       const old = this.deps.db.prepare('SELECT * FROM coordination_proposals WHERE message_id = ?').get(m.id) as Row | undefined;
       if (old && old.status !== 'proposed') throw new CoordinationError(409, '这条消息的提议已经处理过；需要新动作请等管理员的下一条消息');
-      if (old) this.deps.db.prepare('UPDATE coordination_proposals SET kind = ?, input = ?, summary = ?, created_at = ? WHERE id = ?').run(action.kind, JSON.stringify(action), summary, at, old.id);
-      else this.deps.db.prepare("INSERT INTO coordination_proposals (id, conversation_id, message_id, kind, input, summary, status, created_at) VALUES (?, ?, ?, ?, ?, ?, 'proposed', ?)")
+      if (old && old.input !== JSON.stringify(action)) throw new CoordinationError(409, '本条消息已有待确认提议，请另发消息提出修改');
+      if (!old) this.deps.db.prepare("INSERT INTO coordination_proposals (id, conversation_id, message_id, kind, input, summary, status, created_at) VALUES (?, ?, ?, ?, ?, ?, 'proposed', ?)")
         .run(randomUUID(), c.id, m.id, action.kind, JSON.stringify(action), summary, at);
       proposal = proposalFrom(this.deps.db.prepare('SELECT * FROM coordination_proposals WHERE message_id = ?').get(m.id) as Row);
     });

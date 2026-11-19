@@ -37,7 +37,7 @@ export const RepositoryCheckSchema = z.object({
   url: z.string(),
   /** GitLab（D23）：表单里的令牌或环境变量名；都不填时用该项目已配置的令牌 */
   token: z.string().min(1).max(8192).optional(), tokenEnv: z.string().regex(/^[A-Z_][A-Z0-9_]*$/).optional(),
-  apiBaseUrl: z.string().url().optional(), caFile: z.string().min(1).max(1024).optional(), baseBranch: z.string().min(1).max(200).optional(), projectId: z.string().optional(),
+  apiBaseUrl: z.string().url().nullish(), caFile: z.string().min(1).max(1024).nullish(), baseBranch: z.string().min(1).max(200).optional(), projectId: z.string().optional(),
 }).meta({ id: 'RepositoryCheck' });
 export const RepositoryCheckResultSchema = z.object({ ok: z.boolean(), message: z.string(), expiresAt: z.string().optional().describe('GitLab 令牌到期日（YYYY-MM-DD）') }).meta({ id: 'RepositoryCheckResult' });
 
@@ -184,7 +184,7 @@ export const GateApprovalSchema = z.object({
   stageId: z.string(),
   gate: z.enum(['plan', 'merge', 'release']).describe('plan：方案审核；merge：合并门禁；release：发布门禁'),
   subject: z.record(z.string(), z.unknown()).describe('审批对象：方案审核为 { artifactId, version, content }；合并门禁为 PR 与头提交；发布门禁为合并提交、目标环境与流水线配置'),
-  objectVersion: z.string().describe('对象版本（方案审核为方案版本 + 内容摘要；合并门禁为头提交；发布门禁为合并提交 + 环境 + 流水线配置）；变化后旧审批作废'),
+  objectVersion: z.string().describe('审批对象版本。合并绑定仓库、PR、目标分支、头提交和 CI/测试证据；发布绑定合并提交、环境和工作流等。版本变更后旧审批作废'),
   evidence: z.record(z.string(), z.unknown()).describe('证据：CI 结论、测试结果、修复轮次、预览地址'),
   status: z.enum(['pending', 'approved', 'rejected', 'changes_requested', 'stopped', 'superseded']),
   decidedBy: z.string().optional(),
@@ -402,6 +402,17 @@ export const WorkItemControlsSchema = z.object({
   agents: z.array(z.object({ id: z.string(), role: z.string(), engine: z.string(), provider: z.string(), model: z.string(), connectionId: z.string().optional(), reason: z.string().optional() })).optional(),
 }).meta({ id: 'WorkItemControls' });
 
+export const ReleaseReceiptInputSchema = z.object({
+  stageId: z.string().min(1), attempt: z.number().int().positive(), operationKey: z.string().min(1).max(512),
+  runId: z.number().int().positive().nullable()
+    .describe('原派发的 Actions 运行编号；null 表示已在 Actions 核对、这条意图没有对应的运行（按平台拒绝派发处理，重试后须重新批准）'),
+  note: z.string().trim().min(1).max(2000).describe('核对说明，必填'),
+}).strict().meta({ id: 'ReleaseReceiptInput' });
+const MissingReleaseReceiptSchema = z.object({
+  stageId: z.string(), attempt: z.number().int(), operationKey: z.string(), repo: z.string(), workflow: z.string(),
+  environment: z.string(), sha: z.string(), ref: z.string(), dispatchedAt: z.string(),
+}).meta({ id: 'MissingReleaseReceipt' });
+
 /** 追加执行要求（PC-02）：先阻挡旧方向，确认旧执行退出后再载入 */
 export const WorkItemInstructionInputSchema = z.object({
   clientKey: z.string().trim().min(1).max(200).describe('幂等键：网络重试沿用原键；同键不同内容返回 409'),
@@ -487,6 +498,7 @@ export const WorkItemDetailSchema = WorkItemSchema.extend({
   diffSummary: DiffSummarySchema.optional().describe('工作项结束后记录；worktree 删除后仍可查看'),
   cleanups: z.array(CleanupTaskSchema),
   controls: WorkItemControlsSchema.optional(),
+  missingReleaseReceipt: MissingReleaseReceiptSchema.optional(),
   instructions: z.array(WorkItemInstructionSchema).default([]).describe('运行中追加的要求，按收到的顺序'),
   relations: z.array(WorkItemRelationSchema).default([]).describe('与本任务相关的关系（本任务是来源或目标），按登记顺序'),
   inputManifests: z.record(z.string(), z.object({ inputRevision: z.number().int(), contexts: z.array(z.object({
@@ -588,6 +600,7 @@ export const StageApprovalDecisionSchema = z.object({ decision: z.enum(['allow',
 
 /** 接管期间交来的一次工具审批（PC-07 第三片） */
 export const StageApprovalSchema = z.object({
+  scope: z.literal('turn').optional(),
   id: z.string(), tool: z.string(), detail: z.string().describe('命令、地址或文件；其余参数截断'), at: z.string(),
   status: z.enum(['pending', 'allowed', 'denied']), by: z.string().optional().describe('回答的人；core 表示无人接管或交还时按白名单拒绝'), decidedAt: z.string().optional(),
 }).meta({ id: 'StageApproval' });
@@ -680,7 +693,7 @@ export const TaskEventSchema = z.discriminatedUnion('type', [
     resumedFrom: z.number().int().optional().describe('接着第几次尝试的会话重新执行时，认领即接管（PC-07 第五片）') })
     .describe('人直接接管一次执行的每一步（PC-07 第二片）：接管、打断这一步（inputSeq 为控制请求的输入序号）、交还（snapshot 为核对过的现场）、接管没有生效（reason）') }),
   z.object({ seq: z.number().int(), type: z.literal('stage_task.approval'), createdAt: z.string(), payload: z.object({
-    workItemId: z.string(), stageId: z.string(), attempt: z.number().int(), requestId: z.string(), tool: z.string(), detail: z.string(), allowed: z.boolean(), actor: z.string(), inputSeq: z.number().int() })
+    workItemId: z.string(), stageId: z.string(), attempt: z.number().int(), requestId: z.string(), tool: z.string(), detail: z.string(), scope: z.literal('turn').optional(), allowed: z.boolean(), actor: z.string(), inputSeq: z.number().int() })
     .describe('接管的人对一次工具调用的审批（PC-07 第三片）：允许这一次或拒绝；无人接管时核心按白名单拒绝的不记') }),
   z.object({ seq: z.number().int(), type: z.literal('policy_action.updated'), createdAt: z.string(), payload: z.object({ action: PolicyActionSchema })
     .describe('审批规则的代办（大厅 L7）：登记待执行、执行、撤销或跳过') }),
@@ -799,7 +812,7 @@ const SCHEMAS = [
   CoordinationIndexSchema, CoordinationSnapshotSchema, CoordinationProposalSchema, CoordinationAdviceSchema, CoordinationFollowupSchema, CoordinationStatusSchema, CoordinationConversationSchema, CoordinationCreateSchema, CoordinationPostSchema, CoordinationMessageSchema,
   ConnectionDiagnosticsSchema, ConnectionDiagnosticsResultSchema, SetupChangeSchema, SetupSnapshotSchema, RepositoryCheckSchema, RepositoryCheckResultSchema,
   DiscussionMessageSchema, DiscussionSchema, DiscussionPostSchema, ProjectDiscussionMessageSchema, ProjectDiscussionSchema,ProjectPlanSchema,ProjectPlanDecisionSchema,ProjectSuggestionSchema,ProjectInspectionSchema,ProjectSuggestionsDecisionSchema,ProjectReviewsSchema,ProjectSuggestionsSchema,
-  WorkItemControlSchema, WorkItemControlsSchema, WorkItemInstructionInputSchema, WorkItemInstructionSchema, WorkItemInstructionDecisionSchema, WorkItemRelationInputSchema, WorkItemRelationSchema, WorkItemRelationDecisionSchema, WorkItemRelationRemoveSchema, PublishAgentOptionsSchema, ErrorSchema, NewWorkItemSchema, WorkItemSchema, StageTaskSchema, WorkItemDetailSchema,
+  WorkItemControlSchema, WorkItemControlsSchema, MissingReleaseReceiptSchema, ReleaseReceiptInputSchema, WorkItemInstructionInputSchema, WorkItemInstructionSchema, WorkItemInstructionDecisionSchema, WorkItemRelationInputSchema, WorkItemRelationSchema, WorkItemRelationDecisionSchema, WorkItemRelationRemoveSchema, PublishAgentOptionsSchema, ErrorSchema, NewWorkItemSchema, WorkItemSchema, StageTaskSchema, WorkItemDetailSchema,
   ProjectSummarySchema, SnapshotSchema, ProjectUsageSchema, UsageOverviewSchema, ProgressSchema, StageActivitySchema, PoliciesSchema, PolicyActionSchema, StageLogSchema, TokenSchema,
   EscalationSchema, NetworkDenialSchema, EscalationDecisionSchema, GateApprovalSchema, GateDecisionSchema,
   ProductArtifactSchema, ClarificationAnswerSchema, CandidateScoreSchema, IssueCandidateSchema, CandidateDecisionSchema,
@@ -815,7 +828,7 @@ const errors = {
   401: { description: '缺少或无效的管理员令牌', ...json('Error') },
 };
 
-const REQUEST_SCHEMAS = new Set<z.ZodType>([StageInputSchema, StageApprovalDecisionSchema, PolicySetSchema, CoordinationPostSchema, CoordinationCreateSchema,ProjectInspectionSchema,ProjectSuggestionsDecisionSchema,ProjectPlanDecisionSchema, ConnectionDiagnosticsSchema, DiscussionPostSchema, SetupChangeSchema, RepositoryCheckSchema, WorkItemControlSchema, WorkItemInstructionInputSchema, WorkItemInstructionDecisionSchema, WorkItemRelationInputSchema, WorkItemRelationDecisionSchema, WorkItemRelationRemoveSchema, NewWorkItemSchema, EscalationDecisionSchema, GateDecisionSchema, ClarificationAnswerSchema, CandidateDecisionSchema, ThresholdConfirmSchema, MachineSettingsSchema, WorkItemArchiveSchema]);
+const REQUEST_SCHEMAS = new Set<z.ZodType>([StageInputSchema, StageApprovalDecisionSchema, PolicySetSchema, CoordinationPostSchema, CoordinationCreateSchema,ProjectInspectionSchema,ProjectSuggestionsDecisionSchema,ProjectPlanDecisionSchema, ConnectionDiagnosticsSchema, DiscussionPostSchema, SetupChangeSchema, RepositoryCheckSchema, WorkItemControlSchema, ReleaseReceiptInputSchema, WorkItemInstructionInputSchema, WorkItemInstructionDecisionSchema, WorkItemRelationInputSchema, WorkItemRelationDecisionSchema, WorkItemRelationRemoveSchema, NewWorkItemSchema, EscalationDecisionSchema, GateDecisionSchema, ClarificationAnswerSchema, CandidateDecisionSchema, ThresholdConfirmSchema, MachineSettingsSchema, WorkItemArchiveSchema]);
 
 function componentSchemas(): Record<string, unknown> {
   // Requests are described as clients send them (defaults optional), responses as the core returns them.
@@ -833,6 +846,7 @@ function componentSchemas(): Record<string, unknown> {
 
 /** 生成 OpenAPI 3.1 文档；路径描述手写，结构从 Zod 定义自动导出 */
 export function buildOpenApiDocument(version: string): Record<string, unknown> {
+  const stageAttempt = { name: 'attempt', in: 'query', required: true, schema: { type: 'integer', minimum: 1 } };
   return {
     openapi: '3.1.0',
     info: { title: 'Agent OS 任务中心', version },
@@ -903,16 +917,16 @@ export function buildOpenApiDocument(version: string): Record<string, unknown> {
         parameters: [{ name: 'id', in: 'path', required: true, schema: { type: 'string' } }], requestBody: { required: true, ...json('StageInput') },
         responses: { 202: { description: '已写进控制目录（送达见阶段活动）' }, ...errors, 409: { description: '这次执行不能补充消息，原因见 error', ...json('Error') } } } },
       '/api/v1/stages/{id}/takeover': { post: { summary: '直接接管这次执行（PC-07 第二片，条件同运行中输入）：之后每一轮结束都等你说话，总管、关系安排与追加要求不再中止它；不按静默超时与时长上限中止，偃师断线也不会自动交还',
-        parameters: [{ name: 'id', in: 'path', required: true, schema: { type: 'string' } }],
+        parameters: [{ name: 'id', in: 'path', required: true, schema: { type: 'string' } }, stageAttempt],
         responses: { 200: { description: '已接管（同一个人重复接管返回原来的接管）', ...json('StageTask') }, ...errors, 409: { description: '不能接管，原因见 error', ...json('Error') } } } },
       '/api/v1/stages/{id}/interrupt': { post: { summary: '打断这一步（只在接管期间）：正在跑的工具被拒绝、这一轮结束，进程不退出，等你再说话',
-        parameters: [{ name: 'id', in: 'path', required: true, schema: { type: 'string' } }],
+        parameters: [{ name: 'id', in: 'path', required: true, schema: { type: 'string' } }, stageAttempt],
         responses: { 202: { description: '已写进控制目录（这一轮的结束见阶段活动）' }, ...errors, 409: { description: '没有接管或执行已结束，原因见 error', ...json('Error') } } } },
       '/api/v1/stages/{id}/handback': { post: { summary: '交还总管：先核对这次执行开始时的提交仍在分支历史里，再关闭输入；它做完手上这一轮后正常结束，结论照常交给后续阶段。最后一轮被打断后没有再继续时，阶段转待人处理',
-        parameters: [{ name: 'id', in: 'path', required: true, schema: { type: 'string' } }],
+        parameters: [{ name: 'id', in: 'path', required: true, schema: { type: 'string' } }, stageAttempt],
         responses: { 200: { description: '已交还，附核对过的现场（stageTask、snapshot）' }, ...errors, 409: { description: '没有接管，或分支历史被改写不能直接交还，原因见 error', ...json('Error') } } } },
-      '/api/v1/stages/{id}/approvals/{requestId}': { post: { summary: '工具审批（PC-07 第三片，只在接管期间）：接管时 Claude Code 切到 default 权限模式，白名单外的工具调用交给你允许这一次或拒绝；交还时还在等的一律拒绝、切回 dontAsk。批准只在容器与核心代理的边界之内生效',
-        parameters: [{ name: 'id', in: 'path', required: true, schema: { type: 'string' } }, { name: 'requestId', in: 'path', required: true, schema: { type: 'string' } }],
+      '/api/v1/stages/{id}/approvals/{requestId}': { post: { summary: '工具审批（仅接管期间）：普通工具批准一次，Codex 权限请求批准本轮。批准只在容器与核心代理的边界内生效',
+        parameters: [{ name: 'id', in: 'path', required: true, schema: { type: 'string' } }, { name: 'requestId', in: 'path', required: true, schema: { type: 'string' } }, stageAttempt],
         requestBody: { required: true, ...json('StageApprovalDecision') },
         responses: { 202: { description: '已写进控制目录（seq、approval）' }, ...errors, 409: { description: '没有接管、请求不存在或已回答，原因见 error', ...json('Error') } } } },
       '/api/v1/policies': {
@@ -1109,6 +1123,14 @@ export function buildOpenApiDocument(version: string): Record<string, unknown> {
             503: { description: '核心未启用任务控制', ...json('Error') } },
         },
       }])),
+      '/api/v1/work-items/{id}/release-receipt': { post: {
+        summary: '人工关联原派发的运行，或以 runId: null 确认没有派发。只登记核对结果，不派发工作流也不重试阶段',
+        parameters: [{ name: 'id', in: 'path', required: true, schema: { type: 'string' } }],
+        requestBody: { required: true, ...json('ReleaseReceiptInput') },
+        responses: { 200: { description: '已登记。关联运行后重试会核验部署；确认没有派发后重试会重新开出发布审批', ...json('WorkItemDetail') }, ...errors,
+          404: { description: '工作项不存在', ...json('Error') }, 409: { description: '发布意图已变化，或运行与部署证据不匹配', ...json('Error') },
+          503: { description: '核心未启用发布回执恢复', ...json('Error') } },
+      } },
       '/api/v1/work-item-relations': {
         get: {
           summary: '按状态列出任务关系（缺省为等批准的），供「待我决定」使用',

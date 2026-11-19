@@ -90,18 +90,33 @@ test('the inbox marks a takeover, refuses it once input is closed, and keeps int
 });
 
 test('git baseline: the attempt start commit is still in history after new commits, not after a rewrite', async t => {
+  const { fixtureGitReader } = await import('./helpers/worker-git.mjs');
   const repo = mkdtempSync(join(tmpdir(), 'takeover-git-'));
   t.after(() => rmSync(repo, { recursive: true, force: true }));
   const git = (...args) => execFileSync('git', ['-C', repo, '-c', 'user.name=t', '-c', 'user.email=t@t', ...args], { encoding: 'utf8' }).trim();
   git('init', '-q', '-b', 'main');
   writeFileSync(join(repo, 'a.txt'), '1\n'); git('add', '.'); git('commit', '-q', '-m', 'base');
-  const base = git('rev-parse', 'HEAD');
+  const workspaces = new GitWorkspaces(join(repo, 'data'), undefined, fixtureGitReader);
+  const workspace = await workspaces.prepareWorker('p', repo, 'HEAD', 'w', 'a1');
   writeFileSync(join(repo, 'a.txt'), '2\n'); git('commit', '-q', '-am', 'more');
-  const workspaces = new GitWorkspaces(repo);
-  assert.deepEqual(await workspaces.baseline(repo, base), { head: git('rev-parse', 'HEAD'), containsBase: true });
-  git('checkout', '-q', '--orphan', 'other'); git('commit', '-q', '-m', 'rewritten');
-  assert.equal((await workspaces.baseline(repo, base)).containsBase, false);
+  execFileSync('git', ['-C', workspace.worktree, 'pull', '--ff-only', repo, 'main']);
+  const { head, containsBase } = await workspaces.inspectWorker(workspace, false);
+  assert.deepEqual({ head, containsBase }, { head: git('rev-parse', 'HEAD'), containsBase: true });
+  const fromWorktree = (...args) => execFileSync('git', ['-C', workspace.worktree, '-c', 'user.name=t', '-c', 'user.email=t@t', ...args]);
+  fromWorktree('checkout', '-q', '--orphan', 'other'); fromWorktree('commit', '-q', '-m', 'rewritten');
+  assert.equal((await workspaces.inspectWorker(workspace, false)).containsBase, false);
 });
+
+/** 等条件成立：执行器启动容器前要准备 worktree、落盘记录，完整测试并发时固定等待不够（最多 5 秒） */
+async function until(fn, what = '条件') {
+  const deadline = Date.now() + 5000;
+  for (;;) {
+    const value = fn();
+    if (value) return value;
+    if (Date.now() > deadline) throw new Error(`等不到：${what}`);
+    await new Promise(resolve => setTimeout(resolve, 10));
+  }
+}
 
 /** 假的 Docker：记下 docker run 的参数，日志由测试逐行推送，退出码可设 */
 function fakeDocker() {
@@ -111,7 +126,7 @@ function fakeDocker() {
     runs, proc, exitCode: 0,
     remove: async () => {}, kill: async () => {},
     runDetached: async spec => { runs.push(spec); return 'container'; },
-    followLogs: () => proc,
+    followLogs() { this.followed = true; return proc; },
     async wait() { return this.exitCode; },
     finish() { proc.stdout.end(); proc.stderr.end(); setImmediate(() => proc.emit('close')); },
   };
@@ -123,17 +138,17 @@ async function runLive(t, { baseline = { head: 'head1234', containsBase: true } 
   t.after(() => rmSync(dataDir, { recursive: true, force: true }));
   const docker = fakeDocker();
   const workspaces = {
-    prepare: async () => ({ worktree: join(dataDir, 'wt'), mirror: join(dataDir, 'mirror'), branch: 'agent-os/w1', baseCommit: 'base1234' }),
-    commitsSince: async () => [{ sha: 'c1', subject: '加 HEAD' }], hasUncommittedChanges: async () => true, modifiedFiles: async () => ['src/echo.ts'],
-    baseline: async () => baseline,
+    prepareWorker: async () => ({ worktree: join(dataDir, 'wt'), mirror: join(dataDir, 'mirror'), branch: 'agent-os/w1', baseCommit: 'base1234' }),
+    inspectWorker: async () => ({ ...baseline, commits: [{ sha: 'c1', subject: '加 HEAD' }], dirty: true, modified: ['src/echo.ts'] }),
   };
   const executor = new DockerStageExecutor({ dataDir, worker, docker, workspaces });
   const stage = { id: 'st1', workItemId: 'w1', seq: 0, stageKey: 'develop', capability: 'develop', status: 'claimed', attempts: 1, agentId: 'coder' };
   const running = executor.run({ workItem: { id: 'w1', projectId: 'p', template: 'development', title: '加 HEAD', goal: '给 /echo 加 HEAD' }, stage, agent,
     project: { id: 'p', workspaceDir: dataDir }, signal: new AbortController().signal,
     modelAccess: { token: ['attempt', 'token', 'st1'].join('-'), anthropicBaseUrl: 'http://127.0.0.1:7421/anthropic', openaiBaseUrl: 'http://127.0.0.1:7421/openai/v1' } });
-  await new Promise(resolve => setTimeout(resolve, 30));
-  const control = docker.runs[0].mounts.find(m => m.container === CONTROL_MOUNT).host;
+  // 等执行器启动容器并开始跟随日志：之后推送的日志行才会被处理
+  await until(() => docker.followed, '启动容器并跟随日志');
+  const control = docker.runs[0].mounts.find(m => m.container === `${CONTROL_MOUNT}/inbox`).host.replace(/\/inbox$/, '');
   const emit = async text => { docker.proc.stdout.write(`${text}\n`); await new Promise(resolve => setTimeout(resolve, 20)); };
   return { executor, stage, running, docker, control, emit };
 }
@@ -256,10 +271,18 @@ test('HTTP: take over, interrupt and hand back through the executor; refusals sa
   t.after(() => new Promise(resolve => server.close(resolve)));
   const base = `http://127.0.0.1:${server.address().port}/api/v1/stages/${develop.id}`;
   const headers = { authorization: `Bearer ${token}` };
-  const post = async action => { const res = await fetch(`${base}/${action}`, { method: 'POST', headers }); return { status: res.status, body: await res.json() }; };
+  const post = async (action, attempt = '1') => { const res = await fetch(`${base}/${action}${attempt === null ? '' : `?attempt=${attempt}`}`, { method: 'POST', headers }); return { status: res.status, body: await res.json() }; };
   const activity = async () => StageActivitySchema.parse(await (await fetch(`${base}/activity`, { headers })).json());
 
   assert.deepEqual((await activity()).takeover, { available: true });
+  // 尝试号过期（页面停在旧的一次执行）或没带：一律 409，不接管、不调用执行器
+  for (const attempt of ['2', '0', null]) {
+    const stale = await post('takeover', attempt);
+    assert.equal(stale.status, 409);
+    assert.match(stale.body.error, /执行尝试已变化/);
+  }
+  assert.equal(store.getStageTask(develop.id).takeover, undefined, 'a stale takeover does not take over');
+  assert.deepEqual(calls, []);
   const notHeld = await post('interrupt');
   assert.equal(notHeld.status, 409);
   assert.match(notHeld.body.error, /先接管/);
@@ -274,6 +297,13 @@ test('HTTP: take over, interrupt and hand back through the executor; refusals sa
   assert.equal(taken.status, 200);
   assert.equal(taken.body.stageTask.takeover.by, 'admin');
   assert.equal((await activity()).takeover.by, 'admin');
+  for (const action of ['interrupt', 'handback']) {
+    const stale = await post(action, '2');
+    assert.equal(stale.status, 409, `a stale ${action} is refused`);
+    assert.match(stale.body.error, /执行尝试已变化/);
+  }
+  assert.deepEqual(calls, [['takeOver', 'admin'], ['takeOver', 'admin']], 'stale interrupt / hand-back never reach the executor');
+  assert.equal(store.getStageTask(develop.id).takeover.by, 'admin', 'still held after stale requests');
   assert.deepEqual(await post('interrupt'), { status: 202, body: { seq: 5 } });
   rewritten = true;
   const refused = await post('handback');

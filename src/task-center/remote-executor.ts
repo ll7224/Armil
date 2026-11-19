@@ -20,6 +20,7 @@ import { dirname, join } from 'node:path';
 import type { AgentConfig, TaskCenterConfig } from './config.js';
 import { attemptKey, attemptOutput, logLine, logParser, pinnedCommitMismatch, recoveryNote, stageLogPath, workerLaunch } from './docker-executor.js';
 import { isShutdown, type InterruptedAttempt, type StageExecution, type StageExecutor, type StageResult, type StopPurpose } from './executor.js';
+import { GIT_TEMP_DIR, importCandidate } from './worker-git.js';
 import type { GitWorkspaces } from './git-workspace.js';
 import type { MachineStatus, MachineStore, WorkerMachine } from './machines.js';
 import type { MachinePlacement } from './scheduler.js';
@@ -36,6 +37,8 @@ export const REMOTE_POLL_MS = 3_000;
  * 守护进程在自检状态里声明的能力：能在确认容器停止后回执（PC-04）。
  * 没有声明的旧守护进程照常执行任务，但运行中纠正不能当作已退出，任务保持暂停等它升级。
  */
+export const ISOLATED_GIT_CAPABILITY = 'isolated-git-v1';
+export const LOG_BATCH_CAPABILITY = 'log-batch-v1';
 export const STOP_RECEIPT_CAPABILITY = 'stop-receipt-v1';
 
 /** 下发给守护进程的停止命令：确认容器停止、保留未提交文件后，带同一控制版本回执 */
@@ -103,6 +106,7 @@ interface ActiveAttempt {
   log: WriteStream;
   /** 日志文件已关闭（收下结果或作废后不再写入） */
   logClosed?: Promise<void>;
+  lastBatch?: number;
   parser: ReturnType<typeof logParser>;
   onActivity?: () => void;
   /** 守护进程已上传结果 bundle 的路径 */
@@ -163,9 +167,16 @@ export class RemoteStageExecutor implements StageExecutor, MachinePlacement {
 
   // —— 机器池（调度器使用） ——
 
+  private compatibleStatus(status: MachineStatus | undefined): MachineStatus | undefined {
+    if (!status?.ready) return status;
+    if (!status.capabilities?.includes(ISOLATED_GIT_CAPABILITY)) return { ...status, ready: false, reason: '请升级 Worker 守护进程以启用独立 Git 仓库' };
+    if (!status.capabilities.includes(LOG_BATCH_CAPABILITY)) return { ...status, ready: false, reason: '请升级 Worker 守护进程以启用日志批次确认' };
+    return status;
+  }
+
   /** 机器是否在线：未吊销、最近联络在租约时长内、自检通过 */
   isOnline(machine: WorkerMachine): boolean {
-    if (machine.revokedAt || !machine.lastSeenAt || !machine.status?.ready) return false;
+    if (machine.revokedAt || !machine.lastSeenAt || !this.compatibleStatus(machine.status)?.ready) return false;
     return this.now() - Date.parse(machine.lastSeenAt) <= this.options.leaseMs;
   }
 
@@ -343,7 +354,9 @@ export class RemoteStageExecutor implements StageExecutor, MachinePlacement {
 
   /** 守护进程领取指派：返回派给它、还没领取的尝试；同时记下联络时间与自检结果 */
   poll(machine: WorkerMachine, status?: MachineStatus): RemoteAssignment[] {
-    this.options.machines.touch(machine.id, status);
+    const current = this.compatibleStatus(status);
+    this.options.machines.touch(machine.id, current);
+    if (!current?.ready) return [];
     const delivered: RemoteAssignment[] = [];
     for (const attempt of this.active.values()) {
       if (attempt.machineId !== machine.id || attempt.delivered || attempt.settled) continue;
@@ -358,8 +371,8 @@ export class RemoteStageExecutor implements StageExecutor, MachinePlacement {
    * 心跳：守护进程报告正在运行的尝试并带上新日志。
    * @returns 应当停止的尝试（已作废或核心不认识的，例如核心重启前的尝试）
    */
-  heartbeat(machine: WorkerMachine, attempts: Array<{ key: string; lines?: RemoteLogLine[] }>, status?: MachineStatus): { cancel: string[] } {
-    this.options.machines.touch(machine.id, status);
+  heartbeat(machine: WorkerMachine, attempts: Array<{ key: string; batch?: number; lines?: RemoteLogLine[] }>, status?: MachineStatus): { cancel: string[] } {
+    this.options.machines.touch(machine.id, this.compatibleStatus(status));
     // 停止命令里的尝试也列进 cancel：不支持回执的旧守护进程至少会终止容器
     const cancel: string[] = this.options.store.pendingRemoteStops(machine.id).map(request => request.attemptKey);
     for (const report of attempts) {
@@ -367,6 +380,11 @@ export class RemoteStageExecutor implements StageExecutor, MachinePlacement {
       const attempt = this.active.get(report.key);
       if (!attempt || attempt.machineId !== machine.id || attempt.settled || attempt.logClosed) { cancel.push(report.key); continue; }
       attempt.lastContact = this.now();
+      if (report.batch !== undefined) {
+        if (report.batch <= (attempt.lastBatch ?? 0)) continue;
+        if (report.batch !== (attempt.lastBatch ?? 0) + 1) throw new RemoteError(409, '日志批次不连续');
+        attempt.lastBatch = report.batch;
+      }
       for (const { stream, text } of report.lines ?? []) {
         attempt.log.write(`${logLine(stream, text)}\n`);
         attempt.parser.line(stream, text);
@@ -415,8 +433,12 @@ export class RemoteStageExecutor implements StageExecutor, MachinePlacement {
    * 收下结果：校验 bundle、快进到核心的 worktree，按退出码得出阶段结果。
    * 作废、不属于这台机器或已收下过的尝试一律拒收（409），保证不会双重完成。
    */
-  async submitResult(machine: WorkerMachine, key: string, result: { exitCode: number; dirty?: boolean; modified?: string[]; error?: string }): Promise<void> {
+  async submitResult(machine: WorkerMachine, key: string, result: { exitCode: number; dirty?: boolean; modified?: string[]; error?: string; lastBatch?: number }): Promise<void> {
     const attempt = this.owned(machine, key);
+    if (attempt.logClosed) throw new RemoteError(409, `尝试 ${key} 正在结算`);
+    if ((result.lastBatch !== undefined || attempt.lastBatch !== undefined) && result.lastBatch !== (attempt.lastBatch ?? 0)) {
+      throw new RemoteError(409, `尝试 ${key} 的最后一个日志批次尚未确认`);
+    }
     const { assignment } = attempt;
     // 先停止失联检查的计时，再做可能较慢的导入
     attempt.lastContact = Number.POSITIVE_INFINITY;
@@ -471,24 +493,18 @@ export class RemoteStageExecutor implements StageExecutor, MachinePlacement {
     attempt.settle(errorMessage ? { error: new Error(errorMessage) } : { result: { output: '', interrupted: reason } });
   }
 
-  /** 校验并导入结果 bundle：只接受从基准提交快进的历史 */
+  /** 校验并导入结果 bundle：只接受从基准提交快进的历史。核对用的临时仓库建在数据目录的 git-tmp，不在 worktree 旁边 */
   private async importBundle(attempt: ActiveAttempt, path: string): Promise<void> {
     const { assignment, worktree } = attempt;
-    await git(worktree, ['bundle', 'verify', '--quiet', path]);
-    const ref = `refs/agent-os/remote/${assignment.key}`;
-    await git(worktree, ['fetch', '--quiet', '--no-tags', path, `+${resultRef(assignment.key)}:${ref}`]);
     try {
-      const head = await git(worktree, ['rev-parse', `${ref}^{commit}`]);
-      await git(worktree, ['merge-base', '--is-ancestor', assignment.baseCommit, head]).catch(() => {
-        throw new Error(`远端提交 ${head.slice(0, 8)} 不是从基准提交 ${assignment.baseCommit.slice(0, 8)} 延续下来的`);
-      });
+      const { head, containsBase } = await importCandidate(join(this.options.dataDir, GIT_TEMP_DIR), worktree, path, resultRef(assignment.key), assignment.baseCommit);
+      if (!containsBase) throw new Error(`远端提交 ${head.slice(0, 8)} 不是从基准提交 ${assignment.baseCommit.slice(0, 8)} 延续下来的`);
       // 合并进核心 worktree 之前最后核对一次：导入途中被作废（如运行中纠正）的结果永不导入；
       // 核对通过即占住这次结果，之后的作废不再生效
       if (attempt.settled) throw new RemoteError(409, `尝试 ${assignment.key} 已作废，结果不导入`);
       attempt.accepting = true;
       await git(worktree, ['merge', '--ff-only', '--quiet', head]);
     } finally {
-      await git(worktree, ['update-ref', '-d', ref]).catch(() => undefined);
       await rm(path, { force: true });
     }
   }

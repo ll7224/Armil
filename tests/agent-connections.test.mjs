@@ -127,7 +127,7 @@ test('a missing connection key leaves work visible and lets another scorer handl
   const [stage] = store.listStageTasks(item.id);
   assert.equal(stage.status, 'ready');
   assert.match(stage.waitingReason, /连接 a 缺少环境变量 KEY_A/);
-  const host = { repositoryId: async () => 'repo', listIssuesUpdatedSince: async () => [{ number: 1, url: 'https://example.com/1', title: 't', body: 'b', labels: [], author: 'alice', state: 'open', updatedAt: '2026-01-01T00:00:00.000Z' }], userRole: async () => 'admin' };
+  const host = { repositoryId: async () => 'repo', listIssuesUpdatedSince: async () => ({ issues: [{ number: 1, url: 'https://example.com/1', title: 't', body: 'b', labels: [], author: 'alice', state: 'open', updatedAt: '2026-01-01T00:00:00.000Z' }] }), userRole: async () => 'admin' };
   let chosen;
   const score = async agent => { chosen = agent.id; return { score: 10, summary: 's', reasoning: 'r', taskType: 'test', clarity: 'clear', risk: 'low', riskNotes: '', openQuestions: [] }; };
   const intake = new IssueIntake({ store, codeHost: host, projects: config.projects, agents, score,
@@ -178,7 +178,7 @@ test('scheduler and issue scoring bind the selected agent connection to their te
   await scheduler.runUntilIdle();
   assert.equal(seen[0].connection.connectionId, 'a');
   assert.equal(seen[0].projectId, 'p');
-  const host = { repositoryId: async () => 'repo', listIssuesUpdatedSince: async () => [{ number: 1, url: 'https://example.com/1', title: 't', body: 'b', labels: [], author: 'alice', state: 'open', updatedAt: '2026-01-01T00:00:00.000Z' }], userRole: async () => 'admin' };
+  const host = { repositoryId: async () => 'repo', listIssuesUpdatedSince: async () => ({ issues: [{ number: 1, url: 'https://example.com/1', title: 't', body: 'b', labels: [], author: 'alice', state: 'open', updatedAt: '2026-01-01T00:00:00.000Z' }] }), userRole: async () => 'admin' };
   const intake = new IssueIntake({ store, codeHost: host, projects: config.projects, agents,
     modelAccess: { registry, anthropicBaseUrl: 'http://proxy/anthropic', openaiBaseUrl: 'http://proxy/openai/v1' },
     score: async (_agent, access) => { seen.push(registry.resolve(access.token)); return { score: 10, summary: 's', reasoning: 'r', taskType: 'test', clarity: 'clear', risk: 'low', riskNotes: '', openQuestions: [] }; } });
@@ -213,7 +213,7 @@ test('real classification and scoring SDK calls use different connections and ch
   const item = store.createWorkItem({ projectId: 'p', title: 'classify', goal: 'g' });
   await scheduler.runUntilIdle();
   assert.equal(store.getWorkItem(item.id).classification.taskType, 'test');
-  const host = { repositoryId: async () => 'repo', listIssuesUpdatedSince: async () => [{ number: 1, url: 'https://example.com/1', title: 't', body: 'b', labels: [], author: 'alice', state: 'open', updatedAt: '2026-01-01T00:00:00.000Z' }], userRole: async () => 'admin' };
+  const host = { repositoryId: async () => 'repo', listIssuesUpdatedSince: async () => ({ issues: [{ number: 1, url: 'https://example.com/1', title: 't', body: 'b', labels: [], author: 'alice', state: 'open', updatedAt: '2026-01-01T00:00:00.000Z' }] }), userRole: async () => 'admin' };
   const intake = new IssueIntake({ store, codeHost: host, projects: config.projects, agents,
     modelAccess: { registry, anthropicBaseUrl: `${origin}/anthropic`, openaiBaseUrl: `${origin}/openai/v1` } });
   await intake.syncProject('p');
@@ -233,8 +233,8 @@ test('worker records and restores the original connection without storing API ke
   const stage = { id: 'stage', attempts: 1, stageKey: 'develop', capability: 'develop' };
   const workspace = { worktree: dir, mirror: dir, branch: 'branch', baseCommit: 'base' };
   const worker = new DockerStageExecutor({ dataDir: dir, worker: { gatewayName: 'gw', memory: '1g', cpus: '1', internalNetwork: 'net', image: 'img' },
-    workspaces: { prepare: async () => workspace }, docker: { remove: async () => {}, runDetached: async () => { throw new Error('stop after recording'); } }, commandFor: () => [] });
-  await assert.rejects(worker.run({ stage, workItem: { id: 'w', template: 'development', title: 't', goal: 'g' }, project: { id: 'p', workspaceDir: dir }, agent: { ...classifier, engine: 'claude-code' }, modelAccess: { token: 'test-token', anthropicBaseUrl: 'http://proxy/anthropic', openaiBaseUrl: 'http://proxy/openai/v1', connection: route } }), /stop after recording/);
+    workspaces: { prepareWorker: async () => workspace }, docker: { remove: async () => {}, runDetached: async () => { throw new Error('stop after recording'); } }, commandFor: () => [] });
+  await assert.rejects(worker.run({ stage, workItem: { id: 'w', template: 'development', title: 't', goal: 'g' }, project: { id: 'p', workspaceDir: dir }, agent: { ...classifier, engine: 'claude-code' }, signal: new AbortController().signal, modelAccess: { token: 'test-token', anthropicBaseUrl: 'http://proxy/anthropic', openaiBaseUrl: 'http://proxy/openai/v1', connection: route } }), /stop after recording/);
   const json = readFileSync(join(dir, 'attempts', 'stage', 'attempt-1.json'), 'utf8');
   assert.ok(!json.includes('fake-secret'));
   assert.deepEqual(await worker.previousModelAccess(stage), { token: 'test-token', connection: route });

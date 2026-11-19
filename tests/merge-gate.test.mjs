@@ -14,10 +14,11 @@ import { AdminTokenStore } from '../src/task-center/auth.ts';
 import { UsageLedger } from '../src/task-center/usage-ledger.ts';
 import { createTaskCenterServer } from '../src/task-center/http.ts';
 import { GateApprovalSchema, WorkItemDetailSchema } from '../src/task-center/api-contract.ts';
+import { parseTaskCenterConfig } from '../src/task-center/config.ts';
 
 const project = {
   id: 'demo', name: 'demo', workspaceDir: process.cwd(), maxConcurrency: 1, models: {},
-  repository: { owner: 'acme', repo: 'demo', baseBranch: 'main', mergeMethod: 'squash' },
+  repository: { owner: 'acme', repo: 'demo', baseBranch: 'main', mergeMethod: 'squash', manualMerge: false },
 };
 const agents = new AgentRegistry([
   { id: 'worker', role: '程序员', capabilities: ['develop', 'test'], engine: 'claude-code', provider: 'anthropic', model: 'm', skills: [], projects: ['demo'], maxConcurrency: 1 },
@@ -27,11 +28,12 @@ const agents = new AgentRegistry([
  * 假代码平台上的一个 PR：可以模拟流程外的新推送、关闭、合并失败；记录合并调用。
  */
 function fakeHost() {
-  const pr = { number: 7, url: 'https://github.example/acme/demo/pull/7', state: 'open', merged: false, draft: true, headSha: 'sha-1', nodeId: 'PR_7' };
+  const pr = { number: 7, url: 'https://github.example/acme/demo/pull/7', state: 'open', merged: false, draft: true, baseBranch: 'main', headSha: 'sha-1', nodeId: 'PR_7' };
   const calls = { ready: 0, merge: [] };
   let rejectNextMerge;
   return {
     pr, calls,
+    async ciStatus(_repo, sha) { return { state: 'success', checks: [{ name: 'test', conclusion: 'success', url: `https://ci/${sha}` }] }; },
     rejectNextMerge(message) { rejectNextMerge = message; },
     async getPullRequest() { return { ...pr }; },
     async markReadyForReview(_repo, current) { if (current.draft) { calls.ready++; pr.draft = false; } },
@@ -54,7 +56,7 @@ function fakeHost() {
  * 测试环境：一个开发模板工作项，研发 / 交付 / CI / 测试都用替身直接通过，
  * 交付替身把 PR 登记为 host.pr 当前的头提交；合并门禁用真实的 MergeGateExecutor。
  */
-function harness(t, { dbPath } = {}) {
+function harness(t, { dbPath, configured = project } = {}) {
   const dir = dbPath ? undefined : mkdtempSync(join(tmpdir(), 'merge-gate-'));
   if (dir) t.after(() => rmSync(dir, { recursive: true, force: true }));
   const file = dbPath ?? join(dir, 'tc.db');
@@ -81,7 +83,7 @@ function harness(t, { dbPath } = {}) {
     inspectInterrupted: async () => ({ kind: 'restart' }),
   };
   const merge = new MergeGateExecutor({ store, codeHost: host });
-  const scheduler = new TaskScheduler(store, new RoutingExecutor({ direct: createMockExecutor(1), cli: pass('测试'), core: { deliver, ci, merge, release: { run: async () => ({ output: '未配置发布（测试替身）' }), inspectInterrupted: async () => ({ kind: 'restart' }) } } }), [project], {
+  const scheduler = new TaskScheduler(store, new RoutingExecutor({ direct: createMockExecutor(1), cli: pass('测试'), core: { deliver, ci, merge, release: { run: async () => ({ output: '未配置发布（测试替身）' }), inspectInterrupted: async () => ({ kind: 'restart' }) } } }), [configured], {
     agents, owner: 'core', leaseMs: 90_000, pollIntervalMs: 10,
   });
   const publish = () => store.createWorkItem({ projectId: 'demo', template: 'development', title: '修复登录', goal: '登录按钮可用' });
@@ -101,7 +103,7 @@ test('after tests pass the task waits for a merge approval bound to the PR head 
   assert.match(stage.attentionReason, /等待合并审批：PR #7（提交 sha-1/);
   assert.equal(h.store.getWorkItem(item.id).status, 'needs_attention');
   const [gate] = h.store.listGates({ status: 'pending' });
-  assert.deepEqual([gate.gate, gate.objectVersion, gate.subject], ['merge', 'sha-1', { prNumber: 7, prUrl: h.host.pr.url, headSha: 'sha-1' }]);
+  assert.deepEqual([gate.gate, gate.subject], ['merge', { repo: {owner: 'acme', repo: 'demo'}, baseBranch: 'main', prNumber: 7, prUrl: h.host.pr.url, headSha: 'sha-1' }]);
   assert.deepEqual(gate.evidence.ci, { sha: 'sha-1', state: 'success', checks: [{ name: 'test', conclusion: 'success', url: 'https://ci/sha-1' }] });
   assert.equal(gate.evidence.test.status, 'completed');
   assert.match(gate.evidence.test.result, /测试 通过/);
@@ -116,7 +118,7 @@ test('approving merges the PR with the approved head commit and records the full
   const [gate] = h.store.listGates({ status: 'pending' });
 
   const decided = h.store.decideGate(gate.id, 'approved', 'admin', '代码看过了');
-  assert.deepEqual([decided.status, decided.decidedBy, decided.decisionNote, decided.objectVersion], ['approved', 'admin', '代码看过了', 'sha-1']);
+  assert.deepEqual([decided.status, decided.decidedBy, decided.decisionNote, decided.objectVersion], ['approved', 'admin', '代码看过了', gate.objectVersion]);
   assert.ok(decided.decidedAt);
   assert.equal(mergeStage(h.store, item).status, 'ready');
   await h.scheduler.runUntilIdle();
@@ -145,8 +147,8 @@ test('a new push after approval voids the old approval and asks again for the ne
 
   assert.equal(h.host.calls.merge.length, 0, 'the approved sha-1 is not merged once the head moved');
   const gates = h.store.listGates({ workItemId: item.id });
-  assert.deepEqual(gates.map(g => [g.objectVersion, g.status]), [['sha-1', 'superseded'], ['sha-2', 'pending']]);
-  assert.match(gates[0].decisionNote, /审批对象已变化（sha-1 → sha-2），旧批准作废/);
+  assert.deepEqual(gates.map(g => [g.subject.headSha, g.status]), [['sha-1', 'superseded'], ['sha-2', 'pending']]);
+  assert.match(gates[0].decisionNote, /审批对象已变化.*旧批准作废/);
   assert.equal(gates[1].evidence.ci.state, 'unknown', 'the new head has no CI evidence from this system');
   assert.equal(h.store.getWorkItem(item.id).pullRequest.headSha, 'sha-2');
   assert.equal(mergeStage(h.store, item).status, 'needs_attention');
@@ -172,7 +174,7 @@ test('a push racing the merge is refused by the platform and becomes a visible r
 
   // 失败的批准作废，按同一提交重新等待审批，证据里带着失败原因；再次批准后合并成功
   const gates = h.store.listGates({ workItemId: item.id });
-  assert.deepEqual(gates.map(g => [g.objectVersion, g.status]), [['sha-1', 'superseded'], ['sha-1', 'pending']]);
+  assert.deepEqual(gates.map(g => [g.subject.headSha, g.status]), [['sha-1', 'superseded'], ['sha-1', 'pending']]);
   assert.match(gates[0].decisionNote, /合并失败，批准作废/);
   assert.match(gates[1].evidence.mergeError, /Head branch was modified/);
   h.store.decideGate(gates[1].id, 'approved', 'admin', '冲突已解决');
@@ -211,7 +213,7 @@ test('request changes sends the task back to development without counting a repa
   h.host.pr.headSha = 'sha-2';
   await h.scheduler.runUntilIdle();
   assert.deepEqual(h.ran, ['develop', 'deliver', 'ci', 'test'], 'the whole pipeline runs again');
-  assert.deepEqual(h.store.listGates({ workItemId: item.id }).map(g => [g.objectVersion, g.status]), [['sha-1', 'changes_requested'], ['sha-2', 'pending']]);
+  assert.deepEqual(h.store.listGates({ workItemId: item.id }).map(g => [g.subject.headSha, g.status]), [['sha-1', 'changes_requested'], ['sha-2', 'pending']]);
 });
 
 test('reject and stop both end the task with the reason, and a decided gate cannot be decided again', async t => {
@@ -327,13 +329,130 @@ async function approvedMerge(h) {
   return item;
 }
 
+test('retargeting before or during mark-ready voids the approval without merging', async t => {
+  for (const during of [false, true]) {
+    const h = harness(t);
+    t.after(() => h.db.close());
+    const item = await approvedMerge(h);
+    if (during) h.host.markReadyForReview = async () => { h.host.pr.baseBranch = 'maintenance'; };
+    else h.host.pr.baseBranch = 'maintenance';
+    await h.scheduler.runUntilIdle();
+    assert.equal(h.host.calls.merge.length, 0);
+    assert.equal(h.store.listGates({ workItemId: item.id })[0].status, 'superseded');
+    assert.match(mergeStage(h.store, item).attentionReason, /目标/);
+  }
+});
+
+test('unconfigured merge mode makes no platform writes and only backfills a manual merge to the intended target', async t => {
+  const { projects: [configured] } = parseTaskCenterConfig({ projects: [{ ...project, repository: { owner: 'acme', repo: 'demo' } }] }, process.cwd());
+  assert.equal(configured.repository.manualMerge, true);
+  const h = harness(t, { configured });
+  t.after(() => h.db.close());
+  const item = h.publish();
+  await h.scheduler.runUntilIdle();
+  let stage = mergeStage(h.store, item);
+  assert.match(stage.attentionReason, /手动合并 PR #7 到 main/);
+  assert.equal(h.store.listGates({ workItemId: item.id }).length, 0);
+  Object.assign(h.host.pr, { merged: true, state: 'closed', baseBranch: 'maintenance', mergeCommitSha: 'elsewhere' });
+  await h.scheduler.controlWorkItem(item.id, 'retry', { stageId: stage.id, attempt: stage.attempts }, 'admin');
+  await h.scheduler.runUntilIdle();
+  stage = mergeStage(h.store, item);
+  assert.match(stage.attentionReason, /目标分支不符/);
+  assert.equal(h.store.getWorkItem(item.id).pullRequest.mergedSha, undefined);
+  Object.assign(h.host.pr, { baseBranch: 'main', mergeCommitSha: 'verified' });
+  await h.scheduler.controlWorkItem(item.id, 'retry', { stageId: stage.id, attempt: stage.attempts }, 'admin');
+  await h.scheduler.runUntilIdle();
+  stage = mergeStage(h.store, item);
+  assert.equal(stage.status, 'completed');
+  const { headSha, mergedSha } = h.store.getWorkItem(item.id).pullRequest;
+  assert.deepEqual([headSha, mergedSha], ['sha-1', 'verified']);
+  assert.deepEqual(h.host.calls, { ready: 0, merge: [] });
+});
+
+test('a manual merge of an untested head is not backfilled, neither by a retry nor by correction reconciliation', async t => {
+  const { projects: [configured] } = parseTaskCenterConfig({ projects: [{ ...project, repository: { owner: 'acme', repo: 'demo' } }] }, process.cwd());
+  const h = harness(t, { configured });
+  t.after(() => h.db.close());
+  const item = h.publish();
+  await h.scheduler.runUntilIdle();
+  let stage = mergeStage(h.store, item);
+  // 流程之外往 PR 推了未经本系统 CI 与测试的提交，再在平台上合并
+  Object.assign(h.host.pr, { merged: true, state: 'closed', headSha: 'untested', mergeCommitSha: 'merged-untested' });
+  await h.scheduler.controlWorkItem(item.id, 'retry', { stageId: stage.id, attempt: stage.attempts }, 'admin');
+  await h.scheduler.runUntilIdle();
+  stage = mergeStage(h.store, item);
+  assert.equal(stage.status, 'needs_attention');
+  assert.match(stage.attentionReason, /头提交 untested 没有通过本系统的 CI 与测试核对/);
+  assert.equal(h.store.getWorkItem(item.id).pullRequest.mergedSha, undefined);
+  await assert.rejects(h.merge.reconcileInstruction(stage, configured), /没有通过本系统的 CI 与测试核对/);
+  assert.equal(h.store.getWorkItem(item.id).pullRequest.mergedSha, undefined);
+
+  // 本系统 CI 核对过、但结论为失败的提交同样不能回填
+  h.store.recordCiResult({ workItemId: item.id, sha: 'untested', state: 'failure', checks: [] });
+  await assert.rejects(h.merge.reconcileInstruction(stage, configured), /没有通过本系统的 CI 与测试核对/);
+});
+
+test('an approved out-of-band head merged by the core before a crash is still backfilled', async t => {
+  const h = harness(t);
+  t.after(() => h.db.close());
+  const item = h.publish();
+  await h.scheduler.runUntilIdle();
+  const stage = mergeStage(h.store, item);
+  // 核心按批准发起合并前登记了头提交（管理员批准的流程外推送），合并后、记账前崩溃
+  h.store.recordOperation({ key: `${item.id}:${stage.id}:${stage.attempts}:merge`, workItemId: item.id, kind: 'merge', status: 'pending',
+    result: { headSha: 'approved-push', baseBranch: 'main', gateId: 'gate-x' } });
+  Object.assign(h.host.pr, { merged: true, state: 'closed', headSha: 'approved-push', mergeCommitSha: 'merged-approved' });
+  await h.merge.reconcileInstruction(stage, project);
+  assert.equal(h.store.getWorkItem(item.id).pullRequest.mergedSha, 'merged-approved');
+});
+
+test('an unavailable PR supersedes an approval and leaves the task blocked instead of rearming it', async t => {
+  const h = harness(t);
+  t.after(() => h.db.close());
+  const item = await approvedMerge(h);
+  let reads = 0;
+  h.host.getPullRequest = async () => { reads++; throw new CodeHostError(503, 'platform unavailable'); };
+  await h.scheduler.runUntilIdle();
+  assert.equal(reads, 1);
+  assert.match(mergeStage(h.store, item).attentionReason, /无法核对 PR #7/);
+  assert.equal(h.store.listGates({ workItemId: item.id })[0].status, 'superseded');
+  assert.deepEqual(h.host.calls, { ready: 0, merge: [] });
+});
+
+test('same-SHA CI failure is saved as the current result without rewriting approved evidence', async t => {
+  const h = harness(t);
+  t.after(() => h.db.close());
+  const item = await approvedMerge(h);
+  h.host.ciStatus = async () => ({ state: 'failure', checks: [{ name: 'test', id: 'rerun', conclusion: 'failure' }] });
+  await h.scheduler.runUntilIdle();
+  assert.equal(h.store.getCiResult(item.id, 'sha-1').state, 'failure');
+  const [gate] = h.store.listGates({ workItemId: item.id });
+  assert.equal(gate.status, 'superseded');
+  assert.equal(gate.evidence.ci.state, 'success');
+  assert.equal(h.host.calls.merge.length, 0);
+});
+
+test('replacement CI evidence on the same SHA cannot reuse an approval', async t => {
+  const h = harness(t);
+  t.after(() => h.db.close());
+  const item = await approvedMerge(h);
+  h.host.ciStatus = async () => ({ state: 'success', checks: [{ name: 'test', id: 'rerun-2', conclusion: 'success' }] });
+  await h.scheduler.runUntilIdle();
+  const [old, replacement] = h.store.listGates({ workItemId: item.id });
+  assert.deepEqual([old.status, replacement.status], ['superseded', 'pending']);
+  assert.equal(replacement.subject.headSha, old.subject.headSha);
+  assert.equal(old.evidence.ci.checks[0].id, undefined);
+  assert.equal(replacement.evidence.ci.checks[0].id, 'rerun-2');
+  assert.equal(h.host.calls.merge.length, 0);
+});
+
 test('correction during mark-ready prevents the subsequent merge request', async t => {
   const h = harness(t);
   t.after(() => h.db.close());
   const item = await approvedMerge(h);
   h.host.markReadyForReview = async () => { h.store.receiveInstruction(item.id, correction, 'admin'); };
   const stage = h.store.claimStage(mergeStage(h.store, item).id, 'core', 90_000);
-  await assert.rejects(h.merge.run({ workItem: h.store.getWorkItem(item.id), stage, project }), /取代/);
+  await assert.rejects(h.merge.run({ workItem: h.store.getWorkItem(item.id), stage, project, signal: new AbortController().signal }), /取代/);
   assert.equal(h.host.calls.merge.length, 0);
 });
 
@@ -386,4 +505,37 @@ test('restart with unknown merge outcome stays paused on query failure and recon
   await h.scheduler.tick();
   await h.scheduler.instructionsIdle();
   assert.equal(h.store.listWorkItems().filter(w => w.correctsWorkItemId === item.id).length, 1);
+});
+
+test('release-enabled merges inspect the complete merge candidate before calling merge', async t => {
+  const releaseFile = 'name: Release\non: workflow_dispatch\njobs:\n  deploy:\n    steps: [{uses: actions/checkout@v4}]\n';
+  for (const scenario of ['safe', 'new-workflow', 'changed-release', 'missing-file', 'indeterminate', 'moved-candidate', 'unreviewed-ci']) {
+    const h = harness(t);
+    t.after(() => h.db.close());
+    const item = await approvedMerge(h);
+    const { host } = h;
+    const candidate = 'candidate-sha';
+    host.pr.mergeCandidate = { sha: candidate, baseSha: 'base-sha', baseBranch: 'main' };
+    host.verifyMergeCandidate = async () => candidate;
+    const files = { '.github/workflows/release.yml': releaseFile };
+    if (scenario === 'changed-release') files['.github/workflows/release.yml'] = releaseFile.replace('workflow_dispatch', '[workflow_dispatch, push]');
+    if (scenario === 'new-workflow') files['.github/workflows/ops.yml'] = 'name: Deploy\n"on": { "push": {} }\n';
+    if (scenario === 'unreviewed-ci') files['.github/workflows/ci.yml'] = 'name: CI\non: push\n';
+    if (scenario === 'indeterminate') files['.github/workflows/ci.yml'] = 'on: [push\n';
+    if (scenario === 'missing-file') files['.github/workflows/unknown.yml'] = undefined;
+    host.listWorkflows = async (_repo, ref) => { assert.equal(ref, candidate); return Object.keys(files).map(path => ({ path, name: path })); };
+    host.getWorkflowFile = async (_repo, path, ref) => {
+      assert.equal(ref, candidate);
+      if (scenario === 'moved-candidate') host.pr.mergeCandidate = { ...host.pr.mergeCandidate, sha: 'new-sha' };
+      return files[path] && { content: files[path], sha: 'blob' };
+    };
+    const stage = h.store.claimStage(mergeStage(h.store, item).id, 'core', 90_000);
+    const result = await h.merge.run({ workItem: h.store.getWorkItem(item.id), stage, project: { ...project, release: { workflow: 'release.yml' } }, signal: new AbortController().signal });
+    assert.equal(host.calls.merge.length, scenario === 'safe' ? 1 : 0, scenario);
+    if (scenario !== 'safe') {
+      assert.equal(host.calls.ready, scenario === 'moved-candidate' ? 1 : 0);
+      assert.match(result.needsAttention, scenario === 'moved-candidate' ? /合并候选已变化/ : /合并前发布检查未通过/);
+      assert.equal(h.store.listGates({ stageId: stage.id, status: 'approved' }).length, 0);
+    }
+  }
 });

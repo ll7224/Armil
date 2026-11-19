@@ -10,6 +10,7 @@ import type { GateKind, NotificationKind, QuestionOptions } from './store.js';
 
 /** 一条要推送的通知 */
 export interface ChannelEvent {
+  deliveryId?: string;
   kind: NotificationKind;
   title: string;
   /** 正文（Markdown） */
@@ -274,6 +275,7 @@ export class FeishuChannel implements Channel {
         : feishuCard(event, this.options.openBaseUrl);
     const body = await this.call(`/open-apis/im/v1/messages?receive_id_type=${encodeURIComponent(target.idType)}`, {
       receive_id: target.id,
+      ...(event.deliveryId ? { uuid: event.deliveryId } : {}),
       msg_type: 'interactive',
       content: JSON.stringify(card),
     }, token);

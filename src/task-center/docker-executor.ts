@@ -2,8 +2,8 @@
  * Docker 阶段执行器 (Docker Stage Executor)
  *
  * 每次执行尝试：
- * 1. 在项目裸镜像上为工作项分支新建独立 worktree；
- * 2. 以 `agent-os.attempt=<阶段id>-a<尝试次数>` 等标签后台启动容器，只挂载镜像与 worktree，
+ * 1. 从核心镜像导出本次尝试的独立仓库；
+ * 2. 以 `agent-os.attempt=<阶段id>-a<尝试次数>` 等标签后台启动容器，只挂载本次工作区与会话所需目录，
  *    环境变量里只有代理地址与临时令牌；
  * 3. 跟随容器日志：原样写入日志文件、解析 CLI 事件、每行都上报活动（用于续租与静默超时）；
  * 4. 容器退出后按退出码与 worktree 新提交得出结果，并删除容器（日志已落盘）。
@@ -25,6 +25,7 @@ import { GeminiEventParser } from '../cli/gemini-parser.js';
 import type { CliEvent } from '../cli/types.js';
 import type { AgentConfig, AgentEngine, ModelRoute, TaskCenterConfig } from './config.js';
 import { DockerCli } from './docker.js';
+import { dockerGitReader } from './worker-git.js';
 import {
   claudeCodeModelEnv,
   geminiModelEnv,
@@ -44,8 +45,15 @@ import { CODEX_COMMIT_NOTE, READ_ONLY_WORKER_PROMPT_SUFFIX, VERIFY_WORKER_PROMPT
 const PERSON_DENIED = '接管的人拒绝了这一步。请换个做法，或停下来说明你需要什么。';
 const HANDED_BACK_DENIED = '已交还总管，按工具白名单处理：不在白名单内的工具不执行。';
 const UNATTENDED_DENIED = '没有人接管，按工具白名单处理：不在白名单内的工具不执行。';
+/** 升级前启动的尝试（挂载共享 Git 镜像，或接管通道未隔离）：不接回、不回填，交给人处理 */
+const LEGACY_ATTEMPT = '旧版尝试挂载了共享 Git 镜像，请停止旧容器并按 docs/deployment.md 迁移后重试';
 /** Codex 交来的、Worker 用不到的服务端请求（向用户提问、MCP 询问等）：直接以错误回答，不让这一轮卡住等 */
 const UNSUPPORTED_REQUEST = 'Agent OS 的 Worker 不支持这类请求';
+
+/** 升级前的尝试记录：没有 Git 隔离，或打开了运行中输入却不是隔离的输入转发器 */
+function isLegacy(record: AttemptRecord): boolean {
+  return !record.gitIsolation || Boolean(record.controlDir && !record.privateRelay);
+}
 
 /** 运行中输入支持的引擎（PC-07）：Claude Code 的 stream-json、Codex 的 app-server */
 function liveEngine(engine: AgentEngine): boolean {
@@ -81,6 +89,9 @@ export async function codexSecurityOpts(docker: Pick<DockerCli, 'appArmorEnabled
 
 /** 一次尝试的落盘记录：重启后靠它找回容器与 worktree */
 export interface AttemptRecord {
+  verifying?: boolean;
+  privateRelay?: true;
+  gitIsolation?: 1; // 缺省为曾挂载核心镜像的旧版记录
   container: string;
   engine: AgentEngine;
   worktree: string;
@@ -161,7 +172,7 @@ export function pinnedCommitMismatch(execution: Pick<StageExecution, 'workItem' 
 
 /** 旧尝试未提交文件的保留位置说明；没有时为空串 */
 export function recoveryNote(recoveryPaths: string[] | undefined): string {
-  return recoveryPaths?.length ? `；旧尝试未提交文件保留于 ${recoveryPaths.join('、')}，恢复说明在同级 recovery.json` : '';
+  return recoveryPaths?.length ? `；旧尝试工作区保留于 ${recoveryPaths.join('、')}` : '';
 }
 
 /**
@@ -192,7 +203,7 @@ export function attemptOutput(input: { answer: string; branch: string; commits: 
       ? `分支 ${input.branch} 新增提交：\n${input.commits.map(commit => `- ${commit.sha.slice(0, 8)} ${commit.subject}`).join('\n')}`
       : `分支 ${input.branch} 本次没有新提交`,
     ...(input.dirty ? ['注意：worktree 中还有未提交的改动'] : []),
-    ...(input.recoveryPaths?.length ? [`旧尝试未提交文件保留于：${input.recoveryPaths.join('、')}；恢复说明在同级 recovery.json`] : []),
+    ...(input.recoveryPaths?.length ? [`旧尝试工作区保留于：${input.recoveryPaths.join('、')}`] : []),
   ].join('\n');
 }
 
@@ -239,7 +250,7 @@ export class DockerStageExecutor implements StageExecutor {
 
   constructor(private readonly options: DockerExecutorOptions) {
     this.docker = options.docker ?? new DockerCli();
-    this.workspaces = options.workspaces ?? new GitWorkspaces(options.dataDir);
+    this.workspaces = options.workspaces ?? new GitWorkspaces(options.dataDir, undefined, dockerGitReader(this.docker, options.worker.image));
     this.commandFor = options.commandFor ?? workerCommand;
   }
 
@@ -272,18 +283,23 @@ export class DockerStageExecutor implements StageExecutor {
     // Codex 的线程 id 由 app-server 给出、记在被续接那次的控制目录里，接着会话时以 thread/resume 接上（第六片）
     if (stage.resumedFrom && !live) throw new Error('核心没有打开运行中输入（worker.liveInput），不能接着会话');
     const resumed = stage.resumedFrom ? await this.loadRecord({ id: stage.id, attempts: stage.resumedFrom }) : undefined;
+    if (resumed?.controlDir && !resumed.privateRelay) throw new Error('旧接管记录无法确认，请重新执行');
     const resumedThread = agent.engine === 'codex' && resumed?.controlDir ? readCodexState(resumed.controlDir).threadId : undefined;
     if (stage.resumedFrom && !(agent.engine === 'codex' ? resumedThread : resumed?.sessionId)) throw new Error(`找不到第 ${stage.resumedFrom} 次执行的会话记录，不能接着这次会话`);
     const session = live && agent.engine === 'claude-code' ? { id: resumed?.sessionId ?? randomUUID(), resume: Boolean(resumed) } : undefined;
     const { env, command, prompt } = workerLaunch(execution, this.options.worker, this.options.worker.gatewayName, this.commandFor, live, session);
     const key = attemptKey(stage);
-    const workspace = await this.workspaces.prepare(project.id, project.workspaceDir, project.baseRef ?? 'HEAD', workItem.id, key);
+    execution.signal.throwIfAborted();
+    const workspace = await this.workspaces.prepareWorker(project.id, project.workspaceDir, project.baseRef ?? 'HEAD', workItem.id, key);
     try {
     const mismatch = pinnedCommitMismatch(execution, workspace);
     if (mismatch) return { output: '', needsAttention: mismatch };
     const record: AttemptRecord = {
       container: `aos-${key}`,
       engine: agent.engine,
+      gitIsolation: 1,
+      ...(live ? { privateRelay: true as const } : {}),
+      verifying: isVerifyingStage(stage, workItem),
       ...workspace,
       logPath: stageLogPath(this.options.dataDir, stage.id, stage.attempts),
       startedAt: new Date().toISOString(),
@@ -324,9 +340,13 @@ export class DockerStageExecutor implements StageExecutor {
       record.sessionId = session.id;
     }
     // 先落盘记录再启动容器：即使核心在 docker run 之后立即崩溃，重启后也能按名字找到容器
+    const securityOpts = agent.engine === 'codex' ? await codexSecurityOpts(this.docker) : undefined;
+    execution.signal.throwIfAborted();
     await this.saveRecord(stage, record);
     await this.docker.remove(record.container);
+    execution.signal.throwIfAborted();
     await this.docker.runDetached({
+      privateRelay: record.privateRelay,
       name: record.container,
       image: this.options.worker.image,
       labels: {
@@ -335,11 +355,14 @@ export class DockerStageExecutor implements StageExecutor {
         'agent-os.stage': stage.id,
         'agent-os.work-item': workItem.id,
       },
-      // worktree 的 .git 文件指向镜像内的绝对路径，因此两者都按原路径挂载
+      // 镜像和记录都在容器的挂载范围之外。
       mounts: [
-        { host: workspace.mirror, container: workspace.mirror },
         { host: workspace.worktree, container: workspace.worktree },
-        ...(record.controlDir ? [{ host: record.controlDir, container: CONTROL_MOUNT }] : []),
+        ...(record.controlDir ? [
+          { host: join(record.controlDir, 'inbox'), container: `${CONTROL_MOUNT}/inbox`, readOnly: true },
+          { host: join(record.controlDir, 'receipts'), container: `${CONTROL_MOUNT}/receipts` },
+          { host: fileURLToPath(new URL('../../docker/worker/agent-os-relay', import.meta.url)), container: '/usr/local/lib/agent-os/relay.cjs', readOnly: true },
+        ] : []),
         ...(record.claudeHome ? [{ host: record.claudeHome, container: CLAUDE_HOME_MOUNT }] : []),
         ...(record.codexHome ? [{ host: record.codexHome, container: CODEX_HOME_MOUNT }] : []),
       ],
@@ -350,7 +373,7 @@ export class DockerStageExecutor implements StageExecutor {
       command,
       memory: this.options.worker.memory,
       cpus: this.options.worker.cpus,
-      ...(agent.engine === 'codex' ? { securityOpts: await codexSecurityOpts(this.docker) } : {}),
+      securityOpts,
     });
     return await this.follow(execution, record);
     } catch (error) {
@@ -363,6 +386,7 @@ export class DockerStageExecutor implements StageExecutor {
   async reattach(execution: StageExecution): Promise<StageResult> {
     const record = await this.loadRecord(execution.stage);
     if (!record) throw new Error('找不到该尝试的执行记录，无法接回');
+    if (isLegacy(record)) throw new Error(LEGACY_ATTEMPT);
     return this.follow(execution, record);
   }
 
@@ -376,15 +400,39 @@ export class DockerStageExecutor implements StageExecutor {
   async inspectInterrupted(stage: StageTask, _project: unknown, agent?: AgentConfig): Promise<InterruptedAttempt> {
     const record = await this.loadRecord(stage);
     if (!record) return { kind: 'restart' };
+    if (isLegacy(record)) return { kind: 'unknown', reason: await this.stopLegacy(stage) };
     const state = await this.docker.state(record.container);
     if (!state) return { kind: 'unknown', reason: `容器 ${record.container} 已不存在，无法确认执行结果，worktree 保留在 ${record.worktree}` };
-    if (state.state !== 'exited' && state.state !== 'dead') return { kind: 'reattach' };
+    // 只检验的阶段需经 RoutingExecutor.judge 核对改动与 TEST_RESULT，退出容器的日志同样可接回。
+    if (record.verifying || (state.state !== 'exited' && state.state !== 'dead')) return { kind: 'reattach' };
     try {
-      const { output } = await this.collect(record, agent?.engine ?? record.engine);
+      const { output, needsAttention } = await this.collect(record, agent?.engine ?? record.engine);
+      if (needsAttention) return { kind: 'unknown', reason: needsAttention };
       return { kind: 'completed', output };
     } catch (error) {
       return { kind: 'failed', error: (error as Error).message };
     }
+  }
+
+  /**
+   * 升级前启动的旧版尝试：容器仍挂着可写的共享镜像与控制目录，不能让它继续运行到有人处理。
+   * 按尝试标签停止容器（docker stop，不删除：容器日志、落盘日志与 worktree 都保留），再交给人处理。
+   * @returns 待人处理的原因；停止失败或停止后仍在运行时写明，管理员据此手动处理
+   */
+  private async stopLegacy(stage: StageTask): Promise<string> {
+    const labels = { 'agent-os.managed': 'true', 'agent-os.attempt': attemptKey(stage) };
+    try {
+      for (const container of await this.docker.findByLabel(labels)) {
+        if (container.state === 'exited' || container.state === 'dead' || container.state === 'created') continue;
+        const result = await this.docker.exec(['stop', '--time', '5', container.id]);
+        if (result.code !== 0) throw new Error((result.stderr ?? '').trim() || `docker stop 退出码 ${result.code}`);
+      }
+      const running = (await this.docker.findByLabel(labels)).filter(c => c.state !== 'exited' && c.state !== 'dead' && c.state !== 'created');
+      if (running.length) throw new Error(`容器 ${running.map(c => c.name).join('、')} 仍在运行`);
+    } catch (error) {
+      return `${LEGACY_ATTEMPT}；自动停止旧容器失败，容器可能仍在运行，请先手动停止：${(error as Error).message}`;
+    }
+    return '旧版尝试挂载了共享 Git 镜像，核心已停止旧容器（日志与 worktree 保留）；请按 docs/deployment.md 迁移后重试';
   }
 
   /**
@@ -393,9 +441,9 @@ export class DockerStageExecutor implements StageExecutor {
    */
   async liveState(stage: StageTask): Promise<{ available: boolean; reason?: string; inputs: ReturnType<AttemptInbox['inputs']>; approvals: ApprovalView[] }> {
     const record = await this.loadRecord(stage);
-    if (!record?.controlDir) return { available: false, reason: this.options.worker.liveInput ? '这次执行启动时没有打开运行中输入（只支持本机执行的 Claude Code 与 Codex）' : '核心没有打开运行中输入（worker.liveInput）', inputs: [], approvals: [] };
+    if (!record?.controlDir || !record.privateRelay) return { available: false, reason: this.options.worker.liveInput ? '这次执行启动时没有打开运行中输入（只支持本机执行的 Claude Code 与 Codex）' : '核心没有打开运行中输入（worker.liveInput）', inputs: [], approvals: [] };
     const inbox = new AttemptInbox(record.controlDir);
-    const approvals = inbox.approvals().map(({ input, ...request }) => ({ ...request, detail: approvalDetail({ tool: request.tool, input }) }));
+    const approvals = inbox.approvals().map(({ input, ...request }) => ({ ...request, ...(request.method === 'item/permissions/requestApproval' ? { scope: 'turn' as const } : {}), detail: approvalDetail({ tool: request.tool, input }) }));
     if (stage.status !== 'claimed' || inbox.closed() || inbox.exited()) return { available: false, reason: '这次执行已经给出结论或已结束，补充的消息不会再送达', inputs: inbox.inputs(), approvals };
     return { available: true, inputs: inbox.inputs(), approvals };
   }
@@ -457,10 +505,9 @@ export class DockerStageExecutor implements StageExecutor {
   async handBack(stage: StageTask): Promise<TakeoverSnapshot> {
     const record = await this.loadRecord(stage);
     if (!record?.controlDir) throw new Error('这次执行没有运行中输入，不能交还');
-    const { head, containsBase } = await this.workspaces.baseline(record.worktree, record.baseCommit);
+    if (isLegacy(record)) throw new Error(LEGACY_ATTEMPT);
+    const { head, containsBase, commits, modified } = await this.workspaces.inspectWorker(record, false);
     if (!containsBase) throw new Error(`分支历史被改写，已不包含这次执行开始时的提交 ${record.baseCommit.slice(0, 8)}；不能直接交还，请停止任务后重新安排`);
-    const commits = await this.workspaces.commitsSince(record.worktree, record.baseCommit);
-    const modified = await this.workspaces.modifiedFiles(record.worktree);
     // 以下同步完成，不与跟随日志时的自动回答交错：拒绝还在等的审批、切回 dontAsk、撤掉接管、关闭输入
     const inbox = new AttemptInbox(record.controlDir);
     const codex = record.engine === 'codex';
@@ -482,6 +529,7 @@ export class DockerStageExecutor implements StageExecutor {
     const record = await this.loadRecord(stage);
     const unsaved = { available: false, reason: '这次执行没有保存会话（只有本机执行、打开运行中输入的 Claude Code 与 Codex 才保存）' };
     const cleaned = { available: false, reason: '会话记录已清理或没有写出，不能接着这次会话；可以重试' };
+    if (record?.controlDir && !record.privateRelay) return { available: false, reason: '旧接管记录无法确认，请重新执行' };
     if (record?.engine === 'codex') {
       // 线程 id 在 thread/start（或上一次 thread/resume）的回复里，跟随日志时记进控制目录
       const threadId = record.controlDir ? readCodexState(record.controlDir).threadId : undefined;
@@ -533,10 +581,12 @@ export class DockerStageExecutor implements StageExecutor {
     };
 
     const proc = this.docker.followLogs(record.container);
+    let terminated: Promise<{ failure: unknown } | undefined> | undefined;
     const onAbort = () => {
       proc.kill();
       // 停机：只断开跟随，容器继续运行等待接回；其他原因：终止并删除容器（日志已落盘）
-      if (!isShutdown(signal)) void this.docker.kill(record.container).then(() => this.docker.remove(record.container));
+      if (!isShutdown(signal)) terminated = this.docker.kill(record.container).then(() => this.docker.remove(record.container))
+        .then(() => undefined, failure => ({ failure }));
     };
     signal.addEventListener('abort', onAbort, { once: true });
 
@@ -554,9 +604,13 @@ export class DockerStageExecutor implements StageExecutor {
       onActivity?.();
     });
 
-    await new Promise<void>(resolve => proc.once('close', () => resolve()));
+    const closed = new Promise<void>(resolve => proc.once('close', () => resolve()));
+    if (signal.aborted) onAbort();
+    await closed;
+    const termination = await terminated;
     signal.removeEventListener('abort', onAbort);
     await new Promise<void>(resolve => log.end(() => resolve()));
+    if (termination) throw new Error(`无法停止容器：${String(termination.failure)}`);
     if (signal.aborted) throw new Error(isShutdown(signal) ? '核心停机，已脱离容器' : '执行已中止');
 
     const exitCode = await this.docker.wait(record.container);
@@ -579,10 +633,11 @@ export class DockerStageExecutor implements StageExecutor {
       await this.docker.remove(record.container);
       throw new Error(`容器以退出码 ${exitCode} 结束${cliError ? `：${cliError}` : ''}（日志：${record.logPath}）`);
     }
-    const commits = await this.workspaces.commitsSince(record.worktree, record.baseCommit);
-    const dirty = await this.workspaces.hasUncommittedChanges(record.worktree);
-    const modified = await this.workspaces.modifiedFiles(record.worktree);
-    await this.docker.remove(record.container);
+    let state: Awaited<ReturnType<GitWorkspaces['inspectWorker']>>;
+    // 核对失败也删除已退出的容器；仓库留给下次尝试收尾
+    try { state = await this.workspaces.inspectWorker(record, true); }
+    finally { await this.docker.remove(record.container); }
+    const { commits, dirty, modified } = state;
     const output = attemptOutput({ answer, branch: record.branch, commits, dirty, recoveryPaths: record.recoveryPaths });
     if (interrupted) return { output, changes: { commits, modified }, needsAttention: '接管期间最后一轮被打断后没有再继续，这次执行没有得出结论；请重试或停止任务' };
     return { output, changes: { commits, modified } };

@@ -151,6 +151,18 @@ test('a project with work history cannot be redirected to another repository or 
   assert.throws(() => h.setup.save(SetupChangeSchema.parse({ kind: 'project', mode: 'edit', expectedId: 'p', revision: original.revision, project })), /已有任务/);
 });
 
+test('editing a repository target does not inherit opt-in to delegated merge', async t => {
+  const h = harness(t);
+  h.source.projects[0].repository.manualMerge = false;
+  writeFileSync(h.path, JSON.stringify(h.source));
+  const project = { id: 'p', name: 'renamed', workspaceDir: h.dir, repositoryUrl: 'https://github.com/org/repo' };
+  const edit = baseBranch => h.setup.save(SetupChangeSchema.parse({ kind: 'project', mode: 'edit', expectedId: 'p',
+    revision: h.setup.view().revision, project: { ...project, baseBranch } }));
+  assert.equal(edit('main').projects[0].repository.manualMerge, false);
+  assert.equal(edit('maintenance').projects[0].repository.manualMerge, true);
+  assert.equal((await loadTaskCenterConfig(h.path)).projects[0].repository.manualMerge, true);
+});
+
 test('disable and re-enable Issue intake restores the original rules after reload', async t => {
   const h = harness(t);
   const project = { id: 'p', name: 'old', workspaceDir: h.dir, limitUsd: 2, repositoryUrl: 'https://github.com/org/repo', baseBranch: 'main' };
@@ -334,4 +346,23 @@ test('removing only the small model or disabling an active provider requires imp
   view=h.setup.save(SetupChangeSchema.parse({...change,confirmImpact:true}));
   assert.equal(view.agents.find(agent=>agent.id==='coder').smallModel,'small');
   assert.deepEqual(view.connections.find(connection=>connection.id==='relay').enabledModels,['m']);
+});
+
+test('a connection may reference an environment key only where the core already sends it', t => {
+  const h = harness(t);
+  const draft = connection => ({ mode: 'create', revision: h.setup.view().revision, connection });
+  // 项目的官方上游 Key 不能借给中转地址；检测与保存都拒绝
+  const relay = { id: 'relay', provider: 'anthropic', baseUrl: 'https://relay.example', apiKeyEnv: 'OLD_KEY' };
+  assert.throws(() => h.setup.resolveConnectionDraft(draft(relay)), /OLD_KEY 已是核心其他用途的凭证/);
+  assert.throws(() => h.setup.save(SetupChangeSchema.parse({ kind: 'connection', ...draft(relay) })), /OLD_KEY 已是核心其他用途的凭证/);
+  // GitHub App 与飞书应用的变量不能用作任何连接的 Key
+  for (const apiKeyEnv of ['GITHUB_APP_ID', 'TASK_CENTER_FEISHU_APP_SECRET']) {
+    assert.throws(() => h.setup.save(SetupChangeSchema.parse({ kind: 'connection', ...draft({ id: 'gh', provider: 'anthropic', apiKeyEnv }) })), /已是核心其他用途的凭证/);
+  }
+  // 同一个官方地址可以共用项目的 Key
+  const official = h.setup.save(SetupChangeSchema.parse({ kind: 'connection', ...draft({ id: 'official', provider: 'anthropic', apiKeyEnv: 'OLD_KEY' }) }));
+  assert.equal(official.connections.find(item => item.id === 'official').apiKeyEnv, 'OLD_KEY');
+  // 已共用的 Key 不能随连接改发到中转
+  assert.throws(() => h.setup.save(SetupChangeSchema.parse({ kind: 'connection', mode: 'edit', expectedId: 'official', revision: official.revision,
+    connection: { id: 'official', provider: 'anthropic', baseUrl: 'https://relay.example', apiKeyEnv: 'OLD_KEY' } })), /OLD_KEY 已是核心其他用途的凭证/);
 });

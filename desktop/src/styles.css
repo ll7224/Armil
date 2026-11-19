@@ -56,7 +56,7 @@
 
 * { box-sizing: border-box; }
 [hidden] { display: none !important; }
-html, body, #app { height: 100%; margin: 0; }
+html, body, #app, .app-mount { height: 100%; margin: 0; }
 body { background: var(--paper); color: var(--ink); font: 13.5px/1.5 var(--ui); caret-color: var(--run); -webkit-font-smoothing: antialiased; }
 button, input, select, textarea { font: inherit; color: inherit; }
 button { cursor: pointer; }
@@ -456,6 +456,8 @@ code, kbd, .mono { font-family: var(--mono); font-size: 12px; }
 .plate .plate-body { margin: 0; max-height: 28vh; overflow-y: auto; max-width: none; background: var(--paper); }
 .plate-link { display: inline-flex; align-items: center; gap: 4px; color: var(--ink-2); width: max-content; }
 .plate-note { display: grid; gap: 4px; font-size: 12px; color: var(--ink-3); }
+[data-release-receipt] { display: grid; gap: 8px; padding-block: 8px; }
+[data-release-receipt] code { overflow-wrap: anywhere; }
 .plate-note.is-inline { grid-template-columns: auto 90px; align-items: center; justify-content: start; gap: 10px; }
 .plate-questions { display: grid; gap: 10px; max-height: 40vh; overflow-y: auto; padding-right: 4px; }
 .plate-questions li { display: grid; gap: 5px; }

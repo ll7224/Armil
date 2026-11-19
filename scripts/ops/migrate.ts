@@ -11,9 +11,10 @@
  * 数据库只能前向迁移：旧版本代码打不开新版本的数据库。回退的做法见 docs/deployment.md。
  */
 import { execFileSync } from 'node:child_process';
-import { realpathSync, writeFileSync } from 'node:fs';
+import { readFileSync, realpathSync, writeFileSync } from 'node:fs';
 import { hostname } from 'node:os';
 import { basename, dirname } from 'node:path';
+import { assertAcknowledged, crossCheckBases, migrateLegacyMirror, type LegacyReview } from '../../src/task-center/legacy-mirror.js';
 import { processAlive } from '../../src/core/process-identity.js';
 import { loadConfig, openReadOnly, parseFlags } from '../acceptance/shared.js';
 
@@ -64,6 +65,32 @@ if (command === 'record') {
   const text = `${JSON.stringify(record, null, 2)}\n`;
   if (flags.get('out')) { writeFileSync(flags.get('out')!, text, { mode: 0o600 }); console.log(`已记录到 ${flags.get('out')}`); } else process.stdout.write(text);
   console.error(`活动任务 ${active.length} 个，运行中的 Worker 容器 ${containers.length} 个，数据库 v${version}`);
+} else if (command === 'git-review' || command === 'git-import') {
+  const project = config.projects.find(p => p.id === flags.get('project'));
+  const file = flags.get(command === 'git-review' ? 'out' : 'reviewed');
+  if (!project || !file) throw new Error('请选择配置中的 --project，并提供 --out（核对清单）或 --reviewed（导入已核对清单）');
+  if (command === 'git-import') {
+    if (lock && (lock.hostname !== hostname() || processAlive(lock.pid))) throw new Error('请先停止持有数据库锁的核心');
+    const active = execFileSync('docker', ['ps', '-q', '--filter', 'label=agent-os.managed=true', '--filter', 'label=agent-os.attempt'], { encoding: 'utf8' });
+    if (active.trim()) throw new Error('请等旧 Worker 容器退出再导入镜像');
+  }
+  if (command === 'git-review') {
+    const refs = await migrateLegacyMirror(config.dataDir, project.id, config.worker.image);
+    // 旧镜像里的起点曾可被 Worker 改写：与核心写下的尝试记录核对，对不上的标记出来交给人
+    const review: LegacyReview = { refs, ...await crossCheckBases(config.dataDir, refs), acknowledged: [] };
+    writeFileSync(file, JSON.stringify(review, null, 2) + '\n', { mode: 0o600, flag: 'wx' });
+    const flagged = Object.entries(review.flagged);
+    console.log(`请核对 ${file} 中的工作项分支和起点`);
+    if (flagged.length) console.log(`其中 ${flagged.length} 个工作项的起点与尝试记录对不上，核对后把 ID 加进 acknowledged 才能导入：\n${flagged.map(([id, why]) => `- ${id}：${why}`).join('\n')}`);
+    if (review.unreadableRecords.length) console.log(`另有 ${review.unreadableRecords.length} 个尝试记录无法读取，见清单的 unreadableRecords`);
+  } else {
+    const reviewed = JSON.parse(readFileSync(file, 'utf8')) as Partial<LegacyReview>;
+    if (!reviewed || typeof reviewed.refs !== 'object' || reviewed.refs === null) throw new Error('核对清单缺少 refs，请用当前版本的 git-review 重新生成');
+    // 按导入时的尝试记录重新标记，不信清单里抄下的 flagged
+    assertAcknowledged((await crossCheckBases(config.dataDir, reviewed.refs)).flagged, reviewed.acknowledged);
+    await migrateLegacyMirror(config.dataDir, project.id, config.worker.image, reviewed.refs);
+    console.log(`已为 ${project.id} 建立核心独占镜像`);
+  }
 } else if (command === 'check-stopped') {
   const alive = lock && lock.hostname === hostname() && processAlive(lock.pid);
   if (alive) { console.error(`❌ 旧核心仍在运行（pid ${lock!.pid}）。先停止它（服务管理器或 Ctrl+C），再备份。`); process.exit(1); }
@@ -92,7 +119,7 @@ if (command === 'record') {
   }
   console.log('\n外部操作已经发生在代码平台上（推送、PR、合并、发布），回退时不能撤回，只能按记录核对。');
 } else {
-  console.error('用法：pnpm center:migrate <record|check-stopped|changes-since> [--out 文件] [--at 时间]');
+  console.error('用法：pnpm center:migrate <record|check-stopped|changes-since|git-review|git-import> [--out 文件] [--at 时间]');
   process.exit(2);
 }
 db.close();

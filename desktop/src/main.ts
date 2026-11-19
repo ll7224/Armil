@@ -19,11 +19,17 @@ let app: App | undefined;
 
 function openApp(client: CoreClient): void {
   app?.stop();
-  app = new App(client, root, message => {
+  const mount = document.createElement('div');
+  mount.className = 'app-mount';
+  root.replaceChildren(mount);
+  const current = new App(client, mount, message => {
+    if (app !== current) return;
     app = undefined;
     renderConnect(root, openApp, message);
   });
-  void app.start().then(() => {
+  app = current;
+  void current.start().then(() => {
+    if (app !== current) return;
     if (pendingTask) {
       app?.focusTask(pendingTask);
       pendingTask = undefined;

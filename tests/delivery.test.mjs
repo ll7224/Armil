@@ -32,9 +32,9 @@ function fakeCodeHost(remote) {
     async branchHead(_repo, branch) {
       try { return git(remote, 'rev-parse', '--verify', `refs/heads/${branch}`); } catch { return undefined; }
     },
-    async pushBranch(_repo, mirror, branch) {
+    async pushBranch(_repo, mirror, branch, head) {
       calls.push++;
-      git(mirror, 'push', '--quiet', remote, `refs/heads/${branch}:refs/heads/${branch}`);
+      git(mirror, 'push', '--quiet', remote, `${head ?? `refs/heads/${branch}`}:refs/heads/${branch}`);
       if (crashAfterPush) {
         crashAfterPush = false;
         throw new Error('模拟：推送完成后核心崩溃');
@@ -74,6 +74,7 @@ function harness(t, { files = { 'src/hello.js': 'export const hello = "hi";\n' }
   git(repo, '-c', 'user.name=t', '-c', 'user.email=t@t', 'commit', '-q', '-m', 'init');
   const remote = join(root, 'remote.git');
   execFileSync('git', ['init', '-q', '--bare', remote]);
+  git(repo, 'push', '--quiet', remote, 'main');
 
   const { db } = openDatabase(join(root, 'data', 'tc.db'));
   t.after(() => db.close());
@@ -233,6 +234,46 @@ test('changing CI config pauses delivery until a human approves; nothing is push
   assert.equal(stageOf(h.store, item, 'develop').attempts, 1, 'approving delivery does not rerun development');
   assert.equal(h.host.calls.push, 1);
   assert.equal(h.host.pulls.length, 1);
+});
+
+test('delivery sees protected history even when a later commit removes it; unicode paths retain their meaning', async t => {
+  const h = harness(t, { files: {}, delivery: { allowedPaths: ['docs/**', '.github/workflows/**'] } });
+  const item = h.publish();
+  const workspace = await h.workspaces.prepare('demo', h.repo, 'HEAD', item.id, 'seed');
+  const path = '.github/workflows/临时.yml';
+  mkdirSync(join(workspace.worktree, dirname(path)), { recursive: true });
+  mkdirSync(join(workspace.worktree, 'docs'), { recursive: true });
+  writeFileSync(join(workspace.worktree, path), 'name: example\n');
+  writeFileSync(join(workspace.worktree, 'docs/说明.md'), '第一行\n++ 这一行仍是文本\n');
+  git(workspace.worktree, 'add', '-A');
+  git(workspace.worktree, '-c', 'user.name=t', '-c', 'user.email=t@t', 'commit', '-qm', '草稿');
+  const first = git(workspace.worktree, 'rev-parse', 'HEAD');
+  git(workspace.worktree, 'rm', path);
+  git(workspace.worktree, '-c', 'user.name=t', '-c', 'user.email=t@t', 'commit', '-qm', '移除草稿');
+  const range = await h.workspaces.deliveryRange('demo', item.id);
+  assert.deepEqual((await h.workspaces.addedLines(range)).map(l => [l.path, l.line, l.text]), [['docs/说明.md', 1, '第一行'], ['docs/说明.md', 2, '++ 这一行仍是文本']]);
+  await h.scheduler.runUntilIdle();
+  const pending = h.store.listEscalations({ workItemId: item.id, status: 'pending' });
+  assert.deepEqual(pending.map(e => e.subject), [`改动 CI 配置：${path}`]);
+  assert.ok(pending[0].detail.includes(first));
+  assert.equal(h.host.calls.push, 0);
+});
+
+test('approval for one version of a protected file is not reused when the file changes again', async t => {
+  const path = '.github/workflows/ci.yml';
+  const h = harness(t, { files: { [path]: 'name: first\n' } });
+  const item = h.publish();
+  await h.scheduler.runUntilIdle();
+  const [first] = h.store.listEscalations({ workItemId: item.id, status: 'pending' });
+  h.store.decideEscalation(first.id, 'approved', '只批准这一版');
+  const next = await h.workspaces.prepare('demo', h.repo, 'HEAD', item.id, 'rework');
+  writeFileSync(join(next.worktree, path), 'name: second\n');
+  git(next.worktree, '-c', 'user.name=t', '-c', 'user.email=t@t', 'commit', '-qam', '返工');
+  await h.scheduler.runUntilIdle();
+  const [second] = h.store.listEscalations({ workItemId: item.id, status: 'pending' });
+  assert.equal(first.subject, second.subject);
+  assert.notEqual(first.detail, second.detail);
+  assert.equal(h.host.calls.push, 0);
 });
 
 test('a commit with a suspected secret is stopped; rejecting it stops the task', async t => {

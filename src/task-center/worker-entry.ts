@@ -13,7 +13,7 @@
  */
 import { createReadStream, createWriteStream, readFileSync } from 'node:fs';
 import { rm, stat } from 'node:fs/promises';
-import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http';
+import { createServer, STATUS_CODES, type IncomingMessage, type Server, type ServerResponse } from 'node:http';
 import { createServer as createHttpsServer } from 'node:https';
 import { connect, isIPv4, type Socket } from 'node:net';
 import type { Duplex } from 'node:stream';
@@ -25,7 +25,8 @@ import type { ModelAccessRegistry } from './model-proxy.js';
 import { MAX_RESULT_BUNDLE_BYTES, REMOTE_POLL_MS, RemoteError, type RemoteStageExecutor } from './remote-executor.js';
 
 /** JSON 请求体上限：心跳可能带较多日志 */
-const MAX_JSON_BYTES = 8 * 1024 * 1024;
+export const MAX_WORKER_JSON_BYTES = 8 * 1024 * 1024;
+export const MAX_WORKER_LOG_LINE_CHARS = 1_000_000;
 /** 隧道升级时的 Upgrade 头取值 */
 export const TUNNEL_PROTOCOL = 'agent-os-tunnel';
 
@@ -42,11 +43,12 @@ const HeartbeatSchema = z.object({
   status: StatusSchema.optional(),
   attempts: z.array(z.object({
     key: z.string().min(1).max(200),
-    lines: z.array(z.object({ stream: z.enum(['stdout', 'stderr']), text: z.string().max(1_000_000) })).max(20_000).optional(),
+    batch: z.number().int().positive().optional(),
+    lines: z.array(z.object({ stream: z.enum(['stdout', 'stderr']), text: z.string().max(MAX_WORKER_LOG_LINE_CHARS) })).max(20_000).optional(),
   })).max(100),
 });
 /** modified：未提交改动的已跟踪文件（只检验的测试阶段据此核对），旧版守护进程不带 */
-const ResultSchema = z.object({ exitCode: z.number().int(), dirty: z.boolean().optional(), modified: z.array(z.string().max(4_096)).max(1_000).optional(), error: z.string().max(10_000).optional() });
+const ResultSchema = z.object({ exitCode: z.number().int(), dirty: z.boolean().optional(), modified: z.array(z.string().max(4_096)).max(1_000).optional(), error: z.string().max(10_000).optional(), lastBatch: z.number().int().nonnegative().optional() });
 /** 停止回执（PC-04）：确认容器停止后才发；未提交的文件保留在守护进程这边 */
 const StoppedSchema = z.object({
   controlVersion: z.number().int().positive(),
@@ -83,7 +85,7 @@ async function readJson(req: IncomingMessage): Promise<unknown> {
   const chunks: Buffer[] = [];
   for await (const chunk of req) {
     size += (chunk as Buffer).length;
-    if (size > MAX_JSON_BYTES) throw new EntryError(413, '请求体过大');
+    if (size > MAX_WORKER_JSON_BYTES) throw new EntryError(413, '请求体过大');
     chunks.push(chunk as Buffer);
   }
   try { return JSON.parse(Buffer.concat(chunks).toString('utf8') || '{}'); } catch { throw new EntryError(400, '请求体不是合法 JSON'); }
@@ -186,9 +188,11 @@ export function createWorkerEntryHandler(deps: WorkerEntryDeps) {
   /** 隧道：校验机器凭证后回 101，把连接原样接到本机代理，并登记来源机器 */
   function upgrade(req: IncomingMessage, socket: Duplex, head: Buffer): void {
     const reject = (status: number, message: string) => {
-      socket.end(`HTTP/1.1 ${status} ${status === 401 ? 'Unauthorized' : 'Not Found'}\r\ncontent-type: text/plain; charset=utf-8\r\nconnection: close\r\n\r\n${message}\n`);
+      socket.end(`HTTP/1.1 ${status} ${STATUS_CODES[status]}\r\ncontent-type: text/plain; charset=utf-8\r\nconnection: close\r\n\r\n${message}\n`);
     };
-    const target = /^\/worker\/v1\/tunnel\/(model|egress)$/.exec(new URL(req.url ?? '/', 'http://localhost').pathname);
+    const path = URL.parse(req.url ?? '/', 'http://localhost')?.pathname;
+    if (!path) return reject(400, '请求地址无效');
+    const target = /^\/worker\/v1\/tunnel\/(model|egress)$/.exec(path);
     if (!target || req.headers.upgrade?.toLowerCase() !== TUNNEL_PROTOCOL) return reject(404, '隧道不存在');
     const machine = machines.authenticate(bearerToken(req.headers.authorization));
     if (!machine) return reject(401, '机器凭证无效或机器已被吊销');

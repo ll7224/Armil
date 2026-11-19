@@ -12,6 +12,7 @@ import { parseActivity } from '../../../src/task-center/activity.ts';
 import { DockerCli, type RunSpec } from '../../../src/task-center/docker.ts';
 import { DockerStageExecutor } from '../../../src/task-center/docker-executor.ts';
 import { GitWorkspaces } from '../../../src/task-center/git-workspace.ts';
+import { dockerGitReader } from '../../../src/task-center/worker-git.ts';
 import type { TaskCenterConfig } from '../../../src/task-center/config.ts';
 import type { StageExecution } from '../../../src/task-center/executor.ts';
 import type { StageTask } from '../../../src/task-center/store.ts';
@@ -33,7 +34,7 @@ class ProbeDocker extends DockerCli {
       mounts: [...spec.mounts, { host: probe, container: '/probe' }, { host: join(probe, 'agent-os-relay'), container: '/usr/local/bin/agent-os-relay' }],
       // 假模型把每个请求记到挂载的探针目录，按容器分文件，宿主机上核对续接后的请求
       env: { ...spec.env, ANTHROPIC_BASE_URL: 'http://127.0.0.1:9001', LOG: `/probe/requests-${spec.name}.jsonl`, TOOL_CMD: 'sleep 5' },
-      command: ['sh', '-c', 'node /probe/fake-model.js >/dev/null 2>&1 & sleep 1; exec "$@"', 'sh', ...spec.command] });
+      command: [...spec.command.slice(0, 3), 'sh', '-c', 'node /probe/fake-model.js >/dev/null 2>&1 & sleep 1; exec "$@"', 'sh', ...spec.command.slice(3)] });
   }
 }
 
@@ -46,7 +47,7 @@ execFileSync('git', ['-C', repo, '-c', 'user.name=t', '-c', 'user.email=t@t', 'c
 const dataDir = join(root, 'data');
 // 白名单只放 Read 与 sleep：写文件在白名单外
 const worker = { image, internalNetwork: 'none', gatewayName: 'gw', claudeAllowedTools: ['Read', 'Bash(sleep:*)'], codexSandbox: 'workspace-write', liveInput: true } as unknown as TaskCenterConfig['worker'];
-const executor = new DockerStageExecutor({ dataDir, worker, docker: new ProbeDocker(), workspaces: new GitWorkspaces(dataDir) });
+const executor = new DockerStageExecutor({ dataDir, worker, docker: new ProbeDocker(), workspaces: new GitWorkspaces(dataDir, undefined, dockerGitReader(new DockerCli(), image)) });
 const agent = { id: 'coder', role: '程序员', capabilities: ['develop'], engine: 'claude-code', provider: 'anthropic', model: 'claude-test', skills: [], maxConcurrency: 1 } as unknown as StageExecution['agent'];
 const access = { token: ['probe', 'token'].join('-'), anthropicBaseUrl: 'http://127.0.0.1:7421/anthropic', openaiBaseUrl: 'http://127.0.0.1:7421/openai/v1' };
 

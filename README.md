@@ -2,7 +2,7 @@
 
 # 🧀 Cheese Agent OS
 
-**把飞书变成 AI 编程 CLI 的指挥台 · Turn Feishu / Lark into an AI Coding Command Center**
+**偃师 · 管理 Agent 任务、代码交付与发布审批的桌面指挥台**
 
 [![Node Version](https://img.shields.io/badge/node-%3E%3D22.0.0-brightgreen.svg)](https://nodejs.org/)
 [![pnpm Version](https://img.shields.io/badge/pnpm-%3E%3D10.0.0-orange.svg)](https://pnpm.io/)
@@ -11,13 +11,27 @@
 [![Model Context Protocol](https://img.shields.io/badge/MCP-Standard%20Server-8A2BE2.svg)](https://modelcontextprotocol.io/)
 [![License: ISC](https://img.shields.io/badge/License-ISC-yellow.svg)](https://opensource.org/licenses/ISC)
 
-[**🇨🇳 简体中文**](#-agent-os---飞书-ai-编程指挥台) &nbsp;|&nbsp; [**🇬🇧 English Documentation**](#-agent-os---lark--feishu-mission-control-for-ai-coding-clis)
+[任务中心部署](docs/deployment.md) · [远端 Worker](docs/remote-workers.md) · [旧飞书入口](#legacy-feishu) · [Legacy Feishu guide](#legacy-lark)
 
 </div>
 
+## 用偃师派发第一个任务
+
+安装 Node 22.13+、pnpm 10 和 Docker，桌面端还需要 macOS、Xcode 命令行工具与 Rust。在仓库根目录执行 `pnpm install`。首次配置时将 `config/task-center.example.json` 复制为 `config/task-center.json`，按项目填写仓库与模型连接。用运行核心的账户执行 `pnpm center:worker-image`。
+
+1. 用 `pnpm start:center` 启动核心，复制首次启动显示的管理员令牌。
+2. 在另一个终端执行 `pnpm desktop:dev`。连接 `http://127.0.0.1:7420`，粘贴令牌。
+3. 在大厅新建任务，选择项目并填写目标。审批、执行日志和交付结果都在任务详情里。
+
+模型与凭证配置见[接入说明](docs/agent-connections.md)。下方保留独立运行的飞书机器人指南。
+
+### Start the desktop task center
+
+Install dependencies with `pnpm install`. For a new installation, copy `config/task-center.example.json` to `config/task-center.json` and configure your project and model connection. Build the worker with `pnpm center:worker-image`, start the core with `pnpm start:center`, then run `pnpm desktop:dev` in a second terminal. Connect using the administrator token printed at first startup. Create a task in the lobby and choose its project.
+
 ---
 
-<br/>
+<a id="legacy-feishu"></a>
 
 # 🇨🇳 Agent OS - 飞书 AI 编程指挥台
 
@@ -342,6 +356,8 @@ cheese-agent-os/
 ---
 
 <br/>
+
+<a id="legacy-lark"></a>
 
 # 🇬🇧 Agent OS - Lark / Feishu Mission Control for AI Coding CLIs
 

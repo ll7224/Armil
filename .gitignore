@@ -12,6 +12,7 @@ workspace-template/
 !.env.example
 config/bots.json
 config/task-center.json
+config/task-center.json.bak*
 .claude/settings.local.json
 .vscode/
 .idea/
