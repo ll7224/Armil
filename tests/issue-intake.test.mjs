@@ -50,7 +50,8 @@ function fakeGitHub() {
     async repositoryId() { return '9001'; },
     async listIssuesUpdatedSince(_repo, since) {
       calls.list++;
-      return [...issues.values()].filter(issue => !since || issue.updatedAt >= since).sort((a, b) => a.updatedAt.localeCompare(b.updatedAt)).map(issue => ({ ...issue, labels: [...issue.labels] }));
+      const batch = [...issues.values()].filter(issue => !since || issue.updatedAt >= since).sort((a, b) => a.updatedAt.localeCompare(b.updatedAt)).map(issue => ({ ...issue, labels: [...issue.labels] }));
+      return { issues: batch, watermark: batch.at(-1)?.updatedAt ?? since };
     },
     async userRole(_repo, login) { calls.role++; return roles[login] ?? 'none'; },
   };
@@ -83,6 +84,20 @@ function harness(t, { score = fakeScore(), config = configFor() } = {}) {
   const byNumber = number => store.listCandidates().find(candidate => candidate.number === number);
   return { db, store, github, intake, score, access, config, byNumber, sync: () => intake.syncProject('sandbox-b') };
 }
+
+test('stable repository ownership survives an intake restart and prevents aliases from changing source authorization', async t => {
+  const h = harness(t);
+  h.github.add(1, { title: '原候选', author: 'bob' });
+  await h.sync();
+  const before = h.byNumber(1);
+  const original = h.config.projects.find(p => p.id === 'sandbox-b');
+  const alias = { ...original, id: 'alias', repository: { ...original.repository, repo: 'renamed' } };
+  const intake = new IssueIntake({ store: h.store, codeHost: h.github, projects: [alias], agents: new AgentRegistry([], [alias]),
+    modelAccess: { registry: h.access, anthropicBaseUrl: 'http://invalid', openaiBaseUrl: 'http://invalid' } });
+  await assert.rejects(intake.syncProject(alias.id), /已有项目 sandbox-b 收录/);
+  assert.deepEqual(h.byNumber(1), before);
+  assert.deepEqual(h.store.listCandidates({ projectId: alias.id }), []);
+});
 
 test('authorization, source version and admission are deterministic rules', () => {
   const project = configFor().projects[0];

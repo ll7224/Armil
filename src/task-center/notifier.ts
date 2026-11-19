@@ -11,6 +11,7 @@
  * 判断是否仍待处理时以数据库当前状态为准，因此重启后补处理旧事件时，已被处理掉的事项不会再通知。
  * 发送失败按指数退避重试，达到上限后记为 failed。
  */
+import { createHash } from 'node:crypto';
 import { feishuDecisions, FeishuChannel, type Channel, type ChannelTarget, type ClarificationAction, type DecisionAction } from './channel.js';
 import { corePublicUrl, type ProjectConfig, type TaskCenterConfig } from './config.js';
 import { GATE_NAMES, gateSubjectText, type NotificationKind, type TaskEvent, type TaskStore, type WorkItem } from './store.js';
@@ -89,7 +90,8 @@ export function notificationFor(event: TaskEvent, store: TaskStore): PendingNoti
         return forItem(item, 'decision', `attention:${stage.id}:${stage.attempts}`, '需要处理', `阶段 ${stage.stageKey}：${excerpt(stage.attentionReason ?? '待人处理')}`);
       }
       if (stage.stageKey === 'release' && stage.status === 'completed'
-        && store.listOperations(item.id, 'release').some(operation => operation.status === 'done')) {
+        && store.listOperations(item.id, 'release').some(op => op.status === 'done' && op.result?.conclusion === 'success'
+          && typeof op.result.deploymentId === 'number' && typeof op.result.verifiedAt === 'string')) {
         return forItem(item, 'released', `released:${item.id}`, '发布完成', excerpt(stage.result ?? '发布流水线运行成功，已核验'));
       }
       return undefined;
@@ -243,7 +245,7 @@ export class Notifier {
       const projectName = projects.find(project => project.id === notification.projectId)?.name ?? notification.projectId;
       try {
         const messageId = await route.channel.notify(
-          { kind: notification.kind, title: notification.title, body: notification.body, link: notification.link, workItemId: notification.workItemId, projectName,
+          { deliveryId: createHash('sha256').update(notification.key).digest('hex').slice(0, 48), kind: notification.kind, title: notification.title, body: notification.body, link: notification.link, workItemId: notification.workItemId, projectName,
             ...this.actionFor(notification.key) },
           route.targetFor(notification.projectId),
         );

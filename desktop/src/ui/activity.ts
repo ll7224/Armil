@@ -51,7 +51,7 @@ export function watchLogHtml(activity: StageActivity | undefined, error?: string
 /** 回答过的审批怎么说：谁允许 / 拒绝；core 表示没人接管或交还时按白名单拒绝 */
 function approvalVerdict(approval: StageApproval): string {
   if (approval.by === 'core') return '按白名单拒绝';
-  return approval.status === 'allowed' ? '你允许了这一次' : '你拒绝了';
+  return approval.status === 'allowed' ? (approval.scope === 'turn' ? '你允许了本轮' : '你允许了这一次') : '你拒绝了';
 }
 
 /**
@@ -65,8 +65,8 @@ export function watchApprovalsHtml(activity: StageActivity | undefined, control:
   return pending.map(approval => `<section class="watch-approval" aria-label="等你批准">
     <p class="watch-approval-title">${esc(activityWho(activity))} 想用 ${esc(approval.tool)}</p>
     <code>${esc(approval.detail)}</code>
-    <div class="plate-actions"><button type="button" class="btn-grease" data-watch-approve="${esc(approval.id)}"${busy}>允许这一次</button><button type="button" class="btn-ghost" data-watch-deny="${esc(approval.id)}"${busy}>拒绝</button></div>
-    <p class="setup-note">它在等你决定。只放行这一次；网络与凭证仍按容器和核心代理的边界。</p>
+    <div class="plate-actions"><button type="button" class="btn-grease" ${watchAttempt(activity)} data-watch-approve="${esc(approval.id)}"${busy}>${approval.scope === 'turn' ? '允许本轮权限' : '允许这一次'}</button><button type="button" class="btn-ghost" ${watchAttempt(activity)} data-watch-deny="${esc(approval.id)}"${busy}>拒绝</button></div>
+    <p class="setup-note">它在等你决定。${approval.scope === 'turn' ? '权限有效至当前轮次结束。' : '此决定仅适用于当前请求。'}</p>
   </section>`).join('');
 }
 
@@ -91,11 +91,28 @@ function activityWho(activity: StageActivity): string {
   return activity.agentId ? actorOf(activity.agentId) : 'Agent';
 }
 
+const watchAttempt = (activity: StageActivity) => `data-stage-id="${esc(activity.stageId)}" data-attempt="${activity.attempt}"`;
+
 /** 横幅上接管操作的界面状态：正在提交、等确认交还、上一次失败的原因 */
 export interface WatchControlState {
   busy?: boolean;
   confirmHandback?: boolean;
   error?: string;
+}
+
+/**
+ * 操作失败后重读到的执行（接管 / 打断 / 审批 / 交还 / 接着会话）：仍是原来那次就照旧显示原因；
+ * 已换成另一次执行（核心以 409 拒绝过期的尝试号）时，把原因带到新的这次横幅上并说明为什么没生效，
+ * 只带原因，不带「正在提交」「等确认交还」这类只属于旧那次的状态。
+ * @param failed 失败时记下的界面状态（所属阶段与尝试号）
+ * @param activity 重读到的执行；读取失败时为空，照旧保留原状态
+ */
+export function carryWatchFailure(failed: WatchControlState & { stageId: string; attempt: number }, activity: StageActivity | undefined): WatchControlState & { stageId: string; attempt: number } {
+  if (!activity || !failed.error || (activity.stageId === failed.stageId && activity.attempt === failed.attempt)) return failed;
+  const changed = activity.stageId === failed.stageId
+    ? `执行尝试已变化：第 ${failed.attempt} 次已结束，现在是第 ${activity.attempt} 次，请重新操作`
+    : `执行已换到${STAGE_LABELS[activity.stageKey] ?? activity.stageKey}第 ${activity.attempt} 次，请重新操作`;
+  return { stageId: activity.stageId, attempt: activity.attempt, error: `${failed.error.replace(/[。.]$/, '')}。${changed}。` };
 }
 
 /**
@@ -111,12 +128,12 @@ export function watchBannerHtml(workItemId: string, activity: StageActivity | un
   const error = control.error ? `<span class="discussion-error" role="alert">${esc(control.error)}</span>` : '';
   if (activity?.takeover.by) {
     const handback = control.confirmHandback
-      ? `<span class="slot-confirm" role="group" aria-label="确认交还">交还后它做完手上这一轮就结束这次执行，结论照常交给后续阶段。<button type="button" class="btn-ghost" data-watch-handback-confirm${busy}>确认交还</button><button type="button" class="btn-ghost" data-watch-handback-cancel${busy}>取消</button></span>`
+      ? `<span class="slot-confirm" role="group" aria-label="确认交还">交还后它做完手上这一轮就结束这次执行，结论照常交给后续阶段。<button type="button" class="btn-ghost" ${watchAttempt(activity)} data-watch-handback-confirm${busy}>确认交还</button><button type="button" class="btn-ghost" data-watch-handback-cancel${busy}>取消</button></span>`
       : `<button type="button" class="link" data-watch-handback${busy}>交还总管</button>`;
     const resumed = activity.resumedFrom ? `（接着第 ${activity.resumedFrom} 次的会话）` : '';
-    return `<p class="talk-banner" data-watch-banner>你在直接和 ${esc(who)} 对话${resumed}，总管只旁观。${activity.running ? `<button type="button" class="link" data-watch-interrupt${busy}>打断这一步</button>` : ''}${handback}${back}${error}</p>`;
+    return `<p class="talk-banner" data-watch-banner>你在直接和 ${esc(who)} 对话${resumed}，总管只旁观。${activity.running ? `<button type="button" class="link" ${watchAttempt(activity)} data-watch-interrupt${busy}>打断这一步</button>` : ''}${handback}${back}${error}</p>`;
   }
-  const takeover = activity?.takeover.available ? `<button type="button" class="link" data-watch-takeover${busy}>接管</button>` : '';
+  const takeover = activity?.takeover.available ? `<button type="button" class="link" ${watchAttempt(activity)} data-watch-takeover${busy}>接管</button>` : '';
   // 接着会话（PC-07 第五片）：受阻时带着这次的上下文重新执行，开始后由你直接接管
   const resume = activity?.resume?.available ? `<button type="button" class="link" data-watch-resume${busy}>接着这次会话</button>` : '';
   return `<p class="talk-banner" data-watch-banner>你在旁观 ${esc(who)}${stage ? ` 执行${esc(stage)}` : ''}${activity ? `（第 ${activity.attempt} 次${activity.running ? '，进行中' : '，已结束'}）` : ''}。${takeover}${resume}<button type="button" class="link" data-talk-return="${esc(workItemId)}">交给总管</button>${back}${error}</p>`;

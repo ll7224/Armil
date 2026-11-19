@@ -157,7 +157,7 @@ test('GitLab adapter: project id, branches, draft MRs that stay draft on update,
   api.mrs[0].draft = false;
   await host.updatePullRequest(repo, 1, { title: '导出 v3', body: 'B3' });
   assert.equal(api.mrs[0].title, '导出 v3', 'already ready for review: no prefix is added back');
-  assert.deepEqual(await host.getPullRequest(repo, 1), { number: 1, url: created.url, state: 'open', merged: false, draft: false, headSha: api.mrs[0].sha });
+  assert.deepEqual(await host.getPullRequest(repo, 1), { number: 1, url: created.url, state: 'open', merged: false, draft: false, headSha: api.mrs[0].sha, baseBranch: 'main' });
 
   await host.commentOnPullRequest(repo, 1, '任务已停止');
   await host.closePullRequest(repo, 1);
@@ -327,6 +327,51 @@ test('desktop: GitLab URLs show the GitLab fields, and the project list shows ho
   assert.equal(projectSummary({ id: 'n', name: 'n', repository: null }), '尚未配置仓库');
 });
 
+test('changing a GitLab instance, API prefix or CA does not reuse its saved token', async t => {
+  const dir = mkdtempSync(join(tmpdir(), 'gitlab-routing-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const source = { dataDir: join(dir, 'data'), projects: [{ id: 'p', name: 'p', workspaceDir: dir, repository: {
+    platform: 'gitlab', owner: 'team', repo: 'demo', tokenEnv: 'GL_ORIGINAL', apiBaseUrl: 'https://gitlab.com/custom/api/v4',
+  } }] };
+  const path = join(dir, 'config.json');
+  writeFileSync(path, JSON.stringify(source));
+  const setup = new SetupService(path, parseTaskCenterConfig(source, dir), 'disabled', { GL_ORIGINAL: 'fixture' });
+  for (const [url, change] of [['https://instance.invalid/team/demo', {}], ['https://gitlab.com/team/demo', { apiBaseUrl: null }], ['https://gitlab.com/team/demo', { caFile: 'replacement.pem' }]]) {
+    const result = await setup.checkRepository(url, { projectId: 'p', tokenEnv: 'GL_ORIGINAL', ...change });
+    assert.equal(result.ok, false);
+    assert.match(result.message, /目的地或 CA 已改变/);
+  }
+  const invalid = await setup.checkRepository('https://gitlab.com/team/demo', { projectId: 'p', apiBaseUrl: 'http://gitlab.com/api/v4', token: 'fixture' });
+  assert.match(invalid.message, /需要 HTTPS/);
+});
+
+test('a GitLab token variable can only reach where the core already sends it; other credentials are never borrowed', async t => {
+  const dir = mkdtempSync(join(tmpdir(), 'gitlab-credentials-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const source = { dataDir: join(dir, 'data'), projects: [
+    { id: 'p', name: 'p', workspaceDir: dir, models: { anthropic: { apiKeyEnv: 'MODEL_KEY' } },
+      repository: { platform: 'gitlab', owner: 'team', repo: 'demo', tokenEnv: 'GL_P' } },
+    { id: 'q', name: 'q', workspaceDir: dir, repository: { platform: 'gitlab', owner: 'team', repo: 'other', tokenEnv: 'GL_GROUP' } },
+  ] };
+  const path = join(dir, 'config.json');
+  writeFileSync(path, JSON.stringify(source));
+  const setup = new SetupService(path, parseTaskCenterConfig(source, dir), 'disabled',
+    { MODEL_KEY: 'fixture', GL_GROUP: 'fixture', GITHUB_APP_PRIVATE_KEY_PATH: 'fixture', TASK_CENTER_FEISHU_APP_SECRET: 'fixture' }, undefined, () => false);
+  // 检查访问：模型 Key、GitHub App、飞书应用与其他项目的令牌都不能发往新的地址
+  for (const tokenEnv of ['MODEL_KEY', 'GITHUB_APP_PRIVATE_KEY_PATH', 'TASK_CENTER_FEISHU_APP_SECRET', 'GL_GROUP']) {
+    const result = await setup.checkRepository('https://attacker.invalid/team/demo', { projectId: 'p', tokenEnv });
+    assert.deepEqual([result.ok, /已是核心其他用途的凭证/.test(result.message)], [false, true], tokenEnv);
+  }
+  const project = (tokenEnv, repositoryUrl = 'https://gitlab.com/team/demo') => SetupChangeSchema.parse({ kind: 'project', mode: 'edit', expectedId: 'p',
+    revision: setup.view().revision, project: { id: 'p', name: 'p', workspaceDir: dir, repositoryUrl, baseBranch: 'main', gitlabTokenEnv: tokenEnv } });
+  // 保存：模型 Key 不能当作 GitLab 令牌，即使地址不变
+  assert.throws(() => setup.save(project('MODEL_KEY')), /MODEL_KEY 已是核心其他用途的凭证/);
+  // 同一实例上共用的组令牌可以引用；没人用过的新变量也可以
+  setup.save(project('GL_GROUP'));
+  setup.save(project('GL_NEW'));
+  assert.equal((await loadTaskCenterConfig(path)).projects.find(item => item.id === 'p').repository.tokenEnv, 'GL_NEW');
+});
+
 test('GitLab CI status: the latest pipeline per source counts, merged-results pipelines are found through the MR, and a broken pipeline is a failure', async t => {
   const { root, remote, source } = repos(t);
   const api = await fakeGitLab(t, remote);
@@ -404,7 +449,7 @@ test('GitLab end to end: CI waits for the pipeline and records it once, the merg
   const workspaces = new GitWorkspaces(join(root, 'data'));
   const project = { id: 'demo', name: 'demo', workspaceDir: source, maxConcurrency: 1, models: {}, baseRef: 'HEAD',
     ci: { pollIntervalMs: 1, timeoutMs: 60_000, noChecksGraceMs: 0 },
-    repository: { platform: 'gitlab', host: 'gitlab.example', owner: 'team/sub', repo: 'demo', baseBranch: 'main', mergeMethod: 'squash', tokenEnv: 'GL' } };
+    repository: { platform: 'gitlab', host: 'gitlab.example', owner: 'team/sub', repo: 'demo', baseBranch: 'main', mergeMethod: 'squash', manualMerge: false, tokenEnv: 'GL' } };
   const host = new GitLabCodeHost({ host: 'gitlab.example', apiBaseUrl: api.apiBaseUrl, gitBaseUrl: `file://${join(root, 'remote')}`, token: TOKEN });
   const router = new CodeHostRouter('未配置 GitHub App', () => host);
 
@@ -425,13 +470,14 @@ test('GitLab end to end: CI waits for the pipeline and records it once, the merg
   assert.match((await ci.run(exec('ci'))).output, /CI 全部通过（提交 .{8}，1 项检查）/);
   assert.equal(polls, 1);
   api.pipelines[0].status = 'failed';
-  assert.match((await ci.run(exec('ci'))).output, /CI 全部通过/, 'the first verdict for this commit stands');
+  assert.ok((await ci.run(exec('ci'))).rework);
+  api.pipelines[0].status = 'success';
 
   // 合并门禁：先开绑定头提交的审批，批准后取消草稿并带期望头提交合并
   const merge = new MergeGateExecutor({ store, codeHost: router });
   assert.match((await merge.run(exec('merge'))).needsAttention, /等待合并审批：PR #1/);
   const [gate] = store.listGates({ status: 'pending' });
-  assert.equal(gate.objectVersion, head);
+  assert.equal(gate.subject.headSha, head);
   assert.equal(gate.evidence.ci.state, 'success');
 
   // 平台拒绝（例如缺少 GitLab 审批）：作废批准，按同一提交重新开审批并附上原因
@@ -440,7 +486,7 @@ test('GitLab end to end: CI waits for the pipeline and records it once, the merg
   assert.match((await merge.run(exec('merge'))).needsAttention, /合并失败，需要处理后重新审批.*MR 当前不可合并/);
   assert.equal(store.getGate(gate.id).status, 'superseded');
   const [reopened] = store.listGates({ status: 'pending' });
-  assert.deepEqual([reopened.objectVersion, /MR 当前不可合并/.test(reopened.evidence.mergeError)], [head, true]);
+  assert.deepEqual([reopened.subject.headSha, /MR 当前不可合并/.test(reopened.evidence.mergeError)], [head, true]);
   assert.equal(api.mrs[0].draft, false, 'the draft was already marked ready before the refused merge');
 
   store.decideGate(reopened.id, 'approved', 'admin');

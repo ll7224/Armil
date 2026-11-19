@@ -94,7 +94,7 @@ if (!flags.has('no-github')) {
   for (const project of config.projects) {
     if (!project.repository || !project.release) continue;
     const ownItems = new Set([...items].filter(([, projectId]) => projectId === project.id).map(([id]) => id));
-    const triggered = operations.filter(op => op.kind === 'release' && ownItems.has(op.workItemId)).length;
+    const triggered = operations.filter(op => op.kind === 'release' && ownItems.has(op.workItemId) && !op.result?.dispatchRejected).length;
     const runs = gh(['run', 'list', '-R', `${project.repository.owner}/${project.repository.repo}`, '--workflow', project.release.workflow,
       '--event', 'workflow_dispatch', '--limit', '100', '--json', 'databaseId,createdAt'])
       .filter(run => !since || String(run.createdAt) >= since);

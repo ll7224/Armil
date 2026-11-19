@@ -259,7 +259,14 @@ export class CodexDriver {
       return;
     }
     if (entry.method === 'turn/start') {
-      if (message.error) { this.rejected.add(entry.seq); this.retry(entry); return; }
+      if (message.error) {
+        this.rejected.add(entry.seq);
+        if (entry.kind === 'prompt') {
+          this.failure = `Codex 拒绝开始任务：${String(message.error.message ?? 'turn/start 失败')}`;
+          this.inbox.close();
+        } else this.retry(entry);
+        return;
+      }
       const turnId = message.result?.turn?.id;
       if (typeof turnId === 'string') this.startOf.set(turnId, entry.seq);
       return;

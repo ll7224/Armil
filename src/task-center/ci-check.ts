@@ -3,11 +3,12 @@
  *
  * 交付阶段之后由核心执行，不调用模型：
  * 1. 取工作项草稿 PR 的头提交；没有 PR（项目未接代码平台、或没有改动）则直接放行；
- * 2. 该提交已有 CI 结论（例如重启后重跑）就直接使用，重复收到的结果不会改写它；
- * 3. 否则按间隔轮询 CI：全部通过 → 完成；有失败 → 退回研发；
+ * 2. 每次都读取平台的当前结论，避免同一 SHA 重跑后沿用旧结果；
+ * 3. 按间隔轮询 CI：全部通过 → 完成；有失败 → 退回研发；
  *    推送后一段时间仍没有任何检查 → 视为仓库没有 CI 并放行；超过等待上限 → 待人处理；
  * 4. 每次轮询都上报活动，避免被静默超时误杀。
  */
+import { setTimeout as delay } from 'node:timers/promises';
 import { codeHostUnavailable, repoRefOf, type CodeHost, withCodeHostAttention } from './code-host.js';
 import type { InterruptedAttempt, StageExecution, StageExecutor, StageResult } from './executor.js';
 import type { CiResult, TaskStore } from './store.js';
@@ -20,15 +21,6 @@ export interface CiCheckExecutorOptions {
   sleep?: (ms: number, signal: AbortSignal) => Promise<void>;
   /** 可替换的时钟 */
   now?: () => number;
-}
-
-/** 可被中止的等待 */
-function abortableSleep(ms: number, signal: AbortSignal): Promise<void> {
-  return new Promise((resolve, reject) => {
-    if (signal.aborted) return reject(new Error('已中止'));
-    const timer = setTimeout(resolve, ms);
-    signal.addEventListener('abort', () => { clearTimeout(timer); reject(new Error('已中止')); }, { once: true });
-  });
 }
 
 /** 失败检查项的摘要，作为退回研发的原因 */
@@ -45,7 +37,7 @@ export class CiCheckExecutor implements StageExecutor {
   private readonly now: () => number;
 
   constructor(private readonly options: CiCheckExecutorOptions) {
-    this.sleep = options.sleep ?? abortableSleep;
+    this.sleep = options.sleep ?? ((ms, signal) => delay(ms, undefined, { signal }));
     this.now = options.now ?? Date.now;
   }
 
@@ -64,14 +56,16 @@ export class CiCheckExecutor implements StageExecutor {
     // 项目配置经 Zod 补齐默认值；测试里直接构造的项目可能没有 ci 字段，这里给同样的默认值
     const settings = project.ci ?? { pollIntervalMs: 15_000, timeoutMs: 30 * 60_000, noChecksGraceMs: 2 * 60_000 };
 
-    let result = store.getCiResult(workItem.id, pr.headSha);
+    let result: CiResult | undefined;
     const startedAt = this.now();
     while (!result) {
+      signal.throwIfAborted();
       onActivity?.();
       const status = await codeHost.ciStatus(repo, pr.headSha);
+      signal.throwIfAborted();
       const elapsed = this.now() - startedAt;
       if (status.state === 'success' || status.state === 'failure' || (status.state === 'none' && elapsed >= settings.noChecksGraceMs)) {
-        result = store.recordCiResult({ workItemId: workItem.id, sha: pr.headSha, state: status.state, checks: status.checks, previewUrl: status.previewUrl });
+        result = store.refreshCiResult({ workItemId: workItem.id, sha: pr.headSha, state: status.state, checks: status.checks, previewUrl: status.previewUrl });
         break;
       }
       if (elapsed >= settings.timeoutMs) {
@@ -80,7 +74,7 @@ export class CiCheckExecutor implements StageExecutor {
       await this.sleep(settings.pollIntervalMs, signal);
     }
 
-    if (result.previewUrl && result.previewUrl !== pr.previewUrl) store.setPullRequest(workItem.id, { ...pr, previewUrl: result.previewUrl });
+    if (result.previewUrl !== pr.previewUrl) store.setPullRequest(workItem.id, { ...pr, previewUrl: result.previewUrl });
     if (result.state === 'failure') return { output: ciFailureReason(result), rework: { reason: ciFailureReason(result) } };
     const summary = result.state === 'none'
       ? `仓库没有 CI 检查，放行（提交 ${result.sha.slice(0, 8)}）`

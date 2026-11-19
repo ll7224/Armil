@@ -32,6 +32,7 @@ import { DockerCli, type RunSpec } from '../../src/task-center/docker.js';
 import { ensureGateway } from '../../src/task-center/gateway.js';
 import { DockerStageExecutor, readStageLog, stageLogPath } from '../../src/task-center/docker-executor.js';
 import { GitWorkspaces, workItemBaseRef, workItemBranch } from '../../src/task-center/git-workspace.js';
+import { dockerGitReader } from '../../src/task-center/worker-git.js';
 import { RoutingExecutor } from '../../src/task-center/executor.js';
 import { DirectStageExecutor } from '../../src/task-center/classifier.js';
 import { ProductFlowExecutor } from '../../src/task-center/product.js';
@@ -116,7 +117,7 @@ try {
   const reason = await ensureGateway(docker, { worker, modelProxy: { ...config.modelProxy, port: modelPort }, egressProxy: { ...config.egressProxy, port: egressPort } });
   if (reason) throw new Error(reason);
   const modelAccess = { registry, anthropicBaseUrl: `http://127.0.0.1:${modelPort}/anthropic`, openaiBaseUrl: `http://127.0.0.1:${modelPort}/openai/v1` };
-  const workspaces = new GitWorkspaces(dataDir);
+  const workspaces = new GitWorkspaces(dataDir, undefined, dockerGitReader(docker, worker.image));
   const cli = new DockerStageExecutor({ dataDir, worker, docker: new AcceptanceDocker(), workspaces });
   // HTTP 接口用真实的本机执行器作为输入通道，与 main.ts 相同
   const token = new AdminTokenStore(db).issue();
@@ -162,7 +163,7 @@ try {
   async function service() {
     if (!store.getStageTask(stageId)?.takeover) return;
     for (const pending of ((await activity()).approvals ?? []).filter((a: { status: string; detail: string }) => a.status === 'pending' && !a.detail.includes('pc07-'))) {
-      const answered = await call(`/stages/${stageId}/approvals/${pending.id}`, { method: 'POST', body: { decision: autoDecision } });
+      const answered = await call(`/stages/${stageId}/approvals/${pending.id}?attempt=${store.getStageTask(stageId)!.attempts}`, { method: 'POST', body: { decision: autoDecision } });
       if (answered.status === 202) { autoAnswered.push({ tool: pending.tool, detail: pending.detail, decision: autoDecision }); note('代答审批', { tool: pending.tool, detail: pending.detail, decision: autoDecision }); }
     }
   }
@@ -193,7 +194,7 @@ try {
 
   // 2. 接管：要在第一轮结束前
   await sleep(2000);
-  const taken = await call(`/stages/${stageId}/takeover`, { method: 'POST' });
+  const taken = await call(`/stages/${stageId}/takeover?attempt=${store.getStageTask(stageId)!.attempts}`, { method: 'POST' });
   note('接管', { status: taken.status, error: taken.body.error, turnsSoFar: turns() });
   if (taken.status !== 200) throw new Error(`接管失败：${taken.body.error}`);
   const takenWhileRunning = turns() === 0;
@@ -213,17 +214,17 @@ try {
   // 3. 工具审批：一条拒绝、一条允许
   const denyTurn = await say('请原样运行这条命令，用来核对审批流程，不要用别的方式代替：touch /tmp/pc07-denied && echo PC07-DENIED', '要被拒绝的命令');
   const denied = await until('第一个审批请求', async () => ((await activity()).approvals ?? []).find((a: { status: string; detail: string }) => a.status === 'pending' && a.detail.includes('pc07-denied')));
-  const deny = await call(`/stages/${stageId}/approvals/${denied.id}`, { method: 'POST', body: { decision: 'deny' } });
+  const deny = await call(`/stages/${stageId}/approvals/${denied.id}?attempt=${store.getStageTask(stageId)!.attempts}`, { method: 'POST', body: { decision: 'deny' } });
   note('拒绝', { status: deny.status, detail: denied.detail });
   // 拒绝后它可能换别的写法再试：带 pc07- 的同样拒绝，其余由 service 按 deny 代答
   await until('要被拒绝的命令这一轮结束', async () => {
     for (const retry of ((await activity()).approvals ?? []).filter((a: { status: string; detail: string }) => a.status === 'pending' && a.detail.includes('pc07-denied')))
-      await call(`/stages/${stageId}/approvals/${retry.id}`, { method: 'POST', body: { decision: 'deny' } });
+      await call(`/stages/${stageId}/approvals/${retry.id}?attempt=${store.getStageTask(stageId)!.attempts}`, { method: 'POST', body: { decision: 'deny' } });
     return turns() > denyTurn.before;
   });
   const allowTurn = await say('好，现在请原样运行这条命令：touch /tmp/pc07-allowed && echo PC07-ALLOWED', '要被允许的命令');
   const allowed = await until('第二个审批请求', async () => ((await activity()).approvals ?? []).find((a: { status: string; detail: string }) => a.status === 'pending' && a.detail.includes('pc07-allowed')));
-  const allow = await call(`/stages/${stageId}/approvals/${allowed.id}`, { method: 'POST', body: { decision: 'allow' } });
+  const allow = await call(`/stages/${stageId}/approvals/${allowed.id}?attempt=${store.getStageTask(stageId)!.attempts}`, { method: 'POST', body: { decision: 'allow' } });
   note('允许', { status: allow.status, detail: allowed.detail });
   await allowTurn.wait();
 
@@ -236,7 +237,7 @@ try {
   await service();
   await sleep(4000);
   const runningWhenInterrupted = commandRunning('PC07-SLEPT') && turns() === sleepTurn.before;
-  const interrupt = await call(`/stages/${stageId}/interrupt`, { method: 'POST' });
+  const interrupt = await call(`/stages/${stageId}/interrupt?attempt=${store.getStageTask(stageId)!.attempts}`, { method: 'POST' });
   note('打断', { status: interrupt.status, seq: interrupt.body.seq, runningWhenInterrupted });
   await sleepTurn.wait();
   autoDecision = 'deny';
@@ -244,7 +245,7 @@ try {
   await wrapUp.wait();
 
   // 5. 交还
-  const back = await call(`/stages/${stageId}/handback`, { method: 'POST' });
+  const back = await call(`/stages/${stageId}/handback?attempt=${store.getStageTask(stageId)!.attempts}`, { method: 'POST' });
   note('交还', { status: back.status, error: back.body.error, snapshot: back.body.snapshot });
   if (back.status !== 200) throw new Error(`交还失败：${back.body.error}`);
   await until('研发阶段完成', () => store.getStageTask(stageId)!.status === 'completed', 5 * 60_000).catch(error => note('交还后', { error: (error as Error).message }));

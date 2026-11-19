@@ -25,6 +25,7 @@ import { DockerCli } from '../../src/task-center/docker.js';
 import { ensureGateway } from '../../src/task-center/gateway.js';
 import { DockerStageExecutor } from '../../src/task-center/docker-executor.js';
 import { GitWorkspaces, workItemBaseRef, workItemBranch } from '../../src/task-center/git-workspace.js';
+import { dockerGitReader } from '../../src/task-center/worker-git.js';
 import { RoutingExecutor } from '../../src/task-center/executor.js';
 import { DirectStageExecutor } from '../../src/task-center/classifier.js';
 import { ProductFlowExecutor, contextBriefing } from '../../src/task-center/product.js';
@@ -91,7 +92,7 @@ try {
   const reason = await ensureGateway(docker, { worker, modelProxy: { ...config.modelProxy, port: modelPort }, egressProxy: { ...config.egressProxy, port: egressPort } });
   if (reason) throw new Error(reason);
   const modelAccess = { registry, anthropicBaseUrl: `http://127.0.0.1:${modelPort}/anthropic`, openaiBaseUrl: `http://127.0.0.1:${modelPort}/openai/v1` };
-  const workspaces = new GitWorkspaces(dataDir);
+  const workspaces = new GitWorkspaces(dataDir, undefined, dockerGitReader(docker, worker.image));
   const cli = new DockerStageExecutor({ dataDir, worker, docker, workspaces });
   const holdDelivery = { run: async () => ({ output: '', needsAttention: 'PC-03 验收到研发为止，不交付' }), inspectInterrupted: async () => ({ kind: 'restart' as const }) };
   const executor = new ProductFlowExecutor(store, new RoutingExecutor({ direct: new DirectStageExecutor(), cli, core: { deliver: holdDelivery } }));
@@ -134,7 +135,7 @@ try {
   const finalA = store.listStageTasks(a.id).filter(s => s.status === 'completed').at(-1)!;
   const manifest = store.inputManifest(develop.id);
   // 代码核对：B 的分支改动与真实行为；A 的分支没有提交
-  const workspaces2 = new GitWorkspaces(dataDir);
+  const workspaces2 = new GitWorkspaces(dataDir, undefined, dockerGitReader(docker, worker.image));
   const mirrorB = workspaces2.mirrorPath(targetProject.id);
   const baseB = git(mirrorB, 'rev-parse', workItemBaseRef(b.id));
   const headB = git(mirrorB, 'rev-parse', `refs/heads/${workItemBranch(b.id)}`);

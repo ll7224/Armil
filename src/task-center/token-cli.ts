@@ -28,7 +28,7 @@ async function main(): Promise<void> {
     process.exit(1);
   }
   const config = await loadTaskCenterConfig(process.env.TASK_CENTER_CONFIG ?? 'config/task-center.json');
-  const { db } = openDatabase(join(config.dataDir, 'task-center.db'));
+  const { db } = openDatabase(join(config.dataDir, 'task-center.db'), { currentOnly: true });
   try {
     printTokenOnce(new AdminTokenStore(db).issue(), '已吊销旧令牌并生成新令牌');
   } finally {

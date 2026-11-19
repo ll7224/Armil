@@ -24,7 +24,7 @@ import type { BoardItem, Conversation, GateAction, LocalCli, TaskEvent, ModelPro
 import { buildGraph, mergeProgress } from '../progress.js';
 import { progressGraph } from './progress-graph.js';
 import { agentChoiceHtml, readAgentChoice } from '../agent-choice.js';
-import { blockedPlate, clearedPlate, instructionSection, intakePlate, looseSheet, plate, relationSection, STATUS_NAMES, taskSheet, type InstructionFormState, type PlateState, type RelationFormState } from './detail.js';
+import { blockedPlate, clearedPlate, instructionSection, intakePlate, looseSheet, plate, receiptPayload, relationSection, STATUS_NAMES, taskSheet, type InstructionFormState, type PlateState, type ReceiptDraft, type RelationFormState } from './detail.js';
 import { relationRequest } from '../relations.js';
 import { INSTRUCTION_STATUS_LABELS, newInstructionDraft } from '../instructions.js';
 import { callsign, clock, esc } from './dom.js';
@@ -36,7 +36,7 @@ import { archivableIn, splitArchived } from '../archive.js';
 import { isGitlabUrl, modelRefOptions, setupList, setupSheet, suggestProviderName, type SetupKind } from './setup.js';
 import { ENGINE_PROVIDER, PROVIDER_ENGINE, SMALL_MODEL_ENGINES, type CliEngine } from '../engines.js';
 import { discussionLog, discussionSection, talkEntry, talkSheet } from './discussion.js';
-import { watchableStage, watchApprovalsHtml, watchBannerHtml, watchEntry, watchInputNote, watchLogHtml, watchPlaceholder, watchSheet, type WatchControlState } from './activity.js';
+import { carryWatchFailure, watchableStage, watchApprovalsHtml, watchBannerHtml, watchEntry, watchInputNote, watchLogHtml, watchPlaceholder, watchSheet, type WatchControlState } from './activity.js';
 import {projectPlans} from './project-plans.js';
 import {inspectionForm,projectSuggestions} from './project-inspection.js';
 import { ConversationEditors, mergeDiscussionSnapshot, replyState, upsertMessage } from '../discussion.js';
@@ -97,8 +97,11 @@ export class App {
   /** 旁观视图的数据（按任务）与执行中的定时刷新 */
   private activity = new Map<string, { data?: StageActivity; error?: string }>();
   private watchTimer?: ReturnType<typeof setInterval>;
-  /** 旁观视图横幅上接管操作的界面状态（PC-07）：只对这一个阶段有效，换了阶段就不再显示 */
-  private watchControl?: WatchControlState & { stageId: string };
+  /**
+   * 旁观视图横幅上接管操作的界面状态（PC-07）：只对这一个阶段的这次执行有效，换了就不再显示。
+   * failed：刚失败、还没重读执行；重读时执行已换成另一次的，失败原因带到新的那次横幅上（carryWatchFailure）
+   */
+  private watchControl?: WatchControlState & { stageId: string; attempt: number; failed?: boolean };
   /** 审批规则（L7）：规则表、各项目开关与最近的代办；旧核心没有时为空 */
   private policies?: Policies;
   private policiesError?: string;
@@ -164,6 +167,8 @@ export class App {
   private connectionDiagnostics: ConnectionDiagnosticsUi;
   private coordination: CoordinationUi;
 
+  private readonly lifetime = new AbortController();
+
   constructor(private readonly client: CoreClient, mount: HTMLElement, private readonly onSignOut: (message?: string) => void) {
     this.root = mount;
     this.coordination = new CoordinationUi(client, id => this.focusTask(id), id => this.select({ kind: 'history', id }), id => this.projectName(id), id => this.select({ kind: 'project', id }));
@@ -177,6 +182,7 @@ export class App {
     this.root.innerHTML = this.shell();
     this.bind();
     await this.loadProjects();
+    if (this.lifetime.signal.aborted) return;
     void this.refreshUsage();
     void this.loadProgress();
     this.live = new LiveBoard(this.client, {
@@ -208,6 +214,7 @@ export class App {
   }
 
   stop(): void {
+    this.lifetime.abort();
     document.removeEventListener('visibilitychange', this.onVisibility);
     this.connectionDiagnostics.cancelAll();
     this.coordination.detach();
@@ -435,33 +442,31 @@ export class App {
     const id = this.selection?.kind === 'watch' ? this.selection.id : undefined;
     const activity = id ? this.activity.get(id)?.data : undefined;
     if (!id || !activity || this.watchControl?.busy) return;
-    this.watchControl = { stageId: activity.stageId, busy: true };
+    this.watchControl = { stageId: activity.stageId, attempt: activity.attempt, busy: true };
     this.renderPane();
     try { await this.client.controlWorkItem(id, 'resume', { stageId: activity.stageId, attempt: activity.attempt }); this.watchControl = undefined; }
-    catch (error) { this.watchControl = { stageId: activity.stageId, error: `没有接着会话：${(error as Error).message}` }; }
+    catch (error) { this.watchControl = { stageId: activity.stageId, attempt: activity.attempt, failed: true, error: `没有接着会话：${(error as Error).message}` }; }
     await this.loadActivity(id);
   }
 
   /** 接管期间回答一次工具审批（PC-07 第三片）：结果以重读的活动为准，失败把原因写在横幅上 */
-  private async decideApproval(requestId: string, decision: 'allow' | 'deny'): Promise<void> {
+  private async decideApproval(stageId: string, requestId: string, decision: 'allow' | 'deny', attempt: number): Promise<void> {
     const id = this.selection?.kind === 'watch' ? this.selection.id : undefined;
-    const stageId = id ? this.activity.get(id)?.data?.stageId : undefined;
     if (!id || !stageId || this.watchControl?.busy) return;
-    this.watchControl = { stageId, busy: true };
+    this.watchControl = { stageId, attempt, busy: true };
     this.renderPane();
-    try { await this.client.decideStageApproval(stageId, requestId, decision); this.watchControl = undefined; }
-    catch (error) { this.watchControl = { stageId, error: `没有${decision === 'allow' ? '允许' : '拒绝'}：${(error as Error).message}` }; }
+    try { await this.client.decideStageApproval(stageId, requestId, decision, attempt); this.watchControl = undefined; }
+    catch (error) { this.watchControl = { stageId, attempt, failed: true, error: `没有${decision === 'allow' ? '允许' : '拒绝'}：${(error as Error).message}` }; }
     await this.loadActivity(id);
   }
 
-  private async controlStage(action: 'takeover' | 'interrupt' | 'handback'): Promise<void> {
+  private async controlStage(action: 'takeover' | 'interrupt' | 'handback', stageId: string, attempt: number): Promise<void> {
     const id = this.selection?.kind === 'watch' ? this.selection.id : undefined;
-    const stageId = id ? this.activity.get(id)?.data?.stageId : undefined;
     if (!id || !stageId || this.watchControl?.busy) return;
-    this.watchControl = { stageId, busy: true, confirmHandback: action === 'handback' };
+    this.watchControl = { stageId, attempt, busy: true, confirmHandback: action === 'handback' };
     this.renderPane();
-    try { await this.client.stageTakeover(stageId, action); this.watchControl = undefined; }
-    catch (error) { this.watchControl = { stageId, error: `没有${{ takeover: '接管', interrupt: '打断', handback: '交还' }[action]}：${(error as Error).message}` }; }
+    try { await this.client.stageTakeover(stageId, action, attempt); this.watchControl = undefined; }
+    catch (error) { this.watchControl = { stageId, attempt, failed: true, error: `没有${{ takeover: '接管', interrupt: '打断', handback: '交还' }[action]}：${(error as Error).message}` }; }
     await this.loadActivity(id);
   }
 
@@ -605,6 +610,9 @@ export class App {
     if (!stage) { this.activity.set(id, { error: '这个任务还没有由 Agent 执行过的阶段' }); return this.renderPane(); }
     try { this.activity.set(id, { data: await this.client.stageActivity(stage.id) }); }
     catch (error) { this.activity.set(id, { ...this.activity.get(id), error: (error as Error).message }); }
+    // 刚失败的操作：执行已换成另一次（409 过期的尝试号）时把原因带到新的这次横幅上，只带一次
+    const data = this.activity.get(id)?.data;
+    if (this.watchControl?.failed && data) { const { stageId, attempt, error } = this.watchControl; this.watchControl = carryWatchFailure({ stageId, attempt, error }, data); }
     if (this.selection?.kind !== 'watch' || this.selection.id !== id) return;
     clearInterval(this.watchTimer);
     this.watchTimer = this.activity.get(id)?.data?.running ? setInterval(() => void this.loadActivity(id), 4_000) : undefined;
@@ -861,7 +869,7 @@ export class App {
       const keep = scroller.scrollTop;
       const same = scroll.querySelector<HTMLElement>('[data-watch-sheet]')?.dataset.watchSheet === id;
       const form = scroll.querySelector<HTMLFormElement>('[data-watch-input]');
-      const control = this.watchControl && this.watchControl.stageId === cached?.data?.stageId ? this.watchControl : undefined;
+      const control = this.watchControl && this.watchControl.stageId === cached?.data?.stageId && this.watchControl.attempt === cached.data.attempt ? this.watchControl : undefined;
       // 已经画过且仍是同一次执行：只换横幅、过程与说明，保留输入框里正在写的内容
       if (same && form && form.dataset.watchInput === (cached?.data?.stageId ?? '')) {
         scroll.querySelector<HTMLElement>('[data-watch-banner]')!.outerHTML = watchBannerHtml(id, cached?.data, control);
@@ -998,6 +1006,7 @@ export class App {
     let more = 0;
     let blocked: string | undefined;
     let controls: WorkItemDetail['controls'];
+    let receipt: WorkItemDetail['missingReleaseReceipt'];
     if (selection?.kind === 'task') {
       const queue = this.decisionsFor(selection.id);
       decision = queue[0];
@@ -1008,10 +1017,15 @@ export class App {
       const blockedItem = item && !item.stoppedAt && (item.status === 'needs_attention' || (item.status === 'failed' && itemControls()?.retry));
       if (!decision && blockedItem) {
         const stage = item.stages.find(s => s.status === 'needs_attention' || s.status === 'failed');
-        blocked = stage?.attentionReason ?? stage?.error ?? '这个任务在等人处理。';
+        const detail = stage && this.details.get(selection.id)?.detail.stages?.find(s => s.id === stage.id && s.attempts === stage.attempts && s.status === stage.status);
+        blocked = detail?.attentionReason ?? stage?.attentionReason ?? stage?.error ?? '这个任务在等人处理。';
       }
       // 有待定决定时也取核心给的控制：决定下方可直接停止任务
       if (decision || blocked) controls = itemControls();
+      if (blocked && controls) {
+        const missing = this.details.get(selection.id)?.detail.missingReleaseReceipt;
+        if (missing && missing.stageId === controls.stageId && missing.attempt === controls.attempt) receipt = missing;
+      }
     } else if (selection?.kind === 'decision') {
       decision = this.decisions.find(d => `${d.kind}:${d.id}` === selection.key);
     }
@@ -1026,7 +1040,7 @@ export class App {
     // 决定下方停止区的状态按受阻控制的键记，与决定本身的状态分开；
     // 决定的放行板只看「能否停止」，不随 Agent 可用性等其他控制变化重画，以免冲掉正在填写的说明
     const stopState = decision && selection?.kind === 'task' ? this.plates.get(`control:${selection.id}`) ?? {} : undefined;
-    const signature = `${drawKey}|${state.busy ? 1 : 0}|${state.error ?? ''}|${this.compact ? 1 : 0}|${more}|${blocked ?? ''}|${decision ? (controls?.stop ? 'stop' : '') : JSON.stringify(controls)}|${state.confirmStop ? 1 : 0}|${stopState ? `${stopState.busy ? 1 : 0}${stopState.confirmStop ? 1 : 0}${stopState.error ?? ''}` : ''}`;
+    const signature = `${drawKey}|${state.busy ? 1 : 0}|${state.error ?? ''}|${this.compact ? 1 : 0}|${more}|${blocked ?? ''}|${decision ? (controls?.stop ? 'stop' : '') : JSON.stringify(controls)}|${state.confirmStop ? 1 : 0}|${receipt?.operationKey ?? ''}:${receipt?.attempt ?? ''}:${state.receipt?.busy ? 1 : 0}${state.receipt?.confirmNone ? 1 : 0}${state.receipt?.error ?? ''}|${stopState ? `${stopState.busy ? 1 : 0}${stopState.confirmStop ? 1 : 0}${stopState.error ?? ''}` : ''}`;
     if (signature === this.drawnPlate) return;
     this.drawnPlate = signature;
     this.root.querySelector('.pane')?.classList.toggle('has-plate', Boolean(cleared || decision || blocked));
@@ -1035,7 +1049,7 @@ export class App {
       return;
     }
     if (!decision) {
-      slot.innerHTML = blocked ? blockedPlate(blocked, controls, state, this.compact) : '';
+      slot.innerHTML = blocked ? blockedPlate(blocked, controls, state, this.compact, receipt) : '';
       return;
     }
     slot.innerHTML = decision.kind === 'intake' ? intakePlate(decision, state, this.compact)
@@ -1135,8 +1149,9 @@ export class App {
   // ───────────── 交互 ─────────────
 
   private bind(): void {
-    this.root.addEventListener('click', event => void this.onClick(event));
-    this.root.addEventListener('submit', event => void this.onSubmit(event));
+    const options = { signal: this.lifetime.signal };
+    this.root.addEventListener('click', event => void this.onClick(event), options);
+    this.root.addEventListener('submit', event => void this.onSubmit(event), options);
     this.root.addEventListener('input', event => {
       const target = event.target as HTMLInputElement;
       const connectionForm = target.closest<HTMLFormElement>('form[data-setup-form=connection]');
@@ -1150,14 +1165,15 @@ export class App {
         if (gitlab) gitlab.hidden = !isGitlabUrl(target.value);
       }
       this.rememberNote(event.target as HTMLTextAreaElement);
+      this.rememberReceipt(target);
       this.rememberInstruction(target);
       this.rememberRelation(target);
       this.rememberEditor();
-    });
+    }, options);
     this.root.addEventListener('keydown', event => {
       const input = event.target as HTMLInputElement;
       if (event.key === 'Enter' && ['manualModel', 'modelSearch'].includes(input.name)) { event.preventDefault(); if (input.name === 'manualModel') this.connectionDiagnostics.addModel(input.closest<HTMLFormElement>('form')!); }
-    });
+    }, options);
     this.root.addEventListener('change', event => {
       const target = event.target as HTMLInputElement;
       const viewingTask = this.taskId();
@@ -1170,14 +1186,14 @@ export class App {
       if (compose && target.name === 'projectId') void this.refreshMachineChoice(compose);
       if (target.dataset.policyToggle) { void this.togglePolicy(target.dataset.policyToggle, target.checked); return; }
       this.rememberEditor();this.onSetupChange(target);
-    });
-    this.root.addEventListener('toggle',()=>this.rememberEditor(),true);
-    window.addEventListener('keydown', event => this.onKey(event));
+    }, options);
+    this.root.addEventListener('toggle',event=>{this.rememberEditor();this.rememberReceipt(event.target as HTMLElement);},{ ...options, capture: true });
+    window.addEventListener('keydown', event => this.onKey(event), options);
     // 窗口变窄时进度图横向滚动，默认停在「现在」
     window.addEventListener('resize', () => this.debounce('graph-scroll', 120, () => {
       const scroller = this.root.querySelector<HTMLElement>('[data-graph-scroll]');
       if (scroller) scroller.scrollLeft = scroller.scrollWidth;
-    }));
+    }), options);
   }
 
   private onSetupChange(target: HTMLInputElement | HTMLSelectElement): void {
@@ -1392,17 +1408,16 @@ export class App {
     const watchOpen = hit('[data-watch]');
     if (watchOpen) return this.select({ kind: 'watch', id: watchOpen.dataset.watch! });
     // 直接接管（PC-07 第二片）：接管、打断这一步、交还总管（先在界面里确认一次）
-    if (hit('[data-watch-takeover]')) return this.controlStage('takeover');
-    if (hit('[data-watch-interrupt]')) return this.controlStage('interrupt');
-    if (hit('[data-watch-handback-confirm]')) return this.controlStage('handback');
+    const stageAction = hit('[data-watch-takeover], [data-watch-interrupt], [data-watch-handback-confirm]');
+    if (stageAction) return this.controlStage(stageAction.hasAttribute('data-watch-takeover') ? 'takeover' : stageAction.hasAttribute('data-watch-interrupt') ? 'interrupt' : 'handback', stageAction.dataset.stageId!, Number(stageAction.dataset.attempt));
     if (hit('[data-watch-resume]')) return this.resumeStage();
     // 工具审批（PC-07 第三片）：允许这一次或拒绝
     const approve = hit('[data-watch-approve]'), deny = hit('[data-watch-deny]');
-    if (approve || deny) return this.decideApproval(approve ? approve.dataset.watchApprove! : deny!.dataset.watchDeny!, approve ? 'allow' : 'deny');
+    if (approve || deny) return this.decideApproval((approve ?? deny)!.dataset.stageId!, approve ? approve.dataset.watchApprove! : deny!.dataset.watchDeny!, approve ? 'allow' : 'deny', Number((approve ?? deny)!.dataset.attempt));
     const handback = hit('[data-watch-handback]'), cancelHandback = hit('[data-watch-handback-cancel]');
     if (handback || cancelHandback) {
-      const stageId = this.selection?.kind === 'watch' ? this.activity.get(this.selection.id)?.data?.stageId : undefined;
-      if (stageId) this.watchControl = { stageId, confirmHandback: Boolean(handback) };
+      const activity = this.selection?.kind === 'watch' ? this.activity.get(this.selection.id)?.data : undefined;
+      if (activity) this.watchControl = { stageId: activity.stageId, attempt: activity.attempt, confirmHandback: Boolean(handback) };
       return this.renderPane();
     }
     const talkOpen = hit('[data-talk]');
@@ -1484,6 +1499,13 @@ export class App {
     }
     const confirmRemove = hit<HTMLButtonElement>('[data-relation-remove-confirm]');
     if (confirmRemove && this.selection?.kind === 'task') return this.removeRelation(this.selection.id, confirmRemove.dataset.relationRemoveConfirm!);
+    // 未收到发布回执：「确认没有派发」先说明后果，再点一次才提交
+    const receiptAction = hit<HTMLButtonElement>('[data-receipt-none], [data-receipt-none-confirm], [data-receipt-none-cancel]');
+    if (receiptAction) {
+      const form = receiptAction.closest<HTMLFormElement>('form[data-release-receipt]')!;
+      if (receiptAction.hasAttribute('data-receipt-none-confirm')) return this.attachReleaseReceipt(form, true);
+      return this.confirmNoRun(form, receiptAction.hasAttribute('data-receipt-none'));
+    }
     const control = hit<HTMLButtonElement>('[data-control]');
     if (control) return this.controlTask(control.dataset.control!, control.closest<HTMLElement>('[data-recovery]')!);
     const act = hit<HTMLButtonElement>('[data-act]');
@@ -1505,6 +1527,7 @@ export class App {
     event.preventDefault();
     if (form.matches('[data-setup-form]')) return this.saveSetup(form);
     if (form.matches('[data-machine-form]')) return this.saveMachine(form);
+    if (form.matches('[data-release-receipt]')) return this.attachReleaseReceipt(form, false);
     if (form.matches('[data-compose]')) return this.publish(form);
     if (form.matches('[data-inspection-form]')) return this.inspectProject(form);
     if (form.matches('[data-discussion-form]')) return this.sendDiscussion(form);
@@ -1512,6 +1535,73 @@ export class App {
     if (form.matches('[data-instruction-form]')) return this.sendInstruction(form);
     if (form.matches('[data-relation-form]')) return this.sendRelation(form);
     if (form.matches('[data-plate]') && form.dataset.plate!.startsWith('clarification:')) return this.decide(form.dataset.plate!, 'answer', form);
+  }
+
+  /**
+   * 「关联原发布运行」表单当前的草稿：先取已记下的，再以表单里的值为准。
+   * @returns 放行板状态的键、草稿；不在看任务时为空
+   */
+  private receiptDraft(form: HTMLFormElement): { key: string; draft: ReceiptDraft } | undefined {
+    const id = this.taskId();
+    if (!id) return;
+    const key = `control:${id}`;
+    const owner = `${form.dataset.releaseReceipt}:${form.dataset.attempt}`;
+    const kept = this.plates.get(key)?.receipt;
+    const draft: ReceiptDraft = { ...(kept?.for === owner ? kept : {}), for: owner, open: true };
+    const runId = form.querySelector<HTMLInputElement>('input[name=runId]')?.value;
+    const note = form.querySelector<HTMLTextAreaElement>('textarea[name=receiptNote]')?.value;
+    if (runId !== undefined) draft.runId = runId;
+    if (note !== undefined) draft.note = note;
+    return { key, draft };
+  }
+
+  /** 回执表单的输入与展开状态随时记下：放行板重画时不冲掉正在填写的内容 */
+  private rememberReceipt(target: HTMLElement): void {
+    const details = target.matches?.('details[data-receipt-details]') ? target as HTMLDetailsElement : undefined;
+    const form = details ? details.querySelector<HTMLFormElement>('form[data-release-receipt]')
+      : (target as HTMLInputElement).name === 'runId' || (target as HTMLInputElement).name === 'receiptNote' ? target.closest?.<HTMLFormElement>('form[data-release-receipt]') : null;
+    const current = form && this.receiptDraft(form);
+    if (!current) return;
+    this.plates.set(current.key, { ...this.plates.get(current.key), receipt: { ...current.draft, open: details ? details.open : true } });
+  }
+
+  /** 「确认没有派发」的第一步（说明后果）与返回；核对说明是必填的 */
+  private confirmNoRun(form: HTMLFormElement, confirm: boolean): void {
+    const current = this.receiptDraft(form);
+    if (!current || current.draft.busy) return;
+    const checked = confirm ? receiptPayload(current.draft, true) : undefined;
+    const error = checked && 'error' in checked ? checked.error : undefined;
+    this.plates.set(current.key, { ...this.plates.get(current.key), receipt: { ...current.draft, confirmNone: confirm && !error, error } });
+    this.renderPlate();
+  }
+
+  /**
+   * 未收到发布回执时提交管理员的核对：关联原运行（none 为 false），或确认这次派发没有产生运行（runId 为 null）。
+   * 成功后清掉草稿，失败把原因写在表单里、保留已填的内容。
+   */
+  private async attachReleaseReceipt(form: HTMLFormElement, none: boolean): Promise<void> {
+    const id = this.taskId();
+    const current = this.receiptDraft(form);
+    if (!id || !current || current.draft.busy) return;
+    // 「确认没有派发」等第二次确认时，回车提交不当作关联运行
+    if (!none && current.draft.confirmNone) return;
+    const { key, draft } = current;
+    const payload = receiptPayload(draft, none);
+    if ('error' in payload) {
+      this.plates.set(key, { ...this.plates.get(key), receipt: { ...draft, error: payload.error } });
+      return this.renderPlate();
+    }
+    this.plates.set(key, { ...this.plates.get(key), receipt: { ...draft, busy: true, error: undefined } });
+    this.renderPlate();
+    try {
+      const detail = await this.client.attachReleaseReceipt(id, { stageId: form.dataset.stageId!, attempt: Number(form.dataset.attempt),
+        operationKey: form.dataset.releaseReceipt!, runId: payload.runId, note: payload.note });
+      this.details.set(id, { ...this.details.get(id), detail });
+      this.plates.set(key, { ...this.plates.get(key), receipt: undefined });
+    } catch (failure) {
+      this.plates.set(key, { ...this.plates.get(key), receipt: { ...draft, busy: false, error: `${none ? '没有记下' : '无法关联'}：${(failure as Error).message}` } });
+    }
+    if (this.taskId() === id) this.renderPlate();
   }
 
   /**
@@ -1658,7 +1748,7 @@ export class App {
     const url = input.value.trim();
     const field = (name: string) => form.querySelector<HTMLInputElement>(`[name=${name}]`)?.value.trim() || undefined;
     const gitlab = isGitlabUrl(url) ? {
-      token: field('gitlabToken'), tokenEnv: field('gitlabTokenEnv'), apiBaseUrl: field('gitlabApiBaseUrl'), caFile: field('gitlabCaFile'),
+      token: field('gitlabToken'), tokenEnv: field('gitlabTokenEnv'), apiBaseUrl: field('gitlabApiBaseUrl') ?? null, caFile: field('gitlabCaFile') ?? null,
       baseBranch: field('baseBranch'), projectId: field('id'),
     } : {};
     try {
@@ -1984,13 +2074,13 @@ export class App {
     const note = form.querySelector<HTMLTextAreaElement>('textarea[name=note]')?.value.trim() || undefined;
     const agentId = form.querySelector<HTMLSelectElement>('select[name=retryAgentId]')?.value || undefined;
     if (action === 'confirm-stop' || action === 'cancel-stop') {
-      this.plates.set(key, { confirmStop: action === 'confirm-stop', note });
+      this.plates.set(key, { confirmStop: action === 'confirm-stop', note, receipt: this.plates.get(key)?.receipt });
       this.renderPlate();
       return;
     }
     if (action !== 'retry' && action !== 'stop') return;
     if ((action === 'retry' && !controls.retry) || (action === 'stop' && (!controls.stop || !this.plates.get(key)?.confirmStop))) return;
-    this.plates.set(key, { busy: true, note, retryAgentId: agentId });
+    this.plates.set(key, { busy: true, note, retryAgentId: agentId, receipt: this.plates.get(key)?.receipt });
     this.renderPlate();
     try {
       const detail = await this.client.controlWorkItem(id, action, { stageId: controls.stageId, attempt: controls.attempt, note, ...(action === 'retry' && agentId ? { agentId } : {}) });
@@ -2004,7 +2094,7 @@ export class App {
       await this.refreshDecisions();
       this.renderPlate();
     } catch (error) {
-      this.plates.set(key, { error: (error as Error).message, note, retryAgentId: agentId });
+      this.plates.set(key, { error: (error as Error).message, note, retryAgentId: agentId, receipt: this.plates.get(key)?.receipt });
       await this.loadDetail(id);
       this.renderPlate();
     }

@@ -30,7 +30,7 @@ test('publish parsing: project by id or name (case-insensitive), single-project 
   assert.equal(parsePublish(`项目：sandbox-a\n${'长'.repeat(300)}`, PROJECTS).title.length, 200);
 });
 
-function setup(t) {
+function setup(t, botOpenId = 'ou_bot') {
   const dir = mkdtempSync(join(tmpdir(), 'feishu-publish-'));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   const { db } = openDatabase(join(dir, 'tc.db'));
@@ -38,9 +38,10 @@ function setup(t) {
   const store = new TaskStore(db, () => Date.parse('2026-10-31T08:00:00Z'));
   const replies = [];
   const logs = [];
-  const inbound = new FeishuInbound({ store, operators: [ME], chatIds: new Set([CHAT]), cardTtlMs: 86_400_000, botOpenId: 'ou_bot',
-    projects: PROJECTS, openBaseUrl: 'http://127.0.0.1:7420/', reply: async (messageId, text) => { replies.push({ messageId, text }); }, log: line => logs.push(line) });
-  return { store, inbound, replies, logs };
+  const options = { store, operators: [ME], chatIds: new Set([CHAT]), cardTtlMs: 86_400_000, botOpenId,
+    projects: PROJECTS, openBaseUrl: 'http://127.0.0.1:7420/', reply: async (messageId, text) => { replies.push({ messageId, text }); }, log: line => logs.push(line) };
+  const inbound = new FeishuInbound(options);
+  return { store, inbound, replies, logs, options };
 }
 
 /** 一条群里 @ 机器人的文字消息 */
@@ -87,6 +88,20 @@ test('the store creates the task and records the message in one transaction', t 
   assert.equal(h.store.publishFromInbound('message:om_x', ME.openId, input, () => '{}'), undefined);
   assert.equal(h.store.listWorkItems().length, 1);
   assert.deepEqual(JSON.parse(h.store.inboundEventResponse('message:om_x')), { id: first.id });
+});
+
+test('while the bot identity is unavailable no group mention publishes; later only the bot mention does', async t => {
+  const h = setup(t, null);
+  const event = message({ text: '项目：sandbox-a\n例行检查' });
+  const colleague = { ...event, message: { ...event.message, message_id: 'om_colleague', mentions: [{ id: { open_id: 'ou_colleague' } }] } };
+  await h.inbound.handleMessage(colleague);
+  await h.inbound.handleMessage(event);
+  assert.equal(h.store.listWorkItems().length, 0);
+  h.options.botOpenId = 'ou_bot';
+  await h.inbound.handleMessage(colleague);
+  await h.inbound.handleMessage(event);
+  assert.equal(h.store.listWorkItems().length, 1);
+  assert.equal(h.replies[0].messageId, event.message.message_id);
 });
 
 test('desktop timeline names the Feishu publisher; desktop-published tasks stay 「手动发布」', () => {

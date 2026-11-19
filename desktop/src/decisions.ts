@@ -77,7 +77,7 @@ function describeGate(gate: GateApproval): { title: string; body: string } {
     const ci = evidence.ci as { state?: string } | undefined;
     const testResult = evidence.test as { status?: string } | null | undefined;
     return {
-      title: `合并审批：PR #${subject.prNumber}（提交 ${short(subject.headSha)}）`,
+      title: `合并审批：PR #${subject.prNumber}${subject.baseBranch ? ` → ${subject.baseBranch}` : ''}（提交 ${short(subject.headSha)}）`,
       body: [`CI：${ci?.state ?? '未知'}`, `测试：${testResult?.status ?? '无'}`, String(subject.prUrl ?? '')].join('\n'),
     };
   }

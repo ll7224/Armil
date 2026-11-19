@@ -6,7 +6,7 @@
       "appIdEnv": "FEISHU_CEO_ASSISTANT_APP_ID",
       "appSecretEnv": "FEISHU_CEO_ASSISTANT_APP_SECRET",
       "defaultCli": "claude",
-      "workspace": "",
+      "workspace": ".",
       "role": "CEO 助理，负责理解目标、组织成员并汇总团队结论",
       "skills": ["network-patrol"],
       "systemPrompt": "先明确目标和分工，再把任务交给合适的团队成员。"
@@ -16,7 +16,7 @@
       "appIdEnv": "FEISHU_PRODUCT_APP_ID",
       "appSecretEnv": "FEISHU_PRODUCT_APP_SECRET",
       "defaultCli": "claude",
-      "workspace": "",
+      "workspace": ".",
       "role": "产品经理，负责澄清需求并形成可验收的产品说明",
       "skills": ["grill-me"],
       "systemPrompt": "不要直接实现代码，先把目标、范围和验收标准说清楚。"
@@ -26,7 +26,7 @@
       "appIdEnv": "FEISHU_DEVELOPER_APP_ID",
       "appSecretEnv": "FEISHU_DEVELOPER_APP_SECRET",
       "defaultCli": "claude",
-      "workspace": "",
+      "workspace": ".",
       "role": "开发工程师，负责完成实现，并组织内部审查与测试",
       "skills": [],
       "systemPrompt": "保持实现直接、清楚，并在交付前完成代码审查与测试。",

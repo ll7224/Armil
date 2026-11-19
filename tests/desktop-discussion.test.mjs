@@ -180,6 +180,7 @@ test('taking over an executing agent: the banner offers takeover, then interrupt
     takeover: { available: true }, input: { available: true, sent: [] } };
   const watching = watchBannerHtml('w1', activity);
   assert.match(watching, /你在旁观 coder 执行研发（第 1 次，进行中）。<button[^>]*data-watch-takeover>接管<\/button>/);
+  assert.match(watching, /data-stage-id="d" data-attempt="1" data-watch-takeover>/, 'takeover carries the attempt it was offered for');
   assert.doesNotMatch(watching, /data-watch-interrupt|data-watch-handback/);
   assert.doesNotMatch(watchBannerHtml('w1', { ...activity, takeover: { available: false, reason: '只支持本机' } }), /data-watch-takeover/, 'no takeover button when the core cannot take over');
 
@@ -190,6 +191,8 @@ test('taking over an executing agent: the banner offers takeover, then interrupt
   assert.doesNotMatch(watchBannerHtml('w1', { ...held, running: false }), /data-watch-interrupt/, 'nothing to interrupt once it stopped running');
   const confirming = watchBannerHtml('w1', held, { confirmHandback: true });
   assert.match(confirming, /交还后它做完手上这一轮就结束这次执行[\s\S]*data-watch-handback-confirm>确认交还[\s\S]*data-watch-handback-cancel>取消/);
+  assert.match(confirming, /data-stage-id="d" data-attempt="1" data-watch-handback-confirm>/, 'the confirmed hand-back carries the attempt');
+  assert.match(banner, /data-stage-id="d" data-attempt="1" data-watch-interrupt>/);
   assert.match(watchBannerHtml('w1', held, { busy: true }), /data-watch-interrupt disabled/);
   assert.match(watchBannerHtml('w1', held, { error: '没有交还：分支历史被<改写>' }), /role="alert">没有交还：分支历史被&lt;改写&gt;/);
   assert.match(watchInputNote(held), /打断这一步.*白名单外的工具会在上面等你批准/);
@@ -226,8 +229,9 @@ test('tool approvals while taken over: a red card per waiting call, answered one
     takeover: { available: true, by: 'admin', at: T(1) }, input: { available: true, sent: [] }, approvals };
   const cards = watchApprovalsHtml(held);
   assert.equal((cards.match(/class="watch-approval"/g) ?? []).length, 1, 'only the waiting call gets a card');
-  assert.match(cards, /coder 想用 Bash[\s\S]*npm install &lt;left-pad&gt;[\s\S]*class="btn-grease" data-watch-approve="r1">允许这一次[\s\S]*data-watch-deny="r1">拒绝/);
+  assert.match(cards, /coder 想用 Bash[\s\S]*npm install &lt;left-pad&gt;[\s\S]*class="btn-grease"[^>]*data-watch-approve="r1">允许这一次[\s\S]*data-watch-deny="r1">拒绝/);
   assert.match(watchApprovalsHtml(held, { busy: true }), /data-watch-approve="r1" disabled/);
+  assert.match(cards, /data-stage-id="d" data-attempt="1" data-watch-approve="r1"/);
   assert.equal(watchApprovalsHtml({ ...held, takeover: { available: true } }), '', 'no cards unless you hold the takeover');
   const log = watchLogHtml(held);
   assert.match(log, /已打断<\/span><span class="watch-label">你打断了这一步/);
@@ -269,4 +273,51 @@ test('resuming a blocked attempt: the banner offers to continue its session, a r
     ['你', '要求接着第 1 次执行的会话重新执行，开始后直接接管'],
     ['你', '接着第 1 次的会话开始研发第 2 次执行，直接接管，总管只旁观'],
   ]);
+});
+
+test('takeover, hand-back and approvals send the attempt to the core as ?attempt=', async t => {
+  const { CoreClient } = await import('../desktop/src/api.ts');
+  const urls = [];
+  const fetch = globalThis.fetch;
+  globalThis.fetch = async (url, init) => { urls.push([init.method, url]); return new Response('{}', { status: 200 }); };
+  t.after(() => { globalThis.fetch = fetch; });
+  const client = new CoreClient('http://core', 'tok');
+  await client.stageTakeover('s/1', 'takeover', 2);
+  await client.stageTakeover('s/1', 'handback', 2);
+  await client.decideStageApproval('s/1', 'r1', 'allow', 2);
+  assert.deepEqual(urls, [
+    ['POST', 'http://core/api/v1/stages/s%2F1/takeover?attempt=2'],
+    ['POST', 'http://core/api/v1/stages/s%2F1/handback?attempt=2'],
+    ['POST', 'http://core/api/v1/stages/s%2F1/approvals/r1?attempt=2'],
+  ]);
+});
+
+test('an action refused because the attempt moved on explains itself once on the new attempt, without stale controls', async () => {
+  const { App } = await import('../desktop/src/ui/app.ts');
+  const { carryWatchFailure, watchBannerHtml } = await import('../desktop/src/ui/activity.ts');
+  const activity = attempt => ({ stageId: 'd', stageKey: 'develop', attempt, agentId: 'coder', engine: 'claude-code', running: false, steps: [],
+    takeover: { available: false, reason: '这次执行已经结束' }, input: { available: false, sent: [] } });
+  let current = activity(2);
+  const app = Object.create(App.prototype);
+  Object.assign(app, {
+    selection: { kind: 'watch', id: 'w1' }, activity: new Map([['w1', { data: activity(1) }]]), details: new Map(),
+    board: { items: new Map([['w1', { id: 'w1', stages: [{ id: 'd', seq: 0, stageKey: 'develop', agentId: 'coder', attempts: 2, status: 'claimed' }] }]]) },
+    client: {
+      stageTakeover: async () => { throw new Error('执行尝试已过期'); },
+      stageActivity: async () => current,
+    },
+    renderPane() {},
+  });
+  // 交还已点过确认：失败后不该在新的那次上留下「等确认交还」
+  app.watchControl = { stageId: 'd', attempt: 1, confirmHandback: true };
+  await app.controlStage('handback', 'd', 1);
+  assert.deepEqual(app.watchControl, { stageId: 'd', attempt: 2, error: '没有交还：执行尝试已过期。执行尝试已变化：第 1 次已结束，现在是第 2 次，请重新操作。' });
+  assert.match(watchBannerHtml('w1', current, app.watchControl), /role="alert">没有交还：执行尝试已过期。执行尝试已变化：第 1 次已结束，现在是第 2 次/);
+  // 只带一次：之后又换了一次执行时不再沿用
+  current = activity(3);
+  await app.loadActivity('w1');
+  assert.equal(app.watchControl.attempt, 2, 'the carried reason stays with attempt 2; rendering filters it out for attempt 3');
+  // 失败时执行没变：原因照旧留在这次上
+  assert.deepEqual(carryWatchFailure({ stageId: 'd', attempt: 3, error: '没有接管：x' }, activity(3)), { stageId: 'd', attempt: 3, error: '没有接管：x' });
+  assert.match(carryWatchFailure({ stageId: 'old', attempt: 1, error: '没有打断：x' }, activity(1)).error, /执行已换到研发第 1 次，请重新操作/);
 });

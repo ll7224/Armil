@@ -59,6 +59,17 @@ test('the live Claude Code command stays in dontAsk and only adds the stdio perm
   assert.ok(!workerCommand(agent, '提示词', worker, 'http://x').includes('--permission-prompt-tool'), 'the one-shot command is unchanged');
 });
 
+/** 等条件成立：执行器启动容器前要准备 worktree、落盘记录，完整测试并发时固定等待不够（最多 5 秒） */
+async function until(fn, what = '条件') {
+  const deadline = Date.now() + 5000;
+  for (;;) {
+    const value = fn();
+    if (value) return value;
+    if (Date.now() > deadline) throw new Error(`等不到：${what}`);
+    await new Promise(resolve => setTimeout(resolve, 10));
+  }
+}
+
 function fakeDocker() {
   const runs = [];
   const proc = Object.assign(new EventEmitter(), { stdout: new PassThrough(), stderr: new PassThrough(), kill() {} });
@@ -66,7 +77,7 @@ function fakeDocker() {
     runs, proc,
     remove: async () => {}, kill: async () => {},
     runDetached: async spec => { runs.push(spec); return 'container'; },
-    followLogs: () => proc,
+    followLogs() { this.followed = true; return proc; },
     wait: async () => 0,
     finish() { proc.stdout.end(); proc.stderr.end(); setImmediate(() => proc.emit('close')); },
   };
@@ -77,17 +88,17 @@ async function runLive(t) {
   t.after(() => rmSync(dataDir, { recursive: true, force: true }));
   const docker = fakeDocker();
   const workspaces = {
-    prepare: async () => ({ worktree: join(dataDir, 'wt'), mirror: join(dataDir, 'mirror'), branch: 'agent-os/w1', baseCommit: 'base1234' }),
-    commitsSince: async () => [], hasUncommittedChanges: async () => false, modifiedFiles: async () => [],
-    baseline: async () => ({ head: 'h', containsBase: true }),
+    prepareWorker: async () => ({ worktree: join(dataDir, 'wt'), mirror: join(dataDir, 'mirror'), branch: 'agent-os/w1', baseCommit: 'base1234' }),
+    inspectWorker: async () => ({ commits: [], dirty: false, modified: [], head: 'h', containsBase: true }),
   };
   const executor = new DockerStageExecutor({ dataDir, worker, docker, workspaces });
   const stage = { id: 'st1', workItemId: 'w1', seq: 0, stageKey: 'develop', capability: 'develop', status: 'claimed', attempts: 1, agentId: 'coder' };
   const running = executor.run({ workItem: { id: 'w1', projectId: 'p', template: 'development', title: 't', goal: 'g' }, stage, agent,
     project: { id: 'p', workspaceDir: dataDir }, signal: new AbortController().signal,
     modelAccess: { token: ['attempt', 'token', 'st1'].join('-'), anthropicBaseUrl: 'http://127.0.0.1:7421/anthropic', openaiBaseUrl: 'http://127.0.0.1:7421/openai/v1' } });
-  await new Promise(resolve => setTimeout(resolve, 30));
-  const control = docker.runs[0].mounts.find(m => m.container === CONTROL_MOUNT).host;
+  // 等执行器启动容器并开始跟随日志：之后推送的日志行才会被处理
+  await until(() => docker.followed, '启动容器并跟随日志');
+  const control = docker.runs[0].mounts.find(m => m.container === `${CONTROL_MOUNT}/inbox`).host.replace(/\/inbox$/, '');
   const emit = async text => { docker.proc.stdout.write(`${text}\n`); await new Promise(resolve => setTimeout(resolve, 20)); };
   return { executor, stage, running, docker, control, emit };
 }
@@ -165,13 +176,18 @@ test('HTTP: approvals need the takeover, accept only allow / deny, and record th
   t.after(() => new Promise(resolve => server.close(resolve)));
   const base = `http://127.0.0.1:${server.address().port}/api/v1/stages/${develop.id}`;
   const headers = { authorization: `Bearer ${token}`, 'content-type': 'application/json' };
-  const decide = async (body, id = REQ) => { const res = await fetch(`${base}/approvals/${id}`, { method: 'POST', headers, body: JSON.stringify(body) }); return { status: res.status, body: await res.json() }; };
+  const decide = async (body, id = REQ, attempt = 1) => { const res = await fetch(`${base}/approvals/${id}?attempt=${attempt}`, { method: 'POST', headers, body: JSON.stringify(body) }); return { status: res.status, body: await res.json() }; };
 
   const before = await decide({ decision: 'allow' });
   assert.equal(before.status, 409);
   assert.match(before.body.error, /只有接管之后才能审批/);
   store.takeOver(develop.id, 1, 'admin');
   assert.equal((await decide({ decision: 'always' })).status, 400, 'there is no "always allow"');
+  // 尝试号过期：409，请求仍在等，不调用执行器
+  const stale = await decide({ decision: 'allow' }, REQ, 2);
+  assert.equal(stale.status, 409);
+  assert.match(stale.body.error, /执行尝试已变化/);
+  assert.equal(approvals[0].status, 'pending', 'a stale decision is not applied');
   const allowed = await decide({ decision: 'allow' });
   assert.equal(allowed.status, 202);
   assert.equal(allowed.body.approval.status, 'allowed');

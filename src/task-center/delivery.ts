@@ -60,7 +60,7 @@ export class DeliveryExecutor implements StageExecutor {
     return withCodeHostAttention(() => this.execute(execution));
   }
 
-  private async execute({ workItem, stage, project }: StageExecution): Promise<StageResult> {
+  private async execute({ workItem, stage, project, signal }: StageExecution): Promise<StageResult> {
     const { store, workspaces, codeHost } = this.options;
     if (!project.repository) return { output: '', needsAttention: `项目 ${project.id} 未配置 repository（代码仓库），无法交付` };
     const repo = repoRefOf(project.repository);
@@ -74,9 +74,23 @@ export class DeliveryExecutor implements StageExecutor {
 
     // 交付检查：已批准过的发现不再拦截
     const approved = new Set(store.listEscalations({ stageId: stage.id, status: 'approved' })
-      .filter(escalation => escalation.kind === 'delivery')
-      .map(escalation => escalation.subject));
-    const findings = checkDelivery(await workspaces.changedFiles(range), await workspaces.addedLines(range), rulesOf(project), approved);
+      .filter(e => e.kind === 'delivery').map(e => JSON.stringify([e.subject, e.detail])));
+    const targetBranch = project.repository.baseBranch;
+    const remoteBase = await codeHost.branchHead(repo, targetBranch);
+    if (remoteBase && !await workspaces.hasCommit(range.mirror, remoteBase)) {
+      await codeHost.fetchBranchObjects(repo, range.mirror, targetBranch);
+      if (!await workspaces.hasCommit(range.mirror, remoteBase)) return { output: '', needsAttention: `未能固定远端目标 ${targetBranch} 的基线，请重试交付` };
+    }
+    const observed = new Map<string, { detail: string; commits: string[] }>();
+    for await (const step of workspaces.outgoingChanges(range, remoteBase)) {
+      for (const finding of checkDelivery(step.files, step.lines, rulesOf(project))) {
+        const entry = observed.get(finding.subject) ?? { detail: finding.detail, commits: [] };
+        entry.commits.push(step.head);
+        observed.set(finding.subject, entry);
+      }
+    }
+    const findings = [...observed].map(([subject, entry]) => ({ subject, detail: `${entry.detail}\n提交：${entry.commits.join('、')}` }))
+      .filter(finding => !approved.has(JSON.stringify([finding.subject, finding.detail])));
     if (findings.length > 0) {
       for (const finding of findings) {
         store.openEscalation({
@@ -91,8 +105,12 @@ export class DeliveryExecutor implements StageExecutor {
     const pushKey = operationKey(workItem, stage, 'push');
     if (await codeHost.branchHead(repo, range.branch) !== range.head) {
       assertCurrentAttempt(store, stage);
+      signal?.throwIfAborted();
+      if (await codeHost.branchHead(repo, targetBranch) !== remoteBase) return { output: '', needsAttention: `目标分支 ${targetBranch} 已变化，请重试交付` };
+      assertCurrentAttempt(store, stage);
+      signal?.throwIfAborted();
       store.recordOperation({ key: pushKey, workItemId: workItem.id, kind: 'push', status: 'pending', result: { headSha: range.head } });
-      await codeHost.pushBranch(repo, range.mirror, range.branch);
+      await codeHost.pushBranch(repo, range.mirror, range.branch, range.head);
     }
     store.recordOperation({ key: pushKey, workItemId: workItem.id, kind: 'push', status: 'done', result: { headSha: range.head } });
     // 本次已核对远端并完成推送：先前被中断的尝试遗留的待确认记录随之了结
@@ -104,7 +122,7 @@ export class DeliveryExecutor implements StageExecutor {
     const content = { title: workItem.title, body: pullRequestBody(workItem, commits) };
     assertCurrentAttempt(store, stage);
     store.recordOperation({ key: prKey, workItemId: workItem.id, kind: 'pull_request', status: 'pending' });
-    const existing = await codeHost.findOpenPullRequest(repo, range.branch);
+    const existing = await codeHost.findOpenPullRequest(repo, range.branch, project.repository.baseBranch);
     assertCurrentAttempt(store, stage);
     const pr = existing
       ? await codeHost.updatePullRequest(repo, existing.number, content)

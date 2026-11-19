@@ -14,6 +14,7 @@ import { UsageLedger } from './usage-ledger.js';
 import { UsageAlerts } from './usage-alerts.js';
 import { DirectStageExecutor } from './classifier.js';
 import { DockerCli } from './docker.js';
+import { dockerGitReader } from './worker-git.js';
 import { CodeHostRouter, githubCodeHostFromEnv } from './code-host.js';
 import { gitlabHostsFromConfig } from './gitlab-host.js';
 import { GitLabTokenAlerts } from './gitlab-token-alerts.js';
@@ -59,7 +60,7 @@ const config = await loadTaskCenterConfig(configPath);
 const modelEnv = modelEnvironment(config);
 const configAtStart = setupRevision(configPath, readSetupOverlay(config.dataDir));
 
-const { db, backupPath } = openDatabase(join(config.dataDir, 'task-center.db'));
+const { db, backupPath } = openDatabase(join(config.dataDir, 'task-center.db'), { leaseMs: config.leaseMs });
 if (backupPath) console.log(`[task-center] 迁移前已备份数据库: ${backupPath}`);
 
 /** 本次进程的核心实例 id；每次启动都不同，用于区分认领持有者 */
@@ -123,8 +124,8 @@ for (const project of sources.managed) {
     error => console.error(`[task-center] 项目 ${project.id} 的仓库同步失败：${(error as Error).message}`),
   );
 }
-/** Worker 与交付共用同一套镜像仓库与 worktree */
-const workspaces = new GitWorkspaces(config.dataDir, projectId => sources.refresh(projectId));
+/** 核心独占项目镜像，Worker 提交经隔离读取得到。 */
+const workspaces = new GitWorkspaces(config.dataDir, projectId => sources.refresh(projectId), dockerGitReader(docker, config.worker.image));
 remote = config.executor === 'docker' && config.workerEntry
   ? new RemoteStageExecutor({ dataDir: config.dataDir, worker: config.worker, workspaces, store, machines, leaseMs: config.leaseMs })
   : undefined;
@@ -218,6 +219,7 @@ const server = createTaskCenterServer({
   setup,
   connectionDiagnostics,
   controls: scheduler,
+  releaseRecovery: coreSteps.release,
   discussion, coordination, policies,
   syncIssues: projectId => intake.syncProject(projectId),
   corsOrigins: config.listen.corsOrigins,

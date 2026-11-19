@@ -1,11 +1,12 @@
 /** 桌面接入：配置保存为核心主机的受限覆盖文件，变更在核心重启后生效。 */
+import { secureGitlabEndpoint } from './config.js';
 import { readFileSync } from 'node:fs';
 import { randomUUID } from 'node:crypto';
 import { resolve } from 'node:path';
 import { z } from 'zod/v4';
 import type { TaskStore } from './store.js';
 import type { CodeHost, RepoRef } from './code-host.js';
-import { MODEL_PROVIDERS, UPSTREAM_AUTH_MODES, ModelConnectionSchema, managedSourcePath, parseTaskCenterConfig, type ModelConnection, type TaskCenterConfig } from './config.js';
+import { DEFAULT_PROVIDER_BASE_URLS, MODEL_PROVIDERS, UPSTREAM_AUTH_MODES, ModelConnectionSchema, managedSourcePath, parseTaskCenterConfig, type ModelConnection, type ModelProvider, type TaskCenterConfig } from './config.js';
 import { managedGitlabTokenEnv, managedKeyEnv, mergeSetupOverlay, readSetupOverlay, setupRevision, writeSetupOverlay, type SetupOverlay } from './setup-overrides.js';
 import { GitLabCodeHost } from './gitlab-host.js';
 
@@ -57,6 +58,51 @@ function withoutRetired<T extends SetupChange | ConnectionDraft>(change: T): T {
 }
 
 export class SetupError extends Error { constructor(readonly status: number, message: string) { super(message); } }
+
+/** 模型凭证的去向：厂商 + 上游地址（缺省为官方地址，忽略末尾斜杠） */
+const modelDestination = (provider: ModelProvider, baseUrl: string | null | undefined) =>
+  `model:${provider}:${(baseUrl ?? DEFAULT_PROVIDER_BASE_URLS[provider]).replace(/\/+$/, '')}`;
+/** GitLab 令牌的去向：规范化后的接口地址 */
+const gitlabDestination = (repository: { host?: string; apiBaseUrl?: string }) =>
+  `gitlab:${new URL(repository.apiBaseUrl ?? `https://${repository.host ?? 'gitlab.com'}/api/v4`).href}`;
+/** GitHub App 与飞书应用的凭证不交给任何桌面填写的地址 */
+const NO_DESTINATION = 'reserved';
+
+/**
+ * 核心已在使用的凭证环境变量名及各自的去向。`skip` 是正在编辑的连接或项目，它自己的引用不计入，
+ * 管理员可以把这条连接或这个项目独有的凭证改发到新地址。
+ */
+function credentialUses(config: TaskCenterConfig, skip: { connectionId?: string; projectId?: string }): Map<string, Set<string>> {
+  const uses = new Map<string, Set<string>>();
+  const add = (env: string | undefined, destination: string) => {
+    if (!env) return;
+    if (!uses.has(env)) uses.set(env, new Set());
+    uses.get(env)!.add(destination);
+  };
+  for (const connection of config.connections) {
+    if (connection.id !== skip.connectionId) add(connection.apiKeyEnv, modelDestination(connection.provider, connection.baseUrl));
+  }
+  for (const project of config.projects) {
+    for (const provider of MODEL_PROVIDERS) add(project.models[provider]?.apiKeyEnv, modelDestination(provider, project.models[provider]?.baseUrl));
+    if (project.id !== skip.projectId && project.repository?.platform === 'gitlab') add(project.repository.tokenEnv, gitlabDestination(project.repository));
+  }
+  add(config.github.appIdEnv, NO_DESTINATION);
+  add(config.github.privateKeyPathEnv, NO_DESTINATION);
+  const feishu = config.channels.feishu;
+  for (const env of [feishu?.appIdEnv ?? 'TASK_CENTER_FEISHU_APP_ID', feishu?.appSecretEnv ?? 'TASK_CENTER_FEISHU_APP_SECRET']) add(env, NO_DESTINATION);
+  return uses;
+}
+
+/**
+ * 桌面引用的环境变量只能发往它在配置里已有的去向：别处在用、去向不同的凭证，
+ * 以及 GitHub App、飞书应用的凭证，都不能借给这里填写的地址。
+ */
+function assertCredentialDestination(config: TaskCenterConfig, env: string, destination: string, skip: { connectionId?: string; projectId?: string }): void {
+  const destinations = credentialUses(config, skip).get(env);
+  if (destinations && (!destinations.has(destination) || destinations.has(NO_DESTINATION))) {
+    throw new SetupError(400, `环境变量 ${env} 已是核心其他用途的凭证，不能发往这个地址；请直接填写 Key 或令牌，或在核心主机上为它单独设置一个环境变量`);
+  }
+}
 
 /** 仓库条目：GitHub 去掉 GitLab 专用字段；GitLab 合入令牌与实例字段，值为 null / undefined 的字段（被清除的）直接去掉 */
 function githubOrGitlab(repository: Record<string, unknown>, gitlab: Record<string, unknown> | undefined): Record<string, unknown> {
@@ -159,6 +205,7 @@ export class SetupService {
     }
     if (!input.apiKey && !input.connection.apiKeyEnv && old && (old.provider !== parsed.data.provider || (old.baseUrl ?? '') !== (parsed.data.baseUrl ?? '')))
       throw new SetupError(400, '厂商或地址已变更，请重新填写 Key 或显式引用环境变量后检测');
+    if (!input.apiKey) assertCredentialDestination(config, apiKeyEnv, modelDestination(parsed.data.provider, parsed.data.baseUrl), { connectionId: old?.id });
     const apiKey = input.apiKey ?? overlay.secrets[apiKeyEnv] ?? this.env[apiKeyEnv];
     if (!apiKey) throw new SetupError(400, '请填写 API Key，或确认核心环境变量已设置');
     if (!SetupKeySchema.safeParse(apiKey).success) throw new SetupError(400, 'Key 格式无效，请检查核心环境变量或输入');
@@ -215,6 +262,10 @@ export class SetupService {
         next.secrets[apiKeyEnv] = change.apiKey;
       }
       if (!apiKeyEnv) throw new SetupError(400, '请填写 API Key 或核心主机上的环境变量名');
+      if (!change.apiKey) {
+        const baseUrl = change.connection.baseUrl === undefined ? old?.baseUrl : change.connection.baseUrl;
+        assertCredentialDestination(config, apiKeyEnv, modelDestination(change.connection.provider, baseUrl), { connectionId });
+      }
       const previousManaged = old?.apiKeyEnv && overlay.secrets[old.apiKeyEnv] !== undefined ? old.apiKeyEnv : undefined;
       if (previousManaged && previousManaged !== apiKeyEnv) {
         const shared = config.connections.some(connection => connection.id !== old?.id && connection.apiKeyEnv === previousManaged)
@@ -262,16 +313,24 @@ export class SetupService {
       }
       if (change.project.issuesEnabled && !repo) throw new SetupError(400, '启用 Issue 收录前请先配置仓库');
       if (change.project.issuesEnabled && repo?.platform === 'gitlab') throw new SetupError(400, 'GitLab Issue 收录尚未支持（见 #102）');
+      const destination = repo?.platform === 'gitlab' ? this.checkGitlabDestination(repo.host!, change.project.gitlabApiBaseUrl, old?.repository,
+        change.project.gitlabToken, change.project.gitlabTokenEnv, change.project.gitlabCaFile) : undefined;
       const gitlab = repo?.platform === 'gitlab' ? this.gitlabFields(change.project, old?.repository, next, overlay) : undefined;
+      if (destination && !change.project.gitlabToken) {
+        assertCredentialDestination(config, String(gitlab!.tokenEnv), gitlabDestination(destination), { projectId: change.project.id });
+      }
       next.disabledIssues ??= {};
       if (change.project.issuesEnabled === false && old?.issues) next.disabledIssues[old.id] = old.issues;
       const issues = change.project.issuesEnabled === undefined ? old?.issues ?? (overlay.projects.find(item => item.id === change.project.id)?.issues === null ? null : undefined)
         : change.project.issuesEnabled ? old?.issues ?? next.disabledIssues[change.project.id] ?? {} : null;
       if (change.project.issuesEnabled) delete next.disabledIssues[change.project.id];
       const { managedSource: _managed, ...previous } = old ?? {};
+      const baseBranch = change.project.baseBranch;
+      // 代办合并的前提是平台已保护这个仓库的目标分支；不随桌面上的仓库或目标变更继承。
+      const manualMerge = !repoChanged && old?.repository?.baseBranch === baseBranch ? old.repository.manualMerge : true;
       // workspaceDir 为 null 时覆盖层会清除原配置文件里的路径，项目改为自动克隆
       const entry = { ...(old ? previous : {}), id: change.project.id, name: change.project.name, workspaceDir: workspaceDir ?? null,
-        repository: repo ? githubOrGitlab({ ...old?.repository, ...repo, baseBranch: change.project.baseBranch }, gitlab) : null,
+        repository: repo ? githubOrGitlab({ ...old?.repository, ...repo, baseBranch, manualMerge }, gitlab) : null,
         ...(issues === undefined ? {} : { issues }) };
       next.projects = next.projects.filter(item => item.id !== entry.id);
       next.projects.push(entry);
@@ -289,8 +348,23 @@ export class SetupService {
    * GitLab 项目的令牌与实例字段（D23）：直接填写的令牌保存为托管密钥（只用于该项目），
    * 否则用填写的环境变量名，都没填时沿用已配置的令牌；三者都没有时报错。
    */
+  private checkGitlabDestination(host: string, prefix: string | null | undefined, prior: TaskCenterConfig['projects'][number]['repository'], token?: string, env?: string, ca?: string | null) {
+    const priorHost = prior?.platform === 'gitlab' ? (prior.host ?? 'gitlab.com').toLowerCase() : undefined;
+    const sameHost = priorHost === host;
+    const api = prefix === null ? undefined : prefix ?? (sameHost ? prior?.apiBaseUrl : undefined);
+    const value = api ?? `https://${host}/api/v4`;
+    if (!secureGitlabEndpoint(value)) throw new SetupError(400, 'GitLab 接口地址需要 HTTPS');
+    const endpoint = new URL(value);
+    const sameDestination = sameHost && endpoint.href === new URL(prior!.apiBaseUrl ?? `https://${priorHost}/api/v4`).href
+      && (ca === undefined || (ca ?? undefined) === prior!.caFile);
+    if (priorHost && !sameDestination && !token && (!env || env === prior?.tokenEnv))
+      throw new SetupError(400, 'GitLab 目的地或 CA 已改变，请重新填写令牌或选择新环境变量');
+    return { apiBaseUrl: endpoint.href, caFile: ca === null ? undefined : ca ?? (sameHost ? prior?.caFile : undefined), sameDestination };
+  }
+
   private gitlabFields(project: SetupChange & { kind: 'project' } extends { project: infer P } ? P : never, old: TaskCenterConfig['projects'][number]['repository'],
     next: SetupOverlay, overlay: SetupOverlay): Record<string, unknown> {
+    if (old?.platform !== 'gitlab' || (old.host ?? 'gitlab.com').toLowerCase() !== parseRepository(project.repositoryUrl!).host) old = undefined;
     const managed = managedGitlabTokenEnv(project.id);
     let tokenEnv = project.gitlabTokenEnv ?? (old?.platform === 'gitlab' ? old.tokenEnv : undefined);
     if (project.gitlabToken) {
@@ -313,18 +387,26 @@ export class SetupService {
    * 「检查访问」：GitHub 仓库检查 GitHub App 能否访问；GitLab 项目用表单里的令牌（或已配置的令牌）
    * 核对令牌有效、角色为 Maintainer、权限范围、目标分支，并给出到期日（D23）。令牌不回显。
    */
-  async checkRepository(url: string, gitlab: { token?: string; tokenEnv?: string; apiBaseUrl?: string; caFile?: string; baseBranch?: string; projectId?: string } = {}): Promise<{ ok: boolean; message: string; expiresAt?: string }> {
+  async checkRepository(url: string, gitlab: { token?: string; tokenEnv?: string; apiBaseUrl?: string | null; caFile?: string | null; baseBranch?: string; projectId?: string } = {}): Promise<{ ok: boolean; message: string; expiresAt?: string }> {
     const repo = parseRepository(url);
     if (repo.platform === 'gitlab') {
       const configured = gitlab.projectId ? this.current().config.projects.find(project => project.id === gitlab.projectId)?.repository : undefined;
-      const tokenEnv = gitlab.tokenEnv ?? (configured?.platform === 'gitlab' ? configured.tokenEnv : undefined);
+      let target: ReturnType<SetupService['checkGitlabDestination']>;
+      try { target = this.checkGitlabDestination(repo.host!, gitlab.apiBaseUrl, configured, gitlab.token, gitlab.tokenEnv, gitlab.caFile); }
+      catch (error) { return { ok: false, message: (error as Error).message }; }
+      const tokenEnv = gitlab.tokenEnv ?? (target.sameDestination ? configured?.tokenEnv : undefined);
+      if (!gitlab.token && tokenEnv) {
+        try { assertCredentialDestination(this.current().config, tokenEnv, gitlabDestination(target), { projectId: gitlab.projectId }); }
+        catch (error) { return { ok: false, message: (error as Error).message }; }
+      }
       const secrets = readSetupOverlay(this.active.dataDir).secrets;
-      const token = gitlab.token ?? (tokenEnv ? secrets[tokenEnv] ?? this.env[tokenEnv] : undefined);
+      const managed = target.sameDestination && tokenEnv === configured?.tokenEnv && gitlab.projectId && tokenEnv === managedGitlabTokenEnv(gitlab.projectId);
+      const token = gitlab.token ?? (tokenEnv ? (managed ? secrets[tokenEnv] : undefined) ?? this.env[tokenEnv] : undefined);
       if (!token) return { ok: false, message: '请填写 GitLab 项目访问令牌，或核心主机上已设置的环境变量名' };
       try {
         const host = new GitLabCodeHost({ host: repo.host!, token, dataDir: this.active.dataDir,
-          ...(gitlab.apiBaseUrl ?? configured?.apiBaseUrl ? { apiBaseUrl: gitlab.apiBaseUrl ?? configured!.apiBaseUrl! } : {}),
-          ...(gitlab.caFile ?? configured?.caFile ? { caFile: resolve(gitlab.caFile ?? configured!.caFile!) } : {}) });
+          apiBaseUrl: target.apiBaseUrl,
+          ...(target.caFile ? { caFile: resolve(target.caFile) } : {}) });
         return await host.inspectAccess(repo, gitlab.baseBranch ?? configured?.baseBranch ?? 'main');
       } catch (error) {
         return { ok: false, message: `无法检查 GitLab 项目：${(error as Error).message}` };

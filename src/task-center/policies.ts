@@ -259,7 +259,7 @@ export class PolicyEngine {
       [evidence.test?.status === 'completed', '测试阶段通过'],
       [!evidence.mergeError, '没有被平台拒绝过合并'],
       [!this.deps.store.listEscalations({ workItemId: gate.workItemId }).some(e => e.kind === 'delivery'), '交付检查没有需要批准的发现（只改允许路径、没有受保护文件、敏感文件或疑似密钥）'],
-      [Boolean(diff && !diff.binary && diff.headSha === gate.objectVersion && typeof diff.lines === 'number' && diff.lines <= LOW_RISK_LINES),
+      [Boolean(diff && !diff.binary && diff.headSha === gate.subject.headSha && typeof diff.lines === 'number' && diff.lines <= LOW_RISK_LINES),
         diff?.lines !== undefined ? `改动 ${diff.lines} 行（${diff.files ?? 0} 个文件），不超过 ${LOW_RISK_LINES} 行` : `改动不超过 ${LOW_RISK_LINES} 行`],
     ];
     const failed = checks.find(([ok]) => !ok);

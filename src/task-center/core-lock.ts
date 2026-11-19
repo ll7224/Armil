@@ -47,14 +47,17 @@ export class CoreLock {
     private readonly startedAt: (pid: number) => string | undefined = processStartedAt,
   ) {}
 
+  assertAvailable(): LockRow | undefined {
+    const row = this.db.prepare('SELECT * FROM core_lock WHERE id = 1').get() as LockRow | undefined;
+    if (row && row.owner !== this.owner && this.heldByLiveCore(row)) throw new Error(`另一个任务中心核心正在使用该数据库（${row.hostname} pid ${row.pid}），请先停止它`);
+    return row;
+  }
+
   /** 获取锁：另一个存活的核心持有时抛错；接管了旧持有者时返回其 id */
   acquire(): { previousOwner?: string } {
     this.db.exec('BEGIN IMMEDIATE');
     try {
-      const held = this.db.prepare('SELECT * FROM core_lock WHERE id = 1').get() as LockRow | undefined;
-      if (held && held.owner !== this.owner && this.heldByLiveCore(held)) {
-        throw new Error(`另一个任务中心核心正在使用该数据库（${held.hostname} pid ${held.pid}），请先停止它`);
-      }
+      const held = this.assertAvailable();
       this.db.prepare(`
         INSERT INTO core_lock (id, owner, pid, process_started, hostname, heartbeat_at) VALUES (1, ?, ?, ?, ?, ?)
         ON CONFLICT (id) DO UPDATE SET owner = excluded.owner, pid = excluded.pid, process_started = excluded.process_started,

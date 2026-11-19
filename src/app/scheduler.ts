@@ -137,15 +137,21 @@ export class Scheduler {
     const delayMs = this.nextRunDelay(task);
     if (delayMs === undefined) return;
     const updated = this.options.scheduleStore.update(task.id, {
-      nextRunAt: new Date(Date.now() + delayMs).toISOString(),
+      nextRunAt: new Date((this.options.now?.().getTime() ?? Date.now()) + delayMs).toISOString(),
     });
     if (!updated) return;
-    const timer = setTimeout(() => {
-      this.timers.delete(task.id);
-      void this.onDue(updated);
-    }, delayMs);
-    timer.unref?.();
-    this.timers.set(task.id, timer);
+    const due = Date.parse(updated.nextRunAt!);
+    const arm = () => {
+      const remaining = due - (this.options.now?.().getTime() ?? Date.now());
+      const timer = setTimeout(() => {
+        if ((this.options.now?.().getTime() ?? Date.now()) < due) { arm(); return; }
+        this.timers.delete(task.id);
+        void this.onDue(updated);
+      }, Math.min(2_147_483_647, Math.max(0, remaining)));
+      timer.unref?.();
+      this.timers.set(task.id, timer);
+    };
+    arm();
   }
 
   private nextRunDelay(task: ScheduledTask): number | undefined {

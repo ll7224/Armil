@@ -35,6 +35,7 @@ import { DockerCli, type RunSpec } from '../../src/task-center/docker.js';
 import { ensureGateway } from '../../src/task-center/gateway.js';
 import { DockerStageExecutor, readStageLog, stageLogPath } from '../../src/task-center/docker-executor.js';
 import { GitWorkspaces, workItemBaseRef, workItemBranch } from '../../src/task-center/git-workspace.js';
+import { dockerGitReader } from '../../src/task-center/worker-git.js';
 import { RoutingExecutor } from '../../src/task-center/executor.js';
 import { DirectStageExecutor } from '../../src/task-center/classifier.js';
 import { ProductFlowExecutor } from '../../src/task-center/product.js';
@@ -127,7 +128,7 @@ try {
   const reason = await ensureGateway(docker, { worker, modelProxy: { ...config.modelProxy, port: modelPort }, egressProxy: { ...config.egressProxy, port: egressPort } });
   if (reason) throw new Error(reason);
   const modelAccess = { registry, anthropicBaseUrl: `http://127.0.0.1:${modelPort}/anthropic`, openaiBaseUrl: `http://127.0.0.1:${modelPort}/openai/v1` };
-  const workspaces = new GitWorkspaces(dataDir);
+  const workspaces = new GitWorkspaces(dataDir, undefined, dockerGitReader(docker, worker.image));
   const cli = new DockerStageExecutor({ dataDir, worker, docker: new AcceptanceDocker(), workspaces });
   // 交付阶段到此为止：停在待人处理，不发起任何外部操作
   const holdDelivery = { run: async () => ({ output: '', needsAttention: 'PC-07 验收到研发为止，不交付' }), inspectInterrupted: async () => ({ kind: 'restart' as const }) };
@@ -171,7 +172,7 @@ try {
   async function service() {
     if (!store.getStageTask(stageId)?.takeover) return;
     for (const pending of ((await activity()).approvals ?? []).filter((a: { status: string; detail: string }) => a.status === 'pending' && !a.detail.includes('pc07-'))) {
-      const answered = await call(`/stages/${stageId}/approvals/${pending.id}`, { method: 'POST', body: { decision: autoDecision } });
+      const answered = await call(`/stages/${stageId}/approvals/${pending.id}?attempt=${store.getStageTask(stageId)!.attempts}`, { method: 'POST', body: { decision: autoDecision } });
       if (answered.status === 202) { autoAnswered.push({ tool: pending.tool, detail: pending.detail, decision: autoDecision }); note('代答审批', { tool: pending.tool, detail: pending.detail, decision: autoDecision }); }
     }
   }
@@ -197,11 +198,11 @@ try {
   /** 审批里命令含 marker 的待定请求；等到为止，期间同一 marker 的重复申请按 decision 回答 */
   async function decideOn(marker: string, decision: 'allow' | 'deny', turn: { before: number }) {
     const first = await until(`${marker} 的审批请求`, async () => ((await activity()).approvals ?? []).find((a: { status: string; detail: string }) => a.status === 'pending' && a.detail.includes(marker)));
-    const answered = await call(`/stages/${stageId}/approvals/${first.id}`, { method: 'POST', body: { decision } });
+    const answered = await call(`/stages/${stageId}/approvals/${first.id}?attempt=${store.getStageTask(stageId)!.attempts}`, { method: 'POST', body: { decision } });
     note(decision === 'deny' ? '拒绝' : '允许', { status: answered.status, detail: first.detail });
     await until(`${marker} 这一轮结束`, async () => {
       for (const again of ((await activity()).approvals ?? []).filter((a: { status: string; detail: string }) => a.status === 'pending' && a.detail.includes(marker)))
-        await call(`/stages/${stageId}/approvals/${again.id}`, { method: 'POST', body: { decision } });
+        await call(`/stages/${stageId}/approvals/${again.id}?attempt=${store.getStageTask(stageId)!.attempts}`, { method: 'POST', body: { decision } });
       return turns().length > turn.before;
     });
     return { status: answered.status, detail: first.detail as string };
@@ -214,7 +215,7 @@ try {
 
   // 2. 接管：要在第一轮结束前
   await sleep(2000);
-  const taken = await call(`/stages/${stageId}/takeover`, { method: 'POST' });
+  const taken = await call(`/stages/${stageId}/takeover?attempt=${store.getStageTask(stageId)!.attempts}`, { method: 'POST' });
   note('接管', { status: taken.status, error: taken.body.error, turnsSoFar: turns().length });
   if (taken.status !== 200) throw new Error(`接管失败：${taken.body.error}`);
   const takenWhileRunning = turns().length === 0;
@@ -243,14 +244,14 @@ try {
   await until('长命令开始执行', () => commandRunning('PC07-SLEPT'), 3 * 60_000);
   await sleep(5000);
   const runningWhenInterrupted = commandRunning('PC07-SLEPT') && turns().length === sleepTurn.before;
-  const interrupt = await call(`/stages/${stageId}/interrupt`, { method: 'POST' });
+  const interrupt = await call(`/stages/${stageId}/interrupt?attempt=${store.getStageTask(stageId)!.attempts}`, { method: 'POST' });
   note('打断', { status: interrupt.status, seq: interrupt.body.seq, runningWhenInterrupted });
   await sleepTurn.wait();
   const interruptedTurn = turns().at(-1)?.params?.turn?.status;
   autoDecision = 'deny';
 
   // 5. 最后一轮被打断后直接交还：没有结论，阶段转待人处理；然后接着这次会话
-  const firstBack = await call(`/stages/${stageId}/handback`, { method: 'POST' });
+  const firstBack = await call(`/stages/${stageId}/handback?attempt=${store.getStageTask(stageId)!.attempts}`, { method: 'POST' });
   note('交还（最后一轮被打断）', { status: firstBack.status, error: firstBack.body.error });
   await until('阶段转待人处理', () => store.getStageTask(stageId)!.status === 'needs_attention', 3 * 60_000, true);
   const blocked = store.getStageTask(stageId)!;
@@ -267,7 +268,7 @@ try {
   note('续接就绪', { takeover: resumedActivity.takeover, resumedFrom: resumedActivity.resumedFrom, threadAfter });
   const wrapUp = await say('刚才那条长命令不用跑了。请确认 /echo 的改动都已完成并提交（包括我一开始补充的「echo: 」前缀要求；git status 干净，没有就提交），然后用一句话总结你在这次会话里做了什么。', '续接后收尾');
   await wrapUp.wait();
-  const back = await call(`/stages/${stageId}/handback`, { method: 'POST' });
+  const back = await call(`/stages/${stageId}/handback?attempt=${store.getStageTask(stageId)!.attempts}`, { method: 'POST' });
   note('交还', { status: back.status, error: back.body.error, snapshot: back.body.snapshot });
   if (back.status !== 200) throw new Error(`交还失败：${back.body.error}`);
   await until('研发阶段完成', () => store.getStageTask(stageId)!.status === 'completed', 5 * 60_000).catch(error => note('交还后', { error: (error as Error).message }));

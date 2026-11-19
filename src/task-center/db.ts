@@ -5,6 +5,7 @@
  * - 迁移按版本号顺序执行，版本记录在 PRAGMA user_version；
  * - 已有数据时迁移前先 VACUUM INTO 备份一份完整副本。
  */
+import { CoreLock } from './core-lock.js';
 import { existsSync, mkdirSync, statSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
@@ -1140,43 +1141,62 @@ export interface OpenDatabaseResult {
 
 /**
  * 打开（必要时创建）数据库并迁移到最新版本。
- * 每个迁移在独立事务中执行并做外键校验，失败则回滚该版本并抛错，库停留在上一个版本。
+ * 每个迁移在独立事务内确认旧核心已退出、执行结构写入并检查外键，失败则回滚该版本。
+ * currentOnly 给在线令牌命令使用：只打开已存在且版本匹配的库。
  */
-export function openDatabase(path: string): OpenDatabaseResult {
+export function openDatabase(path: string, options: { currentOnly?: boolean; leaseMs?: number } = {}): OpenDatabaseResult {
+  if (options.currentOnly && !existsSync(path)) throw new Error('数据库不存在，请先启动核心');
   mkdirSync(dirname(path), { recursive: true });
   /** 打开前文件是否已有内容；空库首次初始化不需要备份 */
   const hadData = existsSync(path) && statSync(path).size > 0;
   const db = new DatabaseSync(path);
-  // busy_timeout：另一个连接持有写锁时最多等待 5 秒，而不是立即报 SQLITE_BUSY
-  db.exec('PRAGMA journal_mode = WAL; PRAGMA foreign_keys = ON; PRAGMA busy_timeout = 5000;');
-
-  const current = (db.prepare('PRAGMA user_version').get() as { user_version: number }).user_version;
-  const pending = MIGRATIONS.filter(migration => migration.version > current);
-  if (pending.length === 0) return { db };
-
-  let backupPath: string | undefined;
-  if (hadData) {
-    backupPath = join(dirname(path), `backup-v${current}-${Date.now()}.db`);
-    db.prepare('VACUUM INTO ?').run(backupPath);
-  }
-  // 重建表需要暂时关闭外键；该 PRAGMA 在事务内无效，所以在事务外开关
-  db.exec('PRAGMA foreign_keys = OFF');
   try {
-    for (const migration of pending) {
-      db.exec('BEGIN IMMEDIATE');
-      try {
-        db.exec(migration.sql);
-        const violations = db.prepare('PRAGMA foreign_key_check').all();
-        if (violations.length > 0) throw new Error(`外键校验失败: ${JSON.stringify(violations.slice(0, 3))}`);
-        db.exec(`PRAGMA user_version = ${migration.version}`);
-        db.exec('COMMIT');
-      } catch (error) {
-        db.exec('ROLLBACK');
-        throw new Error(`数据库迁移 v${migration.version} 失败`, { cause: error });
-      }
+    db.exec('PRAGMA busy_timeout=5000; PRAGMA foreign_keys=ON');
+    const version = () => Number(db.prepare('PRAGMA user_version').get()!.user_version);
+    const current = version();
+    if (current > LATEST_SCHEMA_VERSION || (options.currentOnly && current !== LATEST_SCHEMA_VERSION)) {
+      throw new Error(`数据库 v${current} 与当前程序 v${LATEST_SCHEMA_VERSION} 不兼容`);
     }
-  } finally {
-    db.exec('PRAGMA foreign_keys = ON');
-  }
-  return { db, backupPath };
+    if (options.currentOnly) return { db };
+    const noWriter = () => {
+      if (db.prepare("SELECT 1 FROM sqlite_master WHERE name='core_lock'").get()) {
+        new CoreLock(db, 'migration', options.leaseMs ?? Infinity).assertAvailable();
+      }
+    };
+    const pending = MIGRATIONS.filter(migration => migration.version > current);
+    if (pending.length) noWriter();
+    db.exec('PRAGMA journal_mode=WAL');
+    if (!pending.length) return { db };
+
+    let backupPath: string | undefined;
+    if (hadData) {
+      backupPath = join(dirname(path), `backup-v${current}-${Date.now()}.db`);
+      db.prepare('VACUUM INTO ?').run(backupPath);
+    }
+    // 重建表需要暂时关闭外键；该 PRAGMA 在事务内无效，所以在事务外开关。
+    db.exec('PRAGMA foreign_keys = OFF');
+    try {
+      for (const migration of pending) {
+        db.exec('BEGIN IMMEDIATE');
+        try {
+          const lockedVersion = version();
+          if (lockedVersion > LATEST_SCHEMA_VERSION) throw new Error(`数据库已升级到 v${lockedVersion}`);
+          if (lockedVersion < migration.version) {
+            noWriter();
+            db.exec(migration.sql);
+            const violations = db.prepare('PRAGMA foreign_key_check').all();
+            if (violations.length > 0) throw new Error(`外键校验失败: ${JSON.stringify(violations.slice(0, 3))}`);
+            db.exec(`PRAGMA user_version = ${migration.version}`);
+          }
+          db.exec('COMMIT');
+        } catch (error) {
+          db.exec('ROLLBACK');
+          throw new Error(`数据库迁移 v${migration.version} 失败：${(error as Error).message}`, { cause: error });
+        }
+      }
+    } finally {
+      db.exec('PRAGMA foreign_keys = ON');
+    }
+    return { db, backupPath };
+  } catch (error) { db.close(); throw error; }
 }

@@ -34,8 +34,9 @@ export interface RunSpec {
   image: string;
   /** 容器标签；用于重启后按标签找回容器 */
   labels: Record<string, string>;
-  /** 宿主路径 → 容器路径 的挂载，均为读写 */
-  mounts: Array<{ host: string; container: string }>;
+  /** 宿主路径 → 容器路径 的挂载，按用途选择读写权限 */
+  mounts: Array<{ host: string; container: string; readOnly?: boolean }>;
+  privateRelay?: boolean;
   workdir: string;
   env: Record<string, string>;
   /** 容器内执行的命令与参数 */
@@ -122,13 +123,18 @@ export class DockerCli {
   async runDetached(spec: RunSpec): Promise<string> {
     const args = ['run', '-d', '--name', spec.name, '--workdir', spec.workdir];
     for (const [key, value] of Object.entries(spec.labels)) args.push('--label', `${key}=${value}`);
-    for (const mount of spec.mounts) args.push('--volume', `${mount.host}:${mount.container}`);
+    for (const mount of spec.mounts) args.push('--volume', `${mount.host}:${mount.container}${mount.readOnly ? ":ro" : ""}`);
     for (const [key, value] of Object.entries(spec.env)) args.push('--env', `${key}=${value}`);
     if (spec.memory) args.push('--memory', spec.memory);
     if (spec.cpus) args.push('--cpus', spec.cpus);
     if (spec.network) args.push('--network', spec.network);
     for (const option of spec.securityOpts ?? []) args.push('--security-opt', option);
-    args.push(spec.image, ...spec.command);
+    if (spec.privateRelay) {
+      if (spec.command[0] !== 'agent-os-relay' || spec.command[1] !== '/agent-os/control' || spec.command[2] !== '--' || !spec.command[3]) throw new Error('接管需要隔离输入转发器');
+      args.push('--user', '0:0', '--cap-drop=ALL', '--cap-add=SETUID', '--cap-add=SETGID', '--cap-add=DAC_OVERRIDE', '--cap-add=KILL',
+        '--security-opt=no-new-privileges', '--tmpfs', '/agent-os/control:mode=0700,uid=0,gid=0', '--entrypoint', '/usr/local/bin/node',
+        spec.image, '/usr/local/lib/agent-os/relay.cjs', ...spec.command.slice(1));
+    } else args.push(spec.image, ...spec.command);
     const result = await this.exec(args);
     if (result.code !== 0) {
       // 指定的 AppArmor 规则没载入时，runc 只报「unable to apply apparmor profile」，看不出缺的是哪条规则

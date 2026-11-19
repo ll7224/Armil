@@ -30,6 +30,7 @@ import { createEgressProxyServer } from '../../src/task-center/egress-proxy.js';
 import { DockerCli } from '../../src/task-center/docker.js';
 import { attemptKey, stageLogPath } from '../../src/task-center/docker-executor.js';
 import { GitWorkspaces, workItemBaseRef, workItemBranch } from '../../src/task-center/git-workspace.js';
+import { dockerGitReader } from '../../src/task-center/worker-git.js';
 import { RoutingExecutor } from '../../src/task-center/executor.js';
 import { DirectStageExecutor } from '../../src/task-center/classifier.js';
 import { ProductFlowExecutor } from '../../src/task-center/product.js';
@@ -78,7 +79,7 @@ const store = new TaskStore(db);
 const ledger = new UsageLedger(db);
 const registry = new ModelAccessRegistry();
 const machines = new MachineStore(db);
-const workspaces = new GitWorkspaces(dataDir);
+const workspaces = new GitWorkspaces(dataDir, undefined, dockerGitReader(new DockerCli(), config.worker.image));
 const docker = new DockerCli();
 const problem = await docker.unavailableReason(config.worker.image);
 if (problem) { db.close(); throw new Error(problem); }
@@ -123,7 +124,7 @@ try {
     return d;
   };
   // 机器 A：在线，但绑定到 B 的任务不应派给它
-  const neverRun: ContainerRunner = { async check() { return undefined; }, async run() { throw new Error('机器 A 不应执行绑定到机器 B 的任务'); }, async ensureStopped() {} };
+  const neverRun: ContainerRunner = { async readGit() { throw new Error('未执行尝试'); }, async check() { return undefined; }, async run() { throw new Error('机器 A 不应执行绑定到机器 B 的任务'); }, async ensureStopped() {} };
   await daemon(a.credential, 'machine-a', neverRun).start();
 
   const modelAccess = { registry, anthropicBaseUrl: `http://127.0.0.1:${modelPort}/anthropic`, openaiBaseUrl: `http://127.0.0.1:${modelPort}/openai/v1` };
@@ -146,7 +147,7 @@ try {
   // 2. B 以旧协议上线（容器执行器没有停止回执）
   const real = () => new DockerContainerRunner({ image: config.worker.image, internalNetwork: B_NETWORK, gatewayName: B_GATEWAY, modelPort: GATEWAY_PORTS.model, egressPort: GATEWAY_PORTS.egress, docker });
   const legacy = real();
-  const oldB = daemon(b.credential, 'machine-b', { check: () => legacy.check(), run: input => legacy.run(input) }, GATEWAY_PORTS);
+  const oldB = daemon(b.credential, 'machine-b', { check: () => legacy.check(), run: input => legacy.run(input), readGit: legacy.readGit }, GATEWAY_PORTS);
   await oldB.start();
   const log = stageLogPath(dataDir, develop.id, 1);
   const deadline = Date.now() + 15 * 60_000;

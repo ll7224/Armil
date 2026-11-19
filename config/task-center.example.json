@@ -340,6 +340,7 @@
         "owner": "<你的 GitHub 用户名或组织>",
         "repo": "agent-os-sandbox-a",
         "baseBranch": "main",
+        "manualMerge": true,
         "mergeMethod": "squash"
       },
       "delivery": {
@@ -390,6 +391,7 @@
         "owner": "<你的 GitHub 用户名或组织>",
         "repo": "agent-os-sandbox-b",
         "baseBranch": "main",
+        "manualMerge": true,
         "mergeMethod": "squash"
       },
       "delivery": {

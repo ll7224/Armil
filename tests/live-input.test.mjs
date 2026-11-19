@@ -30,7 +30,7 @@ test('the inbox numbers inputs, reports what the relay acknowledged, and refuses
 });
 
 function writeAck(dir, seq) {
-  writeFileSync(join(dir, 'ack.json'), JSON.stringify({ seq }));
+  writeFileSync(join(dir, 'receipts', 'ack.json'), JSON.stringify({ seq }));
 }
 
 test('a live Claude Code worker starts through the relay with stream-json input; Gemini CLI and the default keep their commands', () => {
@@ -43,6 +43,17 @@ test('a live Claude Code worker starts through the relay with stream-json input;
   assert.equal(workerCommand({ ...agent, engine: 'gemini-cli' }, '提示词', worker, 'http://x', true)[0], 'gemini', 'Gemini CLI ignores live input');
 });
 
+/** 等条件成立：执行器启动容器前要准备 worktree、落盘记录，完整测试并发时固定等待不够（最多 5 秒） */
+async function until(fn, what = '条件') {
+  const deadline = Date.now() + 5000;
+  for (;;) {
+    const value = fn();
+    if (value) return value;
+    if (Date.now() > deadline) throw new Error(`等不到：${what}`);
+    await new Promise(resolve => setTimeout(resolve, 10));
+  }
+}
+
 /** 假的 Docker：记下 docker run 的参数，日志由测试逐行推送 */
 function fakeDocker() {
   const runs = [];
@@ -51,7 +62,7 @@ function fakeDocker() {
     runs, proc,
     remove: async () => {}, kill: async () => {},
     runDetached: async spec => { runs.push(spec); return 'container'; },
-    followLogs: () => proc,
+    followLogs() { this.followed = true; return proc; },
     wait: async () => 0,
     finish() { proc.stdout.end(); proc.stderr.end(); setImmediate(() => proc.emit('close')); },
   };
@@ -62,8 +73,8 @@ test('Docker executor: the prompt is input #1, a person can add messages while i
   t.after(() => rmSync(dataDir, { recursive: true, force: true }));
   const docker = fakeDocker();
   const workspaces = {
-    prepare: async () => ({ worktree: join(dataDir, 'wt'), mirror: join(dataDir, 'mirror'), branch: 'agent-os/w1', baseCommit: 'abc' }),
-    commitsSince: async () => [], hasUncommittedChanges: async () => false, modifiedFiles: async () => [],
+    prepareWorker: async () => ({ worktree: join(dataDir, 'wt'), mirror: join(dataDir, 'mirror'), branch: 'agent-os/w1', baseCommit: 'abc' }),
+    inspectWorker: async () => ({ commits: [], dirty: false, modified: [], containsBase: true }),
   };
   const executor = new DockerStageExecutor({ dataDir, worker, docker, workspaces });
   const stage = { id: 'st1', workItemId: 'w1', seq: 0, stageKey: 'develop', capability: 'develop', status: 'claimed', attempts: 1, agentId: 'coder' };
@@ -71,12 +82,23 @@ test('Docker executor: the prompt is input #1, a person can add messages while i
     project: { id: 'p', workspaceDir: dataDir }, signal: new AbortController().signal,
     modelAccess: { token: ['attempt', 'token', 'st1'].join('-'), anthropicBaseUrl: 'http://127.0.0.1:7421/anthropic', openaiBaseUrl: 'http://127.0.0.1:7421/openai/v1' } };
   const running = executor.run(execution);
-  await new Promise(resolve => setTimeout(resolve, 30));
+  // 等执行器启动容器并开始跟随日志：之后推送的日志行才会被处理
+  await until(() => docker.followed, '启动容器并跟随日志');
   const [spec] = docker.runs;
   assert.equal(spec.command[0], 'agent-os-relay');
-  const control = spec.mounts.find(m => m.container === CONTROL_MOUNT);
+  assert.equal(spec.privateRelay, true, 'live attempts start through the isolated relay');
+  const control = spec.mounts.find(m => m.container === `${CONTROL_MOUNT}/inbox`);
   assert.ok(control, 'the control directory is mounted');
-  const first = JSON.parse(readFileSync(join(control.host, 'inbox', '1.json'), 'utf8'));
+  // 控制目录只挂 inbox（只读）与 receipts：接管标记 takeover.json 与审批记录 approvals/ 由核心独占，容器看不到也改不了
+  const controlDir = control.host.replace(/\/inbox$/, '');
+  const controlMounts = spec.mounts.filter(m => m.host.startsWith(controlDir) || m.container.startsWith(CONTROL_MOUNT));
+  assert.deepEqual(controlMounts.map(m => [m.host.slice(controlDir.length), m.container, Boolean(m.readOnly)]),
+    [['/inbox', `${CONTROL_MOUNT}/inbox`, true], ['/receipts', `${CONTROL_MOUNT}/receipts`, false]]);
+  assert.ok(!spec.mounts.some(m => /takeover\.json|approvals/.test(`${m.host} ${m.container}`)), 'takeover.json and approvals/ are never mounted');
+  assert.deepEqual(spec.mounts.find(m => m.container === '/usr/local/lib/agent-os/relay.cjs')?.readOnly, true, 'the relay script is mounted read-only');
+  assert.deepEqual(spec.mounts.filter(m => !m.readOnly).map(m => m.container).sort(),
+    [`${CONTROL_MOUNT}/receipts`, '/home/node/.claude', join(dataDir, 'wt')].sort(), 'only the worktree, receipts and session directory are writable');
+  const first = JSON.parse(readFileSync(join(control.host, '1.json'), 'utf8'));
   assert.match(JSON.parse(first.line).message.content[0].text, /给 \/echo 加 HEAD/);
   assert.equal((await executor.liveState(stage)).available, true);
   assert.equal(await executor.sendInput(stage, '顺便补一条 HEAD 的测试', 'admin'), 2);
@@ -84,7 +106,7 @@ test('Docker executor: the prompt is input #1, a person can add messages while i
   // CLI 给出结论：核心关闭输入，之后补充的不再送达
   docker.proc.stdout.write(`${JSON.stringify({ type: 'result', subtype: 'success', result: '加好了', session_id: 's' })}\n`);
   await new Promise(resolve => setTimeout(resolve, 20));
-  assert.ok(existsSync(join(control.host, 'inbox', 'close')));
+  assert.ok(existsSync(join(control.host, 'close')));
   const after = await executor.liveState(stage);
   assert.equal(after.available, false);
   assert.match(after.reason, /已经给出结论/);
@@ -92,6 +114,39 @@ test('Docker executor: the prompt is input #1, a person can add messages while i
   docker.finish();
   const result = await running;
   assert.match(result.output, /加好了/);
+});
+
+test('docker run for the private relay: root relay with all capabilities dropped but the four it needs, a tmpfs control dir and node as entrypoint', async () => {
+  const { DockerCli } = await import('../src/task-center/docker.ts');
+  /** 只记下 docker 参数、不真的执行 */
+  class RecordingDocker extends DockerCli {
+    calls = [];
+    async exec(args) { this.calls.push(args); return { code: 0, stdout: 'cid\n', stderr: '' }; }
+  }
+  const docker = new RecordingDocker();
+  const spec = {
+    privateRelay: true, name: 'aos-st1-a1', image: 'agent-os-worker:latest', labels: { 'agent-os.attempt': 'st1-a1' }, workdir: '/wt', env: {},
+    mounts: [{ host: '/data/control/st1-a1/inbox', container: `${CONTROL_MOUNT}/inbox`, readOnly: true }, { host: '/data/control/st1-a1/receipts', container: `${CONTROL_MOUNT}/receipts` }],
+    command: workerCommand(agent, '提示词', worker, 'http://x', true),
+  };
+  assert.equal(await docker.runDetached(spec), 'cid');
+  const args = docker.calls[0];
+  const image = args.indexOf('agent-os-worker:latest');
+  const options = args.slice(0, image);
+  for (const flag of ['--cap-drop=ALL', '--cap-add=SETUID', '--cap-add=SETGID', '--cap-add=DAC_OVERRIDE', '--cap-add=KILL', '--security-opt=no-new-privileges']) {
+    assert.ok(options.includes(flag), `${flag} is set`);
+  }
+  assert.deepEqual(options.filter(a => a.startsWith('--cap-add')).sort(), ['--cap-add=DAC_OVERRIDE', '--cap-add=KILL', '--cap-add=SETGID', '--cap-add=SETUID']);
+  assert.deepEqual(options.slice(options.indexOf('--user'), options.indexOf('--user') + 2), ['--user', '0:0']);
+  assert.deepEqual(options.slice(options.indexOf('--tmpfs'), options.indexOf('--tmpfs') + 2), ['--tmpfs', `${CONTROL_MOUNT}:mode=0700,uid=0,gid=0`]);
+  assert.deepEqual(options.slice(options.indexOf('--entrypoint'), options.indexOf('--entrypoint') + 2), ['--entrypoint', '/usr/local/bin/node']);
+  assert.deepEqual(options.filter((a, i) => options[i - 1] === '--volume'),
+    [`/data/control/st1-a1/inbox:${CONTROL_MOUNT}/inbox:ro`, `/data/control/st1-a1/receipts:${CONTROL_MOUNT}/receipts`]);
+  // 镜像之后是转发器脚本与它的参数，CLI 命令原样跟在 -- 之后
+  assert.deepEqual(args.slice(image + 1, image + 5), ['/usr/local/lib/agent-os/relay.cjs', CONTROL_MOUNT, '--', 'claude']);
+  // 不是隔离转发器的命令不能以 privateRelay 启动
+  await assert.rejects(docker.runDetached({ ...spec, command: ['claude', '-p', 'x'] }), /隔离输入转发器/);
+  assert.equal(docker.calls.length, 1, 'refused before calling docker');
 });
 
 test('without liveInput the executor starts Claude Code as before and says why input is unavailable', async t => {

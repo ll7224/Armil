@@ -1,13 +1,13 @@
 /**
  * 运行中输入（PC-07 / #148 第一片）：核心一侧的控制目录写入方，与容器内的 agent-os-relay 配对。
  *
- * 控制目录挂进容器的 /agent-os/control：
+ * 核心保留控制目录，仅给隔离的转发进程挂入 inbox（只读）与 receipts（回写）：
  * - 核心把每条输入写成 inbox/<序号>.json（先写临时文件再改名，原子出现），内容 {seq, line, at, actor?}；
- * - 转发进程按序号写进 CLI 的 stdin，写完把已送达的最大序号写进 ack.json；
- * - inbox/close 表示送完已有输入后关闭 stdin（CLI 正常结束）；state.json 记录 CLI 进程与退出码。
+ * - 转发进程按序号写进 CLI 的 stdin，写完把已送达的最大序号写进 receipts/ack.json；
+ * - inbox/close 表示送完已有输入后关闭 stdin（CLI 正常结束）；receipts/state.json 记录进程与退出码。
  * - takeover.json（PC-07 第二片）表示有人直接接管：每一轮结束时不关闭输入，等人说话，交还时删掉并关闭输入。
  * - approvals/<请求 id>.json（PC-07 第三片）：CLI 交给核心审批的工具调用，从日志里读出后记下；回答是 inbox 里 kind 为 approval 的输入。
- * 状态全在文件里：核心重启后新建实例即可接着写，不重复、不丢。一个控制目录同时只有核心这一个写入方。
+ * 每个目录只有一个写入方。CLI 不挂入审批、接管记录，也不能读取或写入转发通道。
  * 本文件的协议消息是 Claude Code 的 stream-json；Codex 走 app-server 的 JSON-RPC，见 codex-live.ts。
  * 原型与核实见 docs/superpowers/specs/2026-11-11-pc07-cli-takeover-verification.md。
  */
@@ -78,6 +78,7 @@ export interface InboxEntry {
 
 /** 给接口与界面看的审批请求：参数只给一行摘要；status 为 pending 时等接管的人决定 */
 export interface ApprovalView {
+  scope?: 'turn';
   id: string;
   tool: string;
   detail: string;
@@ -184,6 +185,7 @@ export class AttemptInbox {
   /** @param dir 这次尝试的控制目录 */
   constructor(private readonly dir: string) {
     this.inbox = join(dir, 'inbox');
+    mkdirSync(join(dir, 'receipts'), { recursive: true, mode: 0o700 });
     mkdirSync(this.inbox, { recursive: true, mode: 0o700 });
   }
 
@@ -194,7 +196,7 @@ export class AttemptInbox {
 
   /** 转发进程已写进 CLI stdin 的最大序号 */
   acked(): number {
-    try { return (JSON.parse(readFileSync(join(this.dir, 'ack.json'), 'utf8')) as { seq: number }).seq; } catch { return 0; }
+    try { return (JSON.parse(readFileSync(join(this.dir, 'receipts', 'ack.json'), 'utf8')) as { seq: number }).seq; } catch { return 0; }
   }
 
   /** 是否已请求关闭 stdin（之后的输入 CLI 不会再看到） */
@@ -204,7 +206,7 @@ export class AttemptInbox {
 
   /** 转发进程记下的 CLI 是否已退出 */
   exited(): boolean {
-    try { return Boolean((JSON.parse(readFileSync(join(this.dir, 'state.json'), 'utf8')) as { exitedAt?: string }).exitedAt); } catch { return false; }
+    try { return Boolean((JSON.parse(readFileSync(join(this.dir, 'receipts', 'state.json'), 'utf8')) as { exitedAt?: string }).exitedAt); } catch { return false; }
   }
 
   /**

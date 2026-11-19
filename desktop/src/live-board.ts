@@ -50,7 +50,9 @@ export class LiveBoard {
       this.abort = new AbortController();
       try {
         if (this.needSnapshot) {
-          this.setBoard(fromSnapshot(await this.client.snapshot()));
+          const snapshot = await this.client.snapshot();
+          if (this.stopped) return;
+          this.setBoard(fromSnapshot(snapshot));
           this.needSnapshot = false;
         }
         await streamEvents(this.client.baseUrl, this.client.token, this.board.seq, {

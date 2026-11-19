@@ -353,7 +353,7 @@ export class FeishuInbound {
     const messageId = String(message.message_id ?? '');
     if (sender.sender_type !== 'user' || message.chat_type !== 'group' || !messageId) return;
     const mentions = Array.isArray(message.mentions) ? message.mentions as Array<Record<string, unknown>> : [];
-    const atBot = mentions.some(mention => !this.options.botOpenId || (mention.id as Record<string, unknown> | undefined)?.open_id === this.options.botOpenId);
+    const atBot = mentions.some(mention => this.options.botOpenId && (mention.id as Record<string, unknown> | undefined)?.open_id === this.options.botOpenId);
     if (!atBot) return;
 
     // 同一条消息只处理一次：按 message_id 去重（飞书重投时 event_id 可能不同）
@@ -408,14 +408,21 @@ export interface StartFeishuInboundOptions extends Omit<FeishuInboundOptions, 'b
 export async function startFeishuInbound(options: StartFeishuInboundOptions): Promise<() => void> {
   const { appId, appSecret, baseUrl, ...rest } = options;
   const client = new Lark.Client({ appId, appSecret, domain: baseUrl });
-  let botOpenId: string | undefined;
-  try {
-    const info = await client.request<{ code: number; bot?: { open_id?: string } }>({ method: 'GET', url: '/open-apis/bot/v3/info' });
-    botOpenId = info.bot?.open_id;
-  } catch (error) {
-    options.log?.(`[feishu-inbound] 读取机器人信息失败，按「任何 @ 都算 @ 机器人」处理：${(error as Error).message}`);
-  }
-  const inbound = new FeishuInbound({ ...rest, ...(botOpenId ? { botOpenId } : {}) });
+  const inboundOptions: FeishuInboundOptions = { ...rest };
+  let closed = false;
+  let timer: NodeJS.Timeout | undefined;
+  const identify = async () => {
+    try {
+      const info = await client.request<{ bot?: { open_id?: string } }>({ method: 'GET', url: '/open-apis/bot/v3/info' });
+      if (!info.bot?.open_id) throw new Error('缺少机器人 open_id');
+      inboundOptions.botOpenId = info.bot.open_id;
+    } catch (error) {
+      options.log?.(`[feishu-inbound] 群消息派工等待机器人身份：${(error as Error).message}`);
+      if (!closed) timer = setTimeout(() => void identify(), 30_000);
+    }
+  };
+  void identify();
+  const inbound = new FeishuInbound(inboundOptions);
   const dispatcher = new Lark.EventDispatcher({}).register({
     'card.action.trigger': async (data: unknown) => inbound.handleCardAction(data as Record<string, unknown>),
     'im.message.receive_v1': async (data: unknown) => {
@@ -430,5 +437,5 @@ export async function startFeishuInbound(options: StartFeishuInboundOptions): Pr
     onReconnected: () => options.log?.('[feishu-inbound] 长连接已恢复'),
   });
   ws.start({ eventDispatcher: dispatcher });
-  return () => ws.close();
+  return () => { closed = true; clearTimeout(timer); ws.close(); };
 }

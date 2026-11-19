@@ -127,6 +127,8 @@ const ProjectSchema = z.object({
     baseBranch: z.string().min(1).default('main'),
     /** 合并门禁批准后的合并方式 */
     mergeMethod: z.enum(['merge', 'squash', 'rebase']).default('squash'),
+    /** 默认只核对人工合并结果。平台已限制核心身份的合并目标才可设为 false。 */
+    manualMerge: z.boolean().default(true),
   }).optional(),
   /**
    * GitHub Issue 收录；需要同时配置 repository。未配置时不同步 Issue，只接受手动发布。
@@ -165,17 +167,19 @@ const ProjectSchema = z.object({
   }).default({}),
   /**
    * 生产发布流水线；未配置时合并后即结束，不发布。
-   * 发布工作流必须只能手动触发（workflow_dispatch），且仓库里不能有推送时自动发布的工作流，否则发布阶段拒绝执行。
+   * 发布工作流必须只能手动触发（workflow_dispatch），且仓库里不能有推送时自动发布的工作流，否则合并前即停下。
    */
   release: z.object({
     /** 发布工作流文件名（.github/workflows/ 下），例如 release.yml */
     workflow: z.string().regex(/^[\w.-]+\.ya?ml$/, '发布工作流应为 .github/workflows/ 下的文件名，例如 release.yml'),
-    /** 触发工作流的分支 */
+    /** 发布来源分支。派发使用固定在已批准合并提交上的分支。 */
     ref: z.string().min(1).default('main'),
     /** 目标环境名，绑定在发布审批上 */
     environment: z.string().min(1).default('production'),
     /** 传给工作流的输入；值里的 {{mergedSha}} 会替换为合并提交，便于工作流检出被批准的那个提交 */
     inputs: z.record(z.string(), z.string()).default({}),
+    /** 经管理员审阅的自动 CI 工作流（文件名 → Git blob SHA）。 */
+    reviewedCi: z.record(z.string().regex(/^[\w.-]+\.ya?ml$/), z.string().regex(/^[0-9a-f]{40}$/)).optional(),
     /** 等待发布运行结束的上限，默认 60 分钟 */
     verifyTimeoutMs: z.number().int().min(10_000).default(60 * 60_000),
     /** 查询发布运行状态的间隔 */
@@ -585,6 +589,7 @@ const TaskCenterConfigSchema = z.object({
     });
   }
   const seen = new Set<string>();
+  const intakeRepos = new Set<string>();
   for (const [index, project] of config.projects.entries()) {
     if (seen.has(project.id)) {
       ctx.addIssue({ code: 'custom', path: ['projects', index, 'id'], message: `项目 id 重复: ${project.id}` });
@@ -597,7 +602,13 @@ const TaskCenterConfigSchema = z.object({
     if (repository && repository.platform === 'github' && (repository.host || repository.apiBaseUrl || repository.caFile || repository.tokenEnv || repository.tokenExpiresAt)) {
       ctx.addIssue({ code: 'custom', path: ['projects', index, 'repository'], message: `项目 ${project.id} 是 GitHub 仓库，host / apiBaseUrl / caFile / tokenEnv / tokenExpiresAt 只对 GitLab 有效` });
     }
+    if (repository && project.issues) {
+      const key = `${repository.owner}/${repository.repo}`.toLowerCase();
+      if (intakeRepos.has(key)) ctx.addIssue({ code: 'custom', path: ['projects', index, 'issues'], message: `仓库 ${key} 只能由一个项目收录 Issue` });
+      intakeRepos.add(key);
+    }
     if (repository?.platform === 'gitlab') {
+      if (repository.apiBaseUrl && !secureGitlabEndpoint(repository.apiBaseUrl)) ctx.addIssue({ code: 'custom', path: ['projects',index,'repository','apiBaseUrl'], message: 'GitLab 接口地址需要 HTTPS' });
       if (!repository.tokenEnv) ctx.addIssue({ code: 'custom', path: ['projects', index, 'repository', 'tokenEnv'], message: `项目 ${project.id} 是 GitLab 仓库，需要配置项目访问令牌（tokenEnv）` });
       if (project.issues) ctx.addIssue({ code: 'custom', path: ['projects', index, 'issues'], message: `项目 ${project.id}：GitLab Issue 收录尚未支持（见 #102）` });
       if (project.release) ctx.addIssue({ code: 'custom', path: ['projects', index, 'release'], message: `项目 ${project.id}：GitLab 发布门禁尚未支持（见 #101）` });
@@ -700,4 +711,9 @@ export function modelEnvironment(config: TaskCenterConfig, env: NodeJS.ProcessEn
     if (connection.apiKeyEnv === managed && secrets[managed] !== undefined) result[managed] = secrets[managed];
   }
   return result;
+}
+
+export function secureGitlabEndpoint(value: string): boolean {
+  const url = URL.parse(value);
+  return Boolean(url && url.protocol === 'https:' && !url.username && !url.password && !url.search && !url.hash);
 }

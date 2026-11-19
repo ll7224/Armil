@@ -197,8 +197,8 @@ test('rejecting the repair escalation stops the task', async t => {
   assert.equal(stage(h.store, item, 'ci').status, 'failed');
 });
 
-test('a duplicate CI result never changes an already recorded conclusion or a completed stage', async t => {
-  const h = harness(t);
+test('duplicate delivery preserves CI, but a platform rerun refreshes the same SHA without rewriting old stage history', async t => {
+  const h = harness(t, { ciPlan: (_sha, n) => n === 2 ? 'failure' : 'success' });
   const item = h.publish();
   await h.scheduler.runUntilIdle();
   const ci = stage(h.store, item, 'ci');
@@ -208,12 +208,15 @@ test('a duplicate CI result never changes an already recorded conclusion or a co
   const again = h.store.recordCiResult({ workItemId: item.id, sha: 'sha-1', state: 'failure', checks: [{ name: 'test', conclusion: 'failure' }] });
   assert.deepEqual(again, recorded);
 
-  // CI 阶段重新执行（例如重启后补做）：直接使用已记录的结论，不再查询，也不会改写已完成的阶段
+  // 平台重跑同一提交，第一次变成失败，第二次恢复成功；历史阶段结论仍保留。
   const calls = h.ciCalls.length;
   const executor = new CiCheckExecutor({ store: h.store, codeHost: h.codeHost, sleep: async () => {} });
-  const rerun = await executor.run({ workItem: h.store.getWorkItem(item.id), stage: ci, project, signal: new AbortController().signal });
-  assert.equal(rerun.rework, undefined);
-  assert.equal(h.ciCalls.length, calls);
+  const check = () => executor.run({ workItem: h.store.getWorkItem(item.id), stage: ci, project, signal: new AbortController().signal });
+  assert.match((await check()).rework.reason, /CI 未通过/);
+  assert.equal(h.store.getCiResult(item.id, 'sha-1').state, 'failure');
+  assert.equal((await check()).rework, undefined);
+  assert.equal(h.store.getCiResult(item.id, 'sha-1').state, 'success');
+  assert.equal(h.ciCalls.length, calls + 2);
   assert.equal(h.store.completeStage(ci.id, 'core', 'late'), false, 'a completed stage cannot be overwritten');
   assert.equal(stage(h.store, item, 'ci').result, ci.result);
 });
