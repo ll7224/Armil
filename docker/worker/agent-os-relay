@@ -12,13 +12,16 @@
 const { spawn } = require('child_process');
 const fs = require('fs');
 const path = require('path');
+const { execFileSync } = require('child_process');
 
 const sep = process.argv.indexOf('--');
 const dir = process.argv[2];
 const command = process.argv.slice(sep + 1);
 if (!dir || sep < 0 || command.length === 0) { console.error('用法：agent-os-relay <控制目录> -- <命令…>'); process.exit(64); }
-const isolated = process.getuid() === 0;
-const receipts = isolated ? path.join(dir, 'receipts') : dir;
+// 本机驾驶舱复用同一文件协议，但按当前用户运行，不做容器里的 root → node 降权。
+const local = process.argv.slice(3, sep).includes('--local');
+const isolated = process.getuid() === 0 && !local;
+const receipts = isolated || local ? path.join(dir, 'receipts') : dir;
 let childOptions = {};
 if (isolated) {
   const account = fs.readFileSync('/etc/passwd', 'utf8').split('\n').find(row => row.startsWith('node:'))?.split(':');
@@ -36,41 +39,145 @@ fs.mkdirSync(inbox, { recursive: true });
 const writeAtomic = (file, data) => { const tmp = `${file}.${process.pid}.tmp`; fs.writeFileSync(tmp, data, { mode: 0o644 }); fs.renameSync(tmp, file); };
 const readJson = file => { try { return JSON.parse(fs.readFileSync(file, 'utf8')); } catch { return undefined; } };
 
+/** 与核心的 ProcessIdentity 同口径，防止重启后 pid 被其他进程复用。 */
+function processStartedAt(pid) {
+  try {
+    if (process.platform === 'linux') {
+      const stat = fs.readFileSync(`/proc/${pid}/stat`, 'utf8');
+      const starttime = stat.slice(stat.lastIndexOf(')') + 2).split(' ')[19];
+      const bootId = fs.readFileSync('/proc/sys/kernel/random/boot_id', 'utf8').trim();
+      return starttime ? `${bootId}:${starttime}` : undefined;
+    }
+    const started = execFileSync('ps', ['-o', 'lstart=', '-p', String(pid)], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'], timeout: 2000, env: { ...process.env, LC_ALL: 'C' } }).trim();
+    return started || undefined;
+  } catch { return undefined; }
+}
+
 // 容器重启（同一控制目录）时从上次送达处继续，不把已送达的再写一遍
 let acked = readJson(path.join(receipts, 'ack.json'))?.seq ?? 0;
-const cli = spawn(command[0], command.slice(1), { ...childOptions, stdio: ['pipe', 'inherit', 'inherit'] });
-const state = { pid: cli.pid, command: command[0], startedAt: new Date().toISOString(), acked };
-writeAtomic(path.join(receipts, 'state.json'), JSON.stringify(state));
+const delivered = new Set(local ? readJson(path.join(receipts, 'ack.json'))?.delivered ?? [] : []);
+const localRecord = local ? readJson(path.join(dir, 'local.json')) : undefined;
+const snapshotRuntime = path.join(dir, 'local-snapshots.cjs');
+const snapshots = localRecord && fs.existsSync(snapshotRuntime) ? require(snapshotRuntime) : undefined;
+if (snapshots) snapshots.initialize(dir, localRecord.worktree, localRecord.base);
+let promptId;
+let outputOffset = 0;
+let roundNumber = 0;
+const initializeId = 'cockpit-snapshot-initialize';
+const boundaryHookId = 'cockpit-snapshot-prompt';
+let claudeReady = !snapshots || localRecord.engine !== 'claude-code';
+let sawClaudeBoundary = false;
+let fatalError;
+let writing = false; let closed = false; let stopping = false;
+let timer; let initializeTimeout;
+// CLI（及它启动的工具）拥有独立进程组，relay 可在自身仍负责写回 receipts 时安全结束整组。
+const cli = spawn(command[0], command.slice(1), { ...childOptions, detached: process.platform !== 'win32', stdio: ['pipe', snapshots ? 'pipe' : 'inherit', 'inherit'] });
+const state = { pid: cli.pid, pidIdentity: cli.pid ? processStartedAt(cli.pid) : undefined,
+  command: command[0], startedAt: new Date().toISOString(), acked };
+try { writeAtomic(path.join(receipts, 'state.json'), JSON.stringify(state)); } catch (error) { fail(error); }
 
-let writing = false; let closed = false;
 cli.stdin.on('error', () => { closed = true; }); // CLI 已退出时写入失败，不让转发进程崩掉
 
+if (snapshots) {
+  const decoder = new (require('node:string_decoder').StringDecoder)('utf8');
+  let buffered = '';
+  const line = text => {
+    outputOffset += Buffer.byteLength(text);
+    let event; try { event = JSON.parse(text); } catch { /* Non-protocol output still passes through. */ }
+    if (event?.type === 'control_response' && event.response?.request_id === initializeId) {
+      if (event.response.subtype !== 'success' || event.response.response?.hooks_applied === false) throw new Error('Claude 未能注册轮次快照边界');
+      claudeReady = true; clearTimeout(initializeTimeout); setImmediate(pump);
+    }
+    if (event?.type === 'control_request' && event.request?.subtype === 'hook_callback' && event.request.callback_id === boundaryHookId) {
+      // A new prompt cannot begin until this reply. Preceding result lines have
+      // therefore been snapshotted before the next round changes the worktree.
+      sawClaudeBoundary = true;
+      cli.stdin.write(`${JSON.stringify({ type: 'control_response', response: { subtype: 'success', request_id: event.request_id, response: {} } })}\n`);
+    }
+    const engine = localRecord.engine;
+    const ended = engine === 'claude-code' ? event?.type === 'result' && !event.parent_tool_use_id
+      : engine === 'codex' ? event?.method === 'turn/completed'
+      : engine === 'agy' && promptId !== undefined && event?.id === promptId && !event.method && (event.result || event.error);
+    if (ended) {
+      if (engine === 'claude-code' && !sawClaudeBoundary) throw new Error('Claude 没有触发 UserPromptSubmit，无法保证轮次快照边界');
+      const key = engine === 'codex' ? `codex:${event.params?.turn?.id}` : engine === 'agy' ? `agy:${promptId}` : `claude:${++roundNumber}`;
+      snapshots.recordRound(dir, localRecord.worktree, key, outputOffset);
+      if (engine === 'agy') promptId = undefined;
+      if (engine === 'claude-code') sawClaudeBoundary = false;
+    }
+    // Publish the completion only after its immutable tree and receipt exist.
+    fs.writeSync(1, text);
+    if (ended) setImmediate(pump);
+  };
+  cli.stdout.on('data', bytes => {
+    try {
+      if (fatalError) return;
+      buffered += decoder.write(bytes);
+      let end;
+      while ((end = buffered.indexOf('\n')) >= 0) { const text = buffered.slice(0, end + 1); buffered = buffered.slice(end + 1); line(text); }
+    } catch (error) { fail(error); }
+  });
+  cli.stdout.on('end', () => { try { buffered += decoder.end(); if (buffered && !fatalError) line(buffered); } catch (error) { fail(error); } });
+}
+
+initializeTimeout = !fatalError && !claudeReady ? setTimeout(() => fail(new Error('Claude 轮次快照边界握手超时')), 30000) : undefined;
+if (!fatalError && !claudeReady) cli.stdin.write(`${JSON.stringify({ type: 'control_request', request_id: initializeId, request: { subtype: 'initialize', hooks: { UserPromptSubmit: [{ hookCallbackIds: [boundaryHookId] }] } } })}\n`);
+
 function pump() {
-  if (writing || closed) return;
-  const next = path.join(inbox, `${acked + 1}.json`);
-  const message = fs.existsSync(next) ? readJson(next) : undefined;
-  if (message && message.seq === acked + 1 && typeof message.line === 'string') {
+  if (writing || closed || !claudeReady) return;
+  let message; let protocol; let blocked = false;
+  // ACP prompts are separate rounds. Keep the next prompt outside the CLI until
+  // its predecessor has a snapshot; mode / approval / cancel controls may pass it.
+  for (let seq = acked + 1; ; seq++) {
+    const next = path.join(inbox, `${seq}.json`);
+    const candidate = fs.existsSync(next) ? readJson(next) : undefined;
+    if (!candidate || candidate.seq !== seq || typeof candidate.line !== 'string') break;
+    if (delivered.has(seq)) continue;
+    let parsed; try { parsed = JSON.parse(candidate.line); } catch {}
+    if (snapshots && localRecord.engine === 'agy' && promptId !== undefined && parsed?.method === 'session/prompt') { blocked = true; continue; }
+    message = candidate; protocol = parsed; break;
+  }
+  if (message) {
     writing = true;
+    if (snapshots && localRecord.engine === 'agy' && protocol?.method === 'session/prompt') promptId = protocol.id;
     // 写入回调表示数据已交给 CLI 的 stdin 管道，这时才记回执
     cli.stdin.write(message.line.endsWith('\n') ? message.line : `${message.line}\n`, error => {
       writing = false;
       if (error) { closed = true; return; }
-      acked = message.seq;
-      writeAtomic(path.join(receipts, 'ack.json'), JSON.stringify({ seq: acked, at: new Date().toISOString() }));
+      delivered.add(message.seq);
+      while (delivered.delete(acked + 1)) acked++;
+      try { writeAtomic(path.join(receipts, 'ack.json'), JSON.stringify({ seq: acked, at: new Date().toISOString(), ...(delivered.size ? { delivered: [...delivered] } : {}) })); }
+      catch (error) { fail(error); return; }
       setImmediate(pump);
     });
     return;
   }
   // 所有已有输入都送达之后才处理关闭请求，保证关闭前的输入不被丢弃
-  if (fs.existsSync(path.join(inbox, 'close'))) { closed = true; cli.stdin.end(); }
+  if (!blocked && fs.existsSync(path.join(inbox, 'close'))) { closed = true; cli.stdin.end(); }
 }
-const timer = setInterval(pump, Number(process.env.AGENT_OS_RELAY_POLL_MS || 100));
+timer = !fatalError ? setInterval(pump, Number(process.env.AGENT_OS_RELAY_POLL_MS || 100)) : undefined;
 pump();
 
-// 停止容器时把信号转给 CLI，让它按自己的方式收尾
-for (const signal of ['SIGTERM', 'SIGINT']) process.on(signal, () => cli.kill(signal));
-cli.on('exit', (code, signal) => {
-  clearInterval(timer);
-  writeAtomic(path.join(receipts, 'state.json'), JSON.stringify({ ...state, acked, exitedAt: new Date().toISOString(), exitCode: code, signal }));
-  process.exit(code ?? 1);
+// 停止容器或核心认领时结束 CLI 进程组，而不遗留仍能写 worktree / 会话文件的工具子进程。
+function fail(error) {
+  if (fatalError) return;
+  fatalError = String(error?.message ?? error);
+  console.error(`本机 relay 无法继续保存会话：${fatalError}`);
+  closed = true; clearInterval(timer); clearTimeout(initializeTimeout);
+  stopping = true;
+  try { if (cli.pid && process.platform !== 'win32') process.kill(-cli.pid, 'SIGTERM'); else cli.kill('SIGTERM'); } catch {}
+  const force = setTimeout(() => { try { if (cli.pid && process.platform !== 'win32') process.kill(-cli.pid, 'SIGKILL'); else cli.kill('SIGKILL'); } catch {} }, 2000);
+  force.unref();
+}
+cli.on('error', fail);
+for (const signal of ['SIGTERM', 'SIGINT']) process.on(signal, () => {
+  if (stopping) return;
+  stopping = true;
+  try { if (cli.pid && process.platform !== 'win32') process.kill(-cli.pid, signal); else cli.kill(signal); } catch {}
+});
+cli.on(snapshots ? 'close' : 'exit', (code, signal) => {
+  clearInterval(timer); clearTimeout(initializeTimeout);
+  try { writeAtomic(path.join(receipts, 'state.json'), JSON.stringify({ ...state, acked, exitedAt: new Date().toISOString(), exitCode: fatalError ? 1 : code, signal, ...(fatalError ? { error: fatalError } : {}) })); }
+  catch (error) { console.error(`无法保存退出回执：${error.message}`); process.exit(1); }
+  process.exit(fatalError ? 1 : code ?? 1);
 });

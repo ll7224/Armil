@@ -9,6 +9,7 @@ import type { CodeHost, RepoRef } from './code-host.js';
 import { DEFAULT_PROVIDER_BASE_URLS, MODEL_PROVIDERS, UPSTREAM_AUTH_MODES, ModelConnectionSchema, managedSourcePath, parseTaskCenterConfig, type ModelConnection, type ModelProvider, type TaskCenterConfig } from './config.js';
 import { managedGitlabTokenEnv, managedKeyEnv, mergeSetupOverlay, readSetupOverlay, setupRevision, writeSetupOverlay, type SetupOverlay } from './setup-overrides.js';
 import { GitLabCodeHost } from './gitlab-host.js';
+import { COCKPIT_PERMISSION_MODES } from './permission.js';
 
 const id = z.string().regex(/^[a-z0-9][a-z0-9-]*$/).max(64);
 const name = z.string().trim().min(1).max(200);
@@ -27,8 +28,8 @@ export type ConnectionDraft = z.infer<typeof ConnectionDraftSchema>;
 export const SetupChangeSchema = z.discriminatedUnion('kind', [
   ConnectionDraftSchema.extend({ kind: z.literal('connection') }),
   z.object({ ...operation, revision: z.string().min(1), kind: z.literal('agent'), agent: z.object({ id, role: name, capabilities: z.array(name).min(1),
-    engine: z.enum(['direct', 'claude-code', 'codex', 'gemini-cli']), provider: z.enum(MODEL_PROVIDERS), model: name,
-    smallModel: name.nullable().optional(), connectionId: id.nullable().optional(), projects: z.array(id).nullable().optional(), maxConcurrency: z.number().int().min(1).max(100).optional() }).strict(), catalogSelection: z.boolean().optional() }).strict(),
+    engine: z.enum(['direct', 'claude-code', 'codex', 'gemini-cli', 'agy']), provider: z.enum(MODEL_PROVIDERS), model: name,
+    smallModel: name.nullable().optional(), connectionId: id.nullable().optional(), permissionMode: z.enum(COCKPIT_PERMISSION_MODES).optional(), projects: z.array(id).nullable().optional(), maxConcurrency: z.number().int().min(1).max(100).optional() }).strict(), catalogSelection: z.boolean().optional() }).strict(),
   z.object({ ...operation, revision: z.string().min(1), kind: z.literal('project'), project: z.object({ id, name,
     /** 核心主机上的本地仓库路径；留空表示由核心按 repositoryUrl 自动克隆 */
     workspaceDir: z.string().trim().max(1024).optional(),

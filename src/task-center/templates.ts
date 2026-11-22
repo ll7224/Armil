@@ -34,6 +34,11 @@ export const PRODUCT_STAGE: StageDefinition = { key: 'product', capability: 'pro
  * 批准后产品阶段才完成（见 product.ts），因此「产品分析」只有一个产品阶段。
  */
 export const STAGE_TEMPLATES = {
+  session: {
+    id: 'session',
+    name: '会话',
+    stages: [{ key: 'session', capability: 'develop' }],
+  },
   development: {
     id: 'development',
     name: '开发',

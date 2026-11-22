@@ -14,6 +14,7 @@ import type { PolicyAction } from './policies.js';
 import { adoptedRelations, conclusionStage, sourceConclusion, type NewRelation, type RelationKind, type RelationOrigin, type RelationStatus, type WorkItemRelation } from './work-item-relations.js';
 import type { Classification } from './classifier.js';
 import type { AgentEngine, ModelRoute } from './config.js';
+import type { CockpitPermissionMode } from './permission.js';
 import type { IssueScore } from './intake.js';
 import { usdToMicros } from './model-usage.js';
 import { ProjectPlanInputSchema, type ProjectPlan, type ProjectPlanInput } from './project-plans.js';
@@ -74,6 +75,10 @@ export interface WorkItem {
   source?: WorkItemSource;
   /** 发布时按阶段能力指定的执行 Agent（能力 → Agent id）；只用于该能力阶段的第一次认领 */
   requestedAgents?: Record<string, string>;
+  /** 驾驶舱会话使用的 Claude 权限模式；旧工作项与非会话工作项缺省 */
+  permissionMode?: CockpitPermissionMode;
+  /** 驾驶舱手动转交的固定来源；首次执行从该提交创建新 worktree。 */
+  sessionSource?: SessionHandoffSource;
   /** 「来源已更新」：开工后来源 Issue 有变化的时间；只是标记，不改变工作项的输入 */
   sourceUpdatedAt?: string;
   /** 发布人：在飞书发布的为 feishu:<显示名>（#105）；桌面端发布与旧记录没有 */
@@ -96,6 +101,19 @@ export interface WorkItem {
   /** ISO 8601 时间 */
   createdAt: string;
   updatedAt: string;
+}
+
+export interface SessionHandoffSource {
+  requestId: string;
+  workItemId: string;
+  stageId: string;
+  attempt: number;
+  round: number;
+  controlVersion: number;
+  agentId?: string;
+  tree: string;
+  commit: string;
+  instruction: string;
 }
 
 /** 工作项中的一个阶段；同一时刻最多一个持有者 */
@@ -189,6 +207,8 @@ export interface NewWorkItem {
   publishedBy?: string;
   /** 绑定的远端机器（PC-04）；调用方先核对机器存在、未吊销且允许该项目 */
   machineId?: string;
+  /** 新建本机会话时固定的 Claude 权限模式；不填则由 Agent 默认决定 */
+  permissionMode?: CockpitPermissionMode;
 }
 
 /**
@@ -619,6 +639,10 @@ export type TaskEvent =
   | { seq: number; type: 'stage_task.takeover'; createdAt: string; payload: { workItemId: string; stageId: string; attempt: number; action: TakeoverAction; actor: string; inputSeq?: number; snapshot?: TakeoverSnapshot; reason?: string; resumedFrom?: number } }
   /** 接管的人对一次工具调用的审批（PC-07 第三片）：允许这一次或拒绝；无人接管时核心按白名单拒绝的不记 */
   | { seq: number; type: 'stage_task.approval'; createdAt: string; payload: { workItemId: string; stageId: string; attempt: number; requestId: string; tool: string; detail: string; scope?: 'turn'; allowed: boolean; actor: string; inputSeq: number } }
+  /** 驾驶舱中会话权限模式的变更；不计入人工介入 */
+  | { seq: number; type: 'stage_task.permission_mode'; createdAt: string; payload: { workItemId: string; stageId: string; attempt: number; from: CockpitPermissionMode; to: CockpitPermissionMode; inputSeq?: number; actor: string } }
+  /** 驾驶舱人工介入记录；权限模式切换与查看不产生此事件 */
+  | { seq: number; type: 'intervention.recorded'; createdAt: string; payload: { intervention: Intervention } }
   /** 审批规则的代办（大厅 L7）：登记待执行、执行、撤销或跳过 */
   | { seq: number; type: 'policy_action.updated'; createdAt: string; payload: { action: PolicyAction } }
   /** 被纠正取代的旧尝试迟到的结果：只留作历史证据，不推进工作项 */
@@ -668,6 +692,61 @@ export interface BillingChange {
 
 export type TaskEventType = TaskEvent['type'];
 
+export const INTERVENTION_CATEGORIES = ['called', 'proactive', 'acceptance', 'handoff', 'escape'] as const;
+export type InterventionCategory = (typeof INTERVENTION_CATEGORIES)[number];
+export interface Intervention {
+  id: number;
+  sourceKey: string;
+  projectId: string;
+  workItemId: string;
+  stageId?: string;
+  attempt?: number;
+  agentId?: string;
+  category: InterventionCategory;
+  subtype: string;
+  permissionMode?: CockpitPermissionMode;
+  actor: string;
+  reason?: string;
+  supersedesId?: number;
+  createdAt: string;
+}
+export interface NewIntervention {
+  sourceKey: string;
+  projectId: string;
+  workItemId: string;
+  stageId?: string;
+  attempt?: number;
+  agentId?: string;
+  category: InterventionCategory;
+  subtype: string;
+  permissionMode?: CockpitPermissionMode;
+  actor: string;
+  reason?: string;
+  supersedesId?: number;
+  createdAt?: string;
+}
+export interface InterventionFilters {
+  projectId?: string;
+  workItemId?: string;
+  from?: string;
+  to?: string;
+}
+export type InterventionCounts = Record<InterventionCategory, number>;
+export interface InterventionSummary {
+  from?: string;
+  to?: string;
+  totals: InterventionCounts;
+  averagePerTask: { called: number; proactive: number; northStarTotal: number; taskCount: number };
+  byCategory: Array<{ category: InterventionCategory; count: number }>;
+  bySubtype: Array<{ category: InterventionCategory; subtype: string; count: number }>;
+  byPermissionMode: Array<{ mode: CockpitPermissionMode | 'unknown'; called: number; proactive: number; count: number }>;
+  byAgent: Array<{ agentId: string | 'unknown'; called: number; proactive: number; count: number }>;
+  perWorkItem: Array<{ workItemId: string; title: string; agentId?: string; counts: InterventionCounts; northStarTotal: number }>;
+}
+function emptyInterventionCounts(): InterventionCounts {
+  return { called: 0, proactive: 0, acceptance: 0, handoff: 0, escape: 0 };
+}
+
 /** 看板快照：workItems 反映的正是 seq 之前（含）全部事件后的状态 */
 export interface Snapshot {
   /** 快照对应的最新事件序号；订阅 SSE 时以此为 Last-Event-ID */
@@ -699,6 +778,8 @@ function toWorkItem(row: Row): WorkItem {
     ...(row.dependencies != null ? { dependencies: JSON.parse(row.dependencies as string) as string[] } : {}),
     ...(row.source != null ? { source: JSON.parse(row.source as string) as WorkItemSource } : {}),
     ...(row.requested_agents != null ? { requestedAgents: JSON.parse(row.requested_agents as string) as Record<string, string> } : {}),
+    ...(row.permission_mode != null ? { permissionMode: row.permission_mode as CockpitPermissionMode } : {}),
+    ...(row.session_source != null ? { sessionSource: JSON.parse(row.session_source as string) as SessionHandoffSource } : {}),
     ...(row.published_by != null ? { publishedBy: row.published_by as string } : {}),
     ...(row.source_updated_at != null ? { sourceUpdatedAt: row.source_updated_at as string } : {}),
     ...(row.ended_at != null ? { endedAt: row.ended_at as string } : {}),
@@ -711,6 +792,25 @@ function toWorkItem(row: Row): WorkItem {
     ...(row.machine_id != null ? { machineId: row.machine_id as string } : {}),
     createdAt: row.created_at as string,
     updatedAt: row.updated_at as string,
+  };
+}
+
+function toIntervention(row: Row): Intervention {
+  return {
+    id: row.id as number,
+    sourceKey: row.source_key as string,
+    projectId: row.project_id as string,
+    workItemId: row.work_item_id as string,
+    ...(row.stage_id != null ? { stageId: row.stage_id as string } : {}),
+    ...(row.attempt != null ? { attempt: row.attempt as number } : {}),
+    ...(row.agent_id != null ? { agentId: row.agent_id as string } : {}),
+    category: row.category as InterventionCategory,
+    subtype: row.subtype as string,
+    ...(row.permission_mode != null ? { permissionMode: row.permission_mode as CockpitPermissionMode } : {}),
+    actor: row.actor as string,
+    ...(row.reason != null ? { reason: row.reason as string } : {}),
+    ...(row.supersedes_id != null ? { supersedesId: row.supersedes_id as number } : {}),
+    createdAt: row.created_at as string,
   };
 }
 
@@ -1003,6 +1103,39 @@ export class TaskStore {
     return this.getWorkItem(id)!;
   }
 
+  sessionHandoffByRequest(requestId: string): WorkItem | undefined {
+    const row = this.db.prepare("SELECT * FROM work_items WHERE session_source IS NOT NULL AND json_extract(session_source, '$.requestId') = ?").get(requestId) as Row | undefined;
+    return row ? toWorkItem(row) : undefined;
+  }
+
+  /** Target creation, lineage and the single handoff intervention commit together. */
+  createSessionHandoff(input: NewWorkItem, source: SessionHandoffSource, permissionMode: CockpitPermissionMode, actor: string): { workItem: WorkItem; created: boolean } {
+    let result!: WorkItem; let created = false;
+    this.transaction(() => {
+      const existing = this.sessionHandoffByRequest(source.requestId);
+      if (existing) {
+        if (Object.entries(source).some(([key, value]) => existing.sessionSource?.[key as keyof SessionHandoffSource] !== value) || existing.requestedAgents?.develop !== input.requestedAgents?.develop)
+          throw new WorkItemControlError(409, '转交请求标识已用于另一项操作，请刷新后重试');
+        result = existing; return;
+      }
+      const item = this.getWorkItem(source.workItemId);
+      const stage = this.getStageTask(source.stageId);
+      if (!item || item.template !== 'session' || item.projectId !== input.projectId || input.template !== 'session'
+        || !stage || stage.workItemId !== item.id || stage.attempts !== source.attempt || item.controlVersion !== source.controlVersion || item.pausedByInstruction)
+        throw new WorkItemControlError(409, '来源会话或执行要求已变化，请刷新后重新转交');
+      if (!input.requestedAgents?.develop || input.requestedAgents.develop === source.agentId)
+        throw new WorkItemControlError(409, '请选择另一个已接入的 Agent');
+      const at = new Date(this.now()).toISOString();
+      result = this.getWorkItem(this.insertWorkItem(input, at, source))!;
+      const intervention = this.insertIntervention({ sourceKey: `handoff:${source.requestId}`, projectId: item.projectId, workItemId: item.id,
+        stageId: stage.id, attempt: stage.attempts, agentId: source.agentId, category: 'handoff', subtype: 'agent_handoff', permissionMode,
+        actor, ...(source.instruction ? { reason: source.instruction } : {}), createdAt: at });
+      if (!intervention) throw new WorkItemControlError(409, '转交记录已存在，请核对来源会话');
+      created = true;
+    });
+    return { workItem: result, created };
+  }
+
   /**
    * 从入站消息发布工作项（#105）：「创建工作项」与「登记这条消息」在同一事务内，
    * 同一条消息重复投递或核心在两步之间崩溃都不会重复创建。
@@ -1021,8 +1154,25 @@ export class TaskStore {
   }
 
   /** 记下人在执行中补充的消息（PC-07）：只是记录，送达由转发进程的回执说明 */
-  recordStageInput(stage: StageTask, inputSeq: number, body: string, actor: string): void {
-    this.transaction(() => this.appendEvent('stage_task.input', { workItemId: stage.workItemId, stageId: stage.id, attempt: stage.attempts, inputSeq, body, actor }, new Date(this.now()).toISOString()));
+  recordStageInput(stage: StageTask, inputSeq: number, body: string, actor: string, intervention?: Omit<NewIntervention, 'createdAt'>): void {
+    this.transaction(() => {
+      const at = new Date(this.now()).toISOString();
+      this.appendEvent('stage_task.input', { workItemId: stage.workItemId, stageId: stage.id, attempt: stage.attempts, inputSeq, body, actor }, at);
+      if (intervention) this.insertIntervention({ ...intervention, createdAt: at });
+    });
+  }
+
+  /** 记下驾驶舱会话的权限模式切换；模式变化不属于介入计数。 */
+  recordPermissionModeChange(stage: StageTask, from: CockpitPermissionMode, to: CockpitPermissionMode, inputSeq: number | undefined, actor: string): void {
+    const at = new Date(this.now()).toISOString();
+    this.transaction(() => {
+      const current = this.getStageTask(stage.id);
+      if (!current || current.status !== 'claimed' || current.attempts !== stage.attempts)
+        throw new WorkItemControlError(409, '执行尝试已变化，权限模式没有应用');
+      if (from !== to) this.appendEvent('stage_task.permission_mode', {
+        workItemId: stage.workItemId, stageId: stage.id, attempt: stage.attempts, from, to, inputSeq, actor,
+      }, at);
+    });
   }
 
   /**
@@ -1071,15 +1221,150 @@ export class TaskStore {
   }
 
   /** 记下接管期间「打断这一步」（PC-07）：控制请求的输入序号，送达与这一轮的结束见执行日志 */
-  recordTakeoverInterrupt(stage: StageTask, inputSeq: number, actor: string): void {
-    this.transaction(() => this.appendEvent('stage_task.takeover',
-      { workItemId: stage.workItemId, stageId: stage.id, attempt: stage.attempts, action: 'interrupted', actor, inputSeq }, new Date(this.now()).toISOString()));
+  recordTakeoverInterrupt(stage: StageTask, inputSeq: number, actor: string, intervention?: Omit<NewIntervention, 'createdAt'>): void {
+    this.transaction(() => {
+      const at = new Date(this.now()).toISOString();
+      this.appendEvent('stage_task.takeover', { workItemId: stage.workItemId, stageId: stage.id, attempt: stage.attempts, action: 'interrupted', actor, inputSeq }, at);
+      if (intervention) this.insertIntervention({ ...intervention, createdAt: at });
+    });
   }
 
   /** 记下接管的人对一次工具调用的审批（PC-07 第三片）；回答本身已写进控制目录 */
-  recordApproval(stage: StageTask, decision: { requestId: string; tool: string; detail: string; scope?: 'turn'; allowed: boolean; inputSeq: number }, actor: string): void {
-    this.transaction(() => this.appendEvent('stage_task.approval',
-      { workItemId: stage.workItemId, stageId: stage.id, attempt: stage.attempts, ...decision, actor }, new Date(this.now()).toISOString()));
+  recordApproval(stage: StageTask, decision: { requestId: string; tool: string; detail: string; scope?: 'turn'; allowed: boolean; inputSeq: number }, actor: string,
+    intervention?: Omit<NewIntervention, 'createdAt'>): void {
+    this.transaction(() => {
+      const at = new Date(this.now()).toISOString();
+      this.appendEvent('stage_task.approval', { workItemId: stage.workItemId, stageId: stage.id, attempt: stage.attempts, ...decision, actor }, at);
+      if (intervention) this.insertIntervention({ ...intervention, createdAt: at });
+    });
+  }
+
+  /** 新增驾驶舱人工行为记录；sourceKey 防止同一请求因重试被计数两次。 */
+  recordSessionIntervention(input: NewIntervention): Intervention | undefined {
+    let result: Intervention | undefined;
+    this.transaction(() => { result = this.insertIntervention(input); });
+    return result;
+  }
+
+  private insertIntervention(input: NewIntervention): Intervention | undefined {
+    const item = this.getWorkItem(input.workItemId);
+    if (!item || item.template !== 'session' || item.projectId !== input.projectId) return undefined;
+    const at = input.createdAt ?? new Date(this.now()).toISOString();
+    const inserted = this.db.prepare(`INSERT OR IGNORE INTO interventions
+      (source_key, project_id, work_item_id, stage_id, attempt, agent_id, category, subtype, permission_mode, actor, reason, supersedes_id, created_at)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
+      .run(input.sourceKey, input.projectId, input.workItemId, input.stageId ?? null, input.attempt ?? null, input.agentId ?? null,
+        input.category, input.subtype, input.permissionMode ?? null, input.actor, input.reason ?? null, input.supersedesId ?? null, at);
+    if (!Number(inserted.changes)) return undefined;
+    const intervention = toIntervention(this.db.prepare('SELECT * FROM interventions WHERE source_key = ?').get(input.sourceKey) as Row);
+    this.appendEvent('intervention.recorded', { intervention }, at);
+    return intervention;
+  }
+
+  listInterventions(filters: InterventionFilters = {}): Intervention[] {
+    const clauses: string[] = [];
+    const values: string[] = [];
+    if (filters.projectId) { clauses.push('project_id = ?'); values.push(filters.projectId); }
+    if (filters.workItemId) { clauses.push('work_item_id = ?'); values.push(filters.workItemId); }
+    if (filters.from) { clauses.push('created_at >= ?'); values.push(filters.from); }
+    if (filters.to) { clauses.push('created_at < ?'); values.push(filters.to); }
+    const rows = this.db.prepare(`SELECT * FROM interventions${clauses.length ? ` WHERE ${clauses.join(' AND ')}` : ''} ORDER BY created_at, id`).all(...values) as Row[];
+    return rows.map(toIntervention);
+  }
+
+  /** 返回当前有效分类；被更正的原始记录仍可通过 listInterventions 读取。 */
+  private listEffectiveInterventions(filters: InterventionFilters = {}): Intervention[] {
+    const clauses: string[] = ['id NOT IN (SELECT supersedes_id FROM interventions WHERE supersedes_id IS NOT NULL)'];
+    const values: string[] = [];
+    if (filters.projectId) { clauses.push('project_id = ?'); values.push(filters.projectId); }
+    if (filters.workItemId) { clauses.push('work_item_id = ?'); values.push(filters.workItemId); }
+    if (filters.from) { clauses.push('created_at >= ?'); values.push(filters.from); }
+    if (filters.to) { clauses.push('created_at < ?'); values.push(filters.to); }
+    return (this.db.prepare(`SELECT * FROM interventions WHERE ${clauses.join(' AND ')} ORDER BY created_at, id`).all(...values) as Row[]).map(toIntervention);
+  }
+
+  /** 更正一条当前有效的介入分类；原记录不变，统计切换到新记录。 */
+  correctIntervention(id: number, category: InterventionCategory, subtype: string, actor: string, reason?: string): Intervention {
+    let result!: Intervention;
+    this.transaction(() => {
+      const original = this.db.prepare('SELECT * FROM interventions WHERE id = ?').get(id) as Row | undefined;
+      if (!original) throw new WorkItemControlError(404, `介入记录不存在: ${id}`);
+      const replaced = this.db.prepare('SELECT 1 FROM interventions WHERE supersedes_id = ? LIMIT 1').get(id);
+      if (replaced) throw new WorkItemControlError(409, '这条介入记录已经更正，请刷新后再操作');
+      const sourceKey = `correction:${id}:${category}:${subtype}:${reason ?? ''}`;
+      const existing = this.db.prepare('SELECT * FROM interventions WHERE source_key = ?').get(sourceKey) as Row | undefined;
+      if (existing) { result = toIntervention(existing); return; }
+      result = this.insertIntervention({
+        sourceKey, projectId: original.project_id as string, workItemId: original.work_item_id as string,
+        ...(original.stage_id != null ? { stageId: original.stage_id as string } : {}), ...(original.attempt != null ? { attempt: original.attempt as number } : {}),
+        ...(original.agent_id != null ? { agentId: original.agent_id as string } : {}), category, subtype,
+        ...(original.permission_mode != null ? { permissionMode: original.permission_mode as CockpitPermissionMode } : {}), actor, reason, supersedesId: id,
+      })!;
+    });
+    return result;
+  }
+
+  cockpitTodayInterventionCounts(projectId: string): InterventionCounts {
+    const date = new Date(this.now());
+    const from = new Date(date.getFullYear(), date.getMonth(), date.getDate()).toISOString();
+    const to = new Date(date.getFullYear(), date.getMonth(), date.getDate() + 1).toISOString();
+    const counts = emptyInterventionCounts();
+    const rows = this.db.prepare('SELECT category, COUNT(*) AS count FROM interventions WHERE id NOT IN (SELECT supersedes_id FROM interventions WHERE supersedes_id IS NOT NULL) AND project_id = ? AND created_at >= ? AND created_at < ? GROUP BY category')
+      .all(projectId, from, to) as Row[];
+    for (const row of rows) counts[row.category as InterventionCategory] = row.count as number;
+    return counts;
+  }
+
+  cockpitInterventionSummary(projectId: string, filters: Omit<InterventionFilters, 'projectId'> = {}): InterventionSummary {
+    const interventions = this.listEffectiveInterventions({ projectId, ...filters });
+    const totals = emptyInterventionCounts();
+    const categories = new Map<InterventionCategory, number>();
+    const subtypes = new Map<string, number>();
+    const modes = new Map<string, { called: number; proactive: number; count: number }>();
+    const agents = new Map<string, { called: number; proactive: number; count: number }>();
+    const perTask = new Map<string, { title: string; agentId?: string; counts: InterventionCounts }>();
+    for (const intervention of interventions) {
+      totals[intervention.category]++;
+      categories.set(intervention.category, (categories.get(intervention.category) ?? 0) + 1);
+      const subtypeKey = `${intervention.category}\u0000${intervention.subtype}`;
+      subtypes.set(subtypeKey, (subtypes.get(subtypeKey) ?? 0) + 1);
+      const modeKey = intervention.permissionMode ?? 'unknown';
+      const mode = modes.get(modeKey) ?? { called: 0, proactive: 0, count: 0 };
+      if (intervention.category === 'called') mode.called++;
+      if (intervention.category === 'proactive') mode.proactive++;
+      mode.count++;
+      modes.set(modeKey, mode);
+      const agentKey = intervention.agentId ?? 'unknown';
+      const agent = agents.get(agentKey) ?? { called: 0, proactive: 0, count: 0 };
+      if (intervention.category === 'called') agent.called++;
+      if (intervention.category === 'proactive') agent.proactive++;
+      agent.count++;
+      agents.set(agentKey, agent);
+      if (!perTask.has(intervention.workItemId)) {
+        const item = this.getWorkItem(intervention.workItemId);
+        perTask.set(intervention.workItemId, { title: item?.title ?? intervention.workItemId, agentId: intervention.agentId, counts: emptyInterventionCounts() });
+      }
+      perTask.get(intervention.workItemId)!.counts[intervention.category]++;
+    }
+    const taskRows = this.db.prepare(`SELECT id, title FROM work_items WHERE project_id = ? AND template = 'session'
+      ${filters.from ? 'AND created_at >= ?' : ''} ${filters.to ? 'AND created_at < ?' : ''} ORDER BY created_at, id`)
+      .all(projectId, ...(filters.from ? [filters.from] : []), ...(filters.to ? [filters.to] : [])) as Row[];
+    for (const row of taskRows) if (!perTask.has(row.id as string)) perTask.set(row.id as string, { title: row.title as string, counts: emptyInterventionCounts() });
+    const taskCount = taskRows.length;
+    const called = totals.called;
+    const proactive = totals.proactive;
+    const groupedModes = [...modes].map(([mode, count]) => ({ mode: mode as CockpitPermissionMode | 'unknown', ...count }));
+    const groupedAgents = [...agents].map(([agentId, count]) => ({ agentId, ...count }));
+    return {
+      ...(filters.from ? { from: filters.from } : {}), ...(filters.to ? { to: filters.to } : {}), totals,
+      averagePerTask: { called: taskCount ? called / taskCount : 0, proactive: taskCount ? proactive / taskCount : 0,
+        northStarTotal: taskCount ? (called + proactive) / taskCount : 0, taskCount },
+      byCategory: [...categories].map(([category, count]) => ({ category, count })),
+      bySubtype: [...subtypes].map(([key, count]) => { const [category, subtype] = key.split('\u0000'); return { category: category as InterventionCategory, subtype, count }; }),
+      byPermissionMode: groupedModes, byAgent: groupedAgents,
+      perWorkItem: [...perTask].map(([workItemId, item]) => ({ workItemId, title: item.title, ...(item.agentId ? { agentId: item.agentId } : {}), counts: item.counts,
+        northStarTotal: item.counts.called + item.counts.proactive })),
+    };
   }
 
   /**
@@ -1226,15 +1511,16 @@ export class TaskStore {
   }
 
   /** createWorkItem 的事务内实现；返回新工作项 id */
-  private insertWorkItem(input: NewWorkItem, at: string): string {
+  private insertWorkItem(input: NewWorkItem, at: string, sessionSource?: SessionHandoffSource): string {
     const id = randomUUID();
     const stages = input.template ? templateStages(input.template, { needsProduct: input.needsProduct }) : [CLASSIFY_STAGE];
     this.db.prepare(`
-      INSERT INTO work_items (id, project_id, template, title, goal, background, status, classification, source, requested_agents, published_by, machine_id, created_at, updated_at)
-      VALUES (?, ?, ?, ?, ?, ?, 'pending', ?, ?, ?, ?, ?, ?, ?)
+      INSERT INTO work_items (id, project_id, template, title, goal, background, status, classification, source, requested_agents, published_by, machine_id, permission_mode, session_source, created_at, updated_at)
+      VALUES (?, ?, ?, ?, ?, ?, 'pending', ?, ?, ?, ?, ?, ?, ?, ?, ?)
     `).run(id, input.projectId, input.template ?? TRIAGE_TEMPLATE, input.title, input.goal, input.background ?? null,
       input.classification ? JSON.stringify(input.classification) : null, input.source ? JSON.stringify(input.source) : null,
-      input.requestedAgents && Object.keys(input.requestedAgents).length ? JSON.stringify(input.requestedAgents) : null, input.publishedBy ?? null, input.machineId ?? null, at, at);
+      input.requestedAgents && Object.keys(input.requestedAgents).length ? JSON.stringify(input.requestedAgents) : null, input.publishedBy ?? null,
+      input.machineId ?? null, input.permissionMode ?? null, sessionSource ? JSON.stringify(sessionSource) : null, at, at);
     this.insertStages(id, 0, stages, at);
     this.appendEvent('work_item.created', { workItem: this.getWorkItem(id)!, stages: this.listStageTasks(id) }, at);
     return id;
@@ -1901,13 +2187,13 @@ export class TaskStore {
             waiting_reason = NULL, attempts = attempts + 1, input_revision = :revision, control_version = :control, updated_at = :at,
             -- 续接请求（PC-07 第五片）只用于这一次认领：这次尝试接着那次的会话，并由申请人直接接管
             resumed_from = resume_request_attempt,
-            takeover_by = CASE WHEN resume_request_by IS NOT NULL THEN resume_request_by ELSE takeover_by END,
-            takeover_at = CASE WHEN resume_request_by IS NOT NULL THEN :at ELSE takeover_at END,
-            takeover_attempt = CASE WHEN resume_request_by IS NOT NULL THEN attempts + 1 ELSE takeover_attempt END,
+            takeover_by = CASE WHEN :session THEN 'admin' WHEN resume_request_by IS NOT NULL THEN resume_request_by ELSE takeover_by END,
+            takeover_at = CASE WHEN :session OR resume_request_by IS NOT NULL THEN :at ELSE takeover_at END,
+            takeover_attempt = CASE WHEN :session OR resume_request_by IS NOT NULL THEN attempts + 1 ELSE takeover_attempt END,
             resume_request_attempt = NULL, resume_request_by = NULL
         WHERE id = :id AND ${CLAIMABLE} AND (retry_agent_id IS NULL OR retry_agent_id = :agent)
       `).run({ id: stageId, owner, expires: now + leaseMs, agent: agentId ?? null, now, at: new Date(now).toISOString(),
-        revision: item.inputRevision, control: item.controlVersion });
+        revision: item.inputRevision, control: item.controlVersion, session: item.template === 'session' ? 1 : 0 });
       claimed = changes === 1;
       if (!claimed) return;
       const at = new Date(now).toISOString();
@@ -1915,7 +2201,7 @@ export class TaskStore {
       this.markInstructionsLoaded(stage, item.inputRevision, at);
       this.deliverContexts(stage, item.inputRevision, at);
       this.appendEvent('stage_task.updated', { stageTask: stage, ...(route ? { route } : {}) }, at);
-      if (stage.resumedFrom && stage.takeover)
+      if (stage.takeover && (stage.resumedFrom || item.template === 'session'))
         this.appendEvent('stage_task.takeover', { workItemId: stage.workItemId, stageId, attempt: stage.attempts, action: 'taken', actor: stage.takeover.by, resumedFrom: stage.resumedFrom }, at);
       const { changes: started } = this.db.prepare(`
         UPDATE work_items SET status = 'running', updated_at = ? WHERE id = ? AND status = 'pending'

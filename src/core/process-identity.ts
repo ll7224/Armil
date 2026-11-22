@@ -20,8 +20,9 @@ export function processAlive(pid: number): boolean {
 /**
  * 读取进程启动标识；进程不存在或无法读取时返回 undefined。
  * Linux 用「开机 id + /proc/<pid>/stat 的启动时刻」，重启电脑或换容器都会变化；其他平台用 ps 的启动时间（秒级）。
+ * ps 路径可显式使用 UTC，以核对 Claude 原生登记的启动时间；默认保留已有核心锁与租约的本地时间格式。
  */
-export function processStartedAt(pid: number): string | undefined {
+export function processStartedAt(pid: number, timezone?: 'UTC'): string | undefined {
   try {
     if (process.platform === 'linux') {
       const stat = readFileSync(`/proc/${pid}/stat`, 'utf8');
@@ -31,7 +32,7 @@ export function processStartedAt(pid: number): string | undefined {
       return starttime ? `${bootId}:${starttime}` : undefined;
     }
     const started = execFileSync('ps', ['-o', 'lstart=', '-p', String(pid)], {
-      encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'], timeout: 2000, env: { ...process.env, LC_ALL: 'C' },
+      encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'], timeout: 2000, env: { ...process.env, LC_ALL: 'C', ...(timezone ? { TZ: timezone } : {}) },
     }).trim();
     return started || undefined;
   } catch {

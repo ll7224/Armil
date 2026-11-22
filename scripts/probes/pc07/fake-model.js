@@ -3,6 +3,7 @@
 // 规则：最后一条用户输入含 RUN-TOOL 且还没有工具结果时，要求执行一次 `sleep 6; echo slept`（给运行中输入留时间）；
 // 同时含 WRITE-A / WRITE-B 时改为往当前目录写 approved-a.txt / denied-b.txt（takeover-e2e 用来触发白名单外的审批；
 // Codex 设了 ESCALATE_DIR 时改写到那个目录并要求越过沙箱，takeover-codex-e2e 用）；
+// GEMINI_TOOL_OVERRIDES / GEMINI_TOOL_ARGS 可为隔离探针按 marker 选工具并指定参数。
 // 其余情况回复一句带请求序号的文本。DELAY_MS 让每个回复晚一些结束。
 const http = require('http'); const fs = require('fs');
 const LOG = process.env.LOG || '/work/requests.jsonl';
@@ -70,11 +71,21 @@ function responses(body, id, r) {
 }
 
 function gemini(body, id, r, stream) {
-  const contents = body.contents || []; const last = contents[contents.length - 1] || {};
+  const contents = body.contents || [];
+  // agy adds this notice after the user input on the first prompt after load.
+  // Opt in only for restore probes; the original request is still logged above.
+  const isRestartNotice = content => content.role === 'user' && content.parts?.length && content.parts.every(part => typeof part.text === 'string'
+    && part.text.startsWith('The following is a <SYSTEM_MESSAGE> not actually sent by the user.')
+    && part.text.includes('[Notice] All your subagents and background tasks have been stopped due to server restart.'));
+  const relevant = process.env.GEMINI_SKIP_RESTART_NOTICE === '1' ? contents.filter(content => !isRestartNotice(content)) : contents;
+  const last = relevant[relevant.length - 1] || {};
   const lastIsToolResult = (last.parts || []).some(p => p.functionResponse);
-  const tool = process.env.GEMINI_TOOL || 'run_shell_command';
+  const overrides = JSON.parse(process.env.GEMINI_TOOL_OVERRIDES || '{}');
+  const tool = Object.entries(overrides).find(([marker]) => has(last, marker))?.[1] || process.env.GEMINI_TOOL || 'run_shell_command';
   const wantTool = !lastIsToolResult && has(last, 'RUN-TOOL') && text(body.tools || []).includes(tool);
-  const args = tool === 'web_fetch' ? { prompt: 'summarize https://example.com' } : { command: CMD };
+  const args = JSON.parse(process.env.GEMINI_TOOL_ARGS || '{}')[tool] ?? (tool === 'web_fetch' ? { prompt: 'summarize https://example.com' }
+    : tool === 'run_command' ? { CommandLine: CMD, toolSummary: 'Run the probe command', WaitMsBeforeAsync: 0 }
+      : { command: CMD });
   const parts = wantTool ? [{ functionCall: { name: tool, args } }] : [{ text: `ACK-${id}` }];
   const chunk = { candidates: [{ content: { role: 'model', parts }, finishReason: 'STOP' }], usageMetadata: { promptTokenCount: 1, candidatesTokenCount: 1, totalTokenCount: 2 } };
   if (stream) { r.writeHead(200, { 'content-type': 'text/event-stream' }); r.end(`data: ${JSON.stringify(chunk)}\r\n\r\n`); }
