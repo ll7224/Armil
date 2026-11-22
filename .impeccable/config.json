@@ -1,0 +1,25 @@
+{
+  "buildPath": "code",
+  "hook": {
+    "enabled": true,
+    "limits": {
+      "maxFindings": 5,
+      "maxChars": 8000
+    }
+  },
+  "detector": {
+    "ignoreRules": [],
+    "ignoreFiles": [],
+    "ignoreValues": [
+      {
+        "rule": "side-tab",
+        "value": "*",
+        "files": [
+          "desktop/src/styles.css"
+        ],
+        "createdAt": "2026-11-22T16:47:55.476Z",
+        "reason": "DESIGN.md: Shapes rule specifies 3px left border on policy-pending and proposal blocks"
+      }
+    ]
+  }
+}

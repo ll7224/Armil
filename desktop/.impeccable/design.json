@@ -1,6 +1,6 @@
 {
   "schemaVersion": 2,
-  "generatedAt": "2026-11-13T06:28:28.699279+00:00",
+  "generatedAt": "2026-11-22T15:51:49.411Z",
   "title": "Design System: 偃师",
   "extensions": {
     "colorMeta": {
@@ -220,182 +220,182 @@
         "role": "neutral",
         "displayName": "图纸（夜间）",
         "tonalRamp": [
-          "oklch(from #0c2236 0.15 c h)",
-          "oklch(from #0c2236 0.26 c h)",
-          "oklch(from #0c2236 0.38 c h)",
-          "oklch(from #0c2236 0.5 c h)",
-          "oklch(from #0c2236 0.62 c h)",
-          "oklch(from #0c2236 0.74 c h)",
-          "oklch(from #0c2236 0.85 c h)",
-          "oklch(from #0c2236 0.95 c h)"
+          "oklch(from #111214 0.15 c h)",
+          "oklch(from #111214 0.26 c h)",
+          "oklch(from #111214 0.38 c h)",
+          "oklch(from #111214 0.5 c h)",
+          "oklch(from #111214 0.62 c h)",
+          "oklch(from #111214 0.74 c h)",
+          "oklch(from #111214 0.85 c h)",
+          "oklch(from #111214 0.95 c h)"
         ]
       },
       "panel-night": {
         "role": "neutral",
         "displayName": "面板（夜间）",
         "tonalRamp": [
-          "oklch(from #112b42 0.15 c h)",
-          "oklch(from #112b42 0.26 c h)",
-          "oklch(from #112b42 0.38 c h)",
-          "oklch(from #112b42 0.5 c h)",
-          "oklch(from #112b42 0.62 c h)",
-          "oklch(from #112b42 0.74 c h)",
-          "oklch(from #112b42 0.85 c h)",
-          "oklch(from #112b42 0.95 c h)"
+          "oklch(from #18191c 0.15 c h)",
+          "oklch(from #18191c 0.26 c h)",
+          "oklch(from #18191c 0.38 c h)",
+          "oklch(from #18191c 0.5 c h)",
+          "oklch(from #18191c 0.62 c h)",
+          "oklch(from #18191c 0.74 c h)",
+          "oklch(from #18191c 0.85 c h)",
+          "oklch(from #18191c 0.95 c h)"
         ]
       },
       "sunk-night": {
         "role": "neutral",
         "displayName": "凹槽（夜间）",
         "tonalRamp": [
-          "oklch(from #081a2a 0.15 c h)",
-          "oklch(from #081a2a 0.26 c h)",
-          "oklch(from #081a2a 0.38 c h)",
-          "oklch(from #081a2a 0.5 c h)",
-          "oklch(from #081a2a 0.62 c h)",
-          "oklch(from #081a2a 0.74 c h)",
-          "oklch(from #081a2a 0.85 c h)",
-          "oklch(from #081a2a 0.95 c h)"
+          "oklch(from #222428 0.15 c h)",
+          "oklch(from #222428 0.26 c h)",
+          "oklch(from #222428 0.38 c h)",
+          "oklch(from #222428 0.5 c h)",
+          "oklch(from #222428 0.62 c h)",
+          "oklch(from #222428 0.74 c h)",
+          "oklch(from #222428 0.85 c h)",
+          "oklch(from #222428 0.95 c h)"
         ]
       },
       "grid-night": {
         "role": "neutral",
         "displayName": "网格线（夜间）",
         "tonalRamp": [
-          "oklch(from #19374f 0.15 c h)",
-          "oklch(from #19374f 0.26 c h)",
-          "oklch(from #19374f 0.38 c h)",
-          "oklch(from #19374f 0.5 c h)",
-          "oklch(from #19374f 0.62 c h)",
-          "oklch(from #19374f 0.74 c h)",
-          "oklch(from #19374f 0.85 c h)",
-          "oklch(from #19374f 0.95 c h)"
+          "oklch(from #24262b 0.15 c h)",
+          "oklch(from #24262b 0.26 c h)",
+          "oklch(from #24262b 0.38 c h)",
+          "oklch(from #24262b 0.5 c h)",
+          "oklch(from #24262b 0.62 c h)",
+          "oklch(from #24262b 0.74 c h)",
+          "oklch(from #24262b 0.85 c h)",
+          "oklch(from #24262b 0.95 c h)"
         ]
       },
       "grid-strong-night": {
         "role": "neutral",
         "displayName": "粗网格（夜间）",
         "tonalRamp": [
-          "oklch(from #27506e 0.15 c h)",
-          "oklch(from #27506e 0.26 c h)",
-          "oklch(from #27506e 0.38 c h)",
-          "oklch(from #27506e 0.5 c h)",
-          "oklch(from #27506e 0.62 c h)",
-          "oklch(from #27506e 0.74 c h)",
-          "oklch(from #27506e 0.85 c h)",
-          "oklch(from #27506e 0.95 c h)"
+          "oklch(from #32353d 0.15 c h)",
+          "oklch(from #32353d 0.26 c h)",
+          "oklch(from #32353d 0.38 c h)",
+          "oklch(from #32353d 0.5 c h)",
+          "oklch(from #32353d 0.62 c h)",
+          "oklch(from #32353d 0.74 c h)",
+          "oklch(from #32353d 0.85 c h)",
+          "oklch(from #32353d 0.95 c h)"
         ]
       },
       "ink-night": {
         "role": "neutral",
         "displayName": "墨（夜间）",
         "tonalRamp": [
-          "oklch(from #e8eff5 0.15 c h)",
-          "oklch(from #e8eff5 0.26 c h)",
-          "oklch(from #e8eff5 0.38 c h)",
-          "oklch(from #e8eff5 0.5 c h)",
-          "oklch(from #e8eff5 0.62 c h)",
-          "oklch(from #e8eff5 0.74 c h)",
-          "oklch(from #e8eff5 0.85 c h)",
-          "oklch(from #e8eff5 0.95 c h)"
+          "oklch(from #f0f1f3 0.15 c h)",
+          "oklch(from #f0f1f3 0.26 c h)",
+          "oklch(from #f0f1f3 0.38 c h)",
+          "oklch(from #f0f1f3 0.5 c h)",
+          "oklch(from #f0f1f3 0.62 c h)",
+          "oklch(from #f0f1f3 0.74 c h)",
+          "oklch(from #f0f1f3 0.85 c h)",
+          "oklch(from #f0f1f3 0.95 c h)"
         ]
       },
       "ink-2-night": {
         "role": "neutral",
         "displayName": "次墨（夜间）",
         "tonalRamp": [
-          "oklch(from #b8c8d6 0.15 c h)",
-          "oklch(from #b8c8d6 0.26 c h)",
-          "oklch(from #b8c8d6 0.38 c h)",
-          "oklch(from #b8c8d6 0.5 c h)",
-          "oklch(from #b8c8d6 0.62 c h)",
-          "oklch(from #b8c8d6 0.74 c h)",
-          "oklch(from #b8c8d6 0.85 c h)",
-          "oklch(from #b8c8d6 0.95 c h)"
+          "oklch(from #b4b8c0 0.15 c h)",
+          "oklch(from #b4b8c0 0.26 c h)",
+          "oklch(from #b4b8c0 0.38 c h)",
+          "oklch(from #b4b8c0 0.5 c h)",
+          "oklch(from #b4b8c0 0.62 c h)",
+          "oklch(from #b4b8c0 0.74 c h)",
+          "oklch(from #b4b8c0 0.85 c h)",
+          "oklch(from #b4b8c0 0.95 c h)"
         ]
       },
       "ink-3-night": {
         "role": "neutral",
         "displayName": "说明墨（夜间）",
         "tonalRamp": [
-          "oklch(from #9db2c4 0.15 c h)",
-          "oklch(from #9db2c4 0.26 c h)",
-          "oklch(from #9db2c4 0.38 c h)",
-          "oklch(from #9db2c4 0.5 c h)",
-          "oklch(from #9db2c4 0.62 c h)",
-          "oklch(from #9db2c4 0.74 c h)",
-          "oklch(from #9db2c4 0.85 c h)",
-          "oklch(from #9db2c4 0.95 c h)"
+          "oklch(from #888d97 0.15 c h)",
+          "oklch(from #888d97 0.26 c h)",
+          "oklch(from #888d97 0.38 c h)",
+          "oklch(from #888d97 0.5 c h)",
+          "oklch(from #888d97 0.62 c h)",
+          "oklch(from #888d97 0.74 c h)",
+          "oklch(from #888d97 0.85 c h)",
+          "oklch(from #888d97 0.95 c h)"
         ]
       },
       "run-night": {
         "role": "primary",
         "displayName": "信号蓝（夜间）",
         "tonalRamp": [
-          "oklch(from #8cc8ff 0.15 c h)",
-          "oklch(from #8cc8ff 0.26 c h)",
-          "oklch(from #8cc8ff 0.38 c h)",
-          "oklch(from #8cc8ff 0.5 c h)",
-          "oklch(from #8cc8ff 0.62 c h)",
-          "oklch(from #8cc8ff 0.74 c h)",
-          "oklch(from #8cc8ff 0.85 c h)",
-          "oklch(from #8cc8ff 0.95 c h)"
+          "oklch(from #6eb2ff 0.15 c h)",
+          "oklch(from #6eb2ff 0.26 c h)",
+          "oklch(from #6eb2ff 0.38 c h)",
+          "oklch(from #6eb2ff 0.5 c h)",
+          "oklch(from #6eb2ff 0.62 c h)",
+          "oklch(from #6eb2ff 0.74 c h)",
+          "oklch(from #6eb2ff 0.85 c h)",
+          "oklch(from #6eb2ff 0.95 c h)"
         ]
       },
       "on-run-night": {
         "role": "primary",
         "displayName": "信号蓝上的字（夜间）",
         "tonalRamp": [
-          "oklch(from #06192b 0.15 c h)",
-          "oklch(from #06192b 0.26 c h)",
-          "oklch(from #06192b 0.38 c h)",
-          "oklch(from #06192b 0.5 c h)",
-          "oklch(from #06192b 0.62 c h)",
-          "oklch(from #06192b 0.74 c h)",
-          "oklch(from #06192b 0.85 c h)",
-          "oklch(from #06192b 0.95 c h)"
+          "oklch(from #0b1623 0.15 c h)",
+          "oklch(from #0b1623 0.26 c h)",
+          "oklch(from #0b1623 0.38 c h)",
+          "oklch(from #0b1623 0.5 c h)",
+          "oklch(from #0b1623 0.62 c h)",
+          "oklch(from #0b1623 0.74 c h)",
+          "oklch(from #0b1623 0.85 c h)",
+          "oklch(from #0b1623 0.95 c h)"
         ]
       },
       "stop-night": {
         "role": "secondary",
         "displayName": "等你处理红（夜间）",
         "tonalRamp": [
-          "oklch(from #ff7d5e 0.15 c h)",
-          "oklch(from #ff7d5e 0.26 c h)",
-          "oklch(from #ff7d5e 0.38 c h)",
-          "oklch(from #ff7d5e 0.5 c h)",
-          "oklch(from #ff7d5e 0.62 c h)",
-          "oklch(from #ff7d5e 0.74 c h)",
-          "oklch(from #ff7d5e 0.85 c h)",
-          "oklch(from #ff7d5e 0.95 c h)"
+          "oklch(from #ff7866 0.15 c h)",
+          "oklch(from #ff7866 0.26 c h)",
+          "oklch(from #ff7866 0.38 c h)",
+          "oklch(from #ff7866 0.5 c h)",
+          "oklch(from #ff7866 0.62 c h)",
+          "oklch(from #ff7866 0.74 c h)",
+          "oklch(from #ff7866 0.85 c h)",
+          "oklch(from #ff7866 0.95 c h)"
         ]
       },
       "on-stop-night": {
         "role": "secondary",
         "displayName": "红上的字（夜间）",
         "tonalRamp": [
-          "oklch(from #2a0b04 0.15 c h)",
-          "oklch(from #2a0b04 0.26 c h)",
-          "oklch(from #2a0b04 0.38 c h)",
-          "oklch(from #2a0b04 0.5 c h)",
-          "oklch(from #2a0b04 0.62 c h)",
-          "oklch(from #2a0b04 0.74 c h)",
-          "oklch(from #2a0b04 0.85 c h)",
-          "oklch(from #2a0b04 0.95 c h)"
+          "oklch(from #240905 0.15 c h)",
+          "oklch(from #240905 0.26 c h)",
+          "oklch(from #240905 0.38 c h)",
+          "oklch(from #240905 0.5 c h)",
+          "oklch(from #240905 0.62 c h)",
+          "oklch(from #240905 0.74 c h)",
+          "oklch(from #240905 0.85 c h)",
+          "oklch(from #240905 0.95 c h)"
         ]
       },
       "done-night": {
         "role": "neutral",
         "displayName": "已结束灰（夜间）",
         "tonalRamp": [
-          "oklch(from #7e97ab 0.15 c h)",
-          "oklch(from #7e97ab 0.26 c h)",
-          "oklch(from #7e97ab 0.38 c h)",
-          "oklch(from #7e97ab 0.5 c h)",
-          "oklch(from #7e97ab 0.62 c h)",
-          "oklch(from #7e97ab 0.74 c h)",
-          "oklch(from #7e97ab 0.85 c h)",
-          "oklch(from #7e97ab 0.95 c h)"
+          "oklch(from #7a808a 0.15 c h)",
+          "oklch(from #7a808a 0.26 c h)",
+          "oklch(from #7a808a 0.38 c h)",
+          "oklch(from #7a808a 0.5 c h)",
+          "oklch(from #7a808a 0.62 c h)",
+          "oklch(from #7a808a 0.74 c h)",
+          "oklch(from #7a808a 0.85 c h)",
+          "oklch(from #7a808a 0.95 c h)"
         ]
       }
     },
@@ -577,7 +577,7 @@
       },
       {
         "name": "Night Rewrite",
-        "body": "暗色不是反相：图纸换成晒图深蓝，信号色提亮（蓝 #8cc8ff、红 #ff7d5e），其上的字改为深色；正文与说明对比度 ≥ 4.5:1。",
+        "body": "暗色不是反相：换成石墨炭夜中性深色（#111214 / #18191c），信号色提亮（蓝 #6eb2ff、红 #ff7866），其上的字改为深色；正文与说明对比度 ≥ 4.5:1。",
         "section": "colors"
       },
       {
@@ -597,7 +597,7 @@
       }
     ],
     "dos": [
-      "Do 红色只用于等你决定的事与决定按钮（stop #cf2f24 / 夜 #ff7d5e）。",
+      "Do 红色只用于等你决定的事与决定按钮（stop #cf2f24 / 夜 #ff7866）。",
       "Do 数字、编号、时刻用 Barlow Semi Condensed 等宽数字（`.n`）。",
       "Do 详情、表单、对话都在右侧抽屉里打开，Esc 关闭。",
       "Do 文案用研发的说法：「已等 3 天 18 时」「coder · 研发 已 1 时」「核心 · 合并中」。",
