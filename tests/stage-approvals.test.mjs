@@ -157,14 +157,16 @@ test('HTTP: approvals need the takeover, accept only allow / deny, and record th
   const item = store.createWorkItem({ projectId: 'p', template: 'development', title: 't', goal: 'g' });
   const develop = store.listStageTasks(item.id)[0];
   store.claimStage(develop.id, 'core', 60_000, 'coder');
+  const DENY_REQ = 'deny-request';
   const approvals = [{ id: REQ, tool: 'Bash', detail: 'npm install left-pad', at: new Date().toISOString(), status: 'pending' }];
   const liveInput = {
     liveState: async () => ({ available: true, inputs: [], approvals }),
     sendInput: async () => 2, takeOver: async () => {}, interrupt: async () => 3, handBack: async () => ({ head: 'h', commits: [], modified: [] }),
-    decide: async (stage, requestId, allow) => {
+    decide: async (stage, requestId, allow, actor, message) => {
       const request = approvals.find(a => a.id === requestId);
       if (!request) throw new Error('没有这个审批请求');
       if (request.status !== 'pending') throw new Error('这个请求已经允许过了');
+      liveInput.lastMessage = message;
       Object.assign(request, { status: allow ? 'allowed' : 'denied', by: 'admin' });
       return { seq: 4, request };
     },
@@ -192,10 +194,17 @@ test('HTTP: approvals need the takeover, accept only allow / deny, and record th
   assert.equal(allowed.status, 202);
   assert.equal(allowed.body.approval.status, 'allowed');
   assert.match((await decide({ decision: 'deny' })).body.error, /已经允许过了/);
+  approvals.push({ id: DENY_REQ, tool: 'Bash', detail: 'rm -rf build', at: new Date().toISOString(), status: 'pending' });
+  const denied = await decide({ decision: 'deny', message: '不要删除构建产物，改用增量构建。' }, DENY_REQ);
+  assert.equal(denied.status, 202);
+  assert.equal(liveInput.lastMessage, '不要删除构建产物，改用增量构建。');
   const activity = StageActivitySchema.parse(await (await fetch(`${base}/activity`, { headers })).json());
-  assert.deepEqual(activity.approvals.map(a => [a.id, a.status, a.by]), [[REQ, 'allowed', 'admin']]);
+  assert.deepEqual(activity.approvals.map(a => [a.id, a.status, a.by]), [[REQ, 'allowed', 'admin'], [DENY_REQ, 'denied', 'admin']]);
   const events = store.listEventsAfter(0).filter(e => e.type === 'stage_task.approval');
-  assert.deepEqual(events.map(e => [e.payload.requestId, e.payload.allowed, e.payload.detail, e.payload.actor]), [[REQ, true, 'npm install left-pad', 'admin']]);
+  assert.deepEqual(events.map(e => [e.payload.requestId, e.payload.allowed, e.payload.detail, e.payload.actor]), [
+    [REQ, true, 'npm install left-pad', 'admin'],
+    [DENY_REQ, false, 'rm -rf build', 'admin'],
+  ]);
   for (const event of events) assert.doesNotThrow(() => TaskEventSchema.parse(event));
   assert.ok(buildOpenApiDocument('test').paths['/api/v1/stages/{id}/approvals/{requestId}'].post);
 });

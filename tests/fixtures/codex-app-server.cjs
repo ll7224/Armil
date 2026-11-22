@@ -1,0 +1,124 @@
+// Isolated Codex app-server fixture. It never starts a model or a real command.
+const fs = require('node:fs');
+const path = require('node:path');
+const readline = require('node:readline');
+const home = process.env.CODEX_HOME;
+if (!home) throw new Error('The fixture requires an isolated CODEX_HOME');
+let threadId = 'codex-fixture-thread';
+let active;
+let pendingApproval;
+let lock;
+let rollout;
+let number = 0;
+let policy = 'on-request';
+const write = message => process.stdout.write(`${JSON.stringify(message)}\n`);
+const notify = (method, params) => write({ method, params: { threadId, ...params } });
+const record = (type, payload) => fs.appendFileSync(rollout, `${JSON.stringify({ timestamp: new Date().toISOString(), type, payload })}\n`);
+const itemEvent = (method, turnId, item) => notify(method, { turnId, item });
+const rpcError = (id, message) => write({ id, error: { code: -32600, message } });
+function release() {
+  if (active?.timer) clearTimeout(active.timer);
+  if (lock && fs.existsSync(lock) && fs.readFileSync(lock, 'utf8') === String(process.pid)) fs.unlinkSync(lock);
+}
+function open(id, params, resume) {
+  threadId = resume ? params.threadId : threadId;
+  fs.mkdirSync(path.join(home, 'thread-writer-locks'), { recursive: true });
+  lock = path.join(home, 'thread-writer-locks', `${threadId}.lock`);
+  if (fs.existsSync(lock)) {
+    const pid = Number(fs.readFileSync(lock, 'utf8'));
+    try { process.kill(pid, 0); return rpcError(id, `thread ${threadId} already has an active writer`); }
+    catch { fs.unlinkSync(lock); }
+  }
+  fs.writeFileSync(lock, String(process.pid), { flag: 'wx' });
+  const directory = path.join(home, 'sessions', '2026', '11', '21');
+  fs.mkdirSync(directory, { recursive: true });
+  rollout = path.join(directory, `rollout-2026-11-21T00-00-00-${threadId}.jsonl`);
+  if (!fs.existsSync(rollout)) record('session_meta', { id: threadId, cwd: params.cwd });
+  number = fs.readFileSync(rollout, 'utf8').split('\n').filter(line => line.includes('"type":"task_started"')).length;
+  policy = params.approvalPolicy;
+  write({ id, result: { thread: { id: threadId, path: rollout, turns: resume ? [{ id: 'old-turn', status: 'completed', items: [{ type: 'agentMessage', id: 'old-message', text: '旧历史不能重复导入' }] }] : [] } } });
+  if (resume) itemEvent('item/completed', 'old-turn', { type: 'agentMessage', id: 'old-message', text: '旧历史不能重复导入' });
+}
+function user(text) {
+  const id = `user-${active.id}-${active.inputs.length}`;
+  active.inputs.push(text);
+  const item = { type: 'userMessage', id, content: [{ type: 'text', text }] };
+  itemEvent('item/completed', active.id, item);
+  record('response_item', { type: 'message', role: 'user', content: [{ type: 'input_text', text }] });
+  record('event_msg', { type: 'item_completed', item: { ...item, type: 'UserMessage' } });
+}
+function complete(text, status = 'completed') {
+  if (!active) return;
+  const turn = active;
+  if (turn.timer) clearTimeout(turn.timer);
+  const item = { type: 'agentMessage', id: `answer-${turn.id}`, text };
+  itemEvent('item/completed', turn.id, item);
+  record('response_item', { type: 'message', role: 'assistant', id: item.id, content: [{ type: 'output_text', text }] });
+  record('event_msg', { type: 'item_completed', item: { type: 'AgentMessage', id: item.id, content: [{ type: 'Text', text }] } });
+  record('event_msg', { type: status === 'interrupted' ? 'turn_aborted' : 'task_complete', turn_id: turn.id, last_agent_message: text });
+  notify('turn/completed', { turn: { id: turn.id, status, durationMs: Date.now() - turn.at, error: null } });
+  active = undefined;
+  pendingApproval = undefined;
+}
+function toolResult(allow) {
+  const call = pendingApproval;
+  if (!call || !active) return;
+  const output = allow ? `executed\n${'详细输出\n'.repeat(3000)}` : 'rejected by permission policy';
+  if (allow) fs.writeFileSync(call.file, 'executed');
+  const item = { type: 'commandExecution', id: call.id, command: call.command, cwd: process.cwd(), status: allow ? 'completed' : 'declined', aggregatedOutput: output, exitCode: allow ? 0 : null };
+  itemEvent('item/completed', active.id, item);
+  record('event_msg', { type: 'item_completed', item: { type: 'CommandExecution', id: call.id, command: [call.command], cwd: process.cwd(), status: allow ? 'completed' : 'declined', aggregated_output: output, exit_code: allow ? 0 : null } });
+  record('response_item', { type: 'function_call_output', call_id: call.id, output });
+  complete(`Codex 第 ${number} 轮${allow ? '完成' : '拒绝了工具'}\n状态：完成`);
+}
+function start(id, params) {
+  if (active) return rpcError(id, 'A turn is already running');
+  policy = params.approvalPolicy ?? policy;
+  number++;
+  active = { id: `codex-turn-${number}`, inputs: [], at: Date.now() };
+  const text = params.input.filter(block => block.type === 'text').map(block => block.text).join('\n');
+  write({ id, result: { turn: { id: active.id, status: 'inProgress' } } });
+  notify('turn/started', { turn: { id: active.id, status: 'inProgress' } });
+  record('event_msg', { type: 'task_started', turn_id: active.id });
+  user(text);
+  if (text.includes('长任务')) {
+    active.timer = setTimeout(() => complete(`Codex 第 ${number} 轮完成\n状态：完成`), 5000);
+  } else if (text.includes('本轮权限')) {
+    pendingApproval = { requestId: `permissions-${number}`, type: 'permissions' };
+    write({ id: pendingApproval.requestId, method: 'item/permissions/requestApproval', params: { threadId, turnId: active.id, permissions: { network: { enabled: true } } } });
+  } else if (text.includes('审批')) {
+    const file = path.join(process.cwd(), `approved-${number}.txt`);
+    const command = `write fixture ${file}`;
+    pendingApproval = { requestId: `approval-${number}`, id: `call-${number}`, file, command };
+    const item = { type: 'commandExecution', id: pendingApproval.id, command, cwd: process.cwd(), status: 'inProgress' };
+    itemEvent('item/started', active.id, item);
+    record('response_item', { type: 'function_call', name: 'exec_command', call_id: pendingApproval.id, arguments: JSON.stringify({ cmd: command }) });
+    if (policy === 'never') toolResult(false);
+    else write({ id: pendingApproval.requestId, method: 'item/commandExecution/requestApproval', params: { threadId, turnId: active.id, itemId: item.id, command, cwd: process.cwd() } });
+  } else active.timer = setTimeout(() => complete(text.includes('先问') ? '请确认目标文件？\n状态：等你回答' : `Codex 第 ${number} 轮完成\n状态：完成`), 30);
+}
+
+readline.createInterface({ input: process.stdin }).on('line', line => {
+  let message;
+  try { message = JSON.parse(line); } catch { return; }
+  const { id, method, params = {} } = message;
+  if (process.env.CODEX_FIXTURE_REQUESTS) fs.appendFileSync(process.env.CODEX_FIXTURE_REQUESTS, `${JSON.stringify(message)}\n`);
+  if (!method && pendingApproval && id === pendingApproval.requestId) {
+    if (pendingApproval.type === 'permissions') return complete(`权限${message.result?.permissions?.network?.enabled ? '已允许' : '已拒绝'}\n状态：完成`);
+    return toolResult(message.result?.decision === 'accept');
+  }
+  if (method === 'initialize') write({ id, result: { userAgent: 'codex-fixture' } });
+  else if (method === 'initialized') return;
+  else if (method === 'thread/start' || method === 'thread/resume') open(id, params, method === 'thread/resume');
+  else if (method === 'turn/start') start(id, params);
+  else if (method === 'turn/steer') {
+    if (!active || active.id !== params.expectedTurnId) return rpcError(id, 'Turn is not active');
+    const text = params.input.map(block => block.text ?? '').join('\n');
+    if (text.includes('竞态')) { complete('先前一轮已结束\n状态：完成'); return rpcError(id, 'Turn ended before steer'); }
+    user(text); write({ id, result: { turnId: active.id } });
+  } else if (method === 'turn/interrupt') {
+    write({ id, result: {} }); complete('这一步被打断', 'interrupted');
+  } else if (id !== undefined) rpcError(id, `Unsupported fixture method: ${method}`);
+}).on('close', () => { release(); process.exit(0); });
+process.on('SIGTERM', () => { release(); process.exit(0); });
+process.on('exit', release);

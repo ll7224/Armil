@@ -1,0 +1,305 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { execFileSync, spawn } from 'node:child_process';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join, resolve } from 'node:path';
+import { processAlive } from '../src/core/process-identity.ts';
+import { parseTaskCenterConfig } from '../src/task-center/config.ts';
+import { openDatabase } from '../src/task-center/db.ts';
+import { TaskStore } from '../src/task-center/store.ts';
+import { AgentRegistry } from '../src/task-center/agents.ts';
+import { TaskScheduler } from '../src/task-center/scheduler.ts';
+import { LocalStageExecutor } from '../src/task-center/local-executor.ts';
+import { AdminTokenStore } from '../src/task-center/auth.ts';
+import { UsageLedger } from '../src/task-center/usage-ledger.ts';
+import { createTaskCenterServer } from '../src/task-center/http.ts';
+import { CockpitSchema, TaskEventSchema } from '../src/task-center/api-contract.ts';
+import { parseCodexRolloutRounds, parseCodexSessionRounds } from '../src/task-center/codex-session.ts';
+
+const lines = messages => messages.map(message => JSON.stringify(message)).join('\n');
+const git = (cwd, ...args) => execFileSync('git', ['-C', cwd, ...args], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }).trim();
+async function until(check, timeout = 20_000) {
+  const deadline = Date.now() + timeout;
+  for (;;) { const value = await check(); if (value) return value; if (Date.now() > deadline) throw new Error('Timed out waiting for Codex cockpit'); await new Promise(resolve => setTimeout(resolve, 25)); }
+}
+
+test('Codex live rounds correlate start/steer responses, retry once, and preserve complete tool values', () => {
+  const entry = (seq, method, text, extra = {}) => ({ seq, method, text, at: '2026-11-21T00:00:00Z', line: JSON.stringify({ id: seq, method, params: { input: [{ type: 'text', text }], expectedTurnId: 't1' } }), ...extra });
+  const entries = [entry(1, 'turn/start', '目标', { kind: 'prompt' }), entry(2, 'turn/steer', '补充'), entry(3, 'turn/steer', '竞态输入'), entry(4, 'turn/start', '竞态输入', { kind: 'retry', retryOf: 3 }), entry(5, 'turn/start', '尚未消费')];
+  const longOutput = '完整工具输出\n'.repeat(5000);
+  const log = lines([
+    { id: 99, result: { thread: { turns: [{ id: 'old', items: [{ type: 'agentMessage', text: '历史' }] }] } } },
+    { method: 'item/completed', params: { turnId: 'old', item: { id: 'old', type: 'agentMessage', text: '不重复导入历史' } } },
+    { method: 'turn/started', params: { turn: { id: 't1' } } },
+    { id: 1, result: { turn: { id: 't1' } } }, { id: 2, result: { turnId: 't1' } },
+    { method: 'item/started', params: { turnId: 't1', item: { id: 'tool', type: 'commandExecution', command: 'cat README.md', cwd: '/fixture', commandActions: [{ type: 'read' }], status: 'inProgress' } } },
+    { method: 'item/completed', params: { turnId: 't1', item: { id: 'tool', type: 'commandExecution', command: 'cat README.md', cwd: '/fixture', commandActions: [{ type: 'read' }], status: 'completed', aggregatedOutput: longOutput, exitCode: 0 } } },
+    { method: 'item/completed', params: { turnId: 't1', item: { id: 'answer', type: 'agentMessage', text: '原轮完成\n状态：完成' } } },
+    { method: 'turn/completed', params: { turn: { id: 't1', status: 'completed', durationMs: 1200 } } },
+    { id: 3, error: { message: 'turn already completed' } },
+    { id: 4, result: { turn: { id: 't2' } } }, { method: 'turn/started', params: { turn: { id: 't2' } } },
+    { method: 'item/completed', params: { turnId: 't2', item: { id: 'answer-2', type: 'agentMessage', text: '需要哪个文件？\n状态：等你回答' } } },
+    { method: 'turn/completed', params: { turn: { id: 't2', status: 'completed' } } },
+  ]);
+  const parsed = parseCodexSessionRounds(log, entries, 5);
+  assert.deepEqual(parsed.rounds.map(round => round.inputs.map(input => input.seq)), [[1, 2], [3]]);
+  assert.deepEqual(parsed.rounds.map(round => round.state), ['review', 'question']);
+  assert.deepEqual(parsed.rounds[0].steps[0], { kind: 'read', id: 'tool', name: 'cat README.md', input: { command: 'cat README.md', cwd: '/fixture' }, output: longOutput, status: 'ok' });
+  assert.equal(parsed.rounds[0].conclusion, '原轮完成');
+  assert.equal(parsed.rounds[0].durationMs, 1200);
+  assert.deepEqual(parsed.pendingInputs.map(input => input.seq), [5]);
+});
+
+test('Codex rollout imports the handoff window once, excluding context and duplicate item representations', () => {
+  const row = (timestamp, type, payload) => ({ timestamp, type, payload });
+  const event = (at, type, extra = {}) => row(at, 'event_msg', { type, ...extra });
+  const at = n => `2026-11-21T00:00:0${n}.000Z`;
+  const log = lines([
+    event(at(0), 'task_started', { turn_id: 'old' }), event(at(0), 'item_completed', { item: { type: 'UserMessage', id: 'old-user', content: [{ type: 'text', text: '旧输入' }] } }),
+    event(at(1), 'task_complete', { last_agent_message: '旧结论' }),
+    event(at(2), 'task_started', { turn_id: 'terminal' }),
+    row(at(2), 'response_item', { type: 'message', role: 'developer', content: [{ type: 'input_text', text: '内部配置' }] }),
+    row(at(2), 'response_item', { type: 'message', role: 'user', content: [{ type: 'input_text', text: '重复用户表示' }] }),
+    event(at(2), 'item_completed', { item: { type: 'UserMessage', id: 'terminal-user', content: [{ type: 'text', text: '终端继续' }] } }),
+    row(at(3), 'response_item', { type: 'function_call', name: 'exec_command', call_id: 'call', arguments: JSON.stringify({ cmd: 'pnpm test' }) }),
+    event(at(3), 'item_completed', { item: { type: 'CommandExecution', id: 'call', status: 'completed', aggregated_output: '全部通过', exit_code: 0 } }),
+    row(at(3), 'response_item', { type: 'function_call_output', call_id: 'call', output: '全部通过\n完整输出' }),
+    event(at(3), 'item_completed', { item: { type: 'UserMessage', id: 'steer-user', content: [{ type: 'text', text: '同一轮补充' }] } }),
+    row(at(4), 'response_item', { type: 'message', role: 'assistant', id: 'answer', content: [{ type: 'output_text', text: '终端已完成\n状态：完成' }] }),
+    event(at(4), 'item_completed', { item: { type: 'AgentMessage', id: 'answer', content: [{ type: 'Text', text: '终端已完成\n状态：完成' }] } }),
+    event(at(4), 'task_complete', { last_agent_message: '终端已完成\n状态：完成' }),
+    event(at(5), 'task_started', { turn_id: 'new-cockpit' }), event(at(5), 'item_completed', { item: { type: 'UserMessage', content: [{ type: 'text', text: '新驾驶舱输入' }] } }),
+  ]);
+  const rounds = parseCodexRolloutRounds(log, at(2), at(5));
+  assert.equal(rounds.length, 1);
+  assert.equal(rounds[0].source, 'terminal');
+  assert.deepEqual(rounds[0].inputs.map(input => input.text), ['终端继续', '同一轮补充']);
+  assert.equal(rounds[0].conclusion, '终端已完成');
+  assert.equal(rounds[0].state, 'review');
+  assert.deepEqual(rounds[0].steps, [{ kind: 'command', id: 'call', name: 'exec_command', input: { cmd: 'pnpm test' }, output: '全部通过\n完整输出', status: 'ok' }]);
+});
+
+test('completed Codex rounds recover policy-refused tools absent from live item notifications', () => {
+  const entry = { seq: 1, at: '2026-11-21T00:00:00Z', method: 'turn/start', kind: 'prompt', text: '检查', line: '{}' };
+  const live = lines([{ id: 1, result: { turn: { id: 't1' } } },
+    { method: 'turn/started', params: { turn: { id: 't1' } } },
+    { method: 'item/completed', params: { turnId: 't1', item: { id: 'answer', type: 'agentMessage', text: '已说明拒绝原因\n状态：完成' } } },
+    { method: 'turn/completed', params: { turn: { id: 't1', status: 'completed' } } }]);
+  const timestamp = '2026-11-21T00:00:00Z';
+  const saved = lines([
+    { type: 'event_msg', payload: { type: 'task_started', turn_id: 't1' } },
+    { type: 'event_msg', payload: { type: 'item_completed', item: { type: 'UserMessage', content: [{ type: 'text', text: '检查' }] } } },
+    { type: 'response_item', payload: { type: 'function_call', call_id: 'refused', name: 'exec_command', arguments: '{"cmd":"write outside"}' } },
+    { type: 'response_item', payload: { type: 'function_call_output', call_id: 'refused', output: 'approval policy is Never; reject command' } },
+    { type: 'response_item', payload: { type: 'message', role: 'assistant', content: [{ type: 'output_text', text: '已说明拒绝原因\n状态：完成' }] } },
+    { type: 'event_msg', payload: { type: 'task_complete' } },
+  ].map(row => ({ timestamp, ...row })));
+  const parsed = parseCodexSessionRounds(live, [entry], 1, saved);
+  assert.equal(parsed.rounds.length, 1);
+  assert.equal(parsed.rounds[0].steps.length, 1);
+  assert.deepEqual(parsed.rounds[0].steps[0].input, { cmd: 'write outside' });
+  assert.equal(parsed.rounds[0].steps[0].output, 'approval policy is Never; reject command');
+  assert.equal(parsed.rounds[0].steps[0].status, undefined);
+  assert.equal(parsed.rounds[0].source, undefined);
+});
+
+function harness(t) {
+  const root = mkdtempSync(join(tmpdir(), 'codex-cockpit-'));
+  const source = join(root, 'source'); mkdirSync(source);
+  git(source, 'init'); git(source, 'config', 'user.email', 'probe@example.invalid'); git(source, 'config', 'user.name', 'Codex probe');
+  writeFileSync(join(source, 'README.md'), 'original\n'); git(source, 'add', '.'); git(source, 'commit', '-m', 'fixture');
+  const home = join(root, 'home'); const codexHome = join(home, '.codex'); mkdirSync(codexHome, { recursive: true });
+  const requests = join(root, 'requests.jsonl');
+  const config = parseTaskCenterConfig({ executor: 'local', dataDir: join(root, 'data'), projects: [{ id: 'p', name: 'P', workspaceDir: source, maxConcurrency: 1 }],
+    agents: [{ id: 'codex', role: 'Codex', capabilities: ['develop'], engine: 'codex', provider: 'openai', model: 'default', projects: ['p'] }] }, root);
+  const { db } = openDatabase(join(root, 'core.db')); const store = new TaskStore(db);
+  const agents = new AgentRegistry(config.agents, config.projects, [], {}, true);
+  const options = { dataDir: config.dataDir, worktreeDir: join(root, 'worktrees'), codexCommand: [process.execPath, resolve('tests/fixtures/codex-app-server.cjs')], env: { HOME: home, CODEX_HOME: codexHome, CODEX_FIXTURE_REQUESTS: requests } };
+  const local = new LocalStageExecutor(options);
+  const item = store.createWorkItem({ projectId: 'p', template: 'session', title: 'Codex', goal: '完成一轮 Codex 工作', requestedAgents: { develop: 'codex' } });
+  const stageId = store.listStageTasks(item.id)[0].id;
+  const scheduler = new TaskScheduler(store, local, config.projects, { owner: 'codex-core', agents, leaseMs: 30_000, pollIntervalMs: 20, globalConcurrency: 1 });
+  t.after(async () => { await scheduler.stop(); const stage = store.getStageTask(stageId); if (stage) await local.ensureStopped(stage).catch(() => {}); db.close(); rmSync(root, { recursive: true, force: true, maxRetries: 3 }); });
+  return { root, config, codexHome, db, store, agents, options, local, item, stageId, scheduler,
+    stage: () => store.getStageTask(stageId), session: () => local.session(store.getStageTask(stageId)), requests: () => readFileSync(requests, 'utf8').trim().split('\n').map(line => JSON.parse(line)) };
+}
+
+test('Codex cockpit supports rounds, permission decisions, full outputs, interrupt, question and acceptance', async t => {
+  const h = harness(t); h.scheduler.start();
+  await until(() => h.session().state === 'review');
+  assert.equal(h.session().permissionMode, 'on-request');
+  const receipt = JSON.parse(readFileSync(join(h.config.dataDir, 'control', `${h.stageId}-a1`, 'receipts', 'state.json'), 'utf8'));
+  await h.local.sendInput(h.stage(), '审批写文件', 'admin');
+  const approval = await until(() => h.session().approvals.find(item => item.status === 'pending'));
+  await h.local.decide(h.stage(), approval.id, true, 'admin');
+  await until(() => h.session().rounds.length === 2 && h.session().state === 'review');
+  assert.equal(readFileSync(join(h.session().worktree, 'approved-2.txt'), 'utf8'), 'executed');
+  assert.ok(h.session().rounds[1].steps[0].output.length > 12_000);
+  assert.equal(h.session().rounds[1].steps[0].status, 'ok');
+  await h.local.sendInput(h.stage(), '审批拒绝', 'admin');
+  const denied = await until(() => h.session().approvals.find(item => item.id !== approval.id && item.status === 'pending'));
+  await h.local.decide(h.stage(), denied.id, false, 'admin', '这次不写入');
+  await until(() => h.session().rounds.length === 3 && h.session().state === 'review');
+  assert.equal(existsSync(join(h.session().worktree, 'approved-3.txt')), false);
+  await h.local.sendInput(h.stage(), '长任务', 'admin');
+  await until(() => h.session().rounds.length === 4 && h.session().state === 'running');
+  await h.local.sendInput(h.stage(), '运行中补充', 'admin');
+  await until(() => h.session().rounds[3].inputs.length === 2);
+  await h.local.interrupt(h.stage(), 'admin');
+  await until(() => h.session().state === 'interrupted');
+  assert.ok(processAlive(receipt.pid));
+  await h.local.sendInput(h.stage(), '先问一个问题', 'admin');
+  await until(() => h.session().state === 'question');
+  await h.local.sendInput(h.stage(), '回答问题并完成', 'admin');
+  await until(() => h.session().state === 'review');
+  assert.equal(h.session().rounds.length, 6);
+  h.local.accept(h.stage());
+  await until(() => h.store.getWorkItem(h.item.id).status === 'completed');
+});
+
+test('Codex core restart reattaches the same process and a rejected steer appears only in its retried turn', async t => {
+  const h = harness(t); h.scheduler.start();
+  await until(() => h.session().state === 'review');
+  await h.local.sendInput(h.stage(), '长任务', 'admin');
+  await until(() => h.session().rounds.length === 2 && h.session().state === 'running');
+  const receiptPath = join(h.config.dataDir, 'control', `${h.stageId}-a1`, 'receipts', 'state.json');
+  const pid = JSON.parse(readFileSync(receiptPath, 'utf8')).pid;
+  await h.scheduler.stop(); assert.ok(processAlive(pid));
+  const local = new LocalStageExecutor(h.options);
+  const scheduler = new TaskScheduler(h.store, local, h.config.projects, { owner: 'codex-core-2', agents: h.agents, leaseMs: 30_000, pollIntervalMs: 20, globalConcurrency: 1 });
+  try {
+    scheduler.start(); await until(() => h.stage().owner === 'codex-core-2');
+    assert.equal(h.stage().attempts, 1);
+    await local.sendInput(h.stage(), '竞态：上一轮刚结束', 'admin');
+    await until(() => local.session(h.stage()).rounds.length === 3 && local.session(h.stage()).state === 'review');
+    const session = local.session(h.stage());
+    assert.equal(JSON.parse(readFileSync(receiptPath, 'utf8')).pid, pid);
+    assert.equal(session.rounds[1].inputs.length, 1);
+    assert.equal(session.rounds[2].inputs.length, 1);
+    assert.equal(session.rounds[2].inputs[0].text, '竞态：上一轮刚结束');
+    assert.equal(h.requests().filter(request => request.method === 'initialize').length, 1);
+  } finally { await scheduler.stop(); }
+});
+
+test('Codex API changes policy for the next turn and records a mode event without counting intervention', async t => {
+  const h = harness(t); const tokens = new AdminTokenStore(h.db); const token = tokens.issue();
+  const server = createTaskCenterServer({ store: h.store, tokens, projects: h.config.projects, ledger: new UsageLedger(h.db), controls: h.scheduler, liveInput: h.local,
+    cockpit: { executor: h.local, projectId: 'p', agents: h.config.agents }, engineOf: () => 'codex' });
+  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+  t.after(async () => { server.closeAllConnections(); await new Promise(resolve => server.close(resolve)); });
+  const request = async (path, body) => { const response = await fetch(`http://127.0.0.1:${server.address().port}/api/v1${path}`, { method: body ? 'POST' : 'GET', headers: { authorization: `Bearer ${token}`, 'content-type': 'application/json' }, ...(body ? { body: JSON.stringify(body) } : {}) }); return { status: response.status, body: await response.json() }; };
+  const initial = await request('/cockpit'); CockpitSchema.parse(initial.body);
+  assert.equal(initial.body.agents[0].permissionMode, 'on-request');
+  h.scheduler.start(); await until(() => h.session().state === 'review');
+  const mode = await request(`/stages/${h.stageId}/permission-mode?attempt=1`, { mode: 'never' });
+  assert.equal(mode.status, 202);
+  const event = h.store.listEventsAfter(0).find(event => event.type === 'stage_task.permission_mode'); TaskEventSchema.parse(event);
+  assert.deepEqual([event.payload.from, event.payload.to, event.payload.inputSeq], ['on-request', 'never', undefined]);
+  await h.local.sendInput(h.stage(), '审批但策略为 never', 'admin');
+  await until(() => h.session().rounds.length === 2 && h.session().state === 'review');
+  assert.equal(h.session().approvals.length, 0);
+  assert.equal(existsSync(join(h.session().worktree, 'approved-2.txt')), false);
+  assert.equal(h.requests().filter(request => request.method === 'turn/start').at(-1).params.approvalPolicy, 'never');
+  assert.equal((await request(`/stages/${h.stageId}/permission-mode?attempt=1`, { mode: 'plan' })).status, 400);
+  assert.deepEqual((await request('/cockpit')).body.todayInterventions, initial.body.todayInterventions);
+  assert.equal((await request(`/stages/${h.stageId}/permission-mode?attempt=1`, { mode: 'on-request' })).status, 202);
+  await h.local.sendInput(h.stage(), '请求本轮权限', 'admin');
+  const permissions = await until(() => h.session().approvals.find(approval => approval.status === 'pending'));
+  assert.equal(permissions.scope, 'turn');
+  const denied = await request(`/stages/${h.stageId}/approvals/${permissions.id}?attempt=1`, { decision: 'deny', message: '本轮不要联网' });
+  assert.equal(denied.status, 202);
+  assert.equal(denied.body.approval.scope, 'turn');
+  assert.equal(h.db.prepare("SELECT reason FROM interventions WHERE subtype='tool_approval'").get().reason, '本轮不要联网');
+  assert.equal((await request('/cockpit')).body.todayInterventions.called, 1);
+});
+
+test('Codex escape resumes the same worktree and imports only terminal rounds in the handoff window', async t => {
+  const h = harness(t); h.scheduler.start(); await until(() => h.session().state === 'review');
+  const before = h.session();
+  const escaped = await h.local.escape(h.stage(), 'now', 'admin');
+  assert.match(escaped.command, /codex resume codex-fixture-thread/);
+  await until(() => h.stage().status === 'needs_attention');
+  const file = join(h.codexHome, 'sessions', '2026', '11', '21', 'rollout-2026-11-21T00-00-00-codex-fixture-thread.jsonl');
+  const timestamp = new Date().toISOString();
+  const additions = [
+    { type: 'event_msg', payload: { type: 'task_started', turn_id: 'terminal' } },
+    { type: 'event_msg', payload: { type: 'item_completed', item: { type: 'UserMessage', id: 'terminal-user', content: [{ type: 'text', text: '在终端继续' }] } } },
+    { type: 'response_item', payload: { type: 'message', role: 'assistant', content: [{ type: 'output_text', text: '终端已完成\n状态：完成' }] } },
+    { type: 'event_msg', payload: { type: 'task_complete', last_agent_message: '终端已完成\n状态：完成' } },
+  ].map(row => ({ timestamp, ...row }));
+  writeFileSync(file, `${readFileSync(file, 'utf8')}${lines(additions)}\n`);
+  await h.scheduler.controlWorkItem(h.item.id, 'resume', { stageId: h.stageId, attempt: 1 }, 'admin');
+  await until(() => h.stage().attempts === 2 && h.stage().status === 'claimed');
+  await until(async () => (await h.local.liveState(h.stage())).available);
+  await h.local.sendInput(h.stage(), '驾驶舱继续', 'admin');
+  await until(() => h.session().rounds.length === 3 && h.session().state === 'review');
+  const session = h.session();
+  assert.deepEqual(session.rounds.map(round => round.source ?? 'cockpit'), ['cockpit', 'terminal', 'cockpit']);
+  assert.equal(session.rounds[1].inputs[0].text, '在终端继续');
+  assert.equal(session.rounds[1].conclusion, '终端已完成');
+  assert.equal(session.worktree, before.worktree);
+  assert.equal(session.sessionId, before.sessionId);
+  assert.equal(h.requests().filter(request => request.method === 'thread/resume').at(-1).params.threadId, before.sessionId);
+});
+
+test('Codex native writer refusal leaves an external owner alive and allows retry after it exits', async t => {
+  const h = harness(t); h.scheduler.start(); await until(() => h.session().state === 'review');
+  const original = h.session();
+  await h.local.escape(h.stage(), 'now', 'admin');
+  await until(() => h.stage().status === 'needs_attention');
+  const owner = spawn(process.execPath, [resolve('tests/fixtures/codex-app-server.cjs')], { cwd: original.worktree, env: { ...process.env, ...h.options.env }, stdio: ['pipe', 'pipe', 'ignore'] });
+  const exited = new Promise(resolve => owner.once('exit', resolve));
+  let output = ''; owner.stdout.on('data', chunk => { output += chunk; });
+  try {
+    owner.stdin.write(`${JSON.stringify({ id: 1, method: 'thread/resume', params: { threadId: original.sessionId, cwd: original.worktree, approvalPolicy: 'on-request' } })}\n`);
+    await until(() => output.split('\n').some(line => { try { return JSON.parse(line).id === 1 && JSON.parse(line).result?.thread.id === original.sessionId; } catch { return false; } }));
+    await h.scheduler.controlWorkItem(h.item.id, 'resume', { stageId: h.stageId, attempt: 1 }, 'admin');
+    await until(() => h.stage().attempts === 2 && h.stage().status === 'needs_attention');
+    assert.match(h.stage().attentionReason, /already has an active writer/);
+    assert.ok(processAlive(owner.pid), 'a rejected cockpit resume never kills another writer');
+    assert.equal(h.requests().filter(request => request.method === 'turn/start').length, 1, 'failed resume sends no new prompt');
+    owner.stdin.write(`${JSON.stringify({ id: 2, method: 'turn/start', params: { input: [{ type: 'text', text: '接回被拒后在终端继续' }] } })}\n`);
+    await until(() => output.split('\n').some(line => { try { return JSON.parse(line).method === 'turn/completed'; } catch { return false; } }));
+    owner.stdin.end(); await exited;
+    await h.scheduler.controlWorkItem(h.item.id, 'resume', { stageId: h.stageId, attempt: 2 }, 'admin');
+    await until(() => h.stage().attempts === 3 && h.stage().status === 'claimed');
+    await until(async () => (await h.local.liveState(h.stage())).available);
+    await h.local.sendInput(h.stage(), '所有权释放后继续', 'admin');
+    await until(() => h.session().state === 'review');
+    const session = h.session();
+    assert.equal(session.sessionId, original.sessionId);
+    assert.equal(session.rounds.length, 3);
+    assert.deepEqual(session.rounds.map(round => round.source ?? 'cockpit'), ['cockpit', 'terminal', 'cockpit']);
+    assert.equal(session.rounds[1].inputs[0].text, '接回被拒后在终端继续');
+  } finally { if (owner.exitCode === null && owner.signalCode === null) owner.kill('SIGTERM'); await exited; }
+});
+
+test('Codex terminal history ends at successful acquisition, after the attempt has already started', t => {
+  const root = mkdtempSync(join(tmpdir(), 'codex-terminal-boundary-'));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const dataDir = join(root, 'data');
+  const codexHome = join(root, '.codex');
+  const saved = join(codexHome, 'sessions', '2026', '11', '21', 'rollout-fixture-thread.jsonl');
+  mkdirSync(join(codexHome, 'sessions', '2026', '11', '21'), { recursive: true });
+  const at = n => `2026-11-21T01:00:0${n}.000Z`;
+  writeFileSync(saved, lines([4, 5, 6].flatMap(n => [
+    { type: 'event_msg', payload: { type: 'task_started', turn_id: `terminal-${n}` } },
+    { type: 'event_msg', payload: { type: 'item_completed', item: { type: 'UserMessage', content: [{ type: 'text', text: '新尝试开始后，接回成功前的最后一轮' }] } } },
+    { type: 'event_msg', payload: { type: 'task_complete', last_agent_message: '终端完成\n状态：完成' } },
+  ].map(row => ({ timestamp: at(n), ...row })))));
+  for (let attempt = 1; attempt <= 3; attempt++) {
+    const dir = join(dataDir, 'control', `boundary-a${attempt}`);
+    mkdirSync(dir, { recursive: true });
+    writeFileSync(join(dir, 'local.json'), JSON.stringify({ engine: 'codex', sessionId: 'thread', worktree: join(root, 'worktree'),
+      branch: 'fixture', base: 'fixture', startedAt: at(attempt), controlDir: dir,
+      ...(attempt === 1 ? { handedOffAt: at(1) } : { resumedFrom: attempt - 1 }) }));
+    writeFileSync(join(dir, 'codex.json'), JSON.stringify({ settledStartSeq: 0,
+      ...(attempt === 2 ? {} : { threadId: 'thread', sessionPath: saved, acquiredAt: at(attempt === 3 ? 5 : 1) }) }));
+  }
+  const local = new LocalStageExecutor({ dataDir, worktreeDir: join(root, 'worktrees'), env: { CODEX_HOME: codexHome } });
+  const rounds = local.session({ id: 'boundary', attempts: 3, status: 'claimed' }).rounds;
+  assert.equal(rounds.length, 1);
+  assert.equal(rounds[0].source, 'terminal');
+  assert.equal(rounds[0].conclusion, '终端完成');
+});

@@ -239,6 +239,26 @@ test('Codex driver: a rejected steer is sent again as a new turn; replaying the 
   assert.equal(feed(replay, out.turnCompleted('t1')), true, 'the latest turn ended with nobody in control: close now');
 });
 
+test('Codex driver persists successful acquisition time and preserves it when replaying a resumed thread', t => {
+  const dir = mkdtempSync(join(tmpdir(), 'codex-acquired-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const inbox = new AttemptInbox(dir);
+  inbox.send(seq => JSON.stringify({ id: seq, method: 'thread/resume', params: { threadId: THREAD } }), { kind: 'protocol', method: 'thread/resume' });
+  const driver = new CodexDriver(inbox, dir);
+  const started = Date.now();
+  driver.line(JSON.stringify(out.threadReply(1)));
+  const state = readCodexState(dir);
+  assert.equal(state.threadId, THREAD);
+  assert.ok(Date.parse(state.acquiredAt) >= started);
+  const acquiredAt = '2026-11-20T20:01:02.345Z';
+  writeFileSync(join(dir, 'codex.json'), JSON.stringify({ ...state, acquiredAt }));
+  const replay = new CodexDriver(inbox, dir);
+  replay.line(JSON.stringify(out.threadReply(1)));
+  assert.equal(readCodexState(dir).acquiredAt, acquiredAt);
+  replay.line(JSON.stringify(out.turnStarted('next')));
+  assert.equal(readCodexState(dir).acquiredAt, acquiredAt);
+});
+
 test('Docker executor (Codex): a thread that cannot start fails the attempt with the reason', async t => {
   const { docker, executor, execution } = setup(t);
   const running = executor.run(execution);
@@ -259,6 +279,9 @@ test('codexSessionExists finds the rollout file of the thread under the dated se
   assert.equal(codexSessionExists(home, THREAD), false);
   writeFileSync(join(day, `rollout-2026-11-15T09-31-08-${THREAD}.jsonl`), '{}\n');
   assert.equal(codexSessionExists(home, THREAD), true);
+  rmSync(join(day, `rollout-2026-11-15T09-31-08-${THREAD}.jsonl`));
+  writeFileSync(join(day, `rollout-2026-11-15T09-31-08-${THREAD}_01234567-89ab-cdef-0123-456789abcdef.jsonl`), '{}\n');
+  assert.equal(codexSessionExists(home, THREAD), true, 'revert rollouts retain the thread id before the rollout suffix');
 });
 
 test('Docker executor (Codex): resuming reconnects the saved thread in the new worktree, already taken over, without the task prompt', async t => {
