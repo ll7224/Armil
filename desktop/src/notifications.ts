@@ -1,0 +1,253 @@
+import { invoke, type PluginListener } from '@tauri-apps/api/core';
+import { listen } from '@tauri-apps/api/event';
+import type { onAction as tauriOnAction } from '@tauri-apps/plugin-notification';
+import { inTauri } from './credentials.js';
+import type { CockpitItem, CockpitSnapshot, SessionState } from './cockpit.js';
+import { callsign } from './ui/dom.js';
+
+export type CockpitNotificationKind = 'approval' | 'question' | 'review' | 'waiting' | 'interrupted';
+
+export interface CockpitNotificationCandidate {
+  key: string;
+  workItemId: string;
+  title: string;
+  body: string;
+  kind: CockpitNotificationKind;
+}
+export type CockpitNotificationResult = 'sent' | 'denied' | 'unavailable' | 'failed';
+export type CockpitNotificationPermission = 'granted' | 'denied' | 'prompt' | 'unavailable';
+
+export interface CockpitNotificationPayload {
+  title: string;
+  body: string;
+  extra: { workItemId: string; key: string };
+  autoCancel: boolean;
+  sound: string;
+  group: string;
+}
+
+/** Injectable boundary for tests; production invokes the native macOS UserNotifications bridge. */
+export interface CockpitNotificationTransport {
+  available(): boolean;
+  isPermissionGranted(): Promise<boolean>;
+  requestPermission(): Promise<unknown>;
+  sendNotification(payload: CockpitNotificationPayload): void | Promise<unknown>;
+  permissionState?: () => Promise<CockpitNotificationPermission>;
+  wasPermissionPrompted?: () => boolean;
+  markPermissionPrompted?: () => void;
+}
+
+const STORAGE_PREFIX = 'agent-os.cockpit.notifications.seen:';
+const INITIALIZED_SUFFIX = ':initialized';
+const MAX_SEEN_KEYS = 500;
+
+function sessionRoundKey(item: CockpitItem): string {
+  const round = item.session.rounds.at(-1);
+  return `${item.stage.attempts}:${round?.number ?? 0}`;
+}
+
+function stateKind(state: SessionState): CockpitNotificationKind | undefined {
+  if (state === 'question') return 'question';
+  if (state === 'review') return 'review';
+  if (state === 'waiting') return 'waiting';
+  if (state === 'interrupted') return 'interrupted';
+  return undefined;
+}
+
+export function cockpitNotificationCandidate(item: CockpitItem, agentName = 'Claude'): CockpitNotificationCandidate | undefined {
+  if (item.session.state === 'accepted' || item.session.state === 'elsewhere') return undefined;
+  if (item.session.state === 'running') {
+    const approval = item.session.approvals.find(request => request.status === 'pending');
+    if (!approval) return undefined;
+    return {
+      key: `${item.workItem.id}:${item.stage.attempts}:approval:${approval.id}`,
+      workItemId: item.workItem.id,
+      title: `#${callsign(item.workItem.id)} ${agentName} 等你批准`,
+      body: approval.detail ? `想用 ${approval.tool}：${approval.detail}` : `想用 ${approval.tool}`,
+      kind: 'approval',
+    };
+  }
+  const kind = stateKind(item.session.state);
+  if (!kind) return undefined;
+  const round = item.session.rounds.at(-1);
+  const label = kind === 'question' ? '问你' : kind === 'review' ? '待验收' : kind === 'waiting' ? '这一轮结束，等你' : '会话已中断';
+  return {
+    key: `${item.workItem.id}:${sessionRoundKey(item)}:${kind}`,
+    workItemId: item.workItem.id,
+    title: `#${callsign(item.workItem.id)} ${agentName} ${label}`,
+    body: round?.conclusion?.split('\n').find(Boolean)?.slice(0, 180) ?? label,
+    kind,
+  };
+}
+
+export function cockpitNotificationCandidates(snapshot: CockpitSnapshot): CockpitNotificationCandidate[] {
+  return snapshot.items.flatMap(item => {
+    const agent = snapshot.agents.find(candidate => candidate.id === item.stage.agentId)?.name ?? 'Claude';
+    const candidate = cockpitNotificationCandidate(item, agent);
+    return candidate ? [candidate] : [];
+  });
+}
+
+interface SeenStore {
+  getItem(key: string): string | null;
+  setItem(key: string, value: string): void;
+}
+
+function browserStorage(): SeenStore | undefined {
+  try {
+    return typeof localStorage === 'undefined' ? undefined : localStorage;
+  } catch {
+    return undefined;
+  }
+}
+
+export class CockpitNotificationTracker {
+  private readonly seen = new Set<string>();
+  private initialized: boolean;
+  private readonly storage: SeenStore | undefined;
+  private readonly storageKey: string;
+
+  constructor(coreUrl: string, storage: SeenStore | undefined = browserStorage()) {
+    this.storage = storage;
+    this.storageKey = `${STORAGE_PREFIX}${coreUrl}`;
+    this.initialized = false;
+    try {
+      const savedValue = storage?.getItem(this.storageKey);
+      const saved = JSON.parse(savedValue ?? '[]');
+      if (Array.isArray(saved)) for (const key of saved) if (typeof key === 'string') this.seen.add(key);
+      // Treat the pre-marker seen list as an existing baseline during upgrade.
+      this.initialized = storage?.getItem(`${this.storageKey}${INITIALIZED_SUFFIX}`) === '1' || savedValue !== null && savedValue !== undefined;
+    } catch {
+      // A malformed local preference must not prevent the cockpit from opening.
+    }
+  }
+
+  seed(snapshot: CockpitSnapshot): void {
+    if (this.initialized) return;
+    for (const candidate of cockpitNotificationCandidates(snapshot)) this.seen.add(candidate.key);
+    this.initialized = true;
+    this.persist();
+  }
+
+  newCandidates(snapshot: CockpitSnapshot): CockpitNotificationCandidate[] {
+    if (!this.initialized) {
+      this.seed(snapshot);
+      return [];
+    }
+    const result: CockpitNotificationCandidate[] = [];
+    for (const candidate of cockpitNotificationCandidates(snapshot)) {
+      if (this.seen.has(candidate.key)) continue;
+      this.seen.add(candidate.key);
+      result.push(candidate);
+    }
+    if (result.length) this.persist();
+    return result;
+  }
+
+  markSeen(candidate: CockpitNotificationCandidate): void {
+    if (this.seen.has(candidate.key)) return;
+    this.seen.add(candidate.key);
+    this.persist();
+  }
+
+  /** 发送系统通知失败时释放键，下一次刷新可以重试同一次等待。 */
+  release(candidate: CockpitNotificationCandidate): void {
+    if (!this.seen.delete(candidate.key)) return;
+    this.persist();
+  }
+
+  private persist(): void {
+    if (!this.storage) return;
+    const values = [...this.seen].slice(-MAX_SEEN_KEYS);
+    try {
+      this.storage.setItem(this.storageKey, JSON.stringify(values));
+      this.storage.setItem(`${this.storageKey}${INITIALIZED_SUFFIX}`, this.initialized ? '1' : '0');
+    } catch { /* best effort */ }
+  }
+}
+
+export async function listenCockpitNotificationActions(onTask: (workItemId: string) => void): Promise<(() => void) | undefined> {
+  if (!inTauri()) return undefined;
+  const unlisten = await listen<string>('cockpit-notification-clicked', event => {
+    const id = notificationTaskId({ workItemId: event.payload });
+    if (id) onTask(id);
+  });
+  const pending = await invoke<string | null>('take_pending_notification_task');
+  const pendingId = notificationTaskId({ workItemId: pending });
+  if (pendingId) onTask(pendingId);
+  return unlisten;
+}
+
+interface NotificationActionTransport {
+  available(): boolean;
+  onAction(callback: Parameters<typeof tauriOnAction>[0]): Promise<PluginListener>;
+}
+
+export async function listenCockpitNotificationActionsWith(onTask: (workItemId: string) => void, transport: NotificationActionTransport): Promise<(() => void) | undefined> {
+  if (!transport.available()) return undefined;
+  const listener: PluginListener = await transport.onAction(event => {
+    const id = notificationTaskId(event.notification?.extra);
+    if (typeof id === 'string' && id.length > 0) onTask(id);
+  });
+  return () => { void listener.unregister(); };
+}
+
+export function notificationTaskId(extra: Record<string, unknown> | null | undefined): string | undefined {
+  const id = extra?.workItemId;
+  return typeof id === 'string' && /^[A-Za-z0-9-]{1,64}$/.test(id) ? id : undefined;
+}
+
+const defaultNotificationTransport: CockpitNotificationTransport = {
+  available: inTauri,
+  permissionState: () => invoke<CockpitNotificationPermission>('notification_permission_state'),
+  isPermissionGranted: async () => (await invoke<CockpitNotificationPermission>('notification_permission_state')) === 'granted',
+  requestPermission: () => invoke<CockpitNotificationPermission>('request_notification_permission'),
+  sendNotification: payload => invoke<string>('send_native_notification', { payload }),
+};
+
+let permissionPromise: Promise<'granted' | 'denied' | 'unavailable'> | undefined;
+async function notificationPermission(transport: CockpitNotificationTransport): Promise<'granted' | 'denied' | 'unavailable'> {
+  if (!transport.available()) return 'unavailable';
+  const request = async (): Promise<'granted' | 'denied' | 'unavailable'> => {
+    if (transport.permissionState) {
+      const state = await transport.permissionState();
+      if (state === 'granted' || state === 'denied' || state === 'unavailable') return state;
+      const requested = await transport.requestPermission();
+      return requested === 'granted' ? 'granted' : requested === 'unavailable' ? 'unavailable' : 'denied';
+    }
+    if (await transport.isPermissionGranted()) return 'granted';
+    if (transport.wasPermissionPrompted?.()) return 'denied';
+    transport.markPermissionPrompted?.();
+    return (await transport.requestPermission()) === 'granted' ? 'granted' : 'denied';
+  };
+  if (transport !== defaultNotificationTransport) {
+    try { return await request(); } catch { return 'denied'; }
+  }
+  permissionPromise ??= request();
+  try { return await permissionPromise; }
+  catch { return 'denied'; }
+  finally { permissionPromise = undefined; }
+}
+
+export async function sendCockpitNotification(candidate: CockpitNotificationCandidate, transport: CockpitNotificationTransport = defaultNotificationTransport): Promise<CockpitNotificationResult> {
+  if (!transport.available()) return 'unavailable';
+  const permission = await notificationPermission(transport);
+  if (permission !== 'granted') return permission;
+  try {
+    const result = await transport.sendNotification({
+      title: candidate.title,
+      body: candidate.body,
+      extra: { workItemId: candidate.workItemId, key: candidate.key },
+      autoCancel: true,
+      sound: 'Ping',
+      group: 'agent-os-cockpit',
+    });
+    return result === 'unavailable' ? 'unavailable' : 'sent';
+  } catch {
+    return 'failed';
+  }
+}
+
+export function shouldSuppressCockpitNotification(foreground: boolean, selectedWorkItemId: string | undefined, candidate: CockpitNotificationCandidate): boolean {
+  return foreground && selectedWorkItemId === candidate.workItemId;
+}

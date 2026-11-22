@@ -86,8 +86,11 @@ test('waiting orders: groups by urgency, catches blocked tasks with no pending d
 test('the desktop app never writes the admin token outside the keychain module', () => {
   const dir = 'desktop/src';
   const files = [...readdirSync(dir).map(f => join(dir, f)), ...readdirSync(join(dir, 'ui')).map(f => join(dir, 'ui', f))]
-    .filter(f => f.endsWith('.ts') && !f.endsWith('credentials.ts'));
+    .filter(f => f.endsWith('.ts') && !f.endsWith('credentials.ts') && !f.endsWith('notifications.ts'));
   for (const file of files) assert.ok(!/localStorage|sessionStorage|indexedDB/.test(readFileSync(file, 'utf8')), file);
+  const notifications = readFileSync(join(dir, 'notifications.ts'), 'utf8');
+  assert.match(notifications, /STORAGE_PREFIX/);
+  assert.doesNotMatch(notifications, /admin token|Bearer|save_token|load_token/);
 });
 
 /** Exercise the actual App decision/render path without starting a core or browser. */

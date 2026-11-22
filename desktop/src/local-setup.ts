@@ -48,6 +48,7 @@ export interface AgentDraft {
   model: string;
   smallModel?: string;
   connectionId?: string;
+  permissionMode?: import('./types.js').PermissionMode;
 }
 
 /** 打开表单时带上的草稿：连接保存后可接着用 agent 草稿添加 Agent */
@@ -75,7 +76,7 @@ const CLAUDE_ALIASES = new Set(['default', 'opus', 'sonnet', 'haiku', 'opusplan'
 const GEMINI_ALIASES = new Set(['auto', 'pro', 'flash', 'flash-lite', 'auto-gemini-2.5', 'auto-gemini-3']);
 
 /** 导入时生成的连接 ID 前缀 */
-const IMPORT_ID: Record<CliEngine, string> = { 'claude-code': 'local-claude', codex: 'local-codex', 'gemini-cli': 'local-gemini' };
+const IMPORT_ID: Record<CliEngine, string> = { 'claude-code': 'local-claude', codex: 'local-codex', 'gemini-cli': 'local-gemini', agy: 'local-agy' };
 
 /** 在已有 ID 之外取一个不冲突的 ID：base、base-2、base-3… */
 export function uniqueId(base: string, taken: Iterable<string>): string {

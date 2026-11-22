@@ -3,7 +3,7 @@
  *
  * - 管理员令牌：只存 macOS 钥匙串（经 Tauri 命令调用 Rust 的 keyring），绝不写入 localStorage 或文件；
  * - 核心地址：不是机密，存 localStorage，下次打开自动填好；
- * - 明暗偏好与「上次在场」时刻：同样不是机密，也存 localStorage（本地存储只在这个文件里使用，测试据此守住令牌不落盘）。
+ * - 明暗偏好与「上次在场」时刻：同样不是机密，也存 localStorage；通知去重键由 notifications.ts 单独保存。
  * 在普通浏览器里调试时（没有 Tauri），令牌只留在内存，关掉页面即丢失。
  */
 import { invoke } from '@tauri-apps/api/core';

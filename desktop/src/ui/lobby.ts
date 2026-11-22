@@ -56,6 +56,7 @@ export function topBar(state: TopBarState): string {
       <button type="button" class="btn-ghost" data-open-rules title="哪些事可以由总管代办">审批规则</button>
       <button type="button" class="btn-ghost" data-view="${state.inSettings ? 'lobby' : 'settings'}">${state.inSettings ? `${ICONS.back}<span>大厅</span>` : `${ICONS.settings}<span>设置</span>`}</button>
       <div class="seg" role="group" aria-label="明暗">${THEMES.map(([value, label]) => `<button type="button" class="seg-item" data-theme-pick="${value}" aria-pressed="${state.theme === value}">${label}</button>`).join('')}</div>
+      <button type="button" class="btn-ghost" data-switch-core>切换核心</button>
       <button type="button" class="btn-ghost" data-signout title="从钥匙串删除令牌并断开">${ICONS.logout}<span class="sr">断开</span></button>
     </div>`;
 }

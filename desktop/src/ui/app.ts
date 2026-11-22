@@ -12,6 +12,7 @@
 import { CoordinationUi, historyHtml } from './coordination.js';
 import { ConnectionDiagnosticsUi, readConnectionForm } from '../connection-diagnostics.js';
 import { CoreClient, type PendingDecisions } from '../api.js';
+import { defaultPermissionModeForEngine, permissionGroupForEngine } from '../cockpit.js';
 import { invoke } from '@tauri-apps/api/core';
 import type { Board } from '../board.js';
 import { decisionWorkItem, toDecisions, type Decision } from '../decisions.js';
@@ -169,7 +170,7 @@ export class App {
 
   private readonly lifetime = new AbortController();
 
-  constructor(private readonly client: CoreClient, mount: HTMLElement, private readonly onSignOut: (message?: string) => void) {
+  constructor(private readonly client: CoreClient, mount: HTMLElement, private readonly onSignOut: (message?: string) => void, private readonly onCockpit?: () => void) {
     this.root = mount;
     this.coordination = new CoordinationUi(client, id => this.focusTask(id), id => this.select({ kind: 'history', id }), id => this.projectName(id), id => this.select({ kind: 'project', id }));
     this.connectionDiagnostics = new ConnectionDiagnosticsUi(client, () => this.setupData?.pricing ?? []);
@@ -756,6 +757,12 @@ export class App {
       doneToday: counts.doneToday, today: this.todayUsage, inSettings: this.view === 'settings', theme: this.theme,
       connection: { kind: state.kind, text, title: state.kind === 'reconnecting' ? state.reason : this.client.baseUrl },
     });
+    if (this.onCockpit) {
+      const back = document.createElement('button');
+      back.className = 'btn-ghost'; back.textContent = '驾驶舱';
+      back.addEventListener('click', this.onCockpit);
+      top.querySelector('.tools')?.prepend(back);
+    }
     this.root.querySelector('.lobby')?.classList.toggle('is-offline', state.kind === 'reconnecting');
   }
 
@@ -1256,6 +1263,17 @@ export class App {
         form.querySelector<HTMLElement>('[data-model-ref-status]')!.textContent = '执行引擎已更改，请重新选择兼容的供应商和模型。';
       }
     }
+    const permission = form.querySelector<HTMLElement>('[data-engine-permission]');
+    if (permission) {
+      const group = permissionGroupForEngine(engine.value);
+      const supported = group !== undefined;
+      permission.hidden = !supported;
+      for (const modes of permission.querySelectorAll<HTMLElement>('[data-permission-modes]')) modes.hidden = modes.dataset.permissionModes !== group;
+      if (target.name === 'engine') {
+        const activeMode = permission.querySelector<HTMLSelectElement>(`[data-permission-mode="${group}"]`);
+        if (activeMode && ![...activeMode.options].some(option => option.value === activeMode.value)) activeMode.value = defaultPermissionModeForEngine(engine.value);
+      }
+    }
     if (['modelRef', 'engine', 'rolePreset', 'catalogSmallModel'].includes(target.name)) {
       const legacy = modelRef.value === 'legacy';
       form.querySelector<HTMLElement>('[data-legacy-model]')!.hidden = !legacy;
@@ -1299,6 +1317,7 @@ export class App {
   private async onClick(event: Event): Promise<void> {
     const target = event.target as HTMLElement;
     const hit = <T extends HTMLElement>(selector: string) => target.closest<T>(selector);
+    if (hit('[data-switch-core]')) return this.onSignOut();
     if (hit('[data-close]')) return this.closeDrawer();
     if (hit('[data-open-rules]')) { this.settingsTab = 'rules'; return this.setView('settings'); }
     const revokePolicy = hit<HTMLButtonElement>('[data-policy-revoke]');
@@ -1801,6 +1820,9 @@ export class App {
         if (!selected.model) throw new Error('请填写模型 ID。');
         change = { kind, revision, ...identity, catalogSelection: true, agent: { id: value('id'), role: value('role'), capabilities: value('capabilities').split(/[,，]/).map(s => s.trim()).filter(Boolean),
           engine: value('engine') as SetupAgent['engine'], ...selected, projects: all ? null : scope,
+          ...(permissionGroupForEngine(value('engine'))
+            ? { permissionMode: form.querySelector<HTMLSelectElement>(`[data-permission-mode="${permissionGroupForEngine(value('engine'))}"]`)?.value as SetupAgent['permissionMode'] }
+            : {}),
           maxConcurrency: Number(value('maxConcurrency')) } };
       } else if (kind === 'project') {
         // GitLab 字段只在 GitLab 地址时提交；令牌留空表示沿用，可选字段留空表示清除

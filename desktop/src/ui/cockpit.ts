@@ -1,0 +1,749 @@
+import { marked } from 'marked';
+import DOMPurify from 'dompurify';
+import hljs from 'highlight.js/lib/core';
+import diffLanguage from 'highlight.js/lib/languages/diff';
+import { CoreClient } from '../api.js';
+import { deleteToken, rememberTheme, savedTheme } from '../credentials.js';
+import { LiveBoard, type ConnectionState } from '../live-board.js';
+import { CockpitNotificationTracker, sendCockpitNotification, shouldSuppressCockpitNotification } from '../notifications.js';
+import { desktopSessionTerminal, type SessionTerminal, type TerminalSession } from '../session-terminal.js';
+import { defaultPermissionModeForEngine, engineLabel, groupSessionSteps, permissionModeLabel, permissionModesForEngine, sessionDuration, sessionGroups, sessionLabel, type CockpitItem, type CockpitSnapshot, type InterventionCategory, type LocalDiffResponse, type SessionInput, type SessionRound, type SessionStep } from '../cockpit.js';
+import { callsign, esc, since } from './dom.js';
+hljs.registerLanguage('diff', diffLanguage);
+
+export function sessionMarkdown(text: string): string {
+  const template = document.createElement('template');
+  template.innerHTML = DOMPurify.sanitize(marked.parse(text, { async: false }), {
+    USE_PROFILES: { html: true }, FORBID_TAGS: ['img', 'video', 'audio', 'iframe', 'style', 'form', 'input', 'button'],
+  });
+  for (const link of template.content.querySelectorAll('a')) { link.target = '_blank'; link.rel = 'noopener noreferrer'; }
+  return template.innerHTML;
+}
+
+export const TOOL_OUTPUT_PREVIEW_LENGTH = 12_000;
+export const SESSION_ROUNDS_PER_PAGE = 10;
+const DIFF_PREVIEW_LENGTH = 120_000;
+
+function contentSignature(value: string | undefined): string {
+  if (value === undefined) return '-';
+  const edge = 128;
+  return `${value.length}:${value.slice(0, edge)}:${value.slice(-edge)}`;
+}
+
+function structuredSignature(value: unknown, depth = 0): string {
+  if (typeof value === 'string') return `string:${contentSignature(value)}`;
+  if (value === null) return 'null';
+  if (typeof value !== 'object') return `${typeof value}:${String(value)}`;
+  if (depth >= 5) return Array.isArray(value) ? `array:${value.length}` : `object:${Object.keys(value).length}`;
+  if (Array.isArray(value)) {
+    const sample = value.length <= 6 ? Array.from({ length: value.length }, (_, index) => index)
+      : [0, 1, 2, value.length - 3, value.length - 2, value.length - 1];
+    return `array:${value.length}[${sample.map(index => `${index}:${structuredSignature(value[index], depth + 1)}`).join('|')}]`;
+  }
+  const keys = Object.keys(value);
+  const sample = keys.length <= 6 ? keys : [...keys.slice(0, 3), ...keys.slice(-3)];
+  return `object:${keys.length}{${sample.map(key => `${key}:${structuredSignature((value as Record<string, unknown>)[key], depth + 1)}`).join('|')}}`;
+}
+
+export function sessionLogKey(rounds: SessionRound[], pendingInputs: SessionInput[], expandedOutputs: ReadonlySet<string>): string {
+  const roundStates = rounds.map(round => [
+    round.number, round.state, round.durationMs, round.source,
+    round.inputs.map(input => [input.seq, input.at, input.delivered, contentSignature(input.text)]),
+    round.steps.map(step => [step.kind, step.id, step.name, step.status,
+      contentSignature(step.text), structuredSignature(step.input ?? {}), contentSignature(step.output)]),
+    contentSignature(round.conclusion),
+    round.diff,
+    round.intervention && [round.intervention.id, round.intervention.category, round.intervention.subtype, contentSignature(round.intervention.reason)],
+  ]);
+  const pending = pendingInputs.map(input => [input.seq, input.at, input.delivered, contentSignature(input.text)]);
+  return JSON.stringify([roundStates, pending, [...expandedOutputs].sort()]);
+}
+
+export function visibleSessionRounds(rounds: SessionRound[], limit: number): SessionRound[] {
+  return rounds.slice(-Math.max(1, limit));
+}
+
+export function sessionMatchesQuery(item: CockpitItem, agentName: string, query: string): boolean {
+  if (!query.trim()) return true;
+  return `${callsign(item.workItem.id)} ${item.workItem.title} ${agentName}`.toLowerCase().includes(query.trim().toLowerCase());
+}
+
+function sessionToolContentHtml(step: SessionStep, expandedOutputs: ReadonlySet<string>): string {
+  const output = step.output;
+  const outputIsLong = output !== undefined && output.length > TOOL_OUTPUT_PREVIEW_LENGTH;
+  const outputExpanded = outputIsLong && expandedOutputs.has(step.id);
+  const outputText = output === undefined ? '' : outputExpanded ? output : output.slice(0, TOOL_OUTPUT_PREVIEW_LENGTH);
+  const outputHtml = output === undefined ? '<p class="setup-note">等待工具结果…</p>' : `<h3>输出</h3><div data-session-output="${esc(step.id)}"><pre><code>${esc(outputText)}</code></pre>${outputIsLong && !outputExpanded ? `<button class="btn-line session-output-expand" type="button" data-session-output-expand="${esc(step.id)}">显示全部</button>` : ''}</div>`;
+  return `<h3>输入</h3><pre><code>${esc(JSON.stringify(step.input ?? {}, null, 2))}</code></pre>${outputHtml}`;
+}
+
+function stepHtml(step: SessionStep, expandedOutputs: ReadonlySet<string>, openSteps: ReadonlySet<string>): string {
+  if (step.kind === 'text') return `<div class="session-process-text">${esc(step.text)}</div>`;
+  const detail = step.input?.command ?? step.input?.cmd ?? step.input?.file_path ?? step.input?.Path ?? step.input?.pattern ?? step.input?.query ?? '';
+  const isOpen = openSteps.has(step.id);
+  const content = isOpen ? sessionToolContentHtml(step, expandedOutputs) : '';
+  return `<details class="session-tool" data-step="${esc(step.id)}"><summary><span class="session-tool-state">${step.status === 'running' ? '进行中' : step.status === 'failed' ? '未完成' : step.status === 'ok' ? '完成' : step.output !== undefined ? '已返回' : '状态未知'}</span><b>${esc(step.name)}</b><code>${esc(detail)}</code></summary>
+    <div class="session-tool-content" data-session-tool-content${isOpen ? ' data-loaded="true"' : ''}>${content}</div></details>`;
+}
+const interventionLabels: Record<InterventionCategory, string> = { called: '被叫', proactive: '主动', acceptance: '验收', handoff: '转交', escape: '逃生' };
+const interventionCategories: InterventionCategory[] = ['called', 'proactive', 'acceptance', 'handoff', 'escape'];
+export function sessionRoundsHtml(rounds: SessionRound[], expandedOutputs: ReadonlySet<string> = new Set(), openSteps: ReadonlySet<string> = new Set(), speaker = 'Claude'): string {
+  return rounds.map(round => {
+    const running = round.state === 'running';
+    const groups = groupSessionSteps(round.steps).map(group => group.length > 1
+      ? `<details class="session-read-group" data-read-group="${esc(group[0].id)}"><summary>${group.every(step => step.kind === 'read') ? `读了 ${group.length} 个文件` : `读取与搜索 ${group.length} 项`}</summary>${group.map(step => stepHtml(step, expandedOutputs, openSteps)).join('')}</details>` : group.map(step => stepHtml(step, expandedOutputs, openSteps)).join('')).join('');
+    return `<article class="session-round" data-round="${round.number}" data-state="${round.state}">
+      ${round.inputs.map(input => `<div class="session-user"><span class="session-speaker">${round.source === 'terminal' ? '你 · 终端' : '你'}</span><div>${esc(input.text)}</div></div>`).join('')}
+      <details class="session-process" data-turn="${round.number}"${running ? ' open' : ''}><summary>${running ? '正在运行' : '用时'} <span class="n"${running ? ' data-running-clock' : ''}>${sessionDuration(round.durationMs ?? (round.inputs[0] ? Date.now() - Date.parse(round.inputs[0].at) : 0))}</span></summary><div class="session-process-body">${groups || '<p class="setup-note">正在准备这一轮…</p>'}</div></details>
+      ${round.conclusion ? `<div class="session-answer${round.state === 'question' || round.state === 'waiting' ? ' is-question' : ''}"><p class="session-speaker">${esc(speaker)}</p><div class="session-markdown">${sessionMarkdown(round.conclusion)}</div>${round.intervention ? `<label class="session-intervention">介入 <select data-intervention-category="${round.intervention.id}" data-intervention-subtype="${esc(round.intervention.subtype)}" aria-label="本轮介入分类">${interventionCategories.map(category => `<option value="${category}"${category === round.intervention!.category ? ' selected' : ''}>${interventionLabels[category]}</option>`).join('')}</select></label>` : ''}</div>` : ''}
+      ${round.diff?.error ? `<p class="setup-note">${esc(round.diff.error)}</p>` : round.diff?.files ? `<button class="btn-ghost session-round-changes" data-session-diff-round="${round.number}">改了 ${round.diff.files} 个文件 <span class="n">+${round.diff.additions} −${round.diff.deletions}</span></button>` : ''}
+      ${round.state === 'interrupted' ? '<p class="session-interrupted">这一轮已中断，等你继续。</p>' : ''}
+    </article>`;
+  }).join('');
+}
+
+export class CockpitApp {
+  private data?: CockpitSnapshot;
+  private selected?: string;
+  private live?: LiveBoard;
+  private timer?: ReturnType<typeof setInterval>;
+  private state: ConnectionState = { kind: 'connecting' };
+  private readonly lifetime = new AbortController();
+  private readonly drafts = new Map<string, string>();
+  private newGoal = '';
+  private newAgent = '';
+  private newPermissionMode: import('../types.js').PermissionMode = 'auto';
+  private busy = false;
+  private error = '';
+  private loadError = '';
+  private reading = false;
+  private refreshAgain = false;
+  private readonly refreshWaiters: Array<() => void> = [];
+  private logKey = '';
+  private formKey = '';
+  private focusedQuestion = '';
+  private diff?: LocalDiffResponse;
+  private diffRound?: number;
+  private diffExpanded = false;
+  private diffTrigger?: HTMLElement;
+  private diffRequest = 0;
+  private readonly handoffNotes = new Map<string, string>();
+  private handoffRequest?: { key: string; requestId: string };
+  private escapeOptions = false;
+  private readonly pendingTerminalEscapes = new Map<string, number>();
+  private readonly openedTerminals = new Set<string>();
+  private readonly terminalErrors = new Map<string, string>();
+  private openingTerminal?: string;
+  private readonly expandedOutputs = new Set<string>();
+  private readonly visibleRoundCounts = new Map<string, number>();
+  private readonly loadedOlderRounds = new Map<string, SessionRound[]>();
+  private readonly summaryRounds = new Map<string, SessionRound[]>();
+  private readonly historyLoading = new Set<string>();
+  private endedQuery = '';
+  private endedOpen = false;
+  private readonly notificationTracker: CockpitNotificationTracker;
+  private notificationNotice = '';
+
+  constructor(private readonly client: CoreClient, private readonly root: HTMLElement, private readonly onSignOut: (message?: string) => void,
+    private readonly onFactory: (id?: string) => void, initial?: CockpitSnapshot,
+    private readonly terminal: SessionTerminal = desktopSessionTerminal(), notificationTracker?: CockpitNotificationTracker) {
+    this.data = initial;
+    this.notificationTracker = notificationTracker ?? new CockpitNotificationTracker(client.baseUrl);
+    if (initial) this.notificationTracker.seed(initial);
+  }
+
+  async start(): Promise<void> {
+    document.documentElement.dataset.theme = savedTheme();
+    this.root.innerHTML = `<main class="cockpit"><header class="top"><div class="brand"><strong>偃师</strong><span>驾驶舱</span></div><div class="cockpit-top-space"></div><span class="cockpit-notification-note" data-cockpit-notification role="status"></span><span class="cockpit-today" data-cockpit-today aria-label="今日介入"></span><span class="conn" data-cockpit-connection role="status">连接中…</span><div class="tools"><button class="btn-ghost" data-factory>工厂</button><select aria-label="明暗" data-cockpit-theme><option value="system">跟随系统</option><option value="light">白天</option><option value="dark">夜间</option></select><button class="btn-ghost" data-switch-core>切换核心</button><button class="btn-ghost" data-cockpit-disconnect>断开</button></div></header>
+      <div class="cockpit-body"><nav class="cockpit-nav" aria-label="会话" data-cockpit-nav></nav><section class="cockpit-content" aria-label="会话内容" data-cockpit-content></section></div>
+      <dialog class="palette" aria-label="跳转到会话" data-session-palette><input placeholder="按标题、编号或 Agent 跳转" aria-label="搜索会话"><div data-session-results></div></dialog></main>`;
+    this.root.querySelector<HTMLSelectElement>('[data-cockpit-theme]')!.value = savedTheme();
+    this.bind(); this.render();
+    this.live = new LiveBoard(this.client, {
+      onBoard: () => { void this.refresh(); },
+      onState: state => { this.state = state; this.render(); if (state.kind === 'unauthorized') this.onSignOut(state.reason); },
+    });
+    void this.live.start();
+    this.timer = setInterval(() => { void this.refresh(); }, 1500);
+    await this.refresh();
+  }
+  stop(): void { this.lifetime.abort(); this.live?.stop(); clearInterval(this.timer); }
+  focusTask(id: string): void {
+    if (this.data?.items.some(item => item.workItem.id === id)) this.select(id);
+    else this.onFactory(id);
+  }
+  private select(id?: string): void {
+    this.root.querySelector<HTMLDialogElement>('dialog[open]')?.close();
+    this.diff = undefined; this.diffRound = undefined; this.diffTrigger = undefined;
+    this.diffRequest++;
+    this.selected = id; this.logKey = ''; this.formKey = ''; this.focusedQuestion = ''; this.error = ''; this.render();
+    this.root.querySelector<HTMLTextAreaElement>('.cockpit-content textarea')?.focus();
+  }
+  private async refresh(): Promise<void> {
+    if (this.lifetime.signal.aborted) return;
+    if (this.reading) { this.refreshAgain = true; return new Promise<void>(resolve => this.refreshWaiters.push(resolve)); }
+    this.reading = true;
+    try {
+      const data = await this.client.cockpit(this.lifetime.signal, { history: 'summary', limit: SESSION_ROUNDS_PER_PAGE });
+      if (this.lifetime.signal.aborted) return;
+      const historyKeys = new Set<string>();
+      data.items = data.items.map(item => {
+        const key = `${item.workItem.id}:${item.stage.attempts}`;
+        historyKeys.add(key);
+        const previousSummary = this.summaryRounds.get(key);
+        const latest = item.session.rounds;
+        if (item.session.history && previousSummary?.length && latest.length && latest[0].number > previousSummary[0].number) {
+          const existing = this.loadedOlderRounds.get(key) ?? [];
+          const merged = [...existing, ...previousSummary.filter(round => round.number < latest[0].number)]
+            .filter((round, index, all) => all.findIndex(candidate => candidate.number === round.number) === index)
+            .sort((a, b) => a.number - b.number);
+          this.loadedOlderRounds.set(key, merged);
+        }
+        if (item.session.history) this.summaryRounds.set(key, latest);
+        const older = this.loadedOlderRounds.get(key) ?? [];
+        if (!older.length) return item;
+        const rounds = [...older, ...item.session.rounds].filter((round, index, all) => all.findIndex(candidate => candidate.number === round.number) === index)
+          .sort((a, b) => a.number - b.number);
+        return { ...item, session: { ...item.session, rounds } };
+      });
+      for (const key of this.loadedOlderRounds.keys()) if (!historyKeys.has(key)) this.loadedOlderRounds.delete(key);
+      for (const key of this.summaryRounds.keys()) if (!historyKeys.has(key)) this.summaryRounds.delete(key);
+      this.data = data; this.loadError = '';
+      this.notifyWaiting(data);
+      this.render();
+    } catch (error) {
+      if (!this.lifetime.signal.aborted) { this.loadError = (error as Error).message; this.render(); }
+    } finally {
+      this.reading = false;
+      if (this.refreshAgain) {
+        this.refreshAgain = false;
+        const waiters = this.refreshWaiters.splice(0);
+        void this.refresh().finally(() => { for (const resolve of waiters) resolve(); });
+      }
+      this.openPendingTerminal();
+    }
+  }
+  private get current(): CockpitItem | undefined { return this.data?.items.find(item => item.workItem.id === this.selected); }
+  private get online(): boolean { return this.state.kind === 'live'; }
+
+  private notifyWaiting(snapshot: CockpitSnapshot): void {
+    const foreground = typeof document !== 'undefined' && document.visibilityState === 'visible';
+    for (const candidate of this.notificationTracker.newCandidates(snapshot)) {
+      if (shouldSuppressCockpitNotification(foreground && document.hasFocus(), this.selected, candidate)) continue;
+      void sendCockpitNotification(candidate).then(result => {
+        if (result === 'denied') this.notificationNotice = '系统通知未获授权，可在 macOS 系统设置中为偃师开启。';
+        else if (result === 'failed') {
+          this.notificationTracker.release(candidate);
+          this.notificationNotice = '系统通知发送失败，将在稍后重试。';
+        }
+        else if (result === 'sent') this.notificationNotice = '';
+        this.render();
+      });
+    }
+  }
+
+  private render(): void {
+    if (this.lifetime.signal.aborted) return;
+    const status = this.root.querySelector<HTMLElement>('[data-cockpit-connection]');
+    if (!status) return;
+    status.className = `conn conn-${this.state.kind}`;
+    status.innerHTML = `<span class="conn-dot" aria-hidden="true"></span><span>${this.online ? '核心已连接' : this.state.kind === 'reconnecting' ? '核心重连中，输入已停用' : this.state.kind === 'unauthorized' ? '需要重新连接' : '连接中…'}</span>`;
+    const notificationStatus = this.root.querySelector<HTMLElement>('[data-cockpit-notification]');
+    if (notificationStatus) { notificationStatus.textContent = this.notificationNotice; notificationStatus.hidden = !this.notificationNotice; }
+    const counts = this.data?.todayInterventions ?? { called: 0, proactive: 0, acceptance: 0, handoff: 0, escape: 0 };
+    this.root.querySelector<HTMLElement>('[data-cockpit-today]')!.innerHTML = `今日　被叫 <b>${counts.called}</b>　主动 <b>${counts.proactive}</b>　逃生 <b>${counts.escape}</b>`;
+    const nav = this.root.querySelector<HTMLElement>('[data-cockpit-nav]')!;
+    const activeSearch = nav.querySelector<HTMLInputElement>('[data-ended-search]');
+    const restoreSearchFocus = activeSearch === document.activeElement;
+    const searchSelection = activeSearch?.selectionStart ?? 0;
+    const activeScrollTop = nav.querySelector<HTMLElement>('.cockpit-nav-active')?.scrollTop ?? 0;
+    const archiveScrollTop = nav.querySelector<HTMLElement>('.cockpit-archive-body')?.scrollTop ?? 0;
+    const groups = sessionGroups(this.data?.items ?? []);
+    const activeGroups = groups.filter(group => group.key !== 'ended');
+    const endedGroup = groups.find(group => group.key === 'ended') ?? { key: 'ended' as const, title: '已结束', items: [] };
+    const hasActive = activeGroups.some(group => group.items.length > 0);
+    const renderSessionButton = (item: CockpitItem, groupKey: 'waiting' | 'running' | 'elsewhere' | 'ended') => {
+      const waitingAt = item.session.waitingSince ?? item.stage.updatedAt;
+      const agentName = this.data?.agents.find(agent => agent.id === item.stage.agentId)?.name ?? 'Claude';
+      const timeText = groupKey === 'waiting' ? `等 ${since(waitingAt)}` : groupKey === 'running' ? since(item.stage.updatedAt) : '';
+      return `<button class="cockpit-session${this.selected === item.workItem.id ? ' is-selected' : ''}" data-session="${esc(item.workItem.id)}" aria-current="${this.selected === item.workItem.id ? 'true' : 'false'}" title="${esc(item.workItem.title)}"><span class="cockpit-session-title">${esc(item.workItem.title)}</span><span class="cockpit-session-top"><span class="n">#${callsign(item.workItem.id)}</span><span>${esc(agentName)}</span><span class="cockpit-session-status">${esc(sessionLabel(item))}</span>${timeText ? `<span class="cockpit-wait">${timeText}</span>` : ''}</span></button>`;
+    };
+    const activeHtml = hasActive ? activeGroups.filter(group => group.items.length > 0).map(group =>
+      `<section class="cockpit-group is-${group.key}"><h2><span class="cockpit-group-dot" aria-hidden="true"></span><span>${group.title}</span><span class="n">${group.items.length}</span></h2>${group.items.map(item => renderSessionButton(item, group.key)).join('')}</section>`
+    ).join('') : '<div class="cockpit-nav-empty"><p>没有进行中的会话</p><p class="setup-note">在右侧直接开始新会话，运行中与待处理条目会汇总在这里。</p></div>';
+    const endedItems = endedGroup.items.filter(item => {
+      const agent = this.data?.agents.find(candidate => candidate.id === item.stage.agentId)?.name ?? 'Claude';
+      return sessionMatchesQuery(item, agent, this.endedQuery);
+    });
+    const endedOpen = this.endedOpen || Boolean(this.endedQuery.trim()) || Boolean(this.selected && endedGroup.items.some(item => item.workItem.id === this.selected));
+    const archiveHtml = `<details class="cockpit-group is-ended cockpit-archive" data-ended-drawer${endedOpen ? ' open' : ''}><summary class="cockpit-archive-toggle"><svg class="cockpit-archive-chevron" viewBox="0 0 12 12" width="12" height="12" aria-hidden="true"><path d="M4 2.5L8 6L4 9.5" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/></svg><span>已验收归档</span><span class="n">${endedGroup.items.length}</span></summary><div class="cockpit-archive-body"><label class="cockpit-ended-search"><span class="sr">搜索已结束会话</span><input data-ended-search type="search" value="${esc(this.endedQuery)}" placeholder="搜索已验收会话…" aria-label="搜索已结束会话"></label>${endedItems.map(item => renderSessionButton(item, 'ended')).join('') || `<p class="cockpit-group-empty">${this.endedQuery ? '没有匹配的会话' : '验收后的会话留在这里'}</p>`}</div></details>`;
+    const navHead = `<div class="cockpit-nav-head"><button class="cockpit-nav-new${!this.selected ? ' is-selected' : ''}" type="button" data-new-session><svg viewBox="0 0 14 14" width="14" height="14" aria-hidden="true"><path d="M7 2.5v9M2.5 7h9" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/></svg><span>新建会话</span><kbd>⌘N</kbd></button><button class="cockpit-nav-jump" type="button" data-jump aria-label="跳转会话" title="跳转会话 (⌘K)"><svg viewBox="0 0 14 14" width="14" height="14" aria-hidden="true"><circle cx="6" cy="6" r="4" fill="none" stroke="currentColor" stroke-width="1.4"/><path d="M9.2 9.2L12.2 12.2" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"/></svg></button></div>`;
+    nav.innerHTML = `${navHead}<div class="cockpit-nav-active">${activeHtml}</div>${archiveHtml}`;
+    const activeBox = nav.querySelector<HTMLElement>('.cockpit-nav-active');
+    if (activeBox) activeBox.scrollTop = activeScrollTop;
+    const archiveBox = nav.querySelector<HTMLElement>('.cockpit-archive-body');
+    if (archiveBox) archiveBox.scrollTop = archiveScrollTop;
+    if (restoreSearchFocus) {
+      const input = nav.querySelector<HTMLInputElement>('[data-ended-search]');
+      input?.focus({ preventScroll: true });
+      input?.setSelectionRange(searchSelection, searchSelection);
+    }
+    if (!this.selected) this.renderNew();
+    else if (this.current) this.renderSession(this.current);
+    else this.root.querySelector<HTMLElement>('[data-cockpit-content]')!.innerHTML = '<div class="cockpit-new"><h1>找不到这个会话</h1><button class="btn-line" data-new-session>新建会话</button></div>';
+    const feedback = this.root.querySelector<HTMLElement>('[data-cockpit-feedback]');
+    if (feedback) { feedback.textContent = this.error || this.loadError; feedback.hidden = !(this.error || this.loadError); }
+  }
+
+  private renderNew(): void {
+    const content = this.root.querySelector<HTMLElement>('[data-cockpit-content]')!;
+    if (!this.newAgent && this.data?.agents[0]) {
+      this.newAgent = this.data.agents[0].id;
+      this.newPermissionMode = this.data.agents[0].permissionMode ?? defaultPermissionModeForEngine(this.data.agents[0].engine);
+    }
+    const key = JSON.stringify([this.data?.available, this.data?.agents, this.data?.project]);
+    if (this.formKey !== key || !content.querySelector('[data-session-new]')) {
+      this.formKey = key;
+      const chevron = '<svg class="cockpit-select-chevron" viewBox="0 0 12 12" width="12" height="12" aria-hidden="true"><path d="M3 4.5L6 7.5L9 4.5" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"/></svg>';
+      content.innerHTML = `<div class="cockpit-new"><div class="cockpit-new-inner"><div class="cockpit-new-head"><h1>开始新会话</h1><p class="cockpit-new-intro">${this.data?.project ? `<span class="cockpit-project-pill">${esc(this.data.project.name)}</span><span>独立 worktree 运行，按轮读结果再验收</span>` : '独立 worktree 运行，按轮读结果再验收'}</p></div>
+        ${this.data?.available === false ? `<p class="session-interrupted">${esc(this.data.reason)}</p><p class="setup-note">本机配置示例：<code>config/task-center.local.example.json</code></p>` : ''}
+        <form data-session-new><div class="cockpit-composer"><label class="sr" for="cockpit-new-goal">目标</label><textarea id="cockpit-new-goal" name="goal" rows="4" maxlength="10000" required placeholder="描述要做的改动、排查的问题，或粘贴报错…">${esc(this.newGoal)}</textarea><div class="cockpit-composer-bar"><div class="cockpit-composer-controls"><label class="cockpit-pill-select"><span class="cockpit-pill-label">Agent</span><select name="agent" aria-label="Agent">${this.data?.agents.map(agent => `<option value="${esc(agent.id)}"${agent.id === this.newAgent ? ' selected' : ''}>${esc(agent.name)}</option>`).join('') ?? ''}</select>${chevron}</label><label class="cockpit-pill-select"><span class="cockpit-pill-label">权限</span><select name="permissionMode" aria-label="权限模式">${permissionModesForEngine(this.data?.agents.find(agent => agent.id === this.newAgent)?.engine ?? 'claude-code').map(mode => `<option value="${mode}"${mode === this.newPermissionMode ? ' selected' : ''}>${permissionModeLabel[mode]}</option>`).join('')}</select>${chevron}</label></div><div class="cockpit-composer-submit"><span class="cockpit-kbd-hint">⌘Enter</span><button class="btn-ink cockpit-send-btn" type="submit">开始会话</button></div></div></div><p class="session-feedback" data-cockpit-feedback role="alert" hidden></p></form>
+        <p class="cockpit-local-note">本机执行没有容器隔离，Agent 以你的身份运行。权限模式可在会话中随时切换，只在你信任的仓库里使用。</p></div></div>`;
+    }
+    const button = content.querySelector<HTMLButtonElement>('[data-session-new] button')!;
+    button.disabled = !this.online || this.busy || !this.data?.available || !this.data.agents.length;
+    for (const input of content.querySelectorAll<HTMLTextAreaElement | HTMLSelectElement>('textarea, select')) input.disabled = !this.online || this.busy || !this.data?.available;
+  }
+
+  private renderSession(item: CockpitItem): void {
+    const content = this.root.querySelector<HTMLElement>('[data-cockpit-content]')!;
+    if (content.dataset.session !== item.workItem.id || !content.querySelector('[data-session-log]')) {
+      content.dataset.session = item.workItem.id;
+      content.innerHTML = `<header class="session-head" data-session-head></header><div class="session-log" data-session-log tabindex="0" aria-label="按轮会话"></div><div class="session-compose-wrap"><div data-session-approvals></div><form data-session-compose><div class="cockpit-composer cockpit-composer-reply"><label class="sr" for="session-input">给 Agent 的消息</label><textarea id="session-input" name="input" rows="2" maxlength="8000"></textarea><div class="cockpit-composer-bar session-compose-actions"><span class="setup-note" data-input-note></span><div class="session-actions"><div data-session-handoff></div><button class="btn-line" type="button" data-session-interrupt>打断</button><button class="btn-ink cockpit-send-btn" type="submit">发送</button></div></div></div><p class="session-feedback" data-cockpit-feedback role="alert" hidden></p></form></div><aside class="session-diff" data-session-diff hidden role="dialog" tabindex="-1" aria-label="只读改动视图"></aside>`;
+      content.querySelector<HTMLTextAreaElement>('textarea')!.value = this.drafts.get(item.workItem.id) ?? '';
+      this.logKey = '';
+    }
+    const { session } = item;
+    const head = content.querySelector<HTMLElement>('[data-session-head]')!;
+    const engine = this.data?.agents.find(agent => agent.id === (item.stage.agentId ?? item.workItem.requestedAgents?.develop))?.engine ?? 'claude-code';
+    const resumeCommand = engine === 'agy' ? `agy --conversation ${session.sessionId ?? ''}` : engine === 'codex' ? `codex resume ${session.sessionId ?? ''}` : `claude --resume ${session.sessionId ?? ''}`;
+    const resume = this.renderRecovery(item, resumeCommand);
+    const sessionEngine = this.data?.agents.find(agent => agent.id === (item.stage.agentId ?? item.workItem.requestedAgents?.develop))?.engine ?? 'claude-code';
+    const modeSelect = `<label class="session-mode">权限模式<select data-session-mode aria-label="权限模式"${this.online && !this.busy && item.stage.status === 'claimed' ? '' : ' disabled'}>${permissionModesForEngine(sessionEngine).map(mode => `<option value="${mode}"${mode === session.permissionMode ? ' selected' : ''}>${permissionModeLabel[mode]}</option>`).join('')}</select>${sessionEngine === 'codex' ? '<span class="setup-note">下一轮生效</span>' : ''}</label>`;
+    const escapeDisabled = this.online && !this.busy ? '' : ' disabled';
+    const escapeAction = session.state === 'elsewhere' || session.state === 'accepted' ? '' : session.state === 'running' ? (this.escapeOptions
+      ? `<span class="session-escape-options"><button class="btn-line" data-session-escape-mode="wait"${escapeDisabled}>等这一轮结束后交出</button><button class="btn-line" data-session-escape-mode="interrupt"${escapeDisabled}>打断并交出</button></span>`
+      : `<button class="btn-line" data-session-escape${escapeDisabled}>在别处打开</button>`)
+      : `<button class="btn-line" data-session-escape-mode="now"${escapeDisabled}>在别处打开</button>`;
+    const origin = item.workItem.sessionSource;
+    const originHtml = origin ? `<div class="session-origin"><button class="btn-ghost" type="button" data-session-source="${esc(origin.workItemId)}">来自 #${esc(callsign(origin.workItemId))} 的结论与改动</button><span class="setup-note">第 ${origin.round} 轮快照</span></div>` : '';
+    const modelHtml = engine === 'agy' ? session.model?.source === 'acp'
+      ? `<span title="agy ACP 当前会话报告的模型">ACP 模型 ${esc(session.model.value)}</span>`
+      : '<span title="当前会话未通过 ACP 报告模型">ACP 未报告模型</span>' : '';
+    const headerKey = JSON.stringify([item.workItem.title, origin, session.state, session.permissionMode, session.model, session.branch, session.worktree, session.canAccept, session.resume, session.handoff, session.changes, resume, this.online, this.busy, this.escapeOptions, item.stage.status, sessionLabel(item)]);
+    if (head.dataset.headerKey !== headerKey) {
+      head.dataset.headerKey = headerKey;
+      head.innerHTML = `${originHtml}<div class="session-title-row"><h1><span class="n">#${callsign(item.workItem.id)}</span> ${esc(item.workItem.title)}</h1><span class="session-head-actions">${escapeAction}<button class="btn-line" data-session-diff-open${this.online && !this.busy ? '' : ' disabled'}>改动${session.changes ? ` <span class="n">+${session.changes.additions} −${session.changes.deletions}</span>` : ''}</button>${session.canAccept ? `<button class="btn-grease" data-session-accept${this.online && !this.busy ? '' : ' disabled'}>验收通过</button>` : ''}</span></div><div class="session-meta"><span>${engineLabel(engine)}</span>${modeSelect}${modelHtml}${session.branch ? `<code title="${esc(session.worktree)}">${esc(session.branch)}</code>` : '<span>正在创建 worktree…</span>'}<span class="session-status">${esc(sessionLabel(item))}</span></div>${resume}`;
+    }
+    const log = content.querySelector<HTMLElement>('[data-session-log]')!;
+    const roundKey = `${item.workItem.id}:${item.stage.attempts}`;
+    const visibleCount = this.visibleRoundCounts.get(roundKey) ?? SESSION_ROUNDS_PER_PAGE;
+    const visibleRounds = visibleSessionRounds(session.rounds, visibleCount);
+    const key = sessionLogKey(visibleRounds, session.pendingInputs, this.expandedOutputs);
+    if (key !== this.logKey) {
+      const atBottom = log.scrollHeight - log.clientHeight - log.scrollTop < 60;
+      const previousStates = new Map([...log.querySelectorAll<HTMLElement>('[data-round]')].map(round => [round.dataset.round!, round.dataset.state]));
+      const opened = [...log.querySelectorAll<HTMLDetailsElement>('details[open][data-turn]')].map(details => details.dataset.turn!);
+      const tools = [...log.querySelectorAll<HTMLDetailsElement>('details[open][data-step]')].map(details => details.dataset.step!);
+      const readGroups = [...log.querySelectorAll<HTMLDetailsElement>('details[open][data-read-group]')].map(details => details.dataset.readGroup!);
+      const scrollTop = log.scrollTop;
+      const hasOlder = session.history ? (visibleRounds[0]?.number ?? 1) > 1 : visibleRounds.length < session.rounds.length;
+      const older = hasOlder ? `<button class="btn-line session-history-more" type="button" data-session-load-older${this.historyLoading.has(roundKey) ? ' disabled' : ''}>${this.historyLoading.has(roundKey) ? '正在加载…' : '加载更早轮次'}</button>` : '';
+      const queued = session.pendingInputs.length ? `<div class="session-queued">${session.pendingInputs.map(input => `<p>${input.delivered ? '等待这一轮读取' : '正在送达'}：${esc(input.text)}</p>`).join('')}</div>` : '';
+      log.innerHTML = `${older}${sessionRoundsHtml(visibleRounds, this.expandedOutputs, new Set(tools), engineLabel(engine))}${queued}` || '<p class="setup-note">正在准备会话与第一轮输入…</p>';
+      for (const details of log.querySelectorAll<HTMLDetailsElement>('details[data-turn]')) if (opened.includes(details.dataset.turn!) && previousStates.get(details.dataset.turn!) !== 'running') details.open = true;
+      for (const details of log.querySelectorAll<HTMLDetailsElement>('details[data-step]')) if (tools.includes(details.dataset.step!)) details.open = true;
+      for (const details of log.querySelectorAll<HTMLDetailsElement>('details[data-read-group]')) if (readGroups.includes(details.dataset.readGroup!)) details.open = true;
+      log.scrollTop = atBottom ? log.scrollHeight : scrollTop;
+      this.logKey = key;
+    }
+    const running = session.rounds.find(round => round.state === 'running');
+    const clock = log.querySelector<HTMLElement>('[data-running-clock]');
+    if (clock && running?.inputs[0]) clock.textContent = sessionDuration(Date.now() - Date.parse(running.inputs[0].at));
+    const input = content.querySelector<HTMLTextAreaElement>('[name="input"]')!;
+    input.disabled = !this.online || item.stage.status !== 'claimed' || session.state === 'elsewhere' || this.busy;
+    content.querySelector<HTMLButtonElement>('[data-session-compose] button[type="submit"]')!.disabled = input.disabled;
+    const interrupt = content.querySelector<HTMLButtonElement>('[data-session-interrupt]');
+    if (interrupt) { interrupt.hidden = session.state !== 'running'; interrupt.disabled = input.disabled; }
+    input.placeholder = session.state === 'review' ? '验收不通过？写下要它再做什么' : session.state === 'question' || session.state === 'waiting' ? '回答它' : session.state === 'accepted' ? '这个会话已经验收' : engine === 'agy' ? '下一轮要它做什么？当前轮完成后开始…' : '追加要求，它做完当前这一步后看到…';
+    const questionKey = `${item.workItem.id}:${session.history?.totalRounds ?? session.rounds.at(-1)?.number ?? 0}:${session.state}`;
+    if (!input.disabled && ['question', 'waiting'].includes(session.state) && this.focusedQuestion !== questionKey) {
+      input.focus(); this.focusedQuestion = questionKey;
+    }
+    content.querySelector<HTMLElement>('[data-input-note]')!.textContent = item.stage.status === 'claimed' ? '⌘Enter 发送' : session.state === 'accepted' ? '会话已结束'
+      : session.state === 'interrupted' ? item.stage.attentionReason ?? item.stage.error ?? '会话已中断，原 worktree 保留' : '等待核心准备会话';
+    const approvals = content.querySelector<HTMLElement>('[data-session-approvals]')!;
+    const pendingApprovals = session.approvals.filter(approval => approval.status === 'pending');
+    const approvalKey = JSON.stringify([engine, pendingApprovals, this.online, this.busy]);
+    if (approvals.dataset.renderKey !== approvalKey) {
+      const drafts = new Map([...approvals.querySelectorAll<HTMLElement>('[data-approval-card]')].map(card => [card.dataset.approvalCard!, card.querySelector<HTMLTextAreaElement>('textarea')?.value ?? '']));
+      const focused = document.activeElement as HTMLTextAreaElement | null;
+      const focusedId = focused?.matches('[data-approval-message]') ? focused.closest<HTMLElement>('[data-approval-card]')?.dataset.approvalCard : undefined;
+      const selection = focusedId ? [focused?.selectionStart ?? 0, focused?.selectionEnd ?? 0] : undefined;
+      approvals.innerHTML = pendingApprovals.map(approval => `<section class="watch-approval" data-approval-card="${esc(approval.id)}"><p class="watch-approval-title">${engineLabel(engine)} 想用 ${esc(approval.tool)}</p><code>${esc(approval.detail)}</code>${approval.scope === 'turn' ? '<p class="setup-note">权限有效至当前轮次结束。</p>' : ''}<label class="sr" for="approval-message-${esc(approval.id)}">拒绝说明</label><textarea id="approval-message-${esc(approval.id)}" data-approval-message rows="2" maxlength="2000" placeholder="拒绝时说明原因">${esc(drafts.get(approval.id) ?? '')}</textarea>${engine !== 'claude-code' ? '<p class="setup-note">说明将记入介入记录；如需 Agent 看到，请再发一条消息。</p>' : ''}<div class="plate-actions"><button class="btn-grease" data-approval="${esc(approval.id)}" data-decision="allow"${this.online && !this.busy ? '' : ' disabled'}>${approval.scope === 'turn' ? '允许本轮权限' : '允许这一次'}</button><button class="btn-line" data-approval="${esc(approval.id)}" data-decision="deny"${this.online && !this.busy ? '' : ' disabled'}>拒绝并说明</button></div></section>`).join('');
+      approvals.dataset.renderKey = approvalKey;
+      if (focusedId && selection) {
+        const restored = [...approvals.querySelectorAll<HTMLElement>('[data-approval-card]')].find(card => card.dataset.approvalCard === focusedId)?.querySelector<HTMLTextAreaElement>('textarea');
+        restored?.focus({ preventScroll: true }); restored?.setSelectionRange(selection[0], selection[1]);
+      }
+    }
+    const diff = content.querySelector<HTMLElement>('[data-session-diff]');
+    this.renderHandoff(item, content.querySelector<HTMLElement>('[data-session-handoff]')!);
+    for (const link of content.querySelectorAll<HTMLButtonElement>('[data-session-diff-round]')) link.disabled = !this.online || this.busy;
+    if (diff && !diff.hidden) this.renderDiff(diff);
+  }
+
+  private terminalKey(item: CockpitItem): string {
+    return `${item.stage.id}:${item.stage.attempts}:${item.session.handoff?.at ?? ''}`;
+  }
+
+  private renderRecovery(item: CockpitItem, resumeCommand: string): string {
+    const { session } = item;
+    const enabled = this.online && !this.busy;
+    if (session.state === 'interrupted') return `<div class="session-recovery" role="status"><strong>这次会话已中断</strong><span>${esc(session.resume?.reason ?? item.stage.attentionReason ?? item.stage.error ?? '原 worktree 与会话记录已保留')}</span>${session.resume?.available ? `<button class="btn-ink" data-session-resume${enabled ? '' : ' disabled'}>接着这次会话</button>` : ''}</div>`;
+    if (session.state !== 'elsewhere') return '';
+    const key = this.terminalKey(item);
+    const opened = this.openedTerminals.has(key);
+    const terminalLabel = this.openingTerminal === key ? '正在打开终端…' : opened ? '终端已打开'
+      : this.pendingTerminalEscapes.has(item.workItem.id) ? '等待核心确认…' : '打开终端';
+    const error = this.terminalErrors.get(key);
+    return `<div class="session-recovery" role="status"><strong>在别处继续中</strong><span>驾驶舱已交出进程；可在原 worktree 的终端里继续：</span><code class="session-handoff-command">${esc(session.handoff?.command ?? resumeCommand)}</code><div class="session-actions">${this.terminal.available ? `<button class="btn-line" data-session-terminal${enabled && session.resume?.available && !opened ? '' : ' disabled'}>${terminalLabel}</button>` : ''}${session.resume?.available ? `<button class="btn-ink" data-session-resume${enabled ? '' : ' disabled'}>接回来</button>` : ''}</div>${!session.resume?.available && session.resume?.reason ? `<span>${esc(session.resume.reason)}</span>` : ''}${error ? `<p class="session-interrupted" role="alert">${esc(error)}</p>` : ''}</div>`;
+  }
+
+  private async escapeToTerminal(item: CockpitItem, mode: 'now' | 'wait' | 'interrupt'): Promise<void> {
+    this.escapeOptions = false;
+    await this.action(async () => {
+      // Retain intent on a lost response: a fresh snapshot will prove whether the core handed off.
+      if (this.terminal.available) this.pendingTerminalEscapes.set(item.workItem.id, item.stage.attempts);
+      try { await this.client.escapeSession(item.stage.id, item.stage.attempts, mode); }
+      catch (error) {
+        const status = (error as { status?: number }).status;
+        if (status && status >= 400 && status < 500) this.pendingTerminalEscapes.delete(item.workItem.id);
+        throw error;
+      }
+    });
+  }
+
+  private openPendingTerminal(): void {
+    if (this.busy || !this.online || this.lifetime.signal.aborted || !this.terminal.available) return;
+    for (const [id, attempt] of this.pendingTerminalEscapes) {
+      const item = this.data?.items.find(candidate => candidate.workItem.id === id);
+      if (!item || item.stage.attempts !== attempt || item.session.state === 'accepted') { this.pendingTerminalEscapes.delete(id); continue; }
+      if (item.session.state !== 'elsewhere' || item.stage.status === 'claimed') continue;
+      if (item.session.resume?.available) { this.pendingTerminalEscapes.delete(id); void this.openTerminal(item); return; }
+    }
+  }
+
+  private async openTerminal(item: CockpitItem): Promise<void> {
+    if (!this.terminal.available || this.openedTerminals.has(this.terminalKey(item))) return;
+    await this.action(async () => {
+      // A manual reopen also checks the core again; a stale banner cannot launch a resumed session.
+      const data = await this.client.cockpit(this.lifetime.signal, { history: 'summary', limit: SESSION_ROUNDS_PER_PAGE });
+      if (this.lifetime.signal.aborted) return;
+      const fresh = data.items.find(candidate => candidate.workItem.id === item.workItem.id);
+      this.data = data;
+      if (!fresh || this.terminalKey(fresh) !== this.terminalKey(item) || fresh.session.state !== 'elsewhere' || !fresh.session.resume?.available)
+        throw new Error(fresh?.session.resume?.reason ?? '会话状态已变化，请刷新后重试');
+      const engine = data.agents.find(agent => agent.id === (fresh.stage.agentId ?? fresh.workItem.requestedAgents?.develop))?.engine;
+      if (!engine || !['claude-code', 'codex', 'agy'].includes(engine) || !fresh.session.worktree || !fresh.session.sessionId)
+        throw new Error('会话缺少终端续接信息，请复制命令手动运行');
+      const key = this.terminalKey(fresh);
+      this.terminalErrors.delete(key); this.openingTerminal = key; this.render();
+      try {
+        await this.terminal.open({ engine: engine as TerminalSession['engine'], worktree: fresh.session.worktree, sessionId: fresh.session.sessionId });
+        this.openedTerminals.add(key);
+      } catch (error) {
+        this.terminalErrors.set(key, `未能打开终端：${String((error as Error)?.message ?? error)}。可重试或复制上方命令。`);
+      } finally { this.openingTerminal = undefined; }
+    });
+  }
+
+  private renderHandoff(item: CockpitItem, target: HTMLElement): void {
+    const ready = item.session.handoffReady;
+    target.hidden = !ready;
+    if (!ready) { target.innerHTML = ''; return; }
+    const sourceAgentId = item.stage.agentId ?? item.workItem.requestedAgents?.develop;
+    const agents = (this.data?.agents ?? []).filter(agent => agent.id !== sourceAgentId);
+    const key = JSON.stringify([item.stage.attempts, ready, agents, this.online, this.busy]);
+    if (target.dataset.handoffKey === key) return;
+    target.dataset.handoffKey = key;
+    const open = target.querySelector('details')?.open;
+    const enabled = this.online && !this.busy && ready.available && Boolean(ready.round);
+    const noteId = `handoff-note-${item.workItem.id}`;
+    target.innerHTML = `<details class="session-handoff"${open ? ' open' : ''}><summary class="btn-line">交给…</summary><div class="session-handoff-menu"><p class="setup-note">${esc(ready.available ? `转交第 ${ready.round} 轮的结论与完整快照，来源会话保持独立。` : ready.reason ?? '当前没有可转交的完整快照。')}</p><label for="${esc(noteId)}">补一句（可选）</label><textarea id="${esc(noteId)}" data-session-handoff-note rows="2" maxlength="8000"${enabled ? '' : ' disabled'}>${esc(this.handoffNotes.get(item.workItem.id) ?? '')}</textarea><div class="session-handoff-targets">${agents.map(agent => `<button class="btn-line" type="button" data-session-handoff-agent="${esc(agent.id)}" data-handoff-attempt="${item.stage.attempts}" data-handoff-round="${ready.round ?? 0}"${enabled ? '' : ' disabled'}>交给 ${esc(agent.name)}</button>`).join('') || '<p class="setup-note">还没有其他已接入的 Agent。</p>'}</div></div></details>`;
+  }
+
+  private async handoff(agentId: string, attempt: number, round: number): Promise<void> {
+    const item = this.current;
+    if (!item || !this.online || this.busy) return;
+    const note = this.root.querySelector<HTMLTextAreaElement>('[data-session-handoff-note]')?.value.trim() ?? '';
+    this.handoffNotes.set(item.workItem.id, note);
+    const key = JSON.stringify([item.stage.id, attempt, round, agentId, note]);
+    if (this.handoffRequest?.key !== key) this.handoffRequest = { key, requestId: globalThis.crypto.randomUUID() };
+    const requestId = this.handoffRequest.requestId;
+    await this.action(async () => {
+      const result = await this.client.handoffSession(item.stage.id, attempt, { requestId, agentId, round, ...(note ? { note } : {}) });
+      this.handoffRequest = undefined; this.handoffNotes.delete(item.workItem.id);
+      await this.refresh(); this.select(result.workItem.id);
+    });
+  }
+  private renderDiff(target: HTMLElement): void {
+    const current = this.diff?.current;
+    const key = JSON.stringify([current?.tree, current?.round, current?.scope, current?.selectedFile, current?.truncated, this.diff?.reason, this.diffRound, this.diffExpanded, this.busy, this.online]);
+    if (target.dataset.diffKey === key) return;
+    target.dataset.diffKey = key;
+    const patch = current ? (this.diffExpanded ? current.patch : current.patch.slice(0, DIFF_PREVIEW_LENGTH)) : '';
+    const highlighted = DOMPurify.sanitize(hljs.highlight(patch, { language: 'diff' }).value, { ALLOWED_TAGS: ['span'], ALLOWED_ATTR: ['class'] });
+    const binary = current?.files.find(file => file.path === current.selectedFile)?.binary;
+    const title = current?.scope === 'round' || this.diffRound !== undefined ? `第 ${current?.round ?? this.diffRound} 轮的改动` : '起点至当前的改动';
+    target.innerHTML = `<div class="session-diff-head"><strong>${title}</strong><button class="btn-line" data-session-diff-close>关闭</button></div>${current ? `<p class="setup-note">${current.files.length} 个文件${current.truncated ? ' · 文件过大，仅显示部分 diff' : ''}</p><div class="session-diff-body"><nav class="session-diff-files" aria-label="改动文件">${current.files.map((file, index) => `<button class="btn-ghost" type="button" data-session-diff-file="${index}" aria-pressed="${file.path === current.selectedFile}"${this.online && !this.busy ? '' : ' disabled'}><code>${esc(file.status)} ${esc(file.path)}</code><span>+${file.additions} −${file.deletions}${file.binary ? ' · 二进制' : ''}</span></button>`).join('') || '<p class="setup-note">没有文件改动</p>'}</nav><div class="session-diff-reader">${binary ? '<p class="setup-note">该文件为二进制，无法显示文本差异。</p>' : ''}<pre class="session-diff-patch" tabindex="0" aria-label="文件差异"><code>${highlighted}</code></pre>${!this.diffExpanded && current.patch.length > DIFF_PREVIEW_LENGTH ? '<button class="btn-line" data-session-diff-expand>显示完整 diff</button>' : ''}</div></div>` : `<p class="setup-note">${esc(this.diff?.reason ?? '还没有可显示的改动快照。')}</p>`}`;
+  }
+
+  private async openDiff(round?: number, file?: string, trigger?: HTMLElement): Promise<void> {
+    const item = this.current;
+    if (!item || this.busy || !this.online) return;
+    this.root.querySelector('[data-session-handoff] details')?.removeAttribute('open');
+    const request = ++this.diffRequest;
+    if (trigger) this.diffTrigger = trigger;
+    await this.action(async () => {
+      let response: LocalDiffResponse;
+      try { response = await this.client.sessionDiffs(item.stage.id, item.stage.attempts, round, file); }
+      catch (error) { response = { rounds: [], reason: `读取改动失败：${(error as Error).message}` }; }
+      if (this.current?.workItem.id !== item.workItem.id || request !== this.diffRequest) return;
+      this.diff = response; this.diffRound = round; this.diffExpanded = false;
+      const drawer = this.root.querySelector<HTMLElement>('[data-session-diff]')!;
+      drawer.hidden = false; this.renderDiff(drawer);
+    });
+    if (request === this.diffRequest) {
+      const drawer = this.root.querySelector<HTMLElement>('[data-session-diff]:not([hidden])');
+      (file === undefined ? drawer : drawer?.querySelector<HTMLElement>('[data-session-diff-file][aria-pressed="true"]') ?? drawer)?.focus({ preventScroll: true });
+    }
+  }
+
+  private closeDiff(): void {
+    this.diffRequest++;
+    const drawer = this.root.querySelector<HTMLElement>('[data-session-diff]');
+    if (!drawer || drawer.hidden) return;
+    drawer.hidden = true;
+    (this.diffTrigger?.isConnected ? this.diffTrigger : this.root.querySelector<HTMLElement>('[data-session-diff-open]'))?.focus();
+  }
+
+  private loadOlderRounds(item: CockpitItem, log?: HTMLElement): void {
+    const roundKey = `${item.workItem.id}:${item.stage.attempts}`;
+    const currentCount = this.visibleRoundCounts.get(roundKey) ?? SESSION_ROUNDS_PER_PAGE;
+    const visibleRounds = visibleSessionRounds(item.session.rounds, currentCount);
+    if (item.session.history) {
+      if (visibleRounds.length < item.session.rounds.length) {
+        const previousHeight = log?.scrollHeight ?? 0;
+        const previousTop = log?.scrollTop ?? 0;
+        this.visibleRoundCounts.set(roundKey, currentCount + SESSION_ROUNDS_PER_PAGE);
+        this.logKey = ''; this.render();
+        const updatedLog = log && this.root.querySelector<HTMLElement>('[data-session-log]');
+        if (updatedLog) updatedLog.scrollTop = previousTop + updatedLog.scrollHeight - previousHeight;
+        return;
+      }
+      const beforeRound = visibleRounds[0]?.number;
+      if (!beforeRound || beforeRound <= 1 || this.historyLoading.has(roundKey)) return;
+      const previousHeight = log?.scrollHeight ?? 0;
+      const previousTop = log?.scrollTop ?? 0;
+      this.historyLoading.add(roundKey); this.logKey = ''; this.render();
+      void this.client.sessionHistory(item.stage.id, item.stage.attempts, beforeRound, SESSION_ROUNDS_PER_PAGE).then(page => {
+        if (this.current?.stage.id !== item.stage.id || this.current.stage.attempts !== item.stage.attempts) return;
+        const existing = this.loadedOlderRounds.get(roundKey) ?? [];
+        const merged = [...existing, ...page.rounds]
+          .filter((round, index, all) => all.findIndex(candidate => candidate.number === round.number) === index)
+          .sort((a, b) => a.number - b.number);
+        this.loadedOlderRounds.set(roundKey, merged);
+        const currentItem = this.data?.items.find(candidate => candidate.stage.id === item.stage.id && candidate.stage.attempts === item.stage.attempts);
+        if (currentItem) currentItem.session = { ...currentItem.session, rounds: [...merged, ...currentItem.session.rounds]
+          .filter((round, index, all) => all.findIndex(candidate => candidate.number === round.number) === index)
+          .sort((a, b) => a.number - b.number), history: { totalRounds: page.totalRounds, hasEarlier: page.hasEarlier, ...(page.nextBeforeRound ? { nextBeforeRound: page.nextBeforeRound } : {}) } };
+        const currentCount = this.visibleRoundCounts.get(roundKey) ?? SESSION_ROUNDS_PER_PAGE;
+        this.visibleRoundCounts.set(roundKey, currentCount + SESSION_ROUNDS_PER_PAGE);
+        this.error = '';
+      }).catch(error => { this.error = (error as Error).message; }).finally(() => {
+        this.historyLoading.delete(roundKey); this.logKey = ''; this.render();
+        const updatedLog = this.root.querySelector<HTMLElement>('[data-session-log]');
+        if (log && updatedLog) updatedLog.scrollTop = previousTop + updatedLog.scrollHeight - previousHeight;
+      });
+      return;
+    }
+    if (currentCount >= item.session.rounds.length) return;
+    const previousHeight = log?.scrollHeight ?? 0;
+    const previousTop = log?.scrollTop ?? 0;
+    this.visibleRoundCounts.set(roundKey, currentCount + SESSION_ROUNDS_PER_PAGE);
+    this.logKey = '';
+    this.render();
+    if (log) {
+      const updatedLog = this.root.querySelector<HTMLElement>('[data-session-log]');
+      if (updatedLog) updatedLog.scrollTop = previousTop + updatedLog.scrollHeight - previousHeight;
+    }
+  }
+
+  private async action(work: () => Promise<void>): Promise<void> {
+    if (this.busy || !this.online) return;
+    this.busy = true; this.error = ''; this.render();
+    try { await work(); }
+    catch (error) { this.error = (error as Error).message; }
+    finally { this.busy = false; await this.refresh(); this.render(); }
+  }
+  private bind(): void {
+    const signal = this.lifetime.signal;
+    this.root.addEventListener('toggle', event => {
+      const details = event.target as HTMLDetailsElement;
+      if (details.matches?.('[data-ended-drawer]')) { this.endedOpen = details.open; return; }
+      if (!details.matches?.('details.session-tool[data-step]') || !details.open) return;
+      const content = details.querySelector<HTMLElement>('[data-session-tool-content]');
+      const item = this.current;
+      const step = item?.session.rounds.flatMap(round => round.steps).find(candidate => candidate.id === details.dataset.step);
+      if (!content || !step || content.dataset.loaded === 'true') return;
+      content.innerHTML = sessionToolContentHtml(step, this.expandedOutputs);
+      content.dataset.loaded = 'true';
+    }, { signal, capture: true });
+    this.root.addEventListener('click', event => {
+      const target = (event.target as Element).closest<HTMLElement>('button');
+      if (!target) return;
+      if (target.hasAttribute('data-switch-core')) { this.onSignOut(); return; }
+      if (target.hasAttribute('data-factory')) this.onFactory();
+      if (target.hasAttribute('data-new-session')) this.select();
+      if (target.dataset.session) this.select(target.dataset.session);
+      if (target.dataset.sessionSource) this.focusTask(target.dataset.sessionSource);
+      if (target.dataset.sessionHandoffAgent) void this.handoff(target.dataset.sessionHandoffAgent, Number(target.dataset.handoffAttempt), Number(target.dataset.handoffRound));
+      if (target.hasAttribute('data-jump')) this.openPalette();
+      if (target.dataset.jumpSession) { this.root.querySelector<HTMLDialogElement>('dialog')?.close(); this.select(target.dataset.jumpSession); }
+      if (target.hasAttribute('data-cockpit-disconnect')) void deleteToken(this.client.baseUrl).then(() => this.onSignOut());
+      if (target.hasAttribute('data-session-accept') && this.current) { const item = this.current; void this.action(async () => { await this.client.acceptSession(item.stage.id, item.stage.attempts); }); }
+      if (target.hasAttribute('data-session-diff-open')) void this.openDiff(undefined, undefined, target);
+      if (target.hasAttribute('data-session-diff-round')) void this.openDiff(Number(target.dataset.sessionDiffRound), undefined, target);
+      if (target.hasAttribute('data-session-diff-file')) { const file = this.diff?.current?.files[Number(target.dataset.sessionDiffFile)]?.path; if (file !== undefined) void this.openDiff(this.diffRound, file); }
+      if (target.hasAttribute('data-session-diff-expand')) { this.diffExpanded = true; const drawer = this.root.querySelector<HTMLElement>('[data-session-diff]'); if (drawer) this.renderDiff(drawer); }
+      if (target.hasAttribute('data-session-diff-close')) this.closeDiff();
+      if (target.hasAttribute('data-session-load-older') && this.current) {
+        this.loadOlderRounds(this.current, target.closest<HTMLElement>('[data-session-log]') ?? undefined);
+      }
+      if (target.hasAttribute('data-session-output-expand') && this.current) {
+        const stepId = target.dataset.sessionOutputExpand!;
+        const step = this.current.session.rounds.flatMap(round => round.steps).find(candidate => candidate.id === stepId);
+        const output = step?.output;
+        const container = target.closest<HTMLElement>('[data-session-output]');
+        const code = container?.querySelector('pre code');
+        if (output !== undefined && container && code) {
+          this.expandedOutputs.add(stepId);
+          code.textContent = output;
+          target.remove();
+        }
+      }
+      if (target.hasAttribute('data-session-escape') && this.current) { this.escapeOptions = true; this.render(); }
+      if (target.hasAttribute('data-session-escape-mode') && this.current) void this.escapeToTerminal(this.current, target.dataset.sessionEscapeMode as 'now' | 'wait' | 'interrupt');
+      if (target.hasAttribute('data-session-terminal') && this.current) void this.openTerminal(this.current);
+      if (target.hasAttribute('data-session-resume') && this.current) { const item = this.current; void this.action(async () => { await this.client.resumeSession(item.workItem.id, item.stage.id, item.stage.attempts); }); }
+      if (target.hasAttribute('data-session-interrupt') && this.current) { const item = this.current; void this.action(async () => { await this.client.stageTakeover(item.stage.id, 'interrupt', item.stage.attempts); }); }
+      if (target.dataset.approval && this.current) {
+        const item = this.current;
+        const decision = target.dataset.decision as 'allow' | 'deny';
+        const card = target.closest<HTMLElement>('[data-approval-card]');
+        const message = card?.querySelector<HTMLTextAreaElement>('[data-approval-message]')?.value.trim();
+        if (decision === 'deny' && !message) { this.error = '请填写拒绝说明'; this.render(); return; }
+        void this.action(async () => { await this.client.decideStageApproval(item.stage.id, target.dataset.approval!, decision, item.stage.attempts, decision === 'deny' ? message : undefined); });
+      }
+    }, { signal });
+    this.root.addEventListener('input', event => {
+      const input = event.target as HTMLInputElement;
+      if (input.hasAttribute('data-ended-search')) { this.endedQuery = input.value; this.render(); return; }
+      if (input.name === 'goal') this.newGoal = input.value;
+      if (input.name === 'agent') this.newAgent = input.value;
+      if (input.name === 'permissionMode') this.newPermissionMode = input.value as typeof this.newPermissionMode;
+      if (input.name === 'input' && this.selected) this.drafts.set(this.selected, input.value);
+      if (input.hasAttribute('data-session-handoff-note') && this.selected) this.handoffNotes.set(this.selected, input.value);
+      if (input.closest('[data-session-palette]')) this.paletteResults(input.value);
+    }, { signal });
+    this.root.addEventListener('scroll', event => {
+      const log = event.target as HTMLElement;
+      if (!log.matches?.('[data-session-log]') || log.scrollTop > 12 || !this.current) return;
+      this.loadOlderRounds(this.current, log);
+    }, { signal, passive: true, capture: true });
+    this.root.addEventListener('change', event => {
+      const input = event.target as HTMLSelectElement;
+      if (input.hasAttribute('data-cockpit-theme')) { const value = input.value as 'system' | 'light' | 'dark'; rememberTheme(value); document.documentElement.dataset.theme = value; }
+      if (input.name === 'agent' && input.closest('[data-session-new]')) {
+        const agent = this.data?.agents.find(candidate => candidate.id === input.value);
+        this.newPermissionMode = agent?.permissionMode ?? defaultPermissionModeForEngine(agent?.engine ?? 'claude-code');
+        const mode = input.closest('form')?.querySelector<HTMLSelectElement>('select[name="permissionMode"]');
+        if (mode) {
+          const choices = permissionModesForEngine(agent?.engine ?? 'claude-code');
+          mode.innerHTML = choices.map(value => `<option value="${value}">${permissionModeLabel[value]}</option>`).join('');
+          mode.value = choices.includes(this.newPermissionMode) ? this.newPermissionMode : choices[0];
+          this.newPermissionMode = mode.value as typeof this.newPermissionMode;
+        }
+      }
+      if (input.name === 'permissionMode' && input.closest('[data-session-new]')) this.newPermissionMode = input.value as typeof this.newPermissionMode;
+      if (input.hasAttribute('data-session-mode') && this.current) { const item = this.current; void this.action(async () => { await this.client.setSessionPermissionMode(item.stage.id, item.stage.attempts, input.value as import('../types.js').PermissionMode); }); }
+      if (input.hasAttribute('data-intervention-category') && this.current) {
+        const item = this.current; const id = Number(input.getAttribute('data-intervention-category')); const subtype = input.getAttribute('data-intervention-subtype') ?? 'manual_reclassification';
+        void this.action(async () => { await this.client.correctCockpitIntervention(id, { category: input.value as InterventionCategory, subtype, reason: '在驾驶舱手动更正分类' }); });
+      }
+    }, { signal });
+    this.root.addEventListener('submit', event => {
+      event.preventDefault();
+      const form = event.target as HTMLFormElement;
+      if (form.hasAttribute('data-session-new')) {
+        // busy 状态会禁用表单控件；必须先取出值，禁用后 FormData 会忽略这些字段。
+        const fields = new FormData(form); const goal = String(fields.get('goal') ?? '').trim();
+        const projectId = this.data?.project?.id; const agentId = String(fields.get('agent') ?? ''); const permissionMode = String(fields.get('permissionMode') ?? 'auto') as import('../types.js').PermissionMode;
+        if (goal && projectId && agentId) void this.action(async () => {
+          const created = await this.client.publish({ projectId, template: 'session', title: goal.split('\n')[0].slice(0, 80), goal, agents: { develop: agentId }, permissionMode });
+          this.newGoal = ''; await this.refresh(); this.select(created.id);
+        });
+      }
+      if (form.hasAttribute('data-session-compose') && this.current) { const item = this.current; const input = form.querySelector<HTMLTextAreaElement>('textarea')!; const text = input.value.trim();
+        if (text) void this.action(async () => { await this.client.sendStageInput(item.stage.id, text); this.drafts.delete(item.workItem.id); input.value = ''; });
+      }
+    }, { signal });
+    document.addEventListener('keydown', event => {
+      if ((event.metaKey || event.ctrlKey) && event.key === 'Enter' && (event.target as Element).closest('[data-session-handoff]')) { event.preventDefault(); return; }
+      if (event.key === 'Enter' && (event.target as Element).matches('[data-session-palette] input')) {
+        event.preventDefault(); this.root.querySelector<HTMLButtonElement>('[data-jump-session]')?.click();
+      }
+      if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === 'n') { event.preventDefault(); this.select(); }
+      if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === 'k') { event.preventDefault(); this.openPalette(); }
+      if ((event.metaKey || event.ctrlKey) && event.key === 'Enter') { const form = (event.target as Element).closest<HTMLFormElement>('form'); if (form) { event.preventDefault(); if (!form.querySelector<HTMLButtonElement>('button[type="submit"]')?.disabled) form.requestSubmit(); } }
+      if (event.altKey && (event.key === 'ArrowUp' || event.key === 'ArrowDown')) {
+        const currentButton = (event.target as Element).closest<HTMLButtonElement>('[data-cockpit-nav] [data-session]');
+        if (currentButton) {
+          const buttons = [...this.root.querySelectorAll<HTMLButtonElement>('[data-cockpit-nav] [data-session]')];
+          const index = buttons.indexOf(currentButton);
+          const next = buttons[index + (event.key === 'ArrowUp' ? -1 : 1)];
+          if (next) {
+            event.preventDefault();
+            const nextId = next.dataset.session!;
+            this.select(nextId);
+            [...this.root.querySelectorAll<HTMLButtonElement>('[data-cockpit-nav] [data-session]')].find(button => button.dataset.session === nextId)?.focus();
+          }
+        }
+      }
+      if (event.key === 'Escape') {
+        this.closeDiff();
+        const menu = this.root.querySelector<HTMLDetailsElement>('[data-session-handoff] details[open]');
+        if (menu) { menu.open = false; menu.querySelector<HTMLElement>('summary')?.focus(); }
+      }
+    }, { signal });
+  }
+  private openPalette(): void {
+    const dialog = this.root.querySelector<HTMLDialogElement>('[data-session-palette]')!;
+    const input = dialog.querySelector<HTMLInputElement>('input')!; input.value = ''; this.paletteResults(''); dialog.showModal(); input.focus();
+  }
+  private paletteResults(query: string): void {
+    const needle = query.toLowerCase();
+    this.root.querySelector<HTMLElement>('[data-session-results]')!.innerHTML = (this.data?.items ?? []).filter(item => `${callsign(item.workItem.id)} ${item.workItem.title} Claude`.toLowerCase().includes(needle)).map(item => `<button class="palette-item" data-jump-session="${esc(item.workItem.id)}"><span class="n">#${callsign(item.workItem.id)}</span> ${esc(item.workItem.title)}</button>`).join('') || '<p class="setup-note">没有匹配的会话</p>';
+  }
+}

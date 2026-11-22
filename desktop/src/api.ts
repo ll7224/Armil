@@ -34,7 +34,7 @@ export class CoreClient {
     });
     if (res.status === 401) throw new AuthError('令牌无效或已被吊销');
     const body = await res.json().catch(() => ({})) as T & { error?: string };
-    if (!res.ok) throw new Error(body.error ?? `HTTP ${res.status}`);
+    if (!res.ok) throw Object.assign(new Error(body.error ?? `HTTP ${res.status}`), { status: res.status });
     return body;
   }
 
@@ -60,7 +60,7 @@ export class CoreClient {
   /** 直接接管 / 打断这一步 / 交还总管（PC-07 第二片）；不能时核心以 409 说明原因 */
   stageTakeover(stageId:string,action:'takeover'|'interrupt'|'handback',attempt:number): Promise<unknown> { return this.request(`/api/v1/stages/${encodeURIComponent(stageId)}/${action}?attempt=${attempt}`,{method:'POST'}); }
   /** 接管期间的工具审批（PC-07 第三片）：允许这一次或拒绝 */
-  decideStageApproval(stageId:string,requestId:string,decision:'allow'|'deny',attempt:number): Promise<unknown> { return this.request(`/api/v1/stages/${encodeURIComponent(stageId)}/approvals/${encodeURIComponent(requestId)}?attempt=${attempt}`,{method:'POST',body:JSON.stringify({decision})}); }
+  decideStageApproval(stageId:string,requestId:string,decision:'allow'|'deny',attempt:number,message?:string): Promise<unknown> { return this.request(`/api/v1/stages/${encodeURIComponent(stageId)}/approvals/${encodeURIComponent(requestId)}?attempt=${attempt}`,{method:'POST',body:JSON.stringify({decision,...(message?.trim() ? { message: message.trim() } : {})})}); }
   /** 审批规则（大厅 L7）：规则表、各项目开关与最近的代办 */
   policies(): Promise<import('./types.js').Policies> { return this.request('/api/v1/policies'); }
   setPolicy(projectId:string,rule:string,enabled:boolean): Promise<unknown> { return this.request('/api/v1/policies',{method:'PUT',body:JSON.stringify({projectId,rule,enabled})}); }
@@ -84,6 +84,42 @@ export class CoreClient {
 
   projects(): Promise<{ projects: ProjectSummary[] }> {
     return this.request('/api/v1/projects');
+  }
+
+  cockpit(signal?: AbortSignal, options: { history?: 'summary'; limit?: number } = {}): Promise<import('./cockpit.js').CockpitSnapshot> {
+    const query = new URLSearchParams(); if (options.history) query.set('history', options.history); if (options.limit) query.set('limit', String(options.limit));
+    return this.request(`/api/v1/cockpit${query.size ? `?${query}` : ''}`, { signal });
+  }
+  sessionHistory(stageId: string, attempt: number, beforeRound: number, limit = 10): Promise<import('./cockpit.js').SessionHistoryPage> {
+    const query = new URLSearchParams({ attempt: String(attempt), beforeRound: String(beforeRound), limit: String(limit) });
+    return this.request(`/api/v1/stages/${encodeURIComponent(stageId)}/session-history?${query}`);
+  }
+  cockpitInterventions(from?: string, to?: string): Promise<import('./cockpit.js').InterventionSummary> {
+    const query = new URLSearchParams(); if (from) query.set('from', from); if (to) query.set('to', to);
+    return this.request(`/api/v1/cockpit/interventions${query.size ? `?${query}` : ''}`);
+  }
+  correctCockpitIntervention(id: number, input: { category: import('./cockpit.js').InterventionCategory; subtype: string; reason?: string }): Promise<unknown> {
+    return this.request(`/api/v1/cockpit/interventions/${id}/correct`, { method: 'POST', body: JSON.stringify(input) });
+  }
+  sessionDiffs(stageId: string, attempt: number, round?: number, file?: string): Promise<import('./cockpit.js').LocalDiffResponse> {
+    const query = new URLSearchParams({ attempt: String(attempt) }); if (round !== undefined) query.set('round', String(round));
+    if (file !== undefined) query.set('file', file);
+    return this.request(`/api/v1/stages/${encodeURIComponent(stageId)}/diffs?${query}`);
+  }
+  escapeSession(stageId: string, attempt: number, mode: 'now' | 'wait' | 'interrupt'): Promise<{ accepted: boolean; pending: boolean; mode: 'now' | 'wait' | 'interrupt'; command: string; worktree: string; sessionId: string }> {
+    return this.request(`/api/v1/stages/${encodeURIComponent(stageId)}/escape?attempt=${attempt}`, { method: 'POST', body: JSON.stringify({ mode }) });
+  }
+  handoffSession(stageId: string, attempt: number, input: { requestId: string; agentId: string; round: number; note?: string }): Promise<{ created: boolean; workItem: WorkItemDetail }> {
+    return this.request(`/api/v1/stages/${encodeURIComponent(stageId)}/handoff?attempt=${attempt}`, { method: 'POST', body: JSON.stringify(input) });
+  }
+  acceptSession(stageId: string, attempt: number): Promise<{ accepted: boolean }> {
+    return this.request(`/api/v1/stages/${encodeURIComponent(stageId)}/accept?attempt=${attempt}`, { method: 'POST', body: '{}' });
+  }
+  resumeSession(workItemId: string, stageId: string, attempt: number): Promise<WorkItemDetail> {
+    return this.controlWorkItem(workItemId, 'resume', { stageId, attempt });
+  }
+  setSessionPermissionMode(stageId: string, attempt: number, mode: import('./types.js').PermissionMode): Promise<{ permissionMode: import('./types.js').PermissionMode }> {
+    return this.request(`/api/v1/stages/${encodeURIComponent(stageId)}/permission-mode?attempt=${attempt}`, { method: 'POST', body: JSON.stringify({ mode }) });
   }
 
   setup(): Promise<SetupSnapshot> { return this.request('/api/v1/setup'); }

@@ -50,6 +50,8 @@ export interface WorkItem {
   source?: { kind: 'issue'; repo: string; number: number; url: string };
   /** 发布时按阶段能力指定的执行 Agent */
   requestedAgents?: Record<string, string>;
+  permissionMode?: PermissionMode;
+  sessionSource?: { requestId: string; workItemId: string; stageId: string; attempt: number; round: number; controlVersion: number; agentId?: string; tree: string; commit: string; instruction: string };
   /** 「来源已更新」：开工后来源 Issue 有变化的时间 */
   sourceUpdatedAt?: string;
   /** 发布人：在飞书发布的为 feishu:<显示名> */
@@ -177,6 +179,11 @@ export interface StageApproval {
   decidedAt?: string;
 }
 
+export type ClaudePermissionMode = 'auto' | 'default' | 'dontAsk';
+export type AgyPermissionMode = 'default' | 'accept-edits' | 'plan';
+export type CodexPermissionMode = 'on-request' | 'never';
+export type PermissionMode = ClaudePermissionMode | AgyPermissionMode | CodexPermissionMode;
+
 export interface StageActivity {
   stageId: string; stageKey: string; attempt: number; agentId?: string; engine: string;
   /** 这次尝试是否还在执行 */
@@ -256,7 +263,8 @@ export type TaskEvent =
   | { seq: number; type: 'escalation.updated' | 'gate.updated' | 'artifact.updated' | 'candidate.updated' | 'intake.updated' | 'work_item.controlled' | 'work_item.archived' | 'stage_task.stale_result' | 'attempt.usage_alert' | 'setup.billing_changed'; payload: unknown }
   | { seq: number; type: 'work_item.instruction'; payload: { instruction: WorkItemInstruction } }
   | { seq: number; type: 'work_item.relation'; payload: { relation: WorkItemRelation } }
-  | { seq: number; type: 'policy_action.updated'; payload: { action: PolicyAction } };
+  | { seq: number; type: 'policy_action.updated'; payload: { action: PolicyAction } }
+  | { seq: number; type: 'intervention.recorded'; payload: { intervention: { id: number; workItemId: string; category: string; subtype: string } } };
 
 /** 工作项讨论区的一条消息 */
 export interface DiscussionMessage {
@@ -377,7 +385,7 @@ export interface ProjectSummary {
 export type ModelProvider = 'anthropic' | 'openai' | 'google';
 export interface SetupPrice { model: string; inputPerMTok: number; outputPerMTok: number; cacheReadPerMTok?: number; cacheWritePerMTok?: number; cacheWrite1hPerMTok?: number; }
 export interface SetupConnection { id: string; name?: string; provider: ModelProvider; baseUrl?: string; apiKeyEnv: string; auth?: 'bearer' | 'x-api-key' | 'x-goog-api-key'; headers: Record<string, string>; models?: string[]; enabled?: boolean; enabledModels?: string[]; keyConfigured: boolean; keySource: 'managed' | 'environment'; }
-export interface SetupAgent { id: string; role: string; capabilities: string[]; engine: 'direct' | 'claude-code' | 'codex' | 'gemini-cli'; provider: ModelProvider; model: string; smallModel?: string; connectionId?: string; projects?: string[]; maxConcurrency: number; }
+export interface SetupAgent { id: string; role: string; capabilities: string[]; engine: 'direct' | 'claude-code' | 'codex' | 'gemini-cli' | 'agy'; provider: ModelProvider; model: string; smallModel?: string; connectionId?: string; permissionMode?: PermissionMode; projects?: string[]; maxConcurrency: number; }
 /** workspaceDir 为空字符串表示项目由核心自动克隆仓库 */
 export interface SetupProject {
   id: string; name: string; workspaceDir: string; issuesEnabled: boolean;
@@ -429,9 +437,10 @@ export interface NewWorkItem {
   goal: string;
   background?: string;
   /** 不填则由分类 Agent 判断 */
-  template?: 'development' | 'product-analysis' | 'standalone-test';
+  template?: 'development' | 'product-analysis' | 'standalone-test' | 'session';
   /** 按阶段能力指定执行 Agent（能力 → Agent id），只对各阶段第一次认领有效 */
   agents?: Record<string, string>;
+  permissionMode?: PermissionMode;
   /** 绑定一台远端机器（必须未吊销且允许该项目） */
   machineId?: string;
 }

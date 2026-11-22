@@ -5,12 +5,12 @@ import type { ModelProvider, SetupAgent } from './types.js';
 export type CliEngine = Exclude<SetupAgent['engine'], 'direct'>;
 
 /** CLI 引擎只能搭配自己厂商的原生模型 */
-export const ENGINE_PROVIDER: Record<CliEngine, ModelProvider> = { 'claude-code': 'anthropic', codex: 'openai', 'gemini-cli': 'google' };
+export const ENGINE_PROVIDER: Record<CliEngine, ModelProvider> = { 'claude-code': 'anthropic', codex: 'openai', 'gemini-cli': 'google', agy: 'google' };
 
 /** 选定厂商后默认的 CLI 引擎 */
 export const PROVIDER_ENGINE: Record<ModelProvider, CliEngine> = { anthropic: 'claude-code', openai: 'codex', google: 'gemini-cli' };
 
-export const ENGINE_NAMES: Record<CliEngine, string> = { 'claude-code': 'Claude Code', codex: 'Codex', 'gemini-cli': 'Gemini CLI' };
+export const ENGINE_NAMES: Record<CliEngine, string> = { 'claude-code': 'Claude Code', codex: 'Codex', 'gemini-cli': 'Gemini CLI', agy: 'agy (ACP)' };
 
 export const PROVIDER_NAMES: Record<ModelProvider, string> = { anthropic: 'Anthropic', openai: 'OpenAI', google: 'Gemini' };
 
