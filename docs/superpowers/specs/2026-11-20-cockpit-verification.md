@@ -136,3 +136,13 @@ node scripts/probes/cockpit/agy-magpie-session.mjs
 - **agy (`acp`)**：`session/new` 返回 8 个模型 `configOptions`（`currentValue: "gemini-3.1-pro"`）；调用 `session/set_config_option` 切换为 `gemini-4-neon`，返回更新后的 `configOptions` 并收到 `config_option_update` 通知；传入未知模型 `'nonexistent-model-probe'` 返回 JSON-RPC `-32602` 且会话进程维持可用（未崩溃，后续 `session/prompt` 仍正常返回 `end_turn`）。
 
 桌面端 UI 控件在真实打包应用窗口里的交互手感仍待 HITL 确认。
+
+## 驾驶舱会话附件与三引擎原生图片送达核实
+
+2026-11-23 通过 `node scripts/probes/cockpit/attachments.mjs` 在隔离临时 HOME / CODEX_HOME、localhost-only 假模型服务与 macOS sandbox（Codex / agy）下实测本机三个 CLI 二进制，未访问外部网络或真实计费模型：
+
+- **Claude Code**：`stream-json` 用户消息所附 base64 `image` 块实际进入 `/v1/messages` 请求；启动传入 `--add-dir <attachmentsDir>` 后，`Read` 读取工作区外附件目录中的文件直接返回文件内容（`ATTACH_PROBE_DOC_MARKER_42`），未触发 `can_use_tool` 审批请求（`permissionRequests: []`）。
+- **Codex (`app-server`)**：在 `sandbox: "workspace-write"` 下，`turn/start` 传入工作区外附件目录的图片 `localImage` 路径，实际 `/responses` 请求体包含 `input_image` 与 base64 PNG 数据。
+- **agy (`acp`)**：`initialize` 响应 `agentCapabilities.promptCapabilities.image` 为 `true`；`session/prompt` 传入 `{ type: "image", mimeType: "image/png", data }` 后返回 `end_turn`，实际 `:streamGenerateContent` 请求体包含内联 base64 PNG 数据。
+
+桌面端真实打包窗口内的 Finder 拖放、`⌘V` 截图粘贴、图片查看与文件下载交互仍待 HITL 确认。

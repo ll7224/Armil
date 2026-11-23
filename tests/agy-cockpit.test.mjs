@@ -15,7 +15,7 @@ import { AdminTokenStore } from '../src/task-center/auth.ts';
 import { UsageLedger } from '../src/task-center/usage-ledger.ts';
 import { createTaskCenterServer } from '../src/task-center/http.ts';
 import { CockpitSchema } from '../src/task-center/api-contract.ts';
-import { agyTranscriptLastStep, agyTranscriptPath, parseAgyTranscriptRounds } from '../src/task-center/agy-live.ts';
+import { agyTranscriptLastStep, agyTranscriptPath, parseAgySessionRounds, parseAgyTranscriptRounds } from '../src/task-center/agy-live.ts';
 
 const ndjson = records => records.map(record => JSON.stringify(record)).join('\n');
 
@@ -65,6 +65,68 @@ test('agy transcript windows exclude old rounds, untimed user messages, and new 
   const legacy = parseAgyTranscriptRounds(log, { after: '2026-11-20T02:00:00.800Z', before: '2026-11-20T02:00:03Z' });
   assert.deepEqual(legacy, [], 'unknown user timestamps do not fabricate a terminal round');
   assert.equal(agyTranscriptLastStep('null\n[]\ninvalid'), -1);
+});
+
+test('agy ACP separates transient API retry warnings from conclusion and preserves status line detection', () => {
+  const log = [
+    JSON.stringify({ jsonrpc: '2.0', method: 'session/update', params: { sessionId: 's', update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: '⚠ API error (attempt 3): UNAVAILABLE (code 503): No capacity available\n\n' } } } }),
+    JSON.stringify({ jsonrpc: '2.0', method: 'session/update', params: { sessionId: 's', update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: '全量回归通过。\n状态：完成\n' } } } }),
+    JSON.stringify({ jsonrpc: '2.0', method: 'session/update', params: { sessionId: 's', update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: '⚠ API error (attempt 1): UNAVAILABLE (code 503): No capacity available' } } } }),
+    JSON.stringify({ jsonrpc: '2.0', id: 1, result: { stopReason: 'end_turn' } }),
+  ].join('\n');
+  const entries = [{ seq: 1, at: '2026-11-23T10:00:00Z', kind: 'prompt', method: 'session/prompt', text: '跑测试', line: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'session/prompt', params: { sessionId: 's', prompt: [{ type: 'text', text: '跑测试' }] } }) }];
+  const { rounds } = parseAgySessionRounds(log, entries, 1);
+  assert.equal(rounds.length, 1);
+  assert.equal(rounds[0].state, 'review');
+  assert.equal(rounds[0].conclusion, '全量回归通过。');
+  assert.deepEqual(rounds[0].steps.map(s => [s.name, s.status]), [['接口重试', 'failed'], ['接口重试', 'failed']]);
+});
+
+test('agy ACP surfaces post-end_turn background wakeups immediately and keeps boundaries across later prompts', () => {
+  const prompt1Line = JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'session/prompt', params: { sessionId: 's', prompt: [{ type: 'text', text: '跑测试' }] } });
+  const prompt1 = { seq: 1, at: '2026-11-23T10:00:00Z', kind: 'prompt', method: 'session/prompt', text: '跑测试', line: prompt1Line, logOffset: 0 };
+  const initialLines = [
+    JSON.stringify({ jsonrpc: '2.0', method: 'session/update', params: { sessionId: 's', update: { sessionUpdate: 'tool_call', toolCallId: 'bg-1', kind: 'execute', title: 'pnpm test', rawInput: { CommandLine: 'pnpm test', WaitMsBeforeAsync: 500 }, status: 'in_progress' } } }),
+    JSON.stringify({ jsonrpc: '2.0', method: 'session/update', params: { sessionId: 's', update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: '正在等待测试。\n状态：完成' } } } }),
+    JSON.stringify({ jsonrpc: '2.0', id: 1, result: { stopReason: 'end_turn' } }),
+  ];
+  const initialLog = `${initialLines.join('\n')}\n`;
+  let parsed = parseAgySessionRounds(initialLog, [prompt1], 1);
+  assert.equal(parsed.rounds.length, 1);
+  assert.equal(parsed.rounds[0].state, 'review');
+  assert.equal(parsed.rounds[0].conclusion, '正在等待测试。');
+  assert.equal(parsed.rounds[0].steps[0].status, 'running');
+
+  // Trailing API retry warning alone after end_turn preserves state & records the warning step.
+  const retryAfterTurn = `${initialLog}${JSON.stringify({ jsonrpc: '2.0', method: 'session/update', params: { sessionId: 's', update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: '\n⚠ API error (attempt 1): UNAVAILABLE (code 503): No capacity available\n' } } } })}\n`;
+  parsed = parseAgySessionRounds(retryAfterTurn, [prompt1], 1);
+  assert.equal(parsed.rounds[0].state, 'review');
+  assert.equal(parsed.rounds[0].conclusion, '正在等待测试。');
+  assert.equal(parsed.rounds[0].steps.at(-1)?.name, '接口重试');
+
+  // Background task completes and wakes up the agent with no follow-up user prompt yet.
+  const wakeupLines = [
+    JSON.stringify({ jsonrpc: '2.0', method: 'session/update', params: { sessionId: 's', update: { sessionUpdate: 'tool_call_update', toolCallId: 'bg-1', status: 'completed', rawOutput: { output: 'tests 914 pass 913', exit_code: 0 } } } }),
+    JSON.stringify({ jsonrpc: '2.0', method: 'session/update', params: { sessionId: 's', update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: '全量回归已通过。\n状态：完成' } } } }),
+  ];
+  const afterWakeupLog = `${retryAfterTurn}${wakeupLines.join('\n')}\n`;
+  parsed = parseAgySessionRounds(afterWakeupLog, [prompt1], 1);
+  assert.equal(parsed.rounds.length, 1);
+  assert.equal(parsed.rounds[0].state, 'review');
+  assert.equal(parsed.rounds[0].conclusion, '全量回归已通过。');
+  assert.equal(parsed.rounds[0].steps[0].status, 'ok');
+  assert.match(parsed.rounds[0].steps[0].output, /tests 914 pass 913/);
+
+  // A follow-up user prompt arriving after wakeup stays strictly in round 2 even on cold full reparse.
+  const offsetOfPrompt2 = Buffer.byteLength(afterWakeupLog);
+  const prompt2Line = JSON.stringify({ jsonrpc: '2.0', id: 2, method: 'session/prompt', params: { sessionId: 's', prompt: [{ type: 'text', text: '继续' }] } });
+  const prompt2 = { seq: 2, at: '2026-11-23T10:02:00Z', kind: 'prompt', method: 'session/prompt', text: '继续', line: prompt2Line, logOffset: offsetOfPrompt2 };
+  const withPrompt2Log = `${afterWakeupLog}${JSON.stringify({ jsonrpc: '2.0', method: 'session/update', params: { sessionId: 's', update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: '好的。\n状态：完成' } } } })}\n${JSON.stringify({ jsonrpc: '2.0', id: 2, result: { stopReason: 'end_turn' } })}\n`;
+  parsed = parseAgySessionRounds(withPrompt2Log, [prompt1, prompt2], 2);
+  assert.equal(parsed.rounds.length, 2);
+  assert.equal(parsed.rounds[0].conclusion, '全量回归已通过。');
+  assert.equal(parsed.rounds[0].steps[0].status, 'ok');
+  assert.equal(parsed.rounds[1].conclusion, '好的。');
 });
 
 const git = (cwd, ...args) => execFileSync('git', ['-C', cwd, ...args], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }).trim();
@@ -405,4 +467,24 @@ test('agy ACP falls back cleanly when initial configured model is unsupported', 
   assert.equal(session.model.value, 'gemini-acp-fixture');
   assert.equal(session.model.requested, 'gemini-acp-fixture');
   assert.match(session.model.error, /不支持模型 gemini-test/);
+});
+
+test('agy ACP cockpit proactively reports background wakeups before any follow-up user input', async t => {
+  const h = harness(t);
+  h.scheduler.start();
+  await until(() => h.local.session(h.store.getStageTask(h.stageId)).state === 'review');
+  await h.local.sendInput(h.store.getStageTask(h.stageId), '后台唤醒', 'admin');
+  await until(() => {
+    const round = h.local.session(h.store.getStageTask(h.stageId)).rounds[1];
+    return round?.state === 'review' && round.conclusion === '后台测试已完成，全部通过。';
+  });
+  let session = h.local.session(h.store.getStageTask(h.stageId));
+  assert.equal(session.rounds[1].steps.some(step => step.name === '接口重试' && step.status === 'failed'), true);
+  assert.equal(session.rounds[1].steps.some(step => step.id.startsWith('agy-bg-') && step.status === 'ok'), true);
+
+  await h.local.sendInput(h.store.getStageTask(h.stageId), '普通追加', 'admin');
+  await until(() => h.local.session(h.store.getStageTask(h.stageId)).rounds.length === 3 && h.local.session(h.store.getStageTask(h.stageId)).state === 'review');
+  session = h.local.session(h.store.getStageTask(h.stageId));
+  assert.equal(session.rounds[1].conclusion, '后台测试已完成，全部通过。');
+  assert.match(session.rounds[2].conclusion, /agy 第 3 轮完成/);
 });

@@ -51,7 +51,7 @@ export interface RunSpec {
 
 export class DockerCli {
   /** @param binary docker 可执行文件，测试或特殊安装时可替换 */
-  constructor(private readonly binary = 'docker') {}
+  constructor(private readonly binary = 'docker', private readonly options: { retryDelayMs?: number } = {}) {}
 
   /** 执行一条 docker 命令并收集输出；不会因非零退出码抛错，由调用方判断 */
   exec(args: string[], timeoutMs = 60_000): Promise<DockerResult> {
@@ -73,8 +73,9 @@ export class DockerCli {
       return `自动执行不可用：未检测到可用的 Docker（${(version.stderr || version.stdout).trim().split('\n')[0] || 'docker 命令不存在'}）`;
     }
     let inspect!: DockerResult;
+    const retryDelayMs = this.options.retryDelayMs ?? IMAGE_CHECK_DELAY_MS;
     for (let attempt = 1; attempt <= IMAGE_CHECK_ATTEMPTS; attempt++) {
-      if (attempt > 1) await new Promise(resolve => setTimeout(resolve, IMAGE_CHECK_DELAY_MS));
+      if (attempt > 1) await new Promise(resolve => setTimeout(resolve, retryDelayMs));
       inspect = await this.exec(['image', 'inspect', image, '--format', '{{.Id}}'], 15_000);
       if (inspect.code === 0 || await this.listedImage(image)) return undefined;
     }
@@ -110,7 +111,7 @@ export class DockerCli {
    * 自检用：失败时间隔重试。Docker Desktop（containerd 镜像存储）偶尔会对存在的镜像返回 No such image，
    * 只查一次会把短暂抖动误判成「自动执行不可用」。
    */
-  private async execWithRetry(args: string[], attempts = IMAGE_CHECK_ATTEMPTS, delayMs = IMAGE_CHECK_DELAY_MS): Promise<DockerResult> {
+  private async execWithRetry(args: string[], attempts = IMAGE_CHECK_ATTEMPTS, delayMs = this.options.retryDelayMs ?? IMAGE_CHECK_DELAY_MS): Promise<DockerResult> {
     let result = await this.exec(args, 15_000);
     for (let attempt = 1; attempt < attempts && result.code !== 0; attempt++) {
       await new Promise(resolve => setTimeout(resolve, delayMs));

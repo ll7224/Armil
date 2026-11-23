@@ -2,7 +2,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, utimesSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { parseTaskCenterConfig } from '../src/task-center/config.ts';
@@ -72,8 +72,34 @@ test('attachment store sniffs images by header, dedupes by content and keeps nam
   const [delivered] = store.deliver('w1', [store.get(image.id)]);
   assert.equal(delivered.path, join(root, 'attachments', 'work-items', 'w1', `${image.id.slice(0, 8)}-截图.png`));
   assert.deepEqual(readFileSync(delivered.path), PNG);
-  assert.equal(store.deliver('w1', [store.get(image.id)])[0].path, delivered.path);
+  assert.deepEqual(store.deliver('w1', [store.get(image.id)])[0].path, delivered.path);
   assert.match(attachmentNote([delivered]), new RegExp(`截图\\.png（image/png，${PNG.length} B）：${delivered.path.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}`));
+  // resolveAvailable：按优先顺序保留最多 10 个，跳过已清理的附件且保留原文件名
+  const extra = Array.from({ length: 12 }, (_, index) => store.save(`doc-${index}.txt`, 'text/plain', Buffer.from(`body-${index}`)));
+  const missing = { id: 'f'.repeat(64), name: 'gone.txt', mediaType: 'text/plain', size: 3, kind: 'file' };
+  const picked = store.resolveAvailable([missing, { ...extra[0], name: 'round-name.txt' }, ...extra]);
+  assert.equal(picked.length, 10);
+  assert.equal(picked[0].name, 'round-name.txt');
+  assert.ok(!picked.some(item => item.id === missing.id));
+});
+
+test('attachment store prunes unreferenced blobs after 30 days while keeping recently resolved blobs', t => {
+  const root = mkdtempSync(join(tmpdir(), 'attachments-prune-'));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  let clock = Date.parse('2026-10-01T00:00:00Z');
+  const store = new AttachmentStore(root, () => clock);
+  const old = store.save('old.txt', 'text/plain', Buffer.from('stale'));
+  const kept = store.save('kept.txt', 'text/plain', Buffer.from('active'));
+  const staleTime = new Date(clock);
+  utimesSync(join(root, 'attachments', 'blobs', old.id), staleTime, staleTime);
+  utimesSync(join(root, 'attachments', 'blobs', kept.id), staleTime, staleTime);
+
+  clock += 29 * 24 * 60 * 60 * 1000;
+  assert.equal(store.resolve([kept.id])[0].id, kept.id);
+  clock += 2 * 24 * 60 * 60 * 1000;
+  store.save('trigger.txt', 'text/plain', Buffer.from('trigger'));
+  assert.equal(store.get(old.id), undefined, 'unreferenced 31-day blob is pruned on upload');
+  assert.equal(store.get(kept.id)?.id, kept.id, 'blob refreshed by resolve() survives prune');
 });
 
 test('each engine receives images in its native shape with text first', () => {
@@ -105,7 +131,7 @@ test('a Claude session delivers goal and message attachments through the real re
   const { db } = openDatabase(join(root, 'core.db'));
   const store = new TaskStore(db);
   const argsFile = join(root, 'args.jsonl');
-  const local = new LocalStageExecutor({ dataDir: config.dataDir, worktreeDir: join(root, 'worktrees'), command: [process.execPath, resolve('tests/fixtures/cockpit-cli.cjs')], env: { COCKPIT_ARGS_FILE: argsFile } });
+  const local = new LocalStageExecutor({ dataDir: config.dataDir, worktreeDir: join(root, 'worktrees'), command: [process.execPath, resolve('tests/fixtures/cockpit-cli.cjs')], env: { COCKPIT_ARGS_FILE: argsFile, COCKPIT_FIXTURE_DELAY_MS: '20' } });
   const scheduler = new TaskScheduler(store, local, config.projects, { owner: 'attach-core', agents: new AgentRegistry(config.agents, config.projects, [], {}, true), leaseMs: 1000, pollIntervalMs: 50, globalConcurrency: 2 });
   const attachments = new AttachmentStore(config.dataDir);
   const tokens = new AdminTokenStore(db); const token = tokens.issue();
@@ -192,4 +218,64 @@ test('a session work item keeps both its chosen model and its attachments (v51 m
   assert.equal(saved.permissionMode, 'auto');
   assert.deepEqual(saved.attachments, [attachment], 'only public metadata is stored');
   assert.equal(saved.status, 'pending');
+});
+
+test('Codex and agy sessions deliver goal and message attachments through the real relay', async t => {
+  const root = mkdtempSync(join(tmpdir(), 'cockpit-attachments-engines-'));
+  const source = gitFixture(root);
+  const config = parseTaskCenterConfig({ executor: 'local', dataDir: join(root, 'data'), projects: [{ id: 'p', name: 'P', workspaceDir: source, maxConcurrency: 2 }],
+    agents: [
+      { id: 'codex', role: 'Codex', capabilities: ['develop'], engine: 'codex', provider: 'openai', model: 'default', projects: ['p'] },
+      { id: 'agy', role: 'agy', capabilities: ['develop'], engine: 'agy', provider: 'google', model: 'default', projects: ['p'] },
+    ] }, root);
+  const { db } = openDatabase(join(root, 'core.db'));
+  const store = new TaskStore(db);
+  const local = new LocalStageExecutor({ dataDir: config.dataDir, worktreeDir: join(root, 'worktrees'),
+    codexCommand: [process.execPath, resolve('tests/fixtures/codex-app-server.cjs')],
+    agyCommand: [process.execPath, resolve('tests/fixtures/agy-acp.cjs')],
+    env: { HOME: join(root, 'home'), CODEX_HOME: join(root, 'home', '.codex'), GEMINI_API_KEY: 'fixture-key' } });
+  const scheduler = new TaskScheduler(store, local, config.projects, { owner: 'attach-engines', agents: new AgentRegistry(config.agents, config.projects, [], {}, true), leaseMs: 1000, pollIntervalMs: 50, globalConcurrency: 2 });
+  const attachments = new AttachmentStore(config.dataDir);
+  const tokens = new AdminTokenStore(db); const token = tokens.issue();
+  const server = createTaskCenterServer({ store, tokens, projects: config.projects, ledger: new UsageLedger(db), controls: scheduler, liveInput: local, attachments,
+    cockpit: { executor: local, projectId: 'p', agents: config.agents }, engineOf: id => config.agents.find(agent => agent.id === id)?.engine });
+  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+  t.after(async () => {
+    await scheduler.stop();
+    for (const item of store.listWorkItems()) for (const stage of store.listStageTasks(item.id)) await local.ensureStopped(stage);
+    server.closeAllConnections(); await new Promise(resolve => server.close(resolve)); db.close(); rmSync(root, { recursive: true, force: true, maxRetries: 3 });
+  });
+  const base = `http://127.0.0.1:${server.address().port}/api/v1`;
+  const request = async (path, body) => {
+    const response = await fetch(`${base}${path}`, { method: body === undefined ? 'GET' : 'POST',
+      headers: { authorization: `Bearer ${token}`, 'content-type': 'application/json' }, ...(body === undefined ? {} : { body: JSON.stringify(body) }) });
+    return { status: response.status, body: await response.json() };
+  };
+  const img = attachments.save('shot.png', 'image/png', PNG);
+  const doc = attachments.save('spec.txt', 'text/plain', Buffer.from('spec\n'));
+  const codexItem = (await request('/work-items', { projectId: 'p', template: 'session', title: 'Codex 附件', goal: '看图修 Codex', agents: { develop: 'codex' }, attachments: [img.id] })).body;
+  const agyItem = (await request('/work-items', { projectId: 'p', template: 'session', title: 'agy 附件', goal: '看图修 agy', agents: { develop: 'agy' }, attachments: [img.id] })).body;
+  const codexStage = store.listStageTasks(codexItem.id)[0];
+  const agyStage = store.listStageTasks(agyItem.id)[0];
+  scheduler.start();
+
+  await until(() => local.session(store.getStageTask(codexStage.id)).rounds[0]?.state === 'review');
+  await until(() => local.session(store.getStageTask(agyStage.id)).rounds[0]?.state === 'review');
+  assert.equal((await request(`/stages/${codexStage.id}/input`, { body: '', attachments: [doc.id] })).status, 202);
+  assert.equal((await request(`/stages/${agyStage.id}/input`, { body: '', attachments: [img.id, doc.id] })).status, 202);
+  await until(() => local.session(store.getStageTask(codexStage.id)).rounds[1]?.state === 'review');
+  await until(() => local.session(store.getStageTask(agyStage.id)).rounds[1]?.state === 'review');
+
+  const codexInbox = new AttemptInbox(join(config.dataDir, 'control', `${codexStage.id}-a1`)).entries().filter(e => e.method === 'turn/start');
+  assert.deepEqual(JSON.parse(codexInbox[0].line).params.input[1], { type: 'localImage', path: join(config.dataDir, 'attachments', 'work-items', codexItem.id, `${img.id.slice(0, 8)}-shot.png`) });
+  assert.ok(JSON.parse(codexInbox[1].line).params.input[0].text.includes(`${doc.id.slice(0, 8)}-spec.txt`));
+
+  const agyInbox = new AttemptInbox(join(config.dataDir, 'control', `${agyStage.id}-a1`)).entries().filter(e => e.method === 'session/prompt');
+  assert.deepEqual(JSON.parse(agyInbox[0].line).params.prompt[1], { type: 'image', mimeType: 'image/png', data: PNG.toString('base64') });
+  assert.deepEqual(JSON.parse(agyInbox[1].line).params.prompt[1], { type: 'image', mimeType: 'image/png', data: PNG.toString('base64') });
+  assert.ok(JSON.parse(agyInbox[1].line).params.prompt[0].text.includes(`${doc.id.slice(0, 8)}-spec.txt`));
+
+  const view = (await request('/cockpit')).body;
+  CockpitSchema.parse(view);
+  assert.ok(!JSON.stringify(view).includes(PNG.toString('base64')), 'cockpit views never carry base64 image payloads');
 });

@@ -62,7 +62,7 @@ export function sanitizeAttachmentName(raw: string, mediaType: string): string {
 }
 
 /** 字节数的可读写法，用于给 Agent 的附件说明 */
-function sizeLabel(size: number): string {
+export function sizeLabel(size: number): string {
   if (size < 1024) return `${size} B`;
   if (size < 1024 * 1024) return `${(size / 1024).toFixed(1)} KB`;
   return `${(size / 1024 / 1024).toFixed(1)} MB`;
@@ -159,6 +159,25 @@ export class AttachmentStore {
       try { utimesSync(this.blobDir(id), at, at); } catch { /* 刷新时间失败不影响使用 */ }
       return meta;
     });
+  }
+
+  /**
+   * 挑出上传区仍存在的附件（保留调用方给出的文件名，并刷新上传区时间），最多返回单条消息上限个；
+   * 已被清理的旧附件跳过，不阻塞转交。
+   */
+  resolveAvailable(attachments: readonly AttachmentMeta[]): AttachmentMeta[] {
+    const result: AttachmentMeta[] = [];
+    const seen = new Set<string>();
+    const at = new Date(this.now());
+    for (const item of attachments) {
+      if (seen.has(item.id)) continue;
+      seen.add(item.id);
+      if (!this.get(item.id) || !existsSync(join(this.blobDir(item.id), 'content'))) continue;
+      try { utimesSync(this.blobDir(item.id), at, at); } catch { /* 刷新时间失败不影响使用 */ }
+      result.push(publicAttachment(item));
+      if (result.length >= MAX_ATTACHMENTS_PER_MESSAGE) break;
+    }
+    return result;
   }
 
   /**

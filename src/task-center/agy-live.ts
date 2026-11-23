@@ -3,7 +3,7 @@ import { existsSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import type { ApprovalRequest, AttemptInbox, InboxEntry, InlineImage, TurnSignal } from './live-input.js';
 import { inlineImages, publicAttachment, type DeliveredAttachment } from './attachments.js';
-import { cloneSessionRound, entryDelivered, inputAttachments, sessionConclusion, syncRoundInputDelivery, type IncrementalReplayParser, type SessionRound, type SessionStep, type SessionStepKind } from './session.js';
+import { cloneSessionRound, entryDelivered, inputAttachments, sessionConclusion, syncRoundInputDelivery, type IncrementalReplayParser, type SessionRound, type SessionState, type SessionStep, type SessionStepKind } from './session.js';
 import type { AgyPermissionMode, CockpitPermissionMode } from './permission.js';
 import { coerceStoredPermissionMode } from './permission.js';
 import { parseAgyConfigOptions } from './session-model.js';
@@ -384,6 +384,69 @@ function promptEntries(entries: InboxEntry[]): Array<{ entry: InboxEntry; text: 
   }).sort((a, b) => a.entry.seq - b.entry.seq);
 }
 
+const API_RETRY_WARNING_LINE = /^⚠\s*API error(?:\s*\(attempt \d+\))?:/;
+const API_RETRY_WARNING_TEST = /⚠\s*API error(?:\s*\(attempt \d+\))?:/;
+
+function isRetryWarningOnlyText(text: string): boolean {
+  return API_RETRY_WARNING_TEST.test(text)
+    && text.split('\n').every(line => !line.trim() || API_RETRY_WARNING_LINE.test(line.trim()));
+}
+
+/**
+ * 把 agy ACP 在 agent_message_chunk 里混入的重试提示拆成「接口重试」步骤，
+ * 避免上游 503/限流重试提示污染正式结论或遮挡末尾的状态行。
+ */
+function separateAgyRetryWarnings(round: SessionRound): void {
+  const next: SessionStep[] = [];
+  let warnIndex = 0;
+  for (const step of round.steps) {
+    if (step.kind !== 'text' || !step.text || !API_RETRY_WARNING_TEST.test(step.text)) {
+      next.push(step);
+      continue;
+    }
+    const kept: string[] = [];
+    const flushText = () => {
+      const text = kept.join('\n').trim();
+      kept.length = 0;
+      if (text) next.push({ ...step, id: `${step.id}-p${next.length}`, text });
+    };
+    for (const line of step.text.split('\n')) {
+      const trimmed = line.trim();
+      if (API_RETRY_WARNING_LINE.test(trimmed)) {
+        flushText();
+        next.push({ kind: 'other', id: `${step.id}-retry-${warnIndex++}`, name: '接口重试', status: 'failed', output: trimmed });
+      } else {
+        kept.push(line);
+      }
+    }
+    flushText();
+  }
+  round.steps = next;
+}
+
+function findTrailingConclusionIndex(steps: readonly SessionStep[]): number {
+  for (let i = steps.length - 1; i >= 0; i--) {
+    if (steps[i].kind === 'other' && steps[i].name === '接口重试') continue;
+    return steps[i].kind === 'text' ? i : -1;
+  }
+  return -1;
+}
+
+function settleRoundConclusion(round: SessionRound, stopReason?: unknown, errorMessage?: string): void {
+  separateAgyRetryWarnings(round);
+  const conclusionIndex = findTrailingConclusionIndex(round.steps);
+  const lastText = conclusionIndex >= 0 ? round.steps[conclusionIndex] : undefined;
+  const conclusion = sessionConclusion(lastText?.text ?? '');
+  if (errorMessage || stopReason === 'cancelled') round.state = 'interrupted';
+  else if (stopReason === 'end_turn') round.state = conclusion.state;
+  else round.state = 'waiting';
+  round.conclusion = conclusion.text || errorMessage || undefined;
+  if (lastText) round.steps.splice(conclusionIndex, 1);
+  if (errorMessage || stopReason === 'cancelled') {
+    for (const item of round.steps) if (item.status === 'running') item.status = 'failed';
+  }
+}
+
 class AgyReplayParser implements IncrementalReplayParser {
   private _stableOffset = 0;
   private _consumedBytes = 0;
@@ -392,6 +455,9 @@ class AgyReplayParser implements IncrementalReplayParser {
   private completed = new Set<number>();
   private used = new Set<number>();
   private tools = new Map<string, SessionStep>();
+  private lastSettledSeq?: number;
+  private wakeupSeqs = new Set<number>();
+  private retryOnlyReopened = new Map<number, { state: SessionState; conclusion?: string }>();
   private hadUnmatchedUpdate = false;
   private ignoredResponseIds = new Set<number>();
   private forceReparse = false;
@@ -412,9 +478,12 @@ class AgyReplayParser implements IncrementalReplayParser {
     const copy = new AgyReplayParser();
     copy._stableOffset = this._stableOffset;
     copy._consumedBytes = this._consumedBytes;
-    copy._stableRounds = this._stableRounds.slice();
+    copy._stableRounds = this._stableRounds.map(cloneSessionRound);
     copy.completed = new Set(this.completed);
     copy.used = new Set(this.used);
+    copy.lastSettledSeq = this.lastSettledSeq;
+    copy.wakeupSeqs = new Set(this.wakeupSeqs);
+    copy.retryOnlyReopened = new Map([...this.retryOnlyReopened.entries()].map(([seq, meta]) => [seq, { ...meta }]));
     copy.hadUnmatchedUpdate = this.hadUnmatchedUpdate;
     copy.ignoredResponseIds = new Set(this.ignoredResponseIds);
     copy.forceReparse = this.forceReparse;
@@ -436,9 +505,27 @@ class AgyReplayParser implements IncrementalReplayParser {
     const base = this._stableRounds.length;
     const open = [...this.openRounds.entries()]
       .sort(([a], [b]) => a - b)
-      .map(([, round], index) => {
+      .map(([seq, round], index) => {
         const cloned = cloneSessionRound(round);
         cloned.number = base + index + 1;
+        const retryMeta = this.retryOnlyReopened.get(seq);
+        if (retryMeta) {
+          cloned.state = retryMeta.state;
+          cloned.conclusion = retryMeta.conclusion;
+          return cloned;
+        }
+        separateAgyRetryWarnings(cloned);
+        if (this.wakeupSeqs.has(seq) && cloned.state !== 'interrupted'
+          && !cloned.steps.some(item => item.status === 'running' && item.input?.IsDaemon !== true)) {
+          const conclusionIndex = findTrailingConclusionIndex(cloned.steps);
+          const lastText = conclusionIndex >= 0 ? cloned.steps[conclusionIndex] : undefined;
+          const conclusion = sessionConclusion(lastText?.text ?? '');
+          if (lastText && conclusion.state !== 'waiting') {
+            cloned.state = conclusion.state;
+            cloned.conclusion = conclusion.text;
+            cloned.steps.splice(conclusionIndex, 1);
+          }
+        }
         return cloned;
       });
     return syncRoundInputDelivery(open, entries, acked);
@@ -448,11 +535,59 @@ class AgyReplayParser implements IncrementalReplayParser {
     const prompts = promptEntries(entries);
     const promptBySeq = new Map(prompts.map(prompt => [prompt.entry.seq, prompt]));
     const ordered = () => prompts.map(prompt => prompt.entry.seq);
-    const currentSeq = () => ordered().find(seq => !this.completed.has(seq));
-    const ensure = (seq = currentSeq()): SessionRound | undefined => {
+    const nextUnstartedSeq = (offset: number) => ordered().find(seq => {
+      if (this.completed.has(seq)) return false;
+      const logOffset = promptBySeq.get(seq)?.entry.logOffset;
+      return logOffset === undefined || offset >= logOffset;
+    });
+    const finalizeCompletedBefore = (limitSeq: number) => {
+      for (const [openSeq, openRound] of [...this.openRounds.entries()].sort(([a], [b]) => a - b)) {
+        if (openSeq >= limitSeq || !this.completed.has(openSeq)) continue;
+        const retryMeta = this.retryOnlyReopened.get(openSeq);
+        if (retryMeta) {
+          openRound.state = retryMeta.state;
+          openRound.conclusion = retryMeta.conclusion;
+          this.retryOnlyReopened.delete(openSeq);
+        } else {
+          if (openRound.state !== 'interrupted') settleRoundConclusion(openRound, 'end_turn');
+          this.wakeupSeqs.delete(openSeq);
+        }
+        this.openRounds.delete(openSeq);
+        this._stableRounds.push({ ...openRound, number: this._stableRounds.length + 1 });
+        this.lastSettledSeq = openSeq;
+        this.tools.clear();
+      }
+    };
+    const restoreTools = (round: SessionRound) => {
+      this.tools.clear();
+      for (const item of round.steps) {
+        if (item.kind !== 'text' && item.id && item.name !== '接口重试') this.tools.set(item.id, item);
+      }
+    };
+    const promoteWakeup = (seq: number, round: SessionRound) => {
+      this.retryOnlyReopened.delete(seq);
+      if (round.conclusion) {
+        round.steps.push({ kind: 'text', id: `agy-pre-wakeup-${round.number}-${round.steps.length}`, name: '说明', text: round.conclusion });
+        delete round.conclusion;
+      }
+      round.state = 'running';
+      this.wakeupSeqs.add(seq);
+    };
+    const reopenLastSettled = (asWakeup: boolean): { seq: number; round: SessionRound } | undefined => {
+      const seq = this.lastSettledSeq;
+      if (seq === undefined || !this._stableRounds.length) return undefined;
+      const round = cloneSessionRound(this._stableRounds.pop()!);
+      this.openRounds.set(seq, round);
+      restoreTools(round);
+      if (asWakeup) promoteWakeup(seq, round);
+      else this.retryOnlyReopened.set(seq, { state: round.state, ...(round.conclusion !== undefined ? { conclusion: round.conclusion } : {}) });
+      return { seq, round };
+    };
+    const ensure = (seq: number | undefined): SessionRound | undefined => {
       if (seq === undefined) return undefined;
       let round = this.openRounds.get(seq);
       if (!round && !this.completed.has(seq)) {
+        finalizeCompletedBefore(seq);
         const { entry } = promptBySeq.get(seq)!;
         const delivered = entryDelivered(entry, acked);
         const totalCreated = this._stableRounds.length + this.openRounds.size;
@@ -460,6 +595,12 @@ class AgyReplayParser implements IncrementalReplayParser {
         this.openRounds.set(seq, round); this.used.add(seq);
       }
       return round;
+    };
+    const applyStepUpdate = (target: SessionStep, update: Record<string, unknown>) => {
+      if (update.rawInput && typeof update.rawInput === 'object') target.input = update.rawInput as Record<string, unknown>;
+      if (update.status !== undefined) target.status = statusOf(update.status);
+      const output = displayValue(update.rawOutput ?? update.content);
+      if (output) target.output = output;
     };
     const step = (round: SessionRound, update: Record<string, unknown>): SessionStep | undefined => {
       const id = String(update.toolCallId ?? update.id ?? '');
@@ -470,21 +611,56 @@ class AgyReplayParser implements IncrementalReplayParser {
           ...(update.rawInput && typeof update.rawInput === 'object' ? { input: update.rawInput as Record<string, unknown> } : {}), status: statusOf(update.status) };
         this.tools.set(id, current); round.steps.push(current);
       } else {
-        if (update.rawInput && typeof update.rawInput === 'object') current.input = update.rawInput as Record<string, unknown>;
-        if (update.status !== undefined) current.status = statusOf(update.status);
+        applyStepUpdate(current, update);
       }
       const output = displayValue(update.rawOutput ?? update.content);
       if (output) current.output = output;
       return current;
     };
+    const updateSettledTool = (update: Record<string, unknown>): boolean => {
+      const id = String(update.toolCallId ?? update.id ?? '');
+      if (!id || this.tools.has(id)) return false;
+      for (let i = this._stableRounds.length - 1; i >= 0; i--) {
+        const candidate = this._stableRounds[i];
+        const stepIndex = candidate.steps.findIndex(item => item.id === id);
+        if (stepIndex < 0) continue;
+        // Never steal a late background tool completion into a newer round; reopen the
+        // latest settled round if no newer round is active, otherwise update in place safely.
+        if (i === this._stableRounds.length - 1 && !this.openRounds.size && this.lastSettledSeq !== undefined) {
+          const reopened = reopenLastSettled(true);
+          if (reopened) {
+            step(reopened.round, update);
+            return true;
+          }
+        }
+        const cloned = cloneSessionRound(candidate);
+        applyStepUpdate(cloned.steps[stepIndex], update);
+        this._stableRounds[i] = cloned;
+        return true;
+      }
+      return false;
+    };
     const addText = (round: SessionRound, text: string) => {
       if (!text) return;
       const last = round.steps.at(-1);
-      if (last?.kind === 'text') last.text = (last.text ?? '') + text;
-      else round.steps.push({ kind: 'text', id: `agy-text-${round.number}-${round.steps.length}`, name: '说明', text });
+      if (last?.kind === 'text' && !last.id.startsWith('agy-pre-wakeup-')) last.text = (last.text ?? '') + text;
+      else {
+        const cleaned = text.replace(/^\n+/, '');
+        if (cleaned) round.steps.push({ kind: 'text', id: `agy-text-${round.number}-${round.steps.length}`, name: '说明', text: cleaned });
+      }
+    };
+    const addRetryWarnings = (round: SessionRound, text: string) => {
+      let index = round.steps.length;
+      for (const part of text.split('\n')) {
+        const trimmed = part.trim();
+        if (API_RETRY_WARNING_LINE.test(trimmed)) {
+          round.steps.push({ kind: 'other', id: `agy-retry-${round.number}-${index++}`, name: '接口重试', status: 'failed', output: trimmed });
+        }
+      }
     };
 
     for (const line of lines) {
+      const lineStartOffset = this._consumedBytes;
       this._consumedBytes += Buffer.byteLength(line) + 1;
       const message = parseRpc(line);
       if (!message) continue;
@@ -492,11 +668,45 @@ class AgyReplayParser implements IncrementalReplayParser {
       if (update) {
         const kind = update.sessionUpdate;
         if (kind === 'current_mode_update' || kind === 'config_option_update' || kind === 'available_commands_update' || kind === 'usage_update' || kind === 'session_info_update') continue;
-        const round = ensure();
+        if (kind === 'tool_call_update') {
+          const id = String(update.toolCallId ?? update.id ?? '');
+          const openWakeupEntry = id && this.tools.has(id)
+            ? [...this.openRounds.entries()].find(([openSeq, openRound]) => this.completed.has(openSeq) && openRound.steps.some(item => item.id === id))
+            : undefined;
+          if (openWakeupEntry) {
+            if (this.retryOnlyReopened.has(openWakeupEntry[0])) promoteWakeup(openWakeupEntry[0], openWakeupEntry[1]);
+            step(openWakeupEntry[1], update);
+            continue;
+          }
+          if (updateSettledTool(update)) continue;
+        }
+        const targetSeq = nextUnstartedSeq(lineStartOffset);
+        let round = ensure(targetSeq);
+        let activeSeq = targetSeq;
+        if (!round) {
+          // Post-end_turn wakeup from a background tool or reactive notification arrives
+          // on stdout without a new session/prompt; continue the latest settled round.
+          const isPureRetry = kind === 'agent_message_chunk'
+            && typeof (update.content as Record<string, unknown> | undefined)?.text === 'string'
+            && isRetryWarningOnlyText(String((update.content as Record<string, unknown>).text));
+          const existingReopenedSeq = this.lastSettledSeq !== undefined && this.openRounds.has(this.lastSettledSeq)
+            ? this.lastSettledSeq : undefined;
+          if (existingReopenedSeq !== undefined) {
+            activeSeq = existingReopenedSeq;
+            round = this.openRounds.get(existingReopenedSeq);
+            if (round && this.retryOnlyReopened.has(existingReopenedSeq) && !isPureRetry) promoteWakeup(existingReopenedSeq, round);
+          } else {
+            const reopened = reopenLastSettled(!isPureRetry);
+            if (reopened) { activeSeq = reopened.seq; round = reopened.round; }
+          }
+        }
         if (!round) { this.hadUnmatchedUpdate = true; continue; }
         if (kind === 'agent_message_chunk') {
           const content = update.content as Record<string, unknown> | undefined;
-          if (content?.type === 'text' && typeof content.text === 'string') addText(round, content.text);
+          if (content?.type === 'text' && typeof content.text === 'string') {
+            if (activeSeq !== undefined && this.retryOnlyReopened.has(activeSeq)) addRetryWarnings(round, content.text);
+            else addText(round, content.text);
+          }
         } else if (kind === 'tool_call' || kind === 'tool_call_update') {
           step(round, update);
         } else if (kind === 'turn_cancelled') {
@@ -513,15 +723,7 @@ class AgyReplayParser implements IncrementalReplayParser {
       const round = ensure(seq);
       if (!round) { this.forceReparse = true; continue; }
       this.completed.add(seq);
-      const lastText = round.steps.at(-1)?.kind === 'text' ? round.steps.at(-1) : undefined;
-      const answer = lastText?.text ?? '';
-      const conclusion = sessionConclusion(answer);
-      if (message.error || message.result?.stopReason === 'cancelled') round.state = 'interrupted';
-      else if (message.result?.stopReason === 'end_turn') round.state = conclusion.state;
-      else round.state = 'waiting';
-      round.conclusion = conclusion.text || (message.error ? String(message.error.message ?? '') : undefined);
-      if (lastText) round.steps.pop();
-      for (const item of round.steps) if (item.status === 'running') item.status = 'failed';
+      settleRoundConclusion(round, message.result?.stopReason, message.error ? String(message.error.message ?? '') : undefined);
       this.tools.clear();
       for (const prompt of prompts) {
         const candidateSeq = prompt.entry.seq;
@@ -530,7 +732,10 @@ class AgyReplayParser implements IncrementalReplayParser {
         const settled = this.openRounds.get(candidateSeq);
         if (!settled) break;
         this.openRounds.delete(candidateSeq);
+        this.wakeupSeqs.delete(candidateSeq);
+        this.retryOnlyReopened.delete(candidateSeq);
         this._stableRounds.push({ ...settled, number: this._stableRounds.length + 1 });
+        this.lastSettledSeq = candidateSeq;
       }
       if (this.openRounds.size === 0) this._stableOffset = this._consumedBytes;
     }

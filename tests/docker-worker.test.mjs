@@ -236,7 +236,7 @@ async function until(check, timeoutMs = 20_000) {
 const branchLog = (repoMirror, branch) => execFileSync('git', ['-C', repoMirror, 'log', '--format=%an|%s', branch]).toString().trim().split('\n');
 
 test('without Docker the CLI stages wait with a clear reason and are never run on the host', async t => {
-  const missing = await new DockerCli('docker-binary-that-does-not-exist').unavailableReason(IMAGE);
+  const missing = await new DockerCli('docker-binary-that-does-not-exist', { retryDelayMs: 10 }).unavailableReason(IMAGE);
   assert.match(missing, /自动执行不可用：未检测到可用的 Docker/);
 
   const dir = mkdtempSync(join(tmpdir(), 'no-docker-'));

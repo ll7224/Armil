@@ -129,6 +129,12 @@ export class ComposerAttachments {
     this.onChange(scope);
   }
 
+  /** 卸载组件时释放所有待发送附件的本地预览 */
+  clearAll(): void {
+    for (const list of this.lists.values()) for (const item of list) if (item.previewUrl) this.previews.revoke(item.previewUrl);
+    this.lists.clear();
+  }
+
   /** 上传结果回来时更新；期间已被移除的忽略 */
   private update(scope: string, key: string, patch: Partial<ComposerAttachment>): void {
     const list = this.list(scope);
@@ -151,11 +157,11 @@ export function composerAttachmentsHtml(list: readonly ComposerAttachment[]): st
 }
 
 /**
- * 回放里一条输入带的附件：图片是可点开的缩略图（内容由界面按 id 取回后填进 img），文件显示名称与大小。
+ * 回放里一条输入带的附件：图片是可点开的缩略图（内容由界面按 id 取回后填进 img），文件支持点击下载。
  */
 export function inputAttachmentsHtml(attachments: readonly SessionAttachment[] | undefined): string {
   if (!attachments?.length) return '';
   return `<div class="session-attachments">${attachments.map(item => item.kind === 'image'
     ? `<button type="button" class="session-attachment is-image" data-attachment-open="${esc(item.id)}" data-attachment-name="${esc(item.name)}" title="${esc(item.name)}"><img data-attachment-image="${esc(item.id)}" alt="${esc(item.name)}"></button>`
-    : `<span class="session-attachment" title="${esc(item.name)}">${fileIcon}<span class="session-attachment-name">${esc(item.name)}</span><span class="n">${formatSize(item.size)}</span></span>`).join('')}</div>`;
+    : `<button type="button" class="session-attachment is-file" data-attachment-download="${esc(item.id)}" data-attachment-name="${esc(item.name)}" title="下载 ${esc(item.name)}">${fileIcon}<span class="session-attachment-name">${esc(item.name)}</span><span class="n">${formatSize(item.size)}</span></button>`).join('')}</div>`;
 }

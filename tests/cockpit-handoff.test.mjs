@@ -14,34 +14,40 @@ import { LocalStageExecutor } from '../src/task-center/local-executor.ts';
 import { AdminTokenStore } from '../src/task-center/auth.ts';
 import { UsageLedger } from '../src/task-center/usage-ledger.ts';
 import { createTaskCenterServer } from '../src/task-center/http.ts';
+import { AttachmentStore, publicAttachment } from '../src/task-center/attachments.ts';
 import { CockpitSchema, SessionHandoffResponseSchema } from '../src/task-center/api-contract.ts';
-import { AttemptInbox } from '../src/task-center/live-input.ts';
+import { AttemptInbox, claudeUserLine } from '../src/task-center/live-input.ts';
+
+const PNG = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNkYAAAAAYAAjCB0C8AAAAASUVORK5CYII=', 'base64');
 
 const git = (cwd, ...args) => execFileSync('git', ['-C', cwd, ...args], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }).trim();
 async function until(check) {
   const end = Date.now() + 25_000;
   for (;;) { const value = await check(); if (value) return value; if (Date.now() > end) throw new Error('Timed out waiting for session handoff'); await new Promise(resolve => setTimeout(resolve, 20)); }
 }
-async function harness(t, goal = '准备完成后交给其他 Agent') {
+async function harness(t, goal = '准备完成后交给其他 Agent', options = {}) {
   const root = mkdtempSync(join(tmpdir(), 'cockpit-handoff-')); const source = join(root, 'source'); mkdirSync(source);
   git(source, 'init'); git(source, 'config', 'user.email', 'probe@example.invalid'); git(source, 'config', 'user.name', 'Handoff probe');
   writeFileSync(join(source, 'README.md'), 'original\n'); git(source, 'add', '.'); git(source, 'commit', '-m', 'fixture');
-  const config = parseTaskCenterConfig({ executor: 'local', dataDir: join(root, 'data'), projects: [{ id: 'p', name: 'P', workspaceDir: source, maxConcurrency: 3 }], agents: [
+  const config = parseTaskCenterConfig({ executor: 'local', dataDir: join(root, 'data'), projects: [{ id: 'p', name: 'P', workspaceDir: source, maxConcurrency: 3 }], agents: options.agents ?? [
     { id: 'claude', role: 'Claude', capabilities: ['develop'], engine: 'claude-code', provider: 'anthropic', model: 'default', projects: ['p'], permissionMode: 'default' },
     { id: 'codex', role: 'Codex', capabilities: ['develop'], engine: 'codex', provider: 'openai', model: 'default', projects: ['p'], permissionMode: 'auto' },
     { id: 'agy', role: 'agy', capabilities: ['develop'], engine: 'agy', provider: 'google', model: 'default', projects: ['p'], permissionMode: 'bypassPermissions' },
   ] }, root);
   const { db } = openDatabase(join(root, 'core.db')); const store = new TaskStore(db);
+  const attachments = new AttachmentStore(config.dataDir);
   const local = new LocalStageExecutor({ dataDir: config.dataDir, worktreeDir: join(root, 'worktrees'), command: [process.execPath, resolve('tests/fixtures/cockpit-cli.cjs')],
     codexCommand: [process.execPath, resolve('tests/fixtures/codex-app-server.cjs')], agyCommand: [process.execPath, resolve('tests/fixtures/agy-acp.cjs')],
-    env: { HOME: join(root, 'home'), CODEX_HOME: join(root, 'home', '.codex'), CLAUDE_CONFIG_DIR: join(root, 'claude-home') } });
+    env: { HOME: join(root, 'home'), CODEX_HOME: join(root, 'home', '.codex'), CLAUDE_CONFIG_DIR: join(root, 'claude-home'), COCKPIT_FIXTURE_DELAY_MS: '20' } });
   const agents = new AgentRegistry(config.agents, config.projects, [], {}, true);
   const scheduler = new TaskScheduler(store, local, config.projects, { owner: 'handoff-core', agents, leaseMs: 30_000, pollIntervalMs: 20, globalConcurrency: 3 });
   const tokens = new AdminTokenStore(db); const token = tokens.issue();
-  const server = createTaskCenterServer({ store, tokens, projects: config.projects, ledger: new UsageLedger(db), controls: scheduler, liveInput: local,
+  const server = createTaskCenterServer({ store, tokens, projects: config.projects, ledger: new UsageLedger(db), controls: scheduler, liveInput: local, attachments,
     cockpit: { executor: local, projectId: 'p', agents: config.agents }, engineOf: id => config.agents.find(agent => agent.id === id)?.engine });
   await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
-  const item = store.createWorkItem({ projectId: 'p', template: 'session', title: '转交来源', goal, model: 'sonnet', requestedAgents: { develop: 'claude' } });
+  const initialAttachments = options.attachments ? options.attachments(attachments) : [];
+  const item = store.createWorkItem({ projectId: 'p', template: 'session', title: '转交来源', goal, model: 'sonnet', requestedAgents: { develop: 'claude' },
+    ...(initialAttachments.length ? { attachments: initialAttachments } : {}) });
   const stageId = store.listStageTasks(item.id)[0].id;
   t.after(async () => {
     await scheduler.stop();
@@ -55,7 +61,7 @@ async function harness(t, goal = '准备完成后交给其他 Agent') {
   const stage = () => store.getStageTask(stageId); const session = () => local.session(stage());
   const handoff = (body, attempt = stage().attempts) => request(`/stages/${stageId}/handoff?attempt=${attempt}`, body);
   scheduler.start();
-  return { root, source, config, db, store, local, scheduler, item, stageId, stage, session, request, handoff };
+  return { root, source, config, db, store, attachments, local, scheduler, item, stageId, stage, session, request, handoff };
 }
 
 test('handoff starts a different agent from the full frozen tree, includes context, and leaves the source intact', async t => {
@@ -176,4 +182,65 @@ test('an ended question can be handed off with its waiting state while its sourc
   assert.match(result.body.workItem.goal, /需要用户补充的信息请明确问出/);
   assert.equal(h.session().state, 'question');
   assert.equal(h.store.cockpitTodayInterventionCounts('p').called, 0);
+});
+
+test('handoff carries multi-round dialogue with speaker roles, failed-round user input, and attachments', async t => {
+  let docMeta;
+  const h = await harness(t, '第1轮最初需求', {
+    agents: [
+      { id: 'claude', role: 'Claude 架构师', prompt: '先给方案再改代码。', capabilities: ['develop'], engine: 'claude-code', provider: 'anthropic', model: 'default', projects: ['p'], permissionMode: 'default' },
+      { id: 'codex', role: 'Codex', capabilities: ['develop'], engine: 'codex', provider: 'openai', model: 'default', projects: ['p'], permissionMode: 'auto' },
+    ],
+    attachments: store => { docMeta = store.save('design.md', 'text/markdown', Buffer.from('# 设计\n')); return [docMeta]; },
+  });
+  await until(() => h.session().canAccept);
+  await h.local.sendInput(h.stage(), '第2轮讨论：先确认边界和分支', 'admin');
+  await until(() => h.session().rounds.length === 2 && h.session().canAccept);
+  const screenshot = h.attachments.save('截图-174921.png', 'image/png', PNG);
+  await h.local.sendInput(h.stage(), '长任务：第3轮新需求，切回1.0.0并按截图做思考强度', 'admin', [screenshot]);
+  await until(() => h.session().rounds.length === 3 && h.session().rounds[2]?.steps.length);
+  await h.local.interrupt(h.stage(), 'admin');
+  await until(() => h.session().state === 'interrupted');
+
+  const reply = await h.handoff({ requestId: randomUUID(), agentId: 'codex', round: 3 });
+  assert.equal(reply.status, 201, JSON.stringify(reply.body));
+  const target = reply.body.workItem;
+  assert.match(target.goal, /源执行角色：Claude 架构师（claude-code）/);
+  assert.match(target.goal, /## 源角色设定[\s\S]*先给方案再改代码。/);
+  assert.match(target.goal, /## 最近对话记录/);
+  assert.match(target.goal, /### 第 1 轮（你 → Claude 架构师/);
+  assert.match(target.goal, /### 第 2 轮（你 → Claude 架构师[\s\S]*第2轮讨论：先确认边界和分支/);
+  assert.match(target.goal, /### 第 3 轮（你 → Claude 架构师 · 这一轮已中断）[\s\S]*长任务：第3轮新需求，切回1\.0\.0并按截图做思考强度/);
+  assert.match(target.goal, /\[附件：design\.md（text\/markdown/);
+  assert.match(target.goal, /\[附件：截图-174921\.png（image\/png/);
+  assert.deepEqual(target.attachments.map(item => item.name), ['design.md', '截图-174921.png']);
+
+  const targetStage = () => h.store.listStageTasks(target.id)[0];
+  await until(() => h.local.session(targetStage()).canAccept);
+  const targetInbox = new AttemptInbox(join(h.config.dataDir, 'control', `${targetStage().id}-a1`));
+  const delivered = targetInbox.entries().find(entry => entry.kind === 'prompt');
+  const payload = JSON.parse(delivered.line);
+  assert.equal(payload.params.input[1].type, 'localImage');
+  assert.ok(payload.params.input[1].path.endsWith(`${screenshot.id.slice(0, 8)}-截图-174921.png`));
+  assert.match(payload.params.input[0].text, /第2轮讨论：先确认边界和分支/);
+  assert.match(payload.params.input[0].text, /长任务：第3轮新需求，切回1\.0\.0并按截图做思考强度/);
+  assert.match(payload.params.input[0].text, /附件（已保存在本机/);
+  assert.deepEqual(h.local.session(targetStage()).rounds[0].inputs[0].attachments.map(item => item.name), ['design.md', '截图-174921.png']);
+});
+
+test('interrupted handoff also carries unconsumed pending inputs and their attachments', async t => {
+  const h = await harness(t, '第1轮已完成');
+  await until(() => h.session().canAccept);
+  await h.scheduler.stop();
+  await h.local.ensureStopped(h.stage());
+  h.db.prepare("UPDATE stage_tasks SET status = 'needs_attention' WHERE id = ?").run(h.stageId);
+  const queued = h.attachments.save('queued.png', 'image/png', PNG);
+  const inbox = new AttemptInbox(join(h.config.dataDir, 'control', `${h.stageId}-a1`));
+  inbox.send(claudeUserLine('中断前刚发出的请求'), { text: '中断前刚发出的请求', actor: 'admin', attachments: [publicAttachment(queued)] });
+
+  const reply = await h.handoff({ requestId: randomUUID(), agentId: 'codex', round: 1 });
+  assert.equal(reply.status, 201, JSON.stringify(reply.body));
+  assert.match(reply.body.workItem.goal, /未送达的用户输入[\s\S]*中断前刚发出的请求/);
+  assert.match(reply.body.workItem.goal, /\[附件：queued\.png（image\/png/);
+  assert.deepEqual(reply.body.workItem.attachments.map(item => item.name), ['queued.png']);
 });

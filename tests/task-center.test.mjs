@@ -518,8 +518,8 @@ test('an already-connected SSE stream closes after API or database token rotatio
   const path = tempDbPath(t);
   const { db } = openDatabase(path);
   t.after(() => db.close());
-  // 心跳远长于测试：关闭只能来自轮换接口的立即关闭，或几秒一次的令牌核对
-  const { store, token, server } = serve(t, db, { heartbeatMs: 60_000 });
+  // 心跳远长于测试：关闭只能来自轮换接口的立即关闭，或定期的令牌核对
+  const { store, token, server } = serve(t, db, { heartbeatMs: 60_000, tokenCheckMs: 100 });
   const base = await listen(server);
   /** 打开事件流并在后台读：text 为已收到的内容，ended 在服务端关闭时兑现（带关闭时刻） */
   const open = async admin => {
@@ -555,15 +555,15 @@ test('an already-connected SSE stream closes after API or database token rotatio
   assert.equal(second.status, 200);
   newWorkItem(store);
   await waitFor(() => /work_item.created/.test(second.text), 'the new-token stream receives events');
-  await new Promise(resolve => setTimeout(resolve, 3_500));
+  await new Promise(resolve => setTimeout(resolve, 250));
   assert.equal(second.closedAt, undefined, 'a stream opened with the current token stays open across token checks');
 
-  // 命令行在另一个连接（另一个进程）轮换：几秒内关闭，不等 60 秒的心跳
+  // 命令行在另一个连接（另一个进程）轮换：快速关闭，不等 60 秒的心跳
   const external = openDatabase(path, { currentOnly: true }).db;
   const externalAt = Date.now();
   try { new AdminTokenStore(external).issue(); } finally { external.close(); }
   await second.ended;
-  assert.ok(second.closedAt - externalAt < 4_500, `the stream closes within a few seconds of CLI rotation (${second.closedAt - externalAt} ms)`);
+  assert.ok(second.closedAt - externalAt < 1_000, `the stream closes within tokenCheckMs of CLI rotation (${second.closedAt - externalAt} ms)`);
   assert.equal((await open(next)).status, 401);
 });
 

@@ -305,3 +305,18 @@ test('the Claude Code session records kept for resuming (PC-07) go with the work
   assert.ok(!existsSync(join(h.dataDir, 'sessions', item.id)));
   assert.equal(h.store.getCleanup(`remove_worktrees:${item.id}`).result.sessionsRemoved, true);
 });
+
+test('cockpit work-item attachments go with the worktrees', async t => {
+  const h = harness(t);
+  const item = h.completed();
+  await h.withCode(item);
+  const attachments = join(h.dataDir, 'attachments', 'work-items', item.id);
+  mkdirSync(attachments, { recursive: true });
+  writeFileSync(join(attachments, 'deadbeef-shot.png'), 'png\n');
+  await h.service.sweep();
+  assert.ok(existsSync(attachments), 'kept during the worktree retention window');
+  h.advance(3 * DAY + 1);
+  await h.service.sweep();
+  assert.ok(!existsSync(attachments));
+  assert.equal(h.store.getCleanup(`remove_worktrees:${item.id}`).result.attachmentsRemoved, true);
+});

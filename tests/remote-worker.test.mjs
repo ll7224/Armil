@@ -375,7 +375,7 @@ test('a log batch the core keeps refusing abandons only that attempt; other atte
 });
 
 test('lost contact: no heartbeat for the lease voids the attempt, its late results are refused, and the stage is reassigned', async t => {
-  const h = await harness(t);
+  const h = await harness(t, { leaseMs: 1_000 });
   const first = await h.join();
   // 上线但不启动定时心跳：领到指派后就「断网」
   const frozen = h.daemon(first.credential, fakeRunner({ hang: true }));
@@ -648,7 +648,7 @@ test('a failed Docker check on the daemon is not a receipt; stop requests surviv
   const key = daemon.attempts[0];
   h.scheduler.instructWorkItem(item.id, instruction(h.store.getWorkItem(item.id)), 'admin');
   await waitFor(() => h.store.getRemoteStop(key), 'stop requested');
-  await sleep(500);
+  await sleep(250);
   assert.equal(h.store.getRemoteStop(key).confirmedAt, undefined);
   assert.equal(instructionOf(h.store, item).status, 'pausing');
   // 核心重启：新的执行器实例照样下发这条停止命令
@@ -706,7 +706,7 @@ test('a task bound to an offline machine waits with the reason; other machines a
 });
 
 test('after losing contact a bound task is rerun only on its machine, not on another online machine', async t => {
-  const h = await harness(t);
+  const h = await harness(t, { leaseMs: 1_000 });
   const a = await h.join('远端一号');
   const b = await h.join('远端二号');
   const frozen = h.daemon(b.credential, fakeRunner({ hang: true }));

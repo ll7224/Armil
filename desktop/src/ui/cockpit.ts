@@ -194,7 +194,8 @@ export class CockpitApp {
 
   constructor(private readonly client: CoreClient, private readonly root: HTMLElement, private readonly onSignOut: (message?: string) => void,
     private readonly onFactory: (id?: string) => void, initial?: CockpitSnapshot,
-    private readonly terminal: SessionTerminal = desktopSessionTerminal(), notificationTracker?: CockpitNotificationTracker) {
+    private readonly terminal: SessionTerminal = desktopSessionTerminal(), notificationTracker?: CockpitNotificationTracker,
+    private readonly timing: { pollIntervalMs?: number; minRetryMs?: number; maxRetryMs?: number } = {}) {
     this.data = initial;
     this.attachments = new ComposerAttachments((file, name) => this.client.uploadAttachment(file, name), scope => this.renderComposerAttachments(scope));
     this.notificationTracker = notificationTracker ?? new CockpitNotificationTracker(client.baseUrl);
@@ -212,13 +213,16 @@ export class CockpitApp {
     this.live = new LiveBoard(this.client, {
       onBoard: () => { void this.refresh(); },
       onState: state => { this.state = state; this.render(); if (state.kind === 'unauthorized') this.onSignOut(state.reason); },
+      ...(this.timing.minRetryMs !== undefined ? { minRetryMs: this.timing.minRetryMs } : {}),
+      ...(this.timing.maxRetryMs !== undefined ? { maxRetryMs: this.timing.maxRetryMs } : {}),
     });
     void this.live.start();
-    this.timer = setInterval(() => { void this.refresh(); }, 1500);
+    this.timer = setInterval(() => { void this.refresh(); }, this.timing.pollIntervalMs ?? 1500);
     await this.refresh();
   }
   stop(): void {
     this.lifetime.abort(); this.live?.stop(); clearInterval(this.timer);
+    this.attachments.clearAll();
     for (const preview of this.attachmentPreviews.values()) void preview.then(url => URL.revokeObjectURL(url), () => undefined);
     this.attachmentPreviews.clear();
   }
@@ -413,7 +417,7 @@ export class CockpitApp {
       const selectedMode = coercePermissionMode(this.newPermissionMode);
       content.innerHTML = `<div class="cockpit-new"><div class="cockpit-new-inner"><div class="cockpit-new-head"><h1>开始新会话</h1><p class="cockpit-new-intro">${this.data?.project ? `<span class="cockpit-project-pill">${esc(this.data.project.name)}</span><span>独立 worktree 运行，按轮读结果再验收</span>` : '独立 worktree 运行，按轮读结果再验收'}</p></div>
         ${this.data?.available === false ? `<p class="session-interrupted">${esc(this.data.reason)}</p><p class="setup-note">本机配置示例：<code>config/task-center.local.example.json</code></p>` : ''}
-        <form data-session-new><div class="cockpit-composer"><div class="composer-attachments-slot" data-composer-attachments="new"></div><label class="sr" for="cockpit-new-goal">目标</label><textarea id="cockpit-new-goal" name="goal" rows="4" maxlength="10000" required placeholder="描述要做的改动、排查的问题，或粘贴报错与截图…">${esc(this.newGoal)}</textarea><div class="cockpit-composer-bar"><div class="cockpit-composer-controls">${ATTACH_CONTROL}<label class="cockpit-pill-select"><span class="cockpit-pill-label">Agent</span><select name="agent" aria-label="Agent">${this.data?.agents.map(agent => `<option value="${esc(agent.id)}"${agent.id === this.newAgent ? ' selected' : ''}>${esc(agent.name)}</option>`).join('') ?? ''}</select>${chevron}</label><label class="cockpit-pill-select"><span class="cockpit-pill-label">权限</span><select name="permissionMode" aria-label="权限模式">${permissionModesForEngine(selectedAgent?.engine ?? 'claude-code').map(mode => `<option value="${mode}"${mode === selectedMode ? ' selected' : ''}>${permissionModeLabel[mode]}</option>`).join('')}</select>${chevron}</label><span class="cockpit-model-control" data-new-model-wrap>${this.renderNewModelControl(selectedAgent, controlsDisabled)}</span></div><div class="cockpit-composer-submit"><span class="cockpit-kbd-hint">⌘Enter</span><button class="btn-ink cockpit-send-btn" type="submit">开始会话</button></div></div></div><p class="session-feedback" data-cockpit-feedback role="alert" hidden></p></form>
+        <form data-session-new><div class="cockpit-composer"><div class="composer-attachments-slot" data-composer-attachments="new"></div><label class="sr" for="cockpit-new-goal">目标</label><textarea id="cockpit-new-goal" name="goal" rows="4" maxlength="10000" placeholder="描述要做的改动、排查的问题，或粘贴报错与截图…">${esc(this.newGoal)}</textarea><div class="cockpit-composer-bar"><div class="cockpit-composer-controls">${ATTACH_CONTROL}<label class="cockpit-pill-select"><span class="cockpit-pill-label">Agent</span><select name="agent" aria-label="Agent">${this.data?.agents.map(agent => `<option value="${esc(agent.id)}"${agent.id === this.newAgent ? ' selected' : ''}>${esc(agent.name)}</option>`).join('') ?? ''}</select>${chevron}</label><label class="cockpit-pill-select"><span class="cockpit-pill-label">权限</span><select name="permissionMode" aria-label="权限模式">${permissionModesForEngine(selectedAgent?.engine ?? 'claude-code').map(mode => `<option value="${mode}"${mode === selectedMode ? ' selected' : ''}>${permissionModeLabel[mode]}</option>`).join('')}</select>${chevron}</label><span class="cockpit-model-control" data-new-model-wrap>${this.renderNewModelControl(selectedAgent, controlsDisabled)}</span></div><div class="cockpit-composer-submit"><span class="cockpit-kbd-hint">⌘Enter</span><button class="btn-ink cockpit-send-btn" type="submit">开始会话</button></div></div></div><p class="session-feedback" data-cockpit-feedback role="alert" hidden></p></form>
         <p class="cockpit-local-note">本机执行没有容器隔离，Agent 以你的身份运行。权限模式可在会话中随时切换，只在你信任的仓库里使用。</p></div></div>`;
     } else if (this.formKey !== key) {
       this.formKey = key;
@@ -599,7 +603,7 @@ export class CockpitApp {
     const open = target.querySelector('details')?.open;
     const enabled = this.online && !this.busy && ready.available && Boolean(ready.round);
     const noteId = `handoff-note-${item.workItem.id}`;
-    target.innerHTML = `<details class="session-handoff"${open ? ' open' : ''}><summary class="btn-line">交给…</summary><div class="session-handoff-menu"><p class="setup-note">${esc(ready.available ? `转交第 ${ready.round} 轮的结论与完整快照，来源会话保持独立。` : ready.reason ?? '当前没有可转交的完整快照。')}</p><label for="${esc(noteId)}">补一句（可选）</label><textarea id="${esc(noteId)}" data-session-handoff-note rows="2" maxlength="8000"${enabled ? '' : ' disabled'}>${esc(this.handoffNotes.get(item.workItem.id) ?? '')}</textarea><div class="session-handoff-targets">${agents.map(agent => `<button class="btn-line" type="button" data-session-handoff-agent="${esc(agent.id)}" data-handoff-attempt="${item.stage.attempts}" data-handoff-round="${ready.round ?? 0}"${enabled ? '' : ' disabled'}>交给 ${esc(agent.name)}</button>`).join('') || '<p class="setup-note">还没有其他已接入的 Agent。</p>'}</div></div></details>`;
+    target.innerHTML = `<details class="session-handoff"${open ? ' open' : ''}><summary class="btn-line">交给…</summary><div class="session-handoff-menu"><p class="setup-note">${esc(ready.available ? `转交第 ${ready.round} 轮的对话、结论、附件与完整快照，来源会话保持独立。` : ready.reason ?? '当前没有可转交的完整快照。')}</p><label for="${esc(noteId)}">补一句（可选）</label><textarea id="${esc(noteId)}" data-session-handoff-note rows="2" maxlength="8000"${enabled ? '' : ' disabled'}>${esc(this.handoffNotes.get(item.workItem.id) ?? '')}</textarea><div class="session-handoff-targets">${agents.map(agent => `<button class="btn-line" type="button" data-session-handoff-agent="${esc(agent.id)}" data-handoff-attempt="${item.stage.attempts}" data-handoff-round="${ready.round ?? 0}"${enabled ? '' : ' disabled'}>交给 ${esc(agent.name)}</button>`).join('') || '<p class="setup-note">还没有其他已接入的 Agent。</p>'}</div></div></details>`;
   }
 
   private async handoff(agentId: string, attempt: number, round: number): Promise<void> {
@@ -777,12 +781,15 @@ export class CockpitApp {
       content.dataset.loaded = 'true';
     }, { signal, capture: true });
     this.root.addEventListener('click', event => {
+      const dialog = event.target as HTMLElement;
+      if (dialog.matches?.('dialog[data-attachment-viewer]')) { (dialog as HTMLDialogElement).close(); return; }
       const target = (event.target as Element).closest<HTMLElement>('button');
       if (!target) return;
       if (target.hasAttribute('data-switch-core')) { this.onSignOut(); return; }
       if (target.hasAttribute('data-attach')) { target.parentElement?.querySelector<HTMLInputElement>('[data-attach-input]')?.click(); return; }
       if (target.dataset.attachmentRemove) { const scope = this.composerScope(target); if (scope) this.attachments.remove(scope, target.dataset.attachmentRemove); return; }
       if (target.dataset.attachmentOpen) { this.openAttachment(target.dataset.attachmentOpen, target.dataset.attachmentName ?? ''); return; }
+      if (target.dataset.attachmentDownload) { void this.downloadAttachment(target.dataset.attachmentDownload, target.dataset.attachmentName ?? '附件', target as HTMLButtonElement); return; }
       if (target.hasAttribute('data-attachment-viewer-close')) { target.closest('dialog')?.close(); return; }
       if (target.hasAttribute('data-factory')) this.onFactory();
       if (target.hasAttribute('data-new-session')) this.select();
@@ -974,9 +981,17 @@ export class CockpitApp {
         const blocked = this.attachmentBlock('new');
         if (blocked) { this.error = blocked; this.render(); return; }
         const attachments = this.attachments.ids('new');
-        if (goal && projectId && agentId) void this.action(async () => {
+        const attachmentNames = this.attachments.list('new').filter(item => item.status === 'ready').map(item => item.name);
+        if (!goal && !attachments.length) {
+          this.error = '请填写目标或添加附件'; this.render();
+          form.querySelector<HTMLTextAreaElement>('textarea')?.focus();
+          return;
+        }
+        const effectiveGoal = goal || `（附件：${attachmentNames.join('、')}）`;
+        const title = (goal ? goal.split('\n')[0] : attachmentNames.join('、')).slice(0, 80);
+        if (projectId && agentId) void this.action(async () => {
           const created = await this.client.publish({
-            projectId, template: 'session', title: goal.split('\n')[0].slice(0, 80), goal, agents: { develop: agentId }, permissionMode,
+            projectId, template: 'session', title, goal: effectiveGoal, agents: { develop: agentId }, permissionMode,
             ...(selectedModel && selectedModel !== 'default' ? { model: selectedModel } : {}),
             ...(attachments.length ? { attachments } : {}),
           });
@@ -1075,6 +1090,24 @@ export class CockpitApp {
     dialog.innerHTML = `<figure><img alt="${esc(name)}"><figcaption>${esc(name)}</figcaption></figure><button class="btn-line" type="button" data-attachment-viewer-close>关闭</button>`;
     void this.attachmentPreview(id).then(url => { dialog.querySelector('img')!.src = url; }, () => { dialog.querySelector('figure')!.textContent = '图片已清理'; });
     if (!dialog.open) dialog.showModal?.();
+  }
+  /** 带鉴权取回普通文件附件并触发下载；已被清理时内联标示 */
+  private async downloadAttachment(id: string, name: string, button: HTMLButtonElement): Promise<void> {
+    if (button.disabled) return;
+    button.disabled = true;
+    try {
+      const blob = await this.client.attachmentBlob(id);
+      const url = URL.createObjectURL(blob);
+      const link = document.createElement('a');
+      link.href = url; link.download = name; link.hidden = true;
+      document.body.append(link); link.click(); link.remove();
+      setTimeout(() => URL.revokeObjectURL(url), 1000);
+      button.disabled = false;
+    } catch {
+      button.classList.add('is-missing');
+      const size = button.querySelector('.n');
+      if (size) size.textContent = '已清理';
+    }
   }
   private openPalette(): void {
     const dialog = this.root.querySelector<HTMLDialogElement>('[data-session-palette]')!;
