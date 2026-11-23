@@ -1188,7 +1188,7 @@ export class TaskStore {
     const at = new Date(this.now()).toISOString();
     this.transaction(() => {
       const current = this.getStageTask(stage.id);
-      if (!current || current.status !== 'claimed' || current.attempts !== stage.attempts)
+      if (!current || !['claimed', 'needs_attention', 'failed'].includes(current.status) || current.attempts !== stage.attempts)
         throw new WorkItemControlError(409, '执行尝试已变化，权限模式没有应用');
       if (from !== to) this.appendEvent('stage_task.permission_mode', {
         workItemId: stage.workItemId, stageId: stage.id, attempt: stage.attempts, from, to, inputSeq, actor,
@@ -1201,7 +1201,7 @@ export class TaskStore {
     const at = new Date(this.now()).toISOString();
     this.transaction(() => {
       const current = this.getStageTask(stage.id);
-      if (!current || current.status !== 'claimed' || current.attempts !== stage.attempts)
+      if (!current || !['claimed', 'needs_attention', 'failed'].includes(current.status) || current.attempts !== stage.attempts)
         throw new WorkItemControlError(409, '执行尝试已变化，模型设置没有应用');
       if (from !== to) this.appendEvent('stage_task.model', {
         workItemId: stage.workItemId, stageId: stage.id, attempt: stage.attempts,
@@ -1215,7 +1215,7 @@ export class TaskStore {
     const at = new Date(this.now()).toISOString();
     this.transaction(() => {
       const current = this.getStageTask(stage.id);
-      if (!current || current.status !== 'claimed' || current.attempts !== stage.attempts)
+      if (!current || !['claimed', 'needs_attention', 'failed'].includes(current.status) || current.attempts !== stage.attempts)
         throw new WorkItemControlError(409, '执行尝试已变化，思考强度设置没有应用');
       if (from !== to) this.appendEvent('stage_task.effort', {
         workItemId: stage.workItemId, stageId: stage.id, attempt: stage.attempts,
