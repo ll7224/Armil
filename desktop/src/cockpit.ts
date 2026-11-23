@@ -10,7 +10,47 @@ export interface SessionStep {
 }
 export interface SessionRound { number: number; inputs: SessionInput[]; steps: SessionStep[]; state: SessionState; conclusion?: string; durationMs?: number; source?: 'terminal'; diff?: { attempt: number; index: number; files: number; additions: number; deletions: number; error?: string }; intervention?: { id: number; category: InterventionCategory; subtype: string; reason?: string } }
 export type SessionModelOptionSource = 'default' | 'config' | 'cli' | 'builtin';
-export interface SessionModelOption { value: string; label: string; source: SessionModelOptionSource }
+export interface SessionModelOption {
+  value: string;
+  label: string;
+  source: SessionModelOptionSource;
+  supportedEfforts?: string[];
+  defaultEffort?: string;
+}
+export type CockpitEngineRouteKind = 'official' | 'relay' | 'api-key' | 'unknown';
+export type CockpitEngineQuotaState = 'available' | 'unsupported' | 'relay' | 'unavailable';
+export type CockpitEngineAlertCode = 'auth_expired' | 'rate_limited' | 'quota_exceeded' | 'provider_error';
+export interface CockpitQuotaWindow {
+  label: string;
+  windowMinutes?: number;
+  usedPercent: number;
+  resetsAt?: string;
+}
+export interface CockpitEngineAlert {
+  code: CockpitEngineAlertCode;
+  summary: string;
+  at: string;
+}
+export interface CockpitEngineStatus {
+  engine: 'claude-code' | 'codex' | 'agy';
+  version?: string;
+  routeKind: CockpitEngineRouteKind;
+  routeLabel: string;
+  accountLabel?: string;
+  quotaState: CockpitEngineQuotaState;
+  quota?: {
+    windows: CockpitQuotaWindow[];
+    ordinaryUsageAllowed?: boolean;
+    spendControlReached?: boolean;
+    creditsSummary?: string;
+  };
+  modelCount: number;
+  lastRuntimeAlert?: CockpitEngineAlert;
+  probedAt?: string;
+  refreshing?: boolean;
+  stale?: boolean;
+  error?: string;
+}
 export interface SessionModelState {
   requested?: string;
   value?: string;
@@ -48,6 +88,7 @@ export interface CockpitSnapshot {
   available: boolean; reason?: string; project?: { id: string; name: string };
   agents: CockpitAgent[]; items: CockpitItem[];
   todayInterventions: InterventionCounts;
+  engines?: CockpitEngineStatus[];
 }
 export interface SessionHistoryPage { stageId: string; attempt: number; rounds: SessionRound[]; totalRounds: number; hasEarlier: boolean; nextBeforeRound?: number }
 
@@ -88,6 +129,34 @@ export function permissionModesForEngine(_engine: string): readonly UnifiedPermi
 export function defaultPermissionModeForEngine(_engine: string): UnifiedPermissionMode { return 'auto'; }
 export function permissionGroupForEngine(engine: string): 'claude' | 'agy' | 'codex' | undefined { return engine === 'claude-code' ? 'claude' : engine === 'agy' || engine === 'codex' ? engine : undefined; }
 export function engineLabel(engine: string): string { return engine === 'agy' ? 'agy' : engine === 'codex' ? 'Codex' : 'Claude'; }
+
+export function formatQuotaReset(resetsAt?: string, nowMs = Date.now()): string {
+  if (!resetsAt) return '';
+  const target = Date.parse(resetsAt);
+  if (Number.isNaN(target)) return '';
+  const diffMs = target - nowMs;
+  if (diffMs <= 60_000) return '即将重置';
+  const totalMinutes = Math.round(diffMs / 60_000);
+  if (totalMinutes < 60) return `${totalMinutes}m 后重置`;
+  const hours = Math.floor(totalMinutes / 60);
+  const mins = totalMinutes % 60;
+  if (hours < 24) return mins ? `${hours}h ${mins}m 后重置` : `${hours}h 后重置`;
+  const days = Math.floor(hours / 24);
+  const remHours = hours % 24;
+  return remHours ? `${days}天 ${remHours}h 后重置` : `${days}天后重置`;
+}
+
+export function formatEngineSummaryLine(status?: CockpitEngineStatus): string {
+  if (!status) return '';
+  const base = `${engineLabel(status.engine)} · ${status.routeLabel}`;
+  if (status.lastRuntimeAlert) return `${base}（告警：${status.lastRuntimeAlert.summary}）`;
+  if (status.quotaState === 'available' && status.quota?.windows.length) {
+    const first = status.quota.windows[0];
+    return `${base}（${first.label} 已用 ${first.usedPercent}%）`;
+  }
+  if (status.modelCount > 0) return `${base}（${status.modelCount} 个模型）`;
+  return base;
+}
 
 const SESSION_MODEL_PATTERN = /^[^\s\x00-\x1f\x7f]{1,160}$/;
 export function isValidSessionModelDraft(raw: string): boolean {

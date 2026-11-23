@@ -1,19 +1,25 @@
 /**
- * 本机驾驶舱按 CLI 引擎维护的会话模型目录、校验与轻量离线探测缓存。
+ * 本机驾驶舱按 CLI 引擎维护的会话模型目录、思考强度元信息、账号/中转/额度状态与自动刷新缓存。
  * 只服务本机执行器（executor: local），不触及工厂模式与远端 Worker 的模型配置与计费契约。
  */
 import { spawn } from 'node:child_process';
-import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, renameSync, statSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { dirname, join } from 'node:path';
 
 export type SessionModelEngine = 'claude-code' | 'codex' | 'agy';
 export type SessionModelOptionSource = 'default' | 'config' | 'cli' | 'builtin';
 
+export type CockpitEngineRouteKind = 'official' | 'relay' | 'api-key' | 'unknown';
+export type CockpitEngineQuotaState = 'available' | 'unsupported' | 'relay' | 'unavailable';
+export type CockpitEngineAlertCode = 'auth_expired' | 'rate_limited' | 'quota_exceeded' | 'provider_error';
+
 export interface SessionModelOption {
   value: string;
   label: string;
   source: SessionModelOptionSource;
+  supportedEfforts?: string[];
+  defaultEffort?: string;
 }
 
 export interface AgentModelCatalog {
@@ -23,10 +29,62 @@ export interface AgentModelCatalog {
   probedAt?: string;
 }
 
-export interface CatalogEngineEntry {
-  options: Array<{ value: string; label: string }>;
-  detectedDefault?: string;
+export interface CockpitQuotaWindow {
+  label: string;
+  windowMinutes?: number;
+  usedPercent: number;
+  resetsAt?: string;
+}
+
+export interface CockpitEngineQuota {
+  windows: CockpitQuotaWindow[];
+  ordinaryUsageAllowed?: boolean;
+  spendControlReached?: boolean;
+  creditsSummary?: string;
+}
+
+export interface CockpitEngineAlert {
+  code: CockpitEngineAlertCode;
+  summary: string;
+  at: string;
+}
+
+export interface CockpitEngineStatus {
+  engine: SessionModelEngine;
+  version?: string;
+  routeKind: CockpitEngineRouteKind;
+  routeLabel: string;
+  accountLabel?: string;
+  quotaState: CockpitEngineQuotaState;
+  quota?: CockpitEngineQuota;
+  modelCount: number;
+  lastRuntimeAlert?: CockpitEngineAlert;
   probedAt?: string;
+  refreshing?: boolean;
+  stale?: boolean;
+  error?: string;
+}
+
+export interface CatalogModelItem {
+  value: string;
+  label: string;
+  supportedEfforts?: string[];
+  defaultEffort?: string;
+}
+
+export interface CatalogEngineEntry {
+  options: CatalogModelItem[];
+  detectedDefault?: string;
+  defaultSupportedEfforts?: string[];
+  defaultEffort?: string;
+  probedAt?: string;
+  version?: string;
+  routeKind?: CockpitEngineRouteKind;
+  routeLabel?: string;
+  accountLabel?: string;
+  quotaState?: CockpitEngineQuotaState;
+  quota?: CockpitEngineQuota;
+  error?: string;
 }
 
 type PersistedCatalog = Partial<Record<SessionModelEngine, CatalogEngineEntry>>;
@@ -36,6 +94,16 @@ export const SESSION_MODEL_PATTERN = /^[^\s\x00-\x1f\x7f]{1,160}$/;
 
 const PROBE_TIMEOUT_MS = 8_000;
 const CATALOG_FILE = 'local-model-catalog.json';
+const DEFAULT_PERIODIC_REFRESH_MS = 12 * 60_000;
+const DEFAULT_WATCH_INTERVAL_MS = 3_000;
+const DEFAULT_WATCH_DEBOUNCE_MS = 2_500;
+const STALE_THRESHOLD_MS = 30 * 60_000;
+
+export const CANONICAL_EFFORT_ORDER = ['low', 'medium', 'high', 'xhigh', 'max', 'ultra'] as const;
+const EFFORT_RANK = new Map<string, number>(CANONICAL_EFFORT_ORDER.map((level, index) => [level, index]));
+const AGY_EFFORT_SUFFIX = /^(.+)-(low|medium|high|xhigh|max|ultra)$/i;
+const AGY_LABEL_EFFORT_SUFFIX = /\s*\((low|medium|high|xhigh|max|ultra)\)\s*$/i;
+const ANSI_ESCAPE_RE = /\x1b\[[0-9;?]*[ -/]*[@-~]/g;
 
 export function isSessionModelEngine(engine: string): engine is SessionModelEngine {
   return engine === 'claude-code' || engine === 'codex' || engine === 'agy';
@@ -44,6 +112,43 @@ export function isSessionModelEngine(engine: string): engine is SessionModelEngi
 export function normalizeRequestedModel(model?: string | null): string {
   const trimmed = typeof model === 'string' ? model.trim() : '';
   return !trimmed || trimmed === 'default' ? 'default' : trimmed;
+}
+
+export function normalizeEffortLevels(raw: unknown): string[] | undefined {
+  if (!Array.isArray(raw)) return undefined;
+  const seen = new Set<string>();
+  const levels: string[] = [];
+  for (const item of raw) {
+    const val = typeof item === 'string'
+      ? item.trim().toLowerCase()
+      : item && typeof item === 'object' && typeof (item as { reasoningEffort?: unknown }).reasoningEffort === 'string'
+        ? (item as { reasoningEffort: string }).reasoningEffort.trim().toLowerCase()
+        : item && typeof item === 'object' && typeof (item as { effort?: unknown }).effort === 'string'
+          ? (item as { effort: string }).effort.trim().toLowerCase()
+          : '';
+    if (!val || seen.has(val)) continue;
+    seen.add(val);
+    levels.push(val);
+  }
+  if (!levels.length) return undefined;
+  levels.sort((a, b) => {
+    const ra = EFFORT_RANK.get(a);
+    const rb = EFFORT_RANK.get(b);
+    if (ra !== undefined && rb !== undefined) return ra - rb;
+    if (ra !== undefined) return -1;
+    if (rb !== undefined) return 1;
+    return a.localeCompare(b);
+  });
+  return levels;
+}
+
+function pickDefaultEffort(levels?: readonly string[], preferred?: string): string | undefined {
+  if (!levels?.length) return undefined;
+  const norm = preferred?.trim().toLowerCase();
+  if (norm && levels.includes(norm)) return norm;
+  if (levels.includes('high')) return 'high';
+  if (levels.includes('medium')) return 'medium';
+  return levels[0];
 }
 
 export function validateSessionModel(engine: string, model: string, knownAgyValues?: readonly string[]): string {
@@ -59,6 +164,55 @@ export function validateSessionModel(engine: string, model: string, knownAgyValu
     throw new Error(`agy ACP 当前不支持模型 ${trimmed}（可选：${knownAgyValues.join('、')}）`);
   }
   return trimmed;
+}
+
+export function maskEmail(raw?: string | null): string | undefined {
+  if (typeof raw !== 'string') return undefined;
+  const trimmed = raw.trim();
+  const at = trimmed.indexOf('@');
+  if (at <= 0 || at >= trimmed.length - 1) return undefined;
+  const local = trimmed.slice(0, at);
+  const domain = trimmed.slice(at + 1);
+  return `${local[0]}***@${domain}`;
+}
+
+export function extractSafeHost(rawUrl?: string | null): string | undefined {
+  if (typeof rawUrl !== 'string') return undefined;
+  const trimmed = rawUrl.trim();
+  if (!trimmed) return undefined;
+  try {
+    const url = new URL(/^https?:\/\//i.test(trimmed) ? trimmed : `https://${trimmed}`);
+    return url.hostname || undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+export function redactAlertSummary(raw: string): string {
+  const cleaned = raw
+    .replace(/\s+/g, ' ')
+    .replace(/Bearer\s+[A-Za-z0-9._~+/=-]+/gi, 'Bearer ***')
+    .replace(/\b(?:sk|rk|pk|ak|ghp|gho|glpat|AIza)[A-Za-z0-9_-]{8,}\b/g, '***')
+    .replace(/((?:api[_-]?key|token|secret|password|authorization)\s*[:=]\s*)(["']?)[^\s"',;}{]+(\2)/gi, '$1$2***$3')
+    .trim();
+  return cleaned.length > 160 ? `${cleaned.slice(0, 159)}…` : cleaned;
+}
+
+export function classifyRuntimeAlert(rawText?: string | null): { code: CockpitEngineAlertCode; summary: string } | undefined {
+  if (typeof rawText !== 'string' || !rawText.trim()) return undefined;
+  const text = rawText.trim();
+  const lower = text.toLowerCase();
+  if (/\b(401|403)\b/.test(lower)
+    || /api[_ -]?key[_ -]?expired|invalid[_ -]?api[_ -]?key|authentication[_ -]?error|unauthorized|token[_ -]?expired|oauth.*expired|forbidden/.test(lower)) {
+    return { code: 'auth_expired', summary: redactAlertSummary(text) };
+  }
+  if (/insufficient[_ -]?quota|quota[_ -]?exceeded|billing|credit balance|spend[_ -]?limit|usage[_ -]?limit/.test(lower)) {
+    return { code: 'quota_exceeded', summary: redactAlertSummary(text) };
+  }
+  if (/\b429\b/.test(lower) || /rate[_ -]?limit|too many requests/.test(lower)) {
+    return { code: 'rate_limited', summary: redactAlertSummary(text) };
+  }
+  return undefined;
 }
 
 export function builtinModelsForEngine(engine: SessionModelEngine): SessionModelOption[] {
@@ -79,79 +233,326 @@ export function builtinModelsForEngine(engine: SessionModelEngine): SessionModel
   return [];
 }
 
-/** 只读读取本机 ~/.claude/settings.json 的默认 model 字段 */
-export function readClaudeConfiguredDefault(env: NodeJS.ProcessEnv = process.env): string | undefined {
+function readClaudeSettingsJson(env: NodeJS.ProcessEnv = process.env): Record<string, unknown> | undefined {
   const home = env.CLAUDE_CONFIG_DIR || join(env.HOME || homedir(), '.claude');
   const file = join(home, 'settings.json');
   try {
-    const parsed = JSON.parse(readFileSync(file, 'utf8')) as { model?: unknown };
-    if (typeof parsed.model === 'string' && parsed.model.trim() && parsed.model.trim() !== 'default') {
-      return parsed.model.trim();
+    const parsed = JSON.parse(readFileSync(file, 'utf8'));
+    return parsed && typeof parsed === 'object' ? parsed as Record<string, unknown> : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+/** 只读读取本机 ~/.claude/settings.json 的默认 model 字段 */
+export function readClaudeConfiguredDefault(env: NodeJS.ProcessEnv = process.env): string | undefined {
+  const parsed = readClaudeSettingsJson(env);
+  if (typeof parsed?.model === 'string' && parsed.model.trim() && parsed.model.trim() !== 'default') {
+    return parsed.model.trim();
+  }
+  return undefined;
+}
+
+export function readClaudeBaseUrlHost(env: NodeJS.ProcessEnv = process.env): string | undefined {
+  const fromEnv = env.ANTHROPIC_BASE_URL || env.CLAUDE_CODE_BASE_URL;
+  if (fromEnv) return extractSafeHost(fromEnv);
+  const parsed = readClaudeSettingsJson(env);
+  const settingsEnv = parsed?.env && typeof parsed.env === 'object' ? parsed.env as Record<string, unknown> : undefined;
+  const fromSettings = typeof settingsEnv?.ANTHROPIC_BASE_URL === 'string'
+    ? settingsEnv.ANTHROPIC_BASE_URL
+    : typeof parsed?.apiBaseUrl === 'string'
+      ? parsed.apiBaseUrl
+      : undefined;
+  return extractSafeHost(fromSettings);
+}
+
+function readCodexTopLevelConfig(env: NodeJS.ProcessEnv = process.env): { model?: string; modelProvider?: string; baseUrl?: string } {
+  const home = env.CODEX_HOME || join(env.HOME || homedir(), '.codex');
+  const file = join(home, 'config.toml');
+  const result: { model?: string; modelProvider?: string; baseUrl?: string } = {};
+  try {
+    const lines = readFileSync(file, 'utf8').split(/\r?\n/);
+    let section = '';
+    for (const raw of lines) {
+      const stripped = raw.replace(/#.*$/, '').trim();
+      if (!stripped) continue;
+      const sectionMatch = /^\[([^\]]+)\]$/.exec(stripped);
+      if (sectionMatch) {
+        section = sectionMatch[1].trim();
+        continue;
+      }
+      if (!section) {
+        const modelMatch = /^model\s*=\s*(?:"([^"]+)"|'([^']+)')\s*$/.exec(stripped);
+        if (modelMatch) {
+          const val = (modelMatch[1] ?? modelMatch[2])?.trim();
+          if (val && val !== 'default') result.model = val;
+        }
+        const providerMatch = /^model_provider\s*=\s*(?:"([^"]+)"|'([^']+)')\s*$/.exec(stripped);
+        if (providerMatch) {
+          const val = (providerMatch[1] ?? providerMatch[2])?.trim();
+          if (val) result.modelProvider = val;
+        }
+      } else if (result.modelProvider && section === `model_providers.${result.modelProvider}`) {
+        const baseMatch = /^base_url\s*=\s*(?:"([^"]+)"|'([^']+)')\s*$/.exec(stripped);
+        if (baseMatch) {
+          const val = (baseMatch[1] ?? baseMatch[2])?.trim();
+          if (val) result.baseUrl = val;
+        }
+      }
     }
   } catch { /* ignore absent or unreadable user config */ }
-  return undefined;
+  return result;
 }
 
 /** 轻量读取 ~/.codex/config.toml 顶层 model = "..."（仅看首个 [section] 之前的顶层键） */
 export function readCodexConfiguredDefault(env: NodeJS.ProcessEnv = process.env): string | undefined {
-  const home = env.CODEX_HOME || join(env.HOME || homedir(), '.codex');
-  const file = join(home, 'config.toml');
-  try {
-    const lines = readFileSync(file, 'utf8').split(/\r?\n/);
-    for (const raw of lines) {
-      const stripped = raw.replace(/#.*$/, '').trim();
-      if (!stripped) continue;
-      if (stripped.startsWith('[')) break;
-      const match = /^model\s*=\s*(?:"([^"]+)"|'([^']+)')\s*$/.exec(stripped);
-      const value = (match?.[1] ?? match?.[2])?.trim();
-      if (value && value !== 'default') return value;
-    }
-  } catch { /* ignore absent or unreadable user config */ }
-  return undefined;
+  return readCodexTopLevelConfig(env).model;
 }
 
-export function parseClaudeModelsPayload(models: unknown): { options: Array<{ value: string; label: string }>; detectedDefault?: string } {
+export function parseClaudeModelsPayload(models: unknown): {
+  options: CatalogModelItem[];
+  detectedDefault?: string;
+  defaultSupportedEfforts?: string[];
+  defaultEffort?: string;
+  relayPrefix?: string;
+} {
   if (!Array.isArray(models)) return { options: [] };
-  const options: Array<{ value: string; label: string }> = [];
+  const options: CatalogModelItem[] = [];
   let detectedDefault: string | undefined;
+  let defaultSupportedEfforts: string[] | undefined;
+  let defaultEffort: string | undefined;
+  let relayPrefix: string | undefined;
   for (const item of models) {
     if (!item || typeof item !== 'object') continue;
-    const candidate = item as { value?: unknown; displayName?: unknown; name?: unknown; resolvedModel?: unknown };
+    const candidate = item as {
+      value?: unknown; displayName?: unknown; name?: unknown; resolvedModel?: unknown;
+      description?: unknown; supportsEffort?: unknown; supportedEffortLevels?: unknown;
+    };
     const value = typeof candidate.value === 'string' ? candidate.value.trim() : '';
     const resolved = typeof candidate.resolvedModel === 'string' ? candidate.resolvedModel.trim() : '';
     const display = typeof candidate.displayName === 'string' ? candidate.displayName.trim()
       : typeof candidate.name === 'string' ? candidate.name.trim() : '';
+    const description = typeof candidate.description === 'string' ? candidate.description.trim() : '';
+    const supportedEfforts = candidate.supportsEffort === false ? undefined : normalizeEffortLevels(candidate.supportedEffortLevels);
+    const pickedDefaultEffort = pickDefaultEffort(supportedEfforts);
     if (!value) continue;
+    if (!relayPrefix) {
+      const prefixSource = resolved || value;
+      const slash = prefixSource.indexOf('/');
+      if (slash > 0) {
+        const prefix = prefixSource.slice(0, slash).trim();
+        if (prefix && prefix !== 'auto' && prefix !== 'anthropic') relayPrefix = prefix;
+      } else if (/\bvia\s+([a-z0-9._-]+)/i.test(description)) {
+        relayPrefix = /\bvia\s+([a-z0-9._-]+)/i.exec(description)?.[1];
+      }
+    }
     if (value === 'default') {
       if (resolved && resolved !== 'default') detectedDefault = resolved;
+      if (supportedEfforts?.length) {
+        defaultSupportedEfforts = supportedEfforts;
+        defaultEffort = pickedDefaultEffort;
+      }
       continue;
     }
     const label = display && resolved && !display.toLowerCase().includes(resolved.toLowerCase())
       ? `${display} (${resolved})`
       : display || resolved || value;
-    options.push({ value, label });
+    options.push({
+      value,
+      label,
+      ...(supportedEfforts?.length ? { supportedEfforts, ...(pickedDefaultEffort ? { defaultEffort: pickedDefaultEffort } : {}) } : {}),
+    });
   }
-  return { options, ...(detectedDefault ? { detectedDefault } : {}) };
+  return {
+    options,
+    ...(detectedDefault ? { detectedDefault } : {}),
+    ...(defaultSupportedEfforts ? { defaultSupportedEfforts } : {}),
+    ...(defaultEffort ? { defaultEffort } : {}),
+    ...(relayPrefix ? { relayPrefix } : {}),
+  };
 }
 
-export function parseCodexModelsPayload(data: unknown): { options: Array<{ value: string; label: string }>; detectedDefault?: string } {
+export function parseCodexModelsPayload(data: unknown): {
+  options: CatalogModelItem[];
+  detectedDefault?: string;
+  defaultSupportedEfforts?: string[];
+  defaultEffort?: string;
+} {
   if (!Array.isArray(data)) return { options: [] };
-  const options: Array<{ value: string; label: string }> = [];
+  const options: CatalogModelItem[] = [];
   let detectedDefault: string | undefined;
+  let defaultSupportedEfforts: string[] | undefined;
+  let defaultEffort: string | undefined;
   for (const item of data) {
     if (!item || typeof item !== 'object') continue;
-    const candidate = item as { id?: unknown; model?: unknown; displayName?: unknown; hidden?: unknown; isDefault?: unknown };
+    const candidate = item as {
+      id?: unknown; model?: unknown; displayName?: unknown; hidden?: unknown; isDefault?: unknown;
+      supportedReasoningEfforts?: unknown; defaultReasoningEffort?: unknown;
+    };
     if (candidate.hidden === true) continue;
     const value = (typeof candidate.model === 'string' && candidate.model.trim())
       || (typeof candidate.id === 'string' && candidate.id.trim())
       || '';
     if (!value) continue;
-    if (candidate.isDefault === true && !detectedDefault) detectedDefault = value;
+    const supportedEfforts = normalizeEffortLevels(candidate.supportedReasoningEfforts);
+    const rawDefault = typeof candidate.defaultReasoningEffort === 'string' ? candidate.defaultReasoningEffort.trim().toLowerCase() : undefined;
+    const pickedDefaultEffort = pickDefaultEffort(supportedEfforts, rawDefault);
+    if (candidate.isDefault === true && !detectedDefault) {
+      detectedDefault = value;
+      if (supportedEfforts?.length) {
+        defaultSupportedEfforts = supportedEfforts;
+        defaultEffort = pickedDefaultEffort;
+      }
+    }
     const display = typeof candidate.displayName === 'string' ? candidate.displayName.trim() : '';
     const label = display && display.toLowerCase() !== value.toLowerCase() ? `${display} (${value})` : display || value;
-    options.push({ value, label });
+    options.push({
+      value,
+      label,
+      ...(supportedEfforts?.length ? { supportedEfforts, ...(pickedDefaultEffort ? { defaultEffort: pickedDefaultEffort } : {}) } : {}),
+    });
   }
-  return { options, ...(detectedDefault ? { detectedDefault } : {}) };
+  return {
+    options,
+    ...(detectedDefault ? { detectedDefault } : {}),
+    ...(defaultSupportedEfforts ? { defaultSupportedEfforts } : {}),
+    ...(defaultEffort ? { defaultEffort } : {}),
+  };
+}
+
+/**
+ * 解析 `agy models` 输出：
+ * - 多档位同前缀（如 gemini-4-neon-{high,xhigh,medium,low}）归并为基础模型 id，提取有序 supportedEfforts 与首行默认档；
+ * - 单档带后缀（如 gpt-oss-120b-medium）保留原 id（与 agy acp configOptions 一致），记录单档 supportedEfforts；
+ * - 无后缀模型（如 gemini-pro-orchestrator）直接保留。
+ */
+export function parseAgyModelsOutput(rawOutput: string): {
+  options: CatalogModelItem[];
+  detectedDefault?: string;
+  defaultSupportedEfforts?: string[];
+  defaultEffort?: string;
+} {
+  const cleaned = rawOutput.replace(ANSI_ESCAPE_RE, '');
+  const rawRows: Array<{ id: string; label: string }> = [];
+  const seenRowIds = new Set<string>();
+  for (const rawLine of cleaned.split(/\r?\n/)) {
+    const segments = rawLine.split('\r');
+    const line = (segments[segments.length - 1] ?? '').trim();
+    if (!line || /fetching available models/i.test(line)) continue;
+    const match = /^([a-zA-Z0-9._:/-]+)(?:\t+|\s{2,})(.+)$/.exec(line);
+    if (!match) continue;
+    const id = match[1].trim();
+    const label = match[2].trim();
+    if (!id || seenRowIds.has(id)) continue;
+    seenRowIds.add(id);
+    rawRows.push({ id, label });
+  }
+  if (!rawRows.length) return { options: [] };
+
+  // 统计同一基础前缀对应的档位数，只有 >=2 档才按基础前缀合并
+  const groupCounts = new Map<string, number>();
+  for (const row of rawRows) {
+    const m = AGY_EFFORT_SUFFIX.exec(row.id);
+    if (m) groupCounts.set(m[1], (groupCounts.get(m[1]) ?? 0) + 1);
+  }
+
+  const orderedKeys: string[] = [];
+  const groups = new Map<string, { value: string; label: string; efforts: string[]; firstEffort?: string }>();
+  for (const row of rawRows) {
+    const m = AGY_EFFORT_SUFFIX.exec(row.id);
+    if (m && (groupCounts.get(m[1]) ?? 0) >= 2) {
+      const baseId = m[1];
+      const effort = m[2].toLowerCase();
+      const baseLabel = row.label.replace(AGY_LABEL_EFFORT_SUFFIX, '').trim() || baseId;
+      let group = groups.get(baseId);
+      if (!group) {
+        group = { value: baseId, label: baseLabel, efforts: [], firstEffort: effort };
+        groups.set(baseId, group);
+        orderedKeys.push(baseId);
+      }
+      if (!group.efforts.includes(effort)) group.efforts.push(effort);
+    } else {
+      const singleEffort = m ? m[2].toLowerCase() : undefined;
+      const singleLabel = m ? row.label.replace(AGY_LABEL_EFFORT_SUFFIX, '').trim() || row.label : row.label;
+      if (!groups.has(row.id)) {
+        groups.set(row.id, {
+          value: row.id,
+          label: singleLabel,
+          efforts: singleEffort ? [singleEffort] : [],
+          ...(singleEffort ? { firstEffort: singleEffort } : {}),
+        });
+        orderedKeys.push(row.id);
+      }
+    }
+  }
+
+  const options: CatalogModelItem[] = orderedKeys.map(key => {
+    const group = groups.get(key)!;
+    const supportedEfforts = normalizeEffortLevels(group.efforts);
+    const defaultEffort = pickDefaultEffort(supportedEfforts, group.firstEffort);
+    return {
+      value: group.value,
+      label: group.label,
+      ...(supportedEfforts?.length ? { supportedEfforts, ...(defaultEffort ? { defaultEffort } : {}) } : {}),
+    };
+  });
+  const first = options[0];
+  return {
+    options,
+    ...(first ? { detectedDefault: first.value } : {}),
+    ...(first?.supportedEfforts ? { defaultSupportedEfforts: first.supportedEfforts } : {}),
+    ...(first?.defaultEffort ? { defaultEffort: first.defaultEffort } : {}),
+  };
+}
+
+/** 解析 Codex account/rateLimits/read 或 account/rateLimits/updated 载荷 */
+export function parseCodexRateLimits(raw: unknown): CockpitEngineQuota | undefined {
+  if (!raw || typeof raw !== 'object') return undefined;
+  const obj = raw as Record<string, unknown>;
+  const root = (obj.rateLimits && typeof obj.rateLimits === 'object' ? obj.rateLimits : obj) as Record<string, unknown>;
+  const windows: CockpitQuotaWindow[] = [];
+  const pushWindow = (entry: unknown, fallbackLabel: string) => {
+    if (!entry || typeof entry !== 'object') return;
+    const w = entry as { usedPercent?: unknown; windowDurationMins?: unknown; resetsAt?: unknown };
+    if (typeof w.usedPercent !== 'number' || !Number.isFinite(w.usedPercent)) return;
+    const mins = typeof w.windowDurationMins === 'number' && Number.isFinite(w.windowDurationMins) ? w.windowDurationMins : undefined;
+    const label = mins === 300 ? '5h' : mins === 10080 ? '7d' : mins ? (mins >= 1440 && mins % 1440 === 0 ? `${mins / 1440}d` : mins >= 60 && mins % 60 === 0 ? `${mins / 60}h` : `${mins}m`) : fallbackLabel;
+    let resetsAt: string | undefined;
+    if (typeof w.resetsAt === 'number' && Number.isFinite(w.resetsAt) && w.resetsAt > 0) {
+      const ms = w.resetsAt > 1e12 ? w.resetsAt : w.resetsAt * 1000;
+      resetsAt = new Date(ms).toISOString();
+    } else if (typeof w.resetsAt === 'string' && w.resetsAt.trim()) {
+      const parsed = Date.parse(w.resetsAt);
+      if (!Number.isNaN(parsed)) resetsAt = new Date(parsed).toISOString();
+    }
+    windows.push({
+      label,
+      ...(mins !== undefined ? { windowMinutes: mins } : {}),
+      usedPercent: Math.max(0, Math.min(100, Math.round(w.usedPercent))),
+      ...(resetsAt ? { resetsAt } : {}),
+    });
+  };
+  pushWindow(root.primary, '5h');
+  pushWindow(root.secondary, '7d');
+  const credits = root.credits && typeof root.credits === 'object'
+    ? root.credits as { hasCredits?: unknown; unlimited?: unknown; balance?: unknown }
+    : undefined;
+  let creditsSummary: string | undefined;
+  if (credits?.unlimited === true) creditsSummary = 'Credits 无上限';
+  else if (credits?.hasCredits === true && credits.balance !== undefined && credits.balance !== null) {
+    creditsSummary = `Credits 余额 ${String(credits.balance)}`;
+  }
+  const ordinaryUsageAllowed = typeof obj.ordinaryUsageAllowed === 'boolean' ? obj.ordinaryUsageAllowed : undefined;
+  const spendControlReached = typeof obj.spendControlReached === 'boolean' ? obj.spendControlReached : undefined;
+  if (!windows.length && !creditsSummary && ordinaryUsageAllowed === undefined && spendControlReached === undefined) {
+    return undefined;
+  }
+  return {
+    windows,
+    ...(ordinaryUsageAllowed !== undefined ? { ordinaryUsageAllowed } : {}),
+    ...(spendControlReached !== undefined ? { spendControlReached } : {}),
+    ...(creditsSummary ? { creditsSummary } : {}),
+  };
 }
 
 /** 解析 ACP session/new / session/load / config_option_update 中的 configOptions 数组 */
@@ -205,31 +606,49 @@ export function mergeAgentModelCatalog(params: {
       ? readCodexConfiguredDefault(env)
       : undefined;
   const effectiveDefaultHint = configuredHint ?? params.cliEntry?.detectedDefault;
+  const matchedDefaultCli = effectiveDefaultHint
+    ? params.cliEntry?.options.find(item => item.value === effectiveDefaultHint)
+    : undefined;
+  const defaultEfforts = params.cliEntry?.defaultSupportedEfforts ?? matchedDefaultCli?.supportedEfforts;
+  const defaultEffort = params.cliEntry?.defaultEffort ?? matchedDefaultCli?.defaultEffort;
   const seen = new Set<string>(['default']);
   const options: SessionModelOption[] = [{
     value: 'default',
     label: effectiveDefaultHint ? `跟随 CLI 默认（当前 ${effectiveDefaultHint}）` : '跟随 CLI 默认',
     source: 'default',
+    ...(defaultEfforts?.length ? { supportedEfforts: defaultEfforts, ...(defaultEffort ? { defaultEffort } : {}) } : {}),
   }];
-  const pushOption = (value: string, label: string, source: SessionModelOptionSource) => {
-    const clean = value.trim();
+  const pushOption = (item: { value: string; label: string; source: SessionModelOptionSource; supportedEfforts?: string[]; defaultEffort?: string }) => {
+    const clean = item.value.trim();
     if (!clean || seen.has(clean)) return;
     seen.add(clean);
-    options.push({ value: clean, label: label.trim() || clean, source });
+    options.push({
+      value: clean,
+      label: item.label.trim() || clean,
+      source: item.source,
+      ...(item.supportedEfforts?.length ? { supportedEfforts: item.supportedEfforts, ...(item.defaultEffort ? { defaultEffort: item.defaultEffort } : {}) } : {}),
+    });
   };
 
-  if (defaultModel !== 'default') pushOption(defaultModel, defaultModel, 'config');
+  const cliByValue = new Map((params.cliEntry?.options ?? []).map(opt => [opt.value, opt]));
+  if (defaultModel !== 'default') {
+    const meta = cliByValue.get(defaultModel);
+    pushOption({ value: defaultModel, label: meta?.label ?? defaultModel, source: 'config', supportedEfforts: meta?.supportedEfforts, defaultEffort: meta?.defaultEffort });
+  }
   for (const model of params.agentModels ?? []) {
     const clean = model.trim();
-    if (clean && clean !== 'default') pushOption(clean, clean, 'config');
+    if (clean && clean !== 'default') {
+      const meta = cliByValue.get(clean);
+      pushOption({ value: clean, label: meta?.label ?? clean, source: 'config', supportedEfforts: meta?.supportedEfforts, defaultEffort: meta?.defaultEffort });
+    }
   }
   for (const item of params.cliEntry?.options ?? []) {
-    pushOption(item.value, item.label, 'cli');
+    pushOption({ value: item.value, label: item.label, source: 'cli', supportedEfforts: item.supportedEfforts, defaultEffort: item.defaultEffort });
   }
   const useBuiltin = !(params.engine === 'agy' && (params.cliEntry?.options.length ?? 0) > 0);
   if (useBuiltin) {
     for (const item of builtinModelsForEngine(params.engine)) {
-      pushOption(item.value, item.label, 'builtin');
+      pushOption(item);
     }
   }
   return {
@@ -237,6 +656,79 @@ export function mergeAgentModelCatalog(params: {
     options,
     allowCustom: params.engine !== 'agy',
     ...(params.cliEntry?.probedAt ? { probedAt: params.cliEntry.probedAt } : {}),
+  };
+}
+
+function deriveClaudeRoute(params: {
+  env: NodeJS.ProcessEnv;
+  account?: { tokenSource?: unknown; apiProvider?: unknown; email?: unknown };
+  relayPrefix?: string;
+}): { routeKind: CockpitEngineRouteKind; routeLabel: string; accountLabel?: string; quotaState: CockpitEngineQuotaState } {
+  const baseHost = readClaudeBaseUrlHost(params.env);
+  const isCustomHost = Boolean(baseHost && baseHost !== 'api.anthropic.com');
+  const tokenSource = typeof params.account?.tokenSource === 'string' ? params.account.tokenSource : '';
+  const apiProvider = typeof params.account?.apiProvider === 'string' ? params.account.apiProvider : '';
+  const accountLabel = maskEmail(typeof params.account?.email === 'string' ? params.account.email : undefined);
+
+  if (isCustomHost) {
+    const isLoopback = baseHost === '127.0.0.1' || baseHost === 'localhost' || baseHost === '::1';
+    const label = isLoopback && params.relayPrefix ? `中转 · ${params.relayPrefix}` : `中转 · ${baseHost}`;
+    return { routeKind: 'relay', routeLabel: label, ...(accountLabel ? { accountLabel } : {}), quotaState: 'relay' };
+  }
+  if (params.relayPrefix) {
+    return { routeKind: 'relay', routeLabel: `中转 · ${params.relayPrefix}`, ...(accountLabel ? { accountLabel } : {}), quotaState: 'relay' };
+  }
+  if (tokenSource === 'ANTHROPIC_API_KEY' || (Boolean(params.env.ANTHROPIC_API_KEY) && !tokenSource)) {
+    return { routeKind: 'api-key', routeLabel: 'API Key', ...(accountLabel ? { accountLabel } : {}), quotaState: 'relay' };
+  }
+  if (apiProvider && apiProvider !== 'firstParty') {
+    return { routeKind: 'relay', routeLabel: `中转 · ${apiProvider}`, ...(accountLabel ? { accountLabel } : {}), quotaState: 'relay' };
+  }
+  if (tokenSource || apiProvider) {
+    return { routeKind: 'official', routeLabel: 'Claude 官方直连', ...(accountLabel ? { accountLabel } : {}), quotaState: 'unsupported' };
+  }
+  return { routeKind: 'unknown', routeLabel: '未探测到通道', quotaState: 'unavailable' };
+}
+
+function capitalizeWord(raw?: string): string | undefined {
+  if (!raw?.trim()) return undefined;
+  const s = raw.trim();
+  return s[0].toUpperCase() + s.slice(1);
+}
+
+function deriveCodexRoute(params: {
+  env: NodeJS.ProcessEnv;
+  account?: { type?: unknown; email?: unknown; planType?: unknown; workspaceName?: unknown };
+  quota?: CockpitEngineQuota;
+}): { routeKind: CockpitEngineRouteKind; routeLabel: string; accountLabel?: string; quotaState: CockpitEngineQuotaState } {
+  const toml = readCodexTopLevelConfig(params.env);
+  const customHost = extractSafeHost(params.env.OPENAI_BASE_URL || toml.baseUrl);
+  const isCustomHost = Boolean(customHost && customHost !== 'api.openai.com' && customHost !== 'chatgpt.com');
+  const acctType = typeof params.account?.type === 'string' ? params.account.type : '';
+  const maskedEmail = maskEmail(typeof params.account?.email === 'string' ? params.account.email : undefined);
+  const workspace = typeof params.account?.workspaceName === 'string' && params.account.workspaceName.trim() ? params.account.workspaceName.trim() : undefined;
+  const plan = capitalizeWord(typeof params.account?.planType === 'string' ? params.account.planType : undefined);
+
+  if (isCustomHost) {
+    return { routeKind: 'relay', routeLabel: `中转 · ${customHost}`, ...(maskedEmail ? { accountLabel: maskedEmail } : {}), quotaState: 'relay' };
+  }
+  if (acctType === 'apiKey' || (toml.modelProvider && toml.modelProvider !== 'openai')) {
+    const label = toml.modelProvider && toml.modelProvider !== 'openai' ? `中转 · ${toml.modelProvider}` : 'API Key';
+    return { routeKind: toml.modelProvider && toml.modelProvider !== 'openai' ? 'relay' : 'api-key', routeLabel: label, quotaState: 'relay' };
+  }
+  if (acctType === 'chatgpt' || plan) {
+    const accountParts = [maskedEmail, workspace].filter(Boolean);
+    return {
+      routeKind: 'official',
+      routeLabel: plan ? `ChatGPT ${plan}` : 'ChatGPT',
+      ...(accountParts.length ? { accountLabel: accountParts.join(' · ') } : {}),
+      quotaState: params.quota?.windows.length ? 'available' : 'unavailable',
+    };
+  }
+  return {
+    routeKind: 'unknown',
+    routeLabel: '未探测到账号',
+    quotaState: params.quota?.windows.length ? 'available' : 'unavailable',
   };
 }
 
@@ -275,12 +767,38 @@ async function probeClaudeInitialize(command: string[], env: NodeJS.ProcessEnv, 
         buffer = buffer.slice(nl + 1);
         if (!line.startsWith('{')) continue;
         try {
-          const msg = JSON.parse(line) as { type?: string; response?: { request_id?: string; subtype?: string; response?: { models?: unknown } } };
+          const msg = JSON.parse(line) as {
+            type?: string;
+            response?: {
+              request_id?: string;
+              subtype?: string;
+              response?: {
+                models?: unknown;
+                claude_code_version?: unknown;
+                account?: { tokenSource?: unknown; apiProvider?: unknown; email?: unknown };
+              };
+            };
+          };
           if (msg.type === 'control_response' && msg.response?.request_id === 'catalog-init') {
             if (msg.response.subtype !== 'success') { finish(undefined); return; }
-            const parsed = parseClaudeModelsPayload(msg.response.response?.models);
-            finish(parsed.options.length || parsed.detectedDefault
-              ? { options: parsed.options, ...(parsed.detectedDefault ? { detectedDefault: parsed.detectedDefault } : {}), probedAt: new Date().toISOString() }
+            const payload = msg.response.response;
+            const parsed = parseClaudeModelsPayload(payload?.models);
+            const version = typeof payload?.claude_code_version === 'string' && payload.claude_code_version.trim()
+              ? payload.claude_code_version.trim() : undefined;
+            const route = deriveClaudeRoute({ env: childEnv, account: payload?.account, relayPrefix: parsed.relayPrefix });
+            finish(parsed.options.length || parsed.detectedDefault || version
+              ? {
+                options: parsed.options,
+                ...(parsed.detectedDefault ? { detectedDefault: parsed.detectedDefault } : {}),
+                ...(parsed.defaultSupportedEfforts ? { defaultSupportedEfforts: parsed.defaultSupportedEfforts } : {}),
+                ...(parsed.defaultEffort ? { defaultEffort: parsed.defaultEffort } : {}),
+                ...(version ? { version } : {}),
+                routeKind: route.routeKind,
+                routeLabel: route.routeLabel,
+                ...(route.accountLabel ? { accountLabel: route.accountLabel } : {}),
+                quotaState: route.quotaState,
+                probedAt: new Date().toISOString(),
+              }
               : undefined);
             return;
           }
@@ -291,7 +809,7 @@ async function probeClaudeInitialize(command: string[], env: NodeJS.ProcessEnv, 
   });
 }
 
-async function probeCodexModelList(command: string[], env: NodeJS.ProcessEnv, timeoutMs: number): Promise<CatalogEngineEntry | undefined> {
+async function probeCodexStatusAndModels(command: string[], env: NodeJS.ProcessEnv, timeoutMs: number): Promise<CatalogEngineEntry | undefined> {
   return new Promise(resolve => {
     const [bin, ...baseArgs] = command;
     if (!bin) { resolve(undefined); return; }
@@ -300,6 +818,32 @@ async function probeCodexModelList(command: string[], env: NodeJS.ProcessEnv, ti
     try { if (!existsSync(codexHome)) mkdirSync(codexHome, { recursive: true, mode: 0o700 }); } catch {}
     let settled = false;
     let buffer = '';
+    let gotModels = false;
+    let gotAccount = false;
+    let gotRateLimits = false;
+    let parsedModels: ReturnType<typeof parseCodexModelsPayload> = { options: [] };
+    let accountPayload: { type?: unknown; email?: unknown; planType?: unknown; workspaceName?: unknown } | undefined;
+    let quotaPayload: CockpitEngineQuota | undefined;
+    let version: string | undefined;
+
+    const buildEntry = (): CatalogEngineEntry | undefined => {
+      if (!parsedModels.options.length && !parsedModels.detectedDefault && !accountPayload && !quotaPayload) return undefined;
+      const route = deriveCodexRoute({ env: childEnv, account: accountPayload, quota: quotaPayload });
+      return {
+        options: parsedModels.options,
+        ...(parsedModels.detectedDefault ? { detectedDefault: parsedModels.detectedDefault } : {}),
+        ...(parsedModels.defaultSupportedEfforts ? { defaultSupportedEfforts: parsedModels.defaultSupportedEfforts } : {}),
+        ...(parsedModels.defaultEffort ? { defaultEffort: parsedModels.defaultEffort } : {}),
+        ...(version ? { version } : {}),
+        routeKind: route.routeKind,
+        routeLabel: route.routeLabel,
+        ...(route.accountLabel ? { accountLabel: route.accountLabel } : {}),
+        quotaState: route.quotaState,
+        ...(quotaPayload && route.quotaState === 'available' ? { quota: quotaPayload } : {}),
+        probedAt: new Date().toISOString(),
+      };
+    };
+
     const finish = (entry?: CatalogEngineEntry) => {
       if (settled) return;
       settled = true;
@@ -308,13 +852,17 @@ async function probeCodexModelList(command: string[], env: NodeJS.ProcessEnv, ti
       try { child.kill('SIGTERM'); } catch {}
       resolve(entry);
     };
+    const maybeDone = () => {
+      if (gotModels && gotAccount && gotRateLimits) finish(buildEntry());
+    };
+
     let child: ReturnType<typeof spawn>;
     try {
       child = spawn(bin, baseArgs, { env: childEnv, stdio: ['pipe', 'pipe', 'ignore'] });
     } catch { resolve(undefined); return; }
-    const timer = setTimeout(() => finish(undefined), timeoutMs);
-    child.once('error', () => finish(undefined));
-    child.once('close', () => finish(undefined));
+    const timer = setTimeout(() => finish(buildEntry()), timeoutMs);
+    child.once('error', () => finish(buildEntry()));
+    child.once('close', () => finish(buildEntry()));
     child.stdout?.on('data', bytes => {
       buffer += String(bytes);
       let nl;
@@ -323,14 +871,25 @@ async function probeCodexModelList(command: string[], env: NodeJS.ProcessEnv, ti
         buffer = buffer.slice(nl + 1);
         if (!line.startsWith('{')) continue;
         try {
-          const msg = JSON.parse(line) as { id?: number | string; result?: { data?: unknown }; error?: unknown };
-          if (msg.id === 2) {
-            if (msg.error) { finish(undefined); return; }
-            const parsed = parseCodexModelsPayload(msg.result?.data);
-            finish(parsed.options.length || parsed.detectedDefault
-              ? { options: parsed.options, ...(parsed.detectedDefault ? { detectedDefault: parsed.detectedDefault } : {}), probedAt: new Date().toISOString() }
-              : undefined);
-            return;
+          const msg = JSON.parse(line) as { id?: number | string; result?: Record<string, unknown>; error?: unknown };
+          if (msg.id === 1 && !msg.error && msg.result) {
+            const ua = typeof msg.result.userAgent === 'string' ? msg.result.userAgent : '';
+            const verMatch = /\/(\d+\.\d+\.\d+[^\s)]*)/.exec(ua);
+            if (verMatch?.[1]) version = verMatch[1];
+          } else if (msg.id === 2) {
+            gotModels = true;
+            if (!msg.error) parsedModels = parseCodexModelsPayload(msg.result?.data);
+            maybeDone();
+          } else if (msg.id === 3) {
+            gotAccount = true;
+            if (!msg.error && msg.result?.account && typeof msg.result.account === 'object') {
+              accountPayload = msg.result.account as { type?: unknown; email?: unknown; planType?: unknown; workspaceName?: unknown };
+            }
+            maybeDone();
+          } else if (msg.id === 4) {
+            gotRateLimits = true;
+            if (!msg.error && msg.result) quotaPayload = parseCodexRateLimits(msg.result);
+            maybeDone();
           }
         } catch { /* ignore non-JSON line */ }
       }
@@ -338,22 +897,177 @@ async function probeCodexModelList(command: string[], env: NodeJS.ProcessEnv, ti
     child.stdin?.write(`${JSON.stringify({ id: 1, method: 'initialize', params: { clientInfo: { name: 'agent-os-catalog', version: '1.0.0' } } })}\n`);
     child.stdin?.write(`${JSON.stringify({ method: 'initialized' })}\n`);
     child.stdin?.write(`${JSON.stringify({ id: 2, method: 'model/list', params: {} })}\n`);
+    child.stdin?.write(`${JSON.stringify({ id: 3, method: 'account/read', params: { refreshToken: false } })}\n`);
+    child.stdin?.write(`${JSON.stringify({ id: 4, method: 'account/rateLimits/read', params: {} })}\n`);
   });
+}
+
+function agyBaseBinary(command: string[]): { bin: string; prefixArgs: string[] } | undefined {
+  const [bin, ...rest] = command;
+  if (!bin) return undefined;
+  const acpIndex = rest.indexOf('acp');
+  return { bin, prefixArgs: acpIndex >= 0 ? rest.slice(0, acpIndex) : rest };
+}
+
+async function probeAgyModelsCli(command: string[], env: NodeJS.ProcessEnv, timeoutMs: number): Promise<ReturnType<typeof parseAgyModelsOutput> | undefined> {
+  const base = agyBaseBinary(command);
+  if (!base) return undefined;
+  return new Promise(resolve => {
+    let settled = false;
+    let out = '';
+    const finish = (parsed?: ReturnType<typeof parseAgyModelsOutput>) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      try { child.kill('SIGTERM'); } catch {}
+      resolve(parsed);
+    };
+    let child: ReturnType<typeof spawn>;
+    try {
+      child = spawn(base.bin, [...base.prefixArgs, 'models'], { env: { ...process.env, ...env }, stdio: ['ignore', 'pipe', 'ignore'] });
+    } catch { resolve(undefined); return; }
+    const timer = setTimeout(() => finish(undefined), timeoutMs);
+    child.once('error', () => finish(undefined));
+    child.stdout?.on('data', bytes => { out += String(bytes); });
+    child.once('close', code => {
+      if (code !== 0 && !out.trim()) { finish(undefined); return; }
+      const parsed = parseAgyModelsOutput(out);
+      finish(parsed.options.length ? parsed : undefined);
+    });
+  });
+}
+
+/** 仅执行 agy acp initialize → authenticate（不调用 session/new，零空会话污染），获取版本与订阅档位 */
+async function probeAgyAcpAuth(command: string[], env: NodeJS.ProcessEnv, timeoutMs: number): Promise<{ version?: string; tierName?: string } | undefined> {
+  const [bin, ...baseArgs] = command;
+  if (!bin) return undefined;
+  const args = baseArgs.includes('acp') ? baseArgs : [...baseArgs, 'acp'];
+  return new Promise(resolve => {
+    let settled = false;
+    let buffer = '';
+    let version: string | undefined;
+    const finish = (result?: { version?: string; tierName?: string }) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      try { child.stdin?.end(); } catch {}
+      try { child.kill('SIGTERM'); } catch {}
+      resolve(result);
+    };
+    let child: ReturnType<typeof spawn>;
+    try {
+      child = spawn(bin, args, { env: { ...process.env, ...env }, stdio: ['pipe', 'pipe', 'ignore'] });
+    } catch { resolve(undefined); return; }
+    const timer = setTimeout(() => finish(version ? { version } : undefined), timeoutMs);
+    child.once('error', () => finish(version ? { version } : undefined));
+    child.once('close', () => finish(version ? { version } : undefined));
+    child.stdout?.on('data', bytes => {
+      buffer += String(bytes);
+      let nl;
+      while ((nl = buffer.indexOf('\n')) >= 0) {
+        const line = buffer.slice(0, nl).trim();
+        buffer = buffer.slice(nl + 1);
+        if (!line.startsWith('{')) continue;
+        try {
+          const msg = JSON.parse(line) as { id?: number; result?: Record<string, unknown>; error?: unknown };
+          if (msg.id === 1 && !msg.error && msg.result) {
+            const agentInfo = msg.result.agentInfo as { version?: unknown } | undefined;
+            if (typeof agentInfo?.version === 'string' && agentInfo.version.trim()) version = agentInfo.version.trim();
+            const methods = Array.isArray(msg.result.authMethods) ? msg.result.authMethods as Array<{ id?: unknown }> : [];
+            const methodId = typeof methods[0]?.id === 'string' ? methods[0].id : 'oauth-personal';
+            child.stdin?.write(`${JSON.stringify({ jsonrpc: '2.0', id: 2, method: 'authenticate', params: { methodId } })}\n`);
+          } else if (msg.id === 2) {
+            const meta = (msg.result?._meta as { antigravity?: { tier?: { name?: unknown } } } | undefined)?.antigravity;
+            const tierName = typeof meta?.tier?.name === 'string' && meta.tier.name.trim() ? meta.tier.name.trim() : undefined;
+            finish(version || tierName ? { ...(version ? { version } : {}), ...(tierName ? { tierName } : {}) } : undefined);
+            return;
+          }
+        } catch { /* ignore non-JSON line */ }
+      }
+    });
+    child.stdin?.write(`${JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'initialize', params: { protocolVersion: 1, clientCapabilities: {}, clientInfo: { name: 'agent-os-catalog', version: '1.0.0' } } })}\n`);
+  });
+}
+
+async function probeAgyStatusAndModels(command: string[], env: NodeJS.ProcessEnv, timeoutMs: number): Promise<CatalogEngineEntry | undefined> {
+  const [models, auth] = await Promise.all([
+    probeAgyModelsCli(command, env, timeoutMs),
+    probeAgyAcpAuth(command, env, timeoutMs),
+  ]);
+  if (!models && !auth) return undefined;
+  const hasApiKey = Boolean(env.GEMINI_API_KEY && !auth?.tierName);
+  return {
+    options: models?.options ?? [],
+    ...(models?.detectedDefault ? { detectedDefault: models.detectedDefault } : {}),
+    ...(models?.defaultSupportedEfforts ? { defaultSupportedEfforts: models.defaultSupportedEfforts } : {}),
+    ...(models?.defaultEffort ? { defaultEffort: models.defaultEffort } : {}),
+    ...(auth?.version ? { version: auth.version } : {}),
+    routeKind: hasApiKey ? 'api-key' : 'official',
+    routeLabel: auth?.tierName ?? (hasApiKey ? 'Gemini API Key' : 'Antigravity'),
+    quotaState: hasApiKey ? 'relay' : 'unsupported',
+    probedAt: new Date().toISOString(),
+  };
+}
+
+export function watchedFilesForEngine(engine: SessionModelEngine, env: NodeJS.ProcessEnv = process.env): string[] {
+  const home = env.HOME || homedir();
+  if (engine === 'claude-code') {
+    const dir = env.CLAUDE_CONFIG_DIR || join(home, '.claude');
+    return [
+      join(dir, 'settings.json'),
+      join(dir, 'settings.local.json'),
+      join(dir, '.credentials.json'),
+      join(home, '.claude.json'),
+    ];
+  }
+  if (engine === 'codex') {
+    const dir = env.CODEX_HOME || join(home, '.codex');
+    return [join(dir, 'auth.json'), join(dir, 'config.toml')];
+  }
+  return [
+    join(home, '.gemini', 'settings.json'),
+    join(home, '.gemini', 'oauth_creds.json'),
+    join(home, '.gemini', 'antigravity', 'config.json'),
+    join(home, '.config', 'antigravity', 'config.json'),
+  ];
+}
+
+function fileFingerprint(files: readonly string[]): string {
+  return files.map(file => {
+    try {
+      const st = statSync(file);
+      return `${file}:${st.mtimeMs}:${st.size}`;
+    } catch {
+      return `${file}:-`;
+    }
+  }).join('|');
 }
 
 export interface LocalModelCatalogOptions {
   claudeCommand?: string[];
   codexCommand?: string[];
+  agyCommand?: string[];
   env?: NodeJS.ProcessEnv;
   timeoutMs?: number;
   probe?: (engine: SessionModelEngine) => Promise<CatalogEngineEntry | undefined>;
+  periodicRefreshMs?: number;
+  watchIntervalMs?: number;
+  watchDebounceMs?: number;
+  staleThresholdMs?: number;
 }
 
-/** 本机模型目录缓存：<dataDir>/local-model-catalog.json，同步供读接口消费、异步探测与运行时回写。 */
+/** 本机模型目录与引擎状态缓存：<dataDir>/local-model-catalog.json，同步供读接口消费、异步探测、文件变更监听与运行时回写。 */
 export class LocalModelCatalog {
   private readonly file: string;
   private cache: PersistedCatalog = {};
   private readonly inflight = new Map<SessionModelEngine, Promise<void>>();
+  private readonly runtimeAlerts = new Map<SessionModelEngine, CockpitEngineAlert>();
+  private readonly watchedFingerprints = new Map<SessionModelEngine, string>();
+  private readonly debounceTimers = new Map<SessionModelEngine, ReturnType<typeof setTimeout>>();
+  private periodicTimer?: ReturnType<typeof setInterval>;
+  private watchTimer?: ReturnType<typeof setInterval>;
+  private monitoredEngines: SessionModelEngine[] = [];
+  private stopped = false;
 
   constructor(private readonly dataDir: string, private readonly options: LocalModelCatalogOptions = {}) {
     this.file = join(dataDir, CATALOG_FILE);
@@ -388,22 +1102,78 @@ export class LocalModelCatalog {
     });
   }
 
+  engineStatus(engine: SessionModelEngine): CockpitEngineStatus {
+    const entry = this.cache[engine];
+    const alert = this.runtimeAlerts.get(engine);
+    const refreshing = this.inflight.has(engine);
+    const staleThreshold = this.options.staleThresholdMs ?? STALE_THRESHOLD_MS;
+    const probedMs = entry?.probedAt ? Date.parse(entry.probedAt) : Number.NaN;
+    const stale = !entry?.probedAt || Number.isNaN(probedMs) || (Date.now() - probedMs > staleThreshold);
+
+    const env = this.options.env ?? process.env;
+    let fallbackRoute: { routeKind: CockpitEngineRouteKind; routeLabel: string; quotaState: CockpitEngineQuotaState };
+    if (engine === 'claude-code') {
+      const baseHost = readClaudeBaseUrlHost(env);
+      fallbackRoute = baseHost && baseHost !== 'api.anthropic.com'
+        ? { routeKind: 'relay', routeLabel: `中转 · ${baseHost}`, quotaState: 'relay' }
+        : { routeKind: 'unknown', routeLabel: '等待探测', quotaState: 'unavailable' };
+    } else if (engine === 'codex') {
+      const toml = readCodexTopLevelConfig(env);
+      const customHost = extractSafeHost(env.OPENAI_BASE_URL || toml.baseUrl);
+      fallbackRoute = customHost && customHost !== 'api.openai.com'
+        ? { routeKind: 'relay', routeLabel: `中转 · ${customHost}`, quotaState: 'relay' }
+        : { routeKind: 'unknown', routeLabel: '等待探测', quotaState: 'unavailable' };
+    } else {
+      fallbackRoute = { routeKind: 'unknown', routeLabel: '等待探测', quotaState: 'unsupported' };
+    }
+
+    return {
+      engine,
+      ...(entry?.version ? { version: entry.version } : {}),
+      routeKind: entry?.routeKind ?? fallbackRoute.routeKind,
+      routeLabel: entry?.routeLabel ?? fallbackRoute.routeLabel,
+      ...(entry?.accountLabel ? { accountLabel: entry.accountLabel } : {}),
+      quotaState: entry?.quotaState ?? fallbackRoute.quotaState,
+      ...(entry?.quota ? { quota: entry.quota } : {}),
+      modelCount: entry?.options.length ?? 0,
+      ...(alert ? { lastRuntimeAlert: alert } : {}),
+      ...(entry?.probedAt ? { probedAt: entry.probedAt } : {}),
+      ...(refreshing ? { refreshing: true } : {}),
+      ...(stale ? { stale: true } : {}),
+      ...(entry?.error ? { error: entry.error } : {}),
+    };
+  }
+
+  engineStatuses(engines: readonly SessionModelEngine[]): CockpitEngineStatus[] {
+    const unique = [...new Set(engines)];
+    return unique.map(engine => this.engineStatus(engine));
+  }
+
   knownAgyModelValues(): string[] | undefined {
     const entries = this.cache.agy?.options;
     if (!entries?.length) return undefined;
     return entries.map(option => option.value);
   }
 
-  recordRuntimeOptions(engine: SessionModelEngine, options: Array<{ value: string; label?: string; name?: string }>, detectedDefault?: string): void {
-    const normalized = options
-      .map(item => ({
-        value: item.value.trim(),
-        label: (item.label ?? item.name ?? item.value).trim() || item.value.trim(),
-      }))
+  recordRuntimeOptions(engine: SessionModelEngine, options: Array<{ value: string; label?: string; name?: string; supportedEfforts?: string[]; defaultEffort?: string }>, detectedDefault?: string): void {
+    const prev = this.cache[engine];
+    const prevByValue = new Map((prev?.options ?? []).map(item => [item.value, item]));
+    const normalized: CatalogModelItem[] = options
+      .map(item => {
+        const value = item.value.trim();
+        const existing = prevByValue.get(value);
+        const supportedEfforts = item.supportedEfforts ?? existing?.supportedEfforts;
+        const defaultEffort = item.defaultEffort ?? existing?.defaultEffort;
+        return {
+          value,
+          label: (item.label ?? item.name ?? item.value).trim() || value,
+          ...(supportedEfforts?.length ? { supportedEfforts, ...(defaultEffort ? { defaultEffort } : {}) } : {}),
+        };
+      })
       .filter(item => item.value && item.value !== 'default');
     if (!normalized.length && !detectedDefault) return;
-    const prev = this.cache[engine];
     const next: CatalogEngineEntry = {
+      ...prev,
       options: normalized.length ? normalized : prev?.options ?? [],
       ...(detectedDefault ?? prev?.detectedDefault ? { detectedDefault: detectedDefault ?? prev?.detectedDefault } : {}),
       probedAt: new Date().toISOString(),
@@ -416,12 +1186,103 @@ export class LocalModelCatalog {
     this.save();
   }
 
-  async warm(engines: readonly SessionModelEngine[]): Promise<void> {
-    const unique = [...new Set(engines)].filter(engine => engine !== 'agy');
-    await Promise.all(unique.map(engine => this.warmOne(engine)));
+  recordRuntimeAlert(engine: SessionModelEngine, rawError: string): void {
+    const classified = classifyRuntimeAlert(rawError);
+    if (!classified) return;
+    this.runtimeAlerts.set(engine, {
+      code: classified.code,
+      summary: classified.summary,
+      at: new Date().toISOString(),
+    });
   }
 
-  private async warmOne(engine: SessionModelEngine): Promise<void> {
+  recordRuntimeHealthy(engine: SessionModelEngine): void {
+    this.runtimeAlerts.delete(engine);
+  }
+
+  recordCodexRateLimits(rawPayload: unknown): void {
+    const quota = parseCodexRateLimits(rawPayload);
+    if (!quota) return;
+    const prev = this.cache.codex;
+    const next: CatalogEngineEntry = {
+      ...prev,
+      options: prev?.options ?? [],
+      quotaState: prev?.routeKind === 'relay' || prev?.routeKind === 'api-key' ? 'relay' : 'available',
+      quota,
+      probedAt: new Date().toISOString(),
+    };
+    this.cache = { ...this.cache, codex: next };
+    this.save();
+  }
+
+  /** 启动周期巡检与本机凭据/配置文件 mtime 变更监听（防抖触发单引擎重探） */
+  startMonitoring(engines: readonly SessionModelEngine[]): void {
+    const unique = [...new Set(engines)];
+    this.monitoredEngines = unique;
+    this.stopped = false;
+    const env = this.options.env ?? process.env;
+    for (const engine of unique) {
+      this.watchedFingerprints.set(engine, fileFingerprint(watchedFilesForEngine(engine, env)));
+    }
+    if (this.watchTimer) clearInterval(this.watchTimer);
+    if (this.periodicTimer) clearInterval(this.periodicTimer);
+
+    const watchIntervalMs = this.options.watchIntervalMs ?? DEFAULT_WATCH_INTERVAL_MS;
+    const debounceMs = this.options.watchDebounceMs ?? DEFAULT_WATCH_DEBOUNCE_MS;
+    if (watchIntervalMs > 0) {
+      this.watchTimer = setInterval(() => {
+        if (this.stopped) return;
+        for (const engine of this.monitoredEngines) {
+          const nextFp = fileFingerprint(watchedFilesForEngine(engine, env));
+          const prevFp = this.watchedFingerprints.get(engine);
+          if (prevFp !== undefined && nextFp !== prevFp) {
+            this.watchedFingerprints.set(engine, nextFp);
+            const existing = this.debounceTimers.get(engine);
+            if (existing) clearTimeout(existing);
+            const timer = setTimeout(() => {
+              this.debounceTimers.delete(engine);
+              if (!this.stopped) void this.warmOne(engine, true);
+            }, debounceMs);
+            timer.unref?.();
+            this.debounceTimers.set(engine, timer);
+          } else if (prevFp === undefined) {
+            this.watchedFingerprints.set(engine, nextFp);
+          }
+        }
+      }, watchIntervalMs);
+      this.watchTimer.unref?.();
+    }
+
+    const periodicMs = this.options.periodicRefreshMs ?? DEFAULT_PERIODIC_REFRESH_MS;
+    if (periodicMs > 0) {
+      this.periodicTimer = setInterval(() => {
+        if (this.stopped || !this.monitoredEngines.length) return;
+        void this.warm(this.monitoredEngines);
+      }, periodicMs);
+      this.periodicTimer.unref?.();
+    }
+  }
+
+  stop(): void {
+    this.stopped = true;
+    if (this.watchTimer) { clearInterval(this.watchTimer); this.watchTimer = undefined; }
+    if (this.periodicTimer) { clearInterval(this.periodicTimer); this.periodicTimer = undefined; }
+    for (const timer of this.debounceTimers.values()) clearTimeout(timer);
+    this.debounceTimers.clear();
+  }
+
+  async warm(engines: readonly SessionModelEngine[]): Promise<void> {
+    const unique = [...new Set(engines)];
+    await Promise.all(unique.map(engine => this.warmOne(engine, false)));
+  }
+
+  async refresh(engines: readonly SessionModelEngine[]): Promise<CockpitEngineStatus[]> {
+    const unique = [...new Set(engines)];
+    await Promise.all(unique.map(engine => this.warmOne(engine, true)));
+    return this.engineStatuses(unique);
+  }
+
+  private async warmOne(engine: SessionModelEngine, isExplicitRefresh: boolean): Promise<void> {
     if (this.inflight.has(engine)) return this.inflight.get(engine);
     const task = (async () => {
       try {
@@ -435,15 +1296,47 @@ export class LocalModelCatalog {
             ]);
           }
           if (engine === 'claude-code') return probeClaudeInitialize(this.options.claudeCommand ?? ['claude'], env, timeoutMs);
-          if (engine === 'codex') return probeCodexModelList(this.options.codexCommand ?? ['codex', 'app-server'], env, timeoutMs);
+          if (engine === 'codex') return probeCodexStatusAndModels(this.options.codexCommand ?? ['codex', 'app-server'], env, timeoutMs);
+          if (engine === 'agy') return probeAgyStatusAndModels(this.options.agyCommand ?? ['agy', 'acp'], env, timeoutMs);
           return undefined;
         };
         const entry = await run();
-        if (entry && (entry.options.length || entry.detectedDefault)) {
-          this.cache = { ...this.cache, [engine]: entry };
+        if (entry && (entry.options.length || entry.detectedDefault || entry.version || entry.routeLabel)) {
+          const prev = this.cache[engine];
+          const merged: CatalogEngineEntry = {
+            ...prev,
+            ...entry,
+            options: entry.options.length ? entry.options : prev?.options ?? [],
+            probedAt: entry.probedAt ?? new Date().toISOString(),
+          };
+          delete merged.error;
+          this.cache = { ...this.cache, [engine]: merged };
           this.save();
+          if (isExplicitRefresh) this.runtimeAlerts.delete(engine);
+        } else if (isExplicitRefresh) {
+          const prev = this.cache[engine];
+          this.cache = {
+            ...this.cache,
+            [engine]: {
+              options: prev?.options ?? [],
+              ...prev,
+              error: '未探测到 CLI 响应，保留上次可用目录',
+            },
+          };
         }
-      } catch { /* failed probe degrades silently to builtin catalog */ }
+      } catch (err) {
+        if (isExplicitRefresh) {
+          const prev = this.cache[engine];
+          this.cache = {
+            ...this.cache,
+            [engine]: {
+              options: prev?.options ?? [],
+              ...prev,
+              error: redactAlertSummary((err as Error)?.message ?? '探测失败'),
+            },
+          };
+        }
+      }
       finally { this.inflight.delete(engine); }
     })();
     this.inflight.set(engine, task);
