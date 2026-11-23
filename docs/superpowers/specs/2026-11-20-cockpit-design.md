@@ -234,7 +234,12 @@
 - **启动命令按 Agent 可配置**：开源后不能假定装了 magpie。本机 agy 默认 `magpie agy run acp`（有 magpie 时），否则 `agy acp`。
 - **会话进程（第 2 节第 14 条）**：每个会话一个 relay 进程，脱离核心启动（独立进程组），沿用 `docker/worker/agent-os-relay`（76 行，参数是控制目录与 `--` 后的命令，与 Docker 无耦合）。CLI 的 stdout / stderr 重定向到数据目录里这次尝试的日志文件，解析器不变；核心按控制目录写输入、跟随日志文件读输出。这就是 `scripts/probes/pc07/relay/proto.cjs` 已验证的「核心 1 退出、CLI 继续、核心 2 接着发」。核心启动时按 pid + 启动标识（`src/core/process-identity.ts`）核对 relay 是否还活着，不在的标为中断、可用 resume 接着会话；需要补孤儿进程的识别与清理。
 - **会话目录用用户真实的家目录**（`~/.claude`、`~/.codex`、agy 的目录），不像 PC-07 那样按工作项隔离，否则逃生口在别处找不到会话。后果：用户的 hooks、MCP、全局 CLAUDE.md 与订阅登录都会生效（更接近真实工作环境，P3 核实 hooks 的影响）；模型调用不经核心模型代理，所以第一版不计用量。
-- **权限模式（第 2 节第 15 条）**：默认 auto——Claude Code 的 auto 模式，Codex 的 Auto 预设（workspace-write + on-request），agy `--mode auto`。设置里按 Agent 设默认，新建任务时可改，会话中经 Claude Code 的 `set_permission_mode`、Codex 下一轮 `turn/start` 的审批策略、agy 的 `session/set_mode` 切换（后两者在 P1 / P2 核实）。不得使用跳过权限的参数（仓库约定）。
+- **权限模式（第 2 节第 15 条，2026-11-23 统一三档修订）**：仅在 `executor: 'local'` 的本机可信仓库驾驶舱统一提供三档权限（Docker Worker 仍严禁任何跳过权限参数）：
+  1. `default`（逐项询问）：Claude Code `default`、Codex `untrusted + workspace-write`、agy ACP `default`。
+  2. `auto`（自动判断，默认）：Claude Code `auto`、Codex `on-request + workspace-write`、agy ACP `auto`。
+  3. `bypassPermissions`（全量放开，仅限用户显式授权的本机可信仓库）：Claude Code `--allow-dangerously-skip-permissions` + `bypassPermissions`、Codex `never + dangerFullAccess`（下一轮生效）、agy ACP `auto` 配合宿主自动允许 `session/request_permission`（可双向切回）。
+  设置里按 Agent 设默认，新建任务时可改，会话中可切换；审批卡支持一键「允许并自动判断」「允许并全量放开」，切换至 `bypassPermissions` 时自动放行当前挂起审批。
+- **过程折叠与单行命令预览（2026-11-23 修订）**：运行中轮次的 `<details class="session-process">` 默认折叠并在下方显示 1–2 行紧凑实时预览（手动展开时隐藏并保留展开状态）；工具标题与预览行折叠换行、去掉冗余 worktree 路径前缀并单行截断，完整命令与输出仅在展开工具详情时加载。
 - 每个任务一个 worktree 和分支，放在偃师仓库之外的固定目录；结束后不自动删除，由人决定合并或丢弃。
 - **边界明说**：本机执行没有容器隔离、凭证隔离和出口代理，Agent 以用户身份运行；风险控制只靠各 CLI 的审批协议和 worktree 分离。只用于用户自己的可信仓库，不对外宣称为沙箱。
 

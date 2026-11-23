@@ -15,7 +15,8 @@ import { ProjectPlanInputSchema } from './project-plans.js';
 import { InspectionSuggestionsSchema } from './project-inspection.js';
 import { SetupChangeSchema } from './setup.js';
 import { MODEL_PROVIDERS, UPSTREAM_AUTH_MODES } from './config.js';
-import { COCKPIT_PERMISSION_MODES } from './permission.js';
+import { COCKPIT_PERMISSION_MODES, COCKPIT_SELECTABLE_PERMISSION_MODES } from './permission.js';
+import { SESSION_MODEL_PATTERN } from './session-model.js';
 
 /** 所有错误响应的统一结构 */
 export const ErrorSchema = z.object({ error: z.string() }).meta({ id: 'Error' });
@@ -59,6 +60,8 @@ export const NewWorkItemSchema = z.object({
   agents: z.record(z.string().min(1).max(64), z.string().min(1).max(64)).optional()
     .describe('按阶段能力指定执行 Agent（能力 → Agent id），只对该能力阶段的第一次认领有效；模板中没有的能力不生效'),
   permissionMode: z.enum(COCKPIT_PERMISSION_MODES).optional().describe('本机驾驶舱会话权限模式；可选值按所选引擎决定，缺省沿用所选 Agent 的默认值'),
+  model: z.string().trim().min(1).max(160).regex(SESSION_MODEL_PATTERN, '模型名称不能包含空白或控制字符').optional()
+    .describe('本机驾驶舱会话启动模型（仅 session 模板可用）'),
   machineId: z.string().min(1).max(64).optional()
     .describe('绑定一台远端机器（必须存在、未吊销且允许该项目）：研发等 CLI 阶段只在它上面执行，它离线时任务等待'),
 }).meta({ id: 'NewWorkItem' });
@@ -92,6 +95,7 @@ export const WorkItemSchema = z.object({
   approvedPlanId: z.string().optional().describe('管理员批准的方案（产品产物 id）；研发等后续阶段以这一版为输入'),
   requestedAgents: z.record(z.string(), z.string()).optional().describe('发布时按阶段能力指定的执行 Agent，只用于各阶段的第一次认领'),
   permissionMode: z.enum(COCKPIT_PERMISSION_MODES).optional().describe('本机驾驶舱会话使用的权限模式'),
+  model: z.string().optional().describe('本机驾驶舱会话创建时指定的初始模型'),
   source: z.object({
     kind: z.literal('issue'),
     candidateId: z.string(),
@@ -601,7 +605,26 @@ export const TokenSchema = z.object({ token: z.string() }).meta({ id: 'Token' })
 /** 给执行中的 Agent 补充一条消息（PC-07 第一片） */
 export const StageInputSchema = z.object({ body: z.string().trim().min(1).max(8000) }).strict().meta({ id: 'StageInput' });
 /** 驾驶舱会话运行中切换权限模式；实际可用值由所选引擎决定 */
-export const PermissionModeSchema = z.object({ mode: z.enum(COCKPIT_PERMISSION_MODES) }).strict().meta({ id: 'PermissionMode' });
+export const PermissionModeSchema = z.object({ mode: z.enum(COCKPIT_SELECTABLE_PERMISSION_MODES) }).strict().meta({ id: 'PermissionMode' });
+export const SessionModelOptionSchema = z.object({
+  value: z.string(),
+  label: z.string(),
+  source: z.enum(['default', 'config', 'cli', 'builtin']),
+  isDefault: z.boolean().optional(),
+}).meta({ id: 'SessionModelOption' });
+export const SessionModelStateSchema = z.object({
+  requested: z.string().describe('用户期望或会话记录的模型（缺省 default）'),
+  value: z.string().optional().describe('CLI / ACP 运行时当前生效的模型 ID'),
+  source: z.enum(['claude', 'codex', 'acp']).optional(),
+  options: z.array(SessionModelOptionSchema).optional().describe('运行时探测到的该引擎实时模型列表'),
+  switchable: z.boolean(),
+  pending: z.boolean().optional().describe('新模型请求已发出，正在等待控制面确认或下一轮生效'),
+  appliesNextTurn: z.boolean().optional().describe('Codex 会在下一轮 turn/start 时切换到新模型'),
+  error: z.string().optional(),
+}).meta({ id: 'SessionModelState' });
+export const SessionModelChangeSchema = z.object({
+  model: z.string().trim().min(1).max(160).regex(SESSION_MODEL_PATTERN, '模型名称不能包含空白或控制字符'),
+}).strict().meta({ id: 'SessionModelChange' });
 
 /** 接管的人对一次工具调用的审批（PC-07 第三片）：只允许这一次，或拒绝并说明 */
 export const StageApprovalDecisionSchema = z.object({
@@ -676,7 +699,7 @@ export const SessionHistoryPageSchema = z.object({ stageId: z.string(), attempt:
 export const SessionSchema = z.object({
   stageId: z.string(), attempt: z.number().int(), state: z.enum(['running', 'question', 'review', 'waiting', 'interrupted', 'elsewhere', 'accepted']),
   sessionId: z.string().optional(), worktree: z.string().optional(), branch: z.string().optional(), waitingSince: z.string().optional(), permissionMode: z.enum(COCKPIT_PERMISSION_MODES), canAccept: z.boolean(),
-  model: z.object({ value: z.string(), source: z.literal('acp') }).optional(),
+  model: SessionModelStateSchema.optional(),
   handoff: z.object({ at: z.string(), mode: z.enum(['now', 'wait', 'interrupt']), command: z.string() }).optional(),
   history: SessionHistoryMetaSchema.optional().describe('历史轮次摘要；summary 驾驶舱响应只返回最近一页，旧轮次由 session-history 取回'),
   handoffReady: z.object({ available: z.boolean(), round: z.number().int().optional(), reason: z.string().optional() }).optional(),
@@ -688,7 +711,13 @@ export const SessionSchema = z.object({
 }).meta({ id: 'Session' });
 export const CockpitSchema = z.object({
   available: z.boolean(), reason: z.string().optional(), project: z.object({ id: z.string(), name: z.string() }).optional(),
-  agents: z.array(z.object({ id: z.string(), name: z.string(), engine: z.string(), permissionMode: z.enum(COCKPIT_PERMISSION_MODES).optional() })),
+  agents: z.array(z.object({
+    id: z.string(), name: z.string(), engine: z.string(),
+    permissionMode: z.enum(COCKPIT_PERMISSION_MODES).optional(),
+    defaultModel: z.string().optional(),
+    models: z.array(SessionModelOptionSchema).optional(),
+    allowCustomModel: z.boolean().optional(),
+  })),
   todayInterventions: InterventionCountsSchema,
   items: z.array(z.object({ workItem: WorkItemSchema, stage: StageTaskSchema, session: SessionSchema })),
 }).meta({ id: 'Cockpit' });
@@ -764,6 +793,10 @@ export const TaskEventSchema = z.discriminatedUnion('type', [
   z.object({ seq: z.number().int(), type: z.literal('stage_task.permission_mode'), createdAt: z.string(), payload: z.object({
     workItemId: z.string(), stageId: z.string(), attempt: z.number().int(), from: z.enum(COCKPIT_PERMISSION_MODES), to: z.enum(COCKPIT_PERMISSION_MODES), inputSeq: z.number().int().optional().describe('有即时协议请求时为输入序号；Codex 在下一轮应用模式，无即时请求'), actor: z.string() })
     .describe('驾驶舱会话的权限模式变更；不计入人工介入') }),
+  z.object({ seq: z.number().int(), type: z.literal('stage_task.model'), createdAt: z.string(), payload: z.object({
+    workItemId: z.string(), stageId: z.string(), attempt: z.number().int(), from: z.string().optional(), to: z.string(),
+    inputSeq: z.number().int().optional().describe('有即时协议请求时为输入序号；Codex 在下一轮应用模型，无即时请求'), actor: z.string() })
+    .describe('驾驶舱会话的模型变更；不计入人工介入') }),
   z.object({ seq: z.number().int(), type: z.literal('intervention.recorded'), createdAt: z.string(), payload: z.object({ intervention: InterventionSchema })
     .describe('驾驶舱人工介入记录；可从独立统计表重算') }),
   z.object({ seq: z.number().int(), type: z.literal('policy_action.updated'), createdAt: z.string(), payload: z.object({ action: PolicyActionSchema })
@@ -888,7 +921,7 @@ const SCHEMAS = [
   EscalationSchema, NetworkDenialSchema, EscalationDecisionSchema, GateApprovalSchema, GateDecisionSchema,
   ProductArtifactSchema, ClarificationAnswerSchema, CandidateScoreSchema, IssueCandidateSchema, CandidateDecisionSchema,
   IntakeStateSchema, IntakeReportSchema, ThresholdConfirmSchema, DiffSummarySchema, CleanupTaskSchema,
-  TaskEventSchema, WorkItemEventsSchema, ResetEventSchema, MachineSettingsSchema, MachineSchema, MachinesSchema, JoinCodeSchema, WorkItemArchiveSchema, WorkItemArchiveResultSchema, PermissionModeSchema, InterventionCorrectionSchema, SessionEscapeSchema,
+  TaskEventSchema, WorkItemEventsSchema, ResetEventSchema, MachineSettingsSchema, MachineSchema, MachinesSchema, JoinCodeSchema, WorkItemArchiveSchema, WorkItemArchiveResultSchema, PermissionModeSchema, SessionModelOptionSchema, SessionModelStateSchema, SessionModelChangeSchema, InterventionCorrectionSchema, SessionEscapeSchema,
 ];
 
 /** OpenAPI 引用与常用响应片段的简写 */
@@ -899,7 +932,7 @@ const errors = {
   401: { description: '缺少或无效的管理员令牌', ...json('Error') },
 };
 
-const REQUEST_SCHEMAS = new Set<z.ZodType>([SessionHandoffSchema, StageInputSchema, PermissionModeSchema, StageApprovalDecisionSchema, PolicySetSchema, CoordinationPostSchema, CoordinationCreateSchema,ProjectInspectionSchema,ProjectSuggestionsDecisionSchema,ProjectPlanDecisionSchema, ConnectionDiagnosticsSchema, DiscussionPostSchema, SetupChangeSchema, RepositoryCheckSchema, WorkItemControlSchema, ReleaseReceiptInputSchema, WorkItemInstructionInputSchema, WorkItemInstructionDecisionSchema, WorkItemRelationInputSchema, WorkItemRelationDecisionSchema, WorkItemRelationRemoveSchema, NewWorkItemSchema, EscalationDecisionSchema, GateDecisionSchema, ClarificationAnswerSchema, CandidateDecisionSchema, ThresholdConfirmSchema, MachineSettingsSchema, WorkItemArchiveSchema]);
+const REQUEST_SCHEMAS = new Set<z.ZodType>([SessionHandoffSchema, StageInputSchema, PermissionModeSchema, SessionModelChangeSchema, StageApprovalDecisionSchema, PolicySetSchema, CoordinationPostSchema, CoordinationCreateSchema,ProjectInspectionSchema,ProjectSuggestionsDecisionSchema,ProjectPlanDecisionSchema, ConnectionDiagnosticsSchema, DiscussionPostSchema, SetupChangeSchema, RepositoryCheckSchema, WorkItemControlSchema, ReleaseReceiptInputSchema, WorkItemInstructionInputSchema, WorkItemInstructionDecisionSchema, WorkItemRelationInputSchema, WorkItemRelationDecisionSchema, WorkItemRelationRemoveSchema, NewWorkItemSchema, EscalationDecisionSchema, GateDecisionSchema, ClarificationAnswerSchema, CandidateDecisionSchema, ThresholdConfirmSchema, MachineSettingsSchema, WorkItemArchiveSchema]);
 
 function componentSchemas(): Record<string, unknown> {
   // Requests are described as clients send them (defaults optional), responses as the core returns them.
@@ -1014,6 +1047,9 @@ export function buildOpenApiDocument(version: string): Record<string, unknown> {
       '/api/v1/stages/{id}/permission-mode': { post: { summary: '切换驾驶舱会话的引擎权限模式；Codex 从下一轮生效，不计入人工介入',
         parameters: [{ name: 'id', in: 'path', required: true, schema: { type: 'string' } }, stageAttempt], requestBody: { required: true, ...json('PermissionMode') },
         responses: { 202: { description: '模式切换已写进控制目录' }, ...errors, 409: { description: '会话不能切换模式', ...json('Error') } } } },
+      '/api/v1/stages/{id}/model': { post: { summary: '切换驾驶舱会话的模型；Claude Code 与 agy 立即切换，Codex 从下一轮生效，不计入人工介入',
+        parameters: [{ name: 'id', in: 'path', required: true, schema: { type: 'string' } }, stageAttempt], requestBody: { required: true, ...json('SessionModelChange') },
+        responses: { 202: { description: '模型切换已写进控制目录' }, ...errors, 409: { description: '会话不能切换模型', ...json('Error') } } } },
       '/api/v1/stages/{id}/takeover': { post: { summary: '直接接管这次执行（PC-07 第二片，条件同运行中输入）：之后每一轮结束都等你说话，总管、关系安排与追加要求不再中止它；不按静默超时与时长上限中止，偃师断线也不会自动交还',
         parameters: [{ name: 'id', in: 'path', required: true, schema: { type: 'string' } }, stageAttempt],
         responses: { 200: { description: '已接管（同一个人重复接管返回原来的接管）', ...json('StageTask') }, ...errors, 409: { description: '不能接管，原因见 error', ...json('Error') } } } },

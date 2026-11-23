@@ -179,6 +179,47 @@ test('v49 migration preserves old sessions and persists unique handoff lineage a
   assert.equal(new TaskStore(reopened).getWorkItem('source').permissionMode, 'dontAsk');
 });
 
+test('v50 migration preserves legacy permission modes and accepts bypassPermissions and untrusted', t => {
+  const path = tempDbPath(t); const legacy = new DatabaseSync(path);
+  for (const migration of MIGRATIONS.filter(item => item.version <= 49)) legacy.exec(migration.sql);
+  legacy.exec(`PRAGMA user_version=49;
+    INSERT INTO work_items(id, project_id, template, title, goal, status, created_at, updated_at, permission_mode)
+      VALUES ('legacy-on-request', 'sandbox-a', 'session', 'codex', 'g', 'pending', '2026-11-22', '2026-11-22', 'on-request');`);
+  legacy.close();
+  const { db, backupPath } = openDatabase(path); t.after(() => db.close());
+  assert.ok(backupPath && existsSync(backupPath));
+  assert.equal(db.prepare('PRAGMA user_version').get().user_version, LATEST_SCHEMA_VERSION);
+  assert.equal(db.prepare("SELECT permission_mode FROM work_items WHERE id='legacy-on-request'").get().permission_mode, 'on-request');
+  db.prepare("UPDATE work_items SET permission_mode='bypassPermissions' WHERE id='legacy-on-request'").run();
+  db.prepare("INSERT INTO work_items(id, project_id, template, title, goal, status, created_at, updated_at, permission_mode) VALUES ('untrusted-item', 'sandbox-a', 'session', 'codex', 'g', 'pending', '2026-11-23', '2026-11-23', 'untrusted')").run();
+  db.prepare("INSERT INTO interventions(source_key, project_id, work_item_id, category, subtype, permission_mode, actor, created_at) VALUES ('v50:bypass', 'sandbox-a', 'legacy-on-request', 'called', 'tool_approval', 'bypassPermissions', 'admin', '2026-11-23')").run();
+  db.prepare("INSERT INTO interventions(source_key, project_id, work_item_id, category, subtype, permission_mode, actor, created_at) VALUES ('v50:untrusted', 'sandbox-a', 'untrusted-item', 'called', 'tool_approval', 'untrusted', 'admin', '2026-11-23')").run();
+  assert.equal(db.prepare("SELECT permission_mode FROM work_items WHERE id='legacy-on-request'").get().permission_mode, 'bypassPermissions');
+  assert.equal(db.prepare("SELECT permission_mode FROM interventions WHERE source_key='v50:bypass'").get().permission_mode, 'bypassPermissions');
+  assert.deepEqual(db.prepare('PRAGMA foreign_key_check').all(), []);
+});
+
+test('v51 migration adds work_items.model preserving existing items and accepts custom model strings', t => {
+  const path = tempDbPath(t); const legacy = new DatabaseSync(path);
+  for (const migration of MIGRATIONS.filter(item => item.version <= 50)) legacy.exec(migration.sql);
+  legacy.exec(`PRAGMA user_version=50;
+    INSERT INTO work_items(id, project_id, template, title, goal, status, created_at, updated_at, permission_mode)
+      VALUES ('old-item', 'sandbox-a', 'session', 'old', 'g', 'pending', '2026-11-23', '2026-11-23', 'auto');`);
+  legacy.close();
+  const { db, backupPath } = openDatabase(path); t.after(() => db.close());
+  assert.ok(backupPath && existsSync(backupPath));
+  assert.equal(db.prepare('PRAGMA user_version').get().user_version, LATEST_SCHEMA_VERSION);
+  const store = new TaskStore(db);
+  assert.equal(store.getWorkItem('old-item').model, undefined);
+  const created = store.createWorkItem({
+    projectId: 'sandbox-a', template: 'session', title: 'custom-model', goal: 'run',
+    model: 'claude-opus-5-5[1m]', permissionMode: 'auto', requestedAgents: { develop: 'claude' },
+  });
+  assert.equal(created.model, 'claude-opus-5-5[1m]');
+  assert.equal(store.getWorkItem(created.id).model, 'claude-opus-5-5[1m]');
+  assert.deepEqual(db.prepare('PRAGMA foreign_key_check').all(), []);
+});
+
 test('migration refuses to modify a live older schema, and token access cannot migrate it', t => {
   const path = tempDbPath(t);
   const legacy = new DatabaseSync(path);

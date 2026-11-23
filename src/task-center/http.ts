@@ -8,7 +8,7 @@
 import { readFileSync } from 'node:fs';
 import { createServer, type IncomingMessage, type RequestListener, type Server, type ServerResponse } from 'node:http';
 import { createServer as createHttpsServer } from 'node:https';
-import { buildOpenApiDocument, RepositoryCheckSchema, ProjectInspectionSchema, ProjectSuggestionsDecisionSchema, ProjectPlanDecisionSchema, DiscussionPostSchema, WorkItemControlSchema, WorkItemInstructionInputSchema, WorkItemInstructionDecisionSchema, WorkItemInstructionSchema, WorkItemRelationInputSchema, WorkItemRelationSchema, WorkItemRelationDecisionSchema, WorkItemRelationRemoveSchema, CandidateDecisionSchema, ClarificationAnswerSchema, EscalationDecisionSchema, GateDecisionSchema, NewWorkItemSchema, ThresholdConfirmSchema, MachineSettingsSchema, WorkItemArchiveSchema, PolicySetSchema, StageInputSchema, StageApprovalDecisionSchema, PermissionModeSchema, InterventionSummarySchema, InterventionCorrectionSchema, SessionEscapeSchema, SessionHandoffSchema, SessionHistoryPageSchema } from './api-contract.js';
+import { buildOpenApiDocument, RepositoryCheckSchema, ProjectInspectionSchema, ProjectSuggestionsDecisionSchema, ProjectPlanDecisionSchema, DiscussionPostSchema, WorkItemControlSchema, WorkItemInstructionInputSchema, WorkItemInstructionDecisionSchema, WorkItemInstructionSchema, WorkItemRelationInputSchema, WorkItemRelationSchema, WorkItemRelationDecisionSchema, WorkItemRelationRemoveSchema, CandidateDecisionSchema, ClarificationAnswerSchema, EscalationDecisionSchema, GateDecisionSchema, NewWorkItemSchema, ThresholdConfirmSchema, MachineSettingsSchema, WorkItemArchiveSchema, PolicySetSchema, StageInputSchema, StageApprovalDecisionSchema, PermissionModeSchema, SessionModelChangeSchema, InterventionSummarySchema, InterventionCorrectionSchema, SessionEscapeSchema, SessionHandoffSchema, SessionHistoryPageSchema } from './api-contract.js';
 import { isBlockedStage, WorkItemControlError } from './work-item-control.js';
 import type { TaskScheduler } from './scheduler.js';
 import { bearerToken, type AdminTokenStore } from './auth.js';
@@ -16,7 +16,7 @@ import type { UsageLedger } from './usage-ledger.js';
 import { progressSnapshot } from './progress.js';
 import type { ProjectConfig, TaskCenterConfig } from './config.js';
 import { intakeReport, workItemFromCandidate } from './intake.js';
-import { DiscussionError, type CandidateStatus, type GateApproval, type GateDecision, type Intervention, type ProductArtifact, type StageTask, type TakeoverSnapshot, type TaskEvent, type TaskStore } from './store.js';
+import { DiscussionError, type CandidateStatus, type GateApproval, type GateDecision, type Intervention, type ProductArtifact, type StageTask, type TakeoverSnapshot, type TaskEvent, type TaskStore, type WorkItem } from './store.js';
 import { SetupChangeSchema, SetupError, type SetupService } from './setup.js';
 import { ConnectionDiagnosticsSchema, type ConnectionDiagnostics } from './connection-diagnostics.js';
 import { ADVICE_GROUPS, CoordinationError, CoordinationLabelInput, CoordinationPauseInput, type AdviceGroup } from './coordination-contract.js';
@@ -33,6 +33,20 @@ import type { RemoteStageExecutor } from './remote-executor.js';
 import type { ReleaseGateExecutor } from './release-gate.js';
 import { ReleaseReceiptInputSchema } from './api-contract.js';
 import { normalizePermissionMode, type CockpitPermissionMode } from './permission.js';
+import { isSessionModelEngine, mergeAgentModelCatalog, normalizeRequestedModel, validateSessionModel, type LocalModelCatalog } from './session-model.js';
+
+function sessionForWorkItem(
+  cockpit: NonNullable<TaskCenterApiDeps['cockpit']>,
+  item: Pick<WorkItem, 'permissionMode' | 'model' | 'requestedAgents'>,
+  stage: StageTask,
+) {
+  const agent = cockpit.agents.find(candidate => candidate.id === item.requestedAgents?.develop);
+  return cockpit.executor.session(
+    stage,
+    item.permissionMode ?? agent?.permissionMode ?? 'auto',
+    normalizeRequestedModel(item.model ?? agent?.model),
+  );
+}
 
 /** JSON 请求体上限（字节） */
 const MAX_BODY_BYTES = 64 * 1024;
@@ -79,7 +93,7 @@ export interface TaskCenterApiDeps {
   tokens: AdminTokenStore;
   /** 已配置的项目；发布工作项时校验 projectId */
   projects: ProjectConfig[];
-  cockpit?: { executor: LocalStageExecutor; projectId: string; agents: AgentConfig[] };
+  cockpit?: { executor: LocalStageExecutor; projectId: string; agents: AgentConfig[]; modelCatalog?: LocalModelCatalog };
   /** 模型费用账本，用于用量查询与解除封禁 */
   ledger: UsageLedger;
   /** 允许跨域访问的来源（桌面端）；未提供时不发送任何 CORS 头 */
@@ -96,6 +110,7 @@ export interface TaskCenterApiDeps {
     takeOver(stage: StageTask, actor: string): Promise<void>;
     interrupt(stage: StageTask, actor: string): Promise<number>;
     setPermissionMode?(stage: StageTask, mode: CockpitPermissionMode, actor: string): Promise<{ from: CockpitPermissionMode; seq?: number }>;
+    setModel?(stage: StageTask, model: string, actor: string): Promise<{ from: string; to: string; seq?: number; appliesNextTurn?: boolean }>;
     /** 能否接着这次尝试的会话（第五片） */
     resumeState(stage: StageTask): Promise<{ available: boolean; reason?: string }>;
     /** 工具审批（第三片）：允许这一次或拒绝；返回回答的输入序号与被回答的请求 */
@@ -687,13 +702,19 @@ export function createTaskCenterHandler(deps: TaskCenterApiDeps): RequestListene
       if (!Number.isInteger(limit) || limit < 1 || limit > 50) throw new HttpError(400, 'limit 必须是 1 到 50 之间的整数');
       return send(res, 200, { available: true,
         project: deps.projects.filter(project => project.id === cockpit.projectId).map(({ id, name }) => ({ id, name }))[0],
-        agents: cockpit.agents.map(({ id, role, engine, permissionMode }) => ({ id, name: role, engine,
-          permissionMode: normalizePermissionMode(engine, permissionMode ?? 'auto') })),
+        agents: cockpit.agents.map(({ id, role, engine, model, models, permissionMode }) => {
+          const catalog = cockpit.modelCatalog?.catalogForAgent({ engine, model, models })
+            ?? (isSessionModelEngine(engine) ? mergeAgentModelCatalog({ engine, agentModel: model, agentModels: models }) : undefined);
+          return {
+            id, name: role, engine,
+            permissionMode: normalizePermissionMode(engine, permissionMode ?? 'auto'),
+            ...(catalog ? { defaultModel: catalog.defaultModel, models: catalog.options, allowCustomModel: catalog.allowCustom } : {}),
+          };
+        }),
         todayInterventions: store.cockpitTodayInterventionCounts(cockpit.projectId),
         items: store.listWorkItems(cockpit.projectId).filter(item => item.template === 'session').map(workItem => {
           const stage = store.listStageTasks(workItem.id)[0];
-          const agent = cockpit.agents.find(candidate => candidate.id === workItem.requestedAgents?.develop);
-          const full = cockpit.executor.session(stage, workItem.permissionMode ?? agent?.permissionMode ?? 'auto');
+          const full = sessionForWorkItem(cockpit, workItem, stage);
           if (!summary) return { workItem, stage, session: decorateSessionInterventions(full, store, workItem.id, stage) };
           const rounds = full.rounds.slice(-limit);
           const recent = { ...full, rounds,
@@ -742,8 +763,7 @@ export function createTaskCenterHandler(deps: TaskCenterApiDeps): RequestListene
       if (attempt === undefined || attempt !== stage.attempts) throw new HttpError(409, '执行尝试已变化，请刷新后重试');
       if (beforeRound === undefined || beforeRound < 1) throw new HttpError(400, 'beforeRound 必须是正整数');
       if (!Number.isInteger(limit) || limit < 1 || limit > 50) throw new HttpError(400, 'limit 必须是 1 到 50 之间的整数');
-      const agent = deps.cockpit.agents.find(candidate => candidate.id === item.requestedAgents?.develop);
-      const full = deps.cockpit.executor.session(stage, item.permissionMode ?? agent?.permissionMode ?? 'auto');
+      const full = sessionForWorkItem(deps.cockpit, item, stage);
       const end = Math.min(Math.max(beforeRound - 1, 0), full.rounds.length);
       const start = Math.max(0, end - limit);
       const rounds = decorateSessionInterventions({ ...full, rounds: full.rounds.slice(start, end) }, store, item.id, stage).rounds;
@@ -810,7 +830,7 @@ export function createTaskCenterHandler(deps: TaskCenterApiDeps): RequestListene
       const parsed = SessionEscapeSchema.safeParse(await readJson(req));
       if (!parsed.success) throw new HttpError(400, parsed.error.issues[0]?.message ?? '交出模式无效');
       const agent = deps.cockpit.agents.find(candidate => candidate.id === item.requestedAgents?.develop);
-      const before = deps.cockpit.executor.session(stage, item.permissionMode ?? agent?.permissionMode ?? 'auto');
+      const before = sessionForWorkItem(deps.cockpit, item, stage);
       let result;
       try { result = await deps.cockpit.executor.escape(stage, parsed.data.mode as LocalEscapeMode, ADMIN_ACTOR); }
       catch (error) { throw new HttpError(409, (error as Error).message); }
@@ -827,7 +847,7 @@ export function createTaskCenterHandler(deps: TaskCenterApiDeps): RequestListene
       if (String(stage.attempts) !== url.searchParams.get('attempt')) throw new HttpError(409, '执行尝试已变化，请刷新后操作');
       const item = store.getWorkItem(stage.workItemId)!;
       const agent = deps.cockpit.agents.find(candidate => candidate.id === item.requestedAgents?.develop);
-      const session = deps.cockpit.executor.session(stage, item.permissionMode ?? agent?.permissionMode ?? 'auto');
+      const session = sessionForWorkItem(deps.cockpit, item, stage);
       try { deps.cockpit.executor.accept(stage); }
       catch (error) { throw new HttpError(409, (error as Error).message); }
       store.recordSessionIntervention({ sourceKey: `accept:${stage.id}:${stage.attempts}`, projectId: item.projectId, workItemId: item.id, stageId: stage.id,
@@ -854,6 +874,37 @@ export function createTaskCenterHandler(deps: TaskCenterApiDeps): RequestListene
         if (change.from !== mode) store.recordPermissionModeChange(stage, change.from, mode, change.seq, ADMIN_ACTOR);
       } catch (error) { throw new HttpError(409, (error as Error).message); }
       return send(res, 202, { permissionMode: mode });
+    }
+    const sessionModel = /^\/api\/v1\/stages\/([^/]+)\/model$/.exec(path);
+    if (sessionModel && method === 'POST') {
+      const stage = store.getStageTask(decodeURIComponent(sessionModel[1]));
+      if (!stage) throw new HttpError(404, `阶段不存在: ${sessionModel[1]}`);
+      const item = store.getWorkItem(stage.workItemId);
+      if (!deps.cockpit || item?.template !== 'session') throw new HttpError(409, '仅本机驾驶舱会话可以切换模型');
+      if (String(stage.attempts) !== url.searchParams.get('attempt')) throw new HttpError(409, '执行尝试已变化，请刷新后操作');
+      const parsed = SessionModelChangeSchema.safeParse(await readJson(req));
+      if (!parsed.success) throw new HttpError(400, parsed.error.issues[0]?.message ?? '模型名称无效');
+      const agent = deps.cockpit.agents.find(candidate => candidate.id === item.requestedAgents?.develop);
+      const engine = agent?.engine ?? 'claude-code';
+      let target: string;
+      try {
+        target = validateSessionModel(engine, parsed.data.model, deps.cockpit.modelCatalog?.knownAgyModelValues());
+      } catch (error) {
+        throw new HttpError(400, (error as Error).message);
+      }
+      if (!deps.cockpit.executor.setModel) throw new HttpError(409, '当前本机执行器不支持模型切换');
+      try {
+        const change = await deps.cockpit.executor.setModel(stage, target, ADMIN_ACTOR);
+        if (change.from !== change.to) store.recordModelChange(stage, change.from, change.to, change.seq, ADMIN_ACTOR);
+        return send(res, 202, {
+          model: change.to,
+          ...(change.appliesNextTurn ? { appliesNextTurn: true } : {}),
+          session: sessionForWorkItem(deps.cockpit, item, stage),
+        });
+      } catch (error) {
+        const message = (error as Error).message;
+        throw new HttpError(/不支持模型|模型名称格式无效/.test(message) ? 400 : 409, message);
+      }
     }
     // 执行中的 Agent 在做什么（大厅 L6）：旁观、补充消息与直接接管（PC-07）
     const activity = /^\/api\/v1\/stages\/([^/]+)\/activity$/.exec(path);
@@ -892,7 +943,7 @@ export function createTaskCenterHandler(deps: TaskCenterApiDeps): RequestListene
       let intervention: Parameters<typeof store.recordStageInput>[4];
       if (deps.cockpit && item?.template === 'session') {
         const agent = deps.cockpit.agents.find(candidate => candidate.id === item.requestedAgents?.develop);
-        const session = deps.cockpit.executor.session(stage, item.permissionMode ?? agent?.permissionMode ?? 'auto');
+        const session = sessionForWorkItem(deps.cockpit, item, stage);
         const pendingApproval = session.approvals.some(request => request.status === 'pending');
         const category = ['question', 'waiting'].includes(session.state) || pendingApproval ? 'called' as const : 'proactive' as const;
         const subtype = pendingApproval ? 'tool_approval_followup' : session.state === 'question' ? 'answer_question'
@@ -936,7 +987,7 @@ export function createTaskCenterHandler(deps: TaskCenterApiDeps): RequestListene
         let intervention: Parameters<typeof store.recordTakeoverInterrupt>[3];
         if (deps.cockpit && item?.template === 'session') {
           const agent = deps.cockpit.agents.find(candidate => candidate.id === item.requestedAgents?.develop);
-          const session = deps.cockpit.executor.session(stage, item.permissionMode ?? agent?.permissionMode ?? 'auto');
+          const session = sessionForWorkItem(deps.cockpit, item, stage);
           intervention = { sourceKey: `interrupt:${stage.id}:${stage.attempts}:${seq}`, projectId: item.projectId, workItemId: item.id, stageId: stage.id,
             attempt: stage.attempts, agentId: stage.agentId ?? agent?.id, category: 'proactive', subtype: 'interrupt', permissionMode: session.permissionMode, actor: ADMIN_ACTOR };
         }
@@ -966,7 +1017,7 @@ export function createTaskCenterHandler(deps: TaskCenterApiDeps): RequestListene
       let intervention: Parameters<typeof store.recordApproval>[3];
       if (deps.cockpit && item?.template === 'session') {
         const agent = deps.cockpit.agents.find(candidate => candidate.id === item.requestedAgents?.develop);
-        const session = deps.cockpit.executor.session(stage, item.permissionMode ?? agent?.permissionMode ?? 'auto');
+        const session = sessionForWorkItem(deps.cockpit, item, stage);
         intervention = { sourceKey: `approval:${stage.id}:${stage.attempts}:${decided.request.id}`, projectId: item.projectId, workItemId: item.id, stageId: stage.id,
           attempt: stage.attempts, agentId: stage.agentId ?? agent?.id, category: 'called', subtype: 'tool_approval', permissionMode: session.permissionMode, actor: ADMIN_ACTOR,
           ...(!allowed && parsed.data.message?.trim() ? { reason: parsed.data.message.trim() } : {}) };
@@ -1038,10 +1089,16 @@ export function createTaskCenterHandler(deps: TaskCenterApiDeps): RequestListene
           if (input.machineId) throw new HttpError(400, '驾驶舱会话在本机执行，不绑定远端机器');
           if (!deps.cockpit.agents.some(agent => agent.id === requestedAgents?.develop)) throw new HttpError(400, '请选择已接入驾驶舱的 Agent');
           const selectedAgent = deps.cockpit.agents.find(agent => agent.id === requestedAgents?.develop)!;
-          try { input.permissionMode = normalizePermissionMode(selectedAgent.engine, input.permissionMode ?? selectedAgent.permissionMode ?? 'auto'); }
+          try {
+            input.permissionMode = normalizePermissionMode(selectedAgent.engine, input.permissionMode ?? selectedAgent.permissionMode ?? 'auto');
+            if (input.model !== undefined) {
+              input.model = validateSessionModel(selectedAgent.engine, input.model, deps.cockpit.modelCatalog?.knownAgyModelValues());
+            }
+          }
           catch (error) { throw new HttpError(400, (error as Error).message); }
-        } else if (input.permissionMode) {
-          throw new HttpError(400, '权限模式仅适用于本机驾驶舱会话');
+        } else {
+          if (input.permissionMode) throw new HttpError(400, '权限模式仅适用于本机驾驶舱会话');
+          if (input.model !== undefined) throw new HttpError(400, '启动模型仅适用于本机驾驶舱会话');
         }
         if (input.machineId) {
           // 机器准入在发布时核对一次；之后机器被吊销或改了项目范围，调度时停在等待并写明原因

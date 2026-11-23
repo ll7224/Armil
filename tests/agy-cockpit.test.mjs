@@ -78,45 +78,51 @@ async function until(fn, timeout = 30_000) {
   }
 }
 
-function harness(t) {
+function harness(t, extra = {}) {
   const root = mkdtempSync(join(tmpdir(), 'agy-cockpit-'));
   const home = join(root, 'home'); mkdirSync(home);
   const source = join(root, 'source'); mkdirSync(source);
   git(source, 'init'); git(source, 'config', 'user.email', 'probe@example.invalid'); git(source, 'config', 'user.name', 'agy probe');
   writeFileSync(join(source, 'README.md'), 'original\n'); git(source, 'add', '.'); git(source, 'commit', '-m', 'fixture');
   const config = parseTaskCenterConfig({ executor: 'local', dataDir: join(root, 'data'), projects: [{ id: 'p', name: 'P', workspaceDir: source, maxConcurrency: 1 }],
-    agents: [{ id: 'agy', role: 'agy', capabilities: ['develop'], engine: 'agy', provider: 'google', model: 'gemini-test', projects: ['p'] }] }, root);
+    agents: [{ id: 'agy', role: 'agy', capabilities: ['develop'], engine: 'agy', provider: 'google', model: extra.agentModel ?? 'default', projects: ['p'] }] }, root);
   const { db } = openDatabase(join(root, 'core.db'));
   const store = new TaskStore(db);
   const agents = new AgentRegistry(config.agents, config.projects, [], { GEMINI_API_KEY: 'fake-key' }, true);
   const localOptions = { dataDir: config.dataDir, worktreeDir: join(root, 'worktrees'),
     agyCommand: [process.execPath, resolve('tests/fixtures/agy-acp.cjs')], env: { HOME: home, GEMINI_API_KEY: 'fake-key' } };
   const local = new LocalStageExecutor(localOptions);
-  const item = store.createWorkItem({ projectId: 'p', template: 'session', title: 'agy ACP', goal: '完成一轮 agy 工作', requestedAgents: { develop: 'agy' } });
+  const item = store.createWorkItem({ projectId: 'p', template: 'session', title: 'agy ACP', goal: '完成一轮 agy 工作',
+    ...(extra.workItemModel ? { model: extra.workItemModel } : {}), requestedAgents: { develop: 'agy' } });
   const stageId = store.listStageTasks(item.id)[0].id;
   const scheduler = new TaskScheduler(store, local, config.projects, { owner: 'agy-core', agents, leaseMs: 30_000, pollIntervalMs: 20, globalConcurrency: 1 });
   t.after(async () => { await scheduler.stop(); const stage = store.getStageTask(stageId); if (stage) await local.ensureStopped(stage).catch(() => {}); db.close(); rmSync(root, { recursive: true, force: true, maxRetries: 3 }); });
   return { root, home, localOptions, config, db, store, agents, local, scheduler, item, stageId };
 }
 
-test('agy ACP cockpit creates rounds, answers permission, cancels one turn, and changes mode', async t => {
+test('agy ACP cockpit creates rounds, answers permission, cancels one turn, and changes unified modes', async t => {
   const h = harness(t);
   h.scheduler.start();
   await until(() => h.local.session(h.store.getStageTask(h.stageId)).state === 'review');
   let session = h.local.session(h.store.getStageTask(h.stageId));
-  assert.equal(session.permissionMode, 'default');
-  assert.deepEqual(session.model, { value: 'gemini-acp-fixture', source: 'acp' });
+  assert.equal(session.permissionMode, 'auto');
+  assert.equal(session.model.requested, 'default');
+  assert.equal(session.model.value, 'gemini-acp-fixture');
+  assert.equal(session.model.source, 'acp');
+  assert.equal(session.model.switchable, true);
+  assert.ok(session.model.options.some(opt => opt.value === 'gemini-4-neon'));
   assert.equal(session.rounds[0].state, 'review');
   assert.match(session.rounds[0].conclusion, /agy 第 1 轮完成/);
   assert.deepEqual(session.rounds[0].steps, [], 'the final reply is shown once as the conclusion');
   assert.ok(session.sessionId);
 
-  await h.local.setPermissionMode(h.store.getStageTask(h.stageId), 'accept-edits', 'admin');
-  await until(() => h.local.session(h.store.getStageTask(h.stageId)).permissionMode === 'accept-edits');
+  await h.local.setPermissionMode(h.store.getStageTask(h.stageId), 'default', 'admin');
+  await until(() => h.local.session(h.store.getStageTask(h.stageId)).permissionMode === 'default');
   await h.local.sendInput(h.store.getStageTask(h.stageId), '普通追加', 'admin');
   await until(() => h.local.session(h.store.getStageTask(h.stageId)).rounds.length === 2 && h.local.session(h.store.getStageTask(h.stageId)).state === 'review');
   session = h.local.session(h.store.getStageTask(h.stageId));
-  assert.deepEqual(session.model, { value: 'gemini-acp-updated-fixture', source: 'acp' });
+  assert.equal(session.model.value, 'gemini-acp-updated-fixture');
+  assert.equal(session.model.source, 'acp');
 
   await h.local.sendInput(h.store.getStageTask(h.stageId), '审批写文件', 'admin');
   const approval = await until(() => h.local.session(h.store.getStageTask(h.stageId)).approvals.find(item => item.status === 'pending'));
@@ -129,6 +135,23 @@ test('agy ACP cockpit creates rounds, answers permission, cancels one turn, and 
   await h.local.decide(h.store.getStageTask(h.stageId), denied.id, false, 'admin', '不允许写入');
   await until(() => h.local.session(h.store.getStageTask(h.stageId)).rounds.length === 4 && h.local.session(h.store.getStageTask(h.stageId)).state === 'review');
   assert.equal(existsSync(join(h.local.session(h.store.getStageTask(h.stageId)).worktree, 'approved-4.txt')), false);
+
+  // 切到全量放开后，后续工具权限由宿主自动放行，不产生待审批卡片；切回逐项询问依然可恢复询问。
+  const approvalsBeforeBypass = h.local.session(h.store.getStageTask(h.stageId)).approvals.length;
+  await h.local.setPermissionMode(h.store.getStageTask(h.stageId), 'bypassPermissions', 'admin');
+  await until(() => h.local.session(h.store.getStageTask(h.stageId)).permissionMode === 'bypassPermissions');
+  await h.local.sendInput(h.store.getStageTask(h.stageId), '审批自动放行', 'admin');
+  await until(() => h.local.session(h.store.getStageTask(h.stageId)).rounds.length === 5 && h.local.session(h.store.getStageTask(h.stageId)).state === 'review');
+  assert.equal(readFileSync(join(h.local.session(h.store.getStageTask(h.stageId)).worktree, 'approved-5.txt'), 'utf8'), 'executed');
+  assert.equal(h.local.session(h.store.getStageTask(h.stageId)).approvals.length, approvalsBeforeBypass);
+
+  await h.local.setPermissionMode(h.store.getStageTask(h.stageId), 'default', 'admin');
+  await until(() => h.local.session(h.store.getStageTask(h.stageId)).permissionMode === 'default');
+  await h.local.sendInput(h.store.getStageTask(h.stageId), '切回询问后审批', 'admin');
+  await until(() => h.local.session(h.store.getStageTask(h.stageId)).approvals.some(item => item.status === 'pending'));
+  await h.local.setPermissionMode(h.store.getStageTask(h.stageId), 'bypassPermissions', 'admin');
+  await until(() => h.local.session(h.store.getStageTask(h.stageId)).rounds.length === 6 && h.local.session(h.store.getStageTask(h.stageId)).state === 'review');
+  assert.equal(readFileSync(join(h.local.session(h.store.getStageTask(h.stageId)).worktree, 'approved-6.txt'), 'utf8'), 'executed');
 
   await h.local.sendInput(h.store.getStageTask(h.stageId), '长任务', 'admin');
   await until(() => h.local.session(h.store.getStageTask(h.stageId)).state === 'running');
@@ -149,7 +172,8 @@ test('agy ACP reloads the same session after the relay stops', async t => {
   const record = JSON.parse(readFileSync(recordPath, 'utf8'));
   assert.equal(record.engine, 'agy');
   assert.equal(before.sessionId, 'agy-fixture-session');
-  assert.deepEqual(before.model, { value: 'gemini-acp-fixture', source: 'acp' });
+  assert.equal(before.model.value, 'gemini-acp-fixture');
+  assert.equal(before.model.source, 'acp');
   process.kill(record.relayPid, 'SIGTERM');
   await until(() => h.store.getStageTask(h.stageId).status === 'needs_attention');
   assert.deepEqual(await h.local.resumeState(h.store.getStageTask(h.stageId)), { available: true });
@@ -158,7 +182,8 @@ test('agy ACP reloads the same session after the relay stops', async t => {
   const resumed = h.store.getStageTask(h.stageId);
   assert.equal(h.local.session(resumed).sessionId, 'agy-fixture-session');
   await until(async () => (await h.local.liveState(resumed)).available);
-  assert.deepEqual(h.local.session(resumed).model, { value: 'gemini-acp-fixture', source: 'acp' });
+  assert.equal(h.local.session(resumed).model.value, 'gemini-acp-fixture');
+  assert.equal(h.local.session(resumed).model.source, 'acp');
   await h.local.sendInput(resumed, '恢复后继续', 'admin');
   await until(() => h.local.session(h.store.getStageTask(h.stageId)).rounds.length === 2 && h.local.session(h.store.getStageTask(h.stageId)).rounds.at(-1)?.state === 'review');
   assert.equal(h.local.session(h.store.getStageTask(h.stageId)).rounds.at(-1).inputs[0].text.includes('恢复后继续'), true);
@@ -277,8 +302,8 @@ test('agy running escape keeps the learned session id and changed permission mod
   const h = harness(t);
   h.scheduler.start();
   await until(() => h.local.session(h.store.getStageTask(h.stageId)).state === 'review');
-  await h.local.setPermissionMode(h.store.getStageTask(h.stageId), 'plan', 'admin');
-  await until(() => h.local.session(h.store.getStageTask(h.stageId)).permissionMode === 'plan');
+  await h.local.setPermissionMode(h.store.getStageTask(h.stageId), 'bypassPermissions', 'admin');
+  await until(() => h.local.session(h.store.getStageTask(h.stageId)).permissionMode === 'bypassPermissions');
   await h.local.sendInput(h.store.getStageTask(h.stageId), '长任务：打断后交出', 'admin');
   await until(() => h.local.session(h.store.getStageTask(h.stageId)).rounds.at(-1)?.state === 'running');
   const result = await h.local.escape(h.store.getStageTask(h.stageId), 'interrupt', 'admin');
@@ -287,7 +312,7 @@ test('agy running escape keeps the learned session id and changed permission mod
   const session = h.local.session(h.store.getStageTask(h.stageId));
   assert.equal(session.state, 'elsewhere');
   assert.equal(session.sessionId, 'agy-fixture-session');
-  assert.equal(session.permissionMode, 'plan');
+  assert.equal(session.permissionMode, 'bypassPermissions');
   assert.equal(session.rounds.at(-1).state, 'interrupted');
   assert.match(session.handoff.command, /agy --conversation agy-fixture-session/);
   const dir = join(h.config.dataDir, 'control', `${h.stageId}-a1`);
@@ -315,20 +340,69 @@ test('agy cockpit API exposes ACP modes and records an engine-valid mode change'
   };
   const initial = await request('/cockpit');
   CockpitSchema.parse(initial.body);
-  assert.deepEqual([initial.body.agents[0].engine, initial.body.agents[0].permissionMode], ['agy', 'default']);
+  assert.deepEqual([initial.body.agents[0].engine, initial.body.agents[0].permissionMode], ['agy', 'auto']);
 
   h.scheduler.start();
   await until(async () => (await h.local.liveState(h.store.getStageTask(h.stageId))).available);
   const live = await request('/cockpit');
   CockpitSchema.parse(live.body);
-  assert.deepEqual(live.body.items[0].session.model, { value: 'gemini-acp-fixture', source: 'acp' });
-  const changed = await request(`/stages/${h.stageId}/permission-mode?attempt=1`, { mode: 'plan' });
+  assert.equal(live.body.items[0].session.model.value, 'gemini-acp-fixture');
+  assert.equal(live.body.items[0].session.model.source, 'acp');
+  const changed = await request(`/stages/${h.stageId}/permission-mode?attempt=1`, { mode: 'bypassPermissions' });
   assert.equal(changed.status, 202);
-  assert.equal(changed.body.permissionMode, 'plan');
-  await until(() => h.local.session(h.store.getStageTask(h.stageId)).permissionMode === 'plan');
+  assert.equal(changed.body.permissionMode, 'bypassPermissions');
+  await until(() => h.local.session(h.store.getStageTask(h.stageId)).permissionMode === 'bypassPermissions');
   const modeEvent = h.store.listEventsAfter(0).find(event => event.type === 'stage_task.permission_mode');
-  assert.deepEqual([modeEvent.payload.from, modeEvent.payload.to], ['default', 'plan']);
+  assert.deepEqual([modeEvent.payload.from, modeEvent.payload.to], ['auto', 'bypassPermissions']);
+
+  const backToAsk = await request(`/stages/${h.stageId}/permission-mode?attempt=1`, { mode: 'default' });
+  assert.equal(backToAsk.status, 202);
+  assert.equal(backToAsk.body.permissionMode, 'default');
 
   const invalid = await request(`/stages/${h.stageId}/permission-mode?attempt=1`, { mode: 'dontAsk' });
   assert.equal(invalid.status, 400);
+
+  const switched = await request(`/stages/${h.stageId}/model?attempt=1`, { model: 'gemini-4-neon' });
+  assert.equal(switched.status, 202, JSON.stringify(switched.body));
+  assert.equal(switched.body.model, 'gemini-4-neon');
+  await until(() => h.local.session(h.store.getStageTask(h.stageId)).model.value === 'gemini-4-neon');
+  const badModel = await request(`/stages/${h.stageId}/model?attempt=1`, { model: 'nonexistent-agy-model' });
+  assert.equal(badModel.status, 400);
+});
+
+test('agy ACP applies initial workItem model, switches live, and surfaces -32602 errors non-fatally', async t => {
+  const h = harness(t, { workItemModel: 'gemini-4-neon' });
+  h.scheduler.start();
+  await until(() => h.local.session(h.store.getStageTask(h.stageId)).state === 'review');
+  let session = h.local.session(h.store.getStageTask(h.stageId));
+  assert.equal(session.model.requested, 'gemini-4-neon');
+  assert.equal(session.model.value, 'gemini-4-neon');
+  assert.equal(session.model.error, undefined);
+
+  await h.local.setModel(h.store.getStageTask(h.stageId), 'claude-opus-5-5', 'admin');
+  await until(() => h.local.session(h.store.getStageTask(h.stageId)).model.value === 'claude-opus-5-5' && !h.local.session(h.store.getStageTask(h.stageId)).model.pending);
+  session = h.local.session(h.store.getStageTask(h.stageId));
+  assert.equal(session.model.requested, 'claude-opus-5-5');
+  assert.equal(session.model.value, 'claude-opus-5-5');
+
+  await h.local.setModel(h.store.getStageTask(h.stageId), 'broken-acp-model', 'admin');
+  await until(() => h.local.session(h.store.getStageTask(h.stageId)).model.error);
+  session = h.local.session(h.store.getStageTask(h.stageId));
+  assert.match(session.model.error, /Unknown model ID/);
+  assert.equal(session.model.requested, 'claude-opus-5-5');
+  assert.equal(session.model.value, 'claude-opus-5-5');
+  assert.equal(session.model.pending, undefined);
+
+  await h.local.sendInput(h.store.getStageTask(h.stageId), '出错后继续', 'admin');
+  await until(() => h.local.session(h.store.getStageTask(h.stageId)).rounds.length === 2 && h.local.session(h.store.getStageTask(h.stageId)).state === 'review');
+});
+
+test('agy ACP falls back cleanly when initial configured model is unsupported', async t => {
+  const h = harness(t, { agentModel: 'gemini-test' });
+  h.scheduler.start();
+  await until(() => h.local.session(h.store.getStageTask(h.stageId)).state === 'review');
+  const session = h.local.session(h.store.getStageTask(h.stageId));
+  assert.equal(session.model.value, 'gemini-acp-fixture');
+  assert.equal(session.model.requested, 'gemini-acp-fixture');
+  assert.match(session.model.error, /不支持模型 gemini-test/);
 });

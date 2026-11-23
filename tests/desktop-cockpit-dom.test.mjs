@@ -29,6 +29,7 @@ test('cockpit DOM: publish the filled goal, preserve drafts, submit answers, acc
         ] } });
       return Response.json({ ...workItem, stages: [snapshot.items[0].stage] }, { status: 201 });
     }
+    if (path.endsWith('/permission-mode')) { const input = JSON.parse(options.body); requests.push({ path, input }); snapshot.items[0].session.permissionMode = input.mode; return Response.json({ permissionMode: input.mode }, { status: 202 }); }
     if (path.includes('/approvals/')) { requests.push({ path, input: JSON.parse(options.body) }); return Response.json({ seq: 3, approval: { status: 'denied' } }, { status: 202 }); }
     if (path.endsWith('/input')) { requests.push({ path, input: JSON.parse(options.body) }); return Response.json({ seq: 2 }, { status: 202 }); }
     if (path.endsWith('/accept')) { requests.push({ path }); return Response.json({ accepted: true }, { status: 202 }); }
@@ -62,11 +63,19 @@ test('cockpit DOM: publish the filled goal, preserve drafts, submit answers, acc
   snapshot.items[0].session.approvals = [{ id: 'approval-1', tool: 'Bash', detail: 'rm -rf build', at, status: 'pending' }];
   update(0);
   await until(() => document.querySelector('[data-approval="approval-1"]'));
+  assert.ok(document.querySelector('[data-approval="approval-1"][data-escalate-mode="auto"]'), 'default mode shows 1-click auto escalation');
+  assert.ok(document.querySelector('[data-approval="approval-1"][data-escalate-mode="bypassPermissions"]'), 'default mode shows 1-click bypass escalation');
   const approvalMessage = document.querySelector('[data-approval-message]');
   input(approvalMessage, '保留构建产物，改用增量构建。');
   document.querySelector('[data-approval="approval-1"][data-decision="deny"]').click();
   await until(() => requests.some(request => request.path.includes('/approvals/')));
   assert.deepEqual(requests.find(request => request.path.includes('/approvals/')).input, { decision: 'deny', message: '保留构建产物，改用增量构建。' });
+  await until(() => !document.querySelector('[data-approval="approval-1"][data-escalate-mode="bypassPermissions"]').disabled);
+  document.querySelector('[data-approval="approval-1"][data-escalate-mode="bypassPermissions"]').click();
+  await until(() => requests.some(request => request.path.includes('/permission-mode')));
+  assert.deepEqual(requests.filter(request => request.path.includes('/approvals/')).at(-1).input, { decision: 'allow' });
+  assert.deepEqual(requests.find(request => request.path.includes('/permission-mode')).input, { mode: 'bypassPermissions' });
+  await until(() => document.querySelector('.session-bypass-note'));
   snapshot.items[0].session.approvals = [];
   update(0);
   const compose = document.querySelector('[name="input"]');
@@ -86,11 +95,14 @@ test('cockpit DOM: publish the filled goal, preserve drafts, submit answers, acc
   ] });
   update(2);
   await until(() => document.querySelector('[data-turn="2"]'));
-  assert.equal(document.querySelector('[data-turn="2"]').open, true, 'running process starts expanded');
+  assert.equal(document.querySelector('[data-turn="2"]').open, false, 'running process starts collapsed');
+  assert.equal(document.querySelectorAll('[data-session-process-preview] .session-process-preview-row').length, 2, 'collapsed running round displays 1-2 live preview lines');
+  document.querySelector('[data-turn="2"]').open = true;
   const readGroup = document.querySelector('[data-read-group="r1"]'); readGroup.open = true;
   snapshot.items[0].session.rounds[1].steps.push({ kind: 'text', id: 't', name: '说明', text: '正在核对' });
   update(3);
   await until(() => document.querySelector('.session-process-text'));
+  assert.equal(document.querySelector('[data-turn="2"]').open, true, 'polling keeps manually opened running turn open');
   assert.equal(document.querySelector('[data-read-group="r1"]').open, true, 'a refresh preserves an expanded read group');
   const longOutput = `${'0123456789'.repeat(1300)}<img src=x onerror="window.pwned=1">`;
   snapshot.items[0].session.rounds[1].steps.push({ kind: 'command', id: 'long-output', name: '运行命令', input: { command: 'print-long-output' }, output: longOutput, status: 'ok' });
@@ -111,7 +123,7 @@ test('cockpit DOM: publish the filled goal, preserve drafts, submit answers, acc
   Object.assign(snapshot.items[0].session.rounds[1], { state: 'review', conclusion: '已经完成。', durationMs: 1234 });
   update(4);
   await until(() => document.querySelector('[data-session-accept]'));
-  assert.equal(document.querySelector('[data-turn="2"]').open, false, 'finished process collapses automatically');
+  assert.equal(document.querySelector('[data-session-process-preview]'), null, 'finished process removes running preview rows');
   document.querySelector('[data-session-accept]').click();
   await until(() => requests.some(request => request.path.endsWith('/accept')));
   snapshot.items[0].stage.status = 'needs_attention';
@@ -188,4 +200,128 @@ test('cockpit DOM: publish the filled goal, preserve drafts, submit answers, acc
   assert.equal(template.content.querySelector('h1').textContent, '标题');
   assert.equal(template.content.querySelector('pre code').textContent.trim(), 'const x = 1;');
   assert.equal(template.content.querySelector('script, img, [onerror], [href^="javascript:"]'), null);
+});
+
+test('cockpit DOM: composer model picker resets per agent, keeps custom Enter inside input, and header switches all 3 engines safely', async t => {
+  const dom = new JSDOM('<div id="app"></div>', { url: 'http://cockpit-model-dom.invalid/' });
+  const originals = new Map(['window', 'document', 'FormData', 'AbortController', 'fetch'].map(key => [key, globalThis[key]]));
+  Object.assign(globalThis, { window: dom.window, document: dom.window.document, FormData: dom.window.FormData, AbortController: dom.window.AbortController });
+  const at = '2026-11-23T00:00:00.000Z';
+  const requests = [];
+  const snapshot = {
+    available: true,
+    project: { id: 'p', name: '偃师' },
+    agents: [
+      {
+        id: 'claude', name: 'Claude', engine: 'claude-code', permissionMode: 'auto', defaultModel: 'claude-opus-5-5', allowCustomModel: true,
+        models: [{ value: 'default', label: '默认 (claude-opus-5-5)', source: 'default' }, { value: 'sonnet', label: 'Sonnet', source: 'cli' }],
+      },
+      {
+        id: 'codex', name: 'Codex', engine: 'codex', permissionMode: 'auto', defaultModel: 'gpt-5.4', allowCustomModel: true,
+        models: [{ value: 'default', label: '默认 (gpt-5.4)', source: 'default' }, { value: 'gpt-6.2-sol', label: 'GPT 6.2 Sol', source: 'cli' }],
+      },
+      {
+        id: 'agy', name: 'agy', engine: 'agy', permissionMode: 'auto', defaultModel: 'gemini-4-neon', allowCustomModel: false,
+        models: [{ value: 'default', label: '默认 (gemini-4-neon)', source: 'default' }, { value: 'gemini-4-neon', label: 'Gemini 4 Neon', source: 'cli' }],
+      },
+    ],
+    todayInterventions: { called: 0, proactive: 0, acceptance: 0, handoff: 0, escape: 0 },
+    items: [],
+  };
+  let eventController;
+  globalThis.fetch = async (url, options = {}) => {
+    const path = new URL(url).pathname;
+    if (path === '/api/v1/events') return new Response(new ReadableStream({
+      start(controller) { eventController = controller; options.signal?.addEventListener('abort', () => { try { controller.close(); } catch {} }, { once: true }); },
+    }), { headers: { 'content-type': 'text/event-stream' } });
+    if (path === '/api/v1/snapshot') return Response.json({ seq: 0, workItems: [] });
+    if (path === '/api/v1/cockpit') return Response.json(snapshot);
+    if (path === '/api/v1/work-items') {
+      const input = JSON.parse(options.body);
+      requests.push({ path, input });
+      const workItem = { ...input, requestedAgents: input.agents, id: 'w-model', status: 'running', createdAt: at, updatedAt: at };
+      snapshot.items.push({
+        workItem,
+        stage: { id: 's-model', workItemId: workItem.id, stageKey: 'session', agentId: input.agents.develop, status: 'claimed', attempts: 1, updatedAt: at },
+        session: {
+          stageId: 's-model', attempt: 1, state: 'review', permissionMode: input.permissionMode ?? 'auto',
+          model: { requested: input.model ?? 'default', value: 'gpt-5.4', source: 'codex', switchable: true, appliesNextTurn: true },
+          canAccept: false, approvals: [], pendingInputs: [],
+          rounds: [{ number: 1, inputs: [{ seq: 1, text: input.goal, at, delivered: true }], steps: [], state: 'review', conclusion: 'ok', durationMs: 100 }],
+        },
+      });
+      return Response.json({ ...workItem, stages: [snapshot.items[0].stage] }, { status: 201 });
+    }
+    if (path.endsWith('/model')) {
+      const input = JSON.parse(options.body);
+      requests.push({ path, input });
+      snapshot.items[0].session.model = {
+        ...snapshot.items[0].session.model,
+        requested: input.model,
+        pending: true,
+        appliesNextTurn: true,
+      };
+      return Response.json({ model: input.model, appliesNextTurn: true, session: snapshot.items[0].session }, { status: 202 });
+    }
+    throw new Error(`Unexpected request: ${path}`);
+  };
+  const { CoreClient } = await import('../desktop/src/api.ts');
+  const { CockpitApp } = await import('../desktop/src/ui/cockpit.ts');
+  const app = new CockpitApp(new CoreClient('http://cockpit-model-dom.invalid', 'test'), document.querySelector('#app'), () => {}, () => {}, snapshot);
+  t.after(() => { app.stop(); dom.window.close(); for (const [key, value] of originals) globalThis[key] = value; });
+  const until = async (fn, timeoutMs = 2500) => {
+    const end = Date.now() + timeoutMs;
+    while (!fn()) { if (Date.now() > end) throw new Error('DOM state timed out'); await new Promise(resolve => setTimeout(resolve, 5)); }
+  };
+  const input = (el, val) => { el.value = val; el.dispatchEvent(new dom.window.Event('input', { bubbles: true })); };
+  const change = (el, val) => { el.value = val; el.dispatchEvent(new dom.window.Event('change', { bubbles: true })); };
+  const emitSse = () => eventController.enqueue(new TextEncoder().encode(`id: 1\nevent: stage_task.updated\ndata: ${JSON.stringify({ seq: 1, type: 'stage_task.updated', createdAt: at, payload: { stageTask: snapshot.items[0].stage } })}\n\n`));
+
+  await app.start();
+  await until(() => !document.querySelector('[data-session-new] button[type="submit"]').disabled);
+
+  // 选自定义模型并验证 Enter 只确认自定义输入、不提前提交新建表单；Escape 可取消。
+  change(document.querySelector('[data-session-new] select[name="model"]'), '__custom__');
+  const customInput = document.querySelector('[data-new-model-input]');
+  assert.ok(customInput);
+  input(customInput, 'claude-custom-beta');
+  customInput.dispatchEvent(new dom.window.KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true }));
+  assert.equal(requests.length, 0, 'Enter inside custom model input must not submit the session form');
+  assert.equal(document.querySelector('[data-session-new] select[name="model"]').value, 'claude-custom-beta');
+
+  // 切换到 agy 时重置回默认，且禁用自定义选项；再切到 codex 并使用自定义模型创建会话。
+  change(document.querySelector('[data-session-new] select[name="agent"]'), 'agy');
+  const agyModelSelect = document.querySelector('[data-session-new] select[name="model"]');
+  assert.equal(agyModelSelect.value, 'default');
+  assert.equal([...agyModelSelect.options].some(opt => opt.value === '__custom__'), false, 'agy disallows custom model');
+
+  change(document.querySelector('[data-session-new] select[name="agent"]'), 'codex');
+  change(document.querySelector('[data-session-new] select[name="model"]'), '__custom__');
+  input(document.querySelector('[data-new-model-input]'), 'gpt-draft-keep');
+  document.querySelector('[data-new-model-input]').dispatchEvent(new dom.window.KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }));
+  assert.equal(document.querySelector('[data-session-new] select[name="model"]').value, 'default', 'Escape cancels custom draft cleanly');
+
+  change(document.querySelector('[data-session-new] select[name="model"]'), '__custom__');
+  input(document.querySelector('[data-new-model-input]'), 'gpt-6.3-experimental');
+  document.querySelector('[data-new-model-confirm]').click();
+  input(document.querySelector('[name="goal"]'), '使用自定义 Codex 模型测试');
+  document.querySelector('[data-session-new]').dispatchEvent(new dom.window.Event('submit', { bubbles: true, cancelable: true }));
+  await until(() => document.querySelector('[data-session-model]'));
+  assert.equal(requests[0].input.model, 'gpt-6.3-experimental');
+  assert.match(document.querySelector('.session-meta').textContent, /下一轮生效/);
+
+  // 头部内联自定义模型输入框在后台刷新时保留焦点与草稿，Enter 才提交切换。
+  change(document.querySelector('[data-session-model]'), '__custom__');
+  const headInput = document.querySelector('[data-session-model-input]');
+  assert.ok(headInput);
+  headInput.focus();
+  input(headInput, 'gpt-6.2-sol');
+  emitSse();
+  await new Promise(resolve => setTimeout(resolve, 20));
+  assert.equal(document.querySelector('[data-session-model-input]').value, 'gpt-6.2-sol', 'polling preserves header custom draft');
+  assert.equal(document.activeElement, document.querySelector('[data-session-model-input]'), 'polling preserves header custom input focus');
+  document.querySelector('[data-session-model-input]').dispatchEvent(new dom.window.KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true }));
+  await until(() => requests.some(r => r.path.endsWith('/model')));
+  assert.deepEqual(requests.at(-1), { path: '/api/v1/stages/s-model/model', input: { model: 'gpt-6.2-sol' } });
+  await until(() => document.querySelector('[data-session-model]')?.value === 'gpt-6.2-sol');
 });

@@ -27,9 +27,9 @@ async function harness(t, goal = '准备完成后交给其他 Agent') {
   git(source, 'init'); git(source, 'config', 'user.email', 'probe@example.invalid'); git(source, 'config', 'user.name', 'Handoff probe');
   writeFileSync(join(source, 'README.md'), 'original\n'); git(source, 'add', '.'); git(source, 'commit', '-m', 'fixture');
   const config = parseTaskCenterConfig({ executor: 'local', dataDir: join(root, 'data'), projects: [{ id: 'p', name: 'P', workspaceDir: source, maxConcurrency: 3 }], agents: [
-    { id: 'claude', role: 'Claude', capabilities: ['develop'], engine: 'claude-code', provider: 'anthropic', model: 'default', projects: ['p'], permissionMode: 'dontAsk' },
-    { id: 'codex', role: 'Codex', capabilities: ['develop'], engine: 'codex', provider: 'openai', model: 'default', projects: ['p'], permissionMode: 'on-request' },
-    { id: 'agy', role: 'agy', capabilities: ['develop'], engine: 'agy', provider: 'google', model: 'default', projects: ['p'], permissionMode: 'plan' },
+    { id: 'claude', role: 'Claude', capabilities: ['develop'], engine: 'claude-code', provider: 'anthropic', model: 'default', projects: ['p'], permissionMode: 'default' },
+    { id: 'codex', role: 'Codex', capabilities: ['develop'], engine: 'codex', provider: 'openai', model: 'default', projects: ['p'], permissionMode: 'auto' },
+    { id: 'agy', role: 'agy', capabilities: ['develop'], engine: 'agy', provider: 'google', model: 'default', projects: ['p'], permissionMode: 'bypassPermissions' },
   ] }, root);
   const { db } = openDatabase(join(root, 'core.db')); const store = new TaskStore(db);
   const local = new LocalStageExecutor({ dataDir: config.dataDir, worktreeDir: join(root, 'worktrees'), command: [process.execPath, resolve('tests/fixtures/cockpit-cli.cjs')],
@@ -41,7 +41,7 @@ async function harness(t, goal = '准备完成后交给其他 Agent') {
   const server = createTaskCenterServer({ store, tokens, projects: config.projects, ledger: new UsageLedger(db), controls: scheduler, liveInput: local,
     cockpit: { executor: local, projectId: 'p', agents: config.agents }, engineOf: id => config.agents.find(agent => agent.id === id)?.engine });
   await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
-  const item = store.createWorkItem({ projectId: 'p', template: 'session', title: '转交来源', goal, requestedAgents: { develop: 'claude' } });
+  const item = store.createWorkItem({ projectId: 'p', template: 'session', title: '转交来源', goal, model: 'sonnet', requestedAgents: { develop: 'claude' } });
   const stageId = store.listStageTasks(item.id)[0].id;
   t.after(async () => {
     await scheduler.stop();
@@ -71,7 +71,8 @@ test('handoff starts a different agent from the full frozen tree, includes conte
   assert.equal(reply.status, 201, JSON.stringify(reply.body)); SessionHandoffResponseSchema.parse(reply.body);
   const target = reply.body.workItem;
   assert.equal(target.requestedAgents.develop, 'codex');
-  assert.equal(target.permissionMode, 'on-request', 'target uses its own engine default');
+  assert.equal(target.model, undefined, 'handoff does not inherit source agent model');
+  assert.equal(target.permissionMode, 'auto', 'target uses its own unified permission mode');
   assert.equal(target.sessionSource.workItemId, h.item.id);
   assert.equal(target.sessionSource.round, 2);
   assert.match(target.goal, /请独立复核并补测试/); assert.match(target.goal, /已检查，可以转交/);
@@ -101,7 +102,7 @@ test('handoff starts a different agent from the full frozen tree, includes conte
   const agyStage = () => h.store.listStageTasks(agyReply.body.workItem.id)[0];
   await until(() => h.local.session(agyStage()).canAccept);
   const agyView = h.local.session(agyStage());
-  assert.equal(agyView.permissionMode, 'plan');
+  assert.equal(agyView.permissionMode, 'bypassPermissions');
   assert.equal(readFileSync(join(agyView.worktree, 'untracked.txt'), 'utf8'), 'uncommitted result\n');
   assert.notEqual(agyView.worktree, transferred.worktree);
   const agyInbox = new AttemptInbox(join(h.config.dataDir, 'control', `${agyStage().id}-a1`));

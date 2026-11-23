@@ -51,6 +51,7 @@ export interface WorkItem {
   /** 发布时按阶段能力指定的执行 Agent */
   requestedAgents?: Record<string, string>;
   permissionMode?: PermissionMode;
+  model?: string;
   sessionSource?: { requestId: string; workItemId: string; stageId: string; attempt: number; round: number; controlVersion: number; agentId?: string; tree: string; commit: string; instruction: string };
   /** 「来源已更新」：开工后来源 Issue 有变化的时间 */
   sourceUpdatedAt?: string;
@@ -179,10 +180,12 @@ export interface StageApproval {
   decidedAt?: string;
 }
 
-export type ClaudePermissionMode = 'auto' | 'default' | 'dontAsk';
-export type AgyPermissionMode = 'default' | 'accept-edits' | 'plan';
-export type CodexPermissionMode = 'on-request' | 'never';
-export type PermissionMode = ClaudePermissionMode | AgyPermissionMode | CodexPermissionMode;
+export type UnifiedPermissionMode = 'default' | 'auto' | 'bypassPermissions';
+export type ClaudePermissionMode = UnifiedPermissionMode;
+export type AgyPermissionMode = UnifiedPermissionMode;
+export type CodexPermissionMode = UnifiedPermissionMode;
+export type LegacyPermissionMode = 'dontAsk' | 'accept-edits' | 'plan' | 'on-request' | 'never' | 'untrusted';
+export type PermissionMode = UnifiedPermissionMode | LegacyPermissionMode;
 
 export interface StageActivity {
   stageId: string; stageKey: string; attempt: number; agentId?: string; engine: string;
@@ -441,6 +444,7 @@ export interface NewWorkItem {
   /** 按阶段能力指定执行 Agent（能力 → Agent id），只对各阶段第一次认领有效 */
   agents?: Record<string, string>;
   permissionMode?: PermissionMode;
+  model?: string;
   /** 绑定一台远端机器（必须未吊销且允许该项目） */
   machineId?: string;
 }

@@ -24,6 +24,7 @@ import { MergeGateExecutor } from './merge-gate.js';
 import { ReleaseGateExecutor } from './release-gate.js';
 import { DockerStageExecutor, readStageLog } from './docker-executor.js';
 import { LocalStageExecutor } from './local-executor.js';
+import { LocalModelCatalog, isSessionModelEngine } from './session-model.js';
 import { MachineStore } from './machines.js';
 import { SharedCliSlots } from '../cli/shared-slots.js';
 import { PlacedCliExecutor, RemoteStageExecutor } from './remote-executor.js';
@@ -132,9 +133,10 @@ remote = config.executor === 'docker' && config.workerEntry
   ? new RemoteStageExecutor({ dataDir: config.dataDir, worker: config.worker, workspaces, store, machines, leaseMs: config.leaseMs })
   : undefined;
 if (remote) remote.localCliReady = !dockerUnavailable;
+const modelCatalog = nativeLocal ? new LocalModelCatalog(config.dataDir, { claudeCommand: config.local.claudeCommand, codexCommand: config.local.codexCommand }) : undefined;
 const localCli = config.executor === 'docker'
   ? new DockerStageExecutor({ dataDir: config.dataDir, worker: config.worker, docker, workspaces })
-  : nativeLocal ? new LocalStageExecutor({ dataDir: config.dataDir, worktreeDir: config.local.worktreeDir, command: config.local.claudeCommand, agyCommand: config.local.agyCommand, codexCommand: config.local.codexCommand })
+  : nativeLocal ? new LocalStageExecutor({ dataDir: config.dataDir, worktreeDir: config.local.worktreeDir, command: config.local.claudeCommand, agyCommand: config.local.agyCommand, codexCommand: config.local.codexCommand, ...(modelCatalog ? { modelCatalog } : {}) })
     : createMockExecutor();
 // 核心启动前清理不再对应活动会话的本机 relay。活动会话留给 scheduler
 // 通过 inspectInterrupted 核对，避免启动阶段和接回阶段同时操作同一进程。
@@ -245,6 +247,7 @@ const server = createTaskCenterServer({
     executor: localCli,
     projectId: config.local.projectId ?? config.projects[0].id,
     agents: config.agents.filter(agent => (agent.engine === 'claude-code' || agent.engine === 'agy' || agent.engine === 'codex') && agents.eligible('develop', config.local.projectId ?? config.projects[0].id).some(candidate => candidate.id === agent.id)),
+    ...(modelCatalog ? { modelCatalog } : {}),
   } } : {}),
   ...(remote ? { machines: { store: machines, remote, entryUrl: workerEntryUrl(config.workerEntry!), onRevoke: id => workerEntry?.dropMachine(id) } } : {}),
 }, config.listen.tls);
@@ -298,6 +301,9 @@ server.listen(config.listen.port, config.listen.host, () => {
 if (!nativeLocal) coordination.start();
 if (!nativeLocal) policies.start();
 scheduler.start();
+if (modelCatalog) {
+  void modelCatalog.warm([...new Set(config.agents.map(agent => agent.engine).filter(isSessionModelEngine))]).catch(() => {});
+}
 if (!nativeLocal) intake.start();
 retention.start();
 notifier?.start();

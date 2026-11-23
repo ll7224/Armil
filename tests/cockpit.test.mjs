@@ -144,16 +144,18 @@ test('local config needs no provider key; Docker and mock retain their provider 
   assert.throws(() => parseTaskCenterConfig({ ...input, executor: 'mock' }, process.cwd()), /未配置 anthropic 上游/);
 });
 
-test('agy is a Google-backed local cockpit engine with ACP-native permission modes', () => {
+test('agy is a Google-backed local cockpit engine with unified cockpit permission modes', () => {
   const root = mkdtempSync(join(tmpdir(), 'cockpit-agy-config-'));
   const source = gitFixture(root);
   const config = parseTaskCenterConfig({ executor: 'local', projects: [{ id: 'p', name: 'P', workspaceDir: source }],
-    agents: [{ id: 'agy', role: 'agy', capabilities: ['develop'], engine: 'agy', provider: 'google', model: 'gemini-test', permissionMode: 'accept-edits', projects: ['p'] }] }, root);
-  assert.equal(config.agents[0].permissionMode, 'accept-edits');
+    agents: [{ id: 'agy', role: 'agy', capabilities: ['develop'], engine: 'agy', provider: 'google', model: 'gemini-test', permissionMode: 'bypassPermissions', projects: ['p'] }] }, root);
+  assert.equal(config.agents[0].permissionMode, 'bypassPermissions');
   assert.ok(config.local.agyCommand.length >= 2);
   assert.match(config.local.agyCommand.at(-1), /acp/);
   assert.throws(() => parseTaskCenterConfig({ executor: 'local', projects: [{ id: 'p', name: 'P', workspaceDir: source }],
-    agents: [{ id: 'claude', role: 'Claude', capabilities: ['develop'], engine: 'claude-code', provider: 'anthropic', model: 'default', permissionMode: 'plan', projects: ['p'] }] }, root), /权限模式不适用于 claude-code/);
+    agents: [{ id: 'claude', role: 'Claude', capabilities: ['develop'], engine: 'claude-code', provider: 'anthropic', model: 'default', permissionMode: 'plan', projects: ['p'] }] }, root), /权限模式 plan 不适用于 claude-code/);
+  assert.throws(() => parseTaskCenterConfig({ executor: 'local', projects: [{ id: 'p', name: 'P', workspaceDir: source }],
+    agents: [{ id: 'agy', role: 'agy', capabilities: ['develop'], engine: 'agy', provider: 'google', model: 'gemini-test', permissionMode: 'accept-edits', projects: ['p'] }] }, root), /权限模式 accept-edits 不适用于 agy/);
   rmSync(root, { recursive: true, force: true, maxRetries: 3 });
 });
 
@@ -335,6 +337,19 @@ test('a cockpit approval allow executes once and a denial carries its explanatio
   await until(() => local.session(store.getStageTask(stage.id)).rounds[2]?.state === 'review');
   assert.equal(existsSync(join(worktree, 'approved-3.txt')), false);
   assert.match(local.session(store.getStageTask(stage.id)).rounds[2].steps.find(step => step.id === 'toolu-approval-3').output, /先确认路径，再执行/);
+
+  // 停在待审批时切到「全量放开」，立即放行当前请求，且后续请求自动允许而不产生审批卡。
+  await local.sendInput(store.getStageTask(stage.id), '审批通过测试：切到全量放开', 'admin');
+  await until(() => local.session(store.getStageTask(stage.id)).approvals.find(approval => approval.status === 'pending'));
+  await local.setPermissionMode(store.getStageTask(stage.id), 'bypassPermissions', 'admin');
+  await until(() => local.session(store.getStageTask(stage.id)).rounds[3]?.state === 'review');
+  assert.equal(readFileSync(join(worktree, 'approved-4.txt'), 'utf8'), 'executed');
+
+  const countBeforeAuto = local.session(store.getStageTask(stage.id)).approvals.length;
+  await local.sendInput(store.getStageTask(stage.id), '审批通过测试：自动放行', 'admin');
+  await until(() => local.session(store.getStageTask(stage.id)).rounds[4]?.state === 'review');
+  assert.equal(readFileSync(join(worktree, 'approved-5.txt'), 'utf8'), 'executed');
+  assert.equal(local.session(store.getStageTask(stage.id)).approvals.length, countBeforeAuto);
 });
 
 test('escape waits for the current turn, stops the relay before terminal resume, then reconnects the same Claude session', async t => {
@@ -435,4 +450,112 @@ test('escape interrupts a running turn before releasing the session to the termi
   const receipt = JSON.parse(readFileSync(join(config.dataDir, 'control', `${stage.id}-a1`, 'receipts', 'state.json'), 'utf8'));
   assert.ok(receipt.exitedAt);
   assert.equal(processAlive(receipt.pid), false);
+});
+
+test('Claude Code cockpit passes initial --model, syncs runtime model & options, handles set_model & error rollback, and preserves model on resume', async t => {
+  const root = mkdtempSync(join(tmpdir(), 'cockpit-claude-model-'));
+  const source = gitFixture(root);
+  const config = localConfig(root, source);
+  const claudeHome = join(root, 'claude-home');
+  const argsFile = join(root, 'args.jsonl');
+  const { db } = openDatabase(join(root, 'core.db'));
+  const store = new TaskStore(db);
+  const local = new LocalStageExecutor({
+    dataDir: config.dataDir,
+    worktreeDir: join(root, 'worktrees'),
+    command: [process.execPath, resolve('tests/fixtures/cockpit-cli.cjs')],
+    env: { CLAUDE_CONFIG_DIR: claudeHome, COCKPIT_ARGS_FILE: argsFile },
+  });
+  const scheduler = new TaskScheduler(store, local, config.projects, { owner: 'claude-model-core', agents: new AgentRegistry(config.agents, config.projects, [], {}, true), leaseMs: 1000, pollIntervalMs: 50, globalConcurrency: 1 });
+  const item = store.createWorkItem({ projectId: 'p', template: 'session', title: 'Claude 模型选择', goal: '先使用 sonnet 运行一轮', model: 'sonnet', requestedAgents: { develop: 'claude' } });
+  const [stage] = store.listStageTasks(item.id);
+  scheduler.start();
+  t.after(async () => { await scheduler.stop(); await local.ensureStopped(store.getStageTask(stage.id)).catch(() => {}); db.close(); rmSync(root, { recursive: true, force: true, maxRetries: 3 }); });
+
+  await until(() => local.session(store.getStageTask(stage.id)).state === 'review');
+  const initialArgs = JSON.parse(readFileSync(argsFile, 'utf8').trim().split('\n')[0]);
+  const modelFlag = initialArgs.indexOf('--model');
+  assert.ok(modelFlag >= 0 && initialArgs[modelFlag + 1] === 'sonnet');
+  let session = local.session(store.getStageTask(stage.id));
+  assert.equal(session.model.requested, 'sonnet');
+  assert.equal(session.model.value, 'sonnet');
+  assert.equal(session.model.source, 'claude');
+  assert.ok(session.model.options.some(opt => opt.value === 'haiku'));
+
+  await local.setModel(store.getStageTask(stage.id), 'haiku', 'admin');
+  await until(() => local.session(store.getStageTask(stage.id)).model.value === 'claude-haiku-4-5' && !local.session(store.getStageTask(stage.id)).model.pending);
+  session = local.session(store.getStageTask(stage.id));
+  assert.equal(session.model.requested, 'haiku');
+  assert.equal(session.model.error, undefined);
+
+  await local.setModel(store.getStageTask(stage.id), 'invalid-model', 'admin');
+  await until(() => local.session(store.getStageTask(stage.id)).model.error);
+  session = local.session(store.getStageTask(stage.id));
+  assert.match(session.model.error, /not supported/);
+  assert.equal(session.model.requested, 'claude-haiku-4-5');
+  assert.equal(session.model.value, 'claude-haiku-4-5');
+
+  await local.escape(store.getStageTask(stage.id), 'now', 'admin');
+  await until(() => local.session(store.getStageTask(stage.id)).state === 'elsewhere');
+  await scheduler.controlWorkItem(item.id, 'resume', { stageId: stage.id, attempt: 1 }, 'admin');
+  await until(() => store.getStageTask(stage.id).attempts === 2 && store.getStageTask(stage.id).status === 'claimed');
+  const lines = await until(() => {
+    const raw = readFileSync(argsFile, 'utf8').trim().split('\n').filter(Boolean);
+    return raw.length >= 2 ? raw : undefined;
+  });
+  const resumedArgs = JSON.parse(lines[1]);
+  const resumedModelFlag = resumedArgs.indexOf('--model');
+  assert.ok(resumedModelFlag >= 0 && resumedArgs[resumedModelFlag + 1] === 'claude-haiku-4-5');
+});
+
+test('cockpit API exposes model catalog, validates work-item model by template, and switches stage model without intervention', async t => {
+  const root = mkdtempSync(join(tmpdir(), 'cockpit-api-model-'));
+  const source = gitFixture(root);
+  const config = localConfig(root, source);
+  const { db } = openDatabase(join(root, 'core.db'));
+  const store = new TaskStore(db);
+  const local = new LocalStageExecutor({ dataDir: config.dataDir, worktreeDir: join(root, 'worktrees'), command: [process.execPath, resolve('tests/fixtures/cockpit-cli.cjs')], env: { CLAUDE_CONFIG_DIR: join(root, 'claude-home') } });
+  const scheduler = new TaskScheduler(store, local, config.projects, { owner: 'api-model-core', agents: new AgentRegistry(config.agents, config.projects, [], {}, true), leaseMs: 1000, pollIntervalMs: 50, globalConcurrency: 1 });
+  const tokens = new AdminTokenStore(db); const token = tokens.issue();
+  const server = createTaskCenterServer({ store, tokens, projects: config.projects, ledger: new UsageLedger(db), controls: scheduler, liveInput: local,
+    cockpit: { executor: local, projectId: 'p', agents: config.agents } });
+  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+  scheduler.start();
+  t.after(async () => {
+    await scheduler.stop();
+    for (const item of store.listWorkItems()) for (const stage of store.listStageTasks(item.id)) await local.ensureStopped(stage).catch(() => {});
+    server.closeAllConnections(); await new Promise(resolve => server.close(resolve)); db.close(); rmSync(root, { recursive: true, force: true, maxRetries: 3 });
+  });
+  const request = async (path, body) => {
+    const response = await fetch(`http://127.0.0.1:${server.address().port}/api/v1${path}`, {
+      method: body === undefined ? 'GET' : 'POST',
+      headers: { authorization: `Bearer ${token}`, 'content-type': 'application/json' },
+      ...(body === undefined ? {} : { body: JSON.stringify(body) }),
+    });
+    return { status: response.status, body: await response.json() };
+  };
+
+  const initial = await request('/cockpit');
+  assert.equal(initial.status, 200);
+  CockpitSchema.parse(initial.body);
+  assert.equal(initial.body.agents[0].allowCustomModel, true);
+  assert.ok(initial.body.agents[0].models.some(opt => opt.value === 'sonnet'));
+
+  const nonSession = await request('/work-items', { projectId: 'p', template: 'development', title: '非会话模型拒绝', goal: 'reject model', model: 'sonnet' });
+  assert.equal(nonSession.status, 400);
+
+  const created = await request('/work-items', { projectId: 'p', template: 'session', title: 'API 模型切换', goal: '验证 API', agents: { develop: 'claude' }, model: 'sonnet' });
+  assert.equal(created.status, 201, JSON.stringify(created.body));
+  assert.equal(created.body.model, 'sonnet');
+  const stageId = created.body.stages[0].id;
+  await until(() => local.session(store.getStageTask(stageId)).state === 'review');
+
+  const changed = await request(`/stages/${stageId}/model?attempt=1`, { model: 'haiku' });
+  assert.equal(changed.status, 202, JSON.stringify(changed.body));
+  assert.equal(changed.body.model, 'haiku');
+  await until(() => local.session(store.getStageTask(stageId)).model.value === 'claude-haiku-4-5');
+  const modelEvent = store.listEventsAfter(0).find(event => event.type === 'stage_task.model');
+  assert.deepEqual([modelEvent.payload.from, modelEvent.payload.to], ['sonnet', 'haiku']);
+  assert.equal(store.listInterventions({ workItemId: created.body.id }).length, 0);
+  assert.equal(Boolean(buildOpenApiDocument('test').paths['/api/v1/stages/{id}/model']?.post), true);
 });

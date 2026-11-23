@@ -3,7 +3,9 @@ import { existsSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import type { ApprovalRequest, AttemptInbox, InboxEntry, TurnSignal } from './live-input.js';
 import { cloneSessionRound, entryDelivered, sessionConclusion, syncRoundInputDelivery, type IncrementalReplayParser, type SessionRound, type SessionStep, type SessionStepKind } from './session.js';
-import type { AgyPermissionMode } from './permission.js';
+import type { AgyPermissionMode, CockpitPermissionMode } from './permission.js';
+import { coerceStoredPermissionMode } from './permission.js';
+import { parseAgyConfigOptions } from './session-model.js';
 
 interface RpcMessage {
   id?: string | number;
@@ -16,8 +18,14 @@ interface RpcMessage {
 interface AgyState {
   cwd: string;
   permissionMode: AgyPermissionMode;
+  requestedModel?: string;
+  initialModel?: string;
   model?: string;
   modelConfigId?: string;
+  modelOptions?: Array<{ value: string; name?: string }>;
+  modelError?: string;
+  modelErrorSeq?: number;
+  modelSettledSeq?: number;
   authMethod?: string;
   resumeSessionId?: string;
   sessionId?: string;
@@ -48,8 +56,22 @@ export function agyCancelLine(sessionId: string): string {
   return agyNotificationLine('session/cancel', { sessionId });
 }
 
-export function agyModeLine(seq: number, sessionId: string, mode: AgyPermissionMode): string {
-  return agyRequestLine(seq, 'session/set_mode', { sessionId, modeId: mode });
+export type AgyAcpMode = 'default' | 'auto' | 'accept-edits' | 'plan';
+
+/** 将驾驶舱三档统一权限映射到 agy ACP 原生模式 ID。 */
+export function agyAcpModeForPermission(mode: CockpitPermissionMode): AgyAcpMode {
+  if (mode === 'default' || mode === 'untrusted') return 'default';
+  if (mode === 'accept-edits') return 'accept-edits';
+  if (mode === 'plan') return 'plan';
+  return 'auto';
+}
+
+export function agyModeLine(seq: number, sessionId: string, mode: CockpitPermissionMode): string {
+  return agyRequestLine(seq, 'session/set_mode', { sessionId, modeId: agyAcpModeForPermission(mode) });
+}
+
+export function agyConfigOptionLine(seq: number, sessionId: string, configId: string, value: string): string {
+  return agyRequestLine(seq, 'session/set_config_option', { sessionId, configId, value });
 }
 
 const CONTROL_DIR_STATE = 'agy.json';
@@ -64,7 +86,8 @@ export class AgyDriver {
 
   constructor(private readonly inbox: AttemptInbox, controlDir: string, initial: AgyState) {
     this.file = join(controlDir, CONTROL_DIR_STATE);
-    this.state = readState(this.file) ?? initial;
+    const stored = readState(this.file);
+    this.state = stored ? { ...stored, permissionMode: coerceStoredPermissionMode(stored.permissionMode as CockpitPermissionMode) } : initial;
     if (!existsSync(this.file)) this.save(this.state);
   }
 
@@ -86,6 +109,26 @@ export class AgyDriver {
     if (!Number.isSafeInteger(seq)) return;
     const entry = this.inbox.entries().find(candidate => candidate.seq === seq);
     if (!entry?.method) return;
+    if (entry.method === 'session/set_config_option') {
+      if (message.error) {
+        this.state.modelError = String(message.error.message ?? 'agy ACP 拒绝切换该模型');
+        this.state.modelErrorSeq = entry.seq;
+        this.state.modelSettledSeq = entry.seq;
+        this.state.requestedModel = this.state.model ?? this.state.initialModel ?? 'default';
+      } else {
+        if (Array.isArray(message.result?.configOptions)) {
+          this.applyConfigOptions(message.result.configOptions);
+        } else if (typeof entry.text === 'string' && entry.text.trim()) {
+          this.state.model = entry.text.trim();
+        }
+        delete this.state.modelError;
+        delete this.state.modelErrorSeq;
+        this.state.modelSettledSeq = entry.seq;
+      }
+      if (!this.state.ready) this.setModeOrReady();
+      this.save(this.state);
+      return;
+    }
     if (message.error) {
       this.fail(`${entry.method} 失败：${String(message.error.message ?? 'ACP 请求失败')}`);
       return;
@@ -108,8 +151,7 @@ export class AgyDriver {
         break;
       case 'session/set_mode':
         this.state.permissionMode = (entry.text as AgyPermissionMode | undefined) ?? this.state.permissionMode;
-        this.state.ready = true;
-        this.queueInitialPrompt();
+        this.setConfigModelOrReady();
         break;
     }
     this.save(this.state);
@@ -137,10 +179,28 @@ export class AgyDriver {
   }
 
   private setModeOrPrompt(): void {
-    if (this.state.permissionMode !== 'default') {
-      this.queueOnce('session/set_mode', { sessionId: this.state.sessionId, modeId: this.state.permissionMode }, this.state.permissionMode);
+    const modeId = agyAcpModeForPermission(this.state.permissionMode);
+    if (modeId !== 'default') {
+      this.queueOnce('session/set_mode', { sessionId: this.state.sessionId, modeId }, this.state.permissionMode);
       return;
     }
+    this.setConfigModelOrReady();
+  }
+
+  private setConfigModelOrReady(): void {
+    const requested = this.state.requestedModel?.trim();
+    if (!requested || requested === 'default' || requested === this.state.model) {
+      this.setModeOrReady();
+      return;
+    }
+    const known = this.state.modelOptions ?? [];
+    if (this.state.modelConfigId && (!known.length || known.some(option => option.value === requested))) {
+      this.queueOnce('session/set_config_option', { sessionId: this.state.sessionId, configId: this.state.modelConfigId, value: requested }, requested);
+      return;
+    }
+    this.state.modelError = `agy ACP 当前不支持模型 ${requested}，已使用默认模型${this.state.model ? ` ${this.state.model}` : ''}`;
+    this.state.modelErrorSeq = 0;
+    this.state.requestedModel = this.state.model ?? this.state.initialModel ?? 'default';
     this.setModeOrReady();
   }
 
@@ -160,34 +220,47 @@ export class AgyDriver {
   private onUpdate(update?: Record<string, unknown>): void {
     if (update?.sessionUpdate === 'current_mode_update') {
       const modeId = update.currentModeId;
-      if (modeId === 'default' || modeId === 'accept-edits' || modeId === 'plan') {
-        this.state.permissionMode = modeId;
+      if (modeId === 'default') {
+        this.state.permissionMode = 'default';
+        this.save(this.state);
+      } else if (modeId === 'auto' && this.state.permissionMode !== 'bypassPermissions') {
+        this.state.permissionMode = 'auto';
         this.save(this.state);
       }
       return;
     }
     if (update?.sessionUpdate === 'config_option_update') {
+      if (Array.isArray(update.configOptions)) {
+        this.applyConfigOptions(update.configOptions);
+        this.save(this.state);
+        return;
+      }
       const configId = typeof update.configId === 'string' ? update.configId : undefined;
       if (configId !== this.state.modelConfigId && configId?.toLowerCase() !== 'model' && update.category !== 'model') return;
       const value = update.value ?? update.currentValue;
-      if (typeof value === 'string' && value.trim()) this.state.model = value;
-      else delete this.state.model;
+      if (typeof value === 'string' && value.trim()) {
+        this.state.model = value.trim();
+        if (!this.state.initialModel) this.state.initialModel = value.trim();
+      } else delete this.state.model;
       if (configId) this.state.modelConfigId = configId;
       this.save(this.state);
     }
   }
 
   private readModelOption(result: Record<string, unknown>): void {
-    const options = Array.isArray(result.configOptions) ? result.configOptions as Array<Record<string, unknown>> : [];
-    const option = options.find(candidate => candidate.category === 'model' || (typeof candidate.id === 'string' && candidate.id.toLowerCase() === 'model'));
-    const value = option?.currentValue;
-    if (option && typeof value === 'string' && value.trim()) {
-      this.state.model = value;
-      if (typeof option.id === 'string' && option.id) this.state.modelConfigId = option.id;
-      else delete this.state.modelConfigId;
-    } else {
+    this.applyConfigOptions(result.configOptions);
+  }
+
+  private applyConfigOptions(rawOptions: unknown): void {
+    const parsed = parseAgyConfigOptions(rawOptions);
+    if (parsed.configId) this.state.modelConfigId = parsed.configId;
+    else if (Array.isArray(rawOptions)) delete this.state.modelConfigId;
+    if (parsed.options.length) this.state.modelOptions = parsed.options;
+    if (parsed.currentValue) {
+      this.state.model = parsed.currentValue;
+      if (!this.state.initialModel) this.state.initialModel = parsed.currentValue;
+    } else if (Array.isArray(rawOptions) && !parsed.configId) {
       delete this.state.model;
-      delete this.state.modelConfigId;
     }
   }
 
@@ -233,8 +306,10 @@ export function agyPermissionRequest(line: string): Omit<ApprovalRequest, 'at'> 
 /** ACP has no free-form denial message field; the option itself remains one-shot. */
 export function agyApprovalLine(request: Pick<ApprovalRequest, 'id' | 'rpcId' | 'options'>, allow: boolean, _message: string): string {
   const options = Array.isArray(request.options) ? request.options as Array<Record<string, unknown>> : [];
-  const desired = allow ? 'allow_once' : 'reject_once';
-  const option = options.find(candidate => candidate.kind === desired && typeof candidate.optionId === 'string');
+  const preferredKinds = allow ? ['allow_once', 'allow_always'] : ['reject_once'];
+  const option = preferredKinds
+    .map(kind => options.find(candidate => candidate.kind === kind && typeof candidate.optionId === 'string'))
+    .find(Boolean);
   return JSON.stringify({ jsonrpc: '2.0', id: request.rpcId ?? request.id,
     result: { outcome: option ? { outcome: 'selected', optionId: option.optionId } : { outcome: 'cancelled' } } });
 }
