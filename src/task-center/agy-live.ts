@@ -6,7 +6,7 @@ import { inlineImages, publicAttachment, type DeliveredAttachment } from './atta
 import { cloneSessionRound, entryDelivered, inputAttachments, sessionConclusion, syncRoundInputDelivery, type IncrementalReplayParser, type SessionRound, type SessionState, type SessionStep, type SessionStepKind } from './session.js';
 import type { AgyPermissionMode, CockpitPermissionMode } from './permission.js';
 import { coerceStoredPermissionMode } from './permission.js';
-import { parseAgyConfigOptions } from './session-model.js';
+import { parseAgyConfigOptions, parseAgyThoughtOptions } from './session-model.js';
 
 interface RpcMessage {
   id?: string | number;
@@ -27,6 +27,14 @@ interface AgyState {
   modelError?: string;
   modelErrorSeq?: number;
   modelSettledSeq?: number;
+  requestedEffort?: string;
+  initialEffort?: string;
+  effort?: string;
+  effortConfigId?: string;
+  effortOptions?: string[];
+  effortError?: string;
+  effortErrorSeq?: number;
+  effortSettledSeq?: number;
   authMethod?: string;
   resumeSessionId?: string;
   sessionId?: string;
@@ -117,6 +125,29 @@ export class AgyDriver {
     const entry = this.inbox.entries().find(candidate => candidate.seq === seq);
     if (!entry?.method) return;
     if (entry.method === 'session/set_config_option') {
+      const sentConfigId = parseRpc(entry.line ?? '{}')?.params?.configId;
+      const isEffort = entry.kind === 'effort'
+        || (typeof sentConfigId === 'string' && (sentConfigId === this.state.effortConfigId || sentConfigId.toLowerCase() === 'thought_level'));
+      if (isEffort) {
+        if (message.error) {
+          this.state.effortError = String(message.error.message ?? 'agy ACP 拒绝切换思考强度');
+          this.state.effortErrorSeq = entry.seq;
+          this.state.effortSettledSeq = entry.seq;
+          this.state.requestedEffort = this.state.effort ?? this.state.initialEffort ?? 'default';
+        } else {
+          if (Array.isArray(message.result?.configOptions)) {
+            this.applyConfigOptions(message.result.configOptions);
+          } else if (typeof entry.text === 'string' && entry.text.trim()) {
+            this.state.effort = entry.text.trim().toLowerCase();
+          }
+          delete this.state.effortError;
+          delete this.state.effortErrorSeq;
+          this.state.effortSettledSeq = entry.seq;
+        }
+        if (!this.state.ready) this.setModeOrReady();
+        this.save(this.state);
+        return;
+      }
       if (message.error) {
         this.state.modelError = String(message.error.message ?? 'agy ACP 拒绝切换该模型');
         this.state.modelErrorSeq = entry.seq;
@@ -132,7 +163,7 @@ export class AgyDriver {
         delete this.state.modelErrorSeq;
         this.state.modelSettledSeq = entry.seq;
       }
-      if (!this.state.ready) this.setModeOrReady();
+      if (!this.state.ready) this.setConfigEffortOrReady();
       this.save(this.state);
       return;
     }
@@ -197,7 +228,7 @@ export class AgyDriver {
   private setConfigModelOrReady(): void {
     const requested = this.state.requestedModel?.trim();
     if (!requested || requested === 'default' || requested === this.state.model) {
-      this.setModeOrReady();
+      this.setConfigEffortOrReady();
       return;
     }
     const known = this.state.modelOptions ?? [];
@@ -208,6 +239,23 @@ export class AgyDriver {
     this.state.modelError = `agy ACP 当前不支持模型 ${requested}，已使用默认模型${this.state.model ? ` ${this.state.model}` : ''}`;
     this.state.modelErrorSeq = 0;
     this.state.requestedModel = this.state.model ?? this.state.initialModel ?? 'default';
+    this.setConfigEffortOrReady();
+  }
+
+  private setConfigEffortOrReady(): void {
+    const requested = this.state.requestedEffort?.trim().toLowerCase();
+    if (!requested || requested === 'default' || requested === this.state.effort) {
+      this.setModeOrReady();
+      return;
+    }
+    const known = this.state.effortOptions ?? [];
+    if (this.state.effortConfigId && (!known.length || known.includes(requested))) {
+      this.queueOnce('session/set_config_option', { sessionId: this.state.sessionId, configId: this.state.effortConfigId, value: requested }, requested);
+      return;
+    }
+    this.state.effortError = `agy ACP 当前不支持思考强度 ${requested}，已使用默认档${this.state.effort ? ` ${this.state.effort}` : ''}`;
+    this.state.effortErrorSeq = 0;
+    this.state.requestedEffort = this.state.effort ?? this.state.initialEffort ?? 'default';
     this.setModeOrReady();
   }
 
@@ -245,6 +293,18 @@ export class AgyDriver {
         return;
       }
       const configId = typeof update.configId === 'string' ? update.configId : undefined;
+      const isThought = configId === this.state.effortConfigId || configId?.toLowerCase() === 'thought_level' || update.category === 'thought_level';
+      if (isThought) {
+        const value = update.value ?? update.currentValue;
+        if (typeof value === 'string' && value.trim()) {
+          const clean = value.trim().toLowerCase();
+          this.state.effort = clean;
+          if (!this.state.initialEffort) this.state.initialEffort = clean;
+        } else delete this.state.effort;
+        if (configId) this.state.effortConfigId = configId;
+        this.save(this.state);
+        return;
+      }
       if (configId !== this.state.modelConfigId && configId?.toLowerCase() !== 'model' && update.category !== 'model') return;
       const value = update.value ?? update.currentValue;
       if (typeof value === 'string' && value.trim()) {
@@ -271,10 +331,28 @@ export class AgyDriver {
     } else if (Array.isArray(rawOptions) && !parsed.configId) {
       delete this.state.model;
     }
+
+    const thought = parseAgyThoughtOptions(rawOptions);
+    if (thought.configId) this.state.effortConfigId = thought.configId;
+    else if (Array.isArray(rawOptions)) delete this.state.effortConfigId;
+    if (thought.options.length) this.state.effortOptions = thought.options;
+    if (thought.currentValue) {
+      this.state.effort = thought.currentValue;
+      if (!this.state.initialEffort) this.state.initialEffort = thought.currentValue;
+    } else if (Array.isArray(rawOptions) && !thought.configId) {
+      delete this.state.effort;
+    }
   }
 
   private queueOnce(method: string, params: Record<string, unknown>, text?: string): void {
-    if (this.inbox.entries().some(entry => entry.kind === 'protocol' && entry.method === method)) return;
+    const targetConfigId = typeof params.configId === 'string' ? params.configId : undefined;
+    const already = this.inbox.entries().some(entry => {
+      if (entry.kind !== 'protocol' || entry.method !== method) return false;
+      if (!targetConfigId) return true;
+      const sentConfigId = parseRpc(entry.line ?? '{}')?.params?.configId;
+      return sentConfigId === targetConfigId;
+    });
+    if (already) return;
     this.inbox.send(seq => agyRequestLine(seq, method, params), { actor: 'core', kind: 'protocol', method, ...(text ? { text } : {}) });
   }
 

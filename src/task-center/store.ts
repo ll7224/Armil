@@ -80,6 +80,8 @@ export interface WorkItem {
   permissionMode?: CockpitPermissionMode;
   /** 驾驶舱会话初始请求的模型（'default' 或具体模型 ID）；旧工作项与非会话工作项缺省 */
   model?: string;
+  /** 驾驶舱会话初始请求的思考强度（'default' 或 low/medium/high/xhigh/max/ultra）；旧工作项与非会话工作项缺省 */
+  effort?: string;
   /** 驾驶舱手动转交的固定来源；首次执行从该提交创建新 worktree。 */
   sessionSource?: SessionHandoffSource;
   /** 驾驶舱会话开始时带的附件（只有公开信息）；认领时复制进工作项的附件目录交给 Agent */
@@ -216,6 +218,8 @@ export interface NewWorkItem {
   permissionMode?: CockpitPermissionMode;
   /** 新建本机会话时选择的初始模型；不填则沿用 Agent 默认 */
   model?: string;
+  /** 新建本机会话时选择的初始思考强度；不填则沿用模型默认 */
+  effort?: string;
   /** 驾驶舱会话开始时带的附件；调用方先经 AttachmentStore.resolve 核对存在 */
   attachments?: AttachmentMeta[];
 }
@@ -652,6 +656,8 @@ export type TaskEvent =
   | { seq: number; type: 'stage_task.permission_mode'; createdAt: string; payload: { workItemId: string; stageId: string; attempt: number; from: CockpitPermissionMode; to: CockpitPermissionMode; inputSeq?: number; actor: string } }
   /** 驾驶舱中会话模型的变更；不计入人工介入 */
   | { seq: number; type: 'stage_task.model'; createdAt: string; payload: { workItemId: string; stageId: string; attempt: number; from?: string; to: string; inputSeq?: number; actor: string } }
+  /** 驾驶舱中会话思考强度的变更；不计入人工介入 */
+  | { seq: number; type: 'stage_task.effort'; createdAt: string; payload: { workItemId: string; stageId: string; attempt: number; from?: string; to: string; inputSeq?: number; actor: string } }
   /** 驾驶舱人工介入记录；权限模式切换与查看不产生此事件 */
   | { seq: number; type: 'intervention.recorded'; createdAt: string; payload: { intervention: Intervention } }
   /** 审批规则的代办（大厅 L7）：登记待执行、执行、撤销或跳过 */
@@ -791,6 +797,7 @@ function toWorkItem(row: Row): WorkItem {
     ...(row.requested_agents != null ? { requestedAgents: JSON.parse(row.requested_agents as string) as Record<string, string> } : {}),
     ...(row.permission_mode != null ? { permissionMode: row.permission_mode as CockpitPermissionMode } : {}),
     ...(row.model != null ? { model: row.model as string } : {}),
+    ...(row.effort != null ? { effort: row.effort as string } : {}),
     ...(row.session_source != null ? { sessionSource: JSON.parse(row.session_source as string) as SessionHandoffSource } : {}),
     ...(row.attachments != null ? { attachments: JSON.parse(row.attachments as string) as AttachmentMeta[] } : {}),
     ...(row.published_by != null ? { publishedBy: row.published_by as string } : {}),
@@ -1203,6 +1210,20 @@ export class TaskStore {
     });
   }
 
+  /** 记下驾驶舱会话的思考强度切换；思考强度变化不属于介入计数。 */
+  recordEffortChange(stage: StageTask, from: string | undefined, to: string, inputSeq: number | undefined, actor: string): void {
+    const at = new Date(this.now()).toISOString();
+    this.transaction(() => {
+      const current = this.getStageTask(stage.id);
+      if (!current || current.status !== 'claimed' || current.attempts !== stage.attempts)
+        throw new WorkItemControlError(409, '执行尝试已变化，思考强度设置没有应用');
+      if (from !== to) this.appendEvent('stage_task.effort', {
+        workItemId: stage.workItemId, stageId: stage.id, attempt: stage.attempts,
+        ...(from !== undefined ? { from } : {}), to, ...(inputSeq !== undefined ? { inputSeq } : {}), actor,
+      }, at);
+    });
+  }
+
   /**
    * 人直接接管一次执行（PC-07）：只对指定的、仍在执行的那次尝试有效。同一个人重复接管返回原来的接管、不重复记事件。
    * 接管期间总管与运行中纠正不再向这个任务发指令（见 receiveInstructionIn），交还前不会自动结束。
@@ -1543,12 +1564,12 @@ export class TaskStore {
     const id = randomUUID();
     const stages = input.template ? templateStages(input.template, { needsProduct: input.needsProduct }) : [CLASSIFY_STAGE];
     this.db.prepare(`
-      INSERT INTO work_items (id, project_id, template, title, goal, background, status, classification, source, requested_agents, published_by, machine_id, permission_mode, model, session_source, attachments, created_at, updated_at)
-      VALUES (?, ?, ?, ?, ?, ?, 'pending', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      INSERT INTO work_items (id, project_id, template, title, goal, background, status, classification, source, requested_agents, published_by, machine_id, permission_mode, model, effort, session_source, attachments, created_at, updated_at)
+      VALUES (?, ?, ?, ?, ?, ?, 'pending', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     `).run(id, input.projectId, input.template ?? TRIAGE_TEMPLATE, input.title, input.goal, input.background ?? null,
       input.classification ? JSON.stringify(input.classification) : null, input.source ? JSON.stringify(input.source) : null,
       input.requestedAgents && Object.keys(input.requestedAgents).length ? JSON.stringify(input.requestedAgents) : null, input.publishedBy ?? null,
-      input.machineId ?? null, input.permissionMode ?? null, input.model ?? null, sessionSource ? JSON.stringify(sessionSource) : null,
+      input.machineId ?? null, input.permissionMode ?? null, input.model ?? null, input.effort ?? null, sessionSource ? JSON.stringify(sessionSource) : null,
       input.attachments?.length ? JSON.stringify(input.attachments.map(publicAttachment)) : null, at, at);
     this.insertStages(id, 0, stages, at);
     this.appendEvent('work_item.created', { workItem: this.getWorkItem(id)!, stages: this.listStageTasks(id) }, at);

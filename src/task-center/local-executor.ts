@@ -12,13 +12,13 @@ import { gunzipSync } from 'node:zlib';
 import { processAlive, processStartedAt } from '../core/process-identity.js';
 import { stageLogPath } from './docker-executor.js';
 import { isShutdown, stagePrompt, type InterruptedAttempt, type StageExecution, type StageExecutor, type StageResult } from './executor.js';
-import { approvalDetail, AttemptInbox, claudeApprovalLine, claudeApprovalRequest, CLAUDE_MODEL_ID_PREFIX, claudeInitializeModels, claudeInitModel, claudeInterruptLine, claudeModelLine, claudeModelResponse, claudeModeLine, claudeSessionExists, claudeSessionPath, claudeSessionProcesses, claudeUserLine, type ApprovalView, type InboxEntry } from './live-input.js';
+import { approvalDetail, AttemptInbox, claudeApprovalLine, claudeApprovalRequest, CLAUDE_EFFORT_ID_PREFIX, CLAUDE_MODEL_ID_PREFIX, claudeEffortLine, claudeEffortResponse, claudeInitializeModels, claudeInitModel, claudeInterruptLine, claudeModelLine, claudeModelResponse, claudeModeLine, claudeSessionExists, claudeSessionPath, claudeSessionProcesses, claudeUserLine, type ApprovalView, type InboxEntry } from './live-input.js';
 import { agyAcpModeForPermission, agyApprovalLine, agyCancelLine, agyConfigOptionLine, AgyDriver, agyModeLine, agyPermissionRequest, agyPromptLine, agyTranscriptLastStep, agyTranscriptPath, createAgyReplayParser, parseAgyTranscriptRounds } from './agy-live.js';
 import { CodexDriver, codexApprovalLine, codexHandshake, codexInterrupt, codexSendText, codexServerRequest, codexSessionFiles, codexTurnSettings, readCodexState, saveCodexPrompt } from './codex-live.js';
 import { parseCodexRolloutRounds, parseCodexSessionRounds } from './codex-session.js';
 import { createClaudeReplayParser, inputAttachments, parseClaudeProjectRounds, SESSION_STATUS_PROMPT, syncRoundInputDelivery, type IncrementalReplayParser, type SessionInput, type SessionRound, type SessionState } from './session.js';
 import { coerceStoredPermissionMode, defaultPermissionModeForEngine, normalizePermissionMode, type AgyPermissionMode, type CockpitPermissionMode } from './permission.js';
-import { normalizeRequestedModel, validateSessionModel, type LocalModelCatalog, type SessionModelOption } from './session-model.js';
+import { normalizeRequestedEffort, normalizeRequestedModel, validateSessionEffort, validateSessionModel, type LocalModelCatalog, type SessionModelOption } from './session-model.js';
 import type { AgentConfig, AgentEngine, ProjectConfig } from './config.js';
 import type { SessionHandoffSource, StageTask, TakeoverSnapshot, TaskStore, WorkItem } from './store.js';
 import { AttachmentStore, inlineImages, publicAttachment, sizeLabel, withAttachmentNote, type AttachmentMeta } from './attachments.js';
@@ -46,6 +46,10 @@ interface LocalRecord {
   runtimeModelOptions?: SessionModelOption[];
   modelError?: string;
   modelSettledSeq?: number;
+  requestedEffort?: string;
+  runtimeEffort?: string;
+  effortError?: string;
+  effortSettledSeq?: number;
   handedOffAt?: string;
   handoffTranscriptStep?: number;
   resumedTranscriptStep?: number;
@@ -235,6 +239,17 @@ interface LocalCockpitSession {
     source?: 'claude' | 'codex' | 'acp';
     options?: SessionModelOption[];
     switchable: boolean;
+    pending?: boolean;
+    appliesNextTurn?: boolean;
+    error?: string;
+  };
+  effort?: {
+    requested: string;
+    value?: string;
+    supported?: string[];
+    defaultEffort?: string;
+    switchable: boolean;
+    pending?: boolean;
     appliesNextTurn?: boolean;
     error?: string;
   };
@@ -522,8 +537,9 @@ export class LocalStageExecutor implements StageExecutor {
       ? coerceStoredPermissionMode(rawPermissionMode)
       : normalizePermissionMode(agent.engine, rawPermissionMode);
     const requestedModel = normalizeRequestedModel(previous?.requestedModel ?? workItem.model ?? agent.model);
+    const requestedEffort = normalizeRequestedEffort(previous?.requestedEffort ?? workItem.effort);
     const sessionId = previousSessionId ?? (agent.engine === 'claude-code' ? randomUUID() : undefined);
-    const record: LocalRecord = { engine: agent.engine, ...(sessionId ? { sessionId } : {}), worktree, branch, base, permissionMode, requestedModel,
+    const record: LocalRecord = { engine: agent.engine, ...(sessionId ? { sessionId } : {}), worktree, branch, base, permissionMode, requestedModel, requestedEffort,
       startedAt: new Date().toISOString(), controlDir: dir, ...(resuming ? { resumedFrom: stage.resumedFrom } : {}),
       ...(resumedTranscriptStep === undefined ? {} : { resumedTranscriptStep }) };
     writeJson(join(dir, 'local.json'), record);
@@ -543,7 +559,8 @@ export class LocalStageExecutor implements StageExecutor {
       ? this.options.codexCommand ?? ['codex', 'app-server'] : this.options.command ?? ['claude'];
     const authMethod = this.options.env?.GEMINI_API_KEY || process.env.GEMINI_API_KEY || command.some(part => /magpie/i.test(part)) ? 'gemini-api-key' : 'oauth-personal';
     const agyDriver = agent.engine === 'agy' ? new AgyDriver(inbox, dir, { cwd: worktree, permissionMode: permissionMode as AgyPermissionMode,
-      ...(requestedModel !== 'default' ? { requestedModel } : {}), authMethod,
+      ...(requestedModel !== 'default' ? { requestedModel } : {}),
+      ...(requestedEffort !== 'default' ? { requestedEffort } : {}), authMethod,
       ...(previousSessionId ? { resumeSessionId: previousSessionId } : {}), ...(!resuming ? { promptText: prompt, promptLabel: workItem.goal, ...(delivered.length ? { promptAttachments: delivered } : {}) } : {}) }) : undefined;
     agyDriver?.start();
     // 使用仓库同一份 relay，按本次尝试留存 .cjs 副本，脱离 ESM 包规则和之后的代码升级。
@@ -567,7 +584,8 @@ export class LocalStageExecutor implements StageExecutor {
           ...(resuming ? ['--resume', record.sessionId!] : ['--session-id', record.sessionId!]),
           // 放开这个工作项的附件目录：读附件不用每次审批（Codex 的 workspace-write 本来就能读工作区外的文件）
           '--add-dir', this.attachments.workItemDir(workItem.id),
-          ...(requestedModel === 'default' ? [] : ['--model', requestedModel]), '--append-system-prompt', SESSION_STATUS_PROMPT]
+          ...(requestedModel === 'default' ? [] : ['--model', requestedModel]),
+          ...(requestedEffort === 'default' ? [] : ['--effort', requestedEffort]), '--append-system-prompt', SESSION_STATUS_PROMPT]
         : agent.engine === 'codex' ? [...command, ...(requestedModel === 'default' ? [] : ['-c', `model=${JSON.stringify(requestedModel)}`])] : command;
       const relayProcess = spawn(process.execPath, [relay, dir, '--local', '--', ...cliCommand],
       { cwd: worktree, env, detached: true, stdio: ['ignore', stdout, stderr] });
@@ -593,12 +611,14 @@ export class LocalStageExecutor implements StageExecutor {
     const agyDriver = record.engine === 'agy' ? new AgyDriver(inbox, this.dir(stage), {
       cwd: record.worktree, permissionMode: coerceStoredPermissionMode(record.permissionMode) as AgyPermissionMode,
       ...(record.requestedModel && record.requestedModel !== 'default' ? { requestedModel: record.requestedModel } : {}),
+      ...(record.requestedEffort && record.requestedEffort !== 'default' ? { requestedEffort: record.requestedEffort } : {}),
       ...(record.sessionId ? { resumeSessionId: record.sessionId } : {}),
     }) : undefined;
     const codexDriver = record.engine === 'codex' ? new CodexDriver(inbox, this.dir(stage), {
       approvalPolicy: () => codexTurnSettings(coerceStoredPermissionMode(this.record(stage)?.permissionMode)).approvalPolicy,
       sandboxPolicy: () => codexTurnSettings(coerceStoredPermissionMode(this.record(stage)?.permissionMode)).sandboxPolicy,
       model: () => this.record(stage)?.requestedModel,
+      effort: () => this.record(stage)?.requestedEffort,
     }) : undefined;
     let syncedClaudeCatalogKey = '';
     let syncedAgyCatalogKey = '';
@@ -638,12 +658,16 @@ export class LocalStageExecutor implements StageExecutor {
           const state = readCodexState(this.dir(stage));
           const latest = this.record(stage);
           if (latest && ((state.threadId && latest.sessionId !== state.threadId)
-            || (state.model && (latest.runtimeModel !== state.model || latest.runtimeModelSource !== 'codex')))) {
-            writeJson(join(this.dir(stage), 'local.json'), {
+            || (state.model && (latest.runtimeModel !== state.model || latest.runtimeModelSource !== 'codex'))
+            || latest.runtimeEffort !== state.effort)) {
+            const next: LocalRecord = {
               ...latest,
               ...(state.threadId ? { sessionId: state.threadId } : {}),
               ...(state.model ? { runtimeModel: state.model, runtimeModelSource: 'codex' as const } : {}),
-            });
+            };
+            if (state.effort) next.runtimeEffort = state.effort;
+            else delete next.runtimeEffort;
+            writeJson(join(this.dir(stage), 'local.json'), next);
           }
         }
         if (agyDriver) {
@@ -662,11 +686,16 @@ export class LocalStageExecutor implements StageExecutor {
               : undefined;
             const hasNewError = agyState.modelErrorSeq !== undefined && agyState.modelErrorSeq > (latest.modelSettledSeq ?? -1);
             const hasNewSettle = agyState.modelSettledSeq !== undefined && agyState.modelSettledSeq > (latest.modelSettledSeq ?? -1);
+            const hasNewEffortError = agyState.effortErrorSeq !== undefined && agyState.effortErrorSeq > (latest.effortSettledSeq ?? -1);
+            const hasNewEffortSettle = agyState.effortSettledSeq !== undefined && agyState.effortSettledSeq > (latest.effortSettledSeq ?? -1);
             const next: LocalRecord = { ...latest };
             let dirty = false;
             if (agyState.sessionId && next.sessionId !== agyState.sessionId) { next.sessionId = agyState.sessionId; dirty = true; }
             if (agyState.model && (next.runtimeModel !== agyState.model || next.runtimeModelSource !== 'acp')) {
               next.runtimeModel = agyState.model; next.runtimeModelSource = 'acp'; dirty = true;
+            }
+            if (agyState.effort && next.runtimeEffort !== agyState.effort) {
+              next.runtimeEffort = agyState.effort; dirty = true;
             }
             if (nextOptions && JSON.stringify(next.runtimeModelOptions ?? []) !== JSON.stringify(nextOptions)) {
               next.runtimeModelOptions = nextOptions; dirty = true;
@@ -681,13 +710,26 @@ export class LocalStageExecutor implements StageExecutor {
               next.modelSettledSeq = agyState.modelSettledSeq;
               dirty = true;
             }
+            if (hasNewEffortError && agyState.effortError) {
+              next.effortError = agyState.effortError;
+              next.requestedEffort = agyState.requestedEffort ?? agyState.effort ?? next.requestedEffort;
+              next.effortSettledSeq = agyState.effortErrorSeq;
+              dirty = true;
+            } else if (hasNewEffortSettle) {
+              delete next.effortError;
+              next.effortSettledSeq = agyState.effortSettledSeq;
+              dirty = true;
+            }
             if (dirty) writeJson(join(this.dir(stage), 'local.json'), next);
           }
         }
         if (record.engine === 'claude-code') {
           const initModels = claudeInitializeModels(line);
           if (initModels) {
-            const nextOptions: SessionModelOption[] = initModels.options.map(item => ({ value: item.value, label: item.label, source: 'cli' }));
+            const nextOptions: SessionModelOption[] = initModels.options.map(item => ({
+              value: item.value, label: item.label, source: 'cli',
+              ...(item.supportedEfforts?.length ? { supportedEfforts: item.supportedEfforts, ...(item.defaultEffort ? { defaultEffort: item.defaultEffort } : {}) } : {}),
+            }));
             const latest = this.record(stage);
             if (latest && nextOptions.length && JSON.stringify(latest.runtimeModelOptions ?? []) !== JSON.stringify(nextOptions)) {
               writeJson(join(this.dir(stage), 'local.json'), { ...latest, runtimeModelOptions: nextOptions });
@@ -725,6 +767,29 @@ export class LocalStageExecutor implements StageExecutor {
                   requestedModel: latest.runtimeModel ?? 'default',
                   modelError: modelResp.error,
                   modelSettledSeq: match.seq,
+                };
+                writeJson(join(this.dir(stage), 'local.json'), next);
+              }
+            }
+          }
+          const effortResp = claudeEffortResponse(line);
+          if (effortResp) {
+            const match = inbox.entries().find(entry => entry.kind === 'effort' && `${CLAUDE_EFFORT_ID_PREFIX}${entry.seq}` === effortResp.requestId);
+            const latest = this.record(stage);
+            if (match && latest && match.seq > (latest.effortSettledSeq ?? -1)) {
+              if (effortResp.ok) {
+                const target = normalizeRequestedEffort(match.text);
+                const next: LocalRecord = { ...latest, effortSettledSeq: match.seq };
+                if (target === 'default') delete next.runtimeEffort;
+                else next.runtimeEffort = target;
+                delete next.effortError;
+                writeJson(join(this.dir(stage), 'local.json'), next);
+              } else {
+                const next: LocalRecord = {
+                  ...latest,
+                  requestedEffort: latest.runtimeEffort ?? 'default',
+                  effortError: effortResp.error,
+                  effortSettledSeq: match.seq,
                 };
                 writeJson(join(this.dir(stage), 'local.json'), next);
               }
@@ -834,29 +899,68 @@ export class LocalStageExecutor implements StageExecutor {
     }
   }
 
-  session(stage: StageTask, initialPermissionMode: CockpitPermissionMode = 'auto', initialModel = 'default') {
-    if (!stage.attempts) return this.sessionUncached(stage, initialPermissionMode, [], initialModel);
+  session(stage: StageTask, initialPermissionMode: CockpitPermissionMode = 'auto', initialModel = 'default', initialEffort = 'default') {
+    if (!stage.attempts) return this.sessionUncached(stage, initialPermissionMode, [], initialModel, initialEffort);
     const chain = this.sessionChain(stage);
     const key = stage.id;
-    const signature = this.sessionSignature(stage, initialPermissionMode, initialModel, chain);
+    const signature = this.sessionSignature(stage, initialPermissionMode, initialModel, initialEffort, chain);
     const cached = this.sessionCache.get(key);
     if (cached?.signature === signature) {
       this.sessionCache.delete(key); this.sessionCache.set(key, cached);
       if (stage.status === 'needs_attention' || stage.status === 'failed') return { ...cached.value, resume: this.resumeStateSync(stage) };
       return cached.value;
     }
-    const value = this.sessionUncached(stage, initialPermissionMode, chain, initialModel);
+    const value = this.sessionUncached(stage, initialPermissionMode, chain, initialModel, initialEffort);
     this.sessionCache.delete(key);
     this.sessionCache.set(key, { signature, value });
     if (this.sessionCache.size > 100) this.sessionCache.delete(this.sessionCache.keys().next().value!);
     return value;
   }
 
-  private sessionUncached(stage: StageTask, initialPermissionMode: CockpitPermissionMode, providedChain: Array<{ attempt: number; dir: string; record: LocalRecord }>, initialModel = 'default'): LocalCockpitSession {
+  private resolveEffortMeta(
+    engine: string,
+    effectiveModel: string | undefined,
+    runtimeOptions?: readonly SessionModelOption[],
+    agyEfforts?: readonly string[],
+  ): { supported?: string[]; defaultEffort?: string } {
+    const target = normalizeRequestedModel(effectiveModel);
+    const catalogOptions = this.options.modelCatalog?.catalogForAgent({ engine })?.options ?? [];
+    const matchOption = (list?: readonly SessionModelOption[]) => {
+      if (!list?.length) return undefined;
+      return list.find(opt => opt.value === target)
+        ?? (target === 'default' ? list.find(opt => opt.value === 'default') : undefined);
+    };
+    const fromRuntime = matchOption(runtimeOptions);
+    const fromCatalog = matchOption(catalogOptions);
+    let supported = fromRuntime?.supportedEfforts?.length
+      ? fromRuntime.supportedEfforts
+      : fromCatalog?.supportedEfforts?.length
+        ? fromCatalog.supportedEfforts
+        : undefined;
+    if (engine === 'agy' && agyEfforts?.length) {
+      if (supported?.length) {
+        const intersected = supported.filter(lv => agyEfforts.includes(lv));
+        if (intersected.length) supported = intersected;
+      } else {
+        supported = [...agyEfforts];
+      }
+    }
+    const defaultEffort = fromRuntime?.defaultEffort
+      ?? fromCatalog?.defaultEffort
+      ?? (supported?.includes('high') ? 'high' : supported?.includes('medium') ? 'medium' : supported?.[0]);
+    return {
+      ...(supported?.length ? { supported } : {}),
+      ...(defaultEffort ? { defaultEffort } : {}),
+    };
+  }
+
+  private sessionUncached(stage: StageTask, initialPermissionMode: CockpitPermissionMode, providedChain: Array<{ attempt: number; dir: string; record: LocalRecord }>, initialModel = 'default', initialEffort = 'default'): LocalCockpitSession {
     const normalizedInitialModel = normalizeRequestedModel(initialModel);
+    const normalizedInitialEffort = normalizeRequestedEffort(initialEffort);
     if (!stage.attempts) return { stageId: stage.id, attempt: 0, state: 'running' as SessionState, rounds: [], pendingInputs: [],
       permissionMode: coerceStoredPermissionMode(initialPermissionMode),
       model: { requested: normalizedInitialModel, switchable: false },
+      effort: { requested: normalizedInitialEffort, switchable: false },
       canAccept: false, approvals: [], handoffReady: { available: false, reason: '尚无可转交的完成轮次' } };
     const chain = providedChain;
     const record = chain.at(-1)?.record;
@@ -935,6 +1039,33 @@ export class LocalStageExecutor implements StageExecutor {
         const pending = engine === 'codex'
           ? Boolean(value && (requested === 'default' ? (codexState?.initialModel && value !== codexState.initialModel) : value !== requested))
           : inFlightPending;
+
+        // 思考强度（按当前有效模型动态计算支持档位与默认档）
+        const latestEffortEntry = inbox.entries().filter(entry => entry.kind === 'effort').at(-1);
+        const effortSettledSeq = engine === 'agy'
+          ? Math.max(record?.effortSettledSeq ?? -1, agyState?.effortSettledSeq ?? -1)
+          : (record?.effortSettledSeq ?? -1);
+        const effortInFlightPending = engine !== 'codex' && Boolean(latestEffortEntry && latestEffortEntry.seq > effortSettledSeq);
+        const agyEffortErrorCurrent = engine === 'agy' && !effortInFlightPending && Boolean(
+          agyState?.effortError && (agyState.effortErrorSeq === 0 || (latestEffortEntry && agyState.effortErrorSeq === latestEffortEntry.seq)),
+        );
+        const effortRequested = normalizeRequestedEffort(
+          (agyEffortErrorCurrent && agyState?.requestedEffort ? agyState.requestedEffort : undefined)
+          ?? record?.requestedEffort
+          ?? normalizedInitialEffort,
+        );
+        const effortValue = record?.runtimeEffort ?? (engine === 'agy' ? agyState?.effort : engine === 'codex' ? codexState?.effort : undefined);
+        const effectiveModelForEffort = requested !== 'default' ? requested : (typeof value === 'string' && value.trim() ? value.trim() : 'default');
+        const effortMeta = this.resolveEffortMeta(engine, effectiveModelForEffort, options, agyState?.effortOptions);
+        const agyEffortSwitchable = Boolean(agyState?.effortConfigId && (effortMeta.supported?.length ?? 0) > 1);
+        const effortSwitchable = stage.status === 'claimed' && !record?.handedOffAt && !record?.acceptedAt
+          && (engine !== 'agy' || agyEffortSwitchable)
+          && (!effortMeta.supported || effortMeta.supported.length > 1);
+        const effortError = record?.effortError ?? (agyEffortErrorCurrent ? agyState?.effortError : undefined);
+        const effortPending = engine === 'codex'
+          ? (effortRequested === 'default' ? Boolean(effortValue) : effortValue !== effortRequested)
+          : effortInFlightPending;
+
         return {
           model: {
             requested,
@@ -944,6 +1075,16 @@ export class LocalStageExecutor implements StageExecutor {
             ...(pending ? { pending: true } : {}),
             ...(engine === 'codex' ? { appliesNextTurn: true } : {}),
             ...(modelError ? { error: modelError } : {}),
+          },
+          effort: {
+            requested: effortRequested,
+            ...(typeof effortValue === 'string' && effortValue.trim() ? { value: effortValue.trim() } : {}),
+            ...(effortMeta.supported?.length ? { supported: effortMeta.supported } : {}),
+            ...(effortMeta.defaultEffort ? { defaultEffort: effortMeta.defaultEffort } : {}),
+            switchable: effortSwitchable,
+            ...(effortPending ? { pending: true } : {}),
+            ...(engine === 'codex' ? { appliesNextTurn: true } : {}),
+            ...(effortError ? { error: effortError } : {}),
           },
         };
       })(),
@@ -976,7 +1117,10 @@ export class LocalStageExecutor implements StageExecutor {
   private agyState(controlDir: string): {
     sessionId?: string; permissionMode?: CockpitPermissionMode; requestedModel?: string; initialModel?: string;
     model?: string; modelConfigId?: string; modelOptions?: Array<{ value: string; name?: string }>;
-    modelError?: string; modelErrorSeq?: number; modelSettledSeq?: number; ready?: boolean;
+    modelError?: string; modelErrorSeq?: number; modelSettledSeq?: number;
+    requestedEffort?: string; initialEffort?: string; effort?: string; effortConfigId?: string; effortOptions?: string[];
+    effortError?: string; effortErrorSeq?: number; effortSettledSeq?: number;
+    ready?: boolean;
   } | undefined {
     return readJson(join(controlDir, 'agy.json'));
   }
@@ -985,7 +1129,7 @@ export class LocalStageExecutor implements StageExecutor {
     return this.options.env?.HOME ?? process.env.HOME ?? homedir();
   }
 
-  private sessionSignature(stage: StageTask, initialPermissionMode: CockpitPermissionMode, initialModel: string,
+  private sessionSignature(stage: StageTask, initialPermissionMode: CockpitPermissionMode, initialModel: string, initialEffort: string,
     chain: Array<{ attempt: number; dir: string; record: LocalRecord }>): string {
     const attempts = chain.map(({ attempt, dir, record }) => {
       const log = stageLogPath(this.options.dataDir, stage.id, attempt);
@@ -1002,7 +1146,7 @@ export class LocalStageExecutor implements StageExecutor {
       return [attempt, ...paths.map(path => `${path}:${fileVersion(path) ?? '-'}`)];
     });
     return JSON.stringify([stage.id, stage.attempts, stage.status, stage.updatedAt, stage.resumedFrom, stage.agentId,
-      initialPermissionMode, normalizeRequestedModel(initialModel), attempts]);
+      initialPermissionMode, normalizeRequestedModel(initialModel), normalizeRequestedEffort(initialEffort), attempts]);
   }
 
   private codexHome(): string {
@@ -1345,7 +1489,7 @@ export class LocalStageExecutor implements StageExecutor {
     const shown = delivered.length ? { attachments: delivered.map(publicAttachment) } : {};
     if (record?.engine === 'codex') {
       const codexTurn = codexTurnSettings(coerceStoredPermissionMode(record.permissionMode));
-      return codexSendText(this.inbox(stage), this.dir(stage), `${body}\n\n${SESSION_STATUS_PROMPT}`, actor, codexTurn.approvalPolicy, text, codexTurn.sandboxPolicy, record.requestedModel, delivered);
+      return codexSendText(this.inbox(stage), this.dir(stage), `${body}\n\n${SESSION_STATUS_PROMPT}`, actor, codexTurn.approvalPolicy, text, codexTurn.sandboxPolicy, record.requestedModel, delivered, record.requestedEffort);
     }
     if (record?.engine === 'agy') {
       if (!record.sessionId) throw new Error('agy ACP 会话尚未建立');
@@ -1397,6 +1541,11 @@ export class LocalStageExecutor implements StageExecutor {
     if (record.engine === 'codex') {
       const next: LocalRecord = { ...record, requestedModel: target };
       delete next.modelError;
+      const nextMeta = this.resolveEffortMeta(record.engine, target, record.runtimeModelOptions);
+      if (next.requestedEffort && next.requestedEffort !== 'default' && nextMeta.supported?.length && !nextMeta.supported.includes(next.requestedEffort)) {
+        next.requestedEffort = 'default';
+        delete next.effortError;
+      }
       writeJson(join(this.dir(stage), 'local.json'), next);
       return { from, to: target, appliesNextTurn: true };
     }
@@ -1418,6 +1567,55 @@ export class LocalStageExecutor implements StageExecutor {
     }
     const next: LocalRecord = { ...record, requestedModel: target };
     delete next.modelError;
+    const nextMeta = this.resolveEffortMeta(record.engine, target, record.runtimeModelOptions, agyState?.effortOptions);
+    if (next.requestedEffort && next.requestedEffort !== 'default' && nextMeta.supported?.length && !nextMeta.supported.includes(next.requestedEffort)) {
+      next.requestedEffort = 'default';
+      delete next.effortError;
+      if (record.engine === 'claude-code') {
+        this.inbox(stage).send(nextSeq => claudeEffortLine(nextSeq, null), { kind: 'effort', actor, text: 'default' });
+      }
+    }
+    writeJson(join(this.dir(stage), 'local.json'), next);
+    return { from, to: target, seq };
+  }
+  async setEffort(stage: StageTask, effort: string, actor: string): Promise<{ from: string; to: string; seq?: number; appliesNextTurn?: boolean }> {
+    if (!(await this.liveState(stage)).available) throw new Error('本机会话当前不能切换思考强度');
+    const record = this.record(stage);
+    if (!record) throw new Error('本机会话记录不存在');
+    const agyState = record.engine === 'agy' ? this.agyState(this.dir(stage)) : undefined;
+    const effectiveModel = record.requestedModel && record.requestedModel !== 'default' ? record.requestedModel : record.runtimeModel ?? 'default';
+    const meta = this.resolveEffortMeta(record.engine, effectiveModel, record.runtimeModelOptions, agyState?.effortOptions);
+    const target = validateSessionEffort(effort, meta.supported);
+    const from = normalizeRequestedEffort(record.requestedEffort);
+    if (from === target && !record.effortError) return { from, to: target, ...(record.engine === 'codex' ? { appliesNextTurn: true } : {}) };
+    if (!record.sessionId) throw new Error(`${record.engine} 会话尚未建立，不能切换思考强度`);
+
+    if (record.engine === 'codex') {
+      const next: LocalRecord = { ...record, requestedEffort: target };
+      delete next.effortError;
+      writeJson(join(this.dir(stage), 'local.json'), next);
+      return { from, to: target, appliesNextTurn: true };
+    }
+
+    let seq: number;
+    if (record.engine === 'agy') {
+      if (!agyState?.effortConfigId) throw new Error('agy ACP 当前会话未公布思考强度配置项，暂时不能切换');
+      const resolved = target === 'default' ? (meta.defaultEffort ?? agyState.initialEffort ?? agyState.effort) : target;
+      if (!resolved) throw new Error('agy ACP 当前会话尚无默认思考强度，暂时不能切回默认');
+      const liveOptions = agyState.effortOptions ?? [];
+      if (liveOptions.length && !liveOptions.includes(resolved)) {
+        throw new Error(`当前模型不支持思考强度 ${resolved}（可选：${liveOptions.join(' / ')}）`);
+      }
+      seq = this.inbox(stage).send(nextSeq => agyConfigOptionLine(nextSeq, record.sessionId!, agyState.effortConfigId!, resolved), {
+        kind: 'effort', actor, method: 'session/set_config_option', text: resolved,
+      });
+    } else {
+      seq = this.inbox(stage).send(nextSeq => claudeEffortLine(nextSeq, target === 'default' ? null : target), {
+        kind: 'effort', actor, text: target,
+      });
+    }
+    const next: LocalRecord = { ...record, requestedEffort: target };
+    delete next.effortError;
     writeJson(join(this.dir(stage), 'local.json'), next);
     return { from, to: target, seq };
   }

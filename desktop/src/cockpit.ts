@@ -61,6 +61,16 @@ export interface SessionModelState {
   appliesNextTurn?: boolean;
   error?: string;
 }
+export interface SessionEffortState {
+  requested: string;
+  value?: string;
+  supported?: string[];
+  defaultEffort?: string;
+  switchable?: boolean;
+  pending?: boolean;
+  appliesNextTurn?: boolean;
+  error?: string;
+}
 export interface CockpitAgent {
   id: string;
   name: string;
@@ -75,6 +85,7 @@ export interface Session {
   stageId: string; attempt: number; state: SessionState; rounds: SessionRound[]; pendingInputs: SessionInput[];
   sessionId?: string; worktree?: string; branch?: string; waitingSince?: string; permissionMode: PermissionMode; canAccept: boolean; approvals: StageApproval[];
   model?: SessionModelState;
+  effort?: SessionEffortState;
   handoff?: { at: string; mode: 'now' | 'wait' | 'interrupt'; command: string };
   history?: SessionHistoryMeta;
   handoffReady?: { available: boolean; round?: number; reason?: string };
@@ -218,6 +229,54 @@ export function formatSessionModelHint(model?: SessionModelState): { note?: stri
     note = `实际 ${model.value}`;
   }
   return { ...(note ? { note } : {}), ...(model.error ? { error: model.error } : {}) };
+}
+
+export interface ResolvedEffortMeta {
+  supported: string[];
+  defaultEffort?: string;
+  active: string;
+  requested: string;
+  isDefault: boolean;
+}
+
+export function resolveModelEffortMeta(
+  options: readonly SessionModelOption[],
+  selectedModel?: string,
+  requestedEffort?: string,
+  sessionEffort?: SessionEffortState,
+): ResolvedEffortMeta {
+  const cleanModel = selectedModel?.trim() || 'default';
+  const matched = options.find(opt => opt.value === cleanModel)
+    ?? (cleanModel === 'default' ? options.find(opt => opt.value === 'default') : undefined);
+  const supported = sessionEffort?.supported?.length
+    ? sessionEffort.supported
+    : matched?.supportedEfforts?.length
+      ? matched.supportedEfforts
+      : [];
+  const defaultEffort = sessionEffort?.defaultEffort
+    ?? matched?.defaultEffort
+    ?? (supported.includes('high') ? 'high' : supported.includes('medium') ? 'medium' : supported[0]);
+  const cleanReq = (requestedEffort ?? sessionEffort?.requested ?? 'default').trim().toLowerCase() || 'default';
+  const isDefault = cleanReq === 'default';
+  const active = !isDefault && (!supported.length || supported.includes(cleanReq))
+    ? cleanReq
+    : sessionEffort?.value?.trim().toLowerCase() || defaultEffort || 'default';
+  return { supported, ...(defaultEffort ? { defaultEffort } : {}), active, requested: cleanReq, isDefault };
+}
+
+export function shortModelLabel(options: readonly SessionModelOption[], selectedModel?: string, runtimeValue?: string): string {
+  const target = selectedModel?.trim() || 'default';
+  const opt = options.find(candidate => candidate.value === target);
+  if (opt && target !== 'default') {
+    return opt.label.replace(/\s*\([^)]*\)\s*$/, '').trim() || opt.label;
+  }
+  const resolved = runtimeValue?.trim();
+  if (resolved) {
+    const matched = options.find(candidate => candidate.value === resolved);
+    if (matched) return matched.label.replace(/\s*\([^)]*\)\s*$/, '').trim() || matched.label;
+    return resolved.includes('/') ? resolved.split('/').pop() || resolved : resolved;
+  }
+  return '默认';
 }
 
 export function sessionLabel(item: CockpitItem): string {

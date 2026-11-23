@@ -81,12 +81,21 @@ export function claudeModeLine(seq: number, mode: ClaudePermissionMode | 'dontAs
 }
 
 export const CLAUDE_MODEL_ID_PREFIX = 'model-';
+export const CLAUDE_EFFORT_ID_PREFIX = 'effort-';
 
 export function claudeModelLine(seq: number, model: string): string {
   return JSON.stringify({
     type: 'control_request',
     request_id: `${CLAUDE_MODEL_ID_PREFIX}${seq}`,
     request: { subtype: 'set_model', model },
+  });
+}
+
+export function claudeEffortLine(seq: number, effort: string | null): string {
+  return JSON.stringify({
+    type: 'control_request',
+    request_id: `${CLAUDE_EFFORT_ID_PREFIX}${seq}`,
+    request: { subtype: 'apply_flag_settings', settings: { effortLevel: effort } },
   });
 }
 
@@ -98,7 +107,7 @@ export function claudeInitModel(line: string): string | undefined {
   return typeof event.model === 'string' && event.model.trim() ? event.model.trim() : undefined;
 }
 
-export function claudeInitializeModels(line: string): { options: Array<{ value: string; label: string }>; detectedDefault?: string } | undefined {
+export function claudeInitializeModels(line: string): ReturnType<typeof parseClaudeModelsPayload> | undefined {
   if (!line.startsWith('{')) return undefined;
   let event: { type?: unknown; response?: { request_id?: unknown; subtype?: unknown; response?: { models?: unknown } } };
   try { event = JSON.parse(line); } catch { return undefined; }
@@ -119,6 +128,18 @@ export function claudeModelResponse(line: string): { requestId: string; ok: bool
     return { requestId, ok: true, ...(typeof model === 'string' && model.trim() ? { model: model.trim() } : {}) };
   }
   const error = typeof event.response?.error === 'string' && event.response.error.trim() ? event.response.error.trim() : 'Claude 拒绝切换该模型';
+  return { requestId, ok: false, error };
+}
+
+export function claudeEffortResponse(line: string): { requestId: string; ok: boolean; error?: string } | undefined {
+  if (!line.startsWith('{')) return undefined;
+  let event: { type?: unknown; response?: { request_id?: unknown; subtype?: unknown; error?: unknown } };
+  try { event = JSON.parse(line); } catch { return undefined; }
+  if (event.type !== 'control_response') return undefined;
+  const requestId = event.response?.request_id;
+  if (typeof requestId !== 'string' || !requestId.startsWith(CLAUDE_EFFORT_ID_PREFIX)) return undefined;
+  if (event.response?.subtype === 'success') return { requestId, ok: true };
+  const error = typeof event.response?.error === 'string' && event.response.error.trim() ? event.response.error.trim() : 'Claude 拒绝切换思考强度';
   return { requestId, ok: false, error };
 }
 
