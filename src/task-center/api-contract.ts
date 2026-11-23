@@ -624,7 +624,45 @@ export const SessionModelOptionSchema = z.object({
   label: z.string(),
   source: z.enum(['default', 'config', 'cli', 'builtin']),
   isDefault: z.boolean().optional(),
+  supportedEfforts: z.array(z.string()).optional(),
+  defaultEffort: z.string().optional(),
 }).meta({ id: 'SessionModelOption' });
+export const CockpitQuotaWindowSchema = z.object({
+  label: z.string(),
+  windowMinutes: z.number().int().optional(),
+  usedPercent: z.number().min(0).max(100),
+  resetsAt: z.string().optional(),
+});
+export const CockpitEngineStatusSchema = z.object({
+  engine: z.enum(['claude-code', 'codex', 'agy']),
+  version: z.string().optional(),
+  routeKind: z.enum(['official', 'relay', 'api-key', 'unknown']),
+  routeLabel: z.string(),
+  accountLabel: z.string().optional(),
+  quotaState: z.enum(['available', 'unsupported', 'relay', 'unavailable']),
+  quota: z.object({
+    windows: z.array(CockpitQuotaWindowSchema),
+    ordinaryUsageAllowed: z.boolean().optional(),
+    spendControlReached: z.boolean().optional(),
+    creditsSummary: z.string().optional(),
+  }).optional(),
+  modelCount: z.number().int().min(0),
+  lastRuntimeAlert: z.object({
+    code: z.enum(['auth_expired', 'rate_limited', 'quota_exceeded', 'provider_error']),
+    summary: z.string(),
+    at: z.string(),
+  }).optional(),
+  probedAt: z.string().optional(),
+  refreshing: z.boolean().optional(),
+  stale: z.boolean().optional(),
+  error: z.string().optional(),
+}).meta({ id: 'CockpitEngineStatus' });
+export const CockpitEngineRefreshSchema = z.object({
+  engine: z.enum(['claude-code', 'codex', 'agy']).optional(),
+}).strict().meta({ id: 'CockpitEngineRefresh' });
+export const CockpitEngineRefreshResponseSchema = z.object({
+  engines: z.array(CockpitEngineStatusSchema),
+}).meta({ id: 'CockpitEngineRefreshResponse' });
 export const SessionModelStateSchema = z.object({
   requested: z.string().describe('用户期望或会话记录的模型（缺省 default）'),
   value: z.string().optional().describe('CLI / ACP 运行时当前生效的模型 ID'),
@@ -732,6 +770,7 @@ export const CockpitSchema = z.object({
     allowCustomModel: z.boolean().optional(),
   })),
   todayInterventions: InterventionCountsSchema,
+  engines: z.array(CockpitEngineStatusSchema).optional(),
   items: z.array(z.object({ workItem: WorkItemSchema, stage: StageTaskSchema, session: SessionSchema })),
 }).meta({ id: 'Cockpit' });
 
@@ -934,7 +973,7 @@ const SCHEMAS = [
   EscalationSchema, NetworkDenialSchema, EscalationDecisionSchema, GateApprovalSchema, GateDecisionSchema,
   ProductArtifactSchema, ClarificationAnswerSchema, CandidateScoreSchema, IssueCandidateSchema, CandidateDecisionSchema,
   IntakeStateSchema, IntakeReportSchema, ThresholdConfirmSchema, DiffSummarySchema, CleanupTaskSchema,
-  TaskEventSchema, WorkItemEventsSchema, ResetEventSchema, MachineSettingsSchema, MachineSchema, MachinesSchema, JoinCodeSchema, WorkItemArchiveSchema, WorkItemArchiveResultSchema, PermissionModeSchema, SessionModelOptionSchema, SessionModelStateSchema, SessionModelChangeSchema, InterventionCorrectionSchema, SessionEscapeSchema,
+  TaskEventSchema, WorkItemEventsSchema, ResetEventSchema, MachineSettingsSchema, MachineSchema, MachinesSchema, JoinCodeSchema, WorkItemArchiveSchema, WorkItemArchiveResultSchema, PermissionModeSchema, SessionModelOptionSchema, SessionModelStateSchema, SessionModelChangeSchema, CockpitEngineStatusSchema, CockpitEngineRefreshSchema, CockpitEngineRefreshResponseSchema, InterventionCorrectionSchema, SessionEscapeSchema,
 ];
 
 /** OpenAPI 引用与常用响应片段的简写 */
@@ -945,7 +984,7 @@ const errors = {
   401: { description: '缺少或无效的管理员令牌', ...json('Error') },
 };
 
-const REQUEST_SCHEMAS = new Set<z.ZodType>([SessionHandoffSchema, StageInputSchema, PermissionModeSchema, SessionModelChangeSchema, StageApprovalDecisionSchema, PolicySetSchema, CoordinationPostSchema, CoordinationCreateSchema,ProjectInspectionSchema,ProjectSuggestionsDecisionSchema,ProjectPlanDecisionSchema, ConnectionDiagnosticsSchema, DiscussionPostSchema, SetupChangeSchema, RepositoryCheckSchema, WorkItemControlSchema, ReleaseReceiptInputSchema, WorkItemInstructionInputSchema, WorkItemInstructionDecisionSchema, WorkItemRelationInputSchema, WorkItemRelationDecisionSchema, WorkItemRelationRemoveSchema, NewWorkItemSchema, EscalationDecisionSchema, GateDecisionSchema, ClarificationAnswerSchema, CandidateDecisionSchema, ThresholdConfirmSchema, MachineSettingsSchema, WorkItemArchiveSchema]);
+const REQUEST_SCHEMAS = new Set<z.ZodType>([SessionHandoffSchema, StageInputSchema, PermissionModeSchema, SessionModelChangeSchema, CockpitEngineRefreshSchema, StageApprovalDecisionSchema, PolicySetSchema, CoordinationPostSchema, CoordinationCreateSchema,ProjectInspectionSchema,ProjectSuggestionsDecisionSchema,ProjectPlanDecisionSchema, ConnectionDiagnosticsSchema, DiscussionPostSchema, SetupChangeSchema, RepositoryCheckSchema, WorkItemControlSchema, ReleaseReceiptInputSchema, WorkItemInstructionInputSchema, WorkItemInstructionDecisionSchema, WorkItemRelationInputSchema, WorkItemRelationDecisionSchema, WorkItemRelationRemoveSchema, NewWorkItemSchema, EscalationDecisionSchema, GateDecisionSchema, ClarificationAnswerSchema, CandidateDecisionSchema, ThresholdConfirmSchema, MachineSettingsSchema, WorkItemArchiveSchema]);
 
 function componentSchemas(): Record<string, unknown> {
   // Requests are described as clients send them (defaults optional), responses as the core returns them.
@@ -974,6 +1013,7 @@ export function buildOpenApiDocument(version: string): Record<string, unknown> {
     security: [{ adminToken: [] }],
     paths: {
       '/api/v1/cockpit': { get: { summary: '本机驾驶舱：固定项目、可用 Agent 与按轮会话；history=summary 时只返回每个会话最近一页', parameters: [{ name: 'history', in: 'query', required: false, schema: { type: 'string', enum: ['summary'] } }, { name: 'limit', in: 'query', required: false, schema: { type: 'integer', minimum: 1, maximum: 50, default: 10 } }], responses: { 200: { description: '驾驶舱', ...json('Cockpit') }, 401: errors[401] } } },
+      '/api/v1/cockpit/engines/refresh': { post: { summary: '手动刷新本机驾驶舱一个或多个 CLI 引擎的模型目录、通道与额度状态（只读探测，不发计费提示词）', requestBody: { required: false, ...json('CockpitEngineRefresh') }, responses: { 200: { description: '刷新后的本机引擎状态列表', ...json('CockpitEngineRefreshResponse') }, ...errors, 409: { description: '未启用本机驾驶舱', ...json('Error') } } } },
       '/api/v1/stages/{id}/session-history': { get: { summary: '按轮次游标读取本机会话较早历史；不改变会话状态', parameters: [{ name: 'id', in: 'path', required: true, schema: { type: 'string' } }, stageAttempt, { name: 'beforeRound', in: 'query', required: true, schema: { type: 'integer', minimum: 1 } }, { name: 'limit', in: 'query', required: false, schema: { type: 'integer', minimum: 1, maximum: 50, default: 10 } }], responses: { 200: { description: '会话历史页', ...json('SessionHistoryPage') }, ...errors, 409: { description: '不是本机驾驶舱会话或参数已变化', ...json('Error') } } } },
       '/api/v1/cockpit/interventions': { get: { summary: '驾驶舱介入记录复盘；to 为不含的上界，北极星平均只包含被叫与主动，并以区间内创建的会话数为分母',
         parameters: [

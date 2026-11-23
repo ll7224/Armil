@@ -134,7 +134,7 @@ remote = config.executor === 'docker' && config.workerEntry
   ? new RemoteStageExecutor({ dataDir: config.dataDir, worker: config.worker, workspaces, store, machines, leaseMs: config.leaseMs })
   : undefined;
 if (remote) remote.localCliReady = !dockerUnavailable;
-const modelCatalog = nativeLocal ? new LocalModelCatalog(config.dataDir, { claudeCommand: config.local.claudeCommand, codexCommand: config.local.codexCommand }) : undefined;
+const modelCatalog = nativeLocal ? new LocalModelCatalog(config.dataDir, { claudeCommand: config.local.claudeCommand, codexCommand: config.local.codexCommand, agyCommand: config.local.agyCommand }) : undefined;
 const localCli = config.executor === 'docker'
   ? new DockerStageExecutor({ dataDir: config.dataDir, worker: config.worker, docker, workspaces })
   : nativeLocal ? new LocalStageExecutor({ dataDir: config.dataDir, worktreeDir: config.local.worktreeDir, command: config.local.claudeCommand, agyCommand: config.local.agyCommand, codexCommand: config.local.codexCommand, ...(modelCatalog ? { modelCatalog } : {}) })
@@ -304,7 +304,9 @@ if (!nativeLocal) coordination.start();
 if (!nativeLocal) policies.start();
 scheduler.start();
 if (modelCatalog) {
-  void modelCatalog.warm([...new Set(config.agents.map(agent => agent.engine).filter(isSessionModelEngine))]).catch(() => {});
+  const configuredEngines = [...new Set(config.agents.map(agent => agent.engine).filter(isSessionModelEngine))];
+  modelCatalog.startMonitoring(configuredEngines);
+  void modelCatalog.warm(configuredEngines).catch(() => {});
 }
 if (!nativeLocal) intake.start();
 retention.start();
@@ -357,6 +359,7 @@ async function shutdown(signal: string): Promise<void> {
   clearInterval(lockHeartbeat);
   clearInterval(dockerTimer);
   intake.stop();
+  modelCatalog?.stop();
   retention.stop();
   notifier?.stop();
   gitlabTokenAlerts.stop();

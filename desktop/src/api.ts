@@ -103,6 +103,9 @@ export class CoreClient {
     const query = new URLSearchParams(); if (options.history) query.set('history', options.history); if (options.limit) query.set('limit', String(options.limit));
     return this.request(`/api/v1/cockpit${query.size ? `?${query}` : ''}`, { signal });
   }
+  refreshCockpitEngines(engine?: 'claude-code' | 'codex' | 'agy'): Promise<{ engines: import('./cockpit.js').CockpitEngineStatus[] }> {
+    return this.request('/api/v1/cockpit/engines/refresh', { method: 'POST', body: JSON.stringify(engine ? { engine } : {}) });
+  }
   sessionHistory(stageId: string, attempt: number, beforeRound: number, limit = 10): Promise<import('./cockpit.js').SessionHistoryPage> {
     const query = new URLSearchParams({ attempt: String(attempt), beforeRound: String(beforeRound), limit: String(limit) });
     return this.request(`/api/v1/stages/${encodeURIComponent(stageId)}/session-history?${query}`);

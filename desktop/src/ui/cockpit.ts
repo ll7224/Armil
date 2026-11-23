@@ -7,12 +7,22 @@ import { deleteToken, rememberTheme, savedTheme } from '../credentials.js';
 import { LiveBoard, type ConnectionState } from '../live-board.js';
 import { CockpitNotificationTracker, sendCockpitNotification, shouldSuppressCockpitNotification } from '../notifications.js';
 import { desktopSessionTerminal, type SessionTerminal, type TerminalSession } from '../session-terminal.js';
-import { coercePermissionMode, defaultPermissionModeForEngine, effectiveAgentModels, engineLabel, formatSessionModelHint, groupSessionSteps, isValidSessionModelDraft, permissionModeLabel, permissionModesForEngine, sessionDuration, sessionGroups, sessionLabel, sessionModelOptions, type CockpitAgent, type CockpitItem, type CockpitSnapshot, type InterventionCategory, type LocalDiffResponse, type SessionInput, type SessionRound, type SessionStep } from '../cockpit.js';
+import { coercePermissionMode, defaultPermissionModeForEngine, effectiveAgentModels, engineLabel, formatEngineSummaryLine, formatQuotaReset, formatSessionModelHint, groupSessionSteps, isValidSessionModelDraft, permissionModeLabel, permissionModesForEngine, sessionDuration, sessionGroups, sessionLabel, sessionModelOptions, type CockpitAgent, type CockpitEngineStatus, type CockpitItem, type CockpitSnapshot, type InterventionCategory, type LocalDiffResponse, type SessionInput, type SessionRound, type SessionStep } from '../cockpit.js';
 import { callsign, esc, since } from './dom.js';
 import { ComposerAttachments, composerAttachmentsHtml, inputAttachmentsHtml, transferFiles } from '../attachments.js';
 
 /** 输入框的「添加附件」按钮与隐藏的文件选择框；截图也可以直接粘贴、文件可以拖进输入框 */
 const ATTACH_CONTROL = `<button type="button" class="btn-ghost cockpit-attach-btn" data-attach aria-label="添加图片或文件" title="添加图片或文件（也可以粘贴截图、把文件拖进来）"><svg viewBox="0 0 16 16" width="16" height="16" aria-hidden="true"><path d="M10.5 4.5 5.8 9.2a1.4 1.4 0 0 0 2 2l5-5a2.8 2.8 0 0 0-4-4l-5 5a4.2 4.2 0 0 0 6 6l4.2-4.2" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linecap="round" stroke-linejoin="round"/></svg></button><input type="file" multiple hidden data-attach-input aria-hidden="true" tabindex="-1">`;
+const RAIL_ICONS = {
+  chat: '<svg viewBox="0 0 20 20" width="18" height="18" fill="none" aria-hidden="true"><path d="M4 5.5A2.5 2.5 0 0 1 6.5 3h7A2.5 2.5 0 0 1 16 5.5v6A2.5 2.5 0 0 1 13.5 14H8.5L4.5 17v-3.2A2.5 2.5 0 0 1 4 11.5v-6Z" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round"/></svg>',
+  factory: '<svg viewBox="0 0 20 20" width="18" height="18" fill="none" aria-hidden="true"><path d="M3 16.5V9.5l4.5 2.2V9.5l4.5 2.2V5.5h5v11H3Z" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round"/><path d="M14.5 8.5h.01M14.5 11.5h.01" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></svg>',
+  engines: '<svg viewBox="0 0 20 20" width="18" height="18" fill="none" aria-hidden="true"><rect x="6" y="6" width="8" height="8" rx="1.8" stroke="currentColor" stroke-width="1.5"/><path d="M8 2.8v2.2M12 2.8v2.2M8 15v2.2M12 15v2.2M2.8 8H5M2.8 12H5M15 8h2.2M15 12h2.2" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/></svg>',
+  sun: '<svg viewBox="0 0 20 20" width="18" height="18" fill="none" aria-hidden="true"><circle cx="10" cy="10" r="3.5" stroke="currentColor" stroke-width="1.5"/><path d="M10 2.5v2M10 15.5v2M2.5 10h2M15.5 10h2M4.7 4.7l1.4 1.4M13.9 13.9l1.4 1.4M15.3 4.7l-1.4 1.4M6.1 13.9l-1.4 1.4" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/></svg>',
+  moon: '<svg viewBox="0 0 20 20" width="18" height="18" fill="none" aria-hidden="true"><path d="M15.8 12.6A6.5 6.5 0 0 1 7.4 4.2a6.5 6.5 0 1 0 8.4 8.4Z" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round"/></svg>',
+  system: '<svg viewBox="0 0 20 20" width="18" height="18" fill="none" aria-hidden="true"><circle cx="10" cy="10" r="6.5" stroke="currentColor" stroke-width="1.5"/><path d="M10 3.5a6.5 6.5 0 0 1 0 13V3.5Z" fill="currentColor"/></svg>',
+  core: '<svg viewBox="0 0 20 20" width="18" height="18" fill="none" aria-hidden="true"><rect x="3.5" y="4" width="13" height="5" rx="1.5" stroke="currentColor" stroke-width="1.5"/><rect x="3.5" y="11" width="13" height="5" rx="1.5" stroke="currentColor" stroke-width="1.5"/><circle cx="6.5" cy="6.5" r="0.9" fill="currentColor"/><circle cx="6.5" cy="13.5" r="0.9" fill="currentColor"/></svg>',
+  refresh: '<svg viewBox="0 0 16 16" width="13" height="13" fill="none" aria-hidden="true"><path d="M13.5 8a5.5 5.5 0 1 1-1.35-3.6M13.5 2.5v2.7h-2.7" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"/></svg>',
+};
 hljs.registerLanguage('diff', diffLanguage);
 
 export function sessionMarkdown(text: string): string {
@@ -185,6 +195,11 @@ export class CockpitApp {
   private readonly historyLoading = new Set<string>();
   private endedQuery = '';
   private endedOpen = false;
+  private railPopover: 'engines' | 'theme' | 'core' | null = null;
+  private navCollapsed = false;
+  private enginesRefreshing = false;
+  private currentTheme: 'system' | 'light' | 'dark' = savedTheme();
+  private enginePopoverKey = '';
   private readonly notificationTracker: CockpitNotificationTracker;
   private notificationNotice = '';
   /** 各输入框待发送的附件：新建会话为 'new'，会话里为工作项 id */
@@ -203,12 +218,58 @@ export class CockpitApp {
   }
 
   async start(): Promise<void> {
-    document.documentElement.dataset.theme = savedTheme();
-    this.root.innerHTML = `<main class="cockpit"><header class="top"><div class="brand"><strong>偃师</strong><span>驾驶舱</span></div><div class="cockpit-top-space"></div><span class="cockpit-notification-note" data-cockpit-notification role="status"></span><span class="cockpit-today" data-cockpit-today aria-label="今日介入"></span><span class="conn" data-cockpit-connection role="status">连接中…</span><div class="tools"><button class="btn-ghost" data-factory>工厂</button><select aria-label="明暗" data-cockpit-theme><option value="system">跟随系统</option><option value="light">白天</option><option value="dark">夜间</option></select><button class="btn-ghost" data-switch-core>切换核心</button><button class="btn-ghost" data-cockpit-disconnect>断开</button></div></header>
-      <div class="cockpit-body"><nav class="cockpit-nav" aria-label="会话" data-cockpit-nav></nav><section class="cockpit-content" aria-label="会话内容" data-cockpit-content></section></div>
+    this.currentTheme = savedTheme();
+    document.documentElement.dataset.theme = this.currentTheme;
+    const coreHost = this.client.baseUrl.replace(/^https?:\/\//, '');
+    this.root.innerHTML = `<main class="cockpit">
+      <aside class="cockpit-rail" aria-label="全局工具栏">
+        <div class="cockpit-rail-brand" title="偃师 · 驾驶舱">偃</div>
+        <div class="cockpit-rail-group">
+          <div class="cockpit-rail-item">
+            <button type="button" class="cockpit-rail-btn is-active" data-rail-toggle-nav aria-label="驾驶舱会话（点击可收起或展开列表）" aria-pressed="true">${RAIL_ICONS.chat}<span class="cockpit-rail-tip" data-rail-nav-tip>驾驶舱会话 · 收起列表</span></button>
+          </div>
+          <div class="cockpit-rail-item">
+            <button type="button" class="cockpit-rail-btn" data-factory aria-label="工厂大厅">${RAIL_ICONS.factory}<span class="cockpit-rail-tip">工厂大厅</span></button>
+          </div>
+        </div>
+        <div class="cockpit-rail-spacer"></div>
+        <div class="cockpit-rail-divider" aria-hidden="true"></div>
+        <div class="cockpit-rail-group">
+          <div class="cockpit-rail-item">
+            <button type="button" class="cockpit-rail-btn" data-rail-popover-toggle="engines" aria-label="本机 CLI 引擎状态" aria-expanded="false">${RAIL_ICONS.engines}<span class="cockpit-rail-badge" data-rail-engines-badge aria-hidden="true"></span><span class="cockpit-rail-tip" data-rail-engines-tip>本机 CLI 引擎状态</span></button>
+            <div class="cockpit-rail-popover cockpit-engine-popover" data-rail-popover="engines" role="dialog" aria-label="本机 CLI 引擎状态" hidden></div>
+          </div>
+          <div class="cockpit-rail-item">
+            <button type="button" class="cockpit-rail-btn" data-rail-popover-toggle="theme" aria-label="切换外观主题" aria-expanded="false"><span data-rail-theme-icon>${RAIL_ICONS.system}</span><span class="cockpit-rail-tip" data-rail-theme-tip>外观主题</span></button>
+            <div class="cockpit-rail-popover cockpit-theme-popover" data-rail-popover="theme" role="dialog" aria-label="外观主题" hidden>
+              <div class="cockpit-popover-title">外观主题</div>
+              <button type="button" class="cockpit-menu-row" data-theme-choice="system"><span>跟随系统</span><span class="cockpit-menu-check" data-theme-check="system"></span></button>
+              <button type="button" class="cockpit-menu-row" data-theme-choice="light"><span>白天图纸</span><span class="cockpit-menu-check" data-theme-check="light"></span></button>
+              <button type="button" class="cockpit-menu-row" data-theme-choice="dark"><span>夜间炭灰</span><span class="cockpit-menu-check" data-theme-check="dark"></span></button>
+              <select class="sr" aria-label="明暗" data-cockpit-theme><option value="system">跟随系统</option><option value="light">白天</option><option value="dark">夜间</option></select>
+            </div>
+          </div>
+          <div class="cockpit-rail-item">
+            <button type="button" class="cockpit-rail-btn" data-rail-popover-toggle="core" aria-label="核心连接与切换" aria-expanded="false">${RAIL_ICONS.core}<span class="cockpit-rail-badge" data-rail-core-badge aria-hidden="true"></span><span class="cockpit-rail-tip" data-rail-core-tip>核心连接</span></button>
+            <div class="cockpit-rail-popover cockpit-core-popover" data-rail-popover="core" role="dialog" aria-label="核心连接" hidden>
+              <div class="cockpit-core-meta">
+                <span class="conn" data-cockpit-connection role="status">连接中…</span>
+                <code class="cockpit-core-url">${esc(coreHost)}</code>
+                <span class="cockpit-today" data-cockpit-today aria-label="今日介入"></span>
+                <span class="cockpit-notification-note" data-cockpit-notification role="status" hidden></span>
+              </div>
+              <div class="cockpit-popover-actions">
+                <button type="button" class="cockpit-menu-row" data-switch-core>切换核心</button>
+                <button type="button" class="cockpit-menu-row is-danger" data-cockpit-disconnect>断开</button>
+              </div>
+            </div>
+          </div>
+        </div>
+      </aside>
+      <div class="cockpit-body" data-cockpit-body><nav class="cockpit-nav" aria-label="会话" data-cockpit-nav></nav><section class="cockpit-content" aria-label="会话内容" data-cockpit-content></section></div>
       <dialog class="attachment-viewer" aria-label="查看图片" data-attachment-viewer></dialog>
       <dialog class="palette" aria-label="跳转到会话" data-session-palette><input placeholder="按标题、编号或 Agent 跳转" aria-label="搜索会话"><div data-session-results></div></dialog></main>`;
-    this.root.querySelector<HTMLSelectElement>('[data-cockpit-theme]')!.value = savedTheme();
+    this.root.querySelector<HTMLSelectElement>('[data-cockpit-theme]')!.value = this.currentTheme;
     this.bind(); this.render();
     this.live = new LiveBoard(this.client, {
       onBoard: () => { void this.refresh(); },
@@ -312,6 +373,7 @@ export class CockpitApp {
     if (notificationStatus) { notificationStatus.textContent = this.notificationNotice; notificationStatus.hidden = !this.notificationNotice; }
     const counts = this.data?.todayInterventions ?? { called: 0, proactive: 0, acceptance: 0, handoff: 0, escape: 0 };
     this.root.querySelector<HTMLElement>('[data-cockpit-today]')!.innerHTML = `今日　被叫 <b>${counts.called}</b>　主动 <b>${counts.proactive}</b>　逃生 <b>${counts.escape}</b>`;
+    this.renderRailState();
     const nav = this.root.querySelector<HTMLElement>('[data-cockpit-nav]')!;
     const activeSearch = nav.querySelector<HTMLInputElement>('[data-ended-search]');
     const restoreSearchFocus = activeSearch === document.activeElement;
@@ -353,6 +415,175 @@ export class CockpitApp {
     else this.root.querySelector<HTMLElement>('[data-cockpit-content]')!.innerHTML = '<div class="cockpit-new"><h1>找不到这个会话</h1><button class="btn-line" data-new-session>新建会话</button></div>';
     const feedback = this.root.querySelector<HTMLElement>('[data-cockpit-feedback]');
     if (feedback) { feedback.textContent = this.error || this.loadError; feedback.hidden = !(this.error || this.loadError); }
+  }
+
+  private applyTheme(value: 'system' | 'light' | 'dark'): void {
+    this.currentTheme = value;
+    rememberTheme(value);
+    document.documentElement.dataset.theme = value;
+    const select = this.root.querySelector<HTMLSelectElement>('[data-cockpit-theme]');
+    if (select && select.value !== value) select.value = value;
+  }
+
+  private renderEngineCardHtml(status: CockpitEngineStatus): string {
+    const hasAlert = Boolean(status.lastRuntimeAlert);
+    const hasError = Boolean(status.error);
+    const toneClass = hasAlert ? ' is-alert' : '';
+    const dotClass = hasAlert || hasError ? ' is-stop' : status.routeKind === 'unknown' ? '' : ' is-run';
+    let detailHtml = '';
+    if (status.quotaState === 'available' && status.quota?.windows.length) {
+      const bars = status.quota.windows.map(win => {
+        const resetText = formatQuotaReset(win.resetsAt);
+        const warn = win.usedPercent >= 85 ? ' is-warn' : '';
+        return `<div class="cockpit-quota-row"><div class="cockpit-quota-head"><span>${esc(win.label)} 窗口</span><span class="n"><b>已用 ${win.usedPercent}%</b>${resetText ? ` · ${esc(resetText)}` : ''}</span></div><div class="cockpit-quota-track"><div class="cockpit-quota-bar${warn}" style="width:${Math.max(0, Math.min(100, win.usedPercent))}%"></div></div></div>`;
+      }).join('');
+      const extra = [status.quota.creditsSummary, status.quota.spendControlReached ? '已达消费上限' : ''].filter(Boolean).join(' · ');
+      detailHtml = `<div class="cockpit-quota-list">${bars}${extra ? `<div class="cockpit-engine-sub">${esc(extra)}</div>` : ''}</div>`;
+    } else {
+      const quotaNote = status.quotaState === 'relay'
+        ? '中转接入 · 额度由服务端管理'
+        : status.quotaState === 'unsupported'
+          ? 'CLI 未提供剩余额度接口'
+          : '暂未获取到额度信息';
+      detailHtml = `<div class="cockpit-engine-sub"><span>${esc(quotaNote)}</span><span class="n">${status.modelCount} 模型</span></div>`;
+    }
+    const accountLine = status.accountLabel ? `<div class="cockpit-engine-account">${esc(status.accountLabel)}</div>` : '';
+    const alertHtml = status.lastRuntimeAlert
+      ? `<div class="cockpit-engine-alert" role="status"><span>告警：${esc(status.lastRuntimeAlert.summary)}</span><span class="n">${esc(since(status.lastRuntimeAlert.at))}</span></div>`
+      : status.error
+        ? `<div class="cockpit-engine-sub">${esc(status.error)}</div>`
+        : '';
+    return `<div class="cockpit-engine-card${toneClass}" data-engine-card="${esc(status.engine)}">
+      <div class="cockpit-engine-card-head">
+        <span class="cockpit-engine-name"><span class="cockpit-rail-dot${dotClass}" aria-hidden="true"></span><strong>${esc(engineLabel(status.engine))}</strong>${status.version ? `<code class="cockpit-engine-ver">v${esc(status.version)}</code>` : ''}</span>
+        <span class="cockpit-engine-route">${esc(status.routeLabel)}</span>
+      </div>
+      ${accountLine}
+      ${detailHtml}
+      ${alertHtml}
+    </div>`;
+  }
+
+  private renderRailState(): void {
+    const body = this.root.querySelector<HTMLElement>('[data-cockpit-body]');
+    if (body) body.classList.toggle('is-nav-collapsed', this.navCollapsed);
+    const navBtn = this.root.querySelector<HTMLButtonElement>('[data-rail-toggle-nav]');
+    if (navBtn) {
+      navBtn.setAttribute('aria-pressed', String(!this.navCollapsed));
+      navBtn.classList.toggle('is-active', !this.navCollapsed);
+    }
+    const navTip = this.root.querySelector<HTMLElement>('[data-rail-nav-tip]');
+    if (navTip) navTip.textContent = this.navCollapsed ? '驾驶舱会话 · 展开列表' : '驾驶舱会话 · 收起列表';
+
+    const engines = this.data?.engines ?? [];
+    const alertCount = engines.filter(engine => Boolean(engine.lastRuntimeAlert || engine.error)).length;
+    const anyRefreshing = this.enginesRefreshing || engines.some(engine => Boolean(engine.refreshing));
+
+    const enginesToggle = this.root.querySelector<HTMLButtonElement>('[data-rail-popover-toggle="engines"]');
+    if (enginesToggle) {
+      enginesToggle.classList.toggle('has-alert', alertCount > 0);
+      enginesToggle.classList.toggle('is-open', this.railPopover === 'engines');
+      enginesToggle.setAttribute('aria-expanded', String(this.railPopover === 'engines'));
+    }
+    const enginesBadge = this.root.querySelector<HTMLElement>('[data-rail-engines-badge]');
+    if (enginesBadge) {
+      enginesBadge.classList.toggle('is-stop', alertCount > 0);
+      enginesBadge.classList.toggle('is-run', alertCount === 0 && engines.length > 0);
+      enginesBadge.hidden = !engines.length && alertCount === 0;
+    }
+    const enginesTip = this.root.querySelector<HTMLElement>('[data-rail-engines-tip]');
+    if (enginesTip) {
+      enginesTip.textContent = alertCount > 0 ? `本机引擎 · ${alertCount} 个告警` : engines.length ? `本机引擎 · ${engines.length} 个已接入` : '本机 CLI 引擎状态';
+    }
+
+    const enginesPanel = this.root.querySelector<HTMLElement>('[data-rail-popover="engines"]');
+    if (enginesPanel) {
+      enginesPanel.hidden = this.railPopover !== 'engines';
+      const latestProbe = engines.map(item => item.probedAt).filter((v): v is string => Boolean(v)).sort().at(-1);
+      const nextKey = JSON.stringify([engines, anyRefreshing, this.online, latestProbe]);
+      if (this.enginePopoverKey !== nextKey) {
+        this.enginePopoverKey = nextKey;
+        enginesPanel.innerHTML = `<div class="cockpit-popover-head">
+          <div><div class="cockpit-popover-title">本机 CLI 引擎状态</div><div class="cockpit-popover-sub">${latestProbe ? `${esc(since(latestProbe))}前检查` : '等待探测'} · 换号自动感知</div></div>
+          <button type="button" class="btn-line cockpit-refresh-btn${anyRefreshing ? ' is-spinning' : ''}" data-cockpit-engines-refresh${!this.online || anyRefreshing ? ' disabled' : ''}>${RAIL_ICONS.refresh}<span>${anyRefreshing ? '刷新中' : '刷新'}</span></button>
+        </div>
+        <div class="cockpit-engine-cards">${engines.length ? engines.map(status => this.renderEngineCardHtml(status)).join('') : '<p class="setup-note">当前核心尚未返回本机引擎状态。</p>'}</div>`;
+      }
+    }
+
+    const themeToggle = this.root.querySelector<HTMLButtonElement>('[data-rail-popover-toggle="theme"]');
+    if (themeToggle) {
+      themeToggle.classList.toggle('is-open', this.railPopover === 'theme');
+      themeToggle.setAttribute('aria-expanded', String(this.railPopover === 'theme'));
+    }
+    const themeIcon = this.root.querySelector<HTMLElement>('[data-rail-theme-icon]');
+    if (themeIcon) themeIcon.innerHTML = this.currentTheme === 'light' ? RAIL_ICONS.sun : this.currentTheme === 'dark' ? RAIL_ICONS.moon : RAIL_ICONS.system;
+    const themeTip = this.root.querySelector<HTMLElement>('[data-rail-theme-tip]');
+    if (themeTip) themeTip.textContent = `外观 · ${this.currentTheme === 'light' ? '白天' : this.currentTheme === 'dark' ? '夜间' : '跟随系统'}`;
+    for (const choice of ['system', 'light', 'dark'] as const) {
+      const check = this.root.querySelector<HTMLElement>(`[data-theme-check="${choice}"]`);
+      if (check) check.textContent = this.currentTheme === choice ? '✓' : '';
+    }
+    const themePanel = this.root.querySelector<HTMLElement>('[data-rail-popover="theme"]');
+    if (themePanel) themePanel.hidden = this.railPopover !== 'theme';
+
+    const coreToggle = this.root.querySelector<HTMLButtonElement>('[data-rail-popover-toggle="core"]');
+    if (coreToggle) {
+      coreToggle.classList.toggle('is-open', this.railPopover === 'core');
+      coreToggle.classList.toggle('has-alert', !this.online && this.state.kind !== 'connecting');
+      coreToggle.setAttribute('aria-expanded', String(this.railPopover === 'core'));
+    }
+    const coreBadge = this.root.querySelector<HTMLElement>('[data-rail-core-badge]');
+    if (coreBadge) {
+      coreBadge.classList.toggle('is-run', this.online);
+      coreBadge.classList.toggle('is-stop', !this.online && this.state.kind !== 'connecting');
+    }
+    const counts = this.data?.todayInterventions ?? { called: 0, proactive: 0, acceptance: 0, handoff: 0, escape: 0 };
+    const totalInterventions = counts.called + counts.proactive + counts.escape;
+    const coreTip = this.root.querySelector<HTMLElement>('[data-rail-core-tip]');
+    if (coreTip) {
+      coreTip.textContent = this.online ? `本机核心 · 已连接 · 今日介入 ${totalInterventions}` : '核心重连中';
+    }
+    const corePanel = this.root.querySelector<HTMLElement>('[data-rail-popover="core"]');
+    if (corePanel) corePanel.hidden = this.railPopover !== 'core';
+  }
+
+  private async refreshEngines(engine?: 'claude-code' | 'codex' | 'agy'): Promise<void> {
+    if (this.enginesRefreshing || !this.online) return;
+    this.enginesRefreshing = true;
+    this.error = '';
+    this.render();
+    try {
+      const result = await this.client.refreshCockpitEngines(engine);
+      if (this.data && result.engines.length) {
+        const byEngine = new Map((this.data.engines ?? []).map(item => [item.engine, item]));
+        for (const item of result.engines) byEngine.set(item.engine, item);
+        this.data = { ...this.data, engines: [...byEngine.values()] };
+      }
+      await this.refresh();
+    } catch (error) {
+      this.error = `刷新本机引擎状态失败：${(error as Error).message}`;
+    } finally {
+      this.enginesRefreshing = false;
+      this.render();
+    }
+  }
+
+  private renderNewEngineStripHtml(agent: CockpitAgent | undefined): string {
+    const status = agent ? this.data?.engines?.find(candidate => candidate.engine === agent.engine) : undefined;
+    if (!status) return '';
+    const refreshing = this.enginesRefreshing || Boolean(status.refreshing);
+    const summary = formatEngineSummaryLine(status);
+    return `<span class="${status.lastRuntimeAlert ? 'cockpit-engine-strip-alert' : ''}">${esc(summary)}</span><button type="button" class="cockpit-engine-strip-btn${refreshing ? ' is-spinning' : ''}" data-cockpit-engines-refresh${!this.online || refreshing ? ' disabled' : ''}>${RAIL_ICONS.refresh}<span>${refreshing ? '正在检测…' : '重新检测本机模型与状态'}</span></button>`;
+  }
+
+  private syncNewEngineStrip(): void {
+    const strip = this.root.querySelector<HTMLElement>('[data-new-engine-strip]');
+    if (!strip) return;
+    const agent = this.data?.agents.find(candidate => candidate.id === this.newAgent);
+    const html = this.renderNewEngineStripHtml(agent);
+    strip.innerHTML = html;
+    strip.hidden = !html;
   }
 
   private selectChevron(): string {
@@ -418,11 +649,13 @@ export class CockpitApp {
       content.innerHTML = `<div class="cockpit-new"><div class="cockpit-new-inner"><div class="cockpit-new-head"><h1>开始新会话</h1><p class="cockpit-new-intro">${this.data?.project ? `<span class="cockpit-project-pill">${esc(this.data.project.name)}</span><span>独立 worktree 运行，按轮读结果再验收</span>` : '独立 worktree 运行，按轮读结果再验收'}</p></div>
         ${this.data?.available === false ? `<p class="session-interrupted">${esc(this.data.reason)}</p><p class="setup-note">本机配置示例：<code>config/task-center.local.example.json</code></p>` : ''}
         <form data-session-new><div class="cockpit-composer"><div class="composer-attachments-slot" data-composer-attachments="new"></div><label class="sr" for="cockpit-new-goal">目标</label><textarea id="cockpit-new-goal" name="goal" rows="4" maxlength="10000" placeholder="描述要做的改动、排查的问题，或粘贴报错与截图…">${esc(this.newGoal)}</textarea><div class="cockpit-composer-bar"><div class="cockpit-composer-controls">${ATTACH_CONTROL}<label class="cockpit-pill-select"><span class="cockpit-pill-label">Agent</span><select name="agent" aria-label="Agent">${this.data?.agents.map(agent => `<option value="${esc(agent.id)}"${agent.id === this.newAgent ? ' selected' : ''}>${esc(agent.name)}</option>`).join('') ?? ''}</select>${chevron}</label><label class="cockpit-pill-select"><span class="cockpit-pill-label">权限</span><select name="permissionMode" aria-label="权限模式">${permissionModesForEngine(selectedAgent?.engine ?? 'claude-code').map(mode => `<option value="${mode}"${mode === selectedMode ? ' selected' : ''}>${permissionModeLabel[mode]}</option>`).join('')}</select>${chevron}</label><span class="cockpit-model-control" data-new-model-wrap>${this.renderNewModelControl(selectedAgent, controlsDisabled)}</span></div><div class="cockpit-composer-submit"><span class="cockpit-kbd-hint">⌘Enter</span><button class="btn-ink cockpit-send-btn" type="submit">开始会话</button></div></div></div><p class="session-feedback" data-cockpit-feedback role="alert" hidden></p></form>
+        <div class="cockpit-engine-strip" data-new-engine-strip${this.renderNewEngineStripHtml(selectedAgent) ? '' : ' hidden'}>${this.renderNewEngineStripHtml(selectedAgent)}</div>
         <p class="cockpit-local-note">本机执行没有容器隔离，Agent 以你的身份运行。权限模式可在会话中随时切换，只在你信任的仓库里使用。</p></div></div>`;
     } else if (this.formKey !== key) {
       this.formKey = key;
       if (!document.activeElement?.closest?.('[data-new-model-custom]')) this.syncNewModelControl();
     }
+    this.syncNewEngineStrip();
     for (const button of content.querySelectorAll<HTMLButtonElement>('[data-session-new] button')) button.disabled = controlsDisabled;
     for (const input of content.querySelectorAll<HTMLTextAreaElement | HTMLSelectElement | HTMLInputElement>('[data-session-new] textarea, [data-session-new] select, [data-session-new] input')) {
       input.disabled = !this.online || this.busy || !this.data?.available;
@@ -783,9 +1016,27 @@ export class CockpitApp {
     this.root.addEventListener('click', event => {
       const dialog = event.target as HTMLElement;
       if (dialog.matches?.('dialog[data-attachment-viewer]')) { (dialog as HTMLDialogElement).close(); return; }
+      if (this.railPopover && !(event.target as Element).closest?.('.cockpit-rail-item')) {
+        this.railPopover = null;
+        this.renderRailState();
+      }
       const target = (event.target as Element).closest<HTMLElement>('button');
       if (!target) return;
-      if (target.hasAttribute('data-switch-core')) { this.onSignOut(); return; }
+      if (target.hasAttribute('data-rail-toggle-nav')) { this.navCollapsed = !this.navCollapsed; this.renderRailState(); return; }
+      if (target.dataset.railPopoverToggle) {
+        const next = target.dataset.railPopoverToggle as 'engines' | 'theme' | 'core';
+        this.railPopover = this.railPopover === next ? null : next;
+        this.renderRailState();
+        return;
+      }
+      if (target.dataset.themeChoice) {
+        this.applyTheme(target.dataset.themeChoice as 'system' | 'light' | 'dark');
+        this.railPopover = null;
+        this.renderRailState();
+        return;
+      }
+      if (target.hasAttribute('data-cockpit-engines-refresh')) { void this.refreshEngines(); return; }
+      if (target.hasAttribute('data-switch-core')) { this.railPopover = null; this.onSignOut(); return; }
       if (target.hasAttribute('data-attach')) { target.parentElement?.querySelector<HTMLInputElement>('[data-attach-input]')?.click(); return; }
       if (target.dataset.attachmentRemove) { const scope = this.composerScope(target); if (scope) this.attachments.remove(scope, target.dataset.attachmentRemove); return; }
       if (target.dataset.attachmentOpen) { this.openAttachment(target.dataset.attachmentOpen, target.dataset.attachmentName ?? ''); return; }
@@ -902,7 +1153,7 @@ export class CockpitApp {
     }, { signal });
     this.root.addEventListener('change', event => {
       const input = event.target as HTMLSelectElement;
-      if (input.hasAttribute('data-cockpit-theme')) { const value = input.value as 'system' | 'light' | 'dark'; rememberTheme(value); document.documentElement.dataset.theme = value; }
+      if (input.hasAttribute('data-cockpit-theme')) { this.applyTheme(input.value as 'system' | 'light' | 'dark'); this.renderRailState(); }
       if (input.name === 'agent' && input.closest('[data-session-new]')) {
         const agent = this.data?.agents.find(candidate => candidate.id === input.value);
         this.newAgent = input.value;
@@ -918,6 +1169,7 @@ export class CockpitApp {
           this.newPermissionMode = mode.value as typeof this.newPermissionMode;
         }
         this.syncNewModelControl();
+        this.syncNewEngineStrip();
       }
       if (input.name === 'permissionMode' && input.closest('[data-session-new]')) this.newPermissionMode = input.value as typeof this.newPermissionMode;
       if (input.name === 'model' && input.closest('[data-session-new]')) {
@@ -1032,6 +1284,7 @@ export class CockpitApp {
         }
       }
       if (event.key === 'Escape') {
+        if (this.railPopover) { this.railPopover = null; this.renderRailState(); }
         this.closeDiff();
         const menu = this.root.querySelector<HTMLDetailsElement>('[data-session-handoff] details[open]');
         if (menu) { menu.open = false; menu.querySelector<HTMLElement>('summary')?.focus(); }

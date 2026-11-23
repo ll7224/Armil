@@ -5,11 +5,17 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import {
   LocalModelCatalog,
+  classifyRuntimeAlert,
+  extractSafeHost,
+  maskEmail,
   mergeAgentModelCatalog,
   normalizeRequestedModel,
   parseAgyConfigOptions,
+  parseAgyModelsOutput,
   parseClaudeModelsPayload,
   parseCodexModelsPayload,
+  parseCodexRateLimits,
+  redactAlertSummary,
   validateSessionModel,
 } from '../src/task-center/session-model.ts';
 import { parseTaskCenterConfig } from '../src/task-center/config.ts';
@@ -157,4 +163,115 @@ test('LocalModelCatalog persists warmed caches, handles probe timeouts gracefull
     }],
   }, root);
   assert.deepEqual(parsedConfig.agents[0].models, ['opus', 'claude-opus-5-5[1m]']);
+});
+
+test('parseAgyModelsOutput groups multi-effort models, preserves single-effort ids, and extracts efforts across all 3 engines', () => {
+  const agyOutput = [
+    '\r\x1b[2K⠋ Fetching available models...\rgemini-4-neon-high             Gemini 4 Neon (High)',
+    'gemini-4-neon-xhigh            Gemini 4 Neon (XHigh)',
+    'gemini-4-neon-medium           Gemini 4 Neon (Medium)',
+    'gemini-4-neon-low              Gemini 4 Neon (Low)',
+    'gemini-pro-orchestrator-neon   Orchestrator (Neon)',
+    'gpt-oss-120b-medium            GPT-OSS 120B (Medium)',
+  ].join('\n');
+  const agy = parseAgyModelsOutput(agyOutput);
+  assert.equal(agy.detectedDefault, 'gemini-4-neon');
+  assert.deepEqual(agy.options, [
+    { value: 'gemini-4-neon', label: 'Gemini 4 Neon', supportedEfforts: ['low', 'medium', 'high', 'xhigh'], defaultEffort: 'high' },
+    { value: 'gemini-pro-orchestrator-neon', label: 'Orchestrator (Neon)' },
+    { value: 'gpt-oss-120b-medium', label: 'GPT-OSS 120B', supportedEfforts: ['medium'], defaultEffort: 'medium' },
+  ]);
+
+  const claude = parseClaudeModelsPayload([
+    { value: 'default', resolvedModel: 'vm2api/claude-opus-5-5', supportsEffort: true, supportedEffortLevels: ['max', 'low', 'high', 'medium', 'xhigh'] },
+    { value: 'auto/gpt-5.6-luna[1m]', displayName: 'GPT-5.6 Luna', description: 'via magpie', supportsEffort: true, supportedEffortLevels: ['high', 'low'] },
+  ]);
+  assert.equal(claude.relayPrefix, 'vm2api');
+  assert.deepEqual(claude.defaultSupportedEfforts, ['low', 'medium', 'high', 'xhigh', 'max']);
+  assert.equal(claude.defaultEffort, 'high');
+  assert.deepEqual(claude.options[0].supportedEfforts, ['low', 'high']);
+
+  const codex = parseCodexModelsPayload([
+    {
+      id: 'gpt-5.4', model: 'gpt-5.4', displayName: 'GPT-5.4', isDefault: true,
+      supportedReasoningEfforts: [{ reasoningEffort: 'high' }, { reasoningEffort: 'low' }, { reasoningEffort: 'ultra' }],
+      defaultReasoningEffort: 'high',
+    },
+  ]);
+  assert.deepEqual(codex.defaultSupportedEfforts, ['low', 'high', 'ultra']);
+  assert.equal(codex.defaultEffort, 'high');
+});
+
+test('redaction, rate limit parsing, runtime alerts, and mtime-driven auto refresh work cleanly', async t => {
+  assert.equal(maskEmail('alice.wang@example.com'), 'a***@example.com');
+  assert.equal(extractSafeHost('https://user:pass@relay.example.com:8443/v1?token=secret'), 'relay.example.com');
+  const alert = classifyRuntimeAlert('HTTP 403 vm2api: api_key_expired Bearer secret_token_12345 sk-ant-api03-abcdef123456');
+  assert.equal(alert?.code, 'auth_expired');
+  assert.doesNotMatch(alert?.summary ?? '', /secret_token_12345|sk-ant-api03/);
+  assert.equal(redactAlertSummary('api_key=mysecretvalue12345'), 'api_key=***');
+
+  const quota = parseCodexRateLimits({
+    ordinaryUsageAllowed: true,
+    spendControlReached: false,
+    rateLimits: {
+      primary: { usedPercent: 22.4, windowDurationMins: 300, resetsAt: 1_800_000_000 },
+      secondary: { usedPercent: 45, windowDurationMins: 10080, resetsAt: 1_800_500_000 },
+      credits: { hasCredits: true, unlimited: false, balance: '12.50' },
+    },
+  });
+  assert.equal(quota?.windows.length, 2);
+  assert.equal(quota?.windows[0].label, '5h');
+  assert.equal(quota?.windows[0].usedPercent, 22);
+  assert.equal(quota?.windows[1].label, '7d');
+  assert.equal(quota?.creditsSummary, 'Credits 余额 12.50');
+
+  const root = mkdtempSync(join(tmpdir(), 'local-catalog-monitor-'));
+  const codexHome = join(root, 'codex');
+  mkdirSync(codexHome, { recursive: true });
+  writeFileSync(join(codexHome, 'auth.json'), '{"v":1}');
+  t.after(() => rmSync(root, { recursive: true, force: true, maxRetries: 3 }));
+
+  let probeCount = 0;
+  const catalog = new LocalModelCatalog(join(root, 'data'), {
+    env: { HOME: root, CODEX_HOME: codexHome },
+    watchIntervalMs: 30,
+    watchDebounceMs: 40,
+    periodicRefreshMs: 0,
+    probe: async engine => {
+      if (engine !== 'codex') return undefined;
+      probeCount++;
+      return {
+        options: [{ value: `gpt-5.${probeCount}`, label: `GPT-5.${probeCount}` }],
+        version: '0.171.0',
+        routeKind: 'official',
+        routeLabel: 'ChatGPT Plus',
+        accountLabel: 'a***@example.com',
+        quotaState: 'available',
+        quota,
+        probedAt: new Date().toISOString(),
+      };
+    },
+  });
+  t.after(() => catalog.stop());
+
+  catalog.recordRuntimeAlert('codex', '429 rate_limit exceeded');
+  assert.equal(catalog.engineStatus('codex').lastRuntimeAlert?.code, 'rate_limited');
+  catalog.recordRuntimeHealthy('codex');
+  assert.equal(catalog.engineStatus('codex').lastRuntimeAlert, undefined);
+
+  catalog.recordRuntimeAlert('codex', '403 api_key_expired');
+  const refreshed = await catalog.refresh(['codex']);
+  assert.equal(refreshed[0].routeLabel, 'ChatGPT Plus');
+  assert.equal(refreshed[0].lastRuntimeAlert, undefined, 'explicit successful refresh clears stale alert');
+  assert.equal(probeCount, 1);
+
+  catalog.startMonitoring(['codex']);
+  await new Promise(resolve => setTimeout(resolve, 50));
+  writeFileSync(join(codexHome, 'auth.json'), '{"v":2,"relogged":true}');
+  const deadline = Date.now() + 1500;
+  while (probeCount < 2 && Date.now() < deadline) {
+    await new Promise(resolve => setTimeout(resolve, 30));
+  }
+  assert.equal(probeCount, 2, 'changing auth.json triggers debounced auto-reprobe');
+  assert.equal(catalog.engineStatus('codex').modelCount, 1);
 });

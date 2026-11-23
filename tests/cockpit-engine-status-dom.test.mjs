@@ -1,0 +1,274 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { JSDOM } from 'jsdom';
+import { mkdtempSync, mkdirSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { createTaskCenterServer } from '../src/task-center/http.ts';
+import { openDatabase } from '../src/task-center/db.ts';
+import { TaskStore } from '../src/task-center/store.ts';
+import { AdminTokenStore } from '../src/task-center/auth.ts';
+import { LocalModelCatalog } from '../src/task-center/session-model.ts';
+import { CockpitEngineRefreshResponseSchema, CockpitSchema } from '../src/task-center/api-contract.ts';
+
+test('cockpit API exposes engines in /cockpit and supports POST /cockpit/engines/refresh', async t => {
+  const root = mkdtempSync(join(tmpdir(), 'cockpit-engines-api-'));
+  const dataDir = join(root, 'data');
+  mkdirSync(dataDir, { recursive: true });
+  const { db, lock } = openDatabase(join(dataDir, 'center.db'));
+  const store = new TaskStore(db);
+  const tokens = new AdminTokenStore(db);
+  const token = tokens.issue();
+
+  let refreshes = 0;
+  const modelCatalog = new LocalModelCatalog(dataDir, {
+    env: { HOME: root },
+    probe: async engine => {
+      refreshes++;
+      if (engine === 'codex') {
+        return {
+          options: [{ value: 'gpt-5.4', label: 'GPT-5.4', supportedEfforts: ['low', 'medium', 'high', 'max'], defaultEffort: 'high' }],
+          version: '0.171.0',
+          routeKind: 'official',
+          routeLabel: 'ChatGPT Plus',
+          accountLabel: 'w***@example.com',
+          quotaState: 'available',
+          quota: { windows: [{ label: '5h', windowMinutes: 300, usedPercent: 18, resetsAt: '2026-11-24T00:00:00.000Z' }] },
+          probedAt: '2026-11-23T15:00:00.000Z',
+        };
+      }
+      if (engine === 'agy') {
+        return {
+          options: [{ value: 'gemini-4-neon', label: 'Gemini 4 Neon', supportedEfforts: ['low', 'medium', 'high', 'xhigh'], defaultEffort: 'high' }],
+          version: '1.5.15',
+          routeKind: 'official',
+          routeLabel: 'Google AI Pro',
+          quotaState: 'unsupported',
+          probedAt: '2026-11-23T15:00:00.000Z',
+        };
+      }
+      return {
+        options: [{ value: 'opus', label: 'Opus', supportedEfforts: ['low', 'medium', 'high', 'xhigh', 'max'], defaultEffort: 'high' }],
+        version: '2.1.311',
+        routeKind: 'relay',
+        routeLabel: '中转 · vm2api',
+        quotaState: 'relay',
+        probedAt: '2026-11-23T15:00:00.000Z',
+      };
+    },
+  });
+  await modelCatalog.warm(['claude-code', 'codex', 'agy']);
+  modelCatalog.recordRuntimeAlert('claude-code', 'HTTP 403 vm2api: api_key_expired');
+
+  const fakeExecutor = {
+    session: () => { throw new Error('unused'); },
+    diff: () => ({ rounds: [] }),
+  };
+  const server = createTaskCenterServer({
+    store,
+    tokens,
+    projects: [{ id: 'p', name: '偃师', workspaceDir: root }],
+    cockpit: {
+      executor: fakeExecutor,
+      projectId: 'p',
+      modelCatalog,
+      agents: [
+        { id: 'claude', role: 'Claude', capabilities: ['develop'], engine: 'claude-code', provider: 'anthropic', projects: ['p'] },
+        { id: 'codex', role: 'Codex', capabilities: ['develop'], engine: 'codex', provider: 'openai', projects: ['p'] },
+        { id: 'agy', role: 'agy', capabilities: ['develop'], engine: 'agy', provider: 'google', projects: ['p'] },
+      ],
+    },
+  });
+  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+  const addr = server.address();
+  const baseUrl = `http://127.0.0.1:${addr.port}`;
+  t.after(async () => {
+    modelCatalog.stop();
+    server.closeAllConnections();
+    await new Promise(resolve => server.close(resolve));
+    lock?.release();
+    db.close();
+    rmSync(root, { recursive: true, force: true, maxRetries: 3 });
+  });
+
+  const authHeaders = { authorization: `Bearer ${token}`, 'content-type': 'application/json' };
+  const initialRes = await fetch(`${baseUrl}/api/v1/cockpit`, { headers: authHeaders });
+  assert.equal(initialRes.status, 200);
+  const initialBody = CockpitSchema.parse(await initialRes.json());
+  assert.equal(initialBody.engines?.length, 3);
+  const claudeStatus = initialBody.engines.find(e => e.engine === 'claude-code');
+  const codexStatus = initialBody.engines.find(e => e.engine === 'codex');
+  const agyStatus = initialBody.engines.find(e => e.engine === 'agy');
+  assert.equal(claudeStatus?.routeLabel, '中转 · vm2api');
+  assert.equal(claudeStatus?.lastRuntimeAlert?.code, 'auth_expired');
+  assert.equal(codexStatus?.quota?.windows[0].usedPercent, 18);
+  assert.equal(agyStatus?.routeLabel, 'Google AI Pro');
+  assert.equal(agyStatus?.quotaState, 'unsupported');
+  assert.deepEqual(initialBody.agents.find(a => a.id === 'agy')?.models?.find(m => m.value === 'gemini-4-neon')?.supportedEfforts, ['low', 'medium', 'high', 'xhigh']);
+
+  const refreshOne = await fetch(`${baseUrl}/api/v1/cockpit/engines/refresh`, {
+    method: 'POST',
+    headers: authHeaders,
+    body: JSON.stringify({ engine: 'claude-code' }),
+  });
+  assert.equal(refreshOne.status, 200);
+  const refreshBody = CockpitEngineRefreshResponseSchema.parse(await refreshOne.json());
+  assert.equal(refreshBody.engines.length, 1);
+  assert.equal(refreshBody.engines[0].engine, 'claude-code');
+  assert.equal(refreshBody.engines[0].lastRuntimeAlert, undefined, 'manual refresh clears stale alert');
+
+  const emptyRefresh = await fetch(`${baseUrl}/api/v1/cockpit/engines/refresh`, {
+    method: 'POST',
+    headers: { authorization: `Bearer ${token}` },
+  });
+  assert.equal(emptyRefresh.status, 200);
+  assert.equal((await emptyRefresh.json()).engines.length, 3);
+  assert.ok(refreshes >= 7);
+
+  const badJson = await fetch(`${baseUrl}/api/v1/cockpit/engines/refresh`, {
+    method: 'POST',
+    headers: authHeaders,
+    body: '{invalid',
+  });
+  assert.equal(badJson.status, 400);
+
+  const badEngine = await fetch(`${baseUrl}/api/v1/cockpit/engines/refresh`, {
+    method: 'POST',
+    headers: authHeaders,
+    body: JSON.stringify({ engine: 'unknown-cli' }),
+  });
+  assert.equal(badEngine.status, 400);
+});
+
+test('cockpit DOM: left icon rail hosts popovers, collapses nav, displays relay/quota states, and refreshes engines', async t => {
+  const dom = new JSDOM('<div id="app"></div>', { url: 'http://cockpit-rail.invalid/' });
+  const originals = new Map(['window', 'document', 'FormData', 'AbortController', 'fetch'].map(key => [key, globalThis[key]]));
+  Object.assign(globalThis, { window: dom.window, document: dom.window.document, FormData: dom.window.FormData, AbortController: dom.window.AbortController });
+
+  let refreshedCount = 0;
+  const snapshot = {
+    available: true,
+    project: { id: 'p', name: '偃师' },
+    agents: [
+      { id: 'claude', name: 'Claude', engine: 'claude-code', permissionMode: 'auto', models: [{ value: 'default', label: '跟随 CLI 默认', source: 'default' }] },
+      { id: 'codex', name: 'Codex', engine: 'codex', permissionMode: 'auto', models: [{ value: 'default', label: '跟随 CLI 默认', source: 'default' }] },
+      { id: 'agy', name: 'agy', engine: 'agy', permissionMode: 'auto', models: [{ value: 'default', label: '跟随 CLI 默认', source: 'default' }] },
+    ],
+    todayInterventions: { called: 1, proactive: 2, acceptance: 0, handoff: 0, escape: 0 },
+    engines: [
+      {
+        engine: 'codex',
+        version: '0.171.0',
+        routeKind: 'official',
+        routeLabel: 'ChatGPT Plus',
+        accountLabel: 'w***@example.com',
+        quotaState: 'available',
+        quota: { windows: [{ label: '5h', windowMinutes: 300, usedPercent: 24, resetsAt: new Date(Date.now() + 90 * 60_000).toISOString() }] },
+        modelCount: 35,
+        probedAt: new Date().toISOString(),
+      },
+      {
+        engine: 'agy',
+        version: '1.5.15',
+        routeKind: 'official',
+        routeLabel: 'Google AI Pro',
+        quotaState: 'unsupported',
+        modelCount: 11,
+        probedAt: new Date().toISOString(),
+      },
+      {
+        engine: 'claude-code',
+        version: '2.1.311',
+        routeKind: 'relay',
+        routeLabel: '中转 · vm2api',
+        quotaState: 'relay',
+        modelCount: 30,
+        lastRuntimeAlert: { code: 'auth_expired', summary: '403 vm2api: api_key_expired', at: new Date().toISOString() },
+        probedAt: new Date().toISOString(),
+      },
+    ],
+    items: [],
+  };
+
+  globalThis.fetch = async (url, options = {}) => {
+    const path = new URL(url).pathname;
+    if (path === '/api/v1/events') return new Response(new ReadableStream({
+      start(controller) { options.signal?.addEventListener('abort', () => { try { controller.close(); } catch {} }, { once: true }); },
+    }), { headers: { 'content-type': 'text/event-stream' } });
+    if (path === '/api/v1/snapshot') return Response.json({ seq: 0, workItems: [] });
+    if (path === '/api/v1/cockpit') return Response.json(snapshot);
+    if (path === '/api/v1/cockpit/engines/refresh') {
+      refreshedCount++;
+      delete snapshot.engines[2].lastRuntimeAlert;
+      snapshot.engines[2].routeLabel = '中转 · vm2api';
+      return Response.json({ engines: snapshot.engines });
+    }
+    throw new Error(`Unexpected request: ${path}`);
+  };
+
+  const { CoreClient } = await import('../desktop/src/api.ts');
+  const { CockpitApp } = await import('../desktop/src/ui/cockpit.ts');
+  const app = new CockpitApp(new CoreClient('http://cockpit-rail.invalid', 'token'), document.querySelector('#app'), () => {}, () => {}, snapshot,
+    undefined, undefined, { pollIntervalMs: 60, minRetryMs: 20, maxRetryMs: 60 });
+  t.after(() => { app.stop(); dom.window.close(); for (const [key, value] of originals) globalThis[key] = value; });
+
+  const until = async (pred, timeoutMs = 2000) => {
+    const end = Date.now() + timeoutMs;
+    while (!pred()) { if (Date.now() > end) throw new Error('DOM assertion timed out'); await new Promise(r => setTimeout(r, 10)); }
+  };
+
+  await app.start();
+  await until(() => document.querySelector('[data-cockpit-connection]').textContent === '核心已连接');
+
+  // No global .top bar; left icon rail is present
+  assert.equal(document.querySelector('header.top'), null);
+  assert.ok(document.querySelector('aside.cockpit-rail'));
+
+  // Toggle nav collapse via rail chat icon
+  const navToggle = document.querySelector('[data-rail-toggle-nav]');
+  navToggle.click();
+  assert.equal(document.querySelector('[data-cockpit-body]').classList.contains('is-nav-collapsed'), true);
+  navToggle.click();
+  assert.equal(document.querySelector('[data-cockpit-body]').classList.contains('is-nav-collapsed'), false);
+
+  // Engine badge shows alert for Claude relay expiry
+  const enginesToggle = document.querySelector('[data-rail-popover-toggle="engines"]');
+  assert.equal(enginesToggle.classList.contains('has-alert'), true);
+  enginesToggle.click();
+  const enginesPopover = document.querySelector('[data-rail-popover="engines"]');
+  assert.equal(enginesPopover.hidden, false);
+  assert.match(enginesPopover.textContent, /ChatGPT Plus/);
+  assert.match(enginesPopover.textContent, /已用 24%/);
+  assert.match(enginesPopover.textContent, /Google AI Pro/);
+  assert.match(enginesPopover.textContent, /CLI 未提供剩余额度接口/);
+  assert.match(enginesPopover.textContent, /中转 · vm2api/);
+  assert.match(enginesPopover.textContent, /403 vm2api: api_key_expired/);
+
+  // New session strip shows active agent summary and updates on agent switch
+  const strip = document.querySelector('[data-new-engine-strip]');
+  assert.equal(strip.hidden, false);
+  assert.match(strip.textContent, /Claude · 中转 · vm2api/);
+  const agentSelect = document.querySelector('[data-session-new] select[name="agent"]');
+  agentSelect.value = 'codex';
+  agentSelect.dispatchEvent(new dom.window.Event('change', { bubbles: true }));
+  assert.match(strip.textContent, /Codex · ChatGPT Plus（5h 已用 24%）/);
+
+  // Click refresh inside engine popover -> calls endpoint and clears alert
+  enginesPopover.querySelector('[data-cockpit-engines-refresh]').click();
+  await until(() => refreshedCount === 1 && !enginesToggle.classList.contains('has-alert'));
+  assert.doesNotMatch(enginesPopover.textContent, /api_key_expired/);
+
+  // Theme popover updates document theme
+  document.querySelector('[data-rail-popover-toggle="theme"]').click();
+  assert.equal(enginesPopover.hidden, true);
+  assert.equal(document.querySelector('[data-rail-popover="theme"]').hidden, false);
+  document.querySelector('[data-theme-choice="dark"]').click();
+  assert.equal(document.documentElement.dataset.theme, 'dark');
+  assert.equal(document.querySelector('[data-rail-popover="theme"]').hidden, true);
+
+  // Core popover opens and closes on Escape
+  document.querySelector('[data-rail-popover-toggle="core"]').click();
+  assert.equal(document.querySelector('[data-rail-popover="core"]').hidden, false);
+  document.dispatchEvent(new dom.window.KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
+  assert.equal(document.querySelector('[data-rail-popover="core"]').hidden, true);
+});

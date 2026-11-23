@@ -8,7 +8,7 @@
 import { readFileSync } from 'node:fs';
 import { createServer, type IncomingMessage, type RequestListener, type Server, type ServerResponse } from 'node:http';
 import { createServer as createHttpsServer } from 'node:https';
-import { buildOpenApiDocument, RepositoryCheckSchema, ProjectInspectionSchema, ProjectSuggestionsDecisionSchema, ProjectPlanDecisionSchema, DiscussionPostSchema, WorkItemControlSchema, WorkItemInstructionInputSchema, WorkItemInstructionDecisionSchema, WorkItemInstructionSchema, WorkItemRelationInputSchema, WorkItemRelationSchema, WorkItemRelationDecisionSchema, WorkItemRelationRemoveSchema, CandidateDecisionSchema, ClarificationAnswerSchema, EscalationDecisionSchema, GateDecisionSchema, NewWorkItemSchema, ThresholdConfirmSchema, MachineSettingsSchema, WorkItemArchiveSchema, PolicySetSchema, StageInputSchema, StageApprovalDecisionSchema, PermissionModeSchema, SessionModelChangeSchema, InterventionSummarySchema, InterventionCorrectionSchema, SessionEscapeSchema, SessionHandoffSchema, SessionHistoryPageSchema } from './api-contract.js';
+import { buildOpenApiDocument, RepositoryCheckSchema, ProjectInspectionSchema, ProjectSuggestionsDecisionSchema, ProjectPlanDecisionSchema, DiscussionPostSchema, WorkItemControlSchema, WorkItemInstructionInputSchema, WorkItemInstructionDecisionSchema, WorkItemInstructionSchema, WorkItemRelationInputSchema, WorkItemRelationSchema, WorkItemRelationDecisionSchema, WorkItemRelationRemoveSchema, CandidateDecisionSchema, ClarificationAnswerSchema, EscalationDecisionSchema, GateDecisionSchema, NewWorkItemSchema, ThresholdConfirmSchema, MachineSettingsSchema, WorkItemArchiveSchema, PolicySetSchema, StageInputSchema, StageApprovalDecisionSchema, PermissionModeSchema, SessionModelChangeSchema, CockpitEngineRefreshSchema, InterventionSummarySchema, InterventionCorrectionSchema, SessionEscapeSchema, SessionHandoffSchema, SessionHistoryPageSchema } from './api-contract.js';
 import { isBlockedStage, WorkItemControlError } from './work-item-control.js';
 import type { TaskScheduler } from './scheduler.js';
 import { bearerToken, type AdminTokenStore } from './auth.js';
@@ -728,6 +728,15 @@ export function createTaskCenterHandler(deps: TaskCenterApiDeps): RequestListene
       const rawLimit = url.searchParams.get('limit');
       const limit = rawLimit === null ? 10 : Number(rawLimit);
       if (!Number.isInteger(limit) || limit < 1 || limit > 50) throw new HttpError(400, 'limit 必须是 1 到 50 之间的整数');
+      const configuredEngines = [...new Set(cockpit.agents.map(agent => agent.engine).filter(isSessionModelEngine))];
+      const engines = cockpit.modelCatalog?.engineStatuses(configuredEngines)
+        ?? configuredEngines.map(engine => ({
+          engine,
+          routeKind: 'unknown' as const,
+          routeLabel: '等待探测',
+          quotaState: engine === 'agy' ? 'unsupported' as const : 'unavailable' as const,
+          modelCount: 0,
+        }));
       return send(res, 200, { available: true,
         project: deps.projects.filter(project => project.id === cockpit.projectId).map(({ id, name }) => ({ id, name }))[0],
         agents: cockpit.agents.map(({ id, role, engine, model, models, permissionMode }) => {
@@ -740,6 +749,7 @@ export function createTaskCenterHandler(deps: TaskCenterApiDeps): RequestListene
           };
         }),
         todayInterventions: store.cockpitTodayInterventionCounts(cockpit.projectId),
+        engines,
         items: store.listWorkItems(cockpit.projectId).filter(item => item.template === 'session').map(workItem => {
           const stage = store.listStageTasks(workItem.id)[0];
           const full = sessionForWorkItem(cockpit, workItem, stage);
@@ -751,6 +761,37 @@ export function createTaskCenterHandler(deps: TaskCenterApiDeps): RequestListene
           return { workItem, stage, session: decorateSessionInterventions(recent, store, workItem.id, stage) };
         }),
       });
+    }
+    if (path === '/api/v1/cockpit/engines/refresh' && method === 'POST') {
+      const cockpit = deps.cockpit;
+      if (!cockpit) throw new HttpError(409, '当前核心未启用本机驾驶舱');
+      const chunks: Buffer[] = [];
+      let size = 0;
+      for await (const chunk of req) {
+        size += (chunk as Buffer).length;
+        if (size > MAX_BODY_BYTES) throw new HttpError(413, '请求体过大');
+        chunks.push(chunk as Buffer);
+      }
+      const rawText = Buffer.concat(chunks).toString('utf8').trim();
+      let rawBody: unknown = {};
+      if (rawText) {
+        try { rawBody = JSON.parse(rawText); }
+        catch { throw new HttpError(400, '请求体不是合法 JSON'); }
+      }
+      const parsed = CockpitEngineRefreshSchema.safeParse(rawBody);
+      if (!parsed.success) throw new HttpError(400, parsed.error.issues[0]?.message ?? '请求无效');
+      const configuredEngines = [...new Set(cockpit.agents.map(agent => agent.engine).filter(isSessionModelEngine))];
+      const targets = parsed.data.engine ? [parsed.data.engine] : configuredEngines;
+      const engines = cockpit.modelCatalog
+        ? await cockpit.modelCatalog.refresh(targets)
+        : targets.map(engine => ({
+          engine,
+          routeKind: 'unknown' as const,
+          routeLabel: '等待探测',
+          quotaState: engine === 'agy' ? 'unsupported' as const : 'unavailable' as const,
+          modelCount: 0,
+        }));
+      return send(res, 200, { engines });
     }
     if (path === '/api/v1/cockpit/interventions' && method === 'GET') {
       if (!deps.cockpit) throw new HttpError(409, '当前核心未启用本机驾驶舱');

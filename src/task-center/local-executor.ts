@@ -733,6 +733,36 @@ export class LocalStageExecutor implements StageExecutor {
         }
         let event;
         try { event = JSON.parse(line); } catch { continue; }
+        if (record.engine === 'codex' && event.method === 'account/rateLimits/updated' && event.params) {
+          this.options.modelCatalog?.recordCodexRateLimits(event.params);
+        }
+        if (record.engine === 'claude-code') {
+          if (event.type === 'result') {
+            if (event.is_error) {
+              const errText = typeof event.result === 'string' ? event.result : typeof event.error === 'string' ? event.error : JSON.stringify(event.error ?? '');
+              this.options.modelCatalog?.recordRuntimeAlert('claude-code', errText);
+            } else {
+              this.options.modelCatalog?.recordRuntimeHealthy('claude-code');
+            }
+          } else if (event.type === 'assistant' && event.error) {
+            const errText = typeof event.error === 'string' ? event.error : JSON.stringify(event.error);
+            this.options.modelCatalog?.recordRuntimeAlert('claude-code', errText);
+          }
+        } else if (record.engine === 'codex') {
+          if (event.method === 'turn/completed') {
+            const turn = event.params?.turn as { status?: unknown; error?: { message?: unknown } } | undefined;
+            if (turn?.status === 'completed') this.options.modelCatalog?.recordRuntimeHealthy('codex');
+            else if (turn?.error) this.options.modelCatalog?.recordRuntimeAlert('codex', String(turn.error.message ?? JSON.stringify(turn.error)));
+          } else if (event.error?.message) {
+            this.options.modelCatalog?.recordRuntimeAlert('codex', String(event.error.message));
+          }
+        } else if (record.engine === 'agy') {
+          if (event.id !== undefined && !event.method && event.result && Object.hasOwn(event.result, 'stopReason')) {
+            this.options.modelCatalog?.recordRuntimeHealthy('agy');
+          } else if (event.error?.message) {
+            this.options.modelCatalog?.recordRuntimeAlert('agy', String(event.error.message));
+          }
+        }
         const turnEnded = record.engine === 'agy'
           ? Boolean(event.id !== undefined && !event.method && event.result && Object.hasOwn(event.result, 'stopReason'))
           : record.engine === 'codex' ? event.method === 'turn/completed' : event.type === 'result';
@@ -772,7 +802,11 @@ export class LocalStageExecutor implements StageExecutor {
         const view = this.session(stage);
         if (this.record(stage)?.acceptedAt && state.exitCode === 0) return { output: view.rounds.at(-1)?.conclusion ?? '' };
         if (this.record(stage)?.handedOffAt) return { output: view.rounds.at(-1)?.conclusion ?? '', needsAttention: '已交出会话，可在原 worktree 接着继续' };
-        return { output: view.rounds.at(-1)?.conclusion ?? '', needsAttention: state.error ?? codexDriver?.fatal() ?? agyDriver?.fatal() ?? `本机会话已中断（退出码 ${state.exitCode ?? '未知'}）` };
+        const exitReason = state.error ?? codexDriver?.fatal() ?? agyDriver?.fatal() ?? `本机会话已中断（退出码 ${state.exitCode ?? '未知'}）`;
+        if (record.engine === 'claude-code' || record.engine === 'codex' || record.engine === 'agy') {
+          this.options.modelCatalog?.recordRuntimeAlert(record.engine, exitReason);
+        }
+        return { output: view.rounds.at(-1)?.conclusion ?? '', needsAttention: exitReason };
       }
       const processes = this.processStates(record, this.dir(stage));
       const receiptPath = join(this.dir(stage), 'receipts', 'state.json');
