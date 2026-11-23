@@ -56,6 +56,7 @@ function processStartedAt(pid) {
 // 容器重启（同一控制目录）时从上次送达处继续，不把已送达的再写一遍
 let acked = readJson(path.join(receipts, 'ack.json'))?.seq ?? 0;
 const delivered = new Set(local ? readJson(path.join(receipts, 'ack.json'))?.delivered ?? [] : []);
+const promptOffsets = local ? { ...(readJson(path.join(receipts, 'ack.json'))?.offsets ?? {}) } : {};
 const localRecord = local ? readJson(path.join(dir, 'local.json')) : undefined;
 const snapshotRuntime = path.join(dir, 'local-snapshots.cjs');
 const snapshots = localRecord && fs.existsSync(snapshotRuntime) ? require(snapshotRuntime) : undefined;
@@ -139,14 +140,23 @@ function pump() {
   }
   if (message) {
     writing = true;
-    if (snapshots && localRecord.engine === 'agy' && protocol?.method === 'session/prompt') promptId = protocol.id;
+    if (snapshots && localRecord.engine === 'agy' && protocol?.method === 'session/prompt') {
+      promptId = protocol.id;
+      promptOffsets[String(message.seq)] = outputOffset;
+    }
     // 写入回调表示数据已交给 CLI 的 stdin 管道，这时才记回执
     cli.stdin.write(message.line.endsWith('\n') ? message.line : `${message.line}\n`, error => {
       writing = false;
       if (error) { closed = true; return; }
       delivered.add(message.seq);
       while (delivered.delete(acked + 1)) acked++;
-      try { writeAtomic(path.join(receipts, 'ack.json'), JSON.stringify({ seq: acked, at: new Date().toISOString(), ...(delivered.size ? { delivered: [...delivered] } : {}) })); }
+      try {
+        writeAtomic(path.join(receipts, 'ack.json'), JSON.stringify({
+          seq: acked, at: new Date().toISOString(),
+          ...(delivered.size ? { delivered: [...delivered] } : {}),
+          ...(Object.keys(promptOffsets).length ? { offsets: promptOffsets } : {}),
+        }));
+      }
       catch (error) { fail(error); return; }
       setImmediate(pump);
     });

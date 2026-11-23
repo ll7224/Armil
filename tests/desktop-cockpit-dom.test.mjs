@@ -38,7 +38,8 @@ test('cockpit DOM: publish the filled goal, preserve drafts, submit answers, acc
   };
   const { CoreClient } = await import('../desktop/src/api.ts');
   const { CockpitApp, sessionMarkdown, TOOL_OUTPUT_PREVIEW_LENGTH } = await import('../desktop/src/ui/cockpit.ts');
-  const app = new CockpitApp(new CoreClient('http://cockpit-component.invalid', 'component-test'), document.querySelector('#app'), () => {}, () => {}, snapshot);
+  const app = new CockpitApp(new CoreClient('http://cockpit-component.invalid', 'component-test'), document.querySelector('#app'), () => {}, () => {}, snapshot,
+    undefined, undefined, { pollIntervalMs: 50, minRetryMs: 20, maxRetryMs: 50 });
   t.after(() => { app.stop(); dom.window.close(); for (const [key, value] of originals) globalThis[key] = value; });
   const until = async (test, timeoutMs = 2500) => {
     const end = Date.now() + timeoutMs;

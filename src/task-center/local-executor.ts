@@ -19,9 +19,9 @@ import { parseCodexRolloutRounds, parseCodexSessionRounds } from './codex-sessio
 import { createClaudeReplayParser, inputAttachments, parseClaudeProjectRounds, SESSION_STATUS_PROMPT, syncRoundInputDelivery, type IncrementalReplayParser, type SessionInput, type SessionRound, type SessionState } from './session.js';
 import { coerceStoredPermissionMode, defaultPermissionModeForEngine, normalizePermissionMode, type AgyPermissionMode, type CockpitPermissionMode } from './permission.js';
 import { normalizeRequestedModel, validateSessionModel, type LocalModelCatalog, type SessionModelOption } from './session-model.js';
-import type { AgentEngine, ProjectConfig } from './config.js';
+import type { AgentConfig, AgentEngine, ProjectConfig } from './config.js';
 import type { SessionHandoffSource, StageTask, TakeoverSnapshot, TaskStore, WorkItem } from './store.js';
-import { AttachmentStore, inlineImages, publicAttachment, withAttachmentNote, type AttachmentMeta } from './attachments.js';
+import { AttachmentStore, inlineImages, publicAttachment, sizeLabel, withAttachmentNote, type AttachmentMeta } from './attachments.js';
 
 interface LocalRecord {
   engine: AgentEngine;
@@ -95,7 +95,110 @@ function readAttemptLog(path: string): string {
 }
 
 const MAX_DIFF_CHARS = 2_000_000;
+const MAX_HANDOFF_CONVERSATION_CHARS = 24_000;
+const MAX_OLDER_ROUND_CHARS = 4_000;
+const MAX_LATEST_ROUND_CHARS = 12_000;
 const EXIT_RECEIPT_GRACE_MS = 2_000;
+
+function handoffStateLabel(state: SessionState): string {
+  switch (state) {
+    case 'review': return '声明完成，待验收';
+    case 'question': return '等待用户回答';
+    case 'interrupted': return '这一轮已中断';
+    case 'accepted': return '已验收';
+    case 'elsewhere': return '在别处继续';
+    case 'running': return '运行中';
+    default: return '轮次已结束，尚未声明完成';
+  }
+}
+
+function truncateHandoffText(text: string, limit: number): string {
+  return text.length <= limit ? text : `${text.slice(0, limit)}\n…（内容较长，已截断）`;
+}
+
+/** 按最新轮次优先收集转交附件（含未送达队列与初始目标附件），并恢复时间顺序 */
+function collectHandoffAttachments(
+  store: AttachmentStore,
+  rounds: readonly SessionRound[],
+  pendingInputs: readonly SessionInput[],
+  goalAttachments?: readonly AttachmentMeta[],
+): AttachmentMeta[] {
+  const chronological: AttachmentMeta[] = [
+    ...(goalAttachments ?? []),
+    ...rounds.flatMap(round => round.inputs.flatMap(input => input.attachments ?? [])),
+    ...pendingInputs.flatMap(input => input.attachments ?? []),
+  ];
+  if (!chronological.length) return [];
+  const order = new Map<string, number>();
+  for (const item of chronological) if (!order.has(item.id)) order.set(item.id, order.size);
+  const newestFirst: AttachmentMeta[] = [
+    ...[...pendingInputs].reverse().flatMap(input => [...(input.attachments ?? [])].reverse()),
+    ...[...rounds].reverse().flatMap(round => [...round.inputs].reverse().flatMap(input => [...(input.attachments ?? [])].reverse())),
+    ...[...(goalAttachments ?? [])].reverse(),
+  ];
+  return store.resolveAvailable(newestFirst).sort((a, b) => (order.get(a.id) ?? 0) - (order.get(b.id) ?? 0));
+}
+
+function formatInputAttachments(attachments: readonly AttachmentMeta[] | undefined, handedOffIds: ReadonlySet<string>): string {
+  if (!attachments?.length) return '';
+  const items = attachments.map(att => `${att.name}（${att.mediaType}，${sizeLabel(att.size)}${handedOffIds.has(att.id) ? '' : '，未随转交附上'}）`);
+  return `\n[附件：${items.join('、')}]`;
+}
+
+/** 整理最近轮次的完整对话流（含说话角色、附件标记与中断轮次的用户输入），按预算保留最新轮次 */
+function formatHandoffConversation(
+  rounds: readonly SessionRound[],
+  pendingInputs: readonly SessionInput[],
+  initialGoal: string,
+  sourceRole: string,
+  handedOffIds: ReadonlySet<string>,
+): string {
+  const latestNumber = rounds.at(-1)?.number;
+  const roundBlocks = rounds.map(round => {
+    const isLatest = round.number === latestNumber;
+    const cap = isLatest ? MAX_LATEST_ROUND_CHARS : MAX_OLDER_ROUND_CHARS;
+    const userSpeaker = round.source === 'terminal' ? '你（终端）' : '你';
+    const stateLabel = handoffStateLabel(round.state);
+    const inputParts = round.inputs.map((input, index) => {
+      const trimmed = input.text.trim();
+      const body = round.number === 1 && index === 0 && trimmed === initialGoal.trim()
+        ? '（同上方「源目标」）'
+        : trimmed ? truncateHandoffText(trimmed, cap) : '（仅附件）';
+      return `**${userSpeaker}**：\n${body}${formatInputAttachments(input.attachments, handedOffIds)}`;
+    });
+    const stepTexts = round.steps.filter(step => step.kind === 'text' && step.text?.trim()).map(step => step.text!.trim()).join('\n\n');
+    const reply = round.conclusion?.trim() || stepTexts;
+    const replyPart = `**${sourceRole}**（${stateLabel}）：\n${reply ? truncateHandoffText(reply, cap) : '（该轮没有文字回复）'}`;
+    return {
+      number: round.number,
+      text: [`### 第 ${round.number} 轮（${userSpeaker} → ${sourceRole} · ${stateLabel}）`, ...inputParts, replyPart].join('\n\n'),
+    };
+  });
+
+  const pendingBlock = pendingInputs.length
+    ? ['### 未送达的用户输入（中断前队列）', ...pendingInputs.map(input => {
+      const trimmed = input.text.trim();
+      const body = trimmed ? truncateHandoffText(trimmed, MAX_LATEST_ROUND_CHARS) : '（仅附件）';
+      return `**你**（未送达）：\n${body}${formatInputAttachments(input.attachments, handedOffIds)}`;
+    })].join('\n\n')
+    : '';
+
+  const selected: typeof roundBlocks = [];
+  let used = pendingBlock.length;
+  for (let i = roundBlocks.length - 1; i >= 0; i--) {
+    const block = roundBlocks[i];
+    if (selected.length > 0 && used + block.text.length + 2 > MAX_HANDOFF_CONVERSATION_CHARS) break;
+    selected.unshift(block);
+    used += block.text.length + 2;
+  }
+  const omitted = roundBlocks.length - selected.length;
+  const parts = [
+    ...(omitted > 0 ? [`（较早第 1～${selected[0].number - 1} 轮对话因长度限制省略）`] : []),
+    ...selected.map(item => item.text),
+    ...(pendingBlock ? [pendingBlock] : []),
+  ];
+  return parts.join('\n\n');
+}
 export interface LocalDiffFile { status: string; path: string; additions: number; deletions: number; binary?: boolean; }
 interface RoundSnapshot { key: string; offset: number; at: string; base?: string; tree?: string; head?: string; files: LocalDiffFile[]; totalFiles?: LocalDiffFile[]; error?: string }
 interface SnapshotLedger { version: number; initialTree: string; rounds: RoundSnapshot[] }
@@ -118,7 +221,7 @@ interface LocalCockpitSession {
   attempt: number;
   state: SessionState;
   rounds: SessionRound[];
-  pendingInputs: Array<{ seq: number; text: string; at: string; delivered: boolean }>;
+  pendingInputs: SessionInput[];
   handoffReady: { available: boolean; round?: number; reason?: string };
   sessionId?: string;
   worktree?: string;
@@ -195,7 +298,7 @@ export class LocalStageExecutor implements StageExecutor {
     for (let i = 0; i < previous.length; i += 1) {
       const a = previous[i];
       const b = next[i];
-      if (a.seq !== b.seq || a.kind !== b.kind || a.method !== b.method || a.text !== b.text || a.line !== b.line) return false;
+      if (a.seq !== b.seq || a.kind !== b.kind || a.method !== b.method || a.text !== b.text || a.line !== b.line || a.logOffset !== b.logOffset) return false;
     }
     return true;
   }
@@ -727,16 +830,22 @@ export class LocalStageExecutor implements StageExecutor {
     const codexState = record?.engine === 'codex' ? readCodexState(record.controlDir) : undefined;
     const inbox = this.inbox(stage);
     const orderedRounds: SessionRound[] = [];
-    let pendingInputs: Array<{ seq: number; text: string; at: string; delivered: boolean }> = [];
+    let pendingInputs: SessionInput[] = [];
     for (const item of chain) {
       const attemptInbox = new AttemptInbox(item.dir);
-      const attemptEntries = attemptInbox.entries().map(entry => ({ ...entry, delivered: entry.seq <= attemptInbox.acked() }));
+      const attemptAcked = attemptInbox.acked();
+      const attemptOffsets = attemptInbox.promptOffsets();
+      const attemptEntries = attemptInbox.entries().map(entry => ({
+        ...entry,
+        delivered: entry.seq <= attemptAcked,
+        ...(attemptOffsets[entry.seq] !== undefined ? { logOffset: attemptOffsets[entry.seq] } : {}),
+      }));
       const path = stageLogPath(this.options.dataDir, stage.id, item.attempt);
       const rolloutPath = item.record.engine === 'codex' ? this.codexRolloutPath(item.record) : undefined;
       const rolloutLog = rolloutPath && existsSync(rolloutPath) ? readFileSync(rolloutPath, 'utf8') : undefined;
       const replay = item.record.engine === 'codex'
-        ? parseCodexSessionRounds(readAttemptLog(path), attemptEntries, attemptInbox.acked(), rolloutLog)
-        : this.replayAttempt(item, stage, attemptEntries, attemptInbox.acked());
+        ? parseCodexSessionRounds(readAttemptLog(path), attemptEntries, attemptAcked, rolloutLog)
+        : this.replayAttempt(item, stage, attemptEntries, attemptAcked);
       const saved = this.ledger(item.dir)?.rounds;
       let index = 0;
       for (const round of replay.rounds) {
@@ -758,8 +867,9 @@ export class LocalStageExecutor implements StageExecutor {
     const approvals = this.approvals(inbox);
     const waitingSince = approvals.find(approval => approval.status === 'pending')?.at ?? (record && this.ledger(record.controlDir)?.rounds.at(-1)?.at) ?? record?.lastTurnEndedAt;
     const totalFiles = record && this.ledger(record.controlDir)?.rounds.at(-1)?.totalFiles;
-    const handoffReason = handedOff ? '会话在别处继续，请先接回来' : state === 'running' || pendingInputs.length || approvals.some(item => item.status === 'pending')
-      ? '请等当前轮结束并处理完待定输入或审批' : !last?.diff || last.diff.error ? last?.diff?.error ?? '最新轮次没有完整快照，无法安全转交' : undefined;
+    const handoffReason = handedOff ? '会话在别处继续，请先接回来'
+      : state === 'running' || (state !== 'interrupted' && pendingInputs.length) || approvals.some(item => item.status === 'pending')
+        ? '请等当前轮结束并处理完待定输入或审批' : !last?.diff || last.diff.error ? last?.diff?.error ?? '最新轮次没有完整快照，无法安全转交' : undefined;
     return { stageId: stage.id, attempt: stage.attempts, state, rounds, pendingInputs,
       handoffReady: handoffReason ? { available: false, reason: handoffReason } : { available: true, round: last!.number },
       ...(totalFiles ? { changes: { files: totalFiles.length, additions: totalFiles.reduce((sum, file) => sum + file.additions, 0), deletions: totalFiles.reduce((sum, file) => sum + file.deletions, 0) } } : {}),
@@ -1032,7 +1142,16 @@ export class LocalStageExecutor implements StageExecutor {
   }
 
   /** Freeze a completed round as a private commit; the source branch, index and files stay untouched. */
-  prepareSessionHandoff(item: WorkItem, stage: StageTask, project: ProjectConfig, round: number, requestId: string, targetAgentId: string, instruction: string): { source: SessionHandoffSource; goal: string; permissionMode: CockpitPermissionMode } {
+  prepareSessionHandoff(
+    item: WorkItem,
+    stage: StageTask,
+    project: ProjectConfig,
+    round: number,
+    requestId: string,
+    targetAgentId: string,
+    instruction: string,
+    options?: { sourceAgent?: Pick<AgentConfig, 'id' | 'role' | 'engine' | 'prompt'> },
+  ): { source: SessionHandoffSource; goal: string; permissionMode: CockpitPermissionMode; attachments: AttachmentMeta[] } {
     if (!/^[0-9a-f-]{36}$/i.test(requestId)) throw new Error('转交请求标识无效');
     if (item.template !== 'session' || item.projectId !== project.id || item.pausedByInstruction || (stage.controlVersion ?? 1) !== item.controlVersion)
       throw new Error('来源会话正在应用新的执行要求，请刷新后重试');
@@ -1079,18 +1198,26 @@ export class LocalStageExecutor implements StageExecutor {
       const fence = '`'.repeat(length); return `${fence}${language}\n${text}\n${fence}`;
     };
     const fileList = files.map(file => `${file.status} ${JSON.stringify(file.path)} +${file.additions} −${file.deletions}${file.binary ? '（二进制）' : ''}`).join('\n') || '没有文件改动';
-    const sourceState = last.state === 'review' ? '声明完成，待验收' : last.state === 'question' ? '等待用户回答' : last.state === 'interrupted' ? '这一轮已中断' : '轮次已结束，尚未声明完成';
+    const sourceState = handoffStateLabel(last.state);
+    const sourceRole = options?.sourceAgent?.role ?? stage.agentId ?? item.requestedAgents?.develop ?? '源 Agent';
+    const sourceRoleLine = `${sourceRole}${options?.sourceAgent?.engine ? `（${options.sourceAgent.engine}）` : ''}`;
+    const attachments = collectHandoffAttachments(this.attachments, view.rounds, view.pendingInputs, item.attachments);
+    const handedOffIds = new Set(attachments.map(att => att.id));
+    const conversation = formatHandoffConversation(view.rounds, view.pendingInputs, item.goal, sourceRole, handedOffIds);
     const defaultInstruction = last.state === 'review' ? '独立复核源会话的结论与改动；需要改进时继续修复并验证。' : '接着源会话的目标继续处理；先检查当前问题和改动，需要用户补充的信息请明确问出。';
     const goal = [
       `来自 #${item.id.slice(0, 6).toUpperCase()} 的结论与改动（第 ${round} 轮）`,
       `本轮要求：${instruction || defaultInstruction}`,
       '以下是固定版本的来源资料。新 worktree 已包含完整快照，来源会话保持独立。',
-      `源任务：${item.title}\n源工作项：${item.id}\n源轮次状态：${sourceState}\n快照提交：${commit}`, `## 源目标\n${block(item.goal)}`,
-      `## 源结论\n${block(last.conclusion || '该轮没有文字结论，请结合快照与源目标继续核实。')}`, `## 累计改动清单\n${block(fileList)}`,
+      `源任务：${item.title}\n源工作项：${item.id}\n源执行角色：${sourceRoleLine}\n源轮次状态：${sourceState}\n快照提交：${commit}`,
+      `## 源目标\n${block(item.goal)}`,
+      ...(options?.sourceAgent?.prompt?.trim() ? [`## 源角色设定\n${block(options.sourceAgent.prompt.trim())}`] : []),
+      `## 最近对话记录\n${block(conversation, 'markdown')}`,
+      `## 源结论\n${block(last.conclusion || '该轮没有文字结论，请结合快照、对话记录与源目标继续核实。')}`, `## 累计改动清单\n${block(fileList)}`,
       patch === undefined ? `diff 过大，未内嵌；完整改动已在快照中。可运行 git diff ${record.base} ${commit} -- 查看。` : `## 源改动\n${block(patch || '没有文本差异', 'diff')}`,
     ].join('\n\n');
     return { source: { requestId, workItemId: item.id, stageId: stage.id, attempt: stage.attempts, round, controlVersion: item.controlVersion,
-      ...(stage.agentId ? { agentId: stage.agentId } : {}), tree: saved.tree, commit, instruction }, goal, permissionMode: view.permissionMode };
+      ...(stage.agentId ? { agentId: stage.agentId } : {}), tree: saved.tree, commit, instruction }, goal, permissionMode: view.permissionMode, attachments };
   }
 
   async escape(stage: StageTask, mode: LocalEscapeMode, actor: string): Promise<LocalEscapeResult> {

@@ -55,7 +55,8 @@ const receiveUser = event => {
     return;
   }
   write({ type: 'assistant', message: { content: [{ type: 'tool_use', id: `read-${round}`, name: 'Read', input: { file_path: 'README.md', offset: 1, limit: 20 } }] } });
-  timer = setTimeout(finish, messages[0].includes('长任务') ? 60000 : messages[0].includes('慢任务') ? 1200 : 400);
+  const normalDelay = Number(process.env.COCKPIT_FIXTURE_DELAY_MS ?? 400);
+  timer = setTimeout(finish, messages[0].includes('长任务') ? 60000 : messages[0].includes('慢任务') ? 1200 : normalDelay);
 };
 readline.createInterface({ input: process.stdin }).on('line', line => {
   const event = JSON.parse(line);

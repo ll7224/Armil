@@ -158,6 +158,8 @@ export interface InboxEntry {
   allow?: boolean;
   /** 这条消息带的附件（只有公开信息，不含路径与内容），供回放显示 */
   attachments?: AttachmentMeta[];
+  /** relay 将该 prompt 写入 CLI stdin 时 stdout 日志已落盘的字节偏移；用于重放时区分更早的后台唤醒输出 */
+  logOffset?: number;
 }
 
 /** 给接口与界面看的审批请求：参数只给一行摘要；status 为 pending 时等接管的人决定 */
@@ -288,6 +290,20 @@ export class AttemptInbox {
   /** 转发进程已写进 CLI stdin 的最大序号 */
   acked(): number {
     try { return (JSON.parse(readFileSync(join(this.dir, 'receipts', 'ack.json'), 'utf8')) as { seq: number }).seq; } catch { return 0; }
+  }
+
+  /** relay 送达每条 prompt 时 stdout 日志所处的字节偏移 */
+  promptOffsets(): Record<number, number> {
+    try {
+      const raw = (JSON.parse(readFileSync(join(this.dir, 'receipts', 'ack.json'), 'utf8')) as { offsets?: Record<string, unknown> }).offsets;
+      if (!raw || typeof raw !== 'object') return {};
+      const offsets: Record<number, number> = {};
+      for (const [key, value] of Object.entries(raw)) {
+        const seq = Number(key);
+        if (Number.isSafeInteger(seq) && typeof value === 'number' && Number.isFinite(value) && value >= 0) offsets[seq] = value;
+      }
+      return offsets;
+    } catch { return {}; }
   }
 
   /** 是否已请求关闭 stdin（之后的输入 CLI 不会再看到） */

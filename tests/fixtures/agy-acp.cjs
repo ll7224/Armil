@@ -16,6 +16,7 @@ const modelConfigOptions = () => [{ id: 'model', category: 'model', currentValue
 let round = 0;
 let active;
 let permission;
+const wakeupTimers = [];
 const queuedPrompts = [];
 
 function write(message) { process.stdout.write(`${JSON.stringify({ jsonrpc: '2.0', ...message })}\n`); }
@@ -49,6 +50,19 @@ function runPrompt(id, text) {
       sessionId, toolCall: { toolCallId, title: '写入文件', kind: 'write_file', rawInput: { Path: file, Content: 'executed' } },
       options: [{ optionId: 'allow', kind: 'allow_once', name: '允许这一次' }, { optionId: 'reject', kind: 'reject_once', name: '拒绝这一次' }],
     } });
+    return;
+  }
+  if (text.includes('后台唤醒')) {
+    const toolCallId = `agy-bg-${round}`;
+    update('tool_call', { toolCallId, title: 'pnpm test', kind: 'execute', rawInput: { CommandLine: 'pnpm test', WaitMsBeforeAsync: 500 }, status: 'in_progress' });
+    current.timer = setTimeout(() => {
+      finish(id, '正在等待后台测试完成。\n状态：完成');
+      wakeupTimers.push(setTimeout(() => {
+        update('agent_message_chunk', { content: { type: 'text', text: '\n⚠ API error (attempt 1): Error 503, Message: No capacity available, Status: UNAVAILABLE\n' } });
+        update('tool_call_update', { toolCallId, status: 'completed', rawOutput: { output: 'tests 914 pass 913', exit_code: 0 } });
+        update('agent_message_chunk', { content: { type: 'text', text: '\n\n后台测试已完成，全部通过。\n状态：完成' } });
+      }, 60));
+    }, 30);
     return;
   }
   setTimeout(() => finish(id, `agy 第 ${round} 轮完成\n状态：完成`), 30);
@@ -112,4 +126,4 @@ readline.createInterface({ input: process.stdin }).on('line', line => {
   } else if (message.id !== undefined) {
     write({ id: message.id, error: { code: -32601, message: `unsupported ${method}` } });
   }
-}).on('close', () => { if (active?.timer) clearTimeout(active.timer); });
+}).on('close', () => { if (active?.timer) clearTimeout(active.timer); for (const t of wakeupTimers) clearTimeout(t); });

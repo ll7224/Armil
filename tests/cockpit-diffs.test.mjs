@@ -33,7 +33,7 @@ function harness(t) {
   const { db } = openDatabase(join(root, 'core.db')); const store = new TaskStore(db);
   const agents = new AgentRegistry(config.agents, config.projects, [], {}, true);
   const local = new LocalStageExecutor({ dataDir: config.dataDir, worktreeDir: join(root, 'worktrees'),
-    command: [process.execPath, resolve('tests/fixtures/cockpit-cli.cjs')], env: { CLAUDE_CONFIG_DIR: join(root, 'claude-home') } });
+    command: [process.execPath, resolve('tests/fixtures/cockpit-cli.cjs')], env: { CLAUDE_CONFIG_DIR: join(root, 'claude-home'), COCKPIT_FIXTURE_DELAY_MS: '20' } });
   const item = store.createWorkItem({ projectId: 'p', template: 'session', title: 'Snapshots', goal: '先读完，分轮记录改动', requestedAgents: { develop: 'claude' } });
   const stageId = store.listStageTasks(item.id)[0].id;
   const scheduler = new TaskScheduler(store, local, config.projects, { owner: 'snapshot-core', agents, leaseMs: 30_000, pollIntervalMs: 20, globalConcurrency: 1 });

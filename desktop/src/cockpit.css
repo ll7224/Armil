@@ -257,6 +257,9 @@
 .session-user .session-attachments { grid-column: 2; }
 .session-attachments { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 8px; white-space: normal; }
 .session-attachment { display: inline-flex; align-items: center; gap: 6px; max-width: 260px; padding: 5px 9px; border: 1px solid var(--grid-strong); border-radius: 5px; background: var(--panel); color: var(--ink-2); font-size: 12px; }
+.session-attachment.is-file { cursor: pointer; font: inherit; font-size: 12px; }
+.session-attachment.is-file:hover:not(:disabled) { border-color: var(--ink-3); background: var(--sunk); }
+.session-attachment.is-file:focus-visible { outline: 2px solid var(--run); outline-offset: 2px; }
 .session-attachment-name { overflow: hidden; color: var(--ink); text-overflow: ellipsis; white-space: nowrap; }
 .session-attachment .n { color: var(--ink-3); font-family: var(--din); }
 .session-attachment.is-image { padding: 0; overflow: hidden; cursor: zoom-in; }

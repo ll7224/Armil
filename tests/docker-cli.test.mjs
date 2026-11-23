@@ -27,7 +27,7 @@ if (args[0] === 'image' && args[1] === 'ls') { if (${listed}) console.log('675ea
 process.exit(2);
 `);
   chmodSync(bin, 0o755);
-  return { docker: new DockerCli(bin), calls: () => readFileSync(log, 'utf8').trim().split('\n') };
+  return { docker: new DockerCli(bin, { retryDelayMs: 10 }), calls: () => readFileSync(log, 'utf8').trim().split('\n') };
 }
 
 test('image check: inspect by tag succeeds → available without falling back', async t => {
@@ -68,7 +68,7 @@ if (args[0] === 'run') {
 process.exit(2);
 `);
   chmodSync(bin, 0o755);
-  return { docker: new DockerCli(bin), calls: () => readFileSync(log, 'utf8').trim().split('\n') };
+  return { docker: new DockerCli(bin, { retryDelayMs: 10 }), calls: () => readFileSync(log, 'utf8').trim().split('\n') };
 }
 
 test('appArmorEnabled: follows docker info security options and caches the answer', async t => {

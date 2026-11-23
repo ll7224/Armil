@@ -30,10 +30,16 @@ test('composer attachments upload on add, enforce limits, and only expose ready 
   assert.match(store.add('w', many, 'drop'), /f9\.txt：一条消息最多 10 个附件/);
   store.clear('w');
   assert.deepEqual(store.list('w'), []); assert.ok(revoked.includes('blob:preview'));
-  assert.ok(changes.every(scope => scope === 'w'));
+  store.add('new', [image], 'pick');
+  assert.equal(store.list('new').length, 1);
+  const revokedBeforeClearAll = revoked.length;
+  store.clearAll();
+  assert.deepEqual(store.list('new'), []);
+  assert.equal(revoked.length, revokedBeforeClearAll + 1, 'clearAll revokes pending preview URLs');
+  assert.ok(changes.every(scope => scope === 'w' || scope === 'new'));
   assert.equal(attachmentName({ name: 'design.png', type: 'image/png' }, 'drop'), 'design.png');
   const html = inputAttachmentsHtml([{ id: 'a'.repeat(64), name: '<b>.png', mediaType: 'image/png', size: 9, kind: 'image' }, { id: 'b'.repeat(64), name: 'x.pdf', mediaType: 'application/pdf', size: 2048, kind: 'file' }]);
-  assert.match(html, /data-attachment-image="a{64}"/); assert.match(html, /&lt;b&gt;\.png/); assert.match(html, /x\.pdf.*2\.0 KB/);
+  assert.match(html, /data-attachment-image="a{64}"/); assert.match(html, /&lt;b&gt;\.png/); assert.match(html, /data-attachment-download="b{64}"/); assert.match(html, /x\.pdf.*2\.0 KB/);
 });
 
 test('cockpit DOM: paste a screenshot into a new session, drop a file into a reply, and preview replayed images', async t => {
@@ -57,12 +63,13 @@ test('cockpit DOM: paste a screenshot into a new session, drop a file into a rep
       return Response.json(name.endsWith('.log') ? logMeta : { ...imageMeta, name }, { status: 201 });
     }
     if (path === `/api/v1/attachments/${imageMeta.id}`) { requests.push({ path }); return new Response(PNG, { headers: { 'content-type': 'image/png' } }); }
+    if (path === `/api/v1/attachments/${logMeta.id}`) { requests.push({ path }); return new Response('boom', { headers: { 'content-type': 'application/octet-stream' } }); }
     if (path === '/api/v1/work-items') {
       const input = JSON.parse(options.body); requests.push({ path, input });
       const workItem = { ...input, requestedAgents: input.agents, id: 'w-attach', status: 'running', createdAt: at, updatedAt: at };
       snapshot.items.push({ workItem, stage: { id: 's-attach', workItemId: workItem.id, stageKey: 'session', agentId: 'claude', status: 'claimed', attempts: 1, updatedAt: at },
         session: { stageId: 's-attach', attempt: 1, state: 'review', permissionMode: 'auto', canAccept: false, approvals: [], pendingInputs: [], rounds: [
-          { number: 1, inputs: [{ seq: 1, text: input.goal, at, delivered: true, attachments: [imageMeta] }], steps: [], state: 'review', conclusion: '看到了截图', durationMs: 500 },
+          { number: 1, inputs: [{ seq: 1, text: input.goal, at, delivered: true, attachments: [imageMeta, logMeta] }], steps: [], state: 'review', conclusion: '看到了截图', durationMs: 500 },
         ] } });
       return Response.json({ ...workItem, stages: [snapshot.items[0].stage] }, { status: 201 });
     }
@@ -101,12 +108,31 @@ test('cockpit DOM: paste a screenshot into a new session, drop a file into a rep
   await until(() => document.querySelector('[data-session-compose]'));
   assert.deepEqual(requests.find(request => request.path === '/api/v1/work-items').input.attachments, [imageMeta.id]);
 
-  // 回放：图片附件按 id 取回内容，点开在查看框里看大图
+  // 回放：图片附件按 id 取回内容，点开在查看框里看大图；点遮罩可关闭；文件附件可点击下载
   await until(() => document.querySelector('img[data-attachment-image]')?.src.startsWith('blob:'));
   assert.equal(document.querySelector('.session-user').textContent.includes('按截图修复'), true);
   document.querySelector('[data-attachment-open]').click();
   await until(() => document.querySelector('[data-attachment-viewer] img')?.src.startsWith('blob:'));
   assert.equal(requests.filter(request => request.path === `/api/v1/attachments/${imageMeta.id}`).length, 1, 'previews are fetched once per attachment');
+  const viewer = document.querySelector('[data-attachment-viewer]');
+  let closed = false; viewer.close = () => { closed = true; };
+  viewer.dispatchEvent(new dom.window.MouseEvent('click', { bubbles: true }));
+  assert.ok(closed, 'clicking the dialog backdrop closes the image viewer');
+  const downloads = [];
+  const doc = dom.window.document;
+  const onDownloadClick = event => {
+    const link = event.target;
+    if (link?.tagName === 'A' && link.hasAttribute('download')) {
+      event.preventDefault();
+      downloads.push({ download: link.getAttribute('download'), href: link.href });
+    }
+  };
+  doc.addEventListener('click', onDownloadClick);
+  t.after(() => doc.removeEventListener('click', onDownloadClick));
+  document.querySelector('[data-attachment-download]').click();
+  await until(() => downloads.length === 1 && !document.querySelector('[data-attachment-download]').disabled);
+  assert.equal(downloads[0].download, 'build.log');
+  assert.ok(downloads[0].href.startsWith('blob:'));
 
   // 回复：把文件拖进输入框，不写正文也能发送
   const reply = document.querySelector('[data-session-compose] .cockpit-composer');
@@ -127,4 +153,16 @@ test('cockpit DOM: paste a screenshot into a new session, drop a file into a rep
   document.querySelector('.session-head').dispatchEvent(outside);
   assert.ok(outside.defaultPrevented);
   assert.equal(document.querySelectorAll('.composer-attachment').length, 0);
+
+  // 切回新建会话：只附文件不写正文也能创建会话
+  document.querySelector('[data-new-session]').click();
+  await until(() => document.querySelector('[data-session-new]'));
+  const newPaste = withData('paste', 'clipboardData', { files: [new File([PNG], 'only.png', { type: 'image/png' })], items: [] });
+  document.querySelector('[data-session-new] [name="goal"]').dispatchEvent(newPaste);
+  await until(() => document.querySelector('[data-composer-attachments="new"] .composer-attachment[data-state="ready"]'));
+  submit(document.querySelector('[data-session-new]'));
+  await until(() => requests.filter(request => request.path === '/api/v1/work-items').length === 2);
+  const secondCreated = requests.filter(request => request.path === '/api/v1/work-items')[1].input;
+  assert.equal(secondCreated.goal, '（附件：only.png）');
+  assert.deepEqual(secondCreated.attachments, [imageMeta.id]);
 });

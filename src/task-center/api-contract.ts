@@ -993,7 +993,7 @@ export function buildOpenApiDocument(version: string): Record<string, unknown> {
       '/api/v1/stages/{id}/accept': { post: { summary: '验收驾驶舱会话最后一个已完成轮次，关闭输入并结束工作项',
         parameters: [{ name: 'id', in: 'path', required: true, schema: { type: 'string' } }, stageAttempt],
         responses: { 202: { description: '已提交验收，等待 CLI 退出' }, ...errors, 409: { description: '轮次仍在运行、未声明完成、或执行尝试已变化', ...json('Error') } } } },
-      '/api/v1/stages/{id}/handoff': { post: { summary: '以已完成轮次的完整快照、结论和改动创建另一个 Agent 的独立会话；requestId 重试不重复创建或计数',
+      '/api/v1/stages/{id}/handoff': { post: { summary: '以已完成轮次的完整快照、最近对话流（含说话角色）、结论、关联附件和改动创建另一个 Agent 的独立会话；requestId 重试不重复创建或计数',
         parameters: [{ name: 'id', in: 'path', required: true, schema: { type: 'string' } }, stageAttempt], requestBody: { required: true, ...json('SessionHandoff') },
         responses: { 201: { description: '已创建转交会话', ...json('SessionHandoffResponse') }, 200: { description: '返回已创建的同一次转交', ...json('SessionHandoffResponse') }, ...errors,
           404: { description: '来源不存在', ...json('Error') }, 409: { description: '来源状态或快照已变化', ...json('Error') } } } },

@@ -127,6 +127,8 @@ export interface TaskCenterApiDeps {
   syncIssues?: (projectId: string) => Promise<void>;
   /** SSE 心跳间隔（毫秒），防止代理或浏览器因空闲断开；默认 15 秒 */
   heartbeatMs?: number;
+  /** SSE 令牌有效性复核周期（毫秒），默认 3 秒 */
+  tokenCheckMs?: number;
   controls?: Pick<TaskScheduler, 'workItemControls' | 'controlWorkItem' | 'publishOptions' | 'requestedAgentsReason' | 'instructWorkItem' | 'decideInstruction'>;
   releaseRecovery?: Pick<ReleaseGateExecutor, 'missingReceipt' | 'attachReceipt'>;
   /** 桌面接入配置；旧核心与只读调用者可以不启用 */
@@ -306,7 +308,7 @@ function streamEvents(req: IncomingMessage, res: ServerResponse, url: URL, deps:
 
   const unsubscribe = store.onEvents(flush);
   const heartbeatMs = deps.heartbeatMs ?? 15_000;
-  const unregister = sseStreams(deps.tokens).add(token, () => res.end(), Math.min(heartbeatMs, SSE_TOKEN_CHECK_MS));
+  const unregister = sseStreams(deps.tokens).add(token, () => res.end(), Math.min(heartbeatMs, deps.tokenCheckMs ?? SSE_TOKEN_CHECK_MS));
   const heartbeat = setInterval(() => { if (!res.writableEnded && authorized()) res.write(': ping\n\n'); }, heartbeatMs);
   res.on('close', () => {
     unsubscribe();
@@ -836,9 +838,12 @@ export function createTaskCenterHandler(deps: TaskCenterApiDeps): RequestListene
       if (reason) throw new HttpError(400, reason);
       const project = deps.projects.find(project => project.id === item.projectId)!;
       try {
-        const prepared = cockpit.executor.prepareSessionHandoff(item, stage, project, round, requestId, agentId, instruction);
+        const sourceAgentId = stage.agentId ?? item.requestedAgents?.develop;
+        const sourceAgent = sourceAgentId ? cockpit.agents.find(candidate => candidate.id === sourceAgentId) : undefined;
+        const prepared = cockpit.executor.prepareSessionHandoff(item, stage, project, round, requestId, agentId, instruction, { sourceAgent });
         const result = store.createSessionHandoff({ projectId: item.projectId, template: 'session', title: `接自 #${item.id.slice(0, 6).toUpperCase()} · ${item.title}`.slice(0, 200),
-          goal: prepared.goal, requestedAgents: { develop: agentId }, permissionMode: normalizePermissionMode(agent.engine, agent.permissionMode ?? 'auto') }, prepared.source, prepared.permissionMode, ADMIN_ACTOR);
+          goal: prepared.goal, requestedAgents: { develop: agentId }, permissionMode: normalizePermissionMode(agent.engine, agent.permissionMode ?? 'auto'),
+          ...(prepared.attachments.length ? { attachments: prepared.attachments } : {}) }, prepared.source, prepared.permissionMode, ADMIN_ACTOR);
         return send(res, result.created ? 201 : 200, { created: result.created, workItem: workItemView(result.workItem.id) });
       } catch (error) {
         if (error instanceof WorkItemControlError) throw error;
