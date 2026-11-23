@@ -33,6 +33,7 @@ import type { RemoteStageExecutor } from './remote-executor.js';
 import type { ReleaseGateExecutor } from './release-gate.js';
 import { ReleaseReceiptInputSchema } from './api-contract.js';
 import { normalizePermissionMode, type CockpitPermissionMode } from './permission.js';
+import { AttachmentError, MAX_ATTACHMENT_BYTES, type AttachmentMeta, type AttachmentStore } from './attachments.js';
 import { isSessionModelEngine, mergeAgentModelCatalog, normalizeRequestedModel, validateSessionModel, type LocalModelCatalog } from './session-model.js';
 
 function sessionForWorkItem(
@@ -94,6 +95,8 @@ export interface TaskCenterApiDeps {
   /** 已配置的项目；发布工作项时校验 projectId */
   projects: ProjectConfig[];
   cockpit?: { executor: LocalStageExecutor; projectId: string; agents: AgentConfig[]; modelCatalog?: LocalModelCatalog };
+  /** 驾驶舱会话的附件存储；没有时上传接口返回 409，发布与发消息不接受附件 */
+  attachments?: AttachmentStore;
   /** 模型费用账本，用于用量查询与解除封禁 */
   ledger: UsageLedger;
   /** 允许跨域访问的来源（桌面端）；未提供时不发送任何 CORS 头 */
@@ -106,7 +109,8 @@ export interface TaskCenterApiDeps {
    */
   liveInput?: {
     liveState(stage: StageTask): Promise<{ available: boolean; reason?: string; inputs: Array<{ seq: number; text: string; at: string; actor?: string; delivered: boolean }>; approvals: ApprovalView[] }>;
-    sendInput(stage: StageTask, text: string, actor: string): Promise<number>;
+    /** @param attachments 已核对存在的附件；只有本机驾驶舱执行器支持，其他执行器由路由先拒绝 */
+    sendInput(stage: StageTask, text: string, actor: string, attachments?: AttachmentMeta[]): Promise<number>;
     takeOver(stage: StageTask, actor: string): Promise<void>;
     interrupt(stage: StageTask, actor: string): Promise<number>;
     setPermissionMode?(stage: StageTask, mode: CockpitPermissionMode, actor: string): Promise<{ from: CockpitPermissionMode; seq?: number }>;
@@ -193,6 +197,28 @@ export function openTaskPage(workItemId: string): string {
 }
 
 /** 读取并解析 JSON 请求体；超限返回 413，格式错误返回 400 */
+/** 读原始请求体（附件上传）；超过 limit 字节时 413 */
+async function readBytes(req: IncomingMessage, limit: number): Promise<Buffer> {
+  const declared = Number(req.headers['content-length'] ?? 0);
+  if (declared > limit) throw new HttpError(413, `附件不能超过 ${Math.round(limit / 1024 / 1024)} MB`);
+  const chunks: Buffer[] = [];
+  let size = 0;
+  for await (const chunk of req) {
+    size += (chunk as Buffer).length;
+    if (size > limit) throw new HttpError(413, `附件不能超过 ${Math.round(limit / 1024 / 1024)} MB`);
+    chunks.push(chunk as Buffer);
+  }
+  return Buffer.concat(chunks);
+}
+
+/** 核对请求里引用的附件；AttachmentError 转成同状态码的 HttpError */
+function resolveAttachments(store: AttachmentStore | undefined, ids: readonly string[] | undefined): AttachmentMeta[] {
+  if (!ids?.length) return [];
+  if (!store) throw new HttpError(409, '核心没有启用附件');
+  try { return store.resolve(ids); }
+  catch (error) { if (error instanceof AttachmentError) throw new HttpError(error.status, error.message); throw error; }
+}
+
 async function readJson(req: IncomingMessage): Promise<unknown> {
   const chunks: Buffer[] = [];
   let size = 0;
@@ -932,6 +958,27 @@ export function createTaskCenterHandler(deps: TaskCenterApiDeps): RequestListene
           ? { resume: deps.liveInput ? await deps.liveInput.resumeState(stage) : { available: false, reason: TAKEOVER_UNAVAILABLE } } : {}),
       });
     }
+    // 附件（驾驶舱会话）：上传是文件原始字节，文件名放在 X-Attachment-Name（URI 编码）
+    if (path === '/api/v1/attachments' && method === 'POST') {
+      if (!deps.attachments) throw new HttpError(409, '核心没有启用附件（只有本机驾驶舱支持）');
+      const bytes = await readBytes(req, MAX_ATTACHMENT_BYTES);
+      let name = '';
+      try { name = decodeURIComponent(String(req.headers['x-attachment-name'] ?? '')); } catch { throw new HttpError(400, '文件名编码无效'); }
+      try { return send(res, 201, deps.attachments.save(name, String(req.headers['content-type'] ?? ''), bytes)); }
+      catch (error) { if (error instanceof AttachmentError) throw new HttpError(error.status, error.message); throw error; }
+    }
+    const attachment = /^\/api\/v1\/attachments\/([^/]+)$/.exec(path);
+    if (attachment && method === 'GET') {
+      const id = decodeURIComponent(attachment[1]);
+      const meta = deps.attachments?.get(id);
+      const content = meta && deps.attachments?.read(id);
+      if (!meta || !content) throw new HttpError(404, '附件不存在');
+      // 只有识别出的图片按图片类型返回（预览）；其他一律下载，避免在桌面端的 WebView 里被当成页面打开
+      res.writeHead(200, { 'content-type': meta.kind === 'image' ? meta.mediaType : 'application/octet-stream', 'content-length': content.length,
+        'x-content-type-options': 'nosniff', 'content-disposition': `${meta.kind === 'image' ? 'inline' : 'attachment'}; filename*=UTF-8''${encodeURIComponent(meta.name)}`,
+        'cache-control': 'private, max-age=86400' });
+      return void res.end(content);
+    }
     const input = /^\/api\/v1\/stages\/([^/]+)\/input$/.exec(path);
     if (input && method === 'POST') {
       const stage = store.getStageTask(decodeURIComponent(input[1]));
@@ -940,6 +987,9 @@ export function createTaskCenterHandler(deps: TaskCenterApiDeps): RequestListene
       const parsed = StageInputSchema.safeParse(await readJson(req));
       if (!parsed.success) throw new HttpError(400, parsed.error.issues[0]?.message ?? '请求无效');
       const item = store.getWorkItem(stage.workItemId);
+      // 附件只交给本机驾驶舱会话：Docker / 远端 Worker 读不到核心机器上的文件
+      if (parsed.data.attachments?.length && !(deps.cockpit && item?.template === 'session')) throw new HttpError(409, '附件只适用于本机驾驶舱会话');
+      const attachments = resolveAttachments(deps.attachments, parsed.data.attachments);
       let intervention: Parameters<typeof store.recordStageInput>[4];
       if (deps.cockpit && item?.template === 'session') {
         const agent = deps.cockpit.agents.find(candidate => candidate.id === item.requestedAgents?.develop);
@@ -952,10 +1002,12 @@ export function createTaskCenterHandler(deps: TaskCenterApiDeps): RequestListene
           attempt: stage.attempts, agentId: stage.agentId ?? agent?.id, category, subtype, permissionMode: session.permissionMode, actor: ADMIN_ACTOR };
       }
       let seq: number;
-      try { seq = await deps.liveInput.sendInput(stage, parsed.data.body, ADMIN_ACTOR); }
+      try { seq = await deps.liveInput.sendInput(stage, parsed.data.body, ADMIN_ACTOR, attachments.length ? attachments : undefined); }
       catch (error) { throw new HttpError(409, (error as Error).message); }
       if (intervention) intervention.sourceKey = `input:${stage.id}:${stage.attempts}:${seq}`;
-      store.recordStageInput(stage, seq, parsed.data.body, ADMIN_ACTOR, intervention);
+      // 事件正文只记文字与附件名；只有附件时用附件名代替正文
+      const names = attachments.map(attachment => attachment.name).join('、');
+      store.recordStageInput(stage, seq, [parsed.data.body, names ? `（附件：${names}）` : ''].filter(Boolean).join('\n'), ADMIN_ACTOR, intervention);
       return send(res, 202, { seq });
     }
     // 直接接管 / 打断这一步 / 交还（PC-07 第二片）：接管期间总管只旁观，交还前核对基线
@@ -1083,7 +1135,9 @@ export function createTaskCenterHandler(deps: TaskCenterApiDeps): RequestListene
           throw new HttpError(400, parsed.error.issues.map(issue => `${issue.path.join('.')}: ${issue.message}`).join('；'));
         }
         if (!projectIds.has(parsed.data.projectId)) throw new HttpError(400, `项目未配置: ${parsed.data.projectId}`);
-        const { agents: requestedAgents, ...input } = parsed.data;
+        const { agents: requestedAgents, attachments: attachmentIds, ...input } = parsed.data;
+        if (attachmentIds?.length && input.template !== 'session') throw new HttpError(400, '附件只适用于本机驾驶舱会话');
+        const attachments = resolveAttachments(deps.attachments, attachmentIds);
         if (input.template === 'session') {
           if (!deps.cockpit || input.projectId !== deps.cockpit.projectId) throw new HttpError(400, '会话模板需要本机驾驶舱项目');
           if (input.machineId) throw new HttpError(400, '驾驶舱会话在本机执行，不绑定远端机器');
@@ -1112,7 +1166,7 @@ export function createTaskCenterHandler(deps: TaskCenterApiDeps): RequestListene
           const reason = deps.controls.requestedAgentsReason(input.projectId, requestedAgents);
           if (reason) throw new HttpError(400, reason);
         }
-        return send(res, 201, workItemView(store.createWorkItem({ ...input, ...(requestedAgents ? { requestedAgents } : {}) }).id));
+        return send(res, 201, workItemView(store.createWorkItem({ ...input, ...(requestedAgents ? { requestedAgents } : {}), ...(attachments.length ? { attachments } : {}) }).id));
       }
       throw new HttpError(405, '不支持的请求方法');
     }
@@ -1289,7 +1343,7 @@ export function createTaskCenterHandler(deps: TaskCenterApiDeps): RequestListene
     if (origin && corsOrigins.has(origin)) {
       res.setHeader('access-control-allow-origin', origin);
       res.setHeader('vary', 'Origin');
-      res.setHeader('access-control-allow-headers', 'authorization, content-type, last-event-id');
+      res.setHeader('access-control-allow-headers', 'authorization, content-type, last-event-id, x-attachment-name');
       res.setHeader('access-control-allow-methods', 'GET, POST, PUT, DELETE, OPTIONS');
       res.setHeader('access-control-max-age', '600');
     }

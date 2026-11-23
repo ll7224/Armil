@@ -50,6 +50,14 @@ export const ConnectionDiagnosticsResultSchema = z.object({ ok: z.boolean(), kin
     costUsd: z.number().optional().describe('按官方价折算；模型不在官方价格表中时省略'), metering: z.enum(['metered', 'estimated', 'unmeterable']).optional(), usage: DiagnosticUsageSchema.optional() })).optional(),
 }).meta({ id: 'ConnectionDiagnosticsResult' });
 
+/** 附件 id：内容的 SHA-256（十六进制），由 POST /api/v1/attachments 返回 */
+const AttachmentIdSchema = z.string().regex(/^[a-f0-9]{64}$/, '附件 id 无效');
+/** 附件的公开信息（不含本机路径与内容） */
+export const AttachmentSchema = z.object({
+  id: z.string(), name: z.string(), mediaType: z.string(), size: z.number().int(),
+  kind: z.enum(['image', 'file']).describe('image：随消息以原生图片交给 CLI；file：只交本机路径，由 Agent 读取'),
+}).meta({ id: 'Attachment' });
+
 /** 手动发布工作项的请求体；不指定 template 时先由分类 Agent 判断类型与清晰度，再由核心确定模板 */
 export const NewWorkItemSchema = z.object({
   projectId: z.string().min(1),
@@ -64,6 +72,7 @@ export const NewWorkItemSchema = z.object({
     .describe('本机驾驶舱会话启动模型（仅 session 模板可用）'),
   machineId: z.string().min(1).max(64).optional()
     .describe('绑定一台远端机器（必须存在、未吊销且允许该项目）：研发等 CLI 阶段只在它上面执行，它离线时任务等待'),
+  attachments: z.array(AttachmentIdSchema).max(10).optional().describe('驾驶舱会话开始时带的附件（先经 POST /api/v1/attachments 上传）；只适用于 session 模板'),
 }).meta({ id: 'NewWorkItem' });
 
 /** 工作项（不含阶段） */
@@ -78,6 +87,7 @@ export const WorkItemSchema = z.object({
   goal: z.string(),
   background: z.string().optional(),
   sessionSource: SessionHandoffSourceSchema.optional(),
+  attachments: z.array(AttachmentSchema).optional(),
   projectPlanId: z.string().optional(),
   dependencies: z.array(z.string()).optional(),
   status: z.enum(['pending', 'running', 'needs_attention', 'completed', 'failed']),
@@ -603,7 +613,10 @@ export const StageLogSchema = z.object({
 export const TokenSchema = z.object({ token: z.string() }).meta({ id: 'Token' });
 
 /** 给执行中的 Agent 补充一条消息（PC-07 第一片） */
-export const StageInputSchema = z.object({ body: z.string().trim().min(1).max(8000) }).strict().meta({ id: 'StageInput' });
+export const StageInputSchema = z.object({
+  body: z.string().trim().max(8000),
+  attachments: z.array(AttachmentIdSchema).max(10).optional().describe('随这条消息送达的附件；只适用于本机驾驶舱会话'),
+}).strict().refine(input => input.body.length > 0 || (input.attachments?.length ?? 0) > 0, { message: '请输入内容或附上文件' }).meta({ id: 'StageInput' });
 /** 驾驶舱会话运行中切换权限模式；实际可用值由所选引擎决定 */
 export const PermissionModeSchema = z.object({ mode: z.enum(COCKPIT_SELECTABLE_PERMISSION_MODES) }).strict().meta({ id: 'PermissionMode' });
 export const SessionModelOptionSchema = z.object({
@@ -652,7 +665,7 @@ export const StageActivitySchema = z.object({
     z.object({ kind: z.literal('interrupted') }).describe('被接管的人打断的一轮（PC-07），不是执行出错'),
   ])),
   input: z.object({ available: z.boolean(), reason: z.string().optional(),
-    sent: z.array(z.object({ seq: z.number().int(), text: z.string(), at: z.string(), actor: z.string().optional(), delivered: z.boolean() })) })
+    sent: z.array(z.object({ seq: z.number().int(), text: z.string(), at: z.string(), actor: z.string().optional(), delivered: z.boolean(), attachments: z.array(AttachmentSchema).optional() })) })
     .optional().describe('运行中输入（PC-07 第一片）：能否补充消息、不能时的原因，以及补充过的消息与是否已送达'),
   takeover: z.object({ available: z.boolean(), reason: z.string().optional(), by: z.string().optional(), at: z.string().optional() })
     .describe('直接接管（PC-07）：能否接管、不能时的原因；by / at 表示正在被谁接管'),
@@ -662,7 +675,7 @@ export const StageActivitySchema = z.object({
     .describe('能否接着这次执行的会话重新执行（PC-07 第五片）：只在阶段受阻、看的是最近一次尝试时给出'),
 }).meta({ id: 'StageActivity' });
 
-const SessionInputSchema = z.object({ seq: z.number().int(), text: z.string(), at: z.string(), delivered: z.boolean() });
+const SessionInputSchema = z.object({ seq: z.number().int(), text: z.string(), at: z.string(), delivered: z.boolean(), attachments: z.array(AttachmentSchema).optional() });
 export const InterventionCategorySchema = z.enum(['called', 'proactive', 'acceptance', 'handoff', 'escape']);
 export const InterventionCorrectionSchema = z.object({ category: InterventionCategorySchema, subtype: z.string().trim().min(1).max(100), reason: z.string().trim().max(2000).optional() }).strict().meta({ id: 'InterventionCorrection' });
 export const SessionEscapeSchema = z.object({ mode: z.enum(['now', 'wait', 'interrupt']) }).strict().meta({ id: 'SessionEscape' });
@@ -916,7 +929,7 @@ const SCHEMAS = [
   CoordinationIndexSchema, CoordinationSnapshotSchema, CoordinationProposalSchema, CoordinationAdviceSchema, CoordinationFollowupSchema, CoordinationStatusSchema, CoordinationConversationSchema, CoordinationCreateSchema, CoordinationPostSchema, CoordinationMessageSchema,
   ConnectionDiagnosticsSchema, ConnectionDiagnosticsResultSchema, SetupChangeSchema, SetupSnapshotSchema, RepositoryCheckSchema, RepositoryCheckResultSchema,
   DiscussionMessageSchema, DiscussionSchema, DiscussionPostSchema, ProjectDiscussionMessageSchema, ProjectDiscussionSchema,ProjectPlanSchema,ProjectPlanDecisionSchema,ProjectSuggestionSchema,ProjectInspectionSchema,ProjectSuggestionsDecisionSchema,ProjectReviewsSchema,ProjectSuggestionsSchema,
-  WorkItemControlSchema, WorkItemControlsSchema, MissingReleaseReceiptSchema, ReleaseReceiptInputSchema, WorkItemInstructionInputSchema, WorkItemInstructionSchema, WorkItemInstructionDecisionSchema, WorkItemRelationInputSchema, WorkItemRelationSchema, WorkItemRelationDecisionSchema, WorkItemRelationRemoveSchema, PublishAgentOptionsSchema, ErrorSchema, NewWorkItemSchema, WorkItemSchema, StageTaskSchema, WorkItemDetailSchema,
+  WorkItemControlSchema, WorkItemControlsSchema, MissingReleaseReceiptSchema, ReleaseReceiptInputSchema, WorkItemInstructionInputSchema, WorkItemInstructionSchema, WorkItemInstructionDecisionSchema, WorkItemRelationInputSchema, WorkItemRelationSchema, WorkItemRelationDecisionSchema, WorkItemRelationRemoveSchema, PublishAgentOptionsSchema, ErrorSchema, AttachmentSchema, NewWorkItemSchema, WorkItemSchema, StageTaskSchema, WorkItemDetailSchema,
   ProjectSummarySchema, SnapshotSchema, ProjectUsageSchema, UsageOverviewSchema, ProgressSchema, StageActivitySchema, SessionSchema, SessionRoundSchema, SessionHistoryMetaSchema, SessionHistoryPageSchema, CockpitSchema, InterventionSchema, InterventionSummarySchema, InterventionCorrectionSchema, SessionEscapeSchema, LocalEscapeResultSchema, SessionHandoffSourceSchema, SessionHandoffSchema, SessionHandoffResponseSchema, LocalDiffFileSchema, LocalRoundDiffSchema, LocalDiffResponseSchema, PoliciesSchema, PolicyActionSchema, StageLogSchema, TokenSchema,
   EscalationSchema, NetworkDenialSchema, EscalationDecisionSchema, GateApprovalSchema, GateDecisionSchema,
   ProductArtifactSchema, ClarificationAnswerSchema, CandidateScoreSchema, IssueCandidateSchema, CandidateDecisionSchema,
@@ -1041,6 +1054,13 @@ export function buildOpenApiDocument(version: string): Record<string, unknown> {
       '/api/v1/stages/{id}/activity': { get: { summary: '执行中的 Agent 在做什么：这次尝试的日志按引擎解析成按时间排列的步骤（说的话、工具调用与成败、结论），以及能否补充消息与接管（PC-07）',
         parameters: [{ name: 'id', in: 'path', required: true, schema: { type: 'string' } }, { name: 'attempt', in: 'query', required: false, schema: { type: 'integer' } }],
         responses: { 200: { description: '活动', ...json('StageActivity') }, 401: errors[401], 404: { description: '阶段不存在', ...json('Error') } } } },
+      '/api/v1/attachments': { post: { summary: '上传一个附件（驾驶舱会话用）：请求体是文件原始字节，Content-Type 为文件类型，X-Attachment-Name 为 URI 编码的文件名；图片按文件头识别，单个最多 20 MB、图片最多 5 MB',
+        parameters: [{ name: 'X-Attachment-Name', in: 'header', required: false, schema: { type: 'string' } }],
+        requestBody: { required: true, content: { 'application/octet-stream': { schema: { type: 'string', format: 'binary' } } } },
+        responses: { 201: { description: '已保存', ...json('Attachment') }, ...errors, 413: { description: '附件过大', ...json('Error') } } } },
+      '/api/v1/attachments/{id}': { get: { summary: '读取附件内容（桌面端预览）；图片按识别出的类型返回，其他一律以下载返回',
+        parameters: [{ name: 'id', in: 'path', required: true, schema: { type: 'string' } }],
+        responses: { 200: { description: '附件内容' }, 401: errors[401], 404: { description: '附件不存在', ...json('Error') } } } },
       '/api/v1/stages/{id}/input': { post: { summary: '给执行中的 Agent 补充一条消息（PC-07 第一片，只支持本机执行的 Claude Code 与 Codex 且须打开 worker.liveInput）：并入当前一轮，它做完当前这一步后看到',
         parameters: [{ name: 'id', in: 'path', required: true, schema: { type: 'string' } }], requestBody: { required: true, ...json('StageInput') },
         responses: { 202: { description: '已写进控制目录（送达见阶段活动）' }, ...errors, 409: { description: '这次执行不能补充消息，原因见 error', ...json('Error') } } } },

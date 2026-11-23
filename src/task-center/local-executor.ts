@@ -16,11 +16,12 @@ import { approvalDetail, AttemptInbox, claudeApprovalLine, claudeApprovalRequest
 import { agyAcpModeForPermission, agyApprovalLine, agyCancelLine, agyConfigOptionLine, AgyDriver, agyModeLine, agyPermissionRequest, agyPromptLine, agyTranscriptLastStep, agyTranscriptPath, createAgyReplayParser, parseAgyTranscriptRounds } from './agy-live.js';
 import { CodexDriver, codexApprovalLine, codexHandshake, codexInterrupt, codexSendText, codexServerRequest, codexSessionFiles, codexTurnSettings, readCodexState, saveCodexPrompt } from './codex-live.js';
 import { parseCodexRolloutRounds, parseCodexSessionRounds } from './codex-session.js';
-import { createClaudeReplayParser, parseClaudeProjectRounds, SESSION_STATUS_PROMPT, syncRoundInputDelivery, type IncrementalReplayParser, type SessionInput, type SessionRound, type SessionState } from './session.js';
+import { createClaudeReplayParser, inputAttachments, parseClaudeProjectRounds, SESSION_STATUS_PROMPT, syncRoundInputDelivery, type IncrementalReplayParser, type SessionInput, type SessionRound, type SessionState } from './session.js';
 import { coerceStoredPermissionMode, defaultPermissionModeForEngine, normalizePermissionMode, type AgyPermissionMode, type CockpitPermissionMode } from './permission.js';
 import { normalizeRequestedModel, validateSessionModel, type LocalModelCatalog, type SessionModelOption } from './session-model.js';
 import type { AgentEngine, ProjectConfig } from './config.js';
 import type { SessionHandoffSource, StageTask, TakeoverSnapshot, TaskStore, WorkItem } from './store.js';
+import { AttachmentStore, inlineImages, publicAttachment, withAttachmentNote, type AttachmentMeta } from './attachments.js';
 
 interface LocalRecord {
   engine: AgentEngine;
@@ -152,7 +153,10 @@ export class LocalStageExecutor implements StageExecutor {
   /** Parsed prefix plus the currently open round for append-only relay logs. */
   private readonly attemptReplayCache = new Map<string, AttemptReplayCache>();
 
-  constructor(private readonly options: LocalExecutorOptions) {}
+  /** 会话附件：开会话与发消息时复制进工作项的附件目录，再按引擎交给 CLI */
+  private readonly attachments: AttachmentStore;
+
+  constructor(private readonly options: LocalExecutorOptions) { this.attachments = new AttachmentStore(options.dataDir); }
 
   private dir(stage: StageTask): string { return join(this.options.dataDir, 'control', `${stage.id}-a${stage.attempts}`); }
   private record(stage: StageTask): LocalRecord | undefined {
@@ -293,7 +297,7 @@ export class LocalStageExecutor implements StageExecutor {
     const rounds = [...cache.stableRounds, ...cache.tailRounds];
     const used = new Set(rounds.flatMap(round => round.inputs.map(input => input.seq)));
     const pendingInputs = this.inputEntries(entries).filter(entry => !used.has(entry.seq)).map(entry => ({
-      seq: entry.seq, text: entry.text ?? '', at: entry.at, delivered: (entry as InboxEntry & { delivered?: boolean }).delivered ?? entry.seq <= acked,
+      seq: entry.seq, text: entry.text ?? '', at: entry.at, delivered: (entry as InboxEntry & { delivered?: boolean }).delivered ?? entry.seq <= acked, ...inputAttachments(entry),
     }));
     return { rounds, pendingInputs };
   }
@@ -420,10 +424,13 @@ export class LocalStageExecutor implements StageExecutor {
       startedAt: new Date().toISOString(), controlDir: dir, ...(resuming ? { resumedFrom: stage.resumedFrom } : {}),
       ...(resumedTranscriptStep === undefined ? {} : { resumedTranscriptStep }) };
     writeJson(join(dir, 'local.json'), record);
-    const prompt = `${stagePrompt(workItem, stage, agent, execution.approvals, execution.briefing)}\n\n${SESSION_STATUS_PROMPT}`;
-    if (!resuming && agent.engine === 'claude-code') inbox.send(claudeUserLine(prompt), { kind: 'prompt', actor: 'admin', text: workItem.goal });
+    // 开会话时带的附件：接着会话时不再发提示词，也就不再送达
+    const delivered = resuming ? [] : this.attachments.deliver(workItem.id, workItem.attachments ?? []);
+    const shown = delivered.length ? { attachments: delivered.map(publicAttachment) } : {};
+    const prompt = `${withAttachmentNote(stagePrompt(workItem, stage, agent, execution.approvals, execution.briefing), delivered)}\n\n${SESSION_STATUS_PROMPT}`;
+    if (!resuming && agent.engine === 'claude-code') inbox.send(claudeUserLine(prompt, inlineImages(delivered)), { kind: 'prompt', actor: 'admin', text: workItem.goal, ...shown });
     if (agent.engine === 'codex') {
-      if (!resuming) saveCodexPrompt(dir, prompt, workItem.goal);
+      if (!resuming) saveCodexPrompt(dir, prompt, workItem.goal, delivered);
       const codexStart = codexTurnSettings(permissionMode);
       codexHandshake(inbox, { cwd: worktree, sandbox: codexStart.sandbox, approvalPolicy: codexStart.approvalPolicy,
         ...(requestedModel !== 'default' ? { model: requestedModel } : {}),
@@ -434,7 +441,7 @@ export class LocalStageExecutor implements StageExecutor {
     const authMethod = this.options.env?.GEMINI_API_KEY || process.env.GEMINI_API_KEY || command.some(part => /magpie/i.test(part)) ? 'gemini-api-key' : 'oauth-personal';
     const agyDriver = agent.engine === 'agy' ? new AgyDriver(inbox, dir, { cwd: worktree, permissionMode: permissionMode as AgyPermissionMode,
       ...(requestedModel !== 'default' ? { requestedModel } : {}), authMethod,
-      ...(previousSessionId ? { resumeSessionId: previousSessionId } : {}), ...(!resuming ? { promptText: prompt, promptLabel: workItem.goal } : {}) }) : undefined;
+      ...(previousSessionId ? { resumeSessionId: previousSessionId } : {}), ...(!resuming ? { promptText: prompt, promptLabel: workItem.goal, ...(delivered.length ? { promptAttachments: delivered } : {}) } : {}) }) : undefined;
     agyDriver?.start();
     // 使用仓库同一份 relay，按本次尝试留存 .cjs 副本，脱离 ESM 包规则和之后的代码升级。
     const relay = join(dir, 'relay.cjs');
@@ -455,6 +462,8 @@ export class LocalStageExecutor implements StageExecutor {
         ? [...command, '-p', '--input-format', 'stream-json', '--output-format', 'stream-json', '--verbose', '--replay-user-messages',
           '--allow-dangerously-skip-permissions', '--permission-mode', permissionMode, '--permission-prompt-tool', 'stdio',
           ...(resuming ? ['--resume', record.sessionId!] : ['--session-id', record.sessionId!]),
+          // 放开这个工作项的附件目录：读附件不用每次审批（Codex 的 workspace-write 本来就能读工作区外的文件）
+          '--add-dir', this.attachments.workItemDir(workItem.id),
           ...(requestedModel === 'default' ? [] : ['--model', requestedModel]), '--append-system-prompt', SESSION_STATUS_PROMPT]
         : agent.engine === 'codex' ? [...command, ...(requestedModel === 'default' ? [] : ['-c', `model=${JSON.stringify(requestedModel)}`])] : command;
       const relayProcess = spawn(process.execPath, [relay, dir, '--local', '--', ...cliCommand],
@@ -1162,18 +1171,26 @@ export class LocalStageExecutor implements StageExecutor {
     const reason = record?.engine === 'agy' && !handshakeReady ? 'agy ACP 正在建立会话，请稍后再操作' : '本机会话尚未开始或已经结束输入';
     return { available, ...(!available ? { reason: !codexReady ? 'Codex 正在建立会话，请稍后再操作' : reason } : {}), inputs: inbox.inputs(), approvals: this.approvals(inbox) };
   }
-  async sendInput(stage: StageTask, text: string, actor: string): Promise<number> {
+  /**
+   * 给会话发一条消息。
+   * @param text 人写的正文（可以为空，此时只有附件）；回放显示它，CLI 收到的是正文 + 附件说明
+   * @param attachments 已核对存在的附件：复制进工作项的附件目录，图片另按引擎的原生格式随消息送达
+   */
+  async sendInput(stage: StageTask, text: string, actor: string, attachments: AttachmentMeta[] = []): Promise<number> {
     if (!(await this.liveState(stage)).available) throw new Error('本机会话当前不能接收输入');
     const record = this.record(stage);
+    const delivered = this.attachments.deliver(stage.workItemId, attachments);
+    const body = withAttachmentNote(text, delivered);
+    const shown = delivered.length ? { attachments: delivered.map(publicAttachment) } : {};
     if (record?.engine === 'codex') {
       const codexTurn = codexTurnSettings(coerceStoredPermissionMode(record.permissionMode));
-      return codexSendText(this.inbox(stage), this.dir(stage), `${text}\n\n${SESSION_STATUS_PROMPT}`, actor, codexTurn.approvalPolicy, text, codexTurn.sandboxPolicy, record.requestedModel);
+      return codexSendText(this.inbox(stage), this.dir(stage), `${body}\n\n${SESSION_STATUS_PROMPT}`, actor, codexTurn.approvalPolicy, text, codexTurn.sandboxPolicy, record.requestedModel, delivered);
     }
     if (record?.engine === 'agy') {
       if (!record.sessionId) throw new Error('agy ACP 会话尚未建立');
-      return this.inbox(stage).send(seq => agyPromptLine(seq, record.sessionId!, `${text}\n\n${SESSION_STATUS_PROMPT}`), { text, actor, method: 'session/prompt' });
+      return this.inbox(stage).send(seq => agyPromptLine(seq, record.sessionId!, `${body}\n\n${SESSION_STATUS_PROMPT}`, inlineImages(delivered)), { text, actor, method: 'session/prompt', ...shown });
     }
-    return this.inbox(stage).send(claudeUserLine(text), { text, actor });
+    return this.inbox(stage).send(claudeUserLine(body, inlineImages(delivered)), { text, actor, ...shown });
   }
   async setPermissionMode(stage: StageTask, mode: CockpitPermissionMode, actor: string): Promise<{ from: CockpitPermissionMode; seq?: number }> {
     if (!(await this.liveState(stage)).available) throw new Error('本机会话当前不能切换权限模式');

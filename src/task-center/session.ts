@@ -1,5 +1,6 @@
 /** 驾驶舱的按轮会话：同一份原始 CLI 日志同时支持重放与实时阅读。 */
 import { TurnTracker, type InboxEntry } from './live-input.js';
+import type { AttachmentMeta } from './attachments.js';
 
 export const SESSION_STATUS_PROMPT = '停下来时最后一行写 `状态：完成` 或 `状态：等你回答`。';
 export type SessionState = 'running' | 'question' | 'review' | 'waiting' | 'interrupted' | 'elsewhere' | 'accepted';
@@ -13,7 +14,12 @@ export interface SessionStep {
   output?: string;
   status?: 'running' | 'ok' | 'failed';
 }
-export interface SessionInput { seq: number; text: string; at: string; delivered: boolean }
+export interface SessionInput { seq: number; text: string; at: string; delivered: boolean; attachments?: AttachmentMeta[] }
+
+/** inbox 条目带的附件（公开信息），展开进 SessionInput；没有附件时不加这个字段 */
+export function inputAttachments(entry: Pick<InboxEntry, 'attachments'>): { attachments?: AttachmentMeta[] } {
+  return entry.attachments?.length ? { attachments: entry.attachments } : {};
+}
 export interface SessionRound {
   number: number;
   inputs: SessionInput[];
@@ -169,7 +175,7 @@ class ClaudeReplayParser implements IncrementalReplayParser {
           if (entry) {
             this.used.add(inputKey(entry));
             const delivered = entryDelivered(entry, acked);
-            ensure().inputs.push({ seq: entry.seq, text: entry.text ?? text, at: entry.at, delivered });
+            ensure().inputs.push({ seq: entry.seq, text: entry.text ?? text, at: entry.at, delivered, ...inputAttachments(entry) });
           } else {
             this.unmatchedUserTexts.add(text);
           }
@@ -227,8 +233,9 @@ export function parseSessionRounds(log: string, entries: InboxEntry[], acked: nu
   const rounds = [...parser.stableRounds, ...parser.tailRounds(entries, acked)];
   const used = parser.usedKeys();
   const inputs = entries.filter(entry => entry.kind === 'prompt' || !entry.kind);
-  return { rounds, pendingInputs: inputs.filter(entry => !used.has(inputKey(entry))).map(entry => ({ ...entry, seq: entry.seq,
-    text: entry.text ?? '', at: entry.at, delivered: entryDelivered(entry, acked) })) };
+  // 不展开整个条目：line 是写给 CLI 的协议行，带附件时含 base64 图片
+  return { rounds, pendingInputs: inputs.filter(entry => !used.has(inputKey(entry))).map(entry => ({ seq: entry.seq,
+    text: entry.text ?? '', at: entry.at, delivered: entryDelivered(entry, acked), ...inputAttachments(entry) })) };
 }
 
 interface ClaudeProjectEvent {

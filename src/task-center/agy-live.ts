@@ -1,8 +1,9 @@
 /** agy ACP 的 JSON-RPC 控制与驾驶舱轮次归一化。 */
 import { existsSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
-import type { ApprovalRequest, AttemptInbox, InboxEntry, TurnSignal } from './live-input.js';
-import { cloneSessionRound, entryDelivered, sessionConclusion, syncRoundInputDelivery, type IncrementalReplayParser, type SessionRound, type SessionStep, type SessionStepKind } from './session.js';
+import type { ApprovalRequest, AttemptInbox, InboxEntry, InlineImage, TurnSignal } from './live-input.js';
+import { inlineImages, publicAttachment, type DeliveredAttachment } from './attachments.js';
+import { cloneSessionRound, entryDelivered, inputAttachments, sessionConclusion, syncRoundInputDelivery, type IncrementalReplayParser, type SessionRound, type SessionStep, type SessionStepKind } from './session.js';
 import type { AgyPermissionMode, CockpitPermissionMode } from './permission.js';
 import { coerceStoredPermissionMode } from './permission.js';
 import { parseAgyConfigOptions } from './session-model.js';
@@ -31,6 +32,8 @@ interface AgyState {
   sessionId?: string;
   promptText?: string;
   promptLabel?: string;
+  /** 开会话时带的附件（工作项目录里的路径）；图片在发首条提示词时才读成 base64，不存进状态文件 */
+  promptAttachments?: DeliveredAttachment[];
   ready?: boolean;
   failure?: string;
 }
@@ -48,8 +51,12 @@ export function agyNotificationLine(method: string, params: Record<string, unkno
   return JSON.stringify({ jsonrpc: '2.0', method, params });
 }
 
-export function agyPromptLine(seq: number, sessionId: string, text: string): string {
-  return agyRequestLine(seq, 'session/prompt', { sessionId, prompt: [{ type: 'text', text }] });
+/**
+ * session/prompt：文字在前，图片按 ACP 的 image 内容块（base64）跟在后面。
+ * agy 1.5.12 的 initialize 报告 promptCapabilities.image = true（2026-11-23 核实）。
+ */
+export function agyPromptLine(seq: number, sessionId: string, text: string, images: readonly InlineImage[] = []): string {
+  return agyRequestLine(seq, 'session/prompt', { sessionId, prompt: [{ type: 'text', text }, ...images.map(image => ({ type: 'image', mimeType: image.mediaType, data: image.data }))] });
 }
 
 export function agyCancelLine(sessionId: string): string {
@@ -212,8 +219,10 @@ export class AgyDriver {
   private queueInitialPrompt(): void {
     if (!this.state.promptText || !this.state.sessionId || this.state.resumeSessionId) return;
     if (this.inbox.entries().some(entry => entry.kind === 'prompt' && entry.method === 'session/prompt')) return;
-    this.inbox.send(seq => agyPromptLine(seq, this.state.sessionId!, this.state.promptText!), {
+    const attachments = this.state.promptAttachments ?? [];
+    this.inbox.send(seq => agyPromptLine(seq, this.state.sessionId!, this.state.promptText!, inlineImages(attachments)), {
       actor: 'admin', kind: 'prompt', method: 'session/prompt', text: this.state.promptLabel ?? this.state.promptText,
+      ...(attachments.length ? { attachments: attachments.map(publicAttachment) } : {}),
     });
   }
 
@@ -447,7 +456,7 @@ class AgyReplayParser implements IncrementalReplayParser {
         const { entry } = promptBySeq.get(seq)!;
         const delivered = entryDelivered(entry, acked);
         const totalCreated = this._stableRounds.length + this.openRounds.size;
-        round = { number: totalCreated + 1, inputs: [{ seq, text: entry.text ?? promptBySeq.get(seq)!.text, at: entry.at, delivered }], steps: [], state: 'running' };
+        round = { number: totalCreated + 1, inputs: [{ seq, text: entry.text ?? promptBySeq.get(seq)!.text, at: entry.at, delivered, ...inputAttachments(entry) }], steps: [], state: 'running' };
         this.openRounds.set(seq, round); this.used.add(seq);
       }
       return round;
@@ -541,7 +550,7 @@ export function parseAgySessionRounds(log: string, entries: InboxEntry[], acked:
   const prompts = promptEntries(entries);
   return { rounds, pendingInputs: prompts.filter(prompt => !used.has(String(prompt.entry.seq))).map(({ entry, text }) => ({
     seq: entry.seq, text: entry.text ?? text, at: entry.at,
-    delivered: entryDelivered(entry, acked),
+    delivered: entryDelivered(entry, acked), ...inputAttachments(entry),
   })) };
 }
 

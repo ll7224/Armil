@@ -15,6 +15,7 @@ import { existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, renameS
 import { join } from 'node:path';
 import type { ClaudePermissionMode } from './permission.js';
 import { parseClaudeModelsPayload } from './session-model.js';
+import type { AttachmentMeta } from './attachments.js';
 
 /** 容器内控制目录的挂载点 */
 export const CONTROL_MOUNT = '/agent-os/control';
@@ -58,9 +59,16 @@ export function claudeSessionProcesses(claudeHome: string, sessionId: string, wo
   return matches;
 }
 
-/** Claude Code stream-json 输入的一条用户消息 */
-export function claudeUserLine(text: string): string {
-  return JSON.stringify({ type: 'user', message: { role: 'user', content: [{ type: 'text', text }] }, parent_tool_use_id: null, session_id: '' });
+/** 随消息原生送达的图片：类型 + base64 内容 */
+export interface InlineImage { mediaType: string; data: string }
+
+/**
+ * Claude Code stream-json 输入的一条用户消息。
+ * 文字块必须在第一个：回放按 content[0].text 把日志里的用户消息对回 inbox 条目；图片块跟在后面。
+ */
+export function claudeUserLine(text: string, images: readonly InlineImage[] = []): string {
+  const content = [{ type: 'text', text }, ...images.map(image => ({ type: 'image', source: { type: 'base64', media_type: image.mediaType, data: image.data } }))];
+  return JSON.stringify({ type: 'user', message: { role: 'user', content }, parent_tool_use_id: null, session_id: '' });
 }
 
 /**
@@ -148,6 +156,8 @@ export interface InboxEntry {
   retryOf?: number;
   requestId?: string;
   allow?: boolean;
+  /** 这条消息带的附件（只有公开信息，不含路径与内容），供回放显示 */
+  attachments?: AttachmentMeta[];
 }
 
 /** 给接口与界面看的审批请求：参数只给一行摘要；status 为 pending 时等接管的人决定 */
@@ -315,10 +325,11 @@ export class AttemptInbox {
   }
 
   /** 人补充过的消息（第 1 条是任务本身的提示词，打断、切换模式、审批回答、握手与重发也不算），带送达状态 */
-  inputs(): Array<{ seq: number; text: string; at: string; actor?: string; delivered: boolean }> {
+  inputs(): Array<{ seq: number; text: string; at: string; actor?: string; delivered: boolean; attachments?: AttachmentMeta[] }> {
     const acked = this.acked();
     return this.entries().filter(entry => entry.seq >= 2 && !entry.kind)
-      .map(entry => ({ seq: entry.seq, text: entry.text ?? '', at: entry.at, ...(entry.actor ? { actor: entry.actor } : {}), delivered: entry.seq <= acked }));
+      .map(entry => ({ seq: entry.seq, text: entry.text ?? '', at: entry.at, ...(entry.actor ? { actor: entry.actor } : {}), delivered: entry.seq <= acked,
+        ...(entry.attachments?.length ? { attachments: entry.attachments } : {}) }));
   }
 
   /** 记下 CLI 交来的审批请求；同一请求重读日志时不覆盖（保留第一次看到的时刻） */

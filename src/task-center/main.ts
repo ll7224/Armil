@@ -25,6 +25,7 @@ import { ReleaseGateExecutor } from './release-gate.js';
 import { DockerStageExecutor, readStageLog } from './docker-executor.js';
 import { LocalStageExecutor } from './local-executor.js';
 import { LocalModelCatalog, isSessionModelEngine } from './session-model.js';
+import { AttachmentStore } from './attachments.js';
 import { MachineStore } from './machines.js';
 import { SharedCliSlots } from '../cli/shared-slots.js';
 import { PlacedCliExecutor, RemoteStageExecutor } from './remote-executor.js';
@@ -243,6 +244,7 @@ const server = createTaskCenterServer({
   readLog: (stage, attempt) => readStageLog(config.dataDir, stage, attempt),
   engineOf: agentId => agents.get(agentId)?.engine,
   ...(localCli instanceof DockerStageExecutor || localCli instanceof LocalStageExecutor ? { liveInput: localCli } : {}),
+  ...(localCli instanceof LocalStageExecutor ? { attachments: new AttachmentStore(config.dataDir) } : {}),
   ...(localCli instanceof LocalStageExecutor ? { cockpit: {
     executor: localCli,
     projectId: config.local.projectId ?? config.projects[0].id,

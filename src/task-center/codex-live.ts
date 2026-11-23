@@ -18,6 +18,7 @@ import { existsSync, readdirSync, readFileSync, renameSync, writeFileSync } from
 import { join } from 'node:path';
 import type { ApprovalRequest, AttemptInbox, InboxEntry, TurnSignal } from './live-input.js';
 import type { CockpitPermissionMode } from './permission.js';
+import { publicAttachment, type DeliveredAttachment } from './attachments.js';
 
 /** Codex 的会话目录在容器里的位置：按工作项挂数据目录 sessions/<工作项>/codex，新容器里也能 thread/resume */
 export const CODEX_HOME_MOUNT = '/home/node/.codex';
@@ -31,8 +32,9 @@ export function codexRequestLine(seq: number, method: string, params: Record<str
 }
 
 /** 用户消息的输入项 */
-function textInput(text: string): Array<{ type: 'text'; text: string }> {
-  return [{ type: 'text', text }];
+/** turn/start、turn/steer 的输入：文字在前，图片以 localImage 交本机路径（Codex 自己读文件，不经 base64） */
+function textInput(text: string, attachments: readonly DeliveredAttachment[] = []): Array<{ type: 'text'; text: string } | { type: 'localImage'; path: string }> {
+  return [{ type: 'text', text }, ...attachments.filter(item => item.kind === 'image').map(item => ({ type: 'localImage' as const, path: item.path }))];
 }
 
 /**
@@ -205,8 +207,8 @@ export function readCodexState(controlDir: string): CodexState {
 }
 
 /** 记下任务提示词（只给当前用户）；接着会话时不发提示词，不调用 */
-export function saveCodexPrompt(controlDir: string, text: string, label?: string): void {
-  writeFileSync(join(controlDir, PROMPT_FILE), JSON.stringify({ text, ...(label ? { label } : {}) }), { mode: 0o600 });
+export function saveCodexPrompt(controlDir: string, text: string, label?: string, attachments: readonly DeliveredAttachment[] = []): void {
+  writeFileSync(join(controlDir, PROMPT_FILE), JSON.stringify({ text, ...(label ? { label } : {}), ...(attachments.length ? { attachments } : {}) }), { mode: 0o600 });
 }
 
 /** inbox 里还在路上的 turn/start：比已结束的都新、没有被拒绝 */
@@ -229,17 +231,19 @@ function policyFor(inbox: AttemptInbox): CodexApprovalPolicy {
  * 两者之间刚好切换（这一轮刚结束 / 刚开始）时 Codex 会拒绝，CodexDriver 换另一种再发一次。
  * @throws 线程还没建立、或空闲且没人接管（输入马上就要关闭）
  */
-export function codexSendText(inbox: AttemptInbox, controlDir: string, text: string, actor: string, approvalPolicy?: CodexApprovalPolicy, label = text, sandboxPolicy?: CodexSandboxPolicy, model?: string): number {
+export function codexSendText(inbox: AttemptInbox, controlDir: string, text: string, actor: string, approvalPolicy?: CodexApprovalPolicy, label = text, sandboxPolicy?: CodexSandboxPolicy, model?: string,
+  attachments: readonly DeliveredAttachment[] = []): number {
   const state = readCodexState(controlDir);
   if (!state.threadId) throw new Error('Codex 的会话还没建立好，请稍后再发');
-  if (state.turnId) return inbox.send(seq => codexRequestLine(seq, 'turn/steer', { threadId: state.threadId, expectedTurnId: state.turnId, input: textInput(text) }), { actor, text: label, method: 'turn/steer' });
+  const meta = { actor, text: label, ...(attachments.length ? { attachments: attachments.map(publicAttachment) } : {}) };
+  if (state.turnId) return inbox.send(seq => codexRequestLine(seq, 'turn/steer', { threadId: state.threadId, expectedTurnId: state.turnId, input: textInput(text, attachments) }), { ...meta, method: 'turn/steer' });
   if (!inbox.takenOver() && !codexBusy(inbox, state)) throw new Error('这次执行已经给出结论或已结束，补充的消息不会再送达');
   const turnModel = resolveTurnModel(model, state);
   return inbox.send(seq => codexRequestLine(seq, 'turn/start', {
-    threadId: state.threadId, input: textInput(text), approvalPolicy: approvalPolicy ?? policyFor(inbox),
+    threadId: state.threadId, input: textInput(text, attachments), approvalPolicy: approvalPolicy ?? policyFor(inbox),
     ...(sandboxPolicy ? { sandboxPolicy } : {}),
     ...(turnModel ? { model: turnModel } : {}),
-  }), { actor, text: label, method: 'turn/start' });
+  }), { ...meta, method: 'turn/start' });
 }
 
 /**
@@ -355,15 +359,16 @@ export class CodexDriver {
   /** 任务提示词作为第一轮；已经发过（重放日志）或没有提示词（接着会话）时不发 */
   private sendPrompt(threadId: string): void {
     if (this.inbox.entries().some(entry => entry.kind === 'prompt') || this.inbox.closed()) return;
-    let prompt: { text: string; label?: string };
+    let prompt: { text: string; label?: string; attachments?: DeliveredAttachment[] };
     try { prompt = JSON.parse(readFileSync(join(this.controlDir, PROMPT_FILE), 'utf8')) as typeof prompt; } catch { return; }
     const sandboxPolicy = this.options.sandboxPolicy?.();
     const turnModel = resolveTurnModel(this.options.model?.(), this.state);
+    const attachments = prompt.attachments ?? [];
     this.inbox.send(seq => codexRequestLine(seq, 'turn/start', {
-      threadId, input: textInput(prompt.text), approvalPolicy: this.options.approvalPolicy?.() ?? 'never',
+      threadId, input: textInput(prompt.text, attachments), approvalPolicy: this.options.approvalPolicy?.() ?? 'never',
       ...(sandboxPolicy ? { sandboxPolicy } : {}),
       ...(turnModel ? { model: turnModel } : {}),
-    }), { actor: 'core', kind: 'prompt', text: prompt.label ?? '（任务提示词）', method: 'turn/start' });
+    }), { actor: 'core', kind: 'prompt', text: prompt.label ?? '（任务提示词）', method: 'turn/start', ...(attachments.length ? { attachments: attachments.map(publicAttachment) } : {}) });
   }
 
   /**
@@ -375,13 +380,14 @@ export class CodexDriver {
     if (this.inbox.entries().some(candidate => candidate.kind === 'retry' && candidate.retryOf === entry.seq)) return;
     const { threadId, turnId } = this.state;
     const blocks = parseRpc(entry.line ?? '{}')?.params?.input;
-    const text = Array.isArray(blocks) ? blocks.filter(block => block?.type === 'text').map(block => String(block.text ?? '')).join('\n') : entry.text ?? '';
-    const meta = { actor: entry.actor ?? 'core', text: entry.text ?? text, kind: 'retry' as const, retryOf: entry.seq };
+    // 原样重发被拒绝的输入（含 localImage），只换方法
+    const input = Array.isArray(blocks) ? blocks : textInput(entry.text ?? '');
+    const meta = { actor: entry.actor ?? 'core', text: entry.text ?? '', kind: 'retry' as const, retryOf: entry.seq, ...(entry.attachments?.length ? { attachments: entry.attachments } : {}) };
     const sandboxPolicy = this.options.sandboxPolicy?.();
     const turnModel = resolveTurnModel(this.options.model?.(), this.state);
-    if (turnId) this.inbox.send(seq => codexRequestLine(seq, 'turn/steer', { threadId, expectedTurnId: turnId, input: textInput(text) }), { ...meta, method: 'turn/steer' });
+    if (turnId) this.inbox.send(seq => codexRequestLine(seq, 'turn/steer', { threadId, expectedTurnId: turnId, input }), { ...meta, method: 'turn/steer' });
     else if (this.inbox.takenOver()) this.inbox.send(seq => codexRequestLine(seq, 'turn/start', {
-      threadId, input: textInput(text), approvalPolicy: this.options.approvalPolicy?.() ?? policyFor(this.inbox),
+      threadId, input, approvalPolicy: this.options.approvalPolicy?.() ?? policyFor(this.inbox),
       ...(sandboxPolicy ? { sandboxPolicy } : {}),
       ...(turnModel ? { model: turnModel } : {}),
     }), { ...meta, method: 'turn/start' });
