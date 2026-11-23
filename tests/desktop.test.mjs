@@ -16,7 +16,7 @@ import { SseParser } from '../desktop/src/sse.ts';
 import { CoreClient } from '../desktop/src/api.ts';
 import { LiveBoard } from '../desktop/src/live-board.ts';
 import { toDecisions } from '../desktop/src/decisions.ts';
-import { parseTaskLink } from '../desktop/src/deep-link.ts';
+import { listenTaskLinks, parseTaskLink } from '../desktop/src/deep-link.ts';
 import { taskLink } from '../src/task-center/notifier.ts';
 import { ProductFlowExecutor } from '../src/task-center/product.ts';
 
@@ -277,9 +277,11 @@ test('CORS: only the Tauri app origins are allowed, and the token is still requi
 
 test('the desktop app never writes the token to localStorage or files', () => {
   const credentials = readFileSync('desktop/src/credentials.ts', 'utf8');
+  const notifications = readFileSync('desktop/src/notifications.ts', 'utf8');
   const main = readFileSync('desktop/src/main.ts', 'utf8');
-  // localStorage 只用来记核心地址、明暗偏好与上次在场的时刻
+  // localStorage 只记录非机密连接偏好、通知去重键和上次在场时刻
   assert.deepEqual([...credentials.matchAll(/localStorage\.setItem\(([^,]+),/g)].map(m => m[1]), ['URL_KEY', 'THEME_KEY', '`${SEEN_KEY}:${coreUrl}`']);
+  assert.match(notifications, /STORAGE_PREFIX/);
   assert.ok(!/localStorage|sessionStorage|indexedDB/.test(main));
   const rust = readFileSync('desktop/src-tauri/src/lib.rs', 'utf8');
   assert.ok(/keyring::Entry::new/.test(rust) && !/std::fs/.test(rust), 'the Rust side only talks to the keychain');
@@ -296,11 +298,44 @@ test('deep link: agent-os://task/<id> from a notification resolves to the work i
   ]) assert.equal(parseTaskLink(link), undefined, link);
 });
 
+test('notification action focuses the window and routes the work item without macOS APIs', async () => {
+  let action;
+  let openHandler;
+  let shown = false;
+  let focused = 0;
+  const routed = [];
+  await listenTaskLinks(id => routed.push(id), {
+    available: () => true,
+    onOpenUrl: async handler => { openHandler = handler; },
+    getCurrent: async () => [],
+    listenNotificationActions: async handler => { action = handler; },
+    getCurrentWindow: () => ({ show: async () => { shown = true; }, setFocus: async () => { focused += 1; } }),
+  });
+  assert.equal(typeof openHandler, 'function');
+  action('3f2b8c1e-9a4d-4e6f-8b7a-1c2d3e4f5a6b');
+  await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual(routed, ['3f2b8c1e-9a4d-4e6f-8b7a-1c2d3e4f5a6b']);
+  assert.equal(shown, true);
+  assert.equal(focused, 1);
+});
+
+test('a notification listener failure does not discard a cold-start task link', async () => {
+  const routed = [];
+  await listenTaskLinks(id => routed.push(id), {
+    available: () => true,
+    onOpenUrl: async () => {},
+    getCurrent: async () => ['agent-os://task/cold-start-1'],
+    listenNotificationActions: async () => { throw new Error('notification plugin unavailable'); },
+    getCurrentWindow: () => ({ show: async () => {}, setFocus: async () => {} }),
+  });
+  assert.deepEqual(routed, ['cold-start-1']);
+});
+
 test('the desktop app registers the agent-os scheme and only reads deep links', () => {
   const conf = JSON.parse(readFileSync('desktop/src-tauri/tauri.conf.json', 'utf8'));
   assert.deepEqual(conf.plugins['deep-link'].desktop.schemes, ['agent-os']);
   const capability = JSON.parse(readFileSync('desktop/src-tauri/capabilities/default.json', 'utf8'));
   // deep-link:default 只允许读取冷启动链接（事件监听来自 core:default），不能在运行时注册 / 注销协议
-  assert.deepEqual(capability.permissions, ['core:default', 'deep-link:default']);
+  assert.deepEqual(capability.permissions, ['core:default', 'deep-link:default', 'notification:default']);
   assert.ok(/tauri_plugin_deep_link::init\(\)/.test(readFileSync('desktop/src-tauri/src/lib.rs', 'utf8')));
 });

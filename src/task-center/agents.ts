@@ -24,6 +24,7 @@ export const BUILTIN_AGENTS: readonly AgentConfig[] = [{
   // 内置步骤不调用模型，厂商与模型字段只为满足类型
   provider: 'anthropic',
   model: '-',
+  permissionMode: 'auto',
   skills: [],
   maxConcurrency: 4,
 }, {
@@ -33,6 +34,7 @@ export const BUILTIN_AGENTS: readonly AgentConfig[] = [{
   engine: 'core',
   provider: 'anthropic',
   model: '-',
+  permissionMode: 'auto',
   skills: [],
   // 轮询等待期间不占模型资源，允许较多并发
   maxConcurrency: 8,
@@ -43,6 +45,7 @@ export const BUILTIN_AGENTS: readonly AgentConfig[] = [{
   engine: 'core',
   provider: 'anthropic',
   model: '-',
+  permissionMode: 'auto',
   skills: [],
   maxConcurrency: 4,
 }, {
@@ -52,6 +55,7 @@ export const BUILTIN_AGENTS: readonly AgentConfig[] = [{
   engine: 'core',
   provider: 'anthropic',
   model: '-',
+  permissionMode: 'auto',
   skills: [],
   // 等待发布运行期间只轮询，不占模型资源
   maxConcurrency: 4,
@@ -62,7 +66,7 @@ export class AgentRegistry {
   private readonly projects: Map<string, ProjectConfig>;
   private readonly connections: Map<string, ModelConnection>;
 
-  constructor(agents: readonly AgentConfig[], projects: readonly ProjectConfig[], connections: readonly ModelConnection[] = [], private readonly env: NodeJS.ProcessEnv = process.env) {
+  constructor(agents: readonly AgentConfig[], projects: readonly ProjectConfig[], connections: readonly ModelConnection[] = [], private readonly env: NodeJS.ProcessEnv = process.env, private readonly nativeCliAuth = false) {
     this.agents = agents;
     this.projects = new Map(projects.map(project => [project.id, project]));
     this.connections = new Map(connections.map(connection => [connection.id, connection]));
@@ -79,6 +83,7 @@ export class AgentRegistry {
 
   /** 独立连接的快照只包含环境变量名，不包含凭证值。 */
   connectionFor(agent: AgentConfig): ModelRoute | undefined {
+    if (this.nativeCliAuth && agent.engine !== 'direct' && agent.engine !== 'core') return undefined;
     const connection = agent.connectionId ? this.connections.get(agent.connectionId) : undefined;
     if (!connection) return undefined;
     const { id, provider, models: _models, name: _name, enabled, enabledModels, ...upstream } = connection;
@@ -90,6 +95,7 @@ export class AgentRegistry {
 
   /** 旧项目级用法仍由代理检查，不引入新的 Key 前置条件。费用与单价不影响能否执行（D21） */
   connectionUnavailable(agent: AgentConfig): string | undefined {
+    if (this.nativeCliAuth && agent.engine !== 'direct' && agent.engine !== 'core') return undefined;
     if (!agent.connectionId) return undefined;
     const connection = this.connections.get(agent.connectionId);
     if (!connection) return `Agent ${agent.id} 的连接 ${agent.connectionId} 未配置`;
@@ -113,7 +119,7 @@ export class AgentRegistry {
     if (builtin.length > 0) return [...builtin];
     return this.agents.filter(agent =>
       agent.capabilities.includes(capability)
-      && (agent.projects ? agent.projects.includes(projectId) : Boolean(agent.connectionId || project.models[agent.provider])),
+      && (agent.projects ? agent.projects.includes(projectId) : Boolean(agent.connectionId || project.models[agent.provider] || (this.nativeCliAuth && agent.engine !== 'direct'))),
     );
   }
 

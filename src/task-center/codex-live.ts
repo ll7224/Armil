@@ -38,14 +38,23 @@ function textInput(text: string): Array<{ type: 'text'; text: string }> {
  * 会话记录是否还在：Codex 存在 sessions/<日期>/rollout-…-<线程 id>.jsonl。
  * 接上后在新的工作目录里也能 thread/resume（2026-11-11 原型核实），续接后仍写回同一个线程。
  */
-export function codexSessionExists(codexHome: string, threadId: string): boolean {
-  const walk = (dir: string): boolean => {
-    if (!existsSync(dir)) return false;
-    return readdirSync(dir, { withFileTypes: true }).some(entry => entry.isDirectory()
-      ? walk(join(dir, entry.name))
-      : entry.name.startsWith('rollout-') && entry.name.endsWith(`-${threadId}.jsonl`));
+export function codexSessionFiles(codexHome: string, threadId: string): string[] {
+  const walk = (dir: string): string[] => {
+    if (!existsSync(dir)) return [];
+    return readdirSync(dir, { withFileTypes: true }).flatMap(entry => {
+      const path = join(dir, entry.name);
+      if (entry.isDirectory()) return walk(path);
+      const marker = `-${threadId}`;
+      const offset = entry.name.lastIndexOf(marker);
+      const suffix = offset < 0 ? '' : entry.name.slice(offset + marker.length);
+      return entry.name.startsWith('rollout-') && (suffix === '.jsonl' || /^_[0-9a-f-]+\.jsonl$/i.test(suffix)) ? [path] : [];
+    });
   };
-  return walk(join(codexHome, 'sessions'));
+  return walk(join(codexHome, 'sessions')).sort();
+}
+
+export function codexSessionExists(codexHome: string, threadId: string): boolean {
+  return codexSessionFiles(codexHome, threadId).length > 0;
 }
 
 /** 审批策略：无人值守 never（不会来问），接管的人开的轮 on-request（越过沙箱时问人） */
@@ -139,6 +148,9 @@ export function codexApprovalLine(request: Pick<ApprovalRequest, 'id' | 'rpcId' 
 /** 控制目录里的 Codex 会话状态，由 CodexDriver 按日志写出，给补充消息、打断与交还用 */
 export interface CodexState {
   threadId?: string;
+  sessionPath?: string;
+  /** 本次尝试真正取得线程的时间；重放日志时保留，失败的 resume 不产生此边界。 */
+  acquiredAt?: string;
   /** 正在进行的一轮；空闲时没有 */
   turnId?: string;
   /** 已经结束（或被拒绝）的 turn/start 里最大的输入序号：比它新的 turn/start 还在路上 */
@@ -154,8 +166,8 @@ export function readCodexState(controlDir: string): CodexState {
 }
 
 /** 记下任务提示词（只给当前用户）；接着会话时不发提示词，不调用 */
-export function saveCodexPrompt(controlDir: string, text: string): void {
-  writeFileSync(join(controlDir, PROMPT_FILE), JSON.stringify({ text }), { mode: 0o600 });
+export function saveCodexPrompt(controlDir: string, text: string, label?: string): void {
+  writeFileSync(join(controlDir, PROMPT_FILE), JSON.stringify({ text, ...(label ? { label } : {}) }), { mode: 0o600 });
 }
 
 /** inbox 里还在路上的 turn/start：比已结束的都新、没有被拒绝 */
@@ -178,12 +190,12 @@ function policyFor(inbox: AttemptInbox): CodexApprovalPolicy {
  * 两者之间刚好切换（这一轮刚结束 / 刚开始）时 Codex 会拒绝，CodexDriver 换另一种再发一次。
  * @throws 线程还没建立、或空闲且没人接管（输入马上就要关闭）
  */
-export function codexSendText(inbox: AttemptInbox, controlDir: string, text: string, actor: string): number {
+export function codexSendText(inbox: AttemptInbox, controlDir: string, text: string, actor: string, approvalPolicy?: CodexApprovalPolicy, label = text): number {
   const state = readCodexState(controlDir);
   if (!state.threadId) throw new Error('Codex 的会话还没建立好，请稍后再发');
-  if (state.turnId) return inbox.send(seq => codexRequestLine(seq, 'turn/steer', { threadId: state.threadId, expectedTurnId: state.turnId, input: textInput(text) }), { actor, text, method: 'turn/steer' });
+  if (state.turnId) return inbox.send(seq => codexRequestLine(seq, 'turn/steer', { threadId: state.threadId, expectedTurnId: state.turnId, input: textInput(text) }), { actor, text: label, method: 'turn/steer' });
   if (!inbox.takenOver() && !codexBusy(inbox, state)) throw new Error('这次执行已经给出结论或已结束，补充的消息不会再送达');
-  return inbox.send(seq => codexRequestLine(seq, 'turn/start', { threadId: state.threadId, input: textInput(text), approvalPolicy: policyFor(inbox) }), { actor, text, method: 'turn/start' });
+  return inbox.send(seq => codexRequestLine(seq, 'turn/start', { threadId: state.threadId, input: textInput(text), approvalPolicy: approvalPolicy ?? policyFor(inbox) }), { actor, text: label, method: 'turn/start' });
 }
 
 /**
@@ -205,6 +217,7 @@ export function codexInterrupt(inbox: AttemptInbox, controlDir: string, actor: s
  */
 export class CodexDriver {
   private state: CodexState;
+  private readonly previousState: CodexState;
   /** turn/start 的回复给出的轮次 id → 那条 turn/start 的输入序号 */
   private readonly startOf = new Map<string, number>();
   /** 被 Codex 拒绝的 turn/start（回复是错误）：不算在路上 */
@@ -213,7 +226,9 @@ export class CodexDriver {
   readonly fileChanges = new Map<string, string[]>();
   private failure: string | undefined;
 
-  constructor(private readonly inbox: AttemptInbox, private readonly controlDir: string) {
+  constructor(private readonly inbox: AttemptInbox, private readonly controlDir: string,
+    private readonly options: { approvalPolicy?: () => CodexApprovalPolicy } = {}) {
+    this.previousState = readCodexState(controlDir);
     this.state = { settledStartSeq: 0 };
   }
 
@@ -254,7 +269,10 @@ export class CodexDriver {
         this.inbox.close();
         return;
       }
-      this.save({ ...this.state, threadId });
+      const sessionPath = (message.result?.thread as { path?: unknown }).path;
+      const acquiredAt = (this.state.threadId === threadId ? this.state.acquiredAt : undefined)
+        ?? (this.previousState.threadId === threadId ? this.previousState.acquiredAt ?? entry.at : new Date().toISOString());
+      this.save({ ...this.state, threadId, acquiredAt, ...(typeof sessionPath === 'string' ? { sessionPath } : {}) });
       this.sendPrompt(threadId);
       return;
     }
@@ -277,10 +295,10 @@ export class CodexDriver {
   /** 任务提示词作为第一轮；已经发过（重放日志）或没有提示词（接着会话）时不发 */
   private sendPrompt(threadId: string): void {
     if (this.inbox.entries().some(entry => entry.kind === 'prompt') || this.inbox.closed()) return;
-    let prompt: string;
-    try { prompt = (JSON.parse(readFileSync(join(this.controlDir, PROMPT_FILE), 'utf8')) as { text: string }).text; } catch { return; }
-    this.inbox.send(seq => codexRequestLine(seq, 'turn/start', { threadId, input: textInput(prompt), approvalPolicy: 'never' }),
-      { actor: 'core', kind: 'prompt', text: '（任务提示词）', method: 'turn/start' });
+    let prompt: { text: string; label?: string };
+    try { prompt = JSON.parse(readFileSync(join(this.controlDir, PROMPT_FILE), 'utf8')) as typeof prompt; } catch { return; }
+    this.inbox.send(seq => codexRequestLine(seq, 'turn/start', { threadId, input: textInput(prompt.text), approvalPolicy: this.options.approvalPolicy?.() ?? 'never' }),
+      { actor: 'core', kind: 'prompt', text: prompt.label ?? '（任务提示词）', method: 'turn/start' });
   }
 
   /**
@@ -291,10 +309,11 @@ export class CodexDriver {
     if (entry.kind || this.inbox.closed() || !this.state.threadId) return;
     if (this.inbox.entries().some(candidate => candidate.kind === 'retry' && candidate.retryOf === entry.seq)) return;
     const { threadId, turnId } = this.state;
-    const text = entry.text ?? '';
-    const meta = { actor: entry.actor ?? 'core', text, kind: 'retry' as const, retryOf: entry.seq };
+    const blocks = parseRpc(entry.line ?? '{}')?.params?.input;
+    const text = Array.isArray(blocks) ? blocks.filter(block => block?.type === 'text').map(block => String(block.text ?? '')).join('\n') : entry.text ?? '';
+    const meta = { actor: entry.actor ?? 'core', text: entry.text ?? text, kind: 'retry' as const, retryOf: entry.seq };
     if (turnId) this.inbox.send(seq => codexRequestLine(seq, 'turn/steer', { threadId, expectedTurnId: turnId, input: textInput(text) }), { ...meta, method: 'turn/steer' });
-    else if (this.inbox.takenOver()) this.inbox.send(seq => codexRequestLine(seq, 'turn/start', { threadId, input: textInput(text), approvalPolicy: policyFor(this.inbox) }), { ...meta, method: 'turn/start' });
+    else if (this.inbox.takenOver()) this.inbox.send(seq => codexRequestLine(seq, 'turn/start', { threadId, input: textInput(text), approvalPolicy: this.options.approvalPolicy?.() ?? policyFor(this.inbox) }), { ...meta, method: 'turn/start' });
   }
 
   private save(state: CodexState): void {

@@ -11,8 +11,9 @@
  * 本文件的协议消息是 Claude Code 的 stream-json；Codex 走 app-server 的 JSON-RPC，见 codex-live.ts。
  * 原型与核实见 docs/superpowers/specs/2026-11-11-pc07-cli-takeover-verification.md。
  */
-import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
+import type { ClaudePermissionMode } from './permission.js';
 
 /** 容器内控制目录的挂载点 */
 export const CONTROL_MOUNT = '/agent-os/control';
@@ -25,9 +26,35 @@ export const CLAUDE_HOME_MOUNT = '/home/node/.claude';
 
 /** 会话记录是否还在：Claude Code 存在 projects/<工作目录编码>/<会话 id>.jsonl，续接后仍写回原文件 */
 export function claudeSessionExists(claudeHome: string, sessionId: string): boolean {
+  return Boolean(claudeSessionPath(claudeHome, sessionId));
+}
+
+/** Return the persistent JSONL path for a Claude session, if it still exists. */
+export function claudeSessionPath(claudeHome: string, sessionId: string): string | undefined {
   const projects = join(claudeHome, 'projects');
-  if (!existsSync(projects)) return false;
-  return readdirSync(projects).some(dir => existsSync(join(projects, dir, `${sessionId}.jsonl`)));
+  if (!existsSync(projects)) return undefined;
+  return readdirSync(projects).map(dir => join(projects, dir, `${sessionId}.jsonl`)).find(existsSync);
+}
+
+/** Inspect Claude's per-process registry so a terminal `--resume` cannot race a cockpit resume. */
+export function claudeSessionProcesses(claudeHome: string, sessionId: string, worktree: string): Array<{ pid: number; procStart?: string }> {
+  const sessions = join(claudeHome, 'sessions');
+  if (!existsSync(sessions)) return [];
+  let expectedCwd: string;
+  try { expectedCwd = realpathSync(worktree); } catch { return []; }
+  const matches: Array<{ pid: number; procStart?: string }> = [];
+  for (const name of readdirSync(sessions)) {
+    if (!name.endsWith('.json')) continue;
+    try {
+      const entry = JSON.parse(readFileSync(join(sessions, name), 'utf8')) as { pid?: unknown; sessionId?: unknown; cwd?: unknown; procStart?: unknown };
+      if (entry.sessionId !== sessionId || typeof entry.pid !== 'number' || entry.pid <= 0 || typeof entry.cwd !== 'string') continue;
+      let cwd = entry.cwd;
+      try { cwd = realpathSync(cwd); } catch { continue; }
+      if (cwd !== expectedCwd) continue;
+      matches.push({ pid: entry.pid, ...(typeof entry.procStart === 'string' ? { procStart: entry.procStart } : {}) });
+    } catch { /* stale or partially-written registry entries are ignored */ }
+  }
+  return matches;
 }
 
 /** Claude Code stream-json 输入的一条用户消息 */
@@ -40,7 +67,7 @@ export function claudeUserLine(text: string): string {
  * 接管期间切到 default：白名单内照常执行，白名单外的交给核心（--permission-prompt-tool stdio），由接管的人决定。
  * 2026-11-14 在 Worker 镜像里用假模型核实（Claude Code 2.1.314）：切换立即生效，切回 dontAsk 后又直接拒绝，不需要先发 initialize。
  */
-export function claudeModeLine(seq: number, mode: 'dontAsk' | 'default'): string {
+export function claudeModeLine(seq: number, mode: ClaudePermissionMode): string {
   return JSON.stringify({ type: 'control_request', request_id: `mode-${seq}`, request: { subtype: 'set_permission_mode', mode } });
 }
 
@@ -55,6 +82,8 @@ export interface ApprovalRequest {
   rpcId?: string | number;
   method?: string;
   unsupported?: boolean;
+  /** ACP permission choices; kept opaque so the adapter can answer with the original option id. */
+  options?: unknown;
 }
 
 /** 按协议回答一次审批：Claude Code 为 claudeApprovalLine，Codex 为 codex-live.ts 的 codexApprovalLine */
@@ -64,6 +93,8 @@ export type ApprovalResponder = (request: ApprovalRequest, allow: boolean, messa
 export interface InboxEntry {
   seq: number;
   at: string;
+  /** Protocol line persisted in the control directory; omitted from the public input view. */
+  line?: string;
   actor?: string;
   text?: string;
   /** 没有 kind 的是人补充的消息；prompt 是任务提示词，protocol 是握手，retry 是被拒绝后重发的人补充的消息 */
@@ -178,6 +209,13 @@ export class TurnTracker {
   interrupted(): boolean {
     return this.lastInterrupted;
   }
+
+  clone(): TurnTracker {
+    const copy = new TurnTracker(this.signal);
+    copy.pendingInterrupt = this.pendingInterrupt;
+    copy.lastInterrupted = this.lastInterrupted;
+    return copy;
+  }
 }
 
 export class AttemptInbox {
@@ -274,7 +312,7 @@ export class AttemptInbox {
     const request = this.approvals().find(candidate => candidate.id === requestId);
     if (!request) throw new Error('没有这个审批请求');
     if (request.status !== 'pending') throw new Error(`这个请求已经${request.status === 'allowed' ? '允许' : '拒绝'}过了`);
-    return this.send(respond(request, allow, message), { actor, kind: 'approval', requestId, allow });
+    return this.send(respond(request, allow, message), { actor, kind: 'approval', requestId, allow, ...(!allow ? { text: message } : {}) });
   }
 
   /** 请求关闭 CLI 的 stdin：转发进程送完已有输入后才关闭；重复调用无副作用 */

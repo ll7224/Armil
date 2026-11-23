@@ -6,7 +6,9 @@
  * 链接来自外部，只接受 task 一种形式，id 只允许字母、数字与连字符，其余一律忽略。
  */
 import { getCurrent, onOpenUrl } from '@tauri-apps/plugin-deep-link';
+import { getCurrentWindow } from '@tauri-apps/api/window';
 import { inTauri } from './credentials.js';
+import { listenCockpitNotificationActions } from './notifications.js';
 
 /** 工作项 id 的合法字符（核心生成的是 UUID） */
 const WORK_ITEM_ID = /^[A-Za-z0-9-]{1,64}$/;
@@ -32,13 +34,38 @@ export function parseTaskLink(link: string): string | undefined {
  * 不在 Tauri 里（浏览器调试）时什么也不做。
  * @param onTask 收到合法任务链接时的回调，参数为工作项 id
  */
-export async function listenTaskLinks(onTask: (workItemId: string) => void): Promise<void> {
-  if (!inTauri()) return;
+export interface TaskLinkRuntime {
+  available(): boolean;
+  onOpenUrl(handler: (urls: string[]) => void): Promise<unknown>;
+  getCurrent(): Promise<string[] | null>;
+  listenNotificationActions(onTask: (workItemId: string) => void): Promise<unknown>;
+  getCurrentWindow(): { show(): Promise<unknown>; setFocus(): Promise<unknown> };
+}
+
+const defaultTaskLinkRuntime: TaskLinkRuntime = {
+  available: inTauri,
+  onOpenUrl,
+  getCurrent,
+  listenNotificationActions: listenCockpitNotificationActions,
+  getCurrentWindow,
+};
+
+export async function listenTaskLinks(onTask: (workItemId: string) => void, runtime: TaskLinkRuntime = defaultTaskLinkRuntime): Promise<void> {
+  if (!runtime.available()) return;
   const handle = (urls: string[] | null) => {
     // 一次带来多个链接时只定位最后一个
     const id = (urls ?? []).map(parseTaskLink).filter(Boolean).at(-1);
     if (id) onTask(id);
   };
-  await onOpenUrl(handle);
-  handle(await getCurrent());
+  await runtime.onOpenUrl(handle);
+  try {
+    await runtime.listenNotificationActions(id => {
+      const window = runtime.getCurrentWindow();
+      void window.show().then(() => window.setFocus()).catch(() => undefined);
+      onTask(id);
+    });
+  } catch {
+    // Notification clicks are an enhancement; a failed listener must not lose a cold-start deep link.
+  }
+  handle(await runtime.getCurrent());
 }

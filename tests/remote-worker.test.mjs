@@ -324,10 +324,14 @@ test('a log batch the core keeps refusing abandons only that attempt; other atte
   const run = base.run.bind(base);
   // 两个尝试都先输出日志，等两边都有待发的日志再结束：之后的心跳包同时带着两个尝试的批次
   let emitted = 0;
+  let victim;
+  let mixed = 0;
   const runner = { ...base, async run(input) {
     input.onLine({ stream: 'stdout', text: `开始 ${input.name}` });
     emitted++;
     await waitFor(() => emitted >= 2, 'both attempts have logs');
+    input.onLine({ stream: 'stdout', text: `两个尝试均已开始 ${input.name}` });
+    await waitFor(() => mixed >= 1, 'a mixed log packet was refused');
     return run(input);
   } };
   const daemon = h.daemon(credential, runner);
@@ -337,10 +341,13 @@ test('a log batch the core keeps refusing abandons only that attempt; other atte
     try { return await remoteRun(execution); } catch (error) { errors.push({ stageId: execution.stage.id, message: error.message }); throw error; }
   };
   // 核心对受害尝试的日志一律回 400（模拟格式被拒、过大等再发也不会成功的拒收）
-  let victim;
-  let mixed = 0;
   const json = daemon.json.bind(daemon);
   daemon.json = async (method, path, body) => {
+    // Select the victim from an actual mixed packet before any of its logs are
+    // accepted. Selecting after observing runner.runs races a completed upload.
+    if (path.endsWith('/heartbeat') && !victim && body.attempts.length > 1) {
+      victim = body.attempts.find(report => report.lines?.length)?.key;
+    }
     if (path.endsWith('/heartbeat') && victim && body.attempts.some(r => r.key === victim && r.lines?.length)) {
       if (body.attempts.length > 1) mixed++;
       throw new CoreError(400, '请求格式错误：测试拒收');
@@ -351,8 +358,7 @@ test('a log batch the core keeps refusing abandons only that attempt; other atte
   await waitFor(() => h.remote.anyOnline(), 'online');
   const [a, b] = [h.publish({ title: '甲' }), h.publish({ title: '乙' })];
   h.scheduler.start();
-  await waitFor(() => base.runs.length === 2, 'both attempts running on one machine');
-  victim = base.runs[0].name.replace(/^aos-/, '');
+  await waitFor(() => mixed >= 1, 'a mixed log packet was refused');
   const victimItem = [a, b].find(item => develop(h.store, item).id === victim.replace(/-a1$/, ''));
   const otherItem = victimItem === a ? b : a;
 

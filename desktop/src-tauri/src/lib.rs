@@ -8,6 +8,15 @@
 const KEYCHAIN_SERVICE: &str = "agent-os.task-center";
 
 mod local_cli;
+mod notifications;
+mod session_terminal;
+
+/// The core has already handed off its processes; only the three supported resume commands are allowed.
+#[tauri::command]
+async fn open_session_terminal(engine: String, worktree: String, session_id: String) -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(move || session_terminal::open(&engine, &worktree, &session_id))
+        .await.map_err(|_| "打开终端已中断，可复制续接命令手动运行。".to_string())?
+}
 
 /// 检测本机 CLI：程序路径与配置文件中的非机密项；不读取凭证的值，也不执行 CLI。
 #[tauri::command]
@@ -51,9 +60,26 @@ async fn keychain_task<T: Send + 'static>(operation: impl FnOnce() -> Result<T, 
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
-    tauri::Builder::default()
+    let builder = tauri::Builder::default()
         .plugin(tauri_plugin_deep_link::init())
-        .invoke_handler(tauri::generate_handler![save_token, load_token, delete_token, detect_local_cli])
+        .setup(|app| {
+            notifications::init(app.handle());
+            Ok(())
+        });
+    #[cfg(not(target_os = "macos"))]
+    let builder = builder.plugin(tauri_plugin_notification::init());
+    builder
+        .invoke_handler(tauri::generate_handler![
+            save_token,
+            load_token,
+            delete_token,
+            detect_local_cli,
+            open_session_terminal,
+            notifications::notification_permission_state,
+            notifications::request_notification_permission,
+            notifications::send_native_notification,
+            notifications::take_pending_notification_task,
+        ])
         .run(tauri::generate_context!())
         .expect("启动 Agent OS 指挥台失败");
 }

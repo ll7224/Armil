@@ -23,6 +23,7 @@ import { DeliveryExecutor } from './delivery.js';
 import { MergeGateExecutor } from './merge-gate.js';
 import { ReleaseGateExecutor } from './release-gate.js';
 import { DockerStageExecutor, readStageLog } from './docker-executor.js';
+import { LocalStageExecutor } from './local-executor.js';
 import { MachineStore } from './machines.js';
 import { SharedCliSlots } from '../cli/shared-slots.js';
 import { PlacedCliExecutor, RemoteStageExecutor } from './remote-executor.js';
@@ -57,6 +58,7 @@ import { readSetupOverlay, setupRevision } from './setup-overrides.js';
 /** 配置文件路径，可用环境变量 TASK_CENTER_CONFIG 覆盖 */
 const configPath = process.env.TASK_CENTER_CONFIG ?? 'config/task-center.json';
 const config = await loadTaskCenterConfig(configPath);
+const nativeLocal = config.executor === 'local';
 const modelEnv = modelEnvironment(config);
 const configAtStart = setupRevision(configPath, readSetupOverlay(config.dataDir));
 
@@ -88,7 +90,7 @@ const proxyOrigin = `http://${config.modelProxy.host}:${config.modelProxy.port}`
  * Agent 池与执行器：direct 引擎经代理直连模型 API；CLI 引擎按配置在 Docker Worker 中运行，或用模拟执行器。
  * Docker 不可用时 CLI 类阶段停在就绪并展示原因，绝不退回宿主机直接执行；每分钟重新自检一次。
  */
-const agents = new AgentRegistry(config.agents, config.projects, config.connections, modelEnv);
+const agents = new AgentRegistry(config.agents, config.projects, config.connections, modelEnv, nativeLocal);
 const docker = new DockerCli();
 let dockerUnavailable: string | undefined;
 /** 远端机器（D24）：配置了 Worker 入口且使用 Docker 执行器时启用；在下方准备好工作区后创建 */
@@ -117,7 +119,7 @@ const gitlabTokenAlerts = new GitLabTokenAlerts({
 });
 /** 没有本机仓库路径的项目由核心自动克隆，每次同步镜像前先从远端拉取 */
 const sources = new ManagedSources(config.projects, codeHost);
-for (const project of sources.managed) {
+for (const project of nativeLocal ? [] : sources.managed) {
   // 启动时先拉一次，尽早暴露 App 权限或分支问题；失败不影响启动，执行前会再次同步
   sources.refresh(project.id).then(
     () => console.log(`[task-center] 项目 ${project.id} 的仓库已同步到 ${project.workspaceDir}`),
@@ -132,7 +134,18 @@ remote = config.executor === 'docker' && config.workerEntry
 if (remote) remote.localCliReady = !dockerUnavailable;
 const localCli = config.executor === 'docker'
   ? new DockerStageExecutor({ dataDir: config.dataDir, worker: config.worker, docker, workspaces })
-  : createMockExecutor();
+  : nativeLocal ? new LocalStageExecutor({ dataDir: config.dataDir, worktreeDir: config.local.worktreeDir, command: config.local.claudeCommand, agyCommand: config.local.agyCommand, codexCommand: config.local.codexCommand })
+    : createMockExecutor();
+// 核心启动前清理不再对应活动会话的本机 relay。活动会话留给 scheduler
+// 通过 inspectInterrupted 核对，避免启动阶段和接回阶段同时操作同一进程。
+if (localCli instanceof LocalStageExecutor) {
+  try {
+    const cleaned = await localCli.reconcileOrphans(store);
+    if (cleaned > 0) console.log(`[task-center] 已清理 ${cleaned} 个本机驾驶舱孤儿会话`);
+  } catch (error) {
+    console.error(`[task-center] 本机驾驶舱孤儿会话扫描失败：${(error as Error).message}`);
+  }
+}
 /** CLI 阶段：调度器指派了远端机器就交给远端执行器，否则在本机的 Docker Worker 中执行 */
 const cliExecutor = remote ? new PlacedCliExecutor(localCli, remote) : localCli;
 /** 核心内置步骤：交付（推送与草稿 PR）、CI / 预览核对、合并门禁、发布门禁与核验 */
@@ -149,7 +162,7 @@ if (config.agents.length === 0) console.warn('[task-center] 未配置任何 Agen
 /**
  * 与同机旧飞书进程共享的 CLI 额度（#114）：只在 Docker 执行器下启用（模拟执行器不跑真实 CLI）。
  */
-const cliSlots = config.executor === 'docker' && config.concurrency.sharedCli
+const cliSlots = (config.executor === 'docker' || nativeLocal) && config.concurrency.sharedCli
   ? new SharedCliSlots({ owner: 'task-center', limit: config.concurrency.sharedCli.limit, ...(config.concurrency.sharedCli.dir ? { dir: config.concurrency.sharedCli.dir } : {}) })
   : undefined;
 if (cliSlots) console.log(`[task-center] 与飞书进程共享 CLI 并发额度：上限 ${cliSlots.limit}，目录 ${cliSlots.dir}`);
@@ -160,7 +173,9 @@ const scheduler = new TaskScheduler(store, executor, config.projects, {
   agents,
   // 只有在 Worker 中运行的 CLI 引擎依赖 Docker；direct 与核心内置步骤不受影响
   // 有在线的远端机器时，本机 Docker 不可用也不妨碍 CLI 阶段（会派给远端）
-  engineUnavailable: engine => (engine === 'direct' || engine === 'core' || remote?.anyOnline() ? undefined : dockerUnavailable),
+  engineUnavailable: engine => nativeLocal
+    ? (engine === 'claude-code' || engine === 'agy' || engine === 'codex' || engine === 'core' ? undefined : '本机驾驶舱当前只接入 Claude Code、Codex 与 agy')
+    : (engine === 'direct' || engine === 'core' || remote?.anyOnline() ? undefined : dockerUnavailable),
   ...(remote ? { machines: remote } : {}),
   ...(cliSlots ? { cliSlots } : {}),
   leaseMs: config.leaseMs,
@@ -169,12 +184,12 @@ const scheduler = new TaskScheduler(store, executor, config.projects, {
   externalRuns: () => discussion?.activeRuns ?? [],
   maxStageAttempts: config.maxStageAttempts,
   maxRepairRounds: config.maxRepairRounds,
-  modelAccess: {
+  ...(!nativeLocal ? { modelAccess: {
     registry: modelAccess,
     anthropicBaseUrl: `${proxyOrigin}/anthropic`,
     openaiBaseUrl: `${proxyOrigin}/openai/v1`,
     googleBaseUrl: `${proxyOrigin}/google`,
-  },
+  } } : {}),
   onError: error => console.error('[task-center] 调度失败', error),
 });
 /** Issue 收录：增量同步、经模型代理评分、按来源授权与阈值准入；与阶段调度互不占用并发 */
@@ -225,7 +240,12 @@ const server = createTaskCenterServer({
   corsOrigins: config.listen.corsOrigins,
   readLog: (stage, attempt) => readStageLog(config.dataDir, stage, attempt),
   engineOf: agentId => agents.get(agentId)?.engine,
-  ...(localCli instanceof DockerStageExecutor ? { liveInput: localCli } : {}),
+  ...(localCli instanceof DockerStageExecutor || localCli instanceof LocalStageExecutor ? { liveInput: localCli } : {}),
+  ...(localCli instanceof LocalStageExecutor ? { cockpit: {
+    executor: localCli,
+    projectId: config.local.projectId ?? config.projects[0].id,
+    agents: config.agents.filter(agent => (agent.engine === 'claude-code' || agent.engine === 'agy' || agent.engine === 'codex') && agents.eligible('develop', config.local.projectId ?? config.projects[0].id).some(candidate => candidate.id === agent.id)),
+  } } : {}),
   ...(remote ? { machines: { store: machines, remote, entryUrl: workerEntryUrl(config.workerEntry!), onRevoke: id => workerEntry?.dropMachine(id) } } : {}),
 }, config.listen.tls);
 /** Worker 入口：远端机器的守护进程只连这个端口（D24） */
@@ -234,7 +254,7 @@ const workerEntry = remote && config.workerEntry ? createWorkerEntryServer({
   onError: error => console.error('[worker-entry] 请求处理失败', error),
 }, config.workerEntry.tls) : undefined;
 if (config.workerEntry && !remote) console.warn('[task-center] 已配置 Worker 入口，但执行器不是 docker，不接受远端机器');
-const proxy = createModelProxyServer({
+const proxy = nativeLocal ? undefined : createModelProxyServer({
   config,
   ledger,
   access: modelAccess,
@@ -250,7 +270,7 @@ const proxy = createModelProxyServer({
   },
 });
 /** 依赖代理：Worker 的唯一出站通道，拒绝白名单外的域名并产生越界请求 */
-const egress = createEgressProxyServer({
+const egress = nativeLocal ? undefined : createEgressProxyServer({
   store,
   access: modelAccess,
   projects: config.projects,
@@ -259,10 +279,10 @@ const egress = createEgressProxyServer({
     if (context.stageId) scheduler.pauseStage(context.stageId, reason);
   },
 });
-egress.listen(config.egressProxy.port, config.egressProxy.host, () => {
+egress?.listen(config.egressProxy.port, config.egressProxy.host, () => {
   console.log(`[task-center] 依赖代理已启动 http://${config.egressProxy.host}:${config.egressProxy.port}`);
 });
-proxy.listen(config.modelProxy.port, config.modelProxy.host, () => {
+proxy?.listen(config.modelProxy.port, config.modelProxy.host, () => {
   console.log(`[task-center] 模型代理已启动 ${proxyOrigin}（价格表 ${config.pricing.length} 项）`);
 });
 
@@ -275,10 +295,10 @@ server.listen(config.listen.port, config.listen.host, () => {
   const scheme = config.listen.tls ? 'https' : 'http';
   console.log(`[task-center] 已启动 ${scheme}://${config.listen.host}:${config.listen.port}（项目 ${config.projects.length} 个，Agent ${config.agents.length} 个，全局并发 ${config.concurrency.global}，执行器 ${config.executor}）`);
 });
-coordination.start();
-policies.start();
+if (!nativeLocal) coordination.start();
+if (!nativeLocal) policies.start();
 scheduler.start();
-intake.start();
+if (!nativeLocal) intake.start();
 retention.start();
 notifier?.start();
 if (config.projects.some(project => project.repository?.platform === 'gitlab')) gitlabTokenAlerts.start();
@@ -339,10 +359,10 @@ async function shutdown(signal: string): Promise<void> {
   await discussion?.stop();
   await connectionDiagnostics.stop();
   server.closeAllConnections();
-  proxy.close();
-  proxy.closeAllConnections();
-  egress.close();
-  egress.closeAllConnections();
+  proxy?.close();
+  proxy?.closeAllConnections();
+  egress?.close();
+  egress?.closeAllConnections();
   workerEntry?.close();
   workerEntry?.closeAllConnections();
   await scheduler.stop();

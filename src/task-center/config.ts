@@ -5,9 +5,12 @@
  * 凭证不写在这里：模型 API Key 只通过 apiKeyEnv 引用 .env 中的环境变量名。
  */
 import { readFile } from 'node:fs/promises';
+import { existsSync } from 'node:fs';
 import { join, resolve } from 'node:path';
+import { homedir } from 'node:os';
 import { z } from 'zod';
 import { managedGitlabTokenEnv, managedKeyEnv, mergeSetupOverlay, readSetupOverlay } from './setup-overrides.js';
+import { COCKPIT_PERMISSION_MODES, normalizePermissionMode, permissionModesForEngine } from './permission.js';
 
 /** 模型厂商标识：决定代理使用哪种协议（Anthropic Messages / OpenAI Responses / Gemini generateContent）转发与计量 */
 export const MODEL_PROVIDERS = ['anthropic', 'openai', 'google'] as const;
@@ -268,7 +271,7 @@ export type ModelConnection = z.infer<typeof ModelConnectionSchema>;
  * - direct：不启动 CLI，由核心直接调用模型 API（分类、评分等不改代码的 Agent），可选任意厂商
  * - core：核心内置的确定性步骤（如交付检查与推送），不调用模型，只供内置 Agent 使用，不能写在配置里
  */
-export const AGENT_ENGINES = ['claude-code', 'codex', 'gemini-cli', 'direct', 'core'] as const;
+export const AGENT_ENGINES = ['claude-code', 'codex', 'gemini-cli', 'agy', 'direct', 'core'] as const;
 export type AgentEngine = (typeof AGENT_ENGINES)[number];
 
 /** CLI 引擎与其唯一允许的模型厂商 */
@@ -276,6 +279,7 @@ export const NATIVE_ENGINE_PROVIDER: Record<Exclude<AgentEngine, 'direct' | 'cor
   'claude-code': 'anthropic',
   codex: 'openai',
   'gemini-cli': 'google',
+  agy: 'google',
 };
 
 /** 支持固定小模型的引擎：CLI 会在后台用小模型做摘要、纠错等，固定后不会请求供应商未启用的内置默认模型 */
@@ -283,6 +287,11 @@ export const SMALL_MODEL_ENGINES = new Set<AgentEngine>(['claude-code', 'gemini-
 
 /** direct 引擎（核心直连）目前可用的厂商：核心只集成了 Anthropic 与 OpenAI 的官方 SDK */
 export const DIRECT_PROVIDERS = new Set<ModelProvider>(['anthropic', 'openai']);
+
+function defaultAgyCommand(): string[] {
+  const magpie = ['/Applications/magpie.app/Contents/MacOS/magpie', 'agy', 'run', 'acp'];
+  return existsSync(magpie[0]) ? magpie : ['agy', 'acp'];
+}
 
 /** 只能由 direct 引擎执行的能力：这些阶段不需要、也不允许启动能改代码的 CLI */
 export const DIRECT_ONLY_CAPABILITIES = new Set(['classify', 'score', 'coordinate']);
@@ -298,6 +307,8 @@ const AgentSchema = z.object({
   /** 能执行的阶段能力，对应模板阶段的 capability，例如 develop、test、classify */
   capabilities: z.array(z.string().min(1)).min(1),
   engine: z.enum(AGENT_ENGINES),
+  /** 本机驾驶舱的引擎权限默认模式；可按工作项覆盖。工厂沿用执行器自己的策略。 */
+  permissionMode: z.enum(COCKPIT_PERMISSION_MODES).default('auto'),
   provider: z.enum(MODEL_PROVIDERS),
   /** 引用独立连接；缺省保持原有项目 × 厂商上游规则 */
   connectionId: z.string().min(1).optional(),
@@ -417,7 +428,16 @@ const TaskCenterConfigSchema = z.object({
   /** 数据库与备份所在目录 */
   dataDir: z.string().default('data/task-center'),
   /** CLI 类阶段的执行器：mock 回放固定事件流（不调用模型）；docker 在隔离容器中运行真实 CLI */
-  executor: z.enum(['mock', 'docker']).default('mock'),
+  executor: z.enum(['mock', 'docker', 'local']).default('mock'),
+  /** 驾驶舱：可信本机仓库，CLI 使用用户自己的登录与配置，不经过模型代理。 */
+  local: z.object({
+    projectId: z.string().min(1).optional(),
+    worktreeDir: z.string().min(1).default(join(homedir(), '.agent-os', 'worktrees')),
+    claudeCommand: z.array(z.string().min(1)).min(1).default(['claude']),
+    codexCommand: z.array(z.string().min(1)).min(1).default(['codex', 'app-server']),
+    /** agy ACP 的本机启动命令；有 Magpie 时可以显式配置为其包装命令。 */
+    agyCommand: z.array(z.string().min(1)).min(1).default(defaultAgyCommand),
+  }).default({}),
   /** docker 执行器的 Worker 设置 */
   worker: z.object({
     /** Worker 镜像，用 pnpm center:worker-image 构建 */
@@ -509,6 +529,11 @@ const TaskCenterConfigSchema = z.object({
   agents: z.array(AgentSchema).default([]),
 }).superRefine((config, ctx) => {
   const projectsById = new Map(config.projects.map(project => [project.id, project]));
+  if (config.executor === 'local') {
+    const project = config.local.projectId ? projectsById.get(config.local.projectId) : config.projects.length === 1 ? config.projects[0] : undefined;
+    if (!project) ctx.addIssue({ code: 'custom', path: ['local', 'projectId'], message: '本机执行须指定 local.projectId（只有一个项目时可省略）' });
+    else if (!project.workspaceDir) ctx.addIssue({ code: 'custom', path: ['projects', config.projects.indexOf(project), 'workspaceDir'], message: '本机执行需要已有的本机可信仓库，不自动克隆' });
+  }
   const connections = new Map<string, ModelConnection>();
   for (const [index, connection] of config.connections.entries()) {
     if (connections.has(connection.id)) ctx.addIssue({ code: 'custom', path: ['connections', index, 'id'], message: `连接 id 重复: ${connection.id}` });
@@ -530,6 +555,13 @@ const TaskCenterConfigSchema = z.object({
     if (agent.engine === 'core') {
       ctx.addIssue({ code: 'custom', path: at('engine'), message: `Agent ${agent.id} 不能使用 core 引擎：它只供核心内置步骤使用` });
       continue;
+    }
+    if (agent.engine === 'agy' && config.executor !== 'local') {
+      ctx.addIssue({ code: 'custom', path: at('engine'), message: `Agent ${agent.id} 的 agy 引擎目前只支持 executor: local` });
+    }
+    const supportedModes = permissionModesForEngine(agent.engine);
+    if (!supportedModes.includes(agent.permissionMode) && !(['agy', 'codex'].includes(agent.engine) && agent.permissionMode === 'auto')) {
+      ctx.addIssue({ code: 'custom', path: at('permissionMode'), message: `Agent ${agent.id} 的权限模式不适用于 ${agent.engine} 引擎` });
     }
     for (const capability of agent.capabilities) {
       if (CORE_CAPABILITIES.has(capability)) {
@@ -563,7 +595,7 @@ const TaskCenterConfigSchema = z.object({
       const project = projectsById.get(projectId);
       if (!project) {
         ctx.addIssue({ code: 'custom', path: at('projects'), message: `Agent ${agent.id} 引用了不存在的项目 ${projectId}` });
-      } else if (!agent.connectionId && !project.models[agent.provider]) {
+      } else if (!agent.connectionId && !project.models[agent.provider] && !(config.executor === 'local' && agent.engine !== 'direct')) {
         ctx.addIssue({ code: 'custom', path: at('projects'), message: `项目 ${projectId} 未配置 ${agent.provider} 上游，Agent ${agent.id} 无法参与` });
       }
     }
@@ -662,7 +694,9 @@ export function parseTaskCenterConfig(input: unknown, baseDir: string): TaskCent
   const dataDir = resolve(baseDir, config.dataDir);
   return {
     ...config,
+    agents: config.agents.map(agent => ({ ...agent, permissionMode: normalizePermissionMode(agent.engine, agent.permissionMode) })),
     dataDir,
+    local: { ...config.local, worktreeDir: resolve(baseDir, config.local.worktreeDir) },
     listen: config.listen.tls
       ? { ...config.listen, tls: { certPath: resolve(baseDir, config.listen.tls.certPath), keyPath: resolve(baseDir, config.listen.tls.keyPath) } }
       : config.listen,

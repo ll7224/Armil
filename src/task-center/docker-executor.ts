@@ -486,10 +486,10 @@ export class DockerStageExecutor implements StageExecutor {
    * 回答一次审批（PC-07 第三片）：允许只放行这一次，拒绝时把说明交给 Agent。只在接管期间、请求还没回答时可用。
    * @returns 这条回答的输入序号与被回答的请求
    */
-  async decide(stage: StageTask, requestId: string, allow: boolean, actor: string): Promise<{ seq: number; request: ApprovalView }> {
+  async decide(stage: StageTask, requestId: string, allow: boolean, actor: string, message?: string): Promise<{ seq: number; request: ApprovalView }> {
     const { inbox, record } = await this.openLive(stage);
     if (!inbox.takenOver()) throw new Error('只有接管之后才能审批');
-    const seq = inbox.answer(requestId, allow, actor, PERSON_DENIED, responderFor(record.engine));
+    const seq = inbox.answer(requestId, allow, actor, message?.trim() || PERSON_DENIED, responderFor(record.engine));
     const request = (await this.liveState(stage)).approvals.find(candidate => candidate.id === requestId)!;
     return { seq, request };
   }

@@ -1,7 +1,7 @@
 /**
  * 偃师桌面端入口
  *
- * 有保存的令牌就直接进入主界面，否则显示连接画面；令牌失效或用户断开后回到连接画面。
+ * 有保存的令牌就进入驾驶舱（旧核心保留大厅），否则显示连接画面；令牌失效或用户断开后回到连接画面。
  * 从飞书通知的 agent-os://task/<id> 打开时，主界面就绪后定位到该任务；还没连上核心时，连上后再定位。
  * 关闭窗口只是退出桌面端，核心是独立进程，不受影响。
  */
@@ -9,32 +9,63 @@ import { CoreClient } from './api.js';
 import { loadToken, savedCoreUrl } from './credentials.js';
 import { listenTaskLinks } from './deep-link.js';
 import { App } from './ui/app.js';
+import { CockpitApp } from './ui/cockpit.js';
 import { renderConnect } from './ui/connect.js';
+import { CockpitNotificationTracker } from './notifications.js';
+import './cockpit.css';
 
 const root = document.querySelector<HTMLDivElement>('#app')!;
 
 /** 深链接要打开的工作项：主界面还没就绪时先记下 */
 let pendingTask: string | undefined;
-let app: App | undefined;
+let app: App | CockpitApp | undefined;
+let openGeneration = 0;
 
 function openApp(client: CoreClient): void {
+  const generation = ++openGeneration;
+  const notificationTracker = new CockpitNotificationTracker(client.baseUrl);
   app?.stop();
+  app = undefined;
   const mount = document.createElement('div');
   mount.className = 'app-mount';
   root.replaceChildren(mount);
-  const current = new App(client, mount, message => {
-    if (app !== current) return;
+  let navigation = 0;
+  let hasCockpit = true;
+  const signOut = (message?: string) => {
+    if (openGeneration !== generation) return;
+    app?.stop();
     app = undefined;
+    openGeneration++;
     renderConnect(root, openApp, message);
-  });
-  app = current;
-  void current.start().then(() => {
+  };
+  const ready = (current: App | CockpitApp, id?: string) => {
     if (app !== current) return;
-    if (pendingTask) {
-      app?.focusTask(pendingTask);
-      pendingTask = undefined;
+    const focus = id ?? pendingTask; pendingTask = undefined;
+    if (focus) current.focusTask(focus);
+  };
+  const factory = (id?: string) => {
+    navigation++; app?.stop(); mount.replaceChildren();
+    const current = new App(client, mount, signOut, hasCockpit ? () => { void cockpit(); } : undefined);
+    app = current; void current.start().then(() => ready(current, id));
+  };
+  const cockpit = async () => {
+    const nav = ++navigation;
+    app?.stop(); app = undefined;
+    mount.innerHTML = '<main class="connect-room"><p role="status">正在读取驾驶舱…</p></main>';
+    try {
+      const data = await client.cockpit(undefined, { history: 'summary', limit: 10 });
+      if (generation !== openGeneration || nav !== navigation) return;
+      hasCockpit = true;
+      const current = new CockpitApp(client, mount, signOut, factory, data, undefined, notificationTracker);
+      app = current; await current.start(); ready(current);
+    } catch (error) {
+      if (generation !== openGeneration || nav !== navigation) return;
+      // 旧核心没有驾驶舱接口时保留原大厅入口；网络或鉴权错误直接呈现。
+      if ((error as { status?: number }).status === 404) { hasCockpit = false; factory(); }
+      else signOut(`无法读取驾驶舱：${(error as Error).message}`);
     }
-  });
+  };
+  void cockpit();
 }
 
 async function boot(): Promise<void> {

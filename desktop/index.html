@@ -9,11 +9,14 @@
   </head>
   <body>
     <!--
-      THESIS: 一个大厅回答「谁在做、卡在哪、等了多久、哪些事等你」：任务按阶段排成行，同类待办合成一行，总管常驻右侧；点任何东西都从右侧滑出详情，不跳页。拒绝普通 SaaS 后台的卡片网格、花哨装饰与铁路术语。
-      OWN-WORLD: 亮为白天的图纸（#fafbf9 / #f2f4f1 / #e8ece8），暗为夜间的晒图深蓝（#0c2236 / #112b42 / #081a2a）；一种墨，四种语义色：进行中信号蓝 #1f5fae、等你处理红 #cf2f24（只给人的决定）、经过的阶段墨色、已完成淡灰 #8a9399。
+      THESIS: 驾驶舱把本机 Agent 会话排成收件箱，先看谁在等你，再按轮读过程和结论。原大厅、总管与设置保留在「工厂」。不做卡片网格或装饰性仪表盘。
+      OWN-WORLD: 亮为白天的图纸（#fafbf9 / #f2f4f1 / #e8ece8），暗为石墨炭夜（#111214 / #18191c / #222428）；一种墨，四种语义色：进行中信号蓝 #1f5fae、等你处理红 #cf2f24（只给人的决定）、经过的阶段墨色、已完成淡灰 #8a9399。
       TYPE: 数字与编号 Barlow Semi Condensed，品牌、章节与阶段名 Noto Serif SC 子集，正文系统字体，命令与路径系统等宽；字号 12 / 13.5 / 17 / 22。
-      STORY: 打开即见进度与等你处理；「合并这 N 个」逐个批准，哪个变了只拒它；点编号滑出任务详情，在底部的决定区作答，Esc 回到大厅。
-      SOURCE: docs/superpowers/specs/2026-11-12-lobby-design.md 与 docs/superpowers/specs/assets/2026-11-12-lobby-prototype.html
+      STORY: 新建会话、处理提问与审批、读结论后验收；运行中的过程展开，完成后折起，结论始终完整。
+      FIRST VIEWPORT: 顶栏下面是 300px 会话收件箱和右侧阅读区；没有选中会话时，阅读区直接是 Agent 与目标表单，主操作是「开始会话」。
+      FORM: 已确认的 2026-11-20 驾驶舱线框，代码落地；继承图纸大厅视觉，不重新选择视觉方向。
+      SOURCE: docs/superpowers/specs/2026-11-20-cockpit-design.md；工厂沿用 2026-11-12-lobby-design.md。
+      FINISH: unreviewed and undocumented is unfinished; this build ends with the finish review, the verdict, DESIGN.md, and every shipping raster carrying its provenance
     -->
     <div id="app"></div>
     <script type="module" src="/src/main.ts"></script>

@@ -1128,6 +1128,172 @@ export const MIGRATIONS: ReadonlyArray<{ version: number; sql: string }> = [
       ALTER TABLE stage_tasks ADD COLUMN resume_request_by TEXT;
       ALTER TABLE stage_tasks ADD COLUMN resumed_from INTEGER;
   ` },
+  // 驾驶舱本机会话：新建时选择并固定该工作项的有效 Claude 权限模式；旧工作项保持 NULL。
+  { version: 44, sql: `ALTER TABLE work_items ADD COLUMN permission_mode TEXT CHECK (permission_mode IS NULL OR permission_mode IN ('auto', 'default', 'dontAsk'));` },
+  // 驾驶舱介入统计：以可幂等来源键记录人实际做过的事，与完整事件流分开查询。
+  { version: 45, sql: `
+      CREATE TABLE interventions (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        source_key TEXT NOT NULL UNIQUE,
+        project_id TEXT NOT NULL,
+        work_item_id TEXT NOT NULL REFERENCES work_items(id),
+        stage_id TEXT REFERENCES stage_tasks(id),
+        attempt INTEGER,
+        agent_id TEXT,
+        category TEXT NOT NULL CHECK (category IN ('called', 'proactive', 'acceptance', 'handoff', 'escape')),
+        subtype TEXT NOT NULL,
+        permission_mode TEXT CHECK (permission_mode IS NULL OR permission_mode IN ('auto', 'default', 'dontAsk')),
+        actor TEXT NOT NULL,
+        reason TEXT,
+        created_at TEXT NOT NULL
+      );
+      CREATE INDEX interventions_project_time ON interventions(project_id, created_at);
+      CREATE INDEX interventions_work_item ON interventions(work_item_id, created_at);
+  ` },
+  // 介入分类可手动更正：保留原记录，新增一条 supersedes 记录作为当前有效分类。
+  { version: 46, sql: `
+      ALTER TABLE interventions ADD COLUMN supersedes_id INTEGER REFERENCES interventions(id);
+      CREATE INDEX interventions_supersedes ON interventions(supersedes_id);
+  ` },
+  // 驾驶舱接入 agy：权限模式由引擎决定，扩展旧 Claude-only CHECK 约束；数据列保持兼容。
+  { version: 47, sql: `
+      CREATE TABLE work_items_v47 (
+        id TEXT PRIMARY KEY,
+        project_id TEXT NOT NULL,
+        template TEXT NOT NULL,
+        title TEXT NOT NULL,
+        goal TEXT NOT NULL,
+        background TEXT,
+        status TEXT NOT NULL CHECK (status IN ('pending', 'running', 'needs_attention', 'completed', 'failed')),
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL,
+        classification TEXT,
+        pull_request TEXT,
+        repair_rounds INTEGER NOT NULL DEFAULT 0,
+        rework_feedback TEXT,
+        approved_plan_id TEXT,
+        source TEXT,
+        source_updated_at TEXT,
+        ended_at TEXT,
+        stopped_at TEXT,
+        stop_reason TEXT,
+        project_plan_id TEXT REFERENCES project_plans(id),
+        dependencies TEXT,
+        requested_agents TEXT,
+        published_by TEXT,
+        archived_at TEXT,
+        input_revision INTEGER NOT NULL DEFAULT 1,
+        control_version INTEGER NOT NULL DEFAULT 1,
+        paused_by_instruction TEXT,
+        correction_count INTEGER NOT NULL DEFAULT 0,
+        corrects_work_item_id TEXT,
+        machine_id TEXT,
+        permission_mode TEXT CHECK (permission_mode IS NULL OR permission_mode IN ('auto', 'default', 'dontAsk', 'accept-edits', 'plan'))
+      );
+      INSERT INTO work_items_v47 SELECT id, project_id, template, title, goal, background, status, created_at, updated_at,
+        classification, pull_request, repair_rounds, rework_feedback, approved_plan_id, source, source_updated_at,
+        ended_at, stopped_at, stop_reason, project_plan_id, dependencies, requested_agents, published_by, archived_at,
+        input_revision, control_version, paused_by_instruction, correction_count, corrects_work_item_id, machine_id, permission_mode
+        FROM work_items;
+      DROP TABLE work_items;
+      ALTER TABLE work_items_v47 RENAME TO work_items;
+      CREATE INDEX work_items_project ON work_items (project_id, created_at);
+
+      CREATE TABLE interventions_v47 (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        source_key TEXT NOT NULL UNIQUE,
+        project_id TEXT NOT NULL,
+        work_item_id TEXT NOT NULL REFERENCES work_items(id),
+        stage_id TEXT REFERENCES stage_tasks(id),
+        attempt INTEGER,
+        agent_id TEXT,
+        category TEXT NOT NULL CHECK (category IN ('called', 'proactive', 'acceptance', 'handoff', 'escape')),
+        subtype TEXT NOT NULL,
+        permission_mode TEXT CHECK (permission_mode IS NULL OR permission_mode IN ('auto', 'default', 'dontAsk', 'accept-edits', 'plan')),
+        actor TEXT NOT NULL,
+        reason TEXT,
+        created_at TEXT NOT NULL,
+        supersedes_id INTEGER REFERENCES interventions_v47(id)
+      );
+      INSERT INTO interventions_v47 SELECT id, source_key, project_id, work_item_id, stage_id, attempt, agent_id, category, subtype, permission_mode, actor, reason, created_at, supersedes_id FROM interventions;
+      DROP TABLE interventions;
+      ALTER TABLE interventions_v47 RENAME TO interventions;
+      CREATE INDEX interventions_project_time ON interventions(project_id, created_at);
+      CREATE INDEX interventions_work_item ON interventions(work_item_id, created_at);
+      CREATE INDEX interventions_supersedes ON interventions(supersedes_id);
+  ` },
+  // Codex 本机会话使用原生审批策略；只追加迁移，保留已有介入更正链与外键。
+  { version: 48, sql: `
+      CREATE TABLE work_items_v48 (
+        id TEXT PRIMARY KEY,
+        project_id TEXT NOT NULL,
+        template TEXT NOT NULL,
+        title TEXT NOT NULL,
+        goal TEXT NOT NULL,
+        background TEXT,
+        status TEXT NOT NULL CHECK (status IN ('pending', 'running', 'needs_attention', 'completed', 'failed')),
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL,
+        classification TEXT,
+        pull_request TEXT,
+        repair_rounds INTEGER NOT NULL DEFAULT 0,
+        rework_feedback TEXT,
+        approved_plan_id TEXT,
+        source TEXT,
+        source_updated_at TEXT,
+        ended_at TEXT,
+        stopped_at TEXT,
+        stop_reason TEXT,
+        project_plan_id TEXT REFERENCES project_plans(id),
+        dependencies TEXT,
+        requested_agents TEXT,
+        published_by TEXT,
+        archived_at TEXT,
+        input_revision INTEGER NOT NULL DEFAULT 1,
+        control_version INTEGER NOT NULL DEFAULT 1,
+        paused_by_instruction TEXT,
+        correction_count INTEGER NOT NULL DEFAULT 0,
+        corrects_work_item_id TEXT,
+        machine_id TEXT,
+        permission_mode TEXT CHECK (permission_mode IS NULL OR permission_mode IN ('auto', 'default', 'dontAsk', 'accept-edits', 'plan', 'on-request', 'never'))
+      );
+      INSERT INTO work_items_v48 SELECT id, project_id, template, title, goal, background, status, created_at, updated_at,
+        classification, pull_request, repair_rounds, rework_feedback, approved_plan_id, source, source_updated_at,
+        ended_at, stopped_at, stop_reason, project_plan_id, dependencies, requested_agents, published_by, archived_at,
+        input_revision, control_version, paused_by_instruction, correction_count, corrects_work_item_id, machine_id, permission_mode
+        FROM work_items;
+      DROP TABLE work_items;
+      ALTER TABLE work_items_v48 RENAME TO work_items;
+      CREATE INDEX work_items_project ON work_items (project_id, created_at);
+
+      CREATE TABLE interventions_v48 (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        source_key TEXT NOT NULL UNIQUE,
+        project_id TEXT NOT NULL,
+        work_item_id TEXT NOT NULL REFERENCES work_items(id),
+        stage_id TEXT REFERENCES stage_tasks(id),
+        attempt INTEGER,
+        agent_id TEXT,
+        category TEXT NOT NULL CHECK (category IN ('called', 'proactive', 'acceptance', 'handoff', 'escape')),
+        subtype TEXT NOT NULL,
+        permission_mode TEXT CHECK (permission_mode IS NULL OR permission_mode IN ('auto', 'default', 'dontAsk', 'accept-edits', 'plan', 'on-request', 'never')),
+        actor TEXT NOT NULL,
+        reason TEXT,
+        created_at TEXT NOT NULL,
+        supersedes_id INTEGER REFERENCES interventions_v48(id)
+      );
+      INSERT INTO interventions_v48 SELECT id, source_key, project_id, work_item_id, stage_id, attempt, agent_id, category, subtype, permission_mode, actor, reason, created_at, supersedes_id FROM interventions;
+      DROP TABLE interventions;
+      ALTER TABLE interventions_v48 RENAME TO interventions;
+      CREATE INDEX interventions_project_time ON interventions(project_id, created_at);
+      CREATE INDEX interventions_work_item ON interventions(work_item_id, created_at);
+      CREATE INDEX interventions_supersedes ON interventions(supersedes_id);
+  ` },
+  { version: 49, sql: `
+      ALTER TABLE work_items ADD COLUMN session_source TEXT;
+      CREATE UNIQUE INDEX work_items_session_handoff_request
+        ON work_items(json_extract(session_source, '$.requestId')) WHERE session_source IS NOT NULL;
+  ` },
 ];
 
 /** 当前代码期望的结构版本 */

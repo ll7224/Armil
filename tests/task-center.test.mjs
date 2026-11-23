@@ -118,6 +118,67 @@ test('migrating a database that already holds data backs it up first', t => {
   backup.close();
 });
 
+test('v47 migration preserves cockpit data and accepts agy permission modes', t => {
+  const path = tempDbPath(t);
+  const legacy = new DatabaseSync(path);
+  for (const migration of MIGRATIONS.filter(item => item.version <= 46)) legacy.exec(migration.sql);
+  legacy.exec(`PRAGMA user_version=46;
+    INSERT INTO work_items(id, project_id, template, title, goal, status, created_at, updated_at, permission_mode)
+      VALUES ('agy-item', 'sandbox-a', 'session', 'agy', 'g', 'pending', '2026-11-21', '2026-11-21', 'default');`);
+  legacy.close();
+  const { db } = openDatabase(path);
+  t.after(() => db.close());
+  assert.equal(db.prepare('PRAGMA user_version').get().user_version, LATEST_SCHEMA_VERSION);
+  db.prepare("UPDATE work_items SET permission_mode='accept-edits' WHERE id='agy-item'").run();
+  db.prepare("INSERT INTO interventions(source_key, project_id, work_item_id, category, subtype, permission_mode, actor, created_at) VALUES ('agy:mode', 'sandbox-a', 'agy-item', 'called', 'approval', 'plan', 'admin', '2026-11-21')").run();
+  assert.equal(db.prepare("SELECT permission_mode FROM interventions WHERE source_key='agy:mode'").get().permission_mode, 'plan');
+  assert.deepEqual(db.prepare('PRAGMA foreign_key_check').all(), []);
+});
+
+test('v48 migration preserves intervention correction chains and accepts Codex policies', t => {
+  const path = tempDbPath(t);
+  const legacy = new DatabaseSync(path);
+  for (const migration of MIGRATIONS.filter(item => item.version <= 47)) legacy.exec(migration.sql);
+  legacy.exec(`PRAGMA user_version=47;
+    INSERT INTO work_items(id, project_id, template, title, goal, status, created_at, updated_at, permission_mode)
+      VALUES ('codex-item', 'sandbox-a', 'session', 'Codex', 'g', 'pending', '2026-11-21', '2026-11-21', 'auto');
+    INSERT INTO interventions(id, source_key, project_id, work_item_id, category, subtype, permission_mode, actor, created_at, supersedes_id)
+      VALUES (41, 'original', 'sandbox-a', 'codex-item', 'called', 'answer', 'auto', 'admin', '2026-11-21', NULL),
+        (42, 'corrected', 'sandbox-a', 'codex-item', 'proactive', 'rework', 'auto', 'admin', '2026-11-21', 41);`);
+  legacy.close();
+  const { db, backupPath } = openDatabase(path); t.after(() => db.close());
+  assert.ok(backupPath && existsSync(backupPath));
+  assert.equal(db.prepare("SELECT supersedes_id FROM interventions WHERE id=42").get().supersedes_id, 41);
+  db.prepare("UPDATE work_items SET permission_mode='on-request' WHERE id='codex-item'").run();
+  const added = db.prepare("INSERT INTO interventions(source_key, project_id, work_item_id, category, subtype, permission_mode, actor, created_at) VALUES ('codex:mode', 'sandbox-a', 'codex-item', 'called', 'approval', 'never', 'admin', '2026-11-21')").run();
+  assert.ok(Number(added.lastInsertRowid) > 42);
+  assert.equal(db.prepare("SELECT permission_mode FROM work_items WHERE id='codex-item'").get().permission_mode, 'on-request');
+  assert.deepEqual(db.prepare('PRAGMA foreign_key_check').all(), []);
+});
+
+test('v49 migration preserves old sessions and persists unique handoff lineage across reopening', t => {
+  const path = tempDbPath(t); const legacy = new DatabaseSync(path);
+  for (const migration of MIGRATIONS.filter(item => item.version <= 48)) legacy.exec(migration.sql);
+  legacy.exec(`PRAGMA user_version=48;
+    INSERT INTO work_items(id, project_id, template, title, goal, status, created_at, updated_at, permission_mode)
+      VALUES ('source', 'sandbox-a', 'session', 'source', 'original goal', 'pending', '2026-11-21', '2026-11-21', 'dontAsk');`);
+  legacy.close();
+  const { db, backupPath } = openDatabase(path);
+  assert.ok(backupPath && existsSync(backupPath));
+  assert.equal(db.prepare("SELECT goal, session_source FROM work_items WHERE id='source'").get().goal, 'original goal');
+  assert.equal(db.prepare("SELECT session_source FROM work_items WHERE id='source'").get().session_source, null);
+  const source = { requestId: 'bd311122-628a-4652-96e7-d393a3b5ff6e', workItemId: 'source', stageId: 'source-stage', attempt: 1, round: 2, controlVersion: 1,
+    agentId: 'claude', tree: 'a'.repeat(40), commit: 'b'.repeat(40), instruction: 'independent review' };
+  const insert = db.prepare("INSERT INTO work_items(id, project_id, template, title, goal, status, created_at, updated_at, session_source) VALUES (?, 'sandbox-a', 'session', 'target', 'context', 'pending', '2026-11-21', '2026-11-21', ?)");
+  insert.run('target', JSON.stringify(source));
+  assert.throws(() => insert.run('duplicate', JSON.stringify(source)), /UNIQUE/);
+  assert.deepEqual(db.prepare('PRAGMA foreign_key_check').all(), []);
+  db.close();
+  const { db: reopened } = openDatabase(path); t.after(() => reopened.close());
+  assert.deepEqual(new TaskStore(reopened).getWorkItem('target').sessionSource, source);
+  assert.equal(new TaskStore(reopened).getWorkItem('source').permissionMode, 'dontAsk');
+});
+
 test('migration refuses to modify a live older schema, and token access cannot migrate it', t => {
   const path = tempDbPath(t);
   const legacy = new DatabaseSync(path);

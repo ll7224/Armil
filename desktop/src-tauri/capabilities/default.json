@@ -1,7 +1,7 @@
 {
   "$schema": "../gen/schemas/desktop-schema.json",
   "identifier": "default",
-  "description": "主窗口只需要核心事件、窗口基础能力与读取 agent-os:// 深链接；钥匙串读写走本应用自定义命令",
+  "description": "主窗口只需要核心事件、窗口基础能力、通知和读取 agent-os:// 深链接；钥匙串读写走本应用自定义命令",
   "windows": ["main"],
-  "permissions": ["core:default", "deep-link:default"]
+  "permissions": ["core:default", "deep-link:default", "notification:default"]
 }
