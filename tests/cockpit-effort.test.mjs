@@ -417,16 +417,20 @@ test('cockpit DOM: slim 2-line header, dual-pill compose bar, and effort slider 
   document.querySelector('[data-effort-popover="new"] [data-effort-pick="max"]').click();
   assert.equal(document.querySelector('[data-effort-toggle="new"] .cockpit-effort-pill-text').textContent, 'max');
 
-  // Switch model to haiku -> max not supported -> falls back to default medium with notice
-  const modelSel = document.querySelector('[data-session-new] select[name="model"]');
-  modelSel.value = 'haiku';
-  modelSel.dispatchEvent(new dom.window.Event('change', { bubbles: true }));
+  // Switch model to haiku via Codex-style popover (also closes effort popover via mutual exclusion)
+  document.querySelector('[data-model-toggle="new"]').click();
+  assert.equal(document.querySelector('[data-model-popover="new"]').hidden, false);
+  assert.equal(document.querySelector('[data-effort-popover="new"]').hidden, true, 'opening model popover closes effort popover');
+  document.querySelector('[data-model-popover="new"] [data-model-pick="haiku"]').click();
+  assert.equal(document.querySelector('[data-model-popover="new"]').hidden, true);
   assert.equal(document.querySelector('[data-effort-toggle="new"] .cockpit-effort-pill-text').textContent, 'medium');
+  document.querySelector('[data-effort-toggle="new"]').click();
   assert.match(document.querySelector('[data-effort-popover="new"]').textContent, /已回落至默认 medium/);
 
   // Switch back to default, select xhigh, and submit
-  modelSel.value = 'default';
-  modelSel.dispatchEvent(new dom.window.Event('change', { bubbles: true }));
+  document.querySelector('[data-model-toggle="new"]').click();
+  document.querySelector('[data-model-popover="new"] [data-model-pick="default"]').click();
+  document.querySelector('[data-effort-toggle="new"]').click();
   document.querySelector('[data-effort-popover="new"] [data-effort-pick="xhigh"]').click();
   document.querySelector('[name="goal"]').value = '用 xhigh 跑一轮';
   document.querySelector('[data-session-new]').dispatchEvent(new dom.window.Event('submit', { bubbles: true, cancelable: true }));
@@ -439,12 +443,26 @@ test('cockpit DOM: slim 2-line header, dual-pill compose bar, and effort slider 
   assert.equal(document.querySelector('.session-meta [data-effort-toggle]'), null);
   assert.match(document.querySelector('.session-meta').textContent, /agent-os\/eff/);
 
-  // In-session effort slider: open, pick low, then reset to default
+  // In-session effort slider: continuous pointer drag tracks sub-stop progress and commits ONCE on pointerup
   document.querySelector('[data-effort-toggle="session"]').click();
   assert.equal(document.querySelector('[data-effort-popover="session"]').hidden, false);
-  document.querySelector('[data-effort-popover="session"] [data-effort-pick="low"]').click();
-  await until(() => calls.some(c => c.path.endsWith('/effort') && c.body.effort === 'low'));
-  await until(() => document.querySelector('[data-effort-toggle="session"] .cockpit-effort-pill-text').textContent === 'low');
+  const track = document.querySelector('[data-effort-track="session"]');
+  track.getBoundingClientRect = () => ({ left: 100, right: 330, width: 230, top: 0, bottom: 30, height: 30, x: 100, y: 0, toJSON: () => ({}) });
+  const effortCallsBefore = calls.filter(c => c.path.endsWith('/effort')).length;
+  const makePointer = (type, clientX) => Object.assign(new dom.window.Event(type, { bubbles: true, cancelable: true }), { button: 0, pointerId: 1, clientX });
+  // Inner range is [115, 315] (200px usable). Start at high (215), drag smoothly to intermediate (140 -> p=0.125) without firing API
+  track.dispatchEvent(makePointer('pointerdown', 215));
+  assert.equal(track.classList.contains('is-dragging'), true);
+  document.dispatchEvent(makePointer('pointermove', 140));
+  assert.equal(track.style.getPropertyValue('--effort-p'), '0.1250');
+  assert.equal(calls.filter(c => c.path.endsWith('/effort')).length, effortCallsBefore, 'no HTTP call during active drag');
+  // Release at low (115) -> snaps to 0.0000 and commits ONCE
+  document.dispatchEvent(makePointer('pointerup', 115));
+  assert.equal(track.classList.contains('is-dragging'), false);
+  assert.equal(track.style.getPropertyValue('--effort-p'), '0.0000');
+  await until(() => calls.filter(c => c.path.endsWith('/effort')).length === effortCallsBefore + 1);
+  assert.equal(calls.at(-1).body.effort, 'low');
+  assert.equal(document.querySelector('[data-effort-toggle="session"] .cockpit-effort-pill-text').textContent, 'low');
 
   document.querySelector('[data-effort-reset="session"]').click();
   await until(() => calls.some(c => c.path.endsWith('/effort') && c.body.effort === 'default'));
@@ -689,6 +707,7 @@ test('Cockpit DOM: interrupted session enables controls and places input-note in
         models: [
           { value: 'default', label: '跟随 CLI 默认', source: 'default', supportedEfforts: ['low', 'high'], defaultEffort: 'high' },
           { value: 'gemini-4-neon', label: 'Gemini 4 Neon', source: 'cli', supportedEfforts: ['low', 'high'], defaultEffort: 'high' },
+          { value: 'gemini-pro-orchestrator-argon', label: 'Orchestrator (Argon)', source: 'cli', supportedEfforts: ['low', 'high'], defaultEffort: 'high' },
           { value: 'claude-sonnet-4-6', label: 'Claude Sonnet 4.6', source: 'cli', supportedEfforts: ['low', 'high'], defaultEffort: 'high' },
         ],
       },
@@ -700,7 +719,7 @@ test('Cockpit DOM: interrupted session enables controls and places input-note in
         stage: { id: 's-int', workItemId: 'w-int', stageKey: 'session', agentId: 'agy', status: 'needs_attention', attempts: 1, updatedAt: at },
         session: {
           stageId: 's-int', attempt: 1, state: 'interrupted', branch: 'agent-os/int', worktree: '/tmp/wt', permissionMode: 'bypassPermissions',
-          model: { requested: 'default', value: 'gemini-4-neon', source: 'acp', switchable: true, options: [{ value: 'gemini-4-neon', label: 'Gemini 4 Neon', source: 'cli' }, { value: 'claude-sonnet-4-6', label: 'Claude Sonnet 4.6', source: 'cli' }] },
+          model: { requested: 'default', value: 'gemini-4-neon', source: 'acp', switchable: true, options: [{ value: 'gemini-4-neon', label: 'Gemini 4 Neon', source: 'cli' }, { value: 'gemini-pro-orchestrator-g1-pro', label: 'Orchestrator (Argon)', source: 'cli' }, { value: 'claude-sonnet-4-6', label: 'Claude Sonnet 4.6', source: 'cli' }] },
           effort: { requested: 'high', value: 'high', supported: ['low', 'high'], defaultEffort: 'high', switchable: true },
           canAccept: false, approvals: [], pendingInputs: [],
           resume: { available: true, reason: '本机会话已中断（退出码 0）' },
@@ -753,25 +772,28 @@ test('Cockpit DOM: interrupted session enables controls and places input-note in
   document.querySelector('button[data-session="w-int"]').click();
   await until(() => document.querySelector('[data-session-model]'));
 
-  const modelSelect = document.querySelector('[data-session-model]');
+  const modelBtn = document.querySelector('[data-session-model]');
   const modeSelect = document.querySelector('[data-session-mode]');
   const effortBtn = document.querySelector('[data-effort-toggle="session"]');
-  assert.equal(modelSelect.disabled, false);
+  assert.equal(modelBtn.disabled, false);
   assert.equal(modeSelect.disabled, false);
   assert.equal(effortBtn.disabled, false);
-  assert.equal(modelSelect.closest('.cockpit-pill-select').classList.contains('is-disabled'), false);
+  assert.equal(modelBtn.classList.contains('is-disabled'), false);
 
   // [data-input-note] must live inside .session-compose-foot, NOT inside .session-actions
   const inputNote = document.querySelector('[data-input-note]');
   assert.ok(inputNote.closest('.session-compose-foot'));
   assert.equal(inputNote.closest('.session-actions'), null);
 
-  // Switch model on interrupted session
-  modelSelect.value = 'claude-sonnet-4-6';
-  modelSelect.dispatchEvent(new dom.window.Event('change', { bubbles: true }));
+  // Switch model on interrupted session via Codex-style model popover (and verify duplicate Orchestrator (Argon) label is deduplicated)
+  modelBtn.click();
+  assert.equal(document.querySelector('[data-model-popover="session"]').hidden, false);
+  const argonOptions = [...document.querySelectorAll('[data-model-popover="session"] [data-model-pick]')].filter(el => el.textContent.includes('Orchestrator (Argon)'));
+  assert.equal(argonOptions.length, 1, 'duplicate runtime vs catalog label should be deduplicated');
+  document.querySelector('[data-model-popover="session"] [data-model-pick="claude-sonnet-4-6"]').click();
   await until(() => calls.some(c => c.path.endsWith('/model') && c.body.model === 'claude-sonnet-4-6'));
 
-  // Select accepted session -> selects are disabled and styled with .is-disabled + tooltip
+  // Select accepted session -> model trigger is disabled with .is-disabled + tooltip
   const acceptedToggle = document.querySelector('[data-ended-drawer] summary');
   if (acceptedToggle) acceptedToggle.click();
   await until(() => document.querySelector('button[data-session="w-acc"]'));
@@ -780,6 +802,6 @@ test('Cockpit DOM: interrupted session enables controls and places input-note in
 
   const accModel = document.querySelector('[data-session-model]');
   assert.equal(accModel.disabled, true);
-  assert.equal(accModel.closest('.cockpit-pill-select').classList.contains('is-disabled'), true);
-  assert.match(accModel.closest('.cockpit-pill-select').title, /已验收结束/);
+  assert.equal(accModel.classList.contains('is-disabled'), true);
+  assert.match(accModel.title, /已验收结束/);
 });
