@@ -151,21 +151,49 @@
 .cockpit-pill-select select { appearance: none; -webkit-appearance: none; border: 0; background: transparent; color: var(--ink); font-size: 12px; font-weight: 600; height: 100%; padding: 0 18px 0 0; cursor: pointer; outline: none; max-width: 170px; }
 .cockpit-pill-select select:focus-visible { outline: none; }
 .cockpit-select-chevron { position: absolute; right: 7px; top: 50%; transform: translateY(-50%); color: var(--ink-3); pointer-events: none; }
-.cockpit-model-control { display: inline-flex; align-items: center; }
+.cockpit-model-control, .cockpit-effort-control { display: inline-flex; align-items: center; }
+.cockpit-pill-static { display: inline-flex; align-items: center; height: 32px; padding: 0 10px; border: 1px solid var(--grid); border-radius: 5px; background: var(--panel); color: var(--ink-3); font-size: 12px; white-space: nowrap; }
+.cockpit-effort-anchor { position: relative; display: inline-flex; align-items: center; }
+.cockpit-pill-btn { position: relative; display: inline-flex; align-items: center; gap: 6px; height: 32px; padding: 0 24px 0 10px; border: 1px solid var(--grid-strong); border-radius: 5px; background: var(--panel); color: var(--ink); font-size: 12px; font-weight: 600; white-space: nowrap; transition: border-color 140ms var(--ease), background-color 140ms var(--ease); }
+.cockpit-pill-btn:hover:not(:disabled) { border-color: var(--ink-3); background: var(--sunk); }
+.cockpit-pill-btn.is-open, .cockpit-pill-btn.is-custom { border-color: var(--run); background: var(--run-soft); }
+.cockpit-effort-popover { position: absolute; left: 0; bottom: calc(100% + 10px); z-index: 25; width: 292px; max-width: calc(100vw - 48px); padding: 12px 14px; border: 1px solid var(--grid-strong); border-radius: 10px; background: var(--field); color: var(--ink); box-shadow: 0 12px 32px var(--scrim); display: grid; gap: 10px; }
+.cockpit-effort-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+.cockpit-effort-head-spacer { width: 26px; flex: none; }
+.cockpit-effort-head-center { text-align: center; min-width: 0; }
+.cockpit-effort-current { font-size: 15px; font-weight: 700; color: var(--run); line-height: 1.2; }
+.cockpit-effort-sub { font-size: 12px; color: var(--ink-3); margin-top: 2px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.cockpit-effort-reset { display: inline-grid; place-items: center; width: 26px; height: 26px; padding: 0; border: 1px solid var(--grid-strong); border-radius: 6px; background: var(--panel); color: var(--ink-2); flex: none; }
+.cockpit-effort-reset:hover:not(:disabled) { background: var(--sunk); color: var(--ink); }
+.cockpit-effort-reset:disabled { border-color: transparent; background: transparent; color: var(--done); opacity: 0.55; }
+.cockpit-effort-track { position: relative; height: 32px; padding: 0 12px; border: 1px solid var(--grid); border-radius: 999px; background: var(--sunk); display: flex; align-items: center; cursor: pointer; user-select: none; }
+.cockpit-effort-fill { position: absolute; left: 0; top: 0; bottom: 0; max-width: 100%; border-radius: 999px; background: var(--run); pointer-events: none; transition: width 160ms var(--ease); }
+.cockpit-effort-dots { position: relative; z-index: 2; width: 100%; display: flex; align-items: center; justify-content: space-between; }
+.cockpit-effort-dot-btn { width: 24px; height: 24px; display: inline-grid; place-items: center; padding: 0; border: 0; background: transparent; }
+.cockpit-effort-dot { width: 6px; height: 6px; border-radius: 50%; background: var(--ink-3); opacity: 0.45; transition: transform 140ms var(--ease), background-color 140ms var(--ease); }
+.cockpit-effort-dot.is-filled { background: var(--on-run); opacity: 0.72; }
+.cockpit-effort-dot.is-current { width: 20px; height: 20px; background: var(--field); border: 2px solid var(--run); box-shadow: 0 1px 4px var(--scrim); opacity: 1; }
+.cockpit-effort-labels { display: flex; justify-content: space-between; gap: 4px; padding: 0 4px; font-size: 12px; color: var(--ink-3); }
+.cockpit-effort-labels button { border: 0; background: transparent; padding: 0; color: inherit; font-size: 12px; }
+.cockpit-effort-labels button.is-current { color: var(--run); font-weight: 700; }
+.cockpit-effort-single { padding: 8px 10px; border-radius: 6px; background: var(--panel); color: var(--ink-3); font-size: 12px; text-align: center; }
+.cockpit-effort-note { font-size: 12px; color: var(--ink-3); text-align: center; }
+.cockpit-effort-error { font-size: 12px; color: var(--stop); font-weight: 600; text-align: center; }
+.session-compose-hints { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 12px; margin-top: 6px; padding: 0 2px; font-size: 12px; }
 .cockpit-custom-model { display: inline-flex; align-items: center; gap: 4px; height: 32px; padding: 0 6px 0 10px; border: 1px solid var(--run); border-radius: 5px; background: var(--panel); color: var(--ink-2); font-size: 12px; }
 .cockpit-custom-model input { width: 140px; border: 0; background: transparent; color: var(--ink); font-size: 12px; font-weight: 500; outline: none; }
 .cockpit-custom-model-inline { height: 24px; padding: 0 4px 0 6px; border-radius: 4px; background: var(--field); }
 .cockpit-custom-model-inline input { width: 120px; }
 .cockpit-custom-model-btn { border: 0; background: transparent; color: var(--ink-2); font-size: 12px; line-height: 1; padding: 2px 4px; border-radius: 3px; cursor: pointer; }
 .cockpit-custom-model-btn:hover { background: var(--sunk); color: var(--ink); }
-.session-model-error { color: var(--ink); font-size: 12px; font-weight: 600; }
+.session-model-error { color: var(--stop); font-size: 12px; font-weight: 600; }
 .cockpit-composer-submit { display: inline-flex; align-items: center; gap: 10px; margin-left: auto; }
 .cockpit-kbd-hint { color: var(--ink-3); font-family: var(--mono); font-size: 12px; user-select: none; }
 .cockpit-send-btn { height: 32px; padding: 0 15px; border-radius: 5px; font-weight: 600; }
 .cockpit-local-note { margin-top: 14px; color: var(--ink-3); font-size: 12px; line-height: 1.5; }
 
-/* 会话阅读区、头部与统一按钮行 */
-.session-head { padding: 16px 24px 13px; border-bottom: 1px solid var(--grid); }
+/* 会话阅读区、极简两行头部与统一按钮行 */
+.session-head { padding: 13px 24px 10px; border-bottom: 1px solid var(--grid); }
 .session-title-row { display: flex; align-items: center; justify-content: space-between; gap: 16px; }
 .session-title-row h1 { font: 650 17px/1.4 var(--ui); overflow-wrap: anywhere; }
 .session-title-row h1 .n { color: var(--ink-3); font-size: 13.5px; font-weight: 500; }
@@ -173,10 +201,10 @@
 .session-head-actions { display: inline-flex; flex-wrap: wrap; align-items: center; justify-content: flex-end; gap: 8px; flex: none; }
 .session-head-actions .btn-line, .session-head-actions .btn-grease { height: 30px; padding: 0 12px; font-size: 12px; border-radius: 5px; }
 .session-escape-options { display: inline-flex; flex-wrap: wrap; align-items: center; gap: 6px; justify-content: flex-end; }
-.session-actions { display: inline-flex; flex-wrap: wrap; align-items: center; justify-content: flex-end; gap: 8px; }
+.session-actions { display: inline-flex; flex-wrap: wrap; align-items: center; justify-content: flex-end; gap: 8px; margin-left: auto; }
 .session-actions > [data-session-handoff] { display: inline-flex; align-items: center; }
 .session-actions .btn-line, .session-actions .btn-ink { height: 32px; padding: 0 13px; border-radius: 5px; }
-.session-meta { display: flex; flex-wrap: wrap; align-items: center; gap: 7px 14px; margin-top: 9px; color: var(--ink-3); font-size: 12px; }
+.session-meta { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 12px; margin-top: 5px; color: var(--ink-3); font-size: 12px; }
 .session-meta code { max-width: 100%; overflow-wrap: anywhere; }
 .session-mode { display: inline-flex; align-items: center; gap: 5px; }
 .session-mode select { height: 24px; padding: 0 6px; border: 1px solid var(--grid-strong); border-radius: 4px; background: var(--field); color: var(--ink-2); font-size: 12px; }

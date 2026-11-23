@@ -91,6 +91,7 @@ type PersistedCatalog = Partial<Record<SessionModelEngine, CatalogEngineEntry>>;
 
 /** 允许模型名、别名及常见修饰符（例如 claude-opus-5-5[1m]、org/model:tag），禁止空白与控制字符 */
 export const SESSION_MODEL_PATTERN = /^[^\s\x00-\x1f\x7f]{1,160}$/;
+export const SESSION_EFFORT_PATTERN = /^[a-z0-9_-]{1,32}$/i;
 
 const PROBE_TIMEOUT_MS = 8_000;
 const CATALOG_FILE = 'local-model-catalog.json';
@@ -112,6 +113,26 @@ export function isSessionModelEngine(engine: string): engine is SessionModelEngi
 export function normalizeRequestedModel(model?: string | null): string {
   const trimmed = typeof model === 'string' ? model.trim() : '';
   return !trimmed || trimmed === 'default' ? 'default' : trimmed;
+}
+
+export function normalizeRequestedEffort(effort?: string | null): string {
+  const trimmed = typeof effort === 'string' ? effort.trim().toLowerCase() : '';
+  return !trimmed || trimmed === 'default' ? 'default' : trimmed;
+}
+
+export function validateSessionEffort(effort: string, supportedEfforts?: readonly string[]): string {
+  if (/[\x00-\x1f\x7f]/.test(effort)) {
+    throw new Error('思考强度格式无效');
+  }
+  const normalized = normalizeRequestedEffort(effort);
+  if (normalized === 'default') return 'default';
+  if (!SESSION_EFFORT_PATTERN.test(normalized)) {
+    throw new Error('思考强度格式无效');
+  }
+  if (supportedEfforts?.length && !supportedEfforts.includes(normalized)) {
+    throw new Error(`当前模型不支持思考强度 ${normalized}（可选：${supportedEfforts.join(' / ')}）`);
+  }
+  return normalized;
 }
 
 export function normalizeEffortLevels(raw: unknown): string[] | undefined {
@@ -589,6 +610,39 @@ export function parseAgyConfigOptions(options: unknown): {
   };
   collect(modelOption.options);
   return { ...(configId ? { configId } : {}), ...(currentValue ? { currentValue } : {}), options: flattened };
+}
+
+/** 解析 ACP configOptions 中的 thought_level（思考强度）选项 */
+export function parseAgyThoughtOptions(options: unknown): {
+  configId?: string;
+  currentValue?: string;
+  options: string[];
+} {
+  if (!Array.isArray(options)) return { options: [] };
+  const items = options as Array<Record<string, unknown>>;
+  const thoughtOption = items.find(candidate =>
+    candidate && typeof candidate === 'object'
+    && (candidate.category === 'thought_level' || (typeof candidate.id === 'string' && candidate.id.toLowerCase() === 'thought_level')));
+  if (!thoughtOption) return { options: [] };
+  const configId = typeof thoughtOption.id === 'string' && thoughtOption.id ? thoughtOption.id : undefined;
+  const currentValue = typeof thoughtOption.currentValue === 'string' && thoughtOption.currentValue.trim()
+    ? thoughtOption.currentValue.trim().toLowerCase() : undefined;
+  const rawValues: string[] = [];
+  const collect = (rawList: unknown) => {
+    if (!Array.isArray(rawList)) return;
+    for (const entry of rawList) {
+      if (!entry || typeof entry !== 'object') continue;
+      const obj = entry as { value?: unknown; options?: unknown };
+      if (Array.isArray(obj.options)) { collect(obj.options); continue; }
+      if (typeof obj.value === 'string' && obj.value.trim()) rawValues.push(obj.value.trim().toLowerCase());
+    }
+  };
+  collect(thoughtOption.options);
+  return {
+    ...(configId ? { configId } : {}),
+    ...(currentValue ? { currentValue } : {}),
+    options: normalizeEffortLevels(rawValues) ?? [],
+  };
 }
 
 export function mergeAgentModelCatalog(params: {

@@ -140,6 +140,9 @@ export class CoreClient {
   setSessionModel(stageId: string, attempt: number, model: string): Promise<{ model: string; appliesNextTurn?: boolean; session?: import('./cockpit.js').Session }> {
     return this.request(`/api/v1/stages/${encodeURIComponent(stageId)}/model?attempt=${attempt}`, { method: 'POST', body: JSON.stringify({ model }) });
   }
+  setSessionEffort(stageId: string, attempt: number, effort: string): Promise<{ effort: string; appliesNextTurn?: boolean; session?: import('./cockpit.js').Session }> {
+    return this.request(`/api/v1/stages/${encodeURIComponent(stageId)}/effort?attempt=${attempt}`, { method: 'POST', body: JSON.stringify({ effort }) });
+  }
 
   setup(): Promise<SetupSnapshot> { return this.request('/api/v1/setup'); }
   connectionCreation(key: string): Promise<SetupSnapshot> { return this.request(`/api/v1/setup/connection-creations/${encodeURIComponent(key)}`); }

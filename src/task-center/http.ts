@@ -8,7 +8,7 @@
 import { readFileSync } from 'node:fs';
 import { createServer, type IncomingMessage, type RequestListener, type Server, type ServerResponse } from 'node:http';
 import { createServer as createHttpsServer } from 'node:https';
-import { buildOpenApiDocument, RepositoryCheckSchema, ProjectInspectionSchema, ProjectSuggestionsDecisionSchema, ProjectPlanDecisionSchema, DiscussionPostSchema, WorkItemControlSchema, WorkItemInstructionInputSchema, WorkItemInstructionDecisionSchema, WorkItemInstructionSchema, WorkItemRelationInputSchema, WorkItemRelationSchema, WorkItemRelationDecisionSchema, WorkItemRelationRemoveSchema, CandidateDecisionSchema, ClarificationAnswerSchema, EscalationDecisionSchema, GateDecisionSchema, NewWorkItemSchema, ThresholdConfirmSchema, MachineSettingsSchema, WorkItemArchiveSchema, PolicySetSchema, StageInputSchema, StageApprovalDecisionSchema, PermissionModeSchema, SessionModelChangeSchema, CockpitEngineRefreshSchema, InterventionSummarySchema, InterventionCorrectionSchema, SessionEscapeSchema, SessionHandoffSchema, SessionHistoryPageSchema } from './api-contract.js';
+import { buildOpenApiDocument, RepositoryCheckSchema, ProjectInspectionSchema, ProjectSuggestionsDecisionSchema, ProjectPlanDecisionSchema, DiscussionPostSchema, WorkItemControlSchema, WorkItemInstructionInputSchema, WorkItemInstructionDecisionSchema, WorkItemInstructionSchema, WorkItemRelationInputSchema, WorkItemRelationSchema, WorkItemRelationDecisionSchema, WorkItemRelationRemoveSchema, CandidateDecisionSchema, ClarificationAnswerSchema, EscalationDecisionSchema, GateDecisionSchema, NewWorkItemSchema, ThresholdConfirmSchema, MachineSettingsSchema, WorkItemArchiveSchema, PolicySetSchema, StageInputSchema, StageApprovalDecisionSchema, PermissionModeSchema, SessionModelChangeSchema, SessionEffortChangeSchema, CockpitEngineRefreshSchema, InterventionSummarySchema, InterventionCorrectionSchema, SessionEscapeSchema, SessionHandoffSchema, SessionHistoryPageSchema } from './api-contract.js';
 import { isBlockedStage, WorkItemControlError } from './work-item-control.js';
 import type { TaskScheduler } from './scheduler.js';
 import { bearerToken, type AdminTokenStore } from './auth.js';
@@ -34,11 +34,11 @@ import type { ReleaseGateExecutor } from './release-gate.js';
 import { ReleaseReceiptInputSchema } from './api-contract.js';
 import { normalizePermissionMode, type CockpitPermissionMode } from './permission.js';
 import { AttachmentError, MAX_ATTACHMENT_BYTES, type AttachmentMeta, type AttachmentStore } from './attachments.js';
-import { isSessionModelEngine, mergeAgentModelCatalog, normalizeRequestedModel, validateSessionModel, type LocalModelCatalog } from './session-model.js';
+import { isSessionModelEngine, mergeAgentModelCatalog, normalizeRequestedEffort, normalizeRequestedModel, validateSessionEffort, validateSessionModel, type LocalModelCatalog } from './session-model.js';
 
 function sessionForWorkItem(
   cockpit: NonNullable<TaskCenterApiDeps['cockpit']>,
-  item: Pick<WorkItem, 'permissionMode' | 'model' | 'requestedAgents'>,
+  item: Pick<WorkItem, 'permissionMode' | 'model' | 'effort' | 'requestedAgents'>,
   stage: StageTask,
 ) {
   const agent = cockpit.agents.find(candidate => candidate.id === item.requestedAgents?.develop);
@@ -46,6 +46,7 @@ function sessionForWorkItem(
     stage,
     item.permissionMode ?? agent?.permissionMode ?? 'auto',
     normalizeRequestedModel(item.model ?? agent?.model),
+    normalizeRequestedEffort(item.effort),
   );
 }
 
@@ -978,6 +979,32 @@ export function createTaskCenterHandler(deps: TaskCenterApiDeps): RequestListene
         throw new HttpError(/不支持模型|模型名称格式无效/.test(message) ? 400 : 409, message);
       }
     }
+    const sessionEffort = /^\/api\/v1\/stages\/([^/]+)\/effort$/.exec(path);
+    if (sessionEffort && method === 'POST') {
+      const stage = store.getStageTask(decodeURIComponent(sessionEffort[1]));
+      if (!stage) throw new HttpError(404, `阶段不存在: ${sessionEffort[1]}`);
+      const item = store.getWorkItem(stage.workItemId);
+      if (!deps.cockpit || item?.template !== 'session') throw new HttpError(409, '仅本机驾驶舱会话可以切换思考强度');
+      if (String(stage.attempts) !== url.searchParams.get('attempt')) throw new HttpError(409, '执行尝试已变化，请刷新后操作');
+      const parsed = SessionEffortChangeSchema.safeParse(await readJson(req));
+      if (!parsed.success) throw new HttpError(400, parsed.error.issues[0]?.message ?? '思考强度无效');
+      let target: string;
+      try { target = validateSessionEffort(parsed.data.effort); }
+      catch (error) { throw new HttpError(400, (error as Error).message); }
+      if (!deps.cockpit.executor.setEffort) throw new HttpError(409, '当前本机执行器不支持思考强度切换');
+      try {
+        const change = await deps.cockpit.executor.setEffort(stage, target, ADMIN_ACTOR);
+        if (change.from !== change.to) store.recordEffortChange(stage, change.from, change.to, change.seq, ADMIN_ACTOR);
+        return send(res, 202, {
+          effort: change.to,
+          ...(change.appliesNextTurn ? { appliesNextTurn: true } : {}),
+          session: sessionForWorkItem(deps.cockpit, item, stage),
+        });
+      } catch (error) {
+        const message = (error as Error).message;
+        throw new HttpError(/不支持思考强度|思考强度格式无效/.test(message) ? 400 : 409, message);
+      }
+    }
     // 执行中的 Agent 在做什么（大厅 L6）：旁观、补充消息与直接接管（PC-07）
     const activity = /^\/api\/v1\/stages\/([^/]+)\/activity$/.exec(path);
     if (activity && method === 'GET') {
@@ -1194,11 +1221,18 @@ export function createTaskCenterHandler(deps: TaskCenterApiDeps): RequestListene
             if (input.model !== undefined) {
               input.model = validateSessionModel(selectedAgent.engine, input.model, deps.cockpit.modelCatalog?.knownAgyModelValues());
             }
+            if (input.effort !== undefined) {
+              const targetModel = normalizeRequestedModel(input.model ?? selectedAgent.model);
+              const catalog = deps.cockpit.modelCatalog?.catalogForAgent({ engine: selectedAgent.engine, model: selectedAgent.model, models: selectedAgent.models });
+              const matchedOpt = catalog?.options.find(opt => opt.value === targetModel) ?? catalog?.options.find(opt => opt.value === 'default');
+              input.effort = validateSessionEffort(input.effort, matchedOpt?.supportedEfforts);
+            }
           }
           catch (error) { throw new HttpError(400, (error as Error).message); }
         } else {
           if (input.permissionMode) throw new HttpError(400, '权限模式仅适用于本机驾驶舱会话');
           if (input.model !== undefined) throw new HttpError(400, '启动模型仅适用于本机驾驶舱会话');
+          if (input.effort !== undefined) throw new HttpError(400, '思考强度仅适用于本机驾驶舱会话');
         }
         if (input.machineId) {
           // 机器准入在发布时核对一次；之后机器被吊销或改了项目范围，调度时停在等待并写明原因

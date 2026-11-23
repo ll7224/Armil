@@ -55,11 +55,13 @@ test('cockpit DOM: publish the filled goal, preserve drafts, submit answers, acc
   submit(document.querySelector('[data-session-new]'));
   await until(() => document.querySelector('[data-session-compose]'));
   assert.deepEqual(requests[0].input, { projectId: 'p', template: 'session', title: '修复变量命名', goal: '修复变量命名\n保留现有行为', agents: { develop: 'agy' }, permissionMode: 'default' });
-  assert.match(document.querySelector('.session-meta').textContent, /ACP 模型 gemini-acp-runtime-model/);
-  assert.doesNotMatch(document.querySelector('.session-meta').textContent, /magpie-agent-config-model/);
+  assert.equal(document.querySelector('.session-meta [data-session-mode]'), null, 'permission mode moved to compose bar');
+  assert.equal(document.querySelector('.session-meta [data-session-model]'), null, 'model picker moved to compose bar');
+  assert.match(document.querySelector('[data-session-compose]').textContent, /ACP 模型 gemini-acp-runtime-model/);
+  assert.doesNotMatch(document.querySelector('[data-session-compose]').textContent, /magpie-agent-config-model/);
   delete snapshot.items[0].session.model;
   update(0);
-  await until(() => document.querySelector('.session-meta').textContent.includes('ACP 未报告模型'));
+  await until(() => document.querySelector('[data-session-compose]').textContent.includes('ACP 未报告模型'));
   assert.equal(document.querySelector('.session-markdown strong').textContent, '你想怎么命名？');
   snapshot.items[0].session.approvals = [{ id: 'approval-1', tool: 'Bash', detail: 'rm -rf build', at, status: 'pending' }];
   update(0);
@@ -309,7 +311,7 @@ test('cockpit DOM: composer model picker resets per agent, keeps custom Enter in
   document.querySelector('[data-session-new]').dispatchEvent(new dom.window.Event('submit', { bubbles: true, cancelable: true }));
   await until(() => document.querySelector('[data-session-model]'));
   assert.equal(requests[0].input.model, 'gpt-6.3-experimental');
-  assert.match(document.querySelector('.session-meta').textContent, /下一轮生效/);
+  assert.match(document.querySelector('[data-session-compose]').textContent, /下一轮生效/);
 
   // 头部内联自定义模型输入框在后台刷新时保留焦点与草稿，Enter 才提交切换。
   change(document.querySelector('[data-session-model]'), '__custom__');

@@ -184,6 +184,8 @@ export interface CodexState {
   initialModel?: string;
   /** 当前线程最近一次已确认的模型 */
   model?: string;
+  /** 当前线程最近一次已确认的思考强度（未传或 default 时为 undefined） */
+  effort?: string;
   /** 正在进行的一轮；空闲时没有 */
   turnId?: string;
   /** 已经结束（或被拒绝）的 turn/start 里最大的输入序号：比它新的 turn/start 还在路上 */
@@ -196,6 +198,11 @@ function resolveTurnModel(requested: string | undefined, state: Pick<CodexState,
     return state.initialModel && state.model !== state.initialModel ? state.initialModel : undefined;
   }
   return requested;
+}
+
+function resolveTurnEffort(requested: string | undefined): string | undefined {
+  const clean = requested?.trim().toLowerCase();
+  return !clean || clean === 'default' ? undefined : clean;
 }
 
 const STATE_FILE = 'codex.json';
@@ -232,17 +239,19 @@ function policyFor(inbox: AttemptInbox): CodexApprovalPolicy {
  * @throws 线程还没建立、或空闲且没人接管（输入马上就要关闭）
  */
 export function codexSendText(inbox: AttemptInbox, controlDir: string, text: string, actor: string, approvalPolicy?: CodexApprovalPolicy, label = text, sandboxPolicy?: CodexSandboxPolicy, model?: string,
-  attachments: readonly DeliveredAttachment[] = []): number {
+  attachments: readonly DeliveredAttachment[] = [], effort?: string): number {
   const state = readCodexState(controlDir);
   if (!state.threadId) throw new Error('Codex 的会话还没建立好，请稍后再发');
   const meta = { actor, text: label, ...(attachments.length ? { attachments: attachments.map(publicAttachment) } : {}) };
   if (state.turnId) return inbox.send(seq => codexRequestLine(seq, 'turn/steer', { threadId: state.threadId, expectedTurnId: state.turnId, input: textInput(text, attachments) }), { ...meta, method: 'turn/steer' });
   if (!inbox.takenOver() && !codexBusy(inbox, state)) throw new Error('这次执行已经给出结论或已结束，补充的消息不会再送达');
   const turnModel = resolveTurnModel(model, state);
+  const turnEffort = resolveTurnEffort(effort);
   return inbox.send(seq => codexRequestLine(seq, 'turn/start', {
     threadId: state.threadId, input: textInput(text, attachments), approvalPolicy: approvalPolicy ?? policyFor(inbox),
     ...(sandboxPolicy ? { sandboxPolicy } : {}),
     ...(turnModel ? { model: turnModel } : {}),
+    ...(turnEffort ? { effort: turnEffort } : {}),
   }), { ...meta, method: 'turn/start' });
 }
 
@@ -275,7 +284,7 @@ export class CodexDriver {
   private failure: string | undefined;
 
   constructor(private readonly inbox: AttemptInbox, private readonly controlDir: string,
-    private readonly options: { approvalPolicy?: () => CodexApprovalPolicy; sandboxPolicy?: () => CodexSandboxPolicy; model?: () => string | undefined } = {}) {
+    private readonly options: { approvalPolicy?: () => CodexApprovalPolicy; sandboxPolicy?: () => CodexSandboxPolicy; model?: () => string | undefined; effort?: () => string | undefined } = {}) {
     this.previousState = readCodexState(controlDir);
     this.state = { settledStartSeq: 0 };
   }
@@ -347,9 +356,16 @@ export class CodexDriver {
       }
       const turnId = message.result?.turn?.id;
       if (typeof turnId === 'string') this.startOf.set(turnId, entry.seq);
-      const sentModel = parseRpc(entry.line ?? '{}')?.params?.model;
-      if (typeof sentModel === 'string' && sentModel.trim() && this.state.model !== sentModel.trim()) {
-        this.save({ ...this.state, model: sentModel.trim() });
+      const sentParams = parseRpc(entry.line ?? '{}')?.params;
+      const sentModel = sentParams?.model;
+      const sentEffort = typeof sentParams?.effort === 'string' && sentParams.effort.trim() ? sentParams.effort.trim().toLowerCase() : undefined;
+      const modelChanged = typeof sentModel === 'string' && sentModel.trim() && this.state.model !== sentModel.trim();
+      const effortChanged = this.state.effort !== sentEffort;
+      if (modelChanged || effortChanged) {
+        const next: CodexState = { ...this.state, ...(modelChanged ? { model: (sentModel as string).trim() } : {}) };
+        if (sentEffort) next.effort = sentEffort;
+        else delete next.effort;
+        this.save(next);
       }
       return;
     }
@@ -363,11 +379,13 @@ export class CodexDriver {
     try { prompt = JSON.parse(readFileSync(join(this.controlDir, PROMPT_FILE), 'utf8')) as typeof prompt; } catch { return; }
     const sandboxPolicy = this.options.sandboxPolicy?.();
     const turnModel = resolveTurnModel(this.options.model?.(), this.state);
+    const turnEffort = resolveTurnEffort(this.options.effort?.());
     const attachments = prompt.attachments ?? [];
     this.inbox.send(seq => codexRequestLine(seq, 'turn/start', {
       threadId, input: textInput(prompt.text, attachments), approvalPolicy: this.options.approvalPolicy?.() ?? 'never',
       ...(sandboxPolicy ? { sandboxPolicy } : {}),
       ...(turnModel ? { model: turnModel } : {}),
+      ...(turnEffort ? { effort: turnEffort } : {}),
     }), { actor: 'core', kind: 'prompt', text: prompt.label ?? '（任务提示词）', method: 'turn/start', ...(attachments.length ? { attachments: attachments.map(publicAttachment) } : {}) });
   }
 
@@ -385,11 +403,13 @@ export class CodexDriver {
     const meta = { actor: entry.actor ?? 'core', text: entry.text ?? '', kind: 'retry' as const, retryOf: entry.seq, ...(entry.attachments?.length ? { attachments: entry.attachments } : {}) };
     const sandboxPolicy = this.options.sandboxPolicy?.();
     const turnModel = resolveTurnModel(this.options.model?.(), this.state);
+    const turnEffort = resolveTurnEffort(this.options.effort?.());
     if (turnId) this.inbox.send(seq => codexRequestLine(seq, 'turn/steer', { threadId, expectedTurnId: turnId, input }), { ...meta, method: 'turn/steer' });
     else if (this.inbox.takenOver()) this.inbox.send(seq => codexRequestLine(seq, 'turn/start', {
       threadId, input, approvalPolicy: this.options.approvalPolicy?.() ?? policyFor(this.inbox),
       ...(sandboxPolicy ? { sandboxPolicy } : {}),
       ...(turnModel ? { model: turnModel } : {}),
+      ...(turnEffort ? { effort: turnEffort } : {}),
     }), { ...meta, method: 'turn/start' });
   }
 

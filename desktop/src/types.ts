@@ -52,6 +52,7 @@ export interface WorkItem {
   requestedAgents?: Record<string, string>;
   permissionMode?: PermissionMode;
   model?: string;
+  effort?: string;
   sessionSource?: { requestId: string; workItemId: string; stageId: string; attempt: number; round: number; controlVersion: number; agentId?: string; tree: string; commit: string; instruction: string };
   /** 「来源已更新」：开工后来源 Issue 有变化的时间 */
   sourceUpdatedAt?: string;
@@ -445,6 +446,7 @@ export interface NewWorkItem {
   agents?: Record<string, string>;
   permissionMode?: PermissionMode;
   model?: string;
+  effort?: string;
   /** 绑定一台远端机器（必须未吊销且允许该项目） */
   machineId?: string;
   /** 驾驶舱会话开始时带的附件 id（先经 uploadAttachment 上传） */
