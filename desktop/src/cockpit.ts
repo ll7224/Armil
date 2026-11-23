@@ -199,16 +199,21 @@ export function effectiveAgentModels(agent?: CockpitAgent, selectedValue?: strin
 export function sessionModelOptions(model?: SessionModelState, agent?: CockpitAgent): SessionModelOption[] {
   const result: SessionModelOption[] = [];
   const seen = new Set<string>();
-  const add = (opt: SessionModelOption) => {
+  const seenLabels = new Set<string>();
+  const normLabel = (label: string) => label.trim().toLowerCase();
+  const add = (opt: SessionModelOption, dedupeLabel = false) => {
     if (!opt.value || seen.has(opt.value)) return;
+    if (dedupeLabel && seenLabels.has(normLabel(opt.label))) return;
     seen.add(opt.value);
+    if (opt.value !== 'default') seenLabels.add(normLabel(opt.label));
     result.push(opt);
   };
   const defaultOpt = (agent?.models ?? []).find(opt => opt.value === 'default')
     ?? { value: 'default', label: agent?.defaultModel ? `默认 (${agent.defaultModel})` : '默认', source: 'default' as const };
   add(defaultOpt);
+  const hasRuntimeOptions = Boolean(model?.options?.length);
   for (const opt of model?.options ?? []) add(opt);
-  for (const opt of agent?.models ?? []) add(opt);
+  for (const opt of agent?.models ?? []) add(opt, hasRuntimeOptions);
   const requested = model?.requested?.trim();
   if (requested && requested !== 'default') add({ value: requested, label: requested, source: 'config' });
   const actual = model?.value?.trim();

@@ -284,27 +284,31 @@ test('cockpit DOM: composer model picker resets per agent, keeps custom Enter in
   await until(() => !document.querySelector('[data-session-new] button[type="submit"]').disabled);
 
   // 选自定义模型并验证 Enter 只确认自定义输入、不提前提交新建表单；Escape 可取消。
-  change(document.querySelector('[data-session-new] select[name="model"]'), '__custom__');
+  document.querySelector('[data-model-toggle="new"]').click();
+  assert.equal(document.querySelector('[data-model-popover="new"]').hidden, false);
+  document.querySelector('[data-model-popover="new"] [data-model-pick="__custom__"]').click();
   const customInput = document.querySelector('[data-new-model-input]');
   assert.ok(customInput);
   input(customInput, 'claude-custom-beta');
   customInput.dispatchEvent(new dom.window.KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true }));
   assert.equal(requests.length, 0, 'Enter inside custom model input must not submit the session form');
-  assert.equal(document.querySelector('[data-session-new] select[name="model"]').value, 'claude-custom-beta');
+  assert.equal(document.querySelector('[data-new-model]').dataset.modelValue, 'claude-custom-beta');
+  assert.equal(document.querySelector('[data-session-new] input[name="model"]').value, 'claude-custom-beta');
 
   // 切换到 agy 时重置回默认，且禁用自定义选项；再切到 codex 并使用自定义模型创建会话。
   change(document.querySelector('[data-session-new] select[name="agent"]'), 'agy');
-  const agyModelSelect = document.querySelector('[data-session-new] select[name="model"]');
-  assert.equal(agyModelSelect.value, 'default');
-  assert.equal([...agyModelSelect.options].some(opt => opt.value === '__custom__'), false, 'agy disallows custom model');
+  assert.equal(document.querySelector('[data-new-model]').dataset.modelValue, 'default');
+  document.querySelector('[data-model-toggle="new"]').click();
+  assert.equal(document.querySelector('[data-model-popover="new"] [data-model-pick="__custom__"]'), null, 'agy disallows custom model');
 
   change(document.querySelector('[data-session-new] select[name="agent"]'), 'codex');
-  change(document.querySelector('[data-session-new] select[name="model"]'), '__custom__');
+  document.querySelector('[data-model-toggle="new"]').click();
+  document.querySelector('[data-model-popover="new"] [data-model-pick="__custom__"]').click();
   input(document.querySelector('[data-new-model-input]'), 'gpt-draft-keep');
   document.querySelector('[data-new-model-input]').dispatchEvent(new dom.window.KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }));
-  assert.equal(document.querySelector('[data-session-new] select[name="model"]').value, 'default', 'Escape cancels custom draft cleanly');
+  assert.equal(document.querySelector('[data-new-model]').dataset.modelValue, 'default', 'Escape cancels custom draft cleanly');
 
-  change(document.querySelector('[data-session-new] select[name="model"]'), '__custom__');
+  document.querySelector('[data-model-popover="new"] [data-model-pick="__custom__"]').click();
   input(document.querySelector('[data-new-model-input]'), 'gpt-6.3-experimental');
   document.querySelector('[data-new-model-confirm]').click();
   input(document.querySelector('[name="goal"]'), '使用自定义 Codex 模型测试');
@@ -313,8 +317,9 @@ test('cockpit DOM: composer model picker resets per agent, keeps custom Enter in
   assert.equal(requests[0].input.model, 'gpt-6.3-experimental');
   assert.match(document.querySelector('[data-session-compose]').textContent, /下一轮生效/);
 
-  // 头部内联自定义模型输入框在后台刷新时保留焦点与草稿，Enter 才提交切换。
-  change(document.querySelector('[data-session-model]'), '__custom__');
+  // 浮层内联自定义模型输入框在后台刷新时保留焦点与草稿，Enter 才提交切换。
+  document.querySelector('[data-model-toggle="session"]').click();
+  document.querySelector('[data-model-popover="session"] [data-model-pick="__custom__"]').click();
   const headInput = document.querySelector('[data-session-model-input]');
   assert.ok(headInput);
   headInput.focus();
@@ -326,5 +331,5 @@ test('cockpit DOM: composer model picker resets per agent, keeps custom Enter in
   document.querySelector('[data-session-model-input]').dispatchEvent(new dom.window.KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true }));
   await until(() => requests.some(r => r.path.endsWith('/model')));
   assert.deepEqual(requests.at(-1), { path: '/api/v1/stages/s-model/model', input: { model: 'gpt-6.2-sol' } });
-  await until(() => document.querySelector('[data-session-model]')?.value === 'gpt-6.2-sol');
+  await until(() => document.querySelector('[data-session-model]')?.dataset.modelValue === 'gpt-6.2-sol');
 });
