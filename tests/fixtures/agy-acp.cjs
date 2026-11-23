@@ -6,6 +6,13 @@ const path = require('node:path');
 let sessionId = 'agy-fixture-session';
 let mode = 'default';
 let model = 'gemini-acp-fixture';
+const modelOptions = [
+  { value: 'gemini-acp-fixture', name: 'Gemini ACP Fixture' },
+  { value: 'gemini-4-neon', name: 'Gemini 4 Neon' },
+  { value: 'claude-opus-5-5', name: 'Claude Opus 5.5' },
+  { value: 'broken-acp-model', name: 'Broken ACP Model' },
+];
+const modelConfigOptions = () => [{ id: 'model', category: 'model', currentValue: model, options: modelOptions }];
 let round = 0;
 let active;
 let permission;
@@ -70,14 +77,27 @@ readline.createInterface({ input: process.stdin }).on('line', line => {
   } else if (method === 'authenticate') {
     write({ id: message.id, result: {} });
   } else if (method === 'session/new') {
-    write({ id: message.id, result: { sessionId, configOptions: [{ id: 'model', category: 'model', currentValue: model }] } });
+    write({ id: message.id, result: { sessionId, configOptions: modelConfigOptions() } });
   } else if (method === 'session/load') {
     sessionId = String(message.params?.sessionId ?? sessionId);
-    write({ id: message.id, result: { sessionId, configOptions: [{ id: 'model', category: 'model', currentValue: model }] } });
+    write({ id: message.id, result: { sessionId, configOptions: modelConfigOptions() } });
   } else if (method === 'session/set_mode') {
     mode = String(message.params?.modeId ?? mode);
     update('current_mode_update', { currentModeId: mode });
     write({ id: message.id, result: { modeId: mode } });
+  } else if (method === 'session/set_config_option') {
+    if (message.params?.configId !== 'model') {
+      write({ id: message.id, error: { code: -32602, message: `Unknown config option: ${message.params?.configId}` } });
+      return;
+    }
+    const next = String(message.params?.value ?? '');
+    if (next === 'invalid-model' || next === 'broken-acp-model') {
+      write({ id: message.id, error: { code: -32602, message: `Unknown model ID: ${next}` } });
+      return;
+    }
+    model = next;
+    update('config_option_update', { configOptions: modelConfigOptions() });
+    write({ id: message.id, result: { configOptions: modelConfigOptions() } });
   } else if (method === 'session/cancel') {
     if (active) {
       clearTimeout(active.timer);

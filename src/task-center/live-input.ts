@@ -14,6 +14,8 @@
 import { existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import type { ClaudePermissionMode } from './permission.js';
+import { parseClaudeModelsPayload } from './session-model.js';
+import type { AttachmentMeta } from './attachments.js';
 
 /** 容器内控制目录的挂载点 */
 export const CONTROL_MOUNT = '/agent-os/control';
@@ -57,9 +59,16 @@ export function claudeSessionProcesses(claudeHome: string, sessionId: string, wo
   return matches;
 }
 
-/** Claude Code stream-json 输入的一条用户消息 */
-export function claudeUserLine(text: string): string {
-  return JSON.stringify({ type: 'user', message: { role: 'user', content: [{ type: 'text', text }] }, parent_tool_use_id: null, session_id: '' });
+/** 随消息原生送达的图片：类型 + base64 内容 */
+export interface InlineImage { mediaType: string; data: string }
+
+/**
+ * Claude Code stream-json 输入的一条用户消息。
+ * 文字块必须在第一个：回放按 content[0].text 把日志里的用户消息对回 inbox 条目；图片块跟在后面。
+ */
+export function claudeUserLine(text: string, images: readonly InlineImage[] = []): string {
+  const content = [{ type: 'text', text }, ...images.map(image => ({ type: 'image', source: { type: 'base64', media_type: image.mediaType, data: image.data } }))];
+  return JSON.stringify({ type: 'user', message: { role: 'user', content }, parent_tool_use_id: null, session_id: '' });
 }
 
 /**
@@ -67,8 +76,50 @@ export function claudeUserLine(text: string): string {
  * 接管期间切到 default：白名单内照常执行，白名单外的交给核心（--permission-prompt-tool stdio），由接管的人决定。
  * 2026-11-14 在 Worker 镜像里用假模型核实（Claude Code 2.1.314）：切换立即生效，切回 dontAsk 后又直接拒绝，不需要先发 initialize。
  */
-export function claudeModeLine(seq: number, mode: ClaudePermissionMode): string {
+export function claudeModeLine(seq: number, mode: ClaudePermissionMode | 'dontAsk'): string {
   return JSON.stringify({ type: 'control_request', request_id: `mode-${seq}`, request: { subtype: 'set_permission_mode', mode } });
+}
+
+export const CLAUDE_MODEL_ID_PREFIX = 'model-';
+
+export function claudeModelLine(seq: number, model: string): string {
+  return JSON.stringify({
+    type: 'control_request',
+    request_id: `${CLAUDE_MODEL_ID_PREFIX}${seq}`,
+    request: { subtype: 'set_model', model },
+  });
+}
+
+export function claudeInitModel(line: string): string | undefined {
+  if (!line.startsWith('{')) return undefined;
+  let event: { type?: unknown; subtype?: unknown; model?: unknown };
+  try { event = JSON.parse(line); } catch { return undefined; }
+  if (event.type !== 'system' || event.subtype !== 'init') return undefined;
+  return typeof event.model === 'string' && event.model.trim() ? event.model.trim() : undefined;
+}
+
+export function claudeInitializeModels(line: string): { options: Array<{ value: string; label: string }>; detectedDefault?: string } | undefined {
+  if (!line.startsWith('{')) return undefined;
+  let event: { type?: unknown; response?: { request_id?: unknown; subtype?: unknown; response?: { models?: unknown } } };
+  try { event = JSON.parse(line); } catch { return undefined; }
+  if (event.type !== 'control_response' || event.response?.request_id !== 'cockpit-snapshot-initialize' || event.response?.subtype !== 'success') return undefined;
+  const parsed = parseClaudeModelsPayload(event.response.response?.models);
+  return parsed.options.length || parsed.detectedDefault ? parsed : undefined;
+}
+
+export function claudeModelResponse(line: string): { requestId: string; ok: boolean; model?: string; error?: string } | undefined {
+  if (!line.startsWith('{')) return undefined;
+  let event: { type?: unknown; response?: { request_id?: unknown; subtype?: unknown; error?: unknown; response?: { model?: unknown } } };
+  try { event = JSON.parse(line); } catch { return undefined; }
+  if (event.type !== 'control_response') return undefined;
+  const requestId = event.response?.request_id;
+  if (typeof requestId !== 'string' || !requestId.startsWith(CLAUDE_MODEL_ID_PREFIX)) return undefined;
+  if (event.response?.subtype === 'success') {
+    const model = event.response.response?.model;
+    return { requestId, ok: true, ...(typeof model === 'string' && model.trim() ? { model: model.trim() } : {}) };
+  }
+  const error = typeof event.response?.error === 'string' && event.response.error.trim() ? event.response.error.trim() : 'Claude 拒绝切换该模型';
+  return { requestId, ok: false, error };
 }
 
 /** CLI 交给核心审批的一次工具调用 */
@@ -105,6 +156,8 @@ export interface InboxEntry {
   retryOf?: number;
   requestId?: string;
   allow?: boolean;
+  /** 这条消息带的附件（只有公开信息，不含路径与内容），供回放显示 */
+  attachments?: AttachmentMeta[];
 }
 
 /** 给接口与界面看的审批请求：参数只给一行摘要；status 为 pending 时等接管的人决定 */
@@ -272,10 +325,11 @@ export class AttemptInbox {
   }
 
   /** 人补充过的消息（第 1 条是任务本身的提示词，打断、切换模式、审批回答、握手与重发也不算），带送达状态 */
-  inputs(): Array<{ seq: number; text: string; at: string; actor?: string; delivered: boolean }> {
+  inputs(): Array<{ seq: number; text: string; at: string; actor?: string; delivered: boolean; attachments?: AttachmentMeta[] }> {
     const acked = this.acked();
     return this.entries().filter(entry => entry.seq >= 2 && !entry.kind)
-      .map(entry => ({ seq: entry.seq, text: entry.text ?? '', at: entry.at, ...(entry.actor ? { actor: entry.actor } : {}), delivered: entry.seq <= acked }));
+      .map(entry => ({ seq: entry.seq, text: entry.text ?? '', at: entry.at, ...(entry.actor ? { actor: entry.actor } : {}), delivered: entry.seq <= acked,
+        ...(entry.attachments?.length ? { attachments: entry.attachments } : {}) }));
   }
 
   /** 记下 CLI 交来的审批请求；同一请求重读日志时不覆盖（保留第一次看到的时刻） */

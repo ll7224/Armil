@@ -1,17 +1,40 @@
-import type { PermissionMode, StageApproval, StageTask, WorkItem } from './types.js';
+import type { PermissionMode, StageApproval, StageTask, UnifiedPermissionMode, WorkItem } from './types.js';
 
 export type SessionState = 'running' | 'question' | 'review' | 'waiting' | 'interrupted' | 'elsewhere' | 'accepted';
-export interface SessionInput { seq: number; text: string; at: string; delivered: boolean }
+/** 会话附件的公开信息（核心 AttachmentSchema）；内容按 id 经 GET /api/v1/attachments/<id> 读取 */
+export interface SessionAttachment { id: string; name: string; mediaType: string; size: number; kind: 'image' | 'file' }
+export interface SessionInput { seq: number; text: string; at: string; delivered: boolean; attachments?: SessionAttachment[] }
 export interface SessionStep {
   kind: 'text' | 'read' | 'search' | 'edit' | 'command' | 'other'; id: string; name: string;
   text?: string; input?: Record<string, unknown>; output?: string; status?: 'running' | 'ok' | 'failed';
 }
 export interface SessionRound { number: number; inputs: SessionInput[]; steps: SessionStep[]; state: SessionState; conclusion?: string; durationMs?: number; source?: 'terminal'; diff?: { attempt: number; index: number; files: number; additions: number; deletions: number; error?: string }; intervention?: { id: number; category: InterventionCategory; subtype: string; reason?: string } }
+export type SessionModelOptionSource = 'default' | 'config' | 'cli' | 'builtin';
+export interface SessionModelOption { value: string; label: string; source: SessionModelOptionSource }
+export interface SessionModelState {
+  requested?: string;
+  value?: string;
+  source?: 'claude' | 'codex' | 'acp';
+  options?: SessionModelOption[];
+  switchable?: boolean;
+  pending?: boolean;
+  appliesNextTurn?: boolean;
+  error?: string;
+}
+export interface CockpitAgent {
+  id: string;
+  name: string;
+  engine: string;
+  permissionMode?: PermissionMode;
+  defaultModel?: string;
+  models?: SessionModelOption[];
+  allowCustomModel?: boolean;
+}
 export interface SessionHistoryMeta { totalRounds: number; hasEarlier: boolean; nextBeforeRound?: number }
 export interface Session {
   stageId: string; attempt: number; state: SessionState; rounds: SessionRound[]; pendingInputs: SessionInput[];
   sessionId?: string; worktree?: string; branch?: string; waitingSince?: string; permissionMode: PermissionMode; canAccept: boolean; approvals: StageApproval[];
-  model?: { value: string; source: 'acp' };
+  model?: SessionModelState;
   handoff?: { at: string; mode: 'now' | 'wait' | 'interrupt'; command: string };
   history?: SessionHistoryMeta;
   handoffReady?: { available: boolean; round?: number; reason?: string };
@@ -23,7 +46,7 @@ export type InterventionCategory = 'called' | 'proactive' | 'acceptance' | 'hand
 export interface InterventionCounts { called: number; proactive: number; acceptance: number; handoff: number; escape: number }
 export interface CockpitSnapshot {
   available: boolean; reason?: string; project?: { id: string; name: string };
-  agents: Array<{ id: string; name: string; engine: string; permissionMode?: PermissionMode }>; items: CockpitItem[];
+  agents: CockpitAgent[]; items: CockpitItem[];
   todayInterventions: InterventionCounts;
 }
 export interface SessionHistoryPage { stageId: string; attempt: number; rounds: SessionRound[]; totalRounds: number; hasEarlier: boolean; nextBeforeRound?: number }
@@ -43,16 +66,90 @@ export interface LocalRoundDiff extends LocalRoundDiffSummary { scope: 'round' |
 export interface LocalDiffResponse { rounds: LocalRoundDiffSummary[]; current?: LocalRoundDiff; reason?: string }
 
 export const permissionModeLabel: Record<PermissionMode, string> = {
-  auto: 'auto', default: '逐项询问', dontAsk: '未允许时拒绝', 'accept-edits': '自动接受文件改动', plan: '规划模式',
-  'on-request': 'Auto · 越界时询问', never: '沙箱外直接拒绝',
+  default: '逐项询问',
+  auto: '自动判断',
+  bypassPermissions: '全量放开',
+  'on-request': '自动判断',
+  untrusted: '逐项询问',
+  never: '沙箱外拒绝',
+  'accept-edits': '自动改文件',
+  dontAsk: '未允许时拒绝',
+  plan: '规划模式',
 };
-export const permissionModes = ['auto', 'default', 'dontAsk'] as const satisfies readonly PermissionMode[];
-export const agyPermissionModes = ['default', 'accept-edits', 'plan'] as const satisfies readonly PermissionMode[];
-export const codexPermissionModes = ['on-request', 'never'] as const satisfies readonly PermissionMode[];
-export function permissionModesForEngine(engine: string): readonly PermissionMode[] { return engine === 'agy' ? agyPermissionModes : engine === 'codex' ? codexPermissionModes : permissionModes; }
-export function defaultPermissionModeForEngine(engine: string): PermissionMode { return engine === 'agy' ? 'default' : engine === 'codex' ? 'on-request' : 'auto'; }
+export const permissionModes = ['default', 'auto', 'bypassPermissions'] as const satisfies readonly UnifiedPermissionMode[];
+export const agyPermissionModes = permissionModes;
+export const codexPermissionModes = permissionModes;
+export function coercePermissionMode(mode?: PermissionMode): UnifiedPermissionMode {
+  if (mode === 'default' || mode === 'untrusted') return 'default';
+  if (mode === 'bypassPermissions' || mode === 'never') return 'bypassPermissions';
+  return 'auto';
+}
+export function permissionModesForEngine(_engine: string): readonly UnifiedPermissionMode[] { return permissionModes; }
+export function defaultPermissionModeForEngine(_engine: string): UnifiedPermissionMode { return 'auto'; }
 export function permissionGroupForEngine(engine: string): 'claude' | 'agy' | 'codex' | undefined { return engine === 'claude-code' ? 'claude' : engine === 'agy' || engine === 'codex' ? engine : undefined; }
 export function engineLabel(engine: string): string { return engine === 'agy' ? 'agy' : engine === 'codex' ? 'Codex' : 'Claude'; }
+
+const SESSION_MODEL_PATTERN = /^[^\s\x00-\x1f\x7f]{1,160}$/;
+export function isValidSessionModelDraft(raw: string): boolean {
+  const trimmed = raw.trim();
+  return Boolean(trimmed) && SESSION_MODEL_PATTERN.test(trimmed);
+}
+export function effectiveAgentModels(agent?: CockpitAgent, selectedValue?: string): SessionModelOption[] {
+  const result: SessionModelOption[] = [];
+  const seen = new Set<string>();
+  const add = (opt: SessionModelOption) => {
+    if (!opt.value || seen.has(opt.value)) return;
+    seen.add(opt.value);
+    result.push(opt);
+  };
+  const fallbackDefault: SessionModelOption = {
+    value: 'default',
+    label: agent?.defaultModel ? `默认 (${agent.defaultModel})` : '默认',
+    source: 'default',
+  };
+  for (const opt of agent?.models ?? []) add(opt);
+  if (!seen.has('default')) {
+    result.unshift(fallbackDefault);
+    seen.add('default');
+  }
+  const extra = selectedValue?.trim();
+  if (extra && extra !== 'default') add({ value: extra, label: extra, source: 'config' });
+  return result;
+}
+export function sessionModelOptions(model?: SessionModelState, agent?: CockpitAgent): SessionModelOption[] {
+  const result: SessionModelOption[] = [];
+  const seen = new Set<string>();
+  const add = (opt: SessionModelOption) => {
+    if (!opt.value || seen.has(opt.value)) return;
+    seen.add(opt.value);
+    result.push(opt);
+  };
+  const defaultOpt = (agent?.models ?? []).find(opt => opt.value === 'default')
+    ?? { value: 'default', label: agent?.defaultModel ? `默认 (${agent.defaultModel})` : '默认', source: 'default' as const };
+  add(defaultOpt);
+  for (const opt of model?.options ?? []) add(opt);
+  for (const opt of agent?.models ?? []) add(opt);
+  const requested = model?.requested?.trim();
+  if (requested && requested !== 'default') add({ value: requested, label: requested, source: 'config' });
+  const actual = model?.value?.trim();
+  if (actual && actual !== 'default') add({ value: actual, label: actual, source: 'cli' });
+  return result;
+}
+export function formatSessionModelHint(model?: SessionModelState): { note?: string; error?: string } {
+  if (!model) return {};
+  const requested = model.requested?.trim() || 'default';
+  let note: string | undefined;
+  if (model.pending) {
+    note = model.appliesNextTurn ? '下一轮生效' : '切换中…';
+  } else if (model.appliesNextTurn) {
+    note = '下一轮生效';
+  } else if (model.value && requested === 'default') {
+    note = `当前 ${model.value}`;
+  } else if (model.value && model.value !== requested) {
+    note = `实际 ${model.value}`;
+  }
+  return { ...(note ? { note } : {}), ...(model.error ? { error: model.error } : {}) };
+}
 
 export function sessionLabel(item: CockpitItem): string {
   const approval = item.session.approvals.find(request => request.status === 'pending');

@@ -72,7 +72,7 @@ test('actual local core starts without Docker, GitHub App or model keys, and nev
   const cockpit = await fetch(`http://127.0.0.1:${port}/api/v1/cockpit`, { headers: { authorization: `Bearer ${token}` } });
   assert.equal(cockpit.status, 200);
   const codex = (await cockpit.json()).agents.find(agent => agent.id === 'codex');
-  assert.deepEqual([codex?.engine, codex?.permissionMode], ['codex', 'on-request']);
+  assert.deepEqual([codex?.engine, codex?.permissionMode], ['codex', 'auto']);
   assert.match(output, /已清理 1 个本机驾驶舱孤儿会话/);
   const orphanLog = JSON.parse(readFileSync(join(directory, 'data', 'local-orphans.jsonl'), 'utf8').trim());
   assert.equal(orphanLog.outcome, 'stopped');

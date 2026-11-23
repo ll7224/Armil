@@ -1,6 +1,6 @@
 /** Codex app-server and persistent rollout → the cockpit's common round shape. */
 import type { InboxEntry } from './live-input.js';
-import { sessionConclusion, sessionStepKind, type SessionInput, type SessionRound, type SessionStep } from './session.js';
+import { inputAttachments, sessionConclusion, sessionStepKind, type SessionInput, type SessionRound, type SessionStep } from './session.js';
 
 type Value = Record<string, any>;
 const object = (value: unknown): value is Value => Boolean(value && typeof value === 'object' && !Array.isArray(value));
@@ -107,7 +107,7 @@ export function parseCodexSessionRounds(log: string, entries: InboxEntry[], acke
     if (typeof turnId === 'string') assign(turnId, entry);
   }
   const inputOf = (entry: InboxEntry): SessionInput => ({ seq: entry.seq, text: entry.text ?? '', at: entry.at,
-    delivered: (entry as InboxEntry & { delivered?: boolean }).delivered ?? entry.seq <= acked });
+    delivered: (entry as InboxEntry & { delivered?: boolean }).delivered ?? entry.seq <= acked, ...inputAttachments(entry) });
   const ensure = (turnId: string): SessionRound | undefined => {
     if (!turnId) return undefined;
     const inputs = turnInputs.get(turnId);

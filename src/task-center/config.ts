@@ -11,6 +11,7 @@ import { homedir } from 'node:os';
 import { z } from 'zod';
 import { managedGitlabTokenEnv, managedKeyEnv, mergeSetupOverlay, readSetupOverlay } from './setup-overrides.js';
 import { COCKPIT_PERMISSION_MODES, normalizePermissionMode, permissionModesForEngine } from './permission.js';
+import { SESSION_MODEL_PATTERN } from './session-model.js';
 
 /** 模型厂商标识：决定代理使用哪种协议（Anthropic Messages / OpenAI Responses / Gemini generateContent）转发与计量 */
 export const MODEL_PROVIDERS = ['anthropic', 'openai', 'google'] as const;
@@ -314,6 +315,8 @@ const AgentSchema = z.object({
   connectionId: z.string().min(1).optional(),
   /** 模型名；在官方价格表中时可折算费用，不在时费用记为未知 */
   model: z.string().min(1),
+  /** 本机驾驶舱可选模型目录（可选）；未配置时由本机 CLI 探测与内置列表提供 */
+  models: z.array(z.string().trim().regex(SESSION_MODEL_PATTERN, '模型名须为 1-160 个非空白控制字符')).max(100).optional(),
   /**
    * CLI 做后台小事（Claude Code 生成标题、摘要；Gemini CLI 循环检测、编辑纠错等）用的小模型；缺省与 model 相同。
    * 只对 claude-code 与 gemini-cli 引擎有意义：固定后 CLI 不会请求供应商未启用的内置默认模型。
@@ -560,8 +563,8 @@ const TaskCenterConfigSchema = z.object({
       ctx.addIssue({ code: 'custom', path: at('engine'), message: `Agent ${agent.id} 的 agy 引擎目前只支持 executor: local` });
     }
     const supportedModes = permissionModesForEngine(agent.engine);
-    if (!supportedModes.includes(agent.permissionMode) && !(['agy', 'codex'].includes(agent.engine) && agent.permissionMode === 'auto')) {
-      ctx.addIssue({ code: 'custom', path: at('permissionMode'), message: `Agent ${agent.id} 的权限模式不适用于 ${agent.engine} 引擎` });
+    if (!supportedModes.includes(agent.permissionMode as (typeof supportedModes)[number]) && !['on-request', 'untrusted'].includes(agent.permissionMode)) {
+      ctx.addIssue({ code: 'custom', path: at('permissionMode'), message: `Agent ${agent.id} 的权限模式 ${agent.permissionMode} 不适用于 ${agent.engine} 引擎（驾驶舱仅支持 default / auto / bypassPermissions）` });
     }
     for (const capability of agent.capabilities) {
       if (CORE_CAPABILITIES.has(capability)) {

@@ -161,7 +161,12 @@ export class RetentionService {
       const sessions = join(this.options.dataDir, 'sessions', item.id);
       const hadSessions = existsSync(sessions);
       await rm(sessions, { recursive: true, force: true });
-      return { removed: await workspaces.removeWorkItemWorktrees(item.projectId, item.id), ...(hadSessions ? { sessionsRemoved: true } : {}) };
+      // 驾驶舱会话的附件副本同期删除（上传区的原件按 30 天未引用另行清理）
+      const attachments = join(this.options.dataDir, 'attachments', 'work-items', item.id);
+      const hadAttachments = existsSync(attachments);
+      await rm(attachments, { recursive: true, force: true });
+      return { removed: await workspaces.removeWorkItemWorktrees(item.projectId, item.id), ...(hadSessions ? { sessionsRemoved: true } : {}),
+        ...(hadAttachments ? { attachmentsRemoved: true } : {}) };
     }
     const { codeHost } = this.options;
     if (!project?.repository || !item.pullRequest) return { skipped: '项目没有配置仓库或工作项没有 PR' };

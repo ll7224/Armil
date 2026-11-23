@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { defaultPermissionModeForEngine, groupSessionSteps, permissionModesForEngine, sessionDuration, sessionGroups, sessionLabel } from '../desktop/src/cockpit.ts';
+import { coercePermissionMode, defaultPermissionModeForEngine, effectiveAgentModels, formatSessionModelHint, groupSessionSteps, isValidSessionModelDraft, permissionModesForEngine, sessionDuration, sessionGroups, sessionLabel, sessionModelOptions } from '../desktop/src/cockpit.ts';
 import { sessionLogKey, sessionRoundsHtml, SESSION_ROUNDS_PER_PAGE, TOOL_OUTPUT_PREVIEW_LENGTH, sessionMatchesQuery, visibleSessionRounds } from '../desktop/src/ui/cockpit.ts';
 import { CockpitNotificationTracker, cockpitNotificationCandidate, listenCockpitNotificationActionsWith, notificationTaskId, sendCockpitNotification, shouldSuppressCockpitNotification } from '../desktop/src/notifications.ts';
 
@@ -17,13 +17,35 @@ test('only consecutive read/search steps form a group, and duration labels retai
   assert.equal(sessionDuration(5630999), '93m 50s');
   assert.equal(sessionDuration(990), '0s');
 });
-test('agy cockpit uses ACP-native permission modes and defaults to default', () => {
-  assert.deepEqual(permissionModesForEngine('agy'), ['default', 'accept-edits', 'plan']);
-  assert.deepEqual(permissionModesForEngine('claude-code'), ['auto', 'default', 'dontAsk']);
-  assert.equal(defaultPermissionModeForEngine('agy'), 'default');
-  assert.equal(defaultPermissionModeForEngine('claude-code'), 'auto');
-  assert.deepEqual(permissionModesForEngine('codex'), ['on-request', 'never']);
-  assert.equal(defaultPermissionModeForEngine('codex'), 'on-request');
+test('all cockpit engines expose the unified 3-tier permission modes and default to auto', () => {
+  for (const engine of ['claude-code', 'agy', 'codex']) {
+    assert.deepEqual(permissionModesForEngine(engine), ['default', 'auto', 'bypassPermissions']);
+    assert.equal(defaultPermissionModeForEngine(engine), 'auto');
+  }
+  assert.equal(coercePermissionMode('on-request'), 'auto');
+  assert.equal(coercePermissionMode('untrusted'), 'default');
+  assert.equal(coercePermissionMode('never'), 'bypassPermissions');
+  assert.equal(coercePermissionMode('accept-edits'), 'auto');
+});
+
+test('running rounds stay collapsed with 1-2 preview lines and flatten multi-line commands', () => {
+  const worktree = '/Users/Apple/.agent-os/worktrees/d934592e-abc';
+  const html = sessionRoundsHtml([{
+    number: 1,
+    inputs: [{ seq: 1, text: '检查', at: at(0), delivered: true }],
+    state: 'running',
+    steps: [
+      { id: 's1', kind: 'read', name: 'Read', status: 'ok', input: { file_path: `${worktree}/src/index.ts` }, output: 'ok' },
+      { id: 's2', kind: 'text', name: '说明', text: '   ' },
+      { id: 's3', kind: 'command', name: 'Bash', status: 'running', input: { command: `git status &&\nls -la ${worktree}/docs/spec.md\n  && echo ${'x'.repeat(200)}` } },
+    ],
+  }], new Set(), new Set(), 'Claude', worktree);
+  assert.doesNotMatch(html, /<details class="session-process" data-turn="1" open/);
+  const previewRows = [...html.matchAll(/class="session-process-preview-row"/g)];
+  assert.equal(previewRows.length, 2, 'preview keeps only 1-2 meaningful rows');
+  assert.doesNotMatch(html, new RegExp(worktree));
+  assert.match(html, /src\/index\.ts/);
+  assert.match(html, /git status &amp;&amp; ls -la docs\/spec\.md &amp;&amp; echo x+…<\/code>/);
 });
 
 test('a tool result without an execution status is shown neutrally instead of guessed successful', () => {
@@ -169,4 +191,20 @@ test('notification action listener forwards only validated work item ids', async
   stop();
   await new Promise(resolve => setImmediate(resolve));
   assert.equal(unregistered, true);
+});
+
+test('session model helpers deduplicate catalogs, validate drafts, and format engine hints', () => {
+  assert.equal(isValidSessionModelDraft('claude-opus-5-5[1m]'), true);
+  assert.equal(isValidSessionModelDraft('bad model'), false);
+  const agent = {
+    id: 'claude', name: 'Claude', engine: 'claude-code', defaultModel: 'claude-opus-5-5', allowCustomModel: true,
+    models: [{ value: 'default', label: '默认 (claude-opus-5-5)', source: 'default' }, { value: 'sonnet', label: 'Sonnet', source: 'cli' }],
+  };
+  assert.deepEqual(effectiveAgentModels(agent, 'my-custom-id').map(o => o.value), ['default', 'sonnet', 'my-custom-id']);
+  assert.deepEqual(sessionModelOptions({ requested: 'haiku', value: 'claude-haiku-4-5', options: [{ value: 'sonnet', label: 'Sonnet', source: 'cli' }] }, agent).map(o => o.value),
+    ['default', 'sonnet', 'haiku', 'claude-haiku-4-5']);
+  assert.deepEqual(formatSessionModelHint({ requested: 'default', value: 'claude-opus-5-5', switchable: true }), { note: '当前 claude-opus-5-5' });
+  assert.deepEqual(formatSessionModelHint({ requested: 'gpt-6.2-sol', value: 'gpt-5.4', pending: true, appliesNextTurn: true, error: 'rate limit' }),
+    { note: '下一轮生效', error: 'rate limit' });
+  assert.deepEqual(formatSessionModelHint({ requested: 'sonnet', value: 'claude-sonnet-5-5' }), { note: '实际 claude-sonnet-5-5' });
 });

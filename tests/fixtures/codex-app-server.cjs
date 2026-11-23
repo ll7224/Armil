@@ -11,6 +11,9 @@ let lock;
 let rollout;
 let number = 0;
 let policy = 'on-request';
+let sandboxMode = 'workspace-write';
+let sandboxPolicy;
+let model = 'gpt-fixture-default';
 const write = message => process.stdout.write(`${JSON.stringify(message)}\n`);
 const notify = (method, params) => write({ method, params: { threadId, ...params } });
 const record = (type, payload) => fs.appendFileSync(rollout, `${JSON.stringify({ timestamp: new Date().toISOString(), type, payload })}\n`);
@@ -36,7 +39,9 @@ function open(id, params, resume) {
   if (!fs.existsSync(rollout)) record('session_meta', { id: threadId, cwd: params.cwd });
   number = fs.readFileSync(rollout, 'utf8').split('\n').filter(line => line.includes('"type":"task_started"')).length;
   policy = params.approvalPolicy;
-  write({ id, result: { thread: { id: threadId, path: rollout, turns: resume ? [{ id: 'old-turn', status: 'completed', items: [{ type: 'agentMessage', id: 'old-message', text: '旧历史不能重复导入' }] }] : [] } } });
+  sandboxMode = params.sandbox ?? sandboxMode;
+  if (params.model) model = params.model;
+  write({ id, result: { model, thread: { id: threadId, model, path: rollout, turns: resume ? [{ id: 'old-turn', status: 'completed', items: [{ type: 'agentMessage', id: 'old-message', text: '旧历史不能重复导入' }] }] : [] } } });
   if (resume) itemEvent('item/completed', 'old-turn', { type: 'agentMessage', id: 'old-message', text: '旧历史不能重复导入' });
 }
 function user(text) {
@@ -74,6 +79,8 @@ function toolResult(allow) {
 function start(id, params) {
   if (active) return rpcError(id, 'A turn is already running');
   policy = params.approvalPolicy ?? policy;
+  sandboxPolicy = params.sandboxPolicy ?? sandboxPolicy;
+  if (Object.prototype.hasOwnProperty.call(params, 'model')) model = params.model ?? model;
   number++;
   active = { id: `codex-turn-${number}`, inputs: [], at: Date.now() };
   const text = params.input.filter(block => block.type === 'text').map(block => block.text).join('\n');
@@ -93,7 +100,7 @@ function start(id, params) {
     const item = { type: 'commandExecution', id: pendingApproval.id, command, cwd: process.cwd(), status: 'inProgress' };
     itemEvent('item/started', active.id, item);
     record('response_item', { type: 'function_call', name: 'exec_command', call_id: pendingApproval.id, arguments: JSON.stringify({ cmd: command }) });
-    if (policy === 'never') toolResult(false);
+    if (policy === 'never') toolResult(sandboxPolicy?.type === 'dangerFullAccess' || sandboxMode === 'danger-full-access');
     else write({ id: pendingApproval.requestId, method: 'item/commandExecution/requestApproval', params: { threadId, turnId: active.id, itemId: item.id, command, cwd: process.cwd() } });
   } else active.timer = setTimeout(() => complete(text.includes('先问') ? '请确认目标文件？\n状态：等你回答' : `Codex 第 ${number} 轮完成\n状态：完成`), 30);
 }
@@ -109,6 +116,10 @@ readline.createInterface({ input: process.stdin }).on('line', line => {
   }
   if (method === 'initialize') write({ id, result: { userAgent: 'codex-fixture' } });
   else if (method === 'initialized') return;
+  else if (method === 'model/list') write({ id, result: { data: [
+    { id: 'gpt-fixture-default', model: 'gpt-fixture-default', displayName: 'GPT Fixture', isDefault: true, hidden: false },
+    { id: 'gpt-6.2-sol', model: 'gpt-6.2-sol', displayName: 'GPT 6.2 Sol', isDefault: false, hidden: false },
+  ] } });
   else if (method === 'thread/start' || method === 'thread/resume') open(id, params, method === 'thread/resume');
   else if (method === 'turn/start') start(id, params);
   else if (method === 'turn/steer') {

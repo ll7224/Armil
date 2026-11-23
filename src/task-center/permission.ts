@@ -1,31 +1,47 @@
-/** Claude Code 的本机会话权限模式。`default` 是协议值，UI 仍展示为普通审批模式。 */
-export const CLAUDE_PERMISSION_MODES = ['auto', 'default', 'dontAsk'] as const;
-export type ClaudePermissionMode = (typeof CLAUDE_PERMISSION_MODES)[number];
+/**
+ * 本机驾驶舱三档统一权限模型：只对外暴露「逐项询问 / 自动判断 / 全量放开」。
+ * - default：逐项询问
+ * - auto：自动判断（默认）
+ * - bypassPermissions：全量放开（仅用于 executor: local 的本机可信仓库）
+ */
+export const COCKPIT_SELECTABLE_PERMISSION_MODES = ['default', 'auto', 'bypassPermissions'] as const;
+export type UnifiedCockpitPermissionMode = (typeof COCKPIT_SELECTABLE_PERMISSION_MODES)[number];
 
-/** agy ACP 的会话模式；它们与 Claude 的权限模式不是同一套协议值。 */
-export const AGY_PERMISSION_MODES = ['default', 'accept-edits', 'plan'] as const;
-export type AgyPermissionMode = (typeof AGY_PERMISSION_MODES)[number];
+export const CLAUDE_PERMISSION_MODES = COCKPIT_SELECTABLE_PERMISSION_MODES;
+export type ClaudePermissionMode = UnifiedCockpitPermissionMode;
 
-/** Codex workspace-write 下的审批策略；变化从下一轮 turn/start 生效。 */
-export const CODEX_PERMISSION_MODES = ['on-request', 'never'] as const;
-export type CodexPermissionMode = (typeof CODEX_PERMISSION_MODES)[number];
+export const AGY_PERMISSION_MODES = COCKPIT_SELECTABLE_PERMISSION_MODES;
+export type AgyPermissionMode = UnifiedCockpitPermissionMode;
 
-/** 驾驶舱存储和 API 使用的引擎无关模式集合。具体引擎仍由适配器校验可用值。 */
-export const COCKPIT_PERMISSION_MODES = ['auto', 'default', 'dontAsk', 'accept-edits', 'plan', 'on-request', 'never'] as const;
+export const CODEX_PERMISSION_MODES = COCKPIT_SELECTABLE_PERMISSION_MODES;
+export type CodexPermissionMode = UnifiedCockpitPermissionMode;
+
+/** 存储与 API 历史兼容保留的完整枚举（含旧版各引擎私有名称）。 */
+export const COCKPIT_PERMISSION_MODES = [
+  'default', 'auto', 'bypassPermissions',
+  'dontAsk', 'accept-edits', 'plan', 'on-request', 'never', 'untrusted',
+] as const;
 export type CockpitPermissionMode = (typeof COCKPIT_PERMISSION_MODES)[number];
 
-export function permissionModesForEngine(engine: string): readonly CockpitPermissionMode[] {
-  return engine === 'agy' ? AGY_PERMISSION_MODES : engine === 'codex' ? CODEX_PERMISSION_MODES : CLAUDE_PERMISSION_MODES;
+export function permissionModesForEngine(_engine: string): readonly UnifiedCockpitPermissionMode[] {
+  return COCKPIT_SELECTABLE_PERMISSION_MODES;
 }
 
-export function defaultPermissionModeForEngine(engine: string): CockpitPermissionMode {
-  return engine === 'agy' ? 'default' : engine === 'codex' ? 'on-request' : 'auto';
+export function defaultPermissionModeForEngine(_engine: string): UnifiedCockpitPermissionMode {
+  return 'auto';
 }
 
-/** Older configs use `auto` as their default; ACP exposes its equivalent safe default as `default`. */
-export function normalizePermissionMode(engine: string, mode: CockpitPermissionMode): CockpitPermissionMode {
-  if (engine === 'agy' && mode === 'auto') return 'default';
-  if (engine === 'codex' && mode === 'auto') return 'on-request';
-  if (permissionModesForEngine(engine).includes(mode)) return mode;
-  throw new Error(`权限模式 ${mode} 不适用于 ${engine} 引擎`);
+/** 校验配置 / 新建 / 模式切换输入，并将旧版 on-request / untrusted 温和升级到三档。 */
+export function normalizePermissionMode(engine: string, mode: CockpitPermissionMode): UnifiedCockpitPermissionMode {
+  if (mode === 'default' || mode === 'untrusted') return 'default';
+  if (mode === 'auto' || mode === 'on-request') return 'auto';
+  if (mode === 'bypassPermissions') return 'bypassPermissions';
+  throw new Error(`权限模式 ${mode} 不适用于 ${engine} 引擎（驾驶舱只支持 default / auto / bypassPermissions）`);
+}
+
+/** 从历史数据库或旧控制记录读取时兜底归并到三档，不因旧字段失败。 */
+export function coerceStoredPermissionMode(mode?: CockpitPermissionMode): UnifiedCockpitPermissionMode {
+  if (mode === 'default' || mode === 'untrusted') return 'default';
+  if (mode === 'bypassPermissions' || mode === 'never') return 'bypassPermissions';
+  return 'auto';
 }

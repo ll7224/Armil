@@ -128,7 +128,7 @@ function harness(t) {
 test('Codex cockpit supports rounds, permission decisions, full outputs, interrupt, question and acceptance', async t => {
   const h = harness(t); h.scheduler.start();
   await until(() => h.session().state === 'review');
-  assert.equal(h.session().permissionMode, 'on-request');
+  assert.equal(h.session().permissionMode, 'auto');
   const receipt = JSON.parse(readFileSync(join(h.config.dataDir, 'control', `${h.stageId}-a1`, 'receipts', 'state.json'), 'utf8'));
   await h.local.sendInput(h.stage(), '审批写文件', 'admin');
   const approval = await until(() => h.session().approvals.find(item => item.status === 'pending'));
@@ -190,28 +190,47 @@ test('Codex API changes policy for the next turn and records a mode event withou
   t.after(async () => { server.closeAllConnections(); await new Promise(resolve => server.close(resolve)); });
   const request = async (path, body) => { const response = await fetch(`http://127.0.0.1:${server.address().port}/api/v1${path}`, { method: body ? 'POST' : 'GET', headers: { authorization: `Bearer ${token}`, 'content-type': 'application/json' }, ...(body ? { body: JSON.stringify(body) } : {}) }); return { status: response.status, body: await response.json() }; };
   const initial = await request('/cockpit'); CockpitSchema.parse(initial.body);
-  assert.equal(initial.body.agents[0].permissionMode, 'on-request');
+  assert.equal(initial.body.agents[0].permissionMode, 'auto');
   h.scheduler.start(); await until(() => h.session().state === 'review');
-  const mode = await request(`/stages/${h.stageId}/permission-mode?attempt=1`, { mode: 'never' });
+  const mode = await request(`/stages/${h.stageId}/permission-mode?attempt=1`, { mode: 'bypassPermissions' });
   assert.equal(mode.status, 202);
   const event = h.store.listEventsAfter(0).find(event => event.type === 'stage_task.permission_mode'); TaskEventSchema.parse(event);
-  assert.deepEqual([event.payload.from, event.payload.to, event.payload.inputSeq], ['on-request', 'never', undefined]);
-  await h.local.sendInput(h.stage(), '审批但策略为 never', 'admin');
+  assert.deepEqual([event.payload.from, event.payload.to, event.payload.inputSeq], ['auto', 'bypassPermissions', undefined]);
+  await h.local.sendInput(h.stage(), '审批在全量放开下自动执行', 'admin');
   await until(() => h.session().rounds.length === 2 && h.session().state === 'review');
   assert.equal(h.session().approvals.length, 0);
-  assert.equal(existsSync(join(h.session().worktree, 'approved-2.txt')), false);
-  assert.equal(h.requests().filter(request => request.method === 'turn/start').at(-1).params.approvalPolicy, 'never');
+  assert.equal(readFileSync(join(h.session().worktree, 'approved-2.txt'), 'utf8'), 'executed');
+  const lastTurnStart = h.requests().filter(request => request.method === 'turn/start').at(-1).params;
+  assert.equal(lastTurnStart.approvalPolicy, 'never');
+  assert.deepEqual(lastTurnStart.sandboxPolicy, { type: 'dangerFullAccess' });
   assert.equal((await request(`/stages/${h.stageId}/permission-mode?attempt=1`, { mode: 'plan' })).status, 400);
+  const switched = await request(`/stages/${h.stageId}/model?attempt=1`, { model: 'gpt-5.4' });
+  assert.equal(switched.status, 202);
+  assert.equal(switched.body.model, 'gpt-5.4');
+  assert.equal(switched.body.appliesNextTurn, true);
+  assert.equal(switched.body.session.model.requested, 'gpt-5.4');
+  assert.equal(switched.body.session.model.pending, true);
+  const modelEvent = h.store.listEventsAfter(0).find(event => event.type === 'stage_task.model');
+  assert.deepEqual([modelEvent.payload.from, modelEvent.payload.to], ['default', 'gpt-5.4']);
   assert.deepEqual((await request('/cockpit')).body.todayInterventions, initial.body.todayInterventions);
-  assert.equal((await request(`/stages/${h.stageId}/permission-mode?attempt=1`, { mode: 'on-request' })).status, 202);
+  assert.equal((await request(`/stages/${h.stageId}/permission-mode?attempt=1`, { mode: 'default' })).status, 202);
   await h.local.sendInput(h.stage(), '请求本轮权限', 'admin');
   const permissions = await until(() => h.session().approvals.find(approval => approval.status === 'pending'));
+  const defaultTurnStart = h.requests().filter(request => request.method === 'turn/start').at(-1).params;
+  assert.equal(defaultTurnStart.approvalPolicy, 'untrusted');
+  assert.equal(defaultTurnStart.sandboxPolicy.type, 'workspaceWrite');
   assert.equal(permissions.scope, 'turn');
   const denied = await request(`/stages/${h.stageId}/approvals/${permissions.id}?attempt=1`, { decision: 'deny', message: '本轮不要联网' });
   assert.equal(denied.status, 202);
   assert.equal(denied.body.approval.scope, 'turn');
   assert.equal(h.db.prepare("SELECT reason FROM interventions WHERE subtype='tool_approval'").get().reason, '本轮不要联网');
   assert.equal((await request('/cockpit')).body.todayInterventions.called, 1);
+
+  await h.local.sendInput(h.stage(), '审批切到全量放开并自动继续', 'admin');
+  await until(() => h.session().approvals.some(approval => approval.status === 'pending'));
+  assert.equal((await request(`/stages/${h.stageId}/permission-mode?attempt=1`, { mode: 'bypassPermissions' })).status, 202);
+  await until(() => h.session().rounds.at(-1)?.state === 'review' && h.session().rounds.length === 4);
+  assert.equal(readFileSync(join(h.session().worktree, 'approved-4.txt'), 'utf8'), 'executed');
 });
 
 test('Codex escape resumes the same worktree and imports only terminal rounds in the handoff window', async t => {
@@ -302,4 +321,58 @@ test('Codex terminal history ends at successful acquisition, after the attempt h
   assert.equal(rounds.length, 1);
   assert.equal(rounds[0].source, 'terminal');
   assert.equal(rounds[0].conclusion, '终端完成');
+});
+
+test('Codex cockpit passes initial model on thread/start, applies switched model on next turn, and resets to initialModel on default', async t => {
+  const root = mkdtempSync(join(tmpdir(), 'codex-model-cockpit-'));
+  const source = join(root, 'source'); mkdirSync(source);
+  git(source, 'init'); git(source, 'config', 'user.email', 'probe@example.invalid'); git(source, 'config', 'user.name', 'Codex probe');
+  writeFileSync(join(source, 'README.md'), 'original\n'); git(source, 'add', '.'); git(source, 'commit', '-m', 'fixture');
+  const home = join(root, 'home'); const codexHome = join(home, '.codex'); mkdirSync(codexHome, { recursive: true });
+  const requests = join(root, 'requests.jsonl');
+  const config = parseTaskCenterConfig({ executor: 'local', dataDir: join(root, 'data'), projects: [{ id: 'p', name: 'P', workspaceDir: source, maxConcurrency: 1 }],
+    agents: [{ id: 'codex', role: 'Codex', capabilities: ['develop'], engine: 'codex', provider: 'openai', model: 'default', projects: ['p'] }] }, root);
+  const { db } = openDatabase(join(root, 'core.db')); const store = new TaskStore(db);
+  const agents = new AgentRegistry(config.agents, config.projects, [], {}, true);
+  const local = new LocalStageExecutor({ dataDir: config.dataDir, worktreeDir: join(root, 'worktrees'),
+    codexCommand: [process.execPath, resolve('tests/fixtures/codex-app-server.cjs')], env: { HOME: home, CODEX_HOME: codexHome, CODEX_FIXTURE_REQUESTS: requests } });
+  const item = store.createWorkItem({ projectId: 'p', template: 'session', title: 'Codex 模型', goal: '第一轮模型', model: 'gpt-6.2-sol', requestedAgents: { develop: 'codex' } });
+  const stageId = store.listStageTasks(item.id)[0].id;
+  const scheduler = new TaskScheduler(store, local, config.projects, { owner: 'codex-model-core', agents, leaseMs: 30_000, pollIntervalMs: 20, globalConcurrency: 1 });
+  const stage = () => store.getStageTask(stageId);
+  const readRequests = () => readFileSync(requests, 'utf8').trim().split('\n').map(line => JSON.parse(line));
+  t.after(async () => { await scheduler.stop(); await local.ensureStopped(stage()).catch(() => {}); db.close(); rmSync(root, { recursive: true, force: true, maxRetries: 3 }); });
+
+  scheduler.start();
+  await until(() => local.session(stage()).state === 'review');
+  const startReq = readRequests().find(r => r.method === 'thread/start');
+  assert.equal(startReq.params.model, 'gpt-6.2-sol');
+  let session = local.session(stage());
+  assert.equal(session.model.requested, 'gpt-6.2-sol');
+  assert.equal(session.model.value, 'gpt-6.2-sol');
+  assert.equal(session.model.source, 'codex');
+  assert.equal(session.model.appliesNextTurn, true);
+  assert.equal(session.model.pending, undefined);
+
+  const switched = await local.setModel(stage(), 'gpt-5.4', 'admin');
+  assert.deepEqual(switched, { from: 'gpt-6.2-sol', to: 'gpt-5.4', appliesNextTurn: true });
+  session = local.session(stage());
+  assert.equal(session.model.requested, 'gpt-5.4');
+  assert.equal(session.model.value, 'gpt-6.2-sol');
+  assert.equal(session.model.pending, true);
+
+  await local.sendInput(stage(), '第二轮切模型', 'admin');
+  await until(() => local.session(stage()).rounds.length === 2 && local.session(stage()).state === 'review');
+  const turn2Req = readRequests().filter(r => r.method === 'turn/start').at(-1);
+  assert.equal(turn2Req.params.model, 'gpt-5.4');
+  session = local.session(stage());
+  assert.equal(session.model.value, 'gpt-5.4');
+  assert.equal(session.model.pending, undefined);
+
+  await local.setModel(stage(), 'default', 'admin');
+  await local.sendInput(stage(), '第三轮回默认', 'admin');
+  await until(() => local.session(stage()).rounds.length === 3 && local.session(stage()).state === 'review');
+  const turn3Req = readRequests().filter(r => r.method === 'turn/start').at(-1);
+  assert.equal(turn3Req.params.model, 'gpt-6.2-sol');
+  assert.equal(local.session(stage()).model.value, 'gpt-6.2-sol');
 });

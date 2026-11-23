@@ -3,6 +3,7 @@ import type { LocalCli, ModelProvider, SetupAgent, SetupConnection, SetupProject
 import { ENGINE_NAMES, ENGINE_PROVIDER, SMALL_MODEL_ENGINES, engineAccepts } from '../engines.js';
 import { localImport, recommendRoles, modelsForConnection, ROLE_PRESETS, type AgentDraft, type ConnectionDraft, type SetupDraft } from '../local-setup.js';
 import { diagnosticsRows } from '../connection-diagnostics.js';
+import { coercePermissionMode, permissionModeLabel, permissionModes } from '../cockpit.js';
 import { esc } from './dom.js';
 import { ICONS } from './icons.js';
 
@@ -13,6 +14,10 @@ const select = (value: string, current: string | undefined) => value === current
 const checked = (value: boolean) => value ? ' checked' : '';
 const field = (label: string, input: string, hint = '') => `<label class="input"><span>${esc(label)}</span>${input}${hint ? `<small class="setup-hint">${esc(hint)}</small>` : ''}</label>`;
 const text = (name: string, value = '', options = '') => `<input name="${name}" value="${esc(value)}" ${options}>`;
+const permissionOptions = (current: string | undefined) => {
+  const active = current ? coercePermissionMode(current as SetupAgent['permissionMode']) : 'auto';
+  return permissionModes.map(mode => `<option value="${mode}"${select(mode, active)}>${permissionModeLabel[mode]}</option>`).join('');
+};
 
 /** 地址仅在安全且完整时用于可见的名称建议，不把凭据带进名称。 */
 export function providerNameFromUrl(value: string): string {
@@ -175,9 +180,9 @@ function agentFields(existing: SetupAgent | undefined, data: SetupSnapshot, draf
     ${field('小模型（可选）', text('smallModel', a?.smallModel, 'list="setup-models"'), '仅 Claude Code 与 Gemini CLI 使用；留空沿用主模型。')}</div>
     <div data-catalog-small${modern && SMALL_MODEL_ENGINES.has(engine) ? '' : ' hidden'}>${field('小模型（可选）', `<select name="catalogSmallModel"><option value="">沿用主模型</option>${[...new Set([...(connection?.enabledModels ?? []), ...(a?.smallModel ? [a.smallModel] : [])])].map(model => `<option value="${esc(model)}"${select(model, a?.smallModel)}>${esc(model)}${!connection?.enabledModels?.includes(model) ? ' · 不可用' : ''}</option>`).join('')}</select>`, '仅 Claude Code 与 Gemini CLI 使用。')}</div>
     <div data-engine-permission${engine === 'claude-code' || engine === 'agy' || engine === 'codex' ? '' : ' hidden'}>
-      <div data-permission-modes="claude"${engine === 'claude-code' ? '' : ' hidden'}>${field('Claude Code 默认权限模式', `<select data-permission-mode="claude"><option value="auto"${select('auto', a?.permissionMode ?? 'auto')}>auto</option><option value="default"${select('default', a?.permissionMode ?? 'auto')}>逐项询问</option><option value="dontAsk"${select('dontAsk', a?.permissionMode ?? 'auto')}>未允许时拒绝</option></select>`, '新建驾驶舱会话默认使用此模式；每次新建会话仍可单独选择。')}</div>
-      <div data-permission-modes="agy"${engine === 'agy' ? '' : ' hidden'}>${field('agy 默认权限模式', `<select data-permission-mode="agy"><option value="default"${select('default', a?.permissionMode ?? 'default')}>逐项询问</option><option value="accept-edits"${select('accept-edits', a?.permissionMode ?? 'default')}>自动接受文件改动</option><option value="plan"${select('plan', a?.permissionMode ?? 'default')}>规划模式</option></select>`, '新建 agy 会话默认使用此模式；每次新建会话仍可单独选择。')}</div>
-      <div data-permission-modes="codex"${engine === 'codex' ? '' : ' hidden'}>${field('Codex 默认权限模式', `<select data-permission-mode="codex"><option value="on-request"${select('on-request', a?.permissionMode ?? 'on-request')}>Auto · 越界时询问</option><option value="never"${select('never', a?.permissionMode ?? 'on-request')}>沙箱外直接拒绝</option></select>`, '驾驶舱使用 workspace-write 沙箱；会话中切换从下一轮生效。')}</div>
+      <div data-permission-modes="claude"${engine === 'claude-code' ? '' : ' hidden'}>${field('Claude Code 默认权限模式', `<select data-permission-mode="claude">${permissionOptions(a?.permissionMode)}</select>`, '新建驾驶舱会话默认使用此模式；三档统一为「逐项询问 / 自动判断 / 全量放开」。')}</div>
+      <div data-permission-modes="agy"${engine === 'agy' ? '' : ' hidden'}>${field('agy 默认权限模式', `<select data-permission-mode="agy">${permissionOptions(a?.permissionMode)}</select>`, '新建 agy 会话默认使用此模式；三档统一为「逐项询问 / 自动判断 / 全量放开」。')}</div>
+      <div data-permission-modes="codex"${engine === 'codex' ? '' : ' hidden'}>${field('Codex 默认权限模式', `<select data-permission-mode="codex">${permissionOptions(a?.permissionMode)}</select>`, '全量放开使用 danger-full-access，仅用于可信仓库；会话中切换从下一轮生效。')}</div>
     </div>
     ${field('最大并发', text('maxConcurrency', String(existing?.maxConcurrency ?? 1), 'type="number" min="1" max="100" required'))}
     <fieldset class="setup-scope"><legend>参与项目</legend><label class="setup-check"><input type="checkbox" name="allProjects"${checked(!existing?.projects)}> 按连接允许的全部项目</label><div class="setup-project-options">${projects}</div></fieldset>`;

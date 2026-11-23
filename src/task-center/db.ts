@@ -1294,6 +1294,81 @@ export const MIGRATIONS: ReadonlyArray<{ version: number; sql: string }> = [
       CREATE UNIQUE INDEX work_items_session_handoff_request
         ON work_items(json_extract(session_source, '$.requestId')) WHERE session_source IS NOT NULL;
   ` },
+  // 驾驶舱统一三档权限（default / auto / bypassPermissions），放宽 CHECK 约束并保留历史枚举兼容。
+  { version: 50, sql: `
+      CREATE TABLE work_items_v50 (
+        id TEXT PRIMARY KEY,
+        project_id TEXT NOT NULL,
+        template TEXT NOT NULL,
+        title TEXT NOT NULL,
+        goal TEXT NOT NULL,
+        background TEXT,
+        status TEXT NOT NULL CHECK (status IN ('pending', 'running', 'needs_attention', 'completed', 'failed')),
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL,
+        classification TEXT,
+        pull_request TEXT,
+        repair_rounds INTEGER NOT NULL DEFAULT 0,
+        rework_feedback TEXT,
+        approved_plan_id TEXT,
+        source TEXT,
+        source_updated_at TEXT,
+        ended_at TEXT,
+        stopped_at TEXT,
+        stop_reason TEXT,
+        project_plan_id TEXT REFERENCES project_plans(id),
+        dependencies TEXT,
+        requested_agents TEXT,
+        published_by TEXT,
+        archived_at TEXT,
+        input_revision INTEGER NOT NULL DEFAULT 1,
+        control_version INTEGER NOT NULL DEFAULT 1,
+        paused_by_instruction TEXT,
+        correction_count INTEGER NOT NULL DEFAULT 0,
+        corrects_work_item_id TEXT,
+        machine_id TEXT,
+        permission_mode TEXT CHECK (permission_mode IS NULL OR permission_mode IN ('default', 'auto', 'bypassPermissions', 'dontAsk', 'accept-edits', 'plan', 'on-request', 'never', 'untrusted')),
+        session_source TEXT
+      );
+      INSERT INTO work_items_v50 SELECT id, project_id, template, title, goal, background, status, created_at, updated_at,
+        classification, pull_request, repair_rounds, rework_feedback, approved_plan_id, source, source_updated_at,
+        ended_at, stopped_at, stop_reason, project_plan_id, dependencies, requested_agents, published_by, archived_at,
+        input_revision, control_version, paused_by_instruction, correction_count, corrects_work_item_id, machine_id, permission_mode,
+        session_source
+        FROM work_items;
+      DROP TABLE work_items;
+      ALTER TABLE work_items_v50 RENAME TO work_items;
+      CREATE INDEX work_items_project ON work_items (project_id, created_at);
+      CREATE UNIQUE INDEX work_items_session_handoff_request
+        ON work_items(json_extract(session_source, '$.requestId')) WHERE session_source IS NOT NULL;
+
+      CREATE TABLE interventions_v50 (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        source_key TEXT NOT NULL UNIQUE,
+        project_id TEXT NOT NULL,
+        work_item_id TEXT NOT NULL REFERENCES work_items(id),
+        stage_id TEXT REFERENCES stage_tasks(id),
+        attempt INTEGER,
+        agent_id TEXT,
+        category TEXT NOT NULL CHECK (category IN ('called', 'proactive', 'acceptance', 'handoff', 'escape')),
+        subtype TEXT NOT NULL,
+        permission_mode TEXT CHECK (permission_mode IS NULL OR permission_mode IN ('default', 'auto', 'bypassPermissions', 'dontAsk', 'accept-edits', 'plan', 'on-request', 'never', 'untrusted')),
+        actor TEXT NOT NULL,
+        reason TEXT,
+        created_at TEXT NOT NULL,
+        supersedes_id INTEGER REFERENCES interventions_v50(id)
+      );
+      INSERT INTO interventions_v50 SELECT id, source_key, project_id, work_item_id, stage_id, attempt, agent_id, category, subtype, permission_mode, actor, reason, created_at, supersedes_id FROM interventions;
+      DROP TABLE interventions;
+      ALTER TABLE interventions_v50 RENAME TO interventions;
+      CREATE INDEX interventions_project_time ON interventions(project_id, created_at);
+      CREATE INDEX interventions_work_item ON interventions(work_item_id, created_at);
+      CREATE INDEX interventions_supersedes ON interventions(supersedes_id);
+  ` },
+  // v51：本机驾驶舱会话可选初始模型（不设 CHECK，兼容自定义与新模型）
+  { version: 51, sql: `ALTER TABLE work_items ADD COLUMN model TEXT;` },
+  // v52：驾驶舱会话开始时带的附件（公开信息的 JSON 数组；内容在数据目录 attachments/ 里）
+  { version: 52, sql: `ALTER TABLE work_items ADD COLUMN attachments TEXT;` },
 ];
 
 /** 当前代码期望的结构版本 */

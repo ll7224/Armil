@@ -11,6 +11,13 @@ if (sessionId && process.env.CLAUDE_CONFIG_DIR) {
   fs.mkdirSync(projects, { recursive: true });
   if (!process.argv.includes('--resume')) fs.writeFileSync(path.join(projects, `${sessionId}.jsonl`), '', { mode: 0o600 });
 }
+const modelArg = process.argv.indexOf('--model');
+let model = modelArg >= 0 ? process.argv[modelArg + 1] : 'claude-opus-5-5';
+const claudeModels = [
+  { value: 'default', resolvedModel: 'claude-opus-5-5', displayName: 'Default (recommended)' },
+  { value: 'sonnet', resolvedModel: 'claude-sonnet-5-5', displayName: 'Sonnet' },
+  { value: 'haiku', resolvedModel: 'claude-haiku-4-5', displayName: 'Haiku' },
+];
 const resumed = process.argv.includes('--resume');
 let timer;
 let round = 0;
@@ -38,7 +45,7 @@ const receiveUser = event => {
   if (event.message.content[0].text.includes('改文件')) fs.writeFileSync(path.join(process.cwd(), 'changed.txt'), 'changed\n', { mode: 0o600 });
   if (timer) return;
   round++;
-  write({ type: 'system', subtype: 'init', session_id: 'fake-session' });
+  write({ type: 'system', subtype: 'init', session_id: 'fake-session', model });
   if (messages[0].includes('审批通过测试') || messages[0].includes('审批拒绝测试')) {
     const requestId = `approval-${round}`;
     const toolUseId = `toolu-approval-${round}`;
@@ -69,7 +76,21 @@ readline.createInterface({ input: process.stdin }).on('line', line => {
     return;
   }
   if (event.type === 'control_request') {
-    if (event.request.subtype === 'initialize') promptHook = event.request.hooks?.UserPromptSubmit?.[0]?.hookCallbackIds?.[0];
+    if (event.request.subtype === 'initialize') {
+      promptHook = event.request.hooks?.UserPromptSubmit?.[0]?.hookCallbackIds?.[0];
+      write({ type: 'control_response', response: { request_id: event.request_id, subtype: 'success', response: { models: claudeModels } } });
+      return;
+    }
+    if (event.request.subtype === 'set_model') {
+      const requested = String(event.request.model ?? '');
+      if (requested === 'invalid-model') {
+        write({ type: 'control_response', response: { request_id: event.request_id, subtype: 'error', error: `Model ${requested} not supported` } });
+        return;
+      }
+      model = requested === 'default' ? 'claude-opus-5-5' : (claudeModels.find(entry => entry.value === requested)?.resolvedModel ?? requested);
+      write({ type: 'control_response', response: { request_id: event.request_id, subtype: 'success', response: { model } } });
+      return;
+    }
     write({ type: 'control_response', response: { request_id: event.request_id, subtype: 'success', response: event.request.subtype === 'set_permission_mode' ? { mode: event.request.mode } : {} } });
     if (event.request.subtype === 'interrupt' && timer) {
       clearTimeout(timer); timer = undefined;

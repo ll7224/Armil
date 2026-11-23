@@ -7,6 +7,6 @@
   "projects": [{ "id": "agent-os", "name": "偃师", "workspaceDir": ".", "baseRef": "HEAD", "maxConcurrency": 6 }],
   "agents": [
     { "id": "local-claude", "role": "Claude", "engine": "claude-code", "provider": "anthropic", "model": "default", "capabilities": ["develop"], "projects": ["agent-os"], "maxConcurrency": 6 },
-    { "id": "local-codex", "role": "Codex", "engine": "codex", "provider": "openai", "model": "default", "permissionMode": "on-request", "capabilities": ["develop"], "projects": ["agent-os"], "maxConcurrency": 6 }
+    { "id": "local-codex", "role": "Codex", "engine": "codex", "provider": "openai", "model": "default", "permissionMode": "auto", "capabilities": ["develop"], "projects": ["agent-os"], "maxConcurrency": 6 }
   ]
 }

@@ -56,7 +56,20 @@ export class CoreClient {
   /** 执行中的 Agent 在做什么（大厅 L6 的第一步：旁观） */
   stageActivity(stageId:string,attempt?:number): Promise<import('./types.js').StageActivity> { return this.request(`/api/v1/stages/${encodeURIComponent(stageId)}/activity${attempt?`?attempt=${attempt}`:''}`); }
   /** 给执行中的 Agent 补充一条消息（PC-07 第一片）；不能补充时核心以 409 说明原因 */
-  sendStageInput(stageId:string,body:string): Promise<{seq:number}> { return this.request(`/api/v1/stages/${encodeURIComponent(stageId)}/input`,{method:'POST',body:JSON.stringify({body})}); }
+  /** 给会话发消息；attachments 为已上传附件的 id（只适用于本机驾驶舱会话） */
+  sendStageInput(stageId:string,body:string,attachments:string[]=[]): Promise<{seq:number}> { return this.request(`/api/v1/stages/${encodeURIComponent(stageId)}/input`,{method:'POST',body:JSON.stringify(attachments.length?{body,attachments}:{body})}); }
+  /** 上传一个附件：请求体是文件原始字节，文件名经 X-Attachment-Name（URI 编码）传 */
+  uploadAttachment(file: Blob, name: string): Promise<import('./cockpit.js').SessionAttachment> {
+    return this.request('/api/v1/attachments', { method: 'POST', body: file,
+      headers: { 'content-type': file.type || 'application/octet-stream', 'x-attachment-name': encodeURIComponent(name) } });
+  }
+  /** 读取附件内容（预览用）；Bearer 令牌不能放进 <img src>，所以先取成 Blob 再生成 blob: 地址 */
+  async attachmentBlob(id: string): Promise<Blob> {
+    const res = await fetch(`${this.baseUrl}/api/v1/attachments/${encodeURIComponent(id)}`, { headers: { authorization: `Bearer ${this.token}` } });
+    if (res.status === 401) throw new AuthError('令牌无效或已被吊销');
+    if (!res.ok) throw new Error(`HTTP ${res.status}`);
+    return res.blob();
+  }
   /** 直接接管 / 打断这一步 / 交还总管（PC-07 第二片）；不能时核心以 409 说明原因 */
   stageTakeover(stageId:string,action:'takeover'|'interrupt'|'handback',attempt:number): Promise<unknown> { return this.request(`/api/v1/stages/${encodeURIComponent(stageId)}/${action}?attempt=${attempt}`,{method:'POST'}); }
   /** 接管期间的工具审批（PC-07 第三片）：允许这一次或拒绝 */
@@ -120,6 +133,9 @@ export class CoreClient {
   }
   setSessionPermissionMode(stageId: string, attempt: number, mode: import('./types.js').PermissionMode): Promise<{ permissionMode: import('./types.js').PermissionMode }> {
     return this.request(`/api/v1/stages/${encodeURIComponent(stageId)}/permission-mode?attempt=${attempt}`, { method: 'POST', body: JSON.stringify({ mode }) });
+  }
+  setSessionModel(stageId: string, attempt: number, model: string): Promise<{ model: string; appliesNextTurn?: boolean; session?: import('./cockpit.js').Session }> {
+    return this.request(`/api/v1/stages/${encodeURIComponent(stageId)}/model?attempt=${attempt}`, { method: 'POST', body: JSON.stringify({ model }) });
   }
 
   setup(): Promise<SetupSnapshot> { return this.request('/api/v1/setup'); }

@@ -17,6 +17,8 @@
 import { existsSync, readdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import type { ApprovalRequest, AttemptInbox, InboxEntry, TurnSignal } from './live-input.js';
+import type { CockpitPermissionMode } from './permission.js';
+import { publicAttachment, type DeliveredAttachment } from './attachments.js';
 
 /** Codex 的会话目录在容器里的位置：按工作项挂数据目录 sessions/<工作项>/codex，新容器里也能 thread/resume */
 export const CODEX_HOME_MOUNT = '/home/node/.codex';
@@ -30,8 +32,9 @@ export function codexRequestLine(seq: number, method: string, params: Record<str
 }
 
 /** 用户消息的输入项 */
-function textInput(text: string): Array<{ type: 'text'; text: string }> {
-  return [{ type: 'text', text }];
+/** turn/start、turn/steer 的输入：文字在前，图片以 localImage 交本机路径（Codex 自己读文件，不经 base64） */
+function textInput(text: string, attachments: readonly DeliveredAttachment[] = []): Array<{ type: 'text'; text: string } | { type: 'localImage'; path: string }> {
+  return [{ type: 'text', text }, ...attachments.filter(item => item.kind === 'image').map(item => ({ type: 'localImage' as const, path: item.path }))];
 }
 
 /**
@@ -57,17 +60,43 @@ export function codexSessionExists(codexHome: string, threadId: string): boolean
   return codexSessionFiles(codexHome, threadId).length > 0;
 }
 
-/** 审批策略：无人值守 never（不会来问），接管的人开的轮 on-request（越过沙箱时问人） */
-export type CodexApprovalPolicy = 'never' | 'on-request';
+/** Codex app-server 审批策略与沙箱模式；统一由驾驶舱三档映射，同时保留 Docker Worker 契约。 */
+export type CodexApprovalPolicy = 'never' | 'on-request' | 'untrusted';
+export type CodexSandboxMode = 'read-only' | 'workspace-write' | 'danger-full-access';
+export type CodexSandboxPolicy =
+  | { type: 'dangerFullAccess' }
+  | { type: 'workspaceWrite'; writableRoots: string[]; networkAccess: boolean; excludeTmpdirEnvVar: boolean; excludeSlashTmp: boolean };
+
+const WORKSPACE_WRITE_POLICY: CodexSandboxPolicy = {
+  type: 'workspaceWrite', writableRoots: [], networkAccess: false, excludeTmpdirEnvVar: false, excludeSlashTmp: false,
+};
+
+/** 驾驶舱三档统一权限映射到 Codex app-server 的 approvalPolicy 与 sandbox / sandboxPolicy。 */
+export function codexTurnSettings(mode: CockpitPermissionMode): {
+  approvalPolicy: CodexApprovalPolicy;
+  sandbox: CodexSandboxMode;
+  sandboxPolicy: CodexSandboxPolicy;
+} {
+  if (mode === 'default' || mode === 'untrusted') {
+    return { approvalPolicy: 'untrusted', sandbox: 'workspace-write', sandboxPolicy: WORKSPACE_WRITE_POLICY };
+  }
+  if (mode === 'bypassPermissions' || mode === 'never') {
+    return { approvalPolicy: 'never', sandbox: 'danger-full-access', sandboxPolicy: { type: 'dangerFullAccess' } };
+  }
+  return { approvalPolicy: 'on-request', sandbox: 'workspace-write', sandboxPolicy: WORKSPACE_WRITE_POLICY };
+}
 
 /**
  * 启动时的握手，写在 inbox 开头：initialize、initialized，然后开新线程或接上已有线程（第五片）。
  * @param thread.resume 接上的线程 id；没有时开新线程
  */
-export function codexHandshake(inbox: AttemptInbox, thread: { cwd: string; sandbox: string; approvalPolicy: CodexApprovalPolicy; resume?: string }): void {
+export function codexHandshake(inbox: AttemptInbox, thread: { cwd: string; sandbox: string; approvalPolicy: CodexApprovalPolicy; model?: string; resume?: string }): void {
   inbox.send(seq => codexRequestLine(seq, 'initialize', { clientInfo: CLIENT_INFO }), { actor: 'core', kind: 'protocol', method: 'initialize' });
   inbox.send(JSON.stringify({ method: 'initialized' }), { actor: 'core', kind: 'protocol', method: 'initialized' });
-  const params = { cwd: thread.cwd, approvalPolicy: thread.approvalPolicy, sandbox: thread.sandbox };
+  const params = {
+    cwd: thread.cwd, approvalPolicy: thread.approvalPolicy, sandbox: thread.sandbox,
+    ...(thread.model && thread.model !== 'default' ? { model: thread.model } : {}),
+  };
   if (thread.resume) inbox.send(seq => codexRequestLine(seq, 'thread/resume', { ...params, threadId: thread.resume }), { actor: 'core', kind: 'protocol', method: 'thread/resume' });
   else inbox.send(seq => codexRequestLine(seq, 'thread/start', params), { actor: 'core', kind: 'protocol', method: 'thread/start' });
 }
@@ -151,10 +180,22 @@ export interface CodexState {
   sessionPath?: string;
   /** 本次尝试真正取得线程的时间；重放日志时保留，失败的 resume 不产生此边界。 */
   acquiredAt?: string;
+  /** thread/start 或 thread/resume 首次回报的默认模型，供运行中切回 default 时使用 */
+  initialModel?: string;
+  /** 当前线程最近一次已确认的模型 */
+  model?: string;
   /** 正在进行的一轮；空闲时没有 */
   turnId?: string;
   /** 已经结束（或被拒绝）的 turn/start 里最大的输入序号：比它新的 turn/start 还在路上 */
   settledStartSeq: number;
+}
+
+function resolveTurnModel(requested: string | undefined, state: Pick<CodexState, 'initialModel' | 'model'>): string | undefined {
+  if (!requested) return undefined;
+  if (requested === 'default') {
+    return state.initialModel && state.model !== state.initialModel ? state.initialModel : undefined;
+  }
+  return requested;
 }
 
 const STATE_FILE = 'codex.json';
@@ -166,8 +207,8 @@ export function readCodexState(controlDir: string): CodexState {
 }
 
 /** 记下任务提示词（只给当前用户）；接着会话时不发提示词，不调用 */
-export function saveCodexPrompt(controlDir: string, text: string, label?: string): void {
-  writeFileSync(join(controlDir, PROMPT_FILE), JSON.stringify({ text, ...(label ? { label } : {}) }), { mode: 0o600 });
+export function saveCodexPrompt(controlDir: string, text: string, label?: string, attachments: readonly DeliveredAttachment[] = []): void {
+  writeFileSync(join(controlDir, PROMPT_FILE), JSON.stringify({ text, ...(label ? { label } : {}), ...(attachments.length ? { attachments } : {}) }), { mode: 0o600 });
 }
 
 /** inbox 里还在路上的 turn/start：比已结束的都新、没有被拒绝 */
@@ -190,12 +231,19 @@ function policyFor(inbox: AttemptInbox): CodexApprovalPolicy {
  * 两者之间刚好切换（这一轮刚结束 / 刚开始）时 Codex 会拒绝，CodexDriver 换另一种再发一次。
  * @throws 线程还没建立、或空闲且没人接管（输入马上就要关闭）
  */
-export function codexSendText(inbox: AttemptInbox, controlDir: string, text: string, actor: string, approvalPolicy?: CodexApprovalPolicy, label = text): number {
+export function codexSendText(inbox: AttemptInbox, controlDir: string, text: string, actor: string, approvalPolicy?: CodexApprovalPolicy, label = text, sandboxPolicy?: CodexSandboxPolicy, model?: string,
+  attachments: readonly DeliveredAttachment[] = []): number {
   const state = readCodexState(controlDir);
   if (!state.threadId) throw new Error('Codex 的会话还没建立好，请稍后再发');
-  if (state.turnId) return inbox.send(seq => codexRequestLine(seq, 'turn/steer', { threadId: state.threadId, expectedTurnId: state.turnId, input: textInput(text) }), { actor, text: label, method: 'turn/steer' });
+  const meta = { actor, text: label, ...(attachments.length ? { attachments: attachments.map(publicAttachment) } : {}) };
+  if (state.turnId) return inbox.send(seq => codexRequestLine(seq, 'turn/steer', { threadId: state.threadId, expectedTurnId: state.turnId, input: textInput(text, attachments) }), { ...meta, method: 'turn/steer' });
   if (!inbox.takenOver() && !codexBusy(inbox, state)) throw new Error('这次执行已经给出结论或已结束，补充的消息不会再送达');
-  return inbox.send(seq => codexRequestLine(seq, 'turn/start', { threadId: state.threadId, input: textInput(text), approvalPolicy: approvalPolicy ?? policyFor(inbox) }), { actor, text: label, method: 'turn/start' });
+  const turnModel = resolveTurnModel(model, state);
+  return inbox.send(seq => codexRequestLine(seq, 'turn/start', {
+    threadId: state.threadId, input: textInput(text, attachments), approvalPolicy: approvalPolicy ?? policyFor(inbox),
+    ...(sandboxPolicy ? { sandboxPolicy } : {}),
+    ...(turnModel ? { model: turnModel } : {}),
+  }), { ...meta, method: 'turn/start' });
 }
 
 /**
@@ -227,7 +275,7 @@ export class CodexDriver {
   private failure: string | undefined;
 
   constructor(private readonly inbox: AttemptInbox, private readonly controlDir: string,
-    private readonly options: { approvalPolicy?: () => CodexApprovalPolicy } = {}) {
+    private readonly options: { approvalPolicy?: () => CodexApprovalPolicy; sandboxPolicy?: () => CodexSandboxPolicy; model?: () => string | undefined } = {}) {
     this.previousState = readCodexState(controlDir);
     this.state = { settledStartSeq: 0 };
   }
@@ -270,9 +318,21 @@ export class CodexDriver {
         return;
       }
       const sessionPath = (message.result?.thread as { path?: unknown }).path;
+      const resultModel = typeof message.result?.model === 'string' && message.result.model.trim()
+        ? message.result.model.trim()
+        : typeof (message.result?.thread as { model?: unknown } | undefined)?.model === 'string'
+          ? String((message.result?.thread as { model?: unknown }).model).trim() || undefined
+          : undefined;
+      const model = resultModel ?? this.state.model ?? this.previousState.model;
+      const initialModel = this.state.initialModel ?? this.previousState.initialModel ?? resultModel;
       const acquiredAt = (this.state.threadId === threadId ? this.state.acquiredAt : undefined)
         ?? (this.previousState.threadId === threadId ? this.previousState.acquiredAt ?? entry.at : new Date().toISOString());
-      this.save({ ...this.state, threadId, acquiredAt, ...(typeof sessionPath === 'string' ? { sessionPath } : {}) });
+      this.save({
+        ...this.state, threadId, acquiredAt,
+        ...(typeof sessionPath === 'string' ? { sessionPath } : {}),
+        ...(initialModel ? { initialModel } : {}),
+        ...(model ? { model } : {}),
+      });
       this.sendPrompt(threadId);
       return;
     }
@@ -287,6 +347,10 @@ export class CodexDriver {
       }
       const turnId = message.result?.turn?.id;
       if (typeof turnId === 'string') this.startOf.set(turnId, entry.seq);
+      const sentModel = parseRpc(entry.line ?? '{}')?.params?.model;
+      if (typeof sentModel === 'string' && sentModel.trim() && this.state.model !== sentModel.trim()) {
+        this.save({ ...this.state, model: sentModel.trim() });
+      }
       return;
     }
     if (entry.method === 'turn/steer' && message.error) this.retry(entry);
@@ -295,10 +359,16 @@ export class CodexDriver {
   /** 任务提示词作为第一轮；已经发过（重放日志）或没有提示词（接着会话）时不发 */
   private sendPrompt(threadId: string): void {
     if (this.inbox.entries().some(entry => entry.kind === 'prompt') || this.inbox.closed()) return;
-    let prompt: { text: string; label?: string };
+    let prompt: { text: string; label?: string; attachments?: DeliveredAttachment[] };
     try { prompt = JSON.parse(readFileSync(join(this.controlDir, PROMPT_FILE), 'utf8')) as typeof prompt; } catch { return; }
-    this.inbox.send(seq => codexRequestLine(seq, 'turn/start', { threadId, input: textInput(prompt.text), approvalPolicy: this.options.approvalPolicy?.() ?? 'never' }),
-      { actor: 'core', kind: 'prompt', text: prompt.label ?? '（任务提示词）', method: 'turn/start' });
+    const sandboxPolicy = this.options.sandboxPolicy?.();
+    const turnModel = resolveTurnModel(this.options.model?.(), this.state);
+    const attachments = prompt.attachments ?? [];
+    this.inbox.send(seq => codexRequestLine(seq, 'turn/start', {
+      threadId, input: textInput(prompt.text, attachments), approvalPolicy: this.options.approvalPolicy?.() ?? 'never',
+      ...(sandboxPolicy ? { sandboxPolicy } : {}),
+      ...(turnModel ? { model: turnModel } : {}),
+    }), { actor: 'core', kind: 'prompt', text: prompt.label ?? '（任务提示词）', method: 'turn/start', ...(attachments.length ? { attachments: attachments.map(publicAttachment) } : {}) });
   }
 
   /**
@@ -310,10 +380,17 @@ export class CodexDriver {
     if (this.inbox.entries().some(candidate => candidate.kind === 'retry' && candidate.retryOf === entry.seq)) return;
     const { threadId, turnId } = this.state;
     const blocks = parseRpc(entry.line ?? '{}')?.params?.input;
-    const text = Array.isArray(blocks) ? blocks.filter(block => block?.type === 'text').map(block => String(block.text ?? '')).join('\n') : entry.text ?? '';
-    const meta = { actor: entry.actor ?? 'core', text: entry.text ?? text, kind: 'retry' as const, retryOf: entry.seq };
-    if (turnId) this.inbox.send(seq => codexRequestLine(seq, 'turn/steer', { threadId, expectedTurnId: turnId, input: textInput(text) }), { ...meta, method: 'turn/steer' });
-    else if (this.inbox.takenOver()) this.inbox.send(seq => codexRequestLine(seq, 'turn/start', { threadId, input: textInput(text), approvalPolicy: this.options.approvalPolicy?.() ?? policyFor(this.inbox) }), { ...meta, method: 'turn/start' });
+    // 原样重发被拒绝的输入（含 localImage），只换方法
+    const input = Array.isArray(blocks) ? blocks : textInput(entry.text ?? '');
+    const meta = { actor: entry.actor ?? 'core', text: entry.text ?? '', kind: 'retry' as const, retryOf: entry.seq, ...(entry.attachments?.length ? { attachments: entry.attachments } : {}) };
+    const sandboxPolicy = this.options.sandboxPolicy?.();
+    const turnModel = resolveTurnModel(this.options.model?.(), this.state);
+    if (turnId) this.inbox.send(seq => codexRequestLine(seq, 'turn/steer', { threadId, expectedTurnId: turnId, input }), { ...meta, method: 'turn/steer' });
+    else if (this.inbox.takenOver()) this.inbox.send(seq => codexRequestLine(seq, 'turn/start', {
+      threadId, input, approvalPolicy: this.options.approvalPolicy?.() ?? policyFor(this.inbox),
+      ...(sandboxPolicy ? { sandboxPolicy } : {}),
+      ...(turnModel ? { model: turnModel } : {}),
+    }), { ...meta, method: 'turn/start' });
   }
 
   private save(state: CodexState): void {

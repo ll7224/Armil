@@ -12,14 +12,16 @@ import { gunzipSync } from 'node:zlib';
 import { processAlive, processStartedAt } from '../core/process-identity.js';
 import { stageLogPath } from './docker-executor.js';
 import { isShutdown, stagePrompt, type InterruptedAttempt, type StageExecution, type StageExecutor, type StageResult } from './executor.js';
-import { approvalDetail, AttemptInbox, claudeApprovalRequest, claudeInterruptLine, claudeModeLine, claudeSessionExists, claudeSessionPath, claudeSessionProcesses, claudeUserLine, type ApprovalView, type InboxEntry } from './live-input.js';
-import { agyApprovalLine, agyCancelLine, AgyDriver, agyModeLine, agyPermissionRequest, agyPromptLine, agyTranscriptLastStep, agyTranscriptPath, createAgyReplayParser, parseAgyTranscriptRounds } from './agy-live.js';
-import { CodexDriver, codexApprovalLine, codexHandshake, codexInterrupt, codexSendText, codexServerRequest, codexSessionFiles, readCodexState, saveCodexPrompt } from './codex-live.js';
+import { approvalDetail, AttemptInbox, claudeApprovalLine, claudeApprovalRequest, CLAUDE_MODEL_ID_PREFIX, claudeInitializeModels, claudeInitModel, claudeInterruptLine, claudeModelLine, claudeModelResponse, claudeModeLine, claudeSessionExists, claudeSessionPath, claudeSessionProcesses, claudeUserLine, type ApprovalView, type InboxEntry } from './live-input.js';
+import { agyAcpModeForPermission, agyApprovalLine, agyCancelLine, agyConfigOptionLine, AgyDriver, agyModeLine, agyPermissionRequest, agyPromptLine, agyTranscriptLastStep, agyTranscriptPath, createAgyReplayParser, parseAgyTranscriptRounds } from './agy-live.js';
+import { CodexDriver, codexApprovalLine, codexHandshake, codexInterrupt, codexSendText, codexServerRequest, codexSessionFiles, codexTurnSettings, readCodexState, saveCodexPrompt } from './codex-live.js';
 import { parseCodexRolloutRounds, parseCodexSessionRounds } from './codex-session.js';
-import { createClaudeReplayParser, parseClaudeProjectRounds, SESSION_STATUS_PROMPT, syncRoundInputDelivery, type IncrementalReplayParser, type SessionInput, type SessionRound, type SessionState } from './session.js';
-import { AGY_PERMISSION_MODES, CLAUDE_PERMISSION_MODES, defaultPermissionModeForEngine, normalizePermissionMode, type AgyPermissionMode, type CodexPermissionMode, type CockpitPermissionMode } from './permission.js';
+import { createClaudeReplayParser, inputAttachments, parseClaudeProjectRounds, SESSION_STATUS_PROMPT, syncRoundInputDelivery, type IncrementalReplayParser, type SessionInput, type SessionRound, type SessionState } from './session.js';
+import { coerceStoredPermissionMode, defaultPermissionModeForEngine, normalizePermissionMode, type AgyPermissionMode, type CockpitPermissionMode } from './permission.js';
+import { normalizeRequestedModel, validateSessionModel, type LocalModelCatalog, type SessionModelOption } from './session-model.js';
 import type { AgentEngine, ProjectConfig } from './config.js';
 import type { SessionHandoffSource, StageTask, TakeoverSnapshot, TaskStore, WorkItem } from './store.js';
+import { AttachmentStore, inlineImages, publicAttachment, withAttachmentNote, type AttachmentMeta } from './attachments.js';
 
 interface LocalRecord {
   engine: AgentEngine;
@@ -38,6 +40,12 @@ interface LocalRecord {
   lastResultOffset?: number;
   lastTurnEndedAt?: string;
   permissionMode?: CockpitPermissionMode;
+  requestedModel?: string;
+  runtimeModel?: string;
+  runtimeModelSource?: 'claude' | 'codex' | 'acp';
+  runtimeModelOptions?: SessionModelOption[];
+  modelError?: string;
+  modelSettledSeq?: number;
   handedOffAt?: string;
   handoffTranscriptStep?: number;
   resumedTranscriptStep?: number;
@@ -51,6 +59,7 @@ export interface LocalExecutorOptions {
   command?: string[];
   codexCommand?: string[];
   agyCommand?: string[];
+  modelCatalog?: LocalModelCatalog;
   /** 探针/测试可以替换为假 CLI 的环境；正式入口沿用用户环境。 */
   env?: NodeJS.ProcessEnv;
 }
@@ -117,7 +126,15 @@ interface LocalCockpitSession {
   resumedFrom?: number;
   handoff?: { at: string; mode: LocalEscapeMode; command: string };
   permissionMode: CockpitPermissionMode;
-  model?: { value: string; source: 'acp' };
+  model?: {
+    requested?: string;
+    value?: string;
+    source?: 'claude' | 'codex' | 'acp';
+    options?: SessionModelOption[];
+    switchable: boolean;
+    appliesNextTurn?: boolean;
+    error?: string;
+  };
   waitingSince?: string;
   changes?: { files: number; additions: number; deletions: number };
   canAccept: boolean;
@@ -136,7 +153,10 @@ export class LocalStageExecutor implements StageExecutor {
   /** Parsed prefix plus the currently open round for append-only relay logs. */
   private readonly attemptReplayCache = new Map<string, AttemptReplayCache>();
 
-  constructor(private readonly options: LocalExecutorOptions) {}
+  /** 会话附件：开会话与发消息时复制进工作项的附件目录，再按引擎交给 CLI */
+  private readonly attachments: AttachmentStore;
+
+  constructor(private readonly options: LocalExecutorOptions) { this.attachments = new AttachmentStore(options.dataDir); }
 
   private dir(stage: StageTask): string { return join(this.options.dataDir, 'control', `${stage.id}-a${stage.attempts}`); }
   private record(stage: StageTask): LocalRecord | undefined {
@@ -277,7 +297,7 @@ export class LocalStageExecutor implements StageExecutor {
     const rounds = [...cache.stableRounds, ...cache.tailRounds];
     const used = new Set(rounds.flatMap(round => round.inputs.map(input => input.seq)));
     const pendingInputs = this.inputEntries(entries).filter(entry => !used.has(entry.seq)).map(entry => ({
-      seq: entry.seq, text: entry.text ?? '', at: entry.at, delivered: (entry as InboxEntry & { delivered?: boolean }).delivered ?? entry.seq <= acked,
+      seq: entry.seq, text: entry.text ?? '', at: entry.at, delivered: (entry as InboxEntry & { delivered?: boolean }).delivered ?? entry.seq <= acked, ...inputAttachments(entry),
     }));
     return { rounds, pendingInputs };
   }
@@ -394,24 +414,34 @@ export class LocalStageExecutor implements StageExecutor {
     mkdirSync(dir, { recursive: true, mode: 0o700 });
     const inbox = this.inbox(stage);
     inbox.markTakenOver('admin');
-    const permissionMode = normalizePermissionMode(agent.engine, previous?.permissionMode ?? workItem.permissionMode ?? agent.permissionMode ?? defaultPermissionModeForEngine(agent.engine));
+    const rawPermissionMode = previous?.permissionMode ?? workItem.permissionMode ?? agent.permissionMode ?? defaultPermissionModeForEngine(agent.engine);
+    const permissionMode = previous?.permissionMode
+      ? coerceStoredPermissionMode(rawPermissionMode)
+      : normalizePermissionMode(agent.engine, rawPermissionMode);
+    const requestedModel = normalizeRequestedModel(previous?.requestedModel ?? workItem.model ?? agent.model);
     const sessionId = previousSessionId ?? (agent.engine === 'claude-code' ? randomUUID() : undefined);
-    const record: LocalRecord = { engine: agent.engine, ...(sessionId ? { sessionId } : {}), worktree, branch, base, permissionMode,
+    const record: LocalRecord = { engine: agent.engine, ...(sessionId ? { sessionId } : {}), worktree, branch, base, permissionMode, requestedModel,
       startedAt: new Date().toISOString(), controlDir: dir, ...(resuming ? { resumedFrom: stage.resumedFrom } : {}),
       ...(resumedTranscriptStep === undefined ? {} : { resumedTranscriptStep }) };
     writeJson(join(dir, 'local.json'), record);
-    const prompt = `${stagePrompt(workItem, stage, agent, execution.approvals, execution.briefing)}\n\n${SESSION_STATUS_PROMPT}`;
-    if (!resuming && agent.engine === 'claude-code') inbox.send(claudeUserLine(prompt), { kind: 'prompt', actor: 'admin', text: workItem.goal });
+    // 开会话时带的附件：接着会话时不再发提示词，也就不再送达
+    const delivered = resuming ? [] : this.attachments.deliver(workItem.id, workItem.attachments ?? []);
+    const shown = delivered.length ? { attachments: delivered.map(publicAttachment) } : {};
+    const prompt = `${withAttachmentNote(stagePrompt(workItem, stage, agent, execution.approvals, execution.briefing), delivered)}\n\n${SESSION_STATUS_PROMPT}`;
+    if (!resuming && agent.engine === 'claude-code') inbox.send(claudeUserLine(prompt, inlineImages(delivered)), { kind: 'prompt', actor: 'admin', text: workItem.goal, ...shown });
     if (agent.engine === 'codex') {
-      if (!resuming) saveCodexPrompt(dir, prompt, workItem.goal);
-      codexHandshake(inbox, { cwd: worktree, sandbox: 'workspace-write', approvalPolicy: permissionMode as CodexPermissionMode,
+      if (!resuming) saveCodexPrompt(dir, prompt, workItem.goal, delivered);
+      const codexStart = codexTurnSettings(permissionMode);
+      codexHandshake(inbox, { cwd: worktree, sandbox: codexStart.sandbox, approvalPolicy: codexStart.approvalPolicy,
+        ...(requestedModel !== 'default' ? { model: requestedModel } : {}),
         ...(previousSessionId ? { resume: previousSessionId } : {}) });
     }
     const command = agent.engine === 'agy' ? this.options.agyCommand ?? ['agy', 'acp'] : agent.engine === 'codex'
       ? this.options.codexCommand ?? ['codex', 'app-server'] : this.options.command ?? ['claude'];
     const authMethod = this.options.env?.GEMINI_API_KEY || process.env.GEMINI_API_KEY || command.some(part => /magpie/i.test(part)) ? 'gemini-api-key' : 'oauth-personal';
-    const agyDriver = agent.engine === 'agy' ? new AgyDriver(inbox, dir, { cwd: worktree, permissionMode: permissionMode as AgyPermissionMode, authMethod,
-      ...(previousSessionId ? { resumeSessionId: previousSessionId } : {}), ...(!resuming ? { promptText: prompt, promptLabel: workItem.goal } : {}) }) : undefined;
+    const agyDriver = agent.engine === 'agy' ? new AgyDriver(inbox, dir, { cwd: worktree, permissionMode: permissionMode as AgyPermissionMode,
+      ...(requestedModel !== 'default' ? { requestedModel } : {}), authMethod,
+      ...(previousSessionId ? { resumeSessionId: previousSessionId } : {}), ...(!resuming ? { promptText: prompt, promptLabel: workItem.goal, ...(delivered.length ? { promptAttachments: delivered } : {}) } : {}) }) : undefined;
     agyDriver?.start();
     // 使用仓库同一份 relay，按本次尝试留存 .cjs 副本，脱离 ESM 包规则和之后的代码升级。
     const relay = join(dir, 'relay.cjs');
@@ -424,16 +454,18 @@ export class LocalStageExecutor implements StageExecutor {
     const env = { ...process.env, ...this.options.env };
     delete env.CLAUDECODE; delete env.CLAUDE_CODE_ENTRYPOINT;
     if (agent.engine === 'agy') {
-      env.AGENT_OS_GEMINI_MODEL = agent.model;
-      env.AGENT_OS_GEMINI_SMALL_MODEL = agent.smallModel ?? agent.model;
+      env.AGENT_OS_GEMINI_MODEL = requestedModel !== 'default' ? requestedModel : agent.model;
+      env.AGENT_OS_GEMINI_SMALL_MODEL = agent.smallModel ?? (requestedModel !== 'default' ? requestedModel : agent.model);
     }
     try {
       const cliCommand = agent.engine === 'claude-code'
         ? [...command, '-p', '--input-format', 'stream-json', '--output-format', 'stream-json', '--verbose', '--replay-user-messages',
-          '--permission-mode', permissionMode, '--permission-prompt-tool', 'stdio',
+          '--allow-dangerously-skip-permissions', '--permission-mode', permissionMode, '--permission-prompt-tool', 'stdio',
           ...(resuming ? ['--resume', record.sessionId!] : ['--session-id', record.sessionId!]),
-          ...(agent.model === 'default' ? [] : ['--model', agent.model]), '--append-system-prompt', SESSION_STATUS_PROMPT]
-        : agent.engine === 'codex' ? [...command, ...(agent.model === 'default' ? [] : ['-c', `model=${JSON.stringify(agent.model)}`])] : command;
+          // 放开这个工作项的附件目录：读附件不用每次审批（Codex 的 workspace-write 本来就能读工作区外的文件）
+          '--add-dir', this.attachments.workItemDir(workItem.id),
+          ...(requestedModel === 'default' ? [] : ['--model', requestedModel]), '--append-system-prompt', SESSION_STATUS_PROMPT]
+        : agent.engine === 'codex' ? [...command, ...(requestedModel === 'default' ? [] : ['-c', `model=${JSON.stringify(requestedModel)}`])] : command;
       const relayProcess = spawn(process.execPath, [relay, dir, '--local', '--', ...cliCommand],
       { cwd: worktree, env, detached: true, stdio: ['ignore', stdout, stderr] });
       await new Promise<void>((resolve, reject) => { relayProcess.once('spawn', resolve); relayProcess.once('error', reject); });
@@ -456,12 +488,17 @@ export class LocalStageExecutor implements StageExecutor {
     let processedOffset = 0;
     let buffer = '';
     const agyDriver = record.engine === 'agy' ? new AgyDriver(inbox, this.dir(stage), {
-      cwd: record.worktree, permissionMode: (record.permissionMode ?? 'default') as (typeof AGY_PERMISSION_MODES)[number],
+      cwd: record.worktree, permissionMode: coerceStoredPermissionMode(record.permissionMode) as AgyPermissionMode,
+      ...(record.requestedModel && record.requestedModel !== 'default' ? { requestedModel: record.requestedModel } : {}),
       ...(record.sessionId ? { resumeSessionId: record.sessionId } : {}),
     }) : undefined;
     const codexDriver = record.engine === 'codex' ? new CodexDriver(inbox, this.dir(stage), {
-      approvalPolicy: () => (this.record(stage)?.permissionMode ?? 'on-request') as CodexPermissionMode,
+      approvalPolicy: () => codexTurnSettings(coerceStoredPermissionMode(this.record(stage)?.permissionMode)).approvalPolicy,
+      sandboxPolicy: () => codexTurnSettings(coerceStoredPermissionMode(this.record(stage)?.permissionMode)).sandboxPolicy,
+      model: () => this.record(stage)?.requestedModel,
     }) : undefined;
+    let syncedClaudeCatalogKey = '';
+    let syncedAgyCatalogKey = '';
     const readOutput = async () => {
       const size = statSync(logPath).size;
       if (size === offset) return;
@@ -478,21 +515,117 @@ export class LocalStageExecutor implements StageExecutor {
         processedOffset += Buffer.byteLength(`${line}\n`);
         const request = record.engine === 'agy' ? agyPermissionRequest(line) : record.engine === 'codex' ? codexServerRequest(line, codexDriver?.fileChanges) : claudeApprovalRequest(line);
         if (request) {
-          inbox.recordRequest(request);
-          if (record.engine === 'codex' && 'unsupported' in request && request.unsupported) inbox.answer(request.id, false, 'core', '驾驶舱暂不支持此 Codex 回调', codexApprovalLine);
+          const unsupportedCodex = record.engine === 'codex' && 'unsupported' in request && request.unsupported;
+          const activeMode = coerceStoredPermissionMode(this.record(stage)?.permissionMode);
+          const alreadyHandled = inbox.approvals().some(candidate => candidate.id === request.id)
+            || inbox.entries().some(entry => (entry.kind === 'approval' || entry.kind === 'approval_auto') && entry.requestId === request.id);
+          if (!unsupportedCodex && activeMode === 'bypassPermissions' && !alreadyHandled && !inbox.closed()) {
+            const responder = record.engine === 'agy' ? agyApprovalLine : record.engine === 'codex' ? codexApprovalLine : claudeApprovalLine;
+            inbox.send(responder(request, true, ''), {
+              actor: 'core', kind: 'approval_auto', requestId: request.id, allow: true, text: '全量放开自动允许',
+            });
+          } else {
+            inbox.recordRequest(request);
+            if (unsupportedCodex) inbox.answer(request.id, false, 'core', '驾驶舱暂不支持此 Codex 回调', codexApprovalLine);
+          }
         }
         agyDriver?.line(line);
         codexDriver?.line(line);
         if (codexDriver) {
           const state = readCodexState(this.dir(stage));
           const latest = this.record(stage);
-          if (latest && state.threadId && latest.sessionId !== state.threadId) writeJson(join(this.dir(stage), 'local.json'), { ...latest, sessionId: state.threadId });
+          if (latest && ((state.threadId && latest.sessionId !== state.threadId)
+            || (state.model && (latest.runtimeModel !== state.model || latest.runtimeModelSource !== 'codex')))) {
+            writeJson(join(this.dir(stage), 'local.json'), {
+              ...latest,
+              ...(state.threadId ? { sessionId: state.threadId } : {}),
+              ...(state.model ? { runtimeModel: state.model, runtimeModelSource: 'codex' as const } : {}),
+            });
+          }
         }
         if (agyDriver) {
           const agyState = agyDriver.snapshot();
           const latest = this.record(stage);
-        if (latest && (latest.sessionId !== agyState.sessionId || latest.permissionMode !== agyState.permissionMode)) {
-            writeJson(join(this.dir(stage), 'local.json'), { ...latest, ...(agyState.sessionId ? { sessionId: agyState.sessionId } : {}), permissionMode: agyState.permissionMode });
+          if (agyState.modelOptions?.length) {
+            const agyKey = JSON.stringify([agyState.initialModel, agyState.modelOptions]);
+            if (agyKey !== syncedAgyCatalogKey) {
+              syncedAgyCatalogKey = agyKey;
+              this.options.modelCatalog?.recordRuntimeOptions('agy', agyState.modelOptions.map(opt => ({ value: opt.value, label: opt.name ?? opt.value })), agyState.initialModel);
+            }
+          }
+          if (latest) {
+            const nextOptions = agyState.modelOptions?.length
+              ? agyState.modelOptions.map(opt => ({ value: opt.value, label: opt.name?.trim() || opt.value, source: 'cli' as const }))
+              : undefined;
+            const hasNewError = agyState.modelErrorSeq !== undefined && agyState.modelErrorSeq > (latest.modelSettledSeq ?? -1);
+            const hasNewSettle = agyState.modelSettledSeq !== undefined && agyState.modelSettledSeq > (latest.modelSettledSeq ?? -1);
+            const next: LocalRecord = { ...latest };
+            let dirty = false;
+            if (agyState.sessionId && next.sessionId !== agyState.sessionId) { next.sessionId = agyState.sessionId; dirty = true; }
+            if (agyState.model && (next.runtimeModel !== agyState.model || next.runtimeModelSource !== 'acp')) {
+              next.runtimeModel = agyState.model; next.runtimeModelSource = 'acp'; dirty = true;
+            }
+            if (nextOptions && JSON.stringify(next.runtimeModelOptions ?? []) !== JSON.stringify(nextOptions)) {
+              next.runtimeModelOptions = nextOptions; dirty = true;
+            }
+            if (hasNewError && agyState.modelError) {
+              next.modelError = agyState.modelError;
+              next.requestedModel = agyState.requestedModel ?? agyState.model ?? next.requestedModel;
+              next.modelSettledSeq = agyState.modelErrorSeq;
+              dirty = true;
+            } else if (hasNewSettle) {
+              delete next.modelError;
+              next.modelSettledSeq = agyState.modelSettledSeq;
+              dirty = true;
+            }
+            if (dirty) writeJson(join(this.dir(stage), 'local.json'), next);
+          }
+        }
+        if (record.engine === 'claude-code') {
+          const initModels = claudeInitializeModels(line);
+          if (initModels) {
+            const nextOptions: SessionModelOption[] = initModels.options.map(item => ({ value: item.value, label: item.label, source: 'cli' }));
+            const latest = this.record(stage);
+            if (latest && nextOptions.length && JSON.stringify(latest.runtimeModelOptions ?? []) !== JSON.stringify(nextOptions)) {
+              writeJson(join(this.dir(stage), 'local.json'), { ...latest, runtimeModelOptions: nextOptions });
+            }
+            const catalogKey = JSON.stringify([initModels.detectedDefault, initModels.options]);
+            if (catalogKey !== syncedClaudeCatalogKey) {
+              syncedClaudeCatalogKey = catalogKey;
+              this.options.modelCatalog?.recordRuntimeOptions('claude-code', initModels.options, initModels.detectedDefault);
+            }
+          }
+          const initModel = claudeInitModel(line);
+          if (initModel) {
+            const latest = this.record(stage);
+            if (latest && (latest.runtimeModel !== initModel || latest.runtimeModelSource !== 'claude')) {
+              writeJson(join(this.dir(stage), 'local.json'), { ...latest, runtimeModel: initModel, runtimeModelSource: 'claude' });
+            }
+          }
+          const modelResp = claudeModelResponse(line);
+          if (modelResp) {
+            const match = inbox.entries().find(entry => entry.kind === 'model' && `${CLAUDE_MODEL_ID_PREFIX}${entry.seq}` === modelResp.requestId);
+            const latest = this.record(stage);
+            if (match && latest && match.seq > (latest.modelSettledSeq ?? -1)) {
+              if (modelResp.ok) {
+                const resolved = modelResp.model ?? match.text ?? latest.runtimeModel;
+                const next: LocalRecord = {
+                  ...latest,
+                  ...(resolved ? { runtimeModel: resolved, runtimeModelSource: 'claude' as const } : {}),
+                  modelSettledSeq: match.seq,
+                };
+                delete next.modelError;
+                writeJson(join(this.dir(stage), 'local.json'), next);
+              } else {
+                const next: LocalRecord = {
+                  ...latest,
+                  requestedModel: latest.runtimeModel ?? 'default',
+                  modelError: modelResp.error,
+                  modelSettledSeq: match.seq,
+                };
+                writeJson(join(this.dir(stage), 'local.json'), next);
+              }
+            }
           }
         }
         let event;
@@ -564,30 +697,34 @@ export class LocalStageExecutor implements StageExecutor {
     }
   }
 
-  session(stage: StageTask, initialPermissionMode: CockpitPermissionMode = 'auto') {
-    if (!stage.attempts) return this.sessionUncached(stage, initialPermissionMode, []);
+  session(stage: StageTask, initialPermissionMode: CockpitPermissionMode = 'auto', initialModel = 'default') {
+    if (!stage.attempts) return this.sessionUncached(stage, initialPermissionMode, [], initialModel);
     const chain = this.sessionChain(stage);
     const key = stage.id;
-    const signature = this.sessionSignature(stage, initialPermissionMode, chain);
+    const signature = this.sessionSignature(stage, initialPermissionMode, initialModel, chain);
     const cached = this.sessionCache.get(key);
     if (cached?.signature === signature) {
       this.sessionCache.delete(key); this.sessionCache.set(key, cached);
       if (stage.status === 'needs_attention' || stage.status === 'failed') return { ...cached.value, resume: this.resumeStateSync(stage) };
       return cached.value;
     }
-    const value = this.sessionUncached(stage, initialPermissionMode, chain);
+    const value = this.sessionUncached(stage, initialPermissionMode, chain, initialModel);
     this.sessionCache.delete(key);
     this.sessionCache.set(key, { signature, value });
     if (this.sessionCache.size > 100) this.sessionCache.delete(this.sessionCache.keys().next().value!);
     return value;
   }
 
-  private sessionUncached(stage: StageTask, initialPermissionMode: CockpitPermissionMode, providedChain: Array<{ attempt: number; dir: string; record: LocalRecord }>): LocalCockpitSession {
+  private sessionUncached(stage: StageTask, initialPermissionMode: CockpitPermissionMode, providedChain: Array<{ attempt: number; dir: string; record: LocalRecord }>, initialModel = 'default'): LocalCockpitSession {
+    const normalizedInitialModel = normalizeRequestedModel(initialModel);
     if (!stage.attempts) return { stageId: stage.id, attempt: 0, state: 'running' as SessionState, rounds: [], pendingInputs: [],
-      permissionMode: initialPermissionMode, canAccept: false, approvals: [], handoffReady: { available: false, reason: '尚无可转交的完成轮次' } };
+      permissionMode: coerceStoredPermissionMode(initialPermissionMode),
+      model: { requested: normalizedInitialModel, switchable: false },
+      canAccept: false, approvals: [], handoffReady: { available: false, reason: '尚无可转交的完成轮次' } };
     const chain = providedChain;
     const record = chain.at(-1)?.record;
     const agyState = record?.engine === 'agy' ? this.agyState(record.controlDir) : undefined;
+    const codexState = record?.engine === 'codex' ? readCodexState(record.controlDir) : undefined;
     const inbox = this.inbox(stage);
     const orderedRounds: SessionRound[] = [];
     let pendingInputs: Array<{ seq: number; text: string; at: string; delivered: boolean }> = [];
@@ -629,8 +766,43 @@ export class LocalStageExecutor implements StageExecutor {
       ...(record ? { ...((record.sessionId ?? agyState?.sessionId) ? { sessionId: record.sessionId ?? agyState?.sessionId } : {}), worktree: record.worktree, branch: record.branch } : {}),
       ...(stage.resumedFrom ? { resumedFrom: stage.resumedFrom } : {}),
       ...(handedOff && record ? { handoff: { at: record.handedOffAt!, mode: record.handoffMode!, command: record.handoffCommand ?? this.handoffCommand(record) } } : {}),
-      permissionMode: record ? normalizePermissionMode(record.engine ?? 'claude-code', record.permissionMode ?? agyState?.permissionMode ?? initialPermissionMode) : initialPermissionMode,
-      ...(record?.engine === 'agy' && typeof agyState?.model === 'string' && agyState.model.trim() ? { model: { value: agyState.model, source: 'acp' as const } } : {}),
+      permissionMode: coerceStoredPermissionMode(record ? record.permissionMode ?? agyState?.permissionMode ?? initialPermissionMode : initialPermissionMode),
+      ...(() => {
+        const engine = record?.engine ?? 'claude-code';
+        const latestModelEntry = inbox.entries().filter(entry => entry.kind === 'model').at(-1);
+        const settledSeq = engine === 'agy'
+          ? Math.max(record?.modelSettledSeq ?? -1, agyState?.modelSettledSeq ?? -1)
+          : (record?.modelSettledSeq ?? -1);
+        const inFlightPending = engine !== 'codex' && Boolean(latestModelEntry && latestModelEntry.seq > settledSeq);
+        const agyErrorCurrent = engine === 'agy' && !inFlightPending && Boolean(
+          agyState?.modelError && (agyState.modelErrorSeq === 0 || (latestModelEntry && agyState.modelErrorSeq === latestModelEntry.seq)),
+        );
+        const requested = normalizeRequestedModel(
+          (agyErrorCurrent && agyState?.requestedModel ? agyState.requestedModel : undefined)
+          ?? record?.requestedModel
+          ?? normalizedInitialModel,
+        );
+        const value = record?.runtimeModel ?? (engine === 'agy' ? agyState?.model : engine === 'codex' ? codexState?.model : undefined);
+        const source = value ? (record?.runtimeModelSource ?? (engine === 'agy' ? 'acp' as const : engine === 'codex' ? 'codex' as const : 'claude' as const)) : undefined;
+        const options = record?.runtimeModelOptions ?? agyState?.modelOptions?.map(opt => ({ value: opt.value, label: opt.name?.trim() || opt.value, source: 'cli' as const }));
+        const agySwitchable = Boolean(agyState?.modelConfigId && (agyState?.modelOptions?.length || record?.runtimeModelOptions?.length));
+        const switchable = stage.status === 'claimed' && !record?.handedOffAt && !record?.acceptedAt && (engine !== 'agy' || agySwitchable);
+        const modelError = record?.modelError ?? (agyErrorCurrent ? agyState?.modelError : undefined);
+        const pending = engine === 'codex'
+          ? Boolean(value && (requested === 'default' ? (codexState?.initialModel && value !== codexState.initialModel) : value !== requested))
+          : inFlightPending;
+        return {
+          model: {
+            requested,
+            ...(typeof value === 'string' && value.trim() ? { value: value.trim(), ...(source ? { source } : {}) } : {}),
+            ...(options?.length ? { options } : {}),
+            switchable,
+            ...(pending ? { pending: true } : {}),
+            ...(engine === 'codex' ? { appliesNextTurn: true } : {}),
+            ...(modelError ? { error: modelError } : {}),
+          },
+        };
+      })(),
       ...(waitingSince ? { waitingSince } : {}),
       canAccept: stage.status === 'claimed' && state === 'review' && !record?.acceptedAt && !pendingInputs.length && !inbox.approvals().some(item => item.status === 'pending'),
       resume: stage.status === 'needs_attention' || stage.status === 'failed' ? this.resumeStateSync(stage) : { available: false, reason: '会话仍在运行或尚无可续接记录' },
@@ -657,7 +829,11 @@ export class LocalStageExecutor implements StageExecutor {
     return claudeSessionExists(this.claudeHome(), sessionId);
   }
 
-  private agyState(controlDir: string): { sessionId?: string; permissionMode?: CockpitPermissionMode; model?: string; ready?: boolean } | undefined {
+  private agyState(controlDir: string): {
+    sessionId?: string; permissionMode?: CockpitPermissionMode; requestedModel?: string; initialModel?: string;
+    model?: string; modelConfigId?: string; modelOptions?: Array<{ value: string; name?: string }>;
+    modelError?: string; modelErrorSeq?: number; modelSettledSeq?: number; ready?: boolean;
+  } | undefined {
     return readJson(join(controlDir, 'agy.json'));
   }
 
@@ -665,7 +841,7 @@ export class LocalStageExecutor implements StageExecutor {
     return this.options.env?.HOME ?? process.env.HOME ?? homedir();
   }
 
-  private sessionSignature(stage: StageTask, initialPermissionMode: CockpitPermissionMode,
+  private sessionSignature(stage: StageTask, initialPermissionMode: CockpitPermissionMode, initialModel: string,
     chain: Array<{ attempt: number; dir: string; record: LocalRecord }>): string {
     const attempts = chain.map(({ attempt, dir, record }) => {
       const log = stageLogPath(this.options.dataDir, stage.id, attempt);
@@ -682,7 +858,7 @@ export class LocalStageExecutor implements StageExecutor {
       return [attempt, ...paths.map(path => `${path}:${fileVersion(path) ?? '-'}`)];
     });
     return JSON.stringify([stage.id, stage.attempts, stage.status, stage.updatedAt, stage.resumedFrom, stage.agentId,
-      initialPermissionMode, attempts]);
+      initialPermissionMode, normalizeRequestedModel(initialModel), attempts]);
   }
 
   private codexHome(): string {
@@ -995,34 +1171,94 @@ export class LocalStageExecutor implements StageExecutor {
     const reason = record?.engine === 'agy' && !handshakeReady ? 'agy ACP 正在建立会话，请稍后再操作' : '本机会话尚未开始或已经结束输入';
     return { available, ...(!available ? { reason: !codexReady ? 'Codex 正在建立会话，请稍后再操作' : reason } : {}), inputs: inbox.inputs(), approvals: this.approvals(inbox) };
   }
-  async sendInput(stage: StageTask, text: string, actor: string): Promise<number> {
+  /**
+   * 给会话发一条消息。
+   * @param text 人写的正文（可以为空，此时只有附件）；回放显示它，CLI 收到的是正文 + 附件说明
+   * @param attachments 已核对存在的附件：复制进工作项的附件目录，图片另按引擎的原生格式随消息送达
+   */
+  async sendInput(stage: StageTask, text: string, actor: string, attachments: AttachmentMeta[] = []): Promise<number> {
     if (!(await this.liveState(stage)).available) throw new Error('本机会话当前不能接收输入');
     const record = this.record(stage);
-    if (record?.engine === 'codex') return codexSendText(this.inbox(stage), this.dir(stage), `${text}\n\n${SESSION_STATUS_PROMPT}`, actor,
-      (record.permissionMode ?? 'on-request') as CodexPermissionMode, text);
+    const delivered = this.attachments.deliver(stage.workItemId, attachments);
+    const body = withAttachmentNote(text, delivered);
+    const shown = delivered.length ? { attachments: delivered.map(publicAttachment) } : {};
+    if (record?.engine === 'codex') {
+      const codexTurn = codexTurnSettings(coerceStoredPermissionMode(record.permissionMode));
+      return codexSendText(this.inbox(stage), this.dir(stage), `${body}\n\n${SESSION_STATUS_PROMPT}`, actor, codexTurn.approvalPolicy, text, codexTurn.sandboxPolicy, record.requestedModel, delivered);
+    }
     if (record?.engine === 'agy') {
       if (!record.sessionId) throw new Error('agy ACP 会话尚未建立');
-      return this.inbox(stage).send(seq => agyPromptLine(seq, record.sessionId!, `${text}\n\n${SESSION_STATUS_PROMPT}`), { text, actor, method: 'session/prompt' });
+      return this.inbox(stage).send(seq => agyPromptLine(seq, record.sessionId!, `${body}\n\n${SESSION_STATUS_PROMPT}`, inlineImages(delivered)), { text, actor, method: 'session/prompt', ...shown });
     }
-    return this.inbox(stage).send(claudeUserLine(text), { text, actor });
+    return this.inbox(stage).send(claudeUserLine(body, inlineImages(delivered)), { text, actor, ...shown });
   }
   async setPermissionMode(stage: StageTask, mode: CockpitPermissionMode, actor: string): Promise<{ from: CockpitPermissionMode; seq?: number }> {
     if (!(await this.liveState(stage)).available) throw new Error('本机会话当前不能切换权限模式');
     const record = this.record(stage);
     if (!record) throw new Error('本机会话记录不存在');
     const normalized = normalizePermissionMode(record.engine, mode);
-    const from = record.permissionMode ?? defaultPermissionModeForEngine(record.engine);
+    const from = coerceStoredPermissionMode(record.permissionMode ?? defaultPermissionModeForEngine(record.engine));
     if (from === normalized) return { from };
     if (!record.sessionId) throw new Error(`${record.engine} 会话尚未建立，不能切换权限模式`);
+    let seq: number | undefined;
     if (record.engine === 'codex') {
-      writeJson(join(this.dir(stage), 'local.json'), { ...record, permissionMode: normalized });
-      return { from }; // Codex accepts policy on the next turn/start, not as a current-turn control RPC.
+      // Codex accepts policy + sandboxPolicy on the next turn/start, not as a current-turn control RPC.
+    } else if (record.engine === 'agy') {
+      if (agyAcpModeForPermission(from) !== agyAcpModeForPermission(normalized)) {
+        seq = this.inbox(stage).send(nextSeq => agyModeLine(nextSeq, record.sessionId!, normalized), { kind: 'permission_mode', actor, text: normalized });
+      }
+    } else {
+      seq = this.inbox(stage).send(nextSeq => claudeModeLine(nextSeq, normalized), { kind: 'permission_mode', actor, text: normalized });
     }
-    const seq = record.engine === 'agy'
-      ? this.inbox(stage).send(seq => agyModeLine(seq, record.sessionId!, normalized as (typeof AGY_PERMISSION_MODES)[number]), { kind: 'permission_mode', actor, text: normalized })
-      : this.inbox(stage).send(seq => claudeModeLine(seq, normalized as (typeof CLAUDE_PERMISSION_MODES)[number]), { kind: 'permission_mode', actor, text: normalized });
     writeJson(join(this.dir(stage), 'local.json'), { ...record, permissionMode: normalized });
-    return { from, seq };
+    if (normalized === 'bypassPermissions') {
+      const responder = record.engine === 'agy' ? agyApprovalLine : record.engine === 'codex' ? codexApprovalLine : undefined;
+      const inbox = this.inbox(stage);
+      for (const pending of inbox.approvals().filter(item => item.status === 'pending')) {
+        inbox.answer(pending.id, true, actor, '', responder);
+      }
+    }
+    return { from, ...(seq !== undefined ? { seq } : {}) };
+  }
+  async setModel(stage: StageTask, model: string, actor: string): Promise<{ from: string; to: string; seq?: number; appliesNextTurn?: boolean }> {
+    if (!(await this.liveState(stage)).available) throw new Error('本机会话当前不能切换模型');
+    const record = this.record(stage);
+    if (!record) throw new Error('本机会话记录不存在');
+    const agyState = record.engine === 'agy' ? this.agyState(this.dir(stage)) : undefined;
+    const knownAgy = record.runtimeModelOptions?.map(opt => opt.value)
+      ?? agyState?.modelOptions?.map(opt => opt.value)
+      ?? this.options.modelCatalog?.knownAgyModelValues();
+    const target = validateSessionModel(record.engine, model, knownAgy);
+    const from = normalizeRequestedModel(record.requestedModel);
+    if (from === target && !record.modelError) return { from, to: target, ...(record.engine === 'codex' ? { appliesNextTurn: true } : {}) };
+    if (!record.sessionId) throw new Error(`${record.engine} 会话尚未建立，不能切换模型`);
+
+    if (record.engine === 'codex') {
+      const next: LocalRecord = { ...record, requestedModel: target };
+      delete next.modelError;
+      writeJson(join(this.dir(stage), 'local.json'), next);
+      return { from, to: target, appliesNextTurn: true };
+    }
+
+    let seq: number;
+    if (record.engine === 'agy') {
+      if (!agyState?.modelConfigId) throw new Error('agy ACP 当前会话未公布模型配置项，暂时不能切换模型');
+      const resolved = target === 'default' ? (agyState.initialModel ?? agyState.model) : target;
+      if (!resolved) throw new Error('agy ACP 当前会话尚无默认模型，暂时不能切回默认');
+      const liveOptions = agyState.modelOptions?.map(opt => opt.value) ?? [];
+      if (liveOptions.length && !liveOptions.includes(resolved)) {
+        throw new Error(`agy ACP 当前不支持模型 ${resolved}（可选：${liveOptions.join('、')}）`);
+      }
+      seq = this.inbox(stage).send(nextSeq => agyConfigOptionLine(nextSeq, record.sessionId!, agyState.modelConfigId!, resolved), {
+        kind: 'model', actor, method: 'session/set_config_option', text: resolved,
+      });
+    } else {
+      seq = this.inbox(stage).send(nextSeq => claudeModelLine(nextSeq, target), { kind: 'model', actor, text: target });
+    }
+    const next: LocalRecord = { ...record, requestedModel: target };
+    delete next.modelError;
+    writeJson(join(this.dir(stage), 'local.json'), next);
+    return { from, to: target, seq };
   }
   async takeOver(): Promise<void> { /* 会话阶段从认领开始就由管理员接管。 */ }
   async interrupt(stage: StageTask, actor: string): Promise<number> {

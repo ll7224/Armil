@@ -126,3 +126,13 @@ node scripts/probes/cockpit/agy-magpie-session.mjs
 `LocalStageExecutor.session()` 以阶段状态、日志、inbox、审批、快照、进程回执和终端 transcript 的文件版本组成缓存签名。未变化的轮询复用同一个解析结果；日志或控制文件变化时才重新解析。核心回归覆盖摘要只取最近页、旧页游标和缓存命中 / 失效；桌面 DOM 回归覆盖旧页加载后摘要轮询仍保留已加载历史，以及新轮次推进摘要页时仍保留被挤出的旧摘要轮次。本轮发现并修复刷新与分页缓存分别使用 stage id / work item id 的键不一致。合成 30 轮 × 200 工具调用与 30,000 行输出仍只在首屏挂最近 10 轮、折叠输出懒加载。
 
 真实 Tauri/WebKit 窗口的滚动与性能仍需 HITL；以上服务端与 DOM 证据不替代真实窗口检查。
+
+## 三引擎会话级模型选择与运行中切换核实
+
+2026-11-23 通过 `node scripts/probes/cockpit/session-models.mjs` 在隔离临时 HOME / CODEX_HOME、localhost-only 假模型服务与 macOS sandbox 下实测本机三个 CLI 二进制，未访问外部网络或真实计费模型：
+
+- **Claude Code**：`--verbose -p --input-format stream-json --output-format stream-json --model sonnet` 启动后，`control_request initialize` 返回 5 个可选模型；首轮实际请求 `body.model` 为 `claude-sonnet-5-5`。随后发送 `control_request set_model`（`model: "haiku"`），收到 `subtype: "success"`（`model: "claude-haiku-5-5"`），次轮 `/v1/messages` 请求即时切换为 `claude-haiku-5-5`。
+- **Codex (`app-server`)**：`model/list` 返回 11 项模型；`thread/start` 传入 `model: "probe-model-one"`，首轮 `/responses` 请求发出 `probe-model-one`；次轮 `turn/start` 传入 `model: "probe-model-two"`，次轮 `/responses` 请求切换为 `probe-model-two`。
+- **agy (`acp`)**：`session/new` 返回 8 个模型 `configOptions`（`currentValue: "gemini-3.1-pro"`）；调用 `session/set_config_option` 切换为 `gemini-4-neon`，返回更新后的 `configOptions` 并收到 `config_option_update` 通知；传入未知模型 `'nonexistent-model-probe'` 返回 JSON-RPC `-32602` 且会话进程维持可用（未崩溃，后续 `session/prompt` 仍正常返回 `end_turn`）。
+
+桌面端 UI 控件在真实打包应用窗口里的交互手感仍待 HITL 确认。
