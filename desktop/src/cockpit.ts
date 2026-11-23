@@ -1,7 +1,9 @@
 import type { PermissionMode, StageApproval, StageTask, UnifiedPermissionMode, WorkItem } from './types.js';
 
 export type SessionState = 'running' | 'question' | 'review' | 'waiting' | 'interrupted' | 'elsewhere' | 'accepted';
-export interface SessionInput { seq: number; text: string; at: string; delivered: boolean }
+/** 会话附件的公开信息（核心 AttachmentSchema）；内容按 id 经 GET /api/v1/attachments/<id> 读取 */
+export interface SessionAttachment { id: string; name: string; mediaType: string; size: number; kind: 'image' | 'file' }
+export interface SessionInput { seq: number; text: string; at: string; delivered: boolean; attachments?: SessionAttachment[] }
 export interface SessionStep {
   kind: 'text' | 'read' | 'search' | 'edit' | 'command' | 'other'; id: string; name: string;
   text?: string; input?: Record<string, unknown>; output?: string; status?: 'running' | 'ok' | 'failed';

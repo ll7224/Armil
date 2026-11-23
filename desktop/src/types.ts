@@ -447,6 +447,8 @@ export interface NewWorkItem {
   model?: string;
   /** 绑定一台远端机器（必须未吊销且允许该项目） */
   machineId?: string;
+  /** 驾驶舱会话开始时带的附件 id（先经 uploadAttachment 上传） */
+  attachments?: string[];
 }
 
 /** 发布任务时按阶段能力可选的执行 Agent；reason 为当前不可用原因 */

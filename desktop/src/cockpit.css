@@ -234,3 +234,39 @@
   .session-queued { padding-left: 0; }
   .session-meta { gap: 5px 10px; }
 }
+
+/* 附件：输入框上方的待发送小卡片、拖放提示、回放里的图片与文件、图片查看框。
+   上传失败只用墨色与虚线（红色只给人的决定）。 */
+.composer-attachments-slot[hidden] { display: none; }
+.composer-attachments { display: flex; flex-wrap: wrap; gap: 8px; margin: 0; padding: 10px 12px 0; list-style: none; }
+.composer-attachment { display: inline-flex; align-items: center; gap: 8px; max-width: 240px; height: 44px; padding: 4px 4px 4px 4px; border: 1px solid var(--grid-strong); border-radius: 5px; background: var(--panel); }
+.composer-attachment[data-state="uploading"] { opacity: 0.7; }
+.composer-attachment[data-state="failed"] { border-style: dashed; border-color: var(--ink-3); background: transparent; }
+.composer-attachment-thumb { width: 34px; height: 34px; flex: none; border-radius: 3px; object-fit: cover; background: var(--sunk); }
+.composer-attachment-icon { display: inline-grid; place-items: center; width: 34px; height: 34px; flex: none; border-radius: 3px; background: var(--sunk); color: var(--ink-2); }
+.composer-attachment-text { display: grid; min-width: 0; line-height: 1.3; }
+.composer-attachment-name { overflow: hidden; color: var(--ink); font-size: 12px; font-weight: 600; text-overflow: ellipsis; white-space: nowrap; }
+.composer-attachment-status { overflow: hidden; color: var(--ink-3); font-family: var(--din); font-size: 12px; text-overflow: ellipsis; white-space: nowrap; }
+.composer-attachment[data-state="failed"] .composer-attachment-status { color: var(--ink-2); font-family: var(--ui); }
+.composer-attachment-remove { flex: none; width: 24px; height: 24px; border: 0; border-radius: 4px; background: transparent; color: var(--ink-3); font-size: 16px; line-height: 1; cursor: pointer; }
+.composer-attachment-remove:hover, .composer-attachment-remove:focus-visible { background: var(--sunk); color: var(--ink); }
+.cockpit-attach-btn { display: inline-grid; place-items: center; width: 32px; height: 32px; padding: 0; border-radius: 5px; color: var(--ink-2); }
+.cockpit-attach-btn:hover:not(:disabled) { background: var(--sunk); color: var(--ink); }
+.session-compose-lead { display: inline-flex; align-items: center; gap: 8px; min-width: 0; }
+.cockpit-composer.is-dragover { border-color: var(--run); border-style: dashed; box-shadow: 0 0 0 3px var(--run-soft); }
+.session-user .session-attachments { grid-column: 2; }
+.session-attachments { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 8px; white-space: normal; }
+.session-attachment { display: inline-flex; align-items: center; gap: 6px; max-width: 260px; padding: 5px 9px; border: 1px solid var(--grid-strong); border-radius: 5px; background: var(--panel); color: var(--ink-2); font-size: 12px; }
+.session-attachment-name { overflow: hidden; color: var(--ink); text-overflow: ellipsis; white-space: nowrap; }
+.session-attachment .n { color: var(--ink-3); font-family: var(--din); }
+.session-attachment.is-image { padding: 0; overflow: hidden; cursor: zoom-in; }
+.session-attachment.is-image img { display: block; max-width: 220px; max-height: 140px; min-width: 48px; min-height: 36px; object-fit: contain; background: var(--sunk); }
+.session-attachment.is-image:focus-visible { outline: 2px solid var(--run); outline-offset: 2px; }
+.session-attachment.is-missing { padding: 5px 9px; cursor: default; }
+.attachment-viewer { max-width: min(92vw, 1400px); max-height: 92vh; padding: 14px; border: 1px solid var(--grid-strong); border-radius: 6px; background: var(--paper); color: var(--ink); box-shadow: 0 30px 60px -20px rgba(0, 0, 0, 0.5); }
+.attachment-viewer::backdrop { background: var(--scrim); }
+.attachment-viewer figure { margin: 0; }
+.attachment-viewer img { display: block; max-width: 100%; max-height: calc(92vh - 110px); margin: 0 auto; object-fit: contain; }
+.attachment-viewer figcaption { margin-top: 8px; color: var(--ink-2); font-size: 12px; text-align: center; }
+.attachment-viewer button { display: block; margin: 10px auto 0; }
+@media (prefers-reduced-motion: reduce) { .cockpit-composer.is-dragover { transition: none; } }
