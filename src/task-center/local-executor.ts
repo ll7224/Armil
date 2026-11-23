@@ -1033,8 +1033,12 @@ export class LocalStageExecutor implements StageExecutor {
         const value = record?.runtimeModel ?? (engine === 'agy' ? agyState?.model : engine === 'codex' ? codexState?.model : undefined);
         const source = value ? (record?.runtimeModelSource ?? (engine === 'agy' ? 'acp' as const : engine === 'codex' ? 'codex' as const : 'claude' as const)) : undefined;
         const options = record?.runtimeModelOptions ?? agyState?.modelOptions?.map(opt => ({ value: opt.value, label: opt.name?.trim() || opt.value, source: 'cli' as const }));
-        const agySwitchable = Boolean(agyState?.modelConfigId && (agyState?.modelOptions?.length || record?.runtimeModelOptions?.length));
-        const switchable = stage.status === 'claimed' && !record?.handedOffAt && !record?.acceptedAt && (engine !== 'agy' || agySwitchable);
+        const interruptedEditable = this.isInterruptedEditable(stage, record);
+        const agySwitchable = Boolean(
+          (agyState?.modelConfigId && (agyState?.modelOptions?.length || record?.runtimeModelOptions?.length))
+          || (interruptedEditable && (record?.runtimeModelOptions?.length || this.options.modelCatalog?.knownAgyModelValues()?.length)),
+        );
+        const switchable = (stage.status === 'claimed' || interruptedEditable) && !record?.handedOffAt && !record?.acceptedAt && (engine !== 'agy' || agySwitchable);
         const modelError = record?.modelError ?? (agyErrorCurrent ? agyState?.modelError : undefined);
         const pending = engine === 'codex'
           ? Boolean(value && (requested === 'default' ? (codexState?.initialModel && value !== codexState.initialModel) : value !== requested))
@@ -1057,8 +1061,8 @@ export class LocalStageExecutor implements StageExecutor {
         const effortValue = record?.runtimeEffort ?? (engine === 'agy' ? agyState?.effort : engine === 'codex' ? codexState?.effort : undefined);
         const effectiveModelForEffort = requested !== 'default' ? requested : (typeof value === 'string' && value.trim() ? value.trim() : 'default');
         const effortMeta = this.resolveEffortMeta(engine, effectiveModelForEffort, options, agyState?.effortOptions);
-        const agyEffortSwitchable = Boolean(agyState?.effortConfigId && (effortMeta.supported?.length ?? 0) > 1);
-        const effortSwitchable = stage.status === 'claimed' && !record?.handedOffAt && !record?.acceptedAt
+        const agyEffortSwitchable = Boolean((agyState?.effortConfigId || interruptedEditable) && (effortMeta.supported?.length ?? 0) > 1);
+        const effortSwitchable = (stage.status === 'claimed' || interruptedEditable) && !record?.handedOffAt && !record?.acceptedAt
           && (engine !== 'agy' || agyEffortSwitchable)
           && (!effortMeta.supported || effortMeta.supported.length > 1);
         const effortError = record?.effortError ?? (agyEffortErrorCurrent ? agyState?.effortError : undefined);
@@ -1497,13 +1501,22 @@ export class LocalStageExecutor implements StageExecutor {
     }
     return this.inbox(stage).send(claudeUserLine(body, inlineImages(delivered)), { text, actor, ...shown });
   }
+  private isInterruptedEditable(stage: StageTask, record?: LocalRecord): boolean {
+    return (stage.status === 'needs_attention' || stage.status === 'failed')
+      && Boolean(record && !record.handedOffAt && !record.acceptedAt);
+  }
   async setPermissionMode(stage: StageTask, mode: CockpitPermissionMode, actor: string): Promise<{ from: CockpitPermissionMode; seq?: number }> {
-    if (!(await this.liveState(stage)).available) throw new Error('本机会话当前不能切换权限模式');
     const record = this.record(stage);
+    const interrupted = this.isInterruptedEditable(stage, record);
+    if (!interrupted && !(await this.liveState(stage)).available) throw new Error('本机会话当前不能切换权限模式');
     if (!record) throw new Error('本机会话记录不存在');
     const normalized = normalizePermissionMode(record.engine, mode);
     const from = coerceStoredPermissionMode(record.permissionMode ?? defaultPermissionModeForEngine(record.engine));
     if (from === normalized) return { from };
+    if (interrupted) {
+      writeJson(join(this.dir(stage), 'local.json'), { ...record, permissionMode: normalized });
+      return { from };
+    }
     if (!record.sessionId) throw new Error(`${record.engine} 会话尚未建立，不能切换权限模式`);
     let seq: number | undefined;
     if (record.engine === 'codex') {
@@ -1526,8 +1539,9 @@ export class LocalStageExecutor implements StageExecutor {
     return { from, ...(seq !== undefined ? { seq } : {}) };
   }
   async setModel(stage: StageTask, model: string, actor: string): Promise<{ from: string; to: string; seq?: number; appliesNextTurn?: boolean }> {
-    if (!(await this.liveState(stage)).available) throw new Error('本机会话当前不能切换模型');
     const record = this.record(stage);
+    const interrupted = this.isInterruptedEditable(stage, record);
+    if (!interrupted && !(await this.liveState(stage)).available) throw new Error('本机会话当前不能切换模型');
     if (!record) throw new Error('本机会话记录不存在');
     const agyState = record.engine === 'agy' ? this.agyState(this.dir(stage)) : undefined;
     const knownAgy = record.runtimeModelOptions?.map(opt => opt.value)
@@ -1535,7 +1549,18 @@ export class LocalStageExecutor implements StageExecutor {
       ?? this.options.modelCatalog?.knownAgyModelValues();
     const target = validateSessionModel(record.engine, model, knownAgy);
     const from = normalizeRequestedModel(record.requestedModel);
-    if (from === target && !record.modelError) return { from, to: target, ...(record.engine === 'codex' ? { appliesNextTurn: true } : {}) };
+    if (from === target && !record.modelError) return { from, to: target, ...(record.engine === 'codex' || interrupted ? { appliesNextTurn: true } : {}) };
+    if (interrupted) {
+      const next: LocalRecord = { ...record, requestedModel: target };
+      delete next.modelError;
+      const nextMeta = this.resolveEffortMeta(record.engine, target, record.runtimeModelOptions, agyState?.effortOptions);
+      if (next.requestedEffort && next.requestedEffort !== 'default' && nextMeta.supported?.length && !nextMeta.supported.includes(next.requestedEffort)) {
+        next.requestedEffort = 'default';
+        delete next.effortError;
+      }
+      writeJson(join(this.dir(stage), 'local.json'), next);
+      return { from, to: target, appliesNextTurn: true };
+    }
     if (!record.sessionId) throw new Error(`${record.engine} 会话尚未建立，不能切换模型`);
 
     if (record.engine === 'codex') {
@@ -1579,15 +1604,22 @@ export class LocalStageExecutor implements StageExecutor {
     return { from, to: target, seq };
   }
   async setEffort(stage: StageTask, effort: string, actor: string): Promise<{ from: string; to: string; seq?: number; appliesNextTurn?: boolean }> {
-    if (!(await this.liveState(stage)).available) throw new Error('本机会话当前不能切换思考强度');
     const record = this.record(stage);
+    const interrupted = this.isInterruptedEditable(stage, record);
+    if (!interrupted && !(await this.liveState(stage)).available) throw new Error('本机会话当前不能切换思考强度');
     if (!record) throw new Error('本机会话记录不存在');
     const agyState = record.engine === 'agy' ? this.agyState(this.dir(stage)) : undefined;
     const effectiveModel = record.requestedModel && record.requestedModel !== 'default' ? record.requestedModel : record.runtimeModel ?? 'default';
     const meta = this.resolveEffortMeta(record.engine, effectiveModel, record.runtimeModelOptions, agyState?.effortOptions);
     const target = validateSessionEffort(effort, meta.supported);
     const from = normalizeRequestedEffort(record.requestedEffort);
-    if (from === target && !record.effortError) return { from, to: target, ...(record.engine === 'codex' ? { appliesNextTurn: true } : {}) };
+    if (from === target && !record.effortError) return { from, to: target, ...(record.engine === 'codex' || interrupted ? { appliesNextTurn: true } : {}) };
+    if (interrupted) {
+      const next: LocalRecord = { ...record, requestedEffort: target };
+      delete next.effortError;
+      writeJson(join(this.dir(stage), 'local.json'), next);
+      return { from, to: target, appliesNextTurn: true };
+    }
     if (!record.sessionId) throw new Error(`${record.engine} 会话尚未建立，不能切换思考强度`);
 
     if (record.engine === 'codex') {

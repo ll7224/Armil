@@ -454,3 +454,332 @@ test('cockpit DOM: slim 2-line header, dual-pill compose bar, and effort slider 
   document.dispatchEvent(new dom.window.KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
   assert.equal(document.querySelector('[data-effort-popover="session"]').hidden, true);
 });
+
+test('interrupted session allows switching model, effort, and permission mode before resuming, while accepted locks controls', async t => {
+  const root = mkdtempSync(join(tmpdir(), 'cockpit-interrupted-ctrl-'));
+  const repo = join(root, 'repo');
+  const dataDir = join(root, 'data');
+  const worktreeDir = join(root, 'worktrees');
+  initRepo(repo);
+  mkdirSync(dataDir, { recursive: true });
+  mkdirSync(worktreeDir, { recursive: true });
+
+  const agyScript = join(root, 'fake-agy.mjs');
+  const agyLog = join(root, 'agy-runs.json');
+  const crashFlag = join(root, 'crash-once.flag');
+  writeFileSync(crashFlag, '1');
+  writeFileSync(agyScript, `
+    import { createInterface } from 'node:readline';
+    import { existsSync, readFileSync, unlinkSync, writeFileSync } from 'node:fs';
+    const logPath = ${JSON.stringify(agyLog)};
+    const runs = existsSync(logPath) ? JSON.parse(readFileSync(logPath, 'utf8')) : [];
+    const current = { loaded: false, mode: null, configs: [] };
+    runs.push(current);
+    const flush = () => writeFileSync(logPath, JSON.stringify(runs));
+    flush();
+    let model = 'gemini-4-neon';
+    let effort = 'high';
+    const configOptions = () => [
+      { id: 'model', category: 'model', currentValue: model, options: [
+        { value: 'gemini-4-neon', name: 'Gemini 4 Neon' },
+        { value: 'claude-sonnet-4-6', name: 'Claude Sonnet 4.6' },
+      ] },
+      { id: 'thought_level', category: 'thought_level', currentValue: effort, options: [
+        { value: 'low', name: 'Low' },
+        { value: 'high', name: 'High' },
+      ] },
+    ];
+    const rl = createInterface({ input: process.stdin });
+    rl.on('line', line => {
+      let msg;
+      try { msg = JSON.parse(line); } catch { return; }
+      if (msg.method === 'initialize') { console.log(JSON.stringify({ id: msg.id, result: { protocolVersion: 1, authMethods: [{ id: 'oauth-personal' }] } })); return; }
+      if (msg.method === 'authenticate') { console.log(JSON.stringify({ id: msg.id, result: {} })); return; }
+      if (msg.method === 'session/new') {
+        console.log(JSON.stringify({ id: msg.id, result: { sessionId: 'agy-int-1', configOptions: configOptions() } }));
+        return;
+      }
+      if (msg.method === 'session/load') {
+        current.loaded = true;
+        flush();
+        console.log(JSON.stringify({ id: msg.id, result: { sessionId: msg.params.sessionId, configOptions: configOptions() } }));
+        return;
+      }
+      if (msg.method === 'session/set_mode') {
+        current.mode = msg.params.modeId;
+        flush();
+        console.log(JSON.stringify({ id: msg.id, result: {} }));
+        return;
+      }
+      if (msg.method === 'session/set_config_option') {
+        current.configs.push({ configId: msg.params.configId, value: msg.params.value });
+        if (msg.params.configId === 'model') model = msg.params.value;
+        if (msg.params.configId === 'thought_level') effort = msg.params.value;
+        flush();
+        console.log(JSON.stringify({ id: msg.id, result: { configOptions: configOptions() } }));
+        return;
+      }
+      if (msg.method === 'session/prompt') {
+        console.log(JSON.stringify({ method: 'session/update', params: { sessionId: 'agy-int-1', update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: '配额耗尽。\\n状态：等你回答' } } } }));
+        console.log(JSON.stringify({ id: msg.id, result: { stopReason: 'end_turn' } }));
+        if (existsSync(${JSON.stringify(crashFlag)})) {
+          unlinkSync(${JSON.stringify(crashFlag)});
+          setTimeout(() => process.exit(0), 40);
+        }
+      }
+    });
+  `);
+
+  const { db } = openDatabase(join(dataDir, 'task-center.db'));
+  const store = new TaskStore(db);
+  const tokens = new AdminTokenStore(db);
+  const token = tokens.issue();
+  const project = { id: 'p-int', name: 'Test', workspaceDir: repo };
+  const agyAgent = { id: 'agy', role: 'agy', capabilities: ['develop'], engine: 'agy', provider: 'google', model: 'gemini-4-neon', permissionMode: 'auto', projects: ['p-int'], maxConcurrency: 2 };
+  const modelCatalog = new LocalModelCatalog(dataDir, {
+    probe: async () => ({
+      engine: 'agy',
+      status: 'ready',
+      models: [
+        { value: 'gemini-4-neon', label: 'Gemini 4 Neon', supportedEfforts: ['low', 'high'], defaultEffort: 'high' },
+        { value: 'claude-sonnet-4-6', label: 'Claude Sonnet 4.6', supportedEfforts: ['low', 'high'], defaultEffort: 'high' },
+      ],
+      detectedDefault: 'gemini-4-neon',
+      defaultSupportedEfforts: ['low', 'high'],
+      defaultEffort: 'high',
+      probedAt: '2026-11-23T00:00:00Z',
+    }),
+  });
+  await modelCatalog.warm(['agy']);
+  const executor = new LocalStageExecutor({
+    dataDir, worktreeDir, env: { ...process.env, HOME: root },
+    agyCommand: [process.execPath, agyScript],
+    modelCatalog,
+  });
+  const scheduler = new TaskScheduler(store, executor, [project], {
+    owner: 'int-test-core',
+    agents: new AgentRegistry([agyAgent], [project], [], {}, true),
+    leaseMs: 5_000,
+    pollIntervalMs: 40,
+    globalConcurrency: 2,
+  });
+  const server = createTaskCenterServer({
+    store, tokens, projects: [project],
+    controls: scheduler,
+    liveInput: executor,
+    cockpit: { executor, projectId: project.id, agents: [agyAgent], modelCatalog },
+  });
+  const port = await new Promise(resolve => server.listen(0, '127.0.0.1', () => resolve(server.address().port)));
+  scheduler.start();
+  const baseUrl = `http://127.0.0.1:${port}`;
+  const req = async (path, method = 'GET', body) => {
+    const res = await fetch(`${baseUrl}${path}`, {
+      method,
+      headers: { authorization: `Bearer ${token}`, ...(body ? { 'content-type': 'application/json' } : {}) },
+      ...(body ? { body: JSON.stringify(body) } : {}),
+    });
+    return { status: res.status, body: await res.json() };
+  };
+  const until = async (fn, ms = 12000) => {
+    const end = Date.now() + ms;
+    while (true) {
+      const value = await fn();
+      if (value) return value;
+      if (Date.now() > end) throw new Error('Timed out waiting for condition');
+      await new Promise(r => setTimeout(r, 40));
+    }
+  };
+  t.after(async () => {
+    await scheduler.stop();
+    for (const item of store.listWorkItems()) {
+      for (const stage of store.listStageTasks(item.id)) {
+        await executor.ensureStopped(stage).catch(() => {});
+      }
+    }
+    modelCatalog.stop();
+    server.closeAllConnections();
+    await new Promise(r => server.close(r));
+    db.close();
+    rmSync(root, { recursive: true, force: true, maxRetries: 3 });
+  });
+
+  const created = await req('/api/v1/work-items', 'POST', {
+    projectId: project.id, title: '中断切模型', goal: '先跑一轮再中断', template: 'session',
+    agents: { develop: 'agy' }, permissionMode: 'default', model: 'default', effort: 'high',
+  });
+  assert.equal(created.status, 201);
+  const stageId = created.body.stages[0].id;
+
+  // Wait for first attempt to exit and become needs_attention / interrupted
+  const interruptedItem = await until(async () => {
+    const snap = await req('/api/v1/cockpit');
+    const item = snap.body.items.find(it => it.stage.id === stageId);
+    return item?.stage.status === 'needs_attention' && item.session.state === 'interrupted' ? item : null;
+  });
+  assert.equal(interruptedItem.session.model.switchable, true);
+  assert.equal(interruptedItem.session.effort.switchable, true);
+
+  // Switch model, effort, and permission mode while interrupted
+  const mRes = await req(`/api/v1/stages/${stageId}/model?attempt=1`, 'POST', { model: 'claude-sonnet-4-6' });
+  assert.equal(mRes.status, 202);
+  assert.equal(mRes.body.model, 'claude-sonnet-4-6');
+  assert.equal(mRes.body.appliesNextTurn, true);
+
+  const eRes = await req(`/api/v1/stages/${stageId}/effort?attempt=1`, 'POST', { effort: 'low' });
+  assert.equal(eRes.status, 202);
+  assert.equal(eRes.body.effort, 'low');
+
+  const pRes = await req(`/api/v1/stages/${stageId}/permission-mode?attempt=1`, 'POST', { mode: 'bypassPermissions' });
+  assert.equal(pRes.status, 202);
+  assert.equal(pRes.body.permissionMode, 'bypassPermissions');
+
+  // Verify cockpit snapshot reflects persisted settings and 0 interventions counted
+  const afterEdit = await req('/api/v1/cockpit');
+  const editedItem = afterEdit.body.items.find(it => it.stage.id === stageId);
+  assert.equal(editedItem.session.model.requested, 'claude-sonnet-4-6');
+  assert.equal(editedItem.session.effort.requested, 'low');
+  assert.equal(editedItem.session.permissionMode, 'bypassPermissions');
+  assert.equal(afterEdit.body.todayInterventions.called, 0);
+  assert.equal(afterEdit.body.todayInterventions.proactive, 0);
+
+  // Resume the session and verify the resumed agy ACP process applies the new mode, model, and effort!
+  const resumeRes = await req(`/api/v1/work-items/${created.body.id}/resume`, 'POST', { stageId, attempt: 1 });
+  assert.equal(resumeRes.status, 200);
+  const resumedRun = await until(() => {
+    const runs = JSON.parse(readFileSync(agyLog, 'utf8'));
+    const second = runs[1];
+    return second?.loaded
+      && second.configs.some(c => c.configId === 'model' && c.value === 'claude-sonnet-4-6')
+      && second.configs.some(c => c.configId === 'thought_level' && c.value === 'low')
+      ? second : null;
+  });
+  assert.equal(resumedRun.mode, 'auto');
+
+  // Mark accepted -> controls must become non-switchable and reject changes with 409
+  const liveSnap = await req('/api/v1/cockpit');
+  const attempt2 = liveSnap.body.items.find(it => it.stage.id === stageId).stage.attempts;
+  const localPath = join(dataDir, 'control', `${stageId}-a${attempt2}`, 'local.json');
+  const rec = JSON.parse(readFileSync(localPath, 'utf8'));
+  writeFileSync(localPath, JSON.stringify({ ...rec, acceptedAt: new Date().toISOString() }));
+  const acceptedSnap = await req('/api/v1/cockpit');
+  const acceptedItem = acceptedSnap.body.items.find(it => it.stage.id === stageId);
+  assert.equal(acceptedItem.session.model.switchable, false);
+  assert.equal(acceptedItem.session.effort.switchable, false);
+  const rejectModel = await req(`/api/v1/stages/${stageId}/model?attempt=${attempt2}`, 'POST', { model: 'gemini-4-neon' });
+  assert.equal(rejectModel.status, 409);
+});
+
+test('Cockpit DOM: interrupted session enables controls and places input-note in footer; accepted dims disabled selects', async t => {
+  const dom = new JSDOM('<!doctype html><div id="app"></div>', { url: 'http://cockpit-int.invalid/' });
+  const originals = new Map(['window', 'document', 'FormData', 'AbortController', 'fetch', 'EventSource'].map(key => [key, globalThis[key]]));
+  Object.assign(globalThis, {
+    window: dom.window, document: dom.window.document,
+    FormData: dom.window.FormData, AbortController: dom.window.AbortController,
+    EventSource: undefined,
+  });
+
+  const at = '2026-11-23T16:30:00.000Z';
+  const calls = [];
+  const snapshot = {
+    available: true,
+    project: { id: 'p', name: '偃师' },
+    agents: [
+      {
+        id: 'agy', name: 'agy', engine: 'agy', permissionMode: 'auto', allowCustomModel: false,
+        models: [
+          { value: 'default', label: '跟随 CLI 默认', source: 'default', supportedEfforts: ['low', 'high'], defaultEffort: 'high' },
+          { value: 'gemini-4-neon', label: 'Gemini 4 Neon', source: 'cli', supportedEfforts: ['low', 'high'], defaultEffort: 'high' },
+          { value: 'claude-sonnet-4-6', label: 'Claude Sonnet 4.6', source: 'cli', supportedEfforts: ['low', 'high'], defaultEffort: 'high' },
+        ],
+      },
+    ],
+    todayInterventions: { called: 0, proactive: 0, acceptance: 0, handoff: 0, escape: 0 },
+    items: [
+      {
+        workItem: { id: 'w-int', projectId: 'p', title: '配额耗尽中断', goal: '测试', template: 'session', status: 'needs_attention', requestedAgents: { develop: 'agy' }, createdAt: at, updatedAt: at },
+        stage: { id: 's-int', workItemId: 'w-int', stageKey: 'session', agentId: 'agy', status: 'needs_attention', attempts: 1, updatedAt: at },
+        session: {
+          stageId: 's-int', attempt: 1, state: 'interrupted', branch: 'agent-os/int', worktree: '/tmp/wt', permissionMode: 'bypassPermissions',
+          model: { requested: 'default', value: 'gemini-4-neon', source: 'acp', switchable: true, options: [{ value: 'gemini-4-neon', label: 'Gemini 4 Neon', source: 'cli' }, { value: 'claude-sonnet-4-6', label: 'Claude Sonnet 4.6', source: 'cli' }] },
+          effort: { requested: 'high', value: 'high', supported: ['low', 'high'], defaultEffort: 'high', switchable: true },
+          canAccept: false, approvals: [], pendingInputs: [],
+          resume: { available: true, reason: '本机会话已中断（退出码 0）' },
+          rounds: [{ number: 1, inputs: [{ seq: 1, text: '继续', at, delivered: true }], steps: [], state: 'interrupted', conclusion: '配额耗尽' }],
+        },
+      },
+      {
+        workItem: { id: 'w-acc', projectId: 'p', title: '已验收', goal: '完成', template: 'session', status: 'done', requestedAgents: { develop: 'agy' }, createdAt: at, updatedAt: at },
+        stage: { id: 's-acc', workItemId: 'w-acc', stageKey: 'session', agentId: 'agy', status: 'done', attempts: 1, updatedAt: at },
+        session: {
+          stageId: 's-acc', attempt: 1, state: 'accepted', branch: 'agent-os/acc', worktree: '/tmp/wt2', permissionMode: 'auto',
+          model: { requested: 'gemini-4-neon', value: 'gemini-4-neon', source: 'acp', switchable: false, options: [{ value: 'gemini-4-neon', label: 'Gemini 4 Neon', source: 'cli' }] },
+          effort: { requested: 'high', value: 'high', supported: ['low', 'high'], defaultEffort: 'high', switchable: false },
+          canAccept: false, approvals: [], pendingInputs: [],
+          rounds: [{ number: 1, inputs: [{ seq: 1, text: '完成', at, delivered: true }], steps: [], state: 'review', conclusion: '已完成' }],
+        },
+      },
+    ],
+  };
+
+  globalThis.fetch = async (url, options = {}) => {
+    const path = new URL(url).pathname;
+    if (path === '/api/v1/events') return new Response(new ReadableStream({
+      start(controller) { options.signal?.addEventListener('abort', () => { try { controller.close(); } catch {} }, { once: true }); },
+    }), { headers: { 'content-type': 'text/event-stream' } });
+    if (path === '/api/v1/snapshot') return Response.json({ seq: 0, workItems: [] });
+    if (path === '/api/v1/cockpit') return Response.json(snapshot);
+    if (path.endsWith('/model')) {
+      const body = JSON.parse(options.body);
+      calls.push({ path, body });
+      snapshot.items[0].session.model.requested = body.model;
+      return Response.json({ model: body.model, appliesNextTurn: true, session: snapshot.items[0].session }, { status: 202 });
+    }
+    throw new Error(`Unexpected request: ${path}`);
+  };
+
+  const { CoreClient } = await import('../desktop/src/api.ts');
+  const { CockpitApp } = await import('../desktop/src/ui/cockpit.ts');
+  const app = new CockpitApp(new CoreClient('http://cockpit-int.invalid', 'token'), document.querySelector('#app'), () => {}, () => {}, snapshot,
+    undefined, undefined, { pollIntervalMs: 60, minRetryMs: 20, maxRetryMs: 60 });
+  t.after(() => { app.stop(); dom.window.close(); for (const [key, value] of originals) globalThis[key] = value; });
+  const until = async (pred, ms = 2000) => {
+    const end = Date.now() + ms;
+    while (!pred()) { if (Date.now() > end) throw new Error('DOM timeout'); await new Promise(r => setTimeout(r, 10)); }
+  };
+
+  await app.start();
+  // Select interrupted session
+  await until(() => document.querySelector('button[data-session="w-int"]'));
+  document.querySelector('button[data-session="w-int"]').click();
+  await until(() => document.querySelector('[data-session-model]'));
+
+  const modelSelect = document.querySelector('[data-session-model]');
+  const modeSelect = document.querySelector('[data-session-mode]');
+  const effortBtn = document.querySelector('[data-effort-toggle="session"]');
+  assert.equal(modelSelect.disabled, false);
+  assert.equal(modeSelect.disabled, false);
+  assert.equal(effortBtn.disabled, false);
+  assert.equal(modelSelect.closest('.cockpit-pill-select').classList.contains('is-disabled'), false);
+
+  // [data-input-note] must live inside .session-compose-foot, NOT inside .session-actions
+  const inputNote = document.querySelector('[data-input-note]');
+  assert.ok(inputNote.closest('.session-compose-foot'));
+  assert.equal(inputNote.closest('.session-actions'), null);
+
+  // Switch model on interrupted session
+  modelSelect.value = 'claude-sonnet-4-6';
+  modelSelect.dispatchEvent(new dom.window.Event('change', { bubbles: true }));
+  await until(() => calls.some(c => c.path.endsWith('/model') && c.body.model === 'claude-sonnet-4-6'));
+
+  // Select accepted session -> selects are disabled and styled with .is-disabled + tooltip
+  const acceptedToggle = document.querySelector('[data-ended-drawer] summary');
+  if (acceptedToggle) acceptedToggle.click();
+  await until(() => document.querySelector('button[data-session="w-acc"]'));
+  document.querySelector('button[data-session="w-acc"]').click();
+  await until(() => document.querySelector('[data-cockpit-content]').dataset.session === 'w-acc');
+
+  const accModel = document.querySelector('[data-session-model]');
+  assert.equal(accModel.disabled, true);
+  assert.equal(accModel.closest('.cockpit-pill-select').classList.contains('is-disabled'), true);
+  assert.match(accModel.closest('.cockpit-pill-select').title, /已验收结束/);
+});
