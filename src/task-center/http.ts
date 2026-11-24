@@ -8,7 +8,7 @@
 import { readFileSync } from 'node:fs';
 import { createServer, type IncomingMessage, type RequestListener, type Server, type ServerResponse } from 'node:http';
 import { createServer as createHttpsServer } from 'node:https';
-import { buildOpenApiDocument, RepositoryCheckSchema, ProjectInspectionSchema, ProjectSuggestionsDecisionSchema, ProjectPlanDecisionSchema, DiscussionPostSchema, WorkItemControlSchema, WorkItemInstructionInputSchema, WorkItemInstructionDecisionSchema, WorkItemInstructionSchema, WorkItemRelationInputSchema, WorkItemRelationSchema, WorkItemRelationDecisionSchema, WorkItemRelationRemoveSchema, CandidateDecisionSchema, ClarificationAnswerSchema, EscalationDecisionSchema, GateDecisionSchema, NewWorkItemSchema, ThresholdConfirmSchema, MachineSettingsSchema, WorkItemArchiveSchema, PolicySetSchema, StageInputSchema, StageApprovalDecisionSchema, PermissionModeSchema, SessionModelChangeSchema, SessionEffortChangeSchema, CockpitEngineRefreshSchema, InterventionSummarySchema, InterventionCorrectionSchema, SessionEscapeSchema, SessionHandoffSchema, SessionHistoryPageSchema } from './api-contract.js';
+import { buildOpenApiDocument, RepositoryCheckSchema, ProjectInspectionSchema, ProjectSuggestionsDecisionSchema, ProjectPlanDecisionSchema, DiscussionPostSchema, WorkItemControlSchema, WorkItemInstructionInputSchema, WorkItemInstructionDecisionSchema, WorkItemInstructionSchema, WorkItemRelationInputSchema, WorkItemRelationSchema, WorkItemRelationDecisionSchema, WorkItemRelationRemoveSchema, CandidateDecisionSchema, ClarificationAnswerSchema, EscalationDecisionSchema, GateDecisionSchema, NewWorkItemSchema, ThresholdConfirmSchema, MachineSettingsSchema, WorkItemArchiveSchema, SessionArchiveSchema, SessionDeletePreviewSchema, SessionDeleteSchema, PolicySetSchema, StageInputSchema, StageApprovalDecisionSchema, PermissionModeSchema, SessionModelChangeSchema, SessionEffortChangeSchema, CockpitEngineRefreshSchema, InterventionSummarySchema, InterventionCorrectionSchema, SessionEscapeSchema, SessionHandoffSchema, SessionHistoryPageSchema } from './api-contract.js';
 import { isBlockedStage, WorkItemControlError } from './work-item-control.js';
 import type { TaskScheduler } from './scheduler.js';
 import { bearerToken, type AdminTokenStore } from './auth.js';
@@ -130,7 +130,7 @@ export interface TaskCenterApiDeps {
   heartbeatMs?: number;
   /** SSE 令牌有效性复核周期（毫秒），默认 3 秒 */
   tokenCheckMs?: number;
-  controls?: Pick<TaskScheduler, 'workItemControls' | 'controlWorkItem' | 'publishOptions' | 'requestedAgentsReason' | 'instructWorkItem' | 'decideInstruction'>;
+  controls?: Pick<TaskScheduler, 'workItemControls' | 'controlWorkItem' | 'publishOptions' | 'requestedAgentsReason' | 'instructWorkItem' | 'decideInstruction'> & Partial<Pick<TaskScheduler, 'runExclusiveSessionAction'>>;
   releaseRecovery?: Pick<ReleaseGateExecutor, 'missingReceipt' | 'attachReceipt'>;
   /** 桌面接入配置；旧核心与只读调用者可以不启用 */
   setup?: SetupService;
@@ -818,6 +818,82 @@ export function createTaskCenterHandler(deps: TaskCenterApiDeps): RequestListene
       } catch (error) {
         if (error instanceof WorkItemControlError) throw error;
         throw new HttpError(409, (error as Error).message);
+      }
+    }
+    const cockpitSessionAction = /^\/api\/v1\/cockpit\/sessions\/([^/]+)\/(archive|delete-preview|delete)$/.exec(path);
+    if (cockpitSessionAction) {
+      const cockpit = deps.cockpit;
+      if (!cockpit) throw new HttpError(409, '当前核心未启用本机驾驶舱');
+      const workItemId = decodeURIComponent(cockpitSessionAction[1]);
+      const action = cockpitSessionAction[2];
+      const item = store.getWorkItem(workItemId);
+      if (!item) throw new HttpError(404, '会话不存在');
+      if (item.template !== 'session' || item.projectId !== cockpit.projectId) throw new HttpError(409, '仅本机驾驶舱会话支持此操作');
+      const stage = store.listStageTasks(item.id)[0];
+      const project = deps.projects.find(candidate => candidate.id === item.projectId);
+      if (!stage || !project) throw new HttpError(409, '会话阶段或项目配置不完整');
+      const exclusive = <T>(stopActive: boolean, reason: string, work: () => Promise<T> | T): Promise<T> =>
+        deps.controls?.runExclusiveSessionAction
+          ? deps.controls.runExclusiveSessionAction(item.id, stage.id, stopActive, reason, work)
+          : Promise.resolve(work());
+
+      if (action === 'archive') {
+        if (method !== 'POST') throw new HttpError(405, '不支持的请求方法');
+        const parsed = SessionArchiveSchema.safeParse(await readJson(req));
+        if (!parsed.success) throw new HttpError(400, parsed.error.issues[0]?.message ?? '归档请求无效');
+        try {
+          const result = await exclusive(parsed.data.archived, '会话已归档', async () => {
+            if (parsed.data.archived) await cockpit.executor.stopForArchive(stage);
+            return store.archiveSessionWorkItem(item.id, parsed.data.archived, ADMIN_ACTOR);
+          });
+          return send(res, 200, result);
+        } catch (error) {
+          if (error instanceof WorkItemControlError || error instanceof HttpError) throw error;
+          throw new HttpError(409, (error as Error).message);
+        }
+      }
+
+      if (action === 'delete-preview') {
+        if (method !== 'GET') throw new HttpError(405, '不支持的请求方法');
+        const inspection = cockpit.executor.inspectSessionDelete(item, stage, project);
+        const childHandoffs = store.countSessionChildHandoffs(item.id);
+        return send(res, 200, SessionDeletePreviewSchema.parse({
+          workItemId: item.id,
+          title: item.title,
+          ...inspection,
+          childHandoffs,
+        }));
+      }
+
+      if (action === 'delete') {
+        if (method !== 'POST') throw new HttpError(405, '不支持的请求方法');
+        const chunks: Buffer[] = [];
+        let size = 0;
+        for await (const chunk of req) {
+          size += (chunk as Buffer).length;
+          if (size > MAX_BODY_BYTES) throw new HttpError(413, '请求体过大');
+          chunks.push(chunk as Buffer);
+        }
+        const rawText = Buffer.concat(chunks).toString('utf8').trim();
+        let rawBody: unknown = {};
+        if (rawText) {
+          try { rawBody = JSON.parse(rawText); }
+          catch { throw new HttpError(400, '请求体不是合法 JSON'); }
+        }
+        const parsed = SessionDeleteSchema.safeParse(rawBody);
+        if (!parsed.success) throw new HttpError(400, parsed.error.issues[0]?.message ?? '删除请求无效');
+        try {
+          const result = await exclusive(true, '会话已删除', async () => {
+            const latestStage = store.getStageTask(stage.id) ?? stage;
+            const cleanup = await cockpit.executor.cleanupSession(item, latestStage, project, { removeWorktree: parsed.data.removeWorktree });
+            store.deleteSessionWorkItem(item.id, ADMIN_ACTOR);
+            return { deleted: true, workItemId: item.id, ...cleanup };
+          });
+          return send(res, 200, result);
+        } catch (error) {
+          if (error instanceof WorkItemControlError || error instanceof HttpError) throw error;
+          throw new HttpError(409, (error as Error).message);
+        }
       }
     }
     const sessionHistory = /^\/api\/v1\/stages\/([^/]+)\/session-history$/.exec(path);

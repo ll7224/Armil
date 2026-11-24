@@ -46,6 +46,9 @@ export function applyEvent(board: Board, event: TaskEvent): Board {
       items.set(event.payload.workItem.id, { ...event.payload.workItem, stages: existing?.stages ?? [] });
       break;
     }
+    case 'work_item.deleted':
+      items.delete(event.payload.workItemId);
+      break;
     case 'stage_task.updated': {
       const stage = event.payload.stageTask;
       const item = items.get(stage.workItemId);

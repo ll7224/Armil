@@ -831,7 +831,9 @@ export const TaskEventSchema = z.discriminatedUnion('type', [
   z.object({ seq: z.number().int(), type: z.literal('project_plan.updated'), createdAt: z.string(), payload: z.object({ plan:ProjectPlanSchema }) }),
   z.object({ seq: z.number().int(), type: z.literal('candidate.updated'), createdAt: z.string(), payload: z.object({ candidate: IssueCandidateSchema }) }),
   z.object({ seq: z.number().int(), type: z.literal('work_item.archived'), createdAt: z.string(), payload: z.object({ workItemId: z.string(), archived: z.boolean(), actor: z.string() })
-    .describe('归档或取消归档已结束的任务；工作项本身的变化另见 work_item.updated') }),
+    .describe('归档或取消归档任务；工作项本身的变化另见 work_item.updated') }),
+  z.object({ seq: z.number().int(), type: z.literal('work_item.deleted'), createdAt: z.string(), payload: z.object({ workItemId: z.string(), actor: z.string() })
+    .describe('删除驾驶舱会话工作项；桌面端看板据此移除') }),
   z.object({ seq: z.number().int(), type: z.literal('work_item.controlled'), createdAt: z.string(), payload: z.object({ workItemId: z.string(), stageId: z.string(), attempt: z.number().int(), action: z.enum(['retry', 'stop', 'resume']), actor: z.string(), note: z.string().optional(), oldAgentId: z.string().optional(), newAgentId: z.string().optional(), route: z.object({provider:z.string(),model:z.string(),engine:z.string(),connectionId:z.string().optional()}).optional() }) }),
   z.object({ seq: z.number().int(), type: z.literal('intake.updated'), createdAt: z.string(), payload: z.object({ intake: IntakeStateSchema }) }),
   z.object({ seq: z.number().int(), type: z.literal('work_item.instruction'), createdAt: z.string(), payload: z.object({ instruction: WorkItemInstructionSchema }) }),
@@ -903,6 +905,51 @@ export const WorkItemArchiveResultSchema = z.object({
   changed: z.array(WorkItemSchema),
   skipped: z.array(z.object({ id: z.string(), reason: z.string() })),
 }).meta({ id: 'WorkItemArchiveResult' });
+
+/** 驾驶舱会话随时归档或取消归档 */
+export const SessionArchiveSchema = z.object({
+  archived: z.boolean().describe('true 归档（运行中时同步停止进程），false 取消归档'),
+}).strict().meta({ id: 'SessionArchive' });
+
+export const SessionArchiveResultSchema = z.object({
+  workItem: WorkItemSchema,
+  changed: z.boolean(),
+}).meta({ id: 'SessionArchiveResult' });
+
+/** 删除驾驶舱会话前的预检信息（运行状态、外部终端、worktree 脏改动与未合并提交） */
+export const SessionDeletePreviewSchema = z.object({
+  workItemId: z.string(),
+  title: z.string(),
+  running: z.boolean(),
+  liveProcess: z.boolean(),
+  elsewhere: z.boolean(),
+  externalProcess: z.boolean(),
+  childHandoffs: z.number().int(),
+  worktree: z.object({
+    path: z.string(),
+    branch: z.string(),
+    exists: z.boolean(),
+    branchExists: z.boolean(),
+    dirty: z.boolean(),
+    dirtyFiles: z.number().int(),
+    unmergedCommits: z.number().int(),
+    hasChanges: z.boolean(),
+    defaultRemove: z.boolean(),
+    reason: z.string().optional(),
+  }).optional(),
+}).meta({ id: 'SessionDeletePreview' });
+
+/** 删除驾驶舱会话请求 */
+export const SessionDeleteSchema = z.object({
+  removeWorktree: z.boolean().default(false).describe('是否同时清理本机 worktree 与 agent-os/* 分支'),
+}).strict().meta({ id: 'SessionDelete' });
+
+export const SessionDeleteResultSchema = z.object({
+  deleted: z.boolean(),
+  workItemId: z.string(),
+  worktreeRemoved: z.boolean(),
+  branchRemoved: z.boolean(),
+}).meta({ id: 'SessionDeleteResult' });
 
 /** 远端机器的设置（D24）：名称、最大并发与可执行的项目（null 或不填表示全部项目） */
 export const MachineSettingsSchema = z.object({
@@ -994,7 +1041,7 @@ const SCHEMAS = [
   EscalationSchema, NetworkDenialSchema, EscalationDecisionSchema, GateApprovalSchema, GateDecisionSchema,
   ProductArtifactSchema, ClarificationAnswerSchema, CandidateScoreSchema, IssueCandidateSchema, CandidateDecisionSchema,
   IntakeStateSchema, IntakeReportSchema, ThresholdConfirmSchema, DiffSummarySchema, CleanupTaskSchema,
-  TaskEventSchema, WorkItemEventsSchema, ResetEventSchema, MachineSettingsSchema, MachineSchema, MachinesSchema, JoinCodeSchema, WorkItemArchiveSchema, WorkItemArchiveResultSchema, PermissionModeSchema, SessionModelOptionSchema, SessionModelStateSchema, SessionModelChangeSchema, SessionEffortStateSchema, SessionEffortChangeSchema, CockpitEngineStatusSchema, CockpitEngineRefreshSchema, CockpitEngineRefreshResponseSchema, InterventionCorrectionSchema, SessionEscapeSchema,
+  TaskEventSchema, WorkItemEventsSchema, ResetEventSchema, MachineSettingsSchema, MachineSchema, MachinesSchema, JoinCodeSchema, WorkItemArchiveSchema, WorkItemArchiveResultSchema, SessionArchiveSchema, SessionArchiveResultSchema, SessionDeletePreviewSchema, SessionDeleteSchema, SessionDeleteResultSchema, PermissionModeSchema, SessionModelOptionSchema, SessionModelStateSchema, SessionModelChangeSchema, SessionEffortStateSchema, SessionEffortChangeSchema, CockpitEngineStatusSchema, CockpitEngineRefreshSchema, CockpitEngineRefreshResponseSchema, InterventionCorrectionSchema, SessionEscapeSchema,
 ];
 
 /** OpenAPI 引用与常用响应片段的简写 */
@@ -1005,7 +1052,7 @@ const errors = {
   401: { description: '缺少或无效的管理员令牌', ...json('Error') },
 };
 
-const REQUEST_SCHEMAS = new Set<z.ZodType>([SessionHandoffSchema, StageInputSchema, PermissionModeSchema, SessionModelChangeSchema, SessionEffortChangeSchema, CockpitEngineRefreshSchema, StageApprovalDecisionSchema, PolicySetSchema, CoordinationPostSchema, CoordinationCreateSchema,ProjectInspectionSchema,ProjectSuggestionsDecisionSchema,ProjectPlanDecisionSchema, ConnectionDiagnosticsSchema, DiscussionPostSchema, SetupChangeSchema, RepositoryCheckSchema, WorkItemControlSchema, ReleaseReceiptInputSchema, WorkItemInstructionInputSchema, WorkItemInstructionDecisionSchema, WorkItemRelationInputSchema, WorkItemRelationDecisionSchema, WorkItemRelationRemoveSchema, NewWorkItemSchema, EscalationDecisionSchema, GateDecisionSchema, ClarificationAnswerSchema, CandidateDecisionSchema, ThresholdConfirmSchema, MachineSettingsSchema, WorkItemArchiveSchema]);
+const REQUEST_SCHEMAS = new Set<z.ZodType>([SessionHandoffSchema, StageInputSchema, PermissionModeSchema, SessionModelChangeSchema, SessionEffortChangeSchema, CockpitEngineRefreshSchema, StageApprovalDecisionSchema, PolicySetSchema, CoordinationPostSchema, CoordinationCreateSchema,ProjectInspectionSchema,ProjectSuggestionsDecisionSchema,ProjectPlanDecisionSchema, ConnectionDiagnosticsSchema, DiscussionPostSchema, SetupChangeSchema, RepositoryCheckSchema, WorkItemControlSchema, ReleaseReceiptInputSchema, WorkItemInstructionInputSchema, WorkItemInstructionDecisionSchema, WorkItemRelationInputSchema, WorkItemRelationDecisionSchema, WorkItemRelationRemoveSchema, NewWorkItemSchema, EscalationDecisionSchema, GateDecisionSchema, ClarificationAnswerSchema, CandidateDecisionSchema, ThresholdConfirmSchema, MachineSettingsSchema, WorkItemArchiveSchema, SessionArchiveSchema, SessionDeleteSchema]);
 
 function componentSchemas(): Record<string, unknown> {
   // Requests are described as clients send them (defaults optional), responses as the core returns them.
@@ -1045,6 +1092,15 @@ export function buildOpenApiDocument(version: string): Record<string, unknown> {
       '/api/v1/cockpit/interventions/{id}/correct': { post: { summary: '手动更正一条驾驶舱介入的类别；保留原记录，统计使用新记录',
         parameters: [{ name: 'id', in: 'path', required: true, schema: { type: 'integer' } }], requestBody: { required: true, ...json('InterventionCorrection') },
         responses: { 200: { description: '更正后的有效记录', ...json('Intervention') }, ...errors, 400: { description: '请求无效', ...json('Error') }, 404: { description: '记录不存在', ...json('Error') }, 409: { description: '记录已更正', ...json('Error') } } } },
+      '/api/v1/cockpit/sessions/{id}/archive': { post: { summary: '随时归档或取消归档驾驶舱会话；归档活跃会话时自动停止本机进程，保留记录与 worktree',
+        parameters: [{ name: 'id', in: 'path', required: true, schema: { type: 'string' } }], requestBody: { required: true, ...json('SessionArchive') },
+        responses: { 200: { description: '归档结果', ...json('SessionArchiveResult') }, ...errors, 404: { description: '会话不存在', ...json('Error') }, 409: { description: '不是驾驶舱会话或进程无法停止', ...json('Error') } } } },
+      '/api/v1/cockpit/sessions/{id}/delete-preview': { get: { summary: '删除驾驶舱会话前的预检：运行状态、外部终端、worktree 脏改动与未合并提交',
+        parameters: [{ name: 'id', in: 'path', required: true, schema: { type: 'string' } }],
+        responses: { 200: { description: '预检信息', ...json('SessionDeletePreview') }, ...errors, 404: { description: '会话不存在', ...json('Error') }, 409: { description: '不是驾驶舱会话', ...json('Error') } } } },
+      '/api/v1/cockpit/sessions/{id}/delete': { post: { summary: '删除驾驶舱会话：停止进程、清理控制目录/日志/附件，并按需清理本机 worktree 与 agent-os/* 分支',
+        parameters: [{ name: 'id', in: 'path', required: true, schema: { type: 'string' } }], requestBody: { required: false, ...json('SessionDelete') },
+        responses: { 200: { description: '删除结果', ...json('SessionDeleteResult') }, ...errors, 404: { description: '会话不存在', ...json('Error') }, 409: { description: '不能安全删除', ...json('Error') } } } },
       '/api/v1/stages/{id}/diffs': { get: { summary: '本机会话只读改动；默认是任务起点至当前工作区的累计改动，round 选择某轮增量，file 选择单个文件的 patch；读取不新增历史',
         parameters: [{ name: 'id', in: 'path', required: true, schema: { type: 'string' } }, stageAttempt, { name: 'round', in: 'query', required: false, schema: { type: 'integer' } }, { name: 'file', in: 'query', required: false, schema: { type: 'string' } }],
         responses: { 200: { description: '改动快照与 patch', ...json('LocalDiffResponse') }, ...errors, 409: { description: '不是本机驾驶舱会话', ...json('Error') } } } },

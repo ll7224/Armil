@@ -34,10 +34,26 @@ if (isolated) {
 }
 const inbox = path.join(dir, 'inbox');
 fs.mkdirSync(inbox, { recursive: true });
+fs.mkdirSync(receipts, { recursive: true });
 
 /** 原子写：同目录临时文件 + 改名，读的一方永远看不到半个文件 */
 const writeAtomic = (file, data) => { const tmp = `${file}.${process.pid}.tmp`; fs.writeFileSync(tmp, data, { mode: 0o644 }); fs.renameSync(tmp, file); };
 const readJson = file => { try { return JSON.parse(fs.readFileSync(file, 'utf8')); } catch { return undefined; } };
+
+let stopping = false;
+let cli;
+for (const signal of ['SIGTERM', 'SIGINT']) process.on(signal, () => {
+  if (stopping) return;
+  stopping = true;
+  if (!cli) {
+    try {
+      const now = new Date().toISOString();
+      writeAtomic(path.join(receipts, 'state.json'), JSON.stringify({ command: command[0], startedAt: now, acked: 0, exitedAt: now, exitCode: 0, signal, neverSpawned: true }));
+    } catch {}
+    process.exit(0);
+  }
+  try { if (cli.pid && process.platform !== 'win32') process.kill(-cli.pid, signal); else cli.kill(signal); } catch {}
+});
 
 /** 与核心的 ProcessIdentity 同口径，防止重启后 pid 被其他进程复用。 */
 function processStartedAt(pid) {
@@ -69,10 +85,11 @@ const boundaryHookId = 'cockpit-snapshot-prompt';
 let claudeReady = !snapshots || localRecord.engine !== 'claude-code';
 let sawClaudeBoundary = false;
 let fatalError;
-let writing = false; let closed = false; let stopping = false;
+let writing = false; let closed = false;
 let timer; let initializeTimeout;
+if (stopping) process.exit(0);
 // CLI（及它启动的工具）拥有独立进程组，relay 可在自身仍负责写回 receipts 时安全结束整组。
-const cli = spawn(command[0], command.slice(1), { ...childOptions, detached: process.platform !== 'win32', stdio: ['pipe', snapshots ? 'pipe' : 'inherit', 'inherit'] });
+cli = spawn(command[0], command.slice(1), { ...childOptions, detached: process.platform !== 'win32', stdio: ['pipe', snapshots ? 'pipe' : 'inherit', 'inherit'] });
 const state = { pid: cli.pid, pidIdentity: cli.pid ? processStartedAt(cli.pid) : undefined,
   command: command[0], startedAt: new Date().toISOString(), acked };
 try { writeAtomic(path.join(receipts, 'state.json'), JSON.stringify(state)); } catch (error) { fail(error); }
@@ -180,11 +197,6 @@ function fail(error) {
   force.unref();
 }
 cli.on('error', fail);
-for (const signal of ['SIGTERM', 'SIGINT']) process.on(signal, () => {
-  if (stopping) return;
-  stopping = true;
-  try { if (cli.pid && process.platform !== 'win32') process.kill(-cli.pid, signal); else cli.kill(signal); } catch {}
-});
 cli.on(snapshots ? 'close' : 'exit', (code, signal) => {
   clearInterval(timer); clearTimeout(initializeTimeout);
   try { writeAtomic(path.join(receipts, 'state.json'), JSON.stringify({ ...state, acked, exitedAt: new Date().toISOString(), exitCode: fatalError ? 1 : code, signal, ...(fatalError ? { error: fatalError } : {}) })); }

@@ -96,6 +96,8 @@ interface Run {
   pauseReason?: string;
   /** 被运行中纠正中止（PC-02）：结果一律不写回，阶段由指令流程放回就绪 */
   instructed?: boolean;
+  /** 被会话归档或删除中止：结果一律不写回，由调用方事务接管最终状态 */
+  superseded?: boolean;
   /**
    * 订阅上游最近一次返回 429 的原因（D20）；之后有成功响应即清除。
    * 执行结束时仍存在，说明 CLI 重试后没有恢复：阶段转为待人处理，不自动重试。
@@ -286,6 +288,29 @@ export class TaskScheduler {
       const route = agent ? { engine: agent.engine, provider: agent.provider, model: agent.model, ...(agent.connectionId ? { connectionId: agent.connectionId } : {}) } : undefined;
       this.store.controlWorkItem(workItemId, action, input, actor, route);
     } finally { this.controls.delete(workItemId); }
+  }
+
+  /**
+   * 独占执行驾驶舱会话的归档 / 删除：阻止并发认领，必要时先中止正在进行的尝试并等它退出，再执行写操作。
+   */
+  async runExclusiveSessionAction<T>(workItemId: string, stageId: string | undefined, stopActive: boolean, reason: string, work: () => Promise<T> | T): Promise<T> {
+    if (this.stopping || this.controls.has(workItemId)) throw new WorkItemControlError(409, '正在处理该会话，请稍后重试');
+    this.controls.add(workItemId);
+    try {
+      if (stageId && this.recovering.has(stageId)) throw new WorkItemControlError(409, '会话正在恢复核对，请稍后重试');
+      if (stopActive && stageId) {
+        const run = this.runs.get(stageId);
+        if (run) {
+          run.superseded = true;
+          run.abort.abort(stop('paused', reason));
+          await run.done;
+        }
+      }
+      if (this.stopping) throw new WorkItemControlError(409, '核心正在停止，请稍后重试');
+      return await work();
+    } finally {
+      this.controls.delete(workItemId);
+    }
   }
 
   /**
@@ -630,8 +655,8 @@ export class TaskScheduler {
       const { output, followUp, needsAttention, rework, interrupted } = run.mode === 'reattach'
         ? await this.executor.reattach!(execution)
         : await this.executor.run(execution);
-      // 被运行中纠正中止：结果作废，阶段由指令流程放回就绪（store 层的控制版本核对兜底迟到的写回）
-      if (run.instructed) return;
+      // 被运行中纠正或会话归档/删除中止：结果作废，由对应流程接管状态
+      if (run.instructed || run.superseded) return;
       if (run.pauseReason) this.store.markNeedsAttention(stage, owner, run.pauseReason);
       else if (interrupted && !leaseLost) this.retryInterrupted(stage, owner, interrupted);
       else if (needsAttention) this.store.markNeedsAttention(stage, owner, needsAttention);
@@ -644,8 +669,8 @@ export class TaskScheduler {
       else if (run.silentReason) this.store.failStage(stage, owner, run.silentReason);
       else if (!leaseLost) this.store.completeStage(stage, owner, output, followUp);
     } catch (error) {
-      if (run.instructed) {
-        // 同上：被运行中纠正中止的执行不写回
+      if (run.instructed || run.superseded) {
+        // 同上：被运行中纠正或会话归档/删除中止的执行不写回
       } else if (run.pauseReason) {
         this.store.markNeedsAttention(stage, owner, run.pauseReason);
       } else if (run.upstreamLimitReason && !leaseLost && !this.stopping) {

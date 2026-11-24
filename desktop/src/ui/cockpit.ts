@@ -7,7 +7,7 @@ import { deleteToken, rememberTheme, savedTheme } from '../credentials.js';
 import { LiveBoard, type ConnectionState } from '../live-board.js';
 import { CockpitNotificationTracker, sendCockpitNotification, shouldSuppressCockpitNotification } from '../notifications.js';
 import { desktopSessionTerminal, type SessionTerminal, type TerminalSession } from '../session-terminal.js';
-import { coercePermissionMode, defaultPermissionModeForEngine, effectiveAgentModels, engineLabel, formatEngineSummaryLine, formatQuotaReset, formatSessionModelHint, groupSessionSteps, isValidSessionModelDraft, permissionModeLabel, permissionModesForEngine, resolveModelEffortMeta, sessionDuration, sessionGroups, sessionLabel, sessionModelOptions, shortModelLabel, type CockpitAgent, type CockpitEngineStatus, type CockpitItem, type CockpitSnapshot, type InterventionCategory, type LocalDiffResponse, type ResolvedEffortMeta, type SessionInput, type SessionModelOption, type SessionRound, type SessionStep } from '../cockpit.js';
+import { coercePermissionMode, defaultPermissionModeForEngine, effectiveAgentModels, engineLabel, formatEngineSummaryLine, formatQuotaReset, formatSessionModelHint, groupSessionSteps, isArchivedSession, isValidSessionModelDraft, permissionModeLabel, permissionModesForEngine, resolveModelEffortMeta, sessionDuration, sessionGroups, sessionLabel, sessionModelOptions, shortModelLabel, type CockpitAgent, type CockpitEngineStatus, type CockpitItem, type CockpitSnapshot, type InterventionCategory, type LocalDiffResponse, type ResolvedEffortMeta, type SessionDeletePreview, type SessionInput, type SessionModelOption, type SessionRound, type SessionStep } from '../cockpit.js';
 import { callsign, esc, since } from './dom.js';
 import { ComposerAttachments, composerAttachmentsHtml, inputAttachmentsHtml, transferFiles } from '../attachments.js';
 
@@ -24,6 +24,9 @@ const RAIL_ICONS = {
   refresh: '<svg viewBox="0 0 16 16" width="13" height="13" fill="none" aria-hidden="true"><path d="M13.5 8a5.5 5.5 0 1 1-1.35-3.6M13.5 2.5v2.7h-2.7" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"/></svg>',
   slider: '<svg viewBox="0 0 16 16" width="13" height="13" fill="none" aria-hidden="true"><path d="M2.5 5h11M2.5 11h11" stroke="currentColor" stroke-width="1.35" stroke-linecap="round"/><circle cx="10" cy="5" r="2" fill="var(--field)" stroke="currentColor" stroke-width="1.35"/><circle cx="6" cy="11" r="2" fill="var(--field)" stroke="currentColor" stroke-width="1.35"/></svg>',
   check: '<svg viewBox="0 0 16 16" width="14" height="14" fill="none" aria-hidden="true"><path d="M3.2 8.4 6.4 11.6 12.8 4.8" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"/></svg>',
+  archive: '<svg viewBox="0 0 16 16" width="14" height="14" fill="none" aria-hidden="true"><rect x="2" y="2.8" width="12" height="3" rx="1" stroke="currentColor" stroke-width="1.3"/><path d="M3.2 5.8v6.4A1.2 1.2 0 0 0 4.4 13.4h7.2a1.2 1.2 0 0 0 1.2-1.2V5.8M6.4 8.8h3.2" stroke="currentColor" stroke-width="1.3" stroke-linecap="round" stroke-linejoin="round"/></svg>',
+  unarchive: '<svg viewBox="0 0 16 16" width="14" height="14" fill="none" aria-hidden="true"><rect x="2" y="2.8" width="12" height="3" rx="1" stroke="currentColor" stroke-width="1.3"/><path d="M3.2 5.8v6.4A1.2 1.2 0 0 0 4.4 13.4h7.2a1.2 1.2 0 0 0 1.2-1.2V5.8M8 11.4V7.8m0 0-1.6 1.6M8 7.8l1.6 1.6" stroke="currentColor" stroke-width="1.3" stroke-linecap="round" stroke-linejoin="round"/></svg>',
+  trash: '<svg viewBox="0 0 16 16" width="14" height="14" fill="none" aria-hidden="true"><path d="M2.8 4.4h10.4M6 4.4V3.2a1 1 0 0 1 1-1h2a1 1 0 0 1 1 1v1.2m-5.6 0 .5 8a1.2 1.2 0 0 0 1.2 1.1h3.8a1.2 1.2 0 0 0 1.2-1.1l.5-8M6.6 7v4.2M9.4 7v4.2" stroke="currentColor" stroke-width="1.3" stroke-linecap="round" stroke-linejoin="round"/></svg>',
 };
 hljs.registerLanguage('diff', diffLanguage);
 
@@ -216,6 +219,14 @@ export class CockpitApp {
   private readonly historyLoading = new Set<string>();
   private endedQuery = '';
   private endedOpen = false;
+  private contextMenu: { workItemId: string; x: number; y: number } | null = null;
+  private contextMenuKey = '';
+  private confirmDialog:
+    | null
+    | { kind: 'archive-running'; item: CockpitItem }
+    | { kind: 'delete'; item: CockpitItem; loading: boolean; preview?: SessionDeletePreview; previewError?: string; removeWorktree: boolean } = null;
+  private confirmDialogKey = '';
+  private deletePreviewSeq = 0;
   private railPopover: 'engines' | 'theme' | 'core' | null = null;
   private navCollapsed = false;
   private enginesRefreshing = false;
@@ -288,6 +299,8 @@ export class CockpitApp {
         </div>
       </aside>
       <div class="cockpit-body" data-cockpit-body><nav class="cockpit-nav" aria-label="会话" data-cockpit-nav></nav><section class="cockpit-content" aria-label="会话内容" data-cockpit-content></section></div>
+      <div class="cockpit-context-menu" data-session-context-menu role="menu" aria-label="会话操作" hidden></div>
+      <dialog class="cockpit-confirm-dialog" data-session-confirm aria-label="确认操作"></dialog>
       <dialog class="attachment-viewer" aria-label="查看图片" data-attachment-viewer></dialog>
       <dialog class="palette" aria-label="跳转到会话" data-session-palette><input placeholder="按标题、编号或 Agent 跳转" aria-label="搜索会话"><div data-session-results></div></dialog></main>`;
     this.root.querySelector<HTMLSelectElement>('[data-cockpit-theme]')!.value = this.currentTheme;
@@ -314,7 +327,10 @@ export class CockpitApp {
     else this.onFactory(id);
   }
   private select(id?: string): void {
-    this.root.querySelector<HTMLDialogElement>('dialog[open]')?.close();
+    this.root.querySelector<HTMLDialogElement>('dialog[open]')?.close?.();
+    this.root.querySelector<HTMLDialogElement>('dialog[open]')?.removeAttribute('open');
+    this.contextMenu = null;
+    this.confirmDialog = null;
     this.diff = undefined; this.diffRound = undefined; this.diffTrigger = undefined;
     this.diffRequest++;
     this.selected = id; this.logKey = ''; this.formKey = ''; this.focusedQuestion = ''; this.error = '';
@@ -408,13 +424,14 @@ export class CockpitApp {
     const archiveScrollTop = nav.querySelector<HTMLElement>('.cockpit-archive-body')?.scrollTop ?? 0;
     const groups = sessionGroups(this.data?.items ?? []);
     const activeGroups = groups.filter(group => group.key !== 'ended');
-    const endedGroup = groups.find(group => group.key === 'ended') ?? { key: 'ended' as const, title: '已结束', items: [] };
+    const endedGroup = groups.find(group => group.key === 'ended') ?? { key: 'ended' as const, title: '已归档', items: [] };
     const hasActive = activeGroups.some(group => group.items.length > 0);
     const renderSessionButton = (item: CockpitItem, groupKey: 'waiting' | 'running' | 'elsewhere' | 'ended') => {
       const waitingAt = item.session.waitingSince ?? item.stage.updatedAt;
       const agentName = this.data?.agents.find(agent => agent.id === item.stage.agentId)?.name ?? 'Claude';
       const timeText = groupKey === 'waiting' ? `等 ${since(waitingAt)}` : groupKey === 'running' ? since(item.stage.updatedAt) : '';
-      return `<button class="cockpit-session${this.selected === item.workItem.id ? ' is-selected' : ''}" data-session="${esc(item.workItem.id)}" aria-current="${this.selected === item.workItem.id ? 'true' : 'false'}" title="${esc(item.workItem.title)}"><span class="cockpit-session-title">${esc(item.workItem.title)}</span><span class="cockpit-session-top"><span class="n">#${callsign(item.workItem.id)}</span><span>${esc(agentName)}</span><span class="cockpit-session-status">${esc(sessionLabel(item))}</span>${timeText ? `<span class="cockpit-wait">${timeText}</span>` : ''}</span></button>`;
+      const isContextTarget = this.contextMenu?.workItemId === item.workItem.id;
+      return `<button class="cockpit-session${this.selected === item.workItem.id ? ' is-selected' : ''}${isContextTarget ? ' is-context-target' : ''}" data-session="${esc(item.workItem.id)}" aria-current="${this.selected === item.workItem.id ? 'true' : 'false'}" title="${esc(item.workItem.title)}"><span class="cockpit-session-title">${esc(item.workItem.title)}</span><span class="cockpit-session-top"><span class="n">#${callsign(item.workItem.id)}</span><span>${esc(agentName)}</span><span class="cockpit-session-status">${esc(sessionLabel(item))}</span>${timeText ? `<span class="cockpit-wait">${timeText}</span>` : ''}</span></button>`;
     };
     const activeHtml = hasActive ? activeGroups.filter(group => group.items.length > 0).map(group =>
       `<section class="cockpit-group is-${group.key}"><h2><span class="cockpit-group-dot" aria-hidden="true"></span><span>${group.title}</span><span class="n">${group.items.length}</span></h2>${group.items.map(item => renderSessionButton(item, group.key)).join('')}</section>`
@@ -424,7 +441,7 @@ export class CockpitApp {
       return sessionMatchesQuery(item, agent, this.endedQuery);
     });
     const endedOpen = this.endedOpen || Boolean(this.endedQuery.trim()) || Boolean(this.selected && endedGroup.items.some(item => item.workItem.id === this.selected));
-    const archiveHtml = `<details class="cockpit-group is-ended cockpit-archive" data-ended-drawer${endedOpen ? ' open' : ''}><summary class="cockpit-archive-toggle"><svg class="cockpit-archive-chevron" viewBox="0 0 12 12" width="12" height="12" aria-hidden="true"><path d="M4 2.5L8 6L4 9.5" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/></svg><span>已验收归档</span><span class="n">${endedGroup.items.length}</span></summary><div class="cockpit-archive-body"><label class="cockpit-ended-search"><span class="sr">搜索已结束会话</span><input data-ended-search type="search" value="${esc(this.endedQuery)}" placeholder="搜索已验收会话…" aria-label="搜索已结束会话"></label>${endedItems.map(item => renderSessionButton(item, 'ended')).join('') || `<p class="cockpit-group-empty">${this.endedQuery ? '没有匹配的会话' : '验收后的会话留在这里'}</p>`}</div></details>`;
+    const archiveHtml = `<details class="cockpit-group is-ended cockpit-archive" data-ended-drawer${endedOpen ? ' open' : ''}><summary class="cockpit-archive-toggle"><svg class="cockpit-archive-chevron" viewBox="0 0 12 12" width="12" height="12" aria-hidden="true"><path d="M4 2.5L8 6L4 9.5" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/></svg><span>已归档</span><span class="n">${endedGroup.items.length}</span></summary><div class="cockpit-archive-body"><label class="cockpit-ended-search"><span class="sr">搜索已归档会话</span><input data-ended-search type="search" value="${esc(this.endedQuery)}" placeholder="搜索已归档会话…" aria-label="搜索已归档会话"></label>${endedItems.map(item => renderSessionButton(item, 'ended')).join('') || `<p class="cockpit-group-empty">${this.endedQuery ? '没有匹配的会话' : '归档或验收后的会话留在这里'}</p>`}</div></details>`;
     const navHead = `<div class="cockpit-nav-head"><button class="cockpit-nav-new${!this.selected ? ' is-selected' : ''}" type="button" data-new-session><svg viewBox="0 0 14 14" width="14" height="14" aria-hidden="true"><path d="M7 2.5v9M2.5 7h9" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/></svg><span>新建会话</span><kbd>⌘N</kbd></button><button class="cockpit-nav-jump" type="button" data-jump aria-label="跳转会话" title="跳转会话 (⌘K)"><svg viewBox="0 0 14 14" width="14" height="14" aria-hidden="true"><circle cx="6" cy="6" r="4" fill="none" stroke="currentColor" stroke-width="1.4"/><path d="M9.2 9.2L12.2 12.2" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"/></svg></button></div>`;
     nav.innerHTML = `${navHead}<div class="cockpit-nav-active">${activeHtml}</div>${archiveHtml}`;
     const activeBox = nav.querySelector<HTMLElement>('.cockpit-nav-active');
@@ -441,6 +458,8 @@ export class CockpitApp {
     else this.root.querySelector<HTMLElement>('[data-cockpit-content]')!.innerHTML = '<div class="cockpit-new"><h1>找不到这个会话</h1><button class="btn-line" data-new-session>新建会话</button></div>';
     const feedback = this.root.querySelector<HTMLElement>('[data-cockpit-feedback]');
     if (feedback) { feedback.textContent = this.error || this.loadError; feedback.hidden = !(this.error || this.loadError); }
+    this.renderContextMenu();
+    this.renderConfirmDialog();
   }
 
   private applyTheme(value: 'system' | 'light' | 'dark'): void {
@@ -846,6 +865,7 @@ export class CockpitApp {
 
   private renderNew(): void {
     const content = this.root.querySelector<HTMLElement>('[data-cockpit-content]')!;
+    delete content.dataset.session;
     if (!this.newAgent && this.data?.agents[0]) {
       this.newAgent = this.data.agents[0].id;
       this.newPermissionMode = coercePermissionMode(this.data.agents[0].permissionMode ?? defaultPermissionModeForEngine(this.data.agents[0].engine));
@@ -906,14 +926,20 @@ export class CockpitApp {
     const resumeCommand = engine === 'agy' ? `agy --conversation ${session.sessionId ?? ''}` : engine === 'codex' ? `codex resume ${session.sessionId ?? ''}` : `claude --resume ${session.sessionId ?? ''}`;
     const resume = this.renderRecovery(item, resumeCommand);
     const currentPermissionMode = coercePermissionMode(session.permissionMode);
+    const archived = Boolean(item.workItem.archivedAt);
     const escapeDisabled = this.online && !this.busy ? '' : ' disabled';
-    const escapeAction = session.state === 'elsewhere' || session.state === 'accepted' ? '' : session.state === 'running' ? (this.escapeOptions
+    const escapeAction = archived || session.state === 'elsewhere' || session.state === 'accepted' ? '' : session.state === 'running' ? (this.escapeOptions
       ? `<span class="session-escape-options"><button class="btn-line" data-session-escape-mode="wait"${escapeDisabled}>等这一轮结束后交出</button><button class="btn-line" data-session-escape-mode="interrupt"${escapeDisabled}>打断并交出</button></span>`
       : `<button class="btn-line" data-session-escape${escapeDisabled}>在别处打开</button>`)
       : `<button class="btn-line" data-session-escape-mode="now"${escapeDisabled}>在别处打开</button>`;
     const origin = item.workItem.sessionSource;
-    const originHtml = origin ? `<div class="session-origin"><button class="btn-ghost" type="button" data-session-source="${esc(origin.workItemId)}">来自 #${esc(callsign(origin.workItemId))} 的结论与改动</button><span class="setup-note">第 ${origin.round} 轮快照</span></div>` : '';
-    const headerKey = JSON.stringify([item.workItem.title, origin, session.state, session.branch, session.worktree, session.canAccept, session.resume, session.handoff, session.changes, resume, this.online, this.busy, this.escapeOptions, item.stage.status, sessionLabel(item)]);
+    const originExists = Boolean(origin && this.data?.items.some(candidate => candidate.workItem.id === origin.workItemId));
+    const originHtml = origin
+      ? originExists
+        ? `<div class="session-origin"><button class="btn-ghost" type="button" data-session-source="${esc(origin.workItemId)}">来自 #${esc(callsign(origin.workItemId))} 的结论与改动</button><span class="setup-note">第 ${origin.round} 轮快照</span></div>`
+        : `<div class="session-origin"><span class="session-origin-missing">来自 #${esc(callsign(origin.workItemId))}（来源会话已删除）</span><span class="setup-note">第 ${origin.round} 轮快照</span></div>`
+      : '';
+    const headerKey = JSON.stringify([item.workItem.title, archived, origin, originExists, session.state, session.branch, session.worktree, session.canAccept, session.resume, session.handoff, session.changes, resume, this.online, this.busy, this.escapeOptions, item.stage.status, sessionLabel(item)]);
     if (head.dataset.headerKey !== headerKey) {
       head.dataset.headerKey = headerKey;
       head.innerHTML = `${originHtml}<div class="session-title-row"><h1><span class="n">#${callsign(item.workItem.id)}</span> ${esc(item.workItem.title)}</h1><span class="session-head-actions">${escapeAction}<button class="btn-line" data-session-diff-open${this.online && !this.busy ? '' : ' disabled'}>改动${session.changes ? ` <span class="n">+${session.changes.additions} −${session.changes.deletions}</span>` : ''}</button>${session.canAccept ? `<button class="btn-grease" data-session-accept${this.online && !this.busy ? '' : ' disabled'}>验收通过</button>` : ''}</span></div><div class="session-meta">${session.branch ? `<code title="${esc(session.worktree)}">${esc(session.branch)}</code>` : '<span>正在创建 worktree…</span>'}<span class="session-status">${esc(sessionLabel(item))}</span></div>${resume}`;
@@ -988,12 +1014,13 @@ export class CockpitApp {
     this.renderComposerAttachments(item.workItem.id);
     const interrupt = content.querySelector<HTMLButtonElement>('[data-session-interrupt]');
     if (interrupt) { interrupt.hidden = session.state !== 'running'; interrupt.disabled = input.disabled; }
-    input.placeholder = session.state === 'review' ? '验收不通过？写下要它再做什么' : session.state === 'question' || session.state === 'waiting' ? '回答它' : session.state === 'accepted' ? '这个会话已经验收' : session.state === 'interrupted' ? '会话已中断，可先切换模型后点上方「接着这次会话」' : engine === 'agy' ? '下一轮要它做什么？当前轮完成后开始…' : '追加要求，它做完当前这一步后看到…';
+    input.placeholder = session.state === 'accepted' ? '这个会话已经验收' : item.workItem.archivedAt ? '会话已归档，可取消归档或点上方「接着这次会话」继续' : session.state === 'review' ? '验收不通过？写下要它再做什么' : session.state === 'question' || session.state === 'waiting' ? '回答它' : session.state === 'interrupted' ? '会话已中断，可先切换模型后点上方「接着这次会话」' : engine === 'agy' ? '下一轮要它做什么？当前轮完成后开始…' : '追加要求，它做完当前这一步后看到…';
     const questionKey = `${item.workItem.id}:${session.history?.totalRounds ?? session.rounds.at(-1)?.number ?? 0}:${session.state}`;
     if (!input.disabled && ['question', 'waiting'].includes(session.state) && this.focusedQuestion !== questionKey) {
       input.focus(); this.focusedQuestion = questionKey;
     }
     content.querySelector<HTMLElement>('[data-input-note]')!.textContent = item.stage.status === 'claimed' ? '⌘Enter 发送' : session.state === 'accepted' ? '会话已结束'
+      : item.workItem.archivedAt ? '会话已归档，原 worktree 与记录已保留'
       : session.state === 'interrupted' ? item.stage.attentionReason ?? item.stage.error ?? '会话已中断，原 worktree 保留' : '等待核心准备会话';
     const approvals = content.querySelector<HTMLElement>('[data-session-approvals]')!;
     const pendingApprovals = session.approvals.filter(approval => approval.status === 'pending');
@@ -1025,6 +1052,9 @@ export class CockpitApp {
   private renderRecovery(item: CockpitItem, resumeCommand: string): string {
     const { session } = item;
     const enabled = this.online && !this.busy;
+    if (item.workItem.archivedAt && session.state !== 'accepted' && session.state !== 'elsewhere') {
+      return `<div class="session-recovery" role="status"><strong>这次会话已归档</strong><span>原 worktree 与会话记录已保留，可取消归档或直接续接。</span><div class="session-actions"><button class="btn-line" type="button" data-session-unarchive${enabled ? '' : ' disabled'}>取消归档</button>${session.resume?.available ? `<button class="btn-ink" type="button" data-session-resume${enabled ? '' : ' disabled'}>接着这次会话</button>` : ''}</div></div>`;
+    }
     if (session.state === 'interrupted') return `<div class="session-recovery" role="status"><strong>这次会话已中断</strong><span>${esc(session.resume?.reason ?? item.stage.attentionReason ?? item.stage.error ?? '原 worktree 与会话记录已保留')}</span>${session.resume?.available ? `<button class="btn-ink" data-session-resume${enabled ? '' : ' disabled'}>接着这次会话</button>` : ''}</div>`;
     if (session.state !== 'elsewhere') return '';
     const key = this.terminalKey(item);
@@ -1032,7 +1062,7 @@ export class CockpitApp {
     const terminalLabel = this.openingTerminal === key ? '正在打开终端…' : opened ? '终端已打开'
       : this.pendingTerminalEscapes.has(item.workItem.id) ? '等待核心确认…' : '打开终端';
     const error = this.terminalErrors.get(key);
-    return `<div class="session-recovery" role="status"><strong>在别处继续中</strong><span>驾驶舱已交出进程；可在原 worktree 的终端里继续：</span><code class="session-handoff-command">${esc(session.handoff?.command ?? resumeCommand)}</code><div class="session-actions">${this.terminal.available ? `<button class="btn-line" data-session-terminal${enabled && session.resume?.available && !opened ? '' : ' disabled'}>${terminalLabel}</button>` : ''}${session.resume?.available ? `<button class="btn-ink" data-session-resume${enabled ? '' : ' disabled'}>接回来</button>` : ''}</div>${!session.resume?.available && session.resume?.reason ? `<span>${esc(session.resume.reason)}</span>` : ''}${error ? `<p class="session-interrupted" role="alert">${esc(error)}</p>` : ''}</div>`;
+    return `<div class="session-recovery" role="status"><strong>${item.workItem.archivedAt ? '已归档 · 在别处继续中' : '在别处继续中'}</strong><span>驾驶舱已交出进程；可在原 worktree 的终端里继续：</span><code class="session-handoff-command">${esc(session.handoff?.command ?? resumeCommand)}</code><div class="session-actions">${item.workItem.archivedAt ? `<button class="btn-line" type="button" data-session-unarchive${enabled ? '' : ' disabled'}>取消归档</button>` : ''}${this.terminal.available ? `<button class="btn-line" data-session-terminal${enabled && session.resume?.available && !opened ? '' : ' disabled'}>${terminalLabel}</button>` : ''}${session.resume?.available ? `<button class="btn-ink" data-session-resume${enabled ? '' : ' disabled'}>接回来</button>` : ''}</div>${!session.resume?.available && session.resume?.reason ? `<span>${esc(session.resume.reason)}</span>` : ''}${error ? `<p class="session-interrupted" role="alert">${esc(error)}</p>` : ''}</div>`;
   }
 
   private async escapeToTerminal(item: CockpitItem, mode: 'now' | 'wait' | 'interrupt'): Promise<void> {
@@ -1565,11 +1595,41 @@ export class CockpitApp {
       content.innerHTML = sessionToolContentHtml(step, this.expandedOutputs);
       content.dataset.loaded = 'true';
     }, { signal, capture: true });
+    this.root.querySelector<HTMLDialogElement>('[data-session-confirm]')?.addEventListener('cancel', event => {
+      if (this.busy) { event.preventDefault(); return; }
+      this.deletePreviewSeq++;
+      this.confirmDialog = null;
+      this.confirmDialogKey = '';
+    }, { signal });
+    this.root.addEventListener('contextmenu', event => {
+      const button = (event.target as Element).closest?.<HTMLElement>('[data-cockpit-nav] [data-session]');
+      if (!button) {
+        if (this.contextMenu) this.closeContextMenu();
+        return;
+      }
+      event.preventDefault();
+      if (this.railPopover) { this.railPopover = null; this.renderRailState(); }
+      if (this.modelPopoverScope || this.effortPopoverScope) {
+        this.modelPopoverScope = null;
+        this.effortPopoverScope = null;
+        this.newCustomModelOpen = false;
+        this.headerCustomModel.open = false;
+      }
+      const workItemId = button.dataset.session!;
+      this.contextMenu = { workItemId, x: event.clientX, y: event.clientY };
+      this.syncContextTargetHighlight();
+      this.renderContextMenu();
+      this.root.querySelector<HTMLButtonElement>('[data-session-context-menu] [role="menuitem"]:not(:disabled)')?.focus({ preventScroll: true });
+    }, { signal });
     this.root.addEventListener('click', event => {
       const suppressOutsideEffortClose = this.suppressNextClick;
       this.suppressNextClick = false;
       const dialog = event.target as HTMLElement;
       if (dialog.matches?.('dialog[data-attachment-viewer]')) { (dialog as HTMLDialogElement).close(); return; }
+      if (dialog.matches?.('dialog[data-session-confirm]')) { if (!this.busy) this.closeConfirmDialog(); return; }
+      if (this.contextMenu && !(event.target as Element).closest?.('[data-session-context-menu]')) {
+        this.closeContextMenu();
+      }
       if (this.railPopover && !(event.target as Element).closest?.('.cockpit-rail-item')) {
         this.railPopover = null;
         this.renderRailState();
@@ -1673,6 +1733,35 @@ export class CockpitApp {
       if (target.hasAttribute('data-jump')) this.openPalette();
       if (target.dataset.jumpSession) { this.root.querySelector<HTMLDialogElement>('dialog')?.close(); this.select(target.dataset.jumpSession); }
       if (target.hasAttribute('data-cockpit-disconnect')) void deleteToken(this.client.baseUrl).then(() => this.onSignOut());
+      if (target.dataset.contextAction) {
+        const workItemId = this.contextMenu?.workItemId;
+        const action = target.dataset.contextAction as 'archive' | 'unarchive' | 'delete';
+        this.closeContextMenu();
+        const item = workItemId ? this.data?.items.find(candidate => candidate.workItem.id === workItemId) : undefined;
+        if (!item) return;
+        if (action === 'archive') this.requestArchiveSession(item);
+        else if (action === 'unarchive') void this.archiveSession(item.workItem.id, false);
+        else if (action === 'delete') this.openDeleteConfirm(item);
+        return;
+      }
+      if (target.hasAttribute('data-confirm-cancel')) { if (!this.busy) this.closeConfirmDialog(); return; }
+      if (target.hasAttribute('data-confirm-archive') && this.confirmDialog?.kind === 'archive-running') {
+        const workItemId = this.confirmDialog.item.workItem.id;
+        this.closeConfirmDialog();
+        void this.archiveSession(workItemId, true);
+        return;
+      }
+      if (target.hasAttribute('data-confirm-delete') && this.confirmDialog?.kind === 'delete') {
+        const { item, removeWorktree } = this.confirmDialog;
+        this.closeConfirmDialog();
+        void this.deleteSession(item.workItem.id, removeWorktree);
+        return;
+      }
+      if (target.hasAttribute('data-session-unarchive') && this.current) {
+        const id = this.current.workItem.id;
+        void this.archiveSession(id, false);
+        return;
+      }
       if (target.hasAttribute('data-session-accept') && this.current) { const item = this.current; void this.action(async () => { await this.client.acceptSession(item.stage.id, item.stage.attempts); }); }
       if (target.hasAttribute('data-session-diff-open')) void this.openDiff(undefined, undefined, target);
       if (target.hasAttribute('data-session-diff-round')) void this.openDiff(Number(target.dataset.sessionDiffRound), undefined, target);
@@ -1731,10 +1820,14 @@ export class CockpitApp {
       if (input.closest('[data-session-palette]')) this.paletteResults(input.value);
     }, { signal });
     this.root.addEventListener('scroll', event => {
-      const log = event.target as HTMLElement;
-      if (!log.matches?.('[data-session-log]') || log.scrollTop > 12 || !this.current) return;
-      this.loadOlderRounds(this.current, log);
+      const el = event.target as HTMLElement;
+      if (this.contextMenu && (el.matches?.('.cockpit-nav-active') || el.matches?.('.cockpit-archive-body'))) {
+        this.closeContextMenu();
+      }
+      if (!el.matches?.('[data-session-log]') || el.scrollTop > 12 || !this.current) return;
+      this.loadOlderRounds(this.current, el);
     }, { signal, passive: true, capture: true });
+    window.addEventListener('resize', () => { if (this.contextMenu) this.closeContextMenu(); }, { signal });
     // 附件：粘贴截图 / 文件、拖进输入框、选择文件。粘贴纯文字时照常进输入框。
     this.root.addEventListener('paste', event => {
       const field = (event.target as Element).closest?.('textarea');
@@ -1775,6 +1868,11 @@ export class CockpitApp {
       picker.value = '';
     }, { signal });
     this.root.addEventListener('change', event => {
+      const checkbox = event.target as HTMLInputElement;
+      if (checkbox.hasAttribute?.('data-confirm-remove-worktree') && this.confirmDialog?.kind === 'delete') {
+        this.confirmDialog.removeWorktree = checkbox.checked;
+        return;
+      }
       const input = event.target as HTMLSelectElement;
       if (input.hasAttribute('data-cockpit-theme')) { this.applyTheme(input.value as 'system' | 'light' | 'dark'); this.renderRailState(); }
       if (input.name === 'agent' && input.closest('[data-session-new]')) {
@@ -1827,6 +1925,18 @@ export class CockpitApp {
             event.preventDefault();
             this.selectEffort(scope, levels[nextIdx]);
           }
+        }
+      } else if (target?.closest('[data-session-context-menu]')) {
+        const menu = target.closest<HTMLElement>('[data-session-context-menu]')!;
+        const items = [...menu.querySelectorAll<HTMLButtonElement>('[role="menuitem"]:not(:disabled)')];
+        const idx = items.indexOf(target as HTMLButtonElement);
+        if (items.length && (event.key === 'ArrowDown' || event.key === 'ArrowUp' || event.key === 'Home' || event.key === 'End')) {
+          event.preventDefault();
+          const next = event.key === 'Home' ? 0
+            : event.key === 'End' ? items.length - 1
+            : event.key === 'ArrowDown' ? (idx + 1 + items.length) % items.length
+            : (idx - 1 + items.length) % items.length;
+          items[next]?.focus();
         }
       } else if (target?.closest('[data-model-popover]')) {
         const popover = target.closest<HTMLElement>('[data-model-popover]')!;
@@ -1924,6 +2034,12 @@ export class CockpitApp {
         }
       }
       if (event.key === 'Escape') {
+        if (this.contextMenu) {
+          const id = this.contextMenu.workItemId;
+          this.closeContextMenu();
+          [...this.root.querySelectorAll<HTMLButtonElement>('[data-cockpit-nav] [data-session]')].find(button => button.dataset.session === id)?.focus();
+        }
+        if (this.confirmDialog && !this.busy) { this.closeConfirmDialog(); }
         if (this.railPopover) { this.railPopover = null; this.renderRailState(); }
         if (this.modelPopoverScope) {
           this.modelPopoverScope = null;
@@ -2016,5 +2132,230 @@ export class CockpitApp {
   private paletteResults(query: string): void {
     const needle = query.toLowerCase();
     this.root.querySelector<HTMLElement>('[data-session-results]')!.innerHTML = (this.data?.items ?? []).filter(item => `${callsign(item.workItem.id)} ${item.workItem.title} Claude`.toLowerCase().includes(needle)).map(item => `<button class="palette-item" data-jump-session="${esc(item.workItem.id)}"><span class="n">#${callsign(item.workItem.id)}</span> ${esc(item.workItem.title)}</button>`).join('') || '<p class="setup-note">没有匹配的会话</p>';
+  }
+
+  private syncContextTargetHighlight(): void {
+    const targetId = this.contextMenu?.workItemId;
+    for (const button of this.root.querySelectorAll<HTMLElement>('[data-cockpit-nav] [data-session]')) {
+      button.classList.toggle('is-context-target', Boolean(targetId && button.dataset.session === targetId));
+    }
+  }
+
+  private closeContextMenu(): void {
+    if (!this.contextMenu) return;
+    this.contextMenu = null;
+    this.contextMenuKey = '';
+    const menu = this.root.querySelector<HTMLElement>('[data-session-context-menu]');
+    if (menu) { menu.hidden = true; menu.innerHTML = ''; }
+    this.syncContextTargetHighlight();
+  }
+
+  private renderContextMenu(): void {
+    const menu = this.root.querySelector<HTMLElement>('[data-session-context-menu]');
+    if (!menu) return;
+    if (!this.contextMenu) {
+      if (!menu.hidden) { menu.hidden = true; menu.innerHTML = ''; this.contextMenuKey = ''; }
+      return;
+    }
+    const item = this.data?.items.find(candidate => candidate.workItem.id === this.contextMenu!.workItemId);
+    if (!item) {
+      this.closeContextMenu();
+      return;
+    }
+    const disabled = !this.online || this.busy ? ' disabled' : '';
+    const archived = isArchivedSession(item);
+    const canUnarchive = Boolean(item.workItem.archivedAt) && item.session.state !== 'accepted';
+    const nextKey = JSON.stringify([item.workItem.id, archived, canUnarchive, this.contextMenu.x, this.contextMenu.y, this.online, this.busy]);
+    if (this.contextMenuKey === nextKey && !menu.hidden) return;
+    this.contextMenuKey = nextKey;
+    const rows: string[] = [];
+    if (!archived) {
+      rows.push(`<button type="button" class="cockpit-menu-row cockpit-context-item" role="menuitem" data-context-action="archive"${disabled}>${RAIL_ICONS.archive}<span>归档</span></button>`);
+    } else if (canUnarchive) {
+      rows.push(`<button type="button" class="cockpit-menu-row cockpit-context-item" role="menuitem" data-context-action="unarchive"${disabled}>${RAIL_ICONS.unarchive}<span>取消归档</span></button>`);
+    }
+    if (rows.length) rows.push('<div class="cockpit-context-sep" role="separator"></div>');
+    rows.push(`<button type="button" class="cockpit-menu-row cockpit-context-item is-danger" role="menuitem" data-context-action="delete"${disabled}>${RAIL_ICONS.trash}<span>删除…</span></button>`);
+    menu.innerHTML = rows.join('');
+    menu.hidden = false;
+    menu.style.left = `${this.contextMenu.x}px`;
+    menu.style.top = `${this.contextMenu.y}px`;
+    if (typeof window !== 'undefined') {
+      const rect = menu.getBoundingClientRect();
+      const pad = 8;
+      const width = rect.width || 168;
+      const height = rect.height || 84;
+      const maxX = Math.max(pad, window.innerWidth - width - pad);
+      const maxY = Math.max(pad, window.innerHeight - height - pad);
+      menu.style.left = `${Math.max(pad, Math.min(this.contextMenu.x, maxX))}px`;
+      menu.style.top = `${Math.max(pad, Math.min(this.contextMenu.y, maxY))}px`;
+    }
+  }
+
+  private requestArchiveSession(item: CockpitItem): void {
+    if (item.session.state === 'running') {
+      this.confirmDialog = { kind: 'archive-running', item };
+      this.confirmDialogKey = '';
+      this.renderConfirmDialog();
+      return;
+    }
+    void this.archiveSession(item.workItem.id, true);
+  }
+
+  private openDeleteConfirm(item: CockpitItem): void {
+    const reqSeq = ++this.deletePreviewSeq;
+    this.confirmDialog = { kind: 'delete', item, loading: true, removeWorktree: false };
+    this.confirmDialogKey = '';
+    this.renderConfirmDialog();
+    void this.client.previewDeleteCockpitSession(item.workItem.id).then(preview => {
+      if (reqSeq !== this.deletePreviewSeq || this.lifetime.signal.aborted) return;
+      if (this.confirmDialog?.kind !== 'delete' || this.confirmDialog.item.workItem.id !== item.workItem.id) return;
+      this.confirmDialog = {
+        kind: 'delete',
+        item,
+        loading: false,
+        preview,
+        removeWorktree: Boolean(preview.worktree?.defaultRemove),
+      };
+      this.confirmDialogKey = '';
+      this.renderConfirmDialog();
+    }).catch(error => {
+      if (reqSeq !== this.deletePreviewSeq || this.lifetime.signal.aborted) return;
+      if (this.confirmDialog?.kind !== 'delete' || this.confirmDialog.item.workItem.id !== item.workItem.id) return;
+      this.confirmDialog = {
+        kind: 'delete',
+        item,
+        loading: false,
+        previewError: (error as Error).message,
+        removeWorktree: false,
+      };
+      this.confirmDialogKey = '';
+      this.renderConfirmDialog();
+    });
+  }
+
+  private closeConfirmDialog(): void {
+    this.deletePreviewSeq++;
+    this.confirmDialog = null;
+    this.confirmDialogKey = '';
+    const dialog = this.root.querySelector<HTMLDialogElement>('[data-session-confirm]');
+    if (dialog) {
+      if (typeof dialog.close === 'function' && dialog.open) dialog.close();
+      else dialog.removeAttribute('open');
+      dialog.innerHTML = '';
+    }
+  }
+
+  private renderConfirmDialog(): void {
+    const dialog = this.root.querySelector<HTMLDialogElement>('[data-session-confirm]');
+    if (!dialog) return;
+    if (!this.confirmDialog) {
+      if (dialog.open || dialog.hasAttribute('open')) this.closeConfirmDialog();
+      return;
+    }
+    const disabled = !this.online || this.busy ? ' disabled' : '';
+    const key = JSON.stringify([this.confirmDialog, this.online, this.busy]);
+    if (this.confirmDialogKey === key && (dialog.open || dialog.hasAttribute('open'))) return;
+    this.confirmDialogKey = key;
+
+    if (this.confirmDialog.kind === 'archive-running') {
+      const { item } = this.confirmDialog;
+      dialog.innerHTML = `<div class="cockpit-confirm-card">
+        <h2>归档运行中的会话？</h2>
+        <p class="cockpit-confirm-target"><span class="n">#${esc(callsign(item.workItem.id))}</span> ${esc(item.workItem.title)}</p>
+        <p class="cockpit-confirm-desc">该会话正在运行，归档将停止当前执行进程；完整对话记录、改动与 worktree 会保留，随时可以取消归档后继续。</p>
+        <div class="cockpit-confirm-actions">
+          <button type="button" class="btn-line" data-confirm-cancel${disabled}>取消</button>
+          <button type="button" class="btn-ink" data-confirm-archive${disabled}>停止并归档</button>
+        </div>
+      </div>`;
+    } else {
+      const { item, loading, preview, previewError, removeWorktree } = this.confirmDialog;
+      const warnings: string[] = [];
+      if (preview?.running) warnings.push('该会话正在运行，删除会立即停止执行进程。');
+      else if (preview?.liveProcess) warnings.push('删除会先停止该会话在后台保持的本机进程。');
+      if (preview?.externalProcess) warnings.push('检测到外部终端仍在运行该会话进程，请先关闭终端；当前不能同时清理 worktree。');
+      else if (preview?.elsewhere) warnings.push('该会话已交出到外部终端，请确认对应终端已关闭。');
+      if (preview && preview.childHandoffs > 0) warnings.push(`有 ${preview.childHandoffs} 个转交会话引用了此会话，它们不受影响，但来源链接将标记为已删除。`);
+
+      let bodyHtml = '';
+      if (loading) {
+        bodyHtml = '<p class="setup-note">正在检查会话进程与 worktree 状态…</p>';
+      } else if (previewError) {
+        bodyHtml = `<p class="cockpit-confirm-warn" role="alert">未能检查 worktree 状态：${esc(previewError)}。仍可删除会话记录（不会清理 worktree）。</p>`;
+      } else if (preview?.worktree) {
+        const wt = preview.worktree;
+        const changeBits: string[] = [];
+        if (wt.dirtyFiles > 0) changeBits.push(`${wt.dirtyFiles} 个未提交改动`);
+        if (wt.unmergedCommits > 0) changeBits.push(`${wt.unmergedCommits} 个未合并提交`);
+        const changeHint = wt.reason
+          ? wt.reason
+          : changeBits.length
+            ? `检测到 ${changeBits.join('、')}，默认不清理；如勾选将永久丢弃这些改动。`
+            : '当前无未提交改动与未合并提交，已默认勾选一起清理。';
+        const checkboxDisabled = !this.online || this.busy || preview.externalProcess || Boolean(wt.reason) ? ' disabled' : '';
+        bodyHtml = `<div class="cockpit-confirm-worktree${wt.hasChanges ? ' is-warn' : ''}">
+          <label class="cockpit-confirm-check">
+            <input type="checkbox" data-confirm-remove-worktree${removeWorktree ? ' checked' : ''}${checkboxDisabled}>
+            <span>同时清理本机 worktree 与分支</span>
+          </label>
+          <p class="cockpit-confirm-wt-hint">${esc(changeHint)}</p>
+          <code class="cockpit-confirm-wt-meta">${esc(wt.branch)} · ${esc(wt.path)}</code>
+        </div>`;
+      } else {
+        bodyHtml = '<p class="setup-note">当前没有需要清理的本机 worktree 或分支。</p>';
+      }
+
+      const warnHtml = warnings.length
+        ? `<ul class="cockpit-confirm-warnings">${warnings.map(line => `<li>${esc(line)}</li>`).join('')}</ul>`
+        : '';
+
+      dialog.innerHTML = `<div class="cockpit-confirm-card">
+        <h2>删除会话？</h2>
+        <p class="cockpit-confirm-target"><span class="n">#${esc(callsign(item.workItem.id))}</span> ${esc(item.workItem.title)}</p>
+        ${warnHtml}
+        ${bodyHtml}
+        <p class="cockpit-confirm-foot">不会删除 ~/.claude、~/.codex 或 agy 家目录中的原始会话历史；删除后将不再计入介入统计。</p>
+        <div class="cockpit-confirm-actions">
+          <button type="button" class="btn-line" data-confirm-cancel${disabled}>取消</button>
+          <button type="button" class="cockpit-btn-danger" data-confirm-delete${loading || !this.online || this.busy ? ' disabled' : ''}>确认删除</button>
+        </div>
+      </div>`;
+    }
+
+    if (!dialog.open && !dialog.hasAttribute('open')) {
+      if (typeof dialog.showModal === 'function') dialog.showModal();
+      else dialog.setAttribute('open', '');
+    }
+  }
+
+  private async archiveSession(workItemId: string, archived: boolean): Promise<void> {
+    await this.action(async () => {
+      await this.client.archiveCockpitSession(workItemId, archived);
+      if (archived && this.selected === workItemId) {
+        this.selected = undefined;
+        this.diff = undefined;
+        this.diffRound = undefined;
+        this.logKey = '';
+        this.formKey = '';
+      }
+    });
+  }
+
+  private async deleteSession(workItemId: string, removeWorktree: boolean): Promise<void> {
+    await this.action(async () => {
+      await this.client.deleteCockpitSession(workItemId, removeWorktree);
+      this.drafts.delete(workItemId);
+      this.handoffNotes.delete(workItemId);
+      this.attachments.clear(workItemId);
+      this.pendingTerminalEscapes.delete(workItemId);
+      if (this.selected === workItemId) {
+        this.selected = undefined;
+        this.diff = undefined;
+        this.diffRound = undefined;
+        this.logKey = '';
+        this.formKey = '';
+      }
+    });
   }
 }

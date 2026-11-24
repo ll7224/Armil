@@ -55,7 +55,7 @@ function stateKind(state: SessionState): CockpitNotificationKind | undefined {
 }
 
 export function cockpitNotificationCandidate(item: CockpitItem, agentName = 'Claude'): CockpitNotificationCandidate | undefined {
-  if (item.session.state === 'accepted' || item.session.state === 'elsewhere') return undefined;
+  if (item.workItem.archivedAt || item.session.state === 'accepted' || item.session.state === 'elsewhere') return undefined;
   if (item.session.state === 'running') {
     const approval = item.session.approvals.find(request => request.status === 'pending');
     if (!approval) return undefined;

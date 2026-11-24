@@ -131,6 +131,15 @@ export class CoreClient {
   acceptSession(stageId: string, attempt: number): Promise<{ accepted: boolean }> {
     return this.request(`/api/v1/stages/${encodeURIComponent(stageId)}/accept?attempt=${attempt}`, { method: 'POST', body: '{}' });
   }
+  archiveCockpitSession(workItemId: string, archived: boolean): Promise<import('./cockpit.js').SessionArchiveResult> {
+    return this.request(`/api/v1/cockpit/sessions/${encodeURIComponent(workItemId)}/archive`, { method: 'POST', body: JSON.stringify({ archived }) });
+  }
+  previewDeleteCockpitSession(workItemId: string): Promise<import('./cockpit.js').SessionDeletePreview> {
+    return this.request(`/api/v1/cockpit/sessions/${encodeURIComponent(workItemId)}/delete-preview`);
+  }
+  deleteCockpitSession(workItemId: string, removeWorktree = false): Promise<import('./cockpit.js').SessionDeleteResult> {
+    return this.request(`/api/v1/cockpit/sessions/${encodeURIComponent(workItemId)}/delete`, { method: 'POST', body: JSON.stringify({ removeWorktree }) });
+  }
   resumeSession(workItemId: string, stageId: string, attempt: number): Promise<WorkItemDetail> {
     return this.controlWorkItem(workItemId, 'resume', { stageId, attempt });
   }
