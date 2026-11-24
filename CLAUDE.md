@@ -199,6 +199,8 @@
 
 - agy 运行中交出后 session id 或权限模式丢失 → 日志跟随器持有握手前的旧记录，停止进程时按旧对象回写 PID，覆盖了后来的字段；空闲交出又可能与跟随器同时停进程 → 更新进程信息前先合并磁盘上的最新记录，空闲交出由请求方处理、运行中交出由跟随器处理；测试同时核对进程退出、session id 与权限模式（`tests/agy-cockpit.test.mjs`）。
 
+- 核心重启后，全量放开模式下早已自动允许的工具调用全部重新变成待审批卡片、堆满会话页，还要再允许一遍 → `follow` 从日志开头重放，判断出「已处理」后仍落到 `recordRequest` 分支写下请求文件，而 `AttemptInbox.approvals()` 只认 `kind: 'approval'`、不认 `approval_auto` → 已登记或已回答的请求重放时一律跳过；`approvals()` 把 `approval_auto` 也算作回答（同一请求多次回答取最早的），旧版本写下的请求文件随之显示为已允许（`tests/cockpit-recovery.test.mjs`）。
+
 - 定时网络巡检连续几天输出一模一样的内容（如虚构的 LQ-PC、iPhone 192.168.6.192、写死的 16.57GB 等） → 探针脚本 `scripts/fetch-network-data.ts` 硬编码了静态 mock 字典，且 `SKILL.md` 模板示例被模型原样照抄 → 脚本全面动态读取本机网卡（en0）、TUN隧道、本地代理核心（Clash/Mihomo 127.0.0.1:9090）的实时真实数据与活动连接，并在 Prompt/Skill 明确要求以本机为准、严禁照抄示范模板。
 
 - Docker Worker 里 `git commit` 报 `fatal: not a git repository: /private/var/folders/...` → macOS 的 `/var` 是 `/private/var` 的符号链接，git 在 worktree 的 `.git` 文件里写的是解析后的真实路径，而容器按 `/var/...` 挂载，两边路径对不上 → 挂载进容器的 worktree 与裸镜像一律先 `realpath` 再按真实路径挂载（`src/task-center/git-workspace.ts`）。

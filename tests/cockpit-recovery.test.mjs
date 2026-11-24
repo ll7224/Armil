@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { processAlive, processStartedAt } from '../src/core/process-identity.ts';
@@ -13,6 +13,7 @@ import { TaskStore } from '../src/task-center/store.ts';
 import { parseTaskCenterConfig } from '../src/task-center/config.ts';
 import { CockpitSchema } from '../src/task-center/api-contract.ts';
 import { stageLogPath } from '../src/task-center/docker-executor.ts';
+import { AttemptInbox } from '../src/task-center/live-input.ts';
 
 const git = (cwd, ...args) => execFileSync('git', ['-C', cwd, ...args], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }).trim();
 async function until(fn) {
@@ -93,6 +94,48 @@ test('a core restart reattaches the same live relay and continues its input sequ
   assert.equal(JSON.parse(readFileSync(join(h.config.dataDir, 'control', `${h.stageId}-a1`, 'receipts', 'ack.json'), 'utf8')).seq, 2);
   const launches = readFileSync(h.argsFile, 'utf8').trim().split('\n');
   assert.equal(launches.length, 1, 'core reattachment does not launch a duplicate CLI');
+});
+
+test('a core restart does not turn approvals already auto-allowed under bypassPermissions back into pending cards', async t => {
+  const h = harness(t, { goal: '审批通过测试：重启后不重复' });
+  h.start('core-1');
+  const first = await until(() => h.local.session(h.store.getStageTask(h.stageId)).approvals.find(approval => approval.status === 'pending'));
+  await h.local.setPermissionMode(h.store.getStageTask(h.stageId), 'bypassPermissions', 'admin');
+  await until(() => h.local.session(h.store.getStageTask(h.stageId)).rounds[0]?.state === 'review');
+  await h.local.sendInput(h.store.getStageTask(h.stageId), '审批通过测试：第二轮自动放行', 'admin');
+  await until(() => h.local.session(h.store.getStageTask(h.stageId)).rounds[1]?.state === 'review');
+  const controlDir = join(h.config.dataDir, 'control', `${h.stageId}-a1`);
+  const before = h.local.session(h.store.getStageTask(h.stageId)).approvals;
+  assert.deepEqual(before.map(approval => [approval.id, approval.status]), [[first.id, 'allowed']], 'auto-allowed requests never become cards');
+
+  await h.scheduler.stop();
+  h.local = new LocalStageExecutor({ dataDir: h.config.dataDir, worktreeDir: join(h.root, 'worktrees'),
+    command: [process.execPath, resolve('tests/fixtures/cockpit-cli.cjs')], env: { CLAUDE_CONFIG_DIR: h.claudeHome, COCKPIT_ARGS_FILE: h.argsFile } });
+  h.start('core-2');
+  await until(() => h.store.getStageTask(h.stageId).owner === 'core-2');
+  // 第三轮的自动允许发生在重放之后，等到它即说明新核心已重读完前两轮的审批请求
+  await h.local.sendInput(h.store.getStageTask(h.stageId), '审批通过测试：第三轮自动放行', 'admin');
+  await until(() => h.local.session(h.store.getStageTask(h.stageId)).rounds[2]?.state === 'review');
+  const after = h.local.session(h.store.getStageTask(h.stageId)).approvals;
+  assert.deepEqual(after.map(approval => [approval.id, approval.status]), [[first.id, 'allowed']], 'replay after a core restart re-lists no approvals');
+  const autoAnswers = readdirSync(join(controlDir, 'inbox'))
+    .map(name => { try { return JSON.parse(readFileSync(join(controlDir, 'inbox', name), 'utf8')); } catch { return undefined; } })
+    .filter(entry => entry?.kind === 'approval_auto').map(entry => entry.requestId).sort();
+  assert.deepEqual(autoAnswers, ['approval-2', 'approval-3'], 'each request is auto-allowed exactly once');
+});
+
+test('approvals already answered by an automatic allow are not pending even if a request file was recorded', () => {
+  const root = mkdtempSync(join(tmpdir(), 'cockpit-approval-auto-'));
+  try {
+    const inbox = new AttemptInbox(root);
+    inbox.send('{}', { actor: 'core', kind: 'approval_auto', requestId: '7', allow: true, text: '全量放开自动允许' });
+    // 旧版本核心重启重放时会写下这样的请求文件
+    inbox.recordRequest({ id: '7', tool: 'Bash', input: { command: 'ls' } });
+    const [request] = inbox.approvals();
+    assert.equal(request.status, 'allowed');
+    assert.equal(request.by, 'core');
+    assert.throws(() => inbox.answer('7', true, 'admin', ''), /已经允许过了/);
+  } finally { rmSync(root, { recursive: true, force: true }); }
 });
 
 test('an exited CLI becomes resumable and resumes the saved Claude session in its original worktree', async t => {
