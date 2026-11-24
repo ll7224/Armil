@@ -3,7 +3,7 @@ import { existsSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import type { ApprovalRequest, AttemptInbox, InboxEntry, InlineImage, TurnSignal } from './live-input.js';
 import { inlineImages, publicAttachment, type DeliveredAttachment } from './attachments.js';
-import { cloneSessionRound, entryDelivered, inputAttachments, sessionConclusion, syncRoundInputDelivery, type IncrementalReplayParser, type SessionRound, type SessionState, type SessionStep, type SessionStepKind } from './session.js';
+import { cloneSessionRound, entryDelivered, inputAttachments, inputSkills, sessionConclusion, syncRoundInputDelivery, type IncrementalReplayParser, type SessionRound, type SessionState, type SessionStep, type SessionStepKind } from './session.js';
 import type { AgyPermissionMode, CockpitPermissionMode } from './permission.js';
 import { coerceStoredPermissionMode } from './permission.js';
 import { parseAgyConfigOptions, parseAgyThoughtOptions } from './session-model.js';
@@ -42,6 +42,10 @@ interface AgyState {
   promptLabel?: string;
   /** 开会话时带的附件（工作项目录里的路径）；图片在发首条提示词时才读成 base64，不存进状态文件 */
   promptAttachments?: DeliveredAttachment[];
+  /** 开会话时显式引用的 Skill（用于回放行内徽标） */
+  promptSkills?: Array<{ name: string; displayName?: string; scope?: string }>;
+  /** ACP available_commands_update 上报的可用斜杠命令列表 */
+  availableCommands?: Array<{ name: string; description?: string; argumentHint?: string }>;
   ready?: boolean;
   failure?: string;
 }
@@ -268,13 +272,35 @@ export class AgyDriver {
     if (!this.state.promptText || !this.state.sessionId || this.state.resumeSessionId) return;
     if (this.inbox.entries().some(entry => entry.kind === 'prompt' && entry.method === 'session/prompt')) return;
     const attachments = this.state.promptAttachments ?? [];
+    const skills = this.state.promptSkills ?? [];
     this.inbox.send(seq => agyPromptLine(seq, this.state.sessionId!, this.state.promptText!, inlineImages(attachments)), {
       actor: 'admin', kind: 'prompt', method: 'session/prompt', text: this.state.promptLabel ?? this.state.promptText,
       ...(attachments.length ? { attachments: attachments.map(publicAttachment) } : {}),
+      ...(skills.length ? { skills } : {}),
     });
   }
 
   private onUpdate(update?: Record<string, unknown>): void {
+    if (update?.sessionUpdate === 'available_commands_update') {
+      const raw = update.availableCommands;
+      if (Array.isArray(raw)) {
+        const commands: Array<{ name: string; description?: string; argumentHint?: string }> = [];
+        for (const item of raw) {
+          if (!item || typeof item !== 'object') continue;
+          const obj = item as { name?: unknown; description?: unknown; input?: { hint?: unknown } };
+          if (typeof obj.name !== 'string' || !obj.name.trim()) continue;
+          const hint = typeof obj.input?.hint === 'string' && obj.input.hint.trim() ? obj.input.hint.trim() : undefined;
+          commands.push({
+            name: obj.name.trim().replace(/^\//, ''),
+            ...(typeof obj.description === 'string' && obj.description.trim() ? { description: obj.description.trim() } : {}),
+            ...(hint ? { argumentHint: hint } : {}),
+          });
+        }
+        this.state.availableCommands = commands;
+        this.save(this.state);
+      }
+      return;
+    }
     if (update?.sessionUpdate === 'current_mode_update') {
       const modeId = update.currentModeId;
       if (modeId === 'default') {
@@ -452,6 +478,7 @@ function statusOf(value: unknown): SessionStep['status'] {
 
 function promptEntries(entries: InboxEntry[]): Array<{ entry: InboxEntry; text: string }> {
   return entries.flatMap(entry => {
+    if (entry.kind === 'command') return [];
     if (entry.method !== 'session/prompt' || typeof entry.line !== 'string') return [];
     const message = parseRpc(entry.line);
     if (message?.method !== 'session/prompt') return [];
@@ -460,6 +487,12 @@ function promptEntries(entries: InboxEntry[]): Array<{ entry: InboxEntry; text: 
     const text = blocks.filter(block => block.type === 'text' && typeof block.text === 'string').map(block => String(block.text)).join('\n');
     return [{ entry, text }];
   }).sort((a, b) => a.entry.seq - b.entry.seq);
+}
+
+function commandPromptEntries(entries: InboxEntry[]): InboxEntry[] {
+  return entries
+    .filter(entry => entry.kind === 'command' && entry.method === 'session/prompt')
+    .sort((a, b) => a.seq - b.seq);
 }
 
 const API_RETRY_WARNING_LINE = /^⚠\s*API error(?:\s*\(attempt \d+\))?:/;
@@ -531,6 +564,7 @@ class AgyReplayParser implements IncrementalReplayParser {
   private _stableRounds: SessionRound[] = [];
   private openRounds = new Map<number, SessionRound>();
   private completed = new Set<number>();
+  private completedCommands = new Set<number>();
   private used = new Set<number>();
   private tools = new Map<string, SessionStep>();
   private lastSettledSeq?: number;
@@ -558,6 +592,7 @@ class AgyReplayParser implements IncrementalReplayParser {
     copy._consumedBytes = this._consumedBytes;
     copy._stableRounds = this._stableRounds.map(cloneSessionRound);
     copy.completed = new Set(this.completed);
+    copy.completedCommands = new Set(this.completedCommands);
     copy.used = new Set(this.used);
     copy.lastSettledSeq = this.lastSettledSeq;
     copy.wakeupSeqs = new Set(this.wakeupSeqs);
@@ -611,6 +646,8 @@ class AgyReplayParser implements IncrementalReplayParser {
 
   feedLines(lines: string[], entries: InboxEntry[], acked: number): void {
     const prompts = promptEntries(entries);
+    const commandPrompts = commandPromptEntries(entries);
+    const commandSeqs = new Set(commandPrompts.map(entry => entry.seq));
     const promptBySeq = new Map(prompts.map(prompt => [prompt.entry.seq, prompt]));
     const ordered = () => prompts.map(prompt => prompt.entry.seq);
     const nextUnstartedSeq = (offset: number) => ordered().find(seq => {
@@ -618,6 +655,15 @@ class AgyReplayParser implements IncrementalReplayParser {
       const logOffset = promptBySeq.get(seq)?.entry.logOffset;
       return logOffset === undefined || offset >= logOffset;
     });
+    const activeCommandSeq = (offset: number) => {
+      const nextCmd = commandPrompts.find(entry => {
+        if (this.completedCommands.has(entry.seq)) return false;
+        return entry.logOffset === undefined || offset >= entry.logOffset;
+      });
+      if (!nextCmd) return undefined;
+      const nextPrompt = nextUnstartedSeq(offset);
+      return nextPrompt === undefined || nextCmd.seq < nextPrompt ? nextCmd.seq : undefined;
+    };
     const finalizeCompletedBefore = (limitSeq: number) => {
       for (const [openSeq, openRound] of [...this.openRounds.entries()].sort(([a], [b]) => a - b)) {
         if (openSeq >= limitSeq || !this.completed.has(openSeq)) continue;
@@ -669,7 +715,7 @@ class AgyReplayParser implements IncrementalReplayParser {
         const { entry } = promptBySeq.get(seq)!;
         const delivered = entryDelivered(entry, acked);
         const totalCreated = this._stableRounds.length + this.openRounds.size;
-        round = { number: totalCreated + 1, inputs: [{ seq, text: entry.text ?? promptBySeq.get(seq)!.text, at: entry.at, delivered, ...inputAttachments(entry) }], steps: [], state: 'running' };
+        round = { number: totalCreated + 1, inputs: [{ seq, text: entry.text ?? promptBySeq.get(seq)!.text, at: entry.at, delivered, ...inputAttachments(entry), ...inputSkills(entry) }], steps: [], state: 'running' };
         this.openRounds.set(seq, round); this.used.add(seq);
       }
       return round;
@@ -746,6 +792,8 @@ class AgyReplayParser implements IncrementalReplayParser {
       if (update) {
         const kind = update.sessionUpdate;
         if (kind === 'current_mode_update' || kind === 'config_option_update' || kind === 'available_commands_update' || kind === 'usage_update' || kind === 'session_info_update') continue;
+        // 维护类命令窗口（例如 agy /compact）内的流式输出由系统事件条消费，绝不新建轮次或重开上一轮
+        if (activeCommandSeq(lineStartOffset) !== undefined) continue;
         if (kind === 'tool_call_update') {
           const id = String(update.toolCallId ?? update.id ?? '');
           const openWakeupEntry = id && this.tools.has(id)
@@ -794,6 +842,11 @@ class AgyReplayParser implements IncrementalReplayParser {
       }
       if (message.id === undefined || message.method) continue;
       const seq = Number(message.id);
+      if (Number.isSafeInteger(seq) && commandSeqs.has(seq)) {
+        this.completedCommands.add(seq);
+        if (this.openRounds.size === 0) this._stableOffset = this._consumedBytes;
+        continue;
+      }
       if (!Number.isSafeInteger(seq) || !promptBySeq.has(seq)) {
         if (Number.isSafeInteger(seq)) this.ignoredResponseIds.add(seq);
         continue;
@@ -833,7 +886,7 @@ export function parseAgySessionRounds(log: string, entries: InboxEntry[], acked:
   const prompts = promptEntries(entries);
   return { rounds, pendingInputs: prompts.filter(prompt => !used.has(String(prompt.entry.seq))).map(({ entry, text }) => ({
     seq: entry.seq, text: entry.text ?? text, at: entry.at,
-    delivered: entryDelivered(entry, acked), ...inputAttachments(entry),
+    delivered: entryDelivered(entry, acked), ...inputAttachments(entry), ...inputSkills(entry),
   })) };
 }
 

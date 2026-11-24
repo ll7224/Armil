@@ -452,6 +452,8 @@ export interface NewWorkItem {
   machineId?: string;
   /** 驾驶舱会话开始时带的附件 id（先经 uploadAttachment 上传） */
   attachments?: string[];
+  /** 驾驶舱会话显式引用的 Skill（仅本机执行器有效） */
+  skills?: Array<{ name: string; path?: string }>;
 }
 
 /** 发布任务时按阶段能力可选的执行 Agent；reason 为当前不可用原因 */

@@ -14,11 +14,36 @@ export interface SessionStep {
   output?: string;
   status?: 'running' | 'ok' | 'failed';
 }
-export interface SessionInput { seq: number; text: string; at: string; delivered: boolean; attachments?: AttachmentMeta[] }
+export interface SessionInputSkill {
+  name: string;
+  displayName?: string;
+  scope?: string;
+}
+export interface SessionInput {
+  seq: number;
+  text: string;
+  at: string;
+  delivered: boolean;
+  attachments?: AttachmentMeta[];
+  skills?: SessionInputSkill[];
+}
+export interface SessionSystemEvent {
+  id: string;
+  seq: number;
+  at: string;
+  afterRound: number;
+  command: string;
+  status: 'running' | 'ok' | 'failed';
+  summary: string;
+  detail?: string;
+}
 
 /** inbox 条目带的附件（公开信息），展开进 SessionInput；没有附件时不加这个字段 */
 export function inputAttachments(entry: Pick<InboxEntry, 'attachments'>): { attachments?: AttachmentMeta[] } {
   return entry.attachments?.length ? { attachments: entry.attachments } : {};
+}
+export function inputSkills(entry: Pick<InboxEntry, 'skills'>): { skills?: SessionInputSkill[] } {
+  return entry.skills?.length ? { skills: entry.skills } : {};
 }
 export interface SessionRound {
   number: number;
@@ -110,6 +135,7 @@ class ClaudeReplayParser implements IncrementalReplayParser {
   private retiredToolIds = new Set<string>();
   private unmatchedUserTexts = new Set<string>();
   private forceReparse = false;
+  private inCommandTurn = false;
   private tracker: TurnTracker;
 
   constructor(tracker = new TurnTracker()) {
@@ -124,7 +150,7 @@ class ClaudeReplayParser implements IncrementalReplayParser {
     if (this.forceReparse) return true;
     if (!newEntries || !this.unmatchedUserTexts.size) return false;
     return newEntries.some(entry => {
-      if ((entry.kind !== 'prompt' && entry.kind) || this.used.has(inputKey(entry))) return false;
+      if ((entry.kind !== 'prompt' && entry.kind !== 'command' && entry.kind) || this.used.has(inputKey(entry))) return false;
       const text = candidateText(entry);
       return typeof text === 'string' && this.unmatchedUserTexts.has(text);
     });
@@ -139,6 +165,7 @@ class ClaudeReplayParser implements IncrementalReplayParser {
     copy.retiredToolIds = new Set(this.retiredToolIds);
     copy.unmatchedUserTexts = new Set(this.unmatchedUserTexts);
     copy.forceReparse = this.forceReparse;
+    copy.inCommandTurn = this.inCommandTurn;
     if (this.current) {
       copy.current = cloneSessionRound(this.current);
       for (const step of copy.current.steps) {
@@ -155,6 +182,7 @@ class ClaudeReplayParser implements IncrementalReplayParser {
 
   feedLines(lines: string[], entries: InboxEntry[], acked: number): void {
     const inputs = entries.filter(entry => entry.kind === 'prompt' || !entry.kind);
+    const commandInputs = entries.filter(entry => entry.kind === 'command');
     const ensure = () => {
       if (!this.current || this.current.state !== 'running') {
         this.current = { number: this._stableRounds.length + 1, inputs: [], steps: [], state: 'running' };
@@ -168,18 +196,28 @@ class ClaudeReplayParser implements IncrementalReplayParser {
       // 子代理的消息不是顶层轮次；仍由 CLI 自己的工具调用表示。
       if (event.parent_tool_use_id) continue;
       const ended = this.tracker.line(line);
-      if (event.type === 'user' && Array.isArray(event.message?.content)) {
-        const text = event.message.content.filter((block: { type: string }) => block.type === 'text').map((block: { text: string }) => block.text).join('\n');
+      if (event.type === 'user' && (Array.isArray(event.message?.content) || typeof event.message?.content === 'string')) {
+        const text = typeof event.message.content === 'string'
+          ? event.message.content
+          : event.message.content.filter((block: { type: string }) => block.type === 'text').map((block: { text: string }) => block.text).join('\n');
         if (text) {
-          const entry = inputs.find(candidate => !this.used.has(inputKey(candidate)) && candidateText(candidate) === text);
+          const cmdEntry = commandInputs.find(candidate => !this.used.has(inputKey(candidate)) && (candidateText(candidate) ?? candidate.text) === text);
+          if (cmdEntry) {
+            this.used.add(inputKey(cmdEntry));
+            this.inCommandTurn = true;
+            continue;
+          }
+          const entry = inputs.find(candidate => !this.used.has(inputKey(candidate)) && (candidateText(candidate) ?? candidate.text) === text);
           if (entry) {
+            this.inCommandTurn = false;
             this.used.add(inputKey(entry));
             const delivered = entryDelivered(entry, acked);
-            ensure().inputs.push({ seq: entry.seq, text: entry.text ?? text, at: entry.at, delivered, ...inputAttachments(entry) });
+            ensure().inputs.push({ seq: entry.seq, text: entry.text ?? text, at: entry.at, delivered, ...inputAttachments(entry), ...inputSkills(entry) });
           } else {
             this.unmatchedUserTexts.add(text);
           }
         }
+        if (this.inCommandTurn || !Array.isArray(event.message.content)) continue;
         for (const block of event.message.content) {
           if (block.type !== 'tool_result') continue;
           const step = this.tools.get(block.tool_use_id);
@@ -191,6 +229,7 @@ class ClaudeReplayParser implements IncrementalReplayParser {
           step.status = block.is_error ? 'failed' : 'ok';
         }
       } else if (event.type === 'assistant' && Array.isArray(event.message?.content)) {
+        if (this.inCommandTurn) continue;
         const round = ensure();
         for (const [index, block] of event.message.content.entries()) {
           if (block.type === 'text' && block.text) round.steps.push({ kind: 'text', id: `${event.message.id ?? round.steps.length}-${index}`, name: '说明', text: block.text });
@@ -200,6 +239,11 @@ class ClaudeReplayParser implements IncrementalReplayParser {
           }
         }
       } else if (event.type === 'result') {
+        if (this.inCommandTurn) {
+          this.inCommandTurn = false;
+          this._stableOffset = this._consumedBytes;
+          continue;
+        }
         const round = ensure();
         const answer = typeof event.result === 'string' ? event.result : (event.errors ?? []).join('\n');
         const conclusion = sessionConclusion(answer);
@@ -235,7 +279,174 @@ export function parseSessionRounds(log: string, entries: InboxEntry[], acked: nu
   const inputs = entries.filter(entry => entry.kind === 'prompt' || !entry.kind);
   // 不展开整个条目：line 是写给 CLI 的协议行，带附件时含 base64 图片
   return { rounds, pendingInputs: inputs.filter(entry => !used.has(inputKey(entry))).map(entry => ({ seq: entry.seq,
-    text: entry.text ?? '', at: entry.at, delivered: entryDelivered(entry, acked), ...inputAttachments(entry) })) };
+    text: entry.text ?? '', at: entry.at, delivered: entryDelivered(entry, acked), ...inputAttachments(entry), ...inputSkills(entry) })) };
+}
+
+const COMMAND_SUMMARIES: Record<string, { running: string; ok: string; failed: string }> = {
+  compact: { running: '正在压缩上下文…', ok: '已压缩上下文', failed: '压缩上下文失败' },
+  clear: { running: '正在清空上下文…', ok: '已清空上下文', failed: '清空上下文失败' },
+  context: { running: '正在读取上下文占用…', ok: '已获取上下文占用', failed: '获取上下文占用失败' },
+  cost: { running: '正在读取费用统计…', ok: '已获取费用统计', failed: '获取费用统计失败' },
+};
+
+/** 从控制命令 inbox 条目与日志回执构建紧凑的系统事件条（不参与按轮状态行与介入统计） */
+export function buildSessionSystemEvents(
+  engine: string,
+  log: string,
+  entries: readonly InboxEntry[],
+  _acked: number,
+  rounds: readonly SessionRound[],
+): SessionSystemEvent[] {
+  const cmdEntries = entries.filter(entry => entry.kind === 'command').sort((a, b) => a.seq - b.seq);
+  if (!cmdEntries.length) return [];
+  const promptEntriesList = entries.filter(entry => entry.kind === 'prompt' || !entry.kind);
+  const rpcResults = new Map<number, { ok: boolean; detail?: string }>();
+  const agyCmdTexts = new Map<number, string>();
+  let codexCompactedCount = 0;
+
+  // Claude 维护命令精确状态机：把每条 command 的 user 回显与紧随其后的 compact_boundary / result 精确绑定到对应 seq
+  const claudeCmdResults = new Map<number, { ok: boolean; detail?: string }>();
+  const claudeCmdCompacted = new Set<number>();
+  const claudeUsedCmdSeqs = new Set<number>();
+  let claudeActiveCmdSeq: number | undefined;
+
+  // agy 命令窗口输出收集（按 logOffset / seq 顺序隔离）
+  const agyCmdCompleted = new Set<number>();
+  const agyPrompts = entries
+    .filter(entry => entry.kind !== 'command' && entry.method === 'session/prompt')
+    .sort((a, b) => a.seq - b.seq);
+  const agyPromptCompleted = new Set<number>();
+  let consumedBytes = 0;
+
+  for (const rawLine of log.split('\n')) {
+    const lineStartOffset = consumedBytes;
+    consumedBytes += Buffer.byteLength(rawLine) + 1;
+    const line = rawLine.trim();
+    if (!line.startsWith('{')) continue;
+    let msg: Record<string, unknown>;
+    try { msg = JSON.parse(line) as Record<string, unknown>; } catch { continue; }
+    if (engine === 'codex') {
+      if (msg.method === 'thread/compacted' || msg.method === 'contextCompacted' || (msg.method === 'item/completed' && (msg.params as { item?: { type?: string } } | undefined)?.item?.type === 'contextCompaction')) {
+        codexCompactedCount++;
+      }
+      if (msg.id !== undefined && !msg.method) {
+        const id = Number(msg.id);
+        if (Number.isSafeInteger(id)) {
+          const err = msg.error as { message?: unknown } | undefined;
+          rpcResults.set(id, err ? { ok: false, detail: String(err.message ?? '命令执行失败') } : { ok: true });
+        }
+      }
+    } else if (engine === 'agy') {
+      const update = msg.method === 'session/update' ? (msg.params as { update?: Record<string, unknown> } | undefined)?.update : undefined;
+      if (update?.sessionUpdate === 'agent_message_chunk') {
+        const nextCmd = cmdEntries.find(e => !agyCmdCompleted.has(e.seq) && (e.logOffset === undefined || lineStartOffset >= e.logOffset));
+        const nextPrompt = agyPrompts.find(e => !agyPromptCompleted.has(e.seq) && (e.logOffset === undefined || lineStartOffset >= e.logOffset));
+        if (nextCmd && (!nextPrompt || nextCmd.seq < nextPrompt.seq)) {
+          const content = update.content as { type?: unknown; text?: unknown } | undefined;
+          if (content?.type === 'text' && typeof content.text === 'string' && content.text) {
+            agyCmdTexts.set(nextCmd.seq, (agyCmdTexts.get(nextCmd.seq) ?? '') + content.text);
+          }
+        }
+      }
+      if (msg.id !== undefined && !msg.method) {
+        const id = Number(msg.id);
+        if (Number.isSafeInteger(id)) {
+          if (cmdEntries.some(e => e.seq === id)) agyCmdCompleted.add(id);
+          if (agyPrompts.some(e => e.seq === id)) agyPromptCompleted.add(id);
+          const err = msg.error as { message?: unknown } | undefined;
+          const res = msg.result as { stopReason?: unknown } | undefined;
+          if (err) rpcResults.set(id, { ok: false, detail: String(err.message ?? '命令执行失败') });
+          else if (res && Object.hasOwn(res, 'stopReason')) rpcResults.set(id, { ok: true });
+        }
+      }
+    } else {
+      if (msg.parent_tool_use_id) continue;
+      if (msg.type === 'user') {
+        const content = (msg.message as { content?: unknown } | undefined)?.content;
+        const text = typeof content === 'string'
+          ? content
+          : Array.isArray(content)
+            ? content.filter((b): b is { type?: unknown; text?: unknown } => Boolean(b && typeof b === 'object' && (b as { type?: unknown }).type === 'text' && typeof (b as { text?: unknown }).text === 'string')).map(b => b.text as string).join('\n')
+            : '';
+        if (text) {
+          const matchedCmd = cmdEntries.find(candidate => !claudeUsedCmdSeqs.has(candidate.seq) && (candidateText(candidate) ?? candidate.text) === text);
+          if (matchedCmd) {
+            claudeUsedCmdSeqs.add(matchedCmd.seq);
+            claudeActiveCmdSeq = matchedCmd.seq;
+          } else if (promptEntriesList.some(candidate => (candidateText(candidate) ?? candidate.text) === text)) {
+            claudeActiveCmdSeq = undefined;
+          }
+        }
+      } else if (msg.type === 'system' && msg.subtype === 'compact_boundary') {
+        if (claudeActiveCmdSeq !== undefined) {
+          claudeCmdCompacted.add(claudeActiveCmdSeq);
+        } else {
+          const fallback = cmdEntries.find(candidate =>
+            (candidate.commandName || candidate.text?.replace(/^\//, '').split(/\s+/)[0] || '').toLowerCase() === 'compact'
+            && !claudeCmdCompacted.has(candidate.seq),
+          );
+          if (fallback) claudeCmdCompacted.add(fallback.seq);
+        }
+      } else if (msg.type === 'result' && claudeActiveCmdSeq !== undefined) {
+        const detail = typeof msg.result === 'string'
+          ? msg.result.trim()
+          : Array.isArray(msg.errors) ? msg.errors.map(String).join('\n').trim() : '';
+        claudeCmdResults.set(claudeActiveCmdSeq, { ok: !msg.is_error, ...(detail ? { detail } : {}) });
+        claudeActiveCmdSeq = undefined;
+      }
+    }
+  }
+
+  let compactSeen = 0;
+  return cmdEntries.map(entry => {
+    const command = (entry.commandName || entry.text?.replace(/^\//, '').split(/\s+/)[0] || 'command').toLowerCase();
+    const copy = COMMAND_SUMMARIES[command] ?? { running: `正在执行 /${command}…`, ok: `已执行 /${command}`, failed: `/${command} 执行失败` };
+    const afterRound = rounds.reduce((acc, round) => {
+      const maxSeq = round.inputs.reduce((m, i) => Math.max(m, i.seq), 0);
+      return maxSeq > 0 && maxSeq < entry.seq ? Math.max(acc, round.number) : acc;
+    }, 0);
+
+    let status: SessionSystemEvent['status'] = 'running';
+    let detail: string | undefined;
+
+    if (engine === 'codex') {
+      const rpc = rpcResults.get(entry.seq);
+      if (rpc && !rpc.ok) {
+        status = 'failed';
+        detail = rpc.detail;
+      } else if (command === 'compact') {
+        compactSeen++;
+        if (codexCompactedCount >= compactSeen || rpc?.ok) status = 'ok';
+      } else if (rpc?.ok) {
+        status = 'ok';
+      }
+    } else if (engine === 'agy') {
+      const rpc = rpcResults.get(entry.seq);
+      if (rpc) {
+        status = rpc.ok ? 'ok' : 'failed';
+        detail = rpc.detail ?? (agyCmdTexts.get(entry.seq)?.trim() || undefined);
+      }
+    } else {
+      const res = claudeCmdResults.get(entry.seq);
+      if (res) {
+        status = res.ok ? 'ok' : 'failed';
+        detail = res.detail;
+      } else if (claudeCmdCompacted.has(entry.seq)) {
+        status = 'ok';
+      }
+    }
+
+    return {
+      id: `cmd-${entry.seq}`,
+      seq: entry.seq,
+      at: entry.at,
+      afterRound,
+      command,
+      status,
+      summary: status === 'ok' ? copy.ok : status === 'failed' ? copy.failed : copy.running,
+      ...(detail ? { detail: detail.slice(0, 2000) } : {}),
+    };
+  });
 }
 
 interface ClaudeProjectEvent {

@@ -86,6 +86,8 @@ export interface WorkItem {
   sessionSource?: SessionHandoffSource;
   /** 驾驶舱会话开始时带的附件（只有公开信息）；认领时复制进工作项的附件目录交给 Agent */
   attachments?: AttachmentMeta[];
+  /** 驾驶舱会话开始时显式调用的 Skill（经核心校验后的合法 Skill 引用） */
+  skills?: Array<{ name: string; path: string; displayName?: string; scope?: string }>;
   /** 「来源已更新」：开工后来源 Issue 有变化的时间；只是标记，不改变工作项的输入 */
   sourceUpdatedAt?: string;
   /** 发布人：在飞书发布的为 feishu:<显示名>（#105）；桌面端发布与旧记录没有 */
@@ -222,6 +224,8 @@ export interface NewWorkItem {
   effort?: string;
   /** 驾驶舱会话开始时带的附件；调用方先经 AttachmentStore.resolve 核对存在 */
   attachments?: AttachmentMeta[];
+  /** 驾驶舱会话开始时显式调用的 Skill；调用方先经 LocalSkillCatalog.resolveAllowedSkills 核对 */
+  skills?: Array<{ name: string; path: string; displayName?: string; scope?: string }>;
 }
 
 /**
@@ -801,6 +805,7 @@ function toWorkItem(row: Row): WorkItem {
     ...(row.effort != null ? { effort: row.effort as string } : {}),
     ...(row.session_source != null ? { sessionSource: JSON.parse(row.session_source as string) as SessionHandoffSource } : {}),
     ...(row.attachments != null ? { attachments: JSON.parse(row.attachments as string) as AttachmentMeta[] } : {}),
+    ...(row.skills != null ? { skills: JSON.parse(row.skills as string) as Array<{ name: string; path: string; displayName?: string; scope?: string }> } : {}),
     ...(row.published_by != null ? { publishedBy: row.published_by as string } : {}),
     ...(row.source_updated_at != null ? { sourceUpdatedAt: row.source_updated_at as string } : {}),
     ...(row.ended_at != null ? { endedAt: row.ended_at as string } : {}),
@@ -1568,13 +1573,14 @@ export class TaskStore {
     const id = randomUUID();
     const stages = input.template ? templateStages(input.template, { needsProduct: input.needsProduct }) : [CLASSIFY_STAGE];
     this.db.prepare(`
-      INSERT INTO work_items (id, project_id, template, title, goal, background, status, classification, source, requested_agents, published_by, machine_id, permission_mode, model, effort, session_source, attachments, created_at, updated_at)
-      VALUES (?, ?, ?, ?, ?, ?, 'pending', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      INSERT INTO work_items (id, project_id, template, title, goal, background, status, classification, source, requested_agents, published_by, machine_id, permission_mode, model, effort, session_source, attachments, skills, created_at, updated_at)
+      VALUES (?, ?, ?, ?, ?, ?, 'pending', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     `).run(id, input.projectId, input.template ?? TRIAGE_TEMPLATE, input.title, input.goal, input.background ?? null,
       input.classification ? JSON.stringify(input.classification) : null, input.source ? JSON.stringify(input.source) : null,
       input.requestedAgents && Object.keys(input.requestedAgents).length ? JSON.stringify(input.requestedAgents) : null, input.publishedBy ?? null,
       input.machineId ?? null, input.permissionMode ?? null, input.model ?? null, input.effort ?? null, sessionSource ? JSON.stringify(sessionSource) : null,
-      input.attachments?.length ? JSON.stringify(input.attachments.map(publicAttachment)) : null, at, at);
+      input.attachments?.length ? JSON.stringify(input.attachments.map(publicAttachment)) : null,
+      input.skills?.length ? JSON.stringify(input.skills) : null, at, at);
     this.insertStages(id, 0, stages, at);
     this.appendEvent('work_item.created', { workItem: this.getWorkItem(id)!, stages: this.listStageTasks(id) }, at);
     return id;

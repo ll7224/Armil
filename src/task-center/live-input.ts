@@ -107,6 +107,41 @@ export function claudeInitModel(line: string): string | undefined {
   return typeof event.model === 'string' && event.model.trim() ? event.model.trim() : undefined;
 }
 
+export function claudeInitSkillsAndCommands(line: string): { slashCommands: string[]; skills: string[] } | undefined {
+  if (!line.startsWith('{')) return undefined;
+  let event: { type?: unknown; subtype?: unknown; slash_commands?: unknown; skills?: unknown };
+  try { event = JSON.parse(line); } catch { return undefined; }
+  if (event.type !== 'system' || event.subtype !== 'init') return undefined;
+  const slashCommands = Array.isArray(event.slash_commands)
+    ? event.slash_commands.filter((v): v is string => typeof v === 'string' && Boolean(v.trim())).map(v => v.trim().replace(/^\//, ''))
+    : [];
+  const skills = Array.isArray(event.skills)
+    ? event.skills.filter((v): v is string => typeof v === 'string' && Boolean(v.trim())).map(v => v.trim().replace(/^\//, ''))
+    : [];
+  return slashCommands.length || skills.length ? { slashCommands, skills } : undefined;
+}
+
+export function claudeInitializeCommands(line: string): Array<{ name: string; description?: string; argumentHint?: string }> | undefined {
+  if (!line.startsWith('{')) return undefined;
+  let event: { type?: unknown; response?: { request_id?: unknown; subtype?: unknown; response?: { commands?: unknown } } };
+  try { event = JSON.parse(line); } catch { return undefined; }
+  if (event.type !== 'control_response' || event.response?.request_id !== 'cockpit-snapshot-initialize' || event.response?.subtype !== 'success') return undefined;
+  const raw = event.response.response?.commands;
+  if (!Array.isArray(raw)) return undefined;
+  const out: Array<{ name: string; description?: string; argumentHint?: string }> = [];
+  for (const item of raw) {
+    if (!item || typeof item !== 'object') continue;
+    const obj = item as { name?: unknown; description?: unknown; argumentHint?: unknown };
+    if (typeof obj.name !== 'string' || !obj.name.trim()) continue;
+    out.push({
+      name: obj.name.trim().replace(/^\//, ''),
+      ...(typeof obj.description === 'string' && obj.description.trim() ? { description: obj.description.trim() } : {}),
+      ...(typeof obj.argumentHint === 'string' && obj.argumentHint.trim() ? { argumentHint: obj.argumentHint.trim() } : {}),
+    });
+  }
+  return out.length ? out : undefined;
+}
+
 export function claudeInitializeModels(line: string): ReturnType<typeof parseClaudeModelsPayload> | undefined {
   if (!line.startsWith('{')) return undefined;
   let event: { type?: unknown; response?: { request_id?: unknown; subtype?: unknown; response?: { models?: unknown } } };
@@ -179,6 +214,10 @@ export interface InboxEntry {
   allow?: boolean;
   /** 这条消息带的附件（只有公开信息，不含路径与内容），供回放显示 */
   attachments?: AttachmentMeta[];
+  /** 这条消息显式调用的 Skill（公开摘要，供回放行内徽标显示） */
+  skills?: Array<{ name: string; displayName?: string; scope?: string }>;
+  /** 维护类控制命令名（kind === 'command' 时记录，供系统事件条渲染） */
+  commandName?: string;
   /** relay 将该 prompt 写入 CLI stdin 时 stdout 日志已落盘的字节偏移；用于重放时区分更早的后台唤醒输出 */
   logOffset?: number;
 }

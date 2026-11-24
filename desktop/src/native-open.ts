@@ -13,6 +13,8 @@ export interface NativeOpener {
   url(url: string): Promise<void>;
   /** `revealed` 表示改成了在 Finder 中显示（可能会被执行的文件不直接打开） */
   path(worktree: string, path: string, reveal: boolean): Promise<'opened' | 'revealed'>;
+  /** 仅在 Finder 中显示 Skill 根目录内的文件（始终 `-R`） */
+  revealSkillPath?(root: string, path: string): Promise<'revealed'>;
 }
 
 export function desktopOpener(): NativeOpener {
@@ -21,12 +23,14 @@ export function desktopOpener(): NativeOpener {
       canOpenPaths: true,
       url: url => invoke<void>('open_external_url', { url }),
       path: (worktree, path, reveal) => invoke<'opened' | 'revealed'>('open_worktree_path', { worktree, path, reveal }),
+      revealSkillPath: (root, path) => invoke<'revealed'>('reveal_skill_path', { root, path }),
     };
   }
   return {
     canOpenPaths: false,
     url: async url => { window.open(url, '_blank', 'noopener,noreferrer'); },
     path: async () => { throw new Error('只有偃师 App 里才能打开本机文件'); },
+    revealSkillPath: async () => { throw new Error('只有偃师 App 里才能在 Finder 中显示'); },
   };
 }
 

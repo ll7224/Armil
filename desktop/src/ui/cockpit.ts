@@ -7,16 +7,21 @@ import { deleteToken, rememberTheme, savedTheme } from '../credentials.js';
 import { LiveBoard, type ConnectionState } from '../live-board.js';
 import { CockpitNotificationTracker, sendCockpitNotification, shouldSuppressCockpitNotification } from '../notifications.js';
 import { desktopSessionTerminal, type SessionTerminal, type TerminalSession } from '../session-terminal.js';
-import { coercePermissionMode, defaultPermissionModeForEngine, effectiveAgentModels, engineLabel, formatEngineSummaryLine, formatQuotaReset, formatSessionModelHint, groupSessionSteps, isArchivedSession, isValidSessionModelDraft, permissionModeLabel, permissionModes, permissionModesForEngine, resolveModelEffortMeta, sessionDuration, sessionGroups, sessionLabel, sessionModelOptions, shortModelLabel, type CockpitAgent, type CockpitEngineStatus, type CockpitItem, type CockpitSnapshot, type InterventionCategory, type LocalDiffResponse, type ResolvedEffortMeta, type SessionDeletePreview, type SessionInput, type SessionModelOption, type SessionRound, type SessionStep, type WorktreeFile } from '../cockpit.js';
+import { coercePermissionMode, defaultPermissionModeForEngine, effectiveAgentModels, engineLabel, formatEngineSummaryLine, formatQuotaReset, formatSessionModelHint, groupSessionSteps, isArchivedSession, isValidSessionModelDraft, permissionModeLabel, permissionModes, permissionModesForEngine, resolveModelEffortMeta, sessionDuration, sessionGroups, sessionLabel, sessionModelOptions, shortModelLabel, type CockpitAgent, type CockpitEngineStatus, type CockpitItem, type CockpitSnapshot, type InterventionCategory, type LocalDiffResponse, type ResolvedEffortMeta, type SessionDeletePreview, type SessionInput, type SessionInputSkill, type SessionModelOption, type SessionRound, type SessionStep, type SessionSystemEvent, type SkillEngine, type WorktreeFile } from '../cockpit.js';
 import { callsign, esc, since } from './dom.js';
 import { ComposerAttachments, composerAttachmentsHtml, inputAttachmentsHtml, transferFiles } from '../attachments.js';
 import { classifyHref, fileSizeLabel, linkifyText, looksLikeFilePath, parseFileRef, pathCrumbs, resolveRelativePath, splitUrlTail, stepFilePaths, type FileRef } from '../links.js';
 import { desktopOpener, type NativeOpener } from '../native-open.js';
+import { extractMatchedSkills, parseLeadingNativeCommand, recordRecentModel } from '../slash.js';
+import type { SkillsStatusFilter, SkillsViewTab } from './skills.js';
+import { SkillsController } from './skills-controller.js';
+import { SlashController, type SlashCapabilities } from './slash-controller.js';
 
 /** 输入框的「添加附件」按钮与隐藏的文件选择框；截图也可以直接粘贴、文件可以拖进输入框 */
 const ATTACH_CONTROL = `<button type="button" class="btn-ghost cockpit-attach-btn" data-attach aria-label="添加图片或文件" title="添加图片或文件（也可以粘贴截图、把文件拖进来）"><svg viewBox="0 0 16 16" width="16" height="16" aria-hidden="true"><path d="M10.5 4.5 5.8 9.2a1.4 1.4 0 0 0 2 2l5-5a2.8 2.8 0 0 0-4-4l-5 5a4.2 4.2 0 0 0 6 6l4.2-4.2" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linecap="round" stroke-linejoin="round"/></svg></button><input type="file" multiple hidden data-attach-input aria-hidden="true" tabindex="-1">`;
 const RAIL_ICONS = {
   chat: '<svg viewBox="0 0 20 20" width="18" height="18" fill="none" aria-hidden="true"><path d="M4 5.5A2.5 2.5 0 0 1 6.5 3h7A2.5 2.5 0 0 1 16 5.5v6A2.5 2.5 0 0 1 13.5 14H8.5L4.5 17v-3.2A2.5 2.5 0 0 1 4 11.5v-6Z" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round"/></svg>',
+  skills: '<svg viewBox="0 0 20 20" width="18" height="18" fill="none" aria-hidden="true"><path d="m10 2.5 2 4.6 4.9.6-3.7 3.3 1.1 4.9L10 13.4l-4.3 2.5 1.1-4.9-3.7-3.3 4.9-.6L10 2.5Z" stroke="currentColor" stroke-width="1.45" stroke-linejoin="round"/></svg>',
   factory: '<svg viewBox="0 0 20 20" width="18" height="18" fill="none" aria-hidden="true"><path d="M3 16.5V9.5l4.5 2.2V9.5l4.5 2.2V5.5h5v11H3Z" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round"/><path d="M14.5 8.5h.01M14.5 11.5h.01" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></svg>',
   engines: '<svg viewBox="0 0 20 20" width="18" height="18" fill="none" aria-hidden="true"><rect x="6" y="6" width="8" height="8" rx="1.8" stroke="currentColor" stroke-width="1.5"/><path d="M8 2.8v2.2M12 2.8v2.2M8 15v2.2M12 15v2.2M2.8 8H5M2.8 12H5M15 8h2.2M15 12h2.2" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/></svg>',
   sun: '<svg viewBox="0 0 20 20" width="18" height="18" fill="none" aria-hidden="true"><circle cx="10" cy="10" r="3.5" stroke="currentColor" stroke-width="1.5"/><path d="M10 2.5v2M10 15.5v2M2.5 10h2M15.5 10h2M4.7 4.7l1.4 1.4M13.9 13.9l1.4 1.4M15.3 4.7l-1.4 1.4M6.1 13.9l-1.4 1.4" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/></svg>',
@@ -149,18 +154,19 @@ function structuredSignature(value: unknown, depth = 0): string {
   return `object:${keys.length}{${sample.map(key => `${key}:${structuredSignature((value as Record<string, unknown>)[key], depth + 1)}`).join('|')}}`;
 }
 
-export function sessionLogKey(rounds: SessionRound[], pendingInputs: SessionInput[], expandedOutputs: ReadonlySet<string>): string {
+export function sessionLogKey(rounds: SessionRound[], pendingInputs: SessionInput[], expandedOutputs: ReadonlySet<string>, systemEvents: readonly SessionSystemEvent[] = []): string {
   const roundStates = rounds.map(round => [
     round.number, round.state, round.durationMs, round.source,
-    round.inputs.map(input => [input.seq, input.at, input.delivered, contentSignature(input.text), input.attachments?.map(item => item.id)]),
+    round.inputs.map(input => [input.seq, input.at, input.delivered, contentSignature(input.text), input.attachments?.map(item => item.id), input.skills?.map(item => item.name)]),
     round.steps.map(step => [step.kind, step.id, step.name, step.status,
       contentSignature(step.text), structuredSignature(step.input ?? {}), contentSignature(step.output)]),
     contentSignature(round.conclusion),
     round.diff,
     round.intervention && [round.intervention.id, round.intervention.category, round.intervention.subtype, contentSignature(round.intervention.reason)],
   ]);
-  const pending = pendingInputs.map(input => [input.seq, input.at, input.delivered, contentSignature(input.text), input.attachments?.map(item => item.id)]);
-  return JSON.stringify([roundStates, pending, [...expandedOutputs].sort()]);
+  const pending = pendingInputs.map(input => [input.seq, input.at, input.delivered, contentSignature(input.text), input.attachments?.map(item => item.id), input.skills?.map(item => item.name)]);
+  const events = systemEvents.map(ev => [ev.id, ev.seq, ev.afterRound, ev.command, ev.status, contentSignature(ev.summary), contentSignature(ev.detail)]);
+  return JSON.stringify([roundStates, pending, [...expandedOutputs].sort(), events]);
 }
 
 export function visibleSessionRounds(rounds: SessionRound[], limit: number): SessionRound[] {
@@ -226,22 +232,63 @@ function processPreviewHtml(steps: SessionStep[], worktree?: string): string {
   return `<div class="session-process-preview" data-session-process-preview>${rows}</div>`;
 }
 
+function renderUserMessageHtml(text: string, skills?: readonly SessionInputSkill[]): string {
+  if (!skills?.length) return linkifyText(text);
+  const byName = new Map(skills.map(skill => [skill.name.toLowerCase(), skill]));
+  const re = /(^|\s)(\/([A-Za-z0-9_.:-]+))(?=\s|$|[，。！？、,;；:：)])/g;
+  let out = '';
+  let lastIndex = 0;
+  let match: RegExpExecArray | null;
+  while ((match = re.exec(text)) !== null) {
+    const lead = match[1];
+    const tokenName = match[3];
+    const hit = byName.get(tokenName.toLowerCase());
+    if (!hit) continue;
+    const tokenStart = match.index + lead.length;
+    if (tokenStart > lastIndex) out += linkifyText(text.slice(lastIndex, tokenStart));
+    out += `<button type="button" class="session-skill-pill" data-open-skill-name="${esc(hit.name)}" title="在技能管理中查看 /${esc(hit.name)}">/${esc(hit.name)}</button>`;
+    lastIndex = tokenStart + match[2].length;
+  }
+  if (lastIndex < text.length) out += linkifyText(text.slice(lastIndex));
+  return out;
+}
+
+function sessionSystemEventsHtml(events: readonly SessionSystemEvent[]): string {
+  if (!events.length) return '';
+  return events.map(ev => `<div class="session-system-event is-${esc(ev.status)}" data-system-event="${esc(ev.id)}" data-command="${esc(ev.command)}"><div class="session-system-event-row"><span class="session-system-event-dot" aria-hidden="true"></span><code>/${esc(ev.command)}</code><span class="session-system-event-summary">${esc(ev.summary)}</span><span class="session-system-event-time">${esc(since(ev.at))}前</span></div>${ev.detail ? `<details class="session-system-event-detail"><summary>查看详情</summary><pre><code>${esc(ev.detail)}</code></pre></details>` : ''}</div>`).join('');
+}
+
 const interventionLabels: Record<InterventionCategory, string> = { called: '被叫', proactive: '主动', acceptance: '验收', handoff: '转交', escape: '逃生' };
 const interventionCategories: InterventionCategory[] = ['called', 'proactive', 'acceptance', 'handoff', 'escape'];
-export function sessionRoundsHtml(rounds: SessionRound[], expandedOutputs: ReadonlySet<string> = new Set(), openSteps: ReadonlySet<string> = new Set(), speaker = 'Claude', worktree?: string): string {
-  return rounds.map(round => {
+export function sessionRoundsHtml(rounds: SessionRound[], expandedOutputs: ReadonlySet<string> = new Set(), openSteps: ReadonlySet<string> = new Set(), speaker = 'Claude', worktree?: string, systemEvents: readonly SessionSystemEvent[] = []): string {
+  const byAfterRound = new Map<number, SessionSystemEvent[]>();
+  const trailingEvents: SessionSystemEvent[] = [];
+  const roundNumbers = new Set(rounds.map(r => r.number));
+  for (const ev of systemEvents) {
+    if (ev.afterRound === 0 || roundNumbers.has(ev.afterRound)) {
+      const bucket = byAfterRound.get(ev.afterRound) ?? [];
+      bucket.push(ev);
+      byAfterRound.set(ev.afterRound, bucket);
+    } else {
+      trailingEvents.push(ev);
+    }
+  }
+  const leadingHtml = sessionSystemEventsHtml(byAfterRound.get(0) ?? []);
+  const roundsHtml = rounds.map(round => {
     const running = round.state === 'running';
     const groups = groupSessionSteps(round.steps).map(group => group.length > 1
       ? `<details class="session-read-group" data-read-group="${esc(group[0].id)}"><summary>${group.every(step => step.kind === 'read') ? `读了 ${group.length} 个文件` : `读取与搜索 ${group.length} 项`}</summary>${group.map(step => stepHtml(step, expandedOutputs, openSteps, worktree)).join('')}</details>` : group.map(step => stepHtml(step, expandedOutputs, openSteps, worktree)).join('')).join('');
+    const afterHtml = sessionSystemEventsHtml(byAfterRound.get(round.number) ?? []);
     return `<article class="session-round" data-round="${round.number}" data-state="${round.state}">
-      ${round.inputs.map(input => `<div class="session-user"><span class="session-speaker">${round.source === 'terminal' ? '你 · 终端' : '你'}</span>${input.text ? `<div>${linkifyText(input.text)}</div>` : ''}${inputAttachmentsHtml(input.attachments)}</div>`).join('')}
+      ${round.inputs.map(input => `<div class="session-user"><span class="session-speaker">${round.source === 'terminal' ? '你 · 终端' : '你'}</span>${input.text ? `<div>${renderUserMessageHtml(input.text, input.skills)}</div>` : ''}${inputAttachmentsHtml(input.attachments)}</div>`).join('')}
       <details class="session-process" data-turn="${round.number}"><summary>${running ? '正在运行' : '用时'} <span class="n"${running ? ' data-running-clock' : ''}>${sessionDuration(round.durationMs ?? (round.inputs[0] ? Date.now() - Date.parse(round.inputs[0].at) : 0))}</span></summary><div class="session-process-body">${groups || '<p class="setup-note">正在准备这一轮…</p>'}</div></details>
       ${running ? processPreviewHtml(round.steps, worktree) : ''}
       ${round.conclusion ? `<div class="session-answer${round.state === 'question' || round.state === 'waiting' ? ' is-question' : ''}"><p class="session-speaker">${esc(speaker)}</p><div class="session-markdown">${sessionMarkdown(round.conclusion)}</div>${round.intervention ? `<label class="session-intervention">介入 <select data-intervention-category="${round.intervention.id}" data-intervention-subtype="${esc(round.intervention.subtype)}" aria-label="本轮介入分类">${interventionCategories.map(category => `<option value="${category}"${category === round.intervention!.category ? ' selected' : ''}>${interventionLabels[category]}</option>`).join('')}</select></label>` : ''}</div>` : ''}
       ${round.diff?.error ? `<p class="setup-note">${esc(round.diff.error)}</p>` : round.diff?.files ? `<button class="btn-ghost session-round-changes" data-session-diff-round="${round.number}">改了 ${round.diff.files} 个文件 <span class="n">+${round.diff.additions} −${round.diff.deletions}</span></button>` : ''}
       ${round.state === 'interrupted' ? '<p class="session-interrupted">这一轮已中断，等你继续。</p>' : ''}
-    </article>`;
+    </article>${afterHtml}`;
   }).join('');
+  return `${leadingHtml}${roundsHtml}${sessionSystemEventsHtml(trailingEvents)}`;
 }
 
 export class CockpitApp {
@@ -315,10 +362,13 @@ export class CockpitApp {
   private confirmDialogKey = '';
   private deletePreviewSeq = 0;
   private railPopover: 'engines' | 'theme' | 'core' | null = null;
+  private activeView: 'sessions' | 'skills' = 'sessions';
   private navCollapsed = false;
   private enginesRefreshing = false;
   private currentTheme: 'system' | 'light' | 'dark' = savedTheme();
   private enginePopoverKey = '';
+  private readonly skillsCtrl: SkillsController;
+  private readonly slashCtrl: SlashController;
   private readonly notificationTracker: CockpitNotificationTracker;
   private notificationNotice = '';
   /** 各输入框待发送的附件：新建会话为 'new'，会话里为工作项 id */
@@ -342,6 +392,55 @@ export class CockpitApp {
     this.attachments = new ComposerAttachments((file, name) => this.client.uploadAttachment(file, name), scope => this.renderComposerAttachments(scope));
     this.notificationTracker = notificationTracker ?? new CockpitNotificationTracker(client.baseUrl);
     if (initial) this.notificationTracker.seed(initial);
+    this.skillsCtrl = new SkillsController({
+      root: this.root,
+      client: this.client,
+      opener: this.opener,
+      signal: this.lifetime.signal,
+      refreshIcon: RAIL_ICONS.refresh,
+      isOnline: () => this.online,
+      isActiveView: () => this.activeView === 'skills',
+      defaultProjectId: () => this.data?.project?.id,
+      renderMarkdown: md => sessionMarkdown(md),
+      onInvalidateSlash: () => this.slashCtrl.clearCache(),
+      onStateChanged: () => this.renderRailState(),
+    });
+    this.slashCtrl = new SlashController({
+      root: this.root,
+      client: this.client,
+      signal: this.lifetime.signal,
+      isOnline: () => this.online,
+      capabilities: scope => this.slashLiveCapabilities(scope),
+      readDraft: scope => scope === 'new' ? this.newGoal : (this.current ? this.drafts.get(this.current.workItem.id) ?? '' : ''),
+      writeDraft: (scope, value) => {
+        if (scope === 'new') this.newGoal = value;
+        else if (this.selected) this.drafts.set(this.selected, value);
+      },
+      closeCompetingPopovers: () => this.closeCompetingPopovers(),
+      selectModelFromSlash: (scope, value) => this.selectModel(scope, value, { fromSlash: true }),
+      openCustomModel: scope => { void this.selectModel(scope, '__custom__'); },
+      selectEffortFromSlash: (scope, level) => this.selectEffort(scope, level),
+      selectPermissionModeFromSlash: (scope, mode) => {
+        if (scope === 'new') {
+          this.newPermissionMode = mode;
+          this.syncNewPermissionControl();
+        } else if (this.current && this.canEditSessionControls(this.current)) {
+          const item = this.current;
+          if (mode !== coercePermissionMode(item.session.permissionMode)) {
+            void this.action(async () => {
+              await this.client.setSessionPermissionMode(item.stage.id, item.stage.attempts, mode);
+            });
+          }
+        }
+      },
+      runMaintenanceCommand: commandName => {
+        const item = this.current;
+        if (!item || typeof this.client.runStageCommand !== 'function') return;
+        void this.action(async () => {
+          await this.client.runStageCommand(item.stage.id, item.stage.attempts, commandName);
+        });
+      },
+    });
   }
 
   async start(): Promise<void> {
@@ -354,6 +453,9 @@ export class CockpitApp {
         <div class="cockpit-rail-group">
           <div class="cockpit-rail-item">
             <button type="button" class="cockpit-rail-btn is-active" data-rail-toggle-nav aria-label="驾驶舱会话（点击可收起或展开列表）" aria-pressed="true">${RAIL_ICONS.chat}<span class="cockpit-rail-tip" data-rail-nav-tip>驾驶舱会话 · 收起列表</span></button>
+          </div>
+          <div class="cockpit-rail-item">
+            <button type="button" class="cockpit-rail-btn" data-rail-skills aria-label="技能管理" aria-pressed="false">${RAIL_ICONS.skills}<span class="cockpit-rail-badge" data-rail-skills-badge aria-hidden="true" hidden></span><span class="cockpit-rail-tip" data-rail-skills-tip>技能管理</span></button>
           </div>
           <div class="cockpit-rail-item">
             <button type="button" class="cockpit-rail-btn" data-factory aria-label="工厂大厅">${RAIL_ICONS.factory}<span class="cockpit-rail-tip">工厂大厅</span></button>
@@ -393,7 +495,8 @@ export class CockpitApp {
           </div>
         </div>
       </aside>
-      <div class="cockpit-body" data-cockpit-body><nav class="cockpit-nav" aria-label="会话" data-cockpit-nav></nav><section class="cockpit-content" aria-label="会话内容" data-cockpit-content></section></div>
+      <div class="cockpit-body" data-cockpit-body><nav class="cockpit-nav" aria-label="会话" data-cockpit-nav></nav><section class="cockpit-content" aria-label="会话内容" data-cockpit-content></section><section class="cockpit-skills-host" aria-label="技能管理" data-cockpit-skills-host hidden></section></div>
+      <div class="slash-popover" data-slash-popover role="listbox" aria-label="技能与命令" hidden></div>
       <div class="cockpit-context-menu" data-session-context-menu role="menu" aria-label="会话操作" hidden></div>
       <dialog class="cockpit-confirm-dialog" data-session-confirm aria-label="确认操作"></dialog>
       <dialog class="attachment-viewer" aria-label="查看图片" data-attachment-viewer></dialog>
@@ -424,6 +527,8 @@ export class CockpitApp {
     else this.onFactory(id);
   }
   private select(id?: string): void {
+    this.activeView = 'sessions';
+    this.slashCtrl.close();
     this.root.querySelector<HTMLDialogElement>('dialog[open]')?.close?.();
     this.root.querySelector<HTMLDialogElement>('dialog[open]')?.removeAttribute('open');
     this.contextMenu = null;
@@ -557,6 +662,7 @@ export class CockpitApp {
     else this.root.querySelector<HTMLElement>('[data-cockpit-content]')!.innerHTML = '<div class="cockpit-new"><h1>找不到这个会话</h1><button class="btn-line" data-new-session>新建会话</button></div>';
     const feedback = this.root.querySelector<HTMLElement>('[data-cockpit-feedback]');
     if (feedback) { feedback.textContent = this.error || this.loadError; feedback.hidden = !(this.error || this.loadError); }
+    if (this.activeView === 'skills') this.skillsCtrl.render();
     this.renderContextMenu();
     this.renderConfirmDialog();
   }
@@ -597,6 +703,10 @@ export class CockpitApp {
       : status.error
         ? `<div class="cockpit-engine-sub">${esc(status.error)}</div>`
         : '';
+    const skillText = typeof status.skillCount === 'number'
+      ? `${status.skillCount} 技能${status.skillErrorCount ? ` · ${status.skillErrorCount} 告警` : ''}`
+      : '技能目录';
+    const footHtml = `<div class="cockpit-engine-skills-row"><span class="n">${esc(skillText)}</span><button type="button" class="btn-ghost cockpit-engine-skills-link" data-open-skills-engine="${esc(status.engine)}">管理技能 →</button></div>`;
     return `<div class="cockpit-engine-card${toneClass}" data-engine-card="${esc(status.engine)}">
       <div class="cockpit-engine-card-head">
         <span class="cockpit-engine-name"><span class="cockpit-rail-dot${dotClass}" aria-hidden="true"></span><strong>${esc(engineLabel(status.engine))}</strong>${status.version ? `<code class="cockpit-engine-ver">v${esc(status.version)}</code>` : ''}</span>
@@ -605,21 +715,50 @@ export class CockpitApp {
       ${accountLine}
       ${detailHtml}
       ${alertHtml}
+      ${footHtml}
     </div>`;
   }
 
   private renderRailState(): void {
+    const inSkills = this.activeView === 'skills';
     const body = this.root.querySelector<HTMLElement>('[data-cockpit-body]');
-    if (body) body.classList.toggle('is-nav-collapsed', this.navCollapsed);
+    if (body) {
+      body.classList.toggle('is-skills-view', inSkills);
+      body.classList.toggle('is-nav-collapsed', !inSkills && this.navCollapsed);
+    }
+    const skillsHost = this.root.querySelector<HTMLElement>('[data-cockpit-skills-host]');
+    if (skillsHost) skillsHost.hidden = !inSkills;
     const navBtn = this.root.querySelector<HTMLButtonElement>('[data-rail-toggle-nav]');
     if (navBtn) {
-      navBtn.setAttribute('aria-pressed', String(!this.navCollapsed));
-      navBtn.classList.toggle('is-active', !this.navCollapsed);
+      navBtn.setAttribute('aria-pressed', String(!inSkills && !this.navCollapsed));
+      navBtn.classList.toggle('is-active', !inSkills && !this.navCollapsed);
     }
     const navTip = this.root.querySelector<HTMLElement>('[data-rail-nav-tip]');
-    if (navTip) navTip.textContent = this.navCollapsed ? '驾驶舱会话 · 展开列表' : '驾驶舱会话 · 收起列表';
+    if (navTip) {
+      navTip.textContent = inSkills ? '返回驾驶舱会话' : this.navCollapsed ? '驾驶舱会话 · 展开列表' : '驾驶舱会话 · 收起列表';
+    }
 
     const engines = this.data?.engines ?? [];
+    const totalSkills = engines.reduce((sum, item) => sum + (item.skillCount ?? 0), 0);
+    const totalSkillErrors = engines.reduce((sum, item) => sum + (item.skillErrorCount ?? 0), 0)
+      || this.skillsCtrl.diagnosticCount();
+    const skillsBtn = this.root.querySelector<HTMLButtonElement>('[data-rail-skills]');
+    if (skillsBtn) {
+      skillsBtn.classList.toggle('is-active', inSkills);
+      skillsBtn.classList.toggle('has-alert', totalSkillErrors > 0);
+      skillsBtn.setAttribute('aria-pressed', String(inSkills));
+    }
+    const skillsBadge = this.root.querySelector<HTMLElement>('[data-rail-skills-badge]');
+    if (skillsBadge) {
+      skillsBadge.classList.toggle('is-stop', totalSkillErrors > 0);
+      skillsBadge.hidden = totalSkillErrors === 0;
+    }
+    const skillsTip = this.root.querySelector<HTMLElement>('[data-rail-skills-tip]');
+    if (skillsTip) {
+      skillsTip.textContent = totalSkillErrors > 0
+        ? `技能管理 · ${totalSkillErrors} 条诊断`
+        : totalSkills > 0 ? `技能管理 · ${totalSkills}` : '技能管理';
+    }
     const alertCount = engines.filter(engine => Boolean(engine.lastRuntimeAlert || engine.error)).length;
     const anyRefreshing = this.enginesRefreshing || engines.some(engine => Boolean(engine.refreshing));
 
@@ -1081,7 +1220,7 @@ export class CockpitApp {
       const chevron = this.selectChevron();
       content.innerHTML = `<div class="cockpit-new"><div class="cockpit-new-inner"><div class="cockpit-new-head"><h1>开始新会话</h1><p class="cockpit-new-intro">${this.data?.project ? `<span class="cockpit-project-pill">${esc(this.data.project.name)}</span><span>独立 worktree 运行，按轮读结果再验收</span>` : '独立 worktree 运行，按轮读结果再验收'}</p></div>
         ${this.data?.available === false ? `<p class="session-interrupted">${esc(this.data.reason)}</p><p class="setup-note">本机配置示例：<code>config/task-center.local.example.json</code></p>` : ''}
-        <form data-session-new><div class="cockpit-composer"><div class="composer-attachments-slot" data-composer-attachments="new"></div><label class="sr" for="cockpit-new-goal">目标</label><textarea id="cockpit-new-goal" name="goal" rows="4" maxlength="10000" placeholder="描述要做的改动、排查的问题，或粘贴报错与截图…">${esc(this.newGoal)}</textarea><div class="cockpit-composer-bar"><div class="cockpit-composer-controls">${ATTACH_CONTROL}<label class="cockpit-ghost-select" title="执行 Agent"><select name="agent" aria-label="Agent">${this.data?.agents.map(agent => `<option value="${esc(agent.id)}"${agent.id === this.newAgent ? ' selected' : ''}>${esc(agent.name)}</option>`).join('') ?? ''}</select>${chevron}</label><span class="cockpit-me-control" data-new-permission-wrap></span><span class="cockpit-me-control" data-new-model-wrap>${this.renderNewModelEffortControl(selectedAgent, controlsDisabled)}</span></div><div class="cockpit-composer-submit"><span class="cockpit-kbd-hint">⌘Enter</span><button class="btn-ink cockpit-send-btn" type="submit">开始会话</button></div></div></div><p class="session-feedback" data-cockpit-feedback role="alert" hidden></p></form>
+        <form data-session-new><div class="cockpit-composer"><div class="composer-attachments-slot" data-composer-attachments="new"></div><div class="composer-skills-slot" data-composer-skills="new" hidden></div><label class="sr" for="cockpit-new-goal">目标</label><textarea id="cockpit-new-goal" name="goal" rows="4" maxlength="10000" placeholder="描述要做的改动、排查的问题，或输入 / 调用技能与命令…">${esc(this.newGoal)}</textarea><div class="cockpit-composer-bar"><div class="cockpit-composer-controls">${ATTACH_CONTROL}<label class="cockpit-ghost-select" title="执行 Agent"><select name="agent" aria-label="Agent">${this.data?.agents.map(agent => `<option value="${esc(agent.id)}"${agent.id === this.newAgent ? ' selected' : ''}>${esc(agent.name)}</option>`).join('') ?? ''}</select>${chevron}</label><span class="cockpit-me-control" data-new-permission-wrap></span><span class="cockpit-me-control" data-new-model-wrap>${this.renderNewModelEffortControl(selectedAgent, controlsDisabled)}</span></div><div class="cockpit-composer-submit"><span class="cockpit-kbd-hint">⌘Enter</span><button class="btn-ink cockpit-send-btn" type="submit">开始会话</button></div></div></div><p class="session-feedback" data-cockpit-feedback role="alert" hidden></p></form>
         <div class="cockpit-engine-strip" data-new-engine-strip${this.renderNewEngineStripHtml(selectedAgent) ? '' : ' hidden'}>${this.renderNewEngineStripHtml(selectedAgent)}</div>
         <p class="cockpit-local-note">本机执行没有容器隔离，Agent 以你的身份运行。权限模式可在会话中随时切换，只在你信任的仓库里使用。</p></div></div>`;
     } else if (this.formKey !== key) {
@@ -1103,13 +1242,15 @@ export class CockpitApp {
       input.disabled = !this.online || this.busy || !this.data?.available;
     }
     this.renderComposerAttachments('new');
+    this.slashCtrl.prefetch('new');
+    this.slashCtrl.renderComposerSkills('new');
   }
 
   private renderSession(item: CockpitItem): void {
     const content = this.root.querySelector<HTMLElement>('[data-cockpit-content]')!;
     if (content.dataset.session !== item.workItem.id || !content.querySelector('[data-session-log]')) {
       content.dataset.session = item.workItem.id;
-      content.innerHTML = `<header class="session-head" data-session-head></header><div class="session-log" data-session-log tabindex="0" aria-label="按轮会话"></div><div class="session-compose-wrap"><div data-session-approvals></div><form data-session-compose><div class="cockpit-composer cockpit-composer-reply"><div class="composer-attachments-slot" data-composer-attachments="${esc(item.workItem.id)}"></div><label class="sr" for="session-input">给 Agent 的消息</label><textarea id="session-input" name="input" rows="2" maxlength="8000"></textarea><div class="cockpit-composer-bar session-compose-actions"><div class="cockpit-composer-controls" data-session-compose-controls></div><div class="session-actions"><div data-session-handoff></div><button class="btn-line" type="button" data-session-interrupt>打断</button><button class="btn-ink cockpit-send-btn" type="submit">发送</button></div></div></div><div class="session-compose-foot"><span class="setup-note" data-input-note></span><span class="session-compose-hints" data-session-compose-hints hidden></span></div><p class="session-feedback" data-cockpit-feedback role="alert" hidden></p></form></div><aside class="session-diff" data-session-diff hidden role="dialog" tabindex="-1" aria-label="只读改动视图"></aside><aside class="session-diff session-file" data-session-file hidden role="dialog" tabindex="-1" aria-label="查看文件"></aside>`;
+      content.innerHTML = `<header class="session-head" data-session-head></header><div class="session-log" data-session-log tabindex="0" aria-label="按轮会话"></div><div class="session-compose-wrap"><div data-session-approvals></div><form data-session-compose><div class="cockpit-composer cockpit-composer-reply"><div class="composer-attachments-slot" data-composer-attachments="${esc(item.workItem.id)}"></div><div class="composer-skills-slot" data-composer-skills="${esc(item.workItem.id)}" hidden></div><label class="sr" for="session-input">给 Agent 的消息</label><textarea id="session-input" name="input" rows="2" maxlength="8000"></textarea><div class="cockpit-composer-bar session-compose-actions"><div class="cockpit-composer-controls" data-session-compose-controls></div><div class="session-actions"><div data-session-handoff></div><button class="btn-line" type="button" data-session-interrupt>打断</button><button class="btn-ink cockpit-send-btn" type="submit">发送</button></div></div></div><div class="session-compose-foot"><span class="setup-note" data-input-note></span><span class="session-compose-hints" data-session-compose-hints hidden></span></div><p class="session-feedback" data-cockpit-feedback role="alert" hidden></p></form></div><aside class="session-diff" data-session-diff hidden role="dialog" tabindex="-1" aria-label="只读改动视图"></aside><aside class="session-diff session-file" data-session-file hidden role="dialog" tabindex="-1" aria-label="查看文件"></aside>`;
       content.querySelector<HTMLTextAreaElement>('textarea')!.value = this.drafts.get(item.workItem.id) ?? '';
       this.logKey = '';
     }
@@ -1178,7 +1319,8 @@ export class CockpitApp {
     const roundKey = `${item.workItem.id}:${item.stage.attempts}`;
     const visibleCount = this.visibleRoundCounts.get(roundKey) ?? SESSION_ROUNDS_PER_PAGE;
     const visibleRounds = visibleSessionRounds(session.rounds, visibleCount);
-    const key = sessionLogKey(visibleRounds, session.pendingInputs, this.expandedOutputs);
+    const systemEvents = session.systemEvents ?? [];
+    const key = sessionLogKey(visibleRounds, session.pendingInputs, this.expandedOutputs, systemEvents);
     if (key !== this.logKey) {
       const atBottom = log.scrollHeight - log.clientHeight - log.scrollTop < 60;
       const opened = [...log.querySelectorAll<HTMLDetailsElement>('details[open][data-turn]')].map(details => details.dataset.turn!);
@@ -1188,7 +1330,7 @@ export class CockpitApp {
       const hasOlder = session.history ? (visibleRounds[0]?.number ?? 1) > 1 : visibleRounds.length < session.rounds.length;
       const older = hasOlder ? `<button class="btn-line session-history-more" type="button" data-session-load-older${this.historyLoading.has(roundKey) ? ' disabled' : ''}>${this.historyLoading.has(roundKey) ? '正在加载…' : '加载更早轮次'}</button>` : '';
       const queued = session.pendingInputs.length ? `<div class="session-queued">${session.pendingInputs.map(input => `<p>${input.delivered ? '等待这一轮读取' : '正在送达'}：${esc([input.text, input.attachments?.length ? `附件 ${input.attachments.map(item => item.name).join('、')}` : ''].filter(Boolean).join(' · '))}</p>`).join('')}</div>` : '';
-      log.innerHTML = `${older}${sessionRoundsHtml(visibleRounds, this.expandedOutputs, new Set(tools), engineLabel(engine), session.worktree)}${queued}` || '<p class="setup-note">正在准备会话与第一轮输入…</p>';
+      log.innerHTML = `${older}${sessionRoundsHtml(visibleRounds, this.expandedOutputs, new Set(tools), engineLabel(engine), session.worktree, systemEvents)}${queued}` || '<p class="setup-note">正在准备会话与第一轮输入…</p>';
       for (const details of log.querySelectorAll<HTMLDetailsElement>('details[data-turn]')) if (opened.includes(details.dataset.turn!)) details.open = true;
       for (const details of log.querySelectorAll<HTMLDetailsElement>('details[data-step]')) if (tools.includes(details.dataset.step!)) details.open = true;
       for (const details of log.querySelectorAll<HTMLDetailsElement>('details[data-read-group]')) if (readGroups.includes(details.dataset.readGroup!)) details.open = true;
@@ -1205,6 +1347,8 @@ export class CockpitApp {
     content.querySelector<HTMLButtonElement>('[data-session-compose] button[type="submit"]')!.disabled = input.disabled;
     content.querySelector<HTMLButtonElement>('[data-session-compose] [data-attach]')!.disabled = input.disabled;
     this.renderComposerAttachments(item.workItem.id);
+    this.slashCtrl.prefetch('session');
+    this.slashCtrl.renderComposerSkills('session');
     const interrupt = content.querySelector<HTMLButtonElement>('[data-session-interrupt]');
     if (interrupt) { interrupt.hidden = session.state !== 'running'; interrupt.disabled = input.disabled; }
     input.placeholder = session.state === 'accepted' ? '这个会话已经验收' : item.workItem.archivedAt ? '会话已归档，可取消归档或点上方「接着这次会话」继续' : session.state === 'review' ? '验收不通过？写下要它再做什么' : session.state === 'question' || session.state === 'waiting' ? '回答它' : session.state === 'interrupted' ? '会话已中断，可先切换模型后点上方「接着这次会话」' : engine === 'agy' ? '下一轮要它做什么？当前轮完成后开始…' : '追加要求，它做完当前这一步后看到…';
@@ -1486,7 +1630,8 @@ export class CockpitApp {
     this.root.querySelector<HTMLButtonElement>('[data-session-model]')?.focus();
   }
 
-  private selectModel(scope: 'new' | 'session', value: string): void {
+  private selectModel(scope: 'new' | 'session', value: string, opts?: { fromSlash?: boolean }): Promise<boolean> {
+    const fromSlash = Boolean(opts?.fromSlash);
     if (scope === 'new') {
       if (value === '__custom__') {
         this.modelEffortPopover = { scope: 'new', view: 'models' };
@@ -1494,21 +1639,30 @@ export class CockpitApp {
         this.newCustomModelDraft = this.newModel !== 'default' ? this.newModel : '';
         this.syncNewModelControl(true);
         this.root.querySelector<HTMLInputElement>('[data-new-model-input]')?.focus();
-        return;
+        return Promise.resolve(false);
       }
       this.newModel = value || 'default';
       this.newCustomModelOpen = false;
       this.newCustomModelDraft = '';
       const agent = this.data?.agents.find(candidate => candidate.id === this.newAgent);
       this.reconcileNewEffortForModel(agent, this.newModel);
-      const nextMeta = resolveModelEffortMeta(effectiveAgentModels(agent, this.newModel), this.newModel, this.newEffort);
-      this.modelEffortPopover = nextMeta.supported.length > 1 ? { scope: 'new', view: 'effort' } : null;
+      const options = effectiveAgentModels(agent, this.newModel);
+      const nextMeta = resolveModelEffortMeta(options, this.newModel, this.newEffort);
+      if (this.newModel !== 'default') {
+        const matched = options.find(opt => opt.value === this.newModel);
+        recordRecentModel(agent?.engine ?? 'claude-code', {
+          model: this.newModel,
+          label: matched?.label || this.newModel,
+          ...(nextMeta.supported.length > 1 ? { effort: nextMeta.active } : {}),
+        });
+      }
+      this.modelEffortPopover = !fromSlash && nextMeta.supported.length > 1 ? { scope: 'new', view: 'effort' } : null;
       this.syncNewModelControl(true);
-      if (!this.modelEffortPopover) this.root.querySelector<HTMLButtonElement>('[data-new-model]')?.focus();
-      return;
+      if (!fromSlash && !this.modelEffortPopover) this.root.querySelector<HTMLButtonElement>('[data-new-model]')?.focus();
+      return Promise.resolve(true);
     }
     const item = this.current;
-    if (!item || !this.canEditSessionControls(item)) return;
+    if (!item || !this.canEditSessionControls(item)) return Promise.resolve(false);
     if (value === '__custom__') {
       this.modelEffortPopover = { scope: 'session', view: 'models' };
       this.headerCustomModel = {
@@ -1518,15 +1672,16 @@ export class CockpitApp {
       };
       this.render();
       this.root.querySelector<HTMLInputElement>('[data-session-model-input]')?.focus();
-      return;
+      return Promise.resolve(false);
     }
     this.headerCustomModel.open = false;
     this.headerCustomModel.draft = '';
-    this.commitSessionModel(item, value || 'default');
+    return this.commitSessionModel(item, value || 'default', opts);
   }
 
-  private commitSessionModel(item: CockpitItem, value: string): void {
-    if (!this.online) return;
+  private commitSessionModel(item: CockpitItem, value: string, opts?: { fromSlash?: boolean }): Promise<boolean> {
+    if (!this.online) return Promise.resolve(false);
+    const fromSlash = Boolean(opts?.fromSlash);
     const reqSeq = ++this.modelRequestSeq;
     const stageId = item.stage.id;
     const attempt = item.stage.attempts;
@@ -1559,12 +1714,19 @@ export class CockpitApp {
       };
     }
     const nextMeta = resolveModelEffortMeta(options, value, nextEffort?.requested, nextEffort);
+    if (value && value !== 'default') {
+      recordRecentModel(agent?.engine ?? 'claude-code', {
+        model: value,
+        label: matched?.label || value,
+        ...(nextMeta.supported.length > 1 ? { effort: nextMeta.active } : {}),
+      });
+    }
     const canReturnEffort = nextMeta.supported.length > 1 && nextEffort?.switchable !== false;
-    this.modelEffortPopover = canReturnEffort ? { scope: 'session', view: 'effort' } : null;
+    this.modelEffortPopover = !fromSlash && canReturnEffort ? { scope: 'session', view: 'effort' } : null;
     this.render();
-    if (!this.modelEffortPopover) this.root.querySelector<HTMLButtonElement>('[data-session-model]')?.focus();
-    void this.client.setSessionModel(stageId, attempt, value).then(res => {
-      if (reqSeq !== this.modelRequestSeq || this.lifetime.signal.aborted) return;
+    if (!fromSlash && !this.modelEffortPopover) this.root.querySelector<HTMLButtonElement>('[data-session-model]')?.focus();
+    return this.client.setSessionModel(stageId, attempt, value).then(res => {
+      if (reqSeq !== this.modelRequestSeq || this.lifetime.signal.aborted) return false;
       const target = this.data?.items.find(candidate => candidate.stage.id === stageId && candidate.stage.attempts === attempt);
       if (target && res.session) {
         target.session = { ...target.session, ...res.session, rounds: target.session.rounds };
@@ -1572,10 +1734,12 @@ export class CockpitApp {
       } else {
         void this.refresh();
       }
+      return true;
     }).catch(error => {
-      if (reqSeq !== this.modelRequestSeq || this.lifetime.signal.aborted) return;
+      if (reqSeq !== this.modelRequestSeq || this.lifetime.signal.aborted) return false;
       this.error = (error as Error).message;
       void this.refresh();
+      return false;
     });
   }
 
@@ -1697,6 +1861,14 @@ export class CockpitApp {
       const agent = this.data?.agents.find(candidate => candidate.id === this.newAgent);
       const options = effectiveAgentModels(agent, this.newModel);
       const meta = resolveModelEffortMeta(options, this.newModel, this.newEffort);
+      if (this.newModel !== 'default') {
+        const matched = options.find(opt => opt.value === this.newModel);
+        recordRecentModel(agent?.engine ?? 'claude-code', {
+          model: this.newModel,
+          label: matched?.label || this.newModel,
+          effort: meta.active,
+        });
+      }
       if (track && meta.supported.length > 1 && !hadNotice) {
         const idx = Math.max(0, meta.supported.indexOf(meta.active));
         this.applyEffortVisual(track, meta.supported, idx / (meta.supported.length - 1), idx, meta.isDefault);
@@ -1725,6 +1897,14 @@ export class CockpitApp {
     };
     item.session = { ...item.session, effort: nextEffortState };
     const meta = resolveModelEffortMeta(options, selectedModel, level, nextEffortState);
+    if (selectedModel !== 'default') {
+      const matched = options.find(opt => opt.value === selectedModel);
+      recordRecentModel(agent?.engine ?? 'claude-code', {
+        model: selectedModel,
+        label: matched?.label || selectedModel,
+        effort: meta.active,
+      });
+    }
     const track = this.root.querySelector<HTMLElement>('[data-effort-track="session"]');
     if (track && meta.supported.length > 1 && !hadNotice) {
       const idx = Math.max(0, meta.supported.indexOf(meta.active));
@@ -1836,8 +2016,81 @@ export class CockpitApp {
         this.render();
       }
       if (this.permissionPopover && !(event.target as Element).closest?.('.cockpit-permission-anchor')) this.closePermissionPopover();
+      if (this.slashCtrl.isOpen && !(event.target as Element).closest?.('[data-slash-popover]') && !(event.target as Element).matches?.('textarea[name="goal"], textarea[name="input"]')) {
+        this.slashCtrl.close();
+      }
+      if ((event.target as Element).matches?.('textarea[name="goal"], textarea[name="input"]')) {
+        const textarea = event.target as HTMLTextAreaElement;
+        this.slashCtrl.updateFromTextarea(textarea, textarea.name === 'goal' ? 'new' : 'session');
+      }
       if (anchor && !anchor.hasAttribute('download')) { event.preventDefault(); this.openLink(anchor); return; }
       if (!target || target.hasAttribute('disabled')) return;
+      if (target.dataset.slashIdx !== undefined) {
+        this.slashCtrl.executeRow(Number(target.dataset.slashIdx), 'enter');
+        return;
+      }
+      if (target.hasAttribute('data-slash-back')) {
+        this.slashCtrl.backSubmenu();
+        return;
+      }
+      if (target.dataset.skillChipRemove && target.dataset.skillChipScope) {
+        this.slashCtrl.removeComposerSkill(target.dataset.skillChipScope, target.dataset.skillChipRemove);
+        return;
+      }
+      if (target.dataset.skillChipPreview) {
+        const chipScope = target.dataset.skillChipScope === 'new' ? 'new' : 'session';
+        const caps = this.slashLiveCapabilities(chipScope);
+        this.openSkillsView(caps.engine, target.dataset.skillChipName, target.dataset.skillChipPreview);
+        return;
+      }
+      if (target.dataset.openSkillName) {
+        const item = this.current;
+        const agent = item ? this.data?.agents.find(candidate => candidate.id === (item.stage.agentId ?? item.workItem.requestedAgents?.develop)) : undefined;
+        const tab = (agent?.engine === 'codex' || agent?.engine === 'agy' || agent?.engine === 'claude-code') ? agent.engine : 'all';
+        this.openSkillsView(tab, target.dataset.openSkillName);
+        return;
+      }
+      if (target.hasAttribute('data-rail-skills')) {
+        this.openSkillsView();
+        return;
+      }
+      if (target.dataset.openSkillsEngine) {
+        this.railPopover = null;
+        this.openSkillsView(target.dataset.openSkillsEngine as SkillsViewTab);
+        return;
+      }
+      if (target.dataset.skillsTab) {
+        this.skillsCtrl.setTab(target.dataset.skillsTab as SkillsViewTab);
+        return;
+      }
+      if (target.hasAttribute('data-skills-refresh')) {
+        void this.skillsCtrl.loadSnapshot(true);
+        return;
+      }
+      if (target.dataset.skillSelect) {
+        void this.skillsCtrl.selectSkill(target.dataset.skillSelect);
+        return;
+      }
+      if (target.dataset.skillFile !== undefined) {
+        void this.skillsCtrl.selectFile(target.dataset.skillFile);
+        return;
+      }
+      if (target.dataset.skillToggle && target.dataset.skillToggleEngine) {
+        void this.skillsCtrl.toggle(
+          target.dataset.skillToggle,
+          target.dataset.skillToggleEngine as SkillEngine,
+          target.dataset.skillToggleNext === 'true',
+        );
+        return;
+      }
+      if (target.dataset.skillReveal) {
+        void this.skillsCtrl.reveal(target.dataset.skillReveal);
+        return;
+      }
+      if (target.dataset.skillCopyPath) {
+        void this.skillsCtrl.copyPath(target.dataset.skillCopyPath);
+        return;
+      }
       if (target.dataset.permissionToggle) {
         const scope = target.dataset.permissionToggle as 'new' | 'session';
         const opening = this.permissionPopover !== scope;
@@ -1927,7 +2180,16 @@ export class CockpitApp {
         this.selectEffort(target.dataset.effortReset as 'new' | 'session', 'default');
         return;
       }
-      if (target.hasAttribute('data-rail-toggle-nav')) { this.navCollapsed = !this.navCollapsed; this.renderRailState(); return; }
+      if (target.hasAttribute('data-rail-toggle-nav')) {
+        if (this.activeView === 'skills') {
+          this.activeView = 'sessions';
+          this.render();
+        } else {
+          this.navCollapsed = !this.navCollapsed;
+          this.renderRailState();
+        }
+        return;
+      }
       if (target.dataset.railPopoverToggle) {
         const next = target.dataset.railPopoverToggle as 'engines' | 'theme' | 'core';
         this.railPopover = this.railPopover === next ? null : next;
@@ -2037,14 +2299,35 @@ export class CockpitApp {
     this.root.addEventListener('input', event => {
       const input = event.target as HTMLInputElement;
       if (input.hasAttribute('data-ended-search')) { this.endedQuery = input.value; this.render(); return; }
-      if (input.name === 'goal') this.newGoal = input.value;
+      if (input.hasAttribute('data-skills-search')) { this.skillsCtrl.setQuery(input.value); return; }
+      if (input.name === 'goal') {
+        this.newGoal = input.value;
+        if (!(event as InputEvent).isComposing) this.slashCtrl.updateFromTextarea(input as unknown as HTMLTextAreaElement, 'new');
+      }
       if (input.name === 'agent') this.newAgent = input.value;
       if (input.name === 'permissionMode') this.newPermissionMode = input.value as typeof this.newPermissionMode;
       if (input.hasAttribute('data-new-model-input')) this.newCustomModelDraft = input.value;
       if (input.hasAttribute('data-session-model-input')) this.headerCustomModel.draft = input.value;
-      if (input.name === 'input' && this.selected) this.drafts.set(this.selected, input.value);
+      if (input.name === 'input' && this.selected) {
+        this.drafts.set(this.selected, input.value);
+        if (!(event as InputEvent).isComposing) this.slashCtrl.updateFromTextarea(input as unknown as HTMLTextAreaElement, 'session');
+      }
       if (input.hasAttribute('data-session-handoff-note') && this.selected) this.handoffNotes.set(this.selected, input.value);
       if (input.closest('[data-session-palette]')) this.paletteResults(input.value);
+    }, { signal });
+    this.root.addEventListener('compositionend', event => {
+      const el = event.target as HTMLElement | null;
+      if (el?.matches?.('textarea[name="goal"]')) this.slashCtrl.updateFromTextarea(el as HTMLTextAreaElement, 'new');
+      else if (el?.matches?.('textarea[name="input"]')) this.slashCtrl.updateFromTextarea(el as HTMLTextAreaElement, 'session');
+    }, { signal });
+    this.root.addEventListener('keyup', event => {
+      const el = event.target as HTMLElement | null;
+      if (!el?.matches?.('textarea[name="goal"], textarea[name="input"]')) return;
+      if (event.isComposing) return;
+      if (this.slashCtrl.isOpen && ['ArrowUp', 'ArrowDown', 'Enter', 'Tab', 'Escape'].includes(event.key)) return;
+      if (['ArrowLeft', 'ArrowRight', 'Home', 'End'].includes(event.key)) {
+        this.slashCtrl.updateFromTextarea(el as HTMLTextAreaElement, el.getAttribute('name') === 'goal' ? 'new' : 'session');
+      }
     }, { signal });
     this.root.addEventListener('scroll', event => {
       const el = event.target as HTMLElement;
@@ -2105,6 +2388,14 @@ export class CockpitApp {
       }
       const input = event.target as HTMLSelectElement;
       if (input.hasAttribute('data-cockpit-theme')) { this.applyTheme(input.value as 'system' | 'light' | 'dark'); this.renderRailState(); }
+      if (input.hasAttribute('data-skills-project')) {
+        this.skillsCtrl.setProject(input.value);
+        return;
+      }
+      if (input.hasAttribute('data-skills-filter')) {
+        this.skillsCtrl.setFilter(input.value as SkillsStatusFilter);
+        return;
+      }
       if (input.name === 'agent' && input.closest('[data-session-new]')) {
         const agent = this.data?.agents.find(candidate => candidate.id === input.value);
         this.newAgent = input.value;
@@ -2116,9 +2407,12 @@ export class CockpitApp {
         this.newCustomModelDraft = '';
         this.modelEffortPopover = null;
         this.permissionPopover = null;
+        this.slashCtrl.close();
         this.syncNewPermissionControl();
         this.syncNewModelControl(true);
         this.syncNewEngineStrip();
+        this.slashCtrl.prefetch('new');
+        this.slashCtrl.renderComposerSkills('new');
       }
       if (input.hasAttribute('data-intervention-category') && this.current) {
         const item = this.current; const id = Number(input.getAttribute('data-intervention-category')); const subtype = input.getAttribute('data-intervention-subtype') ?? 'manual_reclassification';
@@ -2127,6 +2421,9 @@ export class CockpitApp {
     }, { signal });
     this.root.addEventListener('keydown', event => {
       const target = event.target as Element | null;
+      if (this.slashCtrl.isOpen && !event.isComposing && target?.matches?.('textarea[name="goal"], textarea[name="input"]')) {
+        if (this.slashCtrl.handleKeydown(event)) return;
+      }
       if (target?.closest('.cockpit-permission-anchor')) {
         const scope = target.closest<HTMLElement>('.cockpit-permission-anchor')!.querySelector<HTMLElement>('[data-permission-toggle]')!.dataset.permissionToggle as 'new' | 'session';
         if (target.matches('[data-permission-toggle]') && (event.key === 'ArrowDown' || event.key === 'ArrowUp')) {
@@ -2196,6 +2493,10 @@ export class CockpitApp {
     }, { signal });
     this.root.addEventListener('pointerdown', event => {
       const target = event.target as Element | null;
+      if (target?.closest('[data-slash-popover]')) {
+        event.preventDefault();
+        return;
+      }
       const track = target?.closest<HTMLElement>('[data-effort-track]');
       if (!track) return;
       this.startEffortDrag(track, event);
@@ -2205,12 +2506,15 @@ export class CockpitApp {
     document.addEventListener('pointercancel', event => { this.endEffortDrag(event, true); }, { signal });
     window.addEventListener('resize', () => {
       if (this.permissionPopover) this.positionPermissionPopover(this.permissionPopover);
+      if (this.slashCtrl.isOpen) this.slashCtrl.positionPopover();
     }, { signal });
     this.root.addEventListener('scroll', () => {
       if (this.permissionPopover) this.positionPermissionPopover(this.permissionPopover);
+      if (this.slashCtrl.isOpen) this.slashCtrl.positionPopover();
     }, { signal, capture: true, passive: true });
     this.root.addEventListener('submit', event => {
       event.preventDefault();
+      this.slashCtrl.close();
       const form = event.target as HTMLFormElement;
       if (form.hasAttribute('data-session-new')) {
         // busy 状态会禁用表单控件；必须先取出值，禁用后 FormData 会忽略这些字段。
@@ -2239,11 +2543,17 @@ export class CockpitApp {
         const effectiveGoal = goal || `（附件：${attachmentNames.join('、')}）`;
         const title = (goal ? goal.split('\n')[0] : attachmentNames.join('、')).slice(0, 80);
         if (projectId && agentId) void this.action(async () => {
+          const catalog = effectiveGoal.includes('/')
+            ? await this.slashCtrl.resolveCatalog('new', agentId, projectId)
+            : this.slashCtrl.cachedCatalog('new', agentId, projectId);
+          const matchedSkills = extractMatchedSkills(effectiveGoal, catalog?.skills ?? []);
+          const skillRefs = matchedSkills.map(skill => ({ name: skill.name, path: skill.entryFilePath }));
           const created = await this.client.publish({
             projectId, template: 'session', title, goal: effectiveGoal, agents: { develop: agentId }, permissionMode,
             ...(selectedModel && selectedModel !== 'default' ? { model: selectedModel } : {}),
             ...(this.newEffort && this.newEffort !== 'default' ? { effort: this.newEffort } : {}),
             ...(attachments.length ? { attachments } : {}),
+            ...(skillRefs.length ? { skills: skillRefs } : {}),
           });
           this.newGoal = ''; this.newModel = 'default'; this.newEffort = 'default'; this.newCustomModelOpen = false; this.newCustomModelDraft = ''; this.modelEffortPopover = null; this.effortFallbackNotice = '';
           this.attachments.clear('new'); await this.refresh(); this.select(created.id);
@@ -2254,8 +2564,27 @@ export class CockpitApp {
         if (blocked) { this.error = blocked; this.render(); return; }
         const attachments = this.attachments.ids(scope);
         if (text || attachments.length) void this.action(async () => {
-          await this.client.sendStageInput(item.stage.id, text, attachments);
+          const agentId = item.stage.agentId ?? item.workItem.requestedAgents?.develop ?? '';
+          const projectId = this.data?.project?.id;
+          const catalog = text.includes('/') && agentId
+            ? await this.slashCtrl.resolveCatalog('session', agentId, projectId, item.stage.id, item.stage.attempts)
+            : agentId ? this.slashCtrl.cachedCatalog('session', agentId, projectId, item.stage.id, item.stage.attempts) : undefined;
+          const leadingCmd = !attachments.length ? parseLeadingNativeCommand(text, catalog?.commands ?? []) : undefined;
+          if (leadingCmd && typeof this.client.runStageCommand === 'function') {
+            await this.client.runStageCommand(item.stage.id, item.stage.attempts, leadingCmd.command.name, leadingCmd.args);
+            this.drafts.delete(item.workItem.id); input.value = '';
+            this.slashCtrl.renderComposerSkills('session');
+            return;
+          }
+          const matchedSkills = extractMatchedSkills(text, catalog?.skills ?? []);
+          const skillRefs = matchedSkills.map(skill => ({ name: skill.name, path: skill.entryFilePath }));
+          if (skillRefs.length) {
+            await this.client.sendStageInput(item.stage.id, text, attachments, skillRefs);
+          } else {
+            await this.client.sendStageInput(item.stage.id, text, attachments);
+          }
           this.drafts.delete(item.workItem.id); this.attachments.clear(scope); input.value = '';
+          this.slashCtrl.renderComposerSkills('session');
         });
       }
     }, { signal });
@@ -2266,7 +2595,7 @@ export class CockpitApp {
       }
       if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === 'n') { event.preventDefault(); this.select(); }
       if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === 'k') { event.preventDefault(); this.openPalette(); }
-      if ((event.metaKey || event.ctrlKey) && event.key === 'Enter') { const form = (event.target as Element).closest<HTMLFormElement>('form'); if (form) { event.preventDefault(); if (!form.querySelector<HTMLButtonElement>('button[type="submit"]')?.disabled) form.requestSubmit(); } }
+      if ((event.metaKey || event.ctrlKey) && event.key === 'Enter') { const form = (event.target as Element).closest<HTMLFormElement>('form'); if (form) { event.preventDefault(); this.slashCtrl.close(); if (!form.querySelector<HTMLButtonElement>('button[type="submit"]')?.disabled) form.requestSubmit(); } }
       if (event.altKey && (event.key === 'ArrowUp' || event.key === 'ArrowDown')) {
         const currentButton = (event.target as Element).closest<HTMLButtonElement>('[data-cockpit-nav] [data-session]');
         if (currentButton) {
@@ -2282,6 +2611,7 @@ export class CockpitApp {
         }
       }
       if (event.key === 'Escape') {
+        if (this.slashCtrl.handleEscape()) return;
         if (this.permissionPopover) { this.closePermissionPopover(true); return; }
         if (this.contextMenu) {
           const id = this.contextMenu.workItemId;
@@ -2371,6 +2701,10 @@ export class CockpitApp {
       return;
     }
     if (target.kind !== 'file') return;
+    if (anchor.closest('[data-cockpit-skills-host]')) {
+      this.skillsCtrl.openRelativeSkillFile(target.path);
+      return;
+    }
     if (anchor.classList.contains('session-file-image')) { this.openFileImage(target.path); return; }
     void this.openFile(target, anchor);
   }
@@ -2738,5 +3072,120 @@ export class CockpitApp {
         this.formKey = '';
       }
     });
+  }
+
+  // ===== 技能管理视图与 `/` 补全控制器桥接 =====
+
+  private openSkillsView(tab?: SkillsViewTab, focusSkillName?: string, focusSkillId?: string): void {
+    this.activeView = 'skills';
+    this.railPopover = null;
+    this.modelEffortPopover = null;
+    this.permissionPopover = null;
+    this.closeContextMenu();
+    this.slashCtrl.close();
+    this.renderRailState();
+    this.skillsCtrl.open(tab, focusSkillName, focusSkillId);
+  }
+
+  private closeCompetingPopovers(): void {
+    const hadCompeting = Boolean(
+      this.modelEffortPopover
+      || this.permissionPopover
+      || this.newCustomModelOpen
+      || this.headerCustomModel.open
+      || this.railPopover,
+    );
+    if (!hadCompeting) return;
+    this.modelEffortPopover = null;
+    this.permissionPopover = null;
+    this.newCustomModelOpen = false;
+    this.headerCustomModel.open = false;
+    this.railPopover = null;
+    for (const el of this.root.querySelectorAll<HTMLElement>('[data-me-popover], [data-permission-popover], [data-rail-popover]')) {
+      el.hidden = true;
+    }
+    for (const btn of this.root.querySelectorAll<HTMLElement>('[data-model-toggle], [data-permission-toggle], [data-rail-popover-toggle]')) {
+      btn.classList.remove('is-open');
+      btn.setAttribute('aria-expanded', 'false');
+    }
+    for (const wrap of this.root.querySelectorAll<HTMLElement>('[data-new-permission-wrap], [data-new-model-wrap], [data-session-compose-controls]')) {
+      delete wrap.dataset.permissionKey;
+      delete wrap.dataset.modelKey;
+      delete wrap.dataset.controlsKey;
+    }
+  }
+
+  private slashLiveCapabilities(scope: 'new' | 'session'): SlashCapabilities {
+    if (scope === 'new') {
+      const agent = this.data?.agents.find(candidate => candidate.id === this.newAgent);
+      const engine = ((agent?.engine === 'codex' || agent?.engine === 'agy' || agent?.engine === 'claude-code') ? agent.engine : 'claude-code') as SkillEngine;
+      const modelOptions = effectiveAgentModels(agent, this.newModel);
+      const effortMeta = resolveModelEffortMeta(modelOptions, this.newModel, this.newEffort);
+      const canEdit = this.online && !this.busy && Boolean(this.data?.available && this.data.agents.length);
+      return {
+        agentId: this.newAgent,
+        engine,
+        stageId: undefined,
+        attempt: undefined,
+        workItemId: undefined,
+        projectId: this.data?.project?.id,
+        running: false,
+        canEditModel: canEdit,
+        canEditEffort: canEdit && effortMeta.supported.length > 1,
+        canEditPermission: canEdit,
+        allowCustomModel: agent?.allowCustomModel ?? engine !== 'agy',
+        modelDisabledReason: canEdit ? undefined : '当前暂不可切换模型',
+        effortDisabledReason: effortMeta.supported.length <= 1 ? '当前模型不支持调节思考强度' : undefined,
+        selectedModel: this.newModel,
+        modelOptions,
+        effortLevels: effortMeta.supported,
+        activeEffort: effortMeta.active,
+        defaultEffort: effortMeta.defaultEffort,
+        selectedPermissionMode: coercePermissionMode(this.newPermissionMode),
+        appliesNextTurn: engine === 'codex',
+      };
+    }
+    const item = this.current;
+    const agentId = item ? (item.stage.agentId ?? item.workItem.requestedAgents?.develop ?? '') : '';
+    const agent = this.data?.agents.find(candidate => candidate.id === agentId);
+    const engine = ((agent?.engine === 'codex' || agent?.engine === 'agy' || agent?.engine === 'claude-code') ? agent.engine : 'claude-code') as SkillEngine;
+    const modelOptions = sessionModelOptions(item?.session.model, agent);
+    const selectedModel = item?.session.model?.requested?.trim() || 'default';
+    const effortMeta = resolveModelEffortMeta(modelOptions, selectedModel, item?.session.effort?.requested, item?.session.effort);
+    const canEditBase = Boolean(item && this.canEditSessionControls(item));
+    const canEditModel = canEditBase && Boolean(item?.session.model?.switchable);
+    const canEditEffort = canEditBase && effortMeta.supported.length > 1 && item?.session.effort?.switchable !== false;
+    const modelDisabledReason = !canEditModel
+      ? (engine === 'agy' && !item?.session.model?.switchable
+        ? '当前 agy 会话未报告可切换模型'
+        : item?.session.state === 'accepted'
+          ? '会话已验收结束'
+          : '当前状态暂不可切换模型')
+      : undefined;
+    const effortDisabledReason = !canEditEffort
+      ? (effortMeta.supported.length <= 1 ? '当前模型不支持调节思考强度' : '当前状态暂不可调节思考强度')
+      : undefined;
+    return {
+      agentId,
+      engine,
+      stageId: item?.stage.id,
+      attempt: item?.stage.attempts,
+      workItemId: item?.workItem.id,
+      projectId: this.data?.project?.id,
+      running: item?.session.state === 'running',
+      canEditModel,
+      canEditEffort,
+      canEditPermission: canEditBase,
+      allowCustomModel: agent?.allowCustomModel ?? engine !== 'agy',
+      modelDisabledReason,
+      effortDisabledReason,
+      selectedModel,
+      modelOptions,
+      effortLevels: effortMeta.supported,
+      activeEffort: effortMeta.active,
+      defaultEffort: effortMeta.defaultEffort,
+      selectedPermissionMode: coercePermissionMode(item?.session.permissionMode),
+      appliesNextTurn: Boolean(item?.session.effort?.appliesNextTurn || item?.session.model?.appliesNextTurn || engine === 'codex'),
+    };
   }
 }

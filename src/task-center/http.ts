@@ -8,7 +8,7 @@
 import { readFileSync } from 'node:fs';
 import { createServer, type IncomingMessage, type RequestListener, type Server, type ServerResponse } from 'node:http';
 import { createServer as createHttpsServer } from 'node:https';
-import { buildOpenApiDocument, RepositoryCheckSchema, ProjectInspectionSchema, ProjectSuggestionsDecisionSchema, ProjectPlanDecisionSchema, DiscussionPostSchema, WorkItemControlSchema, WorkItemInstructionInputSchema, WorkItemInstructionDecisionSchema, WorkItemInstructionSchema, WorkItemRelationInputSchema, WorkItemRelationSchema, WorkItemRelationDecisionSchema, WorkItemRelationRemoveSchema, CandidateDecisionSchema, ClarificationAnswerSchema, EscalationDecisionSchema, GateDecisionSchema, NewWorkItemSchema, ThresholdConfirmSchema, MachineSettingsSchema, WorkItemArchiveSchema, SessionArchiveSchema, SessionDeletePreviewSchema, SessionDeleteSchema, PolicySetSchema, StageInputSchema, StageApprovalDecisionSchema, PermissionModeSchema, SessionModelChangeSchema, SessionEffortChangeSchema, CockpitEngineRefreshSchema, InterventionSummarySchema, InterventionCorrectionSchema, SessionEscapeSchema, SessionHandoffSchema, SessionHistoryPageSchema } from './api-contract.js';
+import { buildOpenApiDocument, RepositoryCheckSchema, ProjectInspectionSchema, ProjectSuggestionsDecisionSchema, ProjectPlanDecisionSchema, DiscussionPostSchema, WorkItemControlSchema, WorkItemInstructionInputSchema, WorkItemInstructionDecisionSchema, WorkItemInstructionSchema, WorkItemRelationInputSchema, WorkItemRelationSchema, WorkItemRelationDecisionSchema, WorkItemRelationRemoveSchema, CandidateDecisionSchema, ClarificationAnswerSchema, EscalationDecisionSchema, GateDecisionSchema, NewWorkItemSchema, ThresholdConfirmSchema, MachineSettingsSchema, WorkItemArchiveSchema, SessionArchiveSchema, SessionDeletePreviewSchema, SessionDeleteSchema, PolicySetSchema, StageInputSchema, StageCommandSchema, StageApprovalDecisionSchema, PermissionModeSchema, SessionModelChangeSchema, SessionEffortChangeSchema, CockpitEngineRefreshSchema, CockpitSkillsRefreshSchema, CockpitSkillToggleSchema, InterventionSummarySchema, InterventionCorrectionSchema, SessionEscapeSchema, SessionHandoffSchema, SessionHistoryPageSchema } from './api-contract.js';
 import { isBlockedStage, WorkItemControlError } from './work-item-control.js';
 import type { TaskScheduler } from './scheduler.js';
 import { bearerToken, type AdminTokenStore } from './auth.js';
@@ -36,6 +36,7 @@ import { ReleaseReceiptInputSchema } from './api-contract.js';
 import { normalizePermissionMode, type CockpitPermissionMode } from './permission.js';
 import { AttachmentError, MAX_ATTACHMENT_BYTES, type AttachmentMeta, type AttachmentStore } from './attachments.js';
 import { isSessionModelEngine, mergeAgentModelCatalog, normalizeRequestedEffort, normalizeRequestedModel, validateSessionEffort, validateSessionModel, type LocalModelCatalog } from './session-model.js';
+import { SkillCatalogError, type LocalSkillCatalog, type SkillEngine, type SkillRef } from './session-skills.js';
 
 function sessionForWorkItem(
   cockpit: NonNullable<TaskCenterApiDeps['cockpit']>,
@@ -96,7 +97,7 @@ export interface TaskCenterApiDeps {
   tokens: AdminTokenStore;
   /** 已配置的项目；发布工作项时校验 projectId */
   projects: ProjectConfig[];
-  cockpit?: { executor: LocalStageExecutor; projectId: string; agents: AgentConfig[]; modelCatalog?: LocalModelCatalog };
+  cockpit?: { executor: LocalStageExecutor; projectId: string; agents: AgentConfig[]; modelCatalog?: LocalModelCatalog; skillCatalog?: LocalSkillCatalog };
   /** 驾驶舱会话的附件存储；没有时上传接口返回 409，发布与发消息不接受附件 */
   attachments?: AttachmentStore;
   /** 模型费用账本，用于用量查询与解除封禁 */
@@ -112,7 +113,7 @@ export interface TaskCenterApiDeps {
   liveInput?: {
     liveState(stage: StageTask): Promise<{ available: boolean; reason?: string; inputs: Array<{ seq: number; text: string; at: string; actor?: string; delivered: boolean }>; approvals: ApprovalView[] }>;
     /** @param attachments 已核对存在的附件；只有本机驾驶舱执行器支持，其他执行器由路由先拒绝 */
-    sendInput(stage: StageTask, text: string, actor: string, attachments?: AttachmentMeta[]): Promise<number>;
+    sendInput(stage: StageTask, text: string, actor: string, attachments?: AttachmentMeta[], skills?: SkillRef[]): Promise<number>;
     takeOver(stage: StageTask, actor: string): Promise<void>;
     interrupt(stage: StageTask, actor: string): Promise<number>;
     setPermissionMode?(stage: StageTask, mode: CockpitPermissionMode, actor: string): Promise<{ from: CockpitPermissionMode; seq?: number }>;
@@ -731,7 +732,8 @@ export function createTaskCenterHandler(deps: TaskCenterApiDeps): RequestListene
       const limit = rawLimit === null ? 10 : Number(rawLimit);
       if (!Number.isInteger(limit) || limit < 1 || limit > 50) throw new HttpError(400, 'limit 必须是 1 到 50 之间的整数');
       const configuredEngines = [...new Set(cockpit.agents.map(agent => agent.engine).filter(isSessionModelEngine))];
-      const engines = cockpit.modelCatalog?.engineStatuses(configuredEngines)
+      const cockpitProject = deps.projects.find(project => project.id === cockpit.projectId);
+      const baseEngines = cockpit.modelCatalog?.engineStatuses(configuredEngines)
         ?? configuredEngines.map(engine => ({
           engine,
           routeKind: 'unknown' as const,
@@ -739,6 +741,11 @@ export function createTaskCenterHandler(deps: TaskCenterApiDeps): RequestListene
           quotaState: engine === 'agy' ? 'unsupported' as const : 'unavailable' as const,
           modelCount: 0,
         }));
+      const engines = baseEngines.map(status => {
+        if (!cockpit.skillCatalog) return status;
+        const counts = cockpit.skillCatalog.engineSkillCounts(status.engine, cockpitProject);
+        return { ...status, ...counts };
+      });
       return send(res, 200, { available: true,
         project: deps.projects.filter(project => project.id === cockpit.projectId).map(({ id, name }) => ({ id, name }))[0],
         agents: cockpit.agents.map(({ id, role, engine, model, models, permissionMode }) => {
@@ -793,7 +800,131 @@ export function createTaskCenterHandler(deps: TaskCenterApiDeps): RequestListene
           quotaState: engine === 'agy' ? 'unsupported' as const : 'unavailable' as const,
           modelCount: 0,
         }));
-      return send(res, 200, { engines });
+      const cockpitProject = deps.projects.find(project => project.id === cockpit.projectId);
+      const enriched = engines.map(status => cockpit.skillCatalog
+        ? { ...status, ...cockpit.skillCatalog.engineSkillCounts(status.engine, cockpitProject) }
+        : status);
+      return send(res, 200, { engines: enriched });
+    }
+    if (path === '/api/v1/cockpit/skills' && method === 'GET') {
+      const cockpit = deps.cockpit;
+      if (!cockpit?.skillCatalog) throw new HttpError(409, '当前核心未启用本机驾驶舱技能目录');
+      const configuredEngines = [...new Set(cockpit.agents.map(agent => agent.engine).filter(isSessionModelEngine))];
+      const selectedProjectId = url.searchParams.get('projectId') ?? cockpit.projectId;
+      const stageId = url.searchParams.get('stageId') ?? undefined;
+      const worktree = stageId ? (() => {
+        const stage = store.getStageTask(stageId);
+        return stage ? cockpit.executor.sessionWorktree?.(stage) : undefined;
+      })() : undefined;
+      return send(res, 200, cockpit.skillCatalog.snapshot({
+        engines: configuredEngines,
+        projects: deps.projects,
+        selectedProjectId,
+        ...(worktree ? { worktree } : {}),
+      }));
+    }
+    if (path === '/api/v1/cockpit/skills/refresh' && method === 'POST') {
+      const cockpit = deps.cockpit;
+      if (!cockpit?.skillCatalog) throw new HttpError(409, '当前核心未启用本机驾驶舱技能目录');
+      const chunks: Buffer[] = [];
+      let size = 0;
+      for await (const chunk of req) {
+        size += (chunk as Buffer).length;
+        if (size > MAX_BODY_BYTES) throw new HttpError(413, '请求体过大');
+        chunks.push(chunk as Buffer);
+      }
+      const rawText = Buffer.concat(chunks).toString('utf8').trim();
+      let rawBody: unknown = {};
+      if (rawText) {
+        try { rawBody = JSON.parse(rawText); }
+        catch { throw new HttpError(400, '请求体不是合法 JSON'); }
+      }
+      const parsed = CockpitSkillsRefreshSchema.safeParse(rawBody);
+      if (!parsed.success) throw new HttpError(400, parsed.error.issues[0]?.message ?? '请求无效');
+      const configuredEngines = [...new Set(cockpit.agents.map(agent => agent.engine).filter(isSessionModelEngine))];
+      const targets: SkillEngine[] = parsed.data.engine ? [parsed.data.engine] : configuredEngines;
+      const selectedProjectId = parsed.data.projectId ?? cockpit.projectId;
+      const selectedProject = deps.projects.find(project => project.id === selectedProjectId) ?? deps.projects[0];
+      await cockpit.skillCatalog.refresh(targets, selectedProject?.workspaceDir);
+      return send(res, 200, cockpit.skillCatalog.snapshot({
+        engines: configuredEngines,
+        projects: deps.projects,
+        selectedProjectId,
+      }));
+    }
+    if (path === '/api/v1/cockpit/skills/content' && method === 'GET') {
+      const cockpit = deps.cockpit;
+      if (!cockpit?.skillCatalog) throw new HttpError(409, '当前核心未启用本机驾驶舱技能目录');
+      const skillId = url.searchParams.get('skillId') ?? '';
+      if (!skillId.trim()) throw new HttpError(400, '缺少 skillId');
+      const file = url.searchParams.get('file') ?? undefined;
+      const selectedProjectId = url.searchParams.get('projectId') ?? cockpit.projectId;
+      const stageId = url.searchParams.get('stageId') ?? undefined;
+      const worktree = stageId ? (() => {
+        const stage = store.getStageTask(stageId);
+        return stage ? cockpit.executor.sessionWorktree?.(stage) : undefined;
+      })() : undefined;
+      const configuredEngines = [...new Set(cockpit.agents.map(agent => agent.engine).filter(isSessionModelEngine))];
+      try {
+        return send(res, 200, cockpit.skillCatalog.readSkillContent({
+          skillId,
+          ...(file ? { file } : {}),
+          engines: configuredEngines,
+          projects: deps.projects,
+          selectedProjectId,
+          ...(worktree ? { worktree } : {}),
+        }));
+      } catch (error) {
+        if (error instanceof SkillCatalogError) throw new HttpError(error.status, error.message);
+        throw error;
+      }
+    }
+    if (path === '/api/v1/cockpit/skills/toggle' && method === 'POST') {
+      const cockpit = deps.cockpit;
+      if (!cockpit?.skillCatalog) throw new HttpError(409, '当前核心未启用本机驾驶舱技能目录');
+      const parsed = CockpitSkillToggleSchema.safeParse(await readJson(req));
+      if (!parsed.success) throw new HttpError(400, parsed.error.issues[0]?.message ?? '请求无效');
+      const configuredEngines = [...new Set(cockpit.agents.map(agent => agent.engine).filter(isSessionModelEngine))];
+      const selectedProjectId = parsed.data.projectId ?? cockpit.projectId;
+      const worktree = parsed.data.stageId ? (() => {
+        const stage = store.getStageTask(parsed.data.stageId!);
+        return stage ? cockpit.executor.sessionWorktree?.(stage) : undefined;
+      })() : undefined;
+      try {
+        const result = await cockpit.skillCatalog.toggleSkill({
+          engine: parsed.data.engine,
+          skillId: parsed.data.skillId,
+          enabled: parsed.data.enabled,
+          engines: configuredEngines,
+          projects: deps.projects,
+          selectedProjectId,
+          ...(worktree ? { worktree } : {}),
+        });
+        return send(res, 200, result);
+      } catch (error) {
+        if (error instanceof SkillCatalogError) throw new HttpError(error.status, error.message);
+        throw new HttpError(409, (error as Error).message);
+      }
+    }
+    if (path === '/api/v1/cockpit/slash-catalog' && method === 'GET') {
+      const cockpit = deps.cockpit;
+      if (!cockpit?.skillCatalog) throw new HttpError(409, '当前核心未启用本机驾驶舱技能目录');
+      const agentId = url.searchParams.get('agentId') ?? '';
+      const agent = cockpit.agents.find(candidate => candidate.id === agentId);
+      if (!agent || !isSessionModelEngine(agent.engine)) throw new HttpError(400, '请选择有效的本机驾驶舱 Agent');
+      const scope = url.searchParams.get('scope') === 'session' ? 'session' : 'new';
+      const stageId = url.searchParams.get('stageId') ?? undefined;
+      const stage = stageId ? store.getStageTask(stageId) : undefined;
+      const worktree = stage ? cockpit.executor.sessionWorktree?.(stage) : undefined;
+      const sessionRuntimeCommands = stage ? cockpit.executor.sessionRuntimeCommands?.(stage) : undefined;
+      const project = deps.projects.find(p => p.id === cockpit.projectId);
+      return send(res, 200, cockpit.skillCatalog.slashCatalog({
+        engine: agent.engine,
+        scope,
+        project,
+        ...(worktree ? { worktree } : {}),
+        ...(sessionRuntimeCommands ? { sessionRuntimeCommands } : {}),
+      }));
     }
     if (path === '/api/v1/cockpit/interventions' && method === 'GET') {
       if (!deps.cockpit) throw new HttpError(409, '当前核心未启用本机驾驶舱');
@@ -1170,14 +1301,63 @@ export function createTaskCenterHandler(deps: TaskCenterApiDeps): RequestListene
         intervention = { sourceKey: `input:${stage.id}:${stage.attempts}:pending`, projectId: item.projectId, workItemId: item.id, stageId: stage.id,
           attempt: stage.attempts, agentId: stage.agentId ?? agent?.id, category, subtype, permissionMode: session.permissionMode, actor: ADMIN_ACTOR };
       }
+      let resolvedSkills: SkillRef[] = [];
+      if (parsed.data.skills?.length) {
+        if (!(deps.cockpit && item?.template === 'session')) throw new HttpError(409, '显式 Skill 调用只适用于本机驾驶舱会话');
+        const agent = deps.cockpit.agents.find(candidate => candidate.id === (stage.agentId ?? item.requestedAgents?.develop));
+        const project = deps.projects.find(p => p.id === item.projectId);
+        const worktree = deps.cockpit.executor.sessionWorktree?.(stage);
+        if (agent && isSessionModelEngine(agent.engine) && deps.cockpit.skillCatalog) {
+          resolvedSkills = deps.cockpit.skillCatalog.resolveAllowedSkills({
+            engine: agent.engine,
+            requested: parsed.data.skills,
+            project,
+            ...(worktree ? { worktree } : {}),
+          });
+        }
+      }
       let seq: number;
-      try { seq = await deps.liveInput.sendInput(stage, parsed.data.body, ADMIN_ACTOR, attachments.length ? attachments : undefined); }
+      try { seq = await deps.liveInput.sendInput(stage, parsed.data.body, ADMIN_ACTOR, attachments.length ? attachments : undefined, resolvedSkills.length ? resolvedSkills : undefined); }
       catch (error) { throw new HttpError(409, (error as Error).message); }
       if (intervention) intervention.sourceKey = `input:${stage.id}:${stage.attempts}:${seq}`;
       // 事件正文只记文字与附件名；只有附件时用附件名代替正文
       const names = attachments.map(attachment => attachment.name).join('、');
       store.recordStageInput(stage, seq, [parsed.data.body, names ? `（附件：${names}）` : ''].filter(Boolean).join('\n'), ADMIN_ACTOR, intervention);
       return send(res, 202, { seq });
+    }
+    const stageCommand = /^\/api\/v1\/stages\/([^/]+)\/command$/.exec(path);
+    if (stageCommand && method === 'POST') {
+      const stage = store.getStageTask(decodeURIComponent(stageCommand[1]));
+      if (!stage) throw new HttpError(404, `阶段不存在: ${stageCommand[1]}`);
+      const item = store.getWorkItem(stage.workItemId);
+      if (!deps.cockpit || item?.template !== 'session') throw new HttpError(409, '仅本机驾驶舱会话支持原生命令');
+      if (String(stage.attempts) !== url.searchParams.get('attempt')) throw new HttpError(409, '执行尝试已变化，请刷新后操作');
+      const parsed = StageCommandSchema.safeParse(await readJson(req));
+      if (!parsed.success) throw new HttpError(400, parsed.error.issues[0]?.message ?? '命令请求无效');
+      if (!deps.cockpit.executor.runCommand) throw new HttpError(409, '当前执行器不支持原生命令');
+      // 派发前先快照会话状态，避免写入 inbox 后 session.state 变为 running 而误判介入分类
+      const preAgent = deps.cockpit.agents.find(candidate => candidate.id === (stage.agentId ?? item.requestedAgents?.develop));
+      const preSession = sessionForWorkItem(deps.cockpit, item, stage);
+      const prePendingApproval = preSession.approvals.some(request => request.status === 'pending');
+      const preCategory = ['question', 'waiting'].includes(preSession.state) || prePendingApproval ? 'called' as const : 'proactive' as const;
+      const preSubtype = prePendingApproval ? 'tool_approval_followup' : preSession.state === 'question' ? 'answer_question'
+        : preSession.state === 'waiting' ? 'answer_unspecified' : preSession.state === 'review' ? 'rework' : 'running_input';
+      try {
+        const result = await deps.cockpit.executor.runCommand(stage, parsed.data.name, parsed.data.args, ADMIN_ACTOR);
+        if (!result.isMaintenanceCommand) {
+          const cmdBody = parsed.data.args ? `/${parsed.data.name} ${parsed.data.args}` : `/${parsed.data.name}`;
+          store.recordStageInput(stage, result.seq, cmdBody, ADMIN_ACTOR, {
+            sourceKey: `input:${stage.id}:${stage.attempts}:${result.seq}`,
+            projectId: item.projectId, workItemId: item.id, stageId: stage.id, attempt: stage.attempts,
+            agentId: stage.agentId ?? preAgent?.id, category: preCategory, subtype: preSubtype,
+            permissionMode: preSession.permissionMode, actor: ADMIN_ACTOR,
+          });
+        }
+        return send(res, 202, result);
+      } catch (error) {
+        const message = (error as Error).message;
+        throw new HttpError(/暂不支持原生命令/.test(message) ? 400 : 409, message);
+      }
     }
     // 直接接管 / 打断这一步 / 交还（PC-07 第二片）：接管期间总管只旁观，交还前核对基线
     const stageControl = /^\/api\/v1\/stages\/([^/]+)\/(takeover|interrupt|handback)$/.exec(path);
@@ -1304,14 +1484,24 @@ export function createTaskCenterHandler(deps: TaskCenterApiDeps): RequestListene
           throw new HttpError(400, parsed.error.issues.map(issue => `${issue.path.join('.')}: ${issue.message}`).join('；'));
         }
         if (!projectIds.has(parsed.data.projectId)) throw new HttpError(400, `项目未配置: ${parsed.data.projectId}`);
-        const { agents: requestedAgents, attachments: attachmentIds, ...input } = parsed.data;
+        const { agents: requestedAgents, attachments: attachmentIds, skills: requestedSkills, ...input } = parsed.data;
         if (attachmentIds?.length && input.template !== 'session') throw new HttpError(400, '附件只适用于本机驾驶舱会话');
+        if (requestedSkills?.length && input.template !== 'session') throw new HttpError(400, '显式 Skill 调用只适用于本机驾驶舱会话');
         const attachments = resolveAttachments(deps.attachments, attachmentIds);
+        let validatedSkills: SkillRef[] = [];
         if (input.template === 'session') {
           if (!deps.cockpit || input.projectId !== deps.cockpit.projectId) throw new HttpError(400, '会话模板需要本机驾驶舱项目');
           if (input.machineId) throw new HttpError(400, '驾驶舱会话在本机执行，不绑定远端机器');
           if (!deps.cockpit.agents.some(agent => agent.id === requestedAgents?.develop)) throw new HttpError(400, '请选择已接入驾驶舱的 Agent');
           const selectedAgent = deps.cockpit.agents.find(agent => agent.id === requestedAgents?.develop)!;
+          if (requestedSkills?.length && deps.cockpit.skillCatalog && isSessionModelEngine(selectedAgent.engine)) {
+            const project = deps.projects.find(p => p.id === input.projectId);
+            validatedSkills = deps.cockpit.skillCatalog.resolveAllowedSkills({
+              engine: selectedAgent.engine,
+              requested: requestedSkills,
+              project,
+            });
+          }
           try {
             input.permissionMode = normalizePermissionMode(selectedAgent.engine, input.permissionMode ?? selectedAgent.permissionMode ?? 'auto');
             if (input.model !== undefined) {
@@ -1342,7 +1532,12 @@ export function createTaskCenterHandler(deps: TaskCenterApiDeps): RequestListene
           const reason = deps.controls.requestedAgentsReason(input.projectId, requestedAgents);
           if (reason) throw new HttpError(400, reason);
         }
-        return send(res, 201, workItemView(store.createWorkItem({ ...input, ...(requestedAgents ? { requestedAgents } : {}), ...(attachments.length ? { attachments } : {}) }).id));
+        return send(res, 201, workItemView(store.createWorkItem({
+          ...input,
+          ...(requestedAgents ? { requestedAgents } : {}),
+          ...(attachments.length ? { attachments } : {}),
+          ...(validatedSkills.length ? { skills: validatedSkills } : {}),
+        }).id));
       }
       throw new HttpError(405, '不支持的请求方法');
     }

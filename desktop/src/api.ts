@@ -56,8 +56,33 @@ export class CoreClient {
   /** 执行中的 Agent 在做什么（大厅 L6 的第一步：旁观） */
   stageActivity(stageId:string,attempt?:number): Promise<import('./types.js').StageActivity> { return this.request(`/api/v1/stages/${encodeURIComponent(stageId)}/activity${attempt?`?attempt=${attempt}`:''}`); }
   /** 给执行中的 Agent 补充一条消息（PC-07 第一片）；不能补充时核心以 409 说明原因 */
-  /** 给会话发消息；attachments 为已上传附件的 id（只适用于本机驾驶舱会话） */
-  sendStageInput(stageId:string,body:string,attachments:string[]=[]): Promise<{seq:number}> { return this.request(`/api/v1/stages/${encodeURIComponent(stageId)}/input`,{method:'POST',body:JSON.stringify(attachments.length?{body,attachments}:{body})}); }
+  /** 给会话发消息；attachments 为已上传附件的 id，skills 为显式引用的 Skill（只适用于本机驾驶舱会话） */
+  sendStageInput(
+    stageId: string,
+    body: string,
+    attachments: string[] = [],
+    skills: Array<{ name: string; path?: string }> = [],
+  ): Promise<{ seq: number }> {
+    return this.request(`/api/v1/stages/${encodeURIComponent(stageId)}/input`, {
+      method: 'POST',
+      body: JSON.stringify({
+        body,
+        ...(attachments.length ? { attachments } : {}),
+        ...(skills.length ? { skills } : {}),
+      }),
+    });
+  }
+  runStageCommand(
+    stageId: string,
+    attempt: number,
+    name: string,
+    args?: string,
+  ): Promise<{ accepted: boolean; seq: number; isMaintenanceCommand: boolean; event?: import('./cockpit.js').SessionSystemEvent }> {
+    return this.request(`/api/v1/stages/${encodeURIComponent(stageId)}/command?attempt=${attempt}`, {
+      method: 'POST',
+      body: JSON.stringify({ name, ...(args ? { args } : {}) }),
+    });
+  }
   /** 上传一个附件：请求体是文件原始字节，文件名经 X-Attachment-Name（URI 编码）传 */
   uploadAttachment(file: Blob, name: string): Promise<import('./cockpit.js').SessionAttachment> {
     return this.request('/api/v1/attachments', { method: 'POST', body: file,
@@ -116,6 +141,33 @@ export class CoreClient {
   }
   refreshCockpitEngines(engine?: 'claude-code' | 'codex' | 'agy'): Promise<{ engines: import('./cockpit.js').CockpitEngineStatus[] }> {
     return this.request('/api/v1/cockpit/engines/refresh', { method: 'POST', body: JSON.stringify(engine ? { engine } : {}) });
+  }
+  cockpitSkills(projectId?: string, stageId?: string): Promise<import('./cockpit.js').CockpitSkillsSnapshot> {
+    const query = new URLSearchParams();
+    if (projectId) query.set('projectId', projectId);
+    if (stageId) query.set('stageId', stageId);
+    return this.request(`/api/v1/cockpit/skills${query.size ? `?${query}` : ''}`);
+  }
+  refreshCockpitSkills(engine?: 'claude-code' | 'codex' | 'agy', projectId?: string): Promise<import('./cockpit.js').CockpitSkillsSnapshot> {
+    return this.request('/api/v1/cockpit/skills/refresh', {
+      method: 'POST',
+      body: JSON.stringify({ ...(engine ? { engine } : {}), ...(projectId ? { projectId } : {}) }),
+    });
+  }
+  cockpitSkillContent(skillId: string, file?: string, projectId?: string, stageId?: string): Promise<import('./cockpit.js').SkillContentResult> {
+    const query = new URLSearchParams({ skillId });
+    if (file) query.set('file', file);
+    if (projectId) query.set('projectId', projectId);
+    if (stageId) query.set('stageId', stageId);
+    return this.request(`/api/v1/cockpit/skills/content?${query}`);
+  }
+  toggleCockpitSkill(input: { engine: 'claude-code' | 'codex' | 'agy'; skillId: string; enabled: boolean; projectId?: string; stageId?: string }): Promise<import('./cockpit.js').SkillToggleResult> {
+    return this.request('/api/v1/cockpit/skills/toggle', { method: 'POST', body: JSON.stringify(input) });
+  }
+  cockpitSlashCatalog(params: { agentId: string; scope: 'new' | 'session'; stageId?: string }): Promise<import('./cockpit.js').CockpitSlashCatalog> {
+    const query = new URLSearchParams({ agentId: params.agentId, scope: params.scope });
+    if (params.stageId) query.set('stageId', params.stageId);
+    return this.request(`/api/v1/cockpit/slash-catalog?${query}`);
   }
   sessionHistory(stageId: string, attempt: number, beforeRound: number, limit = 10): Promise<import('./cockpit.js').SessionHistoryPage> {
     const query = new URLSearchParams({ attempt: String(attempt), beforeRound: String(beforeRound), limit: String(limit) });
