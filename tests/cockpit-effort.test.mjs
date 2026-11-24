@@ -341,7 +341,7 @@ test('3-engine reasoning effort: Claude (--effort + apply_flag_settings), Codex 
   assert.equal(snap.todayInterventions.proactive, 0);
 });
 
-test('cockpit DOM: slim 2-line header, dual-pill compose bar, and effort slider popover with model fallback & reset', async t => {
+test('cockpit DOM: slim 2-line header, unified model+effort ghost trigger, drill-down popover with model fallback & reset', async t => {
   const dom = new JSDOM('<div id="app"></div>', { url: 'http://cockpit-effort.invalid/' });
   const originals = new Map(['window', 'document', 'FormData', 'AbortController', 'fetch'].map(key => [key, globalThis[key]]));
   Object.assign(globalThis, { window: dom.window, document: dom.window.document, FormData: dom.window.FormData, AbortController: dom.window.AbortController });
@@ -411,40 +411,55 @@ test('cockpit DOM: slim 2-line header, dual-pill compose bar, and effort slider 
   await app.start();
   await until(() => !document.querySelector('[data-session-new] button[type="submit"]').disabled);
 
-  // Open new-session effort slider, pick max
-  document.querySelector('[data-effort-toggle="new"]').click();
+  // Single unified model+effort trigger in new-session ghost toolbar (no separate effort pill, no verbose prefixes)
+  assert.equal(document.querySelector('[data-effort-toggle="new"]'), null, 'effort must be fused into the model trigger');
+  const newTrigger = document.querySelector('[data-model-toggle="new"]');
+  assert.ok(newTrigger);
+  assert.equal(newTrigger.querySelector('.cockpit-me-pill-model').textContent, 'Opus');
+  assert.equal(newTrigger.querySelector('[data-effort-pill-text]').textContent, 'high');
+  assert.doesNotMatch(document.querySelector('[data-session-new] .cockpit-composer-controls').textContent, /Agent|权限|模型/);
+
+  // Open unified popover -> defaults to effort slider view; pick max
+  newTrigger.click();
+  assert.equal(document.querySelector('[data-me-popover="new"]').hidden, false);
+  assert.equal(document.querySelector('[data-me-popover="new"]').dataset.meView, 'effort');
   assert.equal(document.querySelector('[data-effort-popover="new"]').hidden, false);
   document.querySelector('[data-effort-popover="new"] [data-effort-pick="max"]').click();
-  assert.equal(document.querySelector('[data-effort-toggle="new"] .cockpit-effort-pill-text').textContent, 'max');
+  assert.equal(document.querySelector('[data-model-toggle="new"] [data-effort-pill-text]').textContent, 'max');
+  assert.equal(document.querySelector('[data-effort-popover="new"] [data-effort-current]').textContent, 'max');
 
-  // Switch model to haiku via Codex-style popover (also closes effort popover via mutual exclusion)
-  document.querySelector('[data-model-toggle="new"]').click();
+  // Drill down to model list from the top model card inside the same popover -> pick haiku -> returns to effort view with fallback notice
+  document.querySelector('[data-me-open-models="new"]').click();
+  assert.equal(document.querySelector('[data-me-popover="new"]').dataset.meView, 'models');
   assert.equal(document.querySelector('[data-model-popover="new"]').hidden, false);
-  assert.equal(document.querySelector('[data-effort-popover="new"]').hidden, true, 'opening model popover closes effort popover');
   document.querySelector('[data-model-popover="new"] [data-model-pick="haiku"]').click();
-  assert.equal(document.querySelector('[data-model-popover="new"]').hidden, true);
-  assert.equal(document.querySelector('[data-effort-toggle="new"] .cockpit-effort-pill-text').textContent, 'medium');
-  document.querySelector('[data-effort-toggle="new"]').click();
+  assert.equal(document.querySelector('[data-me-popover="new"]').hidden, false, 'selecting model with efforts returns to slider view');
+  assert.equal(document.querySelector('[data-me-popover="new"]').dataset.meView, 'effort');
+  assert.equal(document.querySelector('[data-model-toggle="new"] .cockpit-me-pill-model').textContent, 'Haiku');
+  assert.equal(document.querySelector('[data-model-toggle="new"] [data-effort-pill-text]').textContent, 'medium');
   assert.match(document.querySelector('[data-effort-popover="new"]').textContent, /已回落至默认 medium/);
 
-  // Switch back to default, select xhigh, and submit
-  document.querySelector('[data-model-toggle="new"]').click();
+  // Switch back to default via drill-down, select xhigh, and submit
+  document.querySelector('[data-me-open-models="new"]').click();
   document.querySelector('[data-model-popover="new"] [data-model-pick="default"]').click();
-  document.querySelector('[data-effort-toggle="new"]').click();
+  assert.equal(document.querySelector('[data-me-popover="new"]').dataset.meView, 'effort');
   document.querySelector('[data-effort-popover="new"] [data-effort-pick="xhigh"]').click();
   document.querySelector('[name="goal"]').value = '用 xhigh 跑一轮';
   document.querySelector('[data-session-new]').dispatchEvent(new dom.window.Event('submit', { bubbles: true, cancelable: true }));
   await until(() => document.querySelector('[data-session-compose]'));
   assert.equal(calls[0].body.effort, 'xhigh');
 
-  // Verify slim 2-line header has no mode/model/effort controls
+  // Verify slim 2-line header has no mode/model/effort controls, and reply bar has one unified trigger without prefix clutter
   assert.equal(document.querySelector('.session-meta [data-session-mode]'), null);
   assert.equal(document.querySelector('.session-meta [data-session-model]'), null);
-  assert.equal(document.querySelector('.session-meta [data-effort-toggle]'), null);
+  assert.equal(document.querySelector('[data-effort-toggle="session"]'), null);
+  assert.doesNotMatch(document.querySelector('[data-session-compose-controls]').textContent, /权限|模型/);
   assert.match(document.querySelector('.session-meta').textContent, /agent-os\/eff/);
 
-  // In-session effort slider: continuous pointer drag tracks sub-stop progress and commits ONCE on pointerup
-  document.querySelector('[data-effort-toggle="session"]').click();
+  // In-session unified popover: opens to effort slider; continuous pointer drag tracks sub-stop progress and commits ONCE on pointerup
+  document.querySelector('[data-model-toggle="session"]').click();
+  assert.equal(document.querySelector('[data-me-popover="session"]').hidden, false);
+  assert.equal(document.querySelector('[data-me-popover="session"]').dataset.meView, 'effort');
   assert.equal(document.querySelector('[data-effort-popover="session"]').hidden, false);
   const track = document.querySelector('[data-effort-track="session"]');
   track.getBoundingClientRect = () => ({ left: 100, right: 330, width: 230, top: 0, bottom: 30, height: 30, x: 100, y: 0, toJSON: () => ({}) });
@@ -462,15 +477,21 @@ test('cockpit DOM: slim 2-line header, dual-pill compose bar, and effort slider 
   assert.equal(track.style.getPropertyValue('--effort-p'), '0.0000');
   await until(() => calls.filter(c => c.path.endsWith('/effort')).length === effortCallsBefore + 1);
   assert.equal(calls.at(-1).body.effort, 'low');
-  assert.equal(document.querySelector('[data-effort-toggle="session"] .cockpit-effort-pill-text').textContent, 'low');
+  assert.equal(document.querySelector('[data-model-toggle="session"] [data-effort-pill-text]').textContent, 'low');
+
+  // Drill into models and return back via ‹ button
+  document.querySelector('[data-me-open-models="session"]').click();
+  assert.equal(document.querySelector('[data-me-popover="session"]').dataset.meView, 'models');
+  document.querySelector('[data-me-back-effort="session"]').click();
+  assert.equal(document.querySelector('[data-me-popover="session"]').dataset.meView, 'effort');
 
   document.querySelector('[data-effort-reset="session"]').click();
   await until(() => calls.some(c => c.path.endsWith('/effort') && c.body.effort === 'default'));
-  await until(() => document.querySelector('[data-effort-toggle="session"] .cockpit-effort-pill-text').textContent === 'high');
+  await until(() => document.querySelector('[data-model-toggle="session"] [data-effort-pill-text]').textContent === 'high');
 
-  // Escape closes effort popover
+  // Escape closes unified popover
   document.dispatchEvent(new dom.window.KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
-  assert.equal(document.querySelector('[data-effort-popover="session"]').hidden, true);
+  assert.equal(document.querySelector('[data-me-popover="session"]').hidden, true);
 });
 
 test('interrupted session allows switching model, effort, and permission mode before resuming, while accepted locks controls', async t => {
@@ -774,24 +795,29 @@ test('Cockpit DOM: interrupted session enables controls and places input-note in
 
   const modelBtn = document.querySelector('[data-session-model]');
   const modeSelect = document.querySelector('[data-session-mode]');
-  const effortBtn = document.querySelector('[data-effort-toggle="session"]');
+  assert.equal(document.querySelector('[data-effort-toggle="session"]'), null);
   assert.equal(modelBtn.disabled, false);
   assert.equal(modeSelect.disabled, false);
-  assert.equal(effortBtn.disabled, false);
   assert.equal(modelBtn.classList.contains('is-disabled'), false);
+  assert.equal(modelBtn.querySelector('.cockpit-me-pill-model').textContent, 'Gemini 4 Neon');
+  assert.equal(modelBtn.querySelector('[data-effort-pill-text]').textContent, 'high');
 
   // [data-input-note] must live inside .session-compose-foot, NOT inside .session-actions
   const inputNote = document.querySelector('[data-input-note]');
   assert.ok(inputNote.closest('.session-compose-foot'));
   assert.equal(inputNote.closest('.session-actions'), null);
 
-  // Switch model on interrupted session via Codex-style model popover (and verify duplicate Orchestrator (Argon) label is deduplicated)
+  // Switch model on interrupted session via unified popover drill-down (and verify duplicate Orchestrator (Argon) label is deduplicated)
   modelBtn.click();
+  assert.equal(document.querySelector('[data-me-popover="session"]').hidden, false);
+  assert.equal(document.querySelector('[data-me-popover="session"]').dataset.meView, 'effort');
+  document.querySelector('[data-me-open-models="session"]').click();
   assert.equal(document.querySelector('[data-model-popover="session"]').hidden, false);
   const argonOptions = [...document.querySelectorAll('[data-model-popover="session"] [data-model-pick]')].filter(el => el.textContent.includes('Orchestrator (Argon)'));
   assert.equal(argonOptions.length, 1, 'duplicate runtime vs catalog label should be deduplicated');
   document.querySelector('[data-model-popover="session"] [data-model-pick="claude-sonnet-4-6"]').click();
   await until(() => calls.some(c => c.path.endsWith('/model') && c.body.model === 'claude-sonnet-4-6'));
+  assert.equal(document.querySelector('[data-me-popover="session"]').dataset.meView, 'effort');
 
   // Select accepted session -> model trigger is disabled with .is-disabled + tooltip
   const acceptedToggle = document.querySelector('[data-ended-drawer] summary');
