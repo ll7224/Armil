@@ -7,7 +7,7 @@ import { deleteToken, rememberTheme, savedTheme } from '../credentials.js';
 import { LiveBoard, type ConnectionState } from '../live-board.js';
 import { CockpitNotificationTracker, sendCockpitNotification, shouldSuppressCockpitNotification } from '../notifications.js';
 import { desktopSessionTerminal, type SessionTerminal, type TerminalSession } from '../session-terminal.js';
-import { coercePermissionMode, defaultPermissionModeForEngine, effectiveAgentModels, engineLabel, formatEngineSummaryLine, formatQuotaReset, formatSessionModelHint, groupSessionSteps, isArchivedSession, isValidSessionModelDraft, permissionModeLabel, permissionModesForEngine, resolveModelEffortMeta, sessionDuration, sessionGroups, sessionLabel, sessionModelOptions, shortModelLabel, type CockpitAgent, type CockpitEngineStatus, type CockpitItem, type CockpitSnapshot, type InterventionCategory, type LocalDiffResponse, type ResolvedEffortMeta, type SessionDeletePreview, type SessionInput, type SessionModelOption, type SessionRound, type SessionStep, type WorktreeFile } from '../cockpit.js';
+import { coercePermissionMode, defaultPermissionModeForEngine, effectiveAgentModels, engineLabel, formatEngineSummaryLine, formatQuotaReset, formatSessionModelHint, groupSessionSteps, isArchivedSession, isValidSessionModelDraft, permissionModeLabel, permissionModes, permissionModesForEngine, resolveModelEffortMeta, sessionDuration, sessionGroups, sessionLabel, sessionModelOptions, shortModelLabel, type CockpitAgent, type CockpitEngineStatus, type CockpitItem, type CockpitSnapshot, type InterventionCategory, type LocalDiffResponse, type ResolvedEffortMeta, type SessionDeletePreview, type SessionInput, type SessionModelOption, type SessionRound, type SessionStep, type WorktreeFile } from '../cockpit.js';
 import { callsign, esc, since } from './dom.js';
 import { ComposerAttachments, composerAttachmentsHtml, inputAttachmentsHtml, transferFiles } from '../attachments.js';
 import { classifyHref, fileSizeLabel, linkifyText, looksLikeFilePath, parseFileRef, pathCrumbs, resolveRelativePath, splitUrlTail, stepFilePaths, type FileRef } from '../links.js';
@@ -30,6 +30,20 @@ const RAIL_ICONS = {
   archive: '<svg viewBox="0 0 16 16" width="14" height="14" fill="none" aria-hidden="true"><rect x="2" y="2.8" width="12" height="3" rx="1" stroke="currentColor" stroke-width="1.3"/><path d="M3.2 5.8v6.4A1.2 1.2 0 0 0 4.4 13.4h7.2a1.2 1.2 0 0 0 1.2-1.2V5.8M6.4 8.8h3.2" stroke="currentColor" stroke-width="1.3" stroke-linecap="round" stroke-linejoin="round"/></svg>',
   unarchive: '<svg viewBox="0 0 16 16" width="14" height="14" fill="none" aria-hidden="true"><rect x="2" y="2.8" width="12" height="3" rx="1" stroke="currentColor" stroke-width="1.3"/><path d="M3.2 5.8v6.4A1.2 1.2 0 0 0 4.4 13.4h7.2a1.2 1.2 0 0 0 1.2-1.2V5.8M8 11.4V7.8m0 0-1.6 1.6M8 7.8l1.6 1.6" stroke="currentColor" stroke-width="1.3" stroke-linecap="round" stroke-linejoin="round"/></svg>',
   trash: '<svg viewBox="0 0 16 16" width="14" height="14" fill="none" aria-hidden="true"><path d="M2.8 4.4h10.4M6 4.4V3.2a1 1 0 0 1 1-1h2a1 1 0 0 1 1 1v1.2m-5.6 0 .5 8a1.2 1.2 0 0 0 1.2 1.1h3.8a1.2 1.2 0 0 0 1.2-1.1l.5-8M6.6 7v4.2M9.4 7v4.2" stroke="currentColor" stroke-width="1.3" stroke-linecap="round" stroke-linejoin="round"/></svg>',
+};
+const PERMISSION_DETAILS = {
+  default: {
+    description: '由你逐项批准需要授权的操作',
+    icon: '<svg viewBox="0 0 20 20" width="20" height="20" fill="none" aria-hidden="true"><path d="M6.5 10V5.5a1.25 1.25 0 0 1 2.5 0V10m0-4.5V3.8a1.25 1.25 0 0 1 2.5 0V10m0-4.5a1.25 1.25 0 0 1 2.5 0v5m0-2.7a1.25 1.25 0 0 1 2.5 0v4.4a5.6 5.6 0 0 1-10.4 2.9l-2.6-4.3a1.3 1.3 0 0 1 2.1-1.5l.9 1.2Z" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"/></svg>',
+  },
+  auto: {
+    description: '自动判断操作风险，必要时请求批准',
+    icon: '<svg viewBox="0 0 20 20" width="20" height="20" fill="none" aria-hidden="true"><path d="m10 2.5 6.5 2.8v4.3c0 3.8-2.6 6.3-6.5 7.9-3.9-1.6-6.5-4.1-6.5-7.9V5.3L10 2.5Z" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round"/><path d="m7 10 2 2 4-4" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/></svg>',
+  },
+  bypassPermissions: {
+    description: '不再请求批准，允许访问本机文件和网络',
+    icon: '<svg viewBox="0 0 20 20" width="20" height="20" fill="none" aria-hidden="true"><path d="m10 2.5 6.5 2.8v4.3c0 3.8-2.6 6.3-6.5 7.9-3.9-1.6-6.5-4.1-6.5-7.9V5.3L10 2.5Z" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round"/><path d="M10 6.5v4.2" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/><circle cx="10" cy="13.4" r=".9" fill="currentColor"/></svg>',
+  },
 };
 hljs.registerLanguage('diff', diffLanguage);
 
@@ -247,6 +261,7 @@ export class CockpitApp {
   private newCustomModelDraft = '';
   private headerCustomModel: { workItemId: string; open: boolean; draft: string } = { workItemId: '', open: false, draft: '' };
   private modelEffortPopover: { scope: 'new' | 'session'; view: 'effort' | 'models' } | null = null;
+  private permissionPopover: 'new' | 'session' | null = null;
   private effortFallbackNotice = '';
   private effortDrag: {
     scope: 'new' | 'session';
@@ -418,6 +433,7 @@ export class CockpitApp {
     this.selected = id; this.logKey = ''; this.formKey = ''; this.focusedQuestion = ''; this.error = ''; this.file = undefined; this.fileRequest++;
     this.headerCustomModel = { workItemId: id ?? '', open: false, draft: '' };
     this.modelEffortPopover = null;
+    this.permissionPopover = null;
     this.effortFallbackNotice = '';
     this.cancelActiveEffortDrag();
     this.render();
@@ -488,6 +504,8 @@ export class CockpitApp {
 
   private render(): void {
     if (this.lifetime.signal.aborted) return;
+    if (this.permissionPopover && (!this.online || this.busy
+      || (this.permissionPopover === 'session' && (!this.current || !this.canEditSessionControls(this.current))))) this.permissionPopover = null;
     const status = this.root.querySelector<HTMLElement>('[data-cockpit-connection]');
     if (!status) return;
     status.className = `conn conn-${this.state.kind}`;
@@ -742,8 +760,49 @@ export class CockpitApp {
       agent?.allowCustomModel, agent?.models,
       this.headerCustomModel.open && this.headerCustomModel.workItemId === item.workItem.id,
       this.modelEffortPopover?.scope === 'session' ? this.modelEffortPopover.view : null,
+      this.permissionPopover === 'session',
       this.effortFallbackNotice, this.online, this.busy, item.stage.status, item.session.state,
     ]);
+  }
+
+  private renderPermissionControlHtml(scope: 'new' | 'session', engine: string, selected: ReturnType<typeof coercePermissionMode>, disabled: boolean): string {
+    const open = !disabled && this.permissionPopover === scope;
+    const nextTurn = scope === 'session' && engine === 'codex';
+    return `<span class="cockpit-picker-anchor cockpit-permission-anchor">${scope === 'new' ? `<input type="hidden" name="permissionMode" value="${selected}">` : ''}<button type="button" class="cockpit-ghost-btn${open ? ' is-open' : ''}${disabled ? ' is-disabled' : ''}" data-permission-toggle="${scope}"${scope === 'session' ? ' data-session-mode' : ''} data-permission-value="${selected}" aria-label="权限模式：${permissionModeLabel[selected]}" aria-haspopup="dialog" aria-expanded="${open}" aria-controls="cockpit-permission-${scope}" title="权限模式${nextTurn ? '（Codex 下一轮生效）' : ''}"${disabled ? ' disabled' : ''}>${permissionModeLabel[selected]}${this.selectChevron()}</button><div id="cockpit-permission-${scope}" class="cockpit-picker-popover cockpit-permission-popover" data-permission-popover="${scope}" role="dialog" aria-label="操作审批"${open ? '' : ' hidden'}><div class="cockpit-picker-head cockpit-permission-head"><span class="cockpit-picker-title">应如何批准操作？</span><span class="cockpit-picker-meta">${esc(engineLabel(engine))}</span></div><div class="cockpit-permission-list" role="listbox" aria-label="权限模式">${permissionModesForEngine(engine).map(mode => {
+      const active = mode === selected;
+      const { description, icon } = PERMISSION_DETAILS[mode];
+      return `<button type="button" class="cockpit-picker-option cockpit-permission-option${active ? ' is-selected' : ''}" role="option" aria-selected="${active}" tabindex="${active ? '0' : '-1'}" data-permission-pick="${mode}" data-permission-scope="${scope}"><span class="cockpit-permission-icon">${icon}</span><span class="cockpit-picker-option-main"><span class="cockpit-picker-option-label">${permissionModeLabel[mode]}</span><span class="cockpit-picker-option-sub">${description}</span></span><span class="cockpit-picker-check">${active ? RAIL_ICONS.check : ''}</span></button>`;
+    }).join('')}</div>${nextTurn ? '<p class="cockpit-permission-note">权限更改于下一轮生效</p>' : ''}</div></span>`;
+  }
+
+  private syncNewPermissionControl(): void {
+    const wrap = this.root.querySelector<HTMLElement>('[data-new-permission-wrap]');
+    if (!wrap) return;
+    const agent = this.data?.agents.find(candidate => candidate.id === this.newAgent);
+    const disabled = !this.online || this.busy || !this.data?.available || !this.data.agents.length;
+    const key = JSON.stringify([agent?.engine, this.newPermissionMode, this.permissionPopover === 'new', disabled]);
+    if (wrap.dataset.permissionKey === key) return;
+    wrap.dataset.permissionKey = key;
+    wrap.innerHTML = this.renderPermissionControlHtml('new', agent?.engine ?? 'claude-code', coercePermissionMode(this.newPermissionMode), disabled);
+    if (this.permissionPopover === 'new') this.positionPermissionPopover('new');
+  }
+
+  private positionPermissionPopover(scope: 'new' | 'session'): void {
+    const popover = this.root.querySelector<HTMLElement>(`[data-permission-popover="${scope}"]`);
+    const trigger = this.root.querySelector<HTMLElement>(`[data-permission-toggle="${scope}"]`);
+    if (!popover || popover.hidden || !trigger) return;
+    const bounds = trigger.getBoundingClientRect();
+    // 固定到视口，避免新建表单的滚动容器裁掉浮层；尺寸不受入场动画缩放影响。
+    popover.style.left = `${Math.max(12, Math.min(bounds.left, window.innerWidth - 12 - popover.offsetWidth))}px`;
+    popover.style.top = `${Math.max(12, Math.min(bounds.top - popover.offsetHeight - 8, window.innerHeight - 12 - popover.offsetHeight))}px`;
+  }
+
+  private closePermissionPopover(restoreFocus = false): void {
+    const scope = this.permissionPopover;
+    if (!scope) return;
+    this.permissionPopover = null;
+    this.render();
+    if (restoreFocus) this.root.querySelector<HTMLButtonElement>(`[data-permission-toggle="${scope}"]`)?.focus();
   }
 
   private positionModelEffortPopover(scope: 'new' | 'session'): void {
@@ -1020,10 +1079,9 @@ export class CockpitApp {
     if (!existingForm || (this.formKey !== key && !focusedInsideForm)) {
       this.formKey = key;
       const chevron = this.selectChevron();
-      const selectedMode = coercePermissionMode(this.newPermissionMode);
       content.innerHTML = `<div class="cockpit-new"><div class="cockpit-new-inner"><div class="cockpit-new-head"><h1>开始新会话</h1><p class="cockpit-new-intro">${this.data?.project ? `<span class="cockpit-project-pill">${esc(this.data.project.name)}</span><span>独立 worktree 运行，按轮读结果再验收</span>` : '独立 worktree 运行，按轮读结果再验收'}</p></div>
         ${this.data?.available === false ? `<p class="session-interrupted">${esc(this.data.reason)}</p><p class="setup-note">本机配置示例：<code>config/task-center.local.example.json</code></p>` : ''}
-        <form data-session-new><div class="cockpit-composer"><div class="composer-attachments-slot" data-composer-attachments="new"></div><label class="sr" for="cockpit-new-goal">目标</label><textarea id="cockpit-new-goal" name="goal" rows="4" maxlength="10000" placeholder="描述要做的改动、排查的问题，或粘贴报错与截图…">${esc(this.newGoal)}</textarea><div class="cockpit-composer-bar"><div class="cockpit-composer-controls">${ATTACH_CONTROL}<label class="cockpit-ghost-select" title="执行 Agent"><select name="agent" aria-label="Agent">${this.data?.agents.map(agent => `<option value="${esc(agent.id)}"${agent.id === this.newAgent ? ' selected' : ''}>${esc(agent.name)}</option>`).join('') ?? ''}</select>${chevron}</label><label class="cockpit-ghost-select" title="权限模式"><select name="permissionMode" aria-label="权限模式">${permissionModesForEngine(selectedAgent?.engine ?? 'claude-code').map(mode => `<option value="${mode}"${mode === selectedMode ? ' selected' : ''}>${permissionModeLabel[mode]}</option>`).join('')}</select>${chevron}</label><span class="cockpit-me-control" data-new-model-wrap>${this.renderNewModelEffortControl(selectedAgent, controlsDisabled)}</span></div><div class="cockpit-composer-submit"><span class="cockpit-kbd-hint">⌘Enter</span><button class="btn-ink cockpit-send-btn" type="submit">开始会话</button></div></div></div><p class="session-feedback" data-cockpit-feedback role="alert" hidden></p></form>
+        <form data-session-new><div class="cockpit-composer"><div class="composer-attachments-slot" data-composer-attachments="new"></div><label class="sr" for="cockpit-new-goal">目标</label><textarea id="cockpit-new-goal" name="goal" rows="4" maxlength="10000" placeholder="描述要做的改动、排查的问题，或粘贴报错与截图…">${esc(this.newGoal)}</textarea><div class="cockpit-composer-bar"><div class="cockpit-composer-controls">${ATTACH_CONTROL}<label class="cockpit-ghost-select" title="执行 Agent"><select name="agent" aria-label="Agent">${this.data?.agents.map(agent => `<option value="${esc(agent.id)}"${agent.id === this.newAgent ? ' selected' : ''}>${esc(agent.name)}</option>`).join('') ?? ''}</select>${chevron}</label><span class="cockpit-me-control" data-new-permission-wrap></span><span class="cockpit-me-control" data-new-model-wrap>${this.renderNewModelEffortControl(selectedAgent, controlsDisabled)}</span></div><div class="cockpit-composer-submit"><span class="cockpit-kbd-hint">⌘Enter</span><button class="btn-ink cockpit-send-btn" type="submit">开始会话</button></div></div></div><p class="session-feedback" data-cockpit-feedback role="alert" hidden></p></form>
         <div class="cockpit-engine-strip" data-new-engine-strip${this.renderNewEngineStripHtml(selectedAgent) ? '' : ' hidden'}>${this.renderNewEngineStripHtml(selectedAgent)}</div>
         <p class="cockpit-local-note">本机执行没有容器隔离，Agent 以你的身份运行。权限模式可在会话中随时切换，只在你信任的仓库里使用。</p></div></div>`;
     } else if (this.formKey !== key) {
@@ -1032,6 +1090,7 @@ export class CockpitApp {
     } else {
       this.syncNewModelControl();
     }
+    this.syncNewPermissionControl();
     this.syncNewEngineStrip();
     for (const button of content.querySelectorAll<HTMLButtonElement>('[data-session-new] button')) {
       if (button.dataset.effortIsDefault === 'true') {
@@ -1091,13 +1150,13 @@ export class CockpitApp {
       const prevModelScroll = controlsEl.querySelector<HTMLElement>('[data-model-list="session"]')?.scrollTop ?? 0;
       controlsEl.dataset.controlsKey = composeControlsKey;
       const canEditControls = this.canEditSessionControls(item);
-      const modeDisabled = canEditControls ? '' : ' disabled';
-      const modePill = `<label class="cockpit-ghost-select${canEditControls ? '' : ' is-disabled'}" title="权限模式${engine === 'codex' ? '（Codex 下一轮生效）' : ''}"><select data-session-mode aria-label="权限模式"${modeDisabled}>${permissionModesForEngine(engine).map(mode => `<option value="${mode}"${mode === currentPermissionMode ? ' selected' : ''}>${permissionModeLabel[mode]}</option>`).join('')}</select>${this.selectChevron()}</label>`;
+      const modePill = this.renderPermissionControlHtml('session', engine, currentPermissionMode, !canEditControls);
       const modelEffortPill = this.renderSessionModelEffortControl(item, agent, engine);
       controlsEl.innerHTML = `${ATTACH_CONTROL}${modePill}${modelEffortPill}`;
       const nextModelList = controlsEl.querySelector<HTMLElement>('[data-model-list="session"]');
       if (nextModelList && prevModelScroll > 0) nextModelList.scrollTop = prevModelScroll;
       if (this.modelEffortPopover?.scope === 'session') this.positionModelEffortPopover('session');
+      if (this.permissionPopover === 'session') this.positionPermissionPopover('session');
     }
     const hintsEl = content.querySelector<HTMLElement>('[data-session-compose-hints]')!;
     const modelHint = formatSessionModelHint(session.model);
@@ -1747,6 +1806,7 @@ export class CockpitApp {
         this.newCustomModelOpen = false;
         this.headerCustomModel.open = false;
       }
+      this.closePermissionPopover();
       const workItemId = button.dataset.session!;
       this.contextMenu = { workItemId, x: event.clientX, y: event.clientY };
       this.syncContextTargetHighlight();
@@ -1756,6 +1816,9 @@ export class CockpitApp {
     this.root.addEventListener('click', event => {
       const suppressOutsideEffortClose = this.suppressNextClick;
       this.suppressNextClick = false;
+      // 关闭其他浮层会重画控件（包括 SVG）；先保留本次真正点击的入口。
+      const target = (event.target as Element).closest<HTMLElement>('button');
+      const anchor = (event.target as Element).closest?.<HTMLAnchorElement>('a[href], a[data-link-kind]');
       const dialog = event.target as HTMLElement;
       if (dialog.matches?.('dialog[data-attachment-viewer]')) { (dialog as HTMLDialogElement).close(); return; }
       if (dialog.matches?.('dialog[data-session-confirm]')) { if (!this.busy) this.closeConfirmDialog(); return; }
@@ -1772,10 +1835,43 @@ export class CockpitApp {
         this.headerCustomModel.open = false;
         this.render();
       }
-      const anchor = (event.target as Element).closest?.<HTMLAnchorElement>('a[href], a[data-link-kind]');
+      if (this.permissionPopover && !(event.target as Element).closest?.('.cockpit-permission-anchor')) this.closePermissionPopover();
       if (anchor && !anchor.hasAttribute('download')) { event.preventDefault(); this.openLink(anchor); return; }
-      const target = (event.target as Element).closest<HTMLElement>('button');
-      if (!target) return;
+      if (!target || target.hasAttribute('disabled')) return;
+      if (target.dataset.permissionToggle) {
+        const scope = target.dataset.permissionToggle as 'new' | 'session';
+        const opening = this.permissionPopover !== scope;
+        this.permissionPopover = opening ? scope : null;
+        this.modelEffortPopover = null;
+        this.newCustomModelOpen = false;
+        this.headerCustomModel.open = false;
+        this.railPopover = null;
+        this.render();
+        if (opening) {
+          this.positionPermissionPopover(scope);
+          this.root.querySelector<HTMLButtonElement>(`[data-permission-popover="${scope}"] [aria-selected="true"]`)?.focus({ preventScroll: true });
+        } else this.root.querySelector<HTMLButtonElement>(`[data-permission-toggle="${scope}"]`)?.focus();
+        return;
+      }
+      if (target.dataset.permissionPick && target.dataset.permissionScope) {
+        const scope = target.dataset.permissionScope as 'new' | 'session';
+        const mode = permissionModes.find(value => value === target.dataset.permissionPick);
+        if (!mode || !this.online || this.busy) return;
+        this.permissionPopover = null;
+        if (scope === 'new') {
+          this.newPermissionMode = mode;
+          this.syncNewPermissionControl();
+          this.root.querySelector<HTMLButtonElement>('[data-permission-toggle="new"]')?.focus();
+        } else if (this.current && this.canEditSessionControls(this.current)) {
+          const item = this.current;
+          const restoreFocus = () => {
+            if (this.selected === item.workItem.id) this.root.querySelector<HTMLButtonElement>('[data-permission-toggle="session"]')?.focus();
+          };
+          if (mode === coercePermissionMode(item.session.permissionMode)) { this.render(); restoreFocus(); }
+          else void this.action(async () => { await this.client.setSessionPermissionMode(item.stage.id, item.stage.attempts, mode); }).then(restoreFocus);
+        }
+        return;
+      }
       if (target.dataset.modelToggle) {
         const next = target.dataset.modelToggle as 'new' | 'session';
         const opening = this.modelEffortPopover?.scope !== next;
@@ -2019,18 +2115,11 @@ export class CockpitApp {
         this.newCustomModelOpen = false;
         this.newCustomModelDraft = '';
         this.modelEffortPopover = null;
-        const mode = input.closest('form')?.querySelector<HTMLSelectElement>('select[name="permissionMode"]');
-        if (mode) {
-          const choices = permissionModesForEngine(agent?.engine ?? 'claude-code');
-          mode.innerHTML = choices.map(value => `<option value="${value}">${permissionModeLabel[value]}</option>`).join('');
-          mode.value = choices.includes(coercePermissionMode(this.newPermissionMode)) ? coercePermissionMode(this.newPermissionMode) : choices[0];
-          this.newPermissionMode = mode.value as typeof this.newPermissionMode;
-        }
+        this.permissionPopover = null;
+        this.syncNewPermissionControl();
         this.syncNewModelControl(true);
         this.syncNewEngineStrip();
       }
-      if (input.name === 'permissionMode' && input.closest('[data-session-new]')) this.newPermissionMode = input.value as typeof this.newPermissionMode;
-      if (input.hasAttribute('data-session-mode') && this.current) { const item = this.current; void this.action(async () => { await this.client.setSessionPermissionMode(item.stage.id, item.stage.attempts, input.value as import('../types.js').PermissionMode); }); }
       if (input.hasAttribute('data-intervention-category') && this.current) {
         const item = this.current; const id = Number(input.getAttribute('data-intervention-category')); const subtype = input.getAttribute('data-intervention-subtype') ?? 'manual_reclassification';
         void this.action(async () => { await this.client.correctCockpitIntervention(id, { category: input.value as InterventionCategory, subtype, reason: '在驾驶舱手动更正分类' }); });
@@ -2038,7 +2127,27 @@ export class CockpitApp {
     }, { signal });
     this.root.addEventListener('keydown', event => {
       const target = event.target as Element | null;
-      if (target?.matches('[data-new-model-input]')) {
+      if (target?.closest('.cockpit-permission-anchor')) {
+        const scope = target.closest<HTMLElement>('.cockpit-permission-anchor')!.querySelector<HTMLElement>('[data-permission-toggle]')!.dataset.permissionToggle as 'new' | 'session';
+        if (target.matches('[data-permission-toggle]') && (event.key === 'ArrowDown' || event.key === 'ArrowUp')) {
+          event.preventDefault(); event.stopPropagation();
+          (target as HTMLButtonElement).click();
+        } else if (target.closest('[data-permission-popover]')) {
+          if (event.key === 'Escape') { event.preventDefault(); event.stopPropagation(); this.closePermissionPopover(true); }
+          else if (event.key === 'Tab') { this.closePermissionPopover(true); }
+          else if (event.key === 'Enter' && (event.metaKey || event.ctrlKey)) { event.preventDefault(); event.stopPropagation(); }
+          else if (['ArrowDown', 'ArrowUp', 'Home', 'End'].includes(event.key)) {
+            event.preventDefault(); event.stopPropagation();
+            const items = [...this.root.querySelectorAll<HTMLButtonElement>(`[data-permission-popover="${scope}"] [data-permission-pick]`)];
+            const index = items.indexOf(target as HTMLButtonElement);
+            const next = event.key === 'Home' ? 0 : event.key === 'End' ? items.length - 1
+              : (index + (event.key === 'ArrowDown' ? 1 : -1) + items.length) % items.length;
+            for (const item of items) item.tabIndex = -1;
+            items[next].tabIndex = 0;
+            items[next].focus({ preventScroll: true });
+          }
+        }
+      } else if (target?.matches('[data-new-model-input]')) {
         if (event.key === 'Enter') { event.preventDefault(); event.stopPropagation(); this.confirmNewCustomModel(); }
         else if (event.key === 'Escape') { event.preventDefault(); event.stopPropagation(); this.cancelNewCustomModel(); }
       } else if (target?.matches('[data-session-model-input]')) {
@@ -2094,6 +2203,12 @@ export class CockpitApp {
     document.addEventListener('pointermove', event => { this.moveEffortDrag(event); }, { signal });
     document.addEventListener('pointerup', event => { this.endEffortDrag(event, false); }, { signal });
     document.addEventListener('pointercancel', event => { this.endEffortDrag(event, true); }, { signal });
+    window.addEventListener('resize', () => {
+      if (this.permissionPopover) this.positionPermissionPopover(this.permissionPopover);
+    }, { signal });
+    this.root.addEventListener('scroll', () => {
+      if (this.permissionPopover) this.positionPermissionPopover(this.permissionPopover);
+    }, { signal, capture: true, passive: true });
     this.root.addEventListener('submit', event => {
       event.preventDefault();
       const form = event.target as HTMLFormElement;
@@ -2167,6 +2282,7 @@ export class CockpitApp {
         }
       }
       if (event.key === 'Escape') {
+        if (this.permissionPopover) { this.closePermissionPopover(true); return; }
         if (this.contextMenu) {
           const id = this.contextMenu.workItemId;
           this.closeContextMenu();
