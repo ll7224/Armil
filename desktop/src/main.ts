@@ -12,9 +12,12 @@ import { App } from './ui/app.js';
 import { CockpitApp } from './ui/cockpit.js';
 import { renderConnect } from './ui/connect.js';
 import { CockpitNotificationTracker } from './notifications.js';
+import { installExternalLinks } from './native-open.js';
 import './cockpit.css';
 
 const root = document.querySelector<HTMLDivElement>('#app')!;
+// 工厂页、设置页等处的网页链接交给系统浏览器，不在 WebView 里导航走
+installExternalLinks(document);
 
 /** 深链接要打开的工作项：主界面还没就绪时先记下 */
 let pendingTask: string | undefined;

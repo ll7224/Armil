@@ -22,6 +22,7 @@ import { normalizeRequestedEffort, normalizeRequestedModel, validateSessionEffor
 import type { AgentConfig, AgentEngine, ProjectConfig } from './config.js';
 import type { SessionHandoffSource, StageTask, TakeoverSnapshot, TaskStore, WorkItem } from './store.js';
 import { AttachmentStore, inlineImages, publicAttachment, sizeLabel, withAttachmentNote, type AttachmentMeta } from './attachments.js';
+import { readWorktreeFile, readWorktreeImage, WorktreeFileError, type WorktreeFile } from './session-files.js';
 
 interface LocalRecord {
   engine: AgentEngine;
@@ -1350,6 +1351,20 @@ export class LocalStageExecutor implements StageExecutor {
     const current: LocalRoundDiffSummary = { attempt: stage.attempts, round: 0, base: record.base, ...currentTree,
       files: snapshots.diffFiles(record.worktree, record.base, currentTree.tree), recordedAt: new Date().toISOString() };
     return { rounds, current: this.diffPatch(record.worktree, current, 'total', file) };
+  }
+
+  /** 只读浏览会话 worktree 里的文件 / 目录 / 图片（偃师点回复里的路径时用）；越界与缺失见 `session-files.ts` */
+  file(stage: StageTask, path: string): WorktreeFile {
+    const record = this.record(stage);
+    if (!record || !existsSync(record.worktree)) throw new WorktreeFileError(404, '会话 worktree 尚未创建或已移除');
+    return readWorktreeFile(record.worktree, path);
+  }
+
+  /** 会话 worktree 里一张图片的原始字节，供偃师生成预览 */
+  fileImage(stage: StageTask, path: string): { path: string; mediaType: string; bytes: Buffer } {
+    const record = this.record(stage);
+    if (!record || !existsSync(record.worktree)) throw new WorktreeFileError(404, '会话 worktree 尚未创建或已移除');
+    return readWorktreeImage(record.worktree, path);
   }
 
   /** Freeze a completed round as a private commit; the source branch, index and files stay untouched. */
