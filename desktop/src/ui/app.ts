@@ -258,8 +258,13 @@ export class App {
   private onEvent(event: TaskEvent): void {
     // 进度图只重取变化的那一个任务，不拉全量
     const changed = event.type === 'work_item.created' || event.type === 'work_item.updated' ? event.payload.workItem.id
+      : event.type === 'work_item.deleted' ? event.payload.workItemId
       : event.type === 'stage_task.updated' ? event.payload.stageTask.workItemId
       : event.type === 'work_item.relation' ? event.payload.relation.targetWorkItemId : undefined;
+    if (event.type === 'work_item.deleted' && this.selection && 'id' in this.selection && this.selection.id === event.payload.workItemId) {
+      this.selection = undefined;
+      this.renderDesk();
+    }
     if (changed && this.progress) this.debounce(`progress:${changed}`, 300, () => void this.refreshProgressItem(changed));
     if (changed && this.selection?.kind === 'watch' && this.selection.id === changed) this.debounce('watch', 500, () => void this.loadActivity(changed));
     if (event.type === 'work_item.relation') {

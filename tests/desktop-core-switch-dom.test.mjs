@@ -47,7 +47,7 @@ test('switching cores from the factory or cockpit preserves both saved tokens; d
   await cockpit.start();
   assert.equal(root.querySelector('.cockpit-nav-empty p').textContent, '没有进行中的会话');
   assert.equal(root.querySelector('[data-ended-drawer]').open, false);
-  assert.equal(root.querySelector('.cockpit-group.is-ended .cockpit-group-empty').textContent, '验收后的会话留在这里');
+  assert.equal(root.querySelector('.cockpit-group.is-ended .cockpit-group-empty').textContent, '归档或验收后的会话留在这里');
   root.querySelector('[data-switch-core]').click();
   assert.deepEqual(switches, ['factory', 'cockpit']);
   assert.equal(await loadToken(oldCore), 'old-core-fixture');

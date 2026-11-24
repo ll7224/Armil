@@ -93,6 +93,34 @@ export interface Session {
   resume?: { available: boolean; reason?: string };
 }
 export interface CockpitItem { workItem: WorkItem; stage: StageTask; session: Session }
+export interface SessionArchiveResult { workItem: WorkItem; changed: boolean }
+export interface SessionDeletePreview {
+  workItemId: string;
+  title: string;
+  running: boolean;
+  liveProcess: boolean;
+  elsewhere: boolean;
+  externalProcess: boolean;
+  childHandoffs: number;
+  worktree?: {
+    path: string;
+    branch: string;
+    exists: boolean;
+    branchExists: boolean;
+    dirty: boolean;
+    dirtyFiles: number;
+    unmergedCommits: number;
+    hasChanges: boolean;
+    defaultRemove: boolean;
+    reason?: string;
+  };
+}
+export interface SessionDeleteResult {
+  deleted: boolean;
+  workItemId: string;
+  worktreeRemoved: boolean;
+  branchRemoved: boolean;
+}
 export type InterventionCategory = 'called' | 'proactive' | 'acceptance' | 'handoff' | 'escape';
 export interface InterventionCounts { called: number; proactive: number; acceptance: number; handoff: number; escape: number }
 export interface CockpitSnapshot {
@@ -284,21 +312,31 @@ export function shortModelLabel(options: readonly SessionModelOption[], selected
   return '默认';
 }
 
+export function isArchivedSession(item: CockpitItem): boolean {
+  return Boolean(item.workItem.archivedAt) || item.session.state === 'accepted';
+}
 export function sessionLabel(item: CockpitItem): string {
+  if (item.session.state === 'accepted') return '已验收';
+  if (item.workItem.archivedAt) return '已归档';
   const approval = item.session.approvals.find(request => request.status === 'pending');
   if (approval) return `想用 ${approval.tool}`;
   if (item.stage.status === 'ready') return '正在准备';
   return { running: '运行中', question: '问你', review: '待验收', waiting: '这一轮结束，等你', interrupted: '已中断', elsewhere: '在别处继续', accepted: '已验收' }[item.session.state];
 }
 export function sessionGroups(items: CockpitItem[]): Array<{ key: 'waiting' | 'running' | 'elsewhere' | 'ended'; title: string; items: CockpitItem[] }> {
-  const waiting = items.filter(item => !['accepted', 'elsewhere'].includes(item.session.state) && (item.session.state !== 'running' || item.session.approvals.some(request => request.status === 'pending')));
+  const active = items.filter(item => !isArchivedSession(item));
+  const waiting = active.filter(item => item.session.state !== 'elsewhere' && (item.session.state !== 'running' || item.session.approvals.some(request => request.status === 'pending')));
   const waitingIds = new Set(waiting.map(item => item.workItem.id));
   waiting.sort((a, b) => Date.parse(a.session.waitingSince ?? a.stage.updatedAt) - Date.parse(b.session.waitingSince ?? b.stage.updatedAt) || a.workItem.id.localeCompare(b.workItem.id));
+  const ended = items.filter(isArchivedSession).sort((a, b) =>
+    Date.parse(b.workItem.archivedAt ?? b.workItem.updatedAt) - Date.parse(a.workItem.archivedAt ?? a.workItem.updatedAt)
+    || Date.parse(b.workItem.updatedAt) - Date.parse(a.workItem.updatedAt)
+    || a.workItem.id.localeCompare(b.workItem.id));
   return [
     { key: 'waiting', title: '等我', items: waiting },
-    { key: 'running', title: '运行中', items: items.filter(item => item.session.state === 'running' && !waitingIds.has(item.workItem.id)) },
-    { key: 'elsewhere', title: '在别处', items: items.filter(item => item.session.state === 'elsewhere') },
-    { key: 'ended', title: '已结束', items: items.filter(item => item.session.state === 'accepted').sort((a, b) => Date.parse(b.workItem.updatedAt) - Date.parse(a.workItem.updatedAt)) },
+    { key: 'running', title: '运行中', items: active.filter(item => item.session.state === 'running' && !waitingIds.has(item.workItem.id)) },
+    { key: 'elsewhere', title: '在别处', items: active.filter(item => item.session.state === 'elsewhere') },
+    { key: 'ended', title: '已归档', items: ended },
   ];
 }
 export function sessionDuration(ms: number): string {

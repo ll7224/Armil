@@ -265,6 +265,7 @@ export type TaskEvent =
   | { seq:number; type:'project_plan.updated';payload:{plan:ProjectPlan} }
   | {seq:number;type:'project_suggestion.updated';payload:{suggestion:ProjectSuggestion}}
   | { seq: number; type: 'escalation.updated' | 'gate.updated' | 'artifact.updated' | 'candidate.updated' | 'intake.updated' | 'work_item.controlled' | 'work_item.archived' | 'stage_task.stale_result' | 'attempt.usage_alert' | 'setup.billing_changed'; payload: unknown }
+  | { seq: number; type: 'work_item.deleted'; payload: { workItemId: string; actor: string } }
   | { seq: number; type: 'work_item.instruction'; payload: { instruction: WorkItemInstruction } }
   | { seq: number; type: 'work_item.relation'; payload: { relation: WorkItemRelation } }
   | { seq: number; type: 'policy_action.updated'; payload: { action: PolicyAction } }

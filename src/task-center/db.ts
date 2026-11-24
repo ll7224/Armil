@@ -1371,6 +1371,8 @@ export const MIGRATIONS: ReadonlyArray<{ version: number; sql: string }> = [
   { version: 52, sql: `ALTER TABLE work_items ADD COLUMN attachments TEXT;` },
   // v53：本机驾驶舱会话可选初始思考强度（low/medium/high/xhigh/max/ultra 等，空表示跟随模型默认）
   { version: 53, sql: `ALTER TABLE work_items ADD COLUMN effort TEXT;` },
+  // v54：驾驶舱会话软删除标记（保留外键与事件审计一致；列表与介入统计排除已删除会话）
+  { version: 54, sql: `ALTER TABLE work_items ADD COLUMN deleted_at TEXT;` },
 ];
 
 /** 当前代码期望的结构版本 */

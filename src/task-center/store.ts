@@ -642,6 +642,7 @@ export type TaskEvent =
   | { seq: number; type: 'attempt.usage_alert'; createdAt: string; payload: UsageAlert }
   | { seq: number; type: 'attempt.machine'; createdAt: string; payload: AttemptMachineEvent }
   | { seq: number; type: 'work_item.archived'; createdAt: string; payload: { workItemId: string; archived: boolean; actor: string } }
+  | { seq: number; type: 'work_item.deleted'; createdAt: string; payload: { workItemId: string; actor: string } }
   /** 运行中纠正的指令有了进展（PC-02） */
   | { seq: number; type: 'work_item.instruction'; createdAt: string; payload: { instruction: WorkItemInstruction } }
   /** 任务关系有了变化（PC-03）：登记、批准 / 拒绝、结论固定、送达、采用、来源更新、移除 */
@@ -1125,7 +1126,7 @@ export class TaskStore {
   }
 
   sessionHandoffByRequest(requestId: string): WorkItem | undefined {
-    const row = this.db.prepare("SELECT * FROM work_items WHERE session_source IS NOT NULL AND json_extract(session_source, '$.requestId') = ?").get(requestId) as Row | undefined;
+    const row = this.db.prepare("SELECT * FROM work_items WHERE deleted_at IS NULL AND session_source IS NOT NULL AND json_extract(session_source, '$.requestId') = ?").get(requestId) as Row | undefined;
     return row ? toWorkItem(row) : undefined;
   }
 
@@ -1323,7 +1324,10 @@ export class TaskStore {
 
   /** 返回当前有效分类；被更正的原始记录仍可通过 listInterventions 读取。 */
   private listEffectiveInterventions(filters: InterventionFilters = {}): Intervention[] {
-    const clauses: string[] = ['id NOT IN (SELECT supersedes_id FROM interventions WHERE supersedes_id IS NOT NULL)'];
+    const clauses: string[] = [
+      'id NOT IN (SELECT supersedes_id FROM interventions WHERE supersedes_id IS NOT NULL)',
+      'work_item_id IN (SELECT id FROM work_items WHERE deleted_at IS NULL)',
+    ];
     const values: string[] = [];
     if (filters.projectId) { clauses.push('project_id = ?'); values.push(filters.projectId); }
     if (filters.workItemId) { clauses.push('work_item_id = ?'); values.push(filters.workItemId); }
@@ -1358,7 +1362,7 @@ export class TaskStore {
     const from = new Date(date.getFullYear(), date.getMonth(), date.getDate()).toISOString();
     const to = new Date(date.getFullYear(), date.getMonth(), date.getDate() + 1).toISOString();
     const counts = emptyInterventionCounts();
-    const rows = this.db.prepare('SELECT category, COUNT(*) AS count FROM interventions WHERE id NOT IN (SELECT supersedes_id FROM interventions WHERE supersedes_id IS NOT NULL) AND project_id = ? AND created_at >= ? AND created_at < ? GROUP BY category')
+    const rows = this.db.prepare('SELECT category, COUNT(*) AS count FROM interventions WHERE id NOT IN (SELECT supersedes_id FROM interventions WHERE supersedes_id IS NOT NULL) AND work_item_id IN (SELECT id FROM work_items WHERE deleted_at IS NULL) AND project_id = ? AND created_at >= ? AND created_at < ? GROUP BY category')
       .all(projectId, from, to) as Row[];
     for (const row of rows) counts[row.category as InterventionCategory] = row.count as number;
     return counts;
@@ -1395,7 +1399,7 @@ export class TaskStore {
       }
       perTask.get(intervention.workItemId)!.counts[intervention.category]++;
     }
-    const taskRows = this.db.prepare(`SELECT id, title FROM work_items WHERE project_id = ? AND template = 'session'
+    const taskRows = this.db.prepare(`SELECT id, title FROM work_items WHERE project_id = ? AND template = 'session' AND deleted_at IS NULL
       ${filters.from ? 'AND created_at >= ?' : ''} ${filters.to ? 'AND created_at < ?' : ''} ORDER BY created_at, id`)
       .all(projectId, ...(filters.from ? [filters.from] : []), ...(filters.to ? [filters.to] : [])) as Row[];
     for (const row of taskRows) if (!perTask.has(row.id as string)) perTask.set(row.id as string, { title: row.title as string, counts: emptyInterventionCounts() });
@@ -1576,16 +1580,18 @@ export class TaskStore {
     return id;
   }
 
-  getWorkItem(id: string): WorkItem | undefined {
-    const row = this.db.prepare('SELECT * FROM work_items WHERE id = ?').get(id) as Row | undefined;
+  getWorkItem(id: string, options: { includeDeleted?: boolean } = {}): WorkItem | undefined {
+    const row = this.db.prepare(options.includeDeleted
+      ? 'SELECT * FROM work_items WHERE id = ?'
+      : 'SELECT * FROM work_items WHERE id = ? AND deleted_at IS NULL').get(id) as Row | undefined;
     return row ? toWorkItem(row) : undefined;
   }
 
   /** 按创建时间列出工作项；传 projectId 时只列该项目 */
   listWorkItems(projectId?: string): WorkItem[] {
     const rows = projectId
-      ? this.db.prepare('SELECT * FROM work_items WHERE project_id = ? ORDER BY created_at, id').all(projectId)
-      : this.db.prepare('SELECT * FROM work_items ORDER BY created_at, id').all();
+      ? this.db.prepare('SELECT * FROM work_items WHERE project_id = ? AND deleted_at IS NULL ORDER BY created_at, id').all(projectId)
+      : this.db.prepare('SELECT * FROM work_items WHERE deleted_at IS NULL ORDER BY created_at, id').all();
     return (rows as Row[]).map(toWorkItem);
   }
 
@@ -2010,7 +2016,7 @@ export class TaskStore {
 
   /** 正在应用运行中纠正的工作项 */
   pausedWorkItemIds(): string[] {
-    return (this.db.prepare('SELECT id FROM work_items WHERE paused_by_instruction IS NOT NULL ORDER BY created_at, id').all() as Row[]).map(r => r.id as string);
+    return (this.db.prepare('SELECT id FROM work_items WHERE paused_by_instruction IS NOT NULL AND deleted_at IS NULL ORDER BY created_at, id').all() as Row[]).map(r => r.id as string);
   }
 
   /** 没能确认旧执行已退出（查询失败不等于已退出）：记下原因，任务保持暂停，调度器之后再试 */
@@ -2268,7 +2274,7 @@ export class TaskStore {
   claimNext(owner: string, leaseMs: number, projectId?: string): StageTask | undefined {
     const candidates = this.db.prepare(`
       SELECT s.id FROM stage_tasks s JOIN work_items w ON w.id = s.work_item_id
-      WHERE s.status = 'ready' AND (:project IS NULL OR w.project_id = :project) AND w.paused_by_instruction IS NULL
+      WHERE s.status = 'ready' AND (:project IS NULL OR w.project_id = :project) AND w.paused_by_instruction IS NULL AND w.deleted_at IS NULL
       ORDER BY s.created_at, s.seq
     `).all({ project: projectId ?? null }) as Array<{ id: string }>;
     for (const { id } of candidates) {
@@ -2282,7 +2288,7 @@ export class TaskStore {
   listReadyStages(projectId: string, limit = -1): StageTask[] {
     const rows = this.db.prepare(`
       SELECT s.* FROM stage_tasks s JOIN work_items w ON w.id = s.work_item_id
-      WHERE s.status = 'ready' AND w.project_id = ? AND w.paused_by_instruction IS NULL
+      WHERE s.status = 'ready' AND w.project_id = ? AND w.paused_by_instruction IS NULL AND w.deleted_at IS NULL
       ORDER BY s.created_at, s.seq LIMIT ?
     `).all(projectId, limit) as Row[];
     return rows.map(toStageTask);
@@ -2314,7 +2320,7 @@ export class TaskStore {
     const rows = this.db.prepare(`
       SELECT * FROM stage_tasks
       WHERE status = 'claimed' AND (owner IS NOT ? OR lease_expires_at < ?)
-        AND NOT EXISTS (SELECT 1 FROM work_items w WHERE w.id = stage_tasks.work_item_id AND w.paused_by_instruction IS NOT NULL)
+        AND NOT EXISTS (SELECT 1 FROM work_items w WHERE w.id = stage_tasks.work_item_id AND (w.paused_by_instruction IS NOT NULL OR w.deleted_at IS NOT NULL))
       ORDER BY created_at, seq
     `).all(currentOwner, this.now()) as Row[];
     return rows.map(toStageTask);
@@ -3518,7 +3524,7 @@ export class TaskStore {
 
   /** 已结束（completed / failed）的工作项，最早结束的在前 */
   listEndedWorkItems(): WorkItem[] {
-    const rows = this.db.prepare(`SELECT * FROM work_items WHERE status IN ('completed', 'failed') ORDER BY ended_at, rowid`).all() as Row[];
+    const rows = this.db.prepare(`SELECT * FROM work_items WHERE status IN ('completed', 'failed') AND deleted_at IS NULL ORDER BY ended_at, rowid`).all() as Row[];
     return rows.map(toWorkItem);
   }
 
@@ -4117,6 +4123,99 @@ export class TaskStore {
       }
     });
     return { changed, skipped };
+  }
+
+  /** 统计仍存活的、以该会话为来源的转交子会话数（用于删除前提示） */
+  countSessionChildHandoffs(workItemId: string): number {
+    const row = this.db.prepare(`
+      SELECT COUNT(*) AS n FROM work_items
+      WHERE deleted_at IS NULL AND session_source IS NOT NULL
+        AND json_extract(session_source, '$.workItemId') = ?
+    `).get(workItemId) as { n: number };
+    return row.n;
+  }
+
+  /**
+   * 驾驶舱会话随时归档 / 取消归档：不要求先进入「待验收」；
+   * 归档活跃会话时由调用方先停掉运行中进程，这里把阶段收敛到 needs_attention 并标记 archived_at，保留 worktree 与记录以便随时恢复续接。
+   */
+  archiveSessionWorkItem(workItemId: string, archived: boolean, actor: string): { workItem: WorkItem; changed: boolean } {
+    const at = new Date(this.now()).toISOString();
+    let result!: { workItem: WorkItem; changed: boolean };
+    this.transaction(() => {
+      const item = this.getWorkItem(workItemId);
+      if (!item) throw new WorkItemControlError(404, '会话不存在');
+      if (item.template !== 'session') throw new WorkItemControlError(409, '仅驾驶舱会话支持此归档操作');
+      if (Boolean(item.archivedAt) === archived) {
+        result = { workItem: item, changed: false };
+        return;
+      }
+      const stages = this.listStageTasks(workItemId);
+      if (archived) {
+        for (const stage of stages) {
+          if (stage.status === 'claimed' || stage.status === 'ready') {
+            this.db.prepare(`UPDATE stage_tasks SET status = 'needs_attention', owner = NULL, lease_expires_at = NULL,
+              waiting_reason = NULL, attention_reason = ?, updated_at = ? WHERE id = ?`)
+              .run('会话已归档，可取消归档后继续', at, stage.id);
+            this.appendEvent('stage_task.updated', { stageTask: this.getStageTask(stage.id)! }, at);
+          }
+        }
+        if (item.status === 'completed' || item.status === 'failed') {
+          this.db.prepare('UPDATE work_items SET archived_at = ?, updated_at = ? WHERE id = ?').run(at, at, workItemId);
+        } else {
+          this.db.prepare(`UPDATE work_items SET status = 'needs_attention', ended_at = NULL, archived_at = ?, updated_at = ? WHERE id = ?`)
+            .run(at, at, workItemId);
+        }
+      } else {
+        let restoredToReady = false;
+        for (const stage of stages) {
+          if (stage.status === 'needs_attention' && stage.attempts === 0) {
+            this.db.prepare(`UPDATE stage_tasks SET status = 'ready', attention_reason = NULL, waiting_reason = NULL, updated_at = ? WHERE id = ?`)
+              .run(at, stage.id);
+            this.appendEvent('stage_task.updated', { stageTask: this.getStageTask(stage.id)! }, at);
+            restoredToReady = true;
+          } else if (stage.status === 'needs_attention' && stage.attentionReason === '会话已归档，可取消归档后继续') {
+            this.db.prepare(`UPDATE stage_tasks SET attention_reason = ?, updated_at = ? WHERE id = ?`)
+              .run('已取消归档，可点击「接着这次会话」继续', at, stage.id);
+            this.appendEvent('stage_task.updated', { stageTask: this.getStageTask(stage.id)! }, at);
+          }
+        }
+        if (restoredToReady) {
+          this.db.prepare(`UPDATE work_items SET status = 'pending', archived_at = NULL, updated_at = ? WHERE id = ?`).run(at, workItemId);
+        } else {
+          this.db.prepare('UPDATE work_items SET archived_at = NULL, updated_at = ? WHERE id = ?').run(at, workItemId);
+        }
+      }
+      const updated = this.getWorkItem(workItemId)!;
+      this.appendEvent('work_item.updated', { workItem: updated }, at);
+      this.appendEvent('work_item.archived', { workItemId, archived, actor }, at);
+      result = { workItem: updated, changed: true };
+    });
+    return result;
+  }
+
+  /**
+   * 驾驶舱会话删除（软删除工作项，对外列表、看板、调度与介入统计完全排除；磁盘控制/日志/附件与可选 worktree 由调用方清理）。
+   */
+  deleteSessionWorkItem(workItemId: string, actor: string): void {
+    const at = new Date(this.now()).toISOString();
+    this.transaction(() => {
+      const item = this.getWorkItem(workItemId);
+      if (!item) throw new WorkItemControlError(404, '会话不存在');
+      if (item.template !== 'session') throw new WorkItemControlError(409, '仅驾驶舱会话支持删除');
+      for (const stage of this.listStageTasks(workItemId)) {
+        if (stage.status !== 'completed' && stage.status !== 'failed') {
+          this.db.prepare(`UPDATE stage_tasks SET status = 'failed', owner = NULL, lease_expires_at = NULL,
+            waiting_reason = NULL, attention_reason = NULL, error = '会话已删除', updated_at = ? WHERE id = ?`)
+            .run(at, stage.id);
+        }
+      }
+      this.db.prepare(`UPDATE work_items SET deleted_at = ?, updated_at = ?,
+        status = CASE WHEN status IN ('completed', 'failed') THEN status ELSE 'failed' END,
+        ended_at = COALESCE(ended_at, ?) WHERE id = ?`).run(at, at, at, workItemId);
+      this.db.prepare(`DELETE FROM cleanup_tasks WHERE work_item_id = ? AND status = 'pending'`).run(workItemId);
+      this.appendEvent('work_item.deleted', { workItemId, actor }, at);
+    });
   }
 
   /** 记录执行尝试在远端机器上的经过（只追加事件，不改阶段状态） */

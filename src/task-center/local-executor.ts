@@ -1,7 +1,7 @@
 /** 本机可信仓库执行器：工作项与 PC-07 输入协议不变，传输改为独立 relay + 日志文件。 */
 import { execFileSync, spawn } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
-import { appendFileSync, closeSync, copyFileSync, existsSync, mkdirSync, openSync, readFileSync, readSync, readdirSync, realpathSync, renameSync, statSync, writeFileSync } from 'node:fs';
+import { appendFileSync, closeSync, copyFileSync, existsSync, mkdirSync, openSync, readFileSync, readSync, readdirSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { createRequire } from 'node:module';
 import { dirname, isAbsolute, join, relative } from 'node:path';
@@ -69,6 +69,25 @@ export interface LocalExecutorOptions {
 }
 export type LocalEscapeMode = 'now' | 'wait' | 'interrupt';
 export interface LocalEscapeResult { accepted: boolean; pending: boolean; mode: LocalEscapeMode; command: string; worktree: string; sessionId: string }
+export interface LocalDeleteWorktreeInfo {
+  path: string;
+  branch: string;
+  exists: boolean;
+  branchExists: boolean;
+  dirty: boolean;
+  dirtyFiles: number;
+  unmergedCommits: number;
+  hasChanges: boolean;
+  defaultRemove: boolean;
+  reason?: string;
+}
+export interface LocalDeleteInspection {
+  running: boolean;
+  liveProcess: boolean;
+  elsewhere: boolean;
+  externalProcess: boolean;
+  worktree?: LocalDeleteWorktreeInfo;
+}
 type ProcessState = 'alive' | 'dead' | 'unknown' | 'starting';
 const writeJson = (file: string, data: unknown) => {
   writeFileSync(`${file}.tmp`, JSON.stringify(data), { mode: 0o600 });
@@ -429,10 +448,15 @@ export class LocalStageExecutor implements StageExecutor {
 
   private processStates(record: LocalRecord, dir: string): { relay: ProcessState; cli: ProcessState } {
     const relay = this.processState(record.relayPid, record.relayIdentity);
-    const receipt = readJson<{ pid?: number; pidIdentity?: string }>(join(dir, 'receipts', 'state.json'));
+    const receipt = readJson<{ pid?: number; pidIdentity?: string; exitedAt?: string; neverSpawned?: boolean }>(join(dir, 'receipts', 'state.json'));
     const cliPid = record.cliPid ?? receipt?.pid;
     const cliIdentity = record.cliIdentity ?? receipt?.pidIdentity;
-    return { relay, cli: cliPid ? this.processState(cliPid, cliIdentity) : relay === 'alive' ? 'starting' : 'unknown' };
+    const cli: ProcessState = cliPid
+      ? this.processState(cliPid, cliIdentity)
+      : receipt?.neverSpawned && receipt?.exitedAt
+        ? 'dead'
+        : relay === 'alive' ? 'starting' : 'unknown';
+    return { relay, cli };
   }
 
   /**
@@ -477,6 +501,11 @@ export class LocalStageExecutor implements StageExecutor {
       return this.processStates(record, dir);
     };
     let processes = refresh();
+    // relay 刚启动尚未完成初始化/写 state.json 时短等片刻，确保其装好信号处理或记下 CLI PID 再发 SIGTERM
+    for (let wait = 0; wait < 20 && processes.relay === 'alive' && processes.cli === 'starting'; wait++) {
+      await delay(50);
+      processes = refresh();
+    }
     if (processes.relay === 'unknown' || processes.cli === 'unknown')
       throw new Error('无法核实 relay / Agent 进程身份；为避免误杀或双写，请先检查该会话进程');
     if (processes.relay === 'alive') {
@@ -1677,6 +1706,227 @@ export class LocalStageExecutor implements StageExecutor {
     const record = this.record(stage);
     if (!record) return;
     await this.stopRecord(record, this.dir(stage));
+  }
+
+  /** 归档活跃驾驶舱会话前停掉本机 relay/CLI 进程；已交出到终端且非认领中的会话不触碰外部终端。 */
+  async stopForArchive(stage: StageTask): Promise<void> {
+    if (stage.attempts > 0) {
+      const record = this.record(stage);
+      if (record && (!record.handedOffAt || stage.status === 'claimed')) {
+        await this.stopRecord(record, this.dir(stage));
+      }
+    }
+    this.sessionCache.delete(stage.id);
+  }
+
+  private resolveSessionWorktreeTarget(workItem: WorkItem, record?: LocalRecord): { path: string; branch: string; insideRoot: boolean } {
+    const branch = record?.branch ?? `agent-os/${workItem.id}`;
+    const rootExists = existsSync(this.options.worktreeDir);
+    const root = rootExists ? realpathSync(this.options.worktreeDir) : this.options.worktreeDir;
+    const rawPath = record?.worktree ?? join(root, workItem.id);
+    if (!rootExists) return { path: rawPath, branch, insideRoot: true };
+    const targetPath = existsSync(rawPath) ? realpathSync(rawPath) : rawPath;
+    const rel = relative(root, targetPath);
+    const insideRoot = Boolean(rel) && !rel.startsWith('..') && !isAbsolute(rel);
+    return { path: targetPath, branch, insideRoot };
+  }
+
+  private hasExternalProcess(record: LocalRecord | undefined, processes: { relay: ProcessState; cli: ProcessState }): boolean {
+    if (!record) return false;
+    const sessionId = record.sessionId
+      ?? (record.engine === 'agy' ? this.agyState(record.controlDir)?.sessionId : record.engine === 'codex' ? readCodexState(record.controlDir).threadId : undefined);
+    if (!sessionId) return false;
+    const withId: LocalRecord = { ...record, sessionId };
+    if (record.engine === 'claude-code') {
+      for (const candidate of claudeSessionProcesses(this.claudeHome(), sessionId, record.worktree)) {
+        if (candidate.pid === process.pid || candidate.pid === record.relayPid || candidate.pid === record.cliPid) continue;
+        if (!processAlive(candidate.pid)) continue;
+        const current = processStartedAt(candidate.pid);
+        if (!candidate.procStart || !current || current === candidate.procStart) return true;
+        const utc = processStartedAt(candidate.pid, 'UTC');
+        if (!utc || utc === candidate.procStart) return true;
+      }
+      return false;
+    }
+    if (record.engine === 'codex') {
+      try { this.assertNoExternalCodexSessionProcess(withId); return false; }
+      catch { return true; }
+    }
+    // agy：若驾驶舱自有进程已停止则完整核验（含数据库句柄）；否则只检查独立 --conversation 终端进程
+    if (processes.relay !== 'alive' && processes.cli !== 'alive' && processes.cli !== 'starting') {
+      try { this.assertNoExternalAgySessionProcess(withId); return false; }
+      catch { return true; }
+    }
+    try {
+      const lines = execFileSync('ps', ['-axo', 'pid=,command='], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] });
+      for (const line of lines.split('\n')) {
+        const match = /^\s*(\d+)\s+(.+)$/.exec(line);
+        if (!match) continue;
+        const pid = Number(match[1]);
+        if (pid === process.pid || pid === record.relayPid || pid === record.cliPid) continue;
+        if (match[2].includes(sessionId) && match[2].includes('--conversation') && /\b(?:agy|magpie)\b/i.test(match[2]) && processAlive(pid)) return true;
+      }
+    } catch { /* ignore ps failures during preview while cockpit owns the process */ }
+    return false;
+  }
+
+  /** 删除前检查会话运行状态、外部终端、worktree 脏改动与未合并提交，用于弹窗安全提示与默认勾选判断。 */
+  inspectSessionDelete(workItem: WorkItem, stage: StageTask, project: ProjectConfig): LocalDeleteInspection {
+    const view = this.session(stage, workItem.permissionMode, workItem.model, workItem.effort);
+    const chain = stage.attempts > 0 ? this.sessionChain(stage) : [];
+    const record = chain.at(-1)?.record;
+    const processes = record ? this.processStates(record, record.controlDir) : { relay: 'dead' as ProcessState, cli: 'dead' as ProcessState };
+    const running = stage.status === 'claimed' && view.state === 'running';
+    const liveProcess = stage.status === 'claimed' || processes.relay === 'alive' || processes.cli === 'alive' || processes.cli === 'starting';
+    const elsewhere = view.state === 'elsewhere';
+    const externalProcess = this.hasExternalProcess(record, processes);
+
+    const target = this.resolveSessionWorktreeTarget(workItem, record);
+    const exists = existsSync(target.path);
+    const source = existsSync(project.workspaceDir) ? realpathSync(project.workspaceDir) : project.workspaceDir;
+    let branchExists = false;
+    try {
+      git(source, 'rev-parse', '--verify', '--quiet', `refs/heads/${target.branch}`);
+      branchExists = true;
+    } catch { branchExists = false; }
+
+    if (!exists && !branchExists) {
+      return { running, liveProcess, elsewhere, externalProcess };
+    }
+    if (exists && !target.insideRoot) {
+      return {
+        running, liveProcess, elsewhere, externalProcess,
+        worktree: {
+          path: target.path, branch: target.branch, exists, branchExists,
+          dirty: false, dirtyFiles: 0, unmergedCommits: 0, hasChanges: true, defaultRemove: false,
+          reason: 'worktree 不在配置的本机目录内，不支持自动清理',
+        },
+      };
+    }
+
+    let dirtyFiles = 0;
+    let unmergedCommits = 0;
+    let reason: string | undefined;
+    if (exists) {
+      try {
+        const status = git(target.path, 'status', '--porcelain');
+        dirtyFiles = status ? status.split('\n').filter(Boolean).length : 0;
+      } catch (error) {
+        reason = `无法检查 worktree 改动：${(error as Error).message}`;
+      }
+    }
+    if (branchExists) {
+      try {
+        const branchSha = git(source, 'rev-parse', `refs/heads/${target.branch}`);
+        if (record?.base && branchSha === record.base) {
+          unmergedCommits = 0;
+        } else {
+          const baseRefs: string[] = [];
+          for (const candidate of ['HEAD', project.baseRef]) {
+            if (!candidate) continue;
+            try {
+              git(source, 'rev-parse', '--verify', '--quiet', `${candidate}^{commit}`);
+              baseRefs.push(candidate);
+            } catch { /* ignore invalid ref */ }
+          }
+          if (baseRefs.length) {
+            const count = git(source, 'rev-list', '--count', `refs/heads/${target.branch}`, '--not', ...baseRefs);
+            unmergedCommits = Number(count) || 0;
+          } else if (record?.base) {
+            const count = git(source, 'rev-list', '--count', `${record.base}..refs/heads/${target.branch}`);
+            unmergedCommits = Number(count) || 0;
+          } else {
+            unmergedCommits = 1;
+          }
+        }
+      } catch (error) {
+        reason = reason ?? `无法检查分支合并状态：${(error as Error).message}`;
+      }
+    }
+    const dirty = dirtyFiles > 0;
+    const hasChanges = dirty || unmergedCommits > 0 || Boolean(reason);
+    const defaultRemove = !hasChanges && !externalProcess;
+    return {
+      running, liveProcess, elsewhere, externalProcess,
+      worktree: {
+        path: target.path, branch: target.branch, exists, branchExists,
+        dirty, dirtyFiles, unmergedCommits, hasChanges, defaultRemove,
+        ...(reason ? { reason } : {}),
+      },
+    };
+  }
+
+  /**
+   * 删除驾驶舱会话时的本机资源清理：停掉驾驶舱进程、按需清理 worktree 与 agent-os/* 分支，并删除控制目录、日志与附件副本。
+   * 绝不触碰用户家目录中的 ~/.claude / ~/.codex / agy 原始会话历史。
+   */
+  async cleanupSession(workItem: WorkItem, stage: StageTask, project: ProjectConfig, options: { removeWorktree: boolean }): Promise<{ worktreeRemoved: boolean; branchRemoved: boolean }> {
+    const chain = stage.attempts > 0 ? this.sessionChain(stage) : [];
+    const latest = chain.at(-1)?.record;
+    const latestProcesses = latest ? this.processStates(latest, latest.controlDir) : { relay: 'dead' as ProcessState, cli: 'dead' as ProcessState };
+    if (options.removeWorktree && this.hasExternalProcess(latest, latestProcesses)) {
+      throw new Error('检测到外部终端仍在运行该会话进程，请先关闭终端后再清理 worktree');
+    }
+    // 停止该阶段所有尝试可能残留的驾驶舱 relay / CLI 进程
+    for (const attempt of chain) {
+      const processes = this.processStates(attempt.record, attempt.dir);
+      if (stage.status === 'claimed' || processes.relay !== 'dead' || processes.cli !== 'dead') {
+        await this.stopRecord(attempt.record, attempt.dir);
+      }
+    }
+    if (options.removeWorktree) {
+      const afterProcesses = latest ? this.processStates(latest, latest.controlDir) : { relay: 'dead' as ProcessState, cli: 'dead' as ProcessState };
+      if (this.hasExternalProcess(latest, afterProcesses)) {
+        throw new Error('检测到外部终端仍在运行该会话进程，请先关闭终端后再清理 worktree');
+      }
+    }
+
+    let worktreeRemoved = false;
+    let branchRemoved = false;
+    if (options.removeWorktree) {
+      const target = this.resolveSessionWorktreeTarget(workItem, latest);
+      const source = existsSync(project.workspaceDir) ? realpathSync(project.workspaceDir) : project.workspaceDir;
+      if (existsSync(target.path)) {
+        if (!target.insideRoot) throw new Error('worktree 不在配置的本机目录内，拒绝自动清理');
+        try {
+          git(source, 'worktree', 'remove', '--force', target.path);
+          worktreeRemoved = true;
+        } catch {
+          rmSync(target.path, { recursive: true, force: true });
+          try { git(source, 'worktree', 'prune'); } catch { /* best effort */ }
+          worktreeRemoved = !existsSync(target.path);
+        }
+      }
+      if (target.branch.startsWith('agent-os/')) {
+        let branchExists = false;
+        try {
+          git(source, 'rev-parse', '--verify', '--quiet', `refs/heads/${target.branch}`);
+          branchExists = true;
+        } catch { branchExists = false; }
+        if (branchExists) {
+          git(source, 'branch', '-D', target.branch);
+          branchRemoved = true;
+        }
+      }
+    }
+
+    // 清理驾驶舱自有的控制目录、日志目录与工作项附件副本
+    const controlRoot = join(this.options.dataDir, 'control');
+    if (existsSync(controlRoot)) {
+      const prefix = `${stage.id}-a`;
+      for (const name of readdirSync(controlRoot)) {
+        if (name.startsWith(prefix) && /^\d+$/.test(name.slice(prefix.length))) {
+          rmSync(join(controlRoot, name), { recursive: true, force: true });
+        }
+      }
+    }
+    rmSync(join(this.options.dataDir, 'logs', stage.id), { recursive: true, force: true });
+    rmSync(this.attachments.workItemDir(workItem.id), { recursive: true, force: true });
+    this.sessionCache.delete(stage.id);
+    for (const key of this.attemptReplayCache.keys()) {
+      if (key.startsWith(`${stage.id}:`)) this.attemptReplayCache.delete(key);
+    }
+    return { worktreeRemoved, branchRemoved };
   }
   async inspectInterrupted(stage: StageTask, _project: ProjectConfig): Promise<InterruptedAttempt> {
     const record = this.record(stage);
