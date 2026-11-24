@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { execFileSync } from 'node:child_process';
-import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { execFileSync, spawn } from 'node:child_process';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { createServer, request } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
@@ -23,9 +23,8 @@ function git(cwd, ...args) {
   return execFileSync('git', ['-C', cwd, ...args], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }).trim();
 }
 
-function makeTempRepo(t) {
+function makeTempRepo() {
   const root = mkdtempSync(join(tmpdir(), 'cockpit-archive-delete-'));
-  t.after(() => rmSync(root, { recursive: true, force: true }));
   const repoDir = join(root, 'repo');
   const worktreeDir = join(root, 'worktrees');
   const dataDir = join(root, 'data');
@@ -65,10 +64,9 @@ function apiRequest(port, token, method, path, body) {
 }
 
 test('cockpit backend: archive anytime (including live running process), unarchive, delete-preview, and delete with optional worktree cleanup', async t => {
-  const { root, repoDir, worktreeDir, dataDir } = makeTempRepo(t);
+  const { root, repoDir, worktreeDir, dataDir } = makeTempRepo();
   const claudeHome = join(root, 'claude-home');
   const { db } = openDatabase(':memory:');
-  t.after(() => db.close());
   const store = new TaskStore(db);
   const tokens = new AdminTokenStore(db);
   const token = tokens.issue();
@@ -93,9 +91,17 @@ test('cockpit backend: archive anytime (including live running process), unarchi
   const port = server.address().port;
   scheduler.start();
   t.after(async () => {
-    await scheduler.stop();
-    server.closeAllConnections();
-    server.close();
+    try { await scheduler.stop(); } catch {}
+    try {
+      for (const item of store.listWorkItems()) {
+        for (const st of store.listStageTasks(item.id)) {
+          try { await executor.ensureStopped(st); } catch {}
+        }
+      }
+    } catch {}
+    try { server.closeAllConnections(); server.close(); } catch {}
+    try { db.close(); } catch {}
+    try { rmSync(root, { recursive: true, force: true }); } catch {}
   });
 
   // 1. 发布会话，等待进入「问你」状态（未进入待验收）
@@ -245,7 +251,63 @@ test('cockpit backend: archive anytime (including live running process), unarchi
   assert.deepEqual(deletedKeep.body, { deleted: true, workItemId: keepItem.id, worktreeRemoved: false, branchRemoved: false });
   assert.ok(existsSync(keepWorktree), 'worktree kept when removeWorktree is false');
 
-  // 7. OpenAPI 文档包含新接口
+  // 7. 回归：活跃 Claude 会话在 local.json 尚无 cliPid（仅 receipts/state.json 有 pid）时，
+  //    不能把驾驶舱自有 CLI 误判成外部终端，可直接勾选清理 worktree；但若存在真正的外部进程仍应拦截。
+  const liveDelCreated = await apiRequest(port, token, 'POST', '/api/v1/work-items', {
+    projectId: 'yanshi', template: 'session', title: '活跃会话直删测试', goal: '帮我提问确认一下', agents: { develop: 'claude' }, permissionMode: 'auto',
+  });
+  assert.equal(liveDelCreated.status, 201);
+  const liveDelId = liveDelCreated.body.id;
+  const liveDelStageId = liveDelCreated.body.stages[0].id;
+  const liveDelItem = await until(async () => {
+    const snap = await apiRequest(port, token, 'GET', '/api/v1/cockpit');
+    const found = snap.body.items.find(item => item.workItem.id === liveDelId);
+    return found?.session.state === 'question' ? found : undefined;
+  });
+  const liveDelControl = join(dataDir, 'control', `${liveDelStageId}-a1`);
+  const liveDelLocal = JSON.parse(readFileSync(join(liveDelControl, 'local.json'), 'utf8'));
+  const liveDelState = JSON.parse(readFileSync(join(liveDelControl, 'receipts', 'state.json'), 'utf8'));
+  assert.equal(liveDelLocal.cliPid, undefined, 'local.json does not record cliPid while live');
+  assert.ok(Number.isInteger(liveDelState.pid), 'receipts/state.json holds the live cli pid');
+  // 模拟真实 Claude Code 写入 ~/.claude/sessions/<cliPid>.json
+  const claudeSessionsDir = join(claudeHome, 'sessions');
+  mkdirSync(claudeSessionsDir, { recursive: true });
+  writeFileSync(join(claudeSessionsDir, `${liveDelState.pid}.json`), JSON.stringify({
+    pid: liveDelState.pid,
+    sessionId: liveDelItem.session.sessionId,
+    cwd: liveDelItem.session.worktree,
+    procStart: liveDelState.pidIdentity,
+  }));
+  const liveOwnPreview = await apiRequest(port, token, 'GET', `/api/v1/cockpit/sessions/${liveDelId}/delete-preview`);
+  assert.equal(liveOwnPreview.status, 200);
+  assert.equal(liveOwnPreview.body.liveProcess, true);
+  assert.equal(liveOwnPreview.body.externalProcess, false, 'own cockpit CLI process must not be flagged as external');
+  assert.equal(liveOwnPreview.body.worktree.defaultRemove, true);
+
+  // 叠加一个真实的外部进程记录 -> 仍能准确识别外部终端并禁止清理 worktree
+  const dummyExternal = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], { stdio: 'ignore' });
+  t.after(() => { try { dummyExternal.kill('SIGKILL'); } catch {} });
+  const extFile = join(claudeSessionsDir, `${dummyExternal.pid}.json`);
+  writeFileSync(extFile, JSON.stringify({
+    pid: dummyExternal.pid,
+    sessionId: liveDelItem.session.sessionId,
+    cwd: liveDelItem.session.worktree,
+  }));
+  const withExtPreview = await apiRequest(port, token, 'GET', `/api/v1/cockpit/sessions/${liveDelId}/delete-preview`);
+  assert.equal(withExtPreview.body.externalProcess, true, 'genuine external process is still detected');
+  assert.equal(withExtPreview.body.worktree.defaultRemove, false);
+  const blockedDelete = await apiRequest(port, token, 'POST', `/api/v1/cockpit/sessions/${liveDelId}/delete`, { removeWorktree: true });
+  assert.equal(blockedDelete.status, 409);
+
+  // 关闭外部进程后，直接删除仍处于活跃状态的驾驶舱会话并清理 worktree 应成功
+  dummyExternal.kill('SIGKILL');
+  rmSync(extFile, { force: true });
+  const directLiveDelete = await apiRequest(port, token, 'POST', `/api/v1/cockpit/sessions/${liveDelId}/delete`, { removeWorktree: true });
+  assert.equal(directLiveDelete.status, 200);
+  assert.deepEqual(directLiveDelete.body, { deleted: true, workItemId: liveDelId, worktreeRemoved: true, branchRemoved: true });
+  assert.equal(existsSync(liveDelItem.session.worktree), false, 'live session worktree removed cleanly');
+
+  // 8. OpenAPI 文档包含新接口
   const openapi = buildOpenApiDocument('test');
   assert.ok(openapi.paths['/api/v1/cockpit/sessions/{id}/archive'].post);
   assert.ok(openapi.paths['/api/v1/cockpit/sessions/{id}/delete-preview'].get);

@@ -1731,15 +1731,47 @@ export class LocalStageExecutor implements StageExecutor {
     return { path: targetPath, branch, insideRoot };
   }
 
+  /** 判断给定 PID 是否属于驾驶舱当前仍在运行的 relay 或 CLI 进程组，避免把自有后台进程误判为外部终端，也避免忽略已复用 PID。 */
+  private isOwnedByCockpit(pid: number, liveRelayPid?: number, liveCliPid?: number): boolean {
+    if (pid === process.pid) return true;
+    if (liveRelayPid !== undefined && pid === liveRelayPid) return true;
+    if (liveCliPid !== undefined && pid === liveCliPid) return true;
+    if (liveRelayPid === undefined && liveCliPid === undefined) return false;
+    try {
+      const line = execFileSync('ps', ['-o', 'ppid=,pgid=', '-p', String(pid)], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'], timeout: 2000 }).trim();
+      const match = /^(\d+)\s+(\d+)$/.exec(line);
+      if (!match) return false;
+      const ppid = Number(match[1]);
+      const pgid = Number(match[2]);
+      if (liveRelayPid !== undefined && ppid === liveRelayPid) return true;
+      if (liveCliPid !== undefined && (ppid === liveCliPid || pgid === liveCliPid)) return true;
+    } catch { /* process may have exited */ }
+    return false;
+  }
+
   private hasExternalProcess(record: LocalRecord | undefined, processes: { relay: ProcessState; cli: ProcessState }): boolean {
     if (!record) return false;
     const sessionId = record.sessionId
       ?? (record.engine === 'agy' ? this.agyState(record.controlDir)?.sessionId : record.engine === 'codex' ? readCodexState(record.controlDir).threadId : undefined);
     if (!sessionId) return false;
-    const withId: LocalRecord = { ...record, sessionId };
+    const receipt = readJson<{ pid?: number; pidIdentity?: string }>(join(record.controlDir, 'receipts', 'state.json'));
+    const ownCliPid = record.cliPid ?? receipt?.pid;
+    const ownCliIdentity = record.cliIdentity ?? receipt?.pidIdentity;
+    const liveRelayPid = processes.relay === 'alive' ? record.relayPid : undefined;
+    const liveCliPid = ownCliPid !== undefined
+      && (processes.cli === 'alive' || (processes.cli === 'starting' && this.processState(ownCliPid, ownCliIdentity) === 'alive'))
+      ? ownCliPid
+      : undefined;
+    const withId: LocalRecord = {
+      ...record,
+      sessionId,
+      relayPid: liveRelayPid,
+      cliPid: liveCliPid,
+      ...(liveCliPid !== undefined && ownCliIdentity ? { cliIdentity: ownCliIdentity } : {}),
+    };
     if (record.engine === 'claude-code') {
       for (const candidate of claudeSessionProcesses(this.claudeHome(), sessionId, record.worktree)) {
-        if (candidate.pid === process.pid || candidate.pid === record.relayPid || candidate.pid === record.cliPid) continue;
+        if (this.isOwnedByCockpit(candidate.pid, liveRelayPid, liveCliPid)) continue;
         if (!processAlive(candidate.pid)) continue;
         const current = processStartedAt(candidate.pid);
         if (!candidate.procStart || !current || current === candidate.procStart) return true;
@@ -1763,7 +1795,7 @@ export class LocalStageExecutor implements StageExecutor {
         const match = /^\s*(\d+)\s+(.+)$/.exec(line);
         if (!match) continue;
         const pid = Number(match[1]);
-        if (pid === process.pid || pid === record.relayPid || pid === record.cliPid) continue;
+        if (this.isOwnedByCockpit(pid, liveRelayPid, liveCliPid)) continue;
         if (match[2].includes(sessionId) && match[2].includes('--conversation') && /\b(?:agy|magpie)\b/i.test(match[2]) && processAlive(pid)) return true;
       }
     } catch { /* ignore ps failures during preview while cockpit owns the process */ }
