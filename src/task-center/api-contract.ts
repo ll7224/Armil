@@ -755,6 +755,13 @@ export const LocalDiffFileSchema = z.object({ status: z.string(), path: z.string
 const LocalRoundDiffSummarySchema = z.object({ attempt: z.number().int(), round: z.number().int(), base: z.string(), head: z.string(), tree: z.string().optional(), files: z.array(LocalDiffFileSchema), recordedAt: z.string(), error: z.string().optional() });
 export const LocalRoundDiffSchema = LocalRoundDiffSummarySchema.extend({ scope: z.enum(['round', 'total']), stat: z.string(), patch: z.string(), truncated: z.boolean().optional(), selectedFile: z.string().optional() }).meta({ id: 'LocalRoundDiff' });
 export const LocalDiffResponseSchema = z.object({ rounds: z.array(LocalRoundDiffSummarySchema), current: LocalRoundDiffSchema.optional(), reason: z.string().optional() }).meta({ id: 'LocalDiffResponse' });
+/** 会话 worktree 的只读文件浏览（偃师点回复里的文件路径 / 图片时） */
+export const WorktreeFileSchema = z.discriminatedUnion('kind', [
+  z.object({ kind: z.literal('directory'), path: z.string(), entries: z.array(z.object({ name: z.string(), type: z.enum(['file', 'directory', 'other']), size: z.number().int().nonnegative().optional() })), truncated: z.literal(true).optional() }),
+  z.object({ kind: z.literal('text'), path: z.string(), size: z.number().int().nonnegative(), content: z.string(), truncated: z.literal(true).optional() }),
+  z.object({ kind: z.literal('image'), path: z.string(), size: z.number().int().nonnegative(), mediaType: z.string() }),
+  z.object({ kind: z.literal('binary'), path: z.string(), size: z.number().int().nonnegative() }),
+]).meta({ id: 'WorktreeFile' });
 export const SessionHistoryMetaSchema = z.object({ totalRounds: z.number().int(), hasEarlier: z.boolean(), nextBeforeRound: z.number().int().optional() }).meta({ id: 'SessionHistoryMeta' });
 export const SessionRoundSchema = z.object({ number: z.number().int(), inputs: z.array(SessionInputSchema),
   state: z.enum(['running', 'question', 'review', 'waiting', 'interrupted', 'elsewhere', 'accepted']), conclusion: z.string().optional(), durationMs: z.number().optional(), source: z.literal('terminal').optional(),
@@ -1037,7 +1044,7 @@ const SCHEMAS = [
   ConnectionDiagnosticsSchema, ConnectionDiagnosticsResultSchema, SetupChangeSchema, SetupSnapshotSchema, RepositoryCheckSchema, RepositoryCheckResultSchema,
   DiscussionMessageSchema, DiscussionSchema, DiscussionPostSchema, ProjectDiscussionMessageSchema, ProjectDiscussionSchema,ProjectPlanSchema,ProjectPlanDecisionSchema,ProjectSuggestionSchema,ProjectInspectionSchema,ProjectSuggestionsDecisionSchema,ProjectReviewsSchema,ProjectSuggestionsSchema,
   WorkItemControlSchema, WorkItemControlsSchema, MissingReleaseReceiptSchema, ReleaseReceiptInputSchema, WorkItemInstructionInputSchema, WorkItemInstructionSchema, WorkItemInstructionDecisionSchema, WorkItemRelationInputSchema, WorkItemRelationSchema, WorkItemRelationDecisionSchema, WorkItemRelationRemoveSchema, PublishAgentOptionsSchema, ErrorSchema, AttachmentSchema, NewWorkItemSchema, WorkItemSchema, StageTaskSchema, WorkItemDetailSchema,
-  ProjectSummarySchema, SnapshotSchema, ProjectUsageSchema, UsageOverviewSchema, ProgressSchema, StageActivitySchema, SessionSchema, SessionRoundSchema, SessionHistoryMetaSchema, SessionHistoryPageSchema, CockpitSchema, InterventionSchema, InterventionSummarySchema, InterventionCorrectionSchema, SessionEscapeSchema, LocalEscapeResultSchema, SessionHandoffSourceSchema, SessionHandoffSchema, SessionHandoffResponseSchema, LocalDiffFileSchema, LocalRoundDiffSchema, LocalDiffResponseSchema, PoliciesSchema, PolicyActionSchema, StageLogSchema, TokenSchema,
+  ProjectSummarySchema, SnapshotSchema, ProjectUsageSchema, UsageOverviewSchema, ProgressSchema, StageActivitySchema, SessionSchema, SessionRoundSchema, SessionHistoryMetaSchema, SessionHistoryPageSchema, CockpitSchema, InterventionSchema, InterventionSummarySchema, InterventionCorrectionSchema, SessionEscapeSchema, LocalEscapeResultSchema, SessionHandoffSourceSchema, SessionHandoffSchema, SessionHandoffResponseSchema, LocalDiffFileSchema, LocalRoundDiffSchema, LocalDiffResponseSchema, WorktreeFileSchema, PoliciesSchema, PolicyActionSchema, StageLogSchema, TokenSchema,
   EscalationSchema, NetworkDenialSchema, EscalationDecisionSchema, GateApprovalSchema, GateDecisionSchema,
   ProductArtifactSchema, ClarificationAnswerSchema, CandidateScoreSchema, IssueCandidateSchema, CandidateDecisionSchema,
   IntakeStateSchema, IntakeReportSchema, ThresholdConfirmSchema, DiffSummarySchema, CleanupTaskSchema,
@@ -1104,6 +1111,12 @@ export function buildOpenApiDocument(version: string): Record<string, unknown> {
       '/api/v1/stages/{id}/diffs': { get: { summary: '本机会话只读改动；默认是任务起点至当前工作区的累计改动，round 选择某轮增量，file 选择单个文件的 patch；读取不新增历史',
         parameters: [{ name: 'id', in: 'path', required: true, schema: { type: 'string' } }, stageAttempt, { name: 'round', in: 'query', required: false, schema: { type: 'integer' } }, { name: 'file', in: 'query', required: false, schema: { type: 'string' } }],
         responses: { 200: { description: '改动快照与 patch', ...json('LocalDiffResponse') }, ...errors, 409: { description: '不是本机驾驶舱会话', ...json('Error') } } } },
+      '/api/v1/stages/{id}/files': { get: { summary: '只读浏览本机会话 worktree 里的文件或目录；path 为相对 worktree 根的路径或落在 worktree 内的绝对路径，越界与符号链接逃逸一律拒绝；文本最多返回 1 MB',
+        parameters: [{ name: 'id', in: 'path', required: true, schema: { type: 'string' } }, stageAttempt, { name: 'path', in: 'query', required: true, schema: { type: 'string' } }],
+        responses: { 200: { description: '文本内容、目录条目，或图片 / 二进制的类型与大小', ...json('WorktreeFile') }, ...errors, 404: { description: '文件不存在', ...json('Error') }, 409: { description: '不是本机驾驶舱会话或执行尝试已变化', ...json('Error') }, 415: { description: '不是普通文件', ...json('Error') } } } },
+      '/api/v1/stages/{id}/files/raw': { get: { summary: '会话 worktree 里一张图片的原始字节（PNG / JPEG / GIF / WebP / SVG，最多 20 MB），供桌面端预览；其他类型拒绝',
+        parameters: [{ name: 'id', in: 'path', required: true, schema: { type: 'string' } }, stageAttempt, { name: 'path', in: 'query', required: true, schema: { type: 'string' } }],
+        responses: { 200: { description: '图片字节，content-type 为识别出的图片类型' }, ...errors, 404: { description: '文件不存在', ...json('Error') }, 409: { description: '不是本机驾驶舱会话或执行尝试已变化', ...json('Error') }, 413: { description: '图片过大', ...json('Error') }, 415: { description: '不是可预览的图片', ...json('Error') } } } },
       '/api/v1/stages/{id}/escape': { post: { summary: '先停止驾驶舱的本机 Agent 进程，再返回安全的终端 resume 命令；支持 Claude、Codex 与 agy，模式可立即交出、等待本轮结束或打断后交出',
         parameters: [{ name: 'id', in: 'path', required: true, schema: { type: 'string' } }, stageAttempt], requestBody: { required: true, ...json('SessionEscape') },
         responses: { 202: { description: '交出完成或已排队，返回 worktree、sessionId 与对应 Agent 的 resume 命令', ...json('LocalEscapeResult') }, ...errors, 409: { description: '不能安全交出或执行尝试已变化', ...json('Error') } } } },

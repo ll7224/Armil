@@ -1,0 +1,129 @@
+//! 把链接与 worktree 里的文件交给系统打开（偃师驾驶舱里点回复中的网址 / 文件路径时）。
+//!
+//! - 网址只认 http / https / mailto，交给默认浏览器 / 邮件应用；其他协议一律拒绝。
+//! - 文件必须落在会话 worktree 里（按真实路径判断，符号链接逃逸也拒绝）；
+//!   可能会被执行的文件（可执行位、App 包、.command 等）不直接打开，改为在 Finder 中显示。
+use std::path::{Path, PathBuf};
+
+/// 交给 `open` 会被执行、安装或转去打开别处的类型：一律改为在 Finder 中显示
+const RUNNABLE_EXTENSIONS: &[&str] = &[
+    "app", "command", "tool", "terminal", "workflow", "action", "jar", "pkg", "mpkg", "dmg", "prefpane", "mobileconfig",
+    "webloc", "inetloc", "fileloc", "url", "shortcut", "scpt", "scptd", "applescript", "osax", "kext", "plugin", "bundle",
+    "service", "saver", "qlgenerator", "mdimporter", "appex", "framework", "dylib", "so",
+    // 装了 Python Launcher / 改过默认打开方式时，脚本会被直接运行
+    "sh", "zsh", "bash", "csh", "ksh", "py",
+];
+
+pub fn check_url(url: &str) -> Result<(), String> {
+    if url.len() > 4096 || url.chars().any(|c| c.is_control() || c.is_whitespace()) {
+        return Err("链接无效".into());
+    }
+    let lower = url.to_ascii_lowercase();
+    let web = (lower.starts_with("https://") || lower.starts_with("http://")) && url.split("://").nth(1).is_some_and(|rest| !rest.is_empty() && !rest.starts_with('/'));
+    if web || (lower.starts_with("mailto:") && url.len() > 7) { Ok(()) } else { Err("只能打开 http、https 与 mailto 链接".into()) }
+}
+
+/// 解析 worktree 里的路径：相对路径按 worktree 根解析，绝对路径须在 worktree（或其真实路径）下
+pub fn resolve(worktree: &str, path: &str) -> Result<PathBuf, String> {
+    let root = Path::new(worktree);
+    if !root.is_absolute() || !root.is_dir() {
+        return Err("本机找不到会话的 worktree，请确认核心与偃师在同一台电脑上".into());
+    }
+    let real_root = root.canonicalize().map_err(|e| format!("无法读取会话目录：{e}"))?;
+    if path.contains('\0') { return Err("路径无效".into()); }
+    let requested = Path::new(path.trim());
+    let candidate = if requested.is_absolute() { requested.to_path_buf() } else { root.join(requested) };
+    let real = candidate.canonicalize().map_err(|_| format!("找不到文件：{path}"))?;
+    if !real.starts_with(&real_root) {
+        return Err("只能打开这次会话 worktree 里的文件".into());
+    }
+    Ok(real)
+}
+
+fn runnable(path: &Path) -> bool {
+    let extension = path.extension().and_then(|e| e.to_str()).map(|e| e.to_ascii_lowercase());
+    if extension.as_deref().is_some_and(|e| RUNNABLE_EXTENSIONS.contains(&e)) { return true; }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if path.is_file() && std::fs::metadata(path).is_ok_and(|m| m.permissions().mode() & 0o111 != 0) { return true; }
+    }
+    false
+}
+
+/// 决定实际执行的 `open` 参数；返回 (参数, 是否改成了在 Finder 中显示)
+pub fn open_arguments(real: &Path, reveal: bool) -> (Vec<String>, bool) {
+    let path = real.to_string_lossy().into_owned();
+    if reveal || runnable(real) { (vec!["-R".into(), path], true) } else { (vec![path], false) }
+}
+
+fn run_open(arguments: &[String]) -> Result<(), String> {
+    #[cfg(target_os = "macos")]
+    {
+        let output = std::process::Command::new("/usr/bin/open").args(arguments).output().map_err(|e| format!("无法调用系统打开：{e}"))?;
+        if output.status.success() { return Ok(()); }
+        Err(format!("系统没能打开：{}", String::from_utf8_lossy(&output.stderr).trim()))
+    }
+    #[cfg(not(target_os = "macos"))]
+    { let _ = arguments; Err("打开链接与文件目前仅支持 macOS".into()) }
+}
+
+pub fn open_url(url: &str) -> Result<(), String> {
+    check_url(url)?;
+    run_open(&[url.to_string()])
+}
+
+pub fn open_path(worktree: &str, path: &str, reveal: bool) -> Result<&'static str, String> {
+    let real = resolve(worktree, path)?;
+    let (arguments, revealed) = open_arguments(&real, reveal);
+    run_open(&arguments)?;
+    Ok(if revealed { "revealed" } else { "opened" })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_web_and_mail_links_are_accepted() {
+        for ok in ["https://example.com/a?b=1#c", "http://127.0.0.1:1420/", "mailto:someone@example.com"] { assert!(check_url(ok).is_ok(), "{ok}"); }
+        for bad in ["javascript:alert(1)", "file:///etc/passwd", "vscode://file/x", "https://", "https:///etc", "https://a b", "-a Calculator", "smb://host/share", "mailto:"] {
+            assert!(check_url(bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn paths_stay_inside_the_worktree_and_runnable_files_are_only_revealed() {
+        let root = std::env::temp_dir().join(format!("agent-os-open-{}-{}", std::process::id(),
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
+        let worktree = root.join("work tree");
+        std::fs::create_dir_all(worktree.join("src")).unwrap();
+        std::fs::write(worktree.join("src/a.md"), "x").unwrap();
+        std::fs::write(worktree.join("run.command"), "x").unwrap();
+        std::fs::write(worktree.join("tool"), "x").unwrap();
+        std::fs::write(root.join("outside.md"), "x").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(worktree.join("tool"), std::fs::Permissions::from_mode(0o755)).unwrap();
+            std::os::unix::fs::symlink(root.join("outside.md"), worktree.join("escape.md")).unwrap();
+        }
+        let base = worktree.to_str().unwrap();
+        let real = resolve(base, "src/a.md").unwrap();
+        assert_eq!(open_arguments(&real, false), (vec![real.to_string_lossy().into_owned()], false));
+        assert!(open_arguments(&real, true).1);
+        let absolute = worktree.join("src/a.md");
+        assert!(resolve(base, absolute.to_str().unwrap()).is_ok());
+        assert!(open_arguments(&resolve(base, "run.command").unwrap(), false).1, ".command 只在 Finder 中显示");
+        #[cfg(unix)]
+        {
+            assert!(open_arguments(&resolve(base, "tool").unwrap(), false).1, "可执行文件只在 Finder 中显示");
+            assert!(resolve(base, "escape.md").is_err(), "符号链接逃逸被拒绝");
+        }
+        assert!(resolve(base, "../outside.md").is_err());
+        assert!(resolve(base, root.join("outside.md").to_str().unwrap()).is_err());
+        assert!(resolve(base, "missing.md").is_err());
+        assert!(resolve("relative", "src/a.md").is_err());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+}

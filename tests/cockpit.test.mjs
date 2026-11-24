@@ -18,7 +18,7 @@ import { claudeUserLine } from '../src/task-center/live-input.ts';
 import { AdminTokenStore } from '../src/task-center/auth.ts';
 import { UsageLedger } from '../src/task-center/usage-ledger.ts';
 import { createTaskCenterServer } from '../src/task-center/http.ts';
-import { CockpitSchema, LocalDiffResponseSchema, LocalEscapeResultSchema, SessionHistoryPageSchema, buildOpenApiDocument } from '../src/task-center/api-contract.ts';
+import { CockpitSchema, LocalDiffResponseSchema, WorktreeFileSchema, LocalEscapeResultSchema, SessionHistoryPageSchema, buildOpenApiDocument } from '../src/task-center/api-contract.ts';
 
 const git = (cwd, ...args) => execFileSync('git', ['-C', cwd, ...args], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }).trim();
 async function until(fn) {
@@ -233,6 +233,26 @@ test('real relay: create → stream a round → steer → ask → answer → acc
   assert.equal(store.getStageTask(stages[0].id).status, 'claimed', 'session is neither timed out nor auto-completed');
   assert.ok(!reviewed.session.worktree.startsWith(source + '/'));
   assert.equal(existsSync(join(reviewed.session.worktree, '.git')), true);
+  // 文件浏览：相对 / 绝对路径都按 worktree 读，越界拒绝，原始字节只给图片
+  const fileView = await request(`/stages/${stages[0].id}/files?attempt=1&path=README.md`);
+  assert.equal(fileView.status, 200); WorktreeFileSchema.parse(fileView.body);
+  assert.deepEqual([fileView.body.kind, fileView.body.path, fileView.body.content], ['text', 'README.md', 'original\n']);
+  const absoluteView = await request(`/stages/${stages[0].id}/files?attempt=1&path=${encodeURIComponent(join(reviewed.session.worktree, 'changed.txt'))}`);
+  assert.equal(absoluteView.body.path, 'changed.txt');
+  const rootView = await request(`/stages/${stages[0].id}/files?attempt=1&path=.`);
+  assert.equal(rootView.body.kind, 'directory'); WorktreeFileSchema.parse(rootView.body);
+  assert.ok(rootView.body.entries.some(entry => entry.name === 'README.md' && entry.type === 'file'));
+  assert.equal((await request(`/stages/${stages[0].id}/files?attempt=1&path=..%2F..%2Fcore.db`)).status, 400);
+  assert.equal((await request(`/stages/${stages[0].id}/files?attempt=1&path=${encodeURIComponent(join(root, 'core.db'))}`)).status, 400);
+  assert.equal((await request(`/stages/${stages[0].id}/files?attempt=1&path=missing.md`)).status, 404);
+  assert.equal((await request(`/stages/${stages[0].id}/files?attempt=2&path=README.md`)).status, 409);
+  assert.equal((await request(`/stages/${stages[0].id}/files/raw?attempt=1&path=README.md`)).status, 415);
+  const png = Buffer.from('89504e470d0a1a0a0000000d49484452', 'hex');
+  writeFileSync(join(reviewed.session.worktree, 'shot.png'), png);
+  const raw = await fetch(`http://127.0.0.1:${server.address().port}/api/v1/stages/${stages[0].id}/files/raw?attempt=1&path=shot.png`, { headers: { authorization: `Bearer ${token}` } });
+  assert.equal(raw.status, 200); assert.equal(raw.headers.get('content-type'), 'image/png');
+  assert.deepEqual(Buffer.from(await raw.arrayBuffer()), png);
+  rmSync(join(reviewed.session.worktree, 'shot.png'));
   assert.equal((await request(`/stages/${stages[0].id}/input`, { body: '提问：问我下一步' })).status, 202);
   await until(async () => (await view()).session.state === 'question');
   assert.notStrictEqual(local.session(store.getStageTask(stages[0].id)), stableReplay, 'a changed inbox or log invalidates the cached session view');

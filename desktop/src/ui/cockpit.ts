@@ -1,4 +1,4 @@
-import { marked } from 'marked';
+import { Marked } from 'marked';
 import DOMPurify from 'dompurify';
 import hljs from 'highlight.js/lib/core';
 import diffLanguage from 'highlight.js/lib/languages/diff';
@@ -7,9 +7,11 @@ import { deleteToken, rememberTheme, savedTheme } from '../credentials.js';
 import { LiveBoard, type ConnectionState } from '../live-board.js';
 import { CockpitNotificationTracker, sendCockpitNotification, shouldSuppressCockpitNotification } from '../notifications.js';
 import { desktopSessionTerminal, type SessionTerminal, type TerminalSession } from '../session-terminal.js';
-import { coercePermissionMode, defaultPermissionModeForEngine, effectiveAgentModels, engineLabel, formatEngineSummaryLine, formatQuotaReset, formatSessionModelHint, groupSessionSteps, isArchivedSession, isValidSessionModelDraft, permissionModeLabel, permissionModesForEngine, resolveModelEffortMeta, sessionDuration, sessionGroups, sessionLabel, sessionModelOptions, shortModelLabel, type CockpitAgent, type CockpitEngineStatus, type CockpitItem, type CockpitSnapshot, type InterventionCategory, type LocalDiffResponse, type ResolvedEffortMeta, type SessionDeletePreview, type SessionInput, type SessionModelOption, type SessionRound, type SessionStep } from '../cockpit.js';
+import { coercePermissionMode, defaultPermissionModeForEngine, effectiveAgentModels, engineLabel, formatEngineSummaryLine, formatQuotaReset, formatSessionModelHint, groupSessionSteps, isArchivedSession, isValidSessionModelDraft, permissionModeLabel, permissionModesForEngine, resolveModelEffortMeta, sessionDuration, sessionGroups, sessionLabel, sessionModelOptions, shortModelLabel, type CockpitAgent, type CockpitEngineStatus, type CockpitItem, type CockpitSnapshot, type InterventionCategory, type LocalDiffResponse, type ResolvedEffortMeta, type SessionDeletePreview, type SessionInput, type SessionModelOption, type SessionRound, type SessionStep, type WorktreeFile } from '../cockpit.js';
 import { callsign, esc, since } from './dom.js';
 import { ComposerAttachments, composerAttachmentsHtml, inputAttachmentsHtml, transferFiles } from '../attachments.js';
+import { classifyHref, fileSizeLabel, linkifyText, looksLikeFilePath, parseFileRef, pathCrumbs, resolveRelativePath, splitUrlTail, stepFilePaths, type FileRef } from '../links.js';
+import { desktopOpener, type NativeOpener } from '../native-open.js';
 
 /** 输入框的「添加附件」按钮与隐藏的文件选择框；截图也可以直接粘贴、文件可以拖进输入框 */
 const ATTACH_CONTROL = `<button type="button" class="btn-ghost cockpit-attach-btn" data-attach aria-label="添加图片或文件" title="添加图片或文件（也可以粘贴截图、把文件拖进来）"><svg viewBox="0 0 16 16" width="16" height="16" aria-hidden="true"><path d="M10.5 4.5 5.8 9.2a1.4 1.4 0 0 0 2 2l5-5a2.8 2.8 0 0 0-4-4l-5 5a4.2 4.2 0 0 0 6 6l4.2-4.2" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linecap="round" stroke-linejoin="round"/></svg></button><input type="file" multiple hidden data-attach-input aria-hidden="true" tabindex="-1">`;
@@ -31,12 +33,80 @@ const RAIL_ICONS = {
 };
 hljs.registerLanguage('diff', diffLanguage);
 
-export function sessionMarkdown(text: string): string {
+/** 回复用的 Markdown 解析：Markdown 语法的图片带上标记，原样写进回复的 HTML <img> 不显示 */
+const replyMarkdown = new Marked({ renderer: {
+  image({ href, title, text }) { return `<img data-md-image src="${esc(href)}" alt="${esc(text)}"${title ? ` title="${esc(title)}"` : ''}>`; },
+} });
+
+/** 把链接标成 worktree 里的文件：点击时在文件查看框里打开（见 `CockpitApp.openLink`） */
+function markFileLink(link: HTMLAnchorElement, ref: FileRef): void {
+  link.dataset.linkKind = 'file'; link.dataset.filePath = ref.path;
+  if (ref.line) link.dataset.fileLine = String(ref.line);
+  if (ref.endLine) link.dataset.fileEnd = String(ref.endLine);
+  link.classList.add('session-file-link');
+  link.title = `在偃师里查看 ${ref.path}${ref.line ? `:${ref.line}${ref.endLine ? `-${ref.endLine}` : ''}` : ''}`;
+}
+
+/**
+ * Agent 回复的 Markdown：网页链接交给系统浏览器；相对 / 绝对路径的链接与像文件路径的行内代码变成文件链接；
+ * 图片只显示 Markdown 语法写的：worktree 里的经核心读取后以 blob: 预览，内嵌的 data:image 原样显示，远程图片不加载、改成链接；
+ * 回复里原样写的 HTML <img> 只留下替代文字。
+ * `baseDir` 是 Markdown 文件自身所在目录（在文件查看框里渲染 .md 时），相对链接按它解析。
+ */
+export function sessionMarkdown(text: string, baseDir?: string): string {
   const template = document.createElement('template');
-  template.innerHTML = DOMPurify.sanitize(marked.parse(text, { async: false }), {
-    USE_PROFILES: { html: true }, FORBID_TAGS: ['img', 'video', 'audio', 'iframe', 'style', 'form', 'input', 'button'],
+  template.innerHTML = DOMPurify.sanitize(replyMarkdown.parse(text, { async: false }), {
+    USE_PROFILES: { html: true }, FORBID_TAGS: ['video', 'audio', 'iframe', 'style', 'form', 'input', 'button'],
   });
-  for (const link of template.content.querySelectorAll('a')) { link.target = '_blank'; link.rel = 'noopener noreferrer'; }
+  const resolve = (ref: FileRef): FileRef => baseDir ? { ...ref, path: resolveRelativePath(baseDir, ref.path) } : ref;
+  for (const link of template.content.querySelectorAll('a')) {
+    const href = link.getAttribute('href') ?? '';
+    const target = classifyHref(href);
+    link.removeAttribute('target'); link.rel = 'noopener noreferrer';
+    if (target.kind === 'web') {
+      // GFM 自动链接会把紧跟在网址后的汉字、全角标点也算进去，拆出来放回正文
+      const text = link.textContent ?? '';
+      const [url, tail] = splitUrlTail(text);
+      const fixed = tail && /^https?:\/\//i.test(text) ? classifyHref(url) : target;
+      if (fixed.kind === 'web' && fixed !== target) { link.textContent = url; link.after(tail); }
+      const final = fixed.kind === 'web' ? fixed : target;
+      link.setAttribute('href', final.url); link.dataset.linkKind = 'web'; link.title = final.url;
+    }
+    else if (target.kind === 'file') markFileLink(link, resolve(target));
+    else if (!href.startsWith('#')) link.removeAttribute('href');
+  }
+  for (const code of template.content.querySelectorAll('code')) {
+    const value = code.textContent ?? '';
+    if (code.closest('pre, a') || !looksLikeFilePath(value)) continue;
+    const link = document.createElement('a');
+    link.setAttribute('href', value.trim()); markFileLink(link, resolve(parseFileRef(value)!));
+    code.replaceWith(link); link.append(code);
+  }
+  for (const image of template.content.querySelectorAll('img')) {
+    const src = image.getAttribute('src') ?? '';
+    const alt = image.getAttribute('alt') ?? '';
+    image.removeAttribute('srcset');
+    if (!image.hasAttribute('data-md-image')) { image.replaceWith(document.createTextNode(alt)); continue; }
+    image.removeAttribute('data-md-image');
+    if (/^data:image\/(png|jpe?g|gif|webp|svg\+xml)[;,]/i.test(src)) continue;
+    const target = classifyHref(src);
+    const parent = image.closest('a');
+    if (target.kind === 'file') {
+      const ref = resolve(target);
+      image.removeAttribute('src'); image.dataset.fileImage = ref.path; image.loading = 'lazy';
+      if (!parent) {
+        const link = document.createElement('a');
+        link.setAttribute('href', src); markFileLink(link, ref); link.classList.add('session-file-image');
+        image.replaceWith(link); link.append(image);
+      }
+    } else if (target.kind === 'web' && !parent) {
+      // 远程图片不在偃师里加载（CSP 也不允许），给出能在浏览器里打开的链接
+      const link = document.createElement('a');
+      link.setAttribute('href', target.url); link.dataset.linkKind = 'web'; link.title = target.url; link.className = 'session-remote-image';
+      link.textContent = `图片：${alt || new URL(target.url).host}`;
+      image.replaceWith(link);
+    } else image.replaceWith(document.createTextNode(alt));
+  }
   return template.innerHTML;
 }
 
@@ -88,13 +158,15 @@ export function sessionMatchesQuery(item: CockpitItem, agentName: string, query:
   return `${callsign(item.workItem.id)} ${item.workItem.title} ${agentName}`.toLowerCase().includes(query.trim().toLowerCase());
 }
 
-function sessionToolContentHtml(step: SessionStep, expandedOutputs: ReadonlySet<string>): string {
+function sessionToolContentHtml(step: SessionStep, expandedOutputs: ReadonlySet<string>, worktree?: string): string {
   const output = step.output;
   const outputIsLong = output !== undefined && output.length > TOOL_OUTPUT_PREVIEW_LENGTH;
   const outputExpanded = outputIsLong && expandedOutputs.has(step.id);
   const outputText = output === undefined ? '' : outputExpanded ? output : output.slice(0, TOOL_OUTPUT_PREVIEW_LENGTH);
   const outputHtml = output === undefined ? '<p class="setup-note">等待工具结果…</p>' : `<h3>输出</h3><div data-session-output="${esc(step.id)}"><pre><code>${esc(outputText)}</code></pre>${outputIsLong && !outputExpanded ? `<button class="btn-line session-output-expand" type="button" data-session-output-expand="${esc(step.id)}">显示全部</button>` : ''}</div>`;
-  return `<h3>输入</h3><pre><code>${esc(JSON.stringify(step.input ?? {}, null, 2))}</code></pre>${outputHtml}`;
+  const files = stepFilePaths(step.input);
+  const filesHtml = files.length ? `<div class="session-tool-files">${files.map(path => `<a href="${esc(path)}" class="session-file-link" data-link-kind="file" data-file-path="${esc(path)}" title="在偃师里查看">${esc(stripWorktreePrefix(path, worktree))}</a>`).join('')}</div>` : '';
+  return `${filesHtml}<h3>输入</h3><pre><code>${esc(JSON.stringify(step.input ?? {}, null, 2))}</code></pre>${outputHtml}`;
 }
 
 const STEP_DETAIL_PREVIEW_LIMIT = 140;
@@ -124,7 +196,7 @@ function stepHtml(step: SessionStep, expandedOutputs: ReadonlySet<string>, openS
   const detail = compactStepDetail(step, worktree);
   const name = compactLine(stripWorktreePrefix(step.name, worktree), 48);
   const isOpen = openSteps.has(step.id);
-  const content = isOpen ? sessionToolContentHtml(step, expandedOutputs) : '';
+  const content = isOpen ? sessionToolContentHtml(step, expandedOutputs, worktree) : '';
   return `<details class="session-tool" data-step="${esc(step.id)}"><summary><span class="session-tool-state">${stepStateLabel(step)}</span><b>${esc(name)}</b><code>${esc(detail)}</code></summary>
     <div class="session-tool-content" data-session-tool-content${isOpen ? ' data-loaded="true"' : ''}>${content}</div></details>`;
 }
@@ -148,7 +220,7 @@ export function sessionRoundsHtml(rounds: SessionRound[], expandedOutputs: Reado
     const groups = groupSessionSteps(round.steps).map(group => group.length > 1
       ? `<details class="session-read-group" data-read-group="${esc(group[0].id)}"><summary>${group.every(step => step.kind === 'read') ? `读了 ${group.length} 个文件` : `读取与搜索 ${group.length} 项`}</summary>${group.map(step => stepHtml(step, expandedOutputs, openSteps, worktree)).join('')}</details>` : group.map(step => stepHtml(step, expandedOutputs, openSteps, worktree)).join('')).join('');
     return `<article class="session-round" data-round="${round.number}" data-state="${round.state}">
-      ${round.inputs.map(input => `<div class="session-user"><span class="session-speaker">${round.source === 'terminal' ? '你 · 终端' : '你'}</span>${input.text ? `<div>${esc(input.text)}</div>` : ''}${inputAttachmentsHtml(input.attachments)}</div>`).join('')}
+      ${round.inputs.map(input => `<div class="session-user"><span class="session-speaker">${round.source === 'terminal' ? '你 · 终端' : '你'}</span>${input.text ? `<div>${linkifyText(input.text)}</div>` : ''}${inputAttachmentsHtml(input.attachments)}</div>`).join('')}
       <details class="session-process" data-turn="${round.number}"><summary>${running ? '正在运行' : '用时'} <span class="n"${running ? ' data-running-clock' : ''}>${sessionDuration(round.durationMs ?? (round.inputs[0] ? Date.now() - Date.parse(round.inputs[0].at) : 0))}</span></summary><div class="session-process-body">${groups || '<p class="setup-note">正在准备这一轮…</p>'}</div></details>
       ${running ? processPreviewHtml(round.steps, worktree) : ''}
       ${round.conclusion ? `<div class="session-answer${round.state === 'question' || round.state === 'waiting' ? ' is-question' : ''}"><p class="session-speaker">${esc(speaker)}</p><div class="session-markdown">${sessionMarkdown(round.conclusion)}</div>${round.intervention ? `<label class="session-intervention">介入 <select data-intervention-category="${round.intervention.id}" data-intervention-subtype="${esc(round.intervention.subtype)}" aria-label="本轮介入分类">${interventionCategories.map(category => `<option value="${category}"${category === round.intervention!.category ? ' selected' : ''}>${interventionLabels[category]}</option>`).join('')}</select></label>` : ''}</div>` : ''}
@@ -238,11 +310,19 @@ export class CockpitApp {
   private readonly attachments: ComposerAttachments;
   /** 回放里图片附件的 blob: 预览地址（按附件 id 缓存，停止时释放） */
   private readonly attachmentPreviews = new Map<string, Promise<string>>();
+  /** 文件查看框：正在看的文件（或目录）与读取结果；切换会话后不再显示 */
+  private file?: { workItemId: string; stageId: string; attempt: number; ref: FileRef; result?: WorktreeFile; error?: string; note?: string; rendered: boolean };
+  private fileRequest = 0;
+  private fileTrigger?: HTMLElement;
+  /** worktree 里图片的 blob: 预览（按「阶段:尝试:路径」缓存；会话有新一轮或换了会话时释放，避免显示旧图） */
+  private readonly fileImages = new Map<string, Promise<string>>();
+  private fileImageEpoch = '';
 
   constructor(private readonly client: CoreClient, private readonly root: HTMLElement, private readonly onSignOut: (message?: string) => void,
     private readonly onFactory: (id?: string) => void, initial?: CockpitSnapshot,
     private readonly terminal: SessionTerminal = desktopSessionTerminal(), notificationTracker?: CockpitNotificationTracker,
-    private readonly timing: { pollIntervalMs?: number; minRetryMs?: number; maxRetryMs?: number } = {}) {
+    private readonly timing: { pollIntervalMs?: number; minRetryMs?: number; maxRetryMs?: number } = {},
+    private readonly opener: NativeOpener = desktopOpener()) {
     this.data = initial;
     this.attachments = new ComposerAttachments((file, name) => this.client.uploadAttachment(file, name), scope => this.renderComposerAttachments(scope));
     this.notificationTracker = notificationTracker ?? new CockpitNotificationTracker(client.baseUrl);
@@ -321,6 +401,8 @@ export class CockpitApp {
     this.attachments.clearAll();
     for (const preview of this.attachmentPreviews.values()) void preview.then(url => URL.revokeObjectURL(url), () => undefined);
     this.attachmentPreviews.clear();
+    for (const preview of this.fileImages.values()) void preview.then(url => URL.revokeObjectURL(url), () => undefined);
+    this.fileImages.clear();
   }
   focusTask(id: string): void {
     if (this.data?.items.some(item => item.workItem.id === id)) this.select(id);
@@ -333,7 +415,7 @@ export class CockpitApp {
     this.confirmDialog = null;
     this.diff = undefined; this.diffRound = undefined; this.diffTrigger = undefined;
     this.diffRequest++;
-    this.selected = id; this.logKey = ''; this.formKey = ''; this.focusedQuestion = ''; this.error = '';
+    this.selected = id; this.logKey = ''; this.formKey = ''; this.focusedQuestion = ''; this.error = ''; this.file = undefined; this.fileRequest++;
     this.headerCustomModel = { workItemId: id ?? '', open: false, draft: '' };
     this.modelEffortPopover = null;
     this.effortFallbackNotice = '';
@@ -968,7 +1050,7 @@ export class CockpitApp {
     const content = this.root.querySelector<HTMLElement>('[data-cockpit-content]')!;
     if (content.dataset.session !== item.workItem.id || !content.querySelector('[data-session-log]')) {
       content.dataset.session = item.workItem.id;
-      content.innerHTML = `<header class="session-head" data-session-head></header><div class="session-log" data-session-log tabindex="0" aria-label="按轮会话"></div><div class="session-compose-wrap"><div data-session-approvals></div><form data-session-compose><div class="cockpit-composer cockpit-composer-reply"><div class="composer-attachments-slot" data-composer-attachments="${esc(item.workItem.id)}"></div><label class="sr" for="session-input">给 Agent 的消息</label><textarea id="session-input" name="input" rows="2" maxlength="8000"></textarea><div class="cockpit-composer-bar session-compose-actions"><div class="cockpit-composer-controls" data-session-compose-controls></div><div class="session-actions"><div data-session-handoff></div><button class="btn-line" type="button" data-session-interrupt>打断</button><button class="btn-ink cockpit-send-btn" type="submit">发送</button></div></div></div><div class="session-compose-foot"><span class="setup-note" data-input-note></span><span class="session-compose-hints" data-session-compose-hints hidden></span></div><p class="session-feedback" data-cockpit-feedback role="alert" hidden></p></form></div><aside class="session-diff" data-session-diff hidden role="dialog" tabindex="-1" aria-label="只读改动视图"></aside>`;
+      content.innerHTML = `<header class="session-head" data-session-head></header><div class="session-log" data-session-log tabindex="0" aria-label="按轮会话"></div><div class="session-compose-wrap"><div data-session-approvals></div><form data-session-compose><div class="cockpit-composer cockpit-composer-reply"><div class="composer-attachments-slot" data-composer-attachments="${esc(item.workItem.id)}"></div><label class="sr" for="session-input">给 Agent 的消息</label><textarea id="session-input" name="input" rows="2" maxlength="8000"></textarea><div class="cockpit-composer-bar session-compose-actions"><div class="cockpit-composer-controls" data-session-compose-controls></div><div class="session-actions"><div data-session-handoff></div><button class="btn-line" type="button" data-session-interrupt>打断</button><button class="btn-ink cockpit-send-btn" type="submit">发送</button></div></div></div><div class="session-compose-foot"><span class="setup-note" data-input-note></span><span class="session-compose-hints" data-session-compose-hints hidden></span></div><p class="session-feedback" data-cockpit-feedback role="alert" hidden></p></form></div><aside class="session-diff" data-session-diff hidden role="dialog" tabindex="-1" aria-label="只读改动视图"></aside><aside class="session-diff session-file" data-session-file hidden role="dialog" tabindex="-1" aria-label="查看文件"></aside>`;
       content.querySelector<HTMLTextAreaElement>('textarea')!.value = this.drafts.get(item.workItem.id) ?? '';
       this.logKey = '';
     }
@@ -1053,6 +1135,7 @@ export class CockpitApp {
       for (const details of log.querySelectorAll<HTMLDetailsElement>('details[data-read-group]')) if (readGroups.includes(details.dataset.readGroup!)) details.open = true;
       log.scrollTop = atBottom ? log.scrollHeight : scrollTop;
       this.hydrateAttachmentPreviews(log);
+      this.hydrateFileImages(log);
       this.logKey = key;
     }
     const running = session.rounds.find(round => round.state === 'running');
@@ -1202,7 +1285,7 @@ export class CockpitApp {
     const highlighted = DOMPurify.sanitize(hljs.highlight(patch, { language: 'diff' }).value, { ALLOWED_TAGS: ['span'], ALLOWED_ATTR: ['class'] });
     const binary = current?.files.find(file => file.path === current.selectedFile)?.binary;
     const title = current?.scope === 'round' || this.diffRound !== undefined ? `第 ${current?.round ?? this.diffRound} 轮的改动` : '起点至当前的改动';
-    target.innerHTML = `<div class="session-diff-head"><strong>${title}</strong><button class="btn-line" data-session-diff-close>关闭</button></div>${current ? `<p class="setup-note">${current.files.length} 个文件${current.truncated ? ' · 文件过大，仅显示部分 diff' : ''}</p><div class="session-diff-body"><nav class="session-diff-files" aria-label="改动文件">${current.files.map((file, index) => `<button class="btn-ghost" type="button" data-session-diff-file="${index}" aria-pressed="${file.path === current.selectedFile}"${this.online && !this.busy ? '' : ' disabled'}><code>${esc(file.status)} ${esc(file.path)}</code><span>+${file.additions} −${file.deletions}${file.binary ? ' · 二进制' : ''}</span></button>`).join('') || '<p class="setup-note">没有文件改动</p>'}</nav><div class="session-diff-reader">${binary ? '<p class="setup-note">该文件为二进制，无法显示文本差异。</p>' : ''}<pre class="session-diff-patch" tabindex="0" aria-label="文件差异"><code>${highlighted}</code></pre>${!this.diffExpanded && current.patch.length > DIFF_PREVIEW_LENGTH ? '<button class="btn-line" data-session-diff-expand>显示完整 diff</button>' : ''}</div></div>` : `<p class="setup-note">${esc(this.diff?.reason ?? '还没有可显示的改动快照。')}</p>`}`;
+    target.innerHTML = `<div class="session-diff-head"><strong>${title}</strong><button class="btn-line" data-session-diff-close>关闭</button></div>${current ? `<p class="setup-note">${current.files.length} 个文件${current.truncated ? ' · 文件过大，仅显示部分 diff' : ''}</p><div class="session-diff-body"><nav class="session-diff-files" aria-label="改动文件">${current.files.map((file, index) => `<button class="btn-ghost" type="button" data-session-diff-file="${index}" aria-pressed="${file.path === current.selectedFile}"${this.online && !this.busy ? '' : ' disabled'}><code>${esc(file.status)} ${esc(file.path)}</code><span>+${file.additions} −${file.deletions}${file.binary ? ' · 二进制' : ''}</span></button>`).join('') || '<p class="setup-note">没有文件改动</p>'}</nav><div class="session-diff-reader">${current.selectedFile !== undefined ? `<div class="session-diff-reader-head"><code>${esc(current.selectedFile)}</code><button class="btn-line" type="button" data-file-open-path="${esc(current.selectedFile)}">查看当前文件</button></div>` : ''}${binary ? '<p class="setup-note">该文件为二进制，无法显示文本差异。</p>' : ''}<pre class="session-diff-patch" tabindex="0" aria-label="文件差异"><code>${highlighted}</code></pre>${!this.diffExpanded && current.patch.length > DIFF_PREVIEW_LENGTH ? '<button class="btn-line" data-session-diff-expand>显示完整 diff</button>' : ''}</div></div>` : `<p class="setup-note">${esc(this.diff?.reason ?? '还没有可显示的改动快照。')}</p>`}`;
   }
 
   private async openDiff(round?: number, file?: string, trigger?: HTMLElement): Promise<void> {
@@ -1642,7 +1725,7 @@ export class CockpitApp {
       const item = this.current;
       const step = item?.session.rounds.flatMap(round => round.steps).find(candidate => candidate.id === details.dataset.step);
       if (!content || !step || content.dataset.loaded === 'true') return;
-      content.innerHTML = sessionToolContentHtml(step, this.expandedOutputs);
+      content.innerHTML = sessionToolContentHtml(step, this.expandedOutputs, item?.session.worktree);
       content.dataset.loaded = 'true';
     }, { signal, capture: true });
     this.root.querySelector<HTMLDialogElement>('[data-session-confirm]')?.addEventListener('cancel', event => {
@@ -1689,6 +1772,8 @@ export class CockpitApp {
         this.headerCustomModel.open = false;
         this.render();
       }
+      const anchor = (event.target as Element).closest?.<HTMLAnchorElement>('a[href], a[data-link-kind]');
+      if (anchor && !anchor.hasAttribute('download')) { event.preventDefault(); this.openLink(anchor); return; }
       const target = (event.target as Element).closest<HTMLElement>('button');
       if (!target) return;
       if (target.dataset.modelToggle) {
@@ -1766,6 +1851,11 @@ export class CockpitApp {
       if (target.dataset.attachmentOpen) { this.openAttachment(target.dataset.attachmentOpen, target.dataset.attachmentName ?? ''); return; }
       if (target.dataset.attachmentDownload) { void this.downloadAttachment(target.dataset.attachmentDownload, target.dataset.attachmentName ?? '附件', target as HTMLButtonElement); return; }
       if (target.hasAttribute('data-attachment-viewer-close')) { target.closest('dialog')?.close(); return; }
+      if (target.dataset.fileOpenPath !== undefined) { void this.openFile({ path: target.dataset.fileOpenPath }, target); return; }
+      if (target.hasAttribute('data-file-close')) { this.closeFile(); return; }
+      if (target.dataset.fileNative) { void this.openFileNatively(target.dataset.fileNative === 'reveal'); return; }
+      if (target.hasAttribute('data-file-rendered')) { if (this.file) { this.file.rendered = target.dataset.fileRendered === 'true'; this.renderFile(); } return; }
+      if (target.dataset.fileImageZoom !== undefined) { this.openFileImage(target.dataset.fileImageZoom); return; }
       if (target.hasAttribute('data-factory')) this.onFactory();
       if (target.hasAttribute('data-new-session')) this.select();
       if (target.dataset.session) this.select(target.dataset.session);
@@ -2090,7 +2180,7 @@ export class CockpitApp {
           this.headerCustomModel.open = false;
           this.render();
         }
-        this.closeDiff();
+        if (!this.closeFile()) this.closeDiff();
         const menu = this.root.querySelector<HTMLDetailsElement>('[data-session-handoff] details[open]');
         if (menu) { menu.open = false; menu.querySelector<HTMLElement>('summary')?.focus(); }
       }
@@ -2144,10 +2234,143 @@ export class CockpitApp {
   }
   /** 在查看框里打开一张图片附件 */
   private openAttachment(id: string, name: string): void {
+    this.showImage(this.attachmentPreview(id), name, '图片已清理');
+  }
+  /** 图片查看框：附件与 worktree 里的图片共用 */
+  private showImage(preview: Promise<string>, name: string, missing: string): void {
     const dialog = this.root.querySelector<HTMLDialogElement>('[data-attachment-viewer]')!;
     dialog.innerHTML = `<figure><img alt="${esc(name)}"><figcaption>${esc(name)}</figcaption></figure><button class="btn-line" type="button" data-attachment-viewer-close>关闭</button>`;
-    void this.attachmentPreview(id).then(url => { dialog.querySelector('img')!.src = url; }, () => { dialog.querySelector('figure')!.textContent = '图片已清理'; });
+    void preview.then(url => { dialog.querySelector('img')!.src = url; }, () => { dialog.querySelector('figure')!.textContent = missing; });
     if (!dialog.open) dialog.showModal?.();
+  }
+
+  /** 点了回复里的链接：网页交给系统浏览器，文件在查看框里打开，回复里的图片直接放大 */
+  private openLink(anchor: HTMLAnchorElement): void {
+    const kind = anchor.dataset.linkKind;
+    const target = kind === 'file' && anchor.dataset.filePath !== undefined
+      ? { kind: 'file' as const, path: anchor.dataset.filePath, ...(anchor.dataset.fileLine ? { line: Number(anchor.dataset.fileLine) } : {}), ...(anchor.dataset.fileEnd ? { endLine: Number(anchor.dataset.fileEnd) } : {}) }
+      : classifyHref(anchor.getAttribute('href') ?? '');
+    if (target.kind === 'web') {
+      void this.opener.url(target.url).catch(error => { this.error = `打开链接失败：${(error as Error).message ?? error}`; this.render(); });
+      return;
+    }
+    if (target.kind !== 'file') return;
+    if (anchor.classList.contains('session-file-image')) { this.openFileImage(target.path); return; }
+    void this.openFile(target, anchor);
+  }
+
+  /** 在文件查看框里打开 worktree 里的文件或目录；`ref.line` 给出时滚到那一行并标出 */
+  private async openFile(ref: FileRef, trigger?: HTMLElement): Promise<void> {
+    const item = this.current;
+    if (!item) return;
+    const request = ++this.fileRequest;
+    if (trigger && !trigger.closest('[data-session-file]')) this.fileTrigger = trigger;
+    this.file = { workItemId: item.workItem.id, stageId: item.stage.id, attempt: item.stage.attempts, ref, rendered: !ref.line };
+    this.renderFile();
+    this.root.querySelector<HTMLElement>('[data-session-file]:not([hidden])')?.focus({ preventScroll: true });
+    let result: WorktreeFile | undefined; let error: string | undefined;
+    try { result = await this.client.sessionFile(item.stage.id, item.stage.attempts, ref.path); }
+    catch (failure) { error = (failure as Error).message; }
+    if (request !== this.fileRequest || !this.file || this.current?.workItem.id !== item.workItem.id) return;
+    this.file = { ...this.file, ...(result ? { result } : {}), ...(error ? { error } : {}) };
+    this.renderFile();
+    this.root.querySelector<HTMLElement>('[data-session-file] .is-target')?.scrollIntoView?.({ block: 'center' });
+  }
+
+  private renderFile(): void {
+    const target = this.root.querySelector<HTMLElement>('[data-session-file]');
+    const state = this.file;
+    if (!target || !state || state.workItemId !== this.current?.workItem.id) return;
+    target.hidden = false;
+    const { result, ref } = state;
+    const directory = result?.kind === 'directory';
+    const crumbs = result ? pathCrumbs(result.path) : [];
+    const title = result
+      ? `<nav class="session-file-crumbs" aria-label="路径"><button class="btn-ghost" type="button" data-file-open-path=".">worktree</button>${crumbs.map((crumb, index) => `<span aria-hidden="true">/</span>${index < crumbs.length - 1 ? `<button class="btn-ghost" type="button" data-file-open-path="${esc(crumb.path)}">${esc(crumb.name)}</button>` : `<strong>${esc(crumb.name)}${directory ? '/' : ''}</strong>`}`).join('')}</nav>`
+      : `<strong><code>${esc(ref.path)}</code></strong>`;
+    const native = this.opener.canOpenPaths && this.current?.session.worktree && result
+      ? `<button class="btn-line" type="button" data-file-native="reveal">在 Finder 中显示</button>${directory ? '' : '<button class="btn-line" type="button" data-file-native="open">用默认应用打开</button>'}` : '';
+    const markdown = result?.kind === 'text' && /\.(md|markdown|mdx)$/i.test(result.path);
+    const toggle = markdown ? `<button class="btn-line" type="button" data-file-rendered="${state.rendered ? 'false' : 'true'}">${state.rendered ? '看源码' : '看排版'}</button>` : '';
+    const lines = ref.line ? `第 ${ref.line}${ref.endLine ? `–${ref.endLine}` : ''} 行` : '';
+    const meta = result && result.kind !== 'directory' ? [fileSizeLabel(result.size), lines, result.kind === 'text' && result.truncated ? '文件较大，仅显示前 1 MB' : ''].filter(Boolean).join(' · ')
+      : result?.kind === 'directory' ? `${result.entries.length} 项${result.truncated ? '（只列出前 1000 项）' : ''}` : '';
+    let body: string;
+    if (state.error) body = `<p class="setup-note">${esc(state.error)}</p>`;
+    else if (!result) body = '<p class="setup-note">正在读取…</p>';
+    else if (result.kind === 'directory') {
+      const parent = result.path === '.' ? '' : `<li><button class="btn-ghost" type="button" data-file-open-path="${esc(resolveRelativePath(result.path, '..'))}"><code>..</code></button></li>`;
+      body = `<ul class="session-file-entries">${parent}${result.entries.map(entry => `<li><button class="btn-ghost" type="button" data-file-open-path="${esc(resolveRelativePath(result.path, entry.name))}"${entry.type === 'other' ? ' disabled' : ''}><code>${esc(entry.name)}${entry.type === 'directory' ? '/' : ''}</code>${entry.size !== undefined ? `<span>${fileSizeLabel(entry.size)}</span>` : ''}</button></li>`).join('') || '<li class="setup-note">空目录</li>'}</ul>`;
+    } else if (result.kind === 'image') {
+      body = `<div class="session-file-image-view"><button class="btn-ghost" type="button" data-file-image-zoom="${esc(result.path)}" aria-label="放大查看"><img data-file-image="${esc(result.path)}" alt="${esc(result.path)}"></button></div>`;
+    } else if (result.kind === 'binary') {
+      body = `<p class="setup-note">二进制文件，偃师里不能预览${native ? '；可在 Finder 中显示或用默认应用打开' : ''}。</p>`;
+    } else if (markdown && state.rendered) {
+      body = `<div class="session-markdown session-file-markdown">${sessionMarkdown(result.content, result.path.includes('/') ? result.path.slice(0, result.path.lastIndexOf('/')) : '.')}</div>`;
+    } else {
+      const from = ref.line ?? 0; const to = ref.endLine ?? from;
+      const rows = result.content.replace(/\n$/, '').split('\n');
+      body = `<pre class="session-file-text" tabindex="0" aria-label="文件内容"><code>${rows.map((row, index) => `<span class="session-file-line${index + 1 >= from && index + 1 <= to ? ' is-target' : ''}" data-line="${index + 1}">${esc(row) || ' '}</span>`).join('')}</code></pre>`;
+    }
+    target.innerHTML = `<div class="session-diff-head">${title}<span class="session-file-actions">${toggle}${native}<button class="btn-line" type="button" data-file-close>关闭</button></span></div>${meta ? `<p class="setup-note">${esc(meta)}</p>` : ''}${state.note ? `<p class="setup-note" role="status">${esc(state.note)}</p>` : ''}<div class="session-file-body">${body}</div>`;
+    this.hydrateFileImages(target);
+  }
+
+  /** 关闭文件查看框；原来就没开时返回 false（Esc 再去关改动视图） */
+  private closeFile(): boolean {
+    this.fileRequest++;
+    const drawer = this.root.querySelector<HTMLElement>('[data-session-file]');
+    this.file = undefined;
+    if (!drawer || drawer.hidden) return false;
+    drawer.hidden = true; drawer.innerHTML = '';
+    if (this.fileTrigger?.isConnected) this.fileTrigger.focus();
+    return true;
+  }
+
+  /** 在 Finder 中显示，或用默认应用打开（可能会被执行的文件由 Rust 改成在 Finder 中显示） */
+  private async openFileNatively(reveal: boolean): Promise<void> {
+    const state = this.file; const worktree = this.current?.session.worktree;
+    if (!state?.result || !worktree) return;
+    let note: string;
+    try {
+      const outcome = await this.opener.path(worktree, state.result.path, reveal);
+      note = outcome === 'revealed' && !reveal ? '这个文件可能会被执行，已改为在 Finder 中显示。' : '';
+    } catch (error) { note = `打开失败：${(error as Error).message ?? error}`; }
+    if (this.file !== state) return;
+    this.file = { ...state, ...(note ? { note } : {}) };
+    if (!note) delete this.file.note;
+    this.renderFile();
+  }
+
+  /** worktree 里一张图片的 blob: 预览地址 */
+  private fileImage(path: string): Promise<string> {
+    const item = this.current!;
+    const key = `${item.stage.id}:${item.stage.attempts}:${path}`;
+    let preview = this.fileImages.get(key);
+    if (!preview) {
+      preview = this.client.sessionFileBlob(item.stage.id, item.stage.attempts, path).then(blob => URL.createObjectURL(blob));
+      preview.catch(() => this.fileImages.delete(key));
+      this.fileImages.set(key, preview);
+    }
+    return preview;
+  }
+  private openFileImage(path: string): void {
+    if (!this.current) return;
+    this.showImage(this.fileImage(path), path, '图片读取失败');
+  }
+  /** 给回复与文件查看框里 worktree 的图片填上预览；会话有新一轮时先释放旧预览（Agent 可能重新生成了图片） */
+  private hydrateFileImages(root: ParentNode): void {
+    const item = this.current;
+    if (!item) return;
+    const epoch = `${item.stage.id}:${item.stage.attempts}:${item.session.rounds.length}:${item.session.rounds.at(-1)?.state ?? ''}`;
+    if (epoch !== this.fileImageEpoch) {
+      for (const preview of this.fileImages.values()) void preview.then(url => URL.revokeObjectURL(url), () => undefined);
+      this.fileImages.clear(); this.fileImageEpoch = epoch;
+    }
+    for (const image of root.querySelectorAll<HTMLImageElement>('img[data-file-image]:not([src])')) {
+      void this.fileImage(image.dataset.fileImage!).then(url => { image.src = url; },
+        error => { image.replaceWith(Object.assign(document.createElement('span'), { textContent: `图片读取失败：${(error as Error).message}`, className: 'setup-note' })); });
+    }
   }
   /** 带鉴权取回普通文件附件并触发下载；已被清理时内联标示 */
   private async downloadAttachment(id: string, name: string, button: HTMLButtonElement): Promise<void> {

@@ -334,6 +334,17 @@
 .session-markdown code { font-size: 12px; }
 .session-markdown p > code, .session-markdown li > code { background: var(--panel); padding: 1px 4px; border-radius: 3px; }
 .session-markdown a { color: var(--run); text-decoration: underline; }
+/* 文件链接：与网页链接同色，用虚线下划线区分「在偃师里查看」与「去浏览器」 */
+.session-file-link { color: var(--run); text-decoration: underline dotted; text-underline-offset: 3px; cursor: pointer; }
+.session-markdown a.session-file-link { text-decoration: underline dotted; }
+.session-markdown a.session-file-link > code { color: var(--run); }
+.session-markdown a:hover, .session-user a:hover, .session-file-link:hover { text-decoration-style: solid; }
+.session-user a { color: var(--run); text-decoration: underline; overflow-wrap: anywhere; }
+.session-markdown img { display: block; max-width: min(100%, 520px); max-height: 360px; object-fit: contain; border: 1px solid var(--grid); border-radius: 4px; background: var(--panel); }
+.session-markdown a.session-file-image { display: inline-block; text-decoration: none; cursor: zoom-in; }
+.session-markdown img[data-file-image]:not([src]) { width: 160px; height: 96px; }
+.session-tool-files { display: flex; flex-wrap: wrap; gap: 6px 14px; margin-bottom: 10px; font-family: var(--mono); font-size: 12px; }
+.session-tool-files a { overflow-wrap: anywhere; }
 .session-markdown blockquote { margin: 12px 0; padding-left: 14px; border-left: 1px solid var(--grid-strong); color: var(--ink-2); }
 .session-intervention { display: inline-flex; align-items: baseline; gap: 6px; margin-top: 14px; color: var(--ink-3); font-size: 12px; }
 .session-intervention select { height: 24px; padding: 0 6px; border: 1px solid var(--grid-strong); border-radius: 4px; background: var(--field); color: var(--ink-2); font-size: 12px; }
@@ -367,6 +378,30 @@
 .session-diff-files span { color: var(--ink-3); }
 .session-diff-reader { min-width: 0; min-height: 0; display: flex; flex-direction: column; gap: 12px; }
 .session-diff-patch { margin: 0; padding: 14px; overflow: auto; background: var(--panel); border-radius: 4px; color: var(--ink-2); white-space: pre; flex: 1; min-height: 0; }
+.session-diff-reader-head { display: flex; align-items: center; justify-content: space-between; gap: 10px; min-width: 0; }
+.session-diff-reader-head code { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--ink-2); font-size: 12px; }
+/* 文件查看框：与改动视图同一种抽屉，叠在它上面（从改动视图里也能打开当前文件） */
+.session-file { z-index: 5; gap: 10px; }
+.session-file .session-diff-head { flex-wrap: wrap; }
+.session-file-actions { display: flex; flex-wrap: wrap; gap: 8px; margin-left: auto; }
+.session-file-crumbs { display: flex; flex-wrap: wrap; align-items: baseline; gap: 2px 4px; min-width: 0; font-family: var(--mono); font-size: 12.5px; color: var(--ink-3); }
+.session-file-crumbs button { padding: 2px 4px; font: inherit; color: var(--run); }
+.session-file-crumbs strong { color: var(--ink); font-weight: 600; overflow-wrap: anywhere; }
+.session-file-body { flex: 1; min-height: 0; overflow: auto; }
+.session-file-text { margin: 0; padding: 10px 0; background: var(--panel); border-radius: 4px; color: var(--ink-2); white-space: pre; min-height: 100%; }
+.session-file-text code { display: block; font-size: 12px; line-height: 1.6; }
+.session-file-line { display: block; padding: 0 14px 0 0; }
+.session-file-line::before { content: attr(data-line); display: inline-block; width: 4.5em; margin-right: 14px; padding-right: 8px; text-align: right; color: var(--ink-3); border-right: 1px solid var(--grid); user-select: none; }
+.session-file-line.is-target { background: var(--run-soft); color: var(--ink); }
+.session-file-line.is-target::before { color: var(--run); border-right-color: var(--run); }
+.session-file-markdown { max-width: none; padding: 4px 2px 20px; }
+.session-file-entries { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 2px; }
+.session-file-entries button { display: flex; justify-content: space-between; gap: 12px; width: 100%; padding: 6px 8px; text-align: left; }
+.session-file-entries code { color: var(--ink); overflow-wrap: anywhere; }
+.session-file-entries span { color: var(--ink-3); font-size: 12px; flex: none; }
+.session-file-image-view { display: flex; justify-content: center; padding: 12px; background: var(--panel); border-radius: 4px; }
+.session-file-image-view button { padding: 0; cursor: zoom-in; }
+.session-file-image-view img { display: block; max-width: 100%; max-height: 70vh; object-fit: contain; }
 .session-diff-patch .hljs-addition { color: var(--ink); background: var(--sunk); }
 .session-diff-patch .hljs-deletion { color: var(--ink-2); background: var(--paper); }
 .session-diff-patch .hljs-meta { color: var(--ink); font-weight: 600; }

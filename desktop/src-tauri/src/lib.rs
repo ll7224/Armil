@@ -2,13 +2,14 @@
 //!
 //! 提供钥匙串读写：管理员令牌存在 macOS 钥匙串里，前端通过下面三个命令读写，
 //! 令牌不会写入任何文件或 localStorage；另注册 agent-os:// 深链接（deep-link 插件），
-//! 链接的解析与定位在前端完成；另有本机 CLI 检测（见 local_cli.rs）。界面与业务逻辑都在前端（desktop/src）。
+//! 链接的解析与定位在前端完成；另有本机 CLI 检测（见 local_cli.rs），以及把网址与 worktree 里的文件交给系统打开（见 open_external.rs）。界面与业务逻辑都在前端（desktop/src）。
 
 /// 钥匙串条目的服务名；账户名为核心地址，连接不同核心各存各的令牌
 const KEYCHAIN_SERVICE: &str = "agent-os.task-center";
 
 mod local_cli;
 mod notifications;
+mod open_external;
 mod session_terminal;
 
 /// The core has already handed off its processes; only the three supported resume commands are allowed.
@@ -16,6 +17,18 @@ mod session_terminal;
 async fn open_session_terminal(engine: String, worktree: String, session_id: String) -> Result<(), String> {
     tauri::async_runtime::spawn_blocking(move || session_terminal::open(&engine, &worktree, &session_id))
         .await.map_err(|_| "打开终端已中断，可复制续接命令手动运行。".to_string())?
+}
+
+/// 用默认浏览器 / 邮件应用打开网址；只认 http、https、mailto（见 open_external.rs）
+#[tauri::command]
+async fn open_external_url(url: String) -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(move || open_external::open_url(&url)).await.map_err(|_| "打开链接已中断".to_string())?
+}
+
+/// 打开或在 Finder 中显示会话 worktree 里的文件；越界的拒绝，可能会被执行的只在 Finder 中显示
+#[tauri::command]
+async fn open_worktree_path(worktree: String, path: String, reveal: bool) -> Result<&'static str, String> {
+    tauri::async_runtime::spawn_blocking(move || open_external::open_path(&worktree, &path, reveal)).await.map_err(|_| "打开文件已中断".to_string())?
 }
 
 /// 检测本机 CLI：程序路径与配置文件中的非机密项；不读取凭证的值，也不执行 CLI。
@@ -75,6 +88,8 @@ pub fn run() {
             delete_token,
             detect_local_cli,
             open_session_terminal,
+            open_external_url,
+            open_worktree_path,
             notifications::notification_permission_state,
             notifications::request_notification_permission,
             notifications::send_native_notification,

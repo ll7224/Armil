@@ -64,6 +64,17 @@ export class CoreClient {
       headers: { 'content-type': file.type || 'application/octet-stream', 'x-attachment-name': encodeURIComponent(name) } });
   }
   /** 读取附件内容（预览用）；Bearer 令牌不能放进 <img src>，所以先取成 Blob 再生成 blob: 地址 */
+  /** 只读浏览会话 worktree 里的文件 / 目录（偃师点回复里的路径时） */
+  sessionFile(stageId: string, attempt: number, path: string): Promise<import('./cockpit.js').WorktreeFile> {
+    return this.request(`/api/v1/stages/${encodeURIComponent(stageId)}/files?attempt=${attempt}&path=${encodeURIComponent(path)}`);
+  }
+  /** 会话 worktree 里一张图片的原始字节，用来生成 blob: 预览 */
+  async sessionFileBlob(stageId: string, attempt: number, path: string): Promise<Blob> {
+    const res = await fetch(`${this.baseUrl}/api/v1/stages/${encodeURIComponent(stageId)}/files/raw?attempt=${attempt}&path=${encodeURIComponent(path)}`, { headers: { authorization: `Bearer ${this.token}` } });
+    if (res.status === 401) throw new AuthError('令牌无效或已被吊销');
+    if (!res.ok) { const body = await res.json().catch(() => ({})) as { error?: string }; throw new Error(body.error ?? `HTTP ${res.status}`); }
+    return res.blob();
+  }
   async attachmentBlob(id: string): Promise<Blob> {
     const res = await fetch(`${this.baseUrl}/api/v1/attachments/${encodeURIComponent(id)}`, { headers: { authorization: `Bearer ${this.token}` } });
     if (res.status === 401) throw new AuthError('令牌无效或已被吊销');

@@ -24,6 +24,7 @@ import type { CoordinationService } from './coordination.js';
 import { POLICY_CATALOG, PolicyError, type PolicyEngine } from './policies.js';
 import { parseActivity, TAKEOVER_UNAVAILABLE } from './activity.js';
 import type { LocalEscapeMode, LocalStageExecutor } from './local-executor.js';
+import { WorktreeFileError } from './session-files.js';
 import type { AgentConfig } from './config.js';
 import type { ApprovalView } from './live-input.js';
 import type { AgentEngine } from './config.js';
@@ -928,6 +929,25 @@ export function createTaskCenterHandler(deps: TaskCenterApiDeps): RequestListene
       if (round !== undefined && (!Number.isInteger(round) || round < 1)) throw new HttpError(400, 'round 必须是正整数');
       try { return send(res, 200, deps.cockpit.executor.diff(stage, round, url.searchParams.get('file') ?? undefined)); }
       catch (error) { throw new HttpError(409, (error as Error).message); }
+    }
+    // 会话 worktree 的只读文件浏览：JSON 给文本 / 目录 / 类型，raw 只给图片的原始字节（偃师预览）
+    const sessionFiles = /^\/api\/v1\/stages\/([^/]+)\/files(\/raw)?$/.exec(path);
+    if (sessionFiles && method === 'GET') {
+      const stage = store.getStageTask(decodeURIComponent(sessionFiles[1]));
+      if (!stage) throw new HttpError(404, '阶段不存在');
+      const item = store.getWorkItem(stage.workItemId);
+      if (!deps.cockpit || item?.template !== 'session') throw new HttpError(409, '仅本机驾驶舱会话支持浏览文件');
+      if (String(stage.attempts) !== url.searchParams.get('attempt')) throw new HttpError(409, '执行尝试已变化，请刷新后操作');
+      const requested = url.searchParams.get('path');
+      if (requested === null) throw new HttpError(400, '缺少 path');
+      try {
+        if (!sessionFiles[2]) return send(res, 200, deps.cockpit.executor.file(stage, requested));
+        const image = deps.cockpit.executor.fileImage(stage, requested);
+        // 只按识别出的图片类型返回；SVG 放进 <img> 不会执行脚本，另加 CSP 防止被当成页面打开
+        res.writeHead(200, { 'content-type': image.mediaType, 'content-length': image.bytes.length, 'x-content-type-options': 'nosniff',
+          'content-security-policy': "default-src 'none'; style-src 'unsafe-inline'; sandbox", 'cache-control': 'no-store' });
+        return void res.end(image.bytes);
+      } catch (error) { if (error instanceof WorktreeFileError) throw new HttpError(error.status, error.message); throw error; }
     }
     const sessionHandoff = /^\/api\/v1\/stages\/([^/]+)\/handoff$/.exec(path);
     if (sessionHandoff && method === 'POST') {
