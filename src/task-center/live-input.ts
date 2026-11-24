@@ -379,11 +379,17 @@ export class AttemptInbox {
     renameSync(`${file}.tmp`, file);
   }
 
-  /** 审批请求与回答：还没回答的为 pending；回答记在 inbox 里，谁、何时、允许还是拒绝 */
+  /**
+   * 审批请求与回答：还没回答的为 pending；回答记在 inbox 里，谁、何时、允许还是拒绝。
+   * 全量放开时核心自动允许的回答（approval_auto）同样算已回答；同一请求有多次回答时以最早送出的为准。
+   */
   approvals(): Array<ApprovalRequest & { status: 'pending' | 'allowed' | 'denied'; by?: string; decidedAt?: string }> {
     const dir = join(this.dir, 'approvals');
     if (!existsSync(dir)) return [];
-    const answers = new Map(this.entries().filter(entry => entry.kind === 'approval' && entry.requestId).map(entry => [entry.requestId!, entry]));
+    const answers = new Map<string, InboxEntry>();
+    for (const entry of this.entries()) {
+      if ((entry.kind === 'approval' || entry.kind === 'approval_auto') && entry.requestId && !answers.has(entry.requestId)) answers.set(entry.requestId, entry);
+    }
     return readdirSync(dir).filter(name => name.endsWith('.json')).flatMap(name => {
       try {
         const request = JSON.parse(readFileSync(join(dir, name), 'utf8')) as ApprovalRequest;

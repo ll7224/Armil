@@ -672,12 +672,14 @@ export class LocalStageExecutor implements StageExecutor {
           const activeMode = coerceStoredPermissionMode(this.record(stage)?.permissionMode);
           const alreadyHandled = inbox.approvals().some(candidate => candidate.id === request.id)
             || inbox.entries().some(entry => (entry.kind === 'approval' || entry.kind === 'approval_auto') && entry.requestId === request.id);
-          if (!unsupportedCodex && activeMode === 'bypassPermissions' && !alreadyHandled && !inbox.closed()) {
+          // 核心重启后从日志开头重放：已登记或已回答（含全量放开时的自动允许）的请求一律跳过，
+          // 否则自动允许过的请求会被重新登记成待审批卡片，Codex 不支持的回调还会因重复回答抛错
+          if (!alreadyHandled && !unsupportedCodex && activeMode === 'bypassPermissions' && !inbox.closed()) {
             const responder = record.engine === 'agy' ? agyApprovalLine : record.engine === 'codex' ? codexApprovalLine : claudeApprovalLine;
             inbox.send(responder(request, true, ''), {
               actor: 'core', kind: 'approval_auto', requestId: request.id, allow: true, text: '全量放开自动允许',
             });
-          } else {
+          } else if (!alreadyHandled) {
             inbox.recordRequest(request);
             if (unsupportedCodex) inbox.answer(request.id, false, 'core', '驾驶舱暂不支持此 Codex 回调', codexApprovalLine);
           }
