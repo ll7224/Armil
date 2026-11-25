@@ -319,18 +319,6 @@ export function formatQuotaReset(resetsAt?: string, nowMs = Date.now()): string 
   return remHours ? `${days}天 ${remHours}h 后重置` : `${days}天后重置`;
 }
 
-export function formatEngineSummaryLine(status?: CockpitEngineStatus): string {
-  if (!status) return '';
-  const base = `${engineLabel(status.engine)} · ${status.routeLabel}`;
-  if (status.lastRuntimeAlert) return `${base}（告警：${status.lastRuntimeAlert.summary}）`;
-  if (status.quotaState === 'available' && status.quota?.windows.length) {
-    const first = status.quota.windows[0];
-    return `${base}（${first.label} 已用 ${first.usedPercent}%）`;
-  }
-  if (status.modelCount > 0) return `${base}（${status.modelCount} 个模型）`;
-  return base;
-}
-
 /** 各引擎技能目录版本拼成的键（按引擎排序）；一个版本都没有（旧核心）时返回 undefined */
 function versionKey(entries: ReadonlyArray<readonly [string, string | undefined]>): string | undefined {
   const parts = entries.filter(([, version]) => version).map(([engine, version]) => `${engine}:${version}`).sort();
@@ -464,6 +452,61 @@ export function shortModelLabel(options: readonly SessionModelOption[], selected
 
 export function isArchivedSession(item: CockpitItem): boolean {
   return Boolean(item.workItem.archivedAt) || item.session.state === 'accepted';
+}
+export type SessionStatusDot = 'running' | 'done' | 'error' | 'elsewhere' | null;
+export function sessionStatusDot(item: CockpitItem): SessionStatusDot {
+  if (isArchivedSession(item)) return null;
+  const lastRound = item.session.rounds?.at(-1);
+  const lastSystemEvent = item.session.systemEvents?.at(-1);
+  const hasCurrentRoundSystemError = Boolean(
+    lastSystemEvent?.status === 'failed'
+    && lastSystemEvent.afterRound >= (lastRound?.number ?? 0)
+    && item.session.state !== 'running',
+  );
+  if (
+    item.stage.status === 'failed'
+    || Boolean(item.stage.error)
+    || item.session.state === 'interrupted'
+    || Boolean(item.session.model?.error || item.session.effort?.error)
+    || (lastRound?.state === 'interrupted' && item.session.state !== 'running')
+    || hasCurrentRoundSystemError
+  ) {
+    return 'error';
+  }
+  if (item.session.state === 'elsewhere') return 'elsewhere';
+  const hasPendingApproval = Boolean(item.session.approvals?.some(request => request.status === 'pending'));
+  if (item.stage.status === 'ready' || (item.session.state === 'running' && !hasPendingApproval)) return 'running';
+  return 'done';
+}
+function safeTimestamp(iso?: string): number {
+  if (!iso) return 0;
+  const parsed = Date.parse(iso);
+  return Number.isFinite(parsed) ? parsed : 0;
+}
+export function groupActiveSessionsByProject(
+  items: readonly CockpitItem[],
+  primaryProject?: { id: string; name: string },
+): Array<{ id: string; name: string; items: CockpitItem[] }> {
+  const primary = {
+    id: primaryProject?.id || 'agent-os',
+    name: primaryProject?.name || primaryProject?.id || 'agent-os',
+  };
+  const active = items
+    .filter(item => !isArchivedSession(item))
+    .sort((a, b) =>
+      safeTimestamp(b.stage.updatedAt || b.workItem.updatedAt) - safeTimestamp(a.stage.updatedAt || a.workItem.updatedAt)
+      || safeTimestamp(b.workItem.updatedAt) - safeTimestamp(a.workItem.updatedAt)
+      || a.workItem.id.localeCompare(b.workItem.id));
+  const byProject = new Map<string, { id: string; name: string; items: CockpitItem[] }>([
+    [primary.id, { ...primary, items: [] }],
+  ]);
+  for (const item of active) {
+    const pid = item.workItem.projectId || primary.id;
+    const bucket = byProject.get(pid) ?? { id: pid, name: pid === primary.id ? primary.name : pid, items: [] };
+    bucket.items.push(item);
+    byProject.set(pid, bucket);
+  }
+  return [...byProject.values()];
 }
 export function sessionLabel(item: CockpitItem): string {
   if (item.session.state === 'accepted') return '已验收';

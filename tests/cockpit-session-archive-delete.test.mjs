@@ -434,6 +434,35 @@ test('cockpit DOM: right-click context menu archive, running archive confirmatio
   await app.start();
   await until(() => document.querySelector('[data-session="w-question"]'));
 
+  // 0. 左侧活跃会话列表包含 Projects 项目层级（带文件夹图标、可折叠）与扁平单行会话：无「等我 / 运行中」分组标题、无 Agent 名称文本，前方带图标，右侧用绿/蓝/红点区分状态
+  const activeNav = document.querySelector('.cockpit-nav-active');
+  assert.equal(activeNav.querySelector('h2'), null, 'active sidebar hides 等我 / 运行中 group headers');
+  assert.equal(activeNav.querySelector('.cockpit-projects-label')?.textContent, 'Projects');
+  const projectGroup = activeNav.querySelector('[data-project-group="p"]');
+  assert.ok(projectGroup, 'renders project folder group for the active project');
+  assert.equal(projectGroup.open, true, 'project folder is expanded by default');
+  assert.ok(projectGroup.querySelector('.cockpit-project-folder svg'), 'project row renders a folder icon');
+  assert.equal(projectGroup.querySelector('.cockpit-project-name')?.textContent, '偃师');
+  assert.doesNotMatch(activeNav.textContent, /等我|运行中|待验收|Claude|Codex|agy/);
+  const runningRow = projectGroup.querySelector('.cockpit-project-sessions [data-session="w-running"]');
+  const questionRow = projectGroup.querySelector('.cockpit-project-sessions [data-session="w-question"]');
+  assert.ok(runningRow.querySelector('.cockpit-session-icon svg'), 'active row leads with agent icon');
+  assert.equal(runningRow.dataset.sessionDot, 'running');
+  assert.equal(runningRow.querySelector('.cockpit-session-dot.is-running')?.getAttribute('role'), 'img');
+  assert.equal(questionRow.dataset.sessionDot, 'done');
+  assert.ok(questionRow.querySelector('.cockpit-session-dot.is-done'));
+  assert.equal(document.querySelector('.cockpit-archive [data-session="w-accepted"] .cockpit-session-dot'), null, 'archived row shows no active dot');
+  // 折叠项目后状态保持，选中已归档会话不会意外展开已折叠项目，重新展开后恢复
+  projectGroup.open = false;
+  projectGroup.dispatchEvent(new dom.window.Event('toggle'));
+  assert.equal(document.querySelector('[data-project-group="p"]').open, false);
+  document.querySelector('.cockpit-archive [data-session="w-accepted"]').click();
+  await until(() => document.querySelector('[data-cockpit-content]').dataset.session === 'w-accepted');
+  assert.equal(document.querySelector('[data-project-group="p"]').open, false, 'selecting an archived session preserves collapsed active project');
+  document.querySelector('[data-project-group="p"]').open = true;
+  document.querySelector('[data-project-group="p"]').dispatchEvent(new dom.window.Event('toggle'));
+  assert.equal(document.querySelector('[data-project-group="p"]').open, true);
+
   // 1. 查看来源已被删除的转交子会话：展示柔和提示而非死链按钮
   document.querySelector('[data-session="w-child"]').click();
   await until(() => document.querySelector('.session-origin-missing'));
