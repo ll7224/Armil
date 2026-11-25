@@ -14,6 +14,7 @@ import { join, resolve } from 'node:path';
 import { Agent, request } from 'node:https';
 import { request as httpRequest } from 'node:http';
 import { processAlive } from '../../src/core/process-identity.js';
+import { SNAPSHOT_PATTERN } from '../../src/task-center/retention.js';
 import { loadConfig, openReadOnly, parseFlags } from '../acceptance/shared.js';
 
 interface Check { area: '核心健康' | '任务进展' | '待人工决定'; level: 'ok' | 'warn' | 'error' | 'info'; name: string; detail: string }
@@ -52,7 +53,10 @@ const free = fs.bavail * fs.bsize, total = fs.blocks * fs.bsize;
 add({ area: '核心健康', level: free / total < 0.02 ? 'error' : free / total < 0.1 || free < 5e9 ? 'warn' : 'ok', name: '磁盘',
   detail: `${dataDir} 所在磁盘剩余 ${(free / 1e9).toFixed(1)} GB（${Math.round((free / total) * 100)}%）` });
 try {
-  const snapshots = readdirSync(join(dataDir, 'snapshots')).map(file => statSync(join(dataDir, 'snapshots', file)).mtimeMs).sort((a, b) => b - a);
+  const snapshots = readdirSync(join(dataDir, 'snapshots'))
+    .filter(file => SNAPSHOT_PATTERN.test(file))
+    .map(file => statSync(join(dataDir, 'snapshots', file)).mtimeMs)
+    .sort((a, b) => b - a);
   const age = snapshots[0] ? (Date.now() - snapshots[0]) / 3_600_000 : Infinity;
   add({ area: '核心健康', level: age > 36 ? 'warn' : 'ok', name: '每日快照', detail: snapshots[0] ? `最近一份 ${age.toFixed(1)} 小时前，共 ${snapshots.length} 份` : '还没有快照' });
 } catch { add({ area: '核心健康', level: 'warn', name: '每日快照', detail: '还没有快照目录' }); }

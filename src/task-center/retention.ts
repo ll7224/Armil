@@ -11,7 +11,7 @@
  * 5. 数据库：每天一份 VACUUM INTO 快照，只保留最近 snapshotKeep 份。
  * 预览环境：首期没有单独的预览销毁接口，关闭 PR 会触发托管平台对该 PR 预览环境的回收。
  */
-import { existsSync } from 'node:fs';
+import { existsSync, type Dirent, type Stats } from 'node:fs';
 import { mkdir, readdir, readFile, rm, stat, utimes, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { gzipSync } from 'node:zlib';
@@ -24,7 +24,7 @@ const DAY_MS = 86_400_000;
 /** 日志最后写入后至少这么久才压缩，避免压缩到仍在写的文件 */
 const LOG_SETTLE_MS = 10 * 60_000;
 /** 快照文件名：task-center-YYYY-MM-DD.db（UTC 日期） */
-const SNAPSHOT_PATTERN = /^task-center-\d{4}-\d{2}-\d{2}\.db$/;
+export const SNAPSHOT_PATTERN = /^task-center-\d{4}-\d{2}-\d{2}\.db$/;
 
 export interface RetentionOptions {
   store: TaskStore;
@@ -80,11 +80,24 @@ export class RetentionService {
     if (this.sweeping) return report;
     this.sweeping = true;
     try {
-      await this.schedule();
-      await this.enforceDiskLimit(report);
-      await this.runDue(report);
-      await this.rotateLogs(report);
-      await this.snapshot(report);
+      // 各独立维护步骤逐项隔离，避免日志目录偶发异常阻断每日数据库快照。
+      const steps: Array<() => Promise<void>> = [
+        () => this.schedule(),
+        () => this.enforceDiskLimit(report),
+        () => this.runDue(report),
+        () => this.rotateLogs(report),
+        () => this.snapshot(report),
+      ];
+      let firstError: unknown;
+      for (const step of steps) {
+        try {
+          await step();
+        } catch (error) {
+          if (this.options.onError) this.options.onError(error);
+          else firstError ??= error;
+        }
+      }
+      if (firstError !== undefined) throw firstError;
       return report;
     } finally {
       this.sweeping = false;
@@ -205,12 +218,27 @@ export class RetentionService {
     const root = join(dataDir, 'logs');
     if (!existsSync(root)) return;
     const now = this.now();
-    for (const stageId of await readdir(root)) {
+    for (const entry of await readdir(root, { withFileTypes: true })) {
+      if (!entry.isDirectory()) continue;
+      const stageId = entry.name;
       const dir = join(root, stageId);
       const stage = store.getStageTask(stageId);
-      for (const name of await readdir(dir)) {
+      let files: Dirent[];
+      try { files = await readdir(dir, { withFileTypes: true }); }
+      catch (error) {
+        if ((error as NodeJS.ErrnoException).code === 'ENOENT') continue;
+        throw error;
+      }
+      for (const file of files) {
+        if (!file.isFile()) continue;
+        const name = file.name;
         const path = join(dir, name);
-        const info = await stat(path);
+        let info: Stats;
+        try { info = await stat(path); }
+        catch (error) {
+          if ((error as NodeJS.ErrnoException).code === 'ENOENT') continue;
+          throw error;
+        }
         if (name.endsWith('.log') && stage?.status !== 'claimed' && now - info.mtimeMs > LOG_SETTLE_MS) {
           await writeFile(`${path}.gz`, gzipSync(await readFile(path)));
           await utimes(`${path}.gz`, info.atime, info.mtime);
@@ -221,7 +249,11 @@ export class RetentionService {
           report.deletedLogs++;
         }
       }
-      if ((await readdir(dir)).length === 0) await rm(dir, { recursive: true, force: true });
+      try {
+        if ((await readdir(dir)).length === 0) await rm(dir, { recursive: true, force: true });
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
+      }
     }
   }
 
