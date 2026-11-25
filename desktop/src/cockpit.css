@@ -58,7 +58,8 @@
 .cockpit-engine-alert { display: flex; align-items: baseline; justify-content: space-between; gap: 8px; padding-top: 5px; border-top: 1px solid var(--grid); color: var(--stop); font-size: 12px; overflow-wrap: anywhere; }
 .cockpit-quota-list { display: grid; gap: 5px; }
 .cockpit-quota-row { display: grid; gap: 3px; }
-.cockpit-quota-head { display: flex; justify-content: space-between; gap: 8px; font-size: 12px; color: var(--ink-2); }
+.cockpit-quota-head { display: flex; align-items: baseline; justify-content: space-between; gap: 8px; font-size: 12px; color: var(--ink-2); }
+.cockpit-quota-head .n { white-space: nowrap; flex: none; }
 .cockpit-quota-head b { color: var(--ink); }
 .cockpit-quota-track { height: 5px; border-radius: 999px; background: var(--sunk); overflow: hidden; }
 .cockpit-quota-bar { height: 100%; border-radius: 999px; background: var(--run); }

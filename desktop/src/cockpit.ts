@@ -283,7 +283,7 @@ export function engineLabel(engine: string): string { return engine === 'agy' ? 
 export function formatQuotaReset(resetsAt?: string, nowMs = Date.now()): string {
   if (!resetsAt) return '';
   const target = Date.parse(resetsAt);
-  if (Number.isNaN(target)) return '';
+  if (Number.isNaN(target) || target <= 86_400_000) return '';
   const diffMs = target - nowMs;
   if (diffMs <= 60_000) return '即将重置';
   const totalMinutes = Math.round(diffMs / 60_000);

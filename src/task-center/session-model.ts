@@ -94,12 +94,15 @@ type PersistedCatalog = Partial<Record<SessionModelEngine, CatalogEngineEntry>>;
 export const SESSION_MODEL_PATTERN = /^[^\s\x00-\x1f\x7f]{1,160}$/;
 export const SESSION_EFFORT_PATTERN = /^[a-z0-9_-]{1,32}$/i;
 
-const PROBE_TIMEOUT_MS = 8_000;
+const PROBE_TIMEOUT_MS = 12_000;
 const CATALOG_FILE = 'local-model-catalog.json';
 const DEFAULT_PERIODIC_REFRESH_MS = 12 * 60_000;
 const DEFAULT_WATCH_INTERVAL_MS = 3_000;
 const DEFAULT_WATCH_DEBOUNCE_MS = 2_500;
+const DEFAULT_AGY_QUOTA_COOLDOWN_MS = 60_000;
 const STALE_THRESHOLD_MS = 30 * 60_000;
+const MIN_AGY_PRINT_USAGE_VERSION = [1, 1, 11] as const;
+const EPOCH_GUARD_MS = 86_400_000;
 
 export const CANONICAL_EFFORT_ORDER = ['low', 'medium', 'high', 'xhigh', 'max', 'ultra'] as const;
 const EFFORT_RANK = new Map<string, number>(CANONICAL_EFFORT_ORDER.map((level, index) => [level, index]));
@@ -577,6 +580,135 @@ export function parseCodexRateLimits(raw: unknown): CockpitEngineQuota | undefin
   };
 }
 
+/** 仅 agy >= 1.1.11 在 -p 模式下支持只读 /usage、/credits（避免旧版误把斜杠命令当作计费对话） */
+export function supportsAgyPrintUsage(version?: string): boolean {
+  if (typeof version !== 'string') return false;
+  const match = /(\d+)\.(\d+)\.(\d+)/.exec(version.trim());
+  if (!match) return false;
+  const [maj, min, pat] = [Number(match[1]), Number(match[2]), Number(match[3])];
+  const [reqMaj, reqMin, reqPat] = MIN_AGY_PRINT_USAGE_VERSION;
+  if (maj !== reqMaj) return maj > reqMaj;
+  if (min !== reqMin) return min > reqMin;
+  return pat >= reqPat;
+}
+
+function parseTrailingJsonObject(rawOutput: string): Record<string, unknown> | undefined {
+  const cleaned = rawOutput.replace(ANSI_ESCAPE_RE, '').trim();
+  if (!cleaned) return undefined;
+  try {
+    const parsed = JSON.parse(cleaned);
+    if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) return parsed as Record<string, unknown>;
+  } catch { /* fall back to scanning JSON lines */ }
+  const lines = cleaned.split(/\r?\n/);
+  for (let i = lines.length - 1; i >= 0; i--) {
+    const line = lines[i].trim();
+    if (!line.startsWith('{')) continue;
+    try {
+      const parsed = JSON.parse(line);
+      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) return parsed as Record<string, unknown>;
+    } catch { /* keep scanning */ }
+  }
+  return undefined;
+}
+
+function formatAgyGroupLabel(rawName: string): string {
+  const trimmed = rawName.trim();
+  if (!trimmed) return '';
+  if (/gemini/i.test(trimmed)) return 'Gemini';
+  if (/claude.*gpt|gpt.*claude/i.test(trimmed)) return 'Claude/GPT';
+  return trimmed.replace(/\s+models?$/i, '').trim() || trimmed;
+}
+
+function parseAgyBucketWindow(bucket: { window?: unknown; name?: unknown; id?: unknown }): { label: string; windowMinutes?: number; order: number } {
+  const rawWindow = typeof bucket.window === 'string' ? bucket.window.trim().toLowerCase() : '';
+  const rawHint = `${rawWindow} ${typeof bucket.name === 'string' ? bucket.name : ''} ${typeof bucket.id === 'string' ? bucket.id : ''}`.toLowerCase();
+  if (rawWindow === '5h' || /\b5h\b|five\s*hour/.test(rawHint)) {
+    return { label: '5h', windowMinutes: 300, order: 0 };
+  }
+  if (rawWindow === 'daily' || rawWindow === '24h' || /\b24h\b|daily/.test(rawHint)) {
+    return { label: '24h', windowMinutes: 1440, order: 1 };
+  }
+  if (rawWindow === 'weekly' || rawWindow === '7d' || /\b7d\b|week/.test(rawHint)) {
+    return { label: '7d', windowMinutes: 10080, order: 2 };
+  }
+  const fallback = (typeof bucket.window === 'string' && bucket.window.trim())
+    || (typeof bucket.name === 'string' && bucket.name.trim())
+    || (typeof bucket.id === 'string' && bucket.id.trim())
+    || 'quota';
+  return { label: fallback, order: 3 };
+}
+
+/** 解析 `agy -p /usage --output-format json` 输出（多模型分组 × 5h/7d 窗口，过滤 1970 零值重置时间） */
+export function parseAgyUsageOutput(rawOutput: string): CockpitEngineQuota | undefined {
+  const payload = parseTrailingJsonObject(rawOutput);
+  if (!payload) return undefined;
+  if (typeof payload.status === 'string' && payload.status.toUpperCase() !== 'SUCCESS') return undefined;
+  const cmd = payload.command && typeof payload.command === 'object'
+    ? payload.command as { name?: unknown; data?: unknown }
+    : undefined;
+  if (cmd?.name !== undefined && cmd.name !== 'usage' && cmd.name !== 'quota') return undefined;
+  const data = (cmd?.data && typeof cmd.data === 'object' ? cmd.data : payload) as { groups?: unknown };
+  if (!Array.isArray(data.groups)) return undefined;
+
+  const windows: CockpitQuotaWindow[] = [];
+  for (const rawGroup of data.groups) {
+    if (!rawGroup || typeof rawGroup !== 'object') continue;
+    const group = rawGroup as { name?: unknown; buckets?: unknown };
+    if (!Array.isArray(group.buckets)) continue;
+    const groupLabel = typeof group.name === 'string' ? formatAgyGroupLabel(group.name) : '';
+    const parsedBuckets: Array<{ order: number; win: CockpitQuotaWindow }> = [];
+    for (const rawBucket of group.buckets) {
+      if (!rawBucket || typeof rawBucket !== 'object') continue;
+      const bucket = rawBucket as {
+        id?: unknown; name?: unknown; window?: unknown;
+        remaining_fraction?: unknown; reset_time?: unknown;
+      };
+      if (typeof bucket.remaining_fraction !== 'number' || !Number.isFinite(bucket.remaining_fraction)) continue;
+      const remaining = Math.max(0, Math.min(1, bucket.remaining_fraction));
+      const usedPercent = Math.max(0, Math.min(100, Math.round((1 - remaining) * 100)));
+      const meta = parseAgyBucketWindow(bucket);
+      let resetsAt: string | undefined;
+      if (typeof bucket.reset_time === 'string' && bucket.reset_time.trim()) {
+        const parsedMs = Date.parse(bucket.reset_time);
+        if (Number.isFinite(parsedMs) && parsedMs > EPOCH_GUARD_MS) {
+          resetsAt = new Date(parsedMs).toISOString();
+        }
+      }
+      const label = groupLabel ? `${groupLabel} · ${meta.label}` : meta.label;
+      parsedBuckets.push({
+        order: meta.order,
+        win: {
+          label,
+          ...(meta.windowMinutes !== undefined ? { windowMinutes: meta.windowMinutes } : {}),
+          usedPercent,
+          ...(resetsAt ? { resetsAt } : {}),
+        },
+      });
+    }
+    parsedBuckets.sort((a, b) => a.order - b.order);
+    for (const item of parsedBuckets) windows.push(item.win);
+  }
+  return windows.length ? { windows } : undefined;
+}
+
+/** 解析 `agy -p /credits --output-format json` 输出（正余额才展示 AI Credits 摘要） */
+export function parseAgyCreditsOutput(rawOutput: string): { remainingCredits: number; creditsSummary?: string } | undefined {
+  const payload = parseTrailingJsonObject(rawOutput);
+  if (!payload) return undefined;
+  if (typeof payload.status === 'string' && payload.status.toUpperCase() !== 'SUCCESS') return undefined;
+  const cmd = payload.command && typeof payload.command === 'object'
+    ? payload.command as { name?: unknown; data?: unknown }
+    : undefined;
+  if (cmd?.name !== undefined && cmd.name !== 'credits') return undefined;
+  const data = (cmd?.data && typeof cmd.data === 'object' ? cmd.data : payload) as { remaining_credits?: unknown };
+  if (typeof data.remaining_credits !== 'number' || !Number.isFinite(data.remaining_credits)) return undefined;
+  const remainingCredits = Math.max(0, data.remaining_credits);
+  return {
+    remainingCredits,
+    ...(remainingCredits > 0 ? { creditsSummary: `AI Credits 余额 ${remainingCredits}` } : {}),
+  };
+}
+
 /** 解析 ACP session/new / session/load / config_option_update 中的 configOptions 数组 */
 export function parseAgyConfigOptions(options: unknown): {
   configId?: string;
@@ -993,7 +1125,12 @@ async function probeAgyModelsCli(command: string[], env: NodeJS.ProcessEnv, time
 }
 
 /** 仅执行 agy acp initialize → authenticate（不调用 session/new，零空会话污染），获取版本与订阅档位 */
-async function probeAgyAcpAuth(command: string[], env: NodeJS.ProcessEnv, timeoutMs: number): Promise<{ version?: string; tierName?: string } | undefined> {
+async function probeAgyAcpAuth(
+  command: string[],
+  env: NodeJS.ProcessEnv,
+  timeoutMs: number,
+  onVersion?: (version: string) => void,
+): Promise<{ version?: string; tierName?: string } | undefined> {
   const [bin, ...baseArgs] = command;
   if (!bin) return undefined;
   const args = baseArgs.includes('acp') ? baseArgs : [...baseArgs, 'acp'];
@@ -1027,7 +1164,10 @@ async function probeAgyAcpAuth(command: string[], env: NodeJS.ProcessEnv, timeou
           const msg = JSON.parse(line) as { id?: number; result?: Record<string, unknown>; error?: unknown };
           if (msg.id === 1 && !msg.error && msg.result) {
             const agentInfo = msg.result.agentInfo as { version?: unknown } | undefined;
-            if (typeof agentInfo?.version === 'string' && agentInfo.version.trim()) version = agentInfo.version.trim();
+            if (typeof agentInfo?.version === 'string' && agentInfo.version.trim()) {
+              version = agentInfo.version.trim();
+              onVersion?.(version);
+            }
             const methods = Array.isArray(msg.result.authMethods) ? msg.result.authMethods as Array<{ id?: unknown }> : [];
             const methodId = typeof methods[0]?.id === 'string' ? methods[0].id : 'oauth-personal';
             child.stdin?.write(`${JSON.stringify({ jsonrpc: '2.0', id: 2, method: 'authenticate', params: { methodId } })}\n`);
@@ -1044,13 +1184,104 @@ async function probeAgyAcpAuth(command: string[], env: NodeJS.ProcessEnv, timeou
   });
 }
 
+async function probeAgyPrintCommand(
+  command: string[],
+  slashCmd: '/usage' | '/credits',
+  env: NodeJS.ProcessEnv,
+  timeoutMs: number,
+): Promise<{ exitCode: number | null; stdout: string } | undefined> {
+  const base = agyBaseBinary(command);
+  if (!base) return undefined;
+  return new Promise(resolve => {
+    let settled = false;
+    let out = '';
+    const finish = (result?: { exitCode: number | null; stdout: string }) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      try { child.kill('SIGTERM'); } catch {}
+      resolve(result);
+    };
+    let child: ReturnType<typeof spawn>;
+    try {
+      child = spawn(base.bin, [...base.prefixArgs, '-p', slashCmd, '--output-format', 'json'], {
+        env: { ...process.env, ...env },
+        stdio: ['ignore', 'pipe', 'ignore'],
+      });
+    } catch { resolve(undefined); return; }
+    const timer = setTimeout(() => finish(undefined), timeoutMs);
+    child.once('error', () => finish(undefined));
+    child.stdout?.on('data', bytes => { out += String(bytes); });
+    child.once('close', code => {
+      finish({ exitCode: code, stdout: out });
+    });
+  });
+}
+
+export interface AgyQuotaProbeResult {
+  quota?: CockpitEngineQuota;
+  apiKeyDetected?: boolean;
+  creditsChecked?: boolean;
+}
+
+async function probeAgyQuotaCli(
+  command: string[],
+  env: NodeJS.ProcessEnv,
+  timeoutMs: number,
+  includeCredits: boolean,
+): Promise<AgyQuotaProbeResult | undefined> {
+  const [usageRes, initialCreditsRes] = await Promise.all([
+    probeAgyPrintCommand(command, '/usage', env, timeoutMs),
+    includeCredits ? probeAgyPrintCommand(command, '/credits', env, timeoutMs) : Promise.resolve(undefined),
+  ]);
+  if (usageRes?.exitCode === 2) {
+    return { apiKeyDetected: true };
+  }
+  const quota = usageRes ? parseAgyUsageOutput(usageRes.stdout) : undefined;
+  let creditsRes = initialCreditsRes;
+  let creditsChecked = includeCredits && creditsRes !== undefined;
+  if (!includeCredits && quota?.windows.some(win => win.usedPercent >= 100)) {
+    creditsRes = await probeAgyPrintCommand(command, '/credits', env, timeoutMs);
+    creditsChecked = creditsRes !== undefined;
+  }
+  const credits = creditsRes && creditsRes.exitCode !== 2 ? parseAgyCreditsOutput(creditsRes.stdout) : undefined;
+  if (!quota) return undefined;
+  return {
+    quota: {
+      ...quota,
+      ...(credits?.creditsSummary ? { creditsSummary: credits.creditsSummary } : {}),
+    },
+    creditsChecked,
+  };
+}
+
 async function probeAgyStatusAndModels(command: string[], env: NodeJS.ProcessEnv, timeoutMs: number): Promise<CatalogEngineEntry | undefined> {
+  // initialize 响应在毫秒级即返回版本号；确认 >= 1.1.11 且无 GEMINI_API_KEY 时立即并行拉起 /usage 与 /credits，避免与 models/authenticate 串行叠加耗时
+  let eagerQuotaPromise: Promise<AgyQuotaProbeResult | undefined> | undefined;
   const [models, auth] = await Promise.all([
     probeAgyModelsCli(command, env, timeoutMs),
-    probeAgyAcpAuth(command, env, timeoutMs),
+    probeAgyAcpAuth(command, env, timeoutMs, version => {
+      if (!env.GEMINI_API_KEY && supportsAgyPrintUsage(version) && !eagerQuotaPromise) {
+        eagerQuotaPromise = probeAgyQuotaCli(command, env, timeoutMs, true);
+      }
+    }),
   ]);
   if (!models && !auth) return undefined;
-  const hasApiKey = Boolean(env.GEMINI_API_KEY && !auth?.tierName);
+  let hasApiKey = Boolean(env.GEMINI_API_KEY && !auth?.tierName);
+  let quotaResult: AgyQuotaProbeResult | undefined;
+  const printUsageSupported = supportsAgyPrintUsage(auth?.version);
+  if (!hasApiKey && printUsageSupported) {
+    quotaResult = await (eagerQuotaPromise ?? probeAgyQuotaCli(command, env, timeoutMs, true));
+    if (quotaResult?.apiKeyDetected) hasApiKey = true;
+  }
+  const quota = !hasApiKey && quotaResult?.quota?.windows.length ? quotaResult.quota : undefined;
+  const quotaState: CockpitEngineQuotaState = hasApiKey
+    ? 'relay'
+    : quota
+      ? 'available'
+      : auth?.version && !printUsageSupported
+        ? 'unsupported'
+        : 'unavailable';
   return {
     options: models?.options ?? [],
     ...(models?.detectedDefault ? { detectedDefault: models.detectedDefault } : {}),
@@ -1059,7 +1290,8 @@ async function probeAgyStatusAndModels(command: string[], env: NodeJS.ProcessEnv
     ...(auth?.version ? { version: auth.version } : {}),
     routeKind: hasApiKey ? 'api-key' : 'official',
     routeLabel: auth?.tierName ?? (hasApiKey ? 'Gemini API Key' : 'Antigravity'),
-    quotaState: hasApiKey ? 'relay' : 'unsupported',
+    quotaState,
+    ...(quota ? { quota } : {}),
     probedAt: new Date().toISOString(),
   };
 }
@@ -1080,6 +1312,7 @@ export function watchedFilesForEngine(engine: SessionModelEngine, env: NodeJS.Pr
     return [join(dir, 'auth.json'), join(dir, 'config.toml')];
   }
   return [
+    join(home, '.gemini', 'antigravity-cli', 'settings.json'),
     join(home, '.gemini', 'settings.json'),
     join(home, '.gemini', 'oauth_creds.json'),
     join(home, '.gemini', 'antigravity', 'config.json'),
@@ -1105,6 +1338,8 @@ export interface LocalModelCatalogOptions {
   env?: NodeJS.ProcessEnv;
   timeoutMs?: number;
   probe?: (engine: SessionModelEngine) => Promise<CatalogEngineEntry | undefined>;
+  probeAgyQuota?: () => Promise<AgyQuotaProbeResult | undefined>;
+  agyQuotaCooldownMs?: number;
   periodicRefreshMs?: number;
   watchIntervalMs?: number;
   watchDebounceMs?: number;
@@ -1116,6 +1351,8 @@ export class LocalModelCatalog {
   private readonly file: string;
   private cache: PersistedCatalog = {};
   private readonly inflight = new Map<SessionModelEngine, Promise<void>>();
+  private agyQuotaInflight?: Promise<void>;
+  private lastAgyQuotaProbeAt = 0;
   private readonly runtimeAlerts = new Map<SessionModelEngine, CockpitEngineAlert>();
   private readonly watchedFingerprints = new Map<SessionModelEngine, string>();
   private readonly debounceTimers = new Map<SessionModelEngine, ReturnType<typeof setTimeout>>();
@@ -1179,7 +1416,7 @@ export class LocalModelCatalog {
         ? { routeKind: 'relay', routeLabel: `中转 · ${customHost}`, quotaState: 'relay' }
         : { routeKind: 'unknown', routeLabel: '等待探测', quotaState: 'unavailable' };
     } else {
-      fallbackRoute = { routeKind: 'unknown', routeLabel: '等待探测', quotaState: 'unsupported' };
+      fallbackRoute = { routeKind: 'unknown', routeLabel: '等待探测', quotaState: 'unavailable' };
     }
 
     return {
@@ -1268,6 +1505,78 @@ export class LocalModelCatalog {
     };
     this.cache = { ...this.cache, codex: next };
     this.save();
+  }
+
+  /**
+   * 轮次结束后静默刷新 agy 额度（单飞合并 + 冷却节流，默认 60s 内不重复拉起子进程）：
+   * 仅执行轻量 `agy -p /usage --output-format json`（不重跑 `agy models` / `agy acp`），
+   * 仅当某桶已满 100% 时才按需补查 `/credits`，绝不阻塞会话主流程。
+   */
+  scheduleAgyQuotaRefresh(options?: { force?: boolean }): Promise<void> | undefined {
+    if (this.stopped || this.inflight.has('agy') || this.agyQuotaInflight) return this.agyQuotaInflight;
+    const prev = this.cache.agy;
+    if (prev?.routeKind === 'api-key' || prev?.routeKind === 'relay' || prev?.quotaState === 'relay') return undefined;
+    if (!this.options.probeAgyQuota && !supportsAgyPrintUsage(prev?.version)) return undefined;
+    const cooldownMs = this.options.agyQuotaCooldownMs ?? DEFAULT_AGY_QUOTA_COOLDOWN_MS;
+    const now = Date.now();
+    if (!options?.force && cooldownMs > 0 && this.lastAgyQuotaProbeAt > 0 && now - this.lastAgyQuotaProbeAt < cooldownMs) {
+      return undefined;
+    }
+    this.lastAgyQuotaProbeAt = now;
+    const task = (async () => {
+      try {
+        const timeoutMs = this.options.timeoutMs ?? PROBE_TIMEOUT_MS;
+        const env = this.options.env ?? process.env;
+        const res = this.options.probeAgyQuota
+          ? await Promise.race([
+            this.options.probeAgyQuota(),
+            new Promise<undefined>(resolve => setTimeout(() => resolve(undefined), timeoutMs)),
+          ])
+          : await probeAgyQuotaCli(this.options.agyCommand ?? ['agy', 'acp'], env, timeoutMs, false);
+        if (this.stopped || !res) return;
+        const latest = this.cache.agy;
+        if (res.apiKeyDetected) {
+          const next: CatalogEngineEntry = {
+            ...latest,
+            options: latest?.options ?? [],
+            routeKind: 'api-key',
+            routeLabel: latest?.routeLabel && latest.routeLabel !== 'Antigravity' ? latest.routeLabel : 'Gemini API Key',
+            quotaState: 'relay',
+            probedAt: new Date().toISOString(),
+          };
+          delete next.quota;
+          this.cache = { ...this.cache, agy: next };
+          this.save();
+          return;
+        }
+        if (res.quota?.windows.length) {
+          const creditsSummary = res.creditsChecked
+            ? res.quota.creditsSummary
+            : res.quota.creditsSummary ?? latest?.quota?.creditsSummary;
+          const mergedQuota: CockpitEngineQuota = {
+            ...res.quota,
+            ...(creditsSummary ? { creditsSummary } : {}),
+          };
+          const next: CatalogEngineEntry = {
+            ...latest,
+            options: latest?.options ?? [],
+            routeKind: latest?.routeKind ?? 'official',
+            routeLabel: latest?.routeLabel ?? 'Antigravity',
+            quotaState: 'available',
+            quota: mergedQuota,
+            probedAt: new Date().toISOString(),
+          };
+          this.cache = { ...this.cache, agy: next };
+          this.save();
+        }
+      } catch { /* post-turn agy quota refresh is best-effort */ }
+      finally {
+        this.lastAgyQuotaProbeAt = Date.now();
+        this.agyQuotaInflight = undefined;
+      }
+    })();
+    this.agyQuotaInflight = task;
+    return task;
   }
 
   /** 启动周期巡检与本机凭据/配置文件 mtime 变更监听（防抖触发单引擎重探） */
@@ -1364,9 +1673,13 @@ export class LocalModelCatalog {
             options: entry.options.length ? entry.options : prev?.options ?? [],
             probedAt: entry.probedAt ?? new Date().toISOString(),
           };
+          if (!entry.quota && entry.quotaState && entry.quotaState !== 'available') {
+            delete merged.quota;
+          }
           delete merged.error;
           this.cache = { ...this.cache, [engine]: merged };
           this.save();
+          if (engine === 'agy') this.lastAgyQuotaProbeAt = Date.now();
           if (isExplicitRefresh) this.runtimeAlerts.delete(engine);
         } else if (isExplicitRefresh) {
           const prev = this.cache[engine];

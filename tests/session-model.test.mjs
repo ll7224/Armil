@@ -11,12 +11,16 @@ import {
   mergeAgentModelCatalog,
   normalizeRequestedModel,
   parseAgyConfigOptions,
+  parseAgyCreditsOutput,
   parseAgyModelsOutput,
+  parseAgyUsageOutput,
   parseClaudeModelsPayload,
   parseCodexModelsPayload,
   parseCodexRateLimits,
   redactAlertSummary,
+  supportsAgyPrintUsage,
   validateSessionModel,
+  watchedFilesForEngine,
 } from '../src/task-center/session-model.ts';
 import { parseTaskCenterConfig } from '../src/task-center/config.ts';
 
@@ -274,4 +278,208 @@ test('redaction, rate limit parsing, runtime alerts, and mtime-driven auto refre
   }
   assert.equal(probeCount, 2, 'changing auth.json triggers debounced auto-reprobe');
   assert.equal(catalog.engineStatus('codex').modelCount, 1);
+});
+
+test('agy print usage/credits parsers, version gating, watched files, and throttled post-turn refresh work end-to-end', async t => {
+  assert.equal(supportsAgyPrintUsage('1.1.10'), false);
+  assert.equal(supportsAgyPrintUsage('1.0.99'), false);
+  assert.equal(supportsAgyPrintUsage('1.1.11'), true);
+  assert.equal(supportsAgyPrintUsage('1.5.17'), true);
+  assert.equal(supportsAgyPrintUsage('2.0.0-beta.1'), true);
+  assert.equal(supportsAgyPrintUsage(undefined), false);
+  assert.equal(supportsAgyPrintUsage('invalid'), false);
+
+  const realUsageJson = JSON.stringify({
+    conversation_id: '',
+    status: 'SUCCESS',
+    num_turns: 0,
+    usage: { input_tokens: 0, output_tokens: 0, total_tokens: 0 },
+    command: {
+      name: 'usage',
+      data: {
+        groups: [
+          {
+            name: 'Gemini Models',
+            buckets: [
+              { id: 'gemini-weekly', name: 'Weekly Limit Remaining', window: 'weekly', remaining_fraction: 0.9641, reset_time: '2026-12-01T03:17:28Z' },
+              { id: 'gemini-5h', name: 'Five Hour Limit Remaining', window: '5h', remaining_fraction: 0.9558, reset_time: '2026-11-25T11:55:12Z' },
+            ],
+          },
+          {
+            name: 'Claude and GPT models',
+            buckets: [
+              { id: '3p-weekly', name: 'Weekly Limit Remaining', window: 'weekly', remaining_fraction: 1, reset_time: '1970-01-01T00:00:00Z' },
+              { id: '3p-5h', name: 'Five Hour Limit Remaining', window: '5h', remaining_fraction: 1, reset_time: '1970-01-01T00:00:00Z' },
+            ],
+          },
+        ],
+      },
+    },
+  });
+  const parsed = parseAgyUsageOutput(`noise line before json\n${realUsageJson}\n`);
+  assert.deepEqual(parsed, {
+    windows: [
+      { label: 'Gemini · 5h', windowMinutes: 300, usedPercent: 4, resetsAt: '2026-11-25T11:55:12.000Z' },
+      { label: 'Gemini · 7d', windowMinutes: 10080, usedPercent: 4, resetsAt: '2026-12-01T03:17:28.000Z' },
+      { label: 'Claude/GPT · 5h', windowMinutes: 300, usedPercent: 0 },
+      { label: 'Claude/GPT · 7d', windowMinutes: 10080, usedPercent: 0 },
+    ],
+  });
+  assert.equal(parseAgyUsageOutput('{"status":"ERROR"}'), undefined);
+
+  assert.deepEqual(
+    parseAgyCreditsOutput('{"status":"SUCCESS","command":{"name":"credits","data":{"remaining_credits":0}}}'),
+    { remainingCredits: 0 },
+  );
+  assert.deepEqual(
+    parseAgyCreditsOutput('{"status":"SUCCESS","command":{"name":"credits","data":{"remaining_credits":250}}}'),
+    { remainingCredits: 250, creditsSummary: 'AI Credits 余额 250' },
+  );
+
+  const root = mkdtempSync(join(tmpdir(), 'agy-quota-probe-'));
+  t.after(() => rmSync(root, { recursive: true, force: true, maxRetries: 3 }));
+  assert.ok(watchedFilesForEngine('agy', { HOME: root }).includes(join(root, '.gemini', 'antigravity-cli', 'settings.json')));
+
+  // End-to-end fake agy subprocess covering models + acp + -p /usage + -p /credits + exit-code-2 API key downgrade
+  const fakeAgy = join(root, 'fake-agy.cjs');
+  const invocationLog = join(root, 'invocations.jsonl');
+  writeFileSync(fakeAgy, `
+const fs = require('node:fs');
+const args = process.argv.slice(2);
+fs.appendFileSync(${JSON.stringify(invocationLog)}, JSON.stringify(args) + '\\n');
+const version = process.env.FAKE_AGY_VERSION || '1.5.17';
+const mode = process.env.FAKE_AGY_MODE || 'oauth';
+if (args[0] === 'models') {
+  process.stdout.write('gemini-4-neon-high   Gemini 4 Neon (High)\\ngemini-4-neon-low    Gemini 4 Neon (Low)\\n');
+  process.exit(0);
+}
+if (args[0] === '-p' && args[1] === '/usage') {
+  if (mode === 'apikey') process.exit(2);
+  const rem = Number(process.env.FAKE_AGY_REM || '0.72');
+  process.stdout.write(JSON.stringify({
+    conversation_id: '',
+    status: 'SUCCESS',
+    num_turns: 0,
+    command: {
+      name: 'usage',
+      data: {
+        groups: [
+          {
+            name: 'Gemini Models',
+            buckets: [
+              { id: 'gemini-weekly', window: 'weekly', remaining_fraction: 0.9, reset_time: '2026-12-01T03:17:28Z' },
+              { id: 'gemini-5h', window: '5h', remaining_fraction: rem, reset_time: '2026-11-25T11:55:12Z' },
+            ],
+          },
+          {
+            name: 'Claude and GPT models',
+            buckets: [
+              { id: '3p-weekly', window: 'weekly', remaining_fraction: 1, reset_time: '1970-01-01T00:00:00Z' },
+              { id: '3p-5h', window: '5h', remaining_fraction: 1, reset_time: '1970-01-01T00:00:00Z' },
+            ],
+          },
+        ],
+      },
+    },
+  }) + '\\n');
+  process.exit(0);
+}
+if (args[0] === '-p' && args[1] === '/credits') {
+  if (mode === 'apikey') process.exit(2);
+  process.stdout.write(JSON.stringify({
+    status: 'SUCCESS',
+    command: { name: 'credits', data: { remaining_credits: Number(process.env.FAKE_AGY_CREDITS || '120') } },
+  }) + '\\n');
+  process.exit(0);
+}
+if (args[0] === 'acp') {
+  let buf = '';
+  process.stdin.on('data', d => {
+    buf += String(d);
+    let nl;
+    while ((nl = buf.indexOf('\\n')) >= 0) {
+      const line = buf.slice(0, nl).trim();
+      buf = buf.slice(nl + 1);
+      if (!line) continue;
+      const msg = JSON.parse(line);
+      if (msg.method === 'initialize') {
+        process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: { protocolVersion: 1, agentInfo: { version }, authMethods: [{ id: 'oauth-personal' }] } }) + '\\n');
+      } else if (msg.method === 'authenticate') {
+        const meta = mode === 'apikey' ? {} : { antigravity: { tier: { name: 'Google AI Ultra' } } };
+        process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: { _meta: meta } }) + '\\n');
+      }
+    }
+  });
+}
+`);
+
+  const env = { HOME: root, FAKE_AGY_VERSION: '1.5.17', FAKE_AGY_MODE: 'oauth', FAKE_AGY_REM: '0.72', FAKE_AGY_CREDITS: '120' };
+  const catalog = new LocalModelCatalog(join(root, 'data'), {
+    agyCommand: [process.execPath, fakeAgy, 'acp'],
+    env,
+    agyQuotaCooldownMs: 60_000,
+    periodicRefreshMs: 0,
+    watchIntervalMs: 0,
+  });
+  await catalog.warm(['agy']);
+  const status = catalog.engineStatus('agy');
+  assert.equal(status.version, '1.5.17');
+  assert.equal(status.routeKind, 'official');
+  assert.equal(status.routeLabel, 'Google AI Ultra');
+  assert.equal(status.quotaState, 'available');
+  assert.equal(status.quota?.windows.length, 4);
+  assert.equal(status.quota?.windows[0].label, 'Gemini · 5h');
+  assert.equal(status.quota?.windows[0].usedPercent, 28);
+  assert.equal(status.quota?.windows[2].label, 'Claude/GPT · 5h');
+  assert.equal(status.quota?.windows[2].resetsAt, undefined);
+  assert.equal(status.quota?.creditsSummary, 'AI Credits 余额 120');
+
+  // Post-turn refresh respects cooldown unless forced, and preserves creditsSummary on lightweight /usage-only refresh
+  const countBeforeCooldown = readFileSync(invocationLog, 'utf8').trim().split('\n').length;
+  assert.equal(catalog.scheduleAgyQuotaRefresh(), undefined, 'cooldown suppresses immediate re-probe');
+  assert.equal(readFileSync(invocationLog, 'utf8').trim().split('\n').length, countBeforeCooldown);
+
+  env.FAKE_AGY_REM = '0.55';
+  await catalog.scheduleAgyQuotaRefresh({ force: true });
+  const afterForce = catalog.engineStatus('agy');
+  assert.equal(afterForce.quota?.windows[0].usedPercent, 45);
+  assert.equal(afterForce.quota?.creditsSummary, 'AI Credits 余额 120', 'lightweight refresh preserves creditsSummary when not exhausted');
+  const callsAfterForce = readFileSync(invocationLog, 'utf8').trim().split('\n').slice(countBeforeCooldown).map(l => JSON.parse(l));
+  assert.deepEqual(callsAfterForce, [['-p', '/usage', '--output-format', 'json']], 'post-turn refresh spawns only /usage when not at 100%');
+
+  // When a bucket reaches 100%, post-turn refresh also checks /credits on demand
+  const countBeforeExhausted = readFileSync(invocationLog, 'utf8').trim().split('\n').length;
+  env.FAKE_AGY_REM = '0';
+  env.FAKE_AGY_CREDITS = '95';
+  await catalog.scheduleAgyQuotaRefresh({ force: true });
+  const afterExhausted = catalog.engineStatus('agy');
+  assert.equal(afterExhausted.quota?.windows[0].usedPercent, 100);
+  assert.equal(afterExhausted.quota?.creditsSummary, 'AI Credits 余额 95');
+  const callsAfterExhausted = readFileSync(invocationLog, 'utf8').trim().split('\n').slice(countBeforeExhausted).map(l => JSON.parse(l));
+  assert.deepEqual(callsAfterExhausted, [
+    ['-p', '/usage', '--output-format', 'json'],
+    ['-p', '/credits', '--output-format', 'json'],
+  ]);
+
+  // Exit code 2 from -p /usage downgrades cleanly to relay/api-key and clears stale quota
+  env.FAKE_AGY_MODE = 'apikey';
+  await catalog.refresh(['agy']);
+  const apiKeyStatus = catalog.engineStatus('agy');
+  assert.equal(apiKeyStatus.routeKind, 'api-key');
+  assert.equal(apiKeyStatus.quotaState, 'relay');
+  assert.equal(apiKeyStatus.quota, undefined);
+
+  // Older agy (< 1.1.11) never invokes -p /usage and reports unsupported
+  const oldLogStart = readFileSync(invocationLog, 'utf8').trim().split('\n').length;
+  const oldCatalog = new LocalModelCatalog(join(root, 'data-old'), {
+    agyCommand: [process.execPath, fakeAgy, 'acp'],
+    env: { HOME: root, FAKE_AGY_VERSION: '1.1.10', FAKE_AGY_MODE: 'oauth' },
+    periodicRefreshMs: 0,
+    watchIntervalMs: 0,
+  });
+  await oldCatalog.warm(['agy']);
+  assert.equal(oldCatalog.engineStatus('agy').quotaState, 'unsupported');
+  const oldCalls = readFileSync(invocationLog, 'utf8').trim().split('\n').slice(oldLogStart).map(l => JSON.parse(l));
+  assert.equal(oldCalls.some(args => args[0] === '-p'), false, 'old agy never calls -p /usage');
+  assert.equal(oldCatalog.scheduleAgyQuotaRefresh({ force: true }), undefined, 'old agy skips post-turn quota probe');
 });

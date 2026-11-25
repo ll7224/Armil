@@ -708,7 +708,8 @@ export class CockpitApp {
       const bars = status.quota.windows.map(win => {
         const resetText = formatQuotaReset(win.resetsAt);
         const warn = win.usedPercent >= 85 ? ' is-warn' : '';
-        return `<div class="cockpit-quota-row"><div class="cockpit-quota-head"><span>${esc(win.label)} 窗口</span><span class="n"><b>已用 ${win.usedPercent}%</b>${resetText ? ` · ${esc(resetText)}` : ''}</span></div><div class="cockpit-quota-track"><div class="cockpit-quota-bar${warn}" style="width:${Math.max(0, Math.min(100, win.usedPercent))}%"></div></div></div>`;
+        const label = win.label.includes('·') ? win.label : `${win.label} 窗口`;
+        return `<div class="cockpit-quota-row"><div class="cockpit-quota-head"><span>${esc(label)}</span><span class="n"><b>已用 ${win.usedPercent}%</b>${resetText ? ` · ${esc(resetText)}` : ''}</span></div><div class="cockpit-quota-track"><div class="cockpit-quota-bar${warn}" style="width:${Math.max(0, Math.min(100, win.usedPercent))}%"></div></div></div>`;
       }).join('');
       const extra = [status.quota.creditsSummary, status.quota.spendControlReached ? '已达消费上限' : ''].filter(Boolean).join(' · ');
       detailHtml = `<div class="cockpit-quota-list">${bars}${extra ? `<div class="cockpit-engine-sub">${esc(extra)}</div>` : ''}</div>`;

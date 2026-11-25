@@ -40,10 +40,19 @@ test('cockpit API exposes engines in /cockpit and supports POST /cockpit/engines
       if (engine === 'agy') {
         return {
           options: [{ value: 'gemini-4-neon', label: 'Gemini 4 Neon', supportedEfforts: ['low', 'medium', 'high', 'xhigh'], defaultEffort: 'high' }],
-          version: '1.5.15',
+          version: '1.5.17',
           routeKind: 'official',
-          routeLabel: 'Google AI Pro',
-          quotaState: 'unsupported',
+          routeLabel: 'Google AI Ultra',
+          quotaState: 'available',
+          quota: {
+            windows: [
+              { label: 'Gemini · 5h', windowMinutes: 300, usedPercent: 4, resetsAt: '2026-11-25T11:55:12.000Z' },
+              { label: 'Gemini · 7d', windowMinutes: 10080, usedPercent: 4, resetsAt: '2026-12-01T03:17:28.000Z' },
+              { label: 'Claude/GPT · 5h', windowMinutes: 300, usedPercent: 0 },
+              { label: 'Claude/GPT · 7d', windowMinutes: 10080, usedPercent: 0 },
+            ],
+            creditsSummary: 'AI Credits 余额 50',
+          },
           probedAt: '2026-11-23T15:00:00.000Z',
         };
       }
@@ -102,8 +111,11 @@ test('cockpit API exposes engines in /cockpit and supports POST /cockpit/engines
   assert.equal(claudeStatus?.routeLabel, '中转 · vm2api');
   assert.equal(claudeStatus?.lastRuntimeAlert?.code, 'auth_expired');
   assert.equal(codexStatus?.quota?.windows[0].usedPercent, 18);
-  assert.equal(agyStatus?.routeLabel, 'Google AI Pro');
-  assert.equal(agyStatus?.quotaState, 'unsupported');
+  assert.equal(agyStatus?.routeLabel, 'Google AI Ultra');
+  assert.equal(agyStatus?.quotaState, 'available');
+  assert.equal(agyStatus?.quota?.windows.length, 4);
+  assert.equal(agyStatus?.quota?.windows[0].label, 'Gemini · 5h');
+  assert.equal(agyStatus?.quota?.creditsSummary, 'AI Credits 余额 50');
   assert.deepEqual(initialBody.agents.find(a => a.id === 'agy')?.models?.find(m => m.value === 'gemini-4-neon')?.supportedEfforts, ['low', 'medium', 'high', 'xhigh']);
 
   const refreshOne = await fetch(`${baseUrl}/api/v1/cockpit/engines/refresh`, {
@@ -169,10 +181,19 @@ test('cockpit DOM: left icon rail hosts popovers, collapses nav, displays relay/
       },
       {
         engine: 'agy',
-        version: '1.5.15',
+        version: '1.5.17',
         routeKind: 'official',
-        routeLabel: 'Google AI Pro',
-        quotaState: 'unsupported',
+        routeLabel: 'Google AI Ultra',
+        quotaState: 'available',
+        quota: {
+          windows: [
+            { label: 'Gemini · 5h', windowMinutes: 300, usedPercent: 12, resetsAt: new Date(Date.now() + 75 * 60_000).toISOString() },
+            { label: 'Gemini · 7d', windowMinutes: 10080, usedPercent: 6, resetsAt: new Date(Date.now() + 5 * 24 * 3600_000).toISOString() },
+            { label: 'Claude/GPT · 5h', windowMinutes: 300, usedPercent: 0, resetsAt: '1970-01-01T00:00:00Z' },
+            { label: 'Claude/GPT · 7d', windowMinutes: 10080, usedPercent: 0 },
+          ],
+          creditsSummary: 'AI Credits 余额 50',
+        },
         modelCount: 11,
         probedAt: new Date().toISOString(),
       },
@@ -238,9 +259,15 @@ test('cockpit DOM: left icon rail hosts popovers, collapses nav, displays relay/
   const enginesPopover = document.querySelector('[data-rail-popover="engines"]');
   assert.equal(enginesPopover.hidden, false);
   assert.match(enginesPopover.textContent, /ChatGPT Plus/);
+  assert.match(enginesPopover.textContent, /5h 窗口/);
   assert.match(enginesPopover.textContent, /已用 24%/);
-  assert.match(enginesPopover.textContent, /Google AI Pro/);
-  assert.match(enginesPopover.textContent, /CLI 未提供剩余额度接口/);
+  assert.match(enginesPopover.textContent, /Google AI Ultra/);
+  assert.match(enginesPopover.textContent, /Gemini · 5h/);
+  assert.match(enginesPopover.textContent, /Gemini · 7d/);
+  assert.match(enginesPopover.textContent, /Claude\/GPT · 5h/);
+  assert.match(enginesPopover.textContent, /Claude\/GPT · 7d/);
+  assert.match(enginesPopover.textContent, /AI Credits 余额 50/);
+  assert.doesNotMatch(enginesPopover.textContent, /即将重置/, 'epoch 0 reset_time must not display as resetting soon');
   assert.match(enginesPopover.textContent, /中转 · vm2api/);
   assert.match(enginesPopover.textContent, /403 vm2api: api_key_expired/);
 
@@ -252,6 +279,9 @@ test('cockpit DOM: left icon rail hosts popovers, collapses nav, displays relay/
   agentSelect.value = 'codex';
   agentSelect.dispatchEvent(new dom.window.Event('change', { bubbles: true }));
   assert.match(strip.textContent, /Codex · ChatGPT Plus（5h 已用 24%）/);
+  agentSelect.value = 'agy';
+  agentSelect.dispatchEvent(new dom.window.Event('change', { bubbles: true }));
+  assert.match(strip.textContent, /agy · Google AI Ultra（Gemini · 5h 已用 12%）/);
 
   // Click refresh inside engine popover -> calls endpoint and clears alert
   enginesPopover.querySelector('[data-cockpit-engines-refresh]').click();

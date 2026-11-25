@@ -19,7 +19,7 @@ import { resolveCodexCommand } from './codex-bin.js';
 import { parseCodexRolloutRounds, parseCodexSessionRounds } from './codex-session.js';
 import { buildSessionSystemEvents, createClaudeReplayParser, inputAttachments, parseClaudeProjectRounds, SESSION_STATUS_PROMPT, syncRoundInputDelivery, type IncrementalReplayParser, type SessionInput, type SessionRound, type SessionState, type SessionSystemEvent } from './session.js';
 import { coerceStoredPermissionMode, defaultPermissionModeForEngine, normalizePermissionMode, type AgyPermissionMode, type CockpitPermissionMode } from './permission.js';
-import { normalizeRequestedEffort, normalizeRequestedModel, validateSessionEffort, validateSessionModel, type LocalModelCatalog, type SessionModelOption } from './session-model.js';
+import { classifyRuntimeAlert, normalizeRequestedEffort, normalizeRequestedModel, validateSessionEffort, validateSessionModel, type LocalModelCatalog, type SessionModelOption } from './session-model.js';
 import type { LocalSkillCatalog, RuntimeCommandInfo, SkillRef } from './session-skills.js';
 import type { AgentConfig, AgentEngine, ProjectConfig } from './config.js';
 import type { SessionHandoffSource, StageTask, TakeoverSnapshot, TaskStore, WorkItem } from './store.js';
@@ -887,10 +887,17 @@ export class LocalStageExecutor implements StageExecutor {
             this.options.modelCatalog?.recordRuntimeAlert('codex', String(event.error.message));
           }
         } else if (record.engine === 'agy') {
+          const isFreshLine = processedOffset > (this.record(stage)?.lastResultOffset ?? 0);
           if (event.id !== undefined && !event.method && event.result && Object.hasOwn(event.result, 'stopReason')) {
             this.options.modelCatalog?.recordRuntimeHealthy('agy');
+            if (isFreshLine) void this.options.modelCatalog?.scheduleAgyQuotaRefresh();
           } else if (event.error?.message) {
-            this.options.modelCatalog?.recordRuntimeAlert('agy', String(event.error.message));
+            const errText = String(event.error.message);
+            this.options.modelCatalog?.recordRuntimeAlert('agy', errText);
+            const classified = classifyRuntimeAlert(errText);
+            if (isFreshLine && (classified?.code === 'quota_exceeded' || classified?.code === 'rate_limited')) {
+              void this.options.modelCatalog?.scheduleAgyQuotaRefresh({ force: true });
+            }
           }
         }
         const turnEnded = record.engine === 'agy'
