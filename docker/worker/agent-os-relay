@@ -85,13 +85,19 @@ const boundaryHookId = 'cockpit-snapshot-prompt';
 let claudeReady = !snapshots || localRecord.engine !== 'claude-code';
 let sawClaudeBoundary = false;
 let fatalError;
+let finalized = false;
 let writing = false; let closed = false;
 let timer; let initializeTimeout;
+const state = { pid: undefined, pidIdentity: undefined, command: command[0], startedAt: new Date().toISOString(), acked };
 if (stopping) process.exit(0);
 // CLI（及它启动的工具）拥有独立进程组，relay 可在自身仍负责写回 receipts 时安全结束整组。
-cli = spawn(command[0], command.slice(1), { ...childOptions, detached: process.platform !== 'win32', stdio: ['pipe', snapshots ? 'pipe' : 'inherit', 'inherit'] });
-const state = { pid: cli.pid, pidIdentity: cli.pid ? processStartedAt(cli.pid) : undefined,
-  command: command[0], startedAt: new Date().toISOString(), acked };
+try {
+  cli = spawn(command[0], command.slice(1), { ...childOptions, detached: process.platform !== 'win32', stdio: ['pipe', snapshots ? 'pipe' : 'inherit', 'inherit'] });
+} catch (error) {
+  fail(error);
+}
+state.pid = cli.pid;
+state.pidIdentity = cli.pid ? processStartedAt(cli.pid) : undefined;
 try { writeAtomic(path.join(receipts, 'state.json'), JSON.stringify(state)); } catch (error) { fail(error); }
 
 cli.stdin.on('error', () => { closed = true; }); // CLI 已退出时写入失败，不让转发进程崩掉
@@ -185,6 +191,24 @@ function pump() {
 timer = !fatalError ? setInterval(pump, Number(process.env.AGENT_OS_RELAY_POLL_MS || 100)) : undefined;
 pump();
 
+function finalizeExit(code, signal, extra = {}) {
+  if (finalized) return;
+  finalized = true;
+  clearInterval(timer); clearTimeout(initializeTimeout);
+  try {
+    writeAtomic(path.join(receipts, 'state.json'), JSON.stringify({
+      ...state, acked, exitedAt: new Date().toISOString(),
+      exitCode: fatalError ? 1 : code, signal,
+      ...(fatalError ? { error: fatalError } : {}),
+      ...extra,
+    }));
+  } catch (error) {
+    console.error(`无法保存退出回执：${error.message}`);
+    process.exit(1);
+  }
+  process.exit(fatalError ? 1 : code ?? 1);
+}
+
 // 停止容器或核心认领时结束 CLI 进程组，而不遗留仍能写 worktree / 会话文件的工具子进程。
 function fail(error) {
   if (fatalError) return;
@@ -192,14 +216,17 @@ function fail(error) {
   console.error(`本机 relay 无法继续保存会话：${fatalError}`);
   closed = true; clearInterval(timer); clearTimeout(initializeTimeout);
   stopping = true;
-  try { if (cli.pid && process.platform !== 'win32') process.kill(-cli.pid, 'SIGTERM'); else cli.kill('SIGTERM'); } catch {}
-  const force = setTimeout(() => { try { if (cli.pid && process.platform !== 'win32') process.kill(-cli.pid, 'SIGKILL'); else cli.kill('SIGKILL'); } catch {} }, 2000);
+  if (!cli?.pid) {
+    finalizeExit(1, null, { neverSpawned: true });
+    return;
+  }
+  try { if (process.platform !== 'win32') process.kill(-cli.pid, 'SIGTERM'); else cli.kill('SIGTERM'); } catch {}
+  const force = setTimeout(() => {
+    try { if (cli.pid && process.platform !== 'win32') process.kill(-cli.pid, 'SIGKILL'); else cli.kill('SIGKILL'); } catch {}
+    const backstop = setTimeout(() => finalizeExit(1, 'SIGKILL'), 1000);
+    backstop.unref();
+  }, 2000);
   force.unref();
 }
 cli.on('error', fail);
-cli.on(snapshots ? 'close' : 'exit', (code, signal) => {
-  clearInterval(timer); clearTimeout(initializeTimeout);
-  try { writeAtomic(path.join(receipts, 'state.json'), JSON.stringify({ ...state, acked, exitedAt: new Date().toISOString(), exitCode: fatalError ? 1 : code, signal, ...(fatalError ? { error: fatalError } : {}) })); }
-  catch (error) { console.error(`无法保存退出回执：${error.message}`); process.exit(1); }
-  process.exit(fatalError ? 1 : code ?? 1);
-});
+cli.on(snapshots ? 'close' : 'exit', (code, signal) => finalizeExit(code, signal));

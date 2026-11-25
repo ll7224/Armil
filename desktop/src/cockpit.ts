@@ -185,12 +185,31 @@ export interface CockpitAgent {
   models?: SessionModelOption[];
   allowCustomModel?: boolean;
 }
+export interface SessionContextUsage {
+  usedTokens: number;
+  contextWindowTokens?: number;
+  source?: 'claude' | 'codex' | 'acp';
+  updatedAt?: string;
+}
+export interface SessionContextUsageDisplay {
+  hasUsage: boolean;
+  hasWindow: boolean;
+  ratio: number;
+  usedPercent?: number;
+  remainingPercent?: number;
+  title: string;
+  mainLine: string;
+  subLine: string;
+  ariaLabel: string;
+  high: boolean;
+}
 export interface SessionHistoryMeta { totalRounds: number; hasEarlier: boolean; nextBeforeRound?: number }
 export interface Session {
   stageId: string; attempt: number; state: SessionState; rounds: SessionRound[]; systemEvents?: SessionSystemEvent[]; pendingInputs: SessionInput[];
   sessionId?: string; worktree?: string; branch?: string; waitingSince?: string; permissionMode: PermissionMode; canAccept: boolean; approvals: StageApproval[];
   model?: SessionModelState;
   effort?: SessionEffortState;
+  contextUsage?: SessionContextUsage;
   handoff?: { at: string; mode: 'now' | 'wait' | 'interrupt'; command: string };
   history?: SessionHistoryMeta;
   handoffReady?: { available: boolean; round?: number; reason?: string };
@@ -456,6 +475,64 @@ export function sessionDuration(ms: number): string {
   const minutes = Math.floor(seconds / 60);
   return `${minutes}m ${seconds % 60}s`;
 }
+export function formatContextTokens(tokens: number): string {
+  const safe = Math.max(0, Math.round(tokens));
+  if (safe < 1_000) return String(safe);
+  if (safe < 100_000) return `${(safe / 1_000).toFixed(1).replace(/\.0$/, '')}k`;
+  if (safe < 1_000_000) return `${Math.round(safe / 1_000)}k`;
+  return `${(safe / 1_000_000).toFixed(safe >= 10_000_000 ? 0 : 1).replace(/\.0$/, '')}M`;
+}
+
+export function formatSessionContextUsage(usage?: SessionContextUsage): SessionContextUsageDisplay {
+  if (!usage) {
+    return {
+      hasUsage: false,
+      hasWindow: false,
+      ratio: 0,
+      title: '上下文窗口：',
+      mainLine: '0% 已用（剩余 100%）',
+      subLine: '等待本轮上报用量',
+      ariaLabel: '上下文窗口：等待本轮上报用量',
+      high: false,
+    };
+  }
+  const used = Math.max(0, Math.round(usage.usedTokens));
+  const windowTokens = typeof usage.contextWindowTokens === 'number' && Number.isFinite(usage.contextWindowTokens) && usage.contextWindowTokens > 0
+    ? Math.round(usage.contextWindowTokens)
+    : undefined;
+  if (windowTokens) {
+    const ratio = Math.max(0, Math.min(1, used / windowTokens));
+    const usedPercent = Math.max(0, Math.min(100, Math.round(ratio * 100)));
+    const remainingPercent = Math.max(0, 100 - usedPercent);
+    const mainLine = `${usedPercent}% 已用（剩余 ${remainingPercent}%）`;
+    const subLine = `已用 ${formatContextTokens(used)} tokens，共 ${formatContextTokens(windowTokens)}`;
+    return {
+      hasUsage: true,
+      hasWindow: true,
+      ratio,
+      usedPercent,
+      remainingPercent,
+      title: '上下文窗口：',
+      mainLine,
+      subLine,
+      ariaLabel: `上下文窗口：${mainLine}，${subLine}`,
+      high: usedPercent >= 85,
+    };
+  }
+  const mainLine = `已用 ${formatContextTokens(used)} tokens`;
+  const subLine = '暂未上报窗口上限';
+  return {
+    hasUsage: true,
+    hasWindow: false,
+    ratio: 0,
+    title: '上下文窗口：',
+    mainLine,
+    subLine,
+    ariaLabel: `上下文窗口：${mainLine}（${subLine}）`,
+    high: false,
+  };
+}
+
 /** 连续只读操作才合并，不跨过说明、修改或命令。 */
 export function groupSessionSteps(steps: SessionStep[]): SessionStep[][] {
   const groups: SessionStep[][] = [];

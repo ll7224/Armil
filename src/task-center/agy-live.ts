@@ -3,7 +3,7 @@ import { existsSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import type { ApprovalRequest, AttemptInbox, InboxEntry, InlineImage, TurnSignal } from './live-input.js';
 import { inlineImages, publicAttachment, type DeliveredAttachment } from './attachments.js';
-import { cloneSessionRound, entryDelivered, inputAttachments, inputSkills, sessionConclusion, syncRoundInputDelivery, type IncrementalReplayParser, type SessionRound, type SessionState, type SessionStep, type SessionStepKind } from './session.js';
+import { cloneSessionRound, entryDelivered, inputAttachments, inputSkills, mergeSessionContextUsage, nonNegativeInt, positiveInt, sessionConclusion, syncRoundInputDelivery, type IncrementalReplayParser, type SessionContextUsage, type SessionRound, type SessionState, type SessionStep, type SessionStepKind } from './session.js';
 import type { AgyPermissionMode, CockpitPermissionMode } from './permission.js';
 import { coerceStoredPermissionMode } from './permission.js';
 import { parseAgyConfigOptions, parseAgyThoughtOptions } from './session-model.js';
@@ -46,8 +46,35 @@ interface AgyState {
   promptSkills?: Array<{ name: string; displayName?: string; scope?: string }>;
   /** ACP available_commands_update 上报的可用斜杠命令列表 */
   availableCommands?: Array<{ name: string; description?: string; argumentHint?: string }>;
+  /** ACP usage_update 上报的最近一次上下文窗口占用 */
+  contextUsage?: SessionContextUsage;
   ready?: boolean;
   failure?: string;
+}
+
+function parseAgyUsagePayload(raw: unknown): SessionContextUsage | undefined {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return undefined;
+  const obj = raw as Record<string, unknown>;
+  const size = positiveInt(obj.size ?? obj.contextWindow ?? obj.contextWindowTokens);
+  const directUsed = nonNegativeInt(obj.used ?? obj.usedTokens);
+  if (directUsed !== undefined) {
+    return { usedTokens: directUsed, ...(size ? { contextWindowTokens: size } : {}), source: 'acp' };
+  }
+  const total = nonNegativeInt(obj.totalTokens ?? obj.total_tokens);
+  if (total !== undefined && total > 0) {
+    return { usedTokens: total, ...(size ? { contextWindowTokens: size } : {}), source: 'acp' };
+  }
+  const parts = [
+    nonNegativeInt(obj.inputTokens ?? obj.input_tokens),
+    nonNegativeInt(obj.cachedReadTokens ?? obj.cached_read_tokens ?? obj.cacheReadTokens ?? obj.cache_read_tokens),
+    nonNegativeInt(obj.cachedWriteTokens ?? obj.cached_write_tokens ?? obj.cacheWriteTokens ?? obj.cache_write_tokens),
+    nonNegativeInt(obj.outputTokens ?? obj.output_tokens),
+  ].filter((v): v is number => v !== undefined);
+  if (parts.length) {
+    const sum = parts.reduce((acc, v) => acc + v, 0);
+    if (sum > 0) return { usedTokens: sum, ...(size ? { contextWindowTokens: size } : {}), source: 'acp' };
+  }
+  return undefined;
 }
 
 function parseRpc(line: string): RpcMessage | undefined {
@@ -281,6 +308,14 @@ export class AgyDriver {
   }
 
   private onUpdate(update?: Record<string, unknown>): void {
+    if (update?.sessionUpdate === 'usage_update') {
+      const parsed = parseAgyUsagePayload(update);
+      if (parsed) {
+        this.state.contextUsage = mergeSessionContextUsage(this.state.contextUsage, { ...parsed, updatedAt: new Date().toISOString() });
+        this.save(this.state);
+      }
+      return;
+    }
     if (update?.sessionUpdate === 'available_commands_update') {
       const raw = update.availableCommands;
       if (Array.isArray(raw)) {
@@ -562,6 +597,7 @@ class AgyReplayParser implements IncrementalReplayParser {
   private _stableOffset = 0;
   private _consumedBytes = 0;
   private _stableRounds: SessionRound[] = [];
+  private _contextUsage?: SessionContextUsage;
   private openRounds = new Map<number, SessionRound>();
   private completed = new Set<number>();
   private completedCommands = new Set<number>();
@@ -576,6 +612,7 @@ class AgyReplayParser implements IncrementalReplayParser {
 
   get stableOffset(): number { return this._stableOffset; }
   get stableRounds(): SessionRound[] { return this._stableRounds; }
+  get contextUsage(): SessionContextUsage | undefined { return this._contextUsage ? { ...this._contextUsage } : undefined; }
   usedKeys(): ReadonlySet<string> { return new Set([...this.used].map(seq => String(seq))); }
 
   needsFullReparse(newEntries?: InboxEntry[]): boolean {
@@ -591,6 +628,7 @@ class AgyReplayParser implements IncrementalReplayParser {
     copy._stableOffset = this._stableOffset;
     copy._consumedBytes = this._consumedBytes;
     copy._stableRounds = this._stableRounds.map(cloneSessionRound);
+    copy._contextUsage = this._contextUsage ? { ...this._contextUsage } : undefined;
     copy.completed = new Set(this.completed);
     copy.completedCommands = new Set(this.completedCommands);
     copy.used = new Set(this.used);
@@ -791,7 +829,12 @@ class AgyReplayParser implements IncrementalReplayParser {
       const update = updateFrom(message);
       if (update) {
         const kind = update.sessionUpdate;
-        if (kind === 'current_mode_update' || kind === 'config_option_update' || kind === 'available_commands_update' || kind === 'usage_update' || kind === 'session_info_update') continue;
+        if (kind === 'usage_update') {
+          const parsed = parseAgyUsagePayload(update);
+          if (parsed) this._contextUsage = mergeSessionContextUsage(this._contextUsage, parsed);
+          continue;
+        }
+        if (kind === 'current_mode_update' || kind === 'config_option_update' || kind === 'available_commands_update' || kind === 'session_info_update') continue;
         // 维护类命令窗口（例如 agy /compact）内的流式输出由系统事件条消费，绝不新建轮次或重开上一轮
         if (activeCommandSeq(lineStartOffset) !== undefined) continue;
         if (kind === 'tool_call_update') {
@@ -853,6 +896,10 @@ class AgyReplayParser implements IncrementalReplayParser {
       }
       const round = ensure(seq);
       if (!round) { this.forceReparse = true; continue; }
+      const resultUsage = parseAgyUsagePayload(message.result?.usage);
+      if (resultUsage && (resultUsage.contextWindowTokens || !this._contextUsage)) {
+        this._contextUsage = mergeSessionContextUsage(this._contextUsage, resultUsage);
+      }
       this.completed.add(seq);
       settleRoundConclusion(round, message.result?.stopReason, message.error ? String(message.error.message ?? '') : undefined);
       this.tools.clear();
@@ -878,7 +925,7 @@ export function createAgyReplayParser(): IncrementalReplayParser {
 }
 
 /** Replay ACP updates and prompt responses into the common cockpit round shape. */
-export function parseAgySessionRounds(log: string, entries: InboxEntry[], acked: number): { rounds: SessionRound[]; pendingInputs: Array<{ seq: number; text: string; at: string; delivered: boolean }> } {
+export function parseAgySessionRounds(log: string, entries: InboxEntry[], acked: number): { rounds: SessionRound[]; pendingInputs: Array<{ seq: number; text: string; at: string; delivered: boolean }>; contextUsage?: SessionContextUsage } {
   const parser = createAgyReplayParser();
   parser.feedLines(log.split('\n'), entries, acked);
   const rounds = [...parser.stableRounds, ...parser.tailRounds(entries, acked)];
@@ -887,7 +934,7 @@ export function parseAgySessionRounds(log: string, entries: InboxEntry[], acked:
   return { rounds, pendingInputs: prompts.filter(prompt => !used.has(String(prompt.entry.seq))).map(({ entry, text }) => ({
     seq: entry.seq, text: entry.text ?? text, at: entry.at,
     delivered: entryDelivered(entry, acked), ...inputAttachments(entry), ...inputSkills(entry),
-  })) };
+  })), ...(parser.contextUsage ? { contextUsage: parser.contextUsage } : {}) };
 }
 
 /** Default top-level agy transcript locations used by `agy --conversation`. */
@@ -902,6 +949,9 @@ interface AgyTranscriptRecord {
   tool_calls?: unknown;
   step_index?: unknown;
   status?: unknown;
+  input_tokens?: unknown;
+  cache_read_tokens?: unknown;
+  output_tokens?: unknown;
 }
 
 function transcriptRecords(log: string): AgyTranscriptRecord[] {
@@ -1005,4 +1055,32 @@ export function parseAgyTranscriptRounds(log: string, range: AgyTranscriptRange 
   }
   finish();
   return rounds;
+}
+
+/** 从 agy 原生 transcript_full.jsonl 读取指定范围内最近一次 PLANNER_RESPONSE 的上下文 token 占用。 */
+export function parseAgyTranscriptContextUsage(log: string, range: AgyTranscriptRange = {}): SessionContextUsage | undefined {
+  const afterMs = range.after ? Date.parse(range.after) : Number.NEGATIVE_INFINITY;
+  const beforeMs = range.before ? Date.parse(range.before) : Number.POSITIVE_INFINITY;
+  let usage: SessionContextUsage | undefined;
+  for (const record of transcriptRecords(log)) {
+    if (record.type !== 'PLANNER_RESPONSE') continue;
+    const at = typeof record.created_at === 'string' ? record.created_at : '';
+    const timestamp = Date.parse(at);
+    const index = transcriptStep(record);
+    const inWindow = Number.isFinite(timestamp)
+      && (range.afterStep === undefined ? timestamp >= afterMs : index !== undefined && index > range.afterStep)
+      && (range.throughStep === undefined ? timestamp < beforeMs : index !== undefined && index <= range.throughStep);
+    if (!inWindow) continue;
+    const parts = [
+      nonNegativeInt(record.input_tokens),
+      nonNegativeInt(record.cache_read_tokens),
+      nonNegativeInt(record.output_tokens),
+    ].filter((v): v is number => v !== undefined);
+    if (!parts.length) continue;
+    const usedTokens = parts.reduce((sum, v) => sum + v, 0);
+    if (usedTokens > 0) {
+      usage = { usedTokens, source: 'acp', ...(at ? { updatedAt: at } : {}) };
+    }
+  }
+  return usage;
 }

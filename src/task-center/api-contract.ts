@@ -914,11 +914,18 @@ export const SessionRoundSchema = z.object({ number: z.number().int(), inputs: z
   steps: z.array(z.object({ kind: z.enum(['text', 'read', 'search', 'edit', 'command', 'other']), id: z.string(), name: z.string(), text: z.string().optional(), input: z.record(z.string(), z.unknown()).optional(), output: z.string().optional(), status: z.enum(['running', 'ok', 'failed']).optional() })),
 }).meta({ id: 'SessionRound' });
 export const SessionHistoryPageSchema = z.object({ stageId: z.string(), attempt: z.number().int(), rounds: z.array(SessionRoundSchema), totalRounds: z.number().int(), hasEarlier: z.boolean(), nextBeforeRound: z.number().int().optional() }).meta({ id: 'SessionHistoryPage' });
+export const SessionContextUsageSchema = z.object({
+  usedTokens: z.number().int().nonnegative(),
+  contextWindowTokens: z.number().int().positive().optional(),
+  source: z.enum(['claude', 'codex', 'acp']).optional(),
+  updatedAt: z.string().optional(),
+}).meta({ id: 'SessionContextUsage' });
 export const SessionSchema = z.object({
   stageId: z.string(), attempt: z.number().int(), state: z.enum(['running', 'question', 'review', 'waiting', 'interrupted', 'elsewhere', 'accepted']),
   sessionId: z.string().optional(), worktree: z.string().optional(), branch: z.string().optional(), waitingSince: z.string().optional(), permissionMode: z.enum(COCKPIT_PERMISSION_MODES), canAccept: z.boolean(),
   model: SessionModelStateSchema.optional(),
   effort: SessionEffortStateSchema.optional(),
+  contextUsage: SessionContextUsageSchema.optional(),
   handoff: z.object({ at: z.string(), mode: z.enum(['now', 'wait', 'interrupt']), command: z.string() }).optional(),
   history: SessionHistoryMetaSchema.optional().describe('历史轮次摘要；summary 驾驶舱响应只返回最近一页，旧轮次由 session-history 取回'),
   handoffReady: z.object({ available: z.boolean(), round: z.number().int().optional(), reason: z.string().optional() }).optional(),

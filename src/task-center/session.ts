@@ -37,6 +37,54 @@ export interface SessionSystemEvent {
   summary: string;
   detail?: string;
 }
+export interface SessionContextUsage {
+  /** 当前上下文已用 token 数（最新一次请求的上下文占用，而非整段会话累计计费） */
+  usedTokens: number;
+  /** 模型上下文窗口上限（token 数）；暂未上报上限时省略 */
+  contextWindowTokens?: number;
+  source?: 'claude' | 'codex' | 'acp';
+  updatedAt?: string;
+}
+
+export function nonNegativeInt(value: unknown): number | undefined {
+  return typeof value === 'number' && Number.isFinite(value) && value >= 0 ? Math.round(value) : undefined;
+}
+
+export function positiveInt(value: unknown): number | undefined {
+  return typeof value === 'number' && Number.isFinite(value) && value > 0 ? Math.round(value) : undefined;
+}
+
+/** 合并前后两次上下文占用快照：新快照未上报窗口上限时沿用此前已知的上限 */
+export function mergeSessionContextUsage(
+  previous: SessionContextUsage | undefined,
+  next: SessionContextUsage | undefined,
+): SessionContextUsage | undefined {
+  if (!next) return previous;
+  const contextWindowTokens = next.contextWindowTokens ?? previous?.contextWindowTokens;
+  return {
+    usedTokens: next.usedTokens,
+    ...(contextWindowTokens !== undefined ? { contextWindowTokens } : {}),
+    ...(next.source ?? previous?.source ? { source: next.source ?? previous?.source } : {}),
+    ...(next.updatedAt ? { updatedAt: next.updatedAt } : {}),
+  };
+}
+
+function claudeUsageTokens(usage: unknown): number | undefined {
+  if (!usage || typeof usage !== 'object' || Array.isArray(usage)) return undefined;
+  const u = usage as Record<string, unknown>;
+  const parts = [
+    nonNegativeInt(u.input_tokens),
+    nonNegativeInt(u.cache_creation_input_tokens),
+    nonNegativeInt(u.cache_read_input_tokens),
+    nonNegativeInt(u.output_tokens),
+  ].filter((v): v is number => v !== undefined);
+  return parts.length ? parts.reduce((sum, v) => sum + v, 0) : undefined;
+}
+
+function inferClaudeExplicitWindow(model?: string): number | undefined {
+  if (!model) return undefined;
+  return /\[1m\]/i.test(model) ? 1_000_000 : undefined;
+}
 
 /** inbox 条目带的附件（公开信息），展开进 SessionInput；没有附件时不加这个字段 */
 export function inputAttachments(entry: Pick<InboxEntry, 'attachments'>): { attachments?: AttachmentMeta[] } {
@@ -78,6 +126,8 @@ export interface IncrementalReplayParser {
   /** Byte offset immediately after the last settled (completed) round. */
   readonly stableOffset: number;
   readonly stableRounds: SessionRound[];
+  /** Latest context window usage observed from the log stream, if any. */
+  readonly contextUsage?: SessionContextUsage;
   /** Isolated snapshots of currently open (unsettled) rounds. */
   tailRounds(entries: InboxEntry[], acked: number): SessionRound[];
   /** Input keys already matched to log events. */
@@ -129,6 +179,12 @@ class ClaudeReplayParser implements IncrementalReplayParser {
   private _stableOffset = 0;
   private _consumedBytes = 0;
   private _stableRounds: SessionRound[] = [];
+  private _contextUsage?: SessionContextUsage;
+  private lastModel?: string;
+  private contextWindow?: number;
+  private modelWindows = new Map<string, number>();
+  private turnSawAssistantUsage = false;
+  private activeCommandName?: string;
   private current: SessionRound | undefined;
   private used = new Set<string>();
   private tools = new Map<string, SessionStep>();
@@ -144,6 +200,7 @@ class ClaudeReplayParser implements IncrementalReplayParser {
 
   get stableOffset(): number { return this._stableOffset; }
   get stableRounds(): SessionRound[] { return this._stableRounds; }
+  get contextUsage(): SessionContextUsage | undefined { return this._contextUsage ? { ...this._contextUsage } : undefined; }
   usedKeys(): ReadonlySet<string> { return this.used; }
 
   needsFullReparse(newEntries?: InboxEntry[]): boolean {
@@ -161,6 +218,12 @@ class ClaudeReplayParser implements IncrementalReplayParser {
     copy._stableOffset = this._stableOffset;
     copy._consumedBytes = this._consumedBytes;
     copy._stableRounds = this._stableRounds.slice();
+    copy._contextUsage = this._contextUsage ? { ...this._contextUsage } : undefined;
+    copy.lastModel = this.lastModel;
+    copy.contextWindow = this.contextWindow;
+    copy.modelWindows = new Map(this.modelWindows);
+    copy.turnSawAssistantUsage = this.turnSawAssistantUsage;
+    copy.activeCommandName = this.activeCommandName;
     copy.used = new Set(this.used);
     copy.retiredToolIds = new Set(this.retiredToolIds);
     copy.unmatchedUserTexts = new Set(this.unmatchedUserTexts);
@@ -189,6 +252,25 @@ class ClaudeReplayParser implements IncrementalReplayParser {
       }
       return this.current;
     };
+    const resolvedWindow = (): number | undefined => {
+      if (this.lastModel) {
+        const known = this.modelWindows.get(this.lastModel);
+        if (known) return known;
+        const explicit = inferClaudeExplicitWindow(this.lastModel);
+        if (explicit) return explicit;
+      }
+      return this.contextWindow;
+    };
+    const absorbModelUsage = (modelUsage: unknown) => {
+      if (!modelUsage || typeof modelUsage !== 'object' || Array.isArray(modelUsage)) return;
+      for (const [modelName, raw] of Object.entries(modelUsage as Record<string, unknown>)) {
+        const cw = positiveInt((raw as { contextWindow?: unknown } | undefined)?.contextWindow);
+        if (cw) this.modelWindows.set(modelName, cw);
+      }
+      const matched = (this.lastModel ? this.modelWindows.get(this.lastModel) : undefined)
+        ?? [...this.modelWindows.values()].reduce<number | undefined>((max, v) => (max === undefined || v > max ? v : max), undefined);
+      if (matched) this.contextWindow = matched;
+    };
     for (const line of lines) {
       this._consumedBytes += Buffer.byteLength(line) + 1;
       let event;
@@ -196,6 +278,22 @@ class ClaudeReplayParser implements IncrementalReplayParser {
       // 子代理的消息不是顶层轮次；仍由 CLI 自己的工具调用表示。
       if (event.parent_tool_use_id) continue;
       const ended = this.tracker.line(line);
+      if (event.type === 'system') {
+        if (event.subtype === 'init' && typeof event.model === 'string' && event.model.trim()) {
+          this.lastModel = event.model.trim();
+        } else if (event.subtype === 'compact_boundary') {
+          const meta = event.compact_metadata as { post_tokens?: unknown } | undefined;
+          const postTokens = nonNegativeInt(meta?.post_tokens);
+          const cw = resolvedWindow();
+          if (postTokens !== undefined) {
+            this._contextUsage = { usedTokens: postTokens, ...(cw ? { contextWindowTokens: cw } : {}), source: 'claude' };
+          } else {
+            this._contextUsage = undefined;
+          }
+          this.turnSawAssistantUsage = false;
+        }
+        continue;
+      }
       if (event.type === 'user' && (Array.isArray(event.message?.content) || typeof event.message?.content === 'string')) {
         const text = typeof event.message.content === 'string'
           ? event.message.content
@@ -205,11 +303,13 @@ class ClaudeReplayParser implements IncrementalReplayParser {
           if (cmdEntry) {
             this.used.add(inputKey(cmdEntry));
             this.inCommandTurn = true;
+            this.activeCommandName = (cmdEntry.commandName || cmdEntry.text?.replace(/^\//, '').split(/\s+/)[0] || '').toLowerCase();
             continue;
           }
           const entry = inputs.find(candidate => !this.used.has(inputKey(candidate)) && (candidateText(candidate) ?? candidate.text) === text);
           if (entry) {
             this.inCommandTurn = false;
+            this.activeCommandName = undefined;
             this.used.add(inputKey(entry));
             const delivered = entryDelivered(entry, acked);
             ensure().inputs.push({ seq: entry.seq, text: entry.text ?? text, at: entry.at, delivered, ...inputAttachments(entry), ...inputSkills(entry) });
@@ -230,6 +330,15 @@ class ClaudeReplayParser implements IncrementalReplayParser {
         }
       } else if (event.type === 'assistant' && Array.isArray(event.message?.content)) {
         if (this.inCommandTurn) continue;
+        if (typeof event.message?.model === 'string' && event.message.model.trim()) {
+          this.lastModel = event.message.model.trim();
+        }
+        const assistantUsed = claudeUsageTokens(event.message?.usage);
+        if (assistantUsed !== undefined && assistantUsed > 0) {
+          const cw = resolvedWindow();
+          this._contextUsage = { usedTokens: assistantUsed, ...(cw ? { contextWindowTokens: cw } : {}), source: 'claude' };
+          this.turnSawAssistantUsage = true;
+        }
         const round = ensure();
         for (const [index, block] of event.message.content.entries()) {
           if (block.type === 'text' && block.text) round.steps.push({ kind: 'text', id: `${event.message.id ?? round.steps.length}-${index}`, name: '说明', text: block.text });
@@ -239,11 +348,31 @@ class ClaudeReplayParser implements IncrementalReplayParser {
           }
         }
       } else if (event.type === 'result') {
+        absorbModelUsage(event.modelUsage);
         if (this.inCommandTurn) {
+          const cmd = this.activeCommandName;
           this.inCommandTurn = false;
+          this.activeCommandName = undefined;
+          if (cmd === 'clear' && !event.is_error) {
+            const cw = resolvedWindow();
+            this._contextUsage = { usedTokens: 0, ...(cw ? { contextWindowTokens: cw } : {}), source: 'claude' };
+          } else if (this._contextUsage && this.contextWindow && !this._contextUsage.contextWindowTokens) {
+            this._contextUsage = { ...this._contextUsage, contextWindowTokens: this.contextWindow };
+          }
+          this.turnSawAssistantUsage = false;
           this._stableOffset = this._consumedBytes;
           continue;
         }
+        const cw = resolvedWindow();
+        if (!this.turnSawAssistantUsage) {
+          const fallbackUsed = claudeUsageTokens(event.usage);
+          if (fallbackUsed !== undefined && fallbackUsed > 0) {
+            this._contextUsage = { usedTokens: fallbackUsed, ...(cw ? { contextWindowTokens: cw } : {}), source: 'claude' };
+          }
+        } else if (this._contextUsage && cw) {
+          this._contextUsage = { ...this._contextUsage, contextWindowTokens: cw };
+        }
+        this.turnSawAssistantUsage = false;
         const round = ensure();
         const answer = typeof event.result === 'string' ? event.result : (event.errors ?? []).join('\n');
         const conclusion = sessionConclusion(answer);
@@ -271,7 +400,7 @@ export function createClaudeReplayParser(): IncrementalReplayParser {
  * --replay-user-messages 把 stdin 的消息按实际消费顺序写回 stdout。
  * inbox 提供人的原文、时刻与送达回执，CLI 回显决定它属于哪一轮；排队但尚未消费的输入不塞进旧轮次。
  */
-export function parseSessionRounds(log: string, entries: InboxEntry[], acked: number): { rounds: SessionRound[]; pendingInputs: SessionInput[] } {
+export function parseSessionRounds(log: string, entries: InboxEntry[], acked: number): { rounds: SessionRound[]; pendingInputs: SessionInput[]; contextUsage?: SessionContextUsage } {
   const parser = createClaudeReplayParser();
   parser.feedLines(log.split('\n'), entries, acked);
   const rounds = [...parser.stableRounds, ...parser.tailRounds(entries, acked)];
@@ -279,7 +408,8 @@ export function parseSessionRounds(log: string, entries: InboxEntry[], acked: nu
   const inputs = entries.filter(entry => entry.kind === 'prompt' || !entry.kind);
   // 不展开整个条目：line 是写给 CLI 的协议行，带附件时含 base64 图片
   return { rounds, pendingInputs: inputs.filter(entry => !used.has(inputKey(entry))).map(entry => ({ seq: entry.seq,
-    text: entry.text ?? '', at: entry.at, delivered: entryDelivered(entry, acked), ...inputAttachments(entry), ...inputSkills(entry) })) };
+    text: entry.text ?? '', at: entry.at, delivered: entryDelivered(entry, acked), ...inputAttachments(entry), ...inputSkills(entry) })),
+    ...(parser.contextUsage ? { contextUsage: parser.contextUsage } : {}) };
 }
 
 const COMMAND_SUMMARIES: Record<string, { running: string; ok: string; failed: string }> = {
@@ -537,6 +667,30 @@ export function parseClaudeProjectRounds(log: string, sessionId: string, after?:
   }
   finish();
   return rounds;
+}
+
+/** 从 Claude 持久化项目 JSONL 读取指定时间窗口内最近一次顶层 assistant 用量（用于终端交出期间的上下文同步）。 */
+export function parseClaudeProjectContextUsage(log: string, sessionId: string, after?: string, before?: string): SessionContextUsage | undefined {
+  const afterMs = after ? Date.parse(after) : Number.NEGATIVE_INFINITY;
+  const beforeMs = before ? Date.parse(before) : Number.POSITIVE_INFINITY;
+  let usage: SessionContextUsage | undefined;
+  for (const line of log.split('\n')) {
+    let event: ClaudeProjectEvent;
+    try { event = JSON.parse(line) as ClaudeProjectEvent; } catch { continue; }
+    const id = event.sessionId ?? event.session_id;
+    if (id !== sessionId || event.isSidechain === true) continue;
+    const timestamp = eventTimestamp(event, after ?? new Date().toISOString());
+    if (Date.parse(timestamp) < afterMs || Date.parse(timestamp) >= beforeMs) continue;
+    if (event.type === 'assistant' && event.message && typeof event.message === 'object') {
+      const msg = event.message as { usage?: unknown; model?: unknown };
+      const used = claudeUsageTokens(msg.usage);
+      if (used !== undefined && used > 0) {
+        const explicit = inferClaudeExplicitWindow(typeof msg.model === 'string' ? msg.model : undefined);
+        usage = { usedTokens: used, ...(explicit ? { contextWindowTokens: explicit } : {}), source: 'claude', updatedAt: timestamp };
+      }
+    }
+  }
+  return usage;
 }
 
 // InboxEntry 的公开视图不含 line；读取原始条目时 line 是文件协议的一部分。

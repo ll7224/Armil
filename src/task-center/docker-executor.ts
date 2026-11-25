@@ -604,14 +604,23 @@ export class DockerStageExecutor implements StageExecutor {
       onActivity?.();
     });
 
-    const closed = new Promise<void>(resolve => proc.once('close', () => resolve()));
+    let followError: Error | undefined;
+    const closed = new Promise<void>(resolve => {
+      let done = false;
+      const settle = () => { if (!done) { done = true; resolve(); } };
+      proc.once('error', error => { followError = error; settle(); });
+      proc.once('close', settle);
+    });
     if (signal.aborted) onAbort();
     await closed;
+    stdout.close();
+    stderr.close();
     const termination = await terminated;
     signal.removeEventListener('abort', onAbort);
     await new Promise<void>(resolve => log.end(() => resolve()));
     if (termination) throw new Error(`无法停止容器：${String(termination.failure)}`);
     if (signal.aborted) throw new Error(isShutdown(signal) ? '核心停机，已脱离容器' : '执行已中止');
+    if (followError) throw new Error(`读取容器日志失败：${followError.message}`);
 
     const exitCode = await this.docker.wait(record.container);
     return this.finish(record, exitCode, parser.answer(), parser.cliError() ?? codex?.fatal(), parser.interrupted());
