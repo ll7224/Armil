@@ -12,13 +12,14 @@ import { gunzipSync } from 'node:zlib';
 import { processAlive, processStartedAt } from '../core/process-identity.js';
 import { stageLogPath } from './docker-executor.js';
 import { isShutdown, stagePrompt, type InterruptedAttempt, type StageExecution, type StageExecutor, type StageResult } from './executor.js';
-import { approvalDetail, AttemptInbox, claudeApprovalLine, claudeApprovalRequest, CLAUDE_EFFORT_ID_PREFIX, CLAUDE_MODEL_ID_PREFIX, claudeEffortLine, claudeEffortResponse, claudeInitializeModels, claudeInitModel, claudeInterruptLine, claudeModelLine, claudeModelResponse, claudeModeLine, claudeSessionExists, claudeSessionPath, claudeSessionProcesses, claudeUserLine, type ApprovalView, type InboxEntry } from './live-input.js';
+import { approvalDetail, AttemptInbox, claudeApprovalLine, claudeApprovalRequest, CLAUDE_EFFORT_ID_PREFIX, CLAUDE_MODEL_ID_PREFIX, claudeEffortLine, claudeEffortResponse, claudeInitializeCommands, claudeInitializeModels, claudeInitModel, claudeInitSkillsAndCommands, claudeInterruptLine, claudeModelLine, claudeModelResponse, claudeModeLine, claudeSessionExists, claudeSessionPath, claudeSessionProcesses, claudeUserLine, type ApprovalView, type InboxEntry } from './live-input.js';
 import { agyAcpModeForPermission, agyApprovalLine, agyCancelLine, agyConfigOptionLine, AgyDriver, agyModeLine, agyPermissionRequest, agyPromptLine, agyTranscriptLastStep, agyTranscriptPath, createAgyReplayParser, parseAgyTranscriptRounds } from './agy-live.js';
-import { CodexDriver, codexApprovalLine, codexHandshake, codexInterrupt, codexSendText, codexServerRequest, codexSessionFiles, codexTurnSettings, readCodexState, saveCodexPrompt } from './codex-live.js';
+import { codexCompact, CodexDriver, codexApprovalLine, codexHandshake, codexInterrupt, codexSendText, codexServerRequest, codexSessionFiles, codexStartReview, codexTurnSettings, readCodexState, saveCodexPrompt, type CodexSkillInput } from './codex-live.js';
 import { parseCodexRolloutRounds, parseCodexSessionRounds } from './codex-session.js';
-import { createClaudeReplayParser, inputAttachments, parseClaudeProjectRounds, SESSION_STATUS_PROMPT, syncRoundInputDelivery, type IncrementalReplayParser, type SessionInput, type SessionRound, type SessionState } from './session.js';
+import { buildSessionSystemEvents, createClaudeReplayParser, inputAttachments, parseClaudeProjectRounds, SESSION_STATUS_PROMPT, syncRoundInputDelivery, type IncrementalReplayParser, type SessionInput, type SessionRound, type SessionState, type SessionSystemEvent } from './session.js';
 import { coerceStoredPermissionMode, defaultPermissionModeForEngine, normalizePermissionMode, type AgyPermissionMode, type CockpitPermissionMode } from './permission.js';
 import { normalizeRequestedEffort, normalizeRequestedModel, validateSessionEffort, validateSessionModel, type LocalModelCatalog, type SessionModelOption } from './session-model.js';
+import type { LocalSkillCatalog, RuntimeCommandInfo, SkillRef } from './session-skills.js';
 import type { AgentConfig, AgentEngine, ProjectConfig } from './config.js';
 import type { SessionHandoffSource, StageTask, TakeoverSnapshot, TaskStore, WorkItem } from './store.js';
 import { AttachmentStore, inlineImages, publicAttachment, sizeLabel, withAttachmentNote, type AttachmentMeta } from './attachments.js';
@@ -65,6 +66,7 @@ export interface LocalExecutorOptions {
   codexCommand?: string[];
   agyCommand?: string[];
   modelCatalog?: LocalModelCatalog;
+  skillCatalog?: LocalSkillCatalog;
   /** 探针/测试可以替换为假 CLI 的环境；正式入口沿用用户环境。 */
   env?: NodeJS.ProcessEnv;
 }
@@ -245,6 +247,7 @@ interface LocalCockpitSession {
   attempt: number;
   state: SessionState;
   rounds: SessionRound[];
+  systemEvents?: SessionSystemEvent[];
   pendingInputs: SessionInput[];
   handoffReady: { available: boolean; round?: number; reason?: string };
   sessionId?: string;
@@ -573,13 +576,17 @@ export class LocalStageExecutor implements StageExecutor {
       startedAt: new Date().toISOString(), controlDir: dir, ...(resuming ? { resumedFrom: stage.resumedFrom } : {}),
       ...(resumedTranscriptStep === undefined ? {} : { resumedTranscriptStep }) };
     writeJson(join(dir, 'local.json'), record);
-    // 开会话时带的附件：接着会话时不再发提示词，也就不再送达
+    // 开会话时带的附件与显式引用 Skill：接着会话时不再发提示词，也就不再送达
     const delivered = resuming ? [] : this.attachments.deliver(workItem.id, workItem.attachments ?? []);
-    const shown = delivered.length ? { attachments: delivered.map(publicAttachment) } : {};
+    const initialSkills: CodexSkillInput[] = !resuming && workItem.skills?.length ? workItem.skills : [];
+    const shownSkills = initialSkills.length
+      ? { skills: initialSkills.map(s => ({ name: s.name, ...(s.displayName ? { displayName: s.displayName } : {}), ...(s.scope ? { scope: s.scope } : {}) })) }
+      : {};
+    const shown = { ...(delivered.length ? { attachments: delivered.map(publicAttachment) } : {}), ...shownSkills };
     const prompt = `${withAttachmentNote(stagePrompt(workItem, stage, agent, execution.approvals, execution.briefing), delivered)}\n\n${SESSION_STATUS_PROMPT}`;
     if (!resuming && agent.engine === 'claude-code') inbox.send(claudeUserLine(prompt, inlineImages(delivered)), { kind: 'prompt', actor: 'admin', text: workItem.goal, ...shown });
     if (agent.engine === 'codex') {
-      if (!resuming) saveCodexPrompt(dir, prompt, workItem.goal, delivered);
+      if (!resuming) saveCodexPrompt(dir, prompt, workItem.goal, delivered, initialSkills);
       const codexStart = codexTurnSettings(permissionMode);
       codexHandshake(inbox, { cwd: worktree, sandbox: codexStart.sandbox, approvalPolicy: codexStart.approvalPolicy,
         ...(requestedModel !== 'default' ? { model: requestedModel } : {}),
@@ -591,7 +598,12 @@ export class LocalStageExecutor implements StageExecutor {
     const agyDriver = agent.engine === 'agy' ? new AgyDriver(inbox, dir, { cwd: worktree, permissionMode: permissionMode as AgyPermissionMode,
       ...(requestedModel !== 'default' ? { requestedModel } : {}),
       ...(requestedEffort !== 'default' ? { requestedEffort } : {}), authMethod,
-      ...(previousSessionId ? { resumeSessionId: previousSessionId } : {}), ...(!resuming ? { promptText: prompt, promptLabel: workItem.goal, ...(delivered.length ? { promptAttachments: delivered } : {}) } : {}) }) : undefined;
+      ...(previousSessionId ? { resumeSessionId: previousSessionId } : {}),
+      ...(!resuming ? {
+        promptText: prompt, promptLabel: workItem.goal,
+        ...(delivered.length ? { promptAttachments: delivered } : {}),
+        ...(shownSkills.skills ? { promptSkills: shownSkills.skills } : {}),
+      } : {}) }) : undefined;
     agyDriver?.start();
     // 使用仓库同一份 relay，按本次尝试留存 .cjs 副本，脱离 ESM 包规则和之后的代码升级。
     const relay = join(dir, 'relay.cjs');
@@ -608,12 +620,14 @@ export class LocalStageExecutor implements StageExecutor {
       env.AGENT_OS_GEMINI_SMALL_MODEL = agent.smallModel ?? (requestedModel !== 'default' ? requestedModel : agent.model);
     }
     try {
+      const claudeDisabledSkills = agent.engine === 'claude-code' ? (this.options.skillCatalog?.claudeDisabledSkills() ?? []) : [];
       const cliCommand = agent.engine === 'claude-code'
         ? [...command, '-p', '--input-format', 'stream-json', '--output-format', 'stream-json', '--verbose', '--replay-user-messages',
           '--allow-dangerously-skip-permissions', '--permission-mode', permissionMode, '--permission-prompt-tool', 'stdio',
           ...(resuming ? ['--resume', record.sessionId!] : ['--session-id', record.sessionId!]),
           // 放开这个工作项的附件目录：读附件不用每次审批（Codex 的 workspace-write 本来就能读工作区外的文件）
           '--add-dir', this.attachments.workItemDir(workItem.id),
+          ...(claudeDisabledSkills.length ? ['--disallowedTools', claudeDisabledSkills.map(name => `Skill(${name})`).join(',')] : []),
           ...(requestedModel === 'default' ? [] : ['--model', requestedModel]),
           ...(requestedEffort === 'default' ? [] : ['--effort', requestedEffort]), '--append-system-prompt', SESSION_STATUS_PROMPT]
         : agent.engine === 'codex' ? [...command, ...(requestedModel === 'default' ? [] : ['-c', `model=${JSON.stringify(requestedModel)}`])] : command;
@@ -649,9 +663,11 @@ export class LocalStageExecutor implements StageExecutor {
       sandboxPolicy: () => codexTurnSettings(coerceStoredPermissionMode(this.record(stage)?.permissionMode)).sandboxPolicy,
       model: () => this.record(stage)?.requestedModel,
       effort: () => this.record(stage)?.requestedEffort,
+      onSkillsChanged: () => { void this.options.skillCatalog?.refresh(['codex'], record.worktree).catch(() => {}); },
     }) : undefined;
     let syncedClaudeCatalogKey = '';
     let syncedAgyCatalogKey = '';
+    let syncedAgyCommandsKey = '';
     const readOutput = async () => {
       const size = statSync(logPath).size;
       if (size === offset) return;
@@ -712,6 +728,13 @@ export class LocalStageExecutor implements StageExecutor {
               this.options.modelCatalog?.recordRuntimeOptions('agy', agyState.modelOptions.map(opt => ({ value: opt.value, label: opt.name ?? opt.value })), agyState.initialModel);
             }
           }
+          if (agyState.availableCommands?.length) {
+            const cmdKey = JSON.stringify(agyState.availableCommands);
+            if (cmdKey !== syncedAgyCommandsKey) {
+              syncedAgyCommandsKey = cmdKey;
+              this.options.skillCatalog?.recordRuntimeCommands('agy', agyState.availableCommands);
+            }
+          }
           if (latest) {
             const nextOptions = agyState.modelOptions?.length
               ? agyState.modelOptions.map(opt => ({ value: opt.value, label: opt.name?.trim() || opt.value, source: 'cli' as const }))
@@ -756,6 +779,14 @@ export class LocalStageExecutor implements StageExecutor {
           }
         }
         if (record.engine === 'claude-code') {
+          const initCmds = claudeInitializeCommands(line);
+          if (initCmds?.length) {
+            this.options.skillCatalog?.recordRuntimeCommands('claude-code', initCmds);
+          }
+          const sysCmds = claudeInitSkillsAndCommands(line);
+          if (sysCmds) {
+            this.options.skillCatalog?.recordClaudeSystemInit(sysCmds.slashCommands, sysCmds.skills);
+          }
           const initModels = claudeInitializeModels(line);
           if (initModels) {
             const nextOptions: SessionModelOption[] = initModels.options.map(item => ({
@@ -1000,6 +1031,7 @@ export class LocalStageExecutor implements StageExecutor {
     const codexState = record?.engine === 'codex' ? readCodexState(record.controlDir) : undefined;
     const inbox = this.inbox(stage);
     const orderedRounds: SessionRound[] = [];
+    const orderedSystemEvents: SessionSystemEvent[] = [];
     let pendingInputs: SessionInput[] = [];
     for (const item of chain) {
       const attemptInbox = new AttemptInbox(item.dir);
@@ -1013,9 +1045,11 @@ export class LocalStageExecutor implements StageExecutor {
       const path = stageLogPath(this.options.dataDir, stage.id, item.attempt);
       const rolloutPath = item.record.engine === 'codex' ? this.codexRolloutPath(item.record) : undefined;
       const rolloutLog = rolloutPath && existsSync(rolloutPath) ? readFileSync(rolloutPath, 'utf8') : undefined;
+      const rawLog = item.record.engine === 'codex' || attemptEntries.some(e => e.kind === 'command') ? readAttemptLog(path) : '';
       const replay = item.record.engine === 'codex'
-        ? parseCodexSessionRounds(readAttemptLog(path), attemptEntries, attemptAcked, rolloutLog)
+        ? parseCodexSessionRounds(rawLog, attemptEntries, attemptAcked, rolloutLog)
         : this.replayAttempt(item, stage, attemptEntries, attemptAcked);
+      const roundBase = orderedRounds.length;
       const saved = this.ledger(item.dir)?.rounds;
       let index = 0;
       for (const round of replay.rounds) {
@@ -1025,6 +1059,11 @@ export class LocalStageExecutor implements StageExecutor {
               additions: snapshot.files.reduce((sum, file) => sum + file.additions, 0), deletions: snapshot.files.reduce((sum, file) => sum + file.deletions, 0),
               ...(snapshot.error ? { error: snapshot.error } : {}) } }
           : round);
+      }
+      if (attemptEntries.some(e => e.kind === 'command')) {
+        const events = buildSessionSystemEvents(item.record.engine, rawLog, attemptEntries, attemptAcked, replay.rounds)
+          .map(ev => ({ ...ev, id: `a${item.attempt}-${ev.id}`, afterRound: ev.afterRound + roundBase }));
+        orderedSystemEvents.push(...events);
       }
       orderedRounds.push(...this.terminalRounds(chain, item.attempt));
       if (item.attempt === stage.attempts) pendingInputs = replay.pendingInputs;
@@ -1040,7 +1079,9 @@ export class LocalStageExecutor implements StageExecutor {
     const handoffReason = handedOff ? '会话在别处继续，请先接回来'
       : state === 'running' || (state !== 'interrupted' && pendingInputs.length) || approvals.some(item => item.status === 'pending')
         ? '请等当前轮结束并处理完待定输入或审批' : !last?.diff || last.diff.error ? last?.diff?.error ?? '最新轮次没有完整快照，无法安全转交' : undefined;
-    return { stageId: stage.id, attempt: stage.attempts, state, rounds, pendingInputs,
+    return { stageId: stage.id, attempt: stage.attempts, state, rounds,
+      ...(orderedSystemEvents.length ? { systemEvents: orderedSystemEvents } : {}),
+      pendingInputs,
       handoffReady: handoffReason ? { available: false, reason: handoffReason } : { available: true, round: last!.number },
       ...(totalFiles ? { changes: { files: totalFiles.length, additions: totalFiles.reduce((sum, file) => sum + file.additions, 0), deletions: totalFiles.reduce((sum, file) => sum + file.deletions, 0) } } : {}),
       ...(record ? { ...((record.sessionId ?? agyState?.sessionId) ? { sessionId: record.sessionId ?? agyState?.sessionId } : {}), worktree: record.worktree, branch: record.branch } : {}),
@@ -1156,9 +1197,22 @@ export class LocalStageExecutor implements StageExecutor {
     modelError?: string; modelErrorSeq?: number; modelSettledSeq?: number;
     requestedEffort?: string; initialEffort?: string; effort?: string; effortConfigId?: string; effortOptions?: string[];
     effortError?: string; effortErrorSeq?: number; effortSettledSeq?: number;
+    availableCommands?: RuntimeCommandInfo[];
     ready?: boolean;
   } | undefined {
     return readJson(join(controlDir, 'agy.json'));
+  }
+
+  /** 返回活跃或历史会话的 worktree 路径（供 / 菜单合并当前 worktree 项目级 Skill） */
+  sessionWorktree(stage: StageTask): string | undefined {
+    return this.record(stage)?.worktree;
+  }
+
+  /** 返回 agy 活跃会话通过 ACP available_commands_update 上报的运行时命令列表 */
+  sessionRuntimeCommands(stage: StageTask): RuntimeCommandInfo[] | undefined {
+    const record = this.record(stage);
+    if (record?.engine !== 'agy') return undefined;
+    return this.agyState(record.controlDir)?.availableCommands;
   }
 
   private agyHome(): string {
@@ -1530,22 +1584,106 @@ export class LocalStageExecutor implements StageExecutor {
    * 给会话发一条消息。
    * @param text 人写的正文（可以为空，此时只有附件）；回放显示它，CLI 收到的是正文 + 附件说明
    * @param attachments 已核对存在的附件：复制进工作项的附件目录，图片另按引擎的原生格式随消息送达
+   * @param skills 已核对合法的显式调用 Skill：Codex 走原生 UserInput.skill，所有引擎记入公开摘要供回放徽标显示
    */
-  async sendInput(stage: StageTask, text: string, actor: string, attachments: AttachmentMeta[] = []): Promise<number> {
+  async sendInput(stage: StageTask, text: string, actor: string, attachments: AttachmentMeta[] = [], skills: SkillRef[] = []): Promise<number> {
     if (!(await this.liveState(stage)).available) throw new Error('本机会话当前不能接收输入');
     const record = this.record(stage);
     const delivered = this.attachments.deliver(stage.workItemId, attachments);
     const body = withAttachmentNote(text, delivered);
-    const shown = delivered.length ? { attachments: delivered.map(publicAttachment) } : {};
+    const publicSkills = skills.length
+      ? { skills: skills.map(s => ({ name: s.name, ...(s.displayName ? { displayName: s.displayName } : {}), ...(s.scope ? { scope: s.scope } : {}) })) }
+      : {};
+    const shown = { ...(delivered.length ? { attachments: delivered.map(publicAttachment) } : {}), ...publicSkills };
     if (record?.engine === 'codex') {
       const codexTurn = codexTurnSettings(coerceStoredPermissionMode(record.permissionMode));
-      return codexSendText(this.inbox(stage), this.dir(stage), `${body}\n\n${SESSION_STATUS_PROMPT}`, actor, codexTurn.approvalPolicy, text, codexTurn.sandboxPolicy, record.requestedModel, delivered, record.requestedEffort);
+      return codexSendText(this.inbox(stage), this.dir(stage), `${body}\n\n${SESSION_STATUS_PROMPT}`, actor, codexTurn.approvalPolicy, text, codexTurn.sandboxPolicy, record.requestedModel, delivered, record.requestedEffort, skills);
     }
     if (record?.engine === 'agy') {
       if (!record.sessionId) throw new Error('agy ACP 会话尚未建立');
       return this.inbox(stage).send(seq => agyPromptLine(seq, record.sessionId!, `${body}\n\n${SESSION_STATUS_PROMPT}`, inlineImages(delivered)), { text, actor, method: 'session/prompt', ...shown });
     }
     return this.inbox(stage).send(claudeUserLine(body, inlineImages(delivered)), { text, actor, ...shown });
+  }
+
+  /**
+   * 执行经无头实测准入的引擎原生命令（如 /compact、/review、/clear、/context、/cost、/plan）。
+   * 维护类命令标记 kind: 'command'，不追加状态行提示、不计入介入、渲染为紧凑系统事件条。
+   */
+  async runCommand(stage: StageTask, rawName: string, rawArgs: string | undefined, actor: string): Promise<{
+    accepted: true;
+    seq: number;
+    isMaintenanceCommand: boolean;
+    event?: SessionSystemEvent;
+  }> {
+    if (!(await this.liveState(stage)).available) throw new Error('本机会话当前不能执行命令');
+    const record = this.record(stage);
+    if (!record) throw new Error('本机会话记录不存在');
+    const name = rawName.trim().replace(/^\//, '').toLowerCase();
+    const args = rawArgs?.trim() || undefined;
+    const view = this.session(stage);
+    const busy = view.state === 'running' || view.pendingInputs.length > 0;
+    const cmdText = args ? `/${name} ${args}` : `/${name}`;
+
+    if (record.engine === 'codex') {
+      if (name === 'compact') {
+        if (busy) throw new Error('当前轮次仍在运行，请等待当前轮结束后再压缩上下文');
+        const seq = codexCompact(this.inbox(stage), this.dir(stage), actor);
+        return {
+          accepted: true, seq, isMaintenanceCommand: true,
+          event: { id: `a${stage.attempts}-cmd-${seq}`, seq, at: new Date().toISOString(), afterRound: view.rounds.length, command: 'compact', status: 'running', summary: '正在压缩上下文…' },
+        };
+      }
+      if (name === 'review') {
+        if (busy) throw new Error('当前轮次仍在运行，请等待当前轮结束后再发起评审');
+        const seq = codexStartReview(this.inbox(stage), this.dir(stage), actor, args);
+        return { accepted: true, seq, isMaintenanceCommand: false };
+      }
+      throw new Error(`Codex 暂不支持原生命令 /${name}`);
+    }
+
+    if (record.engine === 'agy') {
+      if (!record.sessionId) throw new Error('agy ACP 会话尚未建立');
+      if (name === 'compact') {
+        if (busy) throw new Error('当前轮次仍在运行，请等待当前轮结束后再压缩上下文');
+        const seq = this.inbox(stage).send(nextSeq => agyPromptLine(nextSeq, record.sessionId!, cmdText), {
+          actor, kind: 'command', commandName: 'compact', method: 'session/prompt', text: cmdText,
+        });
+        return {
+          accepted: true, seq, isMaintenanceCommand: true,
+          event: { id: `a${stage.attempts}-cmd-${seq}`, seq, at: new Date().toISOString(), afterRound: view.rounds.length, command: 'compact', status: 'running', summary: '正在压缩上下文…' },
+        };
+      }
+      if (name === 'plan') {
+        const seq = this.inbox(stage).send(nextSeq => agyPromptLine(nextSeq, record.sessionId!, `${cmdText}\n\n${SESSION_STATUS_PROMPT}`), {
+          actor, method: 'session/prompt', text: cmdText,
+        });
+        return { accepted: true, seq, isMaintenanceCommand: false };
+      }
+      throw new Error(`agy 暂不支持原生命令 /${name}`);
+    }
+
+    // claude-code
+    if (name === 'compact' || name === 'clear' || name === 'context' || name === 'cost') {
+      if (busy) throw new Error(`当前轮次仍在运行，请等待当前轮结束后再执行 /${name}`);
+      const seq = this.inbox(stage).send(claudeUserLine(cmdText), {
+        actor, kind: 'command', commandName: name, text: cmdText,
+      });
+      const summary = name === 'compact' ? '正在压缩上下文…'
+        : name === 'clear' ? '正在清空上下文…'
+        : name === 'context' ? '正在读取上下文占用…'
+        : '正在读取费用统计…';
+      return {
+        accepted: true, seq, isMaintenanceCommand: true,
+        event: { id: `a${stage.attempts}-cmd-${seq}`, seq, at: new Date().toISOString(), afterRound: view.rounds.length, command: name, status: 'running', summary },
+      };
+    }
+    if (name === 'review') {
+      if (busy) throw new Error('当前轮次仍在运行，请等待当前轮结束后再发起评审');
+      const seq = this.inbox(stage).send(claudeUserLine(cmdText), { actor, text: cmdText });
+      return { accepted: true, seq, isMaintenanceCommand: false };
+    }
+    throw new Error(`Claude Code 暂不支持原生命令 /${name}`);
   }
   private isInterruptedEditable(stage: StageTask, record?: LocalRecord): boolean {
     return (stage.status === 'needs_attention' || stage.status === 'failed')

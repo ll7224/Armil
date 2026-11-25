@@ -1,6 +1,6 @@
 /** Codex app-server and persistent rollout → the cockpit's common round shape. */
 import type { InboxEntry } from './live-input.js';
-import { inputAttachments, sessionConclusion, sessionStepKind, type SessionInput, type SessionRound, type SessionStep } from './session.js';
+import { inputAttachments, inputSkills, sessionConclusion, sessionStepKind, type SessionInput, type SessionRound, type SessionStep } from './session.js';
 
 type Value = Record<string, any>;
 const object = (value: unknown): value is Value => Boolean(value && typeof value === 'object' && !Array.isArray(value));
@@ -83,7 +83,7 @@ function finish(round: SessionRound, status?: string, error?: unknown, finalText
 /** RPC response ids join accepted start/steer requests to their exact turn; retries retain one input. */
 export function parseCodexSessionRounds(log: string, entries: InboxEntry[], acked: number, rolloutLog?: string): { rounds: SessionRound[]; pendingInputs: SessionInput[] } {
   const messages = records(log);
-  const requests = new Map(entries.filter(entry => entry.method === 'turn/start' || entry.method === 'turn/steer').map(entry => [entry.seq, entry]));
+  const requests = new Map(entries.filter(entry => entry.method === 'turn/start' || entry.method === 'turn/steer' || entry.method === 'review/start').map(entry => [entry.seq, entry]));
   const origins = [...requests.values()].filter(entry => entry.kind !== 'retry');
   const rejected = new Set<number>();
   const turnInputs = new Map<string, InboxEntry[]>();
@@ -107,7 +107,7 @@ export function parseCodexSessionRounds(log: string, entries: InboxEntry[], acke
     if (typeof turnId === 'string') assign(turnId, entry);
   }
   const inputOf = (entry: InboxEntry): SessionInput => ({ seq: entry.seq, text: entry.text ?? '', at: entry.at,
-    delivered: (entry as InboxEntry & { delivered?: boolean }).delivered ?? entry.seq <= acked, ...inputAttachments(entry) });
+    delivered: (entry as InboxEntry & { delivered?: boolean }).delivered ?? entry.seq <= acked, ...inputAttachments(entry), ...inputSkills(entry) });
   const ensure = (turnId: string): SessionRound | undefined => {
     if (!turnId) return undefined;
     const inputs = turnInputs.get(turnId);
@@ -121,7 +121,7 @@ export function parseCodexSessionRounds(log: string, entries: InboxEntry[], acke
     const params = message.params ?? {};
     const turnId = String(params.turnId ?? params.turn?.id ?? '');
     if (message.method === 'turn/started' && !turnInputs.has(turnId)) {
-      const entry = [...requests.values()].find(entry => entry.method === 'turn/start' && !rejected.has(entry.seq) && !assigned.has(originOf(entry).seq));
+      const entry = [...requests.values()].find(entry => (entry.method === 'turn/start' || entry.method === 'review/start') && !rejected.has(entry.seq) && !assigned.has(originOf(entry).seq));
       if (entry) assign(turnId, entry);
     }
     if (!message.method || !turnId) continue;

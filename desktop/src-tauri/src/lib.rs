@@ -31,6 +31,12 @@ async fn open_worktree_path(worktree: String, path: String, reveal: bool) -> Res
     tauri::async_runtime::spawn_blocking(move || open_external::open_path(&worktree, &path, reveal)).await.map_err(|_| "打开文件已中断".to_string())?
 }
 
+/// 仅在 Finder 中显示 Skill 目录或 SKILL.md（始终 `-R`，绝不直接执行）
+#[tauri::command]
+async fn reveal_skill_path(root: String, path: String) -> Result<&'static str, String> {
+    tauri::async_runtime::spawn_blocking(move || open_external::reveal_skill_path(&root, &path)).await.map_err(|_| "打开 Finder 已中断".to_string())?
+}
+
 /// 检测本机 CLI：程序路径与配置文件中的非机密项；不读取凭证的值，也不执行 CLI。
 #[tauri::command]
 fn detect_local_cli() -> Vec<local_cli::LocalCli> {
@@ -90,6 +96,7 @@ pub fn run() {
             open_session_terminal,
             open_external_url,
             open_worktree_path,
+            reveal_skill_path,
             notifications::notification_permission_state,
             notifications::request_notification_permission,
             notifications::send_native_notification,

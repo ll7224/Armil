@@ -58,6 +58,29 @@ export const AttachmentSchema = z.object({
   kind: z.enum(['image', 'file']).describe('image：随消息以原生图片交给 CLI；file：只交本机路径，由 Agent 读取'),
 }).meta({ id: 'Attachment' });
 
+/** 请求中附带的显式调用 Skill 引用（后端按当前引擎与工作区再次核验合法路径） */
+export const RequestedSkillSchema = z.object({
+  name: z.string().trim().min(1).max(160),
+  path: z.string().max(1024).optional(),
+}).strict();
+
+export const SessionInputSkillSchema = z.object({
+  name: z.string(),
+  displayName: z.string().optional(),
+  scope: z.string().optional(),
+});
+
+export const SessionSystemEventSchema = z.object({
+  id: z.string(),
+  seq: z.number().int(),
+  at: z.string(),
+  afterRound: z.number().int(),
+  command: z.string(),
+  status: z.enum(['running', 'ok', 'failed']),
+  summary: z.string(),
+  detail: z.string().optional(),
+}).meta({ id: 'SessionSystemEvent' });
+
 /** 手动发布工作项的请求体；不指定 template 时先由分类 Agent 判断类型与清晰度，再由核心确定模板 */
 export const NewWorkItemSchema = z.object({
   projectId: z.string().min(1),
@@ -75,6 +98,7 @@ export const NewWorkItemSchema = z.object({
   machineId: z.string().min(1).max(64).optional()
     .describe('绑定一台远端机器（必须存在、未吊销且允许该项目）：研发等 CLI 阶段只在它上面执行，它离线时任务等待'),
   attachments: z.array(AttachmentIdSchema).max(10).optional().describe('驾驶舱会话开始时带的附件（先经 POST /api/v1/attachments 上传）；只适用于 session 模板'),
+  skills: z.array(RequestedSkillSchema).max(20).optional().describe('驾驶舱会话开始时显式调用的 Skill（仅 session 模板可用）'),
 }).meta({ id: 'NewWorkItem' });
 
 /** 工作项（不含阶段） */
@@ -90,6 +114,7 @@ export const WorkItemSchema = z.object({
   background: z.string().optional(),
   sessionSource: SessionHandoffSourceSchema.optional(),
   attachments: z.array(AttachmentSchema).optional(),
+  skills: z.array(z.object({ name: z.string(), path: z.string(), displayName: z.string().optional(), scope: z.string().optional() })).optional(),
   projectPlanId: z.string().optional(),
   dependencies: z.array(z.string()).optional(),
   status: z.enum(['pending', 'running', 'needs_attention', 'completed', 'failed']),
@@ -619,7 +644,124 @@ export const TokenSchema = z.object({ token: z.string() }).meta({ id: 'Token' })
 export const StageInputSchema = z.object({
   body: z.string().trim().max(8000),
   attachments: z.array(AttachmentIdSchema).max(10).optional().describe('随这条消息送达的附件；只适用于本机驾驶舱会话'),
+  skills: z.array(RequestedSkillSchema).max(20).optional().describe('随这条消息显式调用的 Skill；仅本机驾驶舱会话可用'),
 }).strict().refine(input => input.body.length > 0 || (input.attachments?.length ?? 0) > 0, { message: '请输入内容或附上文件' }).meta({ id: 'StageInput' });
+export const StageCommandSchema = z.object({
+  name: z.string().trim().min(1).max(64),
+  args: z.string().trim().max(4000).optional(),
+}).strict().meta({ id: 'StageCommand' });
+export const CockpitSkillsRefreshSchema = z.object({
+  engine: z.enum(['claude-code', 'codex', 'agy']).optional(),
+  projectId: z.string().min(1).optional(),
+}).strict().meta({ id: 'CockpitSkillsRefresh' });
+export const CockpitSkillToggleSchema = z.object({
+  engine: z.enum(['claude-code', 'codex', 'agy']),
+  skillId: z.string().min(1).max(400),
+  enabled: z.boolean(),
+  projectId: z.string().min(1).optional(),
+  stageId: z.string().min(1).optional(),
+}).strict().meta({ id: 'CockpitSkillToggle' });
+const SkillEngineEnumSchema = z.enum(['claude-code', 'codex', 'agy']);
+const SkillScopeEnumSchema = z.enum(['project', 'user', 'plugin', 'builtin']);
+const SkillToggleCapabilitySchema = z.enum(['native_global', 'cockpit_session', 'menu_hide_only']);
+const SkillShadowRefSchema = z.object({ id: z.string(), scope: SkillScopeEnumSchema, originPath: z.string() });
+export const DiscoveredSkillSchema = z.object({
+  id: z.string(),
+  engine: SkillEngineEnumSchema,
+  name: z.string(),
+  displayName: z.string().optional(),
+  description: z.string(),
+  shortDescription: z.string().optional(),
+  scope: SkillScopeEnumSchema,
+  originPath: z.string(),
+  resolvedPath: z.string(),
+  entryFilePath: z.string(),
+  nativePath: z.string().optional(),
+  isSymlink: z.boolean(),
+  projectId: z.string().optional(),
+  pluginId: z.string().optional(),
+  enabled: z.boolean(),
+  hiddenInMenu: z.boolean(),
+  toggleCapability: SkillToggleCapabilitySchema,
+  shadowedBy: SkillShadowRefSchema.optional(),
+  shadows: z.array(SkillShadowRefSchema).optional(),
+  loadError: z.string().optional(),
+  extraFiles: z.array(z.object({
+    relativePath: z.string(),
+    kind: z.enum(['reference', 'script', 'example', 'resource', 'other']),
+    size: z.number().int().min(0),
+  })).optional(),
+  argumentHint: z.string().optional(),
+}).meta({ id: 'DiscoveredSkill' });
+const SkillEngineSummarySchema = z.object({
+  probedAt: z.string().optional(),
+  refreshing: z.boolean().optional(),
+  error: z.string().optional(),
+  counts: z.object({
+    total: z.number().int().min(0),
+    enabled: z.number().int().min(0),
+    disabled: z.number().int().min(0),
+    errors: z.number().int().min(0),
+    shadowed: z.number().int().min(0),
+  }),
+});
+export const CockpitSkillsSnapshotSchema = z.object({
+  projects: z.array(z.object({ id: z.string(), name: z.string() })),
+  selectedProjectId: z.string().optional(),
+  engines: z.record(SkillEngineEnumSchema, SkillEngineSummarySchema),
+  skills: z.array(DiscoveredSkillSchema),
+  diagnostics: z.array(z.object({ engine: SkillEngineEnumSchema, path: z.string(), message: z.string() })),
+}).meta({ id: 'CockpitSkillsSnapshot' });
+export const SkillContentResultSchema = z.object({
+  skillId: z.string(),
+  file: z.string(),
+  content: z.string(),
+  size: z.number().int().min(0),
+  truncated: z.boolean().optional(),
+  resolvedPath: z.string(),
+  rootPath: z.string(),
+}).meta({ id: 'SkillContentResult' });
+export const SkillToggleResultSchema = z.object({
+  skill: DiscoveredSkillSchema,
+  effectScope: SkillToggleCapabilitySchema,
+  notice: z.string().optional(),
+}).meta({ id: 'SkillToggleResult' });
+export const CockpitSlashCatalogSchema = z.object({
+  engine: SkillEngineEnumSchema,
+  skills: z.array(z.object({
+    id: z.string(),
+    name: z.string(),
+    displayName: z.string().optional(),
+    description: z.string(),
+    shortDescription: z.string().optional(),
+    scope: SkillScopeEnumSchema,
+    originPath: z.string(),
+    resolvedPath: z.string(),
+    entryFilePath: z.string(),
+    pluginId: z.string().optional(),
+    argumentHint: z.string().optional(),
+    overridesGlobal: z.boolean().optional(),
+  })),
+  commands: z.array(z.object({
+    name: z.string(),
+    label: z.string(),
+    description: z.string(),
+    category: z.enum(['ui_submenu', 'engine_native']),
+    submenuKind: z.enum(['model', 'effort', 'mode']).optional(),
+    requiresActiveSession: z.boolean(),
+    blockedWhileRunning: z.boolean(),
+    argumentHint: z.string().optional(),
+    isMaintenanceCommand: z.boolean(),
+    probeVerified: z.boolean(),
+  })),
+  catalogVersion: z.string(),
+}).meta({ id: 'CockpitSlashCatalog' });
+export const StageCommandResultSchema = z.object({
+  accepted: z.literal(true),
+  seq: z.number().int(),
+  isMaintenanceCommand: z.boolean(),
+  event: SessionSystemEventSchema.optional(),
+}).meta({ id: 'StageCommandResult' });
 /** 驾驶舱会话运行中切换权限模式；实际可用值由所选引擎决定 */
 export const PermissionModeSchema = z.object({ mode: z.enum(COCKPIT_SELECTABLE_PERMISSION_MODES) }).strict().meta({ id: 'PermissionMode' });
 export const SessionModelOptionSchema = z.object({
@@ -650,6 +792,8 @@ export const CockpitEngineStatusSchema = z.object({
     creditsSummary: z.string().optional(),
   }).optional(),
   modelCount: z.number().int().min(0),
+  skillCount: z.number().int().min(0).optional(),
+  skillErrorCount: z.number().int().min(0).optional(),
   lastRuntimeAlert: z.object({
     code: z.enum(['auth_expired', 'rate_limited', 'quota_exceeded', 'provider_error']),
     summary: z.string(),
@@ -729,7 +873,7 @@ export const StageActivitySchema = z.object({
     .describe('能否接着这次执行的会话重新执行（PC-07 第五片）：只在阶段受阻、看的是最近一次尝试时给出'),
 }).meta({ id: 'StageActivity' });
 
-const SessionInputSchema = z.object({ seq: z.number().int(), text: z.string(), at: z.string(), delivered: z.boolean(), attachments: z.array(AttachmentSchema).optional() });
+const SessionInputSchema = z.object({ seq: z.number().int(), text: z.string(), at: z.string(), delivered: z.boolean(), attachments: z.array(AttachmentSchema).optional(), skills: z.array(SessionInputSkillSchema).optional() });
 export const InterventionCategorySchema = z.enum(['called', 'proactive', 'acceptance', 'handoff', 'escape']);
 export const InterventionCorrectionSchema = z.object({ category: InterventionCategorySchema, subtype: z.string().trim().min(1).max(100), reason: z.string().trim().max(2000).optional() }).strict().meta({ id: 'InterventionCorrection' });
 export const SessionEscapeSchema = z.object({ mode: z.enum(['now', 'wait', 'interrupt']) }).strict().meta({ id: 'SessionEscape' });
@@ -783,6 +927,7 @@ export const SessionSchema = z.object({
     .describe('本机会话中断后能否在原 worktree 以原 CLI 会话续接'),
   pendingInputs: z.array(SessionInputSchema), approvals: z.array(StageApprovalSchema),
   rounds: z.array(SessionRoundSchema),
+  systemEvents: z.array(SessionSystemEventSchema).optional(),
 }).meta({ id: 'Session' });
 export const CockpitSchema = z.object({
   available: z.boolean(), reason: z.string().optional(), project: z.object({ id: z.string(), name: z.string() }).optional(),
@@ -1048,7 +1193,7 @@ const SCHEMAS = [
   EscalationSchema, NetworkDenialSchema, EscalationDecisionSchema, GateApprovalSchema, GateDecisionSchema,
   ProductArtifactSchema, ClarificationAnswerSchema, CandidateScoreSchema, IssueCandidateSchema, CandidateDecisionSchema,
   IntakeStateSchema, IntakeReportSchema, ThresholdConfirmSchema, DiffSummarySchema, CleanupTaskSchema,
-  TaskEventSchema, WorkItemEventsSchema, ResetEventSchema, MachineSettingsSchema, MachineSchema, MachinesSchema, JoinCodeSchema, WorkItemArchiveSchema, WorkItemArchiveResultSchema, SessionArchiveSchema, SessionArchiveResultSchema, SessionDeletePreviewSchema, SessionDeleteSchema, SessionDeleteResultSchema, PermissionModeSchema, SessionModelOptionSchema, SessionModelStateSchema, SessionModelChangeSchema, SessionEffortStateSchema, SessionEffortChangeSchema, CockpitEngineStatusSchema, CockpitEngineRefreshSchema, CockpitEngineRefreshResponseSchema, InterventionCorrectionSchema, SessionEscapeSchema,
+  TaskEventSchema, WorkItemEventsSchema, ResetEventSchema, MachineSettingsSchema, MachineSchema, MachinesSchema, JoinCodeSchema, WorkItemArchiveSchema, WorkItemArchiveResultSchema, SessionArchiveSchema, SessionArchiveResultSchema, SessionDeletePreviewSchema, SessionDeleteSchema, SessionDeleteResultSchema, PermissionModeSchema, SessionModelOptionSchema, SessionModelStateSchema, SessionModelChangeSchema, SessionEffortStateSchema, SessionEffortChangeSchema, CockpitEngineStatusSchema, CockpitEngineRefreshSchema, CockpitEngineRefreshResponseSchema, SessionSystemEventSchema, StageCommandSchema, StageCommandResultSchema, CockpitSkillsRefreshSchema, CockpitSkillToggleSchema, DiscoveredSkillSchema, CockpitSkillsSnapshotSchema, SkillContentResultSchema, SkillToggleResultSchema, CockpitSlashCatalogSchema, InterventionCorrectionSchema, SessionEscapeSchema,
 ];
 
 /** OpenAPI 引用与常用响应片段的简写 */
@@ -1059,7 +1204,7 @@ const errors = {
   401: { description: '缺少或无效的管理员令牌', ...json('Error') },
 };
 
-const REQUEST_SCHEMAS = new Set<z.ZodType>([SessionHandoffSchema, StageInputSchema, PermissionModeSchema, SessionModelChangeSchema, SessionEffortChangeSchema, CockpitEngineRefreshSchema, StageApprovalDecisionSchema, PolicySetSchema, CoordinationPostSchema, CoordinationCreateSchema,ProjectInspectionSchema,ProjectSuggestionsDecisionSchema,ProjectPlanDecisionSchema, ConnectionDiagnosticsSchema, DiscussionPostSchema, SetupChangeSchema, RepositoryCheckSchema, WorkItemControlSchema, ReleaseReceiptInputSchema, WorkItemInstructionInputSchema, WorkItemInstructionDecisionSchema, WorkItemRelationInputSchema, WorkItemRelationDecisionSchema, WorkItemRelationRemoveSchema, NewWorkItemSchema, EscalationDecisionSchema, GateDecisionSchema, ClarificationAnswerSchema, CandidateDecisionSchema, ThresholdConfirmSchema, MachineSettingsSchema, WorkItemArchiveSchema, SessionArchiveSchema, SessionDeleteSchema]);
+const REQUEST_SCHEMAS = new Set<z.ZodType>([SessionHandoffSchema, StageInputSchema, StageCommandSchema, PermissionModeSchema, SessionModelChangeSchema, SessionEffortChangeSchema, CockpitEngineRefreshSchema, CockpitSkillsRefreshSchema, CockpitSkillToggleSchema, StageApprovalDecisionSchema, PolicySetSchema, CoordinationPostSchema, CoordinationCreateSchema,ProjectInspectionSchema,ProjectSuggestionsDecisionSchema,ProjectPlanDecisionSchema, ConnectionDiagnosticsSchema, DiscussionPostSchema, SetupChangeSchema, RepositoryCheckSchema, WorkItemControlSchema, ReleaseReceiptInputSchema, WorkItemInstructionInputSchema, WorkItemInstructionDecisionSchema, WorkItemRelationInputSchema, WorkItemRelationDecisionSchema, WorkItemRelationRemoveSchema, NewWorkItemSchema, EscalationDecisionSchema, GateDecisionSchema, ClarificationAnswerSchema, CandidateDecisionSchema, ThresholdConfirmSchema, MachineSettingsSchema, WorkItemArchiveSchema, SessionArchiveSchema, SessionDeleteSchema]);
 
 function componentSchemas(): Record<string, unknown> {
   // Requests are described as clients send them (defaults optional), responses as the core returns them.
@@ -1089,6 +1234,12 @@ export function buildOpenApiDocument(version: string): Record<string, unknown> {
     paths: {
       '/api/v1/cockpit': { get: { summary: '本机驾驶舱：固定项目、可用 Agent 与按轮会话；history=summary 时只返回每个会话最近一页', parameters: [{ name: 'history', in: 'query', required: false, schema: { type: 'string', enum: ['summary'] } }, { name: 'limit', in: 'query', required: false, schema: { type: 'integer', minimum: 1, maximum: 50, default: 10 } }], responses: { 200: { description: '驾驶舱', ...json('Cockpit') }, 401: errors[401] } } },
       '/api/v1/cockpit/engines/refresh': { post: { summary: '手动刷新本机驾驶舱一个或多个 CLI 引擎的模型目录、通道与额度状态（只读探测，不发计费提示词）', requestBody: { required: false, ...json('CockpitEngineRefresh') }, responses: { 200: { description: '刷新后的本机引擎状态列表', ...json('CockpitEngineRefreshResponse') }, ...errors, 409: { description: '未启用本机驾驶舱', ...json('Error') } } } },
+      '/api/v1/cockpit/skills': { get: { summary: '本机驾驶舱三引擎 Skill 盘点、同名覆盖与加载错误诊断', parameters: [{ name: 'projectId', in: 'query', required: false, schema: { type: 'string' } }, { name: 'stageId', in: 'query', required: false, schema: { type: 'string' } }], responses: { 200: { description: '技能盘点快照', ...json('CockpitSkillsSnapshot') }, ...errors, 409: { description: '未启用本机驾驶舱', ...json('Error') } } } },
+      '/api/v1/cockpit/skills/refresh': { post: { summary: '手动刷新本机驾驶舱一个或多个引擎的 Skill 目录', requestBody: { required: false, ...json('CockpitSkillsRefresh') }, responses: { 200: { description: '刷新后的技能快照', ...json('CockpitSkillsSnapshot') }, ...errors, 409: { description: '未启用本机驾驶舱', ...json('Error') } } } },
+      '/api/v1/cockpit/skills/content': { get: { summary: '只读预览指定 Skill 的 SKILL.md 或附属文件（严格路径 containment 校验）', parameters: [{ name: 'skillId', in: 'query', required: true, schema: { type: 'string' } }, { name: 'file', in: 'query', required: false, schema: { type: 'string' } }, { name: 'projectId', in: 'query', required: false, schema: { type: 'string' } }, { name: 'stageId', in: 'query', required: false, schema: { type: 'string' } }], responses: { 200: { description: '文件内容', ...json('SkillContentResult') }, ...errors, 403: { description: '越界拒绝', ...json('Error') }, 404: { description: '技能或文件不存在', ...json('Error') } } } },
+      '/api/v1/cockpit/skills/toggle': { post: { summary: '按三引擎真实能力分层切换 Skill 启用/禁用或菜单隐藏', requestBody: { required: true, ...json('CockpitSkillToggle') }, responses: { 200: { description: '切换结果与生效边界说明', ...json('SkillToggleResult') }, ...errors, 404: { description: '技能不存在', ...json('Error') }, 409: { description: '未启用本机驾驶舱', ...json('Error') } } } },
+      '/api/v1/cockpit/slash-catalog': { get: { summary: '获取指定 Agent 与上下文的统一 / 候选列表（Skills + UI 子菜单 + 无头实测原生命令）', parameters: [{ name: 'agentId', in: 'query', required: true, schema: { type: 'string' } }, { name: 'scope', in: 'query', required: false, schema: { type: 'string', enum: ['new', 'session'] } }, { name: 'stageId', in: 'query', required: false, schema: { type: 'string' } }], responses: { 200: { description: '统一 / 目录', ...json('CockpitSlashCatalog') }, ...errors, 409: { description: '未启用本机驾驶舱', ...json('Error') } } } },
+      '/api/v1/stages/{id}/command': { post: { summary: '执行经无头协议实测准入的引擎原生命令（如 /compact、/review）', parameters: [{ name: 'id', in: 'path', required: true, schema: { type: 'string' } }, stageAttempt], requestBody: { required: true, ...json('StageCommand') }, responses: { 202: { description: '命令已派发', ...json('StageCommandResult') }, ...errors, 409: { description: '当前轮运行中或会话不可执行', ...json('Error') } } } },
       '/api/v1/stages/{id}/session-history': { get: { summary: '按轮次游标读取本机会话较早历史；不改变会话状态', parameters: [{ name: 'id', in: 'path', required: true, schema: { type: 'string' } }, stageAttempt, { name: 'beforeRound', in: 'query', required: true, schema: { type: 'integer', minimum: 1 } }, { name: 'limit', in: 'query', required: false, schema: { type: 'integer', minimum: 1, maximum: 50, default: 10 } }], responses: { 200: { description: '会话历史页', ...json('SessionHistoryPage') }, ...errors, 409: { description: '不是本机驾驶舱会话或参数已变化', ...json('Error') } } } },
       '/api/v1/cockpit/interventions': { get: { summary: '驾驶舱介入记录复盘；to 为不含的上界，北极星平均只包含被叫与主动，并以区间内创建的会话数为分母',
         parameters: [

@@ -3,7 +3,110 @@ import type { PermissionMode, StageApproval, StageTask, UnifiedPermissionMode, W
 export type SessionState = 'running' | 'question' | 'review' | 'waiting' | 'interrupted' | 'elsewhere' | 'accepted';
 /** 会话附件的公开信息（核心 AttachmentSchema）；内容按 id 经 GET /api/v1/attachments/<id> 读取 */
 export interface SessionAttachment { id: string; name: string; mediaType: string; size: number; kind: 'image' | 'file' }
-export interface SessionInput { seq: number; text: string; at: string; delivered: boolean; attachments?: SessionAttachment[] }
+export interface SessionInputSkill { name: string; displayName?: string; scope?: string }
+export interface SessionInput { seq: number; text: string; at: string; delivered: boolean; attachments?: SessionAttachment[]; skills?: SessionInputSkill[] }
+export interface SessionSystemEvent {
+  id: string;
+  seq: number;
+  at: string;
+  afterRound: number;
+  command: string;
+  status: 'running' | 'ok' | 'failed';
+  summary: string;
+  detail?: string;
+}
+export type SkillEngine = 'claude-code' | 'codex' | 'agy';
+export type SkillScope = 'project' | 'user' | 'plugin' | 'builtin';
+export type SkillToggleCapability = 'native_global' | 'cockpit_session' | 'menu_hide_only';
+export interface SkillExtraFile {
+  relativePath: string;
+  kind: 'reference' | 'script' | 'example' | 'resource' | 'other';
+  size: number;
+}
+export interface SkillShadowRef { id: string; scope: SkillScope; originPath: string }
+export interface DiscoveredSkill {
+  id: string;
+  engine: SkillEngine;
+  name: string;
+  displayName?: string;
+  description: string;
+  shortDescription?: string;
+  scope: SkillScope;
+  originPath: string;
+  resolvedPath: string;
+  entryFilePath: string;
+  isSymlink: boolean;
+  projectId?: string;
+  pluginId?: string;
+  enabled: boolean;
+  hiddenInMenu: boolean;
+  toggleCapability: SkillToggleCapability;
+  shadowedBy?: SkillShadowRef;
+  shadows?: SkillShadowRef[];
+  loadError?: string;
+  extraFiles?: SkillExtraFile[];
+  argumentHint?: string;
+}
+export interface SkillDiagnosticError { engine: SkillEngine; path: string; message: string }
+export interface SkillEngineSummary {
+  probedAt?: string;
+  refreshing?: boolean;
+  error?: string;
+  counts: { total: number; enabled: number; disabled: number; errors: number; shadowed: number };
+}
+export interface CockpitSkillsSnapshot {
+  projects: Array<{ id: string; name: string }>;
+  selectedProjectId?: string;
+  engines: Record<SkillEngine, SkillEngineSummary>;
+  skills: DiscoveredSkill[];
+  diagnostics: SkillDiagnosticError[];
+}
+export interface SlashSkillItem {
+  id: string;
+  name: string;
+  displayName?: string;
+  description: string;
+  shortDescription?: string;
+  scope: SkillScope;
+  originPath: string;
+  resolvedPath: string;
+  entryFilePath: string;
+  pluginId?: string;
+  argumentHint?: string;
+  overridesGlobal?: boolean;
+}
+export interface SlashCommandDescriptor {
+  name: string;
+  label: string;
+  description: string;
+  category: 'ui_submenu' | 'engine_native';
+  submenuKind?: 'model' | 'effort' | 'mode';
+  requiresActiveSession: boolean;
+  blockedWhileRunning: boolean;
+  argumentHint?: string;
+  isMaintenanceCommand: boolean;
+  probeVerified: boolean;
+}
+export interface CockpitSlashCatalog {
+  engine: SkillEngine;
+  skills: SlashSkillItem[];
+  commands: SlashCommandDescriptor[];
+  catalogVersion: string;
+}
+export interface SkillContentResult {
+  skillId: string;
+  file: string;
+  content: string;
+  size: number;
+  truncated?: boolean;
+  resolvedPath: string;
+  rootPath: string;
+}
+export interface SkillToggleResult {
+  skill: DiscoveredSkill;
+  effectScope: SkillToggleCapability;
+  notice?: string;
+}
 export interface SessionStep {
   kind: 'text' | 'read' | 'search' | 'edit' | 'command' | 'other'; id: string; name: string;
   text?: string; input?: Record<string, unknown>; output?: string; status?: 'running' | 'ok' | 'failed';
@@ -45,6 +148,8 @@ export interface CockpitEngineStatus {
     creditsSummary?: string;
   };
   modelCount: number;
+  skillCount?: number;
+  skillErrorCount?: number;
   lastRuntimeAlert?: CockpitEngineAlert;
   probedAt?: string;
   refreshing?: boolean;
@@ -82,7 +187,7 @@ export interface CockpitAgent {
 }
 export interface SessionHistoryMeta { totalRounds: number; hasEarlier: boolean; nextBeforeRound?: number }
 export interface Session {
-  stageId: string; attempt: number; state: SessionState; rounds: SessionRound[]; pendingInputs: SessionInput[];
+  stageId: string; attempt: number; state: SessionState; rounds: SessionRound[]; systemEvents?: SessionSystemEvent[]; pendingInputs: SessionInput[];
   sessionId?: string; worktree?: string; branch?: string; waitingSince?: string; permissionMode: PermissionMode; canAccept: boolean; approvals: StageApproval[];
   model?: SessionModelState;
   effort?: SessionEffortState;

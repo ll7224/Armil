@@ -23,21 +23,31 @@ pub fn check_url(url: &str) -> Result<(), String> {
     if web || (lower.starts_with("mailto:") && url.len() > 7) { Ok(()) } else { Err("只能打开 http、https 与 mailto 链接".into()) }
 }
 
-/// 解析 worktree 里的路径：相对路径按 worktree 根解析，绝对路径须在 worktree（或其真实路径）下
-pub fn resolve(worktree: &str, path: &str) -> Result<PathBuf, String> {
-    let root = Path::new(worktree);
+/// 解析目录根内的路径：相对路径按 root 解析，绝对路径须落在 root（或其真实路径）内
+fn resolve_in_root(root_dir: &str, path: &str, missing_root_msg: &str, escape_msg: &str) -> Result<PathBuf, String> {
+    let root = Path::new(root_dir);
     if !root.is_absolute() || !root.is_dir() {
-        return Err("本机找不到会话的 worktree，请确认核心与偃师在同一台电脑上".into());
+        return Err(missing_root_msg.into());
     }
-    let real_root = root.canonicalize().map_err(|e| format!("无法读取会话目录：{e}"))?;
+    let real_root = root.canonicalize().map_err(|e| format!("无法读取目录：{e}"))?;
     if path.contains('\0') { return Err("路径无效".into()); }
     let requested = Path::new(path.trim());
     let candidate = if requested.is_absolute() { requested.to_path_buf() } else { root.join(requested) };
     let real = candidate.canonicalize().map_err(|_| format!("找不到文件：{path}"))?;
     if !real.starts_with(&real_root) {
-        return Err("只能打开这次会话 worktree 里的文件".into());
+        return Err(escape_msg.into());
     }
     Ok(real)
+}
+
+/// 解析 worktree 里的路径：相对路径按 worktree 根解析，绝对路径须在 worktree（或其真实路径）下
+pub fn resolve(worktree: &str, path: &str) -> Result<PathBuf, String> {
+    resolve_in_root(
+        worktree,
+        path,
+        "本机找不到会话的 worktree，请确认核心与偃师在同一台电脑上",
+        "只能打开这次会话 worktree 里的文件",
+    )
 }
 
 fn runnable(path: &Path) -> bool {
@@ -78,6 +88,19 @@ pub fn open_path(worktree: &str, path: &str, reveal: bool) -> Result<&'static st
     let (arguments, revealed) = open_arguments(&real, reveal);
     run_open(&arguments)?;
     Ok(if revealed { "revealed" } else { "opened" })
+}
+
+/// 仅在 Finder 中显示 Skill 目录或文件（始终 `-R`，绝不直接执行任何文件）
+pub fn reveal_skill_path(root: &str, path: &str) -> Result<&'static str, String> {
+    let real = resolve_in_root(
+        root,
+        path,
+        "本机找不到该技能目录，请确认核心与偃师在同一台电脑上",
+        "路径超出该技能目录范围，已拒绝在 Finder 中显示",
+    )?;
+    let (arguments, _) = open_arguments(&real, true);
+    run_open(&arguments)?;
+    Ok("revealed")
 }
 
 #[cfg(test)]

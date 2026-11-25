@@ -31,10 +31,29 @@ export function codexRequestLine(seq: number, method: string, params: Record<str
   return JSON.stringify({ id: seq, method, params });
 }
 
+export interface CodexSkillInput {
+  name: string;
+  path: string;
+  displayName?: string;
+  scope?: string;
+}
+
 /** 用户消息的输入项 */
-/** turn/start、turn/steer 的输入：文字在前，图片以 localImage 交本机路径（Codex 自己读文件，不经 base64） */
-function textInput(text: string, attachments: readonly DeliveredAttachment[] = []): Array<{ type: 'text'; text: string } | { type: 'localImage'; path: string }> {
-  return [{ type: 'text', text }, ...attachments.filter(item => item.kind === 'image').map(item => ({ type: 'localImage' as const, path: item.path }))];
+/** turn/start、turn/steer 的输入：文字在前，图片以 localImage 交本机路径，已命中的 Skill 以原生 { type: "skill", name, path } 送达 */
+function textInput(
+  text: string,
+  attachments: readonly DeliveredAttachment[] = [],
+  skills: readonly CodexSkillInput[] = [],
+): Array<{ type: 'text'; text: string } | { type: 'localImage'; path: string } | { type: 'skill'; name: string; path: string }> {
+  return [
+    { type: 'text', text },
+    ...attachments.filter(item => item.kind === 'image').map(item => ({ type: 'localImage' as const, path: item.path })),
+    ...skills.filter(s => s.name && s.path).map(s => ({ type: 'skill' as const, name: s.name, path: s.path })),
+  ];
+}
+
+function publicSkills(skills: readonly CodexSkillInput[] = []): Array<{ name: string; displayName?: string; scope?: string }> {
+  return skills.map(s => ({ name: s.name, ...(s.displayName ? { displayName: s.displayName } : {}), ...(s.scope ? { scope: s.scope } : {}) }));
 }
 
 /**
@@ -214,8 +233,19 @@ export function readCodexState(controlDir: string): CodexState {
 }
 
 /** 记下任务提示词（只给当前用户）；接着会话时不发提示词，不调用 */
-export function saveCodexPrompt(controlDir: string, text: string, label?: string, attachments: readonly DeliveredAttachment[] = []): void {
-  writeFileSync(join(controlDir, PROMPT_FILE), JSON.stringify({ text, ...(label ? { label } : {}), ...(attachments.length ? { attachments } : {}) }), { mode: 0o600 });
+export function saveCodexPrompt(
+  controlDir: string,
+  text: string,
+  label?: string,
+  attachments: readonly DeliveredAttachment[] = [],
+  skills: readonly CodexSkillInput[] = [],
+): void {
+  writeFileSync(join(controlDir, PROMPT_FILE), JSON.stringify({
+    text,
+    ...(label ? { label } : {}),
+    ...(attachments.length ? { attachments } : {}),
+    ...(skills.length ? { skills } : {}),
+  }), { mode: 0o600 });
 }
 
 /** inbox 里还在路上的 turn/start：比已结束的都新、没有被拒绝 */
@@ -238,21 +268,83 @@ function policyFor(inbox: AttemptInbox): CodexApprovalPolicy {
  * 两者之间刚好切换（这一轮刚结束 / 刚开始）时 Codex 会拒绝，CodexDriver 换另一种再发一次。
  * @throws 线程还没建立、或空闲且没人接管（输入马上就要关闭）
  */
-export function codexSendText(inbox: AttemptInbox, controlDir: string, text: string, actor: string, approvalPolicy?: CodexApprovalPolicy, label = text, sandboxPolicy?: CodexSandboxPolicy, model?: string,
-  attachments: readonly DeliveredAttachment[] = [], effort?: string): number {
+export function codexSendText(
+  inbox: AttemptInbox,
+  controlDir: string,
+  text: string,
+  actor: string,
+  approvalPolicy?: CodexApprovalPolicy,
+  label = text,
+  sandboxPolicy?: CodexSandboxPolicy,
+  model?: string,
+  attachments: readonly DeliveredAttachment[] = [],
+  effort?: string,
+  skills: readonly CodexSkillInput[] = [],
+): number {
   const state = readCodexState(controlDir);
   if (!state.threadId) throw new Error('Codex 的会话还没建立好，请稍后再发');
-  const meta = { actor, text: label, ...(attachments.length ? { attachments: attachments.map(publicAttachment) } : {}) };
-  if (state.turnId) return inbox.send(seq => codexRequestLine(seq, 'turn/steer', { threadId: state.threadId, expectedTurnId: state.turnId, input: textInput(text, attachments) }), { ...meta, method: 'turn/steer' });
+  const meta = {
+    actor,
+    text: label,
+    ...(attachments.length ? { attachments: attachments.map(publicAttachment) } : {}),
+    ...(skills.length ? { skills: publicSkills(skills) } : {}),
+  };
+  const input = textInput(text, attachments, skills);
+  if (state.turnId) return inbox.send(seq => codexRequestLine(seq, 'turn/steer', { threadId: state.threadId, expectedTurnId: state.turnId, input }), { ...meta, method: 'turn/steer' });
   if (!inbox.takenOver() && !codexBusy(inbox, state)) throw new Error('这次执行已经给出结论或已结束，补充的消息不会再送达');
   const turnModel = resolveTurnModel(model, state);
   const turnEffort = resolveTurnEffort(effort);
   return inbox.send(seq => codexRequestLine(seq, 'turn/start', {
-    threadId: state.threadId, input: textInput(text, attachments), approvalPolicy: approvalPolicy ?? policyFor(inbox),
+    threadId: state.threadId, input, approvalPolicy: approvalPolicy ?? policyFor(inbox),
     ...(sandboxPolicy ? { sandboxPolicy } : {}),
     ...(turnModel ? { model: turnModel } : {}),
     ...(turnEffort ? { effort: turnEffort } : {}),
   }), { ...meta, method: 'turn/start' });
+}
+
+export type CodexReviewTarget =
+  | { type: 'uncommittedChanges' }
+  | { type: 'baseBranch'; branch: string }
+  | { type: 'commit'; sha: string }
+  | { type: 'custom'; instructions: string };
+
+/** 解析 /review 参数为 Codex review/start 的原生 ReviewTarget */
+export function parseCodexReviewTarget(rawArgs?: string): CodexReviewTarget {
+  const args = rawArgs?.trim() ?? '';
+  if (!args) return { type: 'uncommittedChanges' };
+  const branchMatch = /^(?:@?branch|base):(\S+)$/i.exec(args);
+  if (branchMatch?.[1]) return { type: 'baseBranch', branch: branchMatch[1] };
+  const commitMatch = /^commit:([0-9a-f]{4,40})$/i.exec(args);
+  if (commitMatch?.[1]) return { type: 'commit', sha: commitMatch[1] };
+  return { type: 'custom', instructions: args };
+}
+
+/** 触发 Codex 原生上下文压缩（thread/compact/start） */
+export function codexCompact(inbox: AttemptInbox, controlDir: string, actor: string): number {
+  const state = readCodexState(controlDir);
+  if (!state.threadId) throw new Error('Codex 的会话还没建立好，请稍后再试');
+  if (state.turnId || codexBusy(inbox, state)) throw new Error('当前轮次仍在运行，请等待当前轮结束后再压缩上下文');
+  return inbox.send(seq => codexRequestLine(seq, 'thread/compact/start', { threadId: state.threadId }), {
+    actor,
+    kind: 'command',
+    commandName: 'compact',
+    text: '/compact',
+    method: 'thread/compact/start',
+  });
+}
+
+/** 触发 Codex 原生评审（review/start，内联到当前线程作为正常业务轮次） */
+export function codexStartReview(inbox: AttemptInbox, controlDir: string, actor: string, args?: string): number {
+  const state = readCodexState(controlDir);
+  if (!state.threadId) throw new Error('Codex 的会话还没建立好，请稍后再试');
+  if (state.turnId || codexBusy(inbox, state)) throw new Error('当前轮次仍在运行，请等待当前轮结束后再发起评审');
+  const target = parseCodexReviewTarget(args);
+  const label = args?.trim() ? `/review ${args.trim()}` : '/review';
+  return inbox.send(seq => codexRequestLine(seq, 'review/start', {
+    threadId: state.threadId,
+    target,
+    delivery: 'inline',
+  }), { actor, text: label, method: 'review/start' });
 }
 
 /**
@@ -284,7 +376,13 @@ export class CodexDriver {
   private failure: string | undefined;
 
   constructor(private readonly inbox: AttemptInbox, private readonly controlDir: string,
-    private readonly options: { approvalPolicy?: () => CodexApprovalPolicy; sandboxPolicy?: () => CodexSandboxPolicy; model?: () => string | undefined; effort?: () => string | undefined } = {}) {
+    private readonly options: {
+      approvalPolicy?: () => CodexApprovalPolicy;
+      sandboxPolicy?: () => CodexSandboxPolicy;
+      model?: () => string | undefined;
+      effort?: () => string | undefined;
+      onSkillsChanged?: () => void;
+    } = {}) {
     this.previousState = readCodexState(controlDir);
     this.state = { settledStartSeq: 0 };
   }
@@ -302,6 +400,10 @@ export class CodexDriver {
     const message = parseRpc(text);
     if (!message) return false;
     if (message.id !== undefined && !message.method) { this.response(message); return false; }
+    if (message.method === 'skills/changed') {
+      this.options.onSkillsChanged?.();
+      return false;
+    }
     if (message.method === 'turn/started') {
       this.save({ ...this.state, turnId: String(message.params?.turn?.id ?? '') || undefined });
     } else if (message.method === 'item/started' && message.params?.item?.type === 'fileChange') {
@@ -369,24 +471,35 @@ export class CodexDriver {
       }
       return;
     }
+    if (entry.method === 'review/start') {
+      if (message.error) { this.rejected.add(entry.seq); return; }
+      const turnId = message.result?.turn?.id;
+      if (typeof turnId === 'string') this.startOf.set(turnId, entry.seq);
+      return;
+    }
     if (entry.method === 'turn/steer' && message.error) this.retry(entry);
   }
 
   /** 任务提示词作为第一轮；已经发过（重放日志）或没有提示词（接着会话）时不发 */
   private sendPrompt(threadId: string): void {
     if (this.inbox.entries().some(entry => entry.kind === 'prompt') || this.inbox.closed()) return;
-    let prompt: { text: string; label?: string; attachments?: DeliveredAttachment[] };
+    let prompt: { text: string; label?: string; attachments?: DeliveredAttachment[]; skills?: CodexSkillInput[] };
     try { prompt = JSON.parse(readFileSync(join(this.controlDir, PROMPT_FILE), 'utf8')) as typeof prompt; } catch { return; }
     const sandboxPolicy = this.options.sandboxPolicy?.();
     const turnModel = resolveTurnModel(this.options.model?.(), this.state);
     const turnEffort = resolveTurnEffort(this.options.effort?.());
     const attachments = prompt.attachments ?? [];
+    const skills = prompt.skills ?? [];
     this.inbox.send(seq => codexRequestLine(seq, 'turn/start', {
-      threadId, input: textInput(prompt.text, attachments), approvalPolicy: this.options.approvalPolicy?.() ?? 'never',
+      threadId, input: textInput(prompt.text, attachments, skills), approvalPolicy: this.options.approvalPolicy?.() ?? 'never',
       ...(sandboxPolicy ? { sandboxPolicy } : {}),
       ...(turnModel ? { model: turnModel } : {}),
       ...(turnEffort ? { effort: turnEffort } : {}),
-    }), { actor: 'core', kind: 'prompt', text: prompt.label ?? '（任务提示词）', method: 'turn/start', ...(attachments.length ? { attachments: attachments.map(publicAttachment) } : {}) });
+    }), {
+      actor: 'core', kind: 'prompt', text: prompt.label ?? '（任务提示词）', method: 'turn/start',
+      ...(attachments.length ? { attachments: attachments.map(publicAttachment) } : {}),
+      ...(skills.length ? { skills: publicSkills(skills) } : {}),
+    });
   }
 
   /**

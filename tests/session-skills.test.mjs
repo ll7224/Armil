@@ -1,0 +1,775 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { mkdtempSync, mkdirSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import {
+  LocalSkillCatalog,
+  SkillCatalogError,
+  parseSkillFrontmatter,
+} from '../src/task-center/session-skills.ts';
+import { AttemptInbox } from '../src/task-center/live-input.ts';
+import {
+  codexSendText,
+  parseCodexReviewTarget,
+  saveCodexPrompt,
+} from '../src/task-center/codex-live.ts';
+import {
+  agyPromptLine,
+  parseAgySessionRounds,
+} from '../src/task-center/agy-live.ts';
+import {
+  buildSessionSystemEvents,
+  parseSessionRounds,
+} from '../src/task-center/session.ts';
+import { createTaskCenterServer } from '../src/task-center/http.ts';
+import { openDatabase } from '../src/task-center/db.ts';
+import { TaskStore } from '../src/task-center/store.ts';
+import { AdminTokenStore } from '../src/task-center/auth.ts';
+import { LocalModelCatalog } from '../src/task-center/session-model.ts';
+import { CockpitSchema, buildOpenApiDocument } from '../src/task-center/api-contract.ts';
+
+function writeSkill(dir, name, description, extraBody = '', extraFiles = {}) {
+  const skillDir = join(dir, name);
+  mkdirSync(skillDir, { recursive: true });
+  writeFileSync(
+    join(skillDir, 'SKILL.md'),
+    `---\nname: ${name}\ndescription: ${JSON.stringify(description)}\n---\n\n# ${name}\n\n${extraBody || 'Use this skill.'}\n`,
+  );
+  for (const [rel, content] of Object.entries(extraFiles)) {
+    const abs = join(skillDir, rel);
+    mkdirSync(join(abs, '..'), { recursive: true });
+    writeFileSync(abs, content);
+  }
+  return skillDir;
+}
+
+test('parseSkillFrontmatter parses valid YAML, tolerates quotes, and flags missing fields / broken YAML', () => {
+  const ok = parseSkillFrontmatter(`---\nname: grill-me\ndescription: "Relentlessly grill a plan"\nargument-hint: "[topic]"\n---\n\n# Body\n`);
+  assert.equal(ok.name, 'grill-me');
+  assert.equal(ok.description, 'Relentlessly grill a plan');
+  assert.equal(ok.argumentHint, '[topic]');
+  assert.equal(ok.error, undefined);
+
+  const missingDesc = parseSkillFrontmatter(`---\nname: only-name\n---\n\nBody\n`);
+  assert.equal(missingDesc.name, 'only-name');
+  assert.equal(missingDesc.description, undefined);
+
+  const broken = parseSkillFrontmatter(`---\nname: [unterminated\n---\n`);
+  assert.ok(broken.error);
+});
+
+test('LocalSkillCatalog discovers skills across all 3 engines, tracks shadowing & diagnostics, enforces content sandbox, and isolates toggles', async t => {
+  const root = mkdtempSync(join(tmpdir(), 'skills-catalog-'));
+  t.after(() => rmSync(root, { recursive: true, force: true, maxRetries: 3 }));
+
+  const home = join(root, 'home');
+  const dataDir = join(root, 'data');
+  const repoDir = join(root, 'repo');
+  const outsideSecret = join(root, 'outside-secret.txt');
+  mkdirSync(home, { recursive: true });
+  mkdirSync(dataDir, { recursive: true });
+  mkdirSync(repoDir, { recursive: true });
+  writeFileSync(outsideSecret, 'TOP_SECRET_TOKEN=should_never_leak\n');
+
+  // 1. 共享全局技能源 ~/.agents/skills/shared-skill（供 Claude/agy 软链复用）
+  const sharedDir = writeSkill(
+    join(home, '.agents', 'skills'),
+    'shared-skill',
+    'Shared cross-engine skill',
+    'Shared skill instructions',
+    {
+      'references/guide.md': '# Reference Guide\nDetails here.\n',
+      'resources/bin.dat': Buffer.from([0x00, 0x01, 0x02, 0xff]),
+    },
+  );
+  // 越界软链放在 skill 目录内用于测试逃逸拦截
+  symlinkSync(outsideSecret, join(sharedDir, 'references', 'escape.txt'));
+  // 超大文件（> 256 KB）测试截断
+  writeFileSync(join(sharedDir, 'references', 'huge.md'), 'A'.repeat(300 * 1024));
+
+  // 2. Claude Code 技能：全局 ~/.claude/skills + 软链 + 坏软链 + 项目覆盖 .claude/skills
+  mkdirSync(join(home, '.claude', 'skills'), { recursive: true });
+  symlinkSync(sharedDir, join(home, '.claude', 'skills', 'shared-skill'));
+  writeSkill(join(home, '.claude', 'skills'), 'grill-me', 'Global grill skill');
+  symlinkSync(join(root, 'does-not-exist-target'), join(home, '.claude', 'skills', 'broken-link'));
+  writeSkill(join(repoDir, '.claude', 'skills'), 'grill-me', 'Project override grill skill');
+
+  // 3. agy 技能：~/.gemini/config/skills + ~/.agents/skills + 项目 .agents/skills + skills.json entries/exclude
+  mkdirSync(join(home, '.gemini', 'config', 'skills'), { recursive: true });
+  writeSkill(join(home, '.gemini', 'config', 'skills'), 'agy-only', 'Agy global skill');
+  const extraSkillsDir = join(root, 'custom-agy-skills');
+  writeSkill(extraSkillsDir, 'included-via-manifest', 'Included via skills.json');
+  writeSkill(extraSkillsDir, 'excluded-by-config', 'Should be excluded by skills.json');
+  writeFileSync(
+    join(home, '.gemini', 'config', 'skills.json'),
+    JSON.stringify({ entries: [{ path: extraSkillsDir, exclude: ['excluded-by-config'] }] }),
+  );
+  writeSkill(join(repoDir, '.agents', 'skills'), 'repo-helper', 'Project agy/codex helper');
+
+  // 4. Codex 模拟 skills/list 与 skills/config/write
+  const codexSkillDir = writeSkill(join(home, '.codex', 'skills'), 'codex-helper', 'Codex user skill');
+  const codexEntryFile = join(codexSkillDir, 'SKILL.md');
+  let codexEnabled = true;
+  const codexWriteCalls = [];
+
+  const project = { id: 'p1', name: '偃师', workspaceDir: repoDir };
+  const catalog = new LocalSkillCatalog(dataDir, {
+    env: { HOME: home },
+    probeCodex: async () => ({
+      skills: [
+        {
+          name: 'codex-helper',
+          description: 'Codex user skill',
+          path: codexEntryFile,
+          scope: 'user',
+          enabled: codexEnabled,
+        },
+        {
+          name: 'repo-helper',
+          description: 'Project agy/codex helper',
+          path: join(repoDir, '.agents', 'skills', 'repo-helper', 'SKILL.md'),
+          scope: 'repo',
+          enabled: true,
+        },
+      ],
+      errors: [{ path: join(home, '.codex', 'skills', 'bad', 'SKILL.md'), message: 'broken codex frontmatter' }],
+    }),
+    toggleCodex: async params => {
+      codexWriteCalls.push(params);
+      codexEnabled = params.enabled;
+      return { effectiveEnabled: params.enabled };
+    },
+    probeClaude: async () => ({
+      commands: [
+        { name: 'compact', description: 'Compact context', argumentHint: '[focus]' },
+        { name: 'clear', description: 'Clear history' },
+        { name: 'vim', description: 'Toggle vim mode' },
+        { name: 'theme', description: 'Switch theme' },
+        { name: 'review', description: 'Review changes', argumentHint: '[scope]' },
+      ],
+    }),
+  });
+  t.after(() => catalog.stop());
+
+  await catalog.warm(['claude-code', 'codex', 'agy'], repoDir);
+
+  const snap = catalog.snapshot({ engines: ['claude-code', 'codex', 'agy'], projects: [project], selectedProjectId: 'p1' });
+  assert.equal(snap.selectedProjectId, 'p1');
+
+  // Claude 覆盖检测：项目级 grill-me 覆盖全局 grill-me
+  const claudeProjectGrill = snap.skills.find(s => s.engine === 'claude-code' && s.name === 'grill-me' && s.scope === 'project');
+  const claudeUserGrill = snap.skills.find(s => s.engine === 'claude-code' && s.name === 'grill-me' && s.scope === 'user');
+  assert.ok(claudeProjectGrill);
+  assert.ok(claudeUserGrill);
+  assert.ok(claudeProjectGrill.shadows?.some(ref => ref.id === claudeUserGrill.id));
+  assert.equal(claudeUserGrill.shadowedBy?.id, claudeProjectGrill.id);
+
+  // 断链诊断 + Codex 错误诊断
+  assert.ok(snap.diagnostics.some(d => d.engine === 'claude-code' && d.path.includes('broken-link')));
+  assert.ok(snap.diagnostics.some(d => d.engine === 'codex' && d.message.includes('broken codex frontmatter')));
+
+  // agy 尊重 skills.json entries/exclude，且全程纯磁盘扫描无外部子进程
+  assert.ok(snap.skills.some(s => s.engine === 'agy' && s.name === 'agy-only'));
+  assert.ok(snap.skills.some(s => s.engine === 'agy' && s.name === 'included-via-manifest'));
+  assert.ok(snap.skills.some(s => s.engine === 'agy' && s.name === 'repo-helper' && s.scope === 'project'));
+  assert.equal(snap.skills.some(s => s.engine === 'agy' && s.name === 'excluded-by-config'), false);
+
+  // 安全读取：SKILL.md + 合法附属文件 + 截断 + 拒绝 ../ + 拒绝软链逃逸 + 拒绝二进制
+  const sharedClaude = snap.skills.find(s => s.engine === 'claude-code' && s.name === 'shared-skill');
+  assert.ok(sharedClaude);
+  assert.equal(sharedClaude.isSymlink, true);
+  const mdContent = catalog.readSkillContent({ skillId: sharedClaude.id, engines: ['claude-code', 'codex', 'agy'], projects: [project] });
+  assert.match(mdContent.content, /Shared skill instructions/);
+  const refContent = catalog.readSkillContent({ skillId: sharedClaude.id, file: 'references/guide.md', engines: ['claude-code', 'codex', 'agy'], projects: [project] });
+  assert.match(refContent.content, /Reference Guide/);
+  const hugeContent = catalog.readSkillContent({ skillId: sharedClaude.id, file: 'references/huge.md', engines: ['claude-code', 'codex', 'agy'], projects: [project] });
+  assert.equal(hugeContent.truncated, true);
+  assert.ok(Buffer.byteLength(hugeContent.content, 'utf8') <= 256 * 1024);
+
+  assert.throws(
+    () => catalog.readSkillContent({ skillId: sharedClaude.id, file: '../outside-secret.txt', engines: ['claude-code', 'codex', 'agy'], projects: [project] }),
+    err => err instanceof SkillCatalogError && err.status === 403,
+  );
+  assert.throws(
+    () => catalog.readSkillContent({ skillId: sharedClaude.id, file: 'references/escape.txt', engines: ['claude-code', 'codex', 'agy'], projects: [project] }),
+    err => err instanceof SkillCatalogError && err.status === 403,
+  );
+  assert.throws(
+    () => catalog.readSkillContent({ skillId: sharedClaude.id, file: 'resources/bin.dat', engines: ['claude-code', 'codex', 'agy'], projects: [project] }),
+    err => err instanceof SkillCatalogError && err.status === 415,
+  );
+
+  // `/` 目录校验：new 模式仅含 UI 子菜单，session 模式含无头白名单命令且过滤 TUI 命令 (/vim, /theme)
+  const newSlash = catalog.slashCatalog({ engine: 'claude-code', scope: 'new', project });
+  assert.deepEqual(newSlash.commands.map(c => c.name), ['model', 'effort', 'mode']);
+  assert.equal(newSlash.skills.filter(s => s.name === 'grill-me').length, 1, 'shadowed duplicate removed from slash catalog');
+  assert.equal(newSlash.skills.find(s => s.name === 'grill-me')?.overridesGlobal, true);
+
+  const sessionSlash = catalog.slashCatalog({ engine: 'claude-code', scope: 'session', project });
+  assert.ok(sessionSlash.commands.some(c => c.name === 'compact'));
+  assert.ok(sessionSlash.commands.some(c => c.name === 'review'));
+  assert.equal(sessionSlash.commands.some(c => c.name === 'vim' || c.name === 'theme'), false);
+
+  // 分层开关：
+  // 1) Claude 禁用写入 cockpit-skill-prefs.json 并产出 Skill(<name>)，绝不改 ~/.claude/settings.json
+  const claudeToggle = await catalog.toggleSkill({
+    engine: 'claude-code',
+    skillId: claudeProjectGrill.id,
+    enabled: false,
+    engines: ['claude-code', 'codex', 'agy'],
+    projects: [project],
+  });
+  assert.equal(claudeToggle.effectScope, 'cockpit_session');
+  assert.deepEqual(catalog.claudeDisabledSkills(), ['grill-me']);
+  const prefsOnDisk = JSON.parse(readFileSync(join(dataDir, 'cockpit-skill-prefs.json'), 'utf8'));
+  assert.deepEqual(prefsOnDisk.claudeDisabledSkills, ['grill-me']);
+  assert.equal(catalog.slashCatalog({ engine: 'claude-code', scope: 'session', project }).skills.some(s => s.name === 'grill-me'), false);
+
+  // 2) agy 隐藏仅记录 agyHiddenSkills 并诚实告知边界
+  const agyOnly = snap.skills.find(s => s.engine === 'agy' && s.name === 'agy-only');
+  const agyToggle = await catalog.toggleSkill({
+    engine: 'agy',
+    skillId: agyOnly.id,
+    enabled: false,
+    engines: ['claude-code', 'codex', 'agy'],
+    projects: [project],
+  });
+  assert.equal(agyToggle.effectScope, 'menu_hide_only');
+  assert.match(agyToggle.notice ?? '', /自动发现/);
+  assert.equal(catalog.slashCatalog({ engine: 'agy', scope: 'session', project }).skills.some(s => s.name === 'agy-only'), false);
+
+  // 3) Codex 走原生 skills/config/write
+  const codexSkill = snap.skills.find(s => s.engine === 'codex' && s.name === 'codex-helper');
+  const codexToggle = await catalog.toggleSkill({
+    engine: 'codex',
+    skillId: codexSkill.id,
+    enabled: false,
+    engines: ['claude-code', 'codex', 'agy'],
+    projects: [project],
+  });
+  assert.equal(codexToggle.effectScope, 'native_global');
+  assert.equal(codexWriteCalls.length, 1);
+  assert.equal(codexWriteCalls[0].path, codexEntryFile);
+  assert.equal(codexWriteCalls[0].enabled, false);
+
+  // resolveAllowedSkills 拒绝伪造路径或已禁用技能，只返回合法已发现技能
+  const allowed = catalog.resolveAllowedSkills({
+    engine: 'claude-code',
+    project,
+    requested: [
+      { name: 'shared-skill', path: '/etc/passwd' },
+      { name: 'grill-me', path: '/tmp/fake' }, // 已禁用，应被过滤
+      { name: 'nonexistent', path: '/tmp/fake2' },
+    ],
+  });
+  assert.equal(allowed.length, 1);
+  assert.equal(allowed[0].name, 'shared-skill');
+  assert.equal(allowed[0].path, sharedClaude.entryFilePath);
+});
+
+test('Codex skill UserInput serialization, review target parsing, and maintenance command event isolation', t => {
+  const root = mkdtempSync(join(tmpdir(), 'skills-proto-'));
+  t.after(() => rmSync(root, { recursive: true, force: true, maxRetries: 3 }));
+
+  const inbox = new AttemptInbox(root);
+  inbox.markTakenOver('admin');
+  writeFileSync(join(root, 'codex.json'), JSON.stringify({ threadId: 'thr-1', settledStartSeq: 0 }));
+  const skills = [{ name: 'grill-me', path: '/tmp/skills/grill-me/SKILL.md', displayName: 'Grill Me', scope: 'user' }];
+  saveCodexPrompt(root, '请评审架构', undefined, [], skills);
+  const promptData = JSON.parse(readFileSync(join(root, 'prompt.json'), 'utf8'));
+  assert.deepEqual(promptData.skills, skills);
+
+  const seq = codexSendText(inbox, root, '继续检查 /grill-me', 'admin', 'on-request', '继续检查 /grill-me', undefined, undefined, [], undefined, skills);
+  const entry = inbox.entries().find(item => item.seq === seq);
+  assert.ok(entry);
+  assert.deepEqual(entry.skills, [{ name: 'grill-me', displayName: 'Grill Me', scope: 'user' }]);
+  const rpc = JSON.parse(entry.line);
+  assert.equal(rpc.method, 'turn/start');
+  assert.deepEqual(rpc.params.input[1], { type: 'skill', name: 'grill-me', path: '/tmp/skills/grill-me/SKILL.md' });
+
+  // parseCodexReviewTarget
+  assert.deepEqual(parseCodexReviewTarget(''), { type: 'uncommittedChanges' });
+  assert.deepEqual(parseCodexReviewTarget('base:main'), { type: 'baseBranch', branch: 'main' });
+  assert.deepEqual(parseCodexReviewTarget('@branch:release/1.0'), { type: 'baseBranch', branch: 'release/1.0' });
+  assert.deepEqual(parseCodexReviewTarget('commit:abc1234'), { type: 'commit', sha: 'abc1234' });
+  assert.deepEqual(parseCodexReviewTarget('重点看安全漏洞'), { type: 'custom', instructions: '重点看安全漏洞' });
+
+  // 维护命令 (/compact) 不产生假轮次、不破坏上一轮 review 状态、生成紧凑系统事件条
+  const promptLine = JSON.stringify({ type: 'user', message: { role: 'user', content: [{ type: 'text', text: '修复登录问题' }] } });
+  const compactLine = JSON.stringify({ type: 'user', message: { role: 'user', content: [{ type: 'text', text: '/compact' }] } });
+  const entries = [
+    { seq: 1, kind: 'prompt', at: '2026-11-24T10:00:00.000Z', text: '修复登录问题', skills: [{ name: 'grill-me', scope: 'user' }], line: promptLine },
+    { seq: 2, kind: 'command', commandName: 'compact', at: '2026-11-24T10:01:00.000Z', text: '/compact', line: compactLine },
+  ];
+  const claudeLog = [
+    promptLine,
+    JSON.stringify({ type: 'assistant', message: { content: [{ type: 'text', text: '已完成修复。\n\n状态：完成' }] } }),
+    JSON.stringify({ type: 'result', subtype: 'success', duration_ms: 1200, result: '已完成修复。\n\n状态：完成' }),
+    compactLine,
+    JSON.stringify({ type: 'system', subtype: 'compact_boundary', compact_metadata: { pre_tokens: 48000 } }),
+    JSON.stringify({ type: 'result', subtype: 'success', result: 'Compacted conversation successfully.' }),
+  ].join('\n');
+
+  const parsed = parseSessionRounds(claudeLog, entries, 2);
+  assert.equal(parsed.rounds.length, 1, 'maintenance command must not create a second business round');
+  assert.equal(parsed.rounds[0].state, 'review', 'round 1 stays in review state');
+  assert.deepEqual(parsed.rounds[0].inputs[0].skills, [{ name: 'grill-me', scope: 'user' }]);
+
+  const sysEvents = buildSessionSystemEvents('claude-code', claudeLog, entries, 2, parsed.rounds);
+  assert.equal(sysEvents.length, 1);
+  assert.equal(sysEvents[0].command, 'compact');
+  assert.equal(sysEvents[0].status, 'ok');
+  assert.equal(sysEvents[0].afterRound, 1);
+  assert.match(sysEvents[0].summary, /压缩上下文/);
+});
+
+test('cockpit skills & slash HTTP API serves inventory, content sandbox, toggle, slash-catalog, and stage command', async t => {
+  const root = mkdtempSync(join(tmpdir(), 'skills-http-'));
+  const home = join(root, 'home');
+  const dataDir = join(root, 'data');
+  const repoDir = join(root, 'repo');
+  mkdirSync(home, { recursive: true });
+  mkdirSync(dataDir, { recursive: true });
+  mkdirSync(repoDir, { recursive: true });
+
+  writeSkill(join(home, '.claude', 'skills'), 'grill-me', 'Claude grill skill', 'Ask hard questions');
+  writeSkill(join(repoDir, '.agents', 'skills'), 'repo-check', 'Repo check skill', 'Verify repository');
+
+  const { db, lock } = openDatabase(join(dataDir, 'center.db'));
+  const store = new TaskStore(db);
+  const tokens = new AdminTokenStore(db);
+  const token = tokens.issue();
+  const project = { id: 'p', name: '偃师', workspaceDir: repoDir };
+
+  const modelCatalog = new LocalModelCatalog(dataDir, {
+    env: { HOME: home },
+    probe: async () => ({ options: [{ value: 'opus', label: 'Opus', supportedEfforts: ['low', 'medium', 'high'] }], routeKind: 'official', routeLabel: 'Official', quotaState: 'unsupported' }),
+  });
+  await modelCatalog.warm(['claude-code', 'codex', 'agy']);
+
+  const skillCatalog = new LocalSkillCatalog(dataDir, {
+    env: { HOME: home },
+    probeCodex: async () => ({
+      skills: [{ name: 'repo-check', description: 'Repo check skill', path: join(repoDir, '.agents', 'skills', 'repo-check', 'SKILL.md'), scope: 'repo', enabled: true }],
+      errors: [],
+    }),
+    probeClaude: async () => ({
+      commands: [{ name: 'compact', description: 'Compact' }, { name: 'review', description: 'Review' }],
+    }),
+  });
+  await skillCatalog.warm(['claude-code', 'codex', 'agy'], repoDir);
+
+  // 创建一个已认领阶段，用于测试 /stages/:id/command
+  const wi = store.createWorkItem({
+    projectId: 'p',
+    title: '测试会话',
+    goal: '测试命令',
+    template: 'session',
+    requestedAgents: { develop: 'claude' },
+  });
+  const stage = store.listStageTasks(wi.id)[0];
+  const claimedStage = store.claimStage(stage.id, 'claude', 60_000, 'claude');
+  assert.ok(claimedStage);
+
+  const commandCalls = [];
+  let simulateBusy = false;
+  const fakeExecutor = {
+    session: () => ({
+      stageId: claimedStage.id,
+      attempt: claimedStage.attempts,
+      state: 'waiting',
+      rounds: [],
+      systemEvents: [],
+      pendingInputs: [],
+      permissionMode: 'auto',
+      canAccept: false,
+      approvals: [],
+    }),
+    diff: () => ({ rounds: [] }),
+    sessionWorktree: () => repoDir,
+    sessionRuntimeCommands: () => [],
+    runCommand: (targetStage, name, args) => {
+      if (simulateBusy) throw Object.assign(new Error('当前轮正在运行，请等待当前轮结束'), { status: 409 });
+      commandCalls.push({ stageId: targetStage.id, name, args });
+      return {
+        accepted: true,
+        seq: 1,
+        isMaintenanceCommand: name === 'compact',
+        event: {
+          id: 'cmd:1',
+          seq: 1,
+          at: new Date().toISOString(),
+          afterRound: 0,
+          command: name,
+          status: 'running',
+          summary: '正在压缩上下文…',
+        },
+      };
+    },
+  };
+
+  const server = createTaskCenterServer({
+    store,
+    tokens,
+    projects: [project],
+    cockpit: {
+      executor: fakeExecutor,
+      projectId: 'p',
+      modelCatalog,
+      skillCatalog,
+      agents: [
+        { id: 'claude', role: 'Claude', capabilities: ['develop'], engine: 'claude-code', provider: 'anthropic', projects: ['p'] },
+        { id: 'codex', role: 'Codex', capabilities: ['develop'], engine: 'codex', provider: 'openai', projects: ['p'] },
+        { id: 'agy', role: 'agy', capabilities: ['develop'], engine: 'agy', provider: 'google', projects: ['p'] },
+      ],
+    },
+  });
+  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+  const baseUrl = `http://127.0.0.1:${server.address().port}`;
+  t.after(async () => {
+    modelCatalog.stop();
+    skillCatalog.stop();
+    server.closeAllConnections();
+    await new Promise(resolve => server.close(resolve));
+    lock?.release();
+    db.close();
+    rmSync(root, { recursive: true, force: true, maxRetries: 3 });
+  });
+
+  const headers = { authorization: `Bearer ${token}`, 'content-type': 'application/json' };
+
+  // 1. /api/v1/cockpit 引擎卡包含 skillCount
+  const cockpitRes = await fetch(`${baseUrl}/api/v1/cockpit`, { headers });
+  assert.equal(cockpitRes.status, 200);
+  const cockpitBody = CockpitSchema.parse(await cockpitRes.json());
+  const claudeEngine = cockpitBody.engines?.find(e => e.engine === 'claude-code');
+  assert.equal(claudeEngine?.skillCount, 1);
+
+  // 2. GET /api/v1/cockpit/skills
+  const skillsRes = await fetch(`${baseUrl}/api/v1/cockpit/skills`, { headers });
+  assert.equal(skillsRes.status, 200);
+  const skillsSnap = await skillsRes.json();
+  const grill = skillsSnap.skills.find(s => s.engine === 'claude-code' && s.name === 'grill-me');
+  assert.ok(grill);
+
+  // 3. GET /api/v1/cockpit/skills/content 正常读取与 403 越界拒绝
+  const contentRes = await fetch(`${baseUrl}/api/v1/cockpit/skills/content?skillId=${encodeURIComponent(grill.id)}`, { headers });
+  assert.equal(contentRes.status, 200);
+  const contentBody = await contentRes.json();
+  assert.match(contentBody.content, /Ask hard questions/);
+
+  const badTraversal = await fetch(`${baseUrl}/api/v1/cockpit/skills/content?skillId=${encodeURIComponent(grill.id)}&file=..%2Fsecret.txt`, { headers });
+  assert.equal(badTraversal.status, 403);
+
+  // 4. GET /api/v1/cockpit/slash-catalog
+  const slashBefore = await fetch(`${baseUrl}/api/v1/cockpit/slash-catalog?agentId=claude&scope=session&stageId=${encodeURIComponent(claimedStage.id)}`, { headers });
+  assert.equal(slashBefore.status, 200);
+  const slashBody = await slashBefore.json();
+  assert.ok(slashBody.skills.some(s => s.name === 'grill-me'));
+  assert.ok(slashBody.commands.some(c => c.name === 'compact'));
+
+  // 5. POST /api/v1/cockpit/skills/toggle 后立即从 slash-catalog 隐藏
+  const toggleRes = await fetch(`${baseUrl}/api/v1/cockpit/skills/toggle`, {
+    method: 'POST',
+    headers,
+    body: JSON.stringify({ engine: 'claude-code', skillId: grill.id, enabled: false }),
+  });
+  assert.equal(toggleRes.status, 200);
+  const toggleBody = await toggleRes.json();
+  assert.equal(toggleBody.effectScope, 'cockpit_session');
+
+  const slashAfter = await (await fetch(`${baseUrl}/api/v1/cockpit/slash-catalog?agentId=claude&scope=session&stageId=${encodeURIComponent(claimedStage.id)}`, { headers })).json();
+  assert.equal(slashAfter.skills.some(s => s.name === 'grill-me'), false);
+
+  // 6. POST /api/v1/cockpit/skills/refresh
+  const refreshRes = await fetch(`${baseUrl}/api/v1/cockpit/skills/refresh`, { method: 'POST', headers, body: '{}' });
+  assert.equal(refreshRes.status, 200);
+  const refreshBody = await refreshRes.json();
+  assert.ok(Array.isArray(refreshBody.skills));
+
+  // 7. POST /api/v1/stages/:id/command 正常执行 + 运行中 409 冲突
+  const cmdOk = await fetch(`${baseUrl}/api/v1/stages/${encodeURIComponent(claimedStage.id)}/command?attempt=${claimedStage.attempts}`, {
+    method: 'POST',
+    headers,
+    body: JSON.stringify({ name: 'compact' }),
+  });
+  assert.equal(cmdOk.status, 202);
+  const cmdBody = await cmdOk.json();
+  assert.equal(cmdBody.accepted, true);
+  assert.equal(cmdBody.isMaintenanceCommand, true);
+  assert.equal(commandCalls.length, 1);
+
+  simulateBusy = true;
+  const cmdBusy = await fetch(`${baseUrl}/api/v1/stages/${encodeURIComponent(claimedStage.id)}/command?attempt=${claimedStage.attempts}`, {
+    method: 'POST',
+    headers,
+    body: JSON.stringify({ name: 'compact' }),
+  });
+  assert.equal(cmdBusy.status, 409);
+});
+
+test('review regressions: agy /compact isolation, Claude multi-command pairing, ReDoS & repo skills.json containment, Codex nativePath/scope toggle, HTTP stageId & intervention classification, OpenAPI schemas', async t => {
+  // === 1. P0 #1: agy /compact 维护命令不创建假轮次、不重开上一轮，且在系统事件条捕获 detail ===
+  const agyRound1Chunk = JSON.stringify({
+    jsonrpc: '2.0',
+    method: 'session/update',
+    params: { update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: '已完成排查。\n\n状态：完成' } } },
+  });
+  const agyRound1Done = JSON.stringify({ jsonrpc: '2.0', id: 1, result: { stopReason: 'end_turn' } });
+  const afterRound1Bytes = Buffer.byteLength(`${agyRound1Chunk}\n${agyRound1Done}\n`, 'utf8');
+  const agyCompactChunk = JSON.stringify({
+    jsonrpc: '2.0',
+    method: 'session/update',
+    params: { update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'Context compacted to 12k tokens.' } } },
+  });
+  const agyCompactDone = JSON.stringify({ jsonrpc: '2.0', id: 2, result: { stopReason: 'end_turn' } });
+  const agyEntries = [
+    { seq: 1, kind: 'prompt', method: 'session/prompt', at: '2026-11-24T10:00:00.000Z', text: '排查问题', logOffset: 0, line: agyPromptLine(1, 's1', '排查问题') },
+    { seq: 2, kind: 'command', commandName: 'compact', method: 'session/prompt', at: '2026-11-24T10:01:00.000Z', text: '/compact', logOffset: afterRound1Bytes, line: agyPromptLine(2, 's1', '/compact') },
+  ];
+  const agyLog = [agyRound1Chunk, agyRound1Done, agyCompactChunk, agyCompactDone].join('\n');
+  const agyParsed = parseAgySessionRounds(agyLog, agyEntries, 2);
+  assert.equal(agyParsed.rounds.length, 1, 'agy /compact must not create a second business round');
+  assert.equal(agyParsed.rounds[0].state, 'review', 'agy /compact must not reopen round 1');
+  assert.equal(agyParsed.pendingInputs.length, 0);
+  assert.equal(agyParsed.rounds[0].steps.some(s => (s.text ?? '').includes('compacted')), false);
+
+  const agyEvents = buildSessionSystemEvents('agy', agyLog, agyEntries, 2, agyParsed.rounds);
+  assert.equal(agyEvents.length, 1);
+  assert.equal(agyEvents[0].command, 'compact');
+  assert.equal(agyEvents[0].status, 'ok');
+  assert.equal(agyEvents[0].afterRound, 1);
+  assert.equal(agyEvents[0].detail, 'Context compacted to 12k tokens.');
+
+  // === 2. P0 #2: Claude 多条维护命令 + 后续运行中轮次精确配对，不误判已完成命令退回 running ===
+  const p1 = JSON.stringify({ type: 'user', message: { role: 'user', content: [{ type: 'text', text: '第 1 轮任务' }] } });
+  const c1 = JSON.stringify({ type: 'user', message: { role: 'user', content: [{ type: 'text', text: '/cost' }] } });
+  const c2 = JSON.stringify({ type: 'user', message: { role: 'user', content: [{ type: 'text', text: '/context' }] } });
+  const p2 = JSON.stringify({ type: 'user', message: { role: 'user', content: [{ type: 'text', text: '第 2 轮任务' }] } });
+  const claudeEntries = [
+    { seq: 1, kind: 'prompt', at: '2026-11-24T10:00:00.000Z', text: '第 1 轮任务', line: p1 },
+    { seq: 2, kind: 'command', commandName: 'cost', at: '2026-11-24T10:01:00.000Z', text: '/cost', line: c1 },
+    { seq: 3, kind: 'command', commandName: 'context', at: '2026-11-24T10:02:00.000Z', text: '/context', line: c2 },
+    { seq: 4, kind: 'prompt', at: '2026-11-24T10:03:00.000Z', text: '第 2 轮任务', line: p2 },
+  ];
+  const claudeLog = [
+    p1,
+    JSON.stringify({ type: 'assistant', message: { content: [{ type: 'text', text: '第 1 轮完成\n\n状态：完成' }] } }),
+    JSON.stringify({ type: 'result', subtype: 'success', duration_ms: 500, result: '第 1 轮完成\n\n状态：完成' }),
+    c1,
+    JSON.stringify({ type: 'result', subtype: 'success', result: 'Total cost: $0.12' }),
+    c2,
+    JSON.stringify({ type: 'result', subtype: 'success', result: 'Context usage: 18%' }),
+    p2,
+    JSON.stringify({ type: 'assistant', message: { content: [{ type: 'text', text: '正在执行第 2 轮…' }] } }),
+  ].join('\n');
+  const claudeParsed = parseSessionRounds(claudeLog, claudeEntries, 4);
+  assert.equal(claudeParsed.rounds.length, 2);
+  assert.equal(claudeParsed.rounds[0].state, 'review');
+  assert.equal(claudeParsed.rounds[1].state, 'running');
+  const claudeEvents = buildSessionSystemEvents('claude-code', claudeLog, claudeEntries, 4, claudeParsed.rounds);
+  assert.equal(claudeEvents.length, 2);
+  assert.equal(claudeEvents[0].command, 'cost');
+  assert.equal(claudeEvents[0].status, 'ok');
+  assert.equal(claudeEvents[0].detail, 'Total cost: $0.12');
+  assert.equal(claudeEvents[1].command, 'context');
+  assert.equal(claudeEvents[1].status, 'ok');
+  assert.equal(claudeEvents[1].detail, 'Context usage: 18%');
+
+  // 未完成的第二条命令应保持 running，不影响已完成的第一条命令
+  const claudePartialLog = [
+    p1,
+    JSON.stringify({ type: 'result', subtype: 'success', result: '第 1 轮完成\n\n状态：完成' }),
+    c1,
+    JSON.stringify({ type: 'result', subtype: 'success', result: 'Total cost: $0.12' }),
+    c2,
+  ].join('\n');
+  const partialEvents = buildSessionSystemEvents('claude-code', claudePartialLog, claudeEntries.slice(0, 3), 3, claudeParsed.rounds.slice(0, 1));
+  assert.equal(partialEvents[0].status, 'ok');
+  assert.equal(partialEvents[1].status, 'running');
+
+  // === 3. P1 #6 & P2 #10: ReDoS 安全 glob、项目 skills.json 越界路径拦截、Codex nativePath 与作用域精确开关 ===
+  const root = mkdtempSync(join(tmpdir(), 'skills-review-fixes-'));
+  t.after(() => rmSync(root, { recursive: true, force: true, maxRetries: 3 }));
+  const home = join(root, 'home');
+  const dataDir = join(root, 'data');
+  const repoDir = join(root, 'repo');
+  const worktreeDir = join(root, 'worktree');
+  const outsideSkillsDir = join(root, 'outside-skills');
+  mkdirSync(home, { recursive: true });
+  mkdirSync(dataDir, { recursive: true });
+  mkdirSync(repoDir, { recursive: true });
+  mkdirSync(worktreeDir, { recursive: true });
+  mkdirSync(outsideSkillsDir, { recursive: true });
+
+  writeSkill(outsideSkillsDir, 'secret-outside', 'Should never be loaded by repo skills.json');
+  const localExtraDir = join(repoDir, 'custom-skills');
+  writeSkill(localExtraDir, 'skip-me', 'Excluded by glob');
+  writeSkill(localExtraDir, 'aaaaaaaaaaaaaaaaaaaaaaaaaaaa!', 'ReDoS guard candidate');
+  mkdirSync(join(repoDir, '.agents'), { recursive: true });
+  writeFileSync(join(repoDir, '.agents', 'skills.json'), JSON.stringify({
+    entries: [
+      { path: '../outside-skills' },
+      { path: './custom-skills', exclude: ['(a+)+$', 'skip-*'] },
+    ],
+  }));
+
+  // Codex 双作用域同名技能（user 软链 + repo 独立目录）
+  const sharedSource = writeSkill(join(home, '.agents', 'skills'), 'same-name', 'Shared user codex skill');
+  mkdirSync(join(home, '.codex', 'skills'), { recursive: true });
+  const codexUserLinkDir = join(home, '.codex', 'skills', 'same-name');
+  symlinkSync(sharedSource, codexUserLinkDir);
+  const codexUserRawPath = join(codexUserLinkDir, 'SKILL.md');
+  const codexRepoDir = writeSkill(join(repoDir, '.codex', 'skills'), 'same-name', 'Repo codex skill');
+  const codexRepoRawPath = join(codexRepoDir, 'SKILL.md');
+  const codexToggles = [];
+
+  const project = { id: 'p', name: '偃师', workspaceDir: repoDir };
+  const catalog = new LocalSkillCatalog(dataDir, {
+    env: { HOME: home },
+    probeCodex: async () => ({
+      skills: [
+        { name: 'same-name', description: 'Shared user codex skill', path: codexUserRawPath, scope: 'user', enabled: true },
+        { name: 'same-name', description: 'Repo codex skill', path: codexRepoRawPath, scope: 'repo', enabled: true },
+      ],
+      errors: [],
+    }),
+    toggleCodex: async params => {
+      codexToggles.push(params);
+      return { effectiveEnabled: params.enabled };
+    },
+    probeClaude: async () => ({ commands: [{ name: 'review', description: 'Review' }] }),
+  });
+  t.after(() => catalog.stop());
+
+  const startMs = Date.now();
+  await catalog.warm(['claude-code', 'codex', 'agy'], repoDir);
+  const snap = catalog.snapshot({ engines: ['claude-code', 'codex', 'agy'], projects: [project], selectedProjectId: 'p' });
+  assert.ok(Date.now() - startMs < 2000, 'ReDoS-like exclude pattern must complete quickly');
+
+  assert.equal(snap.skills.some(s => s.name === 'secret-outside'), false, 'project skills.json must not escape repoRoot');
+  assert.ok(snap.diagnostics.some(d => d.engine === 'agy' && d.message.includes('越界路径')));
+  assert.equal(snap.skills.some(s => s.engine === 'agy' && s.name === 'skip-me'), false);
+  assert.ok(snap.skills.some(s => s.engine === 'agy' && s.name === 'aaaaaaaaaaaaaaaaaaaaaaaaaaaa!'));
+
+  // 关闭 user 作用域的 Codex 技能时：应原样传回 nativePath，且绝不误改 repo 同名技能的 enabled 状态
+  const codexUserSkill = snap.skills.find(s => s.engine === 'codex' && s.name === 'same-name' && s.scope === 'user');
+  const codexRepoSkill = snap.skills.find(s => s.engine === 'codex' && s.name === 'same-name' && s.scope === 'project');
+  assert.ok(codexUserSkill && codexRepoSkill);
+  await catalog.toggleSkill({
+    engine: 'codex',
+    skillId: codexUserSkill.id,
+    enabled: false,
+    engines: ['claude-code', 'codex', 'agy'],
+    projects: [project],
+  });
+  assert.equal(codexToggles.length, 1);
+  assert.equal(codexToggles[0].path, codexUserRawPath, 'Codex config/write must receive original nativePath');
+  const snapAfter = catalog.snapshot({ engines: ['claude-code', 'codex', 'agy'], projects: [project], selectedProjectId: 'p' });
+  assert.equal(snapAfter.skills.find(s => s.id === codexUserSkill.id)?.enabled, false);
+  assert.equal(snapAfter.skills.find(s => s.id === codexRepoSkill.id)?.enabled, true, 'same-named repo skill must remain enabled');
+
+  // === 4. P1 #8, P1 #9, P3 #17: HTTP stageId worktree 读取、/review 介入分类 called、OpenAPI 契约 ===
+  writeSkill(join(worktreeDir, '.claude', 'skills'), 'wt-only-skill', 'Worktree only skill', 'Inside worktree content');
+  const { db, lock } = openDatabase(join(dataDir, 'review-http.db'));
+  const store = new TaskStore(db);
+  const tokens = new AdminTokenStore(db);
+  const token = tokens.issue();
+  const wi = store.createWorkItem({
+    projectId: 'p',
+    title: '回归验证会话',
+    goal: '测试',
+    template: 'session',
+    requestedAgents: { develop: 'claude' },
+  });
+  const stage = store.listStageTasks(wi.id)[0];
+  const claimedStage = store.claimStage(stage.id, 'claude', 60_000, 'claude');
+  assert.ok(claimedStage);
+
+  let sessionState = 'waiting';
+  const server = createTaskCenterServer({
+    store,
+    tokens,
+    projects: [project],
+    cockpit: {
+      executor: {
+        session: () => ({
+          stageId: claimedStage.id,
+          attempt: claimedStage.attempts,
+          state: sessionState,
+          rounds: [{ number: 1, state: 'review', inputs: [], steps: [], conclusion: 'done' }],
+          systemEvents: [],
+          pendingInputs: [],
+          permissionMode: 'auto',
+          canAccept: true,
+          approvals: [],
+        }),
+        diff: () => ({ rounds: [] }),
+        sessionWorktree: () => worktreeDir,
+        sessionRuntimeCommands: () => [],
+        runCommand: (_targetStage, name) => {
+          // 模拟 runCommand 同步把会话状态推入 running（修复前会导致介入被误判为 proactive）
+          sessionState = 'running';
+          return { accepted: true, seq: 2, isMaintenanceCommand: name === 'compact' };
+        },
+      },
+      projectId: 'p',
+      skillCatalog: catalog,
+      agents: [{ id: 'claude', role: 'Claude', capabilities: ['develop'], engine: 'claude-code', provider: 'anthropic', projects: ['p'] }],
+    },
+  });
+  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+  const baseUrl = `http://127.0.0.1:${server.address().port}`;
+  t.after(async () => {
+    server.closeAllConnections();
+    await new Promise(resolve => server.close(resolve));
+    lock?.release();
+    db.close();
+  });
+
+  const headers = { authorization: `Bearer ${token}`, 'content-type': 'application/json' };
+  const wtSkills = await (await fetch(`${baseUrl}/api/v1/cockpit/skills?stageId=${encodeURIComponent(claimedStage.id)}`, { headers })).json();
+  const wtOnly = wtSkills.skills.find(s => s.engine === 'claude-code' && s.name === 'wt-only-skill');
+  assert.ok(wtOnly, 'stageId skills snapshot includes worktree-only skill');
+
+  const wtContentRes = await fetch(`${baseUrl}/api/v1/cockpit/skills/content?skillId=${encodeURIComponent(wtOnly.id)}&stageId=${encodeURIComponent(claimedStage.id)}`, { headers });
+  assert.equal(wtContentRes.status, 200, 'content endpoint resolves worktree-only skill when stageId is passed');
+  const wtContent = await wtContentRes.json();
+  assert.match(wtContent.content, /Inside worktree content/);
+
+  const reviewRes = await fetch(`${baseUrl}/api/v1/stages/${encodeURIComponent(claimedStage.id)}/command?attempt=${claimedStage.attempts}`, {
+    method: 'POST',
+    headers,
+    body: JSON.stringify({ name: 'review', args: 'base:main' }),
+  });
+  assert.equal(reviewRes.status, 202);
+  const interventionsRes = await fetch(`${baseUrl}/api/v1/cockpit/interventions`, { headers });
+  assert.equal(interventionsRes.status, 200);
+  const interventionsBody = await interventionsRes.json();
+  assert.equal(interventionsBody.totals.called, 1, 'non-maintenance /review while waiting must be classified as called (not proactive)');
+  assert.equal(interventionsBody.totals.proactive, 0);
+
+  // OpenAPI 契约包含全部 6 条新路径及结构化 schema
+  const openapi = buildOpenApiDocument('1.0.0');
+  for (const route of [
+    '/api/v1/cockpit/skills',
+    '/api/v1/cockpit/skills/refresh',
+    '/api/v1/cockpit/skills/content',
+    '/api/v1/cockpit/skills/toggle',
+    '/api/v1/cockpit/slash-catalog',
+    '/api/v1/stages/{id}/command',
+  ]) {
+    assert.ok(openapi.paths?.[route], `OpenAPI documents ${route}`);
+  }
+  for (const schemaName of [
+    'DiscoveredSkill',
+    'CockpitSkillsSnapshot',
+    'SkillContentResult',
+    'SkillToggleResult',
+    'CockpitSlashCatalog',
+    'StageCommandResult',
+  ]) {
+    assert.ok(openapi.components?.schemas?.[schemaName], `OpenAPI registers schema ${schemaName}`);
+  }
+});
