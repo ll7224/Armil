@@ -1,0 +1,917 @@
+/**
+ * 驾驶舱行内富文本命令输入框控制器（contenteditable + 隐藏 <textarea> 表单镜像）。
+ * 命中的 Skill 在输入框内渲染为带通用小图标的高亮行内节点，无删除按钮，可直接通过 Backspace / Delete 键像普通文字一样删除。
+ */
+import type { SlashSkillItem } from '../cockpit.js';
+import { segmentTextWithSkills } from '../slash.js';
+
+export const COMPOSER_SKILL_ICON = '<svg class="composer-skill-icon" viewBox="0 0 18 18" width="13" height="13" fill="none" aria-hidden="true"><path d="m9 2.4 1.8 4.1 4.4.5-3.3 3 1 4.4L9 12.1 5.1 14.4l1-4.4-3.3-3 4.4-.5L9 2.4Z" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round"/></svg>';
+
+const BLOCK_TAGS = new Set(['DIV', 'P', 'LI', 'BLOCKQUOTE', 'PRE', 'H1', 'H2', 'H3', 'H4', 'H5', 'H6']);
+const RIGHT_BOUNDARY_CHAR_RE = /^[\s，。！？、,;；:：)]$/;
+const MAX_UNDO_ENTRIES = 100;
+const UNDO_COALESCE_MS = 500;
+
+interface UndoEntry {
+  value: string;
+  start: number;
+  end: number;
+  at: number;
+}
+
+interface EditorUndoState {
+  stack: UndoEntry[];
+  index: number;
+}
+
+const undoStates = new WeakMap<HTMLElement, EditorUndoState>();
+
+export interface ComposerSelection {
+  start: number;
+  end: number;
+}
+
+export interface ComposerEditHooks {
+  getSkills(): readonly SlashSkillItem[];
+  onChange(value: string, options?: { allowTokenSpacing?: boolean; forceAll?: boolean }): void;
+}
+
+function normalizeText(text: string): string {
+  return text.replace(/\u00A0/g, ' ').replace(/\r\n?/g, '\n');
+}
+
+export function isSkillTokenElement(node: Node | null | undefined): node is HTMLSpanElement {
+  return Boolean(node && node.nodeType === 1 && (node as HTMLElement).hasAttribute('data-composer-skill'));
+}
+
+function isSkillTokenEl(el: HTMLElement): boolean {
+  return el.hasAttribute('data-composer-skill');
+}
+
+function isTextNode(node: Node | null | undefined): node is Text {
+  return Boolean(node && node.nodeType === 3);
+}
+
+function isSentinelBr(node: Node | null | undefined): node is HTMLBRElement {
+  return Boolean(node && node.nodeType === 1 && (node as HTMLElement).tagName === 'BR' && (node as HTMLElement).hasAttribute('data-composer-sentinel'));
+}
+
+function tokenRawText(tokenEl: HTMLElement): string {
+  return tokenEl.dataset.rawToken || `/${tokenEl.dataset.composerSkill ?? ''}`;
+}
+
+function tokenTitle(skill: SlashSkillItem): string {
+  const desc = (skill.shortDescription || skill.description || '').trim();
+  return desc ? `/${skill.name} — ${desc}` : `/${skill.name}`;
+}
+
+export function createSkillTokenElement(doc: Document, skill: SlashSkillItem): HTMLSpanElement {
+  const el = doc.createElement('span');
+  el.className = 'composer-skill-token';
+  el.contentEditable = 'false';
+  el.setAttribute('spellcheck', 'false');
+  el.dataset.composerSkill = skill.name;
+  el.dataset.rawToken = `/${skill.name}`;
+  el.dataset.skillId = skill.id;
+  el.title = tokenTitle(skill);
+  el.innerHTML = `<span class="composer-skill-icon-wrap" aria-hidden="true">${COMPOSER_SKILL_ICON}</span><span class="composer-skill-label"></span>`;
+  el.querySelector<HTMLElement>('.composer-skill-label')!.textContent = skill.name;
+  return el;
+}
+
+export function composerMirrorTextarea(editor: HTMLElement): HTMLTextAreaElement | null {
+  return editor.parentElement?.querySelector<HTMLTextAreaElement>('textarea.composer-value-mirror')
+    ?? editor.closest('.cockpit-composer')?.querySelector<HTMLTextAreaElement>('textarea.composer-value-mirror')
+    ?? null;
+}
+
+export function editorMaxLength(editor: HTMLElement): number {
+  const raw = Number(editor.dataset.maxlength ?? composerMirrorTextarea(editor)?.maxLength ?? 0);
+  return Number.isFinite(raw) && raw > 0 ? raw : Infinity;
+}
+
+export function isComposerDisabled(editor: HTMLElement): boolean {
+  return editor.getAttribute('aria-disabled') === 'true' || editor.contentEditable === 'false';
+}
+
+export function syncComposerDisabled(editor: HTMLElement, disabled: boolean): void {
+  editor.contentEditable = disabled ? 'false' : 'true';
+  editor.setAttribute('aria-disabled', disabled ? 'true' : 'false');
+  editor.classList.toggle('is-disabled', disabled);
+  const mirror = composerMirrorTextarea(editor);
+  if (mirror) mirror.disabled = disabled;
+}
+
+export function syncComposerEmpty(editor: HTMLElement, value?: string): void {
+  const text = value ?? readComposerValue(editor);
+  editor.dataset.empty = text.length === 0 ? 'true' : 'false';
+}
+
+export function syncMirrorTextarea(editor: HTMLElement, value?: string): HTMLTextAreaElement | null {
+  const text = value ?? readComposerValue(editor);
+  syncComposerEmpty(editor, text);
+  const mirror = composerMirrorTextarea(editor);
+  if (mirror && mirror.value !== text) mirror.value = text;
+  return mirror;
+}
+
+function serializeNode(node: Node, out: { text: string }, isFirstChild: boolean): void {
+  if (node.nodeType === 3) {
+    out.text += normalizeText(node.nodeValue ?? '');
+    return;
+  }
+  if (node.nodeType !== 1) return;
+  const el = node as HTMLElement;
+  if (isSkillTokenEl(el)) {
+    out.text += tokenRawText(el);
+    return;
+  }
+  if (el.tagName === 'BR') {
+    if (!isSentinelBr(el)) out.text += '\n';
+    return;
+  }
+  if (BLOCK_TAGS.has(el.tagName)) {
+    if (!isFirstChild && out.text.length > 0 && !out.text.endsWith('\n')) {
+      out.text += '\n';
+    }
+    const children = [...el.childNodes];
+    // 浏览器在空 <div><br></div> 里塞的占位 <br> 只代表这一空行本身，不额外加第二个换行
+    if (children.length === 1 && children[0].nodeType === 1 && (children[0] as HTMLElement).tagName === 'BR') {
+      if (isFirstChild && out.text.length === 0) out.text += '\n';
+      return;
+    }
+    children.forEach((child, idx) => serializeNode(child, out, idx === 0));
+    return;
+  }
+  [...el.childNodes].forEach((child, idx) => serializeNode(child, out, isFirstChild && idx === 0));
+}
+
+/** 读取编辑区当前的纯文本值（行内技能节点序列化为 `/skill-name`） */
+export function readComposerValue(editor: HTMLElement): string {
+  const out = { text: '' };
+  const children = [...editor.childNodes];
+  children.forEach((child, idx) => serializeNode(child, out, idx === 0));
+  return out.text;
+}
+
+/**
+ * 提交消息时的纯文本序列化：若用户手动删掉了行内技能节点旁的空格导致紧贴普通文字，
+ * 提交时自动补齐边界空格，确保 Claude / Codex / agy 及回放徽标都能准确识别该 Skill。
+ */
+export function serializeComposerForSubmit(editor: HTMLElement): string {
+  let out = '';
+  const walk = (parent: Node) => {
+    const children = [...parent.childNodes];
+    children.forEach((node, idx) => {
+      if (node.nodeType === 3) {
+        const piece = normalizeText(node.nodeValue ?? '');
+        if (piece && out.length > 0) {
+          const prev = children[idx - 1];
+          if (isSkillTokenElement(prev) && !RIGHT_BOUNDARY_CHAR_RE.test(piece[0])) {
+            out += ' ';
+          }
+        }
+        out += piece;
+        return;
+      }
+      if (node.nodeType !== 1) return;
+      const el = node as HTMLElement;
+      if (isSkillTokenEl(el)) {
+        if (out.length > 0 && !/\s$/.test(out)) out += ' ';
+        out += tokenRawText(el);
+        return;
+      }
+      if (el.tagName === 'BR') {
+        if (!isSentinelBr(el)) out += '\n';
+        return;
+      }
+      if (BLOCK_TAGS.has(el.tagName)) {
+        if (idx > 0 && out.length > 0 && !out.endsWith('\n')) out += '\n';
+        const inner = [...el.childNodes];
+        if (inner.length === 1 && inner[0].nodeType === 1 && (inner[0] as HTMLElement).tagName === 'BR') {
+          if (idx === 0 && out.length === 0) out += '\n';
+          return;
+        }
+        walk(el);
+        return;
+      }
+      walk(el);
+    });
+  };
+  walk(editor);
+  return out;
+}
+
+function nodeSerializedLength(node: Node, isFirstChild: boolean): number {
+  const out = { text: '' };
+  serializeNode(node, out, isFirstChild);
+  return out.text.length;
+}
+
+function domPointToOffset(editor: HTMLElement, targetNode: Node, targetOffset: number): number | null {
+  if (!editor.contains(targetNode) && targetNode !== editor) return null;
+
+  // 若选区意外落在行内技能节点内部，按左右吸附到该节点边界
+  const insideToken = targetNode.nodeType === 1
+    ? (targetNode as HTMLElement).closest<HTMLElement>('[data-composer-skill]')
+    : targetNode.parentElement?.closest<HTMLElement>('[data-composer-skill]');
+  if (insideToken && editor.contains(insideToken)) {
+    const parent = insideToken.parentNode;
+    if (parent) {
+      const idx = [...parent.childNodes].indexOf(insideToken);
+      return domPointToOffset(editor, parent, targetOffset === 0 ? idx : idx + 1);
+    }
+  }
+
+  let offset = 0;
+  let found = false;
+
+  const walk = (node: Node, isFirstChild: boolean): void => {
+    if (found) return;
+    if (node === targetNode) {
+      if (node.nodeType === 3) {
+        const raw = (node.nodeValue ?? '').slice(0, targetOffset);
+        offset += normalizeText(raw).length;
+        found = true;
+        return;
+      }
+      const children = [...node.childNodes];
+      const limit = Math.min(targetOffset, children.length);
+      for (let i = 0; i < limit; i++) {
+        offset += nodeSerializedLength(children[i], i === 0);
+      }
+      found = true;
+      return;
+    }
+    if (node.nodeType === 3) {
+      offset += normalizeText(node.nodeValue ?? '').length;
+      return;
+    }
+    if (node.nodeType !== 1) return;
+    const el = node as HTMLElement;
+    if (isSkillTokenEl(el)) {
+      offset += tokenRawText(el).length;
+      return;
+    }
+    if (el.tagName === 'BR') {
+      if (!isSentinelBr(el)) offset += 1;
+      return;
+    }
+    if (BLOCK_TAGS.has(el.tagName)) {
+      if (!isFirstChild && offset > 0) offset += 1;
+      const children = [...el.childNodes];
+      if (children.length === 1 && children[0].nodeType === 1 && (children[0] as HTMLElement).tagName === 'BR') {
+        if (isFirstChild && offset === 0) offset += 1;
+        return;
+      }
+      children.forEach((child, idx) => walk(child, idx === 0));
+      return;
+    }
+    [...el.childNodes].forEach((child, idx) => walk(child, isFirstChild && idx === 0));
+  };
+
+  walk(editor, true);
+  return found ? offset : null;
+}
+
+export function getComposerSelection(editor: HTMLElement): ComposerSelection {
+  const total = readComposerValue(editor).length;
+  const sel = editor.ownerDocument.defaultView?.getSelection?.();
+  if (!sel || sel.rangeCount === 0) return { start: total, end: total };
+  const range = sel.getRangeAt(0);
+  const start = domPointToOffset(editor, range.startContainer, range.startOffset);
+  const end = domPointToOffset(editor, range.endContainer, range.endOffset);
+  if (start === null || end === null) return { start: total, end: total };
+  return { start: Math.min(start, end), end: Math.max(start, end) };
+}
+
+function offsetToDomPoint(editor: HTMLElement, target: number): { node: Node; offset: number } {
+  const children = [...editor.childNodes];
+  let pos = 0;
+
+  for (let i = 0; i < children.length; i++) {
+    const child = children[i];
+    if (isSentinelBr(child)) {
+      if (i > 0 && children[i - 1].nodeType === 3) {
+        const prev = children[i - 1] as Text;
+        return { node: prev, offset: prev.data.length };
+      }
+      return { node: editor, offset: i };
+    }
+    if (child.nodeType === 3) {
+      const len = (child as Text).data.length;
+      if (target <= pos + len) {
+        return { node: child, offset: Math.max(0, target - pos) };
+      }
+      pos += len;
+      continue;
+    }
+    if (isSkillTokenElement(child)) {
+      const len = tokenRawText(child).length;
+      if (target <= pos) {
+        if (i > 0 && children[i - 1].nodeType === 3) {
+          const prev = children[i - 1] as Text;
+          return { node: prev, offset: prev.data.length };
+        }
+        return { node: editor, offset: i };
+      }
+      if (target <= pos + len) {
+        const next = children[i + 1];
+        if (next && next.nodeType === 3) return { node: next, offset: 0 };
+        return { node: editor, offset: i + 1 };
+      }
+      pos += len;
+      continue;
+    }
+    if (child.nodeType === 1 && (child as HTMLElement).tagName === 'BR') {
+      if (target <= pos) return { node: editor, offset: i };
+      pos += 1;
+      if (target === pos) {
+        const next = children[i + 1];
+        if (next && next.nodeType === 3) return { node: next, offset: 0 };
+        return { node: editor, offset: i + 1 };
+      }
+      continue;
+    }
+  }
+
+  const last = children.at(-1);
+  if (last && isSentinelBr(last)) {
+    const prev = children.at(-2);
+    if (prev && prev.nodeType === 3) return { node: prev, offset: (prev as Text).data.length };
+    return { node: editor, offset: Math.max(0, children.length - 1) };
+  }
+  if (last && last.nodeType === 3) return { node: last, offset: (last as Text).data.length };
+  return { node: editor, offset: children.length };
+}
+
+export function setComposerSelection(editor: HTMLElement, start: number, end = start): void {
+  const doc = editor.ownerDocument;
+  const sel = doc.defaultView?.getSelection?.();
+  if (!sel) return;
+  const total = readComposerValue(editor).length;
+  const safeStart = Math.max(0, Math.min(start, total));
+  const safeEnd = Math.max(safeStart, Math.min(end, total));
+  const p1 = offsetToDomPoint(editor, safeStart);
+  const p2 = safeEnd === safeStart ? p1 : offsetToDomPoint(editor, safeEnd);
+  try {
+    const range = doc.createRange();
+    range.setStart(p1.node, p1.offset);
+    range.setEnd(p2.node, p2.offset);
+    sel.removeAllRanges();
+    sel.addRange(range);
+  } catch { /* ignore detached or jsdom range edge cases */ }
+}
+
+function isSelectionInside(editor: HTMLElement): boolean {
+  const sel = editor.ownerDocument.defaultView?.getSelection?.();
+  if (!sel || sel.rangeCount === 0) return false;
+  const range = sel.getRangeAt(0);
+  return (editor.contains(range.startContainer) || range.startContainer === editor)
+    && (editor.contains(range.endContainer) || range.endContainer === editor);
+}
+
+function ensureSentinelBr(editor: HTMLElement): boolean {
+  let changed = false;
+  const value = readComposerValue(editor);
+  const needsSentinel = value.endsWith('\n');
+  const existingSentinels = [...editor.querySelectorAll('br[data-composer-sentinel]')];
+  if (needsSentinel) {
+    for (let i = 0; i < existingSentinels.length - 1; i++) {
+      existingSentinels[i].remove();
+      changed = true;
+    }
+    const last = editor.lastChild;
+    if (!isSentinelBr(last)) {
+      const sentinel = existingSentinels.at(-1) ?? editor.ownerDocument.createElement('br');
+      sentinel.setAttribute('data-composer-sentinel', 'true');
+      editor.appendChild(sentinel);
+      changed = true;
+    }
+  } else if (existingSentinels.length) {
+    for (const br of existingSentinels) br.remove();
+    changed = true;
+  }
+  return changed;
+}
+
+/** 将浏览器可能插入的 <div>/<p>/<br>/非技能 <span> 扁平化为纯 Text + 行内技能节点 */
+function flattenUnexpectedNodes(editor: HTMLElement): boolean {
+  let changed = false;
+  const doc = editor.ownerDocument;
+  const flat: Array<Text | HTMLSpanElement> = [];
+
+  const pushText = (chunk: string) => {
+    const clean = normalizeText(chunk);
+    if (!clean) return;
+    const prev = flat.at(-1);
+    if (isTextNode(prev)) {
+      prev.data += clean;
+    } else {
+      flat.push(doc.createTextNode(clean));
+    }
+  };
+
+  let needsRebuild = false;
+  for (const child of editor.childNodes) {
+    if (isSentinelBr(child)) continue;
+    if (child.nodeType === 3) {
+      if ((child as Text).data.includes('\r')) needsRebuild = true;
+      continue;
+    }
+    if (isSkillTokenElement(child)) continue;
+    needsRebuild = true;
+    break;
+  }
+  // 检查是否存在连续相邻 Text 节点
+  if (!needsRebuild) {
+    let prevWasText = false;
+    for (const child of editor.childNodes) {
+      if (isSentinelBr(child)) continue;
+      const isText = child.nodeType === 3;
+      if (isText && prevWasText) { needsRebuild = true; break; }
+      if (isText && (child as Text).data.length === 0) { needsRebuild = true; break; }
+      prevWasText = isText;
+    }
+  }
+  if (!needsRebuild) return false;
+
+  const collect = (parent: Node, isRoot: boolean) => {
+    const children = [...parent.childNodes];
+    children.forEach((child, idx) => {
+      if (isSentinelBr(child)) return;
+      if (child.nodeType === 3) {
+        pushText(child.nodeValue ?? '');
+        return;
+      }
+      if (child.nodeType !== 1) return;
+      const el = child as HTMLElement;
+      if (isSkillTokenEl(el)) {
+        flat.push(el as HTMLSpanElement);
+        return;
+      }
+      if (el.tagName === 'BR') {
+        pushText('\n');
+        return;
+      }
+      if (BLOCK_TAGS.has(el.tagName)) {
+        const lastFlat = flat.at(-1);
+        const alreadyNewline = isTextNode(lastFlat) && lastFlat.data.endsWith('\n');
+        if ((idx > 0 || !isRoot) && flat.length > 0 && !alreadyNewline) {
+          pushText('\n');
+        }
+        const inner = [...el.childNodes];
+        if (inner.length === 1 && inner[0].nodeType === 1 && (inner[0] as HTMLElement).tagName === 'BR') {
+          if (idx === 0 && isRoot && flat.length === 0) pushText('\n');
+          return;
+        }
+        collect(el, false);
+        return;
+      }
+      collect(el, false);
+    });
+  };
+  collect(editor, true);
+
+  editor.replaceChildren(...flat);
+  changed = true;
+  return changed;
+}
+
+/**
+ * 协调编辑区内的行内技能高亮节点：
+ * - 保留当前目录仍有效的已有技能节点（不重绘、不闪烁）；
+ * - 若切换 Agent 或禁用导致已有技能节点失效，将其还原为普通 `/skill-name` 文本；
+ * - 将纯文本片段中新命中的 `/skill-name` 升级为带小图标的高亮行内节点（默认避开正在编辑的光标词）。
+ */
+export function reconcileComposerTokens(
+  editor: HTMLElement,
+  skills: readonly SlashSkillItem[],
+  options?: { activeCursor?: number; forceAll?: boolean; allowTokenSpacing?: boolean },
+): boolean {
+  const doc = editor.ownerDocument;
+  const hadSelection = doc.activeElement === editor || isSelectionInside(editor);
+  const savedSel = hadSelection ? getComposerSelection(editor) : null;
+  let cursorShift = 0;
+
+  let changed = flattenUnexpectedNodes(editor);
+  const byName = new Map(skills.map(skill => [skill.name.toLowerCase(), skill]));
+
+  // 1. 校验已有行内技能节点（有效则更新元数据，失效则降级为纯文本）
+  for (const child of [...editor.childNodes]) {
+    if (!isSkillTokenElement(child)) continue;
+    const skillName = (child.dataset.composerSkill ?? '').toLowerCase();
+    const hit = byName.get(skillName);
+    if (!hit) {
+      child.replaceWith(doc.createTextNode(tokenRawText(child)));
+      changed = true;
+    } else {
+      const nextTitle = tokenTitle(hit);
+      if (child.title !== nextTitle) child.title = nextTitle;
+      if (child.dataset.skillId !== hit.id) child.dataset.skillId = hit.id;
+    }
+  }
+
+  // 若有节点降级为纯文本，重新合并相邻 Text 节点
+  if (changed) flattenUnexpectedNodes(editor);
+
+  // 2. 若本次是文字插入且紧贴行内技能节点右侧输入非分隔字符，自动补一个空格避免 `/skill` 与正文粘连
+  if (options?.allowTokenSpacing) {
+    const children = [...editor.childNodes];
+    let origPos = 0;
+    let lastSpacedNode: Text | null = null;
+    for (let i = 0; i < children.length; i++) {
+      const child = children[i];
+      if (isSentinelBr(child)) continue;
+      if (isSkillTokenElement(child)) {
+        origPos += tokenRawText(child).length;
+        const next = children[i + 1];
+        if (next && next.nodeType === 3) {
+          const textNode = next as Text;
+          if (textNode.data.length > 0 && !RIGHT_BOUNDARY_CHAR_RE.test(textNode.data[0])) {
+            textNode.data = ` ${textNode.data}`;
+            lastSpacedNode = textNode;
+            if (savedSel && savedSel.start >= origPos) cursorShift += 1;
+            changed = true;
+          }
+        }
+        continue;
+      }
+      if (child.nodeType === 3) {
+        const len = (child as Text).data.length;
+        origPos += child === lastSpacedNode ? Math.max(0, len - 1) : len;
+      }
+    }
+  }
+
+  // 3. 扫描纯文本节点，将命中的 `/skill-name` 升级为行内高亮节点
+  const activeCursor = options?.forceAll
+    ? undefined
+    : options?.activeCursor !== undefined
+      ? options.activeCursor + cursorShift
+      : savedSel && savedSel.start === savedSel.end
+        ? savedSel.start + cursorShift
+        : undefined;
+
+  const nodesSnapshot = [...editor.childNodes];
+  let runningOffset = 0;
+  for (let i = 0; i < nodesSnapshot.length; i++) {
+    const child = nodesSnapshot[i];
+    if (isSentinelBr(child)) continue;
+    if (isSkillTokenElement(child)) {
+      runningOffset += tokenRawText(child).length;
+      continue;
+    }
+    if (child.nodeType !== 3) continue;
+    const textNode = child as Text;
+    const text = textNode.data;
+    const nodeStart = runningOffset;
+    runningOffset += text.length;
+    if (!text.includes('/')) continue;
+
+    const prevNode = nodesSnapshot[i - 1];
+    const nextNode = nodesSnapshot[i + 1];
+    const leadingBoundary = !prevNode || isSentinelBr(prevNode) || (prevNode.nodeType === 3 && /\s$/.test((prevNode as Text).data));
+    const trailingChar = nextNode && isSkillTokenElement(nextNode) ? '/' : '';
+    const localCursor = activeCursor !== undefined && activeCursor >= nodeStart && activeCursor <= nodeStart + text.length
+      ? activeCursor - nodeStart
+      : undefined;
+
+    const segments = segmentTextWithSkills(text, skills, {
+      activeCursor: localCursor,
+      leadingBoundary,
+      trailingChar,
+    });
+    if (!segments.some(seg => seg.kind === 'skill')) continue;
+
+    const frag = doc.createDocumentFragment();
+    for (const seg of segments) {
+      if (seg.kind === 'skill') {
+        frag.appendChild(createSkillTokenElement(doc, seg.skill));
+      } else if (seg.text) {
+        frag.appendChild(doc.createTextNode(seg.text));
+      }
+    }
+    textNode.replaceWith(frag);
+    changed = true;
+  }
+
+  if (ensureSentinelBr(editor)) changed = true;
+
+  const value = readComposerValue(editor);
+  syncMirrorTextarea(editor, value);
+
+  if (changed && savedSel) {
+    setComposerSelection(editor, savedSel.start + cursorShift, savedSel.end + cursorShift);
+  }
+  return changed;
+}
+
+/** 全量写入编辑区内容并按当前技能目录渲染行内高亮节点 */
+export function setComposerValue(
+  editor: HTMLElement,
+  value: string,
+  skills: readonly SlashSkillItem[],
+  options?: { cursor?: number; forceAll?: boolean },
+): void {
+  const doc = editor.ownerDocument;
+  const maxLen = editorMaxLength(editor);
+  const clamped = normalizeText(value).slice(0, maxLen);
+  const segments = segmentTextWithSkills(clamped, skills, {
+    activeCursor: options?.forceAll ? undefined : options?.cursor,
+  });
+
+  const nodes: Node[] = [];
+  for (const seg of segments) {
+    if (seg.kind === 'skill') {
+      nodes.push(createSkillTokenElement(doc, seg.skill));
+    } else if (seg.text) {
+      nodes.push(doc.createTextNode(seg.text));
+    }
+  }
+  editor.replaceChildren(...nodes);
+  ensureSentinelBr(editor);
+  syncMirrorTextarea(editor, clamped);
+
+  if (options?.cursor !== undefined) {
+    const pos = Math.max(0, Math.min(options.cursor, clamped.length));
+    setComposerSelection(editor, pos, pos);
+  }
+}
+
+export function enforceComposerMaxLength(editor: HTMLElement, skills: readonly SlashSkillItem[]): boolean {
+  const maxLen = editorMaxLength(editor);
+  const value = readComposerValue(editor);
+  if (value.length <= maxLen) return false;
+  const sel = getComposerSelection(editor);
+  setComposerValue(editor, value.slice(0, maxLen), skills, {
+    cursor: Math.min(sel.end, maxLen),
+    forceAll: false,
+  });
+  return true;
+}
+
+export function resetComposerUndo(editor: HTMLElement, initialValue = ''): void {
+  undoStates.set(editor, {
+    stack: [{ value: initialValue, start: initialValue.length, end: initialValue.length, at: Date.now() }],
+    index: 0,
+  });
+}
+
+export function recordComposerUndo(editor: HTMLElement, value: string, start: number, end = start, coalesce = false): void {
+  let state = undoStates.get(editor);
+  if (!state) {
+    state = { stack: [{ value: '', start: 0, end: 0, at: 0 }], index: 0 };
+    undoStates.set(editor, state);
+  }
+  const current = state.stack[state.index];
+  if (current && current.value === value) {
+    current.start = start;
+    current.end = end;
+    return;
+  }
+  const now = Date.now();
+  if (coalesce && current && state.index === state.stack.length - 1 && now - current.at < UNDO_COALESCE_MS) {
+    state.stack[state.index] = { value, start, end, at: now };
+    return;
+  }
+  state.stack.splice(state.index + 1);
+  state.stack.push({ value, start, end, at: now });
+  if (state.stack.length > MAX_UNDO_ENTRIES) {
+    state.stack.shift();
+  }
+  state.index = state.stack.length - 1;
+}
+
+function applyUndoRedo(editor: HTMLElement, delta: -1 | 1, hooks: ComposerEditHooks): boolean {
+  const state = undoStates.get(editor);
+  if (!state) return false;
+  const nextIdx = state.index + delta;
+  if (nextIdx < 0 || nextIdx >= state.stack.length) return false;
+  state.index = nextIdx;
+  const entry = state.stack[nextIdx];
+  setComposerValue(editor, entry.value, hooks.getSkills(), { cursor: entry.end, forceAll: true });
+  setComposerSelection(editor, entry.start, entry.end);
+  hooks.onChange(entry.value, { forceAll: false });
+  return true;
+}
+
+/** 找到与当前折叠光标直接相邻（左侧或右侧）的行内技能节点 */
+function findAdjacentSkillToken(editor: HTMLElement, direction: 'before' | 'after'): HTMLSpanElement | null {
+  const sel = editor.ownerDocument.defaultView?.getSelection?.();
+  if (!sel || sel.rangeCount === 0 || !sel.isCollapsed) return null;
+  const range = sel.getRangeAt(0);
+  const { startContainer: node, startOffset: offset } = range;
+  if (!editor.contains(node) && node !== editor) return null;
+
+  if (node === editor) {
+    let idx = direction === 'before' ? offset - 1 : offset;
+    while (idx >= 0 && idx < editor.childNodes.length) {
+      const candidate = editor.childNodes[idx];
+      if (candidate.nodeType === 3 && (candidate as Text).data.length === 0) {
+        idx += direction === 'before' ? -1 : 1;
+        continue;
+      }
+      return isSkillTokenElement(candidate) ? candidate : null;
+    }
+    return null;
+  }
+
+  if (node.nodeType === 3) {
+    const text = node as Text;
+    if (direction === 'before' && offset === 0) {
+      let prev: Node | null = text.previousSibling;
+      while (prev && prev.nodeType === 3 && (prev as Text).data.length === 0) prev = prev.previousSibling;
+      return isSkillTokenElement(prev) ? prev : null;
+    }
+    if (direction === 'after' && offset === text.data.length) {
+      let next: Node | null = text.nextSibling;
+      while (next && next.nodeType === 3 && (next as Text).data.length === 0) next = next.nextSibling;
+      return isSkillTokenElement(next) ? next : null;
+    }
+  }
+  return null;
+}
+
+function replaceSelectionWithText(editor: HTMLElement, inserted: string, hooks: ComposerEditHooks, forceAll: boolean): void {
+  const current = readComposerValue(editor);
+  const sel = getComposerSelection(editor);
+  recordComposerUndo(editor, current, sel.start, sel.end, false);
+  const maxLen = editorMaxLength(editor);
+  const before = current.slice(0, sel.start);
+  const after = current.slice(sel.end);
+  const clean = normalizeText(inserted);
+  const available = Number.isFinite(maxLen) ? Math.max(0, maxLen - before.length - after.length) : clean.length;
+  const slice = clean.slice(0, available);
+  const next = `${before}${slice}${after}`;
+  const nextCursor = before.length + slice.length;
+  setComposerValue(editor, next, hooks.getSkills(), {
+    cursor: nextCursor,
+    forceAll,
+  });
+  recordComposerUndo(editor, next, nextCursor, nextCursor, false);
+  hooks.onChange(next, { forceAll: false });
+}
+
+export function handleComposerKeydown(
+  editor: HTMLElement,
+  event: KeyboardEvent,
+  hooks: ComposerEditHooks,
+): boolean {
+  if (event.isComposing || isComposerDisabled(editor)) return false;
+
+  // Undo / Redo（覆盖原生 contenteditable 在原子技能节点上的撤销异常）
+  if ((event.metaKey || event.ctrlKey) && !event.altKey) {
+    const key = event.key.toLowerCase();
+    if (key === 'z') {
+      const handled = applyUndoRedo(editor, event.shiftKey ? 1 : -1, hooks);
+      if (handled) {
+        event.preventDefault();
+        return true;
+      }
+      return false;
+    }
+    if (key === 'y' && !event.metaKey) {
+      const handled = applyUndoRedo(editor, 1, hooks);
+      if (handled) {
+        event.preventDefault();
+        return true;
+      }
+      return false;
+    }
+    return false;
+  }
+
+  // Backspace：紧贴行内技能节点右侧时整块删除该技能
+  if (event.key === 'Backspace' && !event.shiftKey) {
+    const token = findAdjacentSkillToken(editor, 'before');
+    if (token) {
+      event.preventDefault();
+      const beforeValue = readComposerValue(editor);
+      const beforeSel = getComposerSelection(editor);
+      recordComposerUndo(editor, beforeValue, beforeSel.start, beforeSel.end, false);
+      const nextCursor = Math.max(0, beforeSel.start - tokenRawText(token).length);
+      token.remove();
+      flattenUnexpectedNodes(editor);
+      ensureSentinelBr(editor);
+      const nextValue = readComposerValue(editor);
+      syncMirrorTextarea(editor, nextValue);
+      setComposerSelection(editor, nextCursor, nextCursor);
+      recordComposerUndo(editor, nextValue, nextCursor, nextCursor, false);
+      hooks.onChange(nextValue, { forceAll: false });
+      return true;
+    }
+  }
+
+  // Delete（正向删除）：紧贴行内技能节点左侧时整块删除该技能
+  if (event.key === 'Delete' && !event.altKey && !event.shiftKey) {
+    const token = findAdjacentSkillToken(editor, 'after');
+    if (token) {
+      event.preventDefault();
+      const beforeValue = readComposerValue(editor);
+      const beforeSel = getComposerSelection(editor);
+      recordComposerUndo(editor, beforeValue, beforeSel.start, beforeSel.end, false);
+      token.remove();
+      flattenUnexpectedNodes(editor);
+      ensureSentinelBr(editor);
+      const nextValue = readComposerValue(editor);
+      syncMirrorTextarea(editor, nextValue);
+      setComposerSelection(editor, beforeSel.start, beforeSel.start);
+      recordComposerUndo(editor, nextValue, beforeSel.start, beforeSel.start, false);
+      hooks.onChange(nextValue, { forceAll: false });
+      return true;
+    }
+  }
+
+  // 左右方向键：平滑跨过 contenteditable=false 技能节点，避免 WKWebView 停顿
+  if (event.key === 'ArrowLeft' && !event.shiftKey && !event.altKey) {
+    const token = findAdjacentSkillToken(editor, 'before');
+    if (token) {
+      event.preventDefault();
+      const sel = getComposerSelection(editor);
+      const nextPos = Math.max(0, sel.start - tokenRawText(token).length);
+      setComposerSelection(editor, nextPos, nextPos);
+      return true;
+    }
+  }
+  if (event.key === 'ArrowRight' && !event.shiftKey && !event.altKey) {
+    const token = findAdjacentSkillToken(editor, 'after');
+    if (token) {
+      event.preventDefault();
+      const sel = getComposerSelection(editor);
+      const nextPos = sel.end + tokenRawText(token).length;
+      setComposerSelection(editor, nextPos, nextPos);
+      return true;
+    }
+  }
+
+  // Enter / Shift+Enter（非 Cmd/Ctrl 且未由 `/` 浮层消费时）：插入纯 `\n` 换行
+  if (event.key === 'Enter' && !event.altKey) {
+    event.preventDefault();
+    replaceSelectionWithText(editor, '\n', hooks, false);
+    return true;
+  }
+
+  return false;
+}
+
+export function handleComposerPasteText(
+  editor: HTMLElement,
+  event: ClipboardEvent,
+  hooks: ComposerEditHooks,
+): boolean {
+  if (isComposerDisabled(editor)) return false;
+  const text = event.clipboardData?.getData('text/plain');
+  if (text === undefined) return false;
+  event.preventDefault();
+  replaceSelectionWithText(editor, text, hooks, true);
+  return true;
+}
+
+export function handleComposerCopyOrCut(
+  editor: HTMLElement,
+  event: ClipboardEvent,
+  isCut: boolean,
+  hooks: ComposerEditHooks,
+): boolean {
+  const sel = getComposerSelection(editor);
+  if (sel.start === sel.end) return false;
+  const value = readComposerValue(editor);
+  const selected = value.slice(sel.start, sel.end);
+  if (!event.clipboardData) return false;
+  event.preventDefault();
+  event.clipboardData.setData('text/plain', selected);
+  if (isCut && !isComposerDisabled(editor)) {
+    replaceSelectionWithText(editor, '', hooks, false);
+  }
+  return true;
+}
+
+export function handleComposerTokenClick(editor: HTMLElement, event: MouseEvent): boolean {
+  if (event.shiftKey || isComposerDisabled(editor)) return false;
+  const token = (event.target as Element | null)?.closest?.<HTMLElement>('[data-composer-skill]');
+  if (!token || !editor.contains(token)) return false;
+  const sel = editor.ownerDocument.defaultView?.getSelection?.();
+  if (sel && !sel.isCollapsed) return false;
+  const rect = token.getBoundingClientRect();
+  const children = [...editor.childNodes];
+  const idx = children.indexOf(token);
+  if (idx < 0) return false;
+  const placeAfter = rect.width > 0 ? event.clientX >= rect.left + rect.width / 2 : true;
+  editor.focus();
+  const doc = editor.ownerDocument;
+  const range = doc.createRange();
+  const targetOffset = placeAfter ? idx + 1 : idx;
+  if (placeAfter && children[idx + 1]?.nodeType === 3) {
+    range.setStart(children[idx + 1], 0);
+  } else if (!placeAfter && children[idx - 1]?.nodeType === 3) {
+    const prev = children[idx - 1] as Text;
+    range.setStart(prev, prev.data.length);
+  } else {
+    range.setStart(editor, targetOffset);
+  }
+  range.collapse(true);
+  sel?.removeAllRanges();
+  sel?.addRange(range);
+  return true;
+}

@@ -738,7 +738,7 @@ export function createTaskCenterHandler(deps: TaskCenterApiDeps): RequestListene
           engine,
           routeKind: 'unknown' as const,
           routeLabel: '等待探测',
-          quotaState: engine === 'agy' ? 'unsupported' as const : 'unavailable' as const,
+          quotaState: 'unavailable' as const,
           modelCount: 0,
         }));
       const engines = baseEngines.map(status => {
@@ -797,7 +797,7 @@ export function createTaskCenterHandler(deps: TaskCenterApiDeps): RequestListene
           engine,
           routeKind: 'unknown' as const,
           routeLabel: '等待探测',
-          quotaState: engine === 'agy' ? 'unsupported' as const : 'unavailable' as const,
+          quotaState: 'unavailable' as const,
           modelCount: 0,
         }));
       const cockpitProject = deps.projects.find(project => project.id === cockpit.projectId);
