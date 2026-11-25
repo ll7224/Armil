@@ -81,6 +81,10 @@ interface ActiveSlashPopover {
 export class SlashController {
   private readonly catalogs = new Map<string, CockpitSlashCatalog>();
   private readonly loading = new Set<string>();
+  /** 技能目录版本变化后标记为过期的目录：仍给输入框和浮层使用，下次预取时在后台换成新目录 */
+  private readonly stale = new Set<string>();
+  /** 清空或标记过期时递增；在途请求返回时代际对不上就丢弃，避免旧目录写回 */
+  private generation = 0;
   private popover: ActiveSlashPopover | null = null;
 
   constructor(private readonly host: SlashControllerHost) {}
@@ -90,7 +94,20 @@ export class SlashController {
   }
 
   clearCache(): void {
+    this.generation++;
     this.catalogs.clear();
+    this.stale.clear();
+    this.loading.clear();
+  }
+
+  /**
+   * 核心报告技能目录有变化：不清空（输入框里已插入的技能标记要靠目录识别，清空会被降级成纯文本），
+   * 只标记过期，下次预取或解析时重拉，取回后再替换。
+   */
+  markStale(): void {
+    this.generation++;
+    for (const key of this.catalogs.keys()) this.stale.add(key);
+    this.loading.clear();
   }
 
   private catalogKey(scope: 'new' | 'session', agentId: string, projectId?: string, stageId?: string, attempt?: number): string {
@@ -112,14 +129,19 @@ export class SlashController {
   async resolveCatalog(scope: 'new' | 'session', agentId: string, projectId?: string, stageId?: string, attempt?: number): Promise<CockpitSlashCatalog | undefined> {
     const key = this.catalogKey(scope, agentId, projectId, stageId, attempt);
     const cached = this.catalogs.get(key);
-    if (cached) return cached;
-    if (!this.host.isOnline() || !agentId || typeof this.host.client.cockpitSlashCatalog !== 'function') return undefined;
+    if (cached && !this.stale.has(key)) return cached;
+    if (!this.host.isOnline() || !agentId || typeof this.host.client.cockpitSlashCatalog !== 'function') return cached;
+    const generation = this.generation;
     try {
       const catalog = await this.host.client.cockpitSlashCatalog({ agentId, scope, ...(stageId ? { stageId } : {}) });
-      if (!this.host.signal.aborted) this.catalogs.set(key, catalog);
+      if (!this.host.signal.aborted && generation === this.generation) {
+        this.catalogs.set(key, catalog);
+        this.stale.delete(key);
+      }
       return catalog;
     } catch {
-      return undefined;
+      // 重拉失败时退回过期目录（核心发送时仍按最新目录校验所选技能）
+      return cached;
     }
   }
 
@@ -128,17 +150,19 @@ export class SlashController {
     const caps = this.host.capabilities(scope);
     if (!caps.agentId) return;
     const key = this.catalogKey(scope, caps.agentId, caps.projectId, caps.stageId, caps.attempt);
-    if (this.catalogs.has(key) || this.loading.has(key)) return;
+    if ((this.catalogs.has(key) && !this.stale.has(key)) || this.loading.has(key)) return;
     this.loading.add(key);
+    const generation = this.generation;
     void this.host.client.cockpitSlashCatalog({ agentId: caps.agentId, scope, ...(caps.stageId ? { stageId: caps.stageId } : {}) }).then(catalog => {
-      if (this.host.signal.aborted) return;
+      if (this.host.signal.aborted || generation !== this.generation) return;
       this.catalogs.set(key, catalog);
+      this.stale.delete(key);
       this.syncComposerTokens(scope, { forceAll: !this.isOpen });
       if (this.popover && this.popover.scope === scope && this.popover.agentId === caps.agentId) {
         this.renderPopover();
       }
     }).catch(() => undefined).finally(() => {
-      this.loading.delete(key);
+      if (generation === this.generation) this.loading.delete(key);
     });
   }
 

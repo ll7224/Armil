@@ -273,6 +273,56 @@ test('LocalSkillCatalog discovers skills across all 3 engines, tracks shadowing 
   assert.equal(allowed[0].path, sharedClaude.entryFilePath);
 });
 
+test('LocalSkillCatalog skill versions follow catalog content, not routine probes, and reach the cockpit poll after uninstall', async t => {
+  const root = mkdtempSync(join(tmpdir(), 'skills-version-'));
+  t.after(() => rmSync(root, { recursive: true, force: true, maxRetries: 3 }));
+  const home = join(root, 'home');
+  const dataDir = join(root, 'data');
+  const repoDir = join(root, 'repo');
+  mkdirSync(dataDir, { recursive: true });
+  mkdirSync(repoDir, { recursive: true });
+  writeSkill(join(home, '.claude', 'skills'), 'keep-me', 'Stays installed');
+  writeSkill(join(home, '.claude', 'skills'), 'remove-me', 'Uninstalled during the test');
+
+  const project = { id: 'p1', name: '偃师', workspaceDir: repoDir };
+  let probes = 0;
+  const catalog = new LocalSkillCatalog(dataDir, {
+    env: { HOME: home },
+    probeClaude: async () => { probes += 1; return { commands: [{ name: 'compact', description: 'Compact context' }] }; },
+    watchIntervalMs: 20,
+    watchDebounceMs: 10,
+  });
+  t.after(() => catalog.stop());
+
+  const initial = catalog.engineSkillCounts('claude-code', project);
+  assert.equal(initial.skillCount, 2);
+  assert.match(initial.skillVersion, /^[0-9a-f]{12}$/);
+  assert.equal(catalog.engineSkillCounts('claude-code', project).skillVersion, initial.skillVersion, 'same content keeps the same version');
+
+  // 技能页快照与轮询同口径；未配置的引擎不带版本
+  const snap = catalog.snapshot({ engines: ['claude-code'], projects: [project], selectedProjectId: 'p1' });
+  assert.equal(snap.engines['claude-code'].skillVersion, initial.skillVersion);
+  assert.equal(snap.engines.codex.skillVersion, undefined);
+
+  // 例行探测只刷新探测时间，没发现新内容时版本不变（桌面端不会白白重拉）
+  await catalog.refresh(['claude-code'], repoDir);
+  assert.equal(probes, 1);
+  assert.ok(catalog.snapshot({ engines: ['claude-code'], projects: [project], selectedProjectId: 'p1' }).engines['claude-code'].probedAt);
+  assert.equal(catalog.engineSkillCounts('claude-code', project).skillVersion, initial.skillVersion);
+
+  // 卸载一个技能目录：监视器发现后，轮询读到的版本随之改变
+  catalog.startMonitoring(['claude-code'], [project]);
+  rmSync(join(home, '.claude', 'skills', 'remove-me'), { recursive: true, force: true });
+  let next = initial;
+  const deadline = Date.now() + 5000;
+  while (next.skillVersion === initial.skillVersion && Date.now() < deadline) {
+    await new Promise(resolve => setTimeout(resolve, 20));
+    next = catalog.engineSkillCounts('claude-code', project);
+  }
+  assert.notEqual(next.skillVersion, initial.skillVersion);
+  assert.equal(next.skillCount, 1);
+});
+
 test('Codex skill UserInput serialization, review target parsing, and maintenance command event isolation', t => {
   const root = mkdtempSync(join(tmpdir(), 'skills-proto-'));
   t.after(() => rmSync(root, { recursive: true, force: true, maxRetries: 3 }));
@@ -444,19 +494,21 @@ test('cockpit skills & slash HTTP API serves inventory, content sandbox, toggle,
 
   const headers = { authorization: `Bearer ${token}`, 'content-type': 'application/json' };
 
-  // 1. /api/v1/cockpit 引擎卡包含 skillCount
+  // 1. /api/v1/cockpit 引擎卡包含 skillCount 与技能目录版本
   const cockpitRes = await fetch(`${baseUrl}/api/v1/cockpit`, { headers });
   assert.equal(cockpitRes.status, 200);
   const cockpitBody = CockpitSchema.parse(await cockpitRes.json());
   const claudeEngine = cockpitBody.engines?.find(e => e.engine === 'claude-code');
   assert.equal(claudeEngine?.skillCount, 1);
+  assert.match(claudeEngine?.skillVersion ?? '', /^[0-9a-f]{12}$/);
 
-  // 2. GET /api/v1/cockpit/skills
+  // 2. GET /api/v1/cockpit/skills（默认驾驶舱项目时，快照里的目录版本与轮询同口径）
   const skillsRes = await fetch(`${baseUrl}/api/v1/cockpit/skills`, { headers });
   assert.equal(skillsRes.status, 200);
   const skillsSnap = await skillsRes.json();
   const grill = skillsSnap.skills.find(s => s.engine === 'claude-code' && s.name === 'grill-me');
   assert.ok(grill);
+  assert.equal(skillsSnap.engines['claude-code'].skillVersion, claudeEngine.skillVersion);
 
   // 3. GET /api/v1/cockpit/skills/content 正常读取与 403 越界拒绝
   const contentRes = await fetch(`${baseUrl}/api/v1/cockpit/skills/content?skillId=${encodeURIComponent(grill.id)}`, { headers });
@@ -486,6 +538,12 @@ test('cockpit skills & slash HTTP API serves inventory, content sandbox, toggle,
 
   const slashAfter = await (await fetch(`${baseUrl}/api/v1/cockpit/slash-catalog?agentId=claude&scope=session&stageId=${encodeURIComponent(claimedStage.id)}`, { headers })).json();
   assert.equal(slashAfter.skills.some(s => s.name === 'grill-me'), false);
+
+  // 关闭技能后，轮询带回的目录版本随之改变（桌面端据此重拉技能页与 `/` 浮层）
+  const cockpitAfterToggle = CockpitSchema.parse(await (await fetch(`${baseUrl}/api/v1/cockpit`, { headers })).json());
+  const claudeAfterToggle = cockpitAfterToggle.engines?.find(e => e.engine === 'claude-code');
+  assert.equal(claudeAfterToggle?.skillCount, 0);
+  assert.notEqual(claudeAfterToggle?.skillVersion, claudeEngine.skillVersion);
 
   // 6. POST /api/v1/cockpit/skills/refresh
   const refreshRes = await fetch(`${baseUrl}/api/v1/cockpit/skills/refresh`, { method: 'POST', headers, body: '{}' });

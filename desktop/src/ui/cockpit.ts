@@ -7,7 +7,7 @@ import { deleteToken, rememberTheme, savedTheme } from '../credentials.js';
 import { LiveBoard, type ConnectionState } from '../live-board.js';
 import { CockpitNotificationTracker, sendCockpitNotification, shouldSuppressCockpitNotification } from '../notifications.js';
 import { desktopSessionTerminal, type SessionTerminal, type TerminalSession } from '../session-terminal.js';
-import { coercePermissionMode, defaultPermissionModeForEngine, effectiveAgentModels, engineLabel, formatEngineSummaryLine, formatQuotaReset, formatSessionContextUsage, formatSessionModelHint, groupSessionSteps, isArchivedSession, isValidSessionModelDraft, permissionModeLabel, permissionModes, permissionModesForEngine, resolveModelEffortMeta, sessionDuration, sessionGroups, sessionLabel, sessionModelOptions, shortModelLabel, type CockpitAgent, type CockpitEngineStatus, type CockpitItem, type CockpitSnapshot, type InterventionCategory, type LocalDiffResponse, type ResolvedEffortMeta, type SessionDeletePreview, type SessionInput, type SessionInputSkill, type SessionModelOption, type SessionRound, type SessionStep, type SessionSystemEvent, type SkillEngine, type WorktreeFile } from '../cockpit.js';
+import { coercePermissionMode, defaultPermissionModeForEngine, effectiveAgentModels, engineLabel, formatEngineSummaryLine, formatQuotaReset, formatSessionContextUsage, formatSessionModelHint, groupSessionSteps, isArchivedSession, isValidSessionModelDraft, permissionModeLabel, permissionModes, permissionModesForEngine, resolveModelEffortMeta, sessionDuration, sessionGroups, sessionLabel, sessionModelOptions, shortModelLabel, skillCatalogVersionKey, type CockpitAgent, type CockpitEngineStatus, type CockpitItem, type CockpitSnapshot, type InterventionCategory, type LocalDiffResponse, type ResolvedEffortMeta, type SessionDeletePreview, type SessionInput, type SessionInputSkill, type SessionModelOption, type SessionRound, type SessionStep, type SessionSystemEvent, type SkillEngine, type WorktreeFile } from '../cockpit.js';
 import { callsign, esc, since } from './dom.js';
 import { ComposerAttachments, composerAttachmentsHtml, inputAttachmentsHtml, transferFiles } from '../attachments.js';
 import { classifyHref, fileSizeLabel, linkifyText, looksLikeFilePath, parseFileRef, pathCrumbs, resolveRelativePath, splitUrlTail, stepFilePaths, type FileRef } from '../links.js';
@@ -387,6 +387,8 @@ export class CockpitApp {
   private enginePopoverKey = '';
   private readonly skillsCtrl: SkillsController;
   private readonly slashCtrl: SlashController;
+  /** 最近一次轮询带回的技能目录版本键（旧核心不报告时为 undefined） */
+  private skillCatalogKey?: string;
   private readonly notificationTracker: CockpitNotificationTracker;
   private notificationNotice = '';
   /** 各输入框待发送的附件：新建会话为 'new'，会话里为工作项 id */
@@ -459,6 +461,20 @@ export class CockpitApp {
         });
       },
     });
+    this.syncSkillCatalog(initial?.engines);
+  }
+
+  /**
+   * 轮询带回的技能目录版本变了：`/` 浮层目录标记过期（保留旧目录直到新目录取回），
+   * 技能页开着就静默重拉、没开着等下次打开。旧核心不报告版本时什么都不做，保持原有行为。
+   */
+  private syncSkillCatalog(engines?: readonly CockpitEngineStatus[]): void {
+    const key = skillCatalogVersionKey(engines);
+    if (key === this.skillCatalogKey) return;
+    const previous = this.skillCatalogKey;
+    this.skillCatalogKey = key;
+    if (previous !== undefined && key !== undefined) this.slashCtrl.markStale();
+    this.skillsCtrl.syncCatalogVersion(key);
   }
 
   async start(): Promise<void> {
@@ -599,6 +615,7 @@ export class CockpitApp {
       for (const key of this.loadedOlderRounds.keys()) if (!historyKeys.has(key)) this.loadedOlderRounds.delete(key);
       for (const key of this.summaryRounds.keys()) if (!historyKeys.has(key)) this.summaryRounds.delete(key);
       this.data = data; this.loadError = '';
+      this.syncSkillCatalog(data.engines);
       this.notifyWaiting(data);
       this.render();
     } catch (error) {
@@ -1479,6 +1496,7 @@ export class CockpitApp {
       if (this.lifetime.signal.aborted) return;
       const fresh = data.items.find(candidate => candidate.workItem.id === item.workItem.id);
       this.data = data;
+      this.syncSkillCatalog(data.engines);
       if (!fresh || this.terminalKey(fresh) !== this.terminalKey(item) || fresh.session.state !== 'elsewhere' || !fresh.session.resume?.available)
         throw new Error(fresh?.session.resume?.reason ?? '会话状态已变化，请刷新后重试');
       const engine = data.agents.find(agent => agent.id === (fresh.stage.agentId ?? fresh.workItem.requestedAgents?.develop))?.engine;

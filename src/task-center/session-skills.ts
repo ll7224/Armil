@@ -89,6 +89,8 @@ export interface SkillEngineSummary {
   probedAt?: string;
   refreshing?: boolean;
   error?: string;
+  /** 技能目录内容版本（与 /api/v1/cockpit 引擎状态的 skillVersion 同口径），桌面端据此判断列表是否过期 */
+  skillVersion?: string;
   counts: {
     total: number;
     enabled: number;
@@ -1506,6 +1508,21 @@ function pathsFingerprint(paths: readonly string[]): string {
   }).join('|');
 }
 
+/**
+ * 技能目录内容版本：只按技能页与 `/` 浮层展示的内容计算，不含探测时间，例行探测不会改变它；
+ * 按 id 排序后再算，Codex skills/list 返回顺序变化也不算变化。随扫描结果缓存，驾驶舱 1.5 秒轮询直接取用。
+ */
+function skillListVersion(skills: readonly DiscoveredSkill[], diagnostics: readonly SkillDiagnosticError[]): string {
+  const rows = skills.map(skill => [
+    skill.id, skill.name, skill.displayName ?? null, skill.description, skill.shortDescription ?? null,
+    skill.argumentHint ?? null, skill.resolvedPath, skill.entryFilePath, skill.enabled, skill.hiddenInMenu,
+    skill.shadowedBy?.id ?? null, skill.loadError ?? null,
+    (skill.extraFiles ?? []).map(file => [file.relativePath, file.size]),
+  ] as const).sort((a, b) => (a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0));
+  const issues = diagnostics.map(item => `${item.path}\n${item.message}`).sort();
+  return hashId(JSON.stringify([rows, issues]));
+}
+
 export class LocalSkillCatalog {
   private readonly cacheFile: string;
   private readonly prefsFile: string;
@@ -1514,7 +1531,7 @@ export class LocalSkillCatalog {
   private readonly inflight = new Map<SkillEngine, Promise<void>>();
   private readonly watchedFingerprints = new Map<SkillEngine, string>();
   private readonly debounceTimers = new Map<SkillEngine, ReturnType<typeof setTimeout>>();
-  private readonly scanCache = new Map<string, { generation: number; fingerprint: string; skills: DiscoveredSkill[]; diagnostics: SkillDiagnosticError[] }>();
+  private readonly scanCache = new Map<string, { generation: number; fingerprint: string; skills: DiscoveredSkill[]; diagnostics: SkillDiagnosticError[]; version: string }>();
   private catalogGeneration = 0;
   private watchTimer?: ReturnType<typeof setInterval>;
   private monitoredEngines: SkillEngine[] = [];
@@ -1741,41 +1758,43 @@ export class LocalSkillCatalog {
     return task;
   }
 
-  /** 按引擎实时汇总当前 Skill 与诊断（带目录指纹 + 代际缓存，避免高频 1.5s 轮询阻塞磁盘 I/O） */
+  /** 按引擎实时汇总当前 Skill 与诊断（带目录指纹 + 代际缓存，避免高频 1.5s 轮询阻塞磁盘 I/O）；version 随扫描结果一并缓存 */
   private collectEngineSkills(
     engine: SkillEngine,
     project?: SkillProjectInfo,
     worktree?: string,
     opts?: { fastMemoryOnly?: boolean },
-  ): { skills: DiscoveredSkill[]; diagnostics: SkillDiagnosticError[] } {
+  ): { skills: DiscoveredSkill[]; diagnostics: SkillDiagnosticError[]; version: string } {
     const env = this.options.env ?? process.env;
     const repoRoot = worktree || project?.workspaceDir;
     const cacheKey = `${engine}|${project?.id ?? ''}|${repoRoot ?? ''}`;
     const cached = this.scanCache.get(cacheKey);
     if (cached && cached.generation === this.catalogGeneration) {
       if (opts?.fastMemoryOnly) {
-        return { skills: cached.skills, diagnostics: cached.diagnostics };
+        return { skills: cached.skills, diagnostics: cached.diagnostics, version: cached.version };
       }
       const fp = pathsFingerprint(watchedSkillPathsForEngine(engine, env, repoRoot ? [repoRoot] : []));
       if (cached.fingerprint === fp) {
-        return { skills: cached.skills, diagnostics: cached.diagnostics };
+        return { skills: cached.skills, diagnostics: cached.diagnostics, version: cached.version };
       }
     }
 
     const result = this.scanEngineSkillsUncached(engine, env, project, worktree);
     const fingerprint = pathsFingerprint(watchedSkillPathsForEngine(engine, env, repoRoot ? [repoRoot] : []));
+    const version = skillListVersion(result.skills, result.diagnostics);
     this.scanCache.delete(cacheKey);
     this.scanCache.set(cacheKey, {
       generation: this.catalogGeneration,
       fingerprint,
       skills: result.skills,
       diagnostics: result.diagnostics,
+      version,
     });
     if (this.scanCache.size > MAX_SCAN_CACHE_ENTRIES) {
       const oldest = this.scanCache.keys().next().value;
       if (oldest !== undefined) this.scanCache.delete(oldest);
     }
-    return result;
+    return { ...result, version };
   }
 
   private scanEngineSkillsUncached(
@@ -1841,11 +1860,11 @@ export class LocalSkillCatalog {
     return { skills: annotateShadowing(fallback.skills), diagnostics };
   }
 
-  /** 返回供 /api/v1/cockpit 引擎状态卡片使用的轻量计数（命中内存缓存时零磁盘 I/O） */
-  engineSkillCounts(engine: SkillEngine, project?: SkillProjectInfo): { skillCount: number; skillErrorCount: number } {
-    const { skills, diagnostics } = this.collectEngineSkills(engine, project, undefined, { fastMemoryOnly: true });
+  /** 返回供 /api/v1/cockpit 引擎状态卡片使用的轻量计数与目录版本（命中内存缓存时零磁盘 I/O） */
+  engineSkillCounts(engine: SkillEngine, project?: SkillProjectInfo): { skillCount: number; skillErrorCount: number; skillVersion: string } {
+    const { skills, diagnostics, version } = this.collectEngineSkills(engine, project, undefined, { fastMemoryOnly: true });
     const active = skills.filter(skill => !skill.shadowedBy && skill.enabled && !skill.hiddenInMenu);
-    return { skillCount: active.length, skillErrorCount: diagnostics.length };
+    return { skillCount: active.length, skillErrorCount: diagnostics.length, skillVersion: version };
   }
 
   /** 返回技能管理页完整快照 */
@@ -1865,7 +1884,7 @@ export class LocalSkillCatalog {
         engineMap[engine] = { counts: { total: 0, enabled: 0, disabled: 0, errors: 0, shadowed: 0 } };
         continue;
       }
-      const { skills, diagnostics } = this.collectEngineSkills(engine, selectedProject, params.worktree);
+      const { skills, diagnostics, version } = this.collectEngineSkills(engine, selectedProject, params.worktree);
       allSkills.push(...skills);
       allDiagnostics.push(...diagnostics);
       const cacheEntry = engine === 'codex' ? this.cache.codex : engine === 'claude-code' ? this.cache.claude : this.cache.agy;
@@ -1876,6 +1895,7 @@ export class LocalSkillCatalog {
         ...(cacheEntry?.probedAt ? { probedAt: cacheEntry.probedAt } : {}),
         ...(this.inflight.has(engine) ? { refreshing: true } : {}),
         ...(cacheEntry?.error ? { error: cacheEntry.error } : {}),
+        skillVersion: version,
         counts: {
           total: skills.length,
           enabled: enabledCount,

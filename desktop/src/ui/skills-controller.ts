@@ -2,7 +2,7 @@
  * 驾驶舱「技能管理」控制器：隔离状态机、请求竞态保护、renderKey 记忆化与安全链接/Finder 打开。
  */
 import type { CoreClient } from '../api.js';
-import type { SkillEngine } from '../cockpit.js';
+import { skillsSnapshotVersionKey, type CockpitSkillsSnapshot, type SkillEngine } from '../cockpit.js';
 import type { NativeOpener } from '../native-open.js';
 import {
   renderSkillsWorkspaceHtml,
@@ -46,11 +46,37 @@ export class SkillsController {
   private requestSeq = 0;
   private contentRequestSeq = 0;
   private renderKey = '';
+  /** 驾驶舱轮询报告的最新技能目录版本键（旧核心不报告时为 undefined，此时不自动重拉） */
+  private latestVersionKey?: string;
+  /** 当前快照对应的技能目录版本键 */
+  private snapshotVersionKey?: string;
+  /** 是否有快照请求在途：静默重拉不与在途请求抢跑，在途请求结束后再按需补拉 */
+  private snapshotInFlight = false;
 
   constructor(private readonly host: SkillsControllerHost) {}
 
   diagnosticCount(): number {
     return this.state.snapshot?.diagnostics.length ?? 0;
+  }
+
+  /** 驾驶舱轮询报告技能目录版本：版本变了，技能页开着就静默重拉，没开着等下次打开时再拉 */
+  syncCatalogVersion(key: string | undefined): void {
+    if (key === this.latestVersionKey) return;
+    this.latestVersionKey = key;
+    if (!this.snapshotInFlight && this.isSnapshotStale() && this.host.isActiveView()) {
+      void this.loadSnapshot(false, undefined, undefined, { silent: true });
+    }
+  }
+
+  /** 当前快照是否落后于核心报告的目录版本；旧核心不报告版本时一律视为未过期，保持原有行为 */
+  private isSnapshotStale(): boolean {
+    return Boolean(this.state.snapshot) && this.latestVersionKey !== undefined && this.snapshotVersionKey !== this.latestVersionKey;
+  }
+
+  /** 快照对应的目录版本键：看的是驾驶舱项目时直接取快照自带的版本（与轮询同口径），否则取发起请求时已知的最新版本 */
+  private snapshotKeyOf(snap: CockpitSkillsSnapshot, fallback: string | undefined): string | undefined {
+    const own = snap.selectedProjectId && snap.selectedProjectId === this.host.defaultProjectId() ? skillsSnapshotVersionKey(snap) : undefined;
+    return own ?? fallback;
   }
 
   open(tab?: SkillsViewTab, focusSkillName?: string, focusSkillId?: string): void {
@@ -69,6 +95,10 @@ export class SkillsController {
         void this.selectSkill(targetId);
       } else if (!this.state.selectedSkillId && this.state.snapshot.skills.length) {
         void this.selectSkill(this.state.snapshot.skills[0].id);
+      }
+      // 离开期间目录版本变了：先显示旧列表，后台静默重拉；要聚焦的技能旧列表里没有时交给重拉后再选
+      if (!this.snapshotInFlight && this.isSnapshotStale()) {
+        void this.loadSnapshot(false, targetId ? undefined : focusSkillName, targetId ? undefined : focusSkillId, { silent: true });
       }
     }
   }
@@ -141,6 +171,7 @@ export class SkillsController {
       this.state.content?.truncated,
       snap?.selectedProjectId,
       snap?.diagnostics.length,
+      snap ? skillsSnapshotVersionKey(snap) : undefined,
       snap?.skills.map(s => [s.id, s.enabled, s.hiddenInMenu, s.shadowedBy?.id, s.loadError]),
     ]);
   }
@@ -183,20 +214,34 @@ export class SkillsController {
     }
   }
 
-  async loadSnapshot(forceRefresh: boolean, focusSkillName?: string, focusSkillId?: string): Promise<void> {
+  /**
+   * 拉取技能页快照。silent 用于目录版本变化后的后台重拉：不显示「加载中」、失败不提示（保留旧列表）、
+   * 只在选中的技能消失时改选；内容没变时 renderKey 相同，不重建 DOM。
+   */
+  async loadSnapshot(forceRefresh: boolean, focusSkillName?: string, focusSkillId?: string, options: { silent?: boolean } = {}): Promise<void> {
     if (typeof this.host.client.cockpitSkills !== 'function') return;
     const reqSeq = ++this.requestSeq;
-    this.state.loading = !forceRefresh;
-    this.state.refreshing = forceRefresh;
-    this.state.error = '';
-    if (forceRefresh) this.state.notice = '';
-    this.render();
+    const silent = Boolean(options.silent) && !forceRefresh;
+    // 发起请求时已知的最新目录版本：返回的快照至少与它一样新
+    const versionKey = this.latestVersionKey;
+    let loaded = false;
+    this.snapshotInFlight = true;
+    if (!silent) {
+      this.state.loading = !forceRefresh;
+      this.state.refreshing = forceRefresh;
+      this.state.error = '';
+      if (forceRefresh) this.state.notice = '';
+      this.render();
+    }
     try {
       const snap = forceRefresh && typeof this.host.client.refreshCockpitSkills === 'function'
         ? await this.host.client.refreshCockpitSkills(undefined, this.state.projectId)
         : await this.host.client.cockpitSkills(this.state.projectId);
       if (reqSeq !== this.requestSeq || this.host.signal.aborted) return;
       this.state.snapshot = snap;
+      this.snapshotVersionKey = this.snapshotKeyOf(snap, versionKey);
+      loaded = true;
+      if (silent) this.state.error = '';
       if (!this.state.projectId && snap.selectedProjectId) {
         this.state.projectId = snap.selectedProjectId;
       }
@@ -208,7 +253,8 @@ export class SkillsController {
         ?? (this.state.selectedSkillId && snap.skills.some(s => s.id === this.state.selectedSkillId)
           ? this.state.selectedSkillId
           : snap.skills[0]?.id);
-      if (nextSkillId && (nextSkillId !== this.state.selectedSkillId || !this.state.content)) {
+      // 静默重拉只在选中项变化时改选，不重复加载正在看的文件
+      if (nextSkillId && (nextSkillId !== this.state.selectedSkillId || (!silent && !this.state.content))) {
         this.state.loading = false;
         this.state.refreshing = false;
         this.host.onStateChanged();
@@ -218,13 +264,18 @@ export class SkillsController {
       }
     } catch (error) {
       if (reqSeq !== this.requestSeq || this.host.signal.aborted) return;
-      this.state.error = `加载技能目录失败：${(error as Error).message}`;
+      if (!silent) this.state.error = `加载技能目录失败：${(error as Error).message}`;
     } finally {
       if (reqSeq === this.requestSeq && !this.host.signal.aborted) {
+        this.snapshotInFlight = false;
         this.state.loading = false;
         this.state.refreshing = false;
         this.host.onStateChanged();
         this.render();
+        // 请求期间目录版本又变了：技能页还开着就再静默拉一次（只在成功后补拉、失败不重试，补拉次数不超过版本变化次数）
+        if (loaded && this.latestVersionKey !== versionKey && this.isSnapshotStale() && this.host.isActiveView()) {
+          void this.loadSnapshot(false, undefined, undefined, { silent: true });
+        }
       }
     }
   }
@@ -321,7 +372,10 @@ export class SkillsController {
       this.host.onInvalidateSlash();
       if (typeof this.host.client.cockpitSkills === 'function') {
         const snap = await this.host.client.cockpitSkills(this.state.projectId);
-        if (!this.host.signal.aborted) this.state.snapshot = snap;
+        if (!this.host.signal.aborted) {
+          this.state.snapshot = snap;
+          this.snapshotVersionKey = this.snapshotKeyOf(snap, this.snapshotVersionKey);
+        }
       }
     } catch (error) {
       if (!this.host.signal.aborted) {

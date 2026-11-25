@@ -697,6 +697,7 @@ const SkillEngineSummarySchema = z.object({
   probedAt: z.string().optional(),
   refreshing: z.boolean().optional(),
   error: z.string().optional(),
+  skillVersion: z.string().optional().describe('技能目录内容版本，与 /api/v1/cockpit 引擎状态的 skillVersion 同口径'),
   counts: z.object({
     total: z.number().int().min(0),
     enabled: z.number().int().min(0),
@@ -794,6 +795,7 @@ export const CockpitEngineStatusSchema = z.object({
   modelCount: z.number().int().min(0),
   skillCount: z.number().int().min(0).optional(),
   skillErrorCount: z.number().int().min(0).optional(),
+  skillVersion: z.string().optional().describe('技能目录内容版本：技能增删、描述、启用 / 隐藏等变化时改变，不随探测时间变化；桌面端据此按需重拉技能页与 `/` 浮层'),
   lastRuntimeAlert: z.object({
     code: z.enum(['auth_expired', 'rate_limited', 'quota_exceeded', 'provider_error']),
     summary: z.string(),

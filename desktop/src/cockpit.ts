@@ -52,6 +52,8 @@ export interface SkillEngineSummary {
   probedAt?: string;
   refreshing?: boolean;
   error?: string;
+  /** 技能目录内容版本（与引擎状态的 skillVersion 同口径）；旧核心不返回 */
+  skillVersion?: string;
   counts: { total: number; enabled: number; disabled: number; errors: number; shadowed: number };
 }
 export interface CockpitSkillsSnapshot {
@@ -150,6 +152,8 @@ export interface CockpitEngineStatus {
   modelCount: number;
   skillCount?: number;
   skillErrorCount?: number;
+  /** 技能目录内容版本：内容变化时改变，不随探测时间变化；旧核心不返回 */
+  skillVersion?: string;
   lastRuntimeAlert?: CockpitEngineAlert;
   probedAt?: string;
   refreshing?: boolean;
@@ -325,6 +329,22 @@ export function formatEngineSummaryLine(status?: CockpitEngineStatus): string {
   }
   if (status.modelCount > 0) return `${base}（${status.modelCount} 个模型）`;
   return base;
+}
+
+/** 各引擎技能目录版本拼成的键（按引擎排序）；一个版本都没有（旧核心）时返回 undefined */
+function versionKey(entries: ReadonlyArray<readonly [string, string | undefined]>): string | undefined {
+  const parts = entries.filter(([, version]) => version).map(([engine, version]) => `${engine}:${version}`).sort();
+  return parts.length ? parts.join('|') : undefined;
+}
+
+/** 驾驶舱轮询带回的技能目录版本键：变化即说明技能页与 `/` 浮层的缓存过期 */
+export function skillCatalogVersionKey(engines?: readonly CockpitEngineStatus[]): string | undefined {
+  return versionKey((engines ?? []).map(status => [status.engine, status.skillVersion] as const));
+}
+
+/** 技能页快照自带的目录版本键，与 skillCatalogVersionKey 同口径（同一项目下可直接比较） */
+export function skillsSnapshotVersionKey(snapshot: CockpitSkillsSnapshot): string | undefined {
+  return versionKey(Object.entries(snapshot.engines).map(([engine, summary]) => [engine, summary?.skillVersion] as const));
 }
 
 const SESSION_MODEL_PATTERN = /^[^\s\x00-\x1f\x7f]{1,160}$/;
