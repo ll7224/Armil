@@ -6,6 +6,7 @@ import { spawn } from 'node:child_process';
 import { existsSync, mkdirSync, readFileSync, renameSync, statSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { dirname, join } from 'node:path';
+import { resolveCodexCommand } from './codex-bin.js';
 
 export type SessionModelEngine = 'claude-code' | 'codex' | 'agy';
 export type SessionModelOptionSource = 'default' | 'config' | 'cli' | 'builtin';
@@ -1350,7 +1351,7 @@ export class LocalModelCatalog {
             ]);
           }
           if (engine === 'claude-code') return probeClaudeInitialize(this.options.claudeCommand ?? ['claude'], env, timeoutMs);
-          if (engine === 'codex') return probeCodexStatusAndModels(this.options.codexCommand ?? ['codex', 'app-server'], env, timeoutMs);
+          if (engine === 'codex') return probeCodexStatusAndModels(resolveCodexCommand(this.options.codexCommand, env), env, timeoutMs);
           if (engine === 'agy') return probeAgyStatusAndModels(this.options.agyCommand ?? ['agy', 'acp'], env, timeoutMs);
           return undefined;
         };

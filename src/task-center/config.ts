@@ -12,6 +12,7 @@ import { z } from 'zod';
 import { managedGitlabTokenEnv, managedKeyEnv, mergeSetupOverlay, readSetupOverlay } from './setup-overrides.js';
 import { COCKPIT_PERMISSION_MODES, normalizePermissionMode, permissionModesForEngine } from './permission.js';
 import { SESSION_MODEL_PATTERN } from './session-model.js';
+import { resolveDefaultCodexCommand } from './codex-bin.js';
 
 /** 模型厂商标识：决定代理使用哪种协议（Anthropic Messages / OpenAI Responses / Gemini generateContent）转发与计量 */
 export const MODEL_PROVIDERS = ['anthropic', 'openai', 'google'] as const;
@@ -294,6 +295,10 @@ function defaultAgyCommand(): string[] {
   return existsSync(magpie[0]) ? magpie : ['agy', 'acp'];
 }
 
+function defaultCodexCommand(): string[] {
+  return resolveDefaultCodexCommand();
+}
+
 /** 只能由 direct 引擎执行的能力：这些阶段不需要、也不允许启动能改代码的 CLI */
 export const DIRECT_ONLY_CAPABILITIES = new Set(['classify', 'score', 'coordinate']);
 
@@ -437,7 +442,7 @@ const TaskCenterConfigSchema = z.object({
     projectId: z.string().min(1).optional(),
     worktreeDir: z.string().min(1).default(join(homedir(), '.agent-os', 'worktrees')),
     claudeCommand: z.array(z.string().min(1)).min(1).default(['claude']),
-    codexCommand: z.array(z.string().min(1)).min(1).default(['codex', 'app-server']),
+    codexCommand: z.array(z.string().min(1)).min(1).default(defaultCodexCommand),
     /** agy ACP 的本机启动命令；有 Magpie 时可以显式配置为其包装命令。 */
     agyCommand: z.array(z.string().min(1)).min(1).default(defaultAgyCommand),
   }).default({}),

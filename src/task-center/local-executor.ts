@@ -15,6 +15,7 @@ import { isShutdown, stagePrompt, type InterruptedAttempt, type StageExecution, 
 import { approvalDetail, AttemptInbox, claudeApprovalLine, claudeApprovalRequest, CLAUDE_EFFORT_ID_PREFIX, CLAUDE_MODEL_ID_PREFIX, claudeEffortLine, claudeEffortResponse, claudeInitializeCommands, claudeInitializeModels, claudeInitModel, claudeInitSkillsAndCommands, claudeInterruptLine, claudeModelLine, claudeModelResponse, claudeModeLine, claudeSessionExists, claudeSessionPath, claudeSessionProcesses, claudeUserLine, type ApprovalView, type InboxEntry } from './live-input.js';
 import { agyAcpModeForPermission, agyApprovalLine, agyCancelLine, agyConfigOptionLine, AgyDriver, agyModeLine, agyPermissionRequest, agyPromptLine, agyTranscriptLastStep, agyTranscriptPath, createAgyReplayParser, parseAgyTranscriptRounds } from './agy-live.js';
 import { codexCompact, CodexDriver, codexApprovalLine, codexHandshake, codexInterrupt, codexSendText, codexServerRequest, codexSessionFiles, codexStartReview, codexTurnSettings, readCodexState, saveCodexPrompt, type CodexSkillInput } from './codex-live.js';
+import { resolveCodexCommand } from './codex-bin.js';
 import { parseCodexRolloutRounds, parseCodexSessionRounds } from './codex-session.js';
 import { buildSessionSystemEvents, createClaudeReplayParser, inputAttachments, parseClaudeProjectRounds, SESSION_STATUS_PROMPT, syncRoundInputDelivery, type IncrementalReplayParser, type SessionInput, type SessionRound, type SessionState, type SessionSystemEvent } from './session.js';
 import { coerceStoredPermissionMode, defaultPermissionModeForEngine, normalizePermissionMode, type AgyPermissionMode, type CockpitPermissionMode } from './permission.js';
@@ -592,8 +593,9 @@ export class LocalStageExecutor implements StageExecutor {
         ...(requestedModel !== 'default' ? { model: requestedModel } : {}),
         ...(previousSessionId ? { resume: previousSessionId } : {}) });
     }
+    const resolveEnv = this.options.env ? { ...process.env, ...this.options.env } : process.env;
     const command = agent.engine === 'agy' ? this.options.agyCommand ?? ['agy', 'acp'] : agent.engine === 'codex'
-      ? this.options.codexCommand ?? ['codex', 'app-server'] : this.options.command ?? ['claude'];
+      ? resolveCodexCommand(this.options.codexCommand, resolveEnv) : this.options.command ?? ['claude'];
     const authMethod = this.options.env?.GEMINI_API_KEY || process.env.GEMINI_API_KEY || command.some(part => /magpie/i.test(part)) ? 'gemini-api-key' : 'oauth-personal';
     const agyDriver = agent.engine === 'agy' ? new AgyDriver(inbox, dir, { cwd: worktree, permissionMode: permissionMode as AgyPermissionMode,
       ...(requestedModel !== 'default' ? { requestedModel } : {}),
