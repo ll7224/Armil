@@ -104,7 +104,8 @@ macOS 接回前会检查按 session id 命名的 agy conversation SQLite DB；`l
 
 - 名称：**偃师**，副标题 **Agent OS**（可组合为「偃师 · Agent OS」）。旧名「Agent OS 指挥台」改为偃师。
 - 名字取自《列子·汤问》偃师造倡者的故事。
-- 目前没有 Logo、配色或字体上的既定要求。
+- 应用图标「瞬目」：倡者的脸，取「瞬其目而招王之左右侍妾」，只有三笔——点了睛的青眼、眨着的眼、额上一点红钿，不画嘴；源文件在 `desktop/src-tauri/icons/source/`。
+- 除图标外，目前没有 Logo、配色或字体上的既定要求。
 
 ## Evidence on Hand
 

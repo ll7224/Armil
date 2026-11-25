@@ -1,0 +1,29 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024">
+  <!--
+    偃师的应用图标「瞬目」的深色外观：一块黑漆，五官同 icon.svg，颜色换成 desktop/DESIGN.md 的夜间色
+    （ink-night #f0f1f3、stop-night #ff7866、run-night #6eb2ff）。
+    现在的 .icns 只有一种外观，这份留给以后用 Icon Composer 做 Liquid Glass 分层时的深色外观。
+  -->
+  <defs>
+    <!-- 漆面：按整块画布取渐变，左上受光 -->
+    <radialGradient id="face" gradientUnits="userSpaceOnUse" cx="348.16" cy="225.28" r="1044.48">
+      <stop offset="0" stop-color="#303238"/>
+      <stop offset="1" stop-color="#111215"/>
+    </radialGradient>
+    <radialGradient id="bead" cx="0.36" cy="0.3" r="0.8">
+      <stop offset="0" stop-color="#b4d8ff"/>
+      <stop offset="0.55" stop-color="#6eb2ff"/>
+      <stop offset="1" stop-color="#4a8fe0"/>
+    </radialGradient>
+    <filter id="shadow" x="-20%" y="-20%" width="140%" height="140%">
+      <feDropShadow dx="0" dy="12" stdDeviation="14" flood-color="#000000" flood-opacity="0.45"/>
+    </filter>
+  </defs>
+  <path d="M383.41 100H640.59C722.19 100 763 100 806.92 113.89C854.88 131.34 892.66 169.12 910.11 217.08C924 261 924 301.81 924 383.41V640.59C924 722.19 924 763 910.11 806.92C892.66 854.88 854.88 892.66 806.92 910.11C763 924 722.19 924 640.59 924H383.41C301.81 924 261 924 217.08 910.11C169.12 892.66 131.34 854.88 113.89 806.92C100 763 100 722.19 100 640.59V383.41C100 301.81 100 261 113.89 217.08C131.34 169.12 169.12 131.34 217.08 113.89C261 100 301.81 100 383.41 100Z" fill="url(#face)" filter="url(#shadow)"/>
+  <circle cx="382" cy="556" r="70" fill="url(#bead)"/>
+  <circle cx="404.4" cy="532.2" r="16.8" fill="#ffffff"/>
+  <circle cx="361" cy="581.2" r="7" fill="#ffffff" fill-opacity="0.85"/>
+  <path d="M576 568Q656 452 736 568" fill="none" stroke="#f0f1f3" stroke-width="46" stroke-linecap="round"/>
+  <path d="M512 274Q518.12 324.84 546 336Q518.12 347.16 512 398Q505.88 347.16 478 336Q505.88 324.84 512 274Z" fill="#ff7866"/>
+  <path d="M383.41 100H640.59C722.19 100 763 100 806.92 113.89C854.88 131.34 892.66 169.12 910.11 217.08C924 261 924 301.81 924 383.41V640.59C924 722.19 924 763 910.11 806.92C892.66 854.88 854.88 892.66 806.92 910.11C763 924 722.19 924 640.59 924H383.41C301.81 924 261 924 217.08 910.11C169.12 892.66 131.34 854.88 113.89 806.92C100 763 100 722.19 100 640.59V383.41C100 301.81 100 261 113.89 217.08C131.34 169.12 169.12 131.34 217.08 113.89C261 100 301.81 100 383.41 100Z" fill="none" stroke="#ffffff" stroke-opacity="0.08" stroke-width="3"/>
+</svg>
