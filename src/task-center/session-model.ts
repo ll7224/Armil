@@ -787,6 +787,21 @@ function deriveCodexRoute(params: {
   };
 }
 
+function cleanupProbeChild(child: ReturnType<typeof spawn>): void {
+  try { child.stdin?.end(); } catch {}
+  try { child.stdout?.destroy(); } catch {}
+  try { child.kill('SIGTERM'); } catch {}
+  if (child.exitCode === null && child.signalCode === null) {
+    const force = setTimeout(() => {
+      if (child.exitCode === null && child.signalCode === null) {
+        try { child.kill('SIGKILL'); } catch {}
+      }
+    }, 1_500);
+    force.unref?.();
+  }
+  try { child.unref(); } catch {}
+}
+
 async function probeClaudeInitialize(command: string[], env: NodeJS.ProcessEnv, timeoutMs: number): Promise<CatalogEngineEntry | undefined> {
   return new Promise(resolve => {
     const [bin, ...baseArgs] = command;
@@ -800,8 +815,7 @@ async function probeClaudeInitialize(command: string[], env: NodeJS.ProcessEnv, 
       if (settled) return;
       settled = true;
       clearTimeout(timer);
-      try { child.stdin?.end(); } catch {}
-      try { child.kill('SIGTERM'); } catch {}
+      cleanupProbeChild(child);
       resolve(entry);
     };
     let child: ReturnType<typeof spawn>;
@@ -811,7 +825,9 @@ async function probeClaudeInitialize(command: string[], env: NodeJS.ProcessEnv, 
         '--strict-mcp-config', '--mcp-config', '{"mcpServers":{}}',
       ], { env: childEnv, stdio: ['pipe', 'pipe', 'ignore'] });
     } catch { resolve(undefined); return; }
+    child.stdin?.on('error', () => {});
     const timer = setTimeout(() => finish(undefined), timeoutMs);
+    timer.unref?.();
     child.once('error', () => finish(undefined));
     child.once('close', () => finish(undefined));
     child.stdout?.on('data', bytes => {
@@ -903,8 +919,7 @@ async function probeCodexStatusAndModels(command: string[], env: NodeJS.ProcessE
       if (settled) return;
       settled = true;
       clearTimeout(timer);
-      try { child.stdin?.end(); } catch {}
-      try { child.kill('SIGTERM'); } catch {}
+      cleanupProbeChild(child);
       resolve(entry);
     };
     const maybeDone = () => {
@@ -915,7 +930,9 @@ async function probeCodexStatusAndModels(command: string[], env: NodeJS.ProcessE
     try {
       child = spawn(bin, baseArgs, { env: childEnv, stdio: ['pipe', 'pipe', 'ignore'] });
     } catch { resolve(undefined); return; }
+    child.stdin?.on('error', () => {});
     const timer = setTimeout(() => finish(buildEntry()), timeoutMs);
+    timer.unref?.();
     child.once('error', () => finish(buildEntry()));
     child.once('close', () => finish(buildEntry()));
     child.stdout?.on('data', bytes => {
@@ -974,7 +991,7 @@ async function probeAgyModelsCli(command: string[], env: NodeJS.ProcessEnv, time
       if (settled) return;
       settled = true;
       clearTimeout(timer);
-      try { child.kill('SIGTERM'); } catch {}
+      cleanupProbeChild(child);
       resolve(parsed);
     };
     let child: ReturnType<typeof spawn>;
@@ -982,6 +999,7 @@ async function probeAgyModelsCli(command: string[], env: NodeJS.ProcessEnv, time
       child = spawn(base.bin, [...base.prefixArgs, 'models'], { env: { ...process.env, ...env }, stdio: ['ignore', 'pipe', 'ignore'] });
     } catch { resolve(undefined); return; }
     const timer = setTimeout(() => finish(undefined), timeoutMs);
+    timer.unref?.();
     child.once('error', () => finish(undefined));
     child.stdout?.on('data', bytes => { out += String(bytes); });
     child.once('close', code => {
@@ -1005,15 +1023,16 @@ async function probeAgyAcpAuth(command: string[], env: NodeJS.ProcessEnv, timeou
       if (settled) return;
       settled = true;
       clearTimeout(timer);
-      try { child.stdin?.end(); } catch {}
-      try { child.kill('SIGTERM'); } catch {}
+      cleanupProbeChild(child);
       resolve(result);
     };
     let child: ReturnType<typeof spawn>;
     try {
       child = spawn(bin, args, { env: { ...process.env, ...env }, stdio: ['pipe', 'pipe', 'ignore'] });
     } catch { resolve(undefined); return; }
+    child.stdin?.on('error', () => {});
     const timer = setTimeout(() => finish(version ? { version } : undefined), timeoutMs);
+    timer.unref?.();
     child.once('error', () => finish(version ? { version } : undefined));
     child.once('close', () => finish(version ? { version } : undefined));
     child.stdout?.on('data', bytes => {

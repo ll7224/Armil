@@ -13,11 +13,11 @@ import { processAlive, processStartedAt } from '../core/process-identity.js';
 import { stageLogPath } from './docker-executor.js';
 import { isShutdown, stagePrompt, type InterruptedAttempt, type StageExecution, type StageExecutor, type StageResult } from './executor.js';
 import { approvalDetail, AttemptInbox, claudeApprovalLine, claudeApprovalRequest, CLAUDE_EFFORT_ID_PREFIX, CLAUDE_MODEL_ID_PREFIX, claudeEffortLine, claudeEffortResponse, claudeInitializeCommands, claudeInitializeModels, claudeInitModel, claudeInitSkillsAndCommands, claudeInterruptLine, claudeModelLine, claudeModelResponse, claudeModeLine, claudeSessionExists, claudeSessionPath, claudeSessionProcesses, claudeUserLine, type ApprovalView, type InboxEntry } from './live-input.js';
-import { agyAcpModeForPermission, agyApprovalLine, agyCancelLine, agyConfigOptionLine, AgyDriver, agyModeLine, agyPermissionRequest, agyPromptLine, agyTranscriptLastStep, agyTranscriptPath, createAgyReplayParser, parseAgyTranscriptRounds } from './agy-live.js';
+import { agyAcpModeForPermission, agyApprovalLine, agyCancelLine, agyConfigOptionLine, AgyDriver, agyModeLine, agyPermissionRequest, agyPromptLine, agyTranscriptLastStep, agyTranscriptPath, createAgyReplayParser, parseAgyTranscriptContextUsage, parseAgyTranscriptRounds } from './agy-live.js';
 import { codexCompact, CodexDriver, codexApprovalLine, codexHandshake, codexInterrupt, codexSendText, codexServerRequest, codexSessionFiles, codexStartReview, codexTurnSettings, readCodexState, saveCodexPrompt, type CodexSkillInput } from './codex-live.js';
 import { resolveCodexCommand } from './codex-bin.js';
-import { parseCodexRolloutRounds, parseCodexSessionRounds } from './codex-session.js';
-import { buildSessionSystemEvents, createClaudeReplayParser, inputAttachments, parseClaudeProjectRounds, SESSION_STATUS_PROMPT, syncRoundInputDelivery, type IncrementalReplayParser, type SessionInput, type SessionRound, type SessionState, type SessionSystemEvent } from './session.js';
+import { parseCodexRolloutContextUsage, parseCodexRolloutRounds, parseCodexSessionRounds } from './codex-session.js';
+import { buildSessionSystemEvents, createClaudeReplayParser, inputAttachments, mergeSessionContextUsage, parseClaudeProjectContextUsage, parseClaudeProjectRounds, SESSION_STATUS_PROMPT, syncRoundInputDelivery, type IncrementalReplayParser, type SessionContextUsage, type SessionInput, type SessionRound, type SessionState, type SessionSystemEvent } from './session.js';
 import { coerceStoredPermissionMode, defaultPermissionModeForEngine, normalizePermissionMode, type AgyPermissionMode, type CockpitPermissionMode } from './permission.js';
 import { normalizeRequestedEffort, normalizeRequestedModel, validateSessionEffort, validateSessionModel, type LocalModelCatalog, type SessionModelOption } from './session-model.js';
 import type { LocalSkillCatalog, RuntimeCommandInfo, SkillRef } from './session-skills.js';
@@ -238,6 +238,7 @@ interface AttemptReplayCache {
   parsedOffset: number;
   stableRounds: SessionRound[];
   tailRounds: SessionRound[];
+  contextUsage?: SessionContextUsage;
   headSample: string;
   boundarySample: string;
   parser?: IncrementalReplayParser;
@@ -250,6 +251,7 @@ interface LocalCockpitSession {
   rounds: SessionRound[];
   systemEvents?: SessionSystemEvent[];
   pendingInputs: SessionInput[];
+  contextUsage?: SessionContextUsage;
   handoffReady: { available: boolean; round?: number; reason?: string };
   sessionId?: string;
   worktree?: string;
@@ -352,19 +354,20 @@ export class LocalStageExecutor implements StageExecutor {
     };
   }
 
-  private replayTailWithTrailing(parser: IncrementalReplayParser, trailing: string, entries: InboxEntry[], acked: number): SessionRound[] {
-    if (!trailing.trim()) return parser.tailRounds(entries, acked);
+  private replayTailWithTrailing(parser: IncrementalReplayParser, trailing: string, entries: InboxEntry[], acked: number): { rounds: SessionRound[]; contextUsage?: SessionContextUsage } {
+    if (!trailing.trim()) return { rounds: parser.tailRounds(entries, acked), ...(parser.contextUsage ? { contextUsage: parser.contextUsage } : {}) };
     const preview = parser.clone();
     preview.feedLines([trailing], entries, acked);
     const extraStable = syncRoundInputDelivery(preview.stableRounds.slice(parser.stableRounds.length), entries, acked);
-    return [...extraStable, ...preview.tailRounds(entries, acked)];
+    const usage = preview.contextUsage ?? parser.contextUsage;
+    return { rounds: [...extraStable, ...preview.tailRounds(entries, acked)], ...(usage ? { contextUsage: usage } : {}) };
   }
 
   private inputEntries(entries: InboxEntry[]): InboxEntry[] {
     return entries.filter(entry => entry.kind === 'prompt' || !entry.kind);
   }
 
-  private replayAttempt(item: { attempt: number; dir: string; record: LocalRecord }, stage: StageTask, entries: InboxEntry[], acked: number): { rounds: SessionRound[]; pendingInputs: SessionInput[] } {
+  private replayAttempt(item: { attempt: number; dir: string; record: LocalRecord }, stage: StageTask, entries: InboxEntry[], acked: number): { rounds: SessionRound[]; pendingInputs: SessionInput[]; contextUsage?: SessionContextUsage } {
     const engine = item.record.engine;
     const path = stageLogPath(this.options.dataDir, stage.id, item.attempt);
     const key = item.dir;
@@ -384,7 +387,7 @@ export class LocalStageExecutor implements StageExecutor {
       if (engine === 'codex') {
         const replay = parseCodexSessionRounds(fullLog, entries, acked, undefined);
         return { engine, archiveVersion, inode: stat ? String(stat.ino) : '-', size, tailOffset: 0, parsedOffset: 0,
-          stableRounds: [], tailRounds: replay.rounds, headSample: samples.head, boundarySample: samples.boundary };
+          stableRounds: [], tailRounds: replay.rounds, ...(replay.contextUsage ? { contextUsage: replay.contextUsage } : {}), headSample: samples.head, boundarySample: samples.boundary };
       }
       const parser = engine === 'agy' ? createAgyReplayParser() : createClaudeReplayParser();
       let parsedOffset = 0;
@@ -397,11 +400,13 @@ export class LocalStageExecutor implements StageExecutor {
       } else if (fullLog) {
         parser.feedLines(fullLog.split('\n'), entries, acked);
       }
+      const tail = this.replayTailWithTrailing(parser, trailing, entries, acked);
       return {
         engine, archiveVersion, inode: stat ? String(stat.ino) : '-', size,
         tailOffset: parser.stableOffset, parsedOffset,
         stableRounds: [...syncRoundInputDelivery(parser.stableRounds, entries, acked)],
-        tailRounds: this.replayTailWithTrailing(parser, trailing, entries, acked),
+        tailRounds: tail.rounds,
+        ...(tail.contextUsage ? { contextUsage: tail.contextUsage } : {}),
         headSample: samples.head, boundarySample: samples.boundary,
         parser, seenEntries: entries.map(entry => ({ ...entry })),
       };
@@ -423,9 +428,11 @@ export class LocalStageExecutor implements StageExecutor {
         cache = buildFull();
         this.attemptReplayCache.set(key, cache);
       } else {
+        const tail = this.replayTailWithTrailing(cache.parser, trailing, entries, acked);
         cache.stableRounds = [...syncRoundInputDelivery(cache.parser.stableRounds, entries, acked)];
         cache.tailOffset = cache.parser.stableOffset;
-        cache.tailRounds = this.replayTailWithTrailing(cache.parser, trailing, entries, acked);
+        cache.tailRounds = tail.rounds;
+        cache.contextUsage = tail.contextUsage;
         cache.size = size;
         cache.headSample = samples.head;
         cache.boundarySample = samples.boundary;
@@ -441,7 +448,7 @@ export class LocalStageExecutor implements StageExecutor {
     const pendingInputs = this.inputEntries(entries).filter(entry => !used.has(entry.seq)).map(entry => ({
       seq: entry.seq, text: entry.text ?? '', at: entry.at, delivered: (entry as InboxEntry & { delivered?: boolean }).delivered ?? entry.seq <= acked, ...inputAttachments(entry),
     }));
-    return { rounds, pendingInputs };
+    return { rounds, pendingInputs, ...(cache.contextUsage ? { contextUsage: cache.contextUsage } : {}) };
   }
   private processState(pid: number | undefined, identity: string | undefined): ProcessState {
     if (!pid || !processAlive(pid)) return 'dead';
@@ -638,7 +645,13 @@ export class LocalStageExecutor implements StageExecutor {
       await new Promise<void>((resolve, reject) => { relayProcess.once('spawn', resolve); relayProcess.once('error', reject); });
       record.relayPid = relayProcess.pid;
       record.relayIdentity = processStartedAt(relayProcess.pid!);
-      if (!record.relayIdentity) throw new Error('无法核实新 relay 的进程启动标识，已拒绝进入不可安全接回的会话');
+      if (!record.relayIdentity) {
+        if (relayProcess.pid) {
+          try { process.kill(-relayProcess.pid, 'SIGTERM'); } catch { try { relayProcess.kill('SIGTERM'); } catch {} }
+        }
+        relayProcess.unref();
+        throw new Error('无法核实新 relay 的进程启动标识，已拒绝进入不可安全接回的会话');
+      }
       writeJson(join(dir, 'local.json'), record);
       relayProcess.unref();
     } finally { closeSync(stdout); closeSync(stderr); }
@@ -1035,6 +1048,7 @@ export class LocalStageExecutor implements StageExecutor {
     const orderedRounds: SessionRound[] = [];
     const orderedSystemEvents: SessionSystemEvent[] = [];
     let pendingInputs: SessionInput[] = [];
+    let contextUsage: SessionContextUsage | undefined;
     for (const item of chain) {
       const attemptInbox = new AttemptInbox(item.dir);
       const attemptAcked = attemptInbox.acked();
@@ -1051,13 +1065,21 @@ export class LocalStageExecutor implements StageExecutor {
       const replay = item.record.engine === 'codex'
         ? parseCodexSessionRounds(rawLog, attemptEntries, attemptAcked, rolloutLog)
         : this.replayAttempt(item, stage, attemptEntries, attemptAcked);
+      contextUsage = mergeSessionContextUsage(contextUsage, replay.contextUsage);
       const roundBase = orderedRounds.length;
       const saved = this.ledger(item.dir)?.rounds;
       let index = 0;
       for (const round of replay.rounds) {
         const snapshot = round.state === 'running' ? undefined : saved?.[index++];
+        const derivedDuration = round.durationMs === undefined && snapshot?.at && round.inputs[0]?.at
+          ? (() => {
+              const startMs = Date.parse(round.inputs[0].at);
+              const endMs = Date.parse(snapshot.at);
+              return Number.isFinite(startMs) && Number.isFinite(endMs) ? Math.max(0, endMs - startMs) : undefined;
+            })()
+          : undefined;
         orderedRounds.push(snapshot
-          ? { ...round, diff: { attempt: item.attempt, index, files: snapshot.files.length,
+          ? { ...round, ...(derivedDuration !== undefined ? { durationMs: derivedDuration } : {}), diff: { attempt: item.attempt, index, files: snapshot.files.length,
               additions: snapshot.files.reduce((sum, file) => sum + file.additions, 0), deletions: snapshot.files.reduce((sum, file) => sum + file.deletions, 0),
               ...(snapshot.error ? { error: snapshot.error } : {}) } }
           : round);
@@ -1067,8 +1089,24 @@ export class LocalStageExecutor implements StageExecutor {
           .map(ev => ({ ...ev, id: `a${item.attempt}-${ev.id}`, afterRound: ev.afterRound + roundBase }));
         orderedSystemEvents.push(...events);
       }
-      orderedRounds.push(...this.terminalRounds(chain, item.attempt));
+      const terminal = this.terminalData(chain, item.attempt);
+      orderedRounds.push(...terminal.rounds);
+      contextUsage = mergeSessionContextUsage(contextUsage, terminal.contextUsage);
       if (item.attempt === stage.attempts) pendingInputs = replay.pendingInputs;
+    }
+    if (record?.engine === 'agy') {
+      if (!contextUsage && agyState?.contextUsage) {
+        contextUsage = mergeSessionContextUsage(contextUsage, agyState.contextUsage);
+      }
+      if (!contextUsage) {
+        const agySessionId = record.sessionId ?? agyState?.sessionId;
+        if (agySessionId) {
+          try {
+            const transcript = readFileSync(agyTranscriptPath(this.agyHome(), agySessionId), 'utf8');
+            contextUsage = mergeSessionContextUsage(contextUsage, parseAgyTranscriptContextUsage(transcript));
+          } catch { /* ignore absent transcript */ }
+        }
+      }
     }
     const rounds = orderedRounds.map((round, index) => ({ ...round, number: index + 1 }));
     const last = rounds.at(-1);
@@ -1084,6 +1122,7 @@ export class LocalStageExecutor implements StageExecutor {
     return { stageId: stage.id, attempt: stage.attempts, state, rounds,
       ...(orderedSystemEvents.length ? { systemEvents: orderedSystemEvents } : {}),
       pendingInputs,
+      ...(contextUsage ? { contextUsage } : {}),
       handoffReady: handoffReason ? { available: false, reason: handoffReason } : { available: true, round: last!.number },
       ...(totalFiles ? { changes: { files: totalFiles.length, additions: totalFiles.reduce((sum, file) => sum + file.additions, 0), deletions: totalFiles.reduce((sum, file) => sum + file.deletions, 0) } } : {}),
       ...(record ? { ...((record.sessionId ?? agyState?.sessionId) ? { sessionId: record.sessionId ?? agyState?.sessionId } : {}), worktree: record.worktree, branch: record.branch } : {}),
@@ -1200,6 +1239,7 @@ export class LocalStageExecutor implements StageExecutor {
     requestedEffort?: string; initialEffort?: string; effort?: string; effortConfigId?: string; effortOptions?: string[];
     effortError?: string; effortErrorSeq?: number; effortSettledSeq?: number;
     availableCommands?: RuntimeCommandInfo[];
+    contextUsage?: SessionContextUsage;
     ready?: boolean;
   } | undefined {
     return readJson(join(controlDir, 'agy.json'));
@@ -1230,6 +1270,10 @@ export class LocalStageExecutor implements StageExecutor {
         join(dir, 'inbox'), join(dir, 'approvals'), join(dir, 'handoff-request.json')];
       const rollout = record.engine === 'codex' ? this.codexRolloutPath(record) : undefined;
       if (rollout) paths.push(rollout);
+      if (record.engine === 'agy') {
+        const agySessionId = record.sessionId ?? this.agyState(dir)?.sessionId;
+        if (agySessionId) paths.push(agyTranscriptPath(this.agyHome(), agySessionId));
+      }
       if (record.handedOffAt && record.sessionId) {
         const transcript = record.engine === 'agy' ? agyTranscriptPath(this.agyHome(), record.sessionId)
           : record.engine === 'codex' ? rollout : claudeSessionPath(this.claudeHome(), record.sessionId);
@@ -1343,9 +1387,10 @@ export class LocalStageExecutor implements StageExecutor {
     return `cd '${record.worktree.replaceAll("'", "'\\''")}' && ${command}`;
   }
 
-  private terminalRounds(chain: Array<{ attempt: number; dir: string; record: LocalRecord }>, onlyAttempt?: number): SessionRound[] {
+  private terminalData(chain: Array<{ attempt: number; dir: string; record: LocalRecord }>, onlyAttempt?: number): { rounds: SessionRound[]; contextUsage?: SessionContextUsage } {
     const seen = new Set<string>();
     const rounds: SessionRound[] = [];
+    let contextUsage: SessionContextUsage | undefined;
     for (const { attempt, record } of chain) {
       if (onlyAttempt !== undefined && onlyAttempt !== attempt) continue;
       if (!record.handedOffAt || !record.sessionId) continue;
@@ -1360,9 +1405,12 @@ export class LocalStageExecutor implements StageExecutor {
       if (!path) continue;
       let log: string;
       try { log = readFileSync(path, 'utf8'); } catch { continue; }
-      const parsed = record.engine === 'agy' ? parseAgyTranscriptRounds(log, { after: record.handedOffAt, before: next?.startedAt,
-        afterStep: record.handoffTranscriptStep, throughStep: next?.resumedTranscriptStep })
+      const agyRange = { after: record.handedOffAt, before: next?.startedAt, afterStep: record.handoffTranscriptStep, throughStep: next?.resumedTranscriptStep };
+      const parsed = record.engine === 'agy' ? parseAgyTranscriptRounds(log, agyRange)
         : record.engine === 'codex' ? parseCodexRolloutRounds(log, record.handedOffAt, nextCodexState?.acquiredAt ?? next?.startedAt) : parseClaudeProjectRounds(log, record.sessionId, record.handedOffAt, next?.startedAt);
+      const terminalUsage = record.engine === 'agy' ? parseAgyTranscriptContextUsage(log, agyRange)
+        : record.engine === 'codex' ? parseCodexRolloutContextUsage(log, record.handedOffAt, nextCodexState?.acquiredAt ?? next?.startedAt) : parseClaudeProjectContextUsage(log, record.sessionId, record.handedOffAt, next?.startedAt);
+      contextUsage = mergeSessionContextUsage(contextUsage, terminalUsage);
       for (const round of parsed) {
         const input = round.inputs[0];
         const key = record.engine === 'agy' || record.engine === 'codex' ? `${record.sessionId}:${input?.seq}` : `${input?.at ?? ''}\n${input?.text ?? ''}`;
@@ -1370,7 +1418,7 @@ export class LocalStageExecutor implements StageExecutor {
         seen.add(key); rounds.push(round);
       }
     }
-    return rounds;
+    return { rounds, ...(contextUsage ? { contextUsage } : {}) };
   }
 
   private diffPatch(worktree: string, current: LocalRoundDiffSummary, scope: 'total' | 'round', file?: string): LocalRoundDiff {

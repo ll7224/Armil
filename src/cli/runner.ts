@@ -95,12 +95,23 @@ export function runCli(options: RunCliOptions): Promise<CliRunResult> {
     });
     // stdin 模式下把 prompt 写入子进程；否则 prompt 已在命令行参数里，stdin 直接收口。
     if (child.stdin) {
+      child.stdin.on('error', () => {});
       if (useStdin) child.stdin.end(prompt, 'utf8');
       else child.stdin.end();
     }
+    let forceKillTimer: ReturnType<typeof setTimeout> | undefined;
+    const stopChild = () => {
+      killCli(child, 'SIGTERM');
+      if (!forceKillTimer && child.exitCode === null && child.signalCode === null) {
+        forceKillTimer = setTimeout(() => {
+          if (child.exitCode === null && child.signalCode === null) killCli(child, 'SIGKILL');
+        }, 5_000);
+        forceKillTimer.unref?.();
+      }
+    };
     // spawn 的 signal 选项只杀直接子进程（cmd 外壳），Windows 下 claude.exe/codex.exe 会变孤儿；
-    // 额外监听 abort 用 killCli 连进程树一起清。
-    signal?.addEventListener('abort', () => killCli(child), { once: true });
+    // 额外监听 abort 用 stopChild 连进程树一起清，超时未退出时升级 SIGKILL。
+    signal?.addEventListener('abort', stopChild, { once: true });
     const lines = createInterface({ input: child.stdout });
     let observedSessionId = sessionId;
     let observedAnswer: string | undefined;
@@ -122,10 +133,13 @@ export function runCli(options: RunCliOptions): Promise<CliRunResult> {
 
     const timer = setTimeout(() => {
       timedOut = true;
-      killCli(child);
+      stopChild();
     }, timeoutMs);
 
-    const finish = () => clearTimeout(timer);
+    const finish = () => {
+      clearTimeout(timer);
+      if (forceKillTimer) { clearTimeout(forceKillTimer); forceKillTimer = undefined; }
+    };
     const fail = (error: Error) => {
       if (settled) return;
       settled = true;

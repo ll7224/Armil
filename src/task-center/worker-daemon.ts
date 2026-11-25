@@ -119,17 +119,28 @@ export class DockerContainerRunner implements ContainerRunner {
       terminating = this.docker.kill(name).then(() => this.docker.remove(name)).catch(() => undefined);
     };
     signal.addEventListener('abort', onAbort, { once: true });
-    createInterface({ input: proc.stdout }).on('line', text => onLine({ stream: 'stdout', text }));
-    createInterface({ input: proc.stderr }).on('line', text => onLine({ stream: 'stderr', text }));
-    const closed = new Promise<void>(resolve => proc.once('close', () => resolve()));
+    const stdout = createInterface({ input: proc.stdout });
+    const stderr = createInterface({ input: proc.stderr });
+    stdout.on('line', text => onLine({ stream: 'stdout', text }));
+    stderr.on('line', text => onLine({ stream: 'stderr', text }));
+    let followError: Error | undefined;
+    const closed = new Promise<void>(resolve => {
+      let done = false;
+      const settle = () => { if (!done) { done = true; resolve(); } };
+      proc.once('error', error => { followError = error; settle(); });
+      proc.once('close', settle);
+    });
     if (signal.aborted) onAbort();
     await closed;
+    stdout.close();
+    stderr.close();
     signal.removeEventListener('abort', onAbort);
     if (signal.aborted) {
       // 终止失败不在这里报：停止回执由 ensureStopped 按标签再确认
       await terminating;
       throw new Error('尝试已作废');
     }
+    if (followError) throw new Error(`读取容器日志失败：${followError.message}`);
     const code = await this.docker.wait(name);
     await this.docker.remove(name);
     return code;

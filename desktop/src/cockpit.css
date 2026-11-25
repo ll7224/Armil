@@ -156,15 +156,12 @@
 .cockpit-ghost-select.is-disabled:hover, .cockpit-ghost-select:has(select:disabled):hover { background: transparent; color: var(--ink-2); }
 .cockpit-ghost-select select:disabled { cursor: not-allowed; }
 .cockpit-ghost-select:focus-within { border-color: var(--run); background: var(--run-soft); color: var(--ink); }
-.cockpit-ghost-select select { appearance: none; -webkit-appearance: none; border: 0; background: transparent; color: inherit; font-size: 12px; font-weight: 500; height: 100%; padding: 0 20px 0 8px; cursor: pointer; outline: none; max-width: 170px; }
+.cockpit-ghost-select select { appearance: none; -webkit-appearance: none; border: 0; background: transparent; color: inherit; font-size: 12px; font-weight: 500; height: 100%; padding: 0 8px; cursor: pointer; outline: none; max-width: 170px; }
 .cockpit-ghost-select select:focus-visible { outline: none; }
-.cockpit-select-chevron { position: absolute; right: 6px; top: 50%; transform: translateY(-50%); color: var(--ink-3); opacity: 0.78; pointer-events: none; transition: transform 160ms var(--ease), color 140ms var(--ease), opacity 140ms var(--ease); }
-.cockpit-ghost-select:hover .cockpit-select-chevron, .cockpit-ghost-btn:hover:not(:disabled) .cockpit-select-chevron { color: var(--ink-2); opacity: 1; }
-.cockpit-ghost-btn.is-open .cockpit-select-chevron { transform: translateY(-50%) rotate(180deg); color: var(--run); opacity: 1; }
 .cockpit-me-control { display: inline-flex; align-items: center; }
 .cockpit-pill-static { display: inline-flex; align-items: center; height: 30px; padding: 0 8px; border: 0; border-radius: 6px; background: transparent; color: var(--ink-3); font-size: 12px; white-space: nowrap; }
 .cockpit-picker-anchor, .cockpit-me-anchor { position: relative; display: inline-flex; align-items: center; }
-.cockpit-ghost-btn { position: relative; display: inline-flex; align-items: center; gap: 5px; height: 30px; padding: 0 22px 0 8px; border: 1px solid transparent; border-radius: 6px; background: transparent; color: var(--ink-2); font-size: 12px; font-weight: 500; white-space: nowrap; cursor: pointer; transition: border-color 140ms var(--ease), background-color 140ms var(--ease), color 140ms var(--ease); }
+.cockpit-ghost-btn { position: relative; display: inline-flex; align-items: center; gap: 5px; height: 30px; padding: 0 8px; border: 1px solid transparent; border-radius: 6px; background: transparent; color: var(--ink-2); font-size: 12px; font-weight: 500; white-space: nowrap; cursor: pointer; transition: border-color 140ms var(--ease), background-color 140ms var(--ease), color 140ms var(--ease); }
 .cockpit-ghost-btn:hover:not(:disabled) { background: var(--sunk); color: var(--ink); }
 .cockpit-ghost-btn.is-open { border-color: var(--run); background: var(--run-soft); color: var(--ink); }
 .cockpit-ghost-btn.is-disabled, .cockpit-ghost-btn:disabled { opacity: 0.48; cursor: not-allowed; }
@@ -271,7 +268,7 @@
 .cockpit-effort-error { font-size: 12px; color: var(--ink); font-weight: 600; padding: 2px 6px 0; }
 @media (prefers-reduced-motion: reduce) {
   .cockpit-picker-popover { animation: none; }
-  .cockpit-effort-fill, .cockpit-effort-thumb, .cockpit-select-chevron, .cockpit-me-chevron { transition: none; }
+  .cockpit-effort-fill, .cockpit-effort-thumb, .cockpit-me-chevron, .cockpit-context-arc, .cockpit-context-tip { transition: none; }
 }
 .session-compose-foot { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 12px; margin-top: 6px; padding: 0 2px; font-size: 12px; }
 .session-compose-hints { display: inline-flex; flex-wrap: wrap; align-items: center; gap: 6px 12px; font-size: 12px; }
@@ -297,7 +294,33 @@
 .session-head-actions .btn-line, .session-head-actions .btn-grease { height: 30px; padding: 0 12px; font-size: 12px; border-radius: 5px; }
 .session-escape-options { display: inline-flex; flex-wrap: wrap; align-items: center; gap: 6px; justify-content: flex-end; }
 .session-actions { display: inline-flex; flex-wrap: wrap; align-items: center; justify-content: flex-end; gap: 8px; margin-left: auto; }
+.session-actions > [data-session-context],
 .session-actions > [data-session-handoff] { display: inline-flex; align-items: center; }
+.session-actions > [data-session-context][hidden] { display: none; }
+.cockpit-context-anchor { position: relative; display: inline-flex; align-items: center; }
+.cockpit-context-btn { display: inline-flex; align-items: center; gap: 5px; height: 30px; padding: 0 7px; border: 1px solid transparent; border-radius: 6px; background: transparent; color: var(--ink-2); font-size: 12px; font-weight: 500; cursor: pointer; transition: background-color 140ms var(--ease), border-color 140ms var(--ease), color 140ms var(--ease); }
+.cockpit-context-btn:hover, .cockpit-context-btn:focus-visible { background: var(--sunk); color: var(--ink); outline: none; }
+.cockpit-context-btn:focus-visible { border-color: var(--run); }
+.cockpit-context-btn.is-open { border-color: var(--run); background: var(--run-soft); color: var(--ink); }
+.cockpit-context-btn.is-high { color: var(--ink); font-weight: 650; }
+.cockpit-context-ring { flex: none; display: block; }
+.cockpit-context-track { stroke: var(--grid-strong); }
+.cockpit-context-arc { stroke: var(--run); transition: stroke-dashoffset 220ms var(--ease), stroke 160ms var(--ease); }
+.cockpit-context-btn.is-high .cockpit-context-arc { stroke: var(--ink); }
+.cockpit-context-pct { font-size: 12px; line-height: 1; font-variant-numeric: tabular-nums; }
+.cockpit-context-tip { position: absolute; right: 0; bottom: calc(100% + 9px); z-index: 40; min-width: 184px; padding: 11px 16px; border: 1px solid rgba(255, 255, 255, 0.08); border-radius: 14px; background: #1a1d21; color: #f5f6f8; text-align: center; white-space: nowrap; box-shadow: 0 12px 28px -6px rgba(0, 0, 0, 0.38); opacity: 0; visibility: hidden; pointer-events: none; transform: translateY(4px); transition: opacity 140ms var(--ease), transform 140ms var(--ease), visibility 0s linear 140ms; }
+.cockpit-context-anchor:hover .cockpit-context-tip,
+.cockpit-context-anchor:focus-within .cockpit-context-tip,
+.cockpit-context-anchor.is-open .cockpit-context-tip { opacity: 1; visibility: visible; transform: translateY(0); transition: opacity 140ms var(--ease), transform 140ms var(--ease), visibility 0s linear 0s; }
+.cockpit-context-anchor.is-open .cockpit-context-tip { pointer-events: auto; }
+.cockpit-context-tip-title { color: #9ca3af; font-size: 12px; font-weight: 500; line-height: 1.4; }
+.cockpit-context-tip-main { margin-top: 2px; color: #f9fafb; font-size: 13.5px; font-weight: 600; line-height: 1.45; font-variant-numeric: tabular-nums; }
+.cockpit-context-tip-sub { margin-top: 2px; color: #e5e7eb; font-size: 12px; line-height: 1.45; font-variant-numeric: tabular-nums; }
+.cockpit-context-tip-sub.is-muted { color: #9ca3af; }
+:root[data-theme="dark"] .cockpit-context-tip { background: #202328; border-color: var(--grid-strong); }
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]) .cockpit-context-tip { background: #202328; border-color: var(--grid-strong); }
+}
 .session-actions .btn-line, .session-actions .btn-ink { height: 32px; padding: 0 13px; border-radius: 5px; }
 .session-meta { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 12px; margin-top: 5px; color: var(--ink-3); font-size: 12px; }
 .session-meta code { max-width: 100%; overflow-wrap: anywhere; }
@@ -462,6 +485,7 @@
   .session-queued { padding-left: 0; }
   .session-meta { gap: 5px 10px; }
   .cockpit-me-pill-model { max-width: 136px; }
+  .cockpit-context-pct { display: none; }
 }
 
 /* 附件：输入框上方的待发送小卡片、拖放提示、回放里的图片与文件、图片查看框。

@@ -1291,7 +1291,17 @@ function runJsonLineSubprocess<T>(params: {
       settled = true;
       clearTimeout(timer);
       try { child.stdin?.end(); } catch {}
+      try { child.stdout?.destroy(); } catch {}
       try { child.kill('SIGTERM'); } catch {}
+      if (child.exitCode === null && child.signalCode === null) {
+        const force = setTimeout(() => {
+          if (child.exitCode === null && child.signalCode === null) {
+            try { child.kill('SIGKILL'); } catch {}
+          }
+        }, 1_500);
+        force.unref?.();
+      }
+      try { child.unref(); } catch {}
       if (err) reject(err);
       else resolvePromise(result as T);
     };
@@ -1306,7 +1316,9 @@ function runJsonLineSubprocess<T>(params: {
       reject(err as Error);
       return;
     }
+    child.stdin?.on('error', () => {});
     const timer = setTimeout(() => finish(new Error(params.timeoutError)), params.timeoutMs);
+    timer.unref?.();
     child.once('error', err => finish(err as Error));
     child.once('close', () => finish(new Error(params.closeError)));
     child.stdout?.on('data', bytes => {

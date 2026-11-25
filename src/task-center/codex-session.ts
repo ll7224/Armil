@@ -1,6 +1,6 @@
 /** Codex app-server and persistent rollout → the cockpit's common round shape. */
 import type { InboxEntry } from './live-input.js';
-import { inputAttachments, inputSkills, sessionConclusion, sessionStepKind, type SessionInput, type SessionRound, type SessionStep } from './session.js';
+import { inputAttachments, inputSkills, mergeSessionContextUsage, nonNegativeInt, positiveInt, sessionConclusion, sessionStepKind, type SessionContextUsage, type SessionInput, type SessionRound, type SessionStep } from './session.js';
 
 type Value = Record<string, any>;
 const object = (value: unknown): value is Value => Boolean(value && typeof value === 'object' && !Array.isArray(value));
@@ -80,9 +80,37 @@ function finish(round: SessionRound, status?: string, error?: unknown, finalText
   for (const step of round.steps) if (step.status === 'running') step.status = 'failed';
 }
 
+function parseCodexBreakdownUsed(raw: unknown): number | undefined {
+  if (!object(raw)) return undefined;
+  const total = nonNegativeInt(raw.totalTokens ?? raw.total_tokens);
+  if (total !== undefined && total > 0) return total;
+  const input = nonNegativeInt(raw.inputTokens ?? raw.input_tokens);
+  const output = nonNegativeInt(raw.outputTokens ?? raw.output_tokens);
+  if (input !== undefined || output !== undefined) {
+    const sum = (input ?? 0) + (output ?? 0);
+    if (sum > 0) return sum;
+  }
+  return total;
+}
+
+function parseCodexTokenUsageObject(raw: unknown, updatedAt?: string): SessionContextUsage | undefined {
+  if (!object(raw)) return undefined;
+  const last = raw.last ?? raw.last_token_usage;
+  const used = parseCodexBreakdownUsed(last);
+  if (used === undefined) return undefined;
+  const window = positiveInt(raw.modelContextWindow ?? raw.model_context_window);
+  return {
+    usedTokens: used,
+    ...(window ? { contextWindowTokens: window } : {}),
+    source: 'codex',
+    ...(updatedAt ? { updatedAt } : {}),
+  };
+}
+
 /** RPC response ids join accepted start/steer requests to their exact turn; retries retain one input. */
-export function parseCodexSessionRounds(log: string, entries: InboxEntry[], acked: number, rolloutLog?: string): { rounds: SessionRound[]; pendingInputs: SessionInput[] } {
+export function parseCodexSessionRounds(log: string, entries: InboxEntry[], acked: number, rolloutLog?: string): { rounds: SessionRound[]; pendingInputs: SessionInput[]; contextUsage?: SessionContextUsage } {
   const messages = records(log);
+  let contextUsage: SessionContextUsage | undefined;
   const requests = new Map(entries.filter(entry => entry.method === 'turn/start' || entry.method === 'turn/steer' || entry.method === 'review/start').map(entry => [entry.seq, entry]));
   const origins = [...requests.values()].filter(entry => entry.kind !== 'retry');
   const rejected = new Set<number>();
@@ -119,6 +147,11 @@ export function parseCodexSessionRounds(log: string, entries: InboxEntry[], acke
   };
   for (const message of messages) {
     const params = message.params ?? {};
+    if (message.method === 'thread/tokenUsage/updated') {
+      const parsed = parseCodexTokenUsageObject(params.tokenUsage);
+      if (parsed) contextUsage = mergeSessionContextUsage(contextUsage, parsed);
+      continue;
+    }
     const turnId = String(params.turnId ?? params.turn?.id ?? '');
     if (message.method === 'turn/started' && !turnInputs.has(turnId)) {
       const entry = [...requests.values()].find(entry => (entry.method === 'turn/start' || entry.method === 'review/start') && !rejected.has(entry.seq) && !assigned.has(originOf(entry).seq));
@@ -160,9 +193,13 @@ export function parseCodexSessionRounds(log: string, entries: InboxEntry[], acke
       });
       round.steps = [...merged, ...[...live.values()].filter(step => step.kind !== 'text')];
     }
+    if (!contextUsage) {
+      contextUsage = parseCodexRolloutContextUsage(rolloutLog);
+    }
   }
   return { rounds: [...rounds.values()].map((round, number) => ({ ...round, inputs: round.inputs.sort((a, b) => a.seq - b.seq), number: number + 1 })),
-    pendingInputs: origins.filter(entry => !used.has(entry.seq)).map(inputOf) };
+    pendingInputs: origins.filter(entry => !used.has(entry.seq)).map(inputOf),
+    ...(contextUsage ? { contextUsage } : {}) };
 }
 
 /** Read only user/assistant/tool data inside an escape window; skip model/developer context and duplicate event items. */
@@ -230,4 +267,20 @@ function parseRollout(log: string, after?: string, before?: string): RolloutRoun
 
 export function parseCodexRolloutRounds(log: string, after?: string, before?: string): SessionRound[] {
   return parseRollout(log, after, before).map(({ codexTurnId: _id, settled: _settled, ...round }) => round);
+}
+
+/** 从 Codex rollout-*.jsonl 读取指定时间窗口内最近一次 token_count 的上下文占用。 */
+export function parseCodexRolloutContextUsage(log: string, after?: string, before?: string): SessionContextUsage | undefined {
+  const afterMs = after ? Date.parse(after) : Number.NEGATIVE_INFINITY;
+  const beforeMs = before ? Date.parse(before) : Number.POSITIVE_INFINITY;
+  let usage: SessionContextUsage | undefined;
+  for (const row of records(log)) {
+    if (row.type !== 'event_msg' || !object(row.payload) || row.payload.type !== 'token_count') continue;
+    const at = typeof row.timestamp === 'string' ? row.timestamp : '';
+    const time = Date.parse(at);
+    if ((after !== undefined || before !== undefined) && (!Number.isFinite(time) || time < afterMs || time >= beforeMs)) continue;
+    const parsed = parseCodexTokenUsageObject(row.payload.info, at || undefined);
+    if (parsed) usage = mergeSessionContextUsage(usage, parsed);
+  }
+  return usage;
 }

@@ -7,7 +7,7 @@ import { deleteToken, rememberTheme, savedTheme } from '../credentials.js';
 import { LiveBoard, type ConnectionState } from '../live-board.js';
 import { CockpitNotificationTracker, sendCockpitNotification, shouldSuppressCockpitNotification } from '../notifications.js';
 import { desktopSessionTerminal, type SessionTerminal, type TerminalSession } from '../session-terminal.js';
-import { coercePermissionMode, defaultPermissionModeForEngine, effectiveAgentModels, engineLabel, formatEngineSummaryLine, formatQuotaReset, formatSessionModelHint, groupSessionSteps, isArchivedSession, isValidSessionModelDraft, permissionModeLabel, permissionModes, permissionModesForEngine, resolveModelEffortMeta, sessionDuration, sessionGroups, sessionLabel, sessionModelOptions, shortModelLabel, type CockpitAgent, type CockpitEngineStatus, type CockpitItem, type CockpitSnapshot, type InterventionCategory, type LocalDiffResponse, type ResolvedEffortMeta, type SessionDeletePreview, type SessionInput, type SessionInputSkill, type SessionModelOption, type SessionRound, type SessionStep, type SessionSystemEvent, type SkillEngine, type WorktreeFile } from '../cockpit.js';
+import { coercePermissionMode, defaultPermissionModeForEngine, effectiveAgentModels, engineLabel, formatEngineSummaryLine, formatQuotaReset, formatSessionContextUsage, formatSessionModelHint, groupSessionSteps, isArchivedSession, isValidSessionModelDraft, permissionModeLabel, permissionModes, permissionModesForEngine, resolveModelEffortMeta, sessionDuration, sessionGroups, sessionLabel, sessionModelOptions, shortModelLabel, type CockpitAgent, type CockpitEngineStatus, type CockpitItem, type CockpitSnapshot, type InterventionCategory, type LocalDiffResponse, type ResolvedEffortMeta, type SessionDeletePreview, type SessionInput, type SessionInputSkill, type SessionModelOption, type SessionRound, type SessionStep, type SessionSystemEvent, type SkillEngine, type WorktreeFile } from '../cockpit.js';
 import { callsign, esc, since } from './dom.js';
 import { ComposerAttachments, composerAttachmentsHtml, inputAttachmentsHtml, transferFiles } from '../attachments.js';
 import { classifyHref, fileSizeLabel, linkifyText, looksLikeFilePath, parseFileRef, pathCrumbs, resolveRelativePath, splitUrlTail, stepFilePaths, type FileRef } from '../links.js';
@@ -281,7 +281,7 @@ export function sessionRoundsHtml(rounds: SessionRound[], expandedOutputs: Reado
     const afterHtml = sessionSystemEventsHtml(byAfterRound.get(round.number) ?? []);
     return `<article class="session-round" data-round="${round.number}" data-state="${round.state}">
       ${round.inputs.map(input => `<div class="session-user"><span class="session-speaker">${round.source === 'terminal' ? '你 · 终端' : '你'}</span>${input.text ? `<div>${renderUserMessageHtml(input.text, input.skills)}</div>` : ''}${inputAttachmentsHtml(input.attachments)}</div>`).join('')}
-      <details class="session-process" data-turn="${round.number}"><summary>${running ? '正在运行' : '用时'} <span class="n"${running ? ' data-running-clock' : ''}>${sessionDuration(round.durationMs ?? (round.inputs[0] ? Date.now() - Date.parse(round.inputs[0].at) : 0))}</span></summary><div class="session-process-body">${groups || '<p class="setup-note">正在准备这一轮…</p>'}</div></details>
+      <details class="session-process" data-turn="${round.number}"><summary>${running ? `正在运行 <span class="n" data-running-clock>${sessionDuration(round.inputs[0] ? Date.now() - Date.parse(round.inputs[0].at) : 0)}</span>` : round.durationMs !== undefined ? `用时 <span class="n">${sessionDuration(round.durationMs)}</span>` : '执行过程'}</summary><div class="session-process-body">${groups || '<p class="setup-note">正在准备这一轮…</p>'}</div></details>
       ${running ? processPreviewHtml(round.steps, worktree) : ''}
       ${round.conclusion ? `<div class="session-answer${round.state === 'question' || round.state === 'waiting' ? ' is-question' : ''}"><p class="session-speaker">${esc(speaker)}</p><div class="session-markdown">${sessionMarkdown(round.conclusion)}</div>${round.intervention ? `<label class="session-intervention">介入 <select data-intervention-category="${round.intervention.id}" data-intervention-subtype="${esc(round.intervention.subtype)}" aria-label="本轮介入分类">${interventionCategories.map(category => `<option value="${category}"${category === round.intervention!.category ? ' selected' : ''}>${interventionLabels[category]}</option>`).join('')}</select></label>` : ''}</div>` : ''}
       ${round.diff?.error ? `<p class="setup-note">${esc(round.diff.error)}</p>` : round.diff?.files ? `<button class="btn-ghost session-round-changes" data-session-diff-round="${round.number}">改了 ${round.diff.files} 个文件 <span class="n">+${round.diff.additions} −${round.diff.deletions}</span></button>` : ''}
@@ -309,6 +309,7 @@ export class CockpitApp {
   private headerCustomModel: { workItemId: string; open: boolean; draft: string } = { workItemId: '', open: false, draft: '' };
   private modelEffortPopover: { scope: 'new' | 'session'; view: 'effort' | 'models' } | null = null;
   private permissionPopover: 'new' | 'session' | null = null;
+  private contextPopoverOpen = false;
   private effortFallbackNotice = '';
   private effortDrag: {
     scope: 'new' | 'session';
@@ -539,6 +540,7 @@ export class CockpitApp {
     this.headerCustomModel = { workItemId: id ?? '', open: false, draft: '' };
     this.modelEffortPopover = null;
     this.permissionPopover = null;
+    this.contextPopoverOpen = false;
     this.effortFallbackNotice = '';
     this.cancelActiveEffortDrag();
     this.render();
@@ -869,10 +871,6 @@ export class CockpitApp {
     strip.hidden = !html;
   }
 
-  private selectChevron(): string {
-    return '<svg class="cockpit-select-chevron" viewBox="0 0 12 12" width="12" height="12" aria-hidden="true"><path d="M3 4.5L6 7.5L9 4.5" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"/></svg>';
-  }
-
   private resolveDefaultModelSub(options: readonly SessionModelOption[], runtimeValue?: string, agentDefault?: string): string {
     const resolved = shortModelLabel(options, 'default', runtimeValue);
     if (resolved && resolved !== '默认') return resolved;
@@ -907,7 +905,7 @@ export class CockpitApp {
   private renderPermissionControlHtml(scope: 'new' | 'session', engine: string, selected: ReturnType<typeof coercePermissionMode>, disabled: boolean): string {
     const open = !disabled && this.permissionPopover === scope;
     const nextTurn = scope === 'session' && engine === 'codex';
-    return `<span class="cockpit-picker-anchor cockpit-permission-anchor">${scope === 'new' ? `<input type="hidden" name="permissionMode" value="${selected}">` : ''}<button type="button" class="cockpit-ghost-btn${open ? ' is-open' : ''}${disabled ? ' is-disabled' : ''}" data-permission-toggle="${scope}"${scope === 'session' ? ' data-session-mode' : ''} data-permission-value="${selected}" aria-label="权限模式：${permissionModeLabel[selected]}" aria-haspopup="dialog" aria-expanded="${open}" aria-controls="cockpit-permission-${scope}" title="权限模式${nextTurn ? '（Codex 下一轮生效）' : ''}"${disabled ? ' disabled' : ''}>${permissionModeLabel[selected]}${this.selectChevron()}</button><div id="cockpit-permission-${scope}" class="cockpit-picker-popover cockpit-permission-popover" data-permission-popover="${scope}" role="dialog" aria-label="操作审批"${open ? '' : ' hidden'}><div class="cockpit-picker-head cockpit-permission-head"><span class="cockpit-picker-title">应如何批准操作？</span><span class="cockpit-picker-meta">${esc(engineLabel(engine))}</span></div><div class="cockpit-permission-list" role="listbox" aria-label="权限模式">${permissionModesForEngine(engine).map(mode => {
+    return `<span class="cockpit-picker-anchor cockpit-permission-anchor">${scope === 'new' ? `<input type="hidden" name="permissionMode" value="${selected}">` : ''}<button type="button" class="cockpit-ghost-btn${open ? ' is-open' : ''}${disabled ? ' is-disabled' : ''}" data-permission-toggle="${scope}"${scope === 'session' ? ' data-session-mode' : ''} data-permission-value="${selected}" aria-label="权限模式：${permissionModeLabel[selected]}" aria-haspopup="dialog" aria-expanded="${open}" aria-controls="cockpit-permission-${scope}" title="权限模式${nextTurn ? '（Codex 下一轮生效）' : ''}"${disabled ? ' disabled' : ''}>${permissionModeLabel[selected]}</button><div id="cockpit-permission-${scope}" class="cockpit-picker-popover cockpit-permission-popover" data-permission-popover="${scope}" role="dialog" aria-label="操作审批"${open ? '' : ' hidden'}><div class="cockpit-picker-head cockpit-permission-head"><span class="cockpit-picker-title">应如何批准操作？</span><span class="cockpit-picker-meta">${esc(engineLabel(engine))}</span></div><div class="cockpit-permission-list" role="listbox" aria-label="权限模式">${permissionModesForEngine(engine).map(mode => {
       const active = mode === selected;
       const { description, icon } = PERMISSION_DETAILS[mode];
       return `<button type="button" class="cockpit-picker-option cockpit-permission-option${active ? ' is-selected' : ''}" role="option" aria-selected="${active}" tabindex="${active ? '0' : '-1'}" data-permission-pick="${mode}" data-permission-scope="${scope}"><span class="cockpit-permission-icon">${icon}</span><span class="cockpit-picker-option-main"><span class="cockpit-picker-option-label">${permissionModeLabel[mode]}</span><span class="cockpit-picker-option-sub">${description}</span></span><span class="cockpit-picker-check">${active ? RAIL_ICONS.check : ''}</span></button>`;
@@ -1049,7 +1047,7 @@ export class CockpitApp {
       popoverBody = `<div class="cockpit-me-models-view" data-model-popover="${scope}" role="listbox" aria-label="选择模型"${open ? '' : ' hidden'}><div class="cockpit-picker-head cockpit-me-models-head"><div class="cockpit-me-models-head-left">${canOpenEffort ? `<button type="button" class="cockpit-me-back" data-me-back-effort="${scope}" aria-label="返回思维强度" title="返回思维强度">${RAIL_ICONS.chevronLeft}</button>` : ''}<span class="cockpit-picker-title">选择模型</span></div><span class="cockpit-picker-meta">${esc(engineName)}</span></div>${defaultRowHtml}${listHtml}${customFootHtml}${modelError ? `<div class="cockpit-effort-error" role="status">${esc(modelError)}</div>` : ''}</div>`;
     }
 
-    return `<span class="cockpit-picker-anchor cockpit-me-anchor">${hiddenInput}<button type="button" class="cockpit-ghost-btn cockpit-me-trigger${open ? ' is-open' : ''}${disabled ? ' is-disabled' : ''}"${dataAttr} data-model-toggle="${scope}" data-model-value="${esc(selected)}" data-effort-value="${esc(effortActive)}" aria-haspopup="dialog" aria-expanded="${open ? 'true' : 'false'}" aria-label="模型与思维强度" title="${esc(tooltip)}"${disabled ? ' disabled' : ''}><span class="cockpit-me-pill-model">${esc(modelDisplay)}</span>${hasAdjustableEffort ? `<span class="cockpit-me-pill-sep" aria-hidden="true">·</span><span class="cockpit-me-pill-effort" data-effort-pill-text>${esc(effortDisplay)}</span>` : ''}${this.selectChevron()}</button><div class="cockpit-picker-popover cockpit-me-popover" data-me-popover="${scope}" data-me-view="${activeView}" role="dialog" aria-label="模型与思维强度"${open ? '' : ' hidden'}>${popoverBody}</div></span>`;
+    return `<span class="cockpit-picker-anchor cockpit-me-anchor">${hiddenInput}<button type="button" class="cockpit-ghost-btn cockpit-me-trigger${open ? ' is-open' : ''}${disabled ? ' is-disabled' : ''}"${dataAttr} data-model-toggle="${scope}" data-model-value="${esc(selected)}" data-effort-value="${esc(effortActive)}" aria-haspopup="dialog" aria-expanded="${open ? 'true' : 'false'}" aria-label="模型与思维强度" title="${esc(tooltip)}"${disabled ? ' disabled' : ''}><span class="cockpit-me-pill-model">${esc(modelDisplay)}</span>${hasAdjustableEffort ? `<span class="cockpit-me-pill-sep" aria-hidden="true">·</span><span class="cockpit-me-pill-effort" data-effort-pill-text>${esc(effortDisplay)}</span>` : ''}</button><div class="cockpit-picker-popover cockpit-me-popover" data-me-popover="${scope}" data-me-view="${activeView}" role="dialog" aria-label="模型与思维强度"${open ? '' : ' hidden'}>${popoverBody}</div></span>`;
   }
 
   private renderNewModelEffortControl(agent: CockpitAgent | undefined, disabled: boolean): string {
@@ -1217,10 +1215,9 @@ export class CockpitApp {
     const focusedInsideForm = Boolean(document.activeElement?.closest?.('[data-session-new]'));
     if (!existingForm || (this.formKey !== key && !focusedInsideForm)) {
       this.formKey = key;
-      const chevron = this.selectChevron();
       content.innerHTML = `<div class="cockpit-new"><div class="cockpit-new-inner"><div class="cockpit-new-head"><h1>开始新会话</h1><p class="cockpit-new-intro">${this.data?.project ? `<span class="cockpit-project-pill">${esc(this.data.project.name)}</span><span>独立 worktree 运行，按轮读结果再验收</span>` : '独立 worktree 运行，按轮读结果再验收'}</p></div>
         ${this.data?.available === false ? `<p class="session-interrupted">${esc(this.data.reason)}</p><p class="setup-note">本机配置示例：<code>config/task-center.local.example.json</code></p>` : ''}
-        <form data-session-new><div class="cockpit-composer"><div class="composer-attachments-slot" data-composer-attachments="new"></div><div class="composer-skills-slot" data-composer-skills="new" hidden></div><label class="sr" for="cockpit-new-goal">目标</label><textarea id="cockpit-new-goal" name="goal" rows="4" maxlength="10000" placeholder="描述要做的改动、排查的问题，或输入 / 调用技能与命令…">${esc(this.newGoal)}</textarea><div class="cockpit-composer-bar"><div class="cockpit-composer-controls">${ATTACH_CONTROL}<label class="cockpit-ghost-select" title="执行 Agent"><select name="agent" aria-label="Agent">${this.data?.agents.map(agent => `<option value="${esc(agent.id)}"${agent.id === this.newAgent ? ' selected' : ''}>${esc(agent.name)}</option>`).join('') ?? ''}</select>${chevron}</label><span class="cockpit-me-control" data-new-permission-wrap></span><span class="cockpit-me-control" data-new-model-wrap>${this.renderNewModelEffortControl(selectedAgent, controlsDisabled)}</span></div><div class="cockpit-composer-submit"><span class="cockpit-kbd-hint">⌘Enter</span><button class="btn-ink cockpit-send-btn" type="submit">开始会话</button></div></div></div><p class="session-feedback" data-cockpit-feedback role="alert" hidden></p></form>
+        <form data-session-new><div class="cockpit-composer"><div class="composer-attachments-slot" data-composer-attachments="new"></div><div class="composer-skills-slot" data-composer-skills="new" hidden></div><label class="sr" for="cockpit-new-goal">目标</label><textarea id="cockpit-new-goal" name="goal" rows="4" maxlength="10000" placeholder="描述要做的改动、排查的问题，或输入 / 调用技能与命令…">${esc(this.newGoal)}</textarea><div class="cockpit-composer-bar"><div class="cockpit-composer-controls">${ATTACH_CONTROL}<label class="cockpit-ghost-select" title="执行 Agent"><select name="agent" aria-label="Agent">${this.data?.agents.map(agent => `<option value="${esc(agent.id)}"${agent.id === this.newAgent ? ' selected' : ''}>${esc(agent.name)}</option>`).join('') ?? ''}</select></label><span class="cockpit-me-control" data-new-permission-wrap></span><span class="cockpit-me-control" data-new-model-wrap>${this.renderNewModelEffortControl(selectedAgent, controlsDisabled)}</span></div><div class="cockpit-composer-submit"><span class="cockpit-kbd-hint">⌘Enter</span><button class="btn-ink cockpit-send-btn" type="submit">开始会话</button></div></div></div><p class="session-feedback" data-cockpit-feedback role="alert" hidden></p></form>
         <div class="cockpit-engine-strip" data-new-engine-strip${this.renderNewEngineStripHtml(selectedAgent) ? '' : ' hidden'}>${this.renderNewEngineStripHtml(selectedAgent)}</div>
         <p class="cockpit-local-note">本机执行没有容器隔离，Agent 以你的身份运行。权限模式可在会话中随时切换，只在你信任的仓库里使用。</p></div></div>`;
     } else if (this.formKey !== key) {
@@ -1250,7 +1247,7 @@ export class CockpitApp {
     const content = this.root.querySelector<HTMLElement>('[data-cockpit-content]')!;
     if (content.dataset.session !== item.workItem.id || !content.querySelector('[data-session-log]')) {
       content.dataset.session = item.workItem.id;
-      content.innerHTML = `<header class="session-head" data-session-head></header><div class="session-log" data-session-log tabindex="0" aria-label="按轮会话"></div><div class="session-compose-wrap"><div data-session-approvals></div><form data-session-compose><div class="cockpit-composer cockpit-composer-reply"><div class="composer-attachments-slot" data-composer-attachments="${esc(item.workItem.id)}"></div><div class="composer-skills-slot" data-composer-skills="${esc(item.workItem.id)}" hidden></div><label class="sr" for="session-input">给 Agent 的消息</label><textarea id="session-input" name="input" rows="2" maxlength="8000"></textarea><div class="cockpit-composer-bar session-compose-actions"><div class="cockpit-composer-controls" data-session-compose-controls></div><div class="session-actions"><div data-session-handoff></div><button class="btn-line" type="button" data-session-interrupt>打断</button><button class="btn-ink cockpit-send-btn" type="submit">发送</button></div></div></div><div class="session-compose-foot"><span class="setup-note" data-input-note></span><span class="session-compose-hints" data-session-compose-hints hidden></span></div><p class="session-feedback" data-cockpit-feedback role="alert" hidden></p></form></div><aside class="session-diff" data-session-diff hidden role="dialog" tabindex="-1" aria-label="只读改动视图"></aside><aside class="session-diff session-file" data-session-file hidden role="dialog" tabindex="-1" aria-label="查看文件"></aside>`;
+      content.innerHTML = `<header class="session-head" data-session-head></header><div class="session-log" data-session-log tabindex="0" aria-label="按轮会话"></div><div class="session-compose-wrap"><div data-session-approvals></div><form data-session-compose><div class="cockpit-composer cockpit-composer-reply"><div class="composer-attachments-slot" data-composer-attachments="${esc(item.workItem.id)}"></div><div class="composer-skills-slot" data-composer-skills="${esc(item.workItem.id)}" hidden></div><label class="sr" for="session-input">给 Agent 的消息</label><textarea id="session-input" name="input" rows="2" maxlength="8000"></textarea><div class="cockpit-composer-bar session-compose-actions"><div class="cockpit-composer-controls" data-session-compose-controls></div><div class="session-actions"><div data-session-context></div><div data-session-handoff></div><button class="btn-line" type="button" data-session-interrupt>打断</button><button class="btn-ink cockpit-send-btn" type="submit">发送</button></div></div></div><div class="session-compose-foot"><span class="setup-note" data-input-note></span><span class="session-compose-hints" data-session-compose-hints hidden></span></div><p class="session-feedback" data-cockpit-feedback role="alert" hidden></p></form></div><aside class="session-diff" data-session-diff hidden role="dialog" tabindex="-1" aria-label="只读改动视图"></aside><aside class="session-diff session-file" data-session-file hidden role="dialog" tabindex="-1" aria-label="查看文件"></aside>`;
       content.querySelector<HTMLTextAreaElement>('textarea')!.value = this.drafts.get(item.workItem.id) ?? '';
       this.logKey = '';
     }
@@ -1377,6 +1374,7 @@ export class CockpitApp {
       }
     }
     const diff = content.querySelector<HTMLElement>('[data-session-diff]');
+    this.renderContextMeter(item, content.querySelector<HTMLElement>('[data-session-context]')!);
     this.renderHandoff(item, content.querySelector<HTMLElement>('[data-session-handoff]')!);
     for (const link of content.querySelectorAll<HTMLButtonElement>('[data-session-diff-round]')) link.disabled = !this.online || this.busy;
     if (diff && !diff.hidden) this.renderDiff(diff);
@@ -1448,6 +1446,31 @@ export class CockpitApp {
         this.terminalErrors.set(key, `未能打开终端：${String((error as Error)?.message ?? error)}。可重试或复制上方命令。`);
       } finally { this.openingTerminal = undefined; }
     });
+  }
+
+  private renderContextMeter(item: CockpitItem, target: HTMLElement): void {
+    const usage = item.session.contextUsage;
+    const ended = isArchivedSession(item);
+    const visible = Boolean(usage) || !ended;
+    target.hidden = !visible;
+    if (!visible) {
+      target.innerHTML = '';
+      target.dataset.contextKey = '';
+      return;
+    }
+    const display = formatSessionContextUsage(usage);
+    const open = this.contextPopoverOpen;
+    const key = JSON.stringify([usage?.usedTokens, usage?.contextWindowTokens, open]);
+    if (target.dataset.contextKey === key) return;
+    target.dataset.contextKey = key;
+    const radius = 7.5;
+    const circumference = 2 * Math.PI * radius;
+    const visualRatio = display.hasWindow
+      ? (display.ratio > 0 ? Math.max(display.ratio, 0.03) : 0)
+      : 0;
+    const dashOffset = circumference * (1 - visualRatio);
+    const pctText = display.hasWindow ? `${display.usedPercent}%` : '';
+    target.innerHTML = `<span class="cockpit-context-anchor${open ? ' is-open' : ''}" data-session-context-meter><button type="button" class="cockpit-context-btn${display.high ? ' is-high' : ''}${open ? ' is-open' : ''}" data-context-toggle aria-label="${esc(display.ariaLabel)}" aria-describedby="cockpit-context-tip" aria-expanded="${open ? 'true' : 'false'}"><svg class="cockpit-context-ring" viewBox="0 0 20 20" width="18" height="18" aria-hidden="true"><circle class="cockpit-context-track" cx="10" cy="10" r="${radius}" fill="none" stroke-width="2.1"/><circle class="cockpit-context-arc" cx="10" cy="10" r="${radius}" fill="none" stroke-width="2.1" stroke-linecap="round" stroke-dasharray="${circumference.toFixed(2)}" stroke-dashoffset="${dashOffset.toFixed(2)}" transform="rotate(-90 10 10)"/></svg>${pctText ? `<span class="cockpit-context-pct n">${pctText}</span>` : ''}</button><div id="cockpit-context-tip" class="cockpit-context-tip" data-context-tooltip role="tooltip"><div class="cockpit-context-tip-title">${esc(display.title)}</div><div class="cockpit-context-tip-main">${esc(display.mainLine)}</div><div class="cockpit-context-tip-sub${display.hasWindow ? '' : ' is-muted'}">${esc(display.subLine)}</div></div></span>`;
   }
 
   private renderHandoff(item: CockpitItem, target: HTMLElement): void {
@@ -2016,6 +2039,10 @@ export class CockpitApp {
         this.render();
       }
       if (this.permissionPopover && !(event.target as Element).closest?.('.cockpit-permission-anchor')) this.closePermissionPopover();
+      if (this.contextPopoverOpen && !(event.target as Element).closest?.('.cockpit-context-anchor')) {
+        this.contextPopoverOpen = false;
+        this.render();
+      }
       if (this.slashCtrl.isOpen && !(event.target as Element).closest?.('[data-slash-popover]') && !(event.target as Element).matches?.('textarea[name="goal"], textarea[name="input"]')) {
         this.slashCtrl.close();
       }
@@ -2089,6 +2116,14 @@ export class CockpitApp {
       }
       if (target.dataset.skillCopyPath) {
         void this.skillsCtrl.copyPath(target.dataset.skillCopyPath);
+        return;
+      }
+      if (target.hasAttribute('data-context-toggle')) {
+        this.contextPopoverOpen = !this.contextPopoverOpen;
+        this.permissionPopover = null;
+        this.modelEffortPopover = null;
+        this.railPopover = null;
+        this.render();
         return;
       }
       if (target.dataset.permissionToggle) {
@@ -2612,6 +2647,7 @@ export class CockpitApp {
       }
       if (event.key === 'Escape') {
         if (this.slashCtrl.handleEscape()) return;
+        if (this.contextPopoverOpen) { this.contextPopoverOpen = false; this.render(); return; }
         if (this.permissionPopover) { this.closePermissionPopover(true); return; }
         if (this.contextMenu) {
           const id = this.contextMenu.workItemId;
