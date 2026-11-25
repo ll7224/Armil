@@ -296,12 +296,16 @@ test('cockpit DOM: composer model picker resets per agent, keeps custom Enter in
   assert.equal(document.querySelector('[data-session-new] input[name="model"]').value, 'claude-custom-beta');
 
   // 切换到 agy 时重置回默认，且禁用自定义选项；再切到 codex 并使用自定义模型创建会话。
-  change(document.querySelector('[data-session-new] select[name="agent"]'), 'agy');
+  const pickAgent = id => {
+    document.querySelector('[data-session-new] [data-agent-toggle]').click();
+    document.querySelector(`[data-agent-popover] [data-agent-pick="${id}"]`).click();
+  };
+  pickAgent('agy');
   assert.equal(document.querySelector('[data-new-model]').dataset.modelValue, 'default');
   document.querySelector('[data-model-toggle="new"]').click();
   assert.equal(document.querySelector('[data-model-popover="new"] [data-model-pick="__custom__"]'), null, 'agy disallows custom model');
 
-  change(document.querySelector('[data-session-new] select[name="agent"]'), 'codex');
+  pickAgent('codex');
   document.querySelector('[data-model-toggle="new"]').click();
   document.querySelector('[data-model-popover="new"] [data-model-pick="__custom__"]').click();
   input(document.querySelector('[data-new-model-input]'), 'gpt-draft-keep');

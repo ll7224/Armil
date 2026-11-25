@@ -271,17 +271,19 @@ test('cockpit DOM: left icon rail hosts popovers, collapses nav, displays relay/
   assert.match(enginesPopover.textContent, /中转 · vm2api/);
   assert.match(enginesPopover.textContent, /403 vm2api: api_key_expired/);
 
-  // New session strip shows active agent summary and updates on agent switch
+  // New session strip hides engine summary line while keeping refresh action
   const strip = document.querySelector('[data-new-engine-strip]');
   assert.equal(strip.hidden, false);
-  assert.match(strip.textContent, /Claude · 中转 · vm2api/);
-  const agentSelect = document.querySelector('[data-session-new] select[name="agent"]');
-  agentSelect.value = 'codex';
-  agentSelect.dispatchEvent(new dom.window.Event('change', { bubbles: true }));
-  assert.match(strip.textContent, /Codex · ChatGPT Plus（5h 已用 24%）/);
-  agentSelect.value = 'agy';
-  agentSelect.dispatchEvent(new dom.window.Event('change', { bubbles: true }));
-  assert.match(strip.textContent, /agy · Google AI Ultra（Gemini · 5h 已用 12%）/);
+  assert.doesNotMatch(strip.textContent, /Claude · 中转 · vm2api/);
+  assert.match(strip.textContent, /重新检测本机模型与状态/);
+  const pickAgent = id => {
+    document.querySelector('[data-session-new] [data-agent-toggle]').click();
+    document.querySelector(`[data-agent-popover] [data-agent-pick="${id}"]`).click();
+  };
+  pickAgent('codex');
+  assert.doesNotMatch(strip.textContent, /ChatGPT Plus/);
+  pickAgent('agy');
+  assert.doesNotMatch(strip.textContent, /Google AI Ultra/);
 
   // Click refresh inside engine popover -> calls endpoint and clears alert
   enginesPopover.querySelector('[data-cockpit-engines-refresh]').click();

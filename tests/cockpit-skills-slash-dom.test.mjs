@@ -539,13 +539,14 @@ test('cockpit DOM: persistent left rail Skills workspace, /MODEL -> effort drill
   assert.ok(newEditor.querySelector('.composer-skill-token[data-composer-skill="grill-me"]'), 'highlights immediately once delimited by punctuation');
 
   // 切换 Agent 到不含 grill-me 的 agy → 原高亮自动退回纯文本；切回 claude 后重新高亮
-  const agentSelect = document.querySelector('[data-session-new] select[name="agent"]');
-  agentSelect.value = 'agy';
-  agentSelect.dispatchEvent(new dom.window.Event('change', { bubbles: true }));
+  const pickAgent = id => {
+    document.querySelector('[data-session-new] [data-agent-toggle]').click();
+    document.querySelector(`[data-agent-popover] [data-agent-pick="${id}"]`).click();
+  };
+  pickAgent('agy');
   await until(() => !newEditor.querySelector('.composer-skill-token[data-composer-skill="grill-me"]'));
   assert.equal(readComposerValue(newEditor), '/grill-me，帮我看看');
-  agentSelect.value = 'claude';
-  agentSelect.dispatchEvent(new dom.window.Event('change', { bubbles: true }));
+  pickAgent('claude');
   await until(() => Boolean(newEditor.querySelector('.composer-skill-token[data-composer-skill="grill-me"]')));
 
   // 粘贴纯文本 `/grill-me 帮我评审方案` → 立即内联高亮；复制选区时还原为 `/grill-me ...`

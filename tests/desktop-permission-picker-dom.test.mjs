@@ -64,6 +64,37 @@ test('permission picker: shared composer menu, keyboard dismissal, saved default
 
   await app.start();
   await until(() => toggle('new')?.disabled === false);
+  // 布局与图标：去掉 Enter 提示；权限与模型位于开始会话左侧；权限与 Agent 按钮均为纯图标；Agent 使用模型同款浮层且每项前带图标
+  assert.equal(document.querySelector('[data-session-new] .cockpit-kbd-hint'), null, 'Enter hint is removed');
+  assert.doesNotMatch(document.querySelector('[data-session-new]').textContent, /⌘Enter/);
+  assert.equal(document.querySelector('[data-session-new] select[name="agent"]'), null, 'native agent select is replaced by custom picker');
+  const submitGroup = document.querySelector('[data-session-new] .cockpit-composer-submit');
+  const leftControls = document.querySelector('[data-session-new] .cockpit-composer-controls');
+  assert.ok(leftControls.contains(document.querySelector('[data-agent-toggle]')), 'agent picker stays on the left controls');
+  assert.ok(submitGroup.contains(toggle('new')), 'permission picker sits next to start session');
+  assert.ok(submitGroup.contains(document.querySelector('[data-model-toggle="new"]')), 'model picker sits next to start session');
+  assert.equal(toggle('new').textContent.trim(), '', 'permission trigger renders icon only without text');
+  assert.ok(toggle('new').querySelector('svg'), 'permission trigger renders an SVG icon');
+  assert.equal(document.querySelector('[data-agent-toggle]').textContent.trim(), '', 'agent trigger renders icon only without text');
+  assert.ok(document.querySelector('[data-agent-toggle] svg'), 'agent trigger renders an SVG icon');
+  assert.ok(document.querySelector('[data-model-toggle="new"] .cockpit-me-trigger-icon svg'), 'model trigger renders a leading model SVG icon');
+
+  // Agent 自定义浮层：与模型/权限共用浮层壳，每项前面有图标，键盘导航与竞态关闭正常
+  const agentToggle = () => document.querySelector('[data-agent-toggle]');
+  const agentPopover = () => document.querySelector('[data-agent-popover]');
+  agentToggle().click();
+  assert.equal(agentPopover().hidden, false);
+  assert.ok(agentPopover().classList.contains('cockpit-picker-popover'), 'agent picker shares popover shell with model picker');
+  assert.equal(agentPopover().querySelectorAll('[role="option"]').length, 2);
+  assert.equal(agentPopover().querySelectorAll('.cockpit-agent-option-icon svg').length, 2, 'each agent row renders a leading icon');
+  assert.equal(agentPopover().querySelectorAll('.cockpit-picker-check svg').length, 1);
+  assert.equal(document.activeElement.dataset.agentPick, 'claude');
+  key(document.activeElement, 'ArrowDown');
+  assert.equal(document.activeElement.dataset.agentPick, 'agy');
+  key(document.activeElement, 'Escape');
+  assert.equal(agentPopover().hidden, true);
+  assert.equal(document.activeElement, agentToggle());
+
   const draft = document.querySelector('[name="goal"]');
   draft.value = '保留权限切换行为'; draft.dispatchEvent(new dom.window.Event('input', { bubbles: true }));
   toggle('new').click();
@@ -105,8 +136,11 @@ test('permission picker: shared composer menu, keyboard dismissal, saved default
   document.querySelector('[data-model-toggle="new"] svg').dispatchEvent(new dom.window.MouseEvent('click', { bubbles: true }));
   assert.equal(popover('new').hidden, true);
   assert.equal(document.querySelector('[data-me-popover="new"]').hidden, false);
-  toggle('new').querySelector('svg').dispatchEvent(new dom.window.MouseEvent('click', { bubbles: true }));
+  agentToggle().querySelector('svg').dispatchEvent(new dom.window.MouseEvent('click', { bubbles: true }));
   assert.equal(document.querySelector('[data-me-popover="new"]').hidden, true);
+  assert.equal(agentPopover().hidden, false, 'clicking agent nested SVG swaps from model menu');
+  toggle('new').querySelector('svg').dispatchEvent(new dom.window.MouseEvent('click', { bubbles: true }));
+  assert.equal(agentPopover().hidden, true);
   assert.equal(popover('new').hidden, false, 'clicking a nested SVG still opens the new menu after the old one re-renders');
   document.querySelector('[data-rail-popover-toggle="theme"] svg').dispatchEvent(new dom.window.MouseEvent('click', { bubbles: true }));
   assert.equal(popover('new').hidden, true);
@@ -116,16 +150,40 @@ test('permission picker: shared composer menu, keyboard dismissal, saved default
   toggle('new').click();
   popover('new').querySelector('[data-permission-pick="bypassPermissions"]').click();
   assert.equal(document.querySelector('[name="permissionMode"]').value, 'bypassPermissions');
+  assert.equal(toggle('new').classList.contains('is-bypass'), true);
   assert.equal(document.querySelector('[name="goal"]'), draft);
   assert.equal(draft.value, '保留权限切换行为');
-  const agent = document.querySelector('[name="agent"]');
-  agent.value = 'agy'; agent.dispatchEvent(new dom.window.Event('change', { bubbles: true }));
+  agentToggle().click();
+  agentPopover().querySelector('[data-agent-pick="agy"]').click();
+  assert.equal(agentPopover().hidden, true);
+  assert.equal(agentToggle().dataset.agentValue, 'agy');
+  assert.equal(agentToggle().dataset.agentEngine, 'agy');
+  assert.equal(document.querySelector('[name="agent"]').value, 'agy');
   assert.equal(toggle('new').dataset.permissionValue, 'default', 'changing agent restores its own default');
+  // 已选 Agent 从快照移除时，自动回落到首个可用 Agent，不提交失效 ID
+  const removedAgy = snapshot.agents.pop();
+  await until(() => agentToggle().dataset.agentValue === 'claude');
+  assert.equal(document.querySelector('[name="agent"]').value, 'claude');
+  assert.equal(toggle('new').dataset.permissionValue, 'auto');
+  snapshot.agents.push(removedAgy);
+  await until(() => {
+    agentToggle().click();
+    const ok = Boolean(agentPopover().querySelector('[data-agent-pick="agy"]'));
+    if (!ok) agentToggle().click();
+    return ok;
+  });
+  agentPopover().querySelector('[data-agent-pick="agy"]').click();
+  assert.equal(agentToggle().dataset.agentValue, 'agy');
   toggle('new').click();
   popover('new').querySelector('[data-permission-pick="auto"]').click();
   document.querySelector('[data-session-new]').dispatchEvent(new dom.window.Event('submit', { bubbles: true, cancelable: true }));
   await until(() => toggle('session')?.disabled === false);
   assert.equal(requests[0].input.permissionMode, 'auto');
+  assert.equal(requests[0].input.agents.develop, 'agy');
+  assert.equal(toggle('session').textContent.trim(), '', 'session permission trigger also renders icon only');
+  assert.ok(toggle('session').querySelector('svg'));
+  assert.ok(document.querySelector('[data-model-toggle="session"] .cockpit-me-trigger-icon svg'), 'session model trigger renders leading SVG icon');
+  assert.equal(document.querySelector('[data-input-note]').textContent, '', 'active session hides Enter hint');
 
   const message = document.querySelector('[name="input"]');
   message.value = '回答草稿'; message.dispatchEvent(new dom.window.Event('input', { bubbles: true }));

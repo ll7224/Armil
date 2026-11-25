@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { coercePermissionMode, defaultPermissionModeForEngine, effectiveAgentModels, formatSessionModelHint, groupSessionSteps, isValidSessionModelDraft, permissionModesForEngine, sessionDuration, sessionGroups, sessionLabel, sessionModelOptions } from '../desktop/src/cockpit.ts';
+import { coercePermissionMode, defaultPermissionModeForEngine, effectiveAgentModels, formatSessionModelHint, groupActiveSessionsByProject, groupSessionSteps, isValidSessionModelDraft, permissionModesForEngine, sessionDuration, sessionGroups, sessionLabel, sessionModelOptions, sessionStatusDot } from '../desktop/src/cockpit.ts';
 import { sessionLogKey, sessionRoundsHtml, SESSION_ROUNDS_PER_PAGE, TOOL_OUTPUT_PREVIEW_LENGTH, sessionMatchesQuery, visibleSessionRounds } from '../desktop/src/ui/cockpit.ts';
 import { CockpitNotificationTracker, cockpitNotificationCandidate, listenCockpitNotificationActionsWith, notificationTaskId, sendCockpitNotification, shouldSuppressCockpitNotification } from '../desktop/src/notifications.ts';
 
@@ -10,6 +10,47 @@ test('cockpit inbox puts the longest wait first, includes approvals, and separat
   const groups = sessionGroups([item('new', 'question', 20), item('done', 'accepted', 5), item('run', 'running', 0), item('old', 'review', 1), item('approval', 'running', 10, [{ tool: 'Bash', status: 'pending' }])]);
   assert.deepEqual(groups.map(group => [group.key, group.items.map(item => item.workItem.id)]), [['waiting', ['old', 'approval', 'new']], ['running', ['run']], ['elsewhere', []], ['ended', ['done']]]);
   assert.equal(sessionLabel(groups[0].items[1]), '想用 Bash');
+});
+test('sessionStatusDot maps running to green, completed/waiting to blue, errors/interrupted to red, and archived to null', () => {
+  assert.equal(sessionStatusDot(item('r', 'running', 0)), 'running');
+  assert.equal(sessionStatusDot({ ...item('p', 'running', 0), stage: { status: 'ready', updatedAt: at(0) } }), 'running');
+  assert.equal(sessionStatusDot(item('rev', 'review', 1)), 'done');
+  assert.equal(sessionStatusDot(item('q', 'question', 1)), 'done');
+  assert.equal(sessionStatusDot(item('w', 'waiting', 1)), 'done');
+  assert.equal(sessionStatusDot(item('app', 'running', 1, [{ tool: 'Bash', status: 'pending' }])), 'done');
+  assert.equal(sessionStatusDot(item('int', 'interrupted', 1)), 'error');
+  assert.equal(sessionStatusDot({ ...item('f', 'running', 1), stage: { status: 'failed', error: 'boom', updatedAt: at(1) } }), 'error');
+  assert.equal(sessionStatusDot({ ...item('me', 'review', 1), session: { ...item('me', 'review', 1).session, model: { error: 'bad model' } } }), 'error');
+  assert.equal(sessionStatusDot(item('acc', 'accepted', 1)), null);
+  assert.equal(sessionStatusDot({ ...item('arch', 'question', 1), workItem: { id: 'arch', title: 'arch', updatedAt: at(1), archivedAt: at(2) } }), null);
+  // Stale failed systemEvent from an earlier round must not keep a newer running/completed session stuck on red
+  const staleSysErrRunning = {
+    ...item('s-run', 'running', 2),
+    session: { ...item('s-run', 'running', 2).session, rounds: [{ number: 1, state: 'review' }, { number: 2, state: 'running' }], systemEvents: [{ id: 'e1', seq: 1, at: at(1), afterRound: 1, command: 'compact', status: 'failed', summary: 'err' }] },
+  };
+  assert.equal(sessionStatusDot(staleSysErrRunning), 'running');
+  const staleSysErrDone = {
+    ...item('s-done', 'review', 2),
+    session: { ...item('s-done', 'review', 2).session, rounds: [{ number: 1, state: 'review' }, { number: 2, state: 'review' }], systemEvents: [{ id: 'e1', seq: 1, at: at(1), afterRound: 1, command: 'compact', status: 'failed', summary: 'err' }] },
+  };
+  assert.equal(sessionStatusDot(staleSysErrDone), 'done');
+  const currentSysErr = {
+    ...item('s-err', 'review', 2),
+    session: { ...item('s-err', 'review', 2).session, rounds: [{ number: 1, state: 'review' }, { number: 2, state: 'review' }], systemEvents: [{ id: 'e2', seq: 2, at: at(2), afterRound: 2, command: 'compact', status: 'failed', summary: 'err' }] },
+  };
+  assert.equal(sessionStatusDot(currentSysErr), 'error');
+});
+test('groupActiveSessionsByProject sorts safely with missing timestamps and preserves primary project bucket', () => {
+  const empty = groupActiveSessionsByProject([], undefined);
+  assert.deepEqual(empty.map(p => [p.id, p.name, p.items.length]), [['agent-os', 'agent-os', 0]]);
+  const a = { ...item('a', 'review', 10), workItem: { id: 'a', title: 'a', projectId: 'agent-os', updatedAt: 'not-a-date' }, stage: { status: 'claimed', updatedAt: '' } };
+  const b = { ...item('b', 'running', 20), workItem: { id: 'b', title: 'b', projectId: 'agent-os', updatedAt: at(20) }, stage: { status: 'claimed', updatedAt: at(20) } };
+  const c = { ...item('c', 'review', 30), workItem: { id: 'c', title: 'c', projectId: 'other', updatedAt: at(30) }, stage: { status: 'claimed', updatedAt: at(30) } };
+  const grouped = groupActiveSessionsByProject([a, b, c, item('done', 'accepted', 40)], { id: 'agent-os', name: '偃师' });
+  assert.deepEqual(grouped.map(p => [p.id, p.name, p.items.map(i => i.workItem.id)]), [
+    ['agent-os', '偃师', ['b', 'a']],
+    ['other', 'other', ['c']],
+  ]);
 });
 test('only consecutive read/search steps form a group, and duration labels retain seconds', () => {
   const steps = ['read', 'search', 'text', 'read', 'edit', 'command', 'read', 'read'].map((kind, id) => ({ kind, id: String(id), name: kind }));
