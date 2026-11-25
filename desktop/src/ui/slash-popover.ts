@@ -1,11 +1,10 @@
 /**
  * 驾驶舱统一 `/` 补全浮层与二级子菜单渲染（模型 / 思考强度 / 权限模式 + 原生命令 + 技能）。
- * 复用于「新建会话」与「进行中会话」两个输入框，保持原生 <textarea> 体验。
+ * 复用于「新建会话」与「进行中会话」两个输入框。
  */
 import type {
   CockpitSlashCatalog,
   SessionModelOption,
-  SlashSkillItem,
 } from '../cockpit.js';
 import {
   buildSlashSections,
@@ -249,10 +248,4 @@ export function buildSlashPopoverView(ctx: SlashPopoverRenderContext): SlashPopo
   }).join('');
 
   return { rows, activeIndex, html: sectionsHtml };
-}
-
-/** 渲染输入框上方的「已引用 Skill」轻量预览条 */
-export function composerSkillsHtml(skills: readonly SlashSkillItem[], scope: string): string {
-  if (!skills.length) return '';
-  return `<ul class="composer-skills" aria-label="已引用的技能">${skills.map(skill => `<li class="composer-skill-chip" data-composer-skill="${esc(skill.name)}"><button type="button" class="composer-skill-preview" data-skill-chip-preview="${esc(skill.id)}" data-skill-chip-name="${esc(skill.name)}" data-skill-chip-scope="${esc(scope)}" title="${esc(skill.description)}"><span class="composer-skill-tag">技能</span><code>/${esc(skill.name)}</code></button><button type="button" class="composer-skill-remove" data-skill-chip-remove="${esc(skill.name)}" data-skill-chip-scope="${esc(scope)}" aria-label="移除 /${esc(skill.name)}">×</button></li>`).join('')}</ul>`;
 }

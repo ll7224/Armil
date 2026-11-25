@@ -7,7 +7,14 @@ import {
   extractMatchedSkills,
   parseLeadingNativeCommand,
   removeSkillToken,
+  segmentTextWithSkills,
 } from '../desktop/src/slash.ts';
+import {
+  getComposerSelection,
+  readComposerValue,
+  setComposerSelection,
+  setComposerValue,
+} from '../desktop/src/ui/composer-editor.ts';
 
 test('slash pure helpers: trigger detection, multi-slash path dismissal, direct submenus, multi-skill extraction, and ranking', () => {
   // 行首与行内触发、大小写不敏感
@@ -36,6 +43,17 @@ test('slash pure helpers: trigger detection, multi-slash path dismissal, direct 
   const matched = extractMatchedSkills('/grill-me /unknown-cmd /impeccable 帮我优化设置页', skills);
   assert.deepEqual(matched.map(s => s.name), ['grill-me', 'impeccable']);
   assert.equal(removeSkillToken('/grill-me /impeccable 帮我优化', 'grill-me'), '/impeccable 帮我优化');
+
+  // 行内切分：支持多 Skill、中文标点、避开路径与未知词，且在光标位于词尾时暂不提前折叠
+  const segmented = segmentTextWithSkills('请用 /grill-me，再跑 /impeccable 看看 /Users/Apple/code /unknown', skills);
+  assert.deepEqual(
+    segmented.map(seg => seg.kind === 'skill' ? `skill:${seg.skill.name}` : `text:${seg.text}`),
+    ['text:请用 ', 'skill:grill-me', 'text:，再跑 ', 'skill:impeccable', 'text: 看看 /Users/Apple/code /unknown'],
+  );
+  const deferred = segmentTextWithSkills('/grill-me', skills, { activeCursor: 9 });
+  assert.deepEqual(deferred.map(seg => seg.kind), ['text'], 'does not prematurely fold token while cursor is still editing it');
+  const committed = segmentTextWithSkills('/grill-me ', skills, { activeCursor: 10 });
+  assert.deepEqual(committed.map(seg => seg.kind), ['skill', 'text'], 'folds token immediately once delimited by space');
 
   // 原生命令识别（仅识别 engine_native，不拦截 ui_submenu）
   const commands = [
@@ -265,17 +283,22 @@ test('cockpit DOM: persistent left rail Skills workspace, /MODEL -> effort drill
     }
     if (path === '/api/v1/cockpit/slash-catalog') {
       const scope = u.searchParams.get('scope');
+      const agentId = u.searchParams.get('agentId') || 'claude';
+      const engine = agentId === 'agy' ? 'agy' : agentId === 'codex' ? 'codex' : 'claude-code';
       return Response.json({
-        engine: 'claude-code',
-        skills: skillsSnapshot.skills.filter(s => s.engine === 'claude-code' && s.enabled).map(s => ({
-          // 会话态模拟 worktree 路径哈希生成的不同 skillId，用于验证点击 Chip 时按 (engine, name) 回退命中
-          id: scope === 'session' ? 'claude-code:worktree-hash-999' : s.id,
+        engine,
+        skills: skillsSnapshot.skills.filter(s => s.engine === engine && s.enabled).map(s => ({
+          id: scope === 'session' ? `${engine}:worktree-hash-999` : s.id,
           name: s.name, description: s.description, scope: s.scope,
           originPath: s.originPath, resolvedPath: s.resolvedPath, entryFilePath: s.entryFilePath,
         })),
         commands: scope === 'session' ? sessionCommands : baseCommands,
         catalogVersion: 'v1',
       });
+    }
+    if (path === '/api/v1/stages/st-session-1/input' && options.method === 'POST') {
+      publishedBodies.push({ kind: 'reply', ...JSON.parse(options.body) });
+      return Response.json({ seq: 4 }, { status: 202 });
     }
     if (path === '/api/v1/work-items' && options.method === 'POST') {
       const body = JSON.parse(options.body);
@@ -389,34 +412,39 @@ test('cockpit DOM: persistent left rail Skills workspace, /MODEL -> effort drill
   assert.equal(document.querySelector('[data-cockpit-body]').classList.contains('is-nav-collapsed'), false);
 
   // === 2. `/MODEL` → 模型子菜单 → 思考强度子菜单 → 最近使用的模型联动 ===
+  // 确认不再存在旧的附件区上方技能条（[data-composer-skills]）
+  assert.equal(document.querySelector('[data-composer-skills]'), null, 'must not render skills strip above composer in attachments region');
+
   // P2 #13: 先打开底部权限浮层，再输入 `/` 时必须立即隐藏竞态浮层 DOM
   document.querySelector('[data-permission-toggle="new"]').click();
   assert.equal(document.querySelector('[data-permission-popover="new"]').hidden, false);
 
-  const newTextarea = document.querySelector('[data-session-new] textarea[name="goal"]');
-  newTextarea.focus();
-  newTextarea.value = '/MODEL';
-  newTextarea.setSelectionRange(6, 6);
-  newTextarea.dispatchEvent(new dom.window.Event('input', { bubbles: true }));
+  const newEditor = document.querySelector('[data-session-new] [data-composer-editor="new"]');
+  assert.ok(newEditor, 'new session composer renders inline rich editor');
+  const setEditorInput = (editor, text, cursor = text.length) => {
+    editor.focus();
+    setComposerValue(editor, text, [], { cursor, forceAll: false });
+    setComposerSelection(editor, cursor, cursor);
+    editor.dispatchEvent(new dom.window.Event('input', { bubbles: true }));
+  };
+
+  setEditorInput(newEditor, '/MODEL', 6);
   assert.equal(document.querySelector('[data-permission-popover="new"]').hidden, true, 'opening slash popover immediately hides competing permission popover DOM');
 
   const slashPopover = document.querySelector('[data-slash-popover]');
   await until(() => !slashPopover.hidden && slashPopover.textContent.includes('模型'));
 
-  // P3 #16: 鼠标点击 textarea 将光标移离普通 /token 时立即关闭浮层
-  newTextarea.value = '/gri 后续正文';
-  newTextarea.setSelectionRange(9, 9);
-  newTextarea.dispatchEvent(new dom.window.MouseEvent('click', { bubbles: true }));
-  assert.equal(slashPopover.hidden, true, 'clicking away from slash token inside textarea closes slash popover');
+  // P3 #16: 鼠标点击编辑区将光标移离普通 /token 时立即关闭浮层
+  setEditorInput(newEditor, '/gri 后续正文', 9);
+  newEditor.dispatchEvent(new dom.window.MouseEvent('click', { bubbles: true }));
+  assert.equal(slashPopover.hidden, true, 'clicking away from slash token inside editor closes slash popover');
 
   // 恢复 `/MODEL` 继续走完整菜单联动
-  newTextarea.value = '/MODEL';
-  newTextarea.setSelectionRange(6, 6);
-  newTextarea.dispatchEvent(new dom.window.Event('input', { bubbles: true }));
+  setEditorInput(newEditor, '/MODEL', 6);
   await until(() => !slashPopover.hidden && slashPopover.textContent.includes('模型'));
 
   // 按 Enter 下钻到模型子菜单
-  newTextarea.dispatchEvent(new dom.window.KeyboardEvent('keydown', { key: 'Enter', bubbles: true }));
+  newEditor.dispatchEvent(new dom.window.KeyboardEvent('keydown', { key: 'Enter', bubbles: true }));
   assert.match(slashPopover.textContent, /可用模型/);
   assert.match(slashPopover.textContent, /Claude Opus/);
 
@@ -435,53 +463,119 @@ test('cockpit DOM: persistent left rail Skills workspace, /MODEL -> effort drill
   assert.ok(xhighRow);
   xhighRow.click();
   assert.equal(slashPopover.hidden, true);
-  assert.equal(newTextarea.value, '');
+  assert.equal(readComposerValue(newEditor), '');
   const modelPill = document.querySelector('[data-new-model]');
   assert.equal(modelPill.dataset.modelValue, 'opus');
   assert.equal(modelPill.dataset.effortValue, 'xhigh');
 
   // 再次输入 `/model ` → 顶部出现「最近使用的模型」编号 1 (Claude Opus · 极高)，按数字键 `1` 快捷选中
-  newTextarea.value = '/model ';
-  newTextarea.setSelectionRange(7, 7);
-  newTextarea.dispatchEvent(new dom.window.Event('input', { bubbles: true }));
+  setEditorInput(newEditor, '/model ', 7);
   assert.equal(slashPopover.hidden, false);
   assert.match(slashPopover.textContent, /最近使用的模型/);
   assert.match(slashPopover.textContent, /Claude Opus/);
-  newTextarea.dispatchEvent(new dom.window.KeyboardEvent('keydown', { key: '1', bubbles: true }));
+  newEditor.dispatchEvent(new dom.window.KeyboardEvent('keydown', { key: '1', bubbles: true }));
   assert.equal(slashPopover.hidden, true);
-  assert.equal(newTextarea.value, '');
+  assert.equal(readComposerValue(newEditor), '');
 
   // `/mode` 子菜单联动底部权限胶囊
-  newTextarea.value = '/mode ';
-  newTextarea.setSelectionRange(6, 6);
-  newTextarea.dispatchEvent(new dom.window.Event('input', { bubbles: true }));
+  setEditorInput(newEditor, '/mode ', 6);
   const bypassRow = [...slashPopover.querySelectorAll('[data-slash-idx]')].find(el => el.textContent.includes('全量放开'));
   assert.ok(bypassRow);
   bypassRow.click();
   assert.equal(document.querySelector('[data-permission-toggle="new"]').dataset.permissionValue, 'bypassPermissions');
 
-  // === 3. `/grill-me` Skill 插入 + Chips + 提交携带 skills[] ===
-  newTextarea.value = '/gri';
-  newTextarea.setSelectionRange(4, 4);
-  newTextarea.dispatchEvent(new dom.window.Event('input', { bubbles: true }));
+  // === 3. `/grill-me` 输入框内联高亮 Skill（带通用小图标、无删除按钮、Backspace/Delete 直接删除）+ 提交携带 skills[] ===
+  setEditorInput(newEditor, '/gri', 4);
   await until(() => !slashPopover.hidden && slashPopover.textContent.includes('/grill-me'));
-  newTextarea.dispatchEvent(new dom.window.KeyboardEvent('keydown', { key: 'Enter', bubbles: true }));
-  assert.equal(newTextarea.value, '/grill-me ');
+  newEditor.dispatchEvent(new dom.window.KeyboardEvent('keydown', { key: 'Enter', bubbles: true }));
   assert.equal(slashPopover.hidden, true);
-  const chipSlot = document.querySelector('[data-composer-skills="new"]');
-  assert.equal(chipSlot.hidden, false);
-  assert.match(chipSlot.textContent, /\/grill-me/);
+  assert.equal(readComposerValue(newEditor), '/grill-me ');
+  assert.equal(document.querySelector('[data-composer-skills]'), null, 'no separate skills strip rendered above input');
 
-  // 追加正文并提交新建会话
-  newTextarea.value = '/grill-me 帮我评审方案';
-  newTextarea.dispatchEvent(new dom.window.Event('input', { bubbles: true }));
+  const inlineToken = newEditor.querySelector('.composer-skill-token[data-composer-skill="grill-me"]');
+  assert.ok(inlineToken, 'matched skill renders inline inside composer editor');
+  assert.equal(inlineToken.contentEditable, 'false');
+  assert.ok(inlineToken.querySelector('.composer-skill-icon'), 'inline skill token renders generic small skill icon before name');
+  assert.equal(inlineToken.querySelector('.composer-skill-label')?.textContent, 'grill-me');
+  assert.equal(inlineToken.querySelector('button'), null, 'inline skill token has no delete button');
+  assert.doesNotMatch(inlineToken.textContent, /×/, 'inline skill token has no close glyph');
+
+  // 模拟删掉尾随空格后光标紧贴技能右侧 → 按 Backspace 直接整块删除技能（与删除文字一致）
+  const trailingText = inlineToken.nextSibling;
+  assert.equal(trailingText?.nodeValue, ' ');
+  trailingText.remove();
+  setComposerSelection(newEditor, 9, 9);
+  newEditor.dispatchEvent(new dom.window.Event('input', { bubbles: true }));
+  assert.ok(newEditor.querySelector('.composer-skill-token[data-composer-skill="grill-me"]'), 'deleting trailing space keeps inline skill highlighted');
+
+  // ArrowLeft / ArrowRight 平滑跨过行内技能节点
+  newEditor.dispatchEvent(new dom.window.KeyboardEvent('keydown', { key: 'ArrowLeft', bubbles: true, cancelable: true }));
+  assert.deepEqual(getComposerSelection(newEditor), { start: 0, end: 0 });
+  newEditor.dispatchEvent(new dom.window.KeyboardEvent('keydown', { key: 'ArrowRight', bubbles: true, cancelable: true }));
+  assert.deepEqual(getComposerSelection(newEditor), { start: 9, end: 9 });
+
+  // 按 Backspace 删除该行内技能，随后 Cmd+Z 可撤销恢复
+  const bsEvent = new dom.window.KeyboardEvent('keydown', { key: 'Backspace', bubbles: true, cancelable: true });
+  newEditor.dispatchEvent(bsEvent);
+  assert.equal(bsEvent.defaultPrevented, true);
+  assert.equal(newEditor.querySelector('.composer-skill-token'), null);
+  assert.equal(readComposerValue(newEditor), '');
+  assert.equal(newEditor.dataset.empty, 'true');
+
+  newEditor.dispatchEvent(new dom.window.KeyboardEvent('keydown', { key: 'z', metaKey: true, bubbles: true, cancelable: true }));
+  assert.ok(newEditor.querySelector('.composer-skill-token[data-composer-skill="grill-me"]'), 'Cmd+Z restores deleted inline skill token');
+
+  // 光标置于行内技能左侧按 Delete（正向删除）同样可直接删除
+  setComposerSelection(newEditor, 0, 0);
+  const delEvent = new dom.window.KeyboardEvent('keydown', { key: 'Delete', bubbles: true, cancelable: true });
+  newEditor.dispatchEvent(delEvent);
+  assert.equal(delEvent.defaultPrevented, true);
+  assert.equal(readComposerValue(newEditor), '');
+
+  // 手动输入 `/grill-me` 且光标仍在词尾时暂不折叠；输入中文逗号或空格后立即内联高亮
+  setEditorInput(newEditor, '/grill-me', 9);
+  assert.equal(newEditor.querySelector('.composer-skill-token'), null, 'does not fold mid-word while cursor is still at token end');
+  setEditorInput(newEditor, '/grill-me，帮我看看', 14);
+  assert.ok(newEditor.querySelector('.composer-skill-token[data-composer-skill="grill-me"]'), 'highlights immediately once delimited by punctuation');
+
+  // 切换 Agent 到不含 grill-me 的 agy → 原高亮自动退回纯文本；切回 claude 后重新高亮
+  const agentSelect = document.querySelector('[data-session-new] select[name="agent"]');
+  agentSelect.value = 'agy';
+  agentSelect.dispatchEvent(new dom.window.Event('change', { bubbles: true }));
+  await until(() => !newEditor.querySelector('.composer-skill-token[data-composer-skill="grill-me"]'));
+  assert.equal(readComposerValue(newEditor), '/grill-me，帮我看看');
+  agentSelect.value = 'claude';
+  agentSelect.dispatchEvent(new dom.window.Event('change', { bubbles: true }));
+  await until(() => Boolean(newEditor.querySelector('.composer-skill-token[data-composer-skill="grill-me"]')));
+
+  // 粘贴纯文本 `/grill-me 帮我评审方案` → 立即内联高亮；复制选区时还原为 `/grill-me ...`
+  setEditorInput(newEditor, '', 0);
+  const pasteEv = Object.assign(new dom.window.Event('paste', { bubbles: true, cancelable: true }), {
+    clipboardData: { files: [], items: [], getData: type => type === 'text/plain' ? '/grill-me 帮我评审方案' : '' },
+  });
+  newEditor.dispatchEvent(pasteEv);
+  assert.equal(pasteEv.defaultPrevented, true);
+  assert.ok(newEditor.querySelector('.composer-skill-token[data-composer-skill="grill-me"]'));
+  assert.equal(readComposerValue(newEditor), '/grill-me 帮我评审方案');
+
+  setComposerSelection(newEditor, 0, readComposerValue(newEditor).length);
+  let copiedText = '';
+  const copyEv = Object.assign(new dom.window.Event('copy', { bubbles: true, cancelable: true }), {
+    clipboardData: { setData: (_type, data) => { copiedText = data; } },
+  });
+  newEditor.dispatchEvent(copyEv);
+  assert.equal(copiedText, '/grill-me 帮我评审方案', 'copying inline skill selection preserves canonical /skill-name syntax');
+
+  // 提交新建会话
   document.querySelector('[data-session-new]').dispatchEvent(new dom.window.Event('submit', { bubbles: true, cancelable: true }));
   await until(() => publishedBodies.length === 1);
+  assert.equal(publishedBodies[0].goal, '/grill-me 帮我评审方案');
   assert.deepEqual(publishedBodies[0].skills, [{ name: 'grill-me', path: '/repo/.claude/skills/grill-me/SKILL.md' }]);
 
   // === 4. 会话时间轴回放 Skill 徽标、系统事件条与 `/compact` 原生命令 ===
   document.querySelector('[data-session="wi-session-1"]').click();
-  await until(() => Boolean(document.querySelector('[data-session-compose] textarea')));
+  await until(() => Boolean(document.querySelector('[data-session-compose] [data-composer-editor="session"]')));
+  assert.equal(document.querySelector('[data-composer-skills]'), null, 'session reply composer also has no top skills strip');
 
   // 回放包含可点击 Skill 徽标与系统事件条
   const skillPill = document.querySelector('.session-skill-pill[data-open-skill-name="grill-me"]');
@@ -491,39 +585,43 @@ test('cockpit DOM: persistent left rail Skills workspace, /MODEL -> effort drill
   assert.match(sysEvent.textContent, /已压缩上下文/);
 
   // 输入 `/compact` 并按 Enter 立即触发 POST /stages/:id/command
-  const replyTextarea = document.querySelector('[data-session-compose] textarea[name="input"]');
-  replyTextarea.focus();
-  replyTextarea.value = '/com';
-  replyTextarea.setSelectionRange(4, 4);
-  replyTextarea.dispatchEvent(new dom.window.Event('input', { bubbles: true }));
+  const replyEditor = document.querySelector('[data-session-compose] [data-composer-editor="session"]');
+  setEditorInput(replyEditor, '/com', 4);
   await until(() => !slashPopover.hidden && slashPopover.textContent.includes('/compact'));
-  replyTextarea.dispatchEvent(new dom.window.KeyboardEvent('keydown', { key: 'Enter', bubbles: true }));
-  await until(() => commandCalls.length === 1 && !replyTextarea.disabled);
+  replyEditor.dispatchEvent(new dom.window.KeyboardEvent('keydown', { key: 'Enter', bubbles: true }));
+  await until(() => commandCalls.length === 1 && replyEditor.getAttribute('aria-disabled') === 'false');
   assert.equal(commandCalls[0].name, 'compact');
-  assert.equal(replyTextarea.value, '');
+  assert.equal(readComposerValue(replyEditor), '');
 
   // P1 #7: 活跃会话中通过「最近使用的模型」快捷键 `1` 同时切换模型与思考强度时必须串行（先等 model 完成再发 effort）
-  replyTextarea.value = '/model ';
-  replyTextarea.setSelectionRange(7, 7);
-  replyTextarea.dispatchEvent(new dom.window.Event('input', { bubbles: true }));
+  setEditorInput(replyEditor, '/model ', 7);
   assert.equal(slashPopover.hidden, false);
   assert.match(slashPopover.textContent, /最近使用的模型/);
-  replyTextarea.dispatchEvent(new dom.window.KeyboardEvent('keydown', { key: '1', bubbles: true }));
+  replyEditor.dispatchEvent(new dom.window.KeyboardEvent('keydown', { key: '1', bubbles: true }));
   await until(() => modelEffortTimeline.length === 3);
   assert.deepEqual(modelEffortTimeline, ['model:start:opus', 'model:end:opus', 'effort:start:xhigh']);
 
-  // P1 #8: 会话中引用 worktree-hash skillId 的 Chip，点击预览应按 (engine, name) 回退命中 claude-grill 而非请求不存在的 hash
+  // 会话回复输入框内联高亮 Skill 并发送携带 skills[]（即使删掉技能与正文间空格也能正确补齐边界）
+  setEditorInput(replyEditor, '/grill-me 继续检查', 14);
+  const sessionToken = replyEditor.querySelector('.composer-skill-token[data-composer-skill="grill-me"]');
+  assert.ok(sessionToken, 'session reply editor renders matched skill inline');
+  assert.ok(sessionToken.querySelector('.composer-skill-icon'), 'session reply inline skill has icon');
+  assert.equal(sessionToken.querySelector('button'), null, 'session reply inline skill has no delete button');
+  // 模拟删掉技能右侧空格后再发送（确保 serializeComposerForSubmit 补齐边界空格）
+  sessionToken.nextSibling.nodeValue = '继续检查';
+  replyEditor.dispatchEvent(new dom.window.InputEvent('input', { bubbles: true, inputType: 'deleteContentBackward' }));
+  assert.equal(readComposerValue(replyEditor), '/grill-me继续检查');
+  document.querySelector('[data-session-compose]').dispatchEvent(new dom.window.Event('submit', { bubbles: true, cancelable: true }));
+  await until(() => publishedBodies.length === 2);
+  assert.equal(publishedBodies[1].body, '/grill-me 继续检查');
+  assert.deepEqual(publishedBodies[1].skills, [{ name: 'grill-me', path: '/repo/.claude/skills/grill-me/SKILL.md' }]);
+  assert.equal(readComposerValue(replyEditor), '');
+
+  // 回放中的 Skill 徽标点击可按 (engine, name) 跳转至技能管理页并加载 claude-grill
   const prevContentCount = contentCalls.length;
-  replyTextarea.value = '/grill-me 继续检查';
-  replyTextarea.setSelectionRange(15, 15);
-  replyTextarea.dispatchEvent(new dom.window.Event('input', { bubbles: true }));
-  const sessionChipPreview = document.querySelector('[data-composer-skills="wi-session-1"] [data-skill-chip-preview]');
-  assert.ok(sessionChipPreview);
-  assert.equal(sessionChipPreview.dataset.skillChipPreview, 'claude-code:worktree-hash-999');
-  assert.equal(sessionChipPreview.dataset.skillChipName, 'grill-me');
-  sessionChipPreview.click();
+  document.querySelector('.session-skill-pill[data-open-skill-name="grill-me"]').click();
   await until(() => contentCalls.length > prevContentCount);
-  assert.equal(contentCalls.at(-1).skillId, 'claude-grill', 'worktree-hashed skill chip falls back to (engine, name) match');
+  assert.equal(contentCalls.at(-1).skillId, 'claude-grill', 'replayed skill pill opens matching (engine, name) skill');
   assert.equal(document.querySelector('[data-skills-tab="claude-code"]').classList.contains('is-active'), true);
 
   // 点击引擎弹窗中的「管理技能 →」直达对应引擎页签

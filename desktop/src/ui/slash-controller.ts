@@ -1,23 +1,30 @@
 /**
- * 驾驶舱统一 `/` 补全浮层、二级子菜单与已引用 Skill Chips 控制器。
+ * 驾驶舱统一 `/` 补全浮层、二级子菜单与输入框内联 Skill 高亮控制器。
  * 复用在新建会话与进行中会话两个输入框，保持 CockpitApp 职责聚焦。
  */
 import type { CoreClient } from '../api.js';
-import type { CockpitSlashCatalog, SessionModelOption, SkillEngine } from '../cockpit.js';
+import type { CockpitSlashCatalog, SessionModelOption, SkillEngine, SlashSkillItem } from '../cockpit.js';
 import {
   detectSlashTrigger,
   engineSkillDisplayName,
-  extractMatchedSkills,
   loadRecentModels,
   loadRecentSlashKeys,
   recordRecentModel,
   recordRecentSlashKey,
-  removeSkillToken,
   type SlashSubmenuKind,
   type SlashTriggerMatch,
 } from '../slash.js';
 import type { UnifiedPermissionMode } from '../types.js';
-import { buildSlashPopoverView, composerSkillsHtml, type SlashFlatRow } from './slash-popover.js';
+import {
+  getComposerSelection,
+  isComposerDisabled,
+  readComposerValue,
+  reconcileComposerTokens,
+  recordComposerUndo,
+  setComposerSelection,
+  setComposerValue,
+} from './composer-editor.js';
+import { buildSlashPopoverView, type SlashFlatRow } from './slash-popover.js';
 
 export interface SlashCapabilities {
   agentId: string;
@@ -96,6 +103,12 @@ export class SlashController {
     return this.catalogs.get(this.catalogKey(scope, agentId, projectId, stageId, attempt));
   }
 
+  skillsForScope(scope: 'new' | 'session'): readonly SlashSkillItem[] {
+    const caps = this.host.capabilities(scope);
+    if (!caps.agentId) return [];
+    return this.cachedCatalog(scope, caps.agentId, caps.projectId, caps.stageId, caps.attempt)?.skills ?? [];
+  }
+
   async resolveCatalog(scope: 'new' | 'session', agentId: string, projectId?: string, stageId?: string, attempt?: number): Promise<CockpitSlashCatalog | undefined> {
     const key = this.catalogKey(scope, agentId, projectId, stageId, attempt);
     const cached = this.catalogs.get(key);
@@ -120,7 +133,7 @@ export class SlashController {
     void this.host.client.cockpitSlashCatalog({ agentId: caps.agentId, scope, ...(caps.stageId ? { stageId: caps.stageId } : {}) }).then(catalog => {
       if (this.host.signal.aborted) return;
       this.catalogs.set(key, catalog);
-      this.renderComposerSkills(scope);
+      this.syncComposerTokens(scope, { forceAll: !this.isOpen });
       if (this.popover && this.popover.scope === scope && this.popover.agentId === caps.agentId) {
         this.renderPopover();
       }
@@ -129,54 +142,60 @@ export class SlashController {
     });
   }
 
+  activeEditor(scope: 'new' | 'session'): HTMLElement | null {
+    return scope === 'new'
+      ? this.host.root.querySelector<HTMLElement>('[data-session-new] [data-composer-editor="new"]')
+      : this.host.root.querySelector<HTMLElement>('[data-session-compose] [data-composer-editor="session"]');
+  }
+
   activeTextarea(scope: 'new' | 'session'): HTMLTextAreaElement | null {
     return scope === 'new'
       ? this.host.root.querySelector<HTMLTextAreaElement>('[data-session-new] textarea[name="goal"]')
       : this.host.root.querySelector<HTMLTextAreaElement>('[data-session-compose] textarea[name="input"]');
   }
 
-  renderComposerSkills(scope: 'new' | 'session'): void {
-    const caps = this.host.capabilities(scope);
-    const slotKey = scope === 'new' ? 'new' : caps.workItemId;
-    if (!slotKey) return;
-    const slot = [...this.host.root.querySelectorAll<HTMLElement>('[data-composer-skills]')].find(el => el.dataset.composerSkills === slotKey);
-    if (!slot) return;
-    const text = this.activeTextarea(scope)?.value ?? this.host.readDraft(scope);
-    const catalog = caps.agentId ? this.cachedCatalog(scope, caps.agentId, caps.projectId, caps.stageId, caps.attempt) : undefined;
-    const matched = extractMatchedSkills(text, catalog?.skills ?? []);
-    const key = JSON.stringify(matched.map(skill => skill.id));
-    if (slot.dataset.skillKey === key) return;
-    slot.dataset.skillKey = key;
-    slot.innerHTML = composerSkillsHtml(matched, scope);
-    slot.hidden = matched.length === 0;
-  }
-
-  removeComposerSkill(scope: string, skillName: string): void {
-    const normalizedScope: 'new' | 'session' = scope === 'new' ? 'new' : 'session';
-    const textarea = this.activeTextarea(normalizedScope);
-    if (!textarea) return;
-    const next = removeSkillToken(textarea.value, skillName);
-    textarea.value = next;
-    this.host.writeDraft(normalizedScope, next);
-    this.renderComposerSkills(normalizedScope);
-    textarea.focus();
+  syncComposerTokens(scope: 'new' | 'session', options?: { forceAll?: boolean; allowTokenSpacing?: boolean }): void {
+    const editor = this.activeEditor(scope);
+    if (!editor) return;
+    const skills = this.skillsForScope(scope);
+    const focused = editor.ownerDocument.activeElement === editor;
+    reconcileComposerTokens(editor, skills, {
+      forceAll: options?.forceAll ?? !focused,
+      allowTokenSpacing: options?.allowTokenSpacing,
+    });
   }
 
   close(): void {
     if (!this.popover) return;
+    const prevScope = this.popover.scope;
     this.popover = null;
     const el = this.host.root.querySelector<HTMLElement>('[data-slash-popover]');
     if (el) { el.hidden = true; el.innerHTML = ''; }
+    const editor = this.activeEditor(prevScope);
+    if (editor && editor.ownerDocument.activeElement !== editor) {
+      this.syncComposerTokens(prevScope, { forceAll: true });
+    }
   }
 
-  updateFromTextarea(textarea: HTMLTextAreaElement, scope: 'new' | 'session'): void {
-    this.renderComposerSkills(scope);
-    if (textarea.disabled || !this.host.isOnline()) {
+  updateFromEditor(
+    editor: HTMLElement,
+    scope: 'new' | 'session',
+    options?: { forceAll?: boolean; allowTokenSpacing?: boolean },
+  ): void {
+    const skills = this.skillsForScope(scope);
+    reconcileComposerTokens(editor, skills, {
+      forceAll: options?.forceAll ?? false,
+      allowTokenSpacing: options?.allowTokenSpacing,
+    });
+    const value = readComposerValue(editor);
+    this.host.writeDraft(scope, value);
+
+    if (isComposerDisabled(editor) || !this.host.isOnline()) {
       this.close();
       return;
     }
-    const cursor = textarea.selectionStart ?? textarea.value.length;
-    const trigger = detectSlashTrigger(textarea.value, cursor);
+    const sel = getComposerSelection(editor);
+    const trigger = detectSlashTrigger(value, sel.end);
     if (!trigger) {
       this.close();
       return;
@@ -228,10 +247,19 @@ export class SlashController {
       rows: [],
       pendingModelForEffort: sameQuery ? this.popover!.pendingModelForEffort : undefined,
     };
-    this.renderPopover(textarea);
+    this.renderPopover(editor);
   }
 
-  renderPopover(textarea?: HTMLTextAreaElement | null): void {
+  /** 兼容从隐藏镜像 <textarea> 直接派发 input 事件（如附件测试或外部表单写入） */
+  syncFromMirrorTextarea(textarea: HTMLTextAreaElement, scope: 'new' | 'session'): void {
+    const editor = this.activeEditor(scope);
+    if (!editor) return;
+    const cursor = textarea.selectionStart ?? textarea.value.length;
+    setComposerValue(editor, textarea.value, this.skillsForScope(scope), { cursor, forceAll: false });
+    this.updateFromEditor(editor, scope, { forceAll: false });
+  }
+
+  renderPopover(field?: HTMLElement | null): void {
     const popoverEl = this.host.root.querySelector<HTMLElement>('[data-slash-popover]');
     const state = this.popover;
     if (!popoverEl || !state) return;
@@ -267,16 +295,16 @@ export class SlashController {
     state.activeIndex = view.activeIndex;
     popoverEl.innerHTML = view.html;
     popoverEl.hidden = false;
-    this.positionPopover(textarea ?? this.activeTextarea(state.scope));
+    this.positionPopover(field ?? this.activeEditor(state.scope));
     popoverEl.querySelector<HTMLElement>('.slash-row.is-active')?.scrollIntoView?.({ block: 'nearest' });
   }
 
-  positionPopover(textarea?: HTMLTextAreaElement | null): void {
+  positionPopover(field?: HTMLElement | null): void {
     const popoverEl = this.host.root.querySelector<HTMLElement>('[data-slash-popover]');
     if (!popoverEl || popoverEl.hidden || !this.popover) return;
-    const field = textarea ?? this.activeTextarea(this.popover.scope);
-    if (!field) return;
-    const anchor = field.closest<HTMLElement>('.cockpit-composer') ?? field;
+    const target = field ?? this.activeEditor(this.popover.scope) ?? this.activeTextarea(this.popover.scope);
+    if (!target) return;
+    const anchor = target.closest<HTMLElement>('.cockpit-composer') ?? target;
     const rect = anchor.getBoundingClientRect();
     const viewW = typeof window !== 'undefined' && window.innerWidth ? window.innerWidth : 960;
     const viewH = typeof window !== 'undefined' && window.innerHeight ? window.innerHeight : 720;
@@ -360,8 +388,8 @@ export class SlashController {
     }
     if (event.key === 'ArrowRight' && !state.submenu) {
       const row = state.rows[state.activeIndex];
-      const textarea = this.activeTextarea(state.scope);
-      const atEnd = textarea ? (textarea.selectionStart ?? 0) === state.trigger.end : false;
+      const editor = this.activeEditor(state.scope);
+      const atEnd = editor ? getComposerSelection(editor).end === state.trigger.end : false;
       if (atEnd && row?.type === 'main' && row.candidate.kind === 'command' && row.candidate.command.category === 'ui_submenu' && !row.candidate.disabled) {
         event.preventDefault(); event.stopPropagation();
         this.executeRow(state.activeIndex, 'enter');
@@ -389,19 +417,22 @@ export class SlashController {
     return false;
   }
 
-  private replaceTrigger(scope: 'new' | 'session', trigger: SlashTriggerMatch, replacement: string): HTMLTextAreaElement | null {
-    const textarea = this.activeTextarea(scope);
-    if (!textarea) return null;
-    const before = textarea.value.slice(0, trigger.start);
-    const after = textarea.value.slice(trigger.end);
+  private replaceTrigger(scope: 'new' | 'session', trigger: SlashTriggerMatch, replacement: string): HTMLElement | null {
+    const editor = this.activeEditor(scope);
+    if (!editor) return null;
+    const current = readComposerValue(editor);
+    const sel = getComposerSelection(editor);
+    recordComposerUndo(editor, current, sel.start, sel.end, false);
+    const before = current.slice(0, trigger.start);
+    const after = current.slice(trigger.end);
     const next = `${before}${replacement}${after}`;
-    textarea.value = next;
     const nextPos = before.length + replacement.length;
-    try { textarea.setSelectionRange(nextPos, nextPos); } catch { /* jsdom fallback */ }
+    setComposerValue(editor, next, this.skillsForScope(scope), { cursor: nextPos, forceAll: false });
+    recordComposerUndo(editor, next, nextPos, nextPos, false);
     this.host.writeDraft(scope, next);
-    this.renderComposerSkills(scope);
-    textarea.focus();
-    return textarea;
+    editor.focus();
+    setComposerSelection(editor, nextPos, nextPos);
+    return editor;
   }
 
   executeRow(index: number, triggerKey: 'enter' | 'tab' = 'enter'): void {

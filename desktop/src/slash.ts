@@ -112,16 +112,70 @@ export function detectSlashTrigger(text: string, cursor: number): SlashTriggerMa
   return { start: tokenStart, end: cursor, rawQuery, atLineStart };
 }
 
+export const SKILL_TOKEN_BOUNDARY_RE = /(^|\s)(\/([A-Za-z0-9_.:-]+))(?=\s|$|[，。！？、,;；:：)])/g;
+
+export type ComposerSegment =
+  | { kind: 'text'; text: string; start: number; end: number }
+  | { kind: 'skill'; text: string; skill: SlashSkillItem; start: number; end: number };
+
+/**
+ * 将纯文本按命中的有效 Skill 切分为「普通文本 / 行内高亮 Skill」片段。
+ * 当提供 `activeCursor` 时，若光标正落在某个 `/skill` 词内或紧贴其右端（用户可能仍在继续输入更长词或路径），
+ * 暂不将其折叠为行内技能节点，待输入分隔符、从浮层选中或失焦后再折叠。
+ */
+export function segmentTextWithSkills(
+  text: string,
+  skills: readonly SlashSkillItem[],
+  options?: { activeCursor?: number; leadingBoundary?: boolean; trailingChar?: string },
+): ComposerSegment[] {
+  if (!text) return [];
+  if (!skills.length) return [{ kind: 'text', text, start: 0, end: text.length }];
+
+  const byName = new Map(skills.map(skill => [skill.name.toLowerCase(), skill]));
+  const leadingBoundary = options?.leadingBoundary ?? true;
+  const trailingChar = options?.trailingChar ?? '';
+  const activeCursor = options?.activeCursor;
+  const re = new RegExp(SKILL_TOKEN_BOUNDARY_RE.source, 'g');
+  const segments: ComposerSegment[] = [];
+  let lastIndex = 0;
+  let match: RegExpExecArray | null;
+
+  while ((match = re.exec(text)) !== null) {
+    const lead = match[1];
+    const rawToken = match[2];
+    const tokenName = match[3];
+    const tokenStart = match.index + lead.length;
+    const tokenEnd = tokenStart + rawToken.length;
+
+    if (tokenStart === 0 && !leadingBoundary) continue;
+    if (tokenEnd === text.length && trailingChar && !/^[\s，。！？、,;；:：)]$/.test(trailingChar)) continue;
+    const hit = byName.get(tokenName.toLowerCase());
+    if (!hit) continue;
+    if (activeCursor !== undefined && activeCursor >= tokenStart && activeCursor <= tokenEnd) continue;
+
+    if (tokenStart > lastIndex) {
+      segments.push({ kind: 'text', text: text.slice(lastIndex, tokenStart), start: lastIndex, end: tokenStart });
+    }
+    segments.push({ kind: 'skill', text: rawToken, skill: hit, start: tokenStart, end: tokenEnd });
+    lastIndex = tokenEnd;
+  }
+
+  if (lastIndex < text.length) {
+    segments.push({ kind: 'text', text: text.slice(lastIndex), start: lastIndex, end: text.length });
+  }
+  return segments;
+}
+
 /** 从文本中提取所有精确命中当前有效 Skill 列表的 `/skill-name` 引用（去重并保持出现顺序） */
 export function extractMatchedSkills(text: string, skills: readonly SlashSkillItem[]): SlashSkillItem[] {
   if (!text || !skills.length) return [];
   const byName = new Map(skills.map(skill => [skill.name.toLowerCase(), skill]));
   const matched: SlashSkillItem[] = [];
   const seen = new Set<string>();
-  const re = /(^|\s)\/([A-Za-z0-9_.:-]+)(?=\s|$|[，。！？、,;；:：)])/g;
+  const re = new RegExp(SKILL_TOKEN_BOUNDARY_RE.source, 'g');
   let m: RegExpExecArray | null;
   while ((m = re.exec(text)) !== null) {
-    const token = m[2];
+    const token = m[3];
     if (token.includes('/')) continue;
     const hit = byName.get(token.toLowerCase());
     if (!hit || seen.has(hit.name.toLowerCase())) continue;
