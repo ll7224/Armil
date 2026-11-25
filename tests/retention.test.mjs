@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync, utimesSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { join, resolve } from 'node:path';
 import { openDatabase } from '../src/task-center/db.ts';
 import { TaskStore } from '../src/task-center/store.ts';
 import { GitWorkspaces } from '../src/task-center/git-workspace.ts';
@@ -319,4 +319,87 @@ test('cockpit work-item attachments go with the worktrees', async t => {
   await h.service.sweep();
   assert.ok(!existsSync(attachments));
   assert.equal(h.store.getCleanup(`remove_worktrees:${item.id}`).result.attachmentsRemoved, true);
+});
+
+test('stray files in logs root or subdirectories in stage logs do not block log rotation or daily snapshots', async t => {
+  const h = harness(t);
+  const item = h.completed();
+  const [stage] = h.store.listStageTasks(item.id);
+  const path = stageLogPath(h.dataDir, stage.id, 1);
+  mkdirSync(join(path, '..'), { recursive: true });
+  writeFileSync(path, '{"type":"result"}\n');
+  const old = new Date(h.now - DAY);
+  utimesSync(path, old, old);
+
+  // 普通文件既可能排在 UUID 目录前（如 .DS_Store），也可能排在后面（如 task-center.log）
+  writeFileSync(join(h.dataDir, 'logs', '.DS_Store'), 'finder\n');
+  writeFileSync(join(h.dataDir, 'logs', 'task-center.log'), 'lock error\n');
+  // 阶段日志目录内若出现意外子目录也不应中断轮转
+  mkdirSync(join(path, '..', 'nested.log'), { recursive: true });
+
+  const report = await h.service.sweep();
+  assert.equal(report.compressedLogs, 1);
+  assert.ok(!existsSync(path) && existsSync(`${path}.gz`));
+  assert.equal(report.snapshot, 'task-center-2026-10-23.db');
+  assert.ok(existsSync(join(h.dataDir, 'snapshots', 'task-center-2026-10-23.db')));
+  // 未知文件原样保留，不误删
+  assert.ok(existsSync(join(h.dataDir, 'logs', 'task-center.log')));
+  assert.ok(existsSync(join(path, '..', 'nested.log')));
+});
+
+test('an unexpected failure in log rotation still reports the error without blocking daily database snapshots', async t => {
+  const h = harness(t);
+  const errors = [];
+  const isolated = new RetentionService({
+    store: h.store, workspaces: h.workspaces, codeHost: h.host, projects: h.config.projects,
+    retention: h.config.retention, dataDir: h.dataDir, now: () => h.now, onError: error => errors.push(error),
+  });
+  isolated.rotateLogs = async () => { throw new Error('disk io error'); };
+
+  const report = await isolated.sweep();
+  assert.equal(errors.length, 1);
+  assert.match(String(errors[0]), /disk io error/);
+  assert.equal(report.snapshot, 'task-center-2026-10-23.db');
+  assert.ok(existsSync(join(h.dataDir, 'snapshots', 'task-center-2026-10-23.db')));
+
+  // 未提供 onError 时，仍会先完成后续步骤，再将错误抛给调用方（不静默吞错）
+  h.advance(DAY);
+  h.service.rotateLogs = async () => { throw new Error('second io error'); };
+  await assert.rejects(() => h.service.sweep(), /second io error/);
+  assert.ok(existsSync(join(h.dataDir, 'snapshots', 'task-center-2026-10-24.db')));
+});
+
+test('ops health ignores non-snapshot files such as .DS_Store when checking snapshot age and count', async t => {
+  const h = harness(t);
+  const snapshotsDir = join(h.dataDir, 'snapshots');
+  mkdirSync(snapshotsDir, { recursive: true });
+  const staleSnapshot = join(snapshotsDir, 'task-center-2026-10-20.db');
+  writeFileSync(staleSnapshot, 'placeholder');
+  const staleTime = new Date(Date.now() - 48 * 3_600_000);
+  utimesSync(staleSnapshot, staleTime, staleTime);
+  // 刚写入的杂项文件不能掩盖过期快照，也不应计入快照份数
+  writeFileSync(join(snapshotsDir, '.DS_Store'), 'finder');
+
+  const configPath = join(h.dir, 'config.json');
+  writeFileSync(configPath, JSON.stringify({
+    dataDir: h.dataDir,
+    projects: [{ id: 'demo', name: 'demo', workspaceDir: join(h.dir, 'source') }],
+  }));
+
+  let stdout = '';
+  try {
+    stdout = execFileSync(process.execPath, ['--import', 'tsx', resolve('scripts/ops/health.ts'), '--json'], {
+      env: { PATH: process.env.PATH, HOME: h.dir, DOTENV_CONFIG_PATH: join(h.dir, 'none.env'), TASK_CENTER_CONFIG: configPath },
+      encoding: 'utf8',
+      stdio: ['ignore', 'pipe', 'pipe'],
+    });
+  } catch (error) {
+    // 核心未启动时 health.ts 退出码为 1，但仍会输出完整 JSON 检查结果
+    stdout = String(error.stdout ?? '');
+  }
+  const checks = JSON.parse(stdout);
+  const snapshotCheck = checks.find(c => c.name === '每日快照');
+  assert.ok(snapshotCheck, 'snapshot check is present');
+  assert.equal(snapshotCheck.level, 'warn');
+  assert.match(snapshotCheck.detail, /共 1 份/);
 });
