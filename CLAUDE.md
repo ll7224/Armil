@@ -188,6 +188,7 @@
 
 > 踩坑后追加一行：现象 → 原因 → 正确做法。给未来的 AI 和人看。
 
+- 卸载本机技能后，核心几秒内已不再返回，驾驶舱技能页与 `/` 浮层却一直显示旧技能 → 技能页快照只在首次打开时拉一次，`/` 目录按 Agent / 会话常驻缓存，都不跟随核心变化 → 核心在 1.5 秒轮询的引擎状态里带 `skillVersion`（按内容算、随扫描结果缓存，不含探测时间），桌面端版本变了才重拉；`/` 目录只标记过期、不清空（清空后渲染里的 `syncComposerTokens` 会把输入框已插入的技能标记降级成纯文本），技能页后台重拉不设 loading、内容没变不重建 DOM（`tests/cockpit-skills-version-dom.test.mjs`）。
 - “本轮改动”混入前几轮、重启后快照漏轮 → 比较起点固定为任务基线，采样依赖核心读取日志的整批 offset → 独立 relay 在完成行前保存 tree，CLI 下一轮受协议边界约束，按相邻 tree 比较；用固定 refs 保留未提交内容，查询只读历史、不补造轮次。强制暂存但尚未提交的 ignored 新文件还需从真实 index 的跟踪清单补入临时 index（`tests/cockpit-diffs.test.mjs`）。
 
 - 原生追加探针误报输入被拆轮 → 假模型不能充当 auto 安全分类器，Bash 在启动后即被拒收，根本没有预期的运行窗口 → 专测追加时用 default + 明确的临时 Bash allowlist，并断言命令真的执行且返回标记；auto 分类器与宿主审批路由留在独立的 P3，不用失败的运行窗口推断输入语义（`scripts/probes/cockpit/claude-session.ts`）。

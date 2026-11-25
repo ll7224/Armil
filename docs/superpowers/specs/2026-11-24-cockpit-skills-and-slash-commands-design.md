@@ -333,8 +333,10 @@ stateDiagram-v2
     ```ts
     skillCount?: number;
     skillErrorCount?: number;
+    skillVersion?: string; // 技能目录内容版本（12 位摘要）
     ```
   - 保持主轮询快照轻量（不把几十上百个 Skill 的详细元信息塞进每 1.5s 一次的 `/api/v1/cockpit` 轮询响应中）。
+  - `skillVersion` 只按技能页与 `/` 浮层展示的内容计算（技能增删、描述、启用 / 隐藏、遮蔽、诊断），不含探测时间，例行探测不会改变它；随扫描结果缓存，轮询直接取用。桌面端据此按需刷新：版本变化时 `/` 浮层目录只标记过期（旧目录继续用，避免输入框里已插入的技能标记被降级），下次预取时重拉；技能页开着就静默重拉，没开着等下次打开再拉；版本不变时不发请求。旧核心不返回该字段时，桌面端保持「首次打开拉一次、之后点刷新」的原有行为。只改已有技能里的 `SKILL.md`（不增删目录）不会改变目录 `mtime`，仍需手动刷新。
 
 ### 7.2 技能管理接口
 
@@ -349,6 +351,7 @@ stateDiagram-v2
          probedAt?: string;
          refreshing?: boolean;
          error?: string;
+         skillVersion?: string; // 与 /api/v1/cockpit 同口径（默认驾驶舱项目时可直接比较）
          counts: { total: number; enabled: number; disabled: number; errors: number; shadowed: number };
        }>;
        skills: DiscoveredSkill[];
