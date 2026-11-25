@@ -1,13 +1,18 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, mkdirSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { chmodSync, mkdtempSync, mkdirSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { delimiter, dirname, join } from 'node:path';
 import {
   LocalSkillCatalog,
   SkillCatalogError,
   parseSkillFrontmatter,
 } from '../src/task-center/session-skills.ts';
+import {
+  compareCodexSemver,
+  resolveCodexBinary,
+  resolveCodexCommand,
+} from '../src/task-center/codex-bin.ts';
 import { AttemptInbox } from '../src/task-center/live-input.ts';
 import {
   codexSendText,
@@ -772,4 +777,173 @@ test('review regressions: agy /compact isolation, Claude multi-command pairing, 
   ]) {
     assert.ok(openapi.components?.schemas?.[schemaName], `OpenAPI registers schema ${schemaName}`);
   }
+});
+
+test('resolveCodexBinary prefers newest Codex CLI across nvm/standalone/desktop installs and LocalSkillCatalog recovers from config reload errors', async t => {
+  assert.ok(compareCodexSemver('0.171.0', '0.171.0-alpha.13') > 0);
+  assert.ok(compareCodexSemver('0.171.0-alpha.13', '0.171.0-alpha.2') > 0);
+  assert.ok(compareCodexSemver('0.171.0-alpha.13', '0.162.1') > 0);
+  assert.equal(compareCodexSemver('0.171.0', '0.171.0'), 0);
+
+  const root = mkdtempSync(join(tmpdir(), 'codex-bin-and-fallback-'));
+  t.after(() => rmSync(root, { recursive: true, force: true, maxRetries: 3 }));
+
+  const home = join(root, 'home');
+  const dataDir = join(root, 'data');
+  const repoDir = join(root, 'repo');
+  const nvmBinDir = join(root, 'nvm', 'bin');
+  const nvmPkgDir = join(root, 'nvm', 'lib', 'node_modules', '@openai', 'codex');
+  const standaloneVerDir = join(home, '.codex', 'packages', 'standalone', '0.171.0');
+  const localBinDir = join(home, '.local', 'bin');
+  const macAppDir = join(root, 'ChatGPT.app', 'Contents', 'Resources', 'codex-cli');
+  const macAppBin = join(macAppDir, 'CodexCLI.app', 'Contents', 'MacOS', 'codex');
+  const brewBinDir = join(root, 'brew', 'bin');
+
+  for (const d of [
+    home, dataDir, repoDir, nvmBinDir, join(nvmPkgDir, 'bin'),
+    join(standaloneVerDir, 'bin'), localBinDir, dirname(macAppBin), brewBinDir,
+  ]) mkdirSync(d, { recursive: true });
+
+  // 1. 构造三套不同版本的 Codex 安装：旧版 nvm 0.162.1（模拟排在 PATH 最前）、独立安装器 0.171.0、桌面端内置 0.171.0-alpha.13
+  writeFileSync(join(nvmPkgDir, 'package.json'), JSON.stringify({ name: '@openai/codex', version: '0.162.1' }));
+  const oldCodexJs = join(nvmPkgDir, 'bin', 'codex.js');
+  writeFileSync(oldCodexJs, [
+    `#!${process.execPath}`,
+    'const readline = require("node:readline");',
+    'if (process.argv.includes("--version")) { console.log("codex-cli 0.162.1"); process.exit(0); }',
+    'const rl = readline.createInterface({ input: process.stdin });',
+    'rl.on("line", line => {',
+    '  const msg = JSON.parse(line);',
+    '  if (msg.id === 1) console.log(JSON.stringify({ id: 1, result: { userAgent: "codex/0.162.1" } }));',
+    '  if (msg.id === 2) console.log(JSON.stringify({ id: 2, result: { data: [{ cwd: msg.params?.cwds?.[0] || "", skills: [], errors: [{ path: msg.params?.cwds?.[0] || "", message: "failed to reload config: config.toml:236:1: invalid type: map, expected a boolean" }] }] } }));',
+    '});',
+  ].join('\n'));
+  chmodSync(oldCodexJs, 0o755);
+  const nvmCodexLink = join(nvmBinDir, 'codex');
+  symlinkSync(oldCodexJs, nvmCodexLink);
+
+  writeFileSync(join(standaloneVerDir, 'codex-package.json'), JSON.stringify({ version: '0.171.0', entrypoint: 'bin/codex' }));
+  const standaloneBin = join(standaloneVerDir, 'bin', 'codex');
+  const skillFile = join(home, '.codex', 'skills', 'alpha-skill', 'SKILL.md');
+  writeSkill(join(home, '.codex', 'skills'), 'alpha-skill', 'Alpha user skill');
+  writeFileSync(standaloneBin, [
+    `#!${process.execPath}`,
+    'const readline = require("node:readline");',
+    'if (process.argv.includes("--version")) { console.log("codex-cli 0.171.0"); process.exit(0); }',
+    'const rl = readline.createInterface({ input: process.stdin });',
+    'rl.on("line", line => {',
+    '  const msg = JSON.parse(line);',
+    '  if (msg.id === 1) console.log(JSON.stringify({ id: 1, result: { userAgent: "codex/0.171.0" } }));',
+    `  if (msg.id === 2) console.log(JSON.stringify({ id: 2, result: { data: [{ cwd: msg.params?.cwds?.[0] || "", skills: [{ name: "alpha-skill", description: "Alpha user skill", path: ${JSON.stringify(skillFile)}, scope: "user", enabled: true }], errors: [] }] } }));`,
+    '});',
+  ].join('\n'));
+  chmodSync(standaloneBin, 0o755);
+  symlinkSync(standaloneVerDir, join(home, '.codex', 'packages', 'standalone', 'current'));
+  const localCodexLink = join(localBinDir, 'codex');
+  symlinkSync(join(home, '.codex', 'packages', 'standalone', 'current', 'bin', 'codex'), localCodexLink);
+
+  writeFileSync(join(macAppDir, 'codex-package.json'), JSON.stringify({ version: '0.171.0-alpha.13', entrypoint: 'bin/codex' }));
+  writeFileSync(macAppBin, `#!/bin/sh\necho "codex-cli 0.171.0-alpha.13"\n`);
+  chmodSync(macAppBin, 0o755);
+
+  const envWithStaleNvmFirst = {
+    HOME: home,
+    PATH: [nvmBinDir, localBinDir, dirname(process.execPath)].join(delimiter),
+  };
+
+  // PATH 里旧版 nvm 0.162.1 排在最前时，应自动选出新版独立安装器 0.171.0
+  assert.equal(
+    resolveCodexBinary(envWithStaleNvmFirst, { platform: 'darwin', includeMacAppBundles: true, macAppCandidates: [macAppBin] }),
+    localCodexLink,
+  );
+  // 缺少独立安装器时，应选出 macOS 桌面端 0.171.0-alpha.13 而非旧版 nvm 0.162.1
+  const envWithoutStandalone = { HOME: join(root, 'other-home'), PATH: nvmBinDir };
+  assert.equal(
+    resolveCodexBinary(envWithoutStandalone, { platform: 'darwin', includeMacAppBundles: true, macAppCandidates: [macAppBin] }),
+    macAppBin,
+  );
+  // 若 PATH 中存在更高版本（无静态清单，经 --version 识别为 0.180.0），应优先选出 0.180.0
+  const brewCodex = join(brewBinDir, 'codex');
+  writeFileSync(brewCodex, '#!/bin/sh\necho "codex-cli 0.180.0"\n');
+  chmodSync(brewCodex, 0o755);
+  assert.equal(
+    resolveCodexBinary({ HOME: home, PATH: [nvmBinDir, brewBinDir].join(delimiter) }, { platform: 'darwin', includeMacAppBundles: false }),
+    brewCodex,
+  );
+  // resolveCodexCommand 仅对未限定路径的 bare "codex" 做解析，显式路径 / fixture 原样保留
+  assert.deepEqual(
+    resolveCodexCommand(['codex', 'app-server'], envWithStaleNvmFirst, { platform: 'darwin', includeMacAppBundles: false }),
+    [localCodexLink, 'app-server'],
+  );
+  assert.deepEqual(
+    resolveCodexCommand([process.execPath, '/tmp/fixture.cjs'], envWithStaleNvmFirst),
+    [process.execPath, '/tmp/fixture.cjs'],
+  );
+
+  // 2. 真实子进程端到端：不传 probeCodex / codexCommand，直接走 LocalSkillCatalog.warm 应命中 0.171.0 并成功扫出技能
+  const catalogLive = new LocalSkillCatalog(join(dataDir, 'live'), { env: envWithStaleNvmFirst });
+  t.after(() => catalogLive.stop());
+  await catalogLive.warm(['codex'], repoDir);
+  const project = { id: 'p', name: '偃师', workspaceDir: repoDir };
+  const liveSnap = catalogLive.snapshot({ engines: ['codex'], projects: [project], selectedProjectId: 'p' });
+  assert.ok(liveSnap.skills.some(s => s.engine === 'codex' && s.name === 'alpha-skill'), 'real warm picks 0.171.0 over stale nvm 0.162.1');
+  assert.equal(liveSnap.diagnostics.length, 0);
+
+  // 3. 当 skills/list 仍因 config.toml 重载失败返回 skills=[] + errors 时：自动回落磁盘扫描并保留诊断提示
+  const fbHome = join(root, 'fb-home');
+  const fbRepo = join(root, 'fb-repo');
+  mkdirSync(join(fbHome, '.codex', 'skills'), { recursive: true });
+  mkdirSync(fbRepo, { recursive: true });
+  writeSkill(join(fbRepo, '.agents', 'skills'), 'repo-agents-skill', 'Repo .agents skill');
+  writeSkill(join(fbRepo, '.codex', 'skills'), 'repo-codex-skill', 'Repo .codex skill');
+  const sharedTarget = writeSkill(join(fbHome, '.agents', 'skills'), 'disabled-link-skill', 'Disabled via symlink path');
+  symlinkSync(sharedTarget, join(fbHome, '.codex', 'skills', 'disabled-link-skill'));
+  writeSkill(join(fbHome, '.codex', 'skills'), 'enabled-user-skill', 'Enabled user skill');
+  writeSkill(join(fbHome, '.codex', 'skills', '.system'), 'builtin-system-skill', 'Builtin system skill');
+  writeFileSync(join(fbHome, '.codex', 'config.toml'), [
+    '[[skills.config]]',
+    `path = "${join(fbHome, '.codex', 'skills', 'disabled-link-skill', 'SKILL.md')}"`,
+    'enabled = false',
+    '',
+    '[features.async_compaction]',
+    'enabled = true',
+  ].join('\n'));
+
+  const fbProject = { id: 'fb', name: 'Fallback', workspaceDir: fbRepo };
+  const catalogFallback = new LocalSkillCatalog(join(dataDir, 'fallback'), {
+    env: { HOME: fbHome },
+    probeCodex: async () => ({
+      skills: [],
+      errors: [{ path: fbRepo, message: 'failed to reload config: config.toml:236:1: invalid type: map, expected a boolean' }],
+    }),
+  });
+  t.after(() => catalogFallback.stop());
+  await catalogFallback.warm(['codex'], fbRepo);
+
+  const fbSnap = catalogFallback.snapshot({ engines: ['codex'], projects: [fbProject], selectedProjectId: 'fb' });
+  assert.ok(fbSnap.skills.some(s => s.engine === 'codex' && s.name === 'repo-agents-skill' && s.scope === 'project'));
+  assert.ok(fbSnap.skills.some(s => s.engine === 'codex' && s.name === 'repo-codex-skill' && s.scope === 'project'));
+  assert.ok(fbSnap.skills.some(s => s.engine === 'codex' && s.name === 'enabled-user-skill' && s.scope === 'user' && s.enabled));
+  assert.ok(fbSnap.skills.some(s => s.engine === 'codex' && s.name === 'builtin-system-skill' && s.scope === 'builtin'));
+  const disabledLink = fbSnap.skills.find(s => s.engine === 'codex' && s.name === 'disabled-link-skill');
+  assert.ok(disabledLink, 'symlinked skill discovered in fallback');
+  assert.equal(disabledLink.enabled, false, 'symlinked skill respects [[skills.config]] disabled path in config.toml');
+  assert.ok(
+    fbSnap.diagnostics.some(d => d.engine === 'codex' && d.message.includes('failed to reload config')),
+    'original reload config diagnostic must be preserved alongside fallback skills',
+  );
+  const fbSlash = catalogFallback.slashCatalog({ engine: 'codex', scope: 'session', project: fbProject });
+  assert.ok(fbSlash.skills.some(s => s.name === 'enabled-user-skill'));
+  assert.equal(fbSlash.skills.some(s => s.name === 'disabled-link-skill'), false);
+
+  // 对照：若 skills/list 无报错且确实为空，不应伪造回落技能
+  const catalogEmptyOk = new LocalSkillCatalog(join(dataDir, 'empty-ok'), {
+    env: { HOME: fbHome },
+    probeCodex: async () => ({ skills: [], errors: [] }),
+  });
+  t.after(() => catalogEmptyOk.stop());
+  await catalogEmptyOk.warm(['codex'], fbRepo);
+  const emptySnap = catalogEmptyOk.snapshot({ engines: ['codex'], projects: [fbProject], selectedProjectId: 'fb' });
+  assert.equal(emptySnap.skills.length, 0);
+  assert.equal(emptySnap.diagnostics.length, 0);
 });

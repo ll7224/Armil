@@ -13,6 +13,7 @@ import { closeSync, existsSync, lstatSync, mkdirSync, openSync, readdirSync, rea
 import { homedir } from 'node:os';
 import { basename, dirname, isAbsolute, join, relative, resolve } from 'node:path';
 import { parse as parseYaml } from 'yaml';
+import { resolveCodexCommand } from './codex-bin.js';
 import type { SessionModelEngine } from './session-model.js';
 
 export type SkillEngine = SessionModelEngine;
@@ -826,7 +827,11 @@ function readCodexDisabledConfig(env: NodeJS.ProcessEnv): { disabledPaths: Set<s
     let curEnabled: boolean | undefined;
     const flush = () => {
       if (!inSkillsConfig || curEnabled !== false) return;
-      if (curPath) disabledPaths.add(curPath);
+      if (curPath) {
+        disabledPaths.add(curPath);
+        const resolved = safeRealpath(curPath);
+        if (resolved) disabledPaths.add(resolved);
+      }
       if (curName) disabledNames.add(curName);
     };
     for (const raw of lines) {
@@ -1082,7 +1087,44 @@ function scanClaudeInstalledPlugins(claudeHome: string, diagnostics: SkillDiagno
   return out;
 }
 
-/** Codex 磁盘回落扫描（仅在未探测到 app-server 响应时使用） */
+function applyCodexDisabledConfig(skills: readonly DiscoveredSkill[], env: NodeJS.ProcessEnv): void {
+  const { disabledPaths, disabledNames } = readCodexDisabledConfig(env);
+  for (const skill of skills) {
+    const rawEntryPath = join(skill.originPath, 'SKILL.md');
+    const disabled = disabledPaths.has(skill.entryFilePath)
+      || disabledPaths.has(skill.originPath)
+      || disabledPaths.has(rawEntryPath)
+      || disabledNames.has(skill.name);
+    if (disabled) {
+      skill.enabled = false;
+      skill.hiddenInMenu = true;
+    }
+  }
+}
+
+function scanCodexRepoSkills(
+  repoRoot: string,
+  projectId: string | undefined,
+  env: NodeJS.ProcessEnv,
+  diagnostics: SkillDiagnosticError[],
+): DiscoveredSkill[] {
+  const raw: DiscoveredSkill[] = [];
+  for (const dotDir of ['.agents', '.codex']) {
+    raw.push(...scanSkillDirectory({
+      engine: 'codex',
+      dir: join(repoRoot, dotDir, 'skills'),
+      scope: 'project',
+      toggleCapability: 'native_global',
+      projectId,
+      diagnostics,
+    }));
+  }
+  const deduped = deduplicateByResolvedPath(raw);
+  applyCodexDisabledConfig(deduped, env);
+  return deduped;
+}
+
+/** Codex 磁盘回落扫描（在未探测到 app-server 响应或 skills/list 因配置重载失败返回空列表时使用） */
 export function scanCodexFallbackDiskSkills(params: {
   env: NodeJS.ProcessEnv;
   project?: SkillProjectInfo;
@@ -1093,17 +1135,18 @@ export function scanCodexFallbackDiskSkills(params: {
   const diagnostics: SkillDiagnosticError[] = [];
   const raw: DiscoveredSkill[] = [];
   const repoRoot = params.worktree || params.project?.workspaceDir;
-  const { disabledPaths, disabledNames } = readCodexDisabledConfig(params.env);
 
   if (repoRoot && existsSync(repoRoot)) {
-    raw.push(...scanSkillDirectory({
-      engine: 'codex',
-      dir: join(repoRoot, '.agents', 'skills'),
-      scope: 'project',
-      toggleCapability: 'native_global',
-      projectId: params.project?.id,
-      diagnostics,
-    }));
+    for (const dotDir of ['.agents', '.codex']) {
+      raw.push(...scanSkillDirectory({
+        engine: 'codex',
+        dir: join(repoRoot, dotDir, 'skills'),
+        scope: 'project',
+        toggleCapability: 'native_global',
+        projectId: params.project?.id,
+        diagnostics,
+      }));
+    }
   }
   raw.push(...scanSkillDirectory({
     engine: 'codex',
@@ -1119,17 +1162,16 @@ export function scanCodexFallbackDiskSkills(params: {
     toggleCapability: 'native_global',
     diagnostics,
   }));
+  raw.push(...scanSkillDirectory({
+    engine: 'codex',
+    dir: join(codexHome, 'skills', '.system'),
+    scope: 'builtin',
+    toggleCapability: 'native_global',
+    diagnostics,
+  }));
 
   const deduped = deduplicateByResolvedPath(raw);
-  for (const skill of deduped) {
-    const disabled = disabledPaths.has(skill.entryFilePath)
-      || disabledPaths.has(skill.originPath)
-      || disabledNames.has(skill.name);
-    if (disabled) {
-      skill.enabled = false;
-      skill.hiddenInMenu = true;
-    }
-  }
+  applyCodexDisabledConfig(deduped, params.env);
   return { skills: deduped, diagnostics };
 }
 
@@ -1180,6 +1222,18 @@ export function normalizeCodexSkills(
     });
   }
   return out;
+}
+
+function deduplicateDiagnostics(diagnostics: readonly SkillDiagnosticError[]): SkillDiagnosticError[] {
+  const seen = new Set<string>();
+  const result: SkillDiagnosticError[] = [];
+  for (const diag of diagnostics) {
+    const key = `${diag.engine}\0${diag.path}\0${diag.message}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    result.push(diag);
+  }
+  return result;
 }
 
 /** 同一引擎内若同一真实路径通过多个扫描根重复发现（如 ~/.gemini/config/skills 与 ~/.agents/skills 软链相同），保留最先/高优先级条目 */
@@ -1416,7 +1470,7 @@ function watchedSkillPathsForEngine(engine: SkillEngine, env: NodeJS.ProcessEnv,
   } else if (engine === 'codex') {
     const dir = env.CODEX_HOME || join(home, '.codex');
     paths.push(join(dir, 'config.toml'), join(dir, 'skills'), join(home, '.agents', 'skills'));
-    for (const p of projectDirs) paths.push(join(p, '.agents', 'skills'));
+    for (const p of projectDirs) paths.push(join(p, '.agents', 'skills'), join(p, '.codex', 'skills'));
   } else {
     paths.push(
       join(home, '.gemini', 'config', 'skills'),
@@ -1618,7 +1672,7 @@ export class LocalSkillCatalog {
           const cwds = projectDir ? [projectDir] : [];
           const res = this.options.probeCodex
             ? await this.options.probeCodex(cwds)
-            : await probeCodexSkillsCli(this.options.codexCommand ?? ['codex', 'app-server'], cwds, env, timeoutMs);
+            : await probeCodexSkillsCli(resolveCodexCommand(this.options.codexCommand, env), cwds, env, timeoutMs);
           if (res) {
             this.cache = {
               ...this.cache,
@@ -1630,6 +1684,7 @@ export class LocalSkillCatalog {
               ...this.cache,
               codex: { skills: this.cache.codex?.skills ?? [], errors: this.cache.codex?.errors ?? [], ...this.cache.codex, error: '未探测到 Codex app-server 响应，已回落磁盘扫描' },
             };
+            this.invalidateScanCache();
           }
         } else if (engine === 'claude-code') {
           const res = this.options.probeClaude
@@ -1647,6 +1702,7 @@ export class LocalSkillCatalog {
               ...this.cache,
               claude: { commands: this.cache.claude?.commands ?? [], ...this.cache.claude, error: '未探测到 Claude initialize 响应，已展示磁盘扫描结果' },
             };
+            this.invalidateScanCache();
           }
         } else {
           // agy：仅记录刷新时间，保持零 session/new 污染
@@ -1663,6 +1719,7 @@ export class LocalSkillCatalog {
           if (engine === 'codex') this.cache = { ...this.cache, codex: { skills: this.cache.codex?.skills ?? [], errors: this.cache.codex?.errors ?? [], ...this.cache.codex, error: message } };
           else if (engine === 'claude-code') this.cache = { ...this.cache, claude: { commands: this.cache.claude?.commands ?? [], ...this.cache.claude, error: message } };
           else this.cache = { ...this.cache, agy: { runtimeCommands: this.cache.agy?.runtimeCommands ?? [], ...this.cache.agy, error: message } };
+          this.invalidateScanCache();
         }
       } finally {
         this.inflight.delete(engine);
@@ -1740,40 +1797,36 @@ export class LocalSkillCatalog {
       }
       return { skills: annotateShadowing(scanned.skills), diagnostics: scanned.diagnostics };
     }
-    // Codex：优先用缓存的 skills/list（如 cwd 匹配或无特定 worktree），再叠合 worktree 仓库技能
+    // Codex：优先用缓存的 skills/list（如 cwd 匹配或无特定 worktree），再叠合 worktree 仓库技能；
+    // 若 skills/list 因配置重载失败等报错返回空列表，则回落磁盘扫描并保留原始诊断提示，避免技能全空。
     const cachedCodex = this.cache.codex;
     const repoRoot = worktree || project?.workspaceDir;
-    if (cachedCodex && (cachedCodex.skills.length > 0 || cachedCodex.probedAt)) {
-      const diagnostics: SkillDiagnosticError[] = (cachedCodex.errors ?? []).map(err => ({
-        engine: 'codex',
-        path: err.path,
-        message: err.message,
-      }));
+    const codexDiagnostics: SkillDiagnosticError[] = (cachedCodex?.errors ?? []).map(err => ({
+      engine: 'codex',
+      path: err.path,
+      message: err.message,
+    }));
+    const codexUsableCache = Boolean(
+      cachedCodex
+      && (
+        cachedCodex.skills.length > 0
+        || (cachedCodex.probedAt && codexDiagnostics.length === 0 && !cachedCodex.error)
+      ),
+    );
+    if (cachedCodex && codexUsableCache) {
+      const diagnostics: SkillDiagnosticError[] = [...codexDiagnostics];
       let list = normalizeCodexSkills(cachedCodex.skills, project?.id);
-      // 如果指定了与缓存不同的 worktree/project，补充扫描该仓库的 .agents/skills
+      // 如果指定了与缓存不同的 worktree/project，补充扫描该仓库的 .agents/skills 与 .codex/skills
       if (repoRoot && cachedCodex.cwd && safeRealpath(repoRoot) !== safeRealpath(cachedCodex.cwd)) {
         const nonRepo = list.filter(item => item.scope !== 'project');
-        const repoSkills = scanSkillDirectory({
-          engine: 'codex',
-          dir: join(repoRoot, '.agents', 'skills'),
-          scope: 'project',
-          toggleCapability: 'native_global',
-          projectId: project?.id,
-          diagnostics,
-        });
-        const { disabledPaths, disabledNames } = readCodexDisabledConfig(env);
-        for (const s of repoSkills) {
-          if (disabledPaths.has(s.entryFilePath) || disabledNames.has(s.name)) {
-            s.enabled = false;
-            s.hiddenInMenu = true;
-          }
-        }
+        const repoSkills = scanCodexRepoSkills(repoRoot, project?.id, env, diagnostics);
         list = [...repoSkills, ...nonRepo];
       }
       return { skills: annotateShadowing(deduplicateByResolvedPath(list)), diagnostics };
     }
     const fallback = scanCodexFallbackDiskSkills({ env, project, worktree });
-    return { skills: annotateShadowing(fallback.skills), diagnostics: fallback.diagnostics };
+    const diagnostics = deduplicateDiagnostics([...codexDiagnostics, ...fallback.diagnostics]);
+    return { skills: annotateShadowing(fallback.skills), diagnostics };
   }
 
   /** 返回供 /api/v1/cockpit 引擎状态卡片使用的轻量计数（命中内存缓存时零磁盘 I/O） */
@@ -2044,7 +2097,7 @@ export class LocalSkillCatalog {
       const result = this.options.toggleCodex
         ? await this.options.toggleCodex({ path: targetConfigPath, name: skill.name, enabled: params.enabled })
         : await writeCodexSkillConfigCli(
-          this.options.codexCommand ?? ['codex', 'app-server'],
+          resolveCodexCommand(this.options.codexCommand, env),
           { path: targetConfigPath, enabled: params.enabled },
           env,
           timeoutMs,
