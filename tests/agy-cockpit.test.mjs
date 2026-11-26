@@ -360,6 +360,38 @@ test('agy resume refuses an external ACP process holding the conversation databa
   assert.deepEqual(await h.local.resumeState(h.store.getStageTask(h.stageId)), { available: true });
 });
 
+test('agy resume ignores read-only database readers such as the Antigravity hub language server, but not a writable sidecar handle', { skip: process.platform !== 'darwin' }, async t => {
+  // 2026-11-26：Antigravity 桌面 App 的 language_server（--subclient_type hub）以只读方式（lsof 的 FD 为 12r）
+  // 打开全部 agy 会话数据库，驾驶舱因此把所有休眠 / 中断的 agy 会话都判成「不能续接」，输入框被禁用。
+  const h = harness(t);
+  h.scheduler.start();
+  await until(() => h.local.session(h.store.getStageTask(h.stageId)).state === 'review');
+  await h.local.escape(h.store.getStageTask(h.stageId), 'now', 'admin');
+  await until(() => h.store.getStageTask(h.stageId).status === 'needs_attention');
+  const stage = h.store.getStageTask(h.stageId);
+  const databaseDir = join(h.home, '.gemini', 'antigravity-cli', 'conversations');
+  mkdirSync(databaseDir, { recursive: true });
+  const sid = h.local.session(stage).sessionId;
+  const database = join(databaseDir, `${sid}.db`); const shm = join(databaseDir, `${sid}.db-shm`);
+  writeFileSync(database, 'fixture database'); writeFileSync(shm, 'fixture shm');
+  // 同一个进程：先只读打开 .db；收到 SIGUSR1 后再以可写方式打开 .db-shm
+  const holder = spawn(process.execPath, ['-e', `const fs = require("node:fs"); fs.openSync(process.argv[1], "r"); process.on("SIGUSR1", () => { fs.openSync(process.argv[2], "r+"); console.log("writable"); }); console.log("ready"); setInterval(() => {}, 1000);`, database, shm], { stdio: ['ignore', 'pipe', 'ignore'] });
+  let output = ''; holder.stdout.on('data', bytes => { output += bytes; });
+  const holderExited = new Promise(resolve => holder.once('exit', resolve));
+  t.after(async () => { if (holder.exitCode === null) holder.kill('SIGTERM'); await holderExited; });
+  await until(() => output.includes('ready'));
+  assert.deepEqual(await h.local.resumeState(stage), { available: true }, 'a read-only reader cannot write the conversation');
+  const view = new LocalStageExecutor({ ...h.localOptions, resumeViewCacheTtlMs: 30 });
+  view.session(stage);
+  await until(() => view.session(stage).resume?.available === true);
+  holder.kill('SIGUSR1');
+  await until(() => output.includes('writable'));
+  const blocked = await h.local.resumeState(stage);
+  assert.equal(blocked.available, false, 'the same process with a writable sidecar is still a writer');
+  assert.match(blocked.reason, /数据库仍被其他进程打开/);
+  await until(() => view.session(stage).resume?.available === false);
+});
+
 test('agy session() polling avoids synchronous lsof event-loop stalls while catching wal-only DB holders and keeping resumeState() fresh', { skip: process.platform !== 'darwin' }, async t => {
   const h = harness(t);
   h.scheduler.start();
