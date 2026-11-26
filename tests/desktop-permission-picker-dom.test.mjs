@@ -180,6 +180,11 @@ test('permission picker: shared composer menu, keyboard dismissal, saved default
   await until(() => toggle('session')?.disabled === false);
   assert.equal(requests[0].input.permissionMode, 'auto');
   assert.equal(requests[0].input.agents.develop, 'agy');
+  const sessionLeftControls = document.querySelector('[data-session-compose] .cockpit-composer-controls');
+  const sessionSubmitGroup = document.querySelector('[data-session-compose] .session-actions.cockpit-composer-submit');
+  assert.ok(sessionLeftControls.contains(document.querySelector('[data-session-compose] [data-attach]')), 'attach stays on the left controls');
+  assert.ok(sessionSubmitGroup.contains(toggle('session')), 'session permission picker moves to the right next to send');
+  assert.ok(sessionSubmitGroup.contains(document.querySelector('[data-model-toggle="session"]')), 'session model picker moves to the right next to send');
   assert.equal(toggle('session').textContent.trim(), '', 'session permission trigger also renders icon only');
   assert.ok(toggle('session').querySelector('svg'));
   assert.ok(document.querySelector('[data-model-toggle="session"] .cockpit-me-trigger-icon svg'), 'session model trigger renders leading SVG icon');

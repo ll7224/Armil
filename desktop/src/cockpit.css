@@ -142,12 +142,17 @@
 
 /* 引擎品牌色（仅用于 Agent 图标辨识，适配亮暗主题） */
 .is-engine-claude { color: #d97757; }
-.is-engine-codex { color: var(--ink); }
-.is-engine-agy, .is-engine-gemini { color: var(--run); }
+.is-engine-codex { color: #5b63f0; }
+.is-engine-agy { color: #3f6ff2; }
+.is-engine-gemini { color: var(--run); }
 .is-engine-default { color: var(--ink-2); }
 :root[data-theme="dark"] .is-engine-claude { color: #e89072; }
+:root[data-theme="dark"] .is-engine-codex { color: #7c83ff; }
+:root[data-theme="dark"] .is-engine-agy { color: #6d93ff; }
 @media (prefers-color-scheme: dark) {
   :root:not([data-theme="light"]) .is-engine-claude { color: #e89072; }
+  :root:not([data-theme="light"]) .is-engine-codex { color: #7c83ff; }
+  :root:not([data-theme="light"]) .is-engine-agy { color: #6d93ff; }
 }
 
 /* 底部折叠归档区：默认收起，不占活跃收件箱空间 */
@@ -357,10 +362,13 @@
 .session-head-actions { display: inline-flex; flex-wrap: wrap; align-items: center; justify-content: flex-end; gap: 8px; flex: none; }
 .session-head-actions .btn-line, .session-head-actions .btn-grease { height: 30px; padding: 0 12px; font-size: 12px; border-radius: 5px; }
 .session-escape-options { display: inline-flex; flex-wrap: wrap; align-items: center; gap: 6px; justify-content: flex-end; }
-.session-actions { display: inline-flex; flex-wrap: wrap; align-items: center; justify-content: flex-end; gap: 8px; margin-left: auto; }
+.session-actions { display: inline-flex; flex-wrap: wrap; align-items: center; justify-content: flex-end; gap: 6px; margin-left: auto; }
 .session-actions > [data-session-context],
 .session-actions > [data-session-handoff] { display: inline-flex; align-items: center; }
-.session-actions > [data-session-context][hidden] { display: none; }
+.session-actions > [data-session-context][hidden],
+.session-actions > [data-session-handoff][hidden] { display: none; }
+.cockpit-session-compose-controls { gap: 2px; }
+.cockpit-session-compose-controls:empty { display: none; }
 .cockpit-context-anchor { position: relative; display: inline-flex; align-items: center; }
 .cockpit-context-btn { display: inline-flex; align-items: center; gap: 5px; height: 30px; padding: 0 7px; border: 1px solid transparent; border-radius: 6px; background: transparent; color: var(--ink-2); font-size: 12px; font-weight: 500; cursor: pointer; transition: background-color 140ms var(--ease), border-color 140ms var(--ease), color 140ms var(--ease); }
 .cockpit-context-btn:hover, .cockpit-context-btn:focus-visible { background: var(--sunk); color: var(--ink); outline: none; }
