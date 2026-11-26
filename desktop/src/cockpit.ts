@@ -219,6 +219,8 @@ export interface Session {
   handoffReady?: { available: boolean; round?: number; reason?: string };
   changes?: { files: number; additions: number; deletions: number };
   resume?: { available: boolean; reason?: string };
+  hibernated?: { at: string; reason: 'idle' | 'account_changed' | 'manual'; message?: string };
+  retireAfterTurn?: boolean;
 }
 export interface CockpitItem { workItem: WorkItem; stage: StageTask; session: Session }
 export interface SessionArchiveResult { workItem: WorkItem; changed: boolean }

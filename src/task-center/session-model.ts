@@ -7,6 +7,18 @@ import { existsSync, mkdirSync, readFileSync, renameSync, statSync, writeFileSyn
 import { homedir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { resolveCodexCommand } from './codex-bin.js';
+import {
+  activeAgyProbeHomeNames,
+  cleanupOrphanAgyProbeHomes,
+  createDefaultAgyAuthAdapter,
+  detectAgyUsesApiKey,
+  maskEmail,
+  withAgyIsolatedEnv,
+  type AgyAccountChangeEvent,
+  type AgyAuthAdapter,
+  type AgyAuthSnapshot,
+} from './agy-auth.js';
+export { maskEmail };
 
 export type SessionModelEngine = 'claude-code' | 'codex' | 'agy';
 export type SessionModelOptionSource = 'default' | 'config' | 'cli' | 'builtin';
@@ -189,16 +201,6 @@ export function validateSessionModel(engine: string, model: string, knownAgyValu
     throw new Error(`agy ACP 当前不支持模型 ${trimmed}（可选：${knownAgyValues.join('、')}）`);
   }
   return trimmed;
-}
-
-export function maskEmail(raw?: string | null): string | undefined {
-  if (typeof raw !== 'string') return undefined;
-  const trimmed = raw.trim();
-  const at = trimmed.indexOf('@');
-  if (at <= 0 || at >= trimmed.length - 1) return undefined;
-  const local = trimmed.slice(0, at);
-  const domain = trimmed.slice(at + 1);
-  return `${local[0]}***@${domain}`;
 }
 
 export function extractSafeHost(rawUrl?: string | null): string | undefined {
@@ -1148,6 +1150,7 @@ async function probeAgyAcpAuth(
   env: NodeJS.ProcessEnv,
   timeoutMs: number,
   onVersion?: (version: string) => void,
+  preferredAuthMethod: 'oauth-personal' | 'gemini-api-key' = 'oauth-personal',
 ): Promise<{ version?: string; tierName?: string } | undefined> {
   const [bin, ...baseArgs] = command;
   if (!bin) return undefined;
@@ -1188,7 +1191,9 @@ async function probeAgyAcpAuth(
               onVersion?.(version);
             }
             const methods = Array.isArray(msg.result.authMethods) ? msg.result.authMethods as Array<{ id?: unknown }> : [];
-            const methodId = typeof methods[0]?.id === 'string' ? methods[0].id : 'oauth-personal';
+            const preferred = methods.find(method => method.id === preferredAuthMethod);
+            const fallback = methods.find(method => typeof method.id === 'string');
+            const methodId = typeof preferred?.id === 'string' ? preferred.id : typeof fallback?.id === 'string' ? fallback.id : preferredAuthMethod;
             child.stdin?.write(`${JSON.stringify({ jsonrpc: '2.0', id: 2, method: 'authenticate', params: { methodId } })}\n`);
           } else if (msg.id === 2) {
             const meta = (msg.result?._meta as { antigravity?: { tier?: { name?: unknown } } } | undefined)?.antigravity;
@@ -1275,45 +1280,68 @@ async function probeAgyQuotaCli(
   };
 }
 
-async function probeAgyStatusAndModels(command: string[], env: NodeJS.ProcessEnv, timeoutMs: number): Promise<CatalogEngineEntry | undefined> {
-  // initialize 响应在毫秒级即返回版本号；确认 >= 1.1.11 且无 GEMINI_API_KEY 时立即并行拉起 /usage 与 /credits，避免与 models/authenticate 串行叠加耗时
-  let eagerQuotaPromise: Promise<AgyQuotaProbeResult | undefined> | undefined;
-  const [models, auth] = await Promise.all([
-    probeAgyModelsCli(command, env, timeoutMs),
-    probeAgyAcpAuth(command, env, timeoutMs, version => {
-      if (!env.GEMINI_API_KEY && supportsAgyPrintUsage(version) && !eagerQuotaPromise) {
-        eagerQuotaPromise = probeAgyQuotaCli(command, env, timeoutMs, true);
-      }
-    }),
-  ]);
-  if (!models && !auth) return undefined;
-  let hasApiKey = Boolean(env.GEMINI_API_KEY && !auth?.tierName);
-  let quotaResult: AgyQuotaProbeResult | undefined;
-  const printUsageSupported = supportsAgyPrintUsage(auth?.version);
-  if (!hasApiKey && printUsageSupported) {
-    quotaResult = await (eagerQuotaPromise ?? probeAgyQuotaCli(command, env, timeoutMs, true));
-    if (quotaResult?.apiKeyDetected) hasApiKey = true;
-  }
-  const quota = !hasApiKey && quotaResult?.quota?.windows.length ? quotaResult.quota : undefined;
-  const quotaState: CockpitEngineQuotaState = hasApiKey
-    ? 'relay'
-    : quota
-      ? 'available'
-      : auth?.version && !printUsageSupported
-        ? 'unsupported'
-        : 'unavailable';
-  return {
-    options: models?.options ?? [],
-    ...(models?.detectedDefault ? { detectedDefault: models.detectedDefault } : {}),
-    ...(models?.defaultSupportedEfforts ? { defaultSupportedEfforts: models.defaultSupportedEfforts } : {}),
-    ...(models?.defaultEffort ? { defaultEffort: models.defaultEffort } : {}),
-    ...(auth?.version ? { version: auth.version } : {}),
-    routeKind: hasApiKey ? 'api-key' : 'official',
-    routeLabel: auth?.tierName ?? (hasApiKey ? 'Gemini API Key' : 'Antigravity'),
-    quotaState,
-    ...(quota ? { quota } : {}),
-    probedAt: new Date().toISOString(),
+async function probeAgyStatusAndModels(
+  command: string[],
+  env: NodeJS.ProcessEnv,
+  timeoutMs: number,
+  options?: { dataDir: string; agyAuth: AgyAuthAdapter; agyCredentialIsolation: boolean; preloadedAuth?: AgyAuthSnapshot },
+): Promise<CatalogEngineEntry | undefined> {
+  const runProbe = async (probeEnv: NodeJS.ProcessEnv, accountLabel?: string): Promise<CatalogEngineEntry | undefined> => {
+    const usesApiKey = detectAgyUsesApiKey(command, env);
+    const preferredAuthMethod = usesApiKey ? 'gemini-api-key' : 'oauth-personal';
+    // initialize 响应在毫秒级即返回版本号；确认 >= 1.1.11 且无 GEMINI_API_KEY 时立即并行拉起 /usage 与 /credits，避免与 models/authenticate 串行叠加耗时
+    let eagerQuotaPromise: Promise<AgyQuotaProbeResult | undefined> | undefined;
+    const [models, auth] = await Promise.all([
+      probeAgyModelsCli(command, probeEnv, timeoutMs),
+      probeAgyAcpAuth(command, probeEnv, timeoutMs, version => {
+        if (!usesApiKey && supportsAgyPrintUsage(version) && !eagerQuotaPromise) {
+          eagerQuotaPromise = probeAgyQuotaCli(command, probeEnv, timeoutMs, true);
+        }
+      }, preferredAuthMethod),
+    ]);
+    if (!models && !auth) return undefined;
+    let hasApiKey = Boolean(usesApiKey && !auth?.tierName);
+    let quotaResult: AgyQuotaProbeResult | undefined;
+    const printUsageSupported = supportsAgyPrintUsage(auth?.version);
+    if (!hasApiKey && printUsageSupported) {
+      quotaResult = await (eagerQuotaPromise ?? probeAgyQuotaCli(command, probeEnv, timeoutMs, true));
+      if (quotaResult?.apiKeyDetected) hasApiKey = true;
+    }
+    const quota = !hasApiKey && quotaResult?.quota?.windows.length ? quotaResult.quota : undefined;
+    const quotaState: CockpitEngineQuotaState = hasApiKey
+      ? 'relay'
+      : quota
+        ? 'available'
+        : auth?.version && !printUsageSupported
+          ? 'unsupported'
+          : 'unavailable';
+    return {
+      options: models?.options ?? [],
+      ...(models?.detectedDefault ? { detectedDefault: models.detectedDefault } : {}),
+      ...(models?.defaultSupportedEfforts ? { defaultSupportedEfforts: models.defaultSupportedEfforts } : {}),
+      ...(models?.defaultEffort ? { defaultEffort: models.defaultEffort } : {}),
+      ...(auth?.version ? { version: auth.version } : {}),
+      routeKind: hasApiKey ? 'api-key' : 'official',
+      routeLabel: auth?.tierName ?? (hasApiKey ? 'Gemini API Key' : 'Antigravity'),
+      ...(!hasApiKey && accountLabel ? { accountLabel } : {}),
+      quotaState,
+      ...(quota ? { quota } : {}),
+      probedAt: new Date().toISOString(),
+    };
   };
+
+  if (options) {
+    return withAgyIsolatedEnv({
+      baseDir: options.dataDir,
+      command,
+      env,
+      adapter: options.agyAuth,
+      enabled: options.agyCredentialIsolation,
+      ...(options.preloadedAuth ? { preloadedAuth: options.preloadedAuth } : {}),
+      run: (isolatedEnv, authSnap) => runProbe(isolatedEnv, authSnap.accountLabel),
+    });
+  }
+  return runProbe(env);
 }
 
 export function watchedFilesForEngine(engine: SessionModelEngine, env: NodeJS.ProcessEnv = process.env): string[] {
@@ -1364,15 +1392,28 @@ export interface LocalModelCatalogOptions {
   watchIntervalMs?: number;
   watchDebounceMs?: number;
   staleThresholdMs?: number;
+  /** agy 凭据识别适配器（支持 macOS Keychain / 文件令牌及未来驾驶舱内多账号切换） */
+  agyAuth?: AgyAuthAdapter;
+  /** 短生命周期 agy 探测子进程是否启用隔离 HOME（缺省 true） */
+  agyCredentialIsolation?: boolean;
+  /** 检测到 agy 激活账号变化时的即时回调（不经过防抖，用于立刻回收旧账号常驻进程） */
+  onAgyAccountChanged?: (event: AgyAccountChangeEvent) => void | Promise<void>;
 }
 
 /** 本机模型目录与引擎状态缓存：<dataDir>/local-model-catalog.json，同步供读接口消费、异步探测、文件变更监听与运行时回写。 */
 export class LocalModelCatalog {
   private readonly file: string;
+  private readonly agyAuth: AgyAuthAdapter;
   private cache: PersistedCatalog = {};
   private readonly inflight = new Map<SessionModelEngine, Promise<void>>();
   private agyQuotaInflight?: Promise<void>;
   private lastAgyQuotaProbeAt = 0;
+  private agyAuthInitialized = false;
+  private agyMetadataFp?: string;
+  private agyAccountKey?: string;
+  private agyAccountLabel?: string;
+  private agyAuthCheckInflight?: Promise<boolean>;
+  private agyAccountChangeHandler?: (event: AgyAccountChangeEvent) => void | Promise<void>;
   private readonly runtimeAlerts = new Map<SessionModelEngine, CockpitEngineAlert>();
   private readonly watchedFingerprints = new Map<SessionModelEngine, string>();
   private readonly debounceTimers = new Map<SessionModelEngine, ReturnType<typeof setTimeout>>();
@@ -1383,7 +1424,22 @@ export class LocalModelCatalog {
 
   constructor(private readonly dataDir: string, private readonly options: LocalModelCatalogOptions = {}) {
     this.file = join(dataDir, CATALOG_FILE);
+    this.agyAuth = options.agyAuth ?? createDefaultAgyAuthAdapter();
+    this.agyAccountChangeHandler = options.onAgyAccountChanged;
     this.cache = this.load();
+  }
+
+  /** 注册或替换 agy 账号切换回调（供核心组装阶段连接 LocalStageExecutor） */
+  setAgyAccountChangeHandler(handler?: (event: AgyAccountChangeEvent) => void | Promise<void>): void {
+    this.agyAccountChangeHandler = handler;
+  }
+
+  /** 返回当前已知的 agy 激活账号指纹与脱敏展示名 */
+  currentAgyAccount(): { accountKey?: string; accountLabel?: string } {
+    return {
+      ...(this.agyAccountKey ? { accountKey: this.agyAccountKey } : {}),
+      ...(this.agyAccountLabel ? { accountLabel: this.agyAccountLabel } : {}),
+    };
   }
 
   private load(): PersistedCatalog {
@@ -1552,7 +1608,14 @@ export class LocalModelCatalog {
             this.options.probeAgyQuota(),
             new Promise<undefined>(resolve => setTimeout(() => resolve(undefined), timeoutMs)),
           ])
-          : await probeAgyQuotaCli(this.options.agyCommand ?? ['agy', 'acp'], env, timeoutMs, false);
+          : await withAgyIsolatedEnv({
+            baseDir: this.dataDir,
+            command: this.options.agyCommand ?? ['agy', 'acp'],
+            env,
+            adapter: this.agyAuth,
+            enabled: this.options.agyCredentialIsolation ?? true,
+            run: isolatedEnv => probeAgyQuotaCli(this.options.agyCommand ?? ['agy', 'acp'], isolatedEnv, timeoutMs, false),
+          });
         if (this.stopped || !res) return;
         const latest = this.cache.agy;
         if (res.apiKeyDetected) {
@@ -1599,7 +1662,118 @@ export class LocalModelCatalog {
     return task;
   }
 
-  /** 启动周期巡检与本机凭据/配置文件 mtime 变更监听（防抖触发单引擎重探） */
+  /**
+   * 立即检测 agy 原生凭据是否发生账号切换：
+   * 1. 先比对轻量元数据指纹（macOS Keychain 公开属性 + 文件 mtime），未变化或钥匙串瞬态不可读（锁屏/超时）时保持基线、绝不误回收；
+   * 2. 元数据变化时才读取并比对不可逆 accountKey，同账号 access_token 刷新绝不误触发切号回收；
+   * 3. 确认账号变更后立刻更新展示标签、清除旧告警、同步触发 onAgyAccountChanged 回收旧进程并重探额度。
+   */
+  async checkAgyAccountChange(options?: { forceReadAuth?: boolean; skipWarm?: boolean; includeRawToken?: boolean }): Promise<boolean> {
+    const result = await this.checkAgyAccountChangeWithSnapshot(options);
+    return result.changed;
+  }
+
+  private async checkAgyAccountChangeWithSnapshot(options?: {
+    forceReadAuth?: boolean;
+    skipWarm?: boolean;
+    includeRawToken?: boolean;
+  }): Promise<{ changed: boolean; snapshot?: AgyAuthSnapshot }> {
+    if (this.stopped) return { changed: false };
+    if (this.agyAuthCheckInflight && !options?.includeRawToken) {
+      return { changed: await this.agyAuthCheckInflight };
+    }
+    let resolvedSnapshot: AgyAuthSnapshot | undefined;
+    let task!: Promise<boolean>;
+    task = (async (): Promise<boolean> => {
+      try {
+        const env = this.options.env ?? process.env;
+        let precomputedMeta: string | undefined;
+        if (!options?.forceReadAuth && this.agyAuthInitialized) {
+          const metaFp = await this.agyAuth.readMetadataFingerprint(env);
+          if (this.stopped) return false;
+          // 瞬态不可读（锁屏/钥匙串超时）：保持原基线，绝不误触发退出或回收
+          if (metaFp === undefined) return false;
+          if (metaFp === this.agyMetadataFp) return false;
+          precomputedMeta = metaFp;
+        }
+        const snap = await this.agyAuth.readActiveAuth({
+          env,
+          includeRawToken: Boolean(options?.includeRawToken),
+          ...(precomputedMeta !== undefined ? { metadataFingerprint: precomputedMeta } : {}),
+        });
+        if (this.stopped) return false;
+        // 密钥读取发生瞬态错误（如锁屏/权限拒绝/超时）：不覆盖基线、不触发切号回收
+        if (snap.source === 'error') return false;
+        resolvedSnapshot = snap;
+        this.agyMetadataFp = snap.metadataFingerprint;
+        if (!this.agyAuthInitialized) {
+          this.agyAuthInitialized = true;
+          this.agyAccountKey = snap.accountKey;
+          this.agyAccountLabel = snap.accountLabel;
+          if (this.cache.agy && snap.accountLabel && this.cache.agy.accountLabel !== snap.accountLabel && this.cache.agy.routeKind !== 'api-key') {
+            this.cache = { ...this.cache, agy: { ...this.cache.agy, accountLabel: snap.accountLabel } };
+            this.save();
+          }
+          return false;
+        }
+        if (snap.accountKey === this.agyAccountKey) {
+          if (snap.accountLabel !== this.agyAccountLabel) {
+            this.agyAccountLabel = snap.accountLabel;
+            if (this.cache.agy && this.cache.agy.routeKind !== 'api-key') {
+              const next: CatalogEngineEntry = { ...this.cache.agy };
+              if (snap.accountLabel) next.accountLabel = snap.accountLabel;
+              else delete next.accountLabel;
+              this.cache = { ...this.cache, agy: next };
+              this.save();
+            }
+          }
+          return false;
+        }
+        const prevKey = this.agyAccountKey;
+        const prevLabel = this.agyAccountLabel;
+        this.agyAccountKey = snap.accountKey;
+        this.agyAccountLabel = snap.accountLabel;
+        this.runtimeAlerts.delete('agy');
+        if (this.cache.agy) {
+          const next: CatalogEngineEntry = { ...this.cache.agy };
+          if (snap.accountLabel && snap.source !== 'api-key') next.accountLabel = snap.accountLabel;
+          else delete next.accountLabel;
+          delete next.quota;
+          this.cache = { ...this.cache, agy: next };
+          this.save();
+        }
+        const pendingDebounce = this.debounceTimers.get('agy');
+        if (pendingDebounce) {
+          clearTimeout(pendingDebounce);
+          this.debounceTimers.delete('agy');
+        }
+        const event: AgyAccountChangeEvent = {
+          ...(prevKey ? { previousAccountKey: prevKey } : {}),
+          ...(snap.accountKey ? { nextAccountKey: snap.accountKey } : {}),
+          ...(prevLabel ? { previousAccountLabel: prevLabel } : {}),
+          ...(snap.accountLabel ? { nextAccountLabel: snap.accountLabel } : {}),
+          source: snap.source,
+          at: new Date().toISOString(),
+        };
+        try {
+          await this.agyAccountChangeHandler?.(event);
+        } catch { /* handler errors must not abort catalog refresh */ }
+        if (!options?.skipWarm && !this.stopped) {
+          void this.warmOne('agy', true);
+        }
+        return true;
+      } catch {
+        return false;
+      } finally {
+        if (this.agyAuthCheckInflight === task) this.agyAuthCheckInflight = undefined;
+      }
+    })();
+    if (!this.agyAuthCheckInflight) this.agyAuthCheckInflight = task;
+    const changed = await task;
+    return { changed, ...(resolvedSnapshot ? { snapshot: resolvedSnapshot } : {}) };
+  }
+
+  /** 启动周期巡检与本机凭据/配置文件 mtime 变更监听（防抖触发单引擎重探；agy 账号变更即时触发回收） */
   startMonitoring(engines: readonly SessionModelEngine[]): void {
     const unique = [...new Set(engines)];
     this.monitoredEngines = unique;
@@ -1607,6 +1781,9 @@ export class LocalModelCatalog {
     const env = this.options.env ?? process.env;
     for (const engine of unique) {
       this.watchedFingerprints.set(engine, fileFingerprint(watchedFilesForEngine(engine, env)));
+    }
+    if (unique.includes('agy')) {
+      void this.checkAgyAccountChange();
     }
     if (this.watchTimer) clearInterval(this.watchTimer);
     if (this.periodicTimer) clearInterval(this.periodicTimer);
@@ -1617,6 +1794,9 @@ export class LocalModelCatalog {
       this.watchTimer = setInterval(() => {
         if (this.stopped) return;
         for (const engine of this.monitoredEngines) {
+          if (engine === 'agy') {
+            void this.checkAgyAccountChange();
+          }
           const nextFp = fileFingerprint(watchedFilesForEngine(engine, env));
           const prevFp = this.watchedFingerprints.get(engine);
           if (prevFp !== undefined && nextFp !== prevFp) {
@@ -1653,6 +1833,7 @@ export class LocalModelCatalog {
     if (this.periodicTimer) { clearInterval(this.periodicTimer); this.periodicTimer = undefined; }
     for (const timer of this.debounceTimers.values()) clearTimeout(timer);
     this.debounceTimers.clear();
+    cleanupOrphanAgyProbeHomes(this.dataDir, activeAgyProbeHomeNames());
   }
 
   async warm(engines: readonly SessionModelEngine[]): Promise<void> {
@@ -1662,11 +1843,19 @@ export class LocalModelCatalog {
 
   async refresh(engines: readonly SessionModelEngine[]): Promise<CockpitEngineStatus[]> {
     const unique = [...new Set(engines)];
-    await Promise.all(unique.map(engine => this.warmOne(engine, true)));
+    let preloadedAgyAuth: AgyAuthSnapshot | undefined;
+    if (unique.includes('agy')) {
+      const env = this.options.env ?? process.env;
+      const command = this.options.agyCommand ?? ['agy', 'acp'];
+      const needRaw = (this.options.agyCredentialIsolation ?? true) && !detectAgyUsesApiKey(command, env);
+      const checked = await this.checkAgyAccountChangeWithSnapshot({ forceReadAuth: true, skipWarm: true, includeRawToken: needRaw });
+      preloadedAgyAuth = checked.snapshot;
+    }
+    await Promise.all(unique.map(engine => this.warmOne(engine, true, engine === 'agy' ? preloadedAgyAuth : undefined)));
     return this.engineStatuses(unique);
   }
 
-  private async warmOne(engine: SessionModelEngine, isExplicitRefresh: boolean): Promise<void> {
+  private async warmOne(engine: SessionModelEngine, isExplicitRefresh: boolean, preloadedAgyAuth?: AgyAuthSnapshot): Promise<void> {
     if (this.inflight.has(engine)) return this.inflight.get(engine);
     const task = (async () => {
       try {
@@ -1681,7 +1870,14 @@ export class LocalModelCatalog {
           }
           if (engine === 'claude-code') return probeClaudeInitialize(this.options.claudeCommand ?? ['claude'], env, timeoutMs);
           if (engine === 'codex') return probeCodexStatusAndModels(resolveCodexCommand(this.options.codexCommand, env), env, timeoutMs);
-          if (engine === 'agy') return probeAgyStatusAndModels(this.options.agyCommand ?? ['agy', 'acp'], env, timeoutMs);
+          if (engine === 'agy') {
+            return probeAgyStatusAndModels(this.options.agyCommand ?? ['agy', 'acp'], env, timeoutMs, {
+              dataDir: this.dataDir,
+              agyAuth: this.agyAuth,
+              agyCredentialIsolation: this.options.agyCredentialIsolation ?? true,
+              ...(preloadedAgyAuth ? { preloadedAuth: preloadedAgyAuth } : {}),
+            });
+          }
           return undefined;
         };
         const entry = await run();
@@ -1693,6 +1889,9 @@ export class LocalModelCatalog {
             options: entry.options.length ? entry.options : prev?.options ?? [],
             probedAt: entry.probedAt ?? new Date().toISOString(),
           };
+          if (engine === 'agy' && !entry.accountLabel && (entry.routeKind === 'api-key' || !this.agyAccountLabel)) {
+            delete merged.accountLabel;
+          }
           if (!entry.quota && entry.quotaState && entry.quotaState !== 'available') {
             delete merged.quota;
           }

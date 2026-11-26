@@ -3877,6 +3877,32 @@ export class TaskStore {
     return this.finishStage(ref, owner, 'failed', { error });
   }
 
+  /**
+   * 验收已休眠（needs_attention）的驾驶舱会话阶段，无需重新拉起 CLI 进程即可原子收敛到 completed。
+   */
+  acceptParkedSession(stageId: string, attempt: number, result: string): boolean {
+    const at = new Date(this.now()).toISOString();
+    let accepted = false;
+    this.transaction(() => {
+      const stage = this.getStageTask(stageId);
+      if (!stage || stage.status !== 'needs_attention' || stage.attempts !== attempt) return;
+      const item = this.getWorkItem(stage.workItemId);
+      if (!item || item.template !== 'session' || item.stoppedAt || item.archivedAt || item.pausedByInstruction) return;
+      const { changes } = this.db.prepare(`
+        UPDATE stage_tasks
+        SET status = 'completed', result = ?, error = NULL, attention_reason = NULL, waiting_reason = NULL,
+            owner = NULL, lease_expires_at = NULL, updated_at = ?
+        WHERE id = ? AND status = 'needs_attention' AND attempts = ?
+      `).run(result, at, stageId, attempt);
+      if (changes !== 1) return;
+      accepted = true;
+      const updated = this.getStageTask(stageId)!;
+      this.appendEvent('stage_task.updated', { stageTask: updated }, at);
+      this.unlockNext(updated, at);
+    });
+    return accepted;
+  }
+
   /** completeStage / failStage 的公共实现：带持有者条件写入终态，并推进或结束工作项 */
   private finishStage(
     ref: string | StageTask,

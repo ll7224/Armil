@@ -135,12 +135,33 @@ remote = config.executor === 'docker' && config.workerEntry
   ? new RemoteStageExecutor({ dataDir: config.dataDir, worker: config.worker, workspaces, store, machines, leaseMs: config.leaseMs })
   : undefined;
 if (remote) remote.localCliReady = !dockerUnavailable;
-const modelCatalog = nativeLocal ? new LocalModelCatalog(config.dataDir, { claudeCommand: config.local.claudeCommand, codexCommand: config.local.codexCommand, agyCommand: config.local.agyCommand }) : undefined;
+const modelCatalog = nativeLocal ? new LocalModelCatalog(config.dataDir, {
+  claudeCommand: config.local.claudeCommand,
+  codexCommand: config.local.codexCommand,
+  agyCommand: config.local.agyCommand,
+  agyCredentialIsolation: config.local.agyCredentialIsolation,
+}) : undefined;
 const skillCatalog = nativeLocal ? new LocalSkillCatalog(config.dataDir, { claudeCommand: config.local.claudeCommand, codexCommand: config.local.codexCommand, agyCommand: config.local.agyCommand }) : undefined;
 const localCli = config.executor === 'docker'
   ? new DockerStageExecutor({ dataDir: config.dataDir, worker: config.worker, docker, workspaces })
-  : nativeLocal ? new LocalStageExecutor({ dataDir: config.dataDir, worktreeDir: config.local.worktreeDir, command: config.local.claudeCommand, agyCommand: config.local.agyCommand, codexCommand: config.local.codexCommand, ...(modelCatalog ? { modelCatalog } : {}), ...(skillCatalog ? { skillCatalog } : {}) })
+  : nativeLocal ? new LocalStageExecutor({
+    dataDir: config.dataDir,
+    worktreeDir: config.local.worktreeDir,
+    command: config.local.claudeCommand,
+    agyCommand: config.local.agyCommand,
+    codexCommand: config.local.codexCommand,
+    agyIdleTimeoutMs: config.local.agyIdleTimeoutMs,
+    agyCredentialIsolation: config.local.agyCredentialIsolation,
+    ...(modelCatalog ? { modelCatalog } : {}),
+    ...(skillCatalog ? { skillCatalog } : {}),
+  })
     : createMockExecutor();
+if (modelCatalog && localCli instanceof LocalStageExecutor) {
+  modelCatalog.setAgyAccountChangeHandler(event => {
+    const count = localCli.reconcileAgyAccountChange(event);
+    console.log(`[task-center] 检测到 agy 账号变更${event.nextAccountLabel ? `（${event.nextAccountLabel}）` : ''}，已通知回收 ${count} 个旧账号常驻会话`);
+  });
+}
 // 核心启动前清理不再对应活动会话的本机 relay。活动会话留给 scheduler
 // 通过 inspectInterrupted 核对，避免启动阶段和接回阶段同时操作同一进程。
 if (localCli instanceof LocalStageExecutor) {

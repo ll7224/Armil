@@ -258,6 +258,7 @@ export class TaskScheduler {
     if (action === 'stop' && input.agentId) throw new WorkItemControlError(400, '停止任务不能指定重试 Agent');
     if (this.stopping || this.controls.has(workItemId)) throw new WorkItemControlError(409, '正在处理该任务，请稍后刷新');
     this.controls.add(workItemId);
+    let shouldFill = false;
     try {
       const stage = this.store.blockedStage(workItemId, input);
       if (this.runs.has(stage.id) || this.recovering.has(stage.id)) throw new WorkItemControlError(409, '旧执行正在退出或核对，请稍后重试');
@@ -287,7 +288,9 @@ export class TaskScheduler {
       const agent = input.agentId ? this.options.agents.get(input.agentId) : undefined;
       const route = agent ? { engine: agent.engine, provider: agent.provider, model: agent.model, ...(agent.connectionId ? { connectionId: agent.connectionId } : {}) } : undefined;
       this.store.controlWorkItem(workItemId, action, input, actor, route);
+      shouldFill = action === 'resume' || action === 'retry';
     } finally { this.controls.delete(workItemId); }
+    if (shouldFill && !this.stopping) this.fill();
   }
 
   /**

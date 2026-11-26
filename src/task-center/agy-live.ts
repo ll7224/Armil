@@ -44,6 +44,14 @@ interface AgyState {
   promptAttachments?: DeliveredAttachment[];
   /** 开会话时显式引用的 Skill（用于回放行内徽标） */
   promptSkills?: Array<{ name: string; displayName?: string; scope?: string }>;
+  /** 休眠唤醒后待自动补发的用户消息或原生命令（session/load 握手完成后自动写入 inbox） */
+  wakeupPromptText?: string;
+  wakeupPromptLabel?: string;
+  wakeupPromptAttachments?: DeliveredAttachment[];
+  wakeupPromptSkills?: Array<{ name: string; displayName?: string; scope?: string }>;
+  wakeupPromptActor?: string;
+  wakeupPromptKind?: 'prompt' | 'command';
+  wakeupPromptCommandName?: string;
   /** ACP available_commands_update 上报的可用斜杠命令列表 */
   availableCommands?: Array<{ name: string; description?: string; argumentHint?: string }>;
   /** ACP usage_update 上报的最近一次上下文窗口占用 */
@@ -199,7 +207,12 @@ export class AgyDriver {
       return;
     }
     if (message.error) {
-      this.fail(`${entry.method} 失败：${String(message.error.message ?? 'ACP 请求失败')}`);
+      const rawMsg = String(message.error.message ?? 'ACP 请求失败');
+      const crossAccountHint = entry.method === 'session/load'
+        && /not found|permission|unauthorized|forbidden|unauthenticated|invalid|access/i.test(rawMsg)
+        ? '（若刚切换过 agy 账号，原会话可能无法跨账号直接续接，可用「交给…」携带对话与代码快照开启新会话）'
+        : '';
+      this.fail(`${entry.method} 失败：${rawMsg}${crossAccountHint}`);
       return;
     }
     switch (entry.method) {
@@ -296,7 +309,34 @@ export class AgyDriver {
   }
 
   private queueInitialPrompt(): void {
-    if (!this.state.promptText || !this.state.sessionId || this.state.resumeSessionId) return;
+    if (!this.state.sessionId) return;
+    if (this.state.resumeSessionId) {
+      if (!this.state.wakeupPromptText) return;
+      if (this.inbox.entries().some(entry => entry.method === 'session/prompt')) return;
+      const actor = this.state.wakeupPromptActor ?? 'admin';
+      if (this.state.wakeupPromptKind === 'command') {
+        this.inbox.send(seq => agyPromptLine(seq, this.state.sessionId!, this.state.wakeupPromptText!), {
+          actor,
+          kind: 'command',
+          ...(this.state.wakeupPromptCommandName ? { commandName: this.state.wakeupPromptCommandName } : {}),
+          method: 'session/prompt',
+          text: this.state.wakeupPromptLabel ?? this.state.wakeupPromptText,
+        });
+        return;
+      }
+      const attachments = this.state.wakeupPromptAttachments ?? [];
+      const skills = this.state.wakeupPromptSkills ?? [];
+      this.inbox.send(seq => agyPromptLine(seq, this.state.sessionId!, this.state.wakeupPromptText!, inlineImages(attachments)), {
+        actor,
+        kind: 'prompt',
+        method: 'session/prompt',
+        text: this.state.wakeupPromptLabel ?? this.state.wakeupPromptText,
+        ...(attachments.length ? { attachments: attachments.map(publicAttachment) } : {}),
+        ...(skills.length ? { skills } : {}),
+      });
+      return;
+    }
+    if (!this.state.promptText) return;
     if (this.inbox.entries().some(entry => entry.kind === 'prompt' && entry.method === 'session/prompt')) return;
     const attachments = this.state.promptAttachments ?? [];
     const skills = this.state.promptSkills ?? [];
