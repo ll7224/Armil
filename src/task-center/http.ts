@@ -5,6 +5,7 @@
  * - /snapshot 返回看板快照与对应事件序号，/events 以 SSE 推送其后的事件；
  * - 请求与响应结构以 api-contract.ts 为准。
  */
+import { randomUUID } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import { createServer, type IncomingMessage, type RequestListener, type Server, type ServerResponse } from 'node:http';
 import { createServer as createHttpsServer } from 'node:https';
@@ -151,6 +152,32 @@ export interface TaskCenterApiDeps {
     /** 吊销后断开该机器的隧道 */
     onRevoke?: (machineId: string) => void;
   };
+}
+
+/** 唤醒休眠会话的公共编排：检查归档、原子入队并立即调度 resume，失败时回滚 pending-wakeup.json */
+async function wakeParkedStage<T>(
+  deps: TaskCenterApiDeps,
+  item: WorkItem,
+  stage: StageTask,
+  queue: () => T,
+  mapQueueError: (error: Error) => HttpError = error => new HttpError(409, error.message),
+): Promise<T> {
+  if (item.archivedAt) throw new HttpError(409, '会话已归档，请先取消归档后再操作');
+  if (!deps.controls) throw new HttpError(503, '该核心未启用调度，无法唤醒休眠会话');
+  let queued: T;
+  try {
+    queued = queue();
+  } catch (error) {
+    throw mapQueueError(error as Error);
+  }
+  try {
+    await deps.controls.controlWorkItem(item.id, 'resume', { stageId: stage.id, attempt: stage.attempts }, ADMIN_ACTOR);
+  } catch (error) {
+    deps.cockpit?.executor.cancelWakeup(stage);
+    if (error instanceof WorkItemControlError || error instanceof HttpError) throw error;
+    throw new HttpError(409, (error as Error).message);
+  }
+  return queued;
 }
 
 /** 携带 HTTP 状态码的业务错误，由路由统一转成 `{ error }` 响应 */
@@ -1148,8 +1175,34 @@ export function createTaskCenterHandler(deps: TaskCenterApiDeps): RequestListene
       const item = store.getWorkItem(stage.workItemId)!;
       const agent = deps.cockpit.agents.find(candidate => candidate.id === item.requestedAgents?.develop);
       const session = sessionForWorkItem(deps.cockpit, item, stage);
-      try { deps.cockpit.executor.accept(stage); }
-      catch (error) { throw new HttpError(409, (error as Error).message); }
+      if (deps.cockpit.executor.isParked(stage)) {
+        if (item.archivedAt) throw new HttpError(409, '会话已归档，请先取消归档后再操作');
+        const exclusive = deps.controls?.runExclusiveSessionAction
+          ? <T>(work: () => Promise<T> | T) => deps.controls!.runExclusiveSessionAction!(item.id, stage.id, false, '验收休眠会话', work)
+          : <T>(work: () => Promise<T> | T) => Promise.resolve(work());
+        try {
+          await exclusive(() => {
+            const latestItem = store.getWorkItem(item.id);
+            const latestStage = store.getStageTask(stage.id);
+            if (!latestItem || latestItem.archivedAt) throw new HttpError(409, '会话已归档，请先取消归档后再操作');
+            if (!latestStage || latestStage.attempts !== stage.attempts || !deps.cockpit!.executor.isParked(latestStage)) {
+              throw new HttpError(409, '会话状态已变化，请刷新后操作');
+            }
+            const latestSession = sessionForWorkItem(deps.cockpit!, latestItem, latestStage);
+            if (!latestSession.canAccept) throw new HttpError(409, '当前没有可验收的完成轮次，请看最新状态');
+            // 先提交数据库终态，再写磁盘 acceptedAt，避免写库失败导致磁盘与 SQLite 状态撕裂
+            const completed = store.acceptParkedSession(latestStage.id, latestStage.attempts, latestSession.rounds.at(-1)?.conclusion ?? '');
+            if (!completed) throw new HttpError(409, '会话状态已变化，请刷新后操作');
+            deps.cockpit!.executor.markParkedAccepted(latestStage);
+          });
+        } catch (error) {
+          if (error instanceof WorkItemControlError || error instanceof HttpError) throw error;
+          throw new HttpError(409, (error as Error).message);
+        }
+      } else {
+        try { deps.cockpit.executor.accept(stage); }
+        catch (error) { throw new HttpError(409, (error as Error).message); }
+      }
       store.recordSessionIntervention({ sourceKey: `accept:${stage.id}:${stage.attempts}`, projectId: item.projectId, workItemId: item.id, stageId: stage.id,
         attempt: stage.attempts, agentId: stage.agentId ?? agent?.id, category: 'acceptance', subtype: 'accept', permissionMode: session.permissionMode, actor: ADMIN_ACTOR });
       return send(res, 202, { accepted: true });
@@ -1316,6 +1369,15 @@ export function createTaskCenterHandler(deps: TaskCenterApiDeps): RequestListene
           });
         }
       }
+      if (deps.cockpit && item?.template === 'session' && deps.cockpit.executor.isParked(stage)) {
+        await wakeParkedStage(deps, item, stage, () => {
+          deps.cockpit!.executor.queueWakeupInput(stage, parsed.data.body, ADMIN_ACTOR, attachments, resolvedSkills);
+        });
+        if (intervention) intervention.sourceKey = `input:${stage.id}:${stage.attempts}:wakeup-${randomUUID().slice(0, 8)}`;
+        const names = attachments.map(attachment => attachment.name).join('、');
+        store.recordStageInput(stage, 0, [parsed.data.body, names ? `（附件：${names}）` : ''].filter(Boolean).join('\n'), ADMIN_ACTOR, intervention);
+        return send(res, 202, { seq: 0 });
+      }
       let seq: number;
       try { seq = await deps.liveInput.sendInput(stage, parsed.data.body, ADMIN_ACTOR, attachments.length ? attachments : undefined, resolvedSkills.length ? resolvedSkills : undefined); }
       catch (error) { throw new HttpError(409, (error as Error).message); }
@@ -1342,6 +1404,25 @@ export function createTaskCenterHandler(deps: TaskCenterApiDeps): RequestListene
       const preCategory = ['question', 'waiting'].includes(preSession.state) || prePendingApproval ? 'called' as const : 'proactive' as const;
       const preSubtype = prePendingApproval ? 'tool_approval_followup' : preSession.state === 'question' ? 'answer_question'
         : preSession.state === 'waiting' ? 'answer_unspecified' : preSession.state === 'review' ? 'rework' : 'running_input';
+      if (deps.cockpit.executor.isParked(stage)) {
+        const queued = await wakeParkedStage(
+          deps,
+          item,
+          stage,
+          () => deps.cockpit!.executor.queueWakeupCommand(stage, parsed.data.name, parsed.data.args, ADMIN_ACTOR),
+          error => new HttpError(/暂不支持原生命令/.test(error.message) ? 400 : 409, error.message),
+        );
+        if (!queued.isMaintenanceCommand) {
+          const cmdBody = parsed.data.args ? `/${parsed.data.name} ${parsed.data.args}` : `/${parsed.data.name}`;
+          store.recordStageInput(stage, 0, cmdBody, ADMIN_ACTOR, {
+            sourceKey: `input:${stage.id}:${stage.attempts}:wakeup-cmd-${randomUUID().slice(0, 8)}`,
+            projectId: item.projectId, workItemId: item.id, stageId: stage.id, attempt: stage.attempts,
+            agentId: stage.agentId ?? preAgent?.id, category: preCategory, subtype: preSubtype,
+            permissionMode: preSession.permissionMode, actor: ADMIN_ACTOR,
+          });
+        }
+        return send(res, 202, { accepted: true as const, seq: 0, isMaintenanceCommand: queued.isMaintenanceCommand, ...(queued.event ? { event: queued.event } : {}) });
+      }
       try {
         const result = await deps.cockpit.executor.runCommand(stage, parsed.data.name, parsed.data.args, ADMIN_ACTOR);
         if (!result.isMaintenanceCommand) {

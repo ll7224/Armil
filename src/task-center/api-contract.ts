@@ -934,6 +934,12 @@ export const SessionSchema = z.object({
   changes: z.object({ files: z.number().int(), additions: z.number().int(), deletions: z.number().int() }).optional(),
   resume: z.object({ available: z.boolean(), reason: z.string().optional() }).optional()
     .describe('本机会话中断后能否在原 worktree 以原 CLI 会话续接'),
+  hibernated: z.object({
+    at: z.string(),
+    reason: z.enum(['idle', 'account_changed', 'manual']),
+    message: z.string().optional(),
+  }).optional().describe('agy 会话因空闲或切号已优雅休眠，发送下一条消息时会自动按 sessionId 唤醒'),
+  retireAfterTurn: z.boolean().optional().describe('检测到 agy 账号变更，当前轮次结束后将自动回收旧账号常驻进程'),
   pendingInputs: z.array(SessionInputSchema), approvals: z.array(StageApprovalSchema),
   rounds: z.array(SessionRoundSchema),
   systemEvents: z.array(SessionSystemEventSchema).optional(),
