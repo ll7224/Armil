@@ -17,6 +17,7 @@
 - `pnpm desktop:build` 的签名（`scripts/desktop-build.sh`，#138）：登录钥匙串里有「Apple Development」证书（免费 Apple ID 在 Xcode → 设置 → Accounts → Manage Certificates → + → Apple Development 生成）时按指纹用它签名，钥匙串按团队 ID 认偃师，重新构建后不再要求授权；没有时 ad-hoc 签名并提示；`APPLE_SIGNING_IDENTITY` 可覆盖
 - `pnpm build`（TypeScript 编译）
 - `pnpm build && node scripts/probes/cockpit/claude-snapshot-boundary.mjs`（CK-05：隔离 HOME、localhost-only 假模型，第一轮结束前预先送下一条输入并暂停 relay，核实原生 UserPromptSubmit 边界保留两棵不同 tree）；`pnpm exec tsx scripts/probes/cockpit/claude-session.ts` 用真实 hooks + 本地假模型核实运行中追加仍属同一轮，探针固定 default + 临时 Bash allowlist，auto 审批路由单独由 P3 核实。
+- `pnpm build && node scripts/probes/cockpit/claude-local-commands.mjs`（隔离 HOME、localhost-only 假模型，用真实 Claude 依次执行 `/context`、`/cost`、`/compact`、`/clear`：核实本地命令不触发 UserPromptSubmit、不回显输入，relay 不停掉 CLI，命令卡片得到结论，前后普通轮次的快照不错位；Claude 升级后重跑）
 - `pnpm probe:cli`（CLI 事件流解析与时间线探针）
 - `node scripts/probes/cockpit/claude-permissions.mjs`（驾驶舱 P3 / #194：本机真实 hooks + 本地假模型，核实 auto 审批往返与运行中模式切换）；`node scripts/probes/cockpit/claude-status.mjs --live`（用户当前模型、无工具，4 轮核实完成 / 等你回答的状态行；显式 `--live` 才调用真实模型）。结论见 `docs/superpowers/specs/2026-11-20-cockpit-verification.md`。
 - `node scripts/probes/cockpit/agy-fake-smoke.mjs`（驾驶舱 P1 / #192 的安全烟测：agy ACP 在 macOS sandbox 内连接本地 fake-model，核实 initialize / authenticate / session/new / session/set_mode / session/prompt；不调用真实模型）；`node scripts/probes/cockpit/agy-acp-controls.mjs`（隔离核实并发 prompt 排队、session/cancel、取消后续接与 session/request_permission 的 allow/reject 回调，包含 allow/reject 的文件副作用核实）。`pnpm build && node scripts/probes/cockpit/agy-acp-session-load.mjs --check-parser` 用隔离 HOME 的原生 transcript 核对生产解析器；`node scripts/probes/cockpit/agy-stream-json.mjs` 与 `node scripts/probes/cockpit/agy-magpie-session.mjs` 补充协议对比、模型路由和历史共用核实。P1 控制协议已选择 ACP，Magpie 自定义模型的 ACP 选模仍是明确未满足项。
@@ -188,6 +189,7 @@
 
 > 踩坑后追加一行：现象 → 原因 → 正确做法。给未来的 AI 和人看。
 
+- 驾驶舱里执行 `/compact` 后会话卡在「正在压缩上下文…」，阶段转待人处理，原因是「Claude 没有触发 UserPromptSubmit，无法保证轮次快照边界」 → 真实 Claude（2.1.311）的本地命令（`/compact`、`/clear`、`/context`、`/cost`）不触发 UserPromptSubmit，也不回显输入，只输出 `model: "<synthetic>"` 且带 `local_command_source` 的回复或 `compact_boundary`；relay 把每个没有 hook 的 `result` 都当成快照边界失效，压缩一结束就停掉 CLI。假 CLI 对每条输入都发 hook，所以测试没发现 → relay 只在出现真实模型输出（非 `<synthetic>` 的顶层 assistant）却没有 hook 时报错；本地命令那一轮照常输出，不记快照、不占轮次编号（核心回放同样不把它算作轮次，按 inbox 顺序归给最早未消费的命令，`/compact` 的详情取 `<local-command-stdout>`，不取压缩后重放的旧消息）；命令执行中拒绝再发命令；尝试结束后未完成的命令标为失败。假 CLI 改为与真实 Claude 一致，用 `scripts/probes/cockpit/claude-local-commands.mjs` 核实真实行为（`tests/cockpit.test.mjs`、`tests/cockpit-diffs.test.mjs`、`tests/session-skills.test.mjs`）。
 - 卸载本机技能后，核心几秒内已不再返回，驾驶舱技能页与 `/` 浮层却一直显示旧技能 → 技能页快照只在首次打开时拉一次，`/` 目录按 Agent / 会话常驻缓存，都不跟随核心变化 → 核心在 1.5 秒轮询的引擎状态里带 `skillVersion`（按内容算、随扫描结果缓存，不含探测时间），桌面端版本变了才重拉；`/` 目录只标记过期、不清空（清空后渲染里的 `syncComposerTokens` 会把输入框已插入的技能标记降级成纯文本），技能页后台重拉不设 loading、内容没变不重建 DOM（`tests/cockpit-skills-version-dom.test.mjs`）。
 - “本轮改动”混入前几轮、重启后快照漏轮 → 比较起点固定为任务基线，采样依赖核心读取日志的整批 offset → 独立 relay 在完成行前保存 tree，CLI 下一轮受协议边界约束，按相邻 tree 比较；用固定 refs 保留未提交内容，查询只读历史、不补造轮次。强制暂存但尚未提交的 ignored 新文件还需从真实 index 的跟踪清单补入临时 index（`tests/cockpit-diffs.test.mjs`）。
 

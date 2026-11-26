@@ -1426,7 +1426,9 @@ export class LocalStageExecutor implements StageExecutor {
           : round);
       }
       if (attemptEntries.some(e => e.kind === 'command')) {
-        const events = buildSessionSystemEvents(item.record.engine, rawLog, attemptEntries, attemptAcked, replay.rounds)
+        // 旧尝试或已中断的当前尝试不会再执行排队的命令
+        const attemptEnded = item.attempt < stage.attempts || stage.status === 'needs_attention' || stage.status === 'failed' || stage.status === 'completed';
+        const events = buildSessionSystemEvents(item.record.engine, rawLog, attemptEntries, attemptAcked, replay.rounds, attemptEnded)
           .map(ev => ({ ...ev, id: `a${item.attempt}-${ev.id}`, afterRound: ev.afterRound + roundBase }));
         orderedSystemEvents.push(...events);
       }
@@ -2321,7 +2323,8 @@ export class LocalStageExecutor implements StageExecutor {
     const name = rawName.trim().replace(/^\//, '').toLowerCase();
     const args = rawArgs?.trim() || undefined;
     const view = this.session(stage);
-    const busy = view.state === 'running' || view.pendingInputs.length > 0;
+    // 还在执行的命令（如 12 分钟的 /compact）也算忙，避免重复发送同一条命令。
+    const busy = view.state === 'running' || view.pendingInputs.length > 0 || Boolean(view.systemEvents?.some(event => event.status === 'running'));
     const cmdText = args ? `/${name} ${args}` : `/${name}`;
 
     if (record.engine === 'codex') {

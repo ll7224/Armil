@@ -84,6 +84,9 @@ const initializeId = 'cockpit-snapshot-initialize';
 const boundaryHookId = 'cockpit-snapshot-prompt';
 let claudeReady = !snapshots || localRecord.engine !== 'claude-code';
 let sawClaudeBoundary = false;
+// 上一个 result 之后是否出现过真实模型的顶层 assistant 事件：本地命令（/compact 等）不触发 UserPromptSubmit，
+// 它们的输出（如 /context）是 model 为 <synthetic> 的 assistant 事件，不算模型输出。
+let sawClaudeModelOutput = false;
 let fatalError;
 let finalized = false;
 let writing = false; let closed = false;
@@ -119,16 +122,19 @@ if (snapshots) {
       cli.stdin.write(`${JSON.stringify({ type: 'control_response', response: { subtype: 'success', request_id: event.request_id, response: {} } })}\n`);
     }
     const engine = localRecord.engine;
+    if (engine === 'claude-code' && event?.type === 'assistant' && !event.parent_tool_use_id && event.message?.model !== '<synthetic>') sawClaudeModelOutput = true;
     const ended = engine === 'claude-code' ? event?.type === 'result' && !event.parent_tool_use_id
       : engine === 'codex' ? event?.method === 'turn/completed'
       : engine === 'agy' && promptId !== undefined && event?.id === promptId && !event.method && (event.result || event.error);
-    if (ended) {
+    // 本地命令那一轮模型没动过 worktree，核心回放也不算轮次：照常发布 result，但不记快照、不占轮次编号。
+    const localCommand = ended && engine === 'claude-code' && !sawClaudeBoundary && !sawClaudeModelOutput;
+    if (ended && !localCommand) {
       if (engine === 'claude-code' && !sawClaudeBoundary) throw new Error('Claude 没有触发 UserPromptSubmit，无法保证轮次快照边界');
       const key = engine === 'codex' ? `codex:${event.params?.turn?.id}` : engine === 'agy' ? `agy:${promptId}` : `claude:${++roundNumber}`;
       snapshots.recordRound(dir, localRecord.worktree, key, outputOffset);
       if (engine === 'agy') promptId = undefined;
-      if (engine === 'claude-code') sawClaudeBoundary = false;
     }
+    if (ended && engine === 'claude-code') { sawClaudeBoundary = false; sawClaudeModelOutput = false; }
     // Publish the completion only after its immutable tree and receipt exist.
     fs.writeSync(1, text);
     if (ended) setImmediate(pump);

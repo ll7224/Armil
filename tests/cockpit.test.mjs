@@ -402,6 +402,45 @@ test('a cockpit session can interrupt one turn, keep the CLI alive, then continu
   assert.equal(session.rounds[1].inputs[0].text, '继续下一轮');
 });
 
+test('Claude local commands (/compact, /context) keep the relay running, block a duplicate command, and leave round snapshots aligned', async t => {
+  // 2026-11-26：真实 Claude 的 /compact 不触发 UserPromptSubmit，relay 曾在压缩完成时停掉 CLI，会话卡在「正在压缩上下文…」。
+  const root = mkdtempSync(join(tmpdir(), 'cockpit-local-commands-'));
+  const source = gitFixture(root);
+  const config = localConfig(root, source);
+  const { db } = openDatabase(join(root, 'core.db'));
+  const store = new TaskStore(db);
+  const local = new LocalStageExecutor({ dataDir: config.dataDir, worktreeDir: join(root, 'worktrees'), command: [process.execPath, resolve('tests/fixtures/cockpit-cli.cjs')],
+    env: { COCKPIT_FIXTURE_DELAY_MS: '20', COCKPIT_FIXTURE_COMPACT_MS: '600' } });
+  const scheduler = new TaskScheduler(store, local, config.projects, { owner: 'local-command-core', agents: new AgentRegistry(config.agents, config.projects, [], {}, true), leaseMs: 30_000, pollIntervalMs: 20, globalConcurrency: 2 });
+  const item = store.createWorkItem({ projectId: 'p', template: 'session', title: '本地命令', goal: '改文件，然后压缩', requestedAgents: { develop: 'claude' } });
+  const [created] = store.listStageTasks(item.id);
+  const stage = () => store.getStageTask(created.id);
+  const view = () => local.session(stage());
+  scheduler.start();
+  t.after(async () => {
+    await scheduler.stop();
+    await local.ensureStopped(stage()).catch(() => {});
+    db.close(); rmSync(root, { recursive: true, force: true, maxRetries: 3 });
+  });
+  await until(() => view().rounds[0]?.state === 'review');
+  const compact = await local.runCommand(stage(), 'compact', undefined, 'admin');
+  await assert.rejects(local.runCommand(stage(), 'compact', undefined, 'admin'), /当前轮次仍在运行/);
+  const settled = await until(() => view().systemEvents?.find(event => event.seq === compact.seq && event.status !== 'running'));
+  assert.deepEqual([settled.status, settled.summary, settled.detail], ['ok', '已压缩上下文', 'Compacted']);
+  assert.equal(stage().status, 'claimed', stage().attentionReason);
+  const context = await local.runCommand(stage(), 'context', undefined, 'admin');
+  const contextEvent = await until(() => view().systemEvents?.find(event => event.seq === context.seq && event.status !== 'running'));
+  assert.deepEqual([contextEvent.status, contextEvent.detail], ['ok', '## Context Usage']);
+  await local.sendInput(stage(), '第二轮', 'admin');
+  await until(() => view().rounds[1]?.state === 'review');
+  assert.equal(view().rounds.length, 2, 'local commands are not rounds');
+  const dir = join(config.dataDir, 'control', `${created.id}-a1`);
+  const ledger = JSON.parse(readFileSync(join(dir, 'round-snapshots.json'), 'utf8'));
+  assert.deepEqual(ledger.rounds.map(round => round.key), ['claude:1', 'claude:2']);
+  assert.deepEqual(local.diff(stage(), 1).current.files.map(file => file.path), ['changed.txt']);
+  assert.deepEqual(local.diff(stage(), 2).current.files, []);
+});
+
 test('a cockpit approval allow executes once and a denial carries its explanation without executing', async t => {
   const root = mkdtempSync(join(tmpdir(), 'cockpit-approval-'));
   const source = gitFixture(root);
