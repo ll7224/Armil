@@ -210,3 +210,64 @@ test('Claude prompt callbacks preserve separate trees when a result and the next
   assert.equal(git(worktree, 'show', `${ledger.rounds[1].tree}:phase.txt`), 'SECOND');
   inbox.close(); await exited;
 });
+
+/** 起一个独立 relay + 内联假 Claude，返回控制目录、输出与退出码 */
+function claudeRelay(t, script) {
+  const root = mkdtempSync(join(tmpdir(), 'relay-claude-local-command-')); const worktree = repository(root);
+  const dir = join(root, 'control', 'claude-a1'); mkdirSync(join(dir, 'receipts'), { recursive: true });
+  writeFileSync(join(dir, 'local.json'), JSON.stringify({ engine: 'claude-code', worktree, base: git(worktree, 'rev-parse', 'HEAD') }));
+  copyFileSync(resolve('docker/worker/agent-os-relay'), join(dir, 'relay.cjs'));
+  copyFileSync(resolve('docker/worker/local-snapshots.cjs'), join(dir, 'local-snapshots.cjs'));
+  const relay = spawn(process.execPath, [join(dir, 'relay.cjs'), dir, '--local', '--', process.execPath, '-e', script], { cwd: worktree, env: { ...process.env, AGENT_OS_RELAY_POLL_MS: '5' }, stdio: ['ignore', 'pipe', 'pipe'] });
+  const exited = new Promise(resolve => relay.once('exit', resolve));
+  const io = { out: '', err: '' };
+  relay.stdout.on('data', bytes => { io.out += bytes; }); relay.stderr.on('data', bytes => { io.err += bytes; });
+  t.after(async () => { if (relay.exitCode === null) relay.kill('SIGTERM'); await exited; rmSync(root, { recursive: true, force: true, maxRetries: 3 }); });
+  const results = () => io.out.split('\n').filter(line => { try { return JSON.parse(line).type === 'result'; } catch { return false; } });
+  return { dir, worktree, io, exited, results, inbox: new AttemptInbox(dir) };
+}
+
+test('Claude local commands such as /compact pass without a prompt callback and add no snapshot round', async t => {
+  // 真实 Claude 的本地命令（/compact、/clear、/context、/cost）不触发 UserPromptSubmit，只有 <synthetic> 的 assistant 输出；
+  // 核心回放不把命令算作轮次，所以 relay 也不能为它记快照，否则之后每轮的改动都会错位。
+  const script = `const fs=require('fs');let hookId,waiting,number=0;
+    const emit=rows=>process.stdout.write(rows.map(row=>JSON.stringify(row)).join('\\n')+'\\n');
+    require('readline').createInterface({input:process.stdin}).on('line',line=>{const m=JSON.parse(line);
+      if(m.type==='control_request'){hookId=m.request.hooks.UserPromptSubmit[0].hookCallbackIds[0];emit([{type:'control_response',response:{subtype:'success',request_id:m.request_id,response:{}}}]);}
+      else if(m.type==='user'&&m.text==='/context'){emit([{type:'system',subtype:'init',session_id:'s'},
+        {type:'assistant',message:{model:'<synthetic>',role:'assistant',content:[{type:'text',text:'## Context Usage'}]},parent_tool_use_id:null,local_command_source:'<local-command-stdout>## Context Usage</local-command-stdout>'},
+        {type:'result',subtype:'success',result:'',is_error:false}]);}
+      else if(m.type==='user'&&m.text.startsWith('/')){emit([{type:'system',subtype:'status',status:'compacting'},{type:'system',subtype:'compact_boundary',compact_metadata:{trigger:'manual',pre_tokens:9,post_tokens:1}},
+        {type:'user',message:{role:'user',content:'summary'},isSynthetic:true},{type:'system',subtype:'init',session_id:'s'},
+        {type:'user',message:{role:'user',content:'<local-command-stdout>Compacted </local-command-stdout>'},isReplay:true},{type:'result',subtype:'success',result:'',is_error:false}]);}
+      else if(m.type==='user'){waiting=m.text;emit([{type:'control_request',request_id:'hook-'+(++number),request:{subtype:'hook_callback',callback_id:hookId,input:{hook_event_name:'UserPromptSubmit'}}}]);}
+      else if(m.type==='control_response'){fs.writeFileSync('phase.txt',waiting);emit([{type:'assistant',message:{content:[{type:'text',text:waiting}]}},{type:'result',result:waiting,is_error:false}]);}
+    }).on('close',()=>process.exit(0));`;
+  const h = claudeRelay(t, script);
+  h.inbox.send(JSON.stringify({ type: 'user', text: 'FIRST' }));
+  await until(() => h.results().length === 1);
+  h.inbox.send(JSON.stringify({ type: 'user', text: '/context' }));
+  await until(() => h.results().length === 2);
+  h.inbox.send(JSON.stringify({ type: 'user', text: '/compact' }));
+  await until(() => h.results().length === 3);
+  h.inbox.send(JSON.stringify({ type: 'user', text: 'SECOND' }));
+  await until(() => h.results().length === 4);
+  const ledger = JSON.parse(readFileSync(join(h.dir, 'round-snapshots.json'), 'utf8'));
+  assert.deepEqual(ledger.rounds.map(round => round.key), ['claude:1', 'claude:2']);
+  assert.equal(git(h.worktree, 'show', `${ledger.rounds[0].tree}:phase.txt`), 'FIRST');
+  assert.equal(git(h.worktree, 'show', `${ledger.rounds[1].tree}:phase.txt`), 'SECOND');
+  h.inbox.close();
+  assert.equal(await h.exited, 0, h.io.err);
+});
+
+test('a Claude round with model output but no prompt callback still stops the relay', async t => {
+  const script = `const emit=rows=>process.stdout.write(rows.map(row=>JSON.stringify(row)).join('\\n')+'\\n');
+    require('readline').createInterface({input:process.stdin}).on('line',line=>{const m=JSON.parse(line);
+      if(m.type==='control_request')emit([{type:'control_response',response:{subtype:'success',request_id:m.request_id,response:{}}}]);
+      else if(m.type==='user')emit([{type:'assistant',message:{content:[{type:'text',text:m.text}]}},{type:'result',result:m.text,is_error:false}]);
+    });`;
+  const h = claudeRelay(t, script);
+  h.inbox.send(JSON.stringify({ type: 'user', text: 'FIRST' }));
+  assert.equal(await h.exited, 1);
+  assert.match(readFileSync(join(h.dir, 'receipts', 'state.json'), 'utf8'), /没有触发 UserPromptSubmit/);
+});

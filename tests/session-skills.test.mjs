@@ -1231,3 +1231,44 @@ test('Claude XML replay review regressions: prompt guard, two-pass attachment pr
   assert.equal(staleHookEvents[0].status, 'ok');
   assert.equal(staleHookEvents[0].detail, 'Compacted.');
 });
+
+test('Claude local commands without an input echo bind to their inbox commands and never become rounds', () => {
+  // 事件形状取自真实 Claude 2.1.311（scripts/probes/cockpit/claude-local-commands.mjs 与 2026-11-26 的会话日志）：
+  // 本地命令不回显输入、不触发 UserPromptSubmit，/context 只有 <synthetic> 回复，/compact 之后会重放上一条消息。
+  const hook = id => JSON.stringify({ type: 'control_request', request_id: id, request: { subtype: 'hook_callback', callback_id: 'cockpit-snapshot-prompt', input: { hook_event_name: 'UserPromptSubmit' } } });
+  const line = text => JSON.stringify({ type: 'user', message: { role: 'user', content: [{ type: 'text', text }] }, parent_tool_use_id: null, session_id: '' });
+  const synthetic = text => JSON.stringify({ type: 'assistant', message: { model: '<synthetic>', role: 'assistant', content: [{ type: 'text', text }] }, parent_tool_use_id: null, local_command_source: `<local-command-stdout>${text}</local-command-stdout>` });
+  const entries = [
+    { seq: 1, kind: 'prompt', at: '2026-11-26T11:00:00.000Z', text: '第 1 轮', line: line('第 1 轮') },
+    { seq: 2, kind: 'command', commandName: 'context', at: '2026-11-26T11:10:00.000Z', text: '/context', line: line('/context') },
+    { seq: 3, kind: 'command', commandName: 'compact', at: '2026-11-26T11:35:22.000Z', text: '/compact', line: line('/compact') },
+    { seq: 4, kind: 'prompt', at: '2026-11-26T11:50:00.000Z', text: '第 2 轮', line: line('第 2 轮') },
+    { seq: 5, kind: 'command', commandName: 'compact', at: '2026-11-26T11:55:00.000Z', text: '/compact', line: line('/compact') },
+  ];
+  const log = [
+    hook('h1'), JSON.stringify({ type: 'system', subtype: 'init', model: 'claude-opus-5-5' }),
+    JSON.stringify({ type: 'user', message: { role: 'user', content: [{ type: 'text', text: '第 1 轮' }] }, isReplay: true }),
+    JSON.stringify({ type: 'assistant', message: { model: 'claude-opus-5-5', content: [{ type: 'text', text: '完成\n状态：完成' }] } }),
+    JSON.stringify({ type: 'result', subtype: 'success', result: '完成\n状态：完成' }),
+    JSON.stringify({ type: 'system', subtype: 'init', model: 'claude-opus-5-5' }), synthetic('## Context Usage'),
+    JSON.stringify({ type: 'result', subtype: 'success', result: '## Context Usage' }),
+    JSON.stringify({ type: 'system', subtype: 'status', status: 'compacting' }),
+    JSON.stringify({ type: 'system', subtype: 'compact_boundary', compact_metadata: { trigger: 'manual', pre_tokens: 354194, post_tokens: 14063 } }),
+    JSON.stringify({ type: 'user', message: { role: 'user', content: 'This session is being continued from a previous conversation.' }, isSynthetic: true }),
+    synthetic('## Context Usage'),
+    JSON.stringify({ type: 'user', message: { role: 'user', content: '<local-command-stdout>Compacted </local-command-stdout>' }, isReplay: true }),
+    JSON.stringify({ type: 'result', subtype: 'success', result: '' }),
+    hook('h2'), JSON.stringify({ type: 'user', message: { role: 'user', content: [{ type: 'text', text: '第 2 轮' }] }, isReplay: true }),
+    JSON.stringify({ type: 'assistant', message: { model: 'claude-opus-5-5', content: [{ type: 'text', text: '第二轮\n状态：完成' }] } }),
+    JSON.stringify({ type: 'result', subtype: 'success', result: '第二轮\n状态：完成' }),
+  ].join('\n');
+  const parsed = parseSessionRounds(log, entries, 5);
+  assert.deepEqual(parsed.rounds.map(round => [round.number, round.inputs.map(input => input.seq), round.state]), [[1, [1], 'review'], [2, [4], 'review']]);
+  assert.equal(parsed.contextUsage?.usedTokens > 0, true);
+  const live = buildSessionSystemEvents('claude-code', log, entries, 5, parsed.rounds);
+  assert.deepEqual(live.map(event => [event.seq, event.status, event.detail]), [[2, 'ok', '## Context Usage'], [3, 'ok', 'Compacted'], [5, 'running', undefined]]);
+  // 尝试已结束（relay 退出、会话中断）后，还没执行的命令不再显示「正在…」
+  const ended = buildSessionSystemEvents('claude-code', log, entries, 5, parsed.rounds, true);
+  assert.deepEqual(ended.map(event => [event.seq, event.status, event.summary]), [[2, 'ok', '已获取上下文占用'], [3, 'ok', '已压缩上下文'], [5, 'failed', '压缩上下文失败']]);
+  assert.equal(ended[2].detail, '会话在命令完成前已结束');
+});

@@ -296,8 +296,28 @@ function extractClaudeUserText(message: unknown): string {
     .join('\n');
 }
 
-function isSyntheticClaudeUserEvent(event: { isMeta?: unknown; isCompactSummary?: unknown; isVisibleInTranscriptOnly?: unknown }): boolean {
-  return event.isMeta === true || event.isCompactSummary === true || event.isVisibleInTranscriptOnly === true;
+function isSyntheticClaudeUserEvent(event: { isMeta?: unknown; isCompactSummary?: unknown; isVisibleInTranscriptOnly?: unknown; isSynthetic?: unknown }): boolean {
+  return event.isMeta === true || event.isCompactSummary === true || event.isVisibleInTranscriptOnly === true || event.isSynthetic === true;
+}
+
+/** 任何 UserPromptSubmit 回调（不论是否带 prompt）：普通输入一定触发，本地命令不会。 */
+function isUserPromptSubmitHook(event: Record<string, unknown>): boolean {
+  const req = event.type === 'control_request' ? event.request as { subtype?: unknown; input?: { hook_event_name?: unknown } } | undefined : undefined;
+  return req?.subtype === 'hook_callback' && req.input?.hook_event_name === 'UserPromptSubmit';
+}
+
+/**
+ * 本地命令（/compact、/clear、/context、/cost）在 stream-json 里不回显输入，只有 model 为 <synthetic>、
+ * 带 local_command_source 的输出（/context）或 compact_boundary（/compact）。命令按 inbox 顺序串行执行，
+ * 归给最早一条尚未消费的命令。
+ */
+function nextClaudeCommand(commands: readonly InboxEntry[], isUsed: (entry: InboxEntry) => boolean, prefer?: string): InboxEntry | undefined {
+  const pending = commands.filter(entry => !isUsed(entry)).sort((a, b) => a.seq - b.seq);
+  return (prefer ? pending.find(entry => claudeCommandName(entry) === prefer) : undefined) ?? pending[0];
+}
+
+function claudeCommandName(entry: InboxEntry): string {
+  return (entry.commandName || entry.text?.replace(/^\//, '').split(/\s+/)[0] || '').toLowerCase();
 }
 
 function matchesParsedCommandText(raw: string | undefined, target: ParsedClaudeCommand): boolean {
@@ -415,6 +435,8 @@ class ClaudeReplayParser implements IncrementalReplayParser {
   private unmatchedCommands: ParsedClaudeCommand[] = [];
   private forceReparse = false;
   private inCommandTurn = false;
+  /** 上一个 result 之后是否收到过 UserPromptSubmit 回调或普通输入的回显；都没有时这一轮是本地命令（与 relay 的快照判定同口径） */
+  private turnHasPrompt = false;
   private tracker: TurnTracker;
 
   constructor(tracker = new TurnTracker()) {
@@ -457,6 +479,7 @@ class ClaudeReplayParser implements IncrementalReplayParser {
     copy.unmatchedCommands = this.unmatchedCommands.slice();
     copy.forceReparse = this.forceReparse;
     copy.inCommandTurn = this.inCommandTurn;
+    copy.turnHasPrompt = this.turnHasPrompt;
     if (this.current) {
       copy.current = cloneSessionRound(this.current);
       for (const step of copy.current.steps) {
@@ -517,6 +540,16 @@ class ClaudeReplayParser implements IncrementalReplayParser {
         ?? [...this.modelWindows.values()].reduce<number | undefined>((max, v) => (max === undefined || v > max ? v : max), undefined);
       if (matched) this.contextWindow = matched;
     };
+    const pendingCommand = (prefer?: string) => nextClaudeCommand(commandInputs, candidate => this.used.has(inputKey(candidate)), prefer);
+    const beginImplicitCommand = (prefer?: string) => {
+      const entry = pendingCommand(prefer)!;
+      this.used.add(inputKey(entry));
+      this.inCommandTurn = true;
+      this.activeCommandName = claudeCommandName(entry);
+    };
+    // 有待执行的命令、且这一轮既没有回显也没有 UserPromptSubmit：只可能是本地命令。
+    // 不开新轮次，否则与 relay 的快照账本错位；没有待执行命令时保持原样。
+    const implicitCommandTurn = () => !this.inCommandTurn && !this.current && !this.turnHasPrompt && Boolean(pendingCommand());
     for (const line of lines) {
       this._consumedBytes += Buffer.byteLength(line) + 1;
       let event;
@@ -524,6 +557,7 @@ class ClaudeReplayParser implements IncrementalReplayParser {
       // 子代理的消息不是顶层轮次；仍由 CLI 自己的工具调用表示。
       if (event.parent_tool_use_id) continue;
       const ended = this.tracker.line(line);
+      if (isUserPromptSubmitHook(event)) this.turnHasPrompt = true;
       const hookPrompt = extractUserPromptSubmitHookPrompt(event);
       if (hookPrompt) {
         // Claude Code 2.1.x 在首轮思考完成后才延迟输出 user isReplay=true；
@@ -568,6 +602,7 @@ class ClaudeReplayParser implements IncrementalReplayParser {
             if (est !== undefined) this.current.thinkingTokens = est;
           }
         } else if (event.subtype === 'compact_boundary') {
+          if (implicitCommandTurn()) beginImplicitCommand('compact');
           const meta = event.compact_metadata as { post_tokens?: unknown } | undefined;
           const postTokens = nonNegativeInt(meta?.post_tokens);
           const cw = resolvedWindow();
@@ -619,6 +654,7 @@ class ClaudeReplayParser implements IncrementalReplayParser {
               const delivered = entryDelivered(entry, acked);
               ensure().inputs.push({ seq: entry.seq, text: entry.text ?? formatClaudeCommandEnvelope(text), at: entry.at, delivered, ...inputAttachments(entry), ...inputSkills(entry) });
             } else {
+              this.turnHasPrompt = true;
               this.unmatchedUserTexts.add(text);
               if (parsedReplay) this.unmatchedCommands.push(parsedReplay);
               if (hookFallback && hookPromptCompatibleWithReplay(hookFallback, parsedReplay)) {
@@ -641,6 +677,8 @@ class ClaudeReplayParser implements IncrementalReplayParser {
           step.status = block.is_error ? 'failed' : 'ok';
         }
       } else if (event.type === 'assistant' && Array.isArray(event.message?.content)) {
+        // 与 relay 同口径：没有回调的一轮里，<synthetic> 回复（命令输出或命令报错）都不是模型输出
+        if ((typeof event.local_command_source === 'string' || event.message?.model === '<synthetic>') && implicitCommandTurn()) beginImplicitCommand();
         if (this.inCommandTurn) continue;
         if (typeof event.message?.model === 'string' && event.message.model.trim()) {
           this.lastModel = event.message.model.trim();
@@ -669,6 +707,8 @@ class ClaudeReplayParser implements IncrementalReplayParser {
         this.lastHookPrompt = undefined;
         this.pendingHookMatches = [];
         absorbModelUsage(event.modelUsage);
+        if (implicitCommandTurn()) beginImplicitCommand();
+        this.turnHasPrompt = false;
         if (this.inCommandTurn) {
           const cmd = this.activeCommandName;
           this.inCommandTurn = false;
@@ -747,6 +787,8 @@ export function buildSessionSystemEvents(
   entries: readonly InboxEntry[],
   _acked: number,
   rounds: readonly SessionRound[],
+  /** 这次尝试已结束：仍未得到结果的命令不会再完成，标为失败而不是一直「正在…」 */
+  ended = false,
 ): SessionSystemEvent[] {
   const cmdEntries = entries.filter(entry => entry.kind === 'command').sort((a, b) => a.seq - b.seq);
   if (!cmdEntries.length) return [];
@@ -758,12 +800,23 @@ export function buildSessionSystemEvents(
   // Claude 维护命令精确状态机：把每条 command 的 user 回显与紧随其后的 compact_boundary / result 精确绑定到对应 seq
   const claudeCmdResults = new Map<number, { ok: boolean; detail?: string }>();
   const claudeCmdOutputs = new Map<number, string>();
+  /** 带 local_command_source 的合成回复：/context、/cost 的输出；/compact 后重放的旧消息也是这种形式，只作兜底 */
+  const claudeCmdSyntheticOutputs = new Map<number, string>();
   const claudeCmdCompacted = new Set<number>();
   const claudeUsedCmdSeqs = new Set<number>();
   const claudeUsedPromptSeqs = new Set<number>();
   let claudeActiveCmdSeq: number | undefined;
   let claudeLastHookPrompt: string | undefined;
   let claudePendingHookMatch: { kind: 'command' | 'prompt'; entry: InboxEntry; hookPrompt: string; hadOutput: boolean } | undefined;
+  /** 上一个 result 之后是否有普通输入（回调 / 回显 / 真实模型输出）；没有时这一轮是没有回显的本地命令 */
+  let claudeTurnStarted = false;
+  const bindImplicitClaudeCommand = (prefer?: string) => {
+    if (claudeActiveCmdSeq !== undefined || claudeTurnStarted) return;
+    const entry = nextClaudeCommand(cmdEntries, candidate => claudeUsedCmdSeqs.has(candidate.seq), prefer);
+    if (!entry) return;
+    claudeUsedCmdSeqs.add(entry.seq);
+    claudeActiveCmdSeq = entry.seq;
+  };
 
   // agy 命令窗口输出收集（按 logOffset / seq 顺序隔离）
   const agyCmdCompleted = new Set<number>();
@@ -816,6 +869,7 @@ export function buildSessionSystemEvents(
       }
     } else {
       if (msg.parent_tool_use_id) continue;
+      if (isUserPromptSubmitHook(msg)) claudeTurnStarted = true;
       const hookPrompt = extractUserPromptSubmitHookPrompt(msg);
       if (hookPrompt) {
         const parsedHook = parseSlashCommandText(hookPrompt);
@@ -882,14 +936,25 @@ export function buildSessionSystemEvents(
             claudeActiveCmdSeq = matchedCmd.seq;
           } else {
             const matchedPrompt = findMatchingClaudeEntry(promptEntriesList, candidate => claudeUsedPromptSeqs.has(candidate.seq), text, parsedReplay, hookFallback);
+            claudeTurnStarted = true;
             if (matchedPrompt) {
               claudeUsedPromptSeqs.add(matchedPrompt.seq);
               claudeActiveCmdSeq = undefined;
             }
           }
         }
+      } else if (msg.type === 'assistant') {
+        const message = msg.message as { model?: unknown; content?: unknown } | undefined;
+        if (typeof msg.local_command_source === 'string' || message?.model === '<synthetic>') {
+          bindImplicitClaudeCommand();
+          const text = extractClaudeUserText(message).trim();
+          if (text && claudeActiveCmdSeq !== undefined && !claudeCmdSyntheticOutputs.has(claudeActiveCmdSeq)) claudeCmdSyntheticOutputs.set(claudeActiveCmdSeq, text);
+        } else if (message?.model !== '<synthetic>') {
+          claudeTurnStarted = true;
+        }
       } else if (msg.type === 'system' && msg.subtype === 'compact_boundary') {
         if (claudePendingHookMatch) claudePendingHookMatch.hadOutput = true;
+        bindImplicitClaudeCommand('compact');
         if (claudeActiveCmdSeq !== undefined) {
           claudeCmdCompacted.add(claudeActiveCmdSeq);
         } else {
@@ -902,11 +967,13 @@ export function buildSessionSystemEvents(
       } else if (msg.type === 'result') {
         claudeLastHookPrompt = undefined;
         claudePendingHookMatch = undefined;
+        bindImplicitClaudeCommand();
+        claudeTurnStarted = false;
         if (claudeActiveCmdSeq !== undefined) {
           const resultDetail = typeof msg.result === 'string'
             ? msg.result.trim()
             : Array.isArray(msg.errors) ? msg.errors.map(String).join('\n').trim() : '';
-          const detail = resultDetail || claudeCmdOutputs.get(claudeActiveCmdSeq) || '';
+          const detail = resultDetail || claudeCmdOutputs.get(claudeActiveCmdSeq) || claudeCmdSyntheticOutputs.get(claudeActiveCmdSeq) || '';
           claudeCmdResults.set(claudeActiveCmdSeq, { ok: !msg.is_error, ...(detail ? { detail } : {}) });
           claudeActiveCmdSeq = undefined;
         }
@@ -951,6 +1018,11 @@ export function buildSessionSystemEvents(
       } else if (claudeCmdCompacted.has(entry.seq)) {
         status = 'ok';
       }
+    }
+
+    if (ended && status === 'running') {
+      status = 'failed';
+      detail = '会话在命令完成前已结束';
     }
 
     return {

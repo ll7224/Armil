@@ -58,6 +58,44 @@ const receiveUser = event => {
   const normalDelay = Number(process.env.COCKPIT_FIXTURE_DELAY_MS ?? 400);
   timer = setTimeout(finish, messages[0].includes('长任务') ? 60000 : messages[0].includes('慢任务') ? 1200 : normalDelay);
 };
+let compactTimer;
+const localCommand = name => {
+  const output = text => write({ type: 'assistant', message: { model: '<synthetic>', role: 'assistant', content: [{ type: 'text', text }] }, parent_tool_use_id: null, local_command_source: `<local-command-stdout>${text}</local-command-stdout>` });
+  if (name === 'clear') { write({ type: 'conversation_reset' }); write({ type: 'system', subtype: 'init', session_id: 'fake-session', model }); }
+  else if (name !== 'compact') { write({ type: 'system', subtype: 'init', session_id: 'fake-session', model }); output(name === 'context' ? '## Context Usage' : 'Total cost: $0.0000'); }
+  else {
+    write({ type: 'system', subtype: 'status', status: 'compacting' });
+    // 压缩期间可能有新输入排队；真实 Claude 在压缩结束后才处理它们
+    compactTimer = setTimeout(() => {
+      compactTimer = undefined;
+      write({ type: 'system', subtype: 'compact_boundary', compact_metadata: { trigger: 'manual', pre_tokens: 900, post_tokens: 100 } });
+      write({ type: 'user', message: { role: 'user', content: 'This session is being continued from a previous conversation.' }, isSynthetic: true });
+      output('上一条消息（压缩后重放）');
+      write({ type: 'user', message: { role: 'user', content: '<local-command-stdout>Compacted </local-command-stdout>' }, isReplay: true });
+      write({ type: 'result', subtype: 'success', result: '', is_error: false, duration_ms: 10 });
+      for (const queued of queuedDuringCompact.splice(0)) handleUser(queued);
+    }, Number(process.env.COCKPIT_FIXTURE_COMPACT_MS ?? 300));
+    return;
+  }
+  write({ type: 'result', subtype: 'success', result: '', is_error: false, duration_ms: 10 });
+};
+const queuedDuringCompact = [];
+// 与真实 Claude 2.1.311 一致（scripts/probes/cockpit/claude-local-commands.mjs）：本地命令不触发 UserPromptSubmit、不回显输入。
+const handleUser = event => {
+  const local = /^\/(compact|clear|context|cost)\b/.exec(event.message?.content?.[0]?.text ?? '')?.[1];
+  if (compactTimer) { queuedDuringCompact.push(event); return; }
+  if (local && !timer && !hookUser) { localCommand(local); return; }
+  dispatchUser(event);
+};
+const dispatchUser = event => {
+  if (hookUser) { queuedDuringHook.push(event); return; }
+  if (!timer && promptHook) {
+    hookUser = event;
+    write({ type: 'control_request', request_id: `prompt-hook-${round + 1}`, request: { subtype: 'hook_callback', callback_id: promptHook, input: { hook_event_name: 'UserPromptSubmit' } } });
+  } else {
+    receiveUser(event);
+  }
+};
 readline.createInterface({ input: process.stdin }).on('line', line => {
   const event = JSON.parse(line);
   if (event.type === 'control_response' && hookUser && event.response?.request_id === `prompt-hook-${round + 1}`) {
@@ -101,11 +139,5 @@ readline.createInterface({ input: process.stdin }).on('line', line => {
     return;
   }
   if (event.type !== 'user') return;
-  if (hookUser) { queuedDuringHook.push(event); return; }
-  if (!timer && promptHook) {
-    hookUser = event;
-    write({ type: 'control_request', request_id: `prompt-hook-${round + 1}`, request: { subtype: 'hook_callback', callback_id: promptHook, input: { hook_event_name: 'UserPromptSubmit' } } });
-  } else {
-    receiveUser(event);
-  }
-}).on('close', () => { if (timer) clearTimeout(timer); });
+  handleUser(event);
+}).on('close', () => { if (timer) clearTimeout(timer); if (compactTimer) clearTimeout(compactTimer); });
