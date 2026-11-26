@@ -354,3 +354,71 @@ test('claude-code: UserPromptSubmit opens running round before delayed user isRe
   assert.equal(afterCompact.systemEvents?.at(-1)?.command, 'compact');
   assert.equal(afterCompact.systemEvents?.at(-1)?.status, 'ok');
 });
+
+// 2026-11-26 真实会话：打断一轮后 CLI 写出 error_during_execution，errors 里只有内部诊断行，曾被当成 Claude 的结论显示
+test('claude-code: an interrupted round has no conclusion, and internal diagnostics never become one', () => {
+  const entries = [
+    { seq: 1, kind: 'prompt', at: '2026-11-26T07:50:00.000Z', text: '先确认现状', line: claudeUserLine('先确认现状') },
+    { seq: 2, at: '2026-11-26T07:53:50.830Z', text: '再优化一下方案 A', line: claudeUserLine('再优化一下方案 A') },
+    { seq: 3, kind: 'interrupt', at: '2026-11-26T08:11:01.118Z', line: JSON.stringify({ type: 'control_request', request_id: 'interrupt-3', request: { subtype: 'interrupt' } }) },
+  ];
+  const log = jsonl([
+    claudeUserLine('先确认现状'),
+    { type: 'result', subtype: 'success', is_error: false, result: '现状已确认。\n\n状态：完成', duration_ms: 300 },
+    { type: 'user', message: { role: 'user', content: [{ type: 'text', text: '再优化一下方案 A' }] }, isReplay: true, timestamp: '2026-11-26T07:53:50.903Z' },
+    { type: 'assistant', message: { content: [{ type: 'tool_use', id: 'toolu_1', name: 'Bash', input: { command: 'cp a b' } }] } },
+    { type: 'user', message: { role: 'user', content: [{ tool_use_id: 'toolu_1', type: 'tool_result', content: 'ok', is_error: false }] } },
+    { type: 'control_response', response: { subtype: 'success', request_id: 'interrupt-3', response: { still_queued: [] } } },
+    { type: 'user', message: { role: 'user', content: [{ type: 'text', text: '[Request interrupted by user]' }] }, timestamp: '2026-11-26T08:11:01.173Z' },
+    { type: 'result', subtype: 'error_during_execution', is_error: true, stop_reason: 'tool_use', terminal_reason: 'aborted_streaming',
+      errors: ['[ede_diagnostic] result_type=user last_content_type=n/a stop_reason=tool_use'], duration_ms: 1030276 },
+  ]);
+  const parsed = parseSessionRounds(log, entries, 3);
+  assert.equal(parsed.rounds.length, 2);
+  assert.equal(parsed.rounds[1].state, 'interrupted');
+  assert.equal(parsed.rounds[1].conclusion, '', 'an interrupted round must not show CLI diagnostics as the conclusion');
+  assert.deepEqual(parsed.pendingInputs, []);
+
+  // 真正出错的一轮照常给出错误，只去掉诊断行
+  const failed = parseSessionRounds(jsonl([
+    claudeUserLine('先确认现状'),
+    { type: 'result', subtype: 'error_during_execution', is_error: true, errors: ['API Error: 529 overloaded', '[ede_diagnostic] result_type=assistant'], duration_ms: 10 },
+  ]), entries.slice(0, 1), 1);
+  assert.equal(failed.rounds[0].state, 'interrupted');
+  assert.equal(failed.rounds[0].conclusion, 'API Error: 529 overloaded');
+});
+
+// 回显格式认不出时（CLI 以后换了展开格式），不能让这条输入永远挂在待处理里、会话一直显示运行中
+test('claude-code: an unrecognised replay echo still settles the earliest pending follow-up in order', t => {
+  const h = fixture(t, 'claude-code');
+  const seq1 = h.prompt('先确认现状');
+  appendFileSync(h.log, jsonl([
+    claudeUserLine('先确认现状'),
+    { type: 'result', result: '现状已确认。\n\n状态：完成', is_error: false, duration_ms: 300 },
+  ]));
+  // 回显先于对应 inbox 条目被核心读到：增量解析先记下这条回显，条目到了再整段重放
+  const echoedAt = new Date(Date.now() + 60_000).toISOString();
+  appendFileSync(h.log, jsonl([
+    { type: 'user', message: { role: 'user', content: '<future-envelope skill="future-skill">讨论方案</future-envelope>' }, isReplay: true, timestamp: echoedAt },
+    { type: 'result', result: '先问两个问题。\n\n状态：等你回答', is_error: false, duration_ms: 200 },
+  ]));
+  h.stage.updatedAt = '2026-11-26T00:00:01Z';
+  assert.equal(h.local.session(h.stage).rounds[1].inputs.length, 0);
+  const seq2 = h.inbox.send(claudeUserLine('/future-skill 讨论方案'), { text: '/future-skill 讨论方案', actor: 'admin' });
+  writeFileSync(join(h.dir, 'receipts', 'ack.json'), JSON.stringify({ seq: seq2 }));
+  h.stage.updatedAt = '2026-11-26T00:00:02Z';
+  const settled = h.local.session(h.stage);
+  assert.equal(settled.state, 'question', 'the session must not stay running after the round ended');
+  assert.deepEqual(settled.pendingInputs, []);
+  assert.deepEqual(settled.rounds.map(round => round.inputs.map(input => input.seq)), [[seq1], [seq2]]);
+  assert.equal(settled.rounds[1].inputs[0].text, '/future-skill 讨论方案');
+  assert.deepEqual(settled.rounds.map(({ diff, ...round }) => round), h.full().rounds);
+
+  // 回显早于输入写入时刻：那条输入是之后才发的，不能算进旧轮次
+  const early = parseSessionRounds(jsonl([
+    { type: 'user', message: { role: 'user', content: '<future-envelope>旧消息</future-envelope>' }, isReplay: true, timestamp: '2026-11-26T08:00:00.000Z' },
+    { type: 'result', result: '好的。\n\n状态：完成', is_error: false },
+  ]), [{ seq: 5, at: '2026-11-26T08:05:00.000Z', text: '新消息', line: claudeUserLine('新消息') }], 5);
+  assert.deepEqual(early.pendingInputs.map(input => input.seq), [5]);
+  assert.equal(early.rounds[0].inputs.length, 0);
+});
