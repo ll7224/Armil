@@ -11,6 +11,7 @@ import type { DatabaseSync } from 'node:sqlite';
 import { isBlockedStage, isBlockedStatus, WorkItemControlError, type WorkItemControlAction, type WorkItemControlInput } from './work-item-control.js';
 import { isOpenInstruction, type InstructionMode, type InstructionStatus, type NewInstruction, type WorkItemInstruction } from './work-item-instruction.js';
 import type { PolicyAction } from './policies.js';
+import type { SessionSwitch } from './executor.js';
 import { adoptedRelations, conclusionStage, sourceConclusion, type NewRelation, type RelationKind, type RelationOrigin, type RelationStatus, type WorkItemRelation } from './work-item-relations.js';
 import type { Classification } from './classifier.js';
 import type { AgentEngine, ModelRoute } from './config.js';
@@ -639,7 +640,7 @@ export type TaskEvent =
   | { seq: number; type: 'project_plan.updated'; createdAt: string; payload: { plan: ProjectPlan } }
   | {seq:number;type:'project_suggestion.updated';createdAt:string;payload:{suggestion:ProjectSuggestion}}
   | { seq: number; type: 'candidate.updated'; createdAt: string; payload: { candidate: IssueCandidate } }
-  | { seq: number; type: 'work_item.controlled'; createdAt: string; payload: { workItemId: string; stageId: string; attempt: number; action: WorkItemControlAction; actor: string; note?: string; oldAgentId?: string; newAgentId?: string; route?: { provider: string; model: string; engine: string; connectionId?: string } } }
+  | { seq: number; type: 'work_item.controlled'; createdAt: string; payload: { workItemId: string; stageId: string; attempt: number; action: WorkItemControlAction | 'switch'; actor: string; note?: string; oldAgentId?: string; newAgentId?: string; route?: { provider: string; model: string; engine: string; connectionId?: string } } }
   | { seq: number; type: 'intake.updated'; createdAt: string; payload: { intake: IntakeState } }
   /** D20 时期的计费变更审计；D21 起不再产生，保留类型以读取历史事件 */
   | { seq: number; type: 'setup.billing_changed'; createdAt: string; payload: BillingChange }
@@ -2377,6 +2378,40 @@ export class TaskStore {
       this.settleGatedStage(stage, at);
     });
     return marked;
+  }
+
+  /**
+   * 本会话交接：执行器已确认当前 Agent 退出后，把阶段放回就绪、指定目标 Agent 接着这次尝试
+   * （复用续接通道：认领时 resume_request_attempt 转成 resumed_from），同事务记一条「转交 · 本会话」介入。
+   * @returns 是否生效；尝试已不归这个持有者或控制版本已变时不生效
+   */
+  switchSessionAgent(ref: StageTask, expectedOwner: string, request: SessionSwitch, permissionMode?: CockpitPermissionMode): boolean {
+    const at = new Date(this.now()).toISOString();
+    let switched = false;
+    this.transaction(() => {
+      if (!this.acceptAttempt(ref, expectedOwner, 'needs_attention')) return;
+      const { changes } = this.db.prepare(`
+        UPDATE stage_tasks SET status = 'ready', owner = NULL, lease_expires_at = NULL, retry_base = attempts,
+          attention_reason = NULL, waiting_reason = NULL, error = NULL, result = NULL, retry_agent_id = ?,
+          resume_request_attempt = attempts, resume_request_by = ?, updated_at = ?
+        WHERE id = ? AND owner = ? AND status = 'claimed' AND ${CURRENT_CONTROL}
+      `).run(request.agentId, request.actor, at, ref.id, expectedOwner);
+      switched = changes === 1;
+      if (!switched) { this.noteStaleResult(ref.id, expectedOwner, 'needs_attention', '本会话交接', at); return; }
+      const stage = this.getStageTask(ref.id)!;
+      const item = this.getWorkItem(stage.workItemId)!;
+      // 会话的「当前 Agent」改为目标：驾驶舱的头像、模型与权限选项都跟着它
+      this.db.prepare('UPDATE work_items SET requested_agents = ? WHERE id = ?')
+        .run(JSON.stringify({ ...(item.requestedAgents ?? {}), develop: request.agentId }), item.id);
+      this.appendEvent('stage_task.updated', { stageTask: stage }, at);
+      this.setWorkItemStatus(stage.workItemId, 'running', at);
+      this.insertIntervention({ sourceKey: `switch:${request.requestId}`, projectId: item.projectId, workItemId: item.id,
+        stageId: stage.id, attempt: stage.attempts, ...(request.fromAgentId ? { agentId: request.fromAgentId } : {}), category: 'handoff', subtype: 'inplace_handoff',
+        ...(permissionMode ? { permissionMode } : {}), actor: request.actor, ...(request.note ? { reason: request.note } : {}), createdAt: at });
+      this.appendEvent('work_item.controlled', { workItemId: item.id, stageId: stage.id, attempt: stage.attempts, action: 'switch', actor: request.actor,
+        ...(request.note ? { note: request.note } : {}), ...(request.fromAgentId ? { oldAgentId: request.fromAgentId } : {}), newAgentId: request.agentId }, at);
+    });
+    return switched;
   }
 
   /**

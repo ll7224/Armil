@@ -11,13 +11,13 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { gunzipSync } from 'node:zlib';
 import { processAlive, processStartedAt } from '../core/process-identity.js';
 import { stageLogPath } from './docker-executor.js';
-import { isShutdown, stagePrompt, type InterruptedAttempt, type StageExecution, type StageExecutor, type StageResult } from './executor.js';
+import { isShutdown, stagePrompt, type InterruptedAttempt, type SessionSwitch, type StageExecution, type StageExecutor, type StageResult } from './executor.js';
 import { approvalDetail, AttemptInbox, claudeApprovalLine, claudeApprovalRequest, CLAUDE_EFFORT_ID_PREFIX, CLAUDE_MODEL_ID_PREFIX, claudeEffortLine, claudeEffortResponse, claudeInitializeCommands, claudeInitializeModels, claudeInitModel, claudeInitSkillsAndCommands, claudeInterruptLine, claudeModelLine, claudeModelResponse, claudeModeLine, claudeSessionExists, claudeSessionPath, claudeSessionProcesses, claudeUserLine, type ApprovalView, type InboxEntry } from './live-input.js';
 import { agyAcpModeForPermission, agyApprovalLine, agyCancelLine, agyConfigOptionLine, AgyDriver, agyModeLine, agyPermissionRequest, agyPromptLine, agyTranscriptLastStep, agyTranscriptPath, createAgyReplayParser, parseAgyTranscriptContextUsage, parseAgyTranscriptRounds } from './agy-live.js';
 import { codexCompact, CodexDriver, codexApprovalLine, codexHandshake, codexInterrupt, codexSendText, codexServerRequest, codexSessionFiles, codexStartReview, codexTurnSettings, readCodexState, saveCodexPrompt, type CodexSkillInput } from './codex-live.js';
 import { resolveCodexCommand } from './codex-bin.js';
 import { parseCodexRolloutContextUsage, parseCodexRolloutRounds, parseCodexSessionRounds } from './codex-session.js';
-import { buildSessionSystemEvents, createClaudeReplayParser, inputAttachments, inputSkills, mergeSessionContextUsage, parseClaudeProjectContextUsage, parseClaudeProjectRounds, SESSION_STATUS_PROMPT, syncRoundInputDelivery, type IncrementalReplayParser, type SessionContextUsage, type SessionInput, type SessionRound, type SessionState, type SessionSystemEvent } from './session.js';
+import { buildSessionSystemEvents, createClaudeReplayParser, inputAttachments, inputSkills, mergeSessionContextUsage, parseClaudeProjectContextUsage, parseClaudeProjectRounds, SESSION_STATUS_PROMPT, syncRoundInputDelivery, type IncrementalReplayParser, type SessionContextUsage, type SessionInput, type SessionRound, type SessionRoundHandoff, type SessionState, type SessionSystemEvent } from './session.js';
 import { coerceStoredPermissionMode, defaultPermissionModeForEngine, normalizePermissionMode, type AgyPermissionMode, type CockpitPermissionMode } from './permission.js';
 import { classifyRuntimeAlert, normalizeRequestedEffort, normalizeRequestedModel, validateSessionEffort, validateSessionModel, type LocalModelCatalog, type SessionModelOption } from './session-model.js';
 import type { LocalSkillCatalog, RuntimeCommandInfo, SkillRef } from './session-skills.js';
@@ -99,6 +99,12 @@ interface LocalRecord {
   authAccountLabel?: string;
   credentialIsolated?: boolean;
   retireAfterTurn?: boolean;
+  /** 执行这次尝试的 Agent；本会话交接交回时按它找回各 Agent 自己的原生会话 */
+  agentId?: string;
+  /** 本会话交接：跟随循环已停掉进程、等调度器换人的时刻（请求本身在控制目录 switch-request.json） */
+  switchedAt?: string;
+  /** 这次尝试由本会话交接开始；nativeAttempt 为接回的是哪次尝试的原生会话（2A） */
+  switchedFrom?: SessionRoundHandoff & { requestId: string; nativeAttempt?: number };
 }
 export interface LocalExecutorOptions {
   dataDir: string;
@@ -223,16 +229,41 @@ function formatInputAttachments(attachments: readonly AttachmentMeta[] | undefin
   return `\n[附件：${items.join('、')}]`;
 }
 
+/** 用足够长的反引号围起一段文字，内容里的反引号不会提前结束代码块 */
+function markdownBlock(text: string, language = ''): string {
+  let length = 3; for (const match of text.matchAll(/`+/g)) length = Math.max(length, match[0].length + 1);
+  const fence = '`'.repeat(length); return `${fence}${language}\n${text}\n${fence}`;
+}
+
+/** 交接说明里的累计改动：相对会话起点的文件清单与 diff（超过 20,000 字符时不内嵌，patch 为 undefined） */
+function handoffChanges(worktree: string, base: string, tree: string): { fileList: string; patch?: string } {
+  const files = snapshots.diffFiles(worktree, base, tree);
+  const maxPatch = 20_000;
+  let patch: string | undefined;
+  try {
+    const text = execFileSync('git', ['-C', worktree, '--literal-pathspecs', 'diff', '--no-color', '--no-ext-diff', '--no-textconv', '--no-renames', base, tree, '--'],
+      { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], maxBuffer: maxPatch + 65536 });
+    if (text.length <= maxPatch) patch = text;
+  } catch (error) { if ((error as NodeJS.ErrnoException).code !== 'ENOBUFS') throw error; }
+  const fileList = files.map(file => `${file.status} ${JSON.stringify(file.path)} +${file.additions} −${file.deletions}${file.binary ? '（二进制）' : ''}`).join('\n') || '没有文件改动';
+  return { fileList, ...(patch === undefined ? {} : { patch }) };
+}
+
+/** 本会话交接第一条输入里，你没写交接要求时会话页显示的文字 */
+const SWITCH_DEFAULT_LABEL = '接着上面的对话继续';
+
 /** 整理最近轮次的完整对话流（含说话角色、附件标记与中断轮次的用户输入），按预算保留最新轮次 */
 function formatHandoffConversation(
   rounds: readonly SessionRound[],
   pendingInputs: readonly SessionInput[],
   initialGoal: string,
-  sourceRole: string,
+  /** 回复的说话人；本会话交接后每轮可能是不同的 Agent，按轮给出 */
+  sourceRole: string | ((round: SessionRound) => string),
   handedOffIds: ReadonlySet<string>,
 ): string {
   const latestNumber = rounds.at(-1)?.number;
   const roundBlocks = rounds.map(round => {
+    const speaker = typeof sourceRole === 'string' ? sourceRole : sourceRole(round);
     const isLatest = round.number === latestNumber;
     const cap = isLatest ? MAX_LATEST_ROUND_CHARS : MAX_OLDER_ROUND_CHARS;
     const userSpeaker = round.source === 'terminal' ? '你（终端）' : '你';
@@ -246,10 +277,10 @@ function formatHandoffConversation(
     });
     const stepTexts = round.steps.filter(step => step.kind === 'text' && step.text?.trim()).map(step => step.text!.trim()).join('\n\n');
     const reply = round.conclusion?.trim() || stepTexts;
-    const replyPart = `**${sourceRole}**（${stateLabel}）：\n${reply ? truncateHandoffText(reply, cap) : '（该轮没有文字回复）'}`;
+    const replyPart = `**${speaker}**（${stateLabel}）：\n${reply ? truncateHandoffText(reply, cap) : '（该轮没有文字回复）'}`;
     return {
       number: round.number,
-      text: [`### 第 ${round.number} 轮（${userSpeaker} → ${sourceRole} · ${stateLabel}）`, ...inputParts, replyPart].join('\n\n'),
+      text: [`### 第 ${round.number} 轮（${userSpeaker} → ${speaker} · ${stateLabel}）`, ...inputParts, replyPart].join('\n\n'),
     };
   });
 
@@ -271,7 +302,7 @@ function formatHandoffConversation(
   }
   const omitted = roundBlocks.length - selected.length;
   const parts = [
-    ...(omitted > 0 ? [`（较早第 1～${selected[0].number - 1} 轮对话因长度限制省略）`] : []),
+    ...(omitted > 0 ? [`（较早第 ${roundBlocks[0].number}～${selected[0].number - 1} 轮对话因长度限制省略）`] : []),
     ...selected.map(item => item.text),
     ...(pendingBlock ? [pendingBlock] : []),
   ];
@@ -336,6 +367,8 @@ interface LocalCockpitSession {
   resume?: { available: boolean; reason?: string };
   hibernated?: { at: string; reason: LocalParkReason; message?: string };
   retireAfterTurn?: boolean;
+  /** 已登记、还没执行的本会话交接：这一轮结束后交给 agentId */
+  pendingSwitch?: { requestId: string; agentId: string; fromAgentId?: string; note?: string; requestedAt: string };
   approvals: ApprovalView[];
 }
 export interface LocalRoundDiffSummary { attempt: number; round: number; base: string; head: string; tree?: string; files: LocalDiffFile[]; recordedAt: string; error?: string }
@@ -665,15 +698,22 @@ export class LocalStageExecutor implements StageExecutor {
     const previousDir = resuming ? join(this.options.dataDir, 'control', `${stage.id}-a${stage.resumedFrom}`) : undefined;
     const previousRaw = previousDir ? readJson<LocalRecord>(join(previousDir, 'local.json')) : undefined;
     const previous = previousRaw ? { ...previousRaw, engine: previousRaw.engine ?? 'claude-code' } : undefined;
-    const previousAgyState = previous?.engine === 'agy' ? this.agyState(previous.controlDir) : undefined;
-    const previousSessionId = previous?.sessionId ?? previousAgyState?.sessionId ?? (previous?.engine === 'codex' ? readCodexState(previous.controlDir).threadId : undefined);
-    if (resuming && (!previous || (previous.engine === 'claude-code' && (!previousSessionId || !this.sessionFileExists(previousSessionId)))
-      || (previous.engine === 'agy' && !previousSessionId))) throw new Error(`原 ${previous?.engine === 'agy' ? 'agy ACP' : 'Claude'} 会话记录已不存在，不能安全续接`);
-    if (resuming && previous?.engine === 'codex' && (!previousSessionId || !codexSessionFiles(this.codexHome(), previousSessionId).length)) throw new Error('原 Codex 会话记录已不存在，不能安全续接');
-    if (resuming && previous?.engine === 'claude-code') this.assertNoExternalSessionProcess({ ...previous, sessionId: previousSessionId! });
-    if (resuming && previous?.engine === 'agy') this.assertNoExternalAgySessionProcess({ ...previous, sessionId: previousSessionId! });
-    if (resuming && previous?.engine === 'codex') this.assertNoExternalCodexSessionProcess({ ...previous, sessionId: previousSessionId! });
-    const resumedTranscriptStep = previous?.engine === 'agy' ? this.transcriptStep({ ...previous, sessionId: previousSessionId }) : undefined;
+    // 本会话交接：上一次尝试已登记交给这个 Agent。worktree / 分支 / 基线 / 权限沿用上一次；
+    // 原生会话改用这个 Agent 自己在尝试链上最近的一次（2A），没有时开新会话。
+    const switchRequest = previous?.switchedAt && previousDir ? readJson<SessionSwitch>(join(previousDir, 'switch-request.json')) : undefined;
+    const switching = switchRequest?.agentId === agent.id;
+    const native = switching ? this.nativeSessionOf(stage, agent, stage.resumedFrom!) : undefined;
+    /** 要接回原生会话的那次尝试：普通续接是上一次，交接时是目标 Agent 自己的那次（可能没有） */
+    const origin = switching ? native?.record : previous;
+    const previousAgyState = origin?.engine === 'agy' ? this.agyState(origin.controlDir) : undefined;
+    const previousSessionId = origin?.sessionId ?? previousAgyState?.sessionId ?? (origin?.engine === 'codex' ? readCodexState(origin.controlDir).threadId : undefined);
+    if (resuming && (!previous || (origin?.engine === 'claude-code' && (!previousSessionId || !this.sessionFileExists(previousSessionId)))
+      || (origin?.engine === 'agy' && !previousSessionId))) throw new Error(`原 ${origin?.engine === 'agy' ? 'agy ACP' : 'Claude'} 会话记录已不存在，不能安全续接`);
+    if (origin?.engine === 'codex' && (!previousSessionId || !codexSessionFiles(this.codexHome(), previousSessionId).length)) throw new Error('原 Codex 会话记录已不存在，不能安全续接');
+    if (origin?.engine === 'claude-code') this.assertNoExternalSessionProcess({ ...origin, sessionId: previousSessionId! });
+    if (origin?.engine === 'agy') this.assertNoExternalAgySessionProcess({ ...origin, sessionId: previousSessionId! });
+    if (origin?.engine === 'codex') this.assertNoExternalCodexSessionProcess({ ...origin, sessionId: previousSessionId! });
+    const resumedTranscriptStep = origin?.engine === 'agy' && !switching ? this.transcriptStep({ ...origin, sessionId: previousSessionId }) : undefined;
     const worktree = previous?.worktree ?? join(root, workItem.id);
     const branch = previous?.branch ?? `agent-os/${workItem.id}`;
     if (previous) this.assertWorktree(previous);
@@ -685,13 +725,14 @@ export class LocalStageExecutor implements StageExecutor {
     const inbox = this.inbox(stage);
     inbox.markTakenOver('admin');
     const rawPermissionMode = previous?.permissionMode ?? workItem.permissionMode ?? agent.permissionMode ?? defaultPermissionModeForEngine(agent.engine);
-    const permissionMode = previous?.permissionMode
+    // 交接沿用当前权限档位（5A），按目标引擎归一；模型与推理强度用目标 Agent 自己的（接回原会话时沿用它上次的选择）
+    const permissionMode = previous?.permissionMode && !switching
       ? coerceStoredPermissionMode(rawPermissionMode)
       : normalizePermissionMode(agent.engine, rawPermissionMode);
-    const requestedModel = normalizeRequestedModel(previous?.requestedModel ?? workItem.model ?? agent.model);
-    const requestedEffort = normalizeRequestedEffort(previous?.requestedEffort ?? workItem.effort);
+    const requestedModel = normalizeRequestedModel(switching ? native?.record.requestedModel ?? agent.model : previous?.requestedModel ?? workItem.model ?? agent.model);
+    const requestedEffort = normalizeRequestedEffort(switching ? native?.record.requestedEffort : previous?.requestedEffort ?? workItem.effort);
     const sessionId = previousSessionId ?? (agent.engine === 'claude-code' ? randomUUID() : undefined);
-    const pendingWakeupPath = resuming && previousDir ? join(previousDir, 'pending-wakeup.json') : undefined;
+    const pendingWakeupPath = resuming && !switching && previousDir ? join(previousDir, 'pending-wakeup.json') : undefined;
     const pendingWakeup = pendingWakeupPath ? readJson<PendingWakeupPayload>(pendingWakeupPath) : undefined;
     const resolveEnv = this.options.env ? { ...process.env, ...this.options.env } : process.env;
     const command = agent.engine === 'agy' ? this.options.agyCommand ?? ['agy', 'acp'] : agent.engine === 'codex'
@@ -713,7 +754,10 @@ export class LocalStageExecutor implements StageExecutor {
       isolatedAgyEnv = prepared.envOverrides;
     }
     const record: LocalRecord = { engine: agent.engine, ...(sessionId ? { sessionId } : {}), worktree, branch, base, permissionMode, requestedModel, requestedEffort,
-      startedAt: new Date().toISOString(), controlDir: dir, ...(resuming ? { resumedFrom: stage.resumedFrom } : {}),
+      startedAt: new Date().toISOString(), controlDir: dir, agentId: agent.id, ...(resuming ? { resumedFrom: stage.resumedFrom } : {}),
+      ...(switching ? { switchedFrom: { requestId: switchRequest!.requestId, toAgentId: agent.id, fromAttempt: stage.resumedFrom!, at: switchRequest!.requestedAt,
+        ...(switchRequest!.fromAgentId ? { fromAgentId: switchRequest!.fromAgentId } : {}), ...(switchRequest!.note ? { note: switchRequest!.note } : {}),
+        ...(native ? { resumedNative: true, nativeAttempt: native.attempt } : {}) } } : {}),
       ...(resumedTranscriptStep === undefined ? {} : { resumedTranscriptStep }),
       ...(agent.engine === 'agy' ? { authMode: agyUsesApiKey ? 'api-key' : 'oauth' } : {}),
       ...(agyAuthSnap?.accountKey ? { authAccountKey: agyAuthSnap.accountKey } : {}),
@@ -721,16 +765,22 @@ export class LocalStageExecutor implements StageExecutor {
       ...(isolatedAgyEnv ? { credentialIsolated: true } : {}) };
     writeJson(join(dir, 'local.json'), record);
     // 开会话时带的附件与显式引用 Skill：接着会话时不再发提示词，也就不再送达
-    const delivered = resuming ? [] : this.attachments.deliver(workItem.id, workItem.attachments ?? []);
+    // 交接时送达的是交接请求带的附件
+    const delivered = switching ? this.attachments.deliver(workItem.id, switchRequest!.attachments ?? [])
+      : resuming ? [] : this.attachments.deliver(workItem.id, workItem.attachments ?? []);
     const initialSkills: CodexSkillInput[] = !resuming && workItem.skills?.length ? workItem.skills : [];
     const shownSkills = initialSkills.length
       ? { skills: initialSkills.map(s => ({ name: s.name, ...(s.displayName ? { displayName: s.displayName } : {}), ...(s.scope ? { scope: s.scope } : {}) })) }
       : {};
     const shown = { ...(delivered.length ? { attachments: delivered.map(publicAttachment) } : {}), ...shownSkills };
-    const prompt = `${withAttachmentNote(stagePrompt(workItem, stage, agent, execution.approvals, execution.briefing), delivered)}\n\n${SESSION_STATUS_PROMPT}`;
-    if (!resuming && agent.engine === 'claude-code') inbox.send(claudeUserLine(prompt, inlineImages(delivered)), { kind: 'prompt', actor: 'admin', text: workItem.goal, ...shown });
+    const prompt = `${withAttachmentNote(switching ? this.switchBriefing(stage, workItem, switchRequest!, native?.attempt, previous!) : stagePrompt(workItem, stage, agent, execution.approvals, execution.briefing), delivered)}\n\n${SESSION_STATUS_PROMPT}`;
+    /** 会话页上这条输入显示的文字：交接时是你写的交接要求 */
+    const promptLabel = switching ? switchRequest!.note?.trim() || SWITCH_DEFAULT_LABEL : workItem.goal;
+    /** 交接时总要发一条交接说明；普通续接不发提示词 */
+    const sendsPrompt = !resuming || switching;
+    if (sendsPrompt && agent.engine === 'claude-code') inbox.send(claudeUserLine(prompt, inlineImages(delivered)), { kind: 'prompt', actor: 'admin', text: promptLabel, ...shown });
     if (agent.engine === 'codex') {
-      if (!resuming) saveCodexPrompt(dir, prompt, workItem.goal, delivered, initialSkills);
+      if (sendsPrompt) saveCodexPrompt(dir, prompt, promptLabel, delivered, initialSkills);
       const codexStart = codexTurnSettings(permissionMode);
       codexHandshake(inbox, { cwd: worktree, sandbox: codexStart.sandbox, approvalPolicy: codexStart.approvalPolicy,
         ...(requestedModel !== 'default' ? { model: requestedModel } : {}),
@@ -740,10 +790,15 @@ export class LocalStageExecutor implements StageExecutor {
       ...(requestedModel !== 'default' ? { requestedModel } : {}),
       ...(requestedEffort !== 'default' ? { requestedEffort } : {}), authMethod,
       ...(previousSessionId ? { resumeSessionId: previousSessionId } : {}),
-      ...(!resuming ? {
-        promptText: prompt, promptLabel: workItem.goal,
+      ...(sendsPrompt && !previousSessionId ? {
+        promptText: prompt, promptLabel,
         ...(delivered.length ? { promptAttachments: delivered } : {}),
         ...(shownSkills.skills ? { promptSkills: shownSkills.skills } : {}),
+      } : {}),
+      // 交接接回 agy 原会话时，交接说明按「唤醒后的第一条输入」在 session/load 之后发出
+      ...(switching && previousSessionId ? {
+        wakeupPromptText: prompt, wakeupPromptLabel: promptLabel,
+        ...(delivered.length ? { wakeupPromptAttachments: delivered } : {}),
       } : {}),
       ...(resuming && pendingWakeup ? {
         wakeupPromptText: pendingWakeup.promptText,
@@ -777,7 +832,7 @@ export class LocalStageExecutor implements StageExecutor {
       const cliCommand = agent.engine === 'claude-code'
         ? [...command, '-p', '--input-format', 'stream-json', '--output-format', 'stream-json', '--verbose', '--replay-user-messages',
           '--allow-dangerously-skip-permissions', '--permission-mode', permissionMode, '--permission-prompt-tool', 'stdio',
-          ...(resuming ? ['--resume', record.sessionId!] : ['--session-id', record.sessionId!]),
+          ...(previousSessionId ? ['--resume', record.sessionId!] : ['--session-id', record.sessionId!]),
           // 放开这个工作项的附件目录：读附件不用每次审批（Codex 的 workspace-write 本来就能读工作区外的文件）
           '--add-dir', this.attachments.workItemDir(workItem.id),
           ...(claudeDisabledSkills.length ? ['--disallowedTools', claudeDisabledSkills.map(name => `Skill(${name})`).join(',')] : []),
@@ -1269,6 +1324,25 @@ export class LocalStageExecutor implements StageExecutor {
             return { output: view.rounds.at(-1)?.conclusion ?? '', needsAttention: '已交出到终端，可在原 worktree 接着这次会话' };
           }
         }
+        // 本会话交接：和交出到终端一样等这一轮结束，确认进程退出后才交给调度器换人，避免两个 CLI 同时写 worktree
+        const switchRequest = readJson<SessionSwitch>(join(this.dir(stage), 'switch-request.json'));
+        // switchedAt 只在确认进程退出后写下：停掉进程后、调度器换人前核心重启时，直接按登记的交接换人
+        if (switchRequest && this.record(stage)?.switchedAt) return { output: this.session(stage).rounds.at(-1)?.conclusion ?? '', switchTo: switchRequest };
+        if (switchRequest && !this.record(stage)?.handedOffAt && !this.record(stage)?.acceptedAt) {
+          const view = this.session(stage);
+          const ready = ['question', 'review', 'waiting', 'interrupted'].includes(view.state) && !view.pendingInputs.length
+            && !view.approvals.some(approval => approval.status === 'pending');
+          if (ready) {
+            await this.stopRecord(record, this.dir(stage));
+            this.cleanupAgyHome(this.dir(stage));
+            const stopped = this.record(stage) ?? record;
+            const switched: LocalRecord = { ...stopped, ...(stopped.agentId ?? stage.agentId ? { agentId: stopped.agentId ?? stage.agentId } : {}), switchedAt: new Date().toISOString() };
+            delete switched.parkedAt; delete switched.parkedReason; delete switched.parkedMessage; delete switched.retireAfterTurn;
+            writeJson(join(this.dir(stage), 'local.json'), switched);
+            this.sessionCache.delete(stage.id);
+            return { output: view.rounds.at(-1)?.conclusion ?? '', switchTo: switchRequest };
+          }
+        }
         if (record.engine === 'agy') {
           const check = await this.maybeParkAgy(stage, record, inbox, lastActivityAt);
           lastActivityAt = check.lastActivityAt;
@@ -1434,6 +1508,15 @@ export class LocalStageExecutor implements StageExecutor {
       }
       const terminal = this.terminalData(chain, item.attempt);
       orderedRounds.push(...terminal.rounds);
+      // 本会话交接后同一会话里有多个 Agent：每轮标出说话的 Agent，交接后的第一轮带上分隔信息（复制，不改缓存里的解析结果）
+      const { agentId, switchedFrom } = item.record;
+      if (agentId || switchedFrom) {
+        const handoff = switchedFrom ? (({ requestId: _requestId, nativeAttempt: _nativeAttempt, ...shown }) => shown)(switchedFrom) : undefined;
+        for (let i = roundBase; i < orderedRounds.length; i++) {
+          orderedRounds[i] = { ...orderedRounds[i], ...(agentId ? { agent: { id: agentId, engine: item.record.engine ?? 'claude-code' } } : {}),
+            ...(handoff && i === roundBase ? { handoff } : {}) };
+        }
+      }
       contextUsage = mergeSessionContextUsage(contextUsage, terminal.contextUsage);
       if (item.attempt === stage.attempts) pendingInputs = replay.pendingInputs;
     }
@@ -1538,6 +1621,11 @@ export class LocalStageExecutor implements StageExecutor {
         },
       } : {}),
       ...(stage.status === 'claimed' && record?.retireAfterTurn ? { retireAfterTurn: true } : {}),
+      ...(() => {
+        const pending = stage.status === 'claimed' && record && !record.switchedAt ? readJson<SessionSwitch>(join(record.controlDir, 'switch-request.json')) : undefined;
+        return pending ? { pendingSwitch: { requestId: pending.requestId, agentId: pending.agentId, requestedAt: pending.requestedAt,
+          ...(pending.fromAgentId ? { fromAgentId: pending.fromAgentId } : {}), ...(pending.note ? { note: pending.note } : {}) } } : {};
+      })(),
       permissionMode: coerceStoredPermissionMode(record ? record.permissionMode ?? agyState?.permissionMode ?? initialPermissionMode : initialPermissionMode),
       ...(() => {
         const engine = record?.engine ?? 'claude-code';
@@ -1684,7 +1772,7 @@ export class LocalStageExecutor implements StageExecutor {
       const log = stageLogPath(this.options.dataDir, stage.id, attempt);
       const paths = [join(dir, 'local.json'), log, `${log}.gz`, join(dir, 'round-snapshots.json'),
         join(dir, 'agy.json'), join(dir, 'codex.json'), join(dir, 'receipts', 'state.json'), join(dir, 'receipts', 'ack.json'),
-        join(dir, 'inbox'), join(dir, 'approvals'), join(dir, 'handoff-request.json'), join(dir, 'pending-wakeup.json'), join(dir, 'retire-request.json')];
+        join(dir, 'inbox'), join(dir, 'approvals'), join(dir, 'handoff-request.json'), join(dir, 'pending-wakeup.json'), join(dir, 'retire-request.json'), join(dir, 'switch-request.json')];
       const rollout = record.engine === 'codex' ? this.codexRolloutPath(record) : undefined;
       if (rollout) paths.push(rollout);
       if (record.engine === 'agy') {
@@ -2004,19 +2092,8 @@ export class LocalStageExecutor implements StageExecutor {
         stdio: ['pipe', 'pipe', 'pipe'] }).trim();
       git(record.worktree, 'update-ref', ref, commit, '');
     }
-    const files = snapshots.diffFiles(record.worktree, record.base, saved.tree);
-    const maxPatch = 20_000;
-    let patch: string | undefined;
-    try {
-      const text = execFileSync('git', ['-C', record.worktree, '--literal-pathspecs', 'diff', '--no-color', '--no-ext-diff', '--no-textconv', '--no-renames', record.base, saved.tree, '--'],
-        { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], maxBuffer: maxPatch + 65536 });
-      if (text.length <= maxPatch) patch = text;
-    } catch (error) { if ((error as NodeJS.ErrnoException).code !== 'ENOBUFS') throw error; }
-    const block = (text: string, language = '') => {
-      let length = 3; for (const match of text.matchAll(/`+/g)) length = Math.max(length, match[0].length + 1);
-      const fence = '`'.repeat(length); return `${fence}${language}\n${text}\n${fence}`;
-    };
-    const fileList = files.map(file => `${file.status} ${JSON.stringify(file.path)} +${file.additions} −${file.deletions}${file.binary ? '（二进制）' : ''}`).join('\n') || '没有文件改动';
+    const { fileList, patch } = handoffChanges(record.worktree, record.base, saved.tree);
+    const block = markdownBlock;
     const sourceState = handoffStateLabel(last.state);
     const sourceRole = options?.sourceAgent?.role ?? stage.agentId ?? item.requestedAgents?.develop ?? '源 Agent';
     const sourceRoleLine = `${sourceRole}${options?.sourceAgent?.engine ? `（${options.sourceAgent.engine}）` : ''}`;
@@ -2037,6 +2114,95 @@ export class LocalStageExecutor implements StageExecutor {
     ].join('\n\n');
     return { source: { requestId, workItemId: item.id, stageId: stage.id, attempt: stage.attempts, round, controlVersion: item.controlVersion,
       ...(stage.agentId ? { agentId: stage.agentId } : {}), tree: saved.tree, commit, instruction }, goal, permissionMode: view.permissionMode, attachments };
+  }
+
+  /**
+   * 登记本会话交接（S1）：只写控制目录的 switch-request.json，由跟随循环在这一轮结束、
+   * 没有待送达输入与待审批时停掉当前进程并交给调度器换人——停进程只发生在跟随循环一处，核心重启后照样接着处理。
+   * 同一 requestId 重复提交返回原登记；已有另一条未完成的交接时拒绝。
+   * @returns pending 为 true 表示这一轮还在跑，结束后才交接
+   */
+  requestSwitch(stage: StageTask, request: SessionSwitch): { pending: boolean } {
+    const record = this.record(stage);
+    if (!record) throw new Error('本机会话尚未创建，不能交接');
+    if (record.acceptedAt) throw new Error('会话已验收，不能再交接');
+    if (record.handedOffAt) throw new Error('会话在别处继续，请先接回来再交接');
+    if (record.parkedAt) throw new Error('会话正在休眠，请先唤醒再交接');
+    if ((record.agentId ?? stage.agentId) === request.agentId) throw new Error('请选择另一个 Agent');
+    const path = join(this.dir(stage), 'switch-request.json');
+    const existing = readJson<SessionSwitch>(path);
+    if (existing) {
+      if (existing.requestId !== request.requestId) throw new Error('已有一条交接在等这一轮结束，请先取消');
+      return { pending: true };
+    }
+    const view = this.session(stage);
+    if (view.approvals.some(approval => approval.status === 'pending')) throw new Error('有工具调用在等你审批，请先处理再交接');
+    writeJson(path, { ...request, ...(record.agentId ?? stage.agentId ? { fromAgentId: record.agentId ?? stage.agentId } : {}) });
+    return { pending: view.state === 'running' || view.pendingInputs.length > 0 };
+  }
+
+  /**
+   * 取消还没执行的本会话交接（S2）：跟随循环已经停进程（记了 switchedAt）后不能再取消。
+   * @returns 是否取消了一条登记；本来就没有时为 false
+   */
+  cancelSwitch(stage: StageTask, requestId?: string): boolean {
+    const record = this.record(stage);
+    if (record?.switchedAt) throw new Error('已经在交接，不能取消');
+    const path = join(this.dir(stage), 'switch-request.json');
+    const pending = readJson<SessionSwitch>(path);
+    if (!pending) return false;
+    if (requestId && pending.requestId !== requestId) throw new Error('交接请求已变化，请刷新后重试');
+    unlinkSync(path);
+    this.sessionCache.delete(stage.id);
+    return true;
+  }
+
+  /** 沿尝试链往前找某个 Agent 最近一次的原生会话（会话记录还在才算），交回以前做过的 Agent 时接回它（2A） */
+  private nativeSessionOf(stage: StageTask, agent: AgentConfig, fromAttempt: number): { attempt: number; record: LocalRecord } | undefined {
+    for (const item of this.sessionChain({ ...stage, attempts: fromAttempt }).reverse()) {
+      const record = { ...item.record, engine: item.record.engine ?? 'claude-code' };
+      if (record.agentId !== agent.id || record.engine !== agent.engine) continue;
+      const sessionId = record.sessionId ?? (record.engine === 'agy' ? this.agyState(record.controlDir)?.sessionId
+        : record.engine === 'codex' ? readCodexState(record.controlDir).threadId : undefined);
+      if (!sessionId) return undefined;
+      const exists = record.engine === 'claude-code' ? this.sessionFileExists(sessionId)
+        : record.engine === 'codex' ? codexSessionFiles(this.codexHome(), sessionId).length > 0 : true;
+      return exists ? { attempt: item.attempt, record: { ...record, sessionId } } : undefined;
+    }
+    return undefined;
+  }
+
+  /**
+   * 本会话交接的第一条输入：在同一个 worktree 上直接接着做，不附快照提交。
+   * 接回目标 Agent 自己的原会话时只补它离开之后的轮次，否则带最近的完整对话（沿用 CK-09 的长度上限）。
+   */
+  private switchBriefing(stage: StageTask, item: WorkItem, request: SessionSwitch, nativeAttempt: number | undefined, source: LocalRecord): string {
+    const fromAttempt = stage.resumedFrom!;
+    const chainOf = (attempts: number) => this.sessionChain({ ...stage, attempts });
+    const view = this.sessionUncached({ ...stage, attempts: fromAttempt }, 'auto', chainOf(fromAttempt));
+    const known = nativeAttempt === undefined ? 0 : this.sessionUncached({ ...stage, attempts: nativeAttempt }, 'auto', chainOf(nativeAttempt)).rounds.length;
+    const rounds = view.rounds.slice(known);
+    const last = view.rounds.at(-1);
+    const from = request.fromAgentId ?? '上一位 Agent';
+    const { tree } = snapshots.captureTree(source.worktree, source.controlDir);
+    const { fileList, patch } = handoffChanges(source.worktree, source.base, tree);
+    const attachments = collectHandoffAttachments(this.attachments, rounds, view.pendingInputs, nativeAttempt === undefined ? item.attachments : []);
+    const conversation = rounds.length
+      ? formatHandoffConversation(rounds, view.pendingInputs, item.goal, round => round.agent?.id ?? from, new Set(attachments.map(att => att.id)))
+      : '（你离开之后还没有新的对话）';
+    const defaultInstruction = last?.state === 'review' ? '先核对上面的结论与改动，需要时继续修复并验证。' : '接着上面的目标继续处理；需要用户补充的信息请明确问出。';
+    return [
+      `## 本会话交接`,
+      `你现在接手 #${item.id.slice(0, 6).toUpperCase()}「${item.title}」这个会话，在同一个 worktree 上直接接着做。之前由 ${from} 做到第 ${last?.number ?? 0} 轮，它已经停下，现在只有你在写这个 worktree。`,
+      `- worktree：${source.worktree}（分支 ${source.branch}），文件就是最新状态，不需要切换分支或拉取快照。`,
+      ...(nativeAttempt === undefined ? [] : ['- 你之前在这个会话里做过，之后由别的 Agent 接手；下面只列出你离开之后的对话与改动。']),
+      `本轮要求：${request.note?.trim() || defaultInstruction}`,
+      `## 会话目标\n${markdownBlock(item.goal)}`,
+      `## ${nativeAttempt === undefined ? '最近对话记录' : '你离开期间的对话'}\n${markdownBlock(conversation, 'markdown')}`,
+      `## 最新结论\n${markdownBlock(last?.conclusion || '上一轮没有文字结论，请结合对话记录与改动继续核实。')}`,
+      `## 累计改动清单（相对会话起点 ${source.base.slice(0, 12)}）\n${markdownBlock(fileList)}`,
+      patch === undefined ? `diff 过大，未内嵌；可运行 git diff ${source.base} 查看。` : `## 改动\n${markdownBlock(patch || '没有文本差异', 'diff')}`,
+    ].join('\n\n');
   }
 
   async escape(stage: StageTask, mode: LocalEscapeMode, actor: string): Promise<LocalEscapeResult> {
@@ -2852,6 +3018,8 @@ export class LocalStageExecutor implements StageExecutor {
     const { relay, cli } = this.processStates(record, record.controlDir);
     if (relay === 'alive' && (cli === 'alive' || cli === 'starting')) return { kind: 'reattach' };
     if (relay === 'unknown' || cli === 'unknown') return { kind: 'unknown', reason: '无法核实 relay / Agent 进程身份，避免误接回或双写' };
+    // 本会话交接已停掉进程、调度器还没换人时核心重启：接回跟随循环，由它按登记的交接换人
+    if (record.switchedAt && relay === 'dead' && cli === 'dead' && existsSync(join(record.controlDir, 'switch-request.json'))) return { kind: 'reattach' };
     // relay 已退出但 CLI 进程还活着时，CLI 已经失去输入转发方，继续运行只会留下
     // 一个可能写入用户会话或 worktree 的孤儿。先按身份安全停止，再把阶段交给人续接。
     if (relay === 'dead' && cli === 'alive' || relay === 'alive' && cli === 'dead') {

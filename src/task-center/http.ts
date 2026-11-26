@@ -9,7 +9,7 @@ import { randomUUID } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import { createServer, type IncomingMessage, type RequestListener, type Server, type ServerResponse } from 'node:http';
 import { createServer as createHttpsServer } from 'node:https';
-import { buildOpenApiDocument, RepositoryCheckSchema, ProjectInspectionSchema, ProjectSuggestionsDecisionSchema, ProjectPlanDecisionSchema, DiscussionPostSchema, WorkItemControlSchema, WorkItemInstructionInputSchema, WorkItemInstructionDecisionSchema, WorkItemInstructionSchema, WorkItemRelationInputSchema, WorkItemRelationSchema, WorkItemRelationDecisionSchema, WorkItemRelationRemoveSchema, CandidateDecisionSchema, ClarificationAnswerSchema, EscalationDecisionSchema, GateDecisionSchema, NewWorkItemSchema, ThresholdConfirmSchema, MachineSettingsSchema, WorkItemArchiveSchema, SessionArchiveSchema, SessionDeletePreviewSchema, SessionDeleteSchema, PolicySetSchema, StageInputSchema, StageCommandSchema, StageApprovalDecisionSchema, PermissionModeSchema, SessionModelChangeSchema, SessionEffortChangeSchema, CockpitEngineRefreshSchema, CockpitSkillsRefreshSchema, CockpitSkillToggleSchema, InterventionSummarySchema, InterventionCorrectionSchema, SessionEscapeSchema, SessionHandoffSchema, SessionHistoryPageSchema } from './api-contract.js';
+import { buildOpenApiDocument, RepositoryCheckSchema, ProjectInspectionSchema, ProjectSuggestionsDecisionSchema, ProjectPlanDecisionSchema, DiscussionPostSchema, WorkItemControlSchema, WorkItemInstructionInputSchema, WorkItemInstructionDecisionSchema, WorkItemInstructionSchema, WorkItemRelationInputSchema, WorkItemRelationSchema, WorkItemRelationDecisionSchema, WorkItemRelationRemoveSchema, CandidateDecisionSchema, ClarificationAnswerSchema, EscalationDecisionSchema, GateDecisionSchema, NewWorkItemSchema, ThresholdConfirmSchema, MachineSettingsSchema, WorkItemArchiveSchema, SessionArchiveSchema, SessionDeletePreviewSchema, SessionDeleteSchema, PolicySetSchema, StageInputSchema, StageCommandSchema, StageApprovalDecisionSchema, PermissionModeSchema, SessionModelChangeSchema, SessionEffortChangeSchema, CockpitEngineRefreshSchema, CockpitSkillsRefreshSchema, CockpitSkillToggleSchema, InterventionSummarySchema, InterventionCorrectionSchema, SessionEscapeSchema, SessionHandoffSchema, SessionSwitchSchema, SessionHistoryPageSchema } from './api-contract.js';
 import { isBlockedStage, WorkItemControlError } from './work-item-control.js';
 import type { TaskScheduler } from './scheduler.js';
 import { bearerToken, type AdminTokenStore } from './auth.js';
@@ -1165,6 +1165,35 @@ export function createTaskCenterHandler(deps: TaskCenterApiDeps): RequestListene
         stageId: stage.id, attempt: stage.attempts, agentId: stage.agentId ?? agent?.id, category: 'escape', subtype: parsed.data.mode,
         permissionMode: before.permissionMode, actor: ADMIN_ACTOR });
       return send(res, 202, result);
+    }
+    const sessionSwitch = /^\/api\/v1\/stages\/([^/]+)\/switch$/.exec(path);
+    if (sessionSwitch && method === 'DELETE') {
+      const stage = store.getStageTask(decodeURIComponent(sessionSwitch[1]));
+      if (!stage) throw new HttpError(404, '阶段不存在');
+      if (!deps.cockpit || store.getWorkItem(stage.workItemId)?.template !== 'session') throw new HttpError(409, '仅本机驾驶舱会话可以在本会话里交接');
+      if (String(stage.attempts) !== url.searchParams.get('attempt')) throw new HttpError(409, '执行尝试已变化，请刷新后操作');
+      try { return send(res, 200, { cancelled: deps.cockpit.executor.cancelSwitch(stage, url.searchParams.get('requestId') ?? undefined) }); }
+      catch (error) { throw new HttpError(409, (error as Error).message); }
+    }
+    if (sessionSwitch && method === 'POST') {
+      const stage = store.getStageTask(decodeURIComponent(sessionSwitch[1]));
+      if (!stage) throw new HttpError(404, '阶段不存在');
+      const item = store.getWorkItem(stage.workItemId);
+      if (!deps.cockpit || item?.template !== 'session') throw new HttpError(409, '仅本机驾驶舱会话可以在本会话里交接');
+      if (String(stage.attempts) !== url.searchParams.get('attempt')) throw new HttpError(409, '执行尝试已变化，请刷新后操作');
+      if (item.archivedAt) throw new HttpError(409, '会话已归档，请先取消归档后再操作');
+      if (stage.status !== 'claimed') throw new HttpError(409, '会话已经停下，请先接着这次会话再交接');
+      const parsed = SessionSwitchSchema.safeParse(await readJson(req));
+      if (!parsed.success) throw new HttpError(400, parsed.error.issues[0]?.message ?? '交接请求无效');
+      const target = deps.cockpit.agents.find(candidate => candidate.id === parsed.data.agentId);
+      if (!target) throw new HttpError(409, '目标 Agent 未接入驾驶舱');
+      const attachments = resolveAttachments(deps.attachments, parsed.data.attachments);
+      let result;
+      try {
+        result = deps.cockpit.executor.requestSwitch(stage, { requestId: parsed.data.requestId, agentId: target.id, actor: ADMIN_ACTOR,
+          ...(parsed.data.note ? { note: parsed.data.note } : {}), ...(attachments.length ? { attachments } : {}), requestedAt: new Date().toISOString() });
+      } catch (error) { throw new HttpError(409, (error as Error).message); }
+      return send(res, 202, { accepted: true, ...result });
     }
     const sessionAccept = /^\/api\/v1\/stages\/([^/]+)\/accept$/.exec(path);
     if (sessionAccept && method === 'POST') {

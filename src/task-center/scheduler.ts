@@ -655,13 +655,19 @@ export class TaskScheduler {
       ...(run.machineId ? { machineId: run.machineId } : {}),
     };
     try {
-      const { output, followUp, needsAttention, rework, interrupted } = run.mode === 'reattach'
+      const { output, followUp, needsAttention, rework, interrupted, switchTo } = run.mode === 'reattach'
         ? await this.executor.reattach!(execution)
         : await this.executor.run(execution);
       // 被运行中纠正或会话归档/删除中止：结果作废，由对应流程接管状态
       if (run.instructed || run.superseded) return;
       if (run.pauseReason) this.store.markNeedsAttention(stage, owner, run.pauseReason);
       else if (interrupted && !leaseLost) this.retryInterrupted(stage, owner, interrupted);
+      // 本会话交接：旧进程已退出，放回就绪由目标 Agent 接着；目标已不可用时转待人处理并写明原因
+      else if (switchTo && !leaseLost) {
+        const reason = this.retryReason(stage, switchTo.agentId);
+        if (reason) this.store.markNeedsAttention(stage, owner, `没能交接给 ${switchTo.agentId}：${reason}`);
+        else this.store.switchSessionAgent(stage, owner, switchTo);
+      }
       else if (needsAttention) this.store.markNeedsAttention(stage, owner, needsAttention);
       else if (run.upstreamLimitReason && !leaseLost) this.store.markNeedsAttention(stage, owner, run.upstreamLimitReason);
       else if (rework && !leaseLost) {

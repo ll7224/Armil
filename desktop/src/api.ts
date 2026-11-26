@@ -191,6 +191,14 @@ export class CoreClient {
   handoffSession(stageId: string, attempt: number, input: { requestId: string; agentId: string; round: number; note?: string }): Promise<{ created: boolean; workItem: WorkItemDetail }> {
     return this.request(`/api/v1/stages/${encodeURIComponent(stageId)}/handoff?attempt=${attempt}`, { method: 'POST', body: JSON.stringify(input) });
   }
+  /** 本会话交接：同一会话换成 agentId 接着做；这一轮还在跑时 pending 为 true，结束后才交接 */
+  switchSession(stageId: string, attempt: number, input: { requestId: string; agentId: string; note?: string; attachments?: string[] }): Promise<{ accepted: boolean; pending: boolean }> {
+    return this.request(`/api/v1/stages/${encodeURIComponent(stageId)}/switch?attempt=${attempt}`, { method: 'POST', body: JSON.stringify(input) });
+  }
+  /** 取消还没执行的本会话交接 */
+  cancelSwitch(stageId: string, attempt: number, requestId?: string): Promise<{ cancelled: boolean }> {
+    return this.request(`/api/v1/stages/${encodeURIComponent(stageId)}/switch?attempt=${attempt}${requestId ? `&requestId=${encodeURIComponent(requestId)}` : ''}`, { method: 'DELETE' });
+  }
   acceptSession(stageId: string, attempt: number): Promise<{ accepted: boolean }> {
     return this.request(`/api/v1/stages/${encodeURIComponent(stageId)}/accept?attempt=${attempt}`, { method: 'POST', body: '{}' });
   }
