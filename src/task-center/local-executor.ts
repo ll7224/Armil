@@ -1745,12 +1745,29 @@ export class LocalStageExecutor implements StageExecutor {
       .filter(path => existsSync(path));
   }
 
-  private parseLsofPids(output: string): Set<number> {
+  /**
+   * 解析 `lsof -F pa` 的输出，只返回以可写方式打开数据库的进程。
+   * Antigravity 桌面 App 的 hub language_server 会以只读方式（访问方式 r）打开全部会话数据库，它不会写入这次会话；
+   * w / u 以及读不出访问方式的打开一律算作写入方，保持防双写的保守口径。
+   */
+  private parseLsofWriterPids(output: string): Set<number> {
     const pids = new Set<number>();
-    for (const value of output.trim().split(/\s+/)) {
-      const pid = Number(value);
-      if (Number.isInteger(pid) && pid > 0) pids.add(pid);
+    let pid: number | undefined;
+    let mode: string | undefined;
+    const flush = () => { if (pid !== undefined && mode !== undefined && mode !== 'r') pids.add(pid); mode = undefined; };
+    for (const line of output.split('\n')) {
+      if (line.startsWith('p')) {
+        flush();
+        const value = Number(line.slice(1));
+        pid = Number.isInteger(value) && value > 0 ? value : undefined;
+      } else if (line.startsWith('f')) {
+        flush();
+        mode = '';
+      } else if (line.startsWith('a') && mode !== undefined) {
+        mode = line.slice(1).trim();
+      }
     }
+    flush();
     return pids;
   }
 
@@ -1763,7 +1780,7 @@ export class LocalStageExecutor implements StageExecutor {
   }
 
   /**
-   * macOS `lsof -nP -t -- f1 f2 f3` checks all SQLite sidecar files in a single call.
+   * macOS `lsof -nP -F pa -- f1 f2 f3` checks all SQLite sidecar files in a single call.
    * When some listed files are open and others are not, macOS `lsof` still writes matching
    * PIDs to stdout while exiting with status 1 — so status 1 must still parse stdout.
    */
@@ -1771,7 +1788,7 @@ export class LocalStageExecutor implements StageExecutor {
     if (!databaseFiles.length) return new Set();
     let output = '';
     try {
-      output = execFileSync('/usr/sbin/lsof', ['-nP', '-t', '--', ...databaseFiles], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] });
+      output = execFileSync('/usr/sbin/lsof', ['-nP', '-F', 'pa', '--', ...databaseFiles], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] });
     } catch (error) {
       const err = error as { status?: number; stdout?: string | Buffer; stderr?: string | Buffer };
       if (err.status !== 1) {
@@ -1783,15 +1800,15 @@ export class LocalStageExecutor implements StageExecutor {
         throw new Error('无法检查 agy 会话数据库的外部写入方；为避免双写，请确认其他 agy 会话已退出');
       }
     }
-    return this.parseLsofPids(output);
+    return this.parseLsofWriterPids(output);
   }
 
   private readAgyDbHolderPidsAsync(databaseFiles: readonly string[]): Promise<Set<number>> {
     if (!databaseFiles.length) return Promise.resolve(new Set());
     return new Promise((resolve, reject) => {
-      execFile('/usr/sbin/lsof', ['-nP', '-t', '--', ...databaseFiles], { encoding: 'utf8' }, (error, stdout, stderr) => {
+      execFile('/usr/sbin/lsof', ['-nP', '-F', 'pa', '--', ...databaseFiles], { encoding: 'utf8' }, (error, stdout, stderr) => {
         if (!error) {
-          resolve(this.parseLsofPids(stdout));
+          resolve(this.parseLsofWriterPids(stdout));
           return;
         }
         const code = (error as { code?: number | string }).code;
@@ -1802,7 +1819,7 @@ export class LocalStageExecutor implements StageExecutor {
             reject(new Error('无法检查 agy 会话数据库的外部写入方；为避免双写，请确认其他 agy 会话已退出'));
             return;
           }
-          resolve(this.parseLsofPids(out));
+          resolve(this.parseLsofWriterPids(out));
           return;
         }
         reject(new Error('无法检查 agy 会话数据库的外部写入方；为避免双写，请确认其他 agy 会话已退出'));
@@ -1831,7 +1848,7 @@ export class LocalStageExecutor implements StageExecutor {
     if (options?.skipDbCheck) return;
     // ACP omits the session id from argv and does not reliably publish a
     // presence lock. On macOS its SQLite conversation database is the stable
-    // writer handle; conservatively block any live external holder.
+    // writer handle; block any live external holder that opened it for writing.
     const databaseFiles = this.agyConversationDbFiles(record.sessionId);
     if (!databaseFiles.length) return;
     const pids = this.readAgyDbHolderPidsSync(databaseFiles);
