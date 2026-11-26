@@ -880,6 +880,10 @@ export const InterventionCategorySchema = z.enum(['called', 'proactive', 'accept
 export const InterventionCorrectionSchema = z.object({ category: InterventionCategorySchema, subtype: z.string().trim().min(1).max(100), reason: z.string().trim().max(2000).optional() }).strict().meta({ id: 'InterventionCorrection' });
 export const SessionEscapeSchema = z.object({ mode: z.enum(['now', 'wait', 'interrupt']) }).strict().meta({ id: 'SessionEscape' });
 export const LocalEscapeResultSchema = z.object({ accepted: z.boolean(), pending: z.boolean(), mode: z.enum(['now', 'wait', 'interrupt']), command: z.string(), worktree: z.string(), sessionId: z.string() }).meta({ id: 'LocalEscapeResult' });
+/** 本会话交接：同一会话里换成另一个 Agent 接着做，按 requestId 幂等；补充说明与附件随目标 Agent 的第一条输入送达 */
+export const SessionSwitchSchema = z.object({ requestId: z.string().uuid(), agentId: z.string().min(1).max(64), note: z.string().trim().max(8000).optional(),
+  attachments: z.array(z.string().min(1).max(128)).max(10).optional() }).strict().meta({ id: 'SessionSwitch' });
+export const SessionSwitchResultSchema = z.object({ accepted: z.boolean(), pending: z.boolean() }).meta({ id: 'SessionSwitchResult' });
 export const SessionHandoffSchema = z.object({ requestId: z.string().uuid(), agentId: z.string().min(1).max(64), round: z.number().int().min(1), note: z.string().trim().max(8000).optional() }).strict().meta({ id: 'SessionHandoff' });
 export const SessionHandoffResponseSchema = z.object({ created: z.boolean(), workItem: WorkItemDetailSchema }).meta({ id: 'SessionHandoffResponse' });
 export const InterventionSchema = z.object({
@@ -913,6 +917,8 @@ export const SessionRoundSchema = z.object({ number: z.number().int(), inputs: z
   state: z.enum(['running', 'question', 'review', 'waiting', 'interrupted', 'elsewhere', 'accepted']), conclusion: z.string().optional(), durationMs: z.number().optional(), thinkingTokens: z.number().int().positive().optional(), source: z.literal('terminal').optional(),
   diff: z.object({ attempt: z.number().int(), index: z.number().int(), files: z.number().int(), additions: z.number().int(), deletions: z.number().int(), error: z.string().optional() }).optional(),
   intervention: z.object({ id: z.number().int(), category: InterventionCategorySchema, subtype: z.string(), reason: z.string().optional() }).optional(),
+  agent: z.object({ id: z.string(), engine: z.string() }).optional(),
+  handoff: z.object({ fromAgentId: z.string().optional(), toAgentId: z.string(), fromAttempt: z.number().int(), note: z.string().optional(), at: z.string(), resumedNative: z.boolean().optional() }).optional(),
   steps: z.array(z.object({ kind: z.enum(['text', 'read', 'search', 'edit', 'command', 'other']), id: z.string(), name: z.string(), text: z.string().optional(), input: z.record(z.string(), z.unknown()).optional(), output: z.string().optional(), status: z.enum(['running', 'ok', 'failed']).optional() })),
 }).meta({ id: 'SessionRound' });
 export const SessionHistoryPageSchema = z.object({ stageId: z.string(), attempt: z.number().int(), rounds: z.array(SessionRoundSchema), totalRounds: z.number().int(), hasEarlier: z.boolean(), nextBeforeRound: z.number().int().optional() }).meta({ id: 'SessionHistoryPage' });
@@ -1001,7 +1007,7 @@ export const TaskEventSchema = z.discriminatedUnion('type', [
     .describe('归档或取消归档任务；工作项本身的变化另见 work_item.updated') }),
   z.object({ seq: z.number().int(), type: z.literal('work_item.deleted'), createdAt: z.string(), payload: z.object({ workItemId: z.string(), actor: z.string() })
     .describe('删除驾驶舱会话工作项；桌面端看板据此移除') }),
-  z.object({ seq: z.number().int(), type: z.literal('work_item.controlled'), createdAt: z.string(), payload: z.object({ workItemId: z.string(), stageId: z.string(), attempt: z.number().int(), action: z.enum(['retry', 'stop', 'resume']), actor: z.string(), note: z.string().optional(), oldAgentId: z.string().optional(), newAgentId: z.string().optional(), route: z.object({provider:z.string(),model:z.string(),engine:z.string(),connectionId:z.string().optional()}).optional() }) }),
+  z.object({ seq: z.number().int(), type: z.literal('work_item.controlled'), createdAt: z.string(), payload: z.object({ workItemId: z.string(), stageId: z.string(), attempt: z.number().int(), action: z.enum(['retry', 'stop', 'resume', 'switch']), actor: z.string(), note: z.string().optional(), oldAgentId: z.string().optional(), newAgentId: z.string().optional(), route: z.object({provider:z.string(),model:z.string(),engine:z.string(),connectionId:z.string().optional()}).optional() }) }),
   z.object({ seq: z.number().int(), type: z.literal('intake.updated'), createdAt: z.string(), payload: z.object({ intake: IntakeStateSchema }) }),
   z.object({ seq: z.number().int(), type: z.literal('work_item.instruction'), createdAt: z.string(), payload: z.object({ instruction: WorkItemInstructionSchema }) }),
   z.object({ seq: z.number().int(), type: z.literal('work_item.relation'), createdAt: z.string(), payload: z.object({ relation: WorkItemRelationSchema }) }),
@@ -1204,7 +1210,7 @@ const SCHEMAS = [
   ConnectionDiagnosticsSchema, ConnectionDiagnosticsResultSchema, SetupChangeSchema, SetupSnapshotSchema, RepositoryCheckSchema, RepositoryCheckResultSchema,
   DiscussionMessageSchema, DiscussionSchema, DiscussionPostSchema, ProjectDiscussionMessageSchema, ProjectDiscussionSchema,ProjectPlanSchema,ProjectPlanDecisionSchema,ProjectSuggestionSchema,ProjectInspectionSchema,ProjectSuggestionsDecisionSchema,ProjectReviewsSchema,ProjectSuggestionsSchema,
   WorkItemControlSchema, WorkItemControlsSchema, MissingReleaseReceiptSchema, ReleaseReceiptInputSchema, WorkItemInstructionInputSchema, WorkItemInstructionSchema, WorkItemInstructionDecisionSchema, WorkItemRelationInputSchema, WorkItemRelationSchema, WorkItemRelationDecisionSchema, WorkItemRelationRemoveSchema, PublishAgentOptionsSchema, ErrorSchema, AttachmentSchema, NewWorkItemSchema, WorkItemSchema, StageTaskSchema, WorkItemDetailSchema,
-  ProjectSummarySchema, SnapshotSchema, ProjectUsageSchema, UsageOverviewSchema, ProgressSchema, StageActivitySchema, SessionSchema, SessionRoundSchema, SessionHistoryMetaSchema, SessionHistoryPageSchema, CockpitSchema, InterventionSchema, InterventionSummarySchema, InterventionCorrectionSchema, SessionEscapeSchema, LocalEscapeResultSchema, SessionHandoffSourceSchema, SessionHandoffSchema, SessionHandoffResponseSchema, LocalDiffFileSchema, LocalRoundDiffSchema, LocalDiffResponseSchema, WorktreeFileSchema, PoliciesSchema, PolicyActionSchema, StageLogSchema, TokenSchema,
+  ProjectSummarySchema, SnapshotSchema, ProjectUsageSchema, UsageOverviewSchema, ProgressSchema, StageActivitySchema, SessionSchema, SessionRoundSchema, SessionHistoryMetaSchema, SessionHistoryPageSchema, CockpitSchema, InterventionSchema, InterventionSummarySchema, InterventionCorrectionSchema, SessionEscapeSchema, LocalEscapeResultSchema, SessionSwitchSchema, SessionSwitchResultSchema, SessionHandoffSourceSchema, SessionHandoffSchema, SessionHandoffResponseSchema, LocalDiffFileSchema, LocalRoundDiffSchema, LocalDiffResponseSchema, WorktreeFileSchema, PoliciesSchema, PolicyActionSchema, StageLogSchema, TokenSchema,
   EscalationSchema, NetworkDenialSchema, EscalationDecisionSchema, GateApprovalSchema, GateDecisionSchema,
   ProductArtifactSchema, ClarificationAnswerSchema, CandidateScoreSchema, IssueCandidateSchema, CandidateDecisionSchema,
   IntakeStateSchema, IntakeReportSchema, ThresholdConfirmSchema, DiffSummarySchema, CleanupTaskSchema,
@@ -1286,6 +1292,9 @@ export function buildOpenApiDocument(version: string): Record<string, unknown> {
       '/api/v1/stages/{id}/escape': { post: { summary: '先停止驾驶舱的本机 Agent 进程，再返回安全的终端 resume 命令；支持 Claude、Codex 与 agy，模式可立即交出、等待本轮结束或打断后交出',
         parameters: [{ name: 'id', in: 'path', required: true, schema: { type: 'string' } }, stageAttempt], requestBody: { required: true, ...json('SessionEscape') },
         responses: { 202: { description: '交出完成或已排队，返回 worktree、sessionId 与对应 Agent 的 resume 命令', ...json('LocalEscapeResult') }, ...errors, 409: { description: '不能安全交出或执行尝试已变化', ...json('Error') } } } },
+      '/api/v1/stages/{id}/switch': { post: { summary: '在本会话里把驾驶舱会话交给另一个 Agent：这一轮结束后停止当前 Agent，同一 worktree 上由目标 Agent 接着（接回它自己以前的会话或开新会话），沿用权限档位',
+        parameters: [{ name: 'id', in: 'path', required: true, schema: { type: 'string' } }, stageAttempt], requestBody: { required: true, ...json('SessionSwitch') },
+        responses: { 202: { description: '已登记；pending 为 true 表示这一轮还在跑，结束后交接', ...json('SessionSwitchResult') }, ...errors, 409: { description: '不能交接或执行尝试已变化', ...json('Error') } } } },
       '/api/v1/stages/{id}/accept': { post: { summary: '验收驾驶舱会话最后一个已完成轮次，关闭输入并结束工作项',
         parameters: [{ name: 'id', in: 'path', required: true, schema: { type: 'string' } }, stageAttempt],
         responses: { 202: { description: '已提交验收，等待 CLI 退出' }, ...errors, 409: { description: '轮次仍在运行、未声明完成、或执行尝试已变化', ...json('Error') } } } },

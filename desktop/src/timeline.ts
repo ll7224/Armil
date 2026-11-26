@@ -20,7 +20,7 @@ export type HistoryEvent =
   | { seq: number; createdAt: string; type: 'gate.updated'; payload: { gate: GateApproval & { decidedBy?: string; decisionNote?: string } } }
   | { seq: number; createdAt: string; type: 'artifact.updated'; payload: { artifact: ProductArtifact } }
   | { seq: number; createdAt: string; type: 'attempt.usage_alert'; payload: { workItemId?: string; stageId: string; attempt: number; costUsd: number; tokens: number; unpricedCalls: number; reason: string } }
-  | { seq: number; createdAt: string; type: 'work_item.controlled'; payload: { workItemId: string; stageId: string; attempt: number; action: 'retry' | 'stop' | 'resume'; actor: string; note?: string; oldAgentId?: string; newAgentId?: string; route?: { provider: string; model: string; engine: string; connectionId?: string } } }
+  | { seq: number; createdAt: string; type: 'work_item.controlled'; payload: { workItemId: string; stageId: string; attempt: number; action: 'retry' | 'stop' | 'resume' | 'switch'; actor: string; note?: string; oldAgentId?: string; newAgentId?: string; route?: { provider: string; model: string; engine: string; connectionId?: string } } }
   | { seq: number; createdAt: string; type: 'candidate.updated'; payload: { candidate: { repo: string; number: number; status: string } } }
   | { seq: number; createdAt: string; type: 'work_item.archived'; payload: { workItemId: string; archived: boolean; actor: string } }
   | { seq: number; createdAt: string; type: 'attempt.machine'; payload: { workItemId: string; stageId: string; attempt: number; machineId: string; machineName: string; action: 'assigned' | 'result' | 'voided'; reason?: string } }
@@ -190,6 +190,7 @@ export function buildTimeline(events: HistoryEvent[]): TimelineEntry[] {
       }
       case 'work_item.controlled':
         push(event, { actor: person(event.payload.actor), tone: 'human', text: event.payload.action === 'resume' ? `要求接着第 ${event.payload.attempt} 次执行的会话重新执行，开始后直接接管`
+          : event.payload.action === 'switch' ? `在本会话里把对话从 ${event.payload.oldAgentId ?? '原 Agent'} 交给 ${event.payload.newAgentId}`
           : event.payload.action === 'retry' ? event.payload.newAgentId ? `指定 ${event.payload.newAgentId} 重试当前阶段` : '要求重试当前阶段' : '停止了工作项', detail: [event.payload.note, event.payload.route ? `选择时：${event.payload.oldAgentId ?? '未知'} → ${event.payload.newAgentId} · ${event.payload.route.engine} · ${event.payload.route.provider} / ${event.payload.route.model}${event.payload.route.connectionId ? ` · ${event.payload.route.connectionId}` : ''}` : ''].filter(Boolean).join('\n') || undefined });
         break;
       case 'attempt.usage_alert': {

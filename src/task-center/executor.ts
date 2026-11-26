@@ -4,6 +4,7 @@
  * 调度器只依赖 StageExecutor 接口：run 执行一个阶段，inspectInterrupted 判断中断的尝试如何收尾。
  * CliStageExecutor 经 src/cli/runner.ts 启动真实 CLI；模拟执行器回放固定事件流，不调用模型。
  */
+import type { AttachmentMeta } from './attachments.js';
 import { ClaudeAdapter } from '../cli/claude-adapter.js';
 import { runCli } from '../cli/runner.js';
 import type { CliAdapter, CliEvent } from '../cli/types.js';
@@ -125,6 +126,19 @@ export type InterruptedAttempt =
   | { kind: 'failed'; error: string }
   | { kind: 'unknown'; reason: string };
 
+/** 本会话交接的请求：交给谁、谁发起、按 requestId 幂等，补充说明随目标 Agent 的第一条输入送达 */
+export interface SessionSwitch {
+  requestId: string;
+  agentId: string;
+  actor: string;
+  /** 交接前正在做的 Agent */
+  fromAgentId?: string;
+  note?: string;
+  /** 随交接送达的附件 */
+  attachments?: AttachmentMeta[];
+  requestedAt: string;
+}
+
 /** 阶段执行结果 */
 export interface StageResult {
   /** 阶段输出，写入 stage.result */
@@ -140,6 +154,11 @@ export interface StageResult {
    * 计入中断的自动重试上限，超过上限转待人处理。
    */
   interrupted?: string;
+  /**
+   * 设置时表示驾驶舱会话在本会话里交接给另一个 Agent：当前 Agent 的进程已确认退出，
+   * 调度器把阶段放回就绪，指定由目标 Agent 接着这次尝试（沿用 worktree 与对话）。
+   */
+  switchTo?: SessionSwitch;
   /**
    * Worker 执行器给出的这次尝试对工作区的改动：新增的提交与未提交的已跟踪文件。
    * modified 为 undefined 表示无法得知（旧版守护进程没有上报）；只检验的阶段据此核对有没有改动代码。

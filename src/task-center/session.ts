@@ -104,6 +104,21 @@ export interface SessionRound {
   thinkingTokens?: number;
   source?: 'terminal';
   diff?: { attempt: number; index: number; files: number; additions: number; deletions: number; error?: string };
+  /** 这一轮实际说话的 Agent（本会话交接后同一会话里会有多个；旧记录没有登记时缺省） */
+  agent?: { id: string; engine: string };
+  /** 本会话交接后目标 Agent 的第一轮：桌面端在它上方画交接分隔 */
+  handoff?: SessionRoundHandoff;
+}
+
+/** 交接分隔的内容：谁交给谁、从第几次尝试接过来、补充说明 */
+export interface SessionRoundHandoff {
+  fromAgentId?: string;
+  toAgentId: string;
+  fromAttempt: number;
+  note?: string;
+  at: string;
+  /** 目标 Agent 接回了它自己以前的原生会话（2A），而不是开新会话 */
+  resumedNative?: boolean;
 }
 
 /** 只认最后一行的精确声明；不猜正文里的完成措辞。 */
