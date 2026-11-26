@@ -89,6 +89,38 @@ test('running rounds stay collapsed with 1-2 preview lines and flatten multi-lin
   assert.match(html, /git status &amp;&amp; ls -la docs\/spec\.md &amp;&amp; echo x+…<\/code>/);
 });
 
+test('running round preview surfaces live thinkingTokens and sessionLogKey tracks thinking progress', () => {
+  const initialRound = {
+    number: 1,
+    inputs: [{ seq: 1, text: '排查卡顿', at: at(0), delivered: true }],
+    state: 'running',
+    thinkingTokens: 313,
+    steps: [],
+  };
+  const htmlInitial = sessionRoundsHtml([initialRound], new Set(), new Set(), 'Claude');
+  assert.match(htmlInitial, /正在思考（约 313 tokens）…/);
+  assert.doesNotMatch(htmlInitial, /正在准备这一轮…/);
+
+  const midTurnRound = {
+    ...initialRound,
+    thinkingTokens: 1500,
+    steps: [
+      { id: 's1', kind: 'read', name: 'Read', status: 'ok', input: { file_path: 'src/a.ts' }, output: 'ok' },
+      { id: 's2', kind: 'command', name: 'Bash', status: 'ok', input: { command: 'git status' }, output: 'clean' },
+    ],
+  };
+  const htmlMidTurn = sessionRoundsHtml([midTurnRound], new Set(), new Set(), 'Claude');
+  const previewRows = [...htmlMidTurn.matchAll(/class="session-process-preview-row"/g)];
+  assert.equal(previewRows.length, 2, 'preview remains capped at 2 rows when showing latest step + live thinking row');
+  assert.match(htmlMidTurn, /正在思考（约 1\.5k tokens）…/);
+
+  const k1 = sessionLogKey([initialRound], [], new Set());
+  const k2 = sessionLogKey([{ ...initialRound, thinkingTokens: 512 }], [], new Set());
+  const k3 = sessionLogKey([{ ...initialRound, thinkingTokens: undefined }], [], new Set());
+  assert.notEqual(k1, k2);
+  assert.notEqual(k2, k3);
+});
+
 test('a tool result without an execution status is shown neutrally instead of guessed successful', () => {
   const html = sessionRoundsHtml([{ number: 1, inputs: [], state: 'review', steps: [{ id: 'refused', kind: 'command', name: 'exec_command', input: { cmd: 'write outside' }, output: 'rejected by policy' }] }]);
   assert.match(html, /session-tool-state">已返回/);

@@ -100,6 +100,8 @@ export interface SessionRound {
   state: SessionState;
   conclusion?: string;
   durationMs?: number;
+  /** 仅运行中轮次在模型思考阶段携带的实时思考 token 估计值；出现正文/工具调用或轮次结束后清除 */
+  thinkingTokens?: number;
   source?: 'terminal';
   diff?: { attempt: number; index: number; files: number; additions: number; deletions: number; error?: string };
 }
@@ -371,6 +373,28 @@ function extractUserPromptSubmitHookPrompt(event: Record<string, unknown>): stri
   return typeof req.input.prompt === 'string' && req.input.prompt ? req.input.prompt : undefined;
 }
 
+interface ClaudeHookMatch {
+  kind: 'prompt' | 'command';
+  entry: InboxEntry;
+  entryKey: string;
+  hookPrompt: string;
+  openedRound: boolean;
+  hadStepsBefore: boolean;
+}
+
+function replayMatchesHookMatch(
+  match: Pick<ClaudeHookMatch, 'entry' | 'hookPrompt'>,
+  replayedText: string,
+  parsedReplay?: ParsedClaudeCommand,
+): boolean {
+  const rawCandidate = candidateText(match.entry) ?? match.entry.text;
+  if (replayedText === match.hookPrompt || replayedText === rawCandidate) return true;
+  const parsed = parsedReplay ?? parseClaudeCommandEnvelope(replayedText);
+  if (!parsed) return false;
+  if (matchesClaudeCommandEntry(match.entry, parsed, rawCandidate)) return true;
+  return hookPromptCompatibleWithReplay(match.hookPrompt, parsed);
+}
+
 class ClaudeReplayParser implements IncrementalReplayParser {
   private _stableOffset = 0;
   private _consumedBytes = 0;
@@ -382,6 +406,7 @@ class ClaudeReplayParser implements IncrementalReplayParser {
   private turnSawAssistantUsage = false;
   private activeCommandName?: string;
   private lastHookPrompt?: string;
+  private pendingHookMatches: ClaudeHookMatch[] = [];
   private current: SessionRound | undefined;
   private used = new Set<string>();
   private tools = new Map<string, SessionStep>();
@@ -425,6 +450,7 @@ class ClaudeReplayParser implements IncrementalReplayParser {
     copy.turnSawAssistantUsage = this.turnSawAssistantUsage;
     copy.activeCommandName = this.activeCommandName;
     copy.lastHookPrompt = this.lastHookPrompt;
+    copy.pendingHookMatches = this.pendingHookMatches.map(item => ({ ...item }));
     copy.used = new Set(this.used);
     copy.retiredToolIds = new Set(this.retiredToolIds);
     copy.unmatchedUserTexts = new Set(this.unmatchedUserTexts);
@@ -454,6 +480,24 @@ class ClaudeReplayParser implements IncrementalReplayParser {
       }
       return this.current;
     };
+    const rollbackHookMatch = (match: ClaudeHookMatch) => {
+      this.used.delete(match.entryKey);
+      if (match.kind === 'command') {
+        this.inCommandTurn = false;
+        this.activeCommandName = undefined;
+        return;
+      }
+      if (this.current) {
+        let idx = -1;
+        for (let i = this.current.inputs.length - 1; i >= 0; i--) {
+          if (this.current.inputs[i].seq === match.entry.seq) { idx = i; break; }
+        }
+        if (idx >= 0) this.current.inputs.splice(idx, 1);
+        if (match.openedRound && this.current.inputs.length === 0 && this.current.steps.length === 0) {
+          this.current = undefined;
+        }
+      }
+    };
     const resolvedWindow = (): number | undefined => {
       if (this.lastModel) {
         const known = this.modelWindows.get(this.lastModel);
@@ -482,12 +526,47 @@ class ClaudeReplayParser implements IncrementalReplayParser {
       const ended = this.tracker.line(line);
       const hookPrompt = extractUserPromptSubmitHookPrompt(event);
       if (hookPrompt) {
+        // Claude Code 2.1.x 在首轮思考完成后才延迟输出 user isReplay=true；
+        // 收到 UserPromptSubmit hook 即说明 CLI 已受理该输入，提前绑定以立即进入 running 轮次，
+        // 后续 isReplay 到达时去重确认（若紧随不相干回显且尚未产出任何步骤则自动回滚）。
+        const parsedHook = parseSlashCommandText(hookPrompt);
+        const cmdEntry = findMatchingClaudeEntry(commandInputs, candidate => this.used.has(inputKey(candidate)), hookPrompt, parsedHook);
+        if (cmdEntry) {
+          const entryKey = inputKey(cmdEntry);
+          this.used.add(entryKey);
+          this.inCommandTurn = true;
+          this.activeCommandName = (cmdEntry.commandName || cmdEntry.text?.replace(/^\//, '').split(/\s+/)[0] || '').toLowerCase();
+          this.pendingHookMatches.push({ kind: 'command', entry: cmdEntry, entryKey, hookPrompt, openedRound: false, hadStepsBefore: false });
+          this.lastHookPrompt = undefined;
+          continue;
+        }
+        const entry = findMatchingClaudeEntry(inputs, candidate => this.used.has(inputKey(candidate)), hookPrompt, parsedHook);
+        if (entry) {
+          const entryKey = inputKey(entry);
+          const openedRound = !this.current || this.current.state !== 'running';
+          const hadStepsBefore = Boolean(!openedRound && this.current?.steps.length);
+          this.inCommandTurn = false;
+          this.activeCommandName = undefined;
+          this.used.add(entryKey);
+          const delivered = entryDelivered(entry, acked);
+          ensure().inputs.push({ seq: entry.seq, text: entry.text ?? formatClaudeCommandEnvelope(hookPrompt), at: entry.at, delivered, ...inputAttachments(entry), ...inputSkills(entry) });
+          this.pendingHookMatches.push({ kind: 'prompt', entry, entryKey, hookPrompt, openedRound, hadStepsBefore });
+          this.lastHookPrompt = undefined;
+          continue;
+        }
         this.lastHookPrompt = hookPrompt;
+        this.unmatchedUserTexts.add(hookPrompt);
+        if (parsedHook) this.unmatchedCommands.push(parsedHook);
         continue;
       }
       if (event.type === 'system') {
         if (event.subtype === 'init' && typeof event.model === 'string' && event.model.trim()) {
           this.lastModel = event.model.trim();
+        } else if (event.subtype === 'thinking_tokens') {
+          if (!this.inCommandTurn && this.current && this.current.state === 'running') {
+            const est = positiveInt(event.estimated_tokens);
+            if (est !== undefined) this.current.thinkingTokens = est;
+          }
         } else if (event.subtype === 'compact_boundary') {
           const meta = event.compact_metadata as { post_tokens?: unknown } | undefined;
           const postTokens = nonNegativeInt(meta?.post_tokens);
@@ -505,29 +584,48 @@ class ClaudeReplayParser implements IncrementalReplayParser {
         const text = extractClaudeUserText(event.message);
         if (text && !isSyntheticClaudeUserEvent(event) && !isClaudeLocalCommandMetaText(text)) {
           const parsedReplay = parseClaudeCommandEnvelope(text);
-          const hookFallback = parsedReplay || event.isReplay === true ? this.lastHookPrompt : undefined;
-          if (hookFallback !== undefined) this.lastHookPrompt = undefined;
-          const cmdEntry = findMatchingClaudeEntry(commandInputs, candidate => this.used.has(inputKey(candidate)), text, parsedReplay, hookFallback);
-          if (cmdEntry) {
-            this.used.add(inputKey(cmdEntry));
-            this.inCommandTurn = true;
-            this.activeCommandName = (cmdEntry.commandName || cmdEntry.text?.replace(/^\//, '').split(/\s+/)[0] || '').toLowerCase();
-            continue;
+          let confirmedByHook = false;
+          if (this.pendingHookMatches.length) {
+            const first = this.pendingHookMatches[0];
+            if (replayMatchesHookMatch(first, text, parsedReplay)) {
+              this.pendingHookMatches.shift();
+              confirmedByHook = true;
+            } else if (
+              this.pendingHookMatches.length === 1
+              && (event.isReplay === true
+                || Boolean(findMatchingClaudeEntry(commandInputs, candidate => this.used.has(inputKey(candidate)), text, parsedReplay))
+                || Boolean(findMatchingClaudeEntry(inputs, candidate => this.used.has(inputKey(candidate)), text, parsedReplay)))
+              && (first.kind === 'command' || (!first.hadStepsBefore && (!this.current || (this.current.steps.length === 0 && this.current.thinkingTokens === undefined))))
+            ) {
+              this.pendingHookMatches.pop();
+              rollbackHookMatch(first);
+            }
           }
-          const entry = findMatchingClaudeEntry(inputs, candidate => this.used.has(inputKey(candidate)), text, parsedReplay, hookFallback);
-          if (entry) {
-            this.inCommandTurn = false;
-            this.activeCommandName = undefined;
-            this.used.add(inputKey(entry));
-            const delivered = entryDelivered(entry, acked);
-            ensure().inputs.push({ seq: entry.seq, text: entry.text ?? formatClaudeCommandEnvelope(text), at: entry.at, delivered, ...inputAttachments(entry), ...inputSkills(entry) });
-          } else {
-            this.unmatchedUserTexts.add(text);
-            if (parsedReplay) this.unmatchedCommands.push(parsedReplay);
-            if (hookFallback && hookPromptCompatibleWithReplay(hookFallback, parsedReplay)) {
-              this.unmatchedUserTexts.add(hookFallback);
-              const parsedHook = parseSlashCommandText(hookFallback);
-              if (parsedHook) this.unmatchedCommands.push(parsedHook);
+          if (!confirmedByHook) {
+            const hookFallback = parsedReplay || event.isReplay === true ? this.lastHookPrompt : undefined;
+            if (hookFallback !== undefined) this.lastHookPrompt = undefined;
+            const cmdEntry = findMatchingClaudeEntry(commandInputs, candidate => this.used.has(inputKey(candidate)), text, parsedReplay, hookFallback);
+            if (cmdEntry) {
+              this.used.add(inputKey(cmdEntry));
+              this.inCommandTurn = true;
+              this.activeCommandName = (cmdEntry.commandName || cmdEntry.text?.replace(/^\//, '').split(/\s+/)[0] || '').toLowerCase();
+              continue;
+            }
+            const entry = findMatchingClaudeEntry(inputs, candidate => this.used.has(inputKey(candidate)), text, parsedReplay, hookFallback);
+            if (entry) {
+              this.inCommandTurn = false;
+              this.activeCommandName = undefined;
+              this.used.add(inputKey(entry));
+              const delivered = entryDelivered(entry, acked);
+              ensure().inputs.push({ seq: entry.seq, text: entry.text ?? formatClaudeCommandEnvelope(text), at: entry.at, delivered, ...inputAttachments(entry), ...inputSkills(entry) });
+            } else {
+              this.unmatchedUserTexts.add(text);
+              if (parsedReplay) this.unmatchedCommands.push(parsedReplay);
+              if (hookFallback && hookPromptCompatibleWithReplay(hookFallback, parsedReplay)) {
+                this.unmatchedUserTexts.add(hookFallback);
+                const parsedHook = parseSlashCommandText(hookFallback);
+                if (parsedHook) this.unmatchedCommands.push(parsedHook);
+              }
             }
           }
         }
@@ -554,15 +652,22 @@ class ClaudeReplayParser implements IncrementalReplayParser {
           this.turnSawAssistantUsage = true;
         }
         const round = ensure();
+        let sawVisibleBlock = false;
         for (const [index, block] of event.message.content.entries()) {
-          if (block.type === 'text' && block.text) round.steps.push({ kind: 'text', id: `${event.message.id ?? round.steps.length}-${index}`, name: '说明', text: block.text });
+          if (block.type === 'text' && block.text) {
+            sawVisibleBlock = true;
+            round.steps.push({ kind: 'text', id: `${event.message.id ?? round.steps.length}-${index}`, name: '说明', text: block.text });
+          }
           if (block.type === 'tool_use') {
+            sawVisibleBlock = true;
             const step: SessionStep = { kind: sessionStepKind(block.name), id: block.id, name: block.name, input: block.input, status: 'running' };
             this.tools.set(block.id, step); round.steps.push(step);
           }
         }
+        if (sawVisibleBlock) delete round.thinkingTokens;
       } else if (event.type === 'result') {
         this.lastHookPrompt = undefined;
+        this.pendingHookMatches = [];
         absorbModelUsage(event.modelUsage);
         if (this.inCommandTurn) {
           const cmd = this.activeCommandName;
@@ -589,6 +694,7 @@ class ClaudeReplayParser implements IncrementalReplayParser {
         }
         this.turnSawAssistantUsage = false;
         const round = ensure();
+        delete round.thinkingTokens;
         const answer = typeof event.result === 'string' ? event.result : (event.errors ?? []).join('\n');
         const conclusion = sessionConclusion(answer);
         round.state = ended?.interrupted || event.is_error ? 'interrupted' : conclusion.state;
@@ -657,6 +763,7 @@ export function buildSessionSystemEvents(
   const claudeUsedPromptSeqs = new Set<number>();
   let claudeActiveCmdSeq: number | undefined;
   let claudeLastHookPrompt: string | undefined;
+  let claudePendingHookMatch: { kind: 'command' | 'prompt'; entry: InboxEntry; hookPrompt: string; hadOutput: boolean } | undefined;
 
   // agy 命令窗口输出收集（按 logOffset / seq 顺序隔离）
   const agyCmdCompleted = new Set<number>();
@@ -711,6 +818,23 @@ export function buildSessionSystemEvents(
       if (msg.parent_tool_use_id) continue;
       const hookPrompt = extractUserPromptSubmitHookPrompt(msg);
       if (hookPrompt) {
+        const parsedHook = parseSlashCommandText(hookPrompt);
+        const matchedCmd = findMatchingClaudeEntry(cmdEntries, candidate => claudeUsedCmdSeqs.has(candidate.seq), hookPrompt, parsedHook);
+        if (matchedCmd) {
+          claudeUsedCmdSeqs.add(matchedCmd.seq);
+          claudeActiveCmdSeq = matchedCmd.seq;
+          claudePendingHookMatch = { kind: 'command', entry: matchedCmd, hookPrompt, hadOutput: false };
+          claudeLastHookPrompt = undefined;
+          continue;
+        }
+        const matchedPrompt = findMatchingClaudeEntry(promptEntriesList, candidate => claudeUsedPromptSeqs.has(candidate.seq), hookPrompt, parsedHook);
+        if (matchedPrompt) {
+          claudeUsedPromptSeqs.add(matchedPrompt.seq);
+          claudeActiveCmdSeq = undefined;
+          claudePendingHookMatch = { kind: 'prompt', entry: matchedPrompt, hookPrompt, hadOutput: false };
+          claudeLastHookPrompt = undefined;
+          continue;
+        }
         claudeLastHookPrompt = hookPrompt;
         continue;
       }
@@ -724,11 +848,32 @@ export function buildSessionSystemEvents(
             if (cleaned && claudeActiveCmdSeq !== undefined) {
               const prev = claudeCmdOutputs.get(claudeActiveCmdSeq);
               claudeCmdOutputs.set(claudeActiveCmdSeq, prev ? `${prev}\n${cleaned}` : cleaned);
+              if (claudePendingHookMatch) claudePendingHookMatch.hadOutput = true;
             }
             continue;
           }
           if (extractSingleXmlTag(text, 'local-command-caveat') !== undefined) continue;
           const parsedReplay = parseClaudeCommandEnvelope(text);
+          if (claudePendingHookMatch) {
+            if (replayMatchesHookMatch(claudePendingHookMatch, text, parsedReplay)) {
+              claudePendingHookMatch = undefined;
+              continue;
+            }
+            if (
+              !claudePendingHookMatch.hadOutput
+              && (msg.isReplay === true
+                || Boolean(findMatchingClaudeEntry(cmdEntries, candidate => claudeUsedCmdSeqs.has(candidate.seq), text, parsedReplay))
+                || Boolean(findMatchingClaudeEntry(promptEntriesList, candidate => claudeUsedPromptSeqs.has(candidate.seq), text, parsedReplay)))
+            ) {
+              if (claudePendingHookMatch.kind === 'command') {
+                claudeUsedCmdSeqs.delete(claudePendingHookMatch.entry.seq);
+                if (claudeActiveCmdSeq === claudePendingHookMatch.entry.seq) claudeActiveCmdSeq = undefined;
+              } else {
+                claudeUsedPromptSeqs.delete(claudePendingHookMatch.entry.seq);
+              }
+              claudePendingHookMatch = undefined;
+            }
+          }
           const hookFallback = parsedReplay || msg.isReplay === true ? claudeLastHookPrompt : undefined;
           if (hookFallback !== undefined) claudeLastHookPrompt = undefined;
           const matchedCmd = findMatchingClaudeEntry(cmdEntries, candidate => claudeUsedCmdSeqs.has(candidate.seq), text, parsedReplay, hookFallback);
@@ -744,6 +889,7 @@ export function buildSessionSystemEvents(
           }
         }
       } else if (msg.type === 'system' && msg.subtype === 'compact_boundary') {
+        if (claudePendingHookMatch) claudePendingHookMatch.hadOutput = true;
         if (claudeActiveCmdSeq !== undefined) {
           claudeCmdCompacted.add(claudeActiveCmdSeq);
         } else {
@@ -755,6 +901,7 @@ export function buildSessionSystemEvents(
         }
       } else if (msg.type === 'result') {
         claudeLastHookPrompt = undefined;
+        claudePendingHookMatch = undefined;
         if (claudeActiveCmdSeq !== undefined) {
           const resultDetail = typeof msg.result === 'string'
             ? msg.result.trim()

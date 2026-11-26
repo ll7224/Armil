@@ -7,7 +7,7 @@ import { deleteToken, rememberTheme, savedTheme } from '../credentials.js';
 import { LiveBoard, type ConnectionState } from '../live-board.js';
 import { CockpitNotificationTracker, sendCockpitNotification, shouldSuppressCockpitNotification } from '../notifications.js';
 import { desktopSessionTerminal, type SessionTerminal, type TerminalSession } from '../session-terminal.js';
-import { coercePermissionMode, defaultPermissionModeForEngine, effectiveAgentModels, engineLabel, formatQuotaReset, formatSessionContextUsage, formatSessionModelHint, groupActiveSessionsByProject, groupSessionSteps, isArchivedSession, isValidSessionModelDraft, permissionModeLabel, permissionModes, permissionModesForEngine, resolveModelEffortMeta, sessionDuration, sessionGroups, sessionLabel, sessionModelOptions, sessionStatusDot, shortModelLabel, skillCatalogVersionKey, type CockpitAgent, type CockpitEngineStatus, type CockpitItem, type CockpitSnapshot, type InterventionCategory, type LocalDiffResponse, type ResolvedEffortMeta, type SessionDeletePreview, type SessionInput, type SessionInputSkill, type SessionModelOption, type SessionRound, type SessionStep, type SessionSystemEvent, type SkillEngine, type WorktreeFile } from '../cockpit.js';
+import { coercePermissionMode, defaultPermissionModeForEngine, effectiveAgentModels, engineLabel, formatContextTokens, formatQuotaReset, formatSessionContextUsage, formatSessionModelHint, groupActiveSessionsByProject, groupSessionSteps, isArchivedSession, isValidSessionModelDraft, permissionModeLabel, permissionModes, permissionModesForEngine, resolveModelEffortMeta, sessionDuration, sessionGroups, sessionLabel, sessionModelOptions, sessionStatusDot, shortModelLabel, skillCatalogVersionKey, type CockpitAgent, type CockpitEngineStatus, type CockpitItem, type CockpitSnapshot, type InterventionCategory, type LocalDiffResponse, type ResolvedEffortMeta, type SessionDeletePreview, type SessionInput, type SessionInputSkill, type SessionModelOption, type SessionRound, type SessionStep, type SessionSystemEvent, type SkillEngine, type WorktreeFile } from '../cockpit.js';
 import { callsign, esc, since } from './dom.js';
 import { agentEngineClass, agentEngineIcon } from './icons.js';
 import { ComposerAttachments, composerAttachmentsHtml, inputAttachmentsHtml, transferFiles } from '../attachments.js';
@@ -177,7 +177,7 @@ function structuredSignature(value: unknown, depth = 0): string {
 
 export function sessionLogKey(rounds: SessionRound[], pendingInputs: SessionInput[], expandedOutputs: ReadonlySet<string>, systemEvents: readonly SessionSystemEvent[] = []): string {
   const roundStates = rounds.map(round => [
-    round.number, round.state, round.durationMs, round.source,
+    round.number, round.state, round.durationMs, round.thinkingTokens, round.source,
     round.inputs.map(input => [input.seq, input.at, input.delivered, contentSignature(input.text), input.attachments?.map(item => item.id), input.skills?.map(item => item.name)]),
     round.steps.map(step => [step.kind, step.id, step.name, step.status,
       contentSignature(step.text), structuredSignature(step.input ?? {}), contentSignature(step.output)]),
@@ -242,15 +242,25 @@ function stepHtml(step: SessionStep, expandedOutputs: ReadonlySet<string>, openS
     <div class="session-tool-content" data-session-tool-content${isOpen ? ' data-loaded="true"' : ''}>${content}</div></details>`;
 }
 
-function processPreviewHtml(steps: SessionStep[], worktree?: string): string {
+function thinkingStatusLabel(thinkingTokens?: number): string {
+  return thinkingTokens !== undefined && thinkingTokens > 0
+    ? `正在思考（约 ${formatContextTokens(thinkingTokens)} tokens）…`
+    : '';
+}
+
+function processPreviewHtml(steps: SessionStep[], worktree?: string, thinkingTokens?: number): string {
   const meaningful = steps.filter(step => step.kind !== 'text' || Boolean(step.text?.trim()));
+  const thinkingLabel = thinkingStatusLabel(thinkingTokens);
   if (!meaningful.length) {
-    return '<div class="session-process-preview" data-session-process-preview><div class="session-process-preview-row"><span class="session-process-preview-text">正在准备这一轮…</span></div></div>';
+    return `<div class="session-process-preview" data-session-process-preview><div class="session-process-preview-row"><span class="session-process-preview-text">${esc(thinkingLabel || '正在准备这一轮…')}</span></div></div>`;
   }
-  const rows = meaningful.slice(-2).map(step => step.kind === 'text'
+  const rows = meaningful.slice(thinkingLabel ? -1 : -2).map(step => step.kind === 'text'
     ? `<div class="session-process-preview-row"><span class="session-process-preview-text">${esc(compactLine(stripWorktreePrefix(step.text ?? '', worktree), 120))}</span></div>`
-    : `<div class="session-process-preview-row"><span class="session-tool-state">${stepStateLabel(step)}</span><b>${esc(compactLine(stripWorktreePrefix(step.name, worktree), 48))}</b><code>${esc(compactStepDetail(step, worktree))}</code></div>`).join('');
-  return `<div class="session-process-preview" data-session-process-preview>${rows}</div>`;
+    : `<div class="session-process-preview-row"><span class="session-tool-state">${stepStateLabel(step)}</span><b>${esc(compactLine(stripWorktreePrefix(step.name, worktree), 48))}</b><code>${esc(compactStepDetail(step, worktree))}</code></div>`);
+  if (thinkingLabel) {
+    rows.push(`<div class="session-process-preview-row"><span class="session-process-preview-text">${esc(thinkingLabel)}</span></div>`);
+  }
+  return `<div class="session-process-preview" data-session-process-preview>${rows.join('')}</div>`;
 }
 
 function renderUserMessageHtml(text: string, skills?: readonly SessionInputSkill[]): string {
@@ -302,8 +312,8 @@ export function sessionRoundsHtml(rounds: SessionRound[], expandedOutputs: Reado
     const afterHtml = sessionSystemEventsHtml(byAfterRound.get(round.number) ?? []);
     return `<article class="session-round" data-round="${round.number}" data-state="${round.state}">
       ${round.inputs.map(input => `<div class="session-user"><span class="session-speaker">${round.source === 'terminal' ? '你 · 终端' : '你'}</span>${input.text ? `<div>${renderUserMessageHtml(input.text, input.skills)}</div>` : ''}${inputAttachmentsHtml(input.attachments)}</div>`).join('')}
-      <details class="session-process" data-turn="${round.number}"><summary>${running ? `正在运行 <span class="n" data-running-clock>${sessionDuration(round.inputs[0] ? Date.now() - Date.parse(round.inputs[0].at) : 0)}</span>` : round.durationMs !== undefined ? `用时 <span class="n">${sessionDuration(round.durationMs)}</span>` : '执行过程'}</summary><div class="session-process-body">${groups || '<p class="setup-note">正在准备这一轮…</p>'}</div></details>
-      ${running ? processPreviewHtml(round.steps, worktree) : ''}
+      <details class="session-process" data-turn="${round.number}"><summary>${running ? `正在运行 <span class="n" data-running-clock>${sessionDuration(round.inputs[0] ? Date.now() - Date.parse(round.inputs[0].at) : 0)}</span>` : round.durationMs !== undefined ? `用时 <span class="n">${sessionDuration(round.durationMs)}</span>` : '执行过程'}</summary><div class="session-process-body">${groups || `<p class="setup-note">${esc((running && thinkingStatusLabel(round.thinkingTokens)) || '正在准备这一轮…')}</p>`}</div></details>
+      ${running ? processPreviewHtml(round.steps, worktree, round.thinkingTokens) : ''}
       ${round.conclusion ? `<div class="session-answer${round.state === 'question' || round.state === 'waiting' ? ' is-question' : ''}"><p class="session-speaker">${esc(speaker)}</p><div class="session-markdown">${sessionMarkdown(round.conclusion)}</div>${round.intervention ? `<label class="session-intervention">介入 <select data-intervention-category="${round.intervention.id}" data-intervention-subtype="${esc(round.intervention.subtype)}" aria-label="本轮介入分类">${interventionCategories.map(category => `<option value="${category}"${category === round.intervention!.category ? ' selected' : ''}>${interventionLabels[category]}</option>`).join('')}</select></label>` : ''}</div>` : ''}
       ${round.diff?.error ? `<p class="setup-note">${esc(round.diff.error)}</p>` : round.diff?.files ? `<button class="btn-ghost session-round-changes" data-session-diff-round="${round.number}">改了 ${round.diff.files} 个文件 <span class="n">+${round.diff.additions} −${round.diff.deletions}</span></button>` : ''}
       ${round.state === 'interrupted' ? '<p class="session-interrupted">这一轮已中断，等你继续。</p>' : ''}
