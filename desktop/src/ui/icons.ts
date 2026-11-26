@@ -15,11 +15,19 @@ export const ICONS = {
   close: icon('<path d="m4 4 8 8M12 4l-8 8"/>'),
 } as const;
 
-/** 各 Agent 执行引擎标识图标（24×24 视框，16×16 展示，通过 currentColor 随品牌色/主题适配） */
+/**
+ * 各 Agent 执行引擎标识图标（24×24 视框，16×16 展示）。
+ * 实心、具象的品牌化标识：主体用 currentColor 随 `.is-engine-*` 的品牌色与亮暗主题变化，
+ * Codex 的 `>_` 与 agy 的高光固定为白色。不用渐变：重复出现的 SVG 共用 id 时，
+ * 第一个定义若落在隐藏的弹层里，WKWebView 可能取不到渐变。
+ */
 export const AGENT_ENGINE_ICONS: Record<string, string> = {
-  'claude-code': '<svg viewBox="0 0 24 24" width="16" height="16" fill="none" aria-hidden="true"><path d="M12 2.8v18.4M3.8 12h16.4M7.9 4.9l8.2 14.2M16.1 4.9l-8.2 14.2M4 7.4l16 9.2M20 7.4l-16 9.2" stroke="currentColor" stroke-width="1.65" stroke-linecap="round"/><circle cx="12" cy="12" r="2.5" fill="currentColor"/></svg>',
-  codex: '<svg viewBox="0 0 24 24" width="16" height="16" fill="none" aria-hidden="true"><g stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M20.21 12A4.55 4.55 0 0 1 16.11 19.11M10.86 13.97H20.97"/><path d="M20.21 12A4.55 4.55 0 0 1 16.11 19.11M10.86 13.97H20.97" transform="rotate(60 12 12)"/><path d="M20.21 12A4.55 4.55 0 0 1 16.11 19.11M10.86 13.97H20.97" transform="rotate(120 12 12)"/><path d="M20.21 12A4.55 4.55 0 0 1 16.11 19.11M10.86 13.97H20.97" transform="rotate(180 12 12)"/><path d="M20.21 12A4.55 4.55 0 0 1 16.11 19.11M10.86 13.97H20.97" transform="rotate(240 12 12)"/><path d="M20.21 12A4.55 4.55 0 0 1 16.11 19.11M10.86 13.97H20.97" transform="rotate(300 12 12)"/></g></svg>',
-  agy: '<svg viewBox="0 0 24 24" width="16" height="16" fill="none" aria-hidden="true"><path d="M4.8 19.4C6.8 11.4 9.6 4.4 12 4.4s5.2 7 7.2 15c-2.5-3.6-4.7-5.3-7.2-5.3s-4.7 1.7-7.2 5.3Z" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"/></svg>',
+  // Claude：12 道长短交错、末端圆润的渐尖星芒
+  'claude-code': '<svg viewBox="0 0 24 24" width="16" height="16" fill="none" aria-hidden="true"><path d="M11.45 11.96L11.39 3.54A1.2 1.2 0 0 1 13.78 3.7L12.55 12.04ZM11.54 11.69L14.98 5.44A1.2 1.2 0 0 1 16.97 6.78L12.46 12.31ZM11.76 11.51L18.75 7.37A1.2 1.2 0 0 1 19.81 9.53L12.24 12.49ZM12.04 11.45L18.87 11.28A1.2 1.2 0 0 1 18.7 13.67L11.96 12.55ZM12.31 11.54L19.8 15.81A1.2 1.2 0 0 1 18.46 17.8L11.69 12.46ZM12.49 11.76L16.28 18.04A1.2 1.2 0 0 1 14.12 19.09L11.51 12.24ZM12.55 12.04L12.63 20.26A1.2 1.2 0 0 1 10.23 20.1L11.45 11.96ZM12.46 12.31L9.14 18.39A1.2 1.2 0 0 1 7.15 17.05L11.54 11.69ZM12.24 12.49L4.98 16.76A1.2 1.2 0 0 1 3.92 14.6L11.76 11.51ZM11.96 12.55L4.43 12.67A1.2 1.2 0 0 1 4.6 10.28L12.04 11.45ZM11.69 12.46L4.78 8.58A1.2 1.2 0 0 1 6.12 6.59L12.31 11.54ZM11.51 12.24L7.81 6.14A1.2 1.2 0 0 1 9.97 5.09L12.49 11.76Z" fill="currentColor"/><circle cx="12" cy="12" r="1.9" fill="currentColor"/></svg>',
+  // Codex：六瓣圆润的云朵底 + 白色终端提示符 >_
+  codex: '<svg viewBox="0 0 24 24" width="16" height="16" fill="none" aria-hidden="true"><g fill="currentColor"><circle cx="12" cy="12" r="6.4"/><circle cx="12" cy="6.70" r="4.2"/><circle cx="16.59" cy="9.35" r="4.2"/><circle cx="16.59" cy="14.65" r="4.2"/><circle cx="12" cy="17.30" r="4.2"/><circle cx="7.41" cy="14.65" r="4.2"/><circle cx="7.41" cy="9.35" r="4.2"/></g><path d="M8.4 9.5 10.8 12l-2.4 2.5M12.6 14.7h3.3" stroke="#fff" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"/></svg>',
+  // agy（Antigravity）：实心拱形，顶部叠一层白色高光做出立体感
+  agy: '<svg viewBox="0 0 24 24" width="16" height="16" fill="none" aria-hidden="true"><path d="M3.9 20.2C6 11.6 9 3.6 12 3.6s6 8 8.1 16.6c-2.7-3.7-5.3-5.5-8.1-5.5s-5.4 1.8-8.1 5.5Z" fill="currentColor"/><path d="M12 3.6c1.6 0 3.3 2.4 4.8 6-1.6-1-3.1-1.4-4.8-1.4s-3.2.4-4.8 1.4c1.5-3.6 3.2-6 4.8-6Z" fill="#fff" opacity=".28"/></svg>',
   'gemini-cli': '<svg viewBox="0 0 24 24" width="16" height="16" fill="none" aria-hidden="true"><path d="M12 3c.8 4.8 4.2 8.2 9 9-4.8.8-8.2 4.2-9 9-.8-4.8-4.2-8.2-9-9 4.8-.8 8.2-4.2 9-9Z" stroke="currentColor" stroke-width="1.75" stroke-linejoin="round"/></svg>',
   default: '<svg viewBox="0 0 24 24" width="16" height="16" fill="none" aria-hidden="true"><rect x="4.8" y="5.5" width="14.4" height="13" rx="3" stroke="currentColor" stroke-width="1.7"/><circle cx="9.6" cy="11.2" r="1.2" fill="currentColor"/><circle cx="14.4" cy="11.2" r="1.2" fill="currentColor"/><path d="M9.4 15.2h5.2" stroke="currentColor" stroke-width="1.55" stroke-linecap="round"/></svg>',
 };
