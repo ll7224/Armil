@@ -1,7 +1,8 @@
 /**
  * 驾驶舱统一 `/` 补全引擎、二级子菜单状态机、模糊排序与最近使用记录。
- * 纯函数 + localStorage 轻量持久化（不含任何敏感凭证），便于全量单元测试。
+ * 纯函数 + 经 credentials.ts 的界面偏好轻量持久化（不含任何敏感凭证），便于全量单元测试。
  */
+import { loadPreference, savePreference } from './credentials.js';
 import type {
   CockpitSlashCatalog,
   SessionModelOption,
@@ -54,8 +55,6 @@ export interface RecentModelPreset {
   usedAt: number;
 }
 
-const RECENT_SLASH_KEY = 'yanshi.cockpit.recentSlash.v1';
-const RECENT_MODELS_KEY = 'yanshi.cockpit.recentModels.v1';
 const MAX_RECENT_SLASH = 5;
 const MAX_RECENT_MODELS = 5;
 
@@ -335,37 +334,21 @@ export function buildSlashSections(params: RankCandidatesParams): RankedSlashSec
   return sections;
 }
 
-function readStorageJson<T>(key: string, fallback: T): T {
-  try {
-    if (typeof localStorage === 'undefined') return fallback;
-    const raw = localStorage.getItem(key);
-    if (!raw) return fallback;
-    return JSON.parse(raw) as T;
-  } catch { return fallback; }
-}
-
-function writeStorageJson(key: string, value: unknown): void {
-  try {
-    if (typeof localStorage === 'undefined') return;
-    localStorage.setItem(key, JSON.stringify(value));
-  } catch { /* ignore storage quota errors */ }
-}
-
 export function loadRecentSlashKeys(engine: string): string[] {
-  const all = readStorageJson<Record<string, string[]>>(RECENT_SLASH_KEY, {});
+  const all = loadPreference<Record<string, string[]>>('recentSlash', {});
   const list = all[engine];
   return Array.isArray(list) ? list.filter((v): v is string => typeof v === 'string').slice(0, MAX_RECENT_SLASH) : [];
 }
 
 export function recordRecentSlashKey(engine: string, key: string): void {
-  const all = readStorageJson<Record<string, string[]>>(RECENT_SLASH_KEY, {});
+  const all = loadPreference<Record<string, string[]>>('recentSlash', {});
   const prev = Array.isArray(all[engine]) ? all[engine] : [];
   all[engine] = [key, ...prev.filter(item => item !== key)].slice(0, MAX_RECENT_SLASH);
-  writeStorageJson(RECENT_SLASH_KEY, all);
+  savePreference('recentSlash', all);
 }
 
 export function loadRecentModels(engine: string): RecentModelPreset[] {
-  const all = readStorageJson<Record<string, RecentModelPreset[]>>(RECENT_MODELS_KEY, {});
+  const all = loadPreference<Record<string, RecentModelPreset[]>>('recentModels', {});
   const list = all[engine];
   return Array.isArray(list)
     ? list.filter(item => Boolean(item && typeof item.model === 'string' && item.model)).slice(0, MAX_RECENT_MODELS)
@@ -374,7 +357,7 @@ export function loadRecentModels(engine: string): RecentModelPreset[] {
 
 export function recordRecentModel(engine: string, preset: { model: string; label: string; effort?: string }): void {
   if (!preset.model || preset.model === 'default') return;
-  const all = readStorageJson<Record<string, RecentModelPreset[]>>(RECENT_MODELS_KEY, {});
+  const all = loadPreference<Record<string, RecentModelPreset[]>>('recentModels', {});
   const prev = Array.isArray(all[engine]) ? all[engine] : [];
   const effortClean = preset.effort && preset.effort !== 'default' ? preset.effort : undefined;
   const next: RecentModelPreset = {
@@ -387,7 +370,7 @@ export function recordRecentModel(engine: string, preset: { model: string; label
     next,
     ...prev.filter(item => !(item.model === next.model && (item.effort ?? '') === (next.effort ?? ''))),
   ].slice(0, MAX_RECENT_MODELS);
-  writeStorageJson(RECENT_MODELS_KEY, all);
+  savePreference('recentModels', all);
 }
 
 export function filterModelOptions(options: readonly SessionModelOption[], filter: string): SessionModelOption[] {
