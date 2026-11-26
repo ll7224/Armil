@@ -175,6 +175,202 @@ function candidateText(entry: InboxEntry): string | undefined {
   try { return JSON.parse(candidateLine(entry)).message?.content?.[0]?.text; } catch { return undefined; }
 }
 
+export interface ParsedClaudeCommand {
+  /** 不含前导 `/` 的小写命令/技能名，供匹配比较 */
+  name: string;
+  /** 保留原始大小写且带前导 `/` 的命令名，供终端回放展示 */
+  displayName: string;
+  /** 统一换行并去除首尾空白后的参数正文 */
+  args: string;
+}
+
+/**
+ * 解析 Claude Code 在 `--replay-user-messages` 与项目 JSONL 中对斜杠命令/技能的 XML 改写：
+ * `<command-message>grill-me</command-message>\n<command-name>/grill-me</command-name>\n<command-args>...</command-args>`
+ * 以及内置命令 `<command-name>/compact</command-name>\n<command-message>compact</command-message>\n<command-args></command-args>`。
+ * 仅当整条消息完全由这些标签及空白组成时才解析，避免误伤正文中讨论 XML 标签的普通用户消息。
+ */
+export function parseClaudeCommandEnvelope(raw: string): ParsedClaudeCommand | undefined {
+  const trimmed = raw.trim();
+  if (!trimmed.startsWith('<command-')) return undefined;
+  let pos = 0;
+  let seenMessage = false;
+  let seenName = false;
+  let seenArgs = false;
+  let rawName = '';
+  let rawArgs = '';
+  while (pos < trimmed.length) {
+    while (pos < trimmed.length && /\s/.test(trimmed[pos])) pos++;
+    if (pos >= trimmed.length) break;
+    if (trimmed.startsWith('<command-message>', pos)) {
+      if (seenMessage) return undefined;
+      const start = pos + '<command-message>'.length;
+      const end = trimmed.indexOf('</command-message>', start);
+      if (end === -1) return undefined;
+      seenMessage = true;
+      pos = end + '</command-message>'.length;
+    } else if (trimmed.startsWith('<command-name>', pos)) {
+      if (seenName) return undefined;
+      const start = pos + '<command-name>'.length;
+      const end = trimmed.indexOf('</command-name>', start);
+      if (end === -1) return undefined;
+      rawName = trimmed.slice(start, end).trim();
+      seenName = true;
+      pos = end + '</command-name>'.length;
+    } else if (trimmed.startsWith('<command-args', pos)) {
+      if (seenArgs) return undefined;
+      const afterTag = pos + '<command-args'.length;
+      if (trimmed[afterTag] === '>') {
+        const start = afterTag + 1;
+        const end = trimmed.lastIndexOf('</command-args>');
+        if (end < start) return undefined;
+        rawArgs = trimmed.slice(start, end);
+        seenArgs = true;
+        pos = end + '</command-args>'.length;
+      } else {
+        let closePos = afterTag;
+        while (closePos < trimmed.length && /\s/.test(trimmed[closePos])) closePos++;
+        if (!trimmed.startsWith('/>', closePos)) return undefined;
+        rawArgs = '';
+        seenArgs = true;
+        pos = closePos + 2;
+      }
+    } else {
+      return undefined;
+    }
+  }
+  if (!seenName || !rawName || /\s/.test(rawName)) return undefined;
+  const normalizedName = rawName.replace(/^\/+/, '');
+  if (!normalizedName) return undefined;
+  return {
+    name: normalizedName.toLowerCase(),
+    displayName: `/${normalizedName}`,
+    args: rawArgs.replace(/\r\n/g, '\n').trim(),
+  };
+}
+
+function formatClaudeCommandEnvelope(raw: string): string {
+  const parsed = parseClaudeCommandEnvelope(raw);
+  if (!parsed) return raw;
+  return parsed.args ? `${parsed.displayName} ${parsed.args}` : parsed.displayName;
+}
+
+function parseSlashCommandText(raw: string): ParsedClaudeCommand | undefined {
+  const trimmed = raw.replace(/\r\n/g, '\n').trim();
+  if (!trimmed.startsWith('/')) return undefined;
+  const wsIdx = trimmed.search(/\s/);
+  const head = wsIdx === -1 ? trimmed : trimmed.slice(0, wsIdx);
+  const normalizedName = head.replace(/^\/+/, '');
+  if (!normalizedName) return undefined;
+  const args = wsIdx === -1 ? '' : trimmed.slice(wsIdx + 1).trim();
+  return { name: normalizedName.toLowerCase(), displayName: `/${normalizedName}`, args };
+}
+
+function extractSingleXmlTag(raw: string, tag: string): string | undefined {
+  const trimmed = raw.trim();
+  const open = `<${tag}>`;
+  const close = `</${tag}>`;
+  if (!trimmed.startsWith(open) || !trimmed.endsWith(close)) return undefined;
+  return trimmed.slice(open.length, trimmed.length - close.length);
+}
+
+function isClaudeLocalCommandMetaText(raw: string): boolean {
+  return extractSingleXmlTag(raw, 'local-command-stdout') !== undefined
+    || extractSingleXmlTag(raw, 'local-command-stderr') !== undefined
+    || extractSingleXmlTag(raw, 'local-command-caveat') !== undefined;
+}
+
+const CLAUDE_MAINTENANCE_COMMANDS = new Set(['compact', 'clear', 'context', 'cost']);
+
+function extractClaudeUserText(message: unknown): string {
+  if (typeof message === 'string') return message;
+  if (!message || typeof message !== 'object') return '';
+  const content = (message as { content?: unknown }).content;
+  if (typeof content === 'string') return content;
+  if (!Array.isArray(content)) return '';
+  return content
+    .filter((block): block is { type?: unknown; text?: unknown } => Boolean(block && typeof block === 'object' && (block as { type?: unknown }).type === 'text' && typeof (block as { text?: unknown }).text === 'string'))
+    .map(block => block.text as string)
+    .join('\n');
+}
+
+function isSyntheticClaudeUserEvent(event: { isMeta?: unknown; isCompactSummary?: unknown; isVisibleInTranscriptOnly?: unknown }): boolean {
+  return event.isMeta === true || event.isCompactSummary === true || event.isVisibleInTranscriptOnly === true;
+}
+
+function matchesParsedCommandText(raw: string | undefined, target: ParsedClaudeCommand): boolean {
+  if (raw === undefined) return false;
+  const parsed = parseSlashCommandText(raw);
+  return Boolean(parsed && parsed.name === target.name && parsed.args === target.args);
+}
+
+function canFallbackToEntryText(entry: InboxEntry, rawCandidate: string | undefined): boolean {
+  return entry.kind !== 'prompt'
+    && Boolean(entry.attachments?.length)
+    && Boolean(entry.text)
+    && entry.text !== rawCandidate;
+}
+
+function matchesClaudeCommandEntry(entry: InboxEntry, parsedReplay: ParsedClaudeCommand, rawCandidate = candidateText(entry) ?? entry.text): boolean {
+  if (matchesParsedCommandText(rawCandidate, parsedReplay)) return true;
+  return canFallbackToEntryText(entry, rawCandidate) && matchesParsedCommandText(entry.text, parsedReplay);
+}
+
+function hookPromptCompatibleWithReplay(hookPrompt: string, parsedReplay?: ParsedClaudeCommand): boolean {
+  if (!parsedReplay) return true;
+  const parsedHook = parseSlashCommandText(hookPrompt);
+  if (!parsedHook || parsedHook.args !== parsedReplay.args) return false;
+  return parsedReplay.name === parsedHook.name
+    || parsedReplay.name.endsWith(`:${parsedHook.name}`)
+    || parsedHook.name.endsWith(`:${parsedReplay.name}`);
+}
+
+function findMatchingClaudeByCommand(
+  candidates: readonly InboxEntry[],
+  isUsed: (entry: InboxEntry) => boolean,
+  target: ParsedClaudeCommand,
+): InboxEntry | undefined {
+  const byRaw = candidates.find(candidate => !isUsed(candidate) && matchesParsedCommandText(candidateText(candidate) ?? candidate.text, target));
+  if (byRaw) return byRaw;
+  return candidates.find(candidate => {
+    if (isUsed(candidate)) return false;
+    const rawCandidate = candidateText(candidate) ?? candidate.text;
+    return canFallbackToEntryText(candidate, rawCandidate) && matchesParsedCommandText(candidate.text, target);
+  });
+}
+
+function findMatchingClaudeEntry(
+  candidates: readonly InboxEntry[],
+  isUsed: (entry: InboxEntry) => boolean,
+  replayedText: string,
+  parsedReplay?: ParsedClaudeCommand,
+  hookPrompt?: string,
+): InboxEntry | undefined {
+  const exact = candidates.find(candidate => !isUsed(candidate) && (candidateText(candidate) ?? candidate.text) === replayedText);
+  if (exact) return exact;
+  const parsed = parsedReplay ?? parseClaudeCommandEnvelope(replayedText);
+  if (parsed) {
+    const byEnvelope = findMatchingClaudeByCommand(candidates, isUsed, parsed);
+    if (byEnvelope) return byEnvelope;
+  }
+  if (hookPrompt && hookPrompt !== replayedText && hookPromptCompatibleWithReplay(hookPrompt, parsed)) {
+    const byHookExact = candidates.find(candidate => !isUsed(candidate) && (candidateText(candidate) ?? candidate.text) === hookPrompt);
+    if (byHookExact) return byHookExact;
+    const parsedHook = parseSlashCommandText(hookPrompt);
+    if (parsedHook) {
+      return findMatchingClaudeByCommand(candidates, isUsed, parsedHook);
+    }
+  }
+  return undefined;
+}
+
+function extractUserPromptSubmitHookPrompt(event: Record<string, unknown>): string | undefined {
+  if (event.type !== 'control_request') return undefined;
+  const req = event.request as { subtype?: unknown; input?: { hook_event_name?: unknown; prompt?: unknown } } | undefined;
+  if (req?.subtype !== 'hook_callback' || req.input?.hook_event_name !== 'UserPromptSubmit') return undefined;
+  return typeof req.input.prompt === 'string' && req.input.prompt ? req.input.prompt : undefined;
+}
+
 class ClaudeReplayParser implements IncrementalReplayParser {
   private _stableOffset = 0;
   private _consumedBytes = 0;
@@ -185,11 +381,13 @@ class ClaudeReplayParser implements IncrementalReplayParser {
   private modelWindows = new Map<string, number>();
   private turnSawAssistantUsage = false;
   private activeCommandName?: string;
+  private lastHookPrompt?: string;
   private current: SessionRound | undefined;
   private used = new Set<string>();
   private tools = new Map<string, SessionStep>();
   private retiredToolIds = new Set<string>();
   private unmatchedUserTexts = new Set<string>();
+  private unmatchedCommands: ParsedClaudeCommand[] = [];
   private forceReparse = false;
   private inCommandTurn = false;
   private tracker: TurnTracker;
@@ -208,8 +406,10 @@ class ClaudeReplayParser implements IncrementalReplayParser {
     if (!newEntries || !this.unmatchedUserTexts.size) return false;
     return newEntries.some(entry => {
       if ((entry.kind !== 'prompt' && entry.kind !== 'command' && entry.kind) || this.used.has(inputKey(entry))) return false;
-      const text = candidateText(entry);
-      return typeof text === 'string' && this.unmatchedUserTexts.has(text);
+      const rawCandidate = candidateText(entry) ?? entry.text;
+      if (rawCandidate === undefined) return false;
+      if (this.unmatchedUserTexts.has(rawCandidate)) return true;
+      return this.unmatchedCommands.some(cmd => matchesClaudeCommandEntry(entry, cmd, rawCandidate));
     });
   }
 
@@ -224,9 +424,11 @@ class ClaudeReplayParser implements IncrementalReplayParser {
     copy.modelWindows = new Map(this.modelWindows);
     copy.turnSawAssistantUsage = this.turnSawAssistantUsage;
     copy.activeCommandName = this.activeCommandName;
+    copy.lastHookPrompt = this.lastHookPrompt;
     copy.used = new Set(this.used);
     copy.retiredToolIds = new Set(this.retiredToolIds);
     copy.unmatchedUserTexts = new Set(this.unmatchedUserTexts);
+    copy.unmatchedCommands = this.unmatchedCommands.slice();
     copy.forceReparse = this.forceReparse;
     copy.inCommandTurn = this.inCommandTurn;
     if (this.current) {
@@ -278,6 +480,11 @@ class ClaudeReplayParser implements IncrementalReplayParser {
       // 子代理的消息不是顶层轮次；仍由 CLI 自己的工具调用表示。
       if (event.parent_tool_use_id) continue;
       const ended = this.tracker.line(line);
+      const hookPrompt = extractUserPromptSubmitHookPrompt(event);
+      if (hookPrompt) {
+        this.lastHookPrompt = hookPrompt;
+        continue;
+      }
       if (event.type === 'system') {
         if (event.subtype === 'init' && typeof event.model === 'string' && event.model.trim()) {
           this.lastModel = event.model.trim();
@@ -295,26 +502,33 @@ class ClaudeReplayParser implements IncrementalReplayParser {
         continue;
       }
       if (event.type === 'user' && (Array.isArray(event.message?.content) || typeof event.message?.content === 'string')) {
-        const text = typeof event.message.content === 'string'
-          ? event.message.content
-          : event.message.content.filter((block: { type: string }) => block.type === 'text').map((block: { text: string }) => block.text).join('\n');
-        if (text) {
-          const cmdEntry = commandInputs.find(candidate => !this.used.has(inputKey(candidate)) && (candidateText(candidate) ?? candidate.text) === text);
+        const text = extractClaudeUserText(event.message);
+        if (text && !isSyntheticClaudeUserEvent(event) && !isClaudeLocalCommandMetaText(text)) {
+          const parsedReplay = parseClaudeCommandEnvelope(text);
+          const hookFallback = parsedReplay || event.isReplay === true ? this.lastHookPrompt : undefined;
+          if (hookFallback !== undefined) this.lastHookPrompt = undefined;
+          const cmdEntry = findMatchingClaudeEntry(commandInputs, candidate => this.used.has(inputKey(candidate)), text, parsedReplay, hookFallback);
           if (cmdEntry) {
             this.used.add(inputKey(cmdEntry));
             this.inCommandTurn = true;
             this.activeCommandName = (cmdEntry.commandName || cmdEntry.text?.replace(/^\//, '').split(/\s+/)[0] || '').toLowerCase();
             continue;
           }
-          const entry = inputs.find(candidate => !this.used.has(inputKey(candidate)) && (candidateText(candidate) ?? candidate.text) === text);
+          const entry = findMatchingClaudeEntry(inputs, candidate => this.used.has(inputKey(candidate)), text, parsedReplay, hookFallback);
           if (entry) {
             this.inCommandTurn = false;
             this.activeCommandName = undefined;
             this.used.add(inputKey(entry));
             const delivered = entryDelivered(entry, acked);
-            ensure().inputs.push({ seq: entry.seq, text: entry.text ?? text, at: entry.at, delivered, ...inputAttachments(entry), ...inputSkills(entry) });
+            ensure().inputs.push({ seq: entry.seq, text: entry.text ?? formatClaudeCommandEnvelope(text), at: entry.at, delivered, ...inputAttachments(entry), ...inputSkills(entry) });
           } else {
             this.unmatchedUserTexts.add(text);
+            if (parsedReplay) this.unmatchedCommands.push(parsedReplay);
+            if (hookFallback && hookPromptCompatibleWithReplay(hookFallback, parsedReplay)) {
+              this.unmatchedUserTexts.add(hookFallback);
+              const parsedHook = parseSlashCommandText(hookFallback);
+              if (parsedHook) this.unmatchedCommands.push(parsedHook);
+            }
           }
         }
         if (this.inCommandTurn || !Array.isArray(event.message.content)) continue;
@@ -348,6 +562,7 @@ class ClaudeReplayParser implements IncrementalReplayParser {
           }
         }
       } else if (event.type === 'result') {
+        this.lastHookPrompt = undefined;
         absorbModelUsage(event.modelUsage);
         if (this.inCommandTurn) {
           const cmd = this.activeCommandName;
@@ -436,9 +651,12 @@ export function buildSessionSystemEvents(
 
   // Claude 维护命令精确状态机：把每条 command 的 user 回显与紧随其后的 compact_boundary / result 精确绑定到对应 seq
   const claudeCmdResults = new Map<number, { ok: boolean; detail?: string }>();
+  const claudeCmdOutputs = new Map<number, string>();
   const claudeCmdCompacted = new Set<number>();
   const claudeUsedCmdSeqs = new Set<number>();
+  const claudeUsedPromptSeqs = new Set<number>();
   let claudeActiveCmdSeq: number | undefined;
+  let claudeLastHookPrompt: string | undefined;
 
   // agy 命令窗口输出收集（按 logOffset / seq 顺序隔离）
   const agyCmdCompleted = new Set<number>();
@@ -491,20 +709,38 @@ export function buildSessionSystemEvents(
       }
     } else {
       if (msg.parent_tool_use_id) continue;
+      const hookPrompt = extractUserPromptSubmitHookPrompt(msg);
+      if (hookPrompt) {
+        claudeLastHookPrompt = hookPrompt;
+        continue;
+      }
       if (msg.type === 'user') {
-        const content = (msg.message as { content?: unknown } | undefined)?.content;
-        const text = typeof content === 'string'
-          ? content
-          : Array.isArray(content)
-            ? content.filter((b): b is { type?: unknown; text?: unknown } => Boolean(b && typeof b === 'object' && (b as { type?: unknown }).type === 'text' && typeof (b as { text?: unknown }).text === 'string')).map(b => b.text as string).join('\n')
-            : '';
+        if (isSyntheticClaudeUserEvent(msg)) continue;
+        const text = extractClaudeUserText(msg.message);
         if (text) {
-          const matchedCmd = cmdEntries.find(candidate => !claudeUsedCmdSeqs.has(candidate.seq) && (candidateText(candidate) ?? candidate.text) === text);
+          const localOut = extractSingleXmlTag(text, 'local-command-stdout') ?? extractSingleXmlTag(text, 'local-command-stderr');
+          if (localOut !== undefined) {
+            const cleaned = localOut.trim();
+            if (cleaned && claudeActiveCmdSeq !== undefined) {
+              const prev = claudeCmdOutputs.get(claudeActiveCmdSeq);
+              claudeCmdOutputs.set(claudeActiveCmdSeq, prev ? `${prev}\n${cleaned}` : cleaned);
+            }
+            continue;
+          }
+          if (extractSingleXmlTag(text, 'local-command-caveat') !== undefined) continue;
+          const parsedReplay = parseClaudeCommandEnvelope(text);
+          const hookFallback = parsedReplay || msg.isReplay === true ? claudeLastHookPrompt : undefined;
+          if (hookFallback !== undefined) claudeLastHookPrompt = undefined;
+          const matchedCmd = findMatchingClaudeEntry(cmdEntries, candidate => claudeUsedCmdSeqs.has(candidate.seq), text, parsedReplay, hookFallback);
           if (matchedCmd) {
             claudeUsedCmdSeqs.add(matchedCmd.seq);
             claudeActiveCmdSeq = matchedCmd.seq;
-          } else if (promptEntriesList.some(candidate => (candidateText(candidate) ?? candidate.text) === text)) {
-            claudeActiveCmdSeq = undefined;
+          } else {
+            const matchedPrompt = findMatchingClaudeEntry(promptEntriesList, candidate => claudeUsedPromptSeqs.has(candidate.seq), text, parsedReplay, hookFallback);
+            if (matchedPrompt) {
+              claudeUsedPromptSeqs.add(matchedPrompt.seq);
+              claudeActiveCmdSeq = undefined;
+            }
           }
         }
       } else if (msg.type === 'system' && msg.subtype === 'compact_boundary') {
@@ -517,12 +753,16 @@ export function buildSessionSystemEvents(
           );
           if (fallback) claudeCmdCompacted.add(fallback.seq);
         }
-      } else if (msg.type === 'result' && claudeActiveCmdSeq !== undefined) {
-        const detail = typeof msg.result === 'string'
-          ? msg.result.trim()
-          : Array.isArray(msg.errors) ? msg.errors.map(String).join('\n').trim() : '';
-        claudeCmdResults.set(claudeActiveCmdSeq, { ok: !msg.is_error, ...(detail ? { detail } : {}) });
-        claudeActiveCmdSeq = undefined;
+      } else if (msg.type === 'result') {
+        claudeLastHookPrompt = undefined;
+        if (claudeActiveCmdSeq !== undefined) {
+          const resultDetail = typeof msg.result === 'string'
+            ? msg.result.trim()
+            : Array.isArray(msg.errors) ? msg.errors.map(String).join('\n').trim() : '';
+          const detail = resultDetail || claudeCmdOutputs.get(claudeActiveCmdSeq) || '';
+          claudeCmdResults.set(claudeActiveCmdSeq, { ok: !msg.is_error, ...(detail ? { detail } : {}) });
+          claudeActiveCmdSeq = undefined;
+        }
       }
     }
   }
@@ -587,21 +827,13 @@ interface ClaudeProjectEvent {
   message?: unknown;
   parentUuid?: unknown;
   isSidechain?: unknown;
+  isMeta?: unknown;
+  isCompactSummary?: unknown;
+  isVisibleInTranscriptOnly?: unknown;
 }
 
 function eventTimestamp(event: ClaudeProjectEvent, fallback: string): string {
   return typeof event.timestamp === 'string' && !Number.isNaN(Date.parse(event.timestamp)) ? event.timestamp : fallback;
-}
-
-function eventText(message: unknown): string {
-  if (typeof message === 'string') return message;
-  if (!message || typeof message !== 'object') return '';
-  const content = (message as { content?: unknown }).content;
-  if (typeof content === 'string') return content;
-  if (!Array.isArray(content)) return '';
-  return content.filter((block): block is { type?: unknown; text?: unknown } => Boolean(block && typeof block === 'object'))
-    .filter(block => block.type === 'text' && typeof block.text === 'string')
-    .map(block => block.text as string).join('\n');
 }
 
 function eventBlocks(message: unknown): Array<Record<string, unknown>> {
@@ -641,7 +873,7 @@ export function parseClaudeProjectRounds(log: string, sessionId: string, after?:
     if (Date.parse(timestamp) < afterMs || Date.parse(timestamp) >= beforeMs) continue;
     if (event.type === 'user') {
       const blocks = eventBlocks(event.message);
-      const text = blocks.filter(block => block.type === 'text' && typeof block.text === 'string').map(block => block.text as string).join('\n') || eventText(event.message);
+      const text = extractClaudeUserText(event.message);
       if (!text) {
         for (const block of blocks) {
           if (block.type !== 'tool_result' || typeof block.tool_use_id !== 'string') continue;
@@ -651,8 +883,14 @@ export function parseClaudeProjectRounds(log: string, sessionId: string, after?:
         }
         continue;
       }
+      if (isSyntheticClaudeUserEvent(event) || isClaudeLocalCommandMetaText(text)) continue;
+      const parsedCommand = parseClaudeCommandEnvelope(text);
+      if (parsedCommand && CLAUDE_MAINTENANCE_COMMANDS.has(parsedCommand.name)) continue;
+      const displayText = parsedCommand
+        ? (parsedCommand.args ? `${parsedCommand.displayName} ${parsedCommand.args}` : parsedCommand.displayName)
+        : text;
       finish();
-      current = { number: rounds.length + 1, inputs: [{ seq: 1_000_000 + rounds.length, text, at: timestamp, delivered: true }], steps: [], state: 'running', source: 'terminal' };
+      current = { number: rounds.length + 1, inputs: [{ seq: 1_000_000 + rounds.length, text: displayText, at: timestamp, delivered: true }], steps: [], state: 'running', source: 'terminal' };
       rounds.push(current);
       continue;
     }

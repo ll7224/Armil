@@ -13,7 +13,8 @@ import {
   resolveCodexBinary,
   resolveCodexCommand,
 } from '../src/task-center/codex-bin.ts';
-import { AttemptInbox } from '../src/task-center/live-input.ts';
+import { AttemptInbox, claudeUserLine } from '../src/task-center/live-input.ts';
+import { withAttachmentNote } from '../src/task-center/attachments.ts';
 import {
   codexSendText,
   parseCodexReviewTarget,
@@ -25,6 +26,7 @@ import {
 } from '../src/task-center/agy-live.ts';
 import {
   buildSessionSystemEvents,
+  parseClaudeCommandEnvelope,
   parseSessionRounds,
 } from '../src/task-center/session.ts';
 import { createTaskCenterServer } from '../src/task-center/http.ts';
@@ -1004,4 +1006,228 @@ test('resolveCodexBinary prefers newest Codex CLI across nvm/standalone/desktop 
   const emptySnap = catalogEmptyOk.snapshot({ engines: ['codex'], projects: [fbProject], selectedProjectId: 'fb' });
   assert.equal(emptySnap.skills.length, 0);
   assert.equal(emptySnap.diagnostics.length, 0);
+});
+
+test('Claude XML command/skill replay matches inbox prompts, maintenance commands, attachments, hook fallback, and ignores meta entries', () => {
+  // 1. parseClaudeCommandEnvelope 边界核对
+  assert.deepEqual(
+    parseClaudeCommandEnvelope('<command-message>grill-me</command-message>\n<command-name>/grill-me</command-name>\n<command-args>现在会话交接能否做成本会话交接？</command-args>'),
+    { name: 'grill-me', displayName: '/grill-me', args: '现在会话交接能否做成本会话交接？' },
+  );
+  assert.deepEqual(
+    parseClaudeCommandEnvelope('<command-name>/compact</command-name>\n            <command-message>compact</command-message>\n            <command-args></command-args>'),
+    { name: 'compact', displayName: '/compact', args: '' },
+  );
+  assert.deepEqual(
+    parseClaudeCommandEnvelope('<command-message>grill-me</command-message>\n<command-name>/grill-me</command-name>'),
+    { name: 'grill-me', displayName: '/grill-me', args: '' },
+  );
+  assert.deepEqual(
+    parseClaudeCommandEnvelope('<command-name>/compact</command-name>\n<command-message>compact</command-message>\n<command-args/>'),
+    { name: 'compact', displayName: '/compact', args: '' },
+  );
+  assert.deepEqual(
+    parseClaudeCommandEnvelope('<command-name>/compact</command-name>\n<command-args />'),
+    { name: 'compact', displayName: '/compact', args: '' },
+  );
+  assert.equal(parseClaudeCommandEnvelope('<command-name>/compact</command-name><command-args foo="1"/>'), undefined);
+  assert.deepEqual(
+    parseClaudeCommandEnvelope('<command-message>grill-me</command-message>\n<command-name>/grill-me</command-name>\n<command-args>检查 <command-args>x</command-args> 边界</command-args>'),
+    { name: 'grill-me', displayName: '/grill-me', args: '检查 <command-args>x</command-args> 边界' },
+  );
+  assert.equal(parseClaudeCommandEnvelope('请帮我解析 <command-name>/grill-me</command-name> 标签'), undefined);
+  assert.equal(parseClaudeCommandEnvelope('<command-name>/grill-me</command-name> 后面还有正文'), undefined);
+
+  // 2. 追问中触发 /grill-me 技能（Claude 2.1.x 真实 XML 回显 + isMeta 展开）不滞留 pendingInputs
+  const grillPrompt = '/grill-me 现在会话交接不可以在本会话能交接，能否做成本会话交接。先讨论一个方案。';
+  const grillWithAttachment = withAttachmentNote('/grill-me\n看下这两张截图', [
+    { id: 'a'.repeat(64), name: 'ui.png', mediaType: 'image/png', size: 2048, kind: 'image', path: '/tmp/ui.png' },
+  ]);
+  const entries = [
+    { seq: 1, kind: 'prompt', at: '2026-11-26T07:00:00.000Z', text: '初始任务', line: claudeUserLine('阶段：session\n任务：初始任务') },
+    { seq: 2, at: '2026-11-26T07:36:38.259Z', text: grillPrompt, skills: [{ name: 'grill-me', scope: 'project' }], line: claudeUserLine(grillPrompt) },
+    { seq: 3, at: '2026-11-26T07:43:39.000Z', text: '按推荐方案继续', line: claudeUserLine('按推荐方案继续') },
+    { seq: 4, kind: 'command', commandName: 'compact', at: '2026-11-26T07:45:00.000Z', text: '/compact', line: claudeUserLine('/compact') },
+    { seq: 5, kind: 'command', commandName: 'cost', at: '2026-11-26T07:45:10.000Z', text: '/cost', line: claudeUserLine('/cost') },
+    { seq: 6, kind: 'command', commandName: 'clear', at: '2026-11-26T07:45:20.000Z', text: '/clear', line: claudeUserLine('/clear') },
+    {
+      seq: 7,
+      at: '2026-11-26T07:46:00.000Z',
+      text: '/grill-me\n看下这两张截图',
+      skills: [{ name: 'grill-me', scope: 'project' }],
+      attachments: [{ id: 'a'.repeat(64), name: 'ui.png', mediaType: 'image/png', size: 2048, kind: 'image' }],
+      line: claudeUserLine(grillWithAttachment),
+    },
+    { seq: 8, at: '2026-11-26T07:47:00.000Z', text: '/grill-me 插件命名空间回退', skills: [{ name: 'grill-me', scope: 'plugin' }], line: claudeUserLine('/grill-me 插件命名空间回退') },
+    { seq: 9, at: '2026-11-26T07:48:00.000Z', text: '请帮我解析 <command-name>/grill-me</command-name> 标签', line: claudeUserLine('请帮我解析 <command-name>/grill-me</command-name> 标签') },
+  ];
+
+  const log = [
+    entries[0].line,
+    JSON.stringify({ type: 'assistant', message: { model: 'claude-opus-5-5', usage: { input_tokens: 1000, cache_read_input_tokens: 9000, output_tokens: 200 }, content: [{ type: 'text', text: '第一轮完成\n\n状态：完成' }] } }),
+    JSON.stringify({ type: 'result', subtype: 'success', is_error: false, duration_ms: 800, result: '第一轮完成\n\n状态：完成', modelUsage: { 'claude-opus-5-5': { contextWindow: 1000000 } } }),
+    // Round 2: /grill-me XML replay + isMeta 技能正文
+    JSON.stringify({
+      type: 'control_request',
+      request_id: 'hook-2',
+      request: { subtype: 'hook_callback', callback_id: 'cockpit-snapshot-prompt', input: { hook_event_name: 'UserPromptSubmit', prompt: grillPrompt } },
+    }),
+    JSON.stringify({
+      type: 'user',
+      message: {
+        role: 'user',
+        content: `<command-message>grill-me</command-message>\n<command-name>/grill-me</command-name>\n<command-args>现在会话交接不可以在本会话能交接，能否做成本会话交接。先讨论一个方案。</command-args>`,
+      },
+      isReplay: true,
+    }),
+    JSON.stringify({ type: 'user', isMeta: true, message: { role: 'user', content: [{ type: 'text', text: 'Base directory for this skill: /Users/test/.claude/skills/grill-me' }] } }),
+    JSON.stringify({ type: 'assistant', message: { content: [{ type: 'text', text: '先问两个问题。\n\n状态：等你回答' }] } }),
+    JSON.stringify({ type: 'result', subtype: 'success', is_error: false, duration_ms: 1200, result: '先问两个问题。\n\n状态：等你回答' }),
+    // Round 3: 普通追问
+    entries[2].line,
+    JSON.stringify({ type: 'assistant', message: { content: [{ type: 'text', text: '收到，继续细化。\n\n状态：等你回答' }] } }),
+    JSON.stringify({ type: 'result', subtype: 'success', is_error: false, duration_ms: 900, result: '收到，继续细化。\n\n状态：等你回答' }),
+    // 维护命令 1: /compact XML 回显
+    JSON.stringify({ type: 'user', message: { role: 'user', content: '<command-name>/compact</command-name>\n            <command-message>compact</command-message>\n            <command-args></command-args>' }, isReplay: true }),
+    JSON.stringify({ type: 'system', subtype: 'compact_boundary', compact_metadata: { pre_tokens: 48000, post_tokens: 12000 } }),
+    JSON.stringify({ type: 'result', subtype: 'success', is_error: false, result: 'Compacted conversation.' }),
+    // 维护命令 2: /cost XML 回显 + <local-command-stdout> 输出 + 空 result
+    JSON.stringify({ type: 'user', message: { role: 'user', content: '<command-name>/cost</command-name>\n<command-message>cost</command-message>\n<command-args></command-args>' }, isReplay: true }),
+    JSON.stringify({ type: 'user', message: { role: 'user', content: '<local-command-caveat>Caveat: local command</local-command-caveat>' }, isMeta: true }),
+    JSON.stringify({ type: 'user', message: { role: 'user', content: '<local-command-stdout>Total cost: $0.42</local-command-stdout>' } }),
+    JSON.stringify({ type: 'result', subtype: 'success', is_error: false, result: '' }),
+    // 维护命令 3: /clear XML 回显（应归零上下文计数）
+    JSON.stringify({ type: 'user', message: { role: 'user', content: '<command-name>/clear</command-name>\n<command-message>clear</command-message>\n<command-args></command-args>' }, isReplay: true }),
+    JSON.stringify({ type: 'result', subtype: 'success', is_error: false, result: '' }),
+    // Round 4: 换行参数 + 附件说明的 /grill-me XML 回显
+    JSON.stringify({
+      type: 'user',
+      message: {
+        role: 'user',
+        content: `<command-message>grill-me</command-message>\n<command-name>/grill-me</command-name>\n<command-args>${grillWithAttachment.slice('/grill-me\n'.length)}</command-args>`,
+      },
+      isReplay: true,
+    }),
+    JSON.stringify({ type: 'result', subtype: 'success', is_error: false, duration_ms: 500, result: '已看图。\n\n状态：等你回答' }),
+    // Round 5: 插件命名空间改写（/grill-me -> /my-plugin:grill-me），通过 UserPromptSubmit hook 回退匹配
+    JSON.stringify({
+      type: 'control_request',
+      request_id: 'hook-8',
+      request: { subtype: 'hook_callback', callback_id: 'cockpit-snapshot-prompt', input: { hook_event_name: 'UserPromptSubmit', prompt: '/grill-me 插件命名空间回退' } },
+    }),
+    JSON.stringify({
+      type: 'user',
+      message: {
+        role: 'user',
+        content: '<command-message>my-plugin:grill-me</command-message>\n<command-name>/my-plugin:grill-me</command-name>\n<command-args>插件命名空间回退</command-args>',
+      },
+      isReplay: true,
+    }),
+    JSON.stringify({ type: 'result', subtype: 'success', is_error: false, duration_ms: 400, result: '命名空间已匹配。\n\n状态：等你回答' }),
+    // Round 6: 普通文本里讨论 <command-name> 标签，按精确原文匹配，不被误解析
+    entries[8].line,
+    JSON.stringify({ type: 'result', subtype: 'success', is_error: false, duration_ms: 300, result: '已排查。\n\n状态：完成' }),
+  ].join('\n');
+
+  const parsed = parseSessionRounds(log, entries, 9);
+  assert.equal(parsed.pendingInputs.length, 0, 'all prompt & skill entries must match and leave zero pendingInputs');
+  assert.equal(parsed.rounds.length, 6, 'maintenance commands must not create extra business rounds');
+  assert.equal(parsed.rounds[1].inputs.length, 1);
+  assert.equal(parsed.rounds[1].inputs[0].seq, 2);
+  assert.equal(parsed.rounds[1].inputs[0].text, grillPrompt);
+  assert.deepEqual(parsed.rounds[1].inputs[0].skills, [{ name: 'grill-me', scope: 'project' }]);
+  assert.equal(parsed.rounds[1].state, 'question');
+  assert.equal(parsed.rounds[3].inputs[0].seq, 7);
+  assert.equal(parsed.rounds[3].inputs[0].text, '/grill-me\n看下这两张截图');
+  assert.equal(parsed.rounds[3].inputs[0].attachments?.length, 1);
+  assert.equal(parsed.rounds[4].inputs[0].seq, 8);
+  assert.equal(parsed.rounds[4].inputs[0].text, '/grill-me 插件命名空间回退');
+  assert.equal(parsed.rounds[5].inputs[0].seq, 9);
+  assert.equal(parsed.rounds[5].state, 'review');
+  assert.deepEqual(parsed.contextUsage, { usedTokens: 0, contextWindowTokens: 1000000, source: 'claude' }, '/clear XML replay must reset contextUsage');
+
+  const events = buildSessionSystemEvents('claude-code', log, entries, 9, parsed.rounds);
+  assert.equal(events.length, 3);
+  assert.deepEqual(events.map(e => [e.command, e.status, e.afterRound]), [
+    ['compact', 'ok', 3],
+    ['cost', 'ok', 3],
+    ['clear', 'ok', 3],
+  ]);
+  assert.equal(events[0].detail, 'Compacted conversation.');
+  assert.equal(events[1].detail, 'Total cost: $0.42');
+});
+
+test('Claude XML replay review regressions: prompt guard, two-pass attachment precedence, hook lifecycle/compatibility, and compact summaries', () => {
+  // 1. 两趟匹配：不带附件的精确 rawCandidate 优先于带附件条目的 entry.text 回退；且永不误吞 kind: 'prompt'
+  const withAttBody = withAttachmentNote('/grill-me 讨论方案', [
+    { id: 'b'.repeat(64), name: 'spec.png', mediaType: 'image/png', size: 1024, kind: 'image', path: '/tmp/spec.png' },
+  ]);
+  const twoPassEntries = [
+    { seq: 1, kind: 'prompt', at: '2026-11-26T08:00:00.000Z', text: '/grill-me 讨论方案', line: claudeUserLine('阶段：session\n目标：/grill-me 讨论方案') },
+    {
+      seq: 2,
+      at: '2026-11-26T08:01:00.000Z',
+      text: '/grill-me 讨论方案',
+      attachments: [{ id: 'b'.repeat(64), name: 'spec.png', mediaType: 'image/png', size: 1024, kind: 'image' }],
+      line: claudeUserLine(withAttBody),
+    },
+    { seq: 3, at: '2026-11-26T08:02:00.000Z', text: '/grill-me 讨论方案', line: claudeUserLine('/grill-me 讨论方案') },
+  ];
+  const bareReplayLog = [
+    JSON.stringify({
+      type: 'user',
+      message: { role: 'user', content: '<command-message>grill-me</command-message>\n<command-name>/grill-me</command-name>\n<command-args>讨论方案</command-args>' },
+      isReplay: true,
+    }),
+    JSON.stringify({ type: 'result', subtype: 'success', is_error: false, result: '收到。\n\n状态：等你回答' }),
+  ].join('\n');
+  const twoPassParsed = parseSessionRounds(bareReplayLog, twoPassEntries, 3);
+  assert.equal(twoPassParsed.rounds[0].inputs[0].seq, 3, 'exact rawCandidate match must beat earlier attachment entry.text fallback and prompt entry');
+  assert.deepEqual(twoPassParsed.pendingInputs.map(i => i.seq), [1, 2]);
+
+  // 仅有 kind: 'prompt' 时，不能通过 entry.text 误匹配到首轮包裹提示词
+  const promptOnlyParsed = parseSessionRounds(bareReplayLog, [twoPassEntries[0]], 1);
+  assert.equal(promptOnlyParsed.rounds[0].inputs.length, 0);
+  assert.deepEqual(promptOnlyParsed.pendingInputs.map(i => i.seq), [1]);
+
+  // 2. 残留 UserPromptSubmit hook 不得跨命令误配，且在未命中回显后立即消费清空；isCompactSummary / isVisibleInTranscriptOnly 被过滤
+  const hookEntries = [
+    { seq: 1, kind: 'prompt', at: '2026-11-26T08:00:00.000Z', text: '初始任务', line: claudeUserLine('初始任务') },
+    { seq: 2, at: '2026-11-26T08:01:00.000Z', text: '/grill-me 讨论方案', line: claudeUserLine('/grill-me 讨论方案') },
+    { seq: 3, kind: 'command', commandName: 'compact', at: '2026-11-26T08:02:00.000Z', text: '/compact', line: claudeUserLine('/compact') },
+  ];
+  const staleHookLog = [
+    hookEntries[0].line,
+    JSON.stringify({ type: 'result', subtype: 'success', is_error: false, result: '第一轮完成。\n\n状态：完成' }),
+    // hook 触发后紧跟一个不相干的命令回显，hookPrompt 不得跨命令强行吞掉 seq: 2
+    JSON.stringify({
+      type: 'control_request',
+      request_id: 'hook-stale',
+      request: { subtype: 'hook_callback', callback_id: 'cockpit-snapshot-prompt', input: { hook_event_name: 'UserPromptSubmit', prompt: '/grill-me 讨论方案' } },
+    }),
+    JSON.stringify({
+      type: 'user',
+      message: { role: 'user', content: '<command-name>/other-cmd</command-name>\n<command-args>无关参数</command-args>' },
+      isReplay: true,
+    }),
+    // 紧接着执行 /compact（自闭合 <command-args/>）并产生 isCompactSummary 合成 user 消息
+    JSON.stringify({
+      type: 'user',
+      message: { role: 'user', content: '<command-name>/compact</command-name>\n<command-message>compact</command-message>\n<command-args/>' },
+      isReplay: true,
+    }),
+    JSON.stringify({ type: 'system', subtype: 'compact_boundary', compact_metadata: { pre_tokens: 50000, post_tokens: 9000 } }),
+    JSON.stringify({ type: 'user', isCompactSummary: true, message: { role: 'user', content: 'This session is being continued from a previous conversation...' } }),
+    JSON.stringify({ type: 'user', isVisibleInTranscriptOnly: true, message: { role: 'user', content: 'Transcript-only summary note' } }),
+    JSON.stringify({ type: 'result', subtype: 'success', is_error: false, result: 'Compacted.' }),
+  ].join('\n');
+  const staleHookParsed = parseSessionRounds(staleHookLog, hookEntries, 3);
+  assert.equal(staleHookParsed.rounds.length, 1, 'compact turn and synthetic summaries must not create extra business rounds');
+  assert.deepEqual(staleHookParsed.pendingInputs.map(i => i.seq), [2], 'incompatible stale hook must not wrongly consume /grill-me');
+
+  const staleHookEvents = buildSessionSystemEvents('claude-code', staleHookLog, hookEntries, 3, staleHookParsed.rounds);
+  assert.equal(staleHookEvents.length, 1);
+  assert.equal(staleHookEvents[0].command, 'compact');
+  assert.equal(staleHookEvents[0].status, 'ok');
+  assert.equal(staleHookEvents[0].detail, 'Compacted.');
 });

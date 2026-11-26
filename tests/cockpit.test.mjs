@@ -135,6 +135,78 @@ test('terminal Claude JSONL rounds are recovered only inside the handoff window'
   assert.deepEqual([rounds[0].steps[0].name, rounds[0].steps[0].output], ['Read', 'terminal output']);
 });
 
+test('terminal Claude JSONL normalizes XML command envelopes and skips isMeta/local-command companion entries', () => {
+  const sessionId = 'terminal-skill-session';
+  const events = [
+    {
+      type: 'user',
+      sessionId,
+      timestamp: '2026-11-26T07:36:38.349Z',
+      message: {
+        role: 'user',
+        content: '<command-message>grill-me</command-message>\n<command-name>/grill-me</command-name>\n<command-args>方案讨论</command-args>',
+      },
+    },
+    {
+      type: 'user',
+      sessionId,
+      isMeta: true,
+      timestamp: '2026-11-26T07:36:38.350Z',
+      message: { role: 'user', content: [{ type: 'text', text: 'Base directory for this skill: /Users/test/.claude/skills/grill-me' }] },
+    },
+    {
+      type: 'user',
+      sessionId,
+      timestamp: '2026-11-26T07:36:38.351Z',
+      message: { role: 'user', content: '<local-command-stdout>ok</local-command-stdout>' },
+    },
+    {
+      type: 'assistant',
+      sessionId,
+      timestamp: '2026-11-26T07:36:39.000Z',
+      message: { content: [{ type: 'tool_use', id: 'skill-read', name: 'Read', input: { file_path: 'README.md' } }] },
+    },
+    {
+      type: 'user',
+      sessionId,
+      timestamp: '2026-11-26T07:36:40.000Z',
+      message: { content: [{ type: 'tool_result', tool_use_id: 'skill-read', content: 'skill output' }] },
+    },
+    {
+      type: 'assistant',
+      sessionId,
+      timestamp: '2026-11-26T07:36:41.000Z',
+      message: { content: [{ type: 'text', text: '请先回答第一个问题。\n\n状态：等你回答' }] },
+    },
+    {
+      type: 'user',
+      sessionId,
+      timestamp: '2026-11-26T07:36:42.000Z',
+      message: { role: 'user', content: '<command-name>/compact</command-name>\n<command-message>compact</command-message>\n<command-args></command-args>' },
+    },
+    {
+      type: 'user',
+      sessionId,
+      isCompactSummary: true,
+      timestamp: '2026-11-26T07:36:42.500Z',
+      message: { role: 'user', content: 'This session is being continued from a previous conversation...' },
+    },
+    {
+      type: 'user',
+      sessionId,
+      isVisibleInTranscriptOnly: true,
+      timestamp: '2026-11-26T07:36:42.600Z',
+      message: { role: 'user', content: 'Compaction transcript marker' },
+    },
+  ];
+  const rounds = parseClaudeProjectRounds(events.map(event => JSON.stringify(event)).join('\n'), sessionId, '2026-11-26T07:36:00.000Z', '2026-11-26T07:37:00.000Z');
+  assert.equal(rounds.length, 1);
+  assert.equal(rounds[0].inputs[0].text, '/grill-me 方案讨论');
+  assert.equal(rounds[0].state, 'question');
+  assert.equal(rounds[0].conclusion, '请先回答第一个问题。');
+  assert.deepEqual([rounds[0].steps[0].name, rounds[0].steps[0].output], ['Read', 'skill output']);
+});
+
 test('local config needs no provider key; Docker and mock retain their provider prerequisites', () => {
   const input = { executor: 'local', projects: [{ id: 'p', name: 'P', workspaceDir: '.' }], agents: [{ id: 'claude', role: 'Claude', capabilities: ['develop'], engine: 'claude-code', provider: 'anthropic', model: 'default', projects: ['p'] }] };
   const config = parseTaskCenterConfig(input, process.cwd());
