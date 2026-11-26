@@ -113,7 +113,7 @@ export interface SessionStep {
   kind: 'text' | 'read' | 'search' | 'edit' | 'command' | 'other'; id: string; name: string;
   text?: string; input?: Record<string, unknown>; output?: string; status?: 'running' | 'ok' | 'failed';
 }
-export interface SessionRound { number: number; inputs: SessionInput[]; steps: SessionStep[]; state: SessionState; conclusion?: string; durationMs?: number; source?: 'terminal'; diff?: { attempt: number; index: number; files: number; additions: number; deletions: number; error?: string }; intervention?: { id: number; category: InterventionCategory; subtype: string; reason?: string } }
+export interface SessionRound { number: number; inputs: SessionInput[]; steps: SessionStep[]; state: SessionState; conclusion?: string; durationMs?: number; thinkingTokens?: number; source?: 'terminal'; diff?: { attempt: number; index: number; files: number; additions: number; deletions: number; error?: string }; intervention?: { id: number; category: InterventionCategory; subtype: string; reason?: string } }
 export type SessionModelOptionSource = 'default' | 'config' | 'cli' | 'builtin';
 export interface SessionModelOption {
   value: string;

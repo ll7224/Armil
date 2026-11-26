@@ -1,5 +1,5 @@
 /** 本机可信仓库执行器：工作项与 PC-07 输入协议不变，传输改为独立 relay + 日志文件。 */
-import { execFileSync, spawn } from 'node:child_process';
+import { execFile, execFileSync, spawn } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
 import { appendFileSync, closeSync, copyFileSync, existsSync, mkdirSync, openSync, readFileSync, readSync, readdirSync, realpathSync, renameSync, rmSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
@@ -114,6 +114,8 @@ export interface LocalExecutorOptions {
   agyCredentialIsolation?: boolean;
   /** agy 凭据识别适配器（供测试注入及未来驾驶舱内多账号切换复用） */
   agyAuth?: AgyAuthAdapter;
+  /** 只读会话视图里 resume 状态检查的缓存有效期（毫秒）；缺省 5 秒，避免 1.5s 轮询反复同步跑 lsof 阻塞事件循环 */
+  resumeViewCacheTtlMs?: number;
   /** 探针/测试可以替换为假 CLI 的环境；正式入口沿用用户环境。 */
   env?: NodeJS.ProcessEnv;
 }
@@ -174,6 +176,7 @@ const MAX_LATEST_ROUND_CHARS = 12_000;
 const EXIT_RECEIPT_GRACE_MS = 2_000;
 const DEFAULT_AGY_IDLE_TIMEOUT_MS = 15 * 60_000;
 const GRACEFUL_PARK_WAIT_MS = 2_000;
+const DEFAULT_RESUME_VIEW_CACHE_TTL_MS = 5_000;
 
 function handoffStateLabel(state: SessionState): string {
   switch (state) {
@@ -344,6 +347,13 @@ const snapshots = createRequire(import.meta.url)('../../docker/worker/local-snap
 
 export class LocalStageExecutor implements StageExecutor {
   private readonly sessionCache = new Map<string, { signature: string; value: LocalCockpitSession }>();
+  /** Read-only view cache for `session().resume` so 1.5s cockpit polls never block the event loop on synchronous lsof/ps/git checks. */
+  private readonly resumeViewCache = new Map<string, {
+    key: string;
+    value: { available: boolean; reason?: string };
+    checkedAt: number;
+    refreshing?: boolean;
+  }>();
   /** Parsed prefix plus the currently open round for append-only relay logs. */
   private readonly attemptReplayCache = new Map<string, AttemptReplayCache>();
 
@@ -1316,7 +1326,7 @@ export class LocalStageExecutor implements StageExecutor {
     const cached = this.sessionCache.get(key);
     if (cached?.signature === signature) {
       this.sessionCache.delete(key); this.sessionCache.set(key, cached);
-      if (stage.status === 'needs_attention' || stage.status === 'failed') return { ...cached.value, resume: this.resumeStateSync(stage) };
+      if (stage.status === 'needs_attention' || stage.status === 'failed') return { ...cached.value, resume: this.resumeStateForView(stage) };
       return cached.value;
     }
     const value = this.sessionUncached(stage, initialPermissionMode, chain, initialModel, initialEffort);
@@ -1606,7 +1616,7 @@ export class LocalStageExecutor implements StageExecutor {
       })(),
       ...(waitingSince ? { waitingSince } : {}),
       canAccept: (stage.status === 'claimed' || parked) && state === 'review' && !record?.acceptedAt && !pendingInputs.length && !inbox.approvals().some(item => item.status === 'pending'),
-      resume: stage.status === 'needs_attention' || stage.status === 'failed' ? this.resumeStateSync(stage) : { available: false, reason: '会话仍在运行或尚无可续接记录' },
+      resume: stage.status === 'needs_attention' || stage.status === 'failed' ? this.resumeStateForView(stage) : { available: false, reason: '会话仍在运行或尚无可续接记录' },
       approvals };
   }
 
@@ -1726,8 +1736,80 @@ export class LocalStageExecutor implements StageExecutor {
     catch (error) { if ((error as NodeJS.ErrnoException).code === 'ENOENT') return -1; throw error; }
   }
 
+  private agyConversationDbFiles(sessionId: string): string[] {
+    if (process.platform !== 'darwin') return [];
+    const conversationRoot = join(this.agyHome(), '.gemini', 'antigravity-cli', 'conversations');
+    return [join(conversationRoot, `${sessionId}.db`), join(conversationRoot, `${sessionId}.db-wal`), join(conversationRoot, `${sessionId}.db-shm`)]
+      .filter(path => existsSync(path));
+  }
+
+  private parseLsofPids(output: string): Set<number> {
+    const pids = new Set<number>();
+    for (const value of output.trim().split(/\s+/)) {
+      const pid = Number(value);
+      if (Number.isInteger(pid) && pid > 0) pids.add(pid);
+    }
+    return pids;
+  }
+
+  private assertNoExternalAgyDbHolderPids(record: LocalRecord, pids: ReadonlySet<number>): void {
+    for (const pid of pids) {
+      if (pid === process.pid || pid === record.relayPid || pid === record.cliPid || !processAlive(pid)) continue;
+      if (!processStartedAt(pid)) throw new Error('发现打开 agy 会话数据库的进程，但无法核实其启动身份；为避免双写，请先退出该会话');
+      throw new Error('agy 会话数据库仍被其他进程打开，退出后再接回来');
+    }
+  }
+
+  /**
+   * macOS `lsof -nP -t -- f1 f2 f3` checks all SQLite sidecar files in a single call.
+   * When some listed files are open and others are not, macOS `lsof` still writes matching
+   * PIDs to stdout while exiting with status 1 — so status 1 must still parse stdout.
+   */
+  private readAgyDbHolderPidsSync(databaseFiles: readonly string[]): Set<number> {
+    if (!databaseFiles.length) return new Set();
+    let output = '';
+    try {
+      output = execFileSync('/usr/sbin/lsof', ['-nP', '-t', '--', ...databaseFiles], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] });
+    } catch (error) {
+      const err = error as { status?: number; stdout?: string | Buffer; stderr?: string | Buffer };
+      if (err.status !== 1) {
+        throw new Error('无法检查 agy 会话数据库的外部写入方；为避免双写，请确认其他 agy 会话已退出');
+      }
+      output = typeof err.stdout === 'string' ? err.stdout : Buffer.isBuffer(err.stdout) ? err.stdout.toString('utf8') : '';
+      const stderr = (typeof err.stderr === 'string' ? err.stderr : Buffer.isBuffer(err.stderr) ? err.stderr.toString('utf8') : '').trim();
+      if (!output.trim() && stderr && !/No such file or directory/i.test(stderr)) {
+        throw new Error('无法检查 agy 会话数据库的外部写入方；为避免双写，请确认其他 agy 会话已退出');
+      }
+    }
+    return this.parseLsofPids(output);
+  }
+
+  private readAgyDbHolderPidsAsync(databaseFiles: readonly string[]): Promise<Set<number>> {
+    if (!databaseFiles.length) return Promise.resolve(new Set());
+    return new Promise((resolve, reject) => {
+      execFile('/usr/sbin/lsof', ['-nP', '-t', '--', ...databaseFiles], { encoding: 'utf8' }, (error, stdout, stderr) => {
+        if (!error) {
+          resolve(this.parseLsofPids(stdout));
+          return;
+        }
+        const code = (error as { code?: number | string }).code;
+        if (code === 1) {
+          const out = stdout ?? '';
+          const errText = (stderr ?? '').trim();
+          if (!out.trim() && errText && !/No such file or directory/i.test(errText)) {
+            reject(new Error('无法检查 agy 会话数据库的外部写入方；为避免双写，请确认其他 agy 会话已退出'));
+            return;
+          }
+          resolve(this.parseLsofPids(out));
+          return;
+        }
+        reject(new Error('无法检查 agy 会话数据库的外部写入方；为避免双写，请确认其他 agy 会话已退出'));
+      });
+    });
+  }
+
   /** agy does not expose Claude's per-process registry; the relay identity is the cockpit writer guard. */
-  private assertNoExternalAgySessionProcess(record: LocalRecord): void {
+  private assertNoExternalAgySessionProcess(record: LocalRecord, options?: { skipDbCheck?: boolean }): void {
     const { relay, cli } = this.processStates(record, record.controlDir);
     if (relay === 'alive' || cli === 'alive' || cli === 'starting') throw new Error('agy ACP 会话仍在驾驶舱或其他进程中运行，退出后再接回来');
     if (!record.sessionId) throw new Error('agy ACP 会话还没有 session id，不能续接');
@@ -1744,33 +1826,14 @@ export class LocalStageExecutor implements StageExecutor {
       if (!processStartedAt(pid)) throw new Error('发现 agy 会话进程，但无法核实其启动身份；为避免双写，请先在终端退出该会话');
       throw new Error('agy 会话仍在终端或其他进程中运行，退出后再接回来');
     }
+    if (options?.skipDbCheck) return;
     // ACP omits the session id from argv and does not reliably publish a
     // presence lock. On macOS its SQLite conversation database is the stable
     // writer handle; conservatively block any live external holder.
-    if (process.platform !== 'darwin') return;
-    const conversationRoot = join(this.agyHome(), '.gemini', 'antigravity-cli', 'conversations');
-    const databaseFiles = [join(conversationRoot, `${record.sessionId}.db`), join(conversationRoot, `${record.sessionId}.db-wal`), join(conversationRoot, `${record.sessionId}.db-shm`)]
-      .filter(path => existsSync(path));
+    const databaseFiles = this.agyConversationDbFiles(record.sessionId);
     if (!databaseFiles.length) return;
-    const pids = new Set<number>();
-    for (const path of databaseFiles) {
-      let output = '';
-      try { output = execFileSync('/usr/sbin/lsof', ['-nP', '-t', '--', path], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }); }
-      catch (error) {
-        const status = (error as { status?: number }).status;
-        if (status === 1) continue;
-        throw new Error('无法检查 agy 会话数据库的外部写入方；为避免双写，请确认其他 agy 会话已退出');
-      }
-      for (const value of output.trim().split(/\s+/)) {
-        const pid = Number(value);
-        if (Number.isInteger(pid) && pid > 0) pids.add(pid);
-      }
-    }
-    for (const pid of pids) {
-      if (pid === process.pid || pid === record.relayPid || pid === record.cliPid || !processAlive(pid)) continue;
-      if (!processStartedAt(pid)) throw new Error('发现打开 agy 会话数据库的进程，但无法核实其启动身份；为避免双写，请先退出该会话');
-      throw new Error('agy 会话数据库仍被其他进程打开，退出后再接回来');
-    }
+    const pids = this.readAgyDbHolderPidsSync(databaseFiles);
+    this.assertNoExternalAgyDbHolderPids(record, pids);
   }
 
   private assertNoExternalSessionProcess(record: LocalRecord): void {
@@ -1986,32 +2049,116 @@ export class LocalStageExecutor implements StageExecutor {
     return { accepted: true, pending: true, mode, command, worktree: record.worktree, sessionId: record.sessionId };
   }
 
-  private resumeStateSync(stage: StageTask): { available: boolean; reason?: string } {
-    if (stage.status !== 'needs_attention' && stage.status !== 'failed') return { available: false, reason: '只有已中断的会话可以续接' };
+  private resumeViewKey(stage: StageTask): string {
+    const dir = this.dir(stage);
+    return `${stage.attempts}:${stage.status}:${fileVersion(join(dir, 'local.json')) ?? '-'}:${fileVersion(join(dir, 'receipts', 'state.json')) ?? '-'}`;
+  }
+
+  private resumeStateCoreSync(
+    stage: StageTask,
+    options: { checkAgyDbSync: boolean },
+  ): { result: { available: boolean; reason?: string }; agyDbCheck?: { record: LocalRecord; databaseFiles: string[] } } {
+    if (stage.status !== 'needs_attention' && stage.status !== 'failed') return { result: { available: false, reason: '只有已中断的会话可以续接' } };
     const chain = this.sessionChain(stage);
     const record = chain.at(-1)?.record;
-    if (!record) return { available: false, reason: '没有本机会话记录' };
+    if (!record) return { result: { available: false, reason: '没有本机会话记录' } };
     const { relay, cli } = this.processStates(record, record.controlDir);
-    if (relay === 'unknown' || cli === 'unknown') return { available: false, reason: '无法核实旧进程身份；先检查该会话进程，避免双写' };
-    if (relay === 'alive' || cli === 'alive') return { available: false, reason: '旧 relay 或 Agent 进程仍在运行，待核心确认退出后再续接' };
+    if (relay === 'unknown' || cli === 'unknown') return { result: { available: false, reason: '无法核实旧进程身份；先检查该会话进程，避免双写' } };
+    if (relay === 'alive' || cli === 'alive') return { result: { available: false, reason: '旧 relay 或 Agent 进程仍在运行，待核心确认退出后再续接' } };
     try { this.assertWorktree(record); }
-    catch (error) { return { available: false, reason: (error as Error).message }; }
+    catch (error) { return { result: { available: false, reason: (error as Error).message } }; }
     if (record.engine === 'claude-code') {
-      if (!record.sessionId || !this.sessionFileExists(record.sessionId)) return { available: false, reason: 'Claude 会话记录已不存在' };
+      if (!record.sessionId || !this.sessionFileExists(record.sessionId)) return { result: { available: false, reason: 'Claude 会话记录已不存在' } };
       try { this.assertNoExternalSessionProcess(record); }
-      catch (error) { return { available: false, reason: (error as Error).message }; }
+      catch (error) { return { result: { available: false, reason: (error as Error).message } }; }
     } else if (record.engine === 'codex') {
       const sessionId = record.sessionId ?? readCodexState(record.controlDir).threadId;
-      if (!sessionId || !codexSessionFiles(this.codexHome(), sessionId).length) return { available: false, reason: 'Codex 会话记录已不存在' };
+      if (!sessionId || !codexSessionFiles(this.codexHome(), sessionId).length) return { result: { available: false, reason: 'Codex 会话记录已不存在' } };
       try { this.assertNoExternalCodexSessionProcess({ ...record, sessionId }); }
-      catch (error) { return { available: false, reason: (error as Error).message }; }
+      catch (error) { return { result: { available: false, reason: (error as Error).message } }; }
     } else if (!record.sessionId && !this.agyState(record.controlDir)?.sessionId) {
-      return { available: false, reason: 'agy ACP 会话没有保存 session id' };
+      return { result: { available: false, reason: 'agy ACP 会话没有保存 session id' } };
     } else {
-      try { this.assertNoExternalAgySessionProcess({ ...record, sessionId: record.sessionId ?? this.agyState(record.controlDir)?.sessionId }); }
-      catch (error) { return { available: false, reason: (error as Error).message }; }
+      const sessionId = record.sessionId ?? this.agyState(record.controlDir)?.sessionId!;
+      const withId = { ...record, sessionId };
+      try { this.assertNoExternalAgySessionProcess(withId, { skipDbCheck: !options.checkAgyDbSync }); }
+      catch (error) { return { result: { available: false, reason: (error as Error).message } }; }
+      if (!options.checkAgyDbSync) {
+        const databaseFiles = this.agyConversationDbFiles(sessionId);
+        if (databaseFiles.length) return { result: { available: true }, agyDbCheck: { record: withId, databaseFiles } };
+      }
     }
-    return { available: true };
+    return { result: { available: true } };
+  }
+
+  private storeResumeViewCache(stage: StageTask, key: string, value: { available: boolean; reason?: string }): void {
+    const prev = this.resumeViewCache.get(stage.id);
+    const changed = !prev || prev.value.available !== value.available || prev.value.reason !== value.reason;
+    this.resumeViewCache.set(stage.id, { key, value, checkedAt: Date.now() });
+    if (this.resumeViewCache.size > 200) this.resumeViewCache.delete(this.resumeViewCache.keys().next().value!);
+    if (changed) this.sessionCache.delete(stage.id);
+  }
+
+  private scheduleResumeViewRefresh(stage: StageTask, expectedKey: string, pendingDbCheck?: { record: LocalRecord; databaseFiles: string[] }): void {
+    const entry = this.resumeViewCache.get(stage.id);
+    if (!entry || entry.key !== expectedKey || entry.refreshing) return;
+    entry.refreshing = true;
+    void (async () => {
+      try {
+        let nextResult: { available: boolean; reason?: string };
+        let dbCheck = pendingDbCheck;
+        if (!dbCheck) {
+          const core = this.resumeStateCoreSync(stage, { checkAgyDbSync: false });
+          nextResult = core.result;
+          dbCheck = core.agyDbCheck;
+        } else {
+          nextResult = { available: true };
+        }
+        if (nextResult.available && dbCheck) {
+          try {
+            const pids = await this.readAgyDbHolderPidsAsync(dbCheck.databaseFiles);
+            this.assertNoExternalAgyDbHolderPids(dbCheck.record, pids);
+          } catch (error) {
+            nextResult = { available: false, reason: (error as Error).message };
+          }
+        }
+        const latest = this.resumeViewCache.get(stage.id);
+        if (!latest || latest.key !== expectedKey) return;
+        this.storeResumeViewCache(stage, expectedKey, nextResult);
+      } catch {
+        const latest = this.resumeViewCache.get(stage.id);
+        if (latest && latest.key === expectedKey) latest.refreshing = false;
+      }
+    })();
+  }
+
+  /**
+   * Read-only view helper for `session()`: uses a short TTL cache + non-blocking async
+   * `lsof` refresh so 1.5s cockpit polls never stall the Node event loop.
+   * Actual resume/wakeup actions always run fresh checks via `resumeState()` / `resumeStateSync()`.
+   */
+  private resumeStateForView(stage: StageTask): { available: boolean; reason?: string } {
+    const key = this.resumeViewKey(stage);
+    const ttl = this.options.resumeViewCacheTtlMs ?? DEFAULT_RESUME_VIEW_CACHE_TTL_MS;
+    const cached = this.resumeViewCache.get(stage.id);
+    if (cached && cached.key === key) {
+      if (Date.now() - cached.checkedAt >= ttl && !cached.refreshing) {
+        this.scheduleResumeViewRefresh(stage, key);
+      }
+      return cached.value;
+    }
+    const { result, agyDbCheck } = this.resumeStateCoreSync(stage, { checkAgyDbSync: false });
+    this.resumeViewCache.set(stage.id, { key, value: result, checkedAt: Date.now() });
+    if (this.resumeViewCache.size > 200) this.resumeViewCache.delete(this.resumeViewCache.keys().next().value!);
+    if (agyDbCheck) this.scheduleResumeViewRefresh(stage, key, agyDbCheck);
+    return result;
+  }
+
+  private resumeStateSync(stage: StageTask): { available: boolean; reason?: string } {
+    const key = this.resumeViewKey(stage);
+    const { result } = this.resumeStateCoreSync(stage, { checkAgyDbSync: true });
+    this.storeResumeViewCache(stage, key, result);
+    return result;
   }
 
   accept(stage: StageTask): void {
@@ -2035,6 +2182,7 @@ export class LocalStageExecutor implements StageExecutor {
     delete next.parkedAt; delete next.parkedReason; delete next.parkedMessage; delete next.retireAfterTurn;
     writeJson(join(this.dir(stage), 'local.json'), next);
     this.sessionCache.delete(stage.id);
+    this.resumeViewCache.delete(stage.id);
   }
 
   private writePendingWakeupAtomic(stage: StageTask, payload: PendingWakeupPayload): void {
@@ -2046,6 +2194,7 @@ export class LocalStageExecutor implements StageExecutor {
       throw error;
     }
     this.sessionCache.delete(stage.id);
+    this.resumeViewCache.delete(stage.id);
   }
 
   /** 为休眠中的会话排队唤醒消息；使用 wx 原子建文件防止并发重复唤醒 */
@@ -2111,6 +2260,7 @@ export class LocalStageExecutor implements StageExecutor {
   cancelWakeup(stage: StageTask): void {
     try { unlinkSync(join(this.dir(stage), 'pending-wakeup.json')); } catch { /* ignore */ }
     this.sessionCache.delete(stage.id);
+    this.resumeViewCache.delete(stage.id);
   }
 
   private approvals(inbox: AttemptInbox): ApprovalView[] {
@@ -2429,6 +2579,7 @@ export class LocalStageExecutor implements StageExecutor {
       this.cleanupAgyHome(this.dir(stage));
     }
     this.sessionCache.delete(stage.id);
+    this.resumeViewCache.delete(stage.id);
   }
 
   private resolveSessionWorktreeTarget(workItem: WorkItem, record?: LocalRecord): { path: string; branch: string; insideRoot: boolean } {
@@ -2669,6 +2820,7 @@ export class LocalStageExecutor implements StageExecutor {
     rmSync(join(this.options.dataDir, 'logs', stage.id), { recursive: true, force: true });
     rmSync(this.attachments.workItemDir(workItem.id), { recursive: true, force: true });
     this.sessionCache.delete(stage.id);
+    this.resumeViewCache.delete(stage.id);
     for (const key of this.attemptReplayCache.keys()) {
       if (key.startsWith(`${stage.id}:`)) this.attemptReplayCache.delete(key);
     }
@@ -2701,7 +2853,21 @@ export class LocalStageExecutor implements StageExecutor {
   }
   async reattach(execution: StageExecution): Promise<StageResult> { return this.follow(execution); }
 
-  async resumeState(stage: StageTask): Promise<{ available: boolean; reason?: string }> { return this.resumeStateSync(stage); }
+  async resumeState(stage: StageTask): Promise<{ available: boolean; reason?: string }> {
+    const key = this.resumeViewKey(stage);
+    const { result, agyDbCheck } = this.resumeStateCoreSync(stage, { checkAgyDbSync: false });
+    let finalResult = result;
+    if (finalResult.available && agyDbCheck) {
+      try {
+        const pids = await this.readAgyDbHolderPidsAsync(agyDbCheck.databaseFiles);
+        this.assertNoExternalAgyDbHolderPids(agyDbCheck.record, pids);
+      } catch (error) {
+        finalResult = { available: false, reason: (error as Error).message };
+      }
+    }
+    this.storeResumeViewCache(stage, key, finalResult);
+    return finalResult;
+  }
 
   /** 清理不再对应任何认领中的本机会话的 relay / CLI 与残留隔离 HOME（含异常崩溃残留的探测目录），并把每个孤儿写进可追溯事件日志。 */
   async reconcileOrphans(store: TaskStore): Promise<number> {

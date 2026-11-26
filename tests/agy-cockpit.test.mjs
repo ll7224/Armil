@@ -360,6 +360,62 @@ test('agy resume refuses an external ACP process holding the conversation databa
   assert.deepEqual(await h.local.resumeState(h.store.getStageTask(h.stageId)), { available: true });
 });
 
+test('agy session() polling avoids synchronous lsof event-loop stalls while catching wal-only DB holders and keeping resumeState() fresh', { skip: process.platform !== 'darwin' }, async t => {
+  const h = harness(t);
+  h.scheduler.start();
+  await until(() => h.local.session(h.store.getStageTask(h.stageId)).state === 'review');
+  const stage = h.store.getStageTask(h.stageId);
+  await h.local.escape(stage, 'now', 'admin');
+  await until(() => h.store.getStageTask(h.stageId).status === 'needs_attention');
+
+  const settledStage = h.store.getStageTask(h.stageId);
+  const sid = h.local.session(settledStage).sessionId;
+  const databaseDir = join(h.home, '.gemini', 'antigravity-cli', 'conversations');
+  mkdirSync(databaseDir, { recursive: true });
+  const dbPath = join(databaseDir, `${sid}.db`);
+  const walPath = join(databaseDir, `${sid}.db-wal`);
+  const shmPath = join(databaseDir, `${sid}.db-shm`);
+  writeFileSync(dbPath, 'fixture db');
+  writeFileSync(walPath, 'fixture wal');
+  writeFileSync(shmPath, 'fixture shm');
+
+  // 1. Repeated session() polling (like 1.5s cockpit snapshots) must stay non-blocking (< 150ms for 20 polls),
+  // rather than blocking the event loop on 20 * 3 synchronous lsof calls (~10-20s).
+  const start = performance.now();
+  for (let i = 0; i < 20; i++) h.local.session(settledStage);
+  const elapsedMs = performance.now() - start;
+  assert.ok(elapsedMs < 150, `20 session() polls took ${elapsedMs.toFixed(1)}ms; expected non-blocking < 150ms`);
+
+  // 2. Holding ONLY .db-wal (while .db and .db-shm are unopened, so multi-file lsof exits 1 with stdout PID)
+  // must STILL be detected by fresh resumeState() immediately AND by session()'s own async background refresh.
+  const walHolder = spawn(process.execPath, ['-e', 'const fs = require("node:fs"); const fd = fs.openSync(process.argv[1], "r+"); setInterval(() => {}, 1000);', walPath], { stdio: 'ignore' });
+  const walExited = new Promise(resolve => walHolder.once('exit', resolve));
+  t.after(async () => { if (walHolder.exitCode === null) walHolder.kill('SIGTERM'); await walExited; });
+  await until(() => processAlive(walHolder.pid));
+
+  const shortTtlLocal = new LocalStageExecutor({ ...h.localOptions, resumeViewCacheTtlMs: 30 });
+  const coldPollStart = performance.now();
+  shortTtlLocal.session(settledStage);
+  assert.ok(performance.now() - coldPollStart < 150, 'cold session() view must not block synchronously on lsof');
+  await until(() => {
+    const view = shortTtlLocal.session(settledStage);
+    return view.resume?.available === false && /数据库仍被其他进程打开/.test(view.resume.reason ?? '');
+  });
+
+  const blocked = await h.local.resumeState(settledStage);
+  assert.equal(blocked.available, false, 'fresh resumeState() must detect a holder on .db-wal even when .db is unopened');
+  assert.match(blocked.reason, /数据库仍被其他进程打开/);
+
+  // session() view reflects the updated resume state without synchronous lsof blocking
+  assert.equal(h.local.session(settledStage).resume?.available, false);
+
+  walHolder.kill('SIGTERM');
+  await walExited;
+  await until(() => shortTtlLocal.session(settledStage).resume?.available === true);
+  assert.deepEqual(await h.local.resumeState(settledStage), { available: true });
+  assert.equal(h.local.session(settledStage).resume?.available, true);
+});
+
 test('agy running escape keeps the learned session id and changed permission mode after interrupting', async t => {
   const h = harness(t);
   h.scheduler.start();

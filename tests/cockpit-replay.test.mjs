@@ -223,3 +223,134 @@ test('claude-code: incremental replay and session state stay healthy across XML-
   assert.equal(afterLateEntry.rounds[3].inputs[0].text, lateText);
   assert.deepEqual(afterLateEntry.rounds.map(({ diff, ...round }) => round), h.full().rounds);
 });
+
+test('claude-code: UserPromptSubmit opens running round before delayed user isReplay, tracks thinkingTokens, handles mid-turn steering, identical follow-ups, and interrupt-before-replay', t => {
+  const h = fixture(t, 'claude-code');
+  const seq1 = h.prompt('开始排查');
+  writeFileSync(join(h.dir, 'receipts', 'ack.json'), JSON.stringify({ seq: seq1 }));
+  appendFileSync(h.log, jsonl([
+    { type: 'control_request', request_id: 'hook-1', request: { subtype: 'hook_callback', callback_id: 'cockpit-snapshot-prompt', input: { hook_event_name: 'UserPromptSubmit', prompt: '开始排查' } } },
+    { type: 'control_response', response: { subtype: 'success', request_id: 'hook-1', response: {} } },
+    { type: 'system', subtype: 'init', model: 'vm2api/claude-opus-5-5' },
+    claudeUserLine('开始排查'),
+    { type: 'assistant', message: { content: [{ type: 'tool_use', id: 'tool-1', name: 'Read', input: { file_path: 'src/a.ts' } }] } },
+    { type: 'user', message: { content: [{ type: 'tool_result', tool_use_id: 'tool-1', content: 'ok' }] } },
+    { type: 'control_response', response: { subtype: 'success', request_id: 'interrupt-1', response: { still_queued: [] } } },
+    { type: 'user', message: { role: 'user', content: [{ type: 'text', text: '[Request interrupted by user]' }] } },
+    { type: 'result', subtype: 'error_during_execution', is_error: true, duration_ms: 5111000, result: '', errors: ['[ede_diagnostic] result_type=user last_content_type=n/a stop_reason=tool_use'] },
+  ]));
+  const afterInterrupt = h.local.session(h.stage);
+  assert.equal(afterInterrupt.rounds.length, 1);
+  assert.equal(afterInterrupt.rounds[0].state, 'interrupted');
+
+  // Queue two identical follow-up messages; Claude starts round 2 on seq2 and delays user isReplay until after thinking_tokens.
+  const seq2 = h.inbox.send(claudeUserLine('目前做到哪里了'), { text: '目前做到哪里了', actor: 'admin' });
+  const seq3 = h.inbox.send(claudeUserLine('目前做到哪里了'), { text: '目前做到哪里了', actor: 'admin' });
+  writeFileSync(join(h.dir, 'receipts', 'ack.json'), JSON.stringify({ seq: seq3 }));
+
+  appendFileSync(h.log, jsonl([
+    { type: 'control_request', request_id: 'hook-2', request: { subtype: 'hook_callback', callback_id: 'cockpit-snapshot-prompt', input: { hook_event_name: 'UserPromptSubmit', prompt: '目前做到哪里了' } } },
+    { type: 'control_response', response: { subtype: 'success', request_id: 'hook-2', response: {} } },
+    { type: 'system', subtype: 'init', model: 'vm2api/claude-opus-5-5' },
+  ]));
+  h.stage.updatedAt = '2026-11-20T00:00:01Z';
+  const afterHook = h.local.session(h.stage);
+  assert.equal(afterHook.state, 'running');
+  assert.equal(afterHook.rounds.length, 2, 'UserPromptSubmit must immediately open round 2 instead of leaving input stuck in pendingInputs');
+  assert.equal(afterHook.rounds[1].state, 'running');
+  assert.deepEqual(afterHook.rounds[1].inputs.map(i => i.seq), [seq2]);
+  assert.deepEqual(afterHook.pendingInputs.map(i => i.seq), [seq3], 'identical queued next-turn input must remain pending');
+  assert.deepEqual(afterHook.rounds.map(({ diff, ...round }) => round), h.full().rounds);
+
+  // Streaming thinking_tokens before user isReplay updates live thinkingTokens on round 2.
+  appendFileSync(h.log, jsonl([
+    { type: 'system', subtype: 'thinking_tokens', estimated_tokens: 148, estimated_tokens_delta: 4 },
+    { type: 'system', subtype: 'thinking_tokens', estimated_tokens: 313, estimated_tokens_delta: 165 },
+  ]));
+  h.stage.updatedAt = '2026-11-20T00:00:02Z';
+  const duringThinking = h.local.session(h.stage);
+  assert.equal(duringThinking.rounds.length, 2);
+  assert.equal(duringThinking.rounds[1].thinkingTokens, 313);
+  assert.deepEqual(duringThinking.pendingInputs.map(i => i.seq), [seq3]);
+  assert.deepEqual(duringThinking.rounds.map(({ diff, ...round }) => round), h.full().rounds);
+
+  // Delayed user isReplay=true confirms seq2 without duplicating it or swallowing seq3.
+  appendFileSync(h.log, jsonl([
+    { type: 'user', message: { role: 'user', content: [{ type: 'text', text: '目前做到哪里了' }] }, isReplay: true },
+    { type: 'assistant', message: { content: [{ type: 'thinking', signature: 'sig' }] } },
+  ]));
+  h.stage.updatedAt = '2026-11-20T00:00:03Z';
+  const afterDelayedReplay = h.local.session(h.stage);
+  assert.deepEqual(afterDelayedReplay.rounds[1].inputs.map(i => i.seq), [seq2], 'delayed user isReplay must not duplicate seq2 or consume seq3');
+  assert.deepEqual(afterDelayedReplay.pendingInputs.map(i => i.seq), [seq3]);
+  assert.equal(afterDelayedReplay.rounds[1].thinkingTokens, 313, 'thinking-only assistant block preserves thinkingTokens until visible output or tool arrives');
+
+  // Tool use clears thinkingTokens; mid-turn thinking_tokens sets it again; mid-turn steering attaches to the same running round.
+  const seqSteer = h.inbox.send(claudeUserLine('顺便看下日志'), { text: '顺便看下日志', actor: 'admin' });
+  writeFileSync(join(h.dir, 'receipts', 'ack.json'), JSON.stringify({ seq: seqSteer }));
+  appendFileSync(h.log, jsonl([
+    { type: 'assistant', message: { content: [{ type: 'tool_use', id: 'tool-2', name: 'Read', input: { file_path: 'src/b.ts' } }] } },
+  ]));
+  h.stage.updatedAt = '2026-11-20T00:00:04Z';
+  assert.equal(h.local.session(h.stage).rounds[1].thinkingTokens, undefined);
+
+  appendFileSync(h.log, jsonl([
+    { type: 'user', message: { content: [{ type: 'tool_result', tool_use_id: 'tool-2', content: 'done' }] } },
+    { type: 'control_request', request_id: 'hook-steer', request: { subtype: 'hook_callback', callback_id: 'cockpit-snapshot-prompt', input: { hook_event_name: 'UserPromptSubmit', prompt: '顺便看下日志' } } },
+    { type: 'control_response', response: { subtype: 'success', request_id: 'hook-steer', response: {} } },
+    { type: 'system', subtype: 'thinking_tokens', estimated_tokens: 512, estimated_tokens_delta: 512 },
+  ]));
+  h.stage.updatedAt = '2026-11-20T00:00:05Z';
+  const duringSteer = h.local.session(h.stage);
+  assert.equal(duringSteer.rounds.length, 2);
+  assert.deepEqual(duringSteer.rounds[1].inputs.map(i => i.seq), [seq2, seqSteer]);
+  assert.equal(duringSteer.rounds[1].thinkingTokens, 512);
+  assert.deepEqual(duringSteer.pendingInputs.map(i => i.seq), [seq3]);
+
+  appendFileSync(h.log, jsonl([
+    { type: 'user', message: { role: 'user', content: [{ type: 'text', text: '顺便看下日志' }] }, isReplay: true },
+    { type: 'assistant', message: { content: [{ type: 'text', text: '已排查完成。\n\n状态：完成' }] } },
+    { type: 'result', subtype: 'success', is_error: false, duration_ms: 4000, result: '已排查完成。\n\n状态：完成' },
+  ]));
+  h.stage.updatedAt = '2026-11-20T00:00:06Z';
+  const afterRound2 = h.local.session(h.stage);
+  assert.equal(afterRound2.rounds[1].state, 'review');
+  assert.equal(afterRound2.rounds[1].thinkingTokens, undefined, 'settled round must never retain thinkingTokens');
+  assert.deepEqual(afterRound2.rounds[1].inputs.map(i => i.seq), [seq2, seqSteer]);
+  assert.deepEqual(afterRound2.pendingInputs.map(i => i.seq), [seq3]);
+  assert.deepEqual(afterRound2.rounds.map(({ diff, ...round }) => round), h.full().rounds);
+
+  // Round 3: User interrupts BEFORE delayed user isReplay ever arrives; seq3 must stay attached to interrupted round 3 (not leaked back to pendingInputs).
+  appendFileSync(h.log, jsonl([
+    { type: 'control_request', request_id: 'hook-3', request: { subtype: 'hook_callback', callback_id: 'cockpit-snapshot-prompt', input: { hook_event_name: 'UserPromptSubmit', prompt: '目前做到哪里了' } } },
+    { type: 'control_response', response: { subtype: 'success', request_id: 'hook-3', response: {} } },
+    { type: 'system', subtype: 'init', model: 'vm2api/claude-opus-5-5' },
+    { type: 'control_response', response: { subtype: 'success', request_id: 'interrupt-99', response: { still_queued: [] } } },
+    { type: 'user', message: { role: 'user', content: [{ type: 'text', text: '[Request interrupted by user]' }] } },
+    { type: 'result', subtype: 'error_during_execution', is_error: true, duration_ms: 15000, result: '', errors: ['[ede_diagnostic] result_type=user last_content_type=n/a stop_reason=end_turn'] },
+  ]));
+  h.stage.updatedAt = '2026-11-20T00:00:07Z';
+  const afterEarlyInterrupt = h.local.session(h.stage);
+  assert.equal(afterEarlyInterrupt.rounds.length, 3);
+  assert.equal(afterEarlyInterrupt.rounds[2].state, 'interrupted');
+  assert.deepEqual(afterEarlyInterrupt.rounds[2].inputs.map(i => i.seq), [seq3]);
+  assert.deepEqual(afterEarlyInterrupt.pendingInputs, []);
+  assert.deepEqual(afterEarlyInterrupt.rounds.map(({ diff, ...round }) => round), h.full().rounds);
+
+  // Maintenance command /compact matched on UserPromptSubmit must NOT open a business round or leak thinkingTokens.
+  const seqCompact = h.inbox.send(claudeUserLine('/compact'), { text: '/compact', actor: 'admin', kind: 'command', commandName: 'compact' });
+  writeFileSync(join(h.dir, 'receipts', 'ack.json'), JSON.stringify({ seq: seqCompact }));
+  appendFileSync(h.log, jsonl([
+    { type: 'control_request', request_id: 'hook-compact', request: { subtype: 'hook_callback', callback_id: 'cockpit-snapshot-prompt', input: { hook_event_name: 'UserPromptSubmit', prompt: '/compact' } } },
+    { type: 'control_response', response: { subtype: 'success', request_id: 'hook-compact', response: {} } },
+    { type: 'system', subtype: 'thinking_tokens', estimated_tokens: 99, estimated_tokens_delta: 99 },
+    { type: 'system', subtype: 'compact_boundary', compact_metadata: { post_tokens: 8000 } },
+    { type: 'user', message: { role: 'user', content: '<command-name>/compact</command-name><command-message>compact</command-message><command-args/>' }, isReplay: true },
+    { type: 'result', subtype: 'success', is_error: false, result: 'Compacted.' },
+  ]));
+  h.stage.updatedAt = '2026-11-20T00:00:08Z';
+  const afterCompact = h.local.session(h.stage);
+  assert.equal(afterCompact.rounds.length, 3, 'maintenance command matched via UserPromptSubmit must not create a business round');
+  assert.equal(afterCompact.systemEvents?.at(-1)?.command, 'compact');
+  assert.equal(afterCompact.systemEvents?.at(-1)?.status, 'ok');
+});
