@@ -376,6 +376,33 @@ function findMatchingClaudeByCommand(
   });
 }
 
+/** Claude Code 在结果的 errors 里夹带的内部诊断行（如 `[ede_diagnostic] result_type=user …`），不是给人看的错误 */
+const CLAUDE_INTERNAL_DIAGNOSTIC = /^\[\w+_diagnostic\]/;
+
+/**
+ * 一条 result 给人看的文字：有 result 文本就用它；否则取 errors，去掉 CLI 内部诊断行。
+ * 被打断的一轮不是出错，errors 一律不当结论。
+ */
+export function claudeResultText(event: { result?: unknown; errors?: unknown }, interrupted = false): string {
+  if (typeof event.result === 'string') return event.result;
+  if (interrupted || !Array.isArray(event.errors)) return '';
+  return event.errors.map(String).filter(line => !CLAUDE_INTERNAL_DIAGNOSTIC.test(line.trim())).join('\n').trim();
+}
+
+/**
+ * 回显格式认不出时的兜底：`--replay-user-messages` 的回显（isReplay）只来自 inbox，CLI 又按序消费 stdin，
+ * 所以它就是最早一条还没对上的输入。只认写入时刻不晚于回显的输入，避免把以后才发的消息算进旧轮次；
+ * 只兜底追加的消息：首轮任务提示词（kind: 'prompt'）有自己的包裹文本匹配，最早的一条是它或命令时都不兜底；
+ * 认得出的斜杠命令回显（`<command-name>`）对不上时按原规则留着，不走这里。
+ */
+function earliestUnusedClaudeInput(inputs: InboxEntry[], commandInputs: InboxEntry[], isUsed: (entry: InboxEntry) => boolean, echoedAt: unknown): InboxEntry | undefined {
+  const echoMs = typeof echoedAt === 'string' ? Date.parse(echoedAt) : NaN;
+  const earliest = [...inputs, ...commandInputs].filter(entry => !isUsed(entry)).sort((a, b) => a.seq - b.seq)[0];
+  if (!earliest || earliest.kind || !inputs.includes(earliest)) return undefined;
+  const entryMs = Date.parse(earliest.at);
+  return Number.isFinite(echoMs) && Number.isFinite(entryMs) && entryMs > echoMs ? undefined : earliest;
+}
+
 function findMatchingClaudeEntry(
   candidates: readonly InboxEntry[],
   isUsed: (entry: InboxEntry) => boolean,
@@ -448,6 +475,8 @@ class ClaudeReplayParser implements IncrementalReplayParser {
   private retiredToolIds = new Set<string>();
   private unmatchedUserTexts = new Set<string>();
   private unmatchedCommands: ParsedClaudeCommand[] = [];
+  /** 没对上任何输入的回显（isReplay）的时刻：读日志时对应的 inbox 条目还没读到，之后到了要整段重放 */
+  private unmatchedReplayAts: number[] = [];
   private forceReparse = false;
   private inCommandTurn = false;
   /** 上一个 result 之后是否收到过 UserPromptSubmit 回调或普通输入的回显；都没有时这一轮是本地命令（与 relay 的快照判定同口径） */
@@ -471,6 +500,7 @@ class ClaudeReplayParser implements IncrementalReplayParser {
       const rawCandidate = candidateText(entry) ?? entry.text;
       if (rawCandidate === undefined) return false;
       if (this.unmatchedUserTexts.has(rawCandidate)) return true;
+      if (!entry.kind && this.unmatchedReplayAts.some(at => !(Date.parse(entry.at) > at))) return true;
       return this.unmatchedCommands.some(cmd => matchesClaudeCommandEntry(entry, cmd, rawCandidate));
     });
   }
@@ -492,6 +522,7 @@ class ClaudeReplayParser implements IncrementalReplayParser {
     copy.retiredToolIds = new Set(this.retiredToolIds);
     copy.unmatchedUserTexts = new Set(this.unmatchedUserTexts);
     copy.unmatchedCommands = this.unmatchedCommands.slice();
+    copy.unmatchedReplayAts = this.unmatchedReplayAts.slice();
     copy.forceReparse = this.forceReparse;
     copy.inCommandTurn = this.inCommandTurn;
     copy.turnHasPrompt = this.turnHasPrompt;
@@ -661,7 +692,9 @@ class ClaudeReplayParser implements IncrementalReplayParser {
               this.activeCommandName = (cmdEntry.commandName || cmdEntry.text?.replace(/^\//, '').split(/\s+/)[0] || '').toLowerCase();
               continue;
             }
-            const entry = findMatchingClaudeEntry(inputs, candidate => this.used.has(inputKey(candidate)), text, parsedReplay, hookFallback);
+            // 回调与文字都认不出的回显（#232）：按顺序认领最早一条还没用上的普通输入，避免后续追加一直挂在待送达里
+            const entry = findMatchingClaudeEntry(inputs, candidate => this.used.has(inputKey(candidate)), text, parsedReplay, hookFallback)
+              ?? (event.isReplay === true && !parsedReplay ? earliestUnusedClaudeInput(inputs, commandInputs, candidate => this.used.has(inputKey(candidate)), event.timestamp) : undefined);
             if (entry) {
               this.inCommandTurn = false;
               this.activeCommandName = undefined;
@@ -671,6 +704,8 @@ class ClaudeReplayParser implements IncrementalReplayParser {
             } else {
               this.turnHasPrompt = true;
               this.unmatchedUserTexts.add(text);
+              const echoedAt = event.isReplay === true && !parsedReplay && typeof event.timestamp === 'string' ? Date.parse(event.timestamp) : NaN;
+              if (Number.isFinite(echoedAt)) this.unmatchedReplayAts.push(echoedAt);
               if (parsedReplay) this.unmatchedCommands.push(parsedReplay);
               if (hookFallback && hookPromptCompatibleWithReplay(hookFallback, parsedReplay)) {
                 this.unmatchedUserTexts.add(hookFallback);
@@ -750,7 +785,7 @@ class ClaudeReplayParser implements IncrementalReplayParser {
         this.turnSawAssistantUsage = false;
         const round = ensure();
         delete round.thinkingTokens;
-        const answer = typeof event.result === 'string' ? event.result : (event.errors ?? []).join('\n');
+        const answer = claudeResultText(event, Boolean(ended?.interrupted) || /^aborted/.test(String(event.terminal_reason ?? '')));
         const conclusion = sessionConclusion(answer);
         round.state = ended?.interrupted || event.is_error ? 'interrupted' : conclusion.state;
         round.conclusion = conclusion.text;
@@ -985,9 +1020,7 @@ export function buildSessionSystemEvents(
         bindImplicitClaudeCommand();
         claudeTurnStarted = false;
         if (claudeActiveCmdSeq !== undefined) {
-          const resultDetail = typeof msg.result === 'string'
-            ? msg.result.trim()
-            : Array.isArray(msg.errors) ? msg.errors.map(String).join('\n').trim() : '';
+          const resultDetail = claudeResultText(msg).trim();
           const detail = resultDetail || claudeCmdOutputs.get(claudeActiveCmdSeq) || claudeCmdSyntheticOutputs.get(claudeActiveCmdSeq) || '';
           claudeCmdResults.set(claudeActiveCmdSeq, { ok: !msg.is_error, ...(detail ? { detail } : {}) });
           claudeActiveCmdSeq = undefined;
