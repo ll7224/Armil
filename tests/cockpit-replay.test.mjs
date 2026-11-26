@@ -127,3 +127,99 @@ for (const engine of ['claude-code', 'agy']) {
     assert.equal(truncated.rounds.length, 0);
   });
 }
+
+test('claude-code: incremental replay and session state stay healthy across XML-rewritten /skill follow-ups and late inbox entries', t => {
+  const h = fixture(t, 'claude-code');
+  const seq1 = h.prompt('先确认现状');
+  writeFileSync(join(h.dir, 'receipts', 'ack.json'), JSON.stringify({ seq: seq1 }));
+  appendFileSync(h.log, jsonl([
+    claudeUserLine('先确认现状'),
+    { type: 'assistant', message: { content: [{ type: 'text', text: '现状已确认。\n\n状态：完成' }] } },
+    { type: 'result', result: '现状已确认。\n\n状态：完成', is_error: false, duration_ms: 300 },
+  ]));
+  const afterRound1 = h.local.session(h.stage);
+  assert.equal(afterRound1.state, 'review');
+  assert.equal(afterRound1.canAccept, true);
+  assert.equal(afterRound1.pendingInputs.length, 0);
+
+  // Follow-up invoking /grill-me: Claude echoes XML envelope instead of raw text
+  const grillText = '/grill-me 现在会话交接能否做成本会话交接？先讨论方案。';
+  const seq2 = h.inbox.send(claudeUserLine(grillText), {
+    text: grillText,
+    actor: 'admin',
+    skills: [{ name: 'grill-me', scope: 'project' }],
+  });
+  writeFileSync(join(h.dir, 'receipts', 'ack.json'), JSON.stringify({ seq: seq2 }));
+  h.stage.updatedAt = '2026-11-20T00:00:00.500Z';
+  const queuedGrill = h.local.session(h.stage);
+  assert.equal(queuedGrill.state, 'running');
+  assert.equal(queuedGrill.pendingInputs.length, 1);
+  assert.equal(queuedGrill.pendingInputs[0].seq, seq2);
+  assert.deepEqual(queuedGrill.pendingInputs[0].skills, [{ name: 'grill-me', scope: 'project' }], 'queued pendingInputs must preserve skills metadata');
+  appendFileSync(h.log, jsonl([
+    {
+      type: 'user',
+      message: {
+        role: 'user',
+        content: '<command-message>grill-me</command-message>\n<command-name>/grill-me</command-name>\n<command-args>现在会话交接能否做成本会话交接？先讨论方案。</command-args>',
+      },
+      isReplay: true,
+    },
+    { type: 'assistant', message: { content: [{ type: 'text', text: '先确认两个问题。\n\n状态：等你回答' }] } },
+    { type: 'result', result: '先确认两个问题。\n\n状态：等你回答', is_error: false, duration_ms: 400 },
+  ]));
+  h.stage.updatedAt = '2026-11-20T00:00:01Z';
+  const afterGrill = h.local.session(h.stage);
+  assert.equal(afterGrill.state, 'question', 'session must leave running state once /grill-me round concludes');
+  assert.equal(afterGrill.pendingInputs.length, 0, '/grill-me input must not remain stuck in pendingInputs');
+  assert.equal(afterGrill.rounds.length, 2);
+  assert.equal(afterGrill.rounds[1].inputs[0].seq, seq2);
+  assert.equal(afterGrill.rounds[1].inputs[0].text, grillText);
+  assert.deepEqual(afterGrill.rounds[1].inputs[0].skills, [{ name: 'grill-me', scope: 'project' }]);
+  assert.deepEqual(afterGrill.rounds.map(({ diff, ...round }) => round), h.full().rounds);
+
+  // Subsequent normal turn settles into review and unlocks canAccept
+  const seq3 = h.inbox.send(claudeUserLine('1A 2A'), { text: '1A 2A', actor: 'admin' });
+  writeFileSync(join(h.dir, 'receipts', 'ack.json'), JSON.stringify({ seq: seq3 }));
+  appendFileSync(h.log, jsonl([
+    claudeUserLine('1A 2A'),
+    { type: 'result', result: '方案已定稿。\n\n状态：完成', is_error: false, duration_ms: 200 },
+  ]));
+  h.stage.updatedAt = '2026-11-20T00:00:02Z';
+  const afterDone = h.local.session(h.stage);
+  assert.equal(afterDone.state, 'review');
+  assert.equal(afterDone.canAccept, true, 'acceptance must not be blocked by earlier /grill-me turn');
+  assert.equal(afterDone.pendingInputs.length, 0);
+
+  // Late inbox entry arriving after XML replay line was already observed triggers needsFullReparse
+  appendFileSync(h.log, jsonl([
+    {
+      type: 'control_request',
+      request_id: 'hook-4',
+      request: { subtype: 'hook_callback', callback_id: 'cockpit-snapshot-prompt', input: { hook_event_name: 'UserPromptSubmit', prompt: '/grill-me 再核对一遍边界' } },
+    },
+    {
+      type: 'user',
+      message: {
+        role: 'user',
+        content: '<command-message>my-plugin:grill-me</command-message>\n<command-name>/my-plugin:grill-me</command-name>\n<command-args>再核对一遍边界</command-args>',
+      },
+      isReplay: true,
+    },
+    { type: 'result', result: '已核对。\n\n状态：完成', is_error: false, duration_ms: 150 },
+  ]));
+  h.stage.updatedAt = '2026-11-20T00:00:03Z';
+  const beforeLateEntry = h.local.session(h.stage);
+  assert.equal(beforeLateEntry.rounds.length, 4);
+  assert.equal(beforeLateEntry.rounds[3].inputs.length, 0);
+
+  const lateText = '  /grill-me   再核对一遍边界  ';
+  const seq4 = h.inbox.send(claudeUserLine(lateText), { text: lateText, actor: 'admin', skills: [{ name: 'grill-me', scope: 'project' }] });
+  writeFileSync(join(h.dir, 'receipts', 'ack.json'), JSON.stringify({ seq: seq4 }));
+  h.stage.updatedAt = '2026-11-20T00:00:04Z';
+  const afterLateEntry = h.local.session(h.stage);
+  assert.equal(afterLateEntry.pendingInputs.length, 0, 'needsFullReparse must reconcile late inbox entry with whitespace against earlier XML/hook replay');
+  assert.equal(afterLateEntry.rounds[3].inputs[0].seq, seq4);
+  assert.equal(afterLateEntry.rounds[3].inputs[0].text, lateText);
+  assert.deepEqual(afterLateEntry.rounds.map(({ diff, ...round }) => round), h.full().rounds);
+});
