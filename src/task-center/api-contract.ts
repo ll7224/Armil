@@ -884,6 +884,7 @@ export const LocalEscapeResultSchema = z.object({ accepted: z.boolean(), pending
 export const SessionSwitchSchema = z.object({ requestId: z.string().uuid(), agentId: z.string().min(1).max(64), note: z.string().trim().max(8000).optional(),
   attachments: z.array(z.string().min(1).max(128)).max(10).optional() }).strict().meta({ id: 'SessionSwitch' });
 export const SessionSwitchResultSchema = z.object({ accepted: z.boolean(), pending: z.boolean() }).meta({ id: 'SessionSwitchResult' });
+export const SessionSwitchCancelSchema = z.object({ cancelled: z.boolean() }).meta({ id: 'SessionSwitchCancel' });
 export const SessionHandoffSchema = z.object({ requestId: z.string().uuid(), agentId: z.string().min(1).max(64), round: z.number().int().min(1), note: z.string().trim().max(8000).optional() }).strict().meta({ id: 'SessionHandoff' });
 export const SessionHandoffResponseSchema = z.object({ created: z.boolean(), workItem: WorkItemDetailSchema }).meta({ id: 'SessionHandoffResponse' });
 export const InterventionSchema = z.object({
@@ -946,6 +947,8 @@ export const SessionSchema = z.object({
     message: z.string().optional(),
   }).optional().describe('agy 会话因空闲或切号已优雅休眠，发送下一条消息时会自动按 sessionId 唤醒'),
   retireAfterTurn: z.boolean().optional().describe('检测到 agy 账号变更，当前轮次结束后将自动回收旧账号常驻进程'),
+  pendingSwitch: z.object({ requestId: z.string(), agentId: z.string(), fromAgentId: z.string().optional(), note: z.string().optional(), requestedAt: z.string() }).optional()
+    .describe('已登记、等这一轮结束后执行的本会话交接'),
   pendingInputs: z.array(SessionInputSchema), approvals: z.array(StageApprovalSchema),
   rounds: z.array(SessionRoundSchema),
   systemEvents: z.array(SessionSystemEventSchema).optional(),
@@ -1210,7 +1213,7 @@ const SCHEMAS = [
   ConnectionDiagnosticsSchema, ConnectionDiagnosticsResultSchema, SetupChangeSchema, SetupSnapshotSchema, RepositoryCheckSchema, RepositoryCheckResultSchema,
   DiscussionMessageSchema, DiscussionSchema, DiscussionPostSchema, ProjectDiscussionMessageSchema, ProjectDiscussionSchema,ProjectPlanSchema,ProjectPlanDecisionSchema,ProjectSuggestionSchema,ProjectInspectionSchema,ProjectSuggestionsDecisionSchema,ProjectReviewsSchema,ProjectSuggestionsSchema,
   WorkItemControlSchema, WorkItemControlsSchema, MissingReleaseReceiptSchema, ReleaseReceiptInputSchema, WorkItemInstructionInputSchema, WorkItemInstructionSchema, WorkItemInstructionDecisionSchema, WorkItemRelationInputSchema, WorkItemRelationSchema, WorkItemRelationDecisionSchema, WorkItemRelationRemoveSchema, PublishAgentOptionsSchema, ErrorSchema, AttachmentSchema, NewWorkItemSchema, WorkItemSchema, StageTaskSchema, WorkItemDetailSchema,
-  ProjectSummarySchema, SnapshotSchema, ProjectUsageSchema, UsageOverviewSchema, ProgressSchema, StageActivitySchema, SessionSchema, SessionRoundSchema, SessionHistoryMetaSchema, SessionHistoryPageSchema, CockpitSchema, InterventionSchema, InterventionSummarySchema, InterventionCorrectionSchema, SessionEscapeSchema, LocalEscapeResultSchema, SessionSwitchSchema, SessionSwitchResultSchema, SessionHandoffSourceSchema, SessionHandoffSchema, SessionHandoffResponseSchema, LocalDiffFileSchema, LocalRoundDiffSchema, LocalDiffResponseSchema, WorktreeFileSchema, PoliciesSchema, PolicyActionSchema, StageLogSchema, TokenSchema,
+  ProjectSummarySchema, SnapshotSchema, ProjectUsageSchema, UsageOverviewSchema, ProgressSchema, StageActivitySchema, SessionSchema, SessionRoundSchema, SessionHistoryMetaSchema, SessionHistoryPageSchema, CockpitSchema, InterventionSchema, InterventionSummarySchema, InterventionCorrectionSchema, SessionEscapeSchema, LocalEscapeResultSchema, SessionSwitchSchema, SessionSwitchResultSchema, SessionSwitchCancelSchema, SessionHandoffSourceSchema, SessionHandoffSchema, SessionHandoffResponseSchema, LocalDiffFileSchema, LocalRoundDiffSchema, LocalDiffResponseSchema, WorktreeFileSchema, PoliciesSchema, PolicyActionSchema, StageLogSchema, TokenSchema,
   EscalationSchema, NetworkDenialSchema, EscalationDecisionSchema, GateApprovalSchema, GateDecisionSchema,
   ProductArtifactSchema, ClarificationAnswerSchema, CandidateScoreSchema, IssueCandidateSchema, CandidateDecisionSchema,
   IntakeStateSchema, IntakeReportSchema, ThresholdConfirmSchema, DiffSummarySchema, CleanupTaskSchema,
@@ -1294,7 +1297,10 @@ export function buildOpenApiDocument(version: string): Record<string, unknown> {
         responses: { 202: { description: '交出完成或已排队，返回 worktree、sessionId 与对应 Agent 的 resume 命令', ...json('LocalEscapeResult') }, ...errors, 409: { description: '不能安全交出或执行尝试已变化', ...json('Error') } } } },
       '/api/v1/stages/{id}/switch': { post: { summary: '在本会话里把驾驶舱会话交给另一个 Agent：这一轮结束后停止当前 Agent，同一 worktree 上由目标 Agent 接着（接回它自己以前的会话或开新会话），沿用权限档位',
         parameters: [{ name: 'id', in: 'path', required: true, schema: { type: 'string' } }, stageAttempt], requestBody: { required: true, ...json('SessionSwitch') },
-        responses: { 202: { description: '已登记；pending 为 true 表示这一轮还在跑，结束后交接', ...json('SessionSwitchResult') }, ...errors, 409: { description: '不能交接或执行尝试已变化', ...json('Error') } } } },
+        responses: { 202: { description: '已登记；pending 为 true 表示这一轮还在跑，结束后交接', ...json('SessionSwitchResult') }, ...errors, 409: { description: '不能交接或执行尝试已变化', ...json('Error') } } },
+        delete: { summary: '取消还没执行的本会话交接；已经开始停当前 Agent 时不能取消',
+          parameters: [{ name: 'id', in: 'path', required: true, schema: { type: 'string' } }, stageAttempt, { name: 'requestId', in: 'query', required: false, schema: { type: 'string' } }],
+          responses: { 200: { description: '是否取消了一条登记', ...json('SessionSwitchCancel') }, ...errors, 409: { description: '已经在交接或执行尝试已变化', ...json('Error') } } } },
       '/api/v1/stages/{id}/accept': { post: { summary: '验收驾驶舱会话最后一个已完成轮次，关闭输入并结束工作项',
         parameters: [{ name: 'id', in: 'path', required: true, schema: { type: 'string' } }, stageAttempt],
         responses: { 202: { description: '已提交验收，等待 CLI 退出' }, ...errors, 409: { description: '轮次仍在运行、未声明完成、或执行尝试已变化', ...json('Error') } } } },

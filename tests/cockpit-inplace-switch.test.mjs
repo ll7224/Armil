@@ -52,8 +52,8 @@ async function harness(t) {
     for (const stage of store.listStageTasks(item.id)) await local.ensureStopped(stage).catch(() => {});
     server.closeAllConnections(); await new Promise(resolve => server.close(resolve)); db.close(); rmSync(root, { recursive: true, force: true, maxRetries: 3 });
   });
-  const request = async (path, body) => {
-    const response = await fetch(`http://127.0.0.1:${server.address().port}/api/v1${path}`, { method: body ? 'POST' : 'GET', headers: { authorization: `Bearer ${token}`, 'content-type': 'application/json' }, ...(body ? { body: JSON.stringify(body) } : {}) });
+  const request = async (path, body, method = body ? 'POST' : 'GET') => {
+    const response = await fetch(`http://127.0.0.1:${server.address().port}/api/v1${path}`, { method, headers: { authorization: `Bearer ${token}`, 'content-type': 'application/json' }, ...(body ? { body: JSON.stringify(body) } : {}) });
     return { status: response.status, body: await response.json() };
   };
   const stage = () => store.getStageTask(stageId); const session = () => local.session(stage());
@@ -133,6 +133,29 @@ test('switch requests are validated and idempotent per request id', async t => {
   assert.equal(view.permissionMode, 'default', 'agy keeps the session permission mode instead of its own default');
   assert.equal(view.rounds.filter(round => round.agent?.id === 'claude').length, 2, 'the running round finished before the switch');
   assert.equal(h.store.listInterventions({ workItemId: h.item.id }).filter(item => item.subtype === 'inplace_handoff').length, 1);
+});
+
+test('a queued switch shows up in the session view and can be cancelled before the round ends', async t => {
+  const h = await harness(t);
+  await h.settled(1);
+  await h.local.sendInput(h.stage(), '慢慢做这一步', 'admin');
+  const requestId = randomUUID();
+  const queued = await h.request(`/stages/${h.stageId}/switch?attempt=1`, { requestId, agentId: 'codex', note: '换 Codex 来' });
+  assert.equal(queued.status, 202, JSON.stringify(queued.body));
+  if (queued.body.pending) {
+    const view = h.session(); SessionSchema.parse(view);
+    assert.deepEqual({ ...view.pendingSwitch, requestedAt: 'x' }, { requestId, agentId: 'codex', fromAgentId: 'claude', note: '换 Codex 来', requestedAt: 'x' });
+  }
+  const cancelled = await h.request(`/stages/${h.stageId}/switch?attempt=1&requestId=${requestId}`, undefined, 'DELETE');
+  // 假 CLI 很快：这一轮可能在取消前就结束并已交接，那时取消被拒（409），否则必须成功
+  if (cancelled.status === 409) { assert.match(cancelled.body.error, /已经在交接|执行尝试已变化/); return; }
+  assert.equal(cancelled.status, 200, JSON.stringify(cancelled.body));
+  assert.equal(h.session().pendingSwitch, undefined);
+  await until(() => h.session().rounds.length === 2 && h.session().canAccept, 'second claude round');
+  await new Promise(resolve => setTimeout(resolve, 200));
+  assert.equal(h.stage().attempts, 1, 'a cancelled switch never happens');
+  assert.equal(h.store.getWorkItem(h.item.id).requestedAgents.develop, 'claude');
+  assert.equal((await h.request(`/stages/${h.stageId}/switch?attempt=1`, undefined, 'DELETE')).body.cancelled, false);
 });
 
 test('a core restart between stopping the old agent and the scheduler switching still completes the switch', async t => {

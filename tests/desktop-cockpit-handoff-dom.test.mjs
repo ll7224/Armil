@@ -40,18 +40,19 @@ test('handoff menu preserves the note on retry, reuses its request id and links 
   const root = document.querySelector('#app'); app = new CockpitApp(new CoreClient('http://handoff-component.invalid', 'component-test'), root, () => {}, () => {}, snapshot);
   await app.start(); app.focusTask(source.workItem.id);
   const until = async check => { const end = Date.now() + 2500; while (!check()) { if (Date.now() > end) throw new Error('Handoff DOM timed out'); await new Promise(resolve => setTimeout(resolve, 5)); } };
+  // 另开会话（CK-09）收进交接菜单底部；补充说明取输入框里的内容
+  await until(() => root.querySelector('[data-session-switch] summary'));
+  root.querySelector('[data-session-switch] summary').click();
   await until(() => root.querySelector('[data-session-handoff-agent="codex"]')?.disabled === false);
   assert.equal(root.querySelector('[data-session-handoff-agent="claude"]'), null);
   assert.ok(root.querySelector('[data-session-handoff-agent="agy"]'));
-  root.querySelector('[data-session-handoff] summary').click();
-  const compose = root.querySelector('[name="input"]'); compose.value = '保留原会话草稿'; compose.dispatchEvent(new dom.window.Event('input', { bubbles: true }));
-  const note = root.querySelector('[data-session-handoff-note]'); note.value = '请独立复核'; note.dispatchEvent(new dom.window.Event('input', { bubbles: true }));
-  note.dispatchEvent(new dom.window.KeyboardEvent('keydown', { key: 'Enter', metaKey: true, bubbles: true, cancelable: true }));
-  assert.equal(sentInputs, 0, 'the note shortcut never submits the source compose form');
+  const editor = root.querySelector('[data-composer-editor="session"]');
+  editor.textContent = '请独立复核'; editor.dispatchEvent(new dom.window.Event('input', { bubbles: true }));
   root.querySelector('[data-session-handoff-agent="codex"]').click();
   await until(() => requests.length === 1 && root.querySelector('[data-session-handoff-agent="codex"]')?.disabled === false);
+  assert.equal(sentInputs, 0, 'the note is not sent to the source session');
   assert.equal(requests[0].body.note, '请独立复核'); assert.equal(requests[0].body.round, 1); assert.equal(requests[0].query, 'attempt=1');
-  assert.equal(root.querySelector('[data-session-handoff-note]').value, '请独立复核');
+  assert.equal(root.querySelector('[data-composer-editor="session"]').textContent, '请独立复核', 'a failed handoff keeps the note in the composer');
   root.querySelector('[data-session-handoff-agent="codex"]').click();
   await until(() => root.querySelector('[data-session-source]'));
   assert.equal(requests[1].body.requestId, requests[0].body.requestId);
@@ -59,9 +60,10 @@ test('handoff menu preserves the note on retry, reuses its request id and links 
   assert.match(root.querySelector('.session-origin').textContent, /第 1 轮/);
   root.querySelector('[data-session-source]').click();
   assert.match(root.querySelector('h1').textContent, /源任务/);
-  assert.equal(root.querySelector('[name="input"]').value, '保留原会话草稿');
+  assert.equal(root.querySelector('[name="input"]').value, '', 'the note became the handoff instruction and left the source draft');
   source.session.state = 'running'; source.session.handoffReady = { available: false, reason: '请等当前轮结束' };
   await app.refresh();
+  root.querySelector('[data-session-switch] summary').click();
   assert.equal(root.querySelector('[data-session-handoff-agent="codex"]').disabled, true);
-  assert.match(root.querySelector('[data-session-handoff]').textContent, /请等当前轮结束/);
+  assert.match(root.querySelector('[data-session-switch]').textContent, /请等当前轮结束/);
 });

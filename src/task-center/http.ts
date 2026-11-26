@@ -1167,6 +1167,14 @@ export function createTaskCenterHandler(deps: TaskCenterApiDeps): RequestListene
       return send(res, 202, result);
     }
     const sessionSwitch = /^\/api\/v1\/stages\/([^/]+)\/switch$/.exec(path);
+    if (sessionSwitch && method === 'DELETE') {
+      const stage = store.getStageTask(decodeURIComponent(sessionSwitch[1]));
+      if (!stage) throw new HttpError(404, '阶段不存在');
+      if (!deps.cockpit || store.getWorkItem(stage.workItemId)?.template !== 'session') throw new HttpError(409, '仅本机驾驶舱会话可以在本会话里交接');
+      if (String(stage.attempts) !== url.searchParams.get('attempt')) throw new HttpError(409, '执行尝试已变化，请刷新后操作');
+      try { return send(res, 200, { cancelled: deps.cockpit.executor.cancelSwitch(stage, url.searchParams.get('requestId') ?? undefined) }); }
+      catch (error) { throw new HttpError(409, (error as Error).message); }
+    }
     if (sessionSwitch && method === 'POST') {
       const stage = store.getStageTask(decodeURIComponent(sessionSwitch[1]));
       if (!stage) throw new HttpError(404, '阶段不存在');

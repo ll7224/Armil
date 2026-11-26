@@ -181,8 +181,18 @@
 .cockpit-new form { display: grid; gap: 10px; }
 
 /* 统一命令输入框（新建与会话回复共用） */
-.cockpit-composer { display: flex; flex-direction: column; border: 1px solid var(--grid-strong); border-radius: 6px; background: var(--field); transition: border-color 150ms var(--ease), box-shadow 150ms var(--ease); }
-.cockpit-composer:focus-within { border-color: var(--run); box-shadow: 0 0 0 3px var(--run-soft); }
+/* 本会话交接改版：去掉描边与分隔线、圆角 18px，聚焦时阴影加深；暗色下输入框比页面亮一档；交接用淡紫色 */
+:root { --composer: var(--field); --composer-shadow: 0 1px 2px rgba(6, 10, 12, 0.06), 0 4px 16px rgba(6, 10, 12, 0.07); --composer-shadow-focus: 0 1px 3px rgba(6, 10, 12, 0.08), 0 8px 28px rgba(6, 10, 12, 0.13);
+  --handoff: #6d4fd8; --handoff-soft: rgba(109, 79, 216, 0.09); --handoff-line: rgba(109, 79, 216, 0.28); }
+:root[data-theme="dark"] { --composer: #1c1e22; --composer-shadow: 0 1px 2px rgba(0, 0, 0, 0.4), 0 4px 18px rgba(0, 0, 0, 0.35); --composer-shadow-focus: 0 1px 3px rgba(0, 0, 0, 0.5), 0 10px 30px rgba(0, 0, 0, 0.55);
+  --handoff: #a58bff; --handoff-soft: rgba(165, 139, 255, 0.12); --handoff-line: rgba(165, 139, 255, 0.32); }
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]) { --composer: #1c1e22; --composer-shadow: 0 1px 2px rgba(0, 0, 0, 0.4), 0 4px 18px rgba(0, 0, 0, 0.35); --composer-shadow-focus: 0 1px 3px rgba(0, 0, 0, 0.5), 0 10px 30px rgba(0, 0, 0, 0.55);
+    --handoff: #a58bff; --handoff-soft: rgba(165, 139, 255, 0.12); --handoff-line: rgba(165, 139, 255, 0.32); }
+}
+.cockpit-composer { display: flex; flex-direction: column; border: 0; border-radius: 18px; background: var(--composer); box-shadow: var(--composer-shadow); transition: box-shadow 150ms var(--ease); }
+.cockpit-composer:focus-within { box-shadow: var(--composer-shadow-focus); }
+.cockpit-composer .cockpit-ghost-select, .cockpit-composer .cockpit-attach-btn { border-radius: 999px; }
 .composer-editor-wrap { position: relative; min-width: 0; }
 .composer-value-mirror { position: absolute; width: 1px; height: 1px; padding: 0; margin: -1px; overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap; border: 0; opacity: 0; pointer-events: none; }
 .composer-editor { display: block; position: relative; width: 100%; border: 0; background: transparent; color: var(--ink); font: inherit; font-weight: 400; line-height: 1.6; padding: 15px 17px 10px; min-height: 118px; max-height: 360px; overflow-y: auto; outline: none; white-space: pre-wrap; overflow-wrap: anywhere; word-break: break-word; caret-color: var(--run); cursor: text; }
@@ -195,7 +205,7 @@
 .cockpit-composer textarea:not(.composer-value-mirror):focus-visible { outline: none; }
 .cockpit-composer textarea:not(.composer-value-mirror)::placeholder { color: var(--ink-3); opacity: 1; }
 .cockpit-composer-reply textarea:not(.composer-value-mirror) { min-height: 62px; max-height: 220px; padding: 11px 14px 8px; }
-.cockpit-composer-bar { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 6px 10px; padding: 7px 10px 7px 8px; border-top: 1px solid var(--grid); }
+.cockpit-composer-bar { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 6px 10px; padding: 4px 10px 9px 9px; }
 .cockpit-composer-controls { display: inline-flex; flex-wrap: wrap; align-items: center; gap: 2px; min-width: 0; }
 .cockpit-ghost-select { position: relative; display: inline-flex; align-items: center; height: 30px; border: 1px solid transparent; border-radius: 6px; background: transparent; color: var(--ink-2); font-size: 12px; transition: border-color 140ms var(--ease), background-color 140ms var(--ease), color 140ms var(--ease); }
 .cockpit-ghost-select:hover { background: var(--sunk); color: var(--ink); }
@@ -349,8 +359,18 @@
 .cockpit-custom-model-btn:hover { background: var(--sunk); color: var(--ink); }
 .session-model-error { color: var(--stop); font-size: 12px; font-weight: 600; }
 .cockpit-composer-submit { display: inline-flex; flex-wrap: wrap; align-items: center; justify-content: flex-end; gap: 2px; margin-left: auto; }
-.cockpit-composer-submit .cockpit-send-btn { margin-left: 6px; }
-.cockpit-send-btn { height: 32px; padding: 0 15px; border-radius: 5px; font-weight: 600; }
+.cockpit-composer-submit .composer-round-btn { margin-left: 6px; }
+/* 圆形按钮：发送 / 追加 / 打断 / 交接合一，只用图标 */
+.composer-round-btn { position: relative; display: inline-grid; place-items: center; width: 32px; height: 32px; padding: 0; border: 0; border-radius: 50%; background: var(--ink); color: var(--paper); cursor: pointer; transition: background-color 140ms var(--ease), opacity 140ms var(--ease); }
+.composer-round-btn:hover:not(:disabled) { opacity: 0.86; }
+.composer-round-btn:focus-visible { outline: 2px solid var(--run); outline-offset: 2px; }
+.composer-round-btn:disabled { background: var(--sunk); color: var(--ink-3); cursor: not-allowed; }
+.composer-round-btn[data-mode="switch"], .composer-round-btn[data-mode="switch-queued"] { background: var(--handoff); color: #fff; }
+.composer-round-btn[data-mode="interrupt"]::after, .composer-round-btn[data-mode="switch-queued"]::after { content: ''; position: absolute; inset: -4px; border: 2px solid transparent; border-top-color: currentColor; border-radius: 50%; opacity: 0.55; animation: composer-round-spin 1s linear infinite; }
+.composer-round-btn[data-mode="interrupt"]::after { border-top-color: var(--ink); }
+.composer-round-btn[data-mode="switch-queued"]::after { border-top-color: var(--handoff); }
+@keyframes composer-round-spin { to { transform: rotate(360deg); } }
+@media (prefers-reduced-motion: reduce) { .composer-round-btn::after { animation: none; } }
 .cockpit-local-note { margin-top: 14px; color: var(--ink-3); font-size: 12px; line-height: 1.5; }
 
 /* 会话阅读区、极简两行头部与统一按钮行 */
@@ -363,10 +383,8 @@
 .session-head-actions .btn-line, .session-head-actions .btn-grease { height: 30px; padding: 0 12px; font-size: 12px; border-radius: 5px; }
 .session-escape-options { display: inline-flex; flex-wrap: wrap; align-items: center; gap: 6px; justify-content: flex-end; }
 .session-actions { display: inline-flex; flex-wrap: wrap; align-items: center; justify-content: flex-end; gap: 6px; margin-left: auto; }
-.session-actions > [data-session-context],
-.session-actions > [data-session-handoff] { display: inline-flex; align-items: center; }
-.session-actions > [data-session-context][hidden],
-.session-actions > [data-session-handoff][hidden] { display: none; }
+.session-actions > [data-session-context] { display: inline-flex; align-items: center; }
+.session-actions > [data-session-context][hidden], .cockpit-session-compose-controls[hidden] { display: none; }
 .cockpit-session-compose-controls { gap: 2px; }
 .cockpit-session-compose-controls:empty { display: none; }
 .cockpit-context-anchor { position: relative; display: inline-flex; align-items: center; }
@@ -464,7 +482,7 @@
 .session-intervention select { height: 24px; padding: 0 6px; border: 1px solid var(--grid-strong); border-radius: 4px; background: var(--field); color: var(--ink-2); font-size: 12px; }
 .session-markdown table { border-collapse: collapse; display: block; max-width: 100%; overflow-x: auto; }
 .session-markdown th, .session-markdown td { text-align: left; border-bottom: 1px solid var(--grid-strong); padding: 7px 12px 7px 0; }
-.session-compose-wrap { border-top: 1px solid var(--grid); padding: 12px 24px 16px; background: var(--paper); }
+.session-compose-wrap { padding: 12px 24px 16px; background: var(--paper); }
 .session-compose-wrap form, .session-compose-wrap > div { max-width: 920px; margin: 0 auto; }
 .session-compose-actions { margin-top: 0; }
 .session-compose-wrap .watch-approval { margin-bottom: 12px; border-radius: 4px; }
@@ -473,14 +491,47 @@
 .session-origin { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; padding-bottom: 12px; margin-bottom: 12px; border-bottom: 1px solid var(--grid); }
 .session-origin button { padding-left: 0; text-decoration: underline; text-underline-offset: 3px; }
 .session-origin-missing { color: var(--ink-3); font-size: 12px; }
-.session-handoff { position: relative; display: inline-flex; align-items: center; }
-.session-handoff > summary { display: inline-flex; align-items: center; justify-content: center; height: 32px; padding: 0 12px; border-radius: 5px; list-style: none; cursor: pointer; white-space: nowrap; }
-.session-handoff > summary::-webkit-details-marker { display: none; }
-.session-handoff-menu { position: absolute; z-index: 5; right: 0; bottom: calc(100% + 10px); width: 340px; max-width: calc(100vw - 48px); padding: 16px; border: 1px solid var(--grid-strong); border-radius: 6px; background: var(--panel); box-shadow: 0 -8px 24px var(--scrim); }
-.session-handoff-menu p { margin-top: 0; }
-.session-handoff-menu label { display: block; margin-bottom: 6px; }
-.session-handoff-menu textarea { width: 100%; min-height: 64px; padding: 8px 10px; border: 1px solid var(--grid-strong); border-radius: 4px; background: var(--field); color: var(--ink); resize: vertical; }
-.session-handoff-targets { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin-top: 12px; }
+/* 本会话交接：输入框左侧入口「(头像) Claude 在做 │ ⇄ 交接」与菜单 */
+.session-switch-slot { display: inline-flex; align-items: center; min-width: 0; margin-left: 2px; }
+.session-switch { position: relative; display: inline-flex; }
+.session-switch-chip { display: inline-flex; align-items: center; gap: 6px; height: 30px; padding: 0 10px 0 6px; border-radius: 999px; color: var(--ink-2); font-size: 12px; white-space: nowrap; list-style: none; cursor: pointer; transition: background-color 140ms var(--ease), color 140ms var(--ease); }
+.session-switch-chip::-webkit-details-marker { display: none; }
+.session-switch > .session-switch-chip:hover, .session-switch[open] > .session-switch-chip { background: var(--sunk); color: var(--ink); }
+.session-switch > .session-switch-chip:focus-visible { outline: 2px solid var(--run); outline-offset: 1px; }
+.session-switch-chip.is-static { cursor: default; }
+.session-switch-avatar { display: inline-grid; place-items: center; width: 18px; height: 18px; flex: none; }
+.session-switch-avatar svg { width: 16px; height: 16px; }
+.session-switch-who { font-weight: 600; color: var(--ink); }
+.session-switch-sep { width: 1px; height: 14px; background: var(--grid-strong); }
+.session-switch-arrow { color: var(--ink-3); }
+.session-switch-action { color: var(--handoff); font-weight: 600; }
+.session-switch-menu { position: absolute; z-index: 6; left: 0; bottom: calc(100% + 10px); width: 320px; max-width: calc(100vw - 48px); padding: 8px; border-radius: 14px; background: var(--composer); box-shadow: 0 12px 36px var(--scrim); }
+.session-switch-title, .session-switch-subtitle { padding: 6px 8px 4px; color: var(--ink-3); font-size: 12px; font-weight: 600; }
+.session-switch-row { display: grid; grid-template-columns: 18px 1fr; align-items: center; column-gap: 9px; width: 100%; padding: 7px 8px; border: 0; border-radius: 9px; background: transparent; color: var(--ink); font-size: 13px; text-align: left; }
+.session-switch-row small { grid-column: 2; color: var(--ink-3); font-size: 12px; }
+.session-switch-row .session-switch-avatar { grid-row: span 2; }
+button.session-switch-row { cursor: pointer; }
+button.session-switch-row:hover, button.session-switch-row:focus-visible { background: var(--handoff-soft); outline: none; }
+button.session-switch-row[aria-checked="true"] { background: var(--handoff-soft); box-shadow: inset 0 0 0 1px var(--handoff-line); }
+.session-switch-row.is-current { opacity: 0.7; }
+.session-switch-name { font-weight: 600; }
+.session-switch-fork { margin-top: 6px; padding-top: 6px; box-shadow: inset 0 1px 0 var(--grid); }
+.session-switch-fork .setup-note { margin: 0 8px 6px; font-size: 12px; }
+.session-switch-fork-targets { display: flex; flex-wrap: wrap; gap: 4px; padding: 0 4px 4px; }
+.session-switch-fork-targets .btn-ghost { height: 28px; padding: 0 12px; border-radius: 999px; background: var(--sunk); color: var(--ink); font-size: 12px; font-weight: 600; }
+.session-switch-fork-targets .btn-ghost:hover:not(:disabled) { background: var(--grid-strong); }
+.session-switch-fork-targets .btn-ghost:disabled { opacity: 0.5; }
+/* 选好目标后输入框顶部的交接条（Esc / 取消） */
+.composer-switch-strip { display: flex; align-items: center; gap: 8px; margin: 8px 8px 0; padding: 7px 8px 7px 12px; border-radius: 12px; background: var(--handoff-soft); color: var(--ink-2); font-size: 12.5px; }
+.composer-switch-strip[hidden] { display: none; }
+.composer-switch-strip strong { color: var(--handoff); }
+.composer-switch-strip > span:nth-child(2) { flex: 1; min-width: 0; }
+.composer-switch-icon { color: var(--handoff); font-weight: 700; }
+.composer-switch-strip .btn-ghost { height: 26px; padding: 0 10px; border-radius: 999px; font-size: 12px; }
+/* 时间线上的交接分隔 */
+.session-handoff-divider { display: flex; align-items: center; gap: 12px; max-width: 920px; margin: 28px auto 20px; color: var(--handoff); font-size: 12px; font-weight: 600; }
+.session-handoff-divider::before, .session-handoff-divider::after { content: ''; flex: 1; height: 1px; background: var(--handoff-line); }
+.session-handoff-divider > span { max-width: 75%; overflow-wrap: anywhere; text-align: center; }
 .session-diff { position: absolute; z-index: 4; inset: 0 0 0 auto; display: flex; flex-direction: column; width: min(760px, 100%); padding: 20px 24px; overflow: hidden; border-left: 1px solid var(--grid-strong); background: var(--paper); box-shadow: -10px 0 28px var(--scrim); }
 .session-diff[hidden] { display: none; }
 .session-diff-head { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding-bottom: 14px; border-bottom: 1px solid var(--grid); }

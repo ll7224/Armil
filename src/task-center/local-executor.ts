@@ -367,6 +367,8 @@ interface LocalCockpitSession {
   resume?: { available: boolean; reason?: string };
   hibernated?: { at: string; reason: LocalParkReason; message?: string };
   retireAfterTurn?: boolean;
+  /** 已登记、还没执行的本会话交接：这一轮结束后交给 agentId */
+  pendingSwitch?: { requestId: string; agentId: string; fromAgentId?: string; note?: string; requestedAt: string };
   approvals: ApprovalView[];
 }
 export interface LocalRoundDiffSummary { attempt: number; round: number; base: string; head: string; tree?: string; files: LocalDiffFile[]; recordedAt: string; error?: string }
@@ -1619,6 +1621,11 @@ export class LocalStageExecutor implements StageExecutor {
         },
       } : {}),
       ...(stage.status === 'claimed' && record?.retireAfterTurn ? { retireAfterTurn: true } : {}),
+      ...(() => {
+        const pending = stage.status === 'claimed' && record && !record.switchedAt ? readJson<SessionSwitch>(join(record.controlDir, 'switch-request.json')) : undefined;
+        return pending ? { pendingSwitch: { requestId: pending.requestId, agentId: pending.agentId, requestedAt: pending.requestedAt,
+          ...(pending.fromAgentId ? { fromAgentId: pending.fromAgentId } : {}), ...(pending.note ? { note: pending.note } : {}) } } : {};
+      })(),
       permissionMode: coerceStoredPermissionMode(record ? record.permissionMode ?? agyState?.permissionMode ?? initialPermissionMode : initialPermissionMode),
       ...(() => {
         const engine = record?.engine ?? 'claude-code';
@@ -1765,7 +1772,7 @@ export class LocalStageExecutor implements StageExecutor {
       const log = stageLogPath(this.options.dataDir, stage.id, attempt);
       const paths = [join(dir, 'local.json'), log, `${log}.gz`, join(dir, 'round-snapshots.json'),
         join(dir, 'agy.json'), join(dir, 'codex.json'), join(dir, 'receipts', 'state.json'), join(dir, 'receipts', 'ack.json'),
-        join(dir, 'inbox'), join(dir, 'approvals'), join(dir, 'handoff-request.json'), join(dir, 'pending-wakeup.json'), join(dir, 'retire-request.json')];
+        join(dir, 'inbox'), join(dir, 'approvals'), join(dir, 'handoff-request.json'), join(dir, 'pending-wakeup.json'), join(dir, 'retire-request.json'), join(dir, 'switch-request.json')];
       const rollout = record.engine === 'codex' ? this.codexRolloutPath(record) : undefined;
       if (rollout) paths.push(rollout);
       if (record.engine === 'agy') {
@@ -2132,6 +2139,22 @@ export class LocalStageExecutor implements StageExecutor {
     if (view.approvals.some(approval => approval.status === 'pending')) throw new Error('有工具调用在等你审批，请先处理再交接');
     writeJson(path, { ...request, ...(record.agentId ?? stage.agentId ? { fromAgentId: record.agentId ?? stage.agentId } : {}) });
     return { pending: view.state === 'running' || view.pendingInputs.length > 0 };
+  }
+
+  /**
+   * 取消还没执行的本会话交接（S2）：跟随循环已经停进程（记了 switchedAt）后不能再取消。
+   * @returns 是否取消了一条登记；本来就没有时为 false
+   */
+  cancelSwitch(stage: StageTask, requestId?: string): boolean {
+    const record = this.record(stage);
+    if (record?.switchedAt) throw new Error('已经在交接，不能取消');
+    const path = join(this.dir(stage), 'switch-request.json');
+    const pending = readJson<SessionSwitch>(path);
+    if (!pending) return false;
+    if (requestId && pending.requestId !== requestId) throw new Error('交接请求已变化，请刷新后重试');
+    unlinkSync(path);
+    this.sessionCache.delete(stage.id);
+    return true;
   }
 
   /** 沿尝试链往前找某个 Agent 最近一次的原生会话（会话记录还在才算），交回以前做过的 Agent 时接回它（2A） */

@@ -113,7 +113,13 @@ export interface SessionStep {
   kind: 'text' | 'read' | 'search' | 'edit' | 'command' | 'other'; id: string; name: string;
   text?: string; input?: Record<string, unknown>; output?: string; status?: 'running' | 'ok' | 'failed';
 }
-export interface SessionRound { number: number; inputs: SessionInput[]; steps: SessionStep[]; state: SessionState; conclusion?: string; durationMs?: number; thinkingTokens?: number; source?: 'terminal'; diff?: { attempt: number; index: number; files: number; additions: number; deletions: number; error?: string }; intervention?: { id: number; category: InterventionCategory; subtype: string; reason?: string } }
+export interface SessionRound { number: number; inputs: SessionInput[]; steps: SessionStep[]; state: SessionState; conclusion?: string; durationMs?: number; thinkingTokens?: number; source?: 'terminal'; diff?: { attempt: number; index: number; files: number; additions: number; deletions: number; error?: string }; intervention?: { id: number; category: InterventionCategory; subtype: string; reason?: string };
+  /** 这一轮实际说话的 Agent（本会话交接后同一会话里会有多个） */
+  agent?: { id: string; engine: string };
+  /** 本会话交接后目标 Agent 的第一轮：在它上方画交接分隔 */
+  handoff?: SessionRoundHandoff }
+/** 交接分隔：谁交给谁、你的交接要求，以及是否接回了目标 Agent 以前的会话 */
+export interface SessionRoundHandoff { fromAgentId?: string; toAgentId: string; fromAttempt: number; note?: string; at: string; resumedNative?: boolean }
 export type SessionModelOptionSource = 'default' | 'config' | 'cli' | 'builtin';
 export interface SessionModelOption {
   value: string;
@@ -221,6 +227,8 @@ export interface Session {
   resume?: { available: boolean; reason?: string };
   hibernated?: { at: string; reason: 'idle' | 'account_changed' | 'manual'; message?: string };
   retireAfterTurn?: boolean;
+  /** 已登记、等这一轮结束后执行的本会话交接 */
+  pendingSwitch?: { requestId: string; agentId: string; fromAgentId?: string; note?: string; requestedAt: string };
 }
 export interface CockpitItem { workItem: WorkItem; stage: StageTask; session: Session }
 export interface SessionArchiveResult { workItem: WorkItem; changed: boolean }
