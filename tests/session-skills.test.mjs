@@ -432,6 +432,8 @@ test('cockpit skills & slash HTTP API serves inventory, content sandbox, toggle,
   const commandCalls = [];
   let simulateBusy = false;
   const fakeExecutor = {
+    // 驾驶舱 HTTP 层每次发消息 / 命令前都会问会话是否休眠（#230）；这里的会话都在运行
+    isParked: () => false,
     session: () => ({
       stageId: claimedStage.id,
       attempt: claimedStage.attempts,
@@ -759,6 +761,7 @@ test('review regressions: agy /compact isolation, Claude multi-command pairing, 
     projects: [project],
     cockpit: {
       executor: {
+        isParked: () => false,
         session: () => ({
           stageId: claimedStage.id,
           attempt: claimedStage.attempts,

@@ -2082,8 +2082,10 @@ export class CockpitApp {
 
   /** 输入框里有没有要发出的内容（文字或已上传的附件） */
   private composerHasContent(): boolean {
+    // 编辑器与它的隐藏 textarea 平时同步；提交时两者都认，这里也一样（textarea 可能被程序直接赋值）
     const editor = this.root.querySelector<HTMLElement>('[data-composer-editor="session"]');
-    const text = editor ? readComposerValue(editor) : this.root.querySelector<HTMLTextAreaElement>('[data-session-compose] textarea')?.value ?? '';
+    const mirror = this.root.querySelector<HTMLTextAreaElement>('[data-session-compose] textarea');
+    const text = `${editor ? readComposerValue(editor) : ''}${mirror?.value ?? ''}`;
     return Boolean(text.trim()) || Boolean(this.selected && this.attachments.ids(this.selected).length);
   }
 

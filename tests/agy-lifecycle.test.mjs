@@ -593,13 +593,18 @@ test('cockpit DOM keeps composer enabled with calm status for hibernated session
 
   assert.equal(document.querySelector('.session-recovery'), null, 'no alarming interrupted recovery banner for parked session');
   assert.equal(document.querySelector('[name="input"]').disabled, false, 'reply composer remains enabled while parked');
-  assert.equal(document.querySelector('[data-session-compose] button[type="submit"]').disabled, false);
+  // 圆形按钮（#236）没内容时是灰色禁用；休眠不能把它锁住，写了字就能发
+  const primary = document.querySelector('[data-session-primary]');
+  assert.equal(primary.dataset.replyDisabled, 'false', 'parking never locks the send button');
+  assert.equal(primary.dataset.mode, 'idle');
   assert.ok(document.querySelector('[data-session-accept]'), 'accept button stays available while parked');
   assert.match(document.querySelector('[data-session-compose-hints]').textContent, /已随 agy 切号回收旧账号进程/);
 
   const compose = document.querySelector('[name="input"]');
   compose.value = '继续下一步';
   compose.dispatchEvent(new dom.window.Event('input', { bubbles: true }));
+  assert.equal(primary.dataset.mode, 'send');
+  assert.equal(primary.disabled, false, 'typing enables sending to wake the parked session');
   document.querySelector('[data-session-compose]').dispatchEvent(new dom.window.Event('submit', { bubbles: true, cancelable: true }));
   await until(() => requests.some(r => r.path === '/api/v1/stages/s-parked/input'));
   assert.equal(requests[0].input.body, '继续下一步');

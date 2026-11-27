@@ -290,7 +290,8 @@ export class TaskScheduler {
       this.store.controlWorkItem(workItemId, action, input, actor, route);
       shouldFill = action === 'resume' || action === 'retry';
     } finally { this.controls.delete(workItemId); }
-    if (shouldFill && !this.stopping) this.fill();
+    // 立即补位让唤醒 / 重试不用等下一轮轮询；调度器还没 start() 时（测试、一次性排空）不擅自认领执行
+    if (shouldFill && this.timer !== undefined && !this.stopping) this.fill();
   }
 
   /**

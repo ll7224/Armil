@@ -93,6 +93,29 @@ test('the desktop app never writes the admin token outside the keychain module',
   assert.doesNotMatch(notifications, /admin token|Bearer|save_token|load_token/);
 });
 
+test('recent slash commands and models persist through the credentials preference store, and tolerate missing or broken storage', async () => {
+  const { loadRecentModels, loadRecentSlashKeys, recordRecentModel, recordRecentSlashKey } = await import('../desktop/src/slash.ts');
+  const original = Object.getOwnPropertyDescriptor(globalThis, 'localStorage');
+  const data = new Map();
+  Object.defineProperty(globalThis, 'localStorage', { configurable: true, value: { getItem: key => data.get(key) ?? null, setItem: (key, value) => data.set(key, String(value)) } });
+  try {
+    recordRecentSlashKey('claude-code', 'cmd:compact'); recordRecentSlashKey('claude-code', 'skill:grill-me'); recordRecentSlashKey('claude-code', 'cmd:compact');
+    assert.deepEqual(loadRecentSlashKeys('claude-code'), ['cmd:compact', 'skill:grill-me']);
+    assert.deepEqual(loadRecentSlashKeys('codex'), []);
+    recordRecentModel('codex', { model: 'gpt-x', label: 'GPT X', effort: 'high' });
+    recordRecentModel('codex', { model: 'default', label: '默认' });
+    assert.deepEqual(loadRecentModels('codex').map(item => item.model), ['gpt-x']);
+    assert.equal(data.size, 2, 'one key for recent commands, one for recent models');
+    for (const key of data.keys()) data.set(key, '{broken');
+    assert.deepEqual(loadRecentSlashKeys('claude-code'), [], 'corrupt JSON falls back to empty');
+    Object.defineProperty(globalThis, 'localStorage', { configurable: true, value: { getItem: () => { throw new Error('denied'); }, setItem: () => { throw new Error('quota'); } } });
+    assert.doesNotThrow(() => recordRecentSlashKey('claude-code', 'cmd:compact'));
+    assert.deepEqual(loadRecentModels('codex'), []);
+  } finally {
+    if (original) Object.defineProperty(globalThis, 'localStorage', original); else delete globalThis.localStorage;
+  }
+});
+
 /** Exercise the actual App decision/render path without starting a core or browser. */
 async function decisionHarness(t, selection, decisions) {
   const { App } = await import('../desktop/src/ui/app.ts');

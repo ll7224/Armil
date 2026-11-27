@@ -279,8 +279,9 @@ test('the desktop app never writes the token to localStorage or files', () => {
   const credentials = readFileSync('desktop/src/credentials.ts', 'utf8');
   const notifications = readFileSync('desktop/src/notifications.ts', 'utf8');
   const main = readFileSync('desktop/src/main.ts', 'utf8');
-  // localStorage 只记录非机密连接偏好、通知去重键和上次在场时刻
-  assert.deepEqual([...credentials.matchAll(/localStorage\.setItem\(([^,]+),/g)].map(m => m[1]), ['URL_KEY', 'THEME_KEY', '`${SEEN_KEY}:${coreUrl}`']);
+  // localStorage 只记录非机密连接偏好、通知去重键、上次在场时刻，以及具名的界面偏好（最近命令与模型）
+  assert.deepEqual([...credentials.matchAll(/localStorage\.setItem\(([^,]+),/g)].map(m => m[1]), ['PREFERENCE_KEYS[name]', 'URL_KEY', 'THEME_KEY', '`${SEEN_KEY}:${coreUrl}`']);
+  assert.match(credentials, /savePreference\(name: PreferenceName,/, 'preferences only accept the named keys, never an arbitrary one');
   assert.match(notifications, /STORAGE_PREFIX/);
   assert.ok(!/localStorage|sessionStorage|indexedDB/.test(main));
   const rust = readFileSync('desktop/src-tauri/src/lib.rs', 'utf8');

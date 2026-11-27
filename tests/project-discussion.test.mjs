@@ -206,7 +206,11 @@ test('v19 migration backs up and preserves existing work-item discussion, artifa
  const legacy=new DatabaseSync(path);for(const migration of MIGRATIONS.filter(m=>m.version<=19))legacy.exec(migration.sql);legacy.exec('PRAGMA user_version=19');
  // 旧库按 v19 的表结构写入工作项，不借用当前 TaskStore 的插入语句（它会写入之后版本新增的列）
  legacy.prepare("INSERT INTO work_items (id,project_id,template,title,goal,status,created_at,updated_at) VALUES ('old-item','a','product-analysis','旧需求','旧目标','pending','2026-01-01','2026-01-01')").run();
- const oldStore=new TaskStore(legacy);const item=oldStore.getWorkItem('old-item');const message=oldStore.postDiscussion(item.id,'旧消息');oldStore.recordDiscussionReply(message.id,{body:'旧答复'});legacy.close();
+ // 讨论记录同样按 v19 的表结构直接写入：当前 TaskStore 的查询会用到之后版本才有的列（如 deleted_at）
+ const item={id:'old-item'};
+ legacy.prepare("INSERT INTO discussion_messages (id,project_id,work_item_id,seq,role,body,reply_status,created_at,updated_at) VALUES ('old-question','a','old-item',1,'admin','旧消息','replied','2026-01-01','2026-01-01')").run();
+ legacy.prepare("INSERT INTO discussion_messages (id,project_id,work_item_id,seq,role,agent_id,body,tool_calls,created_at,updated_at) VALUES ('old-reply','a','old-item',2,'agent','pm','旧答复','[]','2026-01-01','2026-01-01')").run();
+ legacy.close();
  const {db,backupPath}=openDatabase(path);t.after(()=>db.close());assert.ok(backupPath);
  const backup=new DatabaseSync(backupPath);assert.equal(backup.prepare('PRAGMA user_version').get().user_version,19);backup.close();
  const store=new TaskStore(db);assert.equal(store.getWorkItem(item.id).title,'旧需求');assert.equal(store.listDiscussion(item.id).length,2);assert.deepEqual(store.listProjectDiscussion('a'),[]);
