@@ -51,6 +51,44 @@ test('Codex live rounds correlate start/steer responses, retry once, and preserv
   assert.deepEqual(parsed.pendingInputs.map(input => input.seq), [5]);
 });
 
+test('Codex live and rollout parsers normalize auto-compaction events into a single compact step', () => {
+  const entry = { seq: 1, method: 'turn/start', kind: 'prompt', text: '长任务', at: '2026-11-27T00:00:00Z', line: '{}' };
+  const log = lines([
+    { id: 1, result: { turn: { id: 't1' } } },
+    { method: 'turn/started', params: { turn: { id: 't1' } } },
+    { method: 'item/started', params: { turnId: 't1', item: { id: 'cmp-1', type: 'contextCompaction', status: 'inProgress' } } },
+    { method: 'item/completed', params: { turnId: 't1', item: { id: 'cmp-1', type: 'contextCompaction', status: 'completed' } } },
+    { method: 'thread/compacted', params: { turnId: 't1' } },
+    { method: 'item/completed', params: { turnId: 't1', item: { id: 'ans', type: 'agentMessage', text: '已继续完成\n状态：完成' } } },
+    { method: 'turn/completed', params: { turn: { id: 't1', status: 'completed' } } },
+  ]);
+  const parsed = parseCodexSessionRounds(log, [entry], 1);
+  assert.equal(parsed.rounds.length, 1);
+  assert.equal(parsed.rounds[0].steps.length, 1, 'thread/compacted immediately after contextCompaction item must not duplicate');
+  assert.deepEqual(parsed.rounds[0].steps[0], { kind: 'compact', id: 'cmp-1', name: '上下文已自动压缩', status: 'ok' });
+
+  const at = n => `2026-11-27T00:00:0${n}.000Z`;
+  const rollout = lines([
+    { timestamp: at(1), type: 'event_msg', payload: { type: 'task_started', turn_id: 'r1' } },
+    { timestamp: at(1), type: 'event_msg', payload: { type: 'item_completed', item: { type: 'UserMessage', content: [{ type: 'text', text: '继续' }] } } },
+    { timestamp: at(2), type: 'event_msg', payload: { type: 'context_compacted' } },
+    { timestamp: at(3), type: 'event_msg', payload: { type: 'task_complete', last_agent_message: '结束\n状态：完成' } },
+  ]);
+  const rolloutRounds = parseCodexRolloutRounds(rollout, at(0), at(9));
+  assert.equal(rolloutRounds[0].steps.length, 1);
+  assert.equal(rolloutRounds[0].steps[0].kind, 'compact');
+
+  // Settled turn merged with rollout log must not duplicate live + rollout compact steps
+  const mergedRollout = lines([
+    { timestamp: at(1), type: 'event_msg', payload: { type: 'task_started', turn_id: 't1' } },
+    { timestamp: at(1), type: 'event_msg', payload: { type: 'item_completed', item: { type: 'UserMessage', content: [{ type: 'text', text: '长任务' }] } } },
+    { timestamp: at(2), type: 'event_msg', payload: { type: 'context_compacted' } },
+    { timestamp: at(3), type: 'event_msg', payload: { type: 'task_complete', last_agent_message: '已继续完成\n状态：完成' } },
+  ]);
+  const merged = parseCodexSessionRounds(log, [entry], 1, mergedRollout);
+  assert.equal(merged.rounds[0].steps.filter(s => s.kind === 'compact').length, 1, 'live + rollout reconciliation deduplicates compact step');
+});
+
 test('Codex rollout imports the handoff window once, excluding context and duplicate item representations', () => {
   const row = (timestamp, type, payload) => ({ timestamp, type, payload });
   const event = (at, type, extra = {}) => row(at, 'event_msg', { type, ...extra });

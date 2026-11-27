@@ -47,6 +47,19 @@ function updateItem(round: SessionRound, item: Value): void {
     return;
   }
   if (type === 'reasoning' || type === 'Reasoning') return;
+  if (type === 'contextCompaction' || type === 'ContextCompaction') {
+    const status = statusOf(item);
+    const label = status === 'running' ? '正在自动压缩上下文…' : '上下文已自动压缩';
+    if (!step) {
+      step = { kind: 'compact', id, name: label, status };
+      round.steps.push(step);
+    } else {
+      step.kind = 'compact';
+      step.name = label;
+      step.status = status;
+    }
+    return;
+  }
   if (!step) { step = { kind: 'other', id, name: type || '工具调用' }; round.steps.push(step); }
   step.status = statusOf(item);
   if (type === 'commandExecution' || type === 'CommandExecution') {
@@ -152,6 +165,26 @@ export function parseCodexSessionRounds(log: string, entries: InboxEntry[], acke
       if (parsed) contextUsage = mergeSessionContextUsage(contextUsage, parsed);
       continue;
     }
+    if (message.method === 'thread/compacted' || message.method === 'contextCompacted') {
+      const targetTurnId = String(params.turnId ?? params.turn?.id ?? '');
+      const activeRound = (targetTurnId ? rounds.get(targetTurnId) : undefined)
+        ?? [...rounds.values()].reverse().find(candidate => candidate.state === 'running');
+      if (activeRound) {
+        const lastStep = activeRound.steps.at(-1);
+        if (lastStep?.kind === 'compact') {
+          lastStep.status = 'ok';
+          lastStep.name = '上下文已自动压缩';
+        } else {
+          activeRound.steps.push({
+            kind: 'compact',
+            id: `codex-compact-${activeRound.number}-${activeRound.steps.length}`,
+            name: '上下文已自动压缩',
+            status: 'ok',
+          });
+        }
+      }
+      continue;
+    }
     const turnId = String(params.turnId ?? params.turn?.id ?? '');
     if (message.method === 'turn/started' && !turnInputs.has(turnId)) {
       const entry = [...requests.values()].find(entry => (entry.method === 'turn/start' || entry.method === 'review/start') && !rejected.has(entry.seq) && !assigned.has(originOf(entry).seq));
@@ -191,7 +224,8 @@ export function parseCodexSessionRounds(log: string, entries: InboxEntry[], acke
         return { ...streamed, ...(step.input || streamed.input ? { input: { ...step.input, ...streamed.input } } : {}), output: step.output ?? streamed.output,
           ...(status ? { status } : {}) };
       });
-      round.steps = [...merged, ...[...live.values()].filter(step => step.kind !== 'text')];
+      const mergedHasCompact = merged.some(step => step.kind === 'compact');
+      round.steps = [...merged, ...[...live.values()].filter(step => step.kind !== 'text' && !(step.kind === 'compact' && mergedHasCompact))];
     }
     if (!contextUsage) {
       contextUsage = parseCodexRolloutContextUsage(rolloutLog);
@@ -249,6 +283,10 @@ function parseRollout(log: string, after?: string, before?: string): RolloutRoun
           // use this shape too). Keep explicit execution status when available.
           if (step.status === 'running') delete step.status;
         }
+      }
+    } else if (event === 'context_compacted' || (event === 'item_completed' && (payload.item?.type === 'ContextCompaction' || payload.item?.type === 'contextCompaction'))) {
+      if (current.steps.at(-1)?.kind !== 'compact') {
+        current.steps.push({ kind: 'compact', id: `codex-rollout-compact-${index}`, name: '上下文已自动压缩', status: 'ok' });
       }
     } else if (event === 'item_completed' && payload.item?.type !== 'AgentMessage') {
       const item = payload.item;

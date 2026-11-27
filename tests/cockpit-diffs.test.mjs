@@ -71,6 +71,7 @@ test('per-round diffs are incremental while total diff and saved trees include s
   assert.equal(git(worktree, 'branch', '--show-current'), h.session().branch);
   assert.equal(readdirSync(join(h.config.dataDir, 'control', `${h.stageId}-a1`)).some(name => name.startsWith('snapshot-index-')), false);
   assert.equal(h.session().rounds[2].diff.files, 2);
+  assert.deepEqual(h.session().rounds[2].diff.fileList.map(file => file.path), ['README.md', unusualPath]);
   git(worktree, 'gc', '--prune=now');
   assert.equal(git(worktree, 'show', `${first.tree}:first.txt`), 'first round', 'historical trees remain reachable through snapshot refs');
   const selected = h.local.diff(h.stage(), 3, unusualPath).current;

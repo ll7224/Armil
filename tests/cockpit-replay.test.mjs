@@ -6,7 +6,7 @@ import { join } from 'node:path';
 import { LocalStageExecutor } from '../src/task-center/local-executor.ts';
 import { stageLogPath } from '../src/task-center/docker-executor.ts';
 import { AttemptInbox, claudeUserLine } from '../src/task-center/live-input.ts';
-import { parseSessionRounds } from '../src/task-center/session.ts';
+import { parseClaudeProjectRounds, parseSessionRounds } from '../src/task-center/session.ts';
 import { agyPromptLine, parseAgySessionRounds } from '../src/task-center/agy-live.ts';
 
 const jsonl = rows => `${rows.map(row => typeof row === 'string' ? row : JSON.stringify(row)).join('\n')}\n`;
@@ -421,4 +421,38 @@ test('claude-code: an unrecognised replay echo still settles the earliest pendin
   ]), [{ seq: 5, at: '2026-11-26T08:05:00.000Z', text: '新消息', line: claudeUserLine('新消息') }], 5);
   assert.deepEqual(early.pendingInputs.map(input => input.seq), [5]);
   assert.equal(early.rounds[0].inputs.length, 0);
+});
+
+test('claude-code: mid-turn auto-compact emits a compact step inside the round without affecting manual /compact turns', () => {
+  const entries = [
+    { seq: 1, at: '2026-11-27T00:00:00Z', kind: 'prompt', text: '分析整套流程', line: claudeUserLine('分析整套流程') },
+    { seq: 2, at: '2026-11-27T00:01:00Z', kind: 'command', commandName: 'compact', text: '/compact', line: claudeUserLine('/compact') },
+  ];
+  const log = jsonl([
+    claudeUserLine('分析整套流程'),
+    { type: 'system', subtype: 'compact_boundary', compact_metadata: { trigger: 'auto', post_tokens: 18000 } },
+    { type: 'assistant', message: { content: [{ type: 'text', text: '继续执行中' }] } },
+    { type: 'result', result: '已完成。\n状态：完成', is_error: false, duration_ms: 500 },
+    // 手动 /compact 不应污染轮次或创建空轮次
+    { type: 'system', subtype: 'compact_boundary', compact_metadata: { trigger: 'manual', post_tokens: 8000 } },
+    { type: 'result', result: '', is_error: false, duration_ms: 200 },
+  ]);
+  const parsed = parseSessionRounds(log, entries, 2);
+  assert.equal(parsed.rounds.length, 1);
+  assert.equal(parsed.rounds[0].steps[0].kind, 'compact');
+  assert.equal(parsed.rounds[0].steps[0].name, '上下文已自动压缩');
+  assert.equal(parsed.rounds[0].steps[0].status, 'ok');
+  assert.equal(parsed.rounds[0].steps[1].kind, 'text');
+  assert.equal(parsed.rounds[0].conclusion, '已完成。');
+
+  // Terminal JSONL recovery also surfaces mid-turn compact_boundary once
+  const terminalLog = jsonl([
+    { type: 'user', sessionId: 'sid-1', timestamp: '2026-11-27T00:02:00Z', message: { role: 'user', content: '终端继续' } },
+    { type: 'system', subtype: 'compact_boundary', sessionId: 'sid-1', timestamp: '2026-11-27T00:02:10Z' },
+    { type: 'system', subtype: 'compact_boundary', sessionId: 'sid-1', timestamp: '2026-11-27T00:02:11Z' },
+    { type: 'assistant', sessionId: 'sid-1', timestamp: '2026-11-27T00:02:20Z', message: { content: [{ type: 'text', text: '终端已完成\n状态：完成' }] } },
+  ]);
+  const terminalRounds = parseClaudeProjectRounds(terminalLog, 'sid-1', '2026-11-27T00:01:50Z', '2026-11-27T00:03:00Z');
+  assert.equal(terminalRounds.length, 1);
+  assert.equal(terminalRounds[0].steps.filter(s => s.kind === 'compact').length, 1);
 });

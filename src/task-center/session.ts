@@ -4,7 +4,14 @@ import type { AttachmentMeta } from './attachments.js';
 
 export const SESSION_STATUS_PROMPT = '停下来时最后一行写 `状态：完成` 或 `状态：等你回答`。';
 export type SessionState = 'running' | 'question' | 'review' | 'waiting' | 'interrupted' | 'elsewhere' | 'accepted';
-export type SessionStepKind = 'text' | 'read' | 'search' | 'edit' | 'command' | 'other';
+export type SessionStepKind = 'text' | 'read' | 'search' | 'edit' | 'command' | 'compact' | 'other';
+export interface SessionDiffFile {
+  status: string;
+  path: string;
+  additions: number;
+  deletions: number;
+  binary?: boolean;
+}
 export interface SessionStep {
   kind: SessionStepKind;
   id: string;
@@ -103,7 +110,7 @@ export interface SessionRound {
   /** 仅运行中轮次在模型思考阶段携带的实时思考 token 估计值；出现正文/工具调用或轮次结束后清除 */
   thinkingTokens?: number;
   source?: 'terminal';
-  diff?: { attempt: number; index: number; files: number; additions: number; deletions: number; error?: string };
+  diff?: { attempt: number; index: number; files: number; additions: number; deletions: number; fileList?: SessionDiffFile[]; error?: string };
   /** 这一轮实际说话的 Agent（本会话交接后同一会话里会有多个；旧记录没有登记时缺省） */
   agent?: { id: string; engine: string };
   /** 本会话交接后目标 Agent 的第一轮：桌面端在它上方画交接分隔 */
@@ -649,6 +656,14 @@ class ClaudeReplayParser implements IncrementalReplayParser {
           }
         } else if (event.subtype === 'compact_boundary') {
           if (implicitCommandTurn()) beginImplicitCommand('compact');
+          if (!this.inCommandTurn && this.current) {
+            this.current.steps.push({
+              kind: 'compact',
+              id: `compact-${this.current.number}-${this.current.steps.length}`,
+              name: '上下文已自动压缩',
+              status: 'ok',
+            });
+          }
           const meta = event.compact_metadata as { post_tokens?: unknown } | undefined;
           const postTokens = nonNegativeInt(meta?.post_tokens);
           const cw = resolvedWindow();
@@ -1159,6 +1174,12 @@ export function parseClaudeProjectRounds(log: string, sessionId: string, after?:
       finish();
       current = { number: rounds.length + 1, inputs: [{ seq: 1_000_000 + rounds.length, text: displayText, at: timestamp, delivered: true }], steps: [], state: 'running', source: 'terminal' };
       rounds.push(current);
+      continue;
+    }
+    if (event.type === 'system' && (event as { subtype?: unknown }).subtype === 'compact_boundary' && current) {
+      if (current.steps.at(-1)?.kind !== 'compact') {
+        current.steps.push({ kind: 'compact', id: `terminal-compact-${current.number}-${current.steps.length}`, name: '上下文已自动压缩', status: 'ok' });
+      }
       continue;
     }
     if (event.type !== 'assistant' || !current) continue;

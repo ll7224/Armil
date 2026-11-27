@@ -183,12 +183,15 @@
 /* 统一命令输入框（新建与会话回复共用） */
 /* 本会话交接改版：去掉描边与分隔线、圆角 18px，聚焦时阴影加深；暗色下输入框比页面亮一档；交接用淡紫色 */
 :root { --composer: var(--field); --composer-shadow: 0 1px 2px rgba(6, 10, 12, 0.06), 0 4px 16px rgba(6, 10, 12, 0.07); --composer-shadow-focus: 0 1px 3px rgba(6, 10, 12, 0.08), 0 8px 28px rgba(6, 10, 12, 0.13);
-  --handoff: #6d4fd8; --handoff-soft: rgba(109, 79, 216, 0.09); --handoff-line: rgba(109, 79, 216, 0.28); }
+  --handoff: #6d4fd8; --handoff-soft: rgba(109, 79, 216, 0.09); --handoff-line: rgba(109, 79, 216, 0.28);
+  --user-bubble: #eef1ed; --diff-add: #15803d; --diff-del: #c8322b; --tree-line: #d4dcd7; --float-shadow: 0 4px 14px rgba(10, 14, 18, 0.12); }
 :root[data-theme="dark"] { --composer: #1c1e22; --composer-shadow: 0 1px 2px rgba(0, 0, 0, 0.4), 0 4px 18px rgba(0, 0, 0, 0.35); --composer-shadow-focus: 0 1px 3px rgba(0, 0, 0, 0.5), 0 10px 30px rgba(0, 0, 0, 0.55);
-  --handoff: #a58bff; --handoff-soft: rgba(165, 139, 255, 0.12); --handoff-line: rgba(165, 139, 255, 0.32); }
+  --handoff: #a58bff; --handoff-soft: rgba(165, 139, 255, 0.12); --handoff-line: rgba(165, 139, 255, 0.32);
+  --user-bubble: #1e2026; --diff-add: #4ade80; --diff-del: #f87171; --tree-line: #2d3038; --float-shadow: 0 6px 18px rgba(0, 0, 0, 0.55); }
 @media (prefers-color-scheme: dark) {
   :root:not([data-theme="light"]) { --composer: #1c1e22; --composer-shadow: 0 1px 2px rgba(0, 0, 0, 0.4), 0 4px 18px rgba(0, 0, 0, 0.35); --composer-shadow-focus: 0 1px 3px rgba(0, 0, 0, 0.5), 0 10px 30px rgba(0, 0, 0, 0.55);
-    --handoff: #a58bff; --handoff-soft: rgba(165, 139, 255, 0.12); --handoff-line: rgba(165, 139, 255, 0.32); }
+    --handoff: #a58bff; --handoff-soft: rgba(165, 139, 255, 0.12); --handoff-line: rgba(165, 139, 255, 0.32);
+    --user-bubble: #1e2026; --diff-add: #4ade80; --diff-del: #f87171; --tree-line: #2d3038; --float-shadow: 0 6px 18px rgba(0, 0, 0, 0.55); }
 }
 .cockpit-composer { display: flex; flex-direction: column; border: 0; border-radius: 18px; background: var(--composer); box-shadow: var(--composer-shadow); transition: box-shadow 150ms var(--ease); }
 .cockpit-composer:focus-within { box-shadow: var(--composer-shadow-focus); }
@@ -422,72 +425,158 @@
 .session-recovery span { flex: 1 1 260px; white-space: pre-wrap; }
 .session-handoff-command { flex: 1 1 100%; max-width: 100%; overflow: auto; padding: 6px 8px; background: var(--sunk); border-radius: 4px; color: var(--ink-2); white-space: pre-wrap; overflow-wrap: anywhere; }
 .session-recovery button { flex: none; }
-.session-log { flex: 1; min-height: 0; overflow-y: auto; padding: 24px; scroll-padding-bottom: 24px; }
-.session-history-more { display: block; margin: 0 auto 18px; }
-.session-round { max-width: 920px; margin: 0 auto; }
-.session-round + .session-round { margin-top: 30px; padding-top: 24px; border-top: 1px solid var(--grid); }
-.session-user { color: var(--run); display: grid; grid-template-columns: 26px minmax(0, 1fr); gap: 10px; margin-bottom: 22px; white-space: pre-wrap; overflow-wrap: anywhere; }
-.session-speaker { font-size: 12px; font-weight: 650; color: var(--ink-3); padding-top: 1px; }
-.session-process { color: var(--ink-3); font-size: 12px; margin: 0 0 22px 36px; }
-.session-process:has(+ .session-process-preview):not([open]) { margin-bottom: 6px; }
-.session-process[open] + .session-process-preview { display: none; }
-.session-process-preview { margin: 0 0 20px 50px; display: grid; gap: 4px; color: var(--ink-3); font-size: 12px; }
-.session-process-preview-row { display: flex; align-items: baseline; gap: 8px; min-width: 0; overflow: hidden; white-space: nowrap; }
-.session-process-preview-row b { flex: 0 1 auto; min-width: 0; max-width: 220px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--ink-2); font-weight: 600; }
-.session-process-preview-row code, .session-process-preview-text { flex: 1 1 0; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.session-process > summary { padding: 6px 0; cursor: pointer; width: fit-content; }
+/* 对话阅读区（Codex 式单栏交错阅读流 × 偃师底色） */
+.session-log-shell { position: relative; flex: 1; min-height: 0; display: flex; flex-direction: column; }
+.session-log { flex: 1; min-height: 0; overflow-y: auto; padding: 24px 28px 34px; scroll-padding-bottom: 28px; }
+.session-scroll-bottom { position: absolute; left: 50%; bottom: 14px; z-index: 3; transform: translateX(-50%); width: 32px; height: 32px; padding: 0; border: 1px solid var(--grid-strong); border-radius: 999px; background: var(--panel); color: var(--ink); display: inline-grid; place-items: center; box-shadow: var(--float-shadow); transition: background-color 140ms var(--ease), transform 140ms var(--ease); }
+.session-scroll-bottom:hover { background: var(--sunk); transform: translateX(-50%) translateY(-1px); }
+.session-scroll-bottom[hidden] { display: none; }
+.session-history-more { display: block; margin: 0 auto 20px; border-radius: 999px; padding: 4px 14px; font-size: 12px; }
+.session-round { max-width: 800px; margin: 0 auto; }
+.session-round + .session-round { margin-top: 32px; }
+
+/* 用户消息：右对齐柔和浅底圆角块，超 8 行柔和折叠 */
+.session-user-row { display: flex; justify-content: flex-end; margin-bottom: 18px; }
+.session-user-row + .session-user-row { margin-top: -10px; }
+.session-user { position: relative; max-width: min(85%, 640px); padding: 10px 15px; border-radius: 16px; background: var(--user-bubble); color: var(--ink); font-size: 13.5px; line-height: 1.62; overflow-wrap: anywhere; }
+.session-user-body { white-space: pre-wrap; overflow-wrap: anywhere; }
+.session-user.is-clamped .session-user-body { display: -webkit-box; -webkit-line-clamp: 8; -webkit-box-orient: vertical; overflow: hidden; }
+.session-user-source { display: inline-block; margin-bottom: 4px; padding: 0 6px; border-radius: 4px; background: var(--sunk); color: var(--ink-3); font-size: 11px; font-weight: 600; }
+.session-user-toggle { display: inline-flex; align-items: center; gap: 4px; margin-top: 6px; padding: 2px 0; border: 0; background: transparent; color: var(--ink-3); font-size: 12px; font-weight: 500; cursor: pointer; }
+.session-user-toggle:hover { color: var(--ink); }
+.session-user.is-pending { background: transparent; border: 1px dashed var(--grid-strong); color: var(--ink-2); opacity: 0.85; }
+.session-queued-meta { margin-top: 4px; font-size: 12px; color: var(--ink-3); }
+.session-queued-tag { display: block; margin-top: 4px; font-size: 11.5px; color: var(--ink-3); text-align: right; }
+.session-speaker { font-size: 12px; font-weight: 600; color: var(--ink-3); margin-bottom: 8px; }
+
+/* 轮次过程流（运行中默认展开，结束后自动收起为静音「用时 X ▸」） */
+.session-process { color: var(--ink-3); font-size: 13px; margin: 0 0 14px; }
+.session-process > summary { display: inline-flex; align-items: center; gap: 5px; padding: 2px 0; cursor: pointer; list-style: none; user-select: none; color: var(--ink-3); font-size: 12.5px; font-weight: 500; transition: color 120ms var(--ease); }
+.session-process > summary::-webkit-details-marker { display: none; }
 .session-process > summary:hover { color: var(--ink); }
-.session-process .n { font-size: 13.5px; }
-.session-process-body { margin-top: 8px; border-top: 1px solid var(--grid); }
-.session-process-text { white-space: pre-wrap; padding: 10px 0; color: var(--ink-2); }
-.session-tool > summary { display: flex; gap: 9px; align-items: baseline; padding: 8px 0; cursor: pointer; min-width: 0; overflow: hidden; }
-.session-tool > summary::before { content: ''; width: 5px; height: 5px; border-top: 1px solid currentColor; border-right: 1px solid currentColor; transform: rotate(45deg); flex: none; align-self: center; }
-.session-tool[open] > summary::before { transform: rotate(135deg); }
-.session-tool summary b { flex: 0 1 auto; min-width: 0; max-width: 220px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--ink-2); font-weight: 600; }
-.session-tool summary code { flex: 1 1 0; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.session-tool-state { flex: none; white-space: nowrap; }
-.session-tool-content { padding: 8px 0 14px 14px; }
-.session-tool-content h3 { font-size: 12px; font-weight: 600; margin: 10px 0 5px; }
-.session-tool-content pre { margin: 0; padding: 10px; background: var(--panel); border-radius: 4px; color: var(--ink-2); overflow-x: auto; white-space: pre-wrap; overflow-wrap: anywhere; }
+.session-process > summary.is-running { color: var(--ink-2); }
+.session-process > summary .n { font-size: 13px; }
+.session-process[open] > summary .session-flow-chevron { transform: rotate(90deg); }
+.session-flow-chevron { flex: none; opacity: 0.78; transition: transform 140ms var(--ease); }
+.session-process-body { margin-top: 10px; display: flex; flex-direction: column; gap: 11px; }
+.session-process-text { color: var(--ink); }
+
+/* 通用静音操作行（自动压缩、聚合组、单步工具、查看图片、运行中尾步） */
+.session-flow-row { display: flex; align-items: center; gap: 8px; min-width: 0; color: var(--ink-3); font-size: 13px; line-height: 1.45; list-style: none; cursor: pointer; user-select: none; transition: color 120ms var(--ease); }
+.session-flow-row::-webkit-details-marker { display: none; }
+summary.session-flow-row:hover { color: var(--ink-2); }
+summary.session-flow-row:hover .session-flow-icon,
+summary.session-flow-row:hover .session-flow-chev { color: var(--ink-2); opacity: 1; }
+.session-flow-compact, .session-thinking-row { cursor: default; }
+.session-flow-icon { flex: none; display: inline-grid; place-items: center; width: 15px; height: 15px; color: currentColor; }
+.session-flow-icon.is-spin svg { animation: cockpit-spin 900ms linear infinite; }
+.session-flow-label { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.session-flow-chev { flex: none; display: inline-grid; place-items: center; color: var(--ink-3); opacity: 0.72; }
+.session-flow-row.is-running { color: var(--ink-2); }
+.session-flow-row.is-running .session-flow-icon { color: var(--run); }
+
+/* 聚合活动组与左侧 1px 细竖线步骤树（Codex 图 4） */
+.session-activity-group[open] > summary .session-flow-chevron,
+.session-image-group[open] > summary .session-flow-chevron,
+.session-tool[open] > summary .session-flow-chevron,
+.session-system-event-detail[open] > summary .session-flow-chevron { transform: rotate(90deg); }
+.session-tree-children { margin: 7px 0 2px 7px; padding-left: 14px; border-left: 1px solid var(--tree-line); display: flex; flex-direction: column; gap: 6px; }
+
+/* 单步工具（顶层单步与树内子步共用，惰性展开输入/输出） */
+.session-tool > summary { padding: 1px 0; }
+.session-tool.is-child > summary { font-size: 12.5px; }
+.session-tool-verb { flex: none; white-space: nowrap; }
+.session-tool-target { flex: 0 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-family: var(--mono); font-size: 12px; color: var(--ink-3); }
+.session-tool.is-running-tail .session-tool-target { color: var(--ink-2); }
+.session-tool-state { flex: none; padding: 0 5px; border-radius: 4px; background: var(--panel); color: var(--ink-3); font-size: 11px; white-space: nowrap; }
+.session-tool-state.is-failed { color: var(--ink); font-weight: 600; }
+.session-tool-content { margin: 6px 0 8px 7px; padding: 6px 0 6px 14px; border-left: 1px solid var(--tree-line); }
+.session-tool-content h3 { font-size: 12px; font-weight: 600; color: var(--ink-2); margin: 8px 0 4px; }
+.session-tool-content h3:first-child { margin-top: 2px; }
+.session-tool-content pre { margin: 0; padding: 10px 12px; background: var(--panel); border-radius: 6px; color: var(--ink-2); overflow-x: auto; white-space: pre-wrap; overflow-wrap: anywhere; font-size: 12px; }
 .session-output-expand { margin-top: 8px; }
-.session-read-group > summary { cursor: pointer; padding: 8px 0; }
-.session-read-group .session-tool { padding-left: 14px; }
-.session-answer { padding: 0 0 0 36px; }
-.session-answer > .session-speaker { margin-bottom: 9px; }
-.session-answer.is-question { border-left: 3px solid var(--stop); padding-left: 17px; margin-left: 16px; } /* impeccable-disable-line side-tab -- 已确认设计 5.3：提问结论用红色竖边。 */
-.session-markdown { max-width: 76ch; color: var(--ink); overflow-wrap: anywhere; }
-.session-markdown > * + * { margin-top: 12px; }
-.session-markdown h1 { font-size: 22px; line-height: 1.35; }
-.session-markdown h2 { font-size: 17px; }
-.session-markdown h3, .session-markdown h4 { font-size: 13.5px; }
+
+/* 过程流内联查看图像（Codex 图 2） */
+.session-viewed-thumbs { margin: 8px 0 2px 7px; padding-left: 14px; border-left: 1px solid var(--tree-line); display: flex; flex-wrap: wrap; gap: 10px; }
+.session-viewed-thumb { padding: 0; border: 1px solid var(--grid-strong); border-radius: 8px; background: var(--panel); overflow: hidden; line-height: 0; cursor: zoom-in; transition: border-color 120ms var(--ease); }
+.session-viewed-thumb:hover { border-color: var(--run); }
+.session-viewed-thumb img { display: block; max-width: min(100%, 340px); max-height: 160px; min-width: 64px; min-height: 44px; object-fit: contain; background: var(--sunk); }
+.session-viewed-fallback { display: inline-flex; align-items: center; gap: 6px; font-size: 12.5px; color: var(--ink-2); }
+
+/* 最终结论与正文 Markdown 阅读排版 */
+.session-answer { padding: 0; }
+.session-answer.is-question { border-left: 3px solid var(--stop); padding-left: 14px; } /* impeccable-disable-line side-tab -- 已确认设计 5.3：提问结论用红色竖边。 */
+.session-markdown { max-width: 74ch; color: var(--ink); font-size: 13.5px; line-height: 1.65; overflow-wrap: anywhere; }
+.session-markdown > * + * { margin-top: 13px; }
+.session-markdown h1 { font-size: 20px; line-height: 1.35; margin-top: 18px; }
+.session-markdown h2 { font-size: 17px; line-height: 1.38; margin-top: 16px; }
+.session-markdown h3, .session-markdown h4 { font-size: 14px; line-height: 1.45; margin-top: 14px; }
 .session-markdown ul, .session-markdown ol { padding-left: 22px; list-style: revert; }
-.session-markdown li + li { margin-top: 5px; }
-.session-markdown pre { padding: 14px; background: var(--panel); border-radius: 4px; overflow-x: auto; white-space: pre; }
+.session-markdown li + li { margin-top: 6px; }
+.session-markdown pre { padding: 13px 15px; background: var(--panel); border-radius: 8px; overflow-x: auto; white-space: pre; line-height: 1.55; }
 .session-markdown code { font-size: 12px; }
-.session-markdown p > code, .session-markdown li > code { background: var(--panel); padding: 1px 4px; border-radius: 3px; }
+.session-markdown p > code, .session-markdown li > code { background: var(--panel); padding: 1.5px 5px; border-radius: 4px; }
+:root[data-theme="dark"] .session-markdown p > code, :root[data-theme="dark"] .session-markdown li > code { background: #202228; }
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]) .session-markdown p > code, :root:not([data-theme="light"]) .session-markdown li > code { background: #202228; }
+}
 .session-markdown a { color: var(--run); text-decoration: underline; }
-/* 文件链接：与网页链接同色，用虚线下划线区分「在偃师里查看」与「去浏览器」 */
-.session-file-link { color: var(--run); text-decoration: underline dotted; text-underline-offset: 3px; cursor: pointer; }
-.session-markdown a.session-file-link { text-decoration: underline dotted; }
-.session-markdown a.session-file-link > code { color: var(--run); }
-.session-markdown a:hover, .session-user a:hover, .session-file-link:hover { text-decoration-style: solid; }
+/* 文件与目录链接：极简线描图标替代杂乱虚线下划线，悬停轻底色 */
+.session-file-link { display: inline-flex; align-items: center; gap: 4px; padding: 1px 4px; margin: -1px -4px; border-radius: 5px; color: var(--run); text-decoration: none; cursor: pointer; vertical-align: baseline; transition: background-color 120ms var(--ease); }
+.session-markdown a.session-file-link { text-decoration: none; }
+.session-file-link-icon { flex: none; display: inline-grid; place-items: center; width: 13.5px; height: 13.5px; color: currentColor; opacity: 0.9; }
+.session-markdown a.session-file-link > code { background: transparent; padding: 0; color: var(--run); }
+.session-markdown a.session-file-link:hover, .session-file-link:hover { background: var(--run-soft); text-decoration: underline; text-underline-offset: 3px; }
+.session-markdown a.session-file-image { display: inline-block; padding: 0; margin: 0; text-decoration: none; cursor: zoom-in; }
+.session-markdown a.session-file-image:hover { background: transparent; text-decoration: none; }
 .session-user a { color: var(--run); text-decoration: underline; overflow-wrap: anywhere; }
-.session-markdown img { display: block; max-width: min(100%, 520px); max-height: 360px; object-fit: contain; border: 1px solid var(--grid); border-radius: 4px; background: var(--panel); }
-.session-markdown a.session-file-image { display: inline-block; text-decoration: none; cursor: zoom-in; }
+.session-markdown img { display: block; max-width: min(100%, 520px); max-height: 360px; object-fit: contain; border: 1px solid var(--grid); border-radius: 8px; background: var(--panel); }
 .session-markdown img[data-file-image]:not([src]) { width: 160px; height: 96px; }
 .session-tool-files { display: flex; flex-wrap: wrap; gap: 6px 14px; margin-bottom: 10px; font-family: var(--mono); font-size: 12px; }
 .session-tool-files a { overflow-wrap: anywhere; }
-.session-markdown blockquote { margin: 12px 0; padding-left: 14px; border-left: 1px solid var(--grid-strong); color: var(--ink-2); }
-.session-intervention { display: inline-flex; align-items: baseline; gap: 6px; margin-top: 14px; color: var(--ink-3); font-size: 12px; }
+.session-markdown blockquote { margin: 12px 0; padding-left: 14px; border-left: 2px solid var(--grid-strong); color: var(--ink-2); }
+.session-intervention { display: inline-flex; align-items: baseline; gap: 6px; margin-top: 12px; color: var(--ink-3); font-size: 12px; }
 .session-intervention select { height: 24px; padding: 0 6px; border: 1px solid var(--grid-strong); border-radius: 4px; background: var(--field); color: var(--ink-2); font-size: 12px; }
 .session-markdown table { border-collapse: collapse; display: block; max-width: 100%; overflow-x: auto; }
 .session-markdown th, .session-markdown td { text-align: left; border-bottom: 1px solid var(--grid-strong); padding: 7px 12px 7px 0; }
-.session-compose-wrap { padding: 12px 24px 16px; background: var(--paper); }
-.session-compose-wrap form, .session-compose-wrap > div { max-width: 920px; margin: 0 auto; }
+.session-compose-wrap { padding: 10px 28px 16px; background: var(--paper); }
+.session-compose-wrap form, .session-compose-wrap > div { max-width: 800px; margin: 0 auto; }
 .session-compose-actions { margin-top: 0; }
-.session-compose-wrap .watch-approval { margin-bottom: 12px; border-radius: 4px; }
+.session-compose-wrap .watch-approval { margin-bottom: 12px; border-radius: 8px; }
 .session-compose-wrap .watch-approval textarea { margin-top: 9px; min-height: 54px; max-height: 120px; }
-.session-round-changes { margin: 8px 0 0 28px; color: var(--ink-2); }
+
+/* 轮次底部文件变更汇总卡片（Codex 图 3） */
+.session-diff-stats { display: inline-flex; align-items: center; gap: 6px; font-weight: 600; }
+.session-diff-stats .is-add, .session-diff-file-nums .is-add { color: var(--diff-add); }
+.session-diff-stats .is-del, .session-diff-file-nums .is-del { color: var(--diff-del); }
+.session-diff-error { margin-top: 12px; }
+.session-diff-card { margin-top: 16px; border: 1px solid var(--grid-strong); border-radius: 12px; background: var(--panel); overflow: hidden; }
+.session-diff-card.is-collapsed { margin-top: 12px; }
+.session-diff-card-head { display: flex; align-items: center; gap: 10px; padding: 11px 14px; }
+.session-diff-card.is-collapsed .session-diff-card-head { padding: 8px 12px; }
+.session-diff-card-icon { flex: none; display: inline-grid; place-items: center; width: 30px; height: 30px; border: 1px solid var(--grid-strong); border-radius: 7px; background: var(--paper); color: var(--ink-2); }
+.session-diff-card.is-collapsed .session-diff-card-icon { width: 24px; height: 24px; border-radius: 6px; }
+.session-diff-card-meta { display: flex; flex-direction: column; gap: 1px; min-width: 0; }
+.session-diff-card.is-collapsed .session-diff-card-meta { flex-direction: row; align-items: baseline; gap: 10px; flex-wrap: wrap; }
+.session-diff-card-title { font-size: 13px; font-weight: 600; color: var(--ink); line-height: 1.3; }
+.session-diff-card-meta .session-diff-stats { font-size: 12.5px; line-height: 1.3; }
+.session-diff-card-actions { margin-left: auto; display: inline-flex; align-items: center; gap: 8px; flex: none; }
+.session-diff-toggle { display: inline-flex; align-items: center; gap: 3px; height: 28px; padding: 0 6px; border: 0; border-radius: 6px; background: transparent; color: var(--ink-3); font-size: 12px; font-weight: 500; cursor: pointer; }
+.session-diff-toggle:hover { background: var(--sunk); color: var(--ink); }
+.session-diff-open-btn { height: 28px; padding: 0 11px; border: 1px solid var(--grid-strong); border-radius: 7px; background: var(--sunk); color: var(--ink); font-size: 12px; font-weight: 500; cursor: pointer; transition: background-color 120ms var(--ease); }
+.session-diff-open-btn:hover:not(:disabled) { background: var(--grid-strong); }
+.session-diff-card-rows { border-top: 1px solid var(--grid); padding: 4px 0; display: flex; flex-direction: column; }
+.session-diff-file-row { display: flex; align-items: baseline; justify-content: space-between; gap: 14px; width: 100%; padding: 7px 14px; border: 0; background: transparent; text-align: left; font-size: 12.5px; cursor: pointer; transition: background-color 110ms var(--ease); }
+.session-diff-file-row:hover:not(:disabled) { background: var(--sunk); }
+.session-diff-file-path { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.session-diff-dir { color: var(--ink-3); }
+.session-diff-name { color: var(--ink); font-weight: 500; }
+.session-diff-badge { display: inline-block; margin-left: 7px; padding: 0 5px; border-radius: 4px; background: var(--sunk); color: var(--ink-3); font-size: 11px; font-weight: 500; vertical-align: baseline; }
+.session-diff-file-nums { flex: none; display: inline-flex; align-items: center; gap: 6px; font-size: 12.5px; font-weight: 550; }
+.session-diff-file-nums.is-binary { color: var(--ink-3); font-weight: 400; font-size: 12px; }
+.session-diff-more { display: inline-flex; align-items: center; gap: 5px; width: 100%; padding: 7px 14px 10px; border: 0; background: transparent; color: var(--ink-2); font-size: 12.5px; font-weight: 500; text-align: left; cursor: pointer; }
+.session-diff-more:hover { color: var(--ink); background: var(--sunk); }
+.session-diff-more.is-truncated { color: var(--ink-3); font-size: 12px; font-weight: 400; }
 .session-origin { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; padding-bottom: 12px; margin-bottom: 12px; border-bottom: 1px solid var(--grid); }
 .session-origin button { padding-left: 0; text-decoration: underline; text-underline-offset: 3px; }
 .session-origin-missing { color: var(--ink-3); font-size: 12px; }
@@ -529,7 +618,7 @@ button.session-switch-row[aria-checked="true"] { background: var(--handoff-soft)
 .composer-switch-icon { color: var(--handoff); font-weight: 700; }
 .composer-switch-strip .btn-ghost { height: 26px; padding: 0 10px; border-radius: 999px; font-size: 12px; }
 /* 时间线上的交接分隔 */
-.session-handoff-divider { display: flex; align-items: center; gap: 12px; max-width: 920px; margin: 28px auto 20px; color: var(--handoff); font-size: 12px; font-weight: 600; }
+.session-handoff-divider { display: flex; align-items: center; gap: 12px; max-width: 800px; margin: 28px auto 20px; color: var(--handoff); font-size: 12px; font-weight: 600; }
 .session-handoff-divider::before, .session-handoff-divider::after { content: ''; flex: 1; height: 1px; background: var(--handoff-line); }
 .session-handoff-divider > span { max-width: 75%; overflow-wrap: anywhere; text-align: center; }
 .session-diff { position: absolute; z-index: 4; inset: 0 0 0 auto; display: flex; flex-direction: column; width: min(760px, 100%); padding: 20px 24px; overflow: hidden; border-left: 1px solid var(--grid-strong); background: var(--paper); box-shadow: -10px 0 28px var(--scrim); }
@@ -571,7 +660,7 @@ button.session-switch-row[aria-checked="true"] { background: var(--handoff-soft)
 .session-diff-patch .hljs-deletion { color: var(--ink-2); background: var(--paper); }
 .session-diff-patch .hljs-meta { color: var(--ink); font-weight: 600; }
 .session-feedback, .session-interrupted { color: var(--ink); font-weight: 600; margin-top: 12px; white-space: pre-wrap; }
-.session-queued { max-width: 920px; margin: 22px auto 0; padding-left: 36px; color: var(--ink-3); white-space: pre-wrap; }
+.session-queued { max-width: 800px; margin: 18px auto 0; }
 .cockpit .palette [data-session-results] { display: grid; max-height: 60vh; overflow-y: auto; }
 .cockpit .palette-item { border: 0; border-bottom: 1px solid var(--grid); background: transparent; padding: 12px 16px; text-align: left; }
 .cockpit .palette-item:hover { background: var(--sunk); }
@@ -602,9 +691,7 @@ button.session-switch-row[aria-checked="true"] { background: var(--handoff-soft)
   .session-head { padding-top: 12px; padding-bottom: 10px; }
   .session-title-row { align-items: start; gap: 9px; }
   .session-log { padding-top: 16px; }
-  .session-answer { padding-left: 0; }
-  .session-process, .session-process-preview { margin-left: 0; }
-  .session-queued { padding-left: 0; }
+  .session-user { max-width: 92%; }
   .session-meta { gap: 5px 10px; }
   .cockpit-me-pill-model { max-width: 136px; }
   .cockpit-context-pct { display: none; }
@@ -817,22 +904,41 @@ button.session-switch-row[aria-checked="true"] { background: var(--handoff-soft)
 .slash-foot { margin-top: 4px; padding-top: 4px; border-top: 1px solid var(--grid); }
 .slash-empty { padding: 14px 12px; text-align: center; font-size: 12.5px; color: var(--ink-3); }
 
-/* ======================== 回放内联 Skill 徽标与系统命令事件条 ======================== */
-.session-skill-pill { display: inline-flex; align-items: center; padding: 0 6px; margin: 0 2px; border: 1px solid var(--run); border-radius: 4px; background: var(--run-soft); color: var(--run); font-family: var(--mono); font-size: 12px; font-weight: 600; line-height: 1.5; cursor: pointer; vertical-align: baseline; }
+/* ======================== 回放内联 Skill 徽标与无边框系统命令事件条 ======================== */
+.session-skill-pill { display: inline-flex; align-items: center; padding: 0 6px; margin: 0 2px; border: 1px solid rgba(31, 95, 174, 0.28); border-radius: 5px; background: var(--run-soft); color: var(--run); font-family: var(--mono); font-size: 12px; font-weight: 600; line-height: 1.5; cursor: pointer; vertical-align: baseline; }
+:root[data-theme="dark"] .session-skill-pill { border-color: rgba(110, 178, 255, 0.30); }
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]) .session-skill-pill { border-color: rgba(110, 178, 255, 0.30); }
+}
 .session-skill-pill:hover { filter: brightness(0.95); }
-.session-system-event { max-width: 920px; margin: 14px auto; padding: 7px 12px; border: 1px solid var(--grid); border-radius: 6px; background: var(--panel); color: var(--ink-2); font-size: 12px; display: grid; gap: 4px; }
-.session-system-event.is-failed { border-color: var(--stop); background: var(--stop-soft); color: var(--stop); }
-.session-system-event-row { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
-.session-system-event-dot { width: 6px; height: 6px; border-radius: 999px; background: var(--run); flex: none; }
-.session-system-event.is-running .session-system-event-dot { background: var(--warn, #d97706); }
-.session-system-event.is-failed .session-system-event-dot { background: var(--stop); }
-.session-system-event-summary { color: var(--ink); }
-.session-system-event.is-failed .session-system-event-summary { color: var(--stop); }
-.session-system-event-time { margin-left: auto; font-size: 11px; color: var(--ink-3); }
-.session-system-event code { font-size: 11.5px; color: var(--ink-3); }
-.session-system-event-detail { width: 100%; margin-top: 2px; }
-.session-system-event-detail summary { cursor: pointer; color: var(--ink-3); }
-.session-system-event-detail pre { margin: 6px 0 0; padding: 8px; border-radius: 4px; background: var(--field); overflow-x: auto; white-space: pre-wrap; }
+.session-system-strip { max-width: 800px; margin: 20px auto; display: flex; flex-direction: column; gap: 8px; }
+.session-system-event { color: var(--ink-3); font-size: 12.5px; line-height: 1.45; }
+.session-system-event.is-running { color: var(--ink-2); }
+.session-system-event.is-running .session-flow-icon { color: var(--run); }
+/* 失败态遵循偃师「报错不用红」原则：中性浅底、可忽略、新一轮后自动淡化 */
+.session-system-event.is-failed { padding: 6px 10px; border-radius: 8px; background: var(--panel); color: var(--ink-2); }
+.session-system-event.is-failed .session-system-event-summary { color: var(--ink); font-weight: 550; }
+.session-system-event.is-failed.is-stale { padding: 2px 0; background: transparent; opacity: 0.65; }
+.session-system-event.is-failed.is-stale .session-system-event-summary { color: var(--ink-3); font-weight: 400; }
+.session-system-event-head { display: flex; align-items: flex-start; gap: 8px; }
+.session-system-event-head > .session-system-event-detail,
+.session-system-event-head > .session-system-event-row { flex: 1; min-width: 0; }
+.session-system-event-row { display: flex; align-items: center; gap: 8px; list-style: none; }
+.session-system-event-row::-webkit-details-marker { display: none; }
+.session-system-event-summary { min-width: 0; }
+.session-system-detail-cue { display: inline-flex; align-items: center; gap: 3px; color: var(--ink-3); font-size: 12px; }
+.session-system-dismiss { flex: none; margin-left: auto; display: inline-grid; place-items: center; width: 22px; height: 22px; padding: 0; border: 0; border-radius: 5px; background: transparent; color: var(--ink-3); cursor: pointer; transition: background-color 120ms var(--ease), color 120ms var(--ease); }
+.session-system-dismiss:hover { background: var(--sunk); color: var(--ink); }
+.session-system-event-detail { width: 100%; }
+.session-system-event-detail > summary { cursor: pointer; }
+.session-system-event-detail > summary:hover { color: var(--ink); }
+.session-system-event-detail pre { margin: 8px 0 2px 23px; padding: 8px 10px; border-radius: 6px; background: var(--field); color: var(--ink-2); overflow-x: auto; white-space: pre-wrap; overflow-wrap: anywhere; font-size: 12px; }
+.session-system-clear { display: flex; align-items: center; gap: 12px; color: var(--ink-3); font-size: 12px; margin: 4px 0; }
+.session-system-clear::before, .session-system-clear::after { content: ''; flex: 1; height: 1px; background: var(--grid); }
+@media (prefers-reduced-motion: reduce) {
+  .session-flow-icon.is-spin svg { animation: none; }
+  .session-flow-chevron, .session-scroll-bottom { transition: none; }
+}
 
 @media (max-width: 900px) {
   .skills-split { grid-template-columns: minmax(0, 1fr); grid-template-rows: minmax(200px, 1fr) minmax(200px, 1fr); }

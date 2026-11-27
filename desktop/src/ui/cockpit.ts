@@ -7,12 +7,12 @@ import { deleteToken, rememberTheme, savedTheme } from '../credentials.js';
 import { LiveBoard, type ConnectionState } from '../live-board.js';
 import { CockpitNotificationTracker, sendCockpitNotification, shouldSuppressCockpitNotification } from '../notifications.js';
 import { desktopSessionTerminal, type SessionTerminal, type TerminalSession } from '../session-terminal.js';
-import { coercePermissionMode, defaultPermissionModeForEngine, effectiveAgentModels, engineLabel, formatContextTokens, formatQuotaReset, formatSessionContextUsage, formatSessionModelHint, groupActiveSessionsByProject, groupSessionSteps, isArchivedSession, isValidSessionModelDraft, permissionModeLabel, permissionModes, permissionModesForEngine, resolveModelEffortMeta, sessionDuration, sessionGroups, sessionLabel, sessionModelOptions, sessionStatusDot, shortModelLabel, skillCatalogVersionKey, type CockpitAgent, type CockpitEngineStatus, type CockpitItem, type CockpitSnapshot, type InterventionCategory, type LocalDiffResponse, type ResolvedEffortMeta, type SessionDeletePreview, type SessionInput, type SessionInputSkill, type SessionModelOption, type SessionRound, type SessionStep, type SessionSystemEvent, type SkillEngine, type WorktreeFile } from '../cockpit.js';
+import { buildProcessBlocks, coercePermissionMode, defaultPermissionModeForEngine, diffFileStatusLabel, effectiveAgentModels, engineLabel, formatContextTokens, formatQuotaReset, formatSessionContextUsage, formatSessionModelHint, groupActiveSessionsByProject, isArchivedSession, isValidSessionModelDraft, normalizeSystemEvents, permissionModeLabel, permissionModes, permissionModesForEngine, resolveModelEffortMeta, sessionDuration, sessionGroups, sessionLabel, sessionModelOptions, sessionStatusDot, shortModelLabel, skillCatalogVersionKey, splitDiffFilePath, type ActivityIconKind, type CockpitAgent, type CockpitEngineStatus, type CockpitItem, type CockpitSnapshot, type DisplaySystemEvent, type InterventionCategory, type LocalDiffResponse, type ProcessBlock, type ResolvedEffortMeta, type SessionDeletePreview, type SessionInput, type SessionInputSkill, type SessionModelOption, type SessionRound, type SessionStep, type SessionSystemEvent, type SkillEngine, type WorktreeFile } from '../cockpit.js';
 import { callsign, esc, since } from './dom.js';
 import { agentEngineClass, agentEngineIcon } from './icons.js';
 import { composerButton, handoffDividerText, switchMenu, type ComposerButtonMode } from '../session-switch.js';
 import { ComposerAttachments, composerAttachmentsHtml, inputAttachmentsHtml, transferFiles } from '../attachments.js';
-import { classifyHref, fileSizeLabel, linkifyText, looksLikeFilePath, parseFileRef, pathCrumbs, resolveRelativePath, splitUrlTail, stepFilePaths, type FileRef } from '../links.js';
+import { classifyHref, fileSizeLabel, isImagePath, linkifyText, looksLikeFilePath, parseFileRef, pathCrumbs, resolveRelativePath, splitUrlTail, stepFilePaths, type FileRef } from '../links.js';
 import { desktopOpener, type NativeOpener } from '../native-open.js';
 import { extractMatchedSkills, parseLeadingNativeCommand, recordRecentModel } from '../slash.js';
 import {
@@ -86,13 +86,57 @@ const replyMarkdown = new Marked({ renderer: {
   image({ href, title, text }) { return `<img data-md-image src="${esc(href)}" alt="${esc(text)}"${title ? ` title="${esc(title)}"` : ''}>`; },
 } });
 
+/** 对话过程流、压缩行、文件链接与改动卡片共用的一套线描小图标 */
+const FLOW_ICONS = {
+  compact: '<svg viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.45" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 3.5h10M3 12.5h10M8 5.2v2.1m0 0-1.6-1.4M8 7.3l1.6-1.4M8 10.8V8.7m0 0-1.6 1.4M8 8.7l1.6 1.4"/></svg>',
+  edit: '<svg viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M11.3 2.4a1.5 1.5 0 0 1 2.1 2.1L5.6 12.3l-2.9.8.8-2.9 7.8-7.8Z"/></svg>',
+  read: '<svg viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M2.5 3.8A1.8 1.8 0 0 1 4.3 2H8v11.5H4.3a1.8 1.8 0 0 0-1.8 1.3V3.8Zm11 0A1.8 1.8 0 0 0 11.7 2H8v11.5h3.7a1.8 1.8 0 0 1 1.8 1.3V3.8Z"/></svg>',
+  search: '<svg viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.45" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="7" cy="7" r="4.2"/><path d="m10.2 10.2 3.3 3.3"/></svg>',
+  command: '<svg viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="2" y="2.5" width="12" height="11" rx="2"/><path d="m5 6.3 2.2 1.9L5 10.1M8.6 10.1h2.4"/></svg>',
+  other: '<svg viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M10.4 3.1a3.2 3.2 0 0 0-3.9 4.3L2.8 11a1.3 1.3 0 1 0 1.8 1.8l3.7-3.7a3.2 3.2 0 0 0 4.3-3.9L10.9 7 9 5.1l1.4-2Z"/></svg>',
+  image: '<svg viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="2.2" y="2.6" width="11.6" height="10.8" rx="2"/><circle cx="5.8" cy="6" r="1"/><path d="m2.5 11.4 3.2-3 2.5 2.4 2.1-1.9 3.2 2.8"/></svg>',
+  diff: '<svg viewBox="0 0 16 16" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="2.5" y="2" width="11" height="12" rx="2"/><path d="M8 5v3.6M6.2 6.8h3.6M6.2 11h3.6"/></svg>',
+  folder: '<svg viewBox="0 0 16 16" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M2 4.3A1.5 1.5 0 0 1 3.5 2.8h2.6l1.3 1.4h5.1A1.5 1.5 0 0 1 14 5.7v6A1.5 1.5 0 0 1 12.5 13.2h-9A1.5 1.5 0 0 1 2 11.7V4.3Z"/></svg>',
+  file: '<svg viewBox="0 0 16 16" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 2h5.2L12.5 5.3V13a1 1 0 0 1-1 1H4a1 1 0 0 1-1-1V3a1 1 0 0 1 1-1Z"/><path d="M9 2v3.5h3.5"/></svg>',
+  chevRight: '<svg class="session-flow-chevron" viewBox="0 0 12 12" width="11" height="11" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m4.5 2.8 3.2 3.2-3.2 3.2"/></svg>',
+  chevDown: '<svg class="session-flow-chevron-down" viewBox="0 0 12 12" width="11" height="11" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m2.8 4.4 3.2 3.2 3.2-3.2"/></svg>',
+  chevUp: '<svg class="session-flow-chevron-up" viewBox="0 0 12 12" width="11" height="11" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m2.8 7.6 3.2-3.2 3.2 3.2"/></svg>',
+  close: '<svg viewBox="0 0 12 12" width="11" height="11" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" aria-hidden="true"><path d="m3 3 6 6M9 3 3 9"/></svg>',
+  arrowDown: '<svg viewBox="0 0 16 16" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M8 3.2v9.2M4.3 8.8 8 12.5l3.7-3.7"/></svg>',
+  spinner: '<svg viewBox="0 0 16 16" width="14" height="14" fill="none" aria-hidden="true"><circle cx="8" cy="8" r="5.5" stroke="currentColor" stroke-opacity="0.22" stroke-width="1.6"/><path d="M13.5 8A5.5 5.5 0 0 0 8 2.5" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/></svg>',
+} as const;
+
+const EXTENSIONLESS_FILE_NAMES = new Set([
+  'makefile', 'dockerfile', 'license', 'readme', 'changelog', 'procfile', 'justfile',
+  'gemfile', 'rakefile', 'brewfile', 'caddyfile', 'vagrantfile', 'jenkinsfile',
+  'codeowners', 'authors', 'notice', 'copying',
+]);
+
+function fileLinkIcon(path: string): string {
+  const clean = path.trim();
+  if (clean.endsWith('/')) return FLOW_ICONS.folder;
+  const base = clean.split('/').pop() ?? '';
+  if (!base) return FLOW_ICONS.folder;
+  if (EXTENSIONLESS_FILE_NAMES.has(base.toLowerCase())) return FLOW_ICONS.file;
+  if (!base.includes('.')) return FLOW_ICONS.folder;
+  if (isImagePath(clean)) return FLOW_ICONS.image;
+  return FLOW_ICONS.file;
+}
+
 /** 把链接标成 worktree 里的文件：点击时在文件查看框里打开（见 `CockpitApp.openLink`） */
-function markFileLink(link: HTMLAnchorElement, ref: FileRef): void {
+function markFileLink(link: HTMLAnchorElement, ref: FileRef, withIcon = true): void {
   link.dataset.linkKind = 'file'; link.dataset.filePath = ref.path;
   if (ref.line) link.dataset.fileLine = String(ref.line);
   if (ref.endLine) link.dataset.fileEnd = String(ref.endLine);
   link.classList.add('session-file-link');
   link.title = `在偃师里查看 ${ref.path}${ref.line ? `:${ref.line}${ref.endLine ? `-${ref.endLine}` : ''}` : ''}`;
+  if (withIcon && !link.querySelector('.session-file-link-icon')) {
+    const iconSpan = document.createElement('span');
+    iconSpan.className = 'session-file-link-icon';
+    iconSpan.setAttribute('aria-hidden', 'true');
+    iconSpan.innerHTML = fileLinkIcon(ref.path);
+    link.prepend(iconSpan);
+  }
 }
 
 /**
@@ -144,7 +188,7 @@ export function sessionMarkdown(text: string, baseDir?: string): string {
       image.removeAttribute('src'); image.dataset.fileImage = ref.path; image.loading = 'lazy';
       if (!parent) {
         const link = document.createElement('a');
-        link.setAttribute('href', src); markFileLink(link, ref); link.classList.add('session-file-image');
+        link.setAttribute('href', src); markFileLink(link, ref, false); link.classList.add('session-file-image');
         image.replaceWith(link); link.append(image);
       }
     } else if (target.kind === 'web' && !parent) {
@@ -183,19 +227,37 @@ function structuredSignature(value: unknown, depth = 0): string {
   return `object:${keys.length}{${sample.map(key => `${key}:${structuredSignature((value as Record<string, unknown>)[key], depth + 1)}`).join('|')}}`;
 }
 
-export function sessionLogKey(rounds: SessionRound[], pendingInputs: SessionInput[], expandedOutputs: ReadonlySet<string>, systemEvents: readonly SessionSystemEvent[] = []): string {
+export function sessionLogKey(
+  rounds: SessionRound[],
+  pendingInputs: SessionInput[],
+  expandedOutputs: ReadonlySet<string>,
+  systemEvents: readonly SessionSystemEvent[] = [],
+  uiState?: {
+    dismissedSystemEvents?: ReadonlySet<string>;
+    expandedUserMsgs?: ReadonlySet<string>;
+    expandedDiffCards?: ReadonlySet<number>;
+    showAllDiffCards?: ReadonlySet<number>;
+  },
+): string {
   const roundStates = rounds.map(round => [
     round.number, round.state, round.durationMs, round.thinkingTokens, round.source,
     round.inputs.map(input => [input.seq, input.at, input.delivered, contentSignature(input.text), input.attachments?.map(item => item.id), input.skills?.map(item => item.name)]),
     round.steps.map(step => [step.kind, step.id, step.name, step.status,
       contentSignature(step.text), structuredSignature(step.input ?? {}), contentSignature(step.output)]),
     contentSignature(round.conclusion),
-    round.diff,
+    round.diff ? [round.diff.attempt, round.diff.index, round.diff.files, round.diff.additions, round.diff.deletions, round.diff.error, round.diff.fileList?.length ?? 0] : undefined,
     round.intervention && [round.intervention.id, round.intervention.category, round.intervention.subtype, contentSignature(round.intervention.reason)],
+    round.agent?.id, round.handoff?.at,
   ]);
   const pending = pendingInputs.map(input => [input.seq, input.at, input.delivered, contentSignature(input.text), input.attachments?.map(item => item.id), input.skills?.map(item => item.name)]);
   const events = systemEvents.map(ev => [ev.id, ev.seq, ev.afterRound, ev.command, ev.status, contentSignature(ev.summary), contentSignature(ev.detail)]);
-  return JSON.stringify([roundStates, pending, [...expandedOutputs].sort(), events]);
+  const extra = uiState ? [
+    [...(uiState.dismissedSystemEvents ?? [])].sort(),
+    [...(uiState.expandedUserMsgs ?? [])].sort(),
+    [...(uiState.expandedDiffCards ?? [])].sort((a, b) => a - b),
+    [...(uiState.showAllDiffCards ?? [])].sort((a, b) => a - b),
+  ] : undefined;
+  return JSON.stringify(extra ? [roundStates, pending, [...expandedOutputs].sort(), events, extra] : [roundStates, pending, [...expandedOutputs].sort(), events]);
 }
 
 export function visibleSessionRounds(rounds: SessionRound[], limit: number): SessionRound[] {
@@ -240,13 +302,47 @@ function stepStateLabel(step: SessionStep): string {
   return step.status === 'running' ? '进行中' : step.status === 'failed' ? '未完成' : step.status === 'ok' ? '完成' : step.output !== undefined ? '已返回' : '状态未知';
 }
 
-function stepHtml(step: SessionStep, expandedOutputs: ReadonlySet<string>, openSteps: ReadonlySet<string>, worktree?: string): string {
-  if (step.kind === 'text') return `<div class="session-process-text">${esc(step.text)}</div>`;
+function stepIconHtml(kind: SessionStep['kind']): string {
+  if (kind === 'edit' || kind === 'command' || kind === 'read' || kind === 'search') return FLOW_ICONS[kind];
+  if (kind === 'compact') return FLOW_ICONS.compact;
+  return FLOW_ICONS.other;
+}
+
+function activityIconHtml(kind: ActivityIconKind): string {
+  return FLOW_ICONS[kind];
+}
+
+function runningStepVerb(step: SessionStep): string {
+  if (step.kind === 'command') return '正在运行';
+  if (step.kind === 'read') return '正在读取';
+  if (step.kind === 'search') return '正在搜索';
+  if (step.kind === 'edit') return '正在编辑';
+  return `正在执行 ${compactLine(step.name, 36)}`;
+}
+
+function singleStepVerb(step: SessionStep): string {
+  if (step.kind === 'command') return step.status === 'failed' ? '运行失败' : '已运行';
+  if (step.kind === 'read') return step.status === 'failed' ? '读取失败' : '已读取';
+  if (step.kind === 'search') return step.status === 'failed' ? '搜索失败' : '已搜索';
+  if (step.kind === 'edit') return step.status === 'failed' ? '编辑失败' : '已编辑';
+  return compactLine(step.name, 48);
+}
+
+function renderProcessMarkdown(text: string): string {
+  return typeof document === 'undefined' ? `<p>${esc(text)}</p>` : sessionMarkdown(text);
+}
+
+function stepHtml(step: SessionStep, expandedOutputs: ReadonlySet<string>, openSteps: ReadonlySet<string>, worktree?: string, child = false): string {
+  if (step.kind === 'text') return `<div class="session-process-text session-markdown">${renderProcessMarkdown(step.text ?? '')}</div>`;
   const detail = compactStepDetail(step, worktree);
   const name = compactLine(stripWorktreePrefix(step.name, worktree), 48);
   const isOpen = openSteps.has(step.id);
   const content = isOpen ? sessionToolContentHtml(step, expandedOutputs, worktree) : '';
-  return `<details class="session-tool" data-step="${esc(step.id)}"><summary><span class="session-tool-state">${stepStateLabel(step)}</span><b>${esc(name)}</b><code>${esc(detail)}</code></summary>
+  const verb = child ? (detail ? '' : name) : singleStepVerb(step);
+  const showState = step.status === 'failed' || (step.status === undefined && step.output !== undefined);
+  const stateHtml = showState ? `<span class="session-tool-state${step.status === 'failed' ? ' is-failed' : ''}">${stepStateLabel(step)}</span>` : '';
+  const targetText = detail || (verb !== name ? name : '');
+  return `<details class="session-tool${child ? ' is-child' : ''}${step.status === 'failed' ? ' is-failed' : ''}" data-step="${esc(step.id)}"${isOpen ? ' open data-rendered-open="true"' : ''}><summary class="session-flow-row"><span class="session-flow-icon" aria-hidden="true">${stepIconHtml(step.kind)}</span>${verb ? `<span class="session-tool-verb">${esc(verb)}</span>` : ''}${targetText ? `<code class="session-tool-target">${esc(targetText)}</code>` : ''}${stateHtml}<span class="session-flow-chev" aria-hidden="true">${FLOW_ICONS.chevRight}</span></summary>
     <div class="session-tool-content" data-session-tool-content${isOpen ? ' data-loaded="true"' : ''}>${content}</div></details>`;
 }
 
@@ -256,19 +352,37 @@ function thinkingStatusLabel(thinkingTokens?: number): string {
     : '';
 }
 
-function processPreviewHtml(steps: SessionStep[], worktree?: string, thinkingTokens?: number): string {
-  const meaningful = steps.filter(step => step.kind !== 'text' || Boolean(step.text?.trim()));
-  const thinkingLabel = thinkingStatusLabel(thinkingTokens);
-  if (!meaningful.length) {
-    return `<div class="session-process-preview" data-session-process-preview><div class="session-process-preview-row"><span class="session-process-preview-text">${esc(thinkingLabel || '正在准备这一轮…')}</span></div></div>`;
+function processBlockHtml(
+  block: ProcessBlock,
+  expandedOutputs: ReadonlySet<string>,
+  openSteps: ReadonlySet<string>,
+  openGroups: ReadonlySet<string>,
+  closedImageGroups: ReadonlySet<string>,
+  worktree?: string,
+): string {
+  if (block.kind === 'compact') {
+    const icon = block.status === 'running' ? FLOW_ICONS.spinner : FLOW_ICONS.compact;
+    return `<div class="session-flow-row session-flow-compact is-${block.status}" data-compact-step="${esc(block.id)}"><span class="session-flow-icon${block.status === 'running' ? ' is-spin' : ''}" aria-hidden="true">${icon}</span><span class="session-flow-label">${esc(block.label)}</span></div>`;
   }
-  const rows = meaningful.slice(thinkingLabel ? -1 : -2).map(step => step.kind === 'text'
-    ? `<div class="session-process-preview-row"><span class="session-process-preview-text">${esc(compactLine(stripWorktreePrefix(step.text ?? '', worktree), 120))}</span></div>`
-    : `<div class="session-process-preview-row"><span class="session-tool-state">${stepStateLabel(step)}</span><b>${esc(compactLine(stripWorktreePrefix(step.name, worktree), 48))}</b><code>${esc(compactStepDetail(step, worktree))}</code></div>`);
-  if (thinkingLabel) {
-    rows.push(`<div class="session-process-preview-row"><span class="session-process-preview-text">${esc(thinkingLabel)}</span></div>`);
+  if (block.kind === 'text') {
+    return `<div class="session-process-text session-markdown">${renderProcessMarkdown(block.text)}</div>`;
   }
-  return `<div class="session-process-preview" data-session-process-preview>${rows.join('')}</div>`;
+  if (block.kind === 'images') {
+    const open = !closedImageGroups.has(block.id);
+    return `<details class="session-image-group" data-image-group="${esc(block.id)}"${open ? ' open data-rendered-open="true"' : ''}><summary class="session-flow-row"><span class="session-flow-icon" aria-hidden="true">${FLOW_ICONS.image}</span><span class="session-flow-label">已查看 ${block.images.length} 张图像</span><span class="session-flow-chev" aria-hidden="true">${FLOW_ICONS.chevRight}</span></summary><div class="session-viewed-thumbs">${block.images.map(img => `<button type="button" class="session-viewed-thumb" data-file-image-zoom="${esc(img.path)}" data-viewed-image-path="${esc(img.path)}" title="${esc(img.path)}"><img data-file-image="${esc(img.path)}" data-viewed-fallback="true" alt="${esc(img.path)}"></button>`).join('')}</div></details>`;
+  }
+  if (block.kind === 'running') {
+    const step = block.step;
+    const detail = compactStepDetail(step, worktree) || compactLine(stripWorktreePrefix(step.name, worktree), 48);
+    const isOpen = openSteps.has(step.id);
+    const content = isOpen ? sessionToolContentHtml(step, expandedOutputs, worktree) : '';
+    return `<details class="session-tool is-running-tail" data-step="${esc(step.id)}"${isOpen ? ' open data-rendered-open="true"' : ''}><summary class="session-flow-row is-running"><span class="session-flow-icon is-spin" aria-hidden="true">${FLOW_ICONS.spinner}</span><span class="session-tool-verb">${esc(runningStepVerb(step))}</span><code class="session-tool-target">${esc(detail)}</code></summary><div class="session-tool-content" data-session-tool-content${isOpen ? ' data-loaded="true"' : ''}>${content}</div></details>`;
+  }
+  if (block.single) {
+    return stepHtml(block.steps[0], expandedOutputs, openSteps, worktree, false);
+  }
+  const groupOpen = openGroups.has(block.id);
+  return `<details class="session-activity-group" data-activity-group="${esc(block.id)}" data-read-group="${esc(block.id)}"${groupOpen ? ' open data-rendered-open="true"' : ''}><summary class="session-flow-row"><span class="session-flow-icon" aria-hidden="true">${activityIconHtml(block.icon)}</span><span class="session-flow-label">${esc(block.label)}</span><span class="session-flow-chev" aria-hidden="true">${FLOW_ICONS.chevRight}</span></summary><div class="session-tree-children">${block.steps.map(step => stepHtml(step, expandedOutputs, openSteps, worktree, true)).join('')}</div></details>`;
 }
 
 function renderUserMessageHtml(text: string, skills?: readonly SessionInputSkill[]): string {
@@ -292,21 +406,118 @@ function renderUserMessageHtml(text: string, skills?: readonly SessionInputSkill
   return out;
 }
 
-function sessionSystemEventsHtml(events: readonly SessionSystemEvent[]): string {
+function isLongUserMessage(text: string): boolean {
+  if (!text) return false;
+  const lines = text.split('\n');
+  if (lines.length > 8) return true;
+  let visualLines = 0;
+  for (const line of lines) {
+    let units = 0;
+    for (const ch of line) units += (ch.codePointAt(0) ?? 0) > 0xff ? 2 : 1;
+    visualLines += Math.max(1, Math.ceil(units / 76));
+    if (visualLines > 8) return true;
+  }
+  return false;
+}
+
+function sessionSystemEventsHtml(events: readonly DisplaySystemEvent[], openDetails: ReadonlySet<string> = new Set()): string {
   if (!events.length) return '';
-  return events.map(ev => `<div class="session-system-event is-${esc(ev.status)}" data-system-event="${esc(ev.id)}" data-command="${esc(ev.command)}"><div class="session-system-event-row"><span class="session-system-event-dot" aria-hidden="true"></span><code>/${esc(ev.command)}</code><span class="session-system-event-summary">${esc(ev.summary)}</span><span class="session-system-event-time">${esc(since(ev.at))}前</span></div>${ev.detail ? `<details class="session-system-event-detail"><summary>查看详情</summary><pre><code>${esc(ev.detail)}</code></pre></details>` : ''}</div>`).join('');
+  return `<div class="session-system-strip">${events.map(ev => {
+    const staleClass = ev.stale ? ' is-stale' : '';
+    if (ev.command === 'clear' && ev.status === 'ok') {
+      return `<div class="session-system-event session-system-clear is-ok${staleClass}" data-system-event="${esc(ev.id)}" data-command="${esc(ev.command)}" role="separator"><span>上下文已清空</span></div>`;
+    }
+    if (ev.status === 'running') {
+      return `<div class="session-system-event is-running" data-system-event="${esc(ev.id)}" data-command="${esc(ev.command)}"><div class="session-system-event-row"><span class="session-flow-icon is-spin" aria-hidden="true">${FLOW_ICONS.spinner}</span><span class="session-system-event-summary">${esc(ev.summary)}</span></div></div>`;
+    }
+    if (ev.status === 'failed') {
+      const detailOpen = openDetails.has(ev.id);
+      const dismissBtn = `<button type="button" class="session-system-dismiss" data-system-event-dismiss="${esc(ev.id)}" aria-label="忽略此提示" title="忽略">${FLOW_ICONS.close}</button>`;
+      if (ev.detail) {
+        return `<div class="session-system-event is-failed${staleClass}" data-system-event="${esc(ev.id)}" data-command="${esc(ev.command)}"><div class="session-system-event-head"><details class="session-system-event-detail" data-system-detail="${esc(ev.id)}"${detailOpen ? ' open' : ''}><summary class="session-system-event-row"><span class="session-flow-icon" aria-hidden="true">${FLOW_ICONS.compact}</span><span class="session-system-event-summary">${esc(ev.summary)}</span><span class="session-system-detail-cue">· 查看详情 ${FLOW_ICONS.chevRight}</span></summary><pre><code>${esc(ev.detail)}</code></pre></details>${dismissBtn}</div></div>`;
+      }
+      return `<div class="session-system-event is-failed${staleClass}" data-system-event="${esc(ev.id)}" data-command="${esc(ev.command)}"><div class="session-system-event-head"><div class="session-system-event-row"><span class="session-flow-icon" aria-hidden="true">${FLOW_ICONS.compact}</span><span class="session-system-event-summary">${esc(ev.summary)}</span></div>${dismissBtn}</div></div>`;
+    }
+    if (ev.detail) {
+      const detailOpen = openDetails.has(ev.id);
+      return `<div class="session-system-event is-ok${staleClass}" data-system-event="${esc(ev.id)}" data-command="${esc(ev.command)}"><details class="session-system-event-detail" data-system-detail="${esc(ev.id)}"${detailOpen ? ' open' : ''}><summary class="session-system-event-row"><span class="session-flow-icon" aria-hidden="true">${FLOW_ICONS.compact}</span><span class="session-system-event-summary">${esc(ev.summary)}</span><span class="session-flow-chev" aria-hidden="true">${FLOW_ICONS.chevRight}</span></summary><pre><code>${esc(ev.detail)}</code></pre></details></div>`;
+    }
+    return `<div class="session-system-event is-ok${staleClass}" data-system-event="${esc(ev.id)}" data-command="${esc(ev.command)}"><div class="session-system-event-row"><span class="session-flow-icon" aria-hidden="true">${FLOW_ICONS.compact}</span><span class="session-system-event-summary">${esc(ev.summary)}</span></div></div>`;
+  }).join('')}</div>`;
+}
+
+function sessionRoundDiffHtml(
+  round: SessionRound,
+  isLatestRound: boolean,
+  expandedDiffCards: ReadonlySet<number>,
+  showAllDiffCards: ReadonlySet<number>,
+): string {
+  const diff = round.diff;
+  if (!diff) return '';
+  if (diff.error) return `<p class="setup-note session-diff-error">${esc(diff.error)}</p>`;
+  if (!diff.files) return '';
+  const files = diff.fileList ?? [];
+  const hasList = files.length > 0;
+  const cardExpanded = hasList && (isLatestRound || expandedDiffCards.has(round.number));
+  const showAll = showAllDiffCards.has(round.number);
+  const visible = showAll ? files : files.slice(0, 3);
+  const hiddenCount = Math.max(0, files.length - visible.length);
+  const truncatedCount = Math.max(0, diff.files - files.length);
+  const collapsedClass = cardExpanded ? '' : ' is-collapsed';
+  const toggleBtn = !isLatestRound && hasList
+    ? `<button type="button" class="session-diff-toggle" data-diff-card-toggle="${round.number}" aria-expanded="${cardExpanded ? 'true' : 'false'}">${cardExpanded ? `收起 ${FLOW_ICONS.chevUp}` : `展开 ${FLOW_ICONS.chevRight}`}</button>`
+    : '';
+  const moreBtn = files.length > 3
+    ? `<button type="button" class="session-diff-more" data-diff-card-more="${round.number}" aria-expanded="${showAll ? 'true' : 'false'}">${showAll ? `收起文件列表 ${FLOW_ICONS.chevUp}` : `再显示 ${hiddenCount} 个文件 ${FLOW_ICONS.chevDown}`}</button>`
+    : '';
+  const truncatedHint = truncatedCount > 0 && (showAll || files.length <= 3)
+    ? `<button type="button" class="session-diff-more is-truncated" data-session-diff-round="${round.number}">还有 ${truncatedCount} 个文件未在此列出，点击「查看变更」浏览全部</button>`
+    : '';
+  const rowsHtml = cardExpanded
+    ? `<div class="session-diff-card-rows">${visible.map(file => {
+        const { dir, name } = splitDiffFilePath(file.path);
+        const badge = diffFileStatusLabel(file.status);
+        const nums = file.binary
+          ? '<span class="session-diff-file-nums is-binary">二进制</span>'
+          : `<span class="session-diff-file-nums n"><span class="is-add">+${file.additions}</span><span class="is-del">−${file.deletions}</span></span>`;
+        return `<button type="button" class="session-diff-file-row" data-session-diff-round="${round.number}" data-session-diff-round-file="${esc(file.path)}" title="${esc(file.path)}"><span class="session-diff-file-path">${dir ? `<span class="session-diff-dir">${esc(dir)}</span>` : ''}<span class="session-diff-name">${esc(name)}</span>${badge ? `<span class="session-diff-badge">${esc(badge)}</span>` : ''}</span>${nums}</button>`;
+      }).join('')}</div>${moreBtn}${truncatedHint}`
+    : '';
+  return `<section class="session-diff-card${collapsedClass}" data-diff-card="${round.number}" aria-label="本轮文件变更"><div class="session-diff-card-head"><span class="session-diff-card-icon" aria-hidden="true">${FLOW_ICONS.diff}</span><div class="session-diff-card-meta"><span class="session-diff-card-title">已编辑 ${diff.files} 个文件</span><span class="session-diff-stats n"><span class="is-add">+${diff.additions}</span><span class="is-del">−${diff.deletions}</span></span></div><div class="session-diff-card-actions">${toggleBtn}<button type="button" class="session-diff-open-btn" data-session-diff-round="${round.number}">查看变更</button></div></div>${rowsHtml}</section>`;
+}
+
+export interface SessionRoundsRenderOptions {
+  openTurns?: ReadonlySet<string>;
+  openGroups?: ReadonlySet<string>;
+  closedImageGroups?: ReadonlySet<string>;
+  openSystemDetails?: ReadonlySet<string>;
+  dismissedSystemEvents?: ReadonlySet<string>;
+  expandedUserMsgs?: ReadonlySet<string>;
+  expandedDiffCards?: ReadonlySet<number>;
+  showAllDiffCards?: ReadonlySet<number>;
 }
 
 const interventionLabels: Record<InterventionCategory, string> = { called: '被叫', proactive: '主动', acceptance: '验收', handoff: '转交', escape: '逃生' };
 const interventionCategories: InterventionCategory[] = ['called', 'proactive', 'acceptance', 'handoff', 'escape'];
 /**
- * @param agentName 本会话交接后每轮按 round.agent 显示说话的 Agent，并在交接后的第一轮上方画分隔；缺省时都用 speaker
+ * @param agentName 本会话交接后每轮按 round.agent 显示说话的 Agent，并在交接后的第一轮上方画分隔；单 Agent 会话省略冗余抬头
  */
-export function sessionRoundsHtml(rounds: SessionRound[], expandedOutputs: ReadonlySet<string> = new Set(), openSteps: ReadonlySet<string> = new Set(), speaker = 'Claude', worktree?: string, systemEvents: readonly SessionSystemEvent[] = [], agentName?: (agentId: string) => string): string {
-  const byAfterRound = new Map<number, SessionSystemEvent[]>();
-  const trailingEvents: SessionSystemEvent[] = [];
+export function sessionRoundsHtml(
+  rounds: SessionRound[],
+  expandedOutputs: ReadonlySet<string> = new Set(),
+  openSteps: ReadonlySet<string> = new Set(),
+  speaker = 'Claude',
+  worktree?: string,
+  systemEvents: readonly SessionSystemEvent[] = [],
+  agentName?: (agentId: string) => string,
+  options: SessionRoundsRenderOptions = {},
+): string {
+  const lastRoundNumber = rounds.at(-1)?.number ?? 0;
+  const normalizedEvents = normalizeSystemEvents(systemEvents, lastRoundNumber, options.dismissedSystemEvents);
+  const byAfterRound = new Map<number, DisplaySystemEvent[]>();
+  const trailingEvents: DisplaySystemEvent[] = [];
   const roundNumbers = new Set(rounds.map(r => r.number));
-  for (const ev of systemEvents) {
+  for (const ev of normalizedEvents) {
     if (ev.afterRound === 0 || roundNumbers.has(ev.afterRound)) {
       const bucket = byAfterRound.get(ev.afterRound) ?? [];
       bucket.push(ev);
@@ -315,24 +526,55 @@ export function sessionRoundsHtml(rounds: SessionRound[], expandedOutputs: Reado
       trailingEvents.push(ev);
     }
   }
-  const leadingHtml = sessionSystemEventsHtml(byAfterRound.get(0) ?? []);
-  const roundsHtml = rounds.map(round => {
+  const distinctAgents = new Set(rounds.map(r => r.agent?.id).filter(Boolean));
+  const showSpeaker = rounds.some(r => Boolean(r.handoff)) || distinctAgents.size > 1;
+  const openGroups = options.openGroups ?? new Set<string>();
+  const closedImageGroups = options.closedImageGroups ?? new Set<string>();
+  const openSystemDetails = options.openSystemDetails ?? new Set<string>();
+  const expandedUserMsgs = options.expandedUserMsgs ?? new Set<string>();
+  const expandedDiffCards = options.expandedDiffCards ?? new Set<number>();
+  const showAllDiffCards = options.showAllDiffCards ?? new Set<number>();
+
+  const leadingHtml = sessionSystemEventsHtml(byAfterRound.get(0) ?? [], openSystemDetails);
+  const roundsHtml = rounds.map((round, roundIdx) => {
     const running = round.state === 'running';
-    const groups = groupSessionSteps(round.steps).map(group => group.length > 1
-      ? `<details class="session-read-group" data-read-group="${esc(group[0].id)}"><summary>${group.every(step => step.kind === 'read') ? `读了 ${group.length} 个文件` : `读取与搜索 ${group.length} 项`}</summary>${group.map(step => stepHtml(step, expandedOutputs, openSteps, worktree)).join('')}</details>` : group.map(step => stepHtml(step, expandedOutputs, openSteps, worktree)).join('')).join('');
-    const afterHtml = sessionSystemEventsHtml(byAfterRound.get(round.number) ?? []);
+    const isLatestRound = roundIdx === rounds.length - 1;
+    const processOpen = options.openTurns ? options.openTurns.has(String(round.number)) : running;
+    const blocks = buildProcessBlocks(round.steps, { running, worktree });
+    const thinkingLabel = running ? thinkingStatusLabel(round.thinkingTokens) : '';
+    const blocksHtml = blocks.map(block => processBlockHtml(block, expandedOutputs, openSteps, openGroups, closedImageGroups, worktree)).join('');
+    const thinkingHtml = thinkingLabel
+      ? `<div class="session-flow-row is-running session-thinking-row"><span class="session-flow-icon is-spin" aria-hidden="true">${FLOW_ICONS.spinner}</span><span class="session-flow-label">${esc(thinkingLabel)}</span></div>`
+      : '';
+    const emptyRunningHtml = running && !blocks.length && !thinkingLabel
+      ? `<div class="session-flow-row is-running"><span class="session-flow-icon is-spin" aria-hidden="true">${FLOW_ICONS.spinner}</span><span class="session-flow-label">正在准备这一轮…</span></div>`
+      : '';
+    const showProcess = running || blocks.length > 0 || round.durationMs !== undefined;
+    const processHtml = showProcess
+      ? `<details class="session-process" data-turn="${round.number}"${processOpen ? ' open data-rendered-open="true"' : ''}><summary class="${running ? 'is-running' : ''}">${running ? `<span>正在运行</span> <span class="n" data-running-clock>${sessionDuration(round.inputs[0] ? Date.now() - Date.parse(round.inputs[0].at) : 0)}</span>` : round.durationMs !== undefined ? `<span>用时</span> <span class="n">${sessionDuration(round.durationMs)}</span>` : '<span>执行过程</span>'}${FLOW_ICONS.chevRight}</summary><div class="session-process-body">${blocksHtml}${thinkingHtml}${emptyRunningHtml || (!blocks.length && !thinkingLabel ? '<p class="setup-note">这一轮没有工具调用记录。</p>' : '')}</div></details>`
+      : '';
+    const afterHtml = sessionSystemEventsHtml(byAfterRound.get(round.number) ?? [], openSystemDetails);
     const roundSpeaker = round.agent && agentName ? agentName(round.agent.id) : speaker;
     const divider = round.handoff ? `<div class="session-handoff-divider" role="separator" data-handoff-divider="${round.number}"><span>${esc(handoffDividerText(round.handoff, round.number, agentName ?? (id => id)))}</span></div>` : '';
+    const inputsHtml = round.inputs.map(input => {
+      const msgKey = `${round.number}:${input.seq}`;
+      const isLong = isLongUserMessage(input.text);
+      const isExpanded = expandedUserMsgs.has(msgKey);
+      return `<div class="session-user-row"><div class="session-user${isLong && !isExpanded ? ' is-clamped' : ''}" data-user-msg="${esc(msgKey)}">${round.source === 'terminal' ? '<span class="session-user-source">终端</span>' : ''}${input.text ? `<div class="session-user-body">${renderUserMessageHtml(input.text, input.skills)}</div>` : ''}${isLong ? `<button type="button" class="session-user-toggle" data-user-msg-toggle="${esc(msgKey)}" aria-expanded="${isExpanded ? 'true' : 'false'}">${isExpanded ? `收起 ${FLOW_ICONS.chevUp}` : `展开全部 ${FLOW_ICONS.chevDown}`}</button>` : ''}${inputAttachmentsHtml(input.attachments)}</div></div>`;
+    }).join('');
+    const answerHtml = round.conclusion
+      ? `<div class="session-answer${round.state === 'question' || round.state === 'waiting' ? ' is-question' : ''}">${showSpeaker ? `<p class="session-speaker">${esc(roundSpeaker)}</p>` : ''}<div class="session-markdown">${sessionMarkdown(round.conclusion)}</div>${round.intervention ? `<label class="session-intervention">介入 <select data-intervention-category="${round.intervention.id}" data-intervention-subtype="${esc(round.intervention.subtype)}" aria-label="本轮介入分类">${interventionCategories.map(category => `<option value="${category}"${category === round.intervention!.category ? ' selected' : ''}>${interventionLabels[category]}</option>`).join('')}</select></label>` : ''}</div>`
+      : '';
+    const diffHtml = sessionRoundDiffHtml(round, isLatestRound, expandedDiffCards, showAllDiffCards);
     return `${divider}<article class="session-round" data-round="${round.number}" data-state="${round.state}">
-      ${round.inputs.map(input => `<div class="session-user"><span class="session-speaker">${round.source === 'terminal' ? '你 · 终端' : '你'}</span>${input.text ? `<div>${renderUserMessageHtml(input.text, input.skills)}</div>` : ''}${inputAttachmentsHtml(input.attachments)}</div>`).join('')}
-      <details class="session-process" data-turn="${round.number}"><summary>${running ? `正在运行 <span class="n" data-running-clock>${sessionDuration(round.inputs[0] ? Date.now() - Date.parse(round.inputs[0].at) : 0)}</span>` : round.durationMs !== undefined ? `用时 <span class="n">${sessionDuration(round.durationMs)}</span>` : '执行过程'}</summary><div class="session-process-body">${groups || `<p class="setup-note">${esc((running && thinkingStatusLabel(round.thinkingTokens)) || '正在准备这一轮…')}</p>`}</div></details>
-      ${running ? processPreviewHtml(round.steps, worktree, round.thinkingTokens) : ''}
-      ${round.conclusion ? `<div class="session-answer${round.state === 'question' || round.state === 'waiting' ? ' is-question' : ''}"><p class="session-speaker">${esc(roundSpeaker)}</p><div class="session-markdown">${sessionMarkdown(round.conclusion)}</div>${round.intervention ? `<label class="session-intervention">介入 <select data-intervention-category="${round.intervention.id}" data-intervention-subtype="${esc(round.intervention.subtype)}" aria-label="本轮介入分类">${interventionCategories.map(category => `<option value="${category}"${category === round.intervention!.category ? ' selected' : ''}>${interventionLabels[category]}</option>`).join('')}</select></label>` : ''}</div>` : ''}
-      ${round.diff?.error ? `<p class="setup-note">${esc(round.diff.error)}</p>` : round.diff?.files ? `<button class="btn-ghost session-round-changes" data-session-diff-round="${round.number}">改了 ${round.diff.files} 个文件 <span class="n">+${round.diff.additions} −${round.diff.deletions}</span></button>` : ''}
+      ${inputsHtml}
+      ${processHtml}
+      ${answerHtml}
+      ${diffHtml}
       ${round.state === 'interrupted' ? '<p class="session-interrupted">这一轮已中断，等你继续。</p>' : ''}
     </article>${afterHtml}`;
   }).join('');
-  return `${leadingHtml}${roundsHtml}${sessionSystemEventsHtml(trailingEvents)}`;
+  return `${leadingHtml}${roundsHtml}${sessionSystemEventsHtml(trailingEvents, openSystemDetails)}`;
 }
 
 export class CockpitApp {
@@ -400,6 +642,16 @@ export class CockpitApp {
   private readonly loadedOlderRounds = new Map<string, SessionRound[]>();
   private readonly summaryRounds = new Map<string, SessionRound[]>();
   private readonly historyLoading = new Set<string>();
+  /** 轮次过程流展开/收起记忆（按 workItemId:round 隔离）：运行中主动查过内部步骤时结束不强行合上 */
+  private readonly manualOpenTurns = new Set<string>();
+  private readonly manualClosedTurns = new Set<string>();
+  private readonly previouslyRunningTurns = new Set<string>();
+  /** 超长用户输入展开态与改动卡片展开态（按会话 id 隔离） */
+  private readonly expandedUserMsgs = new Map<string, Set<string>>();
+  private readonly expandedDiffCards = new Map<string, Set<number>>();
+  private readonly showAllDiffCards = new Map<string, Set<number>>();
+  /** 用户手动忽略的系统事件（格式 `${workItemId}:${eventId}`，同步写入 localStorage） */
+  private readonly dismissedSystemEvents: Set<string>;
   private endedQuery = '';
   private endedOpen = false;
   private readonly collapsedProjects = new Set<string>();
@@ -433,6 +685,8 @@ export class CockpitApp {
   private fileTrigger?: HTMLElement;
   /** worktree 里图片的 blob: 预览（按「阶段:尝试:路径」缓存；会话有新一轮或换了会话时释放，避免显示旧图） */
   private readonly fileImages = new Map<string, Promise<string>>();
+  /** 当前 epoch 内已知读取失败的图片缓存键，避免流式刷新时反复重发 403/404 请求 */
+  private readonly failedFileImages = new Set<string>();
   private fileImageEpoch = '';
 
   constructor(private readonly client: CoreClient, private readonly root: HTMLElement, private readonly onSignOut: (message?: string) => void,
@@ -441,6 +695,7 @@ export class CockpitApp {
     private readonly timing: { pollIntervalMs?: number; minRetryMs?: number; maxRetryMs?: number } = {},
     private readonly opener: NativeOpener = desktopOpener()) {
     this.data = initial;
+    this.dismissedSystemEvents = CockpitApp.loadDismissedSystemEvents();
     this.attachments = new ComposerAttachments((file, name) => this.client.uploadAttachment(file, name), scope => this.renderComposerAttachments(scope));
     this.notificationTracker = notificationTracker ?? new CockpitNotificationTracker(client.baseUrl);
     if (initial) this.notificationTracker.seed(initial);
@@ -587,6 +842,7 @@ export class CockpitApp {
     this.attachmentPreviews.clear();
     for (const preview of this.fileImages.values()) void preview.then(url => URL.revokeObjectURL(url), () => undefined);
     this.fileImages.clear();
+    this.failedFileImages.clear();
   }
   focusTask(id: string): void {
     if (this.data?.items.some(item => item.workItem.id === id)) this.select(id);
@@ -1462,7 +1718,7 @@ export class CockpitApp {
     const content = this.root.querySelector<HTMLElement>('[data-cockpit-content]')!;
     if (content.dataset.session !== item.workItem.id || !content.querySelector('[data-session-log]')) {
       content.dataset.session = item.workItem.id;
-      content.innerHTML = `<header class="session-head" data-session-head></header><div class="session-log" data-session-log tabindex="0" aria-label="按轮会话"></div><div class="session-compose-wrap"><div data-session-approvals></div><form data-session-compose><div class="cockpit-composer cockpit-composer-reply"><div class="composer-switch-strip" data-session-switch-strip hidden></div><div class="composer-attachments-slot" data-composer-attachments="${esc(item.workItem.id)}"></div><div class="composer-editor-wrap"><div id="session-input-editor" class="composer-editor" data-composer-editor="session" data-placeholder="" data-empty="true" data-maxlength="8000" role="textbox" aria-multiline="true" aria-label="给 Agent 的消息" contenteditable="true"></div><textarea id="session-input" class="composer-value-mirror" name="input" rows="2" maxlength="8000" tabindex="-1" aria-hidden="true"></textarea></div><div class="cockpit-composer-bar session-compose-actions"><div class="cockpit-composer-controls">${ATTACH_CONTROL}<div class="session-switch-slot" data-session-switch></div></div><div class="session-actions cockpit-composer-submit"><div data-session-context></div><span class="cockpit-me-control cockpit-session-compose-controls" data-session-compose-controls></span><button class="composer-round-btn" type="submit" data-session-primary data-mode="idle" aria-label="发送">${ROUND_BUTTON_ICONS.idle}</button></div></div></div><div class="session-compose-foot"><span class="setup-note" data-input-note></span><span class="session-compose-hints" data-session-compose-hints hidden></span></div><p class="session-feedback" data-cockpit-feedback role="alert" hidden></p></form></div><aside class="session-diff" data-session-diff hidden role="dialog" tabindex="-1" aria-label="只读改动视图"></aside><aside class="session-diff session-file" data-session-file hidden role="dialog" tabindex="-1" aria-label="查看文件"></aside>`;
+      content.innerHTML = `<header class="session-head" data-session-head></header><div class="session-log-shell"><div class="session-log" data-session-log tabindex="0" aria-label="按轮会话"></div><button type="button" class="session-scroll-bottom" data-session-scroll-bottom aria-label="回到底部" title="回到底部" hidden>${FLOW_ICONS.arrowDown}</button></div><div class="session-compose-wrap"><div data-session-approvals></div><form data-session-compose><div class="cockpit-composer cockpit-composer-reply"><div class="composer-switch-strip" data-session-switch-strip hidden></div><div class="composer-attachments-slot" data-composer-attachments="${esc(item.workItem.id)}"></div><div class="composer-editor-wrap"><div id="session-input-editor" class="composer-editor" data-composer-editor="session" data-placeholder="" data-empty="true" data-maxlength="8000" role="textbox" aria-multiline="true" aria-label="给 Agent 的消息" contenteditable="true"></div><textarea id="session-input" class="composer-value-mirror" name="input" rows="2" maxlength="8000" tabindex="-1" aria-hidden="true"></textarea></div><div class="cockpit-composer-bar session-compose-actions"><div class="cockpit-composer-controls">${ATTACH_CONTROL}<div class="session-switch-slot" data-session-switch></div></div><div class="session-actions cockpit-composer-submit"><div data-session-context></div><span class="cockpit-me-control cockpit-session-compose-controls" data-session-compose-controls></span><button class="composer-round-btn" type="submit" data-session-primary data-mode="idle" aria-label="发送">${ROUND_BUTTON_ICONS.idle}</button></div></div></div><div class="session-compose-foot"><span class="setup-note" data-input-note></span><span class="session-compose-hints" data-session-compose-hints hidden></span></div><p class="session-feedback" data-cockpit-feedback role="alert" hidden></p></form></div><aside class="session-diff" data-session-diff hidden role="dialog" tabindex="-1" aria-label="只读改动视图"></aside><aside class="session-diff session-file" data-session-file hidden role="dialog" tabindex="-1" aria-label="查看文件"></aside>`;
       const draft = this.drafts.get(item.workItem.id) ?? '';
       const replyEditor = content.querySelector<HTMLElement>('[data-composer-editor="session"]')!;
       setComposerValue(replyEditor, draft, this.slashCtrl.skillsForScope('session'), { forceAll: true });
@@ -1495,7 +1751,7 @@ export class CockpitApp {
     const headerKey = JSON.stringify([item.workItem.title, archived, origin, originExists, session.state, session.branch, session.worktree, session.canAccept, session.resume, session.handoff, session.hibernated, session.retireAfterTurn, session.changes, resume, this.online, this.busy, this.escapeOptions, item.stage.status, sessionLabel(item)]);
     if (head.dataset.headerKey !== headerKey) {
       head.dataset.headerKey = headerKey;
-      head.innerHTML = `${originHtml}<div class="session-title-row"><h1><span class="n">#${callsign(item.workItem.id)}</span> ${esc(item.workItem.title)}</h1><span class="session-head-actions">${escapeAction}<button class="btn-line" data-session-diff-open${this.online && !this.busy ? '' : ' disabled'}>改动${session.changes ? ` <span class="n">+${session.changes.additions} −${session.changes.deletions}</span>` : ''}</button>${session.canAccept ? `<button class="btn-grease" data-session-accept${this.online && !this.busy ? '' : ' disabled'}>验收通过</button>` : ''}</span></div><div class="session-meta">${session.branch ? `<code title="${esc(session.worktree)}">${esc(session.branch)}</code>` : '<span>正在创建 worktree…</span>'}<span class="session-status">${esc(sessionLabel(item))}</span></div>${resume}`;
+      head.innerHTML = `${originHtml}<div class="session-title-row"><h1><span class="n">#${callsign(item.workItem.id)}</span> ${esc(item.workItem.title)}</h1><span class="session-head-actions">${escapeAction}<button class="btn-line" data-session-diff-open${this.online && !this.busy ? '' : ' disabled'}>改动${session.changes ? ` <span class="session-diff-stats n"><span class="is-add">+${session.changes.additions}</span><span class="is-del">−${session.changes.deletions}</span></span>` : ''}</button>${session.canAccept ? `<button class="btn-grease" data-session-accept${this.online && !this.busy ? '' : ' disabled'}>验收通过</button>` : ''}</span></div><div class="session-meta">${session.branch ? `<code title="${esc(session.worktree)}">${esc(session.branch)}</code>` : '<span>正在创建 worktree…</span>'}<span class="session-status">${esc(sessionLabel(item))}</span></div>${resume}`;
     }
     const controlsEl = content.querySelector<HTMLElement>('[data-session-compose-controls]')!;
     const composeControlsKey = this.sessionComposeControlsKey(item, agent, engine);
@@ -1542,23 +1798,57 @@ export class CockpitApp {
     const visibleCount = this.visibleRoundCounts.get(roundKey) ?? SESSION_ROUNDS_PER_PAGE;
     const visibleRounds = visibleSessionRounds(session.rounds, visibleCount);
     const systemEvents = session.systemEvents ?? [];
-    const key = sessionLogKey(visibleRounds, session.pendingInputs, this.expandedOutputs, systemEvents);
+    const dismissedForItem = this.dismissedEventsFor(item.workItem.id);
+    const expandedUserMsgsForItem = this.expandedUserMsgs.get(item.workItem.id);
+    const expandedDiffCardsForItem = this.expandedDiffCards.get(item.workItem.id);
+    const showAllDiffCardsForItem = this.showAllDiffCards.get(item.workItem.id);
+    const key = sessionLogKey(visibleRounds, session.pendingInputs, this.expandedOutputs, systemEvents, {
+      dismissedSystemEvents: dismissedForItem,
+      expandedUserMsgs: expandedUserMsgsForItem,
+      expandedDiffCards: expandedDiffCardsForItem,
+      showAllDiffCards: showAllDiffCardsForItem,
+    });
     if (key !== this.logKey) {
       const atBottom = log.scrollHeight - log.clientHeight - log.scrollTop < 60;
-      const opened = [...log.querySelectorAll<HTMLDetailsElement>('details[open][data-turn]')].map(details => details.dataset.turn!);
-      const tools = [...log.querySelectorAll<HTMLDetailsElement>('details[open][data-step]')].map(details => details.dataset.step!);
-      const readGroups = [...log.querySelectorAll<HTMLDetailsElement>('details[open][data-read-group]')].map(details => details.dataset.readGroup!);
+      const domOpenTurns = new Set([...log.querySelectorAll<HTMLDetailsElement>('details[open][data-turn]')].map(details => details.dataset.turn!));
+      const tools = new Set([...log.querySelectorAll<HTMLDetailsElement>('details[open][data-step]')].map(details => details.dataset.step!));
+      const openGroups = new Set([...log.querySelectorAll<HTMLDetailsElement>('details[open][data-activity-group]')].map(details => details.dataset.activityGroup!));
+      const closedImageGroups = new Set([...log.querySelectorAll<HTMLDetailsElement>('details[data-image-group]:not([open])')].map(details => details.dataset.imageGroup!));
+      const openSystemDetails = new Set([...log.querySelectorAll<HTMLDetailsElement>('details[open][data-system-detail]')].map(details => details.dataset.systemDetail!));
+      // 计算各轮次过程区展开态：运行中默认展开；刚结束时若用户未在运行中展开过内部步骤则自动收起
+      const openTurns = new Set<string>();
+      for (const round of visibleRounds) {
+        const numStr = String(round.number);
+        const turnKey = `${item.workItem.id}:${round.number}`;
+        if (round.state === 'running') {
+          this.previouslyRunningTurns.add(turnKey);
+          if (!this.manualClosedTurns.has(turnKey)) openTurns.add(numStr);
+        } else if (this.previouslyRunningTurns.has(turnKey)) {
+          this.previouslyRunningTurns.delete(turnKey);
+          this.manualClosedTurns.delete(turnKey);
+          if (this.manualOpenTurns.has(turnKey)) openTurns.add(numStr);
+        } else if (this.manualOpenTurns.has(turnKey) || (domOpenTurns.has(numStr) && !this.manualClosedTurns.has(turnKey))) {
+          openTurns.add(numStr);
+        }
+      }
       const scrollTop = log.scrollTop;
       const hasOlder = session.history ? (visibleRounds[0]?.number ?? 1) > 1 : visibleRounds.length < session.rounds.length;
       const older = hasOlder ? `<button class="btn-line session-history-more" type="button" data-session-load-older${this.historyLoading.has(roundKey) ? ' disabled' : ''}>${this.historyLoading.has(roundKey) ? '正在加载…' : '加载更早轮次'}</button>` : '';
-      const queued = session.pendingInputs.length ? `<div class="session-queued">${session.pendingInputs.map(input => `<p>${input.delivered ? '等待这一轮读取' : '正在送达'}：${esc([input.text, input.attachments?.length ? `附件 ${input.attachments.map(item => item.name).join('、')}` : ''].filter(Boolean).join(' · '))}</p>`).join('')}</div>` : '';
-      log.innerHTML = `${older}${sessionRoundsHtml(visibleRounds, this.expandedOutputs, new Set(tools), engineLabel(engine), session.worktree, systemEvents, id => this.agentName(id))}${queued}` || '<p class="setup-note">正在准备会话与第一轮输入…</p>';
-      for (const details of log.querySelectorAll<HTMLDetailsElement>('details[data-turn]')) if (opened.includes(details.dataset.turn!)) details.open = true;
-      for (const details of log.querySelectorAll<HTMLDetailsElement>('details[data-step]')) if (tools.includes(details.dataset.step!)) details.open = true;
-      for (const details of log.querySelectorAll<HTMLDetailsElement>('details[data-read-group]')) if (readGroups.includes(details.dataset.readGroup!)) details.open = true;
+      const queued = session.pendingInputs.length ? `<div class="session-queued">${session.pendingInputs.map(input => `<div class="session-user-row"><div class="session-user is-pending">${input.text ? `<div class="session-user-body">${esc(input.text)}</div>` : ''}${input.attachments?.length ? `<div class="session-queued-meta">附件 ${esc(input.attachments.map(att => att.name).join('、'))}</div>` : ''}<span class="session-queued-tag">${input.delivered ? '等待这一轮读取' : '正在送达'}</span></div></div>`).join('')}</div>` : '';
+      log.innerHTML = `${older}${sessionRoundsHtml(visibleRounds, this.expandedOutputs, tools, engineLabel(engine), session.worktree, systemEvents, id => this.agentName(id), {
+        openTurns,
+        openGroups,
+        closedImageGroups,
+        openSystemDetails,
+        dismissedSystemEvents: dismissedForItem,
+        expandedUserMsgs: expandedUserMsgsForItem,
+        expandedDiffCards: expandedDiffCardsForItem,
+        showAllDiffCards: showAllDiffCardsForItem,
+      })}${queued}` || '<p class="setup-note">正在准备会话与第一轮输入…</p>';
       log.scrollTop = atBottom ? log.scrollHeight : scrollTop;
       this.hydrateAttachmentPreviews(log);
       this.hydrateFileImages(log);
+      this.syncScrollBottomButton(log);
       this.logKey = key;
     }
     const running = session.rounds.find(round => round.state === 'running');
@@ -2358,6 +2648,34 @@ export class CockpitApp {
         else this.collapsedProjects.add(projectId);
         return;
       }
+      if (details.matches?.('details.session-process[data-turn]') && this.current) {
+        const wasOpen = details.dataset.renderedOpen === 'true';
+        if (details.open === wasOpen) return;
+        details.dataset.renderedOpen = details.open ? 'true' : 'false';
+        const turnKey = `${this.current.workItem.id}:${details.dataset.turn!}`;
+        if (details.open) {
+          this.manualOpenTurns.add(turnKey);
+          this.manualClosedTurns.delete(turnKey);
+        } else {
+          this.manualOpenTurns.delete(turnKey);
+          this.manualClosedTurns.add(turnKey);
+        }
+        return;
+      }
+      if (this.current && details.matches?.('details[data-activity-group], details[data-step], details[data-image-group]')) {
+        const wasOpen = details.dataset.renderedOpen === 'true';
+        if (details.open !== wasOpen) {
+          details.dataset.renderedOpen = details.open ? 'true' : 'false';
+          if (details.open) {
+            const parentTurn = details.closest<HTMLDetailsElement>('details.session-process[data-turn]');
+            if (parentTurn?.dataset.turn) {
+              const turnKey = `${this.current.workItem.id}:${parentTurn.dataset.turn}`;
+              this.manualOpenTurns.add(turnKey);
+              this.manualClosedTurns.delete(turnKey);
+            }
+          }
+        }
+      }
       if (!details.matches?.('details.session-tool[data-step]') || !details.open) return;
       const content = details.querySelector<HTMLElement>('[data-session-tool-content]');
       const item = this.current;
@@ -2687,10 +3005,48 @@ export class CockpitApp {
       }
       if (target.hasAttribute('data-session-accept') && this.current) { const item = this.current; void this.action(async () => { await this.client.acceptSession(item.stage.id, item.stage.attempts); }); }
       if (target.hasAttribute('data-session-diff-open')) void this.openDiff(undefined, undefined, target);
-      if (target.hasAttribute('data-session-diff-round')) void this.openDiff(Number(target.dataset.sessionDiffRound), undefined, target);
+      if (target.hasAttribute('data-session-diff-round')) void this.openDiff(Number(target.dataset.sessionDiffRound), target.dataset.sessionDiffRoundFile || undefined, target);
       if (target.hasAttribute('data-session-diff-file')) { const file = this.diff?.current?.files[Number(target.dataset.sessionDiffFile)]?.path; if (file !== undefined) void this.openDiff(this.diffRound, file); }
       if (target.hasAttribute('data-session-diff-expand')) { this.diffExpanded = true; const drawer = this.root.querySelector<HTMLElement>('[data-session-diff]'); if (drawer) this.renderDiff(drawer); }
       if (target.hasAttribute('data-session-diff-close')) this.closeDiff();
+      if (target.dataset.systemEventDismiss && this.current) {
+        this.dismissSystemEvent(this.current.workItem.id, target.dataset.systemEventDismiss);
+        return;
+      }
+      if (target.dataset.userMsgToggle && this.current) {
+        const set = this.expandedUserMsgs.get(this.current.workItem.id) ?? new Set<string>();
+        const key = target.dataset.userMsgToggle;
+        if (set.has(key)) set.delete(key); else set.add(key);
+        this.expandedUserMsgs.set(this.current.workItem.id, set);
+        this.logKey = ''; this.render();
+        return;
+      }
+      if (target.dataset.diffCardToggle && this.current) {
+        const roundNum = Number(target.dataset.diffCardToggle);
+        const set = this.expandedDiffCards.get(this.current.workItem.id) ?? new Set<number>();
+        if (set.has(roundNum)) set.delete(roundNum); else set.add(roundNum);
+        this.expandedDiffCards.set(this.current.workItem.id, set);
+        this.logKey = ''; this.render();
+        return;
+      }
+      if (target.dataset.diffCardMore && this.current) {
+        const roundNum = Number(target.dataset.diffCardMore);
+        const set = this.showAllDiffCards.get(this.current.workItem.id) ?? new Set<number>();
+        if (set.has(roundNum)) set.delete(roundNum); else set.add(roundNum);
+        this.showAllDiffCards.set(this.current.workItem.id, set);
+        this.logKey = ''; this.render();
+        return;
+      }
+      if (target.hasAttribute('data-session-scroll-bottom')) {
+        const log = this.root.querySelector<HTMLElement>('[data-session-log]');
+        if (log) {
+          const reduced = typeof window !== 'undefined' && typeof window.matchMedia === 'function' && window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+          if (typeof log.scrollTo === 'function') log.scrollTo({ top: log.scrollHeight, behavior: reduced ? 'auto' : 'smooth' });
+          else log.scrollTop = log.scrollHeight;
+          this.syncScrollBottomButton(log);
+        }
+        return;
+      }
       if (target.hasAttribute('data-session-load-older') && this.current) {
         this.loadOlderRounds(this.current, target.closest<HTMLElement>('[data-session-log]') ?? undefined);
       }
@@ -2825,7 +3181,9 @@ export class CockpitApp {
       if (this.contextMenu && (el.matches?.('.cockpit-nav-active') || el.matches?.('.cockpit-archive-body'))) {
         this.closeContextMenu();
       }
-      if (!el.matches?.('[data-session-log]') || el.scrollTop > 12 || !this.current) return;
+      if (!el.matches?.('[data-session-log]')) return;
+      this.syncScrollBottomButton(el);
+      if (el.scrollTop > 12 || !this.current) return;
       this.loadOlderRounds(this.current, el);
     }, { signal, passive: true, capture: true });
     window.addEventListener('resize', () => {
@@ -3199,8 +3557,14 @@ export class CockpitApp {
   /** 给回放里的图片附件填上预览；读不到的标成「已清理」 */
   private hydrateAttachmentPreviews(root: ParentNode): void {
     for (const image of root.querySelectorAll<HTMLImageElement>('img[data-attachment-image]')) {
-      void this.attachmentPreview(image.dataset.attachmentImage!).then(url => { image.src = url; },
-        () => { image.closest('.session-attachment')?.classList.add('is-missing'); image.replaceWith(Object.assign(document.createElement('span'), { textContent: '图片已清理', className: 'setup-note' })); });
+      void this.attachmentPreview(image.dataset.attachmentImage!).then(url => {
+        if (this.lifetime.signal.aborted || !image.isConnected) return;
+        image.src = url;
+      }, () => {
+        if (this.lifetime.signal.aborted || !image.isConnected) return;
+        image.closest('.session-attachment')?.classList.add('is-missing');
+        image.replaceWith(Object.assign(image.ownerDocument.createElement('span'), { textContent: '图片已清理', className: 'setup-note' }));
+      });
     }
   }
   /** 在查看框里打开一张图片附件 */
@@ -3340,12 +3704,85 @@ export class CockpitApp {
     const epoch = `${item.stage.id}:${item.stage.attempts}:${item.session.rounds.length}:${item.session.rounds.at(-1)?.state ?? ''}`;
     if (epoch !== this.fileImageEpoch) {
       for (const preview of this.fileImages.values()) void preview.then(url => URL.revokeObjectURL(url), () => undefined);
-      this.fileImages.clear(); this.fileImageEpoch = epoch;
+      this.fileImages.clear(); this.failedFileImages.clear(); this.fileImageEpoch = epoch;
     }
+    const replaceWithViewedFallback = (image: HTMLImageElement, filePath: string) => {
+      const doc = image.ownerDocument;
+      const thumb = image.closest<HTMLElement>('.session-viewed-thumb');
+      const fallback = doc.createElement('a');
+      fallback.className = 'session-viewed-fallback session-file-link';
+      fallback.setAttribute('href', '#');
+      fallback.dataset.linkKind = 'file';
+      fallback.dataset.filePath = filePath;
+      fallback.title = `在偃师里查看 ${filePath}`;
+      fallback.innerHTML = `<span class="session-flow-icon" aria-hidden="true">${FLOW_ICONS.read}</span><span>${esc(filePath)}</span>`;
+      (thumb ?? image).replaceWith(fallback);
+    };
     for (const image of root.querySelectorAll<HTMLImageElement>('img[data-file-image]:not([src])')) {
-      void this.fileImage(image.dataset.fileImage!).then(url => { image.src = url; },
-        error => { image.replaceWith(Object.assign(document.createElement('span'), { textContent: `图片读取失败：${(error as Error).message}`, className: 'setup-note' })); });
+      const filePath = image.dataset.fileImage!;
+      const cacheKey = `${item.stage.id}:${item.stage.attempts}:${filePath}`;
+      if (this.failedFileImages.has(cacheKey)) {
+        if (image.dataset.viewedFallback === 'true') replaceWithViewedFallback(image, filePath);
+        else image.replaceWith(Object.assign(image.ownerDocument.createElement('span'), { textContent: '图片读取失败', className: 'setup-note' }));
+        continue;
+      }
+      void this.fileImage(filePath).then(url => {
+        if (this.lifetime.signal.aborted || !image.isConnected) return;
+        image.src = url;
+      }, error => {
+        if (this.lifetime.signal.aborted) return;
+        this.failedFileImages.add(cacheKey);
+        if (!image.isConnected) return;
+        if (image.dataset.viewedFallback === 'true') {
+          replaceWithViewedFallback(image, filePath);
+          return;
+        }
+        image.replaceWith(Object.assign(image.ownerDocument.createElement('span'), { textContent: `图片读取失败：${(error as Error).message}`, className: 'setup-note' }));
+      });
     }
+  }
+
+  private static readonly DISMISSED_SYS_EVENTS_KEY = 'yanshi:dismissed-system-events';
+  private static loadDismissedSystemEvents(): Set<string> {
+    try {
+      const raw = globalThis.localStorage?.getItem(CockpitApp.DISMISSED_SYS_EVENTS_KEY);
+      if (!raw) return new Set();
+      const parsed: unknown = JSON.parse(raw);
+      return Array.isArray(parsed) ? new Set(parsed.filter((v): v is string => typeof v === 'string')) : new Set();
+    } catch { return new Set(); }
+  }
+  private saveDismissedSystemEvents(): void {
+    try {
+      const entries = [...this.dismissedSystemEvents].slice(-200);
+      globalThis.localStorage?.setItem(CockpitApp.DISMISSED_SYS_EVENTS_KEY, JSON.stringify(entries));
+    } catch { /* ignore storage errors */ }
+  }
+  private dismissedEventsFor(workItemId: string): ReadonlySet<string> {
+    const prefix = `${workItemId}:`;
+    const result = new Set<string>();
+    for (const entry of this.dismissedSystemEvents) {
+      if (entry.startsWith(prefix)) result.add(entry.slice(prefix.length));
+    }
+    return result;
+  }
+  private dismissSystemEvent(workItemId: string, eventId: string): void {
+    const entry = `${workItemId}:${eventId}`;
+    this.dismissedSystemEvents.delete(entry);
+    this.dismissedSystemEvents.add(entry);
+    while (this.dismissedSystemEvents.size > 200) {
+      const oldest = this.dismissedSystemEvents.values().next().value;
+      if (oldest === undefined) break;
+      this.dismissedSystemEvents.delete(oldest);
+    }
+    this.saveDismissedSystemEvents();
+    this.logKey = '';
+    this.render();
+  }
+  private syncScrollBottomButton(log: HTMLElement): void {
+    const btn = this.root.querySelector<HTMLButtonElement>('[data-session-scroll-bottom]');
+    if (!btn) return;
+    const distance = log.scrollHeight - log.clientHeight - log.scrollTop;
+    btn.hidden = distance < 140;
   }
   /** 带鉴权取回普通文件附件并触发下载；已被清理时内联标示 */
   private async downloadAttachment(id: string, name: string, button: HTMLButtonElement): Promise<void> {
@@ -3589,10 +4026,23 @@ export class CockpitApp {
       this.switchTargets.delete(workItemId);
       this.attachments.clear(workItemId);
       this.pendingTerminalEscapes.delete(workItemId);
+      this.expandedUserMsgs.delete(workItemId);
+      this.expandedDiffCards.delete(workItemId);
+      this.showAllDiffCards.delete(workItemId);
+      const prefix = `${workItemId}:`;
+      for (const set of [this.manualOpenTurns, this.manualClosedTurns, this.previouslyRunningTurns]) {
+        for (const key of set) if (key.startsWith(prefix)) set.delete(key);
+      }
+      let removedDismissed = false;
+      for (const key of this.dismissedSystemEvents) {
+        if (key.startsWith(prefix)) { this.dismissedSystemEvents.delete(key); removedDismissed = true; }
+      }
+      if (removedDismissed) this.saveDismissedSystemEvents();
       if (this.selected === workItemId) {
         this.selected = undefined;
         this.diff = undefined;
         this.diffRound = undefined;
+        this.failedFileImages.clear();
         this.logKey = '';
         this.formKey = '';
       }
