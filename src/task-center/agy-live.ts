@@ -532,17 +532,54 @@ function stepKind(update: Record<string, unknown>): SessionStepKind {
   return 'other';
 }
 
-function displayValue(value: unknown): string | undefined {
+/**
+ * 提取工具输出：把 agy ACP 常见的空壳 `{ "output": "" }` 视为无输出，避免覆盖已有输出或阻断向 `content` 回退。
+ */
+function extractOutputValue(value: unknown): string | undefined {
   if (value === undefined || value === null) return undefined;
-  if (typeof value === 'string') return value;
-  if (Array.isArray(value)) return value.map(displayValue).filter(Boolean).join('\n');
+  if (typeof value === 'string') return value.trim() ? value : undefined;
+  if (Array.isArray(value)) {
+    const joined = value.map(extractOutputValue).filter((part): part is string => Boolean(part)).join('\n');
+    return joined.trim() ? joined : undefined;
+  }
   if (typeof value === 'object') {
     const item = value as Record<string, unknown>;
-    if (item.type === 'content' && item.content) return displayValue(item.content);
-    if (item.type === 'text' && typeof item.text === 'string') return item.text;
-    return JSON.stringify(value, null, 2);
+    if (item.type === 'content' && item.content !== undefined) return extractOutputValue(item.content);
+    if (item.type === 'text' && typeof item.text === 'string') return item.text.trim() ? item.text : undefined;
+    if (Object.hasOwn(item, 'output') && typeof item.output === 'string') {
+      const otherMeaningful = Object.entries(item).some(([key, val]) => {
+        if (key === 'output') return false;
+        if (val === undefined || val === null) return false;
+        if (typeof val === 'string') return val.trim().length > 0;
+        return true;
+      });
+      if (!otherMeaningful) return item.output.trim() ? item.output : undefined;
+    }
+    const serialized = JSON.stringify(value, null, 2);
+    return serialized.trim() ? serialized : undefined;
   }
-  return String(value);
+  const text = String(value);
+  return text.trim() ? text : undefined;
+}
+
+function extractToolOutput(update: Record<string, unknown>): string | undefined {
+  return extractOutputValue(update.rawOutput) ?? extractOutputValue(update.content);
+}
+
+function isAsyncCapableAgyStep(step: SessionStep): boolean {
+  if (step.kind === 'command') return true;
+  if (step.input?.WaitMsBeforeAsync !== undefined || step.input?.IsDaemon === true) return true;
+  return /subagent|workflow|schedule|agent/i.test(step.name);
+}
+
+function clearStaleRunningSteps(steps: SessionStep[], options: { keepAsync?: boolean; asFailed?: boolean } = {}): void {
+  for (const item of steps) {
+    if (item.status !== 'running') continue;
+    if (item.input?.IsDaemon === true) continue;
+    if (options.keepAsync && isAsyncCapableAgyStep(item)) continue;
+    if (options.asFailed) item.status = 'failed';
+    else delete item.status;
+  }
 }
 
 function statusOf(value: unknown): SessionStep['status'] {
@@ -618,7 +655,12 @@ function findTrailingConclusionIndex(steps: readonly SessionStep[]): number {
   return -1;
 }
 
-function settleRoundConclusion(round: SessionRound, stopReason?: unknown, errorMessage?: string): void {
+function settleRoundConclusion(
+  round: SessionRound,
+  stopReason?: unknown,
+  errorMessage?: string,
+  options: { clearAllNonDaemon?: boolean } = {},
+): void {
   separateAgyRetryWarnings(round);
   const conclusionIndex = findTrailingConclusionIndex(round.steps);
   const lastText = conclusionIndex >= 0 ? round.steps[conclusionIndex] : undefined;
@@ -630,6 +672,8 @@ function settleRoundConclusion(round: SessionRound, stopReason?: unknown, errorM
   if (lastText) round.steps.splice(conclusionIndex, 1);
   if (errorMessage || stopReason === 'cancelled') {
     for (const item of round.steps) if (item.status === 'running') item.status = 'failed';
+  } else {
+    clearStaleRunningSteps(round.steps, { keepAsync: !options.clearAllNonDaemon });
   }
 }
 
@@ -653,6 +697,7 @@ class AgyReplayParser implements IncrementalReplayParser {
   get stableOffset(): number { return this._stableOffset; }
   get stableRounds(): SessionRound[] { return this._stableRounds; }
   get contextUsage(): SessionContextUsage | undefined { return this._contextUsage ? { ...this._contextUsage } : undefined; }
+  get hasOpenWakeup(): boolean { return this.wakeupSeqs.size > 0; }
   usedKeys(): ReadonlySet<string> { return new Set([...this.used].map(seq => String(seq))); }
 
   needsFullReparse(newEntries?: InboxEntry[]): boolean {
@@ -706,8 +751,9 @@ class AgyReplayParser implements IncrementalReplayParser {
           return cloned;
         }
         separateAgyRetryWarnings(cloned);
-        if (this.wakeupSeqs.has(seq) && cloned.state !== 'interrupted'
-          && !cloned.steps.some(item => item.status === 'running' && item.input?.IsDaemon !== true)) {
+        if (cloned.state === 'interrupted') {
+          clearStaleRunningSteps(cloned.steps, { asFailed: true });
+        } else if (this.wakeupSeqs.has(seq)) {
           const conclusionIndex = findTrailingConclusionIndex(cloned.steps);
           const lastText = conclusionIndex >= 0 ? cloned.steps[conclusionIndex] : undefined;
           const conclusion = sessionConclusion(lastText?.text ?? '');
@@ -715,6 +761,7 @@ class AgyReplayParser implements IncrementalReplayParser {
             cloned.state = conclusion.state;
             cloned.conclusion = conclusion.text;
             cloned.steps.splice(conclusionIndex, 1);
+            clearStaleRunningSteps(cloned.steps);
           }
         }
         return cloned;
@@ -751,7 +798,8 @@ class AgyReplayParser implements IncrementalReplayParser {
           openRound.conclusion = retryMeta.conclusion;
           this.retryOnlyReopened.delete(openSeq);
         } else {
-          if (openRound.state !== 'interrupted') settleRoundConclusion(openRound, 'end_turn');
+          if (openRound.state !== 'interrupted') settleRoundConclusion(openRound, 'end_turn', undefined, { clearAllNonDaemon: true });
+          else clearStaleRunningSteps(openRound.steps, { asFailed: true });
           this.wakeupSeqs.delete(openSeq);
         }
         this.openRounds.delete(openSeq);
@@ -801,22 +849,22 @@ class AgyReplayParser implements IncrementalReplayParser {
     const applyStepUpdate = (target: SessionStep, update: Record<string, unknown>) => {
       if (update.rawInput && typeof update.rawInput === 'object') target.input = update.rawInput as Record<string, unknown>;
       if (update.status !== undefined) target.status = statusOf(update.status);
-      const output = displayValue(update.rawOutput ?? update.content);
-      if (output) target.output = output;
+      const output = extractToolOutput(update);
+      if (output !== undefined) target.output = output;
     };
     const step = (round: SessionRound, update: Record<string, unknown>): SessionStep | undefined => {
       const id = String(update.toolCallId ?? update.id ?? '');
       if (!id) return undefined;
       let current = this.tools.get(id);
       if (!current) {
+        const output = extractToolOutput(update);
         current = { kind: stepKind(update), id, name: String(update.title ?? update.kind ?? '工具调用'),
-          ...(update.rawInput && typeof update.rawInput === 'object' ? { input: update.rawInput as Record<string, unknown> } : {}), status: statusOf(update.status) };
+          ...(update.rawInput && typeof update.rawInput === 'object' ? { input: update.rawInput as Record<string, unknown> } : {}),
+          ...(output !== undefined ? { output } : {}), status: statusOf(update.status) };
         this.tools.set(id, current); round.steps.push(current);
       } else {
         applyStepUpdate(current, update);
       }
-      const output = displayValue(update.rawOutput ?? update.content);
-      if (output) current.output = output;
       return current;
     };
     const updateSettledTool = (update: Record<string, unknown>): boolean => {
@@ -842,11 +890,22 @@ class AgyReplayParser implements IncrementalReplayParser {
       }
       return false;
     };
-    const addText = (round: SessionRound, text: string) => {
+    const addText = (round: SessionRound, text: string, isWakeup = false) => {
       if (!text) return;
       const last = round.steps.at(-1);
-      if (last?.kind === 'text' && !last.id.startsWith('agy-pre-wakeup-')) last.text = (last.text ?? '') + text;
-      else {
+      if (last?.kind === 'text' && !last.id.startsWith('agy-pre-wakeup-')) {
+        const prev = last.text ?? '';
+        // 同一轮内若此前唤醒已输出完整状态行，二次唤醒的新正文（非纯重试告警）单独起段并剥掉旧状态行，避免粘连到最终结论中间
+        if (isWakeup && text.trim() && !isRetryWarningOnlyText(text) && sessionConclusion(prev).state !== 'waiting') {
+          const stripped = sessionConclusion(prev).text;
+          if (stripped) last.text = stripped;
+          else round.steps.pop();
+          const cleaned = text.replace(/^\n+/, '');
+          if (cleaned) round.steps.push({ kind: 'text', id: `agy-text-${round.number}-${round.steps.length}`, name: '说明', text: cleaned });
+          return;
+        }
+        last.text = prev + text;
+      } else {
         const cleaned = text.replace(/^\n+/, '');
         if (cleaned) round.steps.push({ kind: 'text', id: `agy-text-${round.number}-${round.steps.length}`, name: '说明', text: cleaned });
       }
@@ -914,12 +973,13 @@ class AgyReplayParser implements IncrementalReplayParser {
           const content = update.content as Record<string, unknown> | undefined;
           if (content?.type === 'text' && typeof content.text === 'string') {
             if (activeSeq !== undefined && this.retryOnlyReopened.has(activeSeq)) addRetryWarnings(round, content.text);
-            else addText(round, content.text);
+            else addText(round, content.text, activeSeq !== undefined && this.wakeupSeqs.has(activeSeq));
           }
         } else if (kind === 'tool_call' || kind === 'tool_call_update') {
           step(round, update);
         } else if (kind === 'turn_cancelled') {
           round.state = 'interrupted';
+          clearStaleRunningSteps(round.steps, { asFailed: true });
         }
         continue;
       }
@@ -1123,4 +1183,136 @@ export function parseAgyTranscriptContextUsage(log: string, range: AgyTranscript
     }
   }
   return usage;
+}
+
+const AGY_BG_TASK_ID_RE = /Tool is running as a background task with task id:\s*(\S+)/;
+const AGY_SYSTEM_SENDER_RE = /\bsender=([^\s]+)/;
+const AGY_SYSTEM_TASK_ID_RE = /Task id "([^"]+)"/;
+const AGY_TASK_DONE_RE = /finished with result:|was canceled|was cancelled|terminated|exited|failed|completed/i;
+const AGY_BG_TASK_SENDER_RE = /\/task-\d+$/;
+const AGY_ASYNC_TOOL_NAMES = new Set(['invoke_subagent', 'schedule', 'run_workflow']);
+
+function isDaemonToolCall(call: Record<string, unknown>): boolean {
+  const rawArgs = call.args ?? call.arguments ?? call.input;
+  if (!rawArgs || typeof rawArgs !== 'object' || Array.isArray(rawArgs)) return false;
+  const val = (rawArgs as Record<string, unknown>).IsDaemon;
+  return val === true || val === 'true';
+}
+
+function normalizeTranscriptCompare(text: string): string {
+  return text
+    .split('\n')
+    .filter(line => !API_RETRY_WARNING_LINE.test(line.trim()))
+    .join('\n')
+    .replace(/\r\n/g, '\n')
+    .trim();
+}
+
+/**
+ * 判断 agy 原生 transcript_full.jsonl 的最新一轮是否已经彻底空闲（无未完成工具、无在跑后台任务，且末条记录为已落定的无工具回复）。
+ * 用于在 post-end_turn 后台唤醒结束后，即使模型忘记写 `状态：完成` / `状态：等你回答` 也能收敛到 `waiting`，避免会话永远空转。
+ */
+export function isAgyTranscriptTurnIdle(log: string, expectedTrailingText?: string): boolean {
+  const records = transcriptRecords(log);
+  if (!records.length) return false;
+  const last = records.at(-1)!;
+  if (last.type !== 'PLANNER_RESPONSE' || last.status !== 'DONE') return false;
+  const lastCalls = Array.isArray(last.tool_calls) ? last.tool_calls : [];
+  if (lastCalls.length > 0) return false;
+  const lastContent = typeof last.content === 'string' ? normalizeTranscriptCompare(last.content) : '';
+  if (!lastContent) return false;
+  if (expectedTrailingText !== undefined) {
+    const expected = normalizeTranscriptCompare(expectedTrailingText);
+    if (!expected || (lastContent !== expected && !expected.endsWith(lastContent) && !lastContent.endsWith(expected))) {
+      return false;
+    }
+  }
+  let startIdx = 0;
+  for (let i = records.length - 1; i >= 0; i--) {
+    if (records[i].type === 'USER_INPUT') { startIdx = i + 1; break; }
+  }
+  const activeBgTasks = new Set<string>();
+  const daemonBgTasks = new Set<string>();
+  const pendingDaemonFlags: boolean[] = [];
+  let unnamedRunning = 0;
+  let pendingAsyncCalls = 0;
+  for (let i = startIdx; i < records.length; i++) {
+    const rec = records[i];
+    const content = typeof rec.content === 'string' ? rec.content : '';
+    if (rec.type === 'PLANNER_RESPONSE' && Array.isArray(rec.tool_calls)) {
+      pendingDaemonFlags.length = 0;
+      for (const call of rec.tool_calls) {
+        if (!call || typeof call !== 'object' || Array.isArray(call)) continue;
+        const callObj = call as Record<string, unknown>;
+        const name = String(callObj.name ?? callObj.tool_name ?? '');
+        const daemon = isDaemonToolCall(callObj);
+        pendingDaemonFlags.push(daemon);
+        if (AGY_ASYNC_TOOL_NAMES.has(name) && !daemon) pendingAsyncCalls++;
+      }
+    } else if (rec.type === 'GENERIC') {
+      const isDaemon = pendingDaemonFlags.length ? pendingDaemonFlags.shift()! : false;
+      if (rec.status === 'RUNNING') {
+        const match = AGY_BG_TASK_ID_RE.exec(content);
+        if (isDaemon) {
+          if (match?.[1]) daemonBgTasks.add(match[1]);
+        } else if (match?.[1]) {
+          activeBgTasks.add(match[1]);
+        } else {
+          unnamedRunning++;
+        }
+      } else if (rec.status === 'DONE') {
+        if (/No background tasks are currently running/i.test(content)) {
+          activeBgTasks.clear();
+          unnamedRunning = 0;
+        } else if (activeBgTasks.size && /killed|canceled|cancelled|stopped|terminated/i.test(content)) {
+          for (const id of [...activeBgTasks]) {
+            if (content.includes(id) || content.includes(id.split('/').pop() ?? id)) activeBgTasks.delete(id);
+          }
+        }
+      }
+    } else if (rec.type === 'SYSTEM_MESSAGE') {
+      const sender = AGY_SYSTEM_SENDER_RE.exec(content)?.[1];
+      const taskId = AGY_SYSTEM_TASK_ID_RE.exec(content)?.[1];
+      const done = AGY_TASK_DONE_RE.test(content);
+      const isBgTaskMessage = Boolean(
+        taskId
+        || (sender && (activeBgTasks.has(sender) || daemonBgTasks.has(sender) || AGY_BG_TASK_SENDER_RE.test(sender))),
+      );
+      let matchedBg = false;
+      if (done) {
+        for (const candidate of [taskId, sender]) {
+          if (candidate && activeBgTasks.delete(candidate)) matchedBg = true;
+          if (candidate) daemonBgTasks.delete(candidate);
+        }
+        if (!matchedBg && unnamedRunning > 0 && isBgTaskMessage) {
+          unnamedRunning--;
+          matchedBg = true;
+        }
+      }
+      if (!matchedBg && !isBgTaskMessage && pendingAsyncCalls > 0 && (sender || /subagent|timer|schedule|workflow/i.test(content))) {
+        pendingAsyncCalls--;
+      }
+    }
+  }
+  return activeBgTasks.size === 0 && unnamedRunning === 0 && pendingAsyncCalls <= 0;
+}
+
+/**
+ * 若一个已重开的 agy post-end_turn 唤醒轮次已输出尾段正文且原生 transcript 证明所有后台任务都已结束，
+ * 返回收敛后的轮次副本（不修改入参）；否则返回 undefined。
+ */
+export function settleAgyIdleWakeupRound(round: SessionRound, transcriptLog: string): SessionRound | undefined {
+  if (round.state !== 'running') return undefined;
+  const cloned = cloneSessionRound(round);
+  separateAgyRetryWarnings(cloned);
+  const conclusionIndex = findTrailingConclusionIndex(cloned.steps);
+  if (conclusionIndex < 0) return undefined;
+  const lastText = cloned.steps[conclusionIndex];
+  if (!isAgyTranscriptTurnIdle(transcriptLog, lastText.text ?? '')) return undefined;
+  const conclusion = sessionConclusion(lastText.text ?? '');
+  cloned.state = conclusion.state;
+  cloned.conclusion = conclusion.text || undefined;
+  cloned.steps.splice(conclusionIndex, 1);
+  clearStaleRunningSteps(cloned.steps);
+  return cloned;
 }

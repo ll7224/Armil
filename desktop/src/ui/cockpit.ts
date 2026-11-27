@@ -7,7 +7,7 @@ import { deleteToken, loadPreference, rememberTheme, savePreference, savedTheme 
 import { LiveBoard, type ConnectionState } from '../live-board.js';
 import { CockpitNotificationTracker, sendCockpitNotification, shouldSuppressCockpitNotification } from '../notifications.js';
 import { desktopSessionTerminal, type SessionTerminal, type TerminalSession } from '../session-terminal.js';
-import { buildProcessBlocks, coercePermissionMode, defaultPermissionModeForEngine, diffFileStatusLabel, effectiveAgentModels, engineLabel, formatContextTokens, formatQuotaReset, formatSessionContextUsage, formatSessionModelHint, groupActiveSessionsByProject, isArchivedSession, isValidSessionModelDraft, normalizeSystemEvents, permissionModeLabel, permissionModes, permissionModesForEngine, resolveModelEffortMeta, sessionDuration, sessionGroups, sessionLabel, sessionModelOptions, sessionStatusDot, shortModelLabel, skillCatalogVersionKey, splitDiffFilePath, type ActivityIconKind, type CockpitAgent, type CockpitEngineStatus, type CockpitItem, type CockpitSnapshot, type DisplaySystemEvent, type InterventionCategory, type LocalDiffResponse, type ProcessBlock, type ResolvedEffortMeta, type SessionDeletePreview, type SessionInput, type SessionInputSkill, type SessionModelOption, type SessionRound, type SessionStep, type SessionSystemEvent, type SkillEngine, type WorktreeFile } from '../cockpit.js';
+import { buildProcessBlocks, coercePermissionMode, defaultPermissionModeForEngine, diffFileStatusLabel, effectiveAgentModels, engineLabel, formatContextTokens, formatQuotaReset, formatSessionContextUsage, formatSessionModelHint, groupActiveSessionsByProject, isArchivedSession, isValidSessionModelDraft, normalizeSystemEvents, permissionModeLabel, permissionModes, permissionModesForEngine, resolveModelEffortMeta, RUNNING_SILENCE_HINT_MS, runningSilenceMs, sessionDuration, sessionGroups, sessionLabel, sessionModelOptions, sessionStatusDot, shortModelLabel, skillCatalogVersionKey, splitDiffFilePath, type ActivityIconKind, type CockpitAgent, type CockpitEngineStatus, type CockpitItem, type CockpitSnapshot, type DisplaySystemEvent, type InterventionCategory, type LocalDiffResponse, type ProcessBlock, type ResolvedEffortMeta, type SessionDeletePreview, type SessionInput, type SessionInputSkill, type SessionModelOption, type SessionRound, type SessionStep, type SessionSystemEvent, type SkillEngine, type WorktreeFile } from '../cockpit.js';
 import { callsign, esc, since } from './dom.js';
 import { agentEngineClass, agentEngineIcon } from './icons.js';
 import { composerButton, handoffDividerText, switchMenu, type ComposerButtonMode } from '../session-switch.js';
@@ -299,7 +299,7 @@ function compactStepDetail(step: SessionStep, worktree?: string): string {
 }
 
 function stepStateLabel(step: SessionStep): string {
-  return step.status === 'running' ? '进行中' : step.status === 'failed' ? '未完成' : step.status === 'ok' ? '完成' : step.output !== undefined ? '已返回' : '状态未知';
+  return step.status === 'running' ? '进行中' : step.status === 'failed' ? '失败' : step.status === 'ok' ? '完成' : step.output !== undefined ? '已返回' : '状态未知';
 }
 
 function stepIconHtml(kind: SessionStep['kind']): string {
@@ -551,7 +551,7 @@ export function sessionRoundsHtml(
       : '';
     const showProcess = running || blocks.length > 0 || round.durationMs !== undefined;
     const processHtml = showProcess
-      ? `<details class="session-process" data-turn="${round.number}"${processOpen ? ' open data-rendered-open="true"' : ''}><summary class="${running ? 'is-running' : ''}">${running ? `<span>正在运行</span> <span class="n" data-running-clock>${sessionDuration(round.inputs[0] ? Date.now() - Date.parse(round.inputs[0].at) : 0)}</span>` : round.durationMs !== undefined ? `<span>用时</span> <span class="n">${sessionDuration(round.durationMs)}</span>` : '<span>执行过程</span>'}${FLOW_ICONS.chevRight}</summary><div class="session-process-body">${blocksHtml}${thinkingHtml}${emptyRunningHtml || (!blocks.length && !thinkingLabel ? '<p class="setup-note">这一轮没有工具调用记录。</p>' : '')}</div></details>`
+      ? `<details class="session-process" data-turn="${round.number}"${processOpen ? ' open data-rendered-open="true"' : ''}><summary class="${running ? 'is-running' : ''}">${running ? `<span>正在运行</span> <span class="n" data-running-clock>${sessionDuration(round.inputs[0] ? Date.now() - Date.parse(round.inputs[0].at) : 0)}</span><span class="session-idle-cue" data-running-idle hidden></span>` : round.durationMs !== undefined ? `<span>用时</span> <span class="n">${sessionDuration(round.durationMs)}</span>` : '<span>执行过程</span>'}${FLOW_ICONS.chevRight}</summary><div class="session-process-body">${blocksHtml}${thinkingHtml}${emptyRunningHtml || (!blocks.length && !thinkingLabel ? '<p class="setup-note">这一轮没有工具调用记录。</p>' : '')}</div></details>`
       : '';
     const afterHtml = sessionSystemEventsHtml(byAfterRound.get(round.number) ?? [], openSystemDetails);
     const roundSpeaker = round.agent && agentName ? agentName(round.agent.id) : speaker;
@@ -1247,6 +1247,7 @@ export class CockpitApp {
       this.permissionPopover === 'session',
       this.effortFallbackNotice, this.online, this.busy, item.stage.status, item.session.state,
       Boolean(item.session.hibernated), Boolean(item.session.retireAfterTurn), Boolean(item.workItem.archivedAt),
+      Boolean(item.session.resume?.available), Boolean(item.session.restart?.available), item.session.restart?.kind ?? '',
     ]);
   }
 
@@ -1560,10 +1561,12 @@ export class CockpitApp {
   }
 
   private canEditSessionControls(item: CockpitItem): boolean {
-    if (!this.online || this.busy) return false;
+    if (!this.online || this.busy || item.workItem.archivedAt) return false;
     if (item.stage.status === 'claimed') return true;
-    if (item.session.hibernated && !item.workItem.archivedAt) return true;
-    return item.session.state === 'interrupted' && (item.stage.status === 'needs_attention' || item.stage.status === 'failed');
+    if (item.session.hibernated) return Boolean(item.session.resume?.available);
+    return item.session.state === 'interrupted'
+      && (item.stage.status === 'needs_attention' || item.stage.status === 'failed')
+      && Boolean(item.session.resume?.available || item.session.restart?.available);
   }
 
   private renderSessionModelEffortControl(item: CockpitItem, agent: CockpitAgent | undefined, sessionEngine: string): string {
@@ -1627,7 +1630,15 @@ export class CockpitApp {
     const canEditModel = canEditBase && Boolean(model.switchable);
     const allowCustom = agent?.allowCustomModel ?? sessionEngine !== 'agy';
     const disabledReason = !canEditModel
-      ? (item.session.state === 'accepted' ? '会话已验收结束，不可更改' : item.session.state === 'elsewhere' ? '会话在别处继续，请先接回' : '当前状态暂不可切换模型')
+      ? (item.session.state === 'accepted'
+        ? '会话已验收结束，不可更改'
+        : item.workItem.archivedAt
+          ? '会话已归档，请先取消归档'
+          : item.session.state === 'elsewhere'
+            ? '会话在别处继续，请先接回'
+            : item.session.state === 'interrupted' && !item.session.resume?.available && !item.session.restart?.available
+              ? (item.session.restart?.reason ?? item.session.resume?.reason ?? '会话当前无法恢复，暂不可更改配置')
+              : '当前状态暂不可切换模型')
       : '';
     const tooltip = [
       `${engineName} 模型`,
@@ -1736,11 +1747,14 @@ export class CockpitApp {
     const resume = this.renderRecovery(item, resumeCommand);
     const currentPermissionMode = coercePermissionMode(session.permissionMode);
     const archived = Boolean(item.workItem.archivedAt);
-    const escapeDisabled = this.online && !this.busy ? '' : ' disabled';
-    const escapeAction = archived || session.state === 'elsewhere' || session.state === 'accepted' ? '' : session.state === 'running' ? (this.escapeOptions
-      ? `<span class="session-escape-options"><button class="btn-line" data-session-escape-mode="wait"${escapeDisabled}>等这一轮结束后交出</button><button class="btn-line" data-session-escape-mode="interrupt"${escapeDisabled}>打断并交出</button></span>`
-      : `<button class="btn-line" data-session-escape${escapeDisabled}>在别处打开</button>`)
-      : `<button class="btn-line" data-session-escape-mode="now"${escapeDisabled}>在别处打开</button>`;
+    const hasSessionId = Boolean(session.sessionId);
+    const escapeDisabled = this.online && !this.busy && hasSessionId ? '' : ' disabled';
+    const escapeTitle = hasSessionId ? '' : ' title="会话尚未建立 session id，暂时无法在别处打开"';
+    const escapeAction = archived || session.state === 'elsewhere' || session.state === 'accepted'
+      || (session.state === 'interrupted' && !hasSessionId) ? '' : session.state === 'running' ? (this.escapeOptions
+      ? `<span class="session-escape-options"><button class="btn-line" data-session-escape-mode="wait"${escapeDisabled}${escapeTitle}>等这一轮结束后交出</button><button class="btn-line" data-session-escape-mode="interrupt"${escapeDisabled}${escapeTitle}>打断并交出</button></span>`
+      : `<button class="btn-line" data-session-escape${escapeDisabled}${escapeTitle}>在别处打开</button>`)
+      : `<button class="btn-line" data-session-escape-mode="now"${escapeDisabled}${escapeTitle}>在别处打开</button>`;
     const origin = item.workItem.sessionSource;
     const originExists = Boolean(origin && this.data?.items.some(candidate => candidate.workItem.id === origin.workItemId));
     const originHtml = origin
@@ -1748,7 +1762,7 @@ export class CockpitApp {
         ? `<div class="session-origin"><button class="btn-ghost" type="button" data-session-source="${esc(origin.workItemId)}">来自 #${esc(callsign(origin.workItemId))} 的结论与改动</button><span class="setup-note">第 ${origin.round} 轮快照</span></div>`
         : `<div class="session-origin"><span class="session-origin-missing">来自 #${esc(callsign(origin.workItemId))}（来源会话已删除）</span><span class="setup-note">第 ${origin.round} 轮快照</span></div>`
       : '';
-    const headerKey = JSON.stringify([item.workItem.title, archived, origin, originExists, session.state, session.branch, session.worktree, session.canAccept, session.resume, session.handoff, session.hibernated, session.retireAfterTurn, session.changes, resume, this.online, this.busy, this.escapeOptions, item.stage.status, sessionLabel(item)]);
+    const headerKey = JSON.stringify([item.workItem.title, archived, origin, originExists, session.state, session.branch, session.worktree, hasSessionId, session.canAccept, session.resume, session.restart, session.handoff, session.hibernated, session.retireAfterTurn, session.changes, resume, this.online, this.busy, this.escapeOptions, item.stage.status, sessionLabel(item)]);
     if (head.dataset.headerKey !== headerKey) {
       head.dataset.headerKey = headerKey;
       head.innerHTML = `${originHtml}<div class="session-title-row"><h1><span class="n">#${callsign(item.workItem.id)}</span> ${esc(item.workItem.title)}</h1><span class="session-head-actions">${escapeAction}<button class="btn-line" data-session-diff-open${this.online && !this.busy ? '' : ' disabled'}>改动${session.changes ? ` <span class="session-diff-stats n"><span class="is-add">+${session.changes.additions}</span><span class="is-del">−${session.changes.deletions}</span></span>` : ''}</button>${session.canAccept ? `<button class="btn-grease" data-session-accept${this.online && !this.busy ? '' : ' disabled'}>验收通过</button>` : ''}</span></div><div class="session-meta">${session.branch ? `<code title="${esc(session.worktree)}">${esc(session.branch)}</code>` : '<span>正在创建 worktree…</span>'}<span class="session-status">${esc(sessionLabel(item))}</span></div>${resume}`;
@@ -1779,7 +1793,17 @@ export class CockpitApp {
         ? '<span class="setup-note">已随 agy 切号回收旧账号进程；发消息将按新账号自动恢复</span>'
         : '<span class="setup-note">空闲已休眠，发消息自动唤醒；可先调整模型或思考强度</span>');
     } else if (session.state === 'interrupted' && this.canEditSessionControls(item)) {
-      hintSpans.push('<span class="setup-note">可先切换模型或思考强度，点上方「接着这次会话」即按新配置继续</span>');
+      if (session.resume?.available) {
+        hintSpans.push('<span class="setup-note">可先切换模型或思考强度，点上方「接着这次会话」即按新配置继续</span>');
+      } else if (session.restart?.available) {
+        const restartAction = session.restart.kind === 'switch' ? '重试交接' : '重新开始';
+        hintSpans.push(`<span class="setup-note">可先切换模型或思考强度，点上方「${restartAction}」即按新配置继续</span>`);
+      }
+    }
+    const silenceMs = runningSilenceMs(session);
+    const showSilenceHint = silenceMs !== undefined && silenceMs >= RUNNING_SILENCE_HINT_MS;
+    if (showSilenceHint) {
+      hintSpans.push(`<span class="setup-note session-idle-note" data-running-idle-note>已 ${esc(sessionDuration(silenceMs))} 无新输出，可能在等待上游响应或后台任务；如确认已卡住可点右侧停止按钮打断</span>`);
     }
     if (engine === 'codex') hintSpans.push('<span class="setup-note">Codex 权限 / 模型 / 思考强度更改将于下一轮生效</span>');
     else if (modelHint.note) hintSpans.push(`<span class="setup-note">${esc(modelHint.note)}</span>`);
@@ -1851,9 +1875,23 @@ export class CockpitApp {
       this.syncScrollBottomButton(log);
       this.logKey = key;
     }
-    const running = session.rounds.find(round => round.state === 'running');
-    const clock = log.querySelector<HTMLElement>('[data-running-clock]');
+    const running = session.state === 'running' ? [...session.rounds].reverse().find(round => round.state === 'running') : undefined;
+    const clocks = log.querySelectorAll<HTMLElement>('[data-running-clock]');
+    const clock = clocks.length ? clocks[clocks.length - 1] : null;
     if (clock && running?.inputs[0]) clock.textContent = sessionDuration(Date.now() - Date.parse(running.inputs[0].at));
+    const idleCues = log.querySelectorAll<HTMLElement>('[data-running-idle]');
+    const idleCue = idleCues.length ? idleCues[idleCues.length - 1] : null;
+    if (idleCue) {
+      if (showSilenceHint) {
+        idleCue.hidden = false;
+        idleCue.textContent = `· 已 ${sessionDuration(silenceMs)} 无新输出`;
+        idleCue.title = '等待上游模型或后台命令响应；如确认已卡住，可点右侧停止按钮打断';
+      } else {
+        idleCue.hidden = true;
+        idleCue.textContent = '';
+        idleCue.removeAttribute('title');
+      }
+    }
     const input = content.querySelector<HTMLTextAreaElement>('[name="input"]')!;
     const replyEditor = content.querySelector<HTMLElement>('[data-composer-editor="session"]');
     const canWakeReply = Boolean(session.hibernated && session.resume?.available && !archived && session.state !== 'accepted' && session.state !== 'elsewhere');
@@ -1865,7 +1903,30 @@ export class CockpitApp {
     this.renderComposerAttachments(item.workItem.id);
     this.slashCtrl.prefetch('session');
     this.slashCtrl.syncComposerTokens('session');
-    const replyPlaceholder = session.state === 'accepted' ? '这个会话已经验收' : item.workItem.archivedAt ? '会话已归档，可取消归档或点上方「接着这次会话」继续' : session.state === 'review' ? '验收不通过？写下要它再做什么' : session.state === 'question' || session.state === 'waiting' ? '回答它' : session.state === 'interrupted' ? (canWakeReply ? '发消息自动唤醒并继续…' : '会话已中断，可先切换模型后点上方「接着这次会话」') : engine === 'agy' ? '下一轮要它做什么？当前轮完成后开始…' : '追加要求，它做完当前这一步后看到…';
+    const restartActionLabel = session.restart?.kind === 'switch' ? '重试交接' : '重新开始';
+    const replyPlaceholder = session.state === 'accepted'
+      ? '这个会话已经验收'
+      : item.workItem.archivedAt
+        ? (session.resume?.available
+          ? '会话已归档，可取消归档或点上方「接着这次会话」继续'
+          : session.restart?.available
+            ? `会话已归档，可取消归档或点上方「${restartActionLabel}」继续`
+            : '会话已归档，可先取消归档查看记录')
+        : session.state === 'review'
+          ? '验收不通过？写下要它再做什么'
+          : session.state === 'question' || session.state === 'waiting'
+            ? '回答它'
+            : session.state === 'interrupted'
+              ? (canWakeReply
+                ? '发消息自动唤醒并继续…'
+                : session.resume?.available
+                  ? '会话已中断，可先切换模型后点上方「接着这次会话」'
+                  : session.restart?.available
+                    ? (session.restart.kind === 'switch'
+                      ? '交接未建立成功，可先切换模型后点上方「重试交接」'
+                      : '会话未建立成功，可先切换模型后点上方「重新开始」')
+                    : '会话已中断，暂无法直接恢复')
+              : engine === 'agy' ? '下一轮要它做什么？当前轮完成后开始…' : '追加要求，它做完当前这一步后看到…';
     const armedTarget = this.switchTargets.get(item.workItem.id);
     const placeholder = armedTarget ? `写给 ${this.agentName(armedTarget)} 的交接要求（可选）` : replyPlaceholder;
     input.placeholder = placeholder;
@@ -1888,6 +1949,7 @@ export class CockpitApp {
       : session.state === 'interrupted' ? item.stage.attentionReason ?? item.stage.error ?? '会话已中断，原 worktree 保留'
       : item.stage.status === 'ready' && item.stage.resumeRequest && item.stage.retryAgentId && item.stage.retryAgentId !== item.stage.agentId ? `正在交给 ${this.agentName(item.stage.retryAgentId)}…`
       : item.stage.status === 'ready' && item.stage.resumeRequest ? '正在唤醒会话…'
+      : item.stage.status === 'ready' && item.stage.attempts > 0 ? '正在重新启动会话…'
       : '等待核心准备会话';
     inputNoteEl.textContent = inputNoteText;
     inputNoteEl.hidden = !inputNoteText;
@@ -1925,10 +1987,32 @@ export class CockpitApp {
   private renderRecovery(item: CockpitItem, resumeCommand: string): string {
     const { session } = item;
     const enabled = this.online && !this.busy;
+    const restartLabel = session.restart?.kind === 'switch' ? '重试交接' : '重新开始';
     if (item.workItem.archivedAt && session.state !== 'accepted' && session.state !== 'elsewhere') {
-      return `<div class="session-recovery" role="status"><strong>这次会话已归档</strong><span>原 worktree 与会话记录已保留，可取消归档或直接续接。</span><div class="session-actions"><button class="btn-line" type="button" data-session-unarchive${enabled ? '' : ' disabled'}>取消归档</button>${session.resume?.available ? `<button class="btn-ink" type="button" data-session-resume${enabled ? '' : ' disabled'}>接着这次会话</button>` : ''}</div></div>`;
+      const archivedNote = session.resume?.available
+        ? '原 worktree 与会话记录已保留，可取消归档或直接续接。'
+        : session.restart?.available
+          ? `原 worktree 已保留，可取消归档或直接${restartLabel}。`
+          : '原 worktree 与会话记录已保留，可取消归档查看记录。';
+      const archivedPrimary = session.resume?.available
+        ? `<button class="btn-ink" type="button" data-session-resume${enabled ? '' : ' disabled'}>接着这次会话</button>`
+        : session.restart?.available
+          ? `<button class="btn-ink" type="button" data-session-restart${enabled ? '' : ' disabled'}>${restartLabel}</button>`
+          : '';
+      return `<div class="session-recovery" role="status"><strong>这次会话已归档</strong><span>${archivedNote}</span><div class="session-actions"><button class="btn-line" type="button" data-session-unarchive${enabled ? '' : ' disabled'}>取消归档</button>${archivedPrimary}</div></div>`;
     }
-    if (session.state === 'interrupted' && !(session.hibernated && session.resume?.available)) return `<div class="session-recovery" role="status"><strong>这次会话已中断</strong><span>${esc(session.resume?.reason ?? item.stage.attentionReason ?? item.stage.error ?? '原 worktree 与会话记录已保留')}</span>${session.resume?.available ? `<button class="btn-ink" data-session-resume${enabled ? '' : ' disabled'}>接着这次会话</button>` : ''}</div>`;
+    if (session.state === 'interrupted' && !(session.hibernated && session.resume?.available)) {
+      if (session.resume?.available) {
+        return `<div class="session-recovery" role="status"><strong>这次会话已中断</strong><span>${esc(session.resume?.reason ?? item.stage.attentionReason ?? item.stage.error ?? '原 worktree 与会话记录已保留')}</span><button class="btn-ink" data-session-resume${enabled ? '' : ' disabled'}>接着这次会话</button></div>`;
+      }
+      if (session.restart?.available) {
+        const restartNote = session.restart.kind === 'switch'
+          ? '交接尚未建立目标会话，已保留原 worktree 与历史对话；可调整配置后重试交接。'
+          : '尚未建立 CLI 会话，已保留原 worktree；可调整配置后重新开始。';
+        return `<div class="session-recovery" role="status"><strong>这次会话已中断</strong><span>${restartNote}</span><button class="btn-ink" type="button" data-session-restart${enabled ? '' : ' disabled'}>${restartLabel}</button></div>`;
+      }
+      return `<div class="session-recovery" role="status"><strong>这次会话已中断</strong><span>${esc(session.restart?.reason ?? session.resume?.reason ?? item.stage.attentionReason ?? item.stage.error ?? '原 worktree 与会话记录已保留')}</span></div>`;
+    }
     if (session.state !== 'elsewhere') return '';
     const key = this.terminalKey(item);
     const opened = this.openedTerminals.has(key);
@@ -3068,6 +3152,7 @@ export class CockpitApp {
       if (target.hasAttribute('data-session-escape-mode') && this.current) void this.escapeToTerminal(this.current, target.dataset.sessionEscapeMode as 'now' | 'wait' | 'interrupt');
       if (target.hasAttribute('data-session-terminal') && this.current) void this.openTerminal(this.current);
       if (target.hasAttribute('data-session-resume') && this.current) { const item = this.current; void this.action(async () => { await this.client.resumeSession(item.workItem.id, item.stage.id, item.stage.attempts); }); }
+      if (target.hasAttribute('data-session-restart') && this.current) { const item = this.current; void this.action(async () => { await this.client.restartSession(item.workItem.id, item.stage.id, item.stage.attempts); }); }
       if (target.dataset.sessionSwitchAgent) this.armSwitch(target.dataset.sessionSwitchAgent);
       if (target.hasAttribute('data-session-switch-cancel')) this.disarmSwitch();
       if (target.hasAttribute('data-session-switch-dequeue') && this.current) this.cancelQueuedSwitch(this.current);

@@ -154,7 +154,11 @@ export function parseStoredTokenIdentity(raw: string): ParsedStoredTokenIdentity
   }
   if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return undefined;
   const obj = parsed as Record<string, unknown>;
-  const idToken = obj.id_token ?? obj.idToken;
+  const idToken = typeof obj.id_token === 'string' && obj.id_token.trim()
+    ? obj.id_token.trim()
+    : typeof obj.idToken === 'string' && obj.idToken.trim()
+      ? obj.idToken.trim()
+      : undefined;
   const claims = decodeJwtPayload(idToken);
   const sub = typeof claims?.sub === 'string' && claims.sub.trim()
     ? claims.sub.trim()
@@ -176,6 +180,7 @@ export function parseStoredTokenIdentity(raw: string): ParsedStoredTokenIdentity
     : typeof obj.accessToken === 'string' && obj.accessToken.trim()
       ? obj.accessToken.trim()
       : undefined;
+  if (!accessToken && !refreshToken && !idToken) return undefined;
 
   let accountKey: string | undefined;
   if (sub) accountKey = `sub:${sha256Prefix(sub)}`;

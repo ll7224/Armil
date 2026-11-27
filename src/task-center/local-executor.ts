@@ -13,7 +13,7 @@ import { processAlive, processStartedAt } from '../core/process-identity.js';
 import { stageLogPath } from './docker-executor.js';
 import { isShutdown, stagePrompt, type InterruptedAttempt, type SessionSwitch, type StageExecution, type StageExecutor, type StageResult } from './executor.js';
 import { approvalDetail, AttemptInbox, claudeApprovalLine, claudeApprovalRequest, CLAUDE_EFFORT_ID_PREFIX, CLAUDE_MODEL_ID_PREFIX, claudeEffortLine, claudeEffortResponse, claudeInitializeCommands, claudeInitializeModels, claudeInitModel, claudeInitSkillsAndCommands, claudeInterruptLine, claudeModelLine, claudeModelResponse, claudeModeLine, claudeSessionExists, claudeSessionPath, claudeSessionProcesses, claudeUserLine, type ApprovalView, type InboxEntry } from './live-input.js';
-import { agyAcpModeForPermission, agyApprovalLine, agyCancelLine, agyConfigOptionLine, AgyDriver, agyModeLine, agyPermissionRequest, agyPromptLine, agyTranscriptLastStep, agyTranscriptPath, createAgyReplayParser, parseAgyTranscriptContextUsage, parseAgyTranscriptRounds } from './agy-live.js';
+import { agyAcpModeForPermission, agyApprovalLine, agyCancelLine, agyConfigOptionLine, AgyDriver, agyModeLine, agyPermissionRequest, agyPromptLine, agyTranscriptLastStep, agyTranscriptPath, createAgyReplayParser, parseAgyTranscriptContextUsage, parseAgyTranscriptRounds, settleAgyIdleWakeupRound } from './agy-live.js';
 import { codexCompact, CodexDriver, codexApprovalLine, codexHandshake, codexInterrupt, codexSendText, codexServerRequest, codexSessionFiles, codexStartReview, codexTurnSettings, readCodexState, saveCodexPrompt, type CodexSkillInput } from './codex-live.js';
 import { resolveCodexCommand } from './codex-bin.js';
 import { parseCodexRolloutContextUsage, parseCodexRolloutRounds, parseCodexSessionRounds } from './codex-session.js';
@@ -362,9 +362,11 @@ interface LocalCockpitSession {
     error?: string;
   };
   waitingSince?: string;
+  lastActivityAt?: string;
   changes?: { files: number; additions: number; deletions: number };
   canAccept: boolean;
   resume?: { available: boolean; reason?: string };
+  restart?: { available: boolean; reason?: string; kind?: 'start' | 'switch' };
   hibernated?: { at: string; reason: LocalParkReason; message?: string };
   retireAfterTurn?: boolean;
   /** 已登记、还没执行的本会话交接：这一轮结束后交给 agentId */
@@ -376,10 +378,95 @@ export interface LocalRoundDiff extends LocalRoundDiffSummary { scope: 'total' |
 const snapshots = createRequire(import.meta.url)('../../docker/worker/local-snapshots.cjs') as {
   captureTree(worktree: string, dir: string, ref?: string): { tree: string; head: string };
   diffFiles(worktree: string, base: string, tree: string): LocalDiffFile[];
+  refreshLastRound(dir: string, worktree: string, offset: number): boolean;
 };
 
+const AGY_TRANSCRIPT_TAIL_INITIAL_BYTES = 512 * 1024;
+const AGY_TRANSCRIPT_TAIL_MAX_BYTES = 2 * 1024 * 1024;
+
+/** 从 agy transcript_full.jsonl 尾部按有界窗口读取最新一轮文本，避免多十 MB 长会话阻塞事件循环 */
+function readBoundedTranscriptTailSync(filePath: string): { version: string; text: string } | undefined {
+  let stat;
+  try { stat = statSync(filePath); } catch { return undefined; }
+  const version = `${stat.size}:${Math.trunc(stat.mtimeMs)}`;
+  if (stat.size <= AGY_TRANSCRIPT_TAIL_INITIAL_BYTES) {
+    try { return { version, text: readFileSync(filePath, 'utf8') }; } catch { return undefined; }
+  }
+  const fd = openSync(filePath, 'r');
+  try {
+    let windowBytes = AGY_TRANSCRIPT_TAIL_INITIAL_BYTES;
+    while (true) {
+      const bytesToRead = Math.min(stat.size, windowBytes);
+      const startOffset = stat.size - bytesToRead;
+      const buf = Buffer.alloc(bytesToRead);
+      const bytesRead = readSync(fd, buf, 0, bytesToRead, startOffset);
+      let text = buf.subarray(0, bytesRead).toString('utf8');
+      if (startOffset > 0) {
+        const firstNewline = text.indexOf('\n');
+        text = firstNewline >= 0 ? text.slice(firstNewline + 1) : '';
+      }
+      if (startOffset === 0 || text.includes('"USER_INPUT"') || windowBytes >= AGY_TRANSCRIPT_TAIL_MAX_BYTES) {
+        return { version, text };
+      }
+      windowBytes = Math.min(AGY_TRANSCRIPT_TAIL_MAX_BYTES, windowBytes * 2);
+    }
+  } finally {
+    closeSync(fd);
+  }
+}
+
+/** 已结束尝试中不再有活跃进程：将未落定的 running 轮次与步骤收敛为终态副本（不修改缓存原对象） */
+function sanitizeEndedAttemptRound(round: SessionRound): SessionRound {
+  if (round.state === 'running') {
+    return {
+      ...round,
+      state: 'interrupted',
+      steps: round.steps.map(step => step.status === 'running' ? { ...step, status: 'failed' as const } : step),
+    };
+  }
+  if (!round.steps.some(step => step.status === 'running')) return round;
+  return {
+    ...round,
+    steps: round.steps.map(step => {
+      if (step.status !== 'running') return step;
+      if (round.state === 'interrupted') return { ...step, status: 'failed' as const };
+      const { status: _dropped, ...rest } = step;
+      return rest;
+    }),
+  };
+}
+
+/** 汇总运行中会话最近一次真实活动时间（日志、回执、transcript/rollout 与输入时间的最大值） */
+function computeRunningLastActivityAt(params: {
+  logPath: string;
+  ackPath: string;
+  agyTranscriptPath?: string;
+  codexRolloutPath?: string;
+  startedAt: string;
+  lastTurnEndedAt?: string;
+  inboxEntries: readonly InboxEntry[];
+  lastRoundInputs?: readonly SessionInput[];
+}): string | undefined {
+  const mtimeMs = (file?: string): number => {
+    if (!file) return 0;
+    try { return statSync(file).mtimeMs; } catch { return 0; }
+  };
+  const candidates = [
+    mtimeMs(params.logPath),
+    mtimeMs(params.ackPath),
+    mtimeMs(params.agyTranscriptPath),
+    mtimeMs(params.codexRolloutPath),
+    Date.parse(params.startedAt),
+    Date.parse(params.lastTurnEndedAt ?? ''),
+    ...params.inboxEntries.map(entry => Date.parse(entry.at)),
+    ...(params.lastRoundInputs ?? []).map(input => Date.parse(input.at)),
+  ].filter(ms => Number.isFinite(ms) && ms > 0);
+  if (!candidates.length) return undefined;
+  return new Date(Math.min(Date.now(), Math.max(...candidates))).toISOString();
+}
+
 export class LocalStageExecutor implements StageExecutor {
-  private readonly sessionCache = new Map<string, { signature: string; value: LocalCockpitSession }>();
+  private readonly sessionCache = new Map<string, { signature: string; value: LocalCockpitSession; currentAttemptRounds: SessionRound[] }>();
   /** Read-only view cache for `session().resume` so 1.5s cockpit polls never block the event loop on synchronous lsof/ps/git checks. */
   private readonly resumeViewCache = new Map<string, {
     key: string;
@@ -389,6 +476,8 @@ export class LocalStageExecutor implements StageExecutor {
   }>();
   /** Parsed prefix plus the currently open round for append-only relay logs. */
   private readonly attemptReplayCache = new Map<string, AttemptReplayCache>();
+  /** Bounded tail cache for large agy transcript_full.jsonl files keyed by file path + version. */
+  private readonly agyTranscriptTailCache = new Map<string, { version: string; text: string }>();
 
   /** 会话附件：开会话与发消息时复制进工作项的附件目录，再按引擎交给 CLI */
   private readonly attachments: AttachmentStore;
@@ -511,7 +600,7 @@ export class LocalStageExecutor implements StageExecutor {
     return entries.filter(entry => entry.kind === 'prompt' || !entry.kind);
   }
 
-  private replayAttempt(item: { attempt: number; dir: string; record: LocalRecord }, stage: StageTask, entries: InboxEntry[], acked: number): { rounds: SessionRound[]; pendingInputs: SessionInput[]; contextUsage?: SessionContextUsage } {
+  private replayAttempt(item: { attempt: number; dir: string; record: LocalRecord }, stage: StageTask, entries: InboxEntry[], acked: number): { rounds: SessionRound[]; pendingInputs: SessionInput[]; contextUsage?: SessionContextUsage; hasOpenWakeup?: boolean } {
     const engine = item.record.engine;
     const path = stageLogPath(this.options.dataDir, stage.id, item.attempt);
     const key = item.dir;
@@ -592,7 +681,8 @@ export class LocalStageExecutor implements StageExecutor {
     const pendingInputs = this.inputEntries(entries).filter(entry => !used.has(entry.seq)).map(entry => ({
       seq: entry.seq, text: entry.text ?? '', at: entry.at, delivered: (entry as InboxEntry & { delivered?: boolean }).delivered ?? entry.seq <= acked, ...inputAttachments(entry), ...inputSkills(entry),
     }));
-    return { rounds, pendingInputs, ...(cache.contextUsage ? { contextUsage: cache.contextUsage } : {}) };
+    const hasOpenWakeup = Boolean(cache.parser?.hasOpenWakeup);
+    return { rounds, pendingInputs, ...(cache.contextUsage ? { contextUsage: cache.contextUsage } : {}), ...(hasOpenWakeup ? { hasOpenWakeup: true } : {}) };
   }
   private processState(pid: number | undefined, identity: string | undefined): ProcessState {
     if (!pid || !processAlive(pid)) return 'dead';
@@ -697,17 +787,33 @@ export class LocalStageExecutor implements StageExecutor {
     const resuming = stage.resumedFrom !== undefined;
     const previousDir = resuming ? join(this.options.dataDir, 'control', `${stage.id}-a${stage.resumedFrom}`) : undefined;
     const previousRaw = previousDir ? readJson<LocalRecord>(join(previousDir, 'local.json')) : undefined;
-    const previous = previousRaw ? { ...previousRaw, engine: previousRaw.engine ?? 'claude-code' } : undefined;
+    const resumePrevious = previousRaw ? { ...previousRaw, engine: previousRaw.engine ?? 'claude-code' } : undefined;
+    // 未建立原生会话时重启（POST /retry）：沿用上一次失败尝试的 worktree、基线与用户修改过的模型/思考强度/权限；
+    // 若失败的是本会话交接（目标 Agent 尚未建立原生会话），则沿原交接请求重试，保留交接前的完整对话链。
+    const priorRestart = !resuming && stage.attempts > 1 ? this.latestAttemptRecord(stage, stage.attempts - 1)?.record : undefined;
+    const retrySwitchMeta = priorRestart?.switchedFrom && !priorRestart.switchedFrom.resumedNative ? priorRestart.switchedFrom : undefined;
+    const retrySwitchDir = retrySwitchMeta ? join(this.options.dataDir, 'control', `${stage.id}-a${retrySwitchMeta.fromAttempt}`) : undefined;
+    const retrySwitchSourceRaw = retrySwitchDir ? readJson<LocalRecord>(join(retrySwitchDir, 'local.json')) : undefined;
+    const retrySwitchSource = retrySwitchSourceRaw ? { ...retrySwitchSourceRaw, engine: retrySwitchSourceRaw.engine ?? 'claude-code' } : undefined;
+    const retrySwitchRequest = retrySwitchSource?.switchedAt && retrySwitchDir ? readJson<SessionSwitch>(join(retrySwitchDir, 'switch-request.json')) : undefined;
+    if (retrySwitchMeta && (!retrySwitchSource || !retrySwitchRequest || retrySwitchRequest.requestId !== retrySwitchMeta.requestId || retrySwitchRequest.agentId !== agent.id)) {
+      throw new Error('原交接请求记录已变化或目标 Agent 不匹配，无法安全重试本会话交接');
+    }
+    const retryingSwitch = Boolean(retrySwitchMeta && retrySwitchSource && retrySwitchRequest);
+    const restarting = Boolean(!resuming && !retryingSwitch && priorRestart);
+    const effectiveResumedFrom = resuming ? stage.resumedFrom : retryingSwitch ? retrySwitchMeta!.fromAttempt : undefined;
+    const previous = resuming ? resumePrevious : retryingSwitch ? retrySwitchSource : priorRestart;
     // 本会话交接：上一次尝试已登记交给这个 Agent。worktree / 分支 / 基线 / 权限沿用上一次；
     // 原生会话改用这个 Agent 自己在尝试链上最近的一次（2A），没有时开新会话。
-    const switchRequest = previous?.switchedAt && previousDir ? readJson<SessionSwitch>(join(previousDir, 'switch-request.json')) : undefined;
-    const switching = switchRequest?.agentId === agent.id;
-    const native = switching ? this.nativeSessionOf(stage, agent, stage.resumedFrom!) : undefined;
-    /** 要接回原生会话的那次尝试：普通续接是上一次，交接时是目标 Agent 自己的那次（可能没有） */
-    const origin = switching ? native?.record : previous;
+    const resumeSwitchRequest = resumePrevious?.switchedAt && previousDir ? readJson<SessionSwitch>(join(previousDir, 'switch-request.json')) : undefined;
+    const switchRequest = retryingSwitch ? retrySwitchRequest : resumeSwitchRequest;
+    const switching = retryingSwitch || (resuming && switchRequest?.agentId === agent.id);
+    const native = switching && !retryingSwitch ? this.nativeSessionOf(stage, agent, effectiveResumedFrom!) : undefined;
+    /** 要接回原生会话的那次尝试：普通续接是上一次，交接时是目标 Agent 自己的那次（可能没有）；重启从新会话开始 */
+    const origin = restarting ? undefined : switching ? native?.record : resumePrevious;
     const previousAgyState = origin?.engine === 'agy' ? this.agyState(origin.controlDir) : undefined;
     const previousSessionId = origin?.sessionId ?? previousAgyState?.sessionId ?? (origin?.engine === 'codex' ? readCodexState(origin.controlDir).threadId : undefined);
-    if (resuming && (!previous || (origin?.engine === 'claude-code' && (!previousSessionId || !this.sessionFileExists(previousSessionId)))
+    if (resuming && (!resumePrevious || (origin?.engine === 'claude-code' && (!previousSessionId || !this.sessionFileExists(previousSessionId)))
       || (origin?.engine === 'agy' && !previousSessionId))) throw new Error(`原 ${origin?.engine === 'agy' ? 'agy ACP' : 'Claude'} 会话记录已不存在，不能安全续接`);
     if (origin?.engine === 'codex' && (!previousSessionId || !codexSessionFiles(this.codexHome(), previousSessionId).length)) throw new Error('原 Codex 会话记录已不存在，不能安全续接');
     if (origin?.engine === 'claude-code') this.assertNoExternalSessionProcess({ ...origin, sessionId: previousSessionId! });
@@ -717,20 +823,35 @@ export class LocalStageExecutor implements StageExecutor {
     const worktree = previous?.worktree ?? join(root, workItem.id);
     const branch = previous?.branch ?? `agent-os/${workItem.id}`;
     if (previous) this.assertWorktree(previous);
-    else if (!existsSync(worktree)) git(source, 'worktree', 'add', '-b', branch, worktree, workItem.sessionSource?.commit ?? project.baseRef ?? 'HEAD');
-    // 续接同一 Claude 会话时沿用第一次尝试的基线；否则前一轮提交会从总 diff 中消失。
+    else if (existsSync(worktree)) this.assertWorktree({ engine: agent.engine, worktree, branch, base: '', startedAt: '', controlDir: '' });
+    else git(source, 'worktree', 'add', '-b', branch, worktree, workItem.sessionSource?.commit ?? project.baseRef ?? 'HEAD');
+    // 续接或重启同一会话时沿用第一次尝试的基线；否则前一轮提交会从总 diff 中消失。
     const base = previous?.base ?? git(worktree, 'rev-parse', 'HEAD');
     const dir = this.dir(stage);
     mkdirSync(dir, { recursive: true, mode: 0o700 });
     const inbox = this.inbox(stage);
     inbox.markTakenOver('admin');
-    const rawPermissionMode = previous?.permissionMode ?? workItem.permissionMode ?? agent.permissionMode ?? defaultPermissionModeForEngine(agent.engine);
-    // 交接沿用当前权限档位（5A），按目标引擎归一；模型与推理强度用目标 Agent 自己的（接回原会话时沿用它上次的选择）
-    const permissionMode = previous?.permissionMode && !switching
+    const settingsSource = retryingSwitch || restarting ? priorRestart : previous;
+    const sameEngineSettings = settingsSource?.engine === agent.engine;
+    const rawPermissionMode = settingsSource?.permissionMode ?? previous?.permissionMode ?? workItem.permissionMode ?? agent.permissionMode ?? defaultPermissionModeForEngine(agent.engine);
+    // 交接沿用当前权限档位（5A），按目标引擎归一；模型与推理强度用目标 Agent 自己的（接回原会话或重试失败尝试时沿用上次选择）
+    const permissionMode = settingsSource?.permissionMode && sameEngineSettings && (!switching || retryingSwitch)
       ? coerceStoredPermissionMode(rawPermissionMode)
       : normalizePermissionMode(agent.engine, rawPermissionMode);
-    const requestedModel = normalizeRequestedModel(switching ? native?.record.requestedModel ?? agent.model : previous?.requestedModel ?? workItem.model ?? agent.model);
-    const requestedEffort = normalizeRequestedEffort(switching ? native?.record.requestedEffort : previous?.requestedEffort ?? workItem.effort);
+    const requestedModel = normalizeRequestedModel(
+      retryingSwitch
+        ? (sameEngineSettings ? priorRestart?.requestedModel : undefined) ?? agent.model
+        : switching
+          ? native?.record.requestedModel ?? agent.model
+          : (sameEngineSettings ? settingsSource?.requestedModel : undefined) ?? workItem.model ?? agent.model,
+    );
+    const requestedEffort = normalizeRequestedEffort(
+      retryingSwitch
+        ? (sameEngineSettings ? priorRestart?.requestedEffort : undefined)
+        : switching
+          ? native?.record.requestedEffort
+          : (sameEngineSettings ? settingsSource?.requestedEffort : undefined) ?? workItem.effort,
+    );
     const sessionId = previousSessionId ?? (agent.engine === 'claude-code' ? randomUUID() : undefined);
     const pendingWakeupPath = resuming && !switching && previousDir ? join(previousDir, 'pending-wakeup.json') : undefined;
     const pendingWakeup = pendingWakeupPath ? readJson<PendingWakeupPayload>(pendingWakeupPath) : undefined;
@@ -754,8 +875,8 @@ export class LocalStageExecutor implements StageExecutor {
       isolatedAgyEnv = prepared.envOverrides;
     }
     const record: LocalRecord = { engine: agent.engine, ...(sessionId ? { sessionId } : {}), worktree, branch, base, permissionMode, requestedModel, requestedEffort,
-      startedAt: new Date().toISOString(), controlDir: dir, agentId: agent.id, ...(resuming ? { resumedFrom: stage.resumedFrom } : {}),
-      ...(switching ? { switchedFrom: { requestId: switchRequest!.requestId, toAgentId: agent.id, fromAttempt: stage.resumedFrom!, at: switchRequest!.requestedAt,
+      startedAt: new Date().toISOString(), controlDir: dir, agentId: agent.id, ...(effectiveResumedFrom !== undefined ? { resumedFrom: effectiveResumedFrom } : {}),
+      ...(switching ? { switchedFrom: { requestId: switchRequest!.requestId, toAgentId: agent.id, fromAttempt: effectiveResumedFrom!, at: switchRequest!.requestedAt,
         ...(switchRequest!.fromAgentId ? { fromAgentId: switchRequest!.fromAgentId } : {}), ...(switchRequest!.note ? { note: switchRequest!.note } : {}),
         ...(native ? { resumedNative: true, nativeAttempt: native.attempt } : {}) } } : {}),
       ...(resumedTranscriptStep === undefined ? {} : { resumedTranscriptStep }),
@@ -764,70 +885,73 @@ export class LocalStageExecutor implements StageExecutor {
       ...(agyAuthSnap?.accountLabel ? { authAccountLabel: agyAuthSnap.accountLabel } : {}),
       ...(isolatedAgyEnv ? { credentialIsolated: true } : {}) };
     writeJson(join(dir, 'local.json'), record);
-    // 开会话时带的附件与显式引用 Skill：接着会话时不再发提示词，也就不再送达
-    // 交接时送达的是交接请求带的附件
-    const delivered = switching ? this.attachments.deliver(workItem.id, switchRequest!.attachments ?? [])
-      : resuming ? [] : this.attachments.deliver(workItem.id, workItem.attachments ?? []);
-    const initialSkills: CodexSkillInput[] = !resuming && workItem.skills?.length ? workItem.skills : [];
-    const shownSkills = initialSkills.length
-      ? { skills: initialSkills.map(s => ({ name: s.name, ...(s.displayName ? { displayName: s.displayName } : {}), ...(s.scope ? { scope: s.scope } : {}) })) }
-      : {};
-    const shown = { ...(delivered.length ? { attachments: delivered.map(publicAttachment) } : {}), ...shownSkills };
-    const prompt = `${withAttachmentNote(switching ? this.switchBriefing(stage, workItem, switchRequest!, native?.attempt, previous!) : stagePrompt(workItem, stage, agent, execution.approvals, execution.briefing), delivered)}\n\n${SESSION_STATUS_PROMPT}`;
-    /** 会话页上这条输入显示的文字：交接时是你写的交接要求 */
-    const promptLabel = switching ? switchRequest!.note?.trim() || SWITCH_DEFAULT_LABEL : workItem.goal;
-    /** 交接时总要发一条交接说明；普通续接不发提示词 */
-    const sendsPrompt = !resuming || switching;
-    if (sendsPrompt && agent.engine === 'claude-code') inbox.send(claudeUserLine(prompt, inlineImages(delivered)), { kind: 'prompt', actor: 'admin', text: promptLabel, ...shown });
-    if (agent.engine === 'codex') {
-      if (sendsPrompt) saveCodexPrompt(dir, prompt, promptLabel, delivered, initialSkills);
-      const codexStart = codexTurnSettings(permissionMode);
-      codexHandshake(inbox, { cwd: worktree, sandbox: codexStart.sandbox, approvalPolicy: codexStart.approvalPolicy,
-        ...(requestedModel !== 'default' ? { model: requestedModel } : {}),
-        ...(previousSessionId ? { resume: previousSessionId } : {}) });
-    }
-    const agyDriver = agent.engine === 'agy' ? new AgyDriver(inbox, dir, { cwd: worktree, permissionMode: permissionMode as AgyPermissionMode,
-      ...(requestedModel !== 'default' ? { requestedModel } : {}),
-      ...(requestedEffort !== 'default' ? { requestedEffort } : {}), authMethod,
-      ...(previousSessionId ? { resumeSessionId: previousSessionId } : {}),
-      ...(sendsPrompt && !previousSessionId ? {
-        promptText: prompt, promptLabel,
-        ...(delivered.length ? { promptAttachments: delivered } : {}),
-        ...(shownSkills.skills ? { promptSkills: shownSkills.skills } : {}),
-      } : {}),
-      // 交接接回 agy 原会话时，交接说明按「唤醒后的第一条输入」在 session/load 之后发出
-      ...(switching && previousSessionId ? {
-        wakeupPromptText: prompt, wakeupPromptLabel: promptLabel,
-        ...(delivered.length ? { wakeupPromptAttachments: delivered } : {}),
-      } : {}),
-      ...(resuming && pendingWakeup ? {
-        wakeupPromptText: pendingWakeup.promptText,
-        wakeupPromptLabel: pendingWakeup.label,
-        wakeupPromptActor: pendingWakeup.actor,
-        wakeupPromptKind: pendingWakeup.kind,
-        ...(pendingWakeup.commandName ? { wakeupPromptCommandName: pendingWakeup.commandName } : {}),
-        ...(pendingWakeup.attachments?.length ? { wakeupPromptAttachments: pendingWakeup.attachments } : {}),
-        ...(pendingWakeup.skills?.length ? { wakeupPromptSkills: pendingWakeup.skills } : {}),
-      } : {}) }) : undefined;
-    agyDriver?.start();
-    if (pendingWakeupPath && pendingWakeup) {
-      try { unlinkSync(pendingWakeupPath); } catch { /* already consumed */ }
-    }
-    // 使用仓库同一份 relay，按本次尝试留存 .cjs 副本，脱离 ESM 包规则和之后的代码升级。
-    const relay = join(dir, 'relay.cjs');
-    copyFileSync(fileURLToPath(new URL('../../docker/worker/agent-os-relay', import.meta.url)), relay);
-    copyFileSync(fileURLToPath(new URL('../../docker/worker/local-snapshots.cjs', import.meta.url)), join(dir, 'local-snapshots.cjs'));
-    const logPath = stageLogPath(this.options.dataDir, stage.id, stage.attempts);
-    mkdirSync(dirname(logPath), { recursive: true, mode: 0o700 });
-    const stdout = openSync(logPath, 'a', 0o600);
-    const stderr = openSync(join(dirname(logPath), `attempt-${stage.attempts}.stderr.log`), 'a', 0o600);
-    const env = { ...process.env, ...this.options.env, ...(isolatedAgyEnv ?? {}) };
-    delete env.CLAUDECODE; delete env.CLAUDE_CODE_ENTRYPOINT;
-    if (agent.engine === 'agy') {
-      env.AGENT_OS_GEMINI_MODEL = requestedModel !== 'default' ? requestedModel : agent.model;
-      env.AGENT_OS_GEMINI_SMALL_MODEL = agent.smallModel ?? (requestedModel !== 'default' ? requestedModel : agent.model);
-    }
+    let stdout: number | undefined;
+    let stderr: number | undefined;
     try {
+      // 开会话时带的附件与显式引用 Skill：接着会话时不再发提示词，也就不再送达
+      // 交接时送达的是交接请求带的附件
+      const delivered = switching ? this.attachments.deliver(workItem.id, switchRequest!.attachments ?? [])
+        : resuming ? [] : this.attachments.deliver(workItem.id, workItem.attachments ?? []);
+      const initialSkills: CodexSkillInput[] = !resuming && !switching && workItem.skills?.length ? workItem.skills : [];
+      const shownSkills = initialSkills.length
+        ? { skills: initialSkills.map(s => ({ name: s.name, ...(s.displayName ? { displayName: s.displayName } : {}), ...(s.scope ? { scope: s.scope } : {}) })) }
+        : {};
+      const shown = { ...(delivered.length ? { attachments: delivered.map(publicAttachment) } : {}), ...shownSkills };
+      const switchStage = switching ? { ...stage, resumedFrom: effectiveResumedFrom } : stage;
+      const prompt = `${withAttachmentNote(switching ? this.switchBriefing(switchStage, workItem, switchRequest!, native?.attempt, previous!) : stagePrompt(workItem, stage, agent, execution.approvals, execution.briefing), delivered)}\n\n${SESSION_STATUS_PROMPT}`;
+      /** 会话页上这条输入显示的文字：交接时是你写的交接要求 */
+      const promptLabel = switching ? switchRequest!.note?.trim() || SWITCH_DEFAULT_LABEL : workItem.goal;
+      /** 交接时总要发一条交接说明；普通续接不发提示词 */
+      const sendsPrompt = !resuming || switching;
+      if (sendsPrompt && agent.engine === 'claude-code') inbox.send(claudeUserLine(prompt, inlineImages(delivered)), { kind: 'prompt', actor: 'admin', text: promptLabel, ...shown });
+      if (agent.engine === 'codex') {
+        if (sendsPrompt) saveCodexPrompt(dir, prompt, promptLabel, delivered, initialSkills);
+        const codexStart = codexTurnSettings(permissionMode);
+        codexHandshake(inbox, { cwd: worktree, sandbox: codexStart.sandbox, approvalPolicy: codexStart.approvalPolicy,
+          ...(requestedModel !== 'default' ? { model: requestedModel } : {}),
+          ...(previousSessionId ? { resume: previousSessionId } : {}) });
+      }
+      const agyDriver = agent.engine === 'agy' ? new AgyDriver(inbox, dir, { cwd: worktree, permissionMode: permissionMode as AgyPermissionMode,
+        ...(requestedModel !== 'default' ? { requestedModel } : {}),
+        ...(requestedEffort !== 'default' ? { requestedEffort } : {}), authMethod,
+        ...(previousSessionId ? { resumeSessionId: previousSessionId } : {}),
+        ...(sendsPrompt && !previousSessionId ? {
+          promptText: prompt, promptLabel,
+          ...(delivered.length ? { promptAttachments: delivered } : {}),
+          ...(shownSkills.skills ? { promptSkills: shownSkills.skills } : {}),
+        } : {}),
+        // 交接接回 agy 原会话时，交接说明按「唤醒后的第一条输入」在 session/load 之后发出
+        ...(switching && previousSessionId ? {
+          wakeupPromptText: prompt, wakeupPromptLabel: promptLabel,
+          ...(delivered.length ? { wakeupPromptAttachments: delivered } : {}),
+        } : {}),
+        ...(resuming && pendingWakeup ? {
+          wakeupPromptText: pendingWakeup.promptText,
+          wakeupPromptLabel: pendingWakeup.label,
+          wakeupPromptActor: pendingWakeup.actor,
+          wakeupPromptKind: pendingWakeup.kind,
+          ...(pendingWakeup.commandName ? { wakeupPromptCommandName: pendingWakeup.commandName } : {}),
+          ...(pendingWakeup.attachments?.length ? { wakeupPromptAttachments: pendingWakeup.attachments } : {}),
+          ...(pendingWakeup.skills?.length ? { wakeupPromptSkills: pendingWakeup.skills } : {}),
+        } : {}) }) : undefined;
+      agyDriver?.start();
+      if (pendingWakeupPath && pendingWakeup) {
+        try { unlinkSync(pendingWakeupPath); } catch { /* already consumed */ }
+      }
+      // 使用仓库同一份 relay，按本次尝试留存 .cjs 副本，脱离 ESM 包规则和之后的代码升级。
+      const relay = join(dir, 'relay.cjs');
+      copyFileSync(fileURLToPath(new URL('../../docker/worker/agent-os-relay', import.meta.url)), relay);
+      copyFileSync(fileURLToPath(new URL('../../docker/worker/local-snapshots.cjs', import.meta.url)), join(dir, 'local-snapshots.cjs'));
+      const logPath = stageLogPath(this.options.dataDir, stage.id, stage.attempts);
+      mkdirSync(dirname(logPath), { recursive: true, mode: 0o700 });
+      stdout = openSync(logPath, 'a', 0o600);
+      stderr = openSync(join(dirname(logPath), `attempt-${stage.attempts}.stderr.log`), 'a', 0o600);
+      const env = { ...process.env, ...this.options.env, ...(isolatedAgyEnv ?? {}) };
+      delete env.CLAUDECODE; delete env.CLAUDE_CODE_ENTRYPOINT;
+      if (agent.engine === 'agy') {
+        env.AGENT_OS_GEMINI_MODEL = requestedModel !== 'default' ? requestedModel : agent.model;
+        env.AGENT_OS_GEMINI_SMALL_MODEL = agent.smallModel ?? (requestedModel !== 'default' ? requestedModel : agent.model);
+      }
       const claudeDisabledSkills = agent.engine === 'claude-code' ? (this.options.skillCatalog?.claudeDisabledSkills() ?? []) : [];
       const cliCommand = agent.engine === 'claude-code'
         ? [...command, '-p', '--input-format', 'stream-json', '--output-format', 'stream-json', '--verbose', '--replay-user-messages',
@@ -855,8 +979,24 @@ export class LocalStageExecutor implements StageExecutor {
       relayProcess.unref();
     } catch (error) {
       this.cleanupAgyHome(dir);
+      const receiptPath = join(dir, 'receipts', 'state.json');
+      if (!record.relayPid && !existsSync(receiptPath)) {
+        mkdirSync(join(dir, 'receipts'), { recursive: true, mode: 0o700 });
+        writeJson(receiptPath, {
+          command: command[0],
+          startedAt: record.startedAt,
+          acked: 0,
+          exitedAt: new Date().toISOString(),
+          exitCode: 1,
+          error: (error as Error).message,
+          neverSpawned: true,
+        });
+      }
       throw error;
-    } finally { closeSync(stdout); closeSync(stderr); }
+    } finally {
+      if (stdout !== undefined) closeSync(stdout);
+      if (stderr !== undefined) closeSync(stderr);
+    }
     return this.follow(execution);
   }
 
@@ -1043,6 +1183,8 @@ export class LocalStageExecutor implements StageExecutor {
     let syncedClaudeCatalogKey = '';
     let syncedAgyCatalogKey = '';
     let syncedAgyCommandsKey = '';
+    let lastWakeupCheckedOffset = 0;
+    let lastWakeupCheckedTranscript: string | undefined;
     const readOutput = async () => {
       const size = statSync(logPath).size;
       if (size === offset) return;
@@ -1344,6 +1486,34 @@ export class LocalStageExecutor implements StageExecutor {
           }
         }
         if (record.engine === 'agy') {
+          const latestForWakeup = this.record(stage);
+          if (initialReplayDone && latestForWakeup && (latestForWakeup.lastResultOffset ?? 0) > 0 && processedOffset > (latestForWakeup.lastResultOffset ?? 0)) {
+            const agySid = latestForWakeup.sessionId ?? this.agyState(this.dir(stage))?.sessionId;
+            const transcriptVersion = agySid ? fileVersion(agyTranscriptPath(this.agyHome(), agySid)) : undefined;
+            if (processedOffset !== lastWakeupCheckedOffset || transcriptVersion !== lastWakeupCheckedTranscript) {
+              lastWakeupCheckedOffset = processedOffset;
+              lastWakeupCheckedTranscript = transcriptVersion;
+              // 仅在真正重开了 post-end_turn 唤醒轮次时检查落定与刷新快照，避免 /compact、usage_update 或重试提示篡改历史快照
+              if (this.hasOpenAgyWakeup(stage, latestForWakeup)) {
+                const view = this.session(stage);
+                if (['review', 'question', 'waiting', 'interrupted'].includes(view.state) && !view.pendingInputs.length) {
+                  if (existsSync(latestForWakeup.worktree) && this.ledger(this.dir(stage))?.rounds.length) {
+                    try { snapshots.refreshLastRound(this.dir(stage), latestForWakeup.worktree, processedOffset); } catch { /* best-effort wakeup snapshot refresh */ }
+                  }
+                  const freshRecord = this.record(stage) ?? latestForWakeup;
+                  const agySessionId = this.agyState(this.dir(stage))?.sessionId;
+                  writeJson(join(this.dir(stage), 'local.json'), {
+                    ...freshRecord,
+                    ...(agySessionId ? { sessionId: agySessionId } : {}),
+                    lastResultOffset: processedOffset,
+                    lastTurnEndedAt: new Date().toISOString(),
+                  });
+                  this.sessionCache.delete(stage.id);
+                  lastActivityAt = Date.now();
+                }
+              }
+            }
+          }
           const check = await this.maybeParkAgy(stage, record, inbox, lastActivityAt);
           lastActivityAt = check.lastActivityAt;
           if (check.result) return check.result;
@@ -1393,19 +1563,31 @@ export class LocalStageExecutor implements StageExecutor {
   }
 
   session(stage: StageTask, initialPermissionMode: CockpitPermissionMode = 'auto', initialModel = 'default', initialEffort = 'default') {
-    if (!stage.attempts) return this.sessionUncached(stage, initialPermissionMode, [], initialModel, initialEffort);
+    if (!stage.attempts) return this.sessionUncached(stage, initialPermissionMode, [], initialModel, initialEffort).value;
     const chain = this.sessionChain(stage);
     const key = stage.id;
     const signature = this.sessionSignature(stage, initialPermissionMode, initialModel, initialEffort, chain);
     const cached = this.sessionCache.get(key);
     if (cached?.signature === signature) {
       this.sessionCache.delete(key); this.sessionCache.set(key, cached);
-      if (stage.status === 'needs_attention' || stage.status === 'failed') return { ...cached.value, resume: this.resumeStateForView(stage) };
-      return cached.value;
+      if (stage.status === 'needs_attention' || stage.status === 'failed') {
+        const resume = this.resumeStateForView(stage);
+        const prevResume = cached.value.resume;
+        if (prevResume?.available === resume.available && prevResume?.reason === resume.reason) {
+          if (resume.available) return cached.value;
+          const restart = this.publicRestartState(this.restartStateCoreSync(stage, resume, cached.currentAttemptRounds));
+          const prevRestart = cached.value.restart;
+          if (prevRestart?.available === restart.available && prevRestart?.reason === restart.reason && prevRestart?.kind === restart.kind) {
+            return cached.value;
+          }
+        }
+      } else {
+        return cached.value;
+      }
     }
-    const value = this.sessionUncached(stage, initialPermissionMode, chain, initialModel, initialEffort);
+    const { value, currentAttemptRounds } = this.sessionUncached(stage, initialPermissionMode, chain, initialModel, initialEffort);
     this.sessionCache.delete(key);
-    this.sessionCache.set(key, { signature, value });
+    this.sessionCache.set(key, { signature, value, currentAttemptRounds });
     if (this.sessionCache.size > 100) this.sessionCache.delete(this.sessionCache.keys().next().value!);
     return value;
   }
@@ -1447,23 +1629,63 @@ export class LocalStageExecutor implements StageExecutor {
     };
   }
 
-  private sessionUncached(stage: StageTask, initialPermissionMode: CockpitPermissionMode, providedChain: Array<{ attempt: number; dir: string; record: LocalRecord }>, initialModel = 'default', initialEffort = 'default'): LocalCockpitSession {
+  private readAgyTranscriptTail(sessionId?: string): string | undefined {
+    if (!sessionId) return undefined;
+    const filePath = agyTranscriptPath(this.agyHome(), sessionId);
+    const version = fileVersion(filePath);
+    if (!version) return undefined;
+    const cached = this.agyTranscriptTailCache.get(filePath);
+    if (cached?.version === version) {
+      this.agyTranscriptTailCache.delete(filePath);
+      this.agyTranscriptTailCache.set(filePath, cached);
+      return cached.text;
+    }
+    const loaded = readBoundedTranscriptTailSync(filePath);
+    if (!loaded) return undefined;
+    this.agyTranscriptTailCache.delete(filePath);
+    this.agyTranscriptTailCache.set(filePath, loaded);
+    if (this.agyTranscriptTailCache.size > 40) {
+      this.agyTranscriptTailCache.delete(this.agyTranscriptTailCache.keys().next().value!);
+    }
+    return loaded.text;
+  }
+
+  private hasOpenAgyWakeup(stage: StageTask, record: LocalRecord): boolean {
+    if (record.engine !== 'agy') return false;
+    const attemptInbox = new AttemptInbox(record.controlDir);
+    const attemptAcked = attemptInbox.acked();
+    const attemptOffsets = attemptInbox.promptOffsets();
+    const attemptEntries = attemptInbox.entries().map(entry => ({
+      ...entry,
+      delivered: entry.seq <= attemptAcked,
+      ...(attemptOffsets[entry.seq] !== undefined ? { logOffset: attemptOffsets[entry.seq] } : {}),
+    }));
+    return Boolean(this.replayAttempt({ attempt: stage.attempts, dir: record.controlDir, record }, stage, attemptEntries, attemptAcked).hasOpenWakeup);
+  }
+
+  private sessionUncached(stage: StageTask, initialPermissionMode: CockpitPermissionMode, providedChain: Array<{ attempt: number; dir: string; record: LocalRecord }>, initialModel = 'default', initialEffort = 'default'): { value: LocalCockpitSession; currentAttemptRounds: SessionRound[] } {
     const normalizedInitialModel = normalizeRequestedModel(initialModel);
     const normalizedInitialEffort = normalizeRequestedEffort(initialEffort);
-    if (!stage.attempts) return { stageId: stage.id, attempt: 0, state: 'running' as SessionState, rounds: [], pendingInputs: [],
-      permissionMode: coerceStoredPermissionMode(initialPermissionMode),
-      model: { requested: normalizedInitialModel, switchable: false },
-      effort: { requested: normalizedInitialEffort, switchable: false },
-      canAccept: false, approvals: [], handoffReady: { available: false, reason: '尚无可转交的完成轮次' } };
+    if (!stage.attempts) return {
+      value: { stageId: stage.id, attempt: 0, state: 'running' as SessionState, rounds: [], pendingInputs: [],
+        permissionMode: coerceStoredPermissionMode(initialPermissionMode),
+        model: { requested: normalizedInitialModel, switchable: false },
+        effort: { requested: normalizedInitialEffort, switchable: false },
+        canAccept: false, approvals: [], handoffReady: { available: false, reason: '尚无可转交的完成轮次' } },
+      currentAttemptRounds: [],
+    };
     const chain = providedChain;
-    const record = chain.at(-1)?.record;
+    const latestChainItem = chain.at(-1);
+    const record = latestChainItem?.record;
     const agyState = record?.engine === 'agy' ? this.agyState(record.controlDir) : undefined;
     const codexState = record?.engine === 'codex' ? readCodexState(record.controlDir) : undefined;
-    const inbox = this.inbox(stage);
+    const inbox = new AttemptInbox(latestChainItem?.dir ?? this.dir(stage));
     const orderedRounds: SessionRound[] = [];
+    const currentAttemptRounds: SessionRound[] = [];
     const orderedSystemEvents: SessionSystemEvent[] = [];
     let pendingInputs: SessionInput[] = [];
     let contextUsage: SessionContextUsage | undefined;
+    let currentRolloutPath: string | undefined;
     for (const item of chain) {
       const attemptInbox = new AttemptInbox(item.dir);
       const attemptAcked = attemptInbox.acked();
@@ -1475,17 +1697,61 @@ export class LocalStageExecutor implements StageExecutor {
       }));
       const path = stageLogPath(this.options.dataDir, stage.id, item.attempt);
       const rolloutPath = item.record.engine === 'codex' ? this.codexRolloutPath(item.record) : undefined;
+      if (item === latestChainItem) currentRolloutPath = rolloutPath;
       const rolloutLog = rolloutPath && existsSync(rolloutPath) ? readFileSync(rolloutPath, 'utf8') : undefined;
       const rawLog = item.record.engine === 'codex' || attemptEntries.some(e => e.kind === 'command') ? readAttemptLog(path) : '';
-      const replay = item.record.engine === 'codex'
+      const replay: { rounds: SessionRound[]; snapshotKeys?: Array<string | undefined>; pendingInputs: SessionInput[]; contextUsage?: SessionContextUsage; hasOpenWakeup?: boolean } = item.record.engine === 'codex'
         ? parseCodexSessionRounds(rawLog, attemptEntries, attemptAcked, rolloutLog)
         : this.replayAttempt(item, stage, attemptEntries, attemptAcked);
       contextUsage = mergeSessionContextUsage(contextUsage, replay.contextUsage);
+      const isParkedCurrent = item.attempt === stage.attempts && this.isParkedRecord(stage, item.record);
+      const attemptEnded = item.attempt < stage.attempts || isParkedCurrent || stage.status === 'needs_attention' || stage.status === 'failed' || stage.status === 'completed';
       const roundBase = orderedRounds.length;
       const saved = this.ledger(item.dir)?.rounds;
+      const savedByKey = new Map<string, { index: number; snapshot: NonNullable<typeof saved>[number] }>();
+      saved?.forEach((entry, idx) => {
+        if (entry.key) savedByKey.set(entry.key, { index: idx + 1, snapshot: entry });
+      });
       let index = 0;
-      for (const round of replay.rounds) {
-        const snapshot = round.state === 'running' ? undefined : saved?.[index++];
+      const lastReplayRound = replay.rounds.at(-1);
+      for (let roundIdx = 0; roundIdx < replay.rounds.length; roundIdx++) {
+        const rawRound = replay.rounds[roundIdx];
+        let round = rawRound;
+        let settledFromTranscript = false;
+        if (item.record.engine === 'agy' && replay.hasOpenWakeup && rawRound === lastReplayRound && rawRound.state === 'running') {
+          const itemAgySessionId = item.record.sessionId ?? (item === latestChainItem ? agyState?.sessionId : this.agyState(item.dir)?.sessionId);
+          const transcript = this.readAgyTranscriptTail(itemAgySessionId);
+          if (transcript) {
+            const settled = settleAgyIdleWakeupRound(rawRound, transcript);
+            if (settled) {
+              round = settled;
+              settledFromTranscript = true;
+            }
+          }
+        }
+        const hadProtocolSettlement = rawRound.state !== 'running' || settledFromTranscript;
+        if (attemptEnded) round = sanitizeEndedAttemptRound(round);
+        let snapshot: NonNullable<typeof saved>[number] | undefined;
+        let snapshotIndex = 0;
+        if (hadProtocolSettlement && round.state !== 'running') {
+          if (replay.snapshotKeys) {
+            const snapKey = replay.snapshotKeys[roundIdx];
+            if (snapKey) {
+              const matched = savedByKey.get(snapKey);
+              if (matched) {
+                snapshot = matched.snapshot;
+                snapshotIndex = matched.index;
+                index = Math.max(index, matched.index);
+              } else if (saved?.[index] && !saved[index].key) {
+                snapshot = saved[index++];
+                snapshotIndex = index;
+              }
+            }
+          } else {
+            snapshot = saved?.[index++];
+            snapshotIndex = index;
+          }
+        }
         const derivedDuration = round.durationMs === undefined && snapshot?.at && round.inputs[0]?.at
           ? (() => {
               const startMs = Date.parse(round.inputs[0].at);
@@ -1494,7 +1760,7 @@ export class LocalStageExecutor implements StageExecutor {
             })()
           : undefined;
         orderedRounds.push(snapshot
-          ? { ...round, ...(derivedDuration !== undefined ? { durationMs: derivedDuration } : {}), diff: { attempt: item.attempt, index, files: snapshot.files.length,
+          ? { ...round, ...(derivedDuration !== undefined ? { durationMs: derivedDuration } : {}), diff: { attempt: item.attempt, index: snapshotIndex, files: snapshot.files.length,
               additions: snapshot.files.reduce((sum, file) => sum + file.additions, 0), deletions: snapshot.files.reduce((sum, file) => sum + file.deletions, 0),
               ...(snapshot.files.length ? { fileList: snapshot.files.slice(0, 50) } : {}),
               ...(snapshot.error ? { error: snapshot.error } : {}) } }
@@ -1502,7 +1768,6 @@ export class LocalStageExecutor implements StageExecutor {
       }
       if (attemptEntries.some(e => e.kind === 'command')) {
         // 旧尝试或已中断的当前尝试不会再执行排队的命令
-        const attemptEnded = item.attempt < stage.attempts || stage.status === 'needs_attention' || stage.status === 'failed' || stage.status === 'completed';
         const events = buildSessionSystemEvents(item.record.engine, rawLog, attemptEntries, attemptAcked, replay.rounds, attemptEnded)
           .map(ev => ({ ...ev, id: `a${item.attempt}-${ev.id}`, afterRound: ev.afterRound + roundBase }));
         orderedSystemEvents.push(...events);
@@ -1519,6 +1784,7 @@ export class LocalStageExecutor implements StageExecutor {
         }
       }
       contextUsage = mergeSessionContextUsage(contextUsage, terminal.contextUsage);
+      if (item === latestChainItem) currentAttemptRounds.push(...orderedRounds.slice(roundBase));
       if (item.attempt === stage.attempts) pendingInputs = replay.pendingInputs;
     }
     if (record?.engine === 'agy') {
@@ -1526,12 +1792,9 @@ export class LocalStageExecutor implements StageExecutor {
         contextUsage = mergeSessionContextUsage(contextUsage, agyState.contextUsage);
       }
       if (!contextUsage) {
-        const agySessionId = record.sessionId ?? agyState?.sessionId;
-        if (agySessionId) {
-          try {
-            const transcript = readFileSync(agyTranscriptPath(this.agyHome(), agySessionId), 'utf8');
-            contextUsage = mergeSessionContextUsage(contextUsage, parseAgyTranscriptContextUsage(transcript));
-          } catch { /* ignore absent transcript */ }
+        const transcript = this.readAgyTranscriptTail(record.sessionId ?? agyState?.sessionId);
+        if (transcript) {
+          contextUsage = mergeSessionContextUsage(contextUsage, parseAgyTranscriptContextUsage(transcript));
         }
       }
     }
@@ -1585,7 +1848,10 @@ export class LocalStageExecutor implements StageExecutor {
     const last = rounds.at(-1);
     const handedOff = Boolean(record?.handedOffAt);
     const parked = this.isParkedRecord(stage, record);
-    const waking = stage.status === 'ready' && Boolean(stage.resumeRequest);
+    const waking = stage.status === 'ready' && (Boolean(stage.resumeRequest) || stage.attempts > 0);
+    const blocked = stage.status === 'needs_attention' || stage.status === 'failed';
+    const resume = blocked ? this.resumeStateForView(stage) : { available: false, reason: '会话仍在运行或尚无可续接记录' };
+    const restart = blocked && !resume.available ? this.publicRestartState(this.restartStateCoreSync(stage, resume, currentAttemptRounds)) : undefined;
     const state: SessionState = stage.status === 'completed'
       ? 'accepted'
       : handedOff
@@ -1601,34 +1867,48 @@ export class LocalStageExecutor implements StageExecutor {
                 : last?.state ?? 'running';
     const approvals = this.approvals(inbox);
     const waitingSince = approvals.find(approval => approval.status === 'pending')?.at ?? (record && this.ledger(record.controlDir)?.rounds.at(-1)?.at) ?? record?.lastTurnEndedAt;
+    const lastActivityAt = state === 'running' && stage.status === 'claimed' && record
+      ? computeRunningLastActivityAt({
+          logPath: stageLogPath(this.options.dataDir, stage.id, stage.attempts),
+          ackPath: join(record.controlDir, 'receipts', 'ack.json'),
+          agyTranscriptPath: record.engine === 'agy' && (record.sessionId ?? agyState?.sessionId)
+            ? agyTranscriptPath(this.agyHome(), (record.sessionId ?? agyState?.sessionId)!) : undefined,
+          codexRolloutPath: record.engine === 'codex' ? currentRolloutPath : undefined,
+          startedAt: record.startedAt,
+          lastTurnEndedAt: record.lastTurnEndedAt,
+          inboxEntries: inbox.entries(),
+          lastRoundInputs: last?.inputs,
+        })
+      : undefined;
     const totalFiles = record && this.ledger(record.controlDir)?.rounds.at(-1)?.totalFiles;
     const handoffReason = handedOff ? '会话在别处继续，请先接回来'
       : state === 'running' || (state !== 'interrupted' && pendingInputs.length) || approvals.some(item => item.status === 'pending')
         ? '请等当前轮结束并处理完待定输入或审批' : !last?.diff || last.diff.error ? last?.diff?.error ?? '最新轮次没有完整快照，无法安全转交' : undefined;
-    return { stageId: stage.id, attempt: stage.attempts, state, rounds,
-      ...(orderedSystemEvents.length ? { systemEvents: orderedSystemEvents } : {}),
-      pendingInputs,
-      ...(contextUsage ? { contextUsage } : {}),
-      handoffReady: handoffReason ? { available: false, reason: handoffReason } : { available: true, round: last!.number },
-      ...(totalFiles ? { changes: { files: totalFiles.length, additions: totalFiles.reduce((sum, file) => sum + file.additions, 0), deletions: totalFiles.reduce((sum, file) => sum + file.deletions, 0) } } : {}),
-      ...(record ? { ...((record.sessionId ?? agyState?.sessionId) ? { sessionId: record.sessionId ?? agyState?.sessionId } : {}), worktree: record.worktree, branch: record.branch } : {}),
-      ...(stage.resumedFrom ? { resumedFrom: stage.resumedFrom } : {}),
-      ...(handedOff && record ? { handoff: { at: record.handedOffAt!, mode: record.handoffMode!, command: record.handoffCommand ?? this.handoffCommand(record) } } : {}),
-      ...(parked && record?.parkedAt ? {
-        hibernated: {
-          at: record.parkedAt,
-          reason: record.parkedReason ?? 'idle',
-          ...(record.parkedMessage ? { message: record.parkedMessage } : {}),
-        },
-      } : {}),
-      ...(stage.status === 'claimed' && record?.retireAfterTurn ? { retireAfterTurn: true } : {}),
-      ...(() => {
-        const pending = stage.status === 'claimed' && record && !record.switchedAt ? readJson<SessionSwitch>(join(record.controlDir, 'switch-request.json')) : undefined;
-        return pending ? { pendingSwitch: { requestId: pending.requestId, agentId: pending.agentId, requestedAt: pending.requestedAt,
-          ...(pending.fromAgentId ? { fromAgentId: pending.fromAgentId } : {}), ...(pending.note ? { note: pending.note } : {}) } } : {};
-      })(),
-      permissionMode: coerceStoredPermissionMode(record ? record.permissionMode ?? agyState?.permissionMode ?? initialPermissionMode : initialPermissionMode),
-      ...(() => {
+    return {
+      value: { stageId: stage.id, attempt: stage.attempts, state, rounds,
+        ...(orderedSystemEvents.length ? { systemEvents: orderedSystemEvents } : {}),
+        pendingInputs,
+        ...(contextUsage ? { contextUsage } : {}),
+        handoffReady: handoffReason ? { available: false, reason: handoffReason } : { available: true, round: last!.number },
+        ...(totalFiles ? { changes: { files: totalFiles.length, additions: totalFiles.reduce((sum, file) => sum + file.additions, 0), deletions: totalFiles.reduce((sum, file) => sum + file.deletions, 0) } } : {}),
+        ...(record ? { ...((record.sessionId ?? agyState?.sessionId) ? { sessionId: record.sessionId ?? agyState?.sessionId } : {}), worktree: record.worktree, branch: record.branch } : {}),
+        ...(stage.resumedFrom ? { resumedFrom: stage.resumedFrom } : {}),
+        ...(handedOff && record ? { handoff: { at: record.handedOffAt!, mode: record.handoffMode!, command: record.handoffCommand ?? this.handoffCommand(record) } } : {}),
+        ...(parked && record?.parkedAt ? {
+          hibernated: {
+            at: record.parkedAt,
+            reason: record.parkedReason ?? 'idle',
+            ...(record.parkedMessage ? { message: record.parkedMessage } : {}),
+          },
+        } : {}),
+        ...(stage.status === 'claimed' && record?.retireAfterTurn ? { retireAfterTurn: true } : {}),
+        ...(() => {
+          const pending = stage.status === 'claimed' && record && !record.switchedAt ? readJson<SessionSwitch>(join(record.controlDir, 'switch-request.json')) : undefined;
+          return pending ? { pendingSwitch: { requestId: pending.requestId, agentId: pending.agentId, requestedAt: pending.requestedAt,
+            ...(pending.fromAgentId ? { fromAgentId: pending.fromAgentId } : {}), ...(pending.note ? { note: pending.note } : {}) } } : {};
+        })(),
+        permissionMode: coerceStoredPermissionMode(record ? record.permissionMode ?? agyState?.permissionMode ?? initialPermissionMode : initialPermissionMode),
+        ...(() => {
         const engine = record?.engine ?? 'claude-code';
         const latestModelEntry = inbox.entries().filter(entry => entry.kind === 'model').at(-1);
         const settledSeq = engine === 'agy'
@@ -1646,10 +1926,10 @@ export class LocalStageExecutor implements StageExecutor {
         const value = record?.runtimeModel ?? (engine === 'agy' ? agyState?.model : engine === 'codex' ? codexState?.model : undefined);
         const source = value ? (record?.runtimeModelSource ?? (engine === 'agy' ? 'acp' as const : engine === 'codex' ? 'codex' as const : 'claude' as const)) : undefined;
         const options = record?.runtimeModelOptions ?? agyState?.modelOptions?.map(opt => ({ value: opt.value, label: opt.name?.trim() || opt.value, source: 'cli' as const }));
-        const interruptedEditable = this.isInterruptedEditable(stage, record);
+        const interruptedEditable = this.isInterruptedEditable(stage, record, { resume, restart });
         const agySwitchable = Boolean(
           (agyState?.modelConfigId && (agyState?.modelOptions?.length || record?.runtimeModelOptions?.length))
-          || (interruptedEditable && (record?.runtimeModelOptions?.length || this.options.modelCatalog?.knownAgyModelValues()?.length)),
+          || interruptedEditable,
         );
         const switchable = (stage.status === 'claimed' || interruptedEditable) && !record?.handedOffAt && !record?.acceptedAt && (engine !== 'agy' || agySwitchable);
         const modelError = record?.modelError ?? (agyErrorCurrent ? agyState?.modelError : undefined);
@@ -1706,15 +1986,19 @@ export class LocalStageExecutor implements StageExecutor {
         };
       })(),
       ...(waitingSince ? { waitingSince } : {}),
+      ...(lastActivityAt ? { lastActivityAt } : {}),
       canAccept: (stage.status === 'claimed' || parked) && state === 'review' && !record?.acceptedAt && !pendingInputs.length && !inbox.approvals().some(item => item.status === 'pending'),
-      resume: stage.status === 'needs_attention' || stage.status === 'failed' ? this.resumeStateForView(stage) : { available: false, reason: '会话仍在运行或尚无可续接记录' },
-      approvals };
+      resume,
+      ...(restart ? { restart } : {}),
+      approvals },
+      currentAttemptRounds,
+    };
   }
 
   private sessionChain(stage: StageTask): Array<{ attempt: number; dir: string; record: LocalRecord }> {
     const chain: Array<{ attempt: number; dir: string; record: LocalRecord }> = [];
     const seen = new Set<number>();
-    let attempt = stage.attempts;
+    let attempt = this.effectiveAttempt(stage)?.attempt ?? stage.attempts;
     while (attempt > 0 && !seen.has(attempt) && chain.length < 100) {
       seen.add(attempt);
       const dir = join(this.options.dataDir, 'control', `${stage.id}-a${attempt}`);
@@ -1753,12 +2037,12 @@ export class LocalStageExecutor implements StageExecutor {
 
   /** 返回活跃或历史会话的 worktree 路径（供 / 菜单合并当前 worktree 项目级 Skill） */
   sessionWorktree(stage: StageTask): string | undefined {
-    return this.record(stage)?.worktree;
+    return this.effectiveAttempt(stage)?.record.worktree;
   }
 
   /** 返回 agy 活跃会话通过 ACP available_commands_update 上报的运行时命令列表 */
   sessionRuntimeCommands(stage: StageTask): RuntimeCommandInfo[] | undefined {
-    const record = this.record(stage);
+    const record = this.effectiveAttempt(stage)?.record;
     if (record?.engine !== 'agy') return undefined;
     return this.agyState(record.controlDir)?.availableCommands;
   }
@@ -2180,8 +2464,8 @@ export class LocalStageExecutor implements StageExecutor {
   private switchBriefing(stage: StageTask, item: WorkItem, request: SessionSwitch, nativeAttempt: number | undefined, source: LocalRecord): string {
     const fromAttempt = stage.resumedFrom!;
     const chainOf = (attempts: number) => this.sessionChain({ ...stage, attempts });
-    const view = this.sessionUncached({ ...stage, attempts: fromAttempt }, 'auto', chainOf(fromAttempt));
-    const known = nativeAttempt === undefined ? 0 : this.sessionUncached({ ...stage, attempts: nativeAttempt }, 'auto', chainOf(nativeAttempt)).rounds.length;
+    const view = this.sessionUncached({ ...stage, attempts: fromAttempt }, 'auto', chainOf(fromAttempt)).value;
+    const known = nativeAttempt === undefined ? 0 : this.sessionUncached({ ...stage, attempts: nativeAttempt }, 'auto', chainOf(nativeAttempt)).value.rounds.length;
     const rounds = view.rounds.slice(known);
     const last = view.rounds.at(-1);
     const from = request.fromAgentId ?? '上一位 Agent';
@@ -2338,6 +2622,130 @@ export class LocalStageExecutor implements StageExecutor {
     if (this.resumeViewCache.size > 200) this.resumeViewCache.delete(this.resumeViewCache.keys().next().value!);
     if (agyDbCheck) this.scheduleResumeViewRefresh(stage, key, agyDbCheck);
     return result;
+  }
+
+  private latestAttemptRecord(stage: StageTask, maxAttempt = stage.attempts): { attempt: number; dir: string; record: LocalRecord } | undefined {
+    for (let attempt = maxAttempt; attempt >= 1; attempt--) {
+      const dir = join(this.options.dataDir, 'control', `${stage.id}-a${attempt}`);
+      const raw = readJson<LocalRecord>(join(dir, 'local.json'));
+      if (raw) return { attempt, dir, record: { ...raw, engine: raw.engine ?? 'claude-code' } };
+    }
+    return undefined;
+  }
+
+  /** 当前 attempt 的记录；若重启尝试在写入 local.json 前失败（且非续接），一致回退到上一次有效尝试 */
+  private effectiveAttempt(stage: StageTask): { attempt: number; dir: string; record: LocalRecord } | undefined {
+    if (stage.attempts <= 0) return undefined;
+    const current = this.record(stage);
+    if (current) return { attempt: stage.attempts, dir: current.controlDir, record: current };
+    if (stage.resumedFrom === undefined && stage.attempts > 1) {
+      return this.latestAttemptRecord(stage, stage.attempts - 1);
+    }
+    return undefined;
+  }
+
+  private hasNativeSessionRecord(record: LocalRecord): boolean {
+    if (record.engine === 'claude-code') return Boolean(record.sessionId && this.sessionFileExists(record.sessionId));
+    if (record.engine === 'codex') {
+      const sessionId = record.sessionId ?? readCodexState(record.controlDir).threadId;
+      return Boolean(sessionId && codexSessionFiles(this.codexHome(), sessionId).length);
+    }
+    return Boolean(record.sessionId || this.agyState(record.controlDir)?.sessionId);
+  }
+
+  private attemptRoundsFor(stage: StageTask, attempt: number, record: LocalRecord): SessionRound[] {
+    const dir = record.controlDir;
+    const attemptInbox = new AttemptInbox(dir);
+    const attemptAcked = attemptInbox.acked();
+    const attemptOffsets = attemptInbox.promptOffsets();
+    const attemptEntries = attemptInbox.entries().map(entry => ({
+      ...entry,
+      delivered: entry.seq <= attemptAcked,
+      ...(attemptOffsets[entry.seq] !== undefined ? { logOffset: attemptOffsets[entry.seq] } : {}),
+    }));
+    const path = stageLogPath(this.options.dataDir, stage.id, attempt);
+    const rolloutPath = record.engine === 'codex' ? this.codexRolloutPath(record) : undefined;
+    const rolloutLog = rolloutPath && existsSync(rolloutPath) ? readFileSync(rolloutPath, 'utf8') : undefined;
+    const rawLog = record.engine === 'codex' ? readAttemptLog(path) : '';
+    const replay = record.engine === 'codex'
+      ? parseCodexSessionRounds(rawLog, attemptEntries, attemptAcked, rolloutLog)
+      : this.replayAttempt({ attempt, dir, record }, stage, attemptEntries, attemptAcked);
+    return replay.rounds;
+  }
+
+  private hasSettledRound(record: LocalRecord, attemptRounds: readonly SessionRound[]): boolean {
+    if (record.lastTurnEndedAt) return true;
+    return attemptRounds.some(round => round.state === 'review' || round.state === 'question' || round.state === 'waiting' || round.state === 'accepted');
+  }
+
+  private publicRestartState(state: { available: boolean; reason?: string; kind?: 'start' | 'switch'; targetAgentId?: string }): { available: boolean; reason?: string; kind?: 'start' | 'switch' } {
+    return {
+      available: state.available,
+      ...(state.reason !== undefined ? { reason: state.reason } : {}),
+      ...(state.kind !== undefined ? { kind: state.kind } : {}),
+    };
+  }
+
+  private restartStateCoreSync(
+    stage: StageTask,
+    resumeResult: { available: boolean; reason?: string },
+    providedAttemptRounds?: readonly SessionRound[],
+  ): { available: boolean; reason?: string; kind?: 'start' | 'switch'; targetAgentId?: string } {
+    if (stage.status !== 'needs_attention' && stage.status !== 'failed') {
+      return { available: false, reason: '只有已中断的会话可以重新开始' };
+    }
+    if (resumeResult.available) {
+      return { available: false, reason: '原会话记录完整，请点击「接着这次会话」恢复' };
+    }
+    if (stage.attempts <= 0) {
+      return { available: false, reason: '会话尚未开始执行' };
+    }
+    const effective = this.effectiveAttempt(stage);
+    const record = effective?.record;
+    if (!record || !effective) {
+      if (stage.resumedFrom !== undefined) {
+        return { available: false, reason: resumeResult.reason ?? '缺少可安全重启的会话记录' };
+      }
+      return { available: true, kind: 'start' };
+    }
+    if (record.acceptedAt) return { available: false, reason: '会话已验收结束' };
+    if (record.handedOffAt) return { available: false, reason: '会话在别处继续，请先接回来' };
+    const { relay, cli } = this.processStates(record, record.controlDir);
+    if (relay === 'unknown' || cli === 'unknown') {
+      return { available: false, reason: '无法核实旧进程身份；先检查该会话进程，避免双写' };
+    }
+    if (relay === 'alive' || cli === 'alive' || cli === 'starting') {
+      return { available: false, reason: '旧 relay 或 Agent 进程仍在运行，待核心确认退出后再操作' };
+    }
+    try {
+      this.assertWorktree(record);
+    } catch (error) {
+      return { available: false, reason: (error as Error).message };
+    }
+    if (this.hasNativeSessionRecord(record)) {
+      return { available: false, reason: resumeResult.reason ?? '原原生会话记录仍存在，请先解除冲突后再续接' };
+    }
+    const attemptRounds = providedAttemptRounds ?? this.attemptRoundsFor(stage, effective.attempt, record);
+    if (record.switchedFrom && !record.switchedFrom.resumedNative) {
+      if (this.hasSettledRound(record, attemptRounds)) {
+        return { available: false, reason: '交接后的目标会话已有历史对话，但原生会话记录已丢失，无法无损重启' };
+      }
+      const fromAttempt = record.switchedFrom.fromAttempt;
+      const sourceDir = join(this.options.dataDir, 'control', `${stage.id}-a${fromAttempt}`);
+      const sourceRecord = readJson<LocalRecord>(join(sourceDir, 'local.json'));
+      const switchReq = sourceRecord?.switchedAt ? readJson<SessionSwitch>(join(sourceDir, 'switch-request.json')) : undefined;
+      if (!sourceRecord || !switchReq || switchReq.requestId !== record.switchedFrom.requestId || switchReq.agentId !== record.switchedFrom.toAgentId) {
+        return { available: false, reason: '原交接请求记录不完整，无法重试交接' };
+      }
+      return { available: true, kind: 'switch', targetAgentId: record.switchedFrom.toAgentId };
+    }
+    if (record.resumedFrom) {
+      return { available: false, reason: '原会话已有历史对话，但原生会话记录已丢失，无法无损重启' };
+    }
+    if (this.hasSettledRound(record, attemptRounds)) {
+      return { available: false, reason: '原会话已有历史对话，但原生会话记录已丢失，无法无损重启' };
+    }
+    return { available: true, kind: 'start' };
   }
 
   private resumeStateSync(stage: StageTask): { available: boolean; reason?: string } {
@@ -2571,20 +2979,35 @@ export class LocalStageExecutor implements StageExecutor {
     }
     throw new Error(`Claude Code 暂不支持原生命令 /${name}`);
   }
-  private isInterruptedEditable(stage: StageTask, record?: LocalRecord): boolean {
-    return (stage.status === 'needs_attention' || stage.status === 'failed')
-      && Boolean(record && !record.handedOffAt && !record.acceptedAt);
+  private isInterruptedEditable(
+    stage: StageTask,
+    record?: LocalRecord,
+    recovery?: { resume?: { available: boolean }; restart?: { available: boolean } },
+  ): boolean {
+    if ((stage.status !== 'needs_attention' && stage.status !== 'failed') || !record || record.handedOffAt || record.acceptedAt) {
+      return false;
+    }
+    if (recovery) {
+      if (record.parkedAt) return Boolean(recovery.resume?.available);
+      return Boolean(recovery.resume?.available || recovery.restart?.available);
+    }
+    const resume = this.resumeStateSync(stage);
+    if (resume.available) return true;
+    if (record.parkedAt) return false;
+    return this.restartStateCoreSync(stage, resume).available;
   }
   async setPermissionMode(stage: StageTask, mode: CockpitPermissionMode, actor: string): Promise<{ from: CockpitPermissionMode; seq?: number }> {
-    const record = this.record(stage);
+    const effective = this.effectiveAttempt(stage);
+    const record = effective?.record;
     const interrupted = this.isInterruptedEditable(stage, record);
     if (!interrupted && !(await this.liveState(stage)).available) throw new Error('本机会话当前不能切换权限模式');
-    if (!record) throw new Error('本机会话记录不存在');
+    if (!record || !effective) throw new Error('本机会话记录不存在');
     const normalized = normalizePermissionMode(record.engine, mode);
     const from = coerceStoredPermissionMode(record.permissionMode ?? defaultPermissionModeForEngine(record.engine));
     if (from === normalized) return { from };
     if (interrupted) {
-      writeJson(join(this.dir(stage), 'local.json'), { ...record, permissionMode: normalized });
+      writeJson(join(effective.dir, 'local.json'), { ...record, permissionMode: normalized });
+      this.sessionCache.delete(stage.id);
       return { from };
     }
     if (!record.sessionId) throw new Error(`${record.engine} 会话尚未建立，不能切换权限模式`);
@@ -2609,11 +3032,12 @@ export class LocalStageExecutor implements StageExecutor {
     return { from, ...(seq !== undefined ? { seq } : {}) };
   }
   async setModel(stage: StageTask, model: string, actor: string): Promise<{ from: string; to: string; seq?: number; appliesNextTurn?: boolean }> {
-    const record = this.record(stage);
+    const effective = this.effectiveAttempt(stage);
+    const record = effective?.record;
     const interrupted = this.isInterruptedEditable(stage, record);
     if (!interrupted && !(await this.liveState(stage)).available) throw new Error('本机会话当前不能切换模型');
-    if (!record) throw new Error('本机会话记录不存在');
-    const agyState = record.engine === 'agy' ? this.agyState(this.dir(stage)) : undefined;
+    if (!record || !effective) throw new Error('本机会话记录不存在');
+    const agyState = record.engine === 'agy' ? this.agyState(effective.dir) : undefined;
     const knownAgy = record.runtimeModelOptions?.map(opt => opt.value)
       ?? agyState?.modelOptions?.map(opt => opt.value)
       ?? this.options.modelCatalog?.knownAgyModelValues();
@@ -2628,7 +3052,8 @@ export class LocalStageExecutor implements StageExecutor {
         next.requestedEffort = 'default';
         delete next.effortError;
       }
-      writeJson(join(this.dir(stage), 'local.json'), next);
+      writeJson(join(effective.dir, 'local.json'), next);
+      this.sessionCache.delete(stage.id);
       return { from, to: target, appliesNextTurn: true };
     }
     if (!record.sessionId) throw new Error(`${record.engine} 会话尚未建立，不能切换模型`);
@@ -2674,11 +3099,12 @@ export class LocalStageExecutor implements StageExecutor {
     return { from, to: target, seq };
   }
   async setEffort(stage: StageTask, effort: string, actor: string): Promise<{ from: string; to: string; seq?: number; appliesNextTurn?: boolean }> {
-    const record = this.record(stage);
+    const effective = this.effectiveAttempt(stage);
+    const record = effective?.record;
     const interrupted = this.isInterruptedEditable(stage, record);
     if (!interrupted && !(await this.liveState(stage)).available) throw new Error('本机会话当前不能切换思考强度');
-    if (!record) throw new Error('本机会话记录不存在');
-    const agyState = record.engine === 'agy' ? this.agyState(this.dir(stage)) : undefined;
+    if (!record || !effective) throw new Error('本机会话记录不存在');
+    const agyState = record.engine === 'agy' ? this.agyState(effective.dir) : undefined;
     const effectiveModel = record.requestedModel && record.requestedModel !== 'default' ? record.requestedModel : record.runtimeModel ?? 'default';
     const meta = this.resolveEffortMeta(record.engine, effectiveModel, record.runtimeModelOptions, agyState?.effortOptions);
     const target = validateSessionEffort(effort, meta.supported);
@@ -2687,7 +3113,8 @@ export class LocalStageExecutor implements StageExecutor {
     if (interrupted) {
       const next: LocalRecord = { ...record, requestedEffort: target };
       delete next.effortError;
-      writeJson(join(this.dir(stage), 'local.json'), next);
+      writeJson(join(effective.dir, 'local.json'), next);
+      this.sessionCache.delete(stage.id);
       return { from, to: target, appliesNextTurn: true };
     }
     if (!record.sessionId) throw new Error(`${record.engine} 会话尚未建立，不能切换思考强度`);
@@ -3056,6 +3483,11 @@ export class LocalStageExecutor implements StageExecutor {
     }
     this.storeResumeViewCache(stage, key, finalResult);
     return finalResult;
+  }
+
+  async restartState(stage: StageTask): Promise<{ available: boolean; reason?: string; kind?: 'start' | 'switch'; targetAgentId?: string }> {
+    const resume = await this.resumeState(stage);
+    return this.restartStateCoreSync(stage, resume);
   }
 
   /** 清理不再对应任何认领中的本机会话的 relay / CLI 与残留隔离 HOME（含异常崩溃残留的探测目录），并把每个孤儿写进可追溯事件日志。 */

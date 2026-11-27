@@ -230,7 +230,7 @@ export function classifyRuntimeAlert(rawText?: string | null): { code: CockpitEn
   const text = rawText.trim();
   const lower = text.toLowerCase();
   if (/\b(401|403)\b/.test(lower)
-    || /api[_ -]?key[_ -]?expired|invalid[_ -]?api[_ -]?key|authentication[_ -]?error|unauthorized|token[_ -]?expired|oauth.*expired|forbidden/.test(lower)) {
+    || /api[_ -]?key[_ -]?expired|invalid[_ -]?api[_ -]?key|authentication[_ -]?error|unauthorized|token[_ -]?expired|oauth.*expired|forbidden|authenticate\s*失败|no browser is available|agy\s+acp\s+--login|sign-in redirect/.test(lower)) {
     return { code: 'auth_expired', summary: redactAlertSummary(text) };
   }
   if (/insufficient[_ -]?quota|quota[_ -]?exceeded|billing|credit balance|spend[_ -]?limit|usage[_ -]?limit/.test(lower)) {

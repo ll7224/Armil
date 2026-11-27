@@ -931,7 +931,9 @@ export const SessionContextUsageSchema = z.object({
 }).meta({ id: 'SessionContextUsage' });
 export const SessionSchema = z.object({
   stageId: z.string(), attempt: z.number().int(), state: z.enum(['running', 'question', 'review', 'waiting', 'interrupted', 'elsewhere', 'accepted']),
-  sessionId: z.string().optional(), worktree: z.string().optional(), branch: z.string().optional(), waitingSince: z.string().optional(), permissionMode: z.enum(COCKPIT_PERMISSION_MODES), canAccept: z.boolean(),
+  sessionId: z.string().optional(), worktree: z.string().optional(), branch: z.string().optional(), waitingSince: z.string().optional(),
+  lastActivityAt: z.string().optional().describe('运行中会话最近一次收到 CLI 输出、事件或输入的时间戳，供驾驶舱识别长时间静默'),
+  permissionMode: z.enum(COCKPIT_PERMISSION_MODES), canAccept: z.boolean(),
   model: SessionModelStateSchema.optional(),
   effort: SessionEffortStateSchema.optional(),
   contextUsage: SessionContextUsageSchema.optional(),
@@ -941,6 +943,8 @@ export const SessionSchema = z.object({
   changes: z.object({ files: z.number().int(), additions: z.number().int(), deletions: z.number().int() }).optional(),
   resume: z.object({ available: z.boolean(), reason: z.string().optional() }).optional()
     .describe('本机会话中断后能否在原 worktree 以原 CLI 会话续接'),
+  restart: z.object({ available: z.boolean(), reason: z.string().optional(), kind: z.enum(['start', 'switch']).optional() }).optional()
+    .describe('原原生 CLI 会话尚未建立且无已落定对话时，能否保留原 worktree 与配置重新开始或重试交接'),
   hibernated: z.object({
     at: z.string(),
     reason: z.enum(['idle', 'account_changed', 'manual']),

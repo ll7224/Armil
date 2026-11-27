@@ -41,9 +41,20 @@ const STORAGE_PREFIX = 'agent-os.cockpit.notifications.seen:';
 const INITIALIZED_SUFFIX = ':initialized';
 const MAX_SEEN_KEYS = 500;
 
+function conclusionFingerprint(text?: string): string {
+  const normalized = text?.trim() ?? '';
+  if (!normalized) return '';
+  let hash = 2166136261;
+  for (let i = 0; i < normalized.length; i += 1) {
+    hash ^= normalized.charCodeAt(i);
+    hash = Math.imul(hash, 16777619);
+  }
+  return `:c${normalized.length}-${(hash >>> 0).toString(36)}`;
+}
+
 function sessionRoundKey(item: CockpitItem): string {
   const round = item.session.rounds.at(-1);
-  return `${item.stage.attempts}:${round?.number ?? 0}`;
+  return `${item.stage.attempts}:${round?.number ?? 0}${conclusionFingerprint(round?.conclusion)}`;
 }
 
 function stateKind(state: SessionState): CockpitNotificationKind | undefined {

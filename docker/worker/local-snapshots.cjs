@@ -65,4 +65,25 @@ function recordRound(dir, worktree, key, offset) {
   ledger.rounds.push({ key, offset, at: new Date().toISOString(), ...snapshot });
   saveLedger(dir, ledger);
 }
-module.exports = { captureTree, diffFiles, readLedger, initialize, recordRound };
+function refreshLastRound(dir, worktree, offset) {
+  const ledger = readLedger(dir);
+  if (!ledger || !ledger.rounds.length) return false;
+  const last = ledger.rounds[ledger.rounds.length - 1];
+  const ref = refFor(dir, `round-${ledger.rounds.length}`);
+  const base = last.base ?? (ledger.rounds.length === 1 ? ledger.initialTree : ledger.rounds[ledger.rounds.length - 2]?.tree);
+  let snapshot;
+  try {
+    snapshot = captureTree(worktree, dir, ref);
+    snapshot = {
+      ...snapshot,
+      totalFiles: diffFiles(worktree, ledger.base ?? ledger.initialTree, snapshot.tree),
+      ...(base ? { base, files: diffFiles(worktree, base, snapshot.tree) } : { files: [], error: '前一轮快照失败，无法精确比较本轮改动' }),
+    };
+  } catch (error) {
+    snapshot = { files: [], error: `无法更新本轮快照：${error.message}` };
+  }
+  ledger.rounds[ledger.rounds.length - 1] = { key: last.key, offset, at: new Date().toISOString(), ...snapshot };
+  saveLedger(dir, ledger);
+  return true;
+}
+module.exports = { captureTree, diffFiles, readLedger, initialize, recordRound, refreshLastRound };
