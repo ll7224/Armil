@@ -1,11 +1,11 @@
-import test from 'node:test';
+import test, { after } from 'node:test';
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { JSDOM } from 'jsdom';
-import { processAlive } from '../src/core/process-identity.ts';
+import { processAlive, processStartedAt } from '../src/core/process-identity.ts';
 import { parseTaskCenterConfig } from '../src/task-center/config.ts';
 import { openDatabase } from '../src/task-center/db.ts';
 import { TaskStore } from '../src/task-center/store.ts';
@@ -260,8 +260,49 @@ require(${fixturePath});
   return script;
 }
 
+/**
+ * 各测试环境的临时目录，以及它们收尾时登记在案的会话进程（relay 与 CLI 的 PID + 启动身份），等整个文件跑完再统一核对、删除。
+ * - 目录不在测试环境自己的收尾里删：node 按注册顺序执行收尾，测试环境的收尾先于用例自己的；先删了目录，
+ *   用例另建的执行器就找不到进程记录，ensureStopped 什么都停不了，relay 和它的假 agy 便漏在系统里（父进程变成 1，永远不退出）。
+ * - 核对放在文件级的 after 里，排在所有测试的收尾之后：node 遇到一个收尾出错，同一测试后面的收尾都不再执行，
+ *   放在测试自己的收尾里一失败，用例另建的调度器就停不掉，定时器让测试进程卡住不退出。
+ */
+const harnessRoots = [];
+const recordedSessionProcesses = [];
+
+after(() => {
+  // 与执行器一样按 PID + 启动身份认进程，PID 被别的进程复用时不会误判、误杀；还活着的先强制停掉，删完目录再报错
+  const survivors = recordedSessionProcesses.filter(p => processAlive(p.pid) && processStartedAt(p.pid) === p.identity);
+  for (const p of survivors) {
+    try { process.kill(p.pid, 'SIGKILL'); } catch { /* 刚好自己退出了 */ }
+  }
+  for (const root of harnessRoots) rmSync(root, { recursive: true, force: true, maxRetries: 3 });
+  assert.deepEqual(survivors.map(p => p.label), [], 'every relay / CLI recorded by a harness has exited once the tests are torn down');
+});
+
+/** 读出临时目录里每条驾驶舱会话记录登记的 relay 与 CLI */
+function sessionProcessesUnder(root, testName) {
+  const readJson = file => { try { return JSON.parse(readFileSync(file, 'utf8')); } catch { return undefined; } };
+  const found = [];
+  for (const dataDir of readdirSync(root)) {
+    const controlRoot = join(root, dataDir, 'control');
+    if (!existsSync(controlRoot)) continue;
+    for (const attempt of readdirSync(controlRoot)) {
+      const record = readJson(join(controlRoot, attempt, 'local.json'));
+      if (!record) continue;
+      const receipt = readJson(join(controlRoot, attempt, 'receipts', 'state.json'));
+      const recorded = [['cli', record.cliPid ?? receipt?.pid, record.cliIdentity ?? receipt?.pidIdentity], ['relay', record.relayPid, record.relayIdentity]];
+      for (const [role, pid, identity] of recorded) {
+        if (pid && identity) found.push({ label: `${testName}: ${dataDir}/control/${attempt} ${role}`, pid, identity });
+      }
+    }
+  }
+  return found;
+}
+
 async function createHttpHarness(t, opts = {}) {
   const root = mkdtempSync(join(tmpdir(), 'agy-lifecycle-e2e-'));
+  harnessRoots.push(root);
   const home = join(root, 'home');
   const source = join(root, 'source');
   mkdirSync(join(home, '.gemini', 'antigravity-cli'), { recursive: true });
@@ -359,7 +400,7 @@ async function createHttpHarness(t, opts = {}) {
       }
     }
     db.close();
-    rmSync(root, { recursive: true, force: true, maxRetries: 3 });
+    recordedSessionProcesses.push(...sessionProcessesUnder(root, t.name));
   });
 
   return { root, home, config, store, local, modelCatalog, scheduler, api, readSpy };

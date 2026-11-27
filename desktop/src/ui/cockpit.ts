@@ -3,7 +3,7 @@ import DOMPurify from 'dompurify';
 import hljs from 'highlight.js/lib/core';
 import diffLanguage from 'highlight.js/lib/languages/diff';
 import { CoreClient } from '../api.js';
-import { deleteToken, rememberTheme, savedTheme } from '../credentials.js';
+import { deleteToken, loadPreference, rememberTheme, savePreference, savedTheme } from '../credentials.js';
 import { LiveBoard, type ConnectionState } from '../live-board.js';
 import { CockpitNotificationTracker, sendCockpitNotification, shouldSuppressCockpitNotification } from '../notifications.js';
 import { desktopSessionTerminal, type SessionTerminal, type TerminalSession } from '../session-terminal.js';
@@ -650,7 +650,7 @@ export class CockpitApp {
   private readonly expandedUserMsgs = new Map<string, Set<string>>();
   private readonly expandedDiffCards = new Map<string, Set<number>>();
   private readonly showAllDiffCards = new Map<string, Set<number>>();
-  /** 用户手动忽略的系统事件（格式 `${workItemId}:${eventId}`，同步写入 localStorage） */
+  /** 用户手动忽略的系统事件（格式 `${workItemId}:${eventId}`，同步存为具名的界面偏好，见 credentials.ts） */
   private readonly dismissedSystemEvents: Set<string>;
   private endedQuery = '';
   private endedOpen = false;
@@ -3744,20 +3744,14 @@ export class CockpitApp {
     }
   }
 
-  private static readonly DISMISSED_SYS_EVENTS_KEY = 'yanshi:dismissed-system-events';
+  /** 读回忽略过的系统事件；没有记录、数据损坏或浏览器存储不可用时为空 */
   private static loadDismissedSystemEvents(): Set<string> {
-    try {
-      const raw = globalThis.localStorage?.getItem(CockpitApp.DISMISSED_SYS_EVENTS_KEY);
-      if (!raw) return new Set();
-      const parsed: unknown = JSON.parse(raw);
-      return Array.isArray(parsed) ? new Set(parsed.filter((v): v is string => typeof v === 'string')) : new Set();
-    } catch { return new Set(); }
+    const parsed = loadPreference<unknown>('dismissedSystemEvents', []);
+    return Array.isArray(parsed) ? new Set(parsed.filter((v): v is string => typeof v === 'string')) : new Set();
   }
+  /** 只保留最近 200 条，存储不可用时放弃（只影响下次是否还显示这些提示） */
   private saveDismissedSystemEvents(): void {
-    try {
-      const entries = [...this.dismissedSystemEvents].slice(-200);
-      globalThis.localStorage?.setItem(CockpitApp.DISMISSED_SYS_EVENTS_KEY, JSON.stringify(entries));
-    } catch { /* ignore storage errors */ }
+    savePreference('dismissedSystemEvents', [...this.dismissedSystemEvents].slice(-200));
   }
   private dismissedEventsFor(workItemId: string): ReadonlySet<string> {
     const prefix = `${workItemId}:`;

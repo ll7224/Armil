@@ -152,6 +152,7 @@ test('cockpit Codex conversation UI: auto-collapse, compact dismiss persistence,
   assert.ok(root.querySelector('.session-system-clear[data-system-event="c4"]'));
   root.querySelector('[data-system-event-dismiss="c3"]').click();
   await until(() => root.querySelector('[data-system-event="c3"]') === null);
+  assert.deepEqual(JSON.parse(store.get('yanshi:dismissed-system-events')), ['w-codex-ui:c3'], 'dismissals go through the named preference store but keep the original key and format, so existing records survive');
 
   // 5. Untouched running round 2 auto-collapses once finished, and latest diff card shows 3 files + expand + file-specific diff open
   snapshot.items[0].session.state = 'review';
