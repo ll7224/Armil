@@ -152,6 +152,8 @@ export interface IncrementalReplayParser {
   readonly stableRounds: SessionRound[];
   /** Latest context window usage observed from the log stream, if any. */
   readonly contextUsage?: SessionContextUsage;
+  /** Whether an already-settled round was reopened by a post-end_turn wakeup (e.g. agy background task). */
+  readonly hasOpenWakeup?: boolean;
   /** Isolated snapshots of currently open (unsettled) rounds. */
   tailRounds(entries: InboxEntry[], acked: number): SessionRound[];
   /** Input keys already matched to log events. */

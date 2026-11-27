@@ -262,12 +262,15 @@ export class TaskScheduler {
     try {
       const stage = this.store.blockedStage(workItemId, input);
       if (this.runs.has(stage.id) || this.recovering.has(stage.id)) throw new WorkItemControlError(409, '旧执行正在退出或核对，请稍后重试');
+      const item = this.store.getWorkItem(workItemId);
       // 续接（PC-07 第五片）沿用原来的 Agent；会话记录在本机，绑定了远端机器的任务不能续接
       if (action === 'resume') {
         if (input.agentId && input.agentId !== stage.agentId) throw new WorkItemControlError(400, '接着会话只能沿用原来的 Agent');
-        if (this.store.getWorkItem(workItemId)?.machineId) throw new WorkItemControlError(409, '任务绑定了远端机器，会话记录在本机，不能接着这次会话');
+        if (item?.machineId) throw new WorkItemControlError(409, '任务绑定了远端机器，会话记录在本机，不能接着这次会话');
       }
-      const retryAgent = action === 'resume' ? stage.agentId : input.agentId;
+      const retryAgent = action === 'resume'
+        ? stage.agentId
+        : input.agentId ?? (item?.template === 'session' ? (stage.agentId ?? item.requestedAgents?.[stage.capability]) : undefined);
       if (action !== 'stop') {
         const reason = this.retryReason(stage, retryAgent);
         if (reason) throw new WorkItemControlError(409, reason);

@@ -217,7 +217,7 @@ export interface SessionContextUsageDisplay {
 export interface SessionHistoryMeta { totalRounds: number; hasEarlier: boolean; nextBeforeRound?: number }
 export interface Session {
   stageId: string; attempt: number; state: SessionState; rounds: SessionRound[]; systemEvents?: SessionSystemEvent[]; pendingInputs: SessionInput[];
-  sessionId?: string; worktree?: string; branch?: string; waitingSince?: string; permissionMode: PermissionMode; canAccept: boolean; approvals: StageApproval[];
+  sessionId?: string; worktree?: string; branch?: string; waitingSince?: string; lastActivityAt?: string; permissionMode: PermissionMode; canAccept: boolean; approvals: StageApproval[];
   model?: SessionModelState;
   effort?: SessionEffortState;
   contextUsage?: SessionContextUsage;
@@ -226,6 +226,7 @@ export interface Session {
   handoffReady?: { available: boolean; round?: number; reason?: string };
   changes?: { files: number; additions: number; deletions: number };
   resume?: { available: boolean; reason?: string };
+  restart?: { available: boolean; reason?: string; kind?: 'start' | 'switch' };
   hibernated?: { at: string; reason: 'idle' | 'account_changed' | 'manual'; message?: string };
   retireAfterTurn?: boolean;
   /** 已登记、等这一轮结束后执行的本会话交接 */
@@ -541,6 +542,19 @@ export function sessionDuration(ms: number): string {
   if (seconds < 60) return `${seconds}s`;
   const minutes = Math.floor(seconds / 60);
   return `${minutes}m ${seconds % 60}s`;
+}
+/** 运行中会话连续无新输出达到该阈值后，展示静默提示（90 秒）。 */
+export const RUNNING_SILENCE_HINT_MS = 90_000;
+/** 计算运行中且未卡在待审批的会话已静默多久（毫秒）；非运行态或无活动时间返回 undefined。 */
+export function runningSilenceMs(
+  session: Pick<Session, 'state' | 'lastActivityAt' | 'approvals'>,
+  nowMs = Date.now(),
+): number | undefined {
+  if (session.state !== 'running' || !session.lastActivityAt) return undefined;
+  if (session.approvals?.some(approval => approval.status === 'pending')) return undefined;
+  const lastMs = Date.parse(session.lastActivityAt);
+  if (!Number.isFinite(lastMs)) return undefined;
+  return Math.max(0, nowMs - lastMs);
 }
 export function formatContextTokens(tokens: number): string {
   const safe = Math.max(0, Math.round(tokens));

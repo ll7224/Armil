@@ -121,16 +121,25 @@ function parseCodexTokenUsageObject(raw: unknown, updatedAt?: string): SessionCo
 }
 
 /** RPC response ids join accepted start/steer requests to their exact turn; retries retain one input. */
-export function parseCodexSessionRounds(log: string, entries: InboxEntry[], acked: number, rolloutLog?: string): { rounds: SessionRound[]; pendingInputs: SessionInput[]; contextUsage?: SessionContextUsage } {
+export function parseCodexSessionRounds(log: string, entries: InboxEntry[], acked: number, rolloutLog?: string): { rounds: SessionRound[]; snapshotKeys: Array<string | undefined>; pendingInputs: SessionInput[]; contextUsage?: SessionContextUsage } {
   const messages = records(log);
   let contextUsage: SessionContextUsage | undefined;
   const requests = new Map(entries.filter(entry => entry.method === 'turn/start' || entry.method === 'turn/steer' || entry.method === 'review/start').map(entry => [entry.seq, entry]));
   const origins = [...requests.values()].filter(entry => entry.kind !== 'retry');
   const rejected = new Set<number>();
+  const rejectedErrors = new Map<number, string>();
   const turnInputs = new Map<string, InboxEntry[]>();
   const assigned = new Set<number>();
   const rounds = new Map<string, SessionRound>();
   const used = new Set<number>();
+  const retriesByOrigin = new Map<number, InboxEntry[]>();
+  for (const entry of requests.values()) {
+    if (entry.kind === 'retry' && entry.retryOf !== undefined) {
+      const list = retriesByOrigin.get(entry.retryOf) ?? [];
+      list.push(entry);
+      retriesByOrigin.set(entry.retryOf, list);
+    }
+  }
   const originOf = (entry: InboxEntry) => requests.get(entry.retryOf ?? entry.seq) ?? entry;
   const assign = (turnId: string, entry: InboxEntry) => {
     const origin = originOf(entry);
@@ -142,7 +151,14 @@ export function parseCodexSessionRounds(log: string, entries: InboxEntry[], acke
     if (message.method || message.id === undefined) continue;
     const entry = requests.get(Number(message.id));
     if (!entry) continue;
-    if (message.error) { rejected.add(entry.seq); continue; }
+    if (message.error) {
+      rejected.add(entry.seq);
+      const errMsg = typeof message.error?.message === 'string' && message.error.message.trim()
+        ? message.error.message.trim()
+        : display(message.error) ?? '请求被 Codex 拒绝';
+      rejectedErrors.set(entry.seq, errMsg);
+      continue;
+    }
     const request = records(entry.line ?? '')[0];
     const turnId = message.result?.turn?.id ?? message.result?.turnId ?? (entry.method === 'turn/steer' ? request?.params?.expectedTurnId : undefined);
     if (typeof turnId === 'string') assign(turnId, entry);
@@ -231,9 +247,38 @@ export function parseCodexSessionRounds(log: string, entries: InboxEntry[], acke
       contextUsage = parseCodexRolloutContextUsage(rolloutLog);
     }
   }
-  return { rounds: [...rounds.values()].map((round, number) => ({ ...round, inputs: round.inputs.sort((a, b) => a.seq - b.seq), number: number + 1 })),
+  const rejectedRounds: SessionRound[] = [];
+  for (const origin of origins) {
+    if (used.has(origin.seq) || !rejected.has(origin.seq)) continue;
+    const retries = retriesByOrigin.get(origin.seq) ?? [];
+    const permanentlyRejected = origin.method === 'review/start'
+      || origin.kind === 'prompt'
+      || (retries.length > 0 && retries.every(retry => rejected.has(retry.seq)));
+    if (!permanentlyRejected) continue;
+    used.add(origin.seq);
+    const lastAttemptSeq = retries.at(-1)?.seq ?? origin.seq;
+    const reason = rejectedErrors.get(lastAttemptSeq) ?? rejectedErrors.get(origin.seq) ?? '请求被 Codex 拒绝';
+    rejectedRounds.push({
+      number: 0,
+      inputs: [inputOf(origin)],
+      steps: [],
+      state: 'interrupted',
+      conclusion: `Codex 拒绝执行：${reason}`,
+    });
+  }
+  const combined: Array<{ round: SessionRound; snapshotKey?: string }> = [
+    ...[...rounds.entries()].map(([turnId, round]) => ({
+      round: { ...round, inputs: round.inputs.sort((a, b) => a.seq - b.seq) },
+      snapshotKey: `codex:${turnId}`,
+    })),
+    ...rejectedRounds.map(round => ({ round, snapshotKey: undefined })),
+  ].sort((a, b) => (a.round.inputs[0]?.seq ?? 0) - (b.round.inputs[0]?.seq ?? 0));
+  return {
+    rounds: combined.map((entry, number) => ({ ...entry.round, number: number + 1 })),
+    snapshotKeys: combined.map(entry => entry.snapshotKey),
     pendingInputs: origins.filter(entry => !used.has(entry.seq)).map(inputOf),
-    ...(contextUsage ? { contextUsage } : {}) };
+    ...(contextUsage ? { contextUsage } : {}),
+  };
 }
 
 /** Read only user/assistant/tool data inside an escape window; skip model/developer context and duplicate event items. */

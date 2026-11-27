@@ -456,6 +456,9 @@
 .session-process > summary:hover { color: var(--ink); }
 .session-process > summary.is-running { color: var(--ink-2); }
 .session-process > summary .n { font-size: 13px; }
+.session-idle-cue { color: var(--ink-3); font-weight: 400; font-size: 12px; }
+.session-idle-cue[hidden] { display: none; }
+.session-idle-note { color: var(--ink-2); }
 .session-process[open] > summary .session-flow-chevron { transform: rotate(90deg); }
 .session-flow-chevron { flex: none; opacity: 0.78; transition: transform 140ms var(--ease); }
 .session-process-body { margin-top: 10px; display: flex; flex-direction: column; gap: 11px; }

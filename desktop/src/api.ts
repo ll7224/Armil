@@ -214,6 +214,9 @@ export class CoreClient {
   resumeSession(workItemId: string, stageId: string, attempt: number): Promise<WorkItemDetail> {
     return this.controlWorkItem(workItemId, 'resume', { stageId, attempt });
   }
+  restartSession(workItemId: string, stageId: string, attempt: number): Promise<WorkItemDetail> {
+    return this.controlWorkItem(workItemId, 'retry', { stageId, attempt });
+  }
   setSessionPermissionMode(stageId: string, attempt: number, mode: import('./types.js').PermissionMode): Promise<{ permissionMode: import('./types.js').PermissionMode }> {
     return this.request(`/api/v1/stages/${encodeURIComponent(stageId)}/permission-mode?attempt=${attempt}`, { method: 'POST', body: JSON.stringify({ mode }) });
   }

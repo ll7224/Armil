@@ -44,7 +44,7 @@ function sessionForWorkItem(
   item: Pick<WorkItem, 'permissionMode' | 'model' | 'effort' | 'requestedAgents'>,
   stage: StageTask,
 ) {
-  const agent = cockpit.agents.find(candidate => candidate.id === item.requestedAgents?.develop);
+  const agent = cockpit.agents.find(candidate => candidate.id === (stage.agentId ?? item.requestedAgents?.develop));
   return cockpit.executor.session(
     stage,
     item.permissionMode ?? agent?.permissionMode ?? 'auto',
@@ -1156,7 +1156,7 @@ export function createTaskCenterHandler(deps: TaskCenterApiDeps): RequestListene
       if (stage.status !== 'claimed' && stage.status !== 'needs_attention') throw new HttpError(409, '这次会话当前不能交出');
       const parsed = SessionEscapeSchema.safeParse(await readJson(req));
       if (!parsed.success) throw new HttpError(400, parsed.error.issues[0]?.message ?? '交出模式无效');
-      const agent = deps.cockpit.agents.find(candidate => candidate.id === item.requestedAgents?.develop);
+      const agent = deps.cockpit.agents.find(candidate => candidate.id === (stage.agentId ?? item.requestedAgents?.develop));
       const before = sessionForWorkItem(deps.cockpit, item, stage);
       let result;
       try { result = await deps.cockpit.executor.escape(stage, parsed.data.mode as LocalEscapeMode, ADMIN_ACTOR); }
@@ -1202,7 +1202,7 @@ export function createTaskCenterHandler(deps: TaskCenterApiDeps): RequestListene
       if (!deps.cockpit || store.getWorkItem(stage.workItemId)?.template !== 'session') throw new HttpError(409, '仅本机驾驶舱会话可以验收');
       if (String(stage.attempts) !== url.searchParams.get('attempt')) throw new HttpError(409, '执行尝试已变化，请刷新后操作');
       const item = store.getWorkItem(stage.workItemId)!;
-      const agent = deps.cockpit.agents.find(candidate => candidate.id === item.requestedAgents?.develop);
+      const agent = deps.cockpit.agents.find(candidate => candidate.id === (stage.agentId ?? item.requestedAgents?.develop));
       const session = sessionForWorkItem(deps.cockpit, item, stage);
       if (deps.cockpit.executor.isParked(stage)) {
         if (item.archivedAt) throw new HttpError(409, '会话已归档，请先取消归档后再操作');
@@ -1242,10 +1242,11 @@ export function createTaskCenterHandler(deps: TaskCenterApiDeps): RequestListene
       if (!stage) throw new HttpError(404, `阶段不存在: ${permissionMode[1]}`);
       const item = store.getWorkItem(stage.workItemId);
       if (!deps.cockpit || item?.template !== 'session') throw new HttpError(409, '仅本机驾驶舱会话可以切换权限模式');
+      if (item.archivedAt) throw new HttpError(409, '会话已归档，请先取消归档后再操作');
       if (String(stage.attempts) !== url.searchParams.get('attempt')) throw new HttpError(409, '执行尝试已变化，请刷新后操作');
       const parsed = PermissionModeSchema.safeParse(await readJson(req));
       if (!parsed.success) throw new HttpError(400, parsed.error.issues[0]?.message ?? '权限模式无效');
-      const agent = deps.cockpit.agents.find(candidate => candidate.id === item.requestedAgents?.develop);
+      const agent = deps.cockpit.agents.find(candidate => candidate.id === (stage.agentId ?? item.requestedAgents?.develop));
       const engine = agent?.engine ?? 'claude-code';
       let mode: CockpitPermissionMode;
       try { mode = normalizePermissionMode(engine, parsed.data.mode); }
@@ -1263,10 +1264,11 @@ export function createTaskCenterHandler(deps: TaskCenterApiDeps): RequestListene
       if (!stage) throw new HttpError(404, `阶段不存在: ${sessionModel[1]}`);
       const item = store.getWorkItem(stage.workItemId);
       if (!deps.cockpit || item?.template !== 'session') throw new HttpError(409, '仅本机驾驶舱会话可以切换模型');
+      if (item.archivedAt) throw new HttpError(409, '会话已归档，请先取消归档后再操作');
       if (String(stage.attempts) !== url.searchParams.get('attempt')) throw new HttpError(409, '执行尝试已变化，请刷新后操作');
       const parsed = SessionModelChangeSchema.safeParse(await readJson(req));
       if (!parsed.success) throw new HttpError(400, parsed.error.issues[0]?.message ?? '模型名称无效');
-      const agent = deps.cockpit.agents.find(candidate => candidate.id === item.requestedAgents?.develop);
+      const agent = deps.cockpit.agents.find(candidate => candidate.id === (stage.agentId ?? item.requestedAgents?.develop));
       const engine = agent?.engine ?? 'claude-code';
       let target: string;
       try {
@@ -1294,6 +1296,7 @@ export function createTaskCenterHandler(deps: TaskCenterApiDeps): RequestListene
       if (!stage) throw new HttpError(404, `阶段不存在: ${sessionEffort[1]}`);
       const item = store.getWorkItem(stage.workItemId);
       if (!deps.cockpit || item?.template !== 'session') throw new HttpError(409, '仅本机驾驶舱会话可以切换思考强度');
+      if (item.archivedAt) throw new HttpError(409, '会话已归档，请先取消归档后再操作');
       if (String(stage.attempts) !== url.searchParams.get('attempt')) throw new HttpError(409, '执行尝试已变化，请刷新后操作');
       const parsed = SessionEffortChangeSchema.safeParse(await readJson(req));
       if (!parsed.success) throw new HttpError(400, parsed.error.issues[0]?.message ?? '思考强度无效');
@@ -1727,8 +1730,19 @@ export function createTaskCenterHandler(deps: TaskCenterApiDeps): RequestListene
       if (control[2] === 'resume') {
         const stage = store.getStageTask(parsed.data.stageId);
         if (!stage || stage.workItemId !== id) throw new HttpError(404, `阶段不存在: ${parsed.data.stageId}`);
+        if (parsed.data.attempt !== undefined && parsed.data.attempt !== stage.attempts) throw new HttpError(409, '执行尝试已变化，请刷新后操作');
         const state = deps.liveInput ? await deps.liveInput.resumeState(stage) : { available: false, reason: TAKEOVER_UNAVAILABLE };
         if (!state.available) throw new HttpError(409, state.reason ?? '不能接着这次会话');
+      }
+      if (control[2] === 'retry' && store.getWorkItem(id)?.template === 'session' && deps.cockpit) {
+        const stage = store.getStageTask(parsed.data.stageId);
+        if (!stage || stage.workItemId !== id) throw new HttpError(404, `阶段不存在: ${parsed.data.stageId}`);
+        if (parsed.data.attempt !== undefined && parsed.data.attempt !== stage.attempts) throw new HttpError(409, '执行尝试已变化，请刷新后操作');
+        const state = await deps.cockpit.executor.restartState(stage);
+        if (!state.available) throw new HttpError(409, state.reason ?? '当前会话不能重新开始');
+        if (state.kind === 'switch' && parsed.data.agentId && state.targetAgentId && parsed.data.agentId !== state.targetAgentId) {
+          throw new HttpError(400, '重试本会话交接只能沿用原交接目标 Agent');
+        }
       }
       await deps.controls.controlWorkItem(id, control[2] as 'retry' | 'stop' | 'resume', parsed.data, ADMIN_ACTOR);
       return send(res, 200, workItemView(id));

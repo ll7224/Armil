@@ -1647,16 +1647,21 @@ export class TaskStore {
     const at = new Date(this.now()).toISOString();
     this.transaction(() => {
       const stage = this.blockedStage(workItemId, input);
+      const item = this.getWorkItem(workItemId)!;
       if (action === 'retry' || action === 'resume') {
         const reason = this.retryBlockReason(stage);
         if (reason) throw new WorkItemControlError(409, reason);
-        // 续接（PC-07 第五片）：沿用原来的 Agent，登记续接哪次尝试、由谁接管；普通重试清掉之前没用上的续接请求
+        // 续接（PC-07 第五片）：沿用原来的 Agent，登记续接哪次尝试、由谁接管；
+        // 驾驶舱会话重启（retry）未显式指定 Agent 时也固定沿用原 Agent，避免多 Agent 池下漂移到另一引擎
         const resume = action === 'resume';
         if (resume && !stage.agentId) throw new WorkItemControlError(409, '这个阶段还没有由 Agent 执行过，没有可以接着的会话');
+        const retryAgentId = resume
+          ? stage.agentId!
+          : input.agentId ?? (item.template === 'session' ? (stage.agentId ?? item.requestedAgents?.[stage.capability] ?? null) : null);
         this.db.prepare(`UPDATE stage_tasks SET status = 'ready', owner = NULL, lease_expires_at = NULL, retry_base = attempts,
           attention_reason = NULL, waiting_reason = NULL, error = NULL, result = NULL, retry_agent_id = ?,
           resume_request_attempt = ?, resume_request_by = ?, updated_at = ? WHERE id = ?`)
-          .run(resume ? stage.agentId! : input.agentId ?? null, resume ? stage.attempts : null, resume ? actor : null, at, stage.id);
+          .run(retryAgentId, resume ? stage.attempts : null, resume ? actor : null, at, stage.id);
         // 撤销未到期的 worktree 删除，并丢弃旧 diff 摘要，任务再次结束时按新提交重新登记
         this.db.prepare(`DELETE FROM cleanup_tasks WHERE work_item_id = ? AND kind = 'remove_worktrees' AND status = 'pending' AND due_at > ?`)
           .run(workItemId, at);
