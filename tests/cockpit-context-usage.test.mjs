@@ -303,7 +303,10 @@ test('cockpit DOM: removes dropdown chevron icons and renders interactive contex
         session: {
           stageId: 's-ended', attempt: 1, state: 'accepted', permissionMode: 'auto',
           canAccept: false, approvals: [], pendingInputs: [],
-          rounds: [{ number: 1, inputs: [{ seq: 1, text: '旧', at, delivered: true }], steps: [], state: 'review', conclusion: 'ok' }],
+          rounds: [
+            { number: 1, inputs: [{ seq: 1, text: '旧', at, delivered: true }], steps: [{ id: 's1', kind: 'read', name: 'Read', status: 'ok', input: { file_path: 'README.md' } }], state: 'review', conclusion: 'ok' },
+            { number: 2, inputs: [{ seq: 2, text: '纯问答', at, delivered: true }], steps: [], state: 'review', conclusion: 'ok2' },
+          ],
         },
       },
     ],
@@ -362,6 +365,8 @@ test('cockpit DOM: removes dropdown chevron icons and renders interactive contex
   // Settled round without durationMs must not show a growing Date.now()-start elapsed duration
   const settledSummary = document.querySelector('[data-turn="1"] > summary').textContent;
   assert.equal(settledSummary, '执行过程');
+  // Settled round with neither steps nor durationMs omits empty process disclosure
+  assert.equal(document.querySelector('[data-turn="2"]'), null);
 });
 
 test('agent-os-relay writes exitedAt and error receipt and exits non-zero immediately when CLI binary fails to spawn', () => {

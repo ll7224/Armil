@@ -916,11 +916,11 @@ export const WorktreeFileSchema = z.discriminatedUnion('kind', [
 export const SessionHistoryMetaSchema = z.object({ totalRounds: z.number().int(), hasEarlier: z.boolean(), nextBeforeRound: z.number().int().optional() }).meta({ id: 'SessionHistoryMeta' });
 export const SessionRoundSchema = z.object({ number: z.number().int(), inputs: z.array(SessionInputSchema),
   state: z.enum(['running', 'question', 'review', 'waiting', 'interrupted', 'elsewhere', 'accepted']), conclusion: z.string().optional(), durationMs: z.number().optional(), thinkingTokens: z.number().int().positive().optional(), source: z.literal('terminal').optional(),
-  diff: z.object({ attempt: z.number().int(), index: z.number().int(), files: z.number().int(), additions: z.number().int(), deletions: z.number().int(), error: z.string().optional() }).optional(),
+  diff: z.object({ attempt: z.number().int(), index: z.number().int(), files: z.number().int(), additions: z.number().int(), deletions: z.number().int(), fileList: z.array(LocalDiffFileSchema).optional(), error: z.string().optional() }).optional(),
   intervention: z.object({ id: z.number().int(), category: InterventionCategorySchema, subtype: z.string(), reason: z.string().optional() }).optional(),
   agent: z.object({ id: z.string(), engine: z.string() }).optional(),
   handoff: z.object({ fromAgentId: z.string().optional(), toAgentId: z.string(), fromAttempt: z.number().int(), note: z.string().optional(), at: z.string(), resumedNative: z.boolean().optional() }).optional(),
-  steps: z.array(z.object({ kind: z.enum(['text', 'read', 'search', 'edit', 'command', 'other']), id: z.string(), name: z.string(), text: z.string().optional(), input: z.record(z.string(), z.unknown()).optional(), output: z.string().optional(), status: z.enum(['running', 'ok', 'failed']).optional() })),
+  steps: z.array(z.object({ kind: z.enum(['text', 'read', 'search', 'edit', 'command', 'compact', 'other']), id: z.string(), name: z.string(), text: z.string().optional(), input: z.record(z.string(), z.unknown()).optional(), output: z.string().optional(), status: z.enum(['running', 'ok', 'failed']).optional() })),
 }).meta({ id: 'SessionRound' });
 export const SessionHistoryPageSchema = z.object({ stageId: z.string(), attempt: z.number().int(), rounds: z.array(SessionRoundSchema), totalRounds: z.number().int(), hasEarlier: z.boolean(), nextBeforeRound: z.number().int().optional() }).meta({ id: 'SessionHistoryPage' });
 export const SessionContextUsageSchema = z.object({

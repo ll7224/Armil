@@ -1,4 +1,5 @@
 import type { PermissionMode, StageApproval, StageTask, UnifiedPermissionMode, WorkItem } from './types.js';
+import { isImagePath, stepFilePaths } from './links.js';
 
 export type SessionState = 'running' | 'question' | 'review' | 'waiting' | 'interrupted' | 'elsewhere' | 'accepted';
 /** 会话附件的公开信息（核心 AttachmentSchema）；内容按 id 经 GET /api/v1/attachments/<id> 读取 */
@@ -110,10 +111,10 @@ export interface SkillToggleResult {
   notice?: string;
 }
 export interface SessionStep {
-  kind: 'text' | 'read' | 'search' | 'edit' | 'command' | 'other'; id: string; name: string;
+  kind: 'text' | 'read' | 'search' | 'edit' | 'command' | 'compact' | 'other'; id: string; name: string;
   text?: string; input?: Record<string, unknown>; output?: string; status?: 'running' | 'ok' | 'failed';
 }
-export interface SessionRound { number: number; inputs: SessionInput[]; steps: SessionStep[]; state: SessionState; conclusion?: string; durationMs?: number; thinkingTokens?: number; source?: 'terminal'; diff?: { attempt: number; index: number; files: number; additions: number; deletions: number; error?: string }; intervention?: { id: number; category: InterventionCategory; subtype: string; reason?: string };
+export interface SessionRound { number: number; inputs: SessionInput[]; steps: SessionStep[]; state: SessionState; conclusion?: string; durationMs?: number; thinkingTokens?: number; source?: 'terminal'; diff?: { attempt: number; index: number; files: number; additions: number; deletions: number; fileList?: LocalDiffFile[]; error?: string }; intervention?: { id: number; category: InterventionCategory; subtype: string; reason?: string };
   /** 这一轮实际说话的 Agent（本会话交接后同一会话里会有多个） */
   agent?: { id: string; engine: string };
   /** 本会话交接后目标 Agent 的第一轮：在它上方画交接分隔 */
@@ -467,19 +468,12 @@ export type SessionStatusDot = 'running' | 'done' | 'error' | 'elsewhere' | null
 export function sessionStatusDot(item: CockpitItem): SessionStatusDot {
   if (isArchivedSession(item)) return null;
   const lastRound = item.session.rounds?.at(-1);
-  const lastSystemEvent = item.session.systemEvents?.at(-1);
-  const hasCurrentRoundSystemError = Boolean(
-    lastSystemEvent?.status === 'failed'
-    && lastSystemEvent.afterRound >= (lastRound?.number ?? 0)
-    && item.session.state !== 'running',
-  );
   if (
     item.stage.status === 'failed'
     || Boolean(item.stage.error)
     || item.session.state === 'interrupted'
     || Boolean(item.session.model?.error || item.session.effort?.error)
     || (lastRound?.state === 'interrupted' && item.session.state !== 'running')
-    || hasCurrentRoundSystemError
   ) {
     return 'error';
   }
@@ -606,7 +600,7 @@ export function formatSessionContextUsage(usage?: SessionContextUsage): SessionC
   };
 }
 
-/** 连续只读操作才合并，不跨过说明、修改或命令。 */
+/** 连续只读操作才合并，不跨过说明、修改或命令（保留向后兼容导出）。 */
 export function groupSessionSteps(steps: SessionStep[]): SessionStep[][] {
   const groups: SessionStep[][] = [];
   for (const step of steps) {
@@ -615,4 +609,211 @@ export function groupSessionSteps(steps: SessionStep[]): SessionStep[][] {
     else groups.push([step]);
   }
   return groups;
+}
+
+export type ActivityIconKind = 'edit' | 'command' | 'read' | 'search' | 'other';
+
+export interface ProcessViewedImage {
+  stepId: string;
+  /** 去掉 worktree 前缀后用于展示与请求 worktree 预览的路径 */
+  path: string;
+  /** 原始参数中的路径 */
+  rawPath: string;
+}
+
+export type ProcessBlock =
+  | { kind: 'text'; id: string; text: string }
+  | { kind: 'compact'; id: string; label: string; status: 'running' | 'ok' | 'failed' }
+  | { kind: 'images'; id: string; images: ProcessViewedImage[] }
+  | { kind: 'activity'; id: string; steps: SessionStep[]; icon: ActivityIconKind; label: string; single: boolean }
+  | { kind: 'running'; id: string; step: SessionStep };
+
+export interface DisplaySystemEvent extends SessionSystemEvent {
+  /** 后续已产生新一轮对话，历史失败条应自动弱化 */
+  stale: boolean;
+  /** 同一槽位内被收敛合并的更早同命令事件条数 */
+  supersededCount: number;
+}
+
+function resolveWorktreeRelativePath(rawPath: string, worktree?: string): string | undefined {
+  const trimmed = rawPath.trim();
+  if (!trimmed || /^[a-z][a-z0-9+.-]*:/i.test(trimmed)) return undefined;
+  let rel: string;
+  if (worktree) {
+    const normalized = worktree.replace(/\/+$/, '');
+    if (trimmed.startsWith(`${normalized}/`)) rel = trimmed.slice(normalized.length + 1);
+    else if (trimmed.startsWith('/') || trimmed.startsWith('~') || /^[A-Za-z]:[\\/]/.test(trimmed)) return undefined;
+    else rel = trimmed.replace(/^\.\//, '');
+  } else {
+    if (trimmed.startsWith('/') || trimmed.startsWith('~') || /^[A-Za-z]:[\\/]/.test(trimmed)) return undefined;
+    rel = trimmed.replace(/^\.\//, '');
+  }
+  const clean = rel.replace(/^\/+/, '');
+  if (!clean || clean.split('/').some(seg => seg === '..')) return undefined;
+  return clean;
+}
+
+function isCompactStep(step: SessionStep): boolean {
+  return step.kind === 'compact' || (step.kind === 'other' && /^contextCompaction$/i.test(step.name.trim()));
+}
+
+function viewedImagesOfStep(step: SessionStep, worktree?: string): ProcessViewedImage[] {
+  if (step.kind !== 'read' || step.status === 'failed' || step.status === 'running') return [];
+  const rawPaths = stepFilePaths(step.input);
+  if (!rawPaths.length) return [];
+  const resolved: ProcessViewedImage[] = [];
+  for (const rawPath of rawPaths) {
+    const rel = resolveWorktreeRelativePath(rawPath, worktree);
+    if (!rel || !isImagePath(rel)) return [];
+    resolved.push({ stepId: step.id, rawPath, path: rel });
+  }
+  return resolved;
+}
+
+function activityIconForStep(kind: SessionStep['kind']): ActivityIconKind {
+  if (kind === 'edit' || kind === 'command' || kind === 'read' || kind === 'search') return kind;
+  return 'other';
+}
+
+const MIXED_VERB_LABELS: Record<ActivityIconKind, string> = {
+  edit: '编辑了文件',
+  read: '读取了文件',
+  search: '搜索了代码',
+  command: '运行了命令',
+  other: '调用了工具',
+};
+
+const ICON_PRIORITY: readonly ActivityIconKind[] = ['edit', 'command', 'search', 'read', 'other'];
+
+function summarizeActivitySteps(steps: SessionStep[]): { icon: ActivityIconKind; label: string; single: boolean } {
+  if (steps.length === 1) {
+    const step = steps[0];
+    const icon = activityIconForStep(step.kind);
+    const label = icon === 'command' ? '已运行'
+      : icon === 'read' ? '已读取'
+      : icon === 'search' ? '已搜索'
+      : icon === 'edit' ? '已编辑'
+      : step.name;
+    return { icon, label, single: true };
+  }
+  const seen: ActivityIconKind[] = [];
+  for (const step of steps) {
+    const k = activityIconForStep(step.kind);
+    if (!seen.includes(k)) seen.push(k);
+  }
+  if (seen.length === 1) {
+    const only = seen[0];
+    const n = steps.length;
+    const label = only === 'command' ? `运行了 ${n} 条命令`
+      : only === 'read' ? `读取了 ${n} 个文件`
+      : only === 'edit' ? `编辑了 ${n} 个文件`
+      : only === 'search' ? `搜索了 ${n} 次`
+      : `调用了 ${n} 次工具`;
+    return { icon: only, label, single: false };
+  }
+  const icon = ICON_PRIORITY.find(candidate => seen.includes(candidate)) ?? 'other';
+  const label = seen.map(kind => MIXED_VERB_LABELS[kind]).join('、');
+  return { icon, label, single: false };
+}
+
+/**
+ * 把一轮内的原始步骤流切分成 Codex 风格交错阅读块：
+ * 中间说明文字、自动压缩静音行、已查看图像预览、连续已完成工具聚合组、独立置底的运行中步骤。
+ */
+export function buildProcessBlocks(
+  steps: readonly SessionStep[],
+  options: { running?: boolean; worktree?: string } = {},
+): ProcessBlock[] {
+  const blocks: ProcessBlock[] = [];
+  const runningTail: SessionStep[] = [];
+  let pendingTools: SessionStep[] = [];
+
+  const flushTools = () => {
+    if (!pendingTools.length) return;
+    const summary = summarizeActivitySteps(pendingTools);
+    blocks.push({ kind: 'activity', id: pendingTools[0].id, steps: pendingTools, ...summary });
+    pendingTools = [];
+  };
+
+  for (const step of steps) {
+    if (isCompactStep(step)) {
+      flushTools();
+      const status = step.status === 'running' ? 'running' : step.status === 'failed' ? 'failed' : 'ok';
+      const label = status === 'running' ? '正在自动压缩上下文…' : status === 'failed' ? '自动压缩上下文失败' : '上下文已自动压缩';
+      blocks.push({ kind: 'compact', id: step.id, label, status });
+      continue;
+    }
+    if (step.kind === 'text') {
+      if (!step.text?.trim()) continue;
+      flushTools();
+      const prev = blocks.at(-1);
+      if (prev?.kind === 'text') prev.text = `${prev.text}\n\n${step.text}`;
+      else blocks.push({ kind: 'text', id: step.id, text: step.text });
+      continue;
+    }
+    if (options.running && step.status === 'running') {
+      runningTail.push(step);
+      continue;
+    }
+    const viewed = viewedImagesOfStep(step, options.worktree);
+    if (viewed.length) {
+      flushTools();
+      const prev = blocks.at(-1);
+      if (prev?.kind === 'images') {
+        for (const img of viewed) {
+          if (!prev.images.some(existing => existing.path === img.path)) prev.images.push(img);
+        }
+      } else {
+        blocks.push({ kind: 'images', id: step.id, images: viewed });
+      }
+      continue;
+    }
+    pendingTools.push(step);
+  }
+  flushTools();
+  for (const step of runningTail) {
+    blocks.push({ kind: 'running', id: step.id, step });
+  }
+  return blocks;
+}
+
+/**
+ * 归一化轮次间的系统维护命令事件：
+ * - 过滤用户已手动忽略的事件；
+ * - 同一槽位（相同 afterRound）内连续的 compact 事件只保留最新一条，避免先败后成或连按多次堆叠；
+ * - 后续已有新一轮对话的旧事件标为 stale（自动淡化）。
+ */
+export function normalizeSystemEvents(
+  events: readonly SessionSystemEvent[],
+  lastRoundNumber: number,
+  dismissedIds: ReadonlySet<string> = new Set(),
+): DisplaySystemEvent[] {
+  const visible = events.filter(ev => !dismissedIds.has(ev.id));
+  const result: DisplaySystemEvent[] = [];
+  for (const ev of visible) {
+    const stale = ev.afterRound < lastRoundNumber;
+    const prev = result.at(-1);
+    if (prev && prev.afterRound === ev.afterRound && prev.command === 'compact' && ev.command === 'compact') {
+      result[result.length - 1] = { ...ev, stale, supersededCount: prev.supersededCount + 1 };
+    } else {
+      result.push({ ...ev, stale, supersededCount: 0 });
+    }
+  }
+  return result;
+}
+
+/** 拆分文件路径为静音目录前缀与高亮文件名（用于文件变更汇总卡片）。 */
+export function splitDiffFilePath(path: string): { dir: string; name: string } {
+  const idx = path.lastIndexOf('/');
+  if (idx < 0) return { dir: '', name: path };
+  return { dir: path.slice(0, idx + 1), name: path.slice(idx + 1) };
+}
+
+/** 文件变更状态微标（普通修改 M 不加徽标，仅新建/删除/重命名轻标）。 */
+export function diffFileStatusLabel(status: string): string | undefined {
+  const s = status.trim().toUpperCase();
+  if (s === 'A' || s === '??') return '新增';
+  if (s === 'D') return '删除';
+  if (s.startsWith('R')) return '重命名';
+  return undefined;
 }

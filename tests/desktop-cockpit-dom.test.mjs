@@ -98,15 +98,14 @@ test('cockpit DOM: publish the filled goal, preserve drafts, submit answers, acc
   ] });
   update(2);
   await until(() => document.querySelector('[data-turn="2"]'));
-  assert.equal(document.querySelector('[data-turn="2"]').open, false, 'running process starts collapsed');
-  assert.equal(document.querySelectorAll('[data-session-process-preview] .session-process-preview-row').length, 2, 'collapsed running round displays 1-2 live preview lines');
-  document.querySelector('[data-turn="2"]').open = true;
+  assert.equal(document.querySelector('[data-turn="2"]').open, true, 'running process starts expanded');
   const readGroup = document.querySelector('[data-read-group="r1"]'); readGroup.open = true;
+  readGroup.dispatchEvent(new dom.window.Event('toggle'));
   snapshot.items[0].session.rounds[1].steps.push({ kind: 'text', id: 't', name: '说明', text: '正在核对' });
   update(3);
   await until(() => document.querySelector('.session-process-text'));
-  assert.equal(document.querySelector('[data-turn="2"]').open, true, 'polling keeps manually opened running turn open');
-  assert.equal(document.querySelector('[data-read-group="r1"]').open, true, 'a refresh preserves an expanded read group');
+  assert.equal(document.querySelector('[data-turn="2"]').open, true, 'polling keeps running turn open');
+  assert.equal(document.querySelector('[data-read-group="r1"]').open, true, 'a refresh preserves an expanded activity group');
   const longOutput = `${'0123456789'.repeat(1300)}<img src=x onerror="window.pwned=1">`;
   snapshot.items[0].session.rounds[1].steps.push({ kind: 'command', id: 'long-output', name: '运行命令', input: { command: 'print-long-output' }, output: longOutput, status: 'ok' });
   update(3);
@@ -126,7 +125,7 @@ test('cockpit DOM: publish the filled goal, preserve drafts, submit answers, acc
   Object.assign(snapshot.items[0].session.rounds[1], { state: 'review', conclusion: '已经完成。', durationMs: 1234 });
   update(4);
   await until(() => document.querySelector('[data-session-accept]'));
-  assert.equal(document.querySelector('[data-session-process-preview]'), null, 'finished process removes running preview rows');
+  assert.equal(document.querySelector('[data-turn="2"]').open, true, 'a turn whose inner steps were manually opened stays open after finishing');
   document.querySelector('[data-session-accept]').click();
   await until(() => requests.some(request => request.path.endsWith('/accept')));
   snapshot.items[0].stage.status = 'needs_attention';

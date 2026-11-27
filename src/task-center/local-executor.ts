@@ -1496,6 +1496,7 @@ export class LocalStageExecutor implements StageExecutor {
         orderedRounds.push(snapshot
           ? { ...round, ...(derivedDuration !== undefined ? { durationMs: derivedDuration } : {}), diff: { attempt: item.attempt, index, files: snapshot.files.length,
               additions: snapshot.files.reduce((sum, file) => sum + file.additions, 0), deletions: snapshot.files.reduce((sum, file) => sum + file.deletions, 0),
+              ...(snapshot.files.length ? { fileList: snapshot.files.slice(0, 50) } : {}),
               ...(snapshot.error ? { error: snapshot.error } : {}) } }
           : round);
       }

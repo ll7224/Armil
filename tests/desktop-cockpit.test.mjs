@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { coercePermissionMode, defaultPermissionModeForEngine, effectiveAgentModels, formatSessionModelHint, groupActiveSessionsByProject, groupSessionSteps, isValidSessionModelDraft, permissionModesForEngine, sessionDuration, sessionGroups, sessionLabel, sessionModelOptions, sessionStatusDot } from '../desktop/src/cockpit.ts';
+import { buildProcessBlocks, coercePermissionMode, defaultPermissionModeForEngine, diffFileStatusLabel, effectiveAgentModels, formatSessionModelHint, groupActiveSessionsByProject, groupSessionSteps, isValidSessionModelDraft, normalizeSystemEvents, permissionModesForEngine, sessionDuration, sessionGroups, sessionLabel, sessionModelOptions, sessionStatusDot, splitDiffFilePath } from '../desktop/src/cockpit.ts';
 import { sessionLogKey, sessionRoundsHtml, SESSION_ROUNDS_PER_PAGE, TOOL_OUTPUT_PREVIEW_LENGTH, sessionMatchesQuery, visibleSessionRounds } from '../desktop/src/ui/cockpit.ts';
 import { CockpitNotificationTracker, cockpitNotificationCandidate, listenCockpitNotificationActionsWith, notificationTaskId, sendCockpitNotification, shouldSuppressCockpitNotification } from '../desktop/src/notifications.ts';
 
@@ -34,11 +34,12 @@ test('sessionStatusDot maps running to green, completed/waiting to blue, errors/
     session: { ...item('s-done', 'review', 2).session, rounds: [{ number: 1, state: 'review' }, { number: 2, state: 'review' }], systemEvents: [{ id: 'e1', seq: 1, at: at(1), afterRound: 1, command: 'compact', status: 'failed', summary: 'err' }] },
   };
   assert.equal(sessionStatusDot(staleSysErrDone), 'done');
+  // Failed maintenance slash commands (e.g. /compact) must never turn the sidebar status dot red
   const currentSysErr = {
     ...item('s-err', 'review', 2),
     session: { ...item('s-err', 'review', 2).session, rounds: [{ number: 1, state: 'review' }, { number: 2, state: 'review' }], systemEvents: [{ id: 'e2', seq: 2, at: at(2), afterRound: 2, command: 'compact', status: 'failed', summary: 'err' }] },
   };
-  assert.equal(sessionStatusDot(currentSysErr), 'error');
+  assert.equal(sessionStatusDot(currentSysErr), 'done');
 });
 test('groupActiveSessionsByProject sorts safely with missing timestamps and preserves primary project bucket', () => {
   const empty = groupActiveSessionsByProject([], undefined);
@@ -69,7 +70,7 @@ test('all cockpit engines expose the unified 3-tier permission modes and default
   assert.equal(coercePermissionMode('accept-edits'), 'auto');
 });
 
-test('running rounds stay collapsed with 1-2 preview lines and flatten multi-line commands', () => {
+test('running rounds start expanded with interleaved process flow, tail running step, and stripped worktree paths', () => {
   const worktree = '/Users/Apple/.agent-os/worktrees/d934592e-abc';
   const html = sessionRoundsHtml([{
     number: 1,
@@ -81,15 +82,15 @@ test('running rounds stay collapsed with 1-2 preview lines and flatten multi-lin
       { id: 's3', kind: 'command', name: 'Bash', status: 'running', input: { command: `git status &&\nls -la ${worktree}/docs/spec.md\n  && echo ${'x'.repeat(200)}` } },
     ],
   }], new Set(), new Set(), 'Claude', worktree);
-  assert.doesNotMatch(html, /<details class="session-process" data-turn="1" open/);
-  const previewRows = [...html.matchAll(/class="session-process-preview-row"/g)];
-  assert.equal(previewRows.length, 2, 'preview keeps only 1-2 meaningful rows');
+  assert.match(html, /<details class="session-process" data-turn="1" open\b/);
+  assert.doesNotMatch(html, /session-process-preview/);
   assert.doesNotMatch(html, new RegExp(worktree));
   assert.match(html, /src\/index\.ts/);
+  assert.match(html, /is-running-tail/);
   assert.match(html, /git status &amp;&amp; ls -la docs\/spec\.md &amp;&amp; echo x+…<\/code>/);
 });
 
-test('running round preview surfaces live thinkingTokens and sessionLogKey tracks thinking progress', () => {
+test('running round surfaces live thinkingTokens as tail status row and sessionLogKey tracks thinking progress', () => {
   const initialRound = {
     number: 1,
     inputs: [{ seq: 1, text: '排查卡顿', at: at(0), delivered: true }],
@@ -110,8 +111,8 @@ test('running round preview surfaces live thinkingTokens and sessionLogKey track
     ],
   };
   const htmlMidTurn = sessionRoundsHtml([midTurnRound], new Set(), new Set(), 'Claude');
-  const previewRows = [...htmlMidTurn.matchAll(/class="session-process-preview-row"/g)];
-  assert.equal(previewRows.length, 2, 'preview remains capped at 2 rows when showing latest step + live thinking row');
+  assert.match(htmlMidTurn, /读取了文件、运行了命令/);
+  assert.match(htmlMidTurn, /session-thinking-row/);
   assert.match(htmlMidTurn, /正在思考（约 1\.5k tokens）…/);
 
   const k1 = sessionLogKey([initialRound], [], new Set());
@@ -119,6 +120,82 @@ test('running round preview surfaces live thinkingTokens and sessionLogKey track
   const k3 = sessionLogKey([{ ...initialRound, thinkingTokens: undefined }], [], new Set());
   assert.notEqual(k1, k2);
   assert.notEqual(k2, k3);
+});
+
+test('buildProcessBlocks groups mixed/same tools, auto-compact, viewed images, and tail running steps cleanly', () => {
+  const worktree = '/wt';
+  const blocks = buildProcessBlocks([
+    { id: 'c1', kind: 'compact', name: '上下文已自动压缩', status: 'ok' },
+    { id: 't1', kind: 'text', name: '说明', text: '先看改动' },
+    { id: 'e1', kind: 'edit', name: 'Edit', status: 'ok', input: { file_path: '/wt/src/a.ts' } },
+    { id: 'r1', kind: 'read', name: 'Read', status: 'ok', input: { file_path: '/wt/src/b.ts' } },
+    { id: 'cmd1', kind: 'command', name: 'Bash', status: 'ok', input: { command: 'pnpm test' } },
+    { id: 'img1', kind: 'read', name: 'Read', status: 'ok', input: { file_path: '/wt/docs/a.png' } },
+    { id: 'img2', kind: 'read', name: 'Read', status: 'ok', input: { file_path: '/wt/docs/b.webp' } },
+    { id: 'cmd2', kind: 'command', name: 'Bash', status: 'ok', input: { command: 'git status' } },
+    { id: 'cmd3', kind: 'command', name: 'Bash', status: 'ok', input: { command: 'git diff' } },
+    { id: 'run1', kind: 'command', name: 'Bash', status: 'running', input: { command: 'pnpm build' } },
+  ], { running: true, worktree });
+  assert.deepEqual(blocks.map(b => b.kind), ['compact', 'text', 'activity', 'images', 'activity', 'running']);
+  assert.equal(blocks[0].label, '上下文已自动压缩');
+  assert.equal(blocks[2].label, '编辑了文件、读取了文件、运行了命令');
+  assert.equal(blocks[2].icon, 'edit');
+  assert.equal(blocks[2].single, false);
+  assert.deepEqual(blocks[3].images.map(i => i.path), ['docs/a.png', 'docs/b.webp']);
+  assert.equal(blocks[4].label, '运行了 2 条命令');
+  assert.equal(blocks[4].icon, 'command');
+  assert.equal(blocks[5].step.id, 'run1');
+
+  // Out-of-worktree or traversal image reads remain regular Read steps instead of inline viewed images
+  const externalBlocks = buildProcessBlocks([
+    { id: 'ext1', kind: 'read', name: 'Read', status: 'ok', input: { file_path: '/outside/attachments/shot.png' } },
+    { id: 'ext2', kind: 'read', name: 'Read', status: 'ok', input: { file_path: '../secret/shot.png' } },
+  ], { worktree });
+  assert.deepEqual(externalBlocks.map(b => b.kind), ['activity']);
+  assert.equal(externalBlocks[0].label, '读取了 2 个文件');
+});
+
+test('normalizeSystemEvents collapses consecutive compacts, respects dismissed ids, and marks stale events', () => {
+  const events = [
+    { id: 'e1', seq: 1, at: at(1), afterRound: 1, command: 'compact', status: 'failed', summary: '压缩上下文失败', detail: 'timeout' },
+    { id: 'e2', seq: 2, at: at(2), afterRound: 1, command: 'compact', status: 'ok', summary: '已压缩上下文' },
+    { id: 'e3', seq: 3, at: at(3), afterRound: 2, command: 'compact', status: 'failed', summary: '压缩上下文失败' },
+    { id: 'e4', seq: 4, at: at(4), afterRound: 2, command: 'clear', status: 'ok', summary: '已清空上下文' },
+  ];
+  const normalized = normalizeSystemEvents(events, 2, new Set(['e3']));
+  assert.equal(normalized.length, 2);
+  assert.equal(normalized[0].id, 'e2');
+  assert.equal(normalized[0].stale, true);
+  assert.equal(normalized[0].supersededCount, 1);
+  assert.equal(normalized[1].id, 'e4');
+  assert.equal(normalized[1].stale, false);
+});
+
+test('diff path/status helpers and round file-changes cards render latest expanded and history collapsed', () => {
+  assert.deepEqual(splitDiffFilePath('desktop/src/ui/cockpit.ts'), { dir: 'desktop/src/ui/', name: 'cockpit.ts' });
+  assert.deepEqual(splitDiffFilePath('README.md'), { dir: '', name: 'README.md' });
+  assert.equal(diffFileStatusLabel('A'), '新增');
+  assert.equal(diffFileStatusLabel('D'), '删除');
+  assert.equal(diffFileStatusLabel('R100'), '重命名');
+  assert.equal(diffFileStatusLabel('M'), undefined);
+
+  const fileList = [
+    { status: 'M', path: 'src/a.ts', additions: 10, deletions: 2 },
+    { status: 'A', path: 'src/b.ts', additions: 20, deletions: 0 },
+    { status: 'M', path: 'src/c.ts', additions: 5, deletions: 1 },
+    { status: 'D', path: 'src/d.ts', additions: 0, deletions: 8 },
+  ];
+  const html = sessionRoundsHtml([
+    { number: 1, inputs: [], steps: [], state: 'review', diff: { attempt: 1, index: 1, files: 2, additions: 3, deletions: 1, fileList: fileList.slice(0, 2) } },
+    { number: 2, inputs: [], steps: [], state: 'review', diff: { attempt: 1, index: 2, files: 60, additions: 35, deletions: 11, fileList } },
+  ], new Set(), new Set(), 'Claude', undefined, [], undefined, { showAllDiffCards: new Set([2]) });
+  assert.match(html, /session-diff-card is-collapsed" data-diff-card="1"/);
+  assert.match(html, /data-diff-card-toggle="1"/);
+  assert.match(html, /session-diff-card" data-diff-card="2"/);
+  assert.match(html, /收起文件列表/);
+  assert.match(html, /还有 56 个文件未在此列出，点击「查看变更」浏览全部/);
+  assert.match(html, /data-session-diff-round="2" data-session-diff-round-file="src\/b\.ts"/);
+  assert.match(html, /session-diff-badge">新增/);
 });
 
 test('a tool result without an execution status is shown neutrally instead of guessed successful', () => {
