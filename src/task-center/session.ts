@@ -160,6 +160,8 @@ export interface IncrementalReplayParser {
   usedKeys(): ReadonlySet<string>;
   /** Whether this parser must reparse from byte 0 (either on its own or after new entries append). */
   needsFullReparse(newEntries?: InboxEntry[]): boolean;
+  /** 没有新日志行时按 inbox 里新送达的控制条目更新解析状态（agy：空闲的唤醒轮被打断）；没有要处理的条目时什么都不做 */
+  applyEntries?(entries: InboxEntry[], acked: number): void;
   clone(): IncrementalReplayParser;
 }
 

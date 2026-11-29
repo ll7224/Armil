@@ -16,6 +16,7 @@ import { AttemptInbox } from '../src/task-center/live-input.ts';
 import { SessionSchema } from '../src/task-center/api-contract.ts';
 import {
   agyTranscriptPath,
+  createAgyReplayParser,
   isAgyTranscriptTurnIdle,
   parseAgySessionRounds,
   settleAgyIdleWakeupRound,
@@ -174,6 +175,101 @@ test('isAgyTranscriptTurnIdle & settleAgyIdleWakeupRound settle statusless wakeu
     JSON.stringify({ step_index: 4, type: 'PLANNER_RESPONSE', status: 'DONE', created_at: '2026-11-27T11:00:03Z', content: '开发服务器已后台启动。' }),
   ].join('\n');
   assert.equal(isAgyTranscriptTurnIdle(daemonTranscript, '开发服务器已后台启动。'), true, 'IsDaemon background task must not block idle settlement');
+});
+
+// #2BC685：额度用尽时 agy 以 end_turn 结束 prompt，后台测试跑完后补发的工具结束通知又把这一轮当成唤醒重新打开；
+// 唤醒里的模型调用同样因额度用尽而终止，只写一行提示、不写状态行，原生 transcript 里也没有这一步，这一轮于是永远「正在运行」。
+const agyUpdate = (update) => JSON.stringify({ jsonrpc: '2.0', method: 'session/update', params: { sessionId: 's-quota', update } });
+const agyText = (text) => agyUpdate({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text } });
+const agyPrompt1 = { seq: 1, at: '2026-11-29T08:32:50Z', kind: 'prompt', method: 'session/prompt', text: '提交开 PR', logOffset: 0,
+  line: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'session/prompt', params: { sessionId: 's-quota', prompt: [{ type: 'text', text: '提交开 PR' }] } }) };
+const agyCancel = (seq, logOffset) => ({ seq, at: '2026-11-29T08:56:56Z', kind: 'interrupt', actor: 'admin', method: 'session/cancel',
+  line: JSON.stringify({ jsonrpc: '2.0', method: 'session/cancel', params: { sessionId: 's-quota' } }), ...(logOffset !== undefined ? { logOffset } : {}) });
+
+test('agy wakeup that only hits a quota / auth error settles instead of running forever', () => {
+  const quota1 = '\n⚠ Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 2h47m37s.\n';
+  const quota2 = '\n⚠ Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 2h47m24s.\n';
+  const promptLog = [
+    agyText('冲突合并后编译零错误，正在跑回归测试。\n\n状态：完成\n'),
+    agyUpdate({ sessionUpdate: 'tool_call', toolCallId: 'bg-test', kind: 'execute', title: 'node --test', rawInput: { CommandLine: 'node --test', WaitMsBeforeAsync: 10000 }, status: 'in_progress' }),
+    agyText(quota1),
+    JSON.stringify({ jsonrpc: '2.0', id: 1, result: { stopReason: 'end_turn' } }),
+  ].join('\n') + '\n';
+  const lateToolDone = `${agyUpdate({ sessionUpdate: 'tool_call_update', toolCallId: 'bg-test', status: 'completed', rawOutput: { output: 'pass 29', exit_code: 0 } })}\n`;
+
+  let parsed = parseAgySessionRounds(`${promptLog}${lateToolDone}`, [agyPrompt1], 1);
+  assert.equal(parsed.rounds[0].state, 'running', 'a late background completion may legitimately wake the model');
+
+  parsed = parseAgySessionRounds(`${promptLog}${lateToolDone}${agyText(quota2)}\n`, [agyPrompt1], 1);
+  assert.equal(parsed.rounds.length, 1);
+  assert.equal(parsed.rounds[0].state, 'waiting', 'the wakeup ended with a quota error and must not stay running');
+  assert.match(parsed.rounds[0].conclusion ?? '', /Individual quota reached.*2h47m24s/);
+  assert.equal(parsed.rounds[0].steps.find(step => step.id === 'bg-test')?.status, 'ok');
+  assert.equal(parsed.rounds[0].steps.some(step => step.status === 'running'), false);
+  const parser = createAgyReplayParser();
+  parser.feedLines(`${promptLog}${lateToolDone}${agyText(quota2)}\n`.split('\n'), [agyPrompt1], 1);
+  assert.equal(parser.hasOpenWakeup, false, 'a settled quota wakeup must not keep the session from hibernating');
+
+  const unauthenticated = parseAgySessionRounds(`${promptLog}${lateToolDone}${agyText('\n⚠ UNAUTHENTICATED (code 401): Request is missing required authentication credential.\n')}\n`, [agyPrompt1], 1);
+  assert.equal(unauthenticated.rounds[0].state, 'waiting');
+  assert.match(unauthenticated.rounds[0].conclusion ?? '', /UNAUTHENTICATED \(code 401\)/);
+
+  // 会自动重试的告警、流被打断后模型会接着输出：都不算唤醒结束
+  for (const text of ['\n⚠ API error (attempt 2): 503 Service Unavailable\n', '\n⚠ The stream was interrupted. Please continue the task you were working on.\n']) {
+    const notTerminal = parseAgySessionRounds(`${promptLog}${lateToolDone}${agyText(text)}\n`, [agyPrompt1], 1);
+    assert.equal(notTerminal.rounds[0].state, 'running', `${text.trim()} must not settle the wakeup`);
+  }
+});
+
+test('agy cancel of an idle wakeup settles it as interrupted at the recorded log offset', () => {
+  const promptLog = [
+    agyUpdate({ sessionUpdate: 'tool_call', toolCallId: 'bg-1', kind: 'execute', title: 'pnpm test', rawInput: { CommandLine: 'pnpm test', WaitMsBeforeAsync: 10000 }, status: 'in_progress' }),
+    agyText('已启动全量测试，等待结束。'),
+    JSON.stringify({ jsonrpc: '2.0', id: 1, result: { stopReason: 'end_turn' } }),
+  ].join('\n') + '\n';
+  const wakeup = [
+    agyUpdate({ sessionUpdate: 'tool_call_update', toolCallId: 'bg-1', status: 'completed', rawOutput: { output: 'fail 1', exit_code: 1 } }),
+    agyUpdate({ sessionUpdate: 'tool_call', toolCallId: 'bg-2', kind: 'execute', title: 'node --test one', rawInput: { CommandLine: 'node --test one', WaitMsBeforeAsync: 10000 }, status: 'in_progress' }),
+    agyText('有一条失败，正在单独复测。'),
+  ].join('\n') + '\n';
+  const log = `${promptLog}${wakeup}`;
+  const cancelAtEnd = agyCancel(2, Buffer.byteLength(log));
+
+  assert.equal(parseAgySessionRounds(log, [agyPrompt1], 1).rounds[0].state, 'running');
+  assert.equal(parseAgySessionRounds(log, [agyPrompt1, cancelAtEnd], 1).rounds[0].state, 'running', 'an undelivered cancel changes nothing yet');
+  assert.equal(parseAgySessionRounds(log, [agyPrompt1, agyCancel(2)], 2).rounds[0].state, 'running', 'cancels without a recorded offset (older cores) are ignored');
+  assert.equal(parseAgySessionRounds(log, [agyPrompt1, agyCancel(2, Buffer.byteLength(promptLog))], 2).rounds[0].state, 'running',
+    'a cancel sent before the wakeup started must not end it');
+
+  const cancelled = parseAgySessionRounds(log, [agyPrompt1, cancelAtEnd], 2);
+  assert.equal(cancelled.rounds.length, 1);
+  assert.equal(cancelled.rounds[0].state, 'interrupted');
+  assert.equal(cancelled.rounds[0].conclusion, '有一条失败，正在单独复测。');
+  assert.equal(cancelled.rounds[0].steps.find(step => step.id === 'bg-2')?.status, 'failed');
+  assert.equal(cancelled.rounds[0].steps.some(step => step.status === 'running'), false);
+
+  // 增量回放：日志不再增长，只有 inbox 多了一条已送达的打断
+  const parser = createAgyReplayParser();
+  parser.feedLines(log.split('\n'), [agyPrompt1], 1);
+  assert.equal(parser.tailRounds([agyPrompt1], 1)[0]?.state, 'running');
+  parser.applyEntries([agyPrompt1, cancelAtEnd], 2);
+  assert.equal(parser.hasOpenWakeup, false);
+  assert.deepEqual(parser.tailRounds([agyPrompt1, cancelAtEnd], 2), []);
+  assert.equal(parser.stableRounds[0].state, 'interrupted');
+
+  // agy 停掉后台任务后补发的结束通知只更新步骤，不再把被打断的一轮当成唤醒重新打开
+  const killed = `${log}${agyUpdate({ sessionUpdate: 'tool_call_update', toolCallId: 'bg-2', status: 'failed', rawOutput: { output: 'killed' } })}\n`;
+  const afterKill = parseAgySessionRounds(killed, [agyPrompt1, cancelAtEnd], 2);
+  assert.equal(afterKill.rounds[0].state, 'interrupted');
+  assert.equal(afterKill.rounds[0].steps.find(step => step.id === 'bg-2')?.output, 'killed');
+  // 模型真的又开口说话时照旧接着这一轮
+  const spoke = parseAgySessionRounds(`${killed}${agyText('复测结束，全部通过。\n状态：完成')}\n`, [agyPrompt1, cancelAtEnd], 2);
+  assert.equal(spoke.rounds[0].state, 'review');
+
+  // 打断之后才开始的下一次唤醒不受这次打断影响
+  const nextWakeup = `${log}${agyUpdate({ sessionUpdate: 'tool_call_update', toolCallId: 'bg-1', status: 'completed', rawOutput: { output: 'retry pass', exit_code: 0 } })}\n`;
+  const reopened = parseAgySessionRounds(`${nextWakeup}${agyText('又收到一次后台结果，继续核对。')}\n`, [agyPrompt1, cancelAtEnd], 2);
+  assert.equal(reopened.rounds[0].state, 'running');
 });
 
 test('Codex permanently rejected review/start and double-rejected turn/start do not stay stuck in pendingInputs', () => {
@@ -539,4 +635,108 @@ test('Cockpit UI renders 失败 (not 未完成), shows live silence indicator af
     cockpitNotificationCandidate(baseItem, 'agy')?.key,
     cockpitNotificationCandidate(afterWakeupItem, 'agy')?.key,
   );
+});
+
+test('LocalStageExecutor: agy quota wakeup settles, and interrupting an idle wakeup ends it even though agy never answers the cancel', async t => {
+  const root = mkdtempSync(join(tmpdir(), 'cockpit-idle-cancel-'));
+  const home = join(root, 'home'); mkdirSync(home);
+  const source = join(root, 'source'); mkdirSync(source);
+  git(source, 'init'); git(source, 'config', 'user.email', 'test@example.invalid'); git(source, 'config', 'user.name', 'test');
+  writeFileSync(join(source, 'README.md'), 'init\n'); git(source, 'add', '.'); git(source, 'commit', '-m', 'init');
+
+  // 与真实 agy 一致：prompt 以 end_turn 结束后，后台命令跑完再补发工具结束通知并唤醒模型；
+  // 没有在跑的 prompt 时收到 session/cancel 不作任何输出，只在 cancels.log 里记下收到过
+  const fixture = join(root, 'agy-idle-cancel-fixture.cjs');
+  writeFileSync(fixture, `#!/usr/bin/env node
+const fs = require('node:fs');
+const path = require('node:path');
+const readline = require('node:readline');
+const send = msg => process.stdout.write(JSON.stringify(msg) + '\\n');
+const sessionId = 'agy-idle-cancel-session';
+const update = u => send({ jsonrpc: '2.0', method: 'session/update', params: { sessionId, update: u } });
+readline.createInterface({ input: process.stdin }).on('line', line => {
+  if (!line.trim()) return;
+  const msg = JSON.parse(line);
+  if (msg.method === 'initialize') send({ jsonrpc: '2.0', id: msg.id, result: { protocolVersion: 1, authMethods: [] } });
+  else if (msg.method === 'session/new' || msg.method === 'session/load') send({ jsonrpc: '2.0', id: msg.id, result: { sessionId, modes: { availableModes: [{ id: 'ask', name: 'Ask' }], currentModeId: 'ask' } } });
+  else if (msg.method === 'session/set_mode') send({ jsonrpc: '2.0', id: msg.id, result: {} });
+  else if (msg.method === 'session/cancel') fs.appendFileSync(path.join(${JSON.stringify(root)}, 'cancels.log'), 'cancel\\n');
+  else if (msg.method === 'session/prompt') {
+    const text = (msg.params?.prompt || []).map(p => p.text || '').join('\\n');
+    update({ sessionUpdate: 'tool_call', toolCallId: 'bg-1', kind: 'execute', title: 'pnpm test', rawInput: { CommandLine: 'pnpm test', WaitMsBeforeAsync: 10000 }, status: 'in_progress' });
+    if (text.includes('QUOTA_WAKEUP')) {
+      update({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: '\\n⚠ Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 2h47m37s.\\n' } });
+      send({ jsonrpc: '2.0', id: msg.id, result: { stopReason: 'end_turn' } });
+      setTimeout(() => {
+        update({ sessionUpdate: 'tool_call_update', toolCallId: 'bg-1', status: 'completed', rawOutput: { output: 'pass', exit_code: 0 } });
+        update({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: '\\n⚠ Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 2h47m24s.\\n' } });
+      }, 80);
+    } else {
+      update({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: '已启动全量测试。' } });
+      send({ jsonrpc: '2.0', id: msg.id, result: { stopReason: 'end_turn' } });
+      setTimeout(() => {
+        update({ sessionUpdate: 'tool_call_update', toolCallId: 'bg-1', status: 'completed', rawOutput: { output: 'fail 1', exit_code: 1 } });
+        update({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: '有一条失败，正在核对。' } });
+      }, 80);
+    }
+  }
+});
+`, { mode: 0o755 });
+
+  const config = parseTaskCenterConfig({
+    executor: 'local',
+    dataDir: join(root, 'data'),
+    projects: [{ id: 'p', name: 'P', workspaceDir: source, maxConcurrency: 2 }],
+    agents: [{ id: 'agy', role: 'agy', capabilities: ['develop'], engine: 'agy', provider: 'google', model: 'default', projects: ['p'], maxConcurrency: 2 }],
+  }, root);
+  const { db } = openDatabase(join(root, 'core.db'));
+  const store = new TaskStore(db);
+  const fakeKey = ['fake', 'gemini', 'key'].join('-');
+  const agents = new AgentRegistry(config.agents, config.projects, [], { GEMINI_API_KEY: fakeKey }, true);
+  const local = new LocalStageExecutor({
+    dataDir: config.dataDir,
+    worktreeDir: join(root, 'worktrees'),
+    agyCommand: [process.execPath, fixture],
+    agyIdleTimeoutMs: 0,
+    env: { HOME: home, GEMINI_API_KEY: fakeKey },
+  });
+  const scheduler = new TaskScheduler(store, local, config.projects, { owner: 'idle-cancel-core', agents, leaseMs: 30_000, pollIntervalMs: 20, globalConcurrency: 2 });
+  t.after(async () => {
+    await scheduler.stop();
+    for (const item of store.listWorkItems('p')) {
+      for (const stage of store.listStageTasks(item.id)) await local.ensureStopped(stage).catch(() => {});
+    }
+    db.close();
+    rmSync(root, { recursive: true, force: true, maxRetries: 3 });
+  });
+  scheduler.start();
+
+  // 1) 唤醒里又撞上额度上限：这一轮收为等你，结论是 agy 的额度提示
+  const quotaItem = store.createWorkItem({ projectId: 'p', template: 'session', title: 'quota wakeup', goal: 'QUOTA_WAKEUP', requestedAgents: { develop: 'agy' } });
+  const quotaStageId = store.listStageTasks(quotaItem.id)[0].id;
+  await until(() => {
+    const view = local.session(store.getStageTask(quotaStageId));
+    return view.rounds[0]?.steps.some(step => step.id === 'bg-1' && step.status === 'ok') && view;
+  }, 15_000, 'late background completion replayed');
+  const quotaView = local.session(store.getStageTask(quotaStageId));
+  assert.equal(quotaView.rounds[0].state, 'waiting');
+  assert.match(quotaView.rounds[0].conclusion ?? '', /2h47m24s/);
+  assert.notEqual(quotaView.state, 'running');
+
+  // 2) 没写状态行的唤醒：agy 对打断不作回应，核心按发出时的日志位置把它收为已打断
+  const idleItem = store.createWorkItem({ projectId: 'p', template: 'session', title: 'idle wakeup', goal: '跑测试', requestedAgents: { develop: 'agy' } });
+  const idleStageId = store.listStageTasks(idleItem.id)[0].id;
+  await until(() => {
+    const round = local.session(store.getStageTask(idleStageId)).rounds[0];
+    return round?.state === 'running' && round.steps.some(step => step.text === '有一条失败，正在核对。');
+  }, 15_000, 'statusless wakeup is running');
+  assert.equal(local.session(store.getStageTask(idleStageId)).state, 'running');
+  const seq = await local.interrupt(store.getStageTask(idleStageId), 'admin');
+  const cancelEntry = new AttemptInbox(join(config.dataDir, 'control', `${idleStageId}-a1`)).entries().find(entry => entry.seq === seq);
+  assert.equal(typeof cancelEntry?.logOffset, 'number', 'the cancel records where the log was when it was sent');
+  await until(() => local.session(store.getStageTask(idleStageId)).rounds[0]?.state === 'interrupted', 15_000, 'idle wakeup interrupted');
+  const interrupted = local.session(store.getStageTask(idleStageId));
+  assert.notEqual(interrupted.state, 'running');
+  assert.equal(interrupted.rounds[0].conclusion, '有一条失败，正在核对。');
+  assert.match(readFileSync(join(root, 'cancels.log'), 'utf8'), /cancel/, 'agy still receives the cancel');
 });

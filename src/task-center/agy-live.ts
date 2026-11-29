@@ -616,6 +616,29 @@ function isRetryWarningOnlyText(text: string): boolean {
 }
 
 /**
+ * agy 在一次模型调用因额度用尽或鉴权失败而终止时写进正文的提示，如
+ * 「⚠ Individual quota reached. … Resets in 2h47m37s.」「⚠ UNAUTHENTICATED (code 401): …」。
+ * 写完这一行这次调用就结束了：prompt 里紧跟 end_turn，轮次结束后的唤醒里则什么都不再发。
+ * 「⚠ API error (attempt N)」是会自动重试的告警，「⚠ The stream was interrupted」之后模型会接着输出，都不算。
+ */
+const AGY_TERMINAL_WARNING_LINE = /^⚠\s*(?:Individual quota reached\b|[A-Z][A-Z_]+ \(code \d{3}\))/;
+
+function hasAgyTerminalWarning(text: string): boolean {
+  return text.split('\n').some(line => {
+    const trimmed = line.trim();
+    return !API_RETRY_WARNING_LINE.test(trimmed) && AGY_TERMINAL_WARNING_LINE.test(trimmed);
+  });
+}
+
+/** 核心记下了发出时日志位置、且已送达 agy 的 session/cancel，按序号排列 */
+function deliveredCancels(entries: InboxEntry[], acked: number): Array<InboxEntry & { logOffset: number }> {
+  return entries
+    .filter((entry): entry is InboxEntry & { logOffset: number } => entry.kind === 'interrupt' && entry.method === 'session/cancel'
+      && typeof entry.logOffset === 'number' && entryDelivered(entry, acked))
+    .sort((a, b) => a.seq - b.seq);
+}
+
+/**
  * 把 agy ACP 在 agent_message_chunk 里混入的重试提示拆成「接口重试」步骤，
  * 避免上游 503/限流重试提示污染正式结论或遮挡末尾的状态行。
  */
@@ -689,6 +712,10 @@ class AgyReplayParser implements IncrementalReplayParser {
   private tools = new Map<string, SessionStep>();
   private lastSettledSeq?: number;
   private wakeupSeqs = new Set<number>();
+  /** 被重新打开的唤醒轮从日志哪个字节开始；打断只收在它开始之后才发出的 */
+  private wakeupStarts = new Map<number, number>();
+  /** 已按日志位置处理过的 session/cancel（inbox 序号） */
+  private appliedCancels = new Set<number>();
   private retryOnlyReopened = new Map<number, { state: SessionState; conclusion?: string }>();
   private hadUnmatchedUpdate = false;
   private ignoredResponseIds = new Set<number>();
@@ -719,6 +746,8 @@ class AgyReplayParser implements IncrementalReplayParser {
     copy.used = new Set(this.used);
     copy.lastSettledSeq = this.lastSettledSeq;
     copy.wakeupSeqs = new Set(this.wakeupSeqs);
+    copy.wakeupStarts = new Map(this.wakeupStarts);
+    copy.appliedCancels = new Set(this.appliedCancels);
     copy.retryOnlyReopened = new Map([...this.retryOnlyReopened.entries()].map(([seq, meta]) => [seq, { ...meta }]));
     copy.hadUnmatchedUpdate = this.hadUnmatchedUpdate;
     copy.ignoredResponseIds = new Set(this.ignoredResponseIds);
@@ -769,8 +798,47 @@ class AgyReplayParser implements IncrementalReplayParser {
     return syncRoundInputDelivery(open, entries, acked);
   }
 
+  /** 没有新日志行时也处理新送达的打断：agy 空闲时对 session/cancel 不作任何回应，只能按核心记下的发出位置收尾 */
+  applyEntries(entries: InboxEntry[], acked: number): void {
+    this.applyCancels(deliveredCancels(entries, acked), this._consumedBytes);
+  }
+
+  /** 把一个轮次结束后才开始的唤醒收尾，放回已结束的轮次 */
+  private settleWakeup(seq: number, round: SessionRound, stopReason: 'end_turn' | 'cancelled'): void {
+    settleRoundConclusion(round, stopReason, undefined, { clearAllNonDaemon: true });
+    this.openRounds.delete(seq);
+    this.wakeupSeqs.delete(seq);
+    this.wakeupStarts.delete(seq);
+    this.retryOnlyReopened.delete(seq);
+    this._stableRounds.push({ ...round, number: this._stableRounds.length + 1 });
+    this.lastSettledSeq = seq;
+    this.tools.clear();
+    if (this.openRounds.size === 0) this._stableOffset = this._consumedBytes;
+  }
+
+  /**
+   * 日志读到 upTo 时，处理在这之前发出的打断：没有在跑的 prompt、只剩唤醒时 agy 不会回 cancelled，
+   * 在打断之前就已开始、还没写状态行的唤醒轮收为已打断；打断之后才开始的唤醒不受影响。
+   */
+  private applyCancels(cancels: Array<InboxEntry & { logOffset: number }>, upTo: number): void {
+    for (const cancel of cancels) {
+      if (cancel.logOffset > upTo || this.appliedCancels.has(cancel.seq)) continue;
+      this.appliedCancels.add(cancel.seq);
+      for (const [seq, round] of [...this.openRounds.entries()].sort(([a], [b]) => a - b)) {
+        const start = this.wakeupStarts.get(seq);
+        if (!this.completed.has(seq) || !this.wakeupSeqs.has(seq) || start === undefined || start > cancel.logOffset) continue;
+        const conclusionIndex = findTrailingConclusionIndex(round.steps);
+        if (conclusionIndex >= 0 && sessionConclusion(round.steps[conclusionIndex].text ?? '').state !== 'waiting') continue;
+        this.settleWakeup(seq, round, 'cancelled');
+      }
+    }
+  }
+
   feedLines(lines: string[], entries: InboxEntry[], acked: number): void {
     const prompts = promptEntries(entries);
+    const cancels = deliveredCancels(entries, acked);
+    /** 正在处理的这一行在日志里的起始字节 */
+    let lineStartOffset = this._consumedBytes;
     const commandPrompts = commandPromptEntries(entries);
     const commandSeqs = new Set(commandPrompts.map(entry => entry.seq));
     const promptBySeq = new Map(prompts.map(prompt => [prompt.entry.seq, prompt]));
@@ -801,6 +869,7 @@ class AgyReplayParser implements IncrementalReplayParser {
           if (openRound.state !== 'interrupted') settleRoundConclusion(openRound, 'end_turn', undefined, { clearAllNonDaemon: true });
           else clearStaleRunningSteps(openRound.steps, { asFailed: true });
           this.wakeupSeqs.delete(openSeq);
+          this.wakeupStarts.delete(openSeq);
         }
         this.openRounds.delete(openSeq);
         this._stableRounds.push({ ...openRound, number: this._stableRounds.length + 1 });
@@ -822,6 +891,7 @@ class AgyReplayParser implements IncrementalReplayParser {
       }
       round.state = 'running';
       this.wakeupSeqs.add(seq);
+      if (!this.wakeupStarts.has(seq)) this.wakeupStarts.set(seq, lineStartOffset);
     };
     const reopenLastSettled = (asWakeup: boolean): { seq: number; round: SessionRound } | undefined => {
       const seq = this.lastSettledSeq;
@@ -876,7 +946,8 @@ class AgyReplayParser implements IncrementalReplayParser {
         if (stepIndex < 0) continue;
         // Never steal a late background tool completion into a newer round; reopen the
         // latest settled round if no newer round is active, otherwise update in place safely.
-        if (i === this._stableRounds.length - 1 && !this.openRounds.size && this.lastSettledSeq !== undefined) {
+        // 被打断的一轮：agy 停掉后台任务后补发的工具结束通知只更新步骤，不当成唤醒重新打开
+        if (i === this._stableRounds.length - 1 && !this.openRounds.size && this.lastSettledSeq !== undefined && candidate.state !== 'interrupted') {
           const reopened = reopenLastSettled(true);
           if (reopened) {
             step(reopened.round, update);
@@ -921,7 +992,8 @@ class AgyReplayParser implements IncrementalReplayParser {
     };
 
     for (const line of lines) {
-      const lineStartOffset = this._consumedBytes;
+      lineStartOffset = this._consumedBytes;
+      this.applyCancels(cancels, lineStartOffset);
       this._consumedBytes += Buffer.byteLength(line) + 1;
       const message = parseRpc(line);
       if (!message) continue;
@@ -974,6 +1046,10 @@ class AgyReplayParser implements IncrementalReplayParser {
           if (content?.type === 'text' && typeof content.text === 'string') {
             if (activeSeq !== undefined && this.retryOnlyReopened.has(activeSeq)) addRetryWarnings(round, content.text);
             else addText(round, content.text, activeSeq !== undefined && this.wakeupSeqs.has(activeSeq));
+            // 唤醒里的模型调用因额度用尽或鉴权失败而终止：没有 prompt 可回 end_turn，agy 之后也不再发任何东西，就此收尾
+            if (activeSeq !== undefined && this.completed.has(activeSeq) && this.wakeupSeqs.has(activeSeq) && hasAgyTerminalWarning(content.text)) {
+              this.settleWakeup(activeSeq, round, 'end_turn');
+            }
           }
         } else if (kind === 'tool_call' || kind === 'tool_call_update') {
           step(round, update);
@@ -1011,12 +1087,14 @@ class AgyReplayParser implements IncrementalReplayParser {
         if (!settled) break;
         this.openRounds.delete(candidateSeq);
         this.wakeupSeqs.delete(candidateSeq);
+        this.wakeupStarts.delete(candidateSeq);
         this.retryOnlyReopened.delete(candidateSeq);
         this._stableRounds.push({ ...settled, number: this._stableRounds.length + 1 });
         this.lastSettledSeq = candidateSeq;
       }
       if (this.openRounds.size === 0) this._stableOffset = this._consumedBytes;
     }
+    this.applyCancels(cancels, this._consumedBytes);
   }
 }
 

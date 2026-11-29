@@ -218,7 +218,7 @@ export interface InboxEntry {
   skills?: Array<{ name: string; displayName?: string; scope?: string }>;
   /** 维护类控制命令名（kind === 'command' 时记录，供系统事件条渲染） */
   commandName?: string;
-  /** relay 将该 prompt 写入 CLI stdin 时 stdout 日志已落盘的字节偏移；用于重放时区分更早的后台唤醒输出 */
+  /** relay 将该 prompt 写入 CLI stdin 时 stdout 日志已落盘的字节偏移；用于重放时区分更早的后台唤醒输出。agy 的 session/cancel 记的是核心发出时日志的大小 */
   logOffset?: number;
 }
 
