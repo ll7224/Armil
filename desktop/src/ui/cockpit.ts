@@ -7,7 +7,7 @@ import { deleteToken, loadPreference, rememberTheme, savePreference, savedTheme 
 import { LiveBoard, type ConnectionState } from '../live-board.js';
 import { CockpitNotificationTracker, sendCockpitNotification, shouldSuppressCockpitNotification } from '../notifications.js';
 import { desktopSessionTerminal, type SessionTerminal, type TerminalSession } from '../session-terminal.js';
-import { buildProcessBlocks, coercePermissionMode, countActiveLocalSessions, defaultPermissionModeForEngine, diffFileStatusLabel, effectiveAgentModels, effectiveSessionWorkspaceMode, engineLabel, formatContextTokens, formatQuotaReset, formatSessionContextUsage, formatSessionModelHint, formatWorktreeChangeStatus, groupActiveSessionsByProject, isArchivedSession, isValidSessionModelDraft, isWorktreePinned, isWorktreeUnloaded, normalizeSystemEvents, permissionModeLabel, permissionModes, permissionModesForEngine, resolveDefaultWorkspaceMode, resolveModelEffortMeta, RUNNING_SILENCE_HINT_MS, runningSilenceMs, sessionDuration, sessionGroups, sessionLabel, sessionModelOptions, sessionStatusDot, shortModelLabel, skillCatalogVersionKey, splitDiffFilePath, suggestWorktreeBranchName, type ActivityIconKind, type CockpitAgent, type CockpitEngineStatus, type CockpitItem, type CockpitSnapshot, type DisplaySystemEvent, type InterventionCategory, type LocalDiffResponse, type ProcessBlock, type ResolvedEffortMeta, type SessionDeletePreview, type SessionInput, type SessionInputSkill, type SessionModelOption, type SessionRound, type SessionStep, type SessionSystemEvent, type SkillEngine, type WorktreeCleanupTarget, type WorktreeFile, type WorktreeInventoryItem } from '../cockpit.js';
+import { agentsForProject, buildProcessBlocks, cockpitProjects, coercePermissionMode, countActiveLocalSessions, defaultPermissionModeForEngine, diffFileStatusLabel, effectiveAgentModels, effectiveSessionWorkspaceMode, engineLabel, formatContextTokens, formatQuotaReset, formatSessionContextUsage, formatSessionModelHint, formatWorktreeChangeStatus, groupActiveSessionsByProject, isArchivedSession, isValidSessionModelDraft, isWorktreePinned, isWorktreeUnloaded, normalizeSystemEvents, permissionModeLabel, permissionModes, permissionModesForEngine, resolveDefaultWorkspaceMode, resolveModelEffortMeta, resolveNewSessionProject, RUNNING_SILENCE_HINT_MS, runningSilenceMs, sessionDuration, sessionGroups, sessionLabel, sessionModelOptions, sessionStatusDot, shortModelLabel, skillCatalogVersionKey, splitDiffFilePath, suggestWorktreeBranchName, type ActivityIconKind, type CockpitAgent, type CockpitEngineStatus, type CockpitItem, type CockpitProject, type CockpitSnapshot, type DisplaySystemEvent, type InterventionCategory, type LocalDiffResponse, type ProcessBlock, type ResolvedEffortMeta, type SessionDeletePreview, type SessionInput, type SessionInputSkill, type SessionModelOption, type SessionRound, type SessionStep, type SessionSystemEvent, type SkillEngine, type WorktreeCleanupTarget, type WorktreeFile, type WorktreeInventoryItem } from '../cockpit.js';
 import { formatWorktreeBytes, isBlockedInventoryItem, isDirtyInventoryItem, WORKTREE_KIND_LABELS } from './worktrees-settings.js';
 import type { WorkspaceMode } from '../types.js';
 import { callsign, esc, since } from './dom.js';
@@ -270,9 +270,14 @@ export function visibleSessionRounds(rounds: SessionRound[], limit: number): Ses
   return rounds.slice(-Math.max(1, limit));
 }
 
-export function sessionMatchesQuery(item: CockpitItem, agentName: string, query: string): boolean {
+/**
+ * 已归档抽屉与 ⌘K 的搜索：呼号、标题、执行 Agent 的名字，多项目时再加项目名与项目 id。
+ * @param projectName 会话所属项目的名字；单项目时不传
+ */
+export function sessionMatchesQuery(item: CockpitItem, agentName: string, query: string, projectName?: string): boolean {
   if (!query.trim()) return true;
-  return `${callsign(item.workItem.id)} ${item.workItem.title} ${agentName}`.toLowerCase().includes(query.trim().toLowerCase());
+  const project = projectName ? ` ${projectName} ${item.workItem.projectId}` : '';
+  return `${callsign(item.workItem.id)} ${item.workItem.title} ${agentName}${project}`.toLowerCase().includes(query.trim().toLowerCase());
 }
 
 function sessionToolContentHtml(step: SessionStep, expandedOutputs: ReadonlySet<string>, worktree?: string): string {
@@ -608,6 +613,12 @@ export class CockpitApp {
   private modelEffortPopover: { scope: 'new' | 'session'; view: 'effort' | 'models' } | null = null;
   private permissionPopover: 'new' | 'session' | null = null;
   private agentPopoverOpen = false;
+  /**
+   * 新建会话所选的项目；空或已不在列表里时用默认项目。
+   * 启动时取上次新建会话的项目；从某个会话回到新建页时跟随那个会话的项目。
+   */
+  private newProjectId = loadPreference<string>('newSessionProject', '') || '';
+  private projectPopoverOpen = false;
   private contextPopoverOpen = false;
   private effortFallbackNotice = '';
   private effortDrag: {
@@ -712,7 +723,7 @@ export class CockpitApp {
   private fileImageEpoch = '';
 
   constructor(private readonly client: CoreClient, private readonly root: HTMLElement, private readonly onSignOut: (message?: string) => void,
-    private readonly onFactory: (id?: string) => void, initial?: CockpitSnapshot,
+    private readonly onFactory: (id?: string, settingsTab?: 'project') => void, initial?: CockpitSnapshot,
     private readonly terminal: SessionTerminal = desktopSessionTerminal(), notificationTracker?: CockpitNotificationTracker,
     private readonly timing: { pollIntervalMs?: number; minRetryMs?: number; maxRetryMs?: number } = {},
     private readonly opener: NativeOpener = desktopOpener()) {
@@ -729,7 +740,7 @@ export class CockpitApp {
       refreshIcon: RAIL_ICONS.refresh,
       isOnline: () => this.online,
       isActiveView: () => this.activeView === 'skills',
-      defaultProjectId: () => this.data?.project?.id,
+      defaultProjectId: () => this.current?.workItem.projectId ?? this.newProject()?.id ?? this.data?.project?.id,
       renderMarkdown: md => sessionMarkdown(md),
       onInvalidateSlash: () => this.slashCtrl.clearCache(),
       onStateChanged: () => this.renderRailState(),
@@ -886,6 +897,10 @@ export class CockpitApp {
     }
     this.diff = undefined; this.diffRound = undefined; this.diffTrigger = undefined;
     this.diffRequest++;
+    // 从某个会话回到新建页：新会话默认开在同一个项目
+    if (!id && this.current && cockpitProjects(this.data).some(project => project.id === this.current!.workItem.projectId)) {
+      this.newProjectId = this.current.workItem.projectId;
+    }
     this.selected = id;
     if (id) {
       const target = this.data?.items.find(item => item.workItem.id === id);
@@ -899,6 +914,7 @@ export class CockpitApp {
     this.modelEffortPopover = null;
     this.permissionPopover = null;
     this.agentPopoverOpen = false;
+    this.projectPopoverOpen = false;
     this.contextPopoverOpen = false;
     this.effortFallbackNotice = '';
     this.cancelActiveEffortDrag();
@@ -980,6 +996,7 @@ export class CockpitApp {
     if (this.permissionPopover && (!this.online || this.busy
       || (this.permissionPopover === 'session' && (!this.current || !this.canEditSessionControls(this.current))))) this.permissionPopover = null;
     if (this.agentPopoverOpen && (!this.online || this.busy || !this.data?.available || !this.data.agents.length)) this.agentPopoverOpen = false;
+    if (this.projectPopoverOpen && (!this.online || this.busy || !this.data?.available)) this.projectPopoverOpen = false;
     const status = this.root.querySelector<HTMLElement>('[data-cockpit-connection]');
     if (!status) return;
     status.className = `conn conn-${this.state.kind}`;
@@ -999,41 +1016,44 @@ export class CockpitApp {
     const endedGroup = groups.find(group => group.key === 'ended') ?? { key: 'ended' as const, title: '已归档', items: [] };
     const renderSessionButton = (item: CockpitItem, isEnded = false) => {
       const agent = this.data?.agents.find(candidate => candidate.id === (item.stage.agentId ?? item.workItem.requestedAgents?.develop));
-      const agentName = agent?.name ?? 'Claude';
+      const agentName = this.sessionAgentName(item);
       const engine = agent?.engine ?? 'claude-code';
       const dotTone = isEnded ? null : sessionStatusDot(item);
+      // 已归档抽屉不按项目分组，多项目时在行尾标出项目
+      const endedProject = isEnded ? this.sessionProjectName(item) : undefined;
       const statusText = sessionLabel(item);
       const isContextTarget = this.contextMenu?.workItemId === item.workItem.id;
       const wsMode = effectiveSessionWorkspaceMode(item);
       const pinned = isWorktreePinned(item);
       const wsTag = wsMode === 'worktree' ? 'Worktree' : '本地';
-      const tip = `${item.workItem.title} · #${callsign(item.workItem.id)} · ${agentName} · ${wsTag}${pinned ? ' · 已锁定' : ''} · ${statusText}`;
+      const tip = `${item.workItem.title} · #${callsign(item.workItem.id)}${endedProject ? ` · ${endedProject}` : ''} · ${agentName} · ${wsTag}${pinned ? ' · 已锁定' : ''} · ${statusText}`;
       const pinHtml = pinned ? `<span class="cockpit-session-pin" data-session-pinned-icon aria-label="已锁定（不自动清理）" title="已锁定（不自动清理）">${WORKTREE_PIN_BADGE_ICON}</span>` : '';
       const wsHtml = wsMode === 'worktree' ? `<span class="cockpit-session-ws is-worktree" aria-label="独立 Worktree" title="独立 Worktree">${WORKTREE_BADGE_ICON}</span>` : '';
       const dotHtml = dotTone ? `<span class="cockpit-session-dot is-${dotTone}" role="img" aria-label="${esc(statusText)}" title="${esc(statusText)}"></span>` : '';
-      return `<button class="cockpit-session${this.selected === item.workItem.id ? ' is-selected' : ''}${isContextTarget ? ' is-context-target' : ''}" data-session="${esc(item.workItem.id)}" data-session-ws="${wsMode}"${pinned ? ' data-session-pinned="true"' : ''}${dotTone ? ` data-session-dot="${dotTone}"` : ''} aria-current="${this.selected === item.workItem.id ? 'true' : 'false'}" title="${esc(tip)}"><span class="cockpit-session-icon ${agentEngineClass(engine)}" aria-hidden="true">${agentEngineIcon(engine)}</span><span class="cockpit-session-title">${esc(item.workItem.title)}</span>${pinHtml}${wsHtml}${dotHtml}</button>`;
+      return `<button class="cockpit-session${this.selected === item.workItem.id ? ' is-selected' : ''}${isContextTarget ? ' is-context-target' : ''}" data-session="${esc(item.workItem.id)}" data-session-ws="${wsMode}"${pinned ? ' data-session-pinned="true"' : ''}${dotTone ? ` data-session-dot="${dotTone}"` : ''} aria-current="${this.selected === item.workItem.id ? 'true' : 'false'}" title="${esc(tip)}"><span class="cockpit-session-icon ${agentEngineClass(engine)}" aria-hidden="true">${agentEngineIcon(engine)}</span><span class="cockpit-session-title">${esc(item.workItem.title)}</span>${endedProject ? `<span class="cockpit-session-project" title="项目：${esc(endedProject)}">${esc(endedProject)}</span>` : ''}${pinHtml}${wsHtml}${dotHtml}</button>`;
     };
-    const projectGroups = groupActiveSessionsByProject(this.data?.items ?? [], this.data?.project);
+    const projectList = cockpitProjects(this.data);
+    const projectGroups = groupActiveSessionsByProject(this.data?.items ?? [], projectList);
     const projectGroupsHtml = projectGroups.map(project => {
       const collapsed = this.collapsedProjects.has(project.id);
       const projectTip = project.name !== project.id ? `${project.name} (${project.id})` : project.name;
-      const legacyCount = this.data?.project?.id === project.id ? (this.data.project.legacyCleanupCount ?? 0) : 0;
+      const legacyCount = projectList.find(candidate => candidate.id === project.id)?.legacyCleanupCount ?? 0;
       const legacyBadge = legacyCount > 0
         ? `<span class="cockpit-project-legacy-badge" data-project-legacy-count="${legacyCount}" title="有 ${legacyCount} 个可安全清理的遗留 Worktree 或分支">${legacyCount}</span>`
         : '';
+      const addBtn = `<button type="button" class="cockpit-project-add" data-project-new="${esc(project.id)}" aria-label="在 ${esc(project.name)} 新建会话" title="在此项目新建会话"><svg viewBox="0 0 14 14" width="14" height="14" aria-hidden="true"><path d="M7 2.5v9M2.5 7h9" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/></svg></button>`;
       const moreBtn = `<button type="button" class="cockpit-project-more${this.projectMenu?.projectId === project.id ? ' is-open' : ''}${legacyCount > 0 ? ' has-legacy' : ''}" data-project-menu-toggle="${esc(project.id)}" data-project-menu-name="${esc(project.name)}" aria-label="${esc(project.name)} 项目操作" title="项目操作">${legacyBadge}<span aria-hidden="true">⋯</span></button>`;
       const bodyHtml = project.items.length
         ? project.items.map(item => renderSessionButton(item, false)).join('')
-        : '<div class="cockpit-nav-empty"><p>没有进行中的会话</p><p class="setup-note">在右侧直接开始新会话，运行中与待处理条目会汇总在这里。</p></div>';
-      return `<details class="cockpit-project-group" data-project-group="${esc(project.id)}"${collapsed ? '' : ' open'}><summary class="cockpit-project-row" title="${esc(projectTip)}"><span class="cockpit-project-folder" aria-hidden="true">${RAIL_ICONS.folder}</span><span class="cockpit-project-name">${esc(project.name)}</span>${moreBtn}</summary><div class="cockpit-project-sessions">${bodyHtml}</div></details>`;
+        : projectList.length > 1
+          ? '<div class="cockpit-nav-empty is-compact"><p>没有进行中的会话</p></div>'
+          : '<div class="cockpit-nav-empty"><p>没有进行中的会话</p><p class="setup-note">在右侧直接开始新会话，运行中与待处理条目会汇总在这里。</p></div>';
+      return `<details class="cockpit-project-group" data-project-group="${esc(project.id)}"${collapsed ? '' : ' open'}><summary class="cockpit-project-row" title="${esc(projectTip)}"><span class="cockpit-project-folder" aria-hidden="true">${RAIL_ICONS.folder}</span><span class="cockpit-project-name">${esc(project.name)}</span>${addBtn}${moreBtn}</summary><div class="cockpit-project-sessions">${bodyHtml}</div></details>`;
     }).join('');
-    const activeHtml = `<div class="cockpit-projects-label">Projects</div>${projectGroupsHtml}`;
-    const endedItems = endedGroup.items.filter(item => {
-      const agent = this.data?.agents.find(candidate => candidate.id === item.stage.agentId)?.name ?? 'Claude';
-      return sessionMatchesQuery(item, agent, this.endedQuery);
-    });
+    const activeHtml = `<div class="cockpit-projects-label"><span>Projects</span><button type="button" class="cockpit-projects-manage" data-manage-projects aria-label="管理项目" title="管理项目：在工厂的设置里添加或修改本机项目，重启核心后生效">管理</button></div>${projectGroupsHtml}`;
+    const endedItems = endedGroup.items.filter(item => sessionMatchesQuery(item, this.sessionAgentName(item), this.endedQuery, this.sessionProjectName(item)));
     const endedOpen = this.endedOpen || Boolean(this.endedQuery.trim()) || Boolean(this.selected && endedGroup.items.some(item => item.workItem.id === this.selected));
-    const archiveHtml = `<details class="cockpit-group is-ended cockpit-archive" data-ended-drawer${endedOpen ? ' open' : ''}><summary class="cockpit-archive-toggle"><svg class="cockpit-archive-chevron" viewBox="0 0 12 12" width="12" height="12" aria-hidden="true"><path d="M4 2.5L8 6L4 9.5" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/></svg><span>已归档</span><span class="n">${endedGroup.items.length}</span></summary><div class="cockpit-archive-body"><label class="cockpit-ended-search"><span class="sr">搜索已归档会话</span><input data-ended-search type="search" value="${esc(this.endedQuery)}" placeholder="搜索已归档会话…" aria-label="搜索已归档会话"></label>${endedItems.map(item => renderSessionButton(item, true)).join('') || `<p class="cockpit-group-empty">${this.endedQuery ? '没有匹配的会话' : '归档或验收后的会话留在这里'}</p>`}</div></details>`;
+    const archiveHtml = `<details class="cockpit-group is-ended cockpit-archive" data-ended-drawer${endedOpen ? ' open' : ''}><summary class="cockpit-archive-toggle"><svg class="cockpit-archive-chevron" viewBox="0 0 12 12" width="12" height="12" aria-hidden="true"><path d="M4 2.5L8 6L4 9.5" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/></svg><span>已归档</span><span class="n">${endedGroup.items.length}</span></summary><div class="cockpit-archive-body"><label class="cockpit-ended-search"><span class="sr">搜索已归档会话</span><input data-ended-search type="search" value="${esc(this.endedQuery)}" placeholder="${cockpitProjects(this.data).length > 1 ? '搜索标题、Agent 或项目…' : '搜索已归档会话…'}" aria-label="搜索已归档会话"></label>${endedItems.map(item => renderSessionButton(item, true)).join('') || `<p class="cockpit-group-empty">${this.endedQuery ? '没有匹配的会话' : '归档或验收后的会话留在这里'}</p>`}</div></details>`;
     const navHead = `<div class="cockpit-nav-head"><button class="cockpit-nav-new${!this.selected ? ' is-selected' : ''}" type="button" data-new-session><svg viewBox="0 0 14 14" width="14" height="14" aria-hidden="true"><path d="M7 2.5v9M2.5 7h9" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/></svg><span>新建会话</span><kbd>⌘N</kbd></button><button class="cockpit-nav-jump" type="button" data-jump aria-label="跳转会话" title="跳转会话 (⌘K)"><svg viewBox="0 0 14 14" width="14" height="14" aria-hidden="true"><circle cx="6" cy="6" r="4" fill="none" stroke="currentColor" stroke-width="1.4"/><path d="M9.2 9.2L12.2 12.2" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"/></svg></button></div>`;
     nav.innerHTML = `${navHead}<div class="cockpit-nav-active">${activeHtml}</div>${archiveHtml}`;
     const activeBox = nav.querySelector<HTMLElement>('.cockpit-nav-active');
@@ -1291,8 +1311,105 @@ export class CockpitApp {
     ]);
   }
 
+  /** 会话当前的执行 Agent 的名字；Agent 已不在驾驶舱里时按引擎取默认名 */
+  private sessionAgentName(item: CockpitItem): string {
+    const agentId = item.stage.agentId ?? item.workItem.requestedAgents?.develop;
+    const agent = this.data?.agents.find(candidate => candidate.id === agentId);
+    return agent?.name ?? engineLabel(agent?.engine ?? 'claude-code');
+  }
+
+  /** 会话所属项目的名字；只有一个项目时返回 undefined（不显示徽标、不按项目搜索） */
+  private sessionProjectName(item: CockpitItem): string | undefined {
+    const projects = cockpitProjects(this.data);
+    if (projects.length < 2) return undefined;
+    return projects.find(project => project.id === item.workItem.projectId)?.name ?? item.workItem.projectId;
+  }
+
+  /** 会话头部的项目徽标：只有一个项目时不显示 */
+  private sessionProjectBadge(item: CockpitItem): string {
+    const name = this.sessionProjectName(item);
+    if (!name) return '';
+    return `<span class="session-project-badge" title="项目：${esc(name)}">${FLOW_ICONS.folder}<span>${esc(name)}</span></span>`;
+  }
+
+  /** 新建会话的项目（多项目时由项目选择器决定） */
+  private newProject(): CockpitProject | undefined {
+    return resolveNewSessionProject(this.data, this.newProjectId);
+  }
+
+  /** 能在新建会话所选项目里开会话的 Agent */
+  private newAgents(): CockpitAgent[] {
+    return agentsForProject(this.data?.agents ?? [], this.newProject()?.id);
+  }
+
+  /** 一个会话可交接 / 转交的 Agent：能用这个会话所属项目的 */
+  private agentsForItem(item: CockpitItem): CockpitAgent[] {
+    return agentsForProject(this.data?.agents ?? [], item.workItem.projectId);
+  }
+
+  /** 新建会话的项目：只有一个项目时是静态标签，多个时是选择器 */
+  private renderNewProjectControl(disabled: boolean): string {
+    const projects = cockpitProjects(this.data);
+    const selected = this.newProject();
+    if (!selected) return '';
+    if (projects.length < 2) return `<span class="cockpit-project-pill">${esc(selected.name)}</span>`;
+    const open = !disabled && this.projectPopoverOpen;
+    const popoverBody = open
+      ? `<div class="cockpit-picker-head"><span class="cockpit-picker-title">选择项目</span></div><div class="cockpit-picker-list" role="listbox" aria-label="项目">${projects.map(project => {
+          const active = project.id === selected.id;
+          const tip = project.name !== project.id ? `${project.name} (${project.id})` : project.name;
+          return `<button type="button" class="cockpit-picker-option${active ? ' is-selected' : ''}" role="option" aria-selected="${active}" tabindex="${active ? '0' : '-1'}" data-project-pick="${esc(project.id)}" title="${esc(tip)}"><span class="cockpit-project-folder" aria-hidden="true">${RAIL_ICONS.folder}</span><span class="cockpit-picker-option-main"><span class="cockpit-picker-option-label">${esc(project.name)}</span></span><span class="cockpit-picker-check">${active ? RAIL_ICONS.check : ''}</span></button>`;
+        }).join('')}</div>`
+      : '';
+    return `<span class="cockpit-picker-anchor cockpit-project-anchor"><button type="button" class="cockpit-project-pill cockpit-project-pick${open ? ' is-open' : ''}" data-project-pick-toggle aria-label="项目：${esc(selected.name)}" aria-haspopup="dialog" aria-expanded="${open}" aria-controls="cockpit-project-new" title="切换项目"${disabled ? ' disabled' : ''}><span>${esc(selected.name)}</span><svg viewBox="0 0 12 12" width="12" height="12" aria-hidden="true"><path d="M3 4.5L6 7.5L9 4.5" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/></svg></button><div id="cockpit-project-new" class="cockpit-picker-popover cockpit-project-popover" data-project-popover role="dialog" aria-label="选择项目"${open ? '' : ' hidden'}>${popoverBody}</div></span>`;
+  }
+
+  private syncNewProjectControl(): void {
+    const wrap = this.root.querySelector<HTMLElement>('[data-new-project-wrap]');
+    if (!wrap) return;
+    const disabled = !this.online || this.busy || !this.data?.available;
+    const projects = cockpitProjects(this.data);
+    const key = JSON.stringify([projects.map(project => [project.id, project.name]), this.newProject()?.id, this.projectPopoverOpen, disabled]);
+    if (wrap.dataset.projectKey === key) return;
+    wrap.dataset.projectKey = key;
+    wrap.innerHTML = this.renderNewProjectControl(disabled);
+    if (this.projectPopoverOpen) {
+      this.positionViewportPopover(
+        this.root.querySelector<HTMLElement>('[data-project-popover]'),
+        this.root.querySelector<HTMLElement>('[data-project-pick-toggle]'),
+        { fallbackWidth: 224, fallbackHeight: 160 },
+      );
+    }
+  }
+
+  private closeProjectPopover(restoreFocus = false): void {
+    if (!this.projectPopoverOpen) return;
+    this.projectPopoverOpen = false;
+    this.render();
+    if (restoreFocus) this.root.querySelector<HTMLButtonElement>('[data-project-pick-toggle]')?.focus();
+  }
+
+  /** 侧栏项目行「+」与「⋯ → 在此项目新建会话」：打开新建页并选中这个项目 */
+  private newSessionIn(projectId: string): void {
+    this.select();
+    this.selectNewProject(projectId);
+    this.root.querySelector<HTMLElement>('[data-composer-editor="new"]')?.focus();
+  }
+
+  /** 换新建会话的项目：Agent 不能用这个项目时换成第一个能用的；工作区模式按项目记忆重新取 */
+  private selectNewProject(projectId: string): void {
+    if (!cockpitProjects(this.data).some(project => project.id === projectId)) return;
+    this.newProjectId = projectId;
+    savePreference('newSessionProject', projectId);
+    this.projectPopoverOpen = false;
+    const agents = this.newAgents();
+    if (agents.length && !agents.some(agent => agent.id === this.newAgent)) this.selectNewAgent(agents[0].id);
+    this.slashCtrl.close();
+    this.render();
+  }
+
   private renderNewAgentControl(selectedAgent: CockpitAgent | undefined, disabled: boolean): string {
-    const agents = this.data?.agents ?? [];
+    const agents = this.newAgents();
     const open = !disabled && this.agentPopoverOpen && agents.length > 0;
     const selectedId = selectedAgent?.id ?? this.newAgent;
     const selectedEngine = selectedAgent?.engine ?? 'claude-code';
@@ -1310,8 +1427,8 @@ export class CockpitApp {
     const wrap = this.root.querySelector<HTMLElement>('[data-new-agent-wrap]');
     if (!wrap) return;
     const agent = this.data?.agents.find(candidate => candidate.id === this.newAgent);
-    const disabled = !this.online || this.busy || !this.data?.available || !this.data.agents.length;
-    const key = JSON.stringify([this.data?.agents?.map(a => [a.id, a.name, a.engine]), this.newAgent, this.agentPopoverOpen, disabled]);
+    const disabled = !this.online || this.busy || !this.data?.available || !this.newAgents().length;
+    const key = JSON.stringify([this.newAgents().map(a => [a.id, a.name, a.engine]), this.newAgent, this.agentPopoverOpen, disabled]);
     if (wrap.dataset.agentKey === key) return;
     wrap.dataset.agentKey = key;
     wrap.innerHTML = this.renderNewAgentControl(agent, disabled);
@@ -1722,7 +1839,7 @@ export class CockpitApp {
   }
 
   private syncNewWorkspaceState(): void {
-    const project = this.data?.project;
+    const project = this.newProject();
     if (!project) return;
     if (this.hydratedWorkspaceProjectId !== project.id) {
       this.hydratedWorkspaceProjectId = project.id;
@@ -1739,7 +1856,7 @@ export class CockpitApp {
   }
 
   private selectNewWorkspaceMode(mode: WorkspaceMode): void {
-    const project = this.data?.project;
+    const project = this.newProject();
     if (mode === 'worktree' && project?.isGitRepo === false) return;
     this.newWorkspaceMode = mode;
     if (mode === 'local') this.newWorkspaceBaseRef = '';
@@ -1748,7 +1865,7 @@ export class CockpitApp {
   }
 
   private syncNewWorkspaceControls(): void {
-    const project = this.data?.project;
+    const project = this.newProject();
     const isGitRepo = project?.isGitRepo !== false;
     const disabled = !this.online || this.busy || !this.data?.available || !this.data.agents.length;
     const worktreeDisabled = disabled || !isGitRepo;
@@ -1804,7 +1921,7 @@ export class CockpitApp {
     const content = this.root.querySelector<HTMLElement>('[data-cockpit-content]')!;
     delete content.dataset.session;
     this.syncNewWorkspaceState();
-    const agents = this.data?.agents ?? [];
+    const agents = this.newAgents();
     if (agents.length && !agents.some(agent => agent.id === this.newAgent)) {
       this.newAgent = agents[0].id;
       this.newPermissionMode = coercePermissionMode(agents[0].permissionMode ?? defaultPermissionModeForEngine(agents[0].engine));
@@ -1814,16 +1931,18 @@ export class CockpitApp {
       this.newCustomModelDraft = '';
     }
     const selectedAgent = agents.find(agent => agent.id === this.newAgent);
-    const key = JSON.stringify([this.data?.available, this.data?.agents, this.data?.project?.id, this.data?.project?.name]);
-    const controlsDisabled = !this.online || this.busy || !this.data?.available || !this.data.agents.length;
+    // 项目由 data-new-project-wrap 单独同步，换项目不重建输入框
+    const key = JSON.stringify([this.data?.available, this.data?.agents]);
+    const controlsDisabled = !this.online || this.busy || !this.data?.available || !agents.length;
     const existingForm = content.querySelector('[data-session-new]');
     const focusedInsideForm = Boolean(document.activeElement?.closest?.('[data-session-new]'));
     if (!existingForm || (this.formKey !== key && !focusedInsideForm)) {
       this.formKey = key;
-      content.innerHTML = `<div class="cockpit-new"><div class="cockpit-new-inner"><div class="cockpit-new-head"><h1>开始新会话</h1><p class="cockpit-new-intro">${this.data?.project ? `<span class="cockpit-project-pill">${esc(this.data.project.name)}</span><span data-new-workspace-intro>本地目录运行，按轮读结果再验收</span>` : '<span data-new-workspace-intro>本地目录运行，按轮读结果再验收</span>'}</p></div>
+      content.innerHTML = `<div class="cockpit-new"><div class="cockpit-new-inner"><div class="cockpit-new-head"><h1>开始新会话</h1><p class="cockpit-new-intro"><span data-new-project-wrap></span><span data-new-workspace-intro>本地目录运行，按轮读结果再验收</span></p></div>
         <div data-new-worktree-notice></div>
         ${this.data?.available === false ? `<p class="session-interrupted">${esc(this.data.reason)}</p><p class="setup-note">本机配置示例：<code>config/task-center.local.example.json</code></p>` : ''}
         <div class="cockpit-local-concurrency-banner" data-local-concurrency-notice role="status" hidden></div>
+        <p class="session-interrupted" data-new-agent-empty role="status" hidden></p>
         <form data-session-new><div class="cockpit-composer"><div class="composer-attachments-slot" data-composer-attachments="new"></div><div class="composer-editor-wrap"><div id="cockpit-new-goal-editor" class="composer-editor" data-composer-editor="new" data-placeholder="描述要做的改动、排查的问题，或输入 / 调用技能与命令…" data-empty="true" data-maxlength="10000" role="textbox" aria-multiline="true" aria-label="目标" contenteditable="true"></div><textarea id="cockpit-new-goal" class="composer-value-mirror" name="goal" rows="4" maxlength="10000" tabindex="-1" aria-hidden="true">${esc(this.newGoal)}</textarea></div><div class="cockpit-composer-bar"><div class="cockpit-composer-controls">${ATTACH_CONTROL}<span class="cockpit-me-control" data-new-agent-wrap></span><span class="cockpit-ws-slot" data-new-workspace-wrap></span></div><div class="cockpit-composer-submit"><span class="cockpit-me-control" data-new-permission-wrap></span><span class="cockpit-me-control" data-new-model-wrap>${this.renderNewModelEffortControl(selectedAgent, controlsDisabled)}</span><button class="composer-round-btn" type="submit" data-mode="send" aria-label="开始会话" title="开始会话（⌘↩）">${ROUND_BUTTON_ICONS.send}</button></div></div></div><p class="session-feedback" data-cockpit-feedback role="alert" hidden></p></form>
         <div class="cockpit-engine-strip" data-new-engine-strip hidden></div>
         <p class="cockpit-local-note">本机执行没有容器隔离，Agent 以你的身份运行。权限模式可在会话中随时切换，只在你信任的仓库里使用。</p></div></div>`;
@@ -1847,6 +1966,14 @@ export class CockpitApp {
           ? `<div class="session-worktree-notice" data-worktree-notice role="status"><span>${esc(globalNoticeText)}</span><button type="button" class="session-notice-dismiss" data-worktree-notice-dismiss aria-label="关闭提示">${FLOW_ICONS.close}</button></div>`
           : '';
       }
+    }
+    this.syncNewProjectControl();
+    const agentEmpty = content.querySelector<HTMLElement>('[data-new-agent-empty]');
+    if (agentEmpty) {
+      const project = this.newProject();
+      const empty = Boolean(this.data?.available && this.data.agents.length && project && !agents.length);
+      agentEmpty.hidden = !empty;
+      agentEmpty.textContent = empty ? `没有能用于「${project!.name}」的 Agent。在工厂的设置里给 Agent 加上这个项目，重启核心后生效。` : '';
     }
     this.syncNewAgentControl();
     this.syncNewWorkspaceControls();
@@ -1974,7 +2101,7 @@ export class CockpitApp {
       const hookErrorHtml = hookError
         ? `<div class="session-hook-error" data-worktree-hook-error role="alert"><strong>Worktree 钩子执行失败</strong><span>${esc(hookError)}</span></div>`
         : '';
-      head.innerHTML = `${originHtml}<div class="session-title-row"><h1><span class="n">#${callsign(item.workItem.id)}</span> ${esc(item.workItem.title)}</h1><span class="session-head-actions">${settlementActions}${escapeAction}<button class="btn-line" data-session-diff-open${diffTitle}${diffDisabled ? ' disabled' : ''}>改动${session.changes ? ` <span class="session-diff-stats n"><span class="is-add">+${session.changes.additions}</span><span class="is-del">−${session.changes.deletions}</span></span>` : ''}</button>${session.canAccept ? `<button class="btn-grease" data-session-accept${this.online && !this.busy ? '' : ' disabled'}>验收通过</button>` : ''}</span></div><div class="session-meta">${wsBadge}${unloadedBadge}${changeBadgeHtml}${pinButton}${refHtml}<span class="session-status">${esc(sessionLabel(item))}</span></div>${noticeHtml}${hookErrorHtml}${unloadedBanner}${resume}`;
+      head.innerHTML = `${originHtml}<div class="session-title-row"><h1><span class="n">#${callsign(item.workItem.id)}</span> ${esc(item.workItem.title)}</h1><span class="session-head-actions">${settlementActions}${escapeAction}<button class="btn-line" data-session-diff-open${diffTitle}${diffDisabled ? ' disabled' : ''}>改动${session.changes ? ` <span class="session-diff-stats n"><span class="is-add">+${session.changes.additions}</span><span class="is-del">−${session.changes.deletions}</span></span>` : ''}</button>${session.canAccept ? `<button class="btn-grease" data-session-accept${this.online && !this.busy ? '' : ' disabled'}>验收通过</button>` : ''}</span></div><div class="session-meta">${this.sessionProjectBadge(item)}${wsBadge}${unloadedBadge}${changeBadgeHtml}${pinButton}${refHtml}<span class="session-status">${esc(sessionLabel(item))}</span></div>${noticeHtml}${hookErrorHtml}${unloadedBanner}${resume}`;
     }
     const controlsEl = content.querySelector<HTMLElement>('[data-session-compose-controls]')!;
     const composeControlsKey = this.sessionComposeControlsKey(item, agent, engine);
@@ -2334,7 +2461,7 @@ export class CockpitApp {
   private renderSwitch(item: CockpitItem, target: HTMLElement, strip: HTMLElement): void {
     const session = item.session;
     const currentId = item.stage.agentId ?? item.workItem.requestedAgents?.develop;
-    const agents = this.data?.agents ?? [];
+    const agents = this.agentsForItem(item);
     const available = this.switchAvailable(item);
     const armed = available ? this.switchTargets.get(item.workItem.id) : undefined;
     if (!available) this.switchTargets.delete(item.workItem.id);
@@ -3055,6 +3182,7 @@ export class CockpitApp {
       }
       if (this.permissionPopover && !(event.target as Element).closest?.('.cockpit-permission-anchor')) this.closePermissionPopover();
       if (this.agentPopoverOpen && !(event.target as Element).closest?.('.cockpit-agent-anchor')) this.closeAgentPopover();
+      if (this.projectPopoverOpen && !(event.target as Element).closest?.('.cockpit-project-anchor')) this.closeProjectPopover();
       if (this.contextPopoverOpen && !(event.target as Element).closest?.('.cockpit-context-anchor')) {
         this.contextPopoverOpen = false;
         this.render();
@@ -3137,9 +3265,28 @@ export class CockpitApp {
         this.render();
         return;
       }
+      if (target.hasAttribute('data-project-pick-toggle')) {
+        const opening = !this.projectPopoverOpen;
+        this.projectPopoverOpen = opening;
+        this.agentPopoverOpen = false;
+        this.permissionPopover = null;
+        this.modelEffortPopover = null;
+        this.railPopover = null;
+        this.render();
+        if (opening) this.root.querySelector<HTMLButtonElement>('[data-project-popover] [aria-selected="true"]')?.focus({ preventScroll: true });
+        else this.root.querySelector<HTMLButtonElement>('[data-project-pick-toggle]')?.focus();
+        return;
+      }
+      if (target.dataset.projectPick) {
+        if (!this.online || this.busy) return;
+        this.selectNewProject(target.dataset.projectPick);
+        this.root.querySelector<HTMLButtonElement>('[data-project-pick-toggle]')?.focus();
+        return;
+      }
       if (target.hasAttribute('data-agent-toggle')) {
         const opening = !this.agentPopoverOpen;
         this.agentPopoverOpen = opening;
+        this.projectPopoverOpen = false;
         this.permissionPopover = null;
         this.modelEffortPopover = null;
         this.newCustomModelOpen = false;
@@ -3163,7 +3310,7 @@ export class CockpitApp {
       }
       if (target.dataset.agentPick) {
         const agentId = target.dataset.agentPick;
-        if (!this.online || this.busy || !this.data?.agents.some(candidate => candidate.id === agentId)) return;
+        if (!this.online || this.busy || !this.newAgents().some(candidate => candidate.id === agentId)) return;
         this.agentPopoverOpen = false;
         if (agentId !== this.newAgent) this.selectNewAgent(agentId);
         else this.syncNewAgentControl();
@@ -3308,6 +3455,15 @@ export class CockpitApp {
         this.select(target.dataset.jumpSession);
       }
       if (target.hasAttribute('data-cockpit-disconnect')) void deleteToken(this.client.baseUrl).then(() => this.onSignOut());
+      if (target.dataset.projectNew) {
+        // 按钮在 <summary> 里：不让它顺带折叠 / 展开项目组
+        event.preventDefault();
+        event.stopPropagation();
+        if (!this.online || this.busy) return;
+        this.newSessionIn(target.dataset.projectNew);
+        return;
+      }
+      if (target.hasAttribute('data-manage-projects')) { this.onFactory(undefined, 'project'); return; }
       if (target.dataset.projectMenuToggle) {
         event.preventDefault();
         event.stopPropagation();
@@ -3330,7 +3486,7 @@ export class CockpitApp {
         this.closeProjectMenu();
         if (!menuState) return;
         if (action === 'new-session') {
-          this.select();
+          this.newSessionIn(menuState.projectId);
         } else if (action === 'cleanup-worktrees') {
           this.openProjectCleanupDialog(menuState.projectId, menuState.projectName);
         }
@@ -3887,7 +4043,7 @@ export class CockpitApp {
         const goal = (newEditor
           ? (mirrorGoal !== readComposerValue(newEditor) ? mirrorGoal : serializeComposerForSubmit(newEditor))
           : mirrorGoal).trim();
-        const projectId = this.data?.project?.id; const agentId = String(fields.get('agent') ?? ''); const permissionMode = String(fields.get('permissionMode') ?? 'auto') as import('../types.js').PermissionMode;
+        const projectId = this.newProject()?.id; const agentId = String(fields.get('agent') ?? ''); const permissionMode = String(fields.get('permissionMode') ?? 'auto') as import('../types.js').PermissionMode;
         let selectedModel = this.newModel;
         if (this.newCustomModelOpen) {
           const draft = this.newCustomModelDraft.trim();
@@ -3916,7 +4072,7 @@ export class CockpitApp {
             : this.slashCtrl.cachedCatalog('new', agentId, projectId);
           const matchedSkills = extractMatchedSkills(effectiveGoal, catalog?.skills ?? []);
           const skillRefs = matchedSkills.map(skill => ({ name: skill.name, path: skill.entryFilePath }));
-          const selectedWorkspaceMode = this.data?.project?.isGitRepo === false ? 'local' : this.newWorkspaceMode;
+          const selectedWorkspaceMode = this.newProject()?.isGitRepo === false ? 'local' : this.newWorkspaceMode;
           const selectedBaseRef = selectedWorkspaceMode === 'worktree' ? this.newWorkspaceBaseRef.trim() : '';
           const created = await this.client.publish({
             projectId, template: 'session', title, goal: effectiveGoal, agents: { develop: agentId }, permissionMode,
@@ -3927,6 +4083,7 @@ export class CockpitApp {
             ...(attachments.length ? { attachments } : {}),
             ...(skillRefs.length ? { skills: skillRefs } : {}),
           });
+          savePreference('newSessionProject', projectId);
           this.newGoal = ''; this.newModel = 'default'; this.newEffort = 'default'; this.newWorkspaceBaseRef = ''; this.newCustomModelOpen = false; this.newCustomModelDraft = ''; this.modelEffortPopover = null; this.effortFallbackNotice = '';
           if (newEditor) { setComposerValue(newEditor, '', []); resetComposerUndo(newEditor, ''); }
           this.attachments.clear('new'); await this.refresh(); this.select(created.id);
@@ -3941,7 +4098,7 @@ export class CockpitApp {
         if (switchTarget) { this.submitSwitch(item, switchTarget, text, attachments); return; }
         if (text || attachments.length) void this.action(async () => {
           const agentId = item.stage.agentId ?? item.workItem.requestedAgents?.develop ?? '';
-          const projectId = this.data?.project?.id;
+          const projectId = item.workItem.projectId;
           const catalog = text.includes('/') && agentId
             ? await this.slashCtrl.resolveCatalog('session', agentId, projectId, item.stage.id, item.stage.attempts)
             : agentId ? this.slashCtrl.cachedCatalog('session', agentId, projectId, item.stage.id, item.stage.attempts) : undefined;
@@ -3996,6 +4153,7 @@ export class CockpitApp {
         if (this.slashCtrl.handleEscape()) return;
         if (this.contextPopoverOpen) { this.contextPopoverOpen = false; this.render(); return; }
         if (this.agentPopoverOpen) { this.closeAgentPopover(true); return; }
+        if (this.projectPopoverOpen) { this.closeProjectPopover(true); return; }
         if (this.permissionPopover) { this.closePermissionPopover(true); return; }
         if (this.projectMenu) {
           const projectId = this.projectMenu.projectId;
@@ -4317,7 +4475,10 @@ export class CockpitApp {
   }
   private paletteResults(query: string): void {
     const needle = query.toLowerCase();
-    this.root.querySelector<HTMLElement>('[data-session-results]')!.innerHTML = (this.data?.items ?? []).filter(item => `${callsign(item.workItem.id)} ${item.workItem.title} Claude`.toLowerCase().includes(needle)).map(item => `<button class="palette-item" data-jump-session="${esc(item.workItem.id)}"><span class="n">#${callsign(item.workItem.id)}</span> ${esc(item.workItem.title)}</button>`).join('') || '<p class="setup-note">没有匹配的会话</p>';
+    this.root.querySelector<HTMLElement>('[data-session-results]')!.innerHTML = (this.data?.items ?? []).filter(item => sessionMatchesQuery(item, this.sessionAgentName(item), needle, this.sessionProjectName(item))).map(item => {
+      const projectName = this.sessionProjectName(item);
+      return `<button class="palette-item" data-jump-session="${esc(item.workItem.id)}"><span class="n">#${callsign(item.workItem.id)}</span> ${esc(item.workItem.title)}${projectName ? `<span class="palette-item-project">${esc(projectName)}</span>` : ''}${isArchivedSession(item) ? '<span class="palette-item-project">已归档</span>' : ''}</button>`;
+    }).join('') || '<p class="setup-note">没有匹配的会话</p>';
   }
 
   private syncContextTargetHighlight(): void {
@@ -4363,7 +4524,7 @@ export class CockpitApp {
     this.syncProjectMenuToggleHighlight();
     const { projectId, projectName, x, y } = this.projectMenu;
     const disabled = !this.online || this.busy ? ' disabled' : '';
-    const legacyCount = this.data?.project?.id === projectId ? (this.data.project.legacyCleanupCount ?? 0) : 0;
+    const legacyCount = cockpitProjects(this.data).find(project => project.id === projectId)?.legacyCleanupCount ?? 0;
     const nextKey = JSON.stringify([projectId, projectName, legacyCount, x, y, this.online, this.busy]);
     if (this.projectMenuKey === nextKey && !menu.hidden) return;
     this.projectMenuKey = nextKey;
@@ -4474,7 +4635,7 @@ export class CockpitApp {
   }
 
   private openLocalToWorktreeDialog(item: CockpitItem): void {
-    const currentAgentId = item.stage.agentId ?? item.workItem.requestedAgents?.develop ?? this.data?.agents[0]?.id ?? '';
+    const currentAgentId = item.stage.agentId ?? item.workItem.requestedAgents?.develop ?? this.agentsForItem(item)[0]?.id ?? '';
     this.confirmDialog = {
       kind: 'local-to-worktree',
       item,
@@ -4840,7 +5001,7 @@ export class CockpitApp {
     } else if (this.confirmDialog.kind === 'local-to-worktree') {
       const { item, agentId, includeLocalDirty, note, error } = this.confirmDialog;
       const currentAgentId = item.stage.agentId ?? item.workItem.requestedAgents?.develop;
-      const agents = this.data?.agents ?? [];
+      const agents = this.agentsForItem(item);
       const agentOptions = agents.map(agent => {
         const suffix = agent.id === currentAgentId ? '（保持当前 Agent）' : '';
         return `<option value="${esc(agent.id)}"${agent.id === agentId ? ' selected' : ''}>${esc(agent.name)}${suffix}</option>`;
@@ -5192,6 +5353,7 @@ export class CockpitApp {
       this.modelEffortPopover
       || this.permissionPopover
       || this.agentPopoverOpen
+      || this.projectPopoverOpen
       || this.newCustomModelOpen
       || this.headerCustomModel.open
       || this.railPopover,
@@ -5200,17 +5362,19 @@ export class CockpitApp {
     this.modelEffortPopover = null;
     this.permissionPopover = null;
     this.agentPopoverOpen = false;
+    this.projectPopoverOpen = false;
     this.newCustomModelOpen = false;
     this.headerCustomModel.open = false;
     this.railPopover = null;
-    for (const el of this.root.querySelectorAll<HTMLElement>('[data-me-popover], [data-permission-popover], [data-agent-popover], [data-rail-popover]')) {
+    for (const el of this.root.querySelectorAll<HTMLElement>('[data-me-popover], [data-permission-popover], [data-agent-popover], [data-project-popover], [data-rail-popover]')) {
       el.hidden = true;
     }
-    for (const btn of this.root.querySelectorAll<HTMLElement>('[data-model-toggle], [data-permission-toggle], [data-agent-toggle], [data-rail-popover-toggle]')) {
+    for (const btn of this.root.querySelectorAll<HTMLElement>('[data-model-toggle], [data-permission-toggle], [data-agent-toggle], [data-project-pick-toggle], [data-rail-popover-toggle]')) {
       btn.classList.remove('is-open');
       btn.setAttribute('aria-expanded', 'false');
     }
-    for (const wrap of this.root.querySelectorAll<HTMLElement>('[data-new-agent-wrap], [data-new-permission-wrap], [data-new-model-wrap], [data-session-compose-controls]')) {
+    for (const wrap of this.root.querySelectorAll<HTMLElement>('[data-new-project-wrap], [data-new-agent-wrap], [data-new-permission-wrap], [data-new-model-wrap], [data-session-compose-controls]')) {
+      delete wrap.dataset.projectKey;
       delete wrap.dataset.agentKey;
       delete wrap.dataset.permissionKey;
       delete wrap.dataset.modelKey;
@@ -5231,7 +5395,7 @@ export class CockpitApp {
         stageId: undefined,
         attempt: undefined,
         workItemId: undefined,
-        projectId: this.data?.project?.id,
+        projectId: this.newProject()?.id,
         running: false,
         canEditModel: canEdit,
         canEditEffort: canEdit && effortMeta.supported.length > 1,
@@ -5274,7 +5438,7 @@ export class CockpitApp {
       stageId: item?.stage.id,
       attempt: item?.stage.attempts,
       workItemId: item?.workItem.id,
-      projectId: this.data?.project?.id,
+      projectId: item?.workItem.projectId ?? this.data?.project?.id,
       running: item?.session.state === 'running',
       canEditModel,
       canEditEffort,

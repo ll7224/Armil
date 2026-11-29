@@ -192,6 +192,8 @@ export interface CockpitAgent {
   name: string;
   engine: string;
   permissionMode?: PermissionMode;
+  /** 这个 Agent 能用的驾驶舱项目；旧核心不给，视为全部项目 */
+  projectIds?: string[];
   defaultModel?: string;
   models?: SessionModelOption[];
   allowCustomModel?: boolean;
@@ -399,7 +401,12 @@ export interface SessionDeleteResult {
 export type InterventionCategory = 'called' | 'proactive' | 'acceptance' | 'handoff' | 'escape';
 export interface InterventionCounts { called: number; proactive: number; acceptance: number; handoff: number; escape: number }
 export interface CockpitSnapshot {
-  available: boolean; reason?: string; project?: CockpitProject;
+  available: boolean; reason?: string;
+  /** 默认项目（旧核心只给这一个） */
+  project?: CockpitProject;
+  defaultProjectId?: string;
+  /** 全部驾驶舱项目，默认项目置顶；旧核心不给 */
+  projects?: CockpitProject[];
   agents: CockpitAgent[]; items: CockpitItem[];
   todayInterventions: InterventionCounts;
   engines?: CockpitEngineStatus[];
@@ -407,13 +414,14 @@ export interface CockpitSnapshot {
 export interface SessionHistoryPage { stageId: string; attempt: number; rounds: SessionRound[]; totalRounds: number; hasEarlier: boolean; nextBeforeRound?: number }
 
 export interface InterventionSummary {
+  projectId?: string;
   from?: string; to?: string; totals: InterventionCounts;
   averagePerTask: { called: number; proactive: number; northStarTotal: number; taskCount: number };
   byCategory: Array<{ category: InterventionCategory; count: number }>;
   bySubtype: Array<{ category: InterventionCategory; subtype: string; count: number }>;
   byPermissionMode: Array<{ mode: PermissionMode | 'unknown'; called: number; proactive: number; count: number }>;
   byAgent: Array<{ agentId: string; called: number; proactive: number; count: number }>;
-  perWorkItem: Array<{ workItemId: string; title: string; agentId?: string; counts: InterventionCounts; northStarTotal: number }>;
+  perWorkItem: Array<{ workItemId: string; projectId?: string; title: string; agentId?: string; counts: InterventionCounts; northStarTotal: number }>;
 }
 export interface LocalDiffFile { status: string; path: string; additions: number; deletions: number; binary?: boolean }
 export interface LocalRoundDiffSummary { attempt: number; round: number; base: string; head: string; tree?: string; files: LocalDiffFile[]; recordedAt: string; error?: string }
@@ -692,13 +700,35 @@ function safeTimestamp(iso?: string): number {
   const parsed = Date.parse(iso);
   return Number.isFinite(parsed) ? parsed : 0;
 }
+/** 驾驶舱的全部项目：新核心给 projects（默认项目置顶），旧核心只有 project */
+export function cockpitProjects(snapshot: Pick<CockpitSnapshot, 'project' | 'projects'> | undefined): CockpitProject[] {
+  if (snapshot?.projects?.length) return snapshot.projects;
+  return snapshot?.project ? [snapshot.project] : [];
+}
+/** 能在这个项目开会话的 Agent；Agent 没带 projectIds（旧核心）时视为都能用 */
+export function agentsForProject<T extends Pick<CockpitAgent, 'projectIds'>>(agents: readonly T[], projectId: string | undefined): T[] {
+  if (!projectId) return [...agents];
+  return agents.filter(agent => !agent.projectIds || agent.projectIds.includes(projectId));
+}
+/** 新建会话的项目：选过且仍在列表里的优先，否则默认项目，再否则第一个 */
+export function resolveNewSessionProject(snapshot: Pick<CockpitSnapshot, 'project' | 'projects' | 'defaultProjectId'> | undefined, chosen?: string): CockpitProject | undefined {
+  const projects = cockpitProjects(snapshot);
+  return projects.find(project => project.id === chosen)
+    ?? projects.find(project => project.id === (snapshot?.defaultProjectId ?? snapshot?.project?.id))
+    ?? projects[0];
+}
+/**
+ * 侧栏的项目分组：每个驾驶舱项目一组（没有会话也列出），按传入顺序；
+ * 会话所属项目不在列表里时（如配置里去掉了）追加一组。旧调用只传默认项目。
+ */
 export function groupActiveSessionsByProject(
   items: readonly CockpitItem[],
-  primaryProject?: { id: string; name: string },
+  projects?: { id: string; name: string } | readonly { id: string; name: string }[],
 ): Array<{ id: string; name: string; items: CockpitItem[] }> {
+  const list = Array.isArray(projects) ? projects as readonly { id: string; name: string }[] : projects ? [projects as { id: string; name: string }] : [];
   const primary = {
-    id: primaryProject?.id || 'agent-os',
-    name: primaryProject?.name || primaryProject?.id || 'agent-os',
+    id: list[0]?.id || 'agent-os',
+    name: list[0]?.name || list[0]?.id || 'agent-os',
   };
   const active = items
     .filter(item => !isArchivedSession(item))
@@ -708,6 +738,7 @@ export function groupActiveSessionsByProject(
       || a.workItem.id.localeCompare(b.workItem.id));
   const byProject = new Map<string, { id: string; name: string; items: CockpitItem[] }>([
     [primary.id, { ...primary, items: [] }],
+    ...list.slice(1).map(project => [project.id, { id: project.id, name: project.name || project.id, items: [] as CockpitItem[] }] as const),
   ]);
   for (const item of active) {
     const pid = item.workItem.projectId || primary.id;

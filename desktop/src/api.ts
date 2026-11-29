@@ -164,17 +164,20 @@ export class CoreClient {
   toggleCockpitSkill(input: { engine: 'claude-code' | 'codex' | 'agy'; skillId: string; enabled: boolean; projectId?: string; stageId?: string }): Promise<import('./cockpit.js').SkillToggleResult> {
     return this.request('/api/v1/cockpit/skills/toggle', { method: 'POST', body: JSON.stringify(input) });
   }
-  cockpitSlashCatalog(params: { agentId: string; scope: 'new' | 'session'; stageId?: string }): Promise<import('./cockpit.js').CockpitSlashCatalog> {
+  cockpitSlashCatalog(params: { agentId: string; scope: 'new' | 'session'; stageId?: string; projectId?: string }): Promise<import('./cockpit.js').CockpitSlashCatalog> {
     const query = new URLSearchParams({ agentId: params.agentId, scope: params.scope });
     if (params.stageId) query.set('stageId', params.stageId);
+    // 会话里核心按 stageId 取会话的项目；新建会话按所选项目
+    if (params.projectId && !params.stageId) query.set('projectId', params.projectId);
     return this.request(`/api/v1/cockpit/slash-catalog?${query}`);
   }
   sessionHistory(stageId: string, attempt: number, beforeRound: number, limit = 10): Promise<import('./cockpit.js').SessionHistoryPage> {
     const query = new URLSearchParams({ attempt: String(attempt), beforeRound: String(beforeRound), limit: String(limit) });
     return this.request(`/api/v1/stages/${encodeURIComponent(stageId)}/session-history?${query}`);
   }
-  cockpitInterventions(from?: string, to?: string): Promise<import('./cockpit.js').InterventionSummary> {
-    const query = new URLSearchParams(); if (from) query.set('from', from); if (to) query.set('to', to);
+  /** 介入复盘：缺省统计全部驾驶舱项目，projectId 只看一个 */
+  cockpitInterventions(from?: string, to?: string, projectId?: string): Promise<import('./cockpit.js').InterventionSummary> {
+    const query = new URLSearchParams(); if (from) query.set('from', from); if (to) query.set('to', to); if (projectId) query.set('projectId', projectId);
     return this.request(`/api/v1/cockpit/interventions${query.size ? `?${query}` : ''}`);
   }
   correctCockpitIntervention(id: number, input: { category: import('./cockpit.js').InterventionCategory; subtype: string; reason?: string }): Promise<unknown> {

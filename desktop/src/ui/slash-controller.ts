@@ -133,7 +133,7 @@ export class SlashController {
     if (!this.host.isOnline() || !agentId || typeof this.host.client.cockpitSlashCatalog !== 'function') return cached;
     const generation = this.generation;
     try {
-      const catalog = await this.host.client.cockpitSlashCatalog({ agentId, scope, ...(stageId ? { stageId } : {}) });
+      const catalog = await this.host.client.cockpitSlashCatalog({ agentId, scope, ...(stageId ? { stageId } : {}), ...(projectId ? { projectId } : {}) });
       if (!this.host.signal.aborted && generation === this.generation) {
         this.catalogs.set(key, catalog);
         this.stale.delete(key);
@@ -153,7 +153,7 @@ export class SlashController {
     if ((this.catalogs.has(key) && !this.stale.has(key)) || this.loading.has(key)) return;
     this.loading.add(key);
     const generation = this.generation;
-    void this.host.client.cockpitSlashCatalog({ agentId: caps.agentId, scope, ...(caps.stageId ? { stageId: caps.stageId } : {}) }).then(catalog => {
+    void this.host.client.cockpitSlashCatalog({ agentId: caps.agentId, scope, ...(caps.stageId ? { stageId: caps.stageId } : {}), ...(caps.projectId ? { projectId: caps.projectId } : {}) }).then(catalog => {
       if (this.host.signal.aborted || generation !== this.generation) return;
       this.catalogs.set(key, catalog);
       this.stale.delete(key);

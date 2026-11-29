@@ -247,6 +247,12 @@ export class App {
     this.leaveMachines();
   }
 
+  /** 从驾驶舱跳来时直接打开设置的某个分页（如「管理项目」→ 项目） */
+  openSettings(tab: SettingsTab): void {
+    this.settingsTab = tab;
+    this.setView('settings');
+  }
+
   /** 深链接、⌘K 与外部跳转：在抽屉里打开某个任务 */
   focusTask(id: string): void {
     this.select({ kind: 'task', id });

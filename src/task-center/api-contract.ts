@@ -935,13 +935,14 @@ export const InterventionSchema = z.object({
 }).meta({ id: 'Intervention' });
 const InterventionCountsSchema = z.object({ called: z.number().int(), proactive: z.number().int(), acceptance: z.number().int(), handoff: z.number().int(), escape: z.number().int() });
 export const InterventionSummarySchema = z.object({
+  projectId: z.string().optional().describe('只统计一个项目时为该项目；统计全部驾驶舱项目时不给'),
   from: z.string().optional(), to: z.string().optional(), totals: InterventionCountsSchema,
   averagePerTask: z.object({ called: z.number(), proactive: z.number(), northStarTotal: z.number(), taskCount: z.number().int() }),
   byCategory: z.array(z.object({ category: InterventionCategorySchema, count: z.number().int() })),
   bySubtype: z.array(z.object({ category: InterventionCategorySchema, subtype: z.string(), count: z.number().int() })),
   byPermissionMode: z.array(z.object({ mode: z.enum([...COCKPIT_PERMISSION_MODES, 'unknown']), called: z.number().int(), proactive: z.number().int(), count: z.number().int() })),
   byAgent: z.array(z.object({ agentId: z.string(), called: z.number().int(), proactive: z.number().int(), count: z.number().int() })),
-  perWorkItem: z.array(z.object({ workItemId: z.string(), title: z.string(), agentId: z.string().optional(), counts: InterventionCountsSchema, northStarTotal: z.number().int() })),
+  perWorkItem: z.array(z.object({ workItemId: z.string(), projectId: z.string().optional(), title: z.string(), agentId: z.string().optional(), counts: InterventionCountsSchema, northStarTotal: z.number().int() })),
 }).meta({ id: 'InterventionSummary' });
 export const LocalDiffFileSchema = z.object({ status: z.string(), path: z.string(), additions: z.number().int(), deletions: z.number().int(), binary: z.boolean().optional() }).meta({ id: 'LocalDiffFile' });
 const LocalRoundDiffSummarySchema = z.object({ attempt: z.number().int(), round: z.number().int(), base: z.string(), head: z.string(), tree: z.string().optional(), files: z.array(LocalDiffFileSchema), recordedAt: z.string(), error: z.string().optional() });
@@ -1010,10 +1011,14 @@ export const CockpitProjectSchema = z.object({
   legacyCleanupCount: z.number().int().nonnegative().optional(),
 });
 export const CockpitSchema = z.object({
-  available: z.boolean(), reason: z.string().optional(), project: CockpitProjectSchema.optional(),
+  available: z.boolean(), reason: z.string().optional(),
+  project: CockpitProjectSchema.optional().describe('默认项目；与 projects 里同 id 的一项相同，保留给只认单项目的旧桌面端'),
+  defaultProjectId: z.string().optional().describe('默认项目 id（local.projectId，省略时为第一个本机项目）'),
+  projects: z.array(CockpitProjectSchema).optional().describe('驾驶舱纳入的全部本机项目：默认项目置顶，其余按配置顺序'),
   agents: z.array(z.object({
     id: z.string(), name: z.string(), engine: z.string(),
     permissionMode: z.enum(COCKPIT_PERMISSION_MODES).optional(),
+    projectIds: z.array(z.string()).optional().describe('这个 Agent 有研发准入的驾驶舱项目，按 projects 的顺序'),
     defaultModel: z.string().optional(),
     models: z.array(SessionModelOptionSchema).optional(),
     allowCustomModel: z.boolean().optional(),
@@ -1457,21 +1462,22 @@ export function buildOpenApiDocument(version: string): Record<string, unknown> {
     },
     security: [{ adminToken: [] }],
     paths: {
-      '/api/v1/cockpit': { get: { summary: '本机驾驶舱：固定项目、可用 Agent 与按轮会话；history=summary 时只返回每个会话最近一页', parameters: [{ name: 'history', in: 'query', required: false, schema: { type: 'string', enum: ['summary'] } }, { name: 'limit', in: 'query', required: false, schema: { type: 'integer', minimum: 1, maximum: 50, default: 10 } }], responses: { 200: { description: '驾驶舱', ...json('Cockpit') }, 401: errors[401] } } },
+      '/api/v1/cockpit': { get: { summary: '本机驾驶舱：全部本机项目（默认项目置顶）、可用 Agent 及其项目、全部项目的按轮会话；history=summary 时只返回每个会话最近一页', parameters: [{ name: 'history', in: 'query', required: false, schema: { type: 'string', enum: ['summary'] } }, { name: 'limit', in: 'query', required: false, schema: { type: 'integer', minimum: 1, maximum: 50, default: 10 } }], responses: { 200: { description: '驾驶舱', ...json('Cockpit') }, 401: errors[401] } } },
       '/api/v1/cockpit/engines/refresh': { post: { summary: '手动刷新本机驾驶舱一个或多个 CLI 引擎的模型目录、通道与额度状态（只读探测，不发计费提示词）', requestBody: { required: false, ...json('CockpitEngineRefresh') }, responses: { 200: { description: '刷新后的本机引擎状态列表', ...json('CockpitEngineRefreshResponse') }, ...errors, 409: { description: '未启用本机驾驶舱', ...json('Error') } } } },
       '/api/v1/cockpit/skills': { get: { summary: '本机驾驶舱三引擎 Skill 盘点、同名覆盖与加载错误诊断', parameters: [{ name: 'projectId', in: 'query', required: false, schema: { type: 'string' } }, { name: 'stageId', in: 'query', required: false, schema: { type: 'string' } }], responses: { 200: { description: '技能盘点快照', ...json('CockpitSkillsSnapshot') }, ...errors, 409: { description: '未启用本机驾驶舱', ...json('Error') } } } },
       '/api/v1/cockpit/skills/refresh': { post: { summary: '手动刷新本机驾驶舱一个或多个引擎的 Skill 目录', requestBody: { required: false, ...json('CockpitSkillsRefresh') }, responses: { 200: { description: '刷新后的技能快照', ...json('CockpitSkillsSnapshot') }, ...errors, 409: { description: '未启用本机驾驶舱', ...json('Error') } } } },
       '/api/v1/cockpit/skills/content': { get: { summary: '只读预览指定 Skill 的 SKILL.md 或附属文件（严格路径 containment 校验）', parameters: [{ name: 'skillId', in: 'query', required: true, schema: { type: 'string' } }, { name: 'file', in: 'query', required: false, schema: { type: 'string' } }, { name: 'projectId', in: 'query', required: false, schema: { type: 'string' } }, { name: 'stageId', in: 'query', required: false, schema: { type: 'string' } }], responses: { 200: { description: '文件内容', ...json('SkillContentResult') }, ...errors, 403: { description: '越界拒绝', ...json('Error') }, 404: { description: '技能或文件不存在', ...json('Error') } } } },
       '/api/v1/cockpit/skills/toggle': { post: { summary: '按三引擎真实能力分层切换 Skill 启用/禁用或菜单隐藏', requestBody: { required: true, ...json('CockpitSkillToggle') }, responses: { 200: { description: '切换结果与生效边界说明', ...json('SkillToggleResult') }, ...errors, 404: { description: '技能不存在', ...json('Error') }, 409: { description: '未启用本机驾驶舱', ...json('Error') } } } },
-      '/api/v1/cockpit/slash-catalog': { get: { summary: '获取指定 Agent 与上下文的统一 / 候选列表（Skills + UI 子菜单 + 无头实测原生命令）', parameters: [{ name: 'agentId', in: 'query', required: true, schema: { type: 'string' } }, { name: 'scope', in: 'query', required: false, schema: { type: 'string', enum: ['new', 'session'] } }, { name: 'stageId', in: 'query', required: false, schema: { type: 'string' } }], responses: { 200: { description: '统一 / 目录', ...json('CockpitSlashCatalog') }, ...errors, 409: { description: '未启用本机驾驶舱', ...json('Error') } } } },
+      '/api/v1/cockpit/slash-catalog': { get: { summary: '获取指定 Agent 与上下文的统一 / 候选列表（Skills + UI 子菜单 + 无头实测原生命令）', parameters: [{ name: 'agentId', in: 'query', required: true, schema: { type: 'string' } }, { name: 'scope', in: 'query', required: false, schema: { type: 'string', enum: ['new', 'session'] } }, { name: 'stageId', in: 'query', required: false, schema: { type: 'string' } }, { name: 'projectId', in: 'query', required: false, description: '新建会话所选的驾驶舱项目；给了 stageId 时取会话所属项目，都没有时为默认项目', schema: { type: 'string' } }], responses: { 200: { description: '统一 / 目录', ...json('CockpitSlashCatalog') }, ...errors, 409: { description: '未启用本机驾驶舱', ...json('Error') } } } },
       '/api/v1/stages/{id}/command': { post: { summary: '执行经无头协议实测准入的引擎原生命令（如 /compact、/review）', parameters: [{ name: 'id', in: 'path', required: true, schema: { type: 'string' } }, stageAttempt], requestBody: { required: true, ...json('StageCommand') }, responses: { 202: { description: '命令已派发', ...json('StageCommandResult') }, ...errors, 409: { description: '当前轮运行中或会话不可执行', ...json('Error') } } } },
       '/api/v1/stages/{id}/session-history': { get: { summary: '按轮次游标读取本机会话较早历史；不改变会话状态', parameters: [{ name: 'id', in: 'path', required: true, schema: { type: 'string' } }, stageAttempt, { name: 'beforeRound', in: 'query', required: true, schema: { type: 'integer', minimum: 1 } }, { name: 'limit', in: 'query', required: false, schema: { type: 'integer', minimum: 1, maximum: 50, default: 10 } }], responses: { 200: { description: '会话历史页', ...json('SessionHistoryPage') }, ...errors, 409: { description: '不是本机驾驶舱会话或参数已变化', ...json('Error') } } } },
       '/api/v1/cockpit/interventions': { get: { summary: '驾驶舱介入记录复盘；to 为不含的上界，北极星平均只包含被叫与主动，并以区间内创建的会话数为分母',
         parameters: [
           { name: 'from', in: 'query', required: false, schema: { type: 'string', format: 'date-time' } },
           { name: 'to', in: 'query', required: false, schema: { type: 'string', format: 'date-time' } },
+          { name: 'projectId', in: 'query', required: false, description: '只统计这个驾驶舱项目；缺省统计全部驾驶舱项目', schema: { type: 'string' } },
         ], responses: { 200: { description: '按类别、子类、模式、Agent 与工作项汇总', ...json('InterventionSummary') }, ...errors,
-          400: { description: '日期范围无效', ...json('Error') }, 409: { description: '未启用本机驾驶舱', ...json('Error') } } } },
+          400: { description: '日期范围无效', ...json('Error') }, 404: { description: '不是驾驶舱项目', ...json('Error') }, 409: { description: '未启用本机驾驶舱', ...json('Error') } } } },
       '/api/v1/cockpit/interventions/{id}/correct': { post: { summary: '手动更正一条驾驶舱介入的类别；保留原记录，统计使用新记录',
         parameters: [{ name: 'id', in: 'path', required: true, schema: { type: 'integer' } }], requestBody: { required: true, ...json('InterventionCorrection') },
         responses: { 200: { description: '更正后的有效记录', ...json('Intervention') }, ...errors, 400: { description: '请求无效', ...json('Error') }, 404: { description: '记录不存在', ...json('Error') }, 409: { description: '记录已更正', ...json('Error') } } } },
