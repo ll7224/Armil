@@ -12,7 +12,7 @@
 - `pnpm center:token rotate`（吊销全部管理员令牌并生成新令牌，核心运行中也立即生效）
 - `pnpm worker join --core <Worker 入口> --code <加入码>` / `pnpm worker run`（在远端机器上加入核心、运行 Worker 守护进程；需要 Docker 与 Worker 镜像，不需要 Key；说明见 `docs/remote-workers.md`）
 - `pnpm desktop:dev` / `pnpm desktop:build`（macOS 指挥台，Tauri 2，需要 Rust 工具链；产物在 `desktop/src-tauri/target/release/bundle/macos/`）
-- `pnpm desktop:fonts`（`scripts/desktop-fonts.ts`：从 Google Fonts 按 `text=` 生成偃师打包的字体到 `desktop/src/fonts/`——Barlow Semi Condensed latin 500/600/700 与 Noto Serif SC 只含 `lobby.ts` 的 `SERIF_TEXT` 的子集，附 OFL 许可证；改了衬线文字后重跑并提交产物，测试会核对子集覆盖）
+- `pnpm desktop:fonts`（`scripts/desktop-fonts.ts`：从 Google Fonts 下载本地打包字体到 `desktop/src/fonts/`——`Geist` 400/500/600/700 与 `Geist Mono` 400/500 latin 子集，附官方 OFL 许可证；满足桌面端 CSP `self` 约束，测试核对全部本地字体与许可证存在）
 - `pnpm desktop:icon`（`scripts/desktop-icon.ts`：用 `tauri icon` 从 `desktop/src-tauri/icons/source/icon.svg` 生成应用图标，只拷回仓库保留的 `.icns`、`.ico` 与五个 PNG，丢掉 Windows 商店与 Android / iOS 的图标；图标「瞬目」的典故、配色与外形写在 SVG 注释里，`icon-dark.svg` 是留给 Liquid Glass 分层的深色外观；改了 SVG 后重跑并提交产物）
 - `pnpm desktop:build` 的签名（`scripts/desktop-build.sh`，#138）：登录钥匙串里有「Apple Development」证书（免费 Apple ID 在 Xcode → 设置 → Accounts → Manage Certificates → + → Apple Development 生成）时按指纹用它签名，钥匙串按团队 ID 认偃师，重新构建后不再要求授权；没有时 ad-hoc 签名并提示；`APPLE_SIGNING_IDENTITY` 可覆盖
 - `pnpm build`（TypeScript 编译）

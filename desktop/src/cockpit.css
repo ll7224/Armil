@@ -1,5 +1,5 @@
-/* 驾驶舱：最左侧 52px 图标栏 + Codex 式收件箱 + 居中一体命令台 + 底部折叠归档。 */
-.cockpit { height: 100%; display: grid; grid-template-columns: 52px minmax(0, 1fr); }
+/* 驾驶舱：最左侧 56px 图标栏 + 会话收件箱 + 居中一体命令台 + 底部折叠归档。 */
+.cockpit { height: 100%; display: grid; grid-template-columns: 56px minmax(0, 1fr); }
 .cockpit .btn-ink kbd { background: transparent; border-color: currentColor; }
 .cockpit-body { display: grid; grid-template-columns: 300px minmax(0, 1fr); min-width: 0; min-height: 0; }
 .cockpit-body.is-nav-collapsed { grid-template-columns: 0px minmax(0, 1fr); }
@@ -11,38 +11,38 @@
 .cockpit-skills-host[hidden] { display: none; }
 
 /* 最左侧图标导航栏（收纳会话/工厂与底部引擎状态/外观/核心连接） */
-.cockpit-rail { position: relative; z-index: 20; display: flex; flex-direction: column; align-items: center; padding: 10px 0 12px; background: var(--sunk); border-right: 1px solid var(--grid-strong); user-select: none; }
-.cockpit-rail-brand { width: 34px; height: 34px; display: grid; place-items: center; margin-bottom: 12px; border: 1px solid var(--grid-strong); border-radius: 7px; background: var(--paper); color: var(--ink); font: 700 17px/1 var(--serif); }
-.cockpit-rail-group { display: flex; flex-direction: column; align-items: center; gap: 6px; width: 100%; }
+.cockpit-rail { position: relative; z-index: 20; display: flex; flex-direction: column; align-items: center; padding: var(--space-3) 0; background: var(--surface); border-right: 1px solid var(--border); user-select: none; }
+.cockpit-rail-brand { width: 36px; height: 36px; display: grid; place-items: center; margin-bottom: var(--space-3); border: 1px solid var(--border); border-radius: var(--radius-sm); background: var(--canvas); color: var(--text-primary); font: 700 18px/1 var(--ui); }
+.cockpit-rail-group { display: flex; flex-direction: column; align-items: center; gap: var(--space-2); width: 100%; }
 .cockpit-rail-spacer { flex: 1; }
-.cockpit-rail-divider { width: 22px; height: 1px; margin: 8px 0; background: var(--grid-strong); }
+.cockpit-rail-divider { width: 24px; height: 1px; margin: var(--space-2) 0; background: var(--border); }
 .cockpit-rail-item { position: relative; display: flex; justify-content: center; width: 100%; }
-.cockpit-rail-btn { position: relative; display: inline-grid; place-items: center; width: 36px; height: 36px; padding: 0; border: 1px solid transparent; border-radius: 7px; background: transparent; color: var(--ink-2); transition: background-color 140ms var(--ease), color 140ms var(--ease), border-color 140ms var(--ease); }
-.cockpit-rail-btn:hover { background: var(--panel); color: var(--ink); }
-.cockpit-rail-btn.is-active { background: var(--paper); border-color: var(--grid-strong); color: var(--ink); }
-.cockpit-rail-btn.is-open { background: var(--paper); border-color: var(--run); color: var(--run); }
+.cockpit-rail-btn { position: relative; display: inline-grid; place-items: center; width: 36px; height: 36px; padding: 0; border: 1px solid transparent; border-radius: var(--radius-sm); background: transparent; color: var(--text-secondary); transition: background-color 140ms var(--ease), color 140ms var(--ease), border-color 140ms var(--ease); }
+.cockpit-rail-btn:hover { background: var(--surface-hover); color: var(--text-primary); }
+.cockpit-rail-btn.is-active { background: var(--canvas); border-color: var(--border); color: var(--text-primary); }
+.cockpit-rail-btn.is-open { background: var(--canvas); border-color: var(--accent); color: var(--accent); }
 .cockpit-rail-btn.has-alert { background: var(--stop-soft); border-color: var(--stop); color: var(--stop); }
-.cockpit-rail-badge { position: absolute; top: 5px; right: 5px; width: 8px; height: 8px; border: 1.5px solid var(--sunk); border-radius: 50%; background: var(--ink-3); }
-.cockpit-rail-badge.is-run { background: var(--run); }
+.cockpit-rail-badge { position: absolute; top: 4px; right: 4px; width: 8px; height: 8px; border: 1.5px solid var(--surface); border-radius: 50%; background: var(--text-secondary); }
+.cockpit-rail-badge.is-run { background: var(--accent); }
 .cockpit-rail-badge.is-stop { background: var(--stop); }
-.cockpit-rail-tip { position: absolute; left: calc(100% + 10px); top: 50%; z-index: 40; padding: 4px 8px; border-radius: 5px; background: var(--ink); color: var(--paper); font-size: 12px; font-weight: 500; white-space: nowrap; pointer-events: none; opacity: 0; transform: translateY(-50%) translateX(-3px); transition: opacity 120ms var(--ease), transform 120ms var(--ease); box-shadow: 0 4px 12px var(--scrim); }
+.cockpit-rail-tip { position: absolute; left: calc(100% + 12px); top: 50%; z-index: 40; padding: var(--space-1) var(--space-3); border-radius: var(--radius-sm); background: var(--text-primary); color: var(--text-inverse); font-size: 14px; font-weight: 500; white-space: nowrap; pointer-events: none; opacity: 0; transform: translateY(-50%) translateX(-4px); transition: opacity 120ms var(--ease), transform 120ms var(--ease); box-shadow: var(--popover-shadow); }
 .cockpit-rail-btn:hover .cockpit-rail-tip, .cockpit-rail-btn:focus-visible .cockpit-rail-tip { opacity: 1; transform: translateY(-50%) translateX(0); }
 .cockpit-rail-btn.is-open .cockpit-rail-tip { display: none; }
 
 /* 图标栏向右弹出的浮层（引擎状态 / 外观 / 核心连接） */
-.cockpit-rail-popover { position: absolute; left: calc(100% + 10px); bottom: 0; z-index: 30; padding: 10px; border: 1px solid var(--grid-strong); border-radius: 8px; background: var(--field); color: var(--ink); box-shadow: 0 12px 32px var(--scrim); }
-.cockpit-engine-popover { width: 344px; max-width: calc(100vw - 80px); display: grid; gap: 9px; padding: 12px; }
-.cockpit-theme-popover { width: 164px; display: grid; gap: 3px; padding: 7px; }
-.cockpit-core-popover { width: 256px; max-width: calc(100vw - 80px); display: grid; gap: 8px; padding: 10px; }
-.cockpit-popover-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
-.cockpit-popover-title { font-size: 13px; font-weight: 650; color: var(--ink); padding: 2px 4px; }
-.cockpit-popover-sub { font-size: 12px; color: var(--ink-3); padding: 0 4px; }
-.cockpit-refresh-btn { display: inline-flex; align-items: center; gap: 5px; height: 26px; padding: 0 9px; border-radius: 5px; font-size: 12px; }
+.cockpit-rail-popover { position: absolute; left: calc(100% + 12px); bottom: 0; z-index: 30; padding: var(--space-3); border: 1px solid var(--border); border-radius: var(--radius-lg); background: var(--canvas); color: var(--text-primary); box-shadow: var(--popover-shadow); }
+.cockpit-engine-popover { width: 360px; max-width: calc(100vw - 80px); display: grid; gap: var(--space-3); padding: var(--space-4); }
+.cockpit-theme-popover { width: 168px; display: grid; gap: var(--space-1); padding: var(--space-2); }
+.cockpit-core-popover { width: 264px; max-width: calc(100vw - 80px); display: grid; gap: var(--space-3); padding: var(--space-4); }
+.cockpit-popover-head { display: flex; align-items: center; justify-content: space-between; gap: var(--space-2); }
+.cockpit-popover-title { font-size: 14px; font-weight: 600; color: var(--text-primary); padding: var(--space-1); }
+.cockpit-popover-sub { font-size: 14px; color: var(--text-secondary); padding: 0 var(--space-1); }
+.cockpit-refresh-btn { display: inline-flex; align-items: center; gap: var(--space-1); height: 28px; padding: 0 var(--space-3); border-radius: var(--radius-sm); font-size: 14px; }
 .cockpit-refresh-btn.is-spinning svg, .cockpit-engine-strip-btn.is-spinning svg { animation: cockpit-spin 700ms linear infinite; }
 @keyframes cockpit-spin { to { transform: rotate(360deg); } }
 
-.cockpit-engine-cards { display: grid; gap: 8px; max-height: 62vh; overflow-y: auto; }
-.cockpit-engine-card { display: grid; gap: 6px; padding: 9px 10px; border: 1px solid var(--grid); border-radius: 6px; background: var(--panel); }
+.cockpit-engine-cards { display: grid; gap: var(--space-3); max-height: 62vh; overflow-y: auto; }
+.cockpit-engine-card { display: grid; gap: var(--space-2); padding: var(--space-3); border: 0; border-radius: var(--radius-md); background: var(--surface); }
 .cockpit-engine-card.is-alert { border-color: var(--stop); background: var(--stop-soft); }
 .cockpit-engine-card-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
 .cockpit-engine-name { display: inline-flex; align-items: center; gap: 6px; min-width: 0; }
@@ -82,77 +82,74 @@
 .cockpit-engine-strip-btn:hover:not(:disabled) { background: var(--run-soft); }
 
 /* 左侧会话导航：顶部新建入口 + 中部活跃列表 + 底部折叠已归档 */
-.cockpit-nav { display: flex; flex-direction: column; min-height: 0; background: var(--panel); border-right: 1px solid var(--grid-strong); overflow: hidden; }
-.cockpit-nav-head { display: flex; align-items: center; gap: 6px; padding: 10px 10px 8px; border-bottom: 1px solid var(--grid); flex: none; }
-.cockpit-nav-new { flex: 1; height: 32px; display: flex; align-items: center; gap: 8px; padding: 0 10px; border: 1px solid transparent; border-radius: 5px; background: transparent; color: var(--ink); font-weight: 500; text-align: left; transition: background-color 150ms var(--ease), border-color 150ms var(--ease); }
-.cockpit-nav-new:hover { background: var(--sunk); }
-.cockpit-nav-new.is-selected { background: var(--paper); border-color: var(--grid-strong); font-weight: 600; }
-.cockpit-nav-new kbd { margin-left: auto; padding: 1px 5px; border: 1px solid var(--grid-strong); border-radius: 3px; color: var(--ink-3); background: transparent; }
-.cockpit-nav-jump { flex: none; display: inline-flex; align-items: center; justify-content: center; width: 32px; height: 32px; padding: 0; border: 1px solid transparent; border-radius: 5px; background: transparent; color: var(--ink-2); transition: background-color 150ms var(--ease), color 150ms var(--ease); }
-.cockpit-nav-jump:hover { background: var(--sunk); color: var(--ink); }
-.cockpit-nav-active { flex: 1; min-height: 0; overflow-y: auto; padding: 10px 0 14px; }
-.cockpit-projects-label { padding: 2px 16px 6px; font-size: 12px; font-weight: 600; color: var(--ink-3); letter-spacing: 0.01em; user-select: none; }
-.cockpit-project-group + .cockpit-project-group { margin-top: 6px; }
-.cockpit-project-row { display: flex; align-items: center; gap: 9px; width: calc(100% - 16px); height: 32px; margin: 1px 8px; padding: 0 10px; border-radius: 7px; color: var(--ink); font-size: 13.5px; font-weight: 550; cursor: pointer; list-style: none; user-select: none; transition: background-color 140ms var(--ease); }
+.cockpit-nav { display: flex; flex-direction: column; min-height: 0; background: var(--surface); border-right: 1px solid var(--border); overflow: hidden; }
+.cockpit-nav-head { display: flex; align-items: center; gap: var(--space-2); padding: var(--space-3); border-bottom: 1px solid var(--border); flex: none; }
+.cockpit-nav-new { flex: 1; height: 36px; display: flex; align-items: center; gap: var(--space-2); padding: 0 var(--space-3); border: 1px solid transparent; border-radius: var(--radius-sm); background: transparent; color: var(--text-primary); font-size: 14px; font-weight: 500; text-align: left; transition: background-color 150ms var(--ease), border-color 150ms var(--ease); }
+.cockpit-nav-new:hover { background: var(--surface-hover); }
+.cockpit-nav-new.is-selected { background: var(--canvas); border-color: var(--border); font-weight: 600; }
+.cockpit-nav-new kbd { margin-left: auto; padding: 0 var(--space-2); border: 1px solid var(--border); border-radius: var(--radius-sm); color: var(--text-secondary); background: transparent; }
+.cockpit-nav-jump { flex: none; display: inline-flex; align-items: center; justify-content: center; width: 36px; height: 36px; padding: 0; border: 1px solid transparent; border-radius: var(--radius-sm); background: transparent; color: var(--text-secondary); transition: background-color 150ms var(--ease), color 150ms var(--ease); }
+.cockpit-nav-jump:hover { background: var(--surface-hover); color: var(--text-primary); }
+.cockpit-nav-active { flex: 1; min-height: 0; overflow-y: auto; padding: var(--space-3) 0 var(--space-4); }
+.cockpit-projects-label { padding: var(--space-1) var(--space-4) var(--space-2); font-size: 14px; font-weight: 500; color: var(--text-secondary); user-select: none; }
+.cockpit-project-group + .cockpit-project-group { margin-top: var(--space-2); }
+.cockpit-project-row { display: flex; align-items: center; gap: var(--space-3); width: calc(100% - 16px); height: 36px; margin: 2px var(--space-2); padding: 0 var(--space-3); border-radius: var(--radius-sm); color: var(--text-primary); font-size: 14px; font-weight: 500; cursor: pointer; list-style: none; user-select: none; transition: background-color 140ms var(--ease); }
 .cockpit-project-row::-webkit-details-marker { display: none; }
-.cockpit-project-row:hover { background: var(--sunk); }
-.cockpit-project-row:focus-visible { outline: 2px solid var(--run); outline-offset: -2px; }
+.cockpit-project-row:hover { background: var(--surface-hover); }
+.cockpit-project-row:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
 .cockpit-project-more {
   margin-left: auto;
   display: inline-flex;
   align-items: center;
-  gap: 4px;
-  height: 22px;
-  padding: 0 6px;
+  gap: var(--space-1);
+  height: 24px;
+  padding: 0 var(--space-2);
   border: 0;
-  border-radius: 5px;
+  border-radius: var(--radius-sm);
   background: transparent;
-  color: var(--ink-3);
-  font-size: 13px;
+  color: var(--text-secondary);
+  font-size: 14px;
   cursor: pointer;
   opacity: 0;
   transition: opacity 120ms var(--ease), background-color 120ms var(--ease), color 120ms var(--ease);
 }
 .cockpit-project-row:hover .cockpit-project-more,
+.cockpit-project-row:focus-within .cockpit-project-more,
 .cockpit-project-more:focus-visible,
 .cockpit-project-more.is-open,
 .cockpit-project-more.has-legacy { opacity: 1; }
-.cockpit-project-more:hover { background: var(--grid); color: var(--ink); }
+.cockpit-project-more:hover { background: var(--border); color: var(--text-primary); }
 .cockpit-project-legacy-badge {
   display: inline-flex;
   align-items: center;
   justify-content: center;
   min-width: 16px;
   height: 16px;
-  padding: 0 4px;
-  border-radius: 999px;
-  background: rgba(180, 110, 20, 0.14);
-  color: #9a5b13;
-  font-size: 10.5px;
+  padding: 0 var(--space-1);
+  border-radius: var(--radius-sm);
+  background: var(--accent-soft);
+  color: var(--accent);
+  font-size: 12px;
   font-weight: 600;
   font-family: var(--mono);
 }
-.cockpit-project-folder { flex: none; display: inline-grid; place-items: center; width: 16px; height: 16px; color: #38a8f5; }
-.cockpit-project-folder svg { width: 16px; height: 16px; display: block; }
-:root[data-theme="dark"] .cockpit-project-folder { color: #52b6fa; }
-@media (prefers-color-scheme: dark) {
-  :root:not([data-theme="light"]) .cockpit-project-folder { color: #52b6fa; }
-}
+.cockpit-project-folder { flex: none; display: inline-grid; place-items: center; width: 20px; height: 20px; color: var(--text-secondary); }
+.cockpit-project-folder svg { width: 18px; height: 18px; display: block; }
 .cockpit-project-name { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.cockpit-project-sessions { display: flex; flex-direction: column; gap: 1px; margin-top: 1px; }
-.cockpit-project-sessions .cockpit-session { padding-left: 26px; }
-.cockpit-nav-empty { padding: 12px 16px 12px 34px; color: var(--ink-2); }
-.cockpit-nav-empty p:first-child { font-weight: 600; margin-bottom: 4px; }
+.cockpit-project-sessions { display: flex; flex-direction: column; gap: 2px; margin-top: 2px; }
+.cockpit-project-sessions .cockpit-session { padding-left: 32px; }
+.cockpit-nav-empty { padding: var(--space-3) var(--space-4) var(--space-3) 36px; color: var(--text-secondary); }
+.cockpit-nav-empty p:first-child { font-weight: 500; margin-bottom: var(--space-1); }
 
-.cockpit-group-empty { padding: 8px 14px; color: var(--ink-3); font-size: 12px; }
+.cockpit-group-empty { padding: var(--space-2) var(--space-4); color: var(--text-secondary); font-size: 14px; }
 
-.cockpit-session { display: flex; align-items: center; gap: 9px; width: calc(100% - 16px); height: 34px; margin: 1px 8px; padding: 0 10px; text-align: left; border: 1px solid transparent; border-radius: 7px; background: transparent; transition: background-color 140ms var(--ease), border-color 140ms var(--ease); }
-.cockpit-session:hover { background: var(--sunk); }
-.cockpit-session.is-selected { background: var(--sunk); }
-.cockpit-session.is-context-target { background: var(--sunk); border-color: var(--run); }
-.cockpit-session-icon { flex: none; display: inline-grid; place-items: center; width: 16px; height: 16px; color: var(--ink-2); }
-.cockpit-session-icon svg { width: 16px; height: 16px; display: block; }
-.cockpit-session-title { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 13.5px; font-weight: 450; color: var(--ink); line-height: 1.4; }
+.cockpit-session { display: flex; align-items: center; gap: var(--space-3); width: calc(100% - 16px); height: 36px; margin: 2px var(--space-2); padding: 0 var(--space-3); text-align: left; border: 1px solid transparent; border-radius: var(--radius-sm); background: transparent; transition: background-color 140ms var(--ease), border-color 140ms var(--ease); }
+.cockpit-session:hover { background: var(--surface-hover); }
+.cockpit-session.is-selected { background: var(--surface-hover); }
+.cockpit-session.is-context-target { background: var(--surface-hover); border-color: var(--accent); }
+.cockpit-session-icon { flex: none; display: inline-grid; place-items: center; width: 20px; height: 20px; color: var(--text-secondary); }
+.cockpit-session-icon svg { width: 18px; height: 18px; display: block; }
+.cockpit-session-title { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 14px; font-weight: 400; color: var(--text-primary); line-height: 1.5; }
 .cockpit-session.is-selected .cockpit-session-title { font-weight: 600; }
 .cockpit-session-dot { position: relative; flex: none; width: 7px; height: 7px; margin-left: 4px; border-radius: 50%; background: var(--ink-3); }
 .cockpit-session-dot.is-running { background: #22c55e; }
@@ -191,75 +188,74 @@
 }
 
 /* 底部折叠归档区：默认收起，不占活跃收件箱空间 */
-.cockpit-archive { flex: none; margin-top: 0; border-top: 1px solid var(--grid-strong); background: var(--panel); }
-.cockpit-archive-toggle { display: flex; align-items: center; gap: 7px; padding: 10px 14px; font-size: 12px; font-weight: 600; color: var(--ink-2); cursor: pointer; list-style: none; user-select: none; transition: background-color 150ms var(--ease), color 150ms var(--ease); }
+.cockpit-archive { flex: none; margin-top: 0; border-top: 1px solid var(--border); background: var(--surface); }
+.cockpit-archive-toggle { display: flex; align-items: center; gap: var(--space-2); padding: var(--space-3) var(--space-4); font-size: 14px; font-weight: 500; color: var(--text-secondary); cursor: pointer; list-style: none; user-select: none; transition: background-color 150ms var(--ease), color 150ms var(--ease); }
 .cockpit-archive-toggle::-webkit-details-marker { display: none; }
-.cockpit-archive-toggle:hover { background: var(--sunk); color: var(--ink); }
-.cockpit-archive-toggle .n { margin-left: auto; font-size: 12px; font-weight: 600; color: var(--ink-3); }
-.cockpit-archive-chevron { flex: none; color: var(--ink-3); transition: transform 150ms var(--ease); }
+.cockpit-archive-toggle:hover { background: var(--surface-hover); color: var(--text-primary); }
+.cockpit-archive-toggle .n { margin-left: auto; font-size: 14px; font-weight: 500; color: var(--text-secondary); }
+.cockpit-archive-chevron { flex: none; color: var(--text-secondary); transition: transform 150ms var(--ease); }
 .cockpit-archive[open] > .cockpit-archive-toggle .cockpit-archive-chevron { transform: rotate(90deg); }
-.cockpit-archive-body { max-height: 40vh; overflow-y: auto; padding: 2px 0 10px; border-top: 1px solid var(--grid); }
-.cockpit-ended-search { display: block; padding: 6px 10px 6px; }
-.cockpit-ended-search input { width: 100%; height: 30px; padding: 0 9px; border: 1px solid var(--grid-strong); border-radius: 4px; background: var(--field); color: var(--ink); font-size: 12px; }
-.cockpit-ended-search input::placeholder { color: var(--ink-3); opacity: 1; }
-.cockpit-archive .cockpit-session-title { color: var(--ink-2); font-weight: 500; }
-.cockpit-archive .cockpit-session.is-selected .cockpit-session-title { color: var(--ink); font-weight: 600; }
+.cockpit-archive-body { max-height: 40vh; overflow-y: auto; padding: var(--space-1) 0 var(--space-3); border-top: 1px solid var(--border); }
+.cockpit-ended-search { display: block; padding: var(--space-2) var(--space-3); }
+.cockpit-ended-search input { width: 100%; height: 32px; padding: 0 var(--space-3); border: 1px solid var(--border); border-radius: var(--radius-sm); background: var(--canvas); color: var(--text-primary); font-size: 14px; }
+.cockpit-ended-search input::placeholder { color: var(--text-secondary); opacity: 1; }
+.cockpit-archive .cockpit-session-title { color: var(--text-secondary); font-weight: 400; }
+.cockpit-archive .cockpit-session.is-selected .cockpit-session-title { color: var(--text-primary); font-weight: 600; }
 
-/* 右侧内容与 Codex 式居中新建命令台 */
+/* 右侧内容与居中新建命令台 */
 .cockpit-content { position: relative; min-width: 0; min-height: 0; display: flex; flex-direction: column; }
-.cockpit-new { flex: 1; min-height: 0; display: flex; flex-direction: column; width: 100%; padding: 28px 28px 8vh; overflow-y: auto; }
+.cockpit-new { flex: 1; min-height: 0; display: flex; flex-direction: column; width: 100%; padding: var(--space-12) var(--space-9) 8vh; overflow-y: auto; }
 .cockpit-new-inner { width: 100%; max-width: 720px; margin: auto; }
-.cockpit-new-head { margin-bottom: 18px; }
-.cockpit-new h1 { font: 650 22px/1.3 var(--ui); letter-spacing: -0.01em; color: var(--ink); text-wrap: balance; }
-.cockpit-new-intro { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; color: var(--ink-3); margin-top: 8px; font-size: 13.5px; }
-.cockpit-project-pill { display: inline-flex; align-items: center; height: 22px; padding: 0 8px; border: 1px solid var(--grid-strong); border-radius: 4px; background: var(--panel); color: var(--ink-2); font-size: 12px; font-weight: 600; }
-.cockpit-new form { display: grid; gap: 10px; }
+.cockpit-new-head { margin-bottom: var(--space-6); }
+.cockpit-new h1 { font: 600 18px/1.35 var(--ui); color: var(--text-primary); text-wrap: balance; }
+.cockpit-new-intro { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-2); color: var(--text-secondary); margin-top: var(--space-3); font-size: 14px; }
+.cockpit-project-pill { display: inline-flex; align-items: center; height: 28px; padding: 0 var(--space-3); border: 1px solid var(--border); border-radius: var(--radius-sm); background: var(--surface); color: var(--text-primary); font-size: 14px; font-weight: 500; }
+.cockpit-new form { display: grid; gap: var(--space-3); }
 
 /* 统一命令输入框（新建与会话回复共用） */
-/* 本会话交接改版：去掉描边与分隔线、圆角 18px，聚焦时阴影加深；暗色下输入框比页面亮一档；交接用淡紫色 */
-:root { --composer: var(--field); --composer-shadow: 0 1px 2px rgba(6, 10, 12, 0.06), 0 4px 16px rgba(6, 10, 12, 0.07); --composer-shadow-focus: 0 1px 3px rgba(6, 10, 12, 0.08), 0 8px 28px rgba(6, 10, 12, 0.13);
+:root { --composer: var(--canvas); --composer-shadow: 0 2px 12px rgba(24, 24, 24, 0.04); --composer-shadow-focus: 0 4px 20px rgba(24, 24, 24, 0.08);
   --handoff: #6d4fd8; --handoff-soft: rgba(109, 79, 216, 0.09); --handoff-line: rgba(109, 79, 216, 0.28);
-  --user-bubble: #eef1ed; --diff-add: #15803d; --diff-del: #c8322b; --tree-line: #d4dcd7; --float-shadow: 0 4px 14px rgba(10, 14, 18, 0.12); }
-:root[data-theme="dark"] { --composer: #1c1e22; --composer-shadow: 0 1px 2px rgba(0, 0, 0, 0.4), 0 4px 18px rgba(0, 0, 0, 0.35); --composer-shadow-focus: 0 1px 3px rgba(0, 0, 0, 0.5), 0 10px 30px rgba(0, 0, 0, 0.55);
+  --user-bubble: var(--surface); --diff-add: #15803d; --diff-del: #c8322b; --tree-line: var(--border); --float-shadow: var(--popover-shadow); }
+:root[data-theme="dark"] { --composer: var(--surface); --composer-shadow: 0 2px 12px rgba(0, 0, 0, 0.24); --composer-shadow-focus: 0 4px 20px rgba(0, 0, 0, 0.36);
   --handoff: #a58bff; --handoff-soft: rgba(165, 139, 255, 0.12); --handoff-line: rgba(165, 139, 255, 0.32);
-  --user-bubble: #1e2026; --diff-add: #4ade80; --diff-del: #f87171; --tree-line: #2d3038; --float-shadow: 0 6px 18px rgba(0, 0, 0, 0.55); }
+  --user-bubble: var(--surface); --diff-add: #4ade80; --diff-del: #f87171; --tree-line: var(--border); --float-shadow: var(--popover-shadow); }
 @media (prefers-color-scheme: dark) {
-  :root:not([data-theme="light"]) { --composer: #1c1e22; --composer-shadow: 0 1px 2px rgba(0, 0, 0, 0.4), 0 4px 18px rgba(0, 0, 0, 0.35); --composer-shadow-focus: 0 1px 3px rgba(0, 0, 0, 0.5), 0 10px 30px rgba(0, 0, 0, 0.55);
+  :root:not([data-theme="light"]) { --composer: var(--surface); --composer-shadow: 0 2px 12px rgba(0, 0, 0, 0.24); --composer-shadow-focus: 0 4px 20px rgba(0, 0, 0, 0.36);
     --handoff: #a58bff; --handoff-soft: rgba(165, 139, 255, 0.12); --handoff-line: rgba(165, 139, 255, 0.32);
-    --user-bubble: #1e2026; --diff-add: #4ade80; --diff-del: #f87171; --tree-line: #2d3038; --float-shadow: 0 6px 18px rgba(0, 0, 0, 0.55); }
+    --user-bubble: var(--surface); --diff-add: #4ade80; --diff-del: #f87171; --tree-line: var(--border); --float-shadow: var(--popover-shadow); }
 }
-.cockpit-composer { display: flex; flex-direction: column; border: 0; border-radius: 18px; background: var(--composer); box-shadow: var(--composer-shadow); transition: box-shadow 150ms var(--ease); }
-.cockpit-composer:focus-within { box-shadow: var(--composer-shadow-focus); }
-.cockpit-composer .cockpit-ghost-select, .cockpit-composer .cockpit-attach-btn { border-radius: 999px; }
+.cockpit-composer { display: flex; flex-direction: column; border: 1px solid var(--border); border-radius: var(--radius-xl); background: var(--composer); box-shadow: var(--composer-shadow); transition: box-shadow 150ms var(--ease), border-color 150ms var(--ease); }
+.cockpit-composer:focus-within { border-color: var(--grid-strong); box-shadow: var(--composer-shadow-focus); }
+.cockpit-composer .cockpit-ghost-select, .cockpit-composer .cockpit-attach-btn { border-radius: var(--radius-sm); }
 .composer-editor-wrap { position: relative; min-width: 0; }
 .composer-value-mirror { position: absolute; width: 1px; height: 1px; padding: 0; margin: -1px; overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap; border: 0; opacity: 0; pointer-events: none; }
-.composer-editor { display: block; position: relative; width: 100%; border: 0; background: transparent; color: var(--ink); font: inherit; font-weight: 400; line-height: 1.6; padding: 15px 17px 10px; min-height: 118px; max-height: 360px; overflow-y: auto; outline: none; white-space: pre-wrap; overflow-wrap: anywhere; word-break: break-word; caret-color: var(--run); cursor: text; }
+.composer-editor { display: block; position: relative; width: 100%; border: 0; background: transparent; color: var(--text-primary); font: 400 14px/1.6 var(--ui); padding: var(--space-4) 20px var(--space-3); min-height: 120px; max-height: 360px; overflow-y: auto; outline: none; white-space: pre-wrap; overflow-wrap: anywhere; word-break: break-word; caret-color: var(--accent); cursor: text; }
 .composer-editor:focus-visible { outline: none; }
-.composer-editor[data-empty="true"]::before { content: attr(data-placeholder); position: absolute; top: 15px; left: 17px; right: 17px; color: var(--ink-3); pointer-events: none; user-select: none; -webkit-user-select: none; white-space: pre-wrap; }
+.composer-editor[data-empty="true"]::before { content: attr(data-placeholder); position: absolute; top: var(--space-4); left: 20px; right: 20px; color: var(--text-secondary); pointer-events: none; user-select: none; -webkit-user-select: none; white-space: pre-wrap; }
 .composer-editor.is-disabled { opacity: 0.65; cursor: not-allowed; }
-.cockpit-composer-reply .composer-editor { min-height: 62px; max-height: 220px; padding: 11px 14px 8px; }
-.cockpit-composer-reply .composer-editor[data-empty="true"]::before { top: 11px; left: 14px; right: 14px; }
-.cockpit-composer textarea:not(.composer-value-mirror) { display: block; width: 100%; border: 0; background: transparent; color: var(--ink); font-weight: 400; line-height: 1.6; padding: 15px 17px 10px; resize: none; min-height: 118px; max-height: 360px; outline: none; }
+.cockpit-composer-reply .composer-editor { min-height: 64px; max-height: 220px; padding: var(--space-3) var(--space-4) var(--space-2); }
+.cockpit-composer-reply .composer-editor[data-empty="true"]::before { top: var(--space-3); left: var(--space-4); right: var(--space-4); }
+.cockpit-composer textarea:not(.composer-value-mirror) { display: block; width: 100%; border: 0; background: transparent; color: var(--text-primary); font: 400 14px/1.6 var(--ui); padding: var(--space-4) 20px var(--space-3); resize: none; min-height: 120px; max-height: 360px; outline: none; }
 .cockpit-composer textarea:not(.composer-value-mirror):focus-visible { outline: none; }
-.cockpit-composer textarea:not(.composer-value-mirror)::placeholder { color: var(--ink-3); opacity: 1; }
-.cockpit-composer-reply textarea:not(.composer-value-mirror) { min-height: 62px; max-height: 220px; padding: 11px 14px 8px; }
-.cockpit-composer-bar { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 6px 10px; padding: 4px 10px 9px 9px; }
-.cockpit-composer-controls { display: inline-flex; flex-wrap: wrap; align-items: center; gap: 2px; min-width: 0; }
-.cockpit-ghost-select { position: relative; display: inline-flex; align-items: center; height: 30px; border: 1px solid transparent; border-radius: 6px; background: transparent; color: var(--ink-2); font-size: 12px; transition: border-color 140ms var(--ease), background-color 140ms var(--ease), color 140ms var(--ease); }
-.cockpit-ghost-select:hover { background: var(--sunk); color: var(--ink); }
+.cockpit-composer textarea:not(.composer-value-mirror)::placeholder { color: var(--text-secondary); opacity: 1; }
+.cockpit-composer-reply textarea:not(.composer-value-mirror) { min-height: 64px; max-height: 220px; padding: var(--space-3) var(--space-4) var(--space-2); }
+.cockpit-composer-bar { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: var(--space-2) var(--space-3); padding: var(--space-2) var(--space-3) var(--space-3); }
+.cockpit-composer-controls { display: inline-flex; flex-wrap: wrap; align-items: center; gap: var(--space-1); min-width: 0; }
+.cockpit-ghost-select { position: relative; display: inline-flex; align-items: center; height: 32px; border: 1px solid transparent; border-radius: var(--radius-sm); background: transparent; color: var(--text-secondary); font-size: 14px; transition: border-color 140ms var(--ease), background-color 140ms var(--ease), color 140ms var(--ease); }
+.cockpit-ghost-select:hover { background: var(--surface-hover); color: var(--text-primary); }
 .cockpit-ghost-select.is-disabled, .cockpit-ghost-select:has(select:disabled) { opacity: 0.48; cursor: not-allowed; }
-.cockpit-ghost-select.is-disabled:hover, .cockpit-ghost-select:has(select:disabled):hover { background: transparent; color: var(--ink-2); }
+.cockpit-ghost-select.is-disabled:hover, .cockpit-ghost-select:has(select:disabled):hover { background: transparent; color: var(--text-secondary); }
 .cockpit-ghost-select select:disabled { cursor: not-allowed; }
-.cockpit-ghost-select:focus-within { border-color: var(--run); background: var(--run-soft); color: var(--ink); }
-.cockpit-ghost-select select { appearance: none; -webkit-appearance: none; border: 0; background: transparent; color: inherit; font-size: 12px; font-weight: 500; height: 100%; padding: 0 8px; cursor: pointer; outline: none; max-width: 170px; }
+.cockpit-ghost-select:focus-within { border-color: var(--accent); background: var(--accent-soft); color: var(--text-primary); }
+.cockpit-ghost-select select { appearance: none; -webkit-appearance: none; border: 0; background: transparent; color: inherit; font-size: 14px; font-weight: 500; height: 100%; padding: 0 var(--space-2); cursor: pointer; outline: none; max-width: 176px; }
 .cockpit-ghost-select select:focus-visible { outline: none; }
 .cockpit-me-control { display: inline-flex; align-items: center; }
-.cockpit-pill-static { display: inline-flex; align-items: center; height: 30px; padding: 0 8px; border: 0; border-radius: 6px; background: transparent; color: var(--ink-3); font-size: 12px; white-space: nowrap; }
+.cockpit-pill-static { display: inline-flex; align-items: center; height: 32px; padding: 0 var(--space-2); border: 0; border-radius: var(--radius-sm); background: transparent; color: var(--text-secondary); font-size: 14px; white-space: nowrap; }
 .cockpit-picker-anchor, .cockpit-me-anchor { position: relative; display: inline-flex; align-items: center; }
-.cockpit-ghost-btn { position: relative; display: inline-flex; align-items: center; gap: 5px; height: 30px; padding: 0 8px; border: 1px solid transparent; border-radius: 6px; background: transparent; color: var(--ink-2); font-size: 12px; font-weight: 500; white-space: nowrap; cursor: pointer; transition: border-color 140ms var(--ease), background-color 140ms var(--ease), color 140ms var(--ease); }
-.cockpit-ghost-btn:hover:not(:disabled) { background: var(--sunk); color: var(--ink); }
-.cockpit-ghost-btn:focus-visible { outline: 2px solid var(--run); outline-offset: -2px; }
-.cockpit-ghost-btn.is-open { border-color: var(--run); background: var(--run-soft); color: var(--ink); }
+.cockpit-ghost-btn { position: relative; display: inline-flex; align-items: center; gap: var(--space-2); height: 32px; padding: 0 var(--space-3); border: 1px solid transparent; border-radius: var(--radius-sm); background: transparent; color: var(--text-secondary); font-size: 14px; font-weight: 500; white-space: nowrap; cursor: pointer; transition: border-color 140ms var(--ease), background-color 140ms var(--ease), color 140ms var(--ease); }
+.cockpit-ghost-btn:hover:not(:disabled) { background: var(--surface-hover); color: var(--text-primary); }
+.cockpit-ghost-btn:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
+.cockpit-ghost-btn.is-open { border-color: var(--accent); background: var(--accent-soft); color: var(--text-primary); }
 .cockpit-ghost-btn.is-disabled, .cockpit-ghost-btn:disabled { opacity: 0.48; cursor: not-allowed; }
 .cockpit-ghost-btn.is-disabled:hover, .cockpit-ghost-btn:disabled:hover { border-color: transparent; background: transparent; color: var(--ink-2); }
 .cockpit-icon-btn { width: 30px; padding: 0; justify-content: center; gap: 0; }
@@ -284,7 +280,7 @@
   from { opacity: 0; transform: translateY(4px) scale(0.985); }
   to { opacity: 1; transform: translateY(0) scale(1); }
 }
-.cockpit-picker-popover { position: absolute; left: 0; bottom: calc(100% + 8px); z-index: 30; max-width: calc(100vw - 48px); border: 1px solid var(--grid-strong); border-radius: 16px; background: var(--field); color: var(--ink); box-shadow: 0 12px 32px -6px var(--scrim); transform-origin: bottom left; animation: cockpit-popover-in 150ms var(--ease); }
+.cockpit-picker-popover { position: absolute; left: 0; bottom: calc(100% + 8px); z-index: 30; max-width: calc(100vw - 48px); border: 1px solid var(--border); border-radius: var(--radius-lg); background: var(--canvas); color: var(--text-primary); box-shadow: var(--popover-shadow); transform-origin: bottom left; animation: cockpit-popover-in 150ms var(--ease); }
 .cockpit-picker-popover.is-align-right { left: auto; right: 0; transform-origin: bottom right; }
 .cockpit-me-popover { width: 292px; }
 .cockpit-me-effort-view { padding: 12px 14px 13px; display: grid; gap: 11px; }
@@ -412,13 +408,13 @@
 .cockpit-local-note { margin-top: 14px; color: var(--ink-3); font-size: 12px; line-height: 1.5; }
 
 /* 会话阅读区、极简两行头部与统一按钮行 */
-.session-head { padding: 13px 24px 10px; border-bottom: 1px solid var(--grid); }
-.session-title-row { display: flex; align-items: center; justify-content: space-between; gap: 16px; }
-.session-title-row h1 { font: 650 17px/1.4 var(--ui); overflow-wrap: anywhere; }
-.session-title-row h1 .n { color: var(--ink-3); font-size: 13.5px; font-weight: 500; }
+.session-head { padding: var(--space-4) var(--space-9) var(--space-3); border-bottom: 1px solid var(--border); }
+.session-title-row { display: flex; align-items: center; justify-content: space-between; gap: var(--space-4); }
+.session-title-row h1 { font: 600 18px/1.35 var(--ui); color: var(--text-primary); overflow-wrap: anywhere; }
+.session-title-row h1 .n { color: var(--text-secondary); font-size: 14px; font-weight: 500; }
 .session-title-row button { flex: none; }
-.session-head-actions { display: inline-flex; flex-wrap: wrap; align-items: center; justify-content: flex-end; gap: 8px; flex: none; }
-.session-head-actions .btn-line, .session-head-actions .btn-grease { height: 30px; padding: 0 12px; font-size: 12px; border-radius: 5px; }
+.session-head-actions { display: inline-flex; flex-wrap: wrap; align-items: center; justify-content: flex-end; gap: var(--space-2); flex: none; }
+.session-head-actions .btn-line, .session-head-actions .btn-grease, .session-head-actions .btn-ink { height: 32px; padding: 0 var(--space-4); font-size: 14px; border-radius: var(--radius-sm); }
 .session-escape-options { display: inline-flex; flex-wrap: wrap; align-items: center; gap: 6px; justify-content: flex-end; }
 .session-actions { display: inline-flex; flex-wrap: wrap; align-items: center; justify-content: flex-end; gap: 6px; margin-left: auto; }
 .session-actions > [data-session-context] { display: inline-flex; align-items: center; }
@@ -460,20 +456,20 @@
 .session-recovery span { flex: 1 1 260px; white-space: pre-wrap; }
 .session-handoff-command { flex: 1 1 100%; max-width: 100%; overflow: auto; padding: 6px 8px; background: var(--sunk); border-radius: 4px; color: var(--ink-2); white-space: pre-wrap; overflow-wrap: anywhere; }
 .session-recovery button { flex: none; }
-/* 对话阅读区（Codex 式单栏交错阅读流 × 偃师底色） */
+/* 对话阅读区 */
 .session-log-shell { position: relative; flex: 1; min-height: 0; display: flex; flex-direction: column; }
-.session-log { flex: 1; min-height: 0; overflow-y: auto; padding: 24px 28px 34px; scroll-padding-bottom: 28px; }
-.session-scroll-bottom { position: absolute; left: 50%; bottom: 14px; z-index: 3; transform: translateX(-50%); width: 32px; height: 32px; padding: 0; border: 1px solid var(--grid-strong); border-radius: 999px; background: var(--panel); color: var(--ink); display: inline-grid; place-items: center; box-shadow: var(--float-shadow); transition: background-color 140ms var(--ease), transform 140ms var(--ease); }
-.session-scroll-bottom:hover { background: var(--sunk); transform: translateX(-50%) translateY(-1px); }
+.session-log { flex: 1; min-height: 0; overflow-y: auto; padding: var(--space-9); scroll-padding-bottom: var(--space-9); }
+.session-scroll-bottom { position: absolute; left: 50%; bottom: var(--space-4); z-index: 3; transform: translateX(-50%); width: 32px; height: 32px; padding: 0; border: 1px solid var(--border); border-radius: var(--radius-max); background: var(--canvas); color: var(--text-primary); display: inline-grid; place-items: center; box-shadow: var(--popover-shadow); transition: background-color 140ms var(--ease), transform 140ms var(--ease); }
+.session-scroll-bottom:hover { background: var(--surface); transform: translateX(-50%) translateY(-1px); }
 .session-scroll-bottom[hidden] { display: none; }
-.session-history-more { display: block; margin: 0 auto 20px; border-radius: 999px; padding: 4px 14px; font-size: 12px; }
+.session-history-more { display: block; margin: 0 auto var(--space-6); border-radius: var(--radius-max); padding: var(--space-1) var(--space-4); font-size: 14px; }
 .session-round { max-width: 800px; margin: 0 auto; }
-.session-round + .session-round { margin-top: 32px; }
+.session-round + .session-round { margin-top: var(--space-9); }
 
 /* 用户消息：右对齐柔和浅底圆角块，超 8 行柔和折叠 */
-.session-user-row { display: flex; justify-content: flex-end; margin-bottom: 18px; }
-.session-user-row + .session-user-row { margin-top: -10px; }
-.session-user { position: relative; max-width: min(85%, 640px); padding: 10px 15px; border-radius: 16px; background: var(--user-bubble); color: var(--ink); font-size: 13.5px; line-height: 1.62; overflow-wrap: anywhere; }
+.session-user-row { display: flex; justify-content: flex-end; margin-bottom: var(--space-6); }
+.session-user-row + .session-user-row { margin-top: -12px; }
+.session-user { position: relative; max-width: min(85%, 640px); padding: var(--space-3) var(--space-4); border-radius: var(--radius-lg); background: var(--user-bubble); color: var(--text-primary); font-size: 14px; line-height: 1.6; overflow-wrap: anywhere; }
 .session-user-body { white-space: pre-wrap; overflow-wrap: anywhere; }
 .session-user.is-clamped .session-user-body { display: -webkit-box; -webkit-line-clamp: 8; -webkit-box-orient: vertical; overflow: hidden; }
 .session-user-source { display: inline-block; margin-bottom: 4px; padding: 0 6px; border-radius: 4px; background: var(--sunk); color: var(--ink-3); font-size: 11px; font-weight: 600; }
@@ -543,17 +539,17 @@ summary.session-flow-row:hover .session-flow-chev { color: var(--ink-2); opacity
 
 /* 最终结论与正文 Markdown 阅读排版 */
 .session-answer { padding: 0; }
-.session-answer.is-question { border-left: 3px solid var(--stop); padding-left: 14px; } /* impeccable-disable-line side-tab -- 已确认设计 5.3：提问结论用红色竖边。 */
-.session-markdown { max-width: 74ch; color: var(--ink); font-size: 13.5px; line-height: 1.65; overflow-wrap: anywhere; }
-.session-markdown > * + * { margin-top: 13px; }
-.session-markdown h1 { font-size: 20px; line-height: 1.35; margin-top: 18px; }
-.session-markdown h2 { font-size: 17px; line-height: 1.38; margin-top: 16px; }
-.session-markdown h3, .session-markdown h4 { font-size: 14px; line-height: 1.45; margin-top: 14px; }
-.session-markdown ul, .session-markdown ol { padding-left: 22px; list-style: revert; }
-.session-markdown li + li { margin-top: 6px; }
-.session-markdown pre { padding: 13px 15px; background: var(--panel); border-radius: 8px; overflow-x: auto; white-space: pre; line-height: 1.55; }
-.session-markdown code { font-size: 12px; }
-.session-markdown p > code, .session-markdown li > code { background: var(--panel); padding: 1.5px 5px; border-radius: 4px; }
+.session-answer.is-question { border-left: 3px solid var(--stop); padding-left: var(--space-4); } /* impeccable-disable-line side-tab -- 已确认设计 5.3：提问结论用红色竖边。 */
+.session-markdown { max-width: 74ch; color: var(--text-primary); font-size: 14px; line-height: 1.6; overflow-wrap: anywhere; }
+.session-markdown > * + * { margin-top: var(--space-4); }
+.session-markdown h1 { font-size: 18px; font-weight: 700; line-height: 1.35; margin-top: var(--space-6); }
+.session-markdown h2 { font-size: 18px; font-weight: 600; line-height: 1.35; margin-top: var(--space-6); }
+.session-markdown h3, .session-markdown h4 { font-size: 16px; font-weight: 600; line-height: 1.5; margin-top: var(--space-4); }
+.session-markdown ul, .session-markdown ol { padding-left: var(--space-6); list-style: revert; }
+.session-markdown li + li { margin-top: var(--space-2); }
+.session-markdown pre { padding: var(--space-4); background: var(--surface); border-radius: var(--radius-md); overflow-x: auto; white-space: pre; line-height: 1.55; }
+.session-markdown code { font-size: 14px; }
+.session-markdown p > code, .session-markdown li > code { background: var(--surface); padding: 2px var(--space-2); border-radius: var(--radius-sm); }
 :root[data-theme="dark"] .session-markdown p > code, :root[data-theme="dark"] .session-markdown li > code { background: #202228; }
 @media (prefers-color-scheme: dark) {
   :root:not([data-theme="light"]) .session-markdown p > code, :root:not([data-theme="light"]) .session-markdown li > code { background: #202228; }
@@ -774,37 +770,37 @@ button.session-switch-row[aria-checked="true"] { background: var(--handoff-soft)
 .attachment-viewer button { display: block; margin: 10px auto 0; }
 
 /* 会话列表右键菜单与归档/删除确认框 */
-.cockpit-context-menu { position: fixed; z-index: 60; min-width: 156px; padding: 5px; border: 1px solid var(--grid-strong); border-radius: 8px; background: var(--field); color: var(--ink); box-shadow: 0 12px 32px -4px var(--scrim); display: grid; gap: 2px; }
+.cockpit-context-menu { position: fixed; z-index: 60; min-width: 176px; padding: var(--space-2); border: 1px solid var(--border); border-radius: var(--radius-lg); background: var(--canvas); color: var(--text-primary); box-shadow: var(--popover-shadow); display: grid; gap: var(--space-1); }
 .cockpit-context-menu[hidden] { display: none; }
-.cockpit-context-item { justify-content: flex-start; gap: 8px; padding: 7px 9px; font-size: 12.5px; font-weight: 500; cursor: pointer; }
-.cockpit-context-item svg { flex: none; color: var(--ink-2); }
+.cockpit-context-item { justify-content: flex-start; gap: var(--space-2); padding: var(--space-2) var(--space-3); border-radius: var(--radius-md); font-size: 14px; font-weight: 500; cursor: pointer; }
+.cockpit-context-item svg { flex: none; color: var(--text-secondary); }
 .cockpit-context-item.is-danger svg { color: var(--stop); }
-.cockpit-context-item:focus-visible { outline: 2px solid var(--run); outline-offset: -2px; background: var(--sunk); }
+.cockpit-context-item:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; background: var(--surface-hover); }
 .cockpit-context-item:disabled { opacity: 0.45; cursor: not-allowed; }
-.cockpit-context-sep { height: 1px; margin: 3px 6px; background: var(--grid); }
+.cockpit-context-sep { height: 1px; margin: var(--space-1) var(--space-2); background: var(--border); }
 
-.cockpit-confirm-dialog { width: min(440px, calc(100vw - 32px)); padding: 0; border: 1px solid var(--grid-strong); border-radius: 8px; background: var(--paper); color: var(--ink); box-shadow: 0 24px 56px -14px var(--scrim); }
+.cockpit-confirm-dialog { width: min(464px, calc(100vw - 32px)); padding: 0; border: 1px solid var(--border); border-radius: var(--radius-xl); background: var(--canvas); color: var(--text-primary); box-shadow: var(--popover-shadow); }
 .cockpit-confirm-dialog.is-wide,
-.cockpit-confirm-dialog:has(.cockpit-cleanup-card) { width: min(580px, calc(100vw - 32px)); }
+.cockpit-confirm-dialog:has(.cockpit-cleanup-card) { width: min(600px, calc(100vw - 32px)); }
 .cockpit-confirm-dialog::backdrop { background: var(--scrim); }
-.cockpit-confirm-card { display: grid; gap: 12px; padding: 18px 20px 16px; }
-.cockpit-confirm-card h2 { margin: 0; font: 650 16px/1.35 var(--ui); color: var(--ink); }
-.cockpit-confirm-target { margin: 0; padding: 7px 10px; border: 1px solid var(--grid); border-radius: 5px; background: var(--panel); color: var(--ink); font-size: 13px; font-weight: 500; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.cockpit-confirm-target .n { color: var(--ink-3); margin-right: 4px; font-size: 12px; }
-.cockpit-confirm-desc { margin: 0; color: var(--ink-2); font-size: 13px; line-height: 1.55; }
-.cockpit-confirm-warnings { margin: 0; padding: 9px 12px 9px 26px; border: 1px solid var(--stop); border-radius: 5px; background: var(--stop-soft); color: var(--stop); font-size: 12.5px; line-height: 1.5; display: grid; gap: 4px; list-style: disc; }
-.cockpit-confirm-warn { margin: 0; padding: 8px 10px; border: 1px solid var(--stop); border-radius: 5px; background: var(--stop-soft); color: var(--stop); font-size: 12.5px; line-height: 1.5; }
-.cockpit-confirm-worktree { display: grid; gap: 6px; padding: 10px 12px; border: 1px solid var(--grid-strong); border-radius: 6px; background: var(--panel); }
-.cockpit-confirm-worktree.is-warn { border-color: var(--stop); background: var(--stop-soft); }
-.cockpit-confirm-check { display: inline-flex; align-items: center; gap: 8px; font-size: 13px; font-weight: 600; color: var(--ink); cursor: pointer; user-select: none; }
-.cockpit-confirm-check input { width: 15px; height: 15px; accent-color: var(--stop); cursor: pointer; }
+.cockpit-confirm-card { display: grid; gap: var(--space-6); padding: var(--space-9); }
+.cockpit-confirm-card h2 { margin: 0; font: 600 18px/1.35 var(--ui); color: var(--text-primary); }
+.cockpit-confirm-target { margin: 0; padding: 0; border: 0; border-radius: 0; background: transparent; color: var(--text-primary); font-size: 14px; font-weight: 500; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.cockpit-confirm-target .n { color: var(--text-secondary); margin-right: var(--space-1); font-size: 14px; }
+.cockpit-confirm-desc { margin: 0; color: var(--text-secondary); font-size: 14px; line-height: 1.6; }
+.cockpit-confirm-warnings { margin: 0; padding: var(--space-3) var(--space-4) var(--space-3) var(--space-6); border: 1px solid var(--stop); border-radius: var(--radius-md); background: var(--stop-soft); color: var(--stop); font-size: 14px; line-height: 1.5; display: grid; gap: var(--space-1); list-style: disc; }
+.cockpit-confirm-warn { margin: 0; padding: var(--space-3) var(--space-4); border: 1px solid var(--stop); border-radius: var(--radius-md); background: var(--stop-soft); color: var(--stop); font-size: 14px; line-height: 1.5; }
+.cockpit-confirm-worktree { display: grid; gap: var(--space-2); padding: var(--space-4); border: 0; border-radius: var(--radius-md); background: var(--surface); }
+.cockpit-confirm-worktree.is-warn { border: 1px solid var(--stop); background: var(--stop-soft); }
+.cockpit-confirm-check { display: inline-flex; align-items: center; gap: var(--space-2); font-size: 14px; font-weight: 500; color: var(--text-primary); cursor: pointer; user-select: none; }
+.cockpit-confirm-check input { width: 16px; height: 16px; accent-color: var(--stop); cursor: pointer; }
 .cockpit-confirm-check input:disabled { cursor: not-allowed; }
-.cockpit-confirm-wt-hint { margin: 0; font-size: 12px; line-height: 1.5; color: var(--ink-2); }
+.cockpit-confirm-wt-hint { margin: 0; font-size: 14px; line-height: 1.5; color: var(--text-secondary); }
 .cockpit-confirm-worktree.is-warn .cockpit-confirm-wt-hint { color: var(--stop); font-weight: 500; }
-.cockpit-confirm-wt-meta { font-size: 11.5px; color: var(--ink-3); overflow-wrap: anywhere; }
-.cockpit-confirm-foot { margin: 0; font-size: 12px; line-height: 1.5; color: var(--ink-3); }
-.cockpit-confirm-actions { display: flex; align-items: center; justify-content: flex-end; gap: 8px; margin-top: 4px; }
-.cockpit-confirm-actions button { height: 32px; padding: 0 14px; border-radius: 5px; font-size: 13px; }
+.cockpit-confirm-wt-meta { font-size: 14px; color: var(--text-secondary); overflow-wrap: anywhere; }
+.cockpit-confirm-foot { margin: 0; font-size: 14px; line-height: 1.5; color: var(--text-secondary); }
+.cockpit-confirm-actions { display: flex; align-items: center; justify-content: flex-end; gap: var(--space-3); margin-top: var(--space-2); }
+.cockpit-confirm-actions button { height: 36px; padding: 0 var(--space-4); border-radius: var(--radius-sm); font-size: 14px; }
 .cockpit-btn-danger { border: 0; background: var(--stop); color: var(--on-stop); font-weight: 600; cursor: pointer; }
 .cockpit-btn-danger:hover:not(:disabled) { filter: brightness(0.95); }
 .cockpit-btn-danger:disabled { opacity: 0.48; cursor: not-allowed; }
@@ -818,10 +814,10 @@ button.session-switch-row[aria-checked="true"] { background: var(--handoff-soft)
 .cockpit-engine-skills-link { border: 0; background: transparent; padding: 1px 4px; border-radius: 4px; color: var(--run); font-size: 12px; font-weight: 500; cursor: pointer; }
 .cockpit-engine-skills-link:hover { background: var(--run-soft); }
 
-.skills-workspace { flex: 1; min-height: 0; display: flex; flex-direction: column; background: var(--paper); overflow: hidden; }
-.skills-head { flex: none; padding: 18px 24px 12px; border-bottom: 1px solid var(--grid); display: grid; gap: 12px; }
-.skills-head-top { display: flex; flex-wrap: wrap; align-items: flex-start; justify-content: space-between; gap: 12px; }
-.skills-head-top h1 { margin: 0; font: 650 20px/1.3 var(--ui); color: var(--ink); }
+.skills-workspace { flex: 1; min-height: 0; display: flex; flex-direction: column; background: var(--canvas); overflow: hidden; }
+.skills-head { flex: none; padding: var(--space-6) var(--space-9) var(--space-4); border-bottom: 1px solid var(--border); display: grid; gap: var(--space-4); }
+.skills-head-top { display: flex; flex-wrap: wrap; align-items: flex-start; justify-content: space-between; gap: var(--space-3); }
+.skills-head-top h1 { margin: 0; font: 600 18px/1.35 var(--ui); color: var(--text-primary); }
 .skills-head-top .setup-note { margin: 4px 0 0; }
 .skills-head-actions { display: inline-flex; align-items: center; gap: 8px; }
 .skills-toolbar { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 10px; }
@@ -913,7 +909,7 @@ button.session-switch-row[aria-checked="true"] { background: var(--handoff-soft)
   .composer-skill-token { transition: none; }
 }
 
-.slash-popover { position: fixed; z-index: 55; width: min(480px, calc(100vw - 32px)); max-height: min(360px, 52vh); overflow-y: auto; padding: 6px; border: 1px solid var(--grid-strong); border-radius: 14px; background: var(--field); color: var(--ink); box-shadow: 0 14px 36px -6px var(--scrim); overscroll-behavior: contain; }
+.slash-popover { position: fixed; z-index: 55; width: min(480px, calc(100vw - 32px)); max-height: min(360px, 52vh); overflow-y: auto; padding: var(--space-2); border: 1px solid var(--border); border-radius: var(--radius-lg); background: var(--canvas); color: var(--text-primary); box-shadow: var(--popover-shadow); overscroll-behavior: contain; }
 .slash-popover[hidden] { display: none; }
 .slash-sub-head { display: flex; align-items: center; gap: 6px; padding: 4px 6px 7px; margin-bottom: 4px; border-bottom: 1px solid var(--grid); }
 .slash-back-btn { display: inline-grid; place-items: center; width: 24px; height: 24px; border: 0; border-radius: 6px; background: transparent; color: var(--ink-2); cursor: pointer; }
@@ -991,13 +987,13 @@ button.session-switch-row[aria-checked="true"] { background: var(--handoff-soft)
 }
 
 /* ======================== WT-01：双模式工作区控件、并发软提醒与徽标 ======================== */
-.cockpit-ws-slot { display: inline-flex; align-items: center; gap: 6px; min-width: 0; }
-.cockpit-ws-seg { display: inline-flex; align-items: center; padding: 2px; border: 1px solid var(--grid-strong); border-radius: 999px; background: var(--panel); gap: 2px; }
-.cockpit-ws-btn { height: 22px; padding: 0 9px; border: 0; border-radius: 999px; background: transparent; color: var(--ink-2); font-size: 12px; font-weight: 500; cursor: pointer; transition: background-color 120ms var(--ease), color 120ms var(--ease); }
-.cockpit-ws-btn:hover:not(:disabled) { color: var(--ink); }
-.cockpit-ws-btn.is-active { background: var(--paper); color: var(--ink); font-weight: 600; box-shadow: 0 1px 2px var(--scrim); }
+.cockpit-ws-slot { display: inline-flex; align-items: center; gap: var(--space-2); min-width: 0; }
+.cockpit-ws-seg { display: inline-flex; align-items: center; padding: 2px; border: 1px solid var(--border); border-radius: var(--radius-md); background: var(--surface); gap: 2px; }
+.cockpit-ws-btn { height: 28px; padding: 0 var(--space-3); border: 0; border-radius: var(--radius-sm); background: transparent; color: var(--text-secondary); font-size: 14px; font-weight: 500; cursor: pointer; transition: background-color 120ms var(--ease), color 120ms var(--ease); }
+.cockpit-ws-btn:hover:not(:disabled) { color: var(--text-primary); }
+.cockpit-ws-btn.is-active { background: var(--canvas); color: var(--text-primary); font-weight: 600; box-shadow: var(--shadow); }
 .cockpit-ws-btn:disabled { opacity: 0.45; cursor: not-allowed; }
-.cockpit-ws-ref { height: 26px; max-width: 190px; padding: 0 8px; border: 1px solid var(--grid-strong); border-radius: 999px; background: var(--panel); color: var(--ink-2); font-family: var(--mono); font-size: 11.5px; cursor: pointer; }
+.cockpit-ws-ref { height: 32px; max-width: 196px; padding: 0 var(--space-3); border: 1px solid var(--border); border-radius: var(--radius-sm); background: var(--surface); color: var(--text-secondary); font-family: var(--mono); font-size: 14px; cursor: pointer; }
 .cockpit-ws-ref:hover:not(:disabled) { border-color: var(--ink-3); color: var(--ink); }
 .cockpit-local-concurrency-banner { display: flex; align-items: center; justify-content: space-between; gap: 10px; margin-bottom: 10px; padding: 8px 12px; border: 1px solid var(--grid-strong); border-radius: 10px; background: var(--panel); color: var(--ink-2); font-size: 12.5px; }
 .cockpit-local-concurrency-banner[hidden] { display: none; }

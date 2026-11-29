@@ -35,8 +35,7 @@ export const RECENT_DAYS = 7;
 export const LANE_LIMIT = 8;
 
 /**
- * 用中文衬线字体显示的文字：品牌、章节名与阶段名。
- * `pnpm desktop:fonts` 按它生成 Noto Serif SC 子集；改了这些文字要重新生成，测试会核对子集覆盖了它们。
+ * 大厅历史标题与阶段标签集合（视觉规范已统一为全局 Geist 字体，保留导出以兼容旧调用方）。
  */
 export const SERIF_TEXT = ['偃师', '进度', '等你处理', '总管', '设置', '任务详情', ...LANES.map(lane => lane.label)].join('');
 
