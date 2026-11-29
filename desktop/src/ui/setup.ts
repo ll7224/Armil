@@ -13,7 +13,7 @@ export interface SetupFeedback { message: string; error?: boolean; continueAgent
 const select = (value: string, current: string | undefined) => value === current ? ' selected' : '';
 const checked = (value: boolean) => value ? ' checked' : '';
 const field = (label: string, input: string, hint = '') => `<label class="input"><span>${esc(label)}</span>${input}${hint ? `<small class="setup-hint">${esc(hint)}</small>` : ''}</label>`;
-const text = (name: string, value = '', options = '') => `<input name="${name}" value="${esc(value)}" ${options}>`;
+const text = (name: string, value = '', options = '') => `<input name="${esc(name)}" value="${esc(value)}" ${options}>`;
 const permissionOptions = (current: string | undefined) => {
   const active = current ? coercePermissionMode(current as SetupAgent['permissionMode']) : 'auto';
   return permissionModes.map(mode => `<option value="${mode}"${select(mode, active)}>${permissionModeLabel[mode]}</option>`).join('');
@@ -167,7 +167,7 @@ function agentFields(existing: SetupAgent | undefined, data: SetupSnapshot, draf
   const ref = modern && a?.model ? { connectionId: connection.id, model: a.model } : undefined;
   return `<p class="setup-lead">选择角色、执行引擎和模型连接。</p>
     ${field('Agent ID', text('id', a?.id, `required pattern="[a-z0-9][a-z0-9-]*" ${existing ? 'readonly' : ''} placeholder="如 coder"`))}
-    ${field('角色预设', `<select name="rolePreset"><option value="">自定义 / 保持当前设置</option>${ROLE_PRESETS.map(p => `<option value="${p.id}">${p.role}</option>`).join('')}</select>`, '选择后可继续调整角色、能力和引擎。')}
+    ${field('角色预设', `<select name="rolePreset"><option value="">自定义 / 保持当前设置</option>${ROLE_PRESETS.map(p => `<option value="${esc(p.id)}">${esc(p.role)}</option>`).join('')}</select>`, '选择后可继续调整角色、能力和引擎。')}
     ${field('角色', text('role', role, 'required placeholder="如程序员"'))}
     ${field('能力', text('capabilities', capabilities, 'required placeholder="develop, test"'), '用逗号分隔，例如 classify、score、develop、test、report、product；协调员只填写 coordinate，使用独立连接和核心直连。')}
     ${field('执行引擎', `<select name="engine"><option value="direct"${select('direct', engine)}>核心直连</option><option value="claude-code"${select('claude-code', engine)}>Claude Code</option><option value="codex"${select('codex', engine)}>Codex</option><option value="gemini-cli"${select('gemini-cli', engine)}>Gemini CLI</option><option value="agy"${select('agy', engine)}>agy (ACP)</option></select>`)}
@@ -175,7 +175,7 @@ function agentFields(existing: SetupAgent | undefined, data: SetupSnapshot, draf
     <p class="setup-note" data-model-ref-status role="status"></p>
     <div data-legacy-model${modern || !a?.model || (!existing && a?.connectionId) ? ' hidden' : ''}>
     ${field('接口类型', `<select name="provider"><option value="anthropic"${select('anthropic', provider)}>Anthropic</option><option value="openai"${select('openai', provider)}>OpenAI</option><option value="google"${select('google', provider)}>Gemini</option></select>`)}
-    ${field('旧版连接', `<select name="connectionId"><option value="">沿用项目级上游</option>${data.connections.filter(c => c.enabledModels === undefined && c.id === existing?.connectionId).map(c => `<option value="${esc(c.id)}" data-provider="${c.provider}"${c.provider !== provider ? ' hidden disabled' : ''}${select(c.id, a?.connectionId)}>${esc(c.name ?? c.id)} · ${esc(c.provider)}${c.enabled === false ? '（已停用）' : ''}${c.keyConfigured ? '' : '（缺少 Key）'}</option>`).join('')}</select>`, '旧绑定可继续使用；新绑定请先升级供应商目录。')}
+    ${field('旧版连接', `<select name="connectionId"><option value="">沿用项目级上游</option>${data.connections.filter(c => c.enabledModels === undefined && c.id === existing?.connectionId).map(c => `<option value="${esc(c.id)}" data-provider="${esc(c.provider)}"${c.provider !== provider ? ' hidden disabled' : ''}${select(c.id, a?.connectionId)}>${esc(c.name ?? c.id)} · ${esc(c.provider)}${c.enabled === false ? '（已停用）' : ''}${c.keyConfigured ? '' : '（缺少 Key）'}</option>`).join('')}</select>`, '旧绑定可继续使用；新绑定请先升级供应商目录。')}
     ${field('模型', `${text('model', a?.model, 'list="setup-models" placeholder="输入价格表中的模型 ID"')}<datalist id="setup-models">${models.map(model => `<option value="${esc(model)}"></option>`).join('')}</datalist>`)}
     ${field('小模型（可选）', text('smallModel', a?.smallModel, 'list="setup-models"'), '仅 Claude Code 与 Gemini CLI 使用；留空沿用主模型。')}</div>
     <div data-catalog-small${modern && SMALL_MODEL_ENGINES.has(engine) ? '' : ' hidden'}>${field('小模型（可选）', `<select name="catalogSmallModel"><option value="">沿用主模型</option>${[...new Set([...(connection?.enabledModels ?? []), ...(a?.smallModel ? [a.smallModel] : [])])].map(model => `<option value="${esc(model)}"${select(model, a?.smallModel)}>${esc(model)}${!connection?.enabledModels?.includes(model) ? ' · 不可用' : ''}</option>`).join('')}</select>`, '仅 Claude Code 与 Gemini CLI 使用。')}</div>
@@ -213,13 +213,13 @@ function repositoryUrl(repository: SetupProject['repository']): string {
 function projectFields(p?: SetupProject): string {
   const repo = repositoryUrl(p?.repository ?? null);
   const gitlab = p?.repository?.platform === 'gitlab' ? p.repository : undefined;
-  const tokenState = p?.gitlabTokenConfigured ? `已配置（${p.gitlabTokenSource === 'managed' ? '偃师保存' : `环境变量 ${esc(gitlab?.tokenEnv ?? '')}`}），留空则沿用` : '尚未配置';
+  const tokenState = p?.gitlabTokenConfigured ? `已配置（${p.gitlabTokenSource === 'managed' ? '偃师保存' : `环境变量 ${gitlab?.tokenEnv ?? ''}`}），留空则沿用` : '尚未配置';
   return `<p class="setup-lead">接入已有仓库；模型用量按项目统计，不设费用上限。</p>
     ${field('项目 ID', text('id', p?.id, `required pattern="[a-z0-9][a-z0-9-]*" ${p ? 'readonly' : ''} placeholder="如 my-project"`))}
     ${field('名称', text('name', p?.name, 'required placeholder="项目名称"'))}
     ${field('仓库地址', text('repositoryUrl', repo, 'type="url" placeholder="https://github.com/owner/repo 或 https://gitlab.com/group/project"'), '可留空；交付需要仓库。github.com 为 GitHub（用 GitHub App），其他主机按 GitLab 处理（用项目访问令牌，可以带子组）。')}
     <div class="setup-gitlab" data-gitlab-fields${gitlab || isGitlabUrl(repo) ? '' : ' hidden'}>
-      ${field('GitLab 项目访问令牌', `<input type="password" name="gitlabToken" autocomplete="new-password" placeholder="${tokenState}">`, '在 GitLab 项目「设置 → 访问令牌」创建：角色 Maintainer，权限范围 api 与 write_repository。只保存在核心主机的受限文件里，不回显。')}
+      ${field('GitLab 项目访问令牌', `<input type="password" name="gitlabToken" autocomplete="new-password" placeholder="${esc(tokenState)}">`, '在 GitLab 项目「设置 → 访问令牌」创建：角色 Maintainer，权限范围 api 与 write_repository。只保存在核心主机的受限文件里，不回显。')}
       ${field('或：核心环境变量名（可选）', text('gitlabTokenEnv', gitlab && p?.gitlabTokenSource === 'environment' ? gitlab.tokenEnv : '', 'placeholder="核心主机上已设置令牌时填写"'))}
       ${field('令牌到期日（可选）', text('gitlabTokenExpiresAt', gitlab?.tokenExpiresAt, 'type="date"'), '能从 GitLab 读到时自动使用；读不到时按这里的日期在到期前 30 天、7 天提醒。')}
       <details class="setup-advanced"${gitlab?.apiBaseUrl || gitlab?.caFile ? ' open' : ''}><summary>自建实例（可选）</summary><div class="setup-extra">
@@ -231,6 +231,10 @@ function projectFields(p?: SetupProject): string {
     <p class="setup-note">检查为可选操作，不阻止保存；请在启用交付前确认访问权限。GitLab 会核对令牌角色、权限范围、目标分支并显示到期日。</p>
     ${field('核心主机上的仓库路径（可选）', text('workspaceDir', p?.workspaceDir, 'placeholder="留空则由核心自动克隆"'), '留空时核心用仓库凭证把上面的仓库克隆到数据目录，每次执行前拉取最新代码；填写则使用运行核心的机器上已有的本地仓库。')}
     ${field('目标分支', text('baseBranch', p?.repository?.baseBranch ?? 'main', 'required'))}
+    <details class="setup-advanced"${p?.worktree?.setupCommand || p?.worktree?.cleanupCommand ? ' open' : ''}><summary>Worktree 生命周期钩子（可选）</summary><div class="setup-extra">
+      ${field('Worktree 准备命令（setupCommand）', text('worktreeSetupCommand', p?.worktree?.setupCommand, 'maxlength="2000" placeholder="例如：cp $AGENT_OS_PROJECT_DIR/.env .env"'), '新建或原路径恢复 Worktree 后在工作区目录执行（默认超时 120s）；留空则完全不执行任何命令，也不隐式复制 .env。可用环境变量：AGENT_OS_WORKTREE、AGENT_OS_PROJECT_DIR、AGENT_OS_WORK_ITEM_ID。')}
+      ${field('Worktree 清理命令（cleanupCommand）', text('worktreeCleanupCommand', p?.worktree?.cleanupCommand, 'maxlength="2000" placeholder="例如：./scripts/stop-dev.sh"'), '归档卸载或删除 Worktree 目录前执行（默认超时 60s）；执行失败会在会话顶部显示错误，不静默吞错。')}
+    </div></details>
     <label class="setup-check"><input type="checkbox" name="issuesEnabled"${checked(p?.issuesEnabled ?? false)}> 定期收录 Issue（目前只支持 GitHub）</label>
     <p class="setup-note">启用后沿用影子模式默认规则，实际收录从核心重启后开始。</p>`;
 }

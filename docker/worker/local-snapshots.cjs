@@ -3,8 +3,24 @@ const { execFileSync } = require('node:child_process');
 const { randomUUID } = require('node:crypto');
 const fs = require('node:fs');
 const path = require('node:path');
+const GIT_ENV_STRIP = [
+  'GIT_DIR',
+  'GIT_WORK_TREE',
+  'GIT_COMMON_DIR',
+  'GIT_INDEX_FILE',
+  'GIT_OBJECT_DIRECTORY',
+  'GIT_ALTERNATE_OBJECT_DIRECTORIES',
+  'GIT_NAMESPACE',
+  'GIT_PREFIX',
+  'GIT_SUPER_PREFIX',
+];
+function cleanEnv(extra = {}) {
+  const env = { ...process.env };
+  for (const key of GIT_ENV_STRIP) delete env[key];
+  return { ...env, GIT_OPTIONAL_LOCKS: '0', ...extra };
+}
 const run = (cwd, args, env = {}, input) => execFileSync('git', ['-C', cwd, '--literal-pathspecs', ...args], {
-  encoding: 'utf8', env: { ...process.env, ...env }, input, stdio: [input === undefined ? 'ignore' : 'pipe', 'pipe', 'pipe'], maxBuffer: 32 * 1024 * 1024,
+  encoding: 'utf8', env: cleanEnv(env), input, stdio: [input === undefined ? 'ignore' : 'pipe', 'pipe', 'pipe'], maxBuffer: 32 * 1024 * 1024,
 });
 const fileAt = dir => path.join(dir, 'round-snapshots.json');
 function readLedger(dir) {
@@ -26,7 +42,7 @@ function captureTree(worktree, dir, ref) {
     // first commit. Include its working contents without touching that index.
     const ignoredTracked = run(worktree, ['ls-files', '--cached', '--ignored', '--exclude-standard', '-z']).split('\0').filter(name => {
       if (!name) return false;
-      try { fs.lstatSync(path.join(worktree, name)); return true; } catch (error) { if (error.code === 'ENOENT') return false; throw error; }
+      try { fs.lstatSync(path.join(worktree, name)); return true; } catch (error) { if (error.code === 'ENOENT' || error.code === 'ENOTDIR') return false; throw error; }
     });
     if (ignoredTracked.length) run(worktree, ['add', '-f', '--pathspec-from-file=-', '--pathspec-file-nul'], env, `${ignoredTracked.join('\0')}\0`);
     const tree = run(worktree, ['write-tree'], env).trim();
@@ -45,17 +61,44 @@ function diffFiles(worktree, base, tree) {
   return files;
 }
 function refFor(dir, name) { return `refs/agent-os/snapshots/${path.basename(dir)}/${name}`; }
-function initialize(dir, worktree, base) {
+function initialize(dir, worktree, base, options = {}) {
   const previous = readLedger(dir);
   if (previous) return previous;
-  const snapshot = captureTree(worktree, dir, refFor(dir, 'initial'));
-  const ledger = { version: 1, initialTree: snapshot.tree, base: base ?? snapshot.head, rounds: [] };
-  saveLedger(dir, ledger); return ledger;
+  if (options.isGitRepo === false) {
+    const ledger = { version: 1, nonGit: true, rounds: [] };
+    saveLedger(dir, ledger); return ledger;
+  }
+  try {
+    const snapshot = captureTree(worktree, dir, refFor(dir, 'initial'));
+    const ledger = { version: 1, initialTree: snapshot.tree, base: base ?? snapshot.head, rounds: [] };
+    saveLedger(dir, ledger); return ledger;
+  } catch (error) {
+    // 仅在确认目录不是有效 Git 仓库或尚未产生任何提交（unborn HEAD）时降级为纯计时账本
+    if (!base) {
+      let hasHeadCommit = false;
+      try {
+        run(worktree, ['rev-parse', '--verify', '--quiet', 'HEAD^{commit}']);
+        hasHeadCommit = true;
+      } catch {
+        hasHeadCommit = false;
+      }
+      if (!hasHeadCommit) {
+        const ledger = { version: 1, nonGit: true, rounds: [] };
+        saveLedger(dir, ledger); return ledger;
+      }
+    }
+    throw error;
+  }
 }
 function recordRound(dir, worktree, key, offset) {
   const ledger = readLedger(dir);
   if (!ledger) throw new Error('本轮开始前没有记录基线，不能重建历史快照');
   if (ledger.rounds.some(round => round.key === key)) return;
+  if (ledger.nonGit) {
+    ledger.rounds.push({ key, offset, at: new Date().toISOString(), files: [] });
+    saveLedger(dir, ledger);
+    return;
+  }
   const base = ledger.rounds.at(-1)?.tree ?? (ledger.rounds.length ? undefined : ledger.initialTree);
   let snapshot;
   try {

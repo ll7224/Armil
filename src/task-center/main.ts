@@ -224,9 +224,20 @@ const intake = new IssueIntake({
   modelAccess: { registry: modelAccess, anthropicBaseUrl: `${proxyOrigin}/anthropic`, openaiBaseUrl: `${proxyOrigin}/openai/v1` },
   onError: (projectId, error) => console.error(`[task-center] 项目 ${projectId} 的 Issue 收录失败`, error),
 });
-/** 清理与保留：关闭停止任务的 PR、按期删除分支与 worktree、压缩日志、每日数据库快照 */
+/** 清理与保留：关闭停止任务的 PR、按期删除分支与 worktree、压缩日志、每日数据库快照、驾驶舱 Worktree LRU 与 Ref 分级回收 */
 const retention = new RetentionService({
   store, workspaces, codeHost, projects: config.projects, retention: config.retention, dataDir: config.dataDir,
+  ...(localCli instanceof LocalStageExecutor ? {
+    cockpitWorktrees: {
+      executor: localCli,
+      defaults: {
+        autoCleanup: config.local.worktreeAutoCleanup,
+        maxRetained: config.local.worktreeMaxRetained,
+      },
+      runExclusive: (workItemId, stageId, stopActive, reason, work) =>
+        scheduler.runExclusiveSessionAction(workItemId, stageId, stopActive, reason, work),
+    },
+  } : {}),
   onError: error => console.error('[task-center] 清理失败', error),
 });
 /**
@@ -272,6 +283,11 @@ const server = createTaskCenterServer({
     executor: localCli,
     projectId: config.local.projectId ?? config.projects[0].id,
     agents: config.agents.filter(agent => (agent.engine === 'claude-code' || agent.engine === 'agy' || agent.engine === 'codex') && agents.eligible('develop', config.local.projectId ?? config.projects[0].id).some(candidate => candidate.id === agent.id)),
+    dataDir: config.dataDir,
+    worktreeDefaults: {
+      autoCleanup: config.local.worktreeAutoCleanup,
+      maxRetained: config.local.worktreeMaxRetained,
+    },
     ...(modelCatalog ? { modelCatalog } : {}),
     ...(skillCatalog ? { skillCatalog } : {}),
   } } : {}),
@@ -392,7 +408,7 @@ async function shutdown(signal: string): Promise<void> {
   intake.stop();
   modelCatalog?.stop();
   skillCatalog?.stop();
-  retention.stop();
+  await retention.stop();
   notifier?.stop();
   gitlabTokenAlerts.stop();
   stopInbound?.();

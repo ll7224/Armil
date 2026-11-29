@@ -1375,6 +1375,15 @@ export const MIGRATIONS: ReadonlyArray<{ version: number; sql: string }> = [
   { version: 54, sql: `ALTER TABLE work_items ADD COLUMN deleted_at TEXT;` },
   // v55：驾驶舱会话启动时显式引用的 Skill（JSON 数组，含 name/path/displayName/scope）
   { version: 55, sql: `ALTER TABLE work_items ADD COLUMN skills TEXT;` },
+  // v56：本机驾驶舱会话工作区模式（local / worktree）、可选基准分支与工作区防淘汰锁定（WT-01）
+  {
+    version: 56,
+    sql: `
+      ALTER TABLE work_items ADD COLUMN workspace_mode TEXT;
+      ALTER TABLE work_items ADD COLUMN workspace_base_ref TEXT;
+      ALTER TABLE work_items ADD COLUMN worktree_pinned INTEGER NOT NULL DEFAULT 0;
+    `,
+  },
 ];
 
 /** 当前代码期望的结构版本 */

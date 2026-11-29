@@ -1,4 +1,4 @@
-import type { PermissionMode, StageApproval, StageTask, UnifiedPermissionMode, WorkItem } from './types.js';
+import type { PermissionMode, StageApproval, StageTask, UnifiedPermissionMode, WorkItem, WorkspaceMode } from './types.js';
 import { isImagePath, stepFilePaths } from './links.js';
 
 export type SessionState = 'running' | 'question' | 'review' | 'waiting' | 'interrupted' | 'elsewhere' | 'accepted';
@@ -215,9 +215,45 @@ export interface SessionContextUsageDisplay {
   high: boolean;
 }
 export interface SessionHistoryMeta { totalRounds: number; hasEarlier: boolean; nextBeforeRound?: number }
+export type WorktreeChangeKind = 'clean' | 'merged' | 'dirty' | 'unmerged';
+export interface WorktreeChangeStatus {
+  kind: WorktreeChangeKind;
+  dirtyFiles: number;
+  unmergedCommits: number;
+  applied?: boolean;
+}
+export interface SessionWorkspace {
+  mode: WorkspaceMode;
+  isGitRepo: boolean;
+  state?: 'mounted' | 'unloaded';
+  branch?: string;
+  userBranch?: string;
+  baseRef?: string;
+  pinned?: boolean;
+  unloadedAt?: string;
+  unloadReason?: 'archive' | 'accept' | 'lru' | 'manual';
+  hasArchivedSnapshot?: boolean;
+  archiveDirty?: boolean;
+  archiveUnmergedCommits?: number;
+  appliedAt?: string;
+  appliedToHead?: string;
+  changeStatus?: WorktreeChangeStatus;
+  hookError?: string;
+}
+export interface CockpitProject {
+  id: string;
+  name: string;
+  isGitRepo?: boolean;
+  currentBranch?: string;
+  headSha?: string;
+  branches?: string[];
+  activeLocalCount?: number;
+  worktreeCount?: number;
+  legacyCleanupCount?: number;
+}
 export interface Session {
   stageId: string; attempt: number; state: SessionState; rounds: SessionRound[]; systemEvents?: SessionSystemEvent[]; pendingInputs: SessionInput[];
-  sessionId?: string; worktree?: string; branch?: string; waitingSince?: string; lastActivityAt?: string; permissionMode: PermissionMode; canAccept: boolean; approvals: StageApproval[];
+  sessionId?: string; worktree?: string; branch?: string; workspace?: SessionWorkspace; waitingSince?: string; lastActivityAt?: string; permissionMode: PermissionMode; canAccept: boolean; approvals: StageApproval[];
   model?: SessionModelState;
   effort?: SessionEffortState;
   contextUsage?: SessionContextUsage;
@@ -233,10 +269,102 @@ export interface Session {
   pendingSwitch?: { requestId: string; agentId: string; fromAgentId?: string; note?: string; requestedAt: string; blocked?: string };
 }
 export interface CockpitItem { workItem: WorkItem; stage: StageTask; session: Session }
-export interface SessionArchiveResult { workItem: WorkItem; changed: boolean }
+export interface SessionArchiveResult {
+  workItem: WorkItem;
+  changed: boolean;
+  worktreeUnloaded?: boolean;
+  snapshotSaved?: boolean;
+  worktreeSkippedReason?: string;
+}
+export interface SessionWorktreeUnloadResult {
+  unloaded: boolean;
+  alreadyUnloaded?: boolean;
+  snapshotSaved: boolean;
+  archiveRef?: string;
+  branchRemoved: boolean;
+  skippedReason?: string;
+  hookError?: string;
+}
+export interface SessionWorktreeRehydrateResult {
+  rehydrated: boolean;
+  alreadyMounted?: boolean;
+  worktree: string;
+  branch?: string;
+  restoredDirty?: boolean;
+  hookError?: string;
+}
+export interface SessionWorktreePinResult {
+  workItem: WorkItem;
+  pinned: boolean;
+  changed: boolean;
+}
+export interface SessionWorktreeApplyResult {
+  applied: boolean;
+  conflict?: boolean;
+  files: string[];
+  appliedAt?: string;
+  appliedToHead?: string;
+  usedThreeWay?: boolean;
+  reason?: string;
+  message?: string;
+  error?: string;
+}
+export interface SessionWorktreeBranchResult {
+  created: boolean;
+  branch: string;
+  commit: string;
+  wipCommitCreated: boolean;
+}
+export interface SessionWorktreeDiscardSnapshotResult {
+  discarded: boolean;
+  ref?: string;
+}
+export interface WorktreeSettings {
+  autoCleanup: boolean;
+  maxRetained: number;
+  worktreeDir: string;
+  mountedCount: number;
+  evicted?: string[];
+}
+export type WorktreeInventoryKind = 'active' | 'legacy_flat' | 'orphan' | 'legacy_branch';
+export interface WorktreeInventoryItem {
+  id: string;
+  kind: WorktreeInventoryKind;
+  projectId?: string;
+  projectName?: string;
+  workItemId?: string;
+  title?: string;
+  path?: string;
+  branch?: string;
+  userBranch?: string;
+  changeStatus: WorktreeChangeStatus;
+  sizeBytes?: number;
+  pinned?: boolean;
+  liveProcess?: boolean;
+  externalProcess?: boolean;
+  safeDefault: boolean;
+  reason?: string;
+}
+export interface WorktreeInventoryResponse {
+  settings: WorktreeSettings;
+  items: WorktreeInventoryItem[];
+}
+export interface WorktreeCleanupTarget {
+  kind: WorktreeInventoryKind;
+  projectId?: string;
+  path?: string;
+  branch?: string;
+  workItemId?: string;
+}
+export interface WorktreeCleanupResult {
+  cleaned: Array<WorktreeCleanupTarget & { freedBytes: number }>;
+  skipped: Array<WorktreeCleanupTarget & { reason: string }>;
+  freedBytes: number;
+}
 export interface SessionDeletePreview {
   workItemId: string;
   title: string;
+  workspaceMode?: WorkspaceMode;
   running: boolean;
   liveProcess: boolean;
   elsewhere: boolean;
@@ -244,7 +372,7 @@ export interface SessionDeletePreview {
   childHandoffs: number;
   worktree?: {
     path: string;
-    branch: string;
+    branch?: string;
     exists: boolean;
     branchExists: boolean;
     dirty: boolean;
@@ -253,6 +381,13 @@ export interface SessionDeletePreview {
     hasChanges: boolean;
     defaultRemove: boolean;
     reason?: string;
+  };
+  archivedSnapshot?: {
+    ref: string;
+    dirty: boolean;
+    dirtyFiles: number;
+    unmergedCommits: number;
+    hasChanges: boolean;
   };
 }
 export interface SessionDeleteResult {
@@ -264,7 +399,7 @@ export interface SessionDeleteResult {
 export type InterventionCategory = 'called' | 'proactive' | 'acceptance' | 'handoff' | 'escape';
 export interface InterventionCounts { called: number; proactive: number; acceptance: number; handoff: number; escape: number }
 export interface CockpitSnapshot {
-  available: boolean; reason?: string; project?: { id: string; name: string };
+  available: boolean; reason?: string; project?: CockpitProject;
   agents: CockpitAgent[]; items: CockpitItem[];
   todayInterventions: InterventionCounts;
   engines?: CockpitEngineStatus[];
@@ -282,7 +417,7 @@ export interface InterventionSummary {
 }
 export interface LocalDiffFile { status: string; path: string; additions: number; deletions: number; binary?: boolean }
 export interface LocalRoundDiffSummary { attempt: number; round: number; base: string; head: string; tree?: string; files: LocalDiffFile[]; recordedAt: string; error?: string }
-export interface LocalRoundDiff extends LocalRoundDiffSummary { scope: 'round' | 'total'; stat: string; patch: string; truncated?: boolean; selectedFile?: string }
+export interface LocalRoundDiff extends LocalRoundDiffSummary { scope: 'round' | 'total'; stat: string; patch: string; truncated?: boolean; selectedFile?: string; fromArchive?: boolean }
 /** 会话 worktree 里的一个文件或目录（`GET /api/v1/stages/<id>/files`）；`path` 相对 worktree 根，根目录为 `.` */
 export type WorktreeFile =
   | { kind: 'directory'; path: string; entries: Array<{ name: string; type: 'file' | 'directory' | 'other'; size?: number }>; truncated?: true }
@@ -464,6 +599,75 @@ export function shortModelLabel(options: readonly SessionModelOption[], selected
 
 export function isArchivedSession(item: CockpitItem): boolean {
   return Boolean(item.workItem.archivedAt) || item.session.state === 'accepted';
+}
+/** 解析会话实际工作区模式：会话视图优先，其次工作项记录，旧数据缺省回退 worktree */
+export function effectiveSessionWorkspaceMode(item: Pick<CockpitItem, 'workItem' | 'session'>): WorkspaceMode {
+  return item.session.workspace?.mode ?? item.workItem.workspaceMode ?? 'worktree';
+}
+
+export function isWorktreeUnloaded(item: Pick<CockpitItem, 'workItem' | 'session'>): boolean {
+  return effectiveSessionWorkspaceMode(item) === 'worktree' && item.session.workspace?.state === 'unloaded';
+}
+
+export function isWorktreePinned(item: Pick<CockpitItem, 'workItem' | 'session'>): boolean {
+  return effectiveSessionWorkspaceMode(item) === 'worktree' && Boolean(item.session.workspace?.pinned ?? item.workItem.worktreePinned);
+}
+
+/** 格式化 Worktree 四态改动徽标文案与提示（WT-03） */
+export function formatWorktreeChangeStatus(
+  status: WorktreeChangeStatus | undefined,
+): { label: string; title: string; tone: WorktreeChangeKind } | undefined {
+  if (!status) return undefined;
+  switch (status.kind) {
+    case 'clean':
+      return { label: '零改动', title: '当前没有未提交改动或未合并提交', tone: 'clean' };
+    case 'merged':
+      return {
+        label: status.applied ? '已应用' : '已合入',
+        title: status.applied ? '最新改动已成功应用回主仓库工作区' : '所有提交已合入主仓库',
+        tone: 'merged',
+      };
+    case 'dirty': {
+      const extra = status.unmergedCommits > 0 ? `，另有 ${status.unmergedCommits} 个未合并提交` : '';
+      return {
+        label: `有未提交改动 (${status.dirtyFiles})`,
+        title: `存在 ${status.dirtyFiles} 个未提交改动文件${extra}`,
+        tone: 'dirty',
+      };
+    }
+    case 'unmerged':
+      return {
+        label: `有 ${status.unmergedCommits} 个未合并提交`,
+        title: `工作区干净，存在 ${status.unmergedCommits} 个尚未合入主仓库的提交`,
+        tone: 'unmerged',
+      };
+  }
+}
+
+/** 为「创建分支」弹窗生成可读默认分支名（`agent-os/<slug>-<shortId>` 或 `agent-os/<shortId>`） */
+export function suggestWorktreeBranchName(title: string, workItemId: string): string {
+  const shortId = workItemId.slice(0, 6).toLowerCase();
+  const slug = title
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, '-')
+    .replace(/^-+|-+$/g, '')
+    .slice(0, 36)
+    .replace(/-+$/, '');
+  return slug ? `agent-os/${slug}-${shortId}` : `agent-os/${shortId}`;
+}
+/** 统计某项目当前未归档、运行/认领中的 Local 会话数（用于并发软提醒） */
+export function countActiveLocalSessions(items: readonly CockpitItem[], projectId?: string): number {
+  return items.filter(item =>
+    (!projectId || item.workItem.projectId === projectId)
+    && !isArchivedSession(item)
+    && effectiveSessionWorkspaceMode(item) === 'local'
+    && (item.stage.status === 'claimed' || item.stage.status === 'ready'),
+  ).length;
+}
+/** 结合项目是否 Git 仓库与上次记忆，决定新建会话默认工作区模式（非 Git 目录锁定 local，默认 local） */
+export function resolveDefaultWorkspaceMode(project: CockpitProject | undefined, remembered?: WorkspaceMode): WorkspaceMode {
+  if (project?.isGitRepo === false) return 'local';
+  return remembered === 'worktree' ? 'worktree' : 'local';
 }
 export type SessionStatusDot = 'running' | 'done' | 'error' | 'elsewhere' | null;
 export function sessionStatusDot(item: CockpitItem): SessionStatusDot {

@@ -181,7 +181,7 @@ test('a switch is refused up front while the worktree is in the middle of a reba
   git(worktree, 'rebase', '--abort');
   assert.equal((await h.switchTo({ agentId: 'codex' })).status, 202);
   await h.settled(2, 'codex');
-  assert.equal(h.session().branch, `agent-os/${h.item.id}`);
+  assert.equal(h.session().worktree, worktree, 'the switch keeps the same worktree');
 });
 
 test('a queued switch waits with the reason shown when the round leaves an unfinished rebase, then switches once it is resolved', async t => {

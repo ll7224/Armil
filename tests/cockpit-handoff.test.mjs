@@ -86,7 +86,9 @@ test('handoff starts a different agent from the full frozen tree, includes conte
   const targetStage = () => h.store.listStageTasks(target.id)[0];
   await until(() => h.local.session(targetStage()).canAccept);
   const transferred = h.local.session(targetStage());
-  assert.notEqual(transferred.worktree, worktree); assert.notEqual(transferred.branch, original.branch);
+  assert.notEqual(transferred.worktree, worktree);
+  assert.equal(transferred.branch, undefined, 'Detached HEAD worktree does not create a local branch');
+  assert.equal(git(transferred.worktree, 'branch', '--show-current'), '');
   assert.notEqual(transferred.sessionId, original.sessionId);
   assert.equal(readFileSync(join(transferred.worktree, 'README.md'), 'utf8'), 'working\n');
   assert.equal(readFileSync(join(transferred.worktree, 'untracked.txt'), 'utf8'), 'uncommitted result\n');

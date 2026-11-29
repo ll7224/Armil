@@ -31,6 +31,7 @@ export const SetupSnapshotSchema = z.object({
   projects: z.array(z.object({ id: z.string(), name: z.string(), workspaceDir: z.string(),
     repository: z.object({ owner: z.string(), repo: z.string(), baseBranch: z.string(), platform: z.enum(['github', 'gitlab']).optional(), host: z.string().optional() }).passthrough().nullable(),
     issuesEnabled: z.boolean(),
+    worktree: z.object({ setupCommand: z.string().optional(), cleanupCommand: z.string().optional() }).optional(),
     gitlabTokenConfigured: z.boolean().optional().describe('GitLab 项目令牌是否已配置（不回显值）'),
     gitlabTokenSource: z.enum(['managed', 'environment']).optional() })),
   pricing: z.array(z.object({ provider: z.string(), model: z.string(), inputPerMTok: z.number(), outputPerMTok: z.number() }).passthrough()),
@@ -81,6 +82,32 @@ export const SessionSystemEventSchema = z.object({
   detail: z.string().optional(),
 }).meta({ id: 'SessionSystemEvent' });
 
+export const SessionWorkspaceModeSchema = z.enum(['local', 'worktree']);
+export const WorktreeChangeStatusSchema = z.object({
+  kind: z.enum(['clean', 'merged', 'dirty', 'unmerged']),
+  dirtyFiles: z.number().int().nonnegative(),
+  unmergedCommits: z.number().int().nonnegative(),
+  applied: z.boolean().optional(),
+}).meta({ id: 'WorktreeChangeStatus' });
+export const SessionWorkspaceSchema = z.object({
+  mode: SessionWorkspaceModeSchema,
+  isGitRepo: z.boolean().default(true),
+  state: z.enum(['mounted', 'unloaded']).optional(),
+  branch: z.string().optional(),
+  userBranch: z.string().optional(),
+  baseRef: z.string().optional(),
+  pinned: z.boolean().optional(),
+  unloadedAt: z.string().optional(),
+  unloadReason: z.enum(['archive', 'accept', 'lru', 'manual']).optional(),
+  hasArchivedSnapshot: z.boolean().optional(),
+  archiveDirty: z.boolean().optional(),
+  archiveUnmergedCommits: z.number().int().nonnegative().optional(),
+  appliedAt: z.string().optional(),
+  appliedToHead: z.string().optional(),
+  changeStatus: WorktreeChangeStatusSchema.optional(),
+  hookError: z.string().optional(),
+}).meta({ id: 'SessionWorkspace' });
+
 /** 手动发布工作项的请求体；不指定 template 时先由分类 Agent 判断类型与清晰度，再由核心确定模板 */
 export const NewWorkItemSchema = z.object({
   projectId: z.string().min(1),
@@ -99,11 +126,14 @@ export const NewWorkItemSchema = z.object({
     .describe('绑定一台远端机器（必须存在、未吊销且允许该项目）：研发等 CLI 阶段只在它上面执行，它离线时任务等待'),
   attachments: z.array(AttachmentIdSchema).max(10).optional().describe('驾驶舱会话开始时带的附件（先经 POST /api/v1/attachments 上传）；只适用于 session 模板'),
   skills: z.array(RequestedSkillSchema).max(20).optional().describe('驾驶舱会话开始时显式调用的 Skill（仅 session 模板可用）'),
+  workspaceMode: SessionWorkspaceModeSchema.optional().describe('本机驾驶舱会话工作区模式：local（默认）直接在本地项目目录运行，worktree 在独立托管目录运行'),
+  workspaceBaseRef: z.string().trim().min(1).max(200).optional().describe('新建 Worktree 会话时可选指定的起始基准分支或提交；缺省取主仓库当前 HEAD'),
 }).meta({ id: 'NewWorkItem' });
 
 /** 工作项（不含阶段） */
 export const SessionHandoffSourceSchema = z.object({ requestId: z.string(), workItemId: z.string(), stageId: z.string(), attempt: z.number().int(), round: z.number().int(),
-  controlVersion: z.number().int(), agentId: z.string().optional(), tree: z.string(), commit: z.string(), instruction: z.string() }).meta({ id: 'SessionHandoffSource' });
+  controlVersion: z.number().int(), agentId: z.string().optional(), tree: z.string(), commit: z.string(), instruction: z.string(),
+  workspaceMode: z.enum(['worktree']).optional(), includeLocalDirty: z.boolean().optional() }).meta({ id: 'SessionHandoffSource' });
 export const WorkItemSchema = z.object({
   inputRevision: z.number().int().default(1), controlVersion: z.number().int().default(1),
   id: z.string(),
@@ -134,6 +164,9 @@ export const WorkItemSchema = z.object({
   permissionMode: z.enum(COCKPIT_PERMISSION_MODES).optional().describe('本机驾驶舱会话使用的权限模式'),
   model: z.string().optional().describe('本机驾驶舱会话创建时指定的初始模型'),
   effort: z.string().optional().describe('本机驾驶舱会话创建时指定的初始思考强度'),
+  workspaceMode: SessionWorkspaceModeSchema.optional().describe('本机驾驶舱会话工作区模式（local / worktree）；历史空值视为 worktree'),
+  workspaceBaseRef: z.string().optional().describe('新建 Worktree 会话时指定的起始基准分支或提交'),
+  worktreePinned: z.boolean().optional().describe('是否锁定托管 Worktree，豁免后台上限自动清理'),
   source: z.object({
     kind: z.literal('issue'),
     candidateId: z.string(),
@@ -885,7 +918,15 @@ export const SessionSwitchSchema = z.object({ requestId: z.string().uuid(), agen
   attachments: z.array(z.string().min(1).max(128)).max(10).optional() }).strict().meta({ id: 'SessionSwitch' });
 export const SessionSwitchResultSchema = z.object({ accepted: z.boolean(), pending: z.boolean() }).meta({ id: 'SessionSwitchResult' });
 export const SessionSwitchCancelSchema = z.object({ cancelled: z.boolean() }).meta({ id: 'SessionSwitchCancel' });
-export const SessionHandoffSchema = z.object({ requestId: z.string().uuid(), agentId: z.string().min(1).max(64), round: z.number().int().min(1), note: z.string().trim().max(8000).optional() }).strict().meta({ id: 'SessionHandoff' });
+export const SessionHandoffSchema = z.object({
+  requestId: z.string().uuid(),
+  agentId: z.string().min(1).max(64),
+  round: z.number().int().min(1),
+  note: z.string().trim().max(8000).optional(),
+  workspaceMode: z.literal('worktree').optional().describe('Local 会话转出到同项目独立 Worktree 时传入 worktree'),
+  includeLocalDirty: z.boolean().optional().describe('Local → Worktree 转出时是否一并带入主仓库当前未提交改动；缺省 false（基于干净 HEAD）'),
+  allowSameAgent: z.boolean().optional().describe('仅 Local → Worktree 转出时可设为 true 以沿用同一 Agent'),
+}).strict().meta({ id: 'SessionHandoff' });
 export const SessionHandoffResponseSchema = z.object({ created: z.boolean(), workItem: WorkItemDetailSchema }).meta({ id: 'SessionHandoffResponse' });
 export const InterventionSchema = z.object({
   id: z.number().int(), sourceKey: z.string(), projectId: z.string(), workItemId: z.string(), stageId: z.string().optional(), attempt: z.number().int().optional(),
@@ -904,7 +945,7 @@ export const InterventionSummarySchema = z.object({
 }).meta({ id: 'InterventionSummary' });
 export const LocalDiffFileSchema = z.object({ status: z.string(), path: z.string(), additions: z.number().int(), deletions: z.number().int(), binary: z.boolean().optional() }).meta({ id: 'LocalDiffFile' });
 const LocalRoundDiffSummarySchema = z.object({ attempt: z.number().int(), round: z.number().int(), base: z.string(), head: z.string(), tree: z.string().optional(), files: z.array(LocalDiffFileSchema), recordedAt: z.string(), error: z.string().optional() });
-export const LocalRoundDiffSchema = LocalRoundDiffSummarySchema.extend({ scope: z.enum(['round', 'total']), stat: z.string(), patch: z.string(), truncated: z.boolean().optional(), selectedFile: z.string().optional() }).meta({ id: 'LocalRoundDiff' });
+export const LocalRoundDiffSchema = LocalRoundDiffSummarySchema.extend({ scope: z.enum(['round', 'total']), stat: z.string(), patch: z.string(), truncated: z.boolean().optional(), selectedFile: z.string().optional(), fromArchive: z.boolean().optional() }).meta({ id: 'LocalRoundDiff' });
 export const LocalDiffResponseSchema = z.object({ rounds: z.array(LocalRoundDiffSummarySchema), current: LocalRoundDiffSchema.optional(), reason: z.string().optional() }).meta({ id: 'LocalDiffResponse' });
 /** 会话 worktree 的只读文件浏览（偃师点回复里的文件路径 / 图片时） */
 export const WorktreeFileSchema = z.discriminatedUnion('kind', [
@@ -931,7 +972,7 @@ export const SessionContextUsageSchema = z.object({
 }).meta({ id: 'SessionContextUsage' });
 export const SessionSchema = z.object({
   stageId: z.string(), attempt: z.number().int(), state: z.enum(['running', 'question', 'review', 'waiting', 'interrupted', 'elsewhere', 'accepted']),
-  sessionId: z.string().optional(), worktree: z.string().optional(), branch: z.string().optional(), waitingSince: z.string().optional(),
+  sessionId: z.string().optional(), worktree: z.string().optional(), branch: z.string().optional(), workspace: SessionWorkspaceSchema.optional(), waitingSince: z.string().optional(),
   lastActivityAt: z.string().optional().describe('运行中会话最近一次收到 CLI 输出、事件或输入的时间戳，供驾驶舱识别长时间静默'),
   permissionMode: z.enum(COCKPIT_PERMISSION_MODES), canAccept: z.boolean(),
   model: SessionModelStateSchema.optional(),
@@ -957,8 +998,19 @@ export const SessionSchema = z.object({
   rounds: z.array(SessionRoundSchema),
   systemEvents: z.array(SessionSystemEventSchema).optional(),
 }).meta({ id: 'Session' });
+export const CockpitProjectSchema = z.object({
+  id: z.string(),
+  name: z.string(),
+  isGitRepo: z.boolean().optional(),
+  currentBranch: z.string().optional(),
+  headSha: z.string().optional(),
+  branches: z.array(z.string()).optional(),
+  activeLocalCount: z.number().int().nonnegative().optional(),
+  worktreeCount: z.number().int().nonnegative().optional(),
+  legacyCleanupCount: z.number().int().nonnegative().optional(),
+});
 export const CockpitSchema = z.object({
-  available: z.boolean(), reason: z.string().optional(), project: z.object({ id: z.string(), name: z.string() }).optional(),
+  available: z.boolean(), reason: z.string().optional(), project: CockpitProjectSchema.optional(),
   agents: z.array(z.object({
     id: z.string(), name: z.string(), engine: z.string(),
     permissionMode: z.enum(COCKPIT_PERMISSION_MODES).optional(),
@@ -1094,12 +1146,150 @@ export const SessionArchiveSchema = z.object({
 export const SessionArchiveResultSchema = z.object({
   workItem: WorkItemSchema,
   changed: z.boolean(),
+  worktreeUnloaded: z.boolean().optional(),
+  snapshotSaved: z.boolean().optional(),
+  worktreeSkippedReason: z.string().optional(),
+  hookError: z.string().optional(),
 }).meta({ id: 'SessionArchiveResult' });
 
-/** 删除驾驶舱会话前的预检信息（运行状态、外部终端、worktree 脏改动与未合并提交） */
+export const SessionWorktreeUnloadResultSchema = z.object({
+  unloaded: z.boolean(),
+  alreadyUnloaded: z.boolean().optional(),
+  snapshotSaved: z.boolean(),
+  archiveRef: z.string().optional(),
+  branchRemoved: z.boolean(),
+  skippedReason: z.string().optional(),
+  hookError: z.string().optional(),
+}).meta({ id: 'SessionWorktreeUnloadResult' });
+
+export const SessionWorktreeRehydrateResultSchema = z.object({
+  rehydrated: z.boolean(),
+  alreadyMounted: z.boolean().optional(),
+  worktree: z.string(),
+  branch: z.string().optional(),
+  restoredDirty: z.boolean().optional(),
+  archivePreserved: z.boolean().optional(),
+  warning: z.string().optional(),
+  hookError: z.string().optional(),
+}).meta({ id: 'SessionWorktreeRehydrateResult' });
+
+export const SessionWorktreePinSchema = z.object({
+  pinned: z.boolean().describe('true 锁定 Worktree（豁免后台上限自动清理），false 取消锁定'),
+}).strict().meta({ id: 'SessionWorktreePin' });
+
+export const SessionWorktreePinResultSchema = z.object({
+  workItem: WorkItemSchema,
+  pinned: z.boolean(),
+  changed: z.boolean(),
+}).meta({ id: 'SessionWorktreePinResult' });
+
+export const SessionWorktreeApplyResultSchema = z.object({
+  applied: z.boolean(),
+  conflict: z.boolean().optional(),
+  files: z.array(z.string()),
+  appliedAt: z.string().optional(),
+  appliedToHead: z.string().optional(),
+  usedThreeWay: z.boolean().optional(),
+  reason: z.string().optional(),
+  message: z.string().optional(),
+  error: z.string().optional(),
+}).meta({ id: 'SessionWorktreeApplyResult' });
+
+export const SessionWorktreeBranchSchema = z.object({
+  name: z.string().trim().min(1, '分支名称不能为空').max(200, '分支名称过长').describe('要创建的本地 Git 分支名'),
+}).strict().meta({ id: 'SessionWorktreeBranch' });
+
+export const SessionWorktreeBranchResultSchema = z.object({
+  created: z.boolean(),
+  branch: z.string(),
+  commit: z.string(),
+  wipCommitCreated: z.boolean(),
+}).meta({ id: 'SessionWorktreeBranchResult' });
+
+export const SessionWorktreeDiscardSnapshotResultSchema = z.object({
+  discarded: z.boolean(),
+  ref: z.string().optional(),
+}).meta({ id: 'SessionWorktreeDiscardSnapshotResult' });
+
+export const WorktreeSettingsPatchSchema = z.object({
+  autoCleanup: z.boolean().optional().describe('是否启用后台全局上限自动快照卸载'),
+  maxRetained: z.number().int().min(0).max(200).optional().describe('全局保留最近活跃托管 Worktree 上限；0 表示关闭淘汰'),
+}).strict().refine(
+  input => input.autoCleanup !== undefined || input.maxRetained !== undefined,
+  { message: '至少需要提供 autoCleanup 或 maxRetained 中的一项' },
+).meta({ id: 'WorktreeSettingsPatch' });
+
+export const WorktreeSettingsSchema = z.object({
+  autoCleanup: z.boolean(),
+  maxRetained: z.number().int().min(0).max(200),
+  worktreeDir: z.string(),
+  mountedCount: z.number().int().min(0),
+  evicted: z.array(z.string()).optional(),
+}).meta({ id: 'WorktreeSettings' });
+
+export const WorktreeInventoryKindSchema = z.enum(['active', 'legacy_flat', 'orphan', 'legacy_branch']);
+export const WorktreeInventoryItemSchema = z.object({
+  id: z.string(),
+  kind: WorktreeInventoryKindSchema,
+  projectId: z.string().optional(),
+  projectName: z.string().optional(),
+  workItemId: z.string().optional(),
+  title: z.string().optional(),
+  path: z.string().optional(),
+  branch: z.string().optional(),
+  userBranch: z.string().optional(),
+  changeStatus: WorktreeChangeStatusSchema,
+  sizeBytes: z.number().int().nonnegative().optional(),
+  pinned: z.boolean().optional(),
+  liveProcess: z.boolean().optional(),
+  externalProcess: z.boolean().optional(),
+  safeDefault: z.boolean(),
+  reason: z.string().optional(),
+}).meta({ id: 'WorktreeInventoryItem' });
+
+export const WorktreeInventoryResponseSchema = z.object({
+  settings: WorktreeSettingsSchema,
+  items: z.array(WorktreeInventoryItemSchema),
+}).meta({ id: 'WorktreeInventoryResponse' });
+
+export const WorktreeCleanupTargetSchema = z.object({
+  kind: WorktreeInventoryKindSchema,
+  projectId: z.string().min(1).optional(),
+  path: z.string().min(1).optional(),
+  branch: z.string().min(1).optional(),
+  workItemId: z.string().min(1).optional(),
+}).strict();
+
+export const WorktreeCleanupRequestSchema = z.object({
+  targets: z.array(WorktreeCleanupTargetSchema).min(1, '请至少选择一项要清理的目标').max(200),
+  forceDirty: z.boolean().default(false).describe('true 表示允许清理含未提交改动或未合并提交的条目'),
+}).strict().meta({ id: 'WorktreeCleanupRequest' });
+
+export const WorktreeCleanupResultSchema = z.object({
+  cleaned: z.array(z.object({
+    kind: WorktreeInventoryKindSchema,
+    projectId: z.string().optional(),
+    path: z.string().optional(),
+    branch: z.string().optional(),
+    workItemId: z.string().optional(),
+    freedBytes: z.number().int().nonnegative(),
+  })),
+  skipped: z.array(z.object({
+    kind: WorktreeInventoryKindSchema,
+    projectId: z.string().optional(),
+    path: z.string().optional(),
+    branch: z.string().optional(),
+    workItemId: z.string().optional(),
+    reason: z.string(),
+  })),
+  freedBytes: z.number().int().nonnegative(),
+}).meta({ id: 'WorktreeCleanupResult' });
+
+/** 删除驾驶舱会话前的预检信息（运行状态、外部终端、worktree 脏改动、未合并提交与已卸载归档快照） */
 export const SessionDeletePreviewSchema = z.object({
   workItemId: z.string(),
   title: z.string(),
+  workspaceMode: SessionWorkspaceModeSchema.optional(),
   running: z.boolean(),
   liveProcess: z.boolean(),
   elsewhere: z.boolean(),
@@ -1107,7 +1297,7 @@ export const SessionDeletePreviewSchema = z.object({
   childHandoffs: z.number().int(),
   worktree: z.object({
     path: z.string(),
-    branch: z.string(),
+    branch: z.string().optional(),
     exists: z.boolean(),
     branchExists: z.boolean(),
     dirty: z.boolean(),
@@ -1116,6 +1306,13 @@ export const SessionDeletePreviewSchema = z.object({
     hasChanges: z.boolean(),
     defaultRemove: z.boolean(),
     reason: z.string().optional(),
+  }).optional(),
+  archivedSnapshot: z.object({
+    ref: z.string(),
+    dirty: z.boolean(),
+    dirtyFiles: z.number().int(),
+    unmergedCommits: z.number().int(),
+    hasChanges: z.boolean(),
   }).optional(),
 }).meta({ id: 'SessionDeletePreview' });
 
@@ -1221,7 +1418,7 @@ const SCHEMAS = [
   EscalationSchema, NetworkDenialSchema, EscalationDecisionSchema, GateApprovalSchema, GateDecisionSchema,
   ProductArtifactSchema, ClarificationAnswerSchema, CandidateScoreSchema, IssueCandidateSchema, CandidateDecisionSchema,
   IntakeStateSchema, IntakeReportSchema, ThresholdConfirmSchema, DiffSummarySchema, CleanupTaskSchema,
-  TaskEventSchema, WorkItemEventsSchema, ResetEventSchema, MachineSettingsSchema, MachineSchema, MachinesSchema, JoinCodeSchema, WorkItemArchiveSchema, WorkItemArchiveResultSchema, SessionArchiveSchema, SessionArchiveResultSchema, SessionDeletePreviewSchema, SessionDeleteSchema, SessionDeleteResultSchema, PermissionModeSchema, SessionModelOptionSchema, SessionModelStateSchema, SessionModelChangeSchema, SessionEffortStateSchema, SessionEffortChangeSchema, CockpitEngineStatusSchema, CockpitEngineRefreshSchema, CockpitEngineRefreshResponseSchema, SessionSystemEventSchema, StageCommandSchema, StageCommandResultSchema, CockpitSkillsRefreshSchema, CockpitSkillToggleSchema, DiscoveredSkillSchema, CockpitSkillsSnapshotSchema, SkillContentResultSchema, SkillToggleResultSchema, CockpitSlashCatalogSchema, InterventionCorrectionSchema, SessionEscapeSchema,
+  TaskEventSchema, WorkItemEventsSchema, ResetEventSchema, MachineSettingsSchema, MachineSchema, MachinesSchema, JoinCodeSchema, WorkItemArchiveSchema, WorkItemArchiveResultSchema, SessionArchiveSchema, SessionArchiveResultSchema, SessionWorkspaceSchema, WorktreeChangeStatusSchema, SessionWorktreeUnloadResultSchema, SessionWorktreeRehydrateResultSchema, SessionWorktreePinSchema, SessionWorktreePinResultSchema, SessionWorktreeApplyResultSchema, SessionWorktreeBranchSchema, SessionWorktreeBranchResultSchema, SessionWorktreeDiscardSnapshotResultSchema, WorktreeSettingsPatchSchema, WorktreeSettingsSchema, WorktreeInventoryItemSchema, WorktreeInventoryResponseSchema, WorktreeCleanupRequestSchema, WorktreeCleanupResultSchema, SessionDeletePreviewSchema, SessionDeleteSchema, SessionDeleteResultSchema, PermissionModeSchema, SessionModelOptionSchema, SessionModelStateSchema, SessionModelChangeSchema, SessionEffortStateSchema, SessionEffortChangeSchema, CockpitEngineStatusSchema, CockpitEngineRefreshSchema, CockpitEngineRefreshResponseSchema, SessionSystemEventSchema, StageCommandSchema, StageCommandResultSchema, CockpitSkillsRefreshSchema, CockpitSkillToggleSchema, DiscoveredSkillSchema, CockpitSkillsSnapshotSchema, SkillContentResultSchema, SkillToggleResultSchema, CockpitSlashCatalogSchema, InterventionCorrectionSchema, SessionEscapeSchema,
 ];
 
 /** OpenAPI 引用与常用响应片段的简写 */
@@ -1232,7 +1429,7 @@ const errors = {
   401: { description: '缺少或无效的管理员令牌', ...json('Error') },
 };
 
-const REQUEST_SCHEMAS = new Set<z.ZodType>([SessionHandoffSchema, StageInputSchema, StageCommandSchema, PermissionModeSchema, SessionModelChangeSchema, SessionEffortChangeSchema, CockpitEngineRefreshSchema, CockpitSkillsRefreshSchema, CockpitSkillToggleSchema, StageApprovalDecisionSchema, PolicySetSchema, CoordinationPostSchema, CoordinationCreateSchema,ProjectInspectionSchema,ProjectSuggestionsDecisionSchema,ProjectPlanDecisionSchema, ConnectionDiagnosticsSchema, DiscussionPostSchema, SetupChangeSchema, RepositoryCheckSchema, WorkItemControlSchema, ReleaseReceiptInputSchema, WorkItemInstructionInputSchema, WorkItemInstructionDecisionSchema, WorkItemRelationInputSchema, WorkItemRelationDecisionSchema, WorkItemRelationRemoveSchema, NewWorkItemSchema, EscalationDecisionSchema, GateDecisionSchema, ClarificationAnswerSchema, CandidateDecisionSchema, ThresholdConfirmSchema, MachineSettingsSchema, WorkItemArchiveSchema, SessionArchiveSchema, SessionDeleteSchema]);
+const REQUEST_SCHEMAS = new Set<z.ZodType>([SessionHandoffSchema, StageInputSchema, StageCommandSchema, PermissionModeSchema, SessionModelChangeSchema, SessionEffortChangeSchema, CockpitEngineRefreshSchema, CockpitSkillsRefreshSchema, CockpitSkillToggleSchema, StageApprovalDecisionSchema, PolicySetSchema, CoordinationPostSchema, CoordinationCreateSchema,ProjectInspectionSchema,ProjectSuggestionsDecisionSchema,ProjectPlanDecisionSchema, ConnectionDiagnosticsSchema, DiscussionPostSchema, SetupChangeSchema, RepositoryCheckSchema, WorkItemControlSchema, ReleaseReceiptInputSchema, WorkItemInstructionInputSchema, WorkItemInstructionDecisionSchema, WorkItemRelationInputSchema, WorkItemRelationDecisionSchema, WorkItemRelationRemoveSchema, NewWorkItemSchema, EscalationDecisionSchema, GateDecisionSchema, ClarificationAnswerSchema, CandidateDecisionSchema, ThresholdConfirmSchema, MachineSettingsSchema, WorkItemArchiveSchema, SessionArchiveSchema, SessionWorktreePinSchema, SessionWorktreeBranchSchema, WorktreeSettingsPatchSchema, WorktreeCleanupRequestSchema, SessionDeleteSchema]);
 
 function componentSchemas(): Record<string, unknown> {
   // Requests are described as clients send them (defaults optional), responses as the core returns them.
@@ -1278,9 +1475,48 @@ export function buildOpenApiDocument(version: string): Record<string, unknown> {
       '/api/v1/cockpit/interventions/{id}/correct': { post: { summary: '手动更正一条驾驶舱介入的类别；保留原记录，统计使用新记录',
         parameters: [{ name: 'id', in: 'path', required: true, schema: { type: 'integer' } }], requestBody: { required: true, ...json('InterventionCorrection') },
         responses: { 200: { description: '更正后的有效记录', ...json('Intervention') }, ...errors, 400: { description: '请求无效', ...json('Error') }, 404: { description: '记录不存在', ...json('Error') }, 409: { description: '记录已更正', ...json('Error') } } } },
-      '/api/v1/cockpit/sessions/{id}/archive': { post: { summary: '随时归档或取消归档驾驶舱会话；归档活跃会话时自动停止本机进程，保留记录与 worktree',
+      '/api/v1/cockpit/sessions/{id}/archive': { post: { summary: '随时归档或取消归档驾驶舱会话；归档活跃会话时自动停止本机进程，Worktree 会话同步快照卸载磁盘目录',
         parameters: [{ name: 'id', in: 'path', required: true, schema: { type: 'string' } }], requestBody: { required: true, ...json('SessionArchive') },
         responses: { 200: { description: '归档结果', ...json('SessionArchiveResult') }, ...errors, 404: { description: '会话不存在', ...json('Error') }, 409: { description: '不是驾驶舱会话或进程无法停止', ...json('Error') } } } },
+      '/api/v1/cockpit/sessions/{id}/worktree/unload': { post: { summary: '手动快照卸载 Worktree 目录以释放磁盘（有未提交或未合并改动时自动冻结到 refs/agent-os/archived/<id>）',
+        parameters: [{ name: 'id', in: 'path', required: true, schema: { type: 'string' } }],
+        responses: { 200: { description: '卸载结果', ...json('SessionWorktreeUnloadResult') }, ...errors, 404: { description: '会话不存在', ...json('Error') }, 409: { description: '会话正在运行、被外部终端占用或不是 Worktree 模式', ...json('Error') } } } },
+      '/api/v1/cockpit/sessions/{id}/worktree/rehydrate': { post: { summary: '在原确定性路径无损复水已卸载的 Worktree（含未提交改动还原）',
+        parameters: [{ name: 'id', in: 'path', required: true, schema: { type: 'string' } }],
+        responses: { 200: { description: '复水结果', ...json('SessionWorktreeRehydrateResult') }, ...errors, 404: { description: '会话不存在', ...json('Error') }, 409: { description: '不是 Worktree 模式或无法恢复', ...json('Error') } } } },
+      '/api/v1/cockpit/sessions/{id}/worktree/pin': { post: { summary: '切换 Worktree 会话锁定状态（锁定后豁免后台全局上限自动卸载）',
+        parameters: [{ name: 'id', in: 'path', required: true, schema: { type: 'string' } }], requestBody: { required: true, ...json('SessionWorktreePin') },
+        responses: { 200: { description: '锁定结果', ...json('SessionWorktreePinResult') }, ...errors, 404: { description: '会话不存在', ...json('Error') }, 409: { description: '不是 Worktree 模式或不是驾驶舱会话', ...json('Error') } } } },
+      '/api/v1/cockpit/sessions/{id}/worktree/apply': { post: { summary: '安全预检并将 Worktree（挂载中或已卸载快照）改动以 Patch 方式应用回主仓库工作区；遇冲突零破坏返回 409 与冲突文件列表',
+        parameters: [{ name: 'id', in: 'path', required: true, schema: { type: 'string' } }],
+        responses: { 200: { description: '应用结果', ...json('SessionWorktreeApplyResult') }, ...errors, 404: { description: '会话不存在', ...json('Error') }, 409: { description: '存在冲突（含 conflict/files）或无法应用', ...json('SessionWorktreeApplyResult') } } } },
+      '/api/v1/cockpit/sessions/{id}/worktree/branch': { post: { summary: '为 Worktree 会话创建具名本地分支（挂载中保留未提交改动；已卸载含未提交改动时自动封装顶部 WIP 提交）',
+        parameters: [{ name: 'id', in: 'path', required: true, schema: { type: 'string' } }], requestBody: { required: true, ...json('SessionWorktreeBranch') },
+        responses: { 200: { description: '创建分支结果', ...json('SessionWorktreeBranchResult') }, ...errors, 404: { description: '会话不存在', ...json('Error') }, 409: { description: '分支重名、不是 Worktree 模式或无法创建', ...json('Error') } } } },
+      '/api/v1/cockpit/sessions/{id}/worktree/discard-snapshot': { post: { summary: '显式丢弃已卸载 Worktree 的未合入归档快照 refs/agent-os/archived/<id>',
+        parameters: [{ name: 'id', in: 'path', required: true, schema: { type: 'string' } }],
+        responses: { 200: { description: '丢弃结果', ...json('SessionWorktreeDiscardSnapshotResult') }, ...errors, 404: { description: '会话不存在', ...json('Error') }, 409: { description: '目录仍在磁盘上或不是 Worktree 模式', ...json('Error') } } } },
+      '/api/v1/cockpit/worktrees': {
+        get: {
+          summary: '按项目或跨项目盘点四类 Worktree（活跃 / 历史平铺 / 孤儿 / 遗留 agent-os/* 分支）与全局回收策略',
+          parameters: [{ name: 'projectId', in: 'query', required: false, schema: { type: 'string' } }],
+          responses: { 200: { description: 'Worktree 盘点清单与全局设置', ...json('WorktreeInventoryResponse') }, ...errors, 404: { description: '项目不存在', ...json('Error') }, 409: { description: '当前核心未启用本机驾驶舱', ...json('Error') } },
+        },
+      },
+      '/api/v1/cockpit/worktrees/cleanup': {
+        post: {
+          summary: '批量安全清理勾选的存量 Worktree、孤儿目录与遗留 agent-os/* 分支；未合入或脏目录须显式 forceDirty: true',
+          requestBody: { required: true, ...json('WorktreeCleanupRequest') },
+          responses: { 200: { description: '批量清理结果', ...json('WorktreeCleanupResult') }, ...errors, 409: { description: '当前核心未启用本机驾驶舱', ...json('Error') } },
+        },
+      },
+      '/api/v1/cockpit/worktrees/settings': {
+        get: { summary: '读取本机驾驶舱全局 Worktree 自动清理策略与当前挂载数量',
+          responses: { 200: { description: '当前策略', ...json('WorktreeSettings') }, ...errors, 409: { description: '未启用本机驾驶舱', ...json('Error') } } },
+        patch: { summary: '更新全局 Worktree 自动清理策略并立即持久化到 cockpit-worktree-prefs.json，按需触发一次 LRU 检查',
+          requestBody: { required: true, ...json('WorktreeSettingsPatch') },
+          responses: { 200: { description: '更新后的策略及本轮淘汰列表', ...json('WorktreeSettings') }, ...errors, 409: { description: '未启用本机驾驶舱', ...json('Error') } } },
+      },
       '/api/v1/cockpit/sessions/{id}/delete-preview': { get: { summary: '删除驾驶舱会话前的预检：运行状态、外部终端、worktree 脏改动与未合并提交',
         parameters: [{ name: 'id', in: 'path', required: true, schema: { type: 'string' } }],
         responses: { 200: { description: '预检信息', ...json('SessionDeletePreview') }, ...errors, 404: { description: '会话不存在', ...json('Error') }, 409: { description: '不是驾驶舱会话', ...json('Error') } } } },

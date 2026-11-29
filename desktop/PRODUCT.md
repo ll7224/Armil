@@ -54,7 +54,7 @@ macOS 接回前会检查按 session id 命名的 agy conversation SQLite DB；`l
 - 新建与进行中的驾驶舱会话支持按 Agent 选配模型（仅 `executor: local` 的 Claude / Codex / agy）：新建栏「模型」随 Agent 重置默认值（Claude / Codex 汇总本机只读配置提示、轻量 CLI 缓存与自定义输入；agy 只允许 ACP 公布的枚举/内置选项），会话头部支持三引擎实时或下轮切换模型（不计入介入）并展示实际回执或控制面报错。
 - 驾驶舱新建与回复编辑区均支持选择文件、粘贴截图/文件与拖放文件（仅 `executor: local`）：单个 20 MB、图片 5 MB、每条最多 10 个，支持纯附件发送；图片按文件头识别并按三引擎原生格式送达，文件交付到工作项目录并附路径，回放支持图片放大查看与文件带令牌下载；随 worktree 清理及 30 天未引用自动回收。真实打包窗口的 Finder 拖放与粘贴交互仍待 HITL。
 - 顶栏「切换核心」保留已保存令牌；连接已保存核心时，令牌可留空。原有「断开」仍删除当前核心的令牌。
-- 本机 Claude 会话：固定项目、目标、auto 模式；每任务一个仓库外的 worktree 与分支，由独立 relay 启动用户自己的 Claude Code。
+- 本机 Claude / Codex / agy 会话（多项目 Worktree 治理，WT-01～WT-07，设计见 `docs/superpowers/specs/2026-11-28-cockpit-worktree-governance-design.md`）：新建会话支持 `本地`（默认、按项目记忆，非 Git 目录自动锁定本地）与 `Worktree`（按 `<worktreeDir>/<projectId>/<workItemId>` 分层并以 Detached HEAD 启动，可选基准分支、零自动 `agent-os/<uuid>` 分支污染；兼容历史平铺目录）；同项目并发 Local 运行时给出柔和切 Worktree 建议，并支持从 Local 会话一键同 Agent 或换 Agent 转出到同项目独立 Worktree（可选带入主仓库当前未提交改动）。Worktree 会话在归档、验收、手动卸载或超过跨项目全局上限（默认 15 个，可按会话锁定豁免）时自动将未提交/未合并改动冻结进 `refs/agent-os/archived/<workItemId>` 后释放磁盘，卸载态直接从主仓库 `.git` 查看逐轮与累计 Diff、文件与图片，支持零破坏预检「应用回本地」、挂载/卸载态「创建分支」（自动封 WIP 提交并永久保留用户分支）与「原路径无损复水」接回三引擎原会话。项目配置支持可选的 `worktree.setupCommand` / `cleanupCommand` 生命周期钩子（默认零隐式行为）。不新增独立侧栏「工作区」导航，存量平铺目录、孤儿与历史 `agent-os/*` 分支在 Project 行 `…` 清理弹窗与工厂「设置 → Worktrees」统一盘点与安全清理。全量自动化测试已验证，打包 macOS Tauri 真机三引擎闭环待 HITL（验收记录见 `docs/acceptance/2026-11-28-cockpit-worktree-governance.md`）。
 - 左栏按等待时长组织等我与运行中，已验收会话单独保留。右侧按轮阅读，过程可展开、结论以本地 Markdown 完整显示，工具输入输出可展开，连续只读操作合组。
 - 长会话首屏只从核心请求最近 10 轮，向上滚动时按轮次游标加载更早页；核心会话解析按日志与控制文件版本缓存，未变化的轮询不重复重放完整日志。旧核心返回完整历史时桌面端保留兼容路径。
 - 运行中可追加要求，提问后可回答，声明完成后可验收；缺少状态行时按等你处理。输入草稿和展开的阅读分组在刷新时保留，断线时停用输入。

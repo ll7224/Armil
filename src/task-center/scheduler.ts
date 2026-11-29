@@ -300,21 +300,31 @@ export class TaskScheduler {
   /**
    * 独占执行驾驶舱会话的归档 / 删除：阻止并发认领，必要时先中止正在进行的尝试并等它退出，再执行写操作。
    */
-  async runExclusiveSessionAction<T>(workItemId: string, stageId: string | undefined, stopActive: boolean, reason: string, work: () => Promise<T> | T): Promise<T> {
+  async runExclusiveSessionAction<T>(
+    workItemId: string,
+    stageId: string | undefined,
+    stopActive: boolean,
+    reason: string,
+    work: (helpers: { stopActiveRun: (stopReason?: string) => Promise<void> }) => Promise<T> | T,
+  ): Promise<T> {
     if (this.stopping || this.controls.has(workItemId)) throw new WorkItemControlError(409, '正在处理该会话，请稍后重试');
     this.controls.add(workItemId);
     try {
       if (stageId && this.recovering.has(stageId)) throw new WorkItemControlError(409, '会话正在恢复核对，请稍后重试');
-      if (stopActive && stageId) {
+      const stopActiveRun = async (stopReason = reason): Promise<void> => {
+        if (!stageId) return;
         const run = this.runs.get(stageId);
         if (run) {
           run.superseded = true;
-          run.abort.abort(stop('paused', reason));
+          run.abort.abort(stop('paused', stopReason));
           await run.done;
         }
+      };
+      if (stopActive) {
+        await stopActiveRun(reason);
       }
       if (this.stopping) throw new WorkItemControlError(409, '核心正在停止，请稍后重试');
-      return await work();
+      return await work({ stopActiveRun });
     } finally {
       this.controls.delete(workItemId);
     }

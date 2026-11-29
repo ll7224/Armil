@@ -89,6 +89,12 @@ export interface WorkItem {
   attachments?: AttachmentMeta[];
   /** 驾驶舱会话开始时显式调用的 Skill（经核心校验后的合法 Skill 引用） */
   skills?: Array<{ name: string; path: string; displayName?: string; scope?: string }>;
+  /** 本机驾驶舱会话工作区模式（WT-01）：local 直接在项目目录运行，worktree 在隔离托管目录运行；历史 NULL 按 worktree 处理 */
+  workspaceMode?: 'local' | 'worktree';
+  /** 新建 Worktree 会话时可选指定的起始基准分支/提交；空表示主仓库当前 HEAD */
+  workspaceBaseRef?: string;
+  /** 是否锁定该会话的托管 Worktree，豁免后台 LRU 自动卸载 */
+  worktreePinned?: boolean;
   /** 「来源已更新」：开工后来源 Issue 有变化的时间；只是标记，不改变工作项的输入 */
   sourceUpdatedAt?: string;
   /** 发布人：在飞书发布的为 feishu:<显示名>（#105）；桌面端发布与旧记录没有 */
@@ -124,6 +130,8 @@ export interface SessionHandoffSource {
   tree: string;
   commit: string;
   instruction: string;
+  workspaceMode?: 'worktree';
+  includeLocalDirty?: boolean;
 }
 
 /** 工作项中的一个阶段；同一时刻最多一个持有者 */
@@ -227,6 +235,12 @@ export interface NewWorkItem {
   attachments?: AttachmentMeta[];
   /** 驾驶舱会话开始时显式调用的 Skill；调用方先经 LocalSkillCatalog.resolveAllowedSkills 核对 */
   skills?: Array<{ name: string; path: string; displayName?: string; scope?: string }>;
+  /** 新建本机会话的工作区模式（local / worktree） */
+  workspaceMode?: 'local' | 'worktree';
+  /** 新建 Worktree 会话的可选起始基准分支/提交 */
+  workspaceBaseRef?: string;
+  /** 是否初始锁定 Worktree 防自动淘汰 */
+  worktreePinned?: boolean;
 }
 
 /**
@@ -807,6 +821,9 @@ function toWorkItem(row: Row): WorkItem {
     ...(row.session_source != null ? { sessionSource: JSON.parse(row.session_source as string) as SessionHandoffSource } : {}),
     ...(row.attachments != null ? { attachments: JSON.parse(row.attachments as string) as AttachmentMeta[] } : {}),
     ...(row.skills != null ? { skills: JSON.parse(row.skills as string) as Array<{ name: string; path: string; displayName?: string; scope?: string }> } : {}),
+    ...(row.workspace_mode != null ? { workspaceMode: row.workspace_mode as 'local' | 'worktree' } : {}),
+    ...(row.workspace_base_ref != null ? { workspaceBaseRef: row.workspace_base_ref as string } : {}),
+    ...(row.worktree_pinned ? { worktreePinned: true } : {}),
     ...(row.published_by != null ? { publishedBy: row.published_by as string } : {}),
     ...(row.source_updated_at != null ? { sourceUpdatedAt: row.source_updated_at as string } : {}),
     ...(row.ended_at != null ? { endedAt: row.ended_at as string } : {}),
@@ -1136,13 +1153,34 @@ export class TaskStore {
     return row ? toWorkItem(row) : undefined;
   }
 
+  sessionHandoffRecordByRequest(requestId: string): { workItem: WorkItem; deleted: boolean } | undefined {
+    const row = this.db.prepare("SELECT * FROM work_items WHERE session_source IS NOT NULL AND json_extract(session_source, '$.requestId') = ?").get(requestId) as Row | undefined;
+    if (!row) return undefined;
+    return { workItem: toWorkItem(row), deleted: Boolean(row.deleted_at) };
+  }
+
   /** Target creation, lineage and the single handoff intervention commit together. */
-  createSessionHandoff(input: NewWorkItem, source: SessionHandoffSource, permissionMode: CockpitPermissionMode, actor: string): { workItem: WorkItem; created: boolean } {
+  createSessionHandoff(
+    input: NewWorkItem,
+    source: SessionHandoffSource,
+    permissionMode: CockpitPermissionMode,
+    actor: string,
+    options?: { allowSameAgent?: boolean },
+  ): { workItem: WorkItem; created: boolean } {
     let result!: WorkItem; let created = false;
     this.transaction(() => {
-      const existing = this.sessionHandoffByRequest(source.requestId);
-      if (existing) {
-        if (Object.entries(source).some(([key, value]) => existing.sessionSource?.[key as keyof SessionHandoffSource] !== value) || existing.requestedAgents?.develop !== input.requestedAgents?.develop)
+      const existingRecord = this.sessionHandoffRecordByRequest(source.requestId);
+      if (existingRecord) {
+        if (existingRecord.deleted) {
+          throw new WorkItemControlError(409, '该转交请求对应的会话已被删除，请发起新的转交');
+        }
+        const existing = existingRecord.workItem;
+        const keys = new Set<keyof SessionHandoffSource>([
+          ...(Object.keys(source) as Array<keyof SessionHandoffSource>),
+          ...(Object.keys(existing.sessionSource ?? {}) as Array<keyof SessionHandoffSource>),
+        ]);
+        const mismatch = [...keys].some(key => existing.sessionSource?.[key] !== source[key]);
+        if (mismatch || existing.requestedAgents?.develop !== input.requestedAgents?.develop)
           throw new WorkItemControlError(409, '转交请求标识已用于另一项操作，请刷新后重试');
         result = existing; return;
       }
@@ -1151,7 +1189,7 @@ export class TaskStore {
       if (!item || item.template !== 'session' || item.projectId !== input.projectId || input.template !== 'session'
         || !stage || stage.workItemId !== item.id || stage.attempts !== source.attempt || item.controlVersion !== source.controlVersion || item.pausedByInstruction)
         throw new WorkItemControlError(409, '来源会话或执行要求已变化，请刷新后重新转交');
-      if (!input.requestedAgents?.develop || input.requestedAgents.develop === source.agentId)
+      if (!input.requestedAgents?.develop || (!options?.allowSameAgent && input.requestedAgents.develop === source.agentId))
         throw new WorkItemControlError(409, '请选择另一个已接入的 Agent');
       const at = new Date(this.now()).toISOString();
       result = this.getWorkItem(this.insertWorkItem(input, at, source))!;
@@ -1574,14 +1612,15 @@ export class TaskStore {
     const id = randomUUID();
     const stages = input.template ? templateStages(input.template, { needsProduct: input.needsProduct }) : [CLASSIFY_STAGE];
     this.db.prepare(`
-      INSERT INTO work_items (id, project_id, template, title, goal, background, status, classification, source, requested_agents, published_by, machine_id, permission_mode, model, effort, session_source, attachments, skills, created_at, updated_at)
-      VALUES (?, ?, ?, ?, ?, ?, 'pending', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      INSERT INTO work_items (id, project_id, template, title, goal, background, status, classification, source, requested_agents, published_by, machine_id, permission_mode, model, effort, session_source, attachments, skills, workspace_mode, workspace_base_ref, worktree_pinned, created_at, updated_at)
+      VALUES (?, ?, ?, ?, ?, ?, 'pending', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     `).run(id, input.projectId, input.template ?? TRIAGE_TEMPLATE, input.title, input.goal, input.background ?? null,
       input.classification ? JSON.stringify(input.classification) : null, input.source ? JSON.stringify(input.source) : null,
       input.requestedAgents && Object.keys(input.requestedAgents).length ? JSON.stringify(input.requestedAgents) : null, input.publishedBy ?? null,
       input.machineId ?? null, input.permissionMode ?? null, input.model ?? null, input.effort ?? null, sessionSource ? JSON.stringify(sessionSource) : null,
       input.attachments?.length ? JSON.stringify(input.attachments.map(publicAttachment)) : null,
-      input.skills?.length ? JSON.stringify(input.skills) : null, at, at);
+      input.skills?.length ? JSON.stringify(input.skills) : null,
+      input.workspaceMode ?? null, input.workspaceBaseRef ?? null, input.worktreePinned ? 1 : 0, at, at);
     this.insertStages(id, 0, stages, at);
     this.appendEvent('work_item.created', { workItem: this.getWorkItem(id)!, stages: this.listStageTasks(id) }, at);
     return id;
@@ -4264,6 +4303,105 @@ export class TaskStore {
       result = { workItem: updated, changed: true };
     });
     return result;
+  }
+
+  /** 切换驾驶舱 Worktree 会话的锁定状态（豁免后台 LRU 自动卸载）；不改动 stage_tasks.updated_at */
+  setWorktreePinned(workItemId: string, pinned: boolean, _actor: string): { workItem: WorkItem; changed: boolean } {
+    const at = new Date(this.now()).toISOString();
+    let result!: { workItem: WorkItem; changed: boolean };
+    this.transaction(() => {
+      const item = this.getWorkItem(workItemId);
+      if (!item) throw new WorkItemControlError(404, '会话不存在');
+      if (item.template !== 'session') throw new WorkItemControlError(409, '仅驾驶舱会话支持锁定工作区');
+      if (item.workspaceMode === 'local') throw new WorkItemControlError(409, '本地模式会话不支持锁定 Worktree');
+      if (Boolean(item.worktreePinned) === pinned) {
+        result = { workItem: item, changed: false };
+        return;
+      }
+      this.db.prepare('UPDATE work_items SET worktree_pinned = ?, updated_at = ? WHERE id = ?')
+        .run(pinned ? 1 : 0, at, workItemId);
+      const updated = this.getWorkItem(workItemId)!;
+      this.appendEvent('work_item.updated', { workItem: updated }, at);
+      result = { workItem: updated, changed: true };
+    });
+    return result;
+  }
+
+  /** 读取工作项生命周期元数据（含已软删除记录），供 Retention 分级清理 Git 内部引用使用 */
+  getWorkItemLifecycle(id: string): {
+    id: string;
+    status: WorkItemStatus;
+    archivedAt?: string;
+    endedAt?: string;
+    deletedAt?: string;
+    updatedAt: string;
+  } | undefined {
+    const row = this.db.prepare('SELECT id, status, archived_at, ended_at, deleted_at, updated_at FROM work_items WHERE id = ?').get(id) as Row | undefined;
+    if (!row) return undefined;
+    return {
+      id: row.id as string,
+      status: row.status as WorkItemStatus,
+      ...(row.archived_at != null ? { archivedAt: row.archived_at as string } : {}),
+      ...(row.ended_at != null ? { endedAt: row.ended_at as string } : {}),
+      ...(row.deleted_at != null ? { deletedAt: row.deleted_at as string } : {}),
+      updatedAt: row.updated_at as string,
+    };
+  }
+
+  /** 按转交 requestId 查询关联的下游工作项生命周期（含已软删除记录），供清理 refs/agent-os/handoffs/* 使用 */
+  listHandoffTargetsByRequest(requestId: string): Array<{
+    id: string;
+    sourceWorkItemId?: string;
+    sourceStageId?: string;
+    status: WorkItemStatus;
+    archivedAt?: string;
+    endedAt?: string;
+    deletedAt?: string;
+    updatedAt: string;
+  }> {
+    const rows = this.db.prepare(`
+      SELECT id, session_source, status, archived_at, ended_at, deleted_at, updated_at
+      FROM work_items
+      WHERE session_source IS NOT NULL
+        AND json_extract(session_source, '$.requestId') = ?
+    `).all(requestId) as Row[];
+    return rows.map(row => {
+      let source: SessionHandoffSource | undefined;
+      try { source = JSON.parse(row.session_source as string) as SessionHandoffSource; } catch { /* ignore */ }
+      return {
+        id: row.id as string,
+        ...(source?.workItemId ? { sourceWorkItemId: source.workItemId } : {}),
+        ...(source?.stageId ? { sourceStageId: source.stageId } : {}),
+        status: row.status as WorkItemStatus,
+        ...(row.archived_at != null ? { archivedAt: row.archived_at as string } : {}),
+        ...(row.ended_at != null ? { endedAt: row.ended_at as string } : {}),
+        ...(row.deleted_at != null ? { deletedAt: row.deleted_at as string } : {}),
+        updatedAt: row.updated_at as string,
+      };
+    });
+  }
+
+  /** 手动卸载活跃空闲会话的 Worktree 时，把已停机的 claimed 阶段收敛到 needs_attention（不归档工作项） */
+  pauseSessionForWorktreeUnload(workItemId: string, reason = '工作区目录已释放，恢复工作区后可继续'): void {
+    const at = new Date(this.now()).toISOString();
+    this.transaction(() => {
+      const item = this.getWorkItem(workItemId);
+      if (!item || item.template !== 'session') return;
+      let changed = false;
+      for (const stage of this.listStageTasks(workItemId)) {
+        if (stage.status === 'claimed' || stage.status === 'ready') {
+          this.db.prepare(`UPDATE stage_tasks SET status = 'needs_attention', owner = NULL, lease_expires_at = NULL,
+            waiting_reason = NULL, attention_reason = ?, updated_at = ? WHERE id = ?`)
+            .run(reason, at, stage.id);
+          this.appendEvent('stage_task.updated', { stageTask: this.getStageTask(stage.id)! }, at);
+          changed = true;
+        }
+      }
+      if (changed && item.status !== 'completed' && item.status !== 'failed') {
+        this.db.prepare(`UPDATE work_items SET status = 'needs_attention', ended_at = NULL, updated_at = ? WHERE id = ?`).run(at, workItemId);
+        this.appendEvent('work_item.updated', { workItem: this.getWorkItem(workItemId)! }, at);
+      }
+    });
   }
 
   /**

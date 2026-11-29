@@ -43,6 +43,10 @@ export const SetupChangeSchema = z.discriminatedUnion('kind', [
     gitlabCaFile: z.string().trim().min(1).max(1024).nullable().optional(),
     /** 令牌到期日（YYYY-MM-DD），读不到令牌信息时填写；null 表示清除 */
     gitlabTokenExpiresAt: z.string().regex(/^\d{4}-\d{2}-\d{2}$/).nullable().optional(),
+    /** Worktree 创建或复水后执行的初始化命令；null 或留空表示清除 */
+    worktreeSetupCommand: z.string().trim().max(2_000).nullable().optional(),
+    /** Worktree 卸载或删除前执行的清理命令；null 或留空表示清除 */
+    worktreeCleanupCommand: z.string().trim().max(2_000).nullable().optional(),
     subscriptionMetering: retired }).strict(), confirmImpact: retired }).strict(),
 ]).meta({ id: 'SetupChange' });
 export type SetupChange = z.infer<typeof SetupChangeSchema>;
@@ -168,6 +172,12 @@ export class SetupService {
       // 自动克隆的项目不回显内部路径，表单里留空即表示继续自动克隆
       projects: config.projects.map(project => ({ id: project.id, name: project.name, workspaceDir: project.managedSource ? '' : project.workspaceDir,
         repository: project.repository ?? null, issuesEnabled: Boolean(project.issues),
+        ...(project.worktree && (project.worktree.setupCommand || project.worktree.cleanupCommand) ? {
+          worktree: {
+            ...(project.worktree.setupCommand ? { setupCommand: project.worktree.setupCommand } : {}),
+            ...(project.worktree.cleanupCommand ? { cleanupCommand: project.worktree.cleanupCommand } : {}),
+          },
+        } : {}),
         // GitLab 令牌只报告是否已配置、来自桌面托管还是环境变量，不回显值
         ...(project.repository?.platform === 'gitlab' && project.repository.tokenEnv ? {
           gitlabTokenConfigured: Boolean(overlay.secrets[project.repository.tokenEnv] || this.env[project.repository.tokenEnv]),
@@ -329,10 +339,27 @@ export class SetupService {
       const baseBranch = change.project.baseBranch;
       // 代办合并的前提是平台已保护这个仓库的目标分支；不随桌面上的仓库或目标变更继承。
       const manualMerge = !repoChanged && old?.repository?.baseBranch === baseBranch ? old.repository.manualMerge : true;
+      const existingOverlay = overlay.projects.find(item => item.id === change.project.id);
+      const hasWorktreeUpdate = change.project.worktreeSetupCommand !== undefined || change.project.worktreeCleanupCommand !== undefined;
+      let worktreeField: { setupCommand?: string; cleanupCommand?: string } | null | undefined;
+      if (hasWorktreeUpdate) {
+        const setupCommand = change.project.worktreeSetupCommand === undefined
+          ? old?.worktree?.setupCommand
+          : (change.project.worktreeSetupCommand?.trim() || undefined);
+        const cleanupCommand = change.project.worktreeCleanupCommand === undefined
+          ? old?.worktree?.cleanupCommand
+          : (change.project.worktreeCleanupCommand?.trim() || undefined);
+        worktreeField = setupCommand || cleanupCommand
+          ? { ...(setupCommand ? { setupCommand } : {}), ...(cleanupCommand ? { cleanupCommand } : {}) }
+          : null;
+      } else if (existingOverlay?.worktree === null) {
+        worktreeField = null;
+      }
       // workspaceDir 为 null 时覆盖层会清除原配置文件里的路径，项目改为自动克隆
       const entry = { ...(old ? previous : {}), id: change.project.id, name: change.project.name, workspaceDir: workspaceDir ?? null,
         repository: repo ? githubOrGitlab({ ...old?.repository, ...repo, baseBranch, manualMerge }, gitlab) : null,
-        ...(issues === undefined ? {} : { issues }) };
+        ...(issues === undefined ? {} : { issues }),
+        ...(worktreeField === undefined ? {} : { worktree: worktreeField }) };
       next.projects = next.projects.filter(item => item.id !== entry.id);
       next.projects.push(entry);
     }

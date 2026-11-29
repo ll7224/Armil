@@ -9,6 +9,7 @@
  *   供桌面端生成 `blob:` 预览，其他类型不经这里下载。
  * - 目录返回按「目录在前、名称排序」的条目，最多 `MAX_DIRECTORY_ENTRIES` 条。
  */
+import { execFileSync, spawnSync } from 'node:child_process';
 import { closeSync, openSync, readdirSync, readFileSync, readSync, realpathSync, statSync } from 'node:fs';
 import { isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { sniffImageType } from './attachments.js';
@@ -116,4 +117,185 @@ export function readWorktreeImage(worktree: string, requested: string): { path: 
   const mediaType = imageType(path, bytes);
   if (!mediaType) throw new WorktreeFileError(415, '这不是可预览的图片（PNG / JPEG / GIF / WebP / SVG）');
   return { path, mediaType, bytes };
+}
+
+interface GitTreeEntry {
+  mode: string;
+  type: 'blob' | 'tree' | 'commit';
+  sha: string;
+  size?: number;
+  name: string;
+}
+
+function parseGitLsTree(output: string): GitTreeEntry[] {
+  const entries: GitTreeEntry[] = [];
+  for (const record of output.split('\0')) {
+    if (!record) continue;
+    const match = /^(\d+)\s+(blob|tree|commit)\s+([0-9a-f]{40,64})\s+(-|\d+)\t([\s\S]+)$/.exec(record);
+    if (!match) continue;
+    entries.push({
+      mode: match[1],
+      type: match[2] as GitTreeEntry['type'],
+      sha: match[3],
+      ...(match[4] !== '-' ? { size: Number(match[4]) } : {}),
+      name: match[5],
+    });
+  }
+  return entries;
+}
+
+function normalizeGitTreePath(worktree: string, requested: string): string {
+  if (requested.includes('\0')) throw new WorktreeFileError(400, '路径无效');
+  const root = resolve(worktree);
+  const altRoot = root.startsWith('/private/') ? root.slice('/private'.length) : `/private${root}`;
+  const trimmed = requested.trim() || '.';
+  if (isAbsolute(trimmed)) {
+    const lexical = resolve(trimmed);
+    const matchedRoot = inside(root, lexical) ? root : inside(altRoot, lexical) ? altRoot : undefined;
+    if (!matchedRoot) throw new WorktreeFileError(400, '只能查看这次会话 worktree 里的文件');
+    const rel = relative(matchedRoot, lexical).split(sep).join('/');
+    return rel || '.';
+  }
+  const lexical = resolve(root, trimmed);
+  if (!inside(root, lexical)) throw new WorktreeFileError(400, '只能查看这次会话 worktree 里的文件');
+  const rel = relative(root, lexical).split(sep).join('/');
+  return rel || '.';
+}
+
+const GIT_OBJECT_ID_PATTERN = /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/i;
+const GIT_ENV_STRIP_KEYS = [
+  'GIT_DIR',
+  'GIT_WORK_TREE',
+  'GIT_COMMON_DIR',
+  'GIT_INDEX_FILE',
+  'GIT_OBJECT_DIRECTORY',
+  'GIT_ALTERNATE_OBJECT_DIRECTORIES',
+  'GIT_NAMESPACE',
+  'GIT_PREFIX',
+  'GIT_SUPER_PREFIX',
+] as const;
+
+function cleanGitEnv(): NodeJS.ProcessEnv {
+  const env: NodeJS.ProcessEnv = { ...process.env };
+  for (const key of GIT_ENV_STRIP_KEYS) delete env[key];
+  env.GIT_OPTIONAL_LOCKS = '0';
+  return env;
+}
+
+function assertGitObjectId(sha: string): string {
+  const trimmed = sha.trim();
+  if (!GIT_OBJECT_ID_PATTERN.test(trimmed)) {
+    throw new WorktreeFileError(404, '快照对象无效，无法读取文件');
+  }
+  return trimmed;
+}
+
+function listGitTree(repoDir: string, treeSha: string, path: string): WorktreeFile {
+  const safeTree = assertGitObjectId(treeSha);
+  let out: string;
+  try {
+    out = execFileSync('git', ['-C', repoDir, '--literal-pathspecs', 'ls-tree', '--full-tree', '-z', '-l', safeTree], {
+      encoding: 'utf8',
+      env: cleanGitEnv(),
+      stdio: ['ignore', 'pipe', 'pipe'],
+      maxBuffer: 16 * 1024 * 1024,
+    });
+  } catch {
+    throw new WorktreeFileError(404, '无法读取已卸载工作区的快照目录');
+  }
+  const entries = parseGitLsTree(out).map((entry): WorktreeDirectoryEntry => {
+    const type: WorktreeDirectoryEntry['type'] = entry.type === 'tree'
+      ? 'directory'
+      : (entry.type === 'blob' && entry.mode !== '120000' ? 'file' : 'other');
+    return {
+      name: entry.name,
+      type,
+      ...(type === 'file' && entry.size !== undefined ? { size: entry.size } : {}),
+    };
+  }).sort((a, b) => (a.type === 'directory' ? 0 : 1) - (b.type === 'directory' ? 0 : 1) || a.name.localeCompare(b.name));
+  return {
+    kind: 'directory',
+    path,
+    entries: entries.slice(0, MAX_DIRECTORY_ENTRIES),
+    ...(entries.length > MAX_DIRECTORY_ENTRIES ? { truncated: true as const } : {}),
+  };
+}
+
+function lookupGitTreeEntry(repoDir: string, treeSha: string, relPath: string, rawRequested: string): GitTreeEntry {
+  const safeTree = assertGitObjectId(treeSha);
+  let out: string;
+  try {
+    out = execFileSync('git', ['-C', repoDir, '--literal-pathspecs', 'ls-tree', '--full-tree', '-z', '-l', safeTree, '--', relPath], {
+      encoding: 'utf8',
+      env: cleanGitEnv(),
+      stdio: ['ignore', 'pipe', 'pipe'],
+    });
+  } catch {
+    throw new WorktreeFileError(404, `找不到文件：${rawRequested.trim() || '.'}`);
+  }
+  const entry = parseGitLsTree(out)[0];
+  if (!entry) throw new WorktreeFileError(404, `找不到文件：${rawRequested.trim() || '.'}`);
+  return entry;
+}
+
+function readGitBlobPrefix(repoDir: string, blobSha: string, maxBytes: number): Buffer {
+  const safeBlob = assertGitObjectId(blobSha);
+  const res = spawnSync('git', ['-C', repoDir, 'cat-file', 'blob', safeBlob], {
+    env: cleanGitEnv(),
+    stdio: ['ignore', 'pipe', 'pipe'],
+    maxBuffer: maxBytes,
+  });
+  const errCode = (res.error as NodeJS.ErrnoException | undefined)?.code;
+  if (res.error && errCode !== 'ENOBUFS') {
+    throw new WorktreeFileError(404, '无法读取已卸载工作区的快照文件');
+  }
+  if (!res.error && res.status !== 0) {
+    throw new WorktreeFileError(404, '无法读取已卸载工作区的快照文件');
+  }
+  const buf = Buffer.isBuffer(res.stdout) ? res.stdout : Buffer.from(res.stdout ?? '');
+  return buf.length > maxBytes ? buf.subarray(0, maxBytes) : buf;
+}
+
+/** 工作区已卸载时，直接从主仓库 Git 对象库的快照树只读预览文件或目录（WT-02） */
+export function readGitTreeFile(repoDir: string, treeSha: string, worktree: string, requested: string): WorktreeFile {
+  const safeTree = assertGitObjectId(treeSha);
+  const relPath = normalizeGitTreePath(worktree, requested);
+  if (relPath === '.') return listGitTree(repoDir, safeTree, '.');
+  const entry = lookupGitTreeEntry(repoDir, safeTree, relPath, requested);
+  if (entry.type === 'tree') return listGitTree(repoDir, entry.sha, relPath);
+  if (entry.type !== 'blob' || entry.mode === '120000') throw new WorktreeFileError(415, '这不是普通文件，不能预览');
+  const size = entry.size ?? 0;
+  // 最多只读取前 MAX_TEXT_BYTES（1 MB），避免大文件整块读入内存，也避免把 >20 MB 文本误判为二进制
+  const bytes = readGitBlobPrefix(repoDir, entry.sha, MAX_TEXT_BYTES);
+  const actualSize = size > 0 ? size : bytes.length;
+  const head = bytes.subarray(0, Math.min(bytes.length, Math.max(BINARY_SNIFF_BYTES, 1024)));
+  const mediaType = imageType(relPath, head);
+  if (mediaType) return { kind: 'image', path: relPath, size: actualSize, mediaType };
+  if (head.subarray(0, BINARY_SNIFF_BYTES).includes(0)) return { kind: 'binary', path: relPath, size: actualSize };
+  const truncated = actualSize > MAX_TEXT_BYTES;
+  const content = new TextDecoder('utf-8').decode(bytes);
+  return { kind: 'text', path: relPath, size: actualSize, content, ...(truncated ? { truncated: true as const } : {}) };
+}
+
+/** 工作区已卸载时，直接从主仓库 Git 对象库的快照树只读返回图片原始字节（WT-02） */
+export function readGitTreeImage(repoDir: string, treeSha: string, worktree: string, requested: string): { path: string; mediaType: string; bytes: Buffer } {
+  const safeTree = assertGitObjectId(treeSha);
+  const relPath = normalizeGitTreePath(worktree, requested);
+  if (relPath === '.') throw new WorktreeFileError(415, '这不是图片文件');
+  const entry = lookupGitTreeEntry(repoDir, safeTree, relPath, requested);
+  if (entry.type !== 'blob' || entry.mode === '120000') throw new WorktreeFileError(415, '这不是图片文件');
+  if ((entry.size ?? 0) > MAX_IMAGE_BYTES) throw new WorktreeFileError(413, '图片超过 20 MB，不能预览');
+  let bytes: Buffer;
+  try {
+    bytes = execFileSync('git', ['-C', repoDir, 'cat-file', 'blob', assertGitObjectId(entry.sha)], {
+      env: cleanGitEnv(),
+      stdio: ['ignore', 'pipe', 'pipe'],
+      maxBuffer: MAX_IMAGE_BYTES + 65536,
+    });
+  } catch {
+    throw new WorktreeFileError(404, '无法读取已卸载工作区的快照图片');
+  }
+  const mediaType = imageType(relPath, bytes);
+  if (!mediaType) throw new WorktreeFileError(415, '这不是可预览的图片（PNG / JPEG / GIF / WebP / SVG）');
+  return { path: relPath, mediaType, bytes };
 }

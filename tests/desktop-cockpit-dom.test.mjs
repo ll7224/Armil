@@ -54,7 +54,7 @@ test('cockpit DOM: publish the filled goal, preserve drafts, submit answers, acc
   input(document.querySelector('[name="goal"]'), '修复变量命名\n保留现有行为');
   submit(document.querySelector('[data-session-new]'));
   await until(() => document.querySelector('[data-session-compose]'));
-  assert.deepEqual(requests[0].input, { projectId: 'p', template: 'session', title: '修复变量命名', goal: '修复变量命名\n保留现有行为', agents: { develop: 'agy' }, permissionMode: 'default' });
+  assert.deepEqual(requests[0].input, { projectId: 'p', template: 'session', title: '修复变量命名', goal: '修复变量命名\n保留现有行为', agents: { develop: 'agy' }, permissionMode: 'default', workspaceMode: 'local' });
   assert.equal(document.querySelector('.session-meta [data-session-mode]'), null, 'permission mode moved to compose bar');
   assert.equal(document.querySelector('.session-meta [data-session-model]'), null, 'model picker moved to compose bar');
   assert.match(document.querySelector('[data-session-compose]').textContent, /ACP 模型 gemini-acp-runtime-model/);

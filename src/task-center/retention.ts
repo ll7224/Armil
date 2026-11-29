@@ -18,6 +18,8 @@ import { gzipSync } from 'node:zlib';
 import { codeHostUnavailable, repoRefOf, type CodeHost } from './code-host.js';
 import type { ProjectConfig, TaskCenterConfig } from './config.js';
 import type { GitWorkspaces } from './git-workspace.js';
+import type { LocalStageExecutor } from './local-executor.js';
+import { resolveWorktreeSettings, type WorktreePolicySettings } from './local-worktrees.js';
 import type { CleanupTask, TaskStore, WorkItem } from './store.js';
 
 const DAY_MS = 86_400_000;
@@ -34,6 +36,18 @@ export interface RetentionOptions {
   projects: ProjectConfig[];
   retention: TaskCenterConfig['retention'];
   dataDir: string;
+  /** 本机驾驶舱托管 Worktree 的 LRU 上限淘汰与 refs/agent-os/* 分级清理（WT-04） */
+  cockpitWorktrees?: {
+    executor: LocalStageExecutor;
+    defaults?: Partial<WorktreePolicySettings>;
+    runExclusive?: <T>(
+      workItemId: string,
+      stageId: string | undefined,
+      stopActive: boolean,
+      reason: string,
+      work: () => Promise<T> | T,
+    ) => Promise<T>;
+  };
   /** 时钟，测试中注入 */
   now?: () => number;
   onError?: (error: unknown) => void;
@@ -47,6 +61,12 @@ export interface SweepReport {
   failed: Array<{ key: string; error: string }>;
   /** 因磁盘超限提前删除 worktree 的工作项 */
   early: string[];
+  /** 本机驾驶舱因全局 LRU 上限自动快照卸载的工作项（WT-04） */
+  evictedWorktrees: string[];
+  /** 本轮分级清理移除的 `refs/agent-os/snapshots/*` 数量 */
+  prunedSnapshotRefs: number;
+  /** 本轮分级清理移除的 `refs/agent-os/handoffs/*` 数量 */
+  prunedHandoffRefs: number;
   compressedLogs: number;
   deletedLogs: number;
   /** 本轮新建的快照文件名 */
@@ -58,6 +78,7 @@ export class RetentionService {
   private timer?: NodeJS.Timeout;
   /** 上一轮未结束时不重入 */
   private sweeping = false;
+  private sweepPromise?: Promise<SweepReport>;
   private readonly now: () => number;
 
   constructor(private readonly options: RetentionOptions) {
@@ -71,37 +92,88 @@ export class RetentionService {
     this.timer = setInterval(run, this.options.retention.sweepIntervalMs);
   }
 
-  stop(): void {
+  async stop(): Promise<void> {
     clearInterval(this.timer);
+    this.timer = undefined;
+    if (this.sweepPromise) {
+      await this.sweepPromise.catch(() => undefined);
+    }
   }
 
   async sweep(): Promise<SweepReport> {
-    const report: SweepReport = { done: [], failed: [], early: [], compressedLogs: 0, deletedLogs: 0, deletedSnapshots: [] };
+    const report: SweepReport = {
+      done: [],
+      failed: [],
+      early: [],
+      evictedWorktrees: [],
+      prunedSnapshotRefs: 0,
+      prunedHandoffRefs: 0,
+      compressedLogs: 0,
+      deletedLogs: 0,
+      deletedSnapshots: [],
+    };
     if (this.sweeping) return report;
     this.sweeping = true;
-    try {
-      // 各独立维护步骤逐项隔离，避免日志目录偶发异常阻断每日数据库快照。
-      const steps: Array<() => Promise<void>> = [
-        () => this.schedule(),
-        () => this.enforceDiskLimit(report),
-        () => this.runDue(report),
-        () => this.rotateLogs(report),
-        () => this.snapshot(report),
-      ];
-      let firstError: unknown;
-      for (const step of steps) {
-        try {
-          await step();
-        } catch (error) {
-          if (this.options.onError) this.options.onError(error);
-          else firstError ??= error;
+    const run = (async () => {
+      try {
+        // 各独立维护步骤逐项隔离，避免日志目录偶发异常阻断每日数据库快照。
+        const steps: Array<() => Promise<void>> = [
+          () => this.schedule(),
+          () => this.enforceDiskLimit(report),
+          () => this.runDue(report),
+          () => this.enforceCockpitWorktreeLimit(report),
+          () => this.pruneCockpitGitRefs(report),
+          () => this.rotateLogs(report),
+          () => this.snapshot(report),
+        ];
+        let firstError: unknown;
+        for (const step of steps) {
+          try {
+            await step();
+          } catch (error) {
+            if (this.options.onError) this.options.onError(error);
+            else firstError ??= error;
+          }
         }
+        if (firstError !== undefined) throw firstError;
+        return report;
+      } finally {
+        this.sweeping = false;
+        this.sweepPromise = undefined;
       }
-      if (firstError !== undefined) throw firstError;
-      return report;
-    } finally {
-      this.sweeping = false;
-    }
+    })();
+    this.sweepPromise = run;
+    return run;
+  }
+
+  /** 本机驾驶舱跨项目全局 Worktree LRU 上限淘汰（WT-04） */
+  private async enforceCockpitWorktreeLimit(report: SweepReport): Promise<void> {
+    const cockpit = this.options.cockpitWorktrees;
+    if (!cockpit) return;
+    const settings = resolveWorktreeSettings(this.options.dataDir, cockpit.defaults);
+    if (!settings.autoCleanup || settings.maxRetained <= 0) return;
+    const result = await cockpit.executor.enforceWorktreeLru({
+      store: this.options.store,
+      projects: this.options.projects,
+      autoCleanup: settings.autoCleanup,
+      maxRetained: settings.maxRetained,
+      runExclusive: cockpit.runExclusive,
+    });
+    report.evictedWorktrees.push(...result.evicted);
+  }
+
+  /** 本机驾驶舱 Git 内部引用分级回收：清过期 snapshots/* 与孤儿 handoffs/*，永不按天数删 archived/* */
+  private async pruneCockpitGitRefs(report: SweepReport): Promise<void> {
+    const cockpit = this.options.cockpitWorktrees;
+    if (!cockpit) return;
+    const pruned = cockpit.executor.pruneSessionGitRefs({
+      store: this.options.store,
+      projects: this.options.projects,
+      nowMs: this.now(),
+      logDays: this.options.retention.logDays,
+    });
+    report.prunedSnapshotRefs += pruned.snapshotRefsRemoved;
+    report.prunedHandoffRefs += pruned.handoffRefsRemoved;
   }
 
   /** 为已结束的工作项登记清理，并补存 diff 摘要（重复登记由业务键去重） */

@@ -76,7 +76,6 @@ const promptOffsets = local ? { ...(readJson(path.join(receipts, 'ack.json'))?.o
 const localRecord = local ? readJson(path.join(dir, 'local.json')) : undefined;
 const snapshotRuntime = path.join(dir, 'local-snapshots.cjs');
 const snapshots = localRecord && fs.existsSync(snapshotRuntime) ? require(snapshotRuntime) : undefined;
-if (snapshots) snapshots.initialize(dir, localRecord.worktree, localRecord.base);
 let promptId;
 let outputOffset = 0;
 let roundNumber = 0;
@@ -92,6 +91,13 @@ let finalized = false;
 let writing = false; let closed = false;
 let timer; let initializeTimeout;
 const state = { pid: undefined, pidIdentity: undefined, command: command[0], startedAt: new Date().toISOString(), acked };
+if (snapshots) {
+  try {
+    snapshots.initialize(dir, localRecord.worktree, localRecord.base, { isGitRepo: localRecord.isGitRepo !== false });
+  } catch (error) {
+    fail(error);
+  }
+}
 if (stopping) process.exit(0);
 // CLI（及它启动的工具）拥有独立进程组，relay 可在自身仍负责写回 receipts 时安全结束整组。
 try {

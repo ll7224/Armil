@@ -9,7 +9,7 @@ import { randomUUID } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import { createServer, type IncomingMessage, type RequestListener, type Server, type ServerResponse } from 'node:http';
 import { createServer as createHttpsServer } from 'node:https';
-import { buildOpenApiDocument, RepositoryCheckSchema, ProjectInspectionSchema, ProjectSuggestionsDecisionSchema, ProjectPlanDecisionSchema, DiscussionPostSchema, WorkItemControlSchema, WorkItemInstructionInputSchema, WorkItemInstructionDecisionSchema, WorkItemInstructionSchema, WorkItemRelationInputSchema, WorkItemRelationSchema, WorkItemRelationDecisionSchema, WorkItemRelationRemoveSchema, CandidateDecisionSchema, ClarificationAnswerSchema, EscalationDecisionSchema, GateDecisionSchema, NewWorkItemSchema, ThresholdConfirmSchema, MachineSettingsSchema, WorkItemArchiveSchema, SessionArchiveSchema, SessionDeletePreviewSchema, SessionDeleteSchema, PolicySetSchema, StageInputSchema, StageCommandSchema, StageApprovalDecisionSchema, PermissionModeSchema, SessionModelChangeSchema, SessionEffortChangeSchema, CockpitEngineRefreshSchema, CockpitSkillsRefreshSchema, CockpitSkillToggleSchema, InterventionSummarySchema, InterventionCorrectionSchema, SessionEscapeSchema, SessionHandoffSchema, SessionSwitchSchema, SessionHistoryPageSchema } from './api-contract.js';
+import { buildOpenApiDocument, RepositoryCheckSchema, ProjectInspectionSchema, ProjectSuggestionsDecisionSchema, ProjectPlanDecisionSchema, DiscussionPostSchema, WorkItemControlSchema, WorkItemInstructionInputSchema, WorkItemInstructionDecisionSchema, WorkItemInstructionSchema, WorkItemRelationInputSchema, WorkItemRelationSchema, WorkItemRelationDecisionSchema, WorkItemRelationRemoveSchema, CandidateDecisionSchema, ClarificationAnswerSchema, EscalationDecisionSchema, GateDecisionSchema, NewWorkItemSchema, ThresholdConfirmSchema, MachineSettingsSchema, WorkItemArchiveSchema, SessionArchiveSchema, SessionDeletePreviewSchema, SessionDeleteSchema, SessionWorktreeUnloadResultSchema, SessionWorktreeRehydrateResultSchema, SessionWorktreePinSchema, SessionWorktreePinResultSchema, SessionWorktreeApplyResultSchema, SessionWorktreeBranchSchema, SessionWorktreeBranchResultSchema, SessionWorktreeDiscardSnapshotResultSchema, WorktreeSettingsPatchSchema, WorktreeSettingsSchema, WorktreeInventoryResponseSchema, WorktreeCleanupRequestSchema, WorktreeCleanupResultSchema, PolicySetSchema, StageInputSchema, StageCommandSchema, StageApprovalDecisionSchema, PermissionModeSchema, SessionModelChangeSchema, SessionEffortChangeSchema, CockpitEngineRefreshSchema, CockpitSkillsRefreshSchema, CockpitSkillToggleSchema, InterventionSummarySchema, InterventionCorrectionSchema, SessionEscapeSchema, SessionHandoffSchema, SessionSwitchSchema, SessionHistoryPageSchema } from './api-contract.js';
 import { isBlockedStage, WorkItemControlError } from './work-item-control.js';
 import type { TaskScheduler } from './scheduler.js';
 import { bearerToken, type AdminTokenStore } from './auth.js';
@@ -25,6 +25,7 @@ import type { CoordinationService } from './coordination.js';
 import { POLICY_CATALOG, PolicyError, type PolicyEngine } from './policies.js';
 import { parseActivity, TAKEOVER_UNAVAILABLE } from './activity.js';
 import type { LocalEscapeMode, LocalStageExecutor } from './local-executor.js';
+import { resolveWorktreeSettings, writeWorktreePrefs, type WorktreePolicySettings } from './local-worktrees.js';
 import { WorktreeFileError } from './session-files.js';
 import type { AgentConfig } from './config.js';
 import type { ApprovalView } from './live-input.js';
@@ -41,8 +42,10 @@ import { SkillCatalogError, type LocalSkillCatalog, type SkillEngine, type Skill
 
 function sessionForWorkItem(
   cockpit: NonNullable<TaskCenterApiDeps['cockpit']>,
-  item: Pick<WorkItem, 'permissionMode' | 'model' | 'effort' | 'requestedAgents'>,
+  item: Pick<WorkItem, 'permissionMode' | 'model' | 'effort' | 'requestedAgents' | 'workspaceMode' | 'workspaceBaseRef' | 'worktreePinned'>,
   stage: StageTask,
+  project?: Pick<ProjectConfig, 'workspaceDir' | 'baseRef'>,
+  options?: { includeChangeStatus?: boolean },
 ) {
   const agent = cockpit.agents.find(candidate => candidate.id === (stage.agentId ?? item.requestedAgents?.develop));
   return cockpit.executor.session(
@@ -50,6 +53,14 @@ function sessionForWorkItem(
     item.permissionMode ?? agent?.permissionMode ?? 'auto',
     normalizeRequestedModel(item.model ?? agent?.model),
     normalizeRequestedEffort(item.effort),
+    {
+      ...(item.workspaceMode ? { mode: item.workspaceMode } : {}),
+      ...(item.workspaceBaseRef ? { baseRef: item.workspaceBaseRef } : {}),
+      ...(item.worktreePinned ? { pinned: true } : {}),
+      ...(project?.workspaceDir ? { projectWorkspaceDir: project.workspaceDir } : {}),
+      ...(project?.baseRef ? { projectBaseRef: project.baseRef } : {}),
+      ...(options?.includeChangeStatus ? { includeChangeStatus: true } : {}),
+    },
   );
 }
 
@@ -98,7 +109,15 @@ export interface TaskCenterApiDeps {
   tokens: AdminTokenStore;
   /** 已配置的项目；发布工作项时校验 projectId */
   projects: ProjectConfig[];
-  cockpit?: { executor: LocalStageExecutor; projectId: string; agents: AgentConfig[]; modelCatalog?: LocalModelCatalog; skillCatalog?: LocalSkillCatalog };
+  cockpit?: {
+    executor: LocalStageExecutor;
+    projectId: string;
+    agents: AgentConfig[];
+    modelCatalog?: LocalModelCatalog;
+    skillCatalog?: LocalSkillCatalog;
+    dataDir?: string;
+    worktreeDefaults?: Partial<WorktreePolicySettings>;
+  };
   /** 驾驶舱会话的附件存储；没有时上传接口返回 409，发布与发消息不接受附件 */
   attachments?: AttachmentStore;
   /** 模型费用账本，用于用量查询与解除封禁 */
@@ -773,8 +792,50 @@ export function createTaskCenterHandler(deps: TaskCenterApiDeps): RequestListene
         const counts = cockpit.skillCatalog.engineSkillCounts(status.engine, cockpitProject);
         return { ...status, ...counts };
       });
+      const sessionItems = store.listWorkItems(cockpit.projectId).filter(item => item.template === 'session').map(workItem => {
+        const stage = store.listStageTasks(workItem.id)[0];
+        const projectForItem = deps.projects.find(candidate => candidate.id === workItem.projectId) ?? cockpitProject;
+        const full = sessionForWorkItem(cockpit, workItem, stage, projectForItem, { includeChangeStatus: true });
+        if (!summary) return { workItem, stage, session: decorateSessionInterventions(full, store, workItem.id, stage) };
+        const rounds = full.rounds.slice(-limit);
+        const recent = { ...full, rounds,
+          history: { totalRounds: full.rounds.length, hasEarlier: rounds.length < full.rounds.length,
+            ...(rounds.length < full.rounds.length && rounds[0] ? { nextBeforeRound: rounds[0].number } : {}) } };
+        return { workItem, stage, session: decorateSessionInterventions(recent, store, workItem.id, stage) };
+      });
+      const projectGit = cockpitProject && typeof cockpit.executor.inspectProjectGit === 'function'
+        ? cockpit.executor.inspectProjectGit(cockpitProject.workspaceDir)
+        : undefined;
+      const activeLocalCount = sessionItems.filter(({ workItem, stage, session }) =>
+        !workItem.archivedAt
+        && session.state !== 'accepted'
+        && (session.workspace?.mode ?? workItem.workspaceMode ?? 'worktree') === 'local'
+        && (stage.status === 'claimed' || stage.status === 'ready'),
+      ).length;
+      const worktreeCount = sessionItems.filter(({ workItem, session }) =>
+        (session.workspace?.mode ?? workItem.workspaceMode ?? 'worktree') === 'worktree'
+        && session.workspace?.state !== 'unloaded'
+        && Boolean(session.worktree),
+      ).length;
+      const legacyCleanupCount = cockpitProject && typeof cockpit.executor.cachedProjectLegacyCleanupCount === 'function'
+        ? cockpit.executor.cachedProjectLegacyCleanupCount(store, deps.projects, cockpitProject.id)
+        : 0;
       return send(res, 200, { available: true,
-        project: deps.projects.filter(project => project.id === cockpit.projectId).map(({ id, name }) => ({ id, name }))[0],
+        project: cockpitProject
+          ? {
+              id: cockpitProject.id,
+              name: cockpitProject.name,
+              ...(projectGit ? {
+                isGitRepo: projectGit.isGitRepo,
+                ...(projectGit.currentBranch ? { currentBranch: projectGit.currentBranch } : {}),
+                ...(projectGit.headSha ? { headSha: projectGit.headSha } : {}),
+                branches: projectGit.branches,
+              } : {}),
+              activeLocalCount,
+              worktreeCount,
+              legacyCleanupCount,
+            }
+          : undefined,
         agents: cockpit.agents.map(({ id, role, engine, model, models, permissionMode }) => {
           const catalog = cockpit.modelCatalog?.catalogForAgent({ engine, model, models })
             ?? (isSessionModelEngine(engine) ? mergeAgentModelCatalog({ engine, agentModel: model, agentModels: models }) : undefined);
@@ -786,16 +847,7 @@ export function createTaskCenterHandler(deps: TaskCenterApiDeps): RequestListene
         }),
         todayInterventions: store.cockpitTodayInterventionCounts(cockpit.projectId),
         engines,
-        items: store.listWorkItems(cockpit.projectId).filter(item => item.template === 'session').map(workItem => {
-          const stage = store.listStageTasks(workItem.id)[0];
-          const full = sessionForWorkItem(cockpit, workItem, stage);
-          if (!summary) return { workItem, stage, session: decorateSessionInterventions(full, store, workItem.id, stage) };
-          const rounds = full.rounds.slice(-limit);
-          const recent = { ...full, rounds,
-            history: { totalRounds: full.rounds.length, hasEarlier: rounds.length < full.rounds.length,
-              ...(rounds.length < full.rounds.length && rounds[0] ? { nextBeforeRound: rounds[0].number } : {}) } };
-          return { workItem, stage, session: decorateSessionInterventions(recent, store, workItem.id, stage) };
-        }),
+        items: sessionItems,
       });
     }
     if (path === '/api/v1/cockpit/engines/refresh' && method === 'POST') {
@@ -979,7 +1031,78 @@ export function createTaskCenterHandler(deps: TaskCenterApiDeps): RequestListene
         throw new HttpError(409, (error as Error).message);
       }
     }
-    const cockpitSessionAction = /^\/api\/v1\/cockpit\/sessions\/([^/]+)\/(archive|delete-preview|delete)$/.exec(path);
+    if (path === '/api/v1/cockpit/worktrees' && method === 'GET') {
+      const cockpit = deps.cockpit;
+      if (!cockpit) throw new HttpError(409, '当前核心未启用本机驾驶舱');
+      const projectIdParam = url.searchParams.get('projectId')?.trim() || undefined;
+      if (projectIdParam && !projectIds.has(projectIdParam)) {
+        throw new HttpError(404, `项目不存在：${projectIdParam}`);
+      }
+      const prefsDir = cockpit.dataDir ?? cockpit.executor.dataDir;
+      const worktreeDir = cockpit.executor.worktreeDir;
+      const settings = resolveWorktreeSettings(prefsDir, cockpit.worktreeDefaults);
+      const mountedCount = cockpit.executor.countMountedWorktrees(store, deps.projects);
+      const items = await cockpit.executor.inventoryWorktrees(store, deps.projects, projectIdParam);
+      return send(res, 200, WorktreeInventoryResponseSchema.parse({
+        settings: { ...settings, worktreeDir, mountedCount },
+        items,
+      }));
+    }
+    if (path === '/api/v1/cockpit/worktrees/cleanup' && method === 'POST') {
+      const cockpit = deps.cockpit;
+      if (!cockpit) throw new HttpError(409, '当前核心未启用本机驾驶舱');
+      const parsed = WorktreeCleanupRequestSchema.safeParse(await readJson(req));
+      if (!parsed.success) throw new HttpError(400, parsed.error.issues[0]?.message ?? '清理请求无效');
+      const result = await cockpit.executor.cleanupWorktrees({
+        store,
+        projects: deps.projects,
+        targets: parsed.data.targets,
+        forceDirty: parsed.data.forceDirty,
+        runExclusive: deps.controls?.runExclusiveSessionAction
+          ? (workItemId, stageId, stopActive, reason, work) =>
+            deps.controls!.runExclusiveSessionAction!(workItemId, stageId, stopActive, reason, work)
+          : undefined,
+      });
+      return send(res, 200, WorktreeCleanupResultSchema.parse(result));
+    }
+    if (path === '/api/v1/cockpit/worktrees/settings') {
+      const cockpit = deps.cockpit;
+      if (!cockpit) throw new HttpError(409, '当前核心未启用本机驾驶舱');
+      const prefsDir = cockpit.dataDir ?? cockpit.executor.dataDir;
+      const worktreeDir = cockpit.executor.worktreeDir;
+      if (method === 'GET') {
+        const settings = resolveWorktreeSettings(prefsDir, cockpit.worktreeDefaults);
+        const mountedCount = cockpit.executor.countMountedWorktrees(store, deps.projects);
+        return send(res, 200, WorktreeSettingsSchema.parse({ ...settings, worktreeDir, mountedCount }));
+      }
+      if (method === 'PATCH') {
+        const parsed = WorktreeSettingsPatchSchema.safeParse(await readJson(req));
+        if (!parsed.success) throw new HttpError(400, parsed.error.issues[0]?.message ?? '设置参数无效');
+        const settings = writeWorktreePrefs(prefsDir, parsed.data, cockpit.worktreeDefaults);
+        if (settings.autoCleanup && settings.maxRetained > 0) {
+          const lru = await cockpit.executor.enforceWorktreeLru({
+            store,
+            projects: deps.projects,
+            autoCleanup: settings.autoCleanup,
+            maxRetained: settings.maxRetained,
+            runExclusive: deps.controls?.runExclusiveSessionAction
+              ? (workItemId, stageId, stopActive, reason, work) =>
+                deps.controls!.runExclusiveSessionAction!(workItemId, stageId, stopActive, reason, work)
+              : undefined,
+          });
+          return send(res, 200, WorktreeSettingsSchema.parse({
+            ...settings,
+            worktreeDir,
+            mountedCount: lru.mountedCount,
+            evicted: lru.evicted,
+          }));
+        }
+        const mountedCount = cockpit.executor.countMountedWorktrees(store, deps.projects);
+        return send(res, 200, WorktreeSettingsSchema.parse({ ...settings, worktreeDir, mountedCount, evicted: [] }));
+      }
+      throw new HttpError(405, '不支持的请求方法');
+    }
+    const cockpitSessionAction = /^\/api\/v1\/cockpit\/sessions\/([^/]+)\/(archive|delete-preview|delete|worktree\/unload|worktree\/rehydrate|worktree\/pin|worktree\/apply|worktree\/branch|worktree\/discard-snapshot)$/.exec(path);
     if (cockpitSessionAction) {
       const cockpit = deps.cockpit;
       if (!cockpit) throw new HttpError(409, '当前核心未启用本机驾驶舱');
@@ -987,14 +1110,21 @@ export function createTaskCenterHandler(deps: TaskCenterApiDeps): RequestListene
       const action = cockpitSessionAction[2];
       const item = store.getWorkItem(workItemId);
       if (!item) throw new HttpError(404, '会话不存在');
-      if (item.template !== 'session' || item.projectId !== cockpit.projectId) throw new HttpError(409, '仅本机驾驶舱会话支持此操作');
+      if (item.template !== 'session' || !projectIds.has(item.projectId) || item.projectId !== cockpit.projectId) {
+        throw new HttpError(409, '仅本机驾驶舱会话支持此操作');
+      }
       const stage = store.listStageTasks(item.id)[0];
       const project = deps.projects.find(candidate => candidate.id === item.projectId);
       if (!stage || !project) throw new HttpError(409, '会话阶段或项目配置不完整');
-      const exclusive = <T>(stopActive: boolean, reason: string, work: () => Promise<T> | T): Promise<T> =>
+      if (project.managedSource) throw new HttpError(409, '自动克隆项目不支持本机驾驶舱工作区操作');
+      const exclusive = <T>(
+        stopActive: boolean,
+        reason: string,
+        work: (helpers: { stopActiveRun: (stopReason?: string) => Promise<void> }) => Promise<T> | T,
+      ): Promise<T> =>
         deps.controls?.runExclusiveSessionAction
           ? deps.controls.runExclusiveSessionAction(item.id, stage.id, stopActive, reason, work)
-          : Promise.resolve(work());
+          : Promise.resolve(work({ stopActiveRun: async () => undefined }));
 
       if (action === 'archive') {
         if (method !== 'POST') throw new HttpError(405, '不支持的请求方法');
@@ -1002,8 +1132,218 @@ export function createTaskCenterHandler(deps: TaskCenterApiDeps): RequestListene
         if (!parsed.success) throw new HttpError(400, parsed.error.issues[0]?.message ?? '归档请求无效');
         try {
           const result = await exclusive(parsed.data.archived, '会话已归档', async () => {
-            if (parsed.data.archived) await cockpit.executor.stopForArchive(stage);
-            return store.archiveSessionWorkItem(item.id, parsed.data.archived, ADMIN_ACTOR);
+            let unloadResult: Awaited<ReturnType<LocalStageExecutor['unloadSessionWorktree']>> | undefined;
+            if (parsed.data.archived) {
+              const latestStage = store.getStageTask(stage.id) ?? stage;
+              await cockpit.executor.stopForArchive(latestStage);
+              if (typeof cockpit.executor.unloadSessionWorktree === 'function') {
+                unloadResult = await cockpit.executor.unloadSessionWorktree(item, latestStage, project, 'archive', { strictExternal: false });
+              }
+            }
+            const archived = store.archiveSessionWorkItem(item.id, parsed.data.archived, ADMIN_ACTOR);
+            return {
+              ...archived,
+              ...(unloadResult ? {
+                worktreeUnloaded: unloadResult.unloaded,
+                snapshotSaved: unloadResult.snapshotSaved,
+                ...(unloadResult.skippedReason && unloadResult.skippedReason !== 'local' ? { worktreeSkippedReason: unloadResult.skippedReason } : {}),
+                ...(unloadResult.hookError ? { hookError: unloadResult.hookError } : {}),
+              } : {}),
+            };
+          });
+          return send(res, 200, result);
+        } catch (error) {
+          if (error instanceof WorkItemControlError || error instanceof HttpError) throw error;
+          throw new HttpError(409, (error as Error).message);
+        }
+      }
+
+      if (action === 'worktree/unload') {
+        if (method !== 'POST') throw new HttpError(405, '不支持的请求方法');
+        const preSession = sessionForWorkItem(cockpit, item, stage);
+        const mode = preSession.workspace?.mode ?? item.workspaceMode ?? 'worktree';
+        if (mode === 'local') throw new HttpError(409, '本地模式会话不支持卸载工作区');
+        if (stage.attempts <= 0) throw new HttpError(409, '会话工作区尚未创建');
+        if (preSession.state === 'running' || preSession.pendingInputs.length > 0 || preSession.approvals.some(a => a.status === 'pending')) {
+          throw new HttpError(409, '当前轮次正在运行或有待处理输入/审批，请等待本轮结束后再卸载工作区');
+        }
+        try {
+          const result = await exclusive(false, '工作区已卸载', async ({ stopActiveRun }) => {
+            const latestStage = store.getStageTask(stage.id) ?? stage;
+            const liveSession = sessionForWorkItem(cockpit, item, latestStage);
+            if (liveSession.state === 'running' || liveSession.pendingInputs.length > 0 || liveSession.approvals.some(a => a.status === 'pending')) {
+              throw new HttpError(409, '当前轮次正在运行或有待处理输入/审批，请等待本轮结束后再卸载工作区');
+            }
+            if (cockpit.executor.hasExternalProcessForStage?.(latestStage)) {
+              throw new HttpError(409, '检测到外部终端仍在运行该会话进程，请先关闭终端后再卸载工作区');
+            }
+            const wasClaimed = latestStage.status === 'claimed';
+            if (wasClaimed) {
+              await stopActiveRun('工作区已卸载');
+              await cockpit.executor.stopForArchive(latestStage);
+            }
+            const unloaded = await cockpit.executor.unloadSessionWorktree(item, latestStage, project, 'manual', { strictExternal: true });
+            if (wasClaimed && (unloaded.unloaded || unloaded.alreadyUnloaded)) {
+              store.pauseSessionForWorktreeUnload(item.id);
+            }
+            return SessionWorktreeUnloadResultSchema.parse({
+              unloaded: unloaded.unloaded,
+              ...(unloaded.alreadyUnloaded ? { alreadyUnloaded: true } : {}),
+              snapshotSaved: unloaded.snapshotSaved,
+              ...(unloaded.archiveRef ? { archiveRef: unloaded.archiveRef } : {}),
+              branchRemoved: unloaded.branchRemoved,
+              ...(unloaded.skippedReason ? { skippedReason: unloaded.skippedReason } : {}),
+              ...(unloaded.hookError ? { hookError: unloaded.hookError } : {}),
+            });
+          });
+          return send(res, 200, result);
+        } catch (error) {
+          if (error instanceof WorkItemControlError || error instanceof HttpError) throw error;
+          throw new HttpError(409, (error as Error).message);
+        }
+      }
+
+      if (action === 'worktree/rehydrate') {
+        if (method !== 'POST') throw new HttpError(405, '不支持的请求方法');
+        const preSession = sessionForWorkItem(cockpit, item, stage);
+        const mode = preSession.workspace?.mode ?? item.workspaceMode ?? 'worktree';
+        if (mode === 'local') throw new HttpError(409, '本地模式会话无需恢复工作区');
+        if (stage.attempts <= 0) throw new HttpError(409, '会话工作区尚未创建');
+        try {
+          const result = await exclusive(false, '恢复工作区', async () => {
+            const latestStage = store.getStageTask(stage.id) ?? stage;
+            const rehydrated = await cockpit.executor.rehydrateSessionWorktree(item, latestStage, project);
+            return SessionWorktreeRehydrateResultSchema.parse({
+              rehydrated: rehydrated.rehydrated,
+              ...(rehydrated.alreadyMounted ? { alreadyMounted: true } : {}),
+              worktree: rehydrated.worktree,
+              ...(rehydrated.branch ? { branch: rehydrated.branch } : {}),
+              ...(rehydrated.restoredDirty ? { restoredDirty: true } : {}),
+              ...(rehydrated.archivePreserved ? { archivePreserved: true } : {}),
+              ...(rehydrated.warning ? { warning: rehydrated.warning } : {}),
+              ...(rehydrated.hookError ? { hookError: rehydrated.hookError } : {}),
+            });
+          });
+          return send(res, 200, result);
+        } catch (error) {
+          if (error instanceof WorkItemControlError || error instanceof HttpError) throw error;
+          throw new HttpError(409, (error as Error).message);
+        }
+      }
+
+      if (action === 'worktree/pin') {
+        if (method !== 'POST') throw new HttpError(405, '不支持的请求方法');
+        const parsed = SessionWorktreePinSchema.safeParse(await readJson(req));
+        if (!parsed.success) throw new HttpError(400, parsed.error.issues[0]?.message ?? '锁定请求无效');
+        const preSession = sessionForWorkItem(cockpit, item, stage, project);
+        const mode = preSession.workspace?.mode ?? item.workspaceMode ?? 'worktree';
+        if (mode === 'local') throw new HttpError(409, '本地模式会话不支持锁定 Worktree');
+        try {
+          const result = await exclusive(false, parsed.data.pinned ? '锁定工作区' : '取消锁定工作区', () => {
+            const updated = store.setWorktreePinned(item.id, parsed.data.pinned, ADMIN_ACTOR);
+            return SessionWorktreePinResultSchema.parse({
+              workItem: updated.workItem,
+              pinned: Boolean(updated.workItem.worktreePinned),
+              changed: updated.changed,
+            });
+          });
+          return send(res, 200, result);
+        } catch (error) {
+          if (error instanceof WorkItemControlError || error instanceof HttpError) throw error;
+          throw new HttpError(409, (error as Error).message);
+        }
+      }
+
+      if (action === 'worktree/apply') {
+        if (method !== 'POST') throw new HttpError(405, '不支持的请求方法');
+        const preSession = sessionForWorkItem(cockpit, item, stage, project);
+        const mode = preSession.workspace?.mode ?? item.workspaceMode ?? 'worktree';
+        if (mode === 'local') throw new HttpError(409, '本地模式会话已在主仓库目录中，无需应用回本地');
+        if (stage.attempts <= 0) throw new HttpError(409, '会话工作区尚未创建');
+        try {
+          const applied = await exclusive(false, '应用改动回主仓库', () => {
+            const latestStage = store.getStageTask(stage.id) ?? stage;
+            const liveSession = sessionForWorkItem(cockpit, item, latestStage, project);
+            if (liveSession.state === 'running') {
+              throw new HttpError(409, '当前轮次正在运行中，请等待本轮结束后再应用改动回主仓库');
+            }
+            return cockpit.executor.applySessionWorktree(item, latestStage, project);
+          });
+          if (applied.conflict) {
+            return send(res, 409, SessionWorktreeApplyResultSchema.parse({
+              applied: false,
+              conflict: true,
+              files: applied.files,
+              message: applied.message,
+              error: applied.message,
+            }));
+          }
+          if (!applied.applied) {
+            return send(res, 200, SessionWorktreeApplyResultSchema.parse({
+              applied: false,
+              files: applied.files,
+              reason: applied.reason,
+            }));
+          }
+          return send(res, 200, SessionWorktreeApplyResultSchema.parse({
+            applied: true,
+            files: applied.files,
+            appliedAt: applied.appliedAt,
+            appliedToHead: applied.appliedToHead,
+            ...(applied.usedThreeWay ? { usedThreeWay: true } : {}),
+          }));
+        } catch (error) {
+          if (error instanceof WorkItemControlError || error instanceof HttpError) throw error;
+          throw new HttpError(409, (error as Error).message);
+        }
+      }
+
+      if (action === 'worktree/branch') {
+        if (method !== 'POST') throw new HttpError(405, '不支持的请求方法');
+        const parsed = SessionWorktreeBranchSchema.safeParse(await readJson(req));
+        if (!parsed.success) throw new HttpError(400, parsed.error.issues[0]?.message ?? '分支名称无效');
+        const preSession = sessionForWorkItem(cockpit, item, stage, project);
+        const mode = preSession.workspace?.mode ?? item.workspaceMode ?? 'worktree';
+        if (mode === 'local') throw new HttpError(409, '本地模式会话不支持创建 Worktree 分支');
+        if (stage.attempts <= 0) throw new HttpError(409, '会话工作区尚未创建');
+        try {
+          const result = await exclusive(false, '创建本地分支', () => {
+            const latestStage = store.getStageTask(stage.id) ?? stage;
+            const liveSession = sessionForWorkItem(cockpit, item, latestStage, project);
+            if (liveSession.state === 'running') {
+              throw new HttpError(409, '当前轮次正在运行中，请等待本轮结束后再创建本地分支');
+            }
+            const created = cockpit.executor.createSessionWorktreeBranch(item, latestStage, project, parsed.data.name);
+            return SessionWorktreeBranchResultSchema.parse({
+              created: created.created,
+              branch: created.branch,
+              commit: created.commit,
+              wipCommitCreated: created.wipCommitCreated,
+            });
+          });
+          return send(res, 200, result);
+        } catch (error) {
+          if (error instanceof WorkItemControlError || error instanceof HttpError) throw error;
+          const message = (error as Error).message;
+          if (/格式无效|不符合 Git 规范/.test(message)) throw new HttpError(400, message);
+          throw new HttpError(409, message);
+        }
+      }
+
+      if (action === 'worktree/discard-snapshot') {
+        if (method !== 'POST') throw new HttpError(405, '不支持的请求方法');
+        const preSession = sessionForWorkItem(cockpit, item, stage, project);
+        const mode = preSession.workspace?.mode ?? item.workspaceMode ?? 'worktree';
+        if (mode === 'local') throw new HttpError(409, '本地模式会话不存在归档快照');
+        if (stage.attempts <= 0) throw new HttpError(409, '会话工作区尚未创建');
+        try {
+          const result = await exclusive(false, '丢弃归档快照', () => {
+            const latestStage = store.getStageTask(stage.id) ?? stage;
+            const discarded = cockpit.executor.discardSessionArchivedSnapshot(item, latestStage, project);
+            return SessionWorktreeDiscardSnapshotResultSchema.parse({
+              discarded: discarded.discarded,
+              ...(discarded.ref ? { ref: discarded.ref } : {}),
+            });
           });
           return send(res, 200, result);
         } catch (error) {
@@ -1042,8 +1382,14 @@ export function createTaskCenterHandler(deps: TaskCenterApiDeps): RequestListene
         const parsed = SessionDeleteSchema.safeParse(rawBody);
         if (!parsed.success) throw new HttpError(400, parsed.error.issues[0]?.message ?? '删除请求无效');
         try {
-          const result = await exclusive(true, '会话已删除', async () => {
+          const result = await exclusive(false, '会话已删除', async ({ stopActiveRun }) => {
             const latestStage = store.getStageTask(stage.id) ?? stage;
+            const liveSession = sessionForWorkItem(cockpit, item, latestStage);
+            const effectiveMode = liveSession.workspace?.mode ?? item.workspaceMode ?? 'worktree';
+            if (parsed.data.removeWorktree && effectiveMode === 'worktree' && cockpit.executor.hasExternalProcessForStage?.(latestStage)) {
+              throw new HttpError(409, '检测到外部终端仍在运行该会话进程，请先关闭终端后再清理 worktree');
+            }
+            await stopActiveRun('会话已删除');
             const cleanup = await cockpit.executor.cleanupSession(item, latestStage, project, { removeWorktree: parsed.data.removeWorktree });
             store.deleteSessionWorkItem(item.id, ADMIN_ACTOR);
             return { deleted: true, workItemId: item.id, ...cleanup };
@@ -1080,12 +1426,13 @@ export function createTaskCenterHandler(deps: TaskCenterApiDeps): RequestListene
       const stage = store.getStageTask(decodeURIComponent(sessionDiffs[1]));
       if (!stage) throw new HttpError(404, '阶段不存在');
       const item = store.getWorkItem(stage.workItemId);
-      if (!deps.cockpit || item?.template !== 'session') throw new HttpError(409, '仅本机驾驶舱会话支持改动视图');
+      if (!deps.cockpit || item?.template !== 'session' || item.projectId !== deps.cockpit.projectId) throw new HttpError(409, '仅本机驾驶舱会话支持改动视图');
       if (String(stage.attempts) !== url.searchParams.get('attempt')) throw new HttpError(409, '执行尝试已变化，请刷新后操作');
       const rawRound = url.searchParams.get('round');
       const round = rawRound === null ? undefined : Number(rawRound);
       if (round !== undefined && (!Number.isInteger(round) || round < 1)) throw new HttpError(400, 'round 必须是正整数');
-      try { return send(res, 200, deps.cockpit.executor.diff(stage, round, url.searchParams.get('file') ?? undefined)); }
+      const project = deps.projects.find(candidate => candidate.id === item.projectId);
+      try { return send(res, 200, deps.cockpit.executor.diff(stage, round, url.searchParams.get('file') ?? undefined, project?.workspaceDir)); }
       catch (error) { throw new HttpError(409, (error as Error).message); }
     }
     // 会话 worktree 的只读文件浏览：JSON 给文本 / 目录 / 类型，raw 只给图片的原始字节（偃师预览）
@@ -1094,13 +1441,14 @@ export function createTaskCenterHandler(deps: TaskCenterApiDeps): RequestListene
       const stage = store.getStageTask(decodeURIComponent(sessionFiles[1]));
       if (!stage) throw new HttpError(404, '阶段不存在');
       const item = store.getWorkItem(stage.workItemId);
-      if (!deps.cockpit || item?.template !== 'session') throw new HttpError(409, '仅本机驾驶舱会话支持浏览文件');
+      if (!deps.cockpit || item?.template !== 'session' || item.projectId !== deps.cockpit.projectId) throw new HttpError(409, '仅本机驾驶舱会话支持浏览文件');
       if (String(stage.attempts) !== url.searchParams.get('attempt')) throw new HttpError(409, '执行尝试已变化，请刷新后操作');
       const requested = url.searchParams.get('path');
       if (requested === null) throw new HttpError(400, '缺少 path');
+      const project = deps.projects.find(candidate => candidate.id === item.projectId);
       try {
-        if (!sessionFiles[2]) return send(res, 200, deps.cockpit.executor.file(stage, requested));
-        const image = deps.cockpit.executor.fileImage(stage, requested);
+        if (!sessionFiles[2]) return send(res, 200, deps.cockpit.executor.file(stage, requested, project?.workspaceDir));
+        const image = deps.cockpit.executor.fileImage(stage, requested, project?.workspaceDir);
         // 只按识别出的图片类型返回；SVG 放进 <img> 不会执行脚本，另加 CSP 防止被当成页面打开
         res.writeHead(200, { 'content-type': image.mediaType, 'content-length': image.bytes.length, 'x-content-type-options': 'nosniff',
           'content-security-policy': "default-src 'none'; style-src 'unsafe-inline'; sandbox", 'cache-control': 'no-store' });
@@ -1116,30 +1464,66 @@ export function createTaskCenterHandler(deps: TaskCenterApiDeps): RequestListene
       if (!cockpit || item.template !== 'session' || item.projectId !== cockpit.projectId) throw new HttpError(409, '仅本机驾驶舱会话支持转交');
       const parsed = SessionHandoffSchema.safeParse(await readJson(req));
       if (!parsed.success) throw new HttpError(400, parsed.error.issues[0]?.message ?? '转交请求无效');
-      const { requestId, agentId, round } = parsed.data;
+      const { requestId, agentId, round, workspaceMode: targetWorkspaceMode, includeLocalDirty, allowSameAgent } = parsed.data;
       const instruction = parsed.data.note ?? '';
       const attempt = url.searchParams.get('attempt');
-      const existing = store.sessionHandoffByRequest(requestId);
-      if (existing) {
+      const sourceSession = sessionForWorkItem(cockpit, item, stage);
+      const sourceMode = sourceSession.workspace?.mode ?? item.workspaceMode ?? 'worktree';
+      const isLocalToWorktree = sourceMode === 'local' && targetWorkspaceMode === 'worktree';
+      const expectedWorkspaceMode = isLocalToWorktree ? 'worktree' : undefined;
+      const expectedIncludeLocalDirty = isLocalToWorktree ? Boolean(includeLocalDirty) : undefined;
+      const existingRecord = store.sessionHandoffRecordByRequest(requestId);
+      if (existingRecord) {
+        if (existingRecord.deleted) {
+          throw new HttpError(409, '该转交请求对应的会话已被删除，请发起新的转交');
+        }
+        const existing = existingRecord.workItem;
         const source = existing.sessionSource!;
-        if (source.stageId !== stage.id || String(source.attempt) !== attempt || source.round !== round || source.instruction !== instruction || existing.requestedAgents?.develop !== agentId)
+        if (
+          source.stageId !== stage.id
+          || String(source.attempt) !== attempt
+          || source.round !== round
+          || source.instruction !== instruction
+          || source.workspaceMode !== expectedWorkspaceMode
+          || source.includeLocalDirty !== expectedIncludeLocalDirty
+          || existing.requestedAgents?.develop !== agentId
+        ) {
           throw new HttpError(409, '转交请求标识已用于另一项操作，请刷新后重试');
+        }
         return send(res, 200, { created: false, workItem: workItemView(existing.id) });
       }
       if (String(stage.attempts) !== attempt) throw new HttpError(409, '来源执行尝试已变化，请刷新后重试');
+      const sourceAgentId = stage.agentId ?? item.requestedAgents?.develop;
+      const canUseSameAgent = isLocalToWorktree && allowSameAgent !== false;
       const agent = cockpit.agents.find(candidate => candidate.id === agentId);
-      if (!agent || agentId === (stage.agentId ?? item.requestedAgents?.develop)) throw new HttpError(400, '请选择另一个已接入驾驶舱的 Agent');
+      if (!agent || (!canUseSameAgent && agentId === sourceAgentId)) throw new HttpError(400, '请选择另一个已接入驾驶舱的 Agent');
       if (!deps.controls) throw new HttpError(503, '该核心未启用调度，无法转交');
       const reason = deps.controls.requestedAgentsReason(item.projectId, { develop: agentId });
       if (reason) throw new HttpError(400, reason);
       const project = deps.projects.find(project => project.id === item.projectId)!;
       try {
-        const sourceAgentId = stage.agentId ?? item.requestedAgents?.develop;
         const sourceAgent = sourceAgentId ? cockpit.agents.find(candidate => candidate.id === sourceAgentId) : undefined;
-        const prepared = cockpit.executor.prepareSessionHandoff(item, stage, project, round, requestId, agentId, instruction, { sourceAgent });
-        const result = store.createSessionHandoff({ projectId: item.projectId, template: 'session', title: `接自 #${item.id.slice(0, 6).toUpperCase()} · ${item.title}`.slice(0, 200),
-          goal: prepared.goal, requestedAgents: { develop: agentId }, permissionMode: normalizePermissionMode(agent.engine, agent.permissionMode ?? 'auto'),
-          ...(prepared.attachments.length ? { attachments: prepared.attachments } : {}) }, prepared.source, prepared.permissionMode, ADMIN_ACTOR);
+        const prepared = cockpit.executor.prepareSessionHandoff(item, stage, project, round, requestId, agentId, instruction, {
+          sourceAgent,
+          ...(isLocalToWorktree ? { workspaceMode: 'worktree' as const, includeLocalDirty: Boolean(includeLocalDirty) } : {}),
+        });
+        const titlePrefix = isLocalToWorktree ? `Worktree 接自 #${item.id.slice(0, 6).toUpperCase()}` : `接自 #${item.id.slice(0, 6).toUpperCase()}`;
+        const result = store.createSessionHandoff(
+          {
+            projectId: item.projectId,
+            template: 'session',
+            title: `${titlePrefix} · ${item.title}`.slice(0, 200),
+            goal: prepared.goal,
+            requestedAgents: { develop: agentId },
+            permissionMode: normalizePermissionMode(agent.engine, agent.permissionMode ?? 'auto'),
+            workspaceMode: 'worktree',
+            ...(prepared.attachments.length ? { attachments: prepared.attachments } : {}),
+          },
+          prepared.source,
+          prepared.permissionMode,
+          ADMIN_ACTOR,
+          { allowSameAgent: canUseSameAgent },
+        );
         return send(res, result.created ? 201 : 200, { created: result.created, workItem: workItemView(result.workItem.id) });
       } catch (error) {
         if (error instanceof WorkItemControlError) throw error;
@@ -1151,16 +1535,28 @@ export function createTaskCenterHandler(deps: TaskCenterApiDeps): RequestListene
       const stage = store.getStageTask(decodeURIComponent(sessionEscape[1]));
       if (!stage) throw new HttpError(404, '阶段不存在');
       const item = store.getWorkItem(stage.workItemId);
-      if (!deps.cockpit || item?.template !== 'session') throw new HttpError(409, '仅本机驾驶舱会话可以交出到终端');
+      if (!deps.cockpit || item?.template !== 'session' || item.projectId !== deps.cockpit.projectId) throw new HttpError(409, '仅本机驾驶舱会话可以交出到终端');
       if (String(stage.attempts) !== url.searchParams.get('attempt')) throw new HttpError(409, '执行尝试已变化，请刷新后操作');
       if (stage.status !== 'claimed' && stage.status !== 'needs_attention') throw new HttpError(409, '这次会话当前不能交出');
       const parsed = SessionEscapeSchema.safeParse(await readJson(req));
       if (!parsed.success) throw new HttpError(400, parsed.error.issues[0]?.message ?? '交出模式无效');
       const agent = deps.cockpit.agents.find(candidate => candidate.id === (stage.agentId ?? item.requestedAgents?.develop));
+      const project = deps.projects.find(candidate => candidate.id === item.projectId);
       const before = sessionForWorkItem(deps.cockpit, item, stage);
+      const exclusiveEscape = deps.controls?.runExclusiveSessionAction
+        ? <T>(work: () => Promise<T> | T) => deps.controls!.runExclusiveSessionAction!(item.id, stage.id, false, '交出到终端', work)
+        : <T>(work: () => Promise<T> | T) => Promise.resolve(work());
       let result;
-      try { result = await deps.cockpit.executor.escape(stage, parsed.data.mode as LocalEscapeMode, ADMIN_ACTOR); }
-      catch (error) { throw new HttpError(409, (error as Error).message); }
+      try {
+        result = await exclusiveEscape(async () => {
+          const latestStage = store.getStageTask(stage.id) ?? stage;
+          if (latestStage.attempts !== stage.attempts) throw new HttpError(409, '执行尝试已变化，请刷新后操作');
+          return deps.cockpit!.executor.escape(latestStage, parsed.data.mode as LocalEscapeMode, ADMIN_ACTOR, { workItem: item, project });
+        });
+      } catch (error) {
+        if (error instanceof WorkItemControlError || error instanceof HttpError) throw error;
+        throw new HttpError(409, (error as Error).message);
+      }
       if (!(before as { handoff?: { at: string; mode: LocalEscapeMode; command: string } }).handoff) store.recordSessionIntervention({ sourceKey: `escape:${stage.id}:${stage.attempts}`, projectId: item.projectId, workItemId: item.id,
         stageId: stage.id, attempt: stage.attempts, agentId: stage.agentId ?? agent?.id, category: 'escape', subtype: parsed.data.mode,
         permissionMode: before.permissionMode, actor: ADMIN_ACTOR });
@@ -1199,9 +1595,9 @@ export function createTaskCenterHandler(deps: TaskCenterApiDeps): RequestListene
     if (sessionAccept && method === 'POST') {
       const stage = store.getStageTask(decodeURIComponent(sessionAccept[1]));
       if (!stage) throw new HttpError(404, '阶段不存在');
-      if (!deps.cockpit || store.getWorkItem(stage.workItemId)?.template !== 'session') throw new HttpError(409, '仅本机驾驶舱会话可以验收');
+      const item = store.getWorkItem(stage.workItemId);
+      if (!deps.cockpit || item?.template !== 'session' || item.projectId !== deps.cockpit.projectId) throw new HttpError(409, '仅本机驾驶舱会话可以验收');
       if (String(stage.attempts) !== url.searchParams.get('attempt')) throw new HttpError(409, '执行尝试已变化，请刷新后操作');
-      const item = store.getWorkItem(stage.workItemId)!;
       const agent = deps.cockpit.agents.find(candidate => candidate.id === (stage.agentId ?? item.requestedAgents?.develop));
       const session = sessionForWorkItem(deps.cockpit, item, stage);
       if (deps.cockpit.executor.isParked(stage)) {
@@ -1210,7 +1606,7 @@ export function createTaskCenterHandler(deps: TaskCenterApiDeps): RequestListene
           ? <T>(work: () => Promise<T> | T) => deps.controls!.runExclusiveSessionAction!(item.id, stage.id, false, '验收休眠会话', work)
           : <T>(work: () => Promise<T> | T) => Promise.resolve(work());
         try {
-          await exclusive(() => {
+          await exclusive(async () => {
             const latestItem = store.getWorkItem(item.id);
             const latestStage = store.getStageTask(stage.id);
             if (!latestItem || latestItem.archivedAt) throw new HttpError(409, '会话已归档，请先取消归档后再操作');
@@ -1223,6 +1619,11 @@ export function createTaskCenterHandler(deps: TaskCenterApiDeps): RequestListene
             const completed = store.acceptParkedSession(latestStage.id, latestStage.attempts, latestSession.rounds.at(-1)?.conclusion ?? '');
             if (!completed) throw new HttpError(409, '会话状态已变化，请刷新后操作');
             deps.cockpit!.executor.markParkedAccepted(latestStage);
+            const project = deps.projects.find(candidate => candidate.id === latestItem.projectId);
+            if (project && typeof deps.cockpit!.executor.unloadSessionWorktree === 'function') {
+              try { await deps.cockpit!.executor.unloadSessionWorktree(latestItem, latestStage, project, 'accept', { strictExternal: false }); }
+              catch { /* best-effort unload on parked accept */ }
+            }
           });
         } catch (error) {
           if (error instanceof WorkItemControlError || error instanceof HttpError) throw error;
@@ -1607,8 +2008,25 @@ export function createTaskCenterHandler(deps: TaskCenterApiDeps): RequestListene
           if (input.machineId) throw new HttpError(400, '驾驶舱会话在本机执行，不绑定远端机器');
           if (!deps.cockpit.agents.some(agent => agent.id === requestedAgents?.develop)) throw new HttpError(400, '请选择已接入驾驶舱的 Agent');
           const selectedAgent = deps.cockpit.agents.find(agent => agent.id === requestedAgents?.develop)!;
+          const project = deps.projects.find(p => p.id === input.projectId)!;
+          const workspaceMode = input.workspaceMode ?? 'local';
+          if (workspaceMode === 'local' && input.workspaceBaseRef) {
+            throw new HttpError(400, '本地模式无需指定 Worktree 基准分支');
+          }
+          if (workspaceMode === 'worktree') {
+            const gitInfo = typeof deps.cockpit.executor.inspectProjectGit === 'function'
+              ? deps.cockpit.executor.inspectProjectGit(project.workspaceDir)
+              : undefined;
+            if (gitInfo && !gitInfo.isGitRepo) throw new HttpError(400, '当前项目目录不是 Git 仓库，仅支持本地模式');
+            if (input.workspaceBaseRef) {
+              try { deps.cockpit.executor.validateBaseRef?.(project.workspaceDir, input.workspaceBaseRef); }
+              catch (error) { throw new HttpError(400, (error as Error).message); }
+            } else if (gitInfo && !gitInfo.headSha) {
+              throw new HttpError(400, '项目仓库还没有任何提交，请先提交一次或使用本地模式');
+            }
+          }
+          input.workspaceMode = workspaceMode;
           if (requestedSkills?.length && deps.cockpit.skillCatalog && isSessionModelEngine(selectedAgent.engine)) {
-            const project = deps.projects.find(p => p.id === input.projectId);
             validatedSkills = deps.cockpit.skillCatalog.resolveAllowedSkills({
               engine: selectedAgent.engine,
               requested: requestedSkills,
@@ -1632,6 +2050,7 @@ export function createTaskCenterHandler(deps: TaskCenterApiDeps): RequestListene
           if (input.permissionMode) throw new HttpError(400, '权限模式仅适用于本机驾驶舱会话');
           if (input.model !== undefined) throw new HttpError(400, '启动模型仅适用于本机驾驶舱会话');
           if (input.effort !== undefined) throw new HttpError(400, '思考强度仅适用于本机驾驶舱会话');
+          if (input.workspaceMode !== undefined || input.workspaceBaseRef !== undefined) throw new HttpError(400, '工作区模式仅适用于本机驾驶舱会话');
         }
         if (input.machineId) {
           // 机器准入在发布时核对一次；之后机器被吊销或改了项目范围，调度时停在等待并写明原因
@@ -1839,7 +2258,7 @@ export function createTaskCenterHandler(deps: TaskCenterApiDeps): RequestListene
       res.setHeader('access-control-allow-origin', origin);
       res.setHeader('vary', 'Origin');
       res.setHeader('access-control-allow-headers', 'authorization, content-type, last-event-id, x-attachment-name');
-      res.setHeader('access-control-allow-methods', 'GET, POST, PUT, DELETE, OPTIONS');
+      res.setHeader('access-control-allow-methods', 'GET, POST, PUT, PATCH, DELETE, OPTIONS');
       res.setHeader('access-control-max-age', '600');
     }
     if (req.method === 'OPTIONS') {
