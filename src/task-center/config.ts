@@ -446,6 +446,7 @@ const TaskCenterConfigSchema = z.object({
   executor: z.enum(['mock', 'docker', 'local']).default('mock'),
   /** 驾驶舱：可信本机仓库，CLI 使用用户自己的登录与配置，不经过模型代理。 */
   local: z.object({
+    /** 驾驶舱的默认项目（全部本机项目都会纳入）；省略时取第一个本机项目，填写时须是有 workspaceDir 的项目 */
     projectId: z.string().min(1).optional(),
     worktreeDir: z.string().min(1).default(join(homedir(), '.agent-os', 'worktrees')),
     claudeCommand: z.array(z.string().min(1)).min(1).default(['claude']),
@@ -553,9 +554,12 @@ const TaskCenterConfigSchema = z.object({
 }).superRefine((config, ctx) => {
   const projectsById = new Map(config.projects.map(project => [project.id, project]));
   if (config.executor === 'local') {
-    const project = config.local.projectId ? projectsById.get(config.local.projectId) : config.projects.length === 1 ? config.projects[0] : undefined;
-    if (!project) ctx.addIssue({ code: 'custom', path: ['local', 'projectId'], message: '本机执行须指定 local.projectId（只有一个项目时可省略）' });
-    else if (!project.workspaceDir) ctx.addIssue({ code: 'custom', path: ['projects', config.projects.indexOf(project), 'workspaceDir'], message: '本机执行需要已有的本机可信仓库，不自动克隆' });
+    // 驾驶舱自动纳入全部本机项目；自动克隆的项目静默不纳入，local.projectId 只是可选的默认项目
+    const defaultId = config.local.projectId;
+    const preferred = defaultId ? projectsById.get(defaultId) : undefined;
+    if (defaultId && !preferred) ctx.addIssue({ code: 'custom', path: ['local', 'projectId'], message: `local.projectId 引用了不存在的项目 ${defaultId}` });
+    else if (preferred && !isLocalCockpitProject(preferred)) ctx.addIssue({ code: 'custom', path: ['local', 'projectId'], message: `local.projectId 指向的项目 ${defaultId} 没有本机仓库（由核心自动克隆），不能作为驾驶舱默认项目` });
+    if (!config.projects.some(isLocalCockpitProject)) ctx.addIssue({ code: 'custom', path: ['projects'], message: '本机执行至少需要一个已有本机可信仓库（workspaceDir）的项目，驾驶舱不自动克隆' });
   }
   const connections = new Map<string, ModelConnection>();
   for (const [index, connection] of config.connections.entries()) {
@@ -700,6 +704,27 @@ function resolveRepository<T extends { caFile?: string } | undefined>(repository
 /** 自动克隆的项目仓库位置：数据目录下的裸仓库，由核心用 GitHub App 凭证同步 */
 export function managedSourcePath(dataDir: string, projectId: string): string {
   return join(dataDir, 'sources', `${projectId}.git`);
+}
+
+/**
+ * 能进驾驶舱的本机项目：配了本机仓库（workspaceDir），不是核心自动克隆的。
+ * 解析前（workspaceDir 可省略）与解析后（managedSource 标记）的项目都适用。
+ */
+export function isLocalCockpitProject(project: { workspaceDir?: string; managedSource?: boolean }): boolean {
+  return !project.managedSource && Boolean(project.workspaceDir);
+}
+
+/**
+ * 驾驶舱的本机项目与默认项目：默认项目置顶，其余按 config.projects 的配置顺序。
+ * 默认项目取 local.projectId，省略时取第一个本机项目。
+ * @throws 没有任何本机项目时（executor: local 的配置在解析时已拒绝）
+ */
+export function resolveCockpitProjects(config: Pick<TaskCenterConfig, 'local' | 'projects'>): { defaultProjectId: string; projects: ProjectConfig[] } {
+  const local = config.projects.filter(isLocalCockpitProject);
+  const preferred = config.local.projectId ? local.find(project => project.id === config.local.projectId) : undefined;
+  const defaultProject = preferred ?? local[0];
+  if (!defaultProject) throw new Error('没有可用于驾驶舱的本机项目：至少需要一个配置了 workspaceDir 的项目');
+  return { defaultProjectId: defaultProject.id, projects: [defaultProject, ...local.filter(project => project !== defaultProject)] };
 }
 
 /**

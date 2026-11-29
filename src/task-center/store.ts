@@ -769,7 +769,11 @@ export interface InterventionFilters {
   to?: string;
 }
 export type InterventionCounts = Record<InterventionCategory, number>;
+/** 驾驶舱介入统计的项目范围：单个项目，或一组本机项目（多项目驾驶舱；空数组即没有项目） */
+export type InterventionProjectScope = string | readonly string[];
 export interface InterventionSummary {
+  /** 按单个项目统计时的项目 id；按一组项目统计时不给 */
+  projectId?: string;
   from?: string;
   to?: string;
   totals: InterventionCounts;
@@ -778,10 +782,16 @@ export interface InterventionSummary {
   bySubtype: Array<{ category: InterventionCategory; subtype: string; count: number }>;
   byPermissionMode: Array<{ mode: CockpitPermissionMode | 'unknown'; called: number; proactive: number; count: number }>;
   byAgent: Array<{ agentId: string | 'unknown'; called: number; proactive: number; count: number }>;
-  perWorkItem: Array<{ workItemId: string; title: string; agentId?: string; counts: InterventionCounts; northStarTotal: number }>;
+  perWorkItem: Array<{ workItemId: string; projectId?: string; title: string; agentId?: string; counts: InterventionCounts; northStarTotal: number }>;
 }
 function emptyInterventionCounts(): InterventionCounts {
   return { called: 0, proactive: 0, acceptance: 0, handoff: 0, escape: 0 };
+}
+/** 项目范围 → `project_id IN (?, …)` 及其参数；空范围返回 undefined，由调用方直接给出空结果（不拼 `IN ()`） */
+function projectScopeClause(scope: InterventionProjectScope): { sql: string; values: string[] } | undefined {
+  const ids = typeof scope === 'string' ? [scope] : [...new Set(scope)];
+  if (ids.length === 0) return undefined;
+  return { sql: `project_id IN (${ids.map(() => '?').join(', ')})`, values: ids };
 }
 
 /** 看板快照：workItems 反映的正是 seq 之前（含）全部事件后的状态 */
@@ -1366,14 +1376,22 @@ export class TaskStore {
     return rows.map(toIntervention);
   }
 
-  /** 返回当前有效分类；被更正的原始记录仍可通过 listInterventions 读取。 */
-  private listEffectiveInterventions(filters: InterventionFilters = {}): Intervention[] {
+  /**
+   * 返回当前有效分类；被更正的原始记录仍可通过 listInterventions 读取。
+   * @param filters projectIds 给出时按这组项目过滤（空数组返回空列表），优先于 projectId
+   */
+  private listEffectiveInterventions(filters: InterventionFilters & { projectIds?: readonly string[] } = {}): Intervention[] {
     const clauses: string[] = [
       'id NOT IN (SELECT supersedes_id FROM interventions WHERE supersedes_id IS NOT NULL)',
       'work_item_id IN (SELECT id FROM work_items WHERE deleted_at IS NULL)',
     ];
     const values: string[] = [];
-    if (filters.projectId) { clauses.push('project_id = ?'); values.push(filters.projectId); }
+    const scope = filters.projectIds ?? filters.projectId;
+    if (scope !== undefined) {
+      const projects = projectScopeClause(scope);
+      if (!projects) return [];
+      clauses.push(projects.sql); values.push(...projects.values);
+    }
     if (filters.workItemId) { clauses.push('work_item_id = ?'); values.push(filters.workItemId); }
     if (filters.from) { clauses.push('created_at >= ?'); values.push(filters.from); }
     if (filters.to) { clauses.push('created_at < ?'); values.push(filters.to); }
@@ -1401,25 +1419,36 @@ export class TaskStore {
     return result;
   }
 
-  cockpitTodayInterventionCounts(projectId: string): InterventionCounts {
+  /**
+   * 驾驶舱今天（本机时区）各类介入的次数。
+   * @param projects 单个项目，或多项目驾驶舱的一组本机项目（合计）；空数组返回全零
+   */
+  cockpitTodayInterventionCounts(projects: InterventionProjectScope): InterventionCounts {
     const date = new Date(this.now());
     const from = new Date(date.getFullYear(), date.getMonth(), date.getDate()).toISOString();
     const to = new Date(date.getFullYear(), date.getMonth(), date.getDate() + 1).toISOString();
     const counts = emptyInterventionCounts();
-    const rows = this.db.prepare('SELECT category, COUNT(*) AS count FROM interventions WHERE id NOT IN (SELECT supersedes_id FROM interventions WHERE supersedes_id IS NOT NULL) AND work_item_id IN (SELECT id FROM work_items WHERE deleted_at IS NULL) AND project_id = ? AND created_at >= ? AND created_at < ? GROUP BY category')
-      .all(projectId, from, to) as Row[];
+    const scope = projectScopeClause(projects);
+    if (!scope) return counts;
+    const rows = this.db.prepare(`SELECT category, COUNT(*) AS count FROM interventions WHERE id NOT IN (SELECT supersedes_id FROM interventions WHERE supersedes_id IS NOT NULL) AND work_item_id IN (SELECT id FROM work_items WHERE deleted_at IS NULL) AND ${scope.sql} AND created_at >= ? AND created_at < ? GROUP BY category`)
+      .all(...scope.values, from, to) as Row[];
     for (const row of rows) counts[row.category as InterventionCategory] = row.count as number;
     return counts;
   }
 
-  cockpitInterventionSummary(projectId: string, filters: Omit<InterventionFilters, 'projectId'> = {}): InterventionSummary {
-    const interventions = this.listEffectiveInterventions({ projectId, ...filters });
+  /**
+   * 驾驶舱介入汇总：按类别、子类、权限模式、Agent 与会话。
+   * @param projects 单个项目（结果带 projectId），或多项目驾驶舱的一组本机项目（合计）；空数组返回全零
+   */
+  cockpitInterventionSummary(projects: InterventionProjectScope, filters: Omit<InterventionFilters, 'projectId'> = {}): InterventionSummary {
+    const projectIds = typeof projects === 'string' ? [projects] : projects;
+    const interventions = this.listEffectiveInterventions({ ...filters, projectIds });
     const totals = emptyInterventionCounts();
     const categories = new Map<InterventionCategory, number>();
     const subtypes = new Map<string, number>();
     const modes = new Map<string, { called: number; proactive: number; count: number }>();
     const agents = new Map<string, { called: number; proactive: number; count: number }>();
-    const perTask = new Map<string, { title: string; agentId?: string; counts: InterventionCounts }>();
+    const perTask = new Map<string, { projectId: string; title: string; agentId?: string; counts: InterventionCounts }>();
     for (const intervention of interventions) {
       totals[intervention.category]++;
       categories.set(intervention.category, (categories.get(intervention.category) ?? 0) + 1);
@@ -1439,27 +1468,29 @@ export class TaskStore {
       agents.set(agentKey, agent);
       if (!perTask.has(intervention.workItemId)) {
         const item = this.getWorkItem(intervention.workItemId);
-        perTask.set(intervention.workItemId, { title: item?.title ?? intervention.workItemId, agentId: intervention.agentId, counts: emptyInterventionCounts() });
+        perTask.set(intervention.workItemId, { projectId: intervention.projectId, title: item?.title ?? intervention.workItemId, agentId: intervention.agentId, counts: emptyInterventionCounts() });
       }
       perTask.get(intervention.workItemId)!.counts[intervention.category]++;
     }
-    const taskRows = this.db.prepare(`SELECT id, title FROM work_items WHERE project_id = ? AND template = 'session' AND deleted_at IS NULL
+    const scope = projectScopeClause(projectIds);
+    const taskRows = scope ? this.db.prepare(`SELECT id, project_id, title FROM work_items WHERE ${scope.sql} AND template = 'session' AND deleted_at IS NULL
       ${filters.from ? 'AND created_at >= ?' : ''} ${filters.to ? 'AND created_at < ?' : ''} ORDER BY created_at, id`)
-      .all(projectId, ...(filters.from ? [filters.from] : []), ...(filters.to ? [filters.to] : [])) as Row[];
-    for (const row of taskRows) if (!perTask.has(row.id as string)) perTask.set(row.id as string, { title: row.title as string, counts: emptyInterventionCounts() });
+      .all(...scope.values, ...(filters.from ? [filters.from] : []), ...(filters.to ? [filters.to] : [])) as Row[] : [];
+    for (const row of taskRows) if (!perTask.has(row.id as string)) perTask.set(row.id as string, { projectId: row.project_id as string, title: row.title as string, counts: emptyInterventionCounts() });
     const taskCount = taskRows.length;
     const called = totals.called;
     const proactive = totals.proactive;
     const groupedModes = [...modes].map(([mode, count]) => ({ mode: mode as CockpitPermissionMode | 'unknown', ...count }));
     const groupedAgents = [...agents].map(([agentId, count]) => ({ agentId, ...count }));
     return {
+      ...(typeof projects === 'string' ? { projectId: projects } : {}),
       ...(filters.from ? { from: filters.from } : {}), ...(filters.to ? { to: filters.to } : {}), totals,
       averagePerTask: { called: taskCount ? called / taskCount : 0, proactive: taskCount ? proactive / taskCount : 0,
         northStarTotal: taskCount ? (called + proactive) / taskCount : 0, taskCount },
       byCategory: [...categories].map(([category, count]) => ({ category, count })),
       bySubtype: [...subtypes].map(([key, count]) => { const [category, subtype] = key.split('\u0000'); return { category: category as InterventionCategory, subtype, count }; }),
       byPermissionMode: groupedModes, byAgent: groupedAgents,
-      perWorkItem: [...perTask].map(([workItemId, item]) => ({ workItemId, title: item.title, ...(item.agentId ? { agentId: item.agentId } : {}), counts: item.counts,
+      perWorkItem: [...perTask].map(([workItemId, item]) => ({ workItemId, projectId: item.projectId, title: item.title, ...(item.agentId ? { agentId: item.agentId } : {}), counts: item.counts,
         northStarTotal: item.counts.called + item.counts.proactive })),
     };
   }
@@ -1638,6 +1669,14 @@ export class TaskStore {
     const rows = projectId
       ? this.db.prepare('SELECT * FROM work_items WHERE project_id = ? AND deleted_at IS NULL ORDER BY created_at, id').all(projectId)
       : this.db.prepare('SELECT * FROM work_items WHERE deleted_at IS NULL ORDER BY created_at, id').all();
+    return (rows as Row[]).map(toWorkItem);
+  }
+
+  /** 多项目驾驶舱：这组项目里未删除的会话（session 模板），按创建时间；空数组返回空列表 */
+  listSessionWorkItems(projectIds: readonly string[]): WorkItem[] {
+    const scope = projectScopeClause(projectIds);
+    if (!scope) return [];
+    const rows = this.db.prepare(`SELECT * FROM work_items WHERE ${scope.sql} AND template = 'session' AND deleted_at IS NULL ORDER BY created_at, id`).all(...scope.values);
     return (rows as Row[]).map(toWorkItem);
   }
 
