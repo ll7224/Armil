@@ -175,8 +175,8 @@
 - `desktop/src/ui/discussion.ts` — 与产品经理的多轮对话：项目对话用紧凑形式；任务的「直接和它对话」（大厅 L5，`talkSheet`）在加宽的抽屉里打开，顶部蓝色横幅「你在直接和 <Agent> 对话，总管只旁观」与「交还总管」（收起抽屉并交给总管）、读了哪些代码按时间展开在回复上方、正在回复时可「打断这一步」（`POST /api/v1/work-items/<id>/discussion/interrupt`，核心 `DiscussionService.interrupt` 中止这次回复、记为「你打断了这一步」，可重试）；任务详情只放入口（`talkEntry`：最近一条摘要 + 「直接和它对话」），决定区照常跟着这个任务
 - `desktop/src/ui/activity.ts` — 看执行中的 Agent 在做什么（大厅 L6 的第一步）：`watchableStage` 取最近一个由 Agent（非核心）执行的阶段，任务详情的 `watchEntry` 给出「看它在做什么」，`watchSheet` 在加宽的抽屉里按时间排列步骤，执行中每 4 秒与阶段事件时刷新；核心给出 `input.available` 时输入框可补充消息（它做完当前这一步后看到），并列出补充过的消息与是否送达，否则停用并写明原因；直接接管（PC-07 第二片）：横幅 `watchBannerHtml` 在能接管时给出「接管」，接管后为「你在直接和 coder 对话，总管只旁观」与「打断这一步」「交还总管」（交还先在界面里确认一次），操作失败的原因写在横幅上；接管期间白名单外的工具调用由 `watchApprovalsHtml` 在输入框上方以红色卡片「允许这一次 / 拒绝」等你决定（视图里唯一的红色），回答过的与按白名单拒绝的记在过程里；「交给总管」「回到任务详情」；执行受阻、会话记录还在时横幅给出「接着这次会话」（同重试的控制接口，action 为 resume），续接的这次横幅写明「接着第 N 次的会话」
 - `desktop/src/ui/detail.ts` / `connect.ts` — 任务详情与决定区（红色只给人的决定）、连接画面
-- 视觉方向「图纸大厅」：亮为白天的图纸、暗为「石墨炭夜」（#111214 / #18191c，提亮信号色），四种语义色（进行中信号蓝、等你处理红、经过墨色、已完成淡灰），契约写在 `desktop/index.html` 的 body 开头注释里；`desktop/DESIGN.md`（精简 map，完整正文见 `desktop/.impeccable/design-full.md`）是视觉系统的规范：token 在 frontmatter，四条命名规则（红色只给决定、四种语义、夜间重写、四档字号）
-- `desktop/.impeccable/design.json` — `DESIGN.md` 的配套设计数据（schemaVersion 2）：颜色显示名与色阶、阴影、动效、断点、叙述规则与可独立渲染的组件示例（决定按钮、主 / 线框按钮、输入框、范围按钮、等你处理的一行、进度图的任务线、提议卡）；颜色与排版原始 token 以 `DESIGN.md` frontmatter 为准，两者一起更新。
+- 视觉规范以 `desktop/DESIGN.md`（同步保存在 `desktop/.impeccable/design-full.md`）为准，**以后所有页面与组件设计必须严格遵循**：苹果官网极简风格，90% 黑白灰中性色 + 10% 单一强调色，禁止嵌套卡片/大框套小框/多余分割线/标语副标题解释文字/渐变霓虹复杂阴影；全局 Geist 字体（标题 18px 600/700 `#181818`，正文 16px/14px 400/500 `#181818` / `#6A6A6A`）；4px 整数倍硬栅格 + 1.5 倍留白；圆角 8px～40px 按尺寸层级取值；Reicon 图标（18px 本体、1.5px 线宽、24px × 24px 透明外框）；次要控件按意图显示、桌面端多级菜单须实现开启/关闭延时与安全三角区；写完代码必须以浏览器真实视觉渲染结果验收对齐、换行、留白与遮挡。
+- `desktop/.impeccable/design.json` — `DESIGN.md` 的配套设计数据（schemaVersion 2）：颜色色阶、阴影、动效、断点、叙述规则与可独立渲染的组件示例；颜色与排版原始 token 以 `desktop/DESIGN.md` frontmatter 为准，两者同步更新。
 - 核心 `listen.corsOrigins` 默认只放行 `tauri://localhost`、`http://tauri.localhost` 与开发服务器 `http://localhost:1420`
 
 ## 约定
@@ -187,6 +187,7 @@
 - 新的无人值守 Worker 不得使用 `--dangerously-skip-permissions` / `--yolo` / `--dangerously-bypass-approvals-and-sandbox`；执行边界由容器与核心代理保证
 - 任务中心价格表只填厂商官方单价，仅用于折算费用；模型调用只统计、不限额，不设预算、不因费用拦截（D21），费用失控由中转 Key 额度兜底
 - 话题隔离：一个飞书 Thread 绑定一个独立的 CLI 会话，保持上下文连贯
+- 前端界面设计强制规范：后续所有页面与组件设计必须严格遵守 `desktop/DESIGN.md`（苹果官网极简、90/10 中性色与单一强调色、Geist 字体、4px 栅格与 1.5 倍留白、8px–40px 圆角、Reicon 18px/1.5px/24×24 图标、按意图显现控件、多级菜单延时与安全三角区、真实浏览器渲染验收）
 
 ## 错题本
 
