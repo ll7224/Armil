@@ -39,7 +39,7 @@ import { DiscussionService } from './discussion.js';
 import { maskCodeSecrets, sensitiveFileLabel } from './delivery-checks.js';
 import { createEgressProxyServer } from './egress-proxy.js';
 import { ensureGateway } from './gateway.js';
-import { codeHostEnvironment, corePublicUrl, loadTaskCenterConfig, modelEnvironment, workerEntryUrl } from './config.js';
+import { codeHostEnvironment, corePublicUrl, loadTaskCenterConfig, modelEnvironment, resolveCockpitProjects, workerEntryUrl } from './config.js';
 import { CoreLock } from './core-lock.js';
 import { openDatabase } from './db.js';
 import { createMockExecutor, RoutingExecutor } from './executor.js';
@@ -94,6 +94,15 @@ const proxyOrigin = `http://${config.modelProxy.host}:${config.modelProxy.port}`
  * Docker 不可用时 CLI 类阶段停在就绪并展示原因，绝不退回宿主机直接执行；每分钟重新自检一次。
  */
 const agents = new AgentRegistry(config.agents, config.projects, config.connections, modelEnv, nativeLocal);
+/** 驾驶舱：全部本机项目（默认项目置顶）；自动克隆的项目不纳入 */
+const cockpitProjects = nativeLocal ? resolveCockpitProjects(config) : undefined;
+/** 驾驶舱 Agent（三种本机 CLI 引擎）→ 它有研发准入的本机项目；一个都没有的 Agent 不进驾驶舱 */
+const cockpitAgentProjectIds: Record<string, string[]> = {};
+if (cockpitProjects) for (const agent of config.agents) {
+  if (agent.engine !== 'claude-code' && agent.engine !== 'agy' && agent.engine !== 'codex') continue;
+  const projectIds = cockpitProjects.projects.map(project => project.id).filter(projectId => agents.eligible('develop', projectId).some(candidate => candidate.id === agent.id));
+  if (projectIds.length > 0) cockpitAgentProjectIds[agent.id] = projectIds;
+}
 const docker = new DockerCli();
 let dockerUnavailable: string | undefined;
 /** 远端机器（D24）：配置了 Worker 入口且使用 Docker 执行器时启用；在下方准备好工作区后创建 */
@@ -279,10 +288,12 @@ const server = createTaskCenterServer({
   engineOf: agentId => agents.get(agentId)?.engine,
   ...(localCli instanceof DockerStageExecutor || localCli instanceof LocalStageExecutor ? { liveInput: localCli } : {}),
   ...(localCli instanceof LocalStageExecutor ? { attachments: new AttachmentStore(config.dataDir) } : {}),
-  ...(localCli instanceof LocalStageExecutor ? { cockpit: {
+  ...(localCli instanceof LocalStageExecutor && cockpitProjects ? { cockpit: {
     executor: localCli,
-    projectId: config.local.projectId ?? config.projects[0].id,
-    agents: config.agents.filter(agent => (agent.engine === 'claude-code' || agent.engine === 'agy' || agent.engine === 'codex') && agents.eligible('develop', config.local.projectId ?? config.projects[0].id).some(candidate => candidate.id === agent.id)),
+    projectId: cockpitProjects.defaultProjectId,
+    projectIds: cockpitProjects.projects.map(project => project.id),
+    agents: config.agents.filter(agent => cockpitAgentProjectIds[agent.id]),
+    agentProjectIds: cockpitAgentProjectIds,
     dataDir: config.dataDir,
     worktreeDefaults: {
       autoCleanup: config.local.worktreeAutoCleanup,
@@ -349,10 +360,10 @@ if (modelCatalog || skillCatalog) {
     modelCatalog.startMonitoring(configuredEngines);
     void modelCatalog.warm(configuredEngines).catch(() => {});
   }
-  if (skillCatalog) {
-    const cockpitProject = config.projects.find(p => p.id === (config.local.projectId ?? config.projects[0]?.id)) ?? config.projects[0];
-    skillCatalog.startMonitoring(configuredEngines, config.projects);
-    void skillCatalog.warm(configuredEngines, cockpitProject?.workspaceDir).catch(() => {});
+  if (skillCatalog && cockpitProjects) {
+    // 只监视本机项目的技能目录；预热默认项目（列表第一个）
+    skillCatalog.startMonitoring(configuredEngines, cockpitProjects.projects);
+    void skillCatalog.warm(configuredEngines, cockpitProjects.projects[0].workspaceDir).catch(() => {});
   }
 }
 if (!nativeLocal) intake.start();

@@ -111,8 +111,13 @@ export interface TaskCenterApiDeps {
   projects: ProjectConfig[];
   cockpit?: {
     executor: LocalStageExecutor;
+    /** 默认项目（多项目时置顶的那个） */
     projectId: string;
+    /** 驾驶舱纳入的全部本机项目 id，默认项目置顶；缺省时视为只有 projectId */
+    projectIds?: string[];
     agents: AgentConfig[];
+    /** 每个驾驶舱 Agent 有研发准入的本机项目 id（按 projectIds 的顺序） */
+    agentProjectIds?: Record<string, string[]>;
     modelCatalog?: LocalModelCatalog;
     skillCatalog?: LocalSkillCatalog;
     dataDir?: string;
