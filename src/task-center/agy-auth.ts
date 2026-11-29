@@ -73,8 +73,12 @@ export interface AgyAuthAdapter {
   }): Promise<AgyAuthSnapshot>;
 }
 
-const KEYCHAIN_SERVICES = ['jetski-cli', 'antigravity'] as const;
-const KEYCHAIN_ACCOUNT = 'gemini';
+const KEYCHAIN_ENTRIES = [
+  { service: 'gemini', account: 'antigravity', label: 'gemini/antigravity' },
+  { service: 'gemini', account: 'jetski-cli', label: 'gemini/jetski-cli' },
+  { service: 'jetski-cli', account: 'gemini', label: 'jetski-cli' },
+  { service: 'antigravity', account: 'gemini', label: 'antigravity' },
+] as const;
 const SECURITY_TIMEOUT_MS = 4_000;
 const AGY_OAUTH_TOKEN_FILE = 'antigravity-oauth-token';
 const AGY_PROBE_HOMES_DIR = 'agy-probe-homes';
@@ -142,7 +146,7 @@ export interface ParsedStoredTokenIdentity {
   normalizedJson: string;
 }
 
-/** 解析 `codeassistclient.StoredToken` JSON，提取稳定账号指纹与脱敏邮箱 */
+/** 解析 `codeassistclient.StoredToken` JSON（兼容顶层平铺字段与 agy 1.5+ `{ token: {...}, id_token_email }` 嵌套结构），提取稳定账号指纹与脱敏邮箱 */
 export function parseStoredTokenIdentity(raw: string): ParsedStoredTokenIdentity | undefined {
   const decoded = decodeKeyringPayload(raw);
   if (!decoded) return undefined;
@@ -154,32 +158,21 @@ export function parseStoredTokenIdentity(raw: string): ParsedStoredTokenIdentity
   }
   if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return undefined;
   const obj = parsed as Record<string, unknown>;
-  const idToken = typeof obj.id_token === 'string' && obj.id_token.trim()
-    ? obj.id_token.trim()
-    : typeof obj.idToken === 'string' && obj.idToken.trim()
-      ? obj.idToken.trim()
-      : undefined;
+  const nestedToken = obj.token && typeof obj.token === 'object' && !Array.isArray(obj.token)
+    ? obj.token as Record<string, unknown>
+    : undefined;
+  const pickString = (...candidates: unknown[]): string | undefined => {
+    for (const candidate of candidates) {
+      if (typeof candidate === 'string' && candidate.trim()) return candidate.trim();
+    }
+    return undefined;
+  };
+  const idToken = pickString(obj.id_token, obj.idToken, nestedToken?.id_token, nestedToken?.idToken);
   const claims = decodeJwtPayload(idToken);
-  const sub = typeof claims?.sub === 'string' && claims.sub.trim()
-    ? claims.sub.trim()
-    : typeof obj.sub === 'string' && obj.sub.trim()
-      ? obj.sub.trim()
-      : undefined;
-  const email = typeof claims?.email === 'string' && claims.email.trim()
-    ? claims.email.trim()
-    : typeof obj.email === 'string' && obj.email.trim()
-      ? obj.email.trim()
-      : undefined;
-  const refreshToken = typeof obj.refresh_token === 'string' && obj.refresh_token.trim()
-    ? obj.refresh_token.trim()
-    : typeof obj.refreshToken === 'string' && obj.refreshToken.trim()
-      ? obj.refreshToken.trim()
-      : undefined;
-  const accessToken = typeof obj.access_token === 'string' && obj.access_token.trim()
-    ? obj.access_token.trim()
-    : typeof obj.accessToken === 'string' && obj.accessToken.trim()
-      ? obj.accessToken.trim()
-      : undefined;
+  const sub = pickString(claims?.sub, obj.sub, nestedToken?.sub);
+  const email = pickString(claims?.email, obj.id_token_email, obj.idTokenEmail, obj.email, nestedToken?.email);
+  const refreshToken = pickString(obj.refresh_token, obj.refreshToken, nestedToken?.refresh_token, nestedToken?.refreshToken);
+  const accessToken = pickString(obj.access_token, obj.accessToken, nestedToken?.access_token, nestedToken?.accessToken);
   if (!accessToken && !refreshToken && !idToken) return undefined;
 
   let accountKey: string | undefined;
@@ -253,10 +246,10 @@ function isKeychainItemNotFound(error: unknown): boolean {
   return /could not be found in the keychain|errSecItemNotFound/i.test(text);
 }
 
-async function readMacKeychainMetadata(service: string): Promise<KeychainReadResult<string>> {
+async function readMacKeychainMetadata(service: string, account: string): Promise<KeychainReadResult<string>> {
   try {
     const { stdout } = await execFileAsync('/usr/bin/security', [
-      'find-generic-password', '-s', service, '-a', KEYCHAIN_ACCOUNT,
+      'find-generic-password', '-s', service, '-a', account,
     ], { encoding: 'utf8', timeout: SECURITY_TIMEOUT_MS, maxBuffer: 64 * 1024 });
     const lines = stdout.split(/\r?\n/)
       .filter(line => /"(?:mdat|cdat|acct|svce)"/.test(line))
@@ -269,10 +262,10 @@ async function readMacKeychainMetadata(service: string): Promise<KeychainReadRes
   }
 }
 
-async function readMacKeychainSecret(service: string): Promise<KeychainReadResult<string>> {
+async function readMacKeychainSecret(service: string, account: string): Promise<KeychainReadResult<string>> {
   try {
     const { stdout } = await execFileAsync('/usr/bin/security', [
-      'find-generic-password', '-s', service, '-a', KEYCHAIN_ACCOUNT, '-w',
+      'find-generic-password', '-s', service, '-a', account, '-w',
     ], { encoding: 'utf8', timeout: SECURITY_TIMEOUT_MS, maxBuffer: 256 * 1024 });
     const trimmed = stdout.trim();
     return trimmed ? { kind: 'ok', value: trimmed } : { kind: 'not_found' };
@@ -305,26 +298,26 @@ function coerceSecretResult(raw: string | undefined | KeychainReadResult<string>
 
 export interface DefaultAgyAuthAdapterOptions {
   /** 测试覆盖 Keychain 元数据读取（支持返回 string 或结构化 KeychainReadResult） */
-  readKeychainMetadata?: (service: string) => Promise<string | KeychainReadResult<string>>;
+  readKeychainMetadata?: (service: string, account: string) => Promise<string | KeychainReadResult<string>>;
   /** 测试覆盖 Keychain 密钥读取（支持返回 string | undefined 或结构化 KeychainReadResult） */
-  readKeychainSecret?: (service: string) => Promise<string | undefined | KeychainReadResult<string>>;
+  readKeychainSecret?: (service: string, account: string) => Promise<string | undefined | KeychainReadResult<string>>;
   /** 显式启用/关闭 macOS Keychain 查询（缺省按平台与 HOME 自动决定） */
   useKeychain?: boolean;
 }
 
 export function createDefaultAgyAuthAdapter(options: DefaultAgyAuthAdapterOptions = {}): AgyAuthAdapter {
-  const getMeta = async (service: string): Promise<KeychainReadResult<string>> => {
-    if (!options.readKeychainMetadata) return readMacKeychainMetadata(service);
+  const getMeta = async (service: string, account: string): Promise<KeychainReadResult<string>> => {
+    if (!options.readKeychainMetadata) return readMacKeychainMetadata(service, account);
     try {
-      return coerceMetadataResult(await options.readKeychainMetadata(service));
+      return coerceMetadataResult(await options.readKeychainMetadata(service, account));
     } catch (error) {
       return { kind: 'error', message: (error as Error)?.message ?? 'keychain metadata error' };
     }
   };
-  const getSecret = async (service: string): Promise<KeychainReadResult<string>> => {
-    if (!options.readKeychainSecret) return readMacKeychainSecret(service);
+  const getSecret = async (service: string, account: string): Promise<KeychainReadResult<string>> => {
+    if (!options.readKeychainSecret) return readMacKeychainSecret(service, account);
     try {
-      return coerceSecretResult(await options.readKeychainSecret(service));
+      return coerceSecretResult(await options.readKeychainSecret(service, account));
     } catch (error) {
       return { kind: 'error', message: (error as Error)?.message ?? 'keychain secret error' };
     }
@@ -344,17 +337,17 @@ export function createDefaultAgyAuthAdapter(options: DefaultAgyAuthAdapterOption
     parts.push(`file:${statFingerprint(agyOAuthTokenPath(home))}`);
     parts.push(`settings:${statFingerprint(join(home, '.gemini', 'antigravity-cli', 'settings.json'))}`);
     if (keychainEnabled(env)) {
-      // 优先只查主服务 jetski-cli，命中时不必再多拉一次 antigravity 子进程
+      // 优先查 agy 1.5+ 的 service=gemini / account=antigravity，命中即停，避免多余 security 子进程
       let matched = false;
-      for (const service of KEYCHAIN_SERVICES) {
-        const res = await getMeta(service);
+      for (const entry of KEYCHAIN_ENTRIES) {
+        const res = await getMeta(entry.service, entry.account);
         if (res.kind === 'error') return undefined;
         if (res.kind === 'ok') {
-          parts.push(`${service}:${res.value}`);
+          parts.push(`${entry.label}:${res.value}`);
           matched = true;
           break;
         }
-        parts.push(`${service}:-`);
+        parts.push(`${entry.label}:-`);
       }
       if (!matched && !parts.length) return undefined;
     }
@@ -385,8 +378,8 @@ export function createDefaultAgyAuthAdapter(options: DefaultAgyAuthAdapterOption
     const fromKeychain = async (): Promise<{ snapshot?: AgyAuthSnapshot; error?: string }> => {
       if (!keychainEnabled(env)) return {};
       let lastError: string | undefined;
-      for (const service of KEYCHAIN_SERVICES) {
-        const res = await getSecret(service);
+      for (const entry of KEYCHAIN_ENTRIES) {
+        const res = await getSecret(entry.service, entry.account);
         if (res.kind === 'error') {
           lastError = res.message;
           break;
@@ -400,7 +393,7 @@ export function createDefaultAgyAuthAdapter(options: DefaultAgyAuthAdapterOption
             ...(parsed.accountKey ? { accountKey: parsed.accountKey } : {}),
             ...(parsed.accountLabel ? { accountLabel: parsed.accountLabel } : {}),
             metadataFingerprint: resolvedMeta ?? '',
-            origin: `keychain:${service}`,
+            origin: `keychain:${entry.label}`,
             ...(includeRawToken ? { rawTokenJson: parsed.normalizedJson } : {}),
           },
         };
@@ -620,7 +613,10 @@ export async function withAgyIsolatedEnv<T>(params: {
     ? preloadedAuth
     : await adapter.readActiveAuth({ env, includeRawToken: needRawToken });
   if (!needRawToken || !auth.rawTokenJson) {
-    return run(env, auth);
+    const fallbackEnv = enabled && !usesApiKey && auth.source === 'none' && !env.SSH_CONNECTION
+      ? { ...env, SSH_CONNECTION: '127.0.0.1 0 127.0.0.1 0' }
+      : env;
+    return run(fallbackEnv, auth);
   }
   const realHome = env.HOME || homedir();
   const probesRoot = join(baseDir, AGY_PROBE_HOMES_DIR);
