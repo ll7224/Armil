@@ -46,10 +46,14 @@ function openApp(client: CoreClient): void {
     const focus = id ?? pendingTask; pendingTask = undefined;
     if (focus) current.focusTask(focus);
   };
-  const factory = (id?: string) => {
+  /** 打开工厂；驾驶舱的「管理项目」带 settingsTab，直接进设置里的项目分页 */
+  const factory = (id?: string, settingsTab?: 'project') => {
     navigation++; app?.stop(); mount.replaceChildren();
     const current = new App(client, mount, signOut, hasCockpit ? () => { void cockpit(); } : undefined);
-    app = current; void current.start().then(() => ready(current, id));
+    app = current; void current.start().then(() => {
+      if (settingsTab && app === current) current.openSettings(settingsTab);
+      ready(current, id);
+    });
   };
   const cockpit = async () => {
     const nav = ++navigation;
