@@ -4,7 +4,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import { appendFileSync, closeSync, copyFileSync, existsSync, mkdirSync, openSync, readFileSync, readSync, readdirSync, realpathSync, renameSync, rmSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { createRequire } from 'node:module';
-import { dirname, isAbsolute, join, relative } from 'node:path';
+import { dirname, isAbsolute, join, relative, resolve } from 'node:path';
 import { StringDecoder } from 'node:string_decoder';
 import { fileURLToPath } from 'node:url';
 import { setTimeout as delay } from 'node:timers/promises';
@@ -24,7 +24,29 @@ import type { LocalSkillCatalog, RuntimeCommandInfo, SkillRef } from './session-
 import type { AgentConfig, AgentEngine, ProjectConfig } from './config.js';
 import type { SessionHandoffSource, StageTask, TakeoverSnapshot, TaskStore, WorkItem } from './store.js';
 import { AttachmentStore, inlineImages, publicAttachment, sizeLabel, withAttachmentNote, type AttachmentMeta, type DeliveredAttachment } from './attachments.js';
-import { readWorktreeFile, readWorktreeImage, WorktreeFileError, type WorktreeFile } from './session-files.js';
+import { readGitTreeFile, readGitTreeImage, readWorktreeFile, readWorktreeImage, WorktreeFileError, type WorktreeFile } from './session-files.js';
+import {
+  LocalWorktreeManager,
+  type ApplyWorktreeResult,
+  type ArchivedSnapshotDeleteInfo,
+  type CreateBranchResult,
+  type DiscardSnapshotResult,
+  type LocalWorkspaceRecord,
+  type ProjectGitInfo,
+  type RefGcReport,
+  type RefGcTargetInfo,
+  type RehydrateWorktreeResult,
+  type SessionWorkspaceMode,
+  type UnloadWorktreeResult,
+  type WorktreeChangeStatus,
+  type WorktreeCleanupResult,
+  type WorktreeCleanupTarget,
+  type WorktreeDeleteInfo,
+  type WorktreeInventoryItem,
+  type WorktreeInventorySessionHint,
+  type WorktreeLifecycleState,
+  type WorktreeUnloadReason,
+} from './local-worktrees.js';
 import {
   activeAgyProbeHomeNames,
   cleanupAgyIsolatedHome,
@@ -61,9 +83,28 @@ interface RetireRequestPayload {
 interface LocalRecord {
   engine: AgentEngine;
   sessionId?: string;
+  workspaceMode?: SessionWorkspaceMode;
+  isGitRepo?: boolean;
+  projectWorkspaceDir?: string;
   worktree: string;
-  branch: string;
-  base: string;
+  branch?: string;
+  userBranch?: string;
+  legacyAutoBranch?: boolean;
+  base?: string;
+  worktreeState?: WorktreeLifecycleState;
+  unloadedAt?: string;
+  unloadReason?: WorktreeUnloadReason;
+  archiveRef?: string;
+  archiveHead?: string;
+  archiveTree?: string;
+  archiveDirty?: boolean;
+  archiveDirtyFiles?: number;
+  archiveUnmergedCommits?: number;
+  appliedAt?: string;
+  appliedToHead?: string;
+  appliedTree?: string;
+  rehydratedAt?: string;
+  hookError?: string;
   startedAt: string;
   controlDir: string;
   relayPid?: number;
@@ -122,34 +163,34 @@ export interface LocalExecutorOptions {
   agyAuth?: AgyAuthAdapter;
   /** 只读会话视图里 resume 状态检查的缓存有效期（毫秒）；缺省 5 秒，避免 1.5s 轮询反复同步跑 lsof 阻塞事件循环 */
   resumeViewCacheTtlMs?: number;
+  /** Worktree 生命周期钩子超时覆写（毫秒，供测试缩短超时等待） */
+  worktreeSetupTimeoutMs?: number;
+  worktreeCleanupTimeoutMs?: number;
   /** 探针/测试可以替换为假 CLI 的环境；正式入口沿用用户环境。 */
   env?: NodeJS.ProcessEnv;
 }
 export type LocalEscapeMode = 'now' | 'wait' | 'interrupt';
 export interface LocalEscapeResult { accepted: boolean; pending: boolean; mode: LocalEscapeMode; command: string; worktree: string; sessionId: string }
-export interface LocalDeleteWorktreeInfo {
-  path: string;
-  branch: string;
-  exists: boolean;
-  branchExists: boolean;
-  dirty: boolean;
-  dirtyFiles: number;
-  unmergedCommits: number;
-  hasChanges: boolean;
-  defaultRemove: boolean;
-  reason?: string;
-}
+export type LocalDeleteWorktreeInfo = WorktreeDeleteInfo;
 export interface LocalDeleteInspection {
+  workspaceMode?: SessionWorkspaceMode;
   running: boolean;
   liveProcess: boolean;
   elsewhere: boolean;
   externalProcess: boolean;
   worktree?: LocalDeleteWorktreeInfo;
+  archivedSnapshot?: ArchivedSnapshotDeleteInfo;
 }
 type ProcessState = 'alive' | 'dead' | 'unknown' | 'starting';
 const writeJson = (file: string, data: unknown) => {
-  writeFileSync(`${file}.tmp`, JSON.stringify(data), { mode: 0o600 });
-  renameSync(`${file}.tmp`, file);
+  const tmp = `${file}.${randomUUID()}.tmp`;
+  try {
+    writeFileSync(tmp, JSON.stringify(data), { mode: 0o600, flag: 'wx' });
+    renameSync(tmp, file);
+  } catch (error) {
+    try { unlinkSync(tmp); } catch { /* ignore */ }
+    throw error;
+  }
 };
 const readJson = <T>(file: string): T | undefined => {
   try { return JSON.parse(readFileSync(file, 'utf8')) as T; }
@@ -344,6 +385,24 @@ interface AttemptReplayCache {
   parser?: IncrementalReplayParser;
   seenEntries?: InboxEntry[];
 }
+export interface LocalSessionWorkspace {
+  mode: SessionWorkspaceMode;
+  isGitRepo: boolean;
+  state?: WorktreeLifecycleState;
+  branch?: string;
+  userBranch?: string;
+  baseRef?: string;
+  pinned?: boolean;
+  unloadedAt?: string;
+  unloadReason?: WorktreeUnloadReason;
+  hasArchivedSnapshot?: boolean;
+  archiveDirty?: boolean;
+  archiveUnmergedCommits?: number;
+  appliedAt?: string;
+  appliedToHead?: string;
+  changeStatus?: WorktreeChangeStatus;
+  hookError?: string;
+}
 interface LocalCockpitSession {
   stageId: string;
   attempt: number;
@@ -356,6 +415,7 @@ interface LocalCockpitSession {
   sessionId?: string;
   worktree?: string;
   branch?: string;
+  workspace?: LocalSessionWorkspace;
   resumedFrom?: number;
   handoff?: { at: string; mode: LocalEscapeMode; command: string };
   permissionMode: CockpitPermissionMode;
@@ -392,7 +452,7 @@ interface LocalCockpitSession {
   approvals: ApprovalView[];
 }
 export interface LocalRoundDiffSummary { attempt: number; round: number; base: string; head: string; tree?: string; files: LocalDiffFile[]; recordedAt: string; error?: string }
-export interface LocalRoundDiff extends LocalRoundDiffSummary { scope: 'total' | 'round'; stat: string; patch: string; truncated?: boolean; selectedFile?: string }
+export interface LocalRoundDiff extends LocalRoundDiffSummary { scope: 'total' | 'round'; stat: string; patch: string; truncated?: boolean; selectedFile?: string; fromArchive?: boolean }
 const snapshots = createRequire(import.meta.url)('../../docker/worker/local-snapshots.cjs') as {
   captureTree(worktree: string, dir: string, ref?: string): { tree: string; head: string };
   diffFiles(worktree: string, base: string, tree: string): LocalDiffFile[];
@@ -496,15 +556,59 @@ export class LocalStageExecutor implements StageExecutor {
   private readonly attemptReplayCache = new Map<string, AttemptReplayCache>();
   /** Bounded tail cache for large agy transcript_full.jsonl files keyed by file path + version. */
   private readonly agyTranscriptTailCache = new Map<string, { version: string; text: string }>();
+  /** Lightweight version+TTL cache for Worktree four-state change status so 1.5s cockpit polls avoid git churn. */
+  private readonly changeStatusCache = new Map<string, {
+    key: string;
+    value: WorktreeChangeStatus | undefined;
+    checkedAt: number;
+  }>();
+  /** Lightweight TTL cache for per-project legacy worktree/branch cleanup count shown on the Project `…` badge. */
+  private readonly legacyCountCache = new Map<string, { count: number; checkedAt: number }>();
+  /** Lightweight version+TTL cache for inspectProjectGit so 1.5s cockpit polls avoid spawning git repeatedly. */
+  private readonly projectGitCache = new Map<string, { key: string; value: ProjectGitInfo; checkedAt: number }>();
 
   /** 会话附件：开会话与发消息时复制进工作项的附件目录，再按引擎交给 CLI */
   private readonly attachments: AttachmentStore;
+  readonly worktrees: LocalWorktreeManager;
   private readonly agyAuth: AgyAuthAdapter;
   private readonly activeAgyRuns = new Map<string, { stageId: string; attempt: number; dir: string; wake: () => void }>();
 
+  get dataDir(): string { return this.options.dataDir; }
+  get worktreeDir(): string { return this.options.worktreeDir; }
+
   constructor(private readonly options: LocalExecutorOptions) {
     this.attachments = new AttachmentStore(options.dataDir);
+    this.worktrees = new LocalWorktreeManager(options.worktreeDir, {
+      ...(options.worktreeSetupTimeoutMs !== undefined ? { setupHookTimeoutMs: options.worktreeSetupTimeoutMs } : {}),
+      ...(options.worktreeCleanupTimeoutMs !== undefined ? { cleanupHookTimeoutMs: options.worktreeCleanupTimeoutMs } : {}),
+    });
     this.agyAuth = options.agyAuth ?? createDefaultAgyAuthAdapter();
+  }
+
+  inspectProjectGit(workspaceDir: string): ProjectGitInfo {
+    if (!workspaceDir || !existsSync(workspaceDir)) {
+      return { isGitRepo: false, branches: [] };
+    }
+    const meta = this.resolveGitMetaDir(workspaceDir);
+    const key = meta
+      ? `${this.gitHeadVersion(meta)}|${fileVersion(join(meta.commonDir, 'refs', 'heads')) ?? '-'}`
+      : `non-git:${fileVersion(workspaceDir) ?? '-'}`;
+    const now = Date.now();
+    const cached = this.projectGitCache.get(workspaceDir);
+    if (cached && cached.key === key && now - cached.checkedAt < 2_000) {
+      return cached.value;
+    }
+    const value = this.worktrees.inspectProjectGit(workspaceDir);
+    this.projectGitCache.delete(workspaceDir);
+    this.projectGitCache.set(workspaceDir, { key, value, checkedAt: now });
+    if (this.projectGitCache.size > 50) {
+      this.projectGitCache.delete(this.projectGitCache.keys().next().value!);
+    }
+    return value;
+  }
+
+  validateBaseRef(workspaceDir: string, baseRef: string): string {
+    return this.worktrees.validateBaseRef(workspaceDir, baseRef);
   }
 
   private cleanupAgyHome(controlDir: string): void {
@@ -744,21 +848,23 @@ export class LocalStageExecutor implements StageExecutor {
   }
 
   /**
-   * 续接 / 交接前核对 worktree 仍是这次会话的：在配置目录内、是 Git worktree、还在原分支上。
+   * 续接 / 交接前核对工作目录仍是这次会话的：Local 模式核对项目主目录，Worktree 模式核对托管目录与分支。
    * 交接（switch）另要求没有做到一半的 git 操作，否则新 Agent 会在冲突状态里接手；
    * 续接时 rebase 等操作中 HEAD 游离、分支检查不过，也报出具体操作而不是笼统的「分支已变化」。
-   * @param purpose 'resume' 续接同一个 Agent；'switch' 交给另一个 Agent
+   * @param options.purpose 'resume' 续接同一个 Agent（默认）；'switch' 交给另一个 Agent
+   * @param options.projectWorkspaceDir 项目主目录，Local 模式据此核对目录未被换掉
    */
-  private assertWorktree(record: LocalRecord, purpose: 'resume' | 'switch' = 'resume'): void {
-    const root = realpathSync(this.options.worktreeDir);
-    const worktree = realpathSync(record.worktree);
-    const child = relative(root, worktree);
-    if (!child || child.startsWith('..') || isAbsolute(child)) throw new Error('续接 worktree 不在配置的本机 worktree 目录内');
-    if (git(worktree, 'rev-parse', '--show-toplevel') !== worktree) throw new Error('续接目录不是 Git worktree');
-    const onBranch = git(worktree, 'branch', '--show-current') === record.branch;
-    const operation = purpose === 'switch' || !onBranch ? unfinishedGitOperation(worktree) : undefined;
-    if (operation) throw new Error(`worktree 里有没做完的 git ${operation.name}，请先${operation.how}再${purpose === 'switch' ? '交接' : '续接'}`);
-    if (!onBranch) throw new Error('续接 worktree 当前分支已变化，请人工检查');
+  private assertWorktree(record: LocalRecord, options: { purpose?: 'resume' | 'switch'; projectWorkspaceDir?: string } = {}): void {
+    const purpose = options.purpose ?? 'resume';
+    if (record.isGitRepo !== false && existsSync(record.worktree)) {
+      // 读不出 git 信息（非 Git 目录等）时按没有进行中的操作处理，目录本身的检查交给 assertMountedWorktree
+      const quiet = <T>(read: () => T): T | undefined => { try { return read(); } catch { return undefined; } };
+      const offBranch = (record.workspaceMode ?? 'worktree') === 'worktree' && Boolean(record.branch)
+        && (quiet(() => git(record.worktree, 'branch', '--show-current')) ?? '') !== record.branch;
+      const operation = purpose === 'switch' || offBranch ? quiet(() => unfinishedGitOperation(record.worktree)) : undefined;
+      if (operation) throw new Error(`worktree 里有没做完的 git ${operation.name}，请先${operation.how}再${purpose === 'switch' ? '交接' : '续接'}`);
+    }
+    this.worktrees.assertMountedWorktree(record, options.projectWorkspaceDir);
   }
 
   private async stopRecord(record: LocalRecord, dir: string): Promise<void> {
@@ -806,11 +912,6 @@ export class LocalStageExecutor implements StageExecutor {
   async run(execution: StageExecution): Promise<StageResult> {
     const { workItem, stage, project, agent } = execution;
     if (workItem.template !== 'session' || !['claude-code', 'agy', 'codex'].includes(agent.engine)) throw new Error('本机执行器只支持 Claude Code、Codex 与 agy 会话模板');
-    const source = realpathSync(project.workspaceDir);
-    mkdirSync(this.options.worktreeDir, { recursive: true, mode: 0o700 });
-    const root = realpathSync(this.options.worktreeDir);
-    const child = relative(source, root);
-    if (!child || (!child.startsWith('..') && !isAbsolute(child))) throw new Error('本机会话 worktree 根目录必须在项目仓库之外');
     const resuming = stage.resumedFrom !== undefined;
     // 被续接的那次可能在写下 local.json 之前就失败了（如交接时 worktree 检查不过），它没有启动过任何进程，
     // 就沿尝试链退回最近一次有记录的尝试接着做，与 sessionChain / resumeState 看到的一致
@@ -849,13 +950,32 @@ export class LocalStageExecutor implements StageExecutor {
     if (origin?.engine === 'agy') this.assertNoExternalAgySessionProcess({ ...origin, sessionId: previousSessionId! });
     if (origin?.engine === 'codex') this.assertNoExternalCodexSessionProcess({ ...origin, sessionId: previousSessionId! });
     const resumedTranscriptStep = origin?.engine === 'agy' && !switching ? this.transcriptStep({ ...origin, sessionId: previousSessionId }) : undefined;
-    const worktree = previous?.worktree ?? join(root, workItem.id);
-    const branch = previous?.branch ?? `agent-os/${workItem.id}`;
-    if (previous) this.assertWorktree(previous, switching ? 'switch' : 'resume');
-    else if (existsSync(worktree)) this.assertWorktree({ engine: agent.engine, worktree, branch, base: '', startedAt: '', controlDir: '' });
-    else git(source, 'worktree', 'add', '-b', branch, worktree, workItem.sessionSource?.commit ?? project.baseRef ?? 'HEAD');
-    // 续接或重启同一会话时沿用第一次尝试的基线；否则前一轮提交会从总 diff 中消失。
-    const base = previous?.base ?? git(worktree, 'rev-parse', 'HEAD');
+    // 先按续接 / 交接核对仍挂载的目录，没做完的 git 操作报出具体操作；已卸载的会在 prepareForRun 里原样复水
+    if (previous && existsSync(previous.worktree)) this.assertWorktree(previous, { purpose: switching ? 'switch' : 'resume', projectWorkspaceDir: project.workspaceDir });
+    const previousWorkspaceDir = previous?.controlDir ?? previousDir;
+    const preparedWorkspace = this.worktrees.prepareForRun({ workItem, project, previous, controlDir: previousWorkspaceDir });
+    const { worktree, branch, base, workspaceMode, isGitRepo, userBranch, legacyAutoBranch, worktreeState } = preparedWorkspace;
+    const projectWorkspaceDir = existsSync(project.workspaceDir) ? realpathSync(project.workspaceDir) : project.workspaceDir;
+    let hookError: string | undefined = previous?.hookError;
+    if (workspaceMode === 'worktree' && (preparedWorkspace.created || preparedWorkspace.rehydrated)) {
+      this.legacyCountCache.clear();
+      const setupHook = await this.worktrees.runLifecycleHook({
+        kind: 'setup',
+        command: project.worktree?.setupCommand,
+        worktree,
+        projectDir: projectWorkspaceDir,
+        workItemId: workItem.id,
+        env: this.options.env,
+        signal: execution.signal,
+      });
+      hookError = setupHook.ok ? undefined : setupHook.error;
+    }
+    if (preparedWorkspace.rehydrated && preparedWorkspace.rehydratedRecord && previous && previousWorkspaceDir) {
+      const nextPreviousRecord: LocalWorkspaceRecord = { ...preparedWorkspace.rehydratedRecord };
+      if (hookError) nextPreviousRecord.hookError = hookError;
+      else delete nextPreviousRecord.hookError;
+      writeJson(join(previousWorkspaceDir, 'local.json'), this.mergeWorkspaceIntoRecord(previous, nextPreviousRecord));
+    }
     const dir = this.dir(stage);
     mkdirSync(dir, { recursive: true, mode: 0o700 });
     const inbox = this.inbox(stage);
@@ -903,7 +1023,31 @@ export class LocalStageExecutor implements StageExecutor {
       });
       isolatedAgyEnv = prepared.envOverrides;
     }
-    const record: LocalRecord = { engine: agent.engine, ...(sessionId ? { sessionId } : {}), worktree, branch, base, permissionMode, requestedModel, requestedEffort,
+    const carriedWorkspace = preparedWorkspace.rehydratedRecord ?? previous;
+    const record: LocalRecord = {
+      engine: agent.engine,
+      ...(sessionId ? { sessionId } : {}),
+      workspaceMode,
+      isGitRepo,
+      projectWorkspaceDir,
+      worktree,
+      ...(branch ? { branch } : {}),
+      ...(userBranch ? { userBranch } : {}),
+      ...(legacyAutoBranch ? { legacyAutoBranch: true } : {}),
+      ...(base ? { base } : {}),
+      ...(worktreeState ? { worktreeState } : {}),
+      ...(carriedWorkspace?.appliedAt ? { appliedAt: carriedWorkspace.appliedAt } : {}),
+      ...(carriedWorkspace?.appliedToHead ? { appliedToHead: carriedWorkspace.appliedToHead } : {}),
+      ...(carriedWorkspace?.appliedTree ? { appliedTree: carriedWorkspace.appliedTree } : {}),
+      ...(carriedWorkspace?.rehydratedAt ? { rehydratedAt: carriedWorkspace.rehydratedAt } : {}),
+      ...(carriedWorkspace?.archiveRef ? { archiveRef: carriedWorkspace.archiveRef } : {}),
+      ...(carriedWorkspace?.archiveHead ? { archiveHead: carriedWorkspace.archiveHead } : {}),
+      ...(carriedWorkspace?.archiveTree ? { archiveTree: carriedWorkspace.archiveTree } : {}),
+      ...(carriedWorkspace?.archiveDirty !== undefined ? { archiveDirty: carriedWorkspace.archiveDirty } : {}),
+      ...(carriedWorkspace?.archiveDirtyFiles !== undefined ? { archiveDirtyFiles: carriedWorkspace.archiveDirtyFiles } : {}),
+      ...(carriedWorkspace?.archiveUnmergedCommits !== undefined ? { archiveUnmergedCommits: carriedWorkspace.archiveUnmergedCommits } : {}),
+      ...(hookError ? { hookError } : {}),
+      permissionMode, requestedModel, requestedEffort,
       startedAt: new Date().toISOString(), controlDir: dir, agentId: agent.id, ...(effectiveResumedFrom !== undefined ? { resumedFrom: effectiveResumedFrom } : {}),
       ...(switching ? { switchedFrom: { requestId: switchRequest!.requestId, toAgentId: agent.id, fromAttempt: effectiveResumedFrom!, at: switchRequest!.requestedAt,
         ...(switchRequest!.fromAgentId ? { fromAgentId: switchRequest!.fromAgentId } : {}), ...(switchRequest!.note ? { note: switchRequest!.note } : {}),
@@ -1513,7 +1657,7 @@ export class LocalStageExecutor implements StageExecutor {
           if (ready) {
             switchWorktreeCheckedAt = Date.now();
             let problem: string | undefined;
-            try { this.assertWorktree(record, 'switch'); }
+            try { this.assertWorktree(record, { purpose: 'switch' }); }
             catch (error) { problem = (error as Error).message; }
             // 取消交接会删掉登记文件，写之前再确认它还是同一条，免得把取消掉的交接写回来
             if (problem !== switchBlocked && readJson<SessionSwitch>(switchPath)?.requestId === switchRequest.requestId) {
@@ -1571,7 +1715,11 @@ export class LocalStageExecutor implements StageExecutor {
           await readOutput();
           this.cleanupAgyHome(this.dir(stage));
           const view = this.session(stage);
-          if (this.record(stage)?.acceptedAt && state.exitCode === 0) return { output: view.rounds.at(-1)?.conclusion ?? '' };
+          if (this.record(stage)?.acceptedAt && state.exitCode === 0) {
+            const output = view.rounds.at(-1)?.conclusion ?? '';
+            await this.unloadAfterAccept(execution.workItem, stage, execution.project);
+            return { output };
+          }
           if (this.record(stage)?.handedOffAt) return { output: view.rounds.at(-1)?.conclusion ?? '', needsAttention: '已交出会话，可在原 worktree 接着继续' };
           const exitReason = state.error ?? codexDriver?.fatal() ?? agyDriver?.fatal() ?? `本机会话已中断（退出码 ${state.exitCode ?? '未知'}）`;
           if (record.engine === 'claude-code' || record.engine === 'codex' || record.engine === 'agy') {
@@ -1610,33 +1758,154 @@ export class LocalStageExecutor implements StageExecutor {
     }
   }
 
-  session(stage: StageTask, initialPermissionMode: CockpitPermissionMode = 'auto', initialModel = 'default', initialEffort = 'default') {
-    if (!stage.attempts) return this.sessionUncached(stage, initialPermissionMode, [], initialModel, initialEffort).value;
+  session(
+    stage: StageTask,
+    initialPermissionMode: CockpitPermissionMode = 'auto',
+    initialModel = 'default',
+    initialEffort = 'default',
+    workspaceMeta?: { mode?: SessionWorkspaceMode; baseRef?: string; pinned?: boolean; projectWorkspaceDir?: string; projectBaseRef?: string; includeChangeStatus?: boolean },
+  ) {
+    if (!stage.attempts) return this.sessionUncached(stage, initialPermissionMode, [], initialModel, initialEffort, workspaceMeta).value;
     const chain = this.sessionChain(stage);
     const key = stage.id;
-    const signature = this.sessionSignature(stage, initialPermissionMode, initialModel, initialEffort, chain);
+    const signature = this.sessionSignature(stage, initialPermissionMode, initialModel, initialEffort, chain, workspaceMeta);
+    const attachChangeStatus = (view: LocalCockpitSession): LocalCockpitSession => {
+      if (!workspaceMeta?.includeChangeStatus) return view;
+      const latestRecord = chain.at(-1)?.record;
+      const changeStatus = this.cachedWorktreeChangeStatus(stage, latestRecord, workspaceMeta);
+      if (!view.workspace || changeStatus === view.workspace.changeStatus) return view;
+      if (changeStatus) {
+        return { ...view, workspace: { ...view.workspace, changeStatus } };
+      }
+      const { changeStatus: _stale, ...restWorkspace } = view.workspace;
+      return { ...view, workspace: restWorkspace };
+    };
     const cached = this.sessionCache.get(key);
     if (cached?.signature === signature) {
-      this.sessionCache.delete(key); this.sessionCache.set(key, cached);
+      this.sessionCache.delete(key);
+      const updated = attachChangeStatus(cached.value);
+      cached.value = updated;
+      this.sessionCache.set(key, cached);
       if (stage.status === 'needs_attention' || stage.status === 'failed') {
         const resume = this.resumeStateForView(stage);
-        const prevResume = cached.value.resume;
+        const prevResume = updated.resume;
         if (prevResume?.available === resume.available && prevResume?.reason === resume.reason) {
-          if (resume.available) return cached.value;
+          if (resume.available) return updated;
           const restart = this.publicRestartState(this.restartStateCoreSync(stage, resume, cached.currentAttemptRounds));
-          const prevRestart = cached.value.restart;
+          const prevRestart = updated.restart;
           if (prevRestart?.available === restart.available && prevRestart?.reason === restart.reason && prevRestart?.kind === restart.kind) {
-            return cached.value;
+            return updated;
           }
         }
       } else {
-        return cached.value;
+        return updated;
       }
     }
-    const { value, currentAttemptRounds } = this.sessionUncached(stage, initialPermissionMode, chain, initialModel, initialEffort);
+    const { value: uncachedValue, currentAttemptRounds } = this.sessionUncached(stage, initialPermissionMode, chain, initialModel, initialEffort, workspaceMeta);
+    const value = attachChangeStatus(uncachedValue);
     this.sessionCache.delete(key);
     this.sessionCache.set(key, { signature, value, currentAttemptRounds });
     if (this.sessionCache.size > 100) this.sessionCache.delete(this.sessionCache.keys().next().value!);
+    return value;
+  }
+
+  private resolveGitMetaDir(dir: string): { gitDir: string; commonDir: string } | undefined {
+    const dotGit = join(dir, '.git');
+    try {
+      const info = statSync(dotGit);
+      let gitDir: string | undefined;
+      if (info.isDirectory()) {
+        gitDir = dotGit;
+      } else if (info.isFile()) {
+        const text = readFileSync(dotGit, 'utf8').trim();
+        const match = /^gitdir:\s*(.+)$/i.exec(text);
+        if (match?.[1]) {
+          const target = match[1].trim();
+          gitDir = isAbsolute(target) ? target : resolve(dir, target);
+        }
+      }
+      if (!gitDir) return undefined;
+      let commonDir = gitDir;
+      try {
+        const commondirText = readFileSync(join(gitDir, 'commondir'), 'utf8').trim();
+        if (commondirText) {
+          commonDir = isAbsolute(commondirText) ? commondirText : resolve(gitDir, commondirText);
+        }
+      } catch { /* normal repo without commondir file */ }
+      return { gitDir, commonDir };
+    } catch { /* ignore */ }
+    return undefined;
+  }
+
+  private gitHeadVersion(meta: { gitDir: string; commonDir: string } | undefined, archiveRef?: string, userBranch?: string): string {
+    if (!meta) return '-';
+    const { gitDir, commonDir } = meta;
+    const headPath = join(gitDir, 'HEAD');
+    let symRef = '';
+    try {
+      const headText = readFileSync(headPath, 'utf8').trim();
+      const match = /^ref:\s*(.+)$/.exec(headText);
+      if (match?.[1]) symRef = match[1].trim();
+    } catch { /* ignore */ }
+    return [
+      fileVersion(headPath) ?? '-',
+      symRef ? `${symRef}:${fileVersion(join(commonDir, symRef)) ?? fileVersion(join(gitDir, symRef)) ?? '-'}` : '-',
+      fileVersion(join(commonDir, 'packed-refs')) ?? '-',
+      archiveRef ? (fileVersion(join(commonDir, archiveRef)) ?? '-') : '-',
+      userBranch ? (fileVersion(join(commonDir, 'refs', 'heads', userBranch)) ?? '-') : '-',
+    ].join('|');
+  }
+
+  private cachedWorktreeChangeStatus(
+    stage: StageTask,
+    record: LocalRecord | undefined,
+    workspaceMeta?: { mode?: SessionWorkspaceMode; baseRef?: string; pinned?: boolean; projectWorkspaceDir?: string; projectBaseRef?: string; includeChangeStatus?: boolean },
+  ): WorktreeChangeStatus | undefined {
+    if (!record || !workspaceMeta?.includeChangeStatus) return undefined;
+    const effectiveMode: SessionWorkspaceMode = record.workspaceMode ?? workspaceMeta?.mode ?? 'worktree';
+    if (effectiveMode !== 'worktree' || record.isGitRepo === false) return undefined;
+    const projectWorkspaceDir = workspaceMeta?.projectWorkspaceDir ?? record.projectWorkspaceDir;
+    if (!projectWorkspaceDir || !existsSync(projectWorkspaceDir)) return undefined;
+
+    const mounted = Boolean(record.worktree && record.worktreeState !== 'unloaded' && existsSync(record.worktree));
+    const mainGitMeta = this.resolveGitMetaDir(projectWorkspaceDir);
+    const wtGitMeta = mounted ? this.resolveGitMetaDir(record.worktree) : undefined;
+    const archiveRef = record.archiveRef ?? this.worktrees.archiveRefName(stage.workItemId);
+    const versionKey = [
+      stage.attempts,
+      mounted ? '1' : '0',
+      fileVersion(join(record.controlDir, 'local.json')) ?? '-',
+      this.gitHeadVersion(mainGitMeta, archiveRef, record.userBranch),
+      mounted && wtGitMeta ? `${fileVersion(join(wtGitMeta.gitDir, 'HEAD')) ?? '-'}|${fileVersion(join(wtGitMeta.gitDir, 'index')) ?? '-'}` : '-',
+      workspaceMeta?.projectBaseRef ?? '',
+    ].join('#');
+
+    const now = Date.now();
+    const cached = this.changeStatusCache.get(stage.id);
+    const ttlMs = mounted ? (record.appliedTree ? 3_000 : 2_000) : 10_000;
+    if (cached && cached.key === versionKey && now - cached.checkedAt < ttlMs) {
+      // 刷新 LRU 顺序，避免热点会话被提前驱逐
+      this.changeStatusCache.delete(stage.id);
+      this.changeStatusCache.set(stage.id, cached);
+      return cached.value;
+    }
+
+    let value: WorktreeChangeStatus | undefined;
+    try {
+      value = this.worktrees.inspectChangeStatus({
+        workItem: { id: stage.workItemId, workspaceMode: effectiveMode },
+        project: { workspaceDir: projectWorkspaceDir, baseRef: workspaceMeta?.projectBaseRef ?? 'HEAD' },
+        record,
+        controlDir: record.controlDir,
+      });
+    } catch {
+      value = undefined;
+    }
+    this.changeStatusCache.delete(stage.id);
+    this.changeStatusCache.set(stage.id, { key: versionKey, value, checkedAt: now });
+    if (this.changeStatusCache.size > 200) {
+      this.changeStatusCache.delete(this.changeStatusCache.keys().next().value!);
+    }
     return value;
   }
 
@@ -1711,17 +1980,34 @@ export class LocalStageExecutor implements StageExecutor {
     return Boolean(this.replayAttempt({ attempt: stage.attempts, dir: record.controlDir, record }, stage, attemptEntries, attemptAcked).hasOpenWakeup);
   }
 
-  private sessionUncached(stage: StageTask, initialPermissionMode: CockpitPermissionMode, providedChain: Array<{ attempt: number; dir: string; record: LocalRecord }>, initialModel = 'default', initialEffort = 'default'): { value: LocalCockpitSession; currentAttemptRounds: SessionRound[] } {
+  private sessionUncached(
+    stage: StageTask,
+    initialPermissionMode: CockpitPermissionMode,
+    providedChain: Array<{ attempt: number; dir: string; record: LocalRecord }>,
+    initialModel = 'default',
+    initialEffort = 'default',
+    workspaceMeta?: { mode?: SessionWorkspaceMode; baseRef?: string; pinned?: boolean; projectWorkspaceDir?: string; projectBaseRef?: string; includeChangeStatus?: boolean },
+  ): { value: LocalCockpitSession; currentAttemptRounds: SessionRound[] } {
     const normalizedInitialModel = normalizeRequestedModel(initialModel);
     const normalizedInitialEffort = normalizeRequestedEffort(initialEffort);
-    if (!stage.attempts) return {
-      value: { stageId: stage.id, attempt: 0, state: 'running' as SessionState, rounds: [], pendingInputs: [],
-        permissionMode: coerceStoredPermissionMode(initialPermissionMode),
-        model: { requested: normalizedInitialModel, switchable: false },
-        effort: { requested: normalizedInitialEffort, switchable: false },
-        canAccept: false, approvals: [], handoffReady: { available: false, reason: '尚无可转交的完成轮次' } },
-      currentAttemptRounds: [],
-    };
+    if (!stage.attempts) {
+      const mode: SessionWorkspaceMode = workspaceMeta?.mode ?? 'worktree';
+      return {
+        value: { stageId: stage.id, attempt: 0, state: 'running' as SessionState, rounds: [], pendingInputs: [],
+          workspace: {
+            mode,
+            isGitRepo: true,
+            ...(mode === 'worktree' ? { state: 'mounted' as const } : {}),
+            ...(workspaceMeta?.baseRef ? { baseRef: workspaceMeta.baseRef } : {}),
+            ...(workspaceMeta?.pinned ? { pinned: true } : {}),
+          },
+          permissionMode: coerceStoredPermissionMode(initialPermissionMode),
+          model: { requested: normalizedInitialModel, switchable: false },
+          effort: { requested: normalizedInitialEffort, switchable: false },
+          canAccept: false, approvals: [], handoffReady: { available: false, reason: '尚无可转交的完成轮次' } },
+        currentAttemptRounds: [],
+      };
+    }
     const chain = providedChain;
     const latestChainItem = chain.at(-1);
     const record = latestChainItem?.record;
@@ -1807,12 +2093,13 @@ export class LocalStageExecutor implements StageExecutor {
               return Number.isFinite(startMs) && Number.isFinite(endMs) ? Math.max(0, endMs - startMs) : undefined;
             })()
           : undefined;
-        orderedRounds.push(snapshot
+        const isGitSnapshot = Boolean(snapshot && item.record.isGitRepo !== false && (snapshot.tree || snapshot.error));
+        orderedRounds.push(isGitSnapshot && snapshot
           ? { ...round, ...(derivedDuration !== undefined ? { durationMs: derivedDuration } : {}), diff: { attempt: item.attempt, index: snapshotIndex, files: snapshot.files.length,
               additions: snapshot.files.reduce((sum, file) => sum + file.additions, 0), deletions: snapshot.files.reduce((sum, file) => sum + file.deletions, 0),
               ...(snapshot.files.length ? { fileList: snapshot.files.slice(0, 50) } : {}),
               ...(snapshot.error ? { error: snapshot.error } : {}) } }
-          : round);
+          : derivedDuration !== undefined ? { ...round, durationMs: derivedDuration } : round);
       }
       if (attemptEntries.some(e => e.kind === 'command')) {
         // 旧尝试或已中断的当前尝试不会再执行排队的命令
@@ -1928,8 +2215,31 @@ export class LocalStageExecutor implements StageExecutor {
           lastRoundInputs: last?.inputs,
         })
       : undefined;
-    const totalFiles = record && this.ledger(record.controlDir)?.rounds.at(-1)?.totalFiles;
-    const handoffReason = handedOff ? '会话在别处继续，请先接回来'
+    const isGitRepo = record?.isGitRepo !== false;
+    const totalFiles = isGitRepo && record ? this.ledger(record.controlDir)?.rounds.at(-1)?.totalFiles : undefined;
+    const effectiveMode: SessionWorkspaceMode = record?.workspaceMode ?? workspaceMeta?.mode ?? 'worktree';
+    const worktreeState: WorktreeLifecycleState | undefined = effectiveMode === 'worktree'
+      ? (record?.worktreeState ?? (record?.worktree && !existsSync(record.worktree) ? 'unloaded' : 'mounted'))
+      : undefined;
+    const workspace: LocalSessionWorkspace = {
+      mode: effectiveMode,
+      isGitRepo,
+      ...(worktreeState ? { state: worktreeState } : {}),
+      ...(record?.branch ? { branch: record.branch } : {}),
+      ...(record?.userBranch ? { userBranch: record.userBranch } : {}),
+      ...(workspaceMeta?.baseRef ? { baseRef: workspaceMeta.baseRef } : {}),
+      ...(workspaceMeta?.pinned ? { pinned: true } : {}),
+      ...(worktreeState === 'unloaded' && record?.unloadedAt ? { unloadedAt: record.unloadedAt } : {}),
+      ...(worktreeState === 'unloaded' && record?.unloadReason ? { unloadReason: record.unloadReason } : {}),
+      ...(record?.archiveRef ? { hasArchivedSnapshot: true } : {}),
+      ...(record?.archiveDirty !== undefined ? { archiveDirty: record.archiveDirty } : {}),
+      ...(record?.archiveUnmergedCommits !== undefined ? { archiveUnmergedCommits: record.archiveUnmergedCommits } : {}),
+      ...(record?.appliedAt ? { appliedAt: record.appliedAt } : {}),
+      ...(record?.appliedToHead ? { appliedToHead: record.appliedToHead } : {}),
+      ...(record?.hookError ? { hookError: record.hookError } : {}),
+    };
+    const handoffReason = !isGitRepo ? '非 Git 目录暂不支持带快照转交'
+      : handedOff ? '会话在别处继续，请先接回来'
       : state === 'running' || (state !== 'interrupted' && pendingInputs.length) || approvals.some(item => item.status === 'pending')
         ? '请等当前轮结束并处理完待定输入或审批' : !last?.diff || last.diff.error ? last?.diff?.error ?? '最新轮次没有完整快照，无法安全转交' : undefined;
     return {
@@ -1939,7 +2249,8 @@ export class LocalStageExecutor implements StageExecutor {
         ...(contextUsage ? { contextUsage } : {}),
         handoffReady: handoffReason ? { available: false, reason: handoffReason } : { available: true, round: last!.number },
         ...(totalFiles ? { changes: { files: totalFiles.length, additions: totalFiles.reduce((sum, file) => sum + file.additions, 0), deletions: totalFiles.reduce((sum, file) => sum + file.deletions, 0) } } : {}),
-        ...(record ? { ...((record.sessionId ?? agyState?.sessionId) ? { sessionId: record.sessionId ?? agyState?.sessionId } : {}), worktree: record.worktree, branch: record.branch } : {}),
+        ...(record ? { ...((record.sessionId ?? agyState?.sessionId) ? { sessionId: record.sessionId ?? agyState?.sessionId } : {}), worktree: record.worktree, ...(record.branch ? { branch: record.branch } : {}) } : {}),
+        workspace,
         ...(stage.resumedFrom ? { resumedFrom: stage.resumedFrom } : {}),
         ...(handedOff && record ? { handoff: { at: record.handedOffAt!, mode: record.handoffMode!, command: record.handoffCommand ?? this.handoffCommand(record) } } : {}),
         ...(parked && record?.parkedAt ? {
@@ -2101,7 +2412,8 @@ export class LocalStageExecutor implements StageExecutor {
   }
 
   private sessionSignature(stage: StageTask, initialPermissionMode: CockpitPermissionMode, initialModel: string, initialEffort: string,
-    chain: Array<{ attempt: number; dir: string; record: LocalRecord }>): string {
+    chain: Array<{ attempt: number; dir: string; record: LocalRecord }>,
+    workspaceMeta?: { mode?: SessionWorkspaceMode; baseRef?: string; pinned?: boolean; projectWorkspaceDir?: string; projectBaseRef?: string; includeChangeStatus?: boolean }): string {
     const attempts = chain.map(({ attempt, dir, record }) => {
       const log = stageLogPath(this.options.dataDir, stage.id, attempt);
       const paths = [join(dir, 'local.json'), log, `${log}.gz`, join(dir, 'round-snapshots.json'),
@@ -2120,8 +2432,17 @@ export class LocalStageExecutor implements StageExecutor {
       }
       return [attempt, ...paths.map(path => `${path}:${fileVersion(path) ?? '-'}`)];
     });
+    const sigWorkspaceMeta = workspaceMeta
+      ? {
+          ...(workspaceMeta.mode ? { mode: workspaceMeta.mode } : {}),
+          ...(workspaceMeta.baseRef ? { baseRef: workspaceMeta.baseRef } : {}),
+          ...(workspaceMeta.pinned ? { pinned: true } : {}),
+          ...(workspaceMeta.projectWorkspaceDir ? { projectWorkspaceDir: workspaceMeta.projectWorkspaceDir } : {}),
+          ...(workspaceMeta.projectBaseRef ? { projectBaseRef: workspaceMeta.projectBaseRef } : {}),
+        }
+      : null;
     return JSON.stringify([stage.id, stage.attempts, stage.status, stage.updatedAt, stage.resumedFrom, Boolean(stage.resumeRequest), stage.agentId,
-      initialPermissionMode, normalizeRequestedModel(initialModel), normalizeRequestedEffort(initialEffort), attempts]);
+      initialPermissionMode, normalizeRequestedModel(initialModel), normalizeRequestedEffort(initialEffort), sigWorkspaceMeta, attempts]);
   }
 
   private codexHome(): string {
@@ -2346,10 +2667,45 @@ export class LocalStageExecutor implements StageExecutor {
     return { ...current, scope, stat, patch: patch.slice(0, MAX_DIFF_CHARS), ...(truncated ? { truncated: true } : {}), ...(selectedFile === undefined ? {} : { selectedFile }) };
   }
 
-  /** Reads never append historical rounds. Live totals use an unreferenced temporary tree. */
-  diff(stage: StageTask, round?: number, file?: string): { rounds: LocalRoundDiffSummary[]; current?: LocalRoundDiff; reason?: string } {
+  private gitObjectType(repoDir: string, objectId: string): string | undefined {
+    try { return git(repoDir, 'cat-file', '-t', objectId); }
+    catch { return undefined; }
+  }
+
+  private resolveGitRepoDir(record: LocalRecord, projectWorkspaceDir?: string): string | undefined {
+    if (record.worktree && existsSync(record.worktree)) return record.worktree;
+    if (projectWorkspaceDir && existsSync(projectWorkspaceDir)) return projectWorkspaceDir;
+    if (record.projectWorkspaceDir && existsSync(record.projectWorkspaceDir)) return record.projectWorkspaceDir;
+    return undefined;
+  }
+
+  private resolveReadOnlySnapshotTree(stage: StageTask, record: LocalRecord, gitDir: string): string | undefined {
+    if (record.archiveTree && this.gitObjectType(gitDir, record.archiveTree) === 'tree') return record.archiveTree;
+    const view = this.session(stage);
+    for (let i = view.rounds.length - 1; i >= 0; i--) {
+      const round = view.rounds[i];
+      if (!round.diff) continue;
+      const dir = join(this.options.dataDir, 'control', `${stage.id}-a${round.diff.attempt}`);
+      const snapshot = this.ledger(dir)?.rounds[round.diff.index - 1];
+      if (snapshot?.tree && !snapshot.error && this.gitObjectType(gitDir, snapshot.tree) === 'tree') return snapshot.tree;
+    }
+    if (record.archiveHead && this.gitObjectType(gitDir, record.archiveHead) === 'commit') {
+      try { return git(gitDir, 'rev-parse', `${record.archiveHead}^{tree}`); } catch { /* ignore */ }
+    }
+    if (record.base && this.gitObjectType(gitDir, record.base) === 'commit') {
+      try { return git(gitDir, 'rev-parse', `${record.base}^{tree}`); } catch { /* ignore */ }
+    }
+    return undefined;
+  }
+
+  /** Reads never append historical rounds. Live totals use an unreferenced temporary tree; unloaded worktrees read directly from the main repo Git object store. */
+  diff(stage: StageTask, round?: number, file?: string, projectWorkspaceDir?: string): { rounds: LocalRoundDiffSummary[]; current?: LocalRoundDiff; reason?: string } {
     const record = this.record(stage);
-    if (!record || !existsSync(record.worktree)) return { rounds: [], reason: '会话 worktree 尚未创建或已移除' };
+    if (!record) return { rounds: [], reason: '会话工作区尚未创建' };
+    if (record.isGitRepo === false) return { rounds: [], reason: '当前项目目录不是 Git 仓库，无改动视图' };
+    const mounted = existsSync(record.worktree);
+    const gitDir = this.resolveGitRepoDir(record, projectWorkspaceDir);
+    if (!gitDir) return { rounds: [], reason: '会话 worktree 尚未创建或已移除' };
     const rounds: LocalRoundDiffSummary[] = this.session(stage).rounds.flatMap(item => {
       if (!item.diff) return [];
       const dir = join(this.options.dataDir, 'control', `${stage.id}-a${item.diff.attempt}`);
@@ -2360,29 +2716,55 @@ export class LocalStageExecutor implements StageExecutor {
     if (round !== undefined) {
       const current = rounds.find(item => item.round === round);
       if (!current?.tree || current.error) return { rounds, reason: current?.error ?? '这一轮没有保存完整快照，无法重建当时的改动' };
-      return { rounds, current: this.diffPatch(record.worktree, current, 'round', file) };
+      return { rounds, current: { ...this.diffPatch(gitDir, current, 'round', file), ...(!mounted ? { fromArchive: true } : {}) } };
     }
-    const currentTree = snapshots.captureTree(record.worktree, this.dir(stage));
-    const current: LocalRoundDiffSummary = { attempt: stage.attempts, round: 0, base: record.base, ...currentTree,
-      files: snapshots.diffFiles(record.worktree, record.base, currentTree.tree), recordedAt: new Date().toISOString() };
-    return { rounds, current: this.diffPatch(record.worktree, current, 'total', file) };
+    if (!record.base) return { rounds, reason: '当前仓库尚无提交基线，无法计算改动' };
+    if (mounted) {
+      const currentTree = snapshots.captureTree(record.worktree, this.dir(stage));
+      const current: LocalRoundDiffSummary = { attempt: stage.attempts, round: 0, base: record.base, ...currentTree,
+        files: snapshots.diffFiles(record.worktree, record.base, currentTree.tree), recordedAt: new Date().toISOString() };
+      return { rounds, current: this.diffPatch(record.worktree, current, 'total', file) };
+    }
+    // Worktree 已卸载：直接以主仓库对象库读取归档快照或末轮快照计算只读累计 Diff
+    const targetTree = this.resolveReadOnlySnapshotTree(stage, record, gitDir);
+    if (!targetTree) return { rounds, reason: '工作区已卸载，且未找到可用的只读快照' };
+    const targetHead = record.archiveHead ?? rounds.filter(r => r.head && !r.error).at(-1)?.head ?? record.base;
+    const files = snapshots.diffFiles(gitDir, record.base, targetTree);
+    const current: LocalRoundDiffSummary = {
+      attempt: stage.attempts,
+      round: 0,
+      base: record.base,
+      head: targetHead,
+      tree: targetTree,
+      files,
+      recordedAt: record.unloadedAt ?? new Date().toISOString(),
+    };
+    return { rounds, current: { ...this.diffPatch(gitDir, current, 'total', file), fromArchive: true } };
   }
 
-  /** 只读浏览会话 worktree 里的文件 / 目录 / 图片（偃师点回复里的路径时用）；越界与缺失见 `session-files.ts` */
-  file(stage: StageTask, path: string): WorktreeFile {
+  /** 只读浏览会话 worktree 里的文件 / 目录 / 图片（偃师点回复里的路径时用）；已卸载时回退从主仓库 Git 快照树读取 */
+  file(stage: StageTask, path: string, projectWorkspaceDir?: string): WorktreeFile {
     const record = this.record(stage);
-    if (!record || !existsSync(record.worktree)) throw new WorktreeFileError(404, '会话 worktree 尚未创建或已移除');
-    return readWorktreeFile(record.worktree, path);
+    if (!record) throw new WorktreeFileError(404, '会话 worktree 尚未创建或已移除');
+    if (existsSync(record.worktree)) return readWorktreeFile(record.worktree, path);
+    const gitDir = this.resolveGitRepoDir(record, projectWorkspaceDir);
+    const treeSha = gitDir ? this.resolveReadOnlySnapshotTree(stage, record, gitDir) : undefined;
+    if (!gitDir || !treeSha) throw new WorktreeFileError(404, '会话 worktree 已卸载且没有可读快照');
+    return readGitTreeFile(gitDir, treeSha, record.worktree, path);
   }
 
-  /** 会话 worktree 里一张图片的原始字节，供偃师生成预览 */
-  fileImage(stage: StageTask, path: string): { path: string; mediaType: string; bytes: Buffer } {
+  /** 会话 worktree 里一张图片的原始字节，供偃师生成预览；已卸载时回退从主仓库 Git 快照树读取 */
+  fileImage(stage: StageTask, path: string, projectWorkspaceDir?: string): { path: string; mediaType: string; bytes: Buffer } {
     const record = this.record(stage);
-    if (!record || !existsSync(record.worktree)) throw new WorktreeFileError(404, '会话 worktree 尚未创建或已移除');
-    return readWorktreeImage(record.worktree, path);
+    if (!record) throw new WorktreeFileError(404, '会话 worktree 尚未创建或已移除');
+    if (existsSync(record.worktree)) return readWorktreeImage(record.worktree, path);
+    const gitDir = this.resolveGitRepoDir(record, projectWorkspaceDir);
+    const treeSha = gitDir ? this.resolveReadOnlySnapshotTree(stage, record, gitDir) : undefined;
+    if (!gitDir || !treeSha) throw new WorktreeFileError(404, '会话 worktree 已卸载且没有可读快照');
+    return readGitTreeImage(gitDir, treeSha, record.worktree, path);
   }
 
-  /** Freeze a completed round as a private commit; the source branch, index and files stay untouched. */
+  /** Freeze a completed round (or live Local repo state when handing off Local → Worktree) as a private commit; the source branch, index and files stay untouched. */
   prepareSessionHandoff(
     item: WorkItem,
     stage: StageTask,
@@ -2391,42 +2773,86 @@ export class LocalStageExecutor implements StageExecutor {
     requestId: string,
     targetAgentId: string,
     instruction: string,
-    options?: { sourceAgent?: Pick<AgentConfig, 'id' | 'role' | 'engine' | 'prompt'> },
+    options?: {
+      sourceAgent?: Pick<AgentConfig, 'id' | 'role' | 'engine' | 'prompt'>;
+      workspaceMode?: 'worktree';
+      includeLocalDirty?: boolean;
+    },
   ): { source: SessionHandoffSource; goal: string; permissionMode: CockpitPermissionMode; attachments: AttachmentMeta[] } {
     if (!/^[0-9a-f-]{36}$/i.test(requestId)) throw new Error('转交请求标识无效');
     if (item.template !== 'session' || item.projectId !== project.id || item.pausedByInstruction || (stage.controlVersion ?? 1) !== item.controlVersion)
       throw new Error('来源会话正在应用新的执行要求，请刷新后重试');
+    const record = this.record(stage);
+    if (!record) throw new Error('来源会话尚未启动，无法转交');
+    const effectiveMode = this.worktrees.resolveEffectiveMode(item, record);
+    const isLocalToWorktree = effectiveMode === 'local' && options?.workspaceMode === 'worktree';
+    const includeLocalDirty = Boolean(isLocalToWorktree && options?.includeLocalDirty);
     const view = this.session(stage);
-    if (!view.handoffReady.available) throw new Error(view.handoffReady.reason ?? '当前会话不能转交');
+    if (isLocalToWorktree) {
+      if (record.isGitRepo === false || !this.worktrees.isGitRepository(project.workspaceDir)) {
+        throw new Error('非 Git 目录不支持转出到独立 Worktree');
+      }
+      if (record.handedOffAt) throw new Error('会话在别处继续，请先接回来');
+      if (view.state === 'running' || (view.state !== 'interrupted' && view.pendingInputs.length) || view.approvals.some(a => a.status === 'pending')) {
+        throw new Error('请等当前轮结束并处理完待定输入或审批');
+      }
+      if (!view.rounds.length) throw new Error('尚无可转出的完成轮次');
+    } else if (!view.handoffReady.available) {
+      throw new Error(view.handoffReady.reason ?? '当前会话不能转交');
+    }
     const last = view.rounds.at(-1)!;
     if (last.number !== round) throw new Error('来源已经有新一轮结果，请先查看最新结果再转交');
-    const record = this.record(stage)!;
-    this.assertWorktree(record);
+    if (record.isGitRepo === false || (!isLocalToWorktree && !record.base)) throw new Error('非 Git 目录或尚无提交基线，无法创建快照转交');
+    this.assertWorktree(record, { projectWorkspaceDir: project.workspaceDir });
     const commonDir = (cwd: string) => { const dir = git(cwd, 'rev-parse', '--git-common-dir'); return realpathSync(isAbsolute(dir) ? dir : join(cwd, dir)); };
     if (commonDir(record.worktree) !== commonDir(realpathSync(project.workspaceDir))) throw new Error('来源 worktree 已不属于这个项目');
-    const saved = this.ledger(join(this.options.dataDir, 'control', `${stage.id}-a${last.diff!.attempt}`))?.rounds[last.diff!.index - 1];
+
     const objectId = /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/i;
-    if (!saved?.tree || !saved.head || saved.error || !objectId.test(saved.tree) || !objectId.test(saved.head)) throw new Error('最新轮次的完整快照不可用');
+    let snapshotTree: string;
+    let snapshotHead: string;
+    if (isLocalToWorktree) {
+      if (includeLocalDirty) {
+        const captured = snapshots.captureTree(record.worktree, this.dir(stage));
+        snapshotTree = captured.tree;
+        snapshotHead = captured.head;
+      } else {
+        snapshotHead = git(record.worktree, 'rev-parse', '--verify', '--quiet', 'HEAD^{commit}');
+        snapshotTree = git(record.worktree, 'rev-parse', `${snapshotHead}^{tree}`);
+      }
+      if (!objectId.test(snapshotTree) || !objectId.test(snapshotHead)) {
+        throw new Error('项目仓库尚无有效提交基线，无法转出到独立 Worktree');
+      }
+    } else {
+      const saved = this.ledger(join(this.options.dataDir, 'control', `${stage.id}-a${last.diff!.attempt}`))?.rounds[last.diff!.index - 1];
+      if (!saved?.tree || !saved.head || saved.error || !objectId.test(saved.tree) || !objectId.test(saved.head)) throw new Error('最新轮次的完整快照不可用');
+      snapshotTree = saved.tree;
+      snapshotHead = saved.head;
+    }
+
     const ref = `refs/agent-os/handoffs/${requestId}`;
     // This digest binds a prepared Git operation to its exact request across a
     // later DB rollback; raw user instructions do not belong in Git history.
-    const requestDigest = createHash('sha256').update(JSON.stringify({ workItemId: item.id, stageId: stage.id, attempt: stage.attempts, round,
-      controlVersion: item.controlVersion, tree: saved.tree, head: saved.head, targetAgentId, instruction })).digest('hex');
-    const message = `Agent OS handoff snapshot\n\nSource: ${stage.id} attempt ${stage.attempts} round ${round}\nTree: ${saved.tree}\nRequest: ${requestId}\nPayload: ${requestDigest}`;
+    const requestDigest = createHash('sha256').update(JSON.stringify({
+      workItemId: item.id, stageId: stage.id, attempt: stage.attempts, round,
+      controlVersion: item.controlVersion, tree: snapshotTree, head: snapshotHead, targetAgentId, instruction,
+      ...(isLocalToWorktree ? { workspaceMode: 'worktree', includeLocalDirty } : {}),
+    })).digest('hex');
+    const message = `Agent OS handoff snapshot\n\nSource: ${stage.id} attempt ${stage.attempts} round ${round}\nTree: ${snapshotTree}\nRequest: ${requestId}\nPayload: ${requestDigest}`;
     let commit: string | undefined;
     try { commit = git(record.worktree, 'rev-parse', '--verify', '--quiet', ref); }
     catch (error) { if ((error as { status?: number }).status !== 1) throw error; }
     if (commit) {
-      if (git(record.worktree, 'rev-parse', `${ref}^{tree}`) !== saved.tree || git(record.worktree, 'show', '-s', '--format=%P', ref) !== saved.head || git(record.worktree, 'show', '-s', '--format=%B', ref) !== message)
+      if (git(record.worktree, 'rev-parse', `${ref}^{tree}`) !== snapshotTree || git(record.worktree, 'show', '-s', '--format=%P', ref) !== snapshotHead || git(record.worktree, 'show', '-s', '--format=%B', ref) !== message)
         throw new Error('转交请求对应的快照已变化，请核对来源后重新发起');
     } else {
       const at = new Date().toISOString();
-      commit = execFileSync('git', ['-C', record.worktree, 'commit-tree', '--no-gpg-sign', saved.tree, '-p', saved.head], { input: `${message}\n`, encoding: 'utf8',
+      commit = execFileSync('git', ['-C', record.worktree, 'commit-tree', '--no-gpg-sign', snapshotTree, '-p', snapshotHead], { input: `${message}\n`, encoding: 'utf8',
         env: { ...process.env, GIT_AUTHOR_NAME: 'Agent OS snapshot', GIT_AUTHOR_EMAIL: 'snapshot@agent-os.invalid', GIT_COMMITTER_NAME: 'Agent OS snapshot', GIT_COMMITTER_EMAIL: 'snapshot@agent-os.invalid', GIT_AUTHOR_DATE: at, GIT_COMMITTER_DATE: at },
         stdio: ['pipe', 'pipe', 'pipe'] }).trim();
       git(record.worktree, 'update-ref', ref, commit, '');
     }
-    const { fileList, patch } = handoffChanges(record.worktree, record.base, saved.tree);
+    const diffBase = isLocalToWorktree ? snapshotHead : record.base!;
+    const { fileList, patch } = handoffChanges(record.worktree, diffBase, snapshotTree);
     const block = markdownBlock;
     const sourceState = handoffStateLabel(last.state);
     const sourceRole = options?.sourceAgent?.role ?? stage.agentId ?? item.requestedAgents?.develop ?? '源 Agent';
@@ -2434,20 +2860,40 @@ export class LocalStageExecutor implements StageExecutor {
     const attachments = collectHandoffAttachments(this.attachments, view.rounds, view.pendingInputs, item.attachments);
     const handedOffIds = new Set(attachments.map(att => att.id));
     const conversation = formatHandoffConversation(view.rounds, view.pendingInputs, item.goal, sourceRole, handedOffIds);
-    const defaultInstruction = last.state === 'review' ? '独立复核源会话的结论与改动；需要改进时继续修复并验证。' : '接着源会话的目标继续处理；先检查当前问题和改动，需要用户补充的信息请明确问出。';
+    const defaultInstruction = isLocalToWorktree
+      ? '在独立 Worktree 中基于源本地会话的讨论结论继续实现并验证。'
+      : last.state === 'review'
+        ? '独立复核源会话的结论与改动；需要改进时继续修复并验证。'
+        : '接着源会话的目标继续处理；先检查当前问题和改动，需要用户补充的信息请明确问出。';
+    const snapshotIntro = isLocalToWorktree
+      ? includeLocalDirty
+        ? '此会话从同项目本地会话转出到独立 Worktree，已将主仓库当时的未提交改动一并冻结带入新工作区；主仓库本身保持不变。'
+        : '此会话从同项目本地会话转出到独立 Worktree，基于主仓库干净 HEAD 创建（未带入主仓库未提交改动）；主仓库本身保持不变。'
+      : '以下是固定版本的来源资料。新 worktree 已包含完整快照，来源会话保持独立。';
     const goal = [
       `来自 #${item.id.slice(0, 6).toUpperCase()} 的结论与改动（第 ${round} 轮）`,
       `本轮要求：${instruction || defaultInstruction}`,
-      '以下是固定版本的来源资料。新 worktree 已包含完整快照，来源会话保持独立。',
+      snapshotIntro,
       `源任务：${item.title}\n源工作项：${item.id}\n源执行角色：${sourceRoleLine}\n源轮次状态：${sourceState}\n快照提交：${commit}`,
       `## 源目标\n${block(item.goal)}`,
       ...(options?.sourceAgent?.prompt?.trim() ? [`## 源角色设定\n${block(options.sourceAgent.prompt.trim())}`] : []),
       `## 最近对话记录\n${block(conversation, 'markdown')}`,
       `## 源结论\n${block(last.conclusion || '该轮没有文字结论，请结合快照、对话记录与源目标继续核实。')}`, `## 累计改动清单\n${block(fileList)}`,
-      patch === undefined ? `diff 过大，未内嵌；完整改动已在快照中。可运行 git diff ${record.base} ${commit} -- 查看。` : `## 源改动\n${block(patch || '没有文本差异', 'diff')}`,
+      patch === undefined ? `diff 过大，未内嵌；完整改动已在快照中。可运行 git diff ${diffBase} ${commit} -- 查看。` : `## 源改动\n${block(patch || '没有文本差异', 'diff')}`,
     ].join('\n\n');
-    return { source: { requestId, workItemId: item.id, stageId: stage.id, attempt: stage.attempts, round, controlVersion: item.controlVersion,
-      ...(stage.agentId ? { agentId: stage.agentId } : {}), tree: saved.tree, commit, instruction }, goal, permissionMode: view.permissionMode, attachments };
+    return {
+      source: {
+        requestId, workItemId: item.id, stageId: stage.id, attempt: stage.attempts, round, controlVersion: item.controlVersion,
+        ...(stage.agentId ? { agentId: stage.agentId } : {}),
+        tree: snapshotTree,
+        commit,
+        instruction,
+        ...(isLocalToWorktree ? { workspaceMode: 'worktree' as const, includeLocalDirty } : {}),
+      },
+      goal,
+      permissionMode: view.permissionMode,
+      attachments,
+    };
   }
 
   /**
@@ -2472,7 +2918,7 @@ export class LocalStageExecutor implements StageExecutor {
     const view = this.session(stage);
     if (view.approvals.some(approval => approval.status === 'pending')) throw new Error('有工具调用在等你审批，请先处理再交接');
     // 先核对 worktree：等停掉当前 Agent 后才发现接不上，会话就只剩一次失败的尝试（#2BC685）
-    this.assertWorktree(record, 'switch');
+    this.assertWorktree(record, { purpose: 'switch' });
     writeJson(path, { ...request, ...(record.agentId ?? stage.agentId ? { fromAgentId: record.agentId ?? stage.agentId } : {}) });
     return { pending: view.state === 'running' || view.pendingInputs.length > 0 };
   }
@@ -2520,33 +2966,55 @@ export class LocalStageExecutor implements StageExecutor {
     const rounds = view.rounds.slice(known);
     const last = view.rounds.at(-1);
     const from = request.fromAgentId ?? '上一位 Agent';
-    const { tree } = snapshots.captureTree(source.worktree, source.controlDir);
-    const { fileList, patch } = handoffChanges(source.worktree, source.base, tree);
+    const hasGitDiff = source.isGitRepo !== false && Boolean(source.base);
+    const diffInfo = hasGitDiff
+      ? (() => {
+          const { tree } = snapshots.captureTree(source.worktree, source.controlDir);
+          return handoffChanges(source.worktree, source.base!, tree);
+        })()
+      : undefined;
     const attachments = collectHandoffAttachments(this.attachments, rounds, view.pendingInputs, nativeAttempt === undefined ? item.attachments : []);
     const conversation = rounds.length
       ? formatHandoffConversation(rounds, view.pendingInputs, item.goal, round => round.agent?.id ?? from, new Set(attachments.map(att => att.id)))
       : '（你离开之后还没有新的对话）';
     const defaultInstruction = last?.state === 'review' ? '先核对上面的结论与改动，需要时继续修复并验证。' : '接着上面的目标继续处理；需要用户补充的信息请明确问出。';
+    const dirLabel = source.workspaceMode === 'local' ? '本地目录' : 'worktree';
+    const refLabel = source.isGitRepo === false ? '非 Git 目录' : source.branch ? `分支 ${source.branch}` : '分离 HEAD';
     return [
       `## 本会话交接`,
-      `你现在接手 #${item.id.slice(0, 6).toUpperCase()}「${item.title}」这个会话，在同一个 worktree 上直接接着做。之前由 ${from} 做到第 ${last?.number ?? 0} 轮，它已经停下，现在只有你在写这个 worktree。`,
-      `- worktree：${source.worktree}（分支 ${source.branch}），文件就是最新状态，不需要切换分支或拉取快照。`,
+      `你现在接手 #${item.id.slice(0, 6).toUpperCase()}「${item.title}」这个会话，在同一个 ${dirLabel} 上直接接着做。之前由 ${from} 做到第 ${last?.number ?? 0} 轮，它已经停下，现在只有你在写这个目录。`,
+      `- ${dirLabel}：${source.worktree}（${refLabel}），文件就是最新状态，不需要切换分支或拉取快照。`,
       ...(nativeAttempt === undefined ? [] : ['- 你之前在这个会话里做过，之后由别的 Agent 接手；下面只列出你离开之后的对话与改动。']),
       `本轮要求：${request.note?.trim() || defaultInstruction}`,
       `## 会话目标\n${markdownBlock(item.goal)}`,
       `## ${nativeAttempt === undefined ? '最近对话记录' : '你离开期间的对话'}\n${markdownBlock(conversation, 'markdown')}`,
       `## 最新结论\n${markdownBlock(last?.conclusion || '上一轮没有文字结论，请结合对话记录与改动继续核实。')}`,
-      `## 累计改动清单（相对会话起点 ${source.base.slice(0, 12)}）\n${markdownBlock(fileList)}`,
-      patch === undefined ? `diff 过大，未内嵌；可运行 git diff ${source.base} 查看。` : `## 改动\n${markdownBlock(patch || '没有文本差异', 'diff')}`,
+      ...(diffInfo
+        ? [
+            `## 累计改动清单（相对会话起点 ${source.base!.slice(0, 12)}）\n${markdownBlock(diffInfo.fileList)}`,
+            diffInfo.patch === undefined ? `diff 过大，未内嵌；可运行 git diff ${source.base} 查看。` : `## 改动\n${markdownBlock(diffInfo.patch || '没有文本差异', 'diff')}`,
+          ]
+        : ['（当前目录不是 Git 仓库或尚无提交基线，无代码 diff）']),
     ].join('\n\n');
   }
 
-  async escape(stage: StageTask, mode: LocalEscapeMode, actor: string): Promise<LocalEscapeResult> {
-    const record = this.record(stage);
+  async escape(
+    stage: StageTask,
+    mode: LocalEscapeMode,
+    actor: string,
+    context?: { workItem?: WorkItem; project?: ProjectConfig },
+  ): Promise<LocalEscapeResult> {
+    let record = this.record(stage);
     if (!record) throw new Error('本机会话尚未创建，不能交出');
-    if (!record.sessionId) throw new Error('本机会话尚未取得会话 id，暂时不能交出');
+    const sessionId = record.sessionId;
+    if (!sessionId) throw new Error('本机会话尚未取得会话 id，暂时不能交出');
+    if ((record.workspaceMode ?? 'worktree') === 'worktree' && (record.worktreeState === 'unloaded' || !existsSync(record.worktree))) {
+      if (!context?.workItem || !context?.project) throw new Error('工作区目录已卸载，请先恢复工作区再在别处打开');
+      await this.rehydrateSessionWorktree(context.workItem, stage, context.project);
+      record = this.record(stage)!;
+    }
     if (record.handedOffAt) return { accepted: true, pending: false, mode: record.handoffMode ?? mode,
-      command: record.handoffCommand ?? this.handoffCommand(record), worktree: record.worktree, sessionId: record.sessionId };
+      command: record.handoffCommand ?? this.handoffCommand(record), worktree: record.worktree, sessionId: record.sessionId ?? sessionId };
     const view = this.session(stage);
     const turnRunning = view.state === 'running' || view.pendingInputs.length > 0 || view.approvals.some(approval => approval.status === 'pending');
     if (mode === 'now' && turnRunning) throw new Error('当前轮还在运行；请选择等这一轮结束，或打断后交出');
@@ -2563,11 +3031,11 @@ export class LocalStageExecutor implements StageExecutor {
       delete handedOff.parkedAt; delete handedOff.parkedReason; delete handedOff.parkedMessage; delete handedOff.retireAfterTurn;
       writeJson(join(this.dir(stage), 'local.json'), handedOff);
       this.sessionCache.delete(stage.id);
-      return { accepted: true, pending: false, mode, command, worktree: record.worktree, sessionId: record.sessionId };
+      return { accepted: true, pending: false, mode, command, worktree: record.worktree, sessionId: record.sessionId ?? sessionId };
     }
     writeJson(join(this.dir(stage), 'handoff-request.json'), { mode, actor, requestedAt: new Date().toISOString() });
     writeJson(join(this.dir(stage), 'local.json'), { ...record, handoffMode: mode, handoffCommand: command });
-    return { accepted: true, pending: true, mode, command, worktree: record.worktree, sessionId: record.sessionId };
+    return { accepted: true, pending: true, mode, command, worktree: record.worktree, sessionId: record.sessionId ?? sessionId };
   }
 
   private resumeViewKey(stage: StageTask): string {
@@ -2591,7 +3059,10 @@ export class LocalStageExecutor implements StageExecutor {
     // 所以按交接核对 worktree，并核对目标 Agent 要接回的原生会话没有开在别处，免得续接后又在同一处失败
     const pendingSwitch = record.switchedAt ? readJson<SessionSwitch>(join(record.controlDir, 'switch-request.json')) : undefined;
     try {
-      this.assertWorktree(record, pendingSwitch ? 'switch' : 'resume');
+      if ((record.workspaceMode ?? 'worktree') === 'worktree' && record.worktreeState === 'unloaded' && !existsSync(record.worktree)) {
+        const check = this.worktrees.canRehydrate(record);
+        if (!check.available) return { result: check };
+      } else this.assertWorktree(record, { purpose: pendingSwitch ? 'switch' : 'resume' });
       const target = pendingSwitch ? [...chain].reverse().find(item => item.record.agentId === pendingSwitch.agentId)?.record : undefined;
       if (target) this.assertNativeSessionFree({ ...target, engine: target.engine ?? 'claude-code' });
     }
@@ -2850,6 +3321,7 @@ export class LocalStageExecutor implements StageExecutor {
     writeJson(join(this.dir(stage), 'local.json'), next);
     this.sessionCache.delete(stage.id);
     this.resumeViewCache.delete(stage.id);
+    this.changeStatusCache.delete(stage.id);
   }
 
   private writePendingWakeupAtomic(stage: StageTask, payload: PendingWakeupPayload): void {
@@ -2862,6 +3334,7 @@ export class LocalStageExecutor implements StageExecutor {
     }
     this.sessionCache.delete(stage.id);
     this.resumeViewCache.delete(stage.id);
+    this.changeStatusCache.delete(stage.id);
   }
 
   /** 为休眠中的会话排队唤醒消息；使用 wx 原子建文件防止并发重复唤醒 */
@@ -2928,6 +3401,7 @@ export class LocalStageExecutor implements StageExecutor {
     try { unlinkSync(join(this.dir(stage), 'pending-wakeup.json')); } catch { /* ignore */ }
     this.sessionCache.delete(stage.id);
     this.resumeViewCache.delete(stage.id);
+    this.changeStatusCache.delete(stage.id);
   }
 
   private approvals(inbox: AttemptInbox): ApprovalView[] {
@@ -2942,8 +3416,11 @@ export class LocalStageExecutor implements StageExecutor {
     const agyState = record?.engine === 'agy' ? this.agyState(record.controlDir) : undefined;
     const handshakeReady = record?.engine !== 'agy' || Boolean(agyState?.ready && (record.sessionId ?? agyState?.sessionId));
     const codexReady = record?.engine !== 'codex' || Boolean(readCodexState(this.dir(stage)).threadId);
-    const available = stage.status === 'claimed' && !!record && handshakeReady && codexReady && !inbox.closed() && !inbox.exited();
-    const reason = record?.engine === 'agy' && !handshakeReady ? 'agy ACP 正在建立会话，请稍后再操作' : '本机会话尚未开始或已经结束输入';
+    const available = stage.status === 'claimed' && !!record && !record.acceptedAt && !record.handedOffAt && handshakeReady && codexReady && !inbox.closed() && !inbox.exited();
+    const reason = record?.acceptedAt ? '会话已验收，不能再操作'
+      : record?.handedOffAt ? '会话在别处继续，请先接回来'
+      : record?.engine === 'agy' && !handshakeReady ? 'agy ACP 正在建立会话，请稍后再操作'
+      : '本机会话尚未开始或已经结束输入';
     return { available, ...(!available ? { reason: !codexReady ? 'Codex 正在建立会话，请稍后再操作' : reason } : {}), inputs: inbox.inputs(), approvals: this.approvals(inbox) };
   }
   /**
@@ -3250,6 +3727,653 @@ export class LocalStageExecutor implements StageExecutor {
     this.cleanupAgyHome(this.dir(stage));
   }
 
+  private mergeWorkspaceIntoRecord(latest: LocalRecord, ws: LocalWorkspaceRecord): LocalRecord {
+    const next: LocalRecord = {
+      ...latest,
+      worktree: ws.worktree,
+      ...(ws.workspaceMode ? { workspaceMode: ws.workspaceMode } : {}),
+      ...(ws.isGitRepo !== undefined ? { isGitRepo: ws.isGitRepo } : {}),
+    };
+    const optionalKeys = [
+      'branch', 'userBranch', 'legacyAutoBranch', 'base', 'worktreeState',
+      'unloadedAt', 'unloadReason', 'archiveRef', 'archiveHead', 'archiveTree',
+      'archiveDirty', 'archiveDirtyFiles', 'archiveUnmergedCommits',
+      'appliedAt', 'appliedToHead', 'appliedTree', 'rehydratedAt', 'hookError',
+    ] as const;
+    for (const key of optionalKeys) {
+      if (ws[key] !== undefined) {
+        (next as unknown as Record<string, unknown>)[key] = ws[key];
+      } else {
+        delete (next as unknown as Record<string, unknown>)[key];
+      }
+    }
+    return next;
+  }
+
+  /** 在不中断活跃进程前，只读核验指定阶段是否存在外部终端或 elsewhere 占用 */
+  hasExternalProcessForStage(stage: StageTask): boolean {
+    if (stage.attempts <= 0) return false;
+    const record = this.record(stage);
+    if (!record) return false;
+    const processes = this.processStates(record, this.dir(stage));
+    return Boolean(record.handedOffAt) || this.hasExternalProcess(record, processes);
+  }
+
+  /**
+   * 冻结快照并卸载 Worktree 目录（WT-02）：供归档、验收、手动卸载与 LRU 淘汰共用。
+   * 调用方须已在阶段独占锁下停掉驾驶舱自有进程；如检测到外部终端占用或处于 elsewhere，自动触发将安全跳过，手动触发返回错误。
+   */
+  async unloadSessionWorktree(
+    workItem: WorkItem,
+    stage: StageTask,
+    project: ProjectConfig,
+    reason: WorktreeUnloadReason,
+    options?: { strictExternal?: boolean },
+  ): Promise<UnloadWorktreeResult> {
+    if (stage.attempts <= 0) {
+      return { unloaded: false, skippedReason: '会话工作区尚未创建', snapshotSaved: false, branchRemoved: false, nextRecord: { worktree: '' } };
+    }
+    const dir = this.dir(stage);
+    const record = this.record(stage);
+    if (!record) {
+      return { unloaded: false, skippedReason: '会话工作区记录不存在', snapshotSaved: false, branchRemoved: false, nextRecord: { worktree: '' } };
+    }
+    const processes = this.processStates(record, dir);
+    const externalProcess = Boolean(record.handedOffAt) || this.hasExternalProcess(record, processes);
+    const effectiveMode = this.worktrees.resolveEffectiveMode(workItem, record);
+    let cleanupHookError: string | undefined;
+    if (
+      effectiveMode === 'worktree'
+      && !externalProcess
+      && record.worktree
+      && existsSync(record.worktree)
+      && this.worktrees.isInsideManagedRoot(record.worktree)
+    ) {
+      const cleanupHook = await this.worktrees.runLifecycleHook({
+        kind: 'cleanup',
+        command: project.worktree?.cleanupCommand,
+        worktree: record.worktree,
+        projectDir: project.workspaceDir,
+        workItemId: workItem.id,
+        env: this.options.env,
+      });
+      if (!cleanupHook.ok) cleanupHookError = cleanupHook.error;
+    }
+    const result = this.worktrees.unloadWorktree({
+      workItem,
+      project,
+      record,
+      controlDir: dir,
+      reason,
+      externalProcess,
+      strictExternal: options?.strictExternal,
+    });
+    if (result.unloaded) {
+      const nextRecord: LocalWorkspaceRecord = { ...result.nextRecord };
+      if (cleanupHookError) nextRecord.hookError = cleanupHookError;
+      else delete nextRecord.hookError;
+      const latest = this.record(stage) ?? record;
+      writeJson(join(dir, 'local.json'), this.mergeWorkspaceIntoRecord(latest, nextRecord));
+      this.sessionCache.delete(stage.id);
+      this.resumeViewCache.delete(stage.id);
+      this.changeStatusCache.delete(stage.id);
+      this.legacyCountCache.clear();
+      return { ...result, nextRecord, ...(cleanupHookError ? { hookError: cleanupHookError } : {}) };
+    }
+    return result;
+  }
+
+  /** 在原确定性路径无损复水已卸载的 Worktree（含未提交文件还原与可选 setupCommand），并同步刷新 local.json */
+  async rehydrateSessionWorktree(
+    workItem: WorkItem,
+    stage: StageTask,
+    project: ProjectConfig,
+  ): Promise<RehydrateWorktreeResult> {
+    if (stage.attempts <= 0) throw new Error('会话工作区尚未创建');
+    const dir = this.dir(stage);
+    const record = this.record(stage);
+    if (!record) throw new Error('会话工作区记录不存在');
+    const result = this.worktrees.rehydrateWorktree({
+      workItem,
+      project,
+      record,
+      controlDir: dir,
+    });
+    let setupHookError: string | undefined;
+    const nextRecord: LocalWorkspaceRecord = { ...result.nextRecord };
+    if (result.rehydrated) {
+      const setupHook = await this.worktrees.runLifecycleHook({
+        kind: 'setup',
+        command: project.worktree?.setupCommand,
+        worktree: result.worktree,
+        projectDir: project.workspaceDir,
+        workItemId: workItem.id,
+        env: this.options.env,
+      });
+      if (!setupHook.ok) {
+        setupHookError = setupHook.error;
+        nextRecord.hookError = setupHookError;
+      } else {
+        delete nextRecord.hookError;
+      }
+    }
+    const latest = this.record(stage) ?? record;
+    writeJson(join(dir, 'local.json'), this.mergeWorkspaceIntoRecord(latest, nextRecord));
+    this.sessionCache.delete(stage.id);
+    this.resumeViewCache.delete(stage.id);
+    this.changeStatusCache.delete(stage.id);
+    this.legacyCountCache.clear();
+    return { ...result, nextRecord, ...(setupHookError ? { hookError: setupHookError } : {}) };
+  }
+
+  /** 安全将 Worktree（挂载中或已卸载归档快照）的改动应用回主仓库工作区（WT-03） */
+  applySessionWorktree(
+    workItem: WorkItem,
+    stage: StageTask,
+    project: ProjectConfig,
+  ): ApplyWorktreeResult {
+    if (stage.attempts <= 0) throw new Error('会话工作区尚未创建');
+    const dir = this.dir(stage);
+    const record = this.record(stage);
+    if (!record) throw new Error('会话工作区记录不存在');
+    const result = this.worktrees.applyToLocal({
+      workItem,
+      project,
+      record,
+      controlDir: dir,
+    });
+    if (result.applied) {
+      const latest = this.record(stage) ?? record;
+      writeJson(join(dir, 'local.json'), this.mergeWorkspaceIntoRecord(latest, result.nextRecord));
+      this.sessionCache.delete(stage.id);
+      this.changeStatusCache.delete(stage.id);
+    }
+    return result;
+  }
+
+  /** 为 Worktree 会话创建具名本地分支（支持挂载中与已卸载快照自动封 WIP 提交，WT-03） */
+  createSessionWorktreeBranch(
+    workItem: WorkItem,
+    stage: StageTask,
+    project: ProjectConfig,
+    branchName: string,
+  ): CreateBranchResult {
+    if (stage.attempts <= 0) throw new Error('会话工作区尚未创建');
+    const dir = this.dir(stage);
+    const record = this.record(stage);
+    if (!record) throw new Error('会话工作区记录不存在');
+    const result = this.worktrees.createBranch({
+      workItem,
+      project,
+      record,
+      branchName,
+    });
+    const latest = this.record(stage) ?? record;
+    writeJson(join(dir, 'local.json'), this.mergeWorkspaceIntoRecord(latest, result.nextRecord));
+    this.sessionCache.delete(stage.id);
+    this.resumeViewCache.delete(stage.id);
+    this.changeStatusCache.delete(stage.id);
+    this.legacyCountCache.clear();
+    return result;
+  }
+
+  /** 显式丢弃已卸载 Worktree 的未合入归档快照（WT-03） */
+  discardSessionArchivedSnapshot(
+    workItem: WorkItem,
+    stage: StageTask,
+    project: ProjectConfig,
+  ): DiscardSnapshotResult {
+    if (stage.attempts <= 0) throw new Error('会话工作区尚未创建');
+    const dir = this.dir(stage);
+    const record = this.record(stage);
+    if (!record) throw new Error('会话工作区记录不存在');
+    const result = this.worktrees.discardArchivedSnapshot({
+      workItem,
+      project,
+      record,
+    });
+    const latest = this.record(stage) ?? record;
+    writeJson(join(dir, 'local.json'), this.mergeWorkspaceIntoRecord(latest, result.nextRecord));
+    this.sessionCache.delete(stage.id);
+    this.resumeViewCache.delete(stage.id);
+    this.changeStatusCache.delete(stage.id);
+    return result;
+  }
+
+  private collectMountedWorktrees(
+    store: TaskStore,
+    projects: readonly ProjectConfig[],
+  ): Array<{
+    workItem: WorkItem;
+    stage: StageTask;
+    project: ProjectConfig;
+    record: LocalRecord;
+    activityAtMs: number;
+  }> {
+    const projectsById = new Map(projects.map(project => [project.id, project]));
+    const mounted: Array<{
+      workItem: WorkItem;
+      stage: StageTask;
+      project: ProjectConfig;
+      record: LocalRecord;
+      activityAtMs: number;
+    }> = [];
+    for (const workItem of store.listWorkItems()) {
+      if (workItem.template !== 'session') continue;
+      const project = projectsById.get(workItem.projectId);
+      if (!project?.workspaceDir) continue;
+      const stage = store.listStageTasks(workItem.id)[0];
+      if (!stage || stage.attempts <= 0) continue;
+      const record = this.record(stage);
+      if (!record?.worktree) continue;
+      if (this.worktrees.resolveEffectiveMode(workItem, record) !== 'worktree') continue;
+      if (record.worktreeState === 'unloaded') continue;
+      if (!existsSync(record.worktree) || !this.worktrees.isInsideManagedRoot(record.worktree)) continue;
+      const rehydratedAtMs = record.rehydratedAt ? Date.parse(record.rehydratedAt) : 0;
+      const stageAtMs = Date.parse(stage.updatedAt) || 0;
+      const itemAtMs = Date.parse(workItem.updatedAt) || Date.parse(workItem.createdAt) || 0;
+      const activityAtMs = Math.max(Number.isNaN(rehydratedAtMs) ? 0 : rehydratedAtMs, stageAtMs, itemAtMs);
+      mounted.push({ workItem, stage, project, record, activityAtMs });
+    }
+    return mounted;
+  }
+
+  /** 统计跨项目处于磁盘挂载状态的托管 Worktree 数量 */
+  countMountedWorktrees(store: TaskStore, projects: readonly ProjectConfig[]): number {
+    return this.collectMountedWorktrees(store, projects).length;
+  }
+
+  private buildInventorySessionHint(store: TaskStore, workItem: WorkItem): WorktreeInventorySessionHint {
+    const stage = store.listStageTasks(workItem.id)[0];
+    const record = stage && stage.attempts > 0 ? this.record(stage) : undefined;
+    const processes = record ? this.processStates(record, record.controlDir) : { relay: 'dead' as ProcessState, cli: 'dead' as ProcessState };
+    const liveProcess = Boolean(
+      stage && (
+        stage.status === 'claimed'
+        || stage.status === 'ready'
+        || processes.relay === 'alive'
+        || processes.cli === 'alive'
+        || processes.cli === 'starting'
+        || (stage.attempts > 0 && this.inbox(stage).approvals().some(a => a.status === 'pending'))
+      ),
+    );
+    const externalProcess = Boolean(record?.handedOffAt || this.hasExternalProcess(record, processes));
+    return {
+      workItem,
+      ...(stage ? { stageId: stage.id } : {}),
+      ...(record?.controlDir ? { controlDir: record.controlDir } : {}),
+      ...(record ? { record } : {}),
+      liveProcess,
+      externalProcess,
+    };
+  }
+
+  private collectInventorySessionHints(store: TaskStore): WorktreeInventorySessionHint[] {
+    const hints: WorktreeInventorySessionHint[] = [];
+    for (const workItem of store.listWorkItems()) {
+      if (workItem.template !== 'session') continue;
+      hints.push(this.buildInventorySessionHint(store, workItem));
+    }
+    return hints;
+  }
+
+  /** 盘点跨项目或指定项目的四类 Worktree 与遗留分支清单（异步限并发计算体积，不阻塞主轮询，WT-06） */
+  async inventoryWorktrees(
+    store: TaskStore,
+    projects: readonly ProjectConfig[],
+    projectId?: string,
+  ): Promise<WorktreeInventoryItem[]> {
+    const sessions = this.collectInventorySessionHints(store);
+    return this.worktrees.inventoryWorktrees({ projects, sessions, ...(projectId ? { projectId } : {}), includeSizes: true });
+  }
+
+  /** 轻量估算某项目存在的可安全清理遗留 Worktree / 孤儿 / 历史分支数量（15s TTL 缓存，供 Project 行 `…` 徽标使用，不计算磁盘体积） */
+  cachedProjectLegacyCleanupCount(store: TaskStore, projects: readonly ProjectConfig[], projectId: string): number {
+    const now = Date.now();
+    const cached = this.legacyCountCache.get(projectId);
+    if (cached && now - cached.checkedAt < 15_000) return cached.count;
+    // 同步快速统计：历史平铺目录 + 该项目分层孤儿目录 + 历史 agent-os/<uuid> 分支
+    const project = projects.find(p => p.id === projectId);
+    if (!project) return 0;
+    const knownIds = new Set(store.listWorkItems().filter(i => i.template === 'session').map(i => i.id));
+    const userBranches = new Set<string>();
+    const knownLegacyBranches = new Set<string>();
+    for (const item of store.listWorkItems(projectId)) {
+      if (item.template !== 'session') continue;
+      const stage = store.listStageTasks(item.id)[0];
+      const rec = stage && stage.attempts > 0 ? this.record(stage) : undefined;
+      if (rec?.userBranch) userBranches.add(rec.userBranch);
+      if (rec?.branch && rec.branch.startsWith('agent-os/') && !rec.userBranch) knownLegacyBranches.add(rec.branch);
+    }
+    let count = 0;
+    if (existsSync(this.options.worktreeDir)) {
+      const root = realpathSync(this.options.worktreeDir);
+      const projectDir = join(root, projectId);
+      if (existsSync(projectDir)) {
+        try {
+          for (const child of readdirSync(projectDir, { withFileTypes: true })) {
+            if (child.isDirectory() && !knownIds.has(child.name)) count++;
+          }
+        } catch { /* ignore */ }
+      }
+      // 检查历史平铺目录属于当前项目的数量
+      if (project.workspaceDir && existsSync(project.workspaceDir) && this.worktrees.isGitRepository(project.workspaceDir)) {
+        try {
+          const projectCommon = (() => {
+            const raw = execFileSync('git', ['-C', project.workspaceDir, 'rev-parse', '--git-common-dir'], { encoding: 'utf8', env: { ...process.env, GIT_OPTIONAL_LOCKS: '0' }, stdio: ['ignore', 'pipe', 'pipe'] }).trim();
+            return realpathSync(isAbsolute(raw) ? raw : join(project.workspaceDir, raw));
+          })();
+          for (const entry of readdirSync(root, { withFileTypes: true })) {
+            if (!entry.isDirectory() || projects.some(p => p.id === entry.name)) continue;
+            const entryPath = join(root, entry.name);
+            if (!existsSync(join(entryPath, '.git'))) continue;
+            try {
+              const raw = execFileSync('git', ['-C', entryPath, 'rev-parse', '--git-common-dir'], { encoding: 'utf8', env: { ...process.env, GIT_OPTIONAL_LOCKS: '0' }, stdio: ['ignore', 'pipe', 'pipe'] }).trim();
+              const common = realpathSync(isAbsolute(raw) ? raw : join(entryPath, raw));
+              if (common === projectCommon) count++;
+            } catch { /* ignore */ }
+          }
+        } catch { /* ignore */ }
+      }
+    }
+    if (project.workspaceDir && existsSync(project.workspaceDir) && this.worktrees.isGitRepository(project.workspaceDir)) {
+      try {
+        const currentBranch = execFileSync('git', ['-C', project.workspaceDir, 'branch', '--show-current'], { encoding: 'utf8', env: { ...process.env, GIT_OPTIONAL_LOCKS: '0' }, stdio: ['ignore', 'pipe', 'pipe'] }).trim();
+        const rawRefs = execFileSync('git', ['-C', project.workspaceDir, 'for-each-ref', '--format=%(refname:short)', 'refs/heads/agent-os'], { encoding: 'utf8', env: { ...process.env, GIT_OPTIONAL_LOCKS: '0' }, stdio: ['ignore', 'pipe', 'pipe'] }).trim();
+        for (const line of rawRefs.split('\n')) {
+          const branch = line.trim();
+          if (!branch || branch === currentBranch) continue;
+          if (this.worktrees.isManagedLegacyBranch(branch, userBranches, knownLegacyBranches)) count++;
+        }
+      } catch { /* ignore */ }
+    }
+    this.legacyCountCache.set(projectId, { count, checkedAt: now });
+    return count;
+  }
+
+  /** 批量安全清理勾选的存量 worktree、孤儿目录与遗留 `agent-os/*` 分支（WT-06） */
+  async cleanupWorktrees(params: {
+    store: TaskStore;
+    projects: readonly ProjectConfig[];
+    targets: readonly WorktreeCleanupTarget[];
+    forceDirty?: boolean;
+    runExclusive?: <T>(
+      workItemId: string,
+      stageId: string | undefined,
+      stopActive: boolean,
+      reason: string,
+      work: () => Promise<T> | T,
+    ) => Promise<T>;
+  }): Promise<WorktreeCleanupResult> {
+    const { store, projects, targets, forceDirty = false, runExclusive } = params;
+    const sessions = this.collectInventorySessionHints(store);
+    const result = await this.worktrees.cleanupWorktrees({
+      targets,
+      forceDirty,
+      projects,
+      sessions,
+      ...(runExclusive ? { runExclusive } : {}),
+      refreshSession: workItemId => {
+        const latestItem = store.getWorkItem(workItemId);
+        if (!latestItem || latestItem.template !== 'session') return undefined;
+        return this.buildInventorySessionHint(store, latestItem);
+      },
+      runCleanupHook: async (project, worktreePath, workItemId) => {
+        await this.worktrees.runLifecycleHook({
+          kind: 'cleanup',
+          command: project.worktree?.cleanupCommand,
+          worktree: worktreePath,
+          projectDir: project.workspaceDir,
+          workItemId,
+          env: this.options.env,
+        });
+      },
+      onSessionDirectoryRemoved: ({ workItemId, removedPath, branchRemoved, headSha, hadDirtyOrUnmerged, forceDirty: wasForced }) => {
+        const workItem = store.getWorkItem(workItemId);
+        const stage = store.listStageTasks(workItemId)[0];
+        if (!workItem || !stage || stage.attempts <= 0) return;
+        const dir = this.dir(stage);
+        const latest = this.record(stage);
+        if (!latest) return;
+        const effectiveMode = this.worktrees.resolveEffectiveMode(workItem, latest);
+        if (effectiveMode !== 'worktree' || !latest.worktree) return;
+        const latestPath = existsSync(latest.worktree) ? realpathSync(latest.worktree) : resolve(latest.worktree);
+        const normRemoved = resolve(removedPath);
+        if (latestPath !== normRemoved && latest.worktree !== removedPath && `/private${latestPath}` !== normRemoved && latestPath !== `/private${normRemoved}`) {
+          return;
+        }
+        const next: LocalRecord = {
+          ...latest,
+          workspaceMode: 'worktree',
+          worktreeState: 'unloaded',
+          unloadedAt: new Date().toISOString(),
+          unloadReason: 'manual',
+        };
+        if (wasForced && hadDirtyOrUnmerged) {
+          delete next.archiveRef;
+          delete next.archiveHead;
+          delete next.archiveTree;
+          delete next.archiveDirty;
+          delete next.archiveDirtyFiles;
+          delete next.archiveUnmergedCommits;
+        } else if (!hadDirtyOrUnmerged && headSha && latest.base && headSha !== latest.base) {
+          next.archiveHead = headSha;
+        }
+        if (branchRemoved) {
+          delete next.branch;
+          delete next.legacyAutoBranch;
+        }
+        writeJson(join(dir, 'local.json'), next);
+        this.sessionCache.delete(stage.id);
+        this.resumeViewCache.delete(stage.id);
+        this.changeStatusCache.delete(stage.id);
+      },
+    });
+    this.legacyCountCache.clear();
+    return result;
+  }
+
+  private isWorktreeLruExempt(workItem: WorkItem, stage: StageTask, record: LocalRecord): boolean {
+    if (workItem.worktreePinned) return true;
+    if (stage.status === 'claimed' || stage.status === 'ready') return true;
+    const processes = this.processStates(record, record.controlDir);
+    if (processes.relay === 'alive' || processes.cli === 'alive' || processes.cli === 'starting') return true;
+    if (this.inbox(stage).approvals().some(approval => approval.status === 'pending')) return true;
+    if (record.handedOffAt || this.hasExternalProcess(record, processes)) return true;
+    return false;
+  }
+
+  /**
+   * 跨项目全局 Worktree LRU 上限淘汰（WT-04）：
+   * - 按 `stage.updatedAt`（最近活跃时间）倒序保留最近 `maxRetained` 个；
+   * - 超限时从最旧项起依次快照卸载，严格跳过三类豁免：
+   *   ① `claimed` / `ready` / 进程存活或存在待处理审批；
+   *   ② `elsewhere` 或外部终端进程占用；
+   *   ③ `worktreePinned === true`；
+   * - Local 模式永不计入、永不触碰；关闭 `autoCleanup` 或 `maxRetained <= 0` 时不淘汰。
+   */
+  async enforceWorktreeLru(params: {
+    store: TaskStore;
+    projects: readonly ProjectConfig[];
+    autoCleanup: boolean;
+    maxRetained: number;
+    runExclusive?: <T>(
+      workItemId: string,
+      stageId: string | undefined,
+      stopActive: boolean,
+      reason: string,
+      work: () => Promise<T> | T,
+    ) => Promise<T>;
+  }): Promise<{ mountedCount: number; evicted: string[]; skippedExempt: number }> {
+    const { store, projects, autoCleanup, maxRetained, runExclusive } = params;
+    const mounted = this.collectMountedWorktrees(store, projects);
+    if (!autoCleanup || maxRetained <= 0 || mounted.length <= maxRetained) {
+      return { mountedCount: mounted.length, evicted: [], skippedExempt: 0 };
+    }
+
+    // 最旧的排在前面，超限时按最久未活跃顺序逐个尝试卸载，直到挂载总数降至上限以下或无可淘汰项
+    const oldestFirst = [...mounted].sort((a, b) =>
+      a.activityAtMs - b.activityAtMs
+      || a.workItem.updatedAt.localeCompare(b.workItem.updatedAt)
+      || a.workItem.createdAt.localeCompare(b.workItem.createdAt)
+      || a.workItem.id.localeCompare(b.workItem.id),
+    );
+
+    let remaining = mounted.length;
+    let skippedExempt = 0;
+    const evicted: string[] = [];
+
+    for (const candidate of oldestFirst) {
+      if (remaining <= maxRetained) break;
+      if (this.isWorktreeLruExempt(candidate.workItem, candidate.stage, candidate.record)) {
+        skippedExempt++;
+        continue;
+      }
+      const attemptUnload = async () => {
+        const latestWorkItem = store.getWorkItem(candidate.workItem.id);
+        const latestStage = store.getStageTask(candidate.stage.id);
+        if (!latestWorkItem || !latestStage) return { unloaded: false as const, alreadyGone: true, exempt: false };
+        const latestRecord = this.record(latestStage);
+        if (!latestRecord?.worktree || latestRecord.worktreeState === 'unloaded' || !existsSync(latestRecord.worktree)) {
+          return { unloaded: false as const, alreadyGone: true, exempt: false };
+        }
+        if (this.isWorktreeLruExempt(latestWorkItem, latestStage, latestRecord)) {
+          return { unloaded: false as const, alreadyGone: false, exempt: true };
+        }
+        const res = await this.unloadSessionWorktree(latestWorkItem, latestStage, candidate.project, 'lru', { strictExternal: false });
+        return { unloaded: res.unloaded, alreadyGone: Boolean(res.alreadyUnloaded), exempt: Boolean(!res.unloaded && !res.alreadyUnloaded && res.skippedReason) };
+      };
+      try {
+        const outcome = runExclusive
+          ? await runExclusive(candidate.workItem.id, candidate.stage.id, false, '工作区超限自动释放', attemptUnload)
+          : await attemptUnload();
+        if (outcome.unloaded) {
+          evicted.push(candidate.workItem.id);
+          remaining--;
+        } else if (outcome.alreadyGone) {
+          remaining--;
+        } else if (outcome.exempt) {
+          skippedExempt++;
+        }
+      } catch {
+        // 正在处理该会话（独占锁冲突）或单条失败时不阻塞其余候选
+        skippedExempt++;
+      }
+    }
+
+    if (evicted.length) this.legacyCountCache.clear();
+    return { mountedCount: remaining, evicted, skippedExempt };
+  }
+
+  /**
+   * 跨项目分级清理主仓库内的 `refs/agent-os/snapshots/*` 与 `refs/agent-os/handoffs/*`（WT-04）。
+   * 绝对不按天数删除未合入的 `refs/agent-os/archived/<workItemId>`。
+   */
+  pruneSessionGitRefs(params: {
+    store: TaskStore;
+    projects: readonly ProjectConfig[];
+    nowMs: number;
+    logDays: number;
+  }): RefGcReport {
+    const { store, projects, nowMs, logDays } = params;
+    const lifecycleOfRow = (row: {
+      id: string;
+      status: string;
+      archivedAt?: string;
+      endedAt?: string;
+      deletedAt?: string;
+      updatedAt: string;
+    } | undefined): RefGcTargetInfo => {
+      if (!row) return { exists: false };
+      if (row.deletedAt) return { exists: true, deleted: true };
+      const stages = store.listStageTasks(row.id);
+      const activeStage = stages.some(stage => stage.status === 'claimed');
+      const closed = Boolean(row.archivedAt) || row.status === 'completed' || row.status === 'failed';
+      let closedAtMs: number | undefined;
+      if (closed) {
+        const candidates = [row.archivedAt, row.endedAt]
+          .filter((v): v is string => Boolean(v))
+          .map(v => Date.parse(v))
+          .filter(v => !Number.isNaN(v));
+        closedAtMs = candidates.length ? Math.min(...candidates) : Date.parse(row.updatedAt);
+        if (Number.isNaN(closedAtMs)) closedAtMs = undefined;
+      }
+      return {
+        exists: true,
+        deleted: false,
+        closed,
+        ...(closedAtMs !== undefined ? { closedAtMs } : {}),
+        activeStage,
+      };
+    };
+
+    const lifecycleOfWorkItem = (workItemId: string): RefGcTargetInfo =>
+      lifecycleOfRow(store.getWorkItemLifecycle(workItemId));
+
+    const seenRepos = new Set<string>();
+    let snapshotRefsRemoved = 0;
+    let handoffRefsRemoved = 0;
+
+    for (const project of projects) {
+      if (!project.workspaceDir || !existsSync(project.workspaceDir)) continue;
+      try {
+        if (!this.worktrees.isGitRepository(project.workspaceDir)) continue;
+        const repoRoot = realpathSync(project.workspaceDir);
+        if (seenRepos.has(repoRoot)) continue;
+        seenRepos.add(repoRoot);
+
+        const report = this.worktrees.pruneGitRefs({
+          projectWorkspaceDir: repoRoot,
+          nowMs,
+          logDays,
+          resolveStage: stageId => {
+            const stage = store.getStageTask(stageId);
+            if (!stage) return { exists: false };
+            return lifecycleOfWorkItem(stage.workItemId);
+          },
+          resolveHandoff: (requestId, sourceStageIdFromCommit) => {
+            const targets = store.listHandoffTargetsByRequest(requestId);
+            const sourceWorkItemId = targets.find(t => t.sourceWorkItemId)?.sourceWorkItemId
+              ?? (sourceStageIdFromCommit ? store.getStageTask(sourceStageIdFromCommit)?.workItemId : undefined);
+            return {
+              ...(sourceWorkItemId ? { source: lifecycleOfWorkItem(sourceWorkItemId) } : {}),
+              downstreams: targets.map(target => lifecycleOfRow(target)),
+            };
+          },
+        });
+        snapshotRefsRemoved += report.snapshotRefsRemoved;
+        handoffRefsRemoved += report.handoffRefsRemoved;
+      } catch {
+        // 单项目仓库异常不阻断其他项目的引用回收
+      }
+    }
+
+    return { snapshotRefsRemoved, handoffRefsRemoved };
+  }
+
+  /** 验收完成后短等 relay/CLI 彻底退出，再静默快照卸载 Worktree（失败不阻断工作项完成） */
+  private async unloadAfterAccept(workItem: WorkItem | undefined, stage: StageTask, project: ProjectConfig | undefined): Promise<void> {
+    if (!workItem || !project?.workspaceDir) return;
+    const initial = this.record(stage);
+    if (!initial || !initial.worktree) return;
+    if (this.worktrees.resolveEffectiveMode(workItem, initial) === 'local') return;
+    if (initial.worktreeState === 'unloaded' && !existsSync(initial.worktree)) return;
+    const dir = this.dir(stage);
+    const deadline = Date.now() + 1_500;
+    while (Date.now() < deadline) {
+      const rec = this.record(stage);
+      if (!rec) return;
+      const processes = this.processStates(rec, dir);
+      if (processes.relay === 'dead' && processes.cli === 'dead') break;
+      await delay(25);
+    }
+    try {
+      await this.unloadSessionWorktree(workItem, stage, project, 'accept', { strictExternal: false });
+    } catch {
+      /* best-effort on accept so stage completion is never lost */
+    }
+  }
+
   /** 归档活跃驾驶舱会话前停掉本机 relay/CLI 进程并清除休眠标记；已交出到终端且非认领中的会话不触碰外部终端。 */
   async stopForArchive(stage: StageTask): Promise<void> {
     if (stage.attempts > 0) {
@@ -3267,18 +4391,7 @@ export class LocalStageExecutor implements StageExecutor {
     }
     this.sessionCache.delete(stage.id);
     this.resumeViewCache.delete(stage.id);
-  }
-
-  private resolveSessionWorktreeTarget(workItem: WorkItem, record?: LocalRecord): { path: string; branch: string; insideRoot: boolean } {
-    const branch = record?.branch ?? `agent-os/${workItem.id}`;
-    const rootExists = existsSync(this.options.worktreeDir);
-    const root = rootExists ? realpathSync(this.options.worktreeDir) : this.options.worktreeDir;
-    const rawPath = record?.worktree ?? join(root, workItem.id);
-    if (!rootExists) return { path: rawPath, branch, insideRoot: true };
-    const targetPath = existsSync(rawPath) ? realpathSync(rawPath) : rawPath;
-    const rel = relative(root, targetPath);
-    const insideRoot = Boolean(rel) && !rel.startsWith('..') && !isAbsolute(rel);
-    return { path: targetPath, branch, insideRoot };
+    this.changeStatusCache.delete(stage.id);
   }
 
   /** 判断给定 PID 是否属于驾驶舱当前仍在运行的 relay 或 CLI 进程组，避免把自有后台进程误判为外部终端，也避免忽略已复用 PID。 */
@@ -3354,7 +4467,11 @@ export class LocalStageExecutor implements StageExecutor {
 
   /** 删除前检查会话运行状态、外部终端、worktree 脏改动与未合并提交，用于弹窗安全提示与默认勾选判断。 */
   inspectSessionDelete(workItem: WorkItem, stage: StageTask, project: ProjectConfig): LocalDeleteInspection {
-    const view = this.session(stage, workItem.permissionMode, workItem.model, workItem.effort);
+    const view = this.session(stage, workItem.permissionMode, workItem.model, workItem.effort, {
+      mode: workItem.workspaceMode,
+      baseRef: workItem.workspaceBaseRef,
+      pinned: workItem.worktreePinned,
+    });
     const chain = stage.attempts > 0 ? this.sessionChain(stage) : [];
     const record = chain.at(-1)?.record;
     const processes = record ? this.processStates(record, record.controlDir) : { relay: 'dead' as ProcessState, cli: 'dead' as ProcessState };
@@ -3362,91 +4479,28 @@ export class LocalStageExecutor implements StageExecutor {
     const liveProcess = stage.status === 'claimed' || processes.relay === 'alive' || processes.cli === 'alive' || processes.cli === 'starting';
     const elsewhere = view.state === 'elsewhere';
     const externalProcess = this.hasExternalProcess(record, processes);
-
-    const target = this.resolveSessionWorktreeTarget(workItem, record);
-    const exists = existsSync(target.path);
-    const source = existsSync(project.workspaceDir) ? realpathSync(project.workspaceDir) : project.workspaceDir;
-    let branchExists = false;
-    try {
-      git(source, 'rev-parse', '--verify', '--quiet', `refs/heads/${target.branch}`);
-      branchExists = true;
-    } catch { branchExists = false; }
-
-    if (!exists && !branchExists) {
-      return { running, liveProcess, elsewhere, externalProcess };
-    }
-    if (exists && !target.insideRoot) {
-      return {
-        running, liveProcess, elsewhere, externalProcess,
-        worktree: {
-          path: target.path, branch: target.branch, exists, branchExists,
-          dirty: false, dirtyFiles: 0, unmergedCommits: 0, hasChanges: true, defaultRemove: false,
-          reason: 'worktree 不在配置的本机目录内，不支持自动清理',
-        },
-      };
-    }
-
-    let dirtyFiles = 0;
-    let unmergedCommits = 0;
-    let reason: string | undefined;
-    if (exists) {
-      try {
-        const status = git(target.path, 'status', '--porcelain');
-        dirtyFiles = status ? status.split('\n').filter(Boolean).length : 0;
-      } catch (error) {
-        reason = `无法检查 worktree 改动：${(error as Error).message}`;
-      }
-    }
-    if (branchExists) {
-      try {
-        const branchSha = git(source, 'rev-parse', `refs/heads/${target.branch}`);
-        if (record?.base && branchSha === record.base) {
-          unmergedCommits = 0;
-        } else {
-          const baseRefs: string[] = [];
-          for (const candidate of ['HEAD', project.baseRef]) {
-            if (!candidate) continue;
-            try {
-              git(source, 'rev-parse', '--verify', '--quiet', `${candidate}^{commit}`);
-              baseRefs.push(candidate);
-            } catch { /* ignore invalid ref */ }
-          }
-          if (baseRefs.length) {
-            const count = git(source, 'rev-list', '--count', `refs/heads/${target.branch}`, '--not', ...baseRefs);
-            unmergedCommits = Number(count) || 0;
-          } else if (record?.base) {
-            const count = git(source, 'rev-list', '--count', `${record.base}..refs/heads/${target.branch}`);
-            unmergedCommits = Number(count) || 0;
-          } else {
-            unmergedCommits = 1;
-          }
-        }
-      } catch (error) {
-        reason = reason ?? `无法检查分支合并状态：${(error as Error).message}`;
-      }
-    }
-    const dirty = dirtyFiles > 0;
-    const hasChanges = dirty || unmergedCommits > 0 || Boolean(reason);
-    const defaultRemove = !hasChanges && !externalProcess;
+    const workspaceMode = this.worktrees.resolveEffectiveMode(workItem, record);
+    const worktree = this.worktrees.inspectDeleteWorktree(workItem, project, record, externalProcess);
+    const archivedSnapshot = !worktree ? this.worktrees.inspectArchivedSnapshot(workItem, project, record) : undefined;
     return {
+      workspaceMode,
       running, liveProcess, elsewhere, externalProcess,
-      worktree: {
-        path: target.path, branch: target.branch, exists, branchExists,
-        dirty, dirtyFiles, unmergedCommits, hasChanges, defaultRemove,
-        ...(reason ? { reason } : {}),
-      },
+      ...(worktree ? { worktree } : {}),
+      ...(archivedSnapshot ? { archivedSnapshot } : {}),
     };
   }
 
   /**
-   * 删除驾驶舱会话时的本机资源清理：停掉驾驶舱进程、按需清理 worktree 与 agent-os/* 分支，并删除控制目录、日志与附件副本。
-   * 绝不触碰用户家目录中的 ~/.claude / ~/.codex / agy 原始会话历史。
+   * 删除驾驶舱会话时的本机资源清理：停掉驾驶舱进程、按需清理 worktree 与旧版 agent-os/* 分支，并删除控制目录、日志与附件副本。
+   * Local 模式硬禁止触碰项目主目录；绝不触碰用户家目录中的 ~/.claude / ~/.codex / agy 原始会话历史。
    */
   async cleanupSession(workItem: WorkItem, stage: StageTask, project: ProjectConfig, options: { removeWorktree: boolean }): Promise<{ worktreeRemoved: boolean; branchRemoved: boolean }> {
     const chain = stage.attempts > 0 ? this.sessionChain(stage) : [];
     const latest = chain.at(-1)?.record;
+    const effectiveMode = this.worktrees.resolveEffectiveMode(workItem, latest);
+    const shouldRemoveWorktree = options.removeWorktree && effectiveMode === 'worktree';
     const latestProcesses = latest ? this.processStates(latest, latest.controlDir) : { relay: 'dead' as ProcessState, cli: 'dead' as ProcessState };
-    if (options.removeWorktree && this.hasExternalProcess(latest, latestProcesses)) {
+    if (shouldRemoveWorktree && this.hasExternalProcess(latest, latestProcesses)) {
       throw new Error('检测到外部终端仍在运行该会话进程，请先关闭终端后再清理 worktree');
     }
     // 停止该阶段所有尝试可能残留的驾驶舱 relay / CLI 进程
@@ -3456,41 +4510,32 @@ export class LocalStageExecutor implements StageExecutor {
         await this.stopRecord(attempt.record, attempt.dir);
       }
     }
-    if (options.removeWorktree) {
+    if (shouldRemoveWorktree) {
       const afterProcesses = latest ? this.processStates(latest, latest.controlDir) : { relay: 'dead' as ProcessState, cli: 'dead' as ProcessState };
       if (this.hasExternalProcess(latest, afterProcesses)) {
         throw new Error('检测到外部终端仍在运行该会话进程，请先关闭终端后再清理 worktree');
       }
     }
 
-    let worktreeRemoved = false;
-    let branchRemoved = false;
-    if (options.removeWorktree) {
-      const target = this.resolveSessionWorktreeTarget(workItem, latest);
-      const source = existsSync(project.workspaceDir) ? realpathSync(project.workspaceDir) : project.workspaceDir;
-      if (existsSync(target.path)) {
-        if (!target.insideRoot) throw new Error('worktree 不在配置的本机目录内，拒绝自动清理');
-        try {
-          git(source, 'worktree', 'remove', '--force', target.path);
-          worktreeRemoved = true;
-        } catch {
-          rmSync(target.path, { recursive: true, force: true });
-          try { git(source, 'worktree', 'prune'); } catch { /* best effort */ }
-          worktreeRemoved = !existsSync(target.path);
-        }
-      }
-      if (target.branch.startsWith('agent-os/')) {
-        let branchExists = false;
-        try {
-          git(source, 'rev-parse', '--verify', '--quiet', `refs/heads/${target.branch}`);
-          branchExists = true;
-        } catch { branchExists = false; }
-        if (branchExists) {
-          git(source, 'branch', '-D', target.branch);
-          branchRemoved = true;
-        }
-      }
+    if (shouldRemoveWorktree && latest?.worktree && existsSync(latest.worktree) && this.worktrees.isInsideManagedRoot(latest.worktree)) {
+      await this.worktrees.runLifecycleHook({
+        kind: 'cleanup',
+        command: project.worktree?.cleanupCommand,
+        worktree: latest.worktree,
+        projectDir: project.workspaceDir,
+        workItemId: workItem.id,
+        env: this.options.env,
+      });
     }
+
+    const { worktreeRemoved, branchRemoved } = shouldRemoveWorktree
+      ? this.worktrees.removeWorktree(workItem, project, latest)
+      : { worktreeRemoved: false, branchRemoved: false };
+
+    // 删除会话时同步清理内部归档快照引用与该阶段全部逐轮快照引用（不触碰用户分支或项目工作目录）
+    try {
+      this.worktrees.cleanupSessionRefs(project.workspaceDir, workItem.id, stage.id);
+    } catch { /* best-effort ref cleanup */ }
 
     // 清理驾驶舱自有的控制目录、日志目录与工作项附件副本
     const controlRoot = join(this.options.dataDir, 'control');
@@ -3508,8 +4553,11 @@ export class LocalStageExecutor implements StageExecutor {
     rmSync(this.attachments.workItemDir(workItem.id), { recursive: true, force: true });
     this.sessionCache.delete(stage.id);
     this.resumeViewCache.delete(stage.id);
+    this.changeStatusCache.delete(stage.id);
+    this.legacyCountCache.clear();
+    const attemptDirPrefix = join(this.options.dataDir, 'control', `${stage.id}-a`);
     for (const key of this.attemptReplayCache.keys()) {
-      if (key.startsWith(`${stage.id}:`)) this.attemptReplayCache.delete(key);
+      if (key.startsWith(attemptDirPrefix) || key.startsWith(`${stage.id}:`)) this.attemptReplayCache.delete(key);
     }
     return { worktreeRemoved, branchRemoved };
   }
@@ -3534,8 +4582,15 @@ export class LocalStageExecutor implements StageExecutor {
     // final receipt while those operations are in progress, or while core is down.
     this.cleanupAgyHome(record.controlDir);
     const receipt = readJson<{ exitedAt?: string; exitCode?: number }>(join(record.controlDir, 'receipts', 'state.json'));
-    if (this.record(stage)?.acceptedAt && receipt?.exitedAt && receipt.exitCode === 0)
-      return { kind: 'completed', output: this.session(stage).rounds.at(-1)?.conclusion ?? '' };
+    if (this.record(stage)?.acceptedAt && receipt?.exitedAt && receipt.exitCode === 0) {
+      const output = this.session(stage).rounds.at(-1)?.conclusion ?? '';
+      await this.unloadAfterAccept(
+        { id: stage.workItemId, projectId: _project.id, template: 'session', workspaceMode: record.workspaceMode } as WorkItem,
+        stage,
+        _project,
+      );
+      return { kind: 'completed', output };
+    }
     if (relay === 'dead' && cli === 'alive' || relay === 'alive' && cli === 'dead')
       return { kind: 'unknown', reason: '本机会话的 relay 或 Agent 进程已中断，残留进程已停止；核对会话记录后可续接' };
     return { kind: 'unknown', reason: '本机会话进程已中断；核对会话记录后可续接' };

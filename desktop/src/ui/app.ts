@@ -12,7 +12,8 @@
 import { CoordinationUi, historyHtml } from './coordination.js';
 import { ConnectionDiagnosticsUi, readConnectionForm } from '../connection-diagnostics.js';
 import { CoreClient, type PendingDecisions } from '../api.js';
-import { defaultPermissionModeForEngine, permissionGroupForEngine } from '../cockpit.js';
+import { defaultPermissionModeForEngine, permissionGroupForEngine, type WorktreeCleanupTarget, type WorktreeInventoryResponse } from '../cockpit.js';
+import { formatWorktreeBytes, isBlockedInventoryItem, isDirtyInventoryItem, worktreesInventoryHtml, worktreesSettingsHtml, type WorktreePolicyDraft } from './worktrees-settings.js';
 import { invoke } from '@tauri-apps/api/core';
 import type { Board } from '../board.js';
 import { decisionWorkItem, toDecisions, type Decision } from '../decisions.js';
@@ -57,6 +58,16 @@ type Selection = { kind: 'task'; id: string } | { kind: 'decision'; key: string 
   | { kind: 'setup'; section: SetupKind; id?: string; draft?: SetupDraft }
   /** 远端机器（D24）：id 为空表示添加机器 */
   | { kind: 'machine'; id?: string };
+
+/** 提取错误文本：兼容 Error 实例与 Tauri invoke 抛出的纯字符串错误 */
+function errorMessage(error: unknown): string {
+  if (error instanceof Error && error.message) return error.message;
+  if (typeof error === 'string' && error.trim()) return error.trim();
+  if (error && typeof error === 'object' && 'message' in error && typeof (error as { message?: unknown }).message === 'string') {
+    return (error as { message: string }).message;
+  }
+  return String(error ?? '未知错误');
+}
 
 /** 归档页按状态分组：已结束的才能归档 */
 const ARCHIVE_BAYS: Array<{ status: BoardItem['status']; title: string }> = [
@@ -157,6 +168,16 @@ export class App {
   private joinCode?: JoinCode;
   private machineFeedback?: { message: string; error?: boolean };
   private machinesTimer?: ReturnType<typeof setInterval>;
+  /** 「Worktrees」设置分页（WT-06）：跨项目策略、四类盘点与批量安全清理 */
+  private worktreesData?: WorktreeInventoryResponse;
+  private worktreesError?: string;
+  private worktreesLoading = false;
+  private worktreesLoadSeq = 0;
+  private worktreesBusy = false;
+  private worktreesSelected = new Set<string>();
+  private worktreesForceConfirm = false;
+  private worktreesNotice?: { message: string; error?: boolean };
+  private worktreesPolicyDraft?: WorktreePolicyDraft;
   /** 已打开过的任务的讨论区；data 缺省表示正在读取 */
   private discussions = new Map<string, { data?: Conversation; error?: string }>();
   private discussionLoads = new Map<string, { events: Conversation['messages']; generation: number }>();
@@ -245,7 +266,7 @@ export class App {
     const stagesBefore = selected ? JSON.stringify(this.board.items.get(selected)?.stages) : '';
     this.board = board;
     this.renderTop();
-    this.renderDesk();
+    if (this.view === 'lobby' || (this.view === 'settings' && this.settingsTab === 'archive')) this.renderDesk();
     this.debounce('decisions', 200, () => void this.refreshDecisions());
     this.debounce('usage', 3_000, () => void this.refreshUsage());
     if (selected) {
@@ -263,7 +284,8 @@ export class App {
       : event.type === 'work_item.relation' ? event.payload.relation.targetWorkItemId : undefined;
     if (event.type === 'work_item.deleted' && this.selection && 'id' in this.selection && this.selection.id === event.payload.workItemId) {
       this.selection = undefined;
-      this.renderDesk();
+      this.renderPane();
+      if (this.view === 'lobby' || (this.view === 'settings' && this.settingsTab === 'archive')) this.renderDesk();
     }
     if (changed && this.progress) this.debounce(`progress:${changed}`, 300, () => void this.refreshProgressItem(changed));
     if (changed && this.selection?.kind === 'watch' && this.selection.id === changed) this.debounce('watch', 500, () => void this.loadActivity(changed));
@@ -506,6 +528,7 @@ export class App {
       void this.loadProjects().then(() => { this.renderAll(); void this.refreshUsage(); });
     }
     if (state.kind === 'live' && this.view === 'settings' && SETUP_TABS.has(this.settingsTab)) void this.loadSetup();
+    if (state.kind === 'live' && this.view === 'settings' && this.settingsTab === 'worktrees') void this.loadWorktrees(true);
     if (state.kind === 'unauthorized') {
       this.stop();
       void deleteToken(this.client.baseUrl).then(() => this.onSignOut('令牌已失效，请重新输入'));
@@ -524,7 +547,7 @@ export class App {
       this.decisions = toDecisions(this.pending, this.board, id => this.projectName(id));
       this.renderTop();
       this.renderAway();
-      this.renderDesk();
+      if (this.view === 'lobby') this.renderDesk();
       if (this.selection?.kind === 'decision') this.renderPane();
       this.renderPlate();
     } catch {
@@ -642,6 +665,7 @@ export class App {
     this.connectionDiagnostics.cancelAll();
     this.archiveConfirm = undefined;
     this.archiveNotice = undefined;
+    if (view !== 'settings') this.worktreesPolicyDraft = undefined;
     this.leaveMachines();
     this.view = view;
     if (view === 'settings') this.enterSettingsTab();
@@ -659,6 +683,7 @@ export class App {
     }
     if (this.settingsTab === 'usage') void this.refreshUsage();
     if (this.settingsTab === 'rules') void this.refreshPolicies();
+    if (this.settingsTab === 'worktrees') void this.loadWorktrees();
   }
 
   private projectName(id: string): string {
@@ -683,9 +708,163 @@ export class App {
       this.policiesError = undefined;
     } catch (error) {
       this.policies = undefined;
-      this.policiesError = (error as Error).message;
+      this.policiesError = errorMessage(error);
     }
+    if (this.view === 'lobby' || (this.view === 'settings' && this.settingsTab === 'rules')) this.renderDesk();
+  }
+
+  private rememberWorktreePolicyDraft(form: HTMLFormElement): void {
+    const autoCleanup = form.querySelector<HTMLInputElement>('input[name="autoCleanup"]')?.checked
+      ?? this.worktreesPolicyDraft?.autoCleanup
+      ?? this.worktreesData?.settings.autoCleanup
+      ?? true;
+    const maxRetained = form.querySelector<HTMLInputElement>('input[name="maxRetained"]')?.value
+      ?? this.worktreesPolicyDraft?.maxRetained
+      ?? String(this.worktreesData?.settings.maxRetained ?? 0);
+    this.worktreesPolicyDraft = { autoCleanup, maxRetained };
+  }
+
+  private worktreesViewState() {
+    return {
+      data: this.worktreesData,
+      loading: this.worktreesLoading,
+      busy: this.worktreesBusy,
+      error: this.worktreesError,
+      notice: this.worktreesNotice,
+      selectedIds: this.worktreesSelected,
+      forceConfirm: this.worktreesForceConfirm,
+      canRevealInFinder: inTauri(),
+      policyDraft: this.worktreesPolicyDraft,
+    };
+  }
+
+  private renderWorktreesInventoryOnly(focusTarget?: { kind: 'select'; id: string } | { kind: 'force' }): void {
+    const form = this.root.querySelector<HTMLFormElement>('[data-wt-settings-form]');
+    if (form) this.rememberWorktreePolicyDraft(form);
+    const inv = this.root.querySelector<HTMLElement>('[data-wt-inventory]');
+    if (!inv || !this.worktreesData) {
+      this.renderDesk();
+      return;
+    }
+    inv.outerHTML = worktreesInventoryHtml(this.worktreesViewState());
+    if (focusTarget?.kind === 'select') {
+      [...this.root.querySelectorAll<HTMLInputElement>('[data-wt-select]')]
+        .find(el => el.dataset.wtSelect === focusTarget.id)?.focus({ preventScroll: true });
+    } else if (focusTarget?.kind === 'force') {
+      this.root.querySelector<HTMLElement>('[data-wt-force-confirm]')?.focus({ preventScroll: true });
+    }
+  }
+
+  private async loadWorktrees(preserveNotice = false): Promise<void> {
+    const seq = ++this.worktreesLoadSeq;
+    this.worktreesLoading = true;
+    if (!preserveNotice) this.worktreesNotice = undefined;
+    if (this.view === 'settings' && this.settingsTab === 'worktrees') this.renderDesk();
+    try {
+      const data = await this.client.cockpitWorktrees();
+      if (seq !== this.worktreesLoadSeq || this.lifetime.signal.aborted) return;
+      this.worktreesData = data;
+      this.worktreesError = undefined;
+      this.worktreesSelected = new Set(data.items.filter(item => item.safeDefault && !isBlockedInventoryItem(item)).map(item => item.id));
+      this.worktreesForceConfirm = false;
+    } catch (error) {
+      if (seq !== this.worktreesLoadSeq || this.lifetime.signal.aborted) return;
+      // 刷新失败时保留已加载的盘点列表，避免丢失当前上下文
+      this.worktreesError = errorMessage(error);
+    } finally {
+      if (seq === this.worktreesLoadSeq) {
+        this.worktreesLoading = false;
+        if (this.view === 'settings' && this.settingsTab === 'worktrees') this.renderDesk();
+      }
+    }
+  }
+
+  private async saveWorktreeSettings(form: HTMLFormElement): Promise<void> {
+    if (this.worktreesBusy) return;
+    this.rememberWorktreePolicyDraft(form);
+    const data = new FormData(form);
+    const autoCleanup = data.has('autoCleanup');
+    const rawMax = String(data.get('maxRetained') ?? '').trim();
+    const maxRetained = rawMax === '' ? Number.NaN : Number(rawMax);
+    if (!rawMax || !/^\d+$/.test(rawMax) || !Number.isInteger(maxRetained) || maxRetained < 0 || maxRetained > 200) {
+      this.worktreesNotice = { message: '请填写 0 至 200 的整数作为保留上限（留空不可保存；设为 0 表示关闭上限淘汰）', error: true };
+      this.renderDesk();
+      return;
+    }
+    this.worktreesBusy = true;
+    this.worktreesNotice = undefined;
     this.renderDesk();
+    try {
+      const updated = await this.client.updateWorktreeSettings({ autoCleanup, maxRetained });
+      this.worktreesPolicyDraft = undefined;
+      const evictedCount = updated.evicted?.length ?? 0;
+      this.worktreesNotice = {
+        message: evictedCount > 0
+          ? `策略已保存并立即生效，已自动快照卸载 ${evictedCount} 个超限空闲 Worktree。`
+          : '策略已保存并立即生效。',
+      };
+      await this.loadWorktrees(true);
+    } catch (error) {
+      this.worktreesNotice = { message: `保存失败：${errorMessage(error)}`, error: true };
+    } finally {
+      this.worktreesBusy = false;
+      this.renderDesk();
+    }
+  }
+
+  private async runWorktreeCleanup(mode: 'safe' | 'selected'): Promise<void> {
+    if (this.worktreesBusy || !this.worktreesData) return;
+    const chosen = mode === 'safe'
+      ? this.worktreesData.items.filter(item => item.safeDefault && !isBlockedInventoryItem(item))
+      : this.worktreesData.items.filter(item => this.worktreesSelected.has(item.id) && !isBlockedInventoryItem(item));
+    if (!chosen.length) return;
+    const hasDirty = chosen.some(isDirtyInventoryItem);
+    if (hasDirty && !this.worktreesForceConfirm) {
+      this.worktreesNotice = { message: '已勾选含未提交或未合并改动的条目，请先勾选下方红框确认后再清理。', error: true };
+      this.renderDesk();
+      return;
+    }
+    const targets: WorktreeCleanupTarget[] = chosen.map(item => ({
+      kind: item.kind,
+      ...(item.projectId ? { projectId: item.projectId } : {}),
+      ...(item.path ? { path: item.path } : {}),
+      ...(item.branch ? { branch: item.branch } : {}),
+      ...(item.workItemId ? { workItemId: item.workItemId } : {}),
+    }));
+    this.worktreesBusy = true;
+    this.worktreesNotice = undefined;
+    this.renderDesk();
+    try {
+      const result = await this.client.cleanupCockpitWorktrees(targets, hasDirty);
+      const bits: string[] = [];
+      if (result.cleaned.length) bits.push(`已清理 ${result.cleaned.length} 项（释放 ${formatWorktreeBytes(result.freedBytes)}）`);
+      if (result.skipped.length) bits.push(`跳过 ${result.skipped.length} 项（${result.skipped[0].reason}）`);
+      this.worktreesNotice = {
+        message: bits.join('；') || '没有可清理的条目。',
+        error: result.cleaned.length === 0 && result.skipped.length > 0,
+      };
+      await this.loadWorktrees(true);
+    } catch (error) {
+      this.worktreesNotice = { message: `清理失败：${errorMessage(error)}`, error: true };
+    } finally {
+      this.worktreesBusy = false;
+      this.renderDesk();
+    }
+  }
+
+  private async revealWorktreeRoot(): Promise<void> {
+    const dir = this.worktreesData?.settings.worktreeDir;
+    if (!dir) return;
+    try {
+      await invoke('open_worktree_path', { worktree: dir, path: '.', reveal: true });
+    } catch (error) {
+      const raw = errorMessage(error);
+      const message = raw.includes('目录尚未创建') || raw.includes('找不到会话的 worktree') || raw.includes('找不到该目录')
+        ? `托管根目录尚未在本机创建（首次创建 Worktree 会话后会自动生成；若连接的是远程核心，则无法直接打开本机 Finder）：${dir}`
+        : `无法在 Finder 中打开：${raw}`;
+      this.worktreesNotice = { message, error: true };
+      this.renderDesk();
+    }
   }
 
   /** 打开或关闭一条规则；失败原因写在规则页 */
@@ -787,7 +966,33 @@ export class App {
   private renderDesk(): void {
     const desk = this.root.querySelector<HTMLElement>('.desk');
     if (!desk) return;
-    if (this.view === 'settings') { desk.innerHTML = settingsHtml(this.settingsTab, this.settingsContent(), Boolean(this.setupData?.restartRequired)); return; }
+    if (this.view === 'settings') {
+      let wtFocusedName: string | undefined;
+      let wtCaret: [number | null, number | null] | undefined;
+      if (this.settingsTab === 'worktrees') {
+        const wtForm = desk.querySelector<HTMLFormElement>('[data-wt-settings-form]');
+        if (wtForm) {
+          this.rememberWorktreePolicyDraft(wtForm);
+          const active = document.activeElement as HTMLInputElement | null;
+          if (active && wtForm.contains(active) && active.name) {
+            wtFocusedName = active.name;
+            if (active.type !== 'checkbox') wtCaret = [active.selectionStart, active.selectionEnd];
+          }
+        }
+      }
+      desk.innerHTML = settingsHtml(this.settingsTab, this.settingsContent(), Boolean(this.setupData?.restartRequired));
+      if (wtFocusedName) {
+        const restored = [...desk.querySelectorAll<HTMLInputElement>('[data-wt-settings-form] [name]')]
+          .find(el => el.name === wtFocusedName);
+        if (restored && !restored.disabled) {
+          restored.focus({ preventScroll: true });
+          if (wtCaret && wtCaret[0] !== null && wtCaret[1] !== null) {
+            try { restored.setSelectionRange(wtCaret[0], wtCaret[1]); } catch {}
+          }
+        }
+      }
+      return;
+    }
     const now = Date.now();
     const running = [...this.board.items.values()].filter(item => item.status === 'running' && (!this.project || item.projectId === this.project)).length;
     // 重画前记下进度图的横向滚动：停在「现在」的保持在「现在」，往回翻看的不打断
@@ -817,6 +1022,9 @@ export class App {
   /** 设置页各分页的内容 */
   private settingsContent(): string {
     if (SETUP_TABS.has(this.settingsTab)) return setupList(this.setupData, this.localCli, this.setupError, this.settingsTab as Exclude<SetupKind, 'overview'>);
+    if (this.settingsTab === 'worktrees') {
+      return worktreesSettingsHtml(this.worktreesViewState());
+    }
     if (this.settingsTab === 'machines') return machineList(this.machinesData, this.projects, this.machinesError);
     if (this.settingsTab === 'rules') return rulesHtml(this.policies, this.projects, id => callsign(id), Date.now(), this.policyBusy, this.policiesError);
     if (this.settingsTab === 'usage') {
@@ -1176,6 +1384,8 @@ export class App {
         const gitlab = target.closest('form')?.querySelector<HTMLElement>('[data-gitlab-fields]');
         if (gitlab) gitlab.hidden = !isGitlabUrl(target.value);
       }
+      const wtForm = target.closest<HTMLFormElement>('[data-wt-settings-form]');
+      if (wtForm) { this.rememberWorktreePolicyDraft(wtForm); return; }
       this.rememberNote(event.target as HTMLTextAreaElement);
       this.rememberReceipt(target);
       this.rememberInstruction(target);
@@ -1197,6 +1407,23 @@ export class App {
       if (compose && (target.name === 'projectId' || target.name === 'template')) void this.refreshAgentChoice(compose);
       if (compose && target.name === 'projectId') void this.refreshMachineChoice(compose);
       if (target.dataset.policyToggle) { void this.togglePolicy(target.dataset.policyToggle, target.checked); return; }
+      if (target.closest('[data-wt-settings-form]')) {
+        this.rememberWorktreePolicyDraft(target.closest<HTMLFormElement>('[data-wt-settings-form]')!);
+        return;
+      }
+      if (target.dataset.wtSelect) {
+        const id = target.dataset.wtSelect;
+        if (target.checked) this.worktreesSelected.add(id);
+        else this.worktreesSelected.delete(id);
+        this.worktreesForceConfirm = false;
+        this.renderWorktreesInventoryOnly({ kind: 'select', id });
+        return;
+      }
+      if (target.hasAttribute('data-wt-force-confirm')) {
+        this.worktreesForceConfirm = target.checked;
+        this.renderWorktreesInventoryOnly({ kind: 'force' });
+        return;
+      }
       this.rememberEditor();this.onSetupChange(target);
     }, options);
     this.root.addEventListener('toggle',event=>{this.rememberEditor();this.rememberReceipt(event.target as HTMLElement);},{ ...options, capture: true });
@@ -1352,7 +1579,9 @@ export class App {
     if (view) return this.setView(view.dataset.view as View);
     const tab = hit('[data-settings-tab]');
     if (tab) {
-      this.settingsTab = tab.dataset.settingsTab as SettingsTab;
+      const nextTab = tab.dataset.settingsTab as SettingsTab;
+      if (this.settingsTab === 'worktrees' && nextTab !== 'worktrees') this.worktreesPolicyDraft = undefined;
+      this.settingsTab = nextTab;
       this.archiveConfirm = undefined;
       this.archiveNotice = undefined;
       this.enterSettingsTab();
@@ -1388,6 +1617,10 @@ export class App {
     const machineOpen = hit('[data-machine-open]');
     if (machineOpen) return this.select({ kind: 'machine', ...(machineOpen.dataset.machineOpen ? { id: machineOpen.dataset.machineOpen } : {}) });
     if (hit('[data-machines-refresh]')) return this.loadMachines();
+    if (hit('[data-wt-refresh]')) return this.loadWorktrees();
+    if (hit('[data-wt-clean-safe]')) return this.runWorktreeCleanup('safe');
+    if (hit('[data-wt-clean-selected]')) return this.runWorktreeCleanup('selected');
+    if (hit('[data-wt-reveal-root]')) return this.revealWorktreeRoot();
     if (hit('[data-machine-copy]')) {
       const command = this.root.querySelector<HTMLElement>('[data-machine-command]')?.textContent ?? '';
       await navigator.clipboard?.writeText(command).catch(() => undefined);
@@ -1550,6 +1783,7 @@ export class App {
     const form = event.target as HTMLFormElement;
     event.preventDefault();
     if (form.matches('[data-setup-form]')) return this.saveSetup(form);
+    if (form.matches('[data-wt-settings-form]')) return this.saveWorktreeSettings(form);
     if (form.matches('[data-machine-form]')) return this.saveMachine(form);
     if (form.matches('[data-release-receipt]')) return this.attachReleaseReceipt(form, false);
     if (form.matches('[data-compose]')) return this.publish(form);
@@ -1759,7 +1993,7 @@ export class App {
       return;
     }
     try { this.localCli = await invoke<LocalCli[]>('detect_local_cli'); this.setupError = undefined; }
-    catch (error) { this.setupError = `检测失败：${(error as Error).message}`; }
+    catch (error) { this.setupError = `检测失败：${errorMessage(error)}`; }
     this.renderDesk();
   }
 
@@ -1837,7 +2071,10 @@ export class App {
           gitlabApiBaseUrl: value('gitlabApiBaseUrl') || null, gitlabCaFile: value('gitlabCaFile') || null, gitlabTokenExpiresAt: value('gitlabTokenExpiresAt') || null,
         } : {};
         change = { kind, revision, ...identity, project: { id: value('id'), name: value('name'), workspaceDir: value('workspaceDir'),
-          repositoryUrl: value('repositoryUrl'), baseBranch: value('baseBranch'), issuesEnabled: data.has('issuesEnabled'), ...gitlab } };
+          repositoryUrl: value('repositoryUrl'), baseBranch: value('baseBranch'), issuesEnabled: data.has('issuesEnabled'),
+          worktreeSetupCommand: value('worktreeSetupCommand') || null,
+          worktreeCleanupCommand: value('worktreeCleanupCommand') || null,
+          ...gitlab } };
       } else return;
       submit.disabled = true;
       form.dataset.saving = 'true';

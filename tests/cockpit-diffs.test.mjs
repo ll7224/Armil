@@ -68,7 +68,7 @@ test('per-round diffs are incremental while total diff and saved trees include s
   assert.equal(git(worktree, 'status', '--porcelain=v1'), before);
   assert.equal(git(worktree, 'show', ':README.md'), stagedBefore);
   assert.equal(git(worktree, 'rev-parse', 'HEAD'), headBefore);
-  assert.equal(git(worktree, 'branch', '--show-current'), h.session().branch);
+  assert.equal(git(worktree, 'branch', '--show-current'), h.session().branch ?? '');
   assert.equal(readdirSync(join(h.config.dataDir, 'control', `${h.stageId}-a1`)).some(name => name.startsWith('snapshot-index-')), false);
   assert.equal(h.session().rounds[2].diff.files, 2);
   assert.deepEqual(h.session().rounds[2].diff.fileList.map(file => file.path), ['README.md', unusualPath]);

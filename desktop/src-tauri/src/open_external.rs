@@ -26,8 +26,14 @@ pub fn check_url(url: &str) -> Result<(), String> {
 /// 解析目录根内的路径：相对路径按 root 解析，绝对路径须落在 root（或其真实路径）内
 fn resolve_in_root(root_dir: &str, path: &str, missing_root_msg: &str, escape_msg: &str) -> Result<PathBuf, String> {
     let root = Path::new(root_dir);
-    if !root.is_absolute() || !root.is_dir() {
+    if !root.is_absolute() {
+        return Err("目录路径必须为绝对路径".into());
+    }
+    if !root.exists() {
         return Err(missing_root_msg.into());
+    }
+    if !root.is_dir() {
+        return Err("目标路径不是有效目录".into());
     }
     let real_root = root.canonicalize().map_err(|e| format!("无法读取目录：{e}"))?;
     if path.contains('\0') { return Err("路径无效".into()); }
@@ -42,10 +48,15 @@ fn resolve_in_root(root_dir: &str, path: &str, missing_root_msg: &str, escape_ms
 
 /// 解析 worktree 里的路径：相对路径按 worktree 根解析，绝对路径须在 worktree（或其真实路径）下
 pub fn resolve(worktree: &str, path: &str) -> Result<PathBuf, String> {
+    let missing_msg = if path.trim() == "." {
+        "目录尚未创建或不存在于本机（首次创建 Worktree 会话后会自动生成；若连接的是远程核心，则无法直接打开本机 Finder）"
+    } else {
+        "本机找不到会话的 worktree，请确认核心与偃师在同一台电脑上"
+    };
     resolve_in_root(
         worktree,
         path,
-        "本机找不到会话的 worktree，请确认核心与偃师在同一台电脑上",
+        missing_msg,
         "只能打开这次会话 worktree 里的文件",
     )
 }
@@ -147,6 +158,12 @@ mod tests {
         assert!(resolve(base, root.join("outside.md").to_str().unwrap()).is_err());
         assert!(resolve(base, "missing.md").is_err());
         assert!(resolve("relative", "src/a.md").is_err());
+        let missing_root = root.join("not-yet-created");
+        let missing_root_err = resolve(missing_root.to_str().unwrap(), ".").unwrap_err();
+        assert!(missing_root_err.contains("目录尚未创建"), "got: {missing_root_err}");
+        assert!(!missing_root.exists(), "must not mkdir missing worktree root");
+        let file_as_root_err = resolve(root.join("outside.md").to_str().unwrap(), ".").unwrap_err();
+        assert!(file_as_root_err.contains("不是有效目录"), "got: {file_as_root_err}");
         std::fs::remove_dir_all(root).unwrap();
     }
 }

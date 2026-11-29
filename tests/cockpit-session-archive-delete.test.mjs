@@ -106,7 +106,7 @@ test('cockpit backend: archive anytime (including live running process), unarchi
 
   // 1. 发布会话，等待进入「问你」状态（未进入待验收）
   const created = await apiRequest(port, token, 'POST', '/api/v1/work-items', {
-    projectId: 'yanshi', template: 'session', title: '测试随时归档', goal: '帮我提问确认一下', agents: { develop: 'claude' }, permissionMode: 'auto',
+    projectId: 'yanshi', template: 'session', title: '测试随时归档', goal: '帮我提问确认一下', agents: { develop: 'claude' }, permissionMode: 'auto', workspaceMode: 'worktree',
   });
   assert.equal(created.status, 201);
   const sessionId = created.body.id;
@@ -140,27 +140,36 @@ test('cockpit backend: archive anytime (including live running process), unarchi
   });
   assert.equal(store.cockpitTodayInterventionCounts('yanshi').called, 1);
 
-  // 2. 不进入验收，直接随时归档：应停止活跃进程，但保留 worktree 与控制日志
+  // 2. 不进入验收，直接随时归档：停止活跃进程、自动卸载干净 worktree 目录，保留控制日志并可随时复水续接（WT-02）
   const archived = await apiRequest(port, token, 'POST', `/api/v1/cockpit/sessions/${sessionId}/archive`, { archived: true });
   assert.equal(archived.status, 200);
   assert.equal(archived.body.changed, true);
+  assert.equal(archived.body.worktreeUnloaded, true);
+  assert.equal(archived.body.snapshotSaved, false, 'clean worktree writes no archived snapshot ref');
   assert.ok(archived.body.workItem.archivedAt);
   assert.equal(archived.body.workItem.status, 'needs_attention');
   assert.equal(scheduler.running.length, 0, 'scheduler run stopped cleanly');
-  assert.ok(existsSync(worktreePath), 'archive keeps worktree');
+  assert.equal(existsSync(worktreePath), false, 'archive unloads clean worktree from disk');
   assert.ok(existsSync(join(dataDir, 'control', `${stageId}-a1`)), 'archive keeps control dir');
 
-  // 3. 取消归档：回到活跃列表且可续接（不自动乱跑）
+  // 3. 取消归档：回到活跃列表且仍可续接（不自动乱跑），点恢复工作区可按原路径重建
   const unarchived = await apiRequest(port, token, 'POST', `/api/v1/cockpit/sessions/${sessionId}/archive`, { archived: false });
   assert.equal(unarchived.status, 200);
   assert.equal(unarchived.body.changed, true);
   assert.equal(unarchived.body.workItem.archivedAt, undefined);
   const afterUnarchive = (await apiRequest(port, token, 'GET', '/api/v1/cockpit')).body.items.find(item => item.workItem.id === sessionId);
-  assert.equal(afterUnarchive.session.resume?.available, true, 'unarchived session remains resumable');
+  assert.equal(afterUnarchive.session.resume?.available, true, 'unarchived unloaded session remains resumable');
+  assert.equal(afterUnarchive.session.workspace?.state, 'unloaded');
+
+  const rehydrated = await apiRequest(port, token, 'POST', `/api/v1/cockpit/sessions/${sessionId}/worktree/rehydrate`);
+  assert.equal(rehydrated.status, 200);
+  assert.equal(rehydrated.body.rehydrated, true);
+  assert.equal(rehydrated.body.worktree, worktreePath);
+  assert.ok(existsSync(worktreePath), 'worktree rehydrated at original path');
 
   // 3b. 测试正在运行中的长任务也能直接停止并归档（不产生竞态）
   const runningCreated = await apiRequest(port, token, 'POST', '/api/v1/work-items', {
-    projectId: 'yanshi', template: 'session', title: '长任务归档测试', goal: '长任务测试', agents: { develop: 'claude' }, permissionMode: 'auto',
+    projectId: 'yanshi', template: 'session', title: '长任务归档测试', goal: '长任务测试', agents: { develop: 'claude' }, permissionMode: 'auto', workspaceMode: 'worktree',
   });
   const runningId = runningCreated.body.id;
   await until(async () => {
@@ -213,7 +222,7 @@ test('cockpit backend: archive anytime (including live running process), unarchi
   const seqBefore = store.latestEventSeq();
   const deleted = await apiRequest(port, token, 'POST', `/api/v1/cockpit/sessions/${sessionId}/delete`, { removeWorktree: true });
   assert.equal(deleted.status, 200);
-  assert.deepEqual(deleted.body, { deleted: true, workItemId: sessionId, worktreeRemoved: true, branchRemoved: true });
+  assert.deepEqual(deleted.body, { deleted: true, workItemId: sessionId, worktreeRemoved: true, branchRemoved: false });
 
   // 验证磁盘、分支、列表、详情、统计与 SSE 事件（并确保不触碰 CLI 家目录原始历史）
   assert.equal(existsSync(worktreePath), false, 'worktree removed');
@@ -254,7 +263,7 @@ test('cockpit backend: archive anytime (including live running process), unarchi
   // 7. 回归：活跃 Claude 会话在 local.json 尚无 cliPid（仅 receipts/state.json 有 pid）时，
   //    不能把驾驶舱自有 CLI 误判成外部终端，可直接勾选清理 worktree；但若存在真正的外部进程仍应拦截。
   const liveDelCreated = await apiRequest(port, token, 'POST', '/api/v1/work-items', {
-    projectId: 'yanshi', template: 'session', title: '活跃会话直删测试', goal: '帮我提问确认一下', agents: { develop: 'claude' }, permissionMode: 'auto',
+    projectId: 'yanshi', template: 'session', title: '活跃会话直删测试', goal: '帮我提问确认一下', agents: { develop: 'claude' }, permissionMode: 'auto', workspaceMode: 'worktree',
   });
   assert.equal(liveDelCreated.status, 201);
   const liveDelId = liveDelCreated.body.id;
@@ -304,7 +313,7 @@ test('cockpit backend: archive anytime (including live running process), unarchi
   rmSync(extFile, { force: true });
   const directLiveDelete = await apiRequest(port, token, 'POST', `/api/v1/cockpit/sessions/${liveDelId}/delete`, { removeWorktree: true });
   assert.equal(directLiveDelete.status, 200);
-  assert.deepEqual(directLiveDelete.body, { deleted: true, workItemId: liveDelId, worktreeRemoved: true, branchRemoved: true });
+  assert.deepEqual(directLiveDelete.body, { deleted: true, workItemId: liveDelId, worktreeRemoved: true, branchRemoved: false });
   assert.equal(existsSync(liveDelItem.session.worktree), false, 'live session worktree removed cleanly');
 
   // 8. OpenAPI 文档包含新接口
@@ -312,6 +321,8 @@ test('cockpit backend: archive anytime (including live running process), unarchi
   assert.ok(openapi.paths['/api/v1/cockpit/sessions/{id}/archive'].post);
   assert.ok(openapi.paths['/api/v1/cockpit/sessions/{id}/delete-preview'].get);
   assert.ok(openapi.paths['/api/v1/cockpit/sessions/{id}/delete'].post);
+  assert.ok(openapi.paths['/api/v1/cockpit/sessions/{id}/worktree/unload'].post);
+  assert.ok(openapi.paths['/api/v1/cockpit/sessions/{id}/worktree/rehydrate'].post);
 });
 
 test('cockpit pure model: archived non-accepted sessions move to 已归档 and suppress notifications', () => {

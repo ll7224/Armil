@@ -257,7 +257,7 @@ test('real relay: create → stream a round → steer → ask → answer → acc
       headers: { authorization: `Bearer ${token}`, 'content-type': 'application/json' }, ...(body === undefined ? {} : { body: JSON.stringify(body) }) });
     return { status: response.status, body: await response.json() };
   };
-  const created = await request('/work-items', { projectId: 'p', template: 'session', title: '本机闭环', goal: '读取文件后完成', agents: { develop: 'claude' } });
+  const created = await request('/work-items', { projectId: 'p', template: 'session', title: '本机闭环', goal: '读取文件后完成', agents: { develop: 'claude' }, workspaceMode: 'worktree' });
   assert.equal(created.status, 201);
   const item = store.listWorkItems()[0]; const stages = store.listStageTasks(item.id);
   assert.equal(stages.length, 1); assert.equal(stages[0].stageKey, 'session');

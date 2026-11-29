@@ -43,13 +43,13 @@ export function mergeSetupOverlay(base: Record<string, unknown>, overlay: SetupO
     const entries = (Array.isArray(base[key]) ? base[key] as Array<Record<string, unknown>> : []).map(entry => ({ ...entry }));
     for (const override of overlay[key]) {
       const index = entries.findIndex(entry => entry.id === override.id);
-      if (index < 0) entries.push(override);
+      if (index < 0) entries.push({ ...override });
       else entries[index] = { ...entries[index], ...override };
       const target = entries[index < 0 ? entries.length - 1 : index];
       // null 是桌面覆盖层的显式清除标记；旧 JSON 项目配置本身的语义不变。
       if (key === 'agents') for (const field of ['projects', 'connectionId', 'smallModel']) if (target[field] === null) delete target[field];
       if (key === 'connections') for (const field of ['baseUrl', 'auth']) if (target[field] === null) delete target[field];
-      if (key === 'projects') for (const field of ['issues', 'repository', 'workspaceDir']) if (target[field] === null) delete target[field];
+      if (key === 'projects') for (const field of ['issues', 'repository', 'workspaceDir', 'worktree']) if (target[field] === null) delete target[field];
     }
     merged[key] = entries;
   }

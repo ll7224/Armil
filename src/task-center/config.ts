@@ -204,6 +204,13 @@ const ProjectSchema = z.object({
     /** 飞书接收方 id（类型同全局 receiveIdType），例如项目专属群的 chat_id */
     feishuReceiveId: z.string().min(1).optional(),
   }).optional(),
+  /** 项目级 Worktree 生命周期钩子（默认不配置，零隐式复制 .env / 依赖） */
+  worktree: z.object({
+    /** 新建或原路径复水 Worktree 后在工作区根目录执行（默认 120s 超时） */
+    setupCommand: z.string().trim().min(1).max(2_000).optional(),
+    /** 卸载或删除 Worktree 前在工作区根目录执行（默认 60s 超时） */
+    cleanupCommand: z.string().trim().min(1).max(2_000).optional(),
+  }).optional(),
   /** 单次执行尝试的时间限制 */
   limits: z.object({
     /** 连续这么久没有任何输出即判定卡死，中止并标记阶段失败；默认 10 分钟 */
@@ -449,6 +456,10 @@ const TaskCenterConfigSchema = z.object({
     agyIdleTimeoutMs: z.number().int().min(0).default(15 * 60_000),
     /** 是否为 agy ACP 启用独立运行时 HOME + 文件令牌隔离，避免常驻 worker 反写系统钥匙串。默认开启。 */
     agyCredentialIsolation: z.boolean().default(true),
+    /** 后台按全局上限自动快照卸载最旧空闲托管 Worktree；默认开启。 */
+    worktreeAutoCleanup: z.boolean().default(true),
+    /** 全局保留最近活跃托管 Worktree 上限；0 表示关闭上限淘汰。 */
+    worktreeMaxRetained: z.number().int().min(0).max(200).default(15),
   }).default({}),
   /** docker 执行器的 Worker 设置 */
   worker: z.object({

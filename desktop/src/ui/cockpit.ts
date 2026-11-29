@@ -7,7 +7,9 @@ import { deleteToken, loadPreference, rememberTheme, savePreference, savedTheme 
 import { LiveBoard, type ConnectionState } from '../live-board.js';
 import { CockpitNotificationTracker, sendCockpitNotification, shouldSuppressCockpitNotification } from '../notifications.js';
 import { desktopSessionTerminal, type SessionTerminal, type TerminalSession } from '../session-terminal.js';
-import { buildProcessBlocks, coercePermissionMode, defaultPermissionModeForEngine, diffFileStatusLabel, effectiveAgentModels, engineLabel, formatContextTokens, formatQuotaReset, formatSessionContextUsage, formatSessionModelHint, groupActiveSessionsByProject, isArchivedSession, isValidSessionModelDraft, normalizeSystemEvents, permissionModeLabel, permissionModes, permissionModesForEngine, resolveModelEffortMeta, RUNNING_SILENCE_HINT_MS, runningSilenceMs, sessionDuration, sessionGroups, sessionLabel, sessionModelOptions, sessionStatusDot, shortModelLabel, skillCatalogVersionKey, splitDiffFilePath, type ActivityIconKind, type CockpitAgent, type CockpitEngineStatus, type CockpitItem, type CockpitSnapshot, type DisplaySystemEvent, type InterventionCategory, type LocalDiffResponse, type ProcessBlock, type ResolvedEffortMeta, type SessionDeletePreview, type SessionInput, type SessionInputSkill, type SessionModelOption, type SessionRound, type SessionStep, type SessionSystemEvent, type SkillEngine, type WorktreeFile } from '../cockpit.js';
+import { buildProcessBlocks, coercePermissionMode, countActiveLocalSessions, defaultPermissionModeForEngine, diffFileStatusLabel, effectiveAgentModels, effectiveSessionWorkspaceMode, engineLabel, formatContextTokens, formatQuotaReset, formatSessionContextUsage, formatSessionModelHint, formatWorktreeChangeStatus, groupActiveSessionsByProject, isArchivedSession, isValidSessionModelDraft, isWorktreePinned, isWorktreeUnloaded, normalizeSystemEvents, permissionModeLabel, permissionModes, permissionModesForEngine, resolveDefaultWorkspaceMode, resolveModelEffortMeta, RUNNING_SILENCE_HINT_MS, runningSilenceMs, sessionDuration, sessionGroups, sessionLabel, sessionModelOptions, sessionStatusDot, shortModelLabel, skillCatalogVersionKey, splitDiffFilePath, suggestWorktreeBranchName, type ActivityIconKind, type CockpitAgent, type CockpitEngineStatus, type CockpitItem, type CockpitSnapshot, type DisplaySystemEvent, type InterventionCategory, type LocalDiffResponse, type ProcessBlock, type ResolvedEffortMeta, type SessionDeletePreview, type SessionInput, type SessionInputSkill, type SessionModelOption, type SessionRound, type SessionStep, type SessionSystemEvent, type SkillEngine, type WorktreeCleanupTarget, type WorktreeFile, type WorktreeInventoryItem } from '../cockpit.js';
+import { formatWorktreeBytes, isBlockedInventoryItem, isDirtyInventoryItem, WORKTREE_KIND_LABELS } from './worktrees-settings.js';
+import type { WorkspaceMode } from '../types.js';
 import { callsign, esc, since } from './dom.js';
 import { agentEngineClass, agentEngineIcon } from './icons.js';
 import { composerButton, handoffDividerText, switchMenu, type ComposerButtonMode } from '../session-switch.js';
@@ -60,6 +62,10 @@ const RAIL_ICONS = {
   check: '<svg viewBox="0 0 16 16" width="14" height="14" fill="none" aria-hidden="true"><path d="M3.2 8.4 6.4 11.6 12.8 4.8" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"/></svg>',
   archive: '<svg viewBox="0 0 16 16" width="14" height="14" fill="none" aria-hidden="true"><rect x="2" y="2.8" width="12" height="3" rx="1" stroke="currentColor" stroke-width="1.3"/><path d="M3.2 5.8v6.4A1.2 1.2 0 0 0 4.4 13.4h7.2a1.2 1.2 0 0 0 1.2-1.2V5.8M6.4 8.8h3.2" stroke="currentColor" stroke-width="1.3" stroke-linecap="round" stroke-linejoin="round"/></svg>',
   unarchive: '<svg viewBox="0 0 16 16" width="14" height="14" fill="none" aria-hidden="true"><rect x="2" y="2.8" width="12" height="3" rx="1" stroke="currentColor" stroke-width="1.3"/><path d="M3.2 5.8v6.4A1.2 1.2 0 0 0 4.4 13.4h7.2a1.2 1.2 0 0 0 1.2-1.2V5.8M8 11.4V7.8m0 0-1.6 1.6M8 7.8l1.6 1.6" stroke="currentColor" stroke-width="1.3" stroke-linecap="round" stroke-linejoin="round"/></svg>',
+  unload: '<svg viewBox="0 0 16 16" width="14" height="14" fill="none" aria-hidden="true"><path d="M8 2.6v6.6m0 0-2.4-2.4M8 9.2l2.4-2.4M2.8 11.4v1.2a1 1 0 0 0 1 1h8.4a1 1 0 0 0 1-1v-1.2" stroke="currentColor" stroke-width="1.3" stroke-linecap="round" stroke-linejoin="round"/></svg>',
+  rehydrate: '<svg viewBox="0 0 16 16" width="14" height="14" fill="none" aria-hidden="true"><path d="M8 10.6V4m0 0L5.6 6.4M8 4l2.4 2.4M2.8 11.4v1.2a1 1 0 0 0 1 1h8.4a1 1 0 0 0 1-1v-1.2" stroke="currentColor" stroke-width="1.3" stroke-linecap="round" stroke-linejoin="round"/></svg>',
+  lock: '<svg viewBox="0 0 16 16" width="13" height="13" fill="none" aria-hidden="true"><rect x="3.2" y="7" width="9.6" height="6.6" rx="1.4" stroke="currentColor" stroke-width="1.3"/><path d="M5.4 7V5.2a2.6 2.6 0 0 1 5.2 0V7" stroke="currentColor" stroke-width="1.3" stroke-linecap="round"/></svg>',
+  unlock: '<svg viewBox="0 0 16 16" width="13" height="13" fill="none" aria-hidden="true"><rect x="3.2" y="7" width="9.6" height="6.6" rx="1.4" stroke="currentColor" stroke-width="1.3"/><path d="M5.4 7V5.2a2.6 2.6 0 0 1 4.9-1.2" stroke="currentColor" stroke-width="1.3" stroke-linecap="round"/></svg>',
   trash: '<svg viewBox="0 0 16 16" width="14" height="14" fill="none" aria-hidden="true"><path d="M2.8 4.4h10.4M6 4.4V3.2a1 1 0 0 1 1-1h2a1 1 0 0 1 1 1v1.2m-5.6 0 .5 8a1.2 1.2 0 0 0 1.2 1.1h3.8a1.2 1.2 0 0 0 1.2-1.1l.5-8M6.6 7v4.2M9.4 7v4.2" stroke="currentColor" stroke-width="1.3" stroke-linecap="round" stroke-linejoin="round"/></svg>',
   model: '<svg viewBox="0 0 18 18" width="15" height="15" fill="none" aria-hidden="true"><path d="M9 2.2 14.8 5.5v6.9L9 15.8 3.2 12.4V5.5L9 2.2Z" stroke="currentColor" stroke-width="1.4" stroke-linejoin="round"/><path d="M9 9.1 14.8 5.5M9 9.1 3.2 5.5M9 9.1v6.7" stroke="currentColor" stroke-width="1.35" stroke-linejoin="round"/></svg>',
   // 项目文件夹：后层（带页签）+ 前层叠白色半透明，做出 macOS 式的前后两层
@@ -577,6 +583,9 @@ export function sessionRoundsHtml(
   return `${leadingHtml}${roundsHtml}${sessionSystemEventsHtml(trailingEvents, openSystemDetails)}`;
 }
 
+const WORKTREE_BADGE_ICON = '<svg viewBox="0 0 16 16" width="12" height="12" fill="none" aria-hidden="true"><circle cx="5" cy="3.5" r="1.6" stroke="currentColor" stroke-width="1.35"/><circle cx="11" cy="5.5" r="1.6" stroke="currentColor" stroke-width="1.35"/><circle cx="5" cy="12.5" r="1.6" stroke="currentColor" stroke-width="1.35"/><path d="M5 5.1v5.8M11 7.1c0 2.1-1.3 3-6 3" stroke="currentColor" stroke-width="1.35" stroke-linecap="round"/></svg>';
+const WORKTREE_PIN_BADGE_ICON = '<svg viewBox="0 0 16 16" width="11" height="11" fill="none" aria-hidden="true"><rect x="3.2" y="7" width="9.6" height="6.6" rx="1.4" stroke="currentColor" stroke-width="1.4"/><path d="M5.4 7V5.2a2.6 2.6 0 0 1 5.2 0V7" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"/></svg>';
+
 export class CockpitApp {
   private data?: CockpitSnapshot;
   private selected?: string;
@@ -590,6 +599,9 @@ export class CockpitApp {
   private newPermissionMode: import('../types.js').PermissionMode = 'auto';
   private newModel = 'default';
   private newEffort = 'default';
+  private newWorkspaceMode: WorkspaceMode = 'local';
+  private newWorkspaceBaseRef = '';
+  private hydratedWorkspaceProjectId = '';
   private newCustomModelOpen = false;
   private newCustomModelDraft = '';
   private headerCustomModel: { workItemId: string; open: boolean; draft: string } = { workItemId: '', open: false, draft: '' };
@@ -657,12 +669,22 @@ export class CockpitApp {
   private readonly collapsedProjects = new Set<string>();
   private contextMenu: { workItemId: string; x: number; y: number } | null = null;
   private contextMenuKey = '';
+  private projectMenu: { projectId: string; projectName: string; x: number; y: number } | null = null;
+  private projectMenuKey = '';
   private confirmDialog:
     | null
     | { kind: 'archive-running'; item: CockpitItem }
-    | { kind: 'delete'; item: CockpitItem; loading: boolean; preview?: SessionDeletePreview; previewError?: string; removeWorktree: boolean } = null;
+    | { kind: 'delete'; item: CockpitItem; loading: boolean; preview?: SessionDeletePreview; previewError?: string; removeWorktree: boolean }
+    | { kind: 'apply-conflict'; item: CockpitItem; files: string[]; message: string }
+    | { kind: 'create-branch'; item: CockpitItem; name: string; error?: string }
+    | { kind: 'discard-snapshot'; item: CockpitItem }
+    | { kind: 'local-to-worktree'; item: CockpitItem; agentId: string; includeLocalDirty: boolean; note: string; error?: string }
+    | { kind: 'project-cleanup'; projectId: string; projectName: string; loading: boolean; items: WorktreeInventoryItem[]; selected: string[]; forceConfirm: boolean; error?: string; resultNotice?: string } = null;
   private confirmDialogKey = '';
+  private confirmBackdropDown = false;
+  private worktreeNotice?: { workItemId: string; text: string; global?: boolean };
   private deletePreviewSeq = 0;
+  private projectCleanupSeq = 0;
   private railPopover: 'engines' | 'theme' | 'core' | null = null;
   private activeView: 'sessions' | 'skills' = 'sessions';
   private navCollapsed = false;
@@ -819,6 +841,7 @@ export class CockpitApp {
       <div class="cockpit-body" data-cockpit-body><nav class="cockpit-nav" aria-label="会话" data-cockpit-nav></nav><section class="cockpit-content" aria-label="会话内容" data-cockpit-content></section><section class="cockpit-skills-host" aria-label="技能管理" data-cockpit-skills-host hidden></section></div>
       <div class="slash-popover" data-slash-popover role="listbox" aria-label="技能与命令" hidden></div>
       <div class="cockpit-context-menu" data-session-context-menu role="menu" aria-label="会话操作" hidden></div>
+      <div class="cockpit-context-menu" data-project-menu role="menu" aria-label="项目操作" hidden></div>
       <dialog class="cockpit-confirm-dialog" data-session-confirm aria-label="确认操作"></dialog>
       <dialog class="attachment-viewer" aria-label="查看图片" data-attachment-viewer></dialog>
       <dialog class="palette" aria-label="跳转到会话" data-session-palette><input placeholder="按标题、编号或 Agent 跳转" aria-label="搜索会话"><div data-session-results></div></dialog></main>`;
@@ -851,10 +874,16 @@ export class CockpitApp {
   private select(id?: string): void {
     this.activeView = 'sessions';
     this.slashCtrl.close();
-    this.root.querySelector<HTMLDialogElement>('dialog[open]')?.close?.();
-    this.root.querySelector<HTMLDialogElement>('dialog[open]')?.removeAttribute('open');
-    this.contextMenu = null;
-    this.confirmDialog = null;
+    for (const openDialog of this.root.querySelectorAll<HTMLDialogElement>('dialog[open]')) {
+      openDialog.close?.();
+      openDialog.removeAttribute('open');
+    }
+    this.closeContextMenu();
+    this.closeProjectMenu();
+    this.closeConfirmDialog();
+    if (this.worktreeNotice?.global && this.worktreeNotice.workItemId !== id) {
+      this.worktreeNotice = undefined;
+    }
     this.diff = undefined; this.diffRound = undefined; this.diffTrigger = undefined;
     this.diffRequest++;
     this.selected = id;
@@ -975,18 +1004,28 @@ export class CockpitApp {
       const dotTone = isEnded ? null : sessionStatusDot(item);
       const statusText = sessionLabel(item);
       const isContextTarget = this.contextMenu?.workItemId === item.workItem.id;
-      const tip = `${item.workItem.title} · #${callsign(item.workItem.id)} · ${agentName} · ${statusText}`;
+      const wsMode = effectiveSessionWorkspaceMode(item);
+      const pinned = isWorktreePinned(item);
+      const wsTag = wsMode === 'worktree' ? 'Worktree' : '本地';
+      const tip = `${item.workItem.title} · #${callsign(item.workItem.id)} · ${agentName} · ${wsTag}${pinned ? ' · 已锁定' : ''} · ${statusText}`;
+      const pinHtml = pinned ? `<span class="cockpit-session-pin" data-session-pinned-icon aria-label="已锁定（不自动清理）" title="已锁定（不自动清理）">${WORKTREE_PIN_BADGE_ICON}</span>` : '';
+      const wsHtml = wsMode === 'worktree' ? `<span class="cockpit-session-ws is-worktree" aria-label="独立 Worktree" title="独立 Worktree">${WORKTREE_BADGE_ICON}</span>` : '';
       const dotHtml = dotTone ? `<span class="cockpit-session-dot is-${dotTone}" role="img" aria-label="${esc(statusText)}" title="${esc(statusText)}"></span>` : '';
-      return `<button class="cockpit-session${this.selected === item.workItem.id ? ' is-selected' : ''}${isContextTarget ? ' is-context-target' : ''}" data-session="${esc(item.workItem.id)}"${dotTone ? ` data-session-dot="${dotTone}"` : ''} aria-current="${this.selected === item.workItem.id ? 'true' : 'false'}" title="${esc(tip)}"><span class="cockpit-session-icon ${agentEngineClass(engine)}" aria-hidden="true">${agentEngineIcon(engine)}</span><span class="cockpit-session-title">${esc(item.workItem.title)}</span>${dotHtml}</button>`;
+      return `<button class="cockpit-session${this.selected === item.workItem.id ? ' is-selected' : ''}${isContextTarget ? ' is-context-target' : ''}" data-session="${esc(item.workItem.id)}" data-session-ws="${wsMode}"${pinned ? ' data-session-pinned="true"' : ''}${dotTone ? ` data-session-dot="${dotTone}"` : ''} aria-current="${this.selected === item.workItem.id ? 'true' : 'false'}" title="${esc(tip)}"><span class="cockpit-session-icon ${agentEngineClass(engine)}" aria-hidden="true">${agentEngineIcon(engine)}</span><span class="cockpit-session-title">${esc(item.workItem.title)}</span>${pinHtml}${wsHtml}${dotHtml}</button>`;
     };
     const projectGroups = groupActiveSessionsByProject(this.data?.items ?? [], this.data?.project);
     const projectGroupsHtml = projectGroups.map(project => {
       const collapsed = this.collapsedProjects.has(project.id);
       const projectTip = project.name !== project.id ? `${project.name} (${project.id})` : project.name;
+      const legacyCount = this.data?.project?.id === project.id ? (this.data.project.legacyCleanupCount ?? 0) : 0;
+      const legacyBadge = legacyCount > 0
+        ? `<span class="cockpit-project-legacy-badge" data-project-legacy-count="${legacyCount}" title="有 ${legacyCount} 个可安全清理的遗留 Worktree 或分支">${legacyCount}</span>`
+        : '';
+      const moreBtn = `<button type="button" class="cockpit-project-more${this.projectMenu?.projectId === project.id ? ' is-open' : ''}${legacyCount > 0 ? ' has-legacy' : ''}" data-project-menu-toggle="${esc(project.id)}" data-project-menu-name="${esc(project.name)}" aria-label="${esc(project.name)} 项目操作" title="项目操作">${legacyBadge}<span aria-hidden="true">⋯</span></button>`;
       const bodyHtml = project.items.length
         ? project.items.map(item => renderSessionButton(item, false)).join('')
         : '<div class="cockpit-nav-empty"><p>没有进行中的会话</p><p class="setup-note">在右侧直接开始新会话，运行中与待处理条目会汇总在这里。</p></div>';
-      return `<details class="cockpit-project-group" data-project-group="${esc(project.id)}"${collapsed ? '' : ' open'}><summary class="cockpit-project-row" title="${esc(projectTip)}"><span class="cockpit-project-folder" aria-hidden="true">${RAIL_ICONS.folder}</span><span class="cockpit-project-name">${esc(project.name)}</span></summary><div class="cockpit-project-sessions">${bodyHtml}</div></details>`;
+      return `<details class="cockpit-project-group" data-project-group="${esc(project.id)}"${collapsed ? '' : ' open'}><summary class="cockpit-project-row" title="${esc(projectTip)}"><span class="cockpit-project-folder" aria-hidden="true">${RAIL_ICONS.folder}</span><span class="cockpit-project-name">${esc(project.name)}</span>${moreBtn}</summary><div class="cockpit-project-sessions">${bodyHtml}</div></details>`;
     }).join('');
     const activeHtml = `<div class="cockpit-projects-label">Projects</div>${projectGroupsHtml}`;
     const endedItems = endedGroup.items.filter(item => {
@@ -1013,6 +1052,7 @@ export class CockpitApp {
     if (feedback) { feedback.textContent = this.error || this.loadError; feedback.hidden = !(this.error || this.loadError); }
     if (this.activeView === 'skills') this.skillsCtrl.render();
     this.renderContextMenu();
+    this.renderProjectMenu();
     this.renderConfirmDialog();
   }
 
@@ -1669,9 +1709,101 @@ export class CockpitApp {
     });
   }
 
+  private static loadRememberedWorkspaceMode(projectId: string): WorkspaceMode | undefined {
+    const map = loadPreference<Record<string, unknown>>('workspaceModes', {});
+    const saved = map && typeof map === 'object' ? map[projectId] : undefined;
+    return saved === 'local' || saved === 'worktree' ? saved : undefined;
+  }
+
+  private static rememberWorkspaceMode(projectId: string, mode: WorkspaceMode): void {
+    const prev = loadPreference<Record<string, WorkspaceMode>>('workspaceModes', {});
+    const next = prev && typeof prev === 'object' ? { ...prev, [projectId]: mode } : { [projectId]: mode };
+    savePreference('workspaceModes', next);
+  }
+
+  private syncNewWorkspaceState(): void {
+    const project = this.data?.project;
+    if (!project) return;
+    if (this.hydratedWorkspaceProjectId !== project.id) {
+      this.hydratedWorkspaceProjectId = project.id;
+      this.newWorkspaceMode = resolveDefaultWorkspaceMode(project, CockpitApp.loadRememberedWorkspaceMode(project.id));
+      this.newWorkspaceBaseRef = '';
+    }
+    if (project.isGitRepo === false && this.newWorkspaceMode !== 'local') {
+      this.newWorkspaceMode = 'local';
+      this.newWorkspaceBaseRef = '';
+    }
+    if (this.newWorkspaceBaseRef && project.branches?.length && !project.branches.includes(this.newWorkspaceBaseRef)) {
+      this.newWorkspaceBaseRef = '';
+    }
+  }
+
+  private selectNewWorkspaceMode(mode: WorkspaceMode): void {
+    const project = this.data?.project;
+    if (mode === 'worktree' && project?.isGitRepo === false) return;
+    this.newWorkspaceMode = mode;
+    if (mode === 'local') this.newWorkspaceBaseRef = '';
+    if (project) CockpitApp.rememberWorkspaceMode(project.id, mode);
+    this.syncNewWorkspaceControls();
+  }
+
+  private syncNewWorkspaceControls(): void {
+    const project = this.data?.project;
+    const isGitRepo = project?.isGitRepo !== false;
+    const disabled = !this.online || this.busy || !this.data?.available || !this.data.agents.length;
+    const worktreeDisabled = disabled || !isGitRepo;
+
+    const intro = this.root.querySelector<HTMLElement>('[data-new-workspace-intro]');
+    if (intro) {
+      intro.textContent = this.newWorkspaceMode === 'worktree'
+        ? '独立 Worktree（分离 HEAD）运行，按轮读结果再验收'
+        : isGitRepo
+          ? '本地目录运行，按轮读结果再验收'
+          : '本地非 Git 目录运行，按轮读结果再验收';
+    }
+
+    const wrap = this.root.querySelector<HTMLElement>('[data-new-workspace-wrap]');
+    if (wrap) {
+      const branches = project?.branches ?? [];
+      const headLabel = project?.currentBranch
+        ? `当前 HEAD (${project.currentBranch})`
+        : project?.headSha
+          ? `当前 HEAD (${project.headSha.slice(0, 7)})`
+          : '当前 HEAD';
+      const key = JSON.stringify([this.newWorkspaceMode, this.newWorkspaceBaseRef, isGitRepo, headLabel, branches, disabled]);
+      if (wrap.dataset.wsKey !== key) {
+        wrap.dataset.wsKey = key;
+        const refOptions = [`<option value="">${esc(headLabel)}</option>`, ...branches.map(b => `<option value="${esc(b)}"${this.newWorkspaceBaseRef === b ? ' selected' : ''}>${esc(b)}</option>`)].join('');
+        const refSelectHtml = this.newWorkspaceMode === 'worktree' && isGitRepo
+          ? `<select class="cockpit-ws-ref" name="workspaceBaseRef" data-new-base-ref aria-label="Worktree 基准分支" title="选择 Worktree 起始基准分支（默认主仓库当前 HEAD）"${disabled ? ' disabled' : ''}>${refOptions}</select>`
+          : '';
+        const worktreeTip = isGitRepo ? '在独立隔离的 Git Worktree（分离 HEAD）中运行' : '非 Git 目录仅支持本地模式';
+        wrap.innerHTML = `<input type="hidden" name="workspaceMode" value="${this.newWorkspaceMode}"><div class="cockpit-ws-seg" role="group" aria-label="工作区模式"><button type="button" class="cockpit-ws-btn${this.newWorkspaceMode === 'local' ? ' is-active' : ''}" data-new-workspace-mode="local" aria-pressed="${this.newWorkspaceMode === 'local'}" title="直接在项目本地目录运行"${disabled ? ' disabled' : ''}>本地</button><button type="button" class="cockpit-ws-btn${this.newWorkspaceMode === 'worktree' ? ' is-active' : ''}" data-new-workspace-mode="worktree" aria-pressed="${this.newWorkspaceMode === 'worktree'}" data-ws-disabled="${!isGitRepo ? 'true' : 'false'}" title="${esc(worktreeTip)}"${worktreeDisabled ? ' disabled' : ''}>Worktree</button></div>${refSelectHtml}`;
+      }
+    }
+
+    const notice = this.root.querySelector<HTMLElement>('[data-local-concurrency-notice]');
+    if (notice) {
+      const activeLocalCount = project?.activeLocalCount ?? countActiveLocalSessions(this.data?.items ?? [], project?.id);
+      const showNotice = this.newWorkspaceMode === 'local' && activeLocalCount > 0 && isGitRepo;
+      notice.hidden = !showNotice;
+      if (showNotice) {
+        const noticeKey = JSON.stringify([activeLocalCount, disabled]);
+        if (notice.dataset.noticeKey !== noticeKey) {
+          notice.dataset.noticeKey = noticeKey;
+          notice.innerHTML = `<span>该项目有 <b>${activeLocalCount}</b> 个运行中的本地会话，为避免文件改动冲突建议改用 Worktree</span><button type="button" class="btn-line cockpit-ws-switch-btn" data-switch-new-worktree${disabled ? ' disabled' : ''}>改用 Worktree</button>`;
+        }
+      } else {
+        notice.innerHTML = '';
+        delete notice.dataset.noticeKey;
+      }
+    }
+  }
+
   private renderNew(): void {
     const content = this.root.querySelector<HTMLElement>('[data-cockpit-content]')!;
     delete content.dataset.session;
+    this.syncNewWorkspaceState();
     const agents = this.data?.agents ?? [];
     if (agents.length && !agents.some(agent => agent.id === this.newAgent)) {
       this.newAgent = agents[0].id;
@@ -1682,15 +1814,17 @@ export class CockpitApp {
       this.newCustomModelDraft = '';
     }
     const selectedAgent = agents.find(agent => agent.id === this.newAgent);
-    const key = JSON.stringify([this.data?.available, this.data?.agents, this.data?.project]);
+    const key = JSON.stringify([this.data?.available, this.data?.agents, this.data?.project?.id, this.data?.project?.name]);
     const controlsDisabled = !this.online || this.busy || !this.data?.available || !this.data.agents.length;
     const existingForm = content.querySelector('[data-session-new]');
     const focusedInsideForm = Boolean(document.activeElement?.closest?.('[data-session-new]'));
     if (!existingForm || (this.formKey !== key && !focusedInsideForm)) {
       this.formKey = key;
-      content.innerHTML = `<div class="cockpit-new"><div class="cockpit-new-inner"><div class="cockpit-new-head"><h1>开始新会话</h1><p class="cockpit-new-intro">${this.data?.project ? `<span class="cockpit-project-pill">${esc(this.data.project.name)}</span><span>独立 worktree 运行，按轮读结果再验收</span>` : '独立 worktree 运行，按轮读结果再验收'}</p></div>
+      content.innerHTML = `<div class="cockpit-new"><div class="cockpit-new-inner"><div class="cockpit-new-head"><h1>开始新会话</h1><p class="cockpit-new-intro">${this.data?.project ? `<span class="cockpit-project-pill">${esc(this.data.project.name)}</span><span data-new-workspace-intro>本地目录运行，按轮读结果再验收</span>` : '<span data-new-workspace-intro>本地目录运行，按轮读结果再验收</span>'}</p></div>
+        <div data-new-worktree-notice></div>
         ${this.data?.available === false ? `<p class="session-interrupted">${esc(this.data.reason)}</p><p class="setup-note">本机配置示例：<code>config/task-center.local.example.json</code></p>` : ''}
-        <form data-session-new><div class="cockpit-composer"><div class="composer-attachments-slot" data-composer-attachments="new"></div><div class="composer-editor-wrap"><div id="cockpit-new-goal-editor" class="composer-editor" data-composer-editor="new" data-placeholder="描述要做的改动、排查的问题，或输入 / 调用技能与命令…" data-empty="true" data-maxlength="10000" role="textbox" aria-multiline="true" aria-label="目标" contenteditable="true"></div><textarea id="cockpit-new-goal" class="composer-value-mirror" name="goal" rows="4" maxlength="10000" tabindex="-1" aria-hidden="true">${esc(this.newGoal)}</textarea></div><div class="cockpit-composer-bar"><div class="cockpit-composer-controls">${ATTACH_CONTROL}<span class="cockpit-me-control" data-new-agent-wrap></span></div><div class="cockpit-composer-submit"><span class="cockpit-me-control" data-new-permission-wrap></span><span class="cockpit-me-control" data-new-model-wrap>${this.renderNewModelEffortControl(selectedAgent, controlsDisabled)}</span><button class="composer-round-btn" type="submit" data-mode="send" aria-label="开始会话" title="开始会话（⌘↩）">${ROUND_BUTTON_ICONS.send}</button></div></div></div><p class="session-feedback" data-cockpit-feedback role="alert" hidden></p></form>
+        <div class="cockpit-local-concurrency-banner" data-local-concurrency-notice role="status" hidden></div>
+        <form data-session-new><div class="cockpit-composer"><div class="composer-attachments-slot" data-composer-attachments="new"></div><div class="composer-editor-wrap"><div id="cockpit-new-goal-editor" class="composer-editor" data-composer-editor="new" data-placeholder="描述要做的改动、排查的问题，或输入 / 调用技能与命令…" data-empty="true" data-maxlength="10000" role="textbox" aria-multiline="true" aria-label="目标" contenteditable="true"></div><textarea id="cockpit-new-goal" class="composer-value-mirror" name="goal" rows="4" maxlength="10000" tabindex="-1" aria-hidden="true">${esc(this.newGoal)}</textarea></div><div class="cockpit-composer-bar"><div class="cockpit-composer-controls">${ATTACH_CONTROL}<span class="cockpit-me-control" data-new-agent-wrap></span><span class="cockpit-ws-slot" data-new-workspace-wrap></span></div><div class="cockpit-composer-submit"><span class="cockpit-me-control" data-new-permission-wrap></span><span class="cockpit-me-control" data-new-model-wrap>${this.renderNewModelEffortControl(selectedAgent, controlsDisabled)}</span><button class="composer-round-btn" type="submit" data-mode="send" aria-label="开始会话" title="开始会话（⌘↩）">${ROUND_BUTTON_ICONS.send}</button></div></div></div><p class="session-feedback" data-cockpit-feedback role="alert" hidden></p></form>
         <div class="cockpit-engine-strip" data-new-engine-strip hidden></div>
         <p class="cockpit-local-note">本机执行没有容器隔离，Agent 以你的身份运行。权限模式可在会话中随时切换，只在你信任的仓库里使用。</p></div></div>`;
       const newEditor = content.querySelector<HTMLElement>('[data-composer-editor="new"]');
@@ -1704,11 +1838,22 @@ export class CockpitApp {
     } else {
       this.syncNewModelControl();
     }
+    const newNoticeEl = content.querySelector<HTMLElement>('[data-new-worktree-notice]');
+    if (newNoticeEl) {
+      const globalNoticeText = this.worktreeNotice?.global ? this.worktreeNotice.text : '';
+      if (newNoticeEl.dataset.noticeText !== globalNoticeText) {
+        newNoticeEl.dataset.noticeText = globalNoticeText;
+        newNoticeEl.innerHTML = globalNoticeText
+          ? `<div class="session-worktree-notice" data-worktree-notice role="status"><span>${esc(globalNoticeText)}</span><button type="button" class="session-notice-dismiss" data-worktree-notice-dismiss aria-label="关闭提示">${FLOW_ICONS.close}</button></div>`
+          : '';
+      }
+    }
     this.syncNewAgentControl();
+    this.syncNewWorkspaceControls();
     this.syncNewPermissionControl();
     this.syncNewEngineStrip();
     for (const button of content.querySelectorAll<HTMLButtonElement>('[data-session-new] button')) {
-      if (button.dataset.effortIsDefault === 'true') {
+      if (button.dataset.effortIsDefault === 'true' || button.dataset.wsDisabled === 'true') {
         button.disabled = true;
       } else {
         button.disabled = controlsDisabled;
@@ -1762,10 +1907,74 @@ export class CockpitApp {
         ? `<div class="session-origin"><button class="btn-ghost" type="button" data-session-source="${esc(origin.workItemId)}">来自 #${esc(callsign(origin.workItemId))} 的结论与改动</button><span class="setup-note">第 ${origin.round} 轮快照</span></div>`
         : `<div class="session-origin"><span class="session-origin-missing">来自 #${esc(callsign(origin.workItemId))}（来源会话已删除）</span><span class="setup-note">第 ${origin.round} 轮快照</span></div>`
       : '';
-    const headerKey = JSON.stringify([item.workItem.title, archived, origin, originExists, session.state, session.branch, session.worktree, hasSessionId, session.canAccept, session.resume, session.restart, session.handoff, session.hibernated, session.retireAfterTurn, session.changes, resume, this.online, this.busy, this.escapeOptions, item.stage.status, sessionLabel(item)]);
+    const wsMode = effectiveSessionWorkspaceMode(item);
+    const isGitRepo = session.workspace?.isGitRepo !== false;
+    const unloaded = isWorktreeUnloaded(item);
+    const pinned = isWorktreePinned(item);
+    const changeStatus = session.workspace?.changeStatus;
+    const changeBadge = wsMode === 'worktree' && isGitRepo ? formatWorktreeChangeStatus(changeStatus) : undefined;
+    const noticeText = this.worktreeNotice && (this.worktreeNotice.workItemId === item.workItem.id || this.worktreeNotice.global)
+      ? this.worktreeNotice.text
+      : '';
+    const hookError = session.workspace?.hookError ?? '';
+    const displayBranch = session.branch ?? session.workspace?.branch;
+    const headerKey = JSON.stringify([item.workItem.title, archived, origin, originExists, session.state, session.rounds.length, session.pendingInputs.length, session.approvals.some(a => a.status === 'pending'), wsMode, isGitRepo, unloaded, pinned, changeStatus, session.workspace?.appliedAt, session.workspace?.hasArchivedSnapshot, session.workspace?.archiveDirty, session.workspace?.archiveUnmergedCommits, noticeText, hookError, displayBranch, session.worktree, hasSessionId, session.canAccept, session.resume, session.restart, session.handoff, session.hibernated, session.retireAfterTurn, session.changes, resume, this.online, this.busy, this.escapeOptions, item.stage.status, item.stage.attempts, sessionLabel(item)]);
     if (head.dataset.headerKey !== headerKey) {
       head.dataset.headerKey = headerKey;
-      head.innerHTML = `${originHtml}<div class="session-title-row"><h1><span class="n">#${callsign(item.workItem.id)}</span> ${esc(item.workItem.title)}</h1><span class="session-head-actions">${escapeAction}<button class="btn-line" data-session-diff-open${this.online && !this.busy ? '' : ' disabled'}>改动${session.changes ? ` <span class="session-diff-stats n"><span class="is-add">+${session.changes.additions}</span><span class="is-del">−${session.changes.deletions}</span></span>` : ''}</button>${session.canAccept ? `<button class="btn-grease" data-session-accept${this.online && !this.busy ? '' : ' disabled'}>验收通过</button>` : ''}</span></div><div class="session-meta">${session.branch ? `<code title="${esc(session.worktree)}">${esc(session.branch)}</code>` : '<span>正在创建 worktree…</span>'}<span class="session-status">${esc(sessionLabel(item))}</span></div>${resume}`;
+      const wsBadge = wsMode === 'local'
+        ? '<span class="session-ws-badge is-local">本地</span>'
+        : '<span class="session-ws-badge is-worktree">Worktree</span>';
+      const unloadedBadge = unloaded ? '<span class="session-ws-state is-unloaded">已释放磁盘</span>' : '';
+      const changeBadgeHtml = changeBadge
+        ? `<span class="session-ws-change is-${changeBadge.tone}" data-worktree-change-status="${changeBadge.tone}" title="${esc(changeBadge.title)}">${esc(changeBadge.label)}</span>`
+        : '';
+      const pinButton = wsMode === 'worktree'
+        ? `<button type="button" class="session-pin-toggle${pinned ? ' is-pinned' : ''}" data-session-pin-toggle aria-pressed="${pinned ? 'true' : 'false'}" title="${pinned ? '已锁定，豁免后台上限自动清理；点击取消锁定' : '锁定（不自动清理），豁免后台数量上限淘汰'}"${this.online && !this.busy ? '' : ' disabled'}>${pinned ? RAIL_ICONS.lock : RAIL_ICONS.unlock}<span>${pinned ? '已锁定' : '锁定'}</span></button>`
+        : '';
+      const refHtml = !isGitRepo
+        ? `<code title="${esc(session.worktree ?? '')}">非 Git 目录</code>`
+        : displayBranch
+          ? `<code title="${esc(session.worktree ?? '')}">${esc(displayBranch)}</code>`
+          : session.worktree
+            ? `<code title="${esc(session.worktree)}">分离 HEAD</code>`
+            : `<span>${wsMode === 'local' ? '正在启动本地会话…' : '正在创建 worktree…'}</span>`;
+      const diffDisabled = !this.online || this.busy || !isGitRepo;
+      const diffTitle = isGitRepo ? '' : ' title="当前项目目录不是 Git 仓库，无改动视图"';
+      const showWorktreeSettlement = wsMode === 'worktree' && isGitRepo && item.stage.attempts > 0;
+      const showLocalToWorktree = wsMode === 'local' && isGitRepo && item.stage.attempts > 0;
+      const localToWtReady = showLocalToWorktree && session.rounds.length > 0 && session.state !== 'running' && session.state !== 'elsewhere'
+        && !session.pendingInputs.length && !session.approvals.some(a => a.status === 'pending');
+      const localToWtTitle = !session.rounds.length
+        ? ' title="完成首轮对话后可转出到独立 Worktree"'
+        : session.state === 'running'
+          ? ' title="请等待当前轮次结束后再转出到独立 Worktree"'
+          : session.state === 'elsewhere'
+            ? ' title="会话在别处继续中，请先接回来再转出"'
+            : ' title="保留当前对话上下文，在同项目下开出独立 Worktree 会话继续修改"';
+      const localToWorktreeAction = showLocalToWorktree
+        ? `<button class="btn-line" type="button" data-session-local-to-worktree${localToWtTitle}${!this.online || this.busy || !localToWtReady ? ' disabled' : ''}>转到独立 Worktree…</button>`
+        : '';
+      const applyDisabled = !this.online || this.busy || session.state === 'running' || changeStatus?.kind === 'clean';
+      const applyTitle = changeStatus?.kind === 'clean'
+        ? ' title="当前没有可应用回主仓库的改动"'
+        : session.state === 'running'
+          ? ' title="等待当前轮次结束后可应用回主仓库"'
+          : ' title="安全预检并将改动以未提交补丁应用回主仓库工作区"';
+      const branchDisabled = !this.online || this.busy || session.state === 'running';
+      const settlementActions = showWorktreeSettlement
+        ? `<button class="btn-line" type="button" data-session-worktree-apply${applyTitle}${applyDisabled ? ' disabled' : ''}>应用回本地</button><button class="btn-line" type="button" data-session-worktree-branch${branchDisabled ? ' disabled' : ''}>创建分支</button>`
+        : localToWorktreeAction;
+      const unloadedActions = `<span class="session-unloaded-actions">${session.workspace?.hasArchivedSnapshot ? `<button class="btn-ghost session-discard-snapshot-btn" type="button" data-session-discard-snapshot${this.online && !this.busy ? '' : ' disabled'}>丢弃快照</button>` : ''}<button class="btn-line" type="button" data-session-rehydrate${this.online && !this.busy ? '' : ' disabled'}>恢复工作区</button></span>`;
+      const unloadedBanner = unloaded
+        ? `<div class="session-unloaded-banner" data-worktree-unloaded-banner role="status"><span>${session.workspace?.hasArchivedSnapshot ? '工作区目录已释放（改动已安全保存在快照中，仍可应用、建分支、查看改动或随时恢复）' : '工作区目录已释放（当前无未合入改动，随时可恢复工作区）'}</span>${unloadedActions}</div>`
+        : '';
+      const noticeHtml = noticeText
+        ? `<div class="session-worktree-notice" data-worktree-notice role="status"><span>${esc(noticeText)}</span><button type="button" class="session-notice-dismiss" data-worktree-notice-dismiss aria-label="关闭提示">${FLOW_ICONS.close}</button></div>`
+        : '';
+      const hookErrorHtml = hookError
+        ? `<div class="session-hook-error" data-worktree-hook-error role="alert"><strong>Worktree 钩子执行失败</strong><span>${esc(hookError)}</span></div>`
+        : '';
+      head.innerHTML = `${originHtml}<div class="session-title-row"><h1><span class="n">#${callsign(item.workItem.id)}</span> ${esc(item.workItem.title)}</h1><span class="session-head-actions">${settlementActions}${escapeAction}<button class="btn-line" data-session-diff-open${diffTitle}${diffDisabled ? ' disabled' : ''}>改动${session.changes ? ` <span class="session-diff-stats n"><span class="is-add">+${session.changes.additions}</span><span class="is-del">−${session.changes.deletions}</span></span>` : ''}</button>${session.canAccept ? `<button class="btn-grease" data-session-accept${this.online && !this.busy ? '' : ' disabled'}>验收通过</button>` : ''}</span></div><div class="session-meta">${wsBadge}${unloadedBadge}${changeBadgeHtml}${pinButton}${refHtml}<span class="session-status">${esc(sessionLabel(item))}</span></div>${noticeHtml}${hookErrorHtml}${unloadedBanner}${resume}`;
     }
     const controlsEl = content.querySelector<HTMLElement>('[data-session-compose-controls]')!;
     const composeControlsKey = this.sessionComposeControlsKey(item, agent, engine);
@@ -1944,7 +2153,8 @@ export class CockpitApp {
     }
     const inputNoteEl = content.querySelector<HTMLElement>('[data-input-note]')!;
     const inputNoteText = item.stage.status === 'claimed' ? '' : session.state === 'accepted' ? '会话已结束'
-      : item.workItem.archivedAt ? '会话已归档，原 worktree 与记录已保留'
+      : item.workItem.archivedAt ? (unloaded ? '会话已归档并释放工作区目录，续接时自动恢复' : '会话已归档，对话记录已保留')
+      : unloaded ? '工作区目录已释放，点上方「恢复工作区」或「接着这次会话」自动重建'
       : session.hibernated ? (session.resume?.available ? '' : (session.resume?.reason ?? session.hibernated.message ?? '休眠会话暂时无法自动唤醒'))
       : session.state === 'interrupted' ? item.stage.attentionReason ?? item.stage.error ?? '会话已中断，原 worktree 保留'
       : item.stage.status === 'ready' && item.stage.resumeRequest && item.stage.retryAgentId && item.stage.retryAgentId !== item.stage.agentId ? `正在交给 ${this.agentName(item.stage.retryAgentId)}…`
@@ -1987,13 +2197,16 @@ export class CockpitApp {
   private renderRecovery(item: CockpitItem, resumeCommand: string): string {
     const { session } = item;
     const enabled = this.online && !this.busy;
+    const unloaded = isWorktreeUnloaded(item);
     const restartLabel = session.restart?.kind === 'switch' ? '重试交接' : '重新开始';
     if (item.workItem.archivedAt && session.state !== 'accepted' && session.state !== 'elsewhere') {
-      const archivedNote = session.resume?.available
-        ? '原 worktree 与会话记录已保留，可取消归档或直接续接。'
-        : session.restart?.available
-          ? `原 worktree 已保留，可取消归档或直接${restartLabel}。`
-          : '原 worktree 与会话记录已保留，可取消归档查看记录。';
+      const archivedNote = unloaded
+        ? '工作区目录已释放，完整对话与改动快照已保留；取消归档或续接时会自动恢复原路径工作区。'
+        : session.resume?.available
+          ? '原 worktree 与会话记录已保留，可取消归档或直接续接。'
+          : session.restart?.available
+            ? `原 worktree 已保留，可取消归档或直接${restartLabel}。`
+            : '原 worktree 与会话记录已保留，可取消归档查看记录。';
       const archivedPrimary = session.resume?.available
         ? `<button class="btn-ink" type="button" data-session-resume${enabled ? '' : ' disabled'}>接着这次会话</button>`
         : session.restart?.available
@@ -2003,7 +2216,7 @@ export class CockpitApp {
     }
     if (session.state === 'interrupted' && !(session.hibernated && session.resume?.available)) {
       if (session.resume?.available) {
-        return `<div class="session-recovery" role="status"><strong>这次会话已中断</strong><span>${esc(session.resume?.reason ?? item.stage.attentionReason ?? item.stage.error ?? '原 worktree 与会话记录已保留')}</span><button class="btn-ink" data-session-resume${enabled ? '' : ' disabled'}>接着这次会话</button></div>`;
+        return `<div class="session-recovery" role="status"><strong>这次会话已中断</strong><span>${esc(session.resume?.reason ?? item.stage.attentionReason ?? item.stage.error ?? (unloaded ? '工作区目录已释放，点「接着这次会话」将自动恢复原路径工作区' : '原 worktree 与会话记录已保留'))}</span><button class="btn-ink" data-session-resume${enabled ? '' : ' disabled'}>接着这次会话</button></div>`;
       }
       if (session.restart?.available) {
         const restartNote = session.restart.kind === 'switch'
@@ -2253,14 +2466,17 @@ export class CockpitApp {
   }
   private renderDiff(target: HTMLElement): void {
     const current = this.diff?.current;
-    const key = JSON.stringify([current?.tree, current?.round, current?.scope, current?.selectedFile, current?.truncated, this.diff?.reason, this.diffRound, this.diffExpanded, this.busy, this.online]);
+    const isLocalMode = Boolean(this.current && effectiveSessionWorkspaceMode(this.current) === 'local');
+    const key = JSON.stringify([current?.tree, current?.round, current?.scope, current?.selectedFile, current?.truncated, current?.fromArchive, this.diff?.reason, this.diffRound, this.diffExpanded, this.busy, this.online, isLocalMode]);
     if (target.dataset.diffKey === key) return;
     target.dataset.diffKey = key;
     const patch = current ? (this.diffExpanded ? current.patch : current.patch.slice(0, DIFF_PREVIEW_LENGTH)) : '';
     const highlighted = DOMPurify.sanitize(hljs.highlight(patch, { language: 'diff' }).value, { ALLOWED_TAGS: ['span'], ALLOWED_ATTR: ['class'] });
     const binary = current?.files.find(file => file.path === current.selectedFile)?.binary;
     const title = current?.scope === 'round' || this.diffRound !== undefined ? `第 ${current?.round ?? this.diffRound} 轮的改动` : '起点至当前的改动';
-    target.innerHTML = `<div class="session-diff-head"><strong>${title}</strong><button class="btn-line" data-session-diff-close>关闭</button></div>${current ? `<p class="setup-note">${current.files.length} 个文件${current.truncated ? ' · 文件过大，仅显示部分 diff' : ''}</p><div class="session-diff-body"><nav class="session-diff-files" aria-label="改动文件">${current.files.map((file, index) => `<button class="btn-ghost" type="button" data-session-diff-file="${index}" aria-pressed="${file.path === current.selectedFile}"${this.online && !this.busy ? '' : ' disabled'}><code>${esc(file.status)} ${esc(file.path)}</code><span>+${file.additions} −${file.deletions}${file.binary ? ' · 二进制' : ''}</span></button>`).join('') || '<p class="setup-note">没有文件改动</p>'}</nav><div class="session-diff-reader">${current.selectedFile !== undefined ? `<div class="session-diff-reader-head"><code>${esc(current.selectedFile)}</code><button class="btn-line" type="button" data-file-open-path="${esc(current.selectedFile)}">查看当前文件</button></div>` : ''}${binary ? '<p class="setup-note">该文件为二进制，无法显示文本差异。</p>' : ''}<pre class="session-diff-patch" tabindex="0" aria-label="文件差异"><code>${highlighted}</code></pre>${!this.diffExpanded && current.patch.length > DIFF_PREVIEW_LENGTH ? '<button class="btn-line" data-session-diff-expand>显示完整 diff</button>' : ''}</div></div>` : `<p class="setup-note">${esc(this.diff?.reason ?? '还没有可显示的改动快照。')}</p>`}`;
+    const localNote = isLocalMode && current ? ' · 本地模式基于启动快照，期间同目录外部或并发修改会一并计入' : '';
+    const archiveNote = current?.fromArchive ? ' · 来自已释放工作区的归档快照' : '';
+    target.innerHTML = `<div class="session-diff-head"><strong>${title}</strong><button class="btn-line" data-session-diff-close>关闭</button></div>${current ? `<p class="setup-note">${current.files.length} 个文件${current.truncated ? ' · 文件过大，仅显示部分 diff' : ''}${archiveNote}${localNote}</p><div class="session-diff-body"><nav class="session-diff-files" aria-label="改动文件">${current.files.map((file, index) => `<button class="btn-ghost" type="button" data-session-diff-file="${index}" aria-pressed="${file.path === current.selectedFile}"${this.online && !this.busy ? '' : ' disabled'}><code>${esc(file.status)} ${esc(file.path)}</code><span>+${file.additions} −${file.deletions}${file.binary ? ' · 二进制' : ''}</span></button>`).join('') || '<p class="setup-note">没有文件改动</p>'}</nav><div class="session-diff-reader">${current.selectedFile !== undefined ? `<div class="session-diff-reader-head"><code>${esc(current.selectedFile)}</code><button class="btn-line" type="button" data-file-open-path="${esc(current.selectedFile)}">查看当前文件</button></div>` : ''}${binary ? '<p class="setup-note">该文件为二进制，无法显示文本差异。</p>' : ''}<pre class="session-diff-patch" tabindex="0" aria-label="文件差异"><code>${highlighted}</code></pre>${!this.diffExpanded && current.patch.length > DIFF_PREVIEW_LENGTH ? '<button class="btn-line" data-session-diff-expand>显示完整 diff</button>' : ''}</div></div>` : `<p class="setup-note">${esc(this.diff?.reason ?? '还没有可显示的改动快照。')}</p>`}`;
   }
 
   private async openDiff(round?: number, file?: string, trigger?: HTMLElement): Promise<void> {
@@ -2773,13 +2989,19 @@ export class CockpitApp {
       content.innerHTML = sessionToolContentHtml(step, this.expandedOutputs, item?.session.worktree);
       content.dataset.loaded = 'true';
     }, { signal, capture: true });
-    this.root.querySelector<HTMLDialogElement>('[data-session-confirm]')?.addEventListener('cancel', event => {
-      if (this.busy) { event.preventDefault(); return; }
-      this.deletePreviewSeq++;
-      this.confirmDialog = null;
-      this.confirmDialogKey = '';
+    const confirmDialogEl = this.root.querySelector<HTMLDialogElement>('[data-session-confirm]');
+    confirmDialogEl?.addEventListener('cancel', event => {
+      event.preventDefault();
+      if (this.busy) return;
+      this.closeConfirmDialog();
     }, { signal });
+    const trackConfirmBackdrop = (event: Event) => {
+      this.confirmBackdropDown = event.target === confirmDialogEl;
+    };
+    confirmDialogEl?.addEventListener('pointerdown', trackConfirmBackdrop, { signal });
+    confirmDialogEl?.addEventListener('mousedown', trackConfirmBackdrop, { signal });
     this.root.addEventListener('contextmenu', event => {
+      if (this.projectMenu) this.closeProjectMenu();
       const button = (event.target as Element).closest?.<HTMLElement>('[data-cockpit-nav] [data-session]');
       if (!button) {
         if (this.contextMenu) this.closeContextMenu();
@@ -2808,9 +3030,18 @@ export class CockpitApp {
       const anchor = (event.target as Element).closest?.<HTMLAnchorElement>('a[href], a[data-link-kind]');
       const dialog = event.target as HTMLElement;
       if (dialog.matches?.('dialog[data-attachment-viewer]')) { (dialog as HTMLDialogElement).close(); return; }
-      if (dialog.matches?.('dialog[data-session-confirm]')) { if (!this.busy) this.closeConfirmDialog(); return; }
+      if (dialog.matches?.('dialog[data-session-confirm]')) {
+        const fromBackdrop = this.confirmBackdropDown;
+        this.confirmBackdropDown = false;
+        if (fromBackdrop && !this.busy) this.closeConfirmDialog();
+        return;
+      }
+      this.confirmBackdropDown = false;
       if (this.contextMenu && !(event.target as Element).closest?.('[data-session-context-menu]')) {
         this.closeContextMenu();
+      }
+      if (this.projectMenu && !(event.target as Element).closest?.('[data-project-menu]') && !(event.target as Element).closest?.('[data-project-menu-toggle]')) {
+        this.closeProjectMenu();
       }
       if (this.railPopover && !(event.target as Element).closest?.('.cockpit-rail-item')) {
         this.railPopover = null;
@@ -2919,6 +3150,15 @@ export class CockpitApp {
           this.positionAgentPopover();
           this.root.querySelector<HTMLButtonElement>('[data-agent-popover] [aria-selected="true"]')?.focus({ preventScroll: true });
         } else this.root.querySelector<HTMLButtonElement>('[data-agent-toggle]')?.focus();
+        return;
+      }
+      if (target.dataset.newWorkspaceMode) {
+        const mode = target.dataset.newWorkspaceMode;
+        if (mode === 'local' || mode === 'worktree') this.selectNewWorkspaceMode(mode);
+        return;
+      }
+      if (target.hasAttribute('data-switch-new-worktree')) {
+        this.selectNewWorkspaceMode('worktree');
         return;
       }
       if (target.dataset.agentPick) {
@@ -3061,16 +3301,61 @@ export class CockpitApp {
       if (target.dataset.sessionSource) this.focusTask(target.dataset.sessionSource);
       if (target.dataset.sessionHandoffAgent) void this.handoff(target.dataset.sessionHandoffAgent, Number(target.dataset.handoffAttempt), Number(target.dataset.handoffRound));
       if (target.hasAttribute('data-jump')) this.openPalette();
-      if (target.dataset.jumpSession) { this.root.querySelector<HTMLDialogElement>('dialog')?.close(); this.select(target.dataset.jumpSession); }
+      if (target.dataset.jumpSession) {
+        const palette = this.root.querySelector<HTMLDialogElement>('[data-session-palette]');
+        palette?.close?.();
+        palette?.removeAttribute('open');
+        this.select(target.dataset.jumpSession);
+      }
       if (target.hasAttribute('data-cockpit-disconnect')) void deleteToken(this.client.baseUrl).then(() => this.onSignOut());
+      if (target.dataset.projectMenuToggle) {
+        event.preventDefault();
+        event.stopPropagation();
+        const projectId = target.dataset.projectMenuToggle;
+        const projectName = target.dataset.projectMenuName || projectId;
+        if (this.projectMenu?.projectId === projectId) {
+          this.closeProjectMenu();
+          return;
+        }
+        this.closeContextMenu();
+        const rect = target.getBoundingClientRect();
+        this.projectMenu = { projectId, projectName, x: Math.round(rect.left), y: Math.round(rect.bottom + 4) };
+        this.projectMenuKey = '';
+        this.renderProjectMenu();
+        return;
+      }
+      if (target.dataset.projectMenuAction) {
+        const menuState = this.projectMenu;
+        const action = target.dataset.projectMenuAction as 'new-session' | 'cleanup-worktrees';
+        this.closeProjectMenu();
+        if (!menuState) return;
+        if (action === 'new-session') {
+          this.select();
+        } else if (action === 'cleanup-worktrees') {
+          this.openProjectCleanupDialog(menuState.projectId, menuState.projectName);
+        }
+        return;
+      }
+      if (target.hasAttribute('data-project-cleanup-run') && this.confirmDialog?.kind === 'project-cleanup') {
+        void this.runProjectCleanupDialog();
+        return;
+      }
+      if (target.hasAttribute('data-project-cleanup-refresh') && this.confirmDialog?.kind === 'project-cleanup') {
+        this.openProjectCleanupDialog(this.confirmDialog.projectId, this.confirmDialog.projectName);
+        return;
+      }
       if (target.dataset.contextAction) {
         const workItemId = this.contextMenu?.workItemId;
-        const action = target.dataset.contextAction as 'archive' | 'unarchive' | 'delete';
+        const action = target.dataset.contextAction as 'archive' | 'unarchive' | 'delete' | 'unload-worktree' | 'rehydrate-worktree' | 'toggle-pin' | 'local-to-worktree';
         this.closeContextMenu();
         const item = workItemId ? this.data?.items.find(candidate => candidate.workItem.id === workItemId) : undefined;
         if (!item) return;
         if (action === 'archive') this.requestArchiveSession(item);
         else if (action === 'unarchive') void this.archiveSession(item.workItem.id, false);
+        else if (action === 'unload-worktree') void this.unloadWorktree(item.workItem.id);
+        else if (action === 'rehydrate-worktree') void this.rehydrateWorktree(item.workItem.id);
+        else if (action === 'toggle-pin') void this.pinWorktree(item.workItem.id, !isWorktreePinned(item));
+        else if (action === 'local-to-worktree') this.openLocalToWorktreeDialog(item);
         else if (action === 'delete') this.openDeleteConfirm(item);
         return;
       }
@@ -3082,14 +3367,59 @@ export class CockpitApp {
         return;
       }
       if (target.hasAttribute('data-confirm-delete') && this.confirmDialog?.kind === 'delete') {
-        const { item, removeWorktree } = this.confirmDialog;
+        const dialog = this.root.querySelector<HTMLDialogElement>('[data-session-confirm]');
+        const removeWorktree = dialog?.querySelector<HTMLInputElement>('[data-confirm-remove-worktree]')?.checked ?? this.confirmDialog.removeWorktree;
+        this.confirmDialog.removeWorktree = removeWorktree;
+        const { item } = this.confirmDialog;
         this.closeConfirmDialog();
         void this.deleteSession(item.workItem.id, removeWorktree);
+        return;
+      }
+      if (target.hasAttribute('data-apply-conflict-branch') && this.confirmDialog?.kind === 'apply-conflict') {
+        const { item } = this.confirmDialog;
+        this.openCreateBranchDialog(item);
+        return;
+      }
+      if (target.hasAttribute('data-confirm-discard-snapshot') && this.confirmDialog?.kind === 'discard-snapshot') {
+        const { item } = this.confirmDialog;
+        this.closeConfirmDialog();
+        void this.discardArchivedSnapshot(item.workItem.id);
         return;
       }
       if (target.hasAttribute('data-session-unarchive') && this.current) {
         const id = this.current.workItem.id;
         void this.archiveSession(id, false);
+        return;
+      }
+      if (target.hasAttribute('data-session-rehydrate') && this.current) {
+        const id = this.current.workItem.id;
+        void this.rehydrateWorktree(id);
+        return;
+      }
+      if (target.hasAttribute('data-session-worktree-apply') && this.current) {
+        void this.applyWorktree(this.current);
+        return;
+      }
+      if (target.hasAttribute('data-session-worktree-branch') && this.current) {
+        this.openCreateBranchDialog(this.current);
+        return;
+      }
+      if (target.hasAttribute('data-session-local-to-worktree') && this.current) {
+        this.openLocalToWorktreeDialog(this.current);
+        return;
+      }
+      if (target.hasAttribute('data-session-discard-snapshot') && this.current) {
+        this.openDiscardSnapshotConfirm(this.current);
+        return;
+      }
+      if (target.hasAttribute('data-worktree-notice-dismiss')) {
+        this.worktreeNotice = undefined;
+        this.render();
+        return;
+      }
+      if (target.hasAttribute('data-session-pin-toggle') && this.current) {
+        const item = this.current;
+        void this.pinWorktree(item.workItem.id, !isWorktreePinned(item));
         return;
       }
       if (target.hasAttribute('data-session-accept') && this.current) { const item = this.current; void this.action(async () => { await this.client.acceptSession(item.stage.id, item.stage.attempts); }); }
@@ -3207,6 +3537,26 @@ export class CockpitApp {
       }
       const input = event.target as HTMLInputElement;
       if (input.hasAttribute('data-ended-search')) { this.endedQuery = input.value; this.render(); return; }
+      if (input.hasAttribute('data-branch-name-input') && this.confirmDialog?.kind === 'create-branch') {
+        this.confirmDialog.name = input.value;
+        if (this.confirmDialog.error) {
+          this.confirmDialog.error = undefined;
+          const errEl = input.closest('[data-session-confirm]')?.querySelector<HTMLElement>('[data-branch-error]');
+          if (errEl) { errEl.textContent = ''; errEl.hidden = true; }
+          this.confirmDialogKey = this.confirmDialogRenderKey();
+        }
+        return;
+      }
+      if (input.hasAttribute('data-l2w-note') && this.confirmDialog?.kind === 'local-to-worktree') {
+        this.confirmDialog.note = input.value;
+        if (this.confirmDialog.error) {
+          this.confirmDialog.error = undefined;
+          const errEl = input.closest('[data-session-confirm]')?.querySelector<HTMLElement>('[data-l2w-error]');
+          if (errEl) { errEl.textContent = ''; errEl.hidden = true; }
+          this.confirmDialogKey = this.confirmDialogRenderKey();
+        }
+        return;
+      }
       if (input.hasAttribute('data-skills-search')) { this.skillsCtrl.setQuery(input.value); return; }
       if (input.name === 'goal') {
         this.newGoal = input.value;
@@ -3271,6 +3621,9 @@ export class CockpitApp {
       if (this.contextMenu && (el.matches?.('.cockpit-nav-active') || el.matches?.('.cockpit-archive-body'))) {
         this.closeContextMenu();
       }
+      if (this.projectMenu && !el.closest?.('[data-project-menu]')) {
+        this.closeProjectMenu();
+      }
       if (!el.matches?.('[data-session-log]')) return;
       this.syncScrollBottomButton(el);
       if (el.scrollTop > 12 || !this.current) return;
@@ -3278,6 +3631,7 @@ export class CockpitApp {
     }, { signal, passive: true, capture: true });
     window.addEventListener('resize', () => {
       if (this.contextMenu) this.closeContextMenu();
+      if (this.projectMenu) this.closeProjectMenu();
       if (this.modelEffortPopover) this.positionModelEffortPopover(this.modelEffortPopover.scope);
     }, { signal });
     // 附件：粘贴截图 / 文件、拖进输入框、选择文件。粘贴纯文字时走纯文本插入并自动高亮匹配的 Skill。
@@ -3355,6 +3709,41 @@ export class CockpitApp {
         this.confirmDialog.removeWorktree = checkbox.checked;
         return;
       }
+      if (checkbox.dataset.projectCleanupSelect && this.confirmDialog?.kind === 'project-cleanup') {
+        const id = checkbox.dataset.projectCleanupSelect;
+        const next = new Set(this.confirmDialog.selected);
+        if (checkbox.checked) next.add(id); else next.delete(id);
+        this.confirmDialog = { ...this.confirmDialog, selected: [...next], forceConfirm: false, error: undefined };
+        const dialog = checkbox.closest<HTMLDialogElement>('[data-session-confirm]');
+        if (dialog) this.syncProjectCleanupControls(dialog);
+        return;
+      }
+      if (checkbox.hasAttribute?.('data-project-cleanup-force-confirm') && this.confirmDialog?.kind === 'project-cleanup') {
+        this.confirmDialog = { ...this.confirmDialog, forceConfirm: checkbox.checked, error: undefined };
+        const dialog = checkbox.closest<HTMLDialogElement>('[data-session-confirm]');
+        if (dialog) this.syncProjectCleanupControls(dialog);
+        return;
+      }
+      if (checkbox.hasAttribute?.('data-l2w-include-dirty') && this.confirmDialog?.kind === 'local-to-worktree') {
+        const hadError = Boolean(this.confirmDialog.error);
+        this.confirmDialog = { ...this.confirmDialog, includeLocalDirty: checkbox.checked, error: undefined };
+        if (hadError) {
+          const errEl = checkbox.closest('[data-session-confirm]')?.querySelector<HTMLElement>('[data-l2w-error]');
+          if (errEl) { errEl.textContent = ''; errEl.hidden = true; }
+          this.confirmDialogKey = this.confirmDialogRenderKey();
+        }
+        return;
+      }
+      if ((event.target as HTMLSelectElement).hasAttribute?.('data-l2w-agent') && this.confirmDialog?.kind === 'local-to-worktree') {
+        const hadError = Boolean(this.confirmDialog.error);
+        this.confirmDialog = { ...this.confirmDialog, agentId: (event.target as HTMLSelectElement).value, error: undefined };
+        if (hadError) {
+          const errEl = (event.target as Element).closest('[data-session-confirm]')?.querySelector<HTMLElement>('[data-l2w-error]');
+          if (errEl) { errEl.textContent = ''; errEl.hidden = true; }
+          this.confirmDialogKey = this.confirmDialogRenderKey();
+        }
+        return;
+      }
       const input = event.target as HTMLSelectElement;
       if (input.hasAttribute('data-cockpit-theme')) { this.applyTheme(input.value as 'system' | 'light' | 'dark'); this.renderRailState(); }
       if (input.hasAttribute('data-skills-project')) {
@@ -3363,6 +3752,10 @@ export class CockpitApp {
       }
       if (input.hasAttribute('data-skills-filter')) {
         this.skillsCtrl.setFilter(input.value as SkillsStatusFilter);
+        return;
+      }
+      if (input.hasAttribute('data-new-base-ref')) {
+        this.newWorkspaceBaseRef = input.value;
         return;
       }
       if (input.name === 'agent' && input.closest('[data-session-new]')) {
@@ -3477,6 +3870,14 @@ export class CockpitApp {
       event.preventDefault();
       this.slashCtrl.close();
       const form = event.target as HTMLFormElement;
+      if (form.hasAttribute('data-create-branch-form')) {
+        void this.submitCreateBranch();
+        return;
+      }
+      if (form.hasAttribute('data-local-to-worktree-form')) {
+        void this.submitLocalToWorktree();
+        return;
+      }
       if (form.hasAttribute('data-session-new')) {
         this.closeAgentPopover();
         // busy 状态会禁用表单控件；必须先取出值，禁用后 FormData 会忽略这些字段。
@@ -3515,14 +3916,18 @@ export class CockpitApp {
             : this.slashCtrl.cachedCatalog('new', agentId, projectId);
           const matchedSkills = extractMatchedSkills(effectiveGoal, catalog?.skills ?? []);
           const skillRefs = matchedSkills.map(skill => ({ name: skill.name, path: skill.entryFilePath }));
+          const selectedWorkspaceMode = this.data?.project?.isGitRepo === false ? 'local' : this.newWorkspaceMode;
+          const selectedBaseRef = selectedWorkspaceMode === 'worktree' ? this.newWorkspaceBaseRef.trim() : '';
           const created = await this.client.publish({
             projectId, template: 'session', title, goal: effectiveGoal, agents: { develop: agentId }, permissionMode,
+            workspaceMode: selectedWorkspaceMode,
+            ...(selectedBaseRef ? { workspaceBaseRef: selectedBaseRef } : {}),
             ...(selectedModel && selectedModel !== 'default' ? { model: selectedModel } : {}),
             ...(this.newEffort && this.newEffort !== 'default' ? { effort: this.newEffort } : {}),
             ...(attachments.length ? { attachments } : {}),
             ...(skillRefs.length ? { skills: skillRefs } : {}),
           });
-          this.newGoal = ''; this.newModel = 'default'; this.newEffort = 'default'; this.newCustomModelOpen = false; this.newCustomModelDraft = ''; this.modelEffortPopover = null; this.effortFallbackNotice = '';
+          this.newGoal = ''; this.newModel = 'default'; this.newEffort = 'default'; this.newWorkspaceBaseRef = ''; this.newCustomModelOpen = false; this.newCustomModelDraft = ''; this.modelEffortPopover = null; this.effortFallbackNotice = '';
           if (newEditor) { setComposerValue(newEditor, '', []); resetComposerUndo(newEditor, ''); }
           this.attachments.clear('new'); await this.refresh(); this.select(created.id);
         });
@@ -3563,8 +3968,14 @@ export class CockpitApp {
       if (event.key === 'Enter' && (event.target as Element).matches('[data-session-palette] input')) {
         event.preventDefault(); this.root.querySelector<HTMLButtonElement>('[data-jump-session]')?.click();
       }
-      if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === 'n') { event.preventDefault(); this.select(); }
-      if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === 'k') { event.preventDefault(); this.openPalette(); }
+      if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === 'n') {
+        event.preventDefault();
+        if (!this.busy) this.select();
+      }
+      if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === 'k') {
+        event.preventDefault();
+        if (!this.busy) this.openPalette();
+      }
       if ((event.metaKey || event.ctrlKey) && event.key === 'Enter') { const form = (event.target as Element).closest<HTMLFormElement>('form'); if (form) { event.preventDefault(); this.slashCtrl.close(); if (!form.querySelector<HTMLButtonElement>('button[type="submit"]')?.disabled) form.requestSubmit(); } }
       if (event.altKey && (event.key === 'ArrowUp' || event.key === 'ArrowDown')) {
         const currentButton = (event.target as Element).closest<HTMLButtonElement>('[data-cockpit-nav] [data-session]');
@@ -3581,16 +3992,28 @@ export class CockpitApp {
         }
       }
       if (event.key === 'Escape') {
+        if (event.isComposing || event.keyCode === 229) return;
         if (this.slashCtrl.handleEscape()) return;
         if (this.contextPopoverOpen) { this.contextPopoverOpen = false; this.render(); return; }
         if (this.agentPopoverOpen) { this.closeAgentPopover(true); return; }
         if (this.permissionPopover) { this.closePermissionPopover(true); return; }
+        if (this.projectMenu) {
+          const projectId = this.projectMenu.projectId;
+          this.closeProjectMenu();
+          [...this.root.querySelectorAll<HTMLButtonElement>('[data-project-menu-toggle]')].find(button => button.dataset.projectMenuToggle === projectId)?.focus();
+          return;
+        }
         if (this.contextMenu) {
           const id = this.contextMenu.workItemId;
           this.closeContextMenu();
           [...this.root.querySelectorAll<HTMLButtonElement>('[data-cockpit-nav] [data-session]')].find(button => button.dataset.session === id)?.focus();
+          return;
         }
-        if (this.confirmDialog && !this.busy) { this.closeConfirmDialog(); }
+        if (this.confirmDialog) {
+          if (!this.busy) this.closeConfirmDialog();
+          else event.preventDefault();
+          return;
+        }
         if (this.railPopover) { this.railPopover = null; this.renderRailState(); }
         if (this.modelEffortPopover) {
           this.modelEffortPopover = null;
@@ -3717,13 +4140,15 @@ export class CockpitApp {
     const title = result
       ? `<nav class="session-file-crumbs" aria-label="路径"><button class="btn-ghost" type="button" data-file-open-path=".">worktree</button>${crumbs.map((crumb, index) => `<span aria-hidden="true">/</span>${index < crumbs.length - 1 ? `<button class="btn-ghost" type="button" data-file-open-path="${esc(crumb.path)}">${esc(crumb.name)}</button>` : `<strong>${esc(crumb.name)}${directory ? '/' : ''}</strong>`}`).join('')}</nav>`
       : `<strong><code>${esc(ref.path)}</code></strong>`;
-    const native = this.opener.canOpenPaths && this.current?.session.worktree && result
+    const unloaded = Boolean(this.current && isWorktreeUnloaded(this.current));
+    const native = this.opener.canOpenPaths && this.current?.session.worktree && !unloaded && result
       ? `<button class="btn-line" type="button" data-file-native="reveal">在 Finder 中显示</button>${directory ? '' : '<button class="btn-line" type="button" data-file-native="open">用默认应用打开</button>'}` : '';
     const markdown = result?.kind === 'text' && /\.(md|markdown|mdx)$/i.test(result.path);
     const toggle = markdown ? `<button class="btn-line" type="button" data-file-rendered="${state.rendered ? 'false' : 'true'}">${state.rendered ? '看源码' : '看排版'}</button>` : '';
     const lines = ref.line ? `第 ${ref.line}${ref.endLine ? `–${ref.endLine}` : ''} 行` : '';
-    const meta = result && result.kind !== 'directory' ? [fileSizeLabel(result.size), lines, result.kind === 'text' && result.truncated ? '文件较大，仅显示前 1 MB' : ''].filter(Boolean).join(' · ')
-      : result?.kind === 'directory' ? `${result.entries.length} 项${result.truncated ? '（只列出前 1000 项）' : ''}` : '';
+    const snapshotTag = unloaded ? '来自已释放工作区的只读快照' : '';
+    const meta = result && result.kind !== 'directory' ? [fileSizeLabel(result.size), lines, result.kind === 'text' && result.truncated ? '文件较大，仅显示前 1 MB' : '', snapshotTag].filter(Boolean).join(' · ')
+      : result?.kind === 'directory' ? [`${result.entries.length} 项${result.truncated ? '（只列出前 1000 项）' : ''}`, snapshotTag].filter(Boolean).join(' · ') : '';
     let body: string;
     if (state.error) body = `<p class="setup-note">${esc(state.error)}</p>`;
     else if (!result) body = '<p class="setup-note">正在读取…</p>';
@@ -3911,6 +4336,209 @@ export class CockpitApp {
     this.syncContextTargetHighlight();
   }
 
+  private syncProjectMenuToggleHighlight(): void {
+    const activeProjectId = this.projectMenu?.projectId;
+    for (const btn of this.root.querySelectorAll<HTMLElement>('[data-project-menu-toggle]')) {
+      btn.classList.toggle('is-open', Boolean(activeProjectId && btn.dataset.projectMenuToggle === activeProjectId));
+    }
+  }
+
+  private closeProjectMenu(): void {
+    if (!this.projectMenu) return;
+    this.projectMenu = null;
+    this.projectMenuKey = '';
+    const menu = this.root.querySelector<HTMLElement>('[data-project-menu]');
+    if (menu) { menu.hidden = true; menu.innerHTML = ''; }
+    this.syncProjectMenuToggleHighlight();
+  }
+
+  private renderProjectMenu(): void {
+    const menu = this.root.querySelector<HTMLElement>('[data-project-menu]');
+    if (!menu) return;
+    if (!this.projectMenu) {
+      if (!menu.hidden) { menu.hidden = true; menu.innerHTML = ''; this.projectMenuKey = ''; }
+      this.syncProjectMenuToggleHighlight();
+      return;
+    }
+    this.syncProjectMenuToggleHighlight();
+    const { projectId, projectName, x, y } = this.projectMenu;
+    const disabled = !this.online || this.busy ? ' disabled' : '';
+    const legacyCount = this.data?.project?.id === projectId ? (this.data.project.legacyCleanupCount ?? 0) : 0;
+    const nextKey = JSON.stringify([projectId, projectName, legacyCount, x, y, this.online, this.busy]);
+    if (this.projectMenuKey === nextKey && !menu.hidden) return;
+    this.projectMenuKey = nextKey;
+    const countTag = legacyCount > 0 ? `<span class="cockpit-project-legacy-badge">${legacyCount}</span>` : '';
+    menu.innerHTML = `
+      <button type="button" class="cockpit-menu-row cockpit-context-item" role="menuitem" data-project-menu-action="new-session"${disabled}><span>在此项目新建会话</span></button>
+      <button type="button" class="cockpit-menu-row cockpit-context-item" role="menuitem" data-project-menu-action="cleanup-worktrees"${disabled}><span>清理本项目 Worktree 与遗留分支…</span>${countTag}</button>
+    `;
+    menu.hidden = false;
+    menu.style.left = `${x}px`;
+    menu.style.top = `${y}px`;
+    if (typeof window !== 'undefined') {
+      const rect = menu.getBoundingClientRect();
+      const pad = 8;
+      const width = rect.width || 228;
+      const height = rect.height || 80;
+      const maxX = Math.max(pad, window.innerWidth - width - pad);
+      const maxY = Math.max(pad, window.innerHeight - height - pad);
+      menu.style.left = `${Math.max(pad, Math.min(x, maxX))}px`;
+      menu.style.top = `${Math.max(pad, Math.min(y, maxY))}px`;
+    }
+  }
+
+  private openProjectCleanupDialog(projectId: string, projectName: string, resultNotice?: string): void {
+    const reqSeq = ++this.projectCleanupSeq;
+    this.confirmDialog = {
+      kind: 'project-cleanup',
+      projectId,
+      projectName,
+      loading: true,
+      items: [],
+      selected: [],
+      forceConfirm: false,
+      ...(resultNotice ? { resultNotice } : {}),
+    };
+    this.confirmDialogKey = '';
+    this.renderConfirmDialog();
+    void this.client.cockpitWorktrees(projectId).then(res => {
+      if (reqSeq !== this.projectCleanupSeq || this.lifetime.signal.aborted) return;
+      if (this.confirmDialog?.kind !== 'project-cleanup' || this.confirmDialog.projectId !== projectId) return;
+      const preselected = res.items.filter(item => item.safeDefault && !isBlockedInventoryItem(item)).map(item => item.id);
+      this.confirmDialog = {
+        kind: 'project-cleanup',
+        projectId,
+        projectName,
+        loading: false,
+        items: res.items,
+        selected: preselected,
+        forceConfirm: false,
+        ...(resultNotice ? { resultNotice } : {}),
+      };
+      this.confirmDialogKey = '';
+      this.renderConfirmDialog();
+    }).catch(error => {
+      if (reqSeq !== this.projectCleanupSeq || this.lifetime.signal.aborted) return;
+      if (this.confirmDialog?.kind !== 'project-cleanup' || this.confirmDialog.projectId !== projectId) return;
+      this.confirmDialog = {
+        kind: 'project-cleanup',
+        projectId,
+        projectName,
+        loading: false,
+        items: [],
+        selected: [],
+        forceConfirm: false,
+        error: `盘点失败：${(error as Error).message}`,
+      };
+      this.confirmDialogKey = '';
+      this.renderConfirmDialog();
+    });
+  }
+
+  private async runProjectCleanupDialog(): Promise<void> {
+    if (this.confirmDialog?.kind !== 'project-cleanup' || this.busy || !this.online) return;
+    const { projectId, projectName, items, selected, forceConfirm } = this.confirmDialog;
+    const selectedSet = new Set(selected);
+    const chosen = items.filter(item => selectedSet.has(item.id) && !isBlockedInventoryItem(item));
+    if (!chosen.length) return;
+    const hasDirty = chosen.some(isDirtyInventoryItem);
+    if (hasDirty && !forceConfirm) return;
+    const targets: WorktreeCleanupTarget[] = chosen.map(item => ({
+      kind: item.kind,
+      ...(item.projectId ? { projectId: item.projectId } : {}),
+      ...(item.path ? { path: item.path } : {}),
+      ...(item.branch ? { branch: item.branch } : {}),
+      ...(item.workItemId ? { workItemId: item.workItemId } : {}),
+    }));
+    this.busy = true;
+    this.confirmDialog = { ...this.confirmDialog, error: undefined, resultNotice: undefined };
+    this.render();
+    try {
+      const result = await this.client.cleanupCockpitWorktrees(targets, hasDirty);
+      const parts: string[] = [];
+      if (result.cleaned.length) parts.push(`已清理 ${result.cleaned.length} 项（释放 ${formatWorktreeBytes(result.freedBytes)}）`);
+      if (result.skipped.length) parts.push(`跳过 ${result.skipped.length} 项（${result.skipped[0].reason}）`);
+      if (this.confirmDialog?.kind === 'project-cleanup' && this.confirmDialog.projectId === projectId) {
+        this.openProjectCleanupDialog(projectId, projectName, parts.join('；') || '没有可清理的条目');
+      }
+      await this.refresh();
+    } catch (error) {
+      if (this.confirmDialog?.kind === 'project-cleanup' && this.confirmDialog.projectId === projectId) {
+        this.confirmDialog = { ...this.confirmDialog, error: `清理失败：${(error as Error).message}` };
+        this.confirmDialogKey = '';
+      }
+    } finally {
+      this.busy = false;
+      this.render();
+    }
+  }
+
+  private openLocalToWorktreeDialog(item: CockpitItem): void {
+    const currentAgentId = item.stage.agentId ?? item.workItem.requestedAgents?.develop ?? this.data?.agents[0]?.id ?? '';
+    this.confirmDialog = {
+      kind: 'local-to-worktree',
+      item,
+      agentId: currentAgentId,
+      includeLocalDirty: false,
+      note: '',
+    };
+    this.confirmDialogKey = '';
+    this.renderConfirmDialog();
+  }
+
+  private async submitLocalToWorktree(): Promise<void> {
+    if (this.confirmDialog?.kind !== 'local-to-worktree' || this.busy) return;
+    const { item } = this.confirmDialog;
+    const dialog = this.root.querySelector<HTMLDialogElement>('[data-session-confirm]');
+    const agentId = dialog?.querySelector<HTMLSelectElement>('[data-l2w-agent]')?.value ?? this.confirmDialog.agentId;
+    const includeLocalDirty = dialog?.querySelector<HTMLInputElement>('[data-l2w-include-dirty]')?.checked ?? this.confirmDialog.includeLocalDirty;
+    const rawNote = dialog?.querySelector<HTMLTextAreaElement>('[data-l2w-note]')?.value ?? this.confirmDialog.note;
+    const note = rawNote.trim();
+    // 在校验错误或进入 busy 重画前先持久化草稿，避免用户输入丢失
+    this.confirmDialog = { ...this.confirmDialog, agentId, includeLocalDirty, note: rawNote, error: undefined };
+    const round = item.session.rounds.at(-1)?.number ?? item.session.handoffReady?.round ?? 0;
+    if (!agentId) {
+      this.confirmDialog = { ...this.confirmDialog, error: '请选择执行 Agent' };
+      this.confirmDialogKey = '';
+      this.renderConfirmDialog();
+      return;
+    }
+    if (round < 1) {
+      this.confirmDialog = { ...this.confirmDialog, error: '尚无可转出的完成轮次' };
+      this.confirmDialogKey = '';
+      this.renderConfirmDialog();
+      return;
+    }
+    const key = JSON.stringify(['l2w', item.stage.id, item.stage.attempts, round, agentId, includeLocalDirty, note]);
+    if (this.handoffRequest?.key !== key) this.handoffRequest = { key, requestId: globalThis.crypto.randomUUID() };
+    const requestId = this.handoffRequest.requestId;
+    this.busy = true;
+    this.render();
+    try {
+      const result = await this.client.handoffSession(item.stage.id, item.stage.attempts, {
+        requestId,
+        agentId,
+        round,
+        workspaceMode: 'worktree',
+        includeLocalDirty,
+        allowSameAgent: true,
+        ...(note ? { note } : {}),
+      });
+      this.handoffRequest = undefined;
+      this.closeConfirmDialog();
+      await this.refresh();
+      this.select(result.workItem.id);
+    } catch (error) {
+      if (this.confirmDialog?.kind === 'local-to-worktree') {
+        this.confirmDialog = { ...this.confirmDialog, agentId, includeLocalDirty, note: rawNote, error: (error as Error).message };
+        this.confirmDialogKey = '';
+      }
+    } finally {
+      this.busy = false;
+      this.render();
+    }
+  }
+
   private renderContextMenu(): void {
     const menu = this.root.querySelector<HTMLElement>('[data-session-context-menu]');
     if (!menu) return;
@@ -3926,7 +4554,18 @@ export class CockpitApp {
     const disabled = !this.online || this.busy ? ' disabled' : '';
     const archived = isArchivedSession(item);
     const canUnarchive = Boolean(item.workItem.archivedAt) && item.session.state !== 'accepted';
-    const nextKey = JSON.stringify([item.workItem.id, archived, canUnarchive, this.contextMenu.x, this.contextMenu.y, this.online, this.busy]);
+    const wsMode = effectiveSessionWorkspaceMode(item);
+    const unloaded = isWorktreeUnloaded(item);
+    const pinned = isWorktreePinned(item);
+    const canTogglePin = wsMode === 'worktree';
+    const canUnloadWorktree = wsMode === 'worktree' && !unloaded && Boolean(item.session.worktree)
+      && item.stage.attempts > 0 && item.session.state !== 'running' && item.session.state !== 'elsewhere'
+      && !item.session.pendingInputs.length && !item.session.approvals.some(a => a.status === 'pending');
+    const canRehydrateWorktree = unloaded && item.stage.attempts > 0;
+    const canLocalToWorktree = wsMode === 'local' && item.session.workspace?.isGitRepo !== false
+      && item.stage.attempts > 0 && item.session.rounds.length > 0 && item.session.state !== 'running' && item.session.state !== 'elsewhere'
+      && !item.session.pendingInputs.length && !item.session.approvals.some(a => a.status === 'pending');
+    const nextKey = JSON.stringify([item.workItem.id, archived, canUnarchive, canTogglePin, pinned, canUnloadWorktree, canRehydrateWorktree, canLocalToWorktree, this.contextMenu.x, this.contextMenu.y, this.online, this.busy]);
     if (this.contextMenuKey === nextKey && !menu.hidden) return;
     this.contextMenuKey = nextKey;
     const rows: string[] = [];
@@ -3934,6 +4573,17 @@ export class CockpitApp {
       rows.push(`<button type="button" class="cockpit-menu-row cockpit-context-item" role="menuitem" data-context-action="archive"${disabled}>${RAIL_ICONS.archive}<span>归档</span></button>`);
     } else if (canUnarchive) {
       rows.push(`<button type="button" class="cockpit-menu-row cockpit-context-item" role="menuitem" data-context-action="unarchive"${disabled}>${RAIL_ICONS.unarchive}<span>取消归档</span></button>`);
+    }
+    if (canLocalToWorktree) {
+      rows.push(`<button type="button" class="cockpit-menu-row cockpit-context-item" role="menuitem" data-context-action="local-to-worktree"${disabled}>${WORKTREE_BADGE_ICON}<span>转到独立 Worktree 继续…</span></button>`);
+    }
+    if (canTogglePin) {
+      rows.push(`<button type="button" class="cockpit-menu-row cockpit-context-item" role="menuitem" data-context-action="toggle-pin"${disabled}>${pinned ? RAIL_ICONS.unlock : RAIL_ICONS.lock}<span>${pinned ? '取消锁定' : '锁定（不自动清理）'}</span></button>`);
+    }
+    if (canUnloadWorktree) {
+      rows.push(`<button type="button" class="cockpit-menu-row cockpit-context-item" role="menuitem" data-context-action="unload-worktree"${disabled}>${RAIL_ICONS.unload}<span>立即卸载释放磁盘</span></button>`);
+    } else if (canRehydrateWorktree) {
+      rows.push(`<button type="button" class="cockpit-menu-row cockpit-context-item" role="menuitem" data-context-action="rehydrate-worktree"${disabled}>${RAIL_ICONS.rehydrate}<span>恢复工作区</span></button>`);
     }
     if (rows.length) rows.push('<div class="cockpit-context-sep" role="separator"></div>');
     rows.push(`<button type="button" class="cockpit-menu-row cockpit-context-item is-danger" role="menuitem" data-context-action="delete"${disabled}>${RAIL_ICONS.trash}<span>删除…</span></button>`);
@@ -3997,14 +4647,121 @@ export class CockpitApp {
 
   private closeConfirmDialog(): void {
     this.deletePreviewSeq++;
+    this.projectCleanupSeq++;
     this.confirmDialog = null;
     this.confirmDialogKey = '';
+    this.confirmBackdropDown = false;
     const dialog = this.root.querySelector<HTMLDialogElement>('[data-session-confirm]');
     if (dialog) {
+      dialog.classList.remove('is-wide');
       if (typeof dialog.close === 'function' && dialog.open) dialog.close();
       else dialog.removeAttribute('open');
       dialog.innerHTML = '';
     }
+  }
+
+  /**
+   * 仅纳入弹窗的结构性字段，排除输入草稿与勾选草稿（name、note、agentId、includeLocalDirty、removeWorktree、selected、forceConfirm），
+   * 避免 1.5s 轮询重画 innerHTML 打断输入焦点或冲掉未提交草稿。
+   */
+  private confirmDialogRenderKey(): string {
+    const dlg = this.confirmDialog;
+    if (!dlg) return '';
+    switch (dlg.kind) {
+      case 'archive-running':
+        return JSON.stringify([dlg.kind, dlg.item.workItem.id, effectiveSessionWorkspaceMode(dlg.item), this.online, this.busy]);
+      case 'apply-conflict':
+        return JSON.stringify([dlg.kind, dlg.item.workItem.id, dlg.files, dlg.message, this.online, this.busy]);
+      case 'create-branch':
+        return JSON.stringify([
+          dlg.kind,
+          dlg.item.workItem.id,
+          isWorktreeUnloaded(dlg.item),
+          Boolean(dlg.item.session.workspace?.archiveDirty),
+          dlg.error ?? '',
+          this.online,
+          this.busy,
+        ]);
+      case 'discard-snapshot':
+        return JSON.stringify([dlg.kind, dlg.item.workItem.id, this.online, this.busy]);
+      case 'local-to-worktree':
+        return JSON.stringify([
+          dlg.kind,
+          dlg.item.workItem.id,
+          (this.data?.agents ?? []).map(agent => [agent.id, agent.name]),
+          dlg.error ?? '',
+          this.online,
+          this.busy,
+        ]);
+      case 'project-cleanup':
+        return JSON.stringify([
+          dlg.kind,
+          dlg.projectId,
+          dlg.projectName,
+          dlg.loading,
+          dlg.items.map(item => [item.id, item.kind, item.changeStatus.kind, item.liveProcess, item.externalProcess, item.sizeBytes, item.reason]),
+          dlg.error ?? '',
+          dlg.resultNotice ?? '',
+          this.online,
+          this.busy,
+        ]);
+      case 'delete':
+        return JSON.stringify([
+          dlg.kind,
+          dlg.item.workItem.id,
+          dlg.loading,
+          dlg.preview ?? null,
+          dlg.previewError ?? '',
+          this.online,
+          this.busy,
+        ]);
+    }
+  }
+
+  /** 项目清理弹窗勾选变化时原位同步脏项警告与提交按钮，不重画列表以免重置滚动与焦点 */
+  private syncProjectCleanupControls(dialog: HTMLDialogElement): void {
+    if (this.confirmDialog?.kind !== 'project-cleanup') return;
+    const { loading, items, selected, forceConfirm, error } = this.confirmDialog;
+    const selectedSet = new Set(selected);
+    const selectedItems = items.filter(item => selectedSet.has(item.id) && !isBlockedInventoryItem(item));
+    const dirtySelected = selectedItems.filter(isDirtyInventoryItem);
+    const disabled = !this.online || this.busy;
+    const canRun = !loading && !disabled && selectedItems.length > 0 && (dirtySelected.length === 0 || forceConfirm);
+
+    const errEl = dialog.querySelector<HTMLElement>('[data-project-cleanup-error]');
+    if (errEl) {
+      errEl.textContent = error ?? '';
+      errEl.hidden = !error;
+    }
+
+    const dirtySlot = dialog.querySelector<HTMLElement>('[data-project-cleanup-dirty-slot]');
+    if (dirtySlot) {
+      if (dirtySelected.length === 0) {
+        dirtySlot.innerHTML = '';
+      } else {
+        const existingBox = dirtySlot.querySelector<HTMLInputElement>('[data-project-cleanup-force-confirm]');
+        const existingText = dirtySlot.querySelector<HTMLElement>('[data-project-cleanup-dirty-text]');
+        const warnCopy = `已勾选 ${dirtySelected.length} 项包含未提交改动或未合并提交，确认永久丢弃这些改动并清理`;
+        if (existingBox && existingText) {
+          existingBox.checked = forceConfirm;
+          existingBox.disabled = disabled;
+          existingText.textContent = warnCopy;
+        } else {
+          dirtySlot.innerHTML = `<label class="cockpit-cleanup-force-warn" data-project-cleanup-dirty-warn role="alert">
+            <input type="checkbox" data-project-cleanup-force-confirm${forceConfirm ? ' checked' : ''}${disabled ? ' disabled' : ''}>
+            <span data-project-cleanup-dirty-text>${warnCopy}</span>
+          </label>`;
+        }
+      }
+    }
+
+    const runBtn = dialog.querySelector<HTMLButtonElement>('[data-project-cleanup-run]');
+    if (runBtn) {
+      runBtn.disabled = !canRun;
+      runBtn.className = dirtySelected.length > 0 ? 'cockpit-btn-danger' : 'btn-ink';
+      runBtn.textContent = `清理所选项（${selectedItems.length}）`;
+    }
+    this.confirmDialogKey = this.confirmDialogRenderKey();
   }
 
   private renderConfirmDialog(): void {
@@ -4015,19 +4772,156 @@ export class CockpitApp {
       return;
     }
     const disabled = !this.online || this.busy ? ' disabled' : '';
-    const key = JSON.stringify([this.confirmDialog, this.online, this.busy]);
+    const key = this.confirmDialogRenderKey();
     if (this.confirmDialogKey === key && (dialog.open || dialog.hasAttribute('open'))) return;
     this.confirmDialogKey = key;
+    dialog.classList.toggle('is-wide', this.confirmDialog.kind === 'project-cleanup');
 
     if (this.confirmDialog.kind === 'archive-running') {
       const { item } = this.confirmDialog;
+      const archiveDesc = effectiveSessionWorkspaceMode(item) === 'worktree'
+        ? '该会话正在运行，归档将停止当前执行进程，并自动保存改动快照后释放 Worktree 目录；完整对话与改动随时可查，取消归档可恢复继续。'
+        : '该会话正在运行，归档将停止当前执行进程；完整对话记录会保留，随时可以取消归档后继续。';
       dialog.innerHTML = `<div class="cockpit-confirm-card">
         <h2>归档运行中的会话？</h2>
         <p class="cockpit-confirm-target"><span class="n">#${esc(callsign(item.workItem.id))}</span> ${esc(item.workItem.title)}</p>
-        <p class="cockpit-confirm-desc">该会话正在运行，归档将停止当前执行进程；完整对话记录、改动与 worktree 会保留，随时可以取消归档后继续。</p>
+        <p class="cockpit-confirm-desc">${archiveDesc}</p>
         <div class="cockpit-confirm-actions">
           <button type="button" class="btn-line" data-confirm-cancel${disabled}>取消</button>
           <button type="button" class="btn-ink" data-confirm-archive${disabled}>停止并归档</button>
+        </div>
+      </div>`;
+    } else if (this.confirmDialog.kind === 'apply-conflict') {
+      const { item, files, message } = this.confirmDialog;
+      const filesHtml = files.length
+        ? `<ul class="cockpit-conflict-files" data-apply-conflict-files>${files.map(file => `<li><code>${esc(file)}</code></li>`).join('')}</ul>`
+        : '';
+      dialog.innerHTML = `<div class="cockpit-confirm-card" data-apply-conflict-dialog>
+        <h2>无法直接应用回本地</h2>
+        <p class="cockpit-confirm-target"><span class="n">#${esc(callsign(item.workItem.id))}</span> ${esc(item.workItem.title)}</p>
+        <p class="cockpit-confirm-desc">${esc(message)}</p>
+        ${filesHtml}
+        <p class="cockpit-confirm-foot">主仓库工作区与暂存区未做任何改动。创建分支后可在终端合并并手动处理冲突。</p>
+        <div class="cockpit-confirm-actions">
+          <button type="button" class="btn-line" data-confirm-cancel${disabled}>取消</button>
+          <button type="button" class="btn-ink" data-apply-conflict-branch${disabled}>创建分支去终端合并</button>
+        </div>
+      </div>`;
+    } else if (this.confirmDialog.kind === 'create-branch') {
+      const { item, name, error } = this.confirmDialog;
+      const unloadedDirty = isWorktreeUnloaded(item) && Boolean(item.session.workspace?.archiveDirty);
+      const hint = unloadedDirty
+        ? '当前工作区已释放且包含未提交改动，创建分支时将自动在分支顶部封装一笔 WIP 提交（不重建磁盘目录），之后卸载目录也会保留此分支。'
+        : isWorktreeUnloaded(item)
+          ? '将在主仓库基于归档提交直接创建具名分支（不重建磁盘目录），并永久保留该分支。'
+          : '将在当前 Worktree 执行切出新分支并保留所有未提交改动；后续卸载目录时不会自动删除该具名分支。';
+      dialog.innerHTML = `<form class="cockpit-confirm-card" data-create-branch-form>
+        <h2>创建本地分支</h2>
+        <p class="cockpit-confirm-target"><span class="n">#${esc(callsign(item.workItem.id))}</span> ${esc(item.workItem.title)}</p>
+        <p class="cockpit-confirm-desc">${hint}</p>
+        <label class="cockpit-branch-field"><span>分支名称</span><input type="text" class="cockpit-branch-input" data-branch-name-input value="${esc(name)}" maxlength="200" placeholder="agent-os/my-branch"${disabled}></label>
+        <p class="cockpit-confirm-error" data-branch-error role="alert"${error ? '' : ' hidden'}>${esc(error ?? '')}</p>
+        <div class="cockpit-confirm-actions">
+          <button type="button" class="btn-line" data-confirm-cancel${disabled}>取消</button>
+          <button type="submit" class="btn-ink" data-confirm-create-branch${disabled}>创建分支</button>
+        </div>
+      </form>`;
+    } else if (this.confirmDialog.kind === 'discard-snapshot') {
+      const { item } = this.confirmDialog;
+      dialog.innerHTML = `<div class="cockpit-confirm-card" data-discard-snapshot-dialog>
+        <h2>丢弃未合入的归档快照？</h2>
+        <p class="cockpit-confirm-target"><span class="n">#${esc(callsign(item.workItem.id))}</span> ${esc(item.workItem.title)}</p>
+        <p class="cockpit-confirm-desc">将永久删除该会话冻结在主仓库中的未合入归档快照，之后无法再通过此快照应用改动、创建分支或还原未提交文件；对话记录本身仍保留。</p>
+        <div class="cockpit-confirm-actions">
+          <button type="button" class="btn-line" data-confirm-cancel${disabled}>取消</button>
+          <button type="button" class="cockpit-btn-danger" data-confirm-discard-snapshot${disabled}>确认丢弃</button>
+        </div>
+      </div>`;
+    } else if (this.confirmDialog.kind === 'local-to-worktree') {
+      const { item, agentId, includeLocalDirty, note, error } = this.confirmDialog;
+      const currentAgentId = item.stage.agentId ?? item.workItem.requestedAgents?.develop;
+      const agents = this.data?.agents ?? [];
+      const agentOptions = agents.map(agent => {
+        const suffix = agent.id === currentAgentId ? '（保持当前 Agent）' : '';
+        return `<option value="${esc(agent.id)}"${agent.id === agentId ? ' selected' : ''}>${esc(agent.name)}${suffix}</option>`;
+      }).join('');
+      dialog.innerHTML = `<form class="cockpit-confirm-card" data-local-to-worktree-form data-local-to-worktree-dialog>
+        <h2>转到独立 Worktree 继续</h2>
+        <p class="cockpit-confirm-target"><span class="n">#${esc(callsign(item.workItem.id))}</span> ${esc(item.workItem.title)}</p>
+        <p class="cockpit-confirm-desc">将在同一项目下新建独立的 Detached HEAD Worktree 会话，保留本次讨论上下文并支持随时回跳原本地会话；主仓库工作区不受影响。</p>
+        <label class="cockpit-branch-field">
+          <span>执行 Agent</span>
+          <select class="cockpit-branch-input" data-l2w-agent${disabled}>${agentOptions}</select>
+        </label>
+        <label class="cockpit-confirm-check cockpit-l2w-check">
+          <input type="checkbox" data-l2w-include-dirty${includeLocalDirty ? ' checked' : ''}${disabled}>
+          <span>带入主仓库当前未提交改动（不勾选则基于干净 HEAD 创建）</span>
+        </label>
+        <label class="cockpit-branch-field">
+          <span>补充说明（可选）</span>
+          <textarea class="cockpit-l2w-note" data-l2w-note rows="3" maxlength="8000" placeholder="例如：开始按刚才讨论的方案改代码并补齐测试"${disabled}>${esc(note)}</textarea>
+        </label>
+        <p class="cockpit-confirm-error" data-l2w-error role="alert"${error ? '' : ' hidden'}>${esc(error ?? '')}</p>
+        <div class="cockpit-confirm-actions">
+          <button type="button" class="btn-line" data-confirm-cancel${disabled}>取消</button>
+          <button type="submit" class="btn-ink" data-confirm-local-to-worktree${disabled}>创建 Worktree 会话</button>
+        </div>
+      </form>`;
+    } else if (this.confirmDialog.kind === 'project-cleanup') {
+      const { projectName, loading, items, selected, forceConfirm, error, resultNotice } = this.confirmDialog;
+      const selectedSet = new Set(selected);
+      const selectedItems = items.filter(item => selectedSet.has(item.id) && !isBlockedInventoryItem(item));
+      const dirtySelected = selectedItems.filter(isDirtyInventoryItem);
+      const canRun = !loading && !this.busy && this.online && selectedItems.length > 0 && (dirtySelected.length === 0 || forceConfirm);
+      const listHtml = loading
+        ? '<p class="setup-note">正在盘点本项目 Worktree 与遗留分支…</p>'
+        : items.length === 0
+          ? (error ? '' : '<p class="setup-note" data-project-cleanup-empty>本项目当前没有需要清理的 Worktree、孤儿目录或遗留 agent-os/* 分支。</p>')
+          : `<ul class="cockpit-cleanup-list" data-project-cleanup-list>${items.map(item => {
+              const blocked = isBlockedInventoryItem(item);
+              const dirty = isDirtyInventoryItem(item);
+              const badge = formatWorktreeChangeStatus(item.changeStatus);
+              const checked = selectedSet.has(item.id) && !blocked;
+              const label = item.title
+                ? `#${callsign(item.workItemId ?? '')} ${item.title}`
+                : item.branch ?? item.path ?? item.id;
+              const meta = [item.path, item.reason, item.sizeBytes !== undefined ? formatWorktreeBytes(item.sizeBytes) : undefined].filter(Boolean).join(' · ');
+              return `<li class="cockpit-cleanup-item${dirty ? ' is-dirty' : ''}${blocked ? ' is-blocked' : ''}" data-project-cleanup-item="${esc(item.id)}" data-cleanup-kind="${item.kind}">
+                <label class="cockpit-cleanup-check">
+                  <input type="checkbox" data-project-cleanup-select="${esc(item.id)}"${checked ? ' checked' : ''}${blocked || !this.online || this.busy ? ' disabled' : ''}>
+                  <span class="cockpit-cleanup-body">
+                    <span class="cockpit-cleanup-top">
+                      <span class="cockpit-cleanup-kind is-${item.kind}">${esc(WORKTREE_KIND_LABELS[item.kind])}</span>
+                      <span class="cockpit-cleanup-name">${esc(label)}</span>
+                      ${badge ? `<span class="cockpit-cleanup-status is-${badge.tone}">${esc(badge.label)}</span>` : ''}
+                    </span>
+                    ${meta ? `<span class="cockpit-cleanup-meta">${esc(meta)}</span>` : ''}
+                  </span>
+                </label>
+              </li>`;
+            }).join('')}</ul>`;
+      const errorHtml = `<p class="cockpit-confirm-warn" data-project-cleanup-error role="alert"${error ? '' : ' hidden'}>${esc(error ?? '')}</p>`;
+      const dirtyWarnHtml = dirtySelected.length > 0
+        ? `<label class="cockpit-cleanup-force-warn" data-project-cleanup-dirty-warn role="alert">
+            <input type="checkbox" data-project-cleanup-force-confirm${forceConfirm ? ' checked' : ''}${disabled}>
+            <span data-project-cleanup-dirty-text>已勾选 ${dirtySelected.length} 项包含未提交改动或未合并提交，确认永久丢弃这些改动并清理</span>
+          </label>`
+        : '';
+      const noticeHtml = resultNotice
+        ? `<p class="cockpit-cleanup-result" data-project-cleanup-result role="status">${esc(resultNotice)}</p>`
+        : '';
+      dialog.innerHTML = `<div class="cockpit-confirm-card cockpit-cleanup-card" data-project-cleanup-dialog>
+        <h2>清理项目 Worktree 与遗留分支</h2>
+        <p class="cockpit-confirm-target">${esc(projectName)}</p>
+        <p class="cockpit-confirm-desc">默认仅勾选零改动与已合入项，绝不误删未合并改动、运行中或外部终端占用的目录；清理结束后自动执行 git worktree prune。</p>
+        ${noticeHtml}
+        ${errorHtml}
+        ${listHtml}
+        <div data-project-cleanup-dirty-slot>${dirtyWarnHtml}</div>
+        <div class="cockpit-confirm-actions">
+          <button type="button" class="btn-ghost" data-project-cleanup-refresh${loading || this.busy ? ' disabled' : ''}>刷新</button>
+          <button type="button" class="btn-line" data-confirm-cancel${disabled}>关闭</button>
+          <button type="button" class="${dirtySelected.length > 0 ? 'cockpit-btn-danger' : 'btn-ink'}" data-project-cleanup-run${canRun ? '' : ' disabled'}>清理所选项（${selectedItems.length}）</button>
         </div>
       </div>`;
     } else {
@@ -4058,13 +4952,29 @@ export class CockpitApp {
         bodyHtml = `<div class="cockpit-confirm-worktree${wt.hasChanges ? ' is-warn' : ''}">
           <label class="cockpit-confirm-check">
             <input type="checkbox" data-confirm-remove-worktree${removeWorktree ? ' checked' : ''}${checkboxDisabled}>
-            <span>同时清理本机 worktree 与分支</span>
+            <span>同时清理本机 worktree${wt.branch ? ' 与分支' : ''}</span>
           </label>
           <p class="cockpit-confirm-wt-hint">${esc(changeHint)}</p>
-          <code class="cockpit-confirm-wt-meta">${esc(wt.branch)} · ${esc(wt.path)}</code>
+          <code class="cockpit-confirm-wt-meta">${esc(wt.branch ? `${wt.branch} · ${wt.path}` : `分离 HEAD · ${wt.path}`)}</code>
         </div>`;
+      } else if (preview?.archivedSnapshot) {
+        const snap = preview.archivedSnapshot;
+        if (snap.hasChanges) {
+          const bits: string[] = [];
+          if (snap.dirtyFiles > 0) bits.push(`${snap.dirtyFiles} 个未提交改动`);
+          if (snap.unmergedCommits > 0) bits.push(`${snap.unmergedCommits} 个未合并提交`);
+          bodyHtml = `<div class="cockpit-confirm-worktree is-warn" data-confirm-archived-snapshot-warn role="alert">
+            <strong class="cockpit-confirm-snapshot-title">注意：包含未合入的归档快照</strong>
+            <p class="cockpit-confirm-wt-hint">检测到归档快照中仍有 ${esc(bits.join('、') || '未合入改动')}，删除会话将同步清除快照且无法恢复；如需保留代码请先取消并「恢复工作区」。</p>
+            <code class="cockpit-confirm-wt-meta">${esc(snap.ref)}</code>
+          </div>`;
+        } else {
+          bodyHtml = '<p class="setup-note">工作区目录已释放，删除会话将同步清理内部快照引用。</p>';
+        }
       } else {
-        bodyHtml = '<p class="setup-note">当前没有需要清理的本机 worktree 或分支。</p>';
+        bodyHtml = effectiveSessionWorkspaceMode(item) === 'local'
+          ? '<p class="setup-note">本地模式会话删除不会触碰项目目录。</p>'
+          : '<p class="setup-note">当前没有需要清理的本机 worktree 或分支。</p>';
       }
 
       const warnHtml = warnings.length
@@ -4092,7 +5002,7 @@ export class CockpitApp {
 
   private async archiveSession(workItemId: string, archived: boolean): Promise<void> {
     await this.action(async () => {
-      await this.client.archiveCockpitSession(workItemId, archived);
+      const result = await this.client.archiveCockpitSession(workItemId, archived);
       if (archived && this.selected === workItemId) {
         this.selected = undefined;
         this.diff = undefined;
@@ -4100,6 +5010,135 @@ export class CockpitApp {
         this.logKey = '';
         this.formKey = '';
       }
+      if (archived && result?.worktreeSkippedReason) {
+        this.worktreeNotice = {
+          workItemId,
+          text: `会话已归档，但未卸载 Worktree：${result.worktreeSkippedReason}`,
+          global: true,
+        };
+      }
+    });
+  }
+
+  private async unloadWorktree(workItemId: string): Promise<void> {
+    await this.action(async () => {
+      const result = await this.client.unloadSessionWorktree(workItemId);
+      if (result?.skippedReason) {
+        this.worktreeNotice = {
+          workItemId,
+          text: `未卸载 Worktree：${result.skippedReason}`,
+          global: this.selected !== workItemId,
+        };
+      }
+    });
+  }
+
+  private async rehydrateWorktree(workItemId: string): Promise<void> {
+    await this.action(async () => {
+      await this.client.rehydrateSessionWorktree(workItemId);
+    });
+  }
+
+  private async pinWorktree(workItemId: string, pinned: boolean): Promise<void> {
+    await this.action(async () => {
+      await this.client.pinSessionWorktree(workItemId, pinned);
+    });
+  }
+
+  private openCreateBranchDialog(item: CockpitItem): void {
+    this.confirmDialog = {
+      kind: 'create-branch',
+      item,
+      name: suggestWorktreeBranchName(item.workItem.title, item.workItem.id),
+    };
+    this.confirmDialogKey = '';
+    this.renderConfirmDialog();
+    const input = this.root.querySelector<HTMLInputElement>('[data-branch-name-input]');
+    input?.focus();
+    input?.select?.();
+  }
+
+  private openDiscardSnapshotConfirm(item: CockpitItem): void {
+    this.confirmDialog = { kind: 'discard-snapshot', item };
+    this.confirmDialogKey = '';
+    this.renderConfirmDialog();
+  }
+
+  private async applyWorktree(item: CockpitItem): Promise<void> {
+    if (this.busy) return;
+    this.busy = true;
+    this.error = '';
+    this.render();
+    try {
+      const result = await this.client.applySessionWorktree(item.workItem.id);
+      if (result.conflict) {
+        this.confirmDialog = {
+          kind: 'apply-conflict',
+          item,
+          files: result.files ?? [],
+          message: result.message ?? '与主仓库当前改动存在冲突，未改动主仓库；建议先「创建分支」后在终端合并',
+        };
+        this.confirmDialogKey = '';
+      } else if (!result.applied) {
+        this.worktreeNotice = { workItemId: item.workItem.id, text: result.reason ?? '当前没有可应用的改动' };
+      } else {
+        this.worktreeNotice = {
+          workItemId: item.workItem.id,
+          text: `已将 ${result.files.length} 个文件的改动应用回主仓库工作区（保持未提交状态）`,
+        };
+        await this.refresh();
+      }
+    } catch (error) {
+      this.error = (error as Error).message;
+    } finally {
+      this.busy = false;
+      this.render();
+    }
+  }
+
+  private async submitCreateBranch(): Promise<void> {
+    if (this.busy || this.confirmDialog?.kind !== 'create-branch') return;
+    const { item } = this.confirmDialog;
+    const input = this.root.querySelector<HTMLInputElement>('[data-branch-name-input]');
+    const rawName = input?.value ?? this.confirmDialog.name;
+    const branchName = rawName.trim();
+    this.confirmDialog = { ...this.confirmDialog, name: rawName, error: undefined };
+    if (!branchName) {
+      this.confirmDialog = { ...this.confirmDialog, name: rawName, error: '请输入分支名称' };
+      this.confirmDialogKey = '';
+      this.renderConfirmDialog();
+      return;
+    }
+    this.busy = true;
+    this.error = '';
+    this.render();
+    try {
+      const result = await this.client.createSessionWorktreeBranch(item.workItem.id, branchName);
+      this.closeConfirmDialog();
+      this.worktreeNotice = {
+        workItemId: item.workItem.id,
+        text: result.wipCommitCreated
+          ? `已创建分支 ${result.branch}（已自动封装顶部 WIP 提交）`
+          : `已创建分支 ${result.branch}`,
+      };
+      await this.refresh();
+    } catch (error) {
+      if (this.confirmDialog?.kind === 'create-branch') {
+        this.confirmDialog = { ...this.confirmDialog, name: rawName, error: (error as Error).message };
+        this.confirmDialogKey = '';
+      } else {
+        this.error = (error as Error).message;
+      }
+    } finally {
+      this.busy = false;
+      this.render();
+    }
+  }
+
+  private async discardArchivedSnapshot(workItemId: string): Promise<void> {
+    await this.action(async () => {
+      await this.client.discardSessionArchivedSnapshot(workItemId);
+      this.worktreeNotice = { workItemId, text: '已丢弃未合入的归档快照' };
     });
   }
 
@@ -4142,6 +5181,7 @@ export class CockpitApp {
     this.permissionPopover = null;
     this.agentPopoverOpen = false;
     this.closeContextMenu();
+    this.closeProjectMenu();
     this.slashCtrl.close();
     this.renderRailState();
     this.skillsCtrl.open(tab, focusSkillName, focusSkillId);

@@ -4,6 +4,7 @@
 
 export type WorkItemStatus = 'pending' | 'running' | 'needs_attention' | 'completed' | 'failed';
 export type StageStatus = 'blocked' | 'ready' | 'claimed' | 'needs_attention' | 'completed' | 'failed';
+export type WorkspaceMode = 'local' | 'worktree';
 
 export interface StageTask {
   id: string;
@@ -53,6 +54,9 @@ export interface WorkItem {
   permissionMode?: PermissionMode;
   model?: string;
   effort?: string;
+  workspaceMode?: WorkspaceMode;
+  workspaceBaseRef?: string;
+  worktreePinned?: boolean;
   sessionSource?: { requestId: string; workItemId: string; stageId: string; attempt: number; round: number; controlVersion: number; agentId?: string; tree: string; commit: string; instruction: string };
   /** 「来源已更新」：开工后来源 Issue 有变化的时间 */
   sourceUpdatedAt?: string;
@@ -396,6 +400,7 @@ export interface SetupProject {
   id: string; name: string; workspaceDir: string; issuesEnabled: boolean;
   /** 仓库；GitLab 项目带实例与令牌配置（D23），令牌本身不回显 */
   repository: { owner: string; repo: string; baseBranch: string; platform?: 'github' | 'gitlab'; host?: string; tokenEnv?: string; apiBaseUrl?: string; caFile?: string; tokenExpiresAt?: string } | null;
+  worktree?: { setupCommand?: string; cleanupCommand?: string };
   gitlabTokenConfigured?: boolean;
   gitlabTokenSource?: 'managed' | 'environment';
 }
@@ -417,7 +422,8 @@ export type SetupChange =
   | { kind: 'connection'; mode: 'create' | 'edit'; expectedId?: string; revision: string; idempotencyKey?: string; confirmImpact?: boolean; connection: Omit<Partial<SetupConnection>, 'baseUrl' | 'auth'> & Pick<SetupConnection, 'provider'> & { baseUrl?: string | null; auth?: 'bearer' | 'x-api-key' | 'x-goog-api-key' | null }; apiKey?: string }
   | { kind: 'agent'; mode: 'create' | 'edit'; expectedId?: string; revision: string; catalogSelection?: boolean; agent: Omit<SetupAgent, 'connectionId' | 'smallModel' | 'projects'> & { connectionId?: string | null; smallModel?: string | null; projects?: string[] | null } }
   | { kind: 'project'; mode: 'create' | 'edit'; expectedId?: string; revision: string; project: { id: string; name: string; workspaceDir: string; repositoryUrl: string; baseBranch: string; issuesEnabled: boolean;
-    gitlabToken?: string; gitlabTokenEnv?: string; gitlabApiBaseUrl?: string | null; gitlabCaFile?: string | null; gitlabTokenExpiresAt?: string | null } };
+    gitlabToken?: string; gitlabTokenEnv?: string; gitlabApiBaseUrl?: string | null; gitlabCaFile?: string | null; gitlabTokenExpiresAt?: string | null;
+    worktreeSetupCommand?: string | null; worktreeCleanupCommand?: string | null } };
 
 /** 项目的收录概况（影子模式进度与校准统计） */
 export interface IntakeReport {
@@ -454,6 +460,10 @@ export interface NewWorkItem {
   attachments?: string[];
   /** 驾驶舱会话显式引用的 Skill（仅本机执行器有效） */
   skills?: Array<{ name: string; path?: string }>;
+  /** 驾驶舱会话工作区模式：local（默认）或 worktree */
+  workspaceMode?: WorkspaceMode;
+  /** 新建 Worktree 会话时可选指定的起始基准分支或提交 */
+  workspaceBaseRef?: string;
 }
 
 /** 发布任务时按阶段能力可选的执行 Agent；reason 为当前不可用原因 */

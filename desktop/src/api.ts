@@ -188,7 +188,19 @@ export class CoreClient {
   escapeSession(stageId: string, attempt: number, mode: 'now' | 'wait' | 'interrupt'): Promise<{ accepted: boolean; pending: boolean; mode: 'now' | 'wait' | 'interrupt'; command: string; worktree: string; sessionId: string }> {
     return this.request(`/api/v1/stages/${encodeURIComponent(stageId)}/escape?attempt=${attempt}`, { method: 'POST', body: JSON.stringify({ mode }) });
   }
-  handoffSession(stageId: string, attempt: number, input: { requestId: string; agentId: string; round: number; note?: string }): Promise<{ created: boolean; workItem: WorkItemDetail }> {
+  handoffSession(
+    stageId: string,
+    attempt: number,
+    input: {
+      requestId: string;
+      agentId: string;
+      round: number;
+      note?: string;
+      workspaceMode?: 'worktree';
+      includeLocalDirty?: boolean;
+      allowSameAgent?: boolean;
+    },
+  ): Promise<{ created: boolean; workItem: WorkItemDetail }> {
     return this.request(`/api/v1/stages/${encodeURIComponent(stageId)}/handoff?attempt=${attempt}`, { method: 'POST', body: JSON.stringify(input) });
   }
   /** 本会话交接：同一会话换成 agentId 接着做；这一轮还在跑时 pending 为 true，结束后才交接 */
@@ -204,6 +216,43 @@ export class CoreClient {
   }
   archiveCockpitSession(workItemId: string, archived: boolean): Promise<import('./cockpit.js').SessionArchiveResult> {
     return this.request(`/api/v1/cockpit/sessions/${encodeURIComponent(workItemId)}/archive`, { method: 'POST', body: JSON.stringify({ archived }) });
+  }
+  unloadSessionWorktree(workItemId: string): Promise<import('./cockpit.js').SessionWorktreeUnloadResult> {
+    return this.request(`/api/v1/cockpit/sessions/${encodeURIComponent(workItemId)}/worktree/unload`, { method: 'POST', body: '{}' });
+  }
+  rehydrateSessionWorktree(workItemId: string): Promise<import('./cockpit.js').SessionWorktreeRehydrateResult> {
+    return this.request(`/api/v1/cockpit/sessions/${encodeURIComponent(workItemId)}/worktree/rehydrate`, { method: 'POST', body: '{}' });
+  }
+  pinSessionWorktree(workItemId: string, pinned: boolean): Promise<import('./cockpit.js').SessionWorktreePinResult> {
+    return this.request(`/api/v1/cockpit/sessions/${encodeURIComponent(workItemId)}/worktree/pin`, { method: 'POST', body: JSON.stringify({ pinned }) });
+  }
+  async applySessionWorktree(workItemId: string): Promise<import('./cockpit.js').SessionWorktreeApplyResult> {
+    const res = await fetch(`${this.baseUrl}/api/v1/cockpit/sessions/${encodeURIComponent(workItemId)}/worktree/apply`, {
+      method: 'POST',
+      headers: { authorization: `Bearer ${this.token}`, 'content-type': 'application/json' },
+      body: '{}',
+    });
+    if (res.status === 401) throw new AuthError('令牌无效或已被吊销');
+    const body = await res.json().catch(() => ({})) as import('./cockpit.js').SessionWorktreeApplyResult & { error?: string };
+    if (res.status === 409 && body.conflict) return body;
+    if (!res.ok) throw Object.assign(new Error(body.error ?? body.message ?? `HTTP ${res.status}`), { status: res.status });
+    return body;
+  }
+  createSessionWorktreeBranch(workItemId: string, name: string): Promise<import('./cockpit.js').SessionWorktreeBranchResult> {
+    return this.request(`/api/v1/cockpit/sessions/${encodeURIComponent(workItemId)}/worktree/branch`, { method: 'POST', body: JSON.stringify({ name }) });
+  }
+  discardSessionArchivedSnapshot(workItemId: string): Promise<import('./cockpit.js').SessionWorktreeDiscardSnapshotResult> {
+    return this.request(`/api/v1/cockpit/sessions/${encodeURIComponent(workItemId)}/worktree/discard-snapshot`, { method: 'POST', body: '{}' });
+  }
+  updateWorktreeSettings(patch: { autoCleanup?: boolean; maxRetained?: number }): Promise<import('./cockpit.js').WorktreeSettings> {
+    return this.request('/api/v1/cockpit/worktrees/settings', { method: 'PATCH', body: JSON.stringify(patch) });
+  }
+  cockpitWorktrees(projectId?: string): Promise<import('./cockpit.js').WorktreeInventoryResponse> {
+    const query = projectId ? `?projectId=${encodeURIComponent(projectId)}` : '';
+    return this.request(`/api/v1/cockpit/worktrees${query}`);
+  }
+  cleanupCockpitWorktrees(targets: import('./cockpit.js').WorktreeCleanupTarget[], forceDirty = false): Promise<import('./cockpit.js').WorktreeCleanupResult> {
+    return this.request('/api/v1/cockpit/worktrees/cleanup', { method: 'POST', body: JSON.stringify({ targets, forceDirty }) });
   }
   previewDeleteCockpitSession(workItemId: string): Promise<import('./cockpit.js').SessionDeletePreview> {
     return this.request(`/api/v1/cockpit/sessions/${encodeURIComponent(workItemId)}/delete-preview`);
