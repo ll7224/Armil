@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { execFileSync, spawnSync } from 'node:child_process';
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, unlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { randomUUID } from 'node:crypto';
@@ -22,6 +22,15 @@ const git = (cwd, ...args) => execFileSync('git', ['-C', cwd, ...args], { encodi
 async function until(check, label = 'in-place switch') {
   const end = Date.now() + 25_000;
   for (;;) { const value = await check(); if (value) return value; if (Date.now() > end) throw new Error(`Timed out waiting for ${label}`); await new Promise(resolve => setTimeout(resolve, 20)); }
+}
+
+/** 在会话 worktree 里造一次停在冲突上的 rebase：分支与项目主线改同一行（#2BC685 里 agy 留下的就是这种状态） */
+function startConflictingRebase(source, worktree) {
+  writeFileSync(join(worktree, 'README.md'), 'branch side\n'); git(worktree, 'commit', '-am', 'branch side');
+  writeFileSync(join(source, 'README.md'), 'main side\n'); git(source, 'commit', '-am', 'main side');
+  const rebase = spawnSync('git', ['-C', worktree, 'rebase', git(source, 'rev-parse', 'HEAD')], { encoding: 'utf8', env: { ...process.env, GIT_EDITOR: 'true' } });
+  assert.notEqual(rebase.status, 0, 'the rebase stops on a conflict');
+  assert.equal(git(worktree, 'branch', '--show-current'), '', 'HEAD is detached during the rebase');
 }
 
 /** 真实的调度器 + 本机执行器 + HTTP，三家 CLI 都是仓库里的假夹具 */
@@ -156,6 +165,82 @@ test('a queued switch shows up in the session view and can be cancelled before t
   assert.equal(h.stage().attempts, 1, 'a cancelled switch never happens');
   assert.equal(h.store.getWorkItem(h.item.id).requestedAgents.develop, 'claude');
   assert.equal((await h.request(`/stages/${h.stageId}/switch?attempt=1`, undefined, 'DELETE')).body.cancelled, false);
+});
+
+test('a switch is refused up front while the worktree is in the middle of a rebase, and goes through once it is aborted', async t => {
+  const h = await harness(t);
+  await h.settled(1);
+  const { worktree } = h.session();
+  startConflictingRebase(join(h.root, 'source'), worktree);
+  const refused = await h.switchTo({ agentId: 'codex', note: '把 rebase 做完' });
+  assert.equal(refused.status, 409, JSON.stringify(refused.body));
+  assert.match(refused.body.error, /没做完的 git rebase.*git rebase --continue.*git rebase --abort.*再交接/);
+  assert.equal(h.stage().attempts, 1, 'the current agent keeps the session');
+  assert.equal(h.stage().status, 'claimed');
+  assert.equal(h.session().pendingSwitch, undefined);
+  git(worktree, 'rebase', '--abort');
+  assert.equal((await h.switchTo({ agentId: 'codex' })).status, 202);
+  await h.settled(2, 'codex');
+  assert.equal(h.session().branch, `agent-os/${h.item.id}`);
+});
+
+test('a queued switch waits with the reason shown when the round leaves an unfinished rebase, then switches once it is resolved', async t => {
+  const h = await harness(t);
+  await h.settled(1);
+  const { worktree } = h.session();
+  await h.local.sendInput(h.stage(), '慢任务：合入主线', 'admin');
+  const requestId = randomUUID();
+  const queued = await h.request(`/stages/${h.stageId}/switch?attempt=1`, { requestId, agentId: 'codex', note: '接着做' });
+  assert.equal(queued.status, 202, JSON.stringify(queued.body));
+  assert.equal(queued.body.pending, true, 'the slow round is still running');
+  // 这一轮里 Agent 开始了 rebase 并停在冲突上
+  startConflictingRebase(join(h.root, 'source'), worktree);
+  const blocked = await until(() => h.session().pendingSwitch?.blocked, 'switch held back by the rebase');
+  assert.match(blocked, /没做完的 git rebase.*再交接/);
+  const view = h.session(); SessionSchema.parse(view);
+  assert.equal(view.pendingSwitch.requestId, requestId);
+  assert.equal(view.rounds.length, 2);
+  await new Promise(resolve => setTimeout(resolve, 300));
+  assert.equal(h.stage().attempts, 1, 'the old agent is not stopped while the worktree cannot be handed over');
+  assert.equal(h.stage().status, 'claimed');
+  git(worktree, 'rebase', '--abort');
+  await h.settled(2, 'codex');
+  const switched = h.session();
+  assert.deepEqual(switched.rounds.map(round => round.agent?.id), ['claude', 'claude', 'codex']);
+  assert.equal(switched.rounds[2].handoff?.note, '接着做');
+  assert.equal(h.promptOf(2).line.includes('blocked'), false, 'the hold-back reason is not part of the handoff');
+});
+
+test('a switch target that fails before writing its record keeps the conversation visible and can be resumed into the same switch', async t => {
+  const h = await harness(t);
+  await h.settled(1);
+  const first = h.session();
+  assert.equal((await h.switchTo({ agentId: 'codex' })).status, 202);
+  await h.settled(2, 'codex');
+  // Claude 的原会话被登记为开在终端里：交回 Claude 时，目标尝试在写下 local.json 之前就被拒绝
+  const sessions = join(h.root, 'claude-home', 'sessions'); mkdirSync(sessions, { recursive: true });
+  const marker = join(sessions, `${process.pid}.json`);
+  writeFileSync(marker, JSON.stringify({ pid: process.pid, sessionId: first.sessionId, cwd: first.worktree }));
+  assert.equal((await h.switchTo({ agentId: 'claude', note: '交回来' })).status, 202);
+  await until(() => h.stage().attempts === 3 && h.stage().status !== 'claimed', 'switch target failed');
+  assert.equal(existsSync(join(h.config.dataDir, 'control', `${h.stageId}-a3`, 'local.json')), false, 'the target never wrote its record');
+  const failed = h.session(); SessionSchema.parse(failed);
+  assert.equal(failed.worktree, first.worktree, 'not "正在创建 worktree…"');
+  assert.equal(failed.branch, first.branch);
+  assert.deepEqual(failed.rounds.map(round => round.agent?.id), ['claude', 'codex'], 'earlier rounds stay visible');
+  const held = await h.local.resumeState(h.stage());
+  assert.equal(held.available, false);
+  assert.match(held.reason, /终端或其他进程/, 'resume checks the switch target, not "没有本机会话记录"');
+  unlinkSync(marker);
+  assert.deepEqual(await h.local.resumeState(h.stage()), { available: true });
+  const resumed = await h.request(`/work-items/${h.item.id}/resume`, { stageId: h.stageId, attempt: 3 });
+  assert.equal(resumed.status, 200, JSON.stringify(resumed.body));
+  await h.settled(4, 'claude');
+  const back = h.session();
+  assert.equal(back.sessionId, first.sessionId, 'resuming redoes the switch into Claude\'s own session');
+  assert.deepEqual(back.rounds.map(round => round.agent?.id), ['claude', 'codex', 'claude']);
+  assert.equal(back.rounds[2].handoff?.fromAttempt, 2, 'the failed attempt 3 is skipped in the chain');
+  assert.equal(back.rounds[2].handoff?.note, '交回来');
 });
 
 test('a core restart between stopping the old agent and the scheduler switching still completes the switch', async t => {

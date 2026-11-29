@@ -156,6 +156,24 @@ const readJson = <T>(file: string): T | undefined => {
   catch (error) { if ((error as NodeJS.ErrnoException).code === 'ENOENT') return undefined; throw error; }
 };
 const git = (cwd: string, ...args: string[]) => execFileSync('git', ['-C', cwd, ...args], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }).trim();
+/** 检查交接前 worktree 时，跟随循环在一轮结束后最多每隔这么久重新核对一次（等人处理没做完的 git 操作） */
+const SWITCH_WORKTREE_RECHECK_MS = 2_000;
+/**
+ * worktree 里没做完的 git 操作（rebase / merge / cherry-pick / revert / bisect）。
+ * 这些标记都在每个 worktree 自己的 git 目录里；rebase 期间 HEAD 是游离的，`branch --show-current` 为空。
+ * @returns 操作名与收尾办法；没有时为 undefined
+ */
+function unfinishedGitOperation(worktree: string): { name: string; how: string } | undefined {
+  const gitDir = git(worktree, 'rev-parse', '--absolute-git-dir');
+  const has = (name: string) => existsSync(join(gitDir, name));
+  const steps = (op: string) => `完成（git ${op} --continue）或放弃（git ${op} --abort）`;
+  if (has('rebase-merge') || has('rebase-apply')) return { name: 'rebase', how: steps('rebase') };
+  if (has('MERGE_HEAD')) return { name: 'merge', how: steps('merge') };
+  if (has('CHERRY_PICK_HEAD')) return { name: 'cherry-pick', how: steps('cherry-pick') };
+  if (has('REVERT_HEAD')) return { name: 'revert', how: steps('revert') };
+  if (has('BISECT_LOG')) return { name: 'bisect', how: '结束（git bisect reset）' };
+  return undefined;
+}
 function fileVersion(path: string): string | undefined {
   try {
     const stat = statSync(path, { bigint: true });
@@ -369,8 +387,8 @@ interface LocalCockpitSession {
   restart?: { available: boolean; reason?: string; kind?: 'start' | 'switch' };
   hibernated?: { at: string; reason: LocalParkReason; message?: string };
   retireAfterTurn?: boolean;
-  /** 已登记、还没执行的本会话交接：这一轮结束后交给 agentId */
-  pendingSwitch?: { requestId: string; agentId: string; fromAgentId?: string; note?: string; requestedAt: string };
+  /** 已登记、还没执行的本会话交接：这一轮结束后交给 agentId；blocked 为这一轮已结束、但 worktree 状态不允许交接（如 rebase 做到一半）的原因，处理好后自动交接 */
+  pendingSwitch?: { requestId: string; agentId: string; fromAgentId?: string; note?: string; requestedAt: string; blocked?: string };
   approvals: ApprovalView[];
 }
 export interface LocalRoundDiffSummary { attempt: number; round: number; base: string; head: string; tree?: string; files: LocalDiffFile[]; recordedAt: string; error?: string }
@@ -725,13 +743,22 @@ export class LocalStageExecutor implements StageExecutor {
     return this.options.env?.CLAUDE_CONFIG_DIR ?? process.env.CLAUDE_CONFIG_DIR ?? join(homedir(), '.claude');
   }
 
-  private assertWorktree(record: LocalRecord): void {
+  /**
+   * 续接 / 交接前核对 worktree 仍是这次会话的：在配置目录内、是 Git worktree、还在原分支上。
+   * 交接（switch）另要求没有做到一半的 git 操作，否则新 Agent 会在冲突状态里接手；
+   * 续接时 rebase 等操作中 HEAD 游离、分支检查不过，也报出具体操作而不是笼统的「分支已变化」。
+   * @param purpose 'resume' 续接同一个 Agent；'switch' 交给另一个 Agent
+   */
+  private assertWorktree(record: LocalRecord, purpose: 'resume' | 'switch' = 'resume'): void {
     const root = realpathSync(this.options.worktreeDir);
     const worktree = realpathSync(record.worktree);
     const child = relative(root, worktree);
     if (!child || child.startsWith('..') || isAbsolute(child)) throw new Error('续接 worktree 不在配置的本机 worktree 目录内');
     if (git(worktree, 'rev-parse', '--show-toplevel') !== worktree) throw new Error('续接目录不是 Git worktree');
-    if (git(worktree, 'branch', '--show-current') !== record.branch) throw new Error('续接 worktree 当前分支已变化，请人工检查');
+    const onBranch = git(worktree, 'branch', '--show-current') === record.branch;
+    const operation = purpose === 'switch' || !onBranch ? unfinishedGitOperation(worktree) : undefined;
+    if (operation) throw new Error(`worktree 里有没做完的 git ${operation.name}，请先${operation.how}再${purpose === 'switch' ? '交接' : '续接'}`);
+    if (!onBranch) throw new Error('续接 worktree 当前分支已变化，请人工检查');
   }
 
   private async stopRecord(record: LocalRecord, dir: string): Promise<void> {
@@ -785,9 +812,11 @@ export class LocalStageExecutor implements StageExecutor {
     const child = relative(source, root);
     if (!child || (!child.startsWith('..') && !isAbsolute(child))) throw new Error('本机会话 worktree 根目录必须在项目仓库之外');
     const resuming = stage.resumedFrom !== undefined;
-    const previousDir = resuming ? join(this.options.dataDir, 'control', `${stage.id}-a${stage.resumedFrom}`) : undefined;
-    const previousRaw = previousDir ? readJson<LocalRecord>(join(previousDir, 'local.json')) : undefined;
-    const resumePrevious = previousRaw ? { ...previousRaw, engine: previousRaw.engine ?? 'claude-code' } : undefined;
+    // 被续接的那次可能在写下 local.json 之前就失败了（如交接时 worktree 检查不过），它没有启动过任何进程，
+    // 就沿尝试链退回最近一次有记录的尝试接着做，与 sessionChain / resumeState 看到的一致
+    const resumeSource = resuming ? this.latestAttemptRecord(stage, stage.resumedFrom) : undefined;
+    const previousDir = resumeSource?.dir;
+    const resumePrevious = resumeSource?.record;
     // 未建立原生会话时重启（POST /retry）：沿用上一次失败尝试的 worktree、基线与用户修改过的模型/思考强度/权限；
     // 若失败的是本会话交接（目标 Agent 尚未建立原生会话），则沿原交接请求重试，保留交接前的完整对话链。
     const priorRestart = !resuming && stage.attempts > 1 ? this.latestAttemptRecord(stage, stage.attempts - 1)?.record : undefined;
@@ -801,7 +830,7 @@ export class LocalStageExecutor implements StageExecutor {
     }
     const retryingSwitch = Boolean(retrySwitchMeta && retrySwitchSource && retrySwitchRequest);
     const restarting = Boolean(!resuming && !retryingSwitch && priorRestart);
-    const effectiveResumedFrom = resuming ? stage.resumedFrom : retryingSwitch ? retrySwitchMeta!.fromAttempt : undefined;
+    const effectiveResumedFrom = resuming ? resumeSource?.attempt ?? stage.resumedFrom : retryingSwitch ? retrySwitchMeta!.fromAttempt : undefined;
     const previous = resuming ? resumePrevious : retryingSwitch ? retrySwitchSource : priorRestart;
     // 本会话交接：上一次尝试已登记交给这个 Agent。worktree / 分支 / 基线 / 权限沿用上一次；
     // 原生会话改用这个 Agent 自己在尝试链上最近的一次（2A），没有时开新会话。
@@ -822,7 +851,7 @@ export class LocalStageExecutor implements StageExecutor {
     const resumedTranscriptStep = origin?.engine === 'agy' && !switching ? this.transcriptStep({ ...origin, sessionId: previousSessionId }) : undefined;
     const worktree = previous?.worktree ?? join(root, workItem.id);
     const branch = previous?.branch ?? `agent-os/${workItem.id}`;
-    if (previous) this.assertWorktree(previous);
+    if (previous) this.assertWorktree(previous, switching ? 'switch' : 'resume');
     else if (existsSync(worktree)) this.assertWorktree({ engine: agent.engine, worktree, branch, base: '', startedAt: '', controlDir: '' });
     else git(source, 'worktree', 'add', '-b', branch, worktree, workItem.sessionSource?.commit ?? project.baseRef ?? 'HEAD');
     // 续接或重启同一会话时沿用第一次尝试的基线；否则前一轮提交会从总 diff 中消失。
@@ -1184,6 +1213,8 @@ export class LocalStageExecutor implements StageExecutor {
     let syncedAgyCatalogKey = '';
     let syncedAgyCommandsKey = '';
     let lastWakeupCheckedOffset = 0;
+    /** 交接因 worktree 状态暂缓时，上次核对 worktree 的时刻（限频，见 SWITCH_WORKTREE_RECHECK_MS） */
+    let switchWorktreeCheckedAt = 0;
     let lastWakeupCheckedTranscript: string | undefined;
     const readOutput = async () => {
       const size = statSync(logPath).size;
@@ -1467,13 +1498,30 @@ export class LocalStageExecutor implements StageExecutor {
           }
         }
         // 本会话交接：和交出到终端一样等这一轮结束，确认进程退出后才交给调度器换人，避免两个 CLI 同时写 worktree
-        const switchRequest = readJson<SessionSwitch>(join(this.dir(stage), 'switch-request.json'));
+        const switchPath = join(this.dir(stage), 'switch-request.json');
+        const switchFile = readJson<SessionSwitch & { blocked?: string }>(switchPath);
+        const { blocked: switchBlocked, ...switchRequest } = switchFile ?? {} as SessionSwitch & { blocked?: string };
         // switchedAt 只在确认进程退出后写下：停掉进程后、调度器换人前核心重启时，直接按登记的交接换人
-        if (switchRequest && this.record(stage)?.switchedAt) return { output: this.session(stage).rounds.at(-1)?.conclusion ?? '', switchTo: switchRequest };
-        if (switchRequest && !this.record(stage)?.handedOffAt && !this.record(stage)?.acceptedAt) {
+        if (switchFile && this.record(stage)?.switchedAt) return { output: this.session(stage).rounds.at(-1)?.conclusion ?? '', switchTo: switchRequest };
+        if (switchFile && !this.record(stage)?.handedOffAt && !this.record(stage)?.acceptedAt) {
           const view = this.session(stage);
-          const ready = ['question', 'review', 'waiting', 'interrupted'].includes(view.state) && !view.pendingInputs.length
+          let ready = ['question', 'review', 'waiting', 'interrupted'].includes(view.state) && !view.pendingInputs.length
             && !view.approvals.some(approval => approval.status === 'pending');
+          // 停进程前再核对 worktree：这一轮里 Agent 可能开始了 rebase 等操作。核对不过就不交接、保留当前 Agent，
+          // 把原因写进登记让界面显示；人处理好 worktree 后下一次核对通过即照常交接，也可以取消
+          if (ready && switchBlocked && Date.now() - switchWorktreeCheckedAt < SWITCH_WORKTREE_RECHECK_MS) ready = false;
+          if (ready) {
+            switchWorktreeCheckedAt = Date.now();
+            let problem: string | undefined;
+            try { this.assertWorktree(record, 'switch'); }
+            catch (error) { problem = (error as Error).message; }
+            // 取消交接会删掉登记文件，写之前再确认它还是同一条，免得把取消掉的交接写回来
+            if (problem !== switchBlocked && readJson<SessionSwitch>(switchPath)?.requestId === switchRequest.requestId) {
+              writeJson(switchPath, problem ? { ...switchRequest, blocked: problem } : switchRequest);
+              this.sessionCache.delete(stage.id);
+            }
+            if (problem) ready = false;
+          }
           if (ready) {
             await this.stopRecord(record, this.dir(stage));
             this.cleanupAgyHome(this.dir(stage));
@@ -1903,9 +1951,10 @@ export class LocalStageExecutor implements StageExecutor {
         } : {}),
         ...(stage.status === 'claimed' && record?.retireAfterTurn ? { retireAfterTurn: true } : {}),
         ...(() => {
-          const pending = stage.status === 'claimed' && record && !record.switchedAt ? readJson<SessionSwitch>(join(record.controlDir, 'switch-request.json')) : undefined;
+          const pending = stage.status === 'claimed' && record && !record.switchedAt ? readJson<SessionSwitch & { blocked?: string }>(join(record.controlDir, 'switch-request.json')) : undefined;
           return pending ? { pendingSwitch: { requestId: pending.requestId, agentId: pending.agentId, requestedAt: pending.requestedAt,
-            ...(pending.fromAgentId ? { fromAgentId: pending.fromAgentId } : {}), ...(pending.note ? { note: pending.note } : {}) } } : {};
+            ...(pending.fromAgentId ? { fromAgentId: pending.fromAgentId } : {}), ...(pending.note ? { note: pending.note } : {}),
+            ...(pending.blocked ? { blocked: pending.blocked } : {}) } } : {};
         })(),
         permissionMode: coerceStoredPermissionMode(record ? record.permissionMode ?? agyState?.permissionMode ?? initialPermissionMode : initialPermissionMode),
         ...(() => {
@@ -2422,6 +2471,8 @@ export class LocalStageExecutor implements StageExecutor {
     }
     const view = this.session(stage);
     if (view.approvals.some(approval => approval.status === 'pending')) throw new Error('有工具调用在等你审批，请先处理再交接');
+    // 先核对 worktree：等停掉当前 Agent 后才发现接不上，会话就只剩一次失败的尝试（#2BC685）
+    this.assertWorktree(record, 'switch');
     writeJson(path, { ...request, ...(record.agentId ?? stage.agentId ? { fromAgentId: record.agentId ?? stage.agentId } : {}) });
     return { pending: view.state === 'running' || view.pendingInputs.length > 0 };
   }
@@ -2520,7 +2571,8 @@ export class LocalStageExecutor implements StageExecutor {
   }
 
   private resumeViewKey(stage: StageTask): string {
-    const dir = this.dir(stage);
+    // 这次尝试没写下记录时，续接看的是回退到的那次（effectiveAttempt），缓存也要跟着它的文件变化
+    const dir = this.effectiveAttempt(stage)?.dir ?? this.dir(stage);
     return `${stage.attempts}:${stage.status}:${fileVersion(join(dir, 'local.json')) ?? '-'}:${fileVersion(join(dir, 'receipts', 'state.json')) ?? '-'}`;
   }
 
@@ -2535,7 +2587,14 @@ export class LocalStageExecutor implements StageExecutor {
     const { relay, cli } = this.processStates(record, record.controlDir);
     if (relay === 'unknown' || cli === 'unknown') return { result: { available: false, reason: '无法核实旧进程身份；先检查该会话进程，避免双写' } };
     if (relay === 'alive' || cli === 'alive') return { result: { available: false, reason: '旧 relay 或 Agent 进程仍在运行，待核心确认退出后再续接' } };
-    try { this.assertWorktree(record); }
+    // 停在交接上的会话（旧 Agent 已停、目标尝试没能起来）：续接就是重新执行这次交接，
+    // 所以按交接核对 worktree，并核对目标 Agent 要接回的原生会话没有开在别处，免得续接后又在同一处失败
+    const pendingSwitch = record.switchedAt ? readJson<SessionSwitch>(join(record.controlDir, 'switch-request.json')) : undefined;
+    try {
+      this.assertWorktree(record, pendingSwitch ? 'switch' : 'resume');
+      const target = pendingSwitch ? [...chain].reverse().find(item => item.record.agentId === pendingSwitch.agentId)?.record : undefined;
+      if (target) this.assertNativeSessionFree({ ...target, engine: target.engine ?? 'claude-code' });
+    }
     catch (error) { return { result: { available: false, reason: (error as Error).message } }; }
     if (record.engine === 'claude-code') {
       if (!record.sessionId || !this.sessionFileExists(record.sessionId)) return { result: { available: false, reason: 'Claude 会话记录已不存在' } };
@@ -2559,6 +2618,19 @@ export class LocalStageExecutor implements StageExecutor {
       }
     }
     return { result: { available: true } };
+  }
+
+  /** 某次尝试的原生会话（还在的话）没有被终端或其他进程打开；agy 只查进程，数据库占用留给接回时的完整检查 */
+  private assertNativeSessionFree(record: LocalRecord): void {
+    if (record.engine === 'claude-code') {
+      if (record.sessionId && this.sessionFileExists(record.sessionId)) this.assertNoExternalSessionProcess(record);
+    } else if (record.engine === 'codex') {
+      const sessionId = record.sessionId ?? readCodexState(record.controlDir).threadId;
+      if (sessionId && codexSessionFiles(this.codexHome(), sessionId).length) this.assertNoExternalCodexSessionProcess({ ...record, sessionId });
+    } else {
+      const sessionId = record.sessionId ?? this.agyState(record.controlDir)?.sessionId;
+      if (sessionId) this.assertNoExternalAgySessionProcess({ ...record, sessionId }, { skipDbCheck: true });
+    }
   }
 
   private storeResumeViewCache(stage: StageTask, key: string, value: { available: boolean; reason?: string }): void {
@@ -2633,14 +2705,15 @@ export class LocalStageExecutor implements StageExecutor {
     return undefined;
   }
 
-  /** 当前 attempt 的记录；若重启尝试在写入 local.json 前失败（且非续接），一致回退到上一次有效尝试 */
+  /**
+   * 当前 attempt 的记录；若这次尝试在写入 local.json 前失败（重启，或续接 / 交接时 worktree 检查不过），
+   * 一致回退到上一次有效尝试，免得整条会话的历史、worktree 与续接入口都看不到（#2BC685）
+   */
   private effectiveAttempt(stage: StageTask): { attempt: number; dir: string; record: LocalRecord } | undefined {
     if (stage.attempts <= 0) return undefined;
     const current = this.record(stage);
     if (current) return { attempt: stage.attempts, dir: current.controlDir, record: current };
-    if (stage.resumedFrom === undefined && stage.attempts > 1) {
-      return this.latestAttemptRecord(stage, stage.attempts - 1);
-    }
+    if (stage.attempts > 1) return this.latestAttemptRecord(stage, stage.attempts - 1);
     return undefined;
   }
 

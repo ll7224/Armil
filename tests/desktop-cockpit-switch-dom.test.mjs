@@ -124,6 +124,12 @@ test('cockpit composer: handoff entry, menu, strip, Esc, round button states and
   assert.match($('[data-session-switch-strip]').textContent, /这一轮结束后交给 Codex 接着做：请补上测试/);
   assert.match($('[data-session-switch]').textContent, /Claude.*Codex.*这一轮后接手/);
   assert.equal($('[data-session-switch] details'), null, 'no second handoff while one is queued');
+  // 这一轮结束了但 worktree 有没做完的 rebase：写明交接为什么暂缓，仍可取消
+  item.session.pendingSwitch = { ...item.session.pendingSwitch, blocked: 'worktree 里有没做完的 git rebase，请先完成（git rebase --continue）或放弃（git rebase --abort）再交接' };
+  await app.refresh();
+  await until(() => /交接暂缓/.test($('[data-session-switch-strip]').textContent));
+  assert.match($('[data-session-switch-strip]').textContent, /交给 Codex 的交接暂缓：worktree 里有没做完的 git rebase/);
+  assert.ok($('[data-session-switch-strip] [data-session-switch-dequeue]'));
   primary().click();
   await until(() => requests.some(request => request.method === 'DELETE'));
   assert.equal(requests.find(request => request.method === 'DELETE').query, 'attempt=1&requestId=00000000-0000-4000-8000-000000000001');

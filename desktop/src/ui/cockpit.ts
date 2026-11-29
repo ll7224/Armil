@@ -2153,8 +2153,11 @@ export class CockpitApp {
       strip.dataset.stripKey = stripKey;
       strip.hidden = !armed && !queued;
       const disabled = this.busy || !this.online ? ' disabled' : '';
+      // 交接暂缓（worktree 里有没做完的 git 操作）时写明原因：处理好后核心自动交接，也可以取消
       strip.innerHTML = queued
-        ? `<span class="composer-switch-icon" aria-hidden="true">⇄</span><span>这一轮结束后交给 <strong>${esc(this.agentName(queued.agentId))}</strong> 接着做${queued.note ? `：${esc(queued.note)}` : ''}</span><button class="btn-ghost" type="button" data-session-switch-dequeue${disabled}>取消交接</button>`
+        ? `<span class="composer-switch-icon" aria-hidden="true">⇄</span><span>${queued.blocked
+          ? `交给 <strong>${esc(this.agentName(queued.agentId))}</strong> 的交接暂缓：${esc(queued.blocked)}`
+          : `这一轮结束后交给 <strong>${esc(this.agentName(queued.agentId))}</strong> 接着做${queued.note ? `：${esc(queued.note)}` : ''}`}</span><button class="btn-ghost" type="button" data-session-switch-dequeue${disabled}>取消交接</button>`
         : armed
           ? `<span class="composer-switch-icon" aria-hidden="true">⇄</span><span>交给 <strong>${esc(this.agentName(armed))}</strong> 接着做 · ${menu.others.find(entry => entry.agent.id === armed)?.resumesNative ? '接回它原来的会话' : '带上这段对话开新会话'} · 沿用当前权限档位</span><button class="btn-ghost" type="button" data-session-switch-cancel aria-keyshortcuts="Escape" title="取消（Esc）">取消</button>`
           : '';

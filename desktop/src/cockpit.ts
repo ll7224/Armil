@@ -229,8 +229,8 @@ export interface Session {
   restart?: { available: boolean; reason?: string; kind?: 'start' | 'switch' };
   hibernated?: { at: string; reason: 'idle' | 'account_changed' | 'manual'; message?: string };
   retireAfterTurn?: boolean;
-  /** 已登记、等这一轮结束后执行的本会话交接 */
-  pendingSwitch?: { requestId: string; agentId: string; fromAgentId?: string; note?: string; requestedAt: string };
+  /** 已登记、等这一轮结束后执行的本会话交接；blocked 为这一轮已结束、但 worktree 状态不允许交接（如 rebase 做到一半）的原因，处理好后核心自动交接 */
+  pendingSwitch?: { requestId: string; agentId: string; fromAgentId?: string; note?: string; requestedAt: string; blocked?: string };
 }
 export interface CockpitItem { workItem: WorkItem; stage: StageTask; session: Session }
 export interface SessionArchiveResult { workItem: WorkItem; changed: boolean }
