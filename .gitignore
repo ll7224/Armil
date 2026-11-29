@@ -35,3 +35,6 @@ Thumbs.db
 desktop/.impeccable/review/
 desktop/.impeccable/questions/
 .gstack/
+
+# 8. 众测交付材料（提交证据、填写稿、校准结果，只留本机）
+deliverables/crowdtest-*/
