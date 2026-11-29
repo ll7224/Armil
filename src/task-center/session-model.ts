@@ -17,6 +17,7 @@ import {
   type AgyAccountChangeEvent,
   type AgyAuthAdapter,
   type AgyAuthSnapshot,
+  type AgyAuthSource,
 } from './agy-auth.js';
 export { maskEmail };
 
@@ -107,6 +108,9 @@ export const SESSION_MODEL_PATTERN = /^[^\s\x00-\x1f\x7f]{1,160}$/;
 export const SESSION_EFFORT_PATTERN = /^[a-z0-9_-]{1,32}$/i;
 
 const PROBE_TIMEOUT_MS = 12_000;
+/** agy -p /usage、/credits 需启动内嵌 language server 并完成 loadCodeAssist + quota 拉取，实测 10~15s，12s 易在返回前被 SIGTERM 误杀 */
+const AGY_QUOTA_PROBE_TIMEOUT_MS = 30_000;
+const AGY_INTERACTIVE_OAUTH_RE = /authentication required\.?\s*please visit the url to log in|accounts\.google\.com\/o\/oauth2\/auth/i;
 const CATALOG_FILE = 'local-model-catalog.json';
 const DEFAULT_PERIODIC_REFRESH_MS = 12 * 60_000;
 const DEFAULT_WATCH_INTERVAL_MS = 3_000;
@@ -1115,6 +1119,14 @@ function agyBaseBinary(command: string[]): { bin: string; prefixArgs: string[] }
   return { bin, prefixArgs: acpIndex >= 0 ? rest.slice(0, acpIndex) : rest };
 }
 
+function agyProbeChildEnv(env: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
+  return {
+    ...process.env,
+    ...env,
+    AGY_CLI_DISABLE_AUTO_UPDATE: env.AGY_CLI_DISABLE_AUTO_UPDATE ?? '1',
+  };
+}
+
 async function probeAgyModelsCli(command: string[], env: NodeJS.ProcessEnv, timeoutMs: number): Promise<ReturnType<typeof parseAgyModelsOutput> | undefined> {
   const base = agyBaseBinary(command);
   if (!base) return undefined;
@@ -1130,7 +1142,7 @@ async function probeAgyModelsCli(command: string[], env: NodeJS.ProcessEnv, time
     };
     let child: ReturnType<typeof spawn>;
     try {
-      child = spawn(base.bin, [...base.prefixArgs, 'models'], { env: { ...process.env, ...env }, stdio: ['ignore', 'pipe', 'ignore'] });
+      child = spawn(base.bin, [...base.prefixArgs, 'models'], { env: agyProbeChildEnv(env), stdio: ['ignore', 'pipe', 'ignore'] });
     } catch { resolve(undefined); return; }
     const timer = setTimeout(() => finish(undefined), timeoutMs);
     timer.unref?.();
@@ -1168,7 +1180,7 @@ async function probeAgyAcpAuth(
     };
     let child: ReturnType<typeof spawn>;
     try {
-      child = spawn(bin, args, { env: { ...process.env, ...env }, stdio: ['pipe', 'pipe', 'ignore'] });
+      child = spawn(bin, args, { env: agyProbeChildEnv(env), stdio: ['pipe', 'pipe', 'ignore'] });
     } catch { resolve(undefined); return; }
     child.stdin?.on('error', () => {});
     const timer = setTimeout(() => finish(version ? { version } : undefined), timeoutMs);
@@ -1219,6 +1231,7 @@ async function probeAgyPrintCommand(
   return new Promise(resolve => {
     let settled = false;
     let out = '';
+    let errBuf = '';
     const finish = (result?: { exitCode: number | null; stdout: string }) => {
       if (settled) return;
       settled = true;
@@ -1229,14 +1242,20 @@ async function probeAgyPrintCommand(
     let child: ReturnType<typeof spawn>;
     try {
       child = spawn(base.bin, [...base.prefixArgs, '-p', slashCmd, '--output-format', 'json'], {
-        env: { ...process.env, ...env },
-        stdio: ['ignore', 'pipe', 'ignore'],
+        env: agyProbeChildEnv(env),
+        stdio: ['ignore', 'pipe', 'pipe'],
       });
     } catch { resolve(undefined); return; }
     const timer = setTimeout(() => finish(undefined), timeoutMs);
     timer.unref?.();
     child.once('error', () => finish(undefined));
     child.stdout?.on('data', bytes => { out += String(bytes); });
+    child.stderr?.on('data', bytes => {
+      if (errBuf.length < 4096) errBuf += String(bytes);
+      if (AGY_INTERACTIVE_OAUTH_RE.test(errBuf)) {
+        finish(undefined);
+      }
+    });
     child.once('close', code => {
       finish({ exitCode: code, stdout: out });
     });
@@ -1284,18 +1303,26 @@ async function probeAgyStatusAndModels(
   command: string[],
   env: NodeJS.ProcessEnv,
   timeoutMs: number,
-  options?: { dataDir: string; agyAuth: AgyAuthAdapter; agyCredentialIsolation: boolean; preloadedAuth?: AgyAuthSnapshot },
+  options?: {
+    dataDir: string;
+    agyAuth: AgyAuthAdapter;
+    agyCredentialIsolation: boolean;
+    preloadedAuth?: AgyAuthSnapshot;
+    quotaTimeoutMs?: number;
+  },
 ): Promise<CatalogEngineEntry | undefined> {
-  const runProbe = async (probeEnv: NodeJS.ProcessEnv, accountLabel?: string): Promise<CatalogEngineEntry | undefined> => {
+  const quotaTimeoutMs = options?.quotaTimeoutMs ?? timeoutMs;
+  const runProbe = async (probeEnv: NodeJS.ProcessEnv, accountLabel?: string, authSource?: AgyAuthSource): Promise<CatalogEngineEntry | undefined> => {
     const usesApiKey = detectAgyUsesApiKey(command, env);
     const preferredAuthMethod = usesApiKey ? 'gemini-api-key' : 'oauth-personal';
-    // initialize 响应在毫秒级即返回版本号；确认 >= 1.1.11 且无 GEMINI_API_KEY 时立即并行拉起 /usage 与 /credits，避免与 models/authenticate 串行叠加耗时
+    const skipQuotaForAuthError = authSource === 'error';
+    // initialize 响应在毫秒级即返回版本号；确认 >= 1.1.11 且无 GEMINI_API_KEY 且凭据未发生锁屏/读取错误时立即并行拉起 /usage 与 /credits
     let eagerQuotaPromise: Promise<AgyQuotaProbeResult | undefined> | undefined;
     const [models, auth] = await Promise.all([
       probeAgyModelsCli(command, probeEnv, timeoutMs),
       probeAgyAcpAuth(command, probeEnv, timeoutMs, version => {
-        if (!usesApiKey && supportsAgyPrintUsage(version) && !eagerQuotaPromise) {
-          eagerQuotaPromise = probeAgyQuotaCli(command, probeEnv, timeoutMs, true);
+        if (!usesApiKey && !skipQuotaForAuthError && supportsAgyPrintUsage(version) && !eagerQuotaPromise) {
+          eagerQuotaPromise = probeAgyQuotaCli(command, probeEnv, quotaTimeoutMs, true);
         }
       }, preferredAuthMethod),
     ]);
@@ -1303,8 +1330,8 @@ async function probeAgyStatusAndModels(
     let hasApiKey = Boolean(usesApiKey && !auth?.tierName);
     let quotaResult: AgyQuotaProbeResult | undefined;
     const printUsageSupported = supportsAgyPrintUsage(auth?.version);
-    if (!hasApiKey && printUsageSupported) {
-      quotaResult = await (eagerQuotaPromise ?? probeAgyQuotaCli(command, probeEnv, timeoutMs, true));
+    if (!hasApiKey && !skipQuotaForAuthError && printUsageSupported) {
+      quotaResult = await (eagerQuotaPromise ?? probeAgyQuotaCli(command, probeEnv, quotaTimeoutMs, true));
       if (quotaResult?.apiKeyDetected) hasApiKey = true;
     }
     const quota = !hasApiKey && quotaResult?.quota?.windows.length ? quotaResult.quota : undefined;
@@ -1338,7 +1365,7 @@ async function probeAgyStatusAndModels(
       adapter: options.agyAuth,
       enabled: options.agyCredentialIsolation,
       ...(options.preloadedAuth ? { preloadedAuth: options.preloadedAuth } : {}),
-      run: (isolatedEnv, authSnap) => runProbe(isolatedEnv, authSnap.accountLabel),
+      run: (isolatedEnv, authSnap) => runProbe(isolatedEnv, authSnap.accountLabel, authSnap.source),
     });
   }
   return runProbe(env);
@@ -1601,12 +1628,12 @@ export class LocalModelCatalog {
     this.lastAgyQuotaProbeAt = now;
     const task = (async () => {
       try {
-        const timeoutMs = this.options.timeoutMs ?? PROBE_TIMEOUT_MS;
+        const quotaTimeoutMs = this.options.timeoutMs ?? AGY_QUOTA_PROBE_TIMEOUT_MS;
         const env = this.options.env ?? process.env;
         const res = this.options.probeAgyQuota
           ? await Promise.race([
             this.options.probeAgyQuota(),
-            new Promise<undefined>(resolve => setTimeout(() => resolve(undefined), timeoutMs)),
+            new Promise<undefined>(resolve => setTimeout(() => resolve(undefined), quotaTimeoutMs)),
           ])
           : await withAgyIsolatedEnv({
             baseDir: this.dataDir,
@@ -1614,7 +1641,9 @@ export class LocalModelCatalog {
             env,
             adapter: this.agyAuth,
             enabled: this.options.agyCredentialIsolation ?? true,
-            run: isolatedEnv => probeAgyQuotaCli(this.options.agyCommand ?? ['agy', 'acp'], isolatedEnv, timeoutMs, false),
+            run: (isolatedEnv, authSnap) => (authSnap.source === 'error'
+              ? Promise.resolve(undefined)
+              : probeAgyQuotaCli(this.options.agyCommand ?? ['agy', 'acp'], isolatedEnv, quotaTimeoutMs, false)),
           });
         if (this.stopped || !res) return;
         const latest = this.cache.agy;
@@ -1875,6 +1904,7 @@ export class LocalModelCatalog {
               dataDir: this.dataDir,
               agyAuth: this.agyAuth,
               agyCredentialIsolation: this.options.agyCredentialIsolation ?? true,
+              quotaTimeoutMs: this.options.timeoutMs ?? AGY_QUOTA_PROBE_TIMEOUT_MS,
               ...(preloadedAgyAuth ? { preloadedAuth: preloadedAgyAuth } : {}),
             });
           }
@@ -1893,7 +1923,17 @@ export class LocalModelCatalog {
             delete merged.accountLabel;
           }
           if (!entry.quota && entry.quotaState && entry.quotaState !== 'available') {
-            delete merged.quota;
+            const canPreserveTransientAgyQuota = engine === 'agy'
+              && entry.quotaState === 'unavailable'
+              && Boolean(prev?.quota?.windows.length)
+              && prev?.routeKind === merged.routeKind
+              && prev?.accountLabel === merged.accountLabel;
+            if (canPreserveTransientAgyQuota && prev?.quota) {
+              merged.quota = prev.quota;
+              merged.quotaState = 'available';
+            } else {
+              delete merged.quota;
+            }
           }
           delete merged.error;
           this.cache = { ...this.cache, [engine]: merged };

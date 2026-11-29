@@ -26,6 +26,7 @@ import {
   detectAgyUsesApiKey,
   parseStoredTokenIdentity,
   prepareAgyIsolatedHome,
+  withAgyIsolatedEnv,
 } from '../src/task-center/agy-auth.ts';
 
 function fakeJwt(payload) {
@@ -660,14 +661,14 @@ test('transient macOS Keychain lock/error never triggers false-positive eviction
   t.after(() => rmSync(root, { recursive: true, force: true, maxRetries: 3 }));
   let metaState = { kind: 'ok', value: 'mdat=1' };
   let secretState = { kind: 'ok', value: fakeStoredToken({ sub: 'acct-a', email: 'alice@example.com' }) };
-  const queriedMetaServices = [];
+  const queriedMetaEntries = [];
   const adapter = createDefaultAgyAuthAdapter({
     useKeychain: true,
-    readKeychainMetadata: async service => {
-      queriedMetaServices.push(service);
-      return service === 'jetski-cli' ? metaState : { kind: 'not_found' };
+    readKeychainMetadata: async (service, account) => {
+      queriedMetaEntries.push(`${service}/${account}`);
+      return service === 'gemini' && account === 'antigravity' ? metaState : { kind: 'not_found' };
     },
-    readKeychainSecret: async service => (service === 'jetski-cli' ? secretState : { kind: 'not_found' }),
+    readKeychainSecret: async (service, account) => (service === 'gemini' && account === 'antigravity' ? secretState : { kind: 'not_found' }),
   });
 
   const events = [];
@@ -678,9 +679,9 @@ test('transient macOS Keychain lock/error never triggers false-positive eviction
     onAgyAccountChanged: ev => { events.push(ev); },
   });
 
-  // Initial seed establishes baseline and only queries primary service jetski-cli
+  // Initial seed establishes baseline and only queries primary slot gemini/antigravity
   assert.equal(await catalog.checkAgyAccountChange(), false);
-  assert.deepEqual(queriedMetaServices, ['jetski-cli'], 'short-circuits without querying fallback antigravity service');
+  assert.deepEqual(queriedMetaEntries, ['gemini/antigravity'], 'short-circuits without querying fallback Keychain entries');
   assert.equal(catalog.currentAgyAccount().accountLabel, 'a***@example.com');
 
   // Simulate Mac screen lock (Keychain locked / timeout -> error, NOT not_found)
@@ -821,4 +822,81 @@ test('Magpie API-key agy sessions do not bind OAuth accountKey and are not evict
   assert.equal(signaled, 0, 'OAuth account change must not evict API-key sessions');
   assert.equal(store2.getStageTask(stId).status, 'claimed');
 });
+
+test('agy-auth supports agy 1.5+ nested StoredToken, gemini/antigravity Keychain slot, and headless SSH_CONNECTION guard when logged out', async t => {
+  const nestedA1 = JSON.stringify({
+    token: {
+      access_token: 'at-nested-1',
+      token_type: 'Bearer',
+      refresh_token: 'rt-nested-1',
+      expiry: '2026-12-01T00:00:00Z',
+      expires_in: 3599,
+    },
+    auth_method: 'consumer',
+    id_token_email: 'UserOne@Gmail.com',
+    writer_id: 'cli-1',
+  });
+  const nestedA2 = JSON.stringify({
+    token: {
+      access_token: 'at-nested-2',
+      token_type: 'Bearer',
+      refresh_token: 'rt-nested-2',
+      expiry: '2026-12-02T00:00:00Z',
+      expires_in: 3599,
+    },
+    auth_method: 'consumer',
+    id_token_email: 'userone@gmail.com',
+    writer_id: 'cli-2',
+  });
+  const wrapped = `go-keyring-base64:${Buffer.from(nestedA1, 'utf8').toString('base64')}`;
+
+  const parsed1 = parseStoredTokenIdentity(wrapped);
+  const parsed2 = parseStoredTokenIdentity(nestedA2);
+  assert.ok(parsed1?.accountKey?.startsWith('email:'));
+  assert.equal(parsed1?.accountKey, parsed2?.accountKey, 'same id_token_email stays stable across token refresh');
+  assert.equal(parsed1?.accountLabel, 'U***@Gmail.com');
+  assert.equal(parsed1?.normalizedJson, nestedA1);
+  assert.equal(parseStoredTokenIdentity(JSON.stringify({ id_token_email: 'x@y.com', token: {} })), undefined);
+
+  const queriedPairs = [];
+  const adapter = createDefaultAgyAuthAdapter({
+    useKeychain: true,
+    readKeychainMetadata: async (service, account) => {
+      queriedPairs.push(`meta:${service}/${account}`);
+      return service === 'gemini' && account === 'antigravity' ? 'mdat=20261129' : '-';
+    },
+    readKeychainSecret: async (service, account) => {
+      queriedPairs.push(`secret:${service}/${account}`);
+      return service === 'gemini' && account === 'antigravity' ? wrapped : undefined;
+    },
+  });
+
+  const root = mkdtempSync(join(tmpdir(), 'agy-keychain-slot-'));
+  t.after(() => rmSync(root, { recursive: true, force: true, maxRetries: 3 }));
+  const snap = await adapter.readActiveAuth({ env: { HOME: root }, includeRawToken: true });
+  assert.equal(snap.source, 'keychain');
+  assert.equal(snap.origin, 'keychain:gemini/antigravity');
+  assert.equal(snap.accountLabel, 'U***@Gmail.com');
+  assert.equal(snap.rawTokenJson, nestedA1);
+  assert.deepEqual(queriedPairs, ['meta:gemini/antigravity', 'secret:gemini/antigravity'], 'hits gemini/antigravity on first Keychain query without extra spawns');
+
+  // When logged out (source: 'none'), withAgyIsolatedEnv still injects SSH_CONNECTION so probes never open a browser
+  const emptyAdapter = createDefaultAgyAuthAdapter({ useKeychain: false });
+  let seenEnv;
+  let seenAuth;
+  await withAgyIsolatedEnv({
+    baseDir: join(root, 'data'),
+    command: ['agy', 'acp'],
+    env: { HOME: root },
+    adapter: emptyAdapter,
+    enabled: true,
+    run: async (probeEnv, auth) => {
+      seenEnv = probeEnv;
+      seenAuth = auth;
+    },
+  });
+  assert.equal(seenAuth.source, 'none');
+  assert.ok(seenEnv.SSH_CONNECTION, 'logged-out agy probe must still set SSH_CONNECTION to suppress browser OAuth popup');
+});
+
 

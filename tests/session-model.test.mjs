@@ -483,3 +483,100 @@ if (args[0] === 'acp') {
   assert.equal(oldCalls.some(args => args[0] === '-p'), false, 'old agy never calls -p /usage');
   assert.equal(oldCatalog.scheduleAgyQuotaRefresh({ force: true }), undefined, 'old agy skips post-turn quota probe');
 });
+
+test('agy quota probe aborts interactive OAuth stderr immediately and preserves valid same-account quota on transient failure', async t => {
+  const root = mkdtempSync(join(tmpdir(), 'agy-quota-guard-'));
+  t.after(() => rmSync(root, { recursive: true, force: true, maxRetries: 3 }));
+
+  const fakeAgy = join(root, 'fake-agy-guard.cjs');
+  writeFileSync(fakeAgy, `
+const args = process.argv.slice(2);
+const mode = process.env.FAKE_GUARD_MODE || 'ok';
+if (args[0] === 'models') {
+  process.stdout.write('gemini-4-neon-high   Gemini 4 Neon (High)\\n');
+  process.exit(0);
+}
+if (args[0] === 'acp') {
+  let buf = '';
+  process.stdin.on('data', d => {
+    buf += String(d);
+    let nl;
+    while ((nl = buf.indexOf('\\n')) >= 0) {
+      const line = buf.slice(0, nl).trim();
+      buf = buf.slice(nl + 1);
+      if (!line) continue;
+      const msg = JSON.parse(line);
+      if (msg.method === 'initialize') {
+        process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: { protocolVersion: 1, agentInfo: { version: '1.5.20' }, authMethods: [{ id: 'oauth-personal' }] } }) + '\\n');
+      } else if (msg.method === 'authenticate') {
+        process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: { _meta: { antigravity: { tier: { name: 'Google AI Pro' } } } } }) + '\\n');
+      }
+    }
+  });
+  return;
+}
+if (args[0] === '-p' && args[1] === '/usage') {
+  if (mode === 'oauth_hang') {
+    process.stderr.write('Authentication required. Please visit the URL to log in:\\n  https://accounts.google.com/o/oauth2/auth?client_id=test\\n');
+    setTimeout(() => process.exit(1), 60_000);
+    return;
+  }
+  if (mode === 'transient_error') {
+    process.stderr.write('error: Eligibility check failed: EOF\\n');
+    process.exit(1);
+  }
+  process.stdout.write(JSON.stringify({
+    status: 'SUCCESS',
+    command: {
+      name: 'usage',
+      data: {
+        groups: [{
+          name: 'Gemini Models',
+          buckets: [{ id: 'gemini-5h', window: '5h', remaining_fraction: 0.8, reset_time: '2026-12-01T00:00:00Z' }],
+        }],
+      },
+    },
+  }) + '\\n');
+  process.exit(0);
+}
+if (args[0] === '-p' && args[1] === '/credits') {
+  if (mode === 'oauth_hang') {
+    process.stderr.write('Authentication required. Please visit the URL to log in:\\n  https://accounts.google.com/o/oauth2/auth?client_id=test\\n');
+    setTimeout(() => process.exit(1), 60_000);
+    return;
+  }
+  process.stdout.write(JSON.stringify({ status: 'SUCCESS', command: { name: 'credits', data: { remaining_credits: 0 } } }) + '\\n');
+  process.exit(0);
+}
+`);
+
+  const env = { HOME: root, FAKE_GUARD_MODE: 'ok' };
+  const catalog = new LocalModelCatalog(join(root, 'data'), {
+    agyCommand: [process.execPath, fakeAgy, 'acp'],
+    env,
+    timeoutMs: 5_000,
+    periodicRefreshMs: 0,
+    watchIntervalMs: 0,
+  });
+
+  // Initial refresh populates quota
+  await catalog.refresh(['agy']);
+  assert.equal(catalog.engineStatus('agy').quotaState, 'available');
+  assert.equal(catalog.engineStatus('agy').quota?.windows[0].usedPercent, 20);
+
+  // Interactive OAuth prompt on stderr must abort quickly (well below 5s timeout) and preserve previous same-account quota
+  env.FAKE_GUARD_MODE = 'oauth_hang';
+  const t0 = Date.now();
+  await catalog.refresh(['agy']);
+  const elapsed = Date.now() - t0;
+  assert.ok(elapsed < 2_500, `interactive OAuth stderr should abort quickly, took ${elapsed}ms`);
+  assert.equal(catalog.engineStatus('agy').quotaState, 'available', 'transient probe failure preserves same-account quota');
+  assert.equal(catalog.engineStatus('agy').quota?.windows[0].usedPercent, 20);
+
+  // Transient EOF error also preserves same-account quota
+  env.FAKE_GUARD_MODE = 'transient_error';
+  await catalog.refresh(['agy']);
+  assert.equal(catalog.engineStatus('agy').quotaState, 'available');
+  assert.equal(catalog.engineStatus('agy').quota?.windows[0].usedPercent, 20);
+});
+
