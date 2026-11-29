@@ -150,15 +150,22 @@ test('lobby HTML: red goes only to waiting items and decision buttons; results s
   assert.match(top, /data-theme-pick="dark" aria-pressed="true"/);
 });
 
-test('bundled fonts exist and the serif subset covers every serif label', () => {
+test('bundled Geist fonts and OFL licenses exist with CSP-safe local URLs only', () => {
   const css = readFileSync('desktop/src/styles.css', 'utf8');
   const urls = [...css.matchAll(/url\("\.\/(fonts\/[^"]+)"\)/g)].map(match => match[1]);
-  assert.equal(urls.length, 5);
+  assert.deepEqual(urls.sort(), [
+    'fonts/geist-400.woff2',
+    'fonts/geist-500.woff2',
+    'fonts/geist-600.woff2',
+    'fonts/geist-700.woff2',
+    'fonts/geist-mono-400.woff2',
+    'fonts/geist-mono-500.woff2',
+  ]);
   for (const url of urls) assert.ok(existsSync(`desktop/src/${url}`), url);
+  assert.ok(existsSync('desktop/src/fonts/OFL-Geist.txt'), 'OFL-Geist.txt');
+  assert.ok(existsSync('desktop/src/fonts/OFL-GeistMono.txt'), 'OFL-GeistMono.txt');
   assert.ok(!/fonts\.googleapis|fonts\.gstatic/.test(css), 'no external font source (CSP only allows self)');
-  const subset = readFileSync('desktop/src/fonts/serif-text.txt', 'utf8');
-  const missing = [...new Set(SERIF_TEXT)].filter(char => !subset.includes(char));
-  assert.deepEqual(missing, [], '改了衬线文字后运行 pnpm desktop:fonts 重新生成子集');
+  assert.ok(!/Barlow Semi Condensed|Noto Serif SC/.test(css), 'legacy Barlow/Noto Serif declarations should be removed');
 });
 
 test('while you were away: what finished, what now waits for you, failures and escalations, all from the board', () => {

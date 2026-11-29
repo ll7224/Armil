@@ -19,6 +19,24 @@
         ],
         "createdAt": "2026-11-22T16:47:55.476Z",
         "reason": "DESIGN.md: Shapes rule specifies 3px left border on policy-pending and proposal blocks"
+      },
+      {
+        "rule": "overused-font",
+        "value": "Geist",
+        "files": [
+          "desktop/src/styles.css"
+        ],
+        "createdAt": "2026-11-29T15:39:00.000Z",
+        "reason": "user confirmed: desktop/DESIGN.md mandates global Geist font"
+      },
+      {
+        "rule": "overused-font",
+        "value": "Geist Mono",
+        "files": [
+          "desktop/src/styles.css"
+        ],
+        "createdAt": "2026-11-29T15:39:00.000Z",
+        "reason": "user confirmed: desktop/DESIGN.md pairs Geist Mono with global Geist font"
       }
     ]
   }

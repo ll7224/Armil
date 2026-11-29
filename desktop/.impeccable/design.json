@@ -1,82 +1,12 @@
 {
   "schemaVersion": 2,
-  "generatedAt": "2026-11-22T15:51:49.411Z",
-  "title": "Design System: 偃师",
+  "generatedAt": "2026-11-29T15:02:00.000Z",
+  "title": "Design System: 偃师（前端界面设计规范）",
   "extensions": {
     "colorMeta": {
-      "paper": {
+      "canvas": {
         "role": "neutral",
-        "displayName": "图纸",
-        "tonalRamp": [
-          "oklch(from #fafbf9 0.15 c h)",
-          "oklch(from #fafbf9 0.26 c h)",
-          "oklch(from #fafbf9 0.38 c h)",
-          "oklch(from #fafbf9 0.5 c h)",
-          "oklch(from #fafbf9 0.62 c h)",
-          "oklch(from #fafbf9 0.74 c h)",
-          "oklch(from #fafbf9 0.85 c h)",
-          "oklch(from #fafbf9 0.95 c h)"
-        ]
-      },
-      "panel": {
-        "role": "neutral",
-        "displayName": "面板",
-        "tonalRamp": [
-          "oklch(from #f2f4f1 0.15 c h)",
-          "oklch(from #f2f4f1 0.26 c h)",
-          "oklch(from #f2f4f1 0.38 c h)",
-          "oklch(from #f2f4f1 0.5 c h)",
-          "oklch(from #f2f4f1 0.62 c h)",
-          "oklch(from #f2f4f1 0.74 c h)",
-          "oklch(from #f2f4f1 0.85 c h)",
-          "oklch(from #f2f4f1 0.95 c h)"
-        ]
-      },
-      "sunk": {
-        "role": "neutral",
-        "displayName": "凹槽",
-        "tonalRamp": [
-          "oklch(from #e8ece8 0.15 c h)",
-          "oklch(from #e8ece8 0.26 c h)",
-          "oklch(from #e8ece8 0.38 c h)",
-          "oklch(from #e8ece8 0.5 c h)",
-          "oklch(from #e8ece8 0.62 c h)",
-          "oklch(from #e8ece8 0.74 c h)",
-          "oklch(from #e8ece8 0.85 c h)",
-          "oklch(from #e8ece8 0.95 c h)"
-        ]
-      },
-      "grid": {
-        "role": "neutral",
-        "displayName": "网格线",
-        "tonalRamp": [
-          "oklch(from #dfe5e1 0.15 c h)",
-          "oklch(from #dfe5e1 0.26 c h)",
-          "oklch(from #dfe5e1 0.38 c h)",
-          "oklch(from #dfe5e1 0.5 c h)",
-          "oklch(from #dfe5e1 0.62 c h)",
-          "oklch(from #dfe5e1 0.74 c h)",
-          "oklch(from #dfe5e1 0.85 c h)",
-          "oklch(from #dfe5e1 0.95 c h)"
-        ]
-      },
-      "grid-strong": {
-        "role": "neutral",
-        "displayName": "粗网格",
-        "tonalRamp": [
-          "oklch(from #c3ccc6 0.15 c h)",
-          "oklch(from #c3ccc6 0.26 c h)",
-          "oklch(from #c3ccc6 0.38 c h)",
-          "oklch(from #c3ccc6 0.5 c h)",
-          "oklch(from #c3ccc6 0.62 c h)",
-          "oklch(from #c3ccc6 0.74 c h)",
-          "oklch(from #c3ccc6 0.85 c h)",
-          "oklch(from #c3ccc6 0.95 c h)"
-        ]
-      },
-      "field": {
-        "role": "neutral",
-        "displayName": "输入底",
+        "displayName": "主画布",
         "tonalRamp": [
           "oklch(from #ffffff 0.15 c h)",
           "oklch(from #ffffff 0.26 c h)",
@@ -85,54 +15,82 @@
           "oklch(from #ffffff 0.62 c h)",
           "oklch(from #ffffff 0.74 c h)",
           "oklch(from #ffffff 0.85 c h)",
-          "oklch(from #ffffff 0.95 c h)"
+          "oklch(from #ffffff 0.98 c h)"
         ]
       },
-      "ink": {
+      "surface": {
         "role": "neutral",
-        "displayName": "墨",
+        "displayName": "中性浅灰表面",
         "tonalRamp": [
-          "oklch(from #1d2226 0.15 c h)",
-          "oklch(from #1d2226 0.26 c h)",
-          "oklch(from #1d2226 0.38 c h)",
-          "oklch(from #1d2226 0.5 c h)",
-          "oklch(from #1d2226 0.62 c h)",
-          "oklch(from #1d2226 0.74 c h)",
-          "oklch(from #1d2226 0.85 c h)",
-          "oklch(from #1d2226 0.95 c h)"
+          "oklch(from #f5f5f7 0.15 c h)",
+          "oklch(from #f5f5f7 0.26 c h)",
+          "oklch(from #f5f5f7 0.38 c h)",
+          "oklch(from #f5f5f7 0.5 c h)",
+          "oklch(from #f5f5f7 0.62 c h)",
+          "oklch(from #f5f5f7 0.74 c h)",
+          "oklch(from #f5f5f7 0.85 c h)",
+          "oklch(from #f5f5f7 0.96 c h)"
         ]
       },
-      "ink-2": {
+      "surface-hover": {
         "role": "neutral",
-        "displayName": "次墨",
+        "displayName": "轻悬停灰",
         "tonalRamp": [
-          "oklch(from #454e56 0.15 c h)",
-          "oklch(from #454e56 0.26 c h)",
-          "oklch(from #454e56 0.38 c h)",
-          "oklch(from #454e56 0.5 c h)",
-          "oklch(from #454e56 0.62 c h)",
-          "oklch(from #454e56 0.74 c h)",
-          "oklch(from #454e56 0.85 c h)",
-          "oklch(from #454e56 0.95 c h)"
+          "oklch(from #ececef 0.15 c h)",
+          "oklch(from #ececef 0.26 c h)",
+          "oklch(from #ececef 0.38 c h)",
+          "oklch(from #ececef 0.5 c h)",
+          "oklch(from #ececef 0.62 c h)",
+          "oklch(from #ececef 0.74 c h)",
+          "oklch(from #ececef 0.85 c h)",
+          "oklch(from #ececef 0.94 c h)"
         ]
       },
-      "ink-3": {
+      "border": {
         "role": "neutral",
-        "displayName": "说明墨",
+        "displayName": "极细边界线",
         "tonalRamp": [
-          "oklch(from #58616a 0.15 c h)",
-          "oklch(from #58616a 0.26 c h)",
-          "oklch(from #58616a 0.38 c h)",
-          "oklch(from #58616a 0.5 c h)",
-          "oklch(from #58616a 0.62 c h)",
-          "oklch(from #58616a 0.74 c h)",
-          "oklch(from #58616a 0.85 c h)",
-          "oklch(from #58616a 0.95 c h)"
+          "oklch(from #e5e5e7 0.15 c h)",
+          "oklch(from #e5e5e7 0.26 c h)",
+          "oklch(from #e5e5e7 0.38 c h)",
+          "oklch(from #e5e5e7 0.5 c h)",
+          "oklch(from #e5e5e7 0.62 c h)",
+          "oklch(from #e5e5e7 0.74 c h)",
+          "oklch(from #e5e5e7 0.85 c h)",
+          "oklch(from #e5e5e7 0.92 c h)"
         ]
       },
-      "run": {
+      "text-primary": {
+        "role": "neutral",
+        "displayName": "主文字 #181818",
+        "tonalRamp": [
+          "oklch(from #181818 0.15 c h)",
+          "oklch(from #181818 0.26 c h)",
+          "oklch(from #181818 0.38 c h)",
+          "oklch(from #181818 0.5 c h)",
+          "oklch(from #181818 0.62 c h)",
+          "oklch(from #181818 0.74 c h)",
+          "oklch(from #181818 0.85 c h)",
+          "oklch(from #181818 0.95 c h)"
+        ]
+      },
+      "text-secondary": {
+        "role": "neutral",
+        "displayName": "次要文字 #6A6A6A",
+        "tonalRamp": [
+          "oklch(from #6a6a6a 0.15 c h)",
+          "oklch(from #6a6a6a 0.26 c h)",
+          "oklch(from #6a6a6a 0.38 c h)",
+          "oklch(from #6a6a6a 0.5 c h)",
+          "oklch(from #6a6a6a 0.62 c h)",
+          "oklch(from #6a6a6a 0.74 c h)",
+          "oklch(from #6a6a6a 0.85 c h)",
+          "oklch(from #6a6a6a 0.95 c h)"
+        ]
+      },
+      "accent": {
         "role": "primary",
-        "displayName": "信号蓝",
+        "displayName": "单一强调色（10%）",
         "tonalRamp": [
           "oklch(from #1f5fae 0.15 c h)",
           "oklch(from #1f5fae 0.26 c h)",
@@ -144,193 +102,9 @@
           "oklch(from #1f5fae 0.95 c h)"
         ]
       },
-      "on-run": {
+      "accent-dark": {
         "role": "primary",
-        "displayName": "信号蓝上的字",
-        "tonalRamp": [
-          "oklch(from #ffffff 0.15 c h)",
-          "oklch(from #ffffff 0.26 c h)",
-          "oklch(from #ffffff 0.38 c h)",
-          "oklch(from #ffffff 0.5 c h)",
-          "oklch(from #ffffff 0.62 c h)",
-          "oklch(from #ffffff 0.74 c h)",
-          "oklch(from #ffffff 0.85 c h)",
-          "oklch(from #ffffff 0.95 c h)"
-        ]
-      },
-      "run-soft": {
-        "role": "primary",
-        "displayName": "信号蓝淡底"
-      },
-      "stop": {
-        "role": "secondary",
-        "displayName": "等你处理红",
-        "tonalRamp": [
-          "oklch(from #cf2f24 0.15 c h)",
-          "oklch(from #cf2f24 0.26 c h)",
-          "oklch(from #cf2f24 0.38 c h)",
-          "oklch(from #cf2f24 0.5 c h)",
-          "oklch(from #cf2f24 0.62 c h)",
-          "oklch(from #cf2f24 0.74 c h)",
-          "oklch(from #cf2f24 0.85 c h)",
-          "oklch(from #cf2f24 0.95 c h)"
-        ]
-      },
-      "stop-soft": {
-        "role": "secondary",
-        "displayName": "等你处理淡底"
-      },
-      "on-stop": {
-        "role": "secondary",
-        "displayName": "红上的字",
-        "tonalRamp": [
-          "oklch(from #fff7f5 0.15 c h)",
-          "oklch(from #fff7f5 0.26 c h)",
-          "oklch(from #fff7f5 0.38 c h)",
-          "oklch(from #fff7f5 0.5 c h)",
-          "oklch(from #fff7f5 0.62 c h)",
-          "oklch(from #fff7f5 0.74 c h)",
-          "oklch(from #fff7f5 0.85 c h)",
-          "oklch(from #fff7f5 0.95 c h)"
-        ]
-      },
-      "done": {
-        "role": "neutral",
-        "displayName": "已结束灰",
-        "tonalRamp": [
-          "oklch(from #8a9399 0.15 c h)",
-          "oklch(from #8a9399 0.26 c h)",
-          "oklch(from #8a9399 0.38 c h)",
-          "oklch(from #8a9399 0.5 c h)",
-          "oklch(from #8a9399 0.62 c h)",
-          "oklch(from #8a9399 0.74 c h)",
-          "oklch(from #8a9399 0.85 c h)",
-          "oklch(from #8a9399 0.95 c h)"
-        ]
-      },
-      "select": {
-        "role": "neutral",
-        "displayName": "选中底"
-      },
-      "scrim": {
-        "role": "neutral",
-        "displayName": "遮罩"
-      },
-      "paper-night": {
-        "role": "neutral",
-        "displayName": "图纸（夜间）",
-        "tonalRamp": [
-          "oklch(from #111214 0.15 c h)",
-          "oklch(from #111214 0.26 c h)",
-          "oklch(from #111214 0.38 c h)",
-          "oklch(from #111214 0.5 c h)",
-          "oklch(from #111214 0.62 c h)",
-          "oklch(from #111214 0.74 c h)",
-          "oklch(from #111214 0.85 c h)",
-          "oklch(from #111214 0.95 c h)"
-        ]
-      },
-      "panel-night": {
-        "role": "neutral",
-        "displayName": "面板（夜间）",
-        "tonalRamp": [
-          "oklch(from #18191c 0.15 c h)",
-          "oklch(from #18191c 0.26 c h)",
-          "oklch(from #18191c 0.38 c h)",
-          "oklch(from #18191c 0.5 c h)",
-          "oklch(from #18191c 0.62 c h)",
-          "oklch(from #18191c 0.74 c h)",
-          "oklch(from #18191c 0.85 c h)",
-          "oklch(from #18191c 0.95 c h)"
-        ]
-      },
-      "sunk-night": {
-        "role": "neutral",
-        "displayName": "凹槽（夜间）",
-        "tonalRamp": [
-          "oklch(from #222428 0.15 c h)",
-          "oklch(from #222428 0.26 c h)",
-          "oklch(from #222428 0.38 c h)",
-          "oklch(from #222428 0.5 c h)",
-          "oklch(from #222428 0.62 c h)",
-          "oklch(from #222428 0.74 c h)",
-          "oklch(from #222428 0.85 c h)",
-          "oklch(from #222428 0.95 c h)"
-        ]
-      },
-      "grid-night": {
-        "role": "neutral",
-        "displayName": "网格线（夜间）",
-        "tonalRamp": [
-          "oklch(from #24262b 0.15 c h)",
-          "oklch(from #24262b 0.26 c h)",
-          "oklch(from #24262b 0.38 c h)",
-          "oklch(from #24262b 0.5 c h)",
-          "oklch(from #24262b 0.62 c h)",
-          "oklch(from #24262b 0.74 c h)",
-          "oklch(from #24262b 0.85 c h)",
-          "oklch(from #24262b 0.95 c h)"
-        ]
-      },
-      "grid-strong-night": {
-        "role": "neutral",
-        "displayName": "粗网格（夜间）",
-        "tonalRamp": [
-          "oklch(from #32353d 0.15 c h)",
-          "oklch(from #32353d 0.26 c h)",
-          "oklch(from #32353d 0.38 c h)",
-          "oklch(from #32353d 0.5 c h)",
-          "oklch(from #32353d 0.62 c h)",
-          "oklch(from #32353d 0.74 c h)",
-          "oklch(from #32353d 0.85 c h)",
-          "oklch(from #32353d 0.95 c h)"
-        ]
-      },
-      "ink-night": {
-        "role": "neutral",
-        "displayName": "墨（夜间）",
-        "tonalRamp": [
-          "oklch(from #f0f1f3 0.15 c h)",
-          "oklch(from #f0f1f3 0.26 c h)",
-          "oklch(from #f0f1f3 0.38 c h)",
-          "oklch(from #f0f1f3 0.5 c h)",
-          "oklch(from #f0f1f3 0.62 c h)",
-          "oklch(from #f0f1f3 0.74 c h)",
-          "oklch(from #f0f1f3 0.85 c h)",
-          "oklch(from #f0f1f3 0.95 c h)"
-        ]
-      },
-      "ink-2-night": {
-        "role": "neutral",
-        "displayName": "次墨（夜间）",
-        "tonalRamp": [
-          "oklch(from #b4b8c0 0.15 c h)",
-          "oklch(from #b4b8c0 0.26 c h)",
-          "oklch(from #b4b8c0 0.38 c h)",
-          "oklch(from #b4b8c0 0.5 c h)",
-          "oklch(from #b4b8c0 0.62 c h)",
-          "oklch(from #b4b8c0 0.74 c h)",
-          "oklch(from #b4b8c0 0.85 c h)",
-          "oklch(from #b4b8c0 0.95 c h)"
-        ]
-      },
-      "ink-3-night": {
-        "role": "neutral",
-        "displayName": "说明墨（夜间）",
-        "tonalRamp": [
-          "oklch(from #888d97 0.15 c h)",
-          "oklch(from #888d97 0.26 c h)",
-          "oklch(from #888d97 0.38 c h)",
-          "oklch(from #888d97 0.5 c h)",
-          "oklch(from #888d97 0.62 c h)",
-          "oklch(from #888d97 0.74 c h)",
-          "oklch(from #888d97 0.85 c h)",
-          "oklch(from #888d97 0.95 c h)"
-        ]
-      },
-      "run-night": {
-        "role": "primary",
-        "displayName": "信号蓝（夜间）",
+        "displayName": "暗色单一强调色",
         "tonalRamp": [
           "oklch(from #6eb2ff 0.15 c h)",
           "oklch(from #6eb2ff 0.26 c h)",
@@ -341,149 +115,71 @@
           "oklch(from #6eb2ff 0.85 c h)",
           "oklch(from #6eb2ff 0.95 c h)"
         ]
-      },
-      "on-run-night": {
-        "role": "primary",
-        "displayName": "信号蓝上的字（夜间）",
-        "tonalRamp": [
-          "oklch(from #0b1623 0.15 c h)",
-          "oklch(from #0b1623 0.26 c h)",
-          "oklch(from #0b1623 0.38 c h)",
-          "oklch(from #0b1623 0.5 c h)",
-          "oklch(from #0b1623 0.62 c h)",
-          "oklch(from #0b1623 0.74 c h)",
-          "oklch(from #0b1623 0.85 c h)",
-          "oklch(from #0b1623 0.95 c h)"
-        ]
-      },
-      "stop-night": {
-        "role": "secondary",
-        "displayName": "等你处理红（夜间）",
-        "tonalRamp": [
-          "oklch(from #ff7866 0.15 c h)",
-          "oklch(from #ff7866 0.26 c h)",
-          "oklch(from #ff7866 0.38 c h)",
-          "oklch(from #ff7866 0.5 c h)",
-          "oklch(from #ff7866 0.62 c h)",
-          "oklch(from #ff7866 0.74 c h)",
-          "oklch(from #ff7866 0.85 c h)",
-          "oklch(from #ff7866 0.95 c h)"
-        ]
-      },
-      "on-stop-night": {
-        "role": "secondary",
-        "displayName": "红上的字（夜间）",
-        "tonalRamp": [
-          "oklch(from #240905 0.15 c h)",
-          "oklch(from #240905 0.26 c h)",
-          "oklch(from #240905 0.38 c h)",
-          "oklch(from #240905 0.5 c h)",
-          "oklch(from #240905 0.62 c h)",
-          "oklch(from #240905 0.74 c h)",
-          "oklch(from #240905 0.85 c h)",
-          "oklch(from #240905 0.95 c h)"
-        ]
-      },
-      "done-night": {
-        "role": "neutral",
-        "displayName": "已结束灰（夜间）",
-        "tonalRamp": [
-          "oklch(from #7a808a 0.15 c h)",
-          "oklch(from #7a808a 0.26 c h)",
-          "oklch(from #7a808a 0.38 c h)",
-          "oklch(from #7a808a 0.5 c h)",
-          "oklch(from #7a808a 0.62 c h)",
-          "oklch(from #7a808a 0.74 c h)",
-          "oklch(from #7a808a 0.85 c h)",
-          "oklch(from #7a808a 0.95 c h)"
-        ]
       }
     },
     "typographyMeta": {
-      "brand": {
-        "displayName": "品牌",
-        "purpose": "顶栏与连接画面的「偃师」。"
+      "title": {
+        "displayName": "标题（600）",
+        "purpose": "页面与分区主标题，18px 加粗加深（#181818）。"
       },
-      "section": {
-        "displayName": "章节",
-        "purpose": "进度、等你处理、总管、设置。"
+      "title-strong": {
+        "displayName": "强标题（700）",
+        "purpose": "顶级重点标题，18px 字重 700（#181818）。"
       },
-      "stage": {
-        "displayName": "阶段名",
-        "purpose": "进度图与阶段表。"
+      "body-lg": {
+        "displayName": "大号正文（16px / 400）",
+        "purpose": "阅读型正文内容。"
       },
-      "task-title": {
-        "displayName": "任务标题",
-        "purpose": "抽屉页头。"
+      "body-lg-medium": {
+        "displayName": "大号中等正文（16px / 500）",
+        "purpose": "需要轻度强调的正文项。"
       },
       "body": {
-        "displayName": "正文",
-        "purpose": "正文、按钮、对话。"
+        "displayName": "标准正文（14px / 400）",
+        "purpose": "常规列表、表单与次要文本（#181818 / #6A6A6A）。"
       },
-      "note": {
-        "displayName": "说明",
-        "purpose": "标签、图例、时刻。"
-      },
-      "figure": {
-        "displayName": "计数",
-        "purpose": "顶栏计数、最久已等。"
-      },
-      "callsign": {
-        "displayName": "编号",
-        "purpose": "任务呼号。"
+      "body-medium": {
+        "displayName": "中等正文（14px / 500）",
+        "purpose": "按钮标签、导航项与交互控件文字。"
       },
       "code": {
-        "displayName": "代码",
-        "purpose": "命令与路径。"
+        "displayName": "等宽代码（14px / 400）",
+        "purpose": "路径、命令与代码片段。"
       }
     },
     "shadows": [
       {
-        "name": "drawer",
-        "value": "-12px 0 32px rgba(0, 0, 0, 0.16)",
-        "purpose": "右侧抽屉。"
-      },
-      {
-        "name": "palette",
-        "value": "0 30px 60px -20px rgba(0, 0, 0, 0.5)",
-        "purpose": "跳转面板。"
-      },
-      {
-        "name": "decision-dock",
-        "value": "0 -8px 20px -12px rgba(0, 0, 0, 0.25)",
-        "purpose": "贴底的决定区上沿。"
-      },
-      {
-        "name": "segment",
-        "value": "0 1px 2px rgba(0, 0, 0, 0.12)",
-        "purpose": "分段控件选中项（夜间 0.4）。"
+        "name": "popover-border",
+        "value": "0 8px 24px rgba(24, 24, 24, 0.08)",
+        "purpose": "仅限脱离文档流的弹出菜单与模态弹窗的极轻单层边界，禁止用于页面内容卡片。"
       }
     ],
     "motion": [
       {
-        "name": "ease",
-        "value": "cubic-bezier(0.16, 1, 0.3, 1)",
-        "purpose": "抽屉滑出（260ms）与状态过渡（150ms）。"
+        "name": "intent-reveal",
+        "value": "opacity 160ms cubic-bezier(0.16, 1, 0.3, 1)",
+        "purpose": "按意图显示次要控件时的克制淡入。"
       },
       {
-        "name": "fade-others",
-        "value": "opacity 160ms",
-        "purpose": "悬停或聚焦一条任务线时其余淡出。"
+        "name": "menu-open-delay",
+        "value": "100ms",
+        "purpose": "桌面端多级菜单开启延时，防止指针划过时误触发。"
+      },
+      {
+        "name": "menu-close-delay",
+        "value": "200ms",
+        "purpose": "桌面端多级菜单关闭延时，配合安全三角区保持子菜单稳定打开。"
       },
       {
         "name": "reduced-motion",
         "value": "prefers-reduced-motion: reduce",
-        "purpose": "关闭全部动画与过渡。"
+        "purpose": "关闭全部非必要过渡动画。"
       }
     ],
     "breakpoints": [
       {
-        "name": "stack",
-        "value": "1000px"
-      },
-      {
-        "name": "single-column-orders",
-        "value": "700px"
+        "name": "compact",
+        "value": "900px"
       },
       {
         "name": "narrow",
@@ -493,122 +189,132 @@
   },
   "components": [
     {
-      "name": "决定按钮",
+      "name": "单一强调主按钮",
       "kind": "button",
-      "refersTo": "button-decision",
-      "description": "只用于人的决定：合并这 N 个、批准。",
-      "html": "<button class=\"ds-btn-decision\">合并这 2 个</button>",
-      "css": ".ds-btn-decision{--paper:#fafbf9;--panel:#f2f4f1;--sunk:#e8ece8;--grid:#dfe5e1;--grid-strong:#c3ccc6;--ink:#1d2226;--ink-2:#454e56;--ink-3:#58616a;--run:#1f5fae;--stop:#cf2f24;--on-stop:#fff7f5;--done:#8a9399;font-family:-apple-system,BlinkMacSystemFont,'PingFang SC',sans-serif;font-size:13.5px;background:var(--stop);color:var(--on-stop);border:0;border-radius:4px;padding:6px 14px;font-weight:650;letter-spacing:.04em;cursor:pointer;transition:filter .15s}.ds-btn-decision:hover{filter:brightness(.93)}.ds-btn-decision:focus-visible{outline:2px solid var(--run);outline-offset:2px}"
+      "refersTo": "button-primary",
+      "description": "核心主操作，使用全界面唯一的强调色，圆角 8px，1.5 倍留白内边距（12px 24px）。",
+      "html": "<button class=\"ds-btn-primary\">开始会话</button>",
+      "css": ".ds-btn-primary{font-family:'Geist',-apple-system,BlinkMacSystemFont,'PingFang SC',sans-serif;font-size:14px;font-weight:500;line-height:1.5;background:#1f5fae;color:#ffffff;border:0;border-radius:8px;padding:12px 24px;cursor:pointer;transition:opacity .15s}.ds-btn-primary:hover{opacity:.9}.ds-btn-primary:focus-visible{outline:2px solid #1f5fae;outline-offset:2px}"
     },
     {
-      "name": "主按钮",
+      "name": "中性主按钮",
       "kind": "button",
-      "refersTo": "button-ink",
-      "description": "新建、发送、建吧、派发。",
-      "html": "<button class=\"ds-btn-ink\">建吧</button>",
-      "css": ".ds-btn-ink{--paper:#fafbf9;--panel:#f2f4f1;--sunk:#e8ece8;--grid:#dfe5e1;--grid-strong:#c3ccc6;--ink:#1d2226;--ink-2:#454e56;--ink-3:#58616a;--run:#1f5fae;--stop:#cf2f24;--on-stop:#fff7f5;--done:#8a9399;font-family:-apple-system,BlinkMacSystemFont,'PingFang SC',sans-serif;font-size:13.5px;background:var(--ink);color:var(--paper);border:0;border-radius:4px;padding:6px 13.5px;font-weight:600;cursor:pointer}.ds-btn-ink:hover{filter:brightness(1.15)}.ds-btn-ink:focus-visible{outline:2px solid var(--run);outline-offset:2px}"
+      "refersTo": "button-neutral",
+      "description": "90% 中性色体系内的常规提交操作，深炭黑底反白字，圆角 8px。",
+      "html": "<button class=\"ds-btn-neutral\">保存</button>",
+      "css": ".ds-btn-neutral{font-family:'Geist',-apple-system,BlinkMacSystemFont,'PingFang SC',sans-serif;font-size:14px;font-weight:500;line-height:1.5;background:#181818;color:#ffffff;border:0;border-radius:8px;padding:12px 24px;cursor:pointer;transition:opacity .15s}.ds-btn-neutral:hover{opacity:.86}.ds-btn-neutral:focus-visible{outline:2px solid #1f5fae;outline-offset:2px}"
     },
     {
-      "name": "线框按钮",
-      "kind": "button",
-      "refersTo": "button-line",
-      "description": "逐个看、先不、撤销、交给总管。",
-      "html": "<button class=\"ds-btn-line\">逐个看</button>",
-      "css": ".ds-btn-line{--paper:#fafbf9;--panel:#f2f4f1;--sunk:#e8ece8;--grid:#dfe5e1;--grid-strong:#c3ccc6;--ink:#1d2226;--ink-2:#454e56;--ink-3:#58616a;--run:#1f5fae;--stop:#cf2f24;--on-stop:#fff7f5;--done:#8a9399;font-family:-apple-system,BlinkMacSystemFont,'PingFang SC',sans-serif;font-size:13.5px;background:transparent;color:var(--ink-2);border:1px solid var(--grid-strong);border-radius:4px;padding:5px 11px;cursor:pointer}.ds-btn-line:hover{color:var(--ink);border-color:var(--ink-3)}.ds-btn-line:focus-visible{outline:2px solid var(--run);outline-offset:2px}"
+      "name": "按意图显现行项",
+      "kind": "nav",
+      "refersTo": "button-ghost",
+      "description": "无嵌套边框与多余分割线；次要操作默认隐藏，悬停或聚焦该区域时才显示；图标采用 Reicon 18px/1.5px 置入 24x24 透明框。",
+      "html": "<div class=\"ds-row\"><span class=\"ds-row-title\">工作区治理</span><button class=\"ds-row-action\" aria-label=\"更多操作\"><svg width=\"18\" height=\"18\" viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"1.5\" stroke-linecap=\"round\" stroke-linejoin=\"round\"><circle cx=\"5\" cy=\"12\" r=\"1\"/><circle cx=\"12\" cy=\"12\" r=\"1\"/><circle cx=\"19\" cy=\"12\" r=\"1\"/></svg></button></div>",
+      "css": ".ds-row{font-family:'Geist',-apple-system,BlinkMacSystemFont,'PingFang SC',sans-serif;display:flex;align-items:center;justify-content:space-between;gap:16px;padding:12px 16px;border-radius:12px;color:#181818;transition:background .15s}.ds-row:hover,.ds-row:focus-within{background:#f5f5f7}.ds-row-title{font-size:14px;font-weight:500}.ds-row-action{width:24px;height:24px;display:inline-flex;align-items:center;justify-content:center;padding:0;border:0;border-radius:8px;background:transparent;color:#6a6a6a;opacity:0;cursor:pointer;transition:opacity .16s,background .15s,color .15s}.ds-row:hover .ds-row-action,.ds-row:focus-within .ds-row-action{opacity:1}.ds-row-action:hover{background:#ececef;color:#181818}"
     },
     {
       "name": "输入框",
       "kind": "input",
       "refersTo": "input",
-      "description": "白底粗网格描边，聚焦时描边变信号蓝，不加光晕。",
-      "html": "<textarea class=\"ds-input\" rows=\"3\" placeholder=\"对总管说 · 全部项目\"></textarea>",
-      "css": ".ds-input{--paper:#fafbf9;--panel:#f2f4f1;--sunk:#e8ece8;--grid:#dfe5e1;--grid-strong:#c3ccc6;--ink:#1d2226;--ink-2:#454e56;--ink-3:#58616a;--run:#1f5fae;--stop:#cf2f24;--on-stop:#fff7f5;--done:#8a9399;font-family:-apple-system,BlinkMacSystemFont,'PingFang SC',sans-serif;font-size:13.5px;width:280px;background:#fff;color:var(--ink);border:1px solid var(--grid-strong);border-radius:4px;padding:7px 10px;caret-color:var(--run);resize:none}.ds-input:focus{outline:none;border-color:var(--run)}"
+      "description": "纯白底、极细中性边框、12px 圆角、4px 栅格内边距（12px 16px），无外发光。",
+      "html": "<input class=\"ds-input\" type=\"text\" placeholder=\"输入目标\" />",
+      "css": ".ds-input{font-family:'Geist',-apple-system,BlinkMacSystemFont,'PingFang SC',sans-serif;font-size:14px;font-weight:400;width:320px;background:#ffffff;color:#181818;border:1px solid #e5e5e7;border-radius:12px;padding:12px 16px;caret-color:#1f5fae}.ds-input::placeholder{color:#6a6a6a}.ds-input:focus{outline:none;border-color:#1f5fae}"
     },
     {
-      "name": "范围按钮",
-      "kind": "chip",
-      "refersTo": "scope-chip",
-      "description": "项目筛选与总管的范围；选中墨底。",
-      "html": "<div class=\"ds-scope\"><button aria-pressed=\"true\">全部项目</button><button>sandbox-a</button></div>",
-      "css": ".ds-scope{--paper:#fafbf9;--panel:#f2f4f1;--sunk:#e8ece8;--grid:#dfe5e1;--grid-strong:#c3ccc6;--ink:#1d2226;--ink-2:#454e56;--ink-3:#58616a;--run:#1f5fae;--stop:#cf2f24;--on-stop:#fff7f5;--done:#8a9399;display:flex;gap:4px}.ds-scope button{font-family:-apple-system,BlinkMacSystemFont,'PingFang SC',sans-serif;font-size:13.5px;font-size:12px;border:1px solid var(--grid-strong);background:transparent;border-radius:3px;padding:1px 9px;color:var(--ink-2);cursor:pointer}.ds-scope button[aria-pressed=true]{background:var(--ink);color:var(--paper);border-color:var(--ink)}"
-    },
-    {
-      "name": "等你处理的一行",
+      "name": "大圆角弹窗",
       "kind": "custom",
-      "description": "同类合成一行：红点、要做什么与总管建议、编号、最久已等、主操作。",
-      "html": "<article class=\"ds-order\"><i></i><div><b>2 个 PR 可以合并</b><small>总管：两个都只改文档，先合 B34B32</small></div><span class=\"n\">B34B32 FAE1C1</span><span class=\"w n\">3 天 16 时</span><button>合并这 2 个</button></article>",
-      "css": ".ds-order{--paper:#fafbf9;--panel:#f2f4f1;--sunk:#e8ece8;--grid:#dfe5e1;--grid-strong:#c3ccc6;--ink:#1d2226;--ink-2:#454e56;--ink-3:#58616a;--run:#1f5fae;--stop:#cf2f24;--on-stop:#fff7f5;--done:#8a9399;font-family:-apple-system,BlinkMacSystemFont,'PingFang SC',sans-serif;font-size:13.5px;display:grid;grid-template-columns:18px 1fr auto auto auto;gap:6px 13.5px;align-items:center;padding:11px 2px;border-top:2px solid var(--ink);border-bottom:1px solid var(--grid-strong);background:var(--paper);color:var(--ink);width:620px}.ds-order i{width:9px;height:9px;border-radius:50%;background:var(--stop);box-shadow:0 0 0 3px rgba(207,47,36,.09)}.ds-order small{display:block;font-size:12px;color:var(--ink);font-weight:400}.ds-order .n{font-family:'Barlow Semi Condensed','DIN Alternate','Arial Narrow',sans-serif;font-variant-numeric:tabular-nums;font-weight:600;color:var(--ink-2)}.ds-order .w{color:var(--stop);font-size:17px}.ds-order button{background:var(--stop);color:var(--on-stop);border:0;border-radius:4px;padding:6px 14px;font-weight:650;cursor:pointer}"
-    },
-    {
-      "name": "进度图的一条任务线",
-      "kind": "custom",
-      "description": "墨线经过的阶段，叠信号蓝（执行中）与加粗红（等你处理）。",
-      "html": "<svg class=\"ds-graph\" viewBox=\"0 0 320 90\"><text x=\"6\" y=\"28\">研发</text><text x=\"6\" y=\"72\">审批</text><path class=\"line\" d=\"M60 24H140V68H300\"/><path class=\"run\" d=\"M60 24H140\"/><path class=\"stop\" d=\"M180 68H300\"/><line class=\"now\" x1=\"300\" x2=\"300\" y1=\"4\" y2=\"86\"/><circle cx=\"300\" cy=\"68\" r=\"3.5\"/></svg>",
-      "css": ".ds-graph{--paper:#fafbf9;--panel:#f2f4f1;--sunk:#e8ece8;--grid:#dfe5e1;--grid-strong:#c3ccc6;--ink:#1d2226;--ink-2:#454e56;--ink-3:#58616a;--run:#1f5fae;--stop:#cf2f24;--on-stop:#fff7f5;--done:#8a9399;width:320px;background:var(--paper)}.ds-graph text{font-family:'Noto Serif SC','Songti SC',serif;font-size:13.5px;font-weight:600;fill:var(--ink)}.ds-graph path{fill:none;stroke-linecap:round;stroke-linejoin:round}.ds-graph .line{stroke:var(--ink-2);stroke-width:1.8}.ds-graph .run{stroke:var(--run);stroke-width:2.4}.ds-graph .stop{stroke:var(--stop);stroke-width:3.4}.ds-graph .now{stroke:var(--run);stroke-dasharray:3 3}.ds-graph circle{fill:var(--stop)}"
-    },
-    {
-      "name": "提议卡",
-      "kind": "card",
-      "description": "总管要做写动作时的卡片：写明会做什么，建吧 / 先不。",
-      "html": "<section class=\"ds-proposal\"><p class=\"k\">提议 · 发布任务</p><p>在 sandbox-a 发布任务「补一个 HEAD 请求的支持」</p><div><button class=\"go\">建吧</button><button>先不</button></div></section>",
-      "css": ".ds-proposal{--paper:#fafbf9;--panel:#f2f4f1;--sunk:#e8ece8;--grid:#dfe5e1;--grid-strong:#c3ccc6;--ink:#1d2226;--ink-2:#454e56;--ink-3:#58616a;--run:#1f5fae;--stop:#cf2f24;--on-stop:#fff7f5;--done:#8a9399;font-family:-apple-system,BlinkMacSystemFont,'PingFang SC',sans-serif;font-size:13.5px;width:300px;padding:10px 12px;border:1px solid var(--grid-strong);border-left:3px solid var(--ink);border-radius:4px;background:var(--paper);color:var(--ink);display:grid;gap:6px}.ds-proposal p{margin:0}.ds-proposal .k{font-size:12px;color:var(--ink-3)}.ds-proposal div{display:flex;gap:6px}.ds-proposal button{border:1px solid var(--grid-strong);background:transparent;border-radius:4px;padding:5px 11px;color:var(--ink-2);cursor:pointer}.ds-proposal .go{background:var(--ink);color:var(--paper);border:0;font-weight:600}"
+      "refersTo": "dialog",
+      "description": "大弹窗采用 24px 圆角与 36px 放大留白，无嵌套卡片、无副标题与解释文字。",
+      "html": "<section class=\"ds-dialog\"><h2>删除会话</h2><p>本地目录中的代码不会受影响。</p><div class=\"ds-dialog-actions\"><button class=\"ds-cancel\">取消</button><button class=\"ds-confirm\">删除</button></div></section>",
+      "css": ".ds-dialog{font-family:'Geist',-apple-system,BlinkMacSystemFont,'PingFang SC',sans-serif;width:384px;padding:36px;background:#ffffff;border:1px solid #e5e5e7;border-radius:24px;display:grid;gap:24px;box-shadow:0 8px 24px rgba(24,24,24,.08)}.ds-dialog h2{margin:0;font-size:18px;font-weight:600;color:#181818;line-height:1.35}.ds-dialog p{margin:0;font-size:14px;font-weight:400;color:#6a6a6a;line-height:1.6}.ds-dialog-actions{display:flex;justify-content:flex-end;gap:12px}.ds-cancel{font:inherit;font-size:14px;font-weight:500;padding:12px 20px;border:0;border-radius:8px;background:#f5f5f7;color:#181818;cursor:pointer}.ds-confirm{font:inherit;font-size:14px;font-weight:500;padding:12px 24px;border:0;border-radius:8px;background:#1f5fae;color:#ffffff;cursor:pointer}"
     }
   ],
   "narrative": {
-    "northStar": "图纸大厅",
-    "overview": "偃师是一张摊开的图纸：竖轴是阶段（方案 → 研发 → 交付 · CI → 测试 → 审批 → 完成），横轴是时间，每个任务是图上的一条线——竖线是很快通过的阶段，横线是停在某个阶段，返工时线往上走回研发。画法借铁路运行图，说法一律用研发的话（「已等 3 天 18 时」「coder · 研发 已 1 时」），不用「列车」「放行」这类铁路词。\n\n一屏回答「谁在做、卡在哪、等了多久、哪些事等你、今天花了多少」：顶栏计数，左边是进度图和「等你处理」，右边常驻总管——唯一的对话对象。点任何任务都从右侧滑出抽屉，不跳页，Esc 回到大厅。白天是浅灰绿的图纸，夜间是晒图的深蓝；「偃师」的文化意味只落在品牌字和阶段名的衬线上，点到为止。\n\n要避开的：普通 SaaS 后台的卡片网格、花哨装饰与渐变、太沉闷、装饰抢了信息。",
+    "northStar": "苹果官网式极简秩序",
+    "overview": "整体视觉参考苹果官网极简风格：界面绝大部分留给纯白、浅灰与深炭构成的中性空间，只用单一强调色标出核心操作或关键数据。信息层级完全由排版对齐、字重明度对比与充裕的 1.5 倍留白建立，彻底去除大框套小框、嵌套卡片、多余分割线，以及一切标语、副标题、次级标签和解释性描述文字。",
     "keyCharacteristics": [
-      "四种语义色：进行中信号蓝、等你处理红、经过的阶段墨色、已结束淡灰；其余全是图纸与墨。",
-      "红色只给需要人决定的事：红色停留段、等待时长、决定按钮。",
-      "数字、编号、时刻用 Barlow Semi Condensed 等宽数字；品牌、章节与阶段名用 Noto Serif SC；正文系统字体。",
-      "没有卡片：网格线、粗细分隔线与底色深浅就是结构。",
-      "详情全在右侧抽屉；设置是同一张图纸上的另一页。"
+      "90% 黑白灰中性色 + 10% 单一强调色；禁止渐变色、高饱和色、霓虹色与复杂阴影卡片。",
+      "全局使用 Geist 字体；标题 18px 加粗加深（#181818），正文 16px / 14px 变细变浅（#181818 / #6A6A6A）。",
+      "严格 4px 整数倍间距栅格，无任何例外；内边距与外边距放大至常规页面的 1.5 倍，宁可留空也不塞满。",
+      "圆角按组件尺寸与层级在 8px ～ 40px 之间取值（小按钮用小圆角，大弹窗用大圆角）。",
+      "图标统一使用 Reicon 图标库（https://reicon.dev/docs），本体 18px、线宽 1.5px，置入 24px × 24px 透明外框内。",
+      "控件按意图渐进显现，桌面端多级菜单必须具备开启延时、关闭延时与安全三角区。",
+      "一切以浏览器真实视觉渲染结果为准，写完代码必须目检真实画面中的对齐、换行、留白与遮挡。"
     ],
     "rules": [
       {
-        "name": "Red Is A Decision",
-        "body": "红色只给需要人决定的事和对应按钮；失败、错误、警告都用墨色加粗，不用红。",
+        "name": "90/10 Neutral",
+        "body": "90% 面积使用黑、白、灰中性色，10% 面积使用单一强调色标出核心操作或关键数据；严禁引入多套高饱和彩色与装饰色。",
         "section": "colors"
       },
       {
-        "name": "Four Meanings",
-        "body": "线与点只有四种颜色：蓝在执行、红在等你、墨经过、灰已结束。不加第五种状态色。",
+        "name": "No-Gradient & No-Neon",
+        "body": "禁止渐变色、高饱和色、霓虹色和复杂阴影卡片；任何状态反馈都必须在低饱和、平实克制的体系内完成。",
         "section": "colors"
       },
       {
-        "name": "Night Rewrite",
-        "body": "暗色不是反相：换成石墨炭夜中性深色（#111214 / #18191c），信号色提亮（蓝 #6eb2ff、红 #ff7866），其上的字改为深色；正文与说明对比度 ≥ 4.5:1。",
-        "section": "colors"
-      },
-      {
-        "name": "Four Sizes",
-        "body": "字号只用 12 / 13.5 / 17 / 22。",
+        "name": "Geist & Weight-Luminance Contrast",
+        "body": "全局统一使用 Geist 字体；标题固定 18px 并加粗加深（600/700，#181818），正文固定 16px 或 14px 并变细变浅（400/500，#181818 或 #6A6A6A）。",
         "section": "typography"
       },
       {
-        "name": "Bundled Serif",
-        "body": "衬线字只打包用到的字（`lobby.ts` 的 `SERIF_TEXT`）；新增衬线文字后运行 `pnpm desktop:fonts` 重新生成子集。CSP 不允许外部字体源。",
+        "name": "No-Explanatory-Copy",
+        "body": "禁止标语、副标题、次级标签和解释性描述文字；靠排版对齐、字重明度与间距直接建立信息层级，不靠额外说明文字解释界面。",
         "section": "typography"
       },
       {
-        "name": "Flat Desk",
-        "body": "大厅里的东西都贴在图纸上；只有抽屉、跳转面板和决定区浮起来。",
-        "section": "elevation"
+        "name": "4px Grid",
+        "body": "所有间距必须严格取 4px 的整数倍，不留例外。",
+        "section": "layout"
+      },
+      {
+        "name": "1.5x Breathing Room",
+        "body": "组件内边距与外边距按常规页面的 1.5 倍放大；宁可留空也不塞满。",
+        "section": "layout"
+      },
+      {
+        "name": "No-Nested-Boxes",
+        "body": "禁止大框套小框，禁止嵌套卡片与多余分割线；用排版对齐和间距区分内容层级。",
+        "section": "layout"
+      },
+      {
+        "name": "Scaled Radius",
+        "body": "圆角严格按组件尺寸与层级在 8px ～ 40px 之间取值：小按钮用小圆角，大弹窗用大圆角。",
+        "section": "shapes"
+      },
+      {
+        "name": "Reicon 18/1.5/24",
+        "body": "图标统一使用 Reicon（https://reicon.dev/docs）：本体 18px、线宽 1.5px、置入 24px × 24px 透明外框。",
+        "section": "components"
+      },
+      {
+        "name": "Intent-Reveal",
+        "body": "平时隐藏次要操作按钮；仅在鼠标悬停、光标聚焦、滚动靠近或开始操作该区域时显示。",
+        "section": "components"
+      },
+      {
+        "name": "Safe-Triangle Menu",
+        "body": "桌面端多级菜单必须同时实现开启延时、关闭延时与安全三角区（当前鼠标点与子菜单上下边缘端点连成的三角形内保持子菜单打开，暂缓切换途经菜单项）。",
+        "section": "components"
       }
     ],
     "dos": [
-      "Do 红色只用于等你决定的事与决定按钮（stop #cf2f24 / 夜 #ff7866）。",
-      "Do 数字、编号、时刻用 Barlow Semi Condensed 等宽数字（`.n`）。",
-      "Do 详情、表单、对话都在右侧抽屉里打开，Esc 关闭。",
-      "Do 文案用研发的说法：「已等 3 天 18 时」「coder · 研发 已 1 时」「核心 · 合并中」。",
-      "Do 亮暗两套都核对对比度（正文与说明 ≥ 4.5:1），并遵守 `prefers-reduced-motion`。"
+      "Do 整体保持苹果官网极简气质：90% 黑白灰中性色 + 10% 单一强调色，放大留白至常规页面的 1.5 倍。",
+      "Do 全局使用 Geist 字体；标题 18px（600/700，#181818），正文 16px 或 14px（400/500，#181818 / #6A6A6A）。",
+      "Do 所有间距严格取 4px 的整数倍；圆角按组件尺寸与层级在 8px ～ 40px 之间取值。",
+      "Do 使用 Reicon 图标（18px 本体、1.5px 线宽、24px × 24px 透明外框）。",
+      "Do 对次要操作按钮按意图显示；对桌面端多级菜单同时实现开启延时、关闭延时与安全三角区。",
+      "Do 写完前端代码后必须在真实浏览器/WebView 画面中进行视觉验收：检查真实渲染结果中的对齐、换行、留白与遮挡，绝不以代码计算属性值替代目检。",
+      "Do 亮暗模式均核对文字对比度（≥ 4.5:1），遵守 prefers-reduced-motion，且不引入外部 CDN 字体或脚本源（CSP 仅 self）。"
     ],
     "donts": [
-      "Don't 用卡片网格、渐变、玻璃拟态或装饰插图——这不是 SaaS 后台。",
-      "Don't 用铁路说法（「列车」「放行」「车次」）。",
-      "Don't 加第五种状态色，也不要把失败或警告画成红色。",
-      "Don't 引用外部字体或脚本源（CSP 只允许 self）；新的衬线字要重新生成子集。",
-      "Don't 用 `window.confirm` / `alert` / `prompt`（WKWebView 不弹系统对话框）；需要确认时用界面内的两步按钮。"
+      "Don't 大框套小框、嵌套卡片或添加多余的分割线。",
+      "Don't 添加标语、副标题、次级标签或解释性描述文字来解释界面。",
+      "Don't 使用渐变色、高饱和色、霓虹色或复杂阴影卡片。",
+      "Don't 使用非 4px 整数倍的间距，或低于 8px / 高于 40px 的圆角。",
+      "Don't 把次要操作按钮全量常驻平铺在界面上，或在桌面端多级菜单里省掉延时与安全三角区。",
+      "Don't 只看代码或计算样式就宣告完成——必须以浏览器真实视觉渲染结果为准。",
+      "Don't 使用 window.confirm / alert / prompt（WKWebView 不可用）。"
     ]
   }
 }
