@@ -779,6 +779,8 @@ export class LocalStageExecutor implements StageExecutor {
         cache.parsedOffset += split.committedBytes;
         trailing = split.trailing;
       }
+      // 日志没有新行时也要处理新送达的打断：agy 空闲时对 session/cancel 没有任何输出
+      cache.parser.applyEntries?.(entries, acked);
       if (cache.parser.needsFullReparse(entries)) {
         cache = buildFull();
         this.attemptReplayCache.set(key, cache);
@@ -3705,7 +3707,10 @@ export class LocalStageExecutor implements StageExecutor {
     if (record?.engine === 'codex') return codexInterrupt(this.inbox(stage), this.dir(stage), actor);
     if (record?.engine === 'agy') {
       if (!record.sessionId) throw new Error('agy ACP 会话尚未建立');
-      return this.inbox(stage).send(agyCancelLine(record.sessionId), { kind: 'interrupt', actor, method: 'session/cancel' });
+      // agy 没有在跑的 prompt 时（只剩轮次结束后的唤醒）对 session/cancel 不作任何回应；
+      // 记下发出时日志写到了哪里，回放据此把在这之前就已开始的唤醒轮收为已打断
+      const logOffset = (() => { try { return statSync(stageLogPath(this.options.dataDir, stage.id, stage.attempts)).size; } catch { return undefined; } })();
+      return this.inbox(stage).send(agyCancelLine(record.sessionId), { kind: 'interrupt', actor, method: 'session/cancel', ...(logOffset !== undefined ? { logOffset } : {}) });
     }
     return this.inbox(stage).send(claudeInterruptLine, { kind: 'interrupt', actor });
   }

@@ -212,6 +212,8 @@
 
 - 核心重启后，全量放开模式下早已自动允许的工具调用全部重新变成待审批卡片、堆满会话页，还要再允许一遍 → `follow` 从日志开头重放，判断出「已处理」后仍落到 `recordRequest` 分支写下请求文件，而 `AttemptInbox.approvals()` 只认 `kind: 'approval'`、不认 `approval_auto` → 已登记或已回答的请求重放时一律跳过；`approvals()` 把 `approval_auto` 也算作回答（同一请求多次回答取最早的），旧版本写下的请求文件随之显示为已允许（`tests/cockpit-recovery.test.mjs`）。
 
+- agy 账户额度用尽后，驾驶舱一直显示「正在运行」，点停止多少次都停不下来（#2BC685） → 额度用尽时 agy 写一行「⚠ Individual quota reached…」就以 end_turn 结束这一轮；后台命令跑完后补发的工具结束通知让解析器把这一轮当成唤醒重新打开，而唤醒里的模型调用同样撞上额度、只写一行提示，没有状态行，原生 transcript 里也没有这一步，两种收尾办法都用不上。agy 没有在跑的 prompt 时收到 `session/cancel` 只停后台任务、不输出任何东西，核心又只认 agy 回来的 cancelled → 唤醒里出现额度用尽 / `XXX (code 401)` 这类终止告警时立即收尾；核心发 `session/cancel` 时记下当时日志的大小（`logOffset`），回放时把在这之前开始的唤醒轮收为已打断（日志没有新行时由 `applyEntries` 处理）；被打断的一轮收到晚到的工具结束通知只更新步骤，不再重新打开（`tests/cockpit-round-settlement.test.mjs`）。
+
 - 定时网络巡检连续几天输出一模一样的内容（如虚构的 LQ-PC、iPhone 192.168.6.192、写死的 16.57GB 等） → 探针脚本 `scripts/fetch-network-data.ts` 硬编码了静态 mock 字典，且 `SKILL.md` 模板示例被模型原样照抄 → 脚本全面动态读取本机网卡（en0）、TUN隧道、本地代理核心（Clash/Mihomo 127.0.0.1:9090）的实时真实数据与活动连接，并在 Prompt/Skill 明确要求以本机为准、严禁照抄示范模板。
 
 - Docker Worker 里 `git commit` 报 `fatal: not a git repository: /private/var/folders/...` → macOS 的 `/var` 是 `/private/var` 的符号链接，git 在 worktree 的 `.git` 文件里写的是解析后的真实路径，而容器按 `/var/...` 挂载，两边路径对不上 → 挂载进容器的 worktree 与裸镜像一律先 `realpath` 再按真实路径挂载（`src/task-center/git-workspace.ts`）。
