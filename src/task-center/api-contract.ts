@@ -951,8 +951,8 @@ export const SessionSchema = z.object({
     message: z.string().optional(),
   }).optional().describe('agy 会话因空闲或切号已优雅休眠，发送下一条消息时会自动按 sessionId 唤醒'),
   retireAfterTurn: z.boolean().optional().describe('检测到 agy 账号变更，当前轮次结束后将自动回收旧账号常驻进程'),
-  pendingSwitch: z.object({ requestId: z.string(), agentId: z.string(), fromAgentId: z.string().optional(), note: z.string().optional(), requestedAt: z.string() }).optional()
-    .describe('已登记、等这一轮结束后执行的本会话交接'),
+  pendingSwitch: z.object({ requestId: z.string(), agentId: z.string(), fromAgentId: z.string().optional(), note: z.string().optional(), requestedAt: z.string(), blocked: z.string().optional() }).optional()
+    .describe('已登记、等这一轮结束后执行的本会话交接；blocked 为这一轮已结束、但 worktree 状态不允许交接（如 rebase 做到一半）的原因，处理好后自动交接'),
   pendingInputs: z.array(SessionInputSchema), approvals: z.array(StageApprovalSchema),
   rounds: z.array(SessionRoundSchema),
   systemEvents: z.array(SessionSystemEventSchema).optional(),
