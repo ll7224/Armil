@@ -42,8 +42,9 @@ test('sessionStatusDot maps running to green, completed/waiting to blue, errors/
   assert.equal(sessionStatusDot(currentSysErr), 'done');
 });
 test('groupActiveSessionsByProject sorts safely with missing timestamps and preserves primary project bucket', () => {
-  const empty = groupActiveSessionsByProject([], undefined);
-  assert.deepEqual(empty.map(p => [p.id, p.name, p.items.length]), [['agent-os', 'agent-os', 0]]);
+  // 0 项目（LP-04）：不再虚构 agent-os 分组
+  assert.deepEqual(groupActiveSessionsByProject([], undefined), []);
+  assert.deepEqual(groupActiveSessionsByProject([], []), []);
   const a = { ...item('a', 'review', 10), workItem: { id: 'a', title: 'a', projectId: 'agent-os', updatedAt: 'not-a-date' }, stage: { status: 'claimed', updatedAt: '' } };
   const b = { ...item('b', 'running', 20), workItem: { id: 'b', title: 'b', projectId: 'agent-os', updatedAt: at(20) }, stage: { status: 'claimed', updatedAt: at(20) } };
   const c = { ...item('c', 'review', 30), workItem: { id: 'c', title: 'c', projectId: 'other', updatedAt: at(30) }, stage: { status: 'claimed', updatedAt: at(30) } };

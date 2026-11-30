@@ -449,7 +449,7 @@ test('cockpit DOM: right-click context menu archive, running archive confirmatio
   const activeNav = document.querySelector('.cockpit-nav-active');
   assert.equal(activeNav.querySelector('h2'), null, 'active sidebar hides 等我 / 运行中 group headers');
   assert.equal(activeNav.querySelector('.cockpit-projects-label > span')?.textContent, 'Projects');
-  assert.ok(activeNav.querySelector('.cockpit-projects-label [data-manage-projects]'), 'the label offers 管理 to add projects');
+  assert.ok(activeNav.querySelector('.cockpit-projects-label [data-add-project]'), 'the label offers a persistent + to add local projects');
   const projectGroup = activeNav.querySelector('[data-project-group="p"]');
   assert.ok(projectGroup, 'renders project folder group for the active project');
   assert.equal(projectGroup.open, true, 'project folder is expanded by default');

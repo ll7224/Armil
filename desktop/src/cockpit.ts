@@ -245,13 +245,64 @@ export interface SessionWorkspace {
 export interface CockpitProject {
   id: string;
   name: string;
+  /** 本机项目目录（绝对路径）；旧核心不给 */
+  workspaceDir?: string;
+  /** 目录当前是否还在磁盘上；false 时侧栏标出「目录不存在」并停用新建 */
+  pathExists?: boolean;
   isGitRepo?: boolean;
+  /** Git 仓库顶层目录；Monorepo 子目录项目与 workspaceDir 不同 */
+  gitRoot?: string;
+  /** 项目相对 Git 仓库根的子目录（POSIX） */
+  relativeSubdir?: string;
   currentBranch?: string;
   headSha?: string;
   branches?: string[];
+  /** 从本地 .git 只读探测并脱敏的远端标识（如 github.com/owner/repo），只作展示 */
+  remoteLabel?: string;
+  /** 来源：驾驶舱热添加（cockpit）或静态配置（config） */
+  origin?: 'cockpit' | 'config';
+  /** 名称是用户自定义的别名 */
+  customName?: boolean;
+  worktree?: { setupCommand?: string; cleanupCommand?: string };
   activeLocalCount?: number;
   worktreeCount?: number;
   legacyCleanupCount?: number;
+}
+/** `POST /api/v1/cockpit/projects` 的逐项结果 */
+export interface CockpitProjectAddResult {
+  path: string;
+  status: 'added' | 'restored' | 'existing' | 'rejected';
+  project?: CockpitProject;
+  error?: string;
+}
+export interface CockpitProjectsAddResponse { results: CockpitProjectAddResult[]; projects: CockpitProject[] }
+/** `POST /api/v1/cockpit/projects/inspect`：路径预检与只读 Git 概要（路径输入弹层用） */
+export interface CockpitProjectInspectResult {
+  resolvedPath?: string;
+  exists: boolean;
+  isDirectory: boolean;
+  suggestedName?: string;
+  alreadyAdded: boolean;
+  existingProjectId: string | null;
+  hiddenProjectId: string | null;
+  rejectedReason: string | null;
+  git?: { isGitRepo: boolean; gitRoot?: string; relativeSubdir?: string; currentBranch?: string; remoteLabel?: string };
+}
+export interface CockpitProjectPatch {
+  name?: string | null;
+  workspaceDir?: string;
+  worktree?: { setupCommand?: string | null; cleanupCommand?: string | null };
+}
+export interface CockpitProjectRemoveResponse {
+  removed: boolean;
+  projectId: string;
+  blocked?: boolean;
+  reason?: 'active_sessions' | 'external_worktree';
+  requiresConfirmation?: boolean;
+  activeSessions?: Array<{ workItemId: string; title: string; status: string }>;
+  dirtyWorktrees?: Array<{ workItemId: string; title: string; worktree: string; changeKind: 'dirty' | 'unmerged' | 'clean' | 'merged'; dirtyFiles: number; unmergedCommits: number; externalProcess: boolean }>;
+  unloadedWorktrees?: number;
+  projects?: CockpitProject[];
 }
 export interface Session {
   stageId: string; attempt: number; state: SessionState; rounds: SessionRound[]; systemEvents?: SessionSystemEvent[]; pendingInputs: SessionInput[];
@@ -726,27 +777,103 @@ export function groupActiveSessionsByProject(
   projects?: { id: string; name: string } | readonly { id: string; name: string }[],
 ): Array<{ id: string; name: string; items: CockpitItem[] }> {
   const list = Array.isArray(projects) ? projects as readonly { id: string; name: string }[] : projects ? [projects as { id: string; name: string }] : [];
-  const primary = {
-    id: list[0]?.id || 'agent-os',
-    name: list[0]?.name || list[0]?.id || 'agent-os',
-  };
   const active = items
     .filter(item => !isArchivedSession(item))
     .sort((a, b) =>
       safeTimestamp(b.stage.updatedAt || b.workItem.updatedAt) - safeTimestamp(a.stage.updatedAt || a.workItem.updatedAt)
       || safeTimestamp(b.workItem.updatedAt) - safeTimestamp(a.workItem.updatedAt)
       || a.workItem.id.localeCompare(b.workItem.id));
-  const byProject = new Map<string, { id: string; name: string; items: CockpitItem[] }>([
-    [primary.id, { ...primary, items: [] }],
-    ...list.slice(1).map(project => [project.id, { id: project.id, name: project.name || project.id, items: [] as CockpitItem[] }] as const),
-  ]);
+  // 0 项目（全新核心）时不再虚构默认分组；会话所属项目不在列表里时才追加
+  const byProject = new Map<string, { id: string; name: string; items: CockpitItem[] }>(
+    list.map(project => [project.id, { id: project.id, name: project.name || project.id, items: [] as CockpitItem[] }] as const),
+  );
+  const fallbackId = list[0]?.id || 'agent-os';
   for (const item of active) {
-    const pid = item.workItem.projectId || primary.id;
-    const bucket = byProject.get(pid) ?? { id: pid, name: pid === primary.id ? primary.name : pid, items: [] };
+    const pid = item.workItem.projectId || fallbackId;
+    const bucket = byProject.get(pid) ?? { id: pid, name: pid, items: [] };
     bucket.items.push(item);
     byProject.set(pid, bucket);
   }
   return [...byProject.values()];
+}
+/** 路径按 `/` 拆段（忽略空段与末尾斜杠）；Windows 反斜杠一并当分隔符 */
+function pathSegments(path: string | undefined): string[] {
+  return (path ?? '').split(/[\\/]+/).filter(Boolean);
+}
+/**
+ * 侧栏显示名：同名（不区分大小写）的项目按最少的父目录段消歧，如 `~/work/web` 与 `~/personal/web` 显示为
+ * `web · work` 与 `web · personal`；不撞名的（含自定义别名）照原名显示。父目录段用尽仍分不开时退回项目 id。
+ * @returns 项目 id → 显示名
+ */
+export function disambiguateProjectNames(projects: readonly Pick<CockpitProject, 'id' | 'name' | 'workspaceDir'>[]): Map<string, string> {
+  const labels = new Map<string, string>();
+  const byName = new Map<string, Array<Pick<CockpitProject, 'id' | 'name' | 'workspaceDir'>>>();
+  for (const project of projects) {
+    const key = (project.name || project.id).trim().toLocaleLowerCase();
+    byName.set(key, [...(byName.get(key) ?? []), project]);
+  }
+  for (const group of byName.values()) {
+    if (group.length === 1) { labels.set(group[0].id, group[0].name || group[0].id); continue; }
+    // 每个项目的父目录段（自近而远）
+    const parents = group.map(project => pathSegments(project.workspaceDir).slice(0, -1).reverse());
+    const maxDepth = Math.max(0, ...parents.map(list => list.length));
+    let chosen: string[] | undefined;
+    for (let depth = 1; depth <= maxDepth; depth++) {
+      const suffixes = parents.map(list => list.slice(0, depth).reverse().join('/'));
+      if (suffixes.every(suffix => suffix) && new Set(suffixes).size === suffixes.length) { chosen = suffixes; break; }
+    }
+    group.forEach((project, index) => {
+      const base = project.name || project.id;
+      labels.set(project.id, `${base} · ${chosen ? chosen[index] : project.id}`);
+    });
+  }
+  return labels;
+}
+/**
+ * 拖拽重排：把 fromId 移到 toId 的前面或后面，返回新的 id 顺序；任一 id 不在列表或位置不变时原样返回。
+ */
+export function reorderProjectIds(ids: readonly string[], fromId: string, toId: string, placement: 'before' | 'after'): string[] {
+  if (fromId === toId || !ids.includes(fromId) || !ids.includes(toId)) return [...ids];
+  const rest = ids.filter(id => id !== fromId);
+  const at = rest.indexOf(toId) + (placement === 'after' ? 1 : 0);
+  return [...rest.slice(0, at), fromId, ...rest.slice(at)];
+}
+/** 项目行的悬停提示：完整路径 + Git 分支 / 脱敏 remote（或「非 Git 目录」）；目录不在时写明 */
+export function projectRowTooltip(project: CockpitProject, label = project.name): string {
+  const lines = [label];
+  if (project.workspaceDir) lines.push(project.workspaceDir);
+  if (project.pathExists === false) {
+    lines.push('目录不存在：可能已被移动或删除');
+    return lines.join('\n');
+  }
+  if (project.isGitRepo === false) lines.push('非 Git 目录 · 只能在本地目录运行');
+  else if (project.isGitRepo) {
+    const branch = project.currentBranch ? `分支 ${project.currentBranch}` : project.headSha ? `分离 HEAD ${project.headSha.slice(0, 7)}` : '';
+    const parts = [branch, project.remoteLabel].filter(Boolean);
+    if (parts.length) lines.push(parts.join(' · '));
+    if (project.relativeSubdir) lines.push(`仓库子目录 ${project.relativeSubdir}`);
+  }
+  return lines.join('\n');
+}
+/**
+ * 一次添加的结论：要切到哪个项目、展开哪个已有项目，以及要写在侧栏的提示。
+ * 新加 / 恢复的取第一个作为新建页的目标；只有已在列表里的则展开并提示；拒绝的逐个说明原因。
+ */
+export function summarizeProjectAdd(results: readonly CockpitProjectAddResult[]): { focusProjectId?: string; existingProjectId?: string; notice?: { text: string; tone: 'info' | 'error' } } {
+  const fresh = results.filter(result => (result.status === 'added' || result.status === 'restored') && result.project);
+  const existing = results.filter(result => result.status === 'existing' && result.project);
+  const rejected = results.filter(result => result.status === 'rejected');
+  const nameOf = (result: CockpitProjectAddResult) => result.project?.name ?? pathSegments(result.path).at(-1) ?? result.path;
+  const parts: string[] = [];
+  if (fresh.length > 1) parts.push(`已添加 ${fresh.length} 个项目`);
+  if (fresh.some(result => result.status === 'restored')) parts.push(`已恢复 ${fresh.filter(result => result.status === 'restored').map(nameOf).join('、')} 的历史会话`);
+  if (existing.length) parts.push(`${existing.map(nameOf).join('、')} 已在列表中`);
+  if (rejected.length) parts.push(`没有添加 ${rejected.map(result => `${pathSegments(result.path).at(-1) ?? result.path}（${result.error ?? '目录无效'}）`).join('、')}`);
+  return {
+    ...(fresh[0]?.project ? { focusProjectId: fresh[0].project.id } : {}),
+    ...(!fresh.length && existing[0]?.project ? { existingProjectId: existing[0].project.id } : {}),
+    ...(parts.length ? { notice: { text: parts.join('；'), tone: rejected.length ? 'error' as const : 'info' as const } } : {}),
+  };
 }
 export function sessionLabel(item: CockpitItem): string {
   if (item.session.state === 'accepted') return '已验收';

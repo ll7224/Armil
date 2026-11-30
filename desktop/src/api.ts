@@ -257,6 +257,26 @@ export class CoreClient {
   cleanupCockpitWorktrees(targets: import('./cockpit.js').WorktreeCleanupTarget[], forceDirty = false): Promise<import('./cockpit.js').WorktreeCleanupResult> {
     return this.request('/api/v1/cockpit/worktrees/cleanup', { method: 'POST', body: JSON.stringify({ targets, forceDirty }) });
   }
+  /** 把本机文件夹加为驾驶舱项目（可一次多个；核心 realpath 去重，曾移除的同路径无损恢复），免重启核心 */
+  addCockpitProjects(paths: string[]): Promise<import('./cockpit.js').CockpitProjectsAddResponse> {
+    return this.request('/api/v1/cockpit/projects', { method: 'POST', body: JSON.stringify({ paths }) });
+  }
+  /** 预检核心所在机器上的目录（远端核心 / 浏览器模式的路径输入弹层用），只读 */
+  inspectCockpitProjectPath(path: string, signal?: AbortSignal): Promise<import('./cockpit.js').CockpitProjectInspectResult> {
+    return this.request('/api/v1/cockpit/projects/inspect', { method: 'POST', body: JSON.stringify({ path }), signal });
+  }
+  /** 改别名、Worktree 钩子或重新定位目录 */
+  updateCockpitProject(projectId: string, patch: import('./cockpit.js').CockpitProjectPatch): Promise<{ project: import('./cockpit.js').CockpitProject; projects: import('./cockpit.js').CockpitProject[] }> {
+    return this.request(`/api/v1/cockpit/projects/${encodeURIComponent(projectId)}`, { method: 'PATCH', body: JSON.stringify(patch) });
+  }
+  /** 持久化侧栏的项目顺序 */
+  reorderCockpitProjects(projectIds: string[]): Promise<{ projects: import('./cockpit.js').CockpitProject[] }> {
+    return this.request('/api/v1/cockpit/projects/order', { method: 'PUT', body: JSON.stringify({ projectIds }) });
+  }
+  /** 从侧栏移除项目（不删源码）；dryRun 只做安全预检 */
+  removeCockpitProject(projectId: string, options: { dryRun?: boolean; worktreeAction?: 'unload' | 'keep' } = {}): Promise<import('./cockpit.js').CockpitProjectRemoveResponse> {
+    return this.request(`/api/v1/cockpit/projects/${encodeURIComponent(projectId)}/remove`, { method: 'POST', body: JSON.stringify(options) });
+  }
   previewDeleteCockpitSession(workItemId: string): Promise<import('./cockpit.js').SessionDeletePreview> {
     return this.request(`/api/v1/cockpit/sessions/${encodeURIComponent(workItemId)}/delete-preview`);
   }

@@ -188,9 +188,15 @@ function agentFields(existing: SetupAgent | undefined, data: SetupSnapshot, draf
     <fieldset class="setup-scope"><legend>参与项目</legend><label class="setup-check"><input type="checkbox" name="allProjects"${checked(!existing?.projects)}> 按连接允许的全部项目</label><div class="setup-project-options">${projects}</div></fieldset>`;
 }
 
-/** 项目列表的副标题：仓库，GitLab 项目附令牌剩余天数（按接入页填写的到期日，D23） */
+/**
+ * 项目列表的副标题：仓库，GitLab 项目附令牌剩余天数（按接入页填写的到期日，D23）。
+ * 没配线上仓库但有本机目录的（驾驶舱添加的本地项目）写「本机项目 · 探测到的远端或路径」，不误报缺仓库（LP-05）。
+ */
 export function projectSummary(p: SetupProject, now = Date.now()): string {
-  if (!p.repository) return '尚未配置仓库';
+  if (!p.repository) {
+    if (p.workspaceDir || p.detectedRemote) return `本机项目 · ${p.detectedRemote || p.workspaceDir}`;
+    return '尚未配置仓库';
+  }
   const name = `${p.repository.owner}/${p.repository.repo}`;
   if (p.repository.platform !== 'gitlab') return name;
   const expiresAt = p.repository.tokenExpiresAt;
@@ -214,7 +220,10 @@ function projectFields(p?: SetupProject): string {
   const repo = repositoryUrl(p?.repository ?? null);
   const gitlab = p?.repository?.platform === 'gitlab' ? p.repository : undefined;
   const tokenState = p?.gitlabTokenConfigured ? `已配置（${p.gitlabTokenSource === 'managed' ? '偃师保存' : `环境变量 ${gitlab?.tokenEnv ?? ''}`}），留空则沿用` : '尚未配置';
-  return `<p class="setup-lead">接入已有仓库；模型用量按项目统计，不设费用上限。</p>
+  const cockpitNote = p?.origin === 'cockpit'
+    ? `<p class="setup-note" data-setup-cockpit-origin>这是在驾驶舱添加的本机项目${p.detectedRemote ? `（本地仓库远端 ${esc(p.detectedRemote)}）` : ''}。驾驶舱里使用不需要填仓库；要用 PR、CI、Issue 收录等自动化时再补仓库地址。</p>`
+    : '';
+  return `<p class="setup-lead">接入已有仓库；模型用量按项目统计，不设费用上限。</p>${cockpitNote}
     ${field('项目 ID', text('id', p?.id, `required pattern="[a-z0-9][a-z0-9-]*" ${p ? 'readonly' : ''} placeholder="如 my-project"`))}
     ${field('名称', text('name', p?.name, 'required placeholder="项目名称"'))}
     ${field('仓库地址', text('repositoryUrl', repo, 'type="url" placeholder="https://github.com/owner/repo 或 https://gitlab.com/group/project"'), '可留空；交付需要仓库。github.com 为 GitHub（用 GitHub App），其他主机按 GitLab 处理（用项目访问令牌，可以带子组）。')}
