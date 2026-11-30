@@ -273,7 +273,8 @@ export type TaskEvent =
   | { seq: number; type: 'work_item.instruction'; payload: { instruction: WorkItemInstruction } }
   | { seq: number; type: 'work_item.relation'; payload: { relation: WorkItemRelation } }
   | { seq: number; type: 'policy_action.updated'; payload: { action: PolicyAction } }
-  | { seq: number; type: 'intervention.recorded'; payload: { intervention: { id: number; workItemId: string; category: string; subtype: string } } };
+  | { seq: number; type: 'intervention.recorded'; payload: { intervention: { id: number; workItemId: string; category: string; subtype: string } } }
+  | { seq: number; type: 'cockpit.projects.updated'; createdAt?: string; payload: { action: 'added' | 'restored' | 'updated' | 'reordered' | 'removed'; projectIds: string[] } };
 
 /** 工作项讨论区的一条消息 */
 export interface DiscussionMessage {
@@ -398,6 +399,8 @@ export interface SetupAgent { id: string; role: string; capabilities: string[]; 
 /** workspaceDir 为空字符串表示项目由核心自动克隆仓库 */
 export interface SetupProject {
   id: string; name: string; workspaceDir: string; issuesEnabled: boolean;
+  origin?: 'cockpit' | 'config';
+  detectedRemote?: string;
   /** 仓库；GitLab 项目带实例与令牌配置（D23），令牌本身不回显 */
   repository: { owner: string; repo: string; baseBranch: string; platform?: 'github' | 'gitlab'; host?: string; tokenEnv?: string; apiBaseUrl?: string; caFile?: string; tokenExpiresAt?: string } | null;
   worktree?: { setupCommand?: string; cleanupCommand?: string };

@@ -69,7 +69,7 @@ test('LocalWorktreeManager: real Git, non-Git, unborn repo, Detached HEAD, custo
 
   // 1. 项目 Git 探测：非 Git、unborn、多分支 Git（自动过滤非当前 agent-os/* 噪音分支）
   assert.equal(mgr.isGitRepository(nonGitDir), false);
-  assert.deepEqual(mgr.inspectProjectGit(nonGitDir), { isGitRepo: false, branches: [] });
+  assert.deepEqual(mgr.inspectProjectGit(nonGitDir), { pathExists: true, isGitRepo: false, branches: [] });
 
   const unbornInfo = mgr.inspectProjectGit(unbornDir);
   assert.equal(unbornInfo.isGitRepo, true);

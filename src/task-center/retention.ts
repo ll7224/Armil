@@ -33,7 +33,7 @@ export interface RetentionOptions {
   workspaces: GitWorkspaces;
   /** 代码平台；不可用时为原因字符串，关闭 PR 与删除分支会记录错误并在下一轮重试 */
   codeHost: CodeHost | string;
-  projects: ProjectConfig[];
+  projects: ProjectConfig[] | (() => readonly ProjectConfig[]);
   retention: TaskCenterConfig['retention'];
   dataDir: string;
   /** 本机驾驶舱托管 Worktree 的 LRU 上限淘汰与 refs/agent-os/* 分级清理（WT-04） */
@@ -83,6 +83,10 @@ export class RetentionService {
 
   constructor(private readonly options: RetentionOptions) {
     this.now = options.now ?? Date.now;
+  }
+
+  private currentProjects(): ProjectConfig[] {
+    return typeof this.options.projects === 'function' ? [...this.options.projects()] : this.options.projects;
   }
 
   /** 立即执行一轮，然后按周期执行 */
@@ -154,7 +158,7 @@ export class RetentionService {
     if (!settings.autoCleanup || settings.maxRetained <= 0) return;
     const result = await cockpit.executor.enforceWorktreeLru({
       store: this.options.store,
-      projects: this.options.projects,
+      projects: this.currentProjects(),
       autoCleanup: settings.autoCleanup,
       maxRetained: settings.maxRetained,
       runExclusive: cockpit.runExclusive,
@@ -168,7 +172,7 @@ export class RetentionService {
     if (!cockpit) return;
     const pruned = cockpit.executor.pruneSessionGitRefs({
       store: this.options.store,
-      projects: this.options.projects,
+      projects: this.currentProjects(),
       nowMs: this.now(),
       logDays: this.options.retention.logDays,
     });
@@ -239,7 +243,7 @@ export class RetentionService {
   private async perform(cleanup: CleanupTask): Promise<Record<string, unknown>> {
     const { store, workspaces } = this.options;
     const item = store.getWorkItem(cleanup.workItemId)!;
-    const project = this.options.projects.find(candidate => candidate.id === item.projectId);
+    const project = this.currentProjects().find(candidate => candidate.id === item.projectId);
     if (cleanup.kind === 'remove_worktrees') {
       await this.recordDiff(item);
       // 接管用的 Claude Code 会话记录（PC-07 第五片）含工具输出，与 worktree 同期删除；目录不存在时 rm 什么也不做

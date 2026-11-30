@@ -31,6 +31,8 @@ export const SetupSnapshotSchema = z.object({
   projects: z.array(z.object({ id: z.string(), name: z.string(), workspaceDir: z.string(),
     repository: z.object({ owner: z.string(), repo: z.string(), baseBranch: z.string(), platform: z.enum(['github', 'gitlab']).optional(), host: z.string().optional() }).passthrough().nullable(),
     issuesEnabled: z.boolean(),
+    origin: z.enum(['cockpit', 'config']).optional().describe('项目来源：cockpit（驾驶舱热添加）或 config（静态配置）'),
+    detectedRemote: z.string().optional().describe('从本机 .git 自动只读探测的脱敏远端展示标识'),
     worktree: z.object({ setupCommand: z.string().optional(), cleanupCommand: z.string().optional() }).optional(),
     gitlabTokenConfigured: z.boolean().optional().describe('GitLab 项目令牌是否已配置（不回显值）'),
     gitlabTokenSource: z.enum(['managed', 'environment']).optional() })),
@@ -1002,14 +1004,114 @@ export const SessionSchema = z.object({
 export const CockpitProjectSchema = z.object({
   id: z.string(),
   name: z.string(),
+  workspaceDir: z.string().optional().describe('本机项目目录绝对路径'),
+  pathExists: z.boolean().optional().describe('本机项目目录当前是否存在于磁盘'),
   isGitRepo: z.boolean().optional(),
+  gitRoot: z.string().optional().describe('Git 仓库顶层目录路径（Monorepo 子目录项目与 workspaceDir 不同）'),
+  relativeSubdir: z.string().optional().describe('项目相对 Git 仓库根的 POSIX 子目录路径'),
   currentBranch: z.string().optional(),
   headSha: z.string().optional(),
   branches: z.array(z.string()).optional(),
+  remoteLabel: z.string().optional().describe('从本地 .git 自动只读探测并脱敏后的远端展示标识（如 github.com/owner/repo）'),
+  origin: z.enum(['cockpit', 'config']).optional().describe('项目来源：cockpit（驾驶舱热添加）或 config（静态配置）'),
+  customName: z.boolean().optional().describe('是否由用户自定义别名'),
+  worktree: z.object({
+    setupCommand: z.string().optional(),
+    cleanupCommand: z.string().optional(),
+  }).optional(),
   activeLocalCount: z.number().int().nonnegative().optional(),
   worktreeCount: z.number().int().nonnegative().optional(),
   legacyCleanupCount: z.number().int().nonnegative().optional(),
-});
+}).meta({ id: 'CockpitProject' });
+
+export const CockpitProjectsAddSchema = z.object({
+  paths: z.array(z.string().trim().min(1, '目录路径不能为空').max(2048)).min(1, '请至少选择一个本地目录').max(50, '单次最多添加 50 个本地目录'),
+}).strict().meta({ id: 'CockpitProjectsAdd' });
+
+export const CockpitProjectAddItemResultSchema = z.object({
+  path: z.string(),
+  status: z.enum(['added', 'restored', 'existing', 'rejected']),
+  project: CockpitProjectSchema.optional(),
+  error: z.string().optional(),
+}).meta({ id: 'CockpitProjectAddItemResult' });
+
+export const CockpitProjectsAddResponseSchema = z.object({
+  results: z.array(CockpitProjectAddItemResultSchema),
+  projects: z.array(CockpitProjectSchema),
+}).meta({ id: 'CockpitProjectsAddResponse' });
+
+export const CockpitProjectInspectSchema = z.object({
+  path: z.string().trim().min(1, '请填写目录路径').max(2048),
+}).strict().meta({ id: 'CockpitProjectInspect' });
+
+export const CockpitProjectInspectResultSchema = z.object({
+  resolvedPath: z.string().optional(),
+  exists: z.boolean(),
+  isDirectory: z.boolean(),
+  suggestedName: z.string().optional(),
+  alreadyAdded: z.boolean(),
+  existingProjectId: z.string().nullable(),
+  hiddenProjectId: z.string().nullable(),
+  rejectedReason: z.string().nullable(),
+  git: z.object({
+    isGitRepo: z.boolean(),
+    gitRoot: z.string().optional(),
+    relativeSubdir: z.string().optional(),
+    currentBranch: z.string().optional(),
+    remoteLabel: z.string().optional(),
+  }).optional(),
+}).meta({ id: 'CockpitProjectInspectResult' });
+
+export const CockpitProjectPatchSchema = z.object({
+  name: z.string().max(200).nullable().optional().describe('项目别名；传 null 或空串恢复目录默认名'),
+  workspaceDir: z.string().trim().min(1).max(2048).optional().describe('重新定位的本机目录路径'),
+  worktree: z.object({
+    setupCommand: z.string().max(2_000).nullable().optional(),
+    cleanupCommand: z.string().max(2_000).nullable().optional(),
+  }).strict().optional(),
+}).strict().meta({ id: 'CockpitProjectPatch' });
+
+export const CockpitProjectPatchResponseSchema = z.object({
+  project: CockpitProjectSchema,
+  projects: z.array(CockpitProjectSchema),
+}).meta({ id: 'CockpitProjectPatchResponse' });
+
+export const CockpitProjectsOrderSchema = z.object({
+  projectIds: z.array(z.string().min(1)).max(500),
+}).strict().meta({ id: 'CockpitProjectsOrder' });
+
+export const CockpitProjectsOrderResponseSchema = z.object({
+  projects: z.array(CockpitProjectSchema),
+}).meta({ id: 'CockpitProjectsOrderResponse' });
+
+export const CockpitProjectRemoveSchema = z.object({
+  dryRun: z.boolean().optional().describe('仅执行移除前安全守卫预检，不写入移除状态'),
+  worktreeAction: z.enum(['unload', 'keep']).optional().describe('存在未合入挂载 Worktree 时的处理：unload（冻结快照释放磁盘后移除）或 keep（保留目录仅隐藏）'),
+}).strict().meta({ id: 'CockpitProjectRemove' });
+
+export const CockpitProjectRemoveResponseSchema = z.object({
+  removed: z.boolean(),
+  projectId: z.string(),
+  blocked: z.boolean().optional(),
+  reason: z.enum(['active_sessions', 'external_worktree']).optional(),
+  requiresConfirmation: z.boolean().optional(),
+  activeSessions: z.array(z.object({
+    workItemId: z.string(),
+    title: z.string(),
+    status: z.string(),
+  })).optional(),
+  dirtyWorktrees: z.array(z.object({
+    workItemId: z.string(),
+    title: z.string(),
+    worktree: z.string(),
+    changeKind: z.enum(['dirty', 'unmerged', 'clean', 'merged']),
+    dirtyFiles: z.number().int().nonnegative(),
+    unmergedCommits: z.number().int().nonnegative(),
+    externalProcess: z.boolean(),
+  })).optional(),
+  unloadedWorktrees: z.number().int().nonnegative().optional(),
+  projects: z.array(CockpitProjectSchema).optional(),
+}).meta({ id: 'CockpitProjectRemoveResponse' });
 export const CockpitSchema = z.object({
   available: z.boolean(), reason: z.string().optional(),
   project: CockpitProjectSchema.optional().describe('默认项目；与 projects 里同 id 的一项相同，保留给只认单项目的旧桌面端'),
@@ -1419,7 +1521,7 @@ const SCHEMAS = [
   ConnectionDiagnosticsSchema, ConnectionDiagnosticsResultSchema, SetupChangeSchema, SetupSnapshotSchema, RepositoryCheckSchema, RepositoryCheckResultSchema,
   DiscussionMessageSchema, DiscussionSchema, DiscussionPostSchema, ProjectDiscussionMessageSchema, ProjectDiscussionSchema,ProjectPlanSchema,ProjectPlanDecisionSchema,ProjectSuggestionSchema,ProjectInspectionSchema,ProjectSuggestionsDecisionSchema,ProjectReviewsSchema,ProjectSuggestionsSchema,
   WorkItemControlSchema, WorkItemControlsSchema, MissingReleaseReceiptSchema, ReleaseReceiptInputSchema, WorkItemInstructionInputSchema, WorkItemInstructionSchema, WorkItemInstructionDecisionSchema, WorkItemRelationInputSchema, WorkItemRelationSchema, WorkItemRelationDecisionSchema, WorkItemRelationRemoveSchema, PublishAgentOptionsSchema, ErrorSchema, AttachmentSchema, NewWorkItemSchema, WorkItemSchema, StageTaskSchema, WorkItemDetailSchema,
-  ProjectSummarySchema, SnapshotSchema, ProjectUsageSchema, UsageOverviewSchema, ProgressSchema, StageActivitySchema, SessionSchema, SessionRoundSchema, SessionHistoryMetaSchema, SessionHistoryPageSchema, CockpitSchema, InterventionSchema, InterventionSummarySchema, InterventionCorrectionSchema, SessionEscapeSchema, LocalEscapeResultSchema, SessionSwitchSchema, SessionSwitchResultSchema, SessionSwitchCancelSchema, SessionHandoffSourceSchema, SessionHandoffSchema, SessionHandoffResponseSchema, LocalDiffFileSchema, LocalRoundDiffSchema, LocalDiffResponseSchema, WorktreeFileSchema, PoliciesSchema, PolicyActionSchema, StageLogSchema, TokenSchema,
+  ProjectSummarySchema, SnapshotSchema, ProjectUsageSchema, UsageOverviewSchema, ProgressSchema, StageActivitySchema, SessionSchema, SessionRoundSchema, SessionHistoryMetaSchema, SessionHistoryPageSchema, CockpitProjectSchema, CockpitProjectsAddSchema, CockpitProjectAddItemResultSchema, CockpitProjectsAddResponseSchema, CockpitProjectInspectSchema, CockpitProjectInspectResultSchema, CockpitProjectPatchSchema, CockpitProjectPatchResponseSchema, CockpitProjectsOrderSchema, CockpitProjectsOrderResponseSchema, CockpitProjectRemoveSchema, CockpitProjectRemoveResponseSchema, CockpitSchema, InterventionSchema, InterventionSummarySchema, InterventionCorrectionSchema, SessionEscapeSchema, LocalEscapeResultSchema, SessionSwitchSchema, SessionSwitchResultSchema, SessionSwitchCancelSchema, SessionHandoffSourceSchema, SessionHandoffSchema, SessionHandoffResponseSchema, LocalDiffFileSchema, LocalRoundDiffSchema, LocalDiffResponseSchema, WorktreeFileSchema, PoliciesSchema, PolicyActionSchema, StageLogSchema, TokenSchema,
   EscalationSchema, NetworkDenialSchema, EscalationDecisionSchema, GateApprovalSchema, GateDecisionSchema,
   ProductArtifactSchema, ClarificationAnswerSchema, CandidateScoreSchema, IssueCandidateSchema, CandidateDecisionSchema,
   IntakeStateSchema, IntakeReportSchema, ThresholdConfirmSchema, DiffSummarySchema, CleanupTaskSchema,
@@ -1434,7 +1536,7 @@ const errors = {
   401: { description: '缺少或无效的管理员令牌', ...json('Error') },
 };
 
-const REQUEST_SCHEMAS = new Set<z.ZodType>([SessionHandoffSchema, StageInputSchema, StageCommandSchema, PermissionModeSchema, SessionModelChangeSchema, SessionEffortChangeSchema, CockpitEngineRefreshSchema, CockpitSkillsRefreshSchema, CockpitSkillToggleSchema, StageApprovalDecisionSchema, PolicySetSchema, CoordinationPostSchema, CoordinationCreateSchema,ProjectInspectionSchema,ProjectSuggestionsDecisionSchema,ProjectPlanDecisionSchema, ConnectionDiagnosticsSchema, DiscussionPostSchema, SetupChangeSchema, RepositoryCheckSchema, WorkItemControlSchema, ReleaseReceiptInputSchema, WorkItemInstructionInputSchema, WorkItemInstructionDecisionSchema, WorkItemRelationInputSchema, WorkItemRelationDecisionSchema, WorkItemRelationRemoveSchema, NewWorkItemSchema, EscalationDecisionSchema, GateDecisionSchema, ClarificationAnswerSchema, CandidateDecisionSchema, ThresholdConfirmSchema, MachineSettingsSchema, WorkItemArchiveSchema, SessionArchiveSchema, SessionWorktreePinSchema, SessionWorktreeBranchSchema, WorktreeSettingsPatchSchema, WorktreeCleanupRequestSchema, SessionDeleteSchema]);
+const REQUEST_SCHEMAS = new Set<z.ZodType>([CockpitProjectsAddSchema, CockpitProjectInspectSchema, CockpitProjectPatchSchema, CockpitProjectsOrderSchema, CockpitProjectRemoveSchema, SessionHandoffSchema, StageInputSchema, StageCommandSchema, PermissionModeSchema, SessionModelChangeSchema, SessionEffortChangeSchema, CockpitEngineRefreshSchema, CockpitSkillsRefreshSchema, CockpitSkillToggleSchema, StageApprovalDecisionSchema, PolicySetSchema, CoordinationPostSchema, CoordinationCreateSchema,ProjectInspectionSchema,ProjectSuggestionsDecisionSchema,ProjectPlanDecisionSchema, ConnectionDiagnosticsSchema, DiscussionPostSchema, SetupChangeSchema, RepositoryCheckSchema, WorkItemControlSchema, ReleaseReceiptInputSchema, WorkItemInstructionInputSchema, WorkItemInstructionDecisionSchema, WorkItemRelationInputSchema, WorkItemRelationDecisionSchema, WorkItemRelationRemoveSchema, NewWorkItemSchema, EscalationDecisionSchema, GateDecisionSchema, ClarificationAnswerSchema, CandidateDecisionSchema, ThresholdConfirmSchema, MachineSettingsSchema, WorkItemArchiveSchema, SessionArchiveSchema, SessionWorktreePinSchema, SessionWorktreeBranchSchema, WorktreeSettingsPatchSchema, WorktreeCleanupRequestSchema, SessionDeleteSchema]);
 
 function componentSchemas(): Record<string, unknown> {
   // Requests are described as clients send them (defaults optional), responses as the core returns them.
@@ -1462,7 +1564,12 @@ export function buildOpenApiDocument(version: string): Record<string, unknown> {
     },
     security: [{ adminToken: [] }],
     paths: {
-      '/api/v1/cockpit': { get: { summary: '本机驾驶舱：全部本机项目（默认项目置顶）、可用 Agent 及其项目、全部项目的按轮会话；history=summary 时只返回每个会话最近一页', parameters: [{ name: 'history', in: 'query', required: false, schema: { type: 'string', enum: ['summary'] } }, { name: 'limit', in: 'query', required: false, schema: { type: 'integer', minimum: 1, maximum: 50, default: 10 } }], responses: { 200: { description: '驾驶舱', ...json('Cockpit') }, 401: errors[401] } } },
+      '/api/v1/cockpit': { get: { summary: '本机驾驶舱：全部本机项目（按用户排序）、可用 Agent 及其项目、全部项目的按轮会话；history=summary 时只返回每个会话最近一页', parameters: [{ name: 'history', in: 'query', required: false, schema: { type: 'string', enum: ['summary'] } }, { name: 'limit', in: 'query', required: false, schema: { type: 'integer', minimum: 1, maximum: 50, default: 10 } }], responses: { 200: { description: '驾驶舱', ...json('Cockpit') }, 401: errors[401] } } },
+      '/api/v1/cockpit/projects': { post: { summary: '批量或单个热添加本机文件夹为驾驶舱项目（免重启核心；realpath 去重，曾软移除同路径无损恢复）', requestBody: { required: true, ...json('CockpitProjectsAdd') }, responses: { 200: { description: '逐项添加结果与最新项目列表', ...json('CockpitProjectsAddResponse') }, ...errors, 409: { description: '未启用本机驾驶舱', ...json('Error') } } } },
+      '/api/v1/cockpit/projects/inspect': { post: { summary: '预检本机/远端核心主机目录路径与只读 Git 概要（供远端核心与浏览器模式路径输入弹层使用）', requestBody: { required: true, ...json('CockpitProjectInspect') }, responses: { 200: { description: '目录预检结果', ...json('CockpitProjectInspectResult') }, ...errors, 409: { description: '未启用本机驾驶舱', ...json('Error') } } } },
+      '/api/v1/cockpit/projects/order': { put: { summary: '持久化驾驶舱侧栏项目拖拽排序（免重启核心）', requestBody: { required: true, ...json('CockpitProjectsOrder') }, responses: { 200: { description: '重排后的项目列表', ...json('CockpitProjectsOrderResponse') }, ...errors, 409: { description: '未启用本机驾驶舱', ...json('Error') } } } },
+      '/api/v1/cockpit/projects/{id}': { patch: { summary: '热更新本地项目别名、Worktree 生命周期钩子或重新定位目录（免重启核心）', parameters: [{ name: 'id', in: 'path', required: true, schema: { type: 'string' } }], requestBody: { required: true, ...json('CockpitProjectPatch') }, responses: { 200: { description: '更新后的项目与列表', ...json('CockpitProjectPatchResponse') }, ...errors, 404: { description: '项目不存在', ...json('Error') }, 409: { description: '目录与其他项目冲突或未启用驾驶舱', ...json('Error') } } } },
+      '/api/v1/cockpit/projects/{id}/remove': { post: { summary: '软移除驾驶舱本地项目（不删源码；支持 dryRun 预检、运行中阻断与脏 Worktree 确认卸载/保留）', parameters: [{ name: 'id', in: 'path', required: true, schema: { type: 'string' } }], requestBody: { required: false, ...json('CockpitProjectRemove') }, responses: { 200: { description: '预检结果或移除成功', ...json('CockpitProjectRemoveResponse') }, ...errors, 404: { description: '项目不存在', ...json('Error') }, 409: { description: '存在活跃会话或外部终端占用而被阻断', ...json('Error') } } } },
       '/api/v1/cockpit/engines/refresh': { post: { summary: '手动刷新本机驾驶舱一个或多个 CLI 引擎的模型目录、通道与额度状态（只读探测，不发计费提示词）', requestBody: { required: false, ...json('CockpitEngineRefresh') }, responses: { 200: { description: '刷新后的本机引擎状态列表', ...json('CockpitEngineRefreshResponse') }, ...errors, 409: { description: '未启用本机驾驶舱', ...json('Error') } } } },
       '/api/v1/cockpit/skills': { get: { summary: '本机驾驶舱三引擎 Skill 盘点、同名覆盖与加载错误诊断', parameters: [{ name: 'projectId', in: 'query', required: false, schema: { type: 'string' } }, { name: 'stageId', in: 'query', required: false, schema: { type: 'string' } }], responses: { 200: { description: '技能盘点快照', ...json('CockpitSkillsSnapshot') }, ...errors, 409: { description: '未启用本机驾驶舱', ...json('Error') } } } },
       '/api/v1/cockpit/skills/refresh': { post: { summary: '手动刷新本机驾驶舱一个或多个引擎的 Skill 目录', requestBody: { required: false, ...json('CockpitSkillsRefresh') }, responses: { 200: { description: '刷新后的技能快照', ...json('CockpitSkillsSnapshot') }, ...errors, 409: { description: '未启用本机驾驶舱', ...json('Error') } } } },
