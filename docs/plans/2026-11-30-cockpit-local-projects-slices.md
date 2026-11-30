@@ -2,7 +2,7 @@
 
 日期：2026-11-30
 
-状态：设计已定稿；LP-01～LP-05 尚未开工。
+状态：LP-01～LP-05 的实现与自动化验收均已完成（LP-01、LP-02、LP-04、LP-05 本地待提交，LP-03 已合入主分支 `f038b07`）；只剩打包 App 真机 HITL，清单见 [验收记录](../acceptance/2026-11-30-cockpit-local-projects.md)。
 
 总设计：[偃师驾驶舱：本地优先的多 Project 架构与交互重设计方案](../superpowers/specs/2026-11-30-cockpit-local-projects-design.md)（下文「设计稿第 N 节」均指它）。
 
@@ -63,11 +63,11 @@ flowchart LR
 
 ### 验收标准
 
-- [ ] 以 `projects: []` 的 `executor: local` 配置可正常启动核心，`GET /api/v1/cockpit` 返回 `available: true, projects: [], items: []`。
-- [ ] `ProjectRegistry` 热添加、重命名、重排、改钩子、软隐藏、同路径恢复后，不重启核心，`AgentRegistry`、`TaskScheduler`、`RetentionService`、`LocalSkillCatalog` 立即可见最新集合；重启核心后状态完整持久保留。
-- [ ] 旧配置中写了 `"projects": ["agent-os"]` 的本机 Claude / Codex / `agy` Agent，在热添加第二个本地项目后立即可被调度与选用；工厂模式下 `direct` / Docker Agent 的项目白名单限制保持不变。
-- [ ] 热添加的本地项目默认并发额度等于 `concurrency.global`，同项目并行启动 2 个 Worktree 会话不会被误卡在 `maxConcurrency: 1`。
-- [ ] 自动化测试：`tests/cockpit-local-projects-registry.test.mjs` 覆盖 v57 迁移、静态+动态合并、slug 碰撞/中文目录、0 项目启动、Agent 全局可用与技能监听热更新。
+- [x] 以 `projects: []` 的 `executor: local` 配置可正常启动核心，`GET /api/v1/cockpit` 返回 `available: true, projects: [], items: []`。
+- [x] `ProjectRegistry` 热添加、重命名、重排、改钩子、软隐藏、同路径恢复后，不重启核心，`AgentRegistry`、`TaskScheduler`、`RetentionService`、`LocalSkillCatalog` 立即可见最新集合；重启核心后状态完整持久保留。
+- [x] 旧配置中写了 `"projects": ["agent-os"]` 的本机 Claude / Codex / `agy` Agent，在热添加第二个本地项目后立即可被调度与选用；工厂模式下 `direct` / Docker Agent 的项目白名单限制保持不变。
+- [x] 热添加的本地项目默认并发额度等于 `concurrency.global`，同项目并行启动 2 个 Worktree 会话不会被误卡在 `maxConcurrency: 1`。
+- [x] 自动化测试：`tests/cockpit-local-projects-registry.test.mjs` 覆盖 v57 迁移、静态+动态合并、slug 碰撞/中文目录、0 项目启动、Agent 全局可用与技能监听热更新。
 
 **主要落点**：新增 `src/task-center/project-registry.ts`、`tests/cockpit-local-projects-registry.test.mjs`；改动 `src/task-center/db.ts`、`config.ts`、`store.ts`、`agents.ts`、`scheduler.ts`、`retention.ts`、`session-skills.ts`、`main.ts`、`config/task-center.local.example.json`。
 
@@ -102,12 +102,12 @@ flowchart LR
 
 ### 验收标准
 
-- [ ] `https://ghp_secret@github.com/org/repo.git`、`git@gitlab.example.com:team/sub/app.git` 等格式均正确脱敏为 `github.com/org/repo`、`gitlab.example.com/team/sub/app`，绝不泄露凭证。
-- [ ] 选择软链接重复路径正确去重；选择曾软移除的路径自动恢复原 `projectId` 与全部历史会话；选择托管 `worktreeDir` 内部或父包含目录返回 `400` 拒绝。
-- [ ] 真实临时 Monorepo 仓库下，选择 `packages/web` 子目录建项：Local 会话跑在 `packages/web`，Worktree 会话从仓库根检出且执行目录落于 `<worktree>/packages/web`，快照、Diff、Apply、卸载与复水全通过。
-- [ ] 目录在磁盘删除后 `GET /api/v1/cockpit` 返回 `pathExists: false` 且不报错，历史日志与已卸载 Diff 照常可读；调用 `PATCH` 重定位到新路径后 `pathExists` 恢复 `true` 且保留原 `projectId`。
-- [ ] 软移除接口准确执行：运行中会话 409 阻断；脏挂载 Worktree 返回待确认清单，传 `worktreeAction: 'unload'` 时冻结快照并释放磁盘后隐藏，传 `'keep'` 时保留目录仅隐藏，任何路径绝不删除项目原目录。
-- [ ] 自动化测试：`tests/cockpit-local-projects-boundary.test.mjs`（真实临时 Git/非 Git/Monorepo/软链接）与 `tests/cockpit-local-projects-http.test.mjs`（全套路由、SSE 推送、OpenAPI 校验与 `SetupService` 兼容）。
+- [x] `https://ghp_secret@github.com/org/repo.git`、`git@gitlab.example.com:team/sub/app.git` 等格式均正确脱敏为 `github.com/org/repo`、`gitlab.example.com/team/sub/app`，绝不泄露凭证。
+- [x] 选择软链接重复路径正确去重；选择曾软移除的路径自动恢复原 `projectId` 与全部历史会话；选择托管 `worktreeDir` 内部或父包含目录返回 `400` 拒绝。
+- [x] 真实临时 Monorepo 仓库下，选择 `packages/web` 子目录建项：Local 会话跑在 `packages/web`，Worktree 会话从仓库根检出且执行目录落于 `<worktree>/packages/web`，快照、Diff、Apply、卸载与复水全通过。
+- [x] 目录在磁盘删除后 `GET /api/v1/cockpit` 返回 `pathExists: false` 且不报错，历史日志与已卸载 Diff 照常可读；调用 `PATCH` 重定位到新路径后 `pathExists` 恢复 `true` 且保留原 `projectId`。
+- [x] 软移除接口准确执行：运行中会话 409 阻断；脏挂载 Worktree 返回待确认清单，传 `worktreeAction: 'unload'` 时冻结快照并释放磁盘后隐藏，传 `'keep'` 时保留目录仅隐藏，任何路径绝不删除项目原目录。
+- [x] 自动化测试：`tests/cockpit-local-projects-boundary.test.mjs`（真实临时 Git/非 Git/Monorepo/软链接）与 `tests/cockpit-local-projects-http.test.mjs`（全套路由、SSE 推送、OpenAPI 校验与 `SetupService` 兼容）。
 
 **主要落点**：`src/task-center/local-worktrees.ts`、`local-executor.ts`、`http.ts`、`api-contract.ts`、`setup.ts`、`desktop/src/board.ts`、`desktop/src/types.ts`；新增 `tests/cockpit-local-projects-boundary.test.mjs`、`tests/cockpit-local-projects-http.test.mjs`。
 
@@ -134,9 +134,9 @@ flowchart LR
 
 ### 验收标准
 
-- [ ] `cargo test` 在 `desktop/src-tauri` 下全部通过，覆盖 `open_project_in_finder` 与 `open_project_in_terminal` 的路径合法性、普通文件拒绝、相对路径拒绝、缺失目录拒绝、含单引号/空格/中文/`$(...)` 路径的防注入 shell 转义测试。
-- [ ] `pnpm --filter agent-os-desktop build`（TypeScript + Vite）编译通过，浏览器降级模式下调用返回友好错误或走降级分支不崩溃。
-- [ ] `capabilities/default.json` 不新增宽泛 `fs` 权限，`tauri.conf.json` 的 `dragDropEnabled` 保持 `false`。
+- [x] `cargo test` 在 `desktop/src-tauri` 下全部通过，覆盖 `open_project_in_finder` 与 `open_project_in_terminal` 的路径合法性、普通文件拒绝、相对路径拒绝、缺失目录拒绝、含单引号/空格/中文/`$(...)` 路径的防注入 shell 转义测试。
+- [x] `pnpm --filter agent-os-desktop build`（TypeScript + Vite）编译通过，浏览器降级模式下调用返回友好错误或走降级分支不崩溃。
+- [x] `capabilities/default.json` 不新增宽泛 `fs` 权限，`tauri.conf.json` 的 `dragDropEnabled` 保持 `false`。
 
 **主要落点**：`desktop/src-tauri/Cargo.toml`、`desktop/src-tauri/src/lib.rs`、`open_external.rs`、`session_terminal.rs`、`desktop/src/native-open.ts`。
 
@@ -169,11 +169,17 @@ flowchart LR
 
 ### 验收标准
 
-- [ ] 0 项目下打开驾驶舱无报错，主区与侧栏均清晰展示「选择本地文件夹」入口且禁用发送；添加首个文件夹后立即退出空态并可选中开聊。
-- [ ] 同机 Tauri 模式下点击 `+` 与按 `⇧⌘O` 均触发原生目录多选器；批量选中 2 个文件夹后零表单即刻出现在侧栏顶部，且新建页自动切换至新加项目并刷新其分支与 `/` 技能。
-- [ ] 浏览器模式或非 loopback 核心地址下点击 `+` 打开轻量路径输入弹层，实时预览目录状态与 Git 信息并成功添加。
-- [ ] 5 个空项目在侧栏各只占 1 行；添加 `~/work/web` 与 `~/personal/web` 自动消歧显示为 `web · work` 与 `web · personal`；拖拽排序后发送正确顺序并在刷新后保持。
-- [ ] 自动化测试：`tests/desktop-cockpit-local-projects-dom.test.mjs` 全面覆盖上述交互与边界状态。
+- [x] 0 项目下打开驾驶舱无报错，主区与侧栏均清晰展示「选择本地文件夹」入口且禁用发送；添加首个文件夹后立即退出空态并可选中开聊。
+- [x] 同机 Tauri 模式下点击 `+` 与按 `⇧⌘O` 均触发原生目录多选器；批量选中 2 个文件夹后零表单即刻出现在侧栏顶部，且新建页自动切换至新加项目并刷新其分支与 `/` 技能。（自动化以假 opener 覆盖；打包 App 真机核实并入 LP-05 HITL）
+- [x] 浏览器模式或非 loopback 核心地址下点击 `+` 打开轻量路径输入弹层，实时预览目录状态与 Git 信息并成功添加。
+- [x] 5 个空项目在侧栏各只占 1 行；添加 `~/work/web` 与 `~/personal/web` 自动消歧显示为 `web · work` 与 `web · personal`；拖拽排序后发送正确顺序并在刷新后保持。
+- [x] 自动化测试：`tests/desktop-cockpit-local-projects-dom.test.mjs` 全面覆盖上述交互与边界状态。
+
+**实现备注**：
+- 新建页项目选择器底部加「添加本地项目…」（`⇧⌘O`），选择器与会话徽标同样用消歧后的名字；失联项目在选择器里标「目录不存在」，选中时说明原因并停用发送。
+- 键盘重排：聚焦项目行按 `⌥⇧↑ / ↓`；拖拽期间暂停侧栏重画，保存未返回前轮询带回的旧顺序按本地顺序显示，失败回滚并在 Projects 下写一行提示。
+- 折叠状态按核心地址存进具名界面偏好 `collapsedProjects`；`groupActiveSessionsByProject` 在 0 项目时不再虚构 `agent-os` 分组。
+- 只有一个项目且没有会话时保留原起步说明；多项目时空项目只占一行。
 
 **主要落点**：`desktop/src/api.ts`、`desktop/src/cockpit.ts`、`desktop/src/ui/cockpit.ts`、`desktop/src/cockpit.css`；新增 `tests/desktop-cockpit-local-projects-dom.test.mjs`。
 
@@ -206,9 +212,15 @@ flowchart LR
 
 ### 验收标准
 
-- [ ] 项目 `⋯` 菜单完整可用：重命名、轻量「项目设置…」修改 `setupCommand`/`cleanupCommand` 免重启立即生效、失联目录重定位保留原 `projectId` 与会话、软移除准确触发运行中阻断与脏 Worktree 确认并在重新加回同目录时完整恢复历史。
-- [ ] 工厂「设置 → 项目」正确展示驾驶舱热添加的本机项目（显示 `本机项目 · ...`），并支持按需补充仓库配置。
-- [ ] 全量自动化测试（`pnpm build`、`pnpm test`、`cargo test`、`pnpm --filter agent-os-desktop build`）全部通过，零回归。
-- [ ] 打包 macOS Tauri 真机 HITL 验收通过（原生文件夹多选、0 项目启动、Finder/终端打开、三引擎并发运行、附件拖放零回归）并记录在 `docs/acceptance/2026-11-30-cockpit-local-projects.md`。
+- [x] 项目 `⋯` 菜单完整可用：重命名、轻量「项目设置…」修改 `setupCommand`/`cleanupCommand` 免重启立即生效、失联目录重定位保留原 `projectId` 与会话、软移除准确触发运行中阻断与脏 Worktree 确认并在重新加回同目录时完整恢复历史。（恢复历史由 LP-02 的 HTTP 测试覆盖）
+- [x] 工厂「设置 → 项目」正确展示驾驶舱热添加的本机项目（显示 `本机项目 · ...`），并支持按需补充仓库配置。
+- [x] 全量自动化测试（`pnpm build`、`pnpm test`、`cargo test`、`pnpm --filter agent-os-desktop build`）全部通过，零回归。
+- [ ] 打包 macOS Tauri 真机 HITL 验收通过（原生文件夹多选、0 项目启动、Finder/终端打开、三引擎并发运行、附件拖放零回归）并记录在 `docs/acceptance/2026-11-30-cockpit-local-projects.md`。（待人工）
+
+**实现备注**：
+- 菜单顺序：新建会话、重新定位文件夹（目录不在时置顶）、在 Finder 中显示、在终端中打开（只在同机核心的偃师 App 里出现，目录不在时停用）、重命名、项目设置、清理 Worktree、分割线、从列表移除。
+- 重新定位：同机用原生单选，远端核心复用路径输入框（标题「重新定位文件夹」，按钮「重新定位」，不会新增项目）。
+- 从列表移除：先 `dryRun` 预检；阻断时列出会话并可点开；未合入 Worktree 默认选「冻结快照并释放磁盘后移除」；确认时情况变了按核心最新结果重新确认。
+- 工厂项目表单对驾驶舱添加的项目加一行说明：驾驶舱使用不需要仓库，要用 PR / CI / Issue 自动化时再补。
 
 **主要落点**：`desktop/src/ui/cockpit.ts`、`desktop/src/cockpit.css`、`desktop/src/ui/setup.ts`、`desktop/src/types.ts`、`tests/desktop-cockpit-local-projects-dom.test.mjs`、`CLAUDE.md`、`desktop/PRODUCT.md`；新增 `docs/acceptance/2026-11-30-cockpit-local-projects.md`。

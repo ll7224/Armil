@@ -131,9 +131,10 @@ test('cockpit DOM: new sessions go to the picked project with an agent that fits
   assert.deepEqual([...document.querySelectorAll('[data-l2w-agent] option')].map(option => option.value), ['claude']);
   document.querySelector('[data-local-to-worktree-dialog] [data-confirm-cancel]').click();
 
-  // 「管理」跳到工厂设置的项目分页
-  document.querySelector('[data-manage-projects]').click();
-  assert.deepEqual(factoryCalls.at(-1), [undefined, 'project']);
+  // 「管理」已换成常驻的「+」（添加本地项目，LP-04），不再跳去工厂
+  assert.equal(document.querySelector('[data-manage-projects]'), null);
+  assert.ok(document.querySelector('.cockpit-projects-label [data-add-project]'));
+  assert.equal(factoryCalls.length, 0);
 });
 
 test('cockpit DOM: a project no agent can use says so and blocks sending', async t => {

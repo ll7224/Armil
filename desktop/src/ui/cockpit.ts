@@ -7,7 +7,7 @@ import { deleteToken, loadPreference, rememberTheme, savePreference, savedTheme 
 import { LiveBoard, type ConnectionState } from '../live-board.js';
 import { CockpitNotificationTracker, sendCockpitNotification, shouldSuppressCockpitNotification } from '../notifications.js';
 import { desktopSessionTerminal, type SessionTerminal, type TerminalSession } from '../session-terminal.js';
-import { agentsForProject, buildProcessBlocks, cockpitProjects, coercePermissionMode, countActiveLocalSessions, defaultPermissionModeForEngine, diffFileStatusLabel, effectiveAgentModels, effectiveSessionWorkspaceMode, engineLabel, formatContextTokens, formatQuotaReset, formatSessionContextUsage, formatSessionModelHint, formatWorktreeChangeStatus, groupActiveSessionsByProject, isArchivedSession, isValidSessionModelDraft, isWorktreePinned, isWorktreeUnloaded, normalizeSystemEvents, permissionModeLabel, permissionModes, permissionModesForEngine, resolveDefaultWorkspaceMode, resolveModelEffortMeta, resolveNewSessionProject, RUNNING_SILENCE_HINT_MS, runningSilenceMs, sessionDuration, sessionGroups, sessionLabel, sessionModelOptions, sessionStatusDot, shortModelLabel, skillCatalogVersionKey, splitDiffFilePath, suggestWorktreeBranchName, type ActivityIconKind, type CockpitAgent, type CockpitEngineStatus, type CockpitItem, type CockpitProject, type CockpitSnapshot, type DisplaySystemEvent, type InterventionCategory, type LocalDiffResponse, type ProcessBlock, type ResolvedEffortMeta, type SessionDeletePreview, type SessionInput, type SessionInputSkill, type SessionModelOption, type SessionRound, type SessionStep, type SessionSystemEvent, type SkillEngine, type WorktreeCleanupTarget, type WorktreeFile, type WorktreeInventoryItem } from '../cockpit.js';
+import { agentsForProject, buildProcessBlocks, cockpitProjects, disambiguateProjectNames, projectRowTooltip, reorderProjectIds, summarizeProjectAdd, type CockpitProjectInspectResult, type CockpitProjectRemoveResponse, coercePermissionMode, countActiveLocalSessions, defaultPermissionModeForEngine, diffFileStatusLabel, effectiveAgentModels, effectiveSessionWorkspaceMode, engineLabel, formatContextTokens, formatQuotaReset, formatSessionContextUsage, formatSessionModelHint, formatWorktreeChangeStatus, groupActiveSessionsByProject, isArchivedSession, isValidSessionModelDraft, isWorktreePinned, isWorktreeUnloaded, normalizeSystemEvents, permissionModeLabel, permissionModes, permissionModesForEngine, resolveDefaultWorkspaceMode, resolveModelEffortMeta, resolveNewSessionProject, RUNNING_SILENCE_HINT_MS, runningSilenceMs, sessionDuration, sessionGroups, sessionLabel, sessionModelOptions, sessionStatusDot, shortModelLabel, skillCatalogVersionKey, splitDiffFilePath, suggestWorktreeBranchName, type ActivityIconKind, type CockpitAgent, type CockpitEngineStatus, type CockpitItem, type CockpitProject, type CockpitSnapshot, type DisplaySystemEvent, type InterventionCategory, type LocalDiffResponse, type ProcessBlock, type ResolvedEffortMeta, type SessionDeletePreview, type SessionInput, type SessionInputSkill, type SessionModelOption, type SessionRound, type SessionStep, type SessionSystemEvent, type SkillEngine, type WorktreeCleanupTarget, type WorktreeFile, type WorktreeInventoryItem } from '../cockpit.js';
 import { formatWorktreeBytes, isBlockedInventoryItem, isDirtyInventoryItem, WORKTREE_KIND_LABELS } from './worktrees-settings.js';
 import type { WorkspaceMode } from '../types.js';
 import { callsign, esc, since } from './dom.js';
@@ -15,7 +15,7 @@ import { agentEngineClass, agentEngineIcon } from './icons.js';
 import { composerButton, handoffDividerText, switchMenu, type ComposerButtonMode } from '../session-switch.js';
 import { ComposerAttachments, composerAttachmentsHtml, inputAttachmentsHtml, transferFiles } from '../attachments.js';
 import { classifyHref, fileSizeLabel, isImagePath, linkifyText, looksLikeFilePath, parseFileRef, pathCrumbs, resolveRelativePath, splitUrlTail, stepFilePaths, type FileRef } from '../links.js';
-import { desktopOpener, type NativeOpener } from '../native-open.js';
+import { desktopOpener, isLoopbackCoreUrl, type NativeOpener } from '../native-open.js';
 import { extractMatchedSkills, parseLeadingNativeCommand, recordRecentModel } from '../slash.js';
 import {
   enforceComposerMaxLength,
@@ -677,7 +677,22 @@ export class CockpitApp {
   private readonly dismissedSystemEvents: Set<string>;
   private endedQuery = '';
   private endedOpen = false;
+  /** 折叠了的项目组；按核心地址存进界面偏好，重开偃师仍保持 */
   private readonly collapsedProjects = new Set<string>();
+  /** 侧栏项目区的一行提示（添加结果、排序失败等）；几秒后自动消失 */
+  private projectNotice?: { text: string; tone: 'info' | 'error' };
+  private projectNoticeTimer?: ReturnType<typeof setTimeout>;
+  /** 刚加入 / 已在列表中的项目：短暂高亮一下所在行 */
+  private flashProjectId?: string;
+  /** 正在拖拽的项目与插入位置；拖拽期间不重画侧栏，避免把被拖的元素换掉 */
+  private projectDrag?: { id: string; overId?: string; placement?: 'before' | 'after' };
+  /** 已乐观排好、还在等核心保存的项目顺序；期间轮询带回的旧顺序按它重排 */
+  private pendingProjectOrder?: string[];
+  /** 正在添加项目（原生选择器打开中或请求中），防止重复触发 */
+  private addingProjects = false;
+  /** 路径输入弹层的预检序号与防抖定时器 */
+  private projectInspectSeq = 0;
+  private projectInspectTimer?: ReturnType<typeof setTimeout>;
   private contextMenu: { workItemId: string; x: number; y: number } | null = null;
   private contextMenuKey = '';
   private projectMenu: { projectId: string; projectName: string; x: number; y: number } | null = null;
@@ -690,7 +705,12 @@ export class CockpitApp {
     | { kind: 'create-branch'; item: CockpitItem; name: string; error?: string }
     | { kind: 'discard-snapshot'; item: CockpitItem }
     | { kind: 'local-to-worktree'; item: CockpitItem; agentId: string; includeLocalDirty: boolean; note: string; error?: string }
-    | { kind: 'project-cleanup'; projectId: string; projectName: string; loading: boolean; items: WorktreeInventoryItem[]; selected: string[]; forceConfirm: boolean; error?: string; resultNotice?: string } = null;
+    | { kind: 'project-cleanup'; projectId: string; projectName: string; loading: boolean; items: WorktreeInventoryItem[]; selected: string[]; forceConfirm: boolean; error?: string; resultNotice?: string }
+    /** 路径输入弹层：添加项目；带 relocate 时是给失联项目重新定位文件夹 */
+    | { kind: 'project-add-path'; path: string; inspecting: boolean; result?: CockpitProjectInspectResult; error?: string; relocate?: { projectId: string; projectName: string } }
+    | { kind: 'project-rename'; projectId: string; name: string; defaultName: string; error?: string }
+    | { kind: 'project-settings'; projectId: string; setupCommand: string; cleanupCommand: string; error?: string }
+    | { kind: 'project-remove'; projectId: string; projectName: string; loading: boolean; preview?: CockpitProjectRemoveResponse; choice: 'unload' | 'keep'; error?: string } = null;
   private confirmDialogKey = '';
   private confirmBackdropDown = false;
   private worktreeNotice?: { workItemId: string; text: string; global?: boolean };
@@ -728,6 +748,7 @@ export class CockpitApp {
     private readonly timing: { pollIntervalMs?: number; minRetryMs?: number; maxRetryMs?: number } = {},
     private readonly opener: NativeOpener = desktopOpener()) {
     this.data = initial;
+    for (const id of CockpitApp.loadCollapsedProjects(client.baseUrl)) this.collapsedProjects.add(id);
     this.dismissedSystemEvents = CockpitApp.loadDismissedSystemEvents();
     this.attachments = new ComposerAttachments((file, name) => this.client.uploadAttachment(file, name), scope => this.renderComposerAttachments(scope));
     this.notificationTracker = notificationTracker ?? new CockpitNotificationTracker(client.baseUrl);
@@ -871,6 +892,7 @@ export class CockpitApp {
   stop(): void {
     this.cancelActiveEffortDrag();
     this.lifetime.abort(); this.live?.stop(); clearInterval(this.timer);
+    clearTimeout(this.projectNoticeTimer); clearTimeout(this.projectInspectTimer);
     this.attachments.clearAll();
     for (const preview of this.attachmentPreviews.values()) void preview.then(url => URL.revokeObjectURL(url), () => undefined);
     this.attachmentPreviews.clear();
@@ -956,6 +978,12 @@ export class CockpitApp {
       });
       for (const key of this.loadedOlderRounds.keys()) if (!historyKeys.has(key)) this.loadedOlderRounds.delete(key);
       for (const key of this.summaryRounds.keys()) if (!historyKeys.has(key)) this.summaryRounds.delete(key);
+      // 刚拖好的顺序还没保存完：轮询带回的旧顺序先按本地顺序排，避免侧栏来回跳
+      if (this.pendingProjectOrder && data.projects?.length) {
+        const order = this.pendingProjectOrder;
+        const rank = (id: string) => { const index = order.indexOf(id); return index < 0 ? order.length : index; };
+        data.projects = [...data.projects].sort((a, b) => rank(a.id) - rank(b.id));
+      }
       this.data = data; this.loadError = '';
       this.syncSkillCatalog(data.engines);
       this.notifyWaiting(data);
@@ -1034,28 +1062,49 @@ export class CockpitApp {
     };
     const projectList = cockpitProjects(this.data);
     const projectGroups = groupActiveSessionsByProject(this.data?.items ?? [], projectList);
+    const projectLabels = disambiguateProjectNames(projectList);
+    const canDragProjects = projectList.length > 1 && this.online && !this.busy;
     const projectGroupsHtml = projectGroups.map(project => {
       const collapsed = this.collapsedProjects.has(project.id);
-      const projectTip = project.name !== project.id ? `${project.name} (${project.id})` : project.name;
-      const legacyCount = projectList.find(candidate => candidate.id === project.id)?.legacyCleanupCount ?? 0;
+      const config = projectList.find(candidate => candidate.id === project.id);
+      const label = projectLabels.get(project.id) ?? project.name;
+      const missing = config?.pathExists === false;
+      const projectTip = config ? projectRowTooltip(config, label) : project.name;
+      const legacyCount = config?.legacyCleanupCount ?? 0;
       const legacyBadge = legacyCount > 0
         ? `<span class="cockpit-project-legacy-badge" data-project-legacy-count="${legacyCount}" title="有 ${legacyCount} 个可安全清理的遗留 Worktree 或分支">${legacyCount}</span>`
         : '';
-      const addBtn = `<button type="button" class="cockpit-project-add" data-project-new="${esc(project.id)}" aria-label="在 ${esc(project.name)} 新建会话" title="在此项目新建会话"><svg viewBox="0 0 14 14" width="14" height="14" aria-hidden="true"><path d="M7 2.5v9M2.5 7h9" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/></svg></button>`;
-      const moreBtn = `<button type="button" class="cockpit-project-more${this.projectMenu?.projectId === project.id ? ' is-open' : ''}${legacyCount > 0 ? ' has-legacy' : ''}" data-project-menu-toggle="${esc(project.id)}" data-project-menu-name="${esc(project.name)}" aria-label="${esc(project.name)} 项目操作" title="项目操作">${legacyBadge}<span aria-hidden="true">⋯</span></button>`;
+      // 目录不在了：不给「在此新建」，只留 ⋯（之后由它提供重新定位与移除）
+      const addBtn = missing ? '' : `<button type="button" class="cockpit-project-add" data-project-new="${esc(project.id)}" aria-label="在 ${esc(label)} 新建会话" title="在此项目新建会话"><svg viewBox="0 0 14 14" width="14" height="14" aria-hidden="true"><path d="M7 2.5v9M2.5 7h9" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/></svg></button>`;
+      const moreBtn = `<button type="button" class="cockpit-project-more${this.projectMenu?.projectId === project.id ? ' is-open' : ''}${legacyCount > 0 ? ' has-legacy' : ''}" data-project-menu-toggle="${esc(project.id)}" data-project-menu-name="${esc(label)}" aria-label="${esc(label)} 项目操作" title="项目操作">${legacyBadge}<span aria-hidden="true">⋯</span></button>`;
+      // 多项目时空项目只占一行；只有一个项目时保留起步说明
       const bodyHtml = project.items.length
-        ? project.items.map(item => renderSessionButton(item, false)).join('')
+        ? `<div class="cockpit-project-sessions">${project.items.map(item => renderSessionButton(item, false)).join('')}</div>`
         : projectList.length > 1
-          ? '<div class="cockpit-nav-empty is-compact"><p>没有进行中的会话</p></div>'
-          : '<div class="cockpit-nav-empty"><p>没有进行中的会话</p><p class="setup-note">在右侧直接开始新会话，运行中与待处理条目会汇总在这里。</p></div>';
-      return `<details class="cockpit-project-group" data-project-group="${esc(project.id)}"${collapsed ? '' : ' open'}><summary class="cockpit-project-row" title="${esc(projectTip)}"><span class="cockpit-project-folder" aria-hidden="true">${RAIL_ICONS.folder}</span><span class="cockpit-project-name">${esc(project.name)}</span>${addBtn}${moreBtn}</summary><div class="cockpit-project-sessions">${bodyHtml}</div></details>`;
+          ? ''
+          : '<div class="cockpit-project-sessions"><div class="cockpit-nav-empty"><p>没有进行中的会话</p><p class="setup-note">在右侧直接开始新会话，运行中与待处理条目会汇总在这里。</p></div></div>';
+      const missingTag = missing ? '<span class="cockpit-project-missing">目录不存在</span>' : '';
+      const rowClass = `cockpit-project-row${missing ? ' is-missing' : ''}${this.flashProjectId === project.id ? ' is-flash' : ''}`;
+      const drag = canDragProjects && config ? ` draggable="true" data-project-drag="${esc(project.id)}" aria-keyshortcuts="Alt+Shift+ArrowUp Alt+Shift+ArrowDown"` : '';
+      return `<details class="cockpit-project-group${project.items.length ? '' : ' is-empty'}" data-project-group="${esc(project.id)}"${missing ? ' data-project-missing="true"' : ''}${collapsed ? '' : ' open'}><summary class="${rowClass}" title="${esc(projectTip)}"${drag}><span class="cockpit-project-folder" aria-hidden="true">${RAIL_ICONS.folder}</span><span class="cockpit-project-name">${esc(label)}</span>${missingTag}${addBtn}${moreBtn}</summary>${bodyHtml}</details>`;
     }).join('');
-    const activeHtml = `<div class="cockpit-projects-label"><span>Projects</span><button type="button" class="cockpit-projects-manage" data-manage-projects aria-label="管理项目" title="管理项目：在工厂的设置里添加或修改本机项目，重启核心后生效">管理</button></div>${projectGroupsHtml}`;
+    const canAddProjects = Boolean(this.data?.available) && this.online && !this.busy && !this.addingProjects;
+    const addProjectBtn = this.data?.available
+      ? `<button type="button" class="cockpit-projects-add" data-add-project aria-label="添加本地项目" aria-keyshortcuts="Shift+Meta+O" title="添加本地项目（⇧⌘O）"${canAddProjects ? '' : ' disabled'}><svg viewBox="0 0 14 14" width="14" height="14" aria-hidden="true"><path d="M7 2.5v9M2.5 7h9" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/></svg></button>`
+      : '';
+    const noticeHtml = this.projectNotice
+      ? `<p class="cockpit-projects-notice${this.projectNotice.tone === 'error' ? ' is-error' : ''}" data-project-notice role="${this.projectNotice.tone === 'error' ? 'alert' : 'status'}">${esc(this.projectNotice.text)}</p>`
+      : '';
+    const noProjectsHtml = this.data?.available && !projectGroups.length
+      ? `<div class="cockpit-projects-empty" data-projects-empty><p>还没有项目</p><button type="button" class="btn-line" data-add-project${canAddProjects ? '' : ' disabled'}>选择本地文件夹</button></div>`
+      : '';
+    const activeHtml = `<div class="cockpit-projects-label"><span>Projects</span>${addProjectBtn}</div>${noticeHtml}${noProjectsHtml}${projectGroupsHtml}`;
     const endedItems = endedGroup.items.filter(item => sessionMatchesQuery(item, this.sessionAgentName(item), this.endedQuery, this.sessionProjectName(item)));
     const endedOpen = this.endedOpen || Boolean(this.endedQuery.trim()) || Boolean(this.selected && endedGroup.items.some(item => item.workItem.id === this.selected));
     const archiveHtml = `<details class="cockpit-group is-ended cockpit-archive" data-ended-drawer${endedOpen ? ' open' : ''}><summary class="cockpit-archive-toggle"><svg class="cockpit-archive-chevron" viewBox="0 0 12 12" width="12" height="12" aria-hidden="true"><path d="M4 2.5L8 6L4 9.5" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/></svg><span>已归档</span><span class="n">${endedGroup.items.length}</span></summary><div class="cockpit-archive-body"><label class="cockpit-ended-search"><span class="sr">搜索已归档会话</span><input data-ended-search type="search" value="${esc(this.endedQuery)}" placeholder="${cockpitProjects(this.data).length > 1 ? '搜索标题、Agent 或项目…' : '搜索已归档会话…'}" aria-label="搜索已归档会话"></label>${endedItems.map(item => renderSessionButton(item, true)).join('') || `<p class="cockpit-group-empty">${this.endedQuery ? '没有匹配的会话' : '归档或验收后的会话留在这里'}</p>`}</div></details>`;
     const navHead = `<div class="cockpit-nav-head"><button class="cockpit-nav-new${!this.selected ? ' is-selected' : ''}" type="button" data-new-session><svg viewBox="0 0 14 14" width="14" height="14" aria-hidden="true"><path d="M7 2.5v9M2.5 7h9" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/></svg><span>新建会话</span><kbd>⌘N</kbd></button><button class="cockpit-nav-jump" type="button" data-jump aria-label="跳转会话" title="跳转会话 (⌘K)"><svg viewBox="0 0 14 14" width="14" height="14" aria-hidden="true"><circle cx="6" cy="6" r="4" fill="none" stroke="currentColor" stroke-width="1.4"/><path d="M9.2 9.2L12.2 12.2" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"/></svg></button></div>`;
-    nav.innerHTML = `${navHead}<div class="cockpit-nav-active">${activeHtml}</div>${archiveHtml}`;
+    // 拖拽项目期间不重画侧栏：换掉被拖的元素会让浏览器直接结束这次拖拽
+    if (!this.projectDrag) nav.innerHTML = `${navHead}<div class="cockpit-nav-active">${activeHtml}</div>${archiveHtml}`;
     const activeBox = nav.querySelector<HTMLElement>('.cockpit-nav-active');
     if (activeBox) activeBox.scrollTop = activeScrollTop;
     const archiveBox = nav.querySelector<HTMLElement>('.cockpit-archive-body');
@@ -1322,7 +1371,7 @@ export class CockpitApp {
   private sessionProjectName(item: CockpitItem): string | undefined {
     const projects = cockpitProjects(this.data);
     if (projects.length < 2) return undefined;
-    return projects.find(project => project.id === item.workItem.projectId)?.name ?? item.workItem.projectId;
+    return disambiguateProjectNames(projects).get(item.workItem.projectId) ?? item.workItem.projectId;
   }
 
   /** 会话头部的项目徽标：只有一个项目时不显示 */
@@ -1352,16 +1401,19 @@ export class CockpitApp {
     const projects = cockpitProjects(this.data);
     const selected = this.newProject();
     if (!selected) return '';
-    if (projects.length < 2) return `<span class="cockpit-project-pill">${esc(selected.name)}</span>`;
+    const labels = disambiguateProjectNames(projects);
+    const labelOf = (project: CockpitProject) => labels.get(project.id) ?? project.name;
+    if (projects.length < 2) return `<span class="cockpit-project-pill" title="${esc(projectRowTooltip(selected, labelOf(selected)))}">${esc(labelOf(selected))}</span>`;
     const open = !disabled && this.projectPopoverOpen;
     const popoverBody = open
       ? `<div class="cockpit-picker-head"><span class="cockpit-picker-title">选择项目</span></div><div class="cockpit-picker-list" role="listbox" aria-label="项目">${projects.map(project => {
           const active = project.id === selected.id;
-          const tip = project.name !== project.id ? `${project.name} (${project.id})` : project.name;
-          return `<button type="button" class="cockpit-picker-option${active ? ' is-selected' : ''}" role="option" aria-selected="${active}" tabindex="${active ? '0' : '-1'}" data-project-pick="${esc(project.id)}" title="${esc(tip)}"><span class="cockpit-project-folder" aria-hidden="true">${RAIL_ICONS.folder}</span><span class="cockpit-picker-option-main"><span class="cockpit-picker-option-label">${esc(project.name)}</span></span><span class="cockpit-picker-check">${active ? RAIL_ICONS.check : ''}</span></button>`;
-        }).join('')}</div>`
+          const label = labelOf(project);
+          const missing = project.pathExists === false;
+          return `<button type="button" class="cockpit-picker-option${active ? ' is-selected' : ''}${missing ? ' is-missing' : ''}" role="option" aria-selected="${active}" tabindex="${active ? '0' : '-1'}" data-project-pick="${esc(project.id)}" title="${esc(projectRowTooltip(project, label))}"><span class="cockpit-project-folder" aria-hidden="true">${RAIL_ICONS.folder}</span><span class="cockpit-picker-option-main"><span class="cockpit-picker-option-label">${esc(label)}</span>${missing ? '<span class="cockpit-picker-option-sub">目录不存在</span>' : ''}</span><span class="cockpit-picker-check">${active ? RAIL_ICONS.check : ''}</span></button>`;
+        }).join('')}</div><button type="button" class="cockpit-picker-option cockpit-picker-add" data-add-project title="添加本地项目（⇧⌘O）"><span class="cockpit-project-folder" aria-hidden="true"><svg viewBox="0 0 14 14" width="14" height="14" aria-hidden="true"><path d="M7 2.5v9M2.5 7h9" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/></svg></span><span class="cockpit-picker-option-main"><span class="cockpit-picker-option-label">添加本地项目…</span></span></button>`
       : '';
-    return `<span class="cockpit-picker-anchor cockpit-project-anchor"><button type="button" class="cockpit-project-pill cockpit-project-pick${open ? ' is-open' : ''}" data-project-pick-toggle aria-label="项目：${esc(selected.name)}" aria-haspopup="dialog" aria-expanded="${open}" aria-controls="cockpit-project-new" title="切换项目"${disabled ? ' disabled' : ''}><span>${esc(selected.name)}</span><svg viewBox="0 0 12 12" width="12" height="12" aria-hidden="true"><path d="M3 4.5L6 7.5L9 4.5" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/></svg></button><div id="cockpit-project-new" class="cockpit-picker-popover cockpit-project-popover" data-project-popover role="dialog" aria-label="选择项目"${open ? '' : ' hidden'}>${popoverBody}</div></span>`;
+    return `<span class="cockpit-picker-anchor cockpit-project-anchor"><button type="button" class="cockpit-project-pill cockpit-project-pick${open ? ' is-open' : ''}" data-project-pick-toggle aria-label="项目：${esc(labelOf(selected))}" aria-haspopup="dialog" aria-expanded="${open}" aria-controls="cockpit-project-new" title="切换项目"${disabled ? ' disabled' : ''}><span>${esc(labelOf(selected))}</span><svg viewBox="0 0 12 12" width="12" height="12" aria-hidden="true"><path d="M3 4.5L6 7.5L9 4.5" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/></svg></button><div id="cockpit-project-new" class="cockpit-picker-popover cockpit-project-popover" data-project-popover role="dialog" aria-label="选择项目"${open ? '' : ' hidden'}>${popoverBody}</div></span>`;
   }
 
   private syncNewProjectControl(): void {
@@ -1369,7 +1421,7 @@ export class CockpitApp {
     if (!wrap) return;
     const disabled = !this.online || this.busy || !this.data?.available;
     const projects = cockpitProjects(this.data);
-    const key = JSON.stringify([projects.map(project => [project.id, project.name]), this.newProject()?.id, this.projectPopoverOpen, disabled]);
+    const key = JSON.stringify([projects.map(project => [project.id, project.name, project.workspaceDir, project.pathExists, project.currentBranch, project.remoteLabel]), this.newProject()?.id, this.projectPopoverOpen, disabled]);
     if (wrap.dataset.projectKey === key) return;
     wrap.dataset.projectKey = key;
     wrap.innerHTML = this.renderNewProjectControl(disabled);
@@ -1826,6 +1878,17 @@ export class CockpitApp {
     });
   }
 
+  /** 读这个核心上折叠了的项目组（偏好按核心地址分开存） */
+  private static loadCollapsedProjects(baseUrl: string): string[] {
+    const map = loadPreference<Record<string, unknown>>('collapsedProjects', {});
+    const list = map && typeof map === 'object' ? map[baseUrl] : undefined;
+    return Array.isArray(list) ? list.filter((id): id is string => typeof id === 'string') : [];
+  }
+  private saveCollapsedProjects(): void {
+    const prev = loadPreference<Record<string, string[]>>('collapsedProjects', {});
+    const next = { ...(prev && typeof prev === 'object' ? prev : {}), [this.client.baseUrl]: [...this.collapsedProjects] };
+    savePreference('collapsedProjects', next);
+  }
   private static loadRememberedWorkspaceMode(projectId: string): WorkspaceMode | undefined {
     const map = loadPreference<Record<string, unknown>>('workspaceModes', {});
     const saved = map && typeof map === 'object' ? map[projectId] : undefined;
@@ -1920,6 +1983,18 @@ export class CockpitApp {
   private renderNew(): void {
     const content = this.root.querySelector<HTMLElement>('[data-cockpit-content]')!;
     delete content.dataset.session;
+    // 一个项目都没有：主区只给「选择本地文件夹」，没有可发送的输入框
+    if (this.data?.available && !cockpitProjects(this.data).length) {
+      const canAdd = this.online && !this.busy && !this.addingProjects;
+      const emptyKey = JSON.stringify([canAdd]);
+      if (!content.querySelector('[data-new-no-projects]') || content.dataset.emptyKey !== emptyKey) {
+        content.dataset.emptyKey = emptyKey;
+        content.innerHTML = `<div class="cockpit-new cockpit-new-empty" data-new-no-projects><div class="cockpit-new-inner"><div class="cockpit-new-head"><h1>添加一个本地项目开始</h1></div><button type="button" class="btn-ink" data-add-project${canAdd ? '' : ' disabled'}>选择本地文件夹</button><p class="cockpit-local-note">选中的文件夹会出现在左侧 Projects，是 Git 仓库时自动识别分支与远端。</p></div></div>`;
+      }
+      this.formKey = '';
+      return;
+    }
+    delete content.dataset.emptyKey;
     this.syncNewWorkspaceState();
     const agents = this.newAgents();
     if (agents.length && !agents.some(agent => agent.id === this.newAgent)) {
@@ -1936,7 +2011,7 @@ export class CockpitApp {
     const controlsDisabled = !this.online || this.busy || !this.data?.available || !agents.length;
     const existingForm = content.querySelector('[data-session-new]');
     const focusedInsideForm = Boolean(document.activeElement?.closest?.('[data-session-new]'));
-    if (!existingForm || (this.formKey !== key && !focusedInsideForm)) {
+    if (!existingForm || content.querySelector('[data-new-no-projects]') || (this.formKey !== key && !focusedInsideForm)) {
       this.formKey = key;
       content.innerHTML = `<div class="cockpit-new"><div class="cockpit-new-inner"><div class="cockpit-new-head"><h1>开始新会话</h1><p class="cockpit-new-intro"><span data-new-project-wrap></span><span data-new-workspace-intro>本地目录运行，按轮读结果再验收</span></p></div>
         <div data-new-worktree-notice></div>
@@ -1972,8 +2047,11 @@ export class CockpitApp {
     if (agentEmpty) {
       const project = this.newProject();
       const empty = Boolean(this.data?.available && this.data.agents.length && project && !agents.length);
-      agentEmpty.hidden = !empty;
-      agentEmpty.textContent = empty ? `没有能用于「${project!.name}」的 Agent。在工厂的设置里给 Agent 加上这个项目，重启核心后生效。` : '';
+      const missing = project?.pathExists === false;
+      agentEmpty.hidden = !empty && !missing;
+      agentEmpty.textContent = missing
+        ? `「${project!.name}」的目录不存在，可能已被移动或删除。重新定位文件夹后再开会话。`
+        : empty ? `没有能用于「${project!.name}」的 Agent。在工厂的设置里给 Agent 加上这个项目，重启核心后生效。` : '';
     }
     this.syncNewAgentControl();
     this.syncNewWorkspaceControls();
@@ -1986,6 +2064,9 @@ export class CockpitApp {
         button.disabled = controlsDisabled;
       }
     }
+    // 目录已不在磁盘上：核心会拒绝新建，提交按钮先停用
+    const submitButton = content.querySelector<HTMLButtonElement>('[data-session-new] button[type="submit"]');
+    if (submitButton && this.newProject()?.pathExists === false) submitButton.disabled = true;
     const newComposerDisabled = !this.online || this.busy || !this.data?.available;
     for (const input of content.querySelectorAll<HTMLTextAreaElement | HTMLSelectElement | HTMLInputElement>('[data-session-new] textarea, [data-session-new] select, [data-session-new] input:not([type="hidden"])')) {
       input.disabled = newComposerDisabled;
@@ -3071,13 +3152,52 @@ export class CockpitApp {
 
   private bind(): void {
     const signal = this.lifetime.signal;
+    // 侧栏项目拖拽排序（HTML5 拖放；窗口关掉了原生拖放，WebView 里照常可用）
+    this.root.addEventListener('dragstart', event => {
+      const row = (event.target as Element).closest?.<HTMLElement>('[data-project-drag]');
+      if (!row || !this.online || this.busy) return;
+      const id = row.dataset.projectDrag!;
+      this.closeProjectMenu();
+      this.projectDrag = { id };
+      const dragEvent = event as DragEvent;
+      if (dragEvent.dataTransfer) {
+        dragEvent.dataTransfer.effectAllowed = 'move';
+        dragEvent.dataTransfer.setData('text/plain', id);
+      }
+      row.closest('[data-project-group]')?.classList.add('is-dragging');
+    }, { signal });
+    this.root.addEventListener('dragover', event => {
+      if (!this.projectDrag) return;
+      const group = (event.target as Element).closest?.<HTMLElement>('[data-cockpit-nav] [data-project-group]') ?? null;
+      if (!group) return;
+      event.preventDefault();
+      const dragEvent = event as DragEvent;
+      if (dragEvent.dataTransfer) dragEvent.dataTransfer.dropEffect = 'move';
+      this.updateProjectDropTarget(group, (event as MouseEvent).clientY ?? 0);
+    }, { signal });
+    this.root.addEventListener('drop', event => {
+      if (!this.projectDrag) return;
+      event.preventDefault();
+      event.stopPropagation();
+      const { id, overId, placement } = this.projectDrag;
+      this.endProjectDrag();
+      if (overId && placement) void this.moveProject(id, overId, placement);
+      else this.render();
+    }, { signal, capture: true });
+    this.root.addEventListener('dragend', () => {
+      if (!this.projectDrag) return;
+      this.endProjectDrag();
+      this.render();
+    }, { signal });
     this.root.addEventListener('toggle', event => {
       const details = event.target as HTMLDetailsElement;
       if (details.matches?.('[data-ended-drawer]')) { this.endedOpen = details.open; return; }
       if (details.matches?.('[data-project-group]')) {
         const projectId = details.dataset.projectGroup!;
+        const wasCollapsed = this.collapsedProjects.has(projectId);
         if (details.open) this.collapsedProjects.delete(projectId);
         else this.collapsedProjects.add(projectId);
+        if (wasCollapsed === details.open) this.saveCollapsedProjects();
         return;
       }
       if (details.matches?.('details.session-process[data-turn]') && this.current) {
@@ -3460,10 +3580,11 @@ export class CockpitApp {
         event.preventDefault();
         event.stopPropagation();
         if (!this.online || this.busy) return;
+        if (cockpitProjects(this.data).find(project => project.id === target.dataset.projectNew)?.pathExists === false) return;
         this.newSessionIn(target.dataset.projectNew);
         return;
       }
-      if (target.hasAttribute('data-manage-projects')) { this.onFactory(undefined, 'project'); return; }
+      if (target.hasAttribute('data-add-project')) { void this.addProjects(); return; }
       if (target.dataset.projectMenuToggle) {
         event.preventDefault();
         event.stopPropagation();
@@ -3482,14 +3603,28 @@ export class CockpitApp {
       }
       if (target.dataset.projectMenuAction) {
         const menuState = this.projectMenu;
-        const action = target.dataset.projectMenuAction as 'new-session' | 'cleanup-worktrees';
+        const action = target.dataset.projectMenuAction as 'new-session' | 'cleanup-worktrees' | 'relocate' | 'reveal' | 'terminal' | 'rename' | 'settings' | 'remove';
         this.closeProjectMenu();
+        if (menuState && action !== 'new-session' && action !== 'cleanup-worktrees') {
+          this.runProjectMenuAction(action, menuState.projectId, menuState.projectName);
+          return;
+        }
         if (!menuState) return;
         if (action === 'new-session') {
           this.newSessionIn(menuState.projectId);
         } else if (action === 'cleanup-worktrees') {
           this.openProjectCleanupDialog(menuState.projectId, menuState.projectName);
         }
+        return;
+      }
+      if (target.hasAttribute('data-project-remove-confirm') && this.confirmDialog?.kind === 'project-remove') {
+        void this.submitProjectRemove();
+        return;
+      }
+      if (target.dataset.projectRemoveOpen && this.confirmDialog?.kind === 'project-remove') {
+        const id = target.dataset.projectRemoveOpen;
+        this.closeConfirmDialog();
+        this.select(id);
         return;
       }
       if (target.hasAttribute('data-project-cleanup-run') && this.confirmDialog?.kind === 'project-cleanup') {
@@ -3693,6 +3828,14 @@ export class CockpitApp {
       }
       const input = event.target as HTMLInputElement;
       if (input.hasAttribute('data-ended-search')) { this.endedQuery = input.value; this.render(); return; }
+      if (input.hasAttribute('data-project-rename-input') && this.confirmDialog?.kind === 'project-rename') { this.confirmDialog.name = input.value; return; }
+      if (input.hasAttribute('data-project-setup-input') && this.confirmDialog?.kind === 'project-settings') { this.confirmDialog.setupCommand = input.value; return; }
+      if (input.hasAttribute('data-project-cleanup-input') && this.confirmDialog?.kind === 'project-settings') { this.confirmDialog.cleanupCommand = input.value; return; }
+      if (input.hasAttribute('data-project-path-input') && this.confirmDialog?.kind === 'project-add-path') {
+        this.confirmDialog.path = input.value;
+        this.scheduleProjectInspect();
+        return;
+      }
       if (input.hasAttribute('data-branch-name-input') && this.confirmDialog?.kind === 'create-branch') {
         this.confirmDialog.name = input.value;
         if (this.confirmDialog.error) {
@@ -3861,6 +4004,10 @@ export class CockpitApp {
     }, { signal });
     this.root.addEventListener('change', event => {
       const checkbox = event.target as HTMLInputElement;
+      if (checkbox.hasAttribute?.('data-project-remove-choice') && this.confirmDialog?.kind === 'project-remove' && checkbox.checked) {
+        this.confirmDialog.choice = checkbox.value === 'keep' ? 'keep' : 'unload';
+        return;
+      }
       if (checkbox.hasAttribute?.('data-confirm-remove-worktree') && this.confirmDialog?.kind === 'delete') {
         this.confirmDialog.removeWorktree = checkbox.checked;
         return;
@@ -4030,6 +4177,12 @@ export class CockpitApp {
         void this.submitCreateBranch();
         return;
       }
+      if (form.hasAttribute('data-project-add-form')) {
+        void this.submitProjectAddPath();
+        return;
+      }
+      if (form.hasAttribute('data-project-rename-form')) { void this.submitProjectRename(); return; }
+      if (form.hasAttribute('data-project-settings-form')) { void this.submitProjectSettings(); return; }
       if (form.hasAttribute('data-local-to-worktree-form')) {
         void this.submitLocalToWorktree();
         return;
@@ -4132,6 +4285,30 @@ export class CockpitApp {
       if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === 'k') {
         event.preventDefault();
         if (!this.busy) this.openPalette();
+      }
+      // ⇧⌘O 添加本地项目；输入法组字中或已有弹窗时不响应
+      if ((event.metaKey || event.ctrlKey) && event.shiftKey && !event.altKey && event.key.toLowerCase() === 'o') {
+        if (event.isComposing || event.keyCode === 229) return;
+        event.preventDefault();
+        if (!this.root.querySelector('dialog[open]')) void this.addProjects();
+        return;
+      }
+      // 键盘重排：聚焦项目行时 ⌥⇧↑ / ⌥⇧↓
+      if (event.altKey && event.shiftKey && (event.key === 'ArrowUp' || event.key === 'ArrowDown')) {
+        const row = (event.target as Element).closest?.<HTMLElement>('[data-project-drag]');
+        if (row) {
+          event.preventDefault();
+          const id = row.dataset.projectDrag!;
+          const ids = cockpitProjects(this.data).map(project => project.id);
+          const index = ids.indexOf(id);
+          const neighbor = ids[index + (event.key === 'ArrowUp' ? -1 : 1)];
+          if (index >= 0 && neighbor) {
+            void this.moveProject(id, neighbor, event.key === 'ArrowUp' ? 'before' : 'after').then(() => {
+              [...this.root.querySelectorAll<HTMLElement>('[data-project-drag]')].find(el => el.dataset.projectDrag === id)?.focus();
+            });
+          }
+          return;
+        }
       }
       if ((event.metaKey || event.ctrlKey) && event.key === 'Enter') { const form = (event.target as Element).closest<HTMLFormElement>('form'); if (form) { event.preventDefault(); this.slashCtrl.close(); if (!form.querySelector<HTMLButtonElement>('button[type="submit"]')?.disabled) form.requestSubmit(); } }
       if (event.altKey && (event.key === 'ArrowUp' || event.key === 'ArrowDown')) {
@@ -4524,15 +4701,30 @@ export class CockpitApp {
     this.syncProjectMenuToggleHighlight();
     const { projectId, projectName, x, y } = this.projectMenu;
     const disabled = !this.online || this.busy ? ' disabled' : '';
-    const legacyCount = cockpitProjects(this.data).find(project => project.id === projectId)?.legacyCleanupCount ?? 0;
-    const nextKey = JSON.stringify([projectId, projectName, legacyCount, x, y, this.online, this.busy]);
+    const project = cockpitProjects(this.data).find(candidate => candidate.id === projectId);
+    const legacyCount = project?.legacyCleanupCount ?? 0;
+    const missing = project?.pathExists === false;
+    const native = this.canOpenProjectNatively();
+    const nextKey = JSON.stringify([projectId, projectName, legacyCount, missing, native, x, y, this.online, this.busy]);
     if (this.projectMenuKey === nextKey && !menu.hidden) return;
     this.projectMenuKey = nextKey;
     const countTag = legacyCount > 0 ? `<span class="cockpit-project-legacy-badge">${legacyCount}</span>` : '';
-    menu.innerHTML = `
-      <button type="button" class="cockpit-menu-row cockpit-context-item" role="menuitem" data-project-menu-action="new-session"${disabled}><span>在此项目新建会话</span></button>
-      <button type="button" class="cockpit-menu-row cockpit-context-item" role="menuitem" data-project-menu-action="cleanup-worktrees"${disabled}><span>清理本项目 Worktree 与遗留分支…</span>${countTag}</button>
-    `;
+    const row = (action: string, label: string, extra = '', off = false, tone = '') =>
+      `<button type="button" class="cockpit-menu-row cockpit-context-item${tone}" role="menuitem" data-project-menu-action="${action}"${disabled || (off ? ' disabled' : '')}><span>${label}</span>${extra}</button>`;
+    // 目录不在了：「重新定位文件夹…」置顶，依赖目录的操作停用
+    const relocate = row('relocate', '重新定位文件夹…');
+    menu.innerHTML = [
+      missing ? relocate : '',
+      row('new-session', '在此项目新建会话', '', missing),
+      missing ? '' : relocate,
+      native ? row('reveal', '在 Finder 中显示', '', missing) : '',
+      native ? row('terminal', '在终端中打开', '', missing) : '',
+      row('rename', '重命名…'),
+      row('settings', '项目设置…'),
+      row('cleanup-worktrees', '清理本项目 Worktree 与遗留分支…', countTag),
+      '<div class="cockpit-context-sep" role="separator"></div>',
+      row('remove', '从列表移除', '', false, ' is-danger'),
+    ].join('');
     menu.hidden = false;
     menu.style.left = `${x}px`;
     menu.style.top = `${y}px`;
@@ -4546,6 +4738,392 @@ export class CockpitApp {
       menu.style.left = `${Math.max(pad, Math.min(x, maxX))}px`;
       menu.style.top = `${Math.max(pad, Math.min(y, maxY))}px`;
     }
+  }
+
+  /** 侧栏项目区的提示：写一行、几秒后自动消失（错误留得久一些） */
+  private showProjectNotice(text: string, tone: 'info' | 'error' = 'info'): void {
+    clearTimeout(this.projectNoticeTimer);
+    this.projectNotice = { text, tone };
+    this.projectNoticeTimer = setTimeout(() => { this.projectNotice = undefined; this.render(); }, tone === 'error' ? 10_000 : 6_000);
+    this.render();
+  }
+
+  /** 展开并短暂高亮一个项目（刚加入或已在列表中） */
+  private revealProject(projectId: string): void {
+    if (this.collapsedProjects.delete(projectId)) this.saveCollapsedProjects();
+    this.flashProjectId = projectId;
+    setTimeout(() => {
+      if (this.flashProjectId !== projectId) return;
+      this.flashProjectId = undefined;
+      this.render();
+    }, 1_600);
+    this.render();
+    if (typeof requestAnimationFrame === 'function') {
+      requestAnimationFrame(() => [...this.root.querySelectorAll<HTMLElement>('[data-project-group]')].find(el => el.dataset.projectGroup === projectId)?.scrollIntoView?.({ block: 'nearest' }));
+    }
+  }
+
+  /** 用核心返回的最新项目列表替换本地快照（写操作后立即可见，不等下一次轮询） */
+  private applyProjectList(projects: CockpitProject[]): void {
+    if (!this.data) return;
+    const defaultId = this.data.defaultProjectId;
+    const project = (defaultId && projects.find(candidate => candidate.id === defaultId)) || this.data.project;
+    this.data = { ...this.data, projects, ...(project ? { project } : {}) };
+  }
+
+  /** 同机核心且在偃师 App 里：可以直接用 macOS 原生文件夹选择器；否则用路径输入弹层 */
+  private canPickNativeFolders(): boolean {
+    return this.opener.canOpenPaths && typeof this.opener.pickFolders === 'function' && isLoopbackCoreUrl(this.client.baseUrl);
+  }
+
+  /** 侧栏「+」/ ⇧⌘O：同机直接弹原生选择器（可多选），远端核心或浏览器调试时弹路径输入框 */
+  private async addProjects(): Promise<void> {
+    if (this.addingProjects || this.busy || !this.online || !this.data?.available) return;
+    this.projectPopoverOpen = false;
+    this.closeProjectMenu();
+    if (!this.canPickNativeFolders()) { this.openProjectAddPathDialog(); return; }
+    this.addingProjects = true;
+    this.render();
+    let paths: string[];
+    try {
+      paths = await this.opener.pickFolders!({ multiple: true });
+    } catch (error) {
+      this.addingProjects = false;
+      this.showProjectNotice(`没有打开文件夹选择器：${(error as Error).message}`, 'error');
+      return;
+    }
+    this.addingProjects = false;
+    if (!paths.length || this.lifetime.signal.aborted) { this.render(); return; }
+    const result = await this.submitProjectPaths(paths);
+    if (result.error) this.showProjectNotice(`没有添加：${result.error}`, 'error');
+  }
+
+  /**
+   * 把路径交给核心添加，并按结果联动侧栏与新建页：新加 / 恢复的第一个成为新建会话的项目，
+   * 已在列表中的展开高亮，被拒绝的写进提示。
+   * @returns 核心直接拒绝（单个无效路径返回 400 等）时的原因；否则逐项结论
+   */
+  private async submitProjectPaths(paths: string[]): Promise<{ error?: string; outcome?: ReturnType<typeof summarizeProjectAdd> }> {
+    if (this.busy || !this.online) return { error: '核心未连接' };
+    this.busy = true;
+    this.addingProjects = true;
+    this.render();
+    try {
+      const response = await this.client.addCockpitProjects(paths);
+      this.applyProjectList(response.projects);
+      const outcome = summarizeProjectAdd(response.results);
+      this.busy = false;
+      this.addingProjects = false;
+      if (outcome.focusProjectId) {
+        if (this.confirmDialog?.kind === 'project-add-path') this.closeConfirmDialog();
+        this.newSessionIn(outcome.focusProjectId);
+        this.revealProject(outcome.focusProjectId);
+      } else if (outcome.existingProjectId) {
+        if (this.confirmDialog?.kind === 'project-add-path') this.closeConfirmDialog();
+        this.revealProject(outcome.existingProjectId);
+      }
+      if (outcome.notice && (outcome.focusProjectId || outcome.existingProjectId || this.confirmDialog?.kind !== 'project-add-path')) {
+        this.showProjectNotice(outcome.notice.text, outcome.notice.tone);
+      }
+      return { outcome };
+    } catch (error) {
+      return { error: (error as Error).message };
+    } finally {
+      this.busy = false;
+      this.addingProjects = false;
+      void this.refresh();
+      this.render();
+    }
+  }
+
+  /** 远端核心 / 浏览器调试：路径输入弹层（核心那台机器上的路径），输入时预检目录与 Git 概要 */
+  private openProjectAddPathDialog(relocate?: { projectId: string; projectName: string }): void {
+    this.closeProjectMenu();
+    this.confirmDialog = { kind: 'project-add-path', path: '', inspecting: false, ...(relocate ? { relocate } : {}) };
+    this.confirmDialogKey = '';
+    this.renderConfirmDialog();
+    this.root.querySelector<HTMLInputElement>('[data-project-path-input]')?.focus();
+  }
+
+  /** 路径草稿变了：防抖后预检；只认最后一次请求的结果 */
+  private scheduleProjectInspect(): void {
+    const dlg = this.confirmDialog;
+    if (dlg?.kind !== 'project-add-path') return;
+    clearTimeout(this.projectInspectTimer);
+    const seq = ++this.projectInspectSeq;
+    const path = dlg.path.trim();
+    dlg.result = undefined;
+    dlg.error = undefined;
+    dlg.inspecting = Boolean(path);
+    this.syncProjectAddPathControls();
+    if (!path) return;
+    this.projectInspectTimer = setTimeout(() => {
+      void this.client.inspectCockpitProjectPath(path, this.lifetime.signal).then(result => {
+        if (seq !== this.projectInspectSeq || this.confirmDialog?.kind !== 'project-add-path') return;
+        this.confirmDialog.inspecting = false;
+        this.confirmDialog.result = result;
+        this.syncProjectAddPathControls();
+      }, error => {
+        if (seq !== this.projectInspectSeq || this.confirmDialog?.kind !== 'project-add-path' || this.lifetime.signal.aborted) return;
+        this.confirmDialog.inspecting = false;
+        this.confirmDialog.error = (error as Error).message;
+        this.syncProjectAddPathControls();
+      });
+    }, 250);
+  }
+
+  /** 只更新路径弹层的预览、错误与按钮，不重建输入框（保住光标与输入法状态） */
+  private syncProjectAddPathControls(): void {
+    const dlg = this.confirmDialog;
+    if (dlg?.kind !== 'project-add-path') return;
+    const dialog = this.root.querySelector<HTMLElement>('[data-session-confirm]');
+    if (!dialog) return;
+    const preview = dialog.querySelector<HTMLElement>('[data-project-path-preview]');
+    const errorEl = dialog.querySelector<HTMLElement>('[data-project-path-error]');
+    const submit = dialog.querySelector<HTMLButtonElement>('[data-project-path-submit]');
+    const result = dlg.result;
+    const rejected = result?.rejectedReason ?? undefined;
+    if (preview) {
+      let html = '';
+      if (dlg.inspecting) html = '<span class="cockpit-path-preview-muted">正在检查…</span>';
+      else if (result && !rejected) {
+        const git = result.git;
+        const gitText = git?.isGitRepo
+          ? [git.currentBranch ? `分支 ${git.currentBranch}` : 'Git 仓库', git.remoteLabel, git.relativeSubdir ? `仓库子目录 ${git.relativeSubdir}` : ''].filter(Boolean).join(' · ')
+          : '非 Git 目录 · 只能在本地目录运行';
+        const state = dlg.relocate
+          ? (result.alreadyAdded && result.existingProjectId !== dlg.relocate.projectId ? '这个文件夹已是另一个项目' : '')
+          : result.alreadyAdded ? '已在列表中' : result.hiddenProjectId ? '曾经添加过，加入后恢复历史会话' : '';
+        html = `<span class="cockpit-path-preview-name">${esc(result.suggestedName ?? '')}</span><span class="cockpit-path-preview-muted">${esc(gitText)}</span>${state ? `<span class="cockpit-path-preview-muted" data-project-path-state>${esc(state)}</span>` : ''}${result.resolvedPath ? `<code class="cockpit-path-preview-path">${esc(result.resolvedPath)}</code>` : ''}`;
+      }
+      preview.innerHTML = html;
+      preview.hidden = !html;
+    }
+    const message = dlg.error ?? rejected ?? '';
+    if (errorEl) { errorEl.textContent = message; errorEl.hidden = !message; }
+    const input = dialog.querySelector<HTMLInputElement>('[data-project-path-input]');
+    if (input) input.disabled = !this.online || this.busy;
+    const cancel = dialog.querySelector<HTMLButtonElement>('[data-confirm-cancel]');
+    if (cancel) cancel.disabled = this.busy;
+    if (submit) {
+      submit.disabled = !this.online || this.busy || !dlg.path.trim() || Boolean(rejected && !dlg.inspecting);
+      submit.textContent = dlg.relocate ? '重新定位' : result?.alreadyAdded && !dlg.inspecting ? '定位到该项目' : '添加';
+    }
+  }
+
+  private async submitProjectAddPath(): Promise<void> {
+    const dlg = this.confirmDialog;
+    if (dlg?.kind !== 'project-add-path' || this.busy) return;
+    const path = dlg.path.trim();
+    if (!path) return;
+    clearTimeout(this.projectInspectTimer);
+    this.projectInspectSeq++;
+    dlg.inspecting = false;
+    if (dlg.relocate) {
+      const { projectId, projectName } = dlg.relocate;
+      const error = await this.patchProject(projectId, { workspaceDir: path });
+      if (this.confirmDialog?.kind !== 'project-add-path') return;
+      if (error) { this.confirmDialog.error = error; this.syncProjectAddPathControls(); return; }
+      this.closeConfirmDialog();
+      this.revealProject(projectId);
+      this.showProjectNotice(`「${projectName}」已指向 ${path}，原有会话保留`);
+      return;
+    }
+    const result = await this.submitProjectPaths([path]);
+    if (this.confirmDialog?.kind !== 'project-add-path') return;
+    const rejected = result.outcome && !result.outcome.focusProjectId && !result.outcome.existingProjectId ? result.outcome.notice?.text : undefined;
+    this.confirmDialog.error = result.error ?? rejected ?? '目录没有加入';
+    this.syncProjectAddPathControls();
+  }
+
+  /** 能在本机打开项目目录（Finder / 终端）：偃师 App 里、同机核心且外壳提供了这些命令 */
+  private canOpenProjectNatively(): boolean {
+    return this.opener.canOpenPaths && isLoopbackCoreUrl(this.client.baseUrl)
+      && typeof this.opener.openProjectInFinder === 'function' && typeof this.opener.openProjectInTerminal === 'function';
+  }
+
+  /** 项目 ⋯ 菜单里除「新建会话」「清理」以外的动作 */
+  private runProjectMenuAction(action: 'relocate' | 'reveal' | 'terminal' | 'rename' | 'settings' | 'remove', projectId: string, projectName: string): void {
+    const project = cockpitProjects(this.data).find(candidate => candidate.id === projectId);
+    if (!project || !this.online || this.busy) return;
+    if (action === 'reveal' || action === 'terminal') {
+      if (!project.workspaceDir || project.pathExists === false) return;
+      const open = action === 'reveal' ? this.opener.openProjectInFinder : this.opener.openProjectInTerminal;
+      void open?.call(this.opener, project.workspaceDir).catch(error => {
+        this.showProjectNotice(`${action === 'reveal' ? '没有在 Finder 中打开' : '没有在终端中打开'}：${(error as Error).message}`, 'error');
+      });
+      return;
+    }
+    if (action === 'relocate') { void this.relocateProject(projectId, projectName); return; }
+    if (action === 'rename') {
+      const defaultName = project.workspaceDir?.split(/[\\/]+/).filter(Boolean).at(-1) ?? project.id;
+      this.confirmDialog = { kind: 'project-rename', projectId, name: project.customName ? project.name : '', defaultName };
+    } else if (action === 'settings') {
+      this.confirmDialog = { kind: 'project-settings', projectId, setupCommand: project.worktree?.setupCommand ?? '', cleanupCommand: project.worktree?.cleanupCommand ?? '' };
+    } else {
+      this.openProjectRemoveDialog(projectId, projectName);
+      return;
+    }
+    this.confirmDialogKey = '';
+    this.renderConfirmDialog();
+    this.root.querySelector<HTMLInputElement>('[data-session-confirm] input')?.focus();
+  }
+
+  /** 重新定位文件夹：同机直接弹原生单选；远端核心或浏览器调试用路径输入弹层 */
+  private async relocateProject(projectId: string, projectName: string): Promise<void> {
+    if (!this.canPickNativeFolders()) { this.openProjectAddPathDialog({ projectId, projectName }); return; }
+    let paths: string[];
+    try {
+      paths = await this.opener.pickFolders!({ multiple: false });
+    } catch (error) {
+      this.showProjectNotice(`没有打开文件夹选择器：${(error as Error).message}`, 'error');
+      return;
+    }
+    if (!paths[0] || this.lifetime.signal.aborted) return;
+    const error = await this.patchProject(projectId, { workspaceDir: paths[0] });
+    if (error) this.showProjectNotice(`没有重新定位「${projectName}」：${error}`, 'error');
+    else { this.revealProject(projectId); this.showProjectNotice(`「${projectName}」已指向 ${paths[0]}，原有会话保留`); }
+  }
+
+  /**
+   * 热更新项目（别名 / Worktree 钩子 / 目录），成功后立即换上核心返回的项目列表。
+   * @returns 失败原因；成功时 undefined
+   */
+  private async patchProject(projectId: string, patch: import('../cockpit.js').CockpitProjectPatch): Promise<string | undefined> {
+    if (this.busy || !this.online) return '核心未连接';
+    this.busy = true;
+    this.render();
+    try {
+      const response = await this.client.updateCockpitProject(projectId, patch);
+      this.applyProjectList(response.projects);
+      return undefined;
+    } catch (error) {
+      return (error as Error).message;
+    } finally {
+      this.busy = false;
+      void this.refresh();
+      this.render();
+    }
+  }
+
+  private async submitProjectRename(): Promise<void> {
+    const dlg = this.confirmDialog;
+    if (dlg?.kind !== 'project-rename' || this.busy) return;
+    const name = dlg.name.trim();
+    const error = await this.patchProject(dlg.projectId, { name: name || null });
+    if (this.confirmDialog?.kind !== 'project-rename') return;
+    if (error) { this.confirmDialog.error = error; this.confirmDialogKey = ''; this.renderConfirmDialog(); return; }
+    this.closeConfirmDialog();
+    this.render();
+  }
+
+  private async submitProjectSettings(): Promise<void> {
+    const dlg = this.confirmDialog;
+    if (dlg?.kind !== 'project-settings' || this.busy) return;
+    const setupCommand = dlg.setupCommand.trim();
+    const cleanupCommand = dlg.cleanupCommand.trim();
+    const error = await this.patchProject(dlg.projectId, { worktree: { setupCommand: setupCommand || null, cleanupCommand: cleanupCommand || null } });
+    if (this.confirmDialog?.kind !== 'project-settings') return;
+    if (error) { this.confirmDialog.error = error; this.confirmDialogKey = ''; this.renderConfirmDialog(); return; }
+    const name = cockpitProjects(this.data).find(project => project.id === dlg.projectId)?.name ?? dlg.projectId;
+    this.closeConfirmDialog();
+    this.showProjectNotice(`已保存「${name}」的项目设置，下次创建或恢复 Worktree 时生效`);
+  }
+
+  /** 从列表移除：先预检（运行中会话阻断、外部终端占用阻断、未合入 Worktree 需选择处理方式） */
+  private openProjectRemoveDialog(projectId: string, projectName: string): void {
+    this.confirmDialog = { kind: 'project-remove', projectId, projectName, loading: true, choice: 'unload' };
+    this.confirmDialogKey = '';
+    this.renderConfirmDialog();
+    const seq = ++this.projectCleanupSeq;
+    void this.client.removeCockpitProject(projectId, { dryRun: true }).then(preview => {
+      if (seq !== this.projectCleanupSeq || this.confirmDialog?.kind !== 'project-remove' || this.confirmDialog.projectId !== projectId) return;
+      this.confirmDialog = { ...this.confirmDialog, loading: false, preview, error: undefined };
+      this.renderConfirmDialog();
+    }, error => {
+      if (seq !== this.projectCleanupSeq || this.confirmDialog?.kind !== 'project-remove' || this.lifetime.signal.aborted) return;
+      this.confirmDialog = { ...this.confirmDialog, loading: false, error: (error as Error).message };
+      this.renderConfirmDialog();
+    });
+  }
+
+  private async submitProjectRemove(): Promise<void> {
+    const dlg = this.confirmDialog;
+    if (dlg?.kind !== 'project-remove' || this.busy || !this.online || dlg.loading || dlg.preview?.blocked) return;
+    const { projectId, projectName } = dlg;
+    this.busy = true;
+    this.render();
+    try {
+      const response = await this.client.removeCockpitProject(projectId, dlg.preview?.requiresConfirmation ? { worktreeAction: dlg.choice } : {});
+      if (!response.removed) {
+        // 预检之后情况变了（例如刚出现未合入改动）：按最新结果重新确认
+        if (this.confirmDialog?.kind === 'project-remove') this.confirmDialog = { ...this.confirmDialog, preview: response };
+        return;
+      }
+      if (response.projects) this.applyProjectList(response.projects);
+      if (this.collapsedProjects.delete(projectId)) this.saveCollapsedProjects();
+      if (this.newProjectId === projectId) this.newProjectId = '';
+      this.closeConfirmDialog();
+      const unloaded = response.unloadedWorktrees ? `，已冻结并释放 ${response.unloadedWorktrees} 个 Worktree` : '';
+      this.showProjectNotice(`已从列表移除「${projectName}」${unloaded}。磁盘上的文件没动，重新添加同一个文件夹即可恢复历史会话`);
+    } catch (error) {
+      if (this.confirmDialog?.kind === 'project-remove') {
+        const body = error as Error & { status?: number };
+        this.confirmDialog = { ...this.confirmDialog, error: body.message };
+      }
+    } finally {
+      this.busy = false;
+      void this.refresh();
+      this.render();
+    }
+  }
+
+  /** 拖拽或键盘把项目挪到另一个项目前后：先乐观更新，保存失败回滚并提示 */
+  private async moveProject(fromId: string, toId: string, placement: 'before' | 'after'): Promise<void> {
+    const projects = cockpitProjects(this.data);
+    const ids = projects.map(project => project.id);
+    const next = reorderProjectIds(ids, fromId, toId, placement);
+    if (next.join('\n') === ids.join('\n') || !this.online) return;
+    const byId = new Map(projects.map(project => [project.id, project]));
+    this.pendingProjectOrder = next;
+    this.applyProjectList(next.map(id => byId.get(id)!));
+    this.render();
+    try {
+      const response = await this.client.reorderCockpitProjects(next);
+      if (this.pendingProjectOrder === next) this.applyProjectList(response.projects);
+    } catch (error) {
+      if (this.pendingProjectOrder === next) this.applyProjectList(projects);
+      this.showProjectNotice(`没有保存项目顺序：${(error as Error).message}`, 'error');
+    } finally {
+      if (this.pendingProjectOrder === next) this.pendingProjectOrder = undefined;
+      this.render();
+    }
+  }
+
+  /** 拖拽中：按指针在目标行上半 / 下半决定插在前面还是后面，并画插入线 */
+  private updateProjectDropTarget(group: HTMLElement | null, clientY: number): void {
+    const drag = this.projectDrag;
+    if (!drag) return;
+    for (const el of this.root.querySelectorAll<HTMLElement>('[data-project-group].is-drop-before, [data-project-group].is-drop-after')) {
+      el.classList.remove('is-drop-before', 'is-drop-after');
+    }
+    const overId = group?.dataset.projectGroup;
+    if (!group || !overId || overId === drag.id || !cockpitProjects(this.data).some(project => project.id === overId)) {
+      drag.overId = undefined; drag.placement = undefined;
+      return;
+    }
+    const row = group.querySelector<HTMLElement>('summary') ?? group;
+    const rect = row.getBoundingClientRect();
+    const placement: 'before' | 'after' = clientY < rect.top + rect.height / 2 ? 'before' : 'after';
+    drag.overId = overId; drag.placement = placement;
+    group.classList.add(placement === 'before' ? 'is-drop-before' : 'is-drop-after');
+  }
+
+  private endProjectDrag(): void {
+    for (const el of this.root.querySelectorAll<HTMLElement>('[data-project-group].is-dragging, [data-project-group].is-drop-before, [data-project-group].is-drop-after')) {
+      el.classList.remove('is-dragging', 'is-drop-before', 'is-drop-after');
+    }
+    this.projectDrag = undefined;
   }
 
   private openProjectCleanupDialog(projectId: string, projectName: string, resultNotice?: string): void {
@@ -4809,6 +5387,8 @@ export class CockpitApp {
   private closeConfirmDialog(): void {
     this.deletePreviewSeq++;
     this.projectCleanupSeq++;
+    this.projectInspectSeq++;
+    clearTimeout(this.projectInspectTimer);
     this.confirmDialog = null;
     this.confirmDialogKey = '';
     this.confirmBackdropDown = false;
@@ -4845,6 +5425,18 @@ export class CockpitApp {
         ]);
       case 'discard-snapshot':
         return JSON.stringify([dlg.kind, dlg.item.workItem.id, this.online, this.busy]);
+      case 'project-add-path':
+        // 只按种类建一次；预览、错误与按钮由 syncProjectAddPathControls 就地更新，不打断输入
+        return JSON.stringify([dlg.kind, dlg.relocate?.projectId ?? '']);
+      case 'project-rename':
+        return JSON.stringify([dlg.kind, dlg.projectId, dlg.error ?? '', this.online, this.busy]);
+      case 'project-settings': {
+        const project = cockpitProjects(this.data).find(candidate => candidate.id === dlg.projectId);
+        return JSON.stringify([dlg.kind, dlg.projectId, dlg.error ?? '', this.online, this.busy,
+          project ? [project.name, project.workspaceDir, project.pathExists, project.gitRoot, project.relativeSubdir, project.currentBranch, project.headSha, project.remoteLabel, project.isGitRepo, project.origin] : null]);
+      }
+      case 'project-remove':
+        return JSON.stringify([dlg.kind, dlg.projectId, dlg.loading, dlg.preview ?? null, dlg.error ?? '', this.online, this.busy]);
       case 'local-to-worktree':
         return JSON.stringify([
           dlg.kind,
@@ -4934,7 +5526,10 @@ export class CockpitApp {
     }
     const disabled = !this.online || this.busy ? ' disabled' : '';
     const key = this.confirmDialogRenderKey();
-    if (this.confirmDialogKey === key && (dialog.open || dialog.hasAttribute('open'))) return;
+    if (this.confirmDialogKey === key && (dialog.open || dialog.hasAttribute('open'))) {
+      if (this.confirmDialog.kind === 'project-add-path') this.syncProjectAddPathControls();
+      return;
+    }
     this.confirmDialogKey = key;
     dialog.classList.toggle('is-wide', this.confirmDialog.kind === 'project-cleanup');
 
@@ -4968,6 +5563,21 @@ export class CockpitApp {
           <button type="button" class="btn-ink" data-apply-conflict-branch${disabled}>创建分支去终端合并</button>
         </div>
       </div>`;
+    } else if (this.confirmDialog.kind === 'project-add-path') {
+      const { path, relocate } = this.confirmDialog;
+      const where = isLoopbackCoreUrl(this.client.baseUrl) ? '本机' : '核心所在机器上';
+      dialog.innerHTML = `<form class="cockpit-confirm-card" data-project-add-form>
+        <h2>${relocate ? '重新定位文件夹' : '添加本地项目'}</h2>
+        ${relocate ? `<p class="cockpit-confirm-target">${esc(relocate.projectName)}</p><p class="cockpit-confirm-desc">项目和它的会话保持不变，只是改指向新的文件夹。</p>` : ''}
+        <label class="cockpit-branch-field"><span>${where}的文件夹路径</span><input type="text" class="cockpit-branch-input" data-project-path-input value="${esc(path)}" maxlength="2048" placeholder="~/code/my-app" autocomplete="off" autocapitalize="off" spellcheck="false"></label>
+        <div class="cockpit-path-preview" data-project-path-preview role="status" hidden></div>
+        <p class="cockpit-confirm-error" data-project-path-error role="alert" hidden></p>
+        <div class="cockpit-confirm-actions">
+          <button type="button" class="btn-line" data-confirm-cancel>取消</button>
+          <button type="submit" class="btn-ink" data-project-path-submit disabled>添加</button>
+        </div>
+      </form>`;
+      this.syncProjectAddPathControls();
     } else if (this.confirmDialog.kind === 'create-branch') {
       const { item, name, error } = this.confirmDialog;
       const unloadedDirty = isWorktreeUnloaded(item) && Boolean(item.session.workspace?.archiveDirty);
@@ -5083,6 +5693,84 @@ export class CockpitApp {
           <button type="button" class="btn-ghost" data-project-cleanup-refresh${loading || this.busy ? ' disabled' : ''}>刷新</button>
           <button type="button" class="btn-line" data-confirm-cancel${disabled}>关闭</button>
           <button type="button" class="${dirtySelected.length > 0 ? 'cockpit-btn-danger' : 'btn-ink'}" data-project-cleanup-run${canRun ? '' : ' disabled'}>清理所选项（${selectedItems.length}）</button>
+        </div>
+      </div>`;
+    } else if (this.confirmDialog.kind === 'project-rename') {
+      const { projectId, name, defaultName, error } = this.confirmDialog;
+      const current = cockpitProjects(this.data).find(project => project.id === projectId);
+      dialog.innerHTML = `<form class="cockpit-confirm-card" data-project-rename-form>
+        <h2>重命名项目</h2>
+        <label class="cockpit-branch-field"><span>名称</span><input type="text" class="cockpit-branch-input" data-project-rename-input value="${esc(name)}" maxlength="200" placeholder="${esc(defaultName)}" autocomplete="off" spellcheck="false"${disabled}></label>
+        <p class="cockpit-confirm-desc">只改侧栏里显示的名字，不动磁盘上的文件夹。留空用文件夹名「${esc(defaultName)}」。</p>
+        ${current?.workspaceDir ? `<code class="cockpit-path-preview-path">${esc(current.workspaceDir)}</code>` : ''}
+        <p class="cockpit-confirm-error" data-project-rename-error role="alert"${error ? '' : ' hidden'}>${esc(error ?? '')}</p>
+        <div class="cockpit-confirm-actions">
+          <button type="button" class="btn-line" data-confirm-cancel${this.busy ? ' disabled' : ''}>取消</button>
+          <button type="submit" class="btn-ink" data-project-rename-submit${disabled}>保存</button>
+        </div>
+      </form>`;
+    } else if (this.confirmDialog.kind === 'project-settings') {
+      const { projectId, setupCommand, cleanupCommand, error } = this.confirmDialog;
+      const project = cockpitProjects(this.data).find(candidate => candidate.id === projectId);
+      const facts: Array<[string, string]> = [];
+      if (project?.workspaceDir) facts.push(['本地路径', project.pathExists === false ? `${project.workspaceDir}（不存在）` : project.workspaceDir]);
+      if (project?.isGitRepo === false) facts.push(['Git', '非 Git 目录，只能在本地目录运行']);
+      else if (project?.isGitRepo) {
+        if (project.gitRoot && project.gitRoot !== project.workspaceDir) facts.push(['仓库根目录', project.gitRoot]);
+        if (project.relativeSubdir) facts.push(['仓库子目录', project.relativeSubdir]);
+        facts.push(['当前分支', project.currentBranch ?? (project.headSha ? `分离 HEAD ${project.headSha.slice(0, 7)}` : '未知')]);
+        if (project.remoteLabel) facts.push(['远端', project.remoteLabel]);
+      }
+      facts.push(['来源', project?.origin === 'config' ? '核心配置文件' : '在驾驶舱添加']);
+      dialog.innerHTML = `<form class="cockpit-confirm-card" data-project-settings-form>
+        <h2>项目设置</h2>
+        <p class="cockpit-confirm-target">${esc(project?.name ?? projectId)}</p>
+        <dl class="cockpit-project-facts" data-project-facts>${facts.map(([label, value]) => `<dt>${esc(label)}</dt><dd>${esc(value)}</dd>`).join('')}</dl>
+        <label class="cockpit-branch-field"><span>Worktree 准备命令</span><input type="text" class="cockpit-branch-input" data-project-setup-input value="${esc(setupCommand)}" maxlength="2000" placeholder="例如：cp $AGENT_OS_PROJECT_DIR/.env .env" autocomplete="off" spellcheck="false"${disabled}></label>
+        <label class="cockpit-branch-field"><span>Worktree 清理命令</span><input type="text" class="cockpit-branch-input" data-project-cleanup-input value="${esc(cleanupCommand)}" maxlength="2000" placeholder="例如：./scripts/stop-dev.sh" autocomplete="off" spellcheck="false"${disabled}></label>
+        <p class="cockpit-confirm-desc">准备命令在新建或恢复 Worktree 后执行（120 秒超时），清理命令在卸载或删除 Worktree 前执行（60 秒超时）；留空则不执行。保存后立即生效，不用重启核心。</p>
+        <p class="cockpit-confirm-error" data-project-settings-error role="alert"${error ? '' : ' hidden'}>${esc(error ?? '')}</p>
+        <div class="cockpit-confirm-actions">
+          <button type="button" class="btn-line" data-confirm-cancel${this.busy ? ' disabled' : ''}>取消</button>
+          <button type="submit" class="btn-ink" data-project-settings-submit${disabled}>保存</button>
+        </div>
+      </form>`;
+    } else if (this.confirmDialog.kind === 'project-remove') {
+      const { projectName, loading, preview, choice, error } = this.confirmDialog;
+      const stateLabel: Record<string, string> = { running: '运行中', question: '问你', review: '待验收', waiting: '等你', interrupted: '已中断', elsewhere: '在别处继续' };
+      let body = '';
+      let canRemove = false;
+      if (loading) body = '<p class="setup-note">正在检查会话与 Worktree…</p>';
+      else if (preview?.blocked && preview.reason === 'active_sessions') {
+        body = `<p class="cockpit-confirm-desc">这个项目还有没结束的会话，先停止或归档它们再移除：</p><ul class="cockpit-cleanup-list" data-project-remove-sessions>${(preview.activeSessions ?? []).map(entry =>
+          `<li class="cockpit-remove-item"><button type="button" class="cockpit-remove-session" data-project-remove-open="${esc(entry.workItemId)}"><span class="n">#${esc(callsign(entry.workItemId))}</span> ${esc(entry.title)}</button><span class="cockpit-remove-state">${esc(stateLabel[entry.status] ?? entry.status)}</span></li>`).join('')}</ul>`;
+      } else if (preview?.blocked && preview.reason === 'external_worktree') {
+        body = `<p class="cockpit-confirm-desc">外部终端正在使用这些 Worktree，关掉终端后再移除：</p><ul class="cockpit-cleanup-list" data-project-remove-external>${(preview.dirtyWorktrees ?? []).map(entry =>
+          `<li class="cockpit-remove-item"><span>${esc(entry.title)}</span><code class="cockpit-path-preview-path">${esc(entry.worktree)}</code></li>`).join('')}</ul>`;
+      } else if (preview?.requiresConfirmation) {
+        canRemove = true;
+        const changeText = (entry: NonNullable<CockpitProjectRemoveResponse['dirtyWorktrees']>[number]) =>
+          [entry.dirtyFiles ? `${entry.dirtyFiles} 个未提交改动` : '', entry.unmergedCommits ? `${entry.unmergedCommits} 个未合并提交` : ''].filter(Boolean).join('、') || '有未合入改动';
+        body = `<p class="cockpit-confirm-desc">这些 Worktree 里还有没合入主仓库的改动：</p>
+          <ul class="cockpit-cleanup-list" data-project-remove-dirty>${(preview.dirtyWorktrees ?? []).map(entry =>
+            `<li class="cockpit-remove-item"><span>${esc(entry.title)}</span><span class="cockpit-remove-state">${esc(changeText(entry))}</span></li>`).join('')}</ul>
+          <div class="cockpit-remove-choices" role="radiogroup" aria-label="未合入 Worktree 的处理">
+            <label class="cockpit-confirm-check"><input type="radio" name="project-remove-choice" value="unload" data-project-remove-choice${choice === 'unload' ? ' checked' : ''}${disabled}><span>冻结快照并释放磁盘后移除（推荐）</span></label>
+            <label class="cockpit-confirm-check"><input type="radio" name="project-remove-choice" value="keep" data-project-remove-choice${choice === 'keep' ? ' checked' : ''}${disabled}><span>保留 Worktree 目录，只从列表隐藏</span></label>
+          </div>`;
+      } else if (preview) {
+        canRemove = true;
+        body = '<p class="cockpit-confirm-desc">只从侧栏移除，不会删除磁盘上的任何文件。历史会话保留，重新添加同一个文件夹即可恢复。</p>';
+      }
+      const errorHtml = `<p class="cockpit-confirm-error" data-project-remove-error role="alert"${error ? '' : ' hidden'}>${esc(error ?? '')}</p>`;
+      dialog.innerHTML = `<div class="cockpit-confirm-card" data-project-remove-dialog>
+        <h2>从列表移除项目？</h2>
+        <p class="cockpit-confirm-target">${esc(projectName)}</p>
+        ${body}
+        ${errorHtml}
+        <div class="cockpit-confirm-actions">
+          <button type="button" class="btn-line" data-confirm-cancel${this.busy ? ' disabled' : ''}>${canRemove ? '取消' : '关闭'}</button>
+          ${canRemove ? `<button type="button" class="cockpit-btn-danger" data-project-remove-confirm${disabled}>从列表移除</button>` : ''}
         </div>
       </div>`;
     } else {
