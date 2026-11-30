@@ -1,6 +1,7 @@
 /** 桌面接入：配置保存为核心主机的受限覆盖文件，变更在核心重启后生效。 */
 import { secureGitlabEndpoint } from './config.js';
-import { readFileSync } from 'node:fs';
+import { execFileSync } from 'node:child_process';
+import { existsSync, readFileSync } from 'node:fs';
 import { randomUUID } from 'node:crypto';
 import { resolve } from 'node:path';
 import { z } from 'zod/v4';
@@ -10,6 +11,31 @@ import { DEFAULT_PROVIDER_BASE_URLS, MODEL_PROVIDERS, UPSTREAM_AUTH_MODES, Model
 import { managedGitlabTokenEnv, managedKeyEnv, mergeSetupOverlay, readSetupOverlay, setupRevision, writeSetupOverlay, type SetupOverlay } from './setup-overrides.js';
 import { GitLabCodeHost } from './gitlab-host.js';
 import { COCKPIT_PERMISSION_MODES } from './permission.js';
+import { parseScrubbedRemoteLabel } from './local-worktrees.js';
+import type { ProjectRegistry } from './project-registry.js';
+
+/** 只读探测本地仓库的脱敏远端展示名（用于工厂「设置 → 项目」副标题，不参与鉴权与推送） */
+function detectLocalRemoteLabel(workspaceDir: string | undefined): string | undefined {
+  if (!workspaceDir || !existsSync(workspaceDir)) return undefined;
+  const runGit = (...args: string[]): string | undefined => {
+    try {
+      return execFileSync('git', ['-C', workspaceDir, ...args], {
+        encoding: 'utf8',
+        stdio: ['ignore', 'pipe', 'ignore'],
+        timeout: 2_000,
+      }).trim() || undefined;
+    } catch {
+      return undefined;
+    }
+  };
+  if (runGit('rev-parse', '--is-inside-work-tree') !== 'true') return undefined;
+  const raw = runGit('remote', 'get-url', 'origin')
+    ?? (() => {
+      const first = (runGit('remote') ?? '').split('\n').map(s => s.trim()).find(Boolean);
+      return first ? runGit('remote', 'get-url', first) : undefined;
+    })();
+  return raw ? parseScrubbedRemoteLabel(raw) : undefined;
+}
 
 const id = z.string().regex(/^[a-z0-9][a-z0-9-]*$/).max(64);
 const name = z.string().trim().min(1).max(200);
@@ -144,8 +170,15 @@ export function projectHasHistory(store: Pick<TaskStore, 'listWorkItems' | 'list
 
 export class SetupService {
   private readonly initialRevision: string;
-  constructor(private readonly configPath: string, private readonly active: TaskCenterConfig, private readonly codeHost: CodeHost | string,
-    private readonly env: NodeJS.ProcessEnv = process.env, startupRevision?: string, private readonly hasProjectHistory: (projectId: string) => boolean = () => true) {
+  constructor(
+    private readonly configPath: string,
+    private readonly active: TaskCenterConfig,
+    private readonly codeHost: CodeHost | string,
+    private readonly env: NodeJS.ProcessEnv = process.env,
+    startupRevision?: string,
+    private readonly hasProjectHistory: (projectId: string) => boolean = () => true,
+    private readonly projectRegistry?: ProjectRegistry,
+  ) {
     this.initialRevision = startupRevision ?? this.current().revision;
   }
 
@@ -162,16 +195,21 @@ export class SetupService {
 
   view() {
     const { config, overlay, revision } = this.current();
-    return {
-      revision, restartRequired: revision !== this.initialRevision, activeProjectIds: this.active.projects.map(project => project.id),
-      connections: config.connections.map(connection => ({ ...connection,
-        keyConfigured: Boolean(overlay.secrets[connection.apiKeyEnv] || this.env[connection.apiKeyEnv]),
-        keySource: overlay.secrets[connection.apiKeyEnv] ? 'managed' : 'environment',
-      })),
-      agents: config.agents,
-      // 自动克隆的项目不回显内部路径，表单里留空即表示继续自动克隆
-      projects: config.projects.map(project => ({ id: project.id, name: project.name, workspaceDir: project.managedSource ? '' : project.workspaceDir,
-        repository: project.repository ?? null, issuesEnabled: Boolean(project.issues),
+    const configProjectIds = new Set(config.projects.map(project => project.id));
+    const runtimeProjects = this.projectRegistry?.activeCockpitProjects() ?? [];
+    const activeProjectIds = this.projectRegistry
+      ? this.projectRegistry.allProjects().map(project => project.id)
+      : this.active.projects.map(project => project.id);
+    const configProjectViews = config.projects.map(project => {
+      const detectedRemote = !project.managedSource && project.workspaceDir ? detectLocalRemoteLabel(project.workspaceDir) : undefined;
+      return {
+        id: project.id,
+        name: project.name,
+        workspaceDir: project.managedSource ? '' : project.workspaceDir,
+        repository: project.repository ?? null,
+        issuesEnabled: Boolean(project.issues),
+        origin: 'config' as const,
+        ...(detectedRemote ? { detectedRemote } : {}),
         ...(project.worktree && (project.worktree.setupCommand || project.worktree.cleanupCommand) ? {
           worktree: {
             ...(project.worktree.setupCommand ? { setupCommand: project.worktree.setupCommand } : {}),
@@ -182,7 +220,38 @@ export class SetupService {
         ...(project.repository?.platform === 'gitlab' && project.repository.tokenEnv ? {
           gitlabTokenConfigured: Boolean(overlay.secrets[project.repository.tokenEnv] || this.env[project.repository.tokenEnv]),
           gitlabTokenSource: overlay.secrets[project.repository.tokenEnv] ? 'managed' as const : 'environment' as const,
-        } : {}) })),
+        } : {}),
+      };
+    });
+    const cockpitOnlyViews = runtimeProjects
+      .filter(project => project.origin === 'cockpit' && !configProjectIds.has(project.id))
+      .map(project => {
+        const detectedRemote = detectLocalRemoteLabel(project.workspaceDir);
+        return {
+          id: project.id,
+          name: project.name,
+          workspaceDir: project.workspaceDir,
+          repository: null,
+          issuesEnabled: false,
+          origin: 'cockpit' as const,
+          ...(detectedRemote ? { detectedRemote } : {}),
+          ...(project.worktree && (project.worktree.setupCommand || project.worktree.cleanupCommand) ? {
+            worktree: {
+              ...(project.worktree.setupCommand ? { setupCommand: project.worktree.setupCommand } : {}),
+              ...(project.worktree.cleanupCommand ? { cleanupCommand: project.worktree.cleanupCommand } : {}),
+            },
+          } : {}),
+        };
+      });
+    return {
+      revision, restartRequired: revision !== this.initialRevision, activeProjectIds,
+      connections: config.connections.map(connection => ({ ...connection,
+        keyConfigured: Boolean(overlay.secrets[connection.apiKeyEnv] || this.env[connection.apiKeyEnv]),
+        keySource: overlay.secrets[connection.apiKeyEnv] ? 'managed' : 'environment',
+      })),
+      agents: config.agents,
+      // 自动克隆的项目不回显内部路径，表单里留空即表示继续自动克隆；热添加的驾驶舱本地项目同步展示并标为 origin: 'cockpit'
+      projects: [...configProjectViews, ...cockpitOnlyViews],
       pricing: config.pricing,
     };
   }
@@ -242,7 +311,8 @@ export class SetupService {
     if (revision !== change.revision) throw new SetupError(409, '配置已在别处修改，请刷新后重试');
     const item = change.kind === 'connection' ? change.connection : change.kind === 'agent' ? change.agent : change.project;
     const items = change.kind === 'connection' ? config.connections : change.kind === 'agent' ? config.agents : config.projects;
-    const existing = items.some(entry => entry.id === item.id);
+    const runtimeCockpitProject = change.kind === 'project' && item.id ? this.projectRegistry?.getById(item.id) : undefined;
+    const existing = items.some(entry => entry.id === item.id) || Boolean(runtimeCockpitProject?.origin === 'cockpit');
     if (change.mode === 'create' && (existing || change.expectedId !== undefined)) throw new SetupError(409, '该 ID 已存在，请更换 ID 或编辑已有配置');
     if (change.mode === 'edit' && (!change.expectedId || change.expectedId !== item.id)) throw new SetupError(400, '编辑时不能更改 ID');
     if (change.mode === 'edit' && !existing) throw new SetupError(404, '要编辑的配置不存在，请刷新后重试');
@@ -310,7 +380,7 @@ export class SetupService {
       next.agents = next.agents.filter(item => item.id !== entry.id);
       next.agents.push(entry);
     } else {
-      const old = config.projects.find(project => project.id === change.project.id);
+      const old = config.projects.find(project => project.id === change.project.id) ?? runtimeCockpitProject;
       const repo = change.project.repositoryUrl ? parseRepository(change.project.repositoryUrl) : undefined;
       const repoChanged = Boolean(old?.repository) !== Boolean(repo) || Boolean(old?.repository && repo &&
         (old.repository.owner.toLowerCase() !== repo.owner.toLowerCase() || old.repository.repo.toLowerCase() !== repo.repo.toLowerCase()

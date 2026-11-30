@@ -39,9 +39,10 @@ import { DiscussionService } from './discussion.js';
 import { maskCodeSecrets, sensitiveFileLabel } from './delivery-checks.js';
 import { createEgressProxyServer } from './egress-proxy.js';
 import { ensureGateway } from './gateway.js';
-import { codeHostEnvironment, corePublicUrl, loadTaskCenterConfig, modelEnvironment, resolveCockpitProjects, workerEntryUrl } from './config.js';
+import { codeHostEnvironment, corePublicUrl, loadTaskCenterConfig, modelEnvironment, workerEntryUrl } from './config.js';
 import { CoreLock } from './core-lock.js';
 import { openDatabase } from './db.js';
+import { ProjectRegistry } from './project-registry.js';
 import { createMockExecutor, RoutingExecutor } from './executor.js';
 import { createTaskCenterServer } from './http.js';
 import { createModelProxyServer, ModelAccessRegistry } from './model-proxy.js';
@@ -89,20 +90,29 @@ const ledger = new UsageLedger(db);
 const usageAlerts = new UsageAlerts(ledger, store, config.alerts);
 const modelAccess = new ModelAccessRegistry();
 const proxyOrigin = `http://${config.modelProxy.host}:${config.modelProxy.port}`;
+/** 运行时项目注册表（LP-01）：合并静态配置与 SQLite local_projects，支持免重启热增删改排序 */
+const projectRegistry = new ProjectRegistry({
+  db,
+  staticProjects: config.projects,
+  defaultConcurrency: config.concurrency.global,
+  preferredProjectId: config.local.projectId,
+  store,
+});
 /**
  * Agent 池与执行器：direct 引擎经代理直连模型 API；CLI 引擎按配置在 Docker Worker 中运行，或用模拟执行器。
  * Docker 不可用时 CLI 类阶段停在就绪并展示原因，绝不退回宿主机直接执行；每分钟重新自检一次。
  */
-const agents = new AgentRegistry(config.agents, config.projects, config.connections, modelEnv, nativeLocal);
-/** 驾驶舱：全部本机项目（默认项目置顶）；自动克隆的项目不纳入 */
-const cockpitProjects = nativeLocal ? resolveCockpitProjects(config) : undefined;
-/** 驾驶舱 Agent（三种本机 CLI 引擎）→ 它有研发准入的本机项目；一个都没有的 Agent 不进驾驶舱 */
-const cockpitAgentProjectIds: Record<string, string[]> = {};
-if (cockpitProjects) for (const agent of config.agents) {
-  if (agent.engine !== 'claude-code' && agent.engine !== 'agy' && agent.engine !== 'codex') continue;
-  const projectIds = cockpitProjects.projects.map(project => project.id).filter(projectId => agents.eligible('develop', projectId).some(candidate => candidate.id === agent.id));
-  if (projectIds.length > 0) cockpitAgentProjectIds[agent.id] = projectIds;
-}
+const agents = new AgentRegistry(config.agents, () => projectRegistry.allProjects(), config.connections, modelEnv, nativeLocal);
+/** 驾驶舱 Agent（三种本机 CLI 引擎且具备 develop 能力）；0 项目启动时也保留，热加项目后立即可用 */
+const cockpitAgents = nativeLocal
+  ? config.agents.filter(agent =>
+    (agent.engine === 'claude-code' || agent.engine === 'agy' || agent.engine === 'codex')
+    && agent.capabilities.includes('develop'))
+  : [];
+const resolveCockpitAgentProjectIds = (agentId: string): string[] =>
+  projectRegistry.activeCockpitProjects()
+    .map(project => project.id)
+    .filter(projectId => agents.eligible('develop', projectId).some(candidate => candidate.id === agentId));
 const docker = new DockerCli();
 let dockerUnavailable: string | undefined;
 /** 远端机器（D24）：配置了 Worker 入口且使用 Docker 执行器时启用；在下方准备好工作区后创建 */
@@ -203,7 +213,7 @@ const cliSlots = (config.executor === 'docker' || nativeLocal) && config.concurr
 if (cliSlots) console.log(`[task-center] 与飞书进程共享 CLI 并发额度：上限 ${cliSlots.limit}，目录 ${cliSlots.dir}`);
 
 let discussion: DiscussionService | undefined;
-const scheduler = new TaskScheduler(store, executor, config.projects, {
+const scheduler = new TaskScheduler(store, executor, () => projectRegistry.allProjects(), {
   owner,
   agents,
   // 只有在 Worker 中运行的 CLI 引擎依赖 Docker；direct 与核心内置步骤不受影响
@@ -235,7 +245,7 @@ const intake = new IssueIntake({
 });
 /** 清理与保留：关闭停止任务的 PR、按期删除分支与 worktree、压缩日志、每日数据库快照、驾驶舱 Worktree LRU 与 Ref 分级回收 */
 const retention = new RetentionService({
-  store, workspaces, codeHost, projects: config.projects, retention: config.retention, dataDir: config.dataDir,
+  store, workspaces, codeHost, projects: () => projectRegistry.allProjectsIncludingHidden(), retention: config.retention, dataDir: config.dataDir,
   ...(localCli instanceof LocalStageExecutor ? {
     cockpitWorktrees: {
       executor: localCli,
@@ -273,10 +283,10 @@ const notifier = 'route' in channel ? new Notifier({
   store, route: channel.route, projects: config.projects,
   onError: error => console.error('[task-center] 通知失败', error),
 }) : undefined;
-const setup = new SetupService(configPath, config, codeHost, process.env, configAtStart, projectId => projectHasHistory(store, projectId));
+const setup = new SetupService(configPath, config, codeHost, process.env, configAtStart, projectId => projectHasHistory(store, projectId), projectRegistry);
 const connectionDiagnostics = new ConnectionDiagnostics({ setup, ledger, config });
 const server = createTaskCenterServer({
-  store, tokens, projects: config.projects, ledger,
+  store, tokens, projects: config.projects, projectRegistry, ledger,
   setup,
   connectionDiagnostics,
   controls: scheduler,
@@ -288,12 +298,11 @@ const server = createTaskCenterServer({
   engineOf: agentId => agents.get(agentId)?.engine,
   ...(localCli instanceof DockerStageExecutor || localCli instanceof LocalStageExecutor ? { liveInput: localCli } : {}),
   ...(localCli instanceof LocalStageExecutor ? { attachments: new AttachmentStore(config.dataDir) } : {}),
-  ...(localCli instanceof LocalStageExecutor && cockpitProjects ? { cockpit: {
+  ...(localCli instanceof LocalStageExecutor && nativeLocal ? { cockpit: {
     executor: localCli,
-    projectId: cockpitProjects.defaultProjectId,
-    projectIds: cockpitProjects.projects.map(project => project.id),
-    agents: config.agents.filter(agent => cockpitAgentProjectIds[agent.id]),
-    agentProjectIds: cockpitAgentProjectIds,
+    projectId: projectRegistry.defaultCockpitProjectId(),
+    agents: cockpitAgents,
+    resolveAgentProjectIds: resolveCockpitAgentProjectIds,
     dataDir: config.dataDir,
     worktreeDefaults: {
       autoCleanup: config.local.worktreeAutoCleanup,
@@ -360,10 +369,16 @@ if (modelCatalog || skillCatalog) {
     modelCatalog.startMonitoring(configuredEngines);
     void modelCatalog.warm(configuredEngines).catch(() => {});
   }
-  if (skillCatalog && cockpitProjects) {
-    // 只监视本机项目的技能目录；预热默认项目（列表第一个）
-    skillCatalog.startMonitoring(configuredEngines, cockpitProjects.projects);
-    void skillCatalog.warm(configuredEngines, cockpitProjects.projects[0].workspaceDir).catch(() => {});
+  if (skillCatalog) {
+    // 实时监视全部活跃本机项目的技能目录；0 项目时不预热，热增删项目时同步刷新监听列表（LP-01）
+    const activeLocalProjects = projectRegistry.activeCockpitProjects();
+    skillCatalog.startMonitoring(configuredEngines, activeLocalProjects);
+    projectRegistry.subscribe(() => {
+      skillCatalog.updateMonitoredProjects(projectRegistry.activeCockpitProjects());
+    });
+    if (activeLocalProjects[0]) {
+      void skillCatalog.warm(configuredEngines, activeLocalProjects[0].workspaceDir).catch(() => {});
+    }
   }
 }
 if (!nativeLocal) intake.start();

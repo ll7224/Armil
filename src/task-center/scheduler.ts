@@ -132,8 +132,8 @@ function stop(kind: StopReason['kind'], message: string): StopReason {
 }
 
 export class TaskScheduler {
-  /** 参与调度的项目，顺序即轮转顺序 */
-  private readonly projects: ProjectConfig[];
+  /** 参与调度的项目读取器（支持运行时热增删项目，顺序即轮转顺序） */
+  private readonly getProjects: () => readonly ProjectConfig[];
   /** 本核心正在执行的阶段：stageId → Run */
   private readonly runs = new Map<string, Run>();
   /** 正在核对中的中断认领，防止两轮 tick 重复核对同一阶段 */
@@ -154,10 +154,10 @@ export class TaskScheduler {
   constructor(
     private readonly store: TaskStore,
     private readonly executor: StageExecutor,
-    projects: ProjectConfig[],
+    projects: ProjectConfig[] | (() => readonly ProjectConfig[]),
     private readonly options: SchedulerOptions,
   ) {
-    this.projects = projects;
+    this.getProjects = typeof projects === 'function' ? projects : () => projects;
   }
 
   /** 当前运行中的阶段及所属项目（供测试与观测） */
@@ -198,7 +198,7 @@ export class TaskScheduler {
     const busy = this.controls.has(workItemId) || this.runs.has(stage.id) || this.recovering.has(stage.id);
     const reason = busy ? '旧执行正在退出或核对，请稍后重试' : this.retryReason(stage);
     const unconfirmed = this.exitUnconfirmed.get(stage.id);
-    const project = this.projects.find(p => p.id === item.projectId);
+    const project = this.getProjects().find(p => p.id === item.projectId);
     const agents = project ? this.options.agents.eligible(stage.capability, project.id).map(agent => {
       const unavailable = this.agentRetryReason(agent);
       return { id: agent.id, role: agent.role, engine: agent.engine, provider: agent.provider, model: agent.model,
@@ -242,7 +242,7 @@ export class TaskScheduler {
     const reason = this.store.retryBlockReason(stage);
     if (reason) return reason;
     const item = this.store.getWorkItem(stage.workItemId)!;
-    const project = this.projects.find(p => p.id === item.projectId);
+    const project = this.getProjects().find(p => p.id === item.projectId);
     if (!project) return '项目已不在核心配置中';
     if (agentId) {
       const agent = this.options.agents.eligible(stage.capability, project.id).find(item => item.id === agentId);
@@ -388,7 +388,7 @@ export class TaskScheduler {
       const agent = stage.agentId ? this.options.agents.get(stage.agentId) : undefined;
       try {
         await this.executor.ensureStopped?.(stage, agent, 'instruction');
-        const project = this.projects.find(p => p.id === item.projectId);
+        const project = this.getProjects().find(p => p.id === item.projectId);
         if (!project) throw new Error(`项目未配置: ${item.projectId}`);
         await this.executor.reconcileInstruction?.(stage, project);
       } catch (error) {
@@ -442,7 +442,7 @@ export class TaskScheduler {
   private fill(): void {
     while (!this.stopping) {
       // 本机与远端都没有空位时不必逐个项目查看就绪阶段
-      if (!this.localSlotFree() && !this.projects.some(project => this.options.machines?.canTake(project.id))) return;
+      if (!this.localSlotFree() && !this.getProjects().some(project => this.options.machines?.canTake(project.id))) return;
       const claimed = this.claimFromNextProject();
       if (!claimed) return;
       this.launch(claimed.stage, claimed.agent, 'run', claimed.placement);
@@ -507,9 +507,11 @@ export class TaskScheduler {
   private claimFromNextProject(): { stage: StageTask; agent: AgentConfig; placement: Placement } | undefined {
     const { owner, leaseMs, agents } = this.options;
     const agentLoad = this.agentLoad();
-    for (let offset = 0; offset < this.projects.length; offset++) {
-      const index = (this.nextProject + offset) % this.projects.length;
-      const project = this.projects[index];
+    const projects = this.getProjects();
+    if (projects.length === 0) return undefined;
+    for (let offset = 0; offset < projects.length; offset++) {
+      const index = (this.nextProject + offset) % projects.length;
+      const project = projects[index];
       this.store.refreshDependencyWaits(project.id);
       if (this.runningIn(project.id) >= project.maxConcurrency || !this.anySlotFor(project.id)) continue;
       for (const ready of this.store.listReadyStages(project.id)) {
@@ -591,7 +593,7 @@ export class TaskScheduler {
     const { stage, abort, agent } = run;
     const { owner, leaseMs } = this.options;
     const workItem = this.store.getWorkItem(stage.workItemId)!;
-    const project = this.projects.find(candidate => candidate.id === workItem.projectId);
+    const project = this.getProjects().find(candidate => candidate.id === workItem.projectId);
     if (!project) {
       this.store.failStage(stage, owner, `项目未配置: ${workItem.projectId}`);
       return;
@@ -740,7 +742,7 @@ export class TaskScheduler {
         // 手动重试相当于管理员重新授权：上限只统计最近一次手动重试之后的尝试
         const interruptions = stage.attempts - (stage.retryBase ?? 0);
         const workItem = this.store.getWorkItem(stage.workItemId)!;
-        const project = this.projects.find(candidate => candidate.id === workItem.projectId);
+        const project = this.getProjects().find(candidate => candidate.id === workItem.projectId);
         if (!project) {
           this.store.markNeedsAttention(stage, previousOwner, `项目未配置: ${workItem.projectId}`);
           continue;

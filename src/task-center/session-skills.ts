@@ -1640,9 +1640,10 @@ export class LocalSkillCatalog {
     this.monitoredProjects = [...projects];
     this.stopped = false;
     const env = this.options.env ?? process.env;
-    const projectDirs = this.monitoredProjects.map(p => p.workspaceDir);
+    const currentProjectDirs = () => this.monitoredProjects.map(p => p.workspaceDir);
+    const initialDirs = currentProjectDirs();
     for (const engine of this.monitoredEngines) {
-      this.watchedFingerprints.set(engine, pathsFingerprint(watchedSkillPathsForEngine(engine, env, projectDirs)));
+      this.watchedFingerprints.set(engine, pathsFingerprint(watchedSkillPathsForEngine(engine, env, initialDirs)));
     }
     if (this.watchTimer) clearInterval(this.watchTimer);
     const watchIntervalMs = this.options.watchIntervalMs ?? DEFAULT_WATCH_INTERVAL_MS;
@@ -1650,6 +1651,7 @@ export class LocalSkillCatalog {
     if (watchIntervalMs > 0) {
       this.watchTimer = setInterval(() => {
         if (this.stopped) return;
+        const projectDirs = currentProjectDirs();
         for (const engine of this.monitoredEngines) {
           const nextFp = pathsFingerprint(watchedSkillPathsForEngine(engine, env, projectDirs));
           const prevFp = this.watchedFingerprints.get(engine);
@@ -1660,7 +1662,8 @@ export class LocalSkillCatalog {
             if (existing) clearTimeout(existing);
             const timer = setTimeout(() => {
               this.debounceTimers.delete(engine);
-              if (!this.stopped) void this.warmOne(engine, projectDirs[0]);
+              const latestDirs = currentProjectDirs();
+              if (!this.stopped) void this.warmOne(engine, latestDirs[0]);
             }, debounceMs);
             timer.unref?.();
             this.debounceTimers.set(engine, timer);
@@ -1671,6 +1674,17 @@ export class LocalSkillCatalog {
       }, watchIntervalMs);
       this.watchTimer.unref?.();
     }
+  }
+
+  /** 运行中热增删或重定位本地项目后同步更新技能监听目录并失效扫描缓存（LP-01） */
+  updateMonitoredProjects(projects: readonly SkillProjectInfo[]): void {
+    this.monitoredProjects = [...projects];
+    const env = this.options.env ?? process.env;
+    const projectDirs = this.monitoredProjects.map(p => p.workspaceDir);
+    for (const engine of this.monitoredEngines) {
+      this.watchedFingerprints.set(engine, pathsFingerprint(watchedSkillPathsForEngine(engine, env, projectDirs)));
+    }
+    this.invalidateScanCache();
   }
 
   stop(): void {

@@ -1384,6 +1384,28 @@ export const MIGRATIONS: ReadonlyArray<{ version: number; sql: string }> = [
       ALTER TABLE work_items ADD COLUMN worktree_pinned INTEGER NOT NULL DEFAULT 0;
     `,
   },
+  // v57：驾驶舱本地优先项目注册表（LP-01）：支持热添加、别名重命名、排序、Worktree 钩子覆写与软移除/同路径恢复
+  {
+    version: 57,
+    sql: `
+      CREATE TABLE local_projects (
+        id TEXT PRIMARY KEY,
+        workspace_dir TEXT NOT NULL,
+        canonical_dir TEXT NOT NULL,
+        name TEXT NOT NULL,
+        custom_name INTEGER NOT NULL DEFAULT 0,
+        sort_order INTEGER NOT NULL DEFAULT 0,
+        worktree_setup_command TEXT,
+        worktree_cleanup_command TEXT,
+        source TEXT NOT NULL DEFAULT 'cockpit' CHECK (source IN ('cockpit', 'config')),
+        hidden_at TEXT,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      );
+      CREATE UNIQUE INDEX idx_local_projects_canonical_dir ON local_projects(canonical_dir);
+      CREATE INDEX idx_local_projects_visible_order ON local_projects(hidden_at, sort_order, created_at);
+    `,
+  },
 ];
 
 /** 当前代码期望的结构版本 */

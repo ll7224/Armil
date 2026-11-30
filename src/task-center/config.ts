@@ -546,7 +546,7 @@ const TaskCenterConfigSchema = z.object({
     attemptCostUsd: z.number().positive().default(5),
     attemptTokens: z.number().int().positive().default(5_000_000),
   }).default({}),
-  projects: z.array(ProjectSchema).min(1),
+  projects: z.array(ProjectSchema).default([]),
   /** Agent 共享的模型连接；没有配置时旧项目级上游保持有效 */
   connections: z.array(ModelConnectionSchema).default([]),
   /** Agent 池；没有任何 Agent 时，所有阶段都会停在「没有合适 Agent」的待处理状态 */
@@ -554,12 +554,11 @@ const TaskCenterConfigSchema = z.object({
 }).superRefine((config, ctx) => {
   const projectsById = new Map(config.projects.map(project => [project.id, project]));
   if (config.executor === 'local') {
-    // 驾驶舱自动纳入全部本机项目；自动克隆的项目静默不纳入，local.projectId 只是可选的默认项目
+    // 驾驶舱自动纳入全部本机项目并允许 0 项目启动（LP-01）；自动克隆的项目静默不纳入，local.projectId 只是可选的初始默认项目
     const defaultId = config.local.projectId;
     const preferred = defaultId ? projectsById.get(defaultId) : undefined;
     if (defaultId && !preferred) ctx.addIssue({ code: 'custom', path: ['local', 'projectId'], message: `local.projectId 引用了不存在的项目 ${defaultId}` });
     else if (preferred && !isLocalCockpitProject(preferred)) ctx.addIssue({ code: 'custom', path: ['local', 'projectId'], message: `local.projectId 指向的项目 ${defaultId} 没有本机仓库（由核心自动克隆），不能作为驾驶舱默认项目` });
-    if (!config.projects.some(isLocalCockpitProject)) ctx.addIssue({ code: 'custom', path: ['projects'], message: '本机执行至少需要一个已有本机可信仓库（workspaceDir）的项目，驾驶舱不自动克隆' });
   }
   const connections = new Map<string, ModelConnection>();
   for (const [index, connection] of config.connections.entries()) {
@@ -683,8 +682,14 @@ const TaskCenterConfigSchema = z.object({
 /**
  * 解析后的项目配置：workspaceDir 总是绝对路径。
  * managedSource 为 true 表示项目没有本地仓库，workspaceDir 指向核心自动克隆的裸仓库。
+ * origin 区分项目来源：config（静态配置文件）或 cockpit（驾驶舱运行中热添加，LP-01）。
  */
-export type ProjectConfig = Omit<z.infer<typeof ProjectSchema>, 'workspaceDir'> & { workspaceDir: string; managedSource?: boolean };
+export type ProjectConfig = Omit<z.infer<typeof ProjectSchema>, 'workspaceDir'> & {
+  workspaceDir: string;
+  managedSource?: boolean;
+  origin?: 'cockpit' | 'config';
+  customName?: boolean;
+};
 /** 校验并补齐默认值后的完整配置 */
 export type TaskCenterConfig = Omit<z.infer<typeof TaskCenterConfigSchema>, 'projects'> & { projects: ProjectConfig[] };
 
@@ -716,14 +721,13 @@ export function isLocalCockpitProject(project: { workspaceDir?: string; managedS
 
 /**
  * 驾驶舱的本机项目与默认项目：默认项目置顶，其余按 config.projects 的配置顺序。
- * 默认项目取 local.projectId，省略时取第一个本机项目。
- * @throws 没有任何本机项目时（executor: local 的配置在解析时已拒绝）
+ * 默认项目取 local.projectId，省略时取第一个本机项目；0 项目时返回空列表与 undefined（LP-01）。
  */
-export function resolveCockpitProjects(config: Pick<TaskCenterConfig, 'local' | 'projects'>): { defaultProjectId: string; projects: ProjectConfig[] } {
+export function resolveCockpitProjects(config: Pick<TaskCenterConfig, 'local' | 'projects'>): { defaultProjectId: string | undefined; projects: ProjectConfig[] } {
   const local = config.projects.filter(isLocalCockpitProject);
   const preferred = config.local.projectId ? local.find(project => project.id === config.local.projectId) : undefined;
   const defaultProject = preferred ?? local[0];
-  if (!defaultProject) throw new Error('没有可用于驾驶舱的本机项目：至少需要一个配置了 workspaceDir 的项目');
+  if (!defaultProject) return { defaultProjectId: undefined, projects: [] };
   return { defaultProjectId: defaultProject.id, projects: [defaultProject, ...local.filter(project => project !== defaultProject)] };
 }
 

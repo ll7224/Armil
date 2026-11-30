@@ -87,6 +87,8 @@ interface LocalRecord {
   isGitRepo?: boolean;
   projectWorkspaceDir?: string;
   worktree: string;
+  sessionCwd?: string;
+  relativeSubdir?: string;
   branch?: string;
   userBranch?: string;
   legacyAutoBranch?: boolean;
@@ -587,11 +589,11 @@ export class LocalStageExecutor implements StageExecutor {
 
   inspectProjectGit(workspaceDir: string): ProjectGitInfo {
     if (!workspaceDir || !existsSync(workspaceDir)) {
-      return { isGitRepo: false, branches: [] };
+      return { pathExists: false, isGitRepo: false, branches: [] };
     }
     const meta = this.resolveGitMetaDir(workspaceDir);
     const key = meta
-      ? `${this.gitHeadVersion(meta)}|${fileVersion(join(meta.commonDir, 'refs', 'heads')) ?? '-'}`
+      ? `${this.gitHeadVersion(meta)}|${fileVersion(join(meta.commonDir, 'refs', 'heads')) ?? '-'}|${fileVersion(join(meta.commonDir, 'config')) ?? '-'}`
       : `non-git:${fileVersion(workspaceDir) ?? '-'}`;
     const now = Date.now();
     const cached = this.projectGitCache.get(workspaceDir);
@@ -605,6 +607,12 @@ export class LocalStageExecutor implements StageExecutor {
       this.projectGitCache.delete(this.projectGitCache.keys().next().value!);
     }
     return value;
+  }
+
+  /** 清除项目 Git 概要缓存（重定位/热增删项目时立刻生效） */
+  invalidateProjectGitCache(workspaceDir?: string): void {
+    if (workspaceDir) this.projectGitCache.delete(workspaceDir);
+    else this.projectGitCache.clear();
   }
 
   validateBaseRef(workspaceDir: string, baseRef: string): string {
@@ -956,7 +964,8 @@ export class LocalStageExecutor implements StageExecutor {
     if (previous && existsSync(previous.worktree)) this.assertWorktree(previous, { purpose: switching ? 'switch' : 'resume', projectWorkspaceDir: project.workspaceDir });
     const previousWorkspaceDir = previous?.controlDir ?? previousDir;
     const preparedWorkspace = this.worktrees.prepareForRun({ workItem, project, previous, controlDir: previousWorkspaceDir });
-    const { worktree, branch, base, workspaceMode, isGitRepo, userBranch, legacyAutoBranch, worktreeState } = preparedWorkspace;
+    const { worktree, sessionCwd, relativeSubdir, branch, base, workspaceMode, isGitRepo, userBranch, legacyAutoBranch, worktreeState } = preparedWorkspace;
+    const execCwd = sessionCwd ?? worktree;
     const projectWorkspaceDir = existsSync(project.workspaceDir) ? realpathSync(project.workspaceDir) : project.workspaceDir;
     let hookError: string | undefined = previous?.hookError;
     if (workspaceMode === 'worktree' && (preparedWorkspace.created || preparedWorkspace.rehydrated)) {
@@ -965,6 +974,7 @@ export class LocalStageExecutor implements StageExecutor {
         kind: 'setup',
         command: project.worktree?.setupCommand,
         worktree,
+        sessionCwd: execCwd,
         projectDir: projectWorkspaceDir,
         workItemId: workItem.id,
         env: this.options.env,
@@ -1033,6 +1043,8 @@ export class LocalStageExecutor implements StageExecutor {
       isGitRepo,
       projectWorkspaceDir,
       worktree,
+      ...(sessionCwd && sessionCwd !== worktree ? { sessionCwd } : {}),
+      ...(relativeSubdir ? { relativeSubdir } : {}),
       ...(branch ? { branch } : {}),
       ...(userBranch ? { userBranch } : {}),
       ...(legacyAutoBranch ? { legacyAutoBranch: true } : {}),
@@ -1082,11 +1094,11 @@ export class LocalStageExecutor implements StageExecutor {
       if (agent.engine === 'codex') {
         if (sendsPrompt) saveCodexPrompt(dir, prompt, promptLabel, delivered, initialSkills);
         const codexStart = codexTurnSettings(permissionMode);
-        codexHandshake(inbox, { cwd: worktree, sandbox: codexStart.sandbox, approvalPolicy: codexStart.approvalPolicy,
+        codexHandshake(inbox, { cwd: execCwd, sandbox: codexStart.sandbox, approvalPolicy: codexStart.approvalPolicy,
           ...(requestedModel !== 'default' ? { model: requestedModel } : {}),
           ...(previousSessionId ? { resume: previousSessionId } : {}) });
       }
-      const agyDriver = agent.engine === 'agy' ? new AgyDriver(inbox, dir, { cwd: worktree, permissionMode: permissionMode as AgyPermissionMode,
+      const agyDriver = agent.engine === 'agy' ? new AgyDriver(inbox, dir, { cwd: execCwd, permissionMode: permissionMode as AgyPermissionMode,
         ...(requestedModel !== 'default' ? { requestedModel } : {}),
         ...(requestedEffort !== 'default' ? { requestedEffort } : {}), authMethod,
         ...(previousSessionId ? { resumeSessionId: previousSessionId } : {}),
@@ -1139,7 +1151,7 @@ export class LocalStageExecutor implements StageExecutor {
           ...(requestedEffort === 'default' ? [] : ['--effort', requestedEffort]), '--append-system-prompt', SESSION_STATUS_PROMPT]
         : agent.engine === 'codex' ? [...command, ...(requestedModel === 'default' ? [] : ['-c', `model=${JSON.stringify(requestedModel)}`])] : command;
       const relayProcess = spawn(process.execPath, [relay, dir, '--local', '--', ...cliCommand],
-      { cwd: worktree, env, detached: true, stdio: ['ignore', stdout, stderr] });
+      { cwd: execCwd, env, detached: true, stdio: ['ignore', stdout, stderr] });
       await new Promise<void>((resolve, reject) => { relayProcess.once('spawn', resolve); relayProcess.once('error', reject); });
       record.relayPid = relayProcess.pid;
       record.relayIdentity = processStartedAt(relayProcess.pid!);
@@ -1343,7 +1355,7 @@ export class LocalStageExecutor implements StageExecutor {
       }
     }
     const agyDriver = record.engine === 'agy' ? new AgyDriver(inbox, this.dir(stage), {
-      cwd: record.worktree, permissionMode: coerceStoredPermissionMode(record.permissionMode) as AgyPermissionMode,
+      cwd: record.sessionCwd ?? record.worktree, permissionMode: coerceStoredPermissionMode(record.permissionMode) as AgyPermissionMode,
       ...(record.requestedModel && record.requestedModel !== 'default' ? { requestedModel: record.requestedModel } : {}),
       ...(record.requestedEffort && record.requestedEffort !== 'default' ? { requestedEffort: record.requestedEffort } : {}),
       ...(record.sessionId ? { resumeSessionId: record.sessionId } : {}),
@@ -2602,7 +2614,7 @@ export class LocalStageExecutor implements StageExecutor {
 
   private assertNoExternalSessionProcess(record: LocalRecord): void {
     if (!record.sessionId) throw new Error('Claude 会话还没有 session id，不能续接');
-    for (const candidate of claudeSessionProcesses(this.claudeHome(), record.sessionId, record.worktree)) {
+    for (const candidate of claudeSessionProcesses(this.claudeHome(), record.sessionId, record.sessionCwd ?? record.worktree)) {
       if (!processAlive(candidate.pid)) continue;
       const current = processStartedAt(candidate.pid);
       if (!candidate.procStart || !current || current === candidate.procStart) throw new Error('Claude 会话仍在终端或其他进程中运行，退出后再接回来');
@@ -2616,7 +2628,8 @@ export class LocalStageExecutor implements StageExecutor {
   private handoffCommand(record: LocalRecord): string {
     const command = record.engine === 'agy' ? `agy --conversation ${record.sessionId ?? ''}` : record.engine === 'codex'
       ? `codex resume ${record.sessionId ?? ''}` : `claude --resume ${record.sessionId ?? ''}`;
-    return `cd '${record.worktree.replaceAll("'", "'\\''")}' && ${command}`;
+    const cwd = record.sessionCwd ?? record.worktree;
+    return `cd '${cwd.replaceAll("'", "'\\''")}' && ${command}`;
   }
 
   private terminalData(chain: Array<{ attempt: number; dir: string; record: LocalRecord }>, onlyAttempt?: number): { rounds: SessionRound[]; contextUsage?: SessionContextUsage } {
@@ -3740,6 +3753,7 @@ export class LocalStageExecutor implements StageExecutor {
       ...(ws.isGitRepo !== undefined ? { isGitRepo: ws.isGitRepo } : {}),
     };
     const optionalKeys = [
+      'sessionCwd', 'relativeSubdir',
       'branch', 'userBranch', 'legacyAutoBranch', 'base', 'worktreeState',
       'unloadedAt', 'unloadReason', 'archiveRef', 'archiveHead', 'archiveTree',
       'archiveDirty', 'archiveDirtyFiles', 'archiveUnmergedCommits',
@@ -3798,6 +3812,7 @@ export class LocalStageExecutor implements StageExecutor {
         kind: 'cleanup',
         command: project.worktree?.cleanupCommand,
         worktree: record.worktree,
+        sessionCwd: record.sessionCwd,
         projectDir: project.workspaceDir,
         workItemId: workItem.id,
         env: this.options.env,
@@ -3851,6 +3866,7 @@ export class LocalStageExecutor implements StageExecutor {
         kind: 'setup',
         command: project.worktree?.setupCommand,
         worktree: result.worktree,
+        sessionCwd: result.nextRecord.sessionCwd,
         projectDir: project.workspaceDir,
         workItemId: workItem.id,
         env: this.options.env,

@@ -41,13 +41,16 @@ test('managed-source projects stay out of the cockpit without blocking startup',
   assert.deepEqual(resolveCockpitProjects(localConfig([managedProject('m'), localProject('a'), localProject('b')], { projectId: 'b' })).projects.map(project => project.id), ['b', 'a']);
 });
 
-test('executor: local rejects configs with no local project or a bad default', () => {
-  assert.throws(() => localConfig([managedProject('m')]), /projects: 本机执行至少需要一个已有本机可信仓库/);
+test('executor: local allows 0 local projects at startup while rejecting a bad explicit default', () => {
+  const zero = localConfig([]);
+  assert.deepEqual(resolveCockpitProjects(zero), { defaultProjectId: undefined, projects: [] });
+  const managedOnly = localConfig([managedProject('m')]);
+  assert.deepEqual(resolveCockpitProjects(managedOnly), { defaultProjectId: undefined, projects: [] });
   assert.throws(() => localConfig([localProject('a'), localProject('b')], { projectId: 'nope' }), /local\.projectId: local\.projectId 引用了不存在的项目 nope/);
   assert.throws(() => localConfig([managedProject('m'), localProject('a')], { projectId: 'm' }), /local\.projectId: .*项目 m 没有本机仓库（由核心自动克隆）/);
-  // 其他执行器不受驾驶舱规则约束；没有本机项目时 resolveCockpitProjects 明确报错
+  // 其他执行器同样在无本机项目时返回空集合
   const docker = parseTaskCenterConfig({ executor: 'docker', dataDir: '/data', projects: [managedProject('m')] }, '/');
-  assert.throws(() => resolveCockpitProjects(docker), /没有可用于驾驶舱的本机项目/);
+  assert.deepEqual(resolveCockpitProjects(docker), { defaultProjectId: undefined, projects: [] });
 });
 
 function storeWithInterventions(t) {

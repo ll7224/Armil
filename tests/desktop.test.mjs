@@ -284,7 +284,8 @@ test('the desktop app never writes the token to localStorage or files', () => {
   assert.match(credentials, /savePreference\(name: PreferenceName,/, 'preferences only accept the named keys, never an arbitrary one');
   assert.match(notifications, /STORAGE_PREFIX/);
   assert.ok(!/localStorage|sessionStorage|indexedDB/.test(main));
-  const rust = readFileSync('desktop/src-tauri/src/lib.rs', 'utf8');
+  // 只核对产品代码：文件末尾 #[cfg(test)] 的单元测试会用 std::fs 搭临时目录（LP-03）
+  const rust = readFileSync('desktop/src-tauri/src/lib.rs', 'utf8').split('#[cfg(test)]')[0];
   assert.ok(/keyring::Entry::new/.test(rust) && !/std::fs/.test(rust), 'the Rust side only talks to the keychain');
 });
 

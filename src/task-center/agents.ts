@@ -5,7 +5,7 @@
  * - 没有任何合格 Agent → 给出原因，阶段保持就绪并在看板上展示原因（不会降级为高权限执行）；
  * - 有合格 Agent 但并发都已占满 → 本轮跳过，等待空闲。
  */
-import type { AgentConfig, AgentEngine, ModelConnection, ModelRoute, ProjectConfig } from './config.js';
+import { isLocalCockpitProject, type AgentConfig, type AgentEngine, type ModelConnection, type ModelRoute, type ProjectConfig } from './config.js';
 
 /** 挑选结果 */
 export type AgentPick =
@@ -63,13 +63,37 @@ export const BUILTIN_AGENTS: readonly AgentConfig[] = [{
 
 export class AgentRegistry {
   private readonly agents: readonly AgentConfig[];
-  private readonly projects: Map<string, ProjectConfig>;
+  private readonly getProjects: () => readonly ProjectConfig[];
+  private readonly staticProjectsMap?: Map<string, ProjectConfig>;
   private readonly connections: Map<string, ModelConnection>;
 
-  constructor(agents: readonly AgentConfig[], projects: readonly ProjectConfig[], connections: readonly ModelConnection[] = [], private readonly env: NodeJS.ProcessEnv = process.env, private readonly nativeCliAuth = false) {
+  constructor(
+    agents: readonly AgentConfig[],
+    projects: readonly ProjectConfig[] | (() => readonly ProjectConfig[]),
+    connections: readonly ModelConnection[] = [],
+    private readonly env: NodeJS.ProcessEnv = process.env,
+    private readonly nativeCliAuth = false,
+  ) {
     this.agents = agents;
-    this.projects = new Map(projects.map(project => [project.id, project]));
+    if (typeof projects === 'function') {
+      this.getProjects = projects;
+    } else {
+      const snapshot = [...projects];
+      this.staticProjectsMap = new Map(snapshot.map(project => [project.id, project]));
+      this.getProjects = () => snapshot;
+    }
     this.connections = new Map(connections.map(connection => [connection.id, connection]));
+  }
+
+  private projectById(projectId: string): ProjectConfig | undefined {
+    if (this.staticProjectsMap) return this.staticProjectsMap.get(projectId);
+    return this.getProjects().find(project => project.id === projectId);
+  }
+
+  /** 是否只有 ≤1 个静态本机项目（兼容历史单项目配置中残留的 agent.projects 白名单） */
+  private isSingleStaticLocalSetup(): boolean {
+    const staticLocal = this.getProjects().filter(project => isLocalCockpitProject(project) && project.origin !== 'cockpit');
+    return staticLocal.length <= 1;
   }
 
   /** 已配置 Agent 声明的全部能力，按配置顺序去重；不含核心内置步骤 */
@@ -110,17 +134,25 @@ export class AgentRegistry {
 
   /**
    * 某项目里能执行某能力的全部 Agent。
-   * Agent 未显式列出项目时，独立连接可用于所有项目；旧配置仅参与配置了其厂商上游的项目。
+   * - 驾驶舱本机模式（nativeCliAuth）下，热添加的本地项目（origin: 'cockpit'）与单静态项目历史配置自动向三家本机 CLI 引擎全局开放（LP-01）；
+   * - Agent 未显式列出项目时，独立连接可用于所有项目；旧配置仅参与配置了其厂商上游的项目。
    */
   eligible(capability: string, projectId: string): AgentConfig[] {
-    const project = this.projects.get(projectId);
+    const project = this.projectById(projectId);
     if (!project) return [];
     const builtin = BUILTIN_AGENTS.filter(agent => agent.capabilities.includes(capability));
     if (builtin.length > 0) return [...builtin];
-    return this.agents.filter(agent =>
-      agent.capabilities.includes(capability)
-      && (agent.projects ? agent.projects.includes(projectId) : Boolean(agent.connectionId || project.models[agent.provider] || (this.nativeCliAuth && agent.engine !== 'direct'))),
-    );
+    const singleStaticLocal = this.nativeCliAuth ? this.isSingleStaticLocalSetup() : false;
+    return this.agents.filter(agent => {
+      if (!agent.capabilities.includes(capability)) return false;
+      const isLocalCockpitEngine = agent.engine === 'claude-code' || agent.engine === 'codex' || agent.engine === 'agy';
+      if (this.nativeCliAuth && isLocalCockpitEngine && isLocalCockpitProject(project) && (project.origin === 'cockpit' || singleStaticLocal)) {
+        return true;
+      }
+      return agent.projects
+        ? agent.projects.includes(projectId)
+        : Boolean(agent.connectionId || project.models[agent.provider] || (this.nativeCliAuth && agent.engine !== 'direct'));
+    });
   }
 
   /**

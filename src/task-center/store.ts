@@ -683,7 +683,12 @@ export type TaskEvent =
   /** 审批规则的代办（大厅 L7）：登记待执行、执行、撤销或跳过 */
   | { seq: number; type: 'policy_action.updated'; createdAt: string; payload: { action: PolicyAction } }
   /** 被纠正取代的旧尝试迟到的结果：只留作历史证据，不推进工作项 */
-  | { seq: number; type: 'stage_task.stale_result'; createdAt: string; payload: { workItemId: string; stageId: string; attempt: number; outcome: 'completed' | 'failed' | 'needs_attention' | 'rework' | 'released'; detail?: string } };
+  | { seq: number; type: 'stage_task.stale_result'; createdAt: string; payload: { workItemId: string; stageId: string; attempt: number; outcome: 'completed' | 'failed' | 'needs_attention' | 'rework' | 'released'; detail?: string } }
+  /** 驾驶舱本地项目列表变更（LP-01）：添加、恢复、更新、重排或软移除，经 SSE 同步各桌面窗口 */
+  | { seq: number; type: 'cockpit.projects.updated'; createdAt: string; payload: { action: CockpitProjectsEventAction; projectIds: string[] } };
+
+/** 驾驶舱本地项目变更事件类型 */
+export type CockpitProjectsEventAction = 'added' | 'restored' | 'updated' | 'reordered' | 'removed';
 
 /**
  * 执行尝试在远端机器上的经过（D24）：派给机器、核心收下结果、或因失联 / 吊销 / 中止而作废。
@@ -4246,6 +4251,15 @@ export class TaskStore {
       if (recorded) this.appendEvent('attempt.usage_alert', alert, at);
     });
     return recorded;
+  }
+
+  /** 记录驾驶舱本地项目变更事件，经 SSE 实时同步给所有已连接桌面窗口（LP-01） */
+  recordCockpitProjectsUpdated(action: CockpitProjectsEventAction, projectIds: readonly string[]): void {
+    const at = new Date(this.now()).toISOString();
+    const uniqueIds = [...new Set(projectIds)];
+    this.transaction(() => {
+      this.appendEvent('cockpit.projects.updated', { action, projectIds: uniqueIds }, at);
+    });
   }
 
   /**

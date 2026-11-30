@@ -10,9 +10,10 @@
  */
 import { execFileSync, spawn } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
-import { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, realpathSync, renameSync, rmdirSync, rmSync, unlinkSync, writeFileSync, type Dirent } from 'node:fs';
+import { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, realpathSync, renameSync, rmdirSync, rmSync, statSync, unlinkSync, writeFileSync, type Dirent } from 'node:fs';
 import { lstat, readdir } from 'node:fs/promises';
 import { createRequire } from 'node:module';
+import { homedir } from 'node:os';
 import { basename, dirname, isAbsolute, join, relative, resolve } from 'node:path';
 import { StringDecoder } from 'node:string_decoder';
 import type { ProjectConfig } from './config.js';
@@ -222,15 +223,36 @@ export function writeWorktreePrefs(
 }
 
 export interface ProjectGitInfo {
+  pathExists: boolean;
   isGitRepo: boolean;
+  /** Git 仓库顶层真实路径；项目目录为仓库子目录时与 workspaceDir 不同 */
+  gitRoot?: string;
+  /** 相对 gitRoot 的 POSIX 子目录路径（位于仓库根时省略） */
+  relativeSubdir?: string;
   currentBranch?: string;
   headSha?: string;
   branches: string[];
+  /** 已脱敏的远端展示标识（如 github.com/owner/repo），绝不含凭证 */
+  remoteLabel?: string;
+}
+
+export interface LocalProjectPathValidation {
+  ok: boolean;
+  resolvedPath?: string;
+  canonicalDir?: string;
+  suggestedName?: string;
+  exists: boolean;
+  isDirectory: boolean;
+  error?: string;
 }
 
 export interface LocalWorkspaceRecord {
   workspaceMode?: SessionWorkspaceMode;
   worktree: string;
+  /** Monorepo 子目录项目在 Worktree 里的实际执行工作目录（位于仓库根时等于 worktree） */
+  sessionCwd?: string;
+  /** 相对 Git 仓库根的 POSIX 子目录路径（Monorepo 子目录项目使用） */
+  relativeSubdir?: string;
   isGitRepo?: boolean;
   branch?: string;
   userBranch?: string;
@@ -301,6 +323,8 @@ export interface DiscardSnapshotResult {
 export interface PreparedSessionWorkspace {
   workspaceMode: SessionWorkspaceMode;
   worktree: string;
+  sessionCwd?: string;
+  relativeSubdir?: string;
   isGitRepo: boolean;
   branch?: string;
   userBranch?: string;
@@ -363,6 +387,165 @@ export interface RehydrateWorktreeResult {
 
 const BASE_REF_PATTERN = /^[^\s\x00-\x1f\x7f]{1,200}$/;
 const BRANCH_NAME_MAX = 200;
+
+function hasUnsafeRemotePathSegment(rawPath: string): boolean {
+  const withoutQuery = rawPath.split(/[?#]/, 1)[0] ?? '';
+  if (withoutQuery.includes('\\')) return true;
+  const trimmed = withoutQuery.replace(/^\/+|\/+$/g, '');
+  if (!trimmed) return true;
+  for (const seg of trimmed.split('/')) {
+    if (!seg || seg === '.' || seg === '..') return true;
+    try {
+      const decoded = decodeURIComponent(seg);
+      if (!decoded || decoded === '.' || decoded === '..' || decoded.includes('/') || decoded.includes('\\')) return true;
+    } catch {
+      return true;
+    }
+  }
+  return false;
+}
+
+/**
+ * 解析并脱敏 Git remote URL，用于 UI 展示（如 `github.com/owner/repo`、`gitlab.example.com/team/sub/app`）。
+ * 严格剥离任何内嵌用户名、密码、PAT、query 参数与 fragment；无法识别的本地路径或非法地址返回 undefined。
+ */
+export function parseScrubbedRemoteLabel(rawUrl: string): string | undefined {
+  const trimmed = rawUrl.trim();
+  if (!trimmed || /[\r\n\0]/.test(trimmed)) return undefined;
+  // 标准协议 URL（https:// / http:// / ssh:// / git://）
+  if (/^[a-z][a-z0-9+.-]*:\/\//i.test(trimmed)) {
+    const afterScheme = trimmed.replace(/^[a-z][a-z0-9+.-]*:\/\//i, '');
+    const slashIdx = afterScheme.indexOf('/');
+    if (slashIdx < 0) return undefined;
+    const rawPathPart = afterScheme.slice(slashIdx);
+    if (hasUnsafeRemotePathSegment(rawPathPart)) return undefined;
+    let parsed: URL;
+    try {
+      parsed = new URL(trimmed);
+    } catch {
+      return undefined;
+    }
+    const protocol = parsed.protocol.toLowerCase();
+    if (!['https:', 'http:', 'ssh:', 'git:'].includes(protocol)) return undefined;
+    const host = parsed.host.toLowerCase();
+    const cleanPath = parsed.pathname.replace(/^\/+|\/+$/g, '').replace(/\.git$/i, '');
+    if (!host || !cleanPath || cleanPath.split('/').some(seg => !seg || seg === '.' || seg === '..')) return undefined;
+    return `${host}/${cleanPath}`;
+  }
+  // SCP 风格 SSH 地址（如 git@github.com:owner/repo.git 或 user:pass@gitlab.example.com:group/sub/app.git）
+  const scp = /^(?:[^@/\s]+@)?([A-Za-z0-9.-]+):\/?([^\s?#]+)$/.exec(trimmed);
+  if (scp) {
+    const host = scp[1].toLowerCase();
+    if (hasUnsafeRemotePathSegment(scp[2])) return undefined;
+    const cleanPath = scp[2].replace(/^\/+|\/+$/g, '').replace(/\.git$/i, '');
+    // 排除单字符盘符或无路径段的无效串
+    if (host.length <= 1 || !cleanPath || cleanPath.split('/').some(seg => !seg || seg === '.' || seg === '..')) return undefined;
+    return `${host}/${cleanPath}`;
+  }
+  return undefined;
+}
+
+/** 展开前导 `~` / `~/` 为本机用户主目录 */
+export function expandHomePath(rawPath: string, homeDir: string = homedir()): string {
+  const trimmed = rawPath.trim();
+  if (trimmed === '~') return homeDir;
+  if (trimmed.startsWith('~/')) return join(homeDir, trimmed.slice(2));
+  return trimmed;
+}
+
+function nearestExistingRealPath(targetPath: string): string {
+  let cursor = resolve(targetPath);
+  const tail: string[] = [];
+  while (!existsSync(cursor)) {
+    const parent = dirname(cursor);
+    if (parent === cursor) break;
+    tail.unshift(basename(cursor));
+    cursor = parent;
+  }
+  let base = cursor;
+  try {
+    if (existsSync(cursor)) base = realpathSync(cursor);
+  } catch {
+    base = cursor;
+  }
+  return tail.length ? join(base, ...tail) : base;
+}
+
+function pathsOverlapStatic(a: string, b: string): boolean {
+  const ab = relative(a, b);
+  if (!ab || (!ab.startsWith('..') && !isAbsolute(ab))) return true;
+  const ba = relative(b, a);
+  return !ba || (!ba.startsWith('..') && !isAbsolute(ba));
+}
+
+/**
+ * 校验准备添加/重定位的本机项目目录（LP-02）：
+ * - 支持展开前导 `~/`；必须为绝对路径、存在且为目录；
+ * - 拒绝与偃师托管 `worktreeDir` 重叠（含上层 Git 根目录检查），防止套娃与清理误伤。
+ */
+export function validateLocalProjectPath(
+  rawPath: string,
+  worktreeDir: string,
+  homeDir: string = homedir(),
+): LocalProjectPathValidation {
+  const trimmed = rawPath.trim();
+  if (!trimmed || trimmed.includes('\0')) {
+    return { ok: false, exists: false, isDirectory: false, error: '请填写有效的本地目录路径' };
+  }
+  const expanded = expandHomePath(trimmed, homeDir);
+  if (!isAbsolute(expanded)) {
+    return { ok: false, exists: false, isDirectory: false, error: '本地项目路径必须是绝对路径（支持以 ~/ 开头）' };
+  }
+  const resolvedPath = resolve(expanded);
+  if (!existsSync(resolvedPath)) {
+    return { ok: false, resolvedPath, exists: false, isDirectory: false, error: '该目录不存在，请检查路径后重试' };
+  }
+  let isDir = false;
+  try {
+    isDir = statSync(resolvedPath).isDirectory();
+  } catch {
+    isDir = false;
+  }
+  if (!isDir) {
+    return { ok: false, resolvedPath, exists: true, isDirectory: false, error: '所选路径是文件而非文件夹，请选择项目目录' };
+  }
+  const canonicalDir = realpathSync(resolvedPath);
+  const managedRoot = nearestExistingRealPath(worktreeDir);
+  if (pathsOverlapStatic(canonicalDir, managedRoot)) {
+    return {
+      ok: false,
+      resolvedPath,
+      canonicalDir,
+      exists: true,
+      isDirectory: true,
+      error: '不能将偃师托管的 Worktree 目录添加为项目，请选择原始本地项目文件夹',
+    };
+  }
+  if (tryGit(canonicalDir, 'rev-parse', '--is-inside-work-tree') === 'true') {
+    const rawTop = tryGit(canonicalDir, 'rev-parse', '--show-toplevel');
+    if (rawTop) {
+      const repoRoot = existsSync(rawTop) ? realpathSync(rawTop) : resolve(rawTop);
+      if (pathsOverlapStatic(repoRoot, managedRoot)) {
+        return {
+          ok: false,
+          resolvedPath,
+          canonicalDir,
+          exists: true,
+          isDirectory: true,
+          error: '不能将偃师托管的 Worktree 目录添加为项目，请选择原始本地项目文件夹',
+        };
+      }
+    }
+  }
+  return {
+    ok: true,
+    resolvedPath,
+    canonicalDir,
+    suggestedName: basename(resolvedPath) || resolvedPath,
+    exists: true,
+    isDirectory: true,
+  };
+}
 
 /** 为会话生成可读的默认分支名（`agent-os/<slug-or-shortId>`） */
 export function suggestWorktreeBranchName(title: string, workItemId: string): string {
@@ -529,6 +712,7 @@ export class LocalWorktreeManager {
     kind: WorktreeHookKind;
     command?: string;
     worktree: string;
+    sessionCwd?: string;
     projectDir: string;
     workItemId: string;
     timeoutMs?: number;
@@ -549,9 +733,11 @@ export class LocalWorktreeManager {
     const rawTimeout = params.timeoutMs ?? defaultTimeout;
     const timeoutMs = Number.isFinite(rawTimeout) && rawTimeout > 0 ? rawTimeout : defaultTimeout;
     let worktree: string;
+    let sessionCwd: string;
     let projectDir: string;
     try {
       worktree = realpathSync(params.worktree);
+      sessionCwd = params.sessionCwd && existsSync(params.sessionCwd) ? realpathSync(params.sessionCwd) : worktree;
       projectDir = existsSync(params.projectDir) ? realpathSync(params.projectDir) : params.projectDir;
     } catch (error) {
       return { ok: false, error: `Worktree ${label} 无法解析工作目录：${(error as Error).message}` };
@@ -559,6 +745,7 @@ export class LocalWorktreeManager {
     const env: NodeJS.ProcessEnv = {
       ...sanitizeHookEnv(params.env),
       AGENT_OS_WORKTREE: worktree,
+      AGENT_OS_WORKTREE_CWD: sessionCwd,
       AGENT_OS_PROJECT_DIR: projectDir,
       AGENT_OS_WORK_ITEM_ID: params.workItemId,
     };
@@ -620,7 +807,7 @@ export class LocalWorktreeManager {
       const shellArgs = process.platform === 'win32' ? ['/d', '/s', '/c', command] : ['-c', command];
       try {
         child = spawn(shell, shellArgs, {
-          cwd: worktree,
+          cwd: sessionCwd,
           env,
           detached: process.platform !== 'win32',
           stdio: ['ignore', 'pipe', 'pipe'],
@@ -710,14 +897,31 @@ export class LocalWorktreeManager {
     return tryGit(dir, 'rev-parse', '--is-inside-work-tree') === 'true';
   }
 
-  /** 读取本机项目目录的 Git 概要：是否 Git 仓库、当前分支、HEAD SHA 与可选本地分支 */
+  /** 读取本机项目目录的 Git 概要：路径是否存在、是否 Git 仓库、仓库根、相对子目录、当前分支、HEAD、分支列表与脱敏 remote */
   inspectProjectGit(workspaceDir: string): ProjectGitInfo {
-    if (!this.isGitRepository(workspaceDir)) {
-      return { isGitRepo: false, branches: [] };
+    if (!workspaceDir || !existsSync(workspaceDir)) {
+      return { pathExists: false, isGitRepo: false, branches: [] };
     }
-    const currentBranch = tryGit(workspaceDir, 'branch', '--show-current') || undefined;
-    const headSha = tryGit(workspaceDir, 'rev-parse', '--verify', '--quiet', 'HEAD^{commit}') || undefined;
-    const rawBranches = tryGit(workspaceDir, 'for-each-ref', '--sort=-committerdate', '--format=%(refname:short)', 'refs/heads') ?? '';
+    let isDir = false;
+    try {
+      isDir = statSync(workspaceDir).isDirectory();
+    } catch {
+      isDir = false;
+    }
+    if (!isDir) {
+      return { pathExists: false, isGitRepo: false, branches: [] };
+    }
+    if (!this.isGitRepository(workspaceDir)) {
+      return { pathExists: true, isGitRepo: false, branches: [] };
+    }
+    const realDir = realpathSync(workspaceDir);
+    const rawTop = tryGit(realDir, 'rev-parse', '--show-toplevel');
+    const gitRoot = rawTop ? (existsSync(rawTop) ? realpathSync(rawTop) : resolve(rawTop)) : realDir;
+    const rawRel = relative(gitRoot, realDir).split('\\').join('/');
+    const relativeSubdir = rawRel && rawRel !== '.' && !rawRel.startsWith('..') && !isAbsolute(rawRel) ? rawRel : undefined;
+    const currentBranch = tryGit(realDir, 'branch', '--show-current') || undefined;
+    const headSha = tryGit(realDir, 'rev-parse', '--verify', '--quiet', 'HEAD^{commit}') || undefined;
+    const rawBranches = tryGit(realDir, 'for-each-ref', '--sort=-committerdate', '--format=%(refname:short)', 'refs/heads') ?? '';
     const seen = new Set<string>();
     const branches: string[] = [];
     const pushBranch = (name: string | undefined) => {
@@ -733,11 +937,21 @@ export class LocalWorktreeManager {
       pushBranch(name);
       if (branches.length >= 100) break;
     }
+    const rawRemoteUrl = tryGit(realDir, 'remote', 'get-url', 'origin')
+      ?? (() => {
+        const first = (tryGit(realDir, 'remote') ?? '').split('\n').map(s => s.trim()).find(Boolean);
+        return first ? tryGit(realDir, 'remote', 'get-url', first) : undefined;
+      })();
+    const remoteLabel = rawRemoteUrl ? parseScrubbedRemoteLabel(rawRemoteUrl) : undefined;
     return {
+      pathExists: true,
       isGitRepo: true,
+      gitRoot,
+      ...(relativeSubdir ? { relativeSubdir } : {}),
       ...(currentBranch ? { currentBranch } : {}),
       ...(headSha ? { headSha } : {}),
       branches,
+      ...(remoteLabel ? { remoteLabel } : {}),
     };
   }
 
@@ -766,6 +980,30 @@ export class LocalWorktreeManager {
   private gitRepoRoot(dir: string): string {
     const top = git(dir, 'rev-parse', '--show-toplevel');
     return existsSync(top) ? realpathSync(top) : resolve(top);
+  }
+
+  /** 解析项目目录相对其 Git 仓库顶层的 POSIX 子目录路径（位于仓库根时返回 undefined） */
+  private resolveRelativeSubdir(sourceDir: string): string | undefined {
+    if (!this.isGitRepository(sourceDir)) return undefined;
+    const realSource = realpathSync(sourceDir);
+    const repoRoot = this.gitRepoRoot(realSource);
+    const rel = relative(repoRoot, realSource).split('\\').join('/');
+    return rel && rel !== '.' && !rel.startsWith('..') && !isAbsolute(rel) ? rel : undefined;
+  }
+
+  /** 为 Monorepo 子目录 Worktree 计算安全有效的执行目录（子目录在所选提交中不存在或符号链接逃逸时回退到 worktree 根） */
+  private resolveWorktreeSessionCwd(worktreeRoot: string, relativeSubdir?: string): string {
+    const realRoot = realpathSync(worktreeRoot);
+    if (!relativeSubdir) return realRoot;
+    const candidate = join(realRoot, relativeSubdir);
+    try {
+      if (existsSync(candidate) && statSync(candidate).isDirectory()) {
+        const realCandidate = realpathSync(candidate);
+        const rel = relative(realRoot, realCandidate);
+        if (!rel.startsWith('..') && !isAbsolute(rel)) return realCandidate;
+      }
+    } catch { /* fallback to worktree root */ }
+    return realRoot;
   }
 
   /** 将可能尚不存在的目标路径按最近已存在的祖先 realpath 规范化（防止父目录符号链接逃逸与 macOS /var 别名误判） */
@@ -1254,10 +1492,14 @@ export class LocalWorktreeManager {
       this.deleteGitRef(source, record.archiveRef ?? this.archiveRefName(workItem.id));
     }
 
+    const relativeSubdir = record.relativeSubdir ?? this.resolveRelativeSubdir(source);
+    const sessionCwd = this.resolveWorktreeSessionCwd(resolvedWorktree, relativeSubdir);
     const baseNext: LocalWorkspaceRecord = {
       ...record,
       workspaceMode: 'worktree',
       worktree: resolvedWorktree,
+      sessionCwd,
+      ...(relativeSubdir ? { relativeSubdir } : {}),
       worktreeState: 'mounted',
       rehydratedAt: new Date().toISOString(),
     };
@@ -1731,14 +1973,21 @@ export class LocalWorktreeManager {
         rehydrated = result.rehydrated;
       }
       this.assertMountedWorktree({ ...activePrevious, workspaceMode: mode }, source);
-      const isGitRepo = activePrevious.isGitRepo ?? this.isGitRepository(activePrevious.worktree);
-      const base = activePrevious.base ?? (isGitRepo ? tryGit(activePrevious.worktree, 'rev-parse', '--verify', '--quiet', 'HEAD^{commit}') : undefined);
+      const resolvedWorktree = realpathSync(activePrevious.worktree);
+      const isGitRepo = activePrevious.isGitRepo ?? this.isGitRepository(resolvedWorktree);
+      const base = activePrevious.base ?? (isGitRepo ? tryGit(resolvedWorktree, 'rev-parse', '--verify', '--quiet', 'HEAD^{commit}') : undefined);
       const currentBranch = mode === 'local'
-        ? (isGitRepo ? (tryGit(activePrevious.worktree, 'branch', '--show-current') || undefined) : undefined)
+        ? (isGitRepo ? (tryGit(resolvedWorktree, 'branch', '--show-current') || undefined) : undefined)
         : activePrevious.branch;
+      const relativeSubdir = activePrevious.relativeSubdir ?? (isGitRepo ? this.resolveRelativeSubdir(source) : undefined);
+      const sessionCwd = mode === 'worktree'
+        ? this.resolveWorktreeSessionCwd(resolvedWorktree, relativeSubdir)
+        : resolvedWorktree;
       return {
         workspaceMode: mode,
-        worktree: realpathSync(activePrevious.worktree),
+        worktree: resolvedWorktree,
+        sessionCwd,
+        ...(relativeSubdir ? { relativeSubdir } : {}),
         isGitRepo,
         ...(currentBranch ? { branch: currentBranch } : {}),
         ...(activePrevious.userBranch ? { userBranch: activePrevious.userBranch } : {}),
@@ -1754,19 +2003,24 @@ export class LocalWorktreeManager {
       const isGitRepo = this.isGitRepository(source);
       const base = isGitRepo ? tryGit(source, 'rev-parse', '--verify', '--quiet', 'HEAD^{commit}') : undefined;
       const branch = isGitRepo ? (tryGit(source, 'branch', '--show-current') || undefined) : undefined;
+      const relativeSubdir = isGitRepo ? this.resolveRelativeSubdir(source) : undefined;
       return {
         workspaceMode: 'local',
         worktree: source,
+        sessionCwd: source,
+        ...(relativeSubdir ? { relativeSubdir } : {}),
         isGitRepo,
         ...(branch ? { branch } : {}),
         ...(base ? { base } : {}),
       };
     }
 
-    // Worktree 模式：校验 Git 仓库、按项目分层建目录、以 Detached HEAD 启动（不预建 agent-os/<uuid> 分支）
+    // Worktree 模式：校验 Git 仓库、按项目分层建目录、以 Detached HEAD 启动（支持 Monorepo 子目录，不预建 agent-os/<uuid> 分支）
     if (!this.isGitRepository(source)) {
       throw new Error('当前项目目录不是 Git 仓库，无法创建 Worktree，请使用本地模式');
     }
+    const repoRoot = this.gitRepoRoot(source);
+    const relativeSubdir = this.resolveRelativeSubdir(source);
     const root = this.ensureManagedRootOutside(source);
     const projectRoot = join(root, project.id);
     mkdirSync(projectRoot, { recursive: true, mode: 0o700 });
@@ -1783,13 +2037,16 @@ export class LocalWorktreeManager {
     }
     const created = !existsSync(worktree);
     if (created) {
-      git(source, 'worktree', 'add', '--detach', '--', worktree, startCommit);
+      git(repoRoot, 'worktree', 'add', '--detach', '--', worktree, startCommit);
     }
     const resolvedWorktree = realpathSync(worktree);
+    const sessionCwd = this.resolveWorktreeSessionCwd(resolvedWorktree, relativeSubdir);
     const base = git(resolvedWorktree, 'rev-parse', 'HEAD');
     return {
       workspaceMode: 'worktree',
       worktree: resolvedWorktree,
+      sessionCwd,
+      ...(relativeSubdir ? { relativeSubdir } : {}),
       isGitRepo: true,
       base,
       worktreeState: 'mounted',
