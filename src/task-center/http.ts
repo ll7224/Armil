@@ -2225,7 +2225,7 @@ export function createTaskCenterHandler(deps: TaskCenterApiDeps): RequestListene
           });
         }
       }
-      if (deps.cockpit && item?.template === 'session' && deps.cockpit.executor.isParked(stage)) {
+      if (deps.cockpit && item?.template === 'session' && (deps.cockpit.executor.isParked(stage) || Boolean(deps.cockpit.executor.canWakeResume?.(stage)))) {
         await wakeParkedStage(deps, item, stage, () => {
           deps.cockpit!.executor.queueWakeupInput(stage, parsed.data.body, ADMIN_ACTOR, attachments, resolvedSkills);
         });
@@ -2260,7 +2260,7 @@ export function createTaskCenterHandler(deps: TaskCenterApiDeps): RequestListene
       const preCategory = ['question', 'waiting'].includes(preSession.state) || prePendingApproval ? 'called' as const : 'proactive' as const;
       const preSubtype = prePendingApproval ? 'tool_approval_followup' : preSession.state === 'question' ? 'answer_question'
         : preSession.state === 'waiting' ? 'answer_unspecified' : preSession.state === 'review' ? 'rework' : 'running_input';
-      if (deps.cockpit.executor.isParked(stage)) {
+      if (deps.cockpit.executor.isParked(stage) || Boolean(deps.cockpit.executor.canWakeResume?.(stage))) {
         const queued = await wakeParkedStage(
           deps,
           item,

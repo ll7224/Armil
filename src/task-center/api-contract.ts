@@ -959,7 +959,7 @@ export const WorktreeFileSchema = z.discriminatedUnion('kind', [
 ]).meta({ id: 'WorktreeFile' });
 export const SessionHistoryMetaSchema = z.object({ totalRounds: z.number().int(), hasEarlier: z.boolean(), nextBeforeRound: z.number().int().optional() }).meta({ id: 'SessionHistoryMeta' });
 export const SessionRoundSchema = z.object({ number: z.number().int(), inputs: z.array(SessionInputSchema),
-  state: z.enum(['running', 'question', 'review', 'waiting', 'interrupted', 'elsewhere', 'accepted']), conclusion: z.string().optional(), durationMs: z.number().optional(), thinkingTokens: z.number().int().positive().optional(), source: z.literal('terminal').optional(),
+  state: z.enum(['running', 'question', 'review', 'waiting', 'interrupted', 'elsewhere', 'accepted']), conclusion: z.string().optional(), durationMs: z.number().optional(), outputTokens: z.number().int().positive().optional(), outputDurationMs: z.number().positive().optional(), thinkingTokens: z.number().int().positive().optional(), source: z.literal('terminal').optional(),
   diff: z.object({ attempt: z.number().int(), index: z.number().int(), files: z.number().int(), additions: z.number().int(), deletions: z.number().int(), fileList: z.array(LocalDiffFileSchema).optional(), error: z.string().optional() }).optional(),
   intervention: z.object({ id: z.number().int(), category: InterventionCategorySchema, subtype: z.string(), reason: z.string().optional() }).optional(),
   agent: z.object({ id: z.string(), engine: z.string() }).optional(),

@@ -85,6 +85,12 @@ function parseAgyUsagePayload(raw: unknown): SessionContextUsage | undefined {
   return undefined;
 }
 
+function extractAgyOutputTokens(raw: unknown): number | undefined {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return undefined;
+  const obj = raw as Record<string, unknown>;
+  return positiveInt(obj.outputTokens ?? obj.output_tokens);
+}
+
 function parseRpc(line: string): RpcMessage | undefined {
   if (!line.startsWith('{')) return undefined;
   try { return JSON.parse(line) as RpcMessage; } catch { return undefined; }
@@ -1003,6 +1009,11 @@ class AgyReplayParser implements IncrementalReplayParser {
         if (kind === 'usage_update') {
           const parsed = parseAgyUsagePayload(update);
           if (parsed) this._contextUsage = mergeSessionContextUsage(this._contextUsage, parsed);
+          const outTokens = extractAgyOutputTokens(update);
+          if (outTokens !== undefined) {
+            const activeRound = [...this.openRounds.values()].at(-1);
+            if (activeRound) activeRound.outputTokens = outTokens;
+          }
           continue;
         }
         if (kind === 'current_mode_update' || kind === 'config_option_update' || kind === 'available_commands_update' || kind === 'session_info_update') continue;
@@ -1076,6 +1087,10 @@ class AgyReplayParser implements IncrementalReplayParser {
       if (resultUsage && (resultUsage.contextWindowTokens || !this._contextUsage)) {
         this._contextUsage = mergeSessionContextUsage(this._contextUsage, resultUsage);
       }
+      const resultOutTokens = extractAgyOutputTokens(message.result?.usage);
+      if (resultOutTokens !== undefined) round.outputTokens = resultOutTokens;
+      const resultDurationMs = positiveInt(message.result?.durationMs ?? message.result?.duration_ms);
+      if (resultDurationMs !== undefined) round.durationMs = resultDurationMs;
       this.completed.add(seq);
       settleRoundConclusion(round, message.result?.stopReason, message.error ? String(message.error.message ?? '') : undefined);
       this.tools.clear();
@@ -1172,8 +1187,18 @@ export function parseAgyTranscriptRounds(log: string, range: AgyTranscriptRange 
   let conclusionStep: SessionStep | undefined;
   let pendingTools: SessionStep[] = [];
   let toolIndex = 0;
+  let currentOutTokens = 0;
+  let currentPlannerMs = 0;
+  let openPlannerStartMs: number | undefined;
+  let turnStartMs: number | undefined;
+  let turnEndMs: number | undefined;
   const finish = () => {
     if (!current) return;
+    if (currentOutTokens > 0) current.outputTokens = currentOutTokens;
+    if (turnStartMs !== undefined && turnEndMs !== undefined && turnEndMs > turnStartMs) {
+      current.durationMs = turnEndMs - turnStartMs;
+    }
+    if (currentPlannerMs > 0) current.outputDurationMs = currentPlannerMs;
     const conclusion = sessionConclusion(conclusionStep?.text ?? '');
     current.state = conclusion.state;
     current.conclusion = conclusion.text || undefined;
@@ -1182,6 +1207,11 @@ export function parseAgyTranscriptRounds(log: string, range: AgyTranscriptRange 
     current = undefined;
     conclusionStep = undefined;
     pendingTools = [];
+    currentOutTokens = 0;
+    currentPlannerMs = 0;
+    openPlannerStartMs = undefined;
+    turnStartMs = undefined;
+    turnEndMs = undefined;
   };
   for (const record of transcriptRecords(log)) {
     const at = typeof record.created_at === 'string' ? record.created_at : '';
@@ -1199,11 +1229,20 @@ export function parseAgyTranscriptRounds(log: string, range: AgyTranscriptRange 
       const text = transcriptUserText(record.content);
       if (!text) continue;
       current = { number: rounds.length + 1, inputs: [{ seq: 1_000_000 + (index ?? rounds.length), text, at, delivered: true }], steps: [], state: 'running', source: 'terminal' };
+      turnStartMs = timestamp;
+      turnEndMs = timestamp;
       rounds.push(current);
       continue;
     }
     if (!current || !inWindow) continue;
+    if (Number.isFinite(timestamp)) turnEndMs = Math.max(turnEndMs ?? timestamp, timestamp);
     if (type === 'PLANNER_RESPONSE') {
+      const out = nonNegativeInt(record.output_tokens);
+      if (out !== undefined) currentOutTokens += out;
+      if (openPlannerStartMs !== undefined && Number.isFinite(timestamp) && timestamp > openPlannerStartMs) {
+        currentPlannerMs += timestamp - openPlannerStartMs;
+      }
+      openPlannerStartMs = Number.isFinite(timestamp) ? timestamp : undefined;
       const calls = Array.isArray(record.tool_calls) ? record.tool_calls.filter((call): call is Record<string, unknown> => Boolean(call && typeof call === 'object' && !Array.isArray(call))) : [];
       conclusionStep = undefined;
       if (typeof record.content === 'string' && record.content.trim()) {
@@ -1219,15 +1258,21 @@ export function parseAgyTranscriptRounds(log: string, range: AgyTranscriptRange 
           ...(args && typeof args === 'object' && !Array.isArray(args) ? { input: args as Record<string, unknown> } : {}), status: 'running' };
         pendingTools.push(step); current.steps.push(step);
       }
-    } else if (type === 'GENERIC' && typeof record.content === 'string') {
-      const status = record.status === 'ERROR' || record.status === 'FAILED' || record.status === 'CANCELLED' ? 'failed' : 'ok';
-      // The observed format has no call id. One outstanding call is unambiguous;
-      // preserve a separate output step when several calls cannot be correlated.
-      if (pendingTools.length === 1) {
-        const tool = pendingTools.shift()!;
-        tool.output = record.content; tool.status = status;
-      } else {
-        current.steps.push({ kind: 'other', id: `agy-terminal-result-${current.number}-${current.steps.length}`, name: '工具结果', output: record.content, status });
+    } else {
+      if (openPlannerStartMs !== undefined && Number.isFinite(timestamp)) {
+        if (timestamp > openPlannerStartMs) currentPlannerMs += timestamp - openPlannerStartMs;
+        openPlannerStartMs = undefined;
+      }
+      if (type === 'GENERIC' && typeof record.content === 'string') {
+        const status = record.status === 'ERROR' || record.status === 'FAILED' || record.status === 'CANCELLED' ? 'failed' : 'ok';
+        // The observed format has no call id. One outstanding call is unambiguous;
+        // preserve a separate output step when several calls cannot be correlated.
+        if (pendingTools.length === 1) {
+          const tool = pendingTools.shift()!;
+          tool.output = record.content; tool.status = status;
+        } else {
+          current.steps.push({ kind: 'other', id: `agy-terminal-result-${current.number}-${current.steps.length}`, name: '工具结果', output: record.content, status });
+        }
       }
     }
   }
@@ -1261,6 +1306,52 @@ export function parseAgyTranscriptContextUsage(log: string, range: AgyTranscript
     }
   }
   return usage;
+}
+
+export interface AgyTranscriptTurnMetrics {
+  inputAtMs: number;
+  outputTokens: number;
+  /** 本轮内已完成工具交接的各次 PLANNER_RESPONSE 模型生成耗时累计（毫秒，已剔除工具执行时长） */
+  completedPlannerMs: number;
+  /** 末次尚无后续工具事件的 PLANNER_RESPONSE 开始时间（毫秒），结合轮末 snapshot.at 可算出最后一步生成耗时 */
+  lastOpenPlannerStartMs?: number;
+  plannerCount: number;
+}
+
+/**
+ * 从 agy 原生 transcript_full.jsonl 按 USER_INPUT 轮次聚合各轮的模型输出 token 与生成耗时。
+ * agy 实测记录中 PLANNER_RESPONSE.created_at 为模型调用开始时间，紧随其后的非 PLANNER_RESPONSE（如 GENERIC）
+ * created_at 为模型输出结束、开始执行工具的时间，因此两者差值可剔除工具耗时得到真实模型输出速度。
+ */
+export function parseAgyTranscriptTurnMetrics(log: string): AgyTranscriptTurnMetrics[] {
+  const turns: AgyTranscriptTurnMetrics[] = [];
+  let current: AgyTranscriptTurnMetrics | undefined;
+  for (const record of transcriptRecords(log)) {
+    const at = typeof record.created_at === 'string' ? record.created_at : '';
+    const timestamp = Date.parse(at);
+    if (!Number.isFinite(timestamp)) continue;
+    if (record.type === 'USER_INPUT') {
+      current = { inputAtMs: timestamp, outputTokens: 0, completedPlannerMs: 0, plannerCount: 0 };
+      turns.push(current);
+      continue;
+    }
+    if (!current) continue;
+    if (record.type === 'PLANNER_RESPONSE') {
+      const out = nonNegativeInt(record.output_tokens);
+      if (out !== undefined) current.outputTokens += out;
+      if (current.lastOpenPlannerStartMs !== undefined && timestamp > current.lastOpenPlannerStartMs) {
+        current.completedPlannerMs += timestamp - current.lastOpenPlannerStartMs;
+      }
+      current.lastOpenPlannerStartMs = timestamp;
+      current.plannerCount += 1;
+    } else if (current.lastOpenPlannerStartMs !== undefined) {
+      if (timestamp > current.lastOpenPlannerStartMs) {
+        current.completedPlannerMs += timestamp - current.lastOpenPlannerStartMs;
+      }
+      current.lastOpenPlannerStartMs = undefined;
+    }
+  }
+  return turns;
 }
 
 const AGY_BG_TASK_ID_RE = /Tool is running as a background task with task id:\s*(\S+)/;

@@ -107,6 +107,10 @@ export interface SessionRound {
   state: SessionState;
   conclusion?: string;
   durationMs?: number;
+  /** 本轮模型累计输出 token 数（按各引擎上报口径） */
+  outputTokens?: number;
+  /** 本轮模型输出/生成有效耗时（毫秒，优先取模型 API 耗时；缺省时前端回退 durationMs） */
+  outputDurationMs?: number;
   /** 仅运行中轮次在模型思考阶段携带的实时思考 token 估计值；出现正文/工具调用或轮次结束后清除 */
   thinkingTokens?: number;
   source?: 'terminal';
@@ -477,6 +481,8 @@ class ClaudeReplayParser implements IncrementalReplayParser {
   private contextWindow?: number;
   private modelWindows = new Map<string, number>();
   private turnSawAssistantUsage = false;
+  private turnOutputByMsgId = new Map<string, number>();
+  private turnAnonymousOutputSeq = 0;
   private activeCommandName?: string;
   private lastHookPrompt?: string;
   private pendingHookMatches: ClaudeHookMatch[] = [];
@@ -526,6 +532,8 @@ class ClaudeReplayParser implements IncrementalReplayParser {
     copy.contextWindow = this.contextWindow;
     copy.modelWindows = new Map(this.modelWindows);
     copy.turnSawAssistantUsage = this.turnSawAssistantUsage;
+    copy.turnOutputByMsgId = new Map(this.turnOutputByMsgId);
+    copy.turnAnonymousOutputSeq = this.turnAnonymousOutputSeq;
     copy.activeCommandName = this.activeCommandName;
     copy.lastHookPrompt = this.lastHookPrompt;
     copy.pendingHookMatches = this.pendingHookMatches.map(item => ({ ...item }));
@@ -759,6 +767,17 @@ class ClaudeReplayParser implements IncrementalReplayParser {
           this.turnSawAssistantUsage = true;
         }
         const round = ensure();
+        const assistantOut = positiveInt((event.message?.usage as { output_tokens?: unknown } | undefined)?.output_tokens);
+        if (assistantOut !== undefined) {
+          const msgKey = typeof event.message?.id === 'string' && event.message.id
+            ? event.message.id
+            : `__anon_${++this.turnAnonymousOutputSeq}`;
+          const prevOut = this.turnOutputByMsgId.get(msgKey) ?? 0;
+          if (assistantOut > prevOut) this.turnOutputByMsgId.set(msgKey, assistantOut);
+          let trackedOut = 0;
+          for (const v of this.turnOutputByMsgId.values()) trackedOut += v;
+          if (trackedOut > 0) round.outputTokens = trackedOut;
+        }
         let sawVisibleBlock = false;
         for (const [index, block] of event.message.content.entries()) {
           if (block.type === 'text' && block.text) {
@@ -789,6 +808,8 @@ class ClaudeReplayParser implements IncrementalReplayParser {
             this._contextUsage = { ...this._contextUsage, contextWindowTokens: this.contextWindow };
           }
           this.turnSawAssistantUsage = false;
+          this.turnOutputByMsgId.clear();
+          this.turnAnonymousOutputSeq = 0;
           this._stableOffset = this._consumedBytes;
           continue;
         }
@@ -809,6 +830,15 @@ class ClaudeReplayParser implements IncrementalReplayParser {
         round.state = ended?.interrupted || event.is_error ? 'interrupted' : conclusion.state;
         round.conclusion = conclusion.text;
         round.durationMs = event.duration_ms;
+        const resultOut = positiveInt((event.usage as { output_tokens?: unknown } | undefined)?.output_tokens);
+        let trackedOut = 0;
+        for (const v of this.turnOutputByMsgId.values()) trackedOut += v;
+        const finalOut = resultOut ?? (trackedOut > 0 ? trackedOut : undefined);
+        if (finalOut !== undefined) round.outputTokens = finalOut;
+        const apiDurationMs = positiveInt(event.duration_api_ms);
+        if (apiDurationMs !== undefined) round.outputDurationMs = apiDurationMs;
+        this.turnOutputByMsgId.clear();
+        this.turnAnonymousOutputSeq = 0;
         // CLI 的最后一条 assistant 文字就是结论，不在折叠过程里重复一遍。
         if (round.steps.at(-1)?.kind === 'text' && round.steps.at(-1)?.text === answer) round.steps.pop();
         for (const step of round.steps) if (step.status === 'running') step.status = 'failed';
@@ -1147,16 +1177,36 @@ export function parseClaudeProjectRounds(log: string, sessionId: string, after?:
   const rounds: SessionRound[] = [];
   const tools = new Map<string, SessionStep>();
   let current: SessionRound | undefined;
+  let currentStartMs: number | undefined;
+  let currentEndMs: number | undefined;
+  let currentOutByMsgId = new Map<string, number>();
+  let currentAnonOut = 0;
   const afterMs = after ? Date.parse(after) : Number.NEGATIVE_INFINITY;
   const beforeMs = before ? Date.parse(before) : Number.POSITIVE_INFINITY;
-  const finish = () => { if (current) finishProjectRound(current); current = undefined; };
+  const finish = () => {
+    if (current) {
+      let totalOut = 0;
+      for (const v of currentOutByMsgId.values()) totalOut += v;
+      if (totalOut > 0) current.outputTokens = totalOut;
+      if (currentStartMs !== undefined && currentEndMs !== undefined && currentEndMs > currentStartMs) {
+        current.durationMs = currentEndMs - currentStartMs;
+      }
+      finishProjectRound(current);
+    }
+    current = undefined;
+    currentStartMs = undefined;
+    currentEndMs = undefined;
+    currentOutByMsgId = new Map();
+    currentAnonOut = 0;
+  };
   for (const line of log.split('\n')) {
     let event: ClaudeProjectEvent;
     try { event = JSON.parse(line) as ClaudeProjectEvent; } catch { continue; }
     const id = event.sessionId ?? event.session_id;
     if (id !== sessionId || event.isSidechain === true || event.parentUuid && event.type === 'assistant' && (event as { isSidechain?: unknown }).isSidechain) continue;
     const timestamp = eventTimestamp(event, after ?? new Date().toISOString());
-    if (Date.parse(timestamp) < afterMs || Date.parse(timestamp) >= beforeMs) continue;
+    const tsMs = Date.parse(timestamp);
+    if (tsMs < afterMs || tsMs >= beforeMs) continue;
     if (event.type === 'user') {
       const blocks = eventBlocks(event.message);
       const text = extractClaudeUserText(event.message);
@@ -1177,6 +1227,7 @@ export function parseClaudeProjectRounds(log: string, sessionId: string, after?:
         : text;
       finish();
       current = { number: rounds.length + 1, inputs: [{ seq: 1_000_000 + rounds.length, text: displayText, at: timestamp, delivered: true }], steps: [], state: 'running', source: 'terminal' };
+      currentStartMs = Number.isFinite(tsMs) ? tsMs : undefined;
       rounds.push(current);
       continue;
     }
@@ -1187,6 +1238,14 @@ export function parseClaudeProjectRounds(log: string, sessionId: string, after?:
       continue;
     }
     if (event.type !== 'assistant' || !current) continue;
+    if (Number.isFinite(tsMs)) currentEndMs = currentEndMs === undefined ? tsMs : Math.max(currentEndMs, tsMs);
+    const msg = event.message && typeof event.message === 'object' ? event.message as { id?: unknown; usage?: { output_tokens?: unknown } } : undefined;
+    const msgOut = positiveInt(msg?.usage?.output_tokens);
+    if (msgOut !== undefined) {
+      const key = typeof msg?.id === 'string' && msg.id ? msg.id : `__anon_${++currentAnonOut}`;
+      const prev = currentOutByMsgId.get(key) ?? 0;
+      if (msgOut > prev) currentOutByMsgId.set(key, msgOut);
+    }
     for (const [index, block] of eventBlocks(event.message).entries()) {
       if (block.type === 'text' && typeof block.text === 'string' && block.text) current.steps.push({ kind: 'text', id: `terminal-${current.number}-${index}-${current.steps.length}`, name: '说明', text: block.text as string });
       if (block.type === 'tool_use' && typeof block.id === 'string') {

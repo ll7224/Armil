@@ -106,6 +106,11 @@ function parseCodexBreakdownUsed(raw: unknown): number | undefined {
   return total;
 }
 
+function parseCodexOutputTokens(raw: unknown): number | undefined {
+  if (!object(raw)) return undefined;
+  return nonNegativeInt(raw.outputTokens ?? raw.output_tokens);
+}
+
 function parseCodexTokenUsageObject(raw: unknown, updatedAt?: string): SessionContextUsage | undefined {
   if (!object(raw)) return undefined;
   const last = raw.last ?? raw.last_token_usage;
@@ -174,11 +179,40 @@ export function parseCodexSessionRounds(log: string, entries: InboxEntry[], acke
     for (const entry of inputs) if (!used.has(entry.seq)) { round.inputs.push(inputOf(entry)); used.add(entry.seq); }
     return round;
   };
+  let lastSeenTotalOutput: number | undefined;
+  const turnOutputBase = new Map<string, number>();
+  const turnOutputFallback = new Map<string, number>();
   for (const message of messages) {
     const params = message.params ?? {};
     if (message.method === 'thread/tokenUsage/updated') {
       const parsed = parseCodexTokenUsageObject(params.tokenUsage);
       if (parsed) contextUsage = mergeSessionContextUsage(contextUsage, parsed);
+      const tokenUsage = object(params.tokenUsage) ? params.tokenUsage : undefined;
+      const totalOut = parseCodexOutputTokens(tokenUsage?.total ?? tokenUsage?.total_token_usage);
+      const lastOut = parseCodexOutputTokens(tokenUsage?.last ?? tokenUsage?.last_token_usage);
+      const usageTurnId = String(params.turnId ?? params.turn?.id ?? '')
+        || [...rounds.entries()].reverse().find(([, candidate]) => candidate.state === 'running')?.[0]
+        || '';
+      const targetRound = usageTurnId ? (rounds.get(usageTurnId) ?? ensure(usageTurnId)) : undefined;
+      if (targetRound && usageTurnId) {
+        if (totalOut !== undefined) {
+          if (!turnOutputBase.has(usageTurnId)) {
+            const baseline = lastSeenTotalOutput !== undefined && totalOut >= lastSeenTotalOutput
+              ? lastSeenTotalOutput
+              : (lastOut !== undefined && totalOut >= lastOut ? totalOut - lastOut : 0);
+            turnOutputBase.set(usageTurnId, baseline);
+          }
+          const delta = Math.max(0, totalOut - turnOutputBase.get(usageTurnId)!);
+          if (delta > 0) targetRound.outputTokens = delta;
+          lastSeenTotalOutput = totalOut;
+        } else if (lastOut !== undefined && lastOut > 0) {
+          const nextOut = (turnOutputFallback.get(usageTurnId) ?? 0) + lastOut;
+          turnOutputFallback.set(usageTurnId, nextOut);
+          targetRound.outputTokens = nextOut;
+        }
+      } else if (totalOut !== undefined) {
+        lastSeenTotalOutput = totalOut;
+      }
       continue;
     }
     if (message.method === 'thread/compacted' || message.method === 'contextCompacted') {
@@ -230,7 +264,10 @@ export function parseCodexSessionRounds(log: string, entries: InboxEntry[], acke
   if (rolloutLog) {
     for (const saved of parseRollout(rolloutLog)) {
       const round = rounds.get(saved.codexTurnId);
-      if (!round || round.state === 'running' || !saved.settled) continue;
+      if (!round) continue;
+      if (round.outputTokens === undefined && saved.outputTokens !== undefined) round.outputTokens = saved.outputTokens;
+      if (round.durationMs === undefined && saved.durationMs !== undefined && round.state !== 'running') round.durationMs = saved.durationMs;
+      if (round.state === 'running' || !saved.settled) continue;
       const live = new Map(round.steps.map(step => [step.id, step]));
       const merged = saved.steps.map(step => {
         const streamed = live.get(step.id);
@@ -291,22 +328,70 @@ function parseRollout(log: string, after?: string, before?: string): RolloutRoun
   const beforeMs = before ? Date.parse(before) : Number.POSITIVE_INFINITY;
   let current: RolloutRound | undefined;
   let activeTurn = '';
+  let activeTurnStartMs: number | undefined;
+  let lastTotalOut: number | undefined;
+  let turnBaseOut: number | undefined;
+  let turnFallbackOut = 0;
   const modernUserEvents = rows.some(row => row.type === 'event_msg' && row.payload?.type === 'item_completed' && row.payload.item?.type === 'UserMessage');
   const hasUserEvents = modernUserEvents || rows.some(row => row.type === 'event_msg' && row.payload?.type === 'user_message');
-  const complete = (status?: string, error?: unknown, text?: string, settled = false) => { if (current) { finish(current, status, error, text); current.settled = settled; } current = undefined; tools.clear(); };
+  const complete = (status?: string, error?: unknown, text?: string, settled = false, endTimeMs?: number) => {
+    if (current) {
+      if (current.durationMs === undefined && activeTurnStartMs !== undefined && endTimeMs !== undefined && Number.isFinite(endTimeMs) && endTimeMs > activeTurnStartMs) {
+        current.durationMs = endTimeMs - activeTurnStartMs;
+      }
+      finish(current, status, error, text);
+      current.settled = settled;
+    }
+    current = undefined;
+    activeTurnStartMs = undefined;
+    turnBaseOut = undefined;
+    turnFallbackOut = 0;
+    tools.clear();
+  };
   for (const [index, row] of rows.entries()) {
     const payload = object(row.payload) ? row.payload : {};
     const at = typeof row.timestamp === 'string' ? row.timestamp : '';
     const time = Date.parse(at);
     const inside = Number.isFinite(time) && time >= afterMs && time < beforeMs;
     const event = row.type === 'event_msg' ? payload.type : '';
-    if (event === 'task_started' || event === 'turn_started') { complete(); activeTurn = String(payload.turn_id ?? ''); continue; }
+    if (event === 'task_started' || event === 'turn_started') {
+      complete();
+      activeTurn = String(payload.turn_id ?? '');
+      activeTurnStartMs = Number.isFinite(time) ? time : undefined;
+      continue;
+    }
+    if (event === 'token_count' && object(payload.info)) {
+      const totalOut = parseCodexOutputTokens(payload.info.total ?? payload.info.total_token_usage);
+      const lastOut = parseCodexOutputTokens(payload.info.last ?? payload.info.last_token_usage);
+      if (inside && current) {
+        if (totalOut !== undefined) {
+          if (turnBaseOut === undefined) {
+            turnBaseOut = lastTotalOut !== undefined && totalOut >= lastTotalOut
+              ? lastTotalOut
+              : (lastOut !== undefined && totalOut >= lastOut ? totalOut - lastOut : 0);
+          }
+          const delta = Math.max(0, totalOut - turnBaseOut);
+          if (delta > 0) current.outputTokens = delta;
+          lastTotalOut = totalOut;
+        } else if (lastOut !== undefined && lastOut > 0) {
+          turnFallbackOut += lastOut;
+          current.outputTokens = turnFallbackOut;
+        }
+      } else if (totalOut !== undefined) {
+        lastTotalOut = totalOut;
+      }
+      continue;
+    }
     const userItem = event === 'item_completed' && payload.item?.type === 'UserMessage' ? payload.item : undefined;
     const user = userItem ? textOf(userItem.content) : !modernUserEvents && event === 'user_message' ? String(payload.message ?? '')
       : !hasUserEvents && row.type === 'response_item' && payload.type === 'message' && payload.role === 'user' ? textOf(payload.content) : undefined;
     if (user !== undefined) {
       if (!inside || !user.trim()) { complete(); continue; }
-      if (!current) { current = { codexTurnId: activeTurn, settled: false, number: rounds.length + 1, inputs: [], steps: [], state: 'running', source: 'terminal' }; rounds.push(current); }
+      if (!current) {
+        current = { codexTurnId: activeTurn, settled: false, number: rounds.length + 1, inputs: [], steps: [], state: 'running', source: 'terminal' };
+        if (activeTurnStartMs === undefined && Number.isFinite(time)) activeTurnStartMs = time;
+        rounds.push(current);
+      }
       current.inputs.push({ seq: 1_000_000 + index, text: user, at, delivered: true });
       continue;
     }
@@ -341,8 +426,8 @@ function parseRollout(log: string, after?: string, before?: string): RolloutRoun
         if (!step.output) step.output = display(item.aggregated_output ?? item.result ?? item.error);
       }
     } else if (event === 'task_complete' || event === 'turn_complete') {
-      complete(payload.status, payload.error, typeof payload.last_agent_message === 'string' ? payload.last_agent_message : undefined, true);
-    } else if (event === 'turn_aborted') { complete('interrupted', undefined, undefined, true); }
+      complete(payload.status, payload.error, typeof payload.last_agent_message === 'string' ? payload.last_agent_message : undefined, true, Number.isFinite(time) ? time : undefined);
+    } else if (event === 'turn_aborted') { complete('interrupted', undefined, undefined, true, Number.isFinite(time) ? time : undefined); }
   }
   complete();
   return rounds;
