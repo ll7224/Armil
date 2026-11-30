@@ -13,7 +13,7 @@ import { processAlive, processStartedAt } from '../core/process-identity.js';
 import { stageLogPath } from './docker-executor.js';
 import { isShutdown, stagePrompt, type InterruptedAttempt, type SessionSwitch, type StageExecution, type StageExecutor, type StageResult } from './executor.js';
 import { approvalDetail, AttemptInbox, claudeApprovalLine, claudeApprovalRequest, CLAUDE_EFFORT_ID_PREFIX, CLAUDE_MODEL_ID_PREFIX, claudeEffortLine, claudeEffortResponse, claudeInitializeCommands, claudeInitializeModels, claudeInitModel, claudeInitSkillsAndCommands, claudeInterruptLine, claudeModelLine, claudeModelResponse, claudeModeLine, claudeSessionExists, claudeSessionPath, claudeSessionProcesses, claudeUserLine, type ApprovalView, type InboxEntry } from './live-input.js';
-import { agyAcpModeForPermission, agyApprovalLine, agyCancelLine, agyConfigOptionLine, AgyDriver, agyModeLine, agyPermissionRequest, agyPromptLine, agyTranscriptLastStep, agyTranscriptPath, createAgyReplayParser, parseAgyTranscriptContextUsage, parseAgyTranscriptRounds, settleAgyIdleWakeupRound } from './agy-live.js';
+import { agyAcpModeForPermission, agyApprovalLine, agyCancelLine, agyConfigOptionLine, AgyDriver, agyModeLine, agyPermissionRequest, agyPromptLine, agyTranscriptLastStep, agyTranscriptPath, createAgyReplayParser, parseAgyTranscriptContextUsage, parseAgyTranscriptRounds, parseAgyTranscriptTurnMetrics, settleAgyIdleWakeupRound, type AgyTranscriptTurnMetrics } from './agy-live.js';
 import { codexCompact, CodexDriver, codexApprovalLine, codexHandshake, codexInterrupt, codexSendText, codexServerRequest, codexSessionFiles, codexStartReview, codexTurnSettings, readCodexState, saveCodexPrompt, type CodexSkillInput } from './codex-live.js';
 import { resolveCodexCommand } from './codex-bin.js';
 import { parseCodexRolloutContextUsage, parseCodexRolloutRounds, parseCodexSessionRounds } from './codex-session.js';
@@ -69,6 +69,7 @@ interface PendingWakeupPayload {
   attachments?: DeliveredAttachment[];
   publicAttachments?: AttachmentMeta[];
   skills?: Array<{ name: string; displayName?: string; scope?: string }>;
+  codexSkills?: CodexSkillInput[];
   commandName?: string;
   isMaintenanceCommand?: boolean;
 }
@@ -157,7 +158,7 @@ export interface LocalExecutorOptions {
   agyCommand?: string[];
   modelCatalog?: LocalModelCatalog;
   skillCatalog?: LocalSkillCatalog;
-  /** agy ACP 空闲休眠超时（毫秒）；缺省 15 分钟，0 表示关闭 */
+  /** agy ACP 空闲休眠超时（毫秒）；缺省 0 表示不主动空闲休眠 */
   agyIdleTimeoutMs?: number;
   /** 是否为 agy ACP 启用独立运行时 HOME + 文件令牌隔离（缺省 true） */
   agyCredentialIsolation?: boolean;
@@ -241,7 +242,7 @@ const MAX_HANDOFF_CONVERSATION_CHARS = 24_000;
 const MAX_OLDER_ROUND_CHARS = 4_000;
 const MAX_LATEST_ROUND_CHARS = 12_000;
 const EXIT_RECEIPT_GRACE_MS = 2_000;
-const DEFAULT_AGY_IDLE_TIMEOUT_MS = 15 * 60_000;
+const DEFAULT_AGY_IDLE_TIMEOUT_MS = 0;
 const GRACEFUL_PARK_WAIT_MS = 2_000;
 const DEFAULT_RESUME_VIEW_CACHE_TTL_MS = 5_000;
 
@@ -632,6 +633,15 @@ export class LocalStageExecutor implements StageExecutor {
   /** 判断会话阶段是否处于「空闲或切号已休眠」状态（下次发消息可透明唤醒） */
   isParked(stage: StageTask): boolean {
     return this.isParkedRecord(stage, this.record(stage));
+  }
+
+  /** 判断未归档会话阶段是否可通过发消息透明续接（含已休眠或意外中断但原生会话完整可续接的阶段） */
+  canWakeResume(stage: StageTask): boolean {
+    if (stage.status !== 'needs_attention' && stage.status !== 'failed') return false;
+    const effective = this.effectiveAttempt(stage);
+    const record = effective?.record;
+    if (!record || record.handedOffAt || record.acceptedAt || record.switchedAt) return false;
+    return this.resumeStateSync(stage).available;
   }
 
   /**
@@ -1090,9 +1100,27 @@ export class LocalStageExecutor implements StageExecutor {
       const promptLabel = switching ? switchRequest!.note?.trim() || SWITCH_DEFAULT_LABEL : workItem.goal;
       /** 交接时总要发一条交接说明；普通续接不发提示词 */
       const sendsPrompt = !resuming || switching;
-      if (sendsPrompt && agent.engine === 'claude-code') inbox.send(claudeUserLine(prompt, inlineImages(delivered)), { kind: 'prompt', actor: 'admin', text: promptLabel, ...shown });
+      if (sendsPrompt && agent.engine === 'claude-code') {
+        inbox.send(claudeUserLine(prompt, inlineImages(delivered)), { kind: 'prompt', actor: 'admin', text: promptLabel, ...shown });
+      } else if (resuming && !switching && pendingWakeup && agent.engine === 'claude-code') {
+        const wakeAttachments = pendingWakeup.attachments ?? [];
+        const wakeShown = {
+          ...(pendingWakeup.publicAttachments?.length ? { attachments: pendingWakeup.publicAttachments } : {}),
+          ...(pendingWakeup.skills?.length ? { skills: pendingWakeup.skills } : {}),
+        };
+        inbox.send(claudeUserLine(pendingWakeup.promptText, inlineImages(wakeAttachments)), {
+          kind: pendingWakeup.kind === 'command' ? 'command' : 'prompt',
+          ...(pendingWakeup.commandName ? { commandName: pendingWakeup.commandName } : {}),
+          actor: pendingWakeup.actor,
+          text: pendingWakeup.label,
+          ...wakeShown,
+        });
+      }
       if (agent.engine === 'codex') {
         if (sendsPrompt) saveCodexPrompt(dir, prompt, promptLabel, delivered, initialSkills);
+        else if (resuming && !switching && pendingWakeup && pendingWakeup.kind === 'prompt') {
+          saveCodexPrompt(dir, pendingWakeup.promptText, pendingWakeup.label, pendingWakeup.attachments ?? [], pendingWakeup.codexSkills ?? []);
+        }
         const codexStart = codexTurnSettings(permissionMode);
         codexHandshake(inbox, { cwd: execCwd, sandbox: codexStart.sandbox, approvalPolicy: codexStart.approvalPolicy,
           ...(requestedModel !== 'default' ? { model: requestedModel } : {}),
@@ -2062,15 +2090,38 @@ export class LocalStageExecutor implements StageExecutor {
       });
       let index = 0;
       const lastReplayRound = replay.rounds.at(-1);
+      const itemAgySessionId = item.record.engine === 'agy'
+        ? (item.record.sessionId ?? (item === latestChainItem ? agyState?.sessionId : this.agyState(item.dir)?.sessionId))
+        : undefined;
+      const itemAgyTranscript = item.record.engine === 'agy' ? this.readAgyTranscriptTail(itemAgySessionId) : undefined;
+      const agyTurnMetrics: AgyTranscriptTurnMetrics[] = itemAgyTranscript ? parseAgyTranscriptTurnMetrics(itemAgyTranscript) : [];
+      let agyMetricsCursor = 0;
+      const matchAgyTurnMetrics = (roundStartMs: number, nextRoundStartMs: number): AgyTranscriptTurnMetrics | undefined => {
+        if (!agyTurnMetrics.length || !Number.isFinite(roundStartMs)) return undefined;
+        let bestIdx = -1;
+        let bestDiff = Number.POSITIVE_INFINITY;
+        for (let i = agyMetricsCursor; i < agyTurnMetrics.length; i++) {
+          const turn = agyTurnMetrics[i];
+          if (turn.inputAtMs < roundStartMs - 5_000) continue;
+          if (Number.isFinite(nextRoundStartMs) && turn.inputAtMs >= nextRoundStartMs - 500) break;
+          const diff = Math.abs(turn.inputAtMs - roundStartMs);
+          if (diff < bestDiff) {
+            bestDiff = diff;
+            bestIdx = i;
+          }
+          if (turn.inputAtMs >= roundStartMs - 2_500 && turn.inputAtMs <= roundStartMs + 5_000) break;
+        }
+        if (bestIdx < 0) return undefined;
+        agyMetricsCursor = bestIdx + 1;
+        return agyTurnMetrics[bestIdx];
+      };
       for (let roundIdx = 0; roundIdx < replay.rounds.length; roundIdx++) {
         const rawRound = replay.rounds[roundIdx];
         let round = rawRound;
         let settledFromTranscript = false;
         if (item.record.engine === 'agy' && replay.hasOpenWakeup && rawRound === lastReplayRound && rawRound.state === 'running') {
-          const itemAgySessionId = item.record.sessionId ?? (item === latestChainItem ? agyState?.sessionId : this.agyState(item.dir)?.sessionId);
-          const transcript = this.readAgyTranscriptTail(itemAgySessionId);
-          if (transcript) {
-            const settled = settleAgyIdleWakeupRound(rawRound, transcript);
+          if (itemAgyTranscript) {
+            const settled = settleAgyIdleWakeupRound(rawRound, itemAgyTranscript);
             if (settled) {
               round = settled;
               settledFromTranscript = true;
@@ -2100,20 +2151,52 @@ export class LocalStageExecutor implements StageExecutor {
             snapshotIndex = index;
           }
         }
-        const derivedDuration = round.durationMs === undefined && snapshot?.at && round.inputs[0]?.at
-          ? (() => {
-              const startMs = Date.parse(round.inputs[0].at);
-              const endMs = Date.parse(snapshot.at);
-              return Number.isFinite(startMs) && Number.isFinite(endMs) ? Math.max(0, endMs - startMs) : undefined;
-            })()
+        const roundStartMs = round.inputs[0]?.at ? Date.parse(round.inputs[0].at) : NaN;
+        const snapshotEndMs = snapshot?.at ? Date.parse(snapshot.at) : NaN;
+        const derivedDuration = round.durationMs === undefined && Number.isFinite(roundStartMs) && Number.isFinite(snapshotEndMs)
+          ? Math.max(0, snapshotEndMs - roundStartMs)
           : undefined;
+        const effectiveDuration = round.durationMs ?? derivedDuration;
+        let agyOutTokens = round.outputTokens;
+        let agyOutDurationMs = round.outputDurationMs;
+        if (item.record.engine === 'agy' && agyTurnMetrics.length && Number.isFinite(roundStartMs)) {
+          const nextRoundInputAt = replay.rounds[roundIdx + 1]?.inputs[0]?.at;
+          const nextStartMs = nextRoundInputAt ? Date.parse(nextRoundInputAt) : Number.POSITIVE_INFINITY;
+          const matchedMetrics = matchAgyTurnMetrics(roundStartMs, nextStartMs);
+          if (matchedMetrics && matchedMetrics.outputTokens > 0) {
+            if (agyOutTokens === undefined) agyOutTokens = matchedMetrics.outputTokens;
+            if (agyOutDurationMs === undefined) {
+              if (round.state === 'running') {
+                if (matchedMetrics.completedPlannerMs > 0) agyOutDurationMs = matchedMetrics.completedPlannerMs;
+              } else if (matchedMetrics.plannerCount === 1 && effectiveDuration !== undefined && effectiveDuration > 0) {
+                agyOutDurationMs = effectiveDuration;
+              } else {
+                const tailMs = matchedMetrics.lastOpenPlannerStartMs !== undefined && Number.isFinite(snapshotEndMs)
+                  ? Math.max(0, snapshotEndMs - matchedMetrics.lastOpenPlannerStartMs)
+                  : 0;
+                const totalModelMs = matchedMetrics.completedPlannerMs + tailMs;
+                if (totalModelMs > 0) {
+                  agyOutDurationMs = effectiveDuration !== undefined && effectiveDuration > 0
+                    ? Math.min(effectiveDuration, totalModelMs)
+                    : totalModelMs;
+                }
+              }
+            }
+          }
+        }
+        const metricsPatch = {
+          ...(derivedDuration !== undefined ? { durationMs: derivedDuration } : {}),
+          ...(agyOutTokens !== undefined && agyOutTokens !== round.outputTokens ? { outputTokens: agyOutTokens } : {}),
+          ...(agyOutDurationMs !== undefined && agyOutDurationMs !== round.outputDurationMs ? { outputDurationMs: agyOutDurationMs } : {}),
+        };
+        const enrichedRound = Object.keys(metricsPatch).length ? { ...round, ...metricsPatch } : round;
         const isGitSnapshot = Boolean(snapshot && item.record.isGitRepo !== false && (snapshot.tree || snapshot.error));
         orderedRounds.push(isGitSnapshot && snapshot
-          ? { ...round, ...(derivedDuration !== undefined ? { durationMs: derivedDuration } : {}), diff: { attempt: item.attempt, index: snapshotIndex, files: snapshot.files.length,
+          ? { ...enrichedRound, diff: { attempt: item.attempt, index: snapshotIndex, files: snapshot.files.length,
               additions: snapshot.files.reduce((sum, file) => sum + file.additions, 0), deletions: snapshot.files.reduce((sum, file) => sum + file.deletions, 0),
               ...(snapshot.files.length ? { fileList: snapshot.files.slice(0, 50) } : {}),
               ...(snapshot.error ? { error: snapshot.error } : {}) } }
-          : derivedDuration !== undefined ? { ...round, durationMs: derivedDuration } : round);
+          : enrichedRound);
       }
       if (attemptEntries.some(e => e.kind === 'command')) {
         // 旧尝试或已中断的当前尝试不会再执行排队的命令
@@ -3339,8 +3422,8 @@ export class LocalStageExecutor implements StageExecutor {
     this.changeStatusCache.delete(stage.id);
   }
 
-  private writePendingWakeupAtomic(stage: StageTask, payload: PendingWakeupPayload): void {
-    const file = join(this.dir(stage), 'pending-wakeup.json');
+  private writePendingWakeupAtomic(stage: StageTask, payload: PendingWakeupPayload, controlDir?: string): void {
+    const file = join(controlDir ?? this.effectiveAttempt(stage)?.dir ?? this.dir(stage), 'pending-wakeup.json');
     try {
       writeFileSync(file, JSON.stringify(payload), { flag: 'wx', mode: 0o600 });
     } catch (error) {
@@ -3352,30 +3435,43 @@ export class LocalStageExecutor implements StageExecutor {
     this.changeStatusCache.delete(stage.id);
   }
 
-  /** 为休眠中的会话排队唤醒消息；使用 wx 原子建文件防止并发重复唤醒 */
+  /** 为已休眠或可续接的未归档会话排队唤醒消息；使用 wx 原子建文件防止并发重复唤醒 */
   queueWakeupInput(stage: StageTask, text: string, actor: string, attachments: AttachmentMeta[] = [], skills: SkillRef[] = []): void {
-    const record = this.record(stage);
-    if (!this.isParkedRecord(stage, record) || !record) throw new Error('会话当前不在休眠状态');
+    const effective = this.effectiveAttempt(stage);
+    const record = effective?.record;
+    const resumableState = stage.status === 'needs_attention' || stage.status === 'failed';
+    if (!resumableState || !record || !effective || record.handedOffAt || record.acceptedAt || record.switchedAt) {
+      throw new Error('会话当前不可通过发消息自动续接');
+    }
     const resume = this.resumeStateSync(stage);
-    if (!resume.available) throw new Error(resume.reason ?? '休眠会话当前无法自动恢复');
+    if (!resume.available) throw new Error(resume.reason ?? '会话当前无法自动恢复');
     const delivered = this.attachments.deliver(stage.workItemId, attachments);
     const body = withAttachmentNote(text, delivered);
     const publicSkills = skills.map(s => ({ name: s.name, ...(s.displayName ? { displayName: s.displayName } : {}), ...(s.scope ? { scope: s.scope } : {}) }));
+    const codexSkills: CodexSkillInput[] = record.engine === 'codex'
+      ? skills.filter(s => s.name && s.path).map(s => ({ name: s.name, path: s.path, ...(s.displayName ? { displayName: s.displayName } : {}), ...(s.scope ? { scope: s.scope } : {}) }))
+      : [];
+    const promptText = record.engine === 'claude-code' ? body : `${body}\n\n${SESSION_STATUS_PROMPT}`;
     this.writePendingWakeupAtomic(stage, {
       kind: 'prompt',
       actor,
       at: new Date().toISOString(),
       label: text,
-      promptText: `${body}\n\n${SESSION_STATUS_PROMPT}`,
+      promptText,
       ...(delivered.length ? { attachments: delivered, publicAttachments: delivered.map(publicAttachment) } : {}),
       ...(publicSkills.length ? { skills: publicSkills } : {}),
-    });
+      ...(codexSkills.length ? { codexSkills } : {}),
+    }, effective.dir);
   }
 
-  /** 为休眠中的 agy 会话排队唤醒命令（/compact 或 /plan） */
+  /** 为已休眠或可续接的 agy 会话排队唤醒命令（/compact 或 /plan） */
   queueWakeupCommand(stage: StageTask, rawName: string, rawArgs: string | undefined, actor: string): { isMaintenanceCommand: boolean; event?: SessionSystemEvent } {
-    const record = this.record(stage);
-    if (!this.isParkedRecord(stage, record) || !record) throw new Error('会话当前不在休眠状态');
+    const effective = this.effectiveAttempt(stage);
+    const record = effective?.record;
+    const resumableState = stage.status === 'needs_attention' || stage.status === 'failed';
+    if (!resumableState || !record || !effective || record.handedOffAt || record.acceptedAt || record.switchedAt) {
+      throw new Error('会话当前不可通过命令自动续接');
+    }
     if (record.engine !== 'agy') throw new Error(`当前引擎暂不支持休眠自动唤醒命令`);
     const name = rawName.trim().replace(/^\//, '').toLowerCase();
     const args = rawArgs?.trim() || undefined;
@@ -3394,7 +3490,7 @@ export class LocalStageExecutor implements StageExecutor {
       promptText: isMaintenanceCommand ? cmdText : `${cmdText}\n\n${SESSION_STATUS_PROMPT}`,
       commandName: name,
       isMaintenanceCommand,
-    });
+    }, effective.dir);
     return {
       isMaintenanceCommand,
       ...(isMaintenanceCommand ? {
@@ -3413,7 +3509,11 @@ export class LocalStageExecutor implements StageExecutor {
 
   /** 唤醒调度失败时撤销尚未消费的 pending-wakeup.json */
   cancelWakeup(stage: StageTask): void {
-    try { unlinkSync(join(this.dir(stage), 'pending-wakeup.json')); } catch { /* ignore */ }
+    const targetDir = this.effectiveAttempt(stage)?.dir ?? this.dir(stage);
+    try { unlinkSync(join(targetDir, 'pending-wakeup.json')); } catch { /* ignore */ }
+    if (targetDir !== this.dir(stage)) {
+      try { unlinkSync(join(this.dir(stage), 'pending-wakeup.json')); } catch { /* ignore */ }
+    }
     this.sessionCache.delete(stage.id);
     this.resumeViewCache.delete(stage.id);
     this.changeStatusCache.delete(stage.id);
@@ -4408,6 +4508,10 @@ export class LocalStageExecutor implements StageExecutor {
         writeJson(join(this.dir(stage), 'local.json'), next);
       }
       try { unlinkSync(join(this.dir(stage), 'pending-wakeup.json')); } catch { /* ignore */ }
+      const effectiveDir = this.effectiveAttempt(stage)?.dir;
+      if (effectiveDir && effectiveDir !== this.dir(stage)) {
+        try { unlinkSync(join(effectiveDir, 'pending-wakeup.json')); } catch { /* ignore */ }
+      }
       this.cleanupAgyHome(this.dir(stage));
     }
     this.sessionCache.delete(stage.id);

@@ -114,7 +114,7 @@ export interface SessionStep {
   kind: 'text' | 'read' | 'search' | 'edit' | 'command' | 'compact' | 'other'; id: string; name: string;
   text?: string; input?: Record<string, unknown>; output?: string; status?: 'running' | 'ok' | 'failed';
 }
-export interface SessionRound { number: number; inputs: SessionInput[]; steps: SessionStep[]; state: SessionState; conclusion?: string; durationMs?: number; thinkingTokens?: number; source?: 'terminal'; diff?: { attempt: number; index: number; files: number; additions: number; deletions: number; fileList?: LocalDiffFile[]; error?: string }; intervention?: { id: number; category: InterventionCategory; subtype: string; reason?: string };
+export interface SessionRound { number: number; inputs: SessionInput[]; steps: SessionStep[]; state: SessionState; conclusion?: string; durationMs?: number; outputTokens?: number; outputDurationMs?: number; thinkingTokens?: number; source?: 'terminal'; diff?: { attempt: number; index: number; files: number; additions: number; deletions: number; fileList?: LocalDiffFile[]; error?: string }; intervention?: { id: number; category: InterventionCategory; subtype: string; reason?: string };
   /** 这一轮实际说话的 Agent（本会话交接后同一会话里会有多个） */
   agent?: { id: string; engine: string };
   /** 本会话交接后目标 Agent 的第一轮：在它上方画交接分隔 */
@@ -924,6 +924,74 @@ export function formatContextTokens(tokens: number): string {
   if (safe < 100_000) return `${(safe / 1_000).toFixed(1).replace(/\.0$/, '')}k`;
   if (safe < 1_000_000) return `${Math.round(safe / 1_000)}k`;
   return `${(safe / 1_000_000).toFixed(safe >= 10_000_000 ? 0 : 1).replace(/\.0$/, '')}M`;
+}
+
+export interface RoundTokenSpeed {
+  tokensPerSec: number;
+  outputTokens: number;
+  durationMs: number;
+  label: string;
+  tooltip: string;
+  live: boolean;
+}
+
+export function formatTokenSpeed(tokensPerSec: number): string {
+  if (!Number.isFinite(tokensPerSec) || tokensPerSec <= 0) return '';
+  if (tokensPerSec >= 100) return `${Math.round(tokensPerSec)} tok/s`;
+  if (tokensPerSec >= 10) return `${tokensPerSec.toFixed(1).replace(/\.0$/, '')} tok/s`;
+  return `${Math.max(0.1, tokensPerSec).toFixed(1)} tok/s`;
+}
+
+export function roundTokenSpeed(
+  round: Pick<SessionRound, 'state' | 'inputs' | 'durationMs' | 'outputTokens' | 'outputDurationMs'>,
+  nowMs = Date.now(),
+): RoundTokenSpeed | undefined {
+  const outputTokens = typeof round.outputTokens === 'number' && Number.isFinite(round.outputTokens) && round.outputTokens > 0
+    ? Math.round(round.outputTokens)
+    : undefined;
+  if (!outputTokens) return undefined;
+  const live = round.state === 'running';
+  let effectiveMs: number | undefined;
+  if (live) {
+    if (typeof round.outputDurationMs === 'number' && Number.isFinite(round.outputDurationMs) && round.outputDurationMs > 0) {
+      effectiveMs = round.outputDurationMs;
+    } else if (round.inputs[0]?.at) {
+      const startMs = Date.parse(round.inputs[0].at);
+      if (Number.isFinite(startMs)) effectiveMs = Math.max(0, nowMs - startMs);
+    }
+    if (effectiveMs === undefined || effectiveMs < 200) return undefined;
+  } else {
+    if (typeof round.outputDurationMs === 'number' && Number.isFinite(round.outputDurationMs) && round.outputDurationMs > 0) {
+      effectiveMs = round.outputDurationMs;
+    } else if (typeof round.durationMs === 'number' && Number.isFinite(round.durationMs) && round.durationMs > 0) {
+      effectiveMs = round.durationMs;
+    }
+    if (effectiveMs === undefined || effectiveMs <= 0) return undefined;
+  }
+  const tokensPerSec = outputTokens / (effectiveMs / 1000);
+  const label = formatTokenSpeed(tokensPerSec);
+  if (!label) return undefined;
+  const secText = `${(effectiveMs / 1000).toFixed(effectiveMs >= 10_000 ? 0 : 1)}s`;
+  const hasSeparateModelTime = !live
+    && typeof round.outputDurationMs === 'number'
+    && typeof round.durationMs === 'number'
+    && round.outputDurationMs > 0
+    && round.durationMs > 0
+    && Math.abs(round.durationMs - round.outputDurationMs) >= 500;
+  const tooltip = live
+    ? `已输出 ${formatContextTokens(outputTokens)} tokens · ${round.outputDurationMs ? '模型耗时' : '已运行'} ${secText}`
+    : hasSeparateModelTime
+      ? `输出 ${formatContextTokens(outputTokens)} tokens · 模型耗时 ${secText} · 总耗时 ${sessionDuration(round.durationMs!)}`
+      : `输出 ${formatContextTokens(outputTokens)} tokens · 耗时 ${secText}`;
+  return { tokensPerSec, outputTokens, durationMs: effectiveMs, label, tooltip, live };
+}
+
+export function latestSessionTokenSpeed(rounds: readonly SessionRound[], nowMs = Date.now()): RoundTokenSpeed | undefined {
+  for (let i = rounds.length - 1; i >= 0; i--) {
+    const speed = roundTokenSpeed(rounds[i], nowMs);
+    if (speed) return speed;
+  }
+  return undefined;
 }
 
 export function formatSessionContextUsage(usage?: SessionContextUsage): SessionContextUsageDisplay {

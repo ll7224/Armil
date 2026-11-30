@@ -453,8 +453,8 @@ const TaskCenterConfigSchema = z.object({
     codexCommand: z.array(z.string().min(1)).min(1).default(defaultCodexCommand),
     /** agy ACP 的本机启动命令；有 Magpie 时可以显式配置为其包装命令。 */
     agyCommand: z.array(z.string().min(1)).min(1).default(defaultAgyCommand),
-    /** agy ACP 空闲休眠超时（毫秒）：默认 15 分钟自动释放常驻进程，下次发消息按 sessionId 透明唤醒；0 表示关闭。 */
-    agyIdleTimeoutMs: z.number().int().min(0).default(15 * 60_000),
+    /** agy ACP 空闲休眠超时（毫秒）：默认 0（不主动空闲挂起，保持对话持续可用直至用户归档或验收）；显式配置 > 0 时按需启用。 */
+    agyIdleTimeoutMs: z.number().int().min(0).default(0),
     /** 是否为 agy ACP 启用独立运行时 HOME + 文件令牌隔离，避免常驻 worker 反写系统钥匙串。默认开启。 */
     agyCredentialIsolation: z.boolean().default(true),
     /** 后台按全局上限自动快照卸载最旧空闲托管 Worktree；默认开启。 */

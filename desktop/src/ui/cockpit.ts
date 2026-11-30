@@ -7,7 +7,7 @@ import { deleteToken, loadPreference, rememberTheme, savePreference, savedTheme 
 import { LiveBoard, type ConnectionState } from '../live-board.js';
 import { CockpitNotificationTracker, sendCockpitNotification, shouldSuppressCockpitNotification } from '../notifications.js';
 import { desktopSessionTerminal, type SessionTerminal, type TerminalSession } from '../session-terminal.js';
-import { agentsForProject, buildProcessBlocks, cockpitProjects, disambiguateProjectNames, projectRowTooltip, reorderProjectIds, summarizeProjectAdd, type CockpitProjectInspectResult, type CockpitProjectRemoveResponse, coercePermissionMode, countActiveLocalSessions, defaultPermissionModeForEngine, diffFileStatusLabel, effectiveAgentModels, effectiveSessionWorkspaceMode, engineLabel, formatContextTokens, formatQuotaReset, formatSessionContextUsage, formatSessionModelHint, formatWorktreeChangeStatus, groupActiveSessionsByProject, isArchivedSession, isValidSessionModelDraft, isWorktreePinned, isWorktreeUnloaded, normalizeSystemEvents, permissionModeLabel, permissionModes, permissionModesForEngine, resolveDefaultWorkspaceMode, resolveModelEffortMeta, resolveNewSessionProject, RUNNING_SILENCE_HINT_MS, runningSilenceMs, sessionDuration, sessionGroups, sessionLabel, sessionModelOptions, sessionStatusDot, shortModelLabel, skillCatalogVersionKey, splitDiffFilePath, suggestWorktreeBranchName, type ActivityIconKind, type CockpitAgent, type CockpitEngineStatus, type CockpitItem, type CockpitProject, type CockpitSnapshot, type DisplaySystemEvent, type InterventionCategory, type LocalDiffResponse, type ProcessBlock, type ResolvedEffortMeta, type SessionDeletePreview, type SessionInput, type SessionInputSkill, type SessionModelOption, type SessionRound, type SessionStep, type SessionSystemEvent, type SkillEngine, type WorktreeCleanupTarget, type WorktreeFile, type WorktreeInventoryItem } from '../cockpit.js';
+import { agentsForProject, buildProcessBlocks, cockpitProjects, disambiguateProjectNames, projectRowTooltip, reorderProjectIds, summarizeProjectAdd, type CockpitProjectInspectResult, type CockpitProjectRemoveResponse, coercePermissionMode, countActiveLocalSessions, defaultPermissionModeForEngine, diffFileStatusLabel, effectiveAgentModels, effectiveSessionWorkspaceMode, engineLabel, formatContextTokens, formatQuotaReset, formatSessionContextUsage, formatSessionModelHint, formatWorktreeChangeStatus, groupActiveSessionsByProject, isArchivedSession, isValidSessionModelDraft, isWorktreePinned, isWorktreeUnloaded, latestSessionTokenSpeed, normalizeSystemEvents, permissionModeLabel, permissionModes, permissionModesForEngine, resolveDefaultWorkspaceMode, resolveModelEffortMeta, resolveNewSessionProject, roundTokenSpeed, RUNNING_SILENCE_HINT_MS, runningSilenceMs, sessionDuration, sessionGroups, sessionLabel, sessionModelOptions, sessionStatusDot, shortModelLabel, skillCatalogVersionKey, splitDiffFilePath, suggestWorktreeBranchName, type ActivityIconKind, type CockpitAgent, type CockpitEngineStatus, type CockpitItem, type CockpitProject, type CockpitSnapshot, type DisplaySystemEvent, type InterventionCategory, type LocalDiffResponse, type ProcessBlock, type ResolvedEffortMeta, type SessionDeletePreview, type SessionInput, type SessionInputSkill, type SessionModelOption, type SessionRound, type SessionStep, type SessionSystemEvent, type SkillEngine, type WorktreeCleanupTarget, type WorktreeFile, type WorktreeInventoryItem } from '../cockpit.js';
 import { formatWorktreeBytes, isBlockedInventoryItem, isDirtyInventoryItem, WORKTREE_KIND_LABELS } from './worktrees-settings.js';
 import type { WorkspaceMode } from '../types.js';
 import { callsign, esc, since } from './dom.js';
@@ -246,7 +246,7 @@ export function sessionLogKey(
   },
 ): string {
   const roundStates = rounds.map(round => [
-    round.number, round.state, round.durationMs, round.thinkingTokens, round.source,
+    round.number, round.state, round.durationMs, round.outputTokens, round.outputDurationMs, round.thinkingTokens, round.source,
     round.inputs.map(input => [input.seq, input.at, input.delivered, contentSignature(input.text), input.attachments?.map(item => item.id), input.skills?.map(item => item.name)]),
     round.steps.map(step => [step.kind, step.id, step.name, step.status,
       contentSignature(step.text), structuredSignature(step.input ?? {}), contentSignature(step.output)]),
@@ -560,9 +560,15 @@ export function sessionRoundsHtml(
     const emptyRunningHtml = running && !blocks.length && !thinkingLabel
       ? `<div class="session-flow-row is-running"><span class="session-flow-icon is-spin" aria-hidden="true">${FLOW_ICONS.spinner}</span><span class="session-flow-label">正在准备这一轮…</span></div>`
       : '';
-    const showProcess = running || blocks.length > 0 || round.durationMs !== undefined;
+    const speed = roundTokenSpeed(round);
+    const speedHtml = running
+      ? `<span class="session-speed n" data-running-speed data-round-speed${speed ? ` title="${esc(speed.tooltip)}"` : ' hidden'}>${speed ? `· ${esc(speed.label)}` : ''}</span>`
+      : speed
+        ? `<span class="session-speed n" data-round-speed title="${esc(speed.tooltip)}">${round.durationMs !== undefined ? '· ' : ''}${esc(speed.label)}</span>`
+        : '';
+    const showProcess = running || blocks.length > 0 || round.durationMs !== undefined || Boolean(speed);
     const processHtml = showProcess
-      ? `<details class="session-process" data-turn="${round.number}"${processOpen ? ' open data-rendered-open="true"' : ''}><summary class="${running ? 'is-running' : ''}">${running ? `<span>正在运行</span> <span class="n" data-running-clock>${sessionDuration(round.inputs[0] ? Date.now() - Date.parse(round.inputs[0].at) : 0)}</span><span class="session-idle-cue" data-running-idle hidden></span>` : round.durationMs !== undefined ? `<span>用时</span> <span class="n">${sessionDuration(round.durationMs)}</span>` : '<span>执行过程</span>'}${FLOW_ICONS.chevRight}</summary><div class="session-process-body">${blocksHtml}${thinkingHtml}${emptyRunningHtml || (!blocks.length && !thinkingLabel ? '<p class="setup-note">这一轮没有工具调用记录。</p>' : '')}</div></details>`
+      ? `<details class="session-process" data-turn="${round.number}"${processOpen ? ' open data-rendered-open="true"' : ''}><summary class="${running ? 'is-running' : ''}">${running ? `<span>正在运行</span> <span class="n" data-running-clock>${sessionDuration(round.inputs[0] ? Date.now() - Date.parse(round.inputs[0].at) : 0)}</span>${speedHtml}<span class="session-idle-cue" data-running-idle hidden></span>` : round.durationMs !== undefined ? `<span>用时</span> <span class="n">${sessionDuration(round.durationMs)}</span>${speedHtml}` : speed ? speedHtml : '<span>执行过程</span>'}${FLOW_ICONS.chevRight}</summary><div class="session-process-body">${blocksHtml}${thinkingHtml}${emptyRunningHtml || (!blocks.length && !thinkingLabel ? '<p class="setup-note">这一轮没有工具调用记录。</p>' : '')}</div></details>`
       : '';
     const afterHtml = sessionSystemEventsHtml(byAfterRound.get(round.number) ?? [], openSystemDetails);
     const roundSpeaker = round.agent && agentName ? agentName(round.agent.id) : speaker;
@@ -2019,8 +2025,7 @@ export class CockpitApp {
         <div class="cockpit-local-concurrency-banner" data-local-concurrency-notice role="status" hidden></div>
         <p class="session-interrupted" data-new-agent-empty role="status" hidden></p>
         <form data-session-new><div class="cockpit-composer"><div class="composer-attachments-slot" data-composer-attachments="new"></div><div class="composer-editor-wrap"><div id="cockpit-new-goal-editor" class="composer-editor" data-composer-editor="new" data-placeholder="描述要做的改动、排查的问题，或输入 / 调用技能与命令…" data-empty="true" data-maxlength="10000" role="textbox" aria-multiline="true" aria-label="目标" contenteditable="true"></div><textarea id="cockpit-new-goal" class="composer-value-mirror" name="goal" rows="4" maxlength="10000" tabindex="-1" aria-hidden="true">${esc(this.newGoal)}</textarea></div><div class="cockpit-composer-bar"><div class="cockpit-composer-controls">${ATTACH_CONTROL}<span class="cockpit-me-control" data-new-agent-wrap></span><span class="cockpit-ws-slot" data-new-workspace-wrap></span></div><div class="cockpit-composer-submit"><span class="cockpit-me-control" data-new-permission-wrap></span><span class="cockpit-me-control" data-new-model-wrap>${this.renderNewModelEffortControl(selectedAgent, controlsDisabled)}</span><button class="composer-round-btn" type="submit" data-mode="send" aria-label="开始会话" title="开始会话（⌘↩）">${ROUND_BUTTON_ICONS.send}</button></div></div></div><p class="session-feedback" data-cockpit-feedback role="alert" hidden></p></form>
-        <div class="cockpit-engine-strip" data-new-engine-strip hidden></div>
-        <p class="cockpit-local-note">本机执行没有容器隔离，Agent 以你的身份运行。权限模式可在会话中随时切换，只在你信任的仓库里使用。</p></div></div>`;
+        <div class="cockpit-engine-strip" data-new-engine-strip hidden></div></div></div>`;
       const newEditor = content.querySelector<HTMLElement>('[data-composer-editor="new"]');
       if (newEditor) {
         setComposerValue(newEditor, this.newGoal, this.slashCtrl.skillsForScope('new'), { forceAll: true });
@@ -2082,7 +2087,7 @@ export class CockpitApp {
     const content = this.root.querySelector<HTMLElement>('[data-cockpit-content]')!;
     if (content.dataset.session !== item.workItem.id || !content.querySelector('[data-session-log]')) {
       content.dataset.session = item.workItem.id;
-      content.innerHTML = `<header class="session-head" data-session-head></header><div class="session-log-shell"><div class="session-log" data-session-log tabindex="0" aria-label="按轮会话"></div><button type="button" class="session-scroll-bottom" data-session-scroll-bottom aria-label="回到底部" title="回到底部" hidden>${FLOW_ICONS.arrowDown}</button></div><div class="session-compose-wrap"><div data-session-approvals></div><form data-session-compose><div class="cockpit-composer cockpit-composer-reply"><div class="composer-switch-strip" data-session-switch-strip hidden></div><div class="composer-attachments-slot" data-composer-attachments="${esc(item.workItem.id)}"></div><div class="composer-editor-wrap"><div id="session-input-editor" class="composer-editor" data-composer-editor="session" data-placeholder="" data-empty="true" data-maxlength="8000" role="textbox" aria-multiline="true" aria-label="给 Agent 的消息" contenteditable="true"></div><textarea id="session-input" class="composer-value-mirror" name="input" rows="2" maxlength="8000" tabindex="-1" aria-hidden="true"></textarea></div><div class="cockpit-composer-bar session-compose-actions"><div class="cockpit-composer-controls">${ATTACH_CONTROL}<div class="session-switch-slot" data-session-switch></div></div><div class="session-actions cockpit-composer-submit"><div data-session-context></div><span class="cockpit-me-control cockpit-session-compose-controls" data-session-compose-controls></span><button class="composer-round-btn" type="submit" data-session-primary data-mode="idle" aria-label="发送">${ROUND_BUTTON_ICONS.idle}</button></div></div></div><div class="session-compose-foot"><span class="setup-note" data-input-note></span><span class="session-compose-hints" data-session-compose-hints hidden></span></div><p class="session-feedback" data-cockpit-feedback role="alert" hidden></p></form></div><aside class="session-diff" data-session-diff hidden role="dialog" tabindex="-1" aria-label="只读改动视图"></aside><aside class="session-diff session-file" data-session-file hidden role="dialog" tabindex="-1" aria-label="查看文件"></aside>`;
+      content.innerHTML = `<header class="session-head" data-session-head></header><div class="session-log-shell"><div class="session-log" data-session-log tabindex="0" aria-label="按轮会话"></div><button type="button" class="session-scroll-bottom" data-session-scroll-bottom aria-label="回到底部" title="回到底部" hidden>${FLOW_ICONS.arrowDown}</button></div><div class="session-compose-wrap"><div data-session-approvals></div><form data-session-compose><div class="cockpit-composer cockpit-composer-reply"><div class="composer-switch-strip" data-session-switch-strip hidden></div><div class="composer-attachments-slot" data-composer-attachments="${esc(item.workItem.id)}"></div><div class="composer-editor-wrap"><div id="session-input-editor" class="composer-editor" data-composer-editor="session" data-placeholder="" data-empty="true" data-maxlength="8000" role="textbox" aria-multiline="true" aria-label="给 Agent 的消息" contenteditable="true"></div><textarea id="session-input" class="composer-value-mirror" name="input" rows="2" maxlength="8000" tabindex="-1" aria-hidden="true"></textarea></div><div class="cockpit-composer-bar session-compose-actions"><div class="cockpit-composer-controls">${ATTACH_CONTROL}<div class="session-switch-slot" data-session-switch></div></div><div class="session-actions cockpit-composer-submit"><span class="cockpit-speed-readout n" data-session-speed hidden></span><div data-session-context></div><span class="cockpit-me-control cockpit-session-compose-controls" data-session-compose-controls></span><button class="composer-round-btn" type="submit" data-session-primary data-mode="idle" aria-label="发送">${ROUND_BUTTON_ICONS.idle}</button></div></div></div><div class="session-compose-foot"><span class="setup-note" data-input-note></span><span class="session-compose-hints" data-session-compose-hints hidden></span></div><p class="session-feedback" data-cockpit-feedback role="alert" hidden></p></form></div><aside class="session-diff" data-session-diff hidden role="dialog" tabindex="-1" aria-label="只读改动视图"></aside><aside class="session-diff session-file" data-session-file hidden role="dialog" tabindex="-1" aria-label="查看文件"></aside>`;
       const draft = this.drafts.get(item.workItem.id) ?? '';
       const replyEditor = content.querySelector<HTMLElement>('[data-composer-editor="session"]')!;
       setComposerValue(replyEditor, draft, this.slashCtrl.skillsForScope('session'), { forceAll: true });
@@ -2205,14 +2210,10 @@ export class CockpitApp {
     const modelHint = formatSessionModelHint(session.model);
     const hintSpans: string[] = [];
     if (session.retireAfterTurn) hintSpans.push('<span class="setup-note">检测到 agy 切换账号，当前轮结束后将自动回收旧账号进程</span>');
-    if (session.hibernated && !archived) {
-      hintSpans.push(session.hibernated.reason === 'account_changed'
-        ? '<span class="setup-note">已随 agy 切号回收旧账号进程；发消息将按新账号自动恢复</span>'
-        : '<span class="setup-note">空闲已休眠，发消息自动唤醒；可先调整模型或思考强度</span>');
+    if (session.hibernated && !archived && session.hibernated.reason === 'account_changed') {
+      hintSpans.push('<span class="setup-note">已随 agy 切号回收旧账号进程；发消息将按新账号自动恢复</span>');
     } else if (session.state === 'interrupted' && this.canEditSessionControls(item)) {
-      if (session.resume?.available) {
-        hintSpans.push('<span class="setup-note">可先切换模型或思考强度，点上方「接着这次会话」即按新配置继续</span>');
-      } else if (session.restart?.available) {
+      if (!session.resume?.available && session.restart?.available) {
         const restartAction = session.restart.kind === 'switch' ? '重试交接' : '重新开始';
         hintSpans.push(`<span class="setup-note">可先切换模型或思考强度，点上方「${restartAction}」即按新配置继续</span>`);
       }
@@ -2222,9 +2223,7 @@ export class CockpitApp {
     if (showSilenceHint) {
       hintSpans.push(`<span class="setup-note session-idle-note" data-running-idle-note>已 ${esc(sessionDuration(silenceMs))} 无新输出，可能在等待上游响应或后台任务；如确认已卡住可点右侧停止按钮打断</span>`);
     }
-    if (engine === 'codex') hintSpans.push('<span class="setup-note">Codex 权限 / 模型 / 思考强度更改将于下一轮生效</span>');
-    else if (modelHint.note) hintSpans.push(`<span class="setup-note">${esc(modelHint.note)}</span>`);
-    if (currentPermissionMode === 'bypassPermissions') hintSpans.push('<span class="setup-note session-bypass-note">全量放开：本机自动执行</span>');
+    if (session.model?.pending && modelHint.note) hintSpans.push(`<span class="setup-note">${esc(modelHint.note)}</span>`);
     if (this.effortFallbackNotice) hintSpans.push(`<span class="setup-note">${esc(this.effortFallbackNotice)}</span>`);
     const errorParts = [modelHint.error, session.effort?.error].filter((v): v is string => Boolean(v));
     if (hintSpans.length || errorParts.length) {
@@ -2296,6 +2295,33 @@ export class CockpitApp {
     const clocks = log.querySelectorAll<HTMLElement>('[data-running-clock]');
     const clock = clocks.length ? clocks[clocks.length - 1] : null;
     if (clock && running?.inputs[0]) clock.textContent = sessionDuration(Date.now() - Date.parse(running.inputs[0].at));
+    const runningSpeedEls = log.querySelectorAll<HTMLElement>('[data-running-speed]');
+    const runningSpeedEl = runningSpeedEls.length ? runningSpeedEls[runningSpeedEls.length - 1] : null;
+    if (runningSpeedEl && running) {
+      const liveSpeed = roundTokenSpeed(running);
+      if (liveSpeed) {
+        runningSpeedEl.hidden = false;
+        runningSpeedEl.textContent = `· ${liveSpeed.label}`;
+        runningSpeedEl.title = liveSpeed.tooltip;
+      } else {
+        runningSpeedEl.hidden = true;
+        runningSpeedEl.textContent = '';
+        runningSpeedEl.removeAttribute('title');
+      }
+    }
+    const sessionSpeedEl = content.querySelector<HTMLElement>('[data-session-speed]');
+    if (sessionSpeedEl) {
+      const latestSpeed = latestSessionTokenSpeed(session.rounds);
+      if (latestSpeed) {
+        sessionSpeedEl.hidden = false;
+        sessionSpeedEl.textContent = latestSpeed.label;
+        sessionSpeedEl.title = latestSpeed.tooltip;
+      } else {
+        sessionSpeedEl.hidden = true;
+        sessionSpeedEl.textContent = '';
+        sessionSpeedEl.removeAttribute('title');
+      }
+    }
     const idleCues = log.querySelectorAll<HTMLElement>('[data-running-idle]');
     const idleCue = idleCues.length ? idleCues[idleCues.length - 1] : null;
     if (idleCue) {
@@ -2311,7 +2337,13 @@ export class CockpitApp {
     }
     const input = content.querySelector<HTMLTextAreaElement>('[name="input"]')!;
     const replyEditor = content.querySelector<HTMLElement>('[data-composer-editor="session"]');
-    const canWakeReply = Boolean(session.hibernated && session.resume?.available && !archived && session.state !== 'accepted' && session.state !== 'elsewhere');
+    const canWakeReply = Boolean(
+      !archived
+      && session.state !== 'accepted'
+      && session.state !== 'elsewhere'
+      && session.resume?.available
+      && (session.hibernated || item.stage.status === 'needs_attention' || item.stage.status === 'failed'),
+    );
     const replyDisabled = !this.online || (!canWakeReply && item.stage.status !== 'claimed') || session.state === 'elsewhere' || this.busy;
     input.disabled = replyDisabled;
     if (replyEditor) syncComposerDisabled(replyEditor, replyDisabled);
@@ -2335,14 +2367,12 @@ export class CockpitApp {
             ? '回答它'
             : session.state === 'interrupted'
               ? (canWakeReply
-                ? '发消息自动唤醒并继续…'
-                : session.resume?.available
-                  ? '会话已中断，可先切换模型后点上方「接着这次会话」'
-                  : session.restart?.available
-                    ? (session.restart.kind === 'switch'
-                      ? '交接未建立成功，可先切换模型后点上方「重试交接」'
-                      : '会话未建立成功，可先切换模型后点上方「重新开始」')
-                    : '会话已中断，暂无法直接恢复')
+                ? (session.hibernated ? '发消息自动唤醒并继续…' : '直接发消息自动续接，或点上方「接着这次会话」…')
+                : session.restart?.available
+                  ? (session.restart.kind === 'switch'
+                    ? '交接未建立成功，可先切换模型后点上方「重试交接」'
+                    : '会话未建立成功，可先切换模型后点上方「重新开始」')
+                  : '会话已中断，暂无法直接恢复')
               : engine === 'agy' ? '下一轮要它做什么？当前轮完成后开始…' : '追加要求，它做完当前这一步后看到…';
     const armedTarget = this.switchTargets.get(item.workItem.id);
     const placeholder = armedTarget ? `写给 ${this.agentName(armedTarget)} 的交接要求（可选）` : replyPlaceholder;
@@ -2362,7 +2392,7 @@ export class CockpitApp {
     const inputNoteEl = content.querySelector<HTMLElement>('[data-input-note]')!;
     const inputNoteText = item.stage.status === 'claimed' ? '' : session.state === 'accepted' ? '会话已结束'
       : item.workItem.archivedAt ? (unloaded ? '会话已归档并释放工作区目录，续接时自动恢复' : '会话已归档，对话记录已保留')
-      : unloaded ? '工作区目录已释放，点上方「恢复工作区」或「接着这次会话」自动重建'
+      : unloaded ? (canWakeReply ? '工作区目录已释放，发消息或点上方「恢复工作区」将自动重建' : '工作区目录已释放，点上方「恢复工作区」或「接着这次会话」自动重建')
       : session.hibernated ? (session.resume?.available ? '' : (session.resume?.reason ?? session.hibernated.message ?? '休眠会话暂时无法自动唤醒'))
       : session.state === 'interrupted' ? item.stage.attentionReason ?? item.stage.error ?? '会话已中断，原 worktree 保留'
       : item.stage.status === 'ready' && item.stage.resumeRequest && item.stage.retryAgentId && item.stage.retryAgentId !== item.stage.agentId ? `正在交给 ${this.agentName(item.stage.retryAgentId)}…`

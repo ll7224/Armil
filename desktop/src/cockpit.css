@@ -468,7 +468,8 @@
 .session-escape-options { display: inline-flex; flex-wrap: wrap; align-items: center; gap: 6px; justify-content: flex-end; }
 .session-actions { display: inline-flex; flex-wrap: wrap; align-items: center; justify-content: flex-end; gap: 6px; margin-left: auto; }
 .session-actions > [data-session-context] { display: inline-flex; align-items: center; }
-.session-actions > [data-session-context][hidden], .cockpit-session-compose-controls[hidden] { display: none; }
+.session-actions > [data-session-context][hidden], .cockpit-session-compose-controls[hidden], .cockpit-speed-readout[hidden] { display: none; }
+.cockpit-speed-readout { display: inline-flex; align-items: center; padding: 0 var(--space-1); color: var(--ink-3); font-size: 12px; font-weight: 500; white-space: nowrap; }
 .cockpit-session-compose-controls { gap: 2px; }
 .cockpit-session-compose-controls:empty { display: none; }
 .cockpit-context-anchor { position: relative; display: inline-flex; align-items: center; }
@@ -537,6 +538,8 @@
 .session-process > summary:hover { color: var(--ink); }
 .session-process > summary.is-running { color: var(--ink-2); }
 .session-process > summary .n { font-size: 13px; }
+.session-speed { color: var(--ink-3); font-weight: 400; font-size: 12px; white-space: nowrap; }
+.session-speed[hidden] { display: none; }
 .session-idle-cue { color: var(--ink-3); font-weight: 400; font-size: 12px; }
 .session-idle-cue[hidden] { display: none; }
 .session-idle-note { color: var(--ink-2); }

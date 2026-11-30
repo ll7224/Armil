@@ -51,6 +51,7 @@ test('cockpit DOM: publish the filled goal, preserve drafts, submit answers, acc
   await app.start();
   await until(() => !document.querySelector('[data-session-new] button').disabled);
   assert.match(document.querySelector('[data-cockpit-today]').textContent, /被叫 3　主动 2　逃生 1/);
+  assert.equal(document.querySelector('.cockpit-local-note'), null, 'new-session local isolation disclaimer is removed');
   input(document.querySelector('[name="goal"]'), '修复变量命名\n保留现有行为');
   submit(document.querySelector('[data-session-new]'));
   await until(() => document.querySelector('[data-session-compose]'));
@@ -78,7 +79,8 @@ test('cockpit DOM: publish the filled goal, preserve drafts, submit answers, acc
   await until(() => requests.some(request => request.path.includes('/permission-mode')));
   assert.deepEqual(requests.filter(request => request.path.includes('/approvals/')).at(-1).input, { decision: 'allow' });
   assert.deepEqual(requests.find(request => request.path.includes('/permission-mode')).input, { mode: 'bypassPermissions' });
-  await until(() => document.querySelector('.session-bypass-note'));
+  await until(() => document.querySelector('[data-session-mode]')?.dataset.permissionValue === 'bypassPermissions');
+  assert.equal(document.querySelector('.session-bypass-note'), null, 'static bypass footer note is removed');
   snapshot.items[0].session.approvals = [];
   update(0);
   const compose = document.querySelector('[name="input"]');
