@@ -101,6 +101,41 @@ pub fn open_path(worktree: &str, path: &str, reveal: bool) -> Result<&'static st
     Ok(if revealed { "revealed" } else { "opened" })
 }
 
+/// 校验并解析一个已存在的本机项目目录（绝对路径、无 NUL、存在且为目录）
+pub fn resolve_project_dir(workspace_dir: &str) -> Result<PathBuf, String> {
+    if workspace_dir.is_empty() || workspace_dir.contains('\0') {
+        return Err("项目目录路径无效".into());
+    }
+    let dir = Path::new(workspace_dir);
+    if !dir.is_absolute() {
+        return Err("项目目录路径必须为绝对路径".into());
+    }
+    if !dir.exists() {
+        return Err("本机找不到该项目目录，请确认目录存在且核心与偃师在同一台电脑上".into());
+    }
+    if !dir.is_dir() {
+        return Err("目标路径不是有效目录".into());
+    }
+    let real = dir.canonicalize().map_err(|e| format!("无法读取项目目录：{e}"))?;
+    if !real.is_dir() {
+        return Err("目标路径不是有效目录".into());
+    }
+    Ok(real)
+}
+
+/// 决定在 Finder 中打开项目目录的参数；普通目录直接进入窗口，`.app` 等可执行包改为 `-R` 高亮以防误启动
+pub fn open_project_finder_arguments(real: &Path) -> Vec<String> {
+    let path = real.to_string_lossy().into_owned();
+    if runnable(real) { vec!["-R".into(), path] } else { vec![path] }
+}
+
+/// 在 Finder 中打开本地项目目录
+pub fn open_project_in_finder(workspace_dir: &str) -> Result<(), String> {
+    let real = resolve_project_dir(workspace_dir)?;
+    let arguments = open_project_finder_arguments(&real);
+    run_open(&arguments)
+}
+
 /// 仅在 Finder 中显示 Skill 目录或文件（始终 `-R`，绝不直接执行任何文件）
 pub fn reveal_skill_path(root: &str, path: &str) -> Result<&'static str, String> {
     let real = resolve_in_root(
@@ -164,6 +199,45 @@ mod tests {
         assert!(!missing_root.exists(), "must not mkdir missing worktree root");
         let file_as_root_err = resolve(root.join("outside.md").to_str().unwrap(), ".").unwrap_err();
         assert!(file_as_root_err.contains("不是有效目录"), "got: {file_as_root_err}");
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn project_finder_validates_directory_boundaries_and_does_not_launch_app_bundles() {
+        let root = std::env::temp_dir().join(format!("agent-os-project-finder-{}-{}", std::process::id(),
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
+        let project = root.join("my project 中文");
+        let app_bundle = root.join("Fake.app");
+        let file = root.join("plain.txt");
+        std::fs::create_dir_all(&project).unwrap();
+        std::fs::create_dir_all(&app_bundle).unwrap();
+        std::fs::write(&file, "x").unwrap();
+
+        let real_project = resolve_project_dir(project.to_str().unwrap()).unwrap();
+        assert_eq!(real_project, project.canonicalize().unwrap());
+        assert_eq!(open_project_finder_arguments(&real_project), vec![real_project.to_string_lossy().into_owned()]);
+
+        let real_bundle = resolve_project_dir(app_bundle.to_str().unwrap()).unwrap();
+        assert_eq!(open_project_finder_arguments(&real_bundle), vec!["-R".to_string(), real_bundle.to_string_lossy().into_owned()]);
+
+        #[cfg(unix)]
+        {
+            let dir_link = root.join("project-link");
+            let file_link = root.join("file-link");
+            std::os::unix::fs::symlink(&project, &dir_link).unwrap();
+            std::os::unix::fs::symlink(&file, &file_link).unwrap();
+            assert_eq!(resolve_project_dir(dir_link.to_str().unwrap()).unwrap(), real_project);
+            assert!(resolve_project_dir(file_link.to_str().unwrap()).is_err(), "指向文件的软链接应被拒绝");
+        }
+
+        assert!(resolve_project_dir("").is_err());
+        assert!(resolve_project_dir("relative/path").is_err());
+        assert!(resolve_project_dir(&format!("{}\0tail", project.to_str().unwrap())).is_err());
+        assert!(resolve_project_dir(file.to_str().unwrap()).unwrap_err().contains("不是有效目录"));
+        let missing = root.join("missing-project");
+        assert!(resolve_project_dir(missing.to_str().unwrap()).unwrap_err().contains("找不到该项目目录"));
+        assert!(!missing.exists(), "校验不得创建缺失目录");
+
         std::fs::remove_dir_all(root).unwrap();
     }
 }

@@ -4,6 +4,10 @@
 //! 令牌不会写入任何文件或 localStorage；另注册 agent-os:// 深链接（deep-link 插件），
 //! 链接的解析与定位在前端完成；另有本机 CLI 检测（见 local_cli.rs），以及把网址与 worktree 里的文件交给系统打开（见 open_external.rs）。界面与业务逻辑都在前端（desktop/src）。
 
+use std::collections::HashSet;
+use std::path::{Path, PathBuf};
+use tauri_plugin_dialog::DialogExt;
+
 /// 钥匙串条目的服务名；账户名为核心地址，连接不同核心各存各的令牌
 const KEYCHAIN_SERVICE: &str = "agent-os.task-center";
 
@@ -11,6 +15,94 @@ mod local_cli;
 mod notifications;
 mod open_external;
 mod session_terminal;
+
+/// 解析文件夹选择器默认打开目录：仅采纳绝对路径且存在的目录（缺失时退回其存在的父目录，便于失联目录重定位）
+fn resolve_picker_default_dir(default_path: Option<&str>) -> Option<PathBuf> {
+    let raw = default_path?.trim();
+    if raw.is_empty() || raw.contains('\0') {
+        return None;
+    }
+    let path = Path::new(raw);
+    if !path.is_absolute() {
+        return None;
+    }
+    if path.is_dir() {
+        return path.canonicalize().ok();
+    }
+    if !path.exists() {
+        let parent = path.parent()?;
+        if parent.is_dir() {
+            return parent.canonicalize().ok();
+        }
+    }
+    None
+}
+
+/// 过滤并去重文件夹选择器返回的路径，只保留真实存在的绝对目录字符串
+fn normalize_picked_folders(paths: Vec<PathBuf>) -> Vec<String> {
+    let mut seen = HashSet::new();
+    let mut out = Vec::new();
+    for path in paths {
+        if !path.is_absolute() || !path.is_dir() {
+            continue;
+        }
+        let Some(text) = path.to_str() else {
+            continue;
+        };
+        if seen.insert(text.to_string()) {
+            out.push(text.to_string());
+        }
+    }
+    out
+}
+
+/// 呼起系统原生文件夹选择器（支持多选、允许新建文件夹；取消返回空数组）
+#[tauri::command]
+async fn pick_local_folders(
+    app: tauri::AppHandle,
+    default_path: Option<String>,
+    multiple: bool,
+) -> Result<Vec<String>, String> {
+    let mut dialog = app.dialog().file().set_can_create_directories(true);
+    if let Some(dir) = resolve_picker_default_dir(default_path.as_deref()) {
+        dialog = dialog.set_directory(dir);
+    }
+    let (tx, mut rx) = tauri::async_runtime::channel::<Vec<PathBuf>>(1);
+    if multiple {
+        dialog.pick_folders(move |selected| {
+            let paths = selected
+                .unwrap_or_default()
+                .into_iter()
+                .filter_map(|item| item.into_path().ok())
+                .collect();
+            let _ = tx.try_send(paths);
+        });
+    } else {
+        dialog.pick_folder(move |selected| {
+            let paths = selected
+                .and_then(|item| item.into_path().ok())
+                .into_iter()
+                .collect();
+            let _ = tx.try_send(paths);
+        });
+    }
+    let raw_paths = rx.recv().await.unwrap_or_default();
+    Ok(normalize_picked_folders(raw_paths))
+}
+
+/// 在 Finder 中打开本地项目目录（校验绝对路径、存在且为目录；可执行包改为 `-R` 高亮）
+#[tauri::command]
+async fn open_project_in_finder(workspace_dir: String) -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(move || open_external::open_project_in_finder(&workspace_dir))
+        .await.map_err(|_| "打开 Finder 已中断".to_string())?
+}
+
+/// 在系统终端中打开并切换到本地项目目录
+#[tauri::command]
+async fn open_project_in_terminal(workspace_dir: String) -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(move || session_terminal::open_project(&workspace_dir))
+        .await.map_err(|_| "打开终端已中断".to_string())?
+}
 
 /// The core has already handed off its processes; only the three supported resume commands are allowed.
 #[tauri::command]
@@ -81,6 +173,7 @@ async fn keychain_task<T: Send + 'static>(operation: impl FnOnce() -> Result<T, 
 pub fn run() {
     let builder = tauri::Builder::default()
         .plugin(tauri_plugin_deep_link::init())
+        .plugin(tauri_plugin_dialog::init())
         .setup(|app| {
             notifications::init(app.handle());
             Ok(())
@@ -93,6 +186,9 @@ pub fn run() {
             load_token,
             delete_token,
             detect_local_cli,
+            pick_local_folders,
+            open_project_in_finder,
+            open_project_in_terminal,
             open_session_terminal,
             open_external_url,
             open_worktree_path,
@@ -145,5 +241,50 @@ mod tests {
             let result: Result<(), String> = keychain_task(|| Err("fixture denied".into())).await;
             assert_eq!(result.unwrap_err(), "fixture denied");
         });
+    }
+
+    #[test]
+    fn folder_picker_helpers_filter_invalid_paths_and_resolve_default_directory() {
+        let root = std::env::temp_dir().join(format!(
+            "agent-os-picker-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()
+        ));
+        let project_a = root.join("alpha");
+        let project_b = root.join("beta 中文");
+        let plain_file = root.join("readme.md");
+        std::fs::create_dir_all(&project_a).unwrap();
+        std::fs::create_dir_all(&project_b).unwrap();
+        std::fs::write(&plain_file, "x").unwrap();
+
+        assert_eq!(resolve_picker_default_dir(None), None);
+        assert_eq!(resolve_picker_default_dir(Some("")), None);
+        assert_eq!(resolve_picker_default_dir(Some("relative/path")), None);
+        assert_eq!(resolve_picker_default_dir(Some(&format!("{}\0bad", project_a.display()))), None);
+        assert_eq!(resolve_picker_default_dir(plain_file.to_str()), None);
+        assert_eq!(resolve_picker_default_dir(project_a.to_str()), Some(project_a.canonicalize().unwrap()));
+        // 原目录丢失但父目录存在时退回父目录，便于失联目录重定位
+        assert_eq!(
+            resolve_picker_default_dir(root.join("moved-away").to_str()),
+            Some(root.canonicalize().unwrap())
+        );
+
+        let normalized = normalize_picked_folders(vec![
+            project_a.clone(),
+            project_a.clone(),
+            plain_file.clone(),
+            PathBuf::from("relative/dir"),
+            root.join("missing"),
+            project_b.clone(),
+        ]);
+        assert_eq!(
+            normalized,
+            vec![
+                project_a.to_string_lossy().into_owned(),
+                project_b.to_string_lossy().into_owned(),
+            ]
+        );
+
+        std::fs::remove_dir_all(root).unwrap();
     }
 }

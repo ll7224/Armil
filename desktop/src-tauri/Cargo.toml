@@ -21,6 +21,8 @@ keyring = { version = "3", features = ["apple-native"] }
 tauri-plugin-deep-link = "2"
 # macOS 系统通知：驾驶舱等待状态通过原生通知提醒用户
 tauri-plugin-notification = "2.8.1"
+# 原生文件夹多选器：仅在 Rust 自定义命令内窄边界调用，不向 WebView 暴露宽泛文件权限
+tauri-plugin-dialog = "2"
 # tauri.conf.json 里有插件配置时，generate_context! 生成的代码会用到
 serde_json = "1"
 # 读取本机 Codex 的 config.toml（只取非机密项）
