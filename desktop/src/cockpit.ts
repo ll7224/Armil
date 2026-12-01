@@ -621,12 +621,65 @@ export interface InterventionSummary {
 export interface LocalDiffFile { status: string; path: string; additions: number; deletions: number; binary?: boolean }
 export interface LocalRoundDiffSummary { attempt: number; round: number; base: string; head: string; tree?: string; files: LocalDiffFile[]; recordedAt: string; error?: string }
 export interface LocalRoundDiff extends LocalRoundDiffSummary { scope: 'round' | 'total'; stat: string; patch: string; truncated?: boolean; selectedFile?: string; fromArchive?: boolean }
+export type WorktreeFileReadOnlyReason =
+  | 'running'
+  | 'unloaded'
+  | 'archived'
+  | 'accepted'
+  | 'elsewhere'
+  | 'truncated'
+  | 'binary'
+  | 'git_internal';
 /** 会话 worktree 里的一个文件或目录（`GET /api/v1/stages/<id>/files`）；`path` 相对 worktree 根，根目录为 `.` */
 export type WorktreeFile =
   | { kind: 'directory'; path: string; entries: Array<{ name: string; type: 'file' | 'directory' | 'other'; size?: number }>; truncated?: true }
-  | { kind: 'text'; path: string; size: number; content: string; truncated?: true }
+  | {
+    kind: 'text';
+    path: string;
+    size: number;
+    content: string;
+    truncated?: true;
+    etag?: string;
+    mtimeMs?: number;
+    writable?: boolean;
+    readOnlyReason?: WorktreeFileReadOnlyReason;
+  }
   | { kind: 'image'; path: string; size: number; mediaType: string }
-  | { kind: 'binary'; path: string; size: number };
+  | { kind: 'binary'; path: string; size: number; writable?: false; readOnlyReason?: WorktreeFileReadOnlyReason };
+export interface WorktreeFileWriteResult {
+  ok: true;
+  path: string;
+  etag: string;
+  size: number;
+  mtimeMs: number;
+}
+export interface WorktreeFileWriteConflict {
+  ok: false;
+  conflict: true;
+  error: string;
+  path: string;
+  currentEtag: string;
+  currentContent: string;
+  currentSize: number;
+  currentMtimeMs: number;
+}
+export type WorktreeFileWriteOutcome = WorktreeFileWriteResult | WorktreeFileWriteConflict;
+export type WorktreeTreeGitStatus = 'M' | 'A' | 'D' | 'R' | '?';
+export interface WorktreeTreeEntry {
+  path: string;
+  name: string;
+  type: 'file' | 'directory';
+  size?: number;
+  gitStatus?: WorktreeTreeGitStatus;
+}
+export interface WorktreeTreeResponse {
+  root: string;
+  entries: WorktreeTreeEntry[];
+  totalFiles: number;
+  changedCount: number;
+  truncated?: true;
+  fromArchive?: true;
+}
 export interface LocalDiffResponse { rounds: LocalRoundDiffSummary[]; current?: LocalRoundDiff; reason?: string }
 
 export const permissionModeLabel: Record<PermissionMode, string> = {

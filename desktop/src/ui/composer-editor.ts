@@ -6,6 +6,7 @@ import type { SlashSkillItem } from '../cockpit.js';
 import { segmentTextWithSkills } from '../slash.js';
 
 export const COMPOSER_SKILL_ICON = '<svg class="composer-skill-icon" viewBox="0 0 18 18" width="13" height="13" fill="none" aria-hidden="true"><path d="m9 2.4 1.8 4.1 4.4.5-3.3 3 1 4.4L9 12.1 5.1 14.4l1-4.4-3.3-3 4.4-.5L9 2.4Z" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round"/></svg>';
+export const COMPOSER_QUOTE_ICON = '<svg class="composer-quote-icon" viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M14 3H7a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V8Z"/><path d="M14 3v5h5"/></svg>';
 
 const BLOCK_TAGS = new Set(['DIV', 'P', 'LI', 'BLOCKQUOTE', 'PRE', 'H1', 'H2', 'H3', 'H4', 'H5', 'H6']);
 const RIGHT_BOUNDARY_CHAR_RE = /^[\s，。！？、,;；:：)]$/;
@@ -44,8 +45,16 @@ export function isSkillTokenElement(node: Node | null | undefined): node is HTML
   return Boolean(node && node.nodeType === 1 && (node as HTMLElement).hasAttribute('data-composer-skill'));
 }
 
-function isSkillTokenEl(el: HTMLElement): boolean {
-  return el.hasAttribute('data-composer-skill');
+export function isQuoteTokenElement(node: Node | null | undefined): node is HTMLSpanElement {
+  return Boolean(node && node.nodeType === 1 && (node as HTMLElement).hasAttribute('data-composer-quote'));
+}
+
+function isInlineTokenElement(node: Node | null | undefined): node is HTMLSpanElement {
+  return isSkillTokenElement(node) || isQuoteTokenElement(node);
+}
+
+function isInlineTokenEl(el: HTMLElement): boolean {
+  return el.hasAttribute('data-composer-skill') || el.hasAttribute('data-composer-quote');
 }
 
 function isTextNode(node: Node | null | undefined): node is Text {
@@ -57,7 +66,7 @@ function isSentinelBr(node: Node | null | undefined): node is HTMLBRElement {
 }
 
 function tokenRawText(tokenEl: HTMLElement): string {
-  return tokenEl.dataset.rawToken || `/${tokenEl.dataset.composerSkill ?? ''}`;
+  return tokenEl.dataset.rawToken || (tokenEl.dataset.composerQuote ? `@${tokenEl.dataset.composerQuote}` : `/${tokenEl.dataset.composerSkill ?? ''}`);
 }
 
 function tokenTitle(skill: SlashSkillItem): string {
@@ -77,6 +86,46 @@ export function createSkillTokenElement(doc: Document, skill: SlashSkillItem): H
   el.innerHTML = `<span class="composer-skill-icon-wrap" aria-hidden="true">${COMPOSER_SKILL_ICON}</span><span class="composer-skill-label"></span>`;
   el.querySelector<HTMLElement>('.composer-skill-label')!.textContent = skill.name;
   return el;
+}
+
+export function createQuoteTokenElement(doc: Document, quoteBody: string): HTMLSpanElement {
+  const el = doc.createElement('span');
+  el.className = 'composer-quote-token';
+  el.contentEditable = 'false';
+  el.setAttribute('spellcheck', 'false');
+  el.dataset.composerQuote = quoteBody;
+  el.dataset.rawToken = `@${quoteBody}`;
+  el.title = `@${quoteBody}`;
+  el.innerHTML = `<span class="composer-quote-icon-wrap" aria-hidden="true">${COMPOSER_QUOTE_ICON}</span><span class="composer-quote-label"></span>`;
+  el.querySelector<HTMLElement>('.composer-quote-label')!.textContent = quoteBody;
+  return el;
+}
+
+type QuoteSegment = { kind: 'text'; text: string } | { kind: 'quote'; quoteBody: string };
+const FILE_QUOTE_RE = /@([^\s:@,，。！？；;：()\[\]{}]+:L\d+(?:-L\d+)?)/g;
+const QUOTE_LEFT_OK_RE = /[\s(（【\[「]/;
+const QUOTE_RIGHT_OK_RE = /[\s，。！？、,;；:：)\]}]/;
+
+function segmentTextWithQuotes(text: string, activeCursor?: number, leadingBoundary = true): QuoteSegment[] {
+  if (!text.includes('@') || !text.includes(':L')) return [{ kind: 'text', text }];
+  const out: QuoteSegment[] = [];
+  let cursor = 0;
+  FILE_QUOTE_RE.lastIndex = 0;
+  let match: RegExpExecArray | null;
+  while ((match = FILE_QUOTE_RE.exec(text)) !== null) {
+    const start = match.index;
+    const end = start + match[0].length;
+    const leftOk = start === 0 ? leadingBoundary : QUOTE_LEFT_OK_RE.test(text[start - 1]);
+    const rightOk = end === text.length || QUOTE_RIGHT_OK_RE.test(text[end]);
+    const insideCursor = activeCursor !== undefined && activeCursor >= start && activeCursor <= end;
+    if (!leftOk || !rightOk || insideCursor) continue;
+    if (start > cursor) out.push({ kind: 'text', text: text.slice(cursor, start) });
+    out.push({ kind: 'quote', quoteBody: match[1] });
+    cursor = end;
+  }
+  if (!out.length) return [{ kind: 'text', text }];
+  if (cursor < text.length) out.push({ kind: 'text', text: text.slice(cursor) });
+  return out;
 }
 
 export function composerMirrorTextarea(editor: HTMLElement): HTMLTextAreaElement | null {
@@ -122,7 +171,7 @@ function serializeNode(node: Node, out: { text: string }, isFirstChild: boolean)
   }
   if (node.nodeType !== 1) return;
   const el = node as HTMLElement;
-  if (isSkillTokenEl(el)) {
+  if (isInlineTokenEl(el)) {
     out.text += tokenRawText(el);
     return;
   }
@@ -167,7 +216,7 @@ export function serializeComposerForSubmit(editor: HTMLElement): string {
         const piece = normalizeText(node.nodeValue ?? '');
         if (piece && out.length > 0) {
           const prev = children[idx - 1];
-          if (isSkillTokenElement(prev) && !RIGHT_BOUNDARY_CHAR_RE.test(piece[0])) {
+          if (isInlineTokenElement(prev) && !RIGHT_BOUNDARY_CHAR_RE.test(piece[0])) {
             out += ' ';
           }
         }
@@ -176,7 +225,7 @@ export function serializeComposerForSubmit(editor: HTMLElement): string {
       }
       if (node.nodeType !== 1) return;
       const el = node as HTMLElement;
-      if (isSkillTokenEl(el)) {
+      if (isInlineTokenEl(el)) {
         if (out.length > 0 && !/\s$/.test(out)) out += ' ';
         out += tokenRawText(el);
         return;
@@ -211,10 +260,10 @@ function nodeSerializedLength(node: Node, isFirstChild: boolean): number {
 function domPointToOffset(editor: HTMLElement, targetNode: Node, targetOffset: number): number | null {
   if (!editor.contains(targetNode) && targetNode !== editor) return null;
 
-  // 若选区意外落在行内技能节点内部，按左右吸附到该节点边界
+  // 若选区意外落在行内节点内部，按左右吸附到该节点边界
   const insideToken = targetNode.nodeType === 1
-    ? (targetNode as HTMLElement).closest<HTMLElement>('[data-composer-skill]')
-    : targetNode.parentElement?.closest<HTMLElement>('[data-composer-skill]');
+    ? (targetNode as HTMLElement).closest<HTMLElement>('[data-composer-skill], [data-composer-quote]')
+    : targetNode.parentElement?.closest<HTMLElement>('[data-composer-skill], [data-composer-quote]');
   if (insideToken && editor.contains(insideToken)) {
     const parent = insideToken.parentNode;
     if (parent) {
@@ -249,7 +298,7 @@ function domPointToOffset(editor: HTMLElement, targetNode: Node, targetOffset: n
     }
     if (node.nodeType !== 1) return;
     const el = node as HTMLElement;
-    if (isSkillTokenEl(el)) {
+    if (isInlineTokenEl(el)) {
       offset += tokenRawText(el).length;
       return;
     }
@@ -306,7 +355,7 @@ function offsetToDomPoint(editor: HTMLElement, target: number): { node: Node; of
       pos += len;
       continue;
     }
-    if (isSkillTokenElement(child)) {
+    if (isInlineTokenElement(child)) {
       const len = tokenRawText(child).length;
       if (target <= pos) {
         if (i > 0 && children[i - 1].nodeType === 3) {
@@ -419,7 +468,7 @@ function flattenUnexpectedNodes(editor: HTMLElement): boolean {
       if ((child as Text).data.includes('\r')) needsRebuild = true;
       continue;
     }
-    if (isSkillTokenElement(child)) continue;
+    if (isInlineTokenElement(child)) continue;
     needsRebuild = true;
     break;
   }
@@ -446,7 +495,7 @@ function flattenUnexpectedNodes(editor: HTMLElement): boolean {
       }
       if (child.nodeType !== 1) return;
       const el = child as HTMLElement;
-      if (isSkillTokenEl(el)) {
+      if (isInlineTokenEl(el)) {
         flat.push(el as HTMLSpanElement);
         return;
       }
@@ -523,7 +572,7 @@ export function reconcileComposerTokens(
     for (let i = 0; i < children.length; i++) {
       const child = children[i];
       if (isSentinelBr(child)) continue;
-      if (isSkillTokenElement(child)) {
+      if (isInlineTokenElement(child)) {
         origPos += tokenRawText(child).length;
         const next = children[i + 1];
         if (next && next.nodeType === 3) {
@@ -558,7 +607,7 @@ export function reconcileComposerTokens(
   for (let i = 0; i < nodesSnapshot.length; i++) {
     const child = nodesSnapshot[i];
     if (isSentinelBr(child)) continue;
-    if (isSkillTokenElement(child)) {
+    if (isInlineTokenElement(child)) {
       runningOffset += tokenRawText(child).length;
       continue;
     }
@@ -567,12 +616,12 @@ export function reconcileComposerTokens(
     const text = textNode.data;
     const nodeStart = runningOffset;
     runningOffset += text.length;
-    if (!text.includes('/')) continue;
+    if (!text.includes('/') && !text.includes('@')) continue;
 
     const prevNode = nodesSnapshot[i - 1];
     const nextNode = nodesSnapshot[i + 1];
     const leadingBoundary = !prevNode || isSentinelBr(prevNode) || (prevNode.nodeType === 3 && /\s$/.test((prevNode as Text).data));
-    const trailingChar = nextNode && isSkillTokenElement(nextNode) ? '/' : '';
+    const trailingChar = nextNode && isInlineTokenElement(nextNode) ? '/' : '';
     const localCursor = activeCursor !== undefined && activeCursor >= nodeStart && activeCursor <= nodeStart + text.length
       ? activeCursor - nodeStart
       : undefined;
@@ -582,16 +631,32 @@ export function reconcileComposerTokens(
       leadingBoundary,
       trailingChar,
     });
-    if (!segments.some(seg => seg.kind === 'skill')) continue;
-
     const frag = doc.createDocumentFragment();
+    let replaced = false;
+    let segOffset = 0;
     for (const seg of segments) {
       if (seg.kind === 'skill') {
         frag.appendChild(createSkillTokenElement(doc, seg.skill));
+        replaced = true;
+        segOffset += `/${seg.skill.name}`.length;
       } else if (seg.text) {
-        frag.appendChild(doc.createTextNode(seg.text));
+        const subCursor = localCursor !== undefined && localCursor >= segOffset && localCursor <= segOffset + seg.text.length
+          ? localCursor - segOffset
+          : undefined;
+        const quoteSegs = segmentTextWithQuotes(seg.text, subCursor, segOffset === 0 ? leadingBoundary : true);
+        for (const qSeg of quoteSegs) {
+          if (qSeg.kind === 'quote') {
+            frag.appendChild(createQuoteTokenElement(doc, qSeg.quoteBody));
+            replaced = true;
+          } else if (qSeg.text) {
+            frag.appendChild(doc.createTextNode(qSeg.text));
+          }
+        }
+        segOffset += seg.text.length;
       }
     }
+    if (!replaced) continue;
+
     textNode.replaceWith(frag);
     changed = true;
   }
@@ -617,16 +682,26 @@ export function setComposerValue(
   const doc = editor.ownerDocument;
   const maxLen = editorMaxLength(editor);
   const clamped = normalizeText(value).slice(0, maxLen);
+  const activeCur = options?.forceAll ? undefined : options?.cursor;
   const segments = segmentTextWithSkills(clamped, skills, {
-    activeCursor: options?.forceAll ? undefined : options?.cursor,
+    activeCursor: activeCur,
   });
 
   const nodes: Node[] = [];
+  let segOffset = 0;
   for (const seg of segments) {
     if (seg.kind === 'skill') {
       nodes.push(createSkillTokenElement(doc, seg.skill));
+      segOffset += `/${seg.skill.name}`.length;
     } else if (seg.text) {
-      nodes.push(doc.createTextNode(seg.text));
+      const subCursor = activeCur !== undefined && activeCur >= segOffset && activeCur <= segOffset + seg.text.length
+        ? activeCur - segOffset
+        : undefined;
+      for (const qSeg of segmentTextWithQuotes(seg.text, subCursor, true)) {
+        if (qSeg.kind === 'quote') nodes.push(createQuoteTokenElement(doc, qSeg.quoteBody));
+        else if (qSeg.text) nodes.push(doc.createTextNode(qSeg.text));
+      }
+      segOffset += seg.text.length;
     }
   }
   editor.replaceChildren(...nodes);
@@ -712,7 +787,7 @@ function findAdjacentSkillToken(editor: HTMLElement, direction: 'before' | 'afte
         idx += direction === 'before' ? -1 : 1;
         continue;
       }
-      return isSkillTokenElement(candidate) ? candidate : null;
+      return isInlineTokenElement(candidate) ? candidate : null;
     }
     return null;
   }
@@ -722,12 +797,12 @@ function findAdjacentSkillToken(editor: HTMLElement, direction: 'before' | 'afte
     if (direction === 'before' && offset === 0) {
       let prev: Node | null = text.previousSibling;
       while (prev && prev.nodeType === 3 && (prev as Text).data.length === 0) prev = prev.previousSibling;
-      return isSkillTokenElement(prev) ? prev : null;
+      return isInlineTokenElement(prev) ? prev : null;
     }
     if (direction === 'after' && offset === text.data.length) {
       let next: Node | null = text.nextSibling;
       while (next && next.nodeType === 3 && (next as Text).data.length === 0) next = next.nextSibling;
-      return isSkillTokenElement(next) ? next : null;
+      return isInlineTokenElement(next) ? next : null;
     }
   }
   return null;
@@ -889,7 +964,7 @@ export function handleComposerCopyOrCut(
 
 export function handleComposerTokenClick(editor: HTMLElement, event: MouseEvent): boolean {
   if (event.shiftKey || isComposerDisabled(editor)) return false;
-  const token = (event.target as Element | null)?.closest?.<HTMLElement>('[data-composer-skill]');
+  const token = (event.target as Element | null)?.closest?.<HTMLElement>('[data-composer-skill], [data-composer-quote]');
   if (!token || !editor.contains(token)) return false;
   const sel = editor.ownerDocument.defaultView?.getSelection?.();
   if (sel && !sel.isCollapsed) return false;

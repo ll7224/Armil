@@ -25,7 +25,7 @@ import type { AgentConfig, AgentEngine, ProjectConfig } from './config.js';
 import type { SessionHandoffSource, StageTask, TakeoverSnapshot, TaskStore, WorkItem } from './store.js';
 import { briefingWithSummarizer, buildHandoffBriefing, handoffStateLabel, type BriefingInput, type HandoffSummarizer } from './handoff-briefing.js';
 import { AttachmentStore, inlineImages, publicAttachment, withAttachmentNote, type AttachmentMeta, type DeliveredAttachment } from './attachments.js';
-import { readGitTreeFile, readGitTreeImage, readWorktreeFile, readWorktreeImage, WorktreeFileError, type WorktreeFile } from './session-files.js';
+import { readGitTreeFile, readGitTreeImage, readGitTreeRecursive, readWorktreeFile, readWorktreeImage, readWorktreeTree, WorktreeFileError, writeWorktreeFile, type ReadWorktreeTreeOptions, type WorktreeFile, type WorktreeFileReadOnlyReason, type WorktreeTreeResponse, type WriteWorktreeFileInput, type WriteWorktreeFileResult } from './session-files.js';
 import {
   LocalWorktreeManager,
   type ApplyWorktreeResult,
@@ -2977,15 +2977,77 @@ export class LocalStageExecutor implements StageExecutor {
     return { rounds, current: { ...this.diffPatch(gitDir, current, 'total', file), fromArchive: true } };
   }
 
-  /** 只读浏览会话 worktree 里的文件 / 目录 / 图片（偃师点回复里的路径时用）；已卸载时回退从主仓库 Git 快照树读取 */
-  file(stage: StageTask, path: string, projectWorkspaceDir?: string): WorktreeFile {
+  /** 判定会话当前是否允许在线编辑写回工作区文件；返回只读原因，undefined 表示可写 */
+  private fileWriteBlockReason(stage: StageTask, record: LocalRecord, archived?: boolean): WorktreeFileReadOnlyReason | undefined {
+    if (archived) return 'archived';
+    if (record.acceptedAt || stage.status === 'completed') return 'accepted';
+    if (record.handedOffAt) return 'elsewhere';
+    if (!existsSync(record.worktree)) return 'unloaded';
+    const view = this.session(stage);
+    if (view.state === 'running' || view.pendingInputs.length > 0) return 'running';
+    return undefined;
+  }
+
+  /** 浏览会话 worktree 里的文件 / 目录 / 图片（附 etag、mtimeMs 与可写状态）；已卸载时回退从主仓库 Git 快照树只读返回 */
+  file(stage: StageTask, path: string, projectWorkspaceDir?: string, options?: { archived?: boolean }): WorktreeFile {
     const record = this.record(stage);
     if (!record) throw new WorktreeFileError(404, '会话 worktree 尚未创建或已移除');
-    if (existsSync(record.worktree)) return readWorktreeFile(record.worktree, path);
+    if (existsSync(record.worktree)) {
+      const file = readWorktreeFile(record.worktree, path);
+      if (file.kind === 'text' && file.writable) {
+        const blocked = this.fileWriteBlockReason(stage, record, options?.archived);
+        if (blocked) return { ...file, writable: false, readOnlyReason: blocked };
+      }
+      return file;
+    }
     const gitDir = this.resolveGitRepoDir(record, projectWorkspaceDir);
     const treeSha = gitDir ? this.resolveReadOnlySnapshotTree(stage, record, gitDir) : undefined;
     if (!gitDir || !treeSha) throw new WorktreeFileError(404, '会话 worktree 已卸载且没有可读快照');
     return readGitTreeFile(gitDir, treeSha, record.worktree, path);
+  }
+
+  /** 乐观锁安全写回会话 worktree 里的已有文本文件（运行中、归档、验收、在别处或已卸载一律 409 拒绝） */
+  writeFile(
+    stage: StageTask,
+    input: WriteWorktreeFileInput,
+    _projectWorkspaceDir?: string,
+    options?: { archived?: boolean },
+  ): WriteWorktreeFileResult {
+    const record = this.record(stage);
+    if (!record) throw new WorktreeFileError(404, '会话 worktree 尚未创建或已移除');
+    const blocked = this.fileWriteBlockReason(stage, record, options?.archived);
+    if (blocked === 'unloaded') throw new WorktreeFileError(409, '工作区已卸载，当前为只读快照；请先恢复工作区后再保存');
+    if (blocked === 'archived') throw new WorktreeFileError(409, '会话已归档，文件处于只读状态');
+    if (blocked === 'accepted') throw new WorktreeFileError(409, '会话已验收结束，文件处于只读状态');
+    if (blocked === 'elsewhere') throw new WorktreeFileError(409, '会话已在外部终端继续，文件处于只读状态；请先接回后再编辑');
+    if (blocked === 'running') throw new WorktreeFileError(409, 'Agent 正在运行当前轮次，文件暂为只读；请等本轮结束后再保存');
+    const result = writeWorktreeFile(record.worktree, input);
+    if (result.ok) {
+      this.changeStatusCache.delete(stage.id);
+      this.notifySessionChange(stage.id);
+    }
+    return result;
+  }
+
+  /** 递归读取会话 worktree 的可筛选文件树并叠加 Git 变更状态；已卸载时从快照树只读返回 */
+  fileTree(
+    stage: StageTask,
+    options?: Omit<ReadWorktreeTreeOptions, 'isGitRepo' | 'base'>,
+    projectWorkspaceDir?: string,
+  ): WorktreeTreeResponse {
+    const record = this.record(stage);
+    if (!record) throw new WorktreeFileError(404, '会话 worktree 尚未创建或已移除');
+    if (existsSync(record.worktree)) {
+      return readWorktreeTree(record.worktree, {
+        ...options,
+        isGitRepo: record.isGitRepo !== false,
+        base: record.base,
+      });
+    }
+    const gitDir = this.resolveGitRepoDir(record, projectWorkspaceDir);
+    const treeSha = gitDir ? this.resolveReadOnlySnapshotTree(stage, record, gitDir) : undefined;
+    if (!gitDir || !treeSha) throw new WorktreeFileError(404, '会话 worktree 已卸载且没有可读快照');
+    return readGitTreeRecursive(gitDir, treeSha, { ...options, base: record.base });
   }
 
   /** 会话 worktree 里一张图片的原始字节，供偃师生成预览；已卸载时回退从主仓库 Git 快照树读取 */
