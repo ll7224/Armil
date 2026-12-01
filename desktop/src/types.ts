@@ -288,6 +288,7 @@ export type TaskEvent =
   | { seq: number; type: 'work_item.instruction'; payload: { instruction: WorkItemInstruction } }
   | { seq: number; type: 'work_item.relation'; payload: { relation: WorkItemRelation } }
   | { seq: number; type: 'policy_action.updated'; payload: { action: PolicyAction } }
+  | { seq: number; type: 'stage_task.input'; payload: { workItemId: string; stageId: string; attempt: number; inputSeq: number; body: string; actor: string } }
   | { seq: number; type: 'intervention.recorded'; payload: { intervention: { id: number; workItemId: string; category: string; subtype: string } } }
   | { seq: number; type: 'cockpit.projects.updated'; createdAt?: string; payload: { action: 'added' | 'restored' | 'updated' | 'reordered' | 'removed'; projectIds: string[] } };
 

@@ -17,7 +17,7 @@ import { agyAcpModeForPermission, agyApprovalLine, agyCancelLine, agyConfigOptio
 import { codexBusy, codexCompact, CodexDriver, codexApprovalLine, codexEndedRequests, isCodexRolloutFile, readCodexPrompt, codexHandshake, codexInterrupt, codexSendText, codexServerRequest, codexSessionFiles, codexStartReview, codexTurnSettings, readCodexState, saveCodexPrompt, type CodexSkillInput } from './codex-live.js';
 import { resolveCodexCommand } from './codex-bin.js';
 import { createCodexReplayParser, parseCodexRolloutContextUsage, parseCodexRolloutRounds, type CodexReplayParser } from './codex-session.js';
-import { buildSessionSystemEvents, createClaudeReplayParser, inputAttachments, inputSkills, mergeSessionContextUsage, parseClaudeProjectContextUsage, parseClaudeProjectRounds, SESSION_STATUS_PROMPT, syncRoundInputDelivery, type IncrementalReplayParser, type SessionContextUsage, type SessionInput, type SessionRound, type SessionRoundHandoff, type SessionState, type SessionSystemEvent } from './session.js';
+import { buildSessionSystemEventsState, createClaudeReplayParser, inputAttachments, inputSkills, mergeSessionContextUsage, parseClaudeProjectContextUsage, parseClaudeProjectRounds, SESSION_STATUS_PROMPT, syncRoundInputDelivery, type IncrementalReplayParser, type SessionContextUsage, type SessionInput, type SessionRound, type SessionRoundHandoff, type SessionState, type SessionSystemEvent } from './session.js';
 import { coerceStoredPermissionMode, defaultPermissionModeForEngine, normalizePermissionMode, type AgyPermissionMode, type CockpitPermissionMode } from './permission.js';
 import { classifyRuntimeAlert, normalizeRequestedEffort, normalizeRequestedModel, validateSessionEffort, validateSessionModel, type LocalModelCatalog, type SessionModelOption } from './session-model.js';
 import type { LocalSkillCatalog, RuntimeCommandInfo, SkillRef } from './session-skills.js';
@@ -493,7 +493,18 @@ export class LocalStageExecutor implements StageExecutor {
   /** Parsed prefix plus the currently open round for append-only relay logs. */
   private readonly attemptReplayCache = new Map<string, AttemptReplayCache>();
   /** Bounded tail cache for large agy transcript_full.jsonl files keyed by file path + version. */
-  private readonly agyTranscriptTailCache = new Map<string, { version: string; text: string }>();
+  private readonly agyTranscriptTailCache = new Map<string, {
+    version: string;
+    text: string;
+    turnMetrics?: AgyTranscriptTurnMetrics[];
+    contextUsage?: SessionContextUsage | null;
+  }>();
+  /** Settled/versioned cache for per-attempt maintenance system events (/compact, /clear) to avoid full multi-MB log rereads. */
+  private readonly systemEventsCache = new Map<string, { sig: string; logVersion?: string; settled: boolean; events: SessionSystemEvent[] }>();
+  /** File-version cache for historical terminal handoff transcripts. */
+  private readonly terminalDataCache = new Map<string, { sig: string; rounds: SessionRound[]; contextUsage?: SessionContextUsage }>();
+  /** Short-TTL cache for verified PID start-time identities so hot follow() loops avoid spawning `ps` every 50ms. */
+  private readonly verifiedProcessIdentity = new Map<number, { identity: string; verifiedAt: number }>();
   /** Lightweight version+TTL cache for Worktree four-state change status so 1.5s cockpit polls avoid git churn. */
   private readonly changeStatusCache = new Map<string, {
     key: string;
@@ -559,7 +570,7 @@ export class LocalStageExecutor implements StageExecutor {
       : `non-git:${fileVersion(workspaceDir) ?? '-'}`;
     const now = Date.now();
     const cached = this.projectGitCache.get(workspaceDir);
-    if (cached && cached.key === key && now - cached.checkedAt < 2_000) {
+    if (cached && cached.key === key && now - cached.checkedAt < 30_000) {
       return cached.value;
     }
     const value = this.worktrees.inspectProjectGit(workspaceDir);
@@ -668,12 +679,26 @@ export class LocalStageExecutor implements StageExecutor {
     return { head: this.readLogRange(path, 0, width), boundary: this.readLogRange(path, Math.max(0, size - width), width) };
   }
 
-  private entriesAreAppendOnly(previous: InboxEntry[] | undefined, next: InboxEntry[]): boolean {
+  private entriesAreAppendOnly(
+    previous: InboxEntry[] | undefined,
+    next: InboxEntry[],
+    parsedOffset?: number,
+    usedKeys?: ReadonlySet<string>,
+  ): boolean {
     if (!previous || next.length < previous.length) return false;
     for (let i = 0; i < previous.length; i += 1) {
       const a = previous[i];
       const b = next[i];
-      if (a.seq !== b.seq || a.kind !== b.kind || a.method !== b.method || a.text !== b.text || a.line !== b.line || a.logOffset !== b.logOffset) return false;
+      if (a.seq !== b.seq || a.kind !== b.kind || a.method !== b.method || a.text !== b.text || a.line !== b.line) return false;
+      if (a.logOffset !== b.logOffset) {
+        // relay 刚送达一条尚未消费的 prompt 时会从 undefined 写上 logOffset：只要解析器还没越过该偏移且未使用该 seq，就无需整份重放日志
+        const safeOffsetFill = a.logOffset === undefined
+          && typeof b.logOffset === 'number'
+          && parsedOffset !== undefined
+          && b.logOffset >= parsedOffset
+          && !usedKeys?.has(String(a.seq));
+        if (!safeOffsetFill) return false;
+      }
     }
     return true;
   }
@@ -762,7 +787,7 @@ export class LocalStageExecutor implements StageExecutor {
     const appendOnly = Boolean(activeParser) && Boolean(stat) && cache!.engine === engine && String(stat!.ino) === cache!.inode
       && size >= cache!.size && this.readLogRange(path, 0, Math.min(256, cache!.size)) === cache!.headSample
       && this.readLogRange(path, Math.max(0, cache!.size - Math.min(256, cache!.size)), Math.min(256, cache!.size)) === cache!.boundarySample
-      && this.entriesAreAppendOnly(cache!.seenEntries, entries)
+      && this.entriesAreAppendOnly(cache!.seenEntries, entries, cache!.parsedOffset, activeParser!.usedKeys())
       && !(entries.length > (cache!.seenEntries?.length ?? 0) && activeParser!.needsFullReparse(entries));
     const sameArchive = archiveVersion !== undefined && cache?.archiveVersion === archiveVersion && cache.engine === engine;
     const buildFull = (): AttemptReplayCache => {
@@ -804,6 +829,7 @@ export class LocalStageExecutor implements StageExecutor {
       } else if (fullLog) {
         parser.feedLines(fullLog.split('\n'), entries, acked);
       }
+      parser.applyEntries?.(entries, acked);
       const tail = this.replayTailWithTrailing(parser, trailing, entries, acked);
       return {
         engine, archiveVersion, inode: stat ? String(stat.ino) : '-', size,
@@ -900,21 +926,39 @@ export class LocalStageExecutor implements StageExecutor {
       ...(hasOpenWakeup ? { hasOpenWakeup: true } : {}),
     };
   }
-  private processState(pid: number | undefined, identity: string | undefined): ProcessState {
-    if (!pid || !processAlive(pid)) return 'dead';
+  private processState(pid: number | undefined, identity: string | undefined, options: { allowCached?: boolean } = {}): ProcessState {
+    if (!pid || !processAlive(pid)) {
+      if (pid) this.verifiedProcessIdentity.delete(pid);
+      return 'dead';
+    }
+    if (options.allowCached && identity) {
+      const cached = this.verifiedProcessIdentity.get(pid);
+      if (cached && cached.identity === identity && Date.now() - cached.verifiedAt < 2_000) return 'alive';
+    }
     const current = processStartedAt(pid);
-    if (!current) return processAlive(pid) ? 'unknown' : 'dead';
+    if (!current) {
+      this.verifiedProcessIdentity.delete(pid);
+      return processAlive(pid) ? 'unknown' : 'dead';
+    }
     if (!identity) return 'unknown';
-    return current === identity ? 'alive' : 'dead';
+    if (current === identity) {
+      this.verifiedProcessIdentity.set(pid, { identity, verifiedAt: Date.now() });
+      if (this.verifiedProcessIdentity.size > 128) {
+        this.verifiedProcessIdentity.delete(this.verifiedProcessIdentity.keys().next().value!);
+      }
+      return 'alive';
+    }
+    this.verifiedProcessIdentity.delete(pid);
+    return 'dead';
   }
 
-  private processStates(record: LocalRecord, dir: string): { relay: ProcessState; cli: ProcessState } {
-    const relay = this.processState(record.relayPid, record.relayIdentity);
+  private processStates(record: LocalRecord, dir: string, options: { allowCached?: boolean } = {}): { relay: ProcessState; cli: ProcessState } {
+    const relay = this.processState(record.relayPid, record.relayIdentity, options);
     const receipt = readJson<{ pid?: number; pidIdentity?: string; exitedAt?: string; neverSpawned?: boolean }>(join(dir, 'receipts', 'state.json'));
     const cliPid = record.cliPid ?? receipt?.pid;
     const cliIdentity = record.cliIdentity ?? receipt?.pidIdentity;
     const cli: ProcessState = cliPid
-      ? this.processState(cliPid, cliIdentity)
+      ? this.processState(cliPid, cliIdentity, options)
       : receipt?.neverSpawned && receipt?.exitedAt
         ? 'dead'
         : relay === 'alive' ? 'starting' : 'unknown';
@@ -1510,9 +1554,11 @@ export class LocalStageExecutor implements StageExecutor {
       execution.onActivity?.();
       if (initialReplayDone) lastActivityAt = Date.now();
       let newline;
+      let linesProcessed = 0;
       while ((newline = buffer.indexOf('\n')) >= 0) {
         const line = buffer.slice(0, newline); buffer = buffer.slice(newline + 1);
         processedOffset += Buffer.byteLength(`${line}\n`);
+        linesProcessed++;
         const request = record.engine === 'agy' ? agyPermissionRequest(line) : record.engine === 'codex' ? codexServerRequest(line, codexDriver?.fileChanges) : claudeApprovalRequest(line);
         if (request) {
           const unsupportedCodex = record.engine === 'codex' && 'unsupported' in request && request.unsupported;
@@ -1538,82 +1584,6 @@ export class LocalStageExecutor implements StageExecutor {
         if (endedRequests && inbox.cancelRequests(endedRequests, endedRequests.reason)) this.sessionCache.delete(stage.id);
         agyDriver?.line(line);
         codexDriver?.line(line);
-        if (codexDriver) {
-          const state = readCodexState(this.dir(stage));
-          const latest = this.record(stage);
-          if (latest && ((state.threadId && latest.sessionId !== state.threadId)
-            || (state.model && (latest.runtimeModel !== state.model || latest.runtimeModelSource !== 'codex'))
-            || latest.runtimeEffort !== state.effort)) {
-            const next: LocalRecord = {
-              ...latest,
-              ...(state.threadId ? { sessionId: state.threadId } : {}),
-              ...(state.model ? { runtimeModel: state.model, runtimeModelSource: 'codex' as const } : {}),
-            };
-            if (state.effort) next.runtimeEffort = state.effort;
-            else delete next.runtimeEffort;
-            writeJson(join(this.dir(stage), 'local.json'), next);
-          }
-        }
-        if (agyDriver) {
-          const agyState = agyDriver.snapshot();
-          const latest = this.record(stage);
-          if (agyState.modelOptions?.length) {
-            const agyKey = JSON.stringify([agyState.initialModel, agyState.modelOptions]);
-            if (agyKey !== syncedAgyCatalogKey) {
-              syncedAgyCatalogKey = agyKey;
-              this.options.modelCatalog?.recordRuntimeOptions('agy', agyState.modelOptions.map(opt => ({ value: opt.value, label: opt.name ?? opt.value })), agyState.initialModel);
-            }
-          }
-          if (agyState.availableCommands?.length) {
-            const cmdKey = JSON.stringify(agyState.availableCommands);
-            if (cmdKey !== syncedAgyCommandsKey) {
-              syncedAgyCommandsKey = cmdKey;
-              this.options.skillCatalog?.recordRuntimeCommands('agy', agyState.availableCommands);
-            }
-          }
-          if (latest) {
-            const nextOptions = agyState.modelOptions?.length
-              ? agyState.modelOptions.map(opt => ({ value: opt.value, label: opt.name?.trim() || opt.value, source: 'cli' as const }))
-              : undefined;
-            const hasNewError = agyState.modelErrorSeq !== undefined && agyState.modelErrorSeq > (latest.modelSettledSeq ?? -1);
-            const hasNewSettle = agyState.modelSettledSeq !== undefined && agyState.modelSettledSeq > (latest.modelSettledSeq ?? -1);
-            const hasNewEffortError = agyState.effortErrorSeq !== undefined && agyState.effortErrorSeq > (latest.effortSettledSeq ?? -1);
-            const hasNewEffortSettle = agyState.effortSettledSeq !== undefined && agyState.effortSettledSeq > (latest.effortSettledSeq ?? -1);
-            const next: LocalRecord = { ...latest };
-            let dirty = false;
-            if (agyState.sessionId && next.sessionId !== agyState.sessionId) { next.sessionId = agyState.sessionId; dirty = true; }
-            if (agyState.model && (next.runtimeModel !== agyState.model || next.runtimeModelSource !== 'acp')) {
-              next.runtimeModel = agyState.model; next.runtimeModelSource = 'acp'; dirty = true;
-            }
-            if (agyState.effort && next.runtimeEffort !== agyState.effort) {
-              next.runtimeEffort = agyState.effort; dirty = true;
-            }
-            if (nextOptions && JSON.stringify(next.runtimeModelOptions ?? []) !== JSON.stringify(nextOptions)) {
-              next.runtimeModelOptions = nextOptions; dirty = true;
-            }
-            if (hasNewError && agyState.modelError) {
-              next.modelError = agyState.modelError;
-              next.requestedModel = agyState.requestedModel ?? agyState.model ?? next.requestedModel;
-              next.modelSettledSeq = agyState.modelErrorSeq;
-              dirty = true;
-            } else if (hasNewSettle) {
-              delete next.modelError;
-              next.modelSettledSeq = agyState.modelSettledSeq;
-              dirty = true;
-            }
-            if (hasNewEffortError && agyState.effortError) {
-              next.effortError = agyState.effortError;
-              next.requestedEffort = agyState.requestedEffort ?? agyState.effort ?? next.requestedEffort;
-              next.effortSettledSeq = agyState.effortErrorSeq;
-              dirty = true;
-            } else if (hasNewEffortSettle) {
-              delete next.effortError;
-              next.effortSettledSeq = agyState.effortSettledSeq;
-              dirty = true;
-            }
-            if (dirty) writeJson(join(this.dir(stage), 'local.json'), next);
-          }
-        }
         if (record.engine === 'claude-code') {
           const initCmds = claudeInitializeCommands(line);
           if (initCmds?.length) {
@@ -1721,11 +1691,12 @@ export class LocalStageExecutor implements StageExecutor {
             this.options.modelCatalog?.recordRuntimeAlert('codex', String(event.error.message));
           }
         } else if (record.engine === 'agy') {
-          const isFreshLine = processedOffset > (this.record(stage)?.lastResultOffset ?? 0);
           if (event.id !== undefined && !event.method && event.result && Object.hasOwn(event.result, 'stopReason')) {
+            const isFreshLine = processedOffset > (this.record(stage)?.lastResultOffset ?? 0);
             this.options.modelCatalog?.recordRuntimeHealthy('agy');
             if (isFreshLine) void this.options.modelCatalog?.scheduleAgyQuotaRefresh();
           } else if (event.error?.message) {
+            const isFreshLine = processedOffset > (this.record(stage)?.lastResultOffset ?? 0);
             const errText = String(event.error.message);
             this.options.modelCatalog?.recordRuntimeAlert('agy', errText);
             const classified = classifyRuntimeAlert(errText);
@@ -1746,6 +1717,85 @@ export class LocalStageExecutor implements StageExecutor {
           }
         }
       }
+      // 每批读完后统一同步一次驱动状态到 local.json 与目录，避免 300 行突发时每行重读 local.json 与重复序列化模型列表
+      if (linesProcessed > 0) {
+        if (codexDriver) {
+          const state = readCodexState(this.dir(stage));
+          const latest = this.record(stage);
+          if (latest && ((state.threadId && latest.sessionId !== state.threadId)
+            || (state.model && (latest.runtimeModel !== state.model || latest.runtimeModelSource !== 'codex'))
+            || latest.runtimeEffort !== state.effort)) {
+            const next: LocalRecord = {
+              ...latest,
+              ...(state.threadId ? { sessionId: state.threadId } : {}),
+              ...(state.model ? { runtimeModel: state.model, runtimeModelSource: 'codex' as const } : {}),
+            };
+            if (state.effort) next.runtimeEffort = state.effort;
+            else delete next.runtimeEffort;
+            writeJson(join(this.dir(stage), 'local.json'), next);
+          }
+        }
+        if (agyDriver) {
+          const agyState = agyDriver.snapshot();
+          const latest = this.record(stage);
+          if (agyState.modelOptions?.length) {
+            const agyKey = JSON.stringify([agyState.initialModel, agyState.modelOptions]);
+            if (agyKey !== syncedAgyCatalogKey) {
+              syncedAgyCatalogKey = agyKey;
+              this.options.modelCatalog?.recordRuntimeOptions('agy', agyState.modelOptions.map(opt => ({ value: opt.value, label: opt.name ?? opt.value })), agyState.initialModel);
+            }
+          }
+          if (agyState.availableCommands?.length) {
+            const cmdKey = JSON.stringify(agyState.availableCommands);
+            if (cmdKey !== syncedAgyCommandsKey) {
+              syncedAgyCommandsKey = cmdKey;
+              this.options.skillCatalog?.recordRuntimeCommands('agy', agyState.availableCommands);
+            }
+          }
+          if (latest) {
+            const nextOptions = agyState.modelOptions?.length
+              ? agyState.modelOptions.map(opt => ({ value: opt.value, label: opt.name?.trim() || opt.value, source: 'cli' as const }))
+              : undefined;
+            const hasNewError = agyState.modelErrorSeq !== undefined && agyState.modelErrorSeq > (latest.modelSettledSeq ?? -1);
+            const hasNewSettle = agyState.modelSettledSeq !== undefined && agyState.modelSettledSeq > (latest.modelSettledSeq ?? -1);
+            const hasNewEffortError = agyState.effortErrorSeq !== undefined && agyState.effortErrorSeq > (latest.effortSettledSeq ?? -1);
+            const hasNewEffortSettle = agyState.effortSettledSeq !== undefined && agyState.effortSettledSeq > (latest.effortSettledSeq ?? -1);
+            const next: LocalRecord = { ...latest };
+            let dirty = false;
+            if (agyState.sessionId && next.sessionId !== agyState.sessionId) { next.sessionId = agyState.sessionId; dirty = true; }
+            if (agyState.model && (next.runtimeModel !== agyState.model || next.runtimeModelSource !== 'acp')) {
+              next.runtimeModel = agyState.model; next.runtimeModelSource = 'acp'; dirty = true;
+            }
+            if (agyState.effort && next.runtimeEffort !== agyState.effort) {
+              next.runtimeEffort = agyState.effort; dirty = true;
+            }
+            if (nextOptions && JSON.stringify(next.runtimeModelOptions ?? []) !== JSON.stringify(nextOptions)) {
+              next.runtimeModelOptions = nextOptions; dirty = true;
+            }
+            if (hasNewError && agyState.modelError) {
+              next.modelError = agyState.modelError;
+              next.requestedModel = agyState.requestedModel ?? agyState.model ?? next.requestedModel;
+              next.modelSettledSeq = agyState.modelErrorSeq;
+              dirty = true;
+            } else if (hasNewSettle) {
+              delete next.modelError;
+              next.modelSettledSeq = agyState.modelSettledSeq;
+              dirty = true;
+            }
+            if (hasNewEffortError && agyState.effortError) {
+              next.effortError = agyState.effortError;
+              next.requestedEffort = agyState.requestedEffort ?? agyState.effort ?? next.requestedEffort;
+              next.effortSettledSeq = agyState.effortErrorSeq;
+              dirty = true;
+            } else if (hasNewEffortSettle) {
+              delete next.effortError;
+              next.effortSettledSeq = agyState.effortSettledSeq;
+              dirty = true;
+            }
+            if (dirty) writeJson(join(this.dir(stage), 'local.json'), next);
+          }
+        }
+      }
       this.notifySessionChange(stage.id);
     };
     try {
@@ -1760,10 +1810,10 @@ export class LocalStageExecutor implements StageExecutor {
         await readOutput();
         if (!initialReplayDone) {
           initialReplayDone = true;
-          lastInboxCount = inbox.entries().length;
+          lastInboxCount = inbox.countEntries();
           lastAcked = inbox.acked();
         } else {
-          const curInboxCount = inbox.entries().length;
+          const curInboxCount = inbox.countEntries();
           const curAcked = inbox.acked();
           let inboxChanged = false;
           if (curInboxCount !== lastInboxCount) {
@@ -1880,7 +1930,7 @@ export class LocalStageExecutor implements StageExecutor {
           }
           return { output: view.rounds.at(-1)?.conclusion ?? '', needsAttention: exitReason };
         }
-        const processes = this.processStates(record, this.dir(stage));
+        const processes = this.processStates(record, this.dir(stage), { allowCached: true });
         const receiptPath = join(this.dir(stage), 'receipts', 'state.json');
         // When relay or CLI is mid-exit (e.g. exiting between kill(0) and ps, or
         // relay finishing cli.on('close') before publishing state.json), wait for
@@ -2036,7 +2086,7 @@ export class LocalStageExecutor implements StageExecutor {
 
     const now = Date.now();
     const cached = this.changeStatusCache.get(stage.id);
-    const ttlMs = mounted ? (record.appliedTree ? 3_000 : 2_000) : 10_000;
+    const ttlMs = mounted ? 10_000 : 60_000;
     if (cached && cached.key === versionKey && now - cached.checkedAt < ttlMs) {
       // 刷新 LRU 顺序，避免热点会话被提前驱逐
       this.changeStatusCache.delete(stage.id);
@@ -2100,7 +2150,12 @@ export class LocalStageExecutor implements StageExecutor {
     };
   }
 
-  private readAgyTranscriptTail(sessionId?: string): string | undefined {
+  private readAgyTranscriptEntry(sessionId?: string): {
+    version: string;
+    text: string;
+    turnMetrics?: AgyTranscriptTurnMetrics[];
+    contextUsage?: SessionContextUsage | null;
+  } | undefined {
     if (!sessionId) return undefined;
     const filePath = agyTranscriptPath(this.agyHome(), sessionId);
     const version = fileVersion(filePath);
@@ -2109,16 +2164,81 @@ export class LocalStageExecutor implements StageExecutor {
     if (cached?.version === version) {
       this.agyTranscriptTailCache.delete(filePath);
       this.agyTranscriptTailCache.set(filePath, cached);
-      return cached.text;
+      return cached;
     }
     const loaded = readBoundedTranscriptTailSync(filePath);
     if (!loaded) return undefined;
+    const entry: { version: string; text: string; turnMetrics?: AgyTranscriptTurnMetrics[]; contextUsage?: SessionContextUsage | null } = {
+      version: loaded.version,
+      text: loaded.text,
+    };
     this.agyTranscriptTailCache.delete(filePath);
-    this.agyTranscriptTailCache.set(filePath, loaded);
+    this.agyTranscriptTailCache.set(filePath, entry);
     if (this.agyTranscriptTailCache.size > 40) {
       this.agyTranscriptTailCache.delete(this.agyTranscriptTailCache.keys().next().value!);
     }
-    return loaded.text;
+    return entry;
+  }
+
+  private readAgyTranscriptTurnMetrics(sessionId?: string): { text?: string; turnMetrics: AgyTranscriptTurnMetrics[] } {
+    const entry = this.readAgyTranscriptEntry(sessionId);
+    if (!entry) return { turnMetrics: [] };
+    if (entry.turnMetrics === undefined) {
+      entry.turnMetrics = parseAgyTranscriptTurnMetrics(entry.text);
+    }
+    return { text: entry.text, turnMetrics: entry.turnMetrics };
+  }
+
+  private readAgyTranscriptContextUsage(sessionId?: string): SessionContextUsage | undefined {
+    const entry = this.readAgyTranscriptEntry(sessionId);
+    if (!entry) return undefined;
+    if (entry.contextUsage === undefined) {
+      entry.contextUsage = parseAgyTranscriptContextUsage(entry.text) ?? null;
+    }
+    return entry.contextUsage ?? undefined;
+  }
+
+  private cachedSystemEvents(
+    dir: string,
+    engine: string,
+    logPath: string,
+    attemptEntries: InboxEntry[],
+    attemptAcked: number,
+    rounds: SessionRound[],
+    attemptEnded: boolean,
+  ): SessionSystemEvent[] {
+    const cmdEntries = attemptEntries.filter(e => e.kind === 'command');
+    if (!cmdEntries.length) return [];
+    const maxCmdSeq = cmdEntries.reduce((max, e) => Math.max(max, e.seq), 0);
+    const priorRoundsSig = rounds.flatMap(round => {
+      const maxSeq = round.inputs.reduce((m, i) => Math.max(m, i.seq), 0);
+      return maxSeq > 0 && maxSeq < maxCmdSeq ? [[round.number, maxSeq]] : [];
+    });
+    const priorPromptsSig = attemptEntries
+      .filter(e => e.kind !== 'command' && e.seq < maxCmdSeq && (e.kind === 'prompt' || !e.kind || e.method === 'session/prompt'))
+      .map(e => [e.seq, e.logOffset]);
+    const sig = JSON.stringify([
+      engine,
+      attemptEnded,
+      cmdEntries.map(e => [e.seq, e.commandName, e.text, e.logOffset]),
+      priorRoundsSig,
+      priorPromptsSig,
+    ]);
+    const logVersion = fileVersion(logPath) ?? fileVersion(`${logPath}.gz`);
+    const cached = this.systemEventsCache.get(dir);
+    if (cached && cached.sig === sig && (cached.settled || cached.logVersion === logVersion)) {
+      this.systemEventsCache.delete(dir);
+      this.systemEventsCache.set(dir, cached);
+      return cached.events;
+    }
+    const rawLog = readAttemptLog(logPath);
+    const { events, settled } = buildSessionSystemEventsState(engine, rawLog, attemptEntries, attemptAcked, rounds, attemptEnded);
+    this.systemEventsCache.delete(dir);
+    this.systemEventsCache.set(dir, { sig, logVersion, settled, events });
+    if (this.systemEventsCache.size > 100) {
+      this.systemEventsCache.delete(this.systemEventsCache.keys().next().value!);
+    }
+    return events;
   }
 
   private hasOpenAgyWakeup(stage: StageTask, record: LocalRecord): boolean {
@@ -2174,6 +2294,7 @@ export class LocalStageExecutor implements StageExecutor {
     let pendingInputs: SessionInput[] = [];
     let contextUsage: SessionContextUsage | undefined;
     let currentRolloutPath: string | undefined;
+    let latestAttemptEntries: InboxEntry[] | undefined;
     for (const item of chain) {
       const attemptInbox = new AttemptInbox(item.dir);
       const attemptAcked = attemptInbox.acked();
@@ -2183,10 +2304,10 @@ export class LocalStageExecutor implements StageExecutor {
         delivered: entry.seq <= attemptAcked,
         ...(attemptOffsets[entry.seq] !== undefined ? { logOffset: attemptOffsets[entry.seq] } : {}),
       }));
+      if (item === latestChainItem) latestAttemptEntries = attemptEntries;
       const path = stageLogPath(this.options.dataDir, stage.id, item.attempt);
       const rolloutPath = item.record.engine === 'codex' ? this.codexRolloutPath(item.record) : undefined;
       if (item === latestChainItem) currentRolloutPath = rolloutPath;
-      const rawLog = attemptEntries.some(e => e.kind === 'command') ? readAttemptLog(path) : '';
       const isParkedCurrent = item.attempt === stage.attempts && this.isParkedRecord(stage, item.record);
       const attemptEnded = item.attempt < stage.attempts || isParkedCurrent || stage.status === 'needs_attention' || stage.status === 'failed' || stage.status === 'completed';
       const replay = this.replayAttempt(item, stage, attemptEntries, attemptAcked, rolloutPath, attemptEnded);
@@ -2202,8 +2323,9 @@ export class LocalStageExecutor implements StageExecutor {
       const itemAgySessionId = item.record.engine === 'agy'
         ? (item.record.sessionId ?? (item === latestChainItem ? agyState?.sessionId : this.agyState(item.dir)?.sessionId))
         : undefined;
-      const itemAgyTranscript = item.record.engine === 'agy' ? this.readAgyTranscriptTail(itemAgySessionId) : undefined;
-      const agyTurnMetrics: AgyTranscriptTurnMetrics[] = itemAgyTranscript ? parseAgyTranscriptTurnMetrics(itemAgyTranscript) : [];
+      const agyTranscriptData = item.record.engine === 'agy' ? this.readAgyTranscriptTurnMetrics(itemAgySessionId) : { turnMetrics: [] };
+      const itemAgyTranscript = agyTranscriptData.text;
+      const agyTurnMetrics: AgyTranscriptTurnMetrics[] = agyTranscriptData.turnMetrics;
       let agyMetricsCursor = 0;
       const matchAgyTurnMetrics = (roundStartMs: number, nextRoundStartMs: number): AgyTranscriptTurnMetrics | undefined => {
         if (!agyTurnMetrics.length || !Number.isFinite(roundStartMs)) return undefined;
@@ -2309,7 +2431,7 @@ export class LocalStageExecutor implements StageExecutor {
       }
       if (attemptEntries.some(e => e.kind === 'command')) {
         // 旧尝试或已中断的当前尝试不会再执行排队的命令
-        const events = buildSessionSystemEvents(item.record.engine, rawLog, attemptEntries, attemptAcked, replay.rounds, attemptEnded)
+        const events = this.cachedSystemEvents(item.dir, item.record.engine, path, attemptEntries, attemptAcked, replay.rounds, attemptEnded)
           .map(ev => ({ ...ev, id: `a${item.attempt}-${ev.id}`, afterRound: ev.afterRound + roundBase }));
         orderedSystemEvents.push(...events);
       }
@@ -2333,15 +2455,16 @@ export class LocalStageExecutor implements StageExecutor {
         contextUsage = mergeSessionContextUsage(contextUsage, agyState.contextUsage);
       }
       if (!contextUsage) {
-        const transcript = this.readAgyTranscriptTail(record.sessionId ?? agyState?.sessionId);
-        if (transcript) {
-          contextUsage = mergeSessionContextUsage(contextUsage, parseAgyTranscriptContextUsage(transcript));
+        const transcriptUsage = this.readAgyTranscriptContextUsage(record.sessionId ?? agyState?.sessionId);
+        if (transcriptUsage) {
+          contextUsage = mergeSessionContextUsage(contextUsage, transcriptUsage);
         }
       }
     }
     const rounds = orderedRounds.map((round, index) => ({ ...round, number: index + 1 }));
+    const currentEntries = latestAttemptEntries ?? inbox.entries();
     const pendingWakeup = record ? readJson<PendingWakeupPayload>(join(record.controlDir, 'pending-wakeup.json')) : undefined;
-    const hasAgyInboxPrompt = record?.engine === 'agy' && inbox.entries().some(entry => entry.method === 'session/prompt');
+    const hasAgyInboxPrompt = record?.engine === 'agy' && currentEntries.some(entry => entry.method === 'session/prompt');
     if (stage.status !== 'completed' && record?.engine === 'agy' && agyState?.wakeupPromptText && !hasAgyInboxPrompt) {
       if (agyState.wakeupPromptKind === 'command') {
         const running = stage.status === 'claimed' || stage.status === 'ready';
@@ -2386,7 +2509,7 @@ export class LocalStageExecutor implements StageExecutor {
         }];
       }
     } else if (stage.status !== 'completed' && record?.engine === 'codex' && record.resumedFrom !== undefined && !pendingInputs.length
-      && !inbox.entries().some(entry => entry.kind === 'prompt')) {
+      && !currentEntries.some(entry => entry.kind === 'prompt')) {
       // 接回来的 Codex（休眠唤醒或交接）：第一条输入要等 thread/resume 成功后才发，先存在 prompt.json；
       // 还没发出时显示为未送达，接回失败时用户仍看得到这条消息，可以重发
       const prompt = readCodexPrompt(record.controlDir);
@@ -2420,7 +2543,7 @@ export class LocalStageExecutor implements StageExecutor {
               : pendingInputs.length
                 ? 'running'
                 : last?.state ?? 'running';
-    const approvals = this.approvals(inbox);
+    const approvals = this.approvals(inbox, currentEntries);
     const waitingSince = approvals.find(approval => approval.status === 'pending')?.at ?? (record && this.ledger(record.controlDir)?.rounds.at(-1)?.at) ?? record?.lastTurnEndedAt;
     const lastActivityAt = state === 'running' && stage.status === 'claimed' && record
       ? computeRunningLastActivityAt({
@@ -2431,7 +2554,7 @@ export class LocalStageExecutor implements StageExecutor {
           codexRolloutPath: record.engine === 'codex' ? currentRolloutPath : undefined,
           startedAt: record.startedAt,
           lastTurnEndedAt: record.lastTurnEndedAt,
-          inboxEntries: inbox.entries(),
+          inboxEntries: currentEntries,
           lastRoundInputs: last?.inputs,
         })
       : undefined;
@@ -2490,7 +2613,7 @@ export class LocalStageExecutor implements StageExecutor {
         permissionMode: coerceStoredPermissionMode(record ? record.permissionMode ?? agyState?.permissionMode ?? initialPermissionMode : initialPermissionMode),
         ...(() => {
         const engine = record?.engine ?? 'claude-code';
-        const latestModelEntry = inbox.entries().filter(entry => entry.kind === 'model').at(-1);
+        const latestModelEntry = currentEntries.filter(entry => entry.kind === 'model').at(-1);
         const settledSeq = engine === 'agy'
           ? Math.max(record?.modelSettledSeq ?? -1, agyState?.modelSettledSeq ?? -1)
           : (record?.modelSettledSeq ?? -1);
@@ -2518,7 +2641,7 @@ export class LocalStageExecutor implements StageExecutor {
           : inFlightPending;
 
         // 思考强度（按当前有效模型动态计算支持档位与默认档）
-        const latestEffortEntry = inbox.entries().filter(entry => entry.kind === 'effort').at(-1);
+        const latestEffortEntry = currentEntries.filter(entry => entry.kind === 'effort').at(-1);
         const effortSettledSeq = engine === 'agy'
           ? Math.max(record?.effortSettledSeq ?? -1, agyState?.effortSettledSeq ?? -1)
           : (record?.effortSettledSeq ?? -1);
@@ -2567,7 +2690,7 @@ export class LocalStageExecutor implements StageExecutor {
       })(),
       ...(waitingSince ? { waitingSince } : {}),
       ...(lastActivityAt ? { lastActivityAt } : {}),
-      canAccept: (stage.status === 'claimed' || parked) && state === 'review' && !record?.acceptedAt && !pendingInputs.length && !inbox.approvals().some(item => item.status === 'pending'),
+      canAccept: (stage.status === 'claimed' || parked) && state === 'review' && !record?.acceptedAt && !pendingInputs.length && !approvals.some(item => item.status === 'pending'),
       resume,
       ...(restart ? { restart } : {}),
       approvals },
@@ -2868,15 +2991,31 @@ export class LocalStageExecutor implements StageExecutor {
       const codexPath = record.engine === 'codex' ? this.codexRolloutPath(record, preferred) : undefined;
       const path = record.engine === 'agy' ? agyTranscriptPath(this.agyHome(), record.sessionId) : record.engine === 'codex' ? codexPath : claudeSessionPath(this.claudeHome(), record.sessionId);
       if (!path) continue;
-      let log: string;
-      try { log = readFileSync(path, 'utf8'); } catch { continue; }
-      const agyRange = { after: record.handedOffAt, before: next?.startedAt, afterStep: record.handoffTranscriptStep, throughStep: next?.resumedTranscriptStep };
-      const parsed = record.engine === 'agy' ? parseAgyTranscriptRounds(log, agyRange)
-        : record.engine === 'codex' ? parseCodexRolloutRounds(log, record.handedOffAt, nextCodexState?.acquiredAt ?? next?.startedAt) : parseClaudeProjectRounds(log, record.sessionId, record.handedOffAt, next?.startedAt);
-      const terminalUsage = record.engine === 'agy' ? parseAgyTranscriptContextUsage(log, agyRange)
-        : record.engine === 'codex' ? parseCodexRolloutContextUsage(log, record.handedOffAt, nextCodexState?.acquiredAt ?? next?.startedAt) : parseClaudeProjectContextUsage(log, record.sessionId, record.handedOffAt, next?.startedAt);
-      contextUsage = mergeSessionContextUsage(contextUsage, terminalUsage);
-      for (const round of parsed) {
+      const version = fileVersion(path);
+      if (!version) continue;
+      const cacheKey = `${record.controlDir}:${path}`;
+      const sig = `${version}|${record.handedOffAt}|${next?.startedAt ?? ''}|${record.handoffTranscriptStep ?? ''}|${next?.resumedTranscriptStep ?? ''}|${nextCodexState?.acquiredAt ?? ''}`;
+      let cached = this.terminalDataCache.get(cacheKey);
+      if (!cached || cached.sig !== sig) {
+        let log: string;
+        try { log = readFileSync(path, 'utf8'); } catch { continue; }
+        const agyRange = { after: record.handedOffAt, before: next?.startedAt, afterStep: record.handoffTranscriptStep, throughStep: next?.resumedTranscriptStep };
+        const parsed = record.engine === 'agy' ? parseAgyTranscriptRounds(log, agyRange)
+          : record.engine === 'codex' ? parseCodexRolloutRounds(log, record.handedOffAt, nextCodexState?.acquiredAt ?? next?.startedAt) : parseClaudeProjectRounds(log, record.sessionId, record.handedOffAt, next?.startedAt);
+        const terminalUsage = record.engine === 'agy' ? parseAgyTranscriptContextUsage(log, agyRange)
+          : record.engine === 'codex' ? parseCodexRolloutContextUsage(log, record.handedOffAt, nextCodexState?.acquiredAt ?? next?.startedAt) : parseClaudeProjectContextUsage(log, record.sessionId, record.handedOffAt, next?.startedAt);
+        cached = { sig, rounds: parsed, ...(terminalUsage ? { contextUsage: terminalUsage } : {}) };
+        this.terminalDataCache.delete(cacheKey);
+        this.terminalDataCache.set(cacheKey, cached);
+        if (this.terminalDataCache.size > 50) {
+          this.terminalDataCache.delete(this.terminalDataCache.keys().next().value!);
+        }
+      } else {
+        this.terminalDataCache.delete(cacheKey);
+        this.terminalDataCache.set(cacheKey, cached);
+      }
+      contextUsage = mergeSessionContextUsage(contextUsage, cached.contextUsage);
+      for (const round of cached.rounds) {
         const input = round.inputs[0];
         const key = record.engine === 'agy' || record.engine === 'codex' ? `${record.sessionId}:${input?.seq}` : `${input?.at ?? ''}\n${input?.text ?? ''}`;
         if (seen.has(key)) continue;
@@ -3734,8 +3873,8 @@ export class LocalStageExecutor implements StageExecutor {
     this.changeStatusCache.delete(stage.id);
   }
 
-  private approvals(inbox: AttemptInbox): ApprovalView[] {
-    return inbox.approvals().map(request => {
+  private approvals(inbox: AttemptInbox, preloadedEntries?: readonly InboxEntry[]): ApprovalView[] {
+    return inbox.approvals(preloadedEntries).map(request => {
       const questions = questionsOf(request);
       return { id: request.id, tool: request.tool, detail: approvalDetail(request), at: request.at,
         ...(request.method === 'item/permissions/requestApproval' ? { scope: 'turn' as const } : {}),

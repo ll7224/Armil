@@ -122,6 +122,33 @@ export class ComposerAttachments {
     this.onChange(scope);
   }
 
+  /** 乐观发送时暂存并清空输入框附件，但不立即释放 previewUrl；发送成功后调用 release，失败时调用 restore */
+  take(scope: string): ComposerAttachment[] {
+    const taken = [...this.list(scope)];
+    if (!taken.length) return [];
+    this.lists.delete(scope);
+    this.onChange(scope);
+    return taken;
+  }
+
+  /** 释放由 take() 暂存的本地预览 URL */
+  release(items: readonly ComposerAttachment[]): void {
+    for (const item of items) if (item.previewUrl) this.previews.revoke(item.previewUrl);
+  }
+
+  /** 乐观发送失败时把暂存附件还原回输入框；若期间已添加新附件则合并在最前并遵守上限 */
+  restore(scope: string, items: readonly ComposerAttachment[]): void {
+    if (!items.length) return;
+    const current = this.list(scope);
+    const merged = [...items, ...current];
+    const kept = merged.slice(0, MAX_ATTACHMENTS_PER_MESSAGE);
+    for (const dropped of merged.slice(MAX_ATTACHMENTS_PER_MESSAGE)) {
+      if (dropped.previewUrl) this.previews.revoke(dropped.previewUrl);
+    }
+    this.lists.set(scope, kept);
+    this.onChange(scope);
+  }
+
   /** 发送成功后清空；释放本地预览 */
   clear(scope: string): void {
     for (const item of this.list(scope)) if (item.previewUrl) this.previews.revoke(item.previewUrl);

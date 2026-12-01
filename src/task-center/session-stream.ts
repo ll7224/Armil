@@ -41,9 +41,20 @@ export interface StreamRoundBaseline {
   steps: Map<string, { meta: string; text?: string; output?: string }>;
 }
 
+/** 步骤 input 对象（只读替换，不原地修改）的序列化缓存：避免 500+ 步骤长轮次每 50ms 反复 stringify 同一份参数 */
+const stepInputJsonCache = new WeakMap<Record<string, unknown>, string>();
+
+function cachedInputJson(input: Record<string, unknown> | undefined): string {
+  if (!input) return '';
+  const hit = stepInputJsonCache.get(input);
+  if (hit !== undefined) return hit;
+  const serialized = JSON.stringify(input);
+  stepInputJsonCache.set(input, serialized);
+  return serialized;
+}
+
 function stepMeta(step: SessionStep): string {
-  const { text: _text, output: _output, ...meta } = step;
-  return JSON.stringify(meta);
+  return `${step.id}\0${step.kind}\0${step.name}\0${step.status ?? ''}\0${cachedInputJson(step.input)}`;
 }
 
 function roundMeta(round: SessionRound): string {

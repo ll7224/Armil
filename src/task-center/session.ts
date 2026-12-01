@@ -925,7 +925,7 @@ const COMMAND_SUMMARIES: Record<string, { running: string; ok: string; failed: s
 };
 
 /** 从控制命令 inbox 条目与日志回执构建紧凑的系统事件条（不参与按轮状态行与介入统计） */
-export function buildSessionSystemEvents(
+export function buildSessionSystemEventsState(
   engine: string,
   log: string,
   entries: readonly InboxEntry[],
@@ -933,9 +933,9 @@ export function buildSessionSystemEvents(
   rounds: readonly SessionRound[],
   /** 这次尝试已结束：仍未得到结果的命令不会再完成，标为失败而不是一直「正在…」 */
   ended = false,
-): SessionSystemEvent[] {
+): { events: SessionSystemEvent[]; settled: boolean } {
   const cmdEntries = entries.filter(entry => entry.kind === 'command').sort((a, b) => a.seq - b.seq);
-  if (!cmdEntries.length) return [];
+  if (!cmdEntries.length) return { events: [], settled: true };
   const promptEntriesList = entries.filter(entry => entry.kind === 'prompt' || !entry.kind);
   const rpcResults = new Map<number, { ok: boolean; detail?: string }>();
   const agyCmdTexts = new Map<number, string>();
@@ -1124,7 +1124,10 @@ export function buildSessionSystemEvents(
   }
 
   let compactSeen = 0;
-  return cmdEntries.map(entry => {
+  let allSettled = ended;
+  let eachSettled = true;
+  const maxRoundInputSeq = rounds.reduce((max, round) => round.inputs.reduce((m, i) => Math.max(m, i.seq), max), 0);
+  const events = cmdEntries.map(entry => {
     const command = (entry.commandName || entry.text?.replace(/^\//, '').split(/\s+/)[0] || 'command').toLowerCase();
     const copy = COMMAND_SUMMARIES[command] ?? { running: `正在执行 /${command}…`, ok: `已执行 /${command}`, failed: `/${command} 执行失败` };
     const afterRound = rounds.reduce((acc, round) => {
@@ -1134,38 +1137,48 @@ export function buildSessionSystemEvents(
 
     let status: SessionSystemEvent['status'] = 'running';
     let detail: string | undefined;
+    let entrySettled = ended;
 
     if (engine === 'codex') {
       const rpc = rpcResults.get(entry.seq);
       if (rpc && !rpc.ok) {
         status = 'failed';
         detail = rpc.detail;
+        entrySettled = true;
       } else if (command === 'compact') {
         compactSeen++;
         if (codexCompactedCount >= compactSeen || rpc?.ok) status = 'ok';
+        if (rpc?.ok || (codexCompactedCount >= compactSeen && maxRoundInputSeq > entry.seq)) entrySettled = true;
       } else if (rpc?.ok) {
         status = 'ok';
+        entrySettled = true;
       }
     } else if (engine === 'agy') {
       const rpc = rpcResults.get(entry.seq);
       if (rpc) {
         status = rpc.ok ? 'ok' : 'failed';
         detail = rpc.detail ?? (agyCmdTexts.get(entry.seq)?.trim() || undefined);
+        entrySettled = true;
       }
     } else {
       const res = claudeCmdResults.get(entry.seq);
       if (res) {
         status = res.ok ? 'ok' : 'failed';
         detail = res.detail;
+        entrySettled = true;
       } else if (claudeCmdCompacted.has(entry.seq)) {
         status = 'ok';
+        // compact_boundary 到达时 result 可能还在路上：只有后续轮次已经开始时才视为最终落定
+        if (maxRoundInputSeq > entry.seq) entrySettled = true;
       }
     }
 
     if (ended && status === 'running') {
       status = 'failed';
       detail = '会话在命令完成前已结束';
+      entrySettled = true;
     }
+    if (!entrySettled) eachSettled = false;
 
     return {
       id: `cmd-${entry.seq}`,
@@ -1178,6 +1191,19 @@ export function buildSessionSystemEvents(
       ...(detail ? { detail: detail.slice(0, 2000) } : {}),
     };
   });
+  allSettled = ended || eachSettled;
+  return { events, settled: allSettled };
+}
+
+export function buildSessionSystemEvents(
+  engine: string,
+  log: string,
+  entries: readonly InboxEntry[],
+  acked: number,
+  rounds: readonly SessionRound[],
+  ended = false,
+): SessionSystemEvent[] {
+  return buildSessionSystemEventsState(engine, log, entries, acked, rounds, ended).events;
 }
 
 interface ClaudeProjectEvent {
