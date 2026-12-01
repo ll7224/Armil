@@ -13,6 +13,7 @@ import { STAGE_LABELS } from '../board.js';
 import { actorOf } from '../timeline.js';
 import type { BoardItem, StageActivity, StageApproval, StageTask } from '../types.js';
 import { esc } from './dom.js';
+import { questionCardHtml, type QuestionDraft } from './question-card.js';
 
 /** 可以旁观的阶段：由 Agent（不是核心）执行过的最近一个；没有时 undefined */
 export function watchableStage(stages: StageTask[]): StageTask | undefined {
@@ -50,6 +51,7 @@ export function watchLogHtml(activity: StageActivity | undefined, error?: string
 
 /** 回答过的审批怎么说：谁允许 / 拒绝；core 表示没人接管或交还时按白名单拒绝 */
 function approvalVerdict(approval: StageApproval): string {
+  if (approval.status === 'cancelled') return '已作废';
   if (approval.by === 'core') return '按白名单拒绝';
   return approval.status === 'allowed' ? (approval.scope === 'turn' ? '你允许了本轮' : '你允许了这一次') : '你拒绝了';
 }
@@ -57,12 +59,20 @@ function approvalVerdict(approval: StageApproval): string {
 /**
  * 等你批准的工具调用（PC-07 第三片）：只在你接管时出现，是这个视图里唯一的红色。
  * 允许只放行这一次，网络与凭证仍在容器与核心代理的边界之内。单独导出：刷新时只换这一块。
+ * Codex 的结构化提问（requestUserInput）按表单作答（与驾驶舱共用 question-card.ts），不用审批的红色。
+ * @param drafts 重画前读出的提问草稿（请求 id → 题 id），保留正在填写的回答
  */
-export function watchApprovalsHtml(activity: StageActivity | undefined, control: WatchControlState = {}): string {
+export function watchApprovalsHtml(activity: StageActivity | undefined, control: WatchControlState = {}, drafts: ReadonlyMap<string, ReadonlyMap<string, QuestionDraft>> = new Map()): string {
   if (!activity?.takeover.by) return '';
   const pending = (activity.approvals ?? []).filter(approval => approval.status === 'pending');
   const busy = control.busy ? ' disabled' : '';
-  return pending.map(approval => `<section class="watch-approval" aria-label="等你批准">
+  return pending.map(approval => approval.questions?.length
+    ? questionCardHtml(approval, activityWho(activity), drafts.get(approval.id) ?? new Map(), {
+        disabledAttr: busy,
+        submitAttrs: `${watchAttempt(activity)} data-watch-approve="${esc(approval.id)}"`,
+        skipAttrs: `${watchAttempt(activity)} data-watch-deny="${esc(approval.id)}"`,
+      })
+    : `<section class="watch-approval" aria-label="等你批准">
     <p class="watch-approval-title">${esc(activityWho(activity))} 想用 ${esc(approval.tool)}</p>
     <code>${esc(approval.detail)}</code>
     <div class="plate-actions"><button type="button" class="btn-grease" ${watchAttempt(activity)} data-watch-approve="${esc(approval.id)}"${busy}>${approval.scope === 'turn' ? '允许本轮权限' : '允许这一次'}</button><button type="button" class="btn-ghost" ${watchAttempt(activity)} data-watch-deny="${esc(approval.id)}"${busy}>拒绝</button></div>

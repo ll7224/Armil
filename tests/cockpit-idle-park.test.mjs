@@ -1,0 +1,194 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
+import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join, resolve } from 'node:path';
+import { processAlive } from '../src/core/process-identity.ts';
+import { parseTaskCenterConfig } from '../src/task-center/config.ts';
+import { openDatabase } from '../src/task-center/db.ts';
+import { TaskStore } from '../src/task-center/store.ts';
+import { AgentRegistry } from '../src/task-center/agents.ts';
+import { TaskScheduler } from '../src/task-center/scheduler.ts';
+import { LocalStageExecutor } from '../src/task-center/local-executor.ts';
+import { AdminTokenStore } from '../src/task-center/auth.ts';
+import { UsageLedger } from '../src/task-center/usage-ledger.ts';
+import { createTaskCenterServer } from '../src/task-center/http.ts';
+
+const git = (cwd, ...args) => execFileSync('git', ['-C', cwd, ...args], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }).trim();
+async function until(check, timeout = 15_000) {
+  const deadline = Date.now() + timeout;
+  for (;;) {
+    const value = await check();
+    if (value) return value;
+    if (Date.now() > deadline) throw new Error('Timed out waiting for idle park state');
+    await new Promise(resolve => setTimeout(resolve, 25));
+  }
+}
+
+/**
+ * 隔离的核心 + HTTP：Claude 用 cockpit-cli 假 CLI，Codex 用 codex-app-server 假 app-server，空闲时限压到几百毫秒。
+ * @param engine 'claude-code' | 'codex'
+ */
+async function harness(t, engine, { idleTimeoutMs = 400, executor = {} } = {}) {
+  const root = mkdtempSync(join(tmpdir(), `cockpit-idle-${engine}-`));
+  const source = join(root, 'source'); mkdirSync(source);
+  git(source, 'init'); git(source, 'config', 'user.email', 'probe@example.invalid'); git(source, 'config', 'user.name', 'Idle probe');
+  writeFileSync(join(source, 'README.md'), 'original\n'); git(source, 'add', '.'); git(source, 'commit', '-m', 'fixture');
+  const home = join(root, 'home'); const codexHome = join(home, '.codex'); mkdirSync(codexHome, { recursive: true });
+  const agent = engine === 'codex'
+    ? { id: 'agent', role: 'Codex', capabilities: ['develop'], engine: 'codex', provider: 'openai', model: 'default', projects: ['p'] }
+    : { id: 'agent', role: 'Claude', capabilities: ['develop'], engine: 'claude-code', provider: 'anthropic', model: 'default', projects: ['p'] };
+  const config = parseTaskCenterConfig({ executor: 'local', dataDir: join(root, 'data'), projects: [{ id: 'p', name: 'P', workspaceDir: source, maxConcurrency: 1 }], agents: [agent] }, root);
+  const { db } = openDatabase(join(root, 'core.db')); const store = new TaskStore(db);
+  const local = new LocalStageExecutor({
+    dataDir: config.dataDir, worktreeDir: join(root, 'worktrees'), idleTimeoutMs,
+    command: [process.execPath, resolve('tests/fixtures/cockpit-cli.cjs')],
+    codexCommand: [process.execPath, resolve('tests/fixtures/codex-app-server.cjs')],
+    env: { HOME: home, CODEX_HOME: codexHome, CLAUDE_CONFIG_DIR: join(root, 'claude-home') },
+    ...executor,
+  });
+  const scheduler = new TaskScheduler(store, local, config.projects, { owner: 'idle-core', agents: new AgentRegistry(config.agents, config.projects, [], {}, true), leaseMs: 30_000, pollIntervalMs: 20, globalConcurrency: 1 });
+  const item = store.createWorkItem({ projectId: 'p', template: 'session', title: '空闲休眠', goal: '完成第一轮', requestedAgents: { develop: 'agent' } });
+  const stageId = store.listStageTasks(item.id)[0].id;
+  const token = new AdminTokenStore(db).issue();
+  const server = createTaskCenterServer({ store, tokens: new AdminTokenStore(db), projects: config.projects, ledger: new UsageLedger(db), controls: scheduler,
+    liveInput: local, cockpit: { executor: local, projectId: 'p', agents: config.agents } });
+  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+  t.after(async () => {
+    await scheduler.stop();
+    const stage = store.getStageTask(stageId);
+    if (stage) await local.ensureStopped(stage).catch(() => {});
+    server.closeAllConnections(); await new Promise(resolve => server.close(resolve));
+    db.close(); rmSync(root, { recursive: true, force: true, maxRetries: 3 });
+  });
+  const api = async (path, body) => {
+    const response = await fetch(`http://127.0.0.1:${server.address().port}/api/v1${path}`, { method: 'POST',
+      headers: { authorization: `Bearer ${token}`, 'content-type': 'application/json' }, body: JSON.stringify(body) });
+    return { status: response.status, body: await response.json() };
+  };
+  const stage = () => store.getStageTask(stageId);
+  const receipt = attempt => JSON.parse(readFileSync(join(config.dataDir, 'control', `${stageId}-a${attempt}`, 'receipts', 'state.json'), 'utf8'));
+  const inboxMethods = attempt => { const dir = join(config.dataDir, 'control', `${stageId}-a${attempt}`, 'inbox'); return readdirSync(dir).filter(name => /^\d+\.json$/.test(name)).map(name => JSON.parse(readFileSync(join(dir, name), 'utf8'))); };
+  return { store, local, scheduler, stageId, item, inboxMethods, codexHome, stage, session: () => local.session(stage()), api, receipt, parked: () => stage().status === 'needs_attention' && local.isParked(stage()) };
+}
+
+for (const engine of ['claude-code', 'codex']) {
+  test(`${engine} parks after idle, frees its process and wakes the same native session on the next message`, async t => {
+    const h = await harness(t, engine);
+    h.scheduler.start();
+    await until(() => h.session().state === 'review');
+    const firstPid = h.receipt(1).pid;
+    const firstSession = h.session().sessionId;
+    assert.ok(firstSession);
+
+    await until(h.parked);
+    assert.equal(processAlive(firstPid), false, '休眠后进程已退出');
+    assert.equal(h.session().hibernated?.reason, 'idle');
+
+    const sent = await h.api(`/stages/${h.stageId}/input?attempt=1`, { body: '休眠后的第二轮' });
+    assert.equal(sent.status, 202, JSON.stringify(sent.body));
+    await until(() => h.stage().attempts === 2 && h.session().rounds.length === 2 && h.session().state === 'review');
+    const woken = h.session();
+    assert.equal(woken.sessionId, firstSession, '接回同一个原生会话');
+    assert.equal(woken.rounds[1].inputs[0].text, '休眠后的第二轮');
+    assert.equal(h.stage().resumedFrom, 1);
+  });
+}
+
+test('claude-code does not park while a background Bash task may still be running', async t => {
+  const h = await harness(t, 'claude-code', { idleTimeoutMs: 200 });
+  h.scheduler.start();
+  await until(() => h.session().state === 'review');
+  // 假 CLI 对含「后台」的输入给出一次 run_in_background 的 Bash 调用
+  await h.local.sendInput(h.stage(), '后台启动开发服务器', 'admin');
+  await until(() => h.session().rounds.length === 2 && h.session().state === 'review');
+  assert.ok(h.session().rounds[1].steps.some(step => step.input?.run_in_background === true));
+  await new Promise(resolve => setTimeout(resolve, 800));
+  assert.equal(h.parked(), false, '用过后台 Bash 的会话不休眠');
+  assert.equal(h.stage().status, 'claimed');
+});
+
+for (const engine of ['claude-code', 'codex']) {
+  test(`${engine} fork-summary starts a fresh native session for the same agent in the same worktree with a summary briefing`, async t => {
+    const h = await harness(t, engine, { idleTimeoutMs: 0 });
+    h.scheduler.start();
+    await until(() => h.session().state === 'review');
+    const before = h.session();
+    const rejected = await h.api(`/stages/${h.stageId}/switch?attempt=1`, { requestId: '00000000-0000-4000-8000-000000000001', agentId: 'agent' });
+    assert.equal(rejected.status, 409, '普通交接仍不能交给自己');
+    const forked = await h.api(`/stages/${h.stageId}/fork-summary?attempt=1`, { requestId: '00000000-0000-4000-8000-000000000002', note: '只保留结论' });
+    assert.equal(forked.status, 202, JSON.stringify(forked.body));
+    await until(() => h.stage().attempts === 2 && h.session().state === 'review' && h.session().rounds.length === 2);
+    const after = h.session();
+    assert.equal(after.worktree, before.worktree, '同一个 worktree');
+    assert.equal(h.store.getWorkItem(h.item.id).requestedAgents.develop, 'agent');
+    const handoff = after.rounds[1].handoff;
+    assert.equal(handoff.fresh, true);
+    assert.equal(handoff.toAgentId, 'agent');
+    assert.equal(handoff.resumedNative, undefined, '不接回旧原生会话');
+    const first = h.inboxMethods(2).find(entry => entry.kind === 'prompt');
+    assert.equal(first.text, '只保留结论');
+    if (engine === 'claude-code') {
+      assert.notEqual(after.sessionId, before.sessionId, 'Claude 开了新会话');
+      assert.match(first.line, /换一个干净的上下文接着做/);
+    } else {
+      assert.ok(h.inboxMethods(2).some(entry => entry.method === 'thread/start'), 'Codex 开新线程');
+      assert.ok(!h.inboxMethods(2).some(entry => entry.method === 'thread/resume'));
+    }
+    const counts = h.store.cockpitTodayInterventionCounts('p');
+    assert.equal(counts.handoff, 0, '换上下文不计入人工介入');
+  });
+}
+
+test('fork-summary uses the configured handoff summarizer (method B) and falls back to rules when it fails', async t => {
+  const calls = [];
+  const summarizer = { summarize: async request => { calls.push(request); if (calls.length > 1) throw new Error('模型不可用'); return 'MODEL-SUMMARY：第一轮已完成。'; } };
+  const h = await harness(t, 'claude-code', { idleTimeoutMs: 0, executor: { handoffSummary: { enabled: true, timeoutMs: 2_000 }, handoffSummarizer: summarizer } });
+  h.scheduler.start();
+  await until(() => h.session().state === 'review');
+  assert.equal((await h.api(`/stages/${h.stageId}/fork-summary?attempt=1`, { requestId: '00000000-0000-4000-8000-000000000003' })).status, 202);
+  await until(() => h.stage().attempts === 2 && h.session().state === 'review' && h.session().rounds.length === 2);
+  const viaModel = h.inboxMethods(2).find(entry => entry.kind === 'prompt').line;
+  assert.match(viaModel, /最近对话记录（摘要）/); assert.match(viaModel, /MODEL-SUMMARY/);
+  assert.equal(calls.length, 1); assert.match(calls[0].conversation, /### 第 1 轮/);
+
+  assert.equal((await h.api(`/stages/${h.stageId}/fork-summary?attempt=2`, { requestId: '00000000-0000-4000-8000-000000000004' })).status, 202);
+  await until(() => h.stage().attempts === 3 && h.session().state === 'review' && h.session().rounds.length === 3);
+  const viaRules = JSON.parse(h.inboxMethods(3).find(entry => entry.kind === 'prompt').line).message.content[0].text;
+  // 假 CLI 会把上一条输入原样写进结论，所以只看第一个对话小节的标题
+  assert.equal(viaRules.match(/## 最近对话记录(（摘要）)?\n/)[1], undefined, '模型失败时回退方式 A');
+  assert.match(viaRules, /### 第 2 轮/);
+  assert.equal(calls.length, 2);
+});
+
+test('a Codex wake-up message stays visible as undelivered when thread/resume is refused', async t => {
+  const h = await harness(t, 'codex');
+  h.scheduler.start();
+  await until(() => h.session().state === 'review');
+  await until(h.parked);
+  // 预检都通过、但 Codex 拒绝 thread/resume（例如线程在检查之后被别处接走）：让假 app-server 拒绝接回
+  h.local.options.env.CODEX_FIXTURE_REJECT_RESUME = '1';
+  const sent = await h.api(`/stages/${h.stageId}/input?attempt=1`, { body: '休眠后发的这条不能丢' });
+  assert.equal(sent.status, 202, JSON.stringify(sent.body));
+  await until(() => h.stage().attempts === 2 && h.stage().status !== 'claimed' && h.stage().status !== 'ready');
+  const view = h.session();
+  assert.deepEqual(view.pendingInputs.map(input => [input.text, input.delivered]), [['休眠后发的这条不能丢', false]]);
+  assert.equal(view.canAccept, false, '还有没送达的消息时不能验收');
+});
+
+test('codex does not park while a command it left running in the background is still alive', async t => {
+  const h = await harness(t, 'codex', { idleTimeoutMs: 200 });
+  const pidFile = join(h.codexHome, 'bg.pid');
+  h.local.options.env.CODEX_FIXTURE_BG_PID_FILE = pidFile;
+  h.scheduler.start();
+  await until(() => h.session().state === 'review');
+  await h.local.sendInput(h.stage(), '后台命令：启动开发服务器', 'admin');
+  await until(() => h.session().rounds.length === 2 && h.session().state === 'review');
+  const pid = Number(readFileSync(pidFile, 'utf8'));
+  t.after(() => { try { process.kill(pid, 'SIGKILL'); } catch {} });
+  await new Promise(resolve => setTimeout(resolve, 800));
+  assert.equal(h.parked(), false, '后台命令还在跑时不休眠');
+  process.kill(pid, 'SIGKILL');
+  await until(h.parked);
+});

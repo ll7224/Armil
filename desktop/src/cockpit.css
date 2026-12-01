@@ -492,6 +492,14 @@
 .cockpit-context-tip-main { margin-top: 2px; color: #f9fafb; font-size: 13.5px; font-weight: 600; line-height: 1.45; font-variant-numeric: tabular-nums; }
 .cockpit-context-tip-sub { margin-top: 2px; color: #e5e7eb; font-size: 12px; line-height: 1.45; font-variant-numeric: tabular-nums; }
 .cockpit-context-tip-sub.is-muted { color: #9ca3af; }
+.cockpit-context-tip-cache { margin-top: 8px; padding-top: 8px; border-top: 1px solid rgba(255, 255, 255, 0.08); color: #e5e7eb; font-size: 12px; line-height: 1.45; font-variant-numeric: tabular-nums; }
+.cockpit-context-tip-sub.is-cold { color: #f9fafb; }
+/* 上下文接近上限的轻提示（NX-04）：中性底色，85% 起文字转为强调色，不用审批红 */
+.context-threshold { display: flex; align-items: center; justify-content: space-between; gap: 12px; margin-bottom: 8px; padding: 6px 8px 6px 16px; border-radius: 12px; background: var(--sunk); color: var(--text-secondary); font-size: 13px; }
+.context-threshold.is-high .context-threshold-text { color: var(--text-primary); font-weight: 500; }
+.context-threshold-actions { display: inline-flex; align-items: center; gap: 4px; flex-shrink: 0; }
+.context-threshold-actions .btn-line { height: 28px; padding: 0 12px; font-size: 13px; }
+.context-threshold-close { width: 28px; height: 28px; padding: 0; color: var(--text-secondary); }
 :root[data-theme="dark"] .cockpit-context-tip { background: #202328; border-color: var(--grid-strong); }
 @media (prefers-color-scheme: dark) {
   :root:not([data-theme="light"]) .cockpit-context-tip { background: #202328; border-color: var(--grid-strong); }
@@ -565,8 +573,12 @@ summary.session-flow-row:hover .session-flow-chev { color: var(--ink-2); opacity
 /* 聚合活动组与左侧 1px 细竖线步骤树（Codex 图 4） */
 .session-activity-group[open] > summary .session-flow-chevron,
 .session-image-group[open] > summary .session-flow-chevron,
+.session-reasoning[open] > summary .session-flow-chevron,
 .session-tool[open] > summary .session-flow-chevron,
 .session-system-event-detail[open] > summary .session-flow-chevron { transform: rotate(90deg); }
+.session-reasoning-body { margin: var(--space-2) 0 var(--space-1) var(--space-2); padding: var(--space-1) 0 var(--space-1) var(--space-4); border-left: 1px solid var(--tree-line); color: var(--text-secondary); font-size: 14px; line-height: 1.6; overflow-wrap: anywhere; }
+.session-reasoning-body > * + * { margin-top: var(--space-2); }
+.session-reasoning-body p { margin: 0; }
 .session-tree-children { margin: 7px 0 2px 7px; padding-left: 14px; border-left: 1px solid var(--tree-line); display: flex; flex-direction: column; gap: 6px; }
 
 /* 单步工具（顶层单步与树内子步共用，惰性展开输入/输出） */
@@ -631,6 +643,20 @@ summary.session-flow-row:hover .session-flow-chev { color: var(--ink-2); opacity
 .session-compose-actions { margin-top: 0; }
 .session-compose-wrap .watch-approval { margin-bottom: 12px; border-radius: 8px; }
 .session-compose-wrap .watch-approval textarea { margin-top: 9px; min-height: 54px; max-height: 120px; }
+/* Agent 向你提问（Codex requestUserInput）：不是权限问题，用中性色，不占审批的红色；驾驶舱与工厂接管视图共用 */
+.watch-approval.watch-question { gap: 12px; padding: 12px 16px; border-left: 0; border-radius: 8px; background: var(--sunk); }
+.watch-question .watch-approval-title { color: var(--text-primary); }
+.question-item { display: grid; gap: 8px; margin: 0; padding: 0; border: 0; min-width: 0; }
+.question-item legend { padding: 0; margin-bottom: 4px; color: var(--text-secondary); font-size: 12px; font-weight: 500; }
+.question-text { margin: 0; color: var(--text-primary); font-size: 14px; line-height: 1.5; }
+.question-options { display: grid; gap: 4px; }
+.question-option { display: grid; grid-template-columns: 16px 1fr; column-gap: 8px; align-items: baseline; padding: 6px 8px; border-radius: 8px; cursor: pointer; }
+.question-option:hover { background: var(--surface-hover); }
+.question-option input { margin: 0; accent-color: var(--accent); }
+.question-option-label { color: var(--text-primary); font-size: 14px; }
+.question-option-desc { grid-column: 2; color: var(--text-secondary); font-size: 12px; line-height: 1.5; }
+.question-other { height: 32px; padding: 0 12px; border: 1px solid var(--border); border-radius: 8px; background: var(--field); color: var(--text-primary); font: inherit; font-size: 14px; }
+.question-other:focus { outline: none; border-color: var(--accent); }
 
 /* 轮次底部文件变更汇总卡片（Codex 图 3） */
 .session-diff-stats { display: inline-flex; align-items: center; gap: 6px; font-weight: 600; }

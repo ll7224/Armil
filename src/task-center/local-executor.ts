@@ -12,18 +12,19 @@ import { gunzipSync } from 'node:zlib';
 import { processAlive, processStartedAt } from '../core/process-identity.js';
 import { stageLogPath } from './docker-executor.js';
 import { isShutdown, stagePrompt, type InterruptedAttempt, type SessionSwitch, type StageExecution, type StageExecutor, type StageResult } from './executor.js';
-import { approvalDetail, AttemptInbox, claudeApprovalLine, claudeApprovalRequest, CLAUDE_EFFORT_ID_PREFIX, CLAUDE_MODEL_ID_PREFIX, claudeEffortLine, claudeEffortResponse, claudeInitializeCommands, claudeInitializeModels, claudeInitModel, claudeInitSkillsAndCommands, claudeInterruptLine, claudeModelLine, claudeModelResponse, claudeModeLine, claudeSessionExists, claudeSessionPath, claudeSessionProcesses, claudeUserLine, type ApprovalView, type InboxEntry } from './live-input.js';
+import { approvalDetail, AttemptInbox, claudeApprovalLine, claudeApprovalRequest, CLAUDE_EFFORT_ID_PREFIX, CLAUDE_MODEL_ID_PREFIX, claudeEffortLine, claudeEffortResponse, claudeInitializeCommands, claudeInitializeModels, claudeInitModel, claudeInitSkillsAndCommands, claudeInterruptLine, claudeModelLine, claudeModelResponse, claudeModeLine, claudeSessionExists, claudeSessionPath, claudeSessionProcesses, claudeUserLine, checkAnswers, questionsOf, type ApprovalAnswers, type ApprovalView, type InboxEntry } from './live-input.js';
 import { agyAcpModeForPermission, agyApprovalLine, agyCancelLine, agyConfigOptionLine, AgyDriver, agyModeLine, agyPermissionRequest, agyPromptLine, agyTranscriptLastStep, agyTranscriptPath, createAgyReplayParser, parseAgyTranscriptContextUsage, parseAgyTranscriptRounds, parseAgyTranscriptTurnMetrics, settleAgyIdleWakeupRound, type AgyTranscriptTurnMetrics } from './agy-live.js';
-import { codexCompact, CodexDriver, codexApprovalLine, codexHandshake, codexInterrupt, codexSendText, codexServerRequest, codexSessionFiles, codexStartReview, codexTurnSettings, readCodexState, saveCodexPrompt, type CodexSkillInput } from './codex-live.js';
+import { codexBusy, codexCompact, CodexDriver, codexApprovalLine, codexEndedRequests, isCodexRolloutFile, readCodexPrompt, codexHandshake, codexInterrupt, codexSendText, codexServerRequest, codexSessionFiles, codexStartReview, codexTurnSettings, readCodexState, saveCodexPrompt, type CodexSkillInput } from './codex-live.js';
 import { resolveCodexCommand } from './codex-bin.js';
-import { parseCodexRolloutContextUsage, parseCodexRolloutRounds, parseCodexSessionRounds } from './codex-session.js';
+import { createCodexReplayParser, parseCodexRolloutContextUsage, parseCodexRolloutRounds, type CodexReplayParser } from './codex-session.js';
 import { buildSessionSystemEvents, createClaudeReplayParser, inputAttachments, inputSkills, mergeSessionContextUsage, parseClaudeProjectContextUsage, parseClaudeProjectRounds, SESSION_STATUS_PROMPT, syncRoundInputDelivery, type IncrementalReplayParser, type SessionContextUsage, type SessionInput, type SessionRound, type SessionRoundHandoff, type SessionState, type SessionSystemEvent } from './session.js';
 import { coerceStoredPermissionMode, defaultPermissionModeForEngine, normalizePermissionMode, type AgyPermissionMode, type CockpitPermissionMode } from './permission.js';
 import { classifyRuntimeAlert, normalizeRequestedEffort, normalizeRequestedModel, validateSessionEffort, validateSessionModel, type LocalModelCatalog, type SessionModelOption } from './session-model.js';
 import type { LocalSkillCatalog, RuntimeCommandInfo, SkillRef } from './session-skills.js';
 import type { AgentConfig, AgentEngine, ProjectConfig } from './config.js';
 import type { SessionHandoffSource, StageTask, TakeoverSnapshot, TaskStore, WorkItem } from './store.js';
-import { AttachmentStore, inlineImages, publicAttachment, sizeLabel, withAttachmentNote, type AttachmentMeta, type DeliveredAttachment } from './attachments.js';
+import { briefingWithSummarizer, buildHandoffBriefing, handoffStateLabel, type BriefingInput, type HandoffSummarizer } from './handoff-briefing.js';
+import { AttachmentStore, inlineImages, publicAttachment, withAttachmentNote, type AttachmentMeta, type DeliveredAttachment } from './attachments.js';
 import { readGitTreeFile, readGitTreeImage, readWorktreeFile, readWorktreeImage, WorktreeFileError, type WorktreeFile } from './session-files.js';
 import {
   LocalWorktreeManager,
@@ -69,6 +70,7 @@ interface PendingWakeupPayload {
   attachments?: DeliveredAttachment[];
   publicAttachments?: AttachmentMeta[];
   skills?: Array<{ name: string; displayName?: string; scope?: string }>;
+  /** Codex 唤醒时按原生 UserInput.skill 送达的 Skill（含路径，只留在控制目录） */
   codexSkills?: CodexSkillInput[];
   commandName?: string;
   isMaintenanceCommand?: boolean;
@@ -138,6 +140,12 @@ interface LocalRecord {
   parkedAt?: string;
   parkedReason?: LocalParkReason;
   parkedMessage?: string;
+  /**
+   * Codex：状态约定（SESSION_STATUS_PROMPT）已在开线程时作为 developerInstructions 写进原生线程，之后每轮不再拼在消息末尾。
+   * 探针（scripts/probes/cockpit/codex-instructions.mjs，0.172.0）核实它只在 thread/start 生效，resume / 压缩 / 终端接续都保留；
+   * 升级前开的旧线程 resume 时补带无效，所以按线程记、续接时沿用，没有的照旧每轮拼。
+   */
+  statusInThread?: boolean;
   authMode?: 'oauth' | 'api-key';
   authAccountKey?: string;
   authAccountLabel?: string;
@@ -160,6 +168,12 @@ export interface LocalExecutorOptions {
   skillCatalog?: LocalSkillCatalog;
   /** agy ACP 空闲休眠超时（毫秒）；缺省 0 表示不主动空闲休眠 */
   agyIdleTimeoutMs?: number;
+  /** Claude Code / Codex 空闲休眠超时（毫秒）；缺省 0 表示不主动空闲休眠（与 agy 一致，#251）。配置 > 0 时空闲到时停掉进程，下次发消息按原生会话 id 无感唤醒 */
+  idleTimeoutMs?: number;
+  /** 交接摘要方式 B 的开关（local.handoffSummary）；关闭或没有 handoffSummarizer 时一律用方式 A */
+  handoffSummary?: { enabled: boolean; timeoutMs?: number };
+  /** 交接摘要方式 B 的实现（预留接口，见 handoff-briefing.ts）；超时、失败或空文字时回退方式 A */
+  handoffSummarizer?: HandoffSummarizer;
   /** 是否为 agy ACP 启用独立运行时 HOME + 文件令牌隔离（缺省 true） */
   agyCredentialIsolation?: boolean;
   /** agy 凭据识别适配器（供测试注入及未来驾驶舱内多账号切换复用） */
@@ -238,29 +252,13 @@ function readAttemptLog(path: string): string {
 }
 
 const MAX_DIFF_CHARS = 2_000_000;
-const MAX_HANDOFF_CONVERSATION_CHARS = 24_000;
-const MAX_OLDER_ROUND_CHARS = 4_000;
-const MAX_LATEST_ROUND_CHARS = 12_000;
 const EXIT_RECEIPT_GRACE_MS = 2_000;
 const DEFAULT_AGY_IDLE_TIMEOUT_MS = 0;
+/** Claude Code / Codex 与 agy 一致，默认不主动空闲休眠（#251）；配置 local.idleTimeoutMs > 0 时启用 */
+const DEFAULT_IDLE_TIMEOUT_MS = 0;
+const DEFAULT_HANDOFF_SUMMARY_TIMEOUT_MS = 20_000;
 const GRACEFUL_PARK_WAIT_MS = 2_000;
 const DEFAULT_RESUME_VIEW_CACHE_TTL_MS = 5_000;
-
-function handoffStateLabel(state: SessionState): string {
-  switch (state) {
-    case 'review': return '声明完成，待验收';
-    case 'question': return '等待用户回答';
-    case 'interrupted': return '这一轮已中断';
-    case 'accepted': return '已验收';
-    case 'elsewhere': return '在别处继续';
-    case 'running': return '运行中';
-    default: return '轮次已结束，尚未声明完成';
-  }
-}
-
-function truncateHandoffText(text: string, limit: number): string {
-  return text.length <= limit ? text : `${text.slice(0, limit)}\n…（内容较长，已截断）`;
-}
 
 /** 按最新轮次优先收集转交附件（含未送达队列与初始目标附件），并恢复时间顺序 */
 function collectHandoffAttachments(
@@ -285,20 +283,11 @@ function collectHandoffAttachments(
   return store.resolveAvailable(newestFirst).sort((a, b) => (order.get(a.id) ?? 0) - (order.get(b.id) ?? 0));
 }
 
-function formatInputAttachments(attachments: readonly AttachmentMeta[] | undefined, handedOffIds: ReadonlySet<string>): string {
-  if (!attachments?.length) return '';
-  const items = attachments.map(att => `${att.name}（${att.mediaType}，${sizeLabel(att.size)}${handedOffIds.has(att.id) ? '' : '，未随转交附上'}）`);
-  return `\n[附件：${items.join('、')}]`;
-}
-
-/** 用足够长的反引号围起一段文字，内容里的反引号不会提前结束代码块 */
-function markdownBlock(text: string, language = ''): string {
-  let length = 3; for (const match of text.matchAll(/`+/g)) length = Math.max(length, match[0].length + 1);
-  const fence = '`'.repeat(length); return `${fence}${language}\n${text}\n${fence}`;
-}
-
-/** 交接说明里的累计改动：相对会话起点的文件清单与 diff（超过 20,000 字符时不内嵌，patch 为 undefined） */
-function handoffChanges(worktree: string, base: string, tree: string): { fileList: string; patch?: string } {
+/**
+ * 交接说明里的累计改动：相对基线的文件清单与 diff（读不出或超过 20,000 字符时 patch 为 undefined）。
+ * 是否内嵌由 handoff-briefing.ts 按行数决定。
+ */
+function handoffChanges(worktree: string, base: string, tree: string): { files: LocalDiffFile[]; patch?: string } {
   const files = snapshots.diffFiles(worktree, base, tree);
   const maxPatch = 20_000;
   let patch: string | undefined;
@@ -307,69 +296,12 @@ function handoffChanges(worktree: string, base: string, tree: string): { fileLis
       { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], maxBuffer: maxPatch + 65536 });
     if (text.length <= maxPatch) patch = text;
   } catch (error) { if ((error as NodeJS.ErrnoException).code !== 'ENOBUFS') throw error; }
-  const fileList = files.map(file => `${file.status} ${JSON.stringify(file.path)} +${file.additions} −${file.deletions}${file.binary ? '（二进制）' : ''}`).join('\n') || '没有文件改动';
-  return { fileList, ...(patch === undefined ? {} : { patch }) };
+  return { files, ...(patch === undefined ? {} : { patch }) };
 }
 
 /** 本会话交接第一条输入里，你没写交接要求时会话页显示的文字 */
 const SWITCH_DEFAULT_LABEL = '接着上面的对话继续';
 
-/** 整理最近轮次的完整对话流（含说话角色、附件标记与中断轮次的用户输入），按预算保留最新轮次 */
-function formatHandoffConversation(
-  rounds: readonly SessionRound[],
-  pendingInputs: readonly SessionInput[],
-  initialGoal: string,
-  /** 回复的说话人；本会话交接后每轮可能是不同的 Agent，按轮给出 */
-  sourceRole: string | ((round: SessionRound) => string),
-  handedOffIds: ReadonlySet<string>,
-): string {
-  const latestNumber = rounds.at(-1)?.number;
-  const roundBlocks = rounds.map(round => {
-    const speaker = typeof sourceRole === 'string' ? sourceRole : sourceRole(round);
-    const isLatest = round.number === latestNumber;
-    const cap = isLatest ? MAX_LATEST_ROUND_CHARS : MAX_OLDER_ROUND_CHARS;
-    const userSpeaker = round.source === 'terminal' ? '你（终端）' : '你';
-    const stateLabel = handoffStateLabel(round.state);
-    const inputParts = round.inputs.map((input, index) => {
-      const trimmed = input.text.trim();
-      const body = round.number === 1 && index === 0 && trimmed === initialGoal.trim()
-        ? '（同上方「源目标」）'
-        : trimmed ? truncateHandoffText(trimmed, cap) : '（仅附件）';
-      return `**${userSpeaker}**：\n${body}${formatInputAttachments(input.attachments, handedOffIds)}`;
-    });
-    const stepTexts = round.steps.filter(step => step.kind === 'text' && step.text?.trim()).map(step => step.text!.trim()).join('\n\n');
-    const reply = round.conclusion?.trim() || stepTexts;
-    const replyPart = `**${speaker}**（${stateLabel}）：\n${reply ? truncateHandoffText(reply, cap) : '（该轮没有文字回复）'}`;
-    return {
-      number: round.number,
-      text: [`### 第 ${round.number} 轮（${userSpeaker} → ${speaker} · ${stateLabel}）`, ...inputParts, replyPart].join('\n\n'),
-    };
-  });
-
-  const pendingBlock = pendingInputs.length
-    ? ['### 未送达的用户输入（中断前队列）', ...pendingInputs.map(input => {
-      const trimmed = input.text.trim();
-      const body = trimmed ? truncateHandoffText(trimmed, MAX_LATEST_ROUND_CHARS) : '（仅附件）';
-      return `**你**（未送达）：\n${body}${formatInputAttachments(input.attachments, handedOffIds)}`;
-    })].join('\n\n')
-    : '';
-
-  const selected: typeof roundBlocks = [];
-  let used = pendingBlock.length;
-  for (let i = roundBlocks.length - 1; i >= 0; i--) {
-    const block = roundBlocks[i];
-    if (selected.length > 0 && used + block.text.length + 2 > MAX_HANDOFF_CONVERSATION_CHARS) break;
-    selected.unshift(block);
-    used += block.text.length + 2;
-  }
-  const omitted = roundBlocks.length - selected.length;
-  const parts = [
-    ...(omitted > 0 ? [`（较早第 ${roundBlocks[0].number}～${selected[0].number - 1} 轮对话因长度限制省略）`] : []),
-    ...selected.map(item => item.text),
-    ...(pendingBlock ? [pendingBlock] : []),
-  ];
-  return parts.join('\n\n');
-}
 export interface LocalDiffFile { status: string; path: string; additions: number; deletions: number; binary?: boolean; }
 interface RoundSnapshot { key: string; offset: number; at: string; base?: string; tree?: string; head?: string; files: LocalDiffFile[]; totalFiles?: LocalDiffFile[]; error?: string }
 interface SnapshotLedger { version: number; initialTree: string; rounds: RoundSnapshot[] }
@@ -382,10 +314,13 @@ interface AttemptReplayCache {
   parsedOffset: number;
   stableRounds: SessionRound[];
   tailRounds: SessionRound[];
+  snapshotKeys?: Array<string | undefined>;
+  pendingInputs?: SessionInput[];
   contextUsage?: SessionContextUsage;
   headSample: string;
   boundarySample: string;
   parser?: IncrementalReplayParser;
+  codexParser?: CodexReplayParser;
   seenEntries?: InboxEntry[];
 }
 export interface LocalSessionWorkspace {
@@ -575,6 +510,32 @@ export class LocalStageExecutor implements StageExecutor {
   readonly worktrees: LocalWorktreeManager;
   private readonly agyAuth: AgyAuthAdapter;
   private readonly activeAgyRuns = new Map<string, { stageId: string; attempt: number; dir: string; wake: () => void }>();
+  private readonly sessionListeners = new Map<string, Set<() => void>>();
+  /** 遍历 sessions 目录找到的 Codex rollout 路径（按线程 id），见 codexRolloutPath */
+  private readonly codexRolloutCache = new Map<string, { path?: string; checkedAt: number }>();
+
+  /** 订阅指定阶段会话的实时日志与状态变化（供激活会话 SSE 增量流毫秒级推送）；返回取消订阅函数 */
+  subscribeSession(stageId: string, listener: () => void): () => void {
+    let bucket = this.sessionListeners.get(stageId);
+    if (!bucket) {
+      bucket = new Set();
+      this.sessionListeners.set(stageId, bucket);
+    }
+    bucket.add(listener);
+    return () => {
+      bucket!.delete(listener);
+      if (bucket!.size === 0) this.sessionListeners.delete(stageId);
+    };
+  }
+
+  /** 通知指定阶段会话的实时流订阅者检查最新状态 */
+  notifySessionChange(stageId: string): void {
+    const bucket = this.sessionListeners.get(stageId);
+    if (!bucket?.size) return;
+    for (const listener of [...bucket]) {
+      try { listener(); } catch { /* 订阅方异常不得影响执行主循环 */ }
+    }
+  }
 
   get dataDir(): string { return this.options.dataDir; }
   get worktreeDir(): string { return this.options.worktreeDir; }
@@ -740,7 +701,55 @@ export class LocalStageExecutor implements StageExecutor {
     return entries.filter(entry => entry.kind === 'prompt' || !entry.kind);
   }
 
-  private replayAttempt(item: { attempt: number; dir: string; record: LocalRecord }, stage: StageTask, entries: InboxEntry[], acked: number): { rounds: SessionRound[]; pendingInputs: SessionInput[]; contextUsage?: SessionContextUsage; hasOpenWakeup?: boolean } {
+  /**
+   * 按需把 rollout 里才有的内容（被策略拒绝的工具调用等）并进这次尝试的轮次；每次都要整份读 rollout，所以尽量少做。
+   * @param ended 这次尝试的进程已退出（后面有了新尝试，或阶段已不在执行）。同一线程的后续尝试会继续写同一个 rollout：
+   *   已结束的尝试只在结束后再对账一次（它的轮次此后不会再变），之后不再因 rollout 变化重读
+   */
+  private maybeReconcileCodexRollout(parser: CodexReplayParser, rolloutPath: string | undefined, ended: boolean): void {
+    if (!rolloutPath || (ended && parser.finalReconciled)) return;
+    const version = fileVersion(rolloutPath);
+    if (!version) return;
+    const settledCount = parser.settledTurnCount();
+    const hasRunning = parser.hasRunningTurn();
+    const newlySettled = settledCount > parser.reconciledSettledCount;
+    const versionChanged = version !== parser.reconciledRolloutVersion;
+    // Active running turns skip full rollout reads; reconcile only when a turn newly settles,
+    // or while idle when rollout flushes late or live log lacked tokenUsage.
+    const shouldReconcile = newlySettled
+      || (!hasRunning && versionChanged && (settledCount > 0 || !parser.contextUsage));
+    if (!shouldReconcile) {
+      if (ended && parser.reconciledRolloutVersion !== undefined) parser.markFinalReconciled();
+      return;
+    }
+    try {
+      const rolloutLog = readFileSync(rolloutPath, 'utf8');
+      parser.reconcileRollout(rolloutLog, version);
+      if (ended) parser.markFinalReconciled();
+    } catch { /* rollout may be rotated or absent */ }
+  }
+
+  private replayCodexWithTrailing(
+    parser: CodexReplayParser,
+    trailing: string,
+    entries: InboxEntry[],
+    acked: number,
+  ): { rounds: SessionRound[]; snapshotKeys: Array<string | undefined>; pendingInputs: SessionInput[]; contextUsage?: SessionContextUsage } {
+    if (!trailing.trim()) return parser.snapshot(entries, acked);
+    const preview = parser.clone();
+    preview.feedLines([trailing], entries, acked);
+    return preview.snapshot(entries, acked);
+  }
+
+  private replayAttempt(
+    item: { attempt: number; dir: string; record: LocalRecord },
+    stage: StageTask,
+    entries: InboxEntry[],
+    acked: number,
+    codexRolloutPath?: string,
+    /** 这次尝试的进程已退出（见 maybeReconcileCodexRollout） */
+    ended = false,
+  ): { rounds: SessionRound[]; snapshotKeys?: Array<string | undefined>; pendingInputs: SessionInput[]; contextUsage?: SessionContextUsage; hasOpenWakeup?: boolean } {
     const engine = item.record.engine;
     const path = stageLogPath(this.options.dataDir, stage.id, item.attempt);
     const key = item.dir;
@@ -749,18 +758,40 @@ export class LocalStageExecutor implements StageExecutor {
     const size = stat?.size ?? 0;
     const samples = stat ? this.logSamples(path, size) : { head: '', boundary: '' };
     let cache = this.attemptReplayCache.get(key);
-    const appendOnly = engine !== 'codex' && Boolean(cache?.parser) && Boolean(stat) && cache!.engine === engine && String(stat!.ino) === cache!.inode
+    const activeParser = engine === 'codex' ? cache?.codexParser : cache?.parser;
+    const appendOnly = Boolean(activeParser) && Boolean(stat) && cache!.engine === engine && String(stat!.ino) === cache!.inode
       && size >= cache!.size && this.readLogRange(path, 0, Math.min(256, cache!.size)) === cache!.headSample
       && this.readLogRange(path, Math.max(0, cache!.size - Math.min(256, cache!.size)), Math.min(256, cache!.size)) === cache!.boundarySample
       && this.entriesAreAppendOnly(cache!.seenEntries, entries)
-      && !(entries.length > (cache!.seenEntries?.length ?? 0) && cache!.parser!.needsFullReparse(entries));
+      && !(entries.length > (cache!.seenEntries?.length ?? 0) && activeParser!.needsFullReparse(entries));
     const sameArchive = archiveVersion !== undefined && cache?.archiveVersion === archiveVersion && cache.engine === engine;
     const buildFull = (): AttemptReplayCache => {
       const fullLog = stat ? this.readLogRange(path, 0) : readAttemptLog(path);
       if (engine === 'codex') {
-        const replay = parseCodexSessionRounds(fullLog, entries, acked, undefined);
-        return { engine, archiveVersion, inode: stat ? String(stat.ino) : '-', size, tailOffset: 0, parsedOffset: 0,
-          stableRounds: [], tailRounds: replay.rounds, ...(replay.contextUsage ? { contextUsage: replay.contextUsage } : {}), headSample: samples.head, boundarySample: samples.boundary };
+        const codexParser = createCodexReplayParser();
+        let parsedOffset = 0;
+        let trailing = '';
+        if (stat) {
+          const split = this.splitCommittedLines(fullLog);
+          if (split.committedLines.length) codexParser.feedFullLines(split.committedLines, entries, acked);
+          parsedOffset = split.committedBytes;
+          trailing = split.trailing;
+        } else if (fullLog) {
+          codexParser.feedFullLines(fullLog.split('\n'), entries, acked);
+        }
+        this.maybeReconcileCodexRollout(codexParser, codexRolloutPath, ended);
+        const snap = this.replayCodexWithTrailing(codexParser, trailing, entries, acked);
+        return {
+          engine, archiveVersion, inode: stat ? String(stat.ino) : '-', size,
+          tailOffset: codexParser.stableOffset, parsedOffset,
+          stableRounds: [],
+          tailRounds: snap.rounds,
+          snapshotKeys: snap.snapshotKeys,
+          pendingInputs: snap.pendingInputs,
+          ...(snap.contextUsage ? { contextUsage: snap.contextUsage } : {}),
+          headSample: samples.head, boundarySample: samples.boundary,
+          codexParser, seenEntries: entries.map(entry => ({ ...entry })),
+        };
       }
       const parser = engine === 'agy' ? createAgyReplayParser() : createClaudeReplayParser();
       let parsedOffset = 0;
@@ -788,6 +819,31 @@ export class LocalStageExecutor implements StageExecutor {
     if (!cache || (!appendOnly && !sameArchive)) {
       cache = buildFull();
       this.attemptReplayCache.set(key, cache);
+    } else if (appendOnly && engine === 'codex' && cache.codexParser) {
+      let trailing = '';
+      if (size > cache.size || cache.parsedOffset < size) {
+        const chunk = this.readLogRange(path, cache.parsedOffset);
+        const split = this.splitCommittedLines(chunk);
+        if (split.committedLines.length) cache.codexParser.feedLines(split.committedLines, entries, acked);
+        cache.parsedOffset += split.committedBytes;
+        trailing = split.trailing;
+      }
+      if (cache.codexParser.needsFullReparse(entries)) {
+        cache = buildFull();
+        this.attemptReplayCache.set(key, cache);
+      } else {
+        this.maybeReconcileCodexRollout(cache.codexParser, codexRolloutPath, ended);
+        const snap = this.replayCodexWithTrailing(cache.codexParser, trailing, entries, acked);
+        cache.tailOffset = cache.codexParser.stableOffset;
+        cache.tailRounds = snap.rounds;
+        cache.snapshotKeys = snap.snapshotKeys;
+        cache.pendingInputs = snap.pendingInputs;
+        cache.contextUsage = snap.contextUsage;
+        cache.size = size;
+        cache.headSample = samples.head;
+        cache.boundarySample = samples.boundary;
+        cache.seenEntries = entries.map(entry => ({ ...entry }));
+      }
     } else if (appendOnly && cache.parser) {
       let trailing = '';
       if (size > cache.size || cache.parsedOffset < size) {
@@ -814,17 +870,35 @@ export class LocalStageExecutor implements StageExecutor {
         cache.seenEntries = entries.map(entry => ({ ...entry }));
       }
     } else if (sameArchive) {
-      cache.stableRounds = [...syncRoundInputDelivery(cache.stableRounds, entries, acked)];
-      cache.tailRounds = syncRoundInputDelivery(cache.tailRounds, entries, acked);
-      cache.seenEntries = entries.map(entry => ({ ...entry }));
+      if (engine === 'codex' && cache.codexParser) {
+        this.maybeReconcileCodexRollout(cache.codexParser, codexRolloutPath, ended);
+        const snap = cache.codexParser.snapshot(entries, acked);
+        cache.tailRounds = snap.rounds;
+        cache.snapshotKeys = snap.snapshotKeys;
+        cache.pendingInputs = snap.pendingInputs;
+        cache.contextUsage = snap.contextUsage;
+        cache.seenEntries = entries.map(entry => ({ ...entry }));
+      } else {
+        cache.stableRounds = [...syncRoundInputDelivery(cache.stableRounds, entries, acked)];
+        cache.tailRounds = syncRoundInputDelivery(cache.tailRounds, entries, acked);
+        cache.seenEntries = entries.map(entry => ({ ...entry }));
+      }
     }
     const rounds = [...cache.stableRounds, ...cache.tailRounds];
     const used = new Set(rounds.flatMap(round => round.inputs.map(input => input.seq)));
-    const pendingInputs = this.inputEntries(entries).filter(entry => !used.has(entry.seq)).map(entry => ({
-      seq: entry.seq, text: entry.text ?? '', at: entry.at, delivered: (entry as InboxEntry & { delivered?: boolean }).delivered ?? entry.seq <= acked, ...inputAttachments(entry), ...inputSkills(entry),
-    }));
+    const pendingInputs = engine === 'codex' && cache.pendingInputs !== undefined
+      ? cache.pendingInputs
+      : this.inputEntries(entries).filter(entry => !used.has(entry.seq)).map(entry => ({
+          seq: entry.seq, text: entry.text ?? '', at: entry.at, delivered: (entry as InboxEntry & { delivered?: boolean }).delivered ?? entry.seq <= acked, ...inputAttachments(entry), ...inputSkills(entry),
+        }));
     const hasOpenWakeup = Boolean(cache.parser?.hasOpenWakeup);
-    return { rounds, pendingInputs, ...(cache.contextUsage ? { contextUsage: cache.contextUsage } : {}), ...(hasOpenWakeup ? { hasOpenWakeup: true } : {}) };
+    return {
+      rounds,
+      ...(cache.snapshotKeys ? { snapshotKeys: cache.snapshotKeys } : {}),
+      pendingInputs,
+      ...(cache.contextUsage ? { contextUsage: cache.contextUsage } : {}),
+      ...(hasOpenWakeup ? { hasOpenWakeup: true } : {}),
+    };
   }
   private processState(pid: number | undefined, identity: string | undefined): ProcessState {
     if (!pid || !processAlive(pid)) return 'dead';
@@ -958,7 +1032,9 @@ export class LocalStageExecutor implements StageExecutor {
     const resumeSwitchRequest = resumePrevious?.switchedAt && previousDir ? readJson<SessionSwitch>(join(previousDir, 'switch-request.json')) : undefined;
     const switchRequest = retryingSwitch ? retrySwitchRequest : resumeSwitchRequest;
     const switching = retryingSwitch || (resuming && switchRequest?.agentId === agent.id);
-    const native = switching && !retryingSwitch ? this.nativeSessionOf(stage, agent, effectiveResumedFrom!) : undefined;
+    /** 带摘要新开会话：同一个 Agent 开新的原生会话，模型与推理强度沿用上一次 */
+    const freshContext = switching && Boolean(switchRequest?.fresh);
+    const native = switching && !retryingSwitch && !freshContext ? this.nativeSessionOf(stage, agent, effectiveResumedFrom!) : undefined;
     /** 要接回原生会话的那次尝试：普通续接是上一次，交接时是目标 Agent 自己的那次（可能没有）；重启从新会话开始 */
     const origin = restarting ? undefined : switching ? native?.record : resumePrevious;
     const previousAgyState = origin?.engine === 'agy' ? this.agyState(origin.controlDir) : undefined;
@@ -969,6 +1045,8 @@ export class LocalStageExecutor implements StageExecutor {
     if (origin?.engine === 'claude-code') this.assertNoExternalSessionProcess({ ...origin, sessionId: previousSessionId! });
     if (origin?.engine === 'agy') this.assertNoExternalAgySessionProcess({ ...origin, sessionId: previousSessionId! });
     if (origin?.engine === 'codex') this.assertNoExternalCodexSessionProcess({ ...origin, sessionId: previousSessionId! });
+    /** Codex 新线程把状态约定写进 developerInstructions；接回旧线程时沿用它开线程时的做法 */
+    const codexStatusInThread = agent.engine === 'codex' && (previousSessionId ? origin?.engine === 'codex' && Boolean(origin.statusInThread) : true);
     const resumedTranscriptStep = origin?.engine === 'agy' && !switching ? this.transcriptStep({ ...origin, sessionId: previousSessionId }) : undefined;
     // 先按续接 / 交接核对仍挂载的目录，没做完的 git 操作报出具体操作；已卸载的会在 prepareForRun 里原样复水
     if (previous && existsSync(previous.worktree)) this.assertWorktree(previous, { purpose: switching ? 'switch' : 'resume', projectWorkspaceDir: project.workspaceDir });
@@ -1013,14 +1091,14 @@ export class LocalStageExecutor implements StageExecutor {
       retryingSwitch
         ? (sameEngineSettings ? priorRestart?.requestedModel : undefined) ?? agent.model
         : switching
-          ? native?.record.requestedModel ?? agent.model
+          ? (freshContext ? previous?.requestedModel : native?.record.requestedModel) ?? agent.model
           : (sameEngineSettings ? settingsSource?.requestedModel : undefined) ?? workItem.model ?? agent.model,
     );
     const requestedEffort = normalizeRequestedEffort(
       retryingSwitch
         ? (sameEngineSettings ? priorRestart?.requestedEffort : undefined)
         : switching
-          ? native?.record.requestedEffort
+          ? (freshContext ? previous?.requestedEffort : native?.record.requestedEffort)
           : (sameEngineSettings ? settingsSource?.requestedEffort : undefined) ?? workItem.effort,
     );
     const sessionId = previousSessionId ?? (agent.engine === 'claude-code' ? randomUUID() : undefined);
@@ -1071,11 +1149,11 @@ export class LocalStageExecutor implements StageExecutor {
       ...(carriedWorkspace?.archiveDirtyFiles !== undefined ? { archiveDirtyFiles: carriedWorkspace.archiveDirtyFiles } : {}),
       ...(carriedWorkspace?.archiveUnmergedCommits !== undefined ? { archiveUnmergedCommits: carriedWorkspace.archiveUnmergedCommits } : {}),
       ...(hookError ? { hookError } : {}),
-      permissionMode, requestedModel, requestedEffort,
+      permissionMode, requestedModel, requestedEffort, ...(codexStatusInThread ? { statusInThread: true } : {}),
       startedAt: new Date().toISOString(), controlDir: dir, agentId: agent.id, ...(effectiveResumedFrom !== undefined ? { resumedFrom: effectiveResumedFrom } : {}),
       ...(switching ? { switchedFrom: { requestId: switchRequest!.requestId, toAgentId: agent.id, fromAttempt: effectiveResumedFrom!, at: switchRequest!.requestedAt,
         ...(switchRequest!.fromAgentId ? { fromAgentId: switchRequest!.fromAgentId } : {}), ...(switchRequest!.note ? { note: switchRequest!.note } : {}),
-        ...(native ? { resumedNative: true, nativeAttempt: native.attempt } : {}) } } : {}),
+        ...(native ? { resumedNative: true, nativeAttempt: native.attempt } : {}), ...(freshContext ? { fresh: true } : {}) } } : {}),
       ...(resumedTranscriptStep === undefined ? {} : { resumedTranscriptStep }),
       ...(agent.engine === 'agy' ? { authMode: agyUsesApiKey ? 'api-key' : 'oauth' } : {}),
       ...(agyAuthSnap?.accountKey ? { authAccountKey: agyAuthSnap.accountKey } : {}),
@@ -1095,7 +1173,7 @@ export class LocalStageExecutor implements StageExecutor {
         : {};
       const shown = { ...(delivered.length ? { attachments: delivered.map(publicAttachment) } : {}), ...shownSkills };
       const switchStage = switching ? { ...stage, resumedFrom: effectiveResumedFrom } : stage;
-      const prompt = `${withAttachmentNote(switching ? this.switchBriefing(switchStage, workItem, switchRequest!, native?.attempt, previous!) : stagePrompt(workItem, stage, agent, execution.approvals, execution.briefing), delivered)}\n\n${SESSION_STATUS_PROMPT}`;
+      const prompt = `${withAttachmentNote(switching ? await this.switchBriefing(switchStage, workItem, switchRequest!, native?.attempt, previous!) : stagePrompt(workItem, stage, agent, execution.approvals, execution.briefing), delivered)}${codexStatusInThread ? '' : `\n\n${SESSION_STATUS_PROMPT}`}`;
       /** 会话页上这条输入显示的文字：交接时是你写的交接要求 */
       const promptLabel = switching ? switchRequest!.note?.trim() || SWITCH_DEFAULT_LABEL : workItem.goal;
       /** 交接时总要发一条交接说明；普通续接不发提示词 */
@@ -1119,12 +1197,12 @@ export class LocalStageExecutor implements StageExecutor {
       if (agent.engine === 'codex') {
         if (sendsPrompt) saveCodexPrompt(dir, prompt, promptLabel, delivered, initialSkills);
         else if (resuming && !switching && pendingWakeup && pendingWakeup.kind === 'prompt') {
-          saveCodexPrompt(dir, pendingWakeup.promptText, pendingWakeup.label, pendingWakeup.attachments ?? [], pendingWakeup.codexSkills ?? []);
+          saveCodexPrompt(dir, pendingWakeup.promptText, pendingWakeup.label, pendingWakeup.attachments ?? [], pendingWakeup.codexSkills ?? [], pendingWakeup.actor);
         }
         const codexStart = codexTurnSettings(permissionMode);
         codexHandshake(inbox, { cwd: execCwd, sandbox: codexStart.sandbox, approvalPolicy: codexStart.approvalPolicy,
           ...(requestedModel !== 'default' ? { model: requestedModel } : {}),
-          ...(previousSessionId ? { resume: previousSessionId } : {}) });
+          ...(previousSessionId ? { resume: previousSessionId } : codexStatusInThread ? { developerInstructions: SESSION_STATUS_PROMPT } : {}) });
       }
       const agyDriver = agent.engine === 'agy' ? new AgyDriver(inbox, dir, { cwd: execCwd, permissionMode: permissionMode as AgyPermissionMode,
         ...(requestedModel !== 'default' ? { requestedModel } : {}),
@@ -1215,13 +1293,26 @@ export class LocalStageExecutor implements StageExecutor {
     return this.follow(execution);
   }
 
-  private isAgySafeToPark(
-    record: LocalRecord,
-    view: LocalCockpitSession,
-    agyState: ReturnType<LocalStageExecutor['agyState']>,
-  ): boolean {
-    if (record.engine !== 'agy' || record.acceptedAt || record.handedOffAt || record.parkedAt) return false;
-    if (!agyState?.ready || !(record.sessionId ?? agyState.sessionId)) return false;
+  /**
+   * 这一刻停掉进程是否不丢东西：这一轮已结束、没有待送达输入 / 待审批 / 进行中的系统命令，且原生会话能接回。
+   * Claude Code 用过后台 Bash（run_in_background）的会话不休眠：退出会连带停掉开发服务器一类后台进程。
+   * Codex 还有留在后台、仍在运行的命令时也不休眠（见 CodexReplayParser.openProcessIds）。
+   */
+  private isSafeToPark(record: LocalRecord, view: LocalCockpitSession, dir: string): boolean {
+    if (record.acceptedAt || record.handedOffAt || record.parkedAt) return false;
+    if (record.engine === 'agy') {
+      const agyState = this.agyState(dir);
+      if (!agyState?.ready || !(record.sessionId ?? agyState.sessionId)) return false;
+    } else if (record.engine === 'codex') {
+      const codexState = readCodexState(dir);
+      if (!codexState.threadId || codexBusy(new AttemptInbox(dir), codexState)) return false;
+      if (!this.hasNativeSessionRecord({ ...record, sessionId: record.sessionId ?? codexState.threadId })) return false;
+      // Codex 留在后台的命令（开发服务器一类）还在跑：休眠后进程不会被杀，但新会话拿不回它的句柄，模型再也看不到它的输出、也停不掉它
+      if (this.attemptReplayCache.get(dir)?.codexParser?.openProcessIds().some(pid => processAlive(pid))) return false;
+    } else {
+      if (!record.sessionId || !this.hasNativeSessionRecord(record)) return false;
+      if (view.rounds.some(round => round.steps.some(step => step.input?.run_in_background === true))) return false;
+    }
     if (!['review', 'question', 'waiting', 'interrupted'].includes(view.state)) return false;
     if (view.pendingInputs.length > 0) return false;
     if (view.approvals.some(approval => approval.status === 'pending')) return false;
@@ -1231,7 +1322,8 @@ export class LocalStageExecutor implements StageExecutor {
     return true;
   }
 
-  private async parkAgyRun(
+  /** 关闭输入让 CLI 正常退出（超时再强停），记下休眠；会话 id 补进记录，唤醒时按它接回 */
+  private async parkRun(
     stage: StageTask,
     record: LocalRecord,
     dir: string,
@@ -1239,7 +1331,7 @@ export class LocalStageExecutor implements StageExecutor {
     reason: LocalParkReason,
     message: string,
   ): Promise<StageResult> {
-    const agySessionId = this.agyState(dir)?.sessionId;
+    const nativeSessionId = record.engine === 'agy' ? this.agyState(dir)?.sessionId : record.engine === 'codex' ? readCodexState(dir).threadId : undefined;
     if (!inbox.closed()) inbox.close();
     const deadline = Date.now() + GRACEFUL_PARK_WAIT_MS;
     let stoppedGracefully = false;
@@ -1275,7 +1367,7 @@ export class LocalStageExecutor implements StageExecutor {
     }
     const parked: LocalRecord = {
       ...latest,
-      ...(agySessionId && !latest.sessionId ? { sessionId: agySessionId } : {}),
+      ...(nativeSessionId && !latest.sessionId ? { sessionId: nativeSessionId } : {}),
       parkedAt: new Date().toISOString(),
       parkedReason: reason,
       parkedMessage: message,
@@ -1288,26 +1380,30 @@ export class LocalStageExecutor implements StageExecutor {
     return { output: view.rounds.at(-1)?.conclusion ?? '', needsAttention: message };
   }
 
-  /** 检查并执行 agy 的切号回收或空闲休眠；返回 StageResult 表示已休眠退出，否则返回 undefined 与更新后的 lastActivityAt */
-  private async maybeParkAgy(
+  /** 检查并执行 agy 的切号回收或三引擎的空闲休眠；返回 StageResult 表示已休眠退出，否则返回 undefined 与更新后的 lastActivityAt */
+  private async maybeParkIdle(
     stage: StageTask,
     record: LocalRecord,
     inbox: AttemptInbox,
     lastActivityAt: number,
   ): Promise<{ result?: StageResult; lastActivityAt: number }> {
+    const idleTimeoutMs = record.engine === 'agy'
+      ? this.options.agyIdleTimeoutMs ?? DEFAULT_AGY_IDLE_TIMEOUT_MS
+      : this.options.idleTimeoutMs ?? DEFAULT_IDLE_TIMEOUT_MS;
+    const idle = idleTimeoutMs > 0 && Date.now() - lastActivityAt >= idleTimeoutMs;
+    // 跟随循环每 50～100ms 调一次：Claude / Codex 没有切号回收，没到空闲时限就不读任何文件
+    if (record.engine !== 'agy' && !idle) return { lastActivityAt };
     const latestRecord = this.record(stage) ?? record;
     if (latestRecord.parkedAt || latestRecord.handedOffAt || latestRecord.acceptedAt) {
       return { lastActivityAt };
     }
     const dir = this.dir(stage);
-    const retireRequest = readJson<RetireRequestPayload>(join(dir, 'retire-request.json'));
-    const agyIdleTimeoutMs = this.options.agyIdleTimeoutMs ?? DEFAULT_AGY_IDLE_TIMEOUT_MS;
+    const retireRequest = latestRecord.engine === 'agy' ? readJson<RetireRequestPayload>(join(dir, 'retire-request.json')) : undefined;
     if (retireRequest) {
       const view = this.session(stage);
-      const agyState = this.agyState(dir);
-      if (this.isAgySafeToPark(latestRecord, view, agyState)) {
+      if (this.isSafeToPark(latestRecord, view, dir)) {
         return {
-          result: await this.parkAgyRun(stage, latestRecord, dir, inbox, retireRequest.reason, retireRequest.message),
+          result: await this.parkRun(stage, latestRecord, dir, inbox, retireRequest.reason, retireRequest.message),
           lastActivityAt,
         };
       }
@@ -1317,12 +1413,11 @@ export class LocalStageExecutor implements StageExecutor {
       }
       return { lastActivityAt };
     }
-    if (agyIdleTimeoutMs > 0 && Date.now() - lastActivityAt >= agyIdleTimeoutMs) {
+    if (idle) {
       const view = this.session(stage);
-      const agyState = this.agyState(dir);
-      if (this.isAgySafeToPark(latestRecord, view, agyState)) {
+      if (this.isSafeToPark(latestRecord, view, dir)) {
         return {
-          result: await this.parkAgyRun(stage, latestRecord, dir, inbox, 'idle', '会话空闲已休眠，下次发消息将自动恢复'),
+          result: await this.parkRun(stage, latestRecord, dir, inbox, 'idle', '会话空闲已休眠，下次发消息将自动恢复'),
           lastActivityAt,
         };
       }
@@ -1342,6 +1437,7 @@ export class LocalStageExecutor implements StageExecutor {
     let buffer = '';
     let initialReplayDone = false;
     let lastInboxCount = inbox.entries().length;
+    let lastAcked = inbox.acked();
     let lastActivityAt = Math.max(Date.parse(record.lastTurnEndedAt ?? '') || 0, Date.parse(record.startedAt) || 0) || Date.now();
     const runKey = `${stage.id}:${stage.attempts}`;
     let wakePending: (() => void) | undefined;
@@ -1420,12 +1516,14 @@ export class LocalStageExecutor implements StageExecutor {
         const request = record.engine === 'agy' ? agyPermissionRequest(line) : record.engine === 'codex' ? codexServerRequest(line, codexDriver?.fileChanges) : claudeApprovalRequest(line);
         if (request) {
           const unsupportedCodex = record.engine === 'codex' && 'unsupported' in request && request.unsupported;
+          // 向人提问不是权限问题：全量放开也要等人作答
+          const asksUser = questionsOf(request).length > 0;
           const activeMode = coerceStoredPermissionMode(this.record(stage)?.permissionMode);
           const alreadyHandled = inbox.approvals().some(candidate => candidate.id === request.id)
             || inbox.entries().some(entry => (entry.kind === 'approval' || entry.kind === 'approval_auto') && entry.requestId === request.id);
           // 核心重启后从日志开头重放：已登记或已回答（含全量放开时的自动允许）的请求一律跳过，
           // 否则自动允许过的请求会被重新登记成待审批卡片，Codex 不支持的回调还会因重复回答抛错
-          if (!alreadyHandled && !unsupportedCodex && activeMode === 'bypassPermissions' && !inbox.closed()) {
+          if (!alreadyHandled && !unsupportedCodex && !asksUser && activeMode === 'bypassPermissions' && !inbox.closed()) {
             const responder = record.engine === 'agy' ? agyApprovalLine : record.engine === 'codex' ? codexApprovalLine : claudeApprovalLine;
             inbox.send(responder(request, true, ''), {
               actor: 'core', kind: 'approval_auto', requestId: request.id, allow: true, text: '全量放开自动允许',
@@ -1435,6 +1533,9 @@ export class LocalStageExecutor implements StageExecutor {
             if (unsupportedCodex) inbox.answer(request.id, false, 'core', '驾驶舱暂不支持此 Codex 回调', codexApprovalLine);
           }
         }
+        // Codex 撤回请求或这一轮结束（含被打断）：还没回答的审批 / 提问随之作废，卡片消失，不再挡住验收与休眠
+        const endedRequests = record.engine === 'codex' ? codexEndedRequests(line) : undefined;
+        if (endedRequests && inbox.cancelRequests(endedRequests, endedRequests.reason)) this.sessionCache.delete(stage.id);
         agyDriver?.line(line);
         codexDriver?.line(line);
         if (codexDriver) {
@@ -1645,6 +1746,7 @@ export class LocalStageExecutor implements StageExecutor {
           }
         }
       }
+      this.notifySessionChange(stage.id);
     };
     try {
       for (;;) {
@@ -1659,12 +1761,21 @@ export class LocalStageExecutor implements StageExecutor {
         if (!initialReplayDone) {
           initialReplayDone = true;
           lastInboxCount = inbox.entries().length;
+          lastAcked = inbox.acked();
         } else {
           const curInboxCount = inbox.entries().length;
+          const curAcked = inbox.acked();
+          let inboxChanged = false;
           if (curInboxCount !== lastInboxCount) {
             lastInboxCount = curInboxCount;
             lastActivityAt = Date.now();
+            inboxChanged = true;
           }
+          if (curAcked !== lastAcked) {
+            lastAcked = curAcked;
+            inboxChanged = true;
+          }
+          if (inboxChanged) this.notifySessionChange(stage.id);
         }
         const handoffRequest = readJson<{ mode: LocalEscapeMode; actor: string }>(join(this.dir(stage), 'handoff-request.json'));
         if (handoffRequest && !this.record(stage)?.handedOffAt) {
@@ -1748,10 +1859,10 @@ export class LocalStageExecutor implements StageExecutor {
               }
             }
           }
-          const check = await this.maybeParkAgy(stage, record, inbox, lastActivityAt);
-          lastActivityAt = check.lastActivityAt;
-          if (check.result) return check.result;
         }
+        const idleCheck = await this.maybeParkIdle(stage, record, inbox, lastActivityAt);
+        lastActivityAt = idleCheck.lastActivityAt;
+        if (idleCheck.result) return idleCheck.result;
         const state = readJson<{ exitedAt?: string; exitCode?: number; error?: string }>(join(this.dir(stage), 'receipts', 'state.json'));
         if (state?.exitedAt) {
           await readOutput();
@@ -1792,9 +1903,10 @@ export class LocalStageExecutor implements StageExecutor {
           this.cleanupAgyHome(this.dir(stage));
           return { output: this.session(stage).rounds.at(-1)?.conclusion ?? '', needsAttention: '本机会话进程已中断，原 worktree 与会话记录已保留' };
         }
-        await waitTick(100);
+        await waitTick(this.sessionListeners.has(stage.id) ? 50 : 100);
       }
     } finally {
+      this.notifySessionChange(stage.id);
       signal.removeEventListener('abort', wake);
       this.activeAgyRuns.delete(runKey);
     }
@@ -2074,14 +2186,11 @@ export class LocalStageExecutor implements StageExecutor {
       const path = stageLogPath(this.options.dataDir, stage.id, item.attempt);
       const rolloutPath = item.record.engine === 'codex' ? this.codexRolloutPath(item.record) : undefined;
       if (item === latestChainItem) currentRolloutPath = rolloutPath;
-      const rolloutLog = rolloutPath && existsSync(rolloutPath) ? readFileSync(rolloutPath, 'utf8') : undefined;
-      const rawLog = item.record.engine === 'codex' || attemptEntries.some(e => e.kind === 'command') ? readAttemptLog(path) : '';
-      const replay: { rounds: SessionRound[]; snapshotKeys?: Array<string | undefined>; pendingInputs: SessionInput[]; contextUsage?: SessionContextUsage; hasOpenWakeup?: boolean } = item.record.engine === 'codex'
-        ? parseCodexSessionRounds(rawLog, attemptEntries, attemptAcked, rolloutLog)
-        : this.replayAttempt(item, stage, attemptEntries, attemptAcked);
-      contextUsage = mergeSessionContextUsage(contextUsage, replay.contextUsage);
+      const rawLog = attemptEntries.some(e => e.kind === 'command') ? readAttemptLog(path) : '';
       const isParkedCurrent = item.attempt === stage.attempts && this.isParkedRecord(stage, item.record);
       const attemptEnded = item.attempt < stage.attempts || isParkedCurrent || stage.status === 'needs_attention' || stage.status === 'failed' || stage.status === 'completed';
+      const replay = this.replayAttempt(item, stage, attemptEntries, attemptAcked, rolloutPath, attemptEnded);
+      contextUsage = mergeSessionContextUsage(contextUsage, replay.contextUsage);
       const roundBase = orderedRounds.length;
       const saved = this.ledger(item.dir)?.rounds;
       const savedByKey = new Map<string, { index: number; snapshot: NonNullable<typeof saved>[number] }>();
@@ -2276,6 +2385,20 @@ export class LocalStageExecutor implements StageExecutor {
           ...(pendingWakeup.skills?.length ? { skills: pendingWakeup.skills } : {}),
         }];
       }
+    } else if (stage.status !== 'completed' && record?.engine === 'codex' && record.resumedFrom !== undefined && !pendingInputs.length
+      && !inbox.entries().some(entry => entry.kind === 'prompt')) {
+      // 接回来的 Codex（休眠唤醒或交接）：第一条输入要等 thread/resume 成功后才发，先存在 prompt.json；
+      // 还没发出时显示为未送达，接回失败时用户仍看得到这条消息，可以重发
+      const prompt = readCodexPrompt(record.controlDir);
+      if (prompt) {
+        pendingInputs = [{
+          seq: 0,
+          text: prompt.label ?? prompt.text,
+          at: record.startedAt,
+          delivered: false,
+          ...(prompt.attachments?.length ? { attachments: prompt.attachments.map(publicAttachment) } : {}),
+        }];
+      }
     }
     const last = rounds.at(-1);
     const handedOff = Boolean(record?.handedOffAt);
@@ -2360,7 +2483,7 @@ export class LocalStageExecutor implements StageExecutor {
         ...(stage.status === 'claimed' && record?.retireAfterTurn ? { retireAfterTurn: true } : {}),
         ...(() => {
           const pending = stage.status === 'claimed' && record && !record.switchedAt ? readJson<SessionSwitch & { blocked?: string }>(join(record.controlDir, 'switch-request.json')) : undefined;
-          return pending ? { pendingSwitch: { requestId: pending.requestId, agentId: pending.agentId, requestedAt: pending.requestedAt,
+          return pending ? { pendingSwitch: { requestId: pending.requestId, agentId: pending.agentId, requestedAt: pending.requestedAt, ...(pending.fresh ? { fresh: true } : {}),
             ...(pending.fromAgentId ? { fromAgentId: pending.fromAgentId } : {}), ...(pending.note ? { note: pending.note } : {}),
             ...(pending.blocked ? { blocked: pending.blocked } : {}) } } : {};
         })(),
@@ -2546,14 +2669,28 @@ export class LocalStageExecutor implements StageExecutor {
     return this.options.env?.CODEX_HOME ?? process.env.CODEX_HOME ?? join(this.options.env?.HOME ?? process.env.HOME ?? homedir(), '.codex');
   }
 
+  /**
+   * 这次尝试的 Codex rollout 文件。会话签名每次刷新都会对链上每个 Codex 尝试调一次，
+   * 所以先用已知位置（交出时记下的 / codex.json 里 Codex 报告的 sessionPath），都不可用时才遍历整个 sessions 目录
+   * （本机 133 个目录约 6～20ms 一次，会话流每秒最多推 20 次）。遍历结果按线程缓存 10 秒，找不到也缓存
+   * （rollout 被 Codex 归档移走后会一直找不到）；新线程靠 codex.json 的 sessionPath 立即命中，不受缓存影响。
+   */
   private codexRolloutPath(record: LocalRecord, preferred?: string): string | undefined {
-    const threadId = record.sessionId ?? readCodexState(record.controlDir).threadId;
+    const state = readCodexState(record.controlDir);
+    const threadId = record.sessionId ?? state.threadId;
     if (!threadId) return undefined;
-    const files = codexSessionFiles(this.codexHome(), threadId);
-    if (preferred && files.includes(preferred)) return preferred;
-    const reported = readCodexState(record.controlDir).sessionPath;
-    if (reported && files.includes(reported)) return reported;
-    return files.sort((a, b) => statSync(b).mtimeMs - statSync(a).mtimeMs)[0];
+    const home = this.codexHome();
+    if (preferred && isCodexRolloutFile(home, threadId, preferred)) return preferred;
+    if (state.sessionPath && isCodexRolloutFile(home, threadId, state.sessionPath)) return state.sessionPath;
+    const cached = this.codexRolloutCache.get(threadId);
+    if (cached && Date.now() - cached.checkedAt < 10_000 && (!cached.path || existsSync(cached.path))) return cached.path;
+    // 文件可能在遍历与 stat 之间被 Codex 归档移走：stat 失败的按最旧处理，不抛出
+    const mtime = (path: string) => { try { return statSync(path).mtimeMs; } catch { return 0; } };
+    const path = codexSessionFiles(home, threadId).sort((a, b) => mtime(b) - mtime(a))[0];
+    this.codexRolloutCache.delete(threadId);
+    this.codexRolloutCache.set(threadId, { ...(path ? { path } : {}), checkedAt: Date.now() });
+    if (this.codexRolloutCache.size > 200) this.codexRolloutCache.delete(this.codexRolloutCache.keys().next().value!);
+    return path;
   }
 
   /** Native Codex writer locks remain the final guard when a desktop app-server has no thread id in argv. */
@@ -2950,14 +3087,11 @@ export class LocalStageExecutor implements StageExecutor {
       git(record.worktree, 'update-ref', ref, commit, '');
     }
     const diffBase = isLocalToWorktree ? snapshotHead : record.base!;
-    const { fileList, patch } = handoffChanges(record.worktree, diffBase, snapshotTree);
-    const block = markdownBlock;
+    const { files, patch } = handoffChanges(record.worktree, diffBase, snapshotTree);
     const sourceState = handoffStateLabel(last.state);
     const sourceRole = options?.sourceAgent?.role ?? stage.agentId ?? item.requestedAgents?.develop ?? '源 Agent';
     const sourceRoleLine = `${sourceRole}${options?.sourceAgent?.engine ? `（${options.sourceAgent.engine}）` : ''}`;
     const attachments = collectHandoffAttachments(this.attachments, view.rounds, view.pendingInputs, item.attachments);
-    const handedOffIds = new Set(attachments.map(att => att.id));
-    const conversation = formatHandoffConversation(view.rounds, view.pendingInputs, item.goal, sourceRole, handedOffIds);
     const defaultInstruction = isLocalToWorktree
       ? '在独立 Worktree 中基于源本地会话的讨论结论继续实现并验证。'
       : last.state === 'review'
@@ -2968,17 +3102,23 @@ export class LocalStageExecutor implements StageExecutor {
         ? '此会话从同项目本地会话转出到独立 Worktree，已将主仓库当时的未提交改动一并冻结带入新工作区；主仓库本身保持不变。'
         : '此会话从同项目本地会话转出到独立 Worktree，基于主仓库干净 HEAD 创建（未带入主仓库未提交改动）；主仓库本身保持不变。'
       : '以下是固定版本的来源资料。新 worktree 已包含完整快照，来源会话保持独立。';
-    const goal = [
-      `来自 #${item.id.slice(0, 6).toUpperCase()} 的结论与改动（第 ${round} 轮）`,
-      `本轮要求：${instruction || defaultInstruction}`,
-      snapshotIntro,
-      `源任务：${item.title}\n源工作项：${item.id}\n源执行角色：${sourceRoleLine}\n源轮次状态：${sourceState}\n快照提交：${commit}`,
-      `## 源目标\n${block(item.goal)}`,
-      ...(options?.sourceAgent?.prompt?.trim() ? [`## 源角色设定\n${block(options.sourceAgent.prompt.trim())}`] : []),
-      `## 最近对话记录\n${block(conversation, 'markdown')}`,
-      `## 源结论\n${block(last.conclusion || '该轮没有文字结论，请结合快照、对话记录与源目标继续核实。')}`, `## 累计改动清单\n${block(fileList)}`,
-      patch === undefined ? `diff 过大，未内嵌；完整改动已在快照中。可运行 git diff ${diffBase} ${commit} -- 查看。` : `## 源改动\n${block(patch || '没有文本差异', 'diff')}`,
-    ].join('\n\n');
+    // NX-05 方式 A：分层提纯并限总长度；一键转交在 HTTP 事务里同步准备，不走方式 B
+    const goal = buildHandoffBriefing({
+      intro: [
+        `来自 #${item.id.slice(0, 6).toUpperCase()} 的结论与改动（第 ${round} 轮）`,
+        `本轮要求：${instruction || defaultInstruction}`,
+        snapshotIntro,
+        `源任务：${item.title}\n源工作项：${item.id}\n源执行角色：${sourceRoleLine}\n源轮次状态：${sourceState}\n快照提交：${commit}`,
+      ],
+      goal: item.goal, goalTitle: '源目标',
+      extraSections: options?.sourceAgent?.prompt?.trim() ? [{ title: '源角色设定', body: options.sourceAgent.prompt.trim() }] : [],
+      rounds: view.rounds, pendingInputs: view.pendingInputs,
+      speaker: () => sourceRole,
+      handedOffIds: new Set(attachments.map(att => att.id)),
+      conversationTitle: '最近对话记录',
+      conclusion: last.conclusion || '该轮没有文字结论，请结合快照、对话记录与源目标继续核实。', conclusionTitle: '源结论',
+      changes: { label: isLocalToWorktree ? '相对主仓库 HEAD' : `相对会话起点 ${diffBase.slice(0, 12)}`, files, ...(patch !== undefined ? { patch } : {}), diffCommand: `git diff ${diffBase} ${commit}` },
+    });
     return {
       source: {
         requestId, workItemId: item.id, stageId: stage.id, attempt: stage.attempts, round, controlVersion: item.controlVersion,
@@ -3006,7 +3146,9 @@ export class LocalStageExecutor implements StageExecutor {
     if (record.acceptedAt) throw new Error('会话已验收，不能再交接');
     if (record.handedOffAt) throw new Error('会话在别处继续，请先接回来再交接');
     if (record.parkedAt) throw new Error('会话正在休眠，请先唤醒再交接');
-    if ((record.agentId ?? stage.agentId) === request.agentId) throw new Error('请选择另一个 Agent');
+    const sameAgent = (record.agentId ?? stage.agentId) === request.agentId;
+    if (request.fresh && !sameAgent) throw new Error('带摘要新开会话只能由当前 Agent 接着做');
+    if (!request.fresh && sameAgent) throw new Error('请选择另一个 Agent');
     const path = join(this.dir(stage), 'switch-request.json');
     const existing = readJson<SessionSwitch>(path);
     if (existing) {
@@ -3056,7 +3198,11 @@ export class LocalStageExecutor implements StageExecutor {
    * 本会话交接的第一条输入：在同一个 worktree 上直接接着做，不附快照提交。
    * 接回目标 Agent 自己的原会话时只补它离开之后的轮次，否则带最近的完整对话（沿用 CK-09 的长度上限）。
    */
-  private switchBriefing(stage: StageTask, item: WorkItem, request: SessionSwitch, nativeAttempt: number | undefined, source: LocalRecord): string {
+  /**
+   * 本会话交接与带摘要新开会话的第一条输入（NX-05）：按 handoff-briefing.ts 的方式 A 分层提纯、限总长度；
+   * 配了方式 B（handoffSummarizer）时先试模型摘要，超时或失败回退方式 A。
+   */
+  private async switchBriefing(stage: StageTask, item: WorkItem, request: SessionSwitch, nativeAttempt: number | undefined, source: LocalRecord): Promise<string> {
     const fromAttempt = stage.resumedFrom!;
     const chainOf = (attempts: number) => this.sessionChain({ ...stage, attempts });
     const view = this.sessionUncached({ ...stage, attempts: fromAttempt }, 'auto', chainOf(fromAttempt)).value;
@@ -3072,28 +3218,38 @@ export class LocalStageExecutor implements StageExecutor {
         })()
       : undefined;
     const attachments = collectHandoffAttachments(this.attachments, rounds, view.pendingInputs, nativeAttempt === undefined ? item.attachments : []);
-    const conversation = rounds.length
-      ? formatHandoffConversation(rounds, view.pendingInputs, item.goal, round => round.agent?.id ?? from, new Set(attachments.map(att => att.id)))
-      : '（你离开之后还没有新的对话）';
     const defaultInstruction = last?.state === 'review' ? '先核对上面的结论与改动，需要时继续修复并验证。' : '接着上面的目标继续处理；需要用户补充的信息请明确问出。';
     const dirLabel = source.workspaceMode === 'local' ? '本地目录' : 'worktree';
     const refLabel = source.isGitRepo === false ? '非 Git 目录' : source.branch ? `分支 ${source.branch}` : '分离 HEAD';
-    return [
-      `## 本会话交接`,
-      `你现在接手 #${item.id.slice(0, 6).toUpperCase()}「${item.title}」这个会话，在同一个 ${dirLabel} 上直接接着做。之前由 ${from} 做到第 ${last?.number ?? 0} 轮，它已经停下，现在只有你在写这个目录。`,
-      `- ${dirLabel}：${source.worktree}（${refLabel}），文件就是最新状态，不需要切换分支或拉取快照。`,
-      ...(nativeAttempt === undefined ? [] : ['- 你之前在这个会话里做过，之后由别的 Agent 接手；下面只列出你离开之后的对话与改动。']),
-      `本轮要求：${request.note?.trim() || defaultInstruction}`,
-      `## 会话目标\n${markdownBlock(item.goal)}`,
-      `## ${nativeAttempt === undefined ? '最近对话记录' : '你离开期间的对话'}\n${markdownBlock(conversation, 'markdown')}`,
-      `## 最新结论\n${markdownBlock(last?.conclusion || '上一轮没有文字结论，请结合对话记录与改动继续核实。')}`,
-      ...(diffInfo
-        ? [
-            `## 累计改动清单（相对会话起点 ${source.base!.slice(0, 12)}）\n${markdownBlock(diffInfo.fileList)}`,
-            diffInfo.patch === undefined ? `diff 过大，未内嵌；可运行 git diff ${source.base} 查看。` : `## 改动\n${markdownBlock(diffInfo.patch || '没有文本差异', 'diff')}`,
-          ]
-        : ['（当前目录不是 Git 仓库或尚无提交基线，无代码 diff）']),
-    ].join('\n\n');
+    const intro = request.fresh
+      ? [
+          `## 换一个干净的上下文接着做`,
+          `这是 #${item.id.slice(0, 6).toUpperCase()}「${item.title}」这个会话的延续：上一段上下文接近上限，用户让你在新的上下文里接着做。下面是之前 ${last?.number ?? 0} 轮的摘要，同一个 ${dirLabel} 上的文件就是最新状态。`,
+        ]
+      : [
+          `## 本会话交接`,
+          `你现在接手 #${item.id.slice(0, 6).toUpperCase()}「${item.title}」这个会话，在同一个 ${dirLabel} 上直接接着做。之前由 ${from} 做到第 ${last?.number ?? 0} 轮，它已经停下，现在只有你在写这个目录。`,
+        ];
+    const input: BriefingInput = {
+      intro: [
+        ...intro,
+        `- ${dirLabel}：${source.worktree}（${refLabel}），文件就是最新状态，不需要切换分支或拉取快照。`,
+        ...(nativeAttempt === undefined ? [] : ['- 你之前在这个会话里做过，之后由别的 Agent 接手；下面只列出你离开之后的对话与改动。']),
+        '- 下面是提纯后的摘要：更早的轮次每轮只保留一句话，细节以文件与 git 历史为准，需要时自己查看。',
+        `本轮要求：${request.note?.trim() || defaultInstruction}`,
+      ],
+      goal: item.goal,
+      rounds, pendingInputs: view.pendingInputs,
+      speaker: round => round.agent?.id ?? from,
+      handedOffIds: new Set(attachments.map(att => att.id)),
+      conversationTitle: nativeAttempt === undefined ? '最近对话记录' : '你离开期间的对话',
+      emptyConversation: '（你离开之后还没有新的对话）',
+      conclusion: last?.conclusion || '上一轮没有文字结论，请结合对话记录与改动继续核实。',
+      ...(diffInfo ? { changes: { label: `相对会话起点 ${source.base!.slice(0, 12)}`, files: diffInfo.files, ...(diffInfo.patch !== undefined ? { patch: diffInfo.patch } : {}), diffCommand: `git diff ${source.base}` } } : {}),
+    };
+    const summarizer = this.options.handoffSummary?.enabled ? this.options.handoffSummarizer : undefined;
+    const result = await briefingWithSummarizer(input, summarizer, this.options.handoffSummary?.timeoutMs ?? DEFAULT_HANDOFF_SUMMARY_TIMEOUT_MS);
+    return result.text;
   }
 
   async escape(
@@ -3290,7 +3446,7 @@ export class LocalStageExecutor implements StageExecutor {
     if (record.engine === 'claude-code') return Boolean(record.sessionId && this.sessionFileExists(record.sessionId));
     if (record.engine === 'codex') {
       const sessionId = record.sessionId ?? readCodexState(record.controlDir).threadId;
-      return Boolean(sessionId && codexSessionFiles(this.codexHome(), sessionId).length);
+      return Boolean(sessionId && this.codexRolloutPath({ ...record, sessionId }));
     }
     return Boolean(record.sessionId || this.agyState(record.controlDir)?.sessionId);
   }
@@ -3305,13 +3461,9 @@ export class LocalStageExecutor implements StageExecutor {
       delivered: entry.seq <= attemptAcked,
       ...(attemptOffsets[entry.seq] !== undefined ? { logOffset: attemptOffsets[entry.seq] } : {}),
     }));
-    const path = stageLogPath(this.options.dataDir, stage.id, attempt);
     const rolloutPath = record.engine === 'codex' ? this.codexRolloutPath(record) : undefined;
-    const rolloutLog = rolloutPath && existsSync(rolloutPath) ? readFileSync(rolloutPath, 'utf8') : undefined;
-    const rawLog = record.engine === 'codex' ? readAttemptLog(path) : '';
-    const replay = record.engine === 'codex'
-      ? parseCodexSessionRounds(rawLog, attemptEntries, attemptAcked, rolloutLog)
-      : this.replayAttempt({ attempt, dir, record }, stage, attemptEntries, attemptAcked);
+    const ended = attempt < stage.attempts || stage.status !== 'claimed';
+    const replay = this.replayAttempt({ attempt, dir, record }, stage, attemptEntries, attemptAcked, rolloutPath, ended);
     return replay.rounds;
   }
 
@@ -3451,7 +3603,8 @@ export class LocalStageExecutor implements StageExecutor {
     const codexSkills: CodexSkillInput[] = record.engine === 'codex'
       ? skills.filter(s => s.name && s.path).map(s => ({ name: s.name, path: s.path, ...(s.displayName ? { displayName: s.displayName } : {}), ...(s.scope ? { scope: s.scope } : {}) }))
       : [];
-    const promptText = record.engine === 'claude-code' ? body : `${body}\n\n${SESSION_STATUS_PROMPT}`;
+    // Claude Code 的状态约定在 --append-system-prompt 里、新开的 Codex 线程在 developerInstructions 里，消息本身不再拼
+    const promptText = record.engine === 'claude-code' || record.statusInThread ? body : `${body}\n\n${SESSION_STATUS_PROMPT}`;
     this.writePendingWakeupAtomic(stage, {
       kind: 'prompt',
       actor,
@@ -3520,9 +3673,13 @@ export class LocalStageExecutor implements StageExecutor {
   }
 
   private approvals(inbox: AttemptInbox): ApprovalView[] {
-    return inbox.approvals().map(request => ({ id: request.id, tool: request.tool, detail: approvalDetail(request), at: request.at,
-      ...(request.method === 'item/permissions/requestApproval' ? { scope: 'turn' as const } : {}),
-      status: request.status, ...(request.by ? { by: request.by, decidedAt: request.decidedAt } : {}) }));
+    return inbox.approvals().map(request => {
+      const questions = questionsOf(request);
+      return { id: request.id, tool: request.tool, detail: approvalDetail(request), at: request.at,
+        ...(request.method === 'item/permissions/requestApproval' ? { scope: 'turn' as const } : {}),
+        status: request.status, ...(request.by ? { by: request.by, decidedAt: request.decidedAt } : {}),
+        ...(questions.length ? { questions } : {}), ...(request.answers ? { answers: request.answers } : {}) };
+    });
   }
 
   async liveState(stage: StageTask) {
@@ -3553,15 +3710,18 @@ export class LocalStageExecutor implements StageExecutor {
       ? { skills: skills.map(s => ({ name: s.name, ...(s.displayName ? { displayName: s.displayName } : {}), ...(s.scope ? { scope: s.scope } : {}) })) }
       : {};
     const shown = { ...(delivered.length ? { attachments: delivered.map(publicAttachment) } : {}), ...publicSkills };
+    let seq: number;
     if (record?.engine === 'codex') {
       const codexTurn = codexTurnSettings(coerceStoredPermissionMode(record.permissionMode));
-      return codexSendText(this.inbox(stage), this.dir(stage), `${body}\n\n${SESSION_STATUS_PROMPT}`, actor, codexTurn.approvalPolicy, text, codexTurn.sandboxPolicy, record.requestedModel, delivered, record.requestedEffort, skills);
-    }
-    if (record?.engine === 'agy') {
+      seq = codexSendText(this.inbox(stage), this.dir(stage), record.statusInThread ? body : `${body}\n\n${SESSION_STATUS_PROMPT}`, actor, codexTurn.approvalPolicy, text, codexTurn.sandboxPolicy, record.requestedModel, delivered, record.requestedEffort, skills);
+    } else if (record?.engine === 'agy') {
       if (!record.sessionId) throw new Error('agy ACP 会话尚未建立');
-      return this.inbox(stage).send(seq => agyPromptLine(seq, record.sessionId!, `${body}\n\n${SESSION_STATUS_PROMPT}`, inlineImages(delivered)), { text, actor, method: 'session/prompt', ...shown });
+      seq = this.inbox(stage).send(nextSeq => agyPromptLine(nextSeq, record.sessionId!, `${body}\n\n${SESSION_STATUS_PROMPT}`, inlineImages(delivered)), { text, actor, method: 'session/prompt', ...shown });
+    } else {
+      seq = this.inbox(stage).send(claudeUserLine(body, inlineImages(delivered)), { text, actor, ...shown });
     }
-    return this.inbox(stage).send(claudeUserLine(body, inlineImages(delivered)), { text, actor, ...shown });
+    this.notifySessionChange(stage.id);
+    return seq;
   }
 
   /**
@@ -3588,6 +3748,7 @@ export class LocalStageExecutor implements StageExecutor {
       if (name === 'compact') {
         if (busy) throw new Error('当前轮次仍在运行，请等待当前轮结束后再压缩上下文');
         const seq = codexCompact(this.inbox(stage), this.dir(stage), actor);
+        this.notifySessionChange(stage.id);
         return {
           accepted: true, seq, isMaintenanceCommand: true,
           event: { id: `a${stage.attempts}-cmd-${seq}`, seq, at: new Date().toISOString(), afterRound: view.rounds.length, command: 'compact', status: 'running', summary: '正在压缩上下文…' },
@@ -3596,6 +3757,7 @@ export class LocalStageExecutor implements StageExecutor {
       if (name === 'review') {
         if (busy) throw new Error('当前轮次仍在运行，请等待当前轮结束后再发起评审');
         const seq = codexStartReview(this.inbox(stage), this.dir(stage), actor, args);
+        this.notifySessionChange(stage.id);
         return { accepted: true, seq, isMaintenanceCommand: false };
       }
       throw new Error(`Codex 暂不支持原生命令 /${name}`);
@@ -3608,6 +3770,7 @@ export class LocalStageExecutor implements StageExecutor {
         const seq = this.inbox(stage).send(nextSeq => agyPromptLine(nextSeq, record.sessionId!, cmdText), {
           actor, kind: 'command', commandName: 'compact', method: 'session/prompt', text: cmdText,
         });
+        this.notifySessionChange(stage.id);
         return {
           accepted: true, seq, isMaintenanceCommand: true,
           event: { id: `a${stage.attempts}-cmd-${seq}`, seq, at: new Date().toISOString(), afterRound: view.rounds.length, command: 'compact', status: 'running', summary: '正在压缩上下文…' },
@@ -3617,6 +3780,7 @@ export class LocalStageExecutor implements StageExecutor {
         const seq = this.inbox(stage).send(nextSeq => agyPromptLine(nextSeq, record.sessionId!, `${cmdText}\n\n${SESSION_STATUS_PROMPT}`), {
           actor, method: 'session/prompt', text: cmdText,
         });
+        this.notifySessionChange(stage.id);
         return { accepted: true, seq, isMaintenanceCommand: false };
       }
       throw new Error(`agy 暂不支持原生命令 /${name}`);
@@ -3628,6 +3792,7 @@ export class LocalStageExecutor implements StageExecutor {
       const seq = this.inbox(stage).send(claudeUserLine(cmdText), {
         actor, kind: 'command', commandName: name, text: cmdText,
       });
+      this.notifySessionChange(stage.id);
       const summary = name === 'compact' ? '正在压缩上下文…'
         : name === 'clear' ? '正在清空上下文…'
         : name === 'context' ? '正在读取上下文占用…'
@@ -3640,6 +3805,7 @@ export class LocalStageExecutor implements StageExecutor {
     if (name === 'review') {
       if (busy) throw new Error('当前轮次仍在运行，请等待当前轮结束后再发起评审');
       const seq = this.inbox(stage).send(claudeUserLine(cmdText), { actor, text: cmdText });
+      this.notifySessionChange(stage.id);
       return { accepted: true, seq, isMaintenanceCommand: false };
     }
     throw new Error(`Claude Code 暂不支持原生命令 /${name}`);
@@ -3673,6 +3839,7 @@ export class LocalStageExecutor implements StageExecutor {
     if (interrupted) {
       writeJson(join(effective.dir, 'local.json'), { ...record, permissionMode: normalized });
       this.sessionCache.delete(stage.id);
+      this.notifySessionChange(stage.id);
       return { from };
     }
     if (!record.sessionId) throw new Error(`${record.engine} 会话尚未建立，不能切换权限模式`);
@@ -3694,6 +3861,7 @@ export class LocalStageExecutor implements StageExecutor {
         inbox.answer(pending.id, true, actor, '', responder);
       }
     }
+    this.notifySessionChange(stage.id);
     return { from, ...(seq !== undefined ? { seq } : {}) };
   }
   async setModel(stage: StageTask, model: string, actor: string): Promise<{ from: string; to: string; seq?: number; appliesNextTurn?: boolean }> {
@@ -3732,6 +3900,7 @@ export class LocalStageExecutor implements StageExecutor {
         delete next.effortError;
       }
       writeJson(join(this.dir(stage), 'local.json'), next);
+      this.notifySessionChange(stage.id);
       return { from, to: target, appliesNextTurn: true };
     }
 
@@ -3761,6 +3930,7 @@ export class LocalStageExecutor implements StageExecutor {
       }
     }
     writeJson(join(this.dir(stage), 'local.json'), next);
+    this.notifySessionChange(stage.id);
     return { from, to: target, seq };
   }
   async setEffort(stage: StageTask, effort: string, actor: string): Promise<{ from: string; to: string; seq?: number; appliesNextTurn?: boolean }> {
@@ -3788,6 +3958,7 @@ export class LocalStageExecutor implements StageExecutor {
       const next: LocalRecord = { ...record, requestedEffort: target };
       delete next.effortError;
       writeJson(join(this.dir(stage), 'local.json'), next);
+      this.notifySessionChange(stage.id);
       return { from, to: target, appliesNextTurn: true };
     }
 
@@ -3811,30 +3982,44 @@ export class LocalStageExecutor implements StageExecutor {
     const next: LocalRecord = { ...record, requestedEffort: target };
     delete next.effortError;
     writeJson(join(this.dir(stage), 'local.json'), next);
+    this.notifySessionChange(stage.id);
     return { from, to: target, seq };
   }
   async takeOver(): Promise<void> { /* 会话阶段从认领开始就由管理员接管。 */ }
   async interrupt(stage: StageTask, actor: string): Promise<number> {
     if (!(await this.liveState(stage)).available) throw new Error('本机会话当前不能打断');
     const record = this.record(stage);
-    if (record?.engine === 'codex') return codexInterrupt(this.inbox(stage), this.dir(stage), actor);
-    if (record?.engine === 'agy') {
-      if (!record.sessionId) throw new Error('agy ACP 会话尚未建立');
-      // agy 没有在跑的 prompt 时（只剩轮次结束后的唤醒）对 session/cancel 不作任何回应；
-      // 记下发出时日志写到了哪里，回放据此把在这之前就已开始的唤醒轮收为已打断
-      const logOffset = (() => { try { return statSync(stageLogPath(this.options.dataDir, stage.id, stage.attempts)).size; } catch { return undefined; } })();
-      return this.inbox(stage).send(agyCancelLine(record.sessionId), { kind: 'interrupt', actor, method: 'session/cancel', ...(logOffset !== undefined ? { logOffset } : {}) });
-    }
-    return this.inbox(stage).send(claudeInterruptLine, { kind: 'interrupt', actor });
+    const seq = record?.engine === 'codex'
+      ? codexInterrupt(this.inbox(stage), this.dir(stage), actor)
+      : record?.engine === 'agy'
+        ? (() => {
+            if (!record.sessionId) throw new Error('agy ACP 会话尚未建立');
+            // agy 没有在跑的 prompt 时（只剩轮次结束后的唤醒）对 session/cancel 不作任何回应；
+            // 记下发出时日志写到了哪里，回放据此把在这之前就已开始的唤醒轮收为已打断
+            const logOffset = (() => { try { return statSync(stageLogPath(this.options.dataDir, stage.id, stage.attempts)).size; } catch { return undefined; } })();
+            return this.inbox(stage).send(agyCancelLine(record.sessionId), { kind: 'interrupt', actor, method: 'session/cancel', ...(logOffset !== undefined ? { logOffset } : {}) });
+          })()
+        : this.inbox(stage).send(claudeInterruptLine, { kind: 'interrupt', actor });
+    this.notifySessionChange(stage.id);
+    return seq;
   }
-  async decide(stage: StageTask, requestId: string, allow: boolean, actor: string, message?: string): Promise<{ seq: number; request: ApprovalView }> {
+  /**
+   * 回答一次审批或结构化提问。
+   * @param answers 结构化提问的回答：只收问到的题；有选项且不允许自己填写的题，回答须是其中一项
+   */
+  async decide(stage: StageTask, requestId: string, allow: boolean, actor: string, message?: string, answers?: ApprovalAnswers): Promise<{ seq: number; request: ApprovalView }> {
     if (!(await this.liveState(stage)).available) throw new Error('本机会话当前不能审批');
     const inbox = this.inbox(stage);
     const request = inbox.approvals().find(candidate => candidate.id === requestId);
     if (!request) throw new Error('没有这个审批请求');
+    const questions = questionsOf(request);
+    if (answers && !questions.length) throw new Error('这个请求不是提问，不能带回答');
+    const checked = allow && questions.length ? checkAnswers(questions, answers ?? {}) : undefined;
     const engine = this.record(stage)?.engine;
     const responder = engine === 'agy' ? agyApprovalLine : engine === 'codex' ? codexApprovalLine : undefined;
-    const seq = inbox.answer(requestId, allow, actor, message?.trim() || '管理员拒绝了这次工具调用', responder);
+    const seq = inbox.answer(requestId, allow, actor, message?.trim() || (questions.length ? '管理员跳过了这次提问' : '管理员拒绝了这次工具调用'), responder,
+      checked);
+    this.notifySessionChange(stage.id);
     return { seq, request: this.approvals(inbox).find(request => request.id === requestId)! };
   }
   async handBack(): Promise<TakeoverSnapshot> { throw new Error('驾驶舱会话使用“验收通过”结束，不交还总管'); }

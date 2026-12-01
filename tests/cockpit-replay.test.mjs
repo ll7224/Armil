@@ -8,6 +8,7 @@ import { stageLogPath } from '../src/task-center/docker-executor.ts';
 import { AttemptInbox, claudeUserLine } from '../src/task-center/live-input.ts';
 import { parseClaudeProjectRounds, parseSessionRounds } from '../src/task-center/session.ts';
 import { agyPromptLine, parseAgySessionRounds } from '../src/task-center/agy-live.ts';
+import { parseCodexSessionRounds } from '../src/task-center/codex-session.ts';
 
 const jsonl = rows => `${rows.map(row => typeof row === 'string' ? row : JSON.stringify(row)).join('\n')}\n`;
 function fixture(t, engine = 'claude-code') {
@@ -455,4 +456,117 @@ test('claude-code: mid-turn auto-compact emits a compact step inside the round w
   const terminalRounds = parseClaudeProjectRounds(terminalLog, 'sid-1', '2026-11-27T00:01:50Z', '2026-11-27T00:03:00Z');
   assert.equal(terminalRounds.length, 1);
   assert.equal(terminalRounds[0].steps.filter(s => s.kind === 'compact').length, 1);
+});
+
+test('codex: active long turn reads only appended bytes, retains prior snapshots, and reconciles rollout lazily on settle', t => {
+  const root = mkdtempSync(join(tmpdir(), 'cockpit-replay-codex-'));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const dataDir = join(root, 'data');
+  const codexHome = join(root, '.codex');
+  const rolloutDir = join(codexHome, 'sessions', '2026', '11', '30');
+  mkdirSync(rolloutDir, { recursive: true });
+  const threadId = 'thread-inc-1';
+  const rolloutPath = join(rolloutDir, `rollout-2026-11-30T00-00-00-${threadId}.jsonl`);
+  writeFileSync(rolloutPath, jsonl([
+    { timestamp: '2026-11-30T00:00:00Z', type: 'event_msg', payload: { type: 'task_started', turn_id: 't1' } },
+    { timestamp: '2026-11-30T00:00:01Z', type: 'event_msg', payload: { type: 'item_completed', item: { type: 'UserMessage', content: [{ type: 'text', text: '长任务' }] } } },
+  ]));
+
+  const stage = { id: 'codex-replay-stage', attempts: 1, status: 'claimed', updatedAt: '2026-11-30T00:00:00Z' };
+  const dir = join(dataDir, 'control', `${stage.id}-a1`);
+  const log = stageLogPath(dataDir, stage.id, 1);
+  mkdirSync(join(dataDir, 'logs', stage.id), { recursive: true });
+  const inbox = new AttemptInbox(dir);
+  writeFileSync(log, '');
+  writeFileSync(join(dir, 'local.json'), JSON.stringify({
+    engine: 'codex', controlDir: dir, sessionId: threadId,
+    worktree: root, branch: 'fixture', base: 'fixture', startedAt: stage.updatedAt,
+  }));
+  writeFileSync(join(dir, 'codex.json'), JSON.stringify({ threadId, sessionPath: rolloutPath, settledStartSeq: 0 }));
+
+  const local = new LocalStageExecutor({ dataDir, worktreeDir: join(root, 'worktrees'), env: { CODEX_HOME: codexHome } });
+  const seq = inbox.send(id => JSON.stringify({ id, method: 'turn/start', params: { threadId, input: [{ type: 'text', text: '长任务' }] } }), {
+    text: '长任务', kind: 'prompt', method: 'turn/start',
+  });
+  const rows = [
+    { id: seq, result: { turn: { id: 't1' } } },
+    { method: 'turn/started', params: { turn: { id: 't1' } } },
+  ];
+  for (let i = 0; i < 200; i++) {
+    const id = `cmd-${i}`;
+    const output = '完整输出行\n'.repeat(1000);
+    rows.push(
+      { method: 'item/started', params: { turnId: 't1', item: { id, type: 'commandExecution', command: `cat f-${i}.txt`, cwd: root, commandActions: [{ type: 'read' }], status: 'inProgress' } } },
+      { method: 'item/completed', params: { turnId: 't1', item: { id, type: 'commandExecution', command: `cat f-${i}.txt`, cwd: root, commandActions: [{ type: 'read' }], status: 'completed', aggregatedOutput: output, exitCode: 0 } } },
+    );
+  }
+  appendFileSync(log, jsonl(rows));
+  const before = local.session(stage);
+  assert.equal(before.rounds.length, 1);
+  assert.equal(before.rounds[0].steps.length, 200);
+  assert.equal(before.rounds[0].inputs[0].delivered, false);
+
+  let bytesRead = 0;
+  const origReadRange = local.readLogRange.bind(local);
+  local.readLogRange = (...args) => { const res = origReadRange(...args); bytesRead += Buffer.byteLength(res); return res; };
+
+  // Appending reasoning delta + agent delta reads only appended bytes and never mutates `before`.
+  const tail = jsonl([
+    { method: 'item/started', params: { turnId: 't1', item: { id: 'rs-1', type: 'reasoning', summary: [] } } },
+    { method: 'item/reasoning/summaryTextDelta', params: { turnId: 't1', itemId: 'rs-1', delta: '先核对日志格式' } },
+    { method: 'item/reasoning/summaryPartAdded', params: { turnId: 't1', itemId: 'rs-1', summaryIndex: 1 } },
+    { method: 'item/reasoning/summaryTextDelta', params: { turnId: 't1', itemId: 'rs-1', delta: '再输出结论' } },
+    { method: 'item/agentMessage/delta', params: { turnId: 't1', itemId: 'ans-1', delta: '仍在处理' } },
+  ]);
+  appendFileSync(log, tail);
+  writeFileSync(join(dir, 'receipts', 'ack.json'), JSON.stringify({ seq }));
+  stage.updatedAt = '2026-11-30T00:00:01Z';
+
+  const after = local.session(stage);
+  assert.equal(before.rounds[0].steps.length, 200, 'later append must not mutate previously returned Codex snapshot');
+  assert.equal(before.rounds[0].inputs[0].delivered, false);
+  assert.equal(after.rounds[0].inputs[0].delivered, true);
+  assert.ok(bytesRead < 8_192 + Buffer.byteLength(tail), `tiny Codex append reread ${bytesRead} bytes`);
+  const reasoning = after.rounds[0].steps.find(s => s.kind === 'reasoning');
+  assert.deepEqual(reasoning, { kind: 'reasoning', id: 'rs-1', name: '思考', text: '先核对日志格式\n再输出结论', status: 'running' });
+
+  const fullActive = parseCodexSessionRounds(readFileSync(log, 'utf8'), inbox.entries(), inbox.acked(), readFileSync(rolloutPath, 'utf8'));
+  assert.deepEqual(after.rounds.map(({ diff, ...r }) => r), fullActive.rounds);
+
+  // Split partial line without trailing newline is handled cleanly before newline arrives.
+  const partialLine = JSON.stringify({ method: 'item/agentMessage/delta', params: { turnId: 't1', itemId: 'ans-1', delta: '，即将结束' } });
+  const mid = Math.floor(partialLine.length / 2);
+  appendFileSync(log, partialLine.slice(0, mid));
+  stage.updatedAt = '2026-11-30T00:00:02Z';
+  assert.equal(local.session(stage).rounds[0].steps.at(-1).text, '仍在处理');
+  appendFileSync(log, `${partialLine.slice(mid)}\n`);
+  stage.updatedAt = '2026-11-30T00:00:03Z';
+  assert.equal(local.session(stage).rounds[0].steps.at(-1).text, '仍在处理，即将结束');
+
+  // On turn completion, rollout reconciles policy-refused tool calls absent from app-server notifications.
+  appendFileSync(rolloutPath, jsonl([
+    { timestamp: '2026-11-30T00:00:04Z', type: 'response_item', payload: { type: 'function_call', call_id: 'refused-1', name: 'exec_command', arguments: '{"cmd":"blocked"}' } },
+    { timestamp: '2026-11-30T00:00:04Z', type: 'response_item', payload: { type: 'function_call_output', call_id: 'refused-1', output: 'approval policy is Never' } },
+    { timestamp: '2026-11-30T00:00:05Z', type: 'event_msg', payload: { type: 'task_complete', last_agent_message: '全部完成\n状态：完成' } },
+  ]));
+  appendFileSync(log, jsonl([
+    { method: 'item/completed', params: { turnId: 't1', item: { id: 'rs-1', type: 'reasoning', summary: ['先核对日志格式', '再输出结论'] } } },
+    { method: 'item/completed', params: { turnId: 't1', item: { id: 'rs-empty', type: 'reasoning', summary: [] } } },
+    { method: 'item/completed', params: { turnId: 't1', item: { id: 'ans-1', type: 'agentMessage', text: '全部完成\n状态：完成' } } },
+    { method: 'turn/completed', params: { turn: { id: 't1', status: 'completed', durationMs: 2500 } } },
+  ]));
+  stage.updatedAt = '2026-11-30T00:00:05Z';
+  const settled = local.session(stage);
+  const fullSettled = parseCodexSessionRounds(readFileSync(log, 'utf8'), inbox.entries(), inbox.acked(), readFileSync(rolloutPath, 'utf8'));
+  assert.deepEqual(settled.rounds.map(({ diff, ...r }) => r), fullSettled.rounds);
+  assert.equal(settled.rounds[0].state, 'review');
+  assert.equal(settled.rounds[0].conclusion, '全部完成');
+  assert.equal(settled.rounds[0].steps.some(s => s.id === 'refused-1'), true, 'settled rollout reconciliation restores refused tool call');
+  assert.equal(settled.rounds[0].steps.filter(s => s.kind === 'reasoning').length, 1, 'empty reasoning item is omitted and non-empty reasoning stays ok');
+  assert.equal(settled.rounds[0].steps.find(s => s.kind === 'reasoning').status, 'ok');
+
+  // Log truncation safely falls back to full rebuild.
+  writeFileSync(log, '');
+  stage.updatedAt = '2026-11-30T00:00:06Z';
+  assert.equal(local.session(stage).rounds.length, 0);
 });

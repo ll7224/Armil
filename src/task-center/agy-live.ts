@@ -3,7 +3,7 @@ import { existsSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import type { ApprovalRequest, AttemptInbox, InboxEntry, InlineImage, TurnSignal } from './live-input.js';
 import { inlineImages, publicAttachment, type DeliveredAttachment } from './attachments.js';
-import { cloneSessionRound, entryDelivered, inputAttachments, inputSkills, mergeSessionContextUsage, nonNegativeInt, positiveInt, sessionConclusion, syncRoundInputDelivery, type IncrementalReplayParser, type SessionContextUsage, type SessionRound, type SessionState, type SessionStep, type SessionStepKind } from './session.js';
+import { cloneSessionRound, entryDelivered, inputAttachments, inputSkills, mergeSessionContextUsage, nonNegativeInt, positiveInt, promptCacheFields, sessionConclusion, syncRoundInputDelivery, type IncrementalReplayParser, type SessionContextUsage, type SessionRound, type SessionState, type SessionStep, type SessionStepKind } from './session.js';
 import type { AgyPermissionMode, CockpitPermissionMode } from './permission.js';
 import { coerceStoredPermissionMode } from './permission.js';
 import { parseAgyConfigOptions, parseAgyThoughtOptions } from './session-model.js';
@@ -64,23 +64,24 @@ function parseAgyUsagePayload(raw: unknown): SessionContextUsage | undefined {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return undefined;
   const obj = raw as Record<string, unknown>;
   const size = positiveInt(obj.size ?? obj.contextWindow ?? obj.contextWindowTokens);
+  const input = nonNegativeInt(obj.inputTokens ?? obj.input_tokens);
+  const cacheRead = nonNegativeInt(obj.cachedReadTokens ?? obj.cached_read_tokens ?? obj.cacheReadTokens ?? obj.cache_read_tokens);
+  const cacheWrite = nonNegativeInt(obj.cachedWriteTokens ?? obj.cached_write_tokens ?? obj.cacheWriteTokens ?? obj.cache_write_tokens);
+  const output = nonNegativeInt(obj.outputTokens ?? obj.output_tokens);
+  // agy 与用量合计同口径：输入不含缓存
+  const cache = promptCacheFields('exclusive', { input, cacheRead, cacheWrite, output });
   const directUsed = nonNegativeInt(obj.used ?? obj.usedTokens);
   if (directUsed !== undefined) {
-    return { usedTokens: directUsed, ...(size ? { contextWindowTokens: size } : {}), source: 'acp' };
+    return { usedTokens: directUsed, ...(size ? { contextWindowTokens: size } : {}), source: 'acp', ...cache };
   }
   const total = nonNegativeInt(obj.totalTokens ?? obj.total_tokens);
   if (total !== undefined && total > 0) {
-    return { usedTokens: total, ...(size ? { contextWindowTokens: size } : {}), source: 'acp' };
+    return { usedTokens: total, ...(size ? { contextWindowTokens: size } : {}), source: 'acp', ...cache };
   }
-  const parts = [
-    nonNegativeInt(obj.inputTokens ?? obj.input_tokens),
-    nonNegativeInt(obj.cachedReadTokens ?? obj.cached_read_tokens ?? obj.cacheReadTokens ?? obj.cache_read_tokens),
-    nonNegativeInt(obj.cachedWriteTokens ?? obj.cached_write_tokens ?? obj.cacheWriteTokens ?? obj.cache_write_tokens),
-    nonNegativeInt(obj.outputTokens ?? obj.output_tokens),
-  ].filter((v): v is number => v !== undefined);
+  const parts = [input, cacheRead, cacheWrite, output].filter((v): v is number => v !== undefined);
   if (parts.length) {
     const sum = parts.reduce((acc, v) => acc + v, 0);
-    if (sum > 0) return { usedTokens: sum, ...(size ? { contextWindowTokens: size } : {}), source: 'acp' };
+    if (sum > 0) return { usedTokens: sum, ...(size ? { contextWindowTokens: size } : {}), source: 'acp', ...cache };
   }
   return undefined;
 }
@@ -1294,15 +1295,14 @@ export function parseAgyTranscriptContextUsage(log: string, range: AgyTranscript
       && (range.afterStep === undefined ? timestamp >= afterMs : index !== undefined && index > range.afterStep)
       && (range.throughStep === undefined ? timestamp < beforeMs : index !== undefined && index <= range.throughStep);
     if (!inWindow) continue;
-    const parts = [
-      nonNegativeInt(record.input_tokens),
-      nonNegativeInt(record.cache_read_tokens),
-      nonNegativeInt(record.output_tokens),
-    ].filter((v): v is number => v !== undefined);
+    const input = nonNegativeInt(record.input_tokens);
+    const cacheRead = nonNegativeInt(record.cache_read_tokens);
+    const output = nonNegativeInt(record.output_tokens);
+    const parts = [input, cacheRead, output].filter((v): v is number => v !== undefined);
     if (!parts.length) continue;
     const usedTokens = parts.reduce((sum, v) => sum + v, 0);
     if (usedTokens > 0) {
-      usage = { usedTokens, source: 'acp', ...(at ? { updatedAt: at } : {}) };
+      usage = { usedTokens, source: 'acp', ...(at ? { updatedAt: at } : {}), ...promptCacheFields('exclusive', { input, cacheRead, output }) };
     }
   }
   return usage;

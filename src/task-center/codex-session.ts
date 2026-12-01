@@ -1,23 +1,75 @@
 /** Codex app-server and persistent rollout → the cockpit's common round shape. */
 import type { InboxEntry } from './live-input.js';
-import { inputAttachments, inputSkills, mergeSessionContextUsage, nonNegativeInt, positiveInt, sessionConclusion, sessionStepKind, type SessionContextUsage, type SessionInput, type SessionRound, type SessionStep } from './session.js';
+import {
+  cloneSessionRound,
+  entryDelivered,
+  inputAttachments,
+  inputSkills,
+  mergeSessionContextUsage,
+  promptCacheFields,
+  nonNegativeInt,
+  positiveInt,
+  sessionConclusion,
+  sessionStepKind,
+  type IncrementalReplayParser,
+  type SessionContextUsage,
+  type SessionInput,
+  type SessionRound,
+  type SessionStep,
+} from './session.js';
 
 type Value = Record<string, any>;
 const object = (value: unknown): value is Value => Boolean(value && typeof value === 'object' && !Array.isArray(value));
 const objects = (value: unknown): Value[] => Array.isArray(value) ? value.filter(object) : [];
+function parseRecord(line: string): Value | undefined {
+  if (!line || !line.trimStart().startsWith('{')) return undefined;
+  try {
+    const value: unknown = JSON.parse(line);
+    return object(value) ? value : undefined;
+  } catch {
+    return undefined;
+  }
+}
 function records(log: string): Value[] {
-  return log.split('\n').flatMap(line => { try { const value: unknown = JSON.parse(line); return object(value) ? [value] : []; } catch { return []; } });
+  return log.split('\n').flatMap(line => {
+    const value = parseRecord(line);
+    return value ? [value] : [];
+  });
 }
 function textOf(content: unknown): string {
   if (typeof content === 'string') return content;
   return objects(content).filter(block => ['text', 'Text', 'input_text', 'output_text'].includes(block.type) && typeof block.text === 'string').map(block => block.text).join('\n');
 }
+function reasoningTextOf(item: Value): string {
+  const parts: string[] = [];
+  const push = (value: unknown) => {
+    if (typeof value === 'string') {
+      if (value) parts.push(value);
+    } else if (Array.isArray(value)) {
+      for (const el of value) {
+        if (typeof el === 'string') {
+          if (el) parts.push(el);
+        } else if (object(el) && typeof el.text === 'string' && el.text) {
+          parts.push(el.text);
+        }
+      }
+    }
+  };
+  push(item.summary);
+  if (!parts.length && typeof item.text === 'string' && item.text) parts.push(item.text);
+  if (!parts.length && item.content !== undefined) {
+    const contentText = textOf(item.content);
+    if (contentText) parts.push(contentText);
+  }
+  return parts.join('\n');
+}
 function display(value: unknown): string | undefined {
   return value === undefined || value === null ? undefined : typeof value === 'string' ? value : JSON.stringify(value, null, 2);
 }
-function statusOf(item: Value): SessionStep['status'] {
+function statusOf(item: Value, defaultCompleted = false): SessionStep['status'] {
   if (item.error || typeof item.exitCode === 'number' && item.exitCode !== 0 || typeof item.exit_code === 'number' && item.exit_code !== 0) return 'failed';
   const status = String(item.status ?? '').toLowerCase();
+  if (!status && defaultCompleted) return 'ok';
   return ['failed', 'declined', 'interrupted', 'cancelled', 'error'].includes(status) ? 'failed'
     : ['completed', 'complete', 'success', 'succeeded', 'done'].includes(status) ? 'ok' : 'running';
 }
@@ -34,7 +86,7 @@ function commandKind(item: Value): SessionStep['kind'] {
 }
 
 /** Full values stay here; the UI alone applies previews/truncation. */
-function updateItem(round: SessionRound, item: Value): void {
+function updateItem(round: SessionRound, item: Value, completed = false): void {
   const id = String(item.id ?? item.call_id ?? '');
   if (!id) return;
   const type = String(item.type ?? '');
@@ -46,9 +98,33 @@ function updateItem(round: SessionRound, item: Value): void {
     step.text = text;
     return;
   }
-  if (type === 'reasoning' || type === 'Reasoning') return;
+  if (type === 'reasoning' || type === 'Reasoning') {
+    const text = reasoningTextOf(item);
+    const status = statusOf(item, completed);
+    if (!text.trim()) {
+      if (step && step.kind === 'reasoning') {
+        if (step.text?.trim()) {
+          step.status = status;
+        } else if (completed) {
+          const idx = round.steps.indexOf(step);
+          if (idx >= 0) round.steps.splice(idx, 1);
+        }
+      }
+      return;
+    }
+    if (!step) {
+      step = { kind: 'reasoning', id, name: '思考', text, status };
+      round.steps.push(step);
+    } else {
+      step.kind = 'reasoning';
+      step.name = '思考';
+      step.text = text;
+      step.status = status;
+    }
+    return;
+  }
   if (type === 'contextCompaction' || type === 'ContextCompaction') {
-    const status = statusOf(item);
+    const status = statusOf(item, completed);
     const label = status === 'running' ? '正在自动压缩上下文…' : '上下文已自动压缩';
     if (!step) {
       step = { kind: 'compact', id, name: label, status };
@@ -61,7 +137,7 @@ function updateItem(round: SessionRound, item: Value): void {
     return;
   }
   if (!step) { step = { kind: 'other', id, name: type || '工具调用' }; round.steps.push(step); }
-  step.status = statusOf(item);
+  step.status = statusOf(item, completed);
   if (type === 'commandExecution' || type === 'CommandExecution') {
     const command = Array.isArray(item.command) ? item.command.join(' ') : String(item.command ?? '');
     step.kind = commandKind(item); step.name = command.replace(/\s+/g, ' ').slice(0, 120) || '运行命令';
@@ -87,10 +163,20 @@ function finish(round: SessionRound, status?: string, error?: unknown, finalText
   const last = round.steps.at(-1);
   const conclusionStep = last?.kind === 'text' && last.name === '说明' ? last : undefined;
   const conclusion = sessionConclusion(finalText ?? conclusionStep?.text ?? '');
-  round.state = status === 'interrupted' || status === 'failed' ? 'interrupted' : conclusion.state;
+  const interruptedOrFailed = status === 'interrupted' || status === 'failed';
+  round.state = interruptedOrFailed ? 'interrupted' : conclusion.state;
   round.conclusion = conclusion.text || (error ? display(error) : undefined);
   if (conclusionStep) round.steps.pop();
-  for (const step of round.steps) if (step.status === 'running') step.status = 'failed';
+  for (let i = round.steps.length - 1; i >= 0; i--) {
+    const step = round.steps[i];
+    if (step.kind === 'reasoning' && !step.text?.trim()) {
+      round.steps.splice(i, 1);
+      continue;
+    }
+    if (step.status === 'running') {
+      step.status = step.kind === 'reasoning' && !interruptedOrFailed ? 'ok' : 'failed';
+    }
+  }
 }
 
 function parseCodexBreakdownUsed(raw: unknown): number | undefined {
@@ -117,108 +203,301 @@ function parseCodexTokenUsageObject(raw: unknown, updatedAt?: string): SessionCo
   const used = parseCodexBreakdownUsed(last);
   if (used === undefined) return undefined;
   const window = positiveInt(raw.modelContextWindow ?? raw.model_context_window);
+  const breakdown = object(last) ? last : {};
+  // OpenAI 口径：inputTokens 已含缓存读写
+  const cache = promptCacheFields('inclusive', {
+    input: nonNegativeInt(breakdown.inputTokens ?? breakdown.input_tokens),
+    cacheRead: nonNegativeInt(breakdown.cachedInputTokens ?? breakdown.cached_input_tokens),
+    cacheWrite: nonNegativeInt(breakdown.cacheWriteInputTokens ?? breakdown.cache_write_input_tokens),
+    output: nonNegativeInt(breakdown.outputTokens ?? breakdown.output_tokens),
+  });
   return {
     usedTokens: used,
     ...(window ? { contextWindowTokens: window } : {}),
     source: 'codex',
     ...(updatedAt ? { updatedAt } : {}),
+    ...cache,
   };
 }
 
-/** RPC response ids join accepted start/steer requests to their exact turn; retries retain one input. */
-export function parseCodexSessionRounds(log: string, entries: InboxEntry[], acked: number, rolloutLog?: string): { rounds: SessionRound[]; snapshotKeys: Array<string | undefined>; pendingInputs: SessionInput[]; contextUsage?: SessionContextUsage } {
-  const messages = records(log);
-  let contextUsage: SessionContextUsage | undefined;
-  const requests = new Map(entries.filter(entry => entry.method === 'turn/start' || entry.method === 'turn/steer' || entry.method === 'review/start').map(entry => [entry.seq, entry]));
-  const origins = [...requests.values()].filter(entry => entry.kind !== 'retry');
-  const rejected = new Set<number>();
-  const rejectedErrors = new Map<number, string>();
-  const turnInputs = new Map<string, InboxEntry[]>();
-  const assigned = new Set<number>();
-  const rounds = new Map<string, SessionRound>();
-  const used = new Set<number>();
+function isCodexRequestEntry(entry: InboxEntry): boolean {
+  return entry.method === 'turn/start' || entry.method === 'turn/steer' || entry.method === 'review/start';
+}
+
+function buildRequestMaps(entries: InboxEntry[]): {
+  requests: Map<number, InboxEntry>;
+  origins: InboxEntry[];
+  retriesByOrigin: Map<number, InboxEntry[]>;
+  originOf: (entry: InboxEntry) => InboxEntry;
+} {
+  const requests = new Map<number, InboxEntry>();
+  const origins: InboxEntry[] = [];
   const retriesByOrigin = new Map<number, InboxEntry[]>();
-  for (const entry of requests.values()) {
-    if (entry.kind === 'retry' && entry.retryOf !== undefined) {
+  for (const entry of entries) {
+    if (!isCodexRequestEntry(entry)) continue;
+    requests.set(entry.seq, entry);
+    if (entry.kind !== 'retry') origins.push(entry);
+    else if (entry.retryOf !== undefined) {
       const list = retriesByOrigin.get(entry.retryOf) ?? [];
       list.push(entry);
       retriesByOrigin.set(entry.retryOf, list);
     }
   }
   const originOf = (entry: InboxEntry) => requests.get(entry.retryOf ?? entry.seq) ?? entry;
-  const assign = (turnId: string, entry: InboxEntry) => {
-    const origin = originOf(entry);
-    const inputs = turnInputs.get(turnId) ?? [];
-    if (!inputs.some(input => input.seq === origin.seq)) inputs.push(origin);
-    turnInputs.set(turnId, inputs); assigned.add(origin.seq);
+  return { requests, origins, retriesByOrigin, originOf };
+}
+
+function toSessionInput(entry: InboxEntry, acked: number): SessionInput {
+  return {
+    seq: entry.seq,
+    text: entry.text ?? '',
+    at: entry.at,
+    delivered: entryDelivered(entry, acked),
+    ...inputAttachments(entry),
+    ...inputSkills(entry),
   };
-  for (const message of messages) {
-    if (message.method || message.id === undefined) continue;
-    const entry = requests.get(Number(message.id));
-    if (!entry) continue;
+}
+
+function mergeRoundWithRollout(liveRound: SessionRound, saved: RolloutRound): SessionStep[] {
+  const live = new Map(liveRound.steps.map(step => [step.id, step]));
+  const merged = saved.steps.map(step => {
+    const streamed = live.get(step.id);
+    if (!streamed) return { ...step };
+    live.delete(step.id);
+    const status = step.status ?? streamed.status;
+    return {
+      ...streamed,
+      ...(step.input || streamed.input ? { input: { ...step.input, ...streamed.input } } : {}),
+      output: step.output ?? streamed.output,
+      ...(status ? { status } : {}),
+    };
+  });
+  const mergedHasCompact = merged.some(step => step.kind === 'compact');
+  const mergedHasReasoning = merged.some(step => step.kind === 'reasoning');
+  return [
+    ...merged,
+    ...[...live.values()]
+      .filter(step => step.kind !== 'text'
+        && !(step.kind === 'compact' && mergedHasCompact)
+        && !(step.kind === 'reasoning' && mergedHasReasoning))
+      .map(step => ({ ...step })),
+  ];
+}
+
+export interface CodexReplaySnapshot {
+  rounds: SessionRound[];
+  snapshotKeys: Array<string | undefined>;
+  pendingInputs: SessionInput[];
+  contextUsage?: SessionContextUsage;
+}
+
+export interface CodexReplayParser extends IncrementalReplayParser {
+  /** Feed full log lines using two-pass response pre-indexing (for full rebuilds / parseCodexSessionRounds). */
+  feedFullLines(lines: string[], entries: InboxEntry[], acked: number): void;
+  /** Snapshot rounds, snapshot keys, pending inputs, and context usage with isolated clones. */
+  snapshot(entries: InboxEntry[], acked: number): CodexReplaySnapshot;
+  /** Whether any active turn is currently running. */
+  hasRunningTurn(): boolean;
+  /** Number of turns that have received turn/completed. */
+  settledTurnCount(): number;
+  /** Idempotently reconcile settled turns against persistent rollout-*.jsonl. */
+  reconcileRollout(rolloutLog: string, rolloutVersion?: string): void;
+  readonly reconciledRolloutVersion?: string;
+  readonly reconciledSettledCount: number;
+  /** 这次尝试的进程退出后已再对账过一次：它的轮次在 rollout 里不会再变，之后不必因 rollout 变化（别的尝试在写同一线程）重读 */
+  readonly finalReconciled: boolean;
+  markFinalReconciled(): void;
+  /**
+   * 开始了、还没收到 item/completed 的命令进程（Codex 报告的 processId）。命令跑得比让出时间长时，Codex 把它留在后台、
+   * 这一轮照常结束；app-server 退出后进程仍在，但新的会话拿不回它的句柄（探针 scripts/probes/cockpit/codex-background.mjs，0.172.0）。
+   */
+  openProcessIds(): number[];
+  clone(): CodexReplayParser;
+}
+
+class CodexAppServerReplayParser implements CodexReplayParser {
+  private _stableOffset = 0;
+  private _consumedBytes = 0;
+  private _liveContextUsage?: SessionContextUsage;
+  private _rolloutContextUsage?: SessionContextUsage;
+  private _reconciledRolloutVersion?: string;
+  private _reconciledSettledCount = 0;
+  private _finalReconciled = false;
+  /** 命令 item id → 进程号：item/started 带 processId 时记下，item/completed 时去掉 */
+  private openProcesses = new Map<string, number>();
+  /** 每轮输出 token（#251 tok/s）：上一次看到的累计输出、每轮起点、没有累计值时按 last 累加的结果 */
+  private lastSeenTotalOutput?: number;
+  private turnOutputBase = new Map<string, number>();
+  private turnOutputFallback = new Map<string, number>();
+
+  private rejected = new Set<number>();
+  private rejectedErrors = new Map<number, string>();
+  private turnInputs = new Map<string, InboxEntry[]>();
+  private assigned = new Set<number>();
+  private fallbackAssigned = new Map<number, string>();
+  private rounds = new Map<string, SessionRound>();
+  private settledTurnIds = new Set<string>();
+  private reconciledRolloutSteps = new Map<string, SessionStep[]>();
+  private used = new Set<number>();
+  private unmatchedResponseIds = new Set<number>();
+  private unassignedTurnIds = new Set<string>();
+  private forceReparse = false;
+
+  get stableOffset(): number { return this._stableOffset; }
+  get stableRounds(): SessionRound[] { return []; }
+  get contextUsage(): SessionContextUsage | undefined {
+    const usage = this._liveContextUsage ?? this._rolloutContextUsage;
+    return usage ? { ...usage } : undefined;
+  }
+  get reconciledRolloutVersion(): string | undefined { return this._reconciledRolloutVersion; }
+  get reconciledSettledCount(): number { return this._reconciledSettledCount; }
+  get finalReconciled(): boolean { return this._finalReconciled; }
+  markFinalReconciled(): void { this._finalReconciled = true; }
+  openProcessIds(): number[] { return [...this.openProcesses.values()]; }
+
+  usedKeys(): ReadonlySet<string> {
+    return new Set([...this.used].map(seq => `1:${seq}`));
+  }
+
+  hasRunningTurn(): boolean {
+    for (const round of this.rounds.values()) {
+      if (round.state === 'running') return true;
+    }
+    return false;
+  }
+
+  settledTurnCount(): number {
+    return this.settledTurnIds.size;
+  }
+
+  needsFullReparse(newEntries?: InboxEntry[]): boolean {
+    if (this.forceReparse) return true;
+    if (!newEntries?.length || !this.unmatchedResponseIds.size) return false;
+    return newEntries.some(entry => isCodexRequestEntry(entry) && this.unmatchedResponseIds.has(entry.seq));
+  }
+
+  clone(): CodexReplayParser {
+    const copy = new CodexAppServerReplayParser();
+    copy._stableOffset = this._stableOffset;
+    copy._consumedBytes = this._consumedBytes;
+    copy._liveContextUsage = this._liveContextUsage ? { ...this._liveContextUsage } : undefined;
+    copy._rolloutContextUsage = this._rolloutContextUsage ? { ...this._rolloutContextUsage } : undefined;
+    copy._reconciledRolloutVersion = this._reconciledRolloutVersion;
+    copy._reconciledSettledCount = this._reconciledSettledCount;
+    copy._finalReconciled = this._finalReconciled;
+    copy.openProcesses = new Map(this.openProcesses);
+    copy.lastSeenTotalOutput = this.lastSeenTotalOutput;
+    copy.turnOutputBase = new Map(this.turnOutputBase);
+    copy.turnOutputFallback = new Map(this.turnOutputFallback);
+    copy.rejected = new Set(this.rejected);
+    copy.rejectedErrors = new Map(this.rejectedErrors);
+    copy.turnInputs = new Map([...this.turnInputs.entries()].map(([k, list]) => [k, list.slice()]));
+    copy.assigned = new Set(this.assigned);
+    copy.fallbackAssigned = new Map(this.fallbackAssigned);
+    copy.rounds = new Map([...this.rounds.entries()].map(([k, r]) => [k, cloneSessionRound(r)]));
+    copy.settledTurnIds = new Set(this.settledTurnIds);
+    copy.reconciledRolloutSteps = new Map(
+      [...this.reconciledRolloutSteps.entries()].map(([k, steps]) => [k, steps.map(step => ({ ...step }))]),
+    );
+    copy.used = new Set(this.used);
+    copy.unmatchedResponseIds = new Set(this.unmatchedResponseIds);
+    copy.unassignedTurnIds = new Set(this.unassignedTurnIds);
+    copy.forceReparse = this.forceReparse;
+    return copy;
+  }
+
+  private assignTurnInput(turnId: string, entry: InboxEntry, originOf: (e: InboxEntry) => InboxEntry, acked: number, fromResponse: boolean): void {
+    const origin = originOf(entry);
+    if (fromResponse) {
+      const prevFallback = this.fallbackAssigned.get(origin.seq);
+      if (prevFallback !== undefined && prevFallback !== turnId) {
+        this.forceReparse = true;
+      }
+      if (this.unassignedTurnIds.has(turnId) && !this.rounds.has(turnId)) {
+        this.forceReparse = true;
+      }
+    }
+    const inputs = this.turnInputs.get(turnId) ?? [];
+    if (!inputs.some(input => input.seq === origin.seq)) inputs.push(origin);
+    this.turnInputs.set(turnId, inputs);
+    this.assigned.add(origin.seq);
+    const existing = this.rounds.get(turnId);
+    if (existing && !this.used.has(origin.seq)) {
+      existing.inputs.push(toSessionInput(origin, acked));
+      existing.inputs.sort((a, b) => a.seq - b.seq);
+      this.used.add(origin.seq);
+    }
+  }
+
+  private handleResponse(
+    message: Value,
+    requests: Map<number, InboxEntry>,
+    originOf: (e: InboxEntry) => InboxEntry,
+    acked: number,
+  ): void {
+    const id = Number(message.id);
+    if (!Number.isSafeInteger(id)) return;
+    const entry = requests.get(id);
+    if (!entry) {
+      this.unmatchedResponseIds.add(id);
+      return;
+    }
     if (message.error) {
-      rejected.add(entry.seq);
+      const origin = originOf(entry);
+      if (this.fallbackAssigned.has(origin.seq)) {
+        this.forceReparse = true;
+      }
+      this.rejected.add(entry.seq);
       const errMsg = typeof message.error?.message === 'string' && message.error.message.trim()
         ? message.error.message.trim()
         : display(message.error) ?? '请求被 Codex 拒绝';
-      rejectedErrors.set(entry.seq, errMsg);
-      continue;
+      this.rejectedErrors.set(entry.seq, errMsg);
+      return;
     }
-    const request = records(entry.line ?? '')[0];
-    const turnId = message.result?.turn?.id ?? message.result?.turnId ?? (entry.method === 'turn/steer' ? request?.params?.expectedTurnId : undefined);
-    if (typeof turnId === 'string') assign(turnId, entry);
+    const request = parseRecord(entry.line ?? '');
+    const turnId = message.result?.turn?.id
+      ?? message.result?.turnId
+      ?? (entry.method === 'turn/steer' ? request?.params?.expectedTurnId : undefined);
+    if (typeof turnId === 'string' && turnId) {
+      this.assignTurnInput(turnId, entry, originOf, acked, true);
+    }
   }
-  const inputOf = (entry: InboxEntry): SessionInput => ({ seq: entry.seq, text: entry.text ?? '', at: entry.at,
-    delivered: (entry as InboxEntry & { delivered?: boolean }).delivered ?? entry.seq <= acked, ...inputAttachments(entry), ...inputSkills(entry) });
-  const ensure = (turnId: string): SessionRound | undefined => {
+
+  private ensureRound(turnId: string, acked: number): SessionRound | undefined {
     if (!turnId) return undefined;
-    const inputs = turnInputs.get(turnId);
+    const inputs = this.turnInputs.get(turnId);
     if (!inputs?.length) return undefined;
-    let round = rounds.get(turnId);
-    if (!round) { round = { number: rounds.size + 1, inputs: [], steps: [], state: 'running' }; rounds.set(turnId, round); }
-    for (const entry of inputs) if (!used.has(entry.seq)) { round.inputs.push(inputOf(entry)); used.add(entry.seq); }
+    let round = this.rounds.get(turnId);
+    if (!round) {
+      round = { number: this.rounds.size + 1, inputs: [], steps: [], state: 'running' };
+      this.rounds.set(turnId, round);
+    }
+    for (const entry of inputs) {
+      if (!this.used.has(entry.seq)) {
+        round.inputs.push(toSessionInput(entry, acked));
+        this.used.add(entry.seq);
+      }
+    }
     return round;
-  };
-  let lastSeenTotalOutput: number | undefined;
-  const turnOutputBase = new Map<string, number>();
-  const turnOutputFallback = new Map<string, number>();
-  for (const message of messages) {
-    const params = message.params ?? {};
+  }
+
+  private handleNotification(
+    message: Value,
+    requests: Map<number, InboxEntry>,
+    originOf: (e: InboxEntry) => InboxEntry,
+    acked: number,
+  ): void {
+    const params = object(message.params) ? message.params : {};
     if (message.method === 'thread/tokenUsage/updated') {
       const parsed = parseCodexTokenUsageObject(params.tokenUsage);
-      if (parsed) contextUsage = mergeSessionContextUsage(contextUsage, parsed);
-      const tokenUsage = object(params.tokenUsage) ? params.tokenUsage : undefined;
-      const totalOut = parseCodexOutputTokens(tokenUsage?.total ?? tokenUsage?.total_token_usage);
-      const lastOut = parseCodexOutputTokens(tokenUsage?.last ?? tokenUsage?.last_token_usage);
-      const usageTurnId = String(params.turnId ?? params.turn?.id ?? '')
-        || [...rounds.entries()].reverse().find(([, candidate]) => candidate.state === 'running')?.[0]
-        || '';
-      const targetRound = usageTurnId ? (rounds.get(usageTurnId) ?? ensure(usageTurnId)) : undefined;
-      if (targetRound && usageTurnId) {
-        if (totalOut !== undefined) {
-          if (!turnOutputBase.has(usageTurnId)) {
-            const baseline = lastSeenTotalOutput !== undefined && totalOut >= lastSeenTotalOutput
-              ? lastSeenTotalOutput
-              : (lastOut !== undefined && totalOut >= lastOut ? totalOut - lastOut : 0);
-            turnOutputBase.set(usageTurnId, baseline);
-          }
-          const delta = Math.max(0, totalOut - turnOutputBase.get(usageTurnId)!);
-          if (delta > 0) targetRound.outputTokens = delta;
-          lastSeenTotalOutput = totalOut;
-        } else if (lastOut !== undefined && lastOut > 0) {
-          const nextOut = (turnOutputFallback.get(usageTurnId) ?? 0) + lastOut;
-          turnOutputFallback.set(usageTurnId, nextOut);
-          targetRound.outputTokens = nextOut;
-        }
-      } else if (totalOut !== undefined) {
-        lastSeenTotalOutput = totalOut;
-      }
-      continue;
+      if (parsed) this._liveContextUsage = mergeSessionContextUsage(this._liveContextUsage, parsed);
+      this.trackOutputTokens(params, acked);
+      return;
     }
     if (message.method === 'thread/compacted' || message.method === 'contextCompacted') {
       const targetTurnId = String(params.turnId ?? params.turn?.id ?? '');
-      const activeRound = (targetTurnId ? rounds.get(targetTurnId) : undefined)
-        ?? [...rounds.values()].reverse().find(candidate => candidate.state === 'running');
+      const activeRound = (targetTurnId ? this.rounds.get(targetTurnId) : undefined)
+        ?? [...this.rounds.values()].reverse().find(candidate => candidate.state === 'running');
       if (activeRound) {
         const lastStep = activeRound.steps.at(-1);
         if (lastStep?.kind === 'compact') {
@@ -233,89 +512,243 @@ export function parseCodexSessionRounds(log: string, entries: InboxEntry[], acke
           });
         }
       }
-      continue;
+      return;
     }
     const turnId = String(params.turnId ?? params.turn?.id ?? '');
-    if (message.method === 'turn/started' && !turnInputs.has(turnId)) {
-      const entry = [...requests.values()].find(entry => (entry.method === 'turn/start' || entry.method === 'review/start') && !rejected.has(entry.seq) && !assigned.has(originOf(entry).seq));
-      if (entry) assign(turnId, entry);
+    if (message.method === 'turn/started' && turnId && !this.turnInputs.has(turnId)) {
+      const entry = [...requests.values()].find(candidate =>
+        (candidate.method === 'turn/start' || candidate.method === 'review/start')
+        && !this.rejected.has(candidate.seq)
+        && !this.assigned.has(originOf(candidate).seq),
+      );
+      if (entry) {
+        this.fallbackAssigned.set(originOf(entry).seq, turnId);
+        this.assignTurnInput(turnId, entry, originOf, acked, false);
+      }
     }
-    if (!message.method || !turnId) continue;
-    const round = ensure(turnId);
-    if (!round) continue; // Resume's old thread/history is not a newly submitted cockpit turn.
+    if (!message.method || !turnId) return;
+    const round = this.ensureRound(turnId, acked);
+    if (!round) {
+      this.unassignedTurnIds.add(turnId);
+      return; // Resume's old thread/history is not a newly submitted cockpit turn.
+    }
     if (message.method === 'item/started' || message.method === 'item/completed') {
-      if (object(params.item)) updateItem(round, params.item);
+      if (object(params.item)) {
+        updateItem(round, params.item, message.method === 'item/completed');
+        this.trackProcess(params.item, message.method === 'item/completed');
+      }
     } else if (message.method === 'item/agentMessage/delta') {
       const id = String(params.itemId ?? '');
+      if (!id) return;
       let step = round.steps.find(candidate => candidate.id === id);
       if (!step) { step = { kind: 'text', id, name: '说明', text: '' }; round.steps.push(step); }
       step.text = (step.text ?? '') + String(params.delta ?? '');
     } else if (message.method === 'item/commandExecution/outputDelta') {
       const step = round.steps.find(candidate => candidate.id === params.itemId);
       if (step) step.output = (step.output ?? '') + String(params.delta ?? '');
+    } else if (message.method === 'item/reasoning/summaryPartAdded') {
+      const id = String(params.itemId ?? '');
+      const summaryIndex = Number(params.summaryIndex ?? 0);
+      if (!id || !(summaryIndex > 0)) return;
+      const step = round.steps.find(candidate => candidate.id === id && candidate.kind === 'reasoning');
+      if (step && step.text && !step.text.endsWith('\n')) {
+        step.text += '\n';
+      }
+    } else if (message.method === 'item/reasoning/summaryTextDelta' || message.method === 'item/reasoning/textDelta') {
+      const id = String(params.itemId ?? '');
+      const delta = typeof params.delta === 'string' ? params.delta : '';
+      if (!id || !delta) return;
+      let step = round.steps.find(candidate => candidate.id === id);
+      if (!step) {
+        step = { kind: 'reasoning', id, name: '思考', text: '', status: 'running' };
+        round.steps.push(step);
+      }
+      step.text = (step.text ?? '') + delta;
     } else if (message.method === 'turn/completed') {
       finish(round, params.turn?.status, params.turn?.error?.message);
       const duration = params.turn?.durationMs;
       if (typeof duration === 'number') round.durationMs = duration;
+      this.settledTurnIds.add(turnId);
+      if (!this.hasRunningTurn()) {
+        this._stableOffset = this._consumedBytes;
+      }
     }
   }
-  // Router-level refusals can be persisted as response_item tool results without
-  // an app-server item notification. Join only this attempt's known turn ids.
-  if (rolloutLog) {
+
+  /**
+   * 每轮输出 token（#251 tok/s）：thread/tokenUsage/updated 的 total 按这一轮开始时的累计值取增量；
+   * 没有 total 时把 last 累加。通知没带 turnId 时记到正在运行的那一轮。
+   */
+  private trackOutputTokens(params: Value, acked: number): void {
+    const tokenUsage = object(params.tokenUsage) ? params.tokenUsage : undefined;
+    const totalOut = parseCodexOutputTokens(tokenUsage?.total ?? tokenUsage?.total_token_usage);
+    const lastOut = parseCodexOutputTokens(tokenUsage?.last ?? tokenUsage?.last_token_usage);
+    const usageTurnId = String(params.turnId ?? params.turn?.id ?? '')
+      || [...this.rounds.entries()].reverse().find(([, candidate]) => candidate.state === 'running')?.[0]
+      || '';
+    const targetRound = usageTurnId ? (this.rounds.get(usageTurnId) ?? this.ensureRound(usageTurnId, acked)) : undefined;
+    if (targetRound && usageTurnId) {
+      if (totalOut !== undefined) {
+        if (!this.turnOutputBase.has(usageTurnId)) {
+          const baseline = this.lastSeenTotalOutput !== undefined && totalOut >= this.lastSeenTotalOutput
+            ? this.lastSeenTotalOutput
+            : (lastOut !== undefined && totalOut >= lastOut ? totalOut - lastOut : 0);
+          this.turnOutputBase.set(usageTurnId, baseline);
+        }
+        const delta = Math.max(0, totalOut - this.turnOutputBase.get(usageTurnId)!);
+        if (delta > 0) targetRound.outputTokens = delta;
+        this.lastSeenTotalOutput = totalOut;
+      } else if (lastOut !== undefined && lastOut > 0) {
+        const nextOut = (this.turnOutputFallback.get(usageTurnId) ?? 0) + lastOut;
+        this.turnOutputFallback.set(usageTurnId, nextOut);
+        targetRound.outputTokens = nextOut;
+      }
+    } else if (totalOut !== undefined) {
+      this.lastSeenTotalOutput = totalOut;
+    }
+  }
+
+  /** 记下 / 去掉命令进程：只认 commandExecution，processId 是 Codex 报告的进程号（字符串） */
+  private trackProcess(item: Value, completed: boolean): void {
+    if (item.type !== 'commandExecution' && item.type !== 'CommandExecution') return;
+    const id = String(item.id ?? '');
+    const pid = Number(item.processId);
+    if (completed || !Number.isSafeInteger(pid) || pid <= 0) this.openProcesses.delete(id);
+    else this.openProcesses.set(id, pid);
+  }
+
+  feedFullLines(lines: string[], entries: InboxEntry[], acked: number): void {
+    const { requests, originOf } = buildRequestMaps(entries);
+    const parsed: Array<{ message: Value; bytes: number }> = [];
+    for (const line of lines) {
+      const bytes = Buffer.byteLength(`${line}\n`);
+      const message = parseRecord(line);
+      if (message) parsed.push({ message, bytes });
+      else this._consumedBytes += bytes;
+    }
+    // Pass 1: resolve JSON-RPC responses first so out-of-order notifications map cleanly.
+    for (const { message } of parsed) {
+      if (!message.method && message.id !== undefined) {
+        this.handleResponse(message, requests, originOf, acked);
+      }
+    }
+    // Pass 2: replay notifications in stream order.
+    for (const { message, bytes } of parsed) {
+      this._consumedBytes += bytes;
+      if (message.method) {
+        this.handleNotification(message, requests, originOf, acked);
+      }
+    }
+    // Full two-pass already resolved any out-of-order responses cleanly.
+    this.forceReparse = false;
+  }
+
+  feedLines(lines: string[], entries: InboxEntry[], acked: number): void {
+    const { requests, originOf } = buildRequestMaps(entries);
+    for (const line of lines) {
+      this._consumedBytes += Buffer.byteLength(`${line}\n`);
+      const message = parseRecord(line);
+      if (!message) continue;
+      if (!message.method && message.id !== undefined) {
+        this.handleResponse(message, requests, originOf, acked);
+      } else if (message.method) {
+        this.handleNotification(message, requests, originOf, acked);
+      }
+    }
+  }
+
+  reconcileRollout(rolloutLog: string, rolloutVersion?: string): void {
+    this._reconciledRolloutVersion = rolloutVersion;
+    this._reconciledSettledCount = this.settledTurnIds.size;
+    if (!rolloutLog) return;
+    // Router-level refusals can be persisted as response_item tool results without
+    // an app-server item notification. Join only this attempt's known settled turn ids.
     for (const saved of parseRollout(rolloutLog)) {
-      const round = rounds.get(saved.codexTurnId);
+      const round = this.rounds.get(saved.codexTurnId);
       if (!round) continue;
+      // rollout 里的每轮输出 token 与耗时（#251 tok/s）补给实时日志里没有的轮次
       if (round.outputTokens === undefined && saved.outputTokens !== undefined) round.outputTokens = saved.outputTokens;
       if (round.durationMs === undefined && saved.durationMs !== undefined && round.state !== 'running') round.durationMs = saved.durationMs;
       if (round.state === 'running' || !saved.settled) continue;
-      const live = new Map(round.steps.map(step => [step.id, step]));
-      const merged = saved.steps.map(step => {
-        const streamed = live.get(step.id);
-        if (!streamed) return step;
-        live.delete(step.id);
-        const status = step.status ?? streamed.status;
-        return { ...streamed, ...(step.input || streamed.input ? { input: { ...step.input, ...streamed.input } } : {}), output: step.output ?? streamed.output,
-          ...(status ? { status } : {}) };
+      this.reconciledRolloutSteps.set(saved.codexTurnId, mergeRoundWithRollout(round, saved));
+    }
+    if (!this._liveContextUsage) {
+      this._rolloutContextUsage = parseCodexRolloutContextUsage(rolloutLog);
+    }
+  }
+
+  snapshot(entries: InboxEntry[], acked: number): CodexReplaySnapshot {
+    const { origins, retriesByOrigin } = buildRequestMaps(entries);
+    const deliveredBySeq = new Map<number, boolean>();
+    for (const entry of entries) deliveredBySeq.set(entry.seq, entryDelivered(entry, acked));
+
+    const activeEntries: Array<{ round: SessionRound; snapshotKey?: string }> = [];
+    for (const [turnId, round] of this.rounds.entries()) {
+      const cloned = cloneSessionRound(round);
+      const reconciledSteps = round.state !== 'running' ? this.reconciledRolloutSteps.get(turnId) : undefined;
+      if (reconciledSteps) {
+        cloned.steps = reconciledSteps.map(step => ({ ...step }));
+      }
+      cloned.inputs.sort((a, b) => a.seq - b.seq);
+      for (const input of cloned.inputs) {
+        const target = deliveredBySeq.get(input.seq);
+        if (target !== undefined) input.delivered = target;
+      }
+      activeEntries.push({ round: cloned, snapshotKey: `codex:${turnId}` });
+    }
+
+    const rejectedOriginSeqs = new Set<number>();
+    const rejectedRounds: SessionRound[] = [];
+    for (const origin of origins) {
+      if (this.used.has(origin.seq) || !this.rejected.has(origin.seq)) continue;
+      const retries = retriesByOrigin.get(origin.seq) ?? [];
+      const permanentlyRejected = origin.method === 'review/start'
+        || origin.kind === 'prompt'
+        || (retries.length > 0 && retries.every(retry => this.rejected.has(retry.seq)));
+      if (!permanentlyRejected) continue;
+      rejectedOriginSeqs.add(origin.seq);
+      const lastAttemptSeq = retries.at(-1)?.seq ?? origin.seq;
+      const reason = this.rejectedErrors.get(lastAttemptSeq) ?? this.rejectedErrors.get(origin.seq) ?? '请求被 Codex 拒绝';
+      rejectedRounds.push({
+        number: 0,
+        inputs: [toSessionInput(origin, acked)],
+        steps: [],
+        state: 'interrupted',
+        conclusion: `Codex 拒绝执行：${reason}`,
       });
-      const mergedHasCompact = merged.some(step => step.kind === 'compact');
-      round.steps = [...merged, ...[...live.values()].filter(step => step.kind !== 'text' && !(step.kind === 'compact' && mergedHasCompact))];
     }
-    if (!contextUsage) {
-      contextUsage = parseCodexRolloutContextUsage(rolloutLog);
-    }
+
+    const combined: Array<{ round: SessionRound; snapshotKey?: string }> = [
+      ...activeEntries,
+      ...rejectedRounds.map(round => ({ round, snapshotKey: undefined })),
+    ].sort((a, b) => (a.round.inputs[0]?.seq ?? 0) - (b.round.inputs[0]?.seq ?? 0));
+
+    const usage = this.contextUsage;
+    return {
+      rounds: combined.map((entry, number) => ({ ...entry.round, number: number + 1 })),
+      snapshotKeys: combined.map(entry => entry.snapshotKey),
+      pendingInputs: origins
+        .filter(entry => !this.used.has(entry.seq) && !rejectedOriginSeqs.has(entry.seq))
+        .map(entry => toSessionInput(entry, acked)),
+      ...(usage ? { contextUsage: usage } : {}),
+    };
   }
-  const rejectedRounds: SessionRound[] = [];
-  for (const origin of origins) {
-    if (used.has(origin.seq) || !rejected.has(origin.seq)) continue;
-    const retries = retriesByOrigin.get(origin.seq) ?? [];
-    const permanentlyRejected = origin.method === 'review/start'
-      || origin.kind === 'prompt'
-      || (retries.length > 0 && retries.every(retry => rejected.has(retry.seq)));
-    if (!permanentlyRejected) continue;
-    used.add(origin.seq);
-    const lastAttemptSeq = retries.at(-1)?.seq ?? origin.seq;
-    const reason = rejectedErrors.get(lastAttemptSeq) ?? rejectedErrors.get(origin.seq) ?? '请求被 Codex 拒绝';
-    rejectedRounds.push({
-      number: 0,
-      inputs: [inputOf(origin)],
-      steps: [],
-      state: 'interrupted',
-      conclusion: `Codex 拒绝执行：${reason}`,
-    });
+
+  tailRounds(entries: InboxEntry[], acked: number): SessionRound[] {
+    return this.snapshot(entries, acked).rounds;
   }
-  const combined: Array<{ round: SessionRound; snapshotKey?: string }> = [
-    ...[...rounds.entries()].map(([turnId, round]) => ({
-      round: { ...round, inputs: round.inputs.sort((a, b) => a.seq - b.seq) },
-      snapshotKey: `codex:${turnId}`,
-    })),
-    ...rejectedRounds.map(round => ({ round, snapshotKey: undefined })),
-  ].sort((a, b) => (a.round.inputs[0]?.seq ?? 0) - (b.round.inputs[0]?.seq ?? 0));
-  return {
-    rounds: combined.map((entry, number) => ({ ...entry.round, number: number + 1 })),
-    snapshotKeys: combined.map(entry => entry.snapshotKey),
-    pendingInputs: origins.filter(entry => !used.has(entry.seq)).map(inputOf),
-    ...(contextUsage ? { contextUsage } : {}),
-  };
+}
+
+export function createCodexReplayParser(): CodexReplayParser {
+  return new CodexAppServerReplayParser();
+}
+
+/** RPC response ids join accepted start/steer requests to their exact turn; retries retain one input. */
+export function parseCodexSessionRounds(log: string, entries: InboxEntry[], acked: number, rolloutLog?: string): { rounds: SessionRound[]; snapshotKeys: Array<string | undefined>; pendingInputs: SessionInput[]; contextUsage?: SessionContextUsage } {
+  const parser = createCodexReplayParser();
+  if (log) parser.feedFullLines(log.split('\n'), entries, acked);
+  if (rolloutLog) parser.reconcileRollout(rolloutLog);
+  return parser.snapshot(entries, acked);
 }
 
 /** Read only user/assistant/tool data inside an escape window; skip model/developer context and duplicate event items. */
@@ -400,6 +833,9 @@ function parseRollout(log: string, after?: string, before?: string): RolloutRoun
       if (payload.type === 'message' && payload.role === 'assistant') {
         const text = textOf(payload.content);
         if (text) current.steps.push({ kind: 'text', id: String(payload.id ?? `codex-text-${index}`), name: '说明', text });
+      } else if (payload.type === 'reasoning') {
+        const text = reasoningTextOf(payload);
+        if (text.trim()) current.steps.push({ kind: 'reasoning', id: String(payload.id ?? `codex-reasoning-${index}`), name: '思考', text, status: 'ok' });
       } else if (payload.type === 'function_call' || payload.type === 'custom_tool_call') {
         const id = String(payload.call_id ?? payload.id ?? `codex-tool-${index}`);
         const name = String(payload.name ?? '工具调用');
@@ -422,7 +858,7 @@ function parseRollout(log: string, after?: string, before?: string): RolloutRoun
       const item = payload.item;
       const step = object(item) ? tools.get(String(item.id ?? '')) : undefined;
       if (step) {
-        step.status = statusOf(item);
+        step.status = statusOf(item, true);
         if (!step.output) step.output = display(item.aggregated_output ?? item.result ?? item.error);
       }
     } else if (event === 'task_complete' || event === 'turn_complete') {

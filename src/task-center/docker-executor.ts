@@ -12,8 +12,8 @@
  */
 import { randomUUID } from 'node:crypto';
 import { createWriteStream, existsSync, mkdirSync, realpathSync } from 'node:fs';
-import { AttemptInbox, approvalDetail, CLAUDE_HOME_MOUNT, claudeApprovalLine, claudeApprovalRequest, claudeInterruptLine, claudeModeLine, claudeSessionExists, claudeUserLine, CONTROL_MOUNT, TurnTracker, type ApprovalResponder, type ApprovalView } from './live-input.js';
-import { CODEX_HOME_MOUNT, codexApprovalLine, codexBusy, CodexDriver, codexHandshake, codexInterrupt, codexSendText, codexServerRequest, codexSessionExists, codexTurnSignal, readCodexState, saveCodexPrompt } from './codex-live.js';
+import { AttemptInbox, approvalDetail, checkAnswers, questionsOf, type ApprovalAnswers, CLAUDE_HOME_MOUNT, claudeApprovalLine, claudeApprovalRequest, claudeInterruptLine, claudeModeLine, claudeSessionExists, claudeUserLine, CONTROL_MOUNT, TurnTracker, type ApprovalResponder, type ApprovalView } from './live-input.js';
+import { CODEX_HOME_MOUNT, codexApprovalLine, codexBusy, CodexDriver, codexEndedRequests, codexHandshake, codexInterrupt, codexSendText, codexServerRequest, codexSessionExists, codexTurnSignal, readCodexState, saveCodexPrompt } from './codex-live.js';
 import { mkdir, readFile, writeFile } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 import { createInterface } from 'node:readline';
@@ -443,7 +443,8 @@ export class DockerStageExecutor implements StageExecutor {
     const record = await this.loadRecord(stage);
     if (!record?.controlDir || !record.privateRelay) return { available: false, reason: this.options.worker.liveInput ? '这次执行启动时没有打开运行中输入（只支持本机执行的 Claude Code 与 Codex）' : '核心没有打开运行中输入（worker.liveInput）', inputs: [], approvals: [] };
     const inbox = new AttemptInbox(record.controlDir);
-    const approvals = inbox.approvals().map(({ input, ...request }) => ({ ...request, ...(request.method === 'item/permissions/requestApproval' ? { scope: 'turn' as const } : {}), detail: approvalDetail({ tool: request.tool, input }) }));
+    const approvals = inbox.approvals().map(({ input, ...request }) => ({ ...request, ...(request.method === 'item/permissions/requestApproval' ? { scope: 'turn' as const } : {}), detail: approvalDetail({ tool: request.tool, input, method: request.method }),
+      ...(questionsOf({ input, method: request.method }).length ? { questions: questionsOf({ input, method: request.method }) } : {}) }));
     if (stage.status !== 'claimed' || inbox.closed() || inbox.exited()) return { available: false, reason: '这次执行已经给出结论或已结束，补充的消息不会再送达', inputs: inbox.inputs(), approvals };
     return { available: true, inputs: inbox.inputs(), approvals };
   }
@@ -486,10 +487,14 @@ export class DockerStageExecutor implements StageExecutor {
    * 回答一次审批（PC-07 第三片）：允许只放行这一次，拒绝时把说明交给 Agent。只在接管期间、请求还没回答时可用。
    * @returns 这条回答的输入序号与被回答的请求
    */
-  async decide(stage: StageTask, requestId: string, allow: boolean, actor: string, message?: string): Promise<{ seq: number; request: ApprovalView }> {
+  async decide(stage: StageTask, requestId: string, allow: boolean, actor: string, message?: string, answers?: ApprovalAnswers): Promise<{ seq: number; request: ApprovalView }> {
     const { inbox, record } = await this.openLive(stage);
     if (!inbox.takenOver()) throw new Error('只有接管之后才能审批');
-    const seq = inbox.answer(requestId, allow, actor, message?.trim() || PERSON_DENIED, responderFor(record.engine));
+    const pending = inbox.approvals().find(candidate => candidate.id === requestId);
+    const questions = pending ? questionsOf(pending) : [];
+    if (answers && !questions.length) throw new Error('这个请求不是提问，不能带回答');
+    const checked = allow && questions.length ? checkAnswers(questions, answers ?? {}) : undefined;
+    const seq = inbox.answer(requestId, allow, actor, message?.trim() || PERSON_DENIED, responderFor(record.engine), checked);
     const request = (await this.liveState(stage)).approvals.find(candidate => candidate.id === requestId)!;
     return { seq, request };
   }
@@ -573,6 +578,9 @@ export class DockerStageExecutor implements StageExecutor {
     // 审批请求（PC-07 第三片）：记下来给接管的人看；没人接管时（例如交还那一刻刚交来的）按白名单立即拒绝。
     // Codex 交来的、Worker 用不到的请求不论是否接管都直接拒绝。核心重启后重读日志：已回答的不再回答，输入已关闭的也不再写
     const onApproval = (text: string) => {
+      // Codex 撤回请求或这一轮结束：还没回答的审批 / 提问随之作废，接管的人不再看到等不来回答的卡片
+      const ended = inbox && codex ? codexEndedRequests(text) : undefined;
+      if (ended) inbox!.cancelRequests(ended, ended.reason);
       const request = inbox && (codex ? codexServerRequest(text, codex.fileChanges) : claudeApprovalRequest(text));
       if (!request) return;
       inbox.recordRequest(request);

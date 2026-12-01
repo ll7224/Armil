@@ -249,6 +249,37 @@ test('tool approvals while taken over: a red card per waiting call, answered one
   assert.deepEqual(entries.map(e => [e.actor, e.text]), [['你', '允许了这一次 Bash：npm install left-pad'], ['你', '拒绝了 WebFetch：https://example.com']]);
 });
 
+test('taken-over Codex questions render as a neutral form with draft-preserving refresh, and cancelled requests read as void', async () => {
+  const { JSDOM } = await import('jsdom');
+  const { watchApprovalsHtml, watchLogHtml } = await import('../desktop/src/ui/activity.ts');
+  const { readAllQuestionDrafts, readQuestionAnswers } = await import('../desktop/src/ui/question-card.ts');
+  const question = { id: 'q1', tool: '向你提问', detail: '口令：部署口令？', at: T(1), status: 'pending',
+    questions: [{ id: 'env', header: '环境', question: '部署到哪？', options: [{ label: 'staging', description: '预发' }, { label: 'prod', description: '线上' }] },
+      { id: 'pw', header: '口令', question: '部署口令？', isSecret: true }] };
+  const held = { stageId: 'd', stageKey: 'develop', attempt: 2, agentId: 'coder', engine: 'codex', running: true, steps: [],
+    takeover: { available: true, by: 'admin', at: T(1) }, input: { available: true, sent: [] },
+    approvals: [question, { id: 'q0', tool: '运行命令', detail: 'npm test', at: T(0), status: 'cancelled' }] };
+  const html = watchApprovalsHtml(held);
+  assert.match(html, /class="watch-approval watch-question"/);
+  assert.match(html, /coder 在问你/);
+  assert.match(html, /data-stage-id="d" data-attempt="2" data-watch-approve="q1"[^>]*>提交回答/);
+  assert.match(html, /data-watch-deny="q1"[^>]*>跳过/);
+  assert.match(html, /type="password"/);
+  assert.equal((html.match(/data-question-card/g) ?? []).length, 1, '作废的请求不再给卡片');
+  assert.match(watchLogHtml(held), /已作废<\/span><span class="watch-label">运行命令/);
+
+  const dom = new JSDOM(`<div id="box">${html}</div>`);
+  const box = dom.window.document.querySelector('#box');
+  box.querySelector('[data-question-choice][value="prod"]').checked = true;
+  box.querySelector('[data-question="pw"] [data-question-other]').value = ' pass word ';
+  const drafts = readAllQuestionDrafts(box);
+  const redrawn = new JSDOM(`<div id="box">${watchApprovalsHtml(held, {}, drafts)}</div>`).window.document.querySelector('#box');
+  assert.equal(redrawn.querySelector('[data-question-choice][value="prod"]').checked, true, '刷新后保留选择');
+  assert.equal(redrawn.querySelector('[data-question="pw"] [data-question-other]').value, ' pass word ');
+  const card = redrawn.querySelector('[data-question-card]');
+  assert.deepEqual(readQuestionAnswers(card, question.questions), { answers: { env: ['prod'], pw: [' pass word '] }, missing: [] }, '口令原样提交');
+});
+
 test('resuming a blocked attempt: the banner offers to continue its session, a resumed takeover says so, and the timeline records it', async () => {
   const { watchBannerHtml, watchInputNote } = await import('../desktop/src/ui/activity.ts');
   const { buildTimeline } = await import('../desktop/src/timeline.ts');

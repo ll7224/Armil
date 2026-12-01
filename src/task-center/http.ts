@@ -9,8 +9,9 @@ import { randomUUID } from 'node:crypto';
 import { existsSync, readFileSync } from 'node:fs';
 import { createServer, type IncomingMessage, type RequestListener, type Server, type ServerResponse } from 'node:http';
 import { createServer as createHttpsServer } from 'node:https';
-import { buildOpenApiDocument, CockpitProjectsAddSchema, CockpitProjectsAddResponseSchema, CockpitProjectInspectSchema, CockpitProjectInspectResultSchema, CockpitProjectPatchSchema, CockpitProjectPatchResponseSchema, CockpitProjectsOrderSchema, CockpitProjectsOrderResponseSchema, CockpitProjectRemoveSchema, CockpitProjectRemoveResponseSchema, RepositoryCheckSchema, ProjectInspectionSchema, ProjectSuggestionsDecisionSchema, ProjectPlanDecisionSchema, DiscussionPostSchema, WorkItemControlSchema, WorkItemInstructionInputSchema, WorkItemInstructionDecisionSchema, WorkItemInstructionSchema, WorkItemRelationInputSchema, WorkItemRelationSchema, WorkItemRelationDecisionSchema, WorkItemRelationRemoveSchema, CandidateDecisionSchema, ClarificationAnswerSchema, EscalationDecisionSchema, GateDecisionSchema, NewWorkItemSchema, ThresholdConfirmSchema, MachineSettingsSchema, WorkItemArchiveSchema, SessionArchiveSchema, SessionDeletePreviewSchema, SessionDeleteSchema, SessionWorktreeUnloadResultSchema, SessionWorktreeRehydrateResultSchema, SessionWorktreePinSchema, SessionWorktreePinResultSchema, SessionWorktreeApplyResultSchema, SessionWorktreeBranchSchema, SessionWorktreeBranchResultSchema, SessionWorktreeDiscardSnapshotResultSchema, WorktreeSettingsPatchSchema, WorktreeSettingsSchema, WorktreeInventoryResponseSchema, WorktreeCleanupRequestSchema, WorktreeCleanupResultSchema, PolicySetSchema, StageInputSchema, StageCommandSchema, StageApprovalDecisionSchema, PermissionModeSchema, SessionModelChangeSchema, SessionEffortChangeSchema, CockpitEngineRefreshSchema, CockpitSkillsRefreshSchema, CockpitSkillToggleSchema, InterventionSummarySchema, InterventionCorrectionSchema, SessionEscapeSchema, SessionHandoffSchema, SessionSwitchSchema, SessionHistoryPageSchema } from './api-contract.js';
+import { buildOpenApiDocument, CockpitProjectsAddSchema, CockpitProjectsAddResponseSchema, CockpitProjectInspectSchema, CockpitProjectInspectResultSchema, CockpitProjectPatchSchema, CockpitProjectPatchResponseSchema, CockpitProjectsOrderSchema, CockpitProjectsOrderResponseSchema, CockpitProjectRemoveSchema, CockpitProjectRemoveResponseSchema, RepositoryCheckSchema, ProjectInspectionSchema, ProjectSuggestionsDecisionSchema, ProjectPlanDecisionSchema, DiscussionPostSchema, WorkItemControlSchema, WorkItemInstructionInputSchema, WorkItemInstructionDecisionSchema, WorkItemInstructionSchema, WorkItemRelationInputSchema, WorkItemRelationSchema, WorkItemRelationDecisionSchema, WorkItemRelationRemoveSchema, CandidateDecisionSchema, ClarificationAnswerSchema, EscalationDecisionSchema, GateDecisionSchema, NewWorkItemSchema, ThresholdConfirmSchema, MachineSettingsSchema, WorkItemArchiveSchema, SessionArchiveSchema, SessionDeletePreviewSchema, SessionDeleteSchema, SessionWorktreeUnloadResultSchema, SessionWorktreeRehydrateResultSchema, SessionWorktreePinSchema, SessionWorktreePinResultSchema, SessionWorktreeApplyResultSchema, SessionWorktreeBranchSchema, SessionWorktreeBranchResultSchema, SessionWorktreeDiscardSnapshotResultSchema, WorktreeSettingsPatchSchema, WorktreeSettingsSchema, WorktreeInventoryResponseSchema, WorktreeCleanupRequestSchema, WorktreeCleanupResultSchema, PolicySetSchema, StageInputSchema, StageCommandSchema, StageApprovalDecisionSchema, PermissionModeSchema, SessionModelChangeSchema, SessionEffortChangeSchema, CockpitEngineRefreshSchema, CockpitSkillsRefreshSchema, CockpitSkillToggleSchema, InterventionSummarySchema, InterventionCorrectionSchema, SessionEscapeSchema, SessionHandoffSchema, SessionSwitchSchema, SessionForkSummarySchema, SessionHistoryPageSchema } from './api-contract.js';
 import { isBlockedStage, WorkItemControlError } from './work-item-control.js';
+import { diffStreamRound, roundBaseline, type StreamRoundBaseline } from './session-stream.js';
 import type { TaskScheduler } from './scheduler.js';
 import { bearerToken, type AdminTokenStore } from './auth.js';
 import type { UsageLedger } from './usage-ledger.js';
@@ -150,8 +151,8 @@ export interface TaskCenterApiDeps {
     setModel?(stage: StageTask, model: string, actor: string): Promise<{ from: string; to: string; seq?: number; appliesNextTurn?: boolean }>;
     /** 能否接着这次尝试的会话（第五片） */
     resumeState(stage: StageTask): Promise<{ available: boolean; reason?: string }>;
-    /** 工具审批（第三片）：允许这一次或拒绝；返回回答的输入序号与被回答的请求 */
-    decide(stage: StageTask, requestId: string, allow: boolean, actor: string, message?: string): Promise<{ seq: number; request: ApprovalView }>;
+    /** 工具审批（第三片）：允许这一次或拒绝；结构化提问时允许 = 提交 answers。返回回答的输入序号与被回答的请求 */
+    decide(stage: StageTask, requestId: string, allow: boolean, actor: string, message?: string, answers?: Record<string, string[]>): Promise<{ seq: number; request: ApprovalView }>;
     handBack(stage: StageTask): Promise<TakeoverSnapshot>;
   };
   /** Agent 的执行引擎（阶段活动按它选择解析器，大厅 L6）；缺省时按 Claude Code 解析 */
@@ -162,6 +163,8 @@ export interface TaskCenterApiDeps {
   heartbeatMs?: number;
   /** SSE 令牌有效性复核周期（毫秒），默认 3 秒 */
   tokenCheckMs?: number;
+  /** 激活会话 SSE 增量流的合并节流间隔（毫秒），默认 50ms */
+  sessionStreamThrottleMs?: number;
   controls?: Pick<TaskScheduler, 'workItemControls' | 'controlWorkItem' | 'publishOptions' | 'requestedAgentsReason' | 'instructWorkItem' | 'decideInstruction'> & Partial<Pick<TaskScheduler, 'runExclusiveSessionAction'>>;
   releaseRecovery?: Pick<ReleaseGateExecutor, 'missingReceipt' | 'attachReceipt'>;
   /** 桌面接入配置；旧核心与只读调用者可以不启用 */
@@ -931,6 +934,7 @@ export function createTaskCenterHandler(deps: TaskCenterApiDeps): RequestListene
         buildProjectView(project, sessionItems.filter(({ workItem }) => workItem.projectId === project.id), visibleProjects));
       const defaultProjectView = defaultProjectId ? projectViews.find(view => view.id === defaultProjectId) : undefined;
       return send(res, 200, { available: true,
+        sessionStream: true,
         // project 保留为默认项目，兼容只认单项目的旧桌面端；0 项目时省略 project 与 defaultProjectId
         ...(defaultProjectView ? { project: defaultProjectView } : {}),
         ...(defaultProjectId ? { defaultProjectId } : {}),
@@ -949,6 +953,203 @@ export function createTaskCenterHandler(deps: TaskCenterApiDeps): RequestListene
         engines,
         items: sessionItems,
       });
+    }
+    const buildCockpitSessionItem = (
+      cockpit: NonNullable<TaskCenterApiDeps['cockpit']>,
+      workItem: WorkItem,
+      stage: StageTask,
+      options: { summary: boolean; limit: number; includeChangeStatus: boolean },
+    ) => {
+      const projectForItem = findAnyProject(workItem.projectId) ?? cockpitProjectConfig(getCockpitDefaultProjectId());
+      const full = sessionForWorkItem(cockpit, workItem, stage, projectForItem, { includeChangeStatus: options.includeChangeStatus });
+      if (!options.summary) {
+        return { full, item: { workItem, stage, session: decorateSessionInterventions(full, store, workItem.id, stage) } };
+      }
+      const rounds = full.rounds.slice(-options.limit);
+      const recent = {
+        ...full,
+        rounds,
+        history: {
+          totalRounds: full.rounds.length,
+          hasEarlier: rounds.length < full.rounds.length,
+          ...(rounds.length < full.rounds.length && rounds[0] ? { nextBeforeRound: rounds[0].number } : {}),
+        },
+      };
+      return { full, item: { workItem, stage, session: decorateSessionInterventions(recent, store, workItem.id, stage) } };
+    };
+    const cockpitSessionStreamMatch = /^\/api\/v1\/cockpit\/sessions\/([^/]+)\/stream$/.exec(path);
+    if (cockpitSessionStreamMatch && method === 'GET') {
+      const cockpit = deps.cockpit;
+      if (!cockpit) throw new HttpError(409, '当前核心未启用本机驾驶舱');
+      const stageId = decodeURIComponent(cockpitSessionStreamMatch[1]);
+      const initialStage = store.getStageTask(stageId);
+      if (!initialStage) throw new HttpError(404, '阶段不存在');
+      const initialItem = store.getWorkItem(initialStage.workItemId);
+      if (!initialItem || initialItem.template !== 'session' || !isCockpitProjectIncludingHidden(initialItem.projectId)) {
+        throw new HttpError(409, '仅本机驾驶舱会话支持实时增量流');
+      }
+      const rawLimit = url.searchParams.get('limit');
+      const limit = rawLimit === null ? 10 : Number(rawLimit);
+      if (!Number.isInteger(limit) || limit < 1 || limit > 50) throw new HttpError(400, 'limit 必须是 1 到 50 之间的整数');
+
+      res.writeHead(200, {
+        'content-type': 'text/event-stream; charset=utf-8',
+        'cache-control': 'no-store',
+        connection: 'keep-alive',
+        'x-accel-buffering': 'no',
+      });
+      res.write('retry: 2000\n\n');
+
+      const token = bearerToken(req.headers.authorization);
+      const authorized = () => {
+        if (deps.tokens.verify(token)) return true;
+        res.end();
+        return false;
+      };
+      const writeFrame = (event: string, data: unknown, id?: number) => {
+        if (res.writableEnded) return;
+        const prefix = id !== undefined ? `id: ${id}\n` : '';
+        res.write(`${prefix}event: ${event}\ndata: ${JSON.stringify(data)}\n\n`);
+      };
+      const structuralFingerprint = (wi: WorkItem, st: StageTask, sess: ReturnType<typeof sessionForWorkItem>) => JSON.stringify([
+        wi.updatedAt, wi.title, wi.archivedAt, st.attempts, st.status, st.agentId, st.resumedFrom, Boolean(st.resumeRequest),
+        sess.state === 'running', sess.rounds.length, sess.sessionId, sess.worktree, sess.branch, sess.canAccept, sess.permissionMode,
+        sess.model, sess.effort, sess.handoff, sess.handoffReady, sess.hibernated, sess.retireAfterTurn,
+        sess.pendingSwitch, sess.changes, sess.resume, sess.restart,
+        sess.workspace?.mode, sess.workspace?.state, sess.workspace?.branch, sess.workspace?.userBranch,
+        sess.workspace?.pinned, sess.workspace?.appliedAt, sess.workspace?.hookError,
+      ]);
+      /** 轮次以外、每次推送都整份带上的小字段（输入队列、审批、用量等）的序列化，用来判断有没有变化 */
+      const sideFingerprint = (sess: ReturnType<typeof sessionForWorkItem>) => JSON.stringify([
+        sess.state, sess.rounds.length, sess.pendingInputs, sess.approvals,
+        sess.contextUsage, sess.systemEvents, sess.lastActivityAt, sess.waitingSince,
+      ]);
+
+      let revision = 0;
+      let lastStructural = '';
+      let lastSide = '';
+      /** 这条流上一帧送出的最后一轮：轮内推送只发相对它的增量（session-stream.ts） */
+      let baseline: StreamRoundBaseline | undefined;
+      let throttleTimer: ReturnType<typeof setTimeout> | undefined;
+      let pendingEmit = false;
+      const throttleMs = Math.max(10, deps.sessionStreamThrottleMs ?? 50);
+
+      /**
+       * 定时器与订阅回调都不在请求的 try/catch 里：这里抛出的异常会变成未捕获异常，整个核心进程退出。
+       * 出错时记日志并关掉这条流，桌面端按退避重连、首帧重新拿快照。
+       */
+      const guard = (work: () => void) => {
+        if (res.writableEnded) return;
+        try { work(); } catch (error) {
+          console.error('[task-center] 会话增量流推送失败，已关闭这条流', error);
+          res.end();
+        }
+      };
+
+      const emit = (forceSnapshot = false) => {
+        if (res.writableEnded || !authorized()) return;
+        const latestStage = store.getStageTask(stageId);
+        const latestWorkItem = latestStage ? store.getWorkItem(latestStage.workItemId) : undefined;
+        if (!latestStage || !latestWorkItem) {
+          writeFrame('session.closed', { stageId, reason: 'deleted' });
+          res.end();
+          return;
+        }
+        const projectForItem = findAnyProject(latestWorkItem.projectId) ?? cockpitProjectConfig(getCockpitDefaultProjectId());
+        const fastFull = sessionForWorkItem(cockpit, latestWorkItem, latestStage, projectForItem, { includeChangeStatus: forceSnapshot });
+        const nextStructural = structuralFingerprint(latestWorkItem, latestStage, fastFull);
+        const canPatch = !forceSnapshot && lastStructural !== '' && nextStructural === lastStructural && fastFull.rounds.length > 0;
+        if (canPatch) {
+          const tailRound = fastFull.rounds.at(-1)!;
+          const decoratedTail = decorateSessionInterventions({ ...fastFull, rounds: [tailRound] }, store, latestWorkItem.id, latestStage).rounds[0];
+          const diff = diffStreamRound(baseline, decoratedTail);
+          const nextSide = sideFingerprint(fastFull);
+          if (!diff.changed && nextSide === lastSide) return;
+          baseline = diff.next;
+          lastSide = nextSide;
+          revision++;
+          writeFrame('session.patch', {
+            revision,
+            attempt: latestStage.attempts,
+            state: fastFull.state,
+            round: diff.patch,
+            totalRounds: fastFull.rounds.length,
+            pendingInputs: fastFull.pendingInputs,
+            approvals: fastFull.approvals,
+            ...(fastFull.contextUsage ? { contextUsage: fastFull.contextUsage } : {}),
+            ...(fastFull.systemEvents ? { systemEvents: fastFull.systemEvents } : {}),
+            ...(fastFull.lastActivityAt ? { lastActivityAt: fastFull.lastActivityAt } : {}),
+            ...(fastFull.waitingSince ? { waitingSince: fastFull.waitingSince } : {}),
+          }, revision);
+          return;
+        }
+        if (!forceSnapshot && nextStructural === lastStructural && sideFingerprint(fastFull) === lastSide) return;
+
+        const built = buildCockpitSessionItem(cockpit, latestWorkItem, latestStage, { summary: true, limit, includeChangeStatus: true });
+        lastStructural = structuralFingerprint(latestWorkItem, latestStage, built.full);
+        lastSide = sideFingerprint(built.full);
+        const sentTail = built.item.session.rounds.at(-1);
+        baseline = sentTail ? roundBaseline(sentTail) : undefined;
+        revision++;
+        writeFrame('session.snapshot', { revision, item: built.item }, revision);
+      };
+
+      const scheduleEmit = () => {
+        if (res.writableEnded) return;
+        if (throttleTimer) { pendingEmit = true; return; }
+        throttleTimer = setTimeout(() => {
+          throttleTimer = undefined;
+          guard(() => emit(false));
+          if (pendingEmit) {
+            pendingEmit = false;
+            scheduleEmit();
+          }
+        }, throttleMs);
+        throttleTimer.unref?.();
+      };
+
+      const unsubExecutor = typeof cockpit.executor.subscribeSession === 'function'
+        ? cockpit.executor.subscribeSession(stageId, scheduleEmit)
+        : () => {};
+      const unsubStore = store.onEvents(scheduleEmit);
+      const heartbeatMs = deps.heartbeatMs ?? 15_000;
+      const unregister = sseStreams(deps.tokens).add(token, () => res.end(), Math.min(heartbeatMs, deps.tokenCheckMs ?? SSE_TOKEN_CHECK_MS));
+      const heartbeat = setInterval(() => guard(() => { if (authorized()) res.write(': ping\n\n'); }), heartbeatMs);
+      heartbeat.unref?.();
+      // 兜底轻量轮询：捕获无 executor 推送的外部状态或 ack 变化（仅在 claimed 时触发）
+      const fallbackCheck = setInterval(() => guard(() => {
+        if (store.getStageTask(stageId)?.status === 'claimed') scheduleEmit();
+      }), Math.max(250, throttleMs * 5));
+      fallbackCheck.unref?.();
+
+      res.on('close', () => {
+        unsubExecutor();
+        unsubStore();
+        unregister();
+        clearInterval(heartbeat);
+        clearInterval(fallbackCheck);
+        if (throttleTimer) clearTimeout(throttleTimer);
+      });
+      emit(true);
+      return;
+    }
+    const cockpitSessionSingleMatch = /^\/api\/v1\/cockpit\/sessions\/([^/]+)$/.exec(path);
+    if (cockpitSessionSingleMatch && method === 'GET') {
+      const cockpit = deps.cockpit;
+      if (!cockpit) throw new HttpError(409, '当前核心未启用本机驾驶舱');
+      const stageId = decodeURIComponent(cockpitSessionSingleMatch[1]);
+      const stage = store.getStageTask(stageId);
+      if (!stage) throw new HttpError(404, '阶段不存在');
+      const workItem = store.getWorkItem(stage.workItemId);
+      if (!workItem || workItem.template !== 'session' || !isCockpitProjectIncludingHidden(workItem.projectId)) {
+        throw new HttpError(409, '仅本机驾驶舱会话支持单会话读取');
+      }
+      const summary = url.searchParams.get('history') === 'summary';
+      const rawLimit = url.searchParams.get('limit');
+      const limit = rawLimit === null ? 10 : Number(rawLimit);
+      if (!Number.isInteger(limit) || limit < 1 || limit > 50) throw new HttpError(400, 'limit 必须是 1 到 50 之间的整数');
+      const built = buildCockpitSessionItem(cockpit, workItem, stage, { summary, limit, includeChangeStatus: true });
+      return send(res, 200, built.item);
     }
     /** 构造轻量驾驶舱项目视图（供 /api/v1/cockpit/projects* 写操作后立即返回最新项目列表） */
     const snapshotCockpitProjectViews = (cockpit: NonNullable<TaskCenterApiDeps['cockpit']>) => {
@@ -2014,6 +2215,27 @@ export function createTaskCenterHandler(deps: TaskCenterApiDeps): RequestListene
       } catch (error) { throw new HttpError(409, (error as Error).message); }
       return send(res, 202, { accepted: true, ...result });
     }
+    // 带摘要新开会话（NX-04）：走本会话交接的同一条路，目标是当前 Agent 自己、开新的原生会话
+    const forkSummary = /^\/api\/v1\/stages\/([^/]+)\/fork-summary$/.exec(path);
+    if (forkSummary && method === 'POST') {
+      const stage = store.getStageTask(decodeURIComponent(forkSummary[1]));
+      if (!stage) throw new HttpError(404, '阶段不存在');
+      const item = store.getWorkItem(stage.workItemId);
+      if (!deps.cockpit || item?.template !== 'session' || !getCockpitProjectSet().has(item.projectId)) throw new HttpError(409, '仅本机驾驶舱会话可以带摘要新开会话');
+      if (String(stage.attempts) !== url.searchParams.get('attempt')) throw new HttpError(409, '执行尝试已变化，请刷新后操作');
+      if (item.archivedAt) throw new HttpError(409, '会话已归档，请先取消归档后再操作');
+      if (stage.status !== 'claimed') throw new HttpError(409, '会话已经停下，请先接着这次会话再换上下文');
+      const parsed = SessionForkSummarySchema.safeParse(await readJson(req));
+      if (!parsed.success) throw new HttpError(400, parsed.error.issues[0]?.message ?? '请求无效');
+      const agentId = stage.agentId ?? item.requestedAgents?.develop;
+      if (!agentId || !deps.cockpit.agents.some(candidate => candidate.id === agentId)) throw new HttpError(409, '当前 Agent 未接入驾驶舱');
+      let result;
+      try {
+        result = deps.cockpit.executor.requestSwitch(stage, { requestId: parsed.data.requestId, agentId, actor: ADMIN_ACTOR, fresh: true,
+          ...(parsed.data.note ? { note: parsed.data.note } : {}), requestedAt: new Date().toISOString() });
+      } catch (error) { throw new HttpError(409, (error as Error).message); }
+      return send(res, 202, { accepted: true, ...result });
+    }
     const sessionAccept = /^\/api\/v1\/stages\/([^/]+)\/accept$/.exec(path);
     if (sessionAccept && method === 'POST') {
       const stage = store.getStageTask(decodeURIComponent(sessionAccept[1]));
@@ -2349,7 +2571,7 @@ export function createTaskCenterHandler(deps: TaskCenterApiDeps): RequestListene
       if (stage.takeover?.by !== ADMIN_ACTOR) throw new HttpError(409, stage.takeover ? `这次执行由 ${stage.takeover.by} 接管` : '只有接管之后才能审批');
       const allowed = parsed.data.decision === 'allow';
       let decided: { seq: number; request: ApprovalView };
-      try { decided = await deps.liveInput.decide(stage, decodeURIComponent(approval[2]), allowed, ADMIN_ACTOR, parsed.data.message); }
+      try { decided = await deps.liveInput.decide(stage, decodeURIComponent(approval[2]), allowed, ADMIN_ACTOR, parsed.data.message, parsed.data.answers); }
       catch (error) { throw new HttpError(409, (error as Error).message); }
       const item = store.getWorkItem(stage.workItemId);
       let intervention: Parameters<typeof store.recordApproval>[3];

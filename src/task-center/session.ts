@@ -4,7 +4,7 @@ import type { AttachmentMeta } from './attachments.js';
 
 export const SESSION_STATUS_PROMPT = '停下来时最后一行写 `状态：完成` 或 `状态：等你回答`。';
 export type SessionState = 'running' | 'question' | 'review' | 'waiting' | 'interrupted' | 'elsewhere' | 'accepted';
-export type SessionStepKind = 'text' | 'read' | 'search' | 'edit' | 'command' | 'compact' | 'other';
+export type SessionStepKind = 'text' | 'reasoning' | 'read' | 'search' | 'edit' | 'command' | 'compact' | 'other';
 export interface SessionDiffFile {
   status: string;
   path: string;
@@ -51,6 +51,42 @@ export interface SessionContextUsage {
   contextWindowTokens?: number;
   source?: 'claude' | 'codex' | 'acp';
   updatedAt?: string;
+  /** 最近一次请求的提示 token（已归一：含缓存读写）；厂商没给细分时省略以下缓存字段 */
+  inputTokens?: number;
+  outputTokens?: number;
+  /** 命中提示缓存、按缓存价读取的 token */
+  cacheReadTokens?: number;
+  /** 写入提示缓存的 token（Anthropic cache_creation、Codex cacheWriteInputTokens、agy cachedWriteTokens） */
+  cacheWriteTokens?: number;
+  /** cacheReadTokens ÷ inputTokens，0～1，保留 4 位小数 */
+  cacheHitRate?: number;
+}
+
+/** 提示缓存细分的字段名 */
+const CACHE_FIELDS = ['inputTokens', 'outputTokens', 'cacheReadTokens', 'cacheWriteTokens', 'cacheHitRate'] as const;
+type PromptCacheFields = Pick<SessionContextUsage, typeof CACHE_FIELDS[number]>;
+
+/**
+ * 把一次请求的用量归一成提示缓存口径（NX-04）。
+ * @param scheme exclusive：输入不含缓存（Anthropic、agy / Gemini ACP），提示 = 输入 + 缓存读 + 缓存写；
+ *   inclusive：输入已含缓存（OpenAI / Codex），提示 = 输入
+ * @returns 没有输入也没有缓存读时为空对象（厂商没报细分，不猜）
+ */
+export function promptCacheFields(
+  scheme: 'exclusive' | 'inclusive',
+  parts: { input?: number; cacheRead?: number; cacheWrite?: number; output?: number },
+): PromptCacheFields {
+  if (parts.input === undefined && parts.cacheRead === undefined) return {};
+  const read = parts.cacheRead ?? 0;
+  const write = parts.cacheWrite ?? 0;
+  const inputTokens = scheme === 'exclusive' ? (parts.input ?? 0) + read + write : Math.max(parts.input ?? 0, read + write);
+  return {
+    inputTokens,
+    ...(parts.output !== undefined ? { outputTokens: parts.output } : {}),
+    cacheReadTokens: read,
+    ...(parts.cacheWrite !== undefined ? { cacheWriteTokens: write } : {}),
+    ...(inputTokens > 0 ? { cacheHitRate: Math.round((read / inputTokens) * 10_000) / 10_000 } : {}),
+  };
 }
 
 export function nonNegativeInt(value: unknown): number | undefined {
@@ -61,31 +97,38 @@ export function positiveInt(value: unknown): number | undefined {
   return typeof value === 'number' && Number.isFinite(value) && value > 0 ? Math.round(value) : undefined;
 }
 
-/** 合并前后两次上下文占用快照：新快照未上报窗口上限时沿用此前已知的上限 */
+/**
+ * 合并前后两次上下文占用快照：新快照未上报窗口上限时沿用此前已知的上限；
+ * 新快照没有缓存细分（如 agy 只报 used / size 的 usage_update）时沿用此前那次请求的细分。
+ */
 export function mergeSessionContextUsage(
   previous: SessionContextUsage | undefined,
   next: SessionContextUsage | undefined,
 ): SessionContextUsage | undefined {
   if (!next) return previous;
   const contextWindowTokens = next.contextWindowTokens ?? previous?.contextWindowTokens;
+  const cacheSource = next.inputTokens !== undefined ? next : previous;
+  const cache = Object.fromEntries(CACHE_FIELDS.flatMap(key => cacheSource?.[key] !== undefined ? [[key, cacheSource[key]]] : [])) as PromptCacheFields;
   return {
     usedTokens: next.usedTokens,
     ...(contextWindowTokens !== undefined ? { contextWindowTokens } : {}),
     ...(next.source ?? previous?.source ? { source: next.source ?? previous?.source } : {}),
     ...(next.updatedAt ? { updatedAt: next.updatedAt } : {}),
+    ...cache,
   };
 }
 
-function claudeUsageTokens(usage: unknown): number | undefined {
+/** Claude 一次请求的上下文占用与缓存细分（Anthropic 口径：input_tokens 不含缓存） */
+function claudeUsage(usage: unknown): { used: number; cache: PromptCacheFields } | undefined {
   if (!usage || typeof usage !== 'object' || Array.isArray(usage)) return undefined;
   const u = usage as Record<string, unknown>;
-  const parts = [
-    nonNegativeInt(u.input_tokens),
-    nonNegativeInt(u.cache_creation_input_tokens),
-    nonNegativeInt(u.cache_read_input_tokens),
-    nonNegativeInt(u.output_tokens),
-  ].filter((v): v is number => v !== undefined);
-  return parts.length ? parts.reduce((sum, v) => sum + v, 0) : undefined;
+  const input = nonNegativeInt(u.input_tokens);
+  const cacheWrite = nonNegativeInt(u.cache_creation_input_tokens);
+  const cacheRead = nonNegativeInt(u.cache_read_input_tokens);
+  const output = nonNegativeInt(u.output_tokens);
+  const parts = [input, cacheWrite, cacheRead, output].filter((v): v is number => v !== undefined);
+  if (!parts.length) return undefined;
+  return { used: parts.reduce((sum, v) => sum + v, 0), cache: promptCacheFields('exclusive', { input, cacheRead, cacheWrite, output }) };
 }
 
 function inferClaudeExplicitWindow(model?: string): number | undefined {
@@ -130,6 +173,8 @@ export interface SessionRoundHandoff {
   at: string;
   /** 目标 Agent 接回了它自己以前的原生会话（2A），而不是开新会话 */
   resumedNative?: boolean;
+  /** 带摘要新开会话：同一个 Agent 换了一个干净的上下文接着做 */
+  fresh?: boolean;
 }
 
 /** 只认最后一行的精确声明；不猜正文里的完成措辞。 */
@@ -760,10 +805,10 @@ class ClaudeReplayParser implements IncrementalReplayParser {
         if (typeof event.message?.model === 'string' && event.message.model.trim()) {
           this.lastModel = event.message.model.trim();
         }
-        const assistantUsed = claudeUsageTokens(event.message?.usage);
-        if (assistantUsed !== undefined && assistantUsed > 0) {
+        const assistantUsage = claudeUsage(event.message?.usage);
+        if (assistantUsage && assistantUsage.used > 0) {
           const cw = resolvedWindow();
-          this._contextUsage = { usedTokens: assistantUsed, ...(cw ? { contextWindowTokens: cw } : {}), source: 'claude' };
+          this._contextUsage = { usedTokens: assistantUsage.used, ...(cw ? { contextWindowTokens: cw } : {}), source: 'claude', ...assistantUsage.cache };
           this.turnSawAssistantUsage = true;
         }
         const round = ensure();
@@ -815,9 +860,9 @@ class ClaudeReplayParser implements IncrementalReplayParser {
         }
         const cw = resolvedWindow();
         if (!this.turnSawAssistantUsage) {
-          const fallbackUsed = claudeUsageTokens(event.usage);
-          if (fallbackUsed !== undefined && fallbackUsed > 0) {
-            this._contextUsage = { usedTokens: fallbackUsed, ...(cw ? { contextWindowTokens: cw } : {}), source: 'claude' };
+          const fallback = claudeUsage(event.usage);
+          if (fallback && fallback.used > 0) {
+            this._contextUsage = { usedTokens: fallback.used, ...(cw ? { contextWindowTokens: cw } : {}), source: 'claude', ...fallback.cache };
           }
         } else if (this._contextUsage && cw) {
           this._contextUsage = { ...this._contextUsage, contextWindowTokens: cw };
@@ -1272,10 +1317,10 @@ export function parseClaudeProjectContextUsage(log: string, sessionId: string, a
     if (Date.parse(timestamp) < afterMs || Date.parse(timestamp) >= beforeMs) continue;
     if (event.type === 'assistant' && event.message && typeof event.message === 'object') {
       const msg = event.message as { usage?: unknown; model?: unknown };
-      const used = claudeUsageTokens(msg.usage);
-      if (used !== undefined && used > 0) {
+      const parsed = claudeUsage(msg.usage);
+      if (parsed && parsed.used > 0) {
         const explicit = inferClaudeExplicitWindow(typeof msg.model === 'string' ? msg.model : undefined);
-        usage = { usedTokens: used, ...(explicit ? { contextWindowTokens: explicit } : {}), source: 'claude', updatedAt: timestamp };
+        usage = { usedTokens: parsed.used, ...(explicit ? { contextWindowTokens: explicit } : {}), source: 'claude', updatedAt: timestamp, ...parsed.cache };
       }
     }
   }

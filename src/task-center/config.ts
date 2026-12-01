@@ -455,6 +455,19 @@ const TaskCenterConfigSchema = z.object({
     agyCommand: z.array(z.string().min(1)).min(1).default(defaultAgyCommand),
     /** agy ACP 空闲休眠超时（毫秒）：默认 0（不主动空闲挂起，保持对话持续可用直至用户归档或验收）；显式配置 > 0 时按需启用。 */
     agyIdleTimeoutMs: z.number().int().min(0).default(0),
+    /**
+     * Claude Code / Codex 空闲休眠超时（毫秒）：与 agy 一致默认 0（不主动空闲挂起）；显式配置 > 0 时空闲到时停掉常驻进程，
+     * 下次发消息按原生会话 id（--resume / thread/resume）无感唤醒。用过后台 Bash 的 Claude 会话、还有后台命令在跑的 Codex 会话不休眠。
+     */
+    idleTimeoutMs: z.number().int().min(0).default(0),
+    /**
+     * 交接摘要方式 B（NX-05，预留）：本会话交接与带摘要新开会话时先用轻量模型提炼对话，超时或失败回退方式 A（规则提纯）。
+     * 默认关闭；目前核心还没有接入具体的摘要实现，打开也按方式 A。
+     */
+    handoffSummary: z.object({
+      enabled: z.boolean().default(false),
+      timeoutMs: z.number().int().min(1_000).max(120_000).default(20_000),
+    }).default({ enabled: false, timeoutMs: 20_000 }),
     /** 是否为 agy ACP 启用独立运行时 HOME + 文件令牌隔离，避免常驻 worker 反写系统钥匙串。默认开启。 */
     agyCredentialIsolation: z.boolean().default(true),
     /** 后台按全局上限自动快照卸载最旧空闲托管 Worktree；默认开启。 */

@@ -5,6 +5,7 @@
  * 所以这里用 fetch 读取流并自行解析 SSE 帧。
  */
 import type { TaskEvent } from './types.js';
+import type { SessionStreamPatch, SessionStreamSnapshot } from './cockpit.js';
 
 /** 一帧 SSE 消息 */
 export interface SseFrame {
@@ -83,3 +84,63 @@ export async function streamEvents(baseUrl: string, token: string, lastEventId: 
 
 /** 令牌无效：重连没有意义，需要用户重新输入 */
 export class AuthError extends Error {}
+
+/** 核心不支持激活会话流接口（405/501），桌面端自动静默回退轮询；旧核心不在 /cockpit 里声明 sessionStream，不会走到这里 */
+export class StreamUnsupportedError extends Error {}
+
+/** 这个会话没有流可订阅（404 阶段不存在、409 已不是本机驾驶舱会话）：只停这一条，不影响其他会话 */
+export class StreamGoneError extends Error {}
+
+export interface SessionStreamHandlers {
+  onOpen?(): void;
+  onSnapshot(payload: SessionStreamSnapshot): void;
+  onPatch(payload: SessionStreamPatch): void;
+  onClosed?(reason?: string): void;
+}
+
+/**
+ * 订阅单个激活驾驶舱会话的 SSE 增量流（/api/v1/cockpit/sessions/:stageId/stream）。
+ * 收到 401 抛 AuthError；405/501 抛 StreamUnsupportedError（核心不支持，整体回退轮询）；
+ * 404/409 抛 StreamGoneError（只是这个会话没了或不再适用，核心照样支持）。
+ */
+export async function streamSessionEvents(
+  baseUrl: string,
+  token: string,
+  stageId: string,
+  handlers: SessionStreamHandlers,
+  signal: AbortSignal,
+  options: { limit?: number } = {},
+): Promise<void> {
+  const query = options.limit ? `?limit=${options.limit}` : '';
+  const res = await fetch(`${baseUrl}/api/v1/cockpit/sessions/${encodeURIComponent(stageId)}/stream${query}`, {
+    headers: { authorization: `Bearer ${token}`, accept: 'text/event-stream' },
+    signal,
+  });
+  if (res.status === 401) throw new AuthError('令牌无效或已被吊销');
+  if (res.status === 405 || res.status === 501) {
+    throw new StreamUnsupportedError(`会话增量流不可用：HTTP ${res.status}`);
+  }
+  if (res.status === 404 || res.status === 409) {
+    throw new StreamGoneError(`这个会话没有增量流：HTTP ${res.status}`);
+  }
+  if (!res.ok || !res.body) throw new Error(`订阅会话增量流失败：HTTP ${res.status}`);
+  handlers.onOpen?.();
+  const parser = new SseParser();
+  const decoder = new TextDecoder();
+  const reader = res.body.getReader();
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) return;
+    for (const frame of parser.push(decoder.decode(value, { stream: true }))) {
+      if (frame.event === 'session.snapshot') {
+        handlers.onSnapshot(JSON.parse(frame.data) as SessionStreamSnapshot);
+      } else if (frame.event === 'session.patch') {
+        handlers.onPatch(JSON.parse(frame.data) as SessionStreamPatch);
+      } else if (frame.event === 'session.closed') {
+        const payload = JSON.parse(frame.data) as { reason?: string };
+        handlers.onClosed?.(payload.reason);
+        return;
+      }
+    }
+  }
+}

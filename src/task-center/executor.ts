@@ -137,6 +137,11 @@ export interface SessionSwitch {
   /** 随交接送达的附件 */
   attachments?: AttachmentMeta[];
   requestedAt: string;
+  /**
+   * 带摘要新开会话（NX-04）：同一个 Agent 在同一 worktree 上开新的原生会话，第一条输入是本会话的结构化交接说明，
+   * 用来在上下文接近上限时换一个干净的上下文接着做；不接回旧原生会话、不计入人工介入
+   */
+  fresh?: boolean;
 }
 
 /** 阶段执行结果 */

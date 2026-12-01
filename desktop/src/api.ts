@@ -109,7 +109,7 @@ export class CoreClient {
   /** 直接接管 / 打断这一步 / 交还总管（PC-07 第二片）；不能时核心以 409 说明原因 */
   stageTakeover(stageId:string,action:'takeover'|'interrupt'|'handback',attempt:number): Promise<unknown> { return this.request(`/api/v1/stages/${encodeURIComponent(stageId)}/${action}?attempt=${attempt}`,{method:'POST'}); }
   /** 接管期间的工具审批（PC-07 第三片）：允许这一次或拒绝 */
-  decideStageApproval(stageId:string,requestId:string,decision:'allow'|'deny',attempt:number,message?:string): Promise<unknown> { return this.request(`/api/v1/stages/${encodeURIComponent(stageId)}/approvals/${encodeURIComponent(requestId)}?attempt=${attempt}`,{method:'POST',body:JSON.stringify({decision,...(message?.trim() ? { message: message.trim() } : {})})}); }
+  decideStageApproval(stageId:string,requestId:string,decision:'allow'|'deny',attempt:number,message?:string,answers?:Record<string,string[]>): Promise<unknown> { return this.request(`/api/v1/stages/${encodeURIComponent(stageId)}/approvals/${encodeURIComponent(requestId)}?attempt=${attempt}`,{method:'POST',body:JSON.stringify({decision,...(message?.trim() ? { message: message.trim() } : {}),...(answers ? { answers } : {})})}); }
   /** 审批规则（大厅 L7）：规则表、各项目开关与最近的代办 */
   policies(): Promise<import('./types.js').Policies> { return this.request('/api/v1/policies'); }
   setPolicy(projectId:string,rule:string,enabled:boolean): Promise<unknown> { return this.request('/api/v1/policies',{method:'PUT',body:JSON.stringify({projectId,rule,enabled})}); }
@@ -138,6 +138,10 @@ export class CoreClient {
   cockpit(signal?: AbortSignal, options: { history?: 'summary'; limit?: number } = {}): Promise<import('./cockpit.js').CockpitSnapshot> {
     const query = new URLSearchParams(); if (options.history) query.set('history', options.history); if (options.limit) query.set('limit', String(options.limit));
     return this.request(`/api/v1/cockpit${query.size ? `?${query}` : ''}`, { signal });
+  }
+  cockpitSession(stageId: string, signal?: AbortSignal, options: { history?: 'summary'; limit?: number } = {}): Promise<import('./cockpit.js').CockpitItem> {
+    const query = new URLSearchParams(); if (options.history) query.set('history', options.history); if (options.limit) query.set('limit', String(options.limit));
+    return this.request(`/api/v1/cockpit/sessions/${encodeURIComponent(stageId)}${query.size ? `?${query}` : ''}`, { signal });
   }
   refreshCockpitEngines(engine?: 'claude-code' | 'codex' | 'agy'): Promise<{ engines: import('./cockpit.js').CockpitEngineStatus[] }> {
     return this.request('/api/v1/cockpit/engines/refresh', { method: 'POST', body: JSON.stringify(engine ? { engine } : {}) });
@@ -210,7 +214,11 @@ export class CoreClient {
   switchSession(stageId: string, attempt: number, input: { requestId: string; agentId: string; note?: string; attachments?: string[] }): Promise<{ accepted: boolean; pending: boolean }> {
     return this.request(`/api/v1/stages/${encodeURIComponent(stageId)}/switch?attempt=${attempt}`, { method: 'POST', body: JSON.stringify(input) });
   }
-  /** 取消还没执行的本会话交接 */
+  /** 带摘要新开会话（NX-04）：这一轮结束后，同一个 Agent 在同一 worktree 开新的原生会话，第一条输入是本会话摘要 */
+  forkSessionSummary(stageId: string, attempt: number, input: { requestId: string; note?: string }): Promise<{ accepted: boolean; pending: boolean }> {
+    return this.request(`/api/v1/stages/${encodeURIComponent(stageId)}/fork-summary?attempt=${attempt}`, { method: 'POST', body: JSON.stringify(input) });
+  }
+  /** 取消还没执行的本会话交接（带摘要新开会话同样用它取消） */
   cancelSwitch(stageId: string, attempt: number, requestId?: string): Promise<{ cancelled: boolean }> {
     return this.request(`/api/v1/stages/${encodeURIComponent(stageId)}/switch?attempt=${attempt}${requestId ? `&requestId=${encodeURIComponent(requestId)}` : ''}`, { method: 'DELETE' });
   }

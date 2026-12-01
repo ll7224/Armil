@@ -202,3 +202,30 @@ test('cockpit Codex conversation UI: auto-collapse, compact dismiss persistence,
   await until(() => root.querySelector('[data-diff-card="2"]'));
   assert.equal(root.querySelector('[data-system-event="c3"]'), null, 'dismissed system event stays hidden after remount');
 });
+
+test('cockpit UI: reasoning steps render as collapsible summary blocks without polluting tool groups or conclusion', async () => {
+  const { buildProcessBlocks } = await import('../desktop/src/cockpit.ts');
+  const { sessionRoundsHtml } = await import('../desktop/src/ui/cockpit.ts');
+  const at = '2026-11-30T00:00:00Z';
+  const steps = [
+    { id: 'rs-1', kind: 'reasoning', name: '思考', text: '先检查增量解析缓存', status: 'ok' },
+    { id: 'rs-2', kind: 'reasoning', name: '思考', text: '再核对 rollout 合并逻辑', status: 'ok' },
+    { id: 'rs-empty', kind: 'reasoning', name: '思考', text: '   ', status: 'ok' },
+    { id: 'r1', kind: 'read', name: 'Read', status: 'ok', input: { file_path: 'src/a.ts' } },
+    { id: 'rs-run', kind: 'reasoning', name: '思考', text: '正在整理最终方案', status: 'running' },
+  ];
+  const blocks = buildProcessBlocks(steps, { running: true });
+  assert.deepEqual(blocks.map(b => b.kind), ['reasoning', 'activity', 'reasoning']);
+  assert.equal(blocks[0].text, '先检查增量解析缓存\n\n再核对 rollout 合并逻辑');
+  assert.equal(blocks[1].steps.length, 1, 'reasoning steps must not be counted in tool activity group');
+  assert.equal(blocks[2].status, 'running');
+
+  const html = sessionRoundsHtml([
+    { number: 1, state: 'running', inputs: [{ seq: 1, text: '优化 Codex 回放', at, delivered: true }], steps },
+  ]);
+  assert.match(html, /class="session-reasoning" data-reasoning-step="rs-1" data-step="rs-1"/);
+  assert.doesNotMatch(html, /data-reasoning-step="rs-1"[^>]* open/, 'settled reasoning block starts collapsed');
+  assert.match(html, /class="session-reasoning is-running" data-reasoning-step="rs-run" data-step="rs-run" open/, 'running reasoning block opens live');
+  assert.match(html, /正在思考 · 正在整理最终方案/);
+  assert.match(html, /思考 · 先检查增量解析缓存/);
+});

@@ -15,8 +15,8 @@
  * 状态都能从日志与控制目录得出：核心重启后重放日志，结论相同。核实见 docs/superpowers/specs/2026-11-11-pc07-cli-takeover-verification.md。
  */
 import { existsSync, readdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
-import { join } from 'node:path';
-import type { ApprovalRequest, AttemptInbox, InboxEntry, TurnSignal } from './live-input.js';
+import { basename, join, sep } from 'node:path';
+import { CODEX_USER_INPUT_METHOD, type ApprovalAnswers, type ApprovalQuestion, type ApprovalRequest, type AttemptInbox, type InboxEntry, type TurnSignal } from './live-input.js';
 import type { CockpitPermissionMode } from './permission.js';
 import { publicAttachment, type DeliveredAttachment } from './attachments.js';
 
@@ -66,13 +66,26 @@ export function codexSessionFiles(codexHome: string, threadId: string): string[]
     return readdirSync(dir, { withFileTypes: true }).flatMap(entry => {
       const path = join(dir, entry.name);
       if (entry.isDirectory()) return walk(path);
-      const marker = `-${threadId}`;
-      const offset = entry.name.lastIndexOf(marker);
-      const suffix = offset < 0 ? '' : entry.name.slice(offset + marker.length);
-      return entry.name.startsWith('rollout-') && (suffix === '.jsonl' || /^_[0-9a-f-]+\.jsonl$/i.test(suffix)) ? [path] : [];
+      return isRolloutName(entry.name, threadId) ? [path] : [];
     });
   };
   return walk(join(codexHome, 'sessions')).sort();
+}
+
+/** 文件名是不是这个线程的 rollout：rollout-…-<线程 id>.jsonl，或带 _<十六进制> 后缀的同线程文件 */
+function isRolloutName(name: string, threadId: string): boolean {
+  const marker = `-${threadId}`;
+  const offset = name.lastIndexOf(marker);
+  const suffix = offset < 0 ? '' : name.slice(offset + marker.length);
+  return name.startsWith('rollout-') && (suffix === '.jsonl' || /^_[0-9a-f-]+\.jsonl$/i.test(suffix));
+}
+
+/**
+ * 一个已知路径（codex.json 记下的 sessionPath、交出时记下的路径）是不是这个线程现存的 rollout：
+ * 在 <CODEX_HOME>/sessions 下、文件名对得上、文件还在。与 codexSessionFiles 的结果一致，但不用遍历整个 sessions 目录。
+ */
+export function isCodexRolloutFile(codexHome: string, threadId: string, path: string): boolean {
+  return path.startsWith(`${join(codexHome, 'sessions')}${sep}`) && isRolloutName(basename(path), threadId) && existsSync(path);
 }
 
 export function codexSessionExists(codexHome: string, threadId: string): boolean {
@@ -108,8 +121,9 @@ export function codexTurnSettings(mode: CockpitPermissionMode): {
 /**
  * 启动时的握手，写在 inbox 开头：initialize、initialized，然后开新线程或接上已有线程（第五片）。
  * @param thread.resume 接上的线程 id；没有时开新线程
+ * @param thread.developerInstructions 只随 thread/start 发出：Codex 只在开线程时接受它（resume 时带也不生效），之后持久在线程里
  */
-export function codexHandshake(inbox: AttemptInbox, thread: { cwd: string; sandbox: string; approvalPolicy: CodexApprovalPolicy; model?: string; resume?: string }): void {
+export function codexHandshake(inbox: AttemptInbox, thread: { cwd: string; sandbox: string; approvalPolicy: CodexApprovalPolicy; model?: string; resume?: string; developerInstructions?: string }): void {
   inbox.send(seq => codexRequestLine(seq, 'initialize', { clientInfo: CLIENT_INFO }), { actor: 'core', kind: 'protocol', method: 'initialize' });
   inbox.send(JSON.stringify({ method: 'initialized' }), { actor: 'core', kind: 'protocol', method: 'initialized' });
   const params = {
@@ -117,7 +131,7 @@ export function codexHandshake(inbox: AttemptInbox, thread: { cwd: string; sandb
     ...(thread.model && thread.model !== 'default' ? { model: thread.model } : {}),
   };
   if (thread.resume) inbox.send(seq => codexRequestLine(seq, 'thread/resume', { ...params, threadId: thread.resume }), { actor: 'core', kind: 'protocol', method: 'thread/resume' });
-  else inbox.send(seq => codexRequestLine(seq, 'thread/start', params), { actor: 'core', kind: 'protocol', method: 'thread/start' });
+  else inbox.send(seq => codexRequestLine(seq, 'thread/start', { ...params, ...(thread.developerInstructions ? { developerInstructions: thread.developerInstructions } : {}) }), { actor: 'core', kind: 'protocol', method: 'thread/start' });
 }
 
 /** 一行 app-server 输出里的 JSON-RPC 消息；不是 JSON 时 undefined */
@@ -153,12 +167,39 @@ const APPROVAL_METHODS: Record<string, string> = {
   'item/permissions/requestApproval': '额外权限',
 };
 
+/** Codex 向人提问的服务端请求（0.172 起 EXPERIMENTAL）：按题给出选项，回答为 { answers: { <题 id>: { answers: string[] } } }；常量定义在 live-input.ts */
+export { CODEX_USER_INPUT_METHOD };
+
+/** 提问卡片标题里给人看的工具名 */
+const USER_INPUT_TOOL = '向你提问';
+
+/** 只保留协议里定义的字段，丢掉格式不对的题与选项 */
+function userInputQuestions(raw: unknown): ApprovalQuestion[] {
+  if (!Array.isArray(raw)) return [];
+  return raw.flatMap(item => {
+    const q = item as Record<string, unknown>;
+    if (!q || typeof q.id !== 'string' || !q.id || typeof q.question !== 'string') return [];
+    const options = Array.isArray(q.options)
+      ? q.options.flatMap(option => {
+          const o = option as Record<string, unknown>;
+          return o && typeof o.label === 'string' && o.label ? [{ label: o.label, description: typeof o.description === 'string' ? o.description : '' }] : [];
+        })
+      : [];
+    return [{
+      id: q.id, header: typeof q.header === 'string' ? q.header : '', question: q.question,
+      ...(options.length ? { options } : {}),
+      ...(q.isOther === true ? { isOther: true } : {}),
+      ...(q.isSecret === true ? { isSecret: true } : {}),
+    }];
+  });
+}
+
 /** Codex 交来的服务端请求：rpcId 是原样的 JSON-RPC id（回答时类型要一致），unsupported 的一律由核心拒绝 */
 export type CodexServerRequest = Omit<ApprovalRequest, 'at'> & { rpcId: string | number; method: string; unsupported?: boolean };
 
 /**
  * 从一行输出里读出服务端请求；不是时 undefined。
- * 审批类的交给接管的人；其他服务端请求（向用户提问、MCP 询问、动态工具、账号令牌等）Worker 用不到，不能让这一轮卡住等，核心直接以错误回答。
+ * 审批类与向人提问（requestUserInput）交给接管的人；其他服务端请求（MCP 询问、动态工具、账号令牌等）Worker 用不到，不能让这一轮卡住等，核心直接以错误回答。
  * @param fileChanges 修改文件的审批请求不带改了哪些文件，取之前 item/started 里记下的路径
  */
 export function codexServerRequest(line: string, fileChanges: ReadonlyMap<string, string[]> = new Map()): CodexServerRequest | undefined {
@@ -168,25 +209,58 @@ export function codexServerRequest(line: string, fileChanges: ReadonlyMap<string
   const id = String(message.id);
   if (!/^[A-Za-z0-9-]{1,80}$/.test(id)) return undefined;
   const params = message.params ?? {};
+  // 请求所属的一轮：这一轮结束（含被打断）时还没回答的请求随之作废，见 codexEndedRequests
+  const turn = typeof params.turnId === 'string' && params.turnId ? { turnId: params.turnId } : {};
+  if (message.method === CODEX_USER_INPUT_METHOD) {
+    const questions = userInputQuestions(params.questions);
+    // 没有一道能展示的题：让这一轮别卡着等，按不支持回答
+    if (!questions.length) return { id, rpcId: message.id, method: message.method, tool: USER_INPUT_TOOL, input: {}, unsupported: true, ...turn };
+    return { id, rpcId: message.id, method: message.method, tool: USER_INPUT_TOOL, input: { questions }, ...turn };
+  }
   const tool = APPROVAL_METHODS[message.method];
-  if (!tool) return { id, rpcId: message.id, method: message.method, tool: message.method, input: {}, unsupported: true };
+  if (!tool) return { id, rpcId: message.id, method: message.method, tool: message.method, input: {}, unsupported: true, ...turn };
   const reason = typeof params.reason === 'string' ? { reason: params.reason } : {};
   const input = message.method === 'item/commandExecution/requestApproval'
     ? { command: typeof params.command === 'string' ? params.command : '', ...(typeof params.cwd === 'string' ? { cwd: params.cwd } : {}), ...reason }
     : message.method === 'item/fileChange/requestApproval'
       ? { file_path: (fileChanges.get(String(params.itemId)) ?? []).join('、') || String(params.grantRoot ?? '（未给出文件）'), ...reason }
       : { permissions: params.permissions ?? {}, ...reason };
-  return { id, rpcId: message.id, method: message.method, tool, input };
+  return { id, rpcId: message.id, method: message.method, tool, input, ...turn };
+}
+
+/**
+ * 一行输出说明哪些还在等人的服务端请求已经作废：Codex 撤回某个请求时发 serverRequest/resolved（按请求 id），
+ * 一轮结束（完成、出错或被打断）时这一轮里没回答的请求也不会再被等待（按 turnId）。不是这两种时 undefined。
+ */
+export function codexEndedRequests(line: string): { requestId?: string; turnId?: string; reason: string } | undefined {
+  // 每一行输出都会经过这里：先按文本筛掉绝大多数行，免得再解析一遍大段输出
+  if (!line.includes('serverRequest/resolved') && !line.includes('turn/completed')) return undefined;
+  const message = parseRpc(line);
+  if (message?.method === 'serverRequest/resolved') {
+    const requestId = message.params?.requestId;
+    return requestId === undefined || requestId === null ? undefined : { requestId: String(requestId), reason: 'Codex 已撤回这个请求' };
+  }
+  if (message?.method === 'turn/completed') {
+    const turnId = message.params?.turn?.id;
+    return typeof turnId === 'string' && turnId ? { turnId, reason: '这一轮已结束，请求随之作废' } : undefined;
+  }
+  return undefined;
 }
 
 /**
  * 回答一次服务端请求。允许只放行这一次（accept，不用 acceptForSession 或修改执行策略）；额外权限只给这一轮。
  * Codex 的拒绝没有说明字段，message 只用于不支持的请求的错误回答。
+ * 结构化提问：允许即提交 answers（只取问到的题）；拒绝（跳过）交回空回答，这一轮照常继续。
  */
-export function codexApprovalLine(request: Pick<ApprovalRequest, 'id' | 'rpcId' | 'method' | 'input' | 'unsupported'>, allow: boolean, message: string): string {
+export function codexApprovalLine(request: Pick<ApprovalRequest, 'id' | 'rpcId' | 'method' | 'input' | 'unsupported'>, allow: boolean, message: string, answers?: ApprovalAnswers): string {
   // id 的类型要与请求一致：Codex 给的是整数
   const id = request.rpcId ?? request.id;
   if (request.unsupported) return JSON.stringify({ id, error: { code: -32601, message } });
+  if (request.method === CODEX_USER_INPUT_METHOD) {
+    const asked = new Set(userInputQuestions(request.input.questions).map(question => question.id));
+    const picked = allow && answers ? Object.entries(answers).filter(([key]) => asked.has(key)) : [];
+    return JSON.stringify({ id, result: { answers: Object.fromEntries(picked.map(([key, values]) => [key, { answers: values }])) } });
+  }
   if (request.method === 'item/permissions/requestApproval') {
     return JSON.stringify({ id, result: allow ? { permissions: request.input.permissions ?? {}, scope: 'turn' } : { permissions: {} } });
   }
@@ -232,20 +306,36 @@ export function readCodexState(controlDir: string): CodexState {
   try { return JSON.parse(readFileSync(join(controlDir, STATE_FILE), 'utf8')) as CodexState; } catch { return { settledStartSeq: 0 }; }
 }
 
-/** 记下任务提示词（只给当前用户）；接着会话时不发提示词，不调用 */
+/**
+ * 记下拿到线程后第一条要发的输入（只给当前用户）：开会话时是任务提示词，休眠唤醒时是用户在休眠期间发的那条消息。
+ * @param actor 这条输入记在谁名下；缺省 core（任务提示词）
+ */
 export function saveCodexPrompt(
   controlDir: string,
   text: string,
   label?: string,
   attachments: readonly DeliveredAttachment[] = [],
   skills: readonly CodexSkillInput[] = [],
+  actor?: string,
 ): void {
   writeFileSync(join(controlDir, PROMPT_FILE), JSON.stringify({
     text,
     ...(label ? { label } : {}),
+    ...(actor ? { actor } : {}),
     ...(attachments.length ? { attachments } : {}),
     ...(skills.length ? { skills } : {}),
   }), { mode: 0o600 });
+}
+
+/** 拿到线程后要发的第一条输入（saveCodexPrompt 记下的）；没有或读不出时 undefined */
+export function readCodexPrompt(controlDir: string): { text: string; label?: string; actor?: string; attachments?: DeliveredAttachment[] } | undefined {
+  try {
+    const prompt = JSON.parse(readFileSync(join(controlDir, PROMPT_FILE), 'utf8')) as { text?: unknown; label?: unknown; actor?: unknown; attachments?: DeliveredAttachment[] };
+    return typeof prompt.text === 'string'
+      ? { text: prompt.text, ...(typeof prompt.label === 'string' ? { label: prompt.label } : {}), ...(typeof prompt.actor === 'string' ? { actor: prompt.actor } : {}),
+          ...(Array.isArray(prompt.attachments) ? { attachments: prompt.attachments } : {}) }
+      : undefined;
+  } catch { return undefined; }
 }
 
 /** inbox 里还在路上的 turn/start：比已结束的都新、没有被拒绝 */
@@ -483,7 +573,7 @@ export class CodexDriver {
   /** 任务提示词作为第一轮；已经发过（重放日志）或没有提示词（接着会话）时不发 */
   private sendPrompt(threadId: string): void {
     if (this.inbox.entries().some(entry => entry.kind === 'prompt') || this.inbox.closed()) return;
-    let prompt: { text: string; label?: string; attachments?: DeliveredAttachment[]; skills?: CodexSkillInput[] };
+    let prompt: { text: string; label?: string; actor?: string; attachments?: DeliveredAttachment[]; skills?: CodexSkillInput[] };
     try { prompt = JSON.parse(readFileSync(join(this.controlDir, PROMPT_FILE), 'utf8')) as typeof prompt; } catch { return; }
     const sandboxPolicy = this.options.sandboxPolicy?.();
     const turnModel = resolveTurnModel(this.options.model?.(), this.state);
@@ -496,7 +586,7 @@ export class CodexDriver {
       ...(turnModel ? { model: turnModel } : {}),
       ...(turnEffort ? { effort: turnEffort } : {}),
     }), {
-      actor: 'core', kind: 'prompt', text: prompt.label ?? '（任务提示词）', method: 'turn/start',
+      actor: prompt.actor ?? 'core', kind: 'prompt', text: prompt.label ?? '（任务提示词）', method: 'turn/start',
       ...(attachments.length ? { attachments: attachments.map(publicAttachment) } : {}),
       ...(skills.length ? { skills: publicSkills(skills) } : {}),
     });
