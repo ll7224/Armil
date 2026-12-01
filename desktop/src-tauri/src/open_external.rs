@@ -14,6 +14,38 @@ const RUNNABLE_EXTENSIONS: &[&str] = &[
     "sh", "zsh", "bash", "csh", "ksh", "py",
 ];
 
+/// 安装包或可执行 Bundle：即使指定用编辑器打开也改为在 Finder 中显示，避免误触发系统行为
+const BUNDLE_OR_INSTALLER_EXTENSIONS: &[&str] = &[
+    "app", "pkg", "mpkg", "dmg", "prefpane", "mobileconfig", "command", "terminal", "workflow", "action",
+];
+
+/// 允许从工作台「打开 ⌄」菜单唤起的外部应用白名单（绝不接受自由命令或任意应用名）
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ExternalApp {
+    Finder,
+    Default,
+    VsCode,
+    Cursor,
+}
+
+pub fn parse_external_app(raw: &str) -> Result<ExternalApp, String> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "finder" => Ok(ExternalApp::Finder),
+        "default" => Ok(ExternalApp::Default),
+        "vscode" => Ok(ExternalApp::VsCode),
+        "cursor" => Ok(ExternalApp::Cursor),
+        _ => Err("不支持的外部应用：仅允许 Finder、默认应用、VS Code 或 Cursor".into()),
+    }
+}
+
+fn is_bundle_or_installer(path: &Path) -> bool {
+    path.extension()
+        .and_then(|e| e.to_str())
+        .map(|e| e.to_ascii_lowercase())
+        .as_deref()
+        .is_some_and(|e| BUNDLE_OR_INSTALLER_EXTENSIONS.contains(&e))
+}
+
 pub fn check_url(url: &str) -> Result<(), String> {
     if url.len() > 4096 || url.chars().any(|c| c.is_control() || c.is_whitespace()) {
         return Err("链接无效".into());
@@ -78,6 +110,29 @@ pub fn open_arguments(real: &Path, reveal: bool) -> (Vec<String>, bool) {
     if reveal || runnable(real) { (vec!["-R".into(), path], true) } else { (vec![path], false) }
 }
 
+/// 按白名单应用决定 `open` 参数；返回 (参数, 是否改成了在 Finder 中显示)
+pub fn open_app_arguments(real: &Path, app: ExternalApp) -> (Vec<String>, bool) {
+    let path = real.to_string_lossy().into_owned();
+    match app {
+        ExternalApp::Finder => (vec!["-R".into(), path], true),
+        ExternalApp::Default => open_arguments(real, false),
+        ExternalApp::VsCode => {
+            if is_bundle_or_installer(real) {
+                (vec!["-R".into(), path], true)
+            } else {
+                (vec!["-a".into(), "Visual Studio Code".into(), path], false)
+            }
+        }
+        ExternalApp::Cursor => {
+            if is_bundle_or_installer(real) {
+                (vec!["-R".into(), path], true)
+            } else {
+                (vec!["-a".into(), "Cursor".into(), path], false)
+            }
+        }
+    }
+}
+
 fn run_open(arguments: &[String]) -> Result<(), String> {
     #[cfg(target_os = "macos")]
     {
@@ -99,6 +154,49 @@ pub fn open_path(worktree: &str, path: &str, reveal: bool) -> Result<&'static st
     let (arguments, revealed) = open_arguments(&real, reveal);
     run_open(&arguments)?;
     Ok(if revealed { "revealed" } else { "opened" })
+}
+
+/// 按白名单应用打开会话 worktree 里的文件或目录（严格路径边界 + 符号链接防逃逸 + 白名单应用校验）
+pub fn open_path_with_app(worktree: &str, path: &str, app: &str) -> Result<&'static str, String> {
+    let parsed = parse_external_app(app)?;
+    let real = resolve(worktree, path)?;
+    let (arguments, revealed) = open_app_arguments(&real, parsed);
+    run_open(&arguments).map_err(|err| match parsed {
+        ExternalApp::VsCode if err.contains("Unable to find application") => "本机未安装 Visual Studio Code，无法打开该文件".into(),
+        ExternalApp::Cursor if err.contains("Unable to find application") => "本机未安装 Cursor，无法打开该文件".into(),
+        _ => err,
+    })?;
+    Ok(if revealed { "revealed" } else { "opened" })
+}
+
+/// 在给定 Applications 目录列表中探测已安装的受支持编辑器；只读 `Path::exists()`，不执行外部进程
+pub fn detect_external_apps_in(app_dirs: &[PathBuf]) -> Vec<&'static str> {
+    let mut apps = vec!["finder", "default"];
+    if app_dirs.iter().any(|dir| dir.join("Visual Studio Code.app").exists()) {
+        apps.push("vscode");
+    }
+    if app_dirs.iter().any(|dir| dir.join("Cursor.app").exists()) {
+        apps.push("cursor");
+    }
+    apps
+}
+
+/// 探测本机可用的外部打开目标（固定含 finder / default，按本机安装情况附带 vscode / cursor）
+pub fn available_external_apps() -> Vec<&'static str> {
+    #[cfg(target_os = "macos")]
+    {
+        let mut dirs = vec![PathBuf::from("/Applications")];
+        if let Ok(home) = std::env::var("HOME") {
+            if !home.is_empty() {
+                dirs.push(PathBuf::from(home).join("Applications"));
+            }
+        }
+        detect_external_apps_in(&dirs)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        vec!["finder", "default"]
+    }
 }
 
 /// 校验并解析一个已存在的本机项目目录（绝对路径、无 NUL、存在且为目录）
@@ -237,6 +335,60 @@ mod tests {
         let missing = root.join("missing-project");
         assert!(resolve_project_dir(missing.to_str().unwrap()).unwrap_err().contains("找不到该项目目录"));
         assert!(!missing.exists(), "校验不得创建缺失目录");
+
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn whitelisted_external_apps_enforce_app_and_path_boundaries() {
+        assert_eq!(parse_external_app("finder").unwrap(), ExternalApp::Finder);
+        assert_eq!(parse_external_app("DEFAULT").unwrap(), ExternalApp::Default);
+        assert_eq!(parse_external_app("vscode").unwrap(), ExternalApp::VsCode);
+        assert_eq!(parse_external_app("cursor").unwrap(), ExternalApp::Cursor);
+        for bad in ["", "terminal", "Safari", "-a Calculator", "vscode;rm -rf /", "sh"] {
+            assert!(parse_external_app(bad).is_err(), "should reject app: {bad}");
+        }
+
+        let root = std::env::temp_dir().join(format!("agent-os-ext-apps-{}-{}", std::process::id(),
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
+        let worktree = root.join("wt");
+        let apps_dir = root.join("Apps");
+        std::fs::create_dir_all(worktree.join("src")).unwrap();
+        std::fs::create_dir_all(apps_dir.join("Cursor.app")).unwrap();
+        std::fs::write(worktree.join("src/index.ts"), "export {};").unwrap();
+        std::fs::write(worktree.join("deploy.sh"), "#!/bin/sh\necho hi").unwrap();
+        std::fs::write(worktree.join("installer.dmg"), "dmg").unwrap();
+        std::fs::write(root.join("outside.ts"), "secret").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(worktree.join("deploy.sh"), std::fs::Permissions::from_mode(0o755)).unwrap();
+            std::os::unix::fs::symlink(root.join("outside.ts"), worktree.join("escape.ts")).unwrap();
+        }
+
+        let ts_file = resolve(worktree.to_str().unwrap(), "src/index.ts").unwrap();
+        let sh_file = resolve(worktree.to_str().unwrap(), "deploy.sh").unwrap();
+        let dmg_file = resolve(worktree.to_str().unwrap(), "installer.dmg").unwrap();
+
+        assert_eq!(open_app_arguments(&ts_file, ExternalApp::Finder), (vec!["-R".into(), ts_file.to_string_lossy().into_owned()], true));
+        assert_eq!(open_app_arguments(&ts_file, ExternalApp::VsCode), (vec!["-a".into(), "Visual Studio Code".into(), ts_file.to_string_lossy().into_owned()], false));
+        assert_eq!(open_app_arguments(&ts_file, ExternalApp::Cursor), (vec!["-a".into(), "Cursor".into(), ts_file.to_string_lossy().into_owned()], false));
+        // 可执行脚本：默认打开仍只 reveal，但在编辑器中打开源代码是安全的
+        assert!(open_app_arguments(&sh_file, ExternalApp::Default).1);
+        assert!(!open_app_arguments(&sh_file, ExternalApp::VsCode).1);
+        // 安装包 / Bundle 即使指定编辑器也降级为 Finder reveal
+        assert!(open_app_arguments(&dmg_file, ExternalApp::VsCode).1);
+        assert!(open_app_arguments(&dmg_file, ExternalApp::Cursor).1);
+
+        // 未知应用与越界路径在调用 /usr/bin/open 前即被拒绝
+        assert!(open_path_with_app(worktree.to_str().unwrap(), "src/index.ts", "Calculator").is_err());
+        assert!(open_path_with_app(worktree.to_str().unwrap(), "../outside.ts", "vscode").is_err());
+        #[cfg(unix)]
+        assert!(open_path_with_app(worktree.to_str().unwrap(), "escape.ts", "cursor").is_err());
+
+        assert_eq!(detect_external_apps_in(&[apps_dir.clone()]), vec!["finder", "default", "cursor"]);
+        std::fs::create_dir_all(apps_dir.join("Visual Studio Code.app")).unwrap();
+        assert_eq!(detect_external_apps_in(&[apps_dir]), vec!["finder", "default", "vscode", "cursor"]);
 
         std::fs::remove_dir_all(root).unwrap();
     }

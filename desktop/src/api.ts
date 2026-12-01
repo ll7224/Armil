@@ -89,9 +89,33 @@ export class CoreClient {
       headers: { 'content-type': file.type || 'application/octet-stream', 'x-attachment-name': encodeURIComponent(name) } });
   }
   /** 读取附件内容（预览用）；Bearer 令牌不能放进 <img src>，所以先取成 Blob 再生成 blob: 地址 */
-  /** 只读浏览会话 worktree 里的文件 / 目录（偃师点回复里的路径时） */
+  /** 浏览会话 worktree 里的文件 / 目录（附 etag、mtimeMs 与可写状态） */
   sessionFile(stageId: string, attempt: number, path: string): Promise<import('./cockpit.js').WorktreeFile> {
     return this.request(`/api/v1/stages/${encodeURIComponent(stageId)}/files?attempt=${attempt}&path=${encodeURIComponent(path)}`);
+  }
+  /** 递归读取会话 worktree 的可筛选目录树并叠加 Git 变更状态（兼容已卸载快照） */
+  sessionFileTree(stageId: string, attempt: number, options?: { query?: string; onlyChanged?: boolean }): Promise<import('./cockpit.js').WorktreeTreeResponse> {
+    const params = new URLSearchParams({ attempt: String(attempt) });
+    if (options?.query?.trim()) params.set('query', options.query.trim());
+    if (options?.onlyChanged) params.set('onlyChanged', '1');
+    return this.request(`/api/v1/stages/${encodeURIComponent(stageId)}/files/tree?${params.toString()}`);
+  }
+  /** 以乐观锁安全写回会话 worktree 中的已有文本文件；遇到 409 并发冲突时返回 conflict 结果，不静默覆盖 */
+  async writeSessionFile(
+    stageId: string,
+    attempt: number,
+    payload: { path: string; content: string; expectedEtag: string },
+  ): Promise<import('./cockpit.js').WorktreeFileWriteOutcome> {
+    const res = await fetch(`${this.baseUrl}/api/v1/stages/${encodeURIComponent(stageId)}/files?attempt=${attempt}`, {
+      method: 'PUT',
+      headers: { authorization: `Bearer ${this.token}`, 'content-type': 'application/json' },
+      body: JSON.stringify(payload),
+    });
+    if (res.status === 401) throw new AuthError('令牌无效或已被吊销');
+    const body = await res.json().catch(() => ({})) as import('./cockpit.js').WorktreeFileWriteOutcome & { error?: string; message?: string };
+    if (res.status === 409 && 'conflict' in body && body.conflict) return body;
+    if (!res.ok) throw Object.assign(new Error(body.error ?? body.message ?? `HTTP ${res.status}`), { status: res.status });
+    return body;
   }
   /** 会话 worktree 里一张图片的原始字节，用来生成 blob: 预览 */
   async sessionFileBlob(stageId: string, attempt: number, path: string): Promise<Blob> {

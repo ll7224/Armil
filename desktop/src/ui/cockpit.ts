@@ -8,7 +8,7 @@ import { LiveBoard, type ConnectionState } from '../live-board.js';
 import { AuthError, StreamGoneError, StreamUnsupportedError, streamSessionEvents } from '../sse.js';
 import { CockpitNotificationTracker, sendCockpitNotification, shouldSuppressCockpitNotification } from '../notifications.js';
 import { desktopSessionTerminal, type SessionTerminal, type TerminalSession } from '../session-terminal.js';
-import { agentsForProject, applySessionStreamPatch, buildProcessBlocks, cockpitProjects, disambiguateProjectNames, projectRowTooltip, reorderProjectIds, SessionViewCache, summarizeProjectAdd, type CockpitProjectInspectResult, type CockpitProjectRemoveResponse, coercePermissionMode, countActiveLocalSessions, defaultPermissionModeForEngine, diffFileStatusLabel, effectiveAgentModels, effectiveSessionWorkspaceMode, engineLabel, contextThreshold, formatContextTokens, formatQuotaReset, formatSessionContextUsage, promptCacheLines, formatSessionModelHint, formatWorktreeChangeStatus, groupActiveSessionsByProject, isArchivedSession, isValidSessionModelDraft, isWorktreePinned, isWorktreeUnloaded, normalizeSystemEvents, permissionModeLabel, permissionModes, permissionModesForEngine, resolveDefaultWorkspaceMode, resolveModelEffortMeta, resolveNewSessionProject, RUNNING_SILENCE_HINT_MS, runningSilenceMs, sessionDuration, sessionGroups, sessionLabel, sessionModelOptions, sessionStatusDot, shortModelLabel, skillCatalogVersionKey, splitDiffFilePath, suggestWorktreeBranchName, type ActivityIconKind, type CockpitAgent, type CockpitEngineStatus, type CockpitItem, type CockpitProject, type CockpitSnapshot, type DisplaySystemEvent, type InterventionCategory, type LocalDiffResponse, type ProcessBlock, type ResolvedEffortMeta, type SessionDeletePreview, type SessionInput, type SessionInputSkill, type SessionModelOption, type SessionRound, type SessionStep, type SessionStreamPatch, type SessionSystemEvent, type SkillEngine, type WorktreeCleanupTarget, type WorktreeFile, type WorktreeInventoryItem, latestSessionTokenSpeed, roundTokenSpeed } from '../cockpit.js';
+import { agentsForProject, applySessionStreamPatch, buildProcessBlocks, cockpitProjects, disambiguateProjectNames, projectRowTooltip, reorderProjectIds, SessionViewCache, summarizeProjectAdd, type CockpitProjectInspectResult, type CockpitProjectRemoveResponse, coercePermissionMode, countActiveLocalSessions, defaultPermissionModeForEngine, diffFileStatusLabel, effectiveAgentModels, effectiveSessionWorkspaceMode, engineLabel, contextThreshold, formatContextTokens, formatQuotaReset, formatSessionContextUsage, promptCacheLines, formatSessionModelHint, formatWorktreeChangeStatus, groupActiveSessionsByProject, isArchivedSession, isValidSessionModelDraft, isWorktreePinned, isWorktreeUnloaded, normalizeSystemEvents, permissionModeLabel, permissionModes, permissionModesForEngine, resolveDefaultWorkspaceMode, resolveModelEffortMeta, resolveNewSessionProject, RUNNING_SILENCE_HINT_MS, runningSilenceMs, sessionDuration, sessionGroups, sessionLabel, sessionModelOptions, sessionStatusDot, shortModelLabel, skillCatalogVersionKey, splitDiffFilePath, suggestWorktreeBranchName, type ActivityIconKind, type CockpitAgent, type CockpitEngineStatus, type CockpitItem, type CockpitProject, type CockpitSnapshot, type DisplaySystemEvent, type InterventionCategory, type LocalDiffResponse, type ProcessBlock, type ResolvedEffortMeta, type SessionDeletePreview, type SessionInput, type SessionInputSkill, type SessionModelOption, type SessionRound, type SessionStep, type SessionStreamPatch, type SessionSystemEvent, type SkillEngine, type WorktreeCleanupTarget, type WorktreeFile, type WorktreeInventoryItem, type WorktreeTreeResponse, latestSessionTokenSpeed, roundTokenSpeed } from '../cockpit.js';
 import { formatWorktreeBytes, isBlockedInventoryItem, isDirtyInventoryItem, WORKTREE_KIND_LABELS } from './worktrees-settings.js';
 import type { WorkspaceMode } from '../types.js';
 import { questionCardHtml, readAllQuestionDrafts, readQuestionAnswers } from './question-card.js';
@@ -17,7 +17,45 @@ import { agentEngineClass, agentEngineIcon } from './icons.js';
 import { composerButton, handoffDividerText, switchMenu, type ComposerButtonMode } from '../session-switch.js';
 import { ComposerAttachments, composerAttachmentsHtml, inputAttachmentsHtml, transferFiles } from '../attachments.js';
 import { classifyHref, fileSizeLabel, isImagePath, linkifyText, looksLikeFilePath, parseFileRef, pathCrumbs, resolveRelativePath, splitUrlTail, stepFilePaths, type FileRef } from '../links.js';
-import { desktopOpener, isLoopbackCoreUrl, type NativeOpener } from '../native-open.js';
+import { desktopOpener, isLoopbackCoreUrl, type ExternalFileApp, type NativeOpener } from '../native-open.js';
+import {
+  activeWorkbenchTab,
+  buildWorkbenchTree,
+  clampWorkbenchWidthPct,
+  closeWorkbenchTab,
+  computeChangedLines,
+  createWorkbenchState,
+  diffTabId,
+  dirtyFileTabs,
+  fileTabId,
+  flattenVisibleTreeNodes,
+  formatFileLineQuote,
+  insertQuoteIntoText,
+  isFileTabDirty,
+  loadWorkbenchAutoSave,
+  loadWorkbenchTreeOpen,
+  loadWorkbenchWidthPct,
+  parseUnifiedPatch,
+  readOnlyReasonMessage,
+  reconstructOriginalFromPatch,
+  saveWorkbenchAutoSave,
+  saveWorkbenchTreeOpen,
+  saveWorkbenchWidthPct,
+  upsertWorkbenchTab,
+  WORKBENCH_AUTO_COLLAPSE_NAV_PX,
+  WORKBENCH_AUTOSAVE_DEBOUNCE_MS,
+  WORKBENCH_DEFAULT_WIDTH_PCT,
+  WORKBENCH_OVERLAY_MAX_PX,
+  workbenchTabLabel,
+  workbenchTabTitle,
+  type PatchDiffViewMode,
+  type WorkbenchDiffTab,
+  type WorkbenchDiffViewMode,
+  type WorkbenchFileTab,
+  type WorkbenchLineRange,
+  type WorkbenchState,
+} from '../workbench.js';
+import { createCodeMirrorPatchDiffHost, defaultFileEditorHostFactory, isJsdomEnvironment, type FileEditorHostFactory, type FileEditorHostInstance, type PatchDiffHostInstance } from './file-editor-host.js';
 import { extractMatchedSkills, parseLeadingNativeCommand, recordRecentModel } from '../slash.js';
 import {
   enforceComposerMaxLength,
@@ -72,6 +110,22 @@ const RAIL_ICONS = {
   model: '<svg viewBox="0 0 18 18" width="15" height="15" fill="none" aria-hidden="true"><path d="M9 2.2 14.8 5.5v6.9L9 15.8 3.2 12.4V5.5L9 2.2Z" stroke="currentColor" stroke-width="1.4" stroke-linejoin="round"/><path d="M9 9.1 14.8 5.5M9 9.1 3.2 5.5M9 9.1v6.7" stroke="currentColor" stroke-width="1.35" stroke-linejoin="round"/></svg>',
   // 项目文件夹：后层（带页签）+ 前层叠白色半透明，做出 macOS 式的前后两层
   folder: '<svg viewBox="0 0 20 20" width="16" height="16" fill="none" aria-hidden="true"><path d="M2.5 5.2A1.7 1.7 0 0 1 4.2 3.5h3.3c.47 0 .92.19 1.25.53L9.8 5.1h5.9a1.8 1.8 0 0 1 1.8 1.8v7.4a1.8 1.8 0 0 1-1.8 1.8H4.3a1.8 1.8 0 0 1-1.8-1.8Z" fill="currentColor"/><path d="M2.5 8.2a1.6 1.6 0 0 1 1.6-1.6h11.8a1.6 1.6 0 0 1 1.6 1.6v6.1a1.8 1.8 0 0 1-1.8 1.8H4.3a1.8 1.8 0 0 1-1.8-1.8Z" fill="#fff" fill-opacity=".3"/></svg>',
+};
+const WB_ICONS = {
+  file: '<svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M14 3H7a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V8Z"/><path d="M14 3v5h5"/></svg>',
+  folder: '<svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 6.5A2 2 0 0 1 5 4.5h4.2l2 2H19a2 2 0 0 1 2 2v9a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2Z"/></svg>',
+  diff: '<svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 5v8M8 9h8M8 17h8"/></svg>',
+  search: '<svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="11" cy="11" r="6.5"/><path d="m16 16 4 4"/></svg>',
+  expand: '<svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M15 4h5v5M9 20H4v-5M20 4l-6 6M4 20l6-6"/></svg>',
+  restore: '<svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M14 10h5V5M10 14H5v5M14 10l6-6M10 14l-6 6"/></svg>',
+  close: '<svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M6 6l12 12M18 6 6 18"/></svg>',
+  chevronDown: '<svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m6 9 6 6 6-6"/></svg>',
+  chevronRight: '<svg viewBox="0 0 24 24" width="12" height="12" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m9 6 6 6-6 6"/></svg>',
+  tree: '<svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="M15 4v16"/></svg>',
+  undo: '<svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M9 14 4 9l5-5"/><path d="M4 9h10.5a5.5 5.5 0 0 1 0 11H11"/></svg>',
+  redo: '<svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m15 14 5-5-5-5"/><path d="M20 9H9.5a5.5 5.5 0 0 0 0 11H13"/></svg>',
+  refresh: '<svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M20 12a8 8 0 1 1-2.3-5.6"/><path d="M20 4v5h-5"/></svg>',
+  quote: '<svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2Z"/></svg>',
 };
 const PERMISSION_DETAILS = {
   default: {
@@ -148,6 +202,9 @@ function markFileLink(link: HTMLAnchorElement, ref: FileRef, withIcon = true): v
   }
 }
 
+/** DOMPurify 默认协议白名单补充 file:，交由紧随其后的 classifyHref 严格分流；javascript:/data:text 等危险协议仍被剥离 */
+const SESSION_MD_URI_REGEXP = /^(?:(?:(?:f|ht)tps?|file|mailto|tel|callto|sms|cid|xmpp|matrix):|[^a-z]|[a-z+.\-]+(?:[^a-z+.\-:]|$))/i;
+
 /**
  * Agent 回复的 Markdown：网页链接交给系统浏览器；相对 / 绝对路径的链接与像文件路径的行内代码变成文件链接；
  * 图片只显示 Markdown 语法写的：worktree 里的经核心读取后以 blob: 预览，内嵌的 data:image 原样显示，远程图片不加载、改成链接；
@@ -157,7 +214,9 @@ function markFileLink(link: HTMLAnchorElement, ref: FileRef, withIcon = true): v
 export function sessionMarkdown(text: string, baseDir?: string): string {
   const template = document.createElement('template');
   template.innerHTML = DOMPurify.sanitize(replyMarkdown.parse(text, { async: false }), {
-    USE_PROFILES: { html: true }, FORBID_TAGS: ['video', 'audio', 'iframe', 'style', 'form', 'input', 'button'],
+    USE_PROFILES: { html: true },
+    FORBID_TAGS: ['video', 'audio', 'iframe', 'style', 'form', 'input', 'button'],
+    ALLOWED_URI_REGEXP: SESSION_MD_URI_REGEXP,
   });
   const resolve = (ref: FileRef): FileRef => baseDir ? { ...ref, path: resolveRelativePath(baseDir, ref.path) } : ref;
   for (const link of template.content.querySelectorAll('a')) {
@@ -739,7 +798,8 @@ export class CockpitApp {
     | { kind: 'project-add-path'; path: string; inspecting: boolean; result?: CockpitProjectInspectResult; error?: string; relocate?: { projectId: string; projectName: string } }
     | { kind: 'project-rename'; projectId: string; name: string; defaultName: string; error?: string }
     | { kind: 'project-settings'; projectId: string; setupCommand: string; cleanupCommand: string; error?: string }
-    | { kind: 'project-remove'; projectId: string; projectName: string; loading: boolean; preview?: CockpitProjectRemoveResponse; choice: 'unload' | 'keep'; error?: string } = null;
+    | { kind: 'project-remove'; projectId: string; projectName: string; loading: boolean; preview?: CockpitProjectRemoveResponse; choice: 'unload' | 'keep'; error?: string }
+    | { kind: 'workbench-unsaved'; action: 'close-tab' | 'close-workbench'; tabId?: string; files: string[]; saving?: boolean; error?: string } = null;
   private confirmDialogKey = '';
   private confirmBackdropDown = false;
   private worktreeNotice?: { workItemId: string; text: string; global?: boolean };
@@ -761,8 +821,35 @@ export class CockpitApp {
   private readonly attachments: ComposerAttachments;
   /** 回放里图片附件的 blob: 预览地址（按附件 id 缓存，停止时释放） */
   private readonly attachmentPreviews = new Map<string, Promise<string>>();
-  /** 文件查看框：正在看的文件（或目录）与读取结果；切换会话后不再显示 */
-  private file?: { workItemId: string; stageId: string; attempt: number; ref: FileRef; result?: WorktreeFile; error?: string; note?: string; rendered: boolean };
+  /** 右侧分屏文件与改动工作台（NX-07 / NX-08）：多 Tab、拖拽分屏、CM6 宿主、文件树与轻编辑；切换会话后重置 */
+  private workbench: WorkbenchState = createWorkbenchState();
+  private workbenchWidthPct = WORKBENCH_DEFAULT_WIDTH_PCT;
+  private wbAutoSave = false;
+  private wbTreeOpen = false;
+  private wbTreeQuery = '';
+  private wbTreeOnlyChanged = false;
+  private wbTreeLoading = false;
+  private wbTreeError = '';
+  private wbTreeData?: WorktreeTreeResponse;
+  private wbTreeRequest = 0;
+  private wbTreeFilterTimer?: ReturnType<typeof setTimeout>;
+  private readonly wbTreeCollapsedDirs = new Set<string>();
+  private readonly wbAutoSaveTimers = new Map<string, ReturnType<typeof setTimeout>>();
+  private readonly wbFlashTimers = new Map<string, ReturnType<typeof setTimeout>>();
+  private wbHotReloadSig = '';
+  private wbHotReloadRequest = 0;
+  private navAutoCollapsedByWorkbench = false;
+  private wbOpenMenuOpen = false;
+  private availableExternalApps: ExternalFileApp[] = ['finder', 'default'];
+  private externalAppsLoaded = false;
+  private editorHost: FileEditorHostInstance | null = null;
+  private editorHostKey = '';
+  private diffHost: PatchDiffHostInstance | null = null;
+  private diffHostKey = '';
+  private fileDiffRequest = 0;
+  private wbResizeCleanup?: () => void;
+  /** 文件查看框：当前激活的文件 Tab（同步自 workbench）；切换会话后不再显示 */
+  private file?: WorkbenchFileTab;
   private fileRequest = 0;
   private fileTrigger?: HTMLElement;
   /** worktree 里图片的 blob: 预览（按「阶段:尝试:路径」缓存；会话有新一轮或换了会话时释放，避免显示旧图） */
@@ -775,8 +862,12 @@ export class CockpitApp {
     private readonly onFactory: (id?: string, settingsTab?: 'project') => void, initial?: CockpitSnapshot,
     private readonly terminal: SessionTerminal = desktopSessionTerminal(), notificationTracker?: CockpitNotificationTracker,
     private readonly timing: { pollIntervalMs?: number; reconcileIntervalMs?: number; minRetryMs?: number; maxRetryMs?: number } = {},
-    private readonly opener: NativeOpener = desktopOpener()) {
+    private readonly opener: NativeOpener = desktopOpener(),
+    private readonly editorHostFactory: FileEditorHostFactory = defaultFileEditorHostFactory()) {
     this.data = initial;
+    this.workbenchWidthPct = loadWorkbenchWidthPct();
+    this.wbAutoSave = loadWorkbenchAutoSave();
+    this.wbTreeOpen = loadWorkbenchTreeOpen();
     for (const id of CockpitApp.loadCollapsedProjects(client.baseUrl)) this.collapsedProjects.add(id);
     this.dismissedSystemEvents = CockpitApp.loadDismissedSystemEvents();
     this.attachments = new ComposerAttachments((file, name) => this.client.uploadAttachment(file, name), scope => this.renderComposerAttachments(scope));
@@ -926,6 +1017,10 @@ export class CockpitApp {
   }
   stop(): void {
     this.cancelActiveEffortDrag();
+    this.cancelWorkbenchResize();
+    this.clearWorkbenchTimers();
+    this.destroyEditorHost();
+    this.destroyDiffHost();
     this.stopSessionStream();
     this.lifetime.abort(); this.live?.stop(); clearTimeout(this.pollTimer);
     clearTimeout(this.projectNoticeTimer); clearTimeout(this.projectInspectTimer);
@@ -1121,8 +1216,7 @@ export class CockpitApp {
     if (this.worktreeNotice?.global && this.worktreeNotice.workItemId !== id) {
       this.worktreeNotice = undefined;
     }
-    this.diff = undefined; this.diffRound = undefined; this.diffTrigger = undefined;
-    this.diffRequest++;
+    this.resetWorkbench();
     // 从某个会话回到新建页：新会话默认开在同一个项目
     if (!id && this.current && cockpitProjects(this.data).some(project => project.id === this.current!.workItem.projectId)) {
       this.newProjectId = this.current.workItem.projectId;
@@ -1149,7 +1243,7 @@ export class CockpitApp {
         this.collapsedProjects.delete(pid);
       }
     }
-    this.logKey = ''; this.formKey = ''; this.focusedQuestion = ''; this.error = ''; this.file = undefined; this.fileRequest++;
+    this.logKey = ''; this.formKey = ''; this.focusedQuestion = ''; this.error = '';
     this.headerCustomModel = { workItemId: id ?? '', open: false, draft: '' };
     this.modelEffortPopover = null;
     this.permissionPopover = null;
@@ -1351,6 +1445,8 @@ export class CockpitApp {
     document.documentElement.dataset.theme = value;
     const select = this.root.querySelector<HTMLSelectElement>('[data-cockpit-theme]');
     if (select && select.value !== value) select.value = value;
+    this.editorHost?.update({ dark: this.isDarkTheme() });
+    this.diffHost?.update({ dark: this.isDarkTheme() });
   }
 
   private renderEngineCardHtml(status: CockpitEngineStatus): string {
@@ -2300,8 +2396,10 @@ export class CockpitApp {
   private renderSession(item: CockpitItem): void {
     const content = this.root.querySelector<HTMLElement>('[data-cockpit-content]')!;
     if (content.dataset.session !== item.workItem.id || !content.querySelector('[data-session-log]')) {
+      this.destroyEditorHost();
+      this.destroyDiffHost();
       content.dataset.session = item.workItem.id;
-      content.innerHTML = `<header class="session-head" data-session-head></header><div class="session-log-shell"><div class="session-log" data-session-log tabindex="0" aria-label="按轮会话"></div><button type="button" class="session-scroll-bottom" data-session-scroll-bottom aria-label="回到底部" title="回到底部" hidden>${FLOW_ICONS.arrowDown}</button></div><div class="session-compose-wrap"><div data-session-threshold></div><div data-session-approvals></div><form data-session-compose><div class="cockpit-composer cockpit-composer-reply"><div class="composer-switch-strip" data-session-switch-strip hidden></div><div class="composer-attachments-slot" data-composer-attachments="${esc(item.workItem.id)}"></div><div class="composer-editor-wrap"><div id="session-input-editor" class="composer-editor" data-composer-editor="session" data-placeholder="" data-empty="true" data-maxlength="8000" role="textbox" aria-multiline="true" aria-label="给 Agent 的消息" contenteditable="true"></div><textarea id="session-input" class="composer-value-mirror" name="input" rows="2" maxlength="8000" tabindex="-1" aria-hidden="true"></textarea></div><div class="cockpit-composer-bar session-compose-actions"><div class="cockpit-composer-controls">${ATTACH_CONTROL}<div class="session-switch-slot" data-session-switch></div></div><div class="session-actions cockpit-composer-submit"><span class="cockpit-speed-readout n" data-session-speed hidden></span><div data-session-context></div><span class="cockpit-me-control cockpit-session-compose-controls" data-session-compose-controls></span><button class="composer-round-btn" type="submit" data-session-primary data-mode="idle" aria-label="发送">${ROUND_BUTTON_ICONS.idle}</button></div></div></div><div class="session-compose-foot"><span class="setup-note" data-input-note></span><span class="session-compose-hints" data-session-compose-hints hidden></span></div><p class="session-feedback" data-cockpit-feedback role="alert" hidden></p></form></div><aside class="session-diff" data-session-diff hidden role="dialog" tabindex="-1" aria-label="只读改动视图"></aside><aside class="session-diff session-file" data-session-file hidden role="dialog" tabindex="-1" aria-label="查看文件"></aside>`;
+      content.innerHTML = `<div class="session-workspace" data-session-workspace><div class="session-chat-pane" data-session-chat-pane><header class="session-head" data-session-head></header><div class="session-log-shell"><div class="session-log" data-session-log tabindex="0" aria-label="按轮会话"></div><button type="button" class="session-scroll-bottom" data-session-scroll-bottom aria-label="回到底部" title="回到底部" hidden>${FLOW_ICONS.arrowDown}</button></div><div class="session-compose-wrap"><div data-session-threshold></div><div data-session-approvals></div><form data-session-compose><div class="cockpit-composer cockpit-composer-reply"><div class="composer-switch-strip" data-session-switch-strip hidden></div><div class="composer-attachments-slot" data-composer-attachments="${esc(item.workItem.id)}"></div><div class="composer-editor-wrap"><div id="session-input-editor" class="composer-editor" data-composer-editor="session" data-placeholder="" data-empty="true" data-maxlength="8000" role="textbox" aria-multiline="true" aria-label="给 Agent 的消息" contenteditable="true"></div><textarea id="session-input" class="composer-value-mirror" name="input" rows="2" maxlength="8000" tabindex="-1" aria-hidden="true"></textarea></div><div class="cockpit-composer-bar session-compose-actions"><div class="cockpit-composer-controls">${ATTACH_CONTROL}<div class="session-switch-slot" data-session-switch></div></div><div class="session-actions cockpit-composer-submit"><span class="cockpit-speed-readout n" data-session-speed hidden></span><div data-session-context></div><span class="cockpit-me-control cockpit-session-compose-controls" data-session-compose-controls></span><button class="composer-round-btn" type="submit" data-session-primary data-mode="idle" aria-label="发送">${ROUND_BUTTON_ICONS.idle}</button></div></div></div><div class="session-compose-foot"><span class="setup-note" data-input-note></span><span class="session-compose-hints" data-session-compose-hints hidden></span></div><p class="session-feedback" data-cockpit-feedback role="alert" hidden></p></form></div></div><div class="session-split-handle" data-workbench-resize role="separator" aria-orientation="vertical" aria-label="调整对话与工作台宽度" tabindex="0" title="拖动调整宽度，双击恢复默认宽度" hidden></div><section class="session-workbench-pane" data-session-workbench aria-label="文件与改动工作台" hidden><div class="wb-header" data-wb-header><div class="wb-tabs-bar" data-wb-tabs role="tablist" aria-label="已打开的文件与改动"></div><div class="wb-header-actions"><button type="button" class="wb-icon-btn" data-wb-toggle-tree aria-label="切换文件树" title="切换文件树" aria-pressed="false">${WB_ICONS.tree}</button><button type="button" class="wb-icon-btn" data-wb-maximize aria-label="展开工作台" title="展开工作台" aria-pressed="false">${WB_ICONS.expand}</button><button type="button" class="wb-icon-btn" data-wb-close aria-label="关闭工作台" title="关闭工作台（Esc）">${WB_ICONS.close}</button></div></div><div class="wb-body" data-wb-body><div class="wb-main" data-wb-main><aside class="wb-view session-diff" data-session-diff hidden role="tabpanel" tabindex="-1" aria-label="只读改动视图"></aside><aside class="wb-view session-diff session-file" data-session-file hidden role="tabpanel" tabindex="-1" aria-label="查看文件"></aside></div><aside class="wb-tree-pane" data-wb-tree-pane aria-label="工作区文件树" hidden></aside></div></section></div>`;
       const draft = this.drafts.get(item.workItem.id) ?? '';
       const replyEditor = content.querySelector<HTMLElement>('[data-composer-editor="session"]')!;
       setComposerValue(replyEditor, draft, this.slashCtrl.skillsForScope('session'), { forceAll: true });
@@ -2401,7 +2499,10 @@ export class CockpitApp {
       const hookErrorHtml = hookError
         ? `<div class="session-hook-error" data-worktree-hook-error role="alert"><strong>Worktree 钩子执行失败</strong><span>${esc(hookError)}</span></div>`
         : '';
-      head.innerHTML = `${originHtml}<div class="session-title-row"><h1><span class="n">#${callsign(item.workItem.id)}</span> ${esc(item.workItem.title)}</h1><span class="session-head-actions">${settlementActions}${escapeAction}<button class="btn-line" data-session-diff-open${diffTitle}${diffDisabled ? ' disabled' : ''}>改动${session.changes ? ` <span class="session-diff-stats n"><span class="is-add">+${session.changes.additions}</span><span class="is-del">−${session.changes.deletions}</span></span>` : ''}</button>${session.canAccept ? `<button class="btn-grease" data-session-accept${this.online && !this.busy ? '' : ' disabled'}>验收通过</button>` : ''}</span></div><div class="session-meta">${this.sessionProjectBadge(item)}${wsBadge}${unloadedBadge}${changeBadgeHtml}${pinButton}${refHtml}<span class="session-status">${esc(sessionLabel(item))}</span></div>${noticeHtml}${hookErrorHtml}${unloadedBanner}${resume}`;
+      const filesButton = item.stage.attempts > 0 && (session.worktree || unloaded)
+        ? `<button class="btn-line" type="button" data-wb-open-root${this.online && !this.busy ? '' : ' disabled'}>文件</button>`
+        : '';
+      head.innerHTML = `${originHtml}<div class="session-title-row"><h1><span class="n">#${callsign(item.workItem.id)}</span> ${esc(item.workItem.title)}</h1><span class="session-head-actions">${settlementActions}${escapeAction}${filesButton}<button class="btn-line" data-session-diff-open${diffTitle}${diffDisabled ? ' disabled' : ''}>改动${session.changes ? ` <span class="session-diff-stats n"><span class="is-add">+${session.changes.additions}</span><span class="is-del">−${session.changes.deletions}</span></span>` : ''}</button>${session.canAccept ? `<button class="btn-grease" data-session-accept${this.online && !this.busy ? '' : ' disabled'}>验收通过</button>` : ''}</span></div><div class="session-meta">${this.sessionProjectBadge(item)}${wsBadge}${unloadedBadge}${changeBadgeHtml}${pinButton}${refHtml}<span class="session-status">${esc(sessionLabel(item))}</span></div>${noticeHtml}${hookErrorHtml}${unloadedBanner}${resume}`;
     }
     const controlsEl = content.querySelector<HTMLElement>('[data-session-compose-controls]')!;
     const composeControlsKey = this.sessionComposeControlsKey(item, agent, engine);
@@ -2637,12 +2738,12 @@ export class CockpitApp {
       }
     }
     this.renderContextThreshold(item, content.querySelector<HTMLElement>('[data-session-threshold]')!);
-    const diff = content.querySelector<HTMLElement>('[data-session-diff]');
     this.renderContextMeter(item, content.querySelector<HTMLElement>('[data-session-context]')!);
     this.renderSwitch(item, content.querySelector<HTMLElement>('[data-session-switch]')!, content.querySelector<HTMLElement>('[data-session-switch-strip]')!);
     this.syncPrimaryButton();
     for (const link of content.querySelectorAll<HTMLButtonElement>('[data-session-diff-round]')) link.disabled = !this.online || this.busy;
-    if (diff && !diff.hidden) this.renderDiff(diff);
+    this.renderWorkbench();
+    this.maybeHotReloadOpenFiles(item);
   }
 
   private terminalKey(item: CockpitItem): string {
@@ -2941,19 +3042,575 @@ export class CockpitApp {
       await this.refresh(); this.select(result.workItem.id);
     });
   }
-  private renderDiff(target: HTMLElement): void {
+  private isDarkTheme(): boolean {
+    if (this.currentTheme === 'dark') return true;
+    if (this.currentTheme === 'light') return false;
+    return typeof window !== 'undefined' && typeof window.matchMedia === 'function'
+      && window.matchMedia('(prefers-color-scheme: dark)').matches;
+  }
+
+  private destroyEditorHost(): void {
+    this.editorHost?.destroy();
+    this.editorHost = null;
+    this.editorHostKey = '';
+  }
+
+  private destroyDiffHost(): void {
+    this.diffHost?.destroy();
+    this.diffHost = null;
+    this.diffHostKey = '';
+  }
+
+  private cancelWorkbenchResize(): void {
+    this.wbResizeCleanup?.();
+    this.wbResizeCleanup = undefined;
+  }
+
+  private syncWorkbenchResponsiveNav(wasOpen: boolean, isOpen: boolean): void {
+    if (!wasOpen && isOpen) {
+      const width = typeof window !== 'undefined' ? window.innerWidth : 0;
+      if (width >= WORKBENCH_OVERLAY_MAX_PX && width < WORKBENCH_AUTO_COLLAPSE_NAV_PX && !this.navCollapsed) {
+        this.navCollapsed = true;
+        this.navAutoCollapsedByWorkbench = true;
+        this.renderRailState();
+      }
+    } else if (wasOpen && !isOpen && this.navAutoCollapsedByWorkbench) {
+      this.navCollapsed = false;
+      this.navAutoCollapsedByWorkbench = false;
+      this.renderRailState();
+    }
+  }
+
+  private clearWorkbenchTimers(): void {
+    clearTimeout(this.wbTreeFilterTimer);
+    this.wbTreeFilterTimer = undefined;
+    for (const timer of this.wbAutoSaveTimers.values()) clearTimeout(timer);
+    this.wbAutoSaveTimers.clear();
+    for (const timer of this.wbFlashTimers.values()) clearTimeout(timer);
+    this.wbFlashTimers.clear();
+  }
+
+  private clearAutoSaveTimer(tabId: string): void {
+    const timer = this.wbAutoSaveTimers.get(tabId);
+    if (timer !== undefined) {
+      clearTimeout(timer);
+      this.wbAutoSaveTimers.delete(tabId);
+    }
+  }
+
+  private setWorkbenchState(next: WorkbenchState): void {
+    const wasOpen = this.workbench.open;
+    this.workbench = next;
+    this.syncWorkbenchResponsiveNav(wasOpen, next.open);
+    this.renderWorkbench();
+    if (!wasOpen && next.open && this.wbTreeOpen && !this.wbTreeData && !this.wbTreeLoading) {
+      void this.loadWorkbenchTree();
+    }
+  }
+
+  private resetWorkbench(): void {
+    const wasOpen = this.workbench.open;
+    this.cancelWorkbenchResize();
+    this.clearWorkbenchTimers();
+    this.destroyEditorHost();
+    this.destroyDiffHost();
+    this.diffRequest++;
+    this.fileRequest++;
+    this.fileDiffRequest++;
+    this.wbTreeRequest++;
+    this.wbHotReloadRequest++;
+    this.workbench = createWorkbenchState();
+    this.diff = undefined;
+    this.diffRound = undefined;
+    this.diffExpanded = false;
+    this.diffTrigger = undefined;
+    this.file = undefined;
+    this.fileTrigger = undefined;
+    this.wbOpenMenuOpen = false;
+    this.wbTreeQuery = '';
+    this.wbTreeOnlyChanged = false;
+    this.wbTreeLoading = false;
+    this.wbTreeError = '';
+    this.wbTreeData = undefined;
+    this.wbTreeCollapsedDirs.clear();
+    this.wbHotReloadSig = '';
+    this.syncWorkbenchResponsiveNav(wasOpen, false);
+  }
+
+  private ensureExternalApps(): void {
+    if (this.externalAppsLoaded || !this.opener.canOpenPaths || typeof this.opener.availableApps !== 'function') return;
+    this.externalAppsLoaded = true;
+    void this.opener.availableApps().then(apps => {
+      if (this.lifetime.signal.aborted || !Array.isArray(apps) || !apps.length) return;
+      this.availableExternalApps = apps;
+      if (activeWorkbenchTab(this.workbench)?.kind === 'file') this.renderFile();
+    }).catch(() => undefined);
+  }
+
+  private renderWorkbench(): void {
+    const workspace = this.root.querySelector<HTMLElement>('[data-session-workspace]');
+    const pane = this.root.querySelector<HTMLElement>('[data-session-workbench]');
+    const handle = this.root.querySelector<HTMLElement>('[data-workbench-resize]');
+    const tabsEl = this.root.querySelector<HTMLElement>('[data-wb-tabs]');
+    const maxBtn = this.root.querySelector<HTMLButtonElement>('[data-wb-maximize]');
+    const diffDrawer = this.root.querySelector<HTMLElement>('[data-session-diff]');
+    const fileDrawer = this.root.querySelector<HTMLElement>('[data-session-file]');
+    if (!workspace || !pane || !diffDrawer || !fileDrawer) return;
+
+    const active = activeWorkbenchTab(this.workbench);
+    const isOpen = Boolean(this.workbench.open && active);
+    workspace.classList.toggle('is-wb-open', isOpen);
+    workspace.classList.toggle('is-wb-maximized', isOpen && this.workbench.maximized);
+    workspace.style.setProperty('--workbench-w', `${this.workbenchWidthPct}%`);
+    if (handle) handle.hidden = !isOpen || this.workbench.maximized;
+    pane.hidden = !isOpen;
+
+    if (maxBtn) {
+      const maximized = isOpen && this.workbench.maximized;
+      maxBtn.setAttribute('aria-pressed', maximized ? 'true' : 'false');
+      maxBtn.setAttribute('aria-label', maximized ? '恢复分屏' : '展开工作台');
+      maxBtn.title = maximized ? '恢复分屏' : '展开工作台';
+      const iconHtml = maximized ? WB_ICONS.restore : WB_ICONS.expand;
+      if (maxBtn.dataset.iconState !== String(maximized)) {
+        maxBtn.dataset.iconState = String(maximized);
+        maxBtn.innerHTML = iconHtml;
+      }
+    }
+
+    if (tabsEl) {
+      const tabsKey = isOpen
+        ? JSON.stringify([this.workbench.activeTabId, this.workbench.tabs.map(tab => [
+          tab.id,
+          tab.kind,
+          workbenchTabLabel(tab),
+          workbenchTabTitle(tab),
+          tab.kind === 'file' ? tab.result?.kind ?? '' : '',
+          isFileTabDirty(tab),
+          tab.kind === 'file' ? Boolean(tab.externalUpdatePending || tab.conflict) : false,
+        ])])
+        : 'closed';
+      if (tabsEl.dataset.tabsKey !== tabsKey) {
+        tabsEl.dataset.tabsKey = tabsKey;
+        tabsEl.innerHTML = isOpen
+          ? this.workbench.tabs.map(tab => {
+            const isActive = tab.id === this.workbench.activeTabId;
+            const icon = tab.kind === 'diff'
+              ? WB_ICONS.diff
+              : tab.result?.kind === 'directory' ? WB_ICONS.folder : WB_ICONS.file;
+            const label = workbenchTabLabel(tab);
+            const title = workbenchTabTitle(tab);
+            const dirtyDot = isFileTabDirty(tab)
+              ? '<span class="wb-tab-dirty" data-wb-tab-dirty aria-label="未保存" title="未保存修改"></span>'
+              : '';
+            const extDot = tab.kind === 'file' && (tab.externalUpdatePending || tab.conflict)
+              ? '<span class="wb-tab-ext" data-wb-tab-ext aria-label="外部已更新" title="文件已在磁盘更新"></span>'
+              : '';
+            return `<div class="wb-tab-item${isActive ? ' is-active' : ''}${isFileTabDirty(tab) ? ' is-dirty' : ''}" role="presentation"><button type="button" class="wb-tab" role="tab" data-wb-tab="${esc(tab.id)}" aria-selected="${isActive ? 'true' : 'false'}" title="${esc(title)}"><span class="wb-tab-icon">${icon}</span><span class="wb-tab-label">${esc(label)}</span>${dirtyDot}${extDot}</button><button type="button" class="wb-tab-close" data-wb-tab-close="${esc(tab.id)}" aria-label="关闭 ${esc(label)}" title="关闭标签页">${WB_ICONS.close}</button></div>`;
+          }).join('')
+          : '';
+      }
+    }
+
+    this.renderWorkbenchTree();
+
+    if (!isOpen || !active) {
+      this.destroyEditorHost();
+      this.destroyDiffHost();
+      diffDrawer.hidden = true;
+      fileDrawer.hidden = true;
+      this.diff = undefined;
+      this.diffRound = undefined;
+      this.diffExpanded = false;
+      this.file = undefined;
+      this.wbOpenMenuOpen = false;
+      return;
+    }
+
+    if (active.kind === 'diff') {
+      this.destroyEditorHost();
+      this.diff = active.response;
+      this.diffRound = active.round;
+      this.diffExpanded = active.expanded;
+      this.file = undefined;
+      this.wbOpenMenuOpen = false;
+      fileDrawer.hidden = true;
+      diffDrawer.hidden = false;
+      this.renderDiff(diffDrawer, active);
+    } else {
+      this.destroyDiffHost();
+      this.file = active;
+      diffDrawer.hidden = true;
+      fileDrawer.hidden = false;
+      this.renderFile();
+    }
+  }
+
+  private toggleWorkbenchTree(): void {
+    this.wbTreeOpen = saveWorkbenchTreeOpen(!this.wbTreeOpen);
+    this.renderWorkbenchTree();
+    if (this.wbTreeOpen && this.workbench.open) {
+      void this.loadWorkbenchTree(Boolean(this.wbTreeData));
+    }
+  }
+
+  private async openWorkbenchRootWithTree(trigger?: HTMLElement): Promise<void> {
+    this.wbTreeOpen = saveWorkbenchTreeOpen(true);
+    void this.loadWorkbenchTree(false);
+    await this.openFile({ path: '.' }, trigger);
+  }
+
+  private async loadWorkbenchTree(silent = false): Promise<void> {
+    const item = this.current;
+    if (!item || typeof this.client.sessionFileTree !== 'function') return;
+    if (item.stage.attempts <= 0 || (!item.session.worktree && !isWorktreeUnloaded(item))) return;
+    const req = ++this.wbTreeRequest;
+    if (!silent) {
+      this.wbTreeLoading = true;
+      this.wbTreeError = '';
+      this.renderWorkbenchTree();
+    }
+    try {
+      const response = await this.client.sessionFileTree(item.stage.id, item.stage.attempts, {
+        query: this.wbTreeQuery,
+        onlyChanged: this.wbTreeOnlyChanged,
+      });
+      if (req !== this.wbTreeRequest || this.current?.workItem.id !== item.workItem.id) return;
+      this.wbTreeData = response;
+      this.wbTreeLoading = false;
+      this.wbTreeError = '';
+      this.renderWorkbenchTree();
+    } catch (error) {
+      if (req !== this.wbTreeRequest || this.current?.workItem.id !== item.workItem.id) return;
+      this.wbTreeLoading = false;
+      this.wbTreeError = (error as Error).message;
+      this.renderWorkbenchTree();
+    }
+  }
+
+  private renderWorkbenchTree(): void {
+    const pane = this.root.querySelector<HTMLElement>('[data-wb-tree-pane]');
+    const toggleBtn = this.root.querySelector<HTMLButtonElement>('[data-wb-toggle-tree]');
+    const active = activeWorkbenchTab(this.workbench);
+    const isOpen = Boolean(this.workbench.open && active);
+    const showingSplitDiff = (active?.kind === 'file' && (active.diffMode === 'split' || Boolean(active.conflict && active.conflictViewingDiff)))
+      || (active?.kind === 'diff' && active.viewMode === 'split');
+    const showTree = isOpen && this.wbTreeOpen && !showingSplitDiff;
+    if (toggleBtn) {
+      toggleBtn.setAttribute('aria-pressed', showTree ? 'true' : 'false');
+      toggleBtn.classList.toggle('is-active', showTree);
+      toggleBtn.title = showTree ? '收起文件树' : '展开文件树';
+    }
+    if (!pane) return;
+    pane.hidden = !showTree;
+    if (!showTree) return;
+
+    if (!pane.querySelector('[data-wb-tree-filter]')) {
+      pane.innerHTML = `<div class="wb-tree-head"><span class="wb-tree-root" data-wb-tree-root>worktree</span><button type="button" class="wb-icon-btn wb-tree-refresh" data-wb-tree-refresh aria-label="刷新文件树" title="刷新文件树">${WB_ICONS.refresh}</button></div><div class="wb-tree-controls"><input type="search" class="wb-tree-filter" data-wb-tree-filter placeholder="筛选文件…" aria-label="筛选文件" autocomplete="off" spellcheck="false"><div class="wb-tree-scope" role="group" aria-label="文件范围" data-wb-tree-scope-bar></div></div><div class="wb-tree-body" data-wb-tree-body></div>`;
+    }
+
+    const rootEl = pane.querySelector<HTMLElement>('[data-wb-tree-root]')!;
+    const filterEl = pane.querySelector<HTMLInputElement>('[data-wb-tree-filter]')!;
+    const scopeBar = pane.querySelector<HTMLElement>('[data-wb-tree-scope-bar]')!;
+    const bodyEl = pane.querySelector<HTMLElement>('[data-wb-tree-body]')!;
+
+    const rootLabel = this.wbTreeData?.root
+      ? (this.wbTreeData.root.replace(/\/+$/, '').split('/').pop() || 'worktree')
+      : (this.current?.session.worktree?.replace(/\/+$/, '').split('/').pop() || 'worktree');
+    if (rootEl.textContent !== rootLabel) rootEl.textContent = rootLabel;
+    if (document.activeElement !== filterEl && filterEl.value !== this.wbTreeQuery) {
+      filterEl.value = this.wbTreeQuery;
+    }
+
+    const totalCount = this.wbTreeData?.totalFiles;
+    const changedCount = this.wbTreeData?.changedCount;
+    const scopeKey = JSON.stringify([this.wbTreeOnlyChanged, totalCount ?? -1, changedCount ?? -1]);
+    if (scopeBar.dataset.scopeKey !== scopeKey) {
+      scopeBar.dataset.scopeKey = scopeKey;
+      scopeBar.innerHTML = `<button type="button" class="wb-seg-btn${!this.wbTreeOnlyChanged ? ' is-active' : ''}" data-wb-tree-scope="all" aria-pressed="${!this.wbTreeOnlyChanged ? 'true' : 'false'}">全部${totalCount !== undefined ? ` <span class="n">${totalCount}</span>` : ''}</button><button type="button" class="wb-seg-btn${this.wbTreeOnlyChanged ? ' is-active' : ''}" data-wb-tree-scope="changed" aria-pressed="${this.wbTreeOnlyChanged ? 'true' : 'false'}">改动${changedCount !== undefined ? ` <span class="n">${changedCount}</span>` : ''}</button>`;
+    }
+
+    const activeFilePath = active?.kind === 'file' ? (active.result?.path ?? active.ref.path) : '';
+    const collapsedKey = [...this.wbTreeCollapsedDirs].sort().join('\0');
+    const bodyKey = JSON.stringify([
+      this.wbTreeLoading,
+      this.wbTreeError,
+      this.wbTreeQuery,
+      this.wbTreeOnlyChanged,
+      activeFilePath,
+      collapsedKey,
+      this.wbTreeData?.truncated ?? false,
+      this.wbTreeData?.fromArchive ?? false,
+      this.wbTreeData?.entries.length ?? -1,
+      this.wbTreeData?.entries.map(e => `${e.path}:${e.gitStatus ?? ''}`).join('|') ?? '',
+    ]);
+    if (bodyEl.dataset.bodyKey === bodyKey) return;
+    bodyEl.dataset.bodyKey = bodyKey;
+
+    if (this.wbTreeError) {
+      bodyEl.innerHTML = `<p class="setup-note wb-tree-note">${esc(this.wbTreeError)}</p>`;
+      return;
+    }
+    if (this.wbTreeLoading && !this.wbTreeData) {
+      bodyEl.innerHTML = '<p class="setup-note wb-tree-note">正在读取文件树…</p>';
+      return;
+    }
+    const entries = this.wbTreeData?.entries ?? [];
+    if (!entries.length) {
+      bodyEl.innerHTML = `<p class="setup-note wb-tree-note">${this.wbTreeOnlyChanged ? '当前没有改动文件' : this.wbTreeQuery.trim() ? '没有匹配的文件' : '工作区为空'}</p>`;
+      return;
+    }
+    const tree = buildWorkbenchTree(entries);
+    const forceExpand = Boolean(this.wbTreeQuery.trim() || this.wbTreeOnlyChanged);
+    const visible = flattenVisibleTreeNodes(tree, this.wbTreeCollapsedDirs, forceExpand);
+    const notes: string[] = [];
+    if (this.wbTreeData?.fromArchive) notes.push('来自已释放工作区的只读快照');
+    if (this.wbTreeData?.truncated) notes.push('目录较大，仅展示前 3000 项');
+    const noteHtml = notes.length ? `<p class="setup-note wb-tree-note">${esc(notes.join(' · '))}</p>` : '';
+    bodyEl.innerHTML = `${noteHtml}<ul class="wb-tree-list" role="tree">${visible.map(node => {
+      const indent = 6 + node.depth * 12;
+      if (node.type === 'directory') {
+        const expanded = forceExpand || !this.wbTreeCollapsedDirs.has(node.path);
+        const dot = node.changedInside ? '<span class="wb-tree-changed-dot" aria-hidden="true"></span>' : '';
+        return `<li role="treeitem" aria-expanded="${expanded ? 'true' : 'false'}"><button type="button" class="wb-tree-row is-dir${expanded ? ' is-open' : ''}" style="padding-left:${indent}px" data-wb-tree-dir="${esc(node.path)}" title="${esc(node.path)}"><span class="wb-tree-chevron">${WB_ICONS.chevronRight}</span><span class="wb-tree-icon">${WB_ICONS.folder}</span><span class="wb-tree-name">${esc(node.name)}</span>${dot}</button></li>`;
+      }
+      const isCurrent = node.path === activeFilePath;
+      const badge = node.gitStatus ? `<span class="wb-git-badge is-${esc(node.gitStatus === '?' ? 'U' : node.gitStatus)}" data-wb-git-status="${esc(node.gitStatus)}">${esc(node.gitStatus)}</span>` : '';
+      return `<li role="treeitem" aria-selected="${isCurrent ? 'true' : 'false'}"><button type="button" class="wb-tree-row is-file${isCurrent ? ' is-active' : ''}" style="padding-left:${indent + 12}px" data-wb-tree-file="${esc(node.path)}" title="${esc(node.path)}"><span class="wb-tree-icon">${WB_ICONS.file}</span><span class="wb-tree-name">${esc(node.name)}</span>${badge}</button></li>`;
+    }).join('')}</ul>`;
+  }
+
+  private activateWorkbenchTab(tabId: string): void {
+    if (!this.workbench.tabs.some(tab => tab.id === tabId)) return;
+    this.wbOpenMenuOpen = false;
+    this.setWorkbenchState({ ...this.workbench, open: true, activeTabId: tabId });
+  }
+
+  private forceCloseTab(tabId: string): void {
+    const target = this.workbench.tabs.find(tab => tab.id === tabId);
+    if (!target) return;
+    this.clearAutoSaveTimer(tabId);
+    if (target.kind === 'diff') this.diffRequest++;
+    else { this.fileRequest++; this.fileDiffRequest++; }
+    this.wbOpenMenuOpen = false;
+    const next = closeWorkbenchTab(this.workbench, tabId);
+    this.setWorkbenchState(next);
+    if (!next.open) {
+      if (target.kind === 'file' && this.fileTrigger?.isConnected) this.fileTrigger.focus();
+      else if (target.kind === 'diff') {
+        (this.diffTrigger?.isConnected ? this.diffTrigger : this.root.querySelector<HTMLElement>('[data-session-diff-open]'))?.focus();
+      }
+    }
+  }
+
+  private closeWorkbenchTabById(tabId: string, force = false): void {
+    const target = this.workbench.tabs.find(tab => tab.id === tabId);
+    if (!target) return;
+    if (!force && isFileTabDirty(target)) {
+      this.openWorkbenchUnsavedConfirm('close-tab', [target as WorkbenchFileTab], tabId);
+      return;
+    }
+    this.forceCloseTab(tabId);
+  }
+
+  private forceCloseWorkbench(): void {
+    const active = activeWorkbenchTab(this.workbench);
+    this.clearWorkbenchTimers();
+    this.diffRequest++;
+    this.fileRequest++;
+    this.fileDiffRequest++;
+    this.wbOpenMenuOpen = false;
+    this.setWorkbenchState(createWorkbenchState());
+    if (active?.kind === 'file' && this.fileTrigger?.isConnected) this.fileTrigger.focus();
+    else if (active?.kind === 'diff') {
+      (this.diffTrigger?.isConnected ? this.diffTrigger : this.root.querySelector<HTMLElement>('[data-session-diff-open]'))?.focus();
+    }
+  }
+
+  private closeWorkbench(force = false): void {
+    if (!force) {
+      const dirty = dirtyFileTabs(this.workbench);
+      if (dirty.length) {
+        this.openWorkbenchUnsavedConfirm('close-workbench', dirty);
+        return;
+      }
+    }
+    this.forceCloseWorkbench();
+  }
+
+  private openWorkbenchUnsavedConfirm(action: 'close-tab' | 'close-workbench', tabs: WorkbenchFileTab[], tabId?: string): void {
+    this.confirmDialog = {
+      kind: 'workbench-unsaved',
+      action,
+      ...(tabId ? { tabId } : {}),
+      files: tabs.map(tab => tab.result?.path ?? tab.ref.path),
+    };
+    this.confirmDialogKey = '';
+    this.renderConfirmDialog();
+  }
+
+  private async confirmWorkbenchUnsavedSaveAndClose(): Promise<void> {
+    if (this.confirmDialog?.kind !== 'workbench-unsaved' || this.confirmDialog.saving) return;
+    const { action, tabId } = this.confirmDialog;
+    const targets = action === 'close-tab' && tabId
+      ? this.workbench.tabs.filter((tab): tab is WorkbenchFileTab => tab.kind === 'file' && tab.id === tabId && Boolean(tab.dirty))
+      : dirtyFileTabs(this.workbench);
+    this.confirmDialog = { ...this.confirmDialog, saving: true, error: undefined };
+    this.confirmDialogKey = '';
+    this.renderConfirmDialog();
+    for (const tab of targets) {
+      const ok = await this.saveFileTab(tab.id);
+      if (!ok) {
+        this.closeConfirmDialog();
+        this.activateWorkbenchTab(tab.id);
+        return;
+      }
+    }
+    this.closeConfirmDialog();
+    if (action === 'close-tab' && tabId) this.forceCloseTab(tabId);
+    else this.forceCloseWorkbench();
+  }
+
+  private toggleWorkbenchMaximize(): void {
+    if (!this.workbench.open) return;
+    this.setWorkbenchState({ ...this.workbench, maximized: !this.workbench.maximized });
+  }
+
+  private updateWorkbenchWidth(pct: number, persist: boolean): void {
+    const clamped = persist
+      ? saveWorkbenchWidthPct(pct)
+      : clampWorkbenchWidthPct(pct);
+    this.workbenchWidthPct = clamped;
+    const workspace = this.root.querySelector<HTMLElement>('[data-session-workspace]');
+    workspace?.style.setProperty('--workbench-w', `${clamped}%`);
+  }
+
+  private startWorkbenchResize(event: PointerEvent, handle: HTMLElement): void {
+    if (event.button !== 0 && event.pointerType !== 'touch') return;
+    const workspace = this.root.querySelector<HTMLElement>('[data-session-workspace]');
+    if (!workspace || !this.workbench.open || this.workbench.maximized) return;
+    event.preventDefault();
+    this.cancelWorkbenchResize();
+    const rect = workspace.getBoundingClientRect();
+    if (!rect.width || rect.width <= 0) return;
+    workspace.classList.add('is-wb-resizing');
+    handle.setPointerCapture?.(event.pointerId);
+
+    const onMove = (moveEvent: PointerEvent) => {
+      const rightWidth = rect.right - moveEvent.clientX;
+      const pct = (rightWidth / rect.width) * 100;
+      this.updateWorkbenchWidth(pct, false);
+    };
+    const cleanup = () => {
+      workspace.classList.remove('is-wb-resizing');
+      handle.releasePointerCapture?.(event.pointerId);
+      window.removeEventListener('pointermove', onMove);
+      window.removeEventListener('pointerup', onUp);
+      window.removeEventListener('pointercancel', onUp);
+      this.wbResizeCleanup = undefined;
+    };
+    const onUp = () => {
+      this.updateWorkbenchWidth(this.workbenchWidthPct, true);
+      cleanup();
+    };
+    this.wbResizeCleanup = cleanup;
+    window.addEventListener('pointermove', onMove);
+    window.addEventListener('pointerup', onUp);
+    window.addEventListener('pointercancel', onUp);
+  }
+
+  private renderDiff(target: HTMLElement, tab?: WorkbenchDiffTab): void {
+    const activeTab = tab ?? (activeWorkbenchTab(this.workbench)?.kind === 'diff' ? activeWorkbenchTab(this.workbench) as WorkbenchDiffTab : undefined);
     const current = this.diff?.current;
     const isLocalMode = Boolean(this.current && effectiveSessionWorkspaceMode(this.current) === 'local');
-    const key = JSON.stringify([current?.tree, current?.round, current?.scope, current?.selectedFile, current?.truncated, current?.fromArchive, this.diff?.reason, this.diffRound, this.diffExpanded, this.busy, this.online, isLocalMode]);
+    const viewMode: PatchDiffViewMode = activeTab?.viewMode ?? 'unified';
+    const filesCollapsed = Boolean(activeTab?.filesCollapsed);
+    const patch = current ? (this.diffExpanded ? current.patch : current.patch.slice(0, DIFF_PREVIEW_LENGTH)) : '';
+    const binary = Boolean(current?.files.find(file => file.path === current.selectedFile)?.binary);
+    const parsed = current && !binary && patch ? parseUnifiedPatch(patch) : undefined;
+    const useCmDiff = Boolean(!isJsdomEnvironment() && parsed?.hasHunks);
+    const key = JSON.stringify([
+      current?.tree,
+      current?.round,
+      current?.scope,
+      current?.selectedFile,
+      current?.truncated,
+      current?.fromArchive,
+      this.diff?.reason,
+      this.diffRound,
+      this.diffExpanded,
+      viewMode,
+      filesCollapsed,
+      this.busy,
+      this.online,
+      isLocalMode,
+      useCmDiff,
+      patch.length,
+    ]);
     if (target.dataset.diffKey === key) return;
     target.dataset.diffKey = key;
-    const patch = current ? (this.diffExpanded ? current.patch : current.patch.slice(0, DIFF_PREVIEW_LENGTH)) : '';
-    const highlighted = DOMPurify.sanitize(hljs.highlight(patch, { language: 'diff' }).value, { ALLOWED_TAGS: ['span'], ALLOWED_ATTR: ['class'] });
-    const binary = current?.files.find(file => file.path === current.selectedFile)?.binary;
+    this.destroyDiffHost();
+
     const title = current?.scope === 'round' || this.diffRound !== undefined ? `第 ${current?.round ?? this.diffRound} 轮的改动` : '起点至当前的改动';
-    const localNote = isLocalMode && current ? ' · 本地模式基于启动快照，期间同目录外部或并发修改会一并计入' : '';
-    const archiveNote = current?.fromArchive ? ' · 来自已释放工作区的归档快照' : '';
-    target.innerHTML = `<div class="session-diff-head"><strong>${title}</strong><button class="btn-line" data-session-diff-close>关闭</button></div>${current ? `<p class="setup-note">${current.files.length} 个文件${current.truncated ? ' · 文件过大，仅显示部分 diff' : ''}${archiveNote}${localNote}</p><div class="session-diff-body"><nav class="session-diff-files" aria-label="改动文件">${current.files.map((file, index) => `<button class="btn-ghost" type="button" data-session-diff-file="${index}" aria-pressed="${file.path === current.selectedFile}"${this.online && !this.busy ? '' : ' disabled'}><code>${esc(file.status)} ${esc(file.path)}</code><span>+${file.additions} −${file.deletions}${file.binary ? ' · 二进制' : ''}</span></button>`).join('') || '<p class="setup-note">没有文件改动</p>'}</nav><div class="session-diff-reader">${current.selectedFile !== undefined ? `<div class="session-diff-reader-head"><code>${esc(current.selectedFile)}</code><button class="btn-line" type="button" data-file-open-path="${esc(current.selectedFile)}">查看当前文件</button></div>` : ''}${binary ? '<p class="setup-note">该文件为二进制，无法显示文本差异。</p>' : ''}<pre class="session-diff-patch" tabindex="0" aria-label="文件差异"><code>${highlighted}</code></pre>${!this.diffExpanded && current.patch.length > DIFF_PREVIEW_LENGTH ? '<button class="btn-line" data-session-diff-expand>显示完整 diff</button>' : ''}</div></div>` : `<p class="setup-note">${esc(this.diff?.reason ?? '还没有可显示的改动快照。')}</p>`}`;
+    const notes: string[] = [];
+    if (current?.truncated) notes.push('文件过大，仅显示部分 diff');
+    if (current?.fromArchive) notes.push('来自已释放工作区的归档快照');
+    if (isLocalMode && current) notes.push('本地模式基于启动快照，期间同目录外部或并发修改会一并计入');
+    const totalAdd = current ? current.files.reduce((sum, file) => sum + file.additions, 0) : 0;
+    const totalDel = current ? current.files.reduce((sum, file) => sum + file.deletions, 0) : 0;
+    const totalStatsHtml = current
+      ? `<span class="session-diff-bar-stats n">${totalAdd > 0 ? `<span class="is-add">+${totalAdd}</span>` : ''}${totalDel > 0 ? `<span class="is-del">−${totalDel}</span>` : ''}</span>`
+      : '';
+    const filesToggleBtn = current
+      ? `<button type="button" class="wb-icon-btn" data-session-diff-files-toggle aria-pressed="${!filesCollapsed ? 'true' : 'false'}" aria-label="${filesCollapsed ? '展开改动文件列表' : '收起改动文件列表'}" title="${filesCollapsed ? '展开改动文件列表' : '收起改动文件列表'}">${WB_ICONS.tree}</button>`
+      : '';
+    const closeBtn = `<button type="button" class="wb-icon-btn" data-session-diff-close aria-label="关闭改动视图" title="关闭">${WB_ICONS.close}</button>`;
+    const barHtml = `<div class="session-diff-bar"><div class="session-diff-bar-left"><strong class="session-diff-bar-title">${title}</strong>${current ? `<span class="session-diff-bar-count">${current.files.length} 个文件</span>${totalStatsHtml}` : ''}</div><div class="session-diff-bar-actions">${filesToggleBtn}${closeBtn}</div></div>${notes.length ? `<p class="setup-note session-diff-note">${esc(notes.join(' · '))}</p>` : ''}`;
+
+    if (!current) {
+      target.innerHTML = `${barHtml}<p class="setup-note wb-meta-line">${esc(this.diff?.reason ?? '还没有可显示的改动快照。')}</p>`;
+      return;
+    }
+
+    const filesHtml = current.files.map((file, index) => {
+      const { dir, name } = splitDiffFilePath(file.path);
+      const badgeClass = file.status === '?' ? 'U' : file.status;
+      const numsHtml = file.binary
+        ? '<span class="is-zero">二进制</span>'
+        : `${file.additions > 0 ? `<span class="is-add">+${file.additions}</span>` : ''}${file.deletions > 0 ? `<span class="is-del">−${file.deletions}</span>` : ''}${file.additions === 0 && file.deletions === 0 ? '<span class="is-zero">0</span>' : ''}`;
+      return `<button class="session-diff-file-btn" type="button" data-session-diff-file="${index}" aria-pressed="${file.path === current.selectedFile}" title="${esc(file.path)}"${this.online && !this.busy ? '' : ' disabled'}><span class="session-diff-file-top"><span class="wb-git-badge is-${esc(badgeClass)}">${esc(file.status)}</span><span class="session-diff-fname">${esc(name)}</span><span class="session-diff-fnums n">${numsHtml}</span></span>${dir ? `<span class="session-diff-fdir">${esc(dir)}</span>` : ''}</button>`;
+    }).join('') || '<p class="setup-note wb-tree-note">没有文件改动</p>';
+
+    const selectedMeta = current.files.find(file => file.path === current.selectedFile);
+    const selectedStats = selectedMeta && !selectedMeta.binary
+      ? `<span class="session-diff-bar-stats n">${selectedMeta.additions > 0 ? `<span class="is-add">+${selectedMeta.additions}</span>` : ''}${selectedMeta.deletions > 0 ? `<span class="is-del">−${selectedMeta.deletions}</span>` : ''}</span>`
+      : '';
+    const viewSegHtml = !binary && parsed?.hasHunks
+      ? `<span class="wb-diff-seg" role="group" aria-label="对比布局"><button type="button" class="wb-seg-btn${viewMode === 'unified' ? ' is-active' : ''}" data-session-diff-view="unified" aria-pressed="${viewMode === 'unified' ? 'true' : 'false'}">行内</button><button type="button" class="wb-seg-btn${viewMode === 'split' ? ' is-active' : ''}" data-session-diff-view="split" aria-pressed="${viewMode === 'split' ? 'true' : 'false'}">分栏</button></span>`
+      : '';
+    const readerHeadHtml = current.selectedFile !== undefined
+      ? `<div class="session-diff-reader-head"><span class="session-diff-reader-path" title="${esc(current.selectedFile)}"><code>${esc(current.selectedFile)}</code>${selectedStats}</span><span class="session-diff-reader-actions">${viewSegHtml}<button class="btn-line wb-tool-btn" type="button" data-file-open-path="${esc(current.selectedFile)}">打开文件</button></span></div>`
+      : '';
+    const highlighted = useCmDiff
+      ? ''
+      : DOMPurify.sanitize(hljs.highlight(patch, { language: 'diff' }).value, { ALLOWED_TAGS: ['span'], ALLOWED_ATTR: ['class'] });
+    const expandBtnHtml = !this.diffExpanded && current.patch.length > DIFF_PREVIEW_LENGTH
+      ? '<div class="session-diff-expand-wrap"><button class="btn-line wb-tool-btn" type="button" data-session-diff-expand>显示完整 diff</button></div>'
+      : '';
+
+    target.innerHTML = `${barHtml}<div class="session-diff-body${filesCollapsed ? ' is-files-collapsed' : ''}"><nav class="session-diff-files" aria-label="改动文件"${filesCollapsed ? ' hidden' : ''}>${filesHtml}</nav><div class="session-diff-reader">${readerHeadHtml}${binary ? '<p class="setup-note wb-meta-line">该文件为二进制，无法显示文本差异。</p>' : ''}${useCmDiff ? '<div class="wb-diff-host" data-wb-diff-host tabindex="0" aria-label="文件差异"></div>' : `<pre class="session-diff-patch" tabindex="0" aria-label="文件差异"><code>${highlighted}</code></pre>`}${expandBtnHtml}</div></div>`;
+
+    if (useCmDiff && parsed) {
+      const hostEl = target.querySelector<HTMLElement>('[data-wb-diff-host]');
+      if (hostEl) {
+        this.diffHostKey = `${current.selectedFile ?? ''}:${viewMode}:${patch.length}`;
+        this.diffHost = createCodeMirrorPatchDiffHost(hostEl, {
+          path: current.selectedFile ?? '',
+          parsed,
+          viewMode,
+          dark: this.isDarkTheme(),
+        });
+      }
+    }
   }
 
   private async openDiff(round?: number, file?: string, trigger?: HTMLElement): Promise<void> {
@@ -2967,9 +3624,18 @@ export class CockpitApp {
       try { response = await this.client.sessionDiffs(item.stage.id, item.stage.attempts, round, file); }
       catch (error) { response = { rounds: [], reason: `读取改动失败：${(error as Error).message}` }; }
       if (this.current?.workItem.id !== item.workItem.id || request !== this.diffRequest) return;
-      this.diff = response; this.diffRound = round; this.diffExpanded = false;
-      const drawer = this.root.querySelector<HTMLElement>('[data-session-diff]')!;
-      drawer.hidden = false; this.renderDiff(drawer);
+      const existing = this.workbench.tabs.find(candidate => candidate.kind === 'diff' && candidate.id === diffTabId(round)) as WorkbenchDiffTab | undefined;
+      const tab: WorkbenchDiffTab = {
+        kind: 'diff',
+        id: diffTabId(round),
+        round,
+        response,
+        expanded: false,
+        loading: false,
+        viewMode: existing?.viewMode ?? 'unified',
+        filesCollapsed: existing?.filesCollapsed ?? false,
+      };
+      this.setWorkbenchState(upsertWorkbenchTab(this.workbench, tab));
     });
     if (request === this.diffRequest) {
       const drawer = this.root.querySelector<HTMLElement>('[data-session-diff]:not([hidden])');
@@ -2979,6 +3645,15 @@ export class CockpitApp {
 
   private closeDiff(): void {
     this.diffRequest++;
+    const active = activeWorkbenchTab(this.workbench);
+    if (active?.kind === 'diff') {
+      const next = closeWorkbenchTab(this.workbench, active.id);
+      this.setWorkbenchState(next);
+      if (!next.open) {
+        (this.diffTrigger?.isConnected ? this.diffTrigger : this.root.querySelector<HTMLElement>('[data-session-diff-open]'))?.focus();
+      }
+      return;
+    }
     const drawer = this.root.querySelector<HTMLElement>('[data-session-diff]');
     if (!drawer || drawer.hidden) return;
     drawer.hidden = true;
@@ -3579,6 +4254,10 @@ export class CockpitApp {
         this.contextPopoverOpen = false;
         this.render();
       }
+      if (this.wbOpenMenuOpen && !(event.target as Element).closest?.('.wb-open-anchor')) {
+        this.wbOpenMenuOpen = false;
+        this.renderFile();
+      }
       const clickedEditor = (event.target as Element).closest?.<HTMLElement>('[data-composer-editor]');
       if (this.slashCtrl.isOpen && !(event.target as Element).closest?.('[data-slash-popover]') && !clickedEditor && !(event.target as Element).matches?.('textarea[name="goal"], textarea[name="input"]')) {
         this.slashCtrl.close();
@@ -3805,6 +4484,7 @@ export class CockpitApp {
           this.activeView = 'sessions';
           this.render();
         } else {
+          this.navAutoCollapsedByWorkbench = false;
           this.navCollapsed = !this.navCollapsed;
           this.renderRailState();
         }
@@ -3829,10 +4509,79 @@ export class CockpitApp {
       if (target.dataset.attachmentOpen) { this.openAttachment(target.dataset.attachmentOpen, target.dataset.attachmentName ?? ''); return; }
       if (target.dataset.attachmentDownload) { void this.downloadAttachment(target.dataset.attachmentDownload, target.dataset.attachmentName ?? '附件', target as HTMLButtonElement); return; }
       if (target.hasAttribute('data-attachment-viewer-close')) { target.closest('dialog')?.close(); return; }
+      if (target.hasAttribute('data-wb-open-root')) { void this.openWorkbenchRootWithTree(target); return; }
+      if (target.hasAttribute('data-wb-toggle-tree')) { this.toggleWorkbenchTree(); return; }
+      if (target.hasAttribute('data-wb-tree-refresh')) { void this.loadWorkbenchTree(false); return; }
+      if (target.dataset.wbTreeScope === 'all' || target.dataset.wbTreeScope === 'changed') {
+        const nextOnlyChanged = target.dataset.wbTreeScope === 'changed';
+        if (nextOnlyChanged !== this.wbTreeOnlyChanged) {
+          this.wbTreeOnlyChanged = nextOnlyChanged;
+          this.renderWorkbenchTree();
+          void this.loadWorkbenchTree(false);
+        }
+        return;
+      }
+      if (target.dataset.wbTreeDir !== undefined) {
+        const dirPath = target.dataset.wbTreeDir;
+        if (this.wbTreeCollapsedDirs.has(dirPath)) this.wbTreeCollapsedDirs.delete(dirPath);
+        else this.wbTreeCollapsedDirs.add(dirPath);
+        this.renderWorkbenchTree();
+        return;
+      }
+      if (target.dataset.wbTreeFile !== undefined) {
+        void this.openFile({ path: target.dataset.wbTreeFile }, target);
+        return;
+      }
+      if (target.hasAttribute('data-wb-save')) {
+        const active = activeWorkbenchTab(this.workbench);
+        if (active?.kind === 'file') void this.saveFileTab(active.id);
+        return;
+      }
+      if (target.hasAttribute('data-wb-toggle-autosave')) { this.toggleWorkbenchAutoSave(); return; }
+      if (target.hasAttribute('data-wb-undo')) { this.editorHost?.undo(); return; }
+      if (target.hasAttribute('data-wb-redo')) { this.editorHost?.redo(); return; }
+      if (target.hasAttribute('data-wb-conflict-diff')) { this.toggleConflictDiff(); return; }
+      if (target.hasAttribute('data-wb-conflict-reload')) { this.reloadFromConflict(); return; }
+      if (target.hasAttribute('data-wb-conflict-overwrite')) { this.overwriteConflict(); return; }
+      if (target.hasAttribute('data-wb-reload-external')) { void this.reloadExternalFileUpdate(); return; }
+      if (target.hasAttribute('data-wb-quote-selection')) { this.quoteSelectedLinesToComposer(); return; }
+      if (target.hasAttribute('data-wb-unsaved-save') && this.confirmDialog?.kind === 'workbench-unsaved') {
+        void this.confirmWorkbenchUnsavedSaveAndClose();
+        return;
+      }
+      if (target.hasAttribute('data-wb-unsaved-discard') && this.confirmDialog?.kind === 'workbench-unsaved') {
+        const { action, tabId } = this.confirmDialog;
+        this.closeConfirmDialog();
+        if (action === 'close-tab' && tabId) this.forceCloseTab(tabId);
+        else this.forceCloseWorkbench();
+        return;
+      }
+      if (target.dataset.wbTabClose !== undefined) { event.stopPropagation(); this.closeWorkbenchTabById(target.dataset.wbTabClose); return; }
+      if (target.dataset.wbTab !== undefined) { this.activateWorkbenchTab(target.dataset.wbTab); return; }
+      if (target.hasAttribute('data-wb-maximize')) { this.toggleWorkbenchMaximize(); return; }
+      if (target.hasAttribute('data-wb-close')) { this.closeWorkbench(); return; }
+      if (target.hasAttribute('data-wb-toggle-diff')) { void this.toggleFileDiffMode(); return; }
+      if (target.dataset.wbDiffMode === 'unified' || target.dataset.wbDiffMode === 'split') { this.setFileDiffMode(target.dataset.wbDiffMode); return; }
+      if (target.hasAttribute('data-wb-find')) { this.editorHost?.openSearch(); return; }
+      if (target.hasAttribute('data-wb-open-menu-toggle')) {
+        this.wbOpenMenuOpen = !this.wbOpenMenuOpen;
+        if (this.wbOpenMenuOpen) this.ensureExternalApps();
+        this.renderFile();
+        return;
+      }
+      if (target.dataset.wbOpenApp) {
+        const app = target.dataset.wbOpenApp as ExternalFileApp;
+        void this.openFileWithApp(app);
+        return;
+      }
       if (target.dataset.fileOpenPath !== undefined) { void this.openFile({ path: target.dataset.fileOpenPath }, target); return; }
       if (target.hasAttribute('data-file-close')) { this.closeFile(); return; }
-      if (target.dataset.fileNative) { void this.openFileNatively(target.dataset.fileNative === 'reveal'); return; }
-      if (target.hasAttribute('data-file-rendered')) { if (this.file) { this.file.rendered = target.dataset.fileRendered === 'true'; this.renderFile(); } return; }
+      if (target.dataset.fileNative) { void this.openFileWithApp(target.dataset.fileNative === 'reveal' ? 'finder' : 'default'); return; }
+      if (target.hasAttribute('data-file-rendered')) {
+        const rendered = target.dataset.fileRendered === 'true';
+        this.updateActiveFileTab(tab => ({ ...tab, rendered }));
+        return;
+      }
       if (target.dataset.fileImageZoom !== undefined) { this.openFileImage(target.dataset.fileImageZoom); return; }
       if (target.hasAttribute('data-factory')) this.onFactory();
       if (target.hasAttribute('data-new-session')) this.select();
@@ -3989,7 +4738,39 @@ export class CockpitApp {
       if (target.hasAttribute('data-session-diff-open')) void this.openDiff(undefined, undefined, target);
       if (target.hasAttribute('data-session-diff-round')) void this.openDiff(Number(target.dataset.sessionDiffRound), target.dataset.sessionDiffRoundFile || undefined, target);
       if (target.hasAttribute('data-session-diff-file')) { const file = this.diff?.current?.files[Number(target.dataset.sessionDiffFile)]?.path; if (file !== undefined) void this.openDiff(this.diffRound, file); }
-      if (target.hasAttribute('data-session-diff-expand')) { this.diffExpanded = true; const drawer = this.root.querySelector<HTMLElement>('[data-session-diff]'); if (drawer) this.renderDiff(drawer); }
+      if (target.dataset.sessionDiffView) {
+        const mode: PatchDiffViewMode = target.dataset.sessionDiffView === 'split' ? 'split' : 'unified';
+        const active = activeWorkbenchTab(this.workbench);
+        if (active?.kind === 'diff' && active.viewMode !== mode) {
+          this.setWorkbenchState({
+            ...this.workbench,
+            tabs: this.workbench.tabs.map(tab => tab.kind === 'diff' && tab.id === active.id ? { ...tab, viewMode: mode } : tab),
+          });
+        }
+        return;
+      }
+      if (target.hasAttribute('data-session-diff-files-toggle')) {
+        const active = activeWorkbenchTab(this.workbench);
+        if (active?.kind === 'diff') {
+          this.setWorkbenchState({
+            ...this.workbench,
+            tabs: this.workbench.tabs.map(tab => tab.kind === 'diff' && tab.id === active.id ? { ...tab, filesCollapsed: !tab.filesCollapsed } : tab),
+          });
+        }
+        return;
+      }
+      if (target.hasAttribute('data-session-diff-expand')) {
+        this.diffExpanded = true;
+        const active = activeWorkbenchTab(this.workbench);
+        if (active?.kind === 'diff') {
+          this.workbench = {
+            ...this.workbench,
+            tabs: this.workbench.tabs.map(tab => tab.kind === 'diff' && tab.id === active.id ? { ...tab, expanded: true } : tab),
+          };
+        }
+        const drawer = this.root.querySelector<HTMLElement>('[data-session-diff]');
+        if (drawer) this.renderDiff(drawer, active?.kind === 'diff' ? { ...active, expanded: true } : undefined);
+      }
       if (target.hasAttribute('data-session-diff-close')) this.closeDiff();
       if (target.dataset.systemEventDismiss && this.current) {
         this.dismissSystemEvent(this.current.workItem.id, target.dataset.systemEventDismiss);
@@ -4121,6 +4902,15 @@ export class CockpitApp {
       }
       const input = event.target as HTMLInputElement;
       if (input.hasAttribute('data-ended-search')) { this.endedQuery = input.value; this.render(); return; }
+      if (input.hasAttribute('data-wb-tree-filter')) {
+        this.wbTreeQuery = input.value;
+        clearTimeout(this.wbTreeFilterTimer);
+        this.wbTreeFilterTimer = setTimeout(() => {
+          this.wbTreeFilterTimer = undefined;
+          if (!this.lifetime.signal.aborted && this.wbTreeOpen) void this.loadWorkbenchTree(true);
+        }, 180);
+        return;
+      }
       if (input.hasAttribute('data-project-rename-input') && this.confirmDialog?.kind === 'project-rename') { this.confirmDialog.name = input.value; return; }
       if (input.hasAttribute('data-project-setup-input') && this.confirmDialog?.kind === 'project-settings') { this.confirmDialog.setupCommand = input.value; return; }
       if (input.hasAttribute('data-project-cleanup-input') && this.confirmDialog?.kind === 'project-settings') { this.confirmDialog.cleanupCommand = input.value; return; }
@@ -4649,10 +5439,45 @@ export class CockpitApp {
           this.headerCustomModel.open = false;
           this.render();
         }
-        if (!this.closeFile()) this.closeDiff();
+        if (this.wbOpenMenuOpen) { this.wbOpenMenuOpen = false; this.renderFile(); return; }
+        if (!event.defaultPrevented && !(event.target as Element | null)?.closest?.('.cm-search')) {
+          if (!this.closeFile()) this.closeDiff();
+        }
         const menu = this.root.querySelector<HTMLDetailsElement>('[data-session-switch] details[open]');
         if (menu) { menu.open = false; menu.querySelector<HTMLElement>('summary')?.focus(); }
         else this.disarmSwitch();
+      }
+      if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === 's') {
+        const active = activeWorkbenchTab(this.workbench);
+        if (active?.kind === 'file' && (event.target as Element | null)?.closest?.('[data-session-file]')) {
+          event.preventDefault();
+          void this.saveFileTab(active.id);
+          return;
+        }
+      }
+      const resizeHandle = (event.target as Element | null)?.closest?.<HTMLElement>('[data-workbench-resize]');
+      if (resizeHandle && this.workbench.open && !this.workbench.maximized) {
+        if (event.key === 'ArrowLeft') {
+          event.preventDefault();
+          this.updateWorkbenchWidth(this.workbenchWidthPct + 2, true);
+        } else if (event.key === 'ArrowRight') {
+          event.preventDefault();
+          this.updateWorkbenchWidth(this.workbenchWidthPct - 2, true);
+        } else if (event.key === 'Home' || event.key === '0') {
+          event.preventDefault();
+          this.updateWorkbenchWidth(WORKBENCH_DEFAULT_WIDTH_PCT, true);
+        }
+      }
+    }, { signal });
+    this.root.addEventListener('pointerdown', event => {
+      const handle = (event.target as Element | null)?.closest?.<HTMLElement>('[data-workbench-resize]');
+      if (handle) this.startWorkbenchResize(event as PointerEvent, handle);
+    }, { signal });
+    this.root.addEventListener('dblclick', event => {
+      const handle = (event.target as Element | null)?.closest?.<HTMLElement>('[data-workbench-resize]');
+      if (handle && this.workbench.open && !this.workbench.maximized) {
+        event.preventDefault();
+        this.updateWorkbenchWidth(WORKBENCH_DEFAULT_WIDTH_PCT, true);
       }
     }, { signal });
   }
@@ -4739,29 +5564,476 @@ export class CockpitApp {
     void this.openFile(target, anchor);
   }
 
-  /** 在文件查看框里打开 worktree 里的文件或目录；`ref.line` 给出时滚到那一行并标出 */
+  private updateActiveFileTab(updater: (tab: WorkbenchFileTab) => WorkbenchFileTab): void {
+    const active = activeWorkbenchTab(this.workbench);
+    if (active?.kind !== 'file') return;
+    const updated = updater(active);
+    const tabs = this.workbench.tabs.map(tab => tab.id === active.id ? updated : tab);
+    this.file = updated;
+    this.setWorkbenchState({ ...this.workbench, tabs });
+  }
+
+  private canEditFileTab(tab: WorkbenchFileTab): { editable: boolean; readOnlyReason?: string } {
+    if (tab.result?.kind !== 'text') return { editable: false };
+    const item = this.current;
+    if (item?.session.state === 'running') {
+      return { editable: false, readOnlyReason: readOnlyReasonMessage('running', true) };
+    }
+    if (item?.workItem.archivedAt) {
+      return { editable: false, readOnlyReason: readOnlyReasonMessage('archived') };
+    }
+    if (item?.session.state === 'accepted') {
+      return { editable: false, readOnlyReason: readOnlyReasonMessage('accepted') };
+    }
+    if (item?.session.state === 'elsewhere') {
+      return { editable: false, readOnlyReason: readOnlyReasonMessage('elsewhere') };
+    }
+    if (item && isWorktreeUnloaded(item)) {
+      return { editable: false, readOnlyReason: readOnlyReasonMessage('unloaded') };
+    }
+    if (!this.online) {
+      return { editable: false, readOnlyReason: '当前离线，暂时只读' };
+    }
+    if (tab.result.writable !== true || !tab.result.etag) {
+      return { editable: false, readOnlyReason: readOnlyReasonMessage(tab.result.readOnlyReason) };
+    }
+    return { editable: true };
+  }
+
+  private updateFileTabById(tabId: string, updater: (tab: WorkbenchFileTab) => WorkbenchFileTab): void {
+    let found = false;
+    const tabs = this.workbench.tabs.map(tab => {
+      if (tab.kind !== 'file' || tab.id !== tabId) return tab;
+      found = true;
+      return updater(tab);
+    });
+    if (!found) return;
+    this.setWorkbenchState({ ...this.workbench, tabs });
+  }
+
+  private onFileEditorChange(tabId: string, nextDoc: string, meta: { canUndo: boolean; canRedo: boolean }): void {
+    const existing = this.workbench.tabs.find(tab => tab.kind === 'file' && tab.id === tabId) as WorkbenchFileTab | undefined;
+    if (!existing || existing.result?.kind !== 'text') return;
+    const dirty = nextDoc !== existing.result.content;
+    const updated: WorkbenchFileTab = {
+      ...existing,
+      draftContent: dirty ? nextDoc : undefined,
+      dirty,
+      canUndo: meta.canUndo,
+      canRedo: meta.canRedo,
+      saveError: undefined,
+      ...(dirty ? { note: undefined } : {}),
+    };
+    this.workbench = {
+      ...this.workbench,
+      tabs: this.workbench.tabs.map(tab => tab.id === tabId ? updated : tab),
+    };
+    this.renderWorkbench();
+    if (dirty && this.wbAutoSave && !updated.conflict) {
+      this.scheduleAutoSave(tabId);
+    } else if (!dirty) {
+      this.clearAutoSaveTimer(tabId);
+    }
+  }
+
+  private scheduleAutoSave(tabId: string): void {
+    this.clearAutoSaveTimer(tabId);
+    const timer = setTimeout(() => {
+      this.wbAutoSaveTimers.delete(tabId);
+      if (this.lifetime.signal.aborted) return;
+      const tab = this.workbench.tabs.find(t => t.kind === 'file' && t.id === tabId) as WorkbenchFileTab | undefined;
+      if (!tab || !tab.dirty || tab.saving || tab.conflict) return;
+      if (!this.canEditFileTab(tab).editable) return;
+      void this.saveFileTab(tabId);
+    }, WORKBENCH_AUTOSAVE_DEBOUNCE_MS);
+    this.wbAutoSaveTimers.set(tabId, timer);
+  }
+
+  private toggleWorkbenchAutoSave(): void {
+    this.wbAutoSave = saveWorkbenchAutoSave(!this.wbAutoSave);
+    if (this.wbAutoSave) {
+      for (const tab of dirtyFileTabs(this.workbench)) {
+        if (!tab.saving && !tab.conflict && this.canEditFileTab(tab).editable) {
+          this.scheduleAutoSave(tab.id);
+        }
+      }
+    } else {
+      for (const tabId of [...this.wbAutoSaveTimers.keys()]) this.clearAutoSaveTimer(tabId);
+    }
+    this.renderFile();
+  }
+
+  private async saveFileTab(tabId: string, options: { expectedEtagOverride?: string } = {}): Promise<boolean> {
+    this.clearAutoSaveTimer(tabId);
+    const item = this.current;
+    const tab = this.workbench.tabs.find(candidate => candidate.kind === 'file' && candidate.id === tabId) as WorkbenchFileTab | undefined;
+    if (!item || !tab || tab.result?.kind !== 'text') return false;
+    if (tab.saving) return false;
+    const { editable, readOnlyReason } = this.canEditFileTab(tab);
+    if (!editable) {
+      if (readOnlyReason) {
+        this.updateFileTabById(tabId, cur => ({ ...cur, saveError: readOnlyReason }));
+      }
+      return false;
+    }
+    const expectedEtag = options.expectedEtagOverride ?? tab.result.etag;
+    if (!expectedEtag) return false;
+    const contentToSave = tab.draftContent ?? tab.result.content;
+    if (!tab.dirty && !options.expectedEtagOverride) return true;
+
+    this.updateFileTabById(tabId, cur => ({ ...cur, saving: true, saveError: undefined, note: undefined }));
+    try {
+      const outcome = await this.client.writeSessionFile(item.stage.id, item.stage.attempts, {
+        path: tab.result.path,
+        content: contentToSave,
+        expectedEtag,
+      });
+      if (this.current?.workItem.id !== item.workItem.id) return false;
+      if (outcome.ok) {
+        this.updateFileTabById(tabId, cur => {
+          if (cur.result?.kind !== 'text') return { ...cur, saving: false };
+          const stillEditedDuringSave = cur.draftContent !== undefined && cur.draftContent !== contentToSave;
+          return {
+            ...cur,
+            result: {
+              ...cur.result,
+              content: contentToSave,
+              etag: outcome.etag,
+              size: outcome.size,
+              mtimeMs: outcome.mtimeMs,
+            },
+            draftContent: stillEditedDuringSave ? cur.draftContent : undefined,
+            dirty: stillEditedDuringSave,
+            saving: false,
+            saveError: undefined,
+            conflict: undefined,
+            conflictViewingDiff: false,
+            externalUpdatePending: false,
+            originalContent: undefined,
+            note: '已保存',
+          };
+        });
+        if (this.wbTreeOpen) void this.loadWorkbenchTree(true);
+        return true;
+      }
+      if ('conflict' in outcome && outcome.conflict) {
+        this.updateFileTabById(tabId, cur => ({
+          ...cur,
+          saving: false,
+          conflict: outcome,
+          externalUpdatePending: false,
+          saveError: undefined,
+        }));
+        return false;
+      }
+      return false;
+    } catch (error) {
+      if (this.current?.workItem.id !== item.workItem.id) return false;
+      this.updateFileTabById(tabId, cur => ({
+        ...cur,
+        saving: false,
+        saveError: `保存失败：${(error as Error).message}`,
+      }));
+      return false;
+    }
+  }
+
+  private toggleConflictDiff(): void {
+    const active = activeWorkbenchTab(this.workbench);
+    if (active?.kind !== 'file' || !active.conflict) return;
+    this.updateActiveFileTab(tab => ({ ...tab, conflictViewingDiff: !tab.conflictViewingDiff }));
+  }
+
+  private reloadFromConflict(): void {
+    const active = activeWorkbenchTab(this.workbench);
+    if (active?.kind !== 'file' || !active.conflict || active.result?.kind !== 'text') return;
+    const { conflict } = active;
+    this.clearAutoSaveTimer(active.id);
+    this.updateActiveFileTab(tab => {
+      if (tab.result?.kind !== 'text') return tab;
+      return {
+        ...tab,
+        result: {
+          ...tab.result,
+          content: conflict.currentContent,
+          etag: conflict.currentEtag,
+          size: conflict.currentSize,
+          mtimeMs: conflict.currentMtimeMs,
+        },
+        draftContent: undefined,
+        dirty: false,
+        canUndo: false,
+        canRedo: false,
+        conflict: undefined,
+        conflictViewingDiff: false,
+        externalUpdatePending: false,
+        originalContent: undefined,
+        saveError: undefined,
+        note: '已加载磁盘最新版本',
+      };
+    });
+  }
+
+  private overwriteConflict(): void {
+    const active = activeWorkbenchTab(this.workbench);
+    if (active?.kind !== 'file' || !active.conflict) return;
+    void this.saveFileTab(active.id, { expectedEtagOverride: active.conflict.currentEtag });
+  }
+
+  private onFileEditorSelectLines(tabId: string, range: WorkbenchLineRange | null): void {
+    const existing = this.workbench.tabs.find(tab => tab.kind === 'file' && tab.id === tabId) as WorkbenchFileTab | undefined;
+    if (!existing) return;
+    const prev = existing.selectedLines;
+    if ((!prev && !range) || (prev && range && prev.start === range.start && prev.end === range.end)) return;
+    const updated: WorkbenchFileTab = { ...existing, selectedLines: range };
+    this.workbench = {
+      ...this.workbench,
+      tabs: this.workbench.tabs.map(tab => tab.id === tabId ? updated : tab),
+    };
+    if (activeWorkbenchTab(this.workbench)?.id === tabId) {
+      this.file = updated;
+      this.syncFileEditorOverlay(updated);
+    }
+  }
+
+  private syncFileEditorOverlay(state: WorkbenchFileTab): void {
+    const target = this.root.querySelector<HTMLElement>('[data-session-file]');
+    if (!target) return;
+    const quoteBar = target.querySelector<HTMLElement>('[data-wb-quote-bar]');
+    const undoCapsule = target.querySelector<HTMLElement>('[data-wb-undo-capsule]');
+    const isText = state.result?.kind === 'text' && !state.error && !(state.rendered && /\.(md|markdown|mdx)$/i.test(state.result.path));
+    if (quoteBar) {
+      const sel = isText ? state.selectedLines : null;
+      quoteBar.hidden = !sel;
+      if (sel) {
+        const label = sel.end > sel.start ? `第 ${sel.start}–${sel.end} 行` : `第 ${sel.start} 行`;
+        const quoteKey = `${state.id}:${sel.start}:${sel.end}`;
+        if (quoteBar.dataset.quoteKey !== quoteKey) {
+          quoteBar.dataset.quoteKey = quoteKey;
+          quoteBar.innerHTML = `<span class="wb-quote-range n">${label}</span><button type="button" class="wb-quote-btn" data-wb-quote-selection>${WB_ICONS.quote}<span>引用到对话</span></button>`;
+        }
+      }
+    }
+    if (undoCapsule) {
+      const { editable } = this.canEditFileTab(state);
+      const showCapsule = isText && (editable || Boolean(state.canUndo) || Boolean(state.canRedo));
+      undoCapsule.hidden = !showCapsule;
+      if (showCapsule) {
+        const undoBtn = undoCapsule.querySelector<HTMLButtonElement>('[data-wb-undo]');
+        const redoBtn = undoCapsule.querySelector<HTMLButtonElement>('[data-wb-redo]');
+        if (undoBtn) undoBtn.disabled = !editable || !state.canUndo;
+        if (redoBtn) redoBtn.disabled = !editable || !state.canRedo;
+      }
+    }
+  }
+
+  private quoteSelectedLinesToComposer(): void {
+    const item = this.current;
+    const active = activeWorkbenchTab(this.workbench);
+    if (!item || active?.kind !== 'file' || active.result?.kind !== 'text' || !active.selectedLines) return;
+    const editor = this.root.querySelector<HTMLElement>('[data-composer-editor="session"]');
+    if (!editor || isComposerDisabled(editor)) return;
+    const quote = formatFileLineQuote(active.result.path, active.selectedLines.start, active.selectedLines.end);
+    const currentText = readComposerValue(editor);
+    const currentSel = document.activeElement === editor ? getComposerSelection(editor) : undefined;
+    recordComposerUndo(editor, currentText, currentSel?.start ?? currentText.length, currentSel?.end ?? currentText.length, false);
+    const { text, cursor } = insertQuoteIntoText(currentText, quote, currentSel);
+    this.drafts.set(item.workItem.id, text);
+    setComposerValue(editor, text, this.slashCtrl.skillsForScope('session'), { cursor, forceAll: true });
+    recordComposerUndo(editor, text, cursor, cursor, false);
+    this.syncPrimaryButton();
+    this.onFileEditorSelectLines(active.id, null);
+    editor.focus();
+  }
+
+  private maybeHotReloadOpenFiles(item: CockpitItem): void {
+    const sig = JSON.stringify([
+      item.workItem.id,
+      item.stage.attempts,
+      item.session.state,
+      item.session.rounds.length,
+      item.session.rounds.at(-1)?.state ?? '',
+      item.session.rounds.at(-1)?.diff?.index ?? 0,
+      item.session.changes?.files ?? 0,
+      item.session.changes?.additions ?? 0,
+      item.session.changes?.deletions ?? 0,
+    ]);
+    if (!this.wbHotReloadSig) {
+      this.wbHotReloadSig = sig;
+      return;
+    }
+    if (sig === this.wbHotReloadSig) return;
+    this.wbHotReloadSig = sig;
+    if (!this.workbench.open || item.session.state === 'running') return;
+    void this.refreshOpenFilesFromDisk(item);
+    if (this.wbTreeOpen) void this.loadWorkbenchTree(true);
+  }
+
+  private async refreshOpenFilesFromDisk(item: CockpitItem): Promise<void> {
+    const openTextTabs = this.workbench.tabs.filter(
+      (tab): tab is WorkbenchFileTab => tab.kind === 'file' && tab.workItemId === item.workItem.id && tab.result?.kind === 'text' && !tab.saving,
+    );
+    if (!openTextTabs.length) return;
+    const req = ++this.wbHotReloadRequest;
+    await Promise.all(openTextTabs.map(async tab => {
+      if (tab.result?.kind !== 'text') return;
+      const targetPath = tab.result.path;
+      let fresh: WorktreeFile;
+      try {
+        fresh = await this.client.sessionFile(item.stage.id, item.stage.attempts, targetPath);
+      } catch {
+        return;
+      }
+      if (req !== this.wbHotReloadRequest || this.current?.workItem.id !== item.workItem.id || fresh.kind !== 'text') return;
+      const latestTab = this.workbench.tabs.find(candidate => candidate.kind === 'file' && candidate.id === tab.id) as WorkbenchFileTab | undefined;
+      if (!latestTab || latestTab.result?.kind !== 'text') return;
+      const changed = (fresh.etag && latestTab.result.etag && fresh.etag !== latestTab.result.etag)
+        || fresh.content !== latestTab.result.content;
+      if (!changed) return;
+
+      if (latestTab.dirty) {
+        this.updateFileTabById(tab.id, cur => ({ ...cur, externalUpdatePending: true }));
+        return;
+      }
+
+      const changedLines = computeChangedLines(latestTab.result.content, fresh.content);
+      const prevTimer = this.wbFlashTimers.get(tab.id);
+      if (prevTimer !== undefined) clearTimeout(prevTimer);
+      this.updateFileTabById(tab.id, cur => ({
+        ...cur,
+        result: fresh,
+        originalContent: undefined,
+        flashChangedLines: changedLines,
+        externalUpdatePending: false,
+        note: '文件已随 Agent 改动自动更新',
+      }));
+      if (changedLines.length) {
+        const timer = setTimeout(() => {
+          this.wbFlashTimers.delete(tab.id);
+          if (this.lifetime.signal.aborted) return;
+          this.updateFileTabById(tab.id, cur => ({ ...cur, flashChangedLines: undefined }));
+        }, 2400);
+        this.wbFlashTimers.set(tab.id, timer);
+      }
+    }));
+  }
+
+  private async reloadExternalFileUpdate(): Promise<void> {
+    const item = this.current;
+    const active = activeWorkbenchTab(this.workbench);
+    if (!item || active?.kind !== 'file' || active.result?.kind !== 'text') return;
+    const tabId = active.id;
+    const targetPath = active.result.path;
+    this.clearAutoSaveTimer(tabId);
+    try {
+      const fresh = await this.client.sessionFile(item.stage.id, item.stage.attempts, targetPath);
+      if (this.current?.workItem.id !== item.workItem.id || fresh.kind !== 'text') return;
+      this.updateFileTabById(tabId, cur => ({
+        ...cur,
+        result: fresh,
+        draftContent: undefined,
+        dirty: false,
+        canUndo: false,
+        canRedo: false,
+        conflict: undefined,
+        conflictViewingDiff: false,
+        externalUpdatePending: false,
+        originalContent: undefined,
+        saveError: undefined,
+        note: '已加载磁盘最新版本',
+      }));
+    } catch (error) {
+      this.updateFileTabById(tabId, cur => ({ ...cur, saveError: `重新加载失败：${(error as Error).message}` }));
+    }
+  }
+
+  /** 在右侧工作台里打开 worktree 的文件或目录；`ref.line` 给出时滚到那一行并标出 */
   private async openFile(ref: FileRef, trigger?: HTMLElement): Promise<void> {
     const item = this.current;
     if (!item) return;
     const request = ++this.fileRequest;
-    if (trigger && !trigger.closest('[data-session-file]')) this.fileTrigger = trigger;
-    this.file = { workItemId: item.workItem.id, stageId: item.stage.id, attempt: item.stage.attempts, ref, rendered: !ref.line };
-    this.renderFile();
+    this.fileDiffRequest++;
+    const fromFileView = Boolean(trigger?.closest('[data-session-file]'));
+    if (trigger && !fromFileView) this.fileTrigger = trigger;
+    this.ensureExternalApps();
+    this.wbOpenMenuOpen = false;
+
+    const initialId = fileTabId(ref.path);
+    const existingDirty = !fromFileView
+      ? this.workbench.tabs.find(
+        (tab): tab is WorkbenchFileTab => tab.kind === 'file' && tab.id === initialId && Boolean(tab.dirty),
+      )
+      : undefined;
+    if (existingDirty) {
+      const updated: WorkbenchFileTab = { ...existingDirty, ref, ...(ref.line ? { rendered: false } : {}) };
+      this.setWorkbenchState(upsertWorkbenchTab(this.workbench, updated));
+      if (ref.line) this.editorHost?.scrollToLine(ref.line, ref.endLine);
+      this.root.querySelector<HTMLElement>('[data-session-file]:not([hidden])')?.focus({ preventScroll: true });
+      return;
+    }
+
+    const nextTab: WorkbenchFileTab = {
+      kind: 'file',
+      id: initialId,
+      workItemId: item.workItem.id,
+      stageId: item.stage.id,
+      attempt: item.stage.attempts,
+      ref,
+      rendered: !ref.line,
+      loading: true,
+      diffMode: 'none',
+    };
+
+    const currentActive = activeWorkbenchTab(this.workbench);
+    if (fromFileView && currentActive?.kind === 'file') {
+      // 在文件视图内部点面包屑 / 目录项 / 文档相对链接：就地替换当前文件 Tab，保持单次 Esc 关闭体验
+      const replaced = this.workbench.tabs
+        .filter(tab => tab.id === currentActive.id || tab.id !== initialId)
+        .map(tab => tab.id === currentActive.id ? nextTab : tab);
+      this.setWorkbenchState({ ...this.workbench, open: true, tabs: replaced, activeTabId: initialId });
+    } else {
+      this.setWorkbenchState(upsertWorkbenchTab(this.workbench, nextTab));
+    }
     this.root.querySelector<HTMLElement>('[data-session-file]:not([hidden])')?.focus({ preventScroll: true });
-    let result: WorktreeFile | undefined; let error: string | undefined;
+
+    let result: WorktreeFile | undefined;
+    let error: string | undefined;
     try { result = await this.client.sessionFile(item.stage.id, item.stage.attempts, ref.path); }
     catch (failure) { error = (failure as Error).message; }
-    if (request !== this.fileRequest || !this.file || this.current?.workItem.id !== item.workItem.id) return;
-    this.file = { ...this.file, ...(result ? { result } : {}), ...(error ? { error } : {}) };
-    this.renderFile();
+    if (request !== this.fileRequest || this.current?.workItem.id !== item.workItem.id) return;
+
+    const existing = this.workbench.tabs.find(tab => tab.kind === 'file' && tab.id === initialId) as WorkbenchFileTab | undefined;
+    if (!existing) return;
+    const resolvedId = result ? fileTabId(result.path) : initialId;
+    const finished: WorkbenchFileTab = {
+      ...existing,
+      id: resolvedId,
+      loading: false,
+      ...(result ? { result } : {}),
+      ...(error ? { error } : {}),
+    };
+    const nextTabs = this.workbench.tabs
+      .filter(tab => tab.id === initialId || tab.id !== resolvedId)
+      .map(tab => tab.id === initialId ? finished : tab);
+    const nextActiveId = this.workbench.activeTabId === initialId ? resolvedId : this.workbench.activeTabId;
+    this.setWorkbenchState({ ...this.workbench, tabs: nextTabs, activeTabId: nextActiveId });
     this.root.querySelector<HTMLElement>('[data-session-file] .is-target')?.scrollIntoView?.({ block: 'center' });
   }
 
   private renderFile(): void {
     const target = this.root.querySelector<HTMLElement>('[data-session-file]');
-    const state = this.file;
+    const active = activeWorkbenchTab(this.workbench);
+    const state = active?.kind === 'file' ? active : this.file;
     if (!target || !state || state.workItemId !== this.current?.workItem.id) return;
     target.hidden = false;
+
+    if (!target.querySelector('[data-wb-file-chrome]')) {
+      target.innerHTML = `<div class="wb-file-chrome" data-wb-file-chrome></div><div class="session-file-body" data-wb-file-body><div class="wb-file-static" data-wb-file-static></div><div class="wb-editor-host" data-wb-editor-host hidden></div><div class="wb-quote-bar" data-wb-quote-bar hidden></div><div class="wb-undo-capsule" data-wb-undo-capsule hidden><button type="button" class="wb-capsule-btn" data-wb-undo aria-label="撤销" title="撤销（⌘Z）">${WB_ICONS.undo}</button><button type="button" class="wb-capsule-btn" data-wb-redo aria-label="重做" title="重做（⇧⌘Z）">${WB_ICONS.redo}</button></div></div>`;
+    }
+    const chromeEl = target.querySelector<HTMLElement>('[data-wb-file-chrome]')!;
+    const staticEl = target.querySelector<HTMLElement>('[data-wb-file-static]')!;
+    const hostEl = target.querySelector<HTMLElement>('[data-wb-editor-host]')!;
+
     const { result, ref } = state;
     const directory = result?.kind === 'directory';
     const crumbs = result ? pathCrumbs(result.path) : [];
@@ -4769,59 +6041,252 @@ export class CockpitApp {
       ? `<nav class="session-file-crumbs" aria-label="路径"><button class="btn-ghost" type="button" data-file-open-path=".">worktree</button>${crumbs.map((crumb, index) => `<span aria-hidden="true">/</span>${index < crumbs.length - 1 ? `<button class="btn-ghost" type="button" data-file-open-path="${esc(crumb.path)}">${esc(crumb.name)}</button>` : `<strong>${esc(crumb.name)}${directory ? '/' : ''}</strong>`}`).join('')}</nav>`
       : `<strong><code>${esc(ref.path)}</code></strong>`;
     const unloaded = Boolean(this.current && isWorktreeUnloaded(this.current));
-    const native = this.opener.canOpenPaths && this.current?.session.worktree && !unloaded && result
-      ? `<button class="btn-line" type="button" data-file-native="reveal">在 Finder 中显示</button>${directory ? '' : '<button class="btn-line" type="button" data-file-native="open">用默认应用打开</button>'}` : '';
+    const isGitRepo = this.current?.session.workspace?.isGitRepo !== false;
     const markdown = result?.kind === 'text' && /\.(md|markdown|mdx)$/i.test(result.path);
-    const toggle = markdown ? `<button class="btn-line" type="button" data-file-rendered="${state.rendered ? 'false' : 'true'}">${state.rendered ? '看源码' : '看排版'}</button>` : '';
+    const useEditor = Boolean(!state.error && result && result.kind === 'text' && !(markdown && state.rendered));
+    const canOpenNative = Boolean(this.opener.canOpenPaths && this.current?.session.worktree && !unloaded && result);
+    const { editable, readOnlyReason } = this.canEditFileTab(state);
+
+    const toggleMd = markdown
+      ? `<button class="btn-line wb-tool-btn" type="button" data-file-rendered="${state.rendered ? 'false' : 'true'}">${state.rendered ? '看源码' : '看排版'}</button>`
+      : '';
+    const saveControls = useEditor && editable
+      ? `<button class="btn-line wb-tool-btn${state.dirty ? ' is-primary' : ''}" type="button" data-wb-save title="保存（⌘S）"${state.dirty && !state.saving ? '' : ' disabled'}>${state.saving ? '保存中…' : '保存'}</button><button class="wb-autosave-toggle${this.wbAutoSave ? ' is-active' : ''}" type="button" data-wb-toggle-autosave aria-pressed="${this.wbAutoSave ? 'true' : 'false'}" title="${this.wbAutoSave ? '已开启 800ms 自动防抖保存' : '当前为手动 ⌘S 保存，点击开启自动保存'}">自动保存</button>`
+      : '';
+    const diffActive = state.diffMode !== 'none';
+    const diffToggle = useEditor && isGitRepo && !state.conflict
+      ? `<button class="btn-line wb-tool-btn${diffActive ? ' is-active' : ''}" type="button" data-wb-toggle-diff aria-pressed="${diffActive ? 'true' : 'false'}"${state.diffLoading ? ' disabled' : ''}>${WB_ICONS.diff}<span>${state.diffLoading ? '读取更改…' : '显示更改'}</span></button>`
+      : '';
+    const diffModeSeg = useEditor && diffActive && !state.conflict
+      ? `<span class="wb-diff-seg" role="group" aria-label="对比布局"><button type="button" class="wb-seg-btn${state.diffMode === 'unified' ? ' is-active' : ''}" data-wb-diff-mode="unified" aria-pressed="${state.diffMode === 'unified' ? 'true' : 'false'}">内联</button><button type="button" class="wb-seg-btn${state.diffMode === 'split' ? ' is-active' : ''}" data-wb-diff-mode="split" aria-pressed="${state.diffMode === 'split' ? 'true' : 'false'}">分栏</button></span>`
+      : '';
+    const findBtn = useEditor
+      ? `<button class="wb-icon-btn" type="button" data-wb-find aria-label="在文件中查找" title="在文件中查找（⌘F）">${WB_ICONS.search}</button>`
+      : '';
+    const openMenu = canOpenNative
+      ? `<span class="wb-open-anchor"><button class="btn-line wb-tool-btn wb-open-trigger${this.wbOpenMenuOpen ? ' is-open' : ''}" type="button" data-wb-open-menu-toggle aria-expanded="${this.wbOpenMenuOpen ? 'true' : 'false'}" aria-haspopup="menu">打开 ${WB_ICONS.chevronDown}</button><div class="wb-open-menu" data-wb-open-menu role="menu"${this.wbOpenMenuOpen ? '' : ' hidden'}><button class="wb-open-menu-item" type="button" role="menuitem" data-file-native="reveal" data-wb-open-app="finder">在 Finder 中显示</button>${directory ? '' : '<button class="wb-open-menu-item" type="button" role="menuitem" data-file-native="open" data-wb-open-app="default">用默认应用打开</button>'}${this.availableExternalApps.includes('vscode') ? '<button class="wb-open-menu-item" type="button" role="menuitem" data-wb-open-app="vscode">在 VS Code 中打开</button>' : ''}${this.availableExternalApps.includes('cursor') ? '<button class="wb-open-menu-item" type="button" role="menuitem" data-wb-open-app="cursor">在 Cursor 中打开</button>' : ''}</div></span>`
+      : '';
+    const closeBtn = `<button class="wb-icon-btn" type="button" data-file-close aria-label="关闭文件" title="关闭当前标签页">${WB_ICONS.close}</button>`;
+
     const lines = ref.line ? `第 ${ref.line}${ref.endLine ? `–${ref.endLine}` : ''} 行` : '';
     const snapshotTag = unloaded ? '来自已释放工作区的只读快照' : '';
     const meta = result && result.kind !== 'directory' ? [fileSizeLabel(result.size), lines, result.kind === 'text' && result.truncated ? '文件较大，仅显示前 1 MB' : '', snapshotTag].filter(Boolean).join(' · ')
       : result?.kind === 'directory' ? [`${result.entries.length} 项${result.truncated ? '（只列出前 1000 项）' : ''}`, snapshotTag].filter(Boolean).join(' · ') : '';
+    const statusNote = [state.saveError, state.note, state.diffNote].filter(Boolean).join(' · ');
+
+    const readOnlyBanner = useEditor && !editable && readOnlyReason
+      ? `<div class="wb-status-bar is-readonly" data-wb-readonly-bar role="status"><span>${esc(readOnlyReason)}</span></div>`
+      : '';
+    const conflictBanner = useEditor && state.conflict
+      ? `<div class="wb-status-bar is-conflict" data-wb-conflict-bar role="alert"><span>文件已被 Agent 或外部更新，当前草稿尚未覆盖磁盘</span><span class="wb-status-bar-actions"><button type="button" class="btn-line wb-bar-btn" data-wb-conflict-diff>${state.conflictViewingDiff ? '隐藏差异' : '查看差异'}</button><button type="button" class="btn-line wb-bar-btn" data-wb-conflict-reload>加载最新</button><button type="button" class="btn-ink wb-bar-btn" data-wb-conflict-overwrite${state.saving || !editable ? ' disabled' : ''}>覆盖保存</button></span></div>`
+      : '';
+    const externalBanner = useEditor && !state.conflict && state.externalUpdatePending
+      ? `<div class="wb-status-bar is-external" data-wb-external-bar role="status"><span>Agent 已更新磁盘上的此文件（保留了你的本地草稿）</span><span class="wb-status-bar-actions"><button type="button" class="btn-line wb-bar-btn" data-wb-reload-external>加载最新</button></span></div>`
+      : '';
+
+    const chromeKey = JSON.stringify([
+      state.id, result?.path ?? ref.path, result?.kind ?? '',
+      result?.kind === 'directory' ? result.entries.length : result?.size ?? 0,
+      result?.kind === 'text' ? Boolean(result.truncated) : false,
+      ref.line ?? 0, ref.endLine ?? 0,
+      state.rendered, state.diffMode, Boolean(state.diffLoading),
+      Boolean(state.dirty), Boolean(state.saving), this.wbAutoSave,
+      editable, readOnlyReason ?? '',
+      Boolean(state.conflict), Boolean(state.conflictViewingDiff), Boolean(state.externalUpdatePending),
+      state.saveError ?? '', state.note ?? '', state.diffNote ?? '',
+      canOpenNative, this.wbOpenMenuOpen, this.availableExternalApps, unloaded, isGitRepo,
+    ]);
+    if (chromeEl.dataset.chromeKey !== chromeKey) {
+      chromeEl.dataset.chromeKey = chromeKey;
+      chromeEl.innerHTML = `<div class="wb-crumb-row">${title}<span class="wb-crumb-right">${meta ? `<span class="wb-crumb-meta n">${esc(meta)}</span>` : ''}${closeBtn}</span></div><div class="wb-file-toolbar"><span class="session-file-actions">${toggleMd}${saveControls}${diffToggle}${diffModeSeg}<span class="wb-actions-spacer"></span>${findBtn}${openMenu}</span></div>${statusNote ? `<p class="setup-note wb-meta-line" role="status">${esc(statusNote)}</p>` : ''}${readOnlyBanner}${conflictBanner}${externalBanner}`;
+    }
+
+    if (useEditor && result?.kind === 'text') {
+      staticEl.hidden = true;
+      if (staticEl.innerHTML) { staticEl.innerHTML = ''; delete staticEl.dataset.staticKey; }
+      hostEl.hidden = false;
+      const dark = this.isDarkTheme();
+      const hostKey = `${state.workItemId}:${state.stageId}:${state.attempt}:${state.id}:${result.path}`;
+      const docToShow = state.draftContent ?? result.content;
+      const showingConflictDiff = Boolean(state.conflict && state.conflictViewingDiff);
+      const effectiveDiffMode: WorkbenchDiffViewMode = showingConflictDiff ? 'split' : state.diffMode;
+      const effectiveOriginal = showingConflictDiff
+        ? state.conflict!.currentContent
+        : (state.diffMode !== 'none' ? state.originalContent : undefined);
+      const mountOptions = {
+        doc: docToShow,
+        path: result.path,
+        readOnly: !editable,
+        lineWrap: true,
+        targetLine: ref.line,
+        targetEndLine: ref.endLine,
+        flashLines: state.flashChangedLines,
+        originalDoc: effectiveOriginal,
+        diffMode: effectiveDiffMode,
+        dark,
+        onChange: (nextDoc: string, metaInfo: { canUndo: boolean; canRedo: boolean }) => this.onFileEditorChange(state.id, nextDoc, metaInfo),
+        onSave: () => { void this.saveFileTab(state.id); },
+        onSelectLines: (range: WorkbenchLineRange | null) => this.onFileEditorSelectLines(state.id, range),
+      };
+      const editorRenderKey = JSON.stringify([
+        hostKey,
+        editable,
+        ref.line ?? 0,
+        ref.endLine ?? 0,
+        effectiveDiffMode,
+        effectiveOriginal?.length ?? -1,
+        (state.flashChangedLines ?? []).join(','),
+        dark,
+      ]);
+      if (this.editorHost && this.editorHostKey === hostKey) {
+        const docDiverged = this.editorHost.getDoc() !== docToShow;
+        if (docDiverged || hostEl.dataset.editorRenderKey !== editorRenderKey) {
+          hostEl.dataset.editorRenderKey = editorRenderKey;
+          this.editorHost.update(mountOptions);
+        }
+      } else {
+        this.destroyEditorHost();
+        this.editorHostKey = hostKey;
+        hostEl.dataset.editorRenderKey = editorRenderKey;
+        this.editorHost = this.editorHostFactory.create(hostEl, mountOptions);
+      }
+      this.syncFileEditorOverlay(state);
+      return;
+    }
+
+    this.destroyEditorHost();
+    hostEl.hidden = true;
+    delete hostEl.dataset.editorRenderKey;
+    staticEl.hidden = false;
+    this.syncFileEditorOverlay(state);
+
     let body: string;
-    if (state.error) body = `<p class="setup-note">${esc(state.error)}</p>`;
-    else if (!result) body = '<p class="setup-note">正在读取…</p>';
+    if (state.error) body = `<p class="setup-note wb-static-note">${esc(state.error)}</p>`;
+    else if (!result) body = '<p class="setup-note wb-static-note">正在读取…</p>';
     else if (result.kind === 'directory') {
       const parent = result.path === '.' ? '' : `<li><button class="btn-ghost" type="button" data-file-open-path="${esc(resolveRelativePath(result.path, '..'))}"><code>..</code></button></li>`;
       body = `<ul class="session-file-entries">${parent}${result.entries.map(entry => `<li><button class="btn-ghost" type="button" data-file-open-path="${esc(resolveRelativePath(result.path, entry.name))}"${entry.type === 'other' ? ' disabled' : ''}><code>${esc(entry.name)}${entry.type === 'directory' ? '/' : ''}</code>${entry.size !== undefined ? `<span>${fileSizeLabel(entry.size)}</span>` : ''}</button></li>`).join('') || '<li class="setup-note">空目录</li>'}</ul>`;
     } else if (result.kind === 'image') {
       body = `<div class="session-file-image-view"><button class="btn-ghost" type="button" data-file-image-zoom="${esc(result.path)}" aria-label="放大查看"><img data-file-image="${esc(result.path)}" alt="${esc(result.path)}"></button></div>`;
     } else if (result.kind === 'binary') {
-      body = `<p class="setup-note">二进制文件，偃师里不能预览${native ? '；可在 Finder 中显示或用默认应用打开' : ''}。</p>`;
-    } else if (markdown && state.rendered) {
-      body = `<div class="session-markdown session-file-markdown">${sessionMarkdown(result.content, result.path.includes('/') ? result.path.slice(0, result.path.lastIndexOf('/')) : '.')}</div>`;
+      body = `<p class="setup-note wb-static-note">二进制文件，偃师里不能预览${canOpenNative ? '；可在 Finder 中显示或用默认应用打开' : ''}。</p>`;
     } else {
-      const from = ref.line ?? 0; const to = ref.endLine ?? from;
-      const rows = result.content.replace(/\n$/, '').split('\n');
-      body = `<pre class="session-file-text" tabindex="0" aria-label="文件内容"><code>${rows.map((row, index) => `<span class="session-file-line${index + 1 >= from && index + 1 <= to ? ' is-target' : ''}" data-line="${index + 1}">${esc(row) || ' '}</span>`).join('')}</code></pre>`;
+      body = `<div class="session-markdown session-file-markdown">${sessionMarkdown(result.content, result.path.includes('/') ? result.path.slice(0, result.path.lastIndexOf('/')) : '.')}</div>`;
     }
-    target.innerHTML = `<div class="session-diff-head">${title}<span class="session-file-actions">${toggle}${native}<button class="btn-line" type="button" data-file-close>关闭</button></span></div>${meta ? `<p class="setup-note">${esc(meta)}</p>` : ''}${state.note ? `<p class="setup-note" role="status">${esc(state.note)}</p>` : ''}<div class="session-file-body">${body}</div>`;
-    this.hydrateFileImages(target);
+
+    const staticKey = JSON.stringify([state.id, state.error ?? '', result?.kind ?? 'loading', result?.path ?? ref.path, state.rendered, result?.kind === 'directory' ? result.entries.length : result?.kind === 'text' ? result.content.length : 0, canOpenNative]);
+    if (staticEl.dataset.staticKey !== staticKey) {
+      staticEl.dataset.staticKey = staticKey;
+      staticEl.innerHTML = body;
+    }
+    this.hydrateFileImages(staticEl);
   }
 
-  /** 关闭文件查看框；原来就没开时返回 false（Esc 再去关改动视图） */
+  /** 关闭当前激活的文件 Tab；当前不是文件 Tab 时返回 false（Esc 再去关改动视图） */
   private closeFile(): boolean {
-    this.fileRequest++;
-    const drawer = this.root.querySelector<HTMLElement>('[data-session-file]');
-    this.file = undefined;
-    if (!drawer || drawer.hidden) return false;
-    drawer.hidden = true; drawer.innerHTML = '';
-    if (this.fileTrigger?.isConnected) this.fileTrigger.focus();
+    const active = activeWorkbenchTab(this.workbench);
+    if (active?.kind !== 'file') {
+      this.file = undefined;
+      return false;
+    }
+    if (isFileTabDirty(active)) {
+      this.openWorkbenchUnsavedConfirm('close-tab', [active], active.id);
+      return true;
+    }
+    this.forceCloseTab(active.id);
     return true;
   }
 
-  /** 在 Finder 中显示，或用默认应用打开（可能会被执行的文件由 Rust 改成在 Finder 中显示） */
-  private async openFileNatively(reveal: boolean): Promise<void> {
-    const state = this.file; const worktree = this.current?.session.worktree;
-    if (!state?.result || !worktree) return;
+  private async toggleFileDiffMode(): Promise<void> {
+    const item = this.current;
+    const active = activeWorkbenchTab(this.workbench);
+    if (!item || active?.kind !== 'file' || active.result?.kind !== 'text') return;
+    if (active.diffMode !== 'none') {
+      this.updateActiveFileTab(tab => ({ ...tab, diffMode: 'none', diffNote: undefined }));
+      return;
+    }
+    if (active.originalContent !== undefined) {
+      this.updateActiveFileTab(tab => ({ ...tab, diffMode: 'unified', diffNote: undefined }));
+      return;
+    }
+    const request = ++this.fileDiffRequest;
+    const targetPath = active.result.path;
+    const targetContent = active.result.content;
+    const tabId = active.id;
+    this.updateActiveFileTab(tab => ({ ...tab, diffLoading: true, diffNote: undefined }));
+    try {
+      const response = await this.client.sessionDiffs(item.stage.id, item.stage.attempts, undefined, targetPath);
+      if (request !== this.fileDiffRequest || this.current?.workItem.id !== item.workItem.id) return;
+      const cur = response.current;
+      const matched = cur && cur.selectedFile === targetPath && cur.files.some(f => f.path === targetPath);
+      const original = matched ? reconstructOriginalFromPatch(targetContent, cur.patch) : undefined;
+      this.workbench = {
+        ...this.workbench,
+        tabs: this.workbench.tabs.map(tab => {
+          if (tab.kind !== 'file' || tab.id !== tabId) return tab;
+          if (original !== undefined) {
+            return { ...tab, diffLoading: false, diffMode: 'unified', originalContent: original, diffPatch: cur!.patch, diffNote: undefined };
+          }
+          const diffNote = matched
+            ? '该文件改动较大或基线已变化，请切到「改动」视图查看完整 diff。'
+            : (response.reason ?? '该文件相对本会话起点暂无改动。');
+          return { ...tab, diffLoading: false, diffMode: 'none', diffNote };
+        }),
+      };
+      this.renderWorkbench();
+    } catch (error) {
+      if (request !== this.fileDiffRequest || this.current?.workItem.id !== item.workItem.id) return;
+      this.workbench = {
+        ...this.workbench,
+        tabs: this.workbench.tabs.map(tab => tab.kind === 'file' && tab.id === tabId
+          ? { ...tab, diffLoading: false, diffMode: 'none', diffNote: `读取改动失败：${(error as Error).message}` }
+          : tab),
+      };
+      this.renderWorkbench();
+    }
+  }
+
+  private setFileDiffMode(mode: WorkbenchDiffViewMode): void {
+    const active = activeWorkbenchTab(this.workbench);
+    if (active?.kind !== 'file' || active.originalContent === undefined) return;
+    this.updateActiveFileTab(tab => ({ ...tab, diffMode: mode }));
+  }
+
+  /** 在 Finder 中显示，或用默认应用 / VS Code / Cursor 打开（可执行文件由 Rust 降级为在 Finder 中显示） */
+  private async openFileWithApp(app: ExternalFileApp): Promise<void> {
+    const active = activeWorkbenchTab(this.workbench);
+    const worktree = this.current?.session.worktree;
+    this.wbOpenMenuOpen = false;
+    if (active?.kind !== 'file' || !active.result || !worktree) {
+      this.renderFile();
+      return;
+    }
+    const tabId = active.id;
+    const targetPath = active.result.path;
     let note: string;
     try {
-      const outcome = await this.opener.path(worktree, state.result.path, reveal);
-      note = outcome === 'revealed' && !reveal ? '这个文件可能会被执行，已改为在 Finder 中显示。' : '';
-    } catch (error) { note = `打开失败：${(error as Error).message ?? error}`; }
-    if (this.file !== state) return;
-    this.file = { ...state, ...(note ? { note } : {}) };
-    if (!note) delete this.file.note;
-    this.renderFile();
+      const outcome = (app === 'finder' || app === 'default')
+        ? await this.opener.path(worktree, targetPath, app === 'finder')
+        : this.opener.openWithApp
+          ? await this.opener.openWithApp(worktree, targetPath, app)
+          : await this.opener.path(worktree, targetPath, false);
+      note = outcome === 'revealed' && app !== 'finder' ? '这个文件可能会被执行，已改为在 Finder 中显示。' : '';
+    } catch (error) {
+      note = `打开失败：${(error as Error).message ?? error}`;
+    }
+    const currentTab = this.workbench.tabs.find(tab => tab.kind === 'file' && tab.id === tabId);
+    if (!currentTab) return;
+    this.workbench = {
+      ...this.workbench,
+      tabs: this.workbench.tabs.map(tab => {
+        if (tab.kind !== 'file' || tab.id !== tabId) return tab;
+        const next: WorkbenchFileTab = { ...tab };
+        if (note) next.note = note;
+        else delete next.note;
+        return next;
+      }),
+    };
+    this.renderWorkbench();
   }
 
   /** worktree 里一张图片的 blob: 预览地址 */
@@ -5761,6 +7226,16 @@ export class CockpitApp {
           this.online,
           this.busy,
         ]);
+      case 'workbench-unsaved':
+        return JSON.stringify([
+          dlg.kind,
+          dlg.action,
+          dlg.tabId ?? '',
+          dlg.files,
+          Boolean(dlg.saving),
+          dlg.error ?? '',
+          this.online,
+        ]);
     }
   }
 
@@ -5826,7 +7301,23 @@ export class CockpitApp {
     this.confirmDialogKey = key;
     dialog.classList.toggle('is-wide', this.confirmDialog.kind === 'project-cleanup');
 
-    if (this.confirmDialog.kind === 'archive-running') {
+    if (this.confirmDialog.kind === 'workbench-unsaved') {
+      const { files, saving } = this.confirmDialog;
+      const listHtml = files.length
+        ? `<ul class="cockpit-conflict-files">${files.map(file => `<li><code>${esc(file)}</code></li>`).join('')}</ul>`
+        : '';
+      const btnDisabled = saving ? ' disabled' : '';
+      dialog.innerHTML = `<div class="cockpit-confirm-card" data-wb-unsaved-dialog>
+        <h2>有尚未保存的文件修改</h2>
+        <p class="cockpit-confirm-desc">关闭前是否保存以下文件的修改？</p>
+        ${listHtml}
+        <div class="cockpit-confirm-actions">
+          <button type="button" class="btn-line" data-confirm-cancel${btnDisabled}>取消</button>
+          <button type="button" class="btn-line" data-wb-unsaved-discard${btnDisabled}>放弃更改</button>
+          <button type="button" class="btn-ink" data-wb-unsaved-save${!this.online || saving ? ' disabled' : ''}>${saving ? '保存中…' : '保存并关闭'}</button>
+        </div>
+      </div>`;
+    } else if (this.confirmDialog.kind === 'archive-running') {
       const { item } = this.confirmDialog;
       const archiveDesc = effectiveSessionWorkspaceMode(item) === 'worktree'
         ? '该会话正在运行，归档将停止当前执行进程，并自动保存改动快照后释放 Worktree 目录；完整对话与改动随时可查，取消归档可恢复继续。'

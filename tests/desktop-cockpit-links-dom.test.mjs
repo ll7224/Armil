@@ -14,7 +14,7 @@ test('cockpit replies open web links in the system browser and worktree files, f
   const at = '2026-11-24T00:00:00Z';
   const conclusion = [
     '看 [文档](https://example.com/doc) 与 https://example.com/x。然后',
-    '改了 `src/a.ts:2` 和 [说明](docs/guide.md)，标识符 `item.workItem` 不是文件。',
+    '改了 `src/a.ts:2`、[说明](docs/guide.md) 与 [绝对文件](file:///wt/src/a.ts#L2-L3)，标识符 `item.workItem` 不是文件。',
     '![截图](shot.png) ![远程](https://img.example.com/p.png)',
     '[坏链接](javascript:alert(1)) <img src=x onerror="alert(1)">',
   ].join('\n\n');
@@ -62,12 +62,20 @@ test('cockpit replies open web links in the system browser and worktree files, f
   assert.deepEqual([...answer.querySelectorAll('a[data-link-kind="web"]')].map(link => link.getAttribute('href')), ['https://example.com/doc', 'https://example.com/x', 'https://img.example.com/p.png']);
   assert.match(answer.textContent, /https:\/\/example\.com\/x。然后/);
   assert.equal(answer.querySelector('a[href="https://example.com/x"]').textContent, 'https://example.com/x');
-  assert.deepEqual([...answer.querySelectorAll('a.session-file-link')].map(link => [link.dataset.filePath, link.dataset.fileLine]), [['src/a.ts', '2'], ['docs/guide.md', undefined], ['shot.png', undefined]]);
+  assert.deepEqual(
+    [...answer.querySelectorAll('a.session-file-link')].map(link => [link.dataset.filePath, link.dataset.fileLine, link.dataset.fileEnd]),
+    [['src/a.ts', '2', undefined], ['docs/guide.md', undefined, undefined], ['/wt/src/a.ts', '2', '3'], ['shot.png', undefined, undefined]],
+  );
+  const absFileLink = answer.querySelector('a[data-file-path="/wt/src/a.ts"]');
+  assert.ok(absFileLink.querySelector('.session-file-link-icon'), 'file:// links keep file icon and clickability');
+  assert.equal(absFileLink.dataset.linkKind, 'file');
   assert.equal(answer.querySelectorAll('img').length, 1, 'raw HTML <img> in a reply is not rendered');
   assert.equal([...answer.querySelectorAll('code')].find(code => code.textContent === 'item.workItem').closest('a'), null);
   assert.match(answer.querySelector('.session-remote-image').textContent, /图片：远程/);
   assert.equal(answer.querySelector('img[src="x"]'), null); assert.equal(answer.innerHTML.includes('onerror'), false);
-  assert.equal([...answer.querySelectorAll('a')].find(link => link.textContent === '坏链接').hasAttribute('href'), false);
+  const badLink = [...answer.querySelectorAll('a')].find(link => link.textContent === '坏链接');
+  assert.equal(badLink.hasAttribute('href'), false);
+  assert.equal(badLink.dataset.linkKind, undefined);
   await until(() => answer.querySelector('img[data-file-image="shot.png"]')?.getAttribute('src')?.startsWith('blob:'));
   assert.deepEqual(fileRequests.shift(), ['raw', 'shot.png']);
 
@@ -77,8 +85,16 @@ test('cockpit replies open web links in the system browser and worktree files, f
   await until(() => opened.length === 2);
   assert.deepEqual(opened.splice(0), [['url', 'https://example.com/doc'], ['url', 'https://docs.example.com/x']]);
 
-  // 文件链接：打开查看框并标出行号；面包屑进入目录；Esc 关闭
+  // 文件链接：file:// 绝对链接同样打开查看框并定位到起止行号
   const drawer = root.querySelector('[data-session-file]');
+  click(answer.querySelector('a[data-file-path="/wt/src/a.ts"]'));
+  await until(() => !drawer.hidden && drawer.querySelector('.session-file-text'));
+  assert.deepEqual(fileRequests.shift(), ['file', '/wt/src/a.ts']);
+  assert.match(drawer.textContent, /第 2–3 行/);
+  document.dispatchEvent(new dom.window.KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
+  assert.equal(drawer.hidden, true);
+
+  // 相对路径行内代码文件链接：打开查看框并标出行号；面包屑进入目录；Esc 关闭
   click(answer.querySelector('a[data-file-path="src/a.ts"]'));
   await until(() => !drawer.hidden && drawer.querySelector('.session-file-text'));
   assert.deepEqual(fileRequests.shift(), ['file', 'src/a.ts']);

@@ -9,7 +9,7 @@ import { randomUUID } from 'node:crypto';
 import { existsSync, readFileSync } from 'node:fs';
 import { createServer, type IncomingMessage, type RequestListener, type Server, type ServerResponse } from 'node:http';
 import { createServer as createHttpsServer } from 'node:https';
-import { buildOpenApiDocument, CockpitProjectsAddSchema, CockpitProjectsAddResponseSchema, CockpitProjectInspectSchema, CockpitProjectInspectResultSchema, CockpitProjectPatchSchema, CockpitProjectPatchResponseSchema, CockpitProjectsOrderSchema, CockpitProjectsOrderResponseSchema, CockpitProjectRemoveSchema, CockpitProjectRemoveResponseSchema, RepositoryCheckSchema, ProjectInspectionSchema, ProjectSuggestionsDecisionSchema, ProjectPlanDecisionSchema, DiscussionPostSchema, WorkItemControlSchema, WorkItemInstructionInputSchema, WorkItemInstructionDecisionSchema, WorkItemInstructionSchema, WorkItemRelationInputSchema, WorkItemRelationSchema, WorkItemRelationDecisionSchema, WorkItemRelationRemoveSchema, CandidateDecisionSchema, ClarificationAnswerSchema, EscalationDecisionSchema, GateDecisionSchema, NewWorkItemSchema, ThresholdConfirmSchema, MachineSettingsSchema, WorkItemArchiveSchema, SessionArchiveSchema, SessionDeletePreviewSchema, SessionDeleteSchema, SessionWorktreeUnloadResultSchema, SessionWorktreeRehydrateResultSchema, SessionWorktreePinSchema, SessionWorktreePinResultSchema, SessionWorktreeApplyResultSchema, SessionWorktreeBranchSchema, SessionWorktreeBranchResultSchema, SessionWorktreeDiscardSnapshotResultSchema, WorktreeSettingsPatchSchema, WorktreeSettingsSchema, WorktreeInventoryResponseSchema, WorktreeCleanupRequestSchema, WorktreeCleanupResultSchema, PolicySetSchema, StageInputSchema, StageCommandSchema, StageApprovalDecisionSchema, PermissionModeSchema, SessionModelChangeSchema, SessionEffortChangeSchema, CockpitEngineRefreshSchema, CockpitSkillsRefreshSchema, CockpitSkillToggleSchema, InterventionSummarySchema, InterventionCorrectionSchema, SessionEscapeSchema, SessionHandoffSchema, SessionSwitchSchema, SessionForkSummarySchema, SessionHistoryPageSchema } from './api-contract.js';
+import { buildOpenApiDocument, CockpitProjectsAddSchema, CockpitProjectsAddResponseSchema, CockpitProjectInspectSchema, CockpitProjectInspectResultSchema, CockpitProjectPatchSchema, CockpitProjectPatchResponseSchema, CockpitProjectsOrderSchema, CockpitProjectsOrderResponseSchema, CockpitProjectRemoveSchema, CockpitProjectRemoveResponseSchema, RepositoryCheckSchema, ProjectInspectionSchema, ProjectSuggestionsDecisionSchema, ProjectPlanDecisionSchema, DiscussionPostSchema, WorkItemControlSchema, WorkItemInstructionInputSchema, WorkItemInstructionDecisionSchema, WorkItemInstructionSchema, WorkItemRelationInputSchema, WorkItemRelationSchema, WorkItemRelationDecisionSchema, WorkItemRelationRemoveSchema, CandidateDecisionSchema, ClarificationAnswerSchema, EscalationDecisionSchema, GateDecisionSchema, NewWorkItemSchema, ThresholdConfirmSchema, MachineSettingsSchema, WorkItemArchiveSchema, SessionArchiveSchema, SessionDeletePreviewSchema, SessionDeleteSchema, SessionWorktreeUnloadResultSchema, SessionWorktreeRehydrateResultSchema, SessionWorktreePinSchema, SessionWorktreePinResultSchema, SessionWorktreeApplyResultSchema, SessionWorktreeBranchSchema, SessionWorktreeBranchResultSchema, SessionWorktreeDiscardSnapshotResultSchema, WorktreeSettingsPatchSchema, WorktreeSettingsSchema, WorktreeInventoryResponseSchema, WorktreeCleanupRequestSchema, WorktreeCleanupResultSchema, WorktreeFileWriteSchema, PolicySetSchema, StageInputSchema, StageCommandSchema, StageApprovalDecisionSchema, PermissionModeSchema, SessionModelChangeSchema, SessionEffortChangeSchema, CockpitEngineRefreshSchema, CockpitSkillsRefreshSchema, CockpitSkillToggleSchema, InterventionSummarySchema, InterventionCorrectionSchema, SessionEscapeSchema, SessionHandoffSchema, SessionSwitchSchema, SessionForkSummarySchema, SessionHistoryPageSchema } from './api-contract.js';
 import { isBlockedStage, WorkItemControlError } from './work-item-control.js';
 import { diffStreamRound, roundBaseline, type StreamRoundBaseline } from './session-stream.js';
 import type { TaskScheduler } from './scheduler.js';
@@ -27,7 +27,7 @@ import { POLICY_CATALOG, PolicyError, type PolicyEngine } from './policies.js';
 import { parseActivity, TAKEOVER_UNAVAILABLE } from './activity.js';
 import type { LocalEscapeMode, LocalStageExecutor } from './local-executor.js';
 import { resolveWorktreeSettings, validateLocalProjectPath, writeWorktreePrefs, type WorktreePolicySettings } from './local-worktrees.js';
-import { WorktreeFileError } from './session-files.js';
+import { MAX_TEXT_BYTES, WorktreeFileError } from './session-files.js';
 import type { AgentConfig } from './config.js';
 import type { ApprovalView } from './live-input.js';
 import type { AgentEngine } from './config.js';
@@ -283,12 +283,15 @@ function resolveAttachments(store: AttachmentStore | undefined, ids: readonly st
   catch (error) { if (error instanceof AttachmentError) throw new HttpError(error.status, error.message); throw error; }
 }
 
-async function readJson(req: IncomingMessage): Promise<unknown> {
+/** 在线编辑写回请求体上限（允许最多 1 MB 文本 + JSON 包装与转义开销） */
+const MAX_FILE_WRITE_BODY_BYTES = MAX_TEXT_BYTES + 256 * 1024;
+
+async function readJson(req: IncomingMessage, maxBytes = MAX_BODY_BYTES): Promise<unknown> {
   const chunks: Buffer[] = [];
   let size = 0;
   for await (const chunk of req) {
     size += (chunk as Buffer).length;
-    if (size > MAX_BODY_BYTES) throw new HttpError(413, '请求体过大');
+    if (size > maxBytes) throw new HttpError(413, '请求体过大');
     chunks.push(chunk as Buffer);
   }
   try {
@@ -2056,19 +2059,43 @@ export function createTaskCenterHandler(deps: TaskCenterApiDeps): RequestListene
       try { return send(res, 200, deps.cockpit.executor.diff(stage, round, url.searchParams.get('file') ?? undefined, project?.workspaceDir)); }
       catch (error) { throw new HttpError(409, (error as Error).message); }
     }
-    // 会话 worktree 的只读文件浏览：JSON 给文本 / 目录 / 类型，raw 只给图片的原始字节（偃师预览）
-    const sessionFiles = /^\/api\/v1\/stages\/([^/]+)\/files(\/raw)?$/.exec(path);
-    if (sessionFiles && method === 'GET') {
+    // 会话 worktree 的文件浏览 / 目录树 / 乐观锁写回：GET /files、GET /files/raw、GET /files/tree、PUT /files
+    const sessionFiles = /^\/api\/v1\/stages\/([^/]+)\/files(?:\/(raw|tree))?$/.exec(path);
+    if (sessionFiles && (method === 'GET' || (method === 'PUT' && !sessionFiles[2]))) {
       const stage = store.getStageTask(decodeURIComponent(sessionFiles[1]));
       if (!stage) throw new HttpError(404, '阶段不存在');
       const item = store.getWorkItem(stage.workItemId);
-      if (!deps.cockpit || item?.template !== 'session' || !isCockpitProjectIncludingHidden(item.projectId)) throw new HttpError(409, '仅本机驾驶舱会话支持浏览文件');
+      if (!deps.cockpit || item?.template !== 'session' || !isCockpitProjectIncludingHidden(item.projectId)) {
+        throw new HttpError(409, method === 'PUT' ? '仅本机驾驶舱会话支持编辑文件' : '仅本机驾驶舱会话支持浏览文件');
+      }
       if (String(stage.attempts) !== url.searchParams.get('attempt')) throw new HttpError(409, '执行尝试已变化，请刷新后操作');
+      const project = findAnyProject(item.projectId);
+      if (method === 'PUT') {
+        if (!getCockpitProjectSet().has(item.projectId)) throw new HttpError(409, '已移除项目的会话文件仅支持只读浏览');
+        const parsed = WorktreeFileWriteSchema.safeParse(await readJson(req, MAX_FILE_WRITE_BODY_BYTES));
+        if (!parsed.success) throw new HttpError(400, parsed.error.issues[0]?.message ?? '文件保存请求无效');
+        if (typeof deps.cockpit.executor.writeFile !== 'function') throw new HttpError(409, '当前执行器不支持在线保存文件');
+        try {
+          const result = deps.cockpit.executor.writeFile(stage, parsed.data, project?.workspaceDir, { archived: Boolean(item.archivedAt) });
+          if (result.ok) return send(res, 200, result);
+          return send(res, 409, { error: '文件已被 Agent 或外部程序修改，请对比最新内容后再保存', ...result });
+        } catch (error) { if (error instanceof WorktreeFileError) throw new HttpError(error.status, error.message); throw error; }
+      }
+      if (sessionFiles[2] === 'tree') {
+        if (typeof deps.cockpit.executor.fileTree !== 'function') throw new HttpError(409, '当前执行器不支持读取文件树');
+        const query = url.searchParams.get('query') ?? undefined;
+        const rawOnlyChanged = url.searchParams.get('onlyChanged');
+        const onlyChanged = rawOnlyChanged === '1' || rawOnlyChanged === 'true';
+        try {
+          return send(res, 200, deps.cockpit.executor.fileTree(stage, { ...(query ? { query } : {}), ...(onlyChanged ? { onlyChanged: true } : {}) }, project?.workspaceDir));
+        } catch (error) { if (error instanceof WorktreeFileError) throw new HttpError(error.status, error.message); throw error; }
+      }
       const requested = url.searchParams.get('path');
       if (requested === null) throw new HttpError(400, '缺少 path');
-      const project = findAnyProject(item.projectId);
       try {
-        if (!sessionFiles[2]) return send(res, 200, deps.cockpit.executor.file(stage, requested, project?.workspaceDir));
+        if (!sessionFiles[2]) {
+          return send(res, 200, deps.cockpit.executor.file(stage, requested, project?.workspaceDir, { archived: Boolean(item.archivedAt) }));
+        }
         const image = deps.cockpit.executor.fileImage(stage, requested, project?.workspaceDir);
         // 只按识别出的图片类型返回；SVG 放进 <img> 不会执行脚本，另加 CSP 防止被当成页面打开
         res.writeHead(200, { 'content-type': image.mediaType, 'content-length': image.bytes.length, 'x-content-type-options': 'nosniff',

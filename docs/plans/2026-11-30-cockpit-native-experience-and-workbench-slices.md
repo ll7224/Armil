@@ -2,7 +2,7 @@
 
 日期：2026-11-30
 
-状态：已定稿，Phase 1 `NX-01`～`NX-03` 已完成（NX-03 的「Codex 控制面复用」实测后决定不做，见 NX-03 一节）；Phase 2 `NX-04`、`NX-05` 已完成；下一步 Phase 3 `NX-06`。
+状态：已定稿，Phase 1 `NX-01`～`NX-03`、Phase 2 `NX-04`～`NX-05`（已合入 `release/1.0.0` 并部署）及 Phase 3 `NX-06` 已完成；下一步 Phase 3 `NX-07`（右侧可拖拽分屏工作台 + CodeMirror 6）。
 
 总设计：[2026-11-30-cockpit-native-experience-and-workbench-design.md](../superpowers/specs/2026-11-30-cockpit-native-experience-and-workbench-design.md)（下文「设计稿第 N 节」均指它）。
 
@@ -176,7 +176,12 @@ flowchart LR
 - `desktop/src-tauri/src/open_external.rs` & `desktop/src/native-open.ts`：白名单扩展外部应用打开（Finder / 默认应用 / VS Code / Cursor）。
 
 ### 验收标准
-- [ ] 覆盖越界路径、符号链接逃逸、`.git` 写入拒绝、运行中 409 只读、并发修改 409 冲突检测与原子写盘单测。
+- [x] 覆盖越界路径、符号链接逃逸、`.git` 写入拒绝、运行中 409 只读、并发修改 409 冲突检测与原子写盘单测（`tests/session-files.test.mjs`、`tests/cockpit-workbench-files-http.test.mjs`、`open_external.rs`）。
+
+### 实施记录（2026-12-01）
+- **文件读取与乐观锁写回**：`session-files.ts` 为文本返回补齐 `etag`（`size-mtimeMs-sha256前16位`）、`mtimeMs`、`writable` 与 `readOnlyReason`（`running / unloaded / archived / accepted / elsewhere / truncated / binary / git_internal`），卸载快照返回 `git-<sha16>` 只读标识；新增 `writeWorktreeFile()` 经 `resolveWorktreePath` 防越界/符号链接逃逸、原始+规范路径双重拦截 `.git` 元数据（403）、拒绝二进制/图片/NUL/超 1 MB、核对 `expectedEtag` 冲突返回最新内容不覆盖、以同目录 `O_EXCL` 临时文件 + 保留权限 `mode` + `rename` 原子写盘；`http.ts` 将 `PUT /api/v1/stages/:id/files` 的 JSON 上限放宽至 `MAX_TEXT_BYTES + 256 KB` 以支持保存大文本，并在运行中/待输入/已卸载/已归档/已验收/在别处/已移除项目时一律 `409` 拒绝，写盘成功后失效 `changeStatusCache` 并通知会话流。
+- **递归文件树与 Git 变更角标**：`readWorktreeTree()` / `readGitTreeRecursive()` 与 `GET /api/v1/stages/:id/files/tree` 默认忽略 `.git / node_modules / dist / build / target` 等构建目录，跳过越界软链，叠加相对基线的 `M / A / D / R / ?`（含已删除文件补入树中）、支持 `query` 与 `onlyChanged=1` 筛选及 `3000` 条目上限截断，并兼容已卸载快照树（`fromArchive: true`）。
+- **Tauri 白名单外部应用打开**：`desktop/src-tauri/src/open_external.rs` 新增严格白名单 `ExternalApp`（`finder / default / vscode / cursor`）、`open_worktree_path_with_app` 与只读 `available_external_apps` 命令（安装包/Bundle 即使指定编辑器也降级为 Finder `-R`），并扩展 `desktop/src/native-open.ts` 与 `desktop/src/api.ts`。
 
 ---
 
@@ -190,7 +195,12 @@ flowchart LR
 - `desktop/src/ui/cockpit.ts` & `desktop/src/cockpit.css`：彻底移除 `.session-diff` / `.session-file` 悬浮遮罩；落地右侧可拖拽分屏（宽屏三栏 / 中屏自动折叠侧栏 / 极窄屏抽屉兜底）、多 Tab、面包屑、`± 显示更改`（Unified/Split）、`🔍` 查找、`打开 ⌄` 下拉与 `⛶` 展开。
 
 ### 验收标准
-- [ ] 打开任意文件或 Diff 时不再遮盖对话流与输入框，可边读代码边在左侧发消息；大文件与软换行下滚动丝滑、行号精确；所有桌面端既有 DOM 测试回归通过。
+- [x] 打开任意文件或 Diff 时不再遮盖对话流与输入框，可边读代码边在左侧发消息；大文件与软换行下滚动丝滑、行号精确；所有桌面端既有 DOM 测试回归通过（`tests/desktop-cockpit-workbench-dom.test.mjs` + 64 项既有桌面/文件测试全绿）。
+
+### 实施记录（2026-12-01）
+- **纯状态层与基线还原**：新增 `desktop/src/workbench.ts`，封装多 Tab 生命周期（打开/激活/去重/12 上限/关闭）、分屏比例校验与 `localStorage` 持久化（默认 46%，28%～70%）、扩展名→语言映射以及 `reconstructOriginalFromPatch()`（从 unified diff patch 反向重建文件基线，供 `@codemirror/merge` 展示 `± 显示更改`，遇二进制或截断优雅回退）。
+- **CodeMirror 6 + `@codemirror/merge` 宿主**：`desktop/package.json` 引入 CM6 核心包与 11 个按需动态 `import()` 懒加载语言包（Vite 独立拆包，不影响首屏）；新增 `desktop/src/ui/file-editor-host.ts`，实现严格遵循 `desktop/DESIGN.md` 的亮/暗双套配色、行号/折叠/括号匹配/查找面板/目标行高亮、`unifiedMergeView` 内联对比与 `MergeView` 左右分栏对比，并提供 `FileEditorHostFactory` 单测注入接口与 JSDOM 语义静态回退。
+- **右侧可拖拽分屏工作台**：重构 `desktop/src/ui/cockpit.ts` 与 `desktop/src/cockpit.css`，彻底移除 `.session-diff` / `.session-file` 悬浮遮罩，改为 `.session-workspace` 弹性双栏分屏（左侧对话与输入框始终可见可发消息；中屏 820–1279px 自动临时折叠左侧导航、关闭工作台自动恢复；≤820px 极窄窗口才兜底全宽）；支持拖拽/键盘/双击重置分割线、多 Tab 切换与单项关闭、头部「文件」入口、面包屑就地导航、`± 显示更改`（内联/分栏）、`🔍` 文件内查找、`打开 ⌄`（Finder / 默认应用 / 自动探测本机 VS Code & Cursor）以及 `⛶` 最大化展开。
 
 ---
 
@@ -206,4 +216,20 @@ flowchart LR
 - 真机浏览器与 Tauri 窗口视觉验收（亮/暗主题、4px 栅格、1.5 倍留白、无遮挡、无溢出）。
 
 ### 验收标准
-- [ ] 完整复现并超越 Codex 截图的文件工作台体验；`pnpm build`、`pnpm test`、`pnpm --filter agent-os-desktop build` 全绿；真机视觉目检通过并沉淀验收记录。
+- [x] 完整复现并超越 Codex 截图的文件工作台体验；`pnpm build`、`pnpm test`、`pnpm --filter agent-os-desktop build` 全绿；真机视觉目检通过并沉淀验收记录。
+
+### 实施记录（2026-12-01）
+- **可折叠筛选文件树**：在 `desktop/src/workbench.ts` 新增 `buildWorkbenchTree()` / `flattenVisibleTreeNodes()`，在 `desktop/src/ui/cockpit.ts` 与 `desktop/src/cockpit.css` 落地工作台右侧 `.wb-tree-pane`（由顶栏 `◫` 或头部「文件」打开并持久化开关偏好），提供工作区名称、`↻` 刷新、`🔍 筛选文件…`（180ms 防抖）、`全部 / 改动` 切换、目录折叠与上游变更蓝点提示以及 `M / A / D / R / ?` 状态角标；进入分栏对比模式时自动临时隐藏文件树以留出双栏代码阅读宽度。
+- **安全轻编辑、409 冲突对比与界面内未保存确认**：
+  - 文本文件在可写且会话非运行中时自动开启 CodeMirror 6 编辑态（默认手动 `⌘S` / 点击「保存」，提供可持久化的 `自动保存` 800ms 防抖开关；未保存 Tab 显示蓝点，切 Tab 保留编辑缓冲；右下角浮动 `↶ ↷` 胶囊绑定 CM6 `undo/redo` 栈）；
+  - 会话进入 `running` 轮次时自动切换只读并展示顶部轻提示条，轮次结束后恢复编辑；
+  - 写回遇到 `409 Conflict` 时绝不覆盖磁盘，顶条提供「查看差异」（直接以 `@codemirror/merge` 分栏对比磁盘新版与本地草稿）、「加载最新」与「覆盖保存」；
+  - 关闭未保存 Tab 或整个工作台时复用界面内 `<dialog data-session-confirm>` 提供「取消 / 放弃更改 / 保存并关闭」（零 `window.confirm`），并通过 `desktop/src/credentials.ts` 具名偏好键统一存取工作台偏好（通过 `tests/desktop-ui.test.mjs` 安全守卫）。
+- **行号选区引用与 Agent 热刷新**：
+  - `desktop/src/ui/file-editor-host.ts` 为行号 gutter 接入点击与 `Shift+点击` 连续选行及正文选区回调；工作台按意图浮出「引用到对话」，点击向左侧输入框插入 `@<path>:L<start>-L<end>` 行内胶囊（`desktop/src/ui/composer-editor.ts` 原生渲染 `.composer-quote-token`，支持整块删除/撤销并在发送时还原为标准路径锚点）；
+  - Agent 轮次结束或 `session.changes` 变化后自动检测已打开文件：无本地草稿时静默刷新并短暂高亮变更行（2.4s）；有本地草稿时保留草稿并在顶条提示外部更新、支持一键「加载最新」。
+- **真实浏览器视觉 HITL 验收**：使用 Playwright + Headless Chromium（2× DPR）加载真实 `desktop/dist` 生产产物，依次实测 `1440×900` 亮色分屏、`@src/editor.ts:L4-L8` 引用胶囊 + `@codemirror/merge` 内联对比、暗色 `409` 冲突分栏对比以及 `1120×800` 中屏自动折叠导航；目检并现场修正了 4 处细节（窄对话区 `.session-title-row` 标题换行、工作台打开态 24px 留白、文件工具栏单行紧凑排布与分栏对比自动让出树宽度），复测 4 张截图零遮挡、零横向溢出（`docOverflow: 0`）、零 JS 报错。
+- **本机真机体验回归与打磨**：
+  - 修复对话中 `file://` 链接被 `DOMPurify` 默认协议白名单剥离 `href` 导致无法点击的问题（补充 `file:` 白名单并由 `classifyHref` 严格分流，`.session-markdown a` 收窄为 `a[href], a[data-link-kind]`，补 `tests/desktop-cockpit-links-dom.test.mjs` 回归用例）；
+  - 重排 Diff Tab 左右分屏（去重旧抽屉顶栏、专用左对齐紧凑 `.session-diff-file-btn` 摆脱 `.btn-ghost` 居中与断字挤压、支持左侧列表折叠），并新增 `parseUnifiedPatch` / `computeInlineDiffRanges` 与 `createCodeMirrorPatchDiffHost` 将 Diff Tab 接入 CodeMirror 6（真实语言语法高亮、双列行号、绿红行底色与词级强调、行内 / 分栏切换，同时修正兜底 `<pre>` 绿红配色与分栏旧侧红底色）；
+  - 收紧右侧 `.wb-tree-pane` 文件树与 Diff 文件列表字号（12px / 25px 行高），并修正 `pnpm-lock.yaml` 保留 `demo-server` workspace。

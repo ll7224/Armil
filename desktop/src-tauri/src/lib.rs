@@ -123,6 +123,19 @@ async fn open_worktree_path(worktree: String, path: String, reveal: bool) -> Res
     tauri::async_runtime::spawn_blocking(move || open_external::open_path(&worktree, &path, reveal)).await.map_err(|_| "打开文件已中断".to_string())?
 }
 
+/// 按白名单外部应用（finder / default / vscode / cursor）打开会话 worktree 里的文件或目录
+#[tauri::command]
+async fn open_worktree_path_with_app(worktree: String, path: String, app: String) -> Result<&'static str, String> {
+    tauri::async_runtime::spawn_blocking(move || open_external::open_path_with_app(&worktree, &path, &app))
+        .await.map_err(|_| "打开文件已中断".to_string())?
+}
+
+/// 探测本机可用的外部应用列表（固定含 finder / default，按需包含 vscode / cursor）
+#[tauri::command]
+fn available_external_apps() -> Vec<&'static str> {
+    open_external::available_external_apps()
+}
+
 /// 仅在 Finder 中显示 Skill 目录或 SKILL.md（始终 `-R`，绝不直接执行）
 #[tauri::command]
 async fn reveal_skill_path(root: String, path: String) -> Result<&'static str, String> {
@@ -192,6 +205,8 @@ pub fn run() {
             open_session_terminal,
             open_external_url,
             open_worktree_path,
+            open_worktree_path_with_app,
+            available_external_apps,
             reveal_skill_path,
             notifications::notification_permission_state,
             notifications::request_notification_permission,

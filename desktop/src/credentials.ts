@@ -18,7 +18,7 @@ const SEEN_KEY = 'agent-os.lastSeen';
  * 非机密的界面偏好（最近用过的斜杠命令、最近用过的模型、驾驶舱里手动忽略的系统事件）：只能读写这些具名的键，调用方不能传任意键，
  * 令牌因此不可能经这里落进浏览器存储。键名沿用原来 slash.ts 与 ui/cockpit.ts 的，已有记录照常保留。
  */
-const PREFERENCE_KEYS = { recentSlash: 'yanshi.cockpit.recentSlash.v1', recentModels: 'yanshi.cockpit.recentModels.v1', dismissedSystemEvents: 'yanshi:dismissed-system-events', workspaceModes: 'yanshi.cockpit.workspaceModes.v1', newSessionProject: 'yanshi.cockpit.newSessionProject.v1', collapsedProjects: 'yanshi.cockpit.collapsedProjects.v1' } as const;
+const PREFERENCE_KEYS = { recentSlash: 'yanshi.cockpit.recentSlash.v1', recentModels: 'yanshi.cockpit.recentModels.v1', dismissedSystemEvents: 'yanshi:dismissed-system-events', workspaceModes: 'yanshi.cockpit.workspaceModes.v1', newSessionProject: 'yanshi.cockpit.newSessionProject.v1', collapsedProjects: 'yanshi.cockpit.collapsedProjects.v1', workbenchWidthPct: 'yanshi.cockpit.workbenchWidthPct.v1', workbenchAutoSave: 'yanshi.cockpit.workbenchAutoSave.v1', workbenchTreeOpen: 'yanshi.cockpit.workbenchTreeOpen.v1' } as const;
 export type PreferenceName = keyof typeof PREFERENCE_KEYS;
 
 /** 读一项界面偏好（JSON）；没有、解析失败或浏览器存储不可用时返回 fallback */
