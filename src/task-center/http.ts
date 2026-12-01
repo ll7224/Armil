@@ -1088,13 +1088,31 @@ export function createTaskCenterHandler(deps: TaskCenterApiDeps): RequestListene
         }
         if (!forceSnapshot && nextStructural === lastStructural && sideFingerprint(fastFull) === lastSide) return;
 
-        const built = buildCockpitSessionItem(cockpit, latestWorkItem, latestStage, { summary: true, limit, includeChangeStatus: true });
-        lastStructural = structuralFingerprint(latestWorkItem, latestStage, built.full);
-        lastSide = sideFingerprint(built.full);
-        const sentTail = built.item.session.rounds.at(-1);
+        // 初次开流与轮次落定（非 running）才刷新 Worktree git 改动状态；新轮次刚起跑时复用 fastFull，避免同步 git status 阻塞开轮首帧
+        const fullForSnapshot = (!forceSnapshot && fastFull.state !== 'running')
+          ? sessionForWorkItem(cockpit, latestWorkItem, latestStage, projectForItem, { includeChangeStatus: true })
+          : fastFull;
+        const snapshotRounds = fullForSnapshot.rounds.slice(-limit);
+        const recentSession = {
+          ...fullForSnapshot,
+          rounds: snapshotRounds,
+          history: {
+            totalRounds: fullForSnapshot.rounds.length,
+            hasEarlier: snapshotRounds.length < fullForSnapshot.rounds.length,
+            ...(snapshotRounds.length < fullForSnapshot.rounds.length && snapshotRounds[0] ? { nextBeforeRound: snapshotRounds[0].number } : {}),
+          },
+        };
+        const snapshotItem = {
+          workItem: latestWorkItem,
+          stage: latestStage,
+          session: decorateSessionInterventions(recentSession, store, latestWorkItem.id, latestStage),
+        };
+        lastStructural = structuralFingerprint(latestWorkItem, latestStage, fullForSnapshot);
+        lastSide = sideFingerprint(fullForSnapshot);
+        const sentTail = snapshotItem.session.rounds.at(-1);
         baseline = sentTail ? roundBaseline(sentTail) : undefined;
         revision++;
-        writeFrame('session.snapshot', { revision, item: built.item }, revision);
+        writeFrame('session.snapshot', { revision, item: snapshotItem }, revision);
       };
 
       const scheduleEmit = () => {

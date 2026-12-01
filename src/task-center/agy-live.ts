@@ -805,9 +805,15 @@ class AgyReplayParser implements IncrementalReplayParser {
     return syncRoundInputDelivery(open, entries, acked);
   }
 
-  /** 没有新日志行时也处理新送达的打断：agy 空闲时对 session/cancel 不作任何回应，只能按核心记下的发出位置收尾 */
+  /**
+   * 没有新日志行时也处理新送达的打断与新送达的 prompt：
+   * - agy 空闲时对 session/cancel 不作任何回应，按核心记下的发出位置收尾；
+   * - agy 在收到 session/prompt 后可能静默思考 10–30s 才发首条 session/update，relay 送达并写下 logOffset 后即已开跑，
+   *   提前开启 running 轮次，避免用户消息长时间停留在「等待这一轮读取」。
+   */
   applyEntries(entries: InboxEntry[], acked: number): void {
     this.applyCancels(deliveredCancels(entries, acked), this._consumedBytes);
+    this.openDeliveredPrompt(entries, acked);
   }
 
   /** 把一个轮次结束后才开始的唤醒收尾，放回已结束的轮次 */
@@ -821,6 +827,53 @@ class AgyReplayParser implements IncrementalReplayParser {
     this.lastSettledSeq = seq;
     this.tools.clear();
     if (this.openRounds.size === 0) this._stableOffset = this._consumedBytes;
+  }
+
+  private finalizeCompletedBefore(limitSeq: number): void {
+    for (const [openSeq, openRound] of [...this.openRounds.entries()].sort(([a], [b]) => a - b)) {
+      if (openSeq >= limitSeq || !this.completed.has(openSeq)) continue;
+      const retryMeta = this.retryOnlyReopened.get(openSeq);
+      if (retryMeta) {
+        openRound.state = retryMeta.state;
+        openRound.conclusion = retryMeta.conclusion;
+        this.retryOnlyReopened.delete(openSeq);
+      } else {
+        if (openRound.state !== 'interrupted') settleRoundConclusion(openRound, 'end_turn', undefined, { clearAllNonDaemon: true });
+        else clearStaleRunningSteps(openRound.steps, { asFailed: true });
+        this.wakeupSeqs.delete(openSeq);
+        this.wakeupStarts.delete(openSeq);
+      }
+      this.openRounds.delete(openSeq);
+      this._stableRounds.push({ ...openRound, number: this._stableRounds.length + 1 });
+      this.lastSettledSeq = openSeq;
+      this.tools.clear();
+    }
+  }
+
+  private openDeliveredPrompt(entries: InboxEntry[], acked: number): void {
+    for (const openSeq of this.openRounds.keys()) {
+      if (!this.completed.has(openSeq)) return;
+    }
+    const prompts = promptEntries(entries);
+    const commands = commandPromptEntries(entries);
+    for (const { entry, text } of prompts) {
+      if (this.completed.has(entry.seq)) continue;
+      if (this.openRounds.has(entry.seq)) return;
+      if (!entryDelivered(entry, acked)) return;
+      if (typeof entry.logOffset !== 'number' || this._consumedBytes < entry.logOffset) return;
+      if (commands.some(cmd => cmd.seq < entry.seq && !this.completedCommands.has(cmd.seq))) return;
+      this.finalizeCompletedBefore(entry.seq);
+      const totalCreated = this._stableRounds.length + this.openRounds.size;
+      const round: SessionRound = {
+        number: totalCreated + 1,
+        inputs: [{ seq: entry.seq, text: entry.text ?? text, at: entry.at, delivered: true, ...inputAttachments(entry), ...inputSkills(entry) }],
+        steps: [],
+        state: 'running',
+      };
+      this.openRounds.set(entry.seq, round);
+      this.used.add(entry.seq);
+      return;
+    }
   }
 
   /**
@@ -864,26 +917,7 @@ class AgyReplayParser implements IncrementalReplayParser {
       const nextPrompt = nextUnstartedSeq(offset);
       return nextPrompt === undefined || nextCmd.seq < nextPrompt ? nextCmd.seq : undefined;
     };
-    const finalizeCompletedBefore = (limitSeq: number) => {
-      for (const [openSeq, openRound] of [...this.openRounds.entries()].sort(([a], [b]) => a - b)) {
-        if (openSeq >= limitSeq || !this.completed.has(openSeq)) continue;
-        const retryMeta = this.retryOnlyReopened.get(openSeq);
-        if (retryMeta) {
-          openRound.state = retryMeta.state;
-          openRound.conclusion = retryMeta.conclusion;
-          this.retryOnlyReopened.delete(openSeq);
-        } else {
-          if (openRound.state !== 'interrupted') settleRoundConclusion(openRound, 'end_turn', undefined, { clearAllNonDaemon: true });
-          else clearStaleRunningSteps(openRound.steps, { asFailed: true });
-          this.wakeupSeqs.delete(openSeq);
-          this.wakeupStarts.delete(openSeq);
-        }
-        this.openRounds.delete(openSeq);
-        this._stableRounds.push({ ...openRound, number: this._stableRounds.length + 1 });
-        this.lastSettledSeq = openSeq;
-        this.tools.clear();
-      }
-    };
+    const finalizeCompletedBefore = (limitSeq: number) => this.finalizeCompletedBefore(limitSeq);
     const restoreTools = (round: SessionRound) => {
       this.tools.clear();
       for (const item of round.steps) {
@@ -1111,6 +1145,7 @@ class AgyReplayParser implements IncrementalReplayParser {
       if (this.openRounds.size === 0) this._stableOffset = this._consumedBytes;
     }
     this.applyCancels(cancels, this._consumedBytes);
+    this.openDeliveredPrompt(entries, acked);
   }
 }
 
@@ -1121,7 +1156,8 @@ export function createAgyReplayParser(): IncrementalReplayParser {
 /** Replay ACP updates and prompt responses into the common cockpit round shape. */
 export function parseAgySessionRounds(log: string, entries: InboxEntry[], acked: number): { rounds: SessionRound[]; pendingInputs: Array<{ seq: number; text: string; at: string; delivered: boolean }>; contextUsage?: SessionContextUsage } {
   const parser = createAgyReplayParser();
-  parser.feedLines(log.split('\n'), entries, acked);
+  if (log) parser.feedLines(log.split('\n'), entries, acked);
+  else parser.applyEntries?.(entries, acked);
   const rounds = [...parser.stableRounds, ...parser.tailRounds(entries, acked)];
   const used = parser.usedKeys();
   const prompts = promptEntries(entries);

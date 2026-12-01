@@ -11,7 +11,7 @@
  * 本文件的协议消息是 Claude Code 的 stream-json；Codex 走 app-server 的 JSON-RPC，见 codex-live.ts。
  * 原型与核实见 docs/superpowers/specs/2026-11-11-pc07-cli-takeover-verification.md。
  */
-import { existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import type { ClaudePermissionMode } from './permission.js';
 import { parseClaudeModelsPayload } from './session-model.js';
@@ -404,6 +404,57 @@ export class TurnTracker {
   }
 }
 
+const INBOX_ENTRY_CACHE_MAX = 1000;
+const INBOX_ENTRY_CACHE_MAX_BYTES = 32 * 1024 * 1024;
+const INBOX_ENTRY_CACHE_MAX_SINGLE_BYTES = 8 * 1024 * 1024;
+/** 已落盘的 inbox/<seq>.json 不可变；按路径与 (size:mtimeMs:ino) 有界缓存（条数 + 总字节双上限），避免带截图 base64 的条目被高频重读反序列化或撑爆内存 */
+const inboxEntryFileCache = new Map<string, { sig: string; bytes: number; entry: InboxEntry }>();
+let inboxEntryCacheBytes = 0;
+
+function cloneInboxEntry(entry: InboxEntry): InboxEntry {
+  return {
+    ...entry,
+    ...(entry.attachments ? { attachments: entry.attachments.map(att => ({ ...att })) } : {}),
+    ...(entry.skills ? { skills: entry.skills.map(skill => ({ ...skill })) } : {}),
+    ...(entry.answers ? { answers: Object.fromEntries(Object.entries(entry.answers).map(([k, v]) => [k, [...v]])) } : {}),
+  };
+}
+
+function deleteCachedInboxEntry(filePath: string): void {
+  const existing = inboxEntryFileCache.get(filePath);
+  if (!existing) return;
+  inboxEntryCacheBytes = Math.max(0, inboxEntryCacheBytes - existing.bytes);
+  inboxEntryFileCache.delete(filePath);
+}
+
+function readCachedInboxEntry(filePath: string, seq: number): InboxEntry | undefined {
+  try {
+    const st = statSync(filePath);
+    const sig = `${st.size}:${st.mtimeMs}:${st.ino}`;
+    const hit = inboxEntryFileCache.get(filePath);
+    if (hit && hit.sig === sig) {
+      inboxEntryFileCache.delete(filePath);
+      inboxEntryFileCache.set(filePath, hit);
+      return cloneInboxEntry(hit.entry);
+    }
+    const parsed = { ...JSON.parse(readFileSync(filePath, 'utf8')), seq } as InboxEntry;
+    deleteCachedInboxEntry(filePath);
+    if (st.size <= INBOX_ENTRY_CACHE_MAX_SINGLE_BYTES) {
+      inboxEntryFileCache.set(filePath, { sig, bytes: st.size, entry: parsed });
+      inboxEntryCacheBytes += st.size;
+      while (inboxEntryFileCache.size > INBOX_ENTRY_CACHE_MAX || inboxEntryCacheBytes > INBOX_ENTRY_CACHE_MAX_BYTES) {
+        const oldest = inboxEntryFileCache.keys().next().value;
+        if (oldest === undefined) break;
+        deleteCachedInboxEntry(oldest);
+      }
+    }
+    return cloneInboxEntry(parsed);
+  } catch {
+    deleteCachedInboxEntry(filePath);
+    return undefined;
+  }
+}
+
 export class AttemptInbox {
   private readonly inbox: string;
   /** @param dir 这次尝试的控制目录 */
@@ -411,6 +462,15 @@ export class AttemptInbox {
     this.inbox = join(dir, 'inbox');
     mkdirSync(join(dir, 'receipts'), { recursive: true, mode: 0o700 });
     mkdirSync(this.inbox, { recursive: true, mode: 0o700 });
+  }
+
+  /** 已写入的条目数（仅读目录项，不读取和反序列化各条 JSON） */
+  countEntries(): number {
+    let count = 0;
+    for (const name of readdirSync(this.inbox)) {
+      if (/^\d+\.json$/.test(name)) count++;
+    }
+    return count;
   }
 
   /** 已写入的最大序号（含尚未送达的） */
@@ -464,11 +524,16 @@ export class AttemptInbox {
 
   /** inbox 里的全部条目（按序号） */
   entries(): InboxEntry[] {
-    return readdirSync(this.inbox).flatMap(name => {
-      const seq = Number(/^(\d+)\.json$/.exec(name)?.[1] ?? 0);
-      if (!seq) return [];
-      try { return [{ ...JSON.parse(readFileSync(join(this.inbox, name), 'utf8')), seq }]; } catch { return []; }
-    }).sort((a, b) => a.seq - b.seq);
+    const out: InboxEntry[] = [];
+    for (const name of readdirSync(this.inbox)) {
+      const match = /^(\d+)\.json$/.exec(name);
+      if (!match) continue;
+      const seq = Number(match[1]);
+      if (!seq) continue;
+      const entry = readCachedInboxEntry(join(this.inbox, name), seq);
+      if (entry) out.push(entry);
+    }
+    return out.sort((a, b) => a.seq - b.seq);
   }
 
   /** 人补充过的消息（第 1 条是任务本身的提示词，打断、切换模式、审批回答、握手与重发也不算），带送达状态 */
@@ -493,14 +558,16 @@ export class AttemptInbox {
    * 审批请求与回答：还没回答的为 pending；回答记在 inbox 里，谁、何时、允许还是拒绝。
    * 全量放开时核心自动允许的回答（approval_auto）同样算已回答；同一请求有多次回答时以最早送出的为准。
    */
-  approvals(): Array<ApprovalRequest & { status: ApprovalStatus; by?: string; decidedAt?: string; answers?: ApprovalAnswers }> {
+  approvals(preloadedEntries?: readonly InboxEntry[]): Array<ApprovalRequest & { status: ApprovalStatus; by?: string; decidedAt?: string; answers?: ApprovalAnswers }> {
     const dir = join(this.dir, 'approvals');
     if (!existsSync(dir)) return [];
+    const files = readdirSync(dir).filter(name => name.endsWith('.json'));
+    if (!files.length) return [];
     const answers = new Map<string, InboxEntry>();
-    for (const entry of this.entries()) {
+    for (const entry of preloadedEntries ?? this.entries()) {
       if ((entry.kind === 'approval' || entry.kind === 'approval_auto') && entry.requestId && !answers.has(entry.requestId)) answers.set(entry.requestId, entry);
     }
-    return readdirSync(dir).filter(name => name.endsWith('.json')).flatMap(name => {
+    return files.flatMap(name => {
       try {
         const request = JSON.parse(readFileSync(join(dir, name), 'utf8')) as ApprovalRequest;
         const answer = answers.get(request.id);
