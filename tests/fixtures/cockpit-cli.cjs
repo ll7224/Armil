@@ -54,7 +54,8 @@ const receiveUser = event => {
     write({ type: 'control_request', request_id: requestId, request: { subtype: 'can_use_tool', tool_name: 'Bash', input: { command: `printf approved > approved-${round}.txt` } } });
     return;
   }
-  write({ type: 'assistant', message: { content: [{ type: 'tool_use', id: `read-${round}`, name: 'Read', input: { file_path: 'README.md', offset: 1, limit: 20 } }] } });
+  const toolInput = messages[0].includes('后台') ? { name: 'Bash', input: { command: 'npm run dev', run_in_background: true } } : { name: 'Read', input: { file_path: 'README.md', offset: 1, limit: 20 } };
+  write({ type: 'assistant', message: { content: [{ type: 'tool_use', id: `read-${round}`, ...toolInput }] } });
   const normalDelay = Number(process.env.COCKPIT_FIXTURE_DELAY_MS ?? 400);
   timer = setTimeout(finish, messages[0].includes('长任务') ? 60000 : messages[0].includes('慢任务') ? 1200 : normalDelay);
 };

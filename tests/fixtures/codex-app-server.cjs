@@ -90,6 +90,20 @@ function start(id, params) {
   user(text);
   if (text.includes('长任务')) {
     active.timer = setTimeout(() => complete(`Codex 第 ${number} 轮完成\n状态：完成`), 5000);
+  } else if (text.includes('后台命令')) {
+    // 与真实 Codex 0.172 一致（scripts/probes/cockpit/codex-background.mjs）：命令跑得比让出时间长时只发 item/started（带 processId），
+    // 这一轮照常结束，进程留在后台
+    const proc = require('node:child_process').spawn('sleep', ['30'], { detached: true, stdio: 'ignore' });
+    proc.unref();
+    if (process.env.CODEX_FIXTURE_BG_PID_FILE) fs.writeFileSync(process.env.CODEX_FIXTURE_BG_PID_FILE, String(proc.pid));
+    itemEvent('item/started', active.id, { type: 'commandExecution', id: `bg-${number}`, command: 'npm run dev', cwd: process.cwd(), status: 'inProgress', processId: String(proc.pid) });
+    active.timer = setTimeout(() => complete('开发服务器已在后台启动\n状态：完成'), 30);
+  } else if (text.includes('结构化提问')) {
+    pendingApproval = { requestId: `question-${number}`, type: 'question' };
+    write({ id: pendingApproval.requestId, method: 'item/tool/requestUserInput', params: { threadId, turnId: active.id, itemId: `ask-${number}`, isBlocking: true, questions: [
+      { id: 'target', header: '目标', question: '改哪个文件？', options: [{ label: 'README.md', description: '项目说明' }, { label: 'CHANGELOG.md', description: '变更记录' }] },
+      { id: 'note', header: '补充', question: '还有什么要求？', options: null, isOther: true },
+    ] } });
   } else if (text.includes('本轮权限')) {
     pendingApproval = { requestId: `permissions-${number}`, type: 'permissions' };
     write({ id: pendingApproval.requestId, method: 'item/permissions/requestApproval', params: { threadId, turnId: active.id, permissions: { network: { enabled: true } } } });
@@ -111,6 +125,11 @@ readline.createInterface({ input: process.stdin }).on('line', line => {
   const { id, method, params = {} } = message;
   if (process.env.CODEX_FIXTURE_REQUESTS) fs.appendFileSync(process.env.CODEX_FIXTURE_REQUESTS, `${JSON.stringify(message)}\n`);
   if (!method && pendingApproval && id === pendingApproval.requestId) {
+    if (pendingApproval.type === 'question') {
+      const answers = message.result?.answers ?? {};
+      const summary = Object.keys(answers).length ? Object.entries(answers).map(([key, value]) => `${key}=${value.answers.join('|')}`).join(',') : '没有回答';
+      return complete(`收到回答：${summary}\n状态：完成`);
+    }
     if (pendingApproval.type === 'permissions') return complete(`权限${message.result?.permissions?.network?.enabled ? '已允许' : '已拒绝'}\n状态：完成`);
     return toolResult(message.result?.decision === 'accept');
   }
@@ -120,6 +139,7 @@ readline.createInterface({ input: process.stdin }).on('line', line => {
     { id: 'gpt-fixture-default', model: 'gpt-fixture-default', displayName: 'GPT Fixture', isDefault: true, hidden: false },
     { id: 'gpt-6.2-sol', model: 'gpt-6.2-sol', displayName: 'GPT 6.2 Sol', isDefault: false, hidden: false },
   ] } });
+  else if (method === 'thread/resume' && process.env.CODEX_FIXTURE_REJECT_RESUME === '1') rpcError(id, 'thread not found');
   else if (method === 'thread/start' || method === 'thread/resume') open(id, params, method === 'thread/resume');
   else if (method === 'turn/start') start(id, params);
   else if (method === 'turn/steer') {

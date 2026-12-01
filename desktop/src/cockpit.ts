@@ -111,7 +111,7 @@ export interface SkillToggleResult {
   notice?: string;
 }
 export interface SessionStep {
-  kind: 'text' | 'read' | 'search' | 'edit' | 'command' | 'compact' | 'other'; id: string; name: string;
+  kind: 'text' | 'reasoning' | 'read' | 'search' | 'edit' | 'command' | 'compact' | 'other'; id: string; name: string;
   text?: string; input?: Record<string, unknown>; output?: string; status?: 'running' | 'ok' | 'failed';
 }
 export interface SessionRound { number: number; inputs: SessionInput[]; steps: SessionStep[]; state: SessionState; conclusion?: string; durationMs?: number; outputTokens?: number; outputDurationMs?: number; thinkingTokens?: number; source?: 'terminal'; diff?: { attempt: number; index: number; files: number; additions: number; deletions: number; fileList?: LocalDiffFile[]; error?: string }; intervention?: { id: number; category: InterventionCategory; subtype: string; reason?: string };
@@ -120,7 +120,7 @@ export interface SessionRound { number: number; inputs: SessionInput[]; steps: S
   /** 本会话交接后目标 Agent 的第一轮：在它上方画交接分隔 */
   handoff?: SessionRoundHandoff }
 /** 交接分隔：谁交给谁、你的交接要求，以及是否接回了目标 Agent 以前的会话 */
-export interface SessionRoundHandoff { fromAgentId?: string; toAgentId: string; fromAttempt: number; note?: string; at: string; resumedNative?: boolean }
+export interface SessionRoundHandoff { fromAgentId?: string; toAgentId: string; fromAttempt: number; note?: string; at: string; resumedNative?: boolean; fresh?: boolean }
 export type SessionModelOptionSource = 'default' | 'config' | 'cli' | 'builtin';
 export interface SessionModelOption {
   value: string;
@@ -203,6 +203,13 @@ export interface SessionContextUsage {
   contextWindowTokens?: number;
   source?: 'claude' | 'codex' | 'acp';
   updatedAt?: string;
+  /** 最近一次请求的提示 token（核心已归一为含缓存读写） */
+  inputTokens?: number;
+  outputTokens?: number;
+  cacheReadTokens?: number;
+  cacheWriteTokens?: number;
+  /** cacheReadTokens ÷ inputTokens，0～1 */
+  cacheHitRate?: number;
 }
 export interface SessionContextUsageDisplay {
   hasUsage: boolean;
@@ -319,7 +326,7 @@ export interface Session {
   hibernated?: { at: string; reason: 'idle' | 'account_changed' | 'manual'; message?: string };
   retireAfterTurn?: boolean;
   /** 已登记、等这一轮结束后执行的本会话交接；blocked 为这一轮已结束、但 worktree 状态不允许交接（如 rebase 做到一半）的原因，处理好后核心自动交接 */
-  pendingSwitch?: { requestId: string; agentId: string; fromAgentId?: string; note?: string; requestedAt: string; blocked?: string };
+  pendingSwitch?: { requestId: string; agentId: string; fromAgentId?: string; note?: string; requestedAt: string; blocked?: string; fresh?: boolean };
 }
 export interface CockpitItem { workItem: WorkItem; stage: StageTask; session: Session }
 export interface SessionArchiveResult {
@@ -453,6 +460,8 @@ export type InterventionCategory = 'called' | 'proactive' | 'acceptance' | 'hand
 export interface InterventionCounts { called: number; proactive: number; acceptance: number; handoff: number; escape: number }
 export interface CockpitSnapshot {
   available: boolean; reason?: string;
+  /** 核心是否支持激活会话 SSE 增量流（/api/v1/cockpit/sessions/:stageId/stream）；旧核心不返回 */
+  sessionStream?: boolean;
   /** 默认项目（旧核心只给这一个） */
   project?: CockpitProject;
   defaultProjectId?: string;
@@ -462,7 +471,142 @@ export interface CockpitSnapshot {
   todayInterventions: InterventionCounts;
   engines?: CockpitEngineStatus[];
 }
+export interface SessionStreamSnapshot {
+  revision: number;
+  item: CockpitItem;
+}
+/** 流式追加的一段：从 at（上一帧已有的长度）起接上 value */
+export interface StreamAppend { at: number; value: string }
+/**
+ * 激活会话流里一个步骤的增量（核心 session-stream.ts 生成）：same 表示元数据与上一帧相同；
+ * text / output 给完整值、给 *Append 只接上追加的部分、给 keep* 表示没变；三者都没有表示没有这个字段。
+ */
+export interface SessionStepPatch {
+  id: string; same?: true; kind?: SessionStep['kind']; name?: string; input?: Record<string, unknown>; status?: SessionStep['status'];
+  text?: string; textAppend?: StreamAppend; keepText?: true;
+  output?: string; outputAppend?: StreamAppend; keepOutput?: true;
+}
+export type SessionRoundPatch = Omit<SessionRound, 'steps'> & { steps: SessionStepPatch[] };
+export interface SessionStreamPatch {
+  revision: number;
+  attempt: number;
+  state: SessionState;
+  round: SessionRoundPatch;
+  totalRounds: number;
+  pendingInputs: SessionInput[];
+  approvals: StageApproval[];
+  contextUsage?: SessionContextUsage;
+  systemEvents?: SessionSystemEvent[];
+  lastActivityAt?: string;
+  waitingSince?: string;
+}
 export interface SessionHistoryPage { stageId: string; attempt: number; rounds: SessionRound[]; totalRounds: number; hasEarlier: boolean; nextBeforeRound?: number }
+
+/** 还原一个字符串字段：完整值、在本地已有内容上接上追加的部分、沿用本地已有的；本地内容对不上时为 null */
+function resolveStreamField(base: string | undefined, full: string | undefined, append: StreamAppend | undefined, keep: true | undefined): string | undefined | null {
+  if (full !== undefined) return full;
+  if (append) return base === undefined || base.length < append.at ? null : base.slice(0, append.at) + append.value;
+  if (keep) return base === undefined ? null : base;
+  return undefined;
+}
+
+/**
+ * 按增量还原这一轮：步骤以补丁的顺序为准，沿用 / 接上的内容取自本地同 id 的步骤。
+ * 本地缺少补丁要沿用或接上的内容（例如本地视图被旧缓存替换过）时返回 undefined，调用方应重连这条流拿快照。
+ */
+export function mergeStreamRound(existing: SessionRound | undefined, patch: SessionRoundPatch): SessionRound | undefined {
+  const byId = new Map((existing?.steps ?? []).map(step => [step.id, step]));
+  const steps: SessionStep[] = [];
+  for (const { same, text, textAppend, keepText, output, outputAppend, keepOutput, ...meta } of patch.steps) {
+    const base = byId.get(meta.id);
+    if (same && !base) return undefined;
+    const nextText = resolveStreamField(base?.text, text, textAppend, keepText);
+    const nextOutput = resolveStreamField(base?.output, output, outputAppend, keepOutput);
+    if (nextText === null || nextOutput === null) return undefined;
+    const { text: _text, output: _output, ...baseMeta } = base ?? { id: meta.id, kind: 'other' as const, name: '' };
+    steps.push({ ...(same ? baseMeta : meta as Omit<SessionStep, 'text' | 'output'>),
+      ...(nextText !== undefined ? { text: nextText } : {}), ...(nextOutput !== undefined ? { output: nextOutput } : {}) });
+  }
+  const { steps: _steps, ...roundFields } = patch;
+  return { ...roundFields, steps };
+}
+
+/**
+ * 将激活会话 SSE 推来的增量 patch 不可变合并到现有 CockpitItem（只更新对应活跃轮与可变会话态）。
+ * @returns 合并后的条目；本地内容与增量对不上时 undefined（调用方重连流拿快照）
+ */
+export function applySessionStreamPatch(item: CockpitItem, patch: SessionStreamPatch): CockpitItem | undefined {
+  if (item.stage.attempts !== patch.attempt) return item;
+  const existingRounds = item.session.rounds;
+  const idx = existingRounds.findIndex(round => round.number === patch.round.number);
+  const merged = mergeStreamRound(idx >= 0 ? existingRounds[idx] : undefined, patch.round);
+  if (!merged) return undefined;
+  const rounds = idx >= 0
+    ? [...existingRounds.slice(0, idx), merged, ...existingRounds.slice(idx + 1)]
+    : [...existingRounds, merged].sort((a, b) => a.number - b.number);
+  const history = item.session.history
+    ? { ...item.session.history, totalRounds: Math.max(item.session.history.totalRounds, patch.totalRounds) }
+    : undefined;
+  const nextSession: Session = {
+    ...item.session,
+    state: patch.state,
+    rounds,
+    pendingInputs: patch.pendingInputs,
+    approvals: patch.approvals,
+    ...(history ? { history } : {}),
+  };
+  if (patch.contextUsage !== undefined) nextSession.contextUsage = patch.contextUsage;
+  if (patch.systemEvents !== undefined) nextSession.systemEvents = patch.systemEvents;
+  if (patch.lastActivityAt !== undefined) nextSession.lastActivityAt = patch.lastActivityAt;
+  else if (patch.state !== 'running') delete nextSession.lastActivityAt;
+  // 核心只在有值时才带 waitingSince：没带说明已不在等人（例如又开始运行），清掉上一轮留下的时间
+  if (patch.waitingSince !== undefined) nextSession.waitingSince = patch.waitingSince;
+  else delete nextSession.waitingSince;
+  return { ...item, session: nextSession };
+}
+
+/** 前端会话视图有界 LRU 缓存（默认保留最近 20 个会话），切换左侧会话时秒显缓存态再静默对账。 */
+export class SessionViewCache {
+  private readonly entries = new Map<string, { item: CockpitItem; cachedAt: number }>();
+
+  constructor(private readonly maxEntries = 20) {}
+
+  get size(): number { return this.entries.size; }
+
+  get(workItemId: string): CockpitItem | undefined {
+    const entry = this.entries.get(workItemId);
+    if (!entry) return undefined;
+    // 刷新最近访问顺序
+    this.entries.delete(workItemId);
+    this.entries.set(workItemId, entry);
+    return entry.item;
+  }
+
+  set(item: CockpitItem): void {
+    const id = item.workItem.id;
+    this.entries.delete(id);
+    this.entries.set(id, { item, cachedAt: Date.now() });
+    while (this.entries.size > this.maxEntries) {
+      const oldest = this.entries.keys().next().value;
+      if (oldest === undefined) break;
+      this.entries.delete(oldest);
+    }
+  }
+
+  delete(workItemId: string): void {
+    this.entries.delete(workItemId);
+  }
+
+  prune(validIds: ReadonlySet<string>): void {
+    for (const key of this.entries.keys()) {
+      if (!validIds.has(key)) this.entries.delete(key);
+    }
+  }
+
+  clear(): void {
+    this.entries.clear();
+  }
+}
 
 export interface InterventionSummary {
   projectId?: string;
@@ -879,7 +1023,7 @@ export function sessionLabel(item: CockpitItem): string {
   if (item.session.state === 'accepted') return '已验收';
   if (item.workItem.archivedAt) return '已归档';
   const approval = item.session.approvals.find(request => request.status === 'pending');
-  if (approval) return `想用 ${approval.tool}`;
+  if (approval) return approval.questions?.length ? '问你' : `想用 ${approval.tool}`;
   if (item.stage.status === 'ready') return '正在准备';
   return { running: '运行中', question: '问你', review: '待验收', waiting: '这一轮结束，等你', interrupted: '已中断', elsewhere: '在别处继续', accepted: '已验收' }[item.session.state];
 }
@@ -1027,7 +1171,7 @@ export function formatSessionContextUsage(usage?: SessionContextUsage): SessionC
       mainLine,
       subLine,
       ariaLabel: `上下文窗口：${mainLine}，${subLine}`,
-      high: usedPercent >= 85,
+      high: usedPercent >= CONTEXT_HIGH_PERCENT,
     };
   }
   const mainLine = `已用 ${formatContextTokens(used)} tokens`;
@@ -1042,6 +1186,33 @@ export function formatSessionContextUsage(usage?: SessionContextUsage): SessionC
     ariaLabel: `上下文窗口：${mainLine}（${subLine}）`,
     high: false,
   };
+}
+
+/** 上下文占用到这个百分比时在输入框上方给出轻提示 */
+export const CONTEXT_WARN_PERCENT = 75;
+/** 到这个百分比时提示加重（与圆环变色同一阈值） */
+export const CONTEXT_HIGH_PERCENT = 85;
+/** 按最短的厂商提示缓存寿命估计（Anthropic 默认 5 分钟）；超过后提示缓存可能已过期 */
+export const PROMPT_CACHE_TTL_MS = 5 * 60_000;
+
+/**
+ * 上下文浮层里的提示缓存两行：命中率，以及缓存冷热。
+ * 冷：会话没在跑，且距最近一次请求超过 PROMPT_CACHE_TTL_MS；热：提醒切换模型会让缓存重建。
+ * @param lastRequestAt 最近一次请求的时刻；缺省取 usage.updatedAt
+ */
+export function promptCacheLines(usage: SessionContextUsage | undefined, running: boolean, lastRequestAt: string | undefined, now = Date.now()): { hitLine?: string; stateLine?: string; cold: boolean } {
+  if (!usage || usage.inputTokens === undefined || usage.cacheHitRate === undefined) return { cold: false };
+  const hitLine = `缓存命中 ${Math.round(usage.cacheHitRate * 100)}%（读取 ${formatContextTokens(usage.cacheReadTokens ?? 0)} / 提示 ${formatContextTokens(usage.inputTokens)}）`;
+  const at = Date.parse(lastRequestAt ?? usage.updatedAt ?? '');
+  const cold = !running && Number.isFinite(at) && now - at >= PROMPT_CACHE_TTL_MS;
+  return { hitLine, cold, stateLine: cold ? '距上次请求已超过 5 分钟，缓存可能已过期' : '切换模型或思考强度会重新建立缓存' };
+}
+
+/** 上下文接近上限的轻提示：没有窗口上限或不到 CONTEXT_WARN_PERCENT 时 undefined */
+export function contextThreshold(usage: SessionContextUsage | undefined): { level: 'warn' | 'high'; percent: number } | undefined {
+  const display = formatSessionContextUsage(usage);
+  if (!display.hasWindow || display.usedPercent === undefined || display.usedPercent < CONTEXT_WARN_PERCENT) return undefined;
+  return { level: display.usedPercent >= CONTEXT_HIGH_PERCENT ? 'high' : 'warn', percent: display.usedPercent };
 }
 
 /** 连续只读操作才合并，不跨过说明、修改或命令（保留向后兼容导出）。 */
@@ -1067,6 +1238,7 @@ export interface ProcessViewedImage {
 
 export type ProcessBlock =
   | { kind: 'text'; id: string; text: string }
+  | { kind: 'reasoning'; id: string; text: string; status: 'running' | 'ok' | 'failed' }
   | { kind: 'compact'; id: string; label: string; status: 'running' | 'ok' | 'failed' }
   | { kind: 'images'; id: string; images: ProcessViewedImage[] }
   | { kind: 'activity'; id: string; steps: SessionStep[]; icon: ActivityIconKind; label: string; single: boolean }
@@ -1185,6 +1357,20 @@ export function buildProcessBlocks(
       const status = step.status === 'running' ? 'running' : step.status === 'failed' ? 'failed' : 'ok';
       const label = status === 'running' ? '正在自动压缩上下文…' : status === 'failed' ? '自动压缩上下文失败' : '上下文已自动压缩';
       blocks.push({ kind: 'compact', id: step.id, label, status });
+      continue;
+    }
+    if (step.kind === 'reasoning') {
+      const text = step.text?.trim();
+      if (!text) continue;
+      flushTools();
+      const status = step.status === 'running' ? 'running' : step.status === 'failed' ? 'failed' : 'ok';
+      const prev = blocks.at(-1);
+      if (prev?.kind === 'reasoning') {
+        prev.text = `${prev.text}\n\n${text}`;
+        if (status === 'running') prev.status = 'running';
+      } else {
+        blocks.push({ kind: 'reasoning', id: step.id, text, status });
+      }
       continue;
     }
     if (step.kind === 'text') {

@@ -25,6 +25,7 @@ import { buildTimeline, type TimelineEntry } from '../timeline.js';
 import type { BoardItem, Conversation, GateAction, LocalCli, TaskEvent, ModelProvider, Policies, StageActivity, ProgressSnapshot, ProjectSummary, ProjectUsage, PublishAgentOptions, UsageOverview, SetupAgent, SetupChange, SetupSnapshot, WorkItemDetail, JoinCode, Machines } from '../types.js';
 import { buildGraph, mergeProgress } from '../progress.js';
 import { progressGraph } from './progress-graph.js';
+import { readAllQuestionDrafts, readQuestionAnswers } from './question-card.js';
 import { agentChoiceHtml, readAgentChoice } from '../agent-choice.js';
 import { blockedPlate, clearedPlate, instructionSection, intakePlate, looseSheet, plate, receiptPayload, relationSection, STATUS_NAMES, taskSheet, type InstructionFormState, type PlateState, type ReceiptDraft, type RelationFormState } from './detail.js';
 import { relationRequest } from '../relations.js';
@@ -484,12 +485,12 @@ export class App {
   }
 
   /** 接管期间回答一次工具审批（PC-07 第三片）：结果以重读的活动为准，失败把原因写在横幅上 */
-  private async decideApproval(stageId: string, requestId: string, decision: 'allow' | 'deny', attempt: number): Promise<void> {
+  private async decideApproval(stageId: string, requestId: string, decision: 'allow' | 'deny', attempt: number, answers?: Record<string, string[]>): Promise<void> {
     const id = this.selection?.kind === 'watch' ? this.selection.id : undefined;
     if (!id || !stageId || this.watchControl?.busy) return;
     this.watchControl = { stageId, attempt, busy: true };
     this.renderPane();
-    try { await this.client.decideStageApproval(stageId, requestId, decision, attempt); this.watchControl = undefined; }
+    try { await this.client.decideStageApproval(stageId, requestId, decision, attempt, undefined, answers); this.watchControl = undefined; }
     catch (error) { this.watchControl = { stageId, attempt, failed: true, error: `没有${decision === 'allow' ? '允许' : '拒绝'}：${(error as Error).message}` }; }
     await this.loadActivity(id);
   }
@@ -1100,7 +1101,13 @@ export class App {
       if (same && form && form.dataset.watchInput === (cached?.data?.stageId ?? '')) {
         scroll.querySelector<HTMLElement>('[data-watch-banner]')!.outerHTML = watchBannerHtml(id, cached?.data, control);
         scroll.querySelector<HTMLElement>('[data-watch-log]')!.innerHTML = watchLogHtml(cached?.data, cached?.error);
-        scroll.querySelector<HTMLElement>('[data-watch-approvals]')!.innerHTML = watchApprovalsHtml(cached?.data, control);
+        // 每 4 秒刷新一次：内容没变就不重画，免得冲掉正在填的提问回答；变了也先读出草稿再画
+        const approvalsBox = scroll.querySelector<HTMLElement>('[data-watch-approvals]')!;
+        const approvalsKey = watchApprovalsHtml(cached?.data, control);
+        if (approvalsBox.dataset.renderKey !== approvalsKey) {
+          approvalsBox.innerHTML = watchApprovalsHtml(cached?.data, control, readAllQuestionDrafts(approvalsBox));
+          approvalsBox.dataset.renderKey = approvalsKey;
+        }
         scroll.querySelector<HTMLElement>('[data-watch-note]')!.innerHTML = watchInputNote(cached?.data);
         const open = Boolean(cached?.data?.input?.available);
         const textarea = form.querySelector('textarea')!;
@@ -1674,9 +1681,25 @@ export class App {
     const stageAction = hit('[data-watch-takeover], [data-watch-interrupt], [data-watch-handback-confirm]');
     if (stageAction) return this.controlStage(stageAction.hasAttribute('data-watch-takeover') ? 'takeover' : stageAction.hasAttribute('data-watch-interrupt') ? 'interrupt' : 'handback', stageAction.dataset.stageId!, Number(stageAction.dataset.attempt));
     if (hit('[data-watch-resume]')) return this.resumeStage();
-    // 工具审批（PC-07 第三片）：允许这一次或拒绝
+    // 工具审批（PC-07 第三片）：允许这一次或拒绝；Codex 的结构化提问「提交回答」时带上表单里的回答
     const approve = hit('[data-watch-approve]'), deny = hit('[data-watch-deny]');
-    if (approve || deny) return this.decideApproval((approve ?? deny)!.dataset.stageId!, approve ? approve.dataset.watchApprove! : deny!.dataset.watchDeny!, approve ? 'allow' : 'deny', Number((approve ?? deny)!.dataset.attempt));
+    if (approve || deny) {
+      const button = (approve ?? deny)!;
+      const requestId = approve ? approve.dataset.watchApprove! : deny!.dataset.watchDeny!;
+      const card = button.closest<HTMLElement>('[data-question-card]');
+      const activity = this.selection?.kind === 'watch' ? this.activity.get(this.selection.id)?.data : undefined;
+      const questions = card ? activity?.approvals?.find(request => request.id === requestId)?.questions : undefined;
+      let answers: Record<string, string[]> | undefined;
+      if (approve && card && questions?.length) {
+        const read = readQuestionAnswers(card, questions);
+        if (read.missing.length) {
+          this.watchControl = { stageId: button.dataset.stageId!, attempt: Number(button.dataset.attempt), error: `请回答「${read.missing[0]}」` };
+          return this.renderPane();
+        }
+        answers = read.answers;
+      }
+      return this.decideApproval(button.dataset.stageId!, requestId, approve ? 'allow' : 'deny', Number(button.dataset.attempt), answers);
+    }
     const handback = hit('[data-watch-handback]'), cancelHandback = hit('[data-watch-handback-cancel]');
     if (handback || cancelHandback) {
       const activity = this.selection?.kind === 'watch' ? this.activity.get(this.selection.id)?.data : undefined;

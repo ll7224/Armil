@@ -2493,7 +2493,8 @@ export class TaskStore {
         .run(JSON.stringify({ ...(item.requestedAgents ?? {}), develop: request.agentId }), item.id);
       this.appendEvent('stage_task.updated', { stageTask: stage }, at);
       this.setWorkItemStatus(stage.workItemId, 'running', at);
-      this.insertIntervention({ sourceKey: `switch:${request.requestId}`, projectId: item.projectId, workItemId: item.id,
+      // 带摘要新开会话是整理上下文（同 /compact），不是把活交给别人，不计入人工介入
+      if (!request.fresh) this.insertIntervention({ sourceKey: `switch:${request.requestId}`, projectId: item.projectId, workItemId: item.id,
         stageId: stage.id, attempt: stage.attempts, ...(request.fromAgentId ? { agentId: request.fromAgentId } : {}), category: 'handoff', subtype: 'inplace_handoff',
         ...(permissionMode ? { permissionMode } : {}), actor: request.actor, ...(request.note ? { reason: request.note } : {}), createdAt: at });
       this.appendEvent('work_item.controlled', { workItemId: item.id, stageId: stage.id, attempt: stage.attempts, action: 'switch', actor: request.actor,

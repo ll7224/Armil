@@ -12,6 +12,11 @@ import { parseCodexRolloutContextUsage, parseCodexSessionRounds } from '../src/t
 import { AttemptInbox } from '../src/task-center/live-input.ts';
 import { SessionSchema } from '../src/task-center/api-contract.ts';
 import { formatContextTokens, formatSessionContextUsage } from '../desktop/src/cockpit.ts';
+import { promptCacheFields } from '../src/task-center/session.ts';
+
+/** 只比较上下文占用本身；缓存细分由下面的专门用例核对 */
+const CACHE_KEYS = new Set(['inputTokens', 'outputTokens', 'cacheReadTokens', 'cacheWriteTokens', 'cacheHitRate']);
+const core = usage => usage && Object.fromEntries(Object.entries(usage).filter(([key]) => !CACHE_KEYS.has(key)));
 
 test('Claude parser extracts latest top-level assistant context usage, ignores subagent usage, and adopts modelUsage contextWindow', () => {
   const entries = [{ seq: 1, kind: 'prompt', text: '分析代码', at: '2026-11-25T09:00:00.000Z', delivered: true }];
@@ -62,7 +67,7 @@ test('Claude parser extracts latest top-level assistant context usage, ignores s
   ];
 
   const full = parseSessionRounds(lines.join('\n'), entries, 1);
-  assert.deepEqual(full.contextUsage, {
+  assert.deepEqual(core(full.contextUsage), {
     usedTokens: 47000,
     contextWindowTokens: 1000000,
     source: 'claude',
@@ -71,10 +76,10 @@ test('Claude parser extracts latest top-level assistant context usage, ignores s
   // Incremental parser + clone preserves exact same contextUsage
   const inc = createClaudeReplayParser();
   inc.feedLines(lines.slice(0, 3), entries, 1);
-  assert.deepEqual(inc.contextUsage, { usedTokens: 43400, source: 'claude' });
+  assert.deepEqual(core(inc.contextUsage), { usedTokens: 43400, source: 'claude' });
   const cloned = inc.clone();
   cloned.feedLines(lines.slice(3), entries, 1);
-  assert.deepEqual(cloned.contextUsage, {
+  assert.deepEqual(core(cloned.contextUsage), {
     usedTokens: 47000,
     contextWindowTokens: 1000000,
     source: 'claude',
@@ -97,24 +102,24 @@ test('Claude parser handles compact_boundary, /clear command, result fallback, a
   ];
   const p = createClaudeReplayParser();
   p.feedLines(lines, entries, 2);
-  assert.deepEqual(p.contextUsage, { usedTokens: 20200, contextWindowTokens: 200000, source: 'claude' });
+  assert.deepEqual(core(p.contextUsage), { usedTokens: 20200, contextWindowTokens: 200000, source: 'claude' });
 
   p.feedLines([
     JSON.stringify({ type: 'system', subtype: 'compact_boundary', compact_metadata: { pre_tokens: 180000, post_tokens: 24000 } }),
   ], entries, 2);
-  assert.deepEqual(p.contextUsage, { usedTokens: 24000, contextWindowTokens: 200000, source: 'claude' });
+  assert.deepEqual(core(p.contextUsage), { usedTokens: 24000, contextWindowTokens: 200000, source: 'claude' });
 
   p.feedLines([
     JSON.stringify({ type: 'user', message: { content: '/clear' } }),
     JSON.stringify({ type: 'result', result: '', is_error: false }),
   ], entries, 2);
-  assert.deepEqual(p.contextUsage, { usedTokens: 0, contextWindowTokens: 200000, source: 'claude' });
+  assert.deepEqual(core(p.contextUsage), { usedTokens: 0, contextWindowTokens: 200000, source: 'claude' });
 
   const projectLog = [
     JSON.stringify({ type: 'assistant', sessionId: 's1', timestamp: '2026-11-25T09:05:00.000Z', message: { model: 'claude-opus-4-6[1m]', usage: { input_tokens: 100, cache_read_input_tokens: 9900, output_tokens: 200 } } }),
     JSON.stringify({ type: 'assistant', sessionId: 's1', isSidechain: true, timestamp: '2026-11-25T09:06:00.000Z', message: { usage: { input_tokens: 999999 } } }),
   ].join('\n');
-  assert.deepEqual(parseClaudeProjectContextUsage(projectLog, 's1', '2026-11-25T09:00:00.000Z'), {
+  assert.deepEqual(core(parseClaudeProjectContextUsage(projectLog, 's1', '2026-11-25T09:00:00.000Z')), {
     usedTokens: 10200,
     contextWindowTokens: 1000000,
     source: 'claude',
@@ -143,7 +148,7 @@ test('Codex parser extracts thread/tokenUsage/updated and rollout token_count co
   ].join('\n');
 
   const parsed = parseCodexSessionRounds(appServerLog, entries, 1);
-  assert.deepEqual(parsed.contextUsage, {
+  assert.deepEqual(core(parsed.contextUsage), {
     usedTokens: 203000,
     contextWindowTokens: 950000,
     source: 'codex',
@@ -164,7 +169,7 @@ test('Codex parser extracts thread/tokenUsage/updated and rollout token_count co
   ].join('\n');
 
   const fallback = parseCodexSessionRounds('', entries, 1, rolloutLog);
-  assert.deepEqual(fallback.contextUsage, {
+  assert.deepEqual(core(fallback.contextUsage), {
     usedTokens: 45500,
     contextWindowTokens: 258400,
     source: 'codex',
@@ -195,7 +200,7 @@ test('agy parser, driver, and transcript parser extract ACP usage_update and PLA
   const replayed = parseAgySessionRounds(acpLines.join('\n'), entries, 3);
   assert.equal(replayed.rounds.length, 1);
   assert.equal(replayed.rounds[0].state, 'review');
-  assert.deepEqual(replayed.contextUsage, {
+  assert.deepEqual(core(replayed.contextUsage), {
     usedTokens: 128000,
     contextWindowTokens: 1000000,
     source: 'acp',
@@ -206,7 +211,7 @@ test('agy parser, driver, and transcript parser extract ACP usage_update and PLA
   inc.feedLines(acpLines.slice(0, 2), entries, 3);
   const copy = inc.clone();
   copy.feedLines(acpLines.slice(2), entries, 3);
-  assert.deepEqual(copy.contextUsage, { usedTokens: 128000, contextWindowTokens: 1000000, source: 'acp' });
+  assert.deepEqual(core(copy.contextUsage), { usedTokens: 128000, contextWindowTokens: 1000000, source: 'acp' });
 
   // AgyDriver persists usage_update in agy.json
   const dir = mkdtempSync(join(tmpdir(), 'agy-usage-driver-'));
@@ -227,7 +232,7 @@ test('agy parser, driver, and transcript parser extract ACP usage_update and PLA
     JSON.stringify({ step_index: 1, type: 'PLANNER_RESPONSE', created_at: '2026-11-25T09:10:29Z', input_tokens: 17393, cache_read_tokens: 0, output_tokens: 542 }),
     JSON.stringify({ step_index: 3, type: 'PLANNER_RESPONSE', created_at: '2026-11-25T09:10:40Z', input_tokens: 3174, cache_read_tokens: 15250, output_tokens: 331 }),
   ].join('\n');
-  assert.deepEqual(parseAgyTranscriptContextUsage(transcript), {
+  assert.deepEqual(core(parseAgyTranscriptContextUsage(transcript)), {
     usedTokens: 18755,
     source: 'acp',
     updatedAt: '2026-11-25T09:10:40Z',
@@ -392,4 +397,26 @@ test('agent-os-relay writes exitedAt and error receipt and exits non-zero immedi
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
+});
+
+test('prompt cache fields normalize Anthropic / agy (input excludes cache) and OpenAI / Codex (input includes cache)', () => {
+  assert.deepEqual(promptCacheFields('exclusive', { input: 1000, cacheRead: 30000, cacheWrite: 12000, output: 400 }),
+    { inputTokens: 43000, outputTokens: 400, cacheReadTokens: 30000, cacheWriteTokens: 12000, cacheHitRate: 0.6977 });
+  assert.deepEqual(promptCacheFields('inclusive', { input: 200500, cacheRead: 180000, output: 2500 }),
+    { inputTokens: 200500, outputTokens: 2500, cacheReadTokens: 180000, cacheHitRate: 0.8978 });
+  assert.deepEqual(promptCacheFields('inclusive', { output: 10 }), {}, '没有输入细分时不猜');
+  assert.deepEqual(promptCacheFields('exclusive', { input: 0, cacheRead: 0 }), { inputTokens: 0, cacheReadTokens: 0 });
+});
+
+test('context usage keeps the last request cache breakdown when a later snapshot only reports size', () => {
+  const entries = [{ seq: 1, kind: 'prompt', text: '分析代码', at: '2026-11-25T09:00:00.000Z', delivered: true }];
+  const parsed = parseSessionRounds([
+    JSON.stringify({ type: 'system', subtype: 'init', model: 'claude-opus-4-6' }),
+    JSON.stringify({ type: 'assistant', message: { id: 'm1', usage: { input_tokens: 500, cache_creation_input_tokens: 1500, cache_read_input_tokens: 8000, output_tokens: 100 }, content: [{ type: 'text', text: '好' }] } }),
+    JSON.stringify({ type: 'result', result: '好\n状态：完成', is_error: false, modelUsage: { 'claude-opus-4-6': { contextWindow: 200000 } } }),
+  ].join('\n'), entries, 1);
+  assert.equal(parsed.contextUsage.cacheHitRate, 0.8);
+  assert.equal(parsed.contextUsage.inputTokens, 10000);
+  assert.equal(parsed.contextUsage.contextWindowTokens, 200000);
+  assert.ok(SessionSchema.shape.contextUsage.safeParse(parsed.contextUsage).success);
 });

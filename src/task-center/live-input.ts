@@ -191,10 +191,34 @@ export interface ApprovalRequest {
   unsupported?: boolean;
   /** ACP permission choices; kept opaque so the adapter can answer with the original option id. */
   options?: unknown;
+  /** Codex：请求所属的那一轮；这一轮结束时还没回答的请求随之作废 */
+  turnId?: string;
+  /** 请求已作废（Codex 发来 serverRequest/resolved，或所属的一轮已结束）的时刻与原因；作废后不能再回答 */
+  cancelledAt?: string;
+  cancelReason?: string;
 }
 
-/** 按协议回答一次审批：Claude Code 为 claudeApprovalLine，Codex 为 codex-live.ts 的 codexApprovalLine */
-export type ApprovalResponder = (request: ApprovalRequest, allow: boolean, message: string) => string;
+/** Codex app-server 向人提问的服务端请求（0.172 起 EXPERIMENTAL）；只有这种请求按结构化提问处理 */
+export const CODEX_USER_INPUT_METHOD = 'item/tool/requestUserInput';
+
+/** Agent 向人提出的一道结构化问题（Codex `item/tool/requestUserInput`）：有选项时单选，isOther 允许自己填写，isSecret 按密码输入 */
+export interface ApprovalQuestion {
+  id: string;
+  header: string;
+  question: string;
+  options?: Array<{ label: string; description: string }>;
+  isOther?: boolean;
+  isSecret?: boolean;
+}
+
+/** 问题的回答：按问题 id 给出一个或多个字符串 */
+export type ApprovalAnswers = Record<string, string[]>;
+
+/**
+ * 按协议回答一次审批：Claude Code 为 claudeApprovalLine，Codex 为 codex-live.ts 的 codexApprovalLine。
+ * @param answers 只用于结构化提问：允许即提交这些回答
+ */
+export type ApprovalResponder = (request: ApprovalRequest, allow: boolean, message: string, answers?: ApprovalAnswers) => string;
 
 /** inbox 里的一条输入（不含协议消息本身） */
 export interface InboxEntry {
@@ -218,9 +242,14 @@ export interface InboxEntry {
   skills?: Array<{ name: string; displayName?: string; scope?: string }>;
   /** 维护类控制命令名（kind === 'command' 时记录，供系统事件条渲染） */
   commandName?: string;
+  /** 结构化提问的回答（公开摘要：isSecret 的问题已打码），供卡片与回放显示 */
+  answers?: ApprovalAnswers;
   /** relay 将该 prompt 写入 CLI stdin 时 stdout 日志已落盘的字节偏移；用于重放时区分更早的后台唤醒输出。agy 的 session/cancel 记的是核心发出时日志的大小 */
   logOffset?: number;
 }
+
+/** 审批请求的状态：等人决定、允许、拒绝、已作废 */
+export type ApprovalStatus = 'pending' | 'allowed' | 'denied' | 'cancelled';
 
 /** 给接口与界面看的审批请求：参数只给一行摘要；status 为 pending 时等接管的人决定 */
 export interface ApprovalView {
@@ -229,10 +258,15 @@ export interface ApprovalView {
   tool: string;
   detail: string;
   at: string;
-  status: 'pending' | 'allowed' | 'denied';
+  /** cancelled：Agent 那边已不再等这个请求（这一轮已结束或请求被撤回），不能再回答 */
+  status: ApprovalStatus;
   /** 谁回答的：接管的人，或 core（无人接管、交还时按白名单拒绝） */
   by?: string;
   decidedAt?: string;
+  /** 结构化提问（Codex requestUserInput）的问题；有它时卡片按表单作答而不是允许 / 拒绝 */
+  questions?: ApprovalQuestion[];
+  /** 已提交的回答（isSecret 的问题已打码） */
+  answers?: ApprovalAnswers;
 }
 
 /** 审批请求的 id 会成为文件名：只接受 CLI 实际给出的 UUID 一类字符 */
@@ -257,9 +291,46 @@ export function claudeApprovalLine(request: Pick<ApprovalRequest, 'id' | 'input'
     response: allow ? { behavior: 'allow', updatedInput: request.input } : { behavior: 'deny', message } } });
 }
 
-/** 审批卡片上给人看的一行：命令、地址或文件，其余参数截断展示 */
-export function approvalDetail(request: Pick<ApprovalRequest, 'tool' | 'input'>): string {
+/**
+ * 请求里带的结构化问题；没有时空数组。
+ * 只认 Codex 的 requestUserInput：Claude Code 的 AskUserQuestion 权限请求同样带 input.questions，
+ * 但题目没有 id、回答格式也不同，仍按普通工具审批处理。
+ */
+export function questionsOf(request: Pick<ApprovalRequest, 'input' | 'method'>): ApprovalQuestion[] {
+  return request.method === CODEX_USER_INPUT_METHOD && Array.isArray(request.input.questions) ? request.input.questions as ApprovalQuestion[] : [];
+}
+
+/**
+ * 核对结构化提问的回答：只收问到的题，每题至少要有一个非空回答；
+ * 有选项且不允许自己填写（isOther）的题，回答须是其中一项。
+ * @returns 去掉首尾空白与空项后的回答；isSecret 的题原样保留（口令首尾的空白也是口令的一部分），只去掉空串
+ * @throws 回答与问题对不上时给出可展示的原因
+ */
+export function checkAnswers(questions: readonly ApprovalQuestion[], answers: ApprovalAnswers): ApprovalAnswers {
+  const byId = new Map(questions.map(question => [question.id, question]));
+  for (const id of Object.keys(answers)) if (!byId.has(id)) throw new Error(`没有这道题：${id}`);
+  const normalized: ApprovalAnswers = {};
+  for (const question of questions) {
+    const values = (answers[question.id] ?? []).map(value => question.isSecret ? value : value.trim()).filter(Boolean);
+    const name = question.header || question.question;
+    if (!values.length) throw new Error(`请回答「${name}」`);
+    if (question.options?.length && !question.isOther) {
+      const labels = new Set(question.options.map(option => option.label));
+      if (values.some(value => !labels.has(value))) throw new Error(`「${name}」只能从给出的选项中选择`);
+    }
+    normalized[question.id] = values;
+  }
+  return normalized;
+}
+
+/** 审批卡片上给人看的一行：命令、地址或文件，其余参数截断展示；结构化提问取各题的标题与问题 */
+export function approvalDetail(request: Pick<ApprovalRequest, 'tool' | 'input' | 'method'>): string {
   const { input } = request;
+  const questions = questionsOf(request);
+  if (questions.length) {
+    const text = questions.map(question => question.header ? `${question.header}：${question.question}` : question.question).join('；');
+    return text.length > 500 ? `${text.slice(0, 500)}…` : text;
+  }
   const pick = ['command', 'url', 'file_path', 'notebook_path', 'path', 'pattern', 'query'].find(key => typeof input[key] === 'string');
   const text = pick ? String(input[pick]) : JSON.stringify(input);
   return text.length > 500 ? `${text.slice(0, 500)}…` : text;
@@ -422,7 +493,7 @@ export class AttemptInbox {
    * 审批请求与回答：还没回答的为 pending；回答记在 inbox 里，谁、何时、允许还是拒绝。
    * 全量放开时核心自动允许的回答（approval_auto）同样算已回答；同一请求有多次回答时以最早送出的为准。
    */
-  approvals(): Array<ApprovalRequest & { status: 'pending' | 'allowed' | 'denied'; by?: string; decidedAt?: string }> {
+  approvals(): Array<ApprovalRequest & { status: ApprovalStatus; by?: string; decidedAt?: string; answers?: ApprovalAnswers }> {
     const dir = join(this.dir, 'approvals');
     if (!existsSync(dir)) return [];
     const answers = new Map<string, InboxEntry>();
@@ -433,8 +504,9 @@ export class AttemptInbox {
       try {
         const request = JSON.parse(readFileSync(join(dir, name), 'utf8')) as ApprovalRequest;
         const answer = answers.get(request.id);
-        return [{ ...request, status: !answer ? 'pending' as const : answer.allow ? 'allowed' as const : 'denied' as const,
-          ...(answer?.actor ? { by: answer.actor } : {}), ...(answer ? { decidedAt: answer.at } : {}) }];
+        const status: ApprovalStatus = answer ? (answer.allow ? 'allowed' : 'denied') : request.cancelledAt ? 'cancelled' : 'pending';
+        return [{ ...request, status,
+          ...(answer?.actor ? { by: answer.actor } : {}), ...(answer ? { decidedAt: answer.at } : {}), ...(answer?.answers ? { answers: answer.answers } : {}) }];
       } catch { return []; }
     }).sort((a, b) => a.at.localeCompare(b.at));
   }
@@ -442,13 +514,49 @@ export class AttemptInbox {
   /**
    * 回答一次审批（每个请求只回答一次）。
    * @param respond 按协议生成回答，缺省 Claude Code
+   * @param answers 结构化提问的回答：协议行里是原文，inbox 公开摘要里 isSecret 的问题打码
    * @throws 请求不存在或已经回答过
    */
-  answer(requestId: string, allow: boolean, actor: string, message: string, respond: ApprovalResponder = claudeApprovalLine): number {
+  answer(requestId: string, allow: boolean, actor: string, message: string, respond: ApprovalResponder = claudeApprovalLine, answers?: ApprovalAnswers): number {
     const request = this.approvals().find(candidate => candidate.id === requestId);
     if (!request) throw new Error('没有这个审批请求');
+    if (request.status === 'cancelled') throw new Error('这个请求已经作废：Agent 那边已不再等它（这一轮已结束或请求已撤回）');
     if (request.status !== 'pending') throw new Error(`这个请求已经${request.status === 'allowed' ? '允许' : '拒绝'}过了`);
-    return this.send(respond(request, allow, message), { actor, kind: 'approval', requestId, allow, ...(!allow ? { text: message } : {}) });
+    const secret = new Set(questionsOf(request).filter(question => question.isSecret).map(question => question.id));
+    const shown = allow && answers
+      ? Object.fromEntries(Object.entries(answers).map(([id, values]) => [id, secret.has(id) ? values.map(() => '••••') : values]))
+      : undefined;
+    return this.send(respond(request, allow, message, allow ? answers : undefined),
+      { actor, kind: 'approval', requestId, allow, ...(!allow ? { text: message } : {}), ...(shown ? { answers: shown } : {}) });
+  }
+
+  /**
+   * 把还没回答的请求标为作废：Codex 发来 serverRequest/resolved（按请求 id），或请求所属的一轮已结束（按 turnId）。
+   * 只改控制目录里的请求记录，不写 inbox（inbox 的每一条都会送进 CLI）；重放日志时重复调用无副作用。
+   * @returns 这次新作废的请求数
+   */
+  cancelRequests(match: { requestId?: string; turnId?: string }, reason: string): number {
+    const dir = join(this.dir, 'approvals');
+    if (!existsSync(dir) || (!match.requestId && !match.turnId)) return 0;
+    // 先只读请求记录按 id / 轮次筛一遍：大多数一轮结束时根本没有请求，不必读 inbox 找回答
+    const candidates = readdirSync(dir).filter(name => name.endsWith('.json')).flatMap(name => {
+      try {
+        const request = JSON.parse(readFileSync(join(dir, name), 'utf8')) as ApprovalRequest;
+        const hit = (match.requestId !== undefined && request.id === match.requestId) || (match.turnId !== undefined && request.turnId === match.turnId);
+        return hit && !request.cancelledAt ? [{ name, request }] : [];
+      } catch { return []; }
+    });
+    if (!candidates.length) return 0;
+    const answered = new Set(this.entries().filter(entry => (entry.kind === 'approval' || entry.kind === 'approval_auto') && entry.requestId).map(entry => entry.requestId!));
+    let cancelled = 0;
+    for (const { name, request } of candidates) {
+      if (answered.has(request.id)) continue;
+      const file = join(dir, name);
+      writeFileSync(`${file}.tmp`, JSON.stringify({ ...request, cancelledAt: new Date().toISOString(), cancelReason: reason }), { mode: 0o600 });
+      renameSync(`${file}.tmp`, file);
+      cancelled++;
+    }
+    return cancelled;
   }
 
   /** 请求关闭 CLI 的 stdin：转发进程送完已有输入后才关闭；重复调用无副作用 */

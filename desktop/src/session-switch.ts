@@ -83,6 +83,9 @@ export function composerButton(input: { state: SessionState; hasContent: boolean
 
 /** 时间线上交接分隔的文字：「⇄ 交接 · Claude → Codex · 第 4 轮起 · 你补充：…」 */
 export function handoffDividerText(handoff: SessionRoundHandoff, roundNumber: number, nameOf: (agentId: string) => string): string {
+  if (handoff.fresh) {
+    return ['↺ 带摘要新开会话', `${nameOf(handoff.toAgentId)} 换了干净的上下文`, `第 ${roundNumber} 轮起`, ...(handoff.note ? [`你补充：${handoff.note}`] : [])].join(' · ');
+  }
   return [
     '⇄ 交接',
     `${handoff.fromAgentId ? nameOf(handoff.fromAgentId) : '上一位'} → ${nameOf(handoff.toAgentId)}`,

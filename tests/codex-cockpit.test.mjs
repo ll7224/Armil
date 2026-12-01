@@ -14,8 +14,11 @@ import { LocalStageExecutor } from '../src/task-center/local-executor.ts';
 import { AdminTokenStore } from '../src/task-center/auth.ts';
 import { UsageLedger } from '../src/task-center/usage-ledger.ts';
 import { createTaskCenterServer } from '../src/task-center/http.ts';
-import { CockpitSchema, TaskEventSchema } from '../src/task-center/api-contract.ts';
+import { CockpitSchema, SessionSchema, TaskEventSchema } from '../src/task-center/api-contract.ts';
 import { parseCodexRolloutRounds, parseCodexSessionRounds } from '../src/task-center/codex-session.ts';
+import { codexApprovalLine, codexEndedRequests, codexServerRequest } from '../src/task-center/codex-live.ts';
+import { approvalDetail, AttemptInbox, checkAnswers, claudeApprovalRequest, questionsOf } from '../src/task-center/live-input.ts';
+import { SESSION_STATUS_PROMPT } from '../src/task-center/session.ts';
 
 const lines = messages => messages.map(message => JSON.stringify(message)).join('\n');
 const git = (cwd, ...args) => execFileSync('git', ['-C', cwd, ...args], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }).trim();
@@ -194,6 +197,122 @@ test('Codex cockpit supports rounds, permission decisions, full outputs, interru
   assert.equal(h.session().rounds.length, 6);
   h.local.accept(h.stage());
   await until(() => h.store.getWorkItem(h.item.id).status === 'completed');
+});
+
+test('Codex requestUserInput parses into questions and answers with the native answers payload', () => {
+  const line = JSON.stringify({ id: 7, method: 'item/tool/requestUserInput', params: { threadId: 't', turnId: 'u', itemId: 'i', isBlocking: true, questions: [
+    { id: 'a', header: 'A', question: '选一个', options: [{ label: '甲', description: '第一项' }, { label: '' }], isOther: false },
+    { id: 'b', header: '', question: '口令', options: null, isSecret: true },
+    { header: '缺 id', question: '丢掉' },
+  ] } });
+  const request = codexServerRequest(line);
+  assert.equal(request.unsupported, undefined);
+  assert.equal(request.tool, '向你提问');
+  assert.deepEqual(request.input.questions, [
+    { id: 'a', header: 'A', question: '选一个', options: [{ label: '甲', description: '第一项' }] },
+    { id: 'b', header: '', question: '口令', isSecret: true },
+  ]);
+  assert.deepEqual(JSON.parse(codexApprovalLine(request, true, '', { a: ['甲'], b: ['x'], extra: ['忽略'] })), { id: 7, result: { answers: { a: { answers: ['甲'] }, b: { answers: ['x'] } } } });
+  assert.deepEqual(JSON.parse(codexApprovalLine(request, false, '跳过')), { id: 7, result: { answers: {} } });
+  const empty = codexServerRequest(JSON.stringify({ id: 8, method: 'item/tool/requestUserInput', params: { questions: [] } }));
+  assert.equal(empty.unsupported, true);
+});
+
+test('only Codex requestUserInput counts as a structured question; Claude AskUserQuestion stays a normal tool approval', () => {
+  const claude = claudeApprovalRequest(JSON.stringify({ type: 'control_request', request_id: 'req-1', request: { subtype: 'can_use_tool', tool_name: 'AskUserQuestion',
+    input: { questions: [{ question: '用哪个数据库？', header: '数据库', options: [{ label: 'SQLite', description: '本地' }], multiSelect: false }] } } }));
+  assert.deepEqual(questionsOf(claude), [], 'Claude 的题没有 id、回答格式不同，不能当成 Codex 提问');
+  assert.match(approvalDetail(claude), /"questions"/, '仍按普通工具审批显示参数');
+  const codex = codexServerRequest(JSON.stringify({ id: 3, method: 'item/tool/requestUserInput', params: { turnId: 'turn-9', questions: [{ id: 'pw', header: '口令', question: '部署口令？', isSecret: true }, { id: 'n', header: '备注', question: '备注？', isOther: true }] } }));
+  assert.equal(codex.turnId, 'turn-9');
+  assert.equal(questionsOf(codex).length, 2);
+  assert.deepEqual(checkAnswers(questionsOf(codex), { pw: ['  s3cret '], n: ['  备注  '] }), { pw: ['  s3cret '], n: ['备注'] }, '口令原样保留，其他回答去掉首尾空白');
+  assert.throws(() => checkAnswers(questionsOf(codex), { pw: [''], n: ['x'] }), /请回答「口令」/);
+});
+
+test('pending Codex requests are cancelled when Codex resolves them or their turn ends, and cannot be answered afterwards', () => {
+  assert.equal(codexEndedRequests(JSON.stringify({ method: 'item/agentMessage/delta', params: { delta: 'turn/completed' } })), undefined, '只认方法，不认正文里的字样');
+  assert.deepEqual(codexEndedRequests(JSON.stringify({ method: 'serverRequest/resolved', params: { threadId: 't', requestId: 7 } })), { requestId: '7', reason: 'Codex 已撤回这个请求' });
+  assert.deepEqual(codexEndedRequests(JSON.stringify({ method: 'turn/completed', params: { turn: { id: 'turn-1', status: 'interrupted' } } })), { turnId: 'turn-1', reason: '这一轮已结束，请求随之作废' });
+  const inbox = new AttemptInbox(mkdtempSync(join(tmpdir(), 'codex-cancel-')));
+  for (const [id, turnId] of [['1', 'turn-1'], ['2', 'turn-1'], ['3', 'turn-2'], ['4', 'turn-2']]) {
+    inbox.recordRequest(codexServerRequest(JSON.stringify({ id: Number(id), method: 'item/commandExecution/requestApproval', params: { turnId, itemId: `c${id}`, command: `cmd ${id}` } })));
+  }
+  inbox.answer('2', true, 'admin', '', codexApprovalLine);
+  assert.equal(inbox.cancelRequests({ turnId: 'turn-1' }, '这一轮已结束，请求随之作废'), 1, '已回答的不作废');
+  assert.equal(inbox.cancelRequests({ turnId: 'turn-1' }, 'again'), 0, '重放时重复调用无副作用');
+  assert.equal(inbox.cancelRequests({ requestId: '3' }, 'Codex 已撤回这个请求'), 1);
+  assert.deepEqual(Object.fromEntries(inbox.approvals().map(request => [request.id, request.status])), { 1: 'cancelled', 2: 'allowed', 3: 'cancelled', 4: 'pending' });
+  assert.throws(() => inbox.answer('1', true, 'admin', '', codexApprovalLine), /已经作废/);
+  assert.equal(inbox.approvals().find(request => request.id === '1').cancelReason, '这一轮已结束，请求随之作废');
+});
+
+test('Codex cockpit shows requestUserInput as a question card, validates answers and never auto-answers it', async t => {
+  const h = harness(t); h.scheduler.start();
+  await until(() => h.session().state === 'review');
+  await h.local.sendInput(h.stage(), '结构化提问', 'admin');
+  const asked = await until(() => h.session().approvals.find(item => item.status === 'pending'));
+  assert.equal(asked.tool, '向你提问');
+  assert.equal(asked.questions.length, 2);
+  assert.match(asked.detail, /目标：改哪个文件？/);
+  await assert.rejects(h.local.decide(h.stage(), asked.id, true, 'admin', undefined, { target: ['README.md'] }), /请回答「补充」/);
+  await assert.rejects(h.local.decide(h.stage(), asked.id, true, 'admin', undefined, { target: ['别的'], note: ['x'] }), /只能从给出的选项中选择/);
+  await h.local.decide(h.stage(), asked.id, true, 'admin', undefined, { target: ['README.md'], note: [' 只改标题 '] });
+  await until(() => h.session().rounds.length === 2 && h.session().state === 'review');
+  assert.match(h.session().rounds[1].conclusion, /target=README\.md,note=只改标题/);
+  const answered = h.session().approvals.find(item => item.id === asked.id);
+  assert.equal(answered.status, 'allowed');
+  assert.deepEqual(answered.answers, { target: ['README.md'], note: ['只改标题'] });
+  assert.ok(SessionSchema.safeParse(h.session()).success);
+
+  await h.local.setPermissionMode(h.stage(), 'bypassPermissions', 'admin');
+  await h.local.sendInput(h.stage(), '结构化提问', 'admin');
+  const again = await until(() => h.session().approvals.find(item => item.status === 'pending'));
+  await new Promise(resolve => setTimeout(resolve, 200));
+  assert.equal(h.session().approvals.find(item => item.id === again.id).status, 'pending', '全量放开也不能替人作答');
+  await h.local.decide(h.stage(), again.id, false, 'admin');
+  await until(() => h.session().rounds.length === 3 && h.session().state === 'review');
+  assert.match(h.session().rounds[2].conclusion, /没有回答/);
+
+  // 提问还在等的时候打断这一轮：卡片随这一轮结束作废，不再挡住验收
+  await h.local.sendInput(h.stage(), '结构化提问', 'admin');
+  const dropped = await until(() => h.session().approvals.find(item => item.status === 'pending'));
+  await h.local.interrupt(h.stage(), 'admin');
+  await until(() => h.session().state === 'interrupted');
+  await until(() => h.session().approvals.find(item => item.id === dropped.id)?.status === 'cancelled');
+  await assert.rejects(h.local.decide(h.stage(), dropped.id, true, 'admin', undefined, { target: ['README.md'], note: ['x'] }), /已经作废/);
+  assert.ok(SessionSchema.safeParse(h.session()).success);
+});
+
+test('Codex new threads carry the status convention as developerInstructions; legacy threads keep the per-turn suffix after resume', async t => {
+  const h = harness(t); h.scheduler.start();
+  await until(() => h.session().state === 'review');
+  await h.local.sendInput(h.stage(), '第二轮', 'admin');
+  await until(() => h.session().rounds.length === 2 && h.session().state === 'review');
+  const sent = h.requests();
+  const start = sent.find(message => message.method === 'thread/start');
+  assert.equal(start.params.developerInstructions, SESSION_STATUS_PROMPT);
+  const turnTexts = sent.filter(message => message.method === 'turn/start').map(message => message.params.input.map(block => block.text ?? '').join(''));
+  assert.equal(turnTexts.length, 2);
+  assert.ok(turnTexts.every(text => !text.includes(SESSION_STATUS_PROMPT)), '新线程的每轮消息不再拼状态约定');
+  const record = JSON.parse(readFileSync(join(h.config.dataDir, 'control', `${h.stageId}-a1`, 'local.json'), 'utf8'));
+  assert.equal(record.statusInThread, true);
+
+  // 模拟升级前开的线程：交出后去掉标记再接回，resume 不带 developerInstructions，每轮照旧拼
+  await h.local.escape(h.stage(), 'now', 'admin');
+  await until(() => h.stage().status === 'needs_attention');
+  const recordPath = join(h.config.dataDir, 'control', `${h.stageId}-a1`, 'local.json');
+  const legacy = JSON.parse(readFileSync(recordPath, 'utf8')); delete legacy.statusInThread;
+  writeFileSync(recordPath, JSON.stringify(legacy));
+  await h.scheduler.controlWorkItem(h.item.id, 'resume', { stageId: h.stageId, attempt: 1 }, 'admin');
+  await until(() => h.stage().attempts === 2 && h.stage().status === 'claimed' && h.session().sessionId);
+  await until(async () => (await h.local.liveState(h.stage())).available);
+  await h.local.sendInput(h.stage(), '旧线程第三轮', 'admin');
+  await until(() => h.requests().some(message => message.method === 'turn/start' && JSON.stringify(message.params.input).includes('旧线程第三轮')));
+  const resume = h.requests().find(message => message.method === 'thread/resume');
+  assert.equal(resume.params.developerInstructions, undefined, 'resume 不带 developerInstructions（Codex 不会补上）');
+  const legacyTurn = h.requests().find(message => message.method === 'turn/start' && JSON.stringify(message.params.input).includes('旧线程第三轮'));
+  assert.ok(legacyTurn.params.input.map(block => block.text ?? '').join('').endsWith(SESSION_STATUS_PROMPT));
 });
 
 test('Codex core restart reattaches the same process and a rejected steer appears only in its retried turn', async t => {

@@ -879,13 +879,26 @@ export const StageApprovalDecisionSchema = z.object({
   decision: z.enum(['allow', 'deny']),
   /** 拒绝原因会随工具结果交给 Agent；允许时忽略。 */
   message: z.string().trim().max(2000).optional(),
+  /** 结构化提问（Codex requestUserInput）的回答：按题 id 给出；allow 即提交，deny 即跳过 */
+  answers: z.record(z.string().max(200), z.array(z.string().max(4000)).max(20)).optional(),
 }).strict().meta({ id: 'StageApprovalDecision' });
+
+/** Agent 向人提出的一道结构化问题 */
+const StageApprovalQuestionSchema = z.object({
+  id: z.string(), header: z.string(), question: z.string(),
+  options: z.array(z.object({ label: z.string(), description: z.string() })).optional().describe('有选项时单选'),
+  isOther: z.boolean().optional().describe('允许不选选项、自己填写'),
+  isSecret: z.boolean().optional().describe('按密码输入；回答在记录里打码'),
+}).meta({ id: 'StageApprovalQuestion' });
 
 /** 接管期间交来的一次工具审批（PC-07 第三片） */
 export const StageApprovalSchema = z.object({
   scope: z.literal('turn').optional(),
   id: z.string(), tool: z.string(), detail: z.string().describe('命令、地址或文件；其余参数截断'), at: z.string(),
-  status: z.enum(['pending', 'allowed', 'denied']), by: z.string().optional().describe('回答的人；core 表示无人接管或交还时按白名单拒绝'), decidedAt: z.string().optional(),
+  status: z.enum(['pending', 'allowed', 'denied', 'cancelled']).describe('cancelled：Agent 那边已不再等这个请求（所属一轮已结束或 Codex 撤回），不能再回答'),
+  by: z.string().optional().describe('回答的人；core 表示无人接管或交还时按白名单拒绝'), decidedAt: z.string().optional(),
+  questions: z.array(StageApprovalQuestionSchema).optional().describe('结构化提问（Codex requestUserInput）；有它时按表单作答'),
+  answers: z.record(z.string(), z.array(z.string())).optional().describe('已提交的回答；isSecret 的题已打码'),
 }).meta({ id: 'StageApproval' });
 
 /** 执行中的 Agent 在做什么（大厅 L6 的第一步：旁观） */
@@ -918,6 +931,8 @@ export const LocalEscapeResultSchema = z.object({ accepted: z.boolean(), pending
 /** 本会话交接：同一会话里换成另一个 Agent 接着做，按 requestId 幂等；补充说明与附件随目标 Agent 的第一条输入送达 */
 export const SessionSwitchSchema = z.object({ requestId: z.string().uuid(), agentId: z.string().min(1).max(64), note: z.string().trim().max(8000).optional(),
   attachments: z.array(z.string().min(1).max(128)).max(10).optional() }).strict().meta({ id: 'SessionSwitch' });
+/** 带摘要新开会话（NX-04）：同一个 Agent 在同一 worktree 开新的原生会话，第一条输入是本会话的结构化摘要 */
+export const SessionForkSummarySchema = z.object({ requestId: z.string().uuid(), note: z.string().trim().max(8000).optional() }).strict().meta({ id: 'SessionForkSummary' });
 export const SessionSwitchResultSchema = z.object({ accepted: z.boolean(), pending: z.boolean() }).meta({ id: 'SessionSwitchResult' });
 export const SessionSwitchCancelSchema = z.object({ cancelled: z.boolean() }).meta({ id: 'SessionSwitchCancel' });
 export const SessionHandoffSchema = z.object({
@@ -963,8 +978,8 @@ export const SessionRoundSchema = z.object({ number: z.number().int(), inputs: z
   diff: z.object({ attempt: z.number().int(), index: z.number().int(), files: z.number().int(), additions: z.number().int(), deletions: z.number().int(), fileList: z.array(LocalDiffFileSchema).optional(), error: z.string().optional() }).optional(),
   intervention: z.object({ id: z.number().int(), category: InterventionCategorySchema, subtype: z.string(), reason: z.string().optional() }).optional(),
   agent: z.object({ id: z.string(), engine: z.string() }).optional(),
-  handoff: z.object({ fromAgentId: z.string().optional(), toAgentId: z.string(), fromAttempt: z.number().int(), note: z.string().optional(), at: z.string(), resumedNative: z.boolean().optional() }).optional(),
-  steps: z.array(z.object({ kind: z.enum(['text', 'read', 'search', 'edit', 'command', 'compact', 'other']), id: z.string(), name: z.string(), text: z.string().optional(), input: z.record(z.string(), z.unknown()).optional(), output: z.string().optional(), status: z.enum(['running', 'ok', 'failed']).optional() })),
+  handoff: z.object({ fromAgentId: z.string().optional(), toAgentId: z.string(), fromAttempt: z.number().int(), note: z.string().optional(), at: z.string(), resumedNative: z.boolean().optional(), fresh: z.boolean().optional().describe('带摘要新开会话：同一个 Agent 换了干净的上下文') }).optional(),
+  steps: z.array(z.object({ kind: z.enum(['text', 'reasoning', 'read', 'search', 'edit', 'command', 'compact', 'other']), id: z.string(), name: z.string(), text: z.string().optional(), input: z.record(z.string(), z.unknown()).optional(), output: z.string().optional(), status: z.enum(['running', 'ok', 'failed']).optional() })),
 }).meta({ id: 'SessionRound' });
 export const SessionHistoryPageSchema = z.object({ stageId: z.string(), attempt: z.number().int(), rounds: z.array(SessionRoundSchema), totalRounds: z.number().int(), hasEarlier: z.boolean(), nextBeforeRound: z.number().int().optional() }).meta({ id: 'SessionHistoryPage' });
 export const SessionContextUsageSchema = z.object({
@@ -972,6 +987,11 @@ export const SessionContextUsageSchema = z.object({
   contextWindowTokens: z.number().int().positive().optional(),
   source: z.enum(['claude', 'codex', 'acp']).optional(),
   updatedAt: z.string().optional(),
+  inputTokens: z.number().int().nonnegative().optional().describe('最近一次请求的提示 token，已归一为含缓存读写（Anthropic / agy 输入不含缓存，Codex 输入已含）'),
+  outputTokens: z.number().int().nonnegative().optional(),
+  cacheReadTokens: z.number().int().nonnegative().optional().describe('命中提示缓存读取的 token'),
+  cacheWriteTokens: z.number().int().nonnegative().optional().describe('写入提示缓存的 token'),
+  cacheHitRate: z.number().min(0).max(1).optional().describe('cacheReadTokens ÷ inputTokens'),
 }).meta({ id: 'SessionContextUsage' });
 export const SessionSchema = z.object({
   stageId: z.string(), attempt: z.number().int(), state: z.enum(['running', 'question', 'review', 'waiting', 'interrupted', 'elsewhere', 'accepted']),
@@ -995,7 +1015,7 @@ export const SessionSchema = z.object({
     message: z.string().optional(),
   }).optional().describe('agy 会话因空闲或切号已优雅休眠，发送下一条消息时会自动按 sessionId 唤醒'),
   retireAfterTurn: z.boolean().optional().describe('检测到 agy 账号变更，当前轮次结束后将自动回收旧账号常驻进程'),
-  pendingSwitch: z.object({ requestId: z.string(), agentId: z.string(), fromAgentId: z.string().optional(), note: z.string().optional(), requestedAt: z.string(), blocked: z.string().optional() }).optional()
+  pendingSwitch: z.object({ requestId: z.string(), agentId: z.string(), fromAgentId: z.string().optional(), note: z.string().optional(), requestedAt: z.string(), blocked: z.string().optional(), fresh: z.boolean().optional().describe('带摘要新开会话') }).optional()
     .describe('已登记、等这一轮结束后执行的本会话交接；blocked 为这一轮已结束、但 worktree 状态不允许交接（如 rebase 做到一半）的原因，处理好后自动交接'),
   pendingInputs: z.array(SessionInputSchema), approvals: z.array(StageApprovalSchema),
   rounds: z.array(SessionRoundSchema),
@@ -1112,8 +1132,15 @@ export const CockpitProjectRemoveResponseSchema = z.object({
   unloadedWorktrees: z.number().int().nonnegative().optional(),
   projects: z.array(CockpitProjectSchema).optional(),
 }).meta({ id: 'CockpitProjectRemoveResponse' });
+export const CockpitSessionItemSchema = z.object({
+  workItem: WorkItemSchema,
+  stage: StageTaskSchema,
+  session: SessionSchema,
+}).meta({ id: 'CockpitSessionItem' });
+
 export const CockpitSchema = z.object({
   available: z.boolean(), reason: z.string().optional(),
+  sessionStream: z.boolean().optional().describe('是否支持按激活会话订阅 SSE 增量流（/api/v1/cockpit/sessions/:stageId/stream）'),
   project: CockpitProjectSchema.optional().describe('默认项目；与 projects 里同 id 的一项相同，保留给只认单项目的旧桌面端'),
   defaultProjectId: z.string().optional().describe('默认项目 id（local.projectId，省略时为第一个本机项目）'),
   projects: z.array(CockpitProjectSchema).optional().describe('驾驶舱纳入的全部本机项目：默认项目置顶，其余按配置顺序'),
@@ -1127,7 +1154,7 @@ export const CockpitSchema = z.object({
   })),
   todayInterventions: InterventionCountsSchema,
   engines: z.array(CockpitEngineStatusSchema).optional(),
-  items: z.array(z.object({ workItem: WorkItemSchema, stage: StageTaskSchema, session: SessionSchema })),
+  items: z.array(CockpitSessionItemSchema),
 }).meta({ id: 'Cockpit' });
 
 /** 审批规则的一条代办（大厅 L7）：命中的条件、证据快照，以及登记 / 执行 / 撤销 / 跳过 */
@@ -1521,7 +1548,7 @@ const SCHEMAS = [
   ConnectionDiagnosticsSchema, ConnectionDiagnosticsResultSchema, SetupChangeSchema, SetupSnapshotSchema, RepositoryCheckSchema, RepositoryCheckResultSchema,
   DiscussionMessageSchema, DiscussionSchema, DiscussionPostSchema, ProjectDiscussionMessageSchema, ProjectDiscussionSchema,ProjectPlanSchema,ProjectPlanDecisionSchema,ProjectSuggestionSchema,ProjectInspectionSchema,ProjectSuggestionsDecisionSchema,ProjectReviewsSchema,ProjectSuggestionsSchema,
   WorkItemControlSchema, WorkItemControlsSchema, MissingReleaseReceiptSchema, ReleaseReceiptInputSchema, WorkItemInstructionInputSchema, WorkItemInstructionSchema, WorkItemInstructionDecisionSchema, WorkItemRelationInputSchema, WorkItemRelationSchema, WorkItemRelationDecisionSchema, WorkItemRelationRemoveSchema, PublishAgentOptionsSchema, ErrorSchema, AttachmentSchema, NewWorkItemSchema, WorkItemSchema, StageTaskSchema, WorkItemDetailSchema,
-  ProjectSummarySchema, SnapshotSchema, ProjectUsageSchema, UsageOverviewSchema, ProgressSchema, StageActivitySchema, SessionSchema, SessionRoundSchema, SessionHistoryMetaSchema, SessionHistoryPageSchema, CockpitProjectSchema, CockpitProjectsAddSchema, CockpitProjectAddItemResultSchema, CockpitProjectsAddResponseSchema, CockpitProjectInspectSchema, CockpitProjectInspectResultSchema, CockpitProjectPatchSchema, CockpitProjectPatchResponseSchema, CockpitProjectsOrderSchema, CockpitProjectsOrderResponseSchema, CockpitProjectRemoveSchema, CockpitProjectRemoveResponseSchema, CockpitSchema, InterventionSchema, InterventionSummarySchema, InterventionCorrectionSchema, SessionEscapeSchema, LocalEscapeResultSchema, SessionSwitchSchema, SessionSwitchResultSchema, SessionSwitchCancelSchema, SessionHandoffSourceSchema, SessionHandoffSchema, SessionHandoffResponseSchema, LocalDiffFileSchema, LocalRoundDiffSchema, LocalDiffResponseSchema, WorktreeFileSchema, PoliciesSchema, PolicyActionSchema, StageLogSchema, TokenSchema,
+  ProjectSummarySchema, SnapshotSchema, ProjectUsageSchema, UsageOverviewSchema, ProgressSchema, StageActivitySchema, SessionSchema, SessionRoundSchema, SessionHistoryMetaSchema, SessionHistoryPageSchema, CockpitProjectSchema, CockpitProjectsAddSchema, CockpitProjectAddItemResultSchema, CockpitProjectsAddResponseSchema, CockpitProjectInspectSchema, CockpitProjectInspectResultSchema, CockpitProjectPatchSchema, CockpitProjectPatchResponseSchema, CockpitProjectsOrderSchema, CockpitProjectsOrderResponseSchema, CockpitProjectRemoveSchema, CockpitProjectRemoveResponseSchema, CockpitSessionItemSchema, CockpitSchema, InterventionSchema, InterventionSummarySchema, InterventionCorrectionSchema, SessionEscapeSchema, LocalEscapeResultSchema, SessionSwitchSchema, SessionSwitchResultSchema, SessionSwitchCancelSchema, SessionHandoffSourceSchema, SessionHandoffSchema, SessionHandoffResponseSchema, LocalDiffFileSchema, LocalRoundDiffSchema, LocalDiffResponseSchema, WorktreeFileSchema, PoliciesSchema, PolicyActionSchema, StageLogSchema, TokenSchema,
   EscalationSchema, NetworkDenialSchema, EscalationDecisionSchema, GateApprovalSchema, GateDecisionSchema,
   ProductArtifactSchema, ClarificationAnswerSchema, CandidateScoreSchema, IssueCandidateSchema, CandidateDecisionSchema,
   IntakeStateSchema, IntakeReportSchema, ThresholdConfirmSchema, DiffSummarySchema, CleanupTaskSchema,
@@ -1536,7 +1563,7 @@ const errors = {
   401: { description: '缺少或无效的管理员令牌', ...json('Error') },
 };
 
-const REQUEST_SCHEMAS = new Set<z.ZodType>([CockpitProjectsAddSchema, CockpitProjectInspectSchema, CockpitProjectPatchSchema, CockpitProjectsOrderSchema, CockpitProjectRemoveSchema, SessionHandoffSchema, StageInputSchema, StageCommandSchema, PermissionModeSchema, SessionModelChangeSchema, SessionEffortChangeSchema, CockpitEngineRefreshSchema, CockpitSkillsRefreshSchema, CockpitSkillToggleSchema, StageApprovalDecisionSchema, PolicySetSchema, CoordinationPostSchema, CoordinationCreateSchema,ProjectInspectionSchema,ProjectSuggestionsDecisionSchema,ProjectPlanDecisionSchema, ConnectionDiagnosticsSchema, DiscussionPostSchema, SetupChangeSchema, RepositoryCheckSchema, WorkItemControlSchema, ReleaseReceiptInputSchema, WorkItemInstructionInputSchema, WorkItemInstructionDecisionSchema, WorkItemRelationInputSchema, WorkItemRelationDecisionSchema, WorkItemRelationRemoveSchema, NewWorkItemSchema, EscalationDecisionSchema, GateDecisionSchema, ClarificationAnswerSchema, CandidateDecisionSchema, ThresholdConfirmSchema, MachineSettingsSchema, WorkItemArchiveSchema, SessionArchiveSchema, SessionWorktreePinSchema, SessionWorktreeBranchSchema, WorktreeSettingsPatchSchema, WorktreeCleanupRequestSchema, SessionDeleteSchema]);
+const REQUEST_SCHEMAS = new Set<z.ZodType>([SessionForkSummarySchema, CockpitProjectsAddSchema, CockpitProjectInspectSchema, CockpitProjectPatchSchema, CockpitProjectsOrderSchema, CockpitProjectRemoveSchema, SessionHandoffSchema, StageInputSchema, StageCommandSchema, PermissionModeSchema, SessionModelChangeSchema, SessionEffortChangeSchema, CockpitEngineRefreshSchema, CockpitSkillsRefreshSchema, CockpitSkillToggleSchema, StageApprovalDecisionSchema, PolicySetSchema, CoordinationPostSchema, CoordinationCreateSchema,ProjectInspectionSchema,ProjectSuggestionsDecisionSchema,ProjectPlanDecisionSchema, ConnectionDiagnosticsSchema, DiscussionPostSchema, SetupChangeSchema, RepositoryCheckSchema, WorkItemControlSchema, ReleaseReceiptInputSchema, WorkItemInstructionInputSchema, WorkItemInstructionDecisionSchema, WorkItemRelationInputSchema, WorkItemRelationDecisionSchema, WorkItemRelationRemoveSchema, NewWorkItemSchema, EscalationDecisionSchema, GateDecisionSchema, ClarificationAnswerSchema, CandidateDecisionSchema, ThresholdConfirmSchema, MachineSettingsSchema, WorkItemArchiveSchema, SessionArchiveSchema, SessionWorktreePinSchema, SessionWorktreeBranchSchema, WorktreeSettingsPatchSchema, WorktreeCleanupRequestSchema, SessionDeleteSchema]);
 
 function componentSchemas(): Record<string, unknown> {
   // Requests are described as clients send them (defaults optional), responses as the core returns them.
@@ -1565,6 +1592,8 @@ export function buildOpenApiDocument(version: string): Record<string, unknown> {
     security: [{ adminToken: [] }],
     paths: {
       '/api/v1/cockpit': { get: { summary: '本机驾驶舱：全部本机项目（按用户排序）、可用 Agent 及其项目、全部项目的按轮会话；history=summary 时只返回每个会话最近一页', parameters: [{ name: 'history', in: 'query', required: false, schema: { type: 'string', enum: ['summary'] } }, { name: 'limit', in: 'query', required: false, schema: { type: 'integer', minimum: 1, maximum: 50, default: 10 } }], responses: { 200: { description: '驾驶舱', ...json('Cockpit') }, 401: errors[401] } } },
+      '/api/v1/cockpit/sessions/{stageId}': { get: { summary: '读取单个驾驶舱会话快照（支持 history=summary&limit=1..50）', parameters: [{ name: 'stageId', in: 'path', required: true, schema: { type: 'string' } }, { name: 'history', in: 'query', required: false, schema: { type: 'string', enum: ['summary'] } }, { name: 'limit', in: 'query', required: false, schema: { type: 'integer', minimum: 1, maximum: 50, default: 10 } }], responses: { 200: { description: '单个会话视图', ...json('CockpitSessionItem') }, ...errors, 404: { description: '阶段不存在', ...json('Error') }, 409: { description: '未启用本机驾驶舱或非驾驶舱会话', ...json('Error') } } } },
+      '/api/v1/cockpit/sessions/{stageId}/stream': { get: { summary: '按激活会话订阅 SSE 增量流（首帧 session.snapshot，轮内增量 session.patch，结构变化重推 session.snapshot，删除推 session.closed）。session.patch 的 round.steps 只带相对上一帧的变化：same 表示元数据沿用，text / output 给完整值、*Append 只给追加部分（at 为起点）、keep* 表示沿用（见 session-stream.ts）；推送出错时核心关闭这条流，客户端退避重连', parameters: [{ name: 'stageId', in: 'path', required: true, schema: { type: 'string' } }, { name: 'limit', in: 'query', required: false, schema: { type: 'integer', minimum: 1, maximum: 50, default: 10 } }], responses: { 200: { description: 'text/event-stream 事件流' }, ...errors, 404: { description: '阶段不存在', ...json('Error') }, 409: { description: '未启用本机驾驶舱或非驾驶舱会话', ...json('Error') } } } },
       '/api/v1/cockpit/projects': { post: { summary: '批量或单个热添加本机文件夹为驾驶舱项目（免重启核心；realpath 去重，曾软移除同路径无损恢复）', requestBody: { required: true, ...json('CockpitProjectsAdd') }, responses: { 200: { description: '逐项添加结果与最新项目列表', ...json('CockpitProjectsAddResponse') }, ...errors, 409: { description: '未启用本机驾驶舱', ...json('Error') } } } },
       '/api/v1/cockpit/projects/inspect': { post: { summary: '预检本机/远端核心主机目录路径与只读 Git 概要（供远端核心与浏览器模式路径输入弹层使用）', requestBody: { required: true, ...json('CockpitProjectInspect') }, responses: { 200: { description: '目录预检结果', ...json('CockpitProjectInspectResult') }, ...errors, 409: { description: '未启用本机驾驶舱', ...json('Error') } } } },
       '/api/v1/cockpit/projects/order': { put: { summary: '持久化驾驶舱侧栏项目拖拽排序（免重启核心）', requestBody: { required: true, ...json('CockpitProjectsOrder') }, responses: { 200: { description: '重排后的项目列表', ...json('CockpitProjectsOrderResponse') }, ...errors, 409: { description: '未启用本机驾驶舱', ...json('Error') } } } },
@@ -1654,6 +1683,9 @@ export function buildOpenApiDocument(version: string): Record<string, unknown> {
         delete: { summary: '取消还没执行的本会话交接；已经开始停当前 Agent 时不能取消',
           parameters: [{ name: 'id', in: 'path', required: true, schema: { type: 'string' } }, stageAttempt, { name: 'requestId', in: 'query', required: false, schema: { type: 'string' } }],
           responses: { 200: { description: '是否取消了一条登记', ...json('SessionSwitchCancel') }, ...errors, 409: { description: '已经在交接或执行尝试已变化', ...json('Error') } } } },
+      '/api/v1/stages/{id}/fork-summary': { post: { summary: '带摘要新开会话：这一轮结束后停止当前 Agent，同一个 Agent 在同一 worktree 上开新的原生会话，第一条输入是本会话的结构化摘要；不计入人工介入，可用 DELETE /switch 取消',
+        parameters: [{ name: 'id', in: 'path', required: true, schema: { type: 'string' } }, stageAttempt], requestBody: { required: true, ...json('SessionForkSummary') },
+        responses: { 202: { description: '已登记；pending 为 true 表示这一轮还在跑，结束后换上下文', ...json('SessionSwitchResult') }, ...errors, 409: { description: '不能换上下文或执行尝试已变化', ...json('Error') } } } },
       '/api/v1/stages/{id}/accept': { post: { summary: '验收驾驶舱会话最后一个已完成轮次，关闭输入并结束工作项',
         parameters: [{ name: 'id', in: 'path', required: true, schema: { type: 'string' } }, stageAttempt],
         responses: { 202: { description: '已提交验收，等待 CLI 退出' }, ...errors, 409: { description: '轮次仍在运行、未声明完成、或执行尝试已变化', ...json('Error') } } } },

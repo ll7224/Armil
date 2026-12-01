@@ -170,6 +170,8 @@ const localCli = config.executor === 'docker'
     agyCommand: config.local.agyCommand,
     codexCommand: config.local.codexCommand,
     agyIdleTimeoutMs: config.local.agyIdleTimeoutMs,
+    idleTimeoutMs: config.local.idleTimeoutMs,
+    handoffSummary: config.local.handoffSummary,
     agyCredentialIsolation: config.local.agyCredentialIsolation,
     ...(modelCatalog ? { modelCatalog } : {}),
     ...(skillCatalog ? { skillCatalog } : {}),

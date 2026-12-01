@@ -180,9 +180,24 @@ export interface StageApproval {
   /** 命令、地址或文件 */
   detail: string;
   at: string;
-  status: 'pending' | 'allowed' | 'denied';
+  /** cancelled：Agent 那边已不再等这个请求（这一轮已结束或请求被撤回），不能再回答 */
+  status: 'pending' | 'allowed' | 'denied' | 'cancelled';
   by?: string;
   decidedAt?: string;
+  /** 结构化提问（Codex requestUserInput）；有它时卡片按表单作答 */
+  questions?: StageApprovalQuestion[];
+  /** 已提交的回答；isSecret 的题已打码 */
+  answers?: Record<string, string[]>;
+}
+
+/** Agent 向人提出的一道结构化问题：有选项时单选，isOther 允许自己填写，isSecret 按密码输入 */
+export interface StageApprovalQuestion {
+  id: string;
+  header: string;
+  question: string;
+  options?: Array<{ label: string; description: string }>;
+  isOther?: boolean;
+  isSecret?: boolean;
 }
 
 export type UnifiedPermissionMode = 'default' | 'auto' | 'bypassPermissions';
