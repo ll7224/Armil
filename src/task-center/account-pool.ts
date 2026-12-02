@@ -152,6 +152,63 @@ export class AccountPoolSelector {
     return maxUsed !== undefined && maxUsed >= eng.rotationPreemptPercent;
   }
 
+  /**
+   * 按与 `pickAccount` 完全一致的就绪过滤、预切阈值分区与策略排序，计算该引擎当前真实的自动接力顺序。
+   * 仅包含 `enabled && status === 'ready'` 的可调度账号，与重复调用 `pickAccount(excludeAccountIds)` 保持 1:1 一致。
+   */
+  failoverOrder(engine: SessionModelEngine, modelHint?: string): LocalAccountRecord[] {
+    const eng = this.registry.getEngine(engine);
+    if (!eng.enabled) return [];
+    const enabled = this.registry.listAccounts(engine).filter(a => a.enabled);
+    if (enabled.length === 0) return [];
+    if (!eng.rotationEnabled) {
+      const chosen = enabled.find(a => a.id === eng.activeAccountId) ?? enabled[0];
+      return chosen && chosen.status === 'ready' ? [chosen] : [];
+    }
+    const healthy = enabled.filter(a => a.status === 'ready');
+    if (healthy.length === 0) return [];
+
+    const sortPartition = (items: LocalAccountRecord[]): LocalAccountRecord[] => {
+      if (eng.rotationEnabled && eng.rotationStrategy === 'quota') {
+        return items
+          .map(account => ({
+            account,
+            score: quotaScore(this.getQuota?.(engine, account.id), engine, modelHint),
+          }))
+          .sort((a, b) => {
+            if (a.score.hasQuota && b.score.hasQuota) {
+              if (b.score.rem5h !== a.score.rem5h) return b.score.rem5h - a.score.rem5h;
+              if (b.score.rem7d !== a.score.rem7d) return b.score.rem7d - a.score.rem7d;
+            } else if (a.score.hasQuota !== b.score.hasQuota) {
+              return a.score.hasQuota ? -1 : 1;
+            }
+            return a.account.sortOrder - b.account.sortOrder;
+          })
+          .map(item => item.account);
+      }
+      const ordered = [...items].sort((a, b) => a.sortOrder - b.sortOrder);
+      if (eng.activeAccountId) {
+        const idx = ordered.findIndex(a => a.id === eng.activeAccountId);
+        if (idx > 0) {
+          const [lead] = ordered.splice(idx, 1);
+          ordered.unshift(lead);
+        }
+      }
+      return ordered;
+    };
+
+    if (eng.rotationEnabled && eng.rotationPreemptPercent !== undefined) {
+      const below: LocalAccountRecord[] = [];
+      const above: LocalAccountRecord[] = [];
+      for (const acct of healthy) {
+        if (this.exceedsPreemptThreshold(engine, acct.id, modelHint)) above.push(acct);
+        else below.push(acct);
+      }
+      return [...sortPartition(below), ...sortPartition(above)];
+    }
+    return sortPartition(healthy);
+  }
+
   /** 选出本次运行应使用的账号 */
   pickAccount(params: PickAccountParams): PickAccountResult {
     const eng = this.registry.getEngine(params.engine);

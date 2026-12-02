@@ -1,7 +1,8 @@
 /**
- * 驾驶舱「引擎与账号管理」全页控制器（AP-05）。
+ * 驾驶舱「引擎与账号管理」全页控制器（AP-05 重设计版）。
  *
- * 负责加载/扫描引擎、路径与环境变量覆盖、ToS 门控自动轮换开关、账号池排序/激活/解除冷却/删除，
+ * 负责加载/扫描引擎、切换「全部池总览 / 单引擎」分类、路径与环境变量覆盖、
+ * ToS 门控自动轮换开关、账号小方块排序/激活/解除冷却/删除/更多菜单，
  * 以及官方 OAuth 浏览器直连 + PTY 兜底登录状态轮询与中转添加。
  */
 import type { CoreClient } from '../api.js';
@@ -11,7 +12,11 @@ import type {
   CockpitRotationStrategy,
 } from '../cockpit.js';
 import { isLoopbackCoreUrl, type NativeOpener } from '../native-open.js';
-import { renderEnginesAccountsView, type EnginesViewModalState } from './engines-accounts.js';
+import {
+  renderEnginesAccountsView,
+  type EnginesViewModalState,
+  type EnginesViewTab,
+} from './engines-accounts.js';
 
 export interface EnginesAccountsControllerOptions {
   host: () => HTMLElement | null;
@@ -36,8 +41,13 @@ function parseEnvText(raw: string): Record<string, string> {
   return out;
 }
 
+function defaultAuthMode(engine: CockpitEngineId): 'bearer' | 'x-api-key' | 'x-goog-api-key' {
+  return engine === 'claude-code' ? 'x-api-key' : engine === 'agy' ? 'x-goog-api-key' : 'bearer';
+}
+
 export class EnginesAccountsController {
   private engines: CockpitEngineFullView[] = [];
+  private selectedTab: EnginesViewTab = 'agy';
   private selectedEngine: CockpitEngineId = 'agy';
   private loading = false;
   private scanning = false;
@@ -54,7 +64,12 @@ export class EnginesAccountsController {
   constructor(private readonly options: EnginesAccountsControllerOptions) {}
 
   async open(engine?: CockpitEngineId): Promise<void> {
-    if (engine) this.selectedEngine = engine;
+    if (engine) {
+      this.selectedTab = engine;
+      this.selectedEngine = engine;
+    } else {
+      this.selectedTab = 'all';
+    }
     this.notice = undefined;
     this.testResult = undefined;
     this.commandDraft = undefined;
@@ -102,6 +117,14 @@ export class EnginesAccountsController {
     return this.engines.find(e => e.engine === this.selectedEngine) ?? this.engines[0];
   }
 
+  private engineForAccount(accountId: string, hintEngine?: string): CockpitEngineFullView | undefined {
+    if (hintEngine) {
+      const matched = this.engines.find(e => e.engine === hintEngine);
+      if (matched) return matched;
+    }
+    return this.engines.find(e => e.accounts.some(a => a.id === accountId)) ?? this.currentEngine();
+  }
+
   private syncDraftsFromCurrent(): void {
     const cur = this.currentEngine();
     if (!cur) return;
@@ -117,8 +140,10 @@ export class EnginesAccountsController {
     const oldInput = host.querySelector<HTMLInputElement>('[data-ea-pty-input]');
     const hadFocus = oldInput && oldInput === document.activeElement;
     if (this.modal?.login && oldInput) this.modal.showPty = oldInput.closest('details')?.open;
+    const cliOpen = Boolean(host.querySelector<HTMLDetailsElement>('.ea-cli-drawer')?.open);
     host.innerHTML = renderEnginesAccountsView({
       engines: this.engines,
+      selectedTab: this.selectedTab,
       selectedEngine: this.selectedEngine,
       loading: this.loading,
       scanning: this.scanning,
@@ -130,6 +155,10 @@ export class EnginesAccountsController {
       modal: this.modal,
       online: this.options.isOnline(),
     });
+    if (cliOpen) {
+      const nextDrawer = host.querySelector<HTMLDetailsElement>('.ea-cli-drawer');
+      if (nextDrawer) nextDrawer.open = true;
+    }
     const input = host.querySelector<HTMLInputElement>('[data-ea-pty-input]');
     if (oldInput && input) { input.value = oldInput.value; if (hadFocus) input.focus(); }
   }
@@ -140,8 +169,17 @@ export class EnginesAccountsController {
     this.bound = true;
 
     host.addEventListener('click', event => {
-      const target = (event.target as HTMLElement | null)?.closest<HTMLElement>('[data-ea-close],[data-ea-scan],[data-ea-select-engine],[data-ea-pick-candidate],[data-ea-test-cmd],[data-ea-save-cmd],[data-ea-refresh-pool],[data-ea-open-add],[data-ea-activate],[data-ea-clear-cooldown],[data-ea-relogin],[data-ea-refresh-one],[data-ea-move-up],[data-ea-move-down],[data-ea-toggle-acct],[data-ea-delete],[data-ea-modal-close],[data-ea-modal-tab],[data-ea-tos-confirm],[data-ea-start-oauth],[data-ea-open-auth-url],[data-ea-pty-send],[data-ea-cancel-login],[data-ea-test-relay],[data-ea-save-relay]');
+      const eventEl = event.target as HTMLElement | null;
+      // Close any open `⋯` overflow menus when clicking outside them
+      for (const openMenu of host.querySelectorAll<HTMLDetailsElement>('details.ea-more-menu[open]')) {
+        if (!eventEl || !openMenu.contains(eventEl)) openMenu.open = false;
+      }
+
+      const target = eventEl?.closest<HTMLElement>('[data-ea-close],[data-ea-scan],[data-ea-select-engine],[data-ea-pick-candidate],[data-ea-test-cmd],[data-ea-save-cmd],[data-ea-refresh-pool],[data-ea-open-add],[data-ea-activate],[data-ea-clear-cooldown],[data-ea-relogin],[data-ea-refresh-one],[data-ea-move-up],[data-ea-move-down],[data-ea-toggle-acct],[data-ea-delete],[data-ea-modal-close],[data-ea-modal-tab],[data-ea-modal-engine],[data-ea-tos-confirm],[data-ea-start-oauth],[data-ea-open-auth-url],[data-ea-pty-send],[data-ea-cancel-login],[data-ea-test-relay],[data-ea-save-relay]');
       if (!target) return;
+
+      const parentMenu = target.closest<HTMLDetailsElement>('details.ea-more-menu[open]');
+      if (parentMenu && !target.matches('summary')) parentMenu.open = false;
 
       if (target.hasAttribute('data-ea-close')) {
         this.dismissLogin();
@@ -153,9 +191,13 @@ export class EnginesAccountsController {
         return;
       }
       if (target.dataset.eaSelectEngine) {
-        this.selectedEngine = target.dataset.eaSelectEngine as CockpitEngineId;
+        const next = target.dataset.eaSelectEngine as EnginesViewTab;
+        this.selectedTab = next;
+        if (next !== 'all') {
+          this.selectedEngine = next;
+          this.syncDraftsFromCurrent();
+        }
         this.notice = undefined;
-        this.syncDraftsFromCurrent();
         this.render();
         return;
       }
@@ -178,24 +220,37 @@ export class EnginesAccountsController {
       if (target.hasAttribute('data-ea-save-cmd')) { void this.saveCommand(); return; }
       if (target.hasAttribute('data-ea-refresh-pool')) { void this.refreshPool(); return; }
       if (target.dataset.eaOpenAdd) {
-        const cur = this.currentEngine();
-        if (!cur) return;
+        const engId = this.currentEngine()?.engine ?? this.selectedEngine;
         this.modal = {
           kind: 'add-account',
-          engine: cur.engine,
+          engine: engId,
+          allowPickEngine: this.selectedTab === 'all',
           tab: target.dataset.eaOpenAdd === 'relay' ? 'relay' : 'oauth',
           relayKind: 'relay',
-          authMode: cur.engine === 'claude-code' ? 'x-api-key' : cur.engine === 'agy' ? 'x-goog-api-key' : 'bearer',
+          authMode: defaultAuthMode(engId),
         };
         this.render();
         return;
       }
-      if (target.dataset.eaActivate) { void this.activateAccount(target.dataset.eaActivate); return; }
+      if (target.dataset.eaModalEngine && this.modal?.kind === 'add-account' && !this.modal.login) {
+        const nextEng = target.dataset.eaModalEngine as CockpitEngineId;
+        this.modal = {
+          ...this.modal,
+          engine: nextEng,
+          authMode: defaultAuthMode(nextEng),
+          error: undefined,
+          testMessage: undefined,
+        };
+        this.render();
+        return;
+      }
+      const acctEngineHint = target.dataset.eaAcctEngine;
+      if (target.dataset.eaActivate) { void this.activateAccount(target.dataset.eaActivate, acctEngineHint); return; }
       if (target.dataset.eaClearCooldown) { void this.clearCooldown(target.dataset.eaClearCooldown); return; }
-      if (target.dataset.eaRelogin) { void this.reloginAccount(target.dataset.eaRelogin); return; }
-      if (target.dataset.eaRefreshOne) { void this.refreshPool(target.dataset.eaRefreshOne); return; }
-      if (target.dataset.eaMoveUp) { void this.moveAccount(target.dataset.eaMoveUp, -1); return; }
-      if (target.dataset.eaMoveDown) { void this.moveAccount(target.dataset.eaMoveDown, 1); return; }
+      if (target.dataset.eaRelogin) { void this.reloginAccount(target.dataset.eaRelogin, acctEngineHint); return; }
+      if (target.dataset.eaRefreshOne) { void this.refreshPool(target.dataset.eaRefreshOne, acctEngineHint); return; }
+      if (target.dataset.eaMoveUp) { void this.moveAccount(target.dataset.eaMoveUp, -1, acctEngineHint); return; }
+      if (target.dataset.eaMoveDown) { void this.moveAccount(target.dataset.eaMoveDown, 1, acctEngineHint); return; }
       if (target.dataset.eaToggleAcct) {
         void this.toggleAccount(target.dataset.eaToggleAcct, target.dataset.eaNextEnabled === '1');
         return;
@@ -417,17 +472,28 @@ export class EnginesAccountsController {
     this.render();
   }
 
-  private async refreshPool(accountId?: string): Promise<void> {
-    const cur = this.currentEngine();
-    if (!cur) return;
+  private async refreshPool(accountId?: string, engineHint?: string): Promise<void> {
     this.refreshingAccounts = true;
     this.render();
     try {
-      const res = await this.options.client.refreshCockpitEngineAccounts(cur.engine, {
-        ...(accountId ? { accountId } : {}),
-        force: true,
-      });
-      this.replaceEngine(res.engine);
+      if (accountId) {
+        const targetEng = this.engineForAccount(accountId, engineHint);
+        if (targetEng) {
+          const res = await this.options.client.refreshCockpitEngineAccounts(targetEng.engine, { accountId, force: true });
+          this.replaceEngine(res.engine);
+        }
+      } else if (this.selectedTab === 'all') {
+        for (const eng of this.engines.filter(e => e.enabled && e.installed)) {
+          const res = await this.options.client.refreshCockpitEngineAccounts(eng.engine, { force: true });
+          this.replaceEngine(res.engine);
+        }
+      } else {
+        const cur = this.currentEngine();
+        if (cur) {
+          const res = await this.options.client.refreshCockpitEngineAccounts(cur.engine, { force: true });
+          this.replaceEngine(res.engine);
+        }
+      }
       this.options.onMutated();
     } catch (error) {
       this.notice = { text: (error as Error).message, tone: 'error' };
@@ -437,11 +503,11 @@ export class EnginesAccountsController {
     }
   }
 
-  private async activateAccount(accountId: string): Promise<void> {
-    const cur = this.currentEngine();
-    if (!cur) return;
+  private async activateAccount(accountId: string, engineHint?: string): Promise<void> {
+    const targetEng = this.engineForAccount(accountId, engineHint);
+    if (!targetEng) return;
     try {
-      const res = await this.options.client.activateCockpitAccount(cur.engine, accountId);
+      const res = await this.options.client.activateCockpitAccount(targetEng.engine, accountId);
       this.replaceEngine(res.engine);
       this.notice = {
         text: res.retiredSessions > 0
@@ -490,16 +556,16 @@ export class EnginesAccountsController {
     this.render();
   }
 
-  private async moveAccount(accountId: string, delta: -1 | 1): Promise<void> {
-    const cur = this.currentEngine();
-    if (!cur) return;
-    const ids = cur.accounts.map(a => a.id);
+  private async moveAccount(accountId: string, delta: -1 | 1, engineHint?: string): Promise<void> {
+    const targetEng = this.engineForAccount(accountId, engineHint);
+    if (!targetEng) return;
+    const ids = targetEng.accounts.map(a => a.id);
     const idx = ids.indexOf(accountId);
     const nextIdx = idx + delta;
     if (idx < 0 || nextIdx < 0 || nextIdx >= ids.length) return;
     [ids[idx], ids[nextIdx]] = [ids[nextIdx], ids[idx]];
     try {
-      const res = await this.options.client.reorderCockpitAccounts(cur.engine, ids);
+      const res = await this.options.client.reorderCockpitAccounts(targetEng.engine, ids);
       this.replaceEngine(res.engine);
       this.options.onMutated();
     } catch (error) {
@@ -508,11 +574,6 @@ export class EnginesAccountsController {
     this.render();
   }
 
-  /**
-   * 仅在连接远端核心时自动代开授权链接（每个登录会话最多一次）；
-   * 本机核心下未修改的原生 CLI（agy / codex / claude）自身已拉起系统浏览器，前端不再重复自动打开，
-   * 仍保留弹窗内的「在浏览器打开授权页」按钮供手动补开。
-   */
   private maybeAutoOpenAuthUrl(loginId: string, authUrl?: string): void {
     if (!authUrl || this.autoOpenedLoginId === loginId) return;
     if (isLoopbackCoreUrl(this.options.client.baseUrl)) return;
@@ -520,21 +581,21 @@ export class EnginesAccountsController {
     void this.openBrowserUrl(authUrl);
   }
 
-  private async reloginAccount(accountId: string): Promise<void> {
-    const cur = this.currentEngine();
-    if (!cur) return;
-    this.modal = { kind: 'add-account', engine: cur.engine, tab: 'oauth', busy: true };
+  private async reloginAccount(accountId: string, engineHint?: string): Promise<void> {
+    const targetEng = this.engineForAccount(accountId, engineHint);
+    if (!targetEng) return;
+    this.modal = { kind: 'add-account', engine: targetEng.engine, tab: 'oauth', busy: true };
     this.render();
     try {
       const pending = this.modal;
-      const res = await this.options.client.startCockpitAccountLogin(cur.engine, { accountId });
+      const res = await this.options.client.startCockpitAccountLogin(targetEng.engine, { accountId });
       if (this.modal !== pending) { await this.options.client.cancelCockpitLogin(res.login.loginId); return; }
-      this.modal = { kind: 'add-account', engine: cur.engine, tab: 'oauth', login: res.login };
+      this.modal = { kind: 'add-account', engine: targetEng.engine, tab: 'oauth', login: res.login };
       this.autoOpenedLoginId = undefined;
       this.maybeAutoOpenAuthUrl(res.login.loginId, res.login.authUrl);
       this.startLoginPoll(res.login.loginId);
     } catch (error) {
-      this.modal = { kind: 'add-account', engine: cur.engine, tab: 'oauth', error: (error as Error).message };
+      this.modal = { kind: 'add-account', engine: targetEng.engine, tab: 'oauth', error: (error as Error).message };
     }
     this.render();
   }

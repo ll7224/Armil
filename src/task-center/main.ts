@@ -232,7 +232,7 @@ const authManager = localCli instanceof LocalStageExecutor && engineAccounts ? n
 if (modelCatalog && localCli instanceof LocalStageExecutor) {
   modelCatalog.setAgyAccountChangeHandler(event => {
     const count = localCli.reconcileAgyAccountChange(event);
-    console.log(`[task-center] 检测到 agy 账号变更${event.nextAccountLabel ? `（${event.nextAccountLabel}）` : ''}，已通知回收 ${count} 个旧账号常驻会话`);
+    console.log(`[task-center] 检测到 Antigravity 账号变更${event.nextAccountLabel ? `（${event.nextAccountLabel}）` : ''}，已通知回收 ${count} 个旧账号常驻会话`);
   });
   modelCatalog.setCodexVersionChangeHandler(event => {
     const count = localCli.reconcileCodexVersionDrift(event.nextVersion);
@@ -279,7 +279,7 @@ const scheduler = new TaskScheduler(store, executor, () => projectRegistry.allPr
   // 只有在 Worker 中运行的 CLI 引擎依赖 Docker；direct 与核心内置步骤不受影响
   // 有在线的远端机器时，本机 Docker 不可用也不妨碍 CLI 阶段（会派给远端）
   engineUnavailable: engine => nativeLocal
-    ? (engine === 'claude-code' || engine === 'agy' || engine === 'codex' || engine === 'core' ? undefined : '本机驾驶舱当前只接入 Claude Code、Codex 与 agy')
+    ? (engine === 'claude-code' || engine === 'agy' || engine === 'codex' || engine === 'core' ? undefined : '本机驾驶舱当前只接入 Claude Code、Codex 与 Antigravity')
     : (engine === 'direct' || engine === 'core' || remote?.anyOnline() ? undefined : dockerUnavailable),
   ...(remote ? { machines: remote } : {}),
   ...(cliSlots ? { cliSlots } : {}),
@@ -374,6 +374,7 @@ const server = createTaskCenterServer({
     ...(cliScanner ? { cliScanner } : {}),
     ...(authManager ? { authManager } : {}),
     ...(accountPool ? { accountPool } : {}),
+    ...(config.pricing.length ? { pricing: config.pricing } : {}),
   } } : {}),
   ...(remote ? { machines: { store: machines, remote, entryUrl: workerEntryUrl(config.workerEntry!), onRevoke: id => workerEntry?.dropMachine(id) } } : {}),
 }, config.listen.tls);

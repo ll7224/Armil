@@ -850,8 +850,8 @@ export class LocalStageExecutor implements StageExecutor {
       if (record.authAccountKey && event.nextAccountKey && record.authAccountKey === event.nextAccountKey) continue;
       if (!record.authAccountKey && !event.previousAccountKey && !event.nextAccountKey) continue;
       const message = event.nextAccountLabel
-        ? `检测到 agy 已切换账号（${event.nextAccountLabel}），旧账号进程已回收；下次发消息将按新账号自动恢复`
-        : '检测到 agy 账号已变更，旧账号进程已回收；下次发消息将自动恢复';
+        ? `检测到 Antigravity 已切换账号（${event.nextAccountLabel}），旧账号进程已回收；下次发消息将按新账号自动恢复`
+        : '检测到 Antigravity 账号已变更，旧账号进程已回收；下次发消息将自动恢复';
       const req: RetireRequestPayload = {
         reason: 'account_changed',
         message,
@@ -873,6 +873,18 @@ export class LocalStageExecutor implements StageExecutor {
    */
   usesAccount(id: string): boolean {
     return [...this.activeRuns.values()].some(r => readJson<LocalRecord>(join(r.dir, 'local.json'))?.accountId === id);
+  }
+
+  /** 统计各账号当前常驻或运行中的会话数量（供账号管理页小方块展示活跃占用） */
+  countActiveSessionsByAccount(): Map<string, number> {
+    const counts = new Map<string, number>();
+    for (const run of this.activeRuns.values()) {
+      const rec = readJson<LocalRecord>(join(run.dir, 'local.json'));
+      if (!rec) continue;
+      const key = rec.accountId ?? (rec.authMode !== 'api-key' ? `host_default:${rec.engine ?? 'claude-code'}` : undefined);
+      if (key) counts.set(key, (counts.get(key) ?? 0) + 1);
+    }
+    return counts;
   }
 
   sessionEngine(stage: StageTask): SessionModelEngine | undefined {

@@ -392,7 +392,7 @@ test('cockpit DOM: persistent left rail Skills workspace, /MODEL -> effort drill
 
   // 切换单引擎视角（agy）展示诊断与诚实生效边界说明
   document.querySelector('[data-skills-tab="agy"]').click();
-  assert.match(document.querySelector('[data-skills-workspace]').textContent, /agy 暂无单条原生禁用开关/);
+  assert.match(document.querySelector('[data-skills-workspace]').textContent, /Antigravity 暂无单条原生禁用开关/);
   assert.match(document.querySelector('[data-skills-workspace]').textContent, /悬空软链/);
 
   // 切回全部并点击 Claude 开关

@@ -388,5 +388,5 @@ export function scopeBadgeLabel(scope: SlashSkillItem['scope'] | string, overrid
 }
 
 export function engineSkillDisplayName(engine: SkillEngine | string): string {
-  return engine === 'agy' ? 'agy' : engine === 'codex' ? 'Codex' : 'Claude';
+  return engine === 'agy' ? 'Antigravity' : engine === 'codex' ? 'Codex' : 'Claude';
 }

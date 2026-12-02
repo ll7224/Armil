@@ -204,7 +204,7 @@ export function validateSessionModel(engine: string, model: string, knownAgyValu
     throw new Error('模型名称格式无效：须为 1 到 160 个非空白控制字符');
   }
   if (engine === 'agy' && knownAgyValues?.length && !knownAgyValues.includes(trimmed)) {
-    throw new Error(`agy ACP 当前不支持模型 ${trimmed}（可选：${knownAgyValues.join('、')}）`);
+    throw new Error(`Antigravity ACP 当前不支持模型 ${trimmed}（可选：${knownAgyValues.join('、')}）`);
   }
   return trimmed;
 }

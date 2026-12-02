@@ -176,6 +176,13 @@ test('cockpit DOM: left icon rail hosts popovers, collapses nav, displays relay/
         accountLabel: 'w***@example.com',
         quotaState: 'available',
         quota: { windows: [{ label: '5h', windowMinutes: 300, usedPercent: 24, resetsAt: new Date(Date.now() + 90 * 60_000).toISOString() }] },
+        usageSummary: {
+          window5h: { tokens: 9_600_000, inputTokens: 400_000, outputTokens: 120_000, cacheReadTokens: 9_080_000, cacheWriteTokens: 0, costUsd: 3.18 },
+          window7d: { tokens: 112_400_000, inputTokens: 3_000_000, outputTokens: 1_200_000, cacheReadTokens: 108_200_000, cacheWriteTokens: 0, costUsd: 42.8, unpricedTokens: 10_000 },
+          total: { tokens: 548_000_000, inputTokens: 15_000_000, outputTokens: 6_000_000, cacheReadTokens: 527_000_000, cacheWriteTokens: 0, costUsd: 218.5 },
+          cacheHitRate: 0.94,
+          activeSessions: 1,
+        },
         modelCount: 35,
         probedAt: new Date().toISOString(),
       },
@@ -193,6 +200,12 @@ test('cockpit DOM: left icon rail hosts popovers, collapses nav, displays relay/
             { label: 'Claude/GPT · 7d', windowMinutes: 10080, usedPercent: 0 },
           ],
           creditsSummary: 'AI Credits 余额 50',
+        },
+        usageSummary: {
+          window5h: { tokens: 0, inputTokens: 0, outputTokens: 0, cacheReadTokens: 0, cacheWriteTokens: 0, costUsd: null, unmeterableCalls: 1 },
+          window7d: { tokens: 80_000, inputTokens: 60_000, outputTokens: 20_000, cacheReadTokens: 0, cacheWriteTokens: 0, costUsd: null, unpricedTokens: 80_000 },
+          total: { tokens: 80_000, inputTokens: 60_000, outputTokens: 20_000, cacheReadTokens: 0, cacheWriteTokens: 0, costUsd: null, unpricedTokens: 80_000 },
+          activeSessions: 0,
         },
         modelCount: 11,
         probedAt: new Date().toISOString(),
@@ -270,6 +283,21 @@ test('cockpit DOM: left icon rail hosts popovers, collapses nav, displays relay/
   assert.doesNotMatch(enginesPopover.textContent, /即将重置/, 'epoch 0 reset_time must not display as resetting soon');
   assert.match(enginesPopover.textContent, /中转 · vm2api/);
   assert.match(enginesPopover.textContent, /403 vm2api: api_key_expired/);
+  // Unified brand icons, clean probe copy, and spend/token telemetry matching full account page
+  assert.doesNotMatch(enginesPopover.textContent, /刚刚前检查/);
+  assert.match(enginesPopover.textContent, /刚刚检查/);
+  const engineCards = enginesPopover.querySelectorAll('.cockpit-engine-card');
+  assert.equal(engineCards.length, 3);
+  for (const card of engineCards) {
+    assert.ok(card.querySelector('.ea-brand-glyph svg'), 'engine status card must render brand SVG icon');
+  }
+  assert.match(enginesPopover.textContent, /Antigravity/);
+  assert.match(enginesPopover.textContent, /\$3\.18/);
+  assert.match(enginesPopover.textContent, /9\.6M tok/);
+  assert.match(enginesPopover.textContent, /\$42\.80\+/);
+  assert.match(enginesPopover.textContent, /Cache 94%/);
+  assert.match(enginesPopover.textContent, /费用未知/);
+  assert.match(enginesPopover.textContent, /缺少明细/);
 
   // New session strip hides engine summary line while keeping refresh action
   const strip = document.querySelector('[data-new-engine-strip]');

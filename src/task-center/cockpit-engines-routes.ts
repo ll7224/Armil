@@ -25,9 +25,10 @@ import type { LocalModelCatalog, SessionModelEngine } from './session-model.js';
 import type { LocalSkillCatalog } from './session-skills.js';
 import type { LocalStageExecutor } from './local-executor.js';
 import type { TaskStore } from './store.js';
-import type { ProjectConfig, UpstreamAuthMode } from './config.js';
+import type { ModelPrice, ProjectConfig, UpstreamAuthMode } from './config.js';
 import { cleanupAccountIsolationDir } from './account-isolation.js';
 import { CLI_INSTALL_HINTS } from './cli-scanner.js';
+import { collectAccountUsageSummaries, type CockpitAccountUsageSummary } from './account-usage.js';
 
 export interface CockpitEnginesRouteContext {
   dataDir: string;
@@ -39,6 +40,7 @@ export interface CockpitEnginesRouteContext {
   accountPool: AccountPoolSelector;
   modelCatalog?: LocalModelCatalog;
   skillCatalog?: LocalSkillCatalog;
+  pricing?: readonly ModelPrice[];
   defaultProject?: () => ProjectConfig | undefined;
   engineForAgent?: (agentId: string) => string | undefined;
   confirmRotation?: (stage: import('./store.js').StageTask, item: import('./store.js').WorkItem, attempt: number) => Promise<void>;
@@ -53,6 +55,7 @@ export interface CockpitAccountView extends LocalAccountRecord {
   modelCount?: number;
   probedAt?: string;
   refreshing?: boolean;
+  usageSummary?: CockpitAccountUsageSummary;
 }
 
 export interface CockpitEngineFullView {
@@ -74,6 +77,7 @@ export interface CockpitEngineFullView {
   candidates: CliScanEntry['candidates'];
   installHint: CliScanEntry['installHint'];
   poolSummary: ReturnType<EngineAccountRegistry['poolSummary']>;
+  failoverOrder?: string[];
   accounts: CockpitAccountView[];
   status: ReturnType<LocalModelCatalog['engineStatus']> | undefined;
 }
@@ -82,6 +86,7 @@ function buildAccountView(
   acct: LocalAccountRecord,
   activeAccountId: string | undefined,
   modelCatalog?: LocalModelCatalog,
+  usageSummary?: CockpitAccountUsageSummary,
 ): CockpitAccountView {
   const catalog = modelCatalog?.accountCatalog(acct.engine, acct.id);
   const refreshing = modelCatalog?.isAccountRefreshing(acct.engine, acct.id);
@@ -93,15 +98,27 @@ function buildAccountView(
     ...(catalog ? { modelCount: catalog.options.length } : {}),
     ...(catalog?.probedAt ? { probedAt: catalog.probedAt } : {}),
     ...(refreshing ? { refreshing: true } : {}),
+    ...(usageSummary ? { usageSummary } : {}),
   };
 }
 
-export function buildEngineFullView(ctx: CockpitEnginesRouteContext, engine: SessionModelEngine): CockpitEngineFullView {
+export function buildEngineFullView(
+  ctx: CockpitEnginesRouteContext,
+  engine: SessionModelEngine,
+  precomputedUsage?: ReadonlyMap<string, CockpitAccountUsageSummary>,
+): CockpitEngineFullView {
   const rec = ctx.engineAccounts.getEngine(engine);
   const scan = ctx.cliScanner.getCached(engine);
   const active = ctx.engineAccounts.getActiveAccount(engine);
   const activeAccountId = active?.id ?? rec.activeAccountId;
-  const accounts = ctx.engineAccounts.listAccounts(engine).map(acct => buildAccountView(acct, activeAccountId, ctx.modelCatalog));
+  const rawAccounts = ctx.engineAccounts.listAccounts(engine);
+  const usageMap = precomputedUsage ?? collectAccountUsageSummaries({
+    dataDir: ctx.dataDir,
+    accounts: rawAccounts,
+    activeSessionsByAccount: ctx.executor.countActiveSessionsByAccount?.(),
+    pricing: ctx.pricing,
+  });
+  const accounts = rawAccounts.map(acct => buildAccountView(acct, activeAccountId, ctx.modelCatalog, usageMap.get(acct.id)));
   const installed = Boolean(scan?.installed || rec.lastDetectedPath || rec.customCommand?.length);
   const baseStatus = ctx.modelCatalog?.engineStatus(engine);
   const skillCounts = ctx.skillCatalog ? ctx.skillCatalog.engineSkillCounts(engine, ctx.defaultProject?.()) : undefined;
@@ -124,19 +141,29 @@ export function buildEngineFullView(ctx: CockpitEnginesRouteContext, engine: Ses
     candidates: scan?.candidates ?? [],
     installHint: scan?.installHint ?? CLI_INSTALL_HINTS[engine],
     poolSummary: ctx.engineAccounts.poolSummary(engine),
+    failoverOrder: ctx.accountPool.failoverOrder(engine).map(a => a.id),
     accounts,
     status: baseStatus ? { ...baseStatus, ...(skillCounts ?? {}) } : undefined,
   };
 }
 
 export function buildAllEnginesFullView(ctx: CockpitEnginesRouteContext): CockpitEngineFullView[] {
-  return BUILTIN_COCKPIT_ENGINES.map(engine => buildEngineFullView(ctx, engine));
+  const allAccounts = BUILTIN_COCKPIT_ENGINES.flatMap(eng => ctx.engineAccounts.listAccounts(eng));
+  const usageMap = collectAccountUsageSummaries({
+    dataDir: ctx.dataDir,
+    accounts: allAccounts,
+    activeSessionsByAccount: ctx.executor.countActiveSessionsByAccount?.(),
+    pricing: ctx.pricing,
+  });
+  return BUILTIN_COCKPIT_ENGINES.map(engine => buildEngineFullView(ctx, engine, usageMap));
 }
 
-/** 为 GET /api/v1/cockpit 里的每个引擎卡片补充池摘要与快捷切号下拉预览 */
+/** 为 GET /api/v1/cockpit 里的每个引擎卡片补充池摘要、当前账号用量折算与快捷切号下拉预览 */
 export function enrichCockpitEngineStatus<T extends { engine: SessionModelEngine }>(
   status: T,
-  ctx?: Pick<CockpitEnginesRouteContext, 'engineAccounts' | 'cliScanner' | 'modelCatalog'>,
+  ctx?: Pick<CockpitEnginesRouteContext, 'engineAccounts' | 'cliScanner' | 'modelCatalog'> & {
+    usageByAccount?: ReadonlyMap<string, CockpitAccountUsageSummary>;
+  },
 ) {
   if (!ctx) return status;
   const rec = ctx.engineAccounts.getEngine(status.engine);
@@ -144,11 +171,13 @@ export function enrichCockpitEngineStatus<T extends { engine: SessionModelEngine
   const accounts = ctx.engineAccounts.listAccounts(status.engine);
   const scan = ctx.cliScanner.getCached(status.engine);
   const activeCatalog = active ? ctx.modelCatalog?.accountCatalog(status.engine, active.id) : undefined;
+  const activeUsage = active ? ctx.usageByAccount?.get(active.id) : undefined;
   return {
     ...status,
     ...(active?.accountLabel ? { accountLabel: active.accountLabel } : {}),
     ...(active?.routeLabel ? { routeLabel: active.routeLabel } : {}),
     ...(activeCatalog?.quota ? { quota: activeCatalog.quota, quotaState: 'available' as const } : {}),
+    ...(activeUsage ? { usageSummary: activeUsage } : {}),
     enabled: rec.enabled,
     installed: Boolean(scan?.installed || rec.lastDetectedPath || rec.customCommand?.length),
     ...(active ? { activeAccountId: active.id, activeAccountName: active.label } : {}),

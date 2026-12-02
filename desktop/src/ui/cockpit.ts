@@ -8,8 +8,9 @@ import { LiveBoard, type ConnectionState } from '../live-board.js';
 import { AuthError, StreamGoneError, StreamUnsupportedError, streamSessionEvents } from '../sse.js';
 import { CockpitNotificationTracker, sendCockpitNotification, shouldSuppressCockpitNotification } from '../notifications.js';
 import { desktopSessionTerminal, type SessionTerminal, type TerminalSession } from '../session-terminal.js';
-import { agentsForProject, applySessionStreamPatch, buildProcessBlocks, cockpitProjects, disambiguateProjectNames, projectRowTooltip, reorderProjectIds, SessionViewCache, summarizeProjectAdd, type CockpitEngineId, type CockpitProjectAccountPolicy, type CockpitProjectInspectResult, type CockpitProjectRemoveResponse, coercePermissionMode, countActiveLocalSessions, defaultPermissionModeForEngine, diffFileStatusLabel, effectiveAgentModels, effectiveSessionWorkspaceMode, engineLabel, contextThreshold, formatContextTokens, formatQuotaReset, formatSessionContextUsage, promptCacheLines, formatSessionModelHint, formatWorktreeChangeStatus, groupActiveSessionsByProject, isArchivedSession, isValidSessionModelDraft, isWorktreePinned, isWorktreeUnloaded, normalizeSystemEvents, permissionModeLabel, permissionModes, permissionModesForEngine, resolveDefaultWorkspaceMode, resolveModelEffortMeta, resolveNewSessionProject, RUNNING_SILENCE_HINT_MS, runningSilenceMs, sessionDuration, sessionGroups, sessionLabel, sessionModelOptions, sessionStatusDot, shortModelLabel, skillCatalogVersionKey, splitDiffFilePath, suggestWorktreeBranchName, type ActivityIconKind, type CockpitAgent, type CockpitEngineStatus, type CockpitItem, type CockpitProject, type CockpitSnapshot, type DisplaySystemEvent, type InterventionCategory, type LocalDiffResponse, type ProcessBlock, type ProcessInventoryResponse, type ResolvedEffortMeta, type SessionAttachment, type SessionDeletePreview, type SessionInput, type SessionInputSkill, type SessionModelOption, type SessionRound, type SessionStep, type SessionStreamPatch, type SessionSystemEvent, type SkillEngine, type WorktreeCleanupTarget, type WorktreeFile, type WorktreeInventoryItem, type WorktreeTreeResponse, latestSessionTokenSpeed, roundTokenSpeed } from '../cockpit.js';
+import { agentDisplayName, agentsForProject, applySessionStreamPatch, buildProcessBlocks, cockpitProjects, disambiguateProjectNames, projectRowTooltip, reorderProjectIds, SessionViewCache, summarizeProjectAdd, type CockpitEngineId, type CockpitProjectAccountPolicy, type CockpitProjectInspectResult, type CockpitProjectRemoveResponse, coercePermissionMode, countActiveLocalSessions, defaultPermissionModeForEngine, diffFileStatusLabel, effectiveAgentModels, effectiveSessionWorkspaceMode, engineLabel, contextThreshold, formatContextTokens, formatQuotaReset, formatSessionContextUsage, promptCacheLines, formatSessionModelHint, formatWorktreeChangeStatus, groupActiveSessionsByProject, isArchivedSession, isValidSessionModelDraft, isWorktreePinned, isWorktreeUnloaded, normalizeSystemEvents, permissionModeLabel, permissionModes, permissionModesForEngine, resolveDefaultWorkspaceMode, resolveModelEffortMeta, resolveNewSessionProject, RUNNING_SILENCE_HINT_MS, runningSilenceMs, sessionDuration, sessionGroups, sessionLabel, sessionModelOptions, sessionStatusDot, shortModelLabel, skillCatalogVersionKey, splitDiffFilePath, suggestWorktreeBranchName, type ActivityIconKind, type CockpitAgent, type CockpitEngineStatus, type CockpitItem, type CockpitProject, type CockpitSnapshot, type DisplaySystemEvent, type InterventionCategory, type LocalDiffResponse, type ProcessBlock, type ProcessInventoryResponse, type ResolvedEffortMeta, type SessionAttachment, type SessionDeletePreview, type SessionInput, type SessionInputSkill, type SessionModelOption, type SessionRound, type SessionStep, type SessionStreamPatch, type SessionSystemEvent, type SkillEngine, type WorktreeCleanupTarget, type WorktreeFile, type WorktreeInventoryItem, type WorktreeTreeResponse, latestSessionTokenSpeed, roundTokenSpeed } from '../cockpit.js';
 import { EnginesAccountsController } from './engines-accounts-controller.js';
+import { formatBucketCost, formatBucketTokens } from './engines-accounts.js';
 import { formatWorktreeBytes, isBlockedInventoryItem, isDirtyInventoryItem, WORKTREE_KIND_LABELS } from './worktrees-settings.js';
 import { processesDialogHtml, type ProcessPolicyDraft } from './processes-settings.js';
 import type { TaskEvent, WorkspaceMode } from '../types.js';
@@ -2226,29 +2227,66 @@ export class CockpitApp {
 
   private renderEngineCardHtml(status: CockpitEngineStatus): string {
     const hasAlert = Boolean(status.lastRuntimeAlert);
-    const hasError = Boolean(status.error);
-    const toneClass = hasAlert ? ' is-alert' : '';
-    const dotClass = hasAlert || hasError ? ' is-stop' : status.routeKind === 'unknown' ? '' : ' is-run';
-    let detailHtml = '';
+    const peakUsed = (status.quota?.windows ?? []).reduce(
+      (max, w) => Math.max(max, Number.isFinite(w.usedPercent) ? w.usedPercent : 0),
+      0,
+    );
+    const toneClass = hasAlert ? ' is-alert' : peakUsed >= 85 ? ' is-warn' : '';
+    const routeTone = hasAlert
+      ? ' is-stop'
+      : status.routeKind === 'official'
+        ? ' is-active'
+        : '';
+
+    let quotaHtml = '';
     if (status.quotaState === 'available' && status.quota?.windows.length) {
       const bars = status.quota.windows.map(win => {
+        const pct = Math.max(0, Math.min(100, Math.round(win.usedPercent)));
         const resetText = formatQuotaReset(win.resetsAt);
-        const warn = win.usedPercent >= 85 ? ' is-warn' : '';
+        const barTone = pct >= 100 ? ' is-stop' : pct >= 85 ? ' is-warn' : '';
         const label = win.label.includes('·') ? win.label : `${win.label} 窗口`;
-        return `<div class="cockpit-quota-row"><div class="cockpit-quota-head"><span>${esc(label)}</span><span class="n"><b>已用 ${win.usedPercent}%</b>${resetText ? ` · ${esc(resetText)}` : ''}</span></div><div class="cockpit-quota-track"><div class="cockpit-quota-bar${warn}" style="width:${Math.max(0, Math.min(100, win.usedPercent))}%"></div></div></div>`;
+        return `<div class="cockpit-quota-row" title="${esc(label)}：已用 ${pct}%">
+          <div class="cockpit-quota-head">
+            <span class="cockpit-quota-label">${esc(label)}</span>
+            <span class="cockpit-quota-stat n"><b class="cockpit-quota-pct${barTone}">已用 ${pct}%</b>${resetText ? `<span class="cockpit-quota-reset"> · ${esc(resetText)}</span>` : ''}</span>
+          </div>
+          <div class="cockpit-quota-track"><div class="cockpit-quota-bar${barTone}" style="width:${pct}%"></div></div>
+        </div>`;
       }).join('');
       const extra = [status.quota.creditsSummary, status.quota.spendControlReached ? '已达消费上限' : ''].filter(Boolean).join(' · ');
-      detailHtml = `<div class="cockpit-quota-list">${bars}${extra ? `<div class="cockpit-engine-sub">${esc(extra)}</div>` : ''}</div>`;
+      quotaHtml = `<div class="cockpit-quota-list">${bars}${extra ? `<div class="cockpit-engine-sub">${esc(extra)}</div>` : ''}</div>`;
     } else {
       const quotaNote = status.quotaState === 'relay'
         ? '中转接入 · 额度由服务端管理'
         : status.quotaState === 'unsupported'
           ? 'CLI 未提供剩余额度接口'
           : '暂未获取到额度信息';
-      detailHtml = `<div class="cockpit-engine-sub"><span>${esc(quotaNote)}</span><span class="n">${status.modelCount} 模型</span></div>`;
+      quotaHtml = `<div class="cockpit-engine-fallback"><span class="cockpit-engine-fallback-state">${esc(quotaNote)}</span><span class="cockpit-engine-fallback-meta n">${status.modelCount} 模型</span></div>`;
     }
+
+    const usage = status.usageSummary;
+    const spendHtml = usage
+      ? `<div class="cockpit-engine-spend" aria-label="等价 API 金额与 Token 统计">
+          ${([
+            { label: '5H', bucket: usage.window5h },
+            { label: '7D', bucket: usage.window7d },
+            { label: '累计', bucket: usage.total, isTotal: true },
+          ] as const).map(item => {
+            const cost = formatBucketCost(item.bucket);
+            const tok = formatBucketTokens(item.bucket);
+            return `<div class="cockpit-spend-cell${'isTotal' in item && item.isTotal ? ' is-total' : ''}">
+              <span class="cockpit-spend-label">${item.label}</span>
+              <span class="cockpit-spend-cost${cost.unknown ? ' is-unknown' : ''}" title="${esc(cost.title)}">${esc(cost.text)}</span>
+              <span class="cockpit-spend-tok">${esc(tok)}</span>
+            </div>`;
+          }).join('')}
+        </div>`
+      : '';
+
     const previewAccounts = status.accountsPreview ?? [];
-    let accountLine = status.accountLabel ? `<div class="cockpit-engine-account">${esc(status.accountLabel)}</div>` : '';
+    let accountLine = status.accountLabel
+      ? `<div class="cockpit-engine-account" title="${esc(status.accountLabel)}">${esc(status.accountLabel)}</div>`
+      : '';
     if (previewAccounts.length >= 2) {
       const optionsHtml = previewAccounts.map(acc => {
         const suffix = !acc.enabled ? ' (已停用)'
@@ -2262,26 +2300,46 @@ export class CockpitApp {
       }).join('');
       accountLine = `<div class="cockpit-engine-account-switch"><select class="cockpit-engine-account-select" data-quick-switch-account="${esc(status.engine)}" aria-label="切换 ${esc(engineLabel(status.engine))} 账号"${this.online ? '' : ' disabled'}>${optionsHtml}</select></div>`;
     }
+
     const poolSummary = status.poolSummary;
-    const poolLine = poolSummary
-      ? `<div class="cockpit-engine-pool-meta"><span>池内 ${poolSummary.ready}/${poolSummary.total} 可用</span><span>${poolSummary.rotationEnabled ? '自动轮换开' : '自动轮换关'}</span></div>`
+    const cacheText = usage?.cacheHitRate !== undefined ? `Cache ${Math.round(usage.cacheHitRate * 100)}%` : '';
+    const poolLeftText = [
+      poolSummary ? `池内 ${poolSummary.ready}/${poolSummary.total} 可用` : '',
+      cacheText,
+    ].filter(Boolean).join(' · ');
+    const poolLine = poolSummary || cacheText
+      ? `<div class="cockpit-engine-pool-meta">
+          <span class="cockpit-engine-pool-left">${esc(poolLeftText)}</span>
+          ${poolSummary ? `<span class="cockpit-engine-rot-tag${poolSummary.rotationEnabled ? ' is-on' : ''}">${poolSummary.rotationEnabled ? '自动轮换开' : '自动轮换关'}</span>` : ''}
+        </div>`
       : '';
+
     const alertHtml = status.lastRuntimeAlert
       ? `<div class="cockpit-engine-alert" role="status"><span>告警：${esc(status.lastRuntimeAlert.summary)}</span><span class="n">${esc(since(status.lastRuntimeAlert.at))}</span></div>`
       : status.error
-        ? `<div class="cockpit-engine-sub">${esc(status.error)}</div>`
+        ? `<div class="cockpit-engine-sub is-error">${esc(status.error)}</div>`
         : '';
+
     const skillText = typeof status.skillCount === 'number'
       ? `${status.skillCount} 技能${status.skillErrorCount ? ` · ${status.skillErrorCount} 告警` : ''}`
       : '技能目录';
-    const footHtml = `<div class="cockpit-engine-skills-row"><span class="n">${esc(skillText)}</span><span class="cockpit-engine-card-links"><button type="button" class="btn-ghost cockpit-engine-skills-link" data-open-engines-view="${esc(status.engine)}">管理账号 →</button><button type="button" class="btn-ghost cockpit-engine-skills-link" data-open-skills-engine="${esc(status.engine)}">管理技能 →</button></span></div>`;
+    const hasSkillAlert = Boolean(status.skillErrorCount && status.skillErrorCount > 0);
+    const footHtml = `<div class="cockpit-engine-skills-row"><span class="cockpit-engine-skill-count n${hasSkillAlert ? ' is-warn' : ''}">${esc(skillText)}</span><span class="cockpit-engine-card-links"><button type="button" class="btn-ghost cockpit-engine-skills-link" data-open-engines-view="${esc(status.engine)}">管理账号 →</button><button type="button" class="btn-ghost cockpit-engine-skills-link" data-open-skills-engine="${esc(status.engine)}">管理技能 →</button></span></div>`;
+
     return `<div class="cockpit-engine-card${toneClass}" data-engine-card="${esc(status.engine)}">
       <div class="cockpit-engine-card-head">
-        <span class="cockpit-engine-name"><span class="cockpit-rail-dot${dotClass}" aria-hidden="true"></span><strong>${esc(engineLabel(status.engine))}</strong>${status.version ? `<code class="cockpit-engine-ver">v${esc(status.version)}</code>` : ''}</span>
-        <span class="cockpit-engine-route">${esc(status.routeLabel)}</span>
+        <span class="cockpit-engine-name">
+          <span class="ea-brand-glyph ${agentEngineClass(status.engine)}" aria-hidden="true">${agentEngineIcon(status.engine)}</span>
+          <strong>${esc(engineLabel(status.engine))}</strong>
+          ${status.version ? `<code class="cockpit-engine-ver">v${esc(status.version)}</code>` : ''}
+        </span>
+        <span class="cockpit-engine-route${routeTone}" title="${esc(status.routeLabel)}">${esc(status.routeLabel)}</span>
       </div>
       ${accountLine}
-      ${detailHtml}
+      <div class="cockpit-engine-telemetry">
+        ${quotaHtml}
+        ${spendHtml}
+      </div>
       ${poolLine}
       ${alertHtml}
       ${footHtml}
@@ -2368,11 +2426,13 @@ export class CockpitApp {
         const procSummary = liveItems.length
           ? `常驻 ${liveItems.length}${liveIdleCount ? `（空闲 ${liveIdleCount}）` : ''}${hibernatedCount ? ` · 休眠 ${hibernatedCount}` : ''}`
           : hibernatedCount ? `无常驻 · 已休眠 ${hibernatedCount}` : '无常驻进程';
+        const probeAge = latestProbe ? since(latestProbe) : '';
+        const probeLabel = !probeAge ? '等待探测' : probeAge === '刚刚' ? '刚刚检查' : `${probeAge}前检查`;
         enginesPanel.innerHTML = `<div class="cockpit-popover-head">
-          <div><div class="cockpit-popover-title">本机 CLI 引擎状态</div><div class="cockpit-popover-sub">${latestProbe ? `${esc(since(latestProbe))}前检查` : '等待探测'} · 换号自动感知</div></div>
+          <div class="cockpit-popover-head-copy"><div class="cockpit-popover-title">本机 CLI 引擎状态</div><div class="cockpit-popover-sub">${esc(probeLabel)} · 换号自动感知</div></div>
           <div class="cockpit-popover-head-actions">
-            <button type="button" class="btn-line" data-open-engines-view${!this.online ? ' disabled' : ''}>扫描 / 管理</button>
-            <button type="button" class="btn-line cockpit-refresh-btn${anyRefreshing ? ' is-spinning' : ''}" data-cockpit-engines-refresh${!this.online || anyRefreshing ? ' disabled' : ''}>${RAIL_ICONS.refresh}<span>${anyRefreshing ? '刷新' : '刷新'}</span></button>
+            <button type="button" class="btn-line cockpit-popover-btn" data-open-engines-view${!this.online ? ' disabled' : ''}>扫描 / 管理</button>
+            <button type="button" class="btn-line cockpit-refresh-btn${anyRefreshing ? ' is-spinning' : ''}" data-cockpit-engines-refresh${!this.online || anyRefreshing ? ' disabled' : ''}>${RAIL_ICONS.refresh}<span>刷新</span></button>
           </div>
         </div>
         <div class="cockpit-engine-cards">${engines.length ? engines.map(status => this.renderEngineCardHtml(status)).join('') : '<div class="cockpit-engine-empty"><p class="setup-note">尚未检测到可用的本机 CLI 引擎。</p><button type="button" class="btn-ink" data-open-engines-view>扫描 / 添加本机 CLI</button></div>'}</div>
@@ -2497,7 +2557,7 @@ export class CockpitApp {
   private sessionAgentName(item: CockpitItem): string {
     const agentId = item.stage.agentId ?? item.workItem.requestedAgents?.develop;
     const agent = this.data?.agents.find(candidate => candidate.id === agentId);
-    return agent?.name ?? engineLabel(agent?.engine ?? 'claude-code');
+    return agentDisplayName(agent);
   }
 
   /** 会话所属项目的名字；只有一个项目时返回 undefined（不显示徽标、不按项目搜索） */
@@ -2598,11 +2658,11 @@ export class CockpitApp {
     const open = !disabled && this.agentPopoverOpen && agents.length > 0;
     const selectedId = selectedAgent?.id ?? this.newAgent;
     const selectedEngine = selectedAgent?.engine ?? 'claude-code';
-    const selectedLabel = selectedAgent?.name ?? engineLabel(selectedEngine);
+    const selectedLabel = agentDisplayName(selectedAgent, selectedEngine);
     const popoverBody = open
       ? `<div class="cockpit-picker-head cockpit-agent-head"><span class="cockpit-picker-title">选择 Agent</span></div><div class="cockpit-picker-list cockpit-agent-list" role="listbox" aria-label="执行 Agent">${agents.map(agent => {
           const active = agent.id === selectedId;
-          return `<button type="button" class="cockpit-picker-option cockpit-agent-option${active ? ' is-selected' : ''}" role="option" aria-selected="${active}" tabindex="${active ? '0' : '-1'}" data-agent-pick="${esc(agent.id)}" data-agent-engine="${esc(agent.engine)}"><span class="cockpit-agent-option-icon ${agentEngineClass(agent.engine)}" aria-hidden="true">${agentEngineIcon(agent.engine)}</span><span class="cockpit-picker-option-main"><span class="cockpit-picker-option-label">${esc(agent.name)}</span></span><span class="cockpit-picker-check">${active ? RAIL_ICONS.check : ''}</span></button>`;
+          return `<button type="button" class="cockpit-picker-option cockpit-agent-option${active ? ' is-selected' : ''}" role="option" aria-selected="${active}" tabindex="${active ? '0' : '-1'}" data-agent-pick="${esc(agent.id)}" data-agent-engine="${esc(agent.engine)}"><span class="cockpit-agent-option-icon ${agentEngineClass(agent.engine)}" aria-hidden="true">${agentEngineIcon(agent.engine)}</span><span class="cockpit-picker-option-main"><span class="cockpit-picker-option-label">${esc(agentDisplayName(agent))}</span></span><span class="cockpit-picker-check">${active ? RAIL_ICONS.check : ''}</span></button>`;
         }).join('')}</div>`
       : '';
     return `<span class="cockpit-picker-anchor cockpit-agent-anchor"><input type="hidden" name="agent" value="${esc(selectedId)}"><button type="button" class="cockpit-ghost-btn cockpit-icon-btn cockpit-agent-trigger${open ? ' is-open' : ''}${disabled ? ' is-disabled' : ''}" data-agent-toggle data-agent-value="${esc(selectedId)}" data-agent-engine="${esc(selectedEngine)}" aria-label="执行 Agent：${esc(selectedLabel)}" aria-haspopup="dialog" aria-expanded="${open}" aria-controls="cockpit-agent-new" title="执行 Agent：${esc(selectedLabel)}"${disabled ? ' disabled' : ''}><span class="cockpit-agent-trigger-icon ${agentEngineClass(selectedEngine)}" aria-hidden="true">${agentEngineIcon(selectedEngine)}</span></button><div id="cockpit-agent-new" class="cockpit-picker-popover cockpit-agent-popover" data-agent-popover role="dialog" aria-label="选择 Agent"${open ? '' : ' hidden'}>${popoverBody}</div></span>`;
@@ -2964,7 +3024,7 @@ export class CockpitApp {
           tooltip: `${engineName} · ${model.value || '默认'} · 思维强度：${effortMeta.active}`,
         });
       }
-      if (sessionEngine === 'agy' && model.value) return `<span class="cockpit-pill-static" title="agy ACP 当前会话报告的模型">ACP 模型 ${esc(model.value)}</span>`;
+      if (sessionEngine === 'agy' && model.value) return `<span class="cockpit-pill-static" title="Antigravity ACP 当前会话报告的模型">ACP 模型 ${esc(model.value)}</span>`;
       if (model.value) return `<span class="cockpit-pill-static" title="当前会话模型">${esc(model.value)}</span>`;
       return '';
     }
@@ -3186,7 +3246,7 @@ export class CockpitApp {
       if (missing) {
         agentEmpty.textContent = `「${project!.name}」的目录不存在，可能已被移动或删除。重新定位文件夹后再开会话。`;
       } else if (noGlobalAgents) {
-        agentEmpty.innerHTML = `<span>尚未接入任何本机 CLI 引擎（Claude Code / Codex / agy）。</span> <button type="button" class="btn-line" data-open-engines-view>扫描 / 添加本机 CLI</button>`;
+        agentEmpty.innerHTML = `<span>尚未接入任何本机 CLI 引擎（Claude Code / Codex / Antigravity）。</span> <button type="button" class="btn-line" data-open-engines-view>扫描 / 添加本机 CLI</button>`;
       } else if (empty) {
         agentEmpty.textContent = `没有能用于「${project!.name}」的 Agent。在工厂的设置里给 Agent 加上这个项目，重启核心后生效。`;
       } else {
@@ -4390,7 +4450,9 @@ export class CockpitApp {
 
   /** Agent 的显示名；不在驾驶舱的 Agent 列表里时显示 id */
   private agentName(agentId: string): string {
-    return this.data?.agents.find(agent => agent.id === agentId)?.name ?? agentId;
+    const found = this.data?.agents.find(agent => agent.id === agentId);
+    if (found) return agentDisplayName(found);
+    return agentId === 'agy' || agentId === 'local-agy' ? 'Antigravity' : agentId;
   }
 
   /** 头像：引擎图标套引擎色 */
@@ -4435,10 +4497,10 @@ export class CockpitApp {
         target.innerHTML = `<span class="session-switch-chip is-static" aria-label="${esc(queued?.fresh ? '这一轮结束后带摘要新开会话' : queued ? `这一轮结束后交给 ${this.agentName(queued.agentId)}` : `${currentName} 在做`)}">${chipLabel}</span>`;
       } else {
         const row = (entry: { agent: { id: string; name: string }; detail: string }, current = false) => current
-          ? `<div class="session-switch-row is-current" aria-disabled="true">${this.agentAvatar(entry.agent.id)}<span class="session-switch-name">${esc(entry.agent.name)}</span><small>${esc(entry.detail)}</small></div>`
-          : `<button class="session-switch-row" type="button" role="menuitemradio" aria-checked="${armed === entry.agent.id}" data-session-switch-agent="${esc(entry.agent.id)}">${this.agentAvatar(entry.agent.id)}<span class="session-switch-name">${esc(entry.agent.name)}</span><small>${esc(entry.detail)}</small></button>`;
+          ? `<div class="session-switch-row is-current" aria-disabled="true">${this.agentAvatar(entry.agent.id)}<span class="session-switch-name">${esc(this.agentName(entry.agent.id))}</span><small>${esc(entry.detail)}</small></div>`
+          : `<button class="session-switch-row" type="button" role="menuitemradio" aria-checked="${armed === entry.agent.id}" data-session-switch-agent="${esc(entry.agent.id)}">${this.agentAvatar(entry.agent.id)}<span class="session-switch-name">${esc(this.agentName(entry.agent.id))}</span><small>${esc(entry.detail)}</small></button>`;
         const forkEnabled = Boolean(ready?.available && ready.round);
-        const fork = menu.others.length ? `<div class="session-switch-fork"><p class="session-switch-subtitle">另开会话交给…（独立核对）</p><p class="setup-note">${esc(forkEnabled ? `新的 worktree 与会话，带上第 ${ready!.round} 轮的对话、结论与完整快照；这里的会话不变。输入框里的内容作为补充说明。` : ready?.reason ?? '当前没有可转交的完整快照。')}</p><div class="session-switch-fork-targets">${menu.others.map(entry => `<button class="btn-ghost" type="button" data-session-handoff-agent="${esc(entry.agent.id)}" data-handoff-attempt="${item.stage.attempts}" data-handoff-round="${ready?.round ?? 0}"${forkEnabled ? '' : ' disabled'}>${esc(entry.agent.name)}</button>`).join('')}</div></div>` : '';
+        const fork = menu.others.length ? `<div class="session-switch-fork"><p class="session-switch-subtitle">另开会话交给…（独立核对）</p><p class="setup-note">${esc(forkEnabled ? `新的 worktree 与会话，带上第 ${ready!.round} 轮的对话、结论与完整快照；这里的会话不变。输入框里的内容作为补充说明。` : ready?.reason ?? '当前没有可转交的完整快照。')}</p><div class="session-switch-fork-targets">${menu.others.map(entry => `<button class="btn-ghost" type="button" data-session-handoff-agent="${esc(entry.agent.id)}" data-handoff-attempt="${item.stage.attempts}" data-handoff-round="${ready?.round ?? 0}"${forkEnabled ? '' : ' disabled'}>${esc(this.agentName(entry.agent.id))}</button>`).join('')}</div></div>` : '';
         target.innerHTML = `<details class="session-switch"${open ? ' open' : ''}><summary class="session-switch-chip" aria-label="交接：${esc(currentName)} 在做">${chipLabel}</summary><div class="session-switch-menu" role="menu" aria-label="把这段对话交给…"><p class="session-switch-title">把这段对话交给…</p>${menu.current ? row(menu.current, true) : ''}${menu.others.map(entry => row(entry)).join('') || '<p class="setup-note">还没有其他已接入的 Agent。</p>'}${fork}</div></details>`;
       }
     }
@@ -9165,7 +9227,7 @@ export class CockpitApp {
         return JSON.stringify([
           dlg.kind,
           dlg.item.workItem.id,
-          (this.data?.agents ?? []).map(agent => [agent.id, agent.name]),
+          (this.data?.agents ?? []).map(agent => [agent.id, agentDisplayName(agent)]),
           dlg.error ?? '',
           this.online,
           this.busy,
@@ -9388,7 +9450,7 @@ export class CockpitApp {
       const agents = this.agentsForItem(item);
       const agentOptions = agents.map(agent => {
         const suffix = agent.id === currentAgentId ? '（保持当前 Agent）' : '';
-        return `<option value="${esc(agent.id)}"${agent.id === agentId ? ' selected' : ''}>${esc(agent.name)}${suffix}</option>`;
+        return `<option value="${esc(agent.id)}"${agent.id === agentId ? ' selected' : ''}>${esc(agentDisplayName(agent))}${suffix}</option>`;
       }).join('');
       dialog.innerHTML = `<form class="cockpit-confirm-card" data-local-to-worktree-form data-local-to-worktree-dialog>
         <h2>转到独立 Worktree 继续</h2>
@@ -9638,7 +9700,7 @@ export class CockpitApp {
         <p class="cockpit-confirm-target"><span class="n">#${esc(callsign(item.workItem.id))}</span> ${esc(item.workItem.title)}</p>
         ${warnHtml}
         ${bodyHtml}
-        <p class="cockpit-confirm-foot">不会删除 ~/.claude、~/.codex 或 agy 家目录中的原始会话历史；删除后将不再计入介入统计。</p>
+        <p class="cockpit-confirm-foot">不会删除 ~/.claude、~/.codex 或 Antigravity 家目录中的原始会话历史；删除后将不再计入介入统计。</p>
         <div class="cockpit-confirm-actions">
           <button type="button" class="btn-line" data-confirm-cancel${disabled}>取消</button>
           <button type="button" class="cockpit-btn-danger" data-confirm-delete${loading || !this.online || this.busy ? ' disabled' : ''}>确认删除</button>
@@ -9960,7 +10022,7 @@ export class CockpitApp {
     const canEditEffort = canEditBase && effortMeta.supported.length > 1 && item?.session.effort?.switchable !== false;
     const modelDisabledReason = !canEditModel
       ? (engine === 'agy' && !item?.session.model?.switchable
-        ? '当前 agy 会话未报告可切换模型'
+        ? '当前 Antigravity 会话未报告可切换模型'
         : item?.session.state === 'accepted'
           ? '会话已验收结束'
           : '当前状态暂不可切换模型')
