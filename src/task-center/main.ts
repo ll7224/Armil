@@ -26,6 +26,12 @@ import { DockerStageExecutor, readStageLog } from './docker-executor.js';
 import { LocalStageExecutor } from './local-executor.js';
 import { LocalModelCatalog, isSessionModelEngine } from './session-model.js';
 import { LocalSkillCatalog } from './session-skills.js';
+import { EngineAccountRegistry, extractLocalCommandsFromConfig } from './engine-account-registry.js';
+import { CliScanner } from './cli-scanner.js';
+import { AccountAuthManager } from './account-auth.js';
+import { AccountPoolSelector } from './account-pool.js';
+import { applyAccountEnvironment, prepareAccountEnvironment } from './account-isolation.js';
+import { runScanAndSyncRegistry } from './cockpit-engines-routes.js';
 import { AttachmentStore } from './attachments.js';
 import { MachineStore } from './machines.js';
 import { SharedCliSlots } from '../cli/shared-slots.js';
@@ -98,17 +104,27 @@ const projectRegistry = new ProjectRegistry({
   preferredProjectId: config.local.projectId,
   store,
 });
+/** 运行时引擎与多账号注册表（AP-01）：零配置冷启动自动扫描与免重启热生效，仅驾驶舱本机模式启用 */
+const engineAccounts = nativeLocal ? new EngineAccountRegistry({
+  db,
+  dataDir: config.dataDir,
+  staticAgents: config.agents,
+  defaultConcurrency: config.concurrency.global,
+  localCommands: extractLocalCommandsFromConfig(config),
+  store,
+}) : undefined;
+const cliScanner = nativeLocal ? new CliScanner() : undefined;
 /**
  * Agent 池与执行器：direct 引擎经代理直连模型 API；CLI 引擎按配置在 Docker Worker 中运行，或用模拟执行器。
  * Docker 不可用时 CLI 类阶段停在就绪并展示原因，绝不退回宿主机直接执行；每分钟重新自检一次。
  */
-const agents = new AgentRegistry(config.agents, () => projectRegistry.allProjects(), config.connections, modelEnv, nativeLocal);
-/** 驾驶舱 Agent（三种本机 CLI 引擎且具备 develop 能力）；0 项目启动时也保留，热加项目后立即可用 */
-const cockpitAgents = nativeLocal
-  ? config.agents.filter(agent =>
-    (agent.engine === 'claude-code' || agent.engine === 'agy' || agent.engine === 'codex')
-    && agent.capabilities.includes('develop'))
-  : [];
+const agents = new AgentRegistry(
+  engineAccounts ? () => engineAccounts.synthesizedAgents() : config.agents,
+  () => projectRegistry.allProjects(),
+  config.connections,
+  modelEnv,
+  nativeLocal,
+);
 const resolveCockpitAgentProjectIds = (agentId: string): string[] =>
   projectRegistry.activeCockpitProjects()
     .map(project => project.id)
@@ -159,6 +175,35 @@ const modelCatalog = nativeLocal ? new LocalModelCatalog(config.dataDir, {
   codexCommand: config.local.codexCommand,
   agyCommand: config.local.agyCommand,
   agyCredentialIsolation: config.local.agyCredentialIsolation,
+  ...(engineAccounts ? {
+    activeAccountId: engine => engineAccounts.getActiveAccount(engine)?.id,
+    resolveAccountContext: (engine, accountId) => {
+      const customEnv = engineAccounts.runtimeEngineEnv(engine);
+      const acct = accountId ? engineAccounts.getAccount(accountId) : engineAccounts.getActiveAccount(engine);
+      const command = engineAccounts.effectiveCommand(engine);
+      if (accountId && acct?.engine !== engine) return undefined;
+      if (!acct) {
+        return { ...(command ? { command } : {}), env: { ...process.env, ...customEnv } };
+      }
+      const prepared = prepareAccountEnvironment({
+        dataDir: config.dataDir,
+        account: acct,
+        secret: engineAccounts.readAccountSecret(acct.id),
+        mode: 'runtime',
+        hostEnv: process.env,
+      });
+      return {
+        ...(command ? { command } : {}),
+        env: applyAccountEnvironment(process.env, prepared, customEnv),
+        accountId: acct.id,
+        isolated: prepared.isolated,
+      };
+    },
+  } : {}),
+}) : undefined;
+const accountPool = nativeLocal && engineAccounts ? new AccountPoolSelector({
+  registry: engineAccounts,
+  getQuota: (engine, accountId) => modelCatalog?.accountQuota(engine, accountId),
 }) : undefined;
 const skillCatalog = nativeLocal ? new LocalSkillCatalog(config.dataDir, { claudeCommand: config.local.claudeCommand, codexCommand: config.local.codexCommand, agyCommand: config.local.agyCommand }) : undefined;
 const localCli = config.executor === 'docker'
@@ -175,10 +220,15 @@ const localCli = config.executor === 'docker'
     autoRetireOutdatedCodex: config.local.autoRetireOutdatedCodex,
     handoffSummary: config.local.handoffSummary,
     agyCredentialIsolation: config.local.agyCredentialIsolation,
+    ...(engineAccounts ? { engineAccounts } : {}),
+    ...(accountPool ? { accountPool } : {}),
     ...(modelCatalog ? { modelCatalog } : {}),
     ...(skillCatalog ? { skillCatalog } : {}),
   })
     : createMockExecutor();
+const authManager = localCli instanceof LocalStageExecutor && engineAccounts ? new AccountAuthManager({
+  dataDir: config.dataDir, registry: engineAccounts, isInUse: id => localCli.usesAccount(id),
+}) : undefined;
 if (modelCatalog && localCli instanceof LocalStageExecutor) {
   modelCatalog.setAgyAccountChangeHandler(event => {
     const count = localCli.reconcileAgyAccountChange(event);
@@ -311,7 +361,7 @@ const server = createTaskCenterServer({
   ...(localCli instanceof LocalStageExecutor && nativeLocal ? { cockpit: {
     executor: localCli,
     projectId: projectRegistry.defaultCockpitProjectId(),
-    agents: cockpitAgents,
+    get agents() { return engineAccounts ? engineAccounts.cockpitAgents() : []; },
     resolveAgentProjectIds: resolveCockpitAgentProjectIds,
     dataDir: config.dataDir,
     worktreeDefaults: {
@@ -320,6 +370,10 @@ const server = createTaskCenterServer({
     },
     ...(modelCatalog ? { modelCatalog } : {}),
     ...(skillCatalog ? { skillCatalog } : {}),
+    ...(engineAccounts ? { engineAccounts } : {}),
+    ...(cliScanner ? { cliScanner } : {}),
+    ...(authManager ? { authManager } : {}),
+    ...(accountPool ? { accountPool } : {}),
   } } : {}),
   ...(remote ? { machines: { store: machines, remote, entryUrl: workerEntryUrl(config.workerEntry!), onRevoke: id => workerEntry?.dropMachine(id) } } : {}),
 }, config.listen.tls);
@@ -374,21 +428,34 @@ if (!nativeLocal) coordination.start();
 if (!nativeLocal) policies.start();
 scheduler.start();
 if (modelCatalog || skillCatalog) {
-  const configuredEngines = [...new Set(config.agents.map(agent => agent.engine).filter(isSessionModelEngine))];
-  if (modelCatalog) {
-    modelCatalog.startMonitoring(configuredEngines);
-    void modelCatalog.warm(configuredEngines).catch(() => {});
-  }
-  if (skillCatalog) {
-    // 实时监视全部活跃本机项目的技能目录；0 项目时不预热，热增删项目时同步刷新监听列表（LP-01）
-    const activeLocalProjects = projectRegistry.activeCockpitProjects();
-    skillCatalog.startMonitoring(configuredEngines, activeLocalProjects);
-    projectRegistry.subscribe(() => {
-      skillCatalog.updateMonitoredProjects(projectRegistry.activeCockpitProjects());
-    });
-    if (activeLocalProjects[0]) {
-      void skillCatalog.warm(configuredEngines, activeLocalProjects[0].workspaceDir).catch(() => {});
+  const startWarm = (activeEngines: ReturnType<EngineAccountRegistry['enabledEngines']>) => {
+    if (modelCatalog) {
+      modelCatalog.startMonitoring(activeEngines);
+      void modelCatalog.warm(activeEngines).catch(() => {});
     }
+    if (skillCatalog) {
+      // 实时监视全部活跃本机项目的技能目录；0 项目时不预热，热增删项目时同步刷新监听列表（LP-01）
+      const activeLocalProjects = projectRegistry.activeCockpitProjects();
+      skillCatalog.startMonitoring(activeEngines, activeLocalProjects);
+      projectRegistry.subscribe(() => {
+        skillCatalog.updateMonitoredProjects(projectRegistry.activeCockpitProjects());
+      });
+      if (activeLocalProjects[0]) {
+        void skillCatalog.warm(activeEngines, activeLocalProjects[0].workspaceDir).catch(() => {});
+      }
+    }
+  };
+  if (engineAccounts && cliScanner) {
+    // 驾驶舱零配置冷启动自动 Preflight 扫描（AP-01 / AP-02）：先扫本机已安装 CLI 再启动监视与预热
+    void runScanAndSyncRegistry(
+      { engineAccounts, cliScanner, modelCatalog },
+      { autoToggleIfUnconfigured: config.agents.length === 0 },
+    ).catch(() => {}).finally(() => {
+      startWarm(engineAccounts.enabledEngines());
+    });
+  } else {
+    const configuredEngines = [...new Set(config.agents.map(agent => agent.engine).filter(isSessionModelEngine))];
+    startWarm(configuredEngines);
   }
 }
 if (!nativeLocal) intake.start();
@@ -442,6 +509,7 @@ async function shutdown(signal: string): Promise<void> {
   clearInterval(lockHeartbeat);
   clearInterval(dockerTimer);
   intake.stop();
+  authManager?.stop();
   modelCatalog?.stop();
   skillCatalog?.stop();
   await retention.stop();

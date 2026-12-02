@@ -101,7 +101,9 @@ export interface CatalogEngineEntry {
   error?: string;
 }
 
-type PersistedCatalog = Partial<Record<SessionModelEngine, CatalogEngineEntry>>;
+type PersistedCatalog = Partial<Record<SessionModelEngine, CatalogEngineEntry>> & {
+  accounts?: Record<string, CatalogEngineEntry>;
+};
 
 /** 允许模型名、别名及常见修饰符（例如 claude-opus-5-5[1m]、org/model:tag），禁止空白与控制字符 */
 export const SESSION_MODEL_PATTERN = /^[^\s\x00-\x1f\x7f]{1,160}$/;
@@ -237,7 +239,7 @@ export function classifyRuntimeAlert(rawText?: string | null): { code: CockpitEn
     || /api[_ -]?key[_ -]?expired|invalid[_ -]?api[_ -]?key|authentication[_ -]?error|unauthorized|token[_ -]?expired|oauth.*expired|forbidden|authenticate\s*失败|no browser is available|agy\s+acp\s+--login|sign-in redirect/.test(lower)) {
     return { code: 'auth_expired', summary: redactAlertSummary(text) };
   }
-  if (/insufficient[_ -]?quota|quota[_ -]?exceeded|billing|credit balance|spend[_ -]?limit|usage[_ -]?limit/.test(lower)) {
+  if (/insufficient[_ -]?quota|quota[_ -]?exceeded|individual\s+quota\s+reached|quota\s+reached|billing|credit balance|spend[_ -]?limit|usage[_ -]?limit/.test(lower)) {
     return { code: 'quota_exceeded', summary: redactAlertSummary(text) };
   }
   if (/\b429\b/.test(lower) || /rate[_ -]?limit|too many requests/.test(lower)) {
@@ -1451,6 +1453,16 @@ export interface LocalModelCatalogOptions {
   onAgyAccountChanged?: (event: AgyAccountChangeEvent) => void | Promise<void>;
   /** 检测到本机 Codex 二进制版本变化时的回调（用于回收旧版常驻 codex app-server 进程） */
   onCodexVersionChanged?: (event: CodexVersionChangeEvent) => void | Promise<void>;
+  activeAccountId?: (engine: SessionModelEngine) => string | undefined;
+  /** 动态解析指定引擎或指定托管账号的命令与隔离环境（AP-04） */
+  resolveAccountContext?: (engine: SessionModelEngine, accountId?: string) => {
+    command?: string[];
+    env?: NodeJS.ProcessEnv;
+    accountId?: string;
+    isolated?: boolean;
+  } | undefined;
+  /** 备用账号探测缓存有效期（毫秒，缺省 5 分钟） */
+  standbyCacheTtlMs?: number;
 }
 
 export interface CodexVersionChangeEvent {
@@ -1466,6 +1478,8 @@ export class LocalModelCatalog {
   private readonly agyAuth: AgyAuthAdapter;
   private cache: PersistedCatalog = {};
   private readonly inflight = new Map<SessionModelEngine, Promise<void>>();
+  private readonly accountSerialChain = new Map<SessionModelEngine, Promise<void>>();
+  private readonly accountRefreshing = new Set<string>();
   private agyQuotaInflight?: Promise<void>;
   private lastAgyQuotaProbeAt = 0;
   private agyAuthInitialized = false;
@@ -1663,10 +1677,10 @@ export class LocalModelCatalog {
     this.runtimeAlerts.delete(engine);
   }
 
-  recordCodexRateLimits(rawPayload: unknown): void {
+  recordCodexRateLimits(rawPayload: unknown, accountId?: string): void {
     const quota = parseCodexRateLimits(rawPayload);
     if (!quota) return;
-    const prev = this.cache.codex;
+    const prev = accountId ? this.accountCatalog('codex', accountId) : this.cache.codex;
     const next: CatalogEngineEntry = {
       ...prev,
       options: prev?.options ?? [],
@@ -1674,6 +1688,7 @@ export class LocalModelCatalog {
       quota,
       probedAt: new Date().toISOString(),
     };
+    if (accountId) return this.saveAccountEntry('codex', accountId, next, this.options.activeAccountId?.('codex') === accountId);
     this.cache = { ...this.cache, codex: next };
     this.save();
   }
@@ -1683,7 +1698,31 @@ export class LocalModelCatalog {
    * 仅执行轻量 `agy -p /usage --output-format json`（不重跑 `agy models` / `agy acp`），
    * 仅当某桶已满 100% 时才按需补查 `/credits`，绝不阻塞会话主流程。
    */
-  scheduleAgyQuotaRefresh(options?: { force?: boolean }): Promise<void> | undefined {
+  scheduleAgyQuotaRefresh(options?: { force?: boolean; accountId?: string }): Promise<void> | undefined {
+    const id = options?.accountId;
+    if (id) {
+      const prev = this.accountCatalog('agy', id);
+      if (this.stopped || prev?.quotaState === 'relay') return;
+      const cooldown = this.options.agyQuotaCooldownMs ?? DEFAULT_AGY_QUOTA_COOLDOWN_MS;
+      const chain = this.accountSerialChain.get('agy') ?? Promise.resolve();
+      const run = chain.catch(() => {}).then(async () => {
+        const latest = this.accountCatalog('agy', id);
+        if (this.stopped || (!options?.force && latest?.probedAt && Date.now() - Date.parse(latest.probedAt) < cooldown)) return;
+        const ctx = this.options.resolveAccountContext?.('agy', id);
+        if (!ctx || ctx.accountId !== id) return;
+        const command = ctx.command ?? this.options.agyCommand ?? ['agy', 'acp'];
+        const env = ctx.env ?? this.options.env ?? process.env;
+        if (detectAgyUsesApiKey(command, env)) return;
+        const probe = (probeEnv: NodeJS.ProcessEnv) => probeAgyQuotaCli(command, probeEnv, this.options.timeoutMs ?? AGY_QUOTA_PROBE_TIMEOUT_MS, false);
+        const result = this.options.probeAgyQuota ? await this.options.probeAgyQuota()
+          : ctx.isolated ? await probe(env) : await withAgyIsolatedEnv({ baseDir: this.dataDir, command, env, adapter: this.agyAuth,
+            enabled: this.options.agyCredentialIsolation ?? true, run: (e, snap) => snap.source === 'error' ? Promise.resolve(undefined) : probe(e) });
+        if (!this.stopped && result?.quota) this.saveAccountEntry('agy', id, { ...latest, options: latest?.options ?? [], quota: result.quota,
+          quotaState: 'available', probedAt: new Date().toISOString() }, this.options.activeAccountId?.('agy') === id);
+      }).catch(() => {});
+      this.accountSerialChain.set('agy', run);
+      return run;
+    }
     if (this.stopped || this.inflight.has('agy') || this.agyQuotaInflight) return this.agyQuotaInflight;
     const prev = this.cache.agy;
     if (prev?.routeKind === 'api-key' || prev?.routeKind === 'relay' || prev?.quotaState === 'relay') return undefined;
@@ -1870,6 +1909,127 @@ export class LocalModelCatalog {
     return { changed, ...(resolvedSnapshot ? { snapshot: resolvedSnapshot } : {}) };
   }
 
+  /** 同步更新监视的引擎集合（引擎热启停免重启生效，禁用引擎跳过探测） */
+  updateMonitoredEngines(engines: readonly SessionModelEngine[]): void {
+    const unique = [...new Set(engines)];
+    this.monitoredEngines = unique;
+    const env = this.options.env ?? process.env;
+    for (const engine of unique) {
+      if (!this.watchedFingerprints.has(engine)) {
+        this.watchedFingerprints.set(engine, fileFingerprint(watchedFilesForEngine(engine, env)));
+      }
+    }
+  }
+
+  /** 读取某个具体账号的缓存状态（含额度与模型目录） */
+  accountCatalog(engine: SessionModelEngine, accountId: string): CatalogEngineEntry | undefined {
+    return this.cache.accounts?.[`${engine}:${accountId}`];
+  }
+
+  /** 读取某个具体账号的最新额度快照（供 AccountPoolSelector 预切/选号消费） */
+  accountQuota(engine: SessionModelEngine, accountId: string): CockpitEngineQuota | undefined {
+    return this.accountCatalog(engine, accountId)?.quota;
+  }
+
+  isAccountRefreshing(engine: SessionModelEngine, accountId: string): boolean {
+    return this.accountRefreshing.has(`${engine}:${accountId}`);
+  }
+
+  /** 将某个具体账号的探测结果写入双维度缓存，并在其为当前激活号时同步主引擎摘要 */
+  private saveAccountEntry(engine: SessionModelEngine, accountId: string, entry: CatalogEngineEntry, isActive: boolean): void {
+    const key = `${engine}:${accountId}`;
+    const accounts = { ...(this.cache.accounts ?? {}), [key]: entry };
+    this.cache = {
+      ...this.cache,
+      accounts,
+      ...(isActive ? { [engine]: entry } : {}),
+    };
+    this.save();
+  }
+
+  /** 按引擎串行队列（并发=1 + 5 分钟缓存）按需探测单个账号（AP-04 探测节流） */
+  refreshAccount(
+    engine: SessionModelEngine,
+    accountId: string,
+    options?: { force?: boolean; isActive?: boolean },
+  ): Promise<CatalogEngineEntry | undefined> {
+    const key = `${engine}:${accountId}`;
+    const ttl = this.options.standbyCacheTtlMs ?? 5 * 60_000;
+    const cached = this.cache.accounts?.[key];
+    if (!options?.force && cached?.probedAt) {
+      const age = Date.now() - Date.parse(cached.probedAt);
+      if (Number.isFinite(age) && age >= 0 && age < ttl) {
+        return Promise.resolve(cached);
+      }
+    }
+    const prev = this.accountSerialChain.get(engine) ?? Promise.resolve();
+    let result: CatalogEngineEntry | undefined = cached;
+    const run = prev.catch(() => {}).then(async () => {
+      if (this.stopped) return;
+      this.accountRefreshing.add(key);
+      try {
+        const timeoutMs = this.options.timeoutMs ?? PROBE_TIMEOUT_MS;
+        const ctx = this.options.resolveAccountContext?.(engine, accountId);
+        if (this.options.resolveAccountContext && (!ctx || ctx.accountId !== accountId)) return;
+        const env = ctx?.env ?? this.options.env ?? process.env;
+        const cmd = ctx?.command;
+        let probed: CatalogEngineEntry | undefined;
+        if (this.options.probe) {
+          probed = await Promise.race([
+            this.options.probe(engine),
+            new Promise<undefined>(resolve => setTimeout(() => resolve(undefined), timeoutMs)),
+          ]);
+        } else if (engine === 'claude-code') {
+          probed = await probeClaudeInitialize(cmd ?? this.options.claudeCommand ?? ['claude'], env, timeoutMs);
+        } else if (engine === 'codex') {
+          probed = await probeCodexStatusAndModels(resolveCodexCommand(cmd ?? this.options.codexCommand, env), env, timeoutMs);
+        } else if (engine === 'agy') {
+          const agyCmd = cmd ?? this.options.agyCommand ?? ['agy', 'acp'];
+          // 托管隔离账号已自带独立 HOME + file token，无需再重复走 Keychain 播种
+          probed = await probeAgyStatusAndModels(
+            agyCmd,
+            env,
+            timeoutMs,
+            ctx?.isolated
+              ? undefined
+              : {
+                dataDir: this.dataDir,
+                agyAuth: this.agyAuth,
+                agyCredentialIsolation: this.options.agyCredentialIsolation ?? true,
+                quotaTimeoutMs: this.options.timeoutMs ?? AGY_QUOTA_PROBE_TIMEOUT_MS,
+              },
+          );
+        }
+        if (probed) {
+          this.saveAccountEntry(engine, accountId, probed, this.options.activeAccountId ? this.options.activeAccountId(engine) === accountId : Boolean(options?.isActive));
+          result = probed;
+        }
+      } catch { /* best-effort standby probe */ }
+      finally {
+        this.accountRefreshing.delete(key);
+      }
+    });
+    this.accountSerialChain.set(engine, run);
+    return run.then(() => result);
+  }
+
+  /** 串行按需探测某引擎下的多个账号（并发=1，保护机器与避免风控） */
+  async refreshAccountsSerial(
+    engine: SessionModelEngine,
+    accountIds: readonly string[],
+    options?: { force?: boolean; activeAccountId?: string },
+  ): Promise<Record<string, CatalogEngineEntry | undefined>> {
+    const out: Record<string, CatalogEngineEntry | undefined> = {};
+    for (const id of [...new Set(accountIds)]) {
+      if (this.stopped) break;
+      out[id] = await this.refreshAccount(engine, id, {
+        force: options?.force,
+        isActive: id === options?.activeAccountId,
+      });
+    }
+    return out;
+  }
+
   /** 启动周期巡检与本机凭据/配置文件 mtime 变更监听（防抖触发单引擎重探；agy 账号变更即时触发回收） */
   startMonitoring(engines: readonly SessionModelEngine[]): void {
     const unique = [...new Set(engines)];
@@ -1964,6 +2124,7 @@ export class LocalModelCatalog {
       try {
         const timeoutMs = this.options.timeoutMs ?? PROBE_TIMEOUT_MS;
         const env = this.options.env ?? process.env;
+        const activeCtx = this.options.resolveAccountContext?.(engine);
         const run = async (): Promise<CatalogEngineEntry | undefined> => {
           if (this.options.probe) {
             return await Promise.race([
@@ -1971,22 +2132,30 @@ export class LocalModelCatalog {
               new Promise<undefined>(resolve => setTimeout(() => resolve(undefined), timeoutMs)),
             ]);
           }
-          if (engine === 'claude-code') return probeClaudeInitialize(this.options.claudeCommand ?? ['claude'], env, timeoutMs);
-          if (engine === 'codex') return probeCodexStatusAndModels(resolveCodexCommand(this.options.codexCommand, env), env, timeoutMs);
+          const effectiveEnv = activeCtx?.env ?? env;
+          if (engine === 'claude-code') return probeClaudeInitialize(activeCtx?.command ?? this.options.claudeCommand ?? ['claude'], effectiveEnv, timeoutMs);
+          if (engine === 'codex') return probeCodexStatusAndModels(resolveCodexCommand(activeCtx?.command ?? this.options.codexCommand, effectiveEnv), effectiveEnv, timeoutMs);
           if (engine === 'agy') {
-            return probeAgyStatusAndModels(this.options.agyCommand ?? ['agy', 'acp'], env, timeoutMs, {
-              dataDir: this.dataDir,
-              agyAuth: this.agyAuth,
-              agyCredentialIsolation: this.options.agyCredentialIsolation ?? true,
-              quotaTimeoutMs: this.options.timeoutMs ?? AGY_QUOTA_PROBE_TIMEOUT_MS,
-              ...(preloadedAgyAuth ? { preloadedAuth: preloadedAgyAuth } : {}),
-            });
+            return probeAgyStatusAndModels(
+              activeCtx?.command ?? this.options.agyCommand ?? ['agy', 'acp'],
+              effectiveEnv,
+              timeoutMs,
+              activeCtx?.isolated
+                ? undefined
+                : {
+                  dataDir: this.dataDir,
+                  agyAuth: this.agyAuth,
+                  agyCredentialIsolation: this.options.agyCredentialIsolation ?? true,
+                  quotaTimeoutMs: this.options.timeoutMs ?? AGY_QUOTA_PROBE_TIMEOUT_MS,
+                  ...(preloadedAgyAuth ? { preloadedAuth: preloadedAgyAuth } : {}),
+                },
+            );
           }
           return undefined;
         };
         const entry = await run();
         if (entry && (entry.options.length || entry.detectedDefault || entry.version || entry.routeLabel)) {
-          const prev = this.cache[engine];
+          const prev = activeCtx?.accountId ? this.accountCatalog(engine, activeCtx.accountId) : this.cache[engine];
           const merged: CatalogEngineEntry = {
             ...prev,
             ...entry,
@@ -2010,8 +2179,8 @@ export class LocalModelCatalog {
             }
           }
           delete merged.error;
-          this.cache = { ...this.cache, [engine]: merged };
-          this.save();
+          if (activeCtx?.accountId) this.saveAccountEntry(engine, activeCtx.accountId, merged, this.options.activeAccountId?.(engine) === activeCtx.accountId);
+          else { this.cache = { ...this.cache, [engine]: merged }; this.save(); }
           if (engine === 'codex' && merged.version) {
             const prevCodexVer = this.lastKnownCodexVersion ?? prev?.version;
             this.lastKnownCodexVersion = merged.version;

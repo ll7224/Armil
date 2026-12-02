@@ -716,7 +716,7 @@ export type ProjectConfig = Omit<z.infer<typeof ProjectSchema>, 'workspaceDir'> 
   customName?: boolean;
 };
 /** 校验并补齐默认值后的完整配置 */
-export type TaskCenterConfig = Omit<z.infer<typeof TaskCenterConfigSchema>, 'projects'> & { projects: ProjectConfig[] };
+export type TaskCenterConfig = Omit<z.infer<typeof TaskCenterConfigSchema>, 'projects'> & { projects: ProjectConfig[]; explicitCliCommands?: Partial<Record<'claude-code' | 'codex' | 'agy', string[]>> };
 
 /**
  * 交付检查的缺省受保护路径（D4：改动 CI 配置一律需要人工批准）：
@@ -771,6 +771,9 @@ export function parseTaskCenterConfig(input: unknown, baseDir: string): TaskCent
   const dataDir = resolve(baseDir, config.dataDir);
   return {
     ...config,
+    explicitCliCommands: Object.fromEntries(Object.entries({ 'claude-code': 'claudeCommand', codex: 'codexCommand', agy: 'agyCommand' } as const)
+      .filter(([, key]) => (input as { local?: Record<string,unknown> }).local?.[key] !== undefined)
+      .map(([engine, key]) => [engine, config.local[key]])),
     agents: config.agents.map(agent => ({ ...agent, permissionMode: normalizePermissionMode(agent.engine, agent.permissionMode) })),
     dataDir,
     local: { ...config.local, worktreeDir: resolve(baseDir, config.local.worktreeDir) },

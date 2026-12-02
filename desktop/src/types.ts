@@ -30,6 +30,8 @@ export interface StageTask {
 }
 
 export interface WorkItem {
+  accountId?: string;
+  accountPinned?: boolean;
   id: string;
   projectId: string;
   template: string;
@@ -290,7 +292,9 @@ export type TaskEvent =
   | { seq: number; type: 'policy_action.updated'; payload: { action: PolicyAction } }
   | { seq: number; type: 'stage_task.input'; payload: { workItemId: string; stageId: string; attempt: number; inputSeq: number; body: string; actor: string } }
   | { seq: number; type: 'intervention.recorded'; payload: { intervention: { id: number; workItemId: string; category: string; subtype: string } } }
-  | { seq: number; type: 'cockpit.projects.updated'; createdAt?: string; payload: { action: 'added' | 'restored' | 'updated' | 'reordered' | 'removed'; projectIds: string[] } };
+  | { seq: number; type: 'cockpit.projects.updated'; createdAt?: string; payload: { action: 'added' | 'restored' | 'updated' | 'reordered' | 'removed'; projectIds: string[] } }
+  | { seq: number; type: 'cockpit.engines.updated'; createdAt?: string; payload: { action: string; engines: string[] } }
+  | { seq: number; type: 'cockpit.accounts.updated'; createdAt?: string; payload: { action: string; engines: string[]; accountIds: string[] } };
 
 /** 工作项讨论区的一条消息 */
 export interface DiscussionMessage {

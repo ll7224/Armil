@@ -92,6 +92,9 @@ function start(id, params) {
   notify('turn/started', { turn: { id: active.id, status: 'inProgress' } });
   record('event_msg', { type: 'task_started', turn_id: active.id });
   user(text);
+  if (process.env.COCKPIT_FIXTURE_LIMIT_ACCOUNT && path.basename(home) === process.env.COCKPIT_FIXTURE_LIMIT_ACCOUNT) {
+    notify('turn/completed',{turn:{id:active.id,status:'failed',error:{message:'429 Too Many Requests'}}});active=undefined;return;
+  }
   if (text.includes('长任务')) {
     active.timer = setTimeout(() => complete(`Codex 第 ${number} 轮完成\n状态：完成`), 5000);
   } else if (text.includes('后台命令')) {

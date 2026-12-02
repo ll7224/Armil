@@ -28,7 +28,10 @@ import {
 import { createCodexReplayParser, parseCodexRolloutContextUsage, parseCodexRolloutRounds, type CodexReplayParser } from './codex-session.js';
 import { buildSessionSystemEventsState, createClaudeReplayParser, inputAttachments, inputSkills, mergeSessionContextUsage, parseClaudeProjectContextUsage, parseClaudeProjectRounds, selectSingleRequestMetric, SESSION_STATUS_PROMPT, syncRoundInputDelivery, type IncrementalReplayParser, type SessionContextUsage, type SessionInput, type SessionRound, type SessionRoundHandoff, type SessionState, type SessionSystemEvent, type SingleRequestMetric } from './session.js';
 import { coerceStoredPermissionMode, defaultPermissionModeForEngine, normalizePermissionMode, type AgyPermissionMode, type CockpitPermissionMode } from './permission.js';
-import { classifyRuntimeAlert, normalizeRequestedEffort, normalizeRequestedModel, validateSessionEffort, validateSessionModel, type LocalModelCatalog, type SessionModelOption } from './session-model.js';
+import { classifyRuntimeAlert, isSessionModelEngine, normalizeRequestedEffort, normalizeRequestedModel, validateSessionEffort, validateSessionModel, type LocalModelCatalog, type SessionModelEngine, type SessionModelOption } from './session-model.js';
+import type { EngineAccountRegistry } from './engine-account-registry.js';
+import type { AccountPoolSelector } from './account-pool.js';
+import { applyAccountEnvironment, prepareAccountEnvironment } from './account-isolation.js';
 import type { LocalSkillCatalog, RuntimeCommandInfo, SkillRef } from './session-skills.js';
 import type { AgentConfig, AgentEngine, ProjectConfig } from './config.js';
 import type { SessionHandoffSource, StageTask, TakeoverSnapshot, TaskStore, WorkItem } from './store.js';
@@ -71,6 +74,8 @@ import {
 export type LocalParkReason = 'idle' | 'account_changed' | 'manual' | 'lru' | 'version_changed';
 
 interface PendingWakeupPayload {
+  rotationAccountId?: string;
+  automatic?: boolean;
   kind: 'prompt' | 'command';
   actor: string;
   at: string;
@@ -159,10 +164,21 @@ interface LocalRecord {
   authMode?: 'oauth' | 'api-key';
   authAccountKey?: string;
   authAccountLabel?: string;
+  /** 驾驶舱托管账号 ID 与展示元信息（AP-04） */
+  accountId?: string;
+  accountName?: string;
+  accountRouteLabel?: string;
+  accountPinned?: boolean;
+  /** 限额自动轮换切号信息（用于前端提示与有副作用暂停确认） */
+  rotationNotice?: { fromAccount?: string; toAccount?: string; targetAccountId?: string; reason: string; hadSideEffects: boolean };
   credentialIsolated?: boolean;
   /** 启动该尝试时的 CLI 二进制路径与版本（用于检测 Codex 升级后自动回收旧版常驻进程） */
   cliBinaryPath?: string;
   cliVersion?: string;
+  replayedRotation?: boolean;
+  failedInputSeq?: number;
+  crossAccountResume?: boolean;
+  resumeInput?: PendingWakeupPayload;
   retireAfterTurn?: boolean;
   retireReason?: LocalParkReason;
   /** 执行这次尝试的 Agent；本会话交接交回时按它找回各 Agent 自己的原生会话 */
@@ -198,6 +214,10 @@ export interface LocalExecutorOptions {
   agyCredentialIsolation?: boolean;
   /** agy 凭据识别适配器（供测试注入及未来驾驶舱内多账号切换复用） */
   agyAuth?: AgyAuthAdapter;
+  /** 驾驶舱引擎与多账号注册表（AP-01 / AP-04） */
+  engineAccounts?: EngineAccountRegistry;
+  /** 多账号池选号与冷却调度器（AP-04） */
+  accountPool?: AccountPoolSelector;
   /** 只读会话视图里 resume 状态检查的缓存有效期（毫秒）；缺省 5 秒，避免 1.5s 轮询反复同步跑 lsof 阻塞事件循环 */
   resumeViewCacheTtlMs?: number;
   /** Worktree 生命周期钩子超时覆写（毫秒，供测试缩短超时等待） */
@@ -404,6 +424,10 @@ interface LocalCockpitSession {
   hibernated?: { at: string; reason: LocalParkReason; message?: string };
   retireAfterTurn?: boolean;
   retireReason?: LocalParkReason;
+  /** 当前会话使用的驾驶舱账号快照（AP-04） */
+  account?: { id: string; label: string; accountLabel?: string; routeLabel?: string; pinned?: boolean };
+  /** 本轮触发自动轮换后的提示（含是否因已有工具副作用暂停等确认） */
+  rotationNotice?: { fromAccount?: string; toAccount?: string; targetAccountId?: string; reason: string; hadSideEffects: boolean };
   /** 已登记、还没执行的本会话交接：这一轮结束后交给 agentId；blocked 为这一轮已结束、但 worktree 状态不允许交接（如 rebase 做到一半）的原因，处理好后自动交接 */
   pendingSwitch?: { requestId: string; agentId: string; fromAgentId?: string; note?: string; requestedAt: string; blocked?: string };
   approvals: ApprovalView[];
@@ -615,6 +639,7 @@ export class LocalStageExecutor implements StageExecutor {
   readonly worktrees: LocalWorktreeManager;
   private readonly agyAuth: AgyAuthAdapter;
   private readonly activeRuns = new Map<string, ActiveLocalRun>();
+  private readonly pendingRetireKeys = new Set<string>();
   private processPrefsCache?: { version: string | undefined; value: ProcessPolicySettings; hasIdleOverride: boolean };
   private processGovernanceTimer?: ReturnType<typeof setInterval>;
   private readonly sessionListeners = new Map<string, Set<() => void>>();
@@ -817,11 +842,11 @@ export class LocalStageExecutor implements StageExecutor {
   reconcileAgyAccountChange(event: AgyAccountChangeEvent): number {
     if (event.source === 'error') return 0;
     let signaled = 0;
-    for (const entry of this.activeRuns.values()) {
+    for (const [runKey, entry] of this.activeRuns.entries()) {
       if (entry.engine !== 'agy') continue;
       const record = readJson<LocalRecord>(join(entry.dir, 'local.json'));
       if (!record || record.engine !== 'agy' || record.acceptedAt || record.handedOffAt || record.parkedAt) continue;
-      if (record.authMode === 'api-key') continue;
+      if (record.authMode === 'api-key' || record.accountPinned || (record.accountId && record.accountId !== 'host-agy')) continue;
       if (record.authAccountKey && event.nextAccountKey && record.authAccountKey === event.nextAccountKey) continue;
       if (!record.authAccountKey && !event.previousAccountKey && !event.nextAccountKey) continue;
       const message = event.nextAccountLabel
@@ -833,9 +858,83 @@ export class LocalStageExecutor implements StageExecutor {
         ...(event.nextAccountKey ? { nextAccountKey: event.nextAccountKey } : {}),
         requestedAt: event.at,
       };
-      if (this.requestRetireRun(entry, req)) signaled++;
+      if (this.requestRetireRun(entry, req)) {
+        this.pendingRetireKeys.add(runKey);
+        signaled++;
+      }
     }
     return signaled;
+  }
+
+  /**
+   * 三家统一账号切换回收（AP-04）：
+   * 用户在账号界面切换引擎激活主号后，回收该引擎下所有未锁定且仍在使用旧账号的常驻 CLI 子进程；
+   * 空闲会话立即休眠，运行中轮次待 end_turn 后回收；下一条消息在原对话内用新账号原生续接。
+   */
+  usesAccount(id: string): boolean {
+    return [...this.activeRuns.values()].some(r => readJson<LocalRecord>(join(r.dir, 'local.json'))?.accountId === id);
+  }
+
+  sessionEngine(stage: StageTask): SessionModelEngine | undefined {
+    const engine = this.effectiveAttempt(stage)?.record.engine;
+    return engine && isSessionModelEngine(engine) ? engine : undefined;
+  }
+
+  reconcileAccountChange(engine: SessionModelEngine, nextAccountId: string | undefined, nextAccountLabel?: string): number {
+    let signaled = 0;
+    const at = new Date().toISOString();
+    for (const [runKey, entry] of this.activeRuns.entries()) {
+      if (entry.engine !== engine) continue;
+      const record = readJson<LocalRecord>(join(entry.dir, 'local.json'));
+      if (!record || record.engine !== engine || record.acceptedAt || record.handedOffAt || record.parkedAt) continue;
+      if (record.accountPinned) continue;
+      if (nextAccountId && record.accountId === nextAccountId) continue;
+      const message = nextAccountLabel
+        ? `已切换账号为「${nextAccountLabel}」，旧账号进程已回收；在原对话继续发消息将自动以新账号续接`
+        : '账号已切换，旧账号进程已回收；在原对话继续发消息将自动以新账号续接';
+      const req: RetireRequestPayload = {
+        reason: 'account_changed',
+        message,
+        ...(nextAccountId ? { nextAccountKey: nextAccountId } : {}),
+        requestedAt: at,
+      };
+      if (this.requestRetireRun(entry, req)) {
+        this.pendingRetireKeys.add(runKey);
+        signaled++;
+      }
+    }
+    return signaled;
+  }
+
+  /** 对单个活跃会话触发原对话切号回收（AP-04：会话顶部下拉手动切号）；仅切换锁定态时不中断同账号进程 */
+  retireSessionForAccountSwitch(stage: StageTask, nextAccountId: string, nextAccountLabel: string, pinToSession?: boolean): boolean {
+    const runKey = `${stage.id}:${stage.attempts}`;
+    const entry = this.activeRuns.get(runKey);
+    if (!entry) return false;
+    const record = readJson<LocalRecord>(join(entry.dir, 'local.json'));
+    if (!record || record.acceptedAt || record.handedOffAt || record.parkedAt) return false;
+    if (record.accountId === nextAccountId) {
+      if (pinToSession !== undefined && Boolean(record.accountPinned) !== pinToSession) {
+        try {
+          const updated: LocalRecord = { ...record };
+          if (pinToSession) updated.accountPinned = true;
+          else delete updated.accountPinned;
+          writeJson(join(entry.dir, 'local.json'), updated);
+        } catch { /* controlDir may already be removed */ }
+      }
+      return false;
+    }
+    const req: RetireRequestPayload = {
+      reason: 'account_changed',
+      message: `已切换本会话账号为「${nextAccountLabel}」；在原对话发送消息将自动以新账号原生续接`,
+      nextAccountKey: nextAccountId,
+      requestedAt: new Date().toISOString(),
+    };
+    if (this.requestRetireRun(entry, req)) {
+      this.pendingRetireKeys.add(runKey);
+      return true;
+    }
+    return false;
   }
 
   /**
@@ -849,7 +948,7 @@ export class LocalStageExecutor implements StageExecutor {
     if (!latestVersion) return 0;
     let signaled = 0;
     const nowIso = new Date().toISOString();
-    for (const entry of this.activeRuns.values()) {
+    for (const [runKey, entry] of this.activeRuns.entries()) {
       if (entry.engine !== 'codex') continue;
       const record = readJson<LocalRecord>(join(entry.dir, 'local.json'));
       if (!record || record.engine !== 'codex' || record.acceptedAt || record.handedOffAt || record.parkedAt) continue;
@@ -861,7 +960,10 @@ export class LocalStageExecutor implements StageExecutor {
         message: `检测到 Codex 已更新（v${runningVersion} → v${latestVersion}），已自动休眠旧版进程；发消息将以新版自动恢复`,
         requestedAt: nowIso,
       };
-      if (this.requestRetireRun(entry, req)) signaled++;
+      if (this.requestRetireRun(entry, req)) {
+        this.pendingRetireKeys.add(runKey);
+        signaled++;
+      }
     }
     return signaled;
   }
@@ -1697,18 +1799,69 @@ export class LocalStageExecutor implements StageExecutor {
     const pendingWakeupPath = resuming && !switching && previousDir ? join(previousDir, 'pending-wakeup.json') : undefined;
     const pendingWakeup = pendingWakeupPath ? readJson<PendingWakeupPayload>(pendingWakeupPath) : undefined;
     const resolveEnv = this.options.env ? { ...process.env, ...this.options.env } : process.env;
-    const command = agent.engine === 'agy' ? this.options.agyCommand ?? ['agy', 'acp'] : agent.engine === 'codex'
-      ? resolveCodexCommand(this.options.codexCommand, resolveEnv) : this.options.command ?? ['claude'];
-    const agyUsesApiKey = agent.engine === 'agy' ? detectAgyUsesApiKey(command, resolveEnv) : false;
+    const engineKey = isSessionModelEngine(agent.engine) ? agent.engine : undefined;
+    const registryCommand = engineKey ? this.options.engineAccounts?.effectiveCommand(engineKey) : undefined;
+    const command = agent.engine === 'agy'
+      ? registryCommand ?? this.options.agyCommand ?? ['agy', 'acp']
+      : agent.engine === 'codex'
+        ? resolveCodexCommand(registryCommand ?? this.options.codexCommand, resolveEnv)
+        : registryCommand ?? this.options.command ?? ['claude'];
+
+    // AP-04：从多账号池选号并准备隔离环境（若配置了 engineAccounts + accountPool）
+    let pickedAccount: import('./engine-account-registry.js').LocalAccountRecord | undefined;
+    let accountMergedEnv: NodeJS.ProcessEnv = resolveEnv;
+    let accountIsolated = false;
+    if (engineKey && this.options.engineAccounts) {
+      if (pendingWakeup?.automatic && !this.options.engineAccounts.getEngine(engineKey).rotationEnabled) throw new Error('自动轮换已关闭，请手动选择账号后继续');
+      const exactTarget = pendingWakeup?.rotationAccountId ?? switchRequest?.accountContinuation
+        ?? (workItem.accountId && workItem.accountId !== previous?.accountId ? workItem.accountId : undefined);
+      if (exactTarget && workItem.accountPinned && workItem.accountId !== exactTarget) throw new Error('会话已锁定其他账号，请手动继续');
+      const poolPick = this.options.accountPool
+        ? this.options.accountPool.pickAccount({
+          engine: engineKey,
+          projectId: project.id,
+          sessionAccountId: exactTarget ?? workItem.accountId ?? (sameEngineSettings ? previous?.accountId : undefined),
+          sessionAccountPinned: Boolean(exactTarget || workItem.accountPinned),
+          preferSessionAccount: Boolean(workItem.accountId),
+          modelHint: requestedModel !== 'default' ? requestedModel : undefined,
+        })
+        : undefined;
+      if (poolPick?.kind === 'picked') {
+        pickedAccount = poolPick.account;
+      } else if (poolPick?.kind === 'none' && (exactTarget || workItem.accountId || this.options.engineAccounts.getProjectPolicy(project.id, engineKey).mode !== 'inherit' || this.options.engineAccounts.getProjectPolicy(project.id, engineKey).blockRelays || this.options.engineAccounts.listAccounts(engineKey).length > 0)) {
+        throw new Error(poolPick.reason);
+      } else {
+        pickedAccount = this.options.engineAccounts.getActiveAccount(engineKey);
+      }
+      if (pickedAccount) {
+        const customEnv = this.options.engineAccounts.runtimeEngineEnv(engineKey);
+        const preparedAcct = prepareAccountEnvironment({
+          dataDir: this.options.dataDir,
+          account: pickedAccount,
+          secret: this.options.engineAccounts.readAccountSecret(pickedAccount.id),
+          mode: 'runtime',
+          hostEnv: resolveEnv,
+        });
+        accountMergedEnv = applyAccountEnvironment(resolveEnv, preparedAcct, customEnv);
+        accountIsolated = preparedAcct.isolated;
+        this.options.engineAccounts.markAccountUsed(pickedAccount.id);
+      } else {
+        const customEnv = this.options.engineAccounts.runtimeEngineEnv(engineKey);
+        accountMergedEnv = { ...resolveEnv, ...customEnv };
+      }
+    }
+
+    const agyUsesApiKey = agent.engine === 'agy' ? detectAgyUsesApiKey(command, accountMergedEnv) : false;
     const authMethod = agyUsesApiKey ? 'gemini-api-key' : 'oauth-personal';
     const agyIsolationEnabled = this.options.agyCredentialIsolation ?? true;
-    const agyAuthSnap = agent.engine === 'agy' && !agyUsesApiKey
-      ? await this.agyAuth.readActiveAuth({ env: resolveEnv, includeRawToken: agyIsolationEnabled })
+    // 若已由多账号池构造持久化隔离目录，直接使用该隔离目录；否则对宿主默认 agy 沿用原有每尝试临时隔离 HOME 防反写钥匙串
+    const agyAuthSnap = agent.engine === 'agy' && !agyUsesApiKey && !accountIsolated
+      ? await this.agyAuth.readActiveAuth({ env: accountMergedEnv, includeRawToken: agyIsolationEnabled })
       : undefined;
     let isolatedAgyEnv: Record<string, string> | undefined;
-    if (agent.engine === 'agy' && agyIsolationEnabled && !agyUsesApiKey && agyAuthSnap?.rawTokenJson) {
+    if (agent.engine === 'agy' && agyIsolationEnabled && !agyUsesApiKey && !accountIsolated && agyAuthSnap?.rawTokenJson) {
       const prepared = prepareAgyIsolatedHome({
-        realHome: resolveEnv.HOME || homedir(),
+        realHome: accountMergedEnv.HOME || homedir(),
         targetHome: join(dir, 'agy-home'),
         allowedParentDir: dir,
         rawTokenJson: agyAuthSnap.rawTokenJson,
@@ -1755,9 +1908,18 @@ export class LocalStageExecutor implements StageExecutor {
         ...(native ? { resumedNative: true, nativeAttempt: native.attempt } : {}), ...(freshContext ? { fresh: true } : {}) } } : {}),
       ...(resumedTranscriptStep === undefined ? {} : { resumedTranscriptStep }),
       ...(agent.engine === 'agy' ? { authMode: agyUsesApiKey ? 'api-key' : 'oauth' } : {}),
-      ...(agyAuthSnap?.accountKey ? { authAccountKey: agyAuthSnap.accountKey } : {}),
-      ...(agyAuthSnap?.accountLabel ? { authAccountLabel: agyAuthSnap.accountLabel } : {}),
-      ...(isolatedAgyEnv ? { credentialIsolated: true } : {}),
+      ...((pickedAccount?.accountKey ?? agyAuthSnap?.accountKey) ? { authAccountKey: pickedAccount?.accountKey ?? agyAuthSnap?.accountKey } : {}),
+      ...((pickedAccount?.accountLabel ?? agyAuthSnap?.accountLabel) ? { authAccountLabel: pickedAccount?.accountLabel ?? agyAuthSnap?.accountLabel } : {}),
+      ...(pickedAccount ? {
+        accountId: pickedAccount.id,
+        accountName: pickedAccount.label,
+        ...(pickedAccount.routeLabel ? { accountRouteLabel: pickedAccount.routeLabel } : {}),
+      } : {}),
+      ...(workItem.accountPinned ? { accountPinned: true } : {}),
+      ...(pendingWakeup?.rotationAccountId || switchRequest?.accountContinuation ? { replayedRotation: true } : {}),
+      ...(previousSessionId && previous?.accountId && pickedAccount && previous.accountId !== pickedAccount.id && !switching
+        ? { crossAccountResume: true, resumeInput: pendingWakeup } : {}),
+      ...(isolatedAgyEnv || accountIsolated ? { credentialIsolated: true } : {}),
       ...(cliBinaryPath ? { cliBinaryPath } : {}),
       ...(cliVersion ? { cliVersion } : {}),
     };
@@ -1852,7 +2014,7 @@ export class LocalStageExecutor implements StageExecutor {
       mkdirSync(dirname(logPath), { recursive: true, mode: 0o700 });
       stdout = openSync(logPath, 'a', 0o600);
       stderr = openSync(join(dirname(logPath), `attempt-${stage.attempts}.stderr.log`), 'a', 0o600);
-      const env = { ...process.env, ...this.options.env, ...(isolatedAgyEnv ?? {}) };
+      const env = { ...accountMergedEnv, ...(isolatedAgyEnv ?? {}) };
       delete env.CLAUDECODE; delete env.CLAUDE_CODE_ENTRYPOINT;
       if (agent.engine === 'agy') {
         env.AGENT_OS_GEMINI_MODEL = requestedModel !== 'default' ? requestedModel : agent.model;
@@ -1985,7 +2147,8 @@ export class LocalStageExecutor implements StageExecutor {
   ): Promise<{ result?: StageResult; lastActivityAt: number }> {
     const idleTimeoutMs = this.idleTimeoutForEngine(record.engine);
     const idle = idleTimeoutMs > 0 && Date.now() - lastActivityAt >= idleTimeoutMs;
-    const hasPendingRetire = Boolean(activeRun?.retireRequested);
+    const runKey = `${stage.id}:${stage.attempts}`;
+    const hasPendingRetire = Boolean(activeRun?.retireRequested) || this.pendingRetireKeys.has(runKey);
     // 跟随循环每 50～100ms 调一次：既无待回收信号又未到空闲时限时零磁盘读
     if (!hasPendingRetire && !idle) return { lastActivityAt };
     const latestRecord = this.record(stage) ?? record;
@@ -1993,7 +2156,7 @@ export class LocalStageExecutor implements StageExecutor {
       return { lastActivityAt };
     }
     const dir = this.dir(stage);
-    const retireRequest = activeRun?.retireRequested ?? readJson<RetireRequestPayload>(join(dir, 'retire-request.json'));
+    const retireRequest = activeRun?.retireRequested ?? (hasPendingRetire ? readJson<RetireRequestPayload>(join(dir, 'retire-request.json')) : undefined);
     if (retireRequest) {
       const view = this.session(stage);
       if (this.isSafeToPark(latestRecord, view, dir)) {
@@ -2020,6 +2183,57 @@ export class LocalStageExecutor implements StageExecutor {
       return { lastActivityAt: Date.now() };
     }
     return { lastActivityAt };
+  }
+
+  private nativeLoadRefused(record: LocalRecord, inbox: AttemptInbox, codex?: CodexDriver, agy?: AgyDriver, logPath?: string, stage?: StageTask): boolean {
+    if (record.engine === 'codex' && (!codex?.fatal()?.includes('没能接上会话') || readCodexState(record.controlDir).threadId)) return false;
+    if (record.engine === 'agy' && (!agy?.fatal()?.startsWith('session/load 失败') || inbox.entries().some(e => e.method === 'session/prompt'))) return false;
+    if (record.engine === 'claude-code') {
+      if (!stage || !logPath) return false;
+      const lines = (readBoundedTranscriptTailSync(logPath)?.text ?? '').split('\n').flatMap(line => {
+        try { return [JSON.parse(line)]; } catch { return []; }
+      });
+      if (lines.some(e => e.type === 'assistant' || (e.type === 'system' && e.subtype === 'init') || (e.type === 'result' && !e.is_error))) return false;
+      const reason = lines.filter(e => e.type === 'result' && e.is_error).map(e => e.result).concat(readBoundedTranscriptTailSync(join(dirname(logPath), `attempt-${stage.attempts}.stderr.log`))?.text ?? '').join('\n');
+      return /No conversation found with session ID|Session ID.*not found/i.test(reason);
+    }
+    return /not found|does not exist|incompatible|cannot decrypt|permission denied|unauthorized|forbidden/i.test(codex?.fatal() ?? agy?.fatal() ?? '');
+  }
+
+  private safeRotationInput(stage: StageTask, round?: SessionRound): InboxEntry | undefined {
+    if (!round || round.inputs.length !== 1 || round.diff?.files || round.diff?.error || round.steps.some(s => !['text', 'reasoning', 'read', 'search'].includes(s.kind))) return undefined;
+    const entry = this.inbox(stage).entries().filter(e => !e.kind || e.kind === 'prompt').at(-1);
+    return entry?.text && entry.line && entry.text === round.inputs[0].text && entry.seq === round.inputs[0].seq && round.inputs[0].delivered ? entry : undefined;
+  }
+
+  private afterRotationStop(stage: StageTask, execution: StageExecution, record: LocalRecord, stopped: StageResult): StageResult {
+    const notice = record.rotationNotice!;
+    const target = notice.targetAccountId;
+    if (!target || !isSessionModelEngine(record.engine) || !this.options.engineAccounts?.getEngine(record.engine).rotationEnabled) return stopped;
+    const entry = !notice.hadSideEffects && this.safeRotationInput(stage, this.session(stage).rounds.at(-1));
+    if (!entry || !entry.line || entry.seq !== record.failedInputSeq) {
+      writeJson(join(this.dir(stage), 'local.json'), { ...record, rotationNotice: { ...notice, hadSideEffects: true } });
+      return { output: stopped.output, needsAttention: `请核对已执行的操作，再以「${notice.toAccount}」继续` };
+    }
+    const wire = JSON.parse(entry.line);
+    const blocks = wire.message?.content ?? wire.params?.input ?? wire.params?.prompt;
+    const text = Array.isArray(blocks) ? blocks.filter(b => b?.type === 'text').map(b => b.text).join('\n') : undefined;
+    if (!text) return { ...stopped, needsAttention: '无法安全重建原消息，请在原对话中手动继续' };
+    const request: SessionSwitch = { requestId: randomUUID(), agentId: execution.agent.id, actor: 'core', requestedAt: new Date().toISOString(), accountContinuation: target };
+    this.writePendingWakeupAtomic(stage, { automatic: true, rotationAccountId: target, kind: 'prompt', at: request.requestedAt, actor: entry.actor ?? 'admin', label: entry.text!,
+      promptText: text, attachments: this.attachments.deliver(stage.workItemId, entry.attachments ?? []), publicAttachments: entry.attachments, skills: entry.skills,
+      codexSkills: Array.isArray(blocks) ? blocks.filter(b => b.type === 'skill' && b.name && b.path) : undefined }, record.controlDir);
+    return { output: stopped.output, switchTo: request };
+  }
+
+  queueRotationConfirmation(stage: StageTask, item: WorkItem, attempt: number): void {
+    const notice = this.record(stage)?.rotationNotice;
+    const engine = this.sessionEngine(stage);
+    if (!engine || !notice?.hadSideEffects || !notice.targetAccountId || stage.attempts !== attempt || !['needs_attention', 'failed'].includes(stage.status)) throw new Error('没有待确认的账号轮换');
+    const pick = this.options.accountPool?.pickAccount({ engine, projectId: item.projectId, sessionAccountId: notice.targetAccountId, sessionAccountPinned: true });
+    if (pick?.kind !== 'picked' || (item.accountPinned && item.accountId !== notice.targetAccountId)) throw new Error(pick?.kind === 'none' ? pick.reason : '会话账号锁定已变化');
+    const text = '请先核对上一轮已执行的操作与当前改动，只继续未完成的部分，不要重做已完成的操作。';
+    this.writePendingWakeupAtomic(stage, { kind: 'prompt', actor: 'admin', at: new Date().toISOString(), label: text, promptText: text, rotationAccountId: pick.account.id });
   }
 
   private async follow(execution: StageExecution): Promise<StageResult> {
@@ -2075,9 +2289,10 @@ export class LocalStageExecutor implements StageExecutor {
       resolveParked,
     };
     this.activeRuns.set(runKey, activeRun);
+    if (existingRetire) this.pendingRetireKeys.add(runKey);
     this.ensureProcessGovernanceTimer();
     if (record.engine === 'agy') {
-      if (record.authMode !== 'api-key' && record.authAccountKey) {
+      if (record.authMode !== 'api-key' && record.authAccountKey && !record.accountId) {
         const resolveEnv = this.options.env ? { ...process.env, ...this.options.env } : process.env;
         void this.agyAuth.readActiveAuth({ env: resolveEnv, includeRawToken: false }).then(snap => {
           if (snap.source === 'error') return;
@@ -2116,6 +2331,43 @@ export class LocalStageExecutor implements StageExecutor {
     /** 交接因 worktree 状态暂缓时，上次核对 worktree 的时刻（限频，见 SWITCH_WORKTREE_RECHECK_MS） */
     let switchWorktreeCheckedAt = 0;
     let lastWakeupCheckedTranscript: string | undefined;
+    const handleAccountFailure = (engine: SessionModelEngine, errText: string, isFreshLine = true) => {
+      if (!isFreshLine || !record.accountId || !this.options.accountPool || !this.options.engineAccounts) return;
+      const outcome = this.options.accountPool.recordRuntimeFailure(engine, record.accountId, errText);
+      if (outcome.transitioned !== 'cooling') return;
+      const eng = this.options.engineAccounts.getEngine(engine);
+      if (!eng.rotationEnabled || record.accountPinned || this.record(stage)?.rotationNotice) return;
+      if (record.replayedRotation && !inbox.entries().some(entry => !entry.kind && entry.text && entry.seq <= inbox.acked())) return;
+      const nextPick = this.options.accountPool.pickAccount({
+        engine,
+        projectId: execution.project.id,
+        excludeAccountIds: [record.accountId],
+        modelHint: record.requestedModel !== 'default' ? record.requestedModel : undefined,
+      });
+      if (nextPick.kind !== 'picked') return;
+      const view = this.session(stage);
+      const lastRound = view.rounds.at(-1);
+      const safeInput = this.safeRotationInput(stage, lastRound);
+      const hadSideEffects = !safeInput;
+      const latest = this.record(stage) ?? record;
+      const notice = {
+        fromAccount: latest.accountName ?? latest.authAccountLabel ?? latest.accountId,
+        toAccount: nextPick.account.label, targetAccountId: nextPick.account.id,
+        reason: outcome.summary ?? '触发限额',
+        hadSideEffects,
+      };
+      writeJson(join(this.dir(stage), 'local.json'), { ...latest, failedInputSeq: safeInput?.seq, rotationNotice: notice });
+      writeJson(join(this.dir(stage), 'retire-request.json'), {
+        reason: 'account_changed',
+        message: hadSideEffects
+          ? `账号「${notice.fromAccount}」触发限额，已准备切换至「${notice.toAccount}」；因本轮已执行工具操作，请核对改动后继续`
+          : `账号「${notice.fromAccount}」触发限额，准备以「${notice.toAccount}」重试本轮`,
+        nextAccountKey: nextPick.account.id,
+        requestedAt: new Date().toISOString(),
+      } satisfies RetireRequestPayload);
+      this.pendingRetireKeys.add(runKey);
+      wake();
+    };
     const readOutput = async () => {
       const size = statSync(logPath).size;
       if (size === offset) return;
@@ -2243,13 +2495,14 @@ export class LocalStageExecutor implements StageExecutor {
         let event;
         try { event = JSON.parse(line); } catch { continue; }
         if (record.engine === 'codex' && event.method === 'account/rateLimits/updated' && event.params) {
-          this.options.modelCatalog?.recordCodexRateLimits(event.params);
+          this.options.modelCatalog?.recordCodexRateLimits(event.params, record.accountId);
         }
         if (record.engine === 'claude-code') {
           if (event.type === 'result') {
             if (event.is_error) {
               const errText = typeof event.result === 'string' ? event.result : typeof event.error === 'string' ? event.error : JSON.stringify(event.error ?? '');
               this.options.modelCatalog?.recordRuntimeAlert('claude-code', errText);
+              handleAccountFailure('claude-code', errText, processedOffset > (this.record(stage)?.lastResultOffset ?? 0));
             } else {
               this.options.modelCatalog?.recordRuntimeHealthy('claude-code');
             }
@@ -2271,22 +2524,29 @@ export class LocalStageExecutor implements StageExecutor {
           if (event.method === 'turn/completed') {
             const turn = event.params?.turn as { status?: unknown; error?: { message?: unknown } } | undefined;
             if (turn?.status === 'completed') this.options.modelCatalog?.recordRuntimeHealthy('codex');
-            else if (turn?.error) this.options.modelCatalog?.recordRuntimeAlert('codex', String(turn.error.message ?? JSON.stringify(turn.error)));
+            else if (turn?.error) {
+              const errText = String(turn.error.message ?? JSON.stringify(turn.error));
+              this.options.modelCatalog?.recordRuntimeAlert('codex', errText);
+              handleAccountFailure('codex', errText, processedOffset > (this.record(stage)?.lastResultOffset ?? 0));
+            }
           } else if (event.error?.message) {
-            this.options.modelCatalog?.recordRuntimeAlert('codex', String(event.error.message));
+            const errText = String(event.error.message);
+            this.options.modelCatalog?.recordRuntimeAlert('codex', errText);
+            if (inbox.entries().some(e => e.seq === Number(event.id) && e.method === 'turn/start')) handleAccountFailure('codex', errText, processedOffset > (this.record(stage)?.lastResultOffset ?? 0));
           }
         } else if (record.engine === 'agy') {
           if (event.id !== undefined && !event.method && event.result && Object.hasOwn(event.result, 'stopReason')) {
             const isFreshLine = processedOffset > (this.record(stage)?.lastResultOffset ?? 0);
             this.options.modelCatalog?.recordRuntimeHealthy('agy');
-            if (isFreshLine) void this.options.modelCatalog?.scheduleAgyQuotaRefresh();
+            if (isFreshLine) void this.options.modelCatalog?.scheduleAgyQuotaRefresh({ accountId: record.accountId });
           } else if (event.error?.message) {
             const isFreshLine = processedOffset > (this.record(stage)?.lastResultOffset ?? 0);
             const errText = String(event.error.message);
             this.options.modelCatalog?.recordRuntimeAlert('agy', errText);
+            if (inbox.entries().some(e => e.seq === Number(event.id) && e.method === 'session/prompt')) handleAccountFailure('agy', errText, isFreshLine);
             const classified = classifyRuntimeAlert(errText);
             if (isFreshLine && (classified?.code === 'quota_exceeded' || classified?.code === 'rate_limited')) {
-              void this.options.modelCatalog?.scheduleAgyQuotaRefresh({ force: true });
+              void this.options.modelCatalog?.scheduleAgyQuotaRefresh({ force: true, accountId: record.accountId });
             }
           }
         }
@@ -2501,7 +2761,11 @@ export class LocalStageExecutor implements StageExecutor {
         }
         const idleCheck = await this.maybeParkIdle(stage, record, inbox, lastActivityAt, activeRun);
         lastActivityAt = idleCheck.lastActivityAt;
-        if (idleCheck.result) return idleCheck.result;
+        if (idleCheck.result) {
+          const parked = this.record(stage);
+          if (parked?.parkedAt && parked.rotationNotice) return this.afterRotationStop(stage, execution, parked, idleCheck.result);
+          return idleCheck.result;
+        }
         const state = readJson<{ exitedAt?: string; exitCode?: number; error?: string }>(join(this.dir(stage), 'receipts', 'state.json'));
         if (state?.exitedAt) {
           await readOutput();
@@ -2514,6 +2778,20 @@ export class LocalStageExecutor implements StageExecutor {
           }
           if (this.record(stage)?.handedOffAt) return { output: view.rounds.at(-1)?.conclusion ?? '', needsAttention: '已交出会话，可在原 worktree 接着继续' };
           const exitReason = state.error ?? codexDriver?.fatal() ?? agyDriver?.fatal() ?? `本机会话已中断（退出码 ${state.exitCode ?? '未知'}）`;
+          const latest = this.record(stage) ?? record;
+          if (latest.crossAccountResume && !latest.switchedAt && this.nativeLoadRefused(latest, inbox, codexDriver, agyDriver, logPath, stage)) {
+            await this.stopRecord(latest, this.dir(stage));
+            const request: SessionSwitch = { requestId: randomUUID(), requestedAt: new Date().toISOString(), agentId: execution.agent.id,
+              actor: 'core', fresh: true, accountContinuation: latest.accountId,
+              note: latest.resumeInput?.label ?? '请根据原对话摘要继续，先核对已有工作。', attachments: latest.resumeInput?.publicAttachments };
+            writeJson(join(this.dir(stage), 'switch-request.json'), request);
+            writeJson(join(this.dir(stage), 'local.json'), { ...latest, switchedAt: request.requestedAt });
+            return { output: '', switchTo: request };
+          }
+          if (latest.rotationNotice) {
+            await this.stopRecord(latest, this.dir(stage));
+            return this.afterRotationStop(stage, execution, latest, { output: '', needsAttention: exitReason });
+          }
           if (record.engine === 'claude-code' || record.engine === 'codex' || record.engine === 'agy') {
             this.options.modelCatalog?.recordRuntimeAlert(record.engine, exitReason);
           }
@@ -2548,6 +2826,7 @@ export class LocalStageExecutor implements StageExecutor {
       this.notifySessionChange(stage.id);
       signal.removeEventListener('abort', wake);
       this.activeRuns.delete(runKey);
+      this.pendingRetireKeys.delete(runKey);
       resolveParked();
     }
   }
@@ -3321,6 +3600,16 @@ export class LocalStageExecutor implements StageExecutor {
           retireAfterTurn: true,
           ...(record.retireReason ? { retireReason: record.retireReason } : {}),
         } : {}),
+        ...(record?.accountId ? {
+          account: {
+            id: record.accountId,
+            label: record.accountName ?? record.authAccountLabel ?? record.accountId,
+            ...(record.authAccountLabel ? { accountLabel: record.authAccountLabel } : {}),
+            ...(record.accountRouteLabel ? { routeLabel: record.accountRouteLabel } : {}),
+            ...(record.accountPinned ? { pinned: true } : {}),
+          },
+        } : {}),
+        ...(record?.rotationNotice ? { rotationNotice: record.rotationNotice } : {}),
         ...(() => {
           const pending = stage.status === 'claimed' && record && !record.switchedAt ? readJson<SessionSwitch & { blocked?: string }>(join(record.controlDir, 'switch-request.json')) : undefined;
           return pending ? { pendingSwitch: { requestId: pending.requestId, agentId: pending.agentId, requestedAt: pending.requestedAt, ...(pending.fresh ? { fresh: true } : {}),
@@ -4188,7 +4477,7 @@ export class LocalStageExecutor implements StageExecutor {
     const intro = request.fresh
       ? [
           `## 换一个干净的上下文接着做`,
-          `这是 #${item.id.slice(0, 6).toUpperCase()}「${item.title}」这个会话的延续：上一段上下文接近上限，用户让你在新的上下文里接着做。下面是之前 ${last?.number ?? 0} 轮的摘要，同一个 ${dirLabel} 上的文件就是最新状态。`,
+          `这是 #${item.id.slice(0, 6).toUpperCase()}「${item.title}」这个会话的延续：${request.accountContinuation ? '新账号无法加载原生会话，按本地记录续接。' : '上一段上下文接近上限，用户让你在新的上下文里接着做。'}下面是之前 ${last?.number ?? 0} 轮的摘要，同一个 ${dirLabel} 上的文件就是最新状态。`,
         ]
       : [
           `## 本会话交接`,

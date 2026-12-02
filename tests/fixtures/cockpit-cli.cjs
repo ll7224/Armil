@@ -19,6 +19,7 @@ const claudeModels = [
   { value: 'haiku', resolvedModel: 'claude-haiku-4-5', displayName: 'Haiku' },
 ];
 const resumed = process.argv.includes('--resume');
+if (resumed && process.env.FIXTURE_REJECT_NATIVE_LOAD === '1') { console.error('No conversation found with session ID'); process.exit(1); }
 let timer;
 let round = 0;
 let messages = [];
@@ -46,6 +47,13 @@ const receiveUser = event => {
   if (timer) return;
   round++;
   write({ type: 'system', subtype: 'init', session_id: 'fake-session', model });
+  if (process.env.COCKPIT_FIXTURE_LIMIT_ACCOUNT && path.basename(process.env.CLAUDE_CONFIG_DIR || '') === process.env.COCKPIT_FIXTURE_LIMIT_ACCOUNT) {
+    if (messages[0].includes('写操作后遇到限额')) {
+      write({type:'assistant', message:{content:[{type:'tool_use',id:'write1',name:'mcp__work__publish',input:{}}]}});
+      write({type:'user',message:{content:[{type:'tool_result',tool_use_id:'write1',content:'done'}]}});
+    }
+    write({type:'result',result:'429 Too Many Requests',is_error:true}); messages=[]; return;
+  }
   if (messages[0].includes('审批通过测试') || messages[0].includes('审批拒绝测试')) {
     const requestId = `approval-${round}`;
     const toolUseId = `toolu-approval-${round}`;

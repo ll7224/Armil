@@ -1,3 +1,4 @@
+import { accountApiPaths, accountPreview, poolSummary, rotationNotice, sessionAccount } from './cockpit-account-contract.js';
 import { CoordinationActionInput, CoordinationConversationInput, CoordinationMessageInput } from './coordination-contract.js';
 /**
  * 管理 API 契约 (API Contract)
@@ -137,6 +138,7 @@ export const SessionHandoffSourceSchema = z.object({ requestId: z.string(), work
   controlVersion: z.number().int(), agentId: z.string().optional(), tree: z.string(), commit: z.string(), instruction: z.string(),
   workspaceMode: z.enum(['worktree']).optional(), includeLocalDirty: z.boolean().optional() }).meta({ id: 'SessionHandoffSource' });
 export const WorkItemSchema = z.object({
+  accountId:z.string().optional(), accountPinned:z.boolean().optional(),
   inputRevision: z.number().int().default(1), controlVersion: z.number().int().default(1),
   id: z.string(),
   projectId: z.string(),
@@ -815,6 +817,7 @@ export const CockpitQuotaWindowSchema = z.object({
   resetsAt: z.string().optional(),
 });
 export const CockpitEngineStatusSchema = z.object({
+  activeAccountId:z.string().optional(), activeAccountName:z.string().optional(), enabled:z.boolean().optional(), installed:z.boolean().optional(), accountsPreview:z.array(accountPreview).optional(), poolSummary:poolSummary.optional(),
   engine: z.enum(['claude-code', 'codex', 'agy']),
   version: z.string().optional(),
   routeKind: z.enum(['official', 'relay', 'api-key', 'unknown']),
@@ -1048,6 +1051,7 @@ export const SessionContextUsageSchema = z.object({
   cacheHitRate: z.number().min(0).max(1).optional().describe('cacheReadTokens ÷ inputTokens'),
 }).meta({ id: 'SessionContextUsage' });
 export const SessionSchema = z.object({
+  account:sessionAccount.optional(), rotationNotice:rotationNotice.optional(),
   stageId: z.string(), attempt: z.number().int(), state: z.enum(['running', 'question', 'review', 'waiting', 'interrupted', 'elsewhere', 'accepted']),
   sessionId: z.string().optional(), worktree: z.string().optional(), branch: z.string().optional(), workspace: SessionWorkspaceSchema.optional(), waitingSince: z.string().optional(),
   lastActivityAt: z.string().optional().describe('运行中会话最近一次收到 CLI 输出、事件或输入的时间戳，供驾驶舱识别长时间静默'),
@@ -1097,6 +1101,14 @@ export const CockpitProjectSchema = z.object({
   activeLocalCount: z.number().int().nonnegative().optional(),
   worktreeCount: z.number().int().nonnegative().optional(),
   legacyCleanupCount: z.number().int().nonnegative().optional(),
+  accountPolicies: z.record(z.string(), z.object({
+    projectId: z.string(),
+    engine: z.string(),
+    mode: z.enum(['inherit', 'pin', 'allowlist']),
+    allowedAccountIds: z.array(z.string()),
+    blockRelays: z.boolean(),
+    updatedAt: z.string(),
+  })).optional(),
 }).meta({ id: 'CockpitProject' });
 
 export const CockpitProjectsAddSchema = z.object({
@@ -1137,6 +1149,12 @@ export const CockpitProjectInspectResultSchema = z.object({
   }).optional(),
 }).meta({ id: 'CockpitProjectInspectResult' });
 
+export const CockpitProjectAccountPolicySchema = z.object({
+  mode: z.enum(['inherit', 'pin', 'allowlist']),
+  allowedAccountIds: z.array(z.string().min(1)).max(50).optional(),
+  blockRelays: z.boolean().optional(),
+}).strict();
+
 export const CockpitProjectPatchSchema = z.object({
   name: z.string().max(200).nullable().optional().describe('项目别名；传 null 或空串恢复目录默认名'),
   workspaceDir: z.string().trim().min(1).max(2048).optional().describe('重新定位的本机目录路径'),
@@ -1144,6 +1162,11 @@ export const CockpitProjectPatchSchema = z.object({
     setupCommand: z.string().max(2_000).nullable().optional(),
     cleanupCommand: z.string().max(2_000).nullable().optional(),
   }).strict().optional(),
+  accountPolicies: z.object({
+    'claude-code': CockpitProjectAccountPolicySchema.optional(),
+    codex: CockpitProjectAccountPolicySchema.optional(),
+    agy: CockpitProjectAccountPolicySchema.optional(),
+  }).strict().optional().describe('项目级各引擎账号白名单与禁中转策略（AP-06）'),
 }).strict().meta({ id: 'CockpitProjectPatch' });
 
 export const CockpitProjectPatchResponseSchema = z.object({
@@ -1239,6 +1262,8 @@ export const PoliciesSchema = z.object({
 
 /** SSE 事件：payload 为变更后的完整实体；stage_task.updated 按「有则更新、无则插入」处理 */
 export const TaskEventSchema = z.discriminatedUnion('type', [
+  z.object({ seq:z.number().int(), type:z.literal('cockpit.engines.updated'), createdAt:z.string(), payload:z.object({action:z.string(),engines:z.array(z.string())}) }),
+  z.object({ seq:z.number().int(), type:z.literal('cockpit.accounts.updated'), createdAt:z.string(), payload:z.object({action:z.string(),engines:z.array(z.string()),accountIds:z.array(z.string())}) }),
   z.object({ seq:z.number().int(), type:z.literal('coordination.updated'), createdAt:z.string(), payload:z.object({conversationId:z.string()}) }),
   z.object({ seq: z.number().int(), type: z.literal('work_item.created'), createdAt: z.string(), payload: z.object({ workItem: WorkItemSchema, stages: z.array(StageTaskSchema) }) }),
   z.object({ seq: z.number().int(), type: z.literal('work_item.updated'), createdAt: z.string(), payload: z.object({ workItem: WorkItemSchema }) }),
@@ -1740,6 +1765,7 @@ export function buildOpenApiDocument(version: string): Record<string, unknown> {
     },
     security: [{ adminToken: [] }],
     paths: {
+      ...accountApiPaths(errors),
       '/api/v1/cockpit': { get: { summary: '本机驾驶舱：全部本机项目（按用户排序）、可用 Agent 及其项目、全部项目的按轮会话；history=summary 时只返回每个会话最近一页', parameters: [{ name: 'history', in: 'query', required: false, schema: { type: 'string', enum: ['summary'] } }, { name: 'limit', in: 'query', required: false, schema: { type: 'integer', minimum: 1, maximum: 50, default: 10 } }], responses: { 200: { description: '驾驶舱', ...json('Cockpit') }, 401: errors[401] } } },
       '/api/v1/cockpit/sessions/{stageId}': { get: { summary: '读取单个驾驶舱会话快照（支持 history=summary&limit=1..50）', parameters: [{ name: 'stageId', in: 'path', required: true, schema: { type: 'string' } }, { name: 'history', in: 'query', required: false, schema: { type: 'string', enum: ['summary'] } }, { name: 'limit', in: 'query', required: false, schema: { type: 'integer', minimum: 1, maximum: 50, default: 10 } }], responses: { 200: { description: '单个会话视图', ...json('CockpitSessionItem') }, ...errors, 404: { description: '阶段不存在', ...json('Error') }, 409: { description: '未启用本机驾驶舱或非驾驶舱会话', ...json('Error') } } } },
       '/api/v1/cockpit/sessions/{stageId}/stream': { get: { summary: '按激活会话订阅 SSE 增量流（首帧 session.snapshot，轮内增量 session.patch，结构变化重推 session.snapshot，删除推 session.closed）。session.patch 的 round.steps 只带相对上一帧的变化：same 表示元数据沿用，text / output 给完整值、*Append 只给追加部分（at 为起点）、keep* 表示沿用（见 session-stream.ts）；推送出错时核心关闭这条流，客户端退避重连', parameters: [{ name: 'stageId', in: 'path', required: true, schema: { type: 'string' } }, { name: 'limit', in: 'query', required: false, schema: { type: 'integer', minimum: 1, maximum: 50, default: 10 } }], responses: { 200: { description: 'text/event-stream 事件流' }, ...errors, 404: { description: '阶段不存在', ...json('Error') }, 409: { description: '未启用本机驾驶舱或非驾驶舱会话', ...json('Error') } } } },

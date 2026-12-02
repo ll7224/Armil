@@ -62,19 +62,24 @@ export const BUILTIN_AGENTS: readonly AgentConfig[] = [{
 }];
 
 export class AgentRegistry {
-  private readonly agents: readonly AgentConfig[];
+  private readonly getAgents: () => readonly AgentConfig[];
   private readonly getProjects: () => readonly ProjectConfig[];
   private readonly staticProjectsMap?: Map<string, ProjectConfig>;
   private readonly connections: Map<string, ModelConnection>;
 
   constructor(
-    agents: readonly AgentConfig[],
+    agents: readonly AgentConfig[] | (() => readonly AgentConfig[]),
     projects: readonly ProjectConfig[] | (() => readonly ProjectConfig[]),
     connections: readonly ModelConnection[] = [],
     private readonly env: NodeJS.ProcessEnv = process.env,
     private readonly nativeCliAuth = false,
   ) {
-    this.agents = agents;
+    if (typeof agents === 'function') {
+      this.getAgents = agents;
+    } else {
+      const snapshot = [...agents];
+      this.getAgents = () => snapshot;
+    }
     if (typeof projects === 'function') {
       this.getProjects = projects;
     } else {
@@ -98,11 +103,11 @@ export class AgentRegistry {
 
   /** 已配置 Agent 声明的全部能力，按配置顺序去重；不含核心内置步骤 */
   capabilities(): string[] {
-    return [...new Set(this.agents.flatMap(agent => agent.capabilities))];
+    return [...new Set(this.getAgents().flatMap(agent => agent.capabilities))];
   }
 
   get(agentId: string): AgentConfig | undefined {
-    return this.agents.find(agent => agent.id === agentId) ?? BUILTIN_AGENTS.find(agent => agent.id === agentId);
+    return this.getAgents().find(agent => agent.id === agentId) ?? BUILTIN_AGENTS.find(agent => agent.id === agentId);
   }
 
   /** 独立连接的快照只包含环境变量名，不包含凭证值。 */
@@ -143,7 +148,7 @@ export class AgentRegistry {
     const builtin = BUILTIN_AGENTS.filter(agent => agent.capabilities.includes(capability));
     if (builtin.length > 0) return [...builtin];
     const singleStaticLocal = this.nativeCliAuth ? this.isSingleStaticLocalSetup() : false;
-    return this.agents.filter(agent => {
+    return this.getAgents().filter(agent => {
       if (!agent.capabilities.includes(capability)) return false;
       const isLocalCockpitEngine = agent.engine === 'claude-code' || agent.engine === 'codex' || agent.engine === 'agy';
       if (this.nativeCliAuth && isLocalCockpitEngine && isLocalCockpitProject(project) && (project.origin === 'cockpit' || singleStaticLocal)) {
