@@ -185,19 +185,34 @@ function deriveTierAndMeta(acct: CockpitAccountView): { tier: string; meta: stri
   return { tier: tier.length > 14 ? tier.slice(0, 14) : tier, meta: parts.join(' · ') };
 }
 
+function brandKey(engine: CockpitEngineId): 'claude' | 'codex' | 'agy' {
+  return engine === 'claude-code' ? 'claude' : engine === 'codex' ? 'codex' : 'agy';
+}
+
+export function formatBucketTokensHtml(bucket: CockpitAccountUsageBucket): string {
+  const raw = formatBucketTokens(bucket);
+  if (raw.endsWith(' tok')) {
+    return `<b>${esc(raw.slice(0, -4))}</b> <i>tok</i>`;
+  }
+  return `<span class="is-dim-tok">${esc(raw)}</span>`;
+}
+
 function renderQuotaColumn(acct: CockpitAccountView): string {
   const windows = acct.quota?.windows ?? [];
   if (windows.length) {
     const rows = windows.map(win => {
       const pct = Math.max(0, Math.min(100, Math.round(win.usedPercent)));
-      const tone = pct >= 100 ? ' is-stop' : pct >= 85 ? ' is-warn' : '';
+      const barTone = pct >= 100 ? ' is-stop' : pct >= 85 ? ' is-warn' : pct >= 60 ? ' is-mid' : ' is-ok';
+      const pctTone = pct === 0 ? ' is-zero' : barTone;
       const short = compactWindowLabel(win.label, windows.length);
+      const grpTone = short.startsWith('G·') ? ' is-grp-g' : short.startsWith('C·') ? ' is-grp-c' : '';
       const reset = formatResetCountdown(win.resetsAt);
+      const rstTone = reset === '—' ? ' is-dim' : pct >= 85 ? ' is-warn-rst' : '';
       return `<div class="ea-q-row" title="${esc(win.label)}：已用 ${pct}%">
-        <span class="ea-q-label">${esc(short)}</span>
-        <div class="ea-q-track"><div class="ea-q-fill${tone}" style="width:${pct}%"></div></div>
-        <span class="ea-q-pct${tone}">${pct}%</span>
-        <span class="ea-q-reset">${esc(reset)}</span>
+        <span class="ea-q-label${grpTone}">${esc(short)}</span>
+        <div class="ea-q-track"><div class="ea-q-fill${barTone}" style="width:${pct}%"></div></div>
+        <span class="ea-q-pct${pctTone}">${pct}%</span>
+        <span class="ea-q-reset${rstTone}">${esc(reset)}</span>
       </div>`;
     }).join('');
     const foot = windows.length <= 2
@@ -277,7 +292,7 @@ function renderSpendColumn(acct: CockpitAccountView): string {
       return `<div class="ea-s-row${r.isTotal ? ' is-total' : ''}">
         <span class="ea-s-label">${r.label}</span>
         <span class="ea-s-cost${cost.unknown ? ' is-unknown' : ''}" title="${esc(cost.title)}">${esc(cost.text)}</span>
-        <span class="ea-s-tok">${esc(formatBucketTokens(r.bucket))}</span>
+        <span class="ea-s-tok">${formatBucketTokensHtml(r.bucket)}</span>
       </div>`;
     }).join('')}
   </div>`;
@@ -286,17 +301,11 @@ function renderSpendColumn(acct: CockpitAccountView): string {
 function formatProbeHint(acct: CockpitAccountView): string {
   if (acct.refreshing) return '正在探测模型与额度…';
   if (acct.lastError) return acct.lastError;
-  const parts: string[] = [];
   if (acct.probedAt) {
     const mins = Math.max(0, Math.floor((Date.now() - Date.parse(acct.probedAt)) / 60000));
-    parts.push(mins < 1 ? '刚刚更新' : mins < 60 ? `${mins}m 前更新` : '已缓存探测');
-  } else {
-    parts.push('本机会话实测折算');
+    return mins < 1 ? '刚刚更新' : mins < 60 ? `${mins}m 前更新` : '已缓存探测';
   }
-  if (acct.usageSummary?.cacheHitRate !== undefined) {
-    parts.push(`Cache ${Math.round(acct.usageSummary.cacheHitRate * 100)}%`);
-  }
-  return parts.join(' · ');
+  return '本机会话实测折算';
 }
 
 function renderAccountTile(
@@ -324,18 +333,27 @@ function renderAccountTile(
     primaryCta = `<button type="button" class="btn-ink ea-btn-sm ea-intent-btn" data-ea-activate="${esc(acct.id)}" data-ea-acct-engine="${esc(acct.engine)}"${dis}>设为当前</button>`;
   }
 
-  return `<article class="ea-acct-card${acct.active ? ' is-active' : ''}${st.cardTone}${acct.enabled ? '' : ' is-disabled'}" data-ea-account="${esc(acct.id)}" data-ea-account-engine="${esc(acct.engine)}">
+  const brand = brandKey(acct.engine);
+  const cachePct = acct.usageSummary?.cacheHitRate !== undefined
+    ? Math.round(acct.usageSummary.cacheHitRate * 100)
+    : undefined;
+  const cachePillHtml = cachePct !== undefined
+    ? `<span class="ea-cache-pill${cachePct >= 80 ? ' is-high' : ' is-mid'}" title="本机会话 Prompt Cache 命中率">Cache ${cachePct}%</span>`
+    : '';
+  const statusDot = st.cls === 'is-run' ? '<i class="ea-status-dot" aria-hidden="true"></i>' : '';
+
+  return `<article class="ea-acct-card is-brand-${brand}${acct.active ? ' is-active' : ''}${st.cardTone}${acct.enabled ? '' : ' is-disabled'}" data-ea-account="${esc(acct.id)}" data-ea-account-engine="${esc(acct.engine)}">
     <div class="ea-tile-head">
       <div class="ea-tile-title">
         <span class="ea-brand-glyph ${agentEngineClass(acct.engine)}" aria-hidden="true">${agentEngineIcon(acct.engine)}</span>
         <strong class="ea-tile-identity" title="${esc(primaryIdentity)}">${esc(primaryIdentity)}</strong>
       </div>
-      <span class="ea-status-tag ${st.cls}">${esc(st.text)}</span>
+      <span class="ea-status-tag ${st.cls}">${statusDot}${esc(st.text)}</span>
     </div>
 
     <div class="ea-tile-meta">
       <div class="ea-tile-tags">
-        <span class="ea-tier-pill${acct.active ? ' is-active' : ''}">${esc(tier)}</span>
+        <span class="ea-tier-pill is-tier-${brand}${acct.active ? ' is-active' : ''}">${esc(tier)}</span>
         <span class="ea-meta-text" title="${esc(meta)}">${esc(meta)}</span>
       </div>
       <span class="ea-order-badge" title="${esc(ENGINE_LABELS[acct.engine])} 顺位 #${indexInEngine + 1}">#${indexInEngine + 1}</span>
@@ -350,6 +368,7 @@ function renderAccountTile(
     <div class="ea-tile-sub">
       <span class="ea-probe-note${acct.lastError ? ' is-error' : ''}" ${acct.lastError ? 'role="status"' : ''}>${esc(formatProbeHint(acct))}</span>
       <div class="ea-tile-quick">
+        ${cachePillHtml}
         <button type="button" class="btn-ghost ea-btn-icon ea-intent-btn${acct.refreshing ? ' is-pinned is-spinning' : ''}" data-ea-refresh-one="${esc(acct.id)}" data-ea-acct-engine="${esc(acct.engine)}" title="${acct.refreshing ? '探测中…' : '刷新该账号额度'}" aria-label="刷新该账号额度"${dis || (acct.refreshing ? ' disabled' : '')}>${EA_ICONS.refreshSm}</button>
         ${primaryCta}
       </div>
@@ -358,8 +377,8 @@ function renderAccountTile(
     <div class="ea-tile-foot">
       <div class="ea-slot-meter" title="当前占用该账号的活跃/常驻会话数">
         <span class="ea-slot-label">活跃会话</span>
-        <span class="ea-slot-track" aria-hidden="true"><span class="ea-slot-fill" style="width:${slotPct}%"></span></span>
-        <span class="ea-slot-num"><b>${activeSessions}</b></span>
+        <span class="ea-slot-track" aria-hidden="true"><span class="ea-slot-fill${activeSessions > 0 ? ' is-on' : ''}" style="width:${slotPct}%"></span></span>
+        <span class="ea-slot-num${activeSessions > 0 ? ' is-on' : ''}"><b>${activeSessions}</b></span>
       </div>
 
       <div class="ea-foot-controls">
@@ -670,7 +689,9 @@ export function renderEnginesAccountsView(state: EnginesAccountsViewState): stri
     if (s.hasUnknown) global7d.hasUnknown = true;
   }
 
-  // 1. Iconic Agent Category Bar (All + Claude Code + Codex + agy + Custom ACP)
+  // 1. Iconic Agent Category Bar (All + Claude Code + Codex + Antigravity + Custom ACP)
+  const globalCostText = formatAggregateCost(global7d);
+  const globalCostCls = globalCostText === '费用未知' ? 'ea-cat-unknown' : 'ea-cat-gold';
   const allCatHtml = `<button type="button" class="ea-cat-card${isAll ? ' is-active' : ''}" data-ea-select-engine="all">
     <span class="ea-cat-icon is-all">${EA_ICONS.grid}</span>
     <span class="ea-cat-body">
@@ -678,31 +699,41 @@ export function renderEnginesAccountsView(state: EnginesAccountsViewState): stri
         <span class="ea-cat-name">全部池总览</span>
         <span class="ea-cat-count">${totalReady}/${totalAccounts}</span>
       </span>
-      <span class="ea-cat-sub">7D ${esc(formatAggregateCost(global7d))} · ${esc(formatCompactTokens(global7d.tokens))}</span>
+      <span class="ea-cat-sub">7D <b class="${globalCostCls}">${esc(globalCostText)}</b> · <span class="ea-cat-tok">${esc(formatCompactTokens(global7d.tokens))}</span></span>
     </span>
   </button>`;
 
   const engineCatsHtml = state.engines.map(eng => {
+    const brand = brandKey(eng.engine);
     const active = !isAll && eng.engine === current?.engine ? ' is-active' : '';
     const s7 = sumEngine7d(eng);
     const hasWarn = eng.poolSummary.cooling > 0 || eng.poolSummary.authExpired > 0;
     const subParts: string[] = [];
+    if (eng.version) {
+      subParts.push(`<code class="ea-cat-ver">v${esc(eng.version)}</code>`);
+    }
     if (!eng.installed) {
       subParts.push('未安装 CLI');
     } else if (!eng.enabled) {
       subParts.push('已禁用');
     } else {
-      subParts.push(eng.rotationEnabled ? '自动轮换开' : '手动切号');
-      subParts.push(`7D ${formatAggregateCost(s7)}`);
+      const costText = formatAggregateCost(s7);
+      if (costText !== '费用未知') {
+        subParts.push(`7D <b class="ea-cat-gold">${esc(costText)}</b>`);
+      } else if (s7.tokens > 0) {
+        subParts.push(`7D <span class="ea-cat-tok">${esc(formatCompactTokens(s7.tokens))}</span>`);
+      } else {
+        subParts.push(eng.rotationEnabled ? '自动轮换开' : '手动切号');
+      }
     }
-    return `<button type="button" class="ea-cat-card${active}" data-ea-select-engine="${esc(eng.engine)}">
+    return `<button type="button" class="ea-cat-card is-brand-${brand}${active}" data-ea-select-engine="${esc(eng.engine)}">
       <span class="ea-cat-icon ${agentEngineClass(eng.engine)}" aria-hidden="true">${agentEngineIcon(eng.engine)}</span>
       <span class="ea-cat-body">
         <span class="ea-cat-row1">
-          <span class="ea-cat-name">${esc(ENGINE_LABELS[eng.engine])}${eng.version ? `<code class="ea-cat-ver">v${esc(eng.version)}</code>` : ''}</span>
+          <span class="ea-cat-name" title="${esc(ENGINE_LABELS[eng.engine])}">${esc(ENGINE_LABELS[eng.engine])}</span>
           <span class="ea-cat-count${hasWarn ? ' is-warn' : ''}">${eng.poolSummary.ready}/${eng.poolSummary.total}</span>
         </span>
-        <span class="ea-cat-sub">${esc(subParts.join(' · '))}</span>
+        <span class="ea-cat-sub">${subParts.join(' · ')}</span>
       </span>
     </button>`;
   }).join('');
@@ -837,7 +868,7 @@ export function renderEnginesAccountsView(state: EnginesAccountsViewState): stri
         <h1>引擎与账号管理</h1>
       </div>
       <div class="ea-header-right">
-        <span class="ea-global-stat">本机 ${installedEngines}/${state.engines.length || 3} 引擎就绪 · 7D 折算 <b>${esc(formatAggregateCost(global7d))}</b> (${esc(formatCompactTokens(global7d.tokens))})</span>
+        <span class="ea-global-stat">本机 ${installedEngines}/${state.engines.length || 3} 引擎就绪 · 7D 折算 <b class="${globalCostCls}">${esc(globalCostText)}</b> (<span class="ea-cat-tok">${esc(formatCompactTokens(global7d.tokens))}</span>)</span>
         <button type="button" class="btn-line ea-top-btn" data-ea-scan${dis || (state.scanning ? ' disabled' : '')}>${EA_ICONS.scan}<span>${state.scanning ? '扫描中…' : '重新扫描 CLI'}</span></button>
         <button type="button" class="btn-ink ea-top-btn" data-ea-open-add="oauth"${dis}>${EA_ICONS.plus}<span>添加账号 / 中转</span></button>
       </div>

@@ -10,7 +10,7 @@ import { CockpitNotificationTracker, sendCockpitNotification, shouldSuppressCock
 import { desktopSessionTerminal, type SessionTerminal, type TerminalSession } from '../session-terminal.js';
 import { agentDisplayName, agentsForProject, applySessionStreamPatch, buildProcessBlocks, cockpitProjects, disambiguateProjectNames, projectRowTooltip, reorderProjectIds, SessionViewCache, summarizeProjectAdd, type CockpitEngineId, type CockpitProjectAccountPolicy, type CockpitProjectInspectResult, type CockpitProjectRemoveResponse, coercePermissionMode, countActiveLocalSessions, defaultPermissionModeForEngine, diffFileStatusLabel, effectiveAgentModels, effectiveSessionWorkspaceMode, engineLabel, contextThreshold, formatContextTokens, formatQuotaReset, formatSessionContextUsage, promptCacheLines, formatSessionModelHint, formatWorktreeChangeStatus, groupActiveSessionsByProject, isArchivedSession, isValidSessionModelDraft, isWorktreePinned, isWorktreeUnloaded, normalizeSystemEvents, permissionModeLabel, permissionModes, permissionModesForEngine, resolveDefaultWorkspaceMode, resolveModelEffortMeta, resolveNewSessionProject, RUNNING_SILENCE_HINT_MS, runningSilenceMs, sessionDuration, sessionGroups, sessionLabel, sessionModelOptions, sessionStatusDot, shortModelLabel, skillCatalogVersionKey, splitDiffFilePath, suggestWorktreeBranchName, type ActivityIconKind, type CockpitAgent, type CockpitEngineStatus, type CockpitItem, type CockpitProject, type CockpitSnapshot, type DisplaySystemEvent, type InterventionCategory, type LocalDiffResponse, type ProcessBlock, type ProcessInventoryResponse, type ResolvedEffortMeta, type SessionAttachment, type SessionDeletePreview, type SessionInput, type SessionInputSkill, type SessionModelOption, type SessionRound, type SessionStep, type SessionStreamPatch, type SessionSystemEvent, type SkillEngine, type WorktreeCleanupTarget, type WorktreeFile, type WorktreeInventoryItem, type WorktreeTreeResponse, latestSessionTokenSpeed, roundTokenSpeed } from '../cockpit.js';
 import { EnginesAccountsController } from './engines-accounts-controller.js';
-import { formatBucketCost, formatBucketTokens } from './engines-accounts.js';
+import { formatBucketCost, formatBucketTokensHtml } from './engines-accounts.js';
 import { formatWorktreeBytes, isBlockedInventoryItem, isDirtyInventoryItem, WORKTREE_KIND_LABELS } from './worktrees-settings.js';
 import { processesDialogHtml, type ProcessPolicyDraft } from './processes-settings.js';
 import type { TaskEvent, WorkspaceMode } from '../types.js';
@@ -2227,6 +2227,7 @@ export class CockpitApp {
 
   private renderEngineCardHtml(status: CockpitEngineStatus): string {
     const hasAlert = Boolean(status.lastRuntimeAlert);
+    const brand = status.engine === 'claude-code' ? 'claude' : status.engine === 'codex' ? 'codex' : 'agy';
     const peakUsed = (status.quota?.windows ?? []).reduce(
       (max, w) => Math.max(max, Number.isFinite(w.usedPercent) ? w.usedPercent : 0),
       0,
@@ -2235,7 +2236,7 @@ export class CockpitApp {
     const routeTone = hasAlert
       ? ' is-stop'
       : status.routeKind === 'official'
-        ? ' is-active'
+        ? ` is-tier-${brand}`
         : '';
 
     let quotaHtml = '';
@@ -2243,12 +2244,15 @@ export class CockpitApp {
       const bars = status.quota.windows.map(win => {
         const pct = Math.max(0, Math.min(100, Math.round(win.usedPercent)));
         const resetText = formatQuotaReset(win.resetsAt);
-        const barTone = pct >= 100 ? ' is-stop' : pct >= 85 ? ' is-warn' : '';
+        const barTone = pct >= 100 ? ' is-stop' : pct >= 85 ? ' is-warn' : pct >= 60 ? ' is-mid' : ' is-ok';
+        const pctTone = pct === 0 ? ' is-zero' : barTone;
         const label = win.label.includes('·') ? win.label : `${win.label} 窗口`;
+        const grpTone = /^gemini\b/i.test(label) ? ' is-grp-g' : /^(?:claude|gpt)/i.test(label) ? ' is-grp-c' : '';
+        const rstTone = pct >= 85 ? ' is-warn-rst' : '';
         return `<div class="cockpit-quota-row" title="${esc(label)}：已用 ${pct}%">
           <div class="cockpit-quota-head">
-            <span class="cockpit-quota-label">${esc(label)}</span>
-            <span class="cockpit-quota-stat n"><b class="cockpit-quota-pct${barTone}">已用 ${pct}%</b>${resetText ? `<span class="cockpit-quota-reset"> · ${esc(resetText)}</span>` : ''}</span>
+            <span class="cockpit-quota-label${grpTone}">${esc(label)}</span>
+            <span class="cockpit-quota-stat n"><b class="cockpit-quota-pct${pctTone}">已用 ${pct}%</b>${resetText ? `<span class="cockpit-quota-reset${rstTone}"> · ${esc(resetText)}</span>` : ''}</span>
           </div>
           <div class="cockpit-quota-track"><div class="cockpit-quota-bar${barTone}" style="width:${pct}%"></div></div>
         </div>`;
@@ -2273,11 +2277,10 @@ export class CockpitApp {
             { label: '累计', bucket: usage.total, isTotal: true },
           ] as const).map(item => {
             const cost = formatBucketCost(item.bucket);
-            const tok = formatBucketTokens(item.bucket);
             return `<div class="cockpit-spend-cell${'isTotal' in item && item.isTotal ? ' is-total' : ''}">
               <span class="cockpit-spend-label">${item.label}</span>
               <span class="cockpit-spend-cost${cost.unknown ? ' is-unknown' : ''}" title="${esc(cost.title)}">${esc(cost.text)}</span>
-              <span class="cockpit-spend-tok">${esc(tok)}</span>
+              <span class="cockpit-spend-tok">${formatBucketTokensHtml(item.bucket)}</span>
             </div>`;
           }).join('')}
         </div>`
@@ -2302,14 +2305,16 @@ export class CockpitApp {
     }
 
     const poolSummary = status.poolSummary;
-    const cacheText = usage?.cacheHitRate !== undefined ? `Cache ${Math.round(usage.cacheHitRate * 100)}%` : '';
-    const poolLeftText = [
-      poolSummary ? `池内 ${poolSummary.ready}/${poolSummary.total} 可用` : '',
-      cacheText,
-    ].filter(Boolean).join(' · ');
-    const poolLine = poolSummary || cacheText
+    const cachePct = usage?.cacheHitRate !== undefined ? Math.round(usage.cacheHitRate * 100) : undefined;
+    const cacheBadge = cachePct !== undefined
+      ? `<span class="cockpit-engine-cache-pill${cachePct >= 80 ? ' is-high' : ' is-mid'}">Cache ${cachePct}%</span>`
+      : '';
+    const poolLine = poolSummary || cacheBadge
       ? `<div class="cockpit-engine-pool-meta">
-          <span class="cockpit-engine-pool-left">${esc(poolLeftText)}</span>
+          <span class="cockpit-engine-pool-left">
+            ${poolSummary ? `<span class="cockpit-engine-pool-ratio">池内 ${poolSummary.ready}/${poolSummary.total} 可用</span>` : ''}
+            ${cacheBadge}
+          </span>
           ${poolSummary ? `<span class="cockpit-engine-rot-tag${poolSummary.rotationEnabled ? ' is-on' : ''}">${poolSummary.rotationEnabled ? '自动轮换开' : '自动轮换关'}</span>` : ''}
         </div>`
       : '';
@@ -2326,7 +2331,7 @@ export class CockpitApp {
     const hasSkillAlert = Boolean(status.skillErrorCount && status.skillErrorCount > 0);
     const footHtml = `<div class="cockpit-engine-skills-row"><span class="cockpit-engine-skill-count n${hasSkillAlert ? ' is-warn' : ''}">${esc(skillText)}</span><span class="cockpit-engine-card-links"><button type="button" class="btn-ghost cockpit-engine-skills-link" data-open-engines-view="${esc(status.engine)}">管理账号 →</button><button type="button" class="btn-ghost cockpit-engine-skills-link" data-open-skills-engine="${esc(status.engine)}">管理技能 →</button></span></div>`;
 
-    return `<div class="cockpit-engine-card${toneClass}" data-engine-card="${esc(status.engine)}">
+    return `<div class="cockpit-engine-card is-brand-${brand}${toneClass}" data-engine-card="${esc(status.engine)}">
       <div class="cockpit-engine-card-head">
         <span class="cockpit-engine-name">
           <span class="ea-brand-glyph ${agentEngineClass(status.engine)}" aria-hidden="true">${agentEngineIcon(status.engine)}</span>

@@ -523,10 +523,16 @@ test('redesigned engines-accounts view renders iconic category cards, compact ti
   assert.equal(catCards.length, 4);
   for (const card of catCards) {
     assert.ok(card.querySelector('svg'), `category card "${card.textContent.trim()}" must include an SVG icon`);
+    // Regression: version tag must never live inside Row 1 (.ea-cat-row1) where it would push count pill outside card border
+    assert.equal(card.querySelector('.ea-cat-row1 .ea-cat-ver'), null, 'category card Row 1 must not mix version with title + count pill');
   }
 
   const tiles = host.querySelectorAll('.ea-acct-card');
   assert.equal(tiles.length, 3);
+  assert.ok(host.querySelector('.ea-status-dot'), 'active account badge should include live emerald status dot');
+  assert.ok(host.querySelector('.ea-cache-pill.is-high'), 'high cache hit rate should render semantic cache pill');
+  assert.ok(host.querySelector('.ea-q-label.is-grp-g'), 'Antigravity Gemini window should carry group color class');
+  assert.ok(host.querySelector('.ea-q-label.is-grp-c'), 'Antigravity Claude/GPT window should carry group color class');
   assert.match(host.textContent, /Antigravity/);
   assert.match(host.textContent, /\$286\.38/);
   assert.match(host.textContent, /654\.2M tok/);
