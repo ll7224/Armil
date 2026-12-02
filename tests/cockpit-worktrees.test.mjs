@@ -207,6 +207,11 @@ test('WT-01 HTTP + DB v56 + LocalStageExecutor: Local (Git & non-Git) and Detach
   mkdirSync(claudeHome, { recursive: true });
   const fakeCmd = FAKE_CLAUDE_CMD;
 
+  const cleanups = [];
+  t.after(async () => {
+    for (const fn of cleanups.reverse()) await fn();
+    rmSync(root, { recursive: true, force: true, maxRetries: 3 });
+  });
   const runServer = async (projectDir, projectId) => {
     const subData = join(dataDir, projectId);
     const subWt = join(worktreeDir, projectId);
@@ -260,8 +265,14 @@ test('WT-01 HTTP + DB v56 + LocalStageExecutor: Local (Git & non-Git) and Detach
       }
       throw new Error('timed out');
     };
-    t.after(async () => {
+    cleanups.push(async () => {
       await scheduler.stop();
+      for (const item of store.listWorkItems()) {
+        for (const stage of store.listStageTasks(item.id)) {
+          await local.ensureStopped(stage).catch(() => {});
+        }
+      }
+      local.dispose();
       server.closeAllConnections();
       await new Promise(resolve => server.close(resolve));
       db.close();
@@ -269,7 +280,6 @@ test('WT-01 HTTP + DB v56 + LocalStageExecutor: Local (Git & non-Git) and Detach
     scheduler.start();
     return { req, until, store, local, subWt };
   };
-  t.after(() => rmSync(root, { recursive: true, force: true, maxRetries: 3 }));
 
   // Part A: Git 项目（默认 Local、Detached HEAD Worktree + 自定义基准分支、并发计数与删除安全）
   const gitSrv = await runServer(gitRepo, 'p-git');

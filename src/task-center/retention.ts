@@ -63,6 +63,8 @@ export interface SweepReport {
   early: string[];
   /** 本机驾驶舱因全局 LRU 上限自动快照卸载的工作项（WT-04） */
   evictedWorktrees: string[];
+  /** 本轮巡检清理的本机孤儿会话数量 */
+  reconciledOrphans?: number;
   /** 本轮分级清理移除的 `refs/agent-os/snapshots/*` 数量 */
   prunedSnapshotRefs: number;
   /** 本轮分级清理移除的 `refs/agent-os/handoffs/*` 数量 */
@@ -125,6 +127,7 @@ export class RetentionService {
           () => this.schedule(),
           () => this.enforceDiskLimit(report),
           () => this.runDue(report),
+          () => this.reconcileCockpitProcesses(report),
           () => this.enforceCockpitWorktreeLimit(report),
           () => this.pruneCockpitGitRefs(report),
           () => this.rotateLogs(report),
@@ -148,6 +151,22 @@ export class RetentionService {
     })();
     this.sweepPromise = run;
     return run;
+  }
+
+  /** 本机驾驶舱进程治理巡检：版本漂移回收、空闲热进程 LRU 与周期性孤儿进程清理（先于 Worktree LRU 执行以释放占用） */
+  private async reconcileCockpitProcesses(report: SweepReport): Promise<void> {
+    const cockpit = this.options.cockpitWorktrees;
+    if (!cockpit) return;
+    if (typeof cockpit.executor.reconcileCodexVersionDrift === 'function') {
+      cockpit.executor.reconcileCodexVersionDrift();
+    }
+    if (typeof cockpit.executor.enforceHotProcessLru === 'function') {
+      await cockpit.executor.enforceHotProcessLru({ wait: true });
+    }
+    if (typeof cockpit.executor.reconcileOrphans === 'function') {
+      const cleaned = await cockpit.executor.reconcileOrphans(this.options.store);
+      if (cleaned > 0) report.reconciledOrphans = cleaned;
+    }
   }
 
   /** 本机驾驶舱跨项目全局 Worktree LRU 上限淘汰（WT-04） */

@@ -18,9 +18,9 @@ export type Theme = 'system' | 'light' | 'dark';
 const THEMES: Array<[Theme, string]> = [['system', '跟随系统'], ['light', '白天'], ['dark', '夜间']];
 
 /** 设置页的分页 */
-export type SettingsTab = 'connection' | 'agent' | 'project' | 'worktrees' | 'machines' | 'rules' | 'usage' | 'archive';
+export type SettingsTab = 'connection' | 'agent' | 'project' | 'worktrees' | 'processes' | 'machines' | 'rules' | 'usage' | 'archive';
 export const SETTINGS_TABS: Array<[SettingsTab, string]> = [
-  ['connection', '供应商'], ['agent', 'Agent'], ['project', '项目配置'], ['worktrees', 'Worktrees'], ['machines', '机器'], ['rules', '审批规则'], ['usage', '用量'], ['archive', '任务归档'],
+  ['connection', '供应商'], ['agent', 'Agent'], ['project', '项目配置'], ['worktrees', 'Worktrees'], ['processes', '进程治理'], ['machines', '机器'], ['rules', '审批规则'], ['usage', '用量'], ['archive', '任务归档'],
 ];
 
 export interface TopBarState {

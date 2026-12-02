@@ -1099,6 +1099,7 @@ button.session-switch-row[aria-checked="true"] { background: var(--handoff-soft)
 .cockpit-confirm-dialog { width: min(464px, calc(100vw - 32px)); padding: 0; border: 1px solid var(--border); border-radius: var(--radius-xl); background: var(--canvas); color: var(--text-primary); box-shadow: var(--popover-shadow); }
 .cockpit-confirm-dialog.is-wide,
 .cockpit-confirm-dialog:has(.cockpit-cleanup-card) { width: min(600px, calc(100vw - 32px)); }
+.cockpit-confirm-dialog:has(.proc-dialog-card) { width: min(700px, calc(100vw - 32px)); }
 .cockpit-confirm-dialog::backdrop { background: var(--scrim); }
 .cockpit-confirm-card { display: grid; gap: var(--space-6); padding: var(--space-9); }
 .cockpit-confirm-card h2 { margin: 0; font: 600 18px/1.35 var(--ui); color: var(--text-primary); }
@@ -1130,6 +1131,50 @@ button.session-switch-row[aria-checked="true"] { background: var(--handoff-soft)
 .cockpit-engine-skills-row { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding-top: 5px; border-top: 1px solid var(--grid); font-size: 12px; color: var(--ink-3); }
 .cockpit-engine-skills-link { border: 0; background: transparent; padding: 1px 4px; border-radius: 4px; color: var(--run); font-size: 12px; font-weight: 500; cursor: pointer; }
 .cockpit-engine-skills-link:hover { background: var(--run-soft); }
+.cockpit-engine-proc-foot { display: flex; align-items: center; justify-content: space-between; gap: var(--space-3); padding-top: var(--space-3); border-top: 1px solid var(--border); font-size: 12px; color: var(--text-secondary); }
+
+/* ======================== 本机进程治理弹窗（DESIGN.md：90/10 中性、4px 栅格、零嵌套盒） ======================== */
+.proc-dialog-card { gap: var(--space-6); padding: var(--space-6); }
+.proc-dialog-head { display: flex; align-items: flex-start; justify-content: space-between; gap: var(--space-4); flex-wrap: wrap; }
+.proc-dialog-title-wrap { display: grid; gap: var(--space-1); min-width: 0; }
+.proc-dialog-head-actions { display: inline-flex; align-items: center; gap: var(--space-2); flex: none; }
+.proc-dialog-head-actions button { height: 32px; padding: 0 var(--space-3); border-radius: var(--radius-sm); font-size: 13px; }
+.proc-summary { font-size: 12.5px; color: var(--text-secondary); }
+.proc-notice { margin: 0; padding: var(--space-2) var(--space-3); border-radius: var(--radius-sm); background: var(--run-soft); color: var(--text-primary); font-size: 13px; line-height: 1.5; }
+.proc-notice.is-error { background: var(--stop-soft); color: var(--stop); }
+.proc-list { display: grid; max-height: 280px; overflow-y: auto; border-top: 1px solid var(--border); }
+.proc-row { display: grid; grid-template-columns: 20px minmax(0, 1fr) auto auto; align-items: center; gap: var(--space-3); padding: var(--space-3) 0; border-bottom: 1px solid var(--border); }
+.proc-engine-icon { display: inline-flex; align-items: center; justify-content: center; width: 20px; height: 20px; flex: none; }
+.proc-row-main { min-width: 0; display: grid; gap: 2px; }
+.proc-row-head { display: flex; align-items: center; gap: var(--space-2); min-width: 0; }
+.proc-row-title-btn { display: inline-flex; align-items: center; gap: var(--space-1); min-width: 0; max-width: 100%; padding: 0; border: 0; background: transparent; color: var(--text-primary); font: 500 13.5px/1.35 var(--ui); text-align: left; cursor: pointer; }
+.proc-row-title-btn:hover { color: var(--run); }
+.proc-row-title-btn span:last-child, .proc-row-title span:last-child { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.proc-row-title { display: inline-flex; align-items: center; gap: var(--space-1); min-width: 0; color: var(--text-primary); font: 500 13.5px/1.35 var(--ui); }
+.proc-row-title-btn .n, .proc-row-title .n { flex: none; font-size: 12px; color: var(--text-secondary); }
+.proc-row-meta { font-size: 12px; color: var(--text-secondary); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.proc-ver { flex: none; font-size: 11.5px; color: var(--text-secondary); }
+.proc-ver.is-outdated { padding: 1px 6px; border-radius: 999px; background: var(--stop-soft); color: var(--stop); font-weight: 500; }
+.proc-state-pill { display: inline-flex; align-items: center; height: 22px; padding: 0 8px; border-radius: 999px; font-size: 11.5px; font-weight: 500; white-space: nowrap; background: var(--surface); color: var(--text-secondary); }
+.proc-state-pill.is-running { background: var(--run-soft); color: var(--run); }
+.proc-state-pill.is-retiring { background: var(--stop-soft); color: var(--stop); }
+.proc-state-pill.is-elsewhere { background: var(--surface); color: var(--text-primary); }
+.proc-row-action { display: flex; justify-content: flex-end; min-width: 72px; }
+.proc-park-btn { height: 28px; padding: 0 var(--space-3); border-radius: var(--radius-sm); font-size: 12.5px; }
+.proc-block-reason { max-width: 164px; font-size: 12px; color: var(--text-secondary); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; text-align: right; }
+.proc-empty { margin: 0; padding: var(--space-6) 0; color: var(--text-secondary); font-size: 13.5px; text-align: center; }
+.proc-policy-section { display: grid; gap: var(--space-3); padding-top: var(--space-2); }
+.proc-section-label { font-size: 12px; font-weight: 600; color: var(--text-secondary); }
+.proc-policy-form { display: grid; gap: var(--space-4); }
+.proc-policy-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: var(--space-4); }
+.proc-field { display: grid; gap: var(--space-1); }
+.proc-field-label { font-size: 12.5px; color: var(--text-secondary); }
+.proc-field select, .proc-field input[type="number"] { height: 34px; padding: 0 var(--space-3); border: 1px solid var(--border); border-radius: var(--radius-sm); background: var(--surface); color: var(--text-primary); font: 400 13px/1 var(--ui); }
+.proc-field input[type="number"] { font-family: var(--mono); }
+.proc-policy-foot { display: flex; align-items: center; justify-content: space-between; gap: var(--space-4); flex-wrap: wrap; }
+.proc-check { display: inline-flex; align-items: center; gap: var(--space-2); font-size: 13px; color: var(--text-primary); cursor: pointer; user-select: none; }
+.proc-check input { width: 15px; height: 15px; accent-color: var(--run); cursor: pointer; }
+.proc-save-btn { height: 32px; padding: 0 var(--space-4); border-radius: var(--radius-sm); font-size: 13px; }
 
 .skills-workspace { flex: 1; min-height: 0; display: flex; flex-direction: column; background: var(--canvas); overflow: hidden; }
 .skills-head { flex: none; padding: var(--space-6) var(--space-9) var(--space-4); border-bottom: 1px solid var(--border); display: grid; gap: var(--space-4); }

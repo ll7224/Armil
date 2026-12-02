@@ -1069,10 +1069,11 @@ export const SessionSchema = z.object({
     .describe('原原生 CLI 会话尚未建立且无已落定对话时，能否保留原 worktree 与配置重新开始或重试交接'),
   hibernated: z.object({
     at: z.string(),
-    reason: z.enum(['idle', 'account_changed', 'manual']),
+    reason: z.enum(['idle', 'account_changed', 'manual', 'lru', 'version_changed']),
     message: z.string().optional(),
-  }).optional().describe('agy 会话因空闲或切号已优雅休眠，发送下一条消息时会自动按 sessionId 唤醒'),
-  retireAfterTurn: z.boolean().optional().describe('检测到 agy 账号变更，当前轮次结束后将自动回收旧账号常驻进程'),
+  }).optional().describe('本机会话因空闲、LRU 上限、切号、升级或手动操作已优雅休眠，发消息、命令或交接时透明恢复'),
+  retireAfterTurn: z.boolean().optional().describe('当前轮次结束后将自动回收该常驻进程（切号、版本升级、LRU 或手动休眠）'),
+  retireReason: z.enum(['idle', 'account_changed', 'manual', 'lru', 'version_changed']).optional().describe('本轮结束后自动回收常驻进程的原因'),
   pendingSwitch: z.object({ requestId: z.string(), agentId: z.string(), fromAgentId: z.string().optional(), note: z.string().optional(), requestedAt: z.string(), blocked: z.string().optional(), fresh: z.boolean().optional().describe('带摘要新开会话') }).optional()
     .describe('已登记、等这一轮结束后执行的本会话交接；blocked 为这一轮已结束、但 worktree 状态不允许交接（如 rebase 做到一半）的原因，处理好后自动交接'),
   pendingInputs: z.array(SessionInputSchema), approvals: z.array(StageApprovalSchema),
@@ -1498,6 +1499,100 @@ export const WorktreeCleanupResultSchema = z.object({
   freedBytes: z.number().int().nonnegative(),
 }).meta({ id: 'WorktreeCleanupResult' });
 
+export const ProcessParkReasonSchema = z.enum(['idle', 'account_changed', 'manual', 'lru', 'version_changed']);
+
+export const ProcessPolicySettingsSchema = z.object({
+  idleTimeoutMs: z.number().int().min(0).max(86_400_000).describe('三引擎统一空闲休眠时长（毫秒）；0 表示关闭定时休眠'),
+  maxIdleHotProcesses: z.number().int().min(0).max(50).describe('全局空闲热进程保留上限（三引擎合并计数）；0 表示不限'),
+  autoRetireOutdatedCodex: z.boolean().describe('检测到本机 Codex 升级后是否自动回收旧版常驻进程'),
+}).meta({ id: 'ProcessPolicySettings' });
+
+export const ProcessPolicyPatchSchema = z.object({
+  idleTimeoutMs: z.number().int().min(0).max(86_400_000).optional(),
+  maxIdleHotProcesses: z.number().int().min(0).max(50).optional(),
+  autoRetireOutdatedCodex: z.boolean().optional(),
+}).strict().refine(
+  input => input.idleTimeoutMs !== undefined || input.maxIdleHotProcesses !== undefined || input.autoRetireOutdatedCodex !== undefined,
+  { message: '至少需要提供一项进程治理策略参数' },
+).meta({ id: 'ProcessPolicyPatch' });
+
+export const ProcessPolicyUpdateResponseSchema = ProcessPolicySettingsSchema.extend({
+  evicted: z.array(z.string()).describe('本次保存后因超出热进程上限立即休眠的工作项 id'),
+  retiredOutdated: z.number().int().nonnegative().describe('本次保存后立即通知回收的旧版 Codex 进程数'),
+}).meta({ id: 'ProcessPolicyUpdateResponse' });
+
+export const ProcessInventoryItemSchema = z.object({
+  workItemId: z.string(),
+  stageId: z.string(),
+  attempt: z.number().int().positive(),
+  title: z.string(),
+  projectId: z.string(),
+  projectName: z.string(),
+  agentId: z.string().optional(),
+  engine: z.string(),
+  kind: z.enum(['managed', 'elsewhere']),
+  state: z.enum(['running', 'idle', 'retiring', 'elsewhere']),
+  relayPid: z.number().int().positive().optional(),
+  cliPid: z.number().int().positive().optional(),
+  cliVersion: z.string().optional(),
+  latestVersion: z.string().optional(),
+  outdated: z.boolean().optional(),
+  startedAt: z.string().optional(),
+  lastActivityAt: z.string().optional(),
+  idleMs: z.number().int().nonnegative().optional(),
+  canPark: z.boolean(),
+  parkBlockReason: z.string().optional(),
+  retireAfterTurn: z.boolean().optional(),
+  retireReason: ProcessParkReasonSchema.optional(),
+}).meta({ id: 'ProcessInventoryItem' });
+
+export const ProcessInventorySummarySchema = z.object({
+  totalLive: z.number().int().nonnegative(),
+  running: z.number().int().nonnegative(),
+  idle: z.number().int().nonnegative(),
+  outdated: z.number().int().nonnegative(),
+  elsewhere: z.number().int().nonnegative(),
+  hibernated: z.number().int().nonnegative(),
+  byEngine: z.object({
+    codex: z.number().int().nonnegative(),
+    'claude-code': z.number().int().nonnegative(),
+    agy: z.number().int().nonnegative(),
+  }),
+}).meta({ id: 'ProcessInventorySummary' });
+
+export const ProcessInventoryResponseSchema = z.object({
+  settings: ProcessPolicySettingsSchema,
+  summary: ProcessInventorySummarySchema,
+  items: z.array(ProcessInventoryItemSchema),
+}).meta({ id: 'ProcessInventoryResponse' });
+
+export const SessionParkRequestSchema = z.object({
+  deferIfBusy: z.boolean().optional().describe('true 时若当前轮次正在运行，则登记本轮结束后自动休眠释放'),
+}).strict().meta({ id: 'SessionParkRequest' });
+
+export const SessionParkResultSchema = z.object({
+  parked: z.boolean(),
+  pending: z.boolean(),
+  alreadyParked: z.boolean().optional(),
+  reason: z.string().optional(),
+}).meta({ id: 'SessionParkResult' });
+
+export const ParkIdleProcessesResultSchema = z.object({
+  parked: z.array(z.object({
+    workItemId: z.string(),
+    stageId: z.string(),
+    title: z.string(),
+    engine: z.string(),
+  })),
+  skipped: z.array(z.object({
+    workItemId: z.string(),
+    stageId: z.string(),
+    title: z.string(),
+    engine: z.string(),
+    reason: z.string(),
+  })),
+}).meta({ id: 'ParkIdleProcessesResult' });
+
 /** 删除驾驶舱会话前的预检信息（运行状态、外部终端、worktree 脏改动、未合并提交与已卸载归档快照） */
 export const SessionDeletePreviewSchema = z.object({
   workItemId: z.string(),
@@ -1631,7 +1726,7 @@ const SCHEMAS = [
   EscalationSchema, NetworkDenialSchema, EscalationDecisionSchema, GateApprovalSchema, GateDecisionSchema,
   ProductArtifactSchema, ClarificationAnswerSchema, CandidateScoreSchema, IssueCandidateSchema, CandidateDecisionSchema,
   IntakeStateSchema, IntakeReportSchema, ThresholdConfirmSchema, DiffSummarySchema, CleanupTaskSchema,
-  TaskEventSchema, WorkItemEventsSchema, ResetEventSchema, MachineSettingsSchema, MachineSchema, MachinesSchema, JoinCodeSchema, WorkItemArchiveSchema, WorkItemArchiveResultSchema, SessionArchiveSchema, SessionArchiveResultSchema, SessionWorkspaceSchema, WorktreeChangeStatusSchema, SessionWorktreeUnloadResultSchema, SessionWorktreeRehydrateResultSchema, SessionWorktreePinSchema, SessionWorktreePinResultSchema, SessionWorktreeApplyResultSchema, SessionWorktreeBranchSchema, SessionWorktreeBranchResultSchema, SessionWorktreeDiscardSnapshotResultSchema, WorktreeSettingsPatchSchema, WorktreeSettingsSchema, WorktreeInventoryItemSchema, WorktreeInventoryResponseSchema, WorktreeCleanupRequestSchema, WorktreeCleanupResultSchema, SessionDeletePreviewSchema, SessionDeleteSchema, SessionDeleteResultSchema, PermissionModeSchema, SessionModelOptionSchema, SessionModelStateSchema, SessionModelChangeSchema, SessionEffortStateSchema, SessionEffortChangeSchema, CockpitEngineStatusSchema, CockpitEngineRefreshSchema, CockpitEngineRefreshResponseSchema, SessionSystemEventSchema, StageCommandSchema, StageCommandResultSchema, CockpitSkillsRefreshSchema, CockpitSkillToggleSchema, DiscoveredSkillSchema, CockpitSkillsSnapshotSchema, SkillContentResultSchema, SkillToggleResultSchema, CockpitSlashCatalogSchema, InterventionCorrectionSchema, SessionEscapeSchema,
+  TaskEventSchema, WorkItemEventsSchema, ResetEventSchema, MachineSettingsSchema, MachineSchema, MachinesSchema, JoinCodeSchema, WorkItemArchiveSchema, WorkItemArchiveResultSchema, SessionArchiveSchema, SessionArchiveResultSchema, SessionWorkspaceSchema, WorktreeChangeStatusSchema, SessionWorktreeUnloadResultSchema, SessionWorktreeRehydrateResultSchema, SessionWorktreePinSchema, SessionWorktreePinResultSchema, SessionWorktreeApplyResultSchema, SessionWorktreeBranchSchema, SessionWorktreeBranchResultSchema, SessionWorktreeDiscardSnapshotResultSchema, WorktreeSettingsPatchSchema, WorktreeSettingsSchema, WorktreeInventoryItemSchema, WorktreeInventoryResponseSchema, WorktreeCleanupRequestSchema, WorktreeCleanupResultSchema, ProcessPolicySettingsSchema, ProcessPolicyPatchSchema, ProcessPolicyUpdateResponseSchema, ProcessInventoryItemSchema, ProcessInventorySummarySchema, ProcessInventoryResponseSchema, SessionParkRequestSchema, SessionParkResultSchema, ParkIdleProcessesResultSchema, SessionDeletePreviewSchema, SessionDeleteSchema, SessionDeleteResultSchema, PermissionModeSchema, SessionModelOptionSchema, SessionModelStateSchema, SessionModelChangeSchema, SessionEffortStateSchema, SessionEffortChangeSchema, CockpitEngineStatusSchema, CockpitEngineRefreshSchema, CockpitEngineRefreshResponseSchema, SessionSystemEventSchema, StageCommandSchema, StageCommandResultSchema, CockpitSkillsRefreshSchema, CockpitSkillToggleSchema, DiscoveredSkillSchema, CockpitSkillsSnapshotSchema, SkillContentResultSchema, SkillToggleResultSchema, CockpitSlashCatalogSchema, InterventionCorrectionSchema, SessionEscapeSchema,
 ];
 
 /** OpenAPI 引用与常用响应片段的简写 */
@@ -1642,7 +1737,7 @@ const errors = {
   401: { description: '缺少或无效的管理员令牌', ...json('Error') },
 };
 
-const REQUEST_SCHEMAS = new Set<z.ZodType>([SessionForkSummarySchema, WorktreeFileWriteSchema, CockpitProjectsAddSchema, CockpitProjectInspectSchema, CockpitProjectPatchSchema, CockpitProjectsOrderSchema, CockpitProjectRemoveSchema, SessionHandoffSchema, StageInputSchema, StageCommandSchema, PermissionModeSchema, SessionModelChangeSchema, SessionEffortChangeSchema, CockpitEngineRefreshSchema, CockpitSkillsRefreshSchema, CockpitSkillToggleSchema, StageApprovalDecisionSchema, PolicySetSchema, CoordinationPostSchema, CoordinationCreateSchema,ProjectInspectionSchema,ProjectSuggestionsDecisionSchema,ProjectPlanDecisionSchema, ConnectionDiagnosticsSchema, DiscussionPostSchema, SetupChangeSchema, RepositoryCheckSchema, WorkItemControlSchema, ReleaseReceiptInputSchema, WorkItemInstructionInputSchema, WorkItemInstructionDecisionSchema, WorkItemRelationInputSchema, WorkItemRelationDecisionSchema, WorkItemRelationRemoveSchema, NewWorkItemSchema, EscalationDecisionSchema, GateDecisionSchema, ClarificationAnswerSchema, CandidateDecisionSchema, ThresholdConfirmSchema, MachineSettingsSchema, WorkItemArchiveSchema, SessionArchiveSchema, SessionWorktreePinSchema, SessionWorktreeBranchSchema, WorktreeSettingsPatchSchema, WorktreeCleanupRequestSchema, SessionDeleteSchema]);
+const REQUEST_SCHEMAS = new Set<z.ZodType>([SessionForkSummarySchema, WorktreeFileWriteSchema, CockpitProjectsAddSchema, CockpitProjectInspectSchema, CockpitProjectPatchSchema, CockpitProjectsOrderSchema, CockpitProjectRemoveSchema, SessionHandoffSchema, StageInputSchema, StageCommandSchema, PermissionModeSchema, SessionModelChangeSchema, SessionEffortChangeSchema, CockpitEngineRefreshSchema, CockpitSkillsRefreshSchema, CockpitSkillToggleSchema, StageApprovalDecisionSchema, PolicySetSchema, CoordinationPostSchema, CoordinationCreateSchema,ProjectInspectionSchema,ProjectSuggestionsDecisionSchema,ProjectPlanDecisionSchema, ConnectionDiagnosticsSchema, DiscussionPostSchema, SetupChangeSchema, RepositoryCheckSchema, WorkItemControlSchema, ReleaseReceiptInputSchema, WorkItemInstructionInputSchema, WorkItemInstructionDecisionSchema, WorkItemRelationInputSchema, WorkItemRelationDecisionSchema, WorkItemRelationRemoveSchema, NewWorkItemSchema, EscalationDecisionSchema, GateDecisionSchema, ClarificationAnswerSchema, CandidateDecisionSchema, ThresholdConfirmSchema, MachineSettingsSchema, WorkItemArchiveSchema, SessionArchiveSchema, SessionWorktreePinSchema, SessionWorktreeBranchSchema, WorktreeSettingsPatchSchema, WorktreeCleanupRequestSchema, ProcessPolicyPatchSchema, SessionParkRequestSchema, SessionDeleteSchema]);
 
 function componentSchemas(): Record<string, unknown> {
   // Requests are described as clients send them (defaults optional), responses as the core returns them.
@@ -1738,6 +1833,33 @@ export function buildOpenApiDocument(version: string): Record<string, unknown> {
         patch: { summary: '更新全局 Worktree 自动清理策略并立即持久化到 cockpit-worktree-prefs.json，按需触发一次 LRU 检查',
           requestBody: { required: true, ...json('WorktreeSettingsPatch') },
           responses: { 200: { description: '更新后的策略及本轮淘汰列表', ...json('WorktreeSettings') }, ...errors, 409: { description: '未启用本机驾驶舱', ...json('Error') } } },
+      },
+      '/api/v1/cockpit/processes': {
+        get: {
+          summary: '盘点当前所有存活本机会话进程（含引擎版本、空闲时长、可休眠状态、外部终端占用）与全局治理策略',
+          responses: { 200: { description: '本机进程治理快照', ...json('ProcessInventoryResponse') }, ...errors, 409: { description: '当前核心未启用本机驾驶舱', ...json('Error') } },
+        },
+      },
+      '/api/v1/cockpit/processes/settings': {
+        patch: {
+          summary: '更新全局本机进程治理策略并立即持久化到 cockpit-process-prefs.json，即时触发版本漂移检查与 LRU 休眠',
+          requestBody: { required: true, ...json('ProcessPolicyPatch') },
+          responses: { 200: { description: '更新后的策略及本轮回收结果', ...json('ProcessPolicyUpdateResponse') }, ...errors, 409: { description: '当前核心未启用本机驾驶舱', ...json('Error') } },
+        },
+      },
+      '/api/v1/cockpit/processes/park-idle': {
+        post: {
+          summary: '一键优雅休眠当前所有可安全休眠的空闲本机会话进程（运行中、待审批或含后台命令的会话自动跳过）',
+          responses: { 200: { description: '批量休眠结果', ...json('ParkIdleProcessesResult') }, ...errors, 409: { description: '当前核心未启用本机驾驶舱', ...json('Error') } },
+        },
+      },
+      '/api/v1/cockpit/sessions/{id}/park': {
+        post: {
+          summary: '手动优雅休眠单个驾驶舱会话进程；下次发消息、命令或交接时自动按原生会话恢复',
+          parameters: [{ name: 'id', in: 'path', required: true, schema: { type: 'string' } }],
+          requestBody: { required: false, ...json('SessionParkRequest') },
+          responses: { 200: { description: '休眠结果', ...json('SessionParkResult') }, ...errors, 404: { description: '会话不存在', ...json('Error') }, 409: { description: '当前不能休眠', ...json('Error') } },
+        },
       },
       '/api/v1/cockpit/sessions/{id}/delete-preview': { get: { summary: '删除驾驶舱会话前的预检：运行状态、外部终端、worktree 脏改动与未合并提交',
         parameters: [{ name: 'id', in: 'path', required: true, schema: { type: 'string' } }],

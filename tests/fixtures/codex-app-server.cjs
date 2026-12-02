@@ -24,7 +24,11 @@ function release() {
   if (lock && fs.existsSync(lock) && fs.readFileSync(lock, 'utf8') === String(process.pid)) fs.unlinkSync(lock);
 }
 function open(id, params, resume) {
-  threadId = resume ? params.threadId : threadId;
+  threadId = resume
+    ? params.threadId
+    : process.env.CODEX_FIXTURE_UNIQUE_THREAD === '1'
+      ? `codex-fixture-${process.pid}-${Math.random().toString(36).slice(2, 8)}`
+      : threadId;
   fs.mkdirSync(path.join(home, 'thread-writer-locks'), { recursive: true });
   lock = path.join(home, 'thread-writer-locks', `${threadId}.lock`);
   if (fs.existsSync(lock)) {
@@ -136,8 +140,32 @@ readline.createInterface({ input: process.stdin }).on('line', line => {
     if (pendingApproval.type === 'permissions') return complete(`权限${message.result?.permissions?.network?.enabled ? '已允许' : '已拒绝'}\n状态：完成`);
     return toolResult(message.result?.decision === 'accept');
   }
-  if (method === 'initialize') write({ id, result: { userAgent: 'codex-fixture' } });
+  if (method === 'initialize') {
+    const ver = process.env.CODEX_FIXTURE_VERSION;
+    write({ id, result: { userAgent: ver ? `codex_cli_rs/${ver} (Mac OS)` : 'codex-fixture' } });
+  }
   else if (method === 'initialized') return;
+  else if (method === 'thread/compact/start') {
+    if (active) return rpcError(id, 'A turn is already running');
+    write({ id, result: {} });
+    const itemId = `compact-${++number}`;
+    itemEvent('item/started', `compact-turn-${number}`, { type: 'contextCompaction', id: itemId });
+    setTimeout(() => {
+      itemEvent('item/completed', `compact-turn-${number}`, { type: 'contextCompaction', id: itemId });
+    }, 20);
+  }
+  else if (method === 'review/start') {
+    if (active) return rpcError(id, 'A turn is already running');
+    number++;
+    const turnId = `codex-review-${number}`;
+    active = { id: turnId, inputs: [], at: Date.now() };
+    write({ id, result: { turn: { id: turnId, status: 'inProgress' } } });
+    notify('turn/started', { turn: { id: turnId, status: 'inProgress' } });
+    record('event_msg', { type: 'task_started', turn_id: turnId });
+    const label = params.target?.type === 'custom' ? `/review ${params.target.instructions}` : '/review';
+    user(label);
+    active.timer = setTimeout(() => complete(`Codex 评审完成（${params.target?.type ?? 'uncommittedChanges'}）\n状态：完成`), 30);
+  }
   else if (method === 'model/list') write({ id, result: { data: [
     { id: 'gpt-fixture-default', model: 'gpt-fixture-default', displayName: 'GPT Fixture', isDefault: true, hidden: false },
     { id: 'gpt-6.2-sol', model: 'gpt-6.2-sol', displayName: 'GPT 6.2 Sol', isDefault: false, hidden: false },

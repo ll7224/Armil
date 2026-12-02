@@ -9,13 +9,22 @@ import { StringDecoder } from 'node:string_decoder';
 import { fileURLToPath } from 'node:url';
 import { setTimeout as delay } from 'node:timers/promises';
 import { gunzipSync } from 'node:zlib';
-import { processAlive, processStartedAt } from '../core/process-identity.js';
+import { listDescendantPids, processAlive, processStartedAt } from '../core/process-identity.js';
 import { stageLogPath } from './docker-executor.js';
 import { isShutdown, stagePrompt, type InterruptedAttempt, type SessionSwitch, type StageExecution, type StageExecutor, type StageResult } from './executor.js';
 import { approvalDetail, AttemptInbox, claudeApprovalLine, claudeApprovalRequest, CLAUDE_EFFORT_ID_PREFIX, CLAUDE_MODEL_ID_PREFIX, claudeEffortLine, claudeEffortResponse, claudeInitializeCommands, claudeInitializeModels, claudeInitModel, claudeInitSkillsAndCommands, claudeInterruptLine, claudeModelLine, claudeModelResponse, claudeModeLine, claudeSessionExists, claudeSessionPath, claudeSessionProcesses, claudeUserLine, checkAnswers, questionsOf, type ApprovalAnswers, type ApprovalView, type InboxEntry } from './live-input.js';
 import { agyAcpModeForPermission, agyApprovalLine, agyCancelLine, agyConfigOptionLine, AgyDriver, agyModeLine, agyPermissionRequest, agyPromptLine, agyTranscriptLastStep, agyTranscriptPath, createAgyReplayParser, parseAgyTranscriptContextUsage, parseAgyTranscriptRounds, parseAgyTranscriptTurnMetrics, settleAgyIdleWakeupRound, type AgyTranscriptTurnMetrics } from './agy-live.js';
 import { codexBusy, codexCompact, CodexDriver, codexApprovalLine, codexEndedRequests, isCodexRolloutFile, readCodexPrompt, codexHandshake, codexInterrupt, codexSendText, codexServerRequest, codexSessionFiles, codexStartReview, codexTurnSettings, readCodexState, saveCodexPrompt, type CodexSkillInput } from './codex-live.js';
-import { resolveCodexCommand } from './codex-bin.js';
+import { readCodexBinaryVersion, resolveCodexBinary, resolveCodexCommand } from './codex-bin.js';
+import {
+  DEFAULT_AUTO_RETIRE_OUTDATED_CODEX,
+  DEFAULT_MAX_IDLE_HOT_PROCESSES,
+  DEFAULT_PROCESS_IDLE_TIMEOUT_MS,
+  processPrefsPath,
+  resolveProcessSettings,
+  writeProcessPrefs,
+  type ProcessPolicySettings,
+} from './local-processes.js';
 import { createCodexReplayParser, parseCodexRolloutContextUsage, parseCodexRolloutRounds, type CodexReplayParser } from './codex-session.js';
 import { buildSessionSystemEventsState, createClaudeReplayParser, inputAttachments, inputSkills, mergeSessionContextUsage, parseClaudeProjectContextUsage, parseClaudeProjectRounds, selectSingleRequestMetric, SESSION_STATUS_PROMPT, syncRoundInputDelivery, type IncrementalReplayParser, type SessionContextUsage, type SessionInput, type SessionRound, type SessionRoundHandoff, type SessionState, type SessionSystemEvent, type SingleRequestMetric } from './session.js';
 import { coerceStoredPermissionMode, defaultPermissionModeForEngine, normalizePermissionMode, type AgyPermissionMode, type CockpitPermissionMode } from './permission.js';
@@ -62,7 +71,7 @@ import {
   type AgyAuthAdapter,
 } from './agy-auth.js';
 
-export type LocalParkReason = 'idle' | 'account_changed' | 'manual';
+export type LocalParkReason = 'idle' | 'account_changed' | 'manual' | 'lru' | 'version_changed';
 
 interface PendingWakeupPayload {
   rotationAccountId?: string;
@@ -78,6 +87,7 @@ interface PendingWakeupPayload {
   /** Codex 唤醒时按原生 UserInput.skill 送达的 Skill（含路径，只留在控制目录） */
   codexSkills?: CodexSkillInput[];
   commandName?: string;
+  commandArgs?: string;
   isMaintenanceCommand?: boolean;
 }
 
@@ -162,11 +172,15 @@ interface LocalRecord {
   /** 限额自动轮换切号信息（用于前端提示与有副作用暂停确认） */
   rotationNotice?: { fromAccount?: string; toAccount?: string; targetAccountId?: string; reason: string; hadSideEffects: boolean };
   credentialIsolated?: boolean;
+  /** 启动该尝试时的 CLI 二进制路径与版本（用于检测 Codex 升级后自动回收旧版常驻进程） */
+  cliBinaryPath?: string;
+  cliVersion?: string;
   replayedRotation?: boolean;
   failedInputSeq?: number;
   crossAccountResume?: boolean;
   resumeInput?: PendingWakeupPayload;
   retireAfterTurn?: boolean;
+  retireReason?: LocalParkReason;
   /** 执行这次尝试的 Agent；本会话交接交回时按它找回各 Agent 自己的原生会话 */
   agentId?: string;
   /** 本会话交接：跟随循环已停掉进程、等调度器换人的时刻（请求本身在控制目录 switch-request.json） */
@@ -182,10 +196,16 @@ export interface LocalExecutorOptions {
   agyCommand?: string[];
   modelCatalog?: LocalModelCatalog;
   skillCatalog?: LocalSkillCatalog;
-  /** agy ACP 空闲休眠超时（毫秒）；缺省 0 表示不主动空闲休眠 */
+  /** agy ACP 空闲休眠超时覆盖（毫秒）；未指定时沿用统一 idleTimeoutMs */
   agyIdleTimeoutMs?: number;
-  /** Claude Code / Codex 空闲休眠超时（毫秒）；缺省 0 表示不主动空闲休眠（与 agy 一致，#251）。配置 > 0 时空闲到时停掉进程，下次发消息按原生会话 id 无感唤醒 */
+  /** 三引擎统一空闲休眠超时（毫秒）；缺省 30 分钟，0 表示关闭定时休眠 */
   idleTimeoutMs?: number;
+  /** 全局空闲热进程保留上限（三引擎合并计数，LRU 优雅休眠）；缺省 3，0 表示不限 */
+  maxIdleHotProcesses?: number;
+  /** 检测到本机 Codex 升级后是否自动回收旧版常驻进程；缺省 true */
+  autoRetireOutdatedCodex?: boolean;
+  /** 后台进程治理巡检间隔（毫秒，Codex 版本漂移与 LRU 兜底）；缺省 60_000 */
+  processGovernanceIntervalMs?: number;
   /** 交接摘要方式 B 的开关（local.handoffSummary）；关闭或没有 handoffSummarizer 时一律用方式 A */
   handoffSummary?: { enabled: boolean; timeoutMs?: number };
   /** 交接摘要方式 B 的实现（预留接口，见 handoff-briefing.ts）；超时、失败或空文字时回退方式 A */
@@ -273,12 +293,10 @@ function readAttemptLog(path: string): string {
 
 const MAX_DIFF_CHARS = 2_000_000;
 const EXIT_RECEIPT_GRACE_MS = 2_000;
-const DEFAULT_AGY_IDLE_TIMEOUT_MS = 0;
-/** Claude Code / Codex 与 agy 一致，默认不主动空闲休眠（#251）；配置 local.idleTimeoutMs > 0 时启用 */
-const DEFAULT_IDLE_TIMEOUT_MS = 0;
 const DEFAULT_HANDOFF_SUMMARY_TIMEOUT_MS = 20_000;
 const GRACEFUL_PARK_WAIT_MS = 2_000;
 const DEFAULT_RESUME_VIEW_CACHE_TTL_MS = 5_000;
+const DEFAULT_PROCESS_GOVERNANCE_INTERVAL_MS = 60_000;
 
 /** 按最新轮次优先收集转交附件（含未送达队列与初始目标附件），并恢复时间顺序 */
 function collectHandoffAttachments(
@@ -405,6 +423,7 @@ interface LocalCockpitSession {
   restart?: { available: boolean; reason?: string; kind?: 'start' | 'switch' };
   hibernated?: { at: string; reason: LocalParkReason; message?: string };
   retireAfterTurn?: boolean;
+  retireReason?: LocalParkReason;
   /** 当前会话使用的驾驶舱账号快照（AP-04） */
   account?: { id: string; label: string; accountLabel?: string; routeLabel?: string; pinned?: boolean };
   /** 本轮触发自动轮换后的提示（含是否因已有工具副作用暂停等确认） */
@@ -412,6 +431,76 @@ interface LocalCockpitSession {
   /** 已登记、还没执行的本会话交接：这一轮结束后交给 agentId；blocked 为这一轮已结束、但 worktree 状态不允许交接（如 rebase 做到一半）的原因，处理好后自动交接 */
   pendingSwitch?: { requestId: string; agentId: string; fromAgentId?: string; note?: string; requestedAt: string; blocked?: string };
   approvals: ApprovalView[];
+}
+
+export interface ProcessInventoryItem {
+  workItemId: string;
+  stageId: string;
+  attempt: number;
+  title: string;
+  projectId: string;
+  projectName: string;
+  agentId?: string;
+  engine: AgentEngine;
+  kind: 'managed' | 'elsewhere';
+  state: 'running' | 'idle' | 'retiring' | 'elsewhere';
+  relayPid?: number;
+  cliPid?: number;
+  cliVersion?: string;
+  latestVersion?: string;
+  outdated?: boolean;
+  startedAt?: string;
+  lastActivityAt?: string;
+  idleMs?: number;
+  canPark: boolean;
+  parkBlockReason?: string;
+  retireAfterTurn?: boolean;
+  retireReason?: LocalParkReason;
+}
+
+export interface ProcessInventorySummary {
+  totalLive: number;
+  running: number;
+  idle: number;
+  outdated: number;
+  elsewhere: number;
+  hibernated: number;
+  byEngine: { codex: number; 'claude-code': number; agy: number };
+}
+
+export interface ProcessInventoryResponse {
+  settings: ProcessPolicySettings;
+  summary: ProcessInventorySummary;
+  items: ProcessInventoryItem[];
+}
+
+export interface SessionParkResult {
+  parked: boolean;
+  pending: boolean;
+  alreadyParked?: boolean;
+  reason?: string;
+}
+
+export interface ParkIdleProcessesResult {
+  parked: Array<{ workItemId: string; stageId: string; title: string; engine: AgentEngine }>;
+  skipped: Array<{ workItemId: string; stageId: string; title: string; engine: AgentEngine; reason: string }>;
+}
+
+interface ActiveLocalRun {
+  stage: StageTask;
+  workItemId: string;
+  stageId: string;
+  attempt: number;
+  engine: AgentEngine;
+  dir: string;
+  startedAtMs: number;
+  getLastActivityAt: () => number;
+  cliVersion?: string;
+  cliBinaryPath?: string;
+  wake: () => void;
+  retireRequested?: RetireRequestPayload;
+  waitParked: Promise<void>;
+  resolveParked: () => void;
 }
 export interface LocalRoundDiffSummary { attempt: number; round: number; base: string; head: string; tree?: string; files: LocalDiffFile[]; recordedAt: string; error?: string }
 export interface LocalRoundDiff extends LocalRoundDiffSummary { scope: 'total' | 'round'; stat: string; patch: string; truncated?: boolean; selectedFile?: string; fromArchive?: boolean }
@@ -549,8 +638,10 @@ export class LocalStageExecutor implements StageExecutor {
   private readonly attachments: AttachmentStore;
   readonly worktrees: LocalWorktreeManager;
   private readonly agyAuth: AgyAuthAdapter;
-  private readonly activeRuns = new Map<string, { stageId: string; engine: AgentEngine; attempt: number; dir: string; wake: () => void }>();
+  private readonly activeRuns = new Map<string, ActiveLocalRun>();
   private readonly pendingRetireKeys = new Set<string>();
+  private processPrefsCache?: { version: string | undefined; value: ProcessPolicySettings; hasIdleOverride: boolean };
+  private processGovernanceTimer?: ReturnType<typeof setInterval>;
   private readonly sessionListeners = new Map<string, Set<() => void>>();
   /** 遍历 sessions 目录找到的 Codex rollout 路径（按线程 id），见 codexRolloutPath */
   private readonly codexRolloutCache = new Map<string, { path?: string; checkedAt: number }>();
@@ -646,6 +737,104 @@ export class LocalStageExecutor implements StageExecutor {
     return this.resumeStateSync(stage).available;
   }
 
+  /** 释放后台进程治理定时器（核心关闭或测试结束时调用） */
+  dispose(): void {
+    if (this.processGovernanceTimer) {
+      clearInterval(this.processGovernanceTimer);
+      this.processGovernanceTimer = undefined;
+    }
+  }
+
+  private ensureProcessGovernanceTimer(): void {
+    if (this.processGovernanceTimer) return;
+    const intervalMs = this.options.processGovernanceIntervalMs ?? DEFAULT_PROCESS_GOVERNANCE_INTERVAL_MS;
+    if (intervalMs <= 0) return;
+    this.processGovernanceTimer = setInterval(() => {
+      if (this.activeRuns.size === 0) return;
+      this.reconcileCodexVersionDrift();
+      this.enforceHotProcessLru();
+    }, intervalMs);
+    this.processGovernanceTimer.unref?.();
+  }
+
+  private processPolicyDefaults(): ProcessPolicySettings {
+    return {
+      idleTimeoutMs: this.options.idleTimeoutMs ?? DEFAULT_PROCESS_IDLE_TIMEOUT_MS,
+      maxIdleHotProcesses: this.options.maxIdleHotProcesses ?? DEFAULT_MAX_IDLE_HOT_PROCESSES,
+      autoRetireOutdatedCodex: this.options.autoRetireOutdatedCodex ?? DEFAULT_AUTO_RETIRE_OUTDATED_CODEX,
+    };
+  }
+
+  /** 读取当前生效的进程治理策略（按 cockpit-process-prefs.json 文件版本轻量缓存，修改即生效） */
+  processSettings(): ProcessPolicySettings {
+    const prefsFile = processPrefsPath(this.options.dataDir);
+    const version = fileVersion(prefsFile);
+    if (this.processPrefsCache && this.processPrefsCache.version === version) {
+      return this.processPrefsCache.value;
+    }
+    const defaults = this.processPolicyDefaults();
+    const resolved = resolveProcessSettings(this.options.dataDir, defaults);
+    let hasIdleOverride = false;
+    if (version !== undefined) {
+      try {
+        const raw = readJson<{ idleTimeoutMs?: unknown }>(prefsFile);
+        hasIdleOverride = typeof raw?.idleTimeoutMs === 'number';
+      } catch {
+        hasIdleOverride = false;
+      }
+    }
+    this.processPrefsCache = { version, value: resolved, hasIdleOverride };
+    return resolved;
+  }
+
+  private idleTimeoutForEngine(engine: AgentEngine): number {
+    const settings = this.processSettings();
+    if (engine === 'agy' && !this.processPrefsCache?.hasIdleOverride && this.options.agyIdleTimeoutMs !== undefined) {
+      return this.options.agyIdleTimeoutMs;
+    }
+    return settings.idleTimeoutMs;
+  }
+
+  /** 更新进程治理策略并原子持久化到 cockpit-process-prefs.json；立即按新策略触发一次版本检查与 LRU 休眠 */
+  async updateProcessSettings(patch: Partial<ProcessPolicySettings>): Promise<ProcessPolicySettings & { evicted: string[]; retiredOutdated: number }> {
+    const next = writeProcessPrefs(this.options.dataDir, patch, this.processPolicyDefaults());
+    this.processPrefsCache = undefined;
+    // 立即唤醒全部运行中的跟随循环以感知最新空闲时限
+    for (const run of this.activeRuns.values()) run.wake();
+    const retiredOutdated = next.autoRetireOutdatedCodex ? this.reconcileCodexVersionDrift() : 0;
+    const evicted = await this.enforceHotProcessLru({ wait: true });
+    return { ...next, evicted, retiredOutdated };
+  }
+
+  private detectInstalledCodexVersion(): { version?: string; binaryPath?: string } {
+    const resolveEnv = this.options.env ? { ...process.env, ...this.options.env } : process.env;
+    const resolvedCmd = resolveCodexCommand(this.options.codexCommand, resolveEnv);
+    const isScriptRunner = resolvedCmd.length > 1 && /(?:^|[/\\])node(?:\.exe)?$/i.test(resolvedCmd[0] ?? '');
+    const candidateBin = isScriptRunner
+      ? undefined
+      : resolvedCmd[0] === 'codex' ? resolveCodexBinary(resolveEnv) : resolvedCmd[0];
+    const staticVersion = candidateBin ? readCodexBinaryVersion(candidateBin, { allowSpawn: false }) : undefined;
+    const catalogVersion = this.options.modelCatalog?.engineStatus('codex')?.version;
+    const version = staticVersion ?? catalogVersion;
+    return {
+      ...(candidateBin ? { binaryPath: candidateBin } : {}),
+      ...(version ? { version } : {}),
+    };
+  }
+
+  private requestRetireRun(entry: ActiveLocalRun, req: RetireRequestPayload): boolean {
+    const record = readJson<LocalRecord>(join(entry.dir, 'local.json'));
+    if (!record || record.acceptedAt || record.handedOffAt || record.parkedAt || record.switchedAt) return false;
+    try {
+      writeJson(join(entry.dir, 'retire-request.json'), req);
+      entry.retireRequested = req;
+      entry.wake();
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
   /**
    * 检测到 agy 激活账号变化后，立刻通知所有旧账号常驻 agy acp 回收：
    * 空闲中的会话立即优雅停机休眠；正在跑的轮次标记 retireAfterTurn，待本轮 end_turn 后立刻回收。
@@ -669,12 +858,10 @@ export class LocalStageExecutor implements StageExecutor {
         ...(event.nextAccountKey ? { nextAccountKey: event.nextAccountKey } : {}),
         requestedAt: event.at,
       };
-      try {
-        writeJson(join(entry.dir, 'retire-request.json'), req);
+      if (this.requestRetireRun(entry, req)) {
         this.pendingRetireKeys.add(runKey);
-        entry.wake();
         signaled++;
-      } catch { /* controlDir may already be removed */ }
+      }
     }
     return signaled;
   }
@@ -711,12 +898,10 @@ export class LocalStageExecutor implements StageExecutor {
         ...(nextAccountId ? { nextAccountKey: nextAccountId } : {}),
         requestedAt: at,
       };
-      try {
-        writeJson(join(entry.dir, 'retire-request.json'), req);
+      if (this.requestRetireRun(entry, req)) {
         this.pendingRetireKeys.add(runKey);
-        entry.wake();
         signaled++;
-      } catch { /* controlDir may already be removed */ }
+      }
     }
     return signaled;
   }
@@ -745,14 +930,343 @@ export class LocalStageExecutor implements StageExecutor {
       nextAccountKey: nextAccountId,
       requestedAt: new Date().toISOString(),
     };
-    try {
-      writeJson(join(entry.dir, 'retire-request.json'), req);
+    if (this.requestRetireRun(entry, req)) {
       this.pendingRetireKeys.add(runKey);
-      entry.wake();
       return true;
-    } catch {
-      return false;
     }
+    return false;
+  }
+
+  /**
+   * 检测到本机 Codex 二进制升级后，自动回收旧版本的常驻 codex app-server 进程：
+   * 空闲会话立即优雅休眠，运行中会话标记 retireAfterTurn 并在本轮结束后立刻回收，避免跨版本长期驻留。
+   */
+  reconcileCodexVersionDrift(nextVersion?: string): number {
+    const settings = this.processSettings();
+    if (!settings.autoRetireOutdatedCodex) return 0;
+    const latestVersion = nextVersion?.trim() || this.detectInstalledCodexVersion().version;
+    if (!latestVersion) return 0;
+    let signaled = 0;
+    const nowIso = new Date().toISOString();
+    for (const [runKey, entry] of this.activeRuns.entries()) {
+      if (entry.engine !== 'codex') continue;
+      const record = readJson<LocalRecord>(join(entry.dir, 'local.json'));
+      if (!record || record.engine !== 'codex' || record.acceptedAt || record.handedOffAt || record.parkedAt) continue;
+      const runningVersion = record.cliVersion ?? entry.cliVersion;
+      if (!runningVersion || runningVersion === latestVersion) continue;
+      if (entry.retireRequested?.reason === 'version_changed') continue;
+      const req: RetireRequestPayload = {
+        reason: 'version_changed',
+        message: `检测到 Codex 已更新（v${runningVersion} → v${latestVersion}），已自动休眠旧版进程；发消息将以新版自动恢复`,
+        requestedAt: nowIso,
+      };
+      if (this.requestRetireRun(entry, req)) {
+        this.pendingRetireKeys.add(runKey);
+        signaled++;
+      }
+    }
+    return signaled;
+  }
+
+  /**
+   * 执行全局空闲热进程 LRU 上限治理（三引擎合并计数）：
+   * 仅淘汰当前可安全休眠的空闲会话（最久未活跃优先），运行中、待审批、待输入或存在活跃后台命令的会话严格豁免。
+   */
+  async enforceHotProcessLru(options?: { wait?: boolean }): Promise<string[]> {
+    const settings = this.processSettings();
+    if (settings.maxIdleHotProcesses <= 0) return [];
+    const idleCandidates: Array<{ entry: ActiveLocalRun; lastActivityAt: number }> = [];
+    for (const entry of [...this.activeRuns.values()]) {
+      if (entry.retireRequested) continue;
+      const rawRecord = readJson<LocalRecord>(join(entry.dir, 'local.json'));
+      if (!rawRecord || rawRecord.acceptedAt || rawRecord.handedOffAt || rawRecord.parkedAt || rawRecord.switchedAt) continue;
+      if (existsSync(join(entry.dir, 'switch-request.json')) || existsSync(join(entry.dir, 'handoff-request.json'))) continue;
+      const { record, blockReason } = options?.wait
+        ? await this.resolveParkBlockReason(entry, entry.stage)
+        : { record: rawRecord, blockReason: this.parkBlockReason(rawRecord, this.session(entry.stage), entry.dir) };
+      if (!record || blockReason !== undefined) continue;
+      idleCandidates.push({ entry, lastActivityAt: entry.getLastActivityAt() });
+    }
+    const excess = idleCandidates.length - settings.maxIdleHotProcesses;
+    if (excess <= 0) return [];
+    idleCandidates.sort((a, b) => a.lastActivityAt - b.lastActivityAt || a.entry.startedAtMs - b.entry.startedAtMs);
+    const victims = idleCandidates.slice(0, excess);
+    const nowIso = new Date().toISOString();
+    const evicted: string[] = [];
+    const waits: Promise<void>[] = [];
+    for (const { entry } of victims) {
+      const ok = this.requestRetireRun(entry, {
+        reason: 'lru',
+        message: '空闲常驻进程超过上限，已自动休眠释放；下次发消息将自动恢复',
+        requestedAt: nowIso,
+      });
+      if (ok) {
+        evicted.push(entry.workItemId);
+        if (options?.wait) waits.push(entry.waitParked);
+      }
+    }
+    if (options?.wait && waits.length) {
+      await Promise.race([Promise.all(waits), delay(GRACEFUL_PARK_WAIT_MS + 1_500)]);
+    }
+    return evicted;
+  }
+
+  /** 返回当前会话不能立即休眠的原因（undefined 表示可安全立即休眠） */
+  private parkBlockReason(record: LocalRecord, view: LocalCockpitSession, dir: string): string | undefined {
+    if (record.acceptedAt) return '会话已验收';
+    if (record.handedOffAt) return '会话在外部终端继续中';
+    if (record.parkedAt) return '会话已休眠';
+    if (existsSync(join(dir, 'switch-request.json'))) return '正在等待本会话交接';
+    if (existsSync(join(dir, 'handoff-request.json'))) return '正在交出到外部终端';
+    if (view.approvals.some(approval => approval.status === 'pending')) return '有工具调用等待审批';
+    if (view.pendingInputs.length > 0) return '有待送达的用户消息';
+    if (view.systemEvents?.some(event => event.status === 'running')) return '原生维护命令执行中';
+    const lastRound = view.rounds.at(-1);
+    if (view.state === 'running' || lastRound?.steps.some(step => step.status === 'running' && step.input?.IsDaemon !== true)) {
+      return '当前轮次运行中';
+    }
+    if (record.engine === 'agy') {
+      const agyState = this.agyState(dir);
+      if (!agyState?.ready || !(record.sessionId ?? agyState.sessionId)) return 'agy 会话尚未完成初始化';
+    } else if (record.engine === 'codex') {
+      const codexState = readCodexState(dir);
+      if (!codexState.threadId) return 'Codex 线程尚未建立';
+      if (codexBusy(new AttemptInbox(dir), codexState)) return '当前轮次运行中';
+      if (!this.hasNativeSessionRecord({ ...record, sessionId: record.sessionId ?? codexState.threadId })) return 'Codex 原生会话记录尚未落盘';
+      if (this.attemptReplayCache.get(dir)?.codexParser?.openProcessIds().some(pid => processAlive(pid))) {
+        return '存在仍在运行的后台命令';
+      }
+    } else {
+      if (!record.sessionId || !this.hasNativeSessionRecord(record)) return 'Claude 原生会话记录尚未落盘';
+      if (view.rounds.some(round => round.steps.some(step => step.input?.run_in_background === true))) {
+        return '使用过后台 Bash，休眠会中止后台服务';
+      }
+    }
+    if (!['review', 'question', 'waiting', 'interrupted'].includes(view.state)) return '会话尚未进入空闲态';
+    try {
+      this.assertWorktree(record, { purpose: 'resume' });
+    } catch (error) {
+      return (error as Error).message;
+    }
+    return undefined;
+  }
+
+  /**
+   * 判定会话的休眠阻断原因；若日志已显示本轮结束但 follow 循环尚未同步 codex.json / local.json，
+   * 先唤醒 follow 刷新后再复检一次，避免本轮刚结束瞬间点击「休眠」误报「当前轮次运行中」。
+   */
+  private async resolveParkBlockReason(entry: ActiveLocalRun, stage: StageTask): Promise<{ record?: LocalRecord; blockReason?: string }> {
+    let record = this.record(stage);
+    if (!record) return {};
+    let view = this.session(stage);
+    let blockReason = this.parkBlockReason(record, view, entry.dir);
+    if (blockReason === '当前轮次运行中' && view.state !== 'running') {
+      entry.wake();
+      for (let i = 0; i < 20; i++) {
+        await delay(25);
+        record = this.record(stage);
+        if (!record) return {};
+        view = this.session(stage);
+        blockReason = this.parkBlockReason(record, view, entry.dir);
+        if (blockReason !== '当前轮次运行中') break;
+      }
+    }
+    return { record, blockReason };
+  }
+
+  /** 手动休眠单个本机会话：空闲时立即优雅休眠并等待退出；运行中则登记本轮结束后自动休眠 */
+  async parkSession(
+    stage: StageTask,
+    options?: { reason?: LocalParkReason; message?: string; deferIfBusy?: boolean },
+  ): Promise<SessionParkResult> {
+    const initialRecord = this.record(stage);
+    if (!initialRecord) throw new Error('本机会话尚未创建');
+    if (initialRecord.acceptedAt) throw new Error('会话已验收结束');
+    if (initialRecord.handedOffAt) throw new Error('会话正在外部终端运行，无法由驾驶舱休眠');
+    if (this.isParkedRecord(stage, initialRecord)) {
+      return { parked: true, pending: false, alreadyParked: true };
+    }
+    const runKey = `${stage.id}:${stage.attempts}`;
+    const entry = this.activeRuns.get(runKey);
+    if (!entry) {
+      throw new Error('会话当前没有活跃的本机进程');
+    }
+    const { record, blockReason } = await this.resolveParkBlockReason(entry, stage);
+    if (!record) throw new Error('本机会话尚未创建');
+    if (this.isParkedRecord(stage, record)) {
+      return { parked: true, pending: false, alreadyParked: true };
+    }
+    const reason = options?.reason ?? 'manual';
+    const message = options?.message ?? '已手动休眠释放进程，下次发消息将自动恢复';
+    const req: RetireRequestPayload = { reason, message, requestedAt: new Date().toISOString() };
+    if (blockReason) {
+      const deferrable = blockReason === '当前轮次运行中' || blockReason === '原生维护命令执行中' || blockReason === '有待送达的用户消息';
+      if (options?.deferIfBusy && deferrable) {
+        this.requestRetireRun(entry, req);
+        return { parked: false, pending: true, reason: `${blockReason}，将在本轮结束后自动休眠释放` };
+      }
+      throw new Error(`当前不能休眠：${blockReason}`);
+    }
+    this.requestRetireRun(entry, req);
+    await Promise.race([entry.waitParked, delay(GRACEFUL_PARK_WAIT_MS + 1_500)]);
+    const after = this.record(stage);
+    return { parked: Boolean(after?.parkedAt), pending: !after?.parkedAt };
+  }
+
+  /** 一键休眠当前所有可安全休眠的空闲本机进程（三引擎统一） */
+  async parkAllIdle(store: TaskStore): Promise<ParkIdleProcessesResult> {
+    const parked: ParkIdleProcessesResult['parked'] = [];
+    const skipped: ParkIdleProcessesResult['skipped'] = [];
+    const waits: Promise<void>[] = [];
+    const nowIso = new Date().toISOString();
+    for (const entry of [...this.activeRuns.values()]) {
+      const item = store.getWorkItem(entry.workItemId);
+      const title = item?.title ?? entry.workItemId;
+      const { record, blockReason } = await this.resolveParkBlockReason(entry, entry.stage);
+      if (!record) continue;
+      if (blockReason) {
+        skipped.push({ workItemId: entry.workItemId, stageId: entry.stageId, title, engine: entry.engine, reason: blockReason });
+        continue;
+      }
+      const ok = this.requestRetireRun(entry, {
+        reason: 'manual',
+        message: '已手动释放空闲进程，下次发消息将自动恢复',
+        requestedAt: nowIso,
+      });
+      if (ok) {
+        parked.push({ workItemId: entry.workItemId, stageId: entry.stageId, title, engine: entry.engine });
+        waits.push(entry.waitParked);
+      }
+    }
+    if (waits.length) {
+      await Promise.race([Promise.all(waits), delay(GRACEFUL_PARK_WAIT_MS + 2_000)]);
+    }
+    return { parked, skipped };
+  }
+
+  /** 盘点当前所有存活本机会话进程与外部终端占用，供驾驶舱与设置页进程治理面板实时展示 */
+  inventoryProcesses(store: TaskStore, projects: readonly ProjectConfig[]): ProcessInventoryResponse {
+    const settings = this.processSettings();
+    const projectNameById = new Map(projects.map(project => [project.id, project.name || project.id]));
+    const latestCodexVersion = this.detectInstalledCodexVersion().version;
+    const now = Date.now();
+    const items: ProcessInventoryItem[] = [];
+    const seenWorkItems = new Set<string>();
+    const byEngine = { codex: 0, 'claude-code': 0, agy: 0 };
+    let runningCount = 0;
+    let idleCount = 0;
+    let outdatedCount = 0;
+    let elsewhereCount = 0;
+    let hibernatedCount = 0;
+
+    // 1. 活跃受管本机进程（activeRuns）
+    for (const entry of this.activeRuns.values()) {
+      const workItem = store.getWorkItem(entry.workItemId);
+      if (!workItem) continue;
+      seenWorkItems.add(workItem.id);
+      const record = readJson<LocalRecord>(join(entry.dir, 'local.json'));
+      if (!record) continue;
+      const view = this.session(entry.stage);
+      const receipt = readJson<{ pid?: number }>(join(entry.dir, 'receipts', 'state.json'));
+      const blockReason = this.parkBlockReason(record, view, entry.dir);
+      const canPark = !blockReason;
+      const isRunning = view.state === 'running' || view.pendingInputs.length > 0 || Boolean(view.systemEvents?.some(e => e.status === 'running'));
+      const retiring = Boolean(record.retireAfterTurn || entry.retireRequested);
+      const state: ProcessInventoryItem['state'] = retiring ? 'retiring' : isRunning ? 'running' : 'idle';
+      const cliVersion = record.cliVersion ?? entry.cliVersion;
+      const latestVersion = entry.engine === 'codex' ? latestCodexVersion : undefined;
+      const outdated = Boolean(entry.engine === 'codex' && cliVersion && latestVersion && cliVersion !== latestVersion);
+      const lastActMs = entry.getLastActivityAt();
+      const idleMs = isRunning ? 0 : Math.max(0, now - lastActMs);
+      if (isRunning) runningCount++;
+      else idleCount++;
+      if (outdated) outdatedCount++;
+      if (entry.engine === 'codex' || entry.engine === 'claude-code' || entry.engine === 'agy') {
+        byEngine[entry.engine]++;
+      }
+      items.push({
+        workItemId: workItem.id,
+        stageId: entry.stageId,
+        attempt: entry.attempt,
+        title: workItem.title,
+        projectId: workItem.projectId,
+        projectName: projectNameById.get(workItem.projectId) ?? workItem.projectId,
+        ...(record.agentId ?? entry.stage.agentId ? { agentId: record.agentId ?? entry.stage.agentId } : {}),
+        engine: entry.engine,
+        kind: 'managed',
+        state,
+        ...(record.relayPid ? { relayPid: record.relayPid } : {}),
+        ...(record.cliPid ?? receipt?.pid ? { cliPid: record.cliPid ?? receipt?.pid } : {}),
+        ...(cliVersion ? { cliVersion } : {}),
+        ...(latestVersion ? { latestVersion } : {}),
+        ...(outdated ? { outdated: true } : {}),
+        startedAt: record.startedAt,
+        lastActivityAt: new Date(lastActMs).toISOString(),
+        idleMs,
+        canPark,
+        ...(blockReason ? { parkBlockReason: blockReason } : {}),
+        ...(record.retireAfterTurn ? { retireAfterTurn: true } : {}),
+        ...(record.retireReason ?? entry.retireRequested?.reason ? { retireReason: record.retireReason ?? entry.retireRequested?.reason } : {}),
+      });
+    }
+
+    // 2. 扫描未归档会话里的外部终端占用（elsewhere）与已休眠计数
+    for (const workItem of store.listWorkItems()) {
+      if (workItem.template !== 'session' || workItem.archivedAt || seenWorkItems.has(workItem.id)) continue;
+      const stage = store.listStageTasks(workItem.id)[0];
+      if (!stage || stage.attempts <= 0 || stage.status === 'completed') continue;
+      const record = this.effectiveAttempt(stage)?.record;
+      if (!record || record.acceptedAt) continue;
+      if (this.isParkedRecord(stage, record)) {
+        hibernatedCount++;
+        continue;
+      }
+      if (record.handedOffAt) {
+        elsewhereCount++;
+        items.push({
+          workItemId: workItem.id,
+          stageId: stage.id,
+          attempt: stage.attempts,
+          title: workItem.title,
+          projectId: workItem.projectId,
+          projectName: projectNameById.get(workItem.projectId) ?? workItem.projectId,
+          ...(record.agentId ?? stage.agentId ? { agentId: record.agentId ?? stage.agentId } : {}),
+          engine: record.engine,
+          kind: 'elsewhere',
+          state: 'elsewhere',
+          ...(record.cliVersion ? { cliVersion: record.cliVersion } : {}),
+          startedAt: record.startedAt,
+          ...(record.handedOffAt ? { lastActivityAt: record.handedOffAt } : {}),
+          canPark: false,
+          parkBlockReason: '已交出到外部终端运行',
+        });
+      }
+    }
+
+    // 排序：受管旧版/运行中/空闲按空闲时长降序在前，外部终端在后
+    items.sort((a, b) => {
+      if (a.kind !== b.kind) return a.kind === 'managed' ? -1 : 1;
+      if (Boolean(a.outdated) !== Boolean(b.outdated)) return a.outdated ? -1 : 1;
+      if (a.state !== b.state) {
+        const rank = (s: ProcessInventoryItem['state']) => (s === 'running' ? 0 : s === 'retiring' ? 1 : s === 'idle' ? 2 : 3);
+        return rank(a.state) - rank(b.state);
+      }
+      return (b.idleMs ?? 0) - (a.idleMs ?? 0) || a.title.localeCompare(b.title);
+    });
+
+    return {
+      settings,
+      summary: {
+        totalLive: runningCount + idleCount,
+        running: runningCount,
+        idle: idleCount,
+        outdated: outdatedCount,
+        elsewhere: elsewhereCount,
+        hibernated: hibernatedCount,
+        byEngine,
+      },
+      items,
+    };
   }
 
   private dir(stage: StageTask): string { return join(this.options.dataDir, 'control', `${stage.id}-a${stage.attempts}`); }
@@ -1133,6 +1647,30 @@ export class LocalStageExecutor implements StageExecutor {
     }
     if (processes.relay === 'unknown' || processes.cli === 'unknown')
       throw new Error('无法核实 relay / Agent 进程身份；为避免误杀或双写，请先检查该会话进程');
+    // 在发 SIGTERM 之前快照 relay / CLI 的所有后代进程（含自行另建 PGID 的子进程如 codex-code-mode-host），
+    // 防止父进程先退出后子孙被 reparent 到 PID 1 导致无法追溯。
+    const trackedRoots = [record.relayPid, record.cliPid].filter((pid): pid is number => typeof pid === 'number' && pid > 0);
+    const knownPgids = new Set(trackedRoots);
+    const escapedDescendants = listDescendantPids(trackedRoots, { includeIdentity: true })
+      .filter(desc => desc.identity && !knownPgids.has(desc.pgid));
+    const cleanupEscapedDescendants = async (forceSignal: NodeJS.Signals) => {
+      if (!escapedDescendants.length) return;
+      const aliveEscaped = escapedDescendants.filter(desc => processAlive(desc.pid) && processStartedAt(desc.pid) === desc.identity);
+      for (const desc of aliveEscaped) {
+        try { process.kill(desc.pid, forceSignal); } catch { /* already exited */ }
+      }
+      if (forceSignal === 'SIGTERM' && aliveEscaped.length) {
+        for (let i = 0; i < 15; i++) {
+          await delay(100);
+          if (aliveEscaped.every(desc => !processAlive(desc.pid) || processStartedAt(desc.pid) !== desc.identity)) return;
+        }
+        for (const desc of aliveEscaped) {
+          if (processAlive(desc.pid) && processStartedAt(desc.pid) === desc.identity) {
+            try { process.kill(desc.pid, 'SIGKILL'); } catch { /* already exited */ }
+          }
+        }
+      }
+    };
     if (processes.relay === 'alive') {
       // relay 收到 TERM 后关闭 CLI 进程组、写回退出状态，再退出自身。
       process.kill(record.relayPid!, 'SIGTERM');
@@ -1142,11 +1680,15 @@ export class LocalStageExecutor implements StageExecutor {
     for (let n = 0; n < 50; n++) {
       await delay(100);
       processes = refresh();
-      if (processes.relay === 'dead' && processes.cli === 'dead') return;
+      if (processes.relay === 'dead' && processes.cli === 'dead') {
+        await cleanupEscapedDescendants('SIGTERM');
+        return;
+      }
       if (processes.relay === 'unknown' || processes.cli === 'unknown') break;
     }
     if (processes.relay === 'alive') process.kill(record.relayPid!, 'SIGKILL');
     if (processes.cli === 'alive') process.kill(-record.cliPid!, 'SIGKILL');
+    await cleanupEscapedDescendants('SIGKILL');
     for (let n = 0; n < 20; n++) {
       await delay(100);
       processes = refresh();
@@ -1327,6 +1869,13 @@ export class LocalStageExecutor implements StageExecutor {
       isolatedAgyEnv = prepared.envOverrides;
     }
     const carriedWorkspace = preparedWorkspace.rehydratedRecord ?? previous;
+    const codexBinaryInfo = agent.engine === 'codex' ? this.detectInstalledCodexVersion() : undefined;
+    const cliBinaryPath = agent.engine === 'codex'
+      ? (codexBinaryInfo?.binaryPath ?? command[0])
+      : command[0];
+    const cliVersion = agent.engine === 'codex'
+      ? codexBinaryInfo?.version
+      : this.options.modelCatalog?.engineStatus(agent.engine as 'claude-code' | 'codex' | 'agy')?.version;
     const record: LocalRecord = {
       engine: agent.engine,
       ...(sessionId ? { sessionId } : {}),
@@ -1370,7 +1919,10 @@ export class LocalStageExecutor implements StageExecutor {
       ...(pendingWakeup?.rotationAccountId || switchRequest?.accountContinuation ? { replayedRotation: true } : {}),
       ...(previousSessionId && previous?.accountId && pickedAccount && previous.accountId !== pickedAccount.id && !switching
         ? { crossAccountResume: true, resumeInput: pendingWakeup } : {}),
-      ...(isolatedAgyEnv || accountIsolated ? { credentialIsolated: true } : {}) };
+      ...(isolatedAgyEnv || accountIsolated ? { credentialIsolated: true } : {}),
+      ...(cliBinaryPath ? { cliBinaryPath } : {}),
+      ...(cliVersion ? { cliVersion } : {}),
+    };
     writeJson(join(dir, 'local.json'), record);
     let stdout: number | undefined;
     let stderr: number | undefined;
@@ -1399,8 +1951,8 @@ export class LocalStageExecutor implements StageExecutor {
           ...(pendingWakeup.skills?.length ? { skills: pendingWakeup.skills } : {}),
         };
         inbox.send(claudeUserLine(pendingWakeup.promptText, inlineImages(wakeAttachments)), {
-          kind: pendingWakeup.kind === 'command' ? 'command' : 'prompt',
-          ...(pendingWakeup.commandName ? { commandName: pendingWakeup.commandName } : {}),
+          kind: pendingWakeup.kind === 'command' && pendingWakeup.isMaintenanceCommand ? 'command' : 'prompt',
+          ...(pendingWakeup.commandName && pendingWakeup.isMaintenanceCommand ? { commandName: pendingWakeup.commandName } : {}),
           actor: pendingWakeup.actor,
           text: pendingWakeup.label,
           ...wakeShown,
@@ -1410,6 +1962,17 @@ export class LocalStageExecutor implements StageExecutor {
         if (sendsPrompt) saveCodexPrompt(dir, prompt, promptLabel, delivered, initialSkills);
         else if (resuming && !switching && pendingWakeup && pendingWakeup.kind === 'prompt') {
           saveCodexPrompt(dir, pendingWakeup.promptText, pendingWakeup.label, pendingWakeup.attachments ?? [], pendingWakeup.codexSkills ?? [], pendingWakeup.actor);
+        } else if (resuming && !switching && pendingWakeup && pendingWakeup.kind === 'command'
+          && (pendingWakeup.commandName === 'compact' || pendingWakeup.commandName === 'review')) {
+          saveCodexPrompt(
+            dir,
+            pendingWakeup.promptText,
+            pendingWakeup.label,
+            [],
+            [],
+            pendingWakeup.actor,
+            { name: pendingWakeup.commandName, ...(pendingWakeup.commandArgs ? { args: pendingWakeup.commandArgs } : {}) },
+          );
         }
         const codexStart = codexTurnSettings(permissionMode);
         codexHandshake(inbox, { cwd: execCwd, sandbox: codexStart.sandbox, approvalPolicy: codexStart.approvalPolicy,
@@ -1511,27 +2074,7 @@ export class LocalStageExecutor implements StageExecutor {
    * Codex 还有留在后台、仍在运行的命令时也不休眠（见 CodexReplayParser.openProcessIds）。
    */
   private isSafeToPark(record: LocalRecord, view: LocalCockpitSession, dir: string): boolean {
-    if (record.acceptedAt || record.handedOffAt || record.parkedAt) return false;
-    if (record.engine === 'agy') {
-      const agyState = this.agyState(dir);
-      if (!agyState?.ready || !(record.sessionId ?? agyState.sessionId)) return false;
-    } else if (record.engine === 'codex') {
-      const codexState = readCodexState(dir);
-      if (!codexState.threadId || codexBusy(new AttemptInbox(dir), codexState)) return false;
-      if (!this.hasNativeSessionRecord({ ...record, sessionId: record.sessionId ?? codexState.threadId })) return false;
-      // Codex 留在后台的命令（开发服务器一类）还在跑：休眠后进程不会被杀，但新会话拿不回它的句柄，模型再也看不到它的输出、也停不掉它
-      if (this.attemptReplayCache.get(dir)?.codexParser?.openProcessIds().some(pid => processAlive(pid))) return false;
-    } else {
-      if (!record.sessionId || !this.hasNativeSessionRecord(record)) return false;
-      if (view.rounds.some(round => round.steps.some(step => step.input?.run_in_background === true))) return false;
-    }
-    if (!['review', 'question', 'waiting', 'interrupted'].includes(view.state)) return false;
-    if (view.pendingInputs.length > 0) return false;
-    if (view.approvals.some(approval => approval.status === 'pending')) return false;
-    if (view.systemEvents?.some(event => event.status === 'running')) return false;
-    const lastRound = view.rounds.at(-1);
-    if (lastRound?.steps.some(step => step.status === 'running' && step.input?.IsDaemon !== true)) return false;
-    return true;
+    return this.parkBlockReason(record, view, dir) === undefined;
   }
 
   /** 关闭输入让 CLI 正常退出（超时再强停），记下休眠；会话 id 补进记录，唤醒时按它接回 */
@@ -1585,34 +2128,35 @@ export class LocalStageExecutor implements StageExecutor {
       parkedMessage: message,
     };
     delete parked.retireAfterTurn;
+    delete parked.retireReason;
     writeJson(join(dir, 'local.json'), parked);
     try { unlinkSync(join(dir, 'retire-request.json')); } catch { /* ignore */ }
     this.sessionCache.delete(stage.id);
+    this.resumeViewCache.delete(stage.id);
     const view = this.session(stage);
     return { output: view.rounds.at(-1)?.conclusion ?? '', needsAttention: message };
   }
 
-  /** 检查并执行 agy 的切号回收或三引擎的空闲休眠；返回 StageResult 表示已休眠退出，否则返回 undefined 与更新后的 lastActivityAt */
+  /** 检查并执行三引擎统一的回收请求（切号 / 版本升级 / LRU / 手动休眠）或空闲定时休眠 */
   private async maybeParkIdle(
     stage: StageTask,
     record: LocalRecord,
     inbox: AttemptInbox,
     lastActivityAt: number,
+    activeRun?: ActiveLocalRun,
   ): Promise<{ result?: StageResult; lastActivityAt: number }> {
-    const idleTimeoutMs = record.engine === 'agy'
-      ? this.options.agyIdleTimeoutMs ?? DEFAULT_AGY_IDLE_TIMEOUT_MS
-      : this.options.idleTimeoutMs ?? DEFAULT_IDLE_TIMEOUT_MS;
+    const idleTimeoutMs = this.idleTimeoutForEngine(record.engine);
     const idle = idleTimeoutMs > 0 && Date.now() - lastActivityAt >= idleTimeoutMs;
     const runKey = `${stage.id}:${stage.attempts}`;
-    const hasPendingRetire = record.engine === 'agy' || this.pendingRetireKeys.has(runKey);
-    // 跟随循环每 50～100ms 调一次：Claude / Codex 未收到切号回收且未到空闲时限时不读任何文件
+    const hasPendingRetire = Boolean(activeRun?.retireRequested) || this.pendingRetireKeys.has(runKey);
+    // 跟随循环每 50～100ms 调一次：既无待回收信号又未到空闲时限时零磁盘读
     if (!hasPendingRetire && !idle) return { lastActivityAt };
     const latestRecord = this.record(stage) ?? record;
     if (latestRecord.parkedAt || latestRecord.handedOffAt || latestRecord.acceptedAt) {
       return { lastActivityAt };
     }
     const dir = this.dir(stage);
-    const retireRequest = hasPendingRetire ? readJson<RetireRequestPayload>(join(dir, 'retire-request.json')) : undefined;
+    const retireRequest = activeRun?.retireRequested ?? (hasPendingRetire ? readJson<RetireRequestPayload>(join(dir, 'retire-request.json')) : undefined);
     if (retireRequest) {
       const view = this.session(stage);
       if (this.isSafeToPark(latestRecord, view, dir)) {
@@ -1621,9 +2165,10 @@ export class LocalStageExecutor implements StageExecutor {
           lastActivityAt,
         };
       }
-      if (!latestRecord.retireAfterTurn) {
-        writeJson(join(dir, 'local.json'), { ...latestRecord, retireAfterTurn: true });
+      if (!latestRecord.retireAfterTurn || latestRecord.retireReason !== retireRequest.reason) {
+        writeJson(join(dir, 'local.json'), { ...latestRecord, retireAfterTurn: true, retireReason: retireRequest.reason });
         this.sessionCache.delete(stage.id);
+        this.notifySessionChange(stage.id);
       }
       return { lastActivityAt };
     }
@@ -1724,7 +2269,28 @@ export class LocalStageExecutor implements StageExecutor {
       wakePending = finish;
     });
     signal.addEventListener('abort', wake, { once: true });
-    this.activeRuns.set(runKey, { stageId: stage.id, engine: record.engine, attempt: stage.attempts, dir: this.dir(stage), wake });
+    let resolveParked!: () => void;
+    const waitParked = new Promise<void>(resolve => { resolveParked = resolve; });
+    const existingRetire = readJson<RetireRequestPayload>(join(this.dir(stage), 'retire-request.json'));
+    const activeRun: ActiveLocalRun = {
+      stage,
+      workItemId: execution.workItem?.id ?? stage.workItemId,
+      stageId: stage.id,
+      attempt: stage.attempts,
+      engine: record.engine,
+      dir: this.dir(stage),
+      startedAtMs: Date.parse(record.startedAt) || Date.now(),
+      getLastActivityAt: () => lastActivityAt,
+      ...(record.cliVersion ? { cliVersion: record.cliVersion } : {}),
+      ...(record.cliBinaryPath ? { cliBinaryPath: record.cliBinaryPath } : {}),
+      wake,
+      ...(existingRetire ? { retireRequested: existingRetire } : {}),
+      waitParked,
+      resolveParked,
+    };
+    this.activeRuns.set(runKey, activeRun);
+    if (existingRetire) this.pendingRetireKeys.add(runKey);
+    this.ensureProcessGovernanceTimer();
     if (record.engine === 'agy') {
       if (record.authMode !== 'api-key' && record.authAccountKey && !record.accountId) {
         const resolveEnv = this.options.env ? { ...process.env, ...this.options.env } : process.env;
@@ -1742,6 +2308,8 @@ export class LocalStageExecutor implements StageExecutor {
           }
         }).catch(() => {});
       }
+    } else if (record.engine === 'codex' && record.cliVersion) {
+      this.reconcileCodexVersionDrift();
     }
     const agyDriver = record.engine === 'agy' ? new AgyDriver(inbox, this.dir(stage), {
       cwd: record.sessionCwd ?? record.worktree, permissionMode: coerceStoredPermissionMode(record.permissionMode) as AgyPermissionMode,
@@ -1813,6 +2381,7 @@ export class LocalStageExecutor implements StageExecutor {
       if (initialReplayDone) lastActivityAt = Date.now();
       let newline;
       let linesProcessed = 0;
+      let turnSettledInBatch = false;
       while ((newline = buffer.indexOf('\n')) >= 0) {
         const line = buffer.slice(0, newline); buffer = buffer.slice(newline + 1);
         processedOffset += Buffer.byteLength(`${line}\n`);
@@ -1942,6 +2511,16 @@ export class LocalStageExecutor implements StageExecutor {
             this.options.modelCatalog?.recordRuntimeAlert('claude-code', errText);
           }
         } else if (record.engine === 'codex') {
+          if (event.id !== undefined && !event.method && typeof event.result?.userAgent === 'string') {
+            const verMatch = /\/(\d+\.\d+\.\d+[^\s)]*)/.exec(event.result.userAgent);
+            if (verMatch?.[1] && activeRun.cliVersion !== verMatch[1]) {
+              activeRun.cliVersion = verMatch[1];
+              const latest = this.record(stage);
+              if (latest && latest.cliVersion !== verMatch[1]) {
+                writeJson(join(this.dir(stage), 'local.json'), { ...latest, cliVersion: verMatch[1] });
+              }
+            }
+          }
           if (event.method === 'turn/completed') {
             const turn = event.params?.turn as { status?: unknown; error?: { message?: unknown } } | undefined;
             if (turn?.status === 'completed') this.options.modelCatalog?.recordRuntimeHealthy('codex');
@@ -1980,6 +2559,7 @@ export class LocalStageExecutor implements StageExecutor {
             const agySessionId = this.agyState(this.dir(stage))?.sessionId;
             writeJson(join(this.dir(stage), 'local.json'), { ...latest, ...(agySessionId ? { sessionId: agySessionId } : {}), lastResultOffset: processedOffset, lastTurnEndedAt: new Date().toISOString() });
             lastActivityAt = Date.now();
+            turnSettledInBatch = true;
           }
         }
       }
@@ -2063,6 +2643,9 @@ export class LocalStageExecutor implements StageExecutor {
         }
       }
       this.notifySessionChange(stage.id);
+      if (turnSettledInBatch) {
+        void this.enforceHotProcessLru().catch(() => {});
+      }
     };
     try {
       for (;;) {
@@ -2105,7 +2688,7 @@ export class LocalStageExecutor implements StageExecutor {
             this.cleanupAgyHome(this.dir(stage));
             const stopped = this.record(stage) ?? record;
             const handedOff = { ...stopped, handoffTranscriptStep: this.transcriptStep(stopped), handedOffAt: new Date().toISOString(), handedOffBy: handoffRequest.actor, handoffMode: handoffRequest.mode };
-            delete handedOff.parkedAt; delete handedOff.parkedReason; delete handedOff.parkedMessage; delete handedOff.retireAfterTurn;
+            delete handedOff.parkedAt; delete handedOff.parkedReason; delete handedOff.parkedMessage; delete handedOff.retireAfterTurn; delete handedOff.retireReason;
             writeJson(join(this.dir(stage), 'local.json'), handedOff);
             return { output: view.rounds.at(-1)?.conclusion ?? '', needsAttention: '已交出到终端，可在原 worktree 接着这次会话' };
           }
@@ -2140,7 +2723,7 @@ export class LocalStageExecutor implements StageExecutor {
             this.cleanupAgyHome(this.dir(stage));
             const stopped = this.record(stage) ?? record;
             const switched: LocalRecord = { ...stopped, ...(stopped.agentId ?? stage.agentId ? { agentId: stopped.agentId ?? stage.agentId } : {}), switchedAt: new Date().toISOString() };
-            delete switched.parkedAt; delete switched.parkedReason; delete switched.parkedMessage; delete switched.retireAfterTurn;
+            delete switched.parkedAt; delete switched.parkedReason; delete switched.parkedMessage; delete switched.retireAfterTurn; delete switched.retireReason;
             writeJson(join(this.dir(stage), 'local.json'), switched);
             this.sessionCache.delete(stage.id);
             return { output: view.rounds.at(-1)?.conclusion ?? '', switchTo: switchRequest };
@@ -2176,7 +2759,7 @@ export class LocalStageExecutor implements StageExecutor {
             }
           }
         }
-        const idleCheck = await this.maybeParkIdle(stage, record, inbox, lastActivityAt);
+        const idleCheck = await this.maybeParkIdle(stage, record, inbox, lastActivityAt, activeRun);
         lastActivityAt = idleCheck.lastActivityAt;
         if (idleCheck.result) {
           const parked = this.record(stage);
@@ -2244,6 +2827,7 @@ export class LocalStageExecutor implements StageExecutor {
       signal.removeEventListener('abort', wake);
       this.activeRuns.delete(runKey);
       this.pendingRetireKeys.delete(runKey);
+      resolveParked();
     }
   }
 
@@ -2907,11 +3491,22 @@ export class LocalStageExecutor implements StageExecutor {
         }];
       }
     } else if (stage.status !== 'completed' && record?.engine === 'codex' && record.resumedFrom !== undefined && !pendingInputs.length
-      && !currentEntries.some(entry => entry.kind === 'prompt')) {
+      && !currentEntries.some(entry => entry.kind === 'prompt' || entry.method === 'thread/compact/start' || entry.method === 'review/start')) {
       // 接回来的 Codex（休眠唤醒或交接）：第一条输入要等 thread/resume 成功后才发，先存在 prompt.json；
-      // 还没发出时显示为未送达，接回失败时用户仍看得到这条消息，可以重发
+      // 还没发出时显示为未送达（维护命令如 /compact 显示系统事件），接回失败时用户仍看得到这条消息，可以重发
       const prompt = readCodexPrompt(record.controlDir);
-      if (prompt) {
+      if (prompt?.command?.name === 'compact') {
+        const running = stage.status === 'claimed' || stage.status === 'ready';
+        orderedSystemEvents.push({
+          id: `a${stage.attempts}-wakeup-cmd`,
+          seq: 0,
+          at: record.startedAt,
+          afterRound: rounds.length,
+          command: 'compact',
+          status: running ? 'running' : 'failed',
+          summary: running ? '正在唤醒会话并压缩上下文…' : '唤醒压缩上下文未完成',
+        });
+      } else if (prompt) {
         pendingInputs = [{
           seq: 0,
           text: prompt.label ?? prompt.text,
@@ -3001,7 +3596,10 @@ export class LocalStageExecutor implements StageExecutor {
             ...(record.parkedMessage ? { message: record.parkedMessage } : {}),
           },
         } : {}),
-        ...(stage.status === 'claimed' && record?.retireAfterTurn ? { retireAfterTurn: true } : {}),
+        ...(stage.status === 'claimed' && record?.retireAfterTurn ? {
+          retireAfterTurn: true,
+          ...(record.retireReason ? { retireReason: record.retireReason } : {}),
+        } : {}),
         ...(record?.accountId ? {
           account: {
             id: record.accountId,
@@ -3773,6 +4371,52 @@ export class LocalStageExecutor implements StageExecutor {
   }
 
   /**
+   * 为已休眠会话直接准备本会话交接或带摘要新开会话（无需先唤醒再停掉旧进程）：
+   * 校验 worktree 与权限后写 switch-request.json 并标 switchedAt，由调用方原子提交到数据库。
+   */
+  prepareParkedSwitch(stage: StageTask, request: SessionSwitch): { alreadySwitched: boolean; request: SessionSwitch } {
+    const record = this.record(stage);
+    if (!record) throw new Error('本机会话尚未创建，不能交接');
+    if (record.acceptedAt) throw new Error('会话已验收，不能再交接');
+    if (record.handedOffAt) throw new Error('会话在别处继续，请先接回来再交接');
+    if (!this.isParkedRecord(stage, record)) throw new Error('会话当前不处于休眠态');
+    const sameAgent = (record.agentId ?? stage.agentId) === request.agentId;
+    if (request.fresh && !sameAgent) throw new Error('带摘要新开会话只能由当前 Agent 接着做');
+    if (!request.fresh && sameAgent) throw new Error('请选择另一个 Agent');
+    const path = join(this.dir(stage), 'switch-request.json');
+    const existing = readJson<SessionSwitch>(path);
+    if (existing) {
+      if (existing.requestId !== request.requestId) throw new Error('已有另一条未完成的交接请求，请刷新后重试');
+      return { alreadySwitched: Boolean(record.switchedAt), request: existing };
+    }
+    if ((record.workspaceMode ?? 'worktree') === 'worktree' && record.worktreeState === 'unloaded' && !existsSync(record.worktree)) {
+      const check = this.worktrees.canRehydrate(record);
+      if (!check.available) throw new Error(check.reason ?? '工作区快照无法恢复，暂时不能交接');
+    } else {
+      this.assertWorktree(record, { purpose: 'switch' });
+    }
+    const enriched: SessionSwitch = {
+      ...request,
+      ...(record.agentId ?? stage.agentId ? { fromAgentId: record.agentId ?? stage.agentId } : {}),
+    };
+    writeJson(path, enriched);
+    const switched: LocalRecord = {
+      ...record,
+      ...(record.agentId ?? stage.agentId ? { agentId: record.agentId ?? stage.agentId } : {}),
+      switchedAt: new Date().toISOString(),
+    };
+    delete switched.parkedAt;
+    delete switched.parkedReason;
+    delete switched.parkedMessage;
+    delete switched.retireAfterTurn;
+    delete switched.retireReason;
+    writeJson(join(this.dir(stage), 'local.json'), switched);
+    this.sessionCache.delete(stage.id);
+    this.resumeViewCache.delete(stage.id);
+    return { alreadySwitched: false, request: enriched };
+  }
+
+  /**
    * 取消还没执行的本会话交接（S2）：跟随循环已经停进程（记了 switchedAt）后不能再取消。
    * @returns 是否取消了一条登记；本来就没有时为 false
    */
@@ -3891,7 +4535,7 @@ export class LocalStageExecutor implements StageExecutor {
       this.cleanupAgyHome(this.dir(stage));
       const stopped = this.record(stage) ?? record;
       const handedOff: LocalRecord = { ...stopped, handoffTranscriptStep: this.transcriptStep(stopped), handedOffAt: new Date().toISOString(), handedOffBy: actor, handoffMode: mode, handoffCommand: command };
-      delete handedOff.parkedAt; delete handedOff.parkedReason; delete handedOff.parkedMessage; delete handedOff.retireAfterTurn;
+      delete handedOff.parkedAt; delete handedOff.parkedReason; delete handedOff.parkedMessage; delete handedOff.retireAfterTurn; delete handedOff.retireReason;
       writeJson(join(this.dir(stage), 'local.json'), handedOff);
       this.sessionCache.delete(stage.id);
       return { accepted: true, pending: false, mode, command, worktree: record.worktree, sessionId: record.sessionId ?? sessionId };
@@ -4176,7 +4820,7 @@ export class LocalStageExecutor implements StageExecutor {
 
   private writeAcceptedRecord(stage: StageTask, record: LocalRecord): void {
     const next: LocalRecord = { ...record, acceptedAt: new Date().toISOString() };
-    delete next.parkedAt; delete next.parkedReason; delete next.parkedMessage; delete next.retireAfterTurn;
+    delete next.parkedAt; delete next.parkedReason; delete next.parkedMessage; delete next.retireAfterTurn; delete next.retireReason;
     writeJson(join(this.dir(stage), 'local.json'), next);
     this.sessionCache.delete(stage.id);
     this.resumeViewCache.delete(stage.id);
@@ -4226,7 +4870,7 @@ export class LocalStageExecutor implements StageExecutor {
     }, effective.dir);
   }
 
-  /** 为已休眠或可续接的 agy 会话排队唤醒命令（/compact 或 /plan） */
+  /** 为已休眠或可续接的三引擎会话排队唤醒原生命令（Codex: /compact /review；Claude: /compact /clear /context /cost /review；agy: /compact /plan） */
   queueWakeupCommand(stage: StageTask, rawName: string, rawArgs: string | undefined, actor: string): { isMaintenanceCommand: boolean; event?: SessionSystemEvent } {
     const effective = this.effectiveAttempt(stage);
     const record = effective?.record;
@@ -4234,23 +4878,58 @@ export class LocalStageExecutor implements StageExecutor {
     if (!resumableState || !record || !effective || record.handedOffAt || record.acceptedAt || record.switchedAt) {
       throw new Error('会话当前不可通过命令自动续接');
     }
-    if (record.engine !== 'agy') throw new Error(`当前引擎暂不支持休眠自动唤醒命令`);
     const name = rawName.trim().replace(/^\//, '').toLowerCase();
     const args = rawArgs?.trim() || undefined;
-    if (name !== 'compact' && name !== 'plan') throw new Error(`agy 暂不支持原生命令 /${name}`);
+    let isMaintenanceCommand = false;
+    let runningSummary = '';
+    if (record.engine === 'codex') {
+      if (name === 'compact') {
+        isMaintenanceCommand = true;
+        runningSummary = '正在唤醒会话并压缩上下文…';
+      } else if (name === 'review') {
+        isMaintenanceCommand = false;
+      } else {
+        throw new Error(`Codex 暂不支持原生命令 /${name}`);
+      }
+    } else if (record.engine === 'agy') {
+      if (name === 'compact') {
+        isMaintenanceCommand = true;
+        runningSummary = '正在唤醒会话并压缩上下文…';
+      } else if (name === 'plan') {
+        isMaintenanceCommand = false;
+      } else {
+        throw new Error(`agy 暂不支持原生命令 /${name}`);
+      }
+    } else {
+      // claude-code
+      if (name === 'compact' || name === 'clear' || name === 'context' || name === 'cost') {
+        isMaintenanceCommand = true;
+        runningSummary = name === 'compact' ? '正在唤醒会话并压缩上下文…'
+          : name === 'clear' ? '正在唤醒会话并清空上下文…'
+          : name === 'context' ? '正在唤醒会话并读取上下文占用…'
+          : '正在唤醒会话并读取费用统计…';
+      } else if (name === 'review') {
+        isMaintenanceCommand = false;
+      } else {
+        throw new Error(`Claude Code 暂不支持原生命令 /${name}`);
+      }
+    }
     const resume = this.resumeStateSync(stage);
     if (!resume.available) throw new Error(resume.reason ?? '休眠会话当前无法自动恢复');
     const cmdText = args ? `/${name} ${args}` : `/${name}`;
-    const isMaintenanceCommand = name === 'compact';
     const at = new Date().toISOString();
     const view = this.session(stage);
+    const promptText = isMaintenanceCommand || record.engine === 'claude-code' || record.engine === 'codex'
+      ? cmdText
+      : `${cmdText}\n\n${SESSION_STATUS_PROMPT}`;
     this.writePendingWakeupAtomic(stage, {
       kind: 'command',
       actor,
       at,
       label: cmdText,
-      promptText: isMaintenanceCommand ? cmdText : `${cmdText}\n\n${SESSION_STATUS_PROMPT}`,
+      promptText,
       commandName: name,
+      ...(args ? { commandArgs: args } : {}),
       isMaintenanceCommand,
     }, effective.dir);
     return {
@@ -4263,7 +4942,7 @@ export class LocalStageExecutor implements StageExecutor {
           afterRound: view.rounds.length,
           command: name,
           status: 'running',
-          summary: '正在唤醒会话并压缩上下文…',
+          summary: runningSummary,
         },
       } : {}),
     };
@@ -5298,7 +5977,7 @@ export class LocalStageExecutor implements StageExecutor {
       }
       if (record && (record.parkedAt || record.retireAfterTurn)) {
         const next: LocalRecord = { ...record };
-        delete next.parkedAt; delete next.parkedReason; delete next.parkedMessage; delete next.retireAfterTurn;
+        delete next.parkedAt; delete next.parkedReason; delete next.parkedMessage; delete next.retireAfterTurn; delete next.retireReason;
         writeJson(join(this.dir(stage), 'local.json'), next);
       }
       try { unlinkSync(join(this.dir(stage), 'pending-wakeup.json')); } catch { /* ignore */ }

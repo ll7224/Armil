@@ -34,13 +34,16 @@ async function until(predicate, timeoutMs = 10_000, label = 'condition') {
   throw new Error(`Timed out waiting for ${label}`);
 }
 
-test('default local config disables automatic agy idle hibernation (agyIdleTimeoutMs = 0)', () => {
+test('default local config enables unified process governance defaults across engines', () => {
   const cfg = parseTaskCenterConfig({
     executor: 'local',
     projects: [{ id: 'p', name: 'P', workspaceDir: '/tmp', baseRef: 'HEAD' }],
     agents: [{ id: 'agy', role: 'agy', engine: 'agy', provider: 'google', model: 'default', capabilities: ['develop'], maxConcurrency: 2 }],
   }, '/tmp');
-  assert.equal(cfg.local.agyIdleTimeoutMs, 0);
+  assert.equal(cfg.local.idleTimeoutMs, 30 * 60_000);
+  assert.equal(cfg.local.agyIdleTimeoutMs, undefined);
+  assert.equal(cfg.local.maxIdleHotProcesses, 3);
+  assert.equal(cfg.local.autoRetireOutdatedCodex, true);
 });
 
 test('Claude, Codex, and agy parsers extract outputTokens and model outputDurationMs accurately', () => {
