@@ -10,7 +10,7 @@ import type {
   CockpitEngineId,
   CockpitRotationStrategy,
 } from '../cockpit.js';
-import type { NativeOpener } from '../native-open.js';
+import { isLoopbackCoreUrl, type NativeOpener } from '../native-open.js';
 import { renderEnginesAccountsView, type EnginesViewModalState } from './engines-accounts.js';
 
 export interface EnginesAccountsControllerOptions {
@@ -48,7 +48,7 @@ export class EnginesAccountsController {
   private testResult?: { ok: boolean; message: string };
   private modal?: EnginesViewModalState;
   private loginPollTimer?: ReturnType<typeof setInterval>;
-  private openedAuthUrlFor?: string;
+  private autoOpenedLoginId?: string;
   private bound = false;
 
   constructor(private readonly options: EnginesAccountsControllerOptions) {}
@@ -508,6 +508,18 @@ export class EnginesAccountsController {
     this.render();
   }
 
+  /**
+   * 仅在连接远端核心时自动代开授权链接（每个登录会话最多一次）；
+   * 本机核心下未修改的原生 CLI（agy / codex / claude）自身已拉起系统浏览器，前端不再重复自动打开，
+   * 仍保留弹窗内的「在浏览器打开授权页」按钮供手动补开。
+   */
+  private maybeAutoOpenAuthUrl(loginId: string, authUrl?: string): void {
+    if (!authUrl || this.autoOpenedLoginId === loginId) return;
+    if (isLoopbackCoreUrl(this.options.client.baseUrl)) return;
+    this.autoOpenedLoginId = loginId;
+    void this.openBrowserUrl(authUrl);
+  }
+
   private async reloginAccount(accountId: string): Promise<void> {
     const cur = this.currentEngine();
     if (!cur) return;
@@ -518,11 +530,8 @@ export class EnginesAccountsController {
       const res = await this.options.client.startCockpitAccountLogin(cur.engine, { accountId });
       if (this.modal !== pending) { await this.options.client.cancelCockpitLogin(res.login.loginId); return; }
       this.modal = { kind: 'add-account', engine: cur.engine, tab: 'oauth', login: res.login };
-      this.openedAuthUrlFor = undefined;
-      if (res.login.authUrl) {
-        this.openedAuthUrlFor = res.login.authUrl;
-        void this.openBrowserUrl(res.login.authUrl);
-      }
+      this.autoOpenedLoginId = undefined;
+      this.maybeAutoOpenAuthUrl(res.login.loginId, res.login.authUrl);
       this.startLoginPoll(res.login.loginId);
     } catch (error) {
       this.modal = { kind: 'add-account', engine: cur.engine, tab: 'oauth', error: (error as Error).message };
@@ -545,11 +554,8 @@ export class EnginesAccountsController {
       if (this.modal !== pending) { await this.options.client.cancelCockpitLogin(res.login.loginId); return; }
       this.modal.busy = false;
       this.modal.login = res.login;
-      this.openedAuthUrlFor = undefined;
-      if (res.login.authUrl) {
-        this.openedAuthUrlFor = res.login.authUrl;
-        void this.openBrowserUrl(res.login.authUrl);
-      }
+      this.autoOpenedLoginId = undefined;
+      this.maybeAutoOpenAuthUrl(res.login.loginId, res.login.authUrl);
       this.startLoginPoll(res.login.loginId);
     } catch (error) {
       if (this.modal) {
@@ -576,10 +582,7 @@ export class EnginesAccountsController {
       const res = await this.options.client.getCockpitLogin(loginId);
       if (this.modal?.login?.loginId !== loginId) return;
       this.modal.login = res.login;
-      if (res.login.authUrl && this.openedAuthUrlFor !== res.login.authUrl) {
-        this.openedAuthUrlFor = res.login.authUrl;
-        void this.openBrowserUrl(res.login.authUrl);
-      }
+      this.maybeAutoOpenAuthUrl(loginId, res.login.authUrl);
       if (res.login.status === 'succeeded' || res.login.status === 'failed' || res.login.status === 'cancelled') {
         this.stopLoginPoll();
         if (res.login.status === 'succeeded') {

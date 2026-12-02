@@ -80,20 +80,25 @@ interface InternalLoginSession {
   timer?: ReturnType<typeof setTimeout>;
   mergedEnv: NodeJS.ProcessEnv;
   baseCommand: string[];
+  rawOutput: string;
 }
 
 const DEFAULT_LOGIN_TIMEOUT_MS = 5 * 60_000;
 const MAX_OUTPUT_CHARS = 16_000;
+const OSC_ESCAPE_RE = /\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)/g;
 const ANSI_ESCAPE_RE = /\x1b\[[0-9;?]*[ -/]*[@-~]/g;
-const AUTH_URL_RE = /https:\/\/(?:accounts\.google\.com|auth\.openai\.com|chatgpt\.com|claude\.ai|console\.anthropic\.com|platform\.claude\.com)[^\s"'<>)\]]+/i;
-const GENERIC_AUTH_URL_RE = /https?:\/\/[^\s"'<>)\]]+(?:oauth|auth|login|authorize|device)[^\s"'<>)\]]*/i;
+const AUTH_URL_RE = /https:\/\/(?:accounts\.google\.com|auth\.openai\.com|chatgpt\.com|claude\.ai|claude\.com|console\.anthropic\.com|platform\.claude\.com)[^\s"'<>)\]\x00-\x1f]+/i;
+const GENERIC_AUTH_URL_RE = /https?:\/\/[^\s"'<>)\]\x00-\x1f]+(?:oauth|auth|login|authorize|device)[^\s"'<>)\]\x00-\x1f]*/i;
 
 function sha256Prefix(input: string, len = 24): string {
   return createHash('sha256').update(input).digest('hex').slice(0, len);
 }
 
 function stripAnsi(raw: string): string {
-  return raw.replace(ANSI_ESCAPE_RE, '');
+  return raw
+    .replace(OSC_ESCAPE_RE, '')
+    .replace(ANSI_ESCAPE_RE, '')
+    .replace(/\x07/g, '');
 }
 
 function extractAuthUrl(text: string): string | undefined {
@@ -102,11 +107,9 @@ function extractAuthUrl(text: string): string | undefined {
   return direct?.replace(/[.,;]+$/, '');
 }
 
-function appendTail(current: string, chunk: string): string {
-  const safe = redactAlertSummary(stripAnsi(chunk).replace(/\r/g, '\n'));
-  if (!safe) return current;
-  const combined = current ? `${current}\n${safe}` : safe;
-  return combined.length > MAX_OUTPUT_CHARS ? combined.slice(-MAX_OUTPUT_CHARS) : combined;
+function formatOutputTail(raw: string): string {
+  const safe = redactAlertSummary(stripAnsi(raw).replace(/\r\n?/g, '\n')).trim();
+  return safe.length > MAX_OUTPUT_CHARS ? safe.slice(-MAX_OUTPUT_CHARS) : safe;
 }
 
 function baseBinaryForLogin(engine: SessionModelEngine, command: readonly string[]): { bin: string; prefixArgs: string[] } {
@@ -295,6 +298,7 @@ export class AccountAuthManager {
       accountDir: prepared.accountDir!,
       mergedEnv,
       baseCommand,
+      rawOutput: '',
     };
     this.sessions.set(loginId, internal);
 
@@ -313,12 +317,16 @@ export class AccountAuthManager {
     internal.child = child;
     const onChunk = (bytes: Buffer | string) => {
       const text = String(bytes);
-      const url = extractAuthUrl(text);
-      if (url && !view.authUrl) {
+      internal.rawOutput += text;
+      if (internal.rawOutput.length > MAX_OUTPUT_CHARS) {
+        internal.rawOutput = internal.rawOutput.slice(-MAX_OUTPUT_CHARS);
+      }
+      const url = extractAuthUrl(internal.rawOutput);
+      if (url && (!view.authUrl || (url.startsWith(view.authUrl) && url.length > view.authUrl.length))) {
         view.authUrl = url;
         if (view.status === 'pending') view.status = 'waiting_browser';
       }
-      view.outputTail = appendTail(view.outputTail, text);
+      view.outputTail = formatOutputTail(internal.rawOutput);
     };
     child.onData(onChunk);
 
