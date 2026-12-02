@@ -39,7 +39,7 @@ export const BUILTIN_COCKPIT_ENGINES: readonly SessionModelEngine[] = ['claude-c
 const BUILTIN_ENGINE_META: Record<SessionModelEngine, { agentId: string; displayName: string; defaultRole: string }> = {
   'claude-code': { agentId: 'local-claude', displayName: 'Claude Code', defaultRole: 'Claude' },
   codex: { agentId: 'local-codex', displayName: 'Codex', defaultRole: 'Codex' },
-  agy: { agentId: 'local-agy', displayName: 'agy', defaultRole: 'agy' },
+  agy: { agentId: 'local-agy', displayName: 'Antigravity', defaultRole: 'Antigravity' },
 };
 
 const ORDER_STEP = 10;
@@ -443,7 +443,7 @@ export class EngineAccountRegistry {
     return {
       engine,
       kind: row.kind as EngineKind,
-      displayName: row.display_name,
+      displayName: engine === 'agy' && row.display_name === 'agy' ? BUILTIN_ENGINE_META.agy.displayName : row.display_name,
       enabled: row.enabled === 1,
       ...(customCommand?.length ? { customCommand } : {}),
       ...(customEnv && Object.keys(customEnv).length ? { customEnv } : {}),

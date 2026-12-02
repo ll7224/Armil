@@ -10,7 +10,7 @@ export const ENGINE_PROVIDER: Record<CliEngine, ModelProvider> = { 'claude-code'
 /** 选定厂商后默认的 CLI 引擎 */
 export const PROVIDER_ENGINE: Record<ModelProvider, CliEngine> = { anthropic: 'claude-code', openai: 'codex', google: 'gemini-cli' };
 
-export const ENGINE_NAMES: Record<CliEngine, string> = { 'claude-code': 'Claude Code', codex: 'Codex', 'gemini-cli': 'Gemini CLI', agy: 'agy (ACP)' };
+export const ENGINE_NAMES: Record<CliEngine, string> = { 'claude-code': 'Claude Code', codex: 'Codex', 'gemini-cli': 'Gemini CLI', agy: 'Antigravity (ACP)' };
 
 export const PROVIDER_NAMES: Record<ModelProvider, string> = { anthropic: 'Anthropic', openai: 'OpenAI', google: 'Gemini' };
 

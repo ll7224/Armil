@@ -27,7 +27,7 @@ function makeProject(id, name, workspaceDir, extra = {}) {
 }
 
 function makeEngineFull(engine, overrides = {}) {
-  const displayName = engine === 'claude-code' ? 'Claude Code' : engine === 'codex' ? 'Codex' : 'agy';
+  const displayName = engine === 'claude-code' ? 'Claude Code' : engine === 'codex' ? 'Codex' : 'Antigravity';
   return {
     engine,
     kind: 'builtin',

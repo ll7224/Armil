@@ -1,4 +1,4 @@
-import { accountApiPaths, accountPreview, poolSummary, rotationNotice, sessionAccount } from './cockpit-account-contract.js';
+import { accountApiPaths, accountPreview, poolSummary, rotationNotice, sessionAccount, usageSummary } from './cockpit-account-contract.js';
 import { CoordinationActionInput, CoordinationConversationInput, CoordinationMessageInput } from './coordination-contract.js';
 /**
  * 管理 API 契约 (API Contract)
@@ -817,7 +817,7 @@ export const CockpitQuotaWindowSchema = z.object({
   resetsAt: z.string().optional(),
 });
 export const CockpitEngineStatusSchema = z.object({
-  activeAccountId:z.string().optional(), activeAccountName:z.string().optional(), enabled:z.boolean().optional(), installed:z.boolean().optional(), accountsPreview:z.array(accountPreview).optional(), poolSummary:poolSummary.optional(),
+  activeAccountId:z.string().optional(), activeAccountName:z.string().optional(), enabled:z.boolean().optional(), installed:z.boolean().optional(), accountsPreview:z.array(accountPreview).optional(), poolSummary:poolSummary.optional(), usageSummary:usageSummary.optional(),
   engine: z.enum(['claude-code', 'codex', 'agy']),
   version: z.string().optional(),
   routeKind: z.enum(['official', 'relay', 'api-key', 'unknown']),

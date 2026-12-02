@@ -46,6 +46,7 @@ import {
 import type { CliScanner } from './cli-scanner.js';
 import type { AccountAuthManager } from './account-auth.js';
 import type { AccountPoolSelector } from './account-pool.js';
+import { collectAccountUsageSummaries } from './account-usage.js';
 import type { RemoteStageExecutor } from './remote-executor.js';
 import type { ReleaseGateExecutor } from './release-gate.js';
 import { ReleaseReceiptInputSchema } from './api-contract.js';
@@ -143,6 +144,7 @@ export interface TaskCenterApiDeps {
     cliScanner?: CliScanner;
     authManager?: AccountAuthManager;
     accountPool?: AccountPoolSelector;
+    pricing?: readonly import('./config.js').ModelPrice[];
     dataDir?: string;
     worktreeDefaults?: Partial<WorktreePolicySettings>;
   };
@@ -883,6 +885,15 @@ export function createTaskCenterHandler(deps: TaskCenterApiDeps): RequestListene
           quotaState: 'unavailable' as const,
           modelCount: 0,
         }));
+      const usageDataDir = cockpit.dataDir ?? cockpit.executor.dataDir;
+      const usageByAccount = cockpit.engineAccounts && cockpit.cliScanner && usageDataDir
+        ? collectAccountUsageSummaries({
+          dataDir: usageDataDir,
+          accounts: configuredEngines.flatMap(eng => cockpit.engineAccounts!.listAccounts(eng)),
+          activeSessionsByAccount: cockpit.executor.countActiveSessionsByAccount?.(),
+          pricing: cockpit.pricing,
+        })
+        : undefined;
       const engines = baseEngines.map(status => {
         const withSkills = cockpit.skillCatalog
           ? { ...status, ...cockpit.skillCatalog.engineSkillCounts(status.engine, cockpitProject) }
@@ -892,6 +903,7 @@ export function createTaskCenterHandler(deps: TaskCenterApiDeps): RequestListene
             engineAccounts: cockpit.engineAccounts,
             cliScanner: cockpit.cliScanner,
             modelCatalog: cockpit.modelCatalog,
+            usageByAccount,
           })
           : withSkills;
       });
@@ -971,7 +983,7 @@ export function createTaskCenterHandler(deps: TaskCenterApiDeps): RequestListene
           const catalog = cockpit.modelCatalog?.catalogForAgent({ engine, model, models })
             ?? (isSessionModelEngine(engine) ? mergeAgentModelCatalog({ engine, agentModel: model, agentModels: models }) : undefined);
           return {
-            id, name: role, engine,
+            id, name: engine === 'agy' && role.trim().toLowerCase() === 'agy' ? 'Antigravity' : role, engine,
             permissionMode: normalizePermissionMode(engine, permissionMode ?? 'auto'),
             projectIds: [...cockpitAgentProjects(id)],
             ...(catalog ? { defaultModel: catalog.defaultModel, models: catalog.options, allowCustomModel: catalog.allowCustom } : {}),
@@ -1537,6 +1549,7 @@ export function createTaskCenterHandler(deps: TaskCenterApiDeps): RequestListene
         accountPool: deps.cockpit.accountPool,
         modelCatalog: deps.cockpit.modelCatalog,
         skillCatalog: deps.cockpit.skillCatalog,
+        pricing: deps.cockpit.pricing,
         defaultProject: () => cockpitProjectConfig(getCockpitDefaultProjectId()),
         readJsonBody: async incoming => {
           const chunks: Buffer[] = [];

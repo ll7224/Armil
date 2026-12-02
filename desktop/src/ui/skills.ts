@@ -37,7 +37,7 @@ const ENGINES: SkillEngine[] = ['claude-code', 'codex', 'agy'];
 const ENGINE_LABEL: Record<SkillEngine, string> = {
   'claude-code': 'Claude',
   codex: 'Codex',
-  agy: 'agy',
+  agy: 'Antigravity',
 };
 
 const SCOPE_LABEL: Record<SkillScope, string> = {
@@ -50,7 +50,7 @@ const SCOPE_LABEL: Record<SkillScope, string> = {
 export function toggleScopeNote(engine: SkillEngine): string {
   if (engine === 'codex') return '全局 CLI 生效（写入 ~/.codex/config.toml）';
   if (engine === 'claude-code') return '仅偃师会话生效（启动/续接传 --disallowedTools，不改 ~/.claude/settings.json）';
-  return '仅在偃师 / 菜单隐藏（agy 暂无单条原生禁用开关，模型仍可能自动发现）';
+  return '仅在偃师 / 菜单隐藏（Antigravity 暂无单条原生禁用开关，模型仍可能自动发现）';
 }
 
 function isSkillActive(skill: DiscoveredSkill): boolean {
@@ -135,7 +135,7 @@ function renderAllMatrixHtml(state: SkillsViewState, online: boolean): string {
       <span role="columnheader">技能</span>
       <span role="columnheader">Claude</span>
       <span role="columnheader">Codex</span>
-      <span role="columnheader">agy</span>
+      <span role="columnheader">Antigravity</span>
     </div>
     <div class="skills-table-body">${rows.map(row => {
       const selected = Object.values(row.byEngine).some(item => item?.id === state.selectedSkillId);
@@ -298,7 +298,7 @@ export function renderSkillsWorkspaceHtml(params: {
       <div class="skills-head-top">
         <div>
           <h1>技能管理</h1>
-          <p class="setup-note">统一盘点 Claude Code、Codex 与 agy 原生技能目录；绝不搬动原生文件。${latestProbe ? ` 最近扫描：${esc(since(latestProbe))}前` : ''}</p>
+          <p class="setup-note">统一盘点 Claude Code、Codex 与 Antigravity 原生技能目录；绝不搬动原生文件。${latestProbe ? ` 最近扫描：${esc(since(latestProbe))}前` : ''}</p>
         </div>
         <div class="skills-head-actions">
           ${projects.length > 1 ? `<label class="cockpit-ghost-select" title="预览项目级技能"><select data-skills-project aria-label="选择项目">${projects.map(p => `<option value="${esc(p.id)}"${p.id === (state.projectId ?? snap?.selectedProjectId) ? ' selected' : ''}>${esc(p.name)}</option>`).join('')}</select></label>` : projects[0] ? `<span class="cockpit-project-pill">${esc(projects[0].name)}</span>` : ''}
@@ -310,7 +310,7 @@ export function renderSkillsWorkspaceHtml(params: {
           ${tabButton('all', '全部聚合', totalUnique, snap?.diagnostics.length ?? 0)}
           ${tabButton('claude-code', 'Claude', snap?.engines['claude-code']?.counts.total ?? 0, snap?.engines['claude-code']?.counts.errors ?? 0)}
           ${tabButton('codex', 'Codex', snap?.engines.codex?.counts.total ?? 0, snap?.engines.codex?.counts.errors ?? 0)}
-          ${tabButton('agy', 'agy', snap?.engines.agy?.counts.total ?? 0, snap?.engines.agy?.counts.errors ?? 0)}
+          ${tabButton('agy', 'Antigravity', snap?.engines.agy?.counts.total ?? 0, snap?.engines.agy?.counts.errors ?? 0)}
         </div>
         <div class="skills-filters">
           <input type="search" class="skills-search" data-skills-search value="${esc(state.query)}" placeholder="搜索技能名、描述或路径…" aria-label="搜索技能">

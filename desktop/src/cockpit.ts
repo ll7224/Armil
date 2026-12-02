@@ -180,6 +180,25 @@ export interface CockpitAccountPreview {
   };
 }
 
+export interface CockpitAccountUsageBucket {
+  tokens: number;
+  inputTokens: number;
+  outputTokens: number;
+  cacheReadTokens: number;
+  cacheWriteTokens: number;
+  costUsd: number | null;
+  unpricedTokens?: number;
+  unmeterableCalls?: number;
+}
+
+export interface CockpitAccountUsageSummary {
+  window5h: CockpitAccountUsageBucket;
+  window7d: CockpitAccountUsageBucket;
+  total: CockpitAccountUsageBucket;
+  cacheHitRate?: number;
+  activeSessions: number;
+}
+
 export interface CockpitAccountView {
   id: string;
   engine: CockpitEngineId;
@@ -212,6 +231,7 @@ export interface CockpitAccountView {
   modelCount?: number;
   probedAt?: string;
   refreshing?: boolean;
+  usageSummary?: CockpitAccountUsageSummary;
   createdAt: string;
   updatedAt: string;
 }
@@ -235,6 +255,7 @@ export interface CockpitEngineFullView {
   candidates: Array<{ path: string; realPath: string; source: string; version?: string; wrapper?: string }>;
   installHint: { command: string; docsUrl: string; note: string };
   poolSummary: CockpitEnginePoolSummary;
+  failoverOrder?: string[];
   accounts: CockpitAccountView[];
   status?: CockpitEngineStatus;
 }
@@ -292,6 +313,7 @@ export interface CockpitEngineStatus {
   activeAccountName?: string;
   poolSummary?: CockpitEnginePoolSummary;
   accountsPreview?: CockpitAccountPreview[];
+  usageSummary?: CockpitAccountUsageSummary;
 }
 export interface SessionModelState {
   requested?: string;
@@ -905,7 +927,13 @@ export function coercePermissionMode(mode?: PermissionMode): UnifiedPermissionMo
 export function permissionModesForEngine(_engine: string): readonly UnifiedPermissionMode[] { return permissionModes; }
 export function defaultPermissionModeForEngine(_engine: string): UnifiedPermissionMode { return 'auto'; }
 export function permissionGroupForEngine(engine: string): 'claude' | 'agy' | 'codex' | undefined { return engine === 'claude-code' ? 'claude' : engine === 'agy' || engine === 'codex' ? engine : undefined; }
-export function engineLabel(engine: string): string { return engine === 'agy' ? 'agy' : engine === 'codex' ? 'Codex' : 'Claude'; }
+export function engineLabel(engine: string): string { return engine === 'agy' ? 'Antigravity' : engine === 'codex' ? 'Codex' : 'Claude'; }
+export function agentDisplayName(agent: { name?: string; engine?: string } | undefined, fallbackEngine = 'claude-code'): string {
+  const name = agent?.name?.trim();
+  if (!name) return engineLabel(agent?.engine ?? fallbackEngine);
+  if (agent?.engine === 'agy' && name.toLowerCase() === 'agy') return 'Antigravity';
+  return name;
+}
 
 export function formatQuotaReset(resetsAt?: string, nowMs = Date.now()): string {
   if (!resetsAt) return '';
