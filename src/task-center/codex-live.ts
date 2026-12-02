@@ -306,8 +306,13 @@ export function readCodexState(controlDir: string): CodexState {
   try { return JSON.parse(readFileSync(join(controlDir, STATE_FILE), 'utf8')) as CodexState; } catch { return { settledStartSeq: 0 }; }
 }
 
+export interface CodexWakeupCommand {
+  name: 'compact' | 'review';
+  args?: string;
+}
+
 /**
- * 记下拿到线程后第一条要发的输入（只给当前用户）：开会话时是任务提示词，休眠唤醒时是用户在休眠期间发的那条消息。
+ * 记下拿到线程后第一条要发的输入（只给当前用户）：开会话时是任务提示词，休眠唤醒时是用户在休眠期间发的那条消息或原生命令。
  * @param actor 这条输入记在谁名下；缺省 core（任务提示词）
  */
 export function saveCodexPrompt(
@@ -317,6 +322,7 @@ export function saveCodexPrompt(
   attachments: readonly DeliveredAttachment[] = [],
   skills: readonly CodexSkillInput[] = [],
   actor?: string,
+  command?: CodexWakeupCommand,
 ): void {
   writeFileSync(join(controlDir, PROMPT_FILE), JSON.stringify({
     text,
@@ -324,16 +330,37 @@ export function saveCodexPrompt(
     ...(actor ? { actor } : {}),
     ...(attachments.length ? { attachments } : {}),
     ...(skills.length ? { skills } : {}),
+    ...(command ? { command } : {}),
   }), { mode: 0o600 });
 }
 
 /** 拿到线程后要发的第一条输入（saveCodexPrompt 记下的）；没有或读不出时 undefined */
-export function readCodexPrompt(controlDir: string): { text: string; label?: string; actor?: string; attachments?: DeliveredAttachment[] } | undefined {
+export function readCodexPrompt(controlDir: string): {
+  text: string;
+  label?: string;
+  actor?: string;
+  attachments?: DeliveredAttachment[];
+  command?: CodexWakeupCommand;
+} | undefined {
   try {
-    const prompt = JSON.parse(readFileSync(join(controlDir, PROMPT_FILE), 'utf8')) as { text?: unknown; label?: unknown; actor?: unknown; attachments?: DeliveredAttachment[] };
+    const prompt = JSON.parse(readFileSync(join(controlDir, PROMPT_FILE), 'utf8')) as {
+      text?: unknown;
+      label?: unknown;
+      actor?: unknown;
+      attachments?: DeliveredAttachment[];
+      command?: CodexWakeupCommand;
+    };
+    const command = prompt.command && (prompt.command.name === 'compact' || prompt.command.name === 'review')
+      ? { name: prompt.command.name, ...(typeof prompt.command.args === 'string' ? { args: prompt.command.args } : {}) }
+      : undefined;
     return typeof prompt.text === 'string'
-      ? { text: prompt.text, ...(typeof prompt.label === 'string' ? { label: prompt.label } : {}), ...(typeof prompt.actor === 'string' ? { actor: prompt.actor } : {}),
-          ...(Array.isArray(prompt.attachments) ? { attachments: prompt.attachments } : {}) }
+      ? {
+          text: prompt.text,
+          ...(typeof prompt.label === 'string' ? { label: prompt.label } : {}),
+          ...(typeof prompt.actor === 'string' ? { actor: prompt.actor } : {}),
+          ...(Array.isArray(prompt.attachments) ? { attachments: prompt.attachments } : {}),
+          ...(command ? { command } : {}),
+        }
       : undefined;
   } catch { return undefined; }
 }
@@ -570,11 +597,43 @@ export class CodexDriver {
     if (entry.method === 'turn/steer' && message.error) this.retry(entry);
   }
 
-  /** 任务提示词作为第一轮；已经发过（重放日志）或没有提示词（接着会话）时不发 */
+  /** 任务提示词或休眠唤醒命令作为第一条请求；已经发过（重放日志）或没有提示词（普通接着会话）时不发 */
   private sendPrompt(threadId: string): void {
-    if (this.inbox.entries().some(entry => entry.kind === 'prompt') || this.inbox.closed()) return;
-    let prompt: { text: string; label?: string; actor?: string; attachments?: DeliveredAttachment[]; skills?: CodexSkillInput[] };
+    const existing = this.inbox.entries();
+    if (existing.some(entry => entry.kind === 'prompt' || entry.method === 'thread/compact/start' || entry.method === 'review/start') || this.inbox.closed()) return;
+    let prompt: {
+      text: string;
+      label?: string;
+      actor?: string;
+      attachments?: DeliveredAttachment[];
+      skills?: CodexSkillInput[];
+      command?: CodexWakeupCommand;
+    };
     try { prompt = JSON.parse(readFileSync(join(this.controlDir, PROMPT_FILE), 'utf8')) as typeof prompt; } catch { return; }
+    if (prompt.command?.name === 'compact') {
+      this.inbox.send(seq => codexRequestLine(seq, 'thread/compact/start', { threadId }), {
+        actor: prompt.actor ?? 'admin',
+        kind: 'command',
+        commandName: 'compact',
+        text: '/compact',
+        method: 'thread/compact/start',
+      });
+      return;
+    }
+    if (prompt.command?.name === 'review') {
+      const target = parseCodexReviewTarget(prompt.command.args);
+      const label = prompt.command.args?.trim() ? `/review ${prompt.command.args.trim()}` : '/review';
+      this.inbox.send(seq => codexRequestLine(seq, 'review/start', {
+        threadId,
+        target,
+        delivery: 'inline',
+      }), {
+        actor: prompt.actor ?? 'admin',
+        text: label,
+        method: 'review/start',
+      });
+      return;
+    }
     const sandboxPolicy = this.options.sandboxPolicy?.();
     const turnModel = resolveTurnModel(this.options.model?.(), this.state);
     const turnEffort = resolveTurnEffort(this.options.effort?.());

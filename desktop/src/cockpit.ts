@@ -311,6 +311,72 @@ export interface CockpitProjectRemoveResponse {
   unloadedWorktrees?: number;
   projects?: CockpitProject[];
 }
+export type LocalParkReason = 'idle' | 'account_changed' | 'manual' | 'lru' | 'version_changed';
+
+export interface ProcessPolicySettings {
+  idleTimeoutMs: number;
+  maxIdleHotProcesses: number;
+  autoRetireOutdatedCodex: boolean;
+}
+
+export interface ProcessPolicyUpdateResponse extends ProcessPolicySettings {
+  evicted: string[];
+  retiredOutdated: number;
+}
+
+export interface ProcessInventoryItem {
+  workItemId: string;
+  stageId: string;
+  attempt: number;
+  title: string;
+  projectId: string;
+  projectName: string;
+  agentId?: string;
+  engine: string;
+  kind: 'managed' | 'elsewhere';
+  state: 'running' | 'idle' | 'retiring' | 'elsewhere';
+  relayPid?: number;
+  cliPid?: number;
+  cliVersion?: string;
+  latestVersion?: string;
+  outdated?: boolean;
+  startedAt?: string;
+  lastActivityAt?: string;
+  idleMs?: number;
+  canPark: boolean;
+  parkBlockReason?: string;
+  retireAfterTurn?: boolean;
+  retireReason?: LocalParkReason;
+}
+
+export interface ProcessInventorySummary {
+  totalLive: number;
+  running: number;
+  idle: number;
+  outdated: number;
+  elsewhere: number;
+  hibernated: number;
+  byEngine: { codex: number; 'claude-code': number; agy: number };
+}
+
+export interface ProcessInventoryResponse {
+  settings: ProcessPolicySettings;
+  summary: ProcessInventorySummary;
+  items: ProcessInventoryItem[];
+}
+
+export interface SessionParkResult {
+  parked: boolean;
+  pending: boolean;
+  alreadyParked?: boolean;
+  reason?: string;
+}
+
+export interface ParkIdleProcessesResult {
+  parked: Array<{ workItemId: string; stageId: string; title: string; engine: string }>;
+  skipped: Array<{ workItemId: string; stageId: string; title: string; engine: string; reason: string }>;
+}
+
 export interface Session {
   stageId: string; attempt: number; state: SessionState; rounds: SessionRound[]; systemEvents?: SessionSystemEvent[]; pendingInputs: SessionInput[];
   sessionId?: string; worktree?: string; branch?: string; workspace?: SessionWorkspace; waitingSince?: string; lastActivityAt?: string; permissionMode: PermissionMode; canAccept: boolean; approvals: StageApproval[];
@@ -323,8 +389,9 @@ export interface Session {
   changes?: { files: number; additions: number; deletions: number };
   resume?: { available: boolean; reason?: string };
   restart?: { available: boolean; reason?: string; kind?: 'start' | 'switch' };
-  hibernated?: { at: string; reason: 'idle' | 'account_changed' | 'manual'; message?: string };
+  hibernated?: { at: string; reason: LocalParkReason; message?: string };
   retireAfterTurn?: boolean;
+  retireReason?: LocalParkReason;
   /** 已登记、等这一轮结束后执行的本会话交接；blocked 为这一轮已结束、但 worktree 状态不允许交接（如 rebase 做到一半）的原因，处理好后核心自动交接 */
   pendingSwitch?: { requestId: string; agentId: string; fromAgentId?: string; note?: string; requestedAt: string; blocked?: string; fresh?: boolean };
 }
@@ -928,13 +995,14 @@ export function resolveDefaultWorkspaceMode(project: CockpitProject | undefined,
 export type SessionStatusDot = 'running' | 'done' | 'error' | 'elsewhere' | null;
 export function sessionStatusDot(item: CockpitItem): SessionStatusDot {
   if (isArchivedSession(item)) return null;
+  const hibernatedResumable = Boolean(item.session.hibernated && item.session.resume?.available);
   const lastRound = item.session.rounds?.at(-1);
   if (
     item.stage.status === 'failed'
     || Boolean(item.stage.error)
-    || item.session.state === 'interrupted'
+    || (item.session.state === 'interrupted' && !hibernatedResumable)
     || Boolean(item.session.model?.error || item.session.effort?.error)
-    || (lastRound?.state === 'interrupted' && item.session.state !== 'running')
+    || (lastRound?.state === 'interrupted' && item.session.state !== 'running' && !hibernatedResumable)
   ) {
     return 'error';
   }
@@ -1078,6 +1146,7 @@ export function sessionLabel(item: CockpitItem): string {
   const approval = item.session.approvals.find(request => request.status === 'pending');
   if (approval) return approval.questions?.length ? '问你' : `想用 ${approval.tool}`;
   if (item.stage.status === 'ready') return '正在准备';
+  if (item.session.hibernated && item.session.resume?.available && item.session.state === 'interrupted') return '已休眠';
   return { running: '运行中', question: '问你', review: '待验收', waiting: '这一轮结束，等你', interrupted: '已中断', elsewhere: '在别处继续', accepted: '已验收' }[item.session.state];
 }
 export function sessionGroups(items: CockpitItem[]): Array<{ key: 'waiting' | 'running' | 'elsewhere' | 'ended'; title: string; items: CockpitItem[] }> {
@@ -1101,6 +1170,18 @@ export function sessionDuration(ms: number): string {
   if (seconds < 60) return `${seconds}s`;
   const minutes = Math.floor(seconds / 60);
   return `${minutes}m ${seconds % 60}s`;
+}
+
+export function formatIdleDuration(ms: number | undefined): string {
+  if (ms === undefined || !Number.isFinite(ms) || ms < 60_000) return '刚刚';
+  const mins = Math.floor(ms / 60_000);
+  if (mins < 60) return `${mins}m`;
+  const hours = Math.floor(mins / 60);
+  const remMins = mins % 60;
+  if (hours < 24) return remMins ? `${hours}h ${remMins}m` : `${hours}h`;
+  const days = Math.floor(hours / 24);
+  const remHours = hours % 24;
+  return remHours ? `${days}天 ${remHours}h` : `${days}天`;
 }
 /** 运行中会话连续无新输出达到该阈值后，展示静默提示（90 秒）。 */
 export const RUNNING_SILENCE_HINT_MS = 90_000;

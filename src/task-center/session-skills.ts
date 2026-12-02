@@ -1273,7 +1273,29 @@ export function annotateShadowing(skills: DiscoveredSkill[]): DiscoveredSkill[] 
   return skills;
 }
 
-/** 通用 JSON-line 子进程探测/写回执行器，统一缓冲、超时与进程清理逻辑 */
+const activeSkillProbeChildren = new Set<ReturnType<typeof spawn>>();
+
+function killSkillProbeChild(child: ReturnType<typeof spawn>): void {
+  activeSkillProbeChildren.delete(child);
+  try { child.stdin?.end(); } catch {}
+  try { child.stdout?.destroy(); } catch {}
+  const signalTree = (sig: NodeJS.Signals) => {
+    if (child.pid && process.platform !== 'win32') {
+      try { process.kill(-child.pid, sig); return; } catch { /* fallback */ }
+    }
+    try { child.kill(sig); } catch {}
+  };
+  signalTree('SIGTERM');
+  if (child.exitCode === null && child.signalCode === null) {
+    const force = setTimeout(() => {
+      if (child.exitCode === null && child.signalCode === null) signalTree('SIGKILL');
+    }, 1_500);
+    force.unref?.();
+  }
+  try { child.unref(); } catch {}
+}
+
+/** 通用 JSON-line 子进程探测/写回执行器，统一缓冲、超时与进程组清理逻辑 */
 function runJsonLineSubprocess<T>(params: {
   bin: string;
   args: string[];
@@ -1292,18 +1314,7 @@ function runJsonLineSubprocess<T>(params: {
       if (settled) return;
       settled = true;
       clearTimeout(timer);
-      try { child.stdin?.end(); } catch {}
-      try { child.stdout?.destroy(); } catch {}
-      try { child.kill('SIGTERM'); } catch {}
-      if (child.exitCode === null && child.signalCode === null) {
-        const force = setTimeout(() => {
-          if (child.exitCode === null && child.signalCode === null) {
-            try { child.kill('SIGKILL'); } catch {}
-          }
-        }, 1_500);
-        force.unref?.();
-      }
-      try { child.unref(); } catch {}
+      killSkillProbeChild(child);
       if (err) reject(err);
       else resolvePromise(result as T);
     };
@@ -1312,8 +1323,14 @@ function runJsonLineSubprocess<T>(params: {
       child = spawn(params.bin, params.args, {
         ...(params.cwd && existsSync(params.cwd) ? { cwd: params.cwd } : {}),
         env: params.env,
+        detached: process.platform !== 'win32',
         stdio: ['pipe', 'pipe', 'ignore'],
       });
+      activeSkillProbeChildren.add(child);
+      const untrack = () => { activeSkillProbeChildren.delete(child); };
+      child.once('close', untrack);
+      child.once('exit', untrack);
+      child.once('error', untrack);
     } catch (err) {
       reject(err as Error);
       return;
@@ -1692,6 +1709,7 @@ export class LocalSkillCatalog {
     if (this.watchTimer) { clearInterval(this.watchTimer); this.watchTimer = undefined; }
     for (const timer of this.debounceTimers.values()) clearTimeout(timer);
     this.debounceTimers.clear();
+    for (const child of [...activeSkillProbeChildren]) killSkillProbeChild(child);
   }
 
   async warm(engines: readonly SkillEngine[], projectDir?: string): Promise<void> {

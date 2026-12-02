@@ -289,6 +289,21 @@ export class CoreClient {
   cleanupCockpitWorktrees(targets: import('./cockpit.js').WorktreeCleanupTarget[], forceDirty = false): Promise<import('./cockpit.js').WorktreeCleanupResult> {
     return this.request('/api/v1/cockpit/worktrees/cleanup', { method: 'POST', body: JSON.stringify({ targets, forceDirty }) });
   }
+  cockpitProcesses(): Promise<import('./cockpit.js').ProcessInventoryResponse> {
+    return this.request('/api/v1/cockpit/processes');
+  }
+  updateProcessSettings(patch: Partial<import('./cockpit.js').ProcessPolicySettings>): Promise<import('./cockpit.js').ProcessPolicyUpdateResponse> {
+    return this.request('/api/v1/cockpit/processes/settings', { method: 'PATCH', body: JSON.stringify(patch) });
+  }
+  parkIdleProcesses(): Promise<import('./cockpit.js').ParkIdleProcessesResult> {
+    return this.request('/api/v1/cockpit/processes/park-idle', { method: 'POST', body: '{}' });
+  }
+  parkSession(workItemId: string, options?: { deferIfBusy?: boolean }): Promise<import('./cockpit.js').SessionParkResult> {
+    return this.request(`/api/v1/cockpit/sessions/${encodeURIComponent(workItemId)}/park`, {
+      method: 'POST',
+      body: JSON.stringify(options?.deferIfBusy ? { deferIfBusy: true } : {}),
+    });
+  }
   /** 把本机文件夹加为驾驶舱项目（可一次多个；核心 realpath 去重，曾移除的同路径无损恢复），免重启核心 */
   addCockpitProjects(paths: string[]): Promise<import('./cockpit.js').CockpitProjectsAddResponse> {
     return this.request('/api/v1/cockpit/projects', { method: 'POST', body: JSON.stringify({ paths }) });

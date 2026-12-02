@@ -13,6 +13,13 @@ import { managedGitlabTokenEnv, managedKeyEnv, mergeSetupOverlay, readSetupOverl
 import { COCKPIT_PERMISSION_MODES, normalizePermissionMode, permissionModesForEngine } from './permission.js';
 import { SESSION_MODEL_PATTERN } from './session-model.js';
 import { resolveDefaultCodexCommand } from './codex-bin.js';
+import {
+  DEFAULT_AUTO_RETIRE_OUTDATED_CODEX,
+  DEFAULT_MAX_IDLE_HOT_PROCESSES,
+  DEFAULT_PROCESS_IDLE_TIMEOUT_MS,
+  MAX_IDLE_HOT_PROCESSES_LIMIT,
+  MAX_PROCESS_IDLE_TIMEOUT_MS,
+} from './local-processes.js';
 
 /** 模型厂商标识：决定代理使用哪种协议（Anthropic Messages / OpenAI Responses / Gemini generateContent）转发与计量 */
 export const MODEL_PROVIDERS = ['anthropic', 'openai', 'google'] as const;
@@ -453,13 +460,18 @@ const TaskCenterConfigSchema = z.object({
     codexCommand: z.array(z.string().min(1)).min(1).default(defaultCodexCommand),
     /** agy ACP 的本机启动命令；有 Magpie 时可以显式配置为其包装命令。 */
     agyCommand: z.array(z.string().min(1)).min(1).default(defaultAgyCommand),
-    /** agy ACP 空闲休眠超时（毫秒）：默认 0（不主动空闲挂起，保持对话持续可用直至用户归档或验收）；显式配置 > 0 时按需启用。 */
-    agyIdleTimeoutMs: z.number().int().min(0).default(0),
+    /** agy ACP 空闲休眠超时覆盖（毫秒）：未指定时统一沿用 local.idleTimeoutMs；显式指定时可单独覆盖。 */
+    agyIdleTimeoutMs: z.number().int().min(0).max(MAX_PROCESS_IDLE_TIMEOUT_MS).optional(),
     /**
-     * Claude Code / Codex 空闲休眠超时（毫秒）：与 agy 一致默认 0（不主动空闲挂起）；显式配置 > 0 时空闲到时停掉常驻进程，
-     * 下次发消息按原生会话 id（--resume / thread/resume）无感唤醒。用过后台 Bash 的 Claude 会话、还有后台命令在跑的 Codex 会话不休眠。
+     * 三引擎统一空闲休眠超时（毫秒）：默认 30 分钟；空闲到时优雅停掉常驻 CLI 进程，
+     * 下次发消息按原生会话 id（--resume / thread/resume / session/load）无感唤醒。设为 0 关闭定时休眠。
+     * 运行中、待审批、用过后台 Bash 的 Claude 会话与还有后台命令在跑的 Codex 会话严格不休眠。
      */
-    idleTimeoutMs: z.number().int().min(0).default(0),
+    idleTimeoutMs: z.number().int().min(0).max(MAX_PROCESS_IDLE_TIMEOUT_MS).default(DEFAULT_PROCESS_IDLE_TIMEOUT_MS),
+    /** 全局空闲热进程保留上限（三引擎合并计数，超出时按 LRU 优雅休眠最久未活跃的空闲会话）；默认 3，0 表示不限。 */
+    maxIdleHotProcesses: z.number().int().min(0).max(MAX_IDLE_HOT_PROCESSES_LIMIT).default(DEFAULT_MAX_IDLE_HOT_PROCESSES),
+    /** 检测到本机 Codex 二进制版本升级后，自动回收旧版常驻 app-server 进程（空闲立即休眠，运行中本轮结束后回收）；默认开启。 */
+    autoRetireOutdatedCodex: z.boolean().default(DEFAULT_AUTO_RETIRE_OUTDATED_CODEX),
     /**
      * 交接摘要方式 B（NX-05，预留）：本会话交接与带摘要新开会话时先用轻量模型提炼对话，超时或失败回退方式 A（规则提纯）。
      * 默认关闭；目前核心还没有接入具体的摘要实现，打开也按方式 A。

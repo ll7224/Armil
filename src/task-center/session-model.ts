@@ -6,7 +6,7 @@ import { spawn } from 'node:child_process';
 import { existsSync, mkdirSync, readFileSync, renameSync, statSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { dirname, join } from 'node:path';
-import { resolveCodexCommand } from './codex-bin.js';
+import { readCodexBinaryVersion, resolveCodexBinary, resolveCodexCommand } from './codex-bin.js';
 import {
   activeAgyProbeHomeNames,
   cleanupOrphanAgyProbeHomes,
@@ -925,14 +925,32 @@ function deriveCodexRoute(params: {
   };
 }
 
+const activeModelProbeChildren = new Set<ReturnType<typeof spawn>>();
+
+function trackProbeChild(child: ReturnType<typeof spawn>): void {
+  activeModelProbeChildren.add(child);
+  const remove = () => { activeModelProbeChildren.delete(child); };
+  child.once('close', remove);
+  child.once('exit', remove);
+  child.once('error', remove);
+}
+
+function killProbeProcessTree(child: ReturnType<typeof spawn>, signal: NodeJS.Signals): void {
+  if (child.pid && process.platform !== 'win32') {
+    try { process.kill(-child.pid, signal); return; } catch { /* fall through to direct kill */ }
+  }
+  try { child.kill(signal); } catch {}
+}
+
 function cleanupProbeChild(child: ReturnType<typeof spawn>): void {
+  activeModelProbeChildren.delete(child);
   try { child.stdin?.end(); } catch {}
   try { child.stdout?.destroy(); } catch {}
-  try { child.kill('SIGTERM'); } catch {}
+  killProbeProcessTree(child, 'SIGTERM');
   if (child.exitCode === null && child.signalCode === null) {
     const force = setTimeout(() => {
       if (child.exitCode === null && child.signalCode === null) {
-        try { child.kill('SIGKILL'); } catch {}
+        killProbeProcessTree(child, 'SIGKILL');
       }
     }, 1_500);
     force.unref?.();
@@ -961,7 +979,8 @@ async function probeClaudeInitialize(command: string[], env: NodeJS.ProcessEnv, 
       child = spawn(bin, [
         ...baseArgs, '-p', '--input-format', 'stream-json', '--output-format', 'stream-json', '--verbose',
         '--strict-mcp-config', '--mcp-config', '{"mcpServers":{}}',
-      ], { env: childEnv, stdio: ['pipe', 'pipe', 'ignore'] });
+      ], { env: childEnv, detached: process.platform !== 'win32', stdio: ['pipe', 'pipe', 'ignore'] });
+      trackProbeChild(child);
     } catch { resolve(undefined); return; }
     child.stdin?.on('error', () => {});
     const timer = setTimeout(() => finish(undefined), timeoutMs);
@@ -1066,7 +1085,8 @@ async function probeCodexStatusAndModels(command: string[], env: NodeJS.ProcessE
 
     let child: ReturnType<typeof spawn>;
     try {
-      child = spawn(bin, baseArgs, { env: childEnv, stdio: ['pipe', 'pipe', 'ignore'] });
+      child = spawn(bin, baseArgs, { env: childEnv, detached: process.platform !== 'win32', stdio: ['pipe', 'pipe', 'ignore'] });
+      trackProbeChild(child);
     } catch { resolve(undefined); return; }
     child.stdin?.on('error', () => {});
     const timer = setTimeout(() => finish(buildEntry()), timeoutMs);
@@ -1142,7 +1162,8 @@ async function probeAgyModelsCli(command: string[], env: NodeJS.ProcessEnv, time
     };
     let child: ReturnType<typeof spawn>;
     try {
-      child = spawn(base.bin, [...base.prefixArgs, 'models'], { env: agyProbeChildEnv(env), stdio: ['ignore', 'pipe', 'ignore'] });
+      child = spawn(base.bin, [...base.prefixArgs, 'models'], { env: agyProbeChildEnv(env), detached: process.platform !== 'win32', stdio: ['ignore', 'pipe', 'ignore'] });
+      trackProbeChild(child);
     } catch { resolve(undefined); return; }
     const timer = setTimeout(() => finish(undefined), timeoutMs);
     timer.unref?.();
@@ -1180,7 +1201,8 @@ async function probeAgyAcpAuth(
     };
     let child: ReturnType<typeof spawn>;
     try {
-      child = spawn(bin, args, { env: agyProbeChildEnv(env), stdio: ['pipe', 'pipe', 'ignore'] });
+      child = spawn(bin, args, { env: agyProbeChildEnv(env), detached: process.platform !== 'win32', stdio: ['pipe', 'pipe', 'ignore'] });
+      trackProbeChild(child);
     } catch { resolve(undefined); return; }
     child.stdin?.on('error', () => {});
     const timer = setTimeout(() => finish(version ? { version } : undefined), timeoutMs);
@@ -1243,8 +1265,10 @@ async function probeAgyPrintCommand(
     try {
       child = spawn(base.bin, [...base.prefixArgs, '-p', slashCmd, '--output-format', 'json'], {
         env: agyProbeChildEnv(env),
+        detached: process.platform !== 'win32',
         stdio: ['ignore', 'pipe', 'pipe'],
       });
+      trackProbeChild(child);
     } catch { resolve(undefined); return; }
     const timer = setTimeout(() => finish(undefined), timeoutMs);
     timer.unref?.();
@@ -1425,6 +1449,15 @@ export interface LocalModelCatalogOptions {
   agyCredentialIsolation?: boolean;
   /** 检测到 agy 激活账号变化时的即时回调（不经过防抖，用于立刻回收旧账号常驻进程） */
   onAgyAccountChanged?: (event: AgyAccountChangeEvent) => void | Promise<void>;
+  /** 检测到本机 Codex 二进制版本变化时的回调（用于回收旧版常驻 codex app-server 进程） */
+  onCodexVersionChanged?: (event: CodexVersionChangeEvent) => void | Promise<void>;
+}
+
+export interface CodexVersionChangeEvent {
+  previousVersion?: string;
+  nextVersion: string;
+  binaryPath?: string;
+  at: string;
 }
 
 /** 本机模型目录与引擎状态缓存：<dataDir>/local-model-catalog.json，同步供读接口消费、异步探测、文件变更监听与运行时回写。 */
@@ -1441,6 +1474,8 @@ export class LocalModelCatalog {
   private agyAccountLabel?: string;
   private agyAuthCheckInflight?: Promise<boolean>;
   private agyAccountChangeHandler?: (event: AgyAccountChangeEvent) => void | Promise<void>;
+  private codexVersionChangeHandler?: (event: CodexVersionChangeEvent) => void | Promise<void>;
+  private lastKnownCodexVersion?: string;
   private readonly runtimeAlerts = new Map<SessionModelEngine, CockpitEngineAlert>();
   private readonly watchedFingerprints = new Map<SessionModelEngine, string>();
   private readonly debounceTimers = new Map<SessionModelEngine, ReturnType<typeof setTimeout>>();
@@ -1453,12 +1488,45 @@ export class LocalModelCatalog {
     this.file = join(dataDir, CATALOG_FILE);
     this.agyAuth = options.agyAuth ?? createDefaultAgyAuthAdapter();
     this.agyAccountChangeHandler = options.onAgyAccountChanged;
+    this.codexVersionChangeHandler = options.onCodexVersionChanged;
     this.cache = this.load();
+    this.lastKnownCodexVersion = this.cache.codex?.version;
   }
 
   /** 注册或替换 agy 账号切换回调（供核心组装阶段连接 LocalStageExecutor） */
   setAgyAccountChangeHandler(handler?: (event: AgyAccountChangeEvent) => void | Promise<void>): void {
     this.agyAccountChangeHandler = handler;
+  }
+
+  /** 注册或替换 Codex 版本升级回调（供核心组装阶段连接 LocalStageExecutor） */
+  setCodexVersionChangeHandler(handler?: (event: CodexVersionChangeEvent) => void | Promise<void>): void {
+    this.codexVersionChangeHandler = handler;
+  }
+
+  /** 无子进程检查本机 Codex 二进制版本是否升级；变化时立即触发回调并重探目录 */
+  checkCodexVersionDrift(env: NodeJS.ProcessEnv = this.options.env ?? process.env): string | undefined {
+    const resolvedCmd = resolveCodexCommand(this.options.codexCommand, env);
+    const bin = resolvedCmd[0] === 'codex' ? resolveCodexBinary(env) : resolvedCmd[0];
+    if (!bin) return undefined;
+    const nextVersion = readCodexBinaryVersion(bin, { allowSpawn: false });
+    if (!nextVersion) return undefined;
+    const prevVersion = this.lastKnownCodexVersion ?? this.cache.codex?.version;
+    if (prevVersion && prevVersion !== nextVersion) {
+      this.lastKnownCodexVersion = nextVersion;
+      const event: CodexVersionChangeEvent = {
+        previousVersion: prevVersion,
+        nextVersion,
+        binaryPath: bin,
+        at: new Date().toISOString(),
+      };
+      try {
+        void Promise.resolve(this.codexVersionChangeHandler?.(event)).catch(() => {});
+      } catch { /* handler errors must not abort watch loop */ }
+      if (!this.stopped) void this.warmOne('codex', true);
+      return nextVersion;
+    }
+    this.lastKnownCodexVersion = nextVersion;
+    return nextVersion;
   }
 
   /** 返回当前已知的 agy 激活账号指纹与脱敏展示名 */
@@ -1814,6 +1882,9 @@ export class LocalModelCatalog {
     if (unique.includes('agy')) {
       void this.checkAgyAccountChange();
     }
+    if (unique.includes('codex')) {
+      this.checkCodexVersionDrift(env);
+    }
     if (this.watchTimer) clearInterval(this.watchTimer);
     if (this.periodicTimer) clearInterval(this.periodicTimer);
 
@@ -1825,6 +1896,8 @@ export class LocalModelCatalog {
         for (const engine of this.monitoredEngines) {
           if (engine === 'agy') {
             void this.checkAgyAccountChange();
+          } else if (engine === 'codex') {
+            this.checkCodexVersionDrift(env);
           }
           const nextFp = fileFingerprint(watchedFilesForEngine(engine, env));
           const prevFp = this.watchedFingerprints.get(engine);
@@ -1862,6 +1935,7 @@ export class LocalModelCatalog {
     if (this.periodicTimer) { clearInterval(this.periodicTimer); this.periodicTimer = undefined; }
     for (const timer of this.debounceTimers.values()) clearTimeout(timer);
     this.debounceTimers.clear();
+    for (const child of [...activeModelProbeChildren]) cleanupProbeChild(child);
     cleanupOrphanAgyProbeHomes(this.dataDir, activeAgyProbeHomeNames());
   }
 
@@ -1938,6 +2012,19 @@ export class LocalModelCatalog {
           delete merged.error;
           this.cache = { ...this.cache, [engine]: merged };
           this.save();
+          if (engine === 'codex' && merged.version) {
+            const prevCodexVer = this.lastKnownCodexVersion ?? prev?.version;
+            this.lastKnownCodexVersion = merged.version;
+            if (prevCodexVer && prevCodexVer !== merged.version) {
+              try {
+                void Promise.resolve(this.codexVersionChangeHandler?.({
+                  previousVersion: prevCodexVer,
+                  nextVersion: merged.version,
+                  at: new Date().toISOString(),
+                })).catch(() => {});
+              } catch { /* ignore */ }
+            }
+          }
           if (engine === 'agy') this.lastAgyQuotaProbeAt = Date.now();
           if (isExplicitRefresh) this.runtimeAlerts.delete(engine);
         } else if (isExplicitRefresh) {

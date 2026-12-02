@@ -171,6 +171,8 @@ const localCli = config.executor === 'docker'
     codexCommand: config.local.codexCommand,
     agyIdleTimeoutMs: config.local.agyIdleTimeoutMs,
     idleTimeoutMs: config.local.idleTimeoutMs,
+    maxIdleHotProcesses: config.local.maxIdleHotProcesses,
+    autoRetireOutdatedCodex: config.local.autoRetireOutdatedCodex,
     handoffSummary: config.local.handoffSummary,
     agyCredentialIsolation: config.local.agyCredentialIsolation,
     ...(modelCatalog ? { modelCatalog } : {}),
@@ -181,6 +183,12 @@ if (modelCatalog && localCli instanceof LocalStageExecutor) {
   modelCatalog.setAgyAccountChangeHandler(event => {
     const count = localCli.reconcileAgyAccountChange(event);
     console.log(`[task-center] 检测到 agy 账号变更${event.nextAccountLabel ? `（${event.nextAccountLabel}）` : ''}，已通知回收 ${count} 个旧账号常驻会话`);
+  });
+  modelCatalog.setCodexVersionChangeHandler(event => {
+    const count = localCli.reconcileCodexVersionDrift(event.nextVersion);
+    if (count > 0) {
+      console.log(`[task-center] 检测到 Codex 版本变更（${event.previousVersion ?? '旧版'} → ${event.nextVersion}），已通知回收 ${count} 个旧版常驻会话`);
+    }
   });
 }
 // 核心启动前清理不再对应活动会话的本机 relay。活动会话留给 scheduler
@@ -453,6 +461,7 @@ async function shutdown(signal: string): Promise<void> {
   workerEntry?.close();
   workerEntry?.closeAllConnections();
   await scheduler.stop();
+  if (localCli instanceof LocalStageExecutor) localCli.dispose();
   lock.release();
   db.close();
   process.exit(0);

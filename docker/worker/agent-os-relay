@@ -40,6 +40,48 @@ fs.mkdirSync(receipts, { recursive: true });
 const writeAtomic = (file, data) => { const tmp = `${file}.${process.pid}.tmp`; fs.writeFileSync(tmp, data, { mode: 0o644 }); fs.renameSync(tmp, file); };
 const readJson = file => { try { return JSON.parse(fs.readFileSync(file, 'utf8')); } catch { return undefined; } };
 
+/** 枚举 cli 及其后代进程（POSIX）：捕获自行另建 PGID 的子进程（如 codex-code-mode-host），避免仅 kill(-pgid) 遗漏孤儿 */
+function listDescendantPids(rootPid) {
+  if (process.platform === 'win32' || !rootPid) return [];
+  try {
+    const out = execFileSync('ps', ['-axo', 'pid=,ppid=,pgid='], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'], timeout: 2000 });
+    const byParent = new Map();
+    for (const raw of out.split('\n')) {
+      const m = /^\s*(\d+)\s+(\d+)\s+(\d+)\s*$/.exec(raw);
+      if (!m) continue;
+      const pid = Number(m[1]); const ppid = Number(m[2]); const pgid = Number(m[3]);
+      if (!byParent.has(ppid)) byParent.set(ppid, []);
+      byParent.get(ppid).push({ pid, ppid, pgid });
+    }
+    const seen = new Set([rootPid]);
+    const list = [];
+    const walk = parent => {
+      for (const child of byParent.get(parent) || []) {
+        if (seen.has(child.pid)) continue;
+        seen.add(child.pid);
+        walk(child.pid);
+        list.push(child);
+      }
+    };
+    walk(rootPid);
+    return list;
+  } catch { return []; }
+}
+
+function signalCliTree(signal, capturedDescendants) {
+  if (!cli?.pid) return [];
+  const descendants = capturedDescendants ?? listDescendantPids(cli.pid);
+  try { if (process.platform !== 'win32') process.kill(-cli.pid, signal); else cli.kill(signal); } catch {}
+  if (process.platform !== 'win32') {
+    for (const child of descendants) {
+      if (child.pgid !== cli.pid) {
+        try { process.kill(child.pid, signal); } catch {}
+      }
+    }
+  }
+  return descendants;
+}
+
 let stopping = false;
 let cli;
 for (const signal of ['SIGTERM', 'SIGINT']) process.on(signal, () => {
@@ -52,7 +94,7 @@ for (const signal of ['SIGTERM', 'SIGINT']) process.on(signal, () => {
     } catch {}
     process.exit(0);
   }
-  try { if (cli.pid && process.platform !== 'win32') process.kill(-cli.pid, signal); else cli.kill(signal); } catch {}
+  signalCliTree(signal);
 });
 
 /** 与核心的 ProcessIdentity 同口径，防止重启后 pid 被其他进程复用。 */
@@ -385,9 +427,9 @@ function fail(error) {
     finalizeExit(1, null, { neverSpawned: true });
     return;
   }
-  try { if (process.platform !== 'win32') process.kill(-cli.pid, 'SIGTERM'); else cli.kill('SIGTERM'); } catch {}
+  const captured = signalCliTree('SIGTERM');
   const force = setTimeout(() => {
-    try { if (cli.pid && process.platform !== 'win32') process.kill(-cli.pid, 'SIGKILL'); else cli.kill('SIGKILL'); } catch {}
+    signalCliTree('SIGKILL', captured);
     const backstop = setTimeout(() => finalizeExit(1, 'SIGKILL'), 1000);
     backstop.unref();
   }, 2000);

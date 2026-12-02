@@ -12,8 +12,9 @@
 import { CoordinationUi, historyHtml } from './coordination.js';
 import { ConnectionDiagnosticsUi, readConnectionForm } from '../connection-diagnostics.js';
 import { CoreClient, type PendingDecisions } from '../api.js';
-import { defaultPermissionModeForEngine, permissionGroupForEngine, type WorktreeCleanupTarget, type WorktreeInventoryResponse } from '../cockpit.js';
+import { defaultPermissionModeForEngine, permissionGroupForEngine, type ProcessInventoryResponse, type WorktreeCleanupTarget, type WorktreeInventoryResponse } from '../cockpit.js';
 import { formatWorktreeBytes, isBlockedInventoryItem, isDirtyInventoryItem, worktreesInventoryHtml, worktreesSettingsHtml, type WorktreePolicyDraft } from './worktrees-settings.js';
+import { processesSettingsHtml, type ProcessPolicyDraft } from './processes-settings.js';
 import { invoke } from '@tauri-apps/api/core';
 import type { Board } from '../board.js';
 import { decisionWorkItem, toDecisions, type Decision } from '../decisions.js';
@@ -173,6 +174,15 @@ export class App {
   private worktreesData?: WorktreeInventoryResponse;
   private worktreesError?: string;
   private worktreesLoading = false;
+  /** 「进程治理」设置分页：三引擎常驻进程盘点、单条/一键休眠与全局自动治理策略 */
+  private processesData?: ProcessInventoryResponse;
+  private processesError?: string;
+  private processesLoading = false;
+  private processesBusy = false;
+  private processesParkingId?: string;
+  private processesNotice?: { message: string; error?: boolean };
+  private processesPolicyDraft?: ProcessPolicyDraft;
+  private processesLoadSeq = 0;
   private worktreesLoadSeq = 0;
   private worktreesBusy = false;
   private worktreesSelected = new Set<string>();
@@ -536,6 +546,7 @@ export class App {
     }
     if (state.kind === 'live' && this.view === 'settings' && SETUP_TABS.has(this.settingsTab)) void this.loadSetup();
     if (state.kind === 'live' && this.view === 'settings' && this.settingsTab === 'worktrees') void this.loadWorktrees(true);
+    if (state.kind === 'live' && this.view === 'settings' && this.settingsTab === 'processes') void this.loadProcesses(true);
     if (state.kind === 'unauthorized') {
       this.stop();
       void deleteToken(this.client.baseUrl).then(() => this.onSignOut('令牌已失效，请重新输入'));
@@ -691,6 +702,7 @@ export class App {
     if (this.settingsTab === 'usage') void this.refreshUsage();
     if (this.settingsTab === 'rules') void this.refreshPolicies();
     if (this.settingsTab === 'worktrees') void this.loadWorktrees();
+    if (this.settingsTab === 'processes') void this.loadProcesses();
   }
 
   private projectName(id: string): string {
@@ -718,6 +730,137 @@ export class App {
       this.policiesError = errorMessage(error);
     }
     if (this.view === 'lobby' || (this.view === 'settings' && this.settingsTab === 'rules')) this.renderDesk();
+  }
+
+  private rememberProcessPolicyDraft(form: HTMLFormElement): void {
+    const idleTimeoutMinutes = form.querySelector<HTMLSelectElement>('select[name="idleTimeoutMinutes"]')?.value
+      ?? this.processesPolicyDraft?.idleTimeoutMinutes
+      ?? String(Math.round((this.processesData?.settings.idleTimeoutMs ?? 0) / 60_000));
+    const maxIdleHotProcesses = form.querySelector<HTMLInputElement>('input[name="maxIdleHotProcesses"]')?.value
+      ?? this.processesPolicyDraft?.maxIdleHotProcesses
+      ?? String(this.processesData?.settings.maxIdleHotProcesses ?? 3);
+    const autoRetireOutdatedCodex = form.querySelector<HTMLInputElement>('input[name="autoRetireOutdatedCodex"]')?.checked
+      ?? this.processesPolicyDraft?.autoRetireOutdatedCodex
+      ?? this.processesData?.settings.autoRetireOutdatedCodex
+      ?? true;
+    this.processesPolicyDraft = { idleTimeoutMinutes, maxIdleHotProcesses, autoRetireOutdatedCodex };
+  }
+
+  private processesViewState() {
+    return {
+      data: this.processesData,
+      loading: this.processesLoading,
+      busy: this.processesBusy,
+      parkingId: this.processesParkingId,
+      error: this.processesError,
+      notice: this.processesNotice,
+      policyDraft: this.processesPolicyDraft,
+    };
+  }
+
+  private async loadProcesses(preserveNotice = false): Promise<void> {
+    const seq = ++this.processesLoadSeq;
+    this.processesLoading = true;
+    if (!preserveNotice) this.processesNotice = undefined;
+    if (this.view === 'settings' && this.settingsTab === 'processes') this.renderDesk();
+    try {
+      const data = await this.client.cockpitProcesses();
+      if (seq !== this.processesLoadSeq || this.lifetime.signal.aborted) return;
+      this.processesData = data;
+      this.processesError = undefined;
+    } catch (error) {
+      if (seq !== this.processesLoadSeq || this.lifetime.signal.aborted) return;
+      this.processesError = errorMessage(error);
+    } finally {
+      if (seq === this.processesLoadSeq) {
+        this.processesLoading = false;
+        if (this.view === 'settings' && this.settingsTab === 'processes') this.renderDesk();
+      }
+    }
+  }
+
+  private async saveProcessSettings(form: HTMLFormElement): Promise<void> {
+    if (this.processesBusy) return;
+    this.rememberProcessPolicyDraft(form);
+    const data = new FormData(form);
+    const rawMins = String(data.get('idleTimeoutMinutes') ?? '0').trim();
+    const mins = Number(rawMins);
+    const rawMax = String(data.get('maxIdleHotProcesses') ?? '').trim();
+    const maxHot = rawMax === '' ? Number.NaN : Number(rawMax);
+    const autoRetireOutdatedCodex = data.has('autoRetireOutdatedCodex');
+    if (!Number.isFinite(mins) || mins < 0 || mins > 1440) {
+      this.processesNotice = { message: '空闲自动休眠时长无效', error: true };
+      this.renderDesk();
+      return;
+    }
+    if (!rawMax || !/^\d+$/.test(rawMax) || !Number.isInteger(maxHot) || maxHot < 0 || maxHot > 50) {
+      this.processesNotice = { message: '请填写 0 至 50 的整数作为热进程上限（0 表示不限）', error: true };
+      this.renderDesk();
+      return;
+    }
+    this.processesBusy = true;
+    this.processesNotice = undefined;
+    this.renderDesk();
+    try {
+      const updated = await this.client.updateProcessSettings({
+        idleTimeoutMs: Math.round(mins) * 60_000,
+        maxIdleHotProcesses: maxHot,
+        autoRetireOutdatedCodex,
+      });
+      this.processesPolicyDraft = undefined;
+      const parts = ['策略已保存并立即生效'];
+      if (updated.evicted.length > 0) parts.push(`已休眠 ${updated.evicted.length} 个超限空闲进程`);
+      if (updated.retiredOutdated > 0) parts.push(`已通知回收 ${updated.retiredOutdated} 个旧版 Codex 进程`);
+      this.processesNotice = { message: `${parts.join('，')}。` };
+      await this.loadProcesses(true);
+    } catch (error) {
+      this.processesNotice = { message: `保存失败：${errorMessage(error)}`, error: true };
+    } finally {
+      this.processesBusy = false;
+      if (this.view === 'settings' && this.settingsTab === 'processes') this.renderDesk();
+    }
+  }
+
+  private async parkSingleProcess(workItemId: string): Promise<void> {
+    if (this.processesBusy) return;
+    this.processesBusy = true;
+    this.processesParkingId = workItemId;
+    this.processesNotice = undefined;
+    this.renderDesk();
+    try {
+      const result = await this.client.parkSession(workItemId, { deferIfBusy: false });
+      this.processesNotice = {
+        message: result.alreadyParked ? '该会话进程已处于休眠状态。' : '已休眠释放该会话进程，下次发消息将自动恢复。',
+      };
+      await this.loadProcesses(true);
+    } catch (error) {
+      this.processesNotice = { message: `休眠失败：${errorMessage(error)}`, error: true };
+    } finally {
+      this.processesBusy = false;
+      this.processesParkingId = undefined;
+      if (this.view === 'settings' && this.settingsTab === 'processes') this.renderDesk();
+    }
+  }
+
+  private async parkAllIdleProcesses(): Promise<void> {
+    if (this.processesBusy) return;
+    this.processesBusy = true;
+    this.processesNotice = undefined;
+    this.renderDesk();
+    try {
+      const result = await this.client.parkIdleProcesses();
+      this.processesNotice = {
+        message: result.parked.length > 0
+          ? `已休眠释放 ${result.parked.length} 个空闲进程${result.skipped.length ? `，跳过 ${result.skipped.length} 个运行中或受保护会话` : ''}。`
+          : '当前没有可安全休眠的空闲进程。',
+      };
+      await this.loadProcesses(true);
+    } catch (error) {
+      this.processesNotice = { message: `批量休眠失败：${errorMessage(error)}`, error: true };
+    } finally {
+      this.processesBusy = false;
+      if (this.view === 'settings' && this.settingsTab === 'processes') this.renderDesk();
+    }
   }
 
   private rememberWorktreePolicyDraft(form: HTMLFormElement): void {
@@ -1031,6 +1174,9 @@ export class App {
     if (SETUP_TABS.has(this.settingsTab)) return setupList(this.setupData, this.localCli, this.setupError, this.settingsTab as Exclude<SetupKind, 'overview'>);
     if (this.settingsTab === 'worktrees') {
       return worktreesSettingsHtml(this.worktreesViewState());
+    }
+    if (this.settingsTab === 'processes') {
+      return processesSettingsHtml(this.processesViewState());
     }
     if (this.settingsTab === 'machines') return machineList(this.machinesData, this.projects, this.machinesError);
     if (this.settingsTab === 'rules') return rulesHtml(this.policies, this.projects, id => callsign(id), Date.now(), this.policyBusy, this.policiesError);
@@ -1399,6 +1545,8 @@ export class App {
       }
       const wtForm = target.closest<HTMLFormElement>('[data-wt-settings-form]');
       if (wtForm) { this.rememberWorktreePolicyDraft(wtForm); return; }
+      const procForm = target.closest<HTMLFormElement>('[data-proc-settings-form]');
+      if (procForm) { this.rememberProcessPolicyDraft(procForm); return; }
       this.rememberNote(event.target as HTMLTextAreaElement);
       this.rememberReceipt(target);
       this.rememberInstruction(target);
@@ -1422,6 +1570,10 @@ export class App {
       if (target.dataset.policyToggle) { void this.togglePolicy(target.dataset.policyToggle, target.checked); return; }
       if (target.closest('[data-wt-settings-form]')) {
         this.rememberWorktreePolicyDraft(target.closest<HTMLFormElement>('[data-wt-settings-form]')!);
+        return;
+      }
+      if (target.closest('[data-proc-settings-form]')) {
+        this.rememberProcessPolicyDraft(target.closest<HTMLFormElement>('[data-proc-settings-form]')!);
         return;
       }
       if (target.dataset.wtSelect) {
@@ -1594,6 +1746,7 @@ export class App {
     if (tab) {
       const nextTab = tab.dataset.settingsTab as SettingsTab;
       if (this.settingsTab === 'worktrees' && nextTab !== 'worktrees') this.worktreesPolicyDraft = undefined;
+      if (this.settingsTab === 'processes' && nextTab !== 'processes') this.processesPolicyDraft = undefined;
       this.settingsTab = nextTab;
       this.archiveConfirm = undefined;
       this.archiveNotice = undefined;
@@ -1634,6 +1787,10 @@ export class App {
     if (hit('[data-wt-clean-safe]')) return this.runWorktreeCleanup('safe');
     if (hit('[data-wt-clean-selected]')) return this.runWorktreeCleanup('selected');
     if (hit('[data-wt-reveal-root]')) return this.revealWorktreeRoot();
+    if (hit('[data-proc-refresh]')) return this.loadProcesses();
+    if (hit('[data-proc-park-idle]')) return this.parkAllIdleProcesses();
+    const procPark = hit<HTMLButtonElement>('[data-proc-park]');
+    if (procPark?.dataset.procPark) return this.parkSingleProcess(procPark.dataset.procPark);
     if (hit('[data-machine-copy]')) {
       const command = this.root.querySelector<HTMLElement>('[data-machine-command]')?.textContent ?? '';
       await navigator.clipboard?.writeText(command).catch(() => undefined);
@@ -1813,6 +1970,7 @@ export class App {
     event.preventDefault();
     if (form.matches('[data-setup-form]')) return this.saveSetup(form);
     if (form.matches('[data-wt-settings-form]')) return this.saveWorktreeSettings(form);
+    if (form.matches('[data-proc-settings-form]')) return this.saveProcessSettings(form);
     if (form.matches('[data-machine-form]')) return this.saveMachine(form);
     if (form.matches('[data-release-receipt]')) return this.attachReleaseReceipt(form, false);
     if (form.matches('[data-compose]')) return this.publish(form);

@@ -40,3 +40,60 @@ export function processStartedAt(pid: number, timezone?: 'UTC'): string | undefi
   }
 }
 
+export interface ProcessDescendant {
+  pid: number;
+  ppid: number;
+  pgid: number;
+  identity?: string;
+}
+
+/**
+ * 枚举一组根 PID 在 POSIX 系统上的全部后代进程（子孙优先 / bottom-up 顺序）。
+ * 用于在停机前捕获自行创建新 PGID 的子进程（例如 codex-code-mode-host），避免仅 kill(-pgid) 遗漏孤儿。
+ */
+export function listDescendantPids(rootPids: readonly number[], options?: { includeIdentity?: boolean }): ProcessDescendant[] {
+  if (process.platform === 'win32') return [];
+  const roots = new Set(rootPids.filter(pid => Number.isInteger(pid) && pid > 0));
+  if (!roots.size) return [];
+  try {
+    const out = execFileSync('ps', ['-axo', 'pid=,ppid=,pgid='], {
+      encoding: 'utf8',
+      stdio: ['ignore', 'pipe', 'ignore'],
+      timeout: 2000,
+    });
+    const childrenByParent = new Map<number, ProcessDescendant[]>();
+    for (const rawLine of out.split('\n')) {
+      const line = rawLine.trim();
+      if (!line) continue;
+      const match = /^(\d+)\s+(\d+)\s+(\d+)$/.exec(line);
+      if (!match) continue;
+      const pid = Number(match[1]);
+      const ppid = Number(match[2]);
+      const pgid = Number(match[3]);
+      if (!Number.isInteger(pid) || !Number.isInteger(ppid) || pid <= 0) continue;
+      const bucket = childrenByParent.get(ppid);
+      if (bucket) bucket.push({ pid, ppid, pgid });
+      else childrenByParent.set(ppid, [{ pid, ppid, pgid }]);
+    }
+    const visited = new Set<number>(roots);
+    const ordered: ProcessDescendant[] = [];
+    const visit = (parent: number) => {
+      for (const child of childrenByParent.get(parent) ?? []) {
+        if (visited.has(child.pid)) continue;
+        visited.add(child.pid);
+        visit(child.pid);
+        ordered.push(child);
+      }
+    };
+    for (const root of roots) visit(root);
+    if (options?.includeIdentity) {
+      for (const entry of ordered) {
+        entry.identity = processStartedAt(entry.pid);
+      }
+    }
+    return ordered;
+  } catch {
+    return [];
+  }
+}
+

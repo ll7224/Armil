@@ -2504,6 +2504,59 @@ export class TaskStore {
   }
 
   /**
+   * 对已休眠（needs_attention）的驾驶舱会话直接执行本会话交接或带摘要新开会话，
+   * 无需先拉起旧 Agent 进程再停机，原子把阶段放回就绪并指定目标 Agent。
+   */
+  switchParkedSession(stageId: string, attempt: number, request: SessionSwitch, permissionMode?: CockpitPermissionMode): boolean {
+    const at = new Date(this.now()).toISOString();
+    let switched = false;
+    this.transaction(() => {
+      const current = this.getStageTask(stageId);
+      if (!current || current.status !== 'needs_attention' || current.attempts !== attempt) return;
+      const item = this.getWorkItem(current.workItemId);
+      if (!item || item.template !== 'session' || item.stoppedAt || item.archivedAt || item.pausedByInstruction) return;
+      const { changes } = this.db.prepare(`
+        UPDATE stage_tasks SET status = 'ready', owner = NULL, lease_expires_at = NULL, retry_base = attempts,
+          attention_reason = NULL, waiting_reason = NULL, error = NULL, result = NULL, retry_agent_id = ?,
+          resume_request_attempt = attempts, resume_request_by = ?, updated_at = ?
+        WHERE id = ? AND status = 'needs_attention' AND attempts = ?
+      `).run(request.agentId, request.actor, at, stageId, attempt);
+      switched = changes === 1;
+      if (!switched) return;
+      const stage = this.getStageTask(stageId)!;
+      this.db.prepare('UPDATE work_items SET requested_agents = ? WHERE id = ?')
+        .run(JSON.stringify({ ...(item.requestedAgents ?? {}), develop: request.agentId }), item.id);
+      this.appendEvent('stage_task.updated', { stageTask: stage }, at);
+      this.setWorkItemStatus(stage.workItemId, 'running', at);
+      if (!request.fresh) this.insertIntervention({
+        sourceKey: `switch:${request.requestId}`,
+        projectId: item.projectId,
+        workItemId: item.id,
+        stageId: stage.id,
+        attempt: stage.attempts,
+        ...(request.fromAgentId ? { agentId: request.fromAgentId } : {}),
+        category: 'handoff',
+        subtype: 'inplace_handoff',
+        ...(permissionMode ? { permissionMode } : {}),
+        actor: request.actor,
+        ...(request.note ? { reason: request.note } : {}),
+        createdAt: at,
+      });
+      this.appendEvent('work_item.controlled', {
+        workItemId: item.id,
+        stageId: stage.id,
+        attempt: stage.attempts,
+        action: 'switch',
+        actor: request.actor,
+        ...(request.note ? { note: request.note } : {}),
+        ...(request.fromAgentId ? { oldAgentId: request.fromAgentId } : {}),
+        newAgentId: request.agentId,
+      }, at);
+    });
+    return switched;
+  }
+
+  /**
    * 新建越界请求；同一阶段同一次尝试已有相同事项的待处理请求时不重复创建。
    * @returns 请求，以及是否为本次新建（新建时调用方应暂停阶段）
    */

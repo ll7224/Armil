@@ -8,8 +8,9 @@ import { LiveBoard, type ConnectionState } from '../live-board.js';
 import { AuthError, StreamGoneError, StreamUnsupportedError, streamSessionEvents } from '../sse.js';
 import { CockpitNotificationTracker, sendCockpitNotification, shouldSuppressCockpitNotification } from '../notifications.js';
 import { desktopSessionTerminal, type SessionTerminal, type TerminalSession } from '../session-terminal.js';
-import { agentsForProject, applySessionStreamPatch, buildProcessBlocks, cockpitProjects, disambiguateProjectNames, projectRowTooltip, reorderProjectIds, SessionViewCache, summarizeProjectAdd, type CockpitProjectInspectResult, type CockpitProjectRemoveResponse, coercePermissionMode, countActiveLocalSessions, defaultPermissionModeForEngine, diffFileStatusLabel, effectiveAgentModels, effectiveSessionWorkspaceMode, engineLabel, contextThreshold, formatContextTokens, formatQuotaReset, formatSessionContextUsage, promptCacheLines, formatSessionModelHint, formatWorktreeChangeStatus, groupActiveSessionsByProject, isArchivedSession, isValidSessionModelDraft, isWorktreePinned, isWorktreeUnloaded, normalizeSystemEvents, permissionModeLabel, permissionModes, permissionModesForEngine, resolveDefaultWorkspaceMode, resolveModelEffortMeta, resolveNewSessionProject, RUNNING_SILENCE_HINT_MS, runningSilenceMs, sessionDuration, sessionGroups, sessionLabel, sessionModelOptions, sessionStatusDot, shortModelLabel, skillCatalogVersionKey, splitDiffFilePath, suggestWorktreeBranchName, type ActivityIconKind, type CockpitAgent, type CockpitEngineStatus, type CockpitItem, type CockpitProject, type CockpitSnapshot, type DisplaySystemEvent, type InterventionCategory, type LocalDiffResponse, type ProcessBlock, type ResolvedEffortMeta, type SessionAttachment, type SessionDeletePreview, type SessionInput, type SessionInputSkill, type SessionModelOption, type SessionRound, type SessionStep, type SessionStreamPatch, type SessionSystemEvent, type SkillEngine, type WorktreeCleanupTarget, type WorktreeFile, type WorktreeInventoryItem, type WorktreeTreeResponse, latestSessionTokenSpeed, roundTokenSpeed } from '../cockpit.js';
+import { agentsForProject, applySessionStreamPatch, buildProcessBlocks, cockpitProjects, disambiguateProjectNames, projectRowTooltip, reorderProjectIds, SessionViewCache, summarizeProjectAdd, type CockpitProjectInspectResult, type CockpitProjectRemoveResponse, coercePermissionMode, countActiveLocalSessions, defaultPermissionModeForEngine, diffFileStatusLabel, effectiveAgentModels, effectiveSessionWorkspaceMode, engineLabel, contextThreshold, formatContextTokens, formatQuotaReset, formatSessionContextUsage, promptCacheLines, formatSessionModelHint, formatWorktreeChangeStatus, groupActiveSessionsByProject, isArchivedSession, isValidSessionModelDraft, isWorktreePinned, isWorktreeUnloaded, normalizeSystemEvents, permissionModeLabel, permissionModes, permissionModesForEngine, resolveDefaultWorkspaceMode, resolveModelEffortMeta, resolveNewSessionProject, RUNNING_SILENCE_HINT_MS, runningSilenceMs, sessionDuration, sessionGroups, sessionLabel, sessionModelOptions, sessionStatusDot, shortModelLabel, skillCatalogVersionKey, splitDiffFilePath, suggestWorktreeBranchName, type ActivityIconKind, type CockpitAgent, type CockpitEngineStatus, type CockpitItem, type CockpitProject, type CockpitSnapshot, type DisplaySystemEvent, type InterventionCategory, type LocalDiffResponse, type ProcessBlock, type ProcessInventoryResponse, type ResolvedEffortMeta, type SessionAttachment, type SessionDeletePreview, type SessionInput, type SessionInputSkill, type SessionModelOption, type SessionRound, type SessionStep, type SessionStreamPatch, type SessionSystemEvent, type SkillEngine, type WorktreeCleanupTarget, type WorktreeFile, type WorktreeInventoryItem, type WorktreeTreeResponse, latestSessionTokenSpeed, roundTokenSpeed } from '../cockpit.js';
 import { formatWorktreeBytes, isBlockedInventoryItem, isDirtyInventoryItem, WORKTREE_KIND_LABELS } from './worktrees-settings.js';
+import { processesDialogHtml, type ProcessPolicyDraft } from './processes-settings.js';
 import type { TaskEvent, WorkspaceMode } from '../types.js';
 import { questionCardHtml, readAllQuestionDrafts, readQuestionAnswers } from './question-card.js';
 import { callsign, esc, since } from './dom.js';
@@ -135,6 +136,7 @@ const HEAD_ICONS = {
   apply: '<svg viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M8 2.5v7.5m0 0-2.6-2.6M8 10l2.6-2.6M3 12.8h10"/></svg>',
   branch: '<svg viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="4.5" cy="3.5" r="1.6"/><circle cx="4.5" cy="12.5" r="1.6"/><circle cx="11.5" cy="6.5" r="1.6"/><path d="M4.5 5.1v5.8M11.5 8.1a3 3 0 0 1-3 3H4.5"/></svg>',
   external: '<svg viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M9.5 3H13v3.5M13 3 7.5 8.5M11.5 9.2v2.6A1.2 1.2 0 0 1 10.3 13H4.2A1.2 1.2 0 0 1 3 11.8V5.7a1.2 1.2 0 0 1 1.2-1.2h2.6"/></svg>',
+  sleep: '<svg viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12.6 9.8A5.1 5.1 0 0 1 6.2 3.4a5.1 5.1 0 1 0 6.4 6.4Z"/></svg>',
 };
 const PERMISSION_DETAILS = {
   default: {
@@ -1224,12 +1226,14 @@ export class CockpitApp {
     | { kind: 'project-rename'; projectId: string; name: string; defaultName: string; error?: string }
     | { kind: 'project-settings'; projectId: string; setupCommand: string; cleanupCommand: string; error?: string }
     | { kind: 'project-remove'; projectId: string; projectName: string; loading: boolean; preview?: CockpitProjectRemoveResponse; choice: 'unload' | 'keep'; error?: string }
+    | { kind: 'process-governance'; loading: boolean; busy: boolean; parkingId?: string; data?: ProcessInventoryResponse; error?: string; notice?: { message: string; error?: boolean }; policyDraft?: ProcessPolicyDraft }
     | { kind: 'workbench-unsaved'; action: 'close-tab' | 'close-workbench'; tabId?: string; files: string[]; saving?: boolean; error?: string } = null;
   private confirmDialogKey = '';
   private confirmBackdropDown = false;
   private worktreeNotice?: { workItemId: string; text: string; global?: boolean };
   private deletePreviewSeq = 0;
   private projectCleanupSeq = 0;
+  private processGovernanceSeq = 0;
   private railPopover: 'engines' | 'theme' | 'core' | null = null;
   private activeView: 'sessions' | 'skills' = 'sessions';
   private navCollapsed = false;
@@ -1411,6 +1415,7 @@ export class CockpitApp {
                 <span class="cockpit-notification-note" data-cockpit-notification role="status" hidden></span>
               </div>
               <div class="cockpit-popover-actions">
+                <button type="button" class="cockpit-menu-row" data-open-process-governance>本机进程治理…</button>
                 <button type="button" class="cockpit-menu-row" data-switch-core>切换核心</button>
                 <button type="button" class="cockpit-menu-row is-danger" data-cockpit-disconnect>断开</button>
               </div>
@@ -2306,14 +2311,24 @@ export class CockpitApp {
     if (enginesPanel) {
       enginesPanel.hidden = this.railPopover !== 'engines';
       const latestProbe = engines.map(item => item.probedAt).filter((v): v is string => Boolean(v)).sort().at(-1);
-      const nextKey = JSON.stringify([engines, anyRefreshing, this.online, latestProbe]);
+      const liveItems = (this.data?.items ?? []).filter(item => !isArchivedSession(item) && item.stage.status === 'claimed');
+      const liveIdleCount = liveItems.filter(item => item.session.state !== 'running' && !item.session.pendingInputs.length).length;
+      const hibernatedCount = (this.data?.items ?? []).filter(item => !isArchivedSession(item) && Boolean(item.session.hibernated)).length;
+      const nextKey = JSON.stringify([engines, anyRefreshing, this.online, latestProbe, liveItems.length, liveIdleCount, hibernatedCount]);
       if (this.enginePopoverKey !== nextKey) {
         this.enginePopoverKey = nextKey;
+        const procSummary = liveItems.length
+          ? `常驻 ${liveItems.length}${liveIdleCount ? `（空闲 ${liveIdleCount}）` : ''}${hibernatedCount ? ` · 休眠 ${hibernatedCount}` : ''}`
+          : hibernatedCount ? `无常驻 · 已休眠 ${hibernatedCount}` : '无常驻进程';
         enginesPanel.innerHTML = `<div class="cockpit-popover-head">
           <div><div class="cockpit-popover-title">本机 CLI 引擎状态</div><div class="cockpit-popover-sub">${latestProbe ? `${esc(since(latestProbe))}前检查` : '等待探测'} · 换号自动感知</div></div>
           <button type="button" class="btn-line cockpit-refresh-btn${anyRefreshing ? ' is-spinning' : ''}" data-cockpit-engines-refresh${!this.online || anyRefreshing ? ' disabled' : ''}>${RAIL_ICONS.refresh}<span>${anyRefreshing ? '刷新中' : '刷新'}</span></button>
         </div>
-        <div class="cockpit-engine-cards">${engines.length ? engines.map(status => this.renderEngineCardHtml(status)).join('') : '<p class="setup-note">当前核心尚未返回本机引擎状态。</p>'}</div>`;
+        <div class="cockpit-engine-cards">${engines.length ? engines.map(status => this.renderEngineCardHtml(status)).join('') : '<p class="setup-note">当前核心尚未返回本机引擎状态。</p>'}</div>
+        <div class="cockpit-engine-proc-foot">
+          <span class="n">${esc(procSummary)}</span>
+          <button type="button" class="btn-ghost cockpit-engine-skills-link" data-open-process-governance${this.online ? '' : ' disabled'}>进程治理 →</button>
+        </div>`;
       }
     }
 
@@ -3274,7 +3289,10 @@ export class CockpitApp {
       const acceptButton = session.canAccept
         ? `<button class="session-head-icon-btn is-accept" type="button" data-session-accept aria-label="验收通过" title="验收通过"${this.online && !this.busy ? '' : ' disabled'}>${HEAD_ICONS.accept}</button>`
         : '';
-      const menuActionsHtml = [settlementMenuItems, pinMenuItem, escapeMenuItems].filter(Boolean).join('');
+      const parkMenuItem = !archived && item.stage.status === 'claimed' && session.state !== 'elsewhere' && session.state !== 'accepted'
+        ? `<button type="button" class="cockpit-menu-row session-more-item" role="menuitem" data-session-park title="${session.state === 'running' ? '本轮结束后自动休眠释放本机 CLI 进程' : '休眠释放本机 CLI 进程，发消息自动恢复'}"${this.online && !this.busy ? '' : ' disabled'}>${HEAD_ICONS.sleep}<span>${session.state === 'running' ? '本轮后休眠释放' : '休眠释放进程'}</span></button>`
+        : '';
+      const menuActionsHtml = [settlementMenuItems, pinMenuItem, parkMenuItem, escapeMenuItems].filter(Boolean).join('');
       const moreOpen = this.sessionMoreMenuOpen;
       const moreMenuHtml = `<span class="session-more-anchor"><button type="button" class="session-head-icon-btn${moreOpen ? ' is-open' : ''}" data-session-more-toggle aria-label="更多操作与会话信息" aria-haspopup="menu" aria-expanded="${moreOpen ? 'true' : 'false'}" title="更多">${HEAD_ICONS.more}</button><div class="session-more-menu" data-session-more-menu role="menu" aria-label="会话操作与状态"${moreOpen ? '' : ' hidden'}><div class="session-more-info session-meta"><div class="session-more-info-row"><span class="session-more-id n">#${callsign(item.workItem.id)}</span><span class="session-status">${esc(sessionLabel(item))}</span></div><div class="session-more-badges">${this.sessionProjectBadge(item)}${wsBadge}${unloadedBadge}${changeBadgeHtml}</div><div class="session-more-ref">${refHtml}</div></div>${menuActionsHtml ? `<div class="session-more-sep"></div><div class="session-more-actions">${menuActionsHtml}</div>` : ''}</div></span>`;
       head.innerHTML = `<div class="session-title-row"><h1 class="session-head-title" title="${esc(item.workItem.title)}">${esc(item.workItem.title)}</h1><span class="session-head-actions">${acceptButton}${moreMenuHtml}<button type="button" class="session-head-icon-btn${wbDiffOpen ? ' is-active' : ''}" data-session-diff-open aria-label="${esc(diffLabel)}"${diffTitle}${diffDisabled ? ' disabled' : ''}>${HEAD_ICONS.diff}${hasChanges ? '<span class="session-head-dot" aria-hidden="true"></span>' : ''}</button>${filesButton}</span></div>`;
@@ -3469,9 +3487,19 @@ export class CockpitApp {
     if (hintsEl) {
       const modelHint = formatSessionModelHint(session.model);
       const hintSpans: string[] = [];
-      if (session.retireAfterTurn) hintSpans.push('<span class="setup-note">检测到 agy 切换账号，当前轮结束后将自动回收旧账号进程</span>');
+      if (session.retireAfterTurn) {
+        const retireAgent = this.data?.agents.find(candidate => candidate.id === (item.stage.agentId ?? item.workItem.requestedAgents?.develop));
+        const retireMsg = session.retireReason === 'version_changed'
+          ? '检测到 Codex 已升级，当前轮结束后将自动回收旧版进程'
+          : (session.retireReason === 'account_changed' || (!session.retireReason && retireAgent?.engine === 'agy'))
+            ? '当前轮结束后将自动回收旧账号进程'
+            : '当前轮结束后将自动休眠释放本机进程';
+        hintSpans.push(`<span class="setup-note">${retireMsg}</span>`);
+      }
       if (session.hibernated && !archived && session.hibernated.reason === 'account_changed') {
         hintSpans.push('<span class="setup-note">已随 agy 切号回收旧账号进程；发消息将按新账号自动恢复</span>');
+      } else if (session.hibernated && !archived && session.hibernated.reason === 'version_changed') {
+        hintSpans.push('<span class="setup-note">已随 Codex 升级回收旧版进程；发消息将以新版自动恢复</span>');
       } else if (session.state === 'interrupted' && this.canEditSessionControls(item)) {
         if (!session.resume?.available && session.restart?.available) {
           const restartAction = session.restart.kind === 'switch' ? '重试交接' : '重新开始';
@@ -4262,8 +4290,11 @@ export class CockpitApp {
     const session = item.session;
     const threshold = contextThreshold(session.contextUsage);
     const dismissKey = threshold ? `${item.stage.id}:${item.stage.attempts}:${threshold.level}` : '';
-    const visible = Boolean(threshold) && !this.dismissedThresholds.has(dismissKey) && item.stage.status === 'claimed' && !item.workItem.archivedAt
-      && !session.hibernated && !session.pendingSwitch && session.state !== 'elsewhere' && session.state !== 'accepted';
+    const parkedResumable = Boolean(session.hibernated && session.resume?.available);
+    const visible = Boolean(threshold) && !this.dismissedThresholds.has(dismissKey)
+      && (item.stage.status === 'claimed' || parkedResumable)
+      && !item.workItem.archivedAt
+      && !session.pendingSwitch && session.state !== 'elsewhere' && session.state !== 'accepted';
     const running = session.state === 'running';
     const disabled = this.online && !this.busy ? '' : ' disabled';
     const key = JSON.stringify([visible, threshold, running, disabled]);
@@ -4284,10 +4315,11 @@ export class CockpitApp {
     return `<span class="session-switch-avatar ${agentEngineClass(engine)}" aria-hidden="true">${agentEngineIcon(engine)}</span>`;
   }
 
-  /** 会话当前能不能交接（本会话交接与另开会话共用）；不能时入口只显示谁在做 */
+  /** 会话当前能不能交接（本会话交接与另开会话共用；已休眠且可续接的会话同样支持直接交接） */
   private switchAvailable(item: CockpitItem): boolean {
     const session = item.session;
-    return this.online && !this.busy && item.stage.status === 'claimed' && !item.workItem.archivedAt && !session.hibernated
+    const activeOrParked = item.stage.status === 'claimed' || Boolean(session.hibernated && session.resume?.available);
+    return this.online && !this.busy && activeOrParked && !item.workItem.archivedAt
       && session.state !== 'elsewhere' && session.state !== 'accepted';
   }
 
@@ -5956,6 +5988,16 @@ export class CockpitApp {
         return;
       }
       if (target.hasAttribute('data-cockpit-engines-refresh')) { void this.refreshEngines(); return; }
+      if (target.hasAttribute('data-open-process-governance')) { this.railPopover = null; this.renderRailState(); this.openProcessGovernanceDialog(); return; }
+      if (target.hasAttribute('data-proc-refresh') && this.confirmDialog?.kind === 'process-governance') { this.openProcessGovernanceDialog(this.confirmDialog.notice); return; }
+      if (target.hasAttribute('data-proc-park-idle') && this.confirmDialog?.kind === 'process-governance') { void this.runParkAllIdleFromDialog(); return; }
+      if (target.dataset.procPark && this.confirmDialog?.kind === 'process-governance') { void this.runParkOneFromDialog(target.dataset.procPark); return; }
+      if (target.dataset.procOpenSession && this.confirmDialog?.kind === 'process-governance') {
+        const id = target.dataset.procOpenSession;
+        this.closeConfirmDialog();
+        this.select(id);
+        return;
+      }
       if (target.hasAttribute('data-switch-core')) { this.railPopover = null; this.onSignOut(); return; }
       if (target.hasAttribute('data-attach')) { target.parentElement?.querySelector<HTMLInputElement>('[data-attach-input]')?.click(); return; }
       if (target.dataset.attachmentRemove) { const scope = this.composerScope(target); if (scope) this.attachments.remove(scope, target.dataset.attachmentRemove); return; }
@@ -6189,6 +6231,12 @@ export class CockpitApp {
         this.sessionMoreMenuOpen = false;
         const item = this.current;
         void this.pinWorktree(item.workItem.id, !isWorktreePinned(item));
+        return;
+      }
+      if (target.hasAttribute('data-session-park') && this.current) {
+        this.sessionMoreMenuOpen = false;
+        const item = this.current;
+        void this.parkCurrentSession(item);
         return;
       }
       if (target.hasAttribute('data-session-accept') && this.current) { const item = this.current; void this.action(async () => { await this.client.acceptSession(item.stage.id, item.stage.attempts); }); }
@@ -6728,6 +6776,10 @@ export class CockpitApp {
       }
       if (form.hasAttribute('data-project-rename-form')) { void this.submitProjectRename(); return; }
       if (form.hasAttribute('data-project-settings-form')) { void this.submitProjectSettings(); return; }
+      if (form.hasAttribute('data-proc-settings-form') && this.confirmDialog?.kind === 'process-governance') {
+        void this.submitProcessSettingsDialog(form);
+        return;
+      }
       if (form.hasAttribute('data-local-to-worktree-form')) {
         void this.submitLocalToWorktree();
         return;
@@ -8477,6 +8529,146 @@ export class CockpitApp {
     this.projectDrag = undefined;
   }
 
+  private openProcessGovernanceDialog(notice?: { message: string; error?: boolean }): void {
+    const seq = ++this.processGovernanceSeq;
+    const prev = this.confirmDialog?.kind === 'process-governance' ? this.confirmDialog : undefined;
+    this.confirmDialog = {
+      kind: 'process-governance',
+      loading: true,
+      busy: false,
+      data: prev?.data,
+      notice,
+      policyDraft: prev?.policyDraft,
+    };
+    this.confirmDialogKey = '';
+    this.renderConfirmDialog();
+    void this.client.cockpitProcesses().then(data => {
+      if (this.lifetime.signal.aborted || seq !== this.processGovernanceSeq || this.confirmDialog?.kind !== 'process-governance') return;
+      this.confirmDialog = {
+        ...this.confirmDialog,
+        loading: false,
+        data,
+        error: undefined,
+      };
+      this.confirmDialogKey = '';
+      this.renderConfirmDialog();
+    }).catch(error => {
+      if (this.lifetime.signal.aborted || seq !== this.processGovernanceSeq || this.confirmDialog?.kind !== 'process-governance') return;
+      this.confirmDialog = {
+        ...this.confirmDialog,
+        loading: false,
+        error: (error as Error).message,
+      };
+      this.confirmDialogKey = '';
+      this.renderConfirmDialog();
+    });
+  }
+
+  private async parkCurrentSession(item: CockpitItem): Promise<void> {
+    await this.action(async () => {
+      const result = await this.client.parkSession(item.workItem.id, { deferIfBusy: true });
+      this.worktreeNotice = {
+        workItemId: item.workItem.id,
+        text: result.pending
+          ? (result.reason ?? '将在当前轮次结束后自动休眠释放进程')
+          : '会话进程已休眠释放，发消息将自动恢复',
+      };
+    });
+  }
+
+  private async runParkOneFromDialog(workItemId: string): Promise<void> {
+    if (this.confirmDialog?.kind !== 'process-governance' || this.confirmDialog.busy) return;
+    this.confirmDialog = { ...this.confirmDialog, busy: true, parkingId: workItemId, error: undefined, notice: undefined };
+    this.confirmDialogKey = '';
+    this.renderConfirmDialog();
+    try {
+      const result = await this.client.parkSession(workItemId, { deferIfBusy: false });
+      await this.refresh();
+      const notice = result.alreadyParked
+        ? { message: '该会话进程已处于休眠状态。' }
+        : { message: '已休眠释放该会话进程，下次发消息将自动恢复。' };
+      this.openProcessGovernanceDialog(notice);
+    } catch (error) {
+      if (this.confirmDialog?.kind === 'process-governance') {
+        this.confirmDialog = { ...this.confirmDialog, busy: false, parkingId: undefined, error: (error as Error).message };
+        this.confirmDialogKey = '';
+        this.renderConfirmDialog();
+      }
+    }
+  }
+
+  private async runParkAllIdleFromDialog(): Promise<void> {
+    if (this.confirmDialog?.kind !== 'process-governance' || this.confirmDialog.busy) return;
+    this.confirmDialog = { ...this.confirmDialog, busy: true, error: undefined, notice: undefined };
+    this.confirmDialogKey = '';
+    this.renderConfirmDialog();
+    try {
+      const result = await this.client.parkIdleProcesses();
+      await this.refresh();
+      const msg = result.parked.length > 0
+        ? `已休眠释放 ${result.parked.length} 个空闲进程${result.skipped.length ? `，跳过 ${result.skipped.length} 个运行中或受保护会话` : ''}。`
+        : '当前没有可安全休眠的空闲进程。';
+      this.openProcessGovernanceDialog({ message: msg });
+    } catch (error) {
+      if (this.confirmDialog?.kind === 'process-governance') {
+        this.confirmDialog = { ...this.confirmDialog, busy: false, error: (error as Error).message };
+        this.confirmDialogKey = '';
+        this.renderConfirmDialog();
+      }
+    }
+  }
+
+  private async submitProcessSettingsDialog(form: HTMLFormElement): Promise<void> {
+    if (this.confirmDialog?.kind !== 'process-governance' || this.confirmDialog.busy) return;
+    const fields = new FormData(form);
+    const rawMins = String(fields.get('idleTimeoutMinutes') ?? '0').trim();
+    const mins = Number(rawMins);
+    const rawMaxHot = String(fields.get('maxIdleHotProcesses') ?? '').trim();
+    const maxHot = rawMaxHot === '' ? Number.NaN : Number(rawMaxHot);
+    const autoRetireOutdatedCodex = fields.has('autoRetireOutdatedCodex');
+    const draft: ProcessPolicyDraft = {
+      idleTimeoutMinutes: rawMins,
+      maxIdleHotProcesses: rawMaxHot,
+      autoRetireOutdatedCodex,
+    };
+    if (!Number.isFinite(mins) || mins < 0 || mins > 1440) {
+      this.confirmDialog = { ...this.confirmDialog, policyDraft: draft, notice: { message: '空闲自动休眠时长无效', error: true } };
+      this.confirmDialogKey = '';
+      this.renderConfirmDialog();
+      return;
+    }
+    if (!rawMaxHot || !/^\d+$/.test(rawMaxHot) || !Number.isInteger(maxHot) || maxHot < 0 || maxHot > 50) {
+      this.confirmDialog = { ...this.confirmDialog, policyDraft: draft, notice: { message: '请填写 0 至 50 的整数作为热进程上限（0 表示不限）', error: true } };
+      this.confirmDialogKey = '';
+      this.renderConfirmDialog();
+      return;
+    }
+    this.confirmDialog = { ...this.confirmDialog, busy: true, policyDraft: draft, error: undefined, notice: undefined };
+    this.confirmDialogKey = '';
+    this.renderConfirmDialog();
+    try {
+      const updated = await this.client.updateProcessSettings({
+        idleTimeoutMs: Math.round(mins) * 60_000,
+        maxIdleHotProcesses: maxHot,
+        autoRetireOutdatedCodex,
+      });
+      await this.refresh();
+      const parts: string[] = ['进程治理策略已保存并立即生效'];
+      if (updated.evicted.length > 0) parts.push(`已休眠 ${updated.evicted.length} 个超限空闲进程`);
+      if (updated.retiredOutdated > 0) parts.push(`已通知回收 ${updated.retiredOutdated} 个旧版 Codex 进程`);
+      if (this.confirmDialog?.kind === 'process-governance') {
+        this.confirmDialog = { ...this.confirmDialog, policyDraft: undefined };
+      }
+      this.openProcessGovernanceDialog({ message: `${parts.join('，')}。` });
+    } catch (error) {
+      if (this.confirmDialog?.kind === 'process-governance') {
+        this.confirmDialog = { ...this.confirmDialog, busy: false, error: (error as Error).message };
+        this.confirmDialogKey = '';
+        this.renderConfirmDialog();
+      }
+    }
+  }
+
   private openProjectCleanupDialog(projectId: string, projectName: string, resultNotice?: string): void {
     const reqSeq = ++this.projectCleanupSeq;
     this.confirmDialog = {
@@ -8820,6 +9012,19 @@ export class CockpitApp {
           this.online,
           this.busy,
         ]);
+      case 'process-governance':
+        return JSON.stringify([
+          dlg.kind,
+          dlg.loading,
+          dlg.busy,
+          dlg.parkingId ?? '',
+          dlg.data ?? null,
+          dlg.error ?? '',
+          dlg.notice ?? null,
+          dlg.policyDraft ?? null,
+          this.online,
+          this.busy,
+        ]);
       case 'workbench-unsaved':
         return JSON.stringify([
           dlg.kind,
@@ -8894,9 +9099,19 @@ export class CockpitApp {
       return;
     }
     this.confirmDialogKey = key;
-    dialog.classList.toggle('is-wide', this.confirmDialog.kind === 'project-cleanup');
+    dialog.classList.toggle('is-wide', this.confirmDialog.kind === 'project-cleanup' || this.confirmDialog.kind === 'process-governance');
 
-    if (this.confirmDialog.kind === 'workbench-unsaved') {
+    if (this.confirmDialog.kind === 'process-governance') {
+      dialog.innerHTML = processesDialogHtml({
+        data: this.confirmDialog.data,
+        loading: this.confirmDialog.loading,
+        busy: this.confirmDialog.busy || !this.online,
+        parkingId: this.confirmDialog.parkingId,
+        error: this.confirmDialog.error,
+        notice: this.confirmDialog.notice,
+        policyDraft: this.confirmDialog.policyDraft,
+      });
+    } else if (this.confirmDialog.kind === 'workbench-unsaved') {
       const { files, saving } = this.confirmDialog;
       const listHtml = files.length
         ? `<ul class="cockpit-conflict-files">${files.map(file => `<li><code>${esc(file)}</code></li>`).join('')}</ul>`
