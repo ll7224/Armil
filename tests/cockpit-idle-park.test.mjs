@@ -6,6 +6,10 @@ import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { processAlive } from '../src/core/process-identity.ts';
 import { parseTaskCenterConfig } from '../src/task-center/config.ts';
+import { EngineAccountRegistry } from '../src/task-center/engine-account-registry.ts';
+import { AccountPoolSelector } from '../src/task-center/account-pool.ts';
+import { CliScanner } from '../src/task-center/cli-scanner.ts';
+import { AccountAuthManager } from '../src/task-center/account-auth.ts';
 import { openDatabase } from '../src/task-center/db.ts';
 import { TaskStore } from '../src/task-center/store.ts';
 import { AgentRegistry } from '../src/task-center/agents.ts';
@@ -30,7 +34,7 @@ async function until(check, timeout = 15_000) {
  * 隔离的核心 + HTTP：Claude 用 cockpit-cli 假 CLI，Codex 用 codex-app-server 假 app-server，空闲时限压到几百毫秒。
  * @param engine 'claude-code' | 'codex'
  */
-async function harness(t, engine, { idleTimeoutMs = 400, executor = {} } = {}) {
+async function harness(t, engine, { idleTimeoutMs = 400, executor = {}, accounts = false, writes = false } = {}) {
   const root = mkdtempSync(join(tmpdir(), `cockpit-idle-${engine}-`));
   const source = join(root, 'source'); mkdirSync(source);
   git(source, 'init'); git(source, 'config', 'user.email', 'probe@example.invalid'); git(source, 'config', 'user.name', 'Idle probe');
@@ -38,22 +42,32 @@ async function harness(t, engine, { idleTimeoutMs = 400, executor = {} } = {}) {
   const home = join(root, 'home'); const codexHome = join(home, '.codex'); mkdirSync(codexHome, { recursive: true });
   const agent = engine === 'codex'
     ? { id: 'agent', role: 'Codex', capabilities: ['develop'], engine: 'codex', provider: 'openai', model: 'default', projects: ['p'] }
+    : engine === 'agy' ? { id:'agent', role:'agy', capabilities:['develop'], engine, provider:'google', model:'default', projects:['p'] }
     : { id: 'agent', role: 'Claude', capabilities: ['develop'], engine: 'claude-code', provider: 'anthropic', model: 'default', projects: ['p'] };
   const config = parseTaskCenterConfig({ executor: 'local', dataDir: join(root, 'data'), projects: [{ id: 'p', name: 'P', workspaceDir: source, maxConcurrency: 1 }], agents: [agent] }, root);
   const { db } = openDatabase(join(root, 'core.db')); const store = new TaskStore(db);
+  const engineAccounts = new EngineAccountRegistry({db, dataDir:config.dataDir});
+  const accountPool = new AccountPoolSelector({registry:engineAccounts});
+  if (accounts) {
+    engineAccounts.createAccount({ id:'acct-a', engine, kind:'oauth', label:'A', status:'ready' });
+    engineAccounts.createAccount({ id:'acct-b', engine, kind:'oauth', label:'B', status:'ready' });
+    engineAccounts.updateEngine(engine,{rotationEnabled:true, acknowledgeTos:true});
+  }
   const local = new LocalStageExecutor({
+    ...(accounts ? {engineAccounts, accountPool} : {}),
     dataDir: config.dataDir, worktreeDir: join(root, 'worktrees'), idleTimeoutMs,
+    agyCommand:[process.execPath, resolve('tests/fixtures/agy-acp.cjs')], agyIdleTimeoutMs:idleTimeoutMs,
     command: [process.execPath, resolve('tests/fixtures/cockpit-cli.cjs')],
     codexCommand: [process.execPath, resolve('tests/fixtures/codex-app-server.cjs')],
     env: { HOME: home, CODEX_HOME: codexHome, CLAUDE_CONFIG_DIR: join(root, 'claude-home') },
     ...executor,
   });
   const scheduler = new TaskScheduler(store, local, config.projects, { owner: 'idle-core', agents: new AgentRegistry(config.agents, config.projects, [], {}, true), leaseMs: 30_000, pollIntervalMs: 20, globalConcurrency: 1 });
-  const item = store.createWorkItem({ projectId: 'p', template: 'session', title: '空闲休眠', goal: '完成第一轮', requestedAgents: { develop: 'agent' } });
+  const item = store.createWorkItem({ projectId: 'p', template: 'session', title: '空闲休眠', goal: writes ? '写操作后遇到限额' : '完成第一轮', requestedAgents: { develop: 'agent' } });
   const stageId = store.listStageTasks(item.id)[0].id;
   const token = new AdminTokenStore(db).issue();
   const server = createTaskCenterServer({ store, tokens: new AdminTokenStore(db), projects: config.projects, ledger: new UsageLedger(db), controls: scheduler,
-    liveInput: local, cockpit: { executor: local, projectId: 'p', agents: config.agents } });
+    liveInput: local, cockpit: { executor: local, projectId: 'p', agents: config.agents, ...(accounts ? {dataDir:config.dataDir, engineAccounts,accountPool,cliScanner:new CliScanner(),authManager:new AccountAuthManager({dataDir:config.dataDir,registry:engineAccounts})} : {}) } });
   await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
   t.after(async () => {
     await scheduler.stop();
@@ -70,7 +84,7 @@ async function harness(t, engine, { idleTimeoutMs = 400, executor = {} } = {}) {
   const stage = () => store.getStageTask(stageId);
   const receipt = attempt => JSON.parse(readFileSync(join(config.dataDir, 'control', `${stageId}-a${attempt}`, 'receipts', 'state.json'), 'utf8'));
   const inboxMethods = attempt => { const dir = join(config.dataDir, 'control', `${stageId}-a${attempt}`, 'inbox'); return readdirSync(dir).filter(name => /^\d+\.json$/.test(name)).map(name => JSON.parse(readFileSync(join(dir, name), 'utf8'))); };
-  return { store, local, scheduler, stageId, item, inboxMethods, codexHome, stage, session: () => local.session(stage()), api, receipt, parked: () => stage().status === 'needs_attention' && local.isParked(stage()) };
+  return { engineAccounts, store, local, scheduler, stageId, item, inboxMethods, codexHome, stage, session: () => local.session(stage()), api, receipt, parked: () => stage().status === 'needs_attention' && local.isParked(stage()) };
 }
 
 for (const engine of ['claude-code', 'codex']) {
@@ -191,4 +205,68 @@ test('codex does not park while a command it left running in the background is s
   assert.equal(h.parked(), false, '后台命令还在跑时不休眠');
   process.kill(pid, 'SIGKILL');
   await until(h.parked);
+});
+
+for (const writes of [false, true]) {
+  test(`account rotation ${writes ? 'requires confirmation after a write' : 'resends the original input once'}`, async t => {
+    const h = await harness(t, 'claude-code', {idleTimeoutMs:0, accounts:true, writes});
+    h.local.options.env.COCKPIT_FIXTURE_LIMIT_ACCOUNT = 'acct-a';
+    h.scheduler.start();
+    if (writes) {
+      await until(() => h.stage().status === 'needs_attention');
+      assert.equal(h.stage().attempts, 1);
+      assert.equal(h.session().rotationNotice?.targetAccountId, 'acct-b');
+      const reply = await h.api(`/cockpit/sessions/${h.stageId}/confirm-rotation`,{attempt:1});
+      assert.equal(reply.status,202,JSON.stringify(reply));
+    }
+    await until(() => h.stage().attempts === 2 && h.session().state === 'review');
+    assert.equal(h.session().account.id,'acct-b');
+    const inputs = h.inboxMethods(2).filter(e => e.kind === 'prompt');
+    assert.equal(inputs.length,1);
+    if (writes) assert.match(inputs[0].text,/不要重做/); else assert.equal(inputs[0].text,h.item.goal);
+    assert.equal(h.stage().resumedFrom,1);
+  });
+}
+
+for (const engine of ['codex','claude-code','agy']) test(`${engine} cross-account resume rejection opens one fresh thread with the queued input on the same stage`, async t => {
+  const h = await harness(t,engine,{accounts:true}); h.scheduler.start();
+  await until(h.parked); const tree = h.session().worktree;
+  h.local.options.env[engine === 'codex' ? 'CODEX_FIXTURE_REJECT_RESUME' : 'FIXTURE_REJECT_NATIVE_LOAD'] = '1';
+  const switched = await h.api(`/cockpit/sessions/${h.stageId}/switch-account`,{accountId:'acct-b'});
+  assert.equal(switched.status,200,JSON.stringify(switched));
+  assert.equal((await h.api(`/stages/${h.stageId}/input?attempt=1`,{body:'接着检查第二项'})).status,202);
+  await until(() => h.stage().attempts === 3 && h.session().rounds.at(-1)?.inputs.some(i => i.text === '接着检查第二项') && h.session().state === 'review');
+  assert.equal(h.session().worktree,tree);assert.equal(h.session().account.id,'acct-b');
+  if (engine !== 'claude-code') {
+    assert.ok(h.inboxMethods(2).some(e=>e.method===(engine==='codex'?'thread/resume':'session/load')));
+    assert.ok(h.inboxMethods(3).some(e=>e.method===(engine==='codex'?'thread/start':'session/new')));
+  }
+  assert.match(h.inboxMethods(3).find(e=>e.kind==='prompt').line,/接着检查第二项/);
+});
+
+for (const engine of ['codex','agy']) test(`${engine} quota error retries on the standby account`, async t=>{
+  const h=await harness(t,engine,{accounts:true,idleTimeoutMs:0});
+  h.local.options.env.COCKPIT_FIXTURE_LIMIT_ACCOUNT='acct-a'; h.scheduler.start();
+  await until(()=>h.stage().attempts===2 && h.session().rounds.at(-1)?.state === 'review' && h.inboxMethods(2).some(e=>e.kind==='prompt'));
+  assert.equal(h.session().account.id,'acct-b');assert.equal(h.inboxMethods(2).filter(e=>e.kind==='prompt').length,1);
+});
+
+test('pinning the same running account keeps the active process alive and shields it from global switch', async t => {
+  const h = await harness(t, 'claude-code', { idleTimeoutMs: 0, accounts: true });
+  h.scheduler.start();
+  await until(() => h.session().state === 'review' && h.session().account?.id === 'acct-a');
+  const pidBefore = h.receipt(1).pid;
+
+  // 仅勾选「锁定账号」（不换号）：不应回收/杀掉运行中进程
+  const pinned = await h.api(`/cockpit/sessions/${h.stageId}/switch-account`, { accountId: 'acct-a', pinToSession: true });
+  assert.equal(pinned.status, 200, JSON.stringify(pinned.body));
+  assert.equal(pinned.body.retiredActive, false);
+  assert.equal(processAlive(pidBefore), true);
+
+  // 此时全局切换引擎主号到 acct-b，已锁定的会话不受影响
+  const activated = await h.api('/cockpit/engines/claude-code/accounts/acct-b/activate', {});
+  assert.equal(activated.status, 200, JSON.stringify(activated.body));
+  assert.equal(activated.body.retiredSessions, 0);
+  assert.equal(processAlive(pidBefore), true);
+  assert.equal(h.stage().status, 'claimed');
 });

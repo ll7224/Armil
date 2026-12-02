@@ -8,7 +8,8 @@ import { LiveBoard, type ConnectionState } from '../live-board.js';
 import { AuthError, StreamGoneError, StreamUnsupportedError, streamSessionEvents } from '../sse.js';
 import { CockpitNotificationTracker, sendCockpitNotification, shouldSuppressCockpitNotification } from '../notifications.js';
 import { desktopSessionTerminal, type SessionTerminal, type TerminalSession } from '../session-terminal.js';
-import { agentsForProject, applySessionStreamPatch, buildProcessBlocks, cockpitProjects, disambiguateProjectNames, projectRowTooltip, reorderProjectIds, SessionViewCache, summarizeProjectAdd, type CockpitProjectInspectResult, type CockpitProjectRemoveResponse, coercePermissionMode, countActiveLocalSessions, defaultPermissionModeForEngine, diffFileStatusLabel, effectiveAgentModels, effectiveSessionWorkspaceMode, engineLabel, contextThreshold, formatContextTokens, formatQuotaReset, formatSessionContextUsage, promptCacheLines, formatSessionModelHint, formatWorktreeChangeStatus, groupActiveSessionsByProject, isArchivedSession, isValidSessionModelDraft, isWorktreePinned, isWorktreeUnloaded, normalizeSystemEvents, permissionModeLabel, permissionModes, permissionModesForEngine, resolveDefaultWorkspaceMode, resolveModelEffortMeta, resolveNewSessionProject, RUNNING_SILENCE_HINT_MS, runningSilenceMs, sessionDuration, sessionGroups, sessionLabel, sessionModelOptions, sessionStatusDot, shortModelLabel, skillCatalogVersionKey, splitDiffFilePath, suggestWorktreeBranchName, type ActivityIconKind, type CockpitAgent, type CockpitEngineStatus, type CockpitItem, type CockpitProject, type CockpitSnapshot, type DisplaySystemEvent, type InterventionCategory, type LocalDiffResponse, type ProcessBlock, type ResolvedEffortMeta, type SessionAttachment, type SessionDeletePreview, type SessionInput, type SessionInputSkill, type SessionModelOption, type SessionRound, type SessionStep, type SessionStreamPatch, type SessionSystemEvent, type SkillEngine, type WorktreeCleanupTarget, type WorktreeFile, type WorktreeInventoryItem, type WorktreeTreeResponse, latestSessionTokenSpeed, roundTokenSpeed } from '../cockpit.js';
+import { agentsForProject, applySessionStreamPatch, buildProcessBlocks, cockpitProjects, disambiguateProjectNames, projectRowTooltip, reorderProjectIds, SessionViewCache, summarizeProjectAdd, type CockpitEngineId, type CockpitProjectAccountPolicy, type CockpitProjectInspectResult, type CockpitProjectRemoveResponse, coercePermissionMode, countActiveLocalSessions, defaultPermissionModeForEngine, diffFileStatusLabel, effectiveAgentModels, effectiveSessionWorkspaceMode, engineLabel, contextThreshold, formatContextTokens, formatQuotaReset, formatSessionContextUsage, promptCacheLines, formatSessionModelHint, formatWorktreeChangeStatus, groupActiveSessionsByProject, isArchivedSession, isValidSessionModelDraft, isWorktreePinned, isWorktreeUnloaded, normalizeSystemEvents, permissionModeLabel, permissionModes, permissionModesForEngine, resolveDefaultWorkspaceMode, resolveModelEffortMeta, resolveNewSessionProject, RUNNING_SILENCE_HINT_MS, runningSilenceMs, sessionDuration, sessionGroups, sessionLabel, sessionModelOptions, sessionStatusDot, shortModelLabel, skillCatalogVersionKey, splitDiffFilePath, suggestWorktreeBranchName, type ActivityIconKind, type CockpitAgent, type CockpitEngineStatus, type CockpitItem, type CockpitProject, type CockpitSnapshot, type DisplaySystemEvent, type InterventionCategory, type LocalDiffResponse, type ProcessBlock, type ResolvedEffortMeta, type SessionAttachment, type SessionDeletePreview, type SessionInput, type SessionInputSkill, type SessionModelOption, type SessionRound, type SessionStep, type SessionStreamPatch, type SessionSystemEvent, type SkillEngine, type WorktreeCleanupTarget, type WorktreeFile, type WorktreeInventoryItem, type WorktreeTreeResponse, latestSessionTokenSpeed, roundTokenSpeed } from '../cockpit.js';
+import { EnginesAccountsController } from './engines-accounts-controller.js';
 import { formatWorktreeBytes, isBlockedInventoryItem, isDirtyInventoryItem, WORKTREE_KIND_LABELS } from './worktrees-settings.js';
 import type { TaskEvent, WorkspaceMode } from '../types.js';
 import { questionCardHtml, readAllQuestionDrafts, readQuestionAnswers } from './question-card.js';
@@ -972,6 +973,7 @@ interface CockpitShellRefs {
   nav: HTMLElement | null;
   content: HTMLElement | null;
   skillsHost: HTMLElement | null;
+  enginesHost: HTMLElement | null;
   contextMenu: HTMLElement | null;
   projectMenu: HTMLElement | null;
   confirmDialog: HTMLDialogElement | null;
@@ -1222,7 +1224,7 @@ export class CockpitApp {
     /** 路径输入弹层：添加项目；带 relocate 时是给失联项目重新定位文件夹 */
     | { kind: 'project-add-path'; path: string; inspecting: boolean; result?: CockpitProjectInspectResult; error?: string; relocate?: { projectId: string; projectName: string } }
     | { kind: 'project-rename'; projectId: string; name: string; defaultName: string; error?: string }
-    | { kind: 'project-settings'; projectId: string; setupCommand: string; cleanupCommand: string; error?: string }
+    | { kind: 'project-settings'; projectId: string; setupCommand: string; cleanupCommand: string; accountPolicies: Record<CockpitEngineId, { mode: 'inherit' | 'pin' | 'allowlist'; allowedAccountIds: string[]; blockRelays: boolean }>; dirtyEngines: CockpitEngineId[]; error?: string }
     | { kind: 'project-remove'; projectId: string; projectName: string; loading: boolean; preview?: CockpitProjectRemoveResponse; choice: 'unload' | 'keep'; error?: string }
     | { kind: 'workbench-unsaved'; action: 'close-tab' | 'close-workbench'; tabId?: string; files: string[]; saving?: boolean; error?: string } = null;
   private confirmDialogKey = '';
@@ -1231,12 +1233,13 @@ export class CockpitApp {
   private deletePreviewSeq = 0;
   private projectCleanupSeq = 0;
   private railPopover: 'engines' | 'theme' | 'core' | null = null;
-  private activeView: 'sessions' | 'skills' = 'sessions';
+  private activeView: 'sessions' | 'skills' | 'engines' = 'sessions';
   private navCollapsed = false;
   private enginesRefreshing = false;
   private currentTheme: 'system' | 'light' | 'dark' = savedTheme();
   private enginePopoverKey = '';
   private readonly skillsCtrl: SkillsController;
+  private readonly enginesCtrl: EnginesAccountsController;
   private readonly slashCtrl: SlashController;
   /** 最近一次轮询带回的技能目录版本键（旧核心不报告时为 undefined） */
   private skillCatalogKey?: string;
@@ -1313,6 +1316,19 @@ export class CockpitApp {
       renderMarkdown: md => sessionMarkdown(md),
       onInvalidateSlash: () => this.slashCtrl.clearCache(),
       onStateChanged: () => this.renderRailState(),
+    });
+    this.enginesCtrl = new EnginesAccountsController({
+      host: () => this.getShellRefs()?.enginesHost ?? this.root.querySelector<HTMLElement>('[data-cockpit-engines-host]'),
+      client: this.client,
+      opener: this.opener,
+      isOnline: () => this.online,
+      onClose: () => {
+        this.activeView = 'sessions';
+        this.render();
+      },
+      onMutated: () => {
+        void this.refresh();
+      },
     });
     this.slashCtrl = new SlashController({
       root: this.root,
@@ -1418,7 +1434,7 @@ export class CockpitApp {
           </div>
         </div>
       </aside>
-      <div class="cockpit-body" data-cockpit-body style="--nav-w:${this.navWidthPx}px"><nav class="cockpit-nav" aria-label="会话" data-cockpit-nav></nav><div class="cockpit-nav-resize" data-nav-resize role="separator" aria-orientation="vertical" aria-label="调整会话列表宽度" tabindex="0" title="拖动调整宽度，双击恢复默认宽度"></div><section class="cockpit-content" aria-label="会话内容" data-cockpit-content></section><section class="cockpit-skills-host" aria-label="技能管理" data-cockpit-skills-host hidden></section></div>
+      <div class="cockpit-body" data-cockpit-body style="--nav-w:${this.navWidthPx}px"><nav class="cockpit-nav" aria-label="会话" data-cockpit-nav></nav><div class="cockpit-nav-resize" data-nav-resize role="separator" aria-orientation="vertical" aria-label="调整会话列表宽度" tabindex="0" title="拖动调整宽度，双击恢复默认宽度"></div><section class="cockpit-content" aria-label="会话内容" data-cockpit-content></section><section class="cockpit-skills-host" aria-label="技能管理" data-cockpit-skills-host hidden></section><section class="cockpit-engines-host" aria-label="引擎与账号管理" data-cockpit-engines-host hidden></section></div>
       <div class="slash-popover" data-slash-popover role="listbox" aria-label="技能与命令" hidden></div>
       <div class="cockpit-context-menu" data-session-context-menu role="menu" aria-label="会话操作" hidden></div>
       <div class="cockpit-context-menu" data-project-menu role="menu" aria-label="项目操作" hidden></div>
@@ -1454,6 +1470,9 @@ export class CockpitApp {
             return;
           }
         }
+        if (ev && (ev.type === 'cockpit.engines.updated' || ev.type === 'cockpit.accounts.updated') && this.activeView === 'engines') {
+          void this.enginesCtrl.load();
+        }
         void this.refresh();
       },
       onState: state => {
@@ -1480,6 +1499,7 @@ export class CockpitApp {
     this.stopRunningClockTimer();
     this.cancelStreamRender();
     this.stopSessionStream();
+    this.enginesCtrl.destroy();
     this.lifetime.abort(); this.live?.stop(); clearTimeout(this.pollTimer);
     clearTimeout(this.projectNoticeTimer); clearTimeout(this.projectInspectTimer);
     this.attachments.clearAll();
@@ -1515,6 +1535,7 @@ export class CockpitApp {
     const content = (body ? findDirectChild(body, el => el.hasAttribute('data-cockpit-content')) : undefined)
       ?? this.root.querySelector<HTMLElement>('[data-cockpit-content]');
     const skillsHost = body ? findDirectChild(body, el => el.hasAttribute('data-cockpit-skills-host')) ?? null : null;
+    const enginesHost = body ? findDirectChild(body, el => el.hasAttribute('data-cockpit-engines-host')) ?? null : null;
     const contextMenu = findDirectChild(main, el => el.hasAttribute('data-session-context-menu')) ?? null;
     const projectMenu = findDirectChild(main, el => el.hasAttribute('data-project-menu')) ?? null;
     const confirmDialog = (findDirectChild(main, el => el.hasAttribute('data-session-confirm')) as HTMLDialogElement | undefined) ?? null;
@@ -1529,6 +1550,7 @@ export class CockpitApp {
       nav,
       content,
       skillsHost,
+      enginesHost,
       contextMenu,
       projectMenu,
       confirmDialog,
@@ -2181,6 +2203,7 @@ export class CockpitApp {
     const feedback = sessionRefs ? sessionRefs.feedback : this.root.querySelector<HTMLElement>('[data-cockpit-feedback]');
     if (feedback) { feedback.textContent = this.error || this.loadError; feedback.hidden = !(this.error || this.loadError); }
     if (this.activeView === 'skills') { this.stopRunningClockTimer(); this.skillsCtrl.render(); }
+    else if (this.activeView === 'engines') { this.stopRunningClockTimer(); this.enginesCtrl.render(); }
     this.renderContextMenu();
     this.renderProjectMenu();
     this.renderConfirmDialog();
@@ -2219,7 +2242,25 @@ export class CockpitApp {
           : '暂未获取到额度信息';
       detailHtml = `<div class="cockpit-engine-sub"><span>${esc(quotaNote)}</span><span class="n">${status.modelCount} 模型</span></div>`;
     }
-    const accountLine = status.accountLabel ? `<div class="cockpit-engine-account">${esc(status.accountLabel)}</div>` : '';
+    const previewAccounts = status.accountsPreview ?? [];
+    let accountLine = status.accountLabel ? `<div class="cockpit-engine-account">${esc(status.accountLabel)}</div>` : '';
+    if (previewAccounts.length >= 2) {
+      const optionsHtml = previewAccounts.map(acc => {
+        const suffix = !acc.enabled ? ' (已停用)'
+          : acc.status === 'cooling' ? ' (冷却中)'
+            : acc.status === 'auth_expired' ? ' (需重登)'
+              : acc.status === 'unauthenticated' ? ' (未登录)'
+                : acc.kind === 'relay' ? ' (中转)'
+                  : '';
+        const selected = acc.id === status.activeAccountId ? ' selected' : '';
+        return `<option value="${esc(acc.id)}"${selected}${acc.enabled && acc.status === 'ready' ? '' : ' disabled'}>${esc(acc.label + suffix)}</option>`;
+      }).join('');
+      accountLine = `<div class="cockpit-engine-account-switch"><select class="cockpit-engine-account-select" data-quick-switch-account="${esc(status.engine)}" aria-label="切换 ${esc(engineLabel(status.engine))} 账号"${this.online ? '' : ' disabled'}>${optionsHtml}</select></div>`;
+    }
+    const poolSummary = status.poolSummary;
+    const poolLine = poolSummary
+      ? `<div class="cockpit-engine-pool-meta"><span>池内 ${poolSummary.ready}/${poolSummary.total} 可用</span><span>${poolSummary.rotationEnabled ? '自动轮换开' : '自动轮换关'}</span></div>`
+      : '';
     const alertHtml = status.lastRuntimeAlert
       ? `<div class="cockpit-engine-alert" role="status"><span>告警：${esc(status.lastRuntimeAlert.summary)}</span><span class="n">${esc(since(status.lastRuntimeAlert.at))}</span></div>`
       : status.error
@@ -2228,7 +2269,7 @@ export class CockpitApp {
     const skillText = typeof status.skillCount === 'number'
       ? `${status.skillCount} 技能${status.skillErrorCount ? ` · ${status.skillErrorCount} 告警` : ''}`
       : '技能目录';
-    const footHtml = `<div class="cockpit-engine-skills-row"><span class="n">${esc(skillText)}</span><button type="button" class="btn-ghost cockpit-engine-skills-link" data-open-skills-engine="${esc(status.engine)}">管理技能 →</button></div>`;
+    const footHtml = `<div class="cockpit-engine-skills-row"><span class="n">${esc(skillText)}</span><span class="cockpit-engine-card-links"><button type="button" class="btn-ghost cockpit-engine-skills-link" data-open-engines-view="${esc(status.engine)}">管理账号 →</button><button type="button" class="btn-ghost cockpit-engine-skills-link" data-open-skills-engine="${esc(status.engine)}">管理技能 →</button></span></div>`;
     return `<div class="cockpit-engine-card${toneClass}" data-engine-card="${esc(status.engine)}">
       <div class="cockpit-engine-card-head">
         <span class="cockpit-engine-name"><span class="cockpit-rail-dot${dotClass}" aria-hidden="true"></span><strong>${esc(engineLabel(status.engine))}</strong>${status.version ? `<code class="cockpit-engine-ver">v${esc(status.version)}</code>` : ''}</span>
@@ -2236,6 +2277,7 @@ export class CockpitApp {
       </div>
       ${accountLine}
       ${detailHtml}
+      ${poolLine}
       ${alertHtml}
       ${footHtml}
     </div>`;
@@ -2244,21 +2286,26 @@ export class CockpitApp {
   private renderRailState(): void {
     const shell = this.getShellRefs();
     const inSkills = this.activeView === 'skills';
+    const inEngines = this.activeView === 'engines';
+    const inSubView = inSkills || inEngines;
     const body = shell ? shell.body : this.root.querySelector<HTMLElement>('[data-cockpit-body]');
     if (body) {
       body.classList.toggle('is-skills-view', inSkills);
-      body.classList.toggle('is-nav-collapsed', !inSkills && this.navCollapsed);
+      body.classList.toggle('is-engines-view', inEngines);
+      body.classList.toggle('is-nav-collapsed', !inSubView && this.navCollapsed);
     }
     const skillsHost = shell ? shell.skillsHost : this.root.querySelector<HTMLElement>('[data-cockpit-skills-host]');
     if (skillsHost) skillsHost.hidden = !inSkills;
+    const enginesHost = shell ? shell.enginesHost : this.root.querySelector<HTMLElement>('[data-cockpit-engines-host]');
+    if (enginesHost) enginesHost.hidden = !inEngines;
     const navBtn = shell ? shell.navBtn : this.root.querySelector<HTMLButtonElement>('[data-rail-toggle-nav]');
     if (navBtn) {
-      navBtn.setAttribute('aria-pressed', String(!inSkills && !this.navCollapsed));
-      navBtn.classList.toggle('is-active', !inSkills && !this.navCollapsed);
+      navBtn.setAttribute('aria-pressed', String(!inSubView && !this.navCollapsed));
+      navBtn.classList.toggle('is-active', !inSubView && !this.navCollapsed);
     }
     const navTip = shell ? shell.navTip : this.root.querySelector<HTMLElement>('[data-rail-nav-tip]');
     if (navTip) {
-      navTip.textContent = inSkills ? '返回驾驶舱会话' : this.navCollapsed ? '驾驶舱会话 · 展开列表' : '驾驶舱会话 · 收起列表';
+      navTip.textContent = inSubView ? '返回驾驶舱会话' : this.navCollapsed ? '驾驶舱会话 · 展开列表' : '驾驶舱会话 · 收起列表';
     }
 
     const engines = this.data?.engines ?? [];
@@ -2289,6 +2336,7 @@ export class CockpitApp {
     if (enginesToggle) {
       enginesToggle.classList.toggle('has-alert', alertCount > 0);
       enginesToggle.classList.toggle('is-open', this.railPopover === 'engines');
+      enginesToggle.classList.toggle('is-active', inEngines);
       enginesToggle.setAttribute('aria-expanded', String(this.railPopover === 'engines'));
     }
     const enginesBadge = shell ? shell.enginesBadge : this.root.querySelector<HTMLElement>('[data-rail-engines-badge]');
@@ -2311,9 +2359,12 @@ export class CockpitApp {
         this.enginePopoverKey = nextKey;
         enginesPanel.innerHTML = `<div class="cockpit-popover-head">
           <div><div class="cockpit-popover-title">本机 CLI 引擎状态</div><div class="cockpit-popover-sub">${latestProbe ? `${esc(since(latestProbe))}前检查` : '等待探测'} · 换号自动感知</div></div>
-          <button type="button" class="btn-line cockpit-refresh-btn${anyRefreshing ? ' is-spinning' : ''}" data-cockpit-engines-refresh${!this.online || anyRefreshing ? ' disabled' : ''}>${RAIL_ICONS.refresh}<span>${anyRefreshing ? '刷新中' : '刷新'}</span></button>
+          <div class="cockpit-popover-head-actions">
+            <button type="button" class="btn-line" data-open-engines-view${!this.online ? ' disabled' : ''}>扫描 / 管理</button>
+            <button type="button" class="btn-line cockpit-refresh-btn${anyRefreshing ? ' is-spinning' : ''}" data-cockpit-engines-refresh${!this.online || anyRefreshing ? ' disabled' : ''}>${RAIL_ICONS.refresh}<span>${anyRefreshing ? '刷新' : '刷新'}</span></button>
+          </div>
         </div>
-        <div class="cockpit-engine-cards">${engines.length ? engines.map(status => this.renderEngineCardHtml(status)).join('') : '<p class="setup-note">当前核心尚未返回本机引擎状态。</p>'}</div>`;
+        <div class="cockpit-engine-cards">${engines.length ? engines.map(status => this.renderEngineCardHtml(status)).join('') : '<div class="cockpit-engine-empty"><p class="setup-note">尚未检测到可用的本机 CLI 引擎。</p><button type="button" class="btn-ink" data-open-engines-view>扫描 / 添加本机 CLI</button></div>'}</div>`;
       }
     }
 
@@ -3113,12 +3164,19 @@ export class CockpitApp {
     const agentEmpty = content.querySelector<HTMLElement>('[data-new-agent-empty]');
     if (agentEmpty) {
       const project = this.newProject();
+      const noGlobalAgents = Boolean(this.data?.available && !this.data.agents.length);
       const empty = Boolean(this.data?.available && this.data.agents.length && project && !agents.length);
       const missing = project?.pathExists === false;
-      agentEmpty.hidden = !empty && !missing;
-      agentEmpty.textContent = missing
-        ? `「${project!.name}」的目录不存在，可能已被移动或删除。重新定位文件夹后再开会话。`
-        : empty ? `没有能用于「${project!.name}」的 Agent。在工厂的设置里给 Agent 加上这个项目，重启核心后生效。` : '';
+      agentEmpty.hidden = !noGlobalAgents && !empty && !missing;
+      if (missing) {
+        agentEmpty.textContent = `「${project!.name}」的目录不存在，可能已被移动或删除。重新定位文件夹后再开会话。`;
+      } else if (noGlobalAgents) {
+        agentEmpty.innerHTML = `<span>尚未接入任何本机 CLI 引擎（Claude Code / Codex / agy）。</span> <button type="button" class="btn-line" data-open-engines-view>扫描 / 添加本机 CLI</button>`;
+      } else if (empty) {
+        agentEmpty.textContent = `没有能用于「${project!.name}」的 Agent。在工厂的设置里给 Agent 加上这个项目，重启核心后生效。`;
+      } else {
+        agentEmpty.textContent = '';
+      }
     }
     this.syncNewAgentControl();
     this.syncNewWorkspaceControls();
@@ -3208,7 +3266,11 @@ export class CockpitApp {
     const activeWbTab = activeWorkbenchTab(this.workbench);
     const wbDiffOpen = Boolean(this.workbench.open && activeWbTab?.kind === 'diff');
     const wbFileOpen = Boolean(this.workbench.open && activeWbTab?.kind === 'file');
-    const headerKey = JSON.stringify([item.workItem.title, archived, origin, originExists, session.state, session.rounds.length, session.pendingInputs.length, session.approvals.some(a => a.status === 'pending'), wsMode, isGitRepo, unloaded, pinned, changeStatus, session.workspace?.appliedAt, session.workspace?.hasArchivedSnapshot, session.workspace?.archiveDirty, session.workspace?.archiveUnmergedCommits, noticeText, hookError, displayBranch, session.worktree, hasSessionId, session.canAccept, session.resume, session.restart, session.handoff, session.hibernated, session.retireAfterTurn, session.changes, resume, this.online, this.busy, this.escapeOptions, this.sessionMoreMenuOpen, wbDiffOpen, wbFileOpen, item.stage.status, item.stage.attempts, sessionLabel(item)]);
+    const engineStatus = this.data?.engines?.find(candidate => candidate.engine === engine);
+    const engineAccountsPreview = engineStatus?.accountsPreview ?? [];
+    const activeSessionAccountId = item.workItem.accountId ?? session.account?.id ?? engineStatus?.activeAccountId;
+    const projectPolicy = cockpitProjects(this.data).find(p => p.id === item.workItem.projectId)?.accountPolicies?.[engine as CockpitEngineId];
+    const headerKey = JSON.stringify([item.workItem.title, archived, origin, originExists, session.state, session.rounds.length, session.pendingInputs.length, session.approvals.some(a => a.status === 'pending'), wsMode, isGitRepo, unloaded, pinned, changeStatus, session.workspace?.appliedAt, session.workspace?.hasArchivedSnapshot, session.workspace?.archiveDirty, session.workspace?.archiveUnmergedCommits, noticeText, hookError, displayBranch, session.worktree, hasSessionId, session.canAccept, session.resume, session.restart, session.handoff, session.hibernated, session.retireAfterTurn, session.account, session.rotationNotice, engineAccountsPreview, activeSessionAccountId, projectPolicy, item.workItem.accountPinned, session.changes, resume, this.online, this.busy, this.escapeOptions, this.sessionMoreMenuOpen, wbDiffOpen, wbFileOpen, item.stage.status, item.stage.attempts, sessionLabel(item)]);
     if (head.dataset.headerKey !== headerKey) {
       head.dataset.headerKey = headerKey;
       const wsBadge = wsMode === 'local'
@@ -3274,12 +3336,33 @@ export class CockpitApp {
       const acceptButton = session.canAccept
         ? `<button class="session-head-icon-btn is-accept" type="button" data-session-accept aria-label="验收通过" title="验收通过"${this.online && !this.busy ? '' : ' disabled'}>${HEAD_ICONS.accept}</button>`
         : '';
+      let accountBadgeHtml = '';
+      if (engineAccountsPreview.length >= 2 && !archived && session.state !== 'accepted') {
+        const opts = engineAccountsPreview.map(acc => {
+          const tag = !acc.enabled ? ' · 停用'
+            : acc.status === 'cooling' ? ' · 冷却'
+              : acc.status === 'auth_expired' ? ' · 需重登'
+                : acc.status === 'unauthenticated' ? ' · 未登录'
+                  : acc.kind === 'relay' ? ' · 中转'
+                    : '';
+          const selected = acc.id === activeSessionAccountId ? ' selected' : '';
+          const forbidden = !acc.enabled || acc.status !== 'ready' || (projectPolicy?.blockRelays && (acc.kind === 'relay' || acc.routeKind === 'relay'))
+            || (projectPolicy && projectPolicy.mode !== 'inherit' && !projectPolicy.allowedAccountIds.includes(acc.id));
+          return `<option value="${esc(acc.id)}"${selected}${forbidden ? ' disabled' : ''}>${esc(acc.label + tag)}</option>`;
+        }).join('');
+        accountBadgeHtml = `<select class="session-account-select" data-session-account-select="${esc(item.stage.id)}" aria-label="当前会话账号" title="在当前对话内原地切换账号（不新开会话）"${this.online && !this.busy ? '' : ' disabled'}>${opts}</select><label class="cockpit-policy-check"><input type="checkbox" data-session-account-pin="${esc(item.stage.id)}"${item.workItem.accountPinned ? ' checked' : ''}${this.online && !this.busy ? '' : ' disabled'}>锁定账号</label>`;
+      } else if (session.account?.label || engineStatus?.accountLabel) {
+        accountBadgeHtml = `<span class="session-account-pill" data-session-account-pill title="当前会话账号">${esc(session.account?.label ?? engineStatus?.accountLabel ?? '')}</span>`;
+      }
+      const notice = session.rotationNotice;
+      const canConfirm = notice?.hadSideEffects && notice.targetAccountId && ['needs_attention', 'failed'].includes(item.stage.status) && !archived;
+      const rotationBannerHtml = notice ? `<div class="session-rotation-banner${notice.hadSideEffects ? ' is-warn' : ''}" data-session-rotation-banner role="status"><span>${esc(notice.reason)}${notice.toAccount ? ` → ${esc(notice.toAccount)}` : ''}</span>${canConfirm ? `<button type="button" class="btn-line" data-session-rotation-confirm="${esc(item.stage.id)}" data-attempt="${item.stage.attempts}"${this.online && !this.busy ? '' : ' disabled'}>核对后继续</button>` : ''}</div>` : '';
       const menuActionsHtml = [settlementMenuItems, pinMenuItem, escapeMenuItems].filter(Boolean).join('');
       const moreOpen = this.sessionMoreMenuOpen;
       const moreMenuHtml = `<span class="session-more-anchor"><button type="button" class="session-head-icon-btn${moreOpen ? ' is-open' : ''}" data-session-more-toggle aria-label="更多操作与会话信息" aria-haspopup="menu" aria-expanded="${moreOpen ? 'true' : 'false'}" title="更多">${HEAD_ICONS.more}</button><div class="session-more-menu" data-session-more-menu role="menu" aria-label="会话操作与状态"${moreOpen ? '' : ' hidden'}><div class="session-more-info session-meta"><div class="session-more-info-row"><span class="session-more-id n">#${callsign(item.workItem.id)}</span><span class="session-status">${esc(sessionLabel(item))}</span></div><div class="session-more-badges">${this.sessionProjectBadge(item)}${wsBadge}${unloadedBadge}${changeBadgeHtml}</div><div class="session-more-ref">${refHtml}</div></div>${menuActionsHtml ? `<div class="session-more-sep"></div><div class="session-more-actions">${menuActionsHtml}</div>` : ''}</div></span>`;
-      head.innerHTML = `<div class="session-title-row"><h1 class="session-head-title" title="${esc(item.workItem.title)}">${esc(item.workItem.title)}</h1><span class="session-head-actions">${acceptButton}${moreMenuHtml}<button type="button" class="session-head-icon-btn${wbDiffOpen ? ' is-active' : ''}" data-session-diff-open aria-label="${esc(diffLabel)}"${diffTitle}${diffDisabled ? ' disabled' : ''}>${HEAD_ICONS.diff}${hasChanges ? '<span class="session-head-dot" aria-hidden="true"></span>' : ''}</button>${filesButton}</span></div>`;
+      head.innerHTML = `<div class="session-title-row"><h1 class="session-head-title" title="${esc(item.workItem.title)}">${esc(item.workItem.title)}</h1><span class="session-head-actions">${accountBadgeHtml}${acceptButton}${moreMenuHtml}<button type="button" class="session-head-icon-btn${wbDiffOpen ? ' is-active' : ''}" data-session-diff-open aria-label="${esc(diffLabel)}"${diffTitle}${diffDisabled ? ' disabled' : ''}>${HEAD_ICONS.diff}${hasChanges ? '<span class="session-head-dot" aria-hidden="true"></span>' : ''}</button>${filesButton}</span></div>`;
       if (bannersEl) {
-        const bannersHtml = `${originHtml}${noticeHtml}${hookErrorHtml}${unloadedBanner}${resume}`;
+        const bannersHtml = `${originHtml}${rotationBannerHtml}${noticeHtml}${hookErrorHtml}${unloadedBanner}${resume}`;
         bannersEl.innerHTML = bannersHtml;
         bannersEl.hidden = !bannersHtml;
       }
@@ -3468,10 +3551,12 @@ export class CockpitApp {
     const hintsEl = refs ? refs.hints : content.querySelector<HTMLElement>('[data-session-compose-hints]');
     if (hintsEl) {
       const modelHint = formatSessionModelHint(session.model);
+      const sessionAgent = this.data?.agents.find(candidate => candidate.id === (item.stage.agentId ?? item.workItem.requestedAgents?.develop));
+      const sessionEngineLabel = engineLabel(sessionAgent?.engine ?? 'claude-code');
       const hintSpans: string[] = [];
-      if (session.retireAfterTurn) hintSpans.push('<span class="setup-note">检测到 agy 切换账号，当前轮结束后将自动回收旧账号进程</span>');
+      if (session.retireAfterTurn) hintSpans.push(`<span class="setup-note">检测到 ${esc(sessionEngineLabel)} 切换账号，当前轮结束后将自动回收旧账号进程（不新开会话）</span>`);
       if (session.hibernated && !archived && session.hibernated.reason === 'account_changed') {
-        hintSpans.push('<span class="setup-note">已随 agy 切号回收旧账号进程；发消息将按新账号自动恢复</span>');
+        hintSpans.push(`<span class="setup-note">已随 ${esc(sessionEngineLabel)} 切号回收旧账号进程；发消息将按新账号在原对话自动恢复</span>`);
       } else if (session.state === 'interrupted' && this.canEditSessionControls(item)) {
         if (!session.resume?.available && session.restart?.available) {
           const restartAction = session.restart.kind === 'switch' ? '重试交接' : '重新开始';
@@ -5737,6 +5822,18 @@ export class CockpitApp {
         this.openSkillsView(target.dataset.openSkillsEngine as SkillsViewTab);
         return;
       }
+      if (target.hasAttribute('data-open-engines-view')) {
+        const eng = target.dataset.openEnginesView;
+        const engineId = (eng === 'claude-code' || eng === 'codex' || eng === 'agy') ? eng : undefined;
+        this.railPopover = null;
+        this.openEnginesView(engineId);
+        return;
+      }
+      if (target.dataset.sessionRotationConfirm) {
+        const stageId = target.dataset.sessionRotationConfirm;
+        void this.action(async () => { await this.client.confirmAccountRotation(stageId, Number(target.dataset.attempt)); });
+        return;
+      }
       if (target.dataset.skillsTab) {
         this.skillsCtrl.setTab(target.dataset.skillsTab as SkillsViewTab);
         return;
@@ -5933,7 +6030,7 @@ export class CockpitApp {
         return;
       }
       if (target.hasAttribute('data-rail-toggle-nav')) {
-        if (this.activeView === 'skills') {
+        if (this.activeView === 'skills' || this.activeView === 'engines') {
           this.activeView = 'sessions';
           this.render();
         } else {
@@ -6593,6 +6690,52 @@ export class CockpitApp {
         return;
       }
       const input = event.target as HTMLSelectElement;
+      if (input.dataset.quickSwitchAccount) {
+        const eng = input.dataset.quickSwitchAccount as CockpitEngineId;
+        void this.quickSwitchEngineAccount(eng, input.value);
+        return;
+      }
+      if (input.dataset.sessionAccountSelect) {
+        void this.switchSessionAccount(input.dataset.sessionAccountSelect, input.value, Boolean(this.root.querySelector<HTMLInputElement>('[data-session-account-pin]')?.checked));
+        return;
+      }
+      if (checkbox.dataset.sessionAccountPin) {
+        const id = this.root.querySelector<HTMLSelectElement>('[data-session-account-select]')?.value;
+        if (id) void this.switchSessionAccount(checkbox.dataset.sessionAccountPin, id, checkbox.checked);
+        return;
+      }
+      if (input.dataset.projectPolicyMode && this.confirmDialog?.kind === 'project-settings') {
+        const eng = input.dataset.projectPolicyMode as CockpitEngineId;
+        const mode = input.value === 'pin' ? 'pin' : input.value === 'allowlist' ? 'allowlist' : 'inherit';
+        const p = this.confirmDialog.accountPolicies[eng];
+        const first = p.allowedAccountIds[0] ?? this.data?.engines?.find(e => e.engine === eng)?.accountsPreview?.find(a => a.enabled && a.status === 'ready')?.id;
+        p.mode = mode;
+        if (mode === 'pin') p.allowedAccountIds = first ? [first] : [];
+        if (!this.confirmDialog.dirtyEngines.includes(eng)) this.confirmDialog.dirtyEngines.push(eng);
+        this.confirmDialogKey = '';
+        this.renderConfirmDialog();
+        return;
+      }
+      if (checkbox.dataset.projectAllowAccount && checkbox.dataset.engine && this.confirmDialog?.kind === 'project-settings') {
+        const eng = checkbox.dataset.engine as CockpitEngineId;
+        const p = this.confirmDialog.accountPolicies[eng];
+        const id = checkbox.dataset.projectAllowAccount;
+        p.allowedAccountIds = [...p.allowedAccountIds.filter(value => value !== id), ...(checkbox.checked ? [id] : [])];
+        if (!this.confirmDialog.dirtyEngines.includes(eng)) this.confirmDialog.dirtyEngines.push(eng);
+        return;
+      }
+      if (input.dataset.projectPolicyAccount && this.confirmDialog?.kind === 'project-settings') {
+        const eng = input.dataset.projectPolicyAccount as CockpitEngineId;
+        this.confirmDialog.accountPolicies[eng].allowedAccountIds = Array.from(input.selectedOptions, o => o.value).filter(Boolean);
+        if (!this.confirmDialog.dirtyEngines.includes(eng)) this.confirmDialog.dirtyEngines.push(eng);
+        return;
+      }
+      if (checkbox.dataset.projectPolicyBlockRelays && this.confirmDialog?.kind === 'project-settings') {
+        const eng = checkbox.dataset.projectPolicyBlockRelays as CockpitEngineId;
+        this.confirmDialog.accountPolicies[eng].blockRelays = checkbox.checked;
+        if (!this.confirmDialog.dirtyEngines.includes(eng)) this.confirmDialog.dirtyEngines.push(eng);
+        return;
+      }
       if (input.hasAttribute('data-cockpit-theme')) { this.applyTheme(input.value as 'system' | 'light' | 'dark'); this.renderRailState(); }
       if (input.hasAttribute('data-skills-project')) {
         this.skillsCtrl.setProject(input.value);
@@ -8310,7 +8453,29 @@ export class CockpitApp {
       const defaultName = project.workspaceDir?.split(/[\\/]+/).filter(Boolean).at(-1) ?? project.id;
       this.confirmDialog = { kind: 'project-rename', projectId, name: project.customName ? project.name : '', defaultName };
     } else if (action === 'settings') {
-      this.confirmDialog = { kind: 'project-settings', projectId, setupCommand: project.worktree?.setupCommand ?? '', cleanupCommand: project.worktree?.cleanupCommand ?? '' };
+      const policies: Record<CockpitEngineId, { mode: 'inherit' | 'pin' | 'allowlist'; allowedAccountIds: string[]; blockRelays: boolean }> = {
+        'claude-code': { mode: 'inherit', allowedAccountIds: [], blockRelays: false },
+        codex: { mode: 'inherit', allowedAccountIds: [], blockRelays: false },
+        agy: { mode: 'inherit', allowedAccountIds: [], blockRelays: false },
+      };
+      for (const eng of ['claude-code', 'codex', 'agy'] as const) {
+        const existing = project.accountPolicies?.[eng];
+        if (existing) {
+          policies[eng] = {
+            mode: existing.mode,
+            allowedAccountIds: [...(existing.allowedAccountIds ?? [])],
+            blockRelays: Boolean(existing.blockRelays),
+          };
+        }
+      }
+      this.confirmDialog = {
+        kind: 'project-settings',
+        projectId,
+        setupCommand: project.worktree?.setupCommand ?? '',
+        cleanupCommand: project.worktree?.cleanupCommand ?? '',
+        accountPolicies: policies,
+        dirtyEngines: [],
+      };
     } else {
       this.openProjectRemoveDialog(projectId, projectName);
       return;
@@ -8373,12 +8538,28 @@ export class CockpitApp {
     if (dlg?.kind !== 'project-settings' || this.busy) return;
     const setupCommand = dlg.setupCommand.trim();
     const cleanupCommand = dlg.cleanupCommand.trim();
-    const error = await this.patchProject(dlg.projectId, { worktree: { setupCommand: setupCommand || null, cleanupCommand: cleanupCommand || null } });
+    const patch: import('../cockpit.js').CockpitProjectPatch = {
+      worktree: { setupCommand: setupCommand || null, cleanupCommand: cleanupCommand || null },
+    };
+    if (dlg.dirtyEngines.length) {
+      const accountPolicies: NonNullable<import('../cockpit.js').CockpitProjectPatch['accountPolicies']> = {};
+      for (const eng of dlg.dirtyEngines) {
+        const p = dlg.accountPolicies[eng];
+        if (!p) continue;
+        accountPolicies[eng] = {
+          mode: p.mode,
+          allowedAccountIds: p.mode === 'inherit' ? [] : p.allowedAccountIds,
+          blockRelays: p.blockRelays,
+        };
+      }
+      patch.accountPolicies = accountPolicies;
+    }
+    const error = await this.patchProject(dlg.projectId, patch);
     if (this.confirmDialog?.kind !== 'project-settings') return;
     if (error) { this.confirmDialog.error = error; this.confirmDialogKey = ''; this.renderConfirmDialog(); return; }
     const name = cockpitProjects(this.data).find(project => project.id === dlg.projectId)?.name ?? dlg.projectId;
     this.closeConfirmDialog();
-    this.showProjectNotice(`已保存「${name}」的项目设置，下次创建或恢复 Worktree 时生效`);
+    this.showProjectNotice(`已保存「${name}」的项目设置，保存后立即生效`);
   }
 
   /** 从列表移除：先预检（运行中会话阻断、外部终端占用阻断、未合入 Worktree 需选择处理方式） */
@@ -8784,7 +8965,7 @@ export class CockpitApp {
         return JSON.stringify([dlg.kind, dlg.projectId, dlg.error ?? '', this.online, this.busy]);
       case 'project-settings': {
         const project = cockpitProjects(this.data).find(candidate => candidate.id === dlg.projectId);
-        return JSON.stringify([dlg.kind, dlg.projectId, dlg.error ?? '', this.online, this.busy,
+        return JSON.stringify([dlg.kind, dlg.projectId, dlg.accountPolicies, dlg.error ?? '', this.online, this.busy,
           project ? [project.name, project.workspaceDir, project.pathExists, project.gitRoot, project.relativeSubdir, project.currentBranch, project.headSha, project.remoteLabel, project.isGitRepo, project.origin] : null]);
       }
       case 'project-remove':
@@ -9089,7 +9270,7 @@ export class CockpitApp {
         </div>
       </form>`;
     } else if (this.confirmDialog.kind === 'project-settings') {
-      const { projectId, setupCommand, cleanupCommand, error } = this.confirmDialog;
+      const { projectId, setupCommand, cleanupCommand, accountPolicies, error } = this.confirmDialog;
       const project = cockpitProjects(this.data).find(candidate => candidate.id === projectId);
       const facts: Array<[string, string]> = [];
       if (project?.workspaceDir) facts.push(['本地路径', project.pathExists === false ? `${project.workspaceDir}（不存在）` : project.workspaceDir]);
@@ -9101,6 +9282,30 @@ export class CockpitApp {
         if (project.remoteLabel) facts.push(['远端', project.remoteLabel]);
       }
       facts.push(['来源', project?.origin === 'config' ? '核心配置文件' : '在驾驶舱添加']);
+      const hasCustomPolicy = (['claude-code', 'codex', 'agy'] as const).some(eng => {
+        const p = accountPolicies[eng];
+        return p && (p.mode !== 'inherit' || p.blockRelays);
+      });
+      const policyRows = (['claude-code', 'codex', 'agy'] as const).map(eng => {
+        const p = accountPolicies[eng] ?? { mode: 'inherit' as const, allowedAccountIds: [], blockRelays: false };
+        const accounts = this.data?.engines?.find(e => e.engine === eng)?.accountsPreview ?? [];
+        const accountOpts = accounts.length
+          ? accounts.map(acc => `<option value="${esc(acc.id)}"${p.allowedAccountIds.includes(acc.id) ? ' selected' : ''}>${esc(acc.label)}</option>`).join('')
+          : '<option value="">（无已配置账号）</option>';
+        const choices = new Map(accounts.map(a => [a.id, a.label]));
+        for (const id of p.allowedAccountIds) if (!choices.has(id)) choices.set(id, id);
+        const allowlist = p.mode === 'allowlist' ? `<div class="cockpit-policy-choices" role="group" aria-label="${esc(engineLabel(eng))} 允许的账号">${[...choices].map(([id,label]) => `<label class="cockpit-policy-check"><input type="checkbox" data-engine="${esc(eng)}" data-project-allow-account="${esc(id)}"${p.allowedAccountIds.includes(id) ? ' checked' : ''}${disabled}>${esc(label)}</label>`).join('') || '请先添加账号'}</div>` : '';
+        return `<div class="cockpit-policy-row" data-project-policy-engine="${esc(eng)}">
+          <strong>${esc(engineLabel(eng))}</strong>
+          <select class="cockpit-policy-select" data-project-policy-mode="${esc(eng)}" aria-label="${esc(engineLabel(eng))} 账号策略"${disabled}>
+            <option value="inherit"${p.mode === 'inherit' ? ' selected' : ''}>跟随全局池</option>
+            <option value="allowlist"${p.mode === 'allowlist' ? ' selected' : ''}>账号白名单</option>
+            <option value="pin"${p.mode === 'pin' ? ' selected' : ''}>固定账号</option>
+          </select>
+          ${p.mode === 'pin' ? `<select aria-label="固定账号" class="cockpit-policy-select" data-project-policy-account="${esc(eng)}"${disabled}>${accountOpts}</select>` : ''}
+          <label class="cockpit-policy-check"><input type="checkbox" data-project-policy-block-relays="${esc(eng)}"${p.blockRelays ? ' checked' : ''}${disabled}><span>禁用中转</span></label>${allowlist}
+        </div>`;
+      }).join('');
       dialog.innerHTML = `<form class="cockpit-confirm-card" data-project-settings-form>
         <h2>项目设置</h2>
         <p class="cockpit-confirm-target">${esc(project?.name ?? projectId)}</p>
@@ -9108,6 +9313,11 @@ export class CockpitApp {
         <label class="cockpit-branch-field"><span>Worktree 准备命令</span><input type="text" class="cockpit-branch-input" data-project-setup-input value="${esc(setupCommand)}" maxlength="2000" placeholder="例如：cp $AGENT_OS_PROJECT_DIR/.env .env" autocomplete="off" spellcheck="false"${disabled}></label>
         <label class="cockpit-branch-field"><span>Worktree 清理命令</span><input type="text" class="cockpit-branch-input" data-project-cleanup-input value="${esc(cleanupCommand)}" maxlength="2000" placeholder="例如：./scripts/stop-dev.sh" autocomplete="off" spellcheck="false"${disabled}></label>
         <p class="cockpit-confirm-desc">准备命令在新建或恢复 Worktree 后执行（120 秒超时），清理命令在卸载或删除 Worktree 前执行（60 秒超时）；留空则不执行。保存后立即生效，不用重启核心。</p>
+        <details class="cockpit-project-policies-details" data-project-policies-details${hasCustomPolicy ? ' open' : ''}>
+          <summary>账号策略（可选）</summary>
+          <p class="cockpit-confirm-desc">默认所有项目共用全局账号池；可为此项目固定账号、选择白名单或禁用中转。</p>
+          <div class="cockpit-policy-list">${policyRows}</div>
+        </details>
         <p class="cockpit-confirm-error" data-project-settings-error role="alert"${error ? '' : ' hidden'}>${esc(error ?? '')}</p>
         <div class="cockpit-confirm-actions">
           <button type="button" class="btn-line" data-confirm-cancel${this.busy ? ' disabled' : ''}>取消</button>
@@ -9413,6 +9623,51 @@ export class CockpitApp {
     this.slashCtrl.close();
     this.renderRailState();
     this.skillsCtrl.open(tab, focusSkillName, focusSkillId);
+  }
+
+  private openEnginesView(engine?: CockpitEngineId): void {
+    this.activeView = 'engines';
+    this.railPopover = null;
+    this.modelEffortPopover = null;
+    this.permissionPopover = null;
+    this.agentPopoverOpen = false;
+    this.closeContextMenu();
+    this.closeProjectMenu();
+    this.slashCtrl.close();
+    this.renderRailState();
+    void this.enginesCtrl.open(engine);
+  }
+
+  private async quickSwitchEngineAccount(engine: CockpitEngineId, accountId: string): Promise<void> {
+    if (!this.online || !accountId) return;
+    try {
+      await this.client.activateCockpitAccount(engine, accountId);
+      await this.refresh();
+    } catch (error) {
+      this.error = `切换 ${engineLabel(engine)} 账号失败：${(error as Error).message}`;
+      this.enginePopoverKey = '';
+      this.render();
+    }
+  }
+
+  private async switchSessionAccount(stageId: string, accountId: string, pinToSession: boolean): Promise<void> {
+    if (!this.online || !accountId) return;
+    const prevAccountId = this.current?.workItem.accountId ?? this.current?.session.account?.id;
+    await this.action(async () => {
+      const res = await this.client.switchCockpitSessionAccount(stageId, { accountId, pinToSession });
+      const label = res.account?.label
+        ?? this.data?.engines?.flatMap(e => e.accountsPreview ?? []).find(acc => acc.id === accountId)?.label
+        ?? accountId;
+      const sameAccount = prevAccountId === accountId && !res.retiredActive;
+      const modeMsg = sameAccount
+        ? (pinToSession ? `已锁定本会话账号为「${label}」（不参与自动轮换）` : `已取消本会话账号锁定（当前使用「${label}」）`)
+        : res.retiredActive
+          ? `已切换到「${label}」，下一条消息将在原对话内以新账号自动继续`
+          : `已切换到「${label}」，当前轮结束后将在原对话内自动衔接新账号`;
+      if (this.current) {
+        this.worktreeNotice = { workItemId: this.current.workItem.id, text: modeMsg };
+      }
+    });
   }
 
   private closeCompetingPopovers(): void {

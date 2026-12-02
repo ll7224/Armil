@@ -128,6 +128,8 @@ export type InterruptedAttempt =
 
 /** 本会话交接的请求：交给谁、谁发起、按 requestId 幂等，补充说明随目标 Agent 的第一条输入送达 */
 export interface SessionSwitch {
+  /** 自动账号接力，仍由相同 Agent 沿原阶段续接，不记为一次人工交接。 */
+  accountContinuation?: string;
   requestId: string;
   agentId: string;
   actor: string;

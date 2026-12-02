@@ -34,7 +34,7 @@ test('SQLite v57 migration creates local_projects and config allows 0-project lo
   const { db } = openDatabase(join(root, 'core.db'));
   t.after(() => db.close());
 
-  assert.equal(LATEST_SCHEMA_VERSION, 57);
+  assert.ok(LATEST_SCHEMA_VERSION >= 57);
   const table = db.prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'local_projects'").get();
   assert.equal(table?.name, 'local_projects');
 
