@@ -9,6 +9,7 @@ import {
   promptCacheFields,
   nonNegativeInt,
   positiveInt,
+  selectSingleRequestMetric,
   sessionConclusion,
   sessionStepKind,
   type IncrementalReplayParser,
@@ -16,6 +17,7 @@ import {
   type SessionInput,
   type SessionRound,
   type SessionStep,
+  type SingleRequestMetric,
 } from './session.js';
 
 type Value = Record<string, any>;
@@ -666,8 +668,10 @@ class CodexAppServerReplayParser implements CodexReplayParser {
     for (const saved of parseRollout(rolloutLog)) {
       const round = this.rounds.get(saved.codexTurnId);
       if (!round) continue;
-      // rollout 里的每轮输出 token 与耗时（#251 tok/s）补给实时日志里没有的轮次
+      // rollout 里的每轮输出 token、单次请求速度与耗时（#251 tok/s）补给实时日志里没有的轮次
       if (round.outputTokens === undefined && saved.outputTokens !== undefined) round.outputTokens = saved.outputTokens;
+      if (round.lastRequestOutputTokens === undefined && saved.lastRequestOutputTokens !== undefined) round.lastRequestOutputTokens = saved.lastRequestOutputTokens;
+      if (round.lastRequestDurationMs === undefined && saved.lastRequestDurationMs !== undefined) round.lastRequestDurationMs = saved.lastRequestDurationMs;
       if (round.durationMs === undefined && saved.durationMs !== undefined && round.state !== 'running') round.durationMs = saved.durationMs;
       if (round.state === 'running' || !saved.settled) continue;
       this.reconciledRolloutSteps.set(saved.codexTurnId, mergeRoundWithRollout(round, saved));
@@ -765,6 +769,8 @@ function parseRollout(log: string, after?: string, before?: string): RolloutRoun
   let lastTotalOut: number | undefined;
   let turnBaseOut: number | undefined;
   let turnFallbackOut = 0;
+  let activeReqStartMs: number | undefined;
+  let turnRequests: SingleRequestMetric[] = [];
   const modernUserEvents = rows.some(row => row.type === 'event_msg' && row.payload?.type === 'item_completed' && row.payload.item?.type === 'UserMessage');
   const hasUserEvents = modernUserEvents || rows.some(row => row.type === 'event_msg' && row.payload?.type === 'user_message');
   const complete = (status?: string, error?: unknown, text?: string, settled = false, endTimeMs?: number) => {
@@ -772,13 +778,20 @@ function parseRollout(log: string, after?: string, before?: string): RolloutRoun
       if (current.durationMs === undefined && activeTurnStartMs !== undefined && endTimeMs !== undefined && Number.isFinite(endTimeMs) && endTimeMs > activeTurnStartMs) {
         current.durationMs = endTimeMs - activeTurnStartMs;
       }
+      const bestReq = selectSingleRequestMetric(turnRequests);
+      if (bestReq) {
+        current.lastRequestOutputTokens = bestReq.outputTokens;
+        current.lastRequestDurationMs = bestReq.durationMs;
+      }
       finish(current, status, error, text);
       current.settled = settled;
     }
     current = undefined;
     activeTurnStartMs = undefined;
+    activeReqStartMs = undefined;
     turnBaseOut = undefined;
     turnFallbackOut = 0;
+    turnRequests = [];
     tools.clear();
   };
   for (const [index, row] of rows.entries()) {
@@ -791,24 +804,34 @@ function parseRollout(log: string, after?: string, before?: string): RolloutRoun
       complete();
       activeTurn = String(payload.turn_id ?? '');
       activeTurnStartMs = Number.isFinite(time) ? time : undefined;
+      activeReqStartMs = activeTurnStartMs;
       continue;
     }
     if (event === 'token_count' && object(payload.info)) {
       const totalOut = parseCodexOutputTokens(payload.info.total ?? payload.info.total_token_usage);
       const lastOut = parseCodexOutputTokens(payload.info.last ?? payload.info.last_token_usage);
+      const prevTotalOut = lastTotalOut;
       if (inside && current) {
+        let reqOut: number | undefined;
         if (totalOut !== undefined) {
           if (turnBaseOut === undefined) {
-            turnBaseOut = lastTotalOut !== undefined && totalOut >= lastTotalOut
-              ? lastTotalOut
+            turnBaseOut = prevTotalOut !== undefined && totalOut >= prevTotalOut
+              ? prevTotalOut
               : (lastOut !== undefined && totalOut >= lastOut ? totalOut - lastOut : 0);
           }
           const delta = Math.max(0, totalOut - turnBaseOut);
           if (delta > 0) current.outputTokens = delta;
+          const stepDelta = prevTotalOut !== undefined ? totalOut - prevTotalOut : lastOut;
+          if (stepDelta !== undefined && stepDelta > 0) reqOut = lastOut !== undefined && lastOut > 0 ? lastOut : stepDelta;
           lastTotalOut = totalOut;
         } else if (lastOut !== undefined && lastOut > 0) {
           turnFallbackOut += lastOut;
           current.outputTokens = turnFallbackOut;
+          reqOut = lastOut;
+        }
+        if (reqOut !== undefined && reqOut > 0 && activeReqStartMs !== undefined && Number.isFinite(time) && time > activeReqStartMs) {
+          turnRequests.push({ outputTokens: reqOut, durationMs: time - activeReqStartMs });
+          activeReqStartMs = time;
         }
       } else if (totalOut !== undefined) {
         lastTotalOut = totalOut;
@@ -823,6 +846,7 @@ function parseRollout(log: string, after?: string, before?: string): RolloutRoun
       if (!current) {
         current = { codexTurnId: activeTurn, settled: false, number: rounds.length + 1, inputs: [], steps: [], state: 'running', source: 'terminal' };
         if (activeTurnStartMs === undefined && Number.isFinite(time)) activeTurnStartMs = time;
+        if (activeReqStartMs === undefined && Number.isFinite(time)) activeReqStartMs = time;
         rounds.push(current);
       }
       current.inputs.push({ seq: 1_000_000 + index, text: user, at, delivered: true });
@@ -849,6 +873,7 @@ function parseRollout(log: string, after?: string, before?: string): RolloutRoun
           // use this shape too). Keep explicit execution status when available.
           if (step.status === 'running') delete step.status;
         }
+        if (Number.isFinite(time)) activeReqStartMs = time;
       }
     } else if (event === 'context_compacted' || (event === 'item_completed' && (payload.item?.type === 'ContextCompaction' || payload.item?.type === 'contextCompaction'))) {
       if (current.steps.at(-1)?.kind !== 'compact') {
@@ -861,6 +886,7 @@ function parseRollout(log: string, after?: string, before?: string): RolloutRoun
         step.status = statusOf(item, true);
         if (!step.output) step.output = display(item.aggregated_output ?? item.result ?? item.error);
       }
+      if (item?.type !== 'Reasoning' && Number.isFinite(time)) activeReqStartMs = time;
     } else if (event === 'task_complete' || event === 'turn_complete') {
       complete(payload.status, payload.error, typeof payload.last_agent_message === 'string' ? payload.last_agent_message : undefined, true, Number.isFinite(time) ? time : undefined);
     } else if (event === 'turn_aborted') { complete('interrupted', undefined, undefined, true, Number.isFinite(time) ? time : undefined); }

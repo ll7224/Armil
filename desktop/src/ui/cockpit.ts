@@ -127,6 +127,15 @@ const WB_ICONS = {
   refresh: '<svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M20 12a8 8 0 1 1-2.3-5.6"/><path d="M20 4v5h-5"/></svg>',
   quote: '<svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2Z"/></svg>',
 };
+const HEAD_ICONS = {
+  more: '<svg viewBox="0 0 20 20" width="18" height="18" fill="currentColor" aria-hidden="true"><circle cx="4.5" cy="10" r="1.35"/><circle cx="10" cy="10" r="1.35"/><circle cx="15.5" cy="10" r="1.35"/></svg>',
+  diff: '<svg viewBox="0 0 20 20" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M10 4.5v6.5M6.75 7.75h6.5M6.75 14.5h6.5"/></svg>',
+  files: '<svg viewBox="0 0 20 20" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="3.5" width="14" height="13" rx="2.2"/><path d="M12.5 3.5v13"/></svg>',
+  accept: '<svg viewBox="0 0 20 20" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="10" cy="10" r="6.8"/><path d="m7.2 10.2 2 2 3.8-4.1"/></svg>',
+  apply: '<svg viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M8 2.5v7.5m0 0-2.6-2.6M8 10l2.6-2.6M3 12.8h10"/></svg>',
+  branch: '<svg viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="4.5" cy="3.5" r="1.6"/><circle cx="4.5" cy="12.5" r="1.6"/><circle cx="11.5" cy="6.5" r="1.6"/><path d="M4.5 5.1v5.8M11.5 8.1a3 3 0 0 1-3 3H4.5"/></svg>',
+  external: '<svg viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M9.5 3H13v3.5M13 3 7.5 8.5M11.5 9.2v2.6A1.2 1.2 0 0 1 10.3 13H4.2A1.2 1.2 0 0 1 3 11.8V5.7a1.2 1.2 0 0 1 1.2-1.2h2.6"/></svg>',
+};
 const PERMISSION_DETAILS = {
   default: {
     description: '由你逐项批准需要授权的操作',
@@ -344,7 +353,7 @@ export function sessionLogKey(
   },
 ): string {
   const roundStates = rounds.map(round => [
-    round.number, round.state, round.durationMs, round.outputTokens, round.outputDurationMs, round.thinkingTokens, round.source,
+    round.number, round.state, round.durationMs, round.outputTokens, round.outputDurationMs, round.lastRequestOutputTokens, round.lastRequestDurationMs, round.thinkingTokens, round.source,
     round.inputs.map(input => [input.seq, input.at, input.delivered, contentSignature(input.text), input.attachments?.map(item => item.id), input.skills?.map(item => item.name)]),
     round.steps.map(step => [step.kind, step.id, step.name, step.status,
       contentSignature(step.text), structuredSignature(step.input ?? {}), contentSignature(step.output)]),
@@ -798,7 +807,7 @@ function roundRenderKey(
   worktree?: string,
 ): string {
   return JSON.stringify([
-    round.number, round.state, round.durationMs, round.outputTokens, round.outputDurationMs, round.thinkingTokens, round.source,
+    round.number, round.state, round.durationMs, round.outputTokens, round.outputDurationMs, round.lastRequestOutputTokens, round.lastRequestDurationMs, round.thinkingTokens, round.source,
     isLatestRound, showSpeaker, roundSpeaker, worktree ?? '',
     round.inputs.map(input => [
       input.seq, input.at, input.delivered,
@@ -990,6 +999,7 @@ interface CockpitSessionRefs {
   content: HTMLElement;
   workItemId: string;
   head: HTMLElement;
+  banners: HTMLElement | null;
   log: HTMLElement;
   scrollBottomBtn: HTMLButtonElement | null;
   threshold: HTMLElement;
@@ -1009,6 +1019,27 @@ interface CockpitSessionRefs {
   hints: HTMLElement;
   feedback: HTMLElement | null;
   diff: HTMLElement | null;
+}
+
+/** 左侧会话列表宽度（可拖拽调整并持久化） */
+const NAV_DEFAULT_WIDTH_PX = 300;
+const NAV_MIN_WIDTH_PX = 200;
+const NAV_MAX_WIDTH_PX = 480;
+const NAV_MIN_CONTENT_PX = 420;
+function clampNavWidthPx(px: number, bodyWidth?: number): number {
+  const safe = Number.isFinite(px) ? Math.round(px) : NAV_DEFAULT_WIDTH_PX;
+  const maxByBody = bodyWidth && bodyWidth > NAV_MIN_WIDTH_PX + NAV_MIN_CONTENT_PX
+    ? Math.min(NAV_MAX_WIDTH_PX, Math.floor(bodyWidth - NAV_MIN_CONTENT_PX))
+    : NAV_MAX_WIDTH_PX;
+  return Math.max(NAV_MIN_WIDTH_PX, Math.min(maxByBody, safe));
+}
+function loadNavWidthPx(): number {
+  return clampNavWidthPx(loadPreference<number>('cockpitNavWidthPx', NAV_DEFAULT_WIDTH_PX));
+}
+function saveNavWidthPx(px: number, bodyWidth?: number): number {
+  const clamped = clampNavWidthPx(px, bodyWidth);
+  savePreference('cockpitNavWidthPx', clamped);
+  return clamped;
 }
 
 /** 仅按浅层结构读取单个轮次内已展开的步骤/分组/折叠图片组，避免全日志 querySelectorAll。 */
@@ -1099,6 +1130,7 @@ export class CockpitApp {
   private newProjectId = loadPreference<string>('newSessionProject', '') || '';
   private projectPopoverOpen = false;
   private contextPopoverOpen = false;
+  private sessionMoreMenuOpen = false;
   /** 关掉过的上下文阈值提示：「阶段:尝试:级别」，同一级别不再出现，升到 85% 时再提示一次 */
   private dismissedThresholds = new Set<string>();
   private effortFallbackNotice = '';
@@ -1217,6 +1249,8 @@ export class CockpitApp {
   /** 右侧分屏文件与改动工作台（NX-07 / NX-08）：多 Tab、拖拽分屏、CM6 宿主、文件树与轻编辑；切换会话后重置 */
   private workbench: WorkbenchState = createWorkbenchState();
   private workbenchWidthPct = WORKBENCH_DEFAULT_WIDTH_PCT;
+  private navWidthPx = NAV_DEFAULT_WIDTH_PX;
+  private navResizeCleanup?: () => void;
   private wbAutoSave = false;
   private wbTreeOpen = false;
   private wbTreeQuery = '';
@@ -1259,6 +1293,7 @@ export class CockpitApp {
     private readonly editorHostFactory: FileEditorHostFactory = defaultFileEditorHostFactory()) {
     this.data = initial;
     this.workbenchWidthPct = loadWorkbenchWidthPct();
+    this.navWidthPx = loadNavWidthPx();
     this.wbAutoSave = loadWorkbenchAutoSave();
     this.wbTreeOpen = loadWorkbenchTreeOpen();
     for (const id of CockpitApp.loadCollapsedProjects(client.baseUrl)) this.collapsedProjects.add(id);
@@ -1383,7 +1418,7 @@ export class CockpitApp {
           </div>
         </div>
       </aside>
-      <div class="cockpit-body" data-cockpit-body><nav class="cockpit-nav" aria-label="会话" data-cockpit-nav></nav><section class="cockpit-content" aria-label="会话内容" data-cockpit-content></section><section class="cockpit-skills-host" aria-label="技能管理" data-cockpit-skills-host hidden></section></div>
+      <div class="cockpit-body" data-cockpit-body style="--nav-w:${this.navWidthPx}px"><nav class="cockpit-nav" aria-label="会话" data-cockpit-nav></nav><div class="cockpit-nav-resize" data-nav-resize role="separator" aria-orientation="vertical" aria-label="调整会话列表宽度" tabindex="0" title="拖动调整宽度，双击恢复默认宽度"></div><section class="cockpit-content" aria-label="会话内容" data-cockpit-content></section><section class="cockpit-skills-host" aria-label="技能管理" data-cockpit-skills-host hidden></section></div>
       <div class="slash-popover" data-slash-popover role="listbox" aria-label="技能与命令" hidden></div>
       <div class="cockpit-context-menu" data-session-context-menu role="menu" aria-label="会话操作" hidden></div>
       <div class="cockpit-context-menu" data-project-menu role="menu" aria-label="项目操作" hidden></div>
@@ -1438,6 +1473,7 @@ export class CockpitApp {
   stop(): void {
     this.cancelActiveEffortDrag();
     this.cancelWorkbenchResize();
+    this.cancelNavResize();
     this.clearWorkbenchTimers();
     this.destroyEditorHost();
     this.destroyDiffHost();
@@ -1528,6 +1564,7 @@ export class CockpitApp {
     const chatPane = (workspace ? findDirectChild(workspace, el => el.hasAttribute('data-session-chat-pane')) : undefined) ?? content;
     const workbench = workspace ? findDirectChild(workspace, el => el.hasAttribute('data-session-workbench')) : undefined;
     const head = findDirectChild(chatPane, el => el.hasAttribute('data-session-head'));
+    const banners = findDirectChild(chatPane, el => el.hasAttribute('data-session-banners')) ?? null;
     const logShell = findDirectChild(chatPane, el => el.classList.contains('session-log-shell'));
     const log = (logShell ? findDirectChild(logShell, el => el.hasAttribute('data-session-log')) : undefined)
       ?? findDirectChild(chatPane, el => el.hasAttribute('data-session-log'));
@@ -1553,6 +1590,7 @@ export class CockpitApp {
       content,
       workItemId,
       head,
+      banners,
       log,
       scrollBottomBtn: scrollBottomBtn ?? null,
       threshold,
@@ -1894,6 +1932,8 @@ export class CockpitApp {
     this.agentPopoverOpen = false;
     this.projectPopoverOpen = false;
     this.contextPopoverOpen = false;
+    this.sessionMoreMenuOpen = false;
+    this.escapeOptions = false;
     this.effortFallbackNotice = '';
     this.cancelActiveEffortDrag();
     this.render();
@@ -3041,13 +3081,13 @@ export class CockpitApp {
     const focusedInsideForm = Boolean(document.activeElement?.closest?.('[data-session-new]'));
     if (!existingForm || content.querySelector('[data-new-no-projects]') || (this.formKey !== key && !focusedInsideForm)) {
       this.formKey = key;
-      content.innerHTML = `<div class="cockpit-new"><div class="cockpit-new-inner"><div class="cockpit-new-head"><h1>开始新会话</h1><p class="cockpit-new-intro"><span data-new-project-wrap></span><span data-new-workspace-intro>本地目录运行，按轮读结果再验收</span></p></div>
+      content.innerHTML = `<div class="cockpit-new"><div class="cockpit-new-stage"><div class="cockpit-new-head"><h1>开始新会话</h1><p class="cockpit-new-intro"><span data-new-project-wrap></span><span data-new-workspace-intro>本地目录运行，按轮读结果再验收</span></p></div></div><div class="cockpit-new-compose-wrap"><div class="cockpit-new-inner">
         <div data-new-worktree-notice></div>
         ${this.data?.available === false ? `<p class="session-interrupted">${esc(this.data.reason)}</p><p class="setup-note">本机配置示例：<code>config/task-center.local.example.json</code></p>` : ''}
         <div class="cockpit-local-concurrency-banner" data-local-concurrency-notice role="status" hidden></div>
         <p class="session-interrupted" data-new-agent-empty role="status" hidden></p>
         <form data-session-new><div class="cockpit-composer"><div class="composer-attachments-slot" data-composer-attachments="new"></div><div class="composer-editor-wrap"><div id="cockpit-new-goal-editor" class="composer-editor" data-composer-editor="new" data-placeholder="描述要做的改动、排查的问题，或输入 / 调用技能与命令…" data-empty="true" data-maxlength="10000" role="textbox" aria-multiline="true" aria-label="目标" contenteditable="true"></div><textarea id="cockpit-new-goal" class="composer-value-mirror" name="goal" rows="4" maxlength="10000" tabindex="-1" aria-hidden="true">${esc(this.newGoal)}</textarea></div><div class="cockpit-composer-bar"><div class="cockpit-composer-controls">${ATTACH_CONTROL}<span class="cockpit-me-control" data-new-agent-wrap></span><span class="cockpit-ws-slot" data-new-workspace-wrap></span></div><div class="cockpit-composer-submit"><span class="cockpit-me-control" data-new-permission-wrap></span><span class="cockpit-me-control" data-new-model-wrap>${this.renderNewModelEffortControl(selectedAgent, controlsDisabled)}</span><button class="composer-round-btn" type="submit" data-mode="send" aria-label="开始会话" title="开始会话（⌘↩）">${ROUND_BUTTON_ICONS.send}</button></div></div></div><p class="session-feedback" data-cockpit-feedback role="alert" hidden></p></form>
-        <div class="cockpit-engine-strip" data-new-engine-strip hidden></div></div></div>`;
+        <div class="cockpit-engine-strip" data-new-engine-strip hidden></div></div></div></div>`;
       const newEditor = content.querySelector<HTMLElement>('[data-composer-editor="new"]');
       if (newEditor) {
         setComposerValue(newEditor, this.newGoal, this.slashCtrl.skillsForScope('new'), { forceAll: true });
@@ -3113,7 +3153,7 @@ export class CockpitApp {
         this.destroyEditorHost();
         this.destroyDiffHost();
         content.dataset.session = item.workItem.id;
-        content.innerHTML = `<div class="session-workspace" data-session-workspace><div class="session-chat-pane" data-session-chat-pane><header class="session-head" data-session-head></header><div class="session-log-shell"><div class="session-log" data-session-log tabindex="0" aria-label="按轮会话"></div><button type="button" class="session-scroll-bottom" data-session-scroll-bottom aria-label="回到底部" title="回到底部" hidden>${FLOW_ICONS.arrowDown}</button></div><div class="session-compose-wrap"><div data-session-threshold></div><div data-session-approvals></div><form data-session-compose><div class="cockpit-composer cockpit-composer-reply"><div class="composer-switch-strip" data-session-switch-strip hidden></div><div class="composer-attachments-slot" data-composer-attachments="${esc(item.workItem.id)}"></div><div class="composer-editor-wrap"><div id="session-input-editor" class="composer-editor" data-composer-editor="session" data-placeholder="" data-empty="true" data-maxlength="8000" role="textbox" aria-multiline="true" aria-label="给 Agent 的消息" contenteditable="true"></div><textarea id="session-input" class="composer-value-mirror" name="input" rows="2" maxlength="8000" tabindex="-1" aria-hidden="true"></textarea></div><div class="cockpit-composer-bar session-compose-actions"><div class="cockpit-composer-controls">${ATTACH_CONTROL}<div class="session-switch-slot" data-session-switch></div></div><div class="session-actions cockpit-composer-submit"><span class="cockpit-speed-readout n" data-session-speed hidden></span><div data-session-context></div><span class="cockpit-me-control cockpit-session-compose-controls" data-session-compose-controls></span><button class="composer-round-btn" type="submit" data-session-primary data-mode="idle" aria-label="发送">${ROUND_BUTTON_ICONS.idle}</button></div></div></div><div class="session-compose-foot"><span class="setup-note" data-input-note></span><span class="session-compose-hints" data-session-compose-hints hidden></span></div><p class="session-feedback" data-cockpit-feedback role="alert" hidden></p></form></div></div><div class="session-split-handle" data-workbench-resize role="separator" aria-orientation="vertical" aria-label="调整对话与工作台宽度" tabindex="0" title="拖动调整宽度，双击恢复默认宽度" hidden></div><section class="session-workbench-pane" data-session-workbench aria-label="文件与改动工作台" hidden><div class="wb-header" data-wb-header><div class="wb-tabs-bar" data-wb-tabs role="tablist" aria-label="已打开的文件与改动"></div><div class="wb-header-actions"><button type="button" class="wb-icon-btn" data-wb-toggle-tree aria-label="切换文件树" title="切换文件树" aria-pressed="false">${WB_ICONS.tree}</button><button type="button" class="wb-icon-btn" data-wb-maximize aria-label="展开工作台" title="展开工作台" aria-pressed="false">${WB_ICONS.expand}</button><button type="button" class="wb-icon-btn" data-wb-close aria-label="关闭工作台" title="关闭工作台（Esc）">${WB_ICONS.close}</button></div></div><div class="wb-body" data-wb-body><div class="wb-main" data-wb-main><aside class="wb-view session-diff" data-session-diff hidden role="tabpanel" tabindex="-1" aria-label="只读改动视图"></aside><aside class="wb-view session-diff session-file" data-session-file hidden role="tabpanel" tabindex="-1" aria-label="查看文件"></aside></div><aside class="wb-tree-pane" data-wb-tree-pane aria-label="工作区文件树" hidden></aside></div></section></div>`;
+        content.innerHTML = `<div class="session-workspace" data-session-workspace><div class="session-chat-pane" data-session-chat-pane><header class="session-head" data-session-head></header><div class="session-banners" data-session-banners hidden></div><div class="session-log-shell"><div class="session-log" data-session-log tabindex="0" aria-label="按轮会话"></div><button type="button" class="session-scroll-bottom" data-session-scroll-bottom aria-label="回到底部" title="回到底部" hidden>${FLOW_ICONS.arrowDown}</button></div><div class="session-compose-wrap"><div data-session-threshold></div><div data-session-approvals></div><form data-session-compose><div class="cockpit-composer cockpit-composer-reply"><div class="composer-switch-strip" data-session-switch-strip hidden></div><div class="composer-attachments-slot" data-composer-attachments="${esc(item.workItem.id)}"></div><div class="composer-editor-wrap"><div id="session-input-editor" class="composer-editor" data-composer-editor="session" data-placeholder="" data-empty="true" data-maxlength="8000" role="textbox" aria-multiline="true" aria-label="给 Agent 的消息" contenteditable="true"></div><textarea id="session-input" class="composer-value-mirror" name="input" rows="2" maxlength="8000" tabindex="-1" aria-hidden="true"></textarea></div><div class="cockpit-composer-bar session-compose-actions"><div class="cockpit-composer-controls">${ATTACH_CONTROL}<div class="session-switch-slot" data-session-switch></div></div><div class="session-actions cockpit-composer-submit"><span class="cockpit-speed-readout n" data-session-speed hidden></span><div data-session-context></div><span class="cockpit-me-control cockpit-session-compose-controls" data-session-compose-controls></span><button class="composer-round-btn" type="submit" data-session-primary data-mode="idle" aria-label="发送">${ROUND_BUTTON_ICONS.idle}</button></div></div></div><div class="session-compose-foot"><span class="setup-note" data-input-note></span><span class="session-compose-hints" data-session-compose-hints hidden></span></div><p class="session-feedback" data-cockpit-feedback role="alert" hidden></p></form></div></div><div class="session-split-handle" data-workbench-resize role="separator" aria-orientation="vertical" aria-label="调整对话与工作台宽度" tabindex="0" title="拖动调整宽度，双击恢复默认宽度" hidden></div><section class="session-workbench-pane" data-session-workbench aria-label="文件与改动工作台" hidden><div class="wb-header" data-wb-header><div class="wb-tabs-bar" data-wb-tabs role="tablist" aria-label="已打开的文件与改动"></div><div class="wb-header-actions"><button type="button" class="wb-icon-btn" data-wb-toggle-tree aria-label="切换文件树" title="切换文件树" aria-pressed="false">${WB_ICONS.tree}</button><button type="button" class="wb-icon-btn" data-wb-maximize aria-label="展开工作台" title="展开工作台" aria-pressed="false">${WB_ICONS.expand}</button><button type="button" class="wb-icon-btn" data-wb-close aria-label="关闭工作台" title="关闭工作台（Esc）">${WB_ICONS.close}</button></div></div><div class="wb-body" data-wb-body><div class="wb-main" data-wb-main><aside class="wb-view session-diff" data-session-diff hidden role="tabpanel" tabindex="-1" aria-label="只读改动视图"></aside><aside class="wb-view session-diff session-file" data-session-file hidden role="tabpanel" tabindex="-1" aria-label="查看文件"></aside></div><aside class="wb-tree-pane" data-wb-tree-pane aria-label="工作区文件树" hidden></aside></div></section></div>`;
         refs = this.captureSessionRefs(content, item.workItem.id);
         this.sessionRefs = refs;
         const draft = this.drafts.get(item.workItem.id) ?? '';
@@ -3129,6 +3169,7 @@ export class CockpitApp {
     }
     const { session } = item;
     const head = (refs?.head ?? content.querySelector<HTMLElement>('[data-session-head]'))!;
+    const bannersEl = refs?.banners ?? content.querySelector<HTMLElement>('[data-session-banners]');
     if (this.headerCustomModel.workItemId !== item.workItem.id) {
       this.headerCustomModel = { workItemId: item.workItem.id, open: false, draft: '' };
     }
@@ -3141,11 +3182,11 @@ export class CockpitApp {
     const hasSessionId = Boolean(session.sessionId);
     const escapeDisabled = this.online && !this.busy && hasSessionId ? '' : ' disabled';
     const escapeTitle = hasSessionId ? '' : ' title="会话尚未建立 session id，暂时无法在别处打开"';
-    const escapeAction = archived || session.state === 'elsewhere' || session.state === 'accepted'
+    const escapeMenuItems = archived || session.state === 'elsewhere' || session.state === 'accepted'
       || (session.state === 'interrupted' && !hasSessionId) ? '' : session.state === 'running' ? (this.escapeOptions
-      ? `<span class="session-escape-options"><button class="btn-line" data-session-escape-mode="wait"${escapeDisabled}${escapeTitle}>等这一轮结束后交出</button><button class="btn-line" data-session-escape-mode="interrupt"${escapeDisabled}${escapeTitle}>打断并交出</button></span>`
-      : `<button class="btn-line" data-session-escape${escapeDisabled}${escapeTitle}>在别处打开</button>`)
-      : `<button class="btn-line" data-session-escape-mode="now"${escapeDisabled}${escapeTitle}>在别处打开</button>`;
+      ? `<button type="button" class="cockpit-menu-row session-more-item" role="menuitem" data-session-escape-mode="wait"${escapeDisabled}${escapeTitle}>${HEAD_ICONS.external}<span>等这一轮结束后交出</span></button><button type="button" class="cockpit-menu-row session-more-item" role="menuitem" data-session-escape-mode="interrupt"${escapeDisabled}${escapeTitle}>${HEAD_ICONS.external}<span>打断并交出</span></button>`
+      : `<button type="button" class="cockpit-menu-row session-more-item" role="menuitem" data-session-escape${escapeDisabled}${escapeTitle}>${HEAD_ICONS.external}<span>在别处打开</span></button>`)
+      : `<button type="button" class="cockpit-menu-row session-more-item" role="menuitem" data-session-escape-mode="now"${escapeDisabled}${escapeTitle}>${HEAD_ICONS.external}<span>在别处打开</span></button>`;
     const origin = item.workItem.sessionSource;
     const originExists = Boolean(origin && this.data?.items.some(candidate => candidate.workItem.id === origin.workItemId));
     const originHtml = origin
@@ -3164,7 +3205,10 @@ export class CockpitApp {
       : '';
     const hookError = session.workspace?.hookError ?? '';
     const displayBranch = session.branch ?? session.workspace?.branch;
-    const headerKey = JSON.stringify([item.workItem.title, archived, origin, originExists, session.state, session.rounds.length, session.pendingInputs.length, session.approvals.some(a => a.status === 'pending'), wsMode, isGitRepo, unloaded, pinned, changeStatus, session.workspace?.appliedAt, session.workspace?.hasArchivedSnapshot, session.workspace?.archiveDirty, session.workspace?.archiveUnmergedCommits, noticeText, hookError, displayBranch, session.worktree, hasSessionId, session.canAccept, session.resume, session.restart, session.handoff, session.hibernated, session.retireAfterTurn, session.changes, resume, this.online, this.busy, this.escapeOptions, item.stage.status, item.stage.attempts, sessionLabel(item)]);
+    const activeWbTab = activeWorkbenchTab(this.workbench);
+    const wbDiffOpen = Boolean(this.workbench.open && activeWbTab?.kind === 'diff');
+    const wbFileOpen = Boolean(this.workbench.open && activeWbTab?.kind === 'file');
+    const headerKey = JSON.stringify([item.workItem.title, archived, origin, originExists, session.state, session.rounds.length, session.pendingInputs.length, session.approvals.some(a => a.status === 'pending'), wsMode, isGitRepo, unloaded, pinned, changeStatus, session.workspace?.appliedAt, session.workspace?.hasArchivedSnapshot, session.workspace?.archiveDirty, session.workspace?.archiveUnmergedCommits, noticeText, hookError, displayBranch, session.worktree, hasSessionId, session.canAccept, session.resume, session.restart, session.handoff, session.hibernated, session.retireAfterTurn, session.changes, resume, this.online, this.busy, this.escapeOptions, this.sessionMoreMenuOpen, wbDiffOpen, wbFileOpen, item.stage.status, item.stage.attempts, sessionLabel(item)]);
     if (head.dataset.headerKey !== headerKey) {
       head.dataset.headerKey = headerKey;
       const wsBadge = wsMode === 'local'
@@ -3174,8 +3218,8 @@ export class CockpitApp {
       const changeBadgeHtml = changeBadge
         ? `<span class="session-ws-change is-${changeBadge.tone}" data-worktree-change-status="${changeBadge.tone}" title="${esc(changeBadge.title)}">${esc(changeBadge.label)}</span>`
         : '';
-      const pinButton = wsMode === 'worktree'
-        ? `<button type="button" class="session-pin-toggle${pinned ? ' is-pinned' : ''}" data-session-pin-toggle aria-pressed="${pinned ? 'true' : 'false'}" title="${pinned ? '已锁定，豁免后台上限自动清理；点击取消锁定' : '锁定（不自动清理），豁免后台数量上限淘汰'}"${this.online && !this.busy ? '' : ' disabled'}>${pinned ? RAIL_ICONS.lock : RAIL_ICONS.unlock}<span>${pinned ? '已锁定' : '锁定'}</span></button>`
+      const pinMenuItem = wsMode === 'worktree'
+        ? `<button type="button" class="cockpit-menu-row session-more-item${pinned ? ' is-pinned' : ''}" role="menuitem" data-session-pin-toggle aria-pressed="${pinned ? 'true' : 'false'}" title="${pinned ? '已锁定，豁免后台上限自动清理；点击取消锁定' : '锁定（不自动清理），豁免后台数量上限淘汰'}"${this.online && !this.busy ? '' : ' disabled'}>${pinned ? RAIL_ICONS.lock : RAIL_ICONS.unlock}<span>${pinned ? '已锁定（取消）' : '锁定 Worktree'}</span></button>`
         : '';
       const refHtml = !isGitRepo
         ? `<code title="${esc(session.worktree ?? '')}">非 Git 目录</code>`
@@ -3185,7 +3229,11 @@ export class CockpitApp {
             ? `<code title="${esc(session.worktree)}">分离 HEAD</code>`
             : `<span>${wsMode === 'local' ? '正在启动本地会话…' : '正在创建 worktree…'}</span>`;
       const diffDisabled = !this.online || this.busy || !isGitRepo;
-      const diffTitle = isGitRepo ? '' : ' title="当前项目目录不是 Git 仓库，无改动视图"';
+      const hasChanges = Boolean(session.changes && (session.changes.additions > 0 || session.changes.deletions > 0));
+      const diffLabel = session.changes
+        ? `改动 (+${session.changes.additions} −${session.changes.deletions})`
+        : '查看改动';
+      const diffTitle = isGitRepo ? ` title="${esc(diffLabel)}"` : ' title="当前项目目录不是 Git 仓库，无改动视图"';
       const showWorktreeSettlement = wsMode === 'worktree' && isGitRepo && item.stage.attempts > 0;
       const showLocalToWorktree = wsMode === 'local' && isGitRepo && item.stage.attempts > 0;
       const localToWtReady = showLocalToWorktree && session.rounds.length > 0 && session.state !== 'running' && session.state !== 'elsewhere'
@@ -3198,7 +3246,7 @@ export class CockpitApp {
             ? ' title="会话在别处继续中，请先接回来再转出"'
             : ' title="保留当前对话上下文，在同项目下开出独立 Worktree 会话继续修改"';
       const localToWorktreeAction = showLocalToWorktree
-        ? `<button class="btn-line" type="button" data-session-local-to-worktree${localToWtTitle}${!this.online || this.busy || !localToWtReady ? ' disabled' : ''}>转到独立 Worktree…</button>`
+        ? `<button class="cockpit-menu-row session-more-item" type="button" role="menuitem" data-session-local-to-worktree${localToWtTitle}${!this.online || this.busy || !localToWtReady ? ' disabled' : ''}>${HEAD_ICONS.branch}<span>转到独立 Worktree…</span></button>`
         : '';
       const applyDisabled = !this.online || this.busy || session.state === 'running' || changeStatus?.kind === 'clean';
       const applyTitle = changeStatus?.kind === 'clean'
@@ -3207,8 +3255,8 @@ export class CockpitApp {
           ? ' title="等待当前轮次结束后可应用回主仓库"'
           : ' title="安全预检并将改动以未提交补丁应用回主仓库工作区"';
       const branchDisabled = !this.online || this.busy || session.state === 'running';
-      const settlementActions = showWorktreeSettlement
-        ? `<button class="btn-line" type="button" data-session-worktree-apply${applyTitle}${applyDisabled ? ' disabled' : ''}>应用回本地</button><button class="btn-line" type="button" data-session-worktree-branch${branchDisabled ? ' disabled' : ''}>创建分支</button>`
+      const settlementMenuItems = showWorktreeSettlement
+        ? `<button class="cockpit-menu-row session-more-item" type="button" role="menuitem" data-session-worktree-apply${applyTitle}${applyDisabled ? ' disabled' : ''}>${HEAD_ICONS.apply}<span>应用回本地</span></button><button class="cockpit-menu-row session-more-item" type="button" role="menuitem" data-session-worktree-branch${branchDisabled ? ' disabled' : ''}>${HEAD_ICONS.branch}<span>创建分支</span></button>`
         : localToWorktreeAction;
       const unloadedActions = `<span class="session-unloaded-actions">${session.workspace?.hasArchivedSnapshot ? `<button class="btn-ghost session-discard-snapshot-btn" type="button" data-session-discard-snapshot${this.online && !this.busy ? '' : ' disabled'}>丢弃快照</button>` : ''}<button class="btn-line" type="button" data-session-rehydrate${this.online && !this.busy ? '' : ' disabled'}>恢复工作区</button></span>`;
       const unloadedBanner = unloaded
@@ -3221,9 +3269,20 @@ export class CockpitApp {
         ? `<div class="session-hook-error" data-worktree-hook-error role="alert"><strong>Worktree 钩子执行失败</strong><span>${esc(hookError)}</span></div>`
         : '';
       const filesButton = item.stage.attempts > 0 && (session.worktree || unloaded)
-        ? `<button class="btn-line" type="button" data-wb-open-root${this.online && !this.busy ? '' : ' disabled'}>文件</button>`
+        ? `<button class="session-head-icon-btn${wbFileOpen ? ' is-active' : ''}" type="button" data-wb-open-root aria-label="打开文件工作台" title="文件"${this.online && !this.busy ? '' : ' disabled'}>${HEAD_ICONS.files}</button>`
         : '';
-      head.innerHTML = `${originHtml}<div class="session-title-row"><h1><span class="n">#${callsign(item.workItem.id)}</span> ${esc(item.workItem.title)}</h1><span class="session-head-actions">${settlementActions}${escapeAction}${filesButton}<button class="btn-line" data-session-diff-open${diffTitle}${diffDisabled ? ' disabled' : ''}>改动${session.changes ? ` <span class="session-diff-stats n"><span class="is-add">+${session.changes.additions}</span><span class="is-del">−${session.changes.deletions}</span></span>` : ''}</button>${session.canAccept ? `<button class="btn-grease" data-session-accept${this.online && !this.busy ? '' : ' disabled'}>验收通过</button>` : ''}</span></div><div class="session-meta">${this.sessionProjectBadge(item)}${wsBadge}${unloadedBadge}${changeBadgeHtml}${pinButton}${refHtml}<span class="session-status">${esc(sessionLabel(item))}</span></div>${noticeHtml}${hookErrorHtml}${unloadedBanner}${resume}`;
+      const acceptButton = session.canAccept
+        ? `<button class="session-head-icon-btn is-accept" type="button" data-session-accept aria-label="验收通过" title="验收通过"${this.online && !this.busy ? '' : ' disabled'}>${HEAD_ICONS.accept}</button>`
+        : '';
+      const menuActionsHtml = [settlementMenuItems, pinMenuItem, escapeMenuItems].filter(Boolean).join('');
+      const moreOpen = this.sessionMoreMenuOpen;
+      const moreMenuHtml = `<span class="session-more-anchor"><button type="button" class="session-head-icon-btn${moreOpen ? ' is-open' : ''}" data-session-more-toggle aria-label="更多操作与会话信息" aria-haspopup="menu" aria-expanded="${moreOpen ? 'true' : 'false'}" title="更多">${HEAD_ICONS.more}</button><div class="session-more-menu" data-session-more-menu role="menu" aria-label="会话操作与状态"${moreOpen ? '' : ' hidden'}><div class="session-more-info session-meta"><div class="session-more-info-row"><span class="session-more-id n">#${callsign(item.workItem.id)}</span><span class="session-status">${esc(sessionLabel(item))}</span></div><div class="session-more-badges">${this.sessionProjectBadge(item)}${wsBadge}${unloadedBadge}${changeBadgeHtml}</div><div class="session-more-ref">${refHtml}</div></div>${menuActionsHtml ? `<div class="session-more-sep"></div><div class="session-more-actions">${menuActionsHtml}</div>` : ''}</div></span>`;
+      head.innerHTML = `<div class="session-title-row"><h1 class="session-head-title" title="${esc(item.workItem.title)}">${esc(item.workItem.title)}</h1><span class="session-head-actions">${acceptButton}${moreMenuHtml}<button type="button" class="session-head-icon-btn${wbDiffOpen ? ' is-active' : ''}" data-session-diff-open aria-label="${esc(diffLabel)}"${diffTitle}${diffDisabled ? ' disabled' : ''}>${HEAD_ICONS.diff}${hasChanges ? '<span class="session-head-dot" aria-hidden="true"></span>' : ''}</button>${filesButton}</span></div>`;
+      if (bannersEl) {
+        const bannersHtml = `${originHtml}${noticeHtml}${hookErrorHtml}${unloadedBanner}${resume}`;
+        bannersEl.innerHTML = bannersHtml;
+        bannersEl.hidden = !bannersHtml;
+      }
     }
     const controlsEl = (refs?.composeControls ?? content.querySelector<HTMLElement>('[data-session-compose-controls]'))!;
     const composeControlsKey = this.sessionComposeControlsKey(item, agent, engine);
@@ -4192,8 +4251,7 @@ export class CockpitApp {
       ? (display.ratio > 0 ? Math.max(display.ratio, 0.03) : 0)
       : 0;
     const dashOffset = circumference * (1 - visualRatio);
-    const pctText = display.hasWindow ? `${display.usedPercent}%` : '';
-    target.innerHTML = `<span class="cockpit-context-anchor${open ? ' is-open' : ''}" data-session-context-meter><button type="button" class="cockpit-context-btn${display.high ? ' is-high' : ''}${open ? ' is-open' : ''}" data-context-toggle aria-label="${esc(display.ariaLabel)}" aria-describedby="cockpit-context-tip" aria-expanded="${open ? 'true' : 'false'}"><svg class="cockpit-context-ring" viewBox="0 0 20 20" width="18" height="18" aria-hidden="true"><circle class="cockpit-context-track" cx="10" cy="10" r="${radius}" fill="none" stroke-width="2.1"/><circle class="cockpit-context-arc" cx="10" cy="10" r="${radius}" fill="none" stroke-width="2.1" stroke-linecap="round" stroke-dasharray="${circumference.toFixed(2)}" stroke-dashoffset="${dashOffset.toFixed(2)}" transform="rotate(-90 10 10)"/></svg>${pctText ? `<span class="cockpit-context-pct n">${pctText}</span>` : ''}</button><div id="cockpit-context-tip" class="cockpit-context-tip" data-context-tooltip role="tooltip"><div class="cockpit-context-tip-title">${esc(display.title)}</div><div class="cockpit-context-tip-main">${esc(display.mainLine)}</div><div class="cockpit-context-tip-sub${display.hasWindow ? '' : ' is-muted'}">${esc(display.subLine)}</div>${cache.hitLine ? `<div class="cockpit-context-tip-cache" data-context-cache>${esc(cache.hitLine)}</div><div class="cockpit-context-tip-sub is-muted${cache.cold ? ' is-cold' : ''}" data-context-cache-state>${esc(cache.stateLine ?? '')}</div>` : ''}</div></span>`;
+    target.innerHTML = `<span class="cockpit-context-anchor${open ? ' is-open' : ''}" data-session-context-meter><button type="button" class="cockpit-context-btn${display.high ? ' is-high' : ''}${open ? ' is-open' : ''}" data-context-toggle aria-label="${esc(display.ariaLabel)}" aria-describedby="cockpit-context-tip" aria-expanded="${open ? 'true' : 'false'}"><svg class="cockpit-context-ring" viewBox="0 0 20 20" width="16" height="16" aria-hidden="true"><circle class="cockpit-context-track" cx="10" cy="10" r="${radius}" fill="none" stroke-width="2.1"/><circle class="cockpit-context-arc" cx="10" cy="10" r="${radius}" fill="none" stroke-width="2.1" stroke-linecap="round" stroke-dasharray="${circumference.toFixed(2)}" stroke-dashoffset="${dashOffset.toFixed(2)}" transform="rotate(-90 10 10)"/></svg></button><div id="cockpit-context-tip" class="cockpit-context-tip" data-context-tooltip role="tooltip"><div class="cockpit-context-tip-title">${esc(display.title)}</div><div class="cockpit-context-tip-main">${esc(display.mainLine)}</div><div class="cockpit-context-tip-sub${display.hasWindow ? '' : ' is-muted'}">${esc(display.subLine)}</div>${cache.hitLine ? `<div class="cockpit-context-tip-cache" data-context-cache>${esc(cache.hitLine)}</div><div class="cockpit-context-tip-sub is-muted${cache.cold ? ' is-cold' : ''}" data-context-cache-state>${esc(cache.stateLine ?? '')}</div>` : ''}</div></span>`;
   }
 
   /**
@@ -4395,6 +4453,53 @@ export class CockpitApp {
   private cancelWorkbenchResize(): void {
     this.wbResizeCleanup?.();
     this.wbResizeCleanup = undefined;
+  }
+
+  private cancelNavResize(): void {
+    this.navResizeCleanup?.();
+    this.navResizeCleanup = undefined;
+  }
+
+  private updateNavWidth(px: number, persist: boolean, bodyWidth?: number): void {
+    const clamped = persist
+      ? saveNavWidthPx(px, bodyWidth)
+      : clampNavWidthPx(px, bodyWidth);
+    this.navWidthPx = clamped;
+    const body = this.getShellRefs()?.body ?? this.root.querySelector<HTMLElement>('[data-cockpit-body]');
+    body?.style.setProperty('--nav-w', `${clamped}px`);
+  }
+
+  private startNavResize(event: PointerEvent, handle: HTMLElement): void {
+    if (event.button !== 0 && event.pointerType !== 'touch') return;
+    const body = this.getShellRefs()?.body ?? this.root.querySelector<HTMLElement>('[data-cockpit-body]');
+    if (!body || this.navCollapsed || this.activeView === 'skills') return;
+    event.preventDefault();
+    this.cancelNavResize();
+    const rect = body.getBoundingClientRect();
+    if (!rect.width || rect.width <= 0) return;
+    body.classList.add('is-nav-resizing');
+    handle.setPointerCapture?.(event.pointerId);
+
+    const onMove = (moveEvent: PointerEvent) => {
+      const nextWidth = moveEvent.clientX - rect.left;
+      this.updateNavWidth(nextWidth, false, rect.width);
+    };
+    const cleanup = () => {
+      body.classList.remove('is-nav-resizing');
+      handle.releasePointerCapture?.(event.pointerId);
+      window.removeEventListener('pointermove', onMove);
+      window.removeEventListener('pointerup', onUp);
+      window.removeEventListener('pointercancel', onUp);
+      this.navResizeCleanup = undefined;
+    };
+    const onUp = () => {
+      this.updateNavWidth(this.navWidthPx, true, rect.width);
+      cleanup();
+    };
+    this.navResizeCleanup = cleanup;
+    window.addEventListener('pointermove', onMove);
+    window.addEventListener('pointerup', onUp);
+    window.addEventListener('pointercancel', onUp);
   }
 
   private syncWorkbenchResponsiveNav(wasOpen: boolean, isOpen: boolean): void {
@@ -5586,6 +5691,11 @@ export class CockpitApp {
         this.contextPopoverOpen = false;
         this.render();
       }
+      if (this.sessionMoreMenuOpen && !(event.target as Element).closest?.('.session-more-anchor')) {
+        this.sessionMoreMenuOpen = false;
+        this.escapeOptions = false;
+        this.render();
+      }
       if (this.wbOpenMenuOpen && !(event.target as Element).closest?.('.wb-open-anchor')) {
         this.wbOpenMenuOpen = false;
         this.renderFile();
@@ -5657,6 +5767,17 @@ export class CockpitApp {
       }
       if (target.dataset.skillCopyPath) {
         void this.skillsCtrl.copyPath(target.dataset.skillCopyPath);
+        return;
+      }
+      if (target.hasAttribute('data-session-more-toggle')) {
+        this.sessionMoreMenuOpen = !this.sessionMoreMenuOpen;
+        if (!this.sessionMoreMenuOpen) this.escapeOptions = false;
+        this.contextPopoverOpen = false;
+        this.permissionPopover = null;
+        this.agentPopoverOpen = false;
+        this.modelEffortPopover = null;
+        this.railPopover = null;
+        this.render();
         return;
       }
       if (target.hasAttribute('data-context-toggle')) {
@@ -6041,14 +6162,17 @@ export class CockpitApp {
         return;
       }
       if (target.hasAttribute('data-session-worktree-apply') && this.current) {
+        this.sessionMoreMenuOpen = false;
         void this.applyWorktree(this.current);
         return;
       }
       if (target.hasAttribute('data-session-worktree-branch') && this.current) {
+        this.sessionMoreMenuOpen = false;
         this.openCreateBranchDialog(this.current);
         return;
       }
       if (target.hasAttribute('data-session-local-to-worktree') && this.current) {
+        this.sessionMoreMenuOpen = false;
         this.openLocalToWorktreeDialog(this.current);
         return;
       }
@@ -6062,6 +6186,7 @@ export class CockpitApp {
         return;
       }
       if (target.hasAttribute('data-session-pin-toggle') && this.current) {
+        this.sessionMoreMenuOpen = false;
         const item = this.current;
         void this.pinWorktree(item.workItem.id, !isWorktreePinned(item));
         return;
@@ -6158,7 +6283,7 @@ export class CockpitApp {
         }
       }
       if (target.hasAttribute('data-session-escape') && this.current) { this.escapeOptions = true; this.render(); }
-      if (target.hasAttribute('data-session-escape-mode') && this.current) void this.escapeToTerminal(this.current, target.dataset.sessionEscapeMode as 'now' | 'wait' | 'interrupt');
+      if (target.hasAttribute('data-session-escape-mode') && this.current) { this.sessionMoreMenuOpen = false; this.escapeOptions = false; void this.escapeToTerminal(this.current, target.dataset.sessionEscapeMode as 'now' | 'wait' | 'interrupt'); }
       if (target.hasAttribute('data-session-terminal') && this.current) void this.openTerminal(this.current);
       if (target.hasAttribute('data-session-resume') && this.current) { const item = this.current; void this.action(async () => { await this.client.resumeSession(item.workItem.id, item.stage.id, item.stage.attempts); }); }
       if (target.hasAttribute('data-session-restart') && this.current) { const item = this.current; void this.action(async () => { await this.client.restartSession(item.workItem.id, item.stage.id, item.stage.attempts); }); }
@@ -6839,6 +6964,7 @@ export class CockpitApp {
         if (event.isComposing || event.keyCode === 229) return;
         if (this.slashCtrl.handleEscape()) return;
         if (this.contextPopoverOpen) { this.contextPopoverOpen = false; this.render(); return; }
+        if (this.sessionMoreMenuOpen) { this.sessionMoreMenuOpen = false; this.escapeOptions = false; this.render(); return; }
         if (this.agentPopoverOpen) { this.closeAgentPopover(true); return; }
         if (this.projectPopoverOpen) { this.closeProjectPopover(true); return; }
         if (this.permissionPopover) { this.closePermissionPopover(true); return; }
@@ -6882,6 +7008,20 @@ export class CockpitApp {
           return;
         }
       }
+      const navResizeHandle = (event.target as Element | null)?.closest?.<HTMLElement>('[data-nav-resize]');
+      if (navResizeHandle && !this.navCollapsed && this.activeView !== 'skills') {
+        const bodyWidth = (this.getShellRefs()?.body ?? this.root.querySelector<HTMLElement>('[data-cockpit-body]'))?.getBoundingClientRect().width;
+        if (event.key === 'ArrowLeft') {
+          event.preventDefault();
+          this.updateNavWidth(this.navWidthPx - 16, true, bodyWidth);
+        } else if (event.key === 'ArrowRight') {
+          event.preventDefault();
+          this.updateNavWidth(this.navWidthPx + 16, true, bodyWidth);
+        } else if (event.key === 'Home' || event.key === '0' || event.key === 'Enter') {
+          event.preventDefault();
+          this.updateNavWidth(NAV_DEFAULT_WIDTH_PX, true, bodyWidth);
+        }
+      }
       const resizeHandle = (event.target as Element | null)?.closest?.<HTMLElement>('[data-workbench-resize]');
       if (resizeHandle && this.workbench.open && !this.workbench.maximized) {
         if (event.key === 'ArrowLeft') {
@@ -6897,10 +7037,22 @@ export class CockpitApp {
       }
     }, { signal });
     this.root.addEventListener('pointerdown', event => {
+      const navHandle = (event.target as Element | null)?.closest?.<HTMLElement>('[data-nav-resize]');
+      if (navHandle) {
+        this.startNavResize(event as PointerEvent, navHandle);
+        return;
+      }
       const handle = (event.target as Element | null)?.closest?.<HTMLElement>('[data-workbench-resize]');
       if (handle) this.startWorkbenchResize(event as PointerEvent, handle);
     }, { signal });
     this.root.addEventListener('dblclick', event => {
+      const navHandle = (event.target as Element | null)?.closest?.<HTMLElement>('[data-nav-resize]');
+      if (navHandle && !this.navCollapsed && this.activeView !== 'skills') {
+        event.preventDefault();
+        const bodyWidth = (this.getShellRefs()?.body ?? this.root.querySelector<HTMLElement>('[data-cockpit-body]'))?.getBoundingClientRect().width;
+        this.updateNavWidth(NAV_DEFAULT_WIDTH_PX, true, bodyWidth);
+        return;
+      }
       const handle = (event.target as Element | null)?.closest?.<HTMLElement>('[data-workbench-resize]');
       if (handle && this.workbench.open && !this.workbench.maximized) {
         event.preventDefault();

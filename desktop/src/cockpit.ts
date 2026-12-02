@@ -114,7 +114,7 @@ export interface SessionStep {
   kind: 'text' | 'reasoning' | 'read' | 'search' | 'edit' | 'command' | 'compact' | 'other'; id: string; name: string;
   text?: string; input?: Record<string, unknown>; output?: string; status?: 'running' | 'ok' | 'failed';
 }
-export interface SessionRound { number: number; inputs: SessionInput[]; steps: SessionStep[]; state: SessionState; conclusion?: string; durationMs?: number; outputTokens?: number; outputDurationMs?: number; thinkingTokens?: number; source?: 'terminal'; diff?: { attempt: number; index: number; files: number; additions: number; deletions: number; fileList?: LocalDiffFile[]; error?: string }; intervention?: { id: number; category: InterventionCategory; subtype: string; reason?: string };
+export interface SessionRound { number: number; inputs: SessionInput[]; steps: SessionStep[]; state: SessionState; conclusion?: string; durationMs?: number; outputTokens?: number; outputDurationMs?: number; lastRequestOutputTokens?: number; lastRequestDurationMs?: number; thinkingTokens?: number; source?: 'terminal'; diff?: { attempt: number; index: number; files: number; additions: number; deletions: number; fileList?: LocalDiffFile[]; error?: string }; intervention?: { id: number; category: InterventionCategory; subtype: string; reason?: string };
   /** 这一轮实际说话的 Agent（本会话交接后同一会话里会有多个） */
   agent?: { id: string; engine: string };
   /** 本会话交接后目标 Agent 的第一轮：在它上方画交接分隔 */
@@ -1140,14 +1140,34 @@ export function formatTokenSpeed(tokensPerSec: number): string {
 }
 
 export function roundTokenSpeed(
-  round: Pick<SessionRound, 'state' | 'inputs' | 'durationMs' | 'outputTokens' | 'outputDurationMs'>,
+  round: Pick<SessionRound, 'state' | 'inputs' | 'durationMs' | 'outputTokens' | 'outputDurationMs' | 'lastRequestOutputTokens' | 'lastRequestDurationMs'>,
   nowMs = Date.now(),
 ): RoundTokenSpeed | undefined {
+  const live = round.state === 'running';
+  const reqOut = typeof round.lastRequestOutputTokens === 'number' && Number.isFinite(round.lastRequestOutputTokens) && round.lastRequestOutputTokens > 0
+    ? Math.round(round.lastRequestOutputTokens)
+    : undefined;
+  const reqMs = typeof round.lastRequestDurationMs === 'number' && Number.isFinite(round.lastRequestDurationMs) && round.lastRequestDurationMs > 0
+    ? round.lastRequestDurationMs
+    : undefined;
+  if (reqOut && reqMs) {
+    const tokensPerSec = reqOut / (reqMs / 1000);
+    const label = formatTokenSpeed(tokensPerSec);
+    if (!label) return undefined;
+    const reqSec = `${(reqMs / 1000).toFixed(reqMs >= 10_000 ? 0 : 1)}s`;
+    const parts = [`单次请求：输出 ${formatContextTokens(reqOut)} tokens · 耗时 ${reqSec}`];
+    if (typeof round.outputTokens === 'number' && round.outputTokens > reqOut) {
+      parts.push(`本轮累计输出 ${formatContextTokens(round.outputTokens)} tokens`);
+    }
+    if (!live && typeof round.durationMs === 'number' && round.durationMs > 0 && Math.abs(round.durationMs - reqMs) >= 500) {
+      parts.push(`本轮总耗时 ${sessionDuration(round.durationMs)}`);
+    }
+    return { tokensPerSec, outputTokens: reqOut, durationMs: reqMs, label, tooltip: parts.join(' · '), live };
+  }
   const outputTokens = typeof round.outputTokens === 'number' && Number.isFinite(round.outputTokens) && round.outputTokens > 0
     ? Math.round(round.outputTokens)
     : undefined;
   if (!outputTokens) return undefined;
-  const live = round.state === 'running';
   let effectiveMs: number | undefined;
   if (live) {
     if (typeof round.outputDurationMs === 'number' && Number.isFinite(round.outputDurationMs) && round.outputDurationMs > 0) {

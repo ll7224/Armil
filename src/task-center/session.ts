@@ -143,6 +143,36 @@ export function inputAttachments(entry: Pick<InboxEntry, 'attachments'>): { atta
 export function inputSkills(entry: Pick<InboxEntry, 'skills'>): { skills?: SessionInputSkill[] } {
   return entry.skills?.length ? { skills: entry.skills } : {};
 }
+export interface SingleRequestMetric {
+  outputTokens: number;
+  durationMs: number;
+}
+
+/** 单次请求速度采样默认过滤极短工具调用（不足 50 tokens 或耗时不足 300ms）以避免读数剧烈波动 */
+export const MIN_SINGLE_REQUEST_TOKENS = 50;
+export const MIN_SINGLE_REQUEST_DURATION_MS = 300;
+
+/**
+ * 从同一轮内的单次 LLM 请求列表中选出最具代表性的测速样本：
+ * 优先取最近一次达到最小样本门槛（>= 50 tokens 且 >= 300ms）的已完成请求；
+ * 若本轮全为极短请求，再兜底取最近一次有效请求。
+ */
+export function selectSingleRequestMetric(samples: readonly SingleRequestMetric[]): SingleRequestMetric | undefined {
+  let fallback: SingleRequestMetric | undefined;
+  for (let i = samples.length - 1; i >= 0; i--) {
+    const sample = samples[i];
+    if (!Number.isFinite(sample.outputTokens) || !Number.isFinite(sample.durationMs)) continue;
+    const outputTokens = Math.round(sample.outputTokens);
+    const durationMs = Math.round(sample.durationMs);
+    if (outputTokens <= 0 || durationMs <= 0) continue;
+    if (!fallback) fallback = { outputTokens, durationMs };
+    if (outputTokens >= MIN_SINGLE_REQUEST_TOKENS && durationMs >= MIN_SINGLE_REQUEST_DURATION_MS) {
+      return { outputTokens, durationMs };
+    }
+  }
+  return fallback;
+}
+
 export interface SessionRound {
   number: number;
   inputs: SessionInput[];
@@ -154,6 +184,10 @@ export interface SessionRound {
   outputTokens?: number;
   /** 本轮模型输出/生成有效耗时（毫秒，优先取模型 API 耗时；缺省时前端回退 durationMs） */
   outputDurationMs?: number;
+  /** 最近一次已完成的有效单次 LLM 请求的输出 token 数（tok/s 主口径） */
+  lastRequestOutputTokens?: number;
+  /** 最近一次已完成的有效单次 LLM 请求耗时（毫秒，已剔除工具执行与审批等待） */
+  lastRequestDurationMs?: number;
   /** 仅运行中轮次在模型思考阶段携带的实时思考 token 估计值；出现正文/工具调用或轮次结束后清除 */
   thinkingTokens?: number;
   source?: 'terminal';
@@ -882,6 +916,10 @@ class ClaudeReplayParser implements IncrementalReplayParser {
         if (finalOut !== undefined) round.outputTokens = finalOut;
         const apiDurationMs = positiveInt(event.duration_api_ms);
         if (apiDurationMs !== undefined) round.outputDurationMs = apiDurationMs;
+        if (this.turnOutputByMsgId.size <= 1 && finalOut !== undefined && apiDurationMs !== undefined) {
+          round.lastRequestOutputTokens = finalOut;
+          round.lastRequestDurationMs = apiDurationMs;
+        }
         this.turnOutputByMsgId.clear();
         this.turnAnonymousOutputSeq = 0;
         // CLI 的最后一条 assistant 文字就是结论，不在折叠过程里重复一遍。
@@ -1251,6 +1289,8 @@ export function parseClaudeProjectRounds(log: string, sessionId: string, after?:
   let currentStartMs: number | undefined;
   let currentEndMs: number | undefined;
   let currentOutByMsgId = new Map<string, number>();
+  let currentReqStartMs: number | undefined;
+  let currentReqByMsgId = new Map<string, { startMs: number; endMs: number; outputTokens: number }>();
   let currentAnonOut = 0;
   const afterMs = after ? Date.parse(after) : Number.NEGATIVE_INFINITY;
   const beforeMs = before ? Date.parse(before) : Number.POSITIVE_INFINITY;
@@ -1262,12 +1302,25 @@ export function parseClaudeProjectRounds(log: string, sessionId: string, after?:
       if (currentStartMs !== undefined && currentEndMs !== undefined && currentEndMs > currentStartMs) {
         current.durationMs = currentEndMs - currentStartMs;
       }
+      const reqSamples: SingleRequestMetric[] = [];
+      for (const req of currentReqByMsgId.values()) {
+        if (req.outputTokens > 0 && req.endMs > req.startMs) {
+          reqSamples.push({ outputTokens: req.outputTokens, durationMs: req.endMs - req.startMs });
+        }
+      }
+      const bestReq = selectSingleRequestMetric(reqSamples);
+      if (bestReq) {
+        current.lastRequestOutputTokens = bestReq.outputTokens;
+        current.lastRequestDurationMs = bestReq.durationMs;
+      }
       finishProjectRound(current);
     }
     current = undefined;
     currentStartMs = undefined;
     currentEndMs = undefined;
     currentOutByMsgId = new Map();
+    currentReqStartMs = undefined;
+    currentReqByMsgId = new Map();
     currentAnonOut = 0;
   };
   for (const line of log.split('\n')) {
@@ -1282,12 +1335,15 @@ export function parseClaudeProjectRounds(log: string, sessionId: string, after?:
       const blocks = eventBlocks(event.message);
       const text = extractClaudeUserText(event.message);
       if (!text) {
+        let sawToolResult = false;
         for (const block of blocks) {
           if (block.type !== 'tool_result' || typeof block.tool_use_id !== 'string') continue;
+          sawToolResult = true;
           const step = tools.get(block.tool_use_id); if (!step) continue;
           step.output = typeof block.content === 'string' ? block.content : JSON.stringify(block.content ?? '');
           step.status = block.is_error ? 'failed' : 'ok';
         }
+        if (sawToolResult && Number.isFinite(tsMs)) currentReqStartMs = tsMs;
         continue;
       }
       if (isSyntheticClaudeUserEvent(event) || isClaudeLocalCommandMetaText(text)) continue;
@@ -1299,6 +1355,7 @@ export function parseClaudeProjectRounds(log: string, sessionId: string, after?:
       finish();
       current = { number: rounds.length + 1, inputs: [{ seq: 1_000_000 + rounds.length, text: displayText, at: timestamp, delivered: true }], steps: [], state: 'running', source: 'terminal' };
       currentStartMs = Number.isFinite(tsMs) ? tsMs : undefined;
+      currentReqStartMs = currentStartMs;
       rounds.push(current);
       continue;
     }
@@ -1316,6 +1373,15 @@ export function parseClaudeProjectRounds(log: string, sessionId: string, after?:
       const key = typeof msg?.id === 'string' && msg.id ? msg.id : `__anon_${++currentAnonOut}`;
       const prev = currentOutByMsgId.get(key) ?? 0;
       if (msgOut > prev) currentOutByMsgId.set(key, msgOut);
+      if (Number.isFinite(tsMs)) {
+        const existingReq = currentReqByMsgId.get(key);
+        if (existingReq) {
+          existingReq.endMs = Math.max(existingReq.endMs, tsMs);
+          if (msgOut > existingReq.outputTokens) existingReq.outputTokens = msgOut;
+        } else if (currentReqStartMs !== undefined) {
+          currentReqByMsgId.set(key, { startMs: currentReqStartMs, endMs: tsMs, outputTokens: msgOut });
+        }
+      }
     }
     for (const [index, block] of eventBlocks(event.message).entries()) {
       if (block.type === 'text' && typeof block.text === 'string' && block.text) current.steps.push({ kind: 'text', id: `terminal-${current.number}-${index}-${current.steps.length}`, name: '说明', text: block.text as string });

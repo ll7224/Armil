@@ -3,7 +3,7 @@ import { existsSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import type { ApprovalRequest, AttemptInbox, InboxEntry, InlineImage, TurnSignal } from './live-input.js';
 import { inlineImages, publicAttachment, type DeliveredAttachment } from './attachments.js';
-import { cloneSessionRound, entryDelivered, inputAttachments, inputSkills, mergeSessionContextUsage, nonNegativeInt, positiveInt, promptCacheFields, sessionConclusion, syncRoundInputDelivery, type IncrementalReplayParser, type SessionContextUsage, type SessionRound, type SessionState, type SessionStep, type SessionStepKind } from './session.js';
+import { cloneSessionRound, entryDelivered, inputAttachments, inputSkills, mergeSessionContextUsage, nonNegativeInt, positiveInt, promptCacheFields, selectSingleRequestMetric, sessionConclusion, syncRoundInputDelivery, type IncrementalReplayParser, type SessionContextUsage, type SessionRound, type SessionState, type SessionStep, type SessionStepKind, type SingleRequestMetric } from './session.js';
 import type { AgyPermissionMode, CockpitPermissionMode } from './permission.js';
 import { coerceStoredPermissionMode } from './permission.js';
 import { parseAgyConfigOptions, parseAgyThoughtOptions } from './session-model.js';
@@ -1227,6 +1227,8 @@ export function parseAgyTranscriptRounds(log: string, range: AgyTranscriptRange 
   let currentOutTokens = 0;
   let currentPlannerMs = 0;
   let openPlannerStartMs: number | undefined;
+  let openPlannerOutTokens = 0;
+  let currentRequests: SingleRequestMetric[] = [];
   let turnStartMs: number | undefined;
   let turnEndMs: number | undefined;
   const finish = () => {
@@ -1236,6 +1238,11 @@ export function parseAgyTranscriptRounds(log: string, range: AgyTranscriptRange 
       current.durationMs = turnEndMs - turnStartMs;
     }
     if (currentPlannerMs > 0) current.outputDurationMs = currentPlannerMs;
+    const bestReq = selectSingleRequestMetric(currentRequests);
+    if (bestReq) {
+      current.lastRequestOutputTokens = bestReq.outputTokens;
+      current.lastRequestDurationMs = bestReq.durationMs;
+    }
     const conclusion = sessionConclusion(conclusionStep?.text ?? '');
     current.state = conclusion.state;
     current.conclusion = conclusion.text || undefined;
@@ -1247,6 +1254,8 @@ export function parseAgyTranscriptRounds(log: string, range: AgyTranscriptRange 
     currentOutTokens = 0;
     currentPlannerMs = 0;
     openPlannerStartMs = undefined;
+    openPlannerOutTokens = 0;
+    currentRequests = [];
     turnStartMs = undefined;
     turnEndMs = undefined;
   };
@@ -1277,9 +1286,12 @@ export function parseAgyTranscriptRounds(log: string, range: AgyTranscriptRange 
       const out = nonNegativeInt(record.output_tokens);
       if (out !== undefined) currentOutTokens += out;
       if (openPlannerStartMs !== undefined && Number.isFinite(timestamp) && timestamp > openPlannerStartMs) {
-        currentPlannerMs += timestamp - openPlannerStartMs;
+        const dur = timestamp - openPlannerStartMs;
+        currentPlannerMs += dur;
+        if (openPlannerOutTokens > 0) currentRequests.push({ outputTokens: openPlannerOutTokens, durationMs: dur });
       }
       openPlannerStartMs = Number.isFinite(timestamp) ? timestamp : undefined;
+      openPlannerOutTokens = out ?? 0;
       const calls = Array.isArray(record.tool_calls) ? record.tool_calls.filter((call): call is Record<string, unknown> => Boolean(call && typeof call === 'object' && !Array.isArray(call))) : [];
       conclusionStep = undefined;
       if (typeof record.content === 'string' && record.content.trim()) {
@@ -1297,8 +1309,13 @@ export function parseAgyTranscriptRounds(log: string, range: AgyTranscriptRange 
       }
     } else {
       if (openPlannerStartMs !== undefined && Number.isFinite(timestamp)) {
-        if (timestamp > openPlannerStartMs) currentPlannerMs += timestamp - openPlannerStartMs;
+        if (timestamp > openPlannerStartMs) {
+          const dur = timestamp - openPlannerStartMs;
+          currentPlannerMs += dur;
+          if (openPlannerOutTokens > 0) currentRequests.push({ outputTokens: openPlannerOutTokens, durationMs: dur });
+        }
         openPlannerStartMs = undefined;
+        openPlannerOutTokens = 0;
       }
       if (type === 'GENERIC' && typeof record.content === 'string') {
         const status = record.status === 'ERROR' || record.status === 'FAILED' || record.status === 'CANCELLED' ? 'failed' : 'ok';
@@ -1344,6 +1361,12 @@ export function parseAgyTranscriptContextUsage(log: string, range: AgyTranscript
   return usage;
 }
 
+export interface AgyTranscriptRequestMetric {
+  startMs: number;
+  endMs?: number;
+  outputTokens: number;
+}
+
 export interface AgyTranscriptTurnMetrics {
   inputAtMs: number;
   outputTokens: number;
@@ -1352,6 +1375,8 @@ export interface AgyTranscriptTurnMetrics {
   /** 末次尚无后续工具事件的 PLANNER_RESPONSE 开始时间（毫秒），结合轮末 snapshot.at 可算出最后一步生成耗时 */
   lastOpenPlannerStartMs?: number;
   plannerCount: number;
+  /** 本轮内每一次独立的 PLANNER_RESPONSE 请求明细（用于按单次请求测速） */
+  requests: AgyTranscriptRequestMetric[];
 }
 
 /**
@@ -1362,12 +1387,14 @@ export interface AgyTranscriptTurnMetrics {
 export function parseAgyTranscriptTurnMetrics(log: string): AgyTranscriptTurnMetrics[] {
   const turns: AgyTranscriptTurnMetrics[] = [];
   let current: AgyTranscriptTurnMetrics | undefined;
+  let openReq: AgyTranscriptRequestMetric | undefined;
   for (const record of transcriptRecords(log)) {
     const at = typeof record.created_at === 'string' ? record.created_at : '';
     const timestamp = Date.parse(at);
     if (!Number.isFinite(timestamp)) continue;
     if (record.type === 'USER_INPUT') {
-      current = { inputAtMs: timestamp, outputTokens: 0, completedPlannerMs: 0, plannerCount: 0 };
+      current = { inputAtMs: timestamp, outputTokens: 0, completedPlannerMs: 0, plannerCount: 0, requests: [] };
+      openReq = undefined;
       turns.push(current);
       continue;
     }
@@ -1377,14 +1404,19 @@ export function parseAgyTranscriptTurnMetrics(log: string): AgyTranscriptTurnMet
       if (out !== undefined) current.outputTokens += out;
       if (current.lastOpenPlannerStartMs !== undefined && timestamp > current.lastOpenPlannerStartMs) {
         current.completedPlannerMs += timestamp - current.lastOpenPlannerStartMs;
+        if (openReq) openReq.endMs = timestamp;
       }
       current.lastOpenPlannerStartMs = timestamp;
       current.plannerCount += 1;
+      openReq = { startMs: timestamp, outputTokens: out ?? 0 };
+      current.requests.push(openReq);
     } else if (current.lastOpenPlannerStartMs !== undefined) {
       if (timestamp > current.lastOpenPlannerStartMs) {
         current.completedPlannerMs += timestamp - current.lastOpenPlannerStartMs;
+        if (openReq) openReq.endMs = timestamp;
       }
       current.lastOpenPlannerStartMs = undefined;
+      openReq = undefined;
     }
   }
   return turns;

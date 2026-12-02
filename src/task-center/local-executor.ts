@@ -17,7 +17,7 @@ import { agyAcpModeForPermission, agyApprovalLine, agyCancelLine, agyConfigOptio
 import { codexBusy, codexCompact, CodexDriver, codexApprovalLine, codexEndedRequests, isCodexRolloutFile, readCodexPrompt, codexHandshake, codexInterrupt, codexSendText, codexServerRequest, codexSessionFiles, codexStartReview, codexTurnSettings, readCodexState, saveCodexPrompt, type CodexSkillInput } from './codex-live.js';
 import { resolveCodexCommand } from './codex-bin.js';
 import { createCodexReplayParser, parseCodexRolloutContextUsage, parseCodexRolloutRounds, type CodexReplayParser } from './codex-session.js';
-import { buildSessionSystemEventsState, createClaudeReplayParser, inputAttachments, inputSkills, mergeSessionContextUsage, parseClaudeProjectContextUsage, parseClaudeProjectRounds, SESSION_STATUS_PROMPT, syncRoundInputDelivery, type IncrementalReplayParser, type SessionContextUsage, type SessionInput, type SessionRound, type SessionRoundHandoff, type SessionState, type SessionSystemEvent } from './session.js';
+import { buildSessionSystemEventsState, createClaudeReplayParser, inputAttachments, inputSkills, mergeSessionContextUsage, parseClaudeProjectContextUsage, parseClaudeProjectRounds, selectSingleRequestMetric, SESSION_STATUS_PROMPT, syncRoundInputDelivery, type IncrementalReplayParser, type SessionContextUsage, type SessionInput, type SessionRound, type SessionRoundHandoff, type SessionState, type SessionSystemEvent, type SingleRequestMetric } from './session.js';
 import { coerceStoredPermissionMode, defaultPermissionModeForEngine, normalizePermissionMode, type AgyPermissionMode, type CockpitPermissionMode } from './permission.js';
 import { classifyRuntimeAlert, normalizeRequestedEffort, normalizeRequestedModel, validateSessionEffort, validateSessionModel, type LocalModelCatalog, type SessionModelOption } from './session-model.js';
 import type { LocalSkillCatalog, RuntimeCommandInfo, SkillRef } from './session-skills.js';
@@ -498,6 +498,11 @@ export class LocalStageExecutor implements StageExecutor {
     text: string;
     turnMetrics?: AgyTranscriptTurnMetrics[];
     contextUsage?: SessionContextUsage | null;
+  }>();
+  /** File-version cache for per-request millisecond timing metrics recorded by agent-os-relay. */
+  private readonly relayRequestMetricsCache = new Map<string, {
+    version: string;
+    entries: Array<{ engine: string; roundIndex?: number; turnId?: string; promptId?: number; reqIndex?: number; startMs?: number; endMs?: number; outputTokens?: number; durationMs: number; at?: number }>;
   }>();
   /** Settled/versioned cache for per-attempt maintenance system events (/compact, /clear) to avoid full multi-MB log rereads. */
   private readonly systemEventsCache = new Map<string, { sig: string; logVersion?: string; settled: boolean; events: SessionSystemEvent[] }>();
@@ -2198,6 +2203,51 @@ export class LocalStageExecutor implements StageExecutor {
     return entry.contextUsage ?? undefined;
   }
 
+  private readRelayRequestMetrics(dir: string): Array<{ engine: string; roundIndex?: number; turnId?: string; promptId?: number; reqIndex?: number; startMs?: number; endMs?: number; outputTokens?: number; durationMs: number; at?: number }> {
+    const filePath = join(dir, 'receipts', 'request-metrics.jsonl');
+    const version = fileVersion(filePath);
+    if (!version) return [];
+    const cached = this.relayRequestMetricsCache.get(filePath);
+    if (cached?.version === version) {
+      this.relayRequestMetricsCache.delete(filePath);
+      this.relayRequestMetricsCache.set(filePath, cached);
+      return cached.entries;
+    }
+    const entries: Array<{ engine: string; roundIndex?: number; turnId?: string; promptId?: number; reqIndex?: number; startMs?: number; endMs?: number; outputTokens?: number; durationMs: number; at?: number }> = [];
+    try {
+      const raw = readFileSync(filePath, 'utf8');
+      for (const line of raw.split('\n')) {
+        if (!line.startsWith('{')) continue;
+        try {
+          const parsed = JSON.parse(line) as Record<string, unknown>;
+          const durationMs = Number(parsed.durationMs);
+          if (!Number.isFinite(durationMs) || durationMs <= 0) continue;
+          const outputTokens = typeof parsed.outputTokens === 'number' && Number.isFinite(parsed.outputTokens) && parsed.outputTokens > 0
+            ? Math.round(parsed.outputTokens)
+            : undefined;
+          entries.push({
+            engine: String(parsed.engine ?? ''),
+            ...(typeof parsed.roundIndex === 'number' ? { roundIndex: parsed.roundIndex } : {}),
+            ...(typeof parsed.turnId === 'string' && parsed.turnId ? { turnId: parsed.turnId } : {}),
+            ...(typeof parsed.promptId === 'number' ? { promptId: parsed.promptId } : {}),
+            ...(typeof parsed.reqIndex === 'number' ? { reqIndex: parsed.reqIndex } : {}),
+            ...(typeof parsed.startMs === 'number' ? { startMs: parsed.startMs } : {}),
+            ...(typeof parsed.endMs === 'number' ? { endMs: parsed.endMs } : {}),
+            ...(outputTokens !== undefined ? { outputTokens } : {}),
+            durationMs,
+            ...(typeof parsed.at === 'number' ? { at: parsed.at } : {}),
+          });
+        } catch { /* ignore malformed line */ }
+      }
+    } catch { /* ignore read error */ }
+    this.relayRequestMetricsCache.delete(filePath);
+    this.relayRequestMetricsCache.set(filePath, { version, entries });
+    if (this.relayRequestMetricsCache.size > 80) {
+      this.relayRequestMetricsCache.delete(this.relayRequestMetricsCache.keys().next().value!);
+    }
+    return entries;
+  }
+
   private cachedSystemEvents(
     dir: string,
     engine: string,
@@ -2326,6 +2376,13 @@ export class LocalStageExecutor implements StageExecutor {
       const agyTranscriptData = item.record.engine === 'agy' ? this.readAgyTranscriptTurnMetrics(itemAgySessionId) : { turnMetrics: [] };
       const itemAgyTranscript = agyTranscriptData.text;
       const agyTurnMetrics: AgyTranscriptTurnMetrics[] = agyTranscriptData.turnMetrics;
+      const relayMetrics = this.readRelayRequestMetrics(item.dir);
+      const codexRelayTurnOrder: string[] = [];
+      if (item.record.engine === 'codex' && relayMetrics.length) {
+        for (const m of relayMetrics) {
+          if (m.turnId && !codexRelayTurnOrder.includes(m.turnId)) codexRelayTurnOrder.push(m.turnId);
+        }
+      }
       let agyMetricsCursor = 0;
       const matchAgyTurnMetrics = (roundStartMs: number, nextRoundStartMs: number): AgyTranscriptTurnMetrics | undefined => {
         if (!agyTurnMetrics.length || !Number.isFinite(roundStartMs)) return undefined;
@@ -2390,10 +2447,69 @@ export class LocalStageExecutor implements StageExecutor {
         const effectiveDuration = round.durationMs ?? derivedDuration;
         let agyOutTokens = round.outputTokens;
         let agyOutDurationMs = round.outputDurationMs;
-        if (item.record.engine === 'agy' && agyTurnMetrics.length && Number.isFinite(roundStartMs)) {
-          const nextRoundInputAt = replay.rounds[roundIdx + 1]?.inputs[0]?.at;
-          const nextStartMs = nextRoundInputAt ? Date.parse(nextRoundInputAt) : Number.POSITIVE_INFINITY;
-          const matchedMetrics = matchAgyTurnMetrics(roundStartMs, nextStartMs);
+        let lastReqOut = round.lastRequestOutputTokens;
+        let lastReqMs = round.lastRequestDurationMs;
+        if (item.record.engine === 'claude-code' && relayMetrics.length) {
+          const roundReqSamples: SingleRequestMetric[] = relayMetrics
+            .filter(m => m.engine === 'claude-code' && m.roundIndex === roundIdx + 1 && m.outputTokens !== undefined)
+            .map(m => ({ outputTokens: m.outputTokens!, durationMs: m.durationMs }));
+          const bestReq = selectSingleRequestMetric(roundReqSamples);
+          if (bestReq) {
+            lastReqOut = bestReq.outputTokens;
+            lastReqMs = bestReq.durationMs;
+          }
+        } else if (item.record.engine === 'codex' && relayMetrics.length) {
+          const snapKey = replay.snapshotKeys?.[roundIdx];
+          const turnId = snapKey?.startsWith('codex:') ? snapKey.slice('codex:'.length) : codexRelayTurnOrder[roundIdx];
+          if (turnId) {
+            const roundReqSamples: SingleRequestMetric[] = relayMetrics
+              .filter(m => m.engine === 'codex' && m.turnId === turnId && m.outputTokens !== undefined)
+              .map(m => ({ outputTokens: m.outputTokens!, durationMs: m.durationMs }));
+            const bestReq = selectSingleRequestMetric(roundReqSamples);
+            if (bestReq) {
+              lastReqOut = bestReq.outputTokens;
+              lastReqMs = bestReq.durationMs;
+            }
+          }
+        } else if (item.record.engine === 'agy') {
+          const promptSeq = round.inputs[0]?.seq;
+          const agyRelayReqs = promptSeq !== undefined
+            ? relayMetrics.filter(m => m.engine === 'agy' && m.promptId === promptSeq)
+            : [];
+          const matchedMetrics = agyTurnMetrics.length && Number.isFinite(roundStartMs)
+            ? matchAgyTurnMetrics(roundStartMs, replay.rounds[roundIdx + 1]?.inputs[0]?.at ? Date.parse(replay.rounds[roundIdx + 1].inputs[0].at) : Number.POSITIVE_INFINITY)
+            : undefined;
+          const agySamples: SingleRequestMetric[] = [];
+          if (matchedMetrics?.requests.length) {
+            for (let reqI = 0; reqI < matchedMetrics.requests.length; reqI++) {
+              const req = matchedMetrics.requests[reqI];
+              if (req.outputTokens <= 0) continue;
+              const relayEntry = agyRelayReqs.find(r => r.reqIndex === reqI) ?? agyRelayReqs[reqI];
+              let dur: number | undefined;
+              if (relayEntry && relayEntry.durationMs > 0) {
+                dur = relayEntry.durationMs;
+              } else if (req.endMs !== undefined && req.endMs > req.startMs) {
+                dur = req.endMs - req.startMs;
+              } else if (round.state !== 'running' && Number.isFinite(snapshotEndMs) && snapshotEndMs > req.startMs) {
+                dur = snapshotEndMs - req.startMs;
+              }
+              if (dur !== undefined && dur > 0) {
+                agySamples.push({ outputTokens: req.outputTokens, durationMs: dur });
+              }
+            }
+          } else if (agyRelayReqs.length) {
+            for (const r of agyRelayReqs) {
+              const outTok = r.outputTokens ?? (agyRelayReqs.length === 1 ? round.outputTokens : undefined);
+              if (outTok && outTok > 0 && r.durationMs > 0) {
+                agySamples.push({ outputTokens: outTok, durationMs: r.durationMs });
+              }
+            }
+          }
+          const bestReq = selectSingleRequestMetric(agySamples);
+          if (bestReq) {
+            lastReqOut = bestReq.outputTokens;
+            lastReqMs = bestReq.durationMs;
+          }
           if (matchedMetrics && matchedMetrics.outputTokens > 0) {
             if (agyOutTokens === undefined) agyOutTokens = matchedMetrics.outputTokens;
             if (agyOutDurationMs === undefined) {
@@ -2419,6 +2535,8 @@ export class LocalStageExecutor implements StageExecutor {
           ...(derivedDuration !== undefined ? { durationMs: derivedDuration } : {}),
           ...(agyOutTokens !== undefined && agyOutTokens !== round.outputTokens ? { outputTokens: agyOutTokens } : {}),
           ...(agyOutDurationMs !== undefined && agyOutDurationMs !== round.outputDurationMs ? { outputDurationMs: agyOutDurationMs } : {}),
+          ...(lastReqOut !== undefined && lastReqOut !== round.lastRequestOutputTokens ? { lastRequestOutputTokens: lastReqOut } : {}),
+          ...(lastReqMs !== undefined && lastReqMs !== round.lastRequestDurationMs ? { lastRequestDurationMs: lastReqMs } : {}),
         };
         const enrichedRound = Object.keys(metricsPatch).length ? { ...round, ...metricsPatch } : round;
         const isGitSnapshot = Boolean(snapshot && item.record.isGitRepo !== false && (snapshot.tree || snapshot.error));
@@ -2760,7 +2878,7 @@ export class LocalStageExecutor implements StageExecutor {
     const attempts = chain.map(({ attempt, dir, record }) => {
       const log = stageLogPath(this.options.dataDir, stage.id, attempt);
       const paths = [join(dir, 'local.json'), log, `${log}.gz`, join(dir, 'round-snapshots.json'),
-        join(dir, 'agy.json'), join(dir, 'codex.json'), join(dir, 'receipts', 'state.json'), join(dir, 'receipts', 'ack.json'),
+        join(dir, 'agy.json'), join(dir, 'codex.json'), join(dir, 'receipts', 'state.json'), join(dir, 'receipts', 'ack.json'), join(dir, 'receipts', 'request-metrics.jsonl'),
         join(dir, 'inbox'), join(dir, 'approvals'), join(dir, 'handoff-request.json'), join(dir, 'pending-wakeup.json'), join(dir, 'retire-request.json'), join(dir, 'switch-request.json')];
       const rollout = record.engine === 'codex' ? this.codexRolloutPath(record) : undefined;
       if (rollout) paths.push(rollout);
