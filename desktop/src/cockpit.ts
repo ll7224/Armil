@@ -143,8 +143,128 @@ export interface CockpitEngineAlert {
   summary: string;
   at: string;
 }
+export type CockpitEngineId = 'claude-code' | 'codex' | 'agy';
+export type CockpitAccountKind = 'host_default' | 'oauth' | 'relay' | 'api_key';
+export type CockpitAccountStatus = 'unauthenticated' | 'ready' | 'cooling' | 'auth_expired';
+export type CockpitRotationStrategy = 'priority' | 'quota';
+export type CockpitProjectAccountPolicyMode = 'inherit' | 'pin' | 'allowlist';
+
+export interface CockpitEnginePoolSummary {
+  total: number;
+  enabled: number;
+  ready: number;
+  cooling: number;
+  authExpired: number;
+  unauthenticated: number;
+  rotationEnabled: boolean;
+  rotationStrategy: CockpitRotationStrategy;
+  rotationPreemptPercent?: number;
+}
+
+export interface CockpitAccountPreview {
+  id: string;
+  label: string;
+  kind: CockpitAccountKind;
+  enabled: boolean;
+  active: boolean;
+  accountLabel?: string;
+  routeKind: CockpitEngineRouteKind;
+  routeLabel?: string;
+  status: CockpitAccountStatus;
+  cooldownUntil?: string;
+  quota?: {
+    windows: CockpitQuotaWindow[];
+    ordinaryUsageAllowed?: boolean;
+    spendControlReached?: boolean;
+    creditsSummary?: string;
+  };
+}
+
+export interface CockpitAccountView {
+  id: string;
+  engine: CockpitEngineId;
+  kind: CockpitAccountKind;
+  label: string;
+  accountKey?: string;
+  accountLabel?: string;
+  sortOrder: number;
+  enabled: boolean;
+  active: boolean;
+  routeKind: CockpitEngineRouteKind;
+  routeLabel?: string;
+  baseUrl?: string;
+  authMode?: 'bearer' | 'x-api-key' | 'x-goog-api-key';
+  config?: {
+    models?: string[];
+    defaultModel?: string;
+    modelProvider?: string;
+    headers?: Record<string, string>;
+    extraEnv?: Record<string, string>;
+  };
+  secretConfigured: boolean;
+  status: CockpitAccountStatus;
+  cooldownUntil?: string;
+  cooldownReason?: string;
+  lastError?: string;
+  lastUsedAt?: string;
+  quotaState?: CockpitEngineQuotaState;
+  quota?: CockpitAccountPreview['quota'];
+  modelCount?: number;
+  probedAt?: string;
+  refreshing?: boolean;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface CockpitEngineFullView {
+  engine: CockpitEngineId;
+  kind: 'builtin' | 'custom-acp';
+  displayName: string;
+  enabled: boolean;
+  installed: boolean;
+  selectedPath?: string;
+  version?: string;
+  customCommand?: string[];
+  customEnv?: Record<string, string>;
+  activeAccountId?: string;
+  rotationEnabled: boolean;
+  rotationStrategy: CockpitRotationStrategy;
+  rotationPreemptPercent?: number;
+  tosAcknowledgedAt?: string;
+  lastScannedAt?: string;
+  candidates: Array<{ path: string; realPath: string; source: string; version?: string; wrapper?: string }>;
+  installHint: { command: string; docsUrl: string; note: string };
+  poolSummary: CockpitEnginePoolSummary;
+  accounts: CockpitAccountView[];
+  status?: CockpitEngineStatus;
+}
+
+export interface CockpitLoginSessionView {
+  loginId: string;
+  engine: CockpitEngineId;
+  accountId: string;
+  isNewAccount: boolean;
+  status: 'pending' | 'waiting_browser' | 'succeeded' | 'failed' | 'cancelled';
+  authUrl?: string;
+  outputTail: string;
+  ptySupported: boolean;
+  error?: string;
+  account?: CockpitAccountView;
+  startedAt: string;
+  finishedAt?: string;
+}
+
+export interface CockpitProjectAccountPolicy {
+  projectId: string;
+  engine: CockpitEngineId;
+  mode: CockpitProjectAccountPolicyMode;
+  allowedAccountIds: string[];
+  blockRelays: boolean;
+  updatedAt: string;
+}
+
 export interface CockpitEngineStatus {
-  engine: 'claude-code' | 'codex' | 'agy';
+  engine: CockpitEngineId;
   version?: string;
   routeKind: CockpitEngineRouteKind;
   routeLabel: string;
@@ -166,6 +286,12 @@ export interface CockpitEngineStatus {
   refreshing?: boolean;
   stale?: boolean;
   error?: string;
+  enabled?: boolean;
+  installed?: boolean;
+  activeAccountId?: string;
+  activeAccountName?: string;
+  poolSummary?: CockpitEnginePoolSummary;
+  accountsPreview?: CockpitAccountPreview[];
 }
 export interface SessionModelState {
   requested?: string;
@@ -274,6 +400,7 @@ export interface CockpitProject {
   activeLocalCount?: number;
   worktreeCount?: number;
   legacyCleanupCount?: number;
+  accountPolicies?: Partial<Record<CockpitEngineId, CockpitProjectAccountPolicy>>;
 }
 /** `POST /api/v1/cockpit/projects` 的逐项结果 */
 export interface CockpitProjectAddResult {
@@ -299,6 +426,11 @@ export interface CockpitProjectPatch {
   name?: string | null;
   workspaceDir?: string;
   worktree?: { setupCommand?: string | null; cleanupCommand?: string | null };
+  accountPolicies?: Partial<Record<CockpitEngineId, {
+    mode: CockpitProjectAccountPolicyMode;
+    allowedAccountIds?: string[];
+    blockRelays?: boolean;
+  }>>;
 }
 export interface CockpitProjectRemoveResponse {
   removed: boolean;
@@ -325,6 +457,8 @@ export interface Session {
   restart?: { available: boolean; reason?: string; kind?: 'start' | 'switch' };
   hibernated?: { at: string; reason: 'idle' | 'account_changed' | 'manual'; message?: string };
   retireAfterTurn?: boolean;
+  account?: { id: string; label: string; accountLabel?: string; routeLabel?: string; pinned?: boolean };
+  rotationNotice?: { fromAccount?: string; toAccount?: string; targetAccountId?: string; reason: string; hadSideEffects: boolean };
   /** 已登记、等这一轮结束后执行的本会话交接；blocked 为这一轮已结束、但 worktree 状态不允许交接（如 rebase 做到一半）的原因，处理好后核心自动交接 */
   pendingSwitch?: { requestId: string; agentId: string; fromAgentId?: string; note?: string; requestedAt: string; blocked?: string; fresh?: boolean };
 }

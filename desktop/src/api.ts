@@ -170,6 +170,100 @@ export class CoreClient {
   refreshCockpitEngines(engine?: 'claude-code' | 'codex' | 'agy'): Promise<{ engines: import('./cockpit.js').CockpitEngineStatus[] }> {
     return this.request('/api/v1/cockpit/engines/refresh', { method: 'POST', body: JSON.stringify(engine ? { engine } : {}) });
   }
+  cockpitEngines(): Promise<{ engines: import('./cockpit.js').CockpitEngineFullView[] }> {
+    return this.request('/api/v1/cockpit/engines');
+  }
+  scanCockpitEngines(engines?: Array<'claude-code' | 'codex' | 'agy'>): Promise<{ engines: import('./cockpit.js').CockpitEngineFullView[] }> {
+    return this.request('/api/v1/cockpit/engines/scan', { method: 'POST', body: JSON.stringify(engines?.length ? { engines } : {}) });
+  }
+  updateCockpitEngine(
+    engine: 'claude-code' | 'codex' | 'agy',
+    patch: {
+      enabled?: boolean;
+      displayName?: string;
+      customCommand?: string[] | null;
+      customEnv?: Record<string, string> | null;
+      rotationEnabled?: boolean;
+      acknowledgeTos?: boolean;
+      rotationStrategy?: 'priority' | 'quota';
+      rotationPreemptPercent?: number | null;
+    },
+  ): Promise<{ engine: import('./cockpit.js').CockpitEngineFullView; engines: import('./cockpit.js').CockpitEngineFullView[] }> {
+    return this.request(`/api/v1/cockpit/engines/${encodeURIComponent(engine)}`, { method: 'PATCH', body: JSON.stringify(patch) });
+  }
+  testCockpitEngine(
+    engine: 'claude-code' | 'codex' | 'agy',
+    body: { customCommand?: string[]; customEnv?: Record<string, string> } = {},
+  ): Promise<{ ok: boolean; binaryPath?: string; version?: string; message: string }> {
+    return this.request(`/api/v1/cockpit/engines/${encodeURIComponent(engine)}/test`, { method: 'POST', body: JSON.stringify(body) });
+  }
+  addCockpitAccount(
+    engine: 'claude-code' | 'codex' | 'agy',
+    input: {
+      kind: 'relay' | 'api_key';
+      label?: string;
+      baseUrl?: string;
+      apiKey?: string;
+      authMode?: 'bearer' | 'x-api-key' | 'x-goog-api-key';
+      headers?: Record<string, string>;
+      secretHeaders?: Record<string, string>;
+      config?: { defaultModel?: string; models?: string[]; headers?: Record<string, string> };
+      dryRun?: boolean;
+    },
+  ): Promise<{ ok?: boolean; message?: string; account?: import('./cockpit.js').CockpitAccountView; engine?: import('./cockpit.js').CockpitEngineFullView }> {
+    return this.request(`/api/v1/cockpit/engines/${encodeURIComponent(engine)}/accounts`, { method: 'POST', body: JSON.stringify(input) });
+  }
+  startCockpitAccountLogin(
+    engine: 'claude-code' | 'codex' | 'agy',
+    input: { accountId?: string; label?: string; claudeMode?: 'claudeai' | 'console'; sso?: boolean; email?: string } = {},
+  ): Promise<{ login: import('./cockpit.js').CockpitLoginSessionView }> {
+    return this.request(`/api/v1/cockpit/engines/${encodeURIComponent(engine)}/accounts/login/start`, { method: 'POST', body: JSON.stringify(input) });
+  }
+  getCockpitLogin(loginId: string): Promise<{ login: import('./cockpit.js').CockpitLoginSessionView }> {
+    return this.request(`/api/v1/cockpit/login/${encodeURIComponent(loginId)}`);
+  }
+  sendCockpitLoginInput(loginId: string, text: string): Promise<{ login: import('./cockpit.js').CockpitLoginSessionView }> {
+    return this.request(`/api/v1/cockpit/login/${encodeURIComponent(loginId)}/input`, { method: 'POST', body: JSON.stringify({ text }) });
+  }
+  cancelCockpitLogin(loginId: string): Promise<{ login: import('./cockpit.js').CockpitLoginSessionView }> {
+    return this.request(`/api/v1/cockpit/login/${encodeURIComponent(loginId)}/cancel`, { method: 'POST', body: JSON.stringify({}) });
+  }
+  updateCockpitAccount(
+    accountId: string,
+    patch: { label?: string; enabled?: boolean; baseUrl?: string | null; apiKey?: string | null; clearCooldown?: boolean },
+  ): Promise<{ account: import('./cockpit.js').CockpitAccountView; engine: import('./cockpit.js').CockpitEngineFullView }> {
+    return this.request(`/api/v1/cockpit/accounts/${encodeURIComponent(accountId)}`, { method: 'PATCH', body: JSON.stringify(patch) });
+  }
+  deleteCockpitAccount(accountId: string): Promise<{ deleted: true; engine: import('./cockpit.js').CockpitEngineFullView }> {
+    return this.request(`/api/v1/cockpit/accounts/${encodeURIComponent(accountId)}`, { method: 'DELETE' });
+  }
+  reorderCockpitAccounts(
+    engine: 'claude-code' | 'codex' | 'agy',
+    accountIds: string[],
+  ): Promise<{ engine: import('./cockpit.js').CockpitEngineFullView }> {
+    return this.request(`/api/v1/cockpit/engines/${encodeURIComponent(engine)}/accounts/order`, { method: 'PUT', body: JSON.stringify({ accountIds }) });
+  }
+  activateCockpitAccount(
+    engine: 'claude-code' | 'codex' | 'agy',
+    accountId: string,
+  ): Promise<{ account: import('./cockpit.js').CockpitAccountView; retiredSessions: number; engine: import('./cockpit.js').CockpitEngineFullView }> {
+    return this.request(`/api/v1/cockpit/engines/${encodeURIComponent(engine)}/accounts/${encodeURIComponent(accountId)}/activate`, { method: 'POST', body: JSON.stringify({}) });
+  }
+  refreshCockpitEngineAccounts(
+    engine: 'claude-code' | 'codex' | 'agy',
+    options: { accountId?: string; force?: boolean } = {},
+  ): Promise<{ engine: import('./cockpit.js').CockpitEngineFullView }> {
+    return this.request(`/api/v1/cockpit/engines/${encodeURIComponent(engine)}/accounts/refresh`, { method: 'POST', body: JSON.stringify(options) });
+  }
+  confirmAccountRotation(stageId: string, attempt: number): Promise<{ queued: boolean }> {
+    return this.request(`/api/v1/cockpit/sessions/${encodeURIComponent(stageId)}/confirm-rotation`, { method: 'POST', body: JSON.stringify({ attempt }) });
+  }
+  switchCockpitSessionAccount(
+    stageId: string,
+    input: { accountId: string; pinToSession?: boolean },
+  ): Promise<{ switched: boolean; workItemId: string; stageId: string; account?: { id: string; label: string; accountLabel?: string; routeLabel?: string; pinned?: boolean }; retiredActive: boolean }> {
+    return this.request(`/api/v1/cockpit/sessions/${encodeURIComponent(stageId)}/switch-account`, { method: 'POST', body: JSON.stringify(input) });
+  }
   cockpitSkills(projectId?: string, stageId?: string): Promise<import('./cockpit.js').CockpitSkillsSnapshot> {
     const query = new URLSearchParams();
     if (projectId) query.set('projectId', projectId);

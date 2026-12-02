@@ -33,6 +33,9 @@ function runPrompt(id, text) {
   const current = { id, text, round, timer: undefined };
   active = current;
   update('user_message_chunk', { content: { type: 'text', text } });
+  if (process.env.COCKPIT_FIXTURE_LIMIT_ACCOUNT && path.basename(process.env.HOME) === process.env.COCKPIT_FIXTURE_LIMIT_ACCOUNT) {
+    write({id,error:{code:-32000,message:'Individual quota reached'}}); active=undefined;return;
+  }
   if (text.includes('长任务')) {
     current.timer = setTimeout(() => finish(id, `agy 第 ${round} 轮完成\n状态：完成`), 5000);
     return;
@@ -93,6 +96,7 @@ readline.createInterface({ input: process.stdin }).on('line', line => {
   } else if (method === 'session/new') {
     write({ id: message.id, result: { sessionId, configOptions: modelConfigOptions() } });
   } else if (method === 'session/load') {
+    if (process.env.FIXTURE_REJECT_NATIVE_LOAD === '1') return write({id: message.id, error:{ code:-32600,message:'trajectory not found' }});
     sessionId = String(message.params?.sessionId ?? sessionId);
     write({ id: message.id, result: { sessionId, configOptions: modelConfigOptions() } });
   } else if (method === 'session/set_mode') {

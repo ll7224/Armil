@@ -56,7 +56,9 @@ export function applyEvent(board: Board, event: TaskEvent): Board {
       break;
     }
     case 'cockpit.projects.updated':
-      // 项目列表由驾驶舱通过 /api/v1/cockpit 刷新；推进 board.seq 即可触发 LiveBoard.onBoard 自动刷新
+    case 'cockpit.engines.updated':
+    case 'cockpit.accounts.updated':
+      // 项目/引擎/账号列表由驾驶舱通过 /api/v1/cockpit 刷新；推进 board.seq 即可触发 LiveBoard.onBoard 自动刷新
       break;
     default:
       break;

@@ -1406,6 +1406,69 @@ export const MIGRATIONS: ReadonlyArray<{ version: number; sql: string }> = [
       CREATE INDEX idx_local_projects_visible_order ON local_projects(hidden_at, sort_order, created_at);
     `,
   },
+  // v58：驾驶舱引擎扫描、多账号池、项目级账号策略与会话级账号绑定（AP-01）
+  {
+    version: 58,
+    sql: `
+      CREATE TABLE local_engines (
+        engine TEXT PRIMARY KEY,
+        kind TEXT NOT NULL DEFAULT 'builtin' CHECK (kind IN ('builtin', 'custom-acp')),
+        display_name TEXT NOT NULL,
+        enabled INTEGER NOT NULL DEFAULT 1,
+        custom_command_json TEXT,
+        custom_env_json TEXT,
+        active_account_id TEXT,
+        rotation_enabled INTEGER NOT NULL DEFAULT 0,
+        rotation_strategy TEXT NOT NULL DEFAULT 'priority' CHECK (rotation_strategy IN ('priority', 'quota')),
+        rotation_preempt_percent INTEGER,
+        tos_acknowledged_at TEXT,
+        last_detected_path TEXT,
+        last_detected_version TEXT,
+        last_scanned_at TEXT,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      );
+
+      CREATE TABLE local_accounts (
+        id TEXT PRIMARY KEY,
+        engine TEXT NOT NULL REFERENCES local_engines(engine) ON DELETE CASCADE,
+        kind TEXT NOT NULL CHECK (kind IN ('host_default', 'oauth', 'relay', 'api_key')),
+        label TEXT NOT NULL,
+        account_key TEXT,
+        account_label TEXT,
+        sort_order INTEGER NOT NULL DEFAULT 0,
+        enabled INTEGER NOT NULL DEFAULT 1,
+        route_kind TEXT NOT NULL DEFAULT 'unknown' CHECK (route_kind IN ('official', 'relay', 'api-key', 'unknown')),
+        route_label TEXT,
+        base_url TEXT,
+        auth_mode TEXT,
+        config_json TEXT,
+        secret_ref TEXT,
+        status TEXT NOT NULL DEFAULT 'ready' CHECK (status IN ('unauthenticated', 'ready', 'cooling', 'auth_expired')),
+        cooldown_until TEXT,
+        cooldown_reason TEXT,
+        last_error TEXT,
+        last_used_at TEXT,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      );
+      CREATE INDEX idx_local_accounts_engine_order ON local_accounts(engine, enabled, sort_order, created_at);
+
+      CREATE TABLE local_project_account_policies (
+        project_id TEXT NOT NULL,
+        engine TEXT NOT NULL REFERENCES local_engines(engine) ON DELETE CASCADE,
+        mode TEXT NOT NULL DEFAULT 'inherit' CHECK (mode IN ('inherit', 'pin', 'allowlist')),
+        allowed_account_ids_json TEXT,
+        block_relays INTEGER NOT NULL DEFAULT 0,
+        updated_at TEXT NOT NULL,
+        PRIMARY KEY (project_id, engine)
+      );
+
+      ALTER TABLE work_items ADD COLUMN account_id TEXT;
+      ALTER TABLE work_items ADD COLUMN account_pinned INTEGER NOT NULL DEFAULT 0;
+    `,
+  },
+  { version: 59, sql: `ALTER TABLE local_accounts ADD COLUMN credential_slot TEXT;` },
 ];
 
 /** 当前代码期望的结构版本 */

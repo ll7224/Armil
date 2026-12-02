@@ -95,6 +95,10 @@ export interface WorkItem {
   workspaceBaseRef?: string;
   /** 是否锁定该会话的托管 Worktree，豁免后台 LRU 自动卸载 */
   worktreePinned?: boolean;
+  /** 驾驶舱会话绑定的账号 ID（AP-01）；空表示跟随引擎账号池调度 */
+  accountId?: string;
+  /** 是否锁定本会话使用 accountId（不随全局切号或自动轮换切换） */
+  accountPinned?: boolean;
   /** 「来源已更新」：开工后来源 Issue 有变化的时间；只是标记，不改变工作项的输入 */
   sourceUpdatedAt?: string;
   /** 发布人：在飞书发布的为 feishu:<显示名>（#105）；桌面端发布与旧记录没有 */
@@ -241,6 +245,10 @@ export interface NewWorkItem {
   workspaceBaseRef?: string;
   /** 是否初始锁定 Worktree 防自动淘汰 */
   worktreePinned?: boolean;
+  /** 新建本机会话时可选指定的账号 ID */
+  accountId?: string;
+  /** 是否锁定该会话使用指定账号 */
+  accountPinned?: boolean;
 }
 
 /**
@@ -685,10 +693,18 @@ export type TaskEvent =
   /** 被纠正取代的旧尝试迟到的结果：只留作历史证据，不推进工作项 */
   | { seq: number; type: 'stage_task.stale_result'; createdAt: string; payload: { workItemId: string; stageId: string; attempt: number; outcome: 'completed' | 'failed' | 'needs_attention' | 'rework' | 'released'; detail?: string } }
   /** 驾驶舱本地项目列表变更（LP-01）：添加、恢复、更新、重排或软移除，经 SSE 同步各桌面窗口 */
-  | { seq: number; type: 'cockpit.projects.updated'; createdAt: string; payload: { action: CockpitProjectsEventAction; projectIds: string[] } };
+  | { seq: number; type: 'cockpit.projects.updated'; createdAt: string; payload: { action: CockpitProjectsEventAction; projectIds: string[] } }
+  /** 驾驶舱本机引擎配置或扫描状态变更（AP-01） */
+  | { seq: number; type: 'cockpit.engines.updated'; createdAt: string; payload: { action: CockpitEnginesEventAction; engines: string[] } }
+  /** 驾驶舱多账号池状态变更（AP-01） */
+  | { seq: number; type: 'cockpit.accounts.updated'; createdAt: string; payload: { action: CockpitAccountsEventAction; engines: string[]; accountIds: string[] } };
 
 /** 驾驶舱本地项目变更事件类型 */
 export type CockpitProjectsEventAction = 'added' | 'restored' | 'updated' | 'reordered' | 'removed';
+/** 驾驶舱引擎变更事件类型 */
+export type CockpitEnginesEventAction = 'scanned' | 'updated';
+/** 驾驶舱账号池变更事件类型 */
+export type CockpitAccountsEventAction = 'added' | 'updated' | 'removed' | 'reordered' | 'activated' | 'cooling' | 'auth_expired' | 'policy_updated';
 
 /**
  * 执行尝试在远端机器上的经过（D24）：派给机器、核心收下结果、或因失联 / 吊销 / 中止而作废。
@@ -839,6 +855,8 @@ function toWorkItem(row: Row): WorkItem {
     ...(row.workspace_mode != null ? { workspaceMode: row.workspace_mode as 'local' | 'worktree' } : {}),
     ...(row.workspace_base_ref != null ? { workspaceBaseRef: row.workspace_base_ref as string } : {}),
     ...(row.worktree_pinned ? { worktreePinned: true } : {}),
+    ...(row.account_id != null ? { accountId: row.account_id as string } : {}),
+    ...(row.account_pinned ? { accountPinned: true } : {}),
     ...(row.published_by != null ? { publishedBy: row.published_by as string } : {}),
     ...(row.source_updated_at != null ? { sourceUpdatedAt: row.source_updated_at as string } : {}),
     ...(row.ended_at != null ? { endedAt: row.ended_at as string } : {}),
@@ -1648,15 +1666,16 @@ export class TaskStore {
     const id = randomUUID();
     const stages = input.template ? templateStages(input.template, { needsProduct: input.needsProduct }) : [CLASSIFY_STAGE];
     this.db.prepare(`
-      INSERT INTO work_items (id, project_id, template, title, goal, background, status, classification, source, requested_agents, published_by, machine_id, permission_mode, model, effort, session_source, attachments, skills, workspace_mode, workspace_base_ref, worktree_pinned, created_at, updated_at)
-      VALUES (?, ?, ?, ?, ?, ?, 'pending', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      INSERT INTO work_items (id, project_id, template, title, goal, background, status, classification, source, requested_agents, published_by, machine_id, permission_mode, model, effort, session_source, attachments, skills, workspace_mode, workspace_base_ref, worktree_pinned, account_id, account_pinned, created_at, updated_at)
+      VALUES (?, ?, ?, ?, ?, ?, 'pending', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     `).run(id, input.projectId, input.template ?? TRIAGE_TEMPLATE, input.title, input.goal, input.background ?? null,
       input.classification ? JSON.stringify(input.classification) : null, input.source ? JSON.stringify(input.source) : null,
       input.requestedAgents && Object.keys(input.requestedAgents).length ? JSON.stringify(input.requestedAgents) : null, input.publishedBy ?? null,
       input.machineId ?? null, input.permissionMode ?? null, input.model ?? null, input.effort ?? null, sessionSource ? JSON.stringify(sessionSource) : null,
       input.attachments?.length ? JSON.stringify(input.attachments.map(publicAttachment)) : null,
       input.skills?.length ? JSON.stringify(input.skills) : null,
-      input.workspaceMode ?? null, input.workspaceBaseRef ?? null, input.worktreePinned ? 1 : 0, at, at);
+      input.workspaceMode ?? null, input.workspaceBaseRef ?? null, input.worktreePinned ? 1 : 0,
+      input.accountId ?? null, input.accountPinned ? 1 : 0, at, at);
     this.insertStages(id, 0, stages, at);
     this.appendEvent('work_item.created', { workItem: this.getWorkItem(id)!, stages: this.listStageTasks(id) }, at);
     return id;
@@ -2487,6 +2506,7 @@ export class TaskStore {
       switched = changes === 1;
       if (!switched) { this.noteStaleResult(ref.id, expectedOwner, 'needs_attention', '本会话交接', at); return; }
       const stage = this.getStageTask(ref.id)!;
+      if (request.accountContinuation) this.db.prepare('UPDATE work_items SET account_id=? WHERE id=? AND account_pinned=0').run(request.accountContinuation, stage.workItemId);
       const item = this.getWorkItem(stage.workItemId)!;
       // 会话的「当前 Agent」改为目标：驾驶舱的头像、模型与权限选项都跟着它
       this.db.prepare('UPDATE work_items SET requested_agents = ? WHERE id = ?')
@@ -2494,10 +2514,10 @@ export class TaskStore {
       this.appendEvent('stage_task.updated', { stageTask: stage }, at);
       this.setWorkItemStatus(stage.workItemId, 'running', at);
       // 带摘要新开会话是整理上下文（同 /compact），不是把活交给别人，不计入人工介入
-      if (!request.fresh) this.insertIntervention({ sourceKey: `switch:${request.requestId}`, projectId: item.projectId, workItemId: item.id,
+      if (!request.fresh && !request.accountContinuation) this.insertIntervention({ sourceKey: `switch:${request.requestId}`, projectId: item.projectId, workItemId: item.id,
         stageId: stage.id, attempt: stage.attempts, ...(request.fromAgentId ? { agentId: request.fromAgentId } : {}), category: 'handoff', subtype: 'inplace_handoff',
         ...(permissionMode ? { permissionMode } : {}), actor: request.actor, ...(request.note ? { reason: request.note } : {}), createdAt: at });
-      this.appendEvent('work_item.controlled', { workItemId: item.id, stageId: stage.id, attempt: stage.attempts, action: 'switch', actor: request.actor,
+      this.appendEvent('work_item.controlled', { workItemId: item.id, stageId: stage.id, attempt: stage.attempts, action: request.accountContinuation ? 'resume' : 'switch', actor: request.actor,
         ...(request.note ? { note: request.note } : {}), ...(request.fromAgentId ? { oldAgentId: request.fromAgentId } : {}), newAgentId: request.agentId }, at);
     });
     return switched;
@@ -4261,6 +4281,40 @@ export class TaskStore {
     this.transaction(() => {
       this.appendEvent('cockpit.projects.updated', { action, projectIds: uniqueIds }, at);
     });
+  }
+
+  /** 记录驾驶舱本机引擎变更事件（AP-01） */
+  recordCockpitEnginesUpdated(action: CockpitEnginesEventAction, engines: readonly string[]): void {
+    const at = new Date(this.now()).toISOString();
+    const uniqueEngines = [...new Set(engines)];
+    this.transaction(() => {
+      this.appendEvent('cockpit.engines.updated', { action, engines: uniqueEngines }, at);
+    });
+  }
+
+  /** 记录驾驶舱多账号池变更事件（AP-01） */
+  recordCockpitAccountsUpdated(action: CockpitAccountsEventAction, engines: readonly string[], accountIds: readonly string[] = []): void {
+    const at = new Date(this.now()).toISOString();
+    const uniqueEngines = [...new Set(engines)];
+    const uniqueAccounts = [...new Set(accountIds)];
+    this.transaction(() => {
+      this.appendEvent('cockpit.accounts.updated', { action, engines: uniqueEngines, accountIds: uniqueAccounts }, at);
+    });
+  }
+
+  /** 更新驾驶舱会话绑定的账号及锁定标记（AP-01 / AP-04） */
+  updateWorkItemAccount(workItemId: string, accountId: string | null, pinned?: boolean): WorkItem | undefined {
+    const at = new Date(this.now()).toISOString();
+    this.transaction(() => {
+      const current = this.getWorkItem(workItemId);
+      if (!current) return;
+      const nextPinned = pinned !== undefined ? (pinned ? 1 : 0) : (current.accountPinned ? 1 : 0);
+      this.db.prepare('UPDATE work_items SET account_id = ?, account_pinned = ?, updated_at = ? WHERE id = ?')
+        .run(accountId, nextPinned, at, workItemId);
+      const updated = this.getWorkItem(workItemId);
+      if (updated) this.appendEvent('work_item.updated', { workItem: updated }, at);
+    });
+    return this.getWorkItem(workItemId);
   }
 
   /**

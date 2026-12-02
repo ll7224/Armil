@@ -33,6 +33,19 @@ import type { ApprovalView } from './live-input.js';
 import type { AgentEngine } from './config.js';
 import type { DiscussionService } from './discussion.js';
 import { MachineError, type MachineStore, type WorkerMachine } from './machines.js';
+import {
+  enrichCockpitEngineStatus,
+  handleCockpitEnginesRoute,
+  type CockpitEnginesRouteContext,
+} from './cockpit-engines-routes.js';
+import {
+  EngineAccountError,
+  isBuiltinCockpitEngine,
+  type EngineAccountRegistry,
+} from './engine-account-registry.js';
+import type { CliScanner } from './cli-scanner.js';
+import type { AccountAuthManager } from './account-auth.js';
+import type { AccountPoolSelector } from './account-pool.js';
 import type { RemoteStageExecutor } from './remote-executor.js';
 import type { ReleaseGateExecutor } from './release-gate.js';
 import { ReleaseReceiptInputSchema } from './api-contract.js';
@@ -126,6 +139,10 @@ export interface TaskCenterApiDeps {
     resolveAgentProjectIds?: (agentId: string) => readonly string[];
     modelCatalog?: LocalModelCatalog;
     skillCatalog?: LocalSkillCatalog;
+    engineAccounts?: EngineAccountRegistry;
+    cliScanner?: CliScanner;
+    authManager?: AccountAuthManager;
+    accountPool?: AccountPoolSelector;
     dataDir?: string;
     worktreeDefaults?: Partial<WorktreePolicySettings>;
   };
@@ -867,9 +884,16 @@ export function createTaskCenterHandler(deps: TaskCenterApiDeps): RequestListene
           modelCount: 0,
         }));
       const engines = baseEngines.map(status => {
-        if (!cockpit.skillCatalog) return status;
-        const counts = cockpit.skillCatalog.engineSkillCounts(status.engine, cockpitProject);
-        return { ...status, ...counts };
+        const withSkills = cockpit.skillCatalog
+          ? { ...status, ...cockpit.skillCatalog.engineSkillCounts(status.engine, cockpitProject) }
+          : status;
+        return cockpit.engineAccounts && cockpit.cliScanner
+          ? enrichCockpitEngineStatus(withSkills, {
+            engineAccounts: cockpit.engineAccounts,
+            cliScanner: cockpit.cliScanner,
+            modelCatalog: cockpit.modelCatalog,
+          })
+          : withSkills;
       });
       const sessionItems = store.listSessionWorkItems(currentCockpitIds).map(workItem => {
         const stage = store.listStageTasks(workItem.id)[0];
@@ -931,6 +955,7 @@ export function createTaskCenterHandler(deps: TaskCenterApiDeps): RequestListene
           activeLocalCount,
           worktreeCount,
           legacyCleanupCount,
+          ...(cockpit.engineAccounts ? { accountPolicies: cockpit.engineAccounts.listProjectPolicies(project.id) } : {}),
         };
       };
       const projectViews = getCockpitProjectConfigs().map(project =>
@@ -1227,6 +1252,7 @@ export function createTaskCenterHandler(deps: TaskCenterApiDeps): RequestListene
           activeLocalCount,
           worktreeCount,
           legacyCleanupCount,
+          ...(cockpit.engineAccounts ? { accountPolicies: cockpit.engineAccounts.listProjectPolicies(project.id) } : {}),
         };
       });
     };
@@ -1334,13 +1360,24 @@ export function createTaskCenterHandler(deps: TaskCenterApiDeps): RequestListene
       }
       let updated: ProjectConfig;
       try {
+        for (const [engine,policy] of Object.entries(parsed.data.accountPolicies ?? {})) {
+          if (policy && isBuiltinCockpitEngine(engine)) cockpit.engineAccounts?.validateProjectPolicy(engine, policy);
+        }
         updated = projectRegistry.updateProject(projectId, {
           ...(parsed.data.name !== undefined ? { name: parsed.data.name } : {}),
           ...(nextWorkspaceDir !== undefined ? { workspaceDir: nextWorkspaceDir } : {}),
           ...(parsed.data.worktree !== undefined ? { worktree: parsed.data.worktree } : {}),
         });
+        if (parsed.data.accountPolicies && cockpit.engineAccounts) {
+          for (const [eng, policy] of Object.entries(parsed.data.accountPolicies)) {
+            if (policy && isBuiltinCockpitEngine(eng)) {
+              cockpit.engineAccounts.setProjectPolicy(projectId, eng, policy);
+            }
+          }
+        }
       } catch (error) {
         if (error instanceof ProjectRegistryError) throw new HttpError(error.status, error.message);
+        if (error instanceof EngineAccountError) throw new HttpError(error.status, error.message);
         throw error;
       }
       cockpit.executor.invalidateProjectGitCache?.();
@@ -1486,6 +1523,43 @@ export function createTaskCenterHandler(deps: TaskCenterApiDeps): RequestListene
         projects: snapshotCockpitProjectViews(cockpit),
       }));
     }
+    // AP-03 / AP-04：引擎扫描、多账号池、原生 OAuth 登录与同对话切号路由
+    if (deps.cockpit?.engineAccounts && deps.cockpit.cliScanner && deps.cockpit.authManager && deps.cockpit.accountPool) {
+      const enginesCtx: CockpitEnginesRouteContext = {
+        dataDir: deps.cockpit.dataDir ?? deps.cockpit.executor.dataDir,
+        store,
+        executor: deps.cockpit.executor,
+        engineForAgent: id => deps.cockpit!.agents.find(a => a.id === id)?.engine,
+        confirmRotation: (stage, item, attempt) => wakeParkedStage(deps, item, stage, () => deps.cockpit!.executor.queueRotationConfirmation(stage, item, attempt)),
+        engineAccounts: deps.cockpit.engineAccounts,
+        cliScanner: deps.cockpit.cliScanner,
+        authManager: deps.cockpit.authManager,
+        accountPool: deps.cockpit.accountPool,
+        modelCatalog: deps.cockpit.modelCatalog,
+        skillCatalog: deps.cockpit.skillCatalog,
+        defaultProject: () => cockpitProjectConfig(getCockpitDefaultProjectId()),
+        readJsonBody: async incoming => {
+          const chunks: Buffer[] = [];
+          let size = 0;
+          for await (const chunk of incoming) {
+            size += (chunk as Buffer).length;
+            if (size > MAX_BODY_BYTES) throw new HttpError(413, '请求体过大');
+            chunks.push(chunk as Buffer);
+          }
+          const text = Buffer.concat(chunks).toString('utf8').trim();
+          if (!text) return {};
+          try {
+            const val = JSON.parse(text);
+            return val && typeof val === 'object' && !Array.isArray(val) ? val as Record<string, unknown> : {};
+          } catch {
+            throw new HttpError(400, '请求体不是合法 JSON');
+          }
+        },
+        send,
+      };
+      if (await handleCockpitEnginesRoute(req, res, path, method, enginesCtx)) return;
+    }
+
     if (path === '/api/v1/cockpit/engines/refresh' && method === 'POST') {
       const cockpit = deps.cockpit;
       if (!cockpit) throw new HttpError(409, '当前核心未启用本机驾驶舱');
