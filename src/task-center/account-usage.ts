@@ -93,9 +93,14 @@ const BUILTIN_FALLBACK_PRICING: readonly ModelPrice[] = [
   { provider: 'openai', model: 'gpt-5-codex', inputPerMTok: 1.25, outputPerMTok: 10, cacheReadPerMTok: 0.125, cacheWritePerMTok: 1.25 },
   { provider: 'openai', model: 'gpt-6.1-sol', inputPerMTok: 2, outputPerMTok: 10, cacheReadPerMTok: 0.1, cacheWritePerMTok: 2.5, cacheWrite1hPerMTok: 5, longContext: { thresholdTokens: 272000, inputPerMTok: 4, outputPerMTok: 15, cacheReadPerMTok: 0.2, cacheWritePerMTok: 5, cacheWrite1hPerMTok: 10 } },
   { provider: 'openai', model: 'gpt-6.1-terra', inputPerMTok: 1, outputPerMTok: 5, cacheReadPerMTok: 0.05, cacheWritePerMTok: 1.25, cacheWrite1hPerMTok: 2.5, longContext: { thresholdTokens: 272000, inputPerMTok: 2, outputPerMTok: 7.5, cacheReadPerMTok: 0.1, cacheWritePerMTok: 2.5, cacheWrite1hPerMTok: 5 } },
+  { provider: 'openai', model: 'gpt-6.2-sol', inputPerMTok: 2, outputPerMTok: 10, cacheReadPerMTok: 0.1, cacheWritePerMTok: 2.5, cacheWrite1hPerMTok: 5, longContext: { thresholdTokens: 272000, inputPerMTok: 4, outputPerMTok: 15, cacheReadPerMTok: 0.2, cacheWritePerMTok: 5, cacheWrite1hPerMTok: 10 } },
+  { provider: 'openai', model: 'gpt-6.2-astra', inputPerMTok: 8, outputPerMTok: 40, cacheReadPerMTok: 0.4, cacheWritePerMTok: 10, cacheWrite1hPerMTok: 20, longContext: { thresholdTokens: 272000, inputPerMTok: 16, outputPerMTok: 60, cacheReadPerMTok: 0.8, cacheWritePerMTok: 20, cacheWrite1hPerMTok: 40 } },
   { provider: 'openai', model: 'codex-mini', inputPerMTok: 1.5, outputPerMTok: 6, cacheReadPerMTok: 0.375, cacheWritePerMTok: 1.5 },
   { provider: 'openai', model: 'o3', inputPerMTok: 2, outputPerMTok: 8, cacheReadPerMTok: 0.5, cacheWritePerMTok: 2 },
   { provider: 'openai', model: 'o4-mini', inputPerMTok: 1.1, outputPerMTok: 4.4, cacheReadPerMTok: 0.275, cacheWritePerMTok: 1.1 },
+  { provider: 'google', model: 'gemini-4-carbon', inputPerMTok: 4, outputPerMTok: 20, cacheReadPerMTok: 0.2 },
+  { provider: 'google', model: 'gemini-4-neon', inputPerMTok: 3, outputPerMTok: 15, cacheReadPerMTok: 0.15 },
+  { provider: 'google', model: 'gemini-4-hydrogen', inputPerMTok: 1.5, outputPerMTok: 7.5, cacheReadPerMTok: 0.075 },
   { provider: 'google', model: 'gemini-3.1-pro-preview', inputPerMTok: 2, outputPerMTok: 12, cacheReadPerMTok: 0.2, longContext: { thresholdTokens: 200000, inputPerMTok: 4, outputPerMTok: 18, cacheReadPerMTok: 0.4 } },
   { provider: 'google', model: 'gemini-2.5-pro', inputPerMTok: 1.25, outputPerMTok: 10, cacheReadPerMTok: 0.125, longContext: { thresholdTokens: 200000, inputPerMTok: 2.5, outputPerMTok: 15, cacheReadPerMTok: 0.25 } },
   { provider: 'google', model: 'gemini-3-flash-preview', inputPerMTok: 0.5, outputPerMTok: 3, cacheReadPerMTok: 0.05 },
@@ -117,6 +122,12 @@ function cleanModelId(raw: string | undefined): string {
   return raw.trim().toLowerCase().replace(/\[\d+[mk]\]$/i, '');
 }
 
+/** 剥离中转/渠道前缀（如 codex-2/gpt-6.1-sol -> gpt-6.1-sol、vm2api/claude-opus-5-5 -> claude-opus-5-5） */
+function stripChannelPrefix(cleaned: string): string {
+  const slashIdx = cleaned.lastIndexOf('/');
+  return slashIdx >= 0 ? cleaned.slice(slashIdx + 1) : cleaned;
+}
+
 /** 根据引擎与模型 ID 确定计价 provider：claude-code 恒为 anthropic，codex 恒为 openai，agy 支持跨厂商模型 */
 function providerForEngine(engine: SessionModelEngine, model: string): ModelProvider {
   if (engine === 'claude-code') return 'anthropic';
@@ -129,32 +140,37 @@ function providerForEngine(engine: SessionModelEngine, model: string): ModelProv
 function matchesModelInProvider(pricedModel: string, targetModel: string): boolean {
   const base = pricedModel.toLowerCase();
   if (base === targetModel) return true;
-  // 仅允许同一模型的日期快照或 -latest 后缀（如 claude-sonnet-4-6-20260514 命中 claude-sonnet-4-6）
+  // 仅允许同一模型的日期快照、-latest 或思考强度档位后缀（如 gemini-4-neon-high、claude-sonnet-4-6-20260514）
   if (targetModel.startsWith(`${base}-`)) {
     const suffix = targetModel.slice(base.length + 1);
-    if (/^(?:\d{8}|latest)$/.test(suffix)) return true;
+    if (/^(?:(?:\d{8}|latest)(?:-(?:low|medium|high|xhigh|max))?|(?:low|medium|high|xhigh|max))$/.test(suffix)) return true;
   }
   return false;
 }
 
 /**
- * 严格按 provider + 明确模型 ID 查价；查不到时返回 undefined（绝不静默套用其他模型价格）。
+ * 严格按 provider + 明确模型 ID 查价；支持剥离中转渠道前缀与思考档位后缀；
+ * 查不到时返回 undefined（绝不静默套用其他模型价格）。
  */
 export function resolvePriceForModel(
   engine: SessionModelEngine,
   rawModel: string | undefined,
   customPricing?: readonly ModelPrice[],
 ): ModelPrice | undefined {
-  const model = cleanModelId(rawModel);
+  const rawClean = cleanModelId(rawModel);
+  if (!rawClean) return undefined;
+  const model = stripChannelPrefix(rawClean);
   if (!model) return undefined;
   const provider = providerForEngine(engine, model);
 
-  // 1. 优先查用户自定义价格表（同 provider 内精确匹配，再允许日期快照后缀）
+  // 1. 优先查用户自定义价格表（同 provider 内先按原始串精确匹配，再按剥离前缀后的规范模型 ID 与快照/档位后缀匹配）
   const customScoped = (customPricing ?? []).filter(p => p.provider === provider);
+  const customRawExact = customScoped.find(p => p.model.toLowerCase() === rawClean);
+  if (customRawExact) return customRawExact;
   const customExact = customScoped.find(p => p.model.toLowerCase() === model);
   if (customExact) return customExact;
-  const customDated = customScoped.find(p => matchesModelInProvider(p.model, model));
-  if (customDated) return customDated;
+  const customSuffixed = customScoped.find(p => matchesModelInProvider(p.model, model));
+  if (customSuffixed) return customSuffixed;
 
   // 2. 回退内置官方基准单价表（同样严格限定 provider 与明确模型 ID）
   const builtinScoped = BUILTIN_FALLBACK_PRICING.filter(p => p.provider === provider);

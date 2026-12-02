@@ -268,7 +268,18 @@ test('regressions #2-#6: non-overlapping agy transcript, unmeterable occupancy, 
   }));
 
   assert.equal(resolvePriceForModel('agy', 'gemini-4-argon'), undefined);
+  assert.equal(resolvePriceForModel('agy', 'gemini-4-argon-high'), undefined);
   assert.equal(resolvePriceForModel('agy', undefined), undefined);
+
+  // Official Gemini 4 / GPT-6.2 built-in pricing + channel prefix & thinking effort suffix stripping
+  assert.equal(resolvePriceForModel('codex', 'codex-2/gpt-6.1-sol')?.model, 'gpt-6.1-sol');
+  assert.equal(resolvePriceForModel('codex', 'codex-2/gpt-6.2-sol')?.inputPerMTok, 2);
+  assert.equal(resolvePriceForModel('codex', 'codex-2/gpt-6.2-astra')?.inputPerMTok, 8);
+  assert.equal(resolvePriceForModel('claude-code', 'vm2api/claude-opus-5-5')?.model, 'claude-opus-5-5');
+  assert.equal(resolvePriceForModel('agy', 'gemini-4-neon-high')?.inputPerMTok, 3);
+  assert.equal(resolvePriceForModel('agy', 'gemini-4-neon-xhigh')?.outputPerMTok, 15);
+  assert.equal(resolvePriceForModel('agy', 'gemini-4-carbon-high')?.inputPerMTok, 4);
+  assert.equal(resolvePriceForModel('agy', 'gemini-4-hydrogen')?.inputPerMTok, 1.5);
 
   // Regression #6: custom pricing matches provider as well as model ID
   const customPrices = [
