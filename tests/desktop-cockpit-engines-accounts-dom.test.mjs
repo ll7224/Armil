@@ -372,11 +372,14 @@ test('AP-05 DOM: left-rail popover quick-switch, engines view, ToS gate, OAuth +
   document.querySelector('[data-ea-save-relay]').click();
   await until(() => !document.querySelector('[data-ea-save-relay]') && requests.some(r => r.method === 'POST' && r.path === '/api/v1/cockpit/engines/agy/accounts' && !r.body?.dryRun));
 
-  // 5. 添加账号弹窗：官方 OAuth Tab 启动登录并自动打开浏览器 URL
+  // 5. 添加账号弹窗：本机核心下官方 OAuth 不重复自动拉起浏览器（由原生 CLI 拉起），仍显示手动打开按钮
   document.querySelector('[data-ea-open-add]').click();
   await until(() => document.querySelector('[data-ea-start-oauth]'));
   document.querySelector('[data-ea-start-oauth]').click();
-  await until(() => openedUrls.some(u => u.includes('accounts.google.com')));
+  await until(() => document.querySelector('[data-ea-open-auth-url]'));
+  assert.equal(openedUrls.length, 0, 'local core must not double-open browser URL already opened by native CLI');
+  document.querySelector('[data-ea-open-auth-url]').click();
+  await until(() => openedUrls.length === 1 && openedUrls[0].includes('accounts.google.com'));
 });
 
 test('AP-05 & AP-06 DOM: in-session account switch, rotation banner, 0-engine cold start, and project account policies', async t => {
@@ -520,4 +523,75 @@ test('AP-05 DOM: picking a Magpie candidate fills "agy run acp" and pinning same
   await until(() => document.querySelector('[data-ea-pick-candidate="/Applications/magpie.app/Contents/MacOS/magpie"]'));
   document.querySelector('[data-ea-pick-candidate="/Applications/magpie.app/Contents/MacOS/magpie"]').click();
   await until(() => document.querySelector('[data-ea-cmd-input]')?.value === '/Applications/magpie.app/Contents/MacOS/magpie agy run acp');
+});
+
+test('AP-05 DOM: local agy login auto-expands paste box without double-opening browser; remote core auto-opens once', async t => {
+  const agyFull = makeEngineFull('agy');
+  const makeSnap = () => ({
+    available: true,
+    projects: [makeProject('p1', 'demo', '/repos/demo')],
+    agents: [{ id: 'local-agy', name: 'agy', engine: 'agy', permissionMode: 'auto' }],
+    engines: [makeEngineStatus('agy')],
+    todayInterventions: { called: 0, proactive: 0, acceptance: 0, handoff: 0, escape: 0 },
+    items: [],
+  });
+  const loginPayload = {
+    loginId: 'login-agy-paste',
+    engine: 'agy',
+    accountId: 'agy-oauth-new',
+    isNewAccount: true,
+    status: 'waiting_browser',
+    authUrl: 'https://accounts.google.com/o/oauth2/auth?state=abc',
+    outputTail: 'Open this link in a browser to log in with Google:\nThen paste the authorization code, or the full URL of the page you land on, and press Enter:',
+    ptySupported: true,
+    startedAt: at,
+  };
+  const makeRoutes = () => async (method, path) => {
+    if (method === 'GET' && path === '/api/v1/cockpit/engines') return Response.json({ engines: [agyFull] });
+    if (method === 'POST' && path === '/api/v1/cockpit/engines/agy/accounts/login/start') return Response.json({ login: loginPayload });
+    if (method === 'GET' && path === '/api/v1/cockpit/login/login-agy-paste') return Response.json({ login: loginPayload });
+    if (method === 'POST' && path === '/api/v1/cockpit/login/login-agy-paste/cancel') return Response.json({ login: { ...loginPayload, status: 'cancelled' } });
+    return undefined;
+  };
+
+  // Case A: 本机核心 — 不自动调用 opener.url，且因提示粘贴验证码自动展开终端输入区
+  const localOpened = [];
+  {
+    const { until } = await mountCockpit(t, {
+      baseUrl: 'http://127.0.0.1:17429',
+      snapshot: makeSnap(),
+      routes: makeRoutes(),
+      opener: { url: async u => { localOpened.push(u); } },
+    });
+    document.querySelector('[data-rail-popover-toggle="engines"]').click();
+    await until(() => document.querySelector('[data-open-engines-view="agy"]'));
+    document.querySelector('[data-open-engines-view="agy"]').click();
+    await until(() => document.querySelector('[data-ea-open-add]'));
+    document.querySelector('[data-ea-open-add]').click();
+    await until(() => document.querySelector('[data-ea-start-oauth]'));
+    document.querySelector('[data-ea-start-oauth]').click();
+    await until(() => document.querySelector('[data-ea-open-auth-url]'));
+    assert.equal(localOpened.length, 0, 'local core must not auto-open browser a second time');
+    assert.equal(document.querySelector('.ea-pty-box')?.hasAttribute('open'), true, 'paste-code flow auto-expands PTY input drawer');
+  }
+
+  // Case B: 远端核心 — 自动调用 opener.url 打开一次授权页
+  const remoteOpened = [];
+  {
+    const { until } = await mountCockpit(t, {
+      baseUrl: 'https://remote-core.example.com',
+      snapshot: makeSnap(),
+      routes: makeRoutes(),
+      opener: { url: async u => { remoteOpened.push(u); } },
+    });
+    document.querySelector('[data-rail-popover-toggle="engines"]').click();
+    await until(() => document.querySelector('[data-open-engines-view="agy"]'));
+    document.querySelector('[data-open-engines-view="agy"]').click();
+    await until(() => document.querySelector('[data-ea-open-add]'));
+    document.querySelector('[data-ea-open-add]').click();
+    await until(() => document.querySelector('[data-ea-start-oauth]'));
+    document.querySelector('[data-ea-start-oauth]').click();
+    await until(() => remoteOpened.length === 1);
+    assert.equal(remoteOpened[0], loginPayload.authUrl);
+  }
 });

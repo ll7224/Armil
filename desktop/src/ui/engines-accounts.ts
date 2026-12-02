@@ -151,11 +151,14 @@ function renderModal(modal: EnginesViewModalState): string {
   const tab = modal.tab ?? 'oauth';
   const login = modal.login;
   const engName = ENGINE_LABELS[modal.engine];
+  const needsPasteInput = Boolean(
+    login && /paste\s+the\s+authorization\s+code|paste.*(?:code|url)|enter.*(?:code|url)|device[_ -]?code/i.test(login.outputTail),
+  );
   const oauthBody = login
     ? `<div class="ea-login-flow">
         <p class="ea-modal-desc">状态：<strong>${esc(
           login.status === 'succeeded' ? '登录成功，账号已加入池中'
-            : login.status === 'waiting_browser' ? '请在浏览器中完成授权…'
+            : login.status === 'waiting_browser' ? '请在浏览器中完成授权（如浏览器未自动弹出，可点击下方按钮手动打开）…'
               : login.status === 'failed' ? '登录未完成'
                 : login.status === 'cancelled' ? '已取消登录'
                   : '正在拉起原生 CLI 登录…',
@@ -165,7 +168,7 @@ function renderModal(modal: EnginesViewModalState): string {
           <code class="ea-auth-url">${esc(login.authUrl)}</code>
         </div>` : ''}
         ${login.error ? `<p class="ea-error" role="alert">${esc(login.error)}</p>` : ''}
-        <details class="ea-pty-box"${modal.showPty || login.status === 'failed' ? ' open' : ''}>
+        <details class="ea-pty-box"${modal.showPty || needsPasteInput || login.status === 'failed' ? ' open' : ''}>
           <summary>终端输出与交互兜底（SSO / 设备码 / 手动回调）</summary>
           <pre class="ea-pty-log">${esc(login.outputTail || '等待原生 CLI 输出…')}</pre>
           ${login.status === 'pending' || login.status === 'waiting_browser' ? `<div class="ea-pty-input-row">
