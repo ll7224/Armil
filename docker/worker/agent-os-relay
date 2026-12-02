@@ -79,6 +79,38 @@ const snapshots = localRecord && fs.existsSync(snapshotRuntime) ? require(snapsh
 let promptId;
 let outputOffset = 0;
 let roundNumber = 0;
+const requestMetricsPath = local ? path.join(receipts, 'request-metrics.jsonl') : undefined;
+const appendRequestMetric = entry => {
+  if (!requestMetricsPath) return;
+  try { fs.appendFileSync(requestMetricsPath, `${JSON.stringify(entry)}\n`, { mode: 0o644 }); } catch {}
+};
+let reqStartMs = null;
+let claudeReqRound = 0;
+let claudeRoundReqCount = 0;
+let claudePendingMsg = null;
+let codexTurnId = '';
+let codexLastTotalOut;
+const codexOpenTools = new Set();
+let agyReqIdx = 0;
+const agyOpenTools = new Set();
+const flushClaudePendingMsg = overrideDurationMs => {
+  if (!claudePendingMsg) return;
+  const msg = claudePendingMsg;
+  claudePendingMsg = null;
+  const durationMs = overrideDurationMs > 0 ? overrideDurationMs : (msg.endMs - msg.startMs);
+  if (msg.outputTokens > 0 && durationMs > 0) {
+    claudeRoundReqCount += 1;
+    appendRequestMetric({
+      engine: 'claude-code',
+      roundIndex: msg.roundIndex,
+      outputTokens: msg.outputTokens,
+      durationMs: Math.round(durationMs),
+      at: msg.endMs,
+    });
+  }
+};
+const isCodexToolItemType = type => typeof type === 'string' && !/^(agentMessage|reasoning|userMessage|contextCompaction)$/i.test(type);
+const isAgyTerminalStatus = status => typeof status === 'string' && /^(completed|done|ok|failed|error|cancelled|canceled)$/i.test(status);
 const initializeId = 'cockpit-snapshot-initialize';
 const boundaryHookId = 'cockpit-snapshot-prompt';
 let claudeReady = !snapshots || localRecord.engine !== 'claude-code';
@@ -125,22 +157,140 @@ if (snapshots) {
       // A new prompt cannot begin until this reply. Preceding result lines have
       // therefore been snapshotted before the next round changes the worktree.
       sawClaudeBoundary = true;
+      claudeReqRound = roundNumber + 1;
+      claudeRoundReqCount = 0;
+      claudePendingMsg = null;
+      reqStartMs = Date.now();
       cli.stdin.write(`${JSON.stringify({ type: 'control_response', response: { subtype: 'success', request_id: event.request_id, response: {} } })}\n`);
     }
     const engine = localRecord.engine;
-    if (engine === 'claude-code' && event?.type === 'assistant' && !event.parent_tool_use_id && event.message?.model !== '<synthetic>') sawClaudeModelOutput = true;
+    const now = Date.now();
+    if (engine === 'claude-code' && !event?.parent_tool_use_id) {
+      if (event?.type === 'assistant' && event.message?.model !== '<synthetic>') {
+        sawClaudeModelOutput = true;
+        const rawOut = Number(event.message?.usage?.output_tokens);
+        const msgOut = Number.isFinite(rawOut) && rawOut > 0 ? Math.round(rawOut) : 0;
+        const msgId = typeof event.message?.id === 'string' && event.message.id ? event.message.id : `__anon_${now}`;
+        if (claudePendingMsg && claudePendingMsg.id !== msgId) {
+          const prevEnd = claudePendingMsg.endMs;
+          flushClaudePendingMsg();
+          reqStartMs = prevEnd;
+        }
+        if (!claudePendingMsg) {
+          claudePendingMsg = {
+            id: msgId,
+            roundIndex: claudeReqRound || (roundNumber + 1),
+            startMs: reqStartMs ?? now,
+            endMs: now,
+            outputTokens: msgOut,
+          };
+        } else {
+          claudePendingMsg.endMs = now;
+          if (msgOut > claudePendingMsg.outputTokens) claudePendingMsg.outputTokens = msgOut;
+        }
+      } else if (event?.type === 'user' && Array.isArray(event.message?.content)) {
+        if (event.message.content.some(block => block && block.type === 'tool_result')) {
+          flushClaudePendingMsg();
+          reqStartMs = now;
+        }
+      }
+    } else if (engine === 'codex' && event?.method) {
+      const params = event.params && typeof event.params === 'object' ? event.params : {};
+      if (event.method === 'turn/started') {
+        codexTurnId = String(params.turn?.id ?? params.turnId ?? '');
+        reqStartMs = now;
+        codexOpenTools.clear();
+      } else if (event.method === 'item/started' && params.item && isCodexToolItemType(params.item.type)) {
+        const itemId = String(params.item.id ?? '');
+        if (itemId) codexOpenTools.add(itemId);
+      } else if (event.method === 'item/completed' && params.item && isCodexToolItemType(params.item.type)) {
+        const itemId = String(params.item.id ?? '');
+        if (itemId) codexOpenTools.delete(itemId);
+        if (codexOpenTools.size === 0) reqStartMs = now;
+      } else if (event.method === 'thread/tokenUsage/updated' && params.tokenUsage && typeof params.tokenUsage === 'object') {
+        const tu = params.tokenUsage;
+        const totalObj = tu.total ?? tu.total_token_usage;
+        const lastObj = tu.last ?? tu.last_token_usage;
+        const rawTotal = Number(totalObj?.outputTokens ?? totalObj?.output_tokens);
+        const rawLast = Number(lastObj?.outputTokens ?? lastObj?.output_tokens);
+        const totalOut = Number.isFinite(rawTotal) && rawTotal >= 0 ? Math.round(rawTotal) : undefined;
+        const lastOut = Number.isFinite(rawLast) && rawLast > 0 ? Math.round(rawLast) : undefined;
+        const turnId = String(params.turnId ?? params.turn?.id ?? codexTurnId);
+        let reqOut;
+        if (totalOut !== undefined) {
+          const delta = codexLastTotalOut !== undefined ? totalOut - codexLastTotalOut : lastOut;
+          if (delta !== undefined && delta > 0) reqOut = lastOut ?? delta;
+          codexLastTotalOut = totalOut;
+        } else if (lastOut !== undefined) {
+          reqOut = lastOut;
+        }
+        if (reqOut > 0 && reqStartMs !== null && now > reqStartMs && turnId) {
+          appendRequestMetric({ engine: 'codex', turnId, outputTokens: reqOut, durationMs: Math.round(now - reqStartMs), at: now });
+          reqStartMs = now;
+        }
+      } else if (event.method === 'turn/completed') {
+        reqStartMs = null;
+        codexOpenTools.clear();
+      }
+    } else if (engine === 'agy' && event?.method === 'session/update') {
+      const update = event.params?.update;
+      if (update && typeof update === 'object') {
+        const kind = update.sessionUpdate;
+        const toolId = String(update.toolCallId ?? update.id ?? '');
+        if (kind === 'tool_call') {
+          if (reqStartMs !== null && promptId !== undefined && now > reqStartMs) {
+            appendRequestMetric({
+              engine: 'agy',
+              promptId,
+              reqIndex: agyReqIdx++,
+              startMs: reqStartMs,
+              endMs: now,
+              durationMs: Math.round(now - reqStartMs),
+              at: now,
+            });
+            reqStartMs = null;
+          }
+          if (toolId && !isAgyTerminalStatus(update.status)) agyOpenTools.add(toolId);
+        } else if (kind === 'tool_call_update') {
+          if (toolId && isAgyTerminalStatus(update.status)) {
+            agyOpenTools.delete(toolId);
+            if (agyOpenTools.size === 0 && reqStartMs === null) reqStartMs = now;
+          }
+        }
+      }
+    }
     const ended = engine === 'claude-code' ? event?.type === 'result' && !event.parent_tool_use_id
       : engine === 'codex' ? event?.method === 'turn/completed'
       : engine === 'agy' && promptId !== undefined && event?.id === promptId && !event.method && (event.result || event.error);
     // 本地命令那一轮模型没动过 worktree，核心回放也不算轮次：照常发布 result，但不记快照、不占轮次编号。
     const localCommand = ended && engine === 'claude-code' && !sawClaudeBoundary && !sawClaudeModelOutput;
     if (ended && !localCommand) {
-      if (engine === 'claude-code' && !sawClaudeBoundary) throw new Error('Claude 没有触发 UserPromptSubmit，无法保证轮次快照边界');
+      if (engine === 'claude-code') {
+        if (!sawClaudeBoundary) throw new Error('Claude 没有触发 UserPromptSubmit，无法保证轮次快照边界');
+        const apiMs = Number(event.duration_api_ms);
+        flushClaudePendingMsg(claudeRoundReqCount === 0 && Number.isFinite(apiMs) && apiMs > 0 ? apiMs : undefined);
+        reqStartMs = null;
+      } else if (engine === 'agy' && reqStartMs !== null && now > reqStartMs) {
+        const rawResultOut = Number(event.result?.usage?.outputTokens ?? event.result?.usage?.output_tokens);
+        const resultOut = Number.isFinite(rawResultOut) && rawResultOut > 0 ? Math.round(rawResultOut) : undefined;
+        appendRequestMetric({
+          engine: 'agy',
+          promptId,
+          reqIndex: agyReqIdx++,
+          startMs: reqStartMs,
+          endMs: now,
+          durationMs: Math.round(now - reqStartMs),
+          ...(resultOut !== undefined ? { outputTokens: resultOut } : {}),
+          at: now,
+        });
+        reqStartMs = null;
+        agyOpenTools.clear();
+      }
       const key = engine === 'codex' ? `codex:${event.params?.turn?.id}` : engine === 'agy' ? `agy:${promptId}` : `claude:${++roundNumber}`;
       snapshots.recordRound(dir, localRecord.worktree, key, outputOffset);
       if (engine === 'agy') promptId = undefined;
     }
-    if (ended && engine === 'claude-code') { sawClaudeBoundary = false; sawClaudeModelOutput = false; }
+    if (ended && engine === 'claude-code') { sawClaudeBoundary = false; sawClaudeModelOutput = false; claudePendingMsg = null; reqStartMs = null; }
     // Publish the completion only after its immutable tree and receipt exist.
     fs.writeSync(1, text);
     if (ended) setImmediate(pump);
@@ -178,6 +328,9 @@ function pump() {
     if (snapshots && localRecord.engine === 'agy' && protocol?.method === 'session/prompt') {
       promptId = protocol.id;
       promptOffsets[String(message.seq)] = outputOffset;
+      reqStartMs = Date.now();
+      agyReqIdx = 0;
+      agyOpenTools.clear();
     }
     // 写入回调表示数据已交给 CLI 的 stdin 管道，这时才记回执
     cli.stdin.write(message.line.endsWith('\n') ? message.line : `${message.line}\n`, error => {

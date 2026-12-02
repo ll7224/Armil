@@ -16,8 +16,8 @@ import { UsageLedger } from '../src/task-center/usage-ledger.ts';
 import { AdminTokenStore } from '../src/task-center/auth.ts';
 import { createTaskCenterServer } from '../src/task-center/http.ts';
 import { SessionSchema } from '../src/task-center/api-contract.ts';
-import { createClaudeReplayParser, parseClaudeProjectRounds, parseSessionRounds } from '../src/task-center/session.ts';
-import { parseCodexSessionRounds } from '../src/task-center/codex-session.ts';
+import { createClaudeReplayParser, parseClaudeProjectRounds, parseSessionRounds, selectSingleRequestMetric } from '../src/task-center/session.ts';
+import { parseCodexRolloutRounds, parseCodexSessionRounds } from '../src/task-center/codex-session.ts';
 import { parseAgySessionRounds, parseAgyTranscriptRounds, parseAgyTranscriptTurnMetrics } from '../src/task-center/agy-live.ts';
 import { formatTokenSpeed, latestSessionTokenSpeed, roundTokenSpeed } from '../desktop/src/cockpit.ts';
 
@@ -369,4 +369,183 @@ test('cockpit DOM: removes static footer notices, shows tok/s per round and in c
   await until(() => document.querySelector('[data-cockpit-content]').dataset.session === 'w-archived');
   assert.equal(document.querySelector('[name="input"]').disabled, true, 'archived session disables composer');
   assert.equal(document.querySelector('[data-session-speed]').hidden, true, 'hides speed readout when no outputTokens');
+});
+
+test('single-request tok/s selection filters micro tool calls and extracts per-request speed across all 3 engines', () => {
+  // 1) selectSingleRequestMetric skips < 50 tokens or < 300ms, falls back when all are short
+  assert.deepEqual(selectSingleRequestMetric([
+    { outputTokens: 800, durationMs: 10_000 },
+    { outputTokens: 24, durationMs: 1200 },
+  ]), { outputTokens: 800, durationMs: 10_000 }, 'skips <50 token micro tool call and keeps last valid request');
+
+  assert.deepEqual(selectSingleRequestMetric([
+    { outputTokens: 800, durationMs: 10_000 },
+    { outputTokens: 360, durationMs: 4000 },
+  ]), { outputTokens: 360, durationMs: 4000 }, 'picks latest valid request');
+
+  assert.deepEqual(selectSingleRequestMetric([
+    { outputTokens: 30, durationMs: 600 },
+  ]), { outputTokens: 30, durationMs: 600 }, 'falls back to short request when no request meets 50-token threshold');
+
+  // 2) roundTokenSpeed prioritizes single-request speed over diluted whole-round average
+  const reqSpeed = roundTokenSpeed({
+    state: 'review',
+    inputs: [],
+    durationMs: 60_000,
+    outputTokens: 1200,
+    outputDurationMs: 30_000,
+    lastRequestOutputTokens: 450,
+    lastRequestDurationMs: 5000,
+  });
+  assert.equal(reqSpeed?.label, '90 tok/s');
+  assert.match(reqSpeed?.tooltip ?? '', /单次请求：输出 450 tokens · 耗时 5\.0s/);
+  assert.match(reqSpeed?.tooltip ?? '', /本轮累计输出 1\.2k tokens/);
+
+  // 3) Claude project JSONL extracts per-request speed excluding tool wait
+  const claudeMulti = parseClaudeProjectRounds([
+    JSON.stringify({ type: 'user', sessionId: 's2', timestamp: '2026-11-30T10:00:00.000Z', message: { content: '排查' } }),
+    JSON.stringify({ type: 'assistant', sessionId: 's2', timestamp: '2026-11-30T10:00:04.000Z', message: { id: 'm1', usage: { output_tokens: 200 }, content: [{ type: 'tool_use', id: 't1', name: 'Bash', input: {} }] } }),
+    // Tool runs 30 seconds (10:00:04 -> 10:00:34)
+    JSON.stringify({ type: 'user', sessionId: 's2', timestamp: '2026-11-30T10:00:34.000Z', message: { content: [{ type: 'tool_result', tool_use_id: 't1', content: 'ok' }] } }),
+    // Second LLM request takes 5s for 400 tokens -> 80 tok/s
+    JSON.stringify({ type: 'assistant', sessionId: 's2', timestamp: '2026-11-30T10:00:39.000Z', message: { id: 'm2', usage: { output_tokens: 400 }, content: [{ type: 'text', text: '完成\n状态：完成' }] } }),
+  ].join('\n'), 's2');
+  assert.equal(claudeMulti[0].lastRequestOutputTokens, 400);
+  assert.equal(claudeMulti[0].lastRequestDurationMs, 5000);
+
+  // 4) Codex rollout extracts single-request speed excluding 40s tool execution
+  const codexRollout = parseCodexRolloutRounds([
+    JSON.stringify({ timestamp: '2026-11-30T10:00:00.000Z', type: 'event_msg', payload: { type: 'task_started', turn_id: 't1' } }),
+    JSON.stringify({ timestamp: '2026-11-30T10:00:00.000Z', type: 'event_msg', payload: { type: 'user_message', message: '跑测试' } }),
+    JSON.stringify({ timestamp: '2026-11-30T10:00:05.000Z', type: 'event_msg', payload: { type: 'token_count', info: { last: { output_tokens: 300 }, total: { output_tokens: 300 } } } }),
+    JSON.stringify({ timestamp: '2026-11-30T10:00:05.000Z', type: 'response_item', payload: { type: 'function_call', call_id: 'c1', name: 'shell', arguments: '{}' } }),
+    // 40s tool execution
+    JSON.stringify({ timestamp: '2026-11-30T10:00:45.000Z', type: 'response_item', payload: { type: 'function_call_output', call_id: 'c1', output: 'ok' } }),
+    // Next request: 600 tokens in 6s -> 100 tok/s
+    JSON.stringify({ timestamp: '2026-11-30T10:00:51.000Z', type: 'event_msg', payload: { type: 'token_count', info: { last: { output_tokens: 600 }, total: { output_tokens: 900 } } } }),
+    JSON.stringify({ timestamp: '2026-11-30T10:00:51.000Z', type: 'event_msg', payload: { type: 'task_complete', status: 'completed', last_agent_message: '完成\n状态：完成' } }),
+  ].join('\n'));
+  assert.equal(codexRollout[0].lastRequestOutputTokens, 600);
+  assert.equal(codexRollout[0].lastRequestDurationMs, 6000);
+
+  // 5) agy transcript captures individual PLANNER_RESPONSE requests and skips short tail tool call
+  const agyLog = [
+    JSON.stringify({ step_index: 0, type: 'USER_INPUT', created_at: '2026-11-30T10:00:00Z', content: '<USER_REQUEST>检查</USER_REQUEST>' }),
+    JSON.stringify({ step_index: 1, type: 'PLANNER_RESPONSE', created_at: '2026-11-30T10:00:00Z', output_tokens: 900, tool_calls: [{ id: 'c1', name: 'read_file' }] }),
+    JSON.stringify({ step_index: 2, type: 'GENERIC', created_at: '2026-11-30T10:00:10Z', content: 'file content' }),
+    JSON.stringify({ step_index: 3, type: 'PLANNER_RESPONSE', created_at: '2026-11-30T10:00:35Z', output_tokens: 30, tool_calls: [{ id: 'c2', name: 'read_file' }] }),
+    JSON.stringify({ step_index: 4, type: 'GENERIC', created_at: '2026-11-30T10:00:37Z', content: 'ok' }),
+  ].join('\n');
+  const agyTurns = parseAgyTranscriptTurnMetrics(agyLog);
+  assert.equal(agyTurns[0].requests.length, 2);
+  assert.equal(agyTurns[0].requests[0].outputTokens, 900);
+  assert.equal(agyTurns[0].requests[0].endMs - agyTurns[0].requests[0].startMs, 10_000);
+  const agyRounds = parseAgyTranscriptRounds(agyLog);
+  assert.equal(agyRounds[0].lastRequestOutputTokens, 900, 'skips 30-token micro call and keeps 900-token request');
+  assert.equal(agyRounds[0].lastRequestDurationMs, 10_000);
+});
+
+test('cockpit DOM: Codex-style header, resizable sidebar, hover-only context ring, and bottom new-session composer', async t => {
+  const dom = new JSDOM('<!doctype html><div id="app"></div>', { url: 'http://cockpit-ui-polish.invalid/' });
+  const originals = new Map(['window', 'document', 'localStorage', 'FormData', 'AbortController', 'fetch'].map(key => [key, globalThis[key]]));
+  Object.assign(globalThis, {
+    window: dom.window,
+    document: dom.window.document,
+    localStorage: dom.window.localStorage,
+    FormData: dom.window.FormData,
+    AbortController: dom.window.AbortController,
+  });
+
+  const at = '2026-12-02T01:30:00.000Z';
+  const snapshot = {
+    available: true,
+    project: { id: 'p', name: '偃师', isGitRepo: true, currentBranch: 'release/1.0', branches: ['main', 'release/1.0'] },
+    agents: [
+      { id: 'agy', name: 'agy', engine: 'agy', permissionMode: 'bypassPermissions', defaultModel: 'gemini-4-neon' },
+    ],
+    todayInterventions: { called: 0, proactive: 0, acceptance: 0, handoff: 0, escape: 0 },
+    items: [
+      {
+        workItem: { id: 'w-polish-1', projectId: 'p', title: '优化驾驶舱顶部标题与底栏排版', goal: '优化UI', template: 'session', status: 'running', requestedAgents: { develop: 'agy' }, createdAt: at, updatedAt: at },
+        stage: { id: 's-polish-1', workItemId: 'w-polish-1', stageKey: 'session', agentId: 'agy', status: 'claimed', attempts: 1, updatedAt: at },
+        session: {
+          stageId: 's-polish-1', attempt: 1, state: 'review', permissionMode: 'bypassPermissions',
+          sessionId: 'agy-sid-1', worktree: '/tmp/wt-polish', branch: 'feat/ui-polish',
+          workspace: { mode: 'worktree', isGitRepo: true, state: 'mounted', branch: 'feat/ui-polish', changeStatus: { kind: 'unmerged', dirtyFiles: 0, unmergedCommits: 1 } },
+          model: { requested: 'default', value: 'Gemini 4 Neon', source: 'acp', switchable: true },
+          contextUsage: { usedTokens: 60_000, contextWindowTokens: 1_000_000, source: 'acp' },
+          changes: { additions: 120, deletions: 35, files: 4 },
+          canAccept: true, approvals: [], pendingInputs: [],
+          rounds: [
+            { number: 1, inputs: [{ seq: 1, text: '改造 UI', at, delivered: true }], steps: [], state: 'review', conclusion: '已完成', durationMs: 25_000, outputTokens: 1200, lastRequestOutputTokens: 800, lastRequestDurationMs: 8000 },
+          ],
+        },
+      },
+    ],
+  };
+
+  globalThis.fetch = async (url, options = {}) => {
+    const path = new URL(url).pathname;
+    if (path === '/api/v1/events') return new Response(new ReadableStream({
+      start(controller) { options.signal?.addEventListener('abort', () => { try { controller.close(); } catch {} }, { once: true }); },
+    }), { headers: { 'content-type': 'text/event-stream' } });
+    if (path === '/api/v1/snapshot') return Response.json({ seq: 0, workItems: [] });
+    if (path === '/api/v1/cockpit') return Response.json(snapshot);
+    if (path === '/api/v1/cockpit/slash-catalog') return Response.json({ engine: 'agy', skills: [], commands: [], catalogVersion: '1' });
+    throw new Error(`Unexpected request: ${path}`);
+  };
+
+  const { CoreClient } = await import('../desktop/src/api.ts');
+  const { CockpitApp } = await import('../desktop/src/ui/cockpit.ts');
+  const app = new CockpitApp(new CoreClient('http://cockpit-ui-polish.invalid', 'token'), document.querySelector('#app'), () => {}, () => {}, snapshot,
+    undefined, undefined, { pollIntervalMs: 80, minRetryMs: 20, maxRetryMs: 80 });
+  t.after(() => { app.stop(); dom.window.close(); for (const [key, value] of originals) globalThis[key] = value; });
+
+  await app.start();
+  await until(() => document.querySelector('[data-session-new]'));
+
+  // 1) New session has bottom-anchored compose wrapper & stage
+  assert.ok(document.querySelector('.cockpit-new .cockpit-new-stage'));
+  assert.ok(document.querySelector('.cockpit-new .cockpit-new-compose-wrap [data-session-new]'));
+
+  // 2) Resizable left sidebar: keyboard arrow adjust + persist + double-click reset
+  const bodyEl = document.querySelector('[data-cockpit-body]');
+  const navHandle = document.querySelector('[data-nav-resize]');
+  assert.ok(navHandle);
+  assert.equal(bodyEl.style.getPropertyValue('--nav-w'), '300px');
+  navHandle.dispatchEvent(new dom.window.KeyboardEvent('keydown', { key: 'ArrowRight', bubbles: true }));
+  assert.equal(bodyEl.style.getPropertyValue('--nav-w'), '316px');
+  assert.equal(dom.window.localStorage.getItem('yanshi.cockpit.navWidthPx.v1'), '316');
+  navHandle.dispatchEvent(new dom.window.MouseEvent('dblclick', { bubbles: true }));
+  assert.equal(bodyEl.style.getPropertyValue('--nav-w'), '300px');
+
+  // 3) Select session: Codex-style single-line title without #ID, compact icon buttons, ··· popover
+  document.querySelector('button[data-session="w-polish-1"]').click();
+  await until(() => document.querySelector('[data-cockpit-content]').dataset.session === 'w-polish-1');
+  const titleEl = document.querySelector('.session-head-title');
+  assert.equal(titleEl.textContent, '优化驾驶舱顶部标题与底栏排版');
+  assert.ok(document.querySelector('[data-session-more-toggle]'));
+  assert.ok(document.querySelector('[data-session-diff-open].session-head-icon-btn'));
+  assert.ok(document.querySelector('[data-wb-open-root].session-head-icon-btn'));
+  assert.ok(document.querySelector('[data-session-accept].session-head-icon-btn'));
+
+  // ··· menu opens on click, displays session meta & actions, and closes on Escape
+  const moreMenu = () => document.querySelector('[data-session-more-menu]');
+  assert.equal(moreMenu().hidden, true);
+  document.querySelector('[data-session-more-toggle]').click();
+  assert.equal(moreMenu().hidden, false);
+  assert.match(moreMenu().textContent, /feat\/ui-polish/);
+  assert.match(moreMenu().textContent, /应用回本地/);
+  assert.match(moreMenu().textContent, /创建分支/);
+  assert.match(moreMenu().textContent, /在别处打开/);
+  dom.window.document.dispatchEvent(new dom.window.KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
+  assert.equal(moreMenu().hidden, true);
+
+  // 4) Context meter: ring only, no inline percentage number, tooltip remains populated
+  assert.equal(document.querySelector('.cockpit-context-pct'), null);
+  assert.ok(document.querySelector('.cockpit-context-ring'));
+  assert.match(document.querySelector('[data-context-tooltip]').textContent, /6% 已用/);
+
+  // 5) Composer speed shows single-request tok/s (800 / 8s = 100 tok/s, not 1200 / 25s = 48 tok/s)
+  assert.equal(document.querySelector('[data-session-speed]').textContent, '100 tok/s');
 });
