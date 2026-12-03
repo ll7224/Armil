@@ -835,6 +835,13 @@ export class LocalStageExecutor implements StageExecutor {
     }
   }
 
+  /** 仅在显式开启 agy 自动轮换且依赖额度判定（剩余额度优先或配置预切阈值）时，才在轮后静默探测 /usage */
+  private shouldAutoRefreshAgyQuota(): boolean {
+    const eng = this.options.engineAccounts?.getEngine('agy');
+    if (!eng?.rotationEnabled) return false;
+    return eng.rotationStrategy === 'quota' || typeof eng.rotationPreemptPercent === 'number';
+  }
+
   /**
    * 检测到 agy 激活账号变化后，立刻通知所有旧账号常驻 agy acp 回收：
    * 空闲中的会话立即优雅停机休眠；正在跑的轮次标记 retireAfterTurn，待本轮 end_turn 后立刻回收。
@@ -2550,7 +2557,9 @@ export class LocalStageExecutor implements StageExecutor {
           if (event.id !== undefined && !event.method && event.result && Object.hasOwn(event.result, 'stopReason')) {
             const isFreshLine = processedOffset > (this.record(stage)?.lastResultOffset ?? 0);
             this.options.modelCatalog?.recordRuntimeHealthy('agy');
-            if (isFreshLine) void this.options.modelCatalog?.scheduleAgyQuotaRefresh({ accountId: record.accountId });
+            if (isFreshLine && this.shouldAutoRefreshAgyQuota()) {
+              void this.options.modelCatalog?.scheduleAgyQuotaRefresh({ accountId: record.accountId });
+            }
           } else if (event.error?.message) {
             const isFreshLine = processedOffset > (this.record(stage)?.lastResultOffset ?? 0);
             const errText = String(event.error.message);

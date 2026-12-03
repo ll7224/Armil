@@ -1594,7 +1594,7 @@ export function createTaskCenterHandler(deps: TaskCenterApiDeps): RequestListene
       const configuredEngines = [...new Set(cockpit.agents.map(agent => agent.engine).filter(isSessionModelEngine))];
       const targets = parsed.data.engine ? [parsed.data.engine] : configuredEngines;
       const engines = cockpit.modelCatalog
-        ? await cockpit.modelCatalog.refresh(targets)
+        ? await cockpit.modelCatalog.refresh(targets, parsed.data.maxAgeMs ? { maxAgeMs: parsed.data.maxAgeMs } : undefined)
         : targets.map(engine => ({
           engine,
           routeKind: 'unknown' as const,
@@ -1603,9 +1603,28 @@ export function createTaskCenterHandler(deps: TaskCenterApiDeps): RequestListene
           modelCount: 0,
         }));
       const cockpitProject = cockpitProjectConfig(getCockpitDefaultProjectId());
-      const enriched = engines.map(status => cockpit.skillCatalog
-        ? { ...status, ...cockpit.skillCatalog.engineSkillCounts(status.engine, cockpitProject) }
-        : status);
+      const usageDataDir = cockpit.dataDir ?? cockpit.executor.dataDir;
+      const usageByAccount = cockpit.engineAccounts && cockpit.cliScanner && usageDataDir
+        ? collectAccountUsageSummaries({
+          dataDir: usageDataDir,
+          accounts: targets.flatMap(eng => cockpit.engineAccounts!.listAccounts(eng)),
+          activeSessionsByAccount: cockpit.executor.countActiveSessionsByAccount?.(),
+          pricing: cockpit.pricing,
+        })
+        : undefined;
+      const enriched = engines.map(status => {
+        const withSkills = cockpit.skillCatalog
+          ? { ...status, ...cockpit.skillCatalog.engineSkillCounts(status.engine, cockpitProject) }
+          : status;
+        return cockpit.engineAccounts && cockpit.cliScanner
+          ? enrichCockpitEngineStatus(withSkills, {
+            engineAccounts: cockpit.engineAccounts,
+            cliScanner: cockpit.cliScanner,
+            modelCatalog: cockpit.modelCatalog,
+            usageByAccount,
+          })
+          : withSkills;
+      });
       return send(res, 200, { engines: enriched });
     }
     if (path === '/api/v1/cockpit/skills' && method === 'GET') {
