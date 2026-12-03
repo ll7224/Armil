@@ -34,7 +34,7 @@ test('cockpit API exposes engines in /cockpit and supports POST /cockpit/engines
           accountLabel: 'w***@example.com',
           quotaState: 'available',
           quota: { windows: [{ label: '5h', windowMinutes: 300, usedPercent: 18, resetsAt: '2026-11-24T00:00:00.000Z' }] },
-          probedAt: '2026-11-23T15:00:00.000Z',
+          probedAt: new Date().toISOString(),
         };
       }
       if (engine === 'agy') {
@@ -53,7 +53,7 @@ test('cockpit API exposes engines in /cockpit and supports POST /cockpit/engines
             ],
             creditsSummary: 'AI Credits 余额 50',
           },
-          probedAt: '2026-11-23T15:00:00.000Z',
+          probedAt: new Date().toISOString(),
         };
       }
       return {
@@ -62,7 +62,7 @@ test('cockpit API exposes engines in /cockpit and supports POST /cockpit/engines
         routeKind: 'relay',
         routeLabel: '中转 · vm2api',
         quotaState: 'relay',
-        probedAt: '2026-11-23T15:00:00.000Z',
+        probedAt: new Date().toISOString(),
       };
     },
   });
@@ -136,6 +136,25 @@ test('cockpit API exposes engines in /cockpit and supports POST /cockpit/engines
   assert.equal(emptyRefresh.status, 200);
   assert.equal((await emptyRefresh.json()).engines.length, 3);
   assert.ok(refreshes >= 7);
+
+  // Lazy refresh with maxAgeMs skips fresh engines and validates bounds
+  const beforeLazy = refreshes;
+  const lazyRefresh = await fetch(`${baseUrl}/api/v1/cockpit/engines/refresh`, {
+    method: 'POST',
+    headers: authHeaders,
+    body: JSON.stringify({ maxAgeMs: 60_000 }),
+  });
+  assert.equal(lazyRefresh.status, 200);
+  const lazyBody = CockpitEngineRefreshResponseSchema.parse(await lazyRefresh.json());
+  assert.equal(lazyBody.engines.length, 3);
+  assert.equal(refreshes, beforeLazy, 'maxAgeMs skips fresh engines over HTTP');
+
+  const badMaxAge = await fetch(`${baseUrl}/api/v1/cockpit/engines/refresh`, {
+    method: 'POST',
+    headers: authHeaders,
+    body: JSON.stringify({ maxAgeMs: 100 }),
+  });
+  assert.equal(badMaxAge.status, 400);
 
   const badJson = await fetch(`${baseUrl}/api/v1/cockpit/engines/refresh`, {
     method: 'POST',
@@ -283,9 +302,11 @@ test('cockpit DOM: left icon rail hosts popovers, collapses nav, displays relay/
   assert.doesNotMatch(enginesPopover.textContent, /即将重置/, 'epoch 0 reset_time must not display as resetting soon');
   assert.match(enginesPopover.textContent, /中转 · vm2api/);
   assert.match(enginesPopover.textContent, /403 vm2api: api_key_expired/);
-  // Unified brand icons, clean probe copy, and spend/token telemetry matching full account page
+  // Unified brand icons, clean probe copy (no legacy auto-sense label), and spend/token telemetry matching full account page
   assert.doesNotMatch(enginesPopover.textContent, /刚刚前检查/);
-  assert.match(enginesPopover.textContent, /刚刚检查/);
+  assert.doesNotMatch(enginesPopover.textContent, /换号自动感知/);
+  assert.match(enginesPopover.textContent, /刚刚检查 · 按需刷新/);
+  assert.equal(refreshedCount, 0, 'opening popover when all engines are fresh must NOT trigger refresh');
   const engineCards = enginesPopover.querySelectorAll('.cockpit-engine-card');
   assert.equal(engineCards.length, 3);
   for (const card of engineCards) {
@@ -331,4 +352,143 @@ test('cockpit DOM: left icon rail hosts popovers, collapses nav, displays relay/
   assert.equal(document.querySelector('[data-rail-popover="core"]').hidden, false);
   document.dispatchEvent(new dom.window.KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
   assert.equal(document.querySelector('[data-rail-popover="core"]').hidden, true);
+});
+
+test('cockpit DOM: engine popover lazily refreshes stale engines on open without clobbering cards or focused account select, and enforces cooldown', async t => {
+  const dom = new JSDOM('<div id="app"></div>', { url: 'http://cockpit-lazy.invalid/' });
+  const originals = new Map(['window', 'document', 'FormData', 'AbortController', 'fetch'].map(key => [key, globalThis[key]]));
+  Object.assign(globalThis, { window: dom.window, document: dom.window.document, FormData: dom.window.FormData, AbortController: dom.window.AbortController });
+
+  const staleAt = new Date(Date.now() - 12 * 60_000).toISOString();
+  const freshAt = new Date().toISOString();
+  const snapshot = {
+    available: true,
+    project: { id: 'p', name: '偃师' },
+    agents: [
+      { id: 'codex', name: 'Codex', engine: 'codex', permissionMode: 'auto', models: [{ value: 'default', label: '跟随 CLI 默认', source: 'default' }] },
+      { id: 'agy', name: 'agy', engine: 'agy', permissionMode: 'auto', models: [{ value: 'default', label: '跟随 CLI 默认', source: 'default' }] },
+    ],
+    todayInterventions: { called: 0, proactive: 0, acceptance: 0, handoff: 0, escape: 0 },
+    engines: [
+      {
+        engine: 'codex',
+        version: '0.171.0',
+        routeKind: 'official',
+        routeLabel: 'ChatGPT Plus',
+        accountLabel: 'w***@example.com',
+        quotaState: 'available',
+        quota: { windows: [{ label: '5h', windowMinutes: 300, usedPercent: 10 }] },
+        modelCount: 10,
+        probedAt: freshAt,
+      },
+      {
+        engine: 'agy',
+        version: '1.5.21',
+        routeKind: 'official',
+        routeLabel: 'Google AI Ultra',
+        accountLabel: 'a***@example.com',
+        quotaState: 'available',
+        quota: { windows: [{ label: 'Gemini · 5h', windowMinutes: 300, usedPercent: 20 }] },
+        modelCount: 8,
+        probedAt: staleAt,
+        activeAccountId: 'agy-1',
+        accountsPreview: [
+          { id: 'agy-1', label: '主号 A', kind: 'oauth', enabled: true, active: true, routeKind: 'official', status: 'ready' },
+          { id: 'agy-2', label: '备用 B', kind: 'oauth', enabled: true, active: false, routeKind: 'official', status: 'ready' },
+        ],
+      },
+    ],
+    items: [],
+  };
+
+  const refreshCalls = [];
+  let gate = null;
+  globalThis.fetch = async (url, options = {}) => {
+    const path = new URL(url).pathname;
+    if (path === '/api/v1/events') return new Response(new ReadableStream({
+      start(controller) { options.signal?.addEventListener('abort', () => { try { controller.close(); } catch {} }, { once: true }); },
+    }), { headers: { 'content-type': 'text/event-stream' } });
+    if (path === '/api/v1/snapshot') return Response.json({ seq: 0, workItems: [] });
+    if (path === '/api/v1/cockpit') return Response.json(snapshot);
+    if (path === '/api/v1/cockpit/engines/refresh') {
+      const body = options.body ? JSON.parse(options.body) : {};
+      refreshCalls.push(body);
+      await new Promise(resolve => { gate = resolve; });
+      snapshot.engines[1].probedAt = new Date().toISOString();
+      return Response.json({ engines: [snapshot.engines[1]] });
+    }
+    throw new Error(`Unexpected request: ${path}`);
+  };
+
+  const { CoreClient } = await import('../desktop/src/api.ts');
+  const { CockpitApp } = await import('../desktop/src/ui/cockpit.ts');
+  const app = new CockpitApp(
+    new CoreClient('http://cockpit-lazy.invalid', 'token'),
+    document.querySelector('#app'),
+    () => {},
+    () => {},
+    snapshot,
+    undefined,
+    undefined,
+    {
+      pollIntervalMs: 50,
+      minRetryMs: 20,
+      maxRetryMs: 60,
+      engineLazyRefreshMaxAgeMs: 5 * 60_000,
+      engineLazyRefreshCooldownMs: 60_000,
+    },
+  );
+  t.after(() => { app.stop(); dom.window.close(); for (const [key, value] of originals) globalThis[key] = value; });
+
+  const until = async (pred, timeoutMs = 2000) => {
+    const end = Date.now() + timeoutMs;
+    while (!pred()) { if (Date.now() > end) throw new Error('DOM assertion timed out'); await new Promise(r => setTimeout(r, 10)); }
+  };
+
+  await app.start();
+  await until(() => document.querySelector('[data-cockpit-connection]').textContent === '核心已连接');
+
+  // Popover closed -> no cards rendered yet and zero refresh calls
+  const enginesToggle = document.querySelector('[data-rail-popover-toggle="engines"]');
+  const enginesPopover = document.querySelector('[data-rail-popover="engines"]');
+  assert.equal(enginesPopover.hidden, true);
+  assert.equal(enginesPopover.querySelector('.cockpit-engine-card'), null, 'closed popover skips initial DOM build');
+  assert.equal(refreshCalls.length, 0);
+
+  // Opening popover triggers lazy refresh for ONLY the stale engine ('agy')
+  enginesToggle.click();
+  await until(() => refreshCalls.length === 1 && typeof gate === 'function');
+  assert.deepEqual(refreshCalls[0], { engine: 'agy', maxAgeMs: 5 * 60_000 });
+  const cardBefore = enginesPopover.querySelector('[data-engine-card="agy"]');
+  assert.ok(cardBefore);
+  assert.equal(enginesPopover.querySelector('[data-cockpit-engines-refresh]').classList.contains('is-spinning'), true);
+  assert.match(enginesPopover.querySelector('[data-engine-popover-sub]').textContent, /刷新中…/);
+
+  // Complete lazy refresh with unchanged card data -> spinner stops, subtitle updates, card DOM node NOT recreated
+  gate();
+  await until(() => !enginesPopover.querySelector('[data-cockpit-engines-refresh]').classList.contains('is-spinning'));
+  assert.equal(enginesPopover.querySelector('[data-engine-card="agy"]'), cardBefore, 'lazy refresh with unchanged data must preserve card DOM node');
+  assert.match(enginesPopover.querySelector('[data-engine-popover-sub]').textContent, /按需刷新/);
+
+  // Focusing quick-switch <select> protects DOM from background poll replacement until focusout
+  const selectEl = enginesPopover.querySelector('[data-quick-switch-account="agy"]');
+  assert.ok(selectEl);
+  selectEl.dispatchEvent(new dom.window.FocusEvent('focusin', { bubbles: true }));
+  snapshot.engines[1].quota = { windows: [{ label: 'Gemini · 5h', windowMinutes: 300, usedPercent: 55 }] };
+  await new Promise(r => setTimeout(r, 120));
+  assert.equal(enginesPopover.querySelector('[data-quick-switch-account="agy"]'), selectEl, 'focused select must not be clobbered by background poll');
+  assert.match(enginesPopover.textContent, /已用 20%/);
+
+  // Blurring <select> immediately flushes the deferred update
+  selectEl.dispatchEvent(new dom.window.FocusEvent('focusout', { bubbles: true }));
+  await until(() => enginesPopover.textContent.includes('已用 55%'));
+
+  // Closing and immediately reopening popover respects cooldown (even if an engine turns stale again)
+  snapshot.engines[1].probedAt = staleAt;
+  enginesToggle.click();
+  assert.equal(enginesPopover.hidden, true);
+  enginesToggle.click();
+  assert.equal(enginesPopover.hidden, false);
+  await new Promise(r => setTimeout(r, 80));
+  assert.equal(refreshCalls.length, 1, 'reopening popover within cooldown must not trigger another lazy refresh');
 });

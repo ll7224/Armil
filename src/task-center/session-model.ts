@@ -114,8 +114,8 @@ const PROBE_TIMEOUT_MS = 12_000;
 const AGY_QUOTA_PROBE_TIMEOUT_MS = 30_000;
 const AGY_INTERACTIVE_OAUTH_RE = /authentication required\.?\s*please visit the url to log in|accounts\.google\.com\/o\/oauth2\/auth/i;
 const CATALOG_FILE = 'local-model-catalog.json';
-const DEFAULT_PERIODIC_REFRESH_MS = 12 * 60_000;
-const DEFAULT_WATCH_INTERVAL_MS = 3_000;
+const DEFAULT_PERIODIC_REFRESH_MS = 0;
+const DEFAULT_WATCH_INTERVAL_MS = 0;
 const DEFAULT_WATCH_DEBOUNCE_MS = 2_500;
 const DEFAULT_AGY_QUOTA_COOLDOWN_MS = 60_000;
 const STALE_THRESHOLD_MS = 30 * 60_000;
@@ -1335,6 +1335,7 @@ async function probeAgyStatusAndModels(
     agyCredentialIsolation: boolean;
     preloadedAuth?: AgyAuthSnapshot;
     quotaTimeoutMs?: number;
+    onAuthSnapshot?: (snap: AgyAuthSnapshot) => void;
   },
 ): Promise<CatalogEngineEntry | undefined> {
   const quotaTimeoutMs = options?.quotaTimeoutMs ?? timeoutMs;
@@ -1391,7 +1392,10 @@ async function probeAgyStatusAndModels(
       adapter: options.agyAuth,
       enabled: options.agyCredentialIsolation,
       ...(options.preloadedAuth ? { preloadedAuth: options.preloadedAuth } : {}),
-      run: (isolatedEnv, authSnap) => runProbe(isolatedEnv, authSnap.accountLabel, authSnap.source),
+      run: (isolatedEnv, authSnap) => {
+        options.onAuthSnapshot?.(authSnap);
+        return runProbe(isolatedEnv, authSnap.accountLabel, authSnap.source);
+      },
     });
   }
   return runProbe(env);
@@ -2030,27 +2034,27 @@ export class LocalModelCatalog {
     return out;
   }
 
-  /** 启动周期巡检与本机凭据/配置文件 mtime 变更监听（防抖触发单引擎重探；agy 账号变更即时触发回收） */
+  /** 初始化受监视引擎与启动基线；后台周期巡检与文件/钥匙串轮询默认关闭（由事件驱动与弹窗按需懒刷新替代），仅在显式配置间隔 > 0 时开启 */
   startMonitoring(engines: readonly SessionModelEngine[]): void {
     const unique = [...new Set(engines)];
     this.monitoredEngines = unique;
     this.stopped = false;
     const env = this.options.env ?? process.env;
-    for (const engine of unique) {
-      this.watchedFingerprints.set(engine, fileFingerprint(watchedFilesForEngine(engine, env)));
-    }
-    if (unique.includes('agy')) {
-      void this.checkAgyAccountChange();
-    }
     if (unique.includes('codex')) {
       this.checkCodexVersionDrift(env);
     }
-    if (this.watchTimer) clearInterval(this.watchTimer);
-    if (this.periodicTimer) clearInterval(this.periodicTimer);
+    if (this.watchTimer) { clearInterval(this.watchTimer); this.watchTimer = undefined; }
+    if (this.periodicTimer) { clearInterval(this.periodicTimer); this.periodicTimer = undefined; }
 
     const watchIntervalMs = this.options.watchIntervalMs ?? DEFAULT_WATCH_INTERVAL_MS;
     const debounceMs = this.options.watchDebounceMs ?? DEFAULT_WATCH_DEBOUNCE_MS;
     if (watchIntervalMs > 0) {
+      for (const engine of unique) {
+        this.watchedFingerprints.set(engine, fileFingerprint(watchedFilesForEngine(engine, env)));
+      }
+      if (unique.includes('agy')) {
+        void this.checkAgyAccountChange();
+      }
       this.watchTimer = setInterval(() => {
         if (this.stopped) return;
         for (const engine of this.monitoredEngines) {
@@ -2089,6 +2093,23 @@ export class LocalModelCatalog {
     }
   }
 
+  private isEngineStale(engine: SessionModelEngine, maxAgeMs: number): boolean {
+    const activeId = this.options.activeAccountId?.(engine);
+    const entry = (activeId ? this.accountCatalog(engine, activeId) : undefined) ?? this.cache[engine];
+    if (!entry?.probedAt || entry.error) return true;
+    const probedMs = Date.parse(entry.probedAt);
+    if (!Number.isFinite(probedMs)) return true;
+    return Date.now() - probedMs >= maxAgeMs;
+  }
+
+  private seedAgyAuthBaseline(snap: AgyAuthSnapshot): void {
+    if (this.agyAuthInitialized || snap.source === 'error') return;
+    this.agyAuthInitialized = true;
+    this.agyMetadataFp = snap.metadataFingerprint;
+    this.agyAccountKey = snap.accountKey;
+    this.agyAccountLabel = snap.accountLabel;
+  }
+
   stop(): void {
     this.stopped = true;
     if (this.watchTimer) { clearInterval(this.watchTimer); this.watchTimer = undefined; }
@@ -2104,17 +2125,33 @@ export class LocalModelCatalog {
     await Promise.all(unique.map(engine => this.warmOne(engine, false)));
   }
 
-  async refresh(engines: readonly SessionModelEngine[]): Promise<CockpitEngineStatus[]> {
+  async refresh(
+    engines: readonly SessionModelEngine[],
+    options?: { maxAgeMs?: number },
+  ): Promise<CockpitEngineStatus[]> {
     const unique = [...new Set(engines)];
-    let preloadedAgyAuth: AgyAuthSnapshot | undefined;
-    if (unique.includes('agy')) {
-      const env = this.options.env ?? process.env;
-      const command = this.options.agyCommand ?? ['agy', 'acp'];
-      const needRaw = (this.options.agyCredentialIsolation ?? true) && !detectAgyUsesApiKey(command, env);
-      const checked = await this.checkAgyAccountChangeWithSnapshot({ forceReadAuth: true, skipWarm: true, includeRawToken: needRaw });
-      preloadedAgyAuth = checked.snapshot;
+    const maxAgeMs = options?.maxAgeMs;
+    const targets = maxAgeMs !== undefined && maxAgeMs > 0
+      ? unique.filter(engine => this.isEngineStale(engine, maxAgeMs))
+      : unique;
+    if (!targets.length) {
+      return this.engineStatuses(unique);
     }
-    await Promise.all(unique.map(engine => this.warmOne(engine, true, engine === 'agy' ? preloadedAgyAuth : undefined)));
+    if (targets.includes('codex')) {
+      this.checkCodexVersionDrift();
+    }
+    let preloadedAgyAuth: AgyAuthSnapshot | undefined;
+    if (targets.includes('agy')) {
+      const activeCtx = this.options.resolveAccountContext?.('agy');
+      if (!activeCtx?.isolated) {
+        const env = activeCtx?.env ?? this.options.env ?? process.env;
+        const command = activeCtx?.command ?? this.options.agyCommand ?? ['agy', 'acp'];
+        const needRaw = (this.options.agyCredentialIsolation ?? true) && !detectAgyUsesApiKey(command, env);
+        const checked = await this.checkAgyAccountChangeWithSnapshot({ forceReadAuth: true, skipWarm: true, includeRawToken: needRaw });
+        preloadedAgyAuth = checked.snapshot;
+      }
+    }
+    await Promise.all(targets.map(engine => this.warmOne(engine, true, engine === 'agy' ? preloadedAgyAuth : undefined)));
     return this.engineStatuses(unique);
   }
 
@@ -2148,6 +2185,7 @@ export class LocalModelCatalog {
                   agyCredentialIsolation: this.options.agyCredentialIsolation ?? true,
                   quotaTimeoutMs: this.options.timeoutMs ?? AGY_QUOTA_PROBE_TIMEOUT_MS,
                   ...(preloadedAgyAuth ? { preloadedAuth: preloadedAgyAuth } : {}),
+                  onAuthSnapshot: snap => this.seedAgyAuthBaseline(snap),
                 },
             );
           }

@@ -81,6 +81,9 @@ import type { SkillsStatusFilter, SkillsViewTab } from './skills.js';
 import { SkillsController } from './skills-controller.js';
 import { SlashController, type SlashCapabilities } from './slash-controller.js';
 
+const ENGINE_LAZY_REFRESH_MAX_AGE_MS = 5 * 60_000;
+const ENGINE_LAZY_REFRESH_COOLDOWN_MS = 60_000;
+
 /** 输入框的「添加附件」按钮与隐藏的文件选择框；截图也可以直接粘贴、文件可以拖进输入框 */
 /** 圆形按钮的图标：↑ 发送 / 追加，■ 打断，⇄ 交接 */
 const ROUND_BUTTON_ICONS: Record<ComposerButtonMode, string> = (() => {
@@ -1241,6 +1244,8 @@ export class CockpitApp {
   private activeView: 'sessions' | 'skills' | 'engines' = 'sessions';
   private navCollapsed = false;
   private enginesRefreshing = false;
+  private lastLazyEngineRefreshAt = 0;
+  private engineSelectInteracting = false;
   private currentTheme: 'system' | 'light' | 'dark' = savedTheme();
   private enginePopoverKey = '';
   private readonly skillsCtrl: SkillsController;
@@ -1296,7 +1301,14 @@ export class CockpitApp {
   constructor(private readonly client: CoreClient, private readonly root: HTMLElement, private readonly onSignOut: (message?: string) => void,
     private readonly onFactory: (id?: string, settingsTab?: 'project') => void, initial?: CockpitSnapshot,
     private readonly terminal: SessionTerminal = desktopSessionTerminal(), notificationTracker?: CockpitNotificationTracker,
-    private readonly timing: { pollIntervalMs?: number; reconcileIntervalMs?: number; minRetryMs?: number; maxRetryMs?: number } = {},
+    private readonly timing: {
+      pollIntervalMs?: number;
+      reconcileIntervalMs?: number;
+      minRetryMs?: number;
+      maxRetryMs?: number;
+      engineLazyRefreshMaxAgeMs?: number;
+      engineLazyRefreshCooldownMs?: number;
+    } = {},
     private readonly opener: NativeOpener = desktopOpener(),
     private readonly editorHostFactory: FileEditorHostFactory = defaultFileEditorHostFactory()) {
     this.data = initial;
@@ -2351,7 +2363,7 @@ export class CockpitApp {
     </div>`;
   }
 
-  private renderRailState(): void {
+  private renderRailState(forceEnginesPanel = false): void {
     const shell = this.getShellRefs();
     const inSkills = this.activeView === 'skills';
     const inEngines = this.activeView === 'engines';
@@ -2420,31 +2432,83 @@ export class CockpitApp {
 
     const enginesPanel = shell ? shell.enginesPanel : this.root.querySelector<HTMLElement>('[data-rail-popover="engines"]');
     if (enginesPanel) {
-      enginesPanel.hidden = this.railPopover !== 'engines';
-      const latestProbe = engines.map(item => item.probedAt).filter((v): v is string => Boolean(v)).sort().at(-1);
-      const liveItems = (this.data?.items ?? []).filter(item => !isArchivedSession(item) && item.stage.status === 'claimed');
-      const liveIdleCount = liveItems.filter(item => item.session.state !== 'running' && !item.session.pendingInputs.length).length;
-      const hibernatedCount = (this.data?.items ?? []).filter(item => !isArchivedSession(item) && Boolean(item.session.hibernated)).length;
-      const nextKey = JSON.stringify([engines, anyRefreshing, this.online, latestProbe, liveItems.length, liveIdleCount, hibernatedCount]);
-      if (this.enginePopoverKey !== nextKey) {
-        this.enginePopoverKey = nextKey;
+      const enginesOpen = this.railPopover === 'engines';
+      enginesPanel.hidden = !enginesOpen;
+      if (!enginesOpen) {
+        this.engineSelectInteracting = false;
+      }
+      if (enginesOpen || forceEnginesPanel) {
+        const latestProbe = engines.map(item => item.probedAt).filter((v): v is string => Boolean(v)).sort().at(-1);
+        const liveItems = (this.data?.items ?? []).filter(item => !isArchivedSession(item) && item.stage.status === 'claimed');
+        const liveIdleCount = liveItems.filter(item => item.session.state !== 'running' && !item.session.pendingInputs.length).length;
+        const hibernatedCount = (this.data?.items ?? []).filter(item => !isArchivedSession(item) && Boolean(item.session.hibernated)).length;
         const procSummary = liveItems.length
           ? `常驻 ${liveItems.length}${liveIdleCount ? `（空闲 ${liveIdleCount}）` : ''}${hibernatedCount ? ` · 休眠 ${hibernatedCount}` : ''}`
           : hibernatedCount ? `无常驻 · 已休眠 ${hibernatedCount}` : '无常驻进程';
         const probeAge = latestProbe ? since(latestProbe) : '';
         const probeLabel = !probeAge ? '等待探测' : probeAge === '刚刚' ? '刚刚检查' : `${probeAge}前检查`;
-        enginesPanel.innerHTML = `<div class="cockpit-popover-head">
-          <div class="cockpit-popover-head-copy"><div class="cockpit-popover-title">本机 CLI 引擎状态</div><div class="cockpit-popover-sub">${esc(probeLabel)} · 换号自动感知</div></div>
+        const subText = anyRefreshing
+          ? (probeAge ? `${probeLabel} · 刷新中…` : '正在探测…')
+          : `${probeLabel} · 按需刷新`;
+
+        let cardsHost = enginesPanel.querySelector<HTMLElement>('[data-engine-popover-cards]');
+        if (!cardsHost) {
+          enginesPanel.innerHTML = `<div class="cockpit-popover-head">
+          <div class="cockpit-popover-head-copy"><div class="cockpit-popover-title">本机 CLI 引擎状态</div><div class="cockpit-popover-sub" data-engine-popover-sub></div></div>
           <div class="cockpit-popover-head-actions">
-            <button type="button" class="btn-line cockpit-popover-btn" data-open-engines-view${!this.online ? ' disabled' : ''}>扫描 / 管理</button>
-            <button type="button" class="btn-line cockpit-refresh-btn${anyRefreshing ? ' is-spinning' : ''}" data-cockpit-engines-refresh${!this.online || anyRefreshing ? ' disabled' : ''}>${RAIL_ICONS.refresh}<span>刷新</span></button>
+            <button type="button" class="btn-line cockpit-popover-btn" data-open-engines-view>扫描 / 管理</button>
+            <button type="button" class="btn-line cockpit-refresh-btn" data-cockpit-engines-refresh>${RAIL_ICONS.refresh}<span>刷新</span></button>
           </div>
         </div>
-        <div class="cockpit-engine-cards">${engines.length ? engines.map(status => this.renderEngineCardHtml(status)).join('') : '<div class="cockpit-engine-empty"><p class="setup-note">尚未检测到可用的本机 CLI 引擎。</p><button type="button" class="btn-ink" data-open-engines-view>扫描 / 添加本机 CLI</button></div>'}</div>
+        <div class="cockpit-engine-cards" data-engine-popover-cards></div>
         <div class="cockpit-engine-proc-foot">
-          <span class="n">${esc(procSummary)}</span>
-          <button type="button" class="btn-ghost cockpit-engine-skills-link" data-open-process-governance${this.online ? '' : ' disabled'}>进程治理 →</button>
+          <span class="n" data-engine-proc-summary></span>
+          <button type="button" class="btn-ghost cockpit-engine-skills-link" data-open-process-governance>进程治理 →</button>
         </div>`;
+          cardsHost = enginesPanel.querySelector<HTMLElement>('[data-engine-popover-cards]');
+          this.enginePopoverKey = '';
+        }
+        const subEl = enginesPanel.querySelector<HTMLElement>('[data-engine-popover-sub]');
+        if (subEl && subEl.textContent !== subText) subEl.textContent = subText;
+        const manageBtn = enginesPanel.querySelector<HTMLButtonElement>('.cockpit-popover-head [data-open-engines-view]');
+        if (manageBtn) manageBtn.disabled = !this.online;
+        const refreshBtn = enginesPanel.querySelector<HTMLButtonElement>('[data-cockpit-engines-refresh]');
+        if (refreshBtn) {
+          refreshBtn.classList.toggle('is-spinning', anyRefreshing);
+          refreshBtn.disabled = !this.online || anyRefreshing;
+        }
+        const procSummaryEl = enginesPanel.querySelector<HTMLElement>('[data-engine-proc-summary]');
+        if (procSummaryEl && procSummaryEl.textContent !== procSummary) procSummaryEl.textContent = procSummary;
+        const procBtn = enginesPanel.querySelector<HTMLButtonElement>('[data-open-process-governance]');
+        if (procBtn) procBtn.disabled = !this.online;
+
+        const cardsKey = JSON.stringify([
+          this.online,
+          engines.map(item => ({
+            engine: item.engine,
+            version: item.version,
+            routeKind: item.routeKind,
+            routeLabel: item.routeLabel,
+            accountLabel: item.accountLabel,
+            quotaState: item.quotaState,
+            quota: item.quota,
+            modelCount: item.modelCount,
+            skillCount: item.skillCount,
+            skillErrorCount: item.skillErrorCount,
+            lastRuntimeAlert: item.lastRuntimeAlert,
+            error: item.error,
+            usageSummary: item.usageSummary,
+            activeAccountId: item.activeAccountId,
+            poolSummary: item.poolSummary,
+            accountsPreview: item.accountsPreview,
+          })),
+        ]);
+        if (cardsHost && !this.engineSelectInteracting && this.enginePopoverKey !== cardsKey) {
+          this.enginePopoverKey = cardsKey;
+          cardsHost.innerHTML = engines.length
+            ? engines.map(status => this.renderEngineCardHtml(status)).join('')
+            : '<div class="cockpit-engine-empty"><p class="setup-note">尚未检测到可用的本机 CLI 引擎。</p><button type="button" class="btn-ink" data-open-engines-view>扫描 / 添加本机 CLI</button></div>';
+        }
       }
     }
 
@@ -2488,24 +2552,77 @@ export class CockpitApp {
     if (corePanel) corePanel.hidden = this.railPopover !== 'core';
   }
 
-  private async refreshEngines(engine?: 'claude-code' | 'codex' | 'agy'): Promise<void> {
+  private isEngineStaleForLazyRefresh(status: CockpitEngineStatus, nowMs = Date.now()): boolean {
+    if (status.enabled === false || status.refreshing) return false;
+    const maxAgeMs = this.timing.engineLazyRefreshMaxAgeMs ?? ENGINE_LAZY_REFRESH_MAX_AGE_MS;
+    if (!status.probedAt || status.error) return true;
+    const probedMs = Date.parse(status.probedAt);
+    if (!Number.isFinite(probedMs)) return true;
+    return nowMs - probedMs >= maxAgeMs;
+  }
+
+  private maybeLazyRefreshEngines(): void {
+    if (!this.online || this.enginesRefreshing) return;
+    const engines = this.data?.engines ?? [];
+    if (!engines.length || engines.some(item => Boolean(item.refreshing))) return;
+    const now = Date.now();
+    const cooldownMs = this.timing.engineLazyRefreshCooldownMs ?? ENGINE_LAZY_REFRESH_COOLDOWN_MS;
+    if (this.lastLazyEngineRefreshAt > 0 && now - this.lastLazyEngineRefreshAt < cooldownMs) return;
+    const staleEngines = engines.filter(item => this.isEngineStaleForLazyRefresh(item, now));
+    if (!staleEngines.length) return;
+    this.lastLazyEngineRefreshAt = now;
+    const maxAgeMs = this.timing.engineLazyRefreshMaxAgeMs ?? ENGINE_LAZY_REFRESH_MAX_AGE_MS;
+    void this.refreshEngines(
+      staleEngines.length === 1 ? staleEngines[0].engine : undefined,
+      { silent: true, maxAgeMs },
+    );
+  }
+
+  private async refreshEngines(
+    engine?: 'claude-code' | 'codex' | 'agy',
+    options?: { silent?: boolean; maxAgeMs?: number },
+  ): Promise<void> {
     if (this.enginesRefreshing || !this.online) return;
+    const silent = Boolean(options?.silent);
     this.enginesRefreshing = true;
-    this.error = '';
-    this.render();
+    if (!silent) this.error = '';
+    this.renderRailState();
+    this.syncNewEngineStrip();
+    if (!silent) this.render();
     try {
-      const result = await this.client.refreshCockpitEngines(engine);
+      const result = await this.client.refreshCockpitEngines(
+        engine,
+        options?.maxAgeMs ? { maxAgeMs: options.maxAgeMs } : undefined,
+      );
       if (this.data && result.engines.length) {
         const byEngine = new Map((this.data.engines ?? []).map(item => [item.engine, item]));
-        for (const item of result.engines) byEngine.set(item.engine, item);
+        for (const item of result.engines) {
+          const prev = byEngine.get(item.engine);
+          byEngine.set(item.engine, {
+            ...(prev?.usageSummary && !item.usageSummary ? { usageSummary: prev.usageSummary } : {}),
+            ...(prev?.accountsPreview && !item.accountsPreview ? { accountsPreview: prev.accountsPreview } : {}),
+            ...(prev?.poolSummary && !item.poolSummary ? { poolSummary: prev.poolSummary } : {}),
+            ...(prev?.activeAccountId && !item.activeAccountId ? { activeAccountId: prev.activeAccountId } : {}),
+            ...(prev?.activeAccountName && !item.activeAccountName ? { activeAccountName: prev.activeAccountName } : {}),
+            ...(prev?.enabled !== undefined && item.enabled === undefined ? { enabled: prev.enabled } : {}),
+            ...(prev?.installed !== undefined && item.installed === undefined ? { installed: prev.installed } : {}),
+            ...item,
+          });
+        }
         this.data = { ...this.data, engines: [...byEngine.values()] };
       }
       await this.refresh();
     } catch (error) {
-      this.error = `刷新本机引擎状态失败：${(error as Error).message}`;
+      if (!silent) this.error = `刷新本机引擎状态失败：${(error as Error).message}`;
     } finally {
       this.enginesRefreshing = false;
-      this.render();
+      if (silent) {
+        this.renderRailState(true);
+        this.syncNewEngineStrip();
+      } else {
+        this.render();
+        this.renderRailState(true);
+      }
     }
   }
 
@@ -6140,8 +6257,10 @@ export class CockpitApp {
       }
       if (target.dataset.railPopoverToggle) {
         const next = target.dataset.railPopoverToggle as 'engines' | 'theme' | 'core';
+        const openingEngines = next === 'engines' && this.railPopover !== 'engines';
         this.railPopover = this.railPopover === next ? null : next;
         this.renderRailState();
+        if (openingEngines) this.maybeLazyRefreshEngines();
         return;
       }
       if (target.dataset.themeChoice) {
@@ -6805,6 +6924,7 @@ export class CockpitApp {
       }
       const input = event.target as HTMLSelectElement;
       if (input.dataset.quickSwitchAccount) {
+        this.engineSelectInteracting = false;
         const eng = input.dataset.quickSwitchAccount as CockpitEngineId;
         void this.quickSwitchEngineAccount(eng, input.value);
         return;
@@ -6869,6 +6989,19 @@ export class CockpitApp {
       if (input.hasAttribute('data-intervention-category') && this.current) {
         const item = this.current; const id = Number(input.getAttribute('data-intervention-category')); const subtype = input.getAttribute('data-intervention-subtype') ?? 'manual_reclassification';
         void this.action(async () => { await this.client.correctCockpitIntervention(id, { category: input.value as InterventionCategory, subtype, reason: '在驾驶舱手动更正分类' }); });
+      }
+    }, { signal });
+    this.root.addEventListener('focusin', event => {
+      const target = event.target as HTMLElement | null;
+      if (target?.matches?.('[data-quick-switch-account]')) {
+        this.engineSelectInteracting = true;
+      }
+    }, { signal });
+    this.root.addEventListener('focusout', event => {
+      const target = event.target as HTMLElement | null;
+      if (target?.matches?.('[data-quick-switch-account]')) {
+        this.engineSelectInteracting = false;
+        if (this.railPopover === 'engines') this.renderRailState();
       }
     }, { signal });
     this.root.addEventListener('keydown', event => {

@@ -167,8 +167,14 @@ export class CoreClient {
     const query = new URLSearchParams(); if (options.history) query.set('history', options.history); if (options.limit) query.set('limit', String(options.limit));
     return this.request(`/api/v1/cockpit/sessions/${encodeURIComponent(stageId)}${query.size ? `?${query}` : ''}`, { signal });
   }
-  refreshCockpitEngines(engine?: 'claude-code' | 'codex' | 'agy'): Promise<{ engines: import('./cockpit.js').CockpitEngineStatus[] }> {
-    return this.request('/api/v1/cockpit/engines/refresh', { method: 'POST', body: JSON.stringify(engine ? { engine } : {}) });
+  refreshCockpitEngines(
+    engine?: 'claude-code' | 'codex' | 'agy',
+    options?: { maxAgeMs?: number },
+  ): Promise<{ engines: import('./cockpit.js').CockpitEngineStatus[] }> {
+    const body: { engine?: 'claude-code' | 'codex' | 'agy'; maxAgeMs?: number } = {};
+    if (engine) body.engine = engine;
+    if (options?.maxAgeMs) body.maxAgeMs = options.maxAgeMs;
+    return this.request('/api/v1/cockpit/engines/refresh', { method: 'POST', body: JSON.stringify(body) });
   }
   cockpitEngines(): Promise<{ engines: import('./cockpit.js').CockpitEngineFullView[] }> {
     return this.request('/api/v1/cockpit/engines');

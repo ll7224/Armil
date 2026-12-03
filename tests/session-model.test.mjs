@@ -580,3 +580,92 @@ if (args[0] === '-p' && args[1] === '/credits') {
   assert.equal(catalog.engineStatus('agy').quota?.windows[0].usedPercent, 20);
 });
 
+test('LocalModelCatalog disables background polling by default, supports maxAgeMs lazy refresh, and skips host Keychain for isolated agy accounts', async t => {
+  const root = mkdtempSync(join(tmpdir(), 'local-catalog-lazy-'));
+  const codexHome = join(root, 'codex');
+  mkdirSync(codexHome, { recursive: true });
+  writeFileSync(join(codexHome, 'auth.json'), '{"v":1}');
+  writeFileSync(join(root, '.claude.json'), '{"tips":1}');
+  t.after(() => rmSync(root, { recursive: true, force: true, maxRetries: 3 }));
+
+  const probedEngines = [];
+  let metadataReads = 0;
+  let secretReads = 0;
+  let agyIsolated = true;
+  let useInitialProbedAt = true;
+  const nowIso = () => new Date().toISOString();
+  const staleIso = new Date(Date.now() - 15 * 60_000).toISOString();
+  const initialProbedAt = {
+    'claude-code': nowIso(),
+    codex: staleIso,
+    agy: nowIso(),
+  };
+
+  const catalog = new LocalModelCatalog(join(root, 'data'), {
+    env: { HOME: root, CODEX_HOME: codexHome },
+    agyAuth: {
+      readMetadataFingerprint: async () => {
+        metadataReads++;
+        return 'fp-1';
+      },
+      readActiveAuth: async () => {
+        secretReads++;
+        return { source: 'file', accountKey: 'sub:acct-1', accountLabel: 'a***@example.com', metadataFingerprint: 'fp-1' };
+      },
+    },
+    resolveAccountContext: engine => (engine === 'agy' ? { accountId: 'agy-managed', isolated: agyIsolated } : undefined),
+    activeAccountId: engine => (engine === 'agy' ? 'agy-managed' : undefined),
+    probe: async engine => {
+      probedEngines.push(engine);
+      return {
+        options: [{ value: `${engine}-m1`, label: `${engine} M1` }],
+        routeKind: 'official',
+        routeLabel: engine,
+        quotaState: 'unavailable',
+        probedAt: useInitialProbedAt ? initialProbedAt[engine] : nowIso(),
+      };
+    },
+  });
+  t.after(() => catalog.stop());
+
+  // Default startMonitoring must NOT start background file/Keychain watch or periodic timers
+  catalog.startMonitoring(['claude-code', 'codex', 'agy']);
+  writeFileSync(join(root, '.claude.json'), '{"tips":2}');
+  writeFileSync(join(codexHome, 'auth.json'), '{"v":2}');
+  await new Promise(resolve => setTimeout(resolve, 120));
+  assert.equal(metadataReads, 0, 'default startMonitoring must not poll agy Keychain/metadata');
+  assert.equal(secretReads, 0, 'default startMonitoring must not read agy secret');
+  assert.equal(probedEngines.length, 0, 'default startMonitoring must not auto-probe on file writes');
+
+  // Seed initial cache: claude-code & agy fresh, codex stale (15m ago)
+  await catalog.warm(['claude-code', 'codex', 'agy']);
+  assert.deepEqual(probedEngines.slice().sort(), ['agy', 'claude-code', 'codex']);
+  useInitialProbedAt = false;
+  probedEngines.length = 0;
+
+  // Lazy refresh with maxAgeMs=5m re-probes ONLY stale codex and returns all 3 statuses
+  const lazy1 = await catalog.refresh(['claude-code', 'codex', 'agy'], { maxAgeMs: 5 * 60_000 });
+  assert.equal(lazy1.length, 3);
+  assert.deepEqual(probedEngines, ['codex']);
+  assert.equal(secretReads, 0);
+
+  // Immediately calling lazy refresh again skips all engines (0 probes)
+  probedEngines.length = 0;
+  const lazy2 = await catalog.refresh(['claude-code', 'codex', 'agy'], { maxAgeMs: 5 * 60_000 });
+  assert.equal(lazy2.length, 3);
+  assert.deepEqual(probedEngines, []);
+
+  // Explicit manual refresh on isolated managed agy skips host Keychain/auth read
+  probedEngines.length = 0;
+  await catalog.refresh(['agy']);
+  assert.deepEqual(probedEngines, ['agy']);
+  assert.equal(secretReads, 0, 'isolated managed agy account must not touch host Keychain on manual refresh');
+
+  // Non-isolated host agy still reads host auth on explicit manual refresh
+  agyIsolated = false;
+  probedEngines.length = 0;
+  await catalog.refresh(['agy']);
+  assert.deepEqual(probedEngines, ['agy']);
+  assert.equal(secretReads, 1, 'host default agy still checks host auth on manual refresh');
+});
+
