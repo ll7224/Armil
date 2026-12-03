@@ -3757,15 +3757,19 @@ export class CockpitApp {
       if (session.retireAfterTurn) {
         const retireMsg = session.retireReason === 'version_changed'
           ? '检测到 Codex 已升级，当前轮结束后将自动回收旧版进程'
-          : (session.retireReason === 'account_changed' || !session.retireReason)
-            ? `检测到 ${esc(sessionEngineLabel)} 切换账号，当前轮结束后将自动回收旧账号进程（不新开会话）`
-            : '当前轮结束后将自动休眠释放本机进程';
+          : session.retireReason === 'config_changed'
+            ? '检测到 Codex 模型配置已更新，当前轮结束后将自动回收旧进程'
+            : (session.retireReason === 'account_changed' || !session.retireReason)
+              ? `检测到 ${esc(sessionEngineLabel)} 切换账号，当前轮结束后将自动回收旧账号进程（不新开会话）`
+              : '当前轮结束后将自动休眠释放本机进程';
         hintSpans.push(`<span class="setup-note">${retireMsg}</span>`);
       }
       if (session.hibernated && !archived && session.hibernated.reason === 'account_changed') {
         hintSpans.push(`<span class="setup-note">已随 ${esc(sessionEngineLabel)} 切号回收旧账号进程；发消息将按新账号在原对话自动恢复</span>`);
       } else if (session.hibernated && !archived && session.hibernated.reason === 'version_changed') {
         hintSpans.push('<span class="setup-note">已随 Codex 升级回收旧版进程；发消息将以新版自动恢复</span>');
+      } else if (session.hibernated && !archived && session.hibernated.reason === 'config_changed') {
+        hintSpans.push('<span class="setup-note">已随 Codex 模型配置更新回收旧进程；发消息将以最新模型列表自动恢复</span>');
       } else if (session.state === 'interrupted' && this.canEditSessionControls(item)) {
         if (!session.resume?.available && session.restart?.available) {
           const restartAction = session.restart.kind === 'switch' ? '重试交接' : '重新开始';

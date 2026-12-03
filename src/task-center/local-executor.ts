@@ -9,7 +9,7 @@ import { StringDecoder } from 'node:string_decoder';
 import { fileURLToPath } from 'node:url';
 import { setTimeout as delay } from 'node:timers/promises';
 import { gunzipSync } from 'node:zlib';
-import { listDescendantPids, processAlive, processStartedAt } from '../core/process-identity.js';
+import { listDescendantPids, processAlive, processStartedAt, type ProcessDescendant } from '../core/process-identity.js';
 import { stageLogPath } from './docker-executor.js';
 import { isShutdown, stagePrompt, type InterruptedAttempt, type SessionSwitch, type StageExecution, type StageExecutor, type StageResult } from './executor.js';
 import { approvalDetail, AttemptInbox, claudeApprovalLine, claudeApprovalRequest, CLAUDE_EFFORT_ID_PREFIX, CLAUDE_MODEL_ID_PREFIX, claudeEffortLine, claudeEffortResponse, claudeInitializeCommands, claudeInitializeModels, claudeInitModel, claudeInitSkillsAndCommands, claudeInterruptLine, claudeModelLine, claudeModelResponse, claudeModeLine, claudeSessionExists, claudeSessionPath, claudeSessionProcesses, claudeUserLine, checkAnswers, questionsOf, type ApprovalAnswers, type ApprovalView, type InboxEntry } from './live-input.js';
@@ -28,7 +28,7 @@ import {
 import { createCodexReplayParser, parseCodexRolloutContextUsage, parseCodexRolloutRounds, type CodexReplayParser } from './codex-session.js';
 import { buildSessionSystemEventsState, createClaudeReplayParser, inputAttachments, inputSkills, mergeSessionContextUsage, parseClaudeProjectContextUsage, parseClaudeProjectRounds, selectSingleRequestMetric, SESSION_STATUS_PROMPT, syncRoundInputDelivery, type IncrementalReplayParser, type SessionContextUsage, type SessionInput, type SessionRound, type SessionRoundHandoff, type SessionState, type SessionSystemEvent, type SingleRequestMetric } from './session.js';
 import { coerceStoredPermissionMode, defaultPermissionModeForEngine, normalizePermissionMode, type AgyPermissionMode, type CockpitPermissionMode } from './permission.js';
-import { classifyRuntimeAlert, isSessionModelEngine, normalizeRequestedEffort, normalizeRequestedModel, validateSessionEffort, validateSessionModel, type LocalModelCatalog, type SessionModelEngine, type SessionModelOption } from './session-model.js';
+import { classifyRuntimeAlert, codexConfigFingerprint, codexConfigWatchFiles, isSessionModelEngine, normalizeRequestedEffort, normalizeRequestedModel, validateSessionEffort, validateSessionModel, type LocalModelCatalog, type SessionModelEngine, type SessionModelOption } from './session-model.js';
 import type { EngineAccountRegistry } from './engine-account-registry.js';
 import type { AccountPoolSelector } from './account-pool.js';
 import { applyAccountEnvironment, prepareAccountEnvironment } from './account-isolation.js';
@@ -71,7 +71,7 @@ import {
   type AgyAuthAdapter,
 } from './agy-auth.js';
 
-export type LocalParkReason = 'idle' | 'account_changed' | 'manual' | 'lru' | 'version_changed';
+export type LocalParkReason = 'idle' | 'account_changed' | 'manual' | 'lru' | 'version_changed' | 'config_changed';
 
 interface PendingWakeupPayload {
   rotationAccountId?: string;
@@ -206,6 +206,8 @@ export interface LocalExecutorOptions {
   autoRetireOutdatedCodex?: boolean;
   /** 后台进程治理巡检间隔（毫秒，Codex 版本漂移与 LRU 兜底）；缺省 60_000 */
   processGovernanceIntervalMs?: number;
+  /** 存在活跃常驻 Codex 进程时的轻量配置/模型目录 stat 巡检间隔（毫秒，零子进程、零钥匙串）；缺省 3_000，0 关闭 */
+  codexConfigWatchIntervalMs?: number;
   /** 交接摘要方式 B 的开关（local.handoffSummary）；关闭或没有 handoffSummarizer 时一律用方式 A */
   handoffSummary?: { enabled: boolean; timeoutMs?: number };
   /** 交接摘要方式 B 的实现（预留接口，见 handoff-briefing.ts）；超时、失败或空文字时回退方式 A */
@@ -297,6 +299,7 @@ const DEFAULT_HANDOFF_SUMMARY_TIMEOUT_MS = 20_000;
 const GRACEFUL_PARK_WAIT_MS = 2_000;
 const DEFAULT_RESUME_VIEW_CACHE_TTL_MS = 5_000;
 const DEFAULT_PROCESS_GOVERNANCE_INTERVAL_MS = 60_000;
+const DEFAULT_CODEX_CONFIG_WATCH_INTERVAL_MS = 3_000;
 
 /** 按最新轮次优先收集转交附件（含未送达队列与初始目标附件），并恢复时间顺序 */
 function collectHandoffAttachments(
@@ -497,6 +500,7 @@ interface ActiveLocalRun {
   getLastActivityAt: () => number;
   cliVersion?: string;
   cliBinaryPath?: string;
+  initialCodexConfigFp?: string;
   wake: () => void;
   retireRequested?: RetireRequestPayload;
   waitParked: Promise<void>;
@@ -642,6 +646,7 @@ export class LocalStageExecutor implements StageExecutor {
   private readonly pendingRetireKeys = new Set<string>();
   private processPrefsCache?: { version: string | undefined; value: ProcessPolicySettings; hasIdleOverride: boolean };
   private processGovernanceTimer?: ReturnType<typeof setInterval>;
+  private codexConfigWatchTimer?: ReturnType<typeof setInterval>;
   private readonly sessionListeners = new Map<string, Set<() => void>>();
   /** 遍历 sessions 目录找到的 Codex rollout 路径（按线程 id），见 codexRolloutPath */
   private readonly codexRolloutCache = new Map<string, { path?: string; checkedAt: number }>();
@@ -743,18 +748,46 @@ export class LocalStageExecutor implements StageExecutor {
       clearInterval(this.processGovernanceTimer);
       this.processGovernanceTimer = undefined;
     }
+    if (this.codexConfigWatchTimer) {
+      clearInterval(this.codexConfigWatchTimer);
+      this.codexConfigWatchTimer = undefined;
+    }
+  }
+
+  private codexWatchEnv(): NodeJS.ProcessEnv {
+    const baseEnv = this.options.env ? { ...process.env, ...this.options.env } : process.env;
+    const customEnv = this.options.engineAccounts?.runtimeEngineEnv('codex');
+    return customEnv ? { ...baseEnv, ...customEnv } : baseEnv;
   }
 
   private ensureProcessGovernanceTimer(): void {
-    if (this.processGovernanceTimer) return;
-    const intervalMs = this.options.processGovernanceIntervalMs ?? DEFAULT_PROCESS_GOVERNANCE_INTERVAL_MS;
-    if (intervalMs <= 0) return;
-    this.processGovernanceTimer = setInterval(() => {
-      if (this.activeRuns.size === 0) return;
-      this.reconcileCodexVersionDrift();
-      this.enforceHotProcessLru();
-    }, intervalMs);
-    this.processGovernanceTimer.unref?.();
+    if (!this.processGovernanceTimer) {
+      const intervalMs = this.options.processGovernanceIntervalMs ?? DEFAULT_PROCESS_GOVERNANCE_INTERVAL_MS;
+      if (intervalMs > 0) {
+        this.processGovernanceTimer = setInterval(() => {
+          if (this.activeRuns.size === 0) return;
+          this.reconcileCodexVersionDrift();
+          this.reconcileCodexConfigDrift();
+          this.enforceHotProcessLru();
+        }, intervalMs);
+        this.processGovernanceTimer.unref?.();
+      }
+    }
+    if (!this.codexConfigWatchTimer) {
+      const codexWatchMs = this.options.codexConfigWatchIntervalMs ?? DEFAULT_CODEX_CONFIG_WATCH_INTERVAL_MS;
+      if (codexWatchMs > 0) {
+        this.codexConfigWatchTimer = setInterval(() => {
+          let hasCodex = false;
+          for (const run of this.activeRuns.values()) {
+            if (run.engine === 'codex') { hasCodex = true; break; }
+          }
+          if (!hasCodex) return;
+          this.reconcileCodexVersionDrift();
+          this.reconcileCodexConfigDrift();
+        }, codexWatchMs);
+        this.codexConfigWatchTimer.unref?.();
+      }
+    }
   }
 
   private processPolicyDefaults(): ProcessPolicySettings {
@@ -801,7 +834,9 @@ export class LocalStageExecutor implements StageExecutor {
     this.processPrefsCache = undefined;
     // 立即唤醒全部运行中的跟随循环以感知最新空闲时限
     for (const run of this.activeRuns.values()) run.wake();
-    const retiredOutdated = next.autoRetireOutdatedCodex ? this.reconcileCodexVersionDrift() : 0;
+    const retiredOutdated = next.autoRetireOutdatedCodex
+      ? this.reconcileCodexVersionDrift() + this.reconcileCodexConfigDrift()
+      : 0;
     const evicted = await this.enforceHotProcessLru({ wait: true });
     return { ...next, evicted, retiredOutdated };
   }
@@ -977,6 +1012,54 @@ export class LocalStageExecutor implements StageExecutor {
       const req: RetireRequestPayload = {
         reason: 'version_changed',
         message: `检测到 Codex 已更新（v${runningVersion} → v${latestVersion}），已自动休眠旧版进程；发消息将以新版自动恢复`,
+        requestedAt: nowIso,
+      };
+      if (this.requestRetireRun(entry, req)) {
+        this.pendingRetireKeys.add(runKey);
+        signaled++;
+      }
+    }
+    return signaled;
+  }
+
+  /**
+   * 检测到本机 Codex 配置文件或外部模型目录（如 Magpie model_catalog_json / magpie-desktop-models.json）更新后，
+   * 自动回收启动时间早于配置更新时刻的常驻 codex app-server 进程：
+   * 空闲会话立即优雅休眠，运行中会话标记 retireAfterTurn 并在本轮结束后回收，避免继续持有旧模型列表。
+   */
+  reconcileCodexConfigDrift(options?: { changedAtMs?: number }): number {
+    const settings = this.processSettings();
+    if (!settings.autoRetireOutdatedCodex) return 0;
+    const resolveEnv = this.codexWatchEnv();
+    const currentConfigFp = codexConfigFingerprint(resolveEnv);
+    let latestConfigMtimeMs = 0;
+    for (const file of codexConfigWatchFiles(resolveEnv)) {
+      try {
+        const mtimeMs = statSync(file).mtimeMs;
+        if (mtimeMs > latestConfigMtimeMs) latestConfigMtimeMs = mtimeMs;
+      } catch { /* absent file */ }
+    }
+    const explicitChangedMs = options?.changedAtMs;
+    let signaled = 0;
+    const nowIso = new Date().toISOString();
+    for (const [runKey, entry] of this.activeRuns.entries()) {
+      if (entry.engine !== 'codex') continue;
+      const record = readJson<LocalRecord>(join(entry.dir, 'local.json'));
+      if (!record || record.engine !== 'codex' || record.acceptedAt || record.handedOffAt || record.parkedAt || record.switchedAt) continue;
+      if (record.credentialIsolated || (record.accountId && record.accountId !== 'host-codex')) continue;
+      if (
+        entry.retireRequested?.reason === 'config_changed'
+        || entry.retireRequested?.reason === 'version_changed'
+        || entry.retireRequested?.reason === 'account_changed'
+      ) continue;
+      const startedAtMs = Date.parse(record.startedAt) || entry.startedAtMs;
+      const isStaleByEvent = explicitChangedMs !== undefined && startedAtMs <= explicitChangedMs;
+      const isStaleByMtime = latestConfigMtimeMs > startedAtMs + 1_000;
+      const isStaleByFp = entry.initialCodexConfigFp !== undefined && currentConfigFp !== entry.initialCodexConfigFp;
+      if (!isStaleByEvent && !isStaleByMtime && !isStaleByFp) continue;
+      const req: RetireRequestPayload = {
+        reason: 'config_changed',
+        message: '检测到 Codex 模型或配置已更新，已自动休眠旧进程；发消息将以最新列表自动恢复',
         requestedAt: nowIso,
       };
       if (this.requestRetireRun(entry, req)) {
@@ -1646,6 +1729,38 @@ export class LocalStageExecutor implements StageExecutor {
     this.worktrees.assertMountedWorktree(record, options.projectWorkspaceDir);
   }
 
+  /**
+   * 快照 relay / CLI 当前所有脱离主进程组的后代进程（如另起独立 PGID 的 codex-code-mode-host），
+   * 须在发出退出信号或关闭 stdin 之前采集，防止父进程先退出后子孙被 reparent 到 PID 1。
+   */
+  private captureEscapedDescendants(record: LocalRecord, dir: string): ProcessDescendant[] {
+    const receiptPid = readJson<{ pid?: number }>(join(dir, 'receipts', 'state.json'))?.pid;
+    const cliPid = record.cliPid ?? receiptPid;
+    const trackedRoots = [record.relayPid, cliPid].filter((pid): pid is number => typeof pid === 'number' && pid > 0);
+    const knownPgids = new Set(trackedRoots);
+    return listDescendantPids(trackedRoots, { includeIdentity: true })
+      .filter(desc => desc.identity && !knownPgids.has(desc.pgid));
+  }
+
+  private async cleanupEscapedDescendants(escapedDescendants: readonly ProcessDescendant[], forceSignal: NodeJS.Signals): Promise<void> {
+    if (!escapedDescendants.length) return;
+    const aliveEscaped = escapedDescendants.filter(desc => processAlive(desc.pid) && processStartedAt(desc.pid) === desc.identity);
+    for (const desc of aliveEscaped) {
+      try { process.kill(desc.pid, forceSignal); } catch { /* already exited */ }
+    }
+    if (forceSignal === 'SIGTERM' && aliveEscaped.length) {
+      for (let i = 0; i < 15; i++) {
+        await delay(100);
+        if (aliveEscaped.every(desc => !processAlive(desc.pid) || processStartedAt(desc.pid) !== desc.identity)) return;
+      }
+      for (const desc of aliveEscaped) {
+        if (processAlive(desc.pid) && processStartedAt(desc.pid) === desc.identity) {
+          try { process.kill(desc.pid, 'SIGKILL'); } catch { /* already exited */ }
+        }
+      }
+    }
+  }
+
   private async stopRecord(record: LocalRecord, dir: string): Promise<void> {
     const refresh = () => {
       const state = readJson<{ pid?: number; pidIdentity?: string }>(join(dir, 'receipts', 'state.json'));
@@ -1666,30 +1781,7 @@ export class LocalStageExecutor implements StageExecutor {
     }
     if (processes.relay === 'unknown' || processes.cli === 'unknown')
       throw new Error('无法核实 relay / Agent 进程身份；为避免误杀或双写，请先检查该会话进程');
-    // 在发 SIGTERM 之前快照 relay / CLI 的所有后代进程（含自行另建 PGID 的子进程如 codex-code-mode-host），
-    // 防止父进程先退出后子孙被 reparent 到 PID 1 导致无法追溯。
-    const trackedRoots = [record.relayPid, record.cliPid].filter((pid): pid is number => typeof pid === 'number' && pid > 0);
-    const knownPgids = new Set(trackedRoots);
-    const escapedDescendants = listDescendantPids(trackedRoots, { includeIdentity: true })
-      .filter(desc => desc.identity && !knownPgids.has(desc.pgid));
-    const cleanupEscapedDescendants = async (forceSignal: NodeJS.Signals) => {
-      if (!escapedDescendants.length) return;
-      const aliveEscaped = escapedDescendants.filter(desc => processAlive(desc.pid) && processStartedAt(desc.pid) === desc.identity);
-      for (const desc of aliveEscaped) {
-        try { process.kill(desc.pid, forceSignal); } catch { /* already exited */ }
-      }
-      if (forceSignal === 'SIGTERM' && aliveEscaped.length) {
-        for (let i = 0; i < 15; i++) {
-          await delay(100);
-          if (aliveEscaped.every(desc => !processAlive(desc.pid) || processStartedAt(desc.pid) !== desc.identity)) return;
-        }
-        for (const desc of aliveEscaped) {
-          if (processAlive(desc.pid) && processStartedAt(desc.pid) === desc.identity) {
-            try { process.kill(desc.pid, 'SIGKILL'); } catch { /* already exited */ }
-          }
-        }
-      }
-    };
+    const escapedDescendants = this.captureEscapedDescendants(record, dir);
     if (processes.relay === 'alive') {
       // relay 收到 TERM 后关闭 CLI 进程组、写回退出状态，再退出自身。
       process.kill(record.relayPid!, 'SIGTERM');
@@ -1700,14 +1792,14 @@ export class LocalStageExecutor implements StageExecutor {
       await delay(100);
       processes = refresh();
       if (processes.relay === 'dead' && processes.cli === 'dead') {
-        await cleanupEscapedDescendants('SIGTERM');
+        await this.cleanupEscapedDescendants(escapedDescendants, 'SIGTERM');
         return;
       }
       if (processes.relay === 'unknown' || processes.cli === 'unknown') break;
     }
     if (processes.relay === 'alive') process.kill(record.relayPid!, 'SIGKILL');
     if (processes.cli === 'alive') process.kill(-record.cliPid!, 'SIGKILL');
-    await cleanupEscapedDescendants('SIGKILL');
+    await this.cleanupEscapedDescendants(escapedDescendants, 'SIGKILL');
     for (let n = 0; n < 20; n++) {
       await delay(100);
       processes = refresh();
@@ -2050,7 +2142,8 @@ export class LocalStageExecutor implements StageExecutor {
           ...(requestedModel === 'default' ? [] : ['--model', requestedModel]),
           ...(requestedEffort === 'default' ? [] : ['--effort', requestedEffort]), '--append-system-prompt', SESSION_STATUS_PROMPT]
         : agent.engine === 'codex' ? [...command, ...(requestedModel === 'default' ? [] : ['-c', `model=${JSON.stringify(requestedModel)}`])] : command;
-      const relayProcess = spawn(process.execPath, [relay, dir, '--local', '--', ...cliCommand],
+      writeJson(join(dir, 'relay-command.json'), { command: cliCommand });
+      const relayProcess = spawn(process.execPath, [relay, dir, '--local'],
       { cwd: execCwd, env, detached: true, stdio: ['ignore', stdout, stderr] });
       await new Promise<void>((resolve, reject) => { relayProcess.once('spawn', resolve); relayProcess.once('error', reject); });
       record.relayPid = relayProcess.pid;
@@ -2106,6 +2199,7 @@ export class LocalStageExecutor implements StageExecutor {
     message: string,
   ): Promise<StageResult> {
     const nativeSessionId = record.engine === 'agy' ? this.agyState(dir)?.sessionId : record.engine === 'codex' ? readCodexState(dir).threadId : undefined;
+    const escapedDescendants = this.captureEscapedDescendants(record, dir);
     if (!inbox.closed()) inbox.close();
     const deadline = Date.now() + GRACEFUL_PARK_WAIT_MS;
     let stoppedGracefully = false;
@@ -2118,7 +2212,9 @@ export class LocalStageExecutor implements StageExecutor {
       }
       await delay(50);
     }
-    if (!stoppedGracefully) {
+    if (stoppedGracefully) {
+      await this.cleanupEscapedDescendants(escapedDescendants, 'SIGTERM');
+    } else {
       try {
         await this.stopRecord(record, dir);
       } catch (error) {
@@ -2302,6 +2398,7 @@ export class LocalStageExecutor implements StageExecutor {
       getLastActivityAt: () => lastActivityAt,
       ...(record.cliVersion ? { cliVersion: record.cliVersion } : {}),
       ...(record.cliBinaryPath ? { cliBinaryPath: record.cliBinaryPath } : {}),
+      ...(record.engine === 'codex' ? { initialCodexConfigFp: codexConfigFingerprint(this.codexWatchEnv()) } : {}),
       wake,
       ...(existingRetire ? { retireRequested: existingRetire } : {}),
       waitParked,
@@ -2327,8 +2424,9 @@ export class LocalStageExecutor implements StageExecutor {
           }
         }).catch(() => {});
       }
-    } else if (record.engine === 'codex' && record.cliVersion) {
-      this.reconcileCodexVersionDrift();
+    } else if (record.engine === 'codex') {
+      if (record.cliVersion) this.reconcileCodexVersionDrift();
+      this.reconcileCodexConfigDrift();
     }
     const agyDriver = record.engine === 'agy' ? new AgyDriver(inbox, this.dir(stage), {
       cwd: record.sessionCwd ?? record.worktree, permissionMode: coerceStoredPermissionMode(record.permissionMode) as AgyPermissionMode,

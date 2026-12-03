@@ -1070,11 +1070,11 @@ export const SessionSchema = z.object({
     .describe('原原生 CLI 会话尚未建立且无已落定对话时，能否保留原 worktree 与配置重新开始或重试交接'),
   hibernated: z.object({
     at: z.string(),
-    reason: z.enum(['idle', 'account_changed', 'manual', 'lru', 'version_changed']),
+    reason: z.enum(['idle', 'account_changed', 'manual', 'lru', 'version_changed', 'config_changed']),
     message: z.string().optional(),
-  }).optional().describe('本机会话因空闲、LRU 上限、切号、升级或手动操作已优雅休眠，发消息、命令或交接时透明恢复'),
-  retireAfterTurn: z.boolean().optional().describe('当前轮次结束后将自动回收该常驻进程（切号、版本升级、LRU 或手动休眠）'),
-  retireReason: z.enum(['idle', 'account_changed', 'manual', 'lru', 'version_changed']).optional().describe('本轮结束后自动回收常驻进程的原因'),
+  }).optional().describe('本机会话因空闲、LRU 上限、切号、升级、配置更新或手动操作已优雅休眠，发消息、命令或交接时透明恢复'),
+  retireAfterTurn: z.boolean().optional().describe('当前轮次结束后将自动回收该常驻进程（切号、版本升级、配置更新、LRU 或手动休眠）'),
+  retireReason: z.enum(['idle', 'account_changed', 'manual', 'lru', 'version_changed', 'config_changed']).optional().describe('本轮结束后自动回收常驻进程的原因'),
   pendingSwitch: z.object({ requestId: z.string(), agentId: z.string(), fromAgentId: z.string().optional(), note: z.string().optional(), requestedAt: z.string(), blocked: z.string().optional(), fresh: z.boolean().optional().describe('带摘要新开会话') }).optional()
     .describe('已登记、等这一轮结束后执行的本会话交接；blocked 为这一轮已结束、但 worktree 状态不允许交接（如 rebase 做到一半）的原因，处理好后自动交接'),
   pendingInputs: z.array(SessionInputSchema), approvals: z.array(StageApprovalSchema),
@@ -1500,7 +1500,7 @@ export const WorktreeCleanupResultSchema = z.object({
   freedBytes: z.number().int().nonnegative(),
 }).meta({ id: 'WorktreeCleanupResult' });
 
-export const ProcessParkReasonSchema = z.enum(['idle', 'account_changed', 'manual', 'lru', 'version_changed']);
+export const ProcessParkReasonSchema = z.enum(['idle', 'account_changed', 'manual', 'lru', 'version_changed', 'config_changed']);
 
 export const ProcessPolicySettingsSchema = z.object({
   idleTimeoutMs: z.number().int().min(0).max(86_400_000).describe('三引擎统一空闲休眠时长（毫秒）；0 表示关闭定时休眠'),

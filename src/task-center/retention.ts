@@ -160,6 +160,9 @@ export class RetentionService {
     if (typeof cockpit.executor.reconcileCodexVersionDrift === 'function') {
       cockpit.executor.reconcileCodexVersionDrift();
     }
+    if (typeof cockpit.executor.reconcileCodexConfigDrift === 'function') {
+      cockpit.executor.reconcileCodexConfigDrift();
+    }
     if (typeof cockpit.executor.enforceHotProcessLru === 'function') {
       await cockpit.executor.enforceHotProcessLru({ wait: true });
     }
