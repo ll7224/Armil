@@ -5,7 +5,8 @@
 import { spawn } from 'node:child_process';
 import { existsSync, mkdirSync, readFileSync, renameSync, statSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
-import { dirname, join } from 'node:path';
+import { dirname, isAbsolute, join, resolve } from 'node:path';
+import { listDescendantPids, processAlive, processStartedAt, type ProcessDescendant } from '../core/process-identity.js';
 import { readCodexBinaryVersion, resolveCodexBinary, resolveCodexCommand } from './codex-bin.js';
 import {
   activeAgyProbeHomeNames,
@@ -299,10 +300,20 @@ export function readClaudeBaseUrlHost(env: NodeJS.ProcessEnv = process.env): str
   return extractSafeHost(fromSettings);
 }
 
-function readCodexTopLevelConfig(env: NodeJS.ProcessEnv = process.env): { model?: string; modelProvider?: string; baseUrl?: string } {
-  const home = env.CODEX_HOME || join(env.HOME || homedir(), '.codex');
+const codexCatalogPathCache = new Map<string, { sig: string; catalogPath?: string }>();
+
+function resolveCodexConfigPathValue(rawPath: string, codexHome: string, homeDir: string): string {
+  const trimmed = rawPath.trim();
+  if (trimmed === '~') return homeDir;
+  if (trimmed.startsWith('~/') || trimmed.startsWith('~\\')) return join(homeDir, trimmed.slice(2));
+  return isAbsolute(trimmed) ? trimmed : resolve(codexHome, trimmed);
+}
+
+function readCodexTopLevelConfig(env: NodeJS.ProcessEnv = process.env): { model?: string; modelProvider?: string; baseUrl?: string; modelCatalogJson?: string } {
+  const homeDir = env.HOME || homedir();
+  const home = env.CODEX_HOME || join(homeDir, '.codex');
   const file = join(home, 'config.toml');
-  const result: { model?: string; modelProvider?: string; baseUrl?: string } = {};
+  const result: { model?: string; modelProvider?: string; baseUrl?: string; modelCatalogJson?: string } = {};
   try {
     const lines = readFileSync(file, 'utf8').split(/\r?\n/);
     let section = '';
@@ -324,6 +335,15 @@ function readCodexTopLevelConfig(env: NodeJS.ProcessEnv = process.env): { model?
         if (providerMatch) {
           const val = (providerMatch[1] ?? providerMatch[2])?.trim();
           if (val) result.modelProvider = val;
+        }
+        const catalogMatch = /^model_catalog_json\s*=\s*(?:"((?:\\.|[^"\\])+)"|'([^']+)')\s*$/.exec(stripped);
+        if (catalogMatch) {
+          const rawVal = catalogMatch[1] !== undefined
+            ? catalogMatch[1].replace(/\\(["\\])/g, '$1')
+            : catalogMatch[2];
+          if (rawVal?.trim()) {
+            result.modelCatalogJson = resolveCodexConfigPathValue(rawVal, home, homeDir);
+          }
         }
       } else if (result.modelProvider && section === `model_providers.${result.modelProvider}`) {
         const baseMatch = /^base_url\s*=\s*(?:"([^"]+)"|'([^']+)')\s*$/.exec(stripped);
@@ -944,16 +964,31 @@ function killProbeProcessTree(child: ReturnType<typeof spawn>, signal: NodeJS.Si
   try { child.kill(signal); } catch {}
 }
 
+function signalEscapedDescendants(escaped: readonly ProcessDescendant[], signal: NodeJS.Signals): boolean {
+  let anyAlive = false;
+  for (const desc of escaped) {
+    if (!desc.identity || !processAlive(desc.pid) || processStartedAt(desc.pid) !== desc.identity) continue;
+    anyAlive = true;
+    try { process.kill(desc.pid, signal); } catch {}
+  }
+  return anyAlive;
+}
+
 function cleanupProbeChild(child: ReturnType<typeof spawn>): void {
   activeModelProbeChildren.delete(child);
+  const escaped = child.pid && process.platform !== 'win32'
+    ? listDescendantPids([child.pid], { includeIdentity: true }).filter(d => Boolean(d.identity) && d.pgid !== child.pid)
+    : [];
   try { child.stdin?.end(); } catch {}
   try { child.stdout?.destroy(); } catch {}
   killProbeProcessTree(child, 'SIGTERM');
-  if (child.exitCode === null && child.signalCode === null) {
+  const hadAliveEscaped = signalEscapedDescendants(escaped, 'SIGTERM');
+  if ((child.exitCode === null && child.signalCode === null) || hadAliveEscaped) {
     const force = setTimeout(() => {
       if (child.exitCode === null && child.signalCode === null) {
         killProbeProcessTree(child, 'SIGKILL');
       }
+      signalEscapedDescendants(escaped, 'SIGKILL');
     }, 1_500);
     force.unref?.();
   }
@@ -1401,6 +1436,41 @@ async function probeAgyStatusAndModels(
   return runProbe(env);
 }
 
+/**
+ * 返回决定本机 Codex 模型与提供商列表的配置文件集合（不含 auth.json OAuth 令牌文件）：
+ * 包括 config.toml、config.toml 中声明的自定义 model_catalog_json，以及 Magpie 默认写入的 magpie-desktop-models.json。
+ */
+export function codexConfigWatchFiles(env: NodeJS.ProcessEnv = process.env): string[] {
+  const home = env.HOME || homedir();
+  const dir = env.CODEX_HOME || join(home, '.codex');
+  const configPath = join(dir, 'config.toml');
+  const defaultMagpieCatalog = join(dir, 'magpie-desktop-models.json');
+  let sig = '-';
+  try {
+    const st = statSync(configPath);
+    sig = `${st.mtimeMs}:${st.size}`;
+  } catch { /* absent config.toml */ }
+  let cached = codexCatalogPathCache.get(configPath);
+  if (!cached || cached.sig !== sig) {
+    const catalogPath = sig === '-' ? undefined : readCodexTopLevelConfig(env).modelCatalogJson;
+    cached = { sig, ...(catalogPath ? { catalogPath } : {}) };
+    codexCatalogPathCache.delete(configPath);
+    codexCatalogPathCache.set(configPath, cached);
+    if (codexCatalogPathCache.size > 32) {
+      codexCatalogPathCache.delete(codexCatalogPathCache.keys().next().value!);
+    }
+  }
+  return [...new Set([
+    configPath,
+    ...(cached.catalogPath ? [cached.catalogPath] : []),
+    defaultMagpieCatalog,
+  ])];
+}
+
+export function codexConfigFingerprint(env: NodeJS.ProcessEnv = process.env): string {
+  return fileFingerprint(codexConfigWatchFiles(env));
+}
+
 export function watchedFilesForEngine(engine: SessionModelEngine, env: NodeJS.ProcessEnv = process.env): string[] {
   const home = env.HOME || homedir();
   if (engine === 'claude-code') {
@@ -1414,7 +1484,7 @@ export function watchedFilesForEngine(engine: SessionModelEngine, env: NodeJS.Pr
   }
   if (engine === 'codex') {
     const dir = env.CODEX_HOME || join(home, '.codex');
-    return [join(dir, 'auth.json'), join(dir, 'config.toml')];
+    return [...new Set([join(dir, 'auth.json'), ...codexConfigWatchFiles(env)])];
   }
   return [
     join(home, '.gemini', 'antigravity-cli', 'settings.json'),
@@ -1457,6 +1527,8 @@ export interface LocalModelCatalogOptions {
   onAgyAccountChanged?: (event: AgyAccountChangeEvent) => void | Promise<void>;
   /** 检测到本机 Codex 二进制版本变化时的回调（用于回收旧版常驻 codex app-server 进程） */
   onCodexVersionChanged?: (event: CodexVersionChangeEvent) => void | Promise<void>;
+  /** 检测到本机 Codex 配置文件或外部模型目录（如 Magpie model_catalog_json）变化时的回调 */
+  onCodexConfigChanged?: (event: CodexConfigChangeEvent) => void | Promise<void>;
   activeAccountId?: (engine: SessionModelEngine) => string | undefined;
   /** 动态解析指定引擎或指定托管账号的命令与隔离环境（AP-04） */
   resolveAccountContext?: (engine: SessionModelEngine, accountId?: string) => {
@@ -1473,6 +1545,11 @@ export interface CodexVersionChangeEvent {
   previousVersion?: string;
   nextVersion: string;
   binaryPath?: string;
+  at: string;
+}
+
+export interface CodexConfigChangeEvent {
+  files: string[];
   at: string;
 }
 
@@ -1493,7 +1570,9 @@ export class LocalModelCatalog {
   private agyAuthCheckInflight?: Promise<boolean>;
   private agyAccountChangeHandler?: (event: AgyAccountChangeEvent) => void | Promise<void>;
   private codexVersionChangeHandler?: (event: CodexVersionChangeEvent) => void | Promise<void>;
+  private codexConfigChangeHandler?: (event: CodexConfigChangeEvent) => void | Promise<void>;
   private lastKnownCodexVersion?: string;
+  private codexConfigFp?: string;
   private readonly runtimeAlerts = new Map<SessionModelEngine, CockpitEngineAlert>();
   private readonly watchedFingerprints = new Map<SessionModelEngine, string>();
   private readonly debounceTimers = new Map<SessionModelEngine, ReturnType<typeof setTimeout>>();
@@ -1507,8 +1586,15 @@ export class LocalModelCatalog {
     this.agyAuth = options.agyAuth ?? createDefaultAgyAuthAdapter();
     this.agyAccountChangeHandler = options.onAgyAccountChanged;
     this.codexVersionChangeHandler = options.onCodexVersionChanged;
+    this.codexConfigChangeHandler = options.onCodexConfigChanged;
     this.cache = this.load();
     this.lastKnownCodexVersion = this.cache.codex?.version;
+  }
+
+  private hostCodexWatchEnv(): NodeJS.ProcessEnv {
+    const ctx = this.options.resolveAccountContext?.('codex');
+    if (ctx && !ctx.isolated && ctx.env) return ctx.env;
+    return this.options.env ?? process.env;
   }
 
   /** 注册或替换 agy 账号切换回调（供核心组装阶段连接 LocalStageExecutor） */
@@ -1519,6 +1605,11 @@ export class LocalModelCatalog {
   /** 注册或替换 Codex 版本升级回调（供核心组装阶段连接 LocalStageExecutor） */
   setCodexVersionChangeHandler(handler?: (event: CodexVersionChangeEvent) => void | Promise<void>): void {
     this.codexVersionChangeHandler = handler;
+  }
+
+  /** 注册或替换 Codex 配置 / Magpie 模型列表变更回调（供核心组装阶段连接 LocalStageExecutor） */
+  setCodexConfigChangeHandler(handler?: (event: CodexConfigChangeEvent) => void | Promise<void>): void {
+    this.codexConfigChangeHandler = handler;
   }
 
   /** 无子进程检查本机 Codex 二进制版本是否升级；变化时立即触发回调并重探目录 */
@@ -1919,8 +2010,12 @@ export class LocalModelCatalog {
     this.monitoredEngines = unique;
     const env = this.options.env ?? process.env;
     for (const engine of unique) {
+      const watchEnv = engine === 'codex' ? this.hostCodexWatchEnv() : env;
       if (!this.watchedFingerprints.has(engine)) {
-        this.watchedFingerprints.set(engine, fileFingerprint(watchedFilesForEngine(engine, env)));
+        this.watchedFingerprints.set(engine, fileFingerprint(watchedFilesForEngine(engine, watchEnv)));
+      }
+      if (engine === 'codex' && this.codexConfigFp === undefined) {
+        this.codexConfigFp = fileFingerprint(codexConfigWatchFiles(watchEnv));
       }
     }
   }
@@ -2041,7 +2136,8 @@ export class LocalModelCatalog {
     this.stopped = false;
     const env = this.options.env ?? process.env;
     if (unique.includes('codex')) {
-      this.checkCodexVersionDrift(env);
+      const codexWatchEnv = this.hostCodexWatchEnv();
+      this.checkCodexVersionDrift(codexWatchEnv);
     }
     if (this.watchTimer) { clearInterval(this.watchTimer); this.watchTimer = undefined; }
     if (this.periodicTimer) { clearInterval(this.periodicTimer); this.periodicTimer = undefined; }
@@ -2050,7 +2146,11 @@ export class LocalModelCatalog {
     const debounceMs = this.options.watchDebounceMs ?? DEFAULT_WATCH_DEBOUNCE_MS;
     if (watchIntervalMs > 0) {
       for (const engine of unique) {
-        this.watchedFingerprints.set(engine, fileFingerprint(watchedFilesForEngine(engine, env)));
+        const watchEnv = engine === 'codex' ? this.hostCodexWatchEnv() : env;
+        this.watchedFingerprints.set(engine, fileFingerprint(watchedFilesForEngine(engine, watchEnv)));
+      }
+      if (unique.includes('codex')) {
+        this.codexConfigFp = fileFingerprint(codexConfigWatchFiles(this.hostCodexWatchEnv()));
       }
       if (unique.includes('agy')) {
         void this.checkAgyAccountChange();
@@ -2058,12 +2158,26 @@ export class LocalModelCatalog {
       this.watchTimer = setInterval(() => {
         if (this.stopped) return;
         for (const engine of this.monitoredEngines) {
+          const watchEnv = engine === 'codex' ? this.hostCodexWatchEnv() : env;
           if (engine === 'agy') {
             void this.checkAgyAccountChange();
           } else if (engine === 'codex') {
-            this.checkCodexVersionDrift(env);
+            this.checkCodexVersionDrift(watchEnv);
+            const cfgFiles = codexConfigWatchFiles(watchEnv);
+            const nextCfgFp = fileFingerprint(cfgFiles);
+            if (this.codexConfigFp !== undefined && nextCfgFp !== this.codexConfigFp) {
+              this.codexConfigFp = nextCfgFp;
+              try {
+                void Promise.resolve(this.codexConfigChangeHandler?.({
+                  files: cfgFiles,
+                  at: new Date().toISOString(),
+                })).catch(() => {});
+              } catch { /* handler errors must not abort watch loop */ }
+            } else if (this.codexConfigFp === undefined) {
+              this.codexConfigFp = nextCfgFp;
+            }
           }
-          const nextFp = fileFingerprint(watchedFilesForEngine(engine, env));
+          const nextFp = fileFingerprint(watchedFilesForEngine(engine, watchEnv));
           const prevFp = this.watchedFingerprints.get(engine);
           if (prevFp !== undefined && nextFp !== prevFp) {
             this.watchedFingerprints.set(engine, nextFp);
@@ -2099,7 +2213,15 @@ export class LocalModelCatalog {
     if (!entry?.probedAt || entry.error) return true;
     const probedMs = Date.parse(entry.probedAt);
     if (!Number.isFinite(probedMs)) return true;
-    return Date.now() - probedMs >= maxAgeMs;
+    if (Date.now() - probedMs >= maxAgeMs) return true;
+    if (engine === 'codex' && !this.options.resolveAccountContext?.('codex')?.isolated) {
+      for (const file of codexConfigWatchFiles(this.hostCodexWatchEnv())) {
+        try {
+          if (statSync(file).mtimeMs > probedMs) return true;
+        } catch { /* absent file */ }
+      }
+    }
+    return false;
   }
 
   private seedAgyAuthBaseline(snap: AgyAuthSnapshot): void {

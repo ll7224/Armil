@@ -4,6 +4,14 @@ const path = require('node:path');
 const readline = require('node:readline');
 const home = process.env.CODEX_HOME;
 if (!home) throw new Error('The fixture requires an isolated CODEX_HOME');
+if (process.env.CODEX_FIXTURE_CODE_MODE_PID_FILE) {
+  const host = require('node:child_process').spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], {
+    detached: true,
+    stdio: 'ignore',
+  });
+  host.unref();
+  fs.writeFileSync(process.env.CODEX_FIXTURE_CODE_MODE_PID_FILE, String(host.pid));
+}
 let threadId = 'codex-fixture-thread';
 let active;
 let pendingApproval;

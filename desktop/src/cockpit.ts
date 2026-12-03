@@ -465,7 +465,7 @@ export interface CockpitProjectRemoveResponse {
   unloadedWorktrees?: number;
   projects?: CockpitProject[];
 }
-export type LocalParkReason = 'idle' | 'account_changed' | 'manual' | 'lru' | 'version_changed';
+export type LocalParkReason = 'idle' | 'account_changed' | 'manual' | 'lru' | 'version_changed' | 'config_changed';
 
 export interface ProcessPolicySettings {
   idleTimeoutMs: number;

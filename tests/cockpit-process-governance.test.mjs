@@ -8,6 +8,8 @@ import { randomUUID } from 'node:crypto';
 import { JSDOM } from 'jsdom';
 
 import { parseTaskCenterConfig } from '../src/task-center/config.ts';
+import { LocalModelCatalog } from '../src/task-center/session-model.ts';
+import { LocalSkillCatalog } from '../src/task-center/session-skills.ts';
 import {
   DEFAULT_AUTO_RETIRE_OUTDATED_CODEX,
   DEFAULT_MAX_IDLE_HOT_PROCESSES,
@@ -620,3 +622,163 @@ test('Desktop UX: hibernated sessions keep calm status, enabled composer, switch
   await until(() => parkedIdleCalled, 3_000, 'park-idle called');
   assert.equal(parkedIdleCalled, true);
 });
+
+test('Magpie model_catalog_json update retires idle Codex immediately, marks running Codex retireAfterTurn, and wakes cleanly', async t => {
+  const h = await createGovHarness(t, { maxIdleHotProcesses: 10, codexConfigWatchIntervalMs: 40 });
+  const codexHome = join(h.root, 'codex-home');
+  const magpieModels = join(codexHome, 'magpie-desktop-models.json');
+  writeFileSync(join(codexHome, 'config.toml'), `model_catalog_json = ${JSON.stringify(magpieModels)}\n`);
+  writeFileSync(magpieModels, '{"models":["codex-2/gpt-6.1-sol"]}\n');
+
+  // 1) Idle Codex session + verify relay.cjs argv does NOT expose codex/app-server (no double-counting in Magpie)
+  const idleRes = await h.req('POST', '/work-items', {
+    projectId: 'p-gov', template: 'session', title: 'Codex-Magpie-Idle', goal: '简短任务', agents: { develop: 'local-codex' }, workspaceMode: 'local',
+  });
+  assert.equal(idleRes.status, 201);
+  const idleId = idleRes.body.id;
+  const idleStageId = idleRes.body.stages[0].id;
+  await until(async () => {
+    const snap = await h.req('GET', '/cockpit');
+    return snap.body.items.find(i => i.workItem.id === idleId)?.session.state === 'review';
+  }, 15_000, 'idle codex review');
+
+  if (process.platform !== 'win32') {
+    const invBefore = await h.req('GET', '/cockpit/processes');
+    const idleProc = invBefore.body.items.find(i => i.workItemId === idleId);
+    assert.ok(idleProc?.relayPid, 'relayPid recorded');
+    const relayCmd = execFileSync('ps', ['-o', 'command=', '-p', String(idleProc.relayPid)], { encoding: 'utf8' }).trim();
+    assert.doesNotMatch(relayCmd, /codex-app-server|\bcodex\b/i, `relay argv must not expose codex command: ${relayCmd}`);
+  }
+
+  // 2) Busy Codex session
+  const busyRes = await h.req('POST', '/work-items', {
+    projectId: 'p-gov', template: 'session', title: 'Codex-Magpie-Busy', goal: '长任务请慢慢处理', agents: { develop: 'local-codex' }, workspaceMode: 'local',
+  });
+  assert.equal(busyRes.status, 201);
+  const busyId = busyRes.body.id;
+  await until(async () => {
+    const inv = await h.req('GET', '/cockpit/processes');
+    return inv.body.items.find(i => i.workItemId === busyId)?.state === 'running';
+  }, 15_000, 'busy codex running');
+
+  // 3) Simulate Magpie editing magpie-desktop-models.json without touching config.toml
+  writeFileSync(magpieModels, '{"models":["codex-2/gpt-6.1-sol","xingchi/gpt-6.2"]}\n');
+
+  const mid = await until(async () => {
+    const snap = await h.req('GET', '/cockpit');
+    const vIdle = snap.body.items.find(i => i.workItem.id === idleId);
+    const vBusy = snap.body.items.find(i => i.workItem.id === busyId);
+    if (vIdle?.session.hibernated?.reason === 'config_changed' && vBusy?.session.retireAfterTurn && vBusy.session.retireReason === 'config_changed') {
+      return { vIdle, vBusy };
+    }
+    return undefined;
+  }, 15_000, 'idle parked for config_changed and busy flagged retireAfterTurn');
+  SessionSchema.parse(mid.vIdle.session);
+  SessionSchema.parse(mid.vBusy.session);
+  assert.equal(mid.vIdle.session.resume?.available, true);
+
+  // Busy session retires automatically once its turn finishes
+  const retiredBusy = await until(async () => {
+    const snap = await h.req('GET', '/cockpit');
+    const vBusy = snap.body.items.find(i => i.workItem.id === busyId);
+    return vBusy?.session.hibernated?.reason === 'config_changed' ? vBusy : undefined;
+  }, 15_000, 'busy codex retired after turn for config_changed');
+  assert.equal(retiredBusy.session.resume?.available, true);
+
+  // Replying seamlessly wakes the parked session on the same native thread
+  const wakeRes = await h.req('POST', `/stages/${idleStageId}/input?attempt=1`, { body: '使用新模型列表继续' });
+  assert.equal(wakeRes.status, 202);
+  await until(async () => {
+    const snap = await h.req('GET', '/cockpit');
+    const vIdle = snap.body.items.find(i => i.workItem.id === idleId);
+    return vIdle?.stage.status === 'claimed' && vIdle.session.rounds.length === 2 && vIdle.session.state === 'review';
+  }, 15_000, 'woken codex finished round 2');
+});
+
+test('graceful park and catalog/skill probes clean up detached-PGID grandchildren (codex-code-mode-host)', async t => {
+  if (process.platform === 'win32') return;
+  const codeModePidFile = join(tmpdir(), `code-mode-park-${randomUUID()}.pid`);
+  const h = await createGovHarness(t, {
+    maxIdleHotProcesses: 10,
+    env: { CODEX_FIXTURE_CODE_MODE_PID_FILE: codeModePidFile },
+  });
+  let escapedParkPid;
+  let escapedModelProbePid;
+  let escapedSkillProbePid;
+  t.after(() => {
+    for (const pid of [escapedParkPid, escapedModelProbePid, escapedSkillProbePid]) {
+      if (pid) { try { process.kill(pid, 'SIGKILL'); } catch {} }
+    }
+    rmSync(codeModePidFile, { force: true });
+  });
+
+  // 1) Graceful park via inbox/close (stdin EOF, exitCode 0 — NOT stopRecord SIGTERM) cleans up detached grandchild
+  const created = await h.req('POST', '/work-items', {
+    projectId: 'p-gov', template: 'session', title: 'Codex-Graceful-Park-Tree', goal: '简短任务', agents: { develop: 'local-codex' }, workspaceMode: 'local',
+  });
+  assert.equal(created.status, 201);
+  const codexId = created.body.id;
+  await until(async () => {
+    const snap = await h.req('GET', '/cockpit');
+    return snap.body.items.find(i => i.workItem.id === codexId)?.session.state === 'review';
+  }, 15_000, 'codex review before graceful park');
+
+  escapedParkPid = Number(execFileSync('cat', [codeModePidFile], { encoding: 'utf8' }).trim());
+  assert.ok(escapedParkPid > 0 && processAlive(escapedParkPid), 'detached codex-code-mode-host alive while session hot');
+
+  const parkRes = await h.req('POST', `/cockpit/sessions/${codexId}/park`, {});
+  assert.equal(parkRes.status, 200);
+  assert.equal(parkRes.body.parked, true);
+  await until(() => !processAlive(escapedParkPid), 5_000, 'detached codex-code-mode-host cleaned up on graceful park');
+  assert.equal(processAlive(escapedParkPid), false);
+
+  // 2) LocalModelCatalog & LocalSkillCatalog Codex probes clean up detached-PGID grandchildren on finish
+  const probeDir = mkdtempSync(join(tmpdir(), 'probe-tree-'));
+  t.after(() => rmSync(probeDir, { recursive: true, force: true }));
+  const modelPidFile = join(probeDir, 'model-escaped.pid');
+  const skillPidFile = join(probeDir, 'skill-escaped.pid');
+  const fakeProbeCodex = join(probeDir, 'fake-probe-codex.cjs');
+  writeFileSync(fakeProbeCodex, `
+    const { spawn } = require('node:child_process');
+    const fs = require('node:fs');
+    const readline = require('node:readline');
+    const pidFile = process.env.PROBE_ESCAPED_PID_FILE;
+    if (pidFile) {
+      const g = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], { detached: true, stdio: 'ignore' });
+      g.unref();
+      fs.writeFileSync(pidFile, String(g.pid));
+    }
+    readline.createInterface({ input: process.stdin }).on('line', line => {
+      let msg; try { msg = JSON.parse(line); } catch { return; }
+      if (msg.method === 'initialize') process.stdout.write(JSON.stringify({ id: msg.id, result: { userAgent: 'codex_cli_rs/0.173.0' } }) + '\\n');
+      else if (msg.method === 'model/list') process.stdout.write(JSON.stringify({ id: msg.id, result: { data: [{ id: 'gpt-6.2', model: 'gpt-6.2', displayName: 'GPT 6.2', isDefault: true }] } }) + '\\n');
+      else if (msg.method === 'account/read') process.stdout.write(JSON.stringify({ id: msg.id, result: { account: { type: 'chatgpt', email: 'u@example.com' } } }) + '\\n');
+      else if (msg.method === 'account/rateLimits/read') process.stdout.write(JSON.stringify({ id: msg.id, result: {} }) + '\\n');
+      else if (msg.method === 'skills/list') process.stdout.write(JSON.stringify({ id: msg.id, result: { data: [{ skills: [], errors: [] }] } }) + '\\n');
+    });
+    setInterval(() => {}, 1000);
+  `);
+
+  const modelCatalog = new LocalModelCatalog(join(probeDir, 'mc-data'), {
+    codexCommand: [process.execPath, fakeProbeCodex, 'app-server'],
+    env: { HOME: probeDir, CODEX_HOME: join(probeDir, '.codex'), PROBE_ESCAPED_PID_FILE: modelPidFile },
+    periodicRefreshMs: 0,
+    watchIntervalMs: 0,
+  });
+  await modelCatalog.refresh(['codex']);
+  escapedModelProbePid = Number(execFileSync('cat', [modelPidFile], { encoding: 'utf8' }).trim());
+  await until(() => !processAlive(escapedModelProbePid), 5_000, 'model probe escaped grandchild cleaned up');
+  assert.equal(processAlive(escapedModelProbePid), false);
+
+  const skillCatalog = new LocalSkillCatalog(join(probeDir, 'sc-data'), {
+    codexCommand: [process.execPath, fakeProbeCodex, 'app-server'],
+    env: { HOME: probeDir, CODEX_HOME: join(probeDir, '.codex'), PROBE_ESCAPED_PID_FILE: skillPidFile },
+    periodicRefreshMs: 0,
+    watchIntervalMs: 0,
+  });
+  await skillCatalog.refresh(['codex']);
+  escapedSkillProbePid = Number(execFileSync('cat', [skillPidFile], { encoding: 'utf8' }).trim());
+  await until(() => !processAlive(escapedSkillProbePid), 5_000, 'skill probe escaped grandchild cleaned up');
+  assert.equal(processAlive(escapedSkillProbePid), false);
+});
+

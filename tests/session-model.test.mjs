@@ -21,6 +21,7 @@ import {
   supportsAgyPrintUsage,
   validateSessionModel,
   watchedFilesForEngine,
+  codexConfigWatchFiles,
 } from '../src/task-center/session-model.ts';
 import { parseTaskCenterConfig } from '../src/task-center/config.ts';
 
@@ -87,7 +88,7 @@ test('model validation enforces safe pattern and agy ACP enumeration', () => {
   assert.throws(() => validateSessionModel('claude-code', 'bad model'), /格式无效/);
   assert.throws(() => validateSessionModel('codex', 'x\n'), /格式无效/);
   assert.throws(() => validateSessionModel('claude-code', 'a'.repeat(161)), /格式无效/);
-  assert.throws(() => validateSessionModel('agy', 'claude-unknown', ['gemini-4-neon', 'gemini-4-argon']), /agy ACP 当前不支持模型/);
+  assert.throws(() => validateSessionModel('agy', 'claude-unknown', ['gemini-4-neon', 'gemini-4-argon']), /(?:Antigravity|agy) ACP 当前不支持模型/);
   assert.equal(validateSessionModel('agy', 'gemini-4-argon', ['gemini-4-neon', 'gemini-4-argon']), 'gemini-4-argon');
   assert.equal(validateSessionModel('agy', 'default', ['gemini-4-neon']), 'default');
 });
@@ -655,6 +656,13 @@ test('LocalModelCatalog disables background polling by default, supports maxAgeM
   assert.equal(lazy2.length, 3);
   assert.deepEqual(probedEngines, []);
 
+  // Updating magpie-desktop-models.json invalidates Codex cache for on-demand lazy refresh immediately
+  await new Promise(resolve => setTimeout(resolve, 15));
+  writeFileSync(join(codexHome, 'magpie-desktop-models.json'), '{"models":["new-magpie-model"]}');
+  const lazyAfterMagpie = await catalog.refresh(['claude-code', 'codex', 'agy'], { maxAgeMs: 5 * 60_000 });
+  assert.equal(lazyAfterMagpie.length, 3);
+  assert.deepEqual(probedEngines, ['codex'], 'lazy refresh re-probes Codex when magpie-desktop-models.json is newer than probedAt');
+
   // Explicit manual refresh on isolated managed agy skips host Keychain/auth read
   probedEngines.length = 0;
   await catalog.refresh(['agy']);
@@ -669,3 +677,63 @@ test('LocalModelCatalog disables background polling by default, supports maxAgeM
   assert.equal(secretReads, 1, 'host default agy still checks host auth on manual refresh');
 });
 
+test('codexConfigWatchFiles tracks Magpie model_catalog_json and fires onCodexConfigChanged without misfiring on auth.json refresh', async t => {
+  const root = mkdtempSync(join(tmpdir(), 'codex-magpie-watch-'));
+  t.after(() => rmSync(root, { recursive: true, force: true, maxRetries: 3 }));
+  const codexHome = join(root, '.codex');
+  const customCatalog = join(root, 'custom-magpie-models.json');
+  mkdirSync(codexHome, { recursive: true });
+  writeFileSync(join(codexHome, 'auth.json'), '{"access_token":"tok-1"}\n');
+  writeFileSync(join(codexHome, 'config.toml'), 'model_catalog_json = "~/custom-magpie-models.json"\n');
+  writeFileSync(customCatalog, '{"models":["m1"]}\n');
+
+  const env = { HOME: root, CODEX_HOME: codexHome };
+  const cfgFiles = codexConfigWatchFiles(env);
+  assert.ok(cfgFiles.includes(join(codexHome, 'config.toml')));
+  assert.ok(cfgFiles.includes(customCatalog), 'resolves ~/ model_catalog_json from config.toml');
+  assert.ok(cfgFiles.includes(join(codexHome, 'magpie-desktop-models.json')), 'includes default magpie-desktop-models.json');
+  assert.ok(!cfgFiles.includes(join(codexHome, 'auth.json')), 'excludes auth.json from config drift files');
+  assert.ok(watchedFilesForEngine('codex', env).includes(customCatalog));
+
+  const configEvents = [];
+  let probeCalls = 0;
+  const catalog = new LocalModelCatalog(join(root, 'data'), {
+    env,
+    watchIntervalMs: 30,
+    watchDebounceMs: 20,
+    periodicRefreshMs: 0,
+    onCodexConfigChanged: ev => { configEvents.push(ev); },
+    probe: async engine => {
+      if (engine !== 'codex') return undefined;
+      probeCalls += 1;
+      return {
+        options: [{ value: `model-${probeCalls}`, label: `Model ${probeCalls}` }],
+        version: '0.173.0',
+        routeKind: 'relay',
+        routeLabel: 'Magpie',
+        quotaState: 'relay',
+        probedAt: new Date().toISOString(),
+      };
+    },
+  });
+  t.after(() => catalog.stop());
+  catalog.startMonitoring(['codex']);
+
+  // 1) Updating auth.json (OAuth token refresh) refreshes catalog but MUST NOT fire onCodexConfigChanged
+  await new Promise(r => setTimeout(r, 50));
+  writeFileSync(join(codexHome, 'auth.json'), '{"access_token":"tok-refreshed-longer"}\n');
+  await new Promise(r => setTimeout(r, 120));
+  assert.equal(configEvents.length, 0, 'OAuth auth.json refresh must not trigger Codex config-drift retirement');
+  assert.ok(probeCalls >= 1, 'auth.json change still refreshes model catalog');
+
+  // 2) Updating custom model_catalog_json (Magpie model toggle without touching config.toml) immediately fires onCodexConfigChanged
+  const probesBefore = probeCalls;
+  writeFileSync(customCatalog, '{"models":["m1","m2-added"]}\n');
+  const deadline = Date.now() + 3_000;
+  while (Date.now() < deadline && (configEvents.length === 0 || probeCalls <= probesBefore)) {
+    await new Promise(r => setTimeout(r, 25));
+  }
+  assert.equal(configEvents.length, 1, 'updating model_catalog_json fires onCodexConfigChanged');
+  assert.ok(configEvents[0].files.includes(customCatalog));
+  assert.ok(probeCalls > probesBefore, 'updating model_catalog_json also re-probes Codex catalog');
+});

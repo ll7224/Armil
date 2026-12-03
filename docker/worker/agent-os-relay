@@ -16,10 +16,20 @@ const { execFileSync } = require('child_process');
 
 const sep = process.argv.indexOf('--');
 const dir = process.argv[2];
-const command = process.argv.slice(sep + 1);
-if (!dir || sep < 0 || command.length === 0) { console.error('用法：agent-os-relay <控制目录> -- <命令…>'); process.exit(64); }
-// 本机驾驶舱复用同一文件协议，但按当前用户运行，不做容器里的 root → node 降权。
-const local = process.argv.slice(3, sep).includes('--local');
+// 本机驾驶舱复用同一文件协议，但按当前用户运行，不做容器里的 root → node 降权；
+// 支持从 <控制目录>/relay-command.json 读取命令，避免把 codex app-server 等暴露在 node 命令行参数中被外部扫描器重复计数。
+const flags = sep >= 0 ? process.argv.slice(3, sep) : process.argv.slice(3);
+const local = flags.includes('--local');
+let command = sep >= 0 ? process.argv.slice(sep + 1) : [];
+if (command.length === 0 && local && dir) {
+  try {
+    const spec = JSON.parse(fs.readFileSync(path.join(dir, 'relay-command.json'), 'utf8'));
+    if (Array.isArray(spec?.command) && spec.command.every(item => typeof item === 'string' && item.length > 0)) {
+      command = spec.command;
+    }
+  } catch {}
+}
+if (!dir || command.length === 0) { console.error('用法：agent-os-relay <控制目录> [--local] [-- <命令…>]'); process.exit(64); }
 const isolated = process.getuid() === 0 && !local;
 const receipts = isolated || local ? path.join(dir, 'receipts') : dir;
 let childOptions = {};
@@ -97,6 +107,11 @@ for (const signal of ['SIGTERM', 'SIGINT']) process.on(signal, () => {
   signalCliTree(signal);
 });
 
+function processAlive(pid) {
+  try { process.kill(pid, 0); return true; }
+  catch (err) { return Boolean(err && err.code === 'EPERM'); }
+}
+
 /** 与核心的 ProcessIdentity 同口径，防止重启后 pid 被其他进程复用。 */
 function processStartedAt(pid) {
   try {
@@ -163,6 +178,7 @@ let sawClaudeModelOutput = false;
 let fatalError;
 let finalized = false;
 let writing = false; let closed = false;
+let closingDescendants;
 let timer; let initializeTimeout;
 const state = { pid: undefined, pidIdentity: undefined, command: command[0], startedAt: new Date().toISOString(), acked };
 if (snapshots) {
@@ -393,27 +409,56 @@ function pump() {
     return;
   }
   // 所有已有输入都送达之后才处理关闭请求，保证关闭前的输入不被丢弃
-  if (!blocked && fs.existsSync(path.join(inbox, 'close'))) { closed = true; cli.stdin.end(); }
+  if (!blocked && fs.existsSync(path.join(inbox, 'close'))) {
+    closed = true;
+    if (local && cli?.pid && process.platform !== 'win32') {
+      closingDescendants = listDescendantPids(cli.pid)
+        .filter(child => child.pgid !== cli.pid)
+        .map(child => ({ ...child, identity: processStartedAt(child.pid) }))
+        .filter(child => Boolean(child.identity));
+    }
+    cli.stdin.end();
+  }
 }
 timer = !fatalError ? setInterval(pump, Number(process.env.AGENT_OS_RELAY_POLL_MS || 100)) : undefined;
 pump();
+
+function cleanupClosingDescendants(done) {
+  if (!closingDescendants?.length) { done(); return; }
+  const alive = () => closingDescendants.filter(c => processAlive(c.pid) && processStartedAt(c.pid) === c.identity);
+  const initial = alive();
+  if (!initial.length) { done(); return; }
+  for (const c of initial) { try { process.kill(c.pid, 'SIGTERM'); } catch {} }
+  let checks = 0;
+  const poll = setInterval(() => {
+    checks += 1;
+    const remaining = alive();
+    if (!remaining.length || checks >= 10) {
+      clearInterval(poll);
+      for (const c of remaining) { try { process.kill(c.pid, 'SIGKILL'); } catch {} }
+      done();
+    }
+  }, 50);
+}
 
 function finalizeExit(code, signal, extra = {}) {
   if (finalized) return;
   finalized = true;
   clearInterval(timer); clearTimeout(initializeTimeout);
-  try {
-    writeAtomic(path.join(receipts, 'state.json'), JSON.stringify({
-      ...state, acked, exitedAt: new Date().toISOString(),
-      exitCode: fatalError ? 1 : code, signal,
-      ...(fatalError ? { error: fatalError } : {}),
-      ...extra,
-    }));
-  } catch (error) {
-    console.error(`无法保存退出回执：${error.message}`);
-    process.exit(1);
-  }
-  process.exit(fatalError ? 1 : code ?? 1);
+  cleanupClosingDescendants(() => {
+    try {
+      writeAtomic(path.join(receipts, 'state.json'), JSON.stringify({
+        ...state, acked, exitedAt: new Date().toISOString(),
+        exitCode: fatalError ? 1 : code, signal,
+        ...(fatalError ? { error: fatalError } : {}),
+        ...extra,
+      }));
+    } catch (error) {
+      console.error(`无法保存退出回执：${error.message}`);
+      process.exit(1);
+    }
+    process.exit(fatalError ? 1 : code ?? 1);
+  });
 }
 
 // 停止容器或核心认领时结束 CLI 进程组，而不遗留仍能写 worktree / 会话文件的工具子进程。

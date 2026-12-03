@@ -13,6 +13,7 @@ import { closeSync, existsSync, lstatSync, mkdirSync, openSync, readdirSync, rea
 import { homedir } from 'node:os';
 import { basename, dirname, isAbsolute, join, relative, resolve } from 'node:path';
 import { parse as parseYaml } from 'yaml';
+import { listDescendantPids, processAlive, processStartedAt, type ProcessDescendant } from '../core/process-identity.js';
 import { resolveCodexCommand } from './codex-bin.js';
 import type { SessionModelEngine } from './session-model.js';
 
@@ -1275,8 +1276,21 @@ export function annotateShadowing(skills: DiscoveredSkill[]): DiscoveredSkill[] 
 
 const activeSkillProbeChildren = new Set<ReturnType<typeof spawn>>();
 
+function signalEscapedSkillDescendants(escaped: readonly ProcessDescendant[], sig: NodeJS.Signals): boolean {
+  let anyAlive = false;
+  for (const desc of escaped) {
+    if (!desc.identity || !processAlive(desc.pid) || processStartedAt(desc.pid) !== desc.identity) continue;
+    anyAlive = true;
+    try { process.kill(desc.pid, sig); } catch {}
+  }
+  return anyAlive;
+}
+
 function killSkillProbeChild(child: ReturnType<typeof spawn>): void {
   activeSkillProbeChildren.delete(child);
+  const escaped = child.pid && process.platform !== 'win32'
+    ? listDescendantPids([child.pid], { includeIdentity: true }).filter(d => Boolean(d.identity) && d.pgid !== child.pid)
+    : [];
   try { child.stdin?.end(); } catch {}
   try { child.stdout?.destroy(); } catch {}
   const signalTree = (sig: NodeJS.Signals) => {
@@ -1286,9 +1300,11 @@ function killSkillProbeChild(child: ReturnType<typeof spawn>): void {
     try { child.kill(sig); } catch {}
   };
   signalTree('SIGTERM');
-  if (child.exitCode === null && child.signalCode === null) {
+  const hadAliveEscaped = signalEscapedSkillDescendants(escaped, 'SIGTERM');
+  if ((child.exitCode === null && child.signalCode === null) || hadAliveEscaped) {
     const force = setTimeout(() => {
       if (child.exitCode === null && child.signalCode === null) signalTree('SIGKILL');
+      signalEscapedSkillDescendants(escaped, 'SIGKILL');
     }, 1_500);
     force.unref?.();
   }

@@ -240,6 +240,12 @@ if (modelCatalog && localCli instanceof LocalStageExecutor) {
       console.log(`[task-center] 检测到 Codex 版本变更（${event.previousVersion ?? '旧版'} → ${event.nextVersion}），已通知回收 ${count} 个旧版常驻会话`);
     }
   });
+  modelCatalog.setCodexConfigChangeHandler(event => {
+    const count = localCli.reconcileCodexConfigDrift({ changedAtMs: Date.parse(event.at) || Date.now() });
+    if (count > 0) {
+      console.log(`[task-center] 检测到 Codex 模型或配置变更，已通知回收 ${count} 个旧配置常驻会话`);
+    }
+  });
 }
 // 核心启动前清理不再对应活动会话的本机 relay。活动会话留给 scheduler
 // 通过 inspectInterrupted 核对，避免启动阶段和接回阶段同时操作同一进程。
