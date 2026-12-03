@@ -3,8 +3,148 @@ import { TurnTracker, type InboxEntry } from './live-input.js';
 import type { AttachmentMeta } from './attachments.js';
 
 export const SESSION_STATUS_PROMPT = '停下来时最后一行写 `状态：完成` 或 `状态：等你回答`。';
+/** Codex 线程级 developerInstructions 使用的状态约定：允许目标模式下持续自主续跑，不在单轮结束时过早放弃目标。 */
+export const CODEX_THREAD_STATUS_PROMPT = `${SESSION_STATUS_PROMPT} 若当前线程处于活跃目标模式（Goal Mode），仅在目标完成、暂停或受阻停下时输出状态行，不要因单轮结束而提前放弃目标。`;
 export type SessionState = 'running' | 'question' | 'review' | 'waiting' | 'interrupted' | 'elsewhere' | 'accepted';
-export type SessionStepKind = 'text' | 'reasoning' | 'read' | 'search' | 'edit' | 'command' | 'compact' | 'other';
+export type SessionStepKind = 'text' | 'reasoning' | 'read' | 'search' | 'edit' | 'command' | 'compact' | 'goal_check' | 'other';
+
+export type SessionGoalStatus =
+  | 'active'
+  | 'paused'
+  | 'blocked'
+  | 'usageLimited'
+  | 'budgetLimited'
+  | 'complete'
+  | 'cancelling';
+
+export interface SessionGoalCapabilities {
+  supported: boolean;
+  canPauseResume: boolean;
+  canEdit: boolean;
+  supportsTokenBudget: boolean;
+  stateSync: 'native' | 'partial' | 'inferred';
+  unsupportedReason?: string;
+}
+
+export interface SessionGoalState {
+  objective: string;
+  status: SessionGoalStatus;
+  statusDetail?: string;
+  tokenBudget?: number | null;
+  tokensUsed?: number;
+  timeUsedSeconds?: number;
+  iterations?: number;
+  startedAt: string;
+  updatedAt: string;
+  source: 'user' | 'engine';
+  pendingAction?: 'clear';
+  longRunRemindedAt?: string;
+  /** agy 专属：当前目标因 session/cancel 中断但尚未经 <!-- GOAL_CANCELLED --> 清理轨迹 */
+  needsCancelMarker?: boolean;
+  error?: string;
+  capabilities: SessionGoalCapabilities;
+}
+
+export function goalCapabilitiesForEngine(engine: string): SessionGoalCapabilities {
+  if (engine === 'codex') {
+    return {
+      supported: true,
+      canPauseResume: true,
+      canEdit: true,
+      supportsTokenBudget: true,
+      stateSync: 'native',
+    };
+  }
+  if (engine === 'claude-code') {
+    return {
+      supported: true,
+      canPauseResume: false,
+      canEdit: true,
+      supportsTokenBudget: false,
+      stateSync: 'partial',
+    };
+  }
+  if (engine === 'agy') {
+    return {
+      supported: true,
+      canPauseResume: false,
+      canEdit: false,
+      supportsTokenBudget: false,
+      stateSync: 'inferred',
+    };
+  }
+  return {
+    supported: false,
+    canPauseResume: false,
+    canEdit: false,
+    supportsTokenBudget: false,
+    stateSync: 'inferred',
+    unsupportedReason: `引擎 ${engine} 暂不支持原生目标模式`,
+  };
+}
+
+export function cloneSessionGoalState(goal: SessionGoalState | undefined): SessionGoalState | undefined {
+  if (!goal) return undefined;
+  return {
+    ...goal,
+    capabilities: { ...goal.capabilities },
+  };
+}
+
+export interface ParsedClaudeStopHookFeedback {
+  condition: string;
+  reason: string;
+}
+
+/** 解析 Claude Code Stop prompt hook 未满足时注入的 feedback 事件，不将其误判为新的用户输入。 */
+export function parseClaudeStopHookFeedback(text: string): ParsedClaudeStopHookFeedback | undefined {
+  const match = /^Stop hook feedback:\r?\n\[([\s\S]+?)\]:(?:\s+([\s\S]*)|\s*)$/i.exec(text.trim());
+  if (!match) return undefined;
+  const condition = match[1].trim();
+  const reason = (match[2] ?? '').trim();
+  if (!condition) return undefined;
+  return { condition, reason: reason || '目标条件尚未满足，继续推进。' };
+}
+
+export type ParsedClaudeGoalStdout =
+  | { kind: 'set'; condition: string }
+  | { kind: 'active'; condition: string; detail?: string }
+  | { kind: 'cleared'; condition?: string }
+  | { kind: 'none' };
+
+/** 解析 Claude Code `<local-command-stdout>` 中的原生 `/goal` 状态回执。 */
+export function parseClaudeGoalStdout(raw: string): ParsedClaudeGoalStdout | undefined {
+  const match = /<local-command-stdout>([\s\S]*?)<\/local-command-stdout>/i.exec(raw);
+  const body = (match ? match[1] : raw).trim();
+  if (!body) return undefined;
+  const setMatch = /^Goal set:\s*([\s\S]+)$/i.exec(body);
+  if (setMatch) return { kind: 'set', condition: setMatch[1].trim() };
+  const activeMatch = /^Goal active:\s*([\s\S]+?)(?:\s*\(([^()\n]+)\))?$/i.exec(body);
+  if (activeMatch) {
+    return {
+      kind: 'active',
+      condition: activeMatch[1].trim(),
+      ...(activeMatch[2]?.trim() ? { detail: activeMatch[2].trim() } : {}),
+    };
+  }
+  const clearedMatch = /^Goal cleared(?::\s*([\s\S]+))?$/i.exec(body);
+  if (clearedMatch) {
+    return {
+      kind: 'cleared',
+      ...(clearedMatch[1]?.trim() ? { condition: clearedMatch[1].trim() } : {}),
+    };
+  }
+  if (/^No goal set\b/i.test(body)) return { kind: 'none' };
+  return undefined;
+}
+
+/** 解析 Claude Code `system/notification` 中的 `Goal paused` 原因（区分限额暂停与其他暂停）。 */
+export function parseClaudeGoalPausedNotification(text: string): { status: 'usageLimited' | 'paused'; detail: string } | undefined {
+  const clean = text.replace(/\s+/g, ' ').trim();
+  if (!/^Goal paused\b/i.test(clean)) return undefined;
+  const status = /usage[\s_-]?limit|rate[\s_-]?limit|quota|\b429\b/i.test(clean) ? 'usageLimited' : 'paused';
+  return { status, detail: clean };
+}
 export interface SessionDiffFile {
   status: string;
   path: string;
@@ -196,6 +336,10 @@ export interface SessionRound {
   agent?: { id: string; engine: string };
   /** 本会话交接后目标 Agent 的第一轮：桌面端在它上方画交接分隔 */
   handoff?: SessionRoundHandoff;
+  /** Codex 目标模式自主发起的续跑轮（非用户新发消息） */
+  goalContinuation?: boolean;
+  /** 本次目标模式下第几次自主续跑（从 1 开始） */
+  goalContinuationIndex?: number;
 }
 
 /** 交接分隔的内容：谁交给谁、从第几次尝试接过来、补充说明 */
@@ -235,6 +379,10 @@ export interface IncrementalReplayParser {
   readonly stableRounds: SessionRound[];
   /** Latest context window usage observed from the log stream, if any. */
   readonly contextUsage?: SessionContextUsage;
+  /** Latest native or inferred Goal Mode state observed from the log stream, if any. */
+  readonly goalState?: SessionGoalState;
+  /** Whether an explicit goal clear was observed in this attempt's log stream. */
+  readonly goalCleared?: boolean;
   /** Whether an already-settled round was reopened by a post-end_turn wakeup (e.g. agy background task). */
   readonly hasOpenWakeup?: boolean;
   /** Isolated snapshots of currently open (unsettled) rounds. */
@@ -556,6 +704,9 @@ class ClaudeReplayParser implements IncrementalReplayParser {
   private _consumedBytes = 0;
   private _stableRounds: SessionRound[] = [];
   private _contextUsage?: SessionContextUsage;
+  private _goalState?: SessionGoalState;
+  private _goalCleared = false;
+  private turnGoalPaused = false;
   private lastModel?: string;
   private contextWindow?: number;
   private modelWindows = new Map<string, number>();
@@ -586,7 +737,42 @@ class ClaudeReplayParser implements IncrementalReplayParser {
   get stableOffset(): number { return this._stableOffset; }
   get stableRounds(): SessionRound[] { return this._stableRounds; }
   get contextUsage(): SessionContextUsage | undefined { return this._contextUsage ? { ...this._contextUsage } : undefined; }
+  get goalState(): SessionGoalState | undefined { return cloneSessionGoalState(this._goalState); }
+  get goalCleared(): boolean { return this._goalCleared; }
   usedKeys(): ReadonlySet<string> { return this.used; }
+
+  private applyClaudeGoalStdout(parsedGoal: ParsedClaudeGoalStdout, at: string): void {
+    if (parsedGoal.kind === 'set') {
+      this.turnGoalPaused = false;
+      this._goalCleared = false;
+      this._goalState = {
+        objective: parsedGoal.condition,
+        status: 'active',
+        iterations: 0,
+        startedAt: at,
+        updatedAt: at,
+        source: 'user',
+        capabilities: goalCapabilitiesForEngine('claude-code'),
+      };
+    } else if (parsedGoal.kind === 'active') {
+      this._goalCleared = false;
+      this._goalState = {
+        ...(this._goalState ?? {
+          startedAt: at,
+          source: 'user' as const,
+          capabilities: goalCapabilitiesForEngine('claude-code'),
+        }),
+        objective: parsedGoal.condition,
+        status: this._goalState?.status === 'usageLimited' || this._goalState?.status === 'paused' ? this._goalState.status : 'active',
+        ...(parsedGoal.detail ? { statusDetail: parsedGoal.detail } : {}),
+        updatedAt: at,
+      };
+    } else {
+      this._goalState = undefined;
+      this._goalCleared = true;
+      this.turnGoalPaused = false;
+    }
+  }
 
   needsFullReparse(newEntries?: InboxEntry[]): boolean {
     if (this.forceReparse) return true;
@@ -607,6 +793,9 @@ class ClaudeReplayParser implements IncrementalReplayParser {
     copy._consumedBytes = this._consumedBytes;
     copy._stableRounds = this._stableRounds.slice();
     copy._contextUsage = this._contextUsage ? { ...this._contextUsage } : undefined;
+    copy._goalState = cloneSessionGoalState(this._goalState);
+    copy._goalCleared = this._goalCleared;
+    copy.turnGoalPaused = this.turnGoalPaused;
     copy.lastModel = this.lastModel;
     copy.contextWindow = this.contextWindow;
     copy.modelWindows = new Map(this.modelWindows);
@@ -764,11 +953,75 @@ class ClaudeReplayParser implements IncrementalReplayParser {
             this._contextUsage = undefined;
           }
           this.turnSawAssistantUsage = false;
+        } else if (event.subtype === 'notification' || event.subtype === 'informational') {
+          const rawNotice = typeof event.message === 'string'
+            ? event.message
+            : typeof event.content === 'string'
+              ? event.content
+              : '';
+          const paused = rawNotice ? parseClaudeGoalPausedNotification(rawNotice) : undefined;
+          if (paused) {
+            const at = typeof event.timestamp === 'string' ? event.timestamp : new Date().toISOString();
+            this.turnGoalPaused = true;
+            this._goalCleared = false;
+            this._goalState = this._goalState
+              ? { ...this._goalState, status: paused.status, statusDetail: paused.detail, updatedAt: at }
+              : {
+                  objective: '当前目标',
+                  status: paused.status,
+                  statusDetail: paused.detail,
+                  startedAt: at,
+                  updatedAt: at,
+                  source: 'engine',
+                  capabilities: goalCapabilitiesForEngine('claude-code'),
+                };
+          }
         }
         continue;
       }
       if (event.type === 'user' && (Array.isArray(event.message?.content) || typeof event.message?.content === 'string')) {
         const text = extractClaudeUserText(event.message);
+        const stopFeedback = text ? parseClaudeStopHookFeedback(text) : undefined;
+        if (stopFeedback) {
+          const at = typeof event.timestamp === 'string' ? event.timestamp : new Date().toISOString();
+          const round = ensure();
+          const nextIter = (this._goalState?.iterations ?? 0) + 1;
+          round.steps.push({
+            kind: 'goal_check',
+            id: `claude-goal-check-${round.number}-${nextIter}-${round.steps.length}`,
+            name: `目标校验 #${nextIter} 未通过`,
+            text: stopFeedback.reason,
+            status: 'ok',
+          });
+          this._goalCleared = false;
+          this._goalState = this._goalState
+            ? {
+                ...this._goalState,
+                objective: this._goalState.objective || stopFeedback.condition,
+                status: 'active',
+                statusDetail: undefined,
+                iterations: nextIter,
+                updatedAt: at,
+              }
+            : {
+                objective: stopFeedback.condition,
+                status: 'active',
+                iterations: nextIter,
+                startedAt: at,
+                updatedAt: at,
+                source: 'user',
+                capabilities: goalCapabilitiesForEngine('claude-code'),
+              };
+          continue;
+        }
+        if (text && extractSingleXmlTag(text, 'local-command-stdout') !== undefined) {
+          const parsedGoal = parseClaudeGoalStdout(text);
+          if (parsedGoal) {
+            const at = typeof event.timestamp === 'string' ? event.timestamp : new Date().toISOString();
+            this.applyClaudeGoalStdout(parsedGoal, at);
+            continue;
+          }
+        }
         if (text && !isSyntheticClaudeUserEvent(event) && !isClaudeLocalCommandMetaText(text)) {
           const parsedReplay = parseClaudeCommandEnvelope(text);
           let confirmedByHook = false;
@@ -805,6 +1058,10 @@ class ClaudeReplayParser implements IncrementalReplayParser {
               this.inCommandTurn = false;
               this.activeCommandName = undefined;
               this.used.add(inputKey(entry));
+              if (this._goalState?.status === 'complete' && !/^\s*\/goal(?=$|\s)/i.test(entry.text ?? text)) {
+                this._goalState = undefined;
+                this._goalCleared = true;
+              }
               const delivered = entryDelivered(entry, acked);
               ensure().inputs.push({ seq: entry.seq, text: entry.text ?? formatClaudeCommandEnvelope(text), at: entry.at, delivered, ...inputAttachments(entry), ...inputSkills(entry) });
             } else {
@@ -833,8 +1090,24 @@ class ClaudeReplayParser implements IncrementalReplayParser {
           step.status = block.is_error ? 'failed' : 'ok';
         }
       } else if (event.type === 'assistant' && Array.isArray(event.message?.content)) {
-        // 与 relay 同口径：没有回调的一轮里，<synthetic> 回复（命令输出或命令报错）都不是模型输出
-        if ((typeof event.local_command_source === 'string' || event.message?.model === '<synthetic>') && implicitCommandTurn()) beginImplicitCommand();
+        const isSynthetic = typeof event.local_command_source === 'string' || event.message?.model === '<synthetic>';
+        if (isSynthetic) {
+          const syntheticText = typeof event.local_command_source === 'string'
+            ? event.local_command_source
+            : event.message.content
+                .filter((block: { type?: unknown; text?: unknown }) => block.type === 'text' && typeof block.text === 'string')
+                .map((block: { text: string }) => block.text)
+                .join('\n');
+          const parsedGoal = syntheticText ? parseClaudeGoalStdout(syntheticText) : undefined;
+          if (parsedGoal) {
+            const at = typeof event.timestamp === 'string' ? event.timestamp : new Date().toISOString();
+            this.applyClaudeGoalStdout(parsedGoal, at);
+          }
+          if (parsedGoal?.kind === 'set') continue;
+          // 与 relay 同口径：没有回调的一轮里，<synthetic> 回复（命令输出或命令报错）都不是模型输出
+          if (implicitCommandTurn()) beginImplicitCommand();
+          if (this.inCommandTurn || parsedGoal) continue;
+        }
         if (this.inCommandTurn) continue;
         if (typeof event.message?.model === 'string' && event.message.model.trim()) {
           this.lastModel = event.message.model.trim();
@@ -928,6 +1201,25 @@ class ClaudeReplayParser implements IncrementalReplayParser {
         for (const id of this.tools.keys()) this.retiredToolIds.add(id);
         this.tools.clear();
         this._stableRounds.push(round);
+        if (this._goalState?.status === 'active') {
+          const at = typeof event.timestamp === 'string' ? event.timestamp : new Date().toISOString();
+          if (ended?.interrupted) {
+            this._goalState = {
+              ...this._goalState,
+              status: 'paused',
+              statusDetail: '当前轮已打断，发送消息继续或清除目标',
+              updatedAt: at,
+            };
+          } else if (!this.turnGoalPaused && !event.is_error) {
+            this._goalState = {
+              ...this._goalState,
+              status: 'complete',
+              statusDetail: undefined,
+              updatedAt: at,
+            };
+          }
+        }
+        this.turnGoalPaused = false;
         this.current = undefined;
         this._stableOffset = this._consumedBytes;
       }
@@ -943,7 +1235,7 @@ export function createClaudeReplayParser(): IncrementalReplayParser {
  * --replay-user-messages 把 stdin 的消息按实际消费顺序写回 stdout。
  * inbox 提供人的原文、时刻与送达回执，CLI 回显决定它属于哪一轮；排队但尚未消费的输入不塞进旧轮次。
  */
-export function parseSessionRounds(log: string, entries: InboxEntry[], acked: number): { rounds: SessionRound[]; pendingInputs: SessionInput[]; contextUsage?: SessionContextUsage } {
+export function parseSessionRounds(log: string, entries: InboxEntry[], acked: number): { rounds: SessionRound[]; pendingInputs: SessionInput[]; contextUsage?: SessionContextUsage; goal?: SessionGoalState } {
   const parser = createClaudeReplayParser();
   parser.feedLines(log.split('\n'), entries, acked);
   const rounds = [...parser.stableRounds, ...parser.tailRounds(entries, acked)];
@@ -952,7 +1244,8 @@ export function parseSessionRounds(log: string, entries: InboxEntry[], acked: nu
   // 不展开整个条目：line 是写给 CLI 的协议行，带附件时含 base64 图片
   return { rounds, pendingInputs: inputs.filter(entry => !used.has(inputKey(entry))).map(entry => ({ seq: entry.seq,
     text: entry.text ?? '', at: entry.at, delivered: entryDelivered(entry, acked), ...inputAttachments(entry), ...inputSkills(entry) })),
-    ...(parser.contextUsage ? { contextUsage: parser.contextUsage } : {}) };
+    ...(parser.contextUsage ? { contextUsage: parser.contextUsage } : {}),
+    ...(parser.goalState ? { goal: parser.goalState } : {}) };
 }
 
 const COMMAND_SUMMARIES: Record<string, { running: string; ok: string; failed: string }> = {
@@ -960,6 +1253,7 @@ const COMMAND_SUMMARIES: Record<string, { running: string; ok: string; failed: s
   clear: { running: '正在清空上下文…', ok: '已清空上下文', failed: '清空上下文失败' },
   context: { running: '正在读取上下文占用…', ok: '已获取上下文占用', failed: '获取上下文占用失败' },
   cost: { running: '正在读取费用统计…', ok: '已获取费用统计', failed: '获取费用统计失败' },
+  goal: { running: '正在处理目标命令…', ok: '已更新目标状态', failed: '目标命令失败' },
 };
 
 /** 从控制命令 inbox 条目与日志回执构建紧凑的系统事件条（不参与按轮状态行与介入统计） */

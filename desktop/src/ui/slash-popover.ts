@@ -24,6 +24,7 @@ export const SLASH_ICONS = {
   effort: '<svg viewBox="0 0 18 18" width="16" height="16" fill="none" aria-hidden="true"><path d="M9 3.2a3.3 3.3 0 0 0-3.2 2.5A2.8 2.8 0 0 0 3.5 8.4a2.9 2.9 0 0 0 1.3 2.4 2.7 2.7 0 0 0 2.5 3.8A2.2 2.2 0 0 0 9 13.7m0-10.5a3.3 3.3 0 0 1 3.2 2.5 2.8 2.8 0 0 1 2.3 2.7 2.9 2.9 0 0 1-1.3 2.4 2.7 2.7 0 0 1-2.5 3.8A2.2 2.2 0 0 1 9 13.7m0-10.5v10.5" stroke="currentColor" stroke-width="1.35" stroke-linecap="round" stroke-linejoin="round"/></svg>',
   mode: '<svg viewBox="0 0 18 18" width="16" height="16" fill="none" aria-hidden="true"><path d="m9 2.4 5.6 2.4v3.8c0 3.3-2.2 5.5-5.6 6.9-3.4-1.4-5.6-3.6-5.6-6.9V4.8L9 2.4Z" stroke="currentColor" stroke-width="1.4" stroke-linejoin="round"/></svg>',
   command: '<svg viewBox="0 0 18 18" width="16" height="16" fill="none" aria-hidden="true"><path d="m4.5 5.5 3.5 3.5-3.5 3.5M9.5 12.5h4" stroke="currentColor" stroke-width="1.45" stroke-linecap="round" stroke-linejoin="round"/></svg>',
+  goal: '<svg viewBox="0 0 18 18" width="16" height="16" fill="none" aria-hidden="true"><circle cx="9" cy="9" r="6.25" stroke="currentColor" stroke-width="1.4"/><circle cx="9" cy="9" r="3.25" stroke="currentColor" stroke-width="1.35"/><circle cx="9" cy="9" r="1.05" fill="currentColor"/></svg>',
   skill: '<svg viewBox="0 0 18 18" width="16" height="16" fill="none" aria-hidden="true"><path d="m9 2.4 1.8 4.1 4.4.5-3.3 3 1 4.4L9 12.1 5.1 14.4l1-4.4-3.3-3 4.4-.5L9 2.4Z" stroke="currentColor" stroke-width="1.35" stroke-linejoin="round"/></svg>',
   chevronRight: '<svg viewBox="0 0 12 12" width="12" height="12" fill="none" aria-hidden="true"><path d="M4.5 2.5 8 6l-3.5 3.5" stroke="currentColor" stroke-width="1.45" stroke-linecap="round" stroke-linejoin="round"/></svg>',
   chevronLeft: '<svg viewBox="0 0 12 12" width="12" height="12" fill="none" aria-hidden="true"><path d="M7.5 2.5 4 6l3.5 3.5" stroke="currentColor" stroke-width="1.45" stroke-linecap="round" stroke-linejoin="round"/></svg>',
@@ -81,6 +82,7 @@ function commandIcon(cmd: SlashCandidate & { kind: 'command' }): string {
   if (cmd.command.submenuKind === 'model') return SLASH_ICONS.model;
   if (cmd.command.submenuKind === 'effort') return SLASH_ICONS.effort;
   if (cmd.command.submenuKind === 'mode') return SLASH_ICONS.mode;
+  if (cmd.command.name === 'goal') return SLASH_ICONS.goal;
   return SLASH_ICONS.command;
 }
 

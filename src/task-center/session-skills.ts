@@ -300,6 +300,14 @@ const CLAUDE_VERIFIED_NATIVE_COMMANDS: Record<string, Omit<SlashCommandDescripto
     argumentHint: '[评审范围或重点]',
     isMaintenanceCommand: false,
   },
+  goal: {
+    label: '目标模式',
+    description: '设定持续完成目标，Claude Code 会在每轮结束自动校验直到满足条件',
+    requiresActiveSession: false,
+    blockedWhileRunning: false,
+    argumentHint: '[目标描述 | clear]',
+    isMaintenanceCommand: false,
+  },
 };
 
 const CODEX_VERIFIED_NATIVE_COMMANDS: SlashCommandDescriptor[] = [
@@ -324,6 +332,17 @@ const CODEX_VERIFIED_NATIVE_COMMANDS: SlashCommandDescriptor[] = [
     isMaintenanceCommand: false,
     probeVerified: true,
   },
+  {
+    name: 'goal',
+    label: '目标模式',
+    description: '调用 Codex 原生 Goal Mode 自主多轮推进，支持暂停、恢复与预算上限',
+    category: 'engine_native',
+    requiresActiveSession: false,
+    blockedWhileRunning: false,
+    argumentHint: '[目标描述 | pause | resume | clear]',
+    isMaintenanceCommand: false,
+    probeVerified: true,
+  },
 ];
 
 const AGY_VERIFIED_NATIVE_COMMANDS: Record<string, Omit<SlashCommandDescriptor, 'name' | 'category' | 'probeVerified'>> = {
@@ -340,6 +359,14 @@ const AGY_VERIFIED_NATIVE_COMMANDS: Record<string, Omit<SlashCommandDescriptor, 
     requiresActiveSession: true,
     blockedWhileRunning: false,
     argumentHint: '[任务描述]',
+    isMaintenanceCommand: false,
+  },
+  goal: {
+    label: '目标模式',
+    description: '启用 agy 原生目标模式，持续执行直到全部条件达成',
+    requiresActiveSession: false,
+    blockedWhileRunning: false,
+    argumentHint: '[目标描述 | clear]',
     isMaintenanceCommand: false,
   },
 };
@@ -1966,7 +1993,20 @@ export class LocalSkillCatalog {
   /** 返回指定引擎的原生实测命令 + 第一层 UI 联动子菜单命令 */
   commandsForEngine(engine: SkillEngine, scope: 'new' | 'session', sessionRuntimeCommands?: readonly RuntimeCommandInfo[]): SlashCommandDescriptor[] {
     const list: SlashCommandDescriptor[] = [...UI_SUBMENU_COMMANDS];
-    if (scope === 'new') return list;
+    if (scope === 'new') {
+      if (engine === 'codex') {
+        list.push(...CODEX_VERIFIED_NATIVE_COMMANDS.filter(cmd => !cmd.requiresActiveSession));
+      } else if (engine === 'claude-code') {
+        for (const [name, meta] of Object.entries(CLAUDE_VERIFIED_NATIVE_COMMANDS)) {
+          if (!meta.requiresActiveSession) list.push({ name, ...meta, category: 'engine_native', probeVerified: true });
+        }
+      } else {
+        for (const [name, meta] of Object.entries(AGY_VERIFIED_NATIVE_COMMANDS)) {
+          if (!meta.requiresActiveSession) list.push({ name, ...meta, category: 'engine_native', probeVerified: true });
+        }
+      }
+      return list;
+    }
 
     if (engine === 'codex') {
       list.push(...CODEX_VERIFIED_NATIVE_COMMANDS);
@@ -1981,7 +2021,7 @@ export class LocalSkillCatalog {
       }
       const hasDiscovery = discovered.size > 0;
       for (const [name, meta] of Object.entries(CLAUDE_VERIFIED_NATIVE_COMMANDS)) {
-        if (hasDiscovery && !discovered.has(name) && name !== 'compact' && name !== 'clear') continue;
+        if (hasDiscovery && !discovered.has(name) && name !== 'compact' && name !== 'clear' && name !== 'goal') continue;
         const found = discovered.get(name);
         list.push({
           name,
@@ -1999,7 +2039,7 @@ export class LocalSkillCatalog {
     const reportedMap = new Map(reported.map(cmd => [cmd.name.toLowerCase(), cmd]));
     const hasReported = reportedMap.size > 0;
     for (const [name, meta] of Object.entries(AGY_VERIFIED_NATIVE_COMMANDS)) {
-      if (hasReported && !reportedMap.has(name) && name !== 'compact') continue;
+      if (hasReported && !reportedMap.has(name) && name !== 'compact' && name !== 'goal') continue;
       const found = reportedMap.get(name);
       list.push({
         name,

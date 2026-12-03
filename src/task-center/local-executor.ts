@@ -13,11 +13,12 @@ import { listDescendantPids, processAlive, processStartedAt, type ProcessDescend
 import { stageLogPath } from './docker-executor.js';
 import { isShutdown, stagePrompt, type InterruptedAttempt, type SessionSwitch, type StageExecution, type StageExecutor, type StageResult } from './executor.js';
 import { approvalDetail, AttemptInbox, claudeApprovalLine, claudeApprovalRequest, CLAUDE_EFFORT_ID_PREFIX, CLAUDE_MODEL_ID_PREFIX, claudeEffortLine, claudeEffortResponse, claudeInitializeCommands, claudeInitializeModels, claudeInitModel, claudeInitSkillsAndCommands, claudeInterruptLine, claudeModelLine, claudeModelResponse, claudeModeLine, claudeSessionExists, claudeSessionPath, claudeSessionProcesses, claudeUserLine, checkAnswers, questionsOf, type ApprovalAnswers, type ApprovalView, type InboxEntry } from './live-input.js';
-import { agyAcpModeForPermission, agyApprovalLine, agyCancelLine, agyConfigOptionLine, AgyDriver, agyModeLine, agyPermissionRequest, agyPromptLine, agyTranscriptLastStep, agyTranscriptPath, createAgyReplayParser, parseAgyTranscriptContextUsage, parseAgyTranscriptRounds, parseAgyTranscriptTurnMetrics, settleAgyIdleWakeupRound, type AgyTranscriptTurnMetrics } from './agy-live.js';
-import { codexBusy, codexCompact, CodexDriver, codexApprovalLine, codexEndedRequests, isCodexRolloutFile, readCodexPrompt, codexHandshake, codexInterrupt, codexSendText, codexServerRequest, codexSessionFiles, codexStartReview, codexTurnSettings, readCodexState, saveCodexPrompt, type CodexSkillInput } from './codex-live.js';
+import { agyAcpModeForPermission, agyApprovalLine, agyCancelLine, agyConfigOptionLine, AgyDriver, agyModeLine, agyPermissionRequest, agyPromptLine, AGY_GOAL_CANCEL_PROMPT, agyTranscriptLastStep, agyTranscriptPath, createAgyReplayParser, parseAgyGoalPrompt, parseAgyTranscriptContextUsage, parseAgyTranscriptRounds, parseAgyTranscriptTurnMetrics, settleAgyIdleWakeupRound, type AgyTranscriptTurnMetrics } from './agy-live.js';
+import { codexBusy, codexClearGoal, codexCompact, CodexDriver, codexApprovalLine, codexEndedRequests, codexPauseGoal, codexResumeGoal, codexSetGoal, isCodexRolloutFile, readCodexPrompt, codexHandshake, codexInterrupt, codexSendText, codexServerRequest, codexSessionFiles, codexStartReview, codexTurnSettings, readCodexState, saveCodexPrompt, type CodexSkillInput, type CodexWakeupGoalAction } from './codex-live.js';
 import { readCodexBinaryVersion, resolveCodexBinary, resolveCodexCommand } from './codex-bin.js';
 import {
   DEFAULT_AUTO_RETIRE_OUTDATED_CODEX,
+  DEFAULT_GOAL_LONG_RUN_REMIND_MINUTES,
   DEFAULT_MAX_IDLE_HOT_PROCESSES,
   DEFAULT_PROCESS_IDLE_TIMEOUT_MS,
   processPrefsPath,
@@ -26,7 +27,7 @@ import {
   type ProcessPolicySettings,
 } from './local-processes.js';
 import { createCodexReplayParser, parseCodexRolloutContextUsage, parseCodexRolloutRounds, type CodexReplayParser } from './codex-session.js';
-import { buildSessionSystemEventsState, createClaudeReplayParser, inputAttachments, inputSkills, mergeSessionContextUsage, parseClaudeProjectContextUsage, parseClaudeProjectRounds, selectSingleRequestMetric, SESSION_STATUS_PROMPT, syncRoundInputDelivery, type IncrementalReplayParser, type SessionContextUsage, type SessionInput, type SessionRound, type SessionRoundHandoff, type SessionState, type SessionSystemEvent, type SingleRequestMetric } from './session.js';
+import { buildSessionSystemEventsState, cloneSessionGoalState, CODEX_THREAD_STATUS_PROMPT, createClaudeReplayParser, goalCapabilitiesForEngine, inputAttachments, inputSkills, mergeSessionContextUsage, parseClaudeProjectContextUsage, parseClaudeProjectRounds, selectSingleRequestMetric, SESSION_STATUS_PROMPT, syncRoundInputDelivery, type IncrementalReplayParser, type SessionContextUsage, type SessionGoalState, type SessionInput, type SessionRound, type SessionRoundHandoff, type SessionState, type SessionSystemEvent, type SingleRequestMetric } from './session.js';
 import { coerceStoredPermissionMode, defaultPermissionModeForEngine, normalizePermissionMode, type AgyPermissionMode, type CockpitPermissionMode } from './permission.js';
 import { classifyRuntimeAlert, codexConfigFingerprint, codexConfigWatchFiles, isSessionModelEngine, normalizeRequestedEffort, normalizeRequestedModel, validateSessionEffort, validateSessionModel, type LocalModelCatalog, type SessionModelEngine, type SessionModelOption } from './session-model.js';
 import type { EngineAccountRegistry } from './engine-account-registry.js';
@@ -76,7 +77,7 @@ export type LocalParkReason = 'idle' | 'account_changed' | 'manual' | 'lru' | 'v
 interface PendingWakeupPayload {
   rotationAccountId?: string;
   automatic?: boolean;
-  kind: 'prompt' | 'command';
+  kind: 'prompt' | 'command' | 'goal';
   actor: string;
   at: string;
   label: string;
@@ -89,6 +90,22 @@ interface PendingWakeupPayload {
   commandName?: string;
   commandArgs?: string;
   isMaintenanceCommand?: boolean;
+  goalAction?: CodexWakeupGoalAction;
+}
+
+interface PendingGoalActionFile {
+  action: 'clear';
+  actor: string;
+  requestedAt: string;
+}
+
+export interface LocalGoalActionResult {
+  ok: boolean;
+  pending?: boolean;
+  requiresConfirmation?: boolean;
+  message?: string;
+  seq?: number;
+  goal?: SessionGoalState;
 }
 
 interface RetireRequestPayload {
@@ -187,6 +204,12 @@ interface LocalRecord {
   switchedAt?: string;
   /** 这次尝试由本会话交接开始；nativeAttempt 为接回的是哪次尝试的原生会话（2A） */
   switchedFrom?: SessionRoundHandoff & { requestId: string; nativeAttempt?: number };
+  /** 本次尝试持久化记录的原生目标模式状态（供休眠恢复、长时提醒与限流暂停保留） */
+  goal?: SessionGoalState;
+  /** 本次尝试明确解除了继承自前次尝试的目标 */
+  goalCleared?: boolean;
+  /** Codex 在途目标控制 RPC 的 inbox 序号（在 codexState.goalSettledSeq 追平前优先展示乐观状态，避免旧状态回弹） */
+  goalPendingSeq?: number;
 }
 export interface LocalExecutorOptions {
   dataDir: string;
@@ -204,6 +227,8 @@ export interface LocalExecutorOptions {
   maxIdleHotProcesses?: number;
   /** 检测到本机 Codex 升级后是否自动回收旧版常驻进程；缺省 true */
   autoRetireOutdatedCodex?: boolean;
+  /** 目标模式长时运行软提醒阈值（分钟，0 关闭）；缺省 60 */
+  goalLongRunRemindMinutes?: number;
   /** 后台进程治理巡检间隔（毫秒，Codex 版本漂移与 LRU 兜底）；缺省 60_000 */
   processGovernanceIntervalMs?: number;
   /** 存在活跃常驻 Codex 进程时的轻量配置/模型目录 stat 巡检间隔（毫秒，零子进程、零钥匙串）；缺省 3_000，0 关闭 */
@@ -358,6 +383,8 @@ interface AttemptReplayCache {
   snapshotKeys?: Array<string | undefined>;
   pendingInputs?: SessionInput[];
   contextUsage?: SessionContextUsage;
+  goal?: SessionGoalState;
+  goalCleared?: boolean;
   headSample: string;
   boundarySample: string;
   parser?: IncrementalReplayParser;
@@ -390,6 +417,7 @@ interface LocalCockpitSession {
   systemEvents?: SessionSystemEvent[];
   pendingInputs: SessionInput[];
   contextUsage?: SessionContextUsage;
+  goal?: SessionGoalState;
   handoffReady: { available: boolean; round?: number; reason?: string };
   sessionId?: string;
   worktree?: string;
@@ -795,6 +823,7 @@ export class LocalStageExecutor implements StageExecutor {
       idleTimeoutMs: this.options.idleTimeoutMs ?? DEFAULT_PROCESS_IDLE_TIMEOUT_MS,
       maxIdleHotProcesses: this.options.maxIdleHotProcesses ?? DEFAULT_MAX_IDLE_HOT_PROCESSES,
       autoRetireOutdatedCodex: this.options.autoRetireOutdatedCodex ?? DEFAULT_AUTO_RETIRE_OUTDATED_CODEX,
+      goalLongRunRemindMinutes: this.options.goalLongRunRemindMinutes ?? DEFAULT_GOAL_LONG_RUN_REMIND_MINUTES,
     };
   }
 
@@ -1120,6 +1149,7 @@ export class LocalStageExecutor implements StageExecutor {
     if (record.parkedAt) return '会话已休眠';
     if (existsSync(join(dir, 'switch-request.json'))) return '正在等待本会话交接';
     if (existsSync(join(dir, 'handoff-request.json'))) return '正在交出到外部终端';
+    if (view.goal && (view.goal.status === 'active' || view.goal.status === 'cancelling')) return '目标模式执行中';
     if (view.approvals.some(approval => approval.status === 'pending')) return '有工具调用等待审批';
     if (view.pendingInputs.length > 0) return '有待送达的用户消息';
     if (view.systemEvents?.some(event => event.status === 'running')) return '原生维护命令执行中';
@@ -1437,13 +1467,32 @@ export class LocalStageExecutor implements StageExecutor {
     };
   }
 
-  private replayTailWithTrailing(parser: IncrementalReplayParser, trailing: string, entries: InboxEntry[], acked: number): { rounds: SessionRound[]; contextUsage?: SessionContextUsage } {
-    if (!trailing.trim()) return { rounds: parser.tailRounds(entries, acked), ...(parser.contextUsage ? { contextUsage: parser.contextUsage } : {}) };
+  private replayTailWithTrailing(
+    parser: IncrementalReplayParser,
+    trailing: string,
+    entries: InboxEntry[],
+    acked: number,
+  ): { rounds: SessionRound[]; contextUsage?: SessionContextUsage; goal?: SessionGoalState; goalCleared?: boolean } {
+    if (!trailing.trim()) {
+      return {
+        rounds: parser.tailRounds(entries, acked),
+        ...(parser.contextUsage ? { contextUsage: parser.contextUsage } : {}),
+        ...(parser.goalState ? { goal: parser.goalState } : {}),
+        ...(parser.goalCleared ? { goalCleared: true } : {}),
+      };
+    }
     const preview = parser.clone();
     preview.feedLines([trailing], entries, acked);
     const extraStable = syncRoundInputDelivery(preview.stableRounds.slice(parser.stableRounds.length), entries, acked);
     const usage = preview.contextUsage ?? parser.contextUsage;
-    return { rounds: [...extraStable, ...preview.tailRounds(entries, acked)], ...(usage ? { contextUsage: usage } : {}) };
+    const goal = preview.goalCleared ? undefined : (preview.goalState ?? parser.goalState);
+    const goalCleared = Boolean(preview.goalCleared || (!goal && parser.goalCleared));
+    return {
+      rounds: [...extraStable, ...preview.tailRounds(entries, acked)],
+      ...(usage ? { contextUsage: usage } : {}),
+      ...(goal ? { goal } : {}),
+      ...(goalCleared ? { goalCleared: true } : {}),
+    };
   }
 
   private inputEntries(entries: InboxEntry[]): InboxEntry[] {
@@ -1483,11 +1532,15 @@ export class LocalStageExecutor implements StageExecutor {
     trailing: string,
     entries: InboxEntry[],
     acked: number,
-  ): { rounds: SessionRound[]; snapshotKeys: Array<string | undefined>; pendingInputs: SessionInput[]; contextUsage?: SessionContextUsage } {
-    if (!trailing.trim()) return parser.snapshot(entries, acked);
+  ): { rounds: SessionRound[]; snapshotKeys: Array<string | undefined>; pendingInputs: SessionInput[]; contextUsage?: SessionContextUsage; goal?: SessionGoalState; goalCleared?: boolean } {
+    if (!trailing.trim()) {
+      const snap = parser.snapshot(entries, acked);
+      return { ...snap, ...(parser.goalCleared ? { goalCleared: true } : {}) };
+    }
     const preview = parser.clone();
     preview.feedLines([trailing], entries, acked);
-    return preview.snapshot(entries, acked);
+    const snap = preview.snapshot(entries, acked);
+    return { ...snap, ...(preview.goalCleared ? { goalCleared: true } : {}) };
   }
 
   private replayAttempt(
@@ -1498,7 +1551,7 @@ export class LocalStageExecutor implements StageExecutor {
     codexRolloutPath?: string,
     /** 这次尝试的进程已退出（见 maybeReconcileCodexRollout） */
     ended = false,
-  ): { rounds: SessionRound[]; snapshotKeys?: Array<string | undefined>; pendingInputs: SessionInput[]; contextUsage?: SessionContextUsage; hasOpenWakeup?: boolean } {
+  ): { rounds: SessionRound[]; snapshotKeys?: Array<string | undefined>; pendingInputs: SessionInput[]; contextUsage?: SessionContextUsage; goal?: SessionGoalState; goalCleared?: boolean; hasOpenWakeup?: boolean } {
     const engine = item.record.engine;
     const path = stageLogPath(this.options.dataDir, stage.id, item.attempt);
     const key = item.dir;
@@ -1538,6 +1591,8 @@ export class LocalStageExecutor implements StageExecutor {
           snapshotKeys: snap.snapshotKeys,
           pendingInputs: snap.pendingInputs,
           ...(snap.contextUsage ? { contextUsage: snap.contextUsage } : {}),
+          ...(snap.goal ? { goal: snap.goal } : {}),
+          ...(snap.goalCleared ? { goalCleared: true } : {}),
           headSample: samples.head, boundarySample: samples.boundary,
           codexParser, seenEntries: entries.map(entry => ({ ...entry })),
         };
@@ -1561,6 +1616,8 @@ export class LocalStageExecutor implements StageExecutor {
         stableRounds: [...syncRoundInputDelivery(parser.stableRounds, entries, acked)],
         tailRounds: tail.rounds,
         ...(tail.contextUsage ? { contextUsage: tail.contextUsage } : {}),
+        ...(tail.goal ? { goal: tail.goal } : {}),
+        ...(tail.goalCleared ? { goalCleared: true } : {}),
         headSample: samples.head, boundarySample: samples.boundary,
         parser, seenEntries: entries.map(entry => ({ ...entry })),
       };
@@ -1589,6 +1646,8 @@ export class LocalStageExecutor implements StageExecutor {
         cache.snapshotKeys = snap.snapshotKeys;
         cache.pendingInputs = snap.pendingInputs;
         cache.contextUsage = snap.contextUsage;
+        cache.goal = snap.goal;
+        cache.goalCleared = snap.goalCleared;
         cache.size = size;
         cache.headSample = samples.head;
         cache.boundarySample = samples.boundary;
@@ -1614,6 +1673,8 @@ export class LocalStageExecutor implements StageExecutor {
         cache.tailOffset = cache.parser.stableOffset;
         cache.tailRounds = tail.rounds;
         cache.contextUsage = tail.contextUsage;
+        cache.goal = tail.goal;
+        cache.goalCleared = tail.goalCleared;
         cache.size = size;
         cache.headSample = samples.head;
         cache.boundarySample = samples.boundary;
@@ -1627,6 +1688,8 @@ export class LocalStageExecutor implements StageExecutor {
         cache.snapshotKeys = snap.snapshotKeys;
         cache.pendingInputs = snap.pendingInputs;
         cache.contextUsage = snap.contextUsage;
+        cache.goal = snap.goal;
+        cache.goalCleared = cache.codexParser.goalCleared;
         cache.seenEntries = entries.map(entry => ({ ...entry }));
       } else {
         cache.stableRounds = [...syncRoundInputDelivery(cache.stableRounds, entries, acked)];
@@ -1647,6 +1710,8 @@ export class LocalStageExecutor implements StageExecutor {
       ...(cache.snapshotKeys ? { snapshotKeys: cache.snapshotKeys } : {}),
       pendingInputs,
       ...(cache.contextUsage ? { contextUsage: cache.contextUsage } : {}),
+      ...(cache.goal ? { goal: cloneSessionGoalState(cache.goal) } : {}),
+      ...(cache.goalCleared ? { goalCleared: true } : {}),
       ...(hasOpenWakeup ? { hasOpenWakeup: true } : {}),
     };
   }
@@ -1987,6 +2052,24 @@ export class LocalStageExecutor implements StageExecutor {
     const cliVersion = agent.engine === 'codex'
       ? codexBinaryInfo?.version
       : this.options.modelCatalog?.engineStatus(agent.engine as 'claude-code' | 'codex' | 'agy')?.version;
+    const initialGoalMode = !resuming && !switching && workItem.goalMode?.enabled ? workItem.goalMode : undefined;
+    const initialGoalObjective = initialGoalMode ? (initialGoalMode.objective?.trim() || workItem.goal).trim() : undefined;
+    const nowIso = new Date().toISOString();
+    const initialRecordGoal: SessionGoalState | undefined = initialGoalMode && initialGoalObjective
+      ? {
+          objective: initialGoalObjective,
+          status: 'active',
+          ...(agent.engine === 'codex' && initialGoalMode.tokenBudget !== undefined ? { tokenBudget: initialGoalMode.tokenBudget } : {}),
+          startedAt: nowIso,
+          updatedAt: nowIso,
+          source: 'user',
+          capabilities: goalCapabilitiesForEngine(agent.engine),
+        }
+      : resuming && !switching && previous?.goal && !previous.goalCleared
+        ? (pendingWakeup?.goalAction?.kind === 'clear' || pendingWakeup?.commandName === 'goal-cancel'
+            ? { ...cloneSessionGoalState(previous.goal)!, status: 'cancelling', pendingAction: 'clear', updatedAt: nowIso }
+            : cloneSessionGoalState(previous.goal))
+        : undefined;
     const record: LocalRecord = {
       engine: agent.engine,
       ...(sessionId ? { sessionId } : {}),
@@ -2013,7 +2096,7 @@ export class LocalStageExecutor implements StageExecutor {
       ...(carriedWorkspace?.archiveUnmergedCommits !== undefined ? { archiveUnmergedCommits: carriedWorkspace.archiveUnmergedCommits } : {}),
       ...(hookError ? { hookError } : {}),
       permissionMode, requestedModel, requestedEffort, ...(codexStatusInThread ? { statusInThread: true } : {}),
-      startedAt: new Date().toISOString(), controlDir: dir, agentId: agent.id, ...(effectiveResumedFrom !== undefined ? { resumedFrom: effectiveResumedFrom } : {}),
+      startedAt: nowIso, controlDir: dir, agentId: agent.id, ...(effectiveResumedFrom !== undefined ? { resumedFrom: effectiveResumedFrom } : {}),
       ...(switching ? { switchedFrom: { requestId: switchRequest!.requestId, toAgentId: agent.id, fromAttempt: effectiveResumedFrom!, at: switchRequest!.requestedAt,
         ...(switchRequest!.fromAgentId ? { fromAgentId: switchRequest!.fromAgentId } : {}), ...(switchRequest!.note ? { note: switchRequest!.note } : {}),
         ...(native ? { resumedNative: true, nativeAttempt: native.attempt } : {}), ...(freshContext ? { fresh: true } : {}) } } : {}),
@@ -2033,6 +2116,7 @@ export class LocalStageExecutor implements StageExecutor {
       ...(isolatedAgyEnv || accountIsolated ? { credentialIsolated: true } : {}),
       ...(cliBinaryPath ? { cliBinaryPath } : {}),
       ...(cliVersion ? { cliVersion } : {}),
+      ...(initialRecordGoal ? { goal: initialRecordGoal } : {}),
     };
     writeJson(join(dir, 'local.json'), record);
     let stdout: number | undefined;
@@ -2048,7 +2132,14 @@ export class LocalStageExecutor implements StageExecutor {
         : {};
       const shown = { ...(delivered.length ? { attachments: delivered.map(publicAttachment) } : {}), ...shownSkills };
       const switchStage = switching ? { ...stage, resumedFrom: effectiveResumedFrom } : stage;
-      const prompt = `${withAttachmentNote(switching ? await this.switchBriefing(switchStage, workItem, switchRequest!, native?.attempt, previous!) : stagePrompt(workItem, stage, agent, execution.approvals, execution.briefing), delivered)}${codexStatusInThread ? '' : `\n\n${SESSION_STATUS_PROMPT}`}`;
+      const basePrompt = `${withAttachmentNote(switching ? await this.switchBriefing(switchStage, workItem, switchRequest!, native?.attempt, previous!) : stagePrompt(workItem, stage, agent, execution.approvals, execution.briefing), delivered)}${codexStatusInThread ? '' : `\n\n${SESSION_STATUS_PROMPT}`}`;
+      // Claude Code / agy 新建目标会话必须以行首 `/goal <目标>` 启动且不拼接破坏停止钩子的状态行后缀
+      const goalWirePrompt = initialGoalMode && initialGoalObjective
+        ? withAttachmentNote(`/goal ${initialGoalObjective}`, delivered)
+        : undefined;
+      const prompt = (agent.engine === 'claude-code' || agent.engine === 'agy') && goalWirePrompt
+        ? goalWirePrompt
+        : basePrompt;
       /** 会话页上这条输入显示的文字：交接时是你写的交接要求 */
       const promptLabel = switching ? switchRequest!.note?.trim() || SWITCH_DEFAULT_LABEL : workItem.goal;
       /** 交接时总要发一条交接说明；普通续接不发提示词 */
@@ -2070,9 +2161,22 @@ export class LocalStageExecutor implements StageExecutor {
         });
       }
       if (agent.engine === 'codex') {
-        if (sendsPrompt) saveCodexPrompt(dir, prompt, promptLabel, delivered, initialSkills);
-        else if (resuming && !switching && pendingWakeup && pendingWakeup.kind === 'prompt') {
+        if (sendsPrompt) {
+          if (initialGoalMode && initialGoalObjective) {
+            const hasRichInput = delivered.length > 0 || initialSkills.length > 0;
+            saveCodexPrompt(dir, basePrompt, promptLabel, delivered, initialSkills, 'admin', undefined, {
+              kind: 'set',
+              objective: initialGoalObjective,
+              ...(initialGoalMode.tokenBudget !== undefined ? { tokenBudget: initialGoalMode.tokenBudget } : {}),
+              ...(hasRichInput ? { withInitialPrompt: true } : {}),
+            });
+          } else {
+            saveCodexPrompt(dir, basePrompt, promptLabel, delivered, initialSkills);
+          }
+        } else if (resuming && !switching && pendingWakeup && pendingWakeup.kind === 'prompt') {
           saveCodexPrompt(dir, pendingWakeup.promptText, pendingWakeup.label, pendingWakeup.attachments ?? [], pendingWakeup.codexSkills ?? [], pendingWakeup.actor);
+        } else if (resuming && !switching && pendingWakeup && pendingWakeup.kind === 'goal' && pendingWakeup.goalAction) {
+          saveCodexPrompt(dir, pendingWakeup.promptText, pendingWakeup.label, [], [], pendingWakeup.actor, undefined, pendingWakeup.goalAction);
         } else if (resuming && !switching && pendingWakeup && pendingWakeup.kind === 'command'
           && (pendingWakeup.commandName === 'compact' || pendingWakeup.commandName === 'review')) {
           saveCodexPrompt(
@@ -2088,7 +2192,7 @@ export class LocalStageExecutor implements StageExecutor {
         const codexStart = codexTurnSettings(permissionMode);
         codexHandshake(inbox, { cwd: execCwd, sandbox: codexStart.sandbox, approvalPolicy: codexStart.approvalPolicy,
           ...(requestedModel !== 'default' ? { model: requestedModel } : {}),
-          ...(previousSessionId ? { resume: previousSessionId } : codexStatusInThread ? { developerInstructions: SESSION_STATUS_PROMPT } : {}) });
+          ...(previousSessionId ? { resume: previousSessionId } : codexStatusInThread ? { developerInstructions: CODEX_THREAD_STATUS_PROMPT } : {}) });
       }
       const agyDriver = agent.engine === 'agy' ? new AgyDriver(inbox, dir, { cwd: execCwd, permissionMode: permissionMode as AgyPermissionMode,
         ...(requestedModel !== 'default' ? { requestedModel } : {}),
@@ -2108,7 +2212,7 @@ export class LocalStageExecutor implements StageExecutor {
           wakeupPromptText: pendingWakeup.promptText,
           wakeupPromptLabel: pendingWakeup.label,
           wakeupPromptActor: pendingWakeup.actor,
-          wakeupPromptKind: pendingWakeup.kind,
+          wakeupPromptKind: pendingWakeup.kind === 'command' ? 'command' : 'prompt',
           ...(pendingWakeup.commandName ? { wakeupPromptCommandName: pendingWakeup.commandName } : {}),
           ...(pendingWakeup.attachments?.length ? { wakeupPromptAttachments: pendingWakeup.attachments } : {}),
           ...(pendingWakeup.skills?.length ? { wakeupPromptSkills: pendingWakeup.skills } : {}),
@@ -2440,6 +2544,7 @@ export class LocalStageExecutor implements StageExecutor {
       model: () => this.record(stage)?.requestedModel,
       effort: () => this.record(stage)?.requestedEffort,
       onSkillsChanged: () => { void this.options.skillCatalog?.refresh(['codex'], record.worktree).catch(() => {}); },
+      syncGoalOnResume: true,
     }) : undefined;
     let syncedClaudeCatalogKey = '';
     let syncedAgyCatalogKey = '';
@@ -2448,10 +2553,29 @@ export class LocalStageExecutor implements StageExecutor {
     /** 交接因 worktree 状态暂缓时，上次核对 worktree 的时刻（限频，见 SWITCH_WORKTREE_RECHECK_MS） */
     let switchWorktreeCheckedAt = 0;
     let lastWakeupCheckedTranscript: string | undefined;
+    let lastLongRunCheckedAt = 0;
     const handleAccountFailure = (engine: SessionModelEngine, errText: string, isFreshLine = true) => {
       if (!isFreshLine || !record.accountId || !this.options.accountPool || !this.options.engineAccounts) return;
       const outcome = this.options.accountPool.recordRuntimeFailure(engine, record.accountId, errText);
       if (outcome.transitioned !== 'cooling') return;
+      // 目标模式执行期间遇到限额/冷却：保守暂停并提示，绝不跨账号自动轮换（GM-02）
+      const activeView = this.session(stage);
+      if (activeView.goal?.status === 'active') {
+        const latest = this.record(stage) ?? record;
+        if (engine === 'codex' && !inbox.closed()) {
+          try { codexPauseGoal(inbox, this.dir(stage), 'core'); } catch { /* best-effort stop further autonomous turns */ }
+        }
+        const pausedGoal: SessionGoalState = {
+          ...activeView.goal,
+          status: 'usageLimited',
+          statusDetail: `${outcome.summary ?? '触发限额'}（目标模式已保守暂停，未自动跨号轮换）`,
+          updatedAt: new Date().toISOString(),
+        };
+        writeJson(join(this.dir(stage), 'local.json'), { ...latest, goal: pausedGoal, goalCleared: false });
+        this.sessionCache.delete(stage.id);
+        this.notifySessionChange(stage.id);
+        return;
+      }
       const eng = this.options.engineAccounts.getEngine(engine);
       if (!eng.rotationEnabled || record.accountPinned || this.record(stage)?.rotationNotice) return;
       if (record.replayedRotation && !inbox.entries().some(entry => !entry.kind && entry.text && entry.seq <= inbox.acked())) return;
@@ -2687,9 +2811,15 @@ export class LocalStageExecutor implements StageExecutor {
         if (codexDriver) {
           const state = readCodexState(this.dir(stage));
           const latest = this.record(stage);
+          const pendingGoalSettled = !latest?.goalPendingSeq || (state.goalSettledSeq ?? 0) >= latest.goalPendingSeq;
+          const goalChanged = latest && pendingGoalSettled
+            && (JSON.stringify(latest.goal ?? null) !== JSON.stringify(state.goal ?? null)
+              || Boolean(latest.goalCleared) !== (!state.goal && Boolean(state.goalSettledSeq))
+              || latest.goalPendingSeq !== undefined);
           if (latest && ((state.threadId && latest.sessionId !== state.threadId)
             || (state.model && (latest.runtimeModel !== state.model || latest.runtimeModelSource !== 'codex'))
-            || latest.runtimeEffort !== state.effort)) {
+            || latest.runtimeEffort !== state.effort
+            || goalChanged)) {
             const next: LocalRecord = {
               ...latest,
               ...(state.threadId ? { sessionId: state.threadId } : {}),
@@ -2697,6 +2827,25 @@ export class LocalStageExecutor implements StageExecutor {
             };
             if (state.effort) next.runtimeEffort = state.effort;
             else delete next.runtimeEffort;
+            if (pendingGoalSettled) {
+              delete next.goalPendingSeq;
+              if (state.goal) {
+                const syncedGoal = cloneSessionGoalState(state.goal)!;
+                if (
+                  latest.goal?.status === 'usageLimited'
+                  && (syncedGoal.status === 'paused' || syncedGoal.status === 'active')
+                  && latest.goal.objective === syncedGoal.objective
+                ) {
+                  syncedGoal.status = 'usageLimited';
+                  if (latest.goal.statusDetail) syncedGoal.statusDetail = latest.goal.statusDetail;
+                }
+                next.goal = syncedGoal;
+                delete next.goalCleared;
+              } else if (state.goalSettledSeq) {
+                delete next.goal;
+                next.goalCleared = true;
+              }
+            }
             writeJson(join(this.dir(stage), 'local.json'), next);
           }
         }
@@ -2794,6 +2943,66 @@ export class LocalStageExecutor implements StageExecutor {
             inboxChanged = true;
           }
           if (inboxChanged) this.notifySessionChange(stage.id);
+        }
+        // Claude / agy 待落定的温柔解除动作：等当前轮完全落定后自动送出 /goal clear 或 agy 取消标记指令
+        const pendingGoalPath = join(this.dir(stage), 'pending-goal-action.json');
+        const pendingGoalAction = initialReplayDone && !inbox.closed()
+          ? readJson<PendingGoalActionFile>(pendingGoalPath)
+          : undefined;
+        if (pendingGoalAction?.action === 'clear') {
+          const curView = this.session(stage);
+          const curRecord = this.record(stage) ?? record;
+          const idleForGoal = curView.state !== 'running'
+            && !curView.pendingInputs.length
+            && !curView.approvals.some(approval => approval.status === 'pending');
+          if (idleForGoal) {
+            try { unlinkSync(pendingGoalPath); } catch { /* already consumed */ }
+            if (curRecord.engine === 'claude-code') {
+              inbox.send(claudeUserLine('/goal clear'), {
+                actor: pendingGoalAction.actor,
+                kind: 'command',
+                commandName: 'goal',
+                text: '/goal clear',
+              });
+              this.sessionCache.delete(stage.id);
+              this.notifySessionChange(stage.id);
+            } else if (curRecord.engine === 'agy') {
+              const agySid = curRecord.sessionId ?? this.agyState(this.dir(stage))?.sessionId;
+              if (agySid) {
+                inbox.send(nextSeq => agyPromptLine(nextSeq, agySid, AGY_GOAL_CANCEL_PROMPT), {
+                  actor: pendingGoalAction.actor,
+                  kind: 'command',
+                  commandName: 'goal-cancel',
+                  method: 'session/prompt',
+                  text: AGY_GOAL_CANCEL_PROMPT,
+                });
+                this.sessionCache.delete(stage.id);
+                this.notifySessionChange(stage.id);
+              }
+            }
+          }
+        }
+        // Claude / agy 长时运行温和提醒（单次提醒不中断，0 分钟表示关闭）
+        if (initialReplayDone && (record.engine === 'claude-code' || record.engine === 'agy') && Date.now() - lastLongRunCheckedAt >= 5_000) {
+          lastLongRunCheckedAt = Date.now();
+          const remindMins = this.processSettings().goalLongRunRemindMinutes;
+          if (remindMins > 0) {
+            const curView = this.session(stage);
+            if (curView.goal?.status === 'active' && !curView.goal.longRunRemindedAt) {
+              const startedMs = Date.parse(curView.goal.startedAt);
+              if (Number.isFinite(startedMs) && Date.now() - startedMs >= remindMins * 60_000) {
+                const latest = this.record(stage) ?? record;
+                const remindedAt = new Date().toISOString();
+                writeJson(join(this.dir(stage), 'local.json'), {
+                  ...latest,
+                  goal: { ...curView.goal, longRunRemindedAt: remindedAt },
+                  goalCleared: false,
+                });
+                this.sessionCache.delete(stage.id);
+                this.notifySessionChange(stage.id);
+              }
+            }
+          }
         }
         const handoffRequest = readJson<{ mode: LocalEscapeMode; actor: string }>(join(this.dir(stage), 'handoff-request.json'));
         if (handoffRequest && !this.record(stage)?.handedOffAt) {
@@ -3326,9 +3535,13 @@ export class LocalStageExecutor implements StageExecutor {
     const orderedSystemEvents: SessionSystemEvent[] = [];
     let pendingInputs: SessionInput[] = [];
     let contextUsage: SessionContextUsage | undefined;
+    let goalState: SessionGoalState | undefined;
+    let latestReplayGoalCleared = false;
     let currentRolloutPath: string | undefined;
     let latestAttemptEntries: InboxEntry[] | undefined;
     for (const item of chain) {
+      if (item.record.goalCleared) goalState = undefined;
+      else if (item.record.goal) goalState = cloneSessionGoalState(item.record.goal);
       const attemptInbox = new AttemptInbox(item.dir);
       const attemptAcked = attemptInbox.acked();
       const attemptOffsets = attemptInbox.promptOffsets();
@@ -3345,6 +3558,17 @@ export class LocalStageExecutor implements StageExecutor {
       const attemptEnded = item.attempt < stage.attempts || isParkedCurrent || stage.status === 'needs_attention' || stage.status === 'failed' || stage.status === 'completed';
       const replay = this.replayAttempt(item, stage, attemptEntries, attemptAcked, rolloutPath, attemptEnded);
       contextUsage = mergeSessionContextUsage(contextUsage, replay.contextUsage);
+      if (replay.goalCleared) {
+        goalState = undefined;
+        if (item === latestChainItem) latestReplayGoalCleared = true;
+      } else if (replay.goal) {
+        const prevReminded = goalState && goalState.objective === replay.goal.objective ? goalState.longRunRemindedAt : undefined;
+        const prevUsageLimited = item.record.goal?.status === 'usageLimited' && item.record.goal.objective === replay.goal.objective && replay.goal.status === 'active'
+          ? item.record.goal : undefined;
+        goalState = cloneSessionGoalState(prevUsageLimited ?? replay.goal);
+        if (goalState && prevReminded && !goalState.longRunRemindedAt) goalState.longRunRemindedAt = prevReminded;
+        if (item === latestChainItem) latestReplayGoalCleared = false;
+      }
       const roundBase = orderedRounds.length;
       const saved = this.ledger(item.dir)?.rounds;
       const savedByKey = new Map<string, { index: number; snapshot: NonNullable<typeof saved>[number] }>();
@@ -3590,14 +3814,34 @@ export class LocalStageExecutor implements StageExecutor {
       }
     } else if (pendingWakeup) {
       if (pendingWakeup.kind === 'command' && pendingWakeup.isMaintenanceCommand) {
+        const cmd = pendingWakeup.commandName ?? 'command';
+        const summary = cmd === 'goal' || cmd === 'goal-cancel'
+          ? '正在唤醒会话并解除目标…'
+          : cmd === 'clear'
+            ? '正在唤醒会话并清空上下文…'
+            : cmd === 'context'
+              ? '正在唤醒会话并读取上下文占用…'
+              : cmd === 'cost'
+                ? '正在唤醒会话并读取费用统计…'
+                : '正在唤醒会话并压缩上下文…';
         orderedSystemEvents.push({
           id: `a${stage.attempts}-wakeup-cmd`,
           seq: 0,
           at: pendingWakeup.at,
           afterRound: rounds.length,
-          command: pendingWakeup.commandName ?? 'command',
+          command: cmd,
           status: 'running',
-          summary: '正在唤醒会话并压缩上下文…',
+          summary,
+        });
+      } else if (pendingWakeup.kind === 'goal' && (pendingWakeup.goalAction?.kind === 'clear' || pendingWakeup.goalAction?.kind === 'resume')) {
+        orderedSystemEvents.push({
+          id: `a${stage.attempts}-wakeup-goal`,
+          seq: 0,
+          at: pendingWakeup.at,
+          afterRound: rounds.length,
+          command: 'goal',
+          status: 'running',
+          summary: pendingWakeup.goalAction.kind === 'clear' ? '正在唤醒会话并解除目标…' : '正在唤醒会话并恢复目标…',
         });
       } else if (!pendingInputs.length) {
         pendingInputs = [{
@@ -3610,9 +3854,14 @@ export class LocalStageExecutor implements StageExecutor {
         }];
       }
     } else if (stage.status !== 'completed' && record?.engine === 'codex' && record.resumedFrom !== undefined && !pendingInputs.length
-      && !currentEntries.some(entry => entry.kind === 'prompt' || entry.method === 'thread/compact/start' || entry.method === 'review/start')) {
+      && !currentEntries.some(entry =>
+        entry.kind === 'prompt'
+        || entry.method === 'thread/compact/start'
+        || entry.method === 'review/start'
+        || entry.method === 'thread/goal/set'
+        || entry.method === 'thread/goal/clear')) {
       // 接回来的 Codex（休眠唤醒或交接）：第一条输入要等 thread/resume 成功后才发，先存在 prompt.json；
-      // 还没发出时显示为未送达（维护命令如 /compact 显示系统事件），接回失败时用户仍看得到这条消息，可以重发
+      // 还没发出时显示为未送达（维护命令如 /compact 与目标控制 clear/resume 显示系统事件），接回失败时用户仍看得到这条消息，可以重发
       const prompt = readCodexPrompt(record.controlDir);
       if (prompt?.command?.name === 'compact') {
         const running = stage.status === 'claimed' || stage.status === 'ready';
@@ -3624,6 +3873,19 @@ export class LocalStageExecutor implements StageExecutor {
           command: 'compact',
           status: running ? 'running' : 'failed',
           summary: running ? '正在唤醒会话并压缩上下文…' : '唤醒压缩上下文未完成',
+        });
+      } else if (prompt?.goalAction?.kind === 'clear' || prompt?.goalAction?.kind === 'resume') {
+        const running = stage.status === 'claimed' || stage.status === 'ready';
+        orderedSystemEvents.push({
+          id: `a${stage.attempts}-wakeup-goal`,
+          seq: 0,
+          at: record.startedAt,
+          afterRound: rounds.length,
+          command: 'goal',
+          status: running ? 'running' : 'failed',
+          summary: prompt.goalAction.kind === 'clear'
+            ? (running ? '正在唤醒会话并解除目标…' : '唤醒解除目标未完成')
+            : (running ? '正在唤醒会话并恢复目标…' : '唤醒恢复目标未完成'),
         });
       } else if (prompt) {
         pendingInputs = [{
@@ -3697,11 +3959,60 @@ export class LocalStageExecutor implements StageExecutor {
       : handedOff ? '会话在别处继续，请先接回来'
       : state === 'running' || (state !== 'interrupted' && pendingInputs.length) || approvals.some(item => item.status === 'pending')
         ? '请等当前轮结束并处理完待定输入或审批' : !last?.diff || last.diff.error ? last?.diff?.error ?? '最新轮次没有完整快照，无法安全转交' : undefined;
+    // 合并最新尝试上的 Codex 实时目标状态、待落定解除动作与长时提醒时间戳
+    const codexGoalOptimisticPending = Boolean(
+      record?.engine === 'codex'
+      && record.goalPendingSeq !== undefined
+      && (codexState?.goalSettledSeq ?? 0) < record.goalPendingSeq,
+    );
+    if (codexGoalOptimisticPending && record) {
+      goalState = record.goalCleared ? undefined : cloneSessionGoalState(record.goal);
+    } else if (record?.engine === 'codex' && codexState && !latestReplayGoalCleared) {
+      if (codexState.goal && !(record.goalCleared && codexState.goal.status === 'complete')) {
+        const prevIters = goalState?.iterations;
+        const merged = cloneSessionGoalState(codexState.goal)!;
+        if (prevIters !== undefined) merged.iterations = Math.max(merged.iterations ?? 0, prevIters);
+        if (codexState.goalError) merged.error = codexState.goalError;
+        goalState = merged;
+      } else if (codexState.goalSettledSeq && !record.goal) {
+        goalState = undefined;
+      }
+    }
+    if (record && !record.acceptedAt) {
+      if (
+        goalState
+        && record.goal?.status === 'usageLimited'
+        && record.goal.objective === goalState.objective
+        && (goalState.status === 'paused' || (goalState.status === 'active' && Date.parse(record.goal.updatedAt) >= Date.parse(goalState.updatedAt)))
+      ) {
+        goalState = {
+          ...goalState,
+          status: 'usageLimited',
+          ...(record.goal.statusDetail ? { statusDetail: record.goal.statusDetail } : {}),
+          updatedAt: record.goal.updatedAt,
+        };
+      }
+      const pendingGoalAction = readJson<PendingGoalActionFile>(join(record.controlDir, 'pending-goal-action.json'));
+      if (pendingGoalAction?.action === 'clear' && goalState) {
+        goalState = {
+          ...goalState,
+          pendingAction: 'clear',
+          status: goalState.status === 'active' ? 'cancelling' : goalState.status,
+        };
+      }
+      if (goalState && record.goal?.longRunRemindedAt && record.goal.objective === goalState.objective && !goalState.longRunRemindedAt) {
+        goalState = { ...goalState, longRunRemindedAt: record.goal.longRunRemindedAt };
+      }
+    } else if (record?.acceptedAt) {
+      goalState = undefined;
+    }
+    const goalBlocksAccept = goalState?.status === 'active' || goalState?.status === 'cancelling';
     return {
       value: { stageId: stage.id, attempt: stage.attempts, state, rounds,
         ...(orderedSystemEvents.length ? { systemEvents: orderedSystemEvents } : {}),
         pendingInputs,
         ...(contextUsage ? { contextUsage } : {}),
+        ...(goalState ? { goal: goalState } : {}),
         handoffReady: handoffReason ? { available: false, reason: handoffReason } : { available: true, round: last!.number },
         ...(totalFiles ? { changes: { files: totalFiles.length, additions: totalFiles.reduce((sum, file) => sum + file.additions, 0), deletions: totalFiles.reduce((sum, file) => sum + file.deletions, 0) } } : {}),
         ...(record ? { ...((record.sessionId ?? agyState?.sessionId) ? { sessionId: record.sessionId ?? agyState?.sessionId } : {}), worktree: record.worktree, ...(record.branch ? { branch: record.branch } : {}) } : {}),
@@ -3815,7 +4126,7 @@ export class LocalStageExecutor implements StageExecutor {
       })(),
       ...(waitingSince ? { waitingSince } : {}),
       ...(lastActivityAt ? { lastActivityAt } : {}),
-      canAccept: (stage.status === 'claimed' || parked) && state === 'review' && !record?.acceptedAt && !pendingInputs.length && !approvals.some(item => item.status === 'pending'),
+      canAccept: (stage.status === 'claimed' || parked) && state === 'review' && !record?.acceptedAt && !pendingInputs.length && !approvals.some(item => item.status === 'pending') && !goalBlocksAccept,
       resume,
       ...(restart ? { restart } : {}),
       approvals },
@@ -3886,7 +4197,7 @@ export class LocalStageExecutor implements StageExecutor {
       const log = stageLogPath(this.options.dataDir, stage.id, attempt);
       const paths = [join(dir, 'local.json'), log, `${log}.gz`, join(dir, 'round-snapshots.json'),
         join(dir, 'agy.json'), join(dir, 'codex.json'), join(dir, 'receipts', 'state.json'), join(dir, 'receipts', 'ack.json'), join(dir, 'receipts', 'request-metrics.jsonl'),
-        join(dir, 'inbox'), join(dir, 'approvals'), join(dir, 'handoff-request.json'), join(dir, 'pending-wakeup.json'), join(dir, 'retire-request.json'), join(dir, 'switch-request.json')];
+        join(dir, 'inbox'), join(dir, 'approvals'), join(dir, 'handoff-request.json'), join(dir, 'pending-wakeup.json'), join(dir, 'pending-goal-action.json'), join(dir, 'retire-request.json'), join(dir, 'switch-request.json')];
       const rollout = record.engine === 'codex' ? this.codexRolloutPath(record) : undefined;
       if (rollout) paths.push(rollout);
       if (record.engine === 'agy') {
@@ -4437,7 +4748,10 @@ export class LocalStageExecutor implements StageExecutor {
         `源任务：${item.title}\n源工作项：${item.id}\n源执行角色：${sourceRoleLine}\n源轮次状态：${sourceState}\n快照提交：${commit}`,
       ],
       goal: item.goal, goalTitle: '源目标',
-      extraSections: options?.sourceAgent?.prompt?.trim() ? [{ title: '源角色设定', body: options.sourceAgent.prompt.trim() }] : [],
+      extraSections: [
+        ...(options?.sourceAgent?.prompt?.trim() ? [{ title: '源角色设定', body: options.sourceAgent.prompt.trim() }] : []),
+        ...this.formatGoalHandoffSections(view.goal),
+      ],
       rounds: view.rounds, pendingInputs: view.pendingInputs,
       speaker: () => sourceRole,
       handedOffIds: new Set(attachments.map(att => att.id)),
@@ -4482,6 +4796,9 @@ export class LocalStageExecutor implements StageExecutor {
       return { pending: true };
     }
     const view = this.session(stage);
+    if (view.goal && (view.goal.status === 'active' || view.goal.status === 'cancelling')) {
+      throw new Error('当前会话正处于活跃目标模式，请先暂停或解除目标后再交接');
+    }
     if (view.approvals.some(approval => approval.status === 'pending')) throw new Error('有工具调用在等你审批，请先处理再交接');
     // 先核对 worktree：等停掉当前 Agent 后才发现接不上，会话就只剩一次失败的尝试（#2BC685）
     this.assertWorktree(record, { purpose: 'switch' });
@@ -4499,6 +4816,10 @@ export class LocalStageExecutor implements StageExecutor {
     if (record.acceptedAt) throw new Error('会话已验收，不能再交接');
     if (record.handedOffAt) throw new Error('会话在别处继续，请先接回来再交接');
     if (!this.isParkedRecord(stage, record)) throw new Error('会话当前不处于休眠态');
+    const parkedView = this.session(stage);
+    if (parkedView.goal && (parkedView.goal.status === 'active' || parkedView.goal.status === 'cancelling')) {
+      throw new Error('当前会话正处于活跃目标模式，请先暂停或解除目标后再交接');
+    }
     const sameAgent = (record.agentId ?? stage.agentId) === request.agentId;
     if (request.fresh && !sameAgent) throw new Error('带摘要新开会话只能由当前 Agent 接着做');
     if (!request.fresh && sameAgent) throw new Error('请选择另一个 Agent');
@@ -4611,6 +4932,7 @@ export class LocalStageExecutor implements StageExecutor {
         `本轮要求：${request.note?.trim() || defaultInstruction}`,
       ],
       goal: item.goal,
+      extraSections: this.formatGoalHandoffSections(view.goal),
       rounds, pendingInputs: view.pendingInputs,
       speaker: round => round.agent?.id ?? from,
       handedOffIds: new Set(attachments.map(att => att.id)),
@@ -4921,13 +5243,76 @@ export class LocalStageExecutor implements StageExecutor {
     return result;
   }
 
+  private formatGoalHandoffSections(goal?: SessionGoalState): Array<{ title: string; body: string }> {
+    if (!goal) return [];
+    const statusText: Record<SessionGoalState['status'], string> = {
+      active: '进行中',
+      paused: '已暂停',
+      blocked: '已受阻',
+      usageLimited: '额度受限暂停',
+      budgetLimited: '预算已用尽',
+      complete: '已完成',
+      cancelling: '解除中',
+    };
+    return [{
+      title: '原会话目标（未自动延续）',
+      body: [
+        `原目标：${goal.objective}`,
+        `交接时状态：${statusText[goal.status]}${goal.statusDetail ? `（${goal.statusDetail}）` : ''}`,
+        '说明：交接不会在新引擎中自动启用目标模式；若需要继续自动循环，请由用户在新会话重新开启目标模式。',
+      ].join('\n'),
+    }];
+  }
+
   accept(stage: StageTask): void {
     const view = this.session(stage);
     if (!view.canAccept) throw new Error('当前没有可验收的完成轮次，请看最新状态');
     const record = this.record(stage)!;
     const parked = this.isParkedRecord(stage, record);
+    let clearSeq: number | undefined;
+    if (!parked && view.goal && (view.goal.status !== 'complete' || view.goal.needsCancelMarker)) {
+      try {
+        const inbox = this.inbox(stage);
+        if (!inbox.closed()) {
+          if (record.engine === 'codex') {
+            clearSeq = codexClearGoal(inbox, this.dir(stage), 'core');
+          } else if (record.engine === 'claude-code') {
+            clearSeq = inbox.send(claudeUserLine('/goal clear'), { actor: 'core', kind: 'command', commandName: 'goal', text: '/goal clear' });
+          } else if (record.engine === 'agy' && view.goal.needsCancelMarker) {
+            const agySid = record.sessionId ?? this.agyState(this.dir(stage))?.sessionId;
+            if (agySid) {
+              clearSeq = inbox.send(nextSeq => agyPromptLine(nextSeq, agySid, AGY_GOAL_CANCEL_PROMPT), {
+                actor: 'core',
+                kind: 'command',
+                commandName: 'goal-cancel',
+                method: 'session/prompt',
+                text: AGY_GOAL_CANCEL_PROMPT,
+              });
+            }
+          }
+        }
+      } catch { /* best-effort clear lingering goal before accept */ }
+    }
     this.writeAcceptedRecord(stage, record);
-    if (!parked) this.inbox(stage).close();
+    if (!parked) {
+      const inbox = this.inbox(stage);
+      if (clearSeq !== undefined && !inbox.closed() && inbox.acked() < clearSeq) {
+        const deadline = Date.now() + 400;
+        const flushAndClose = () => {
+          if (inbox.closed()) return;
+          if (inbox.acked() >= clearSeq! || Date.now() >= deadline) {
+            try { inbox.close(); } catch { /* ignore */ }
+            return;
+          }
+          const timer = setTimeout(flushAndClose, 25);
+          timer.unref?.();
+        };
+        const timer = setTimeout(flushAndClose, 25);
+        timer.unref?.();
+      } else {
+        inbox.close();
+      }
+    }
   }
 
   /** 在数据库已原子提交休眠验收之后再落盘 acceptedAt，防止 DB/磁盘状态撕裂 */
@@ -4938,8 +5323,9 @@ export class LocalStageExecutor implements StageExecutor {
   }
 
   private writeAcceptedRecord(stage: StageTask, record: LocalRecord): void {
-    const next: LocalRecord = { ...record, acceptedAt: new Date().toISOString() };
-    delete next.parkedAt; delete next.parkedReason; delete next.parkedMessage; delete next.retireAfterTurn; delete next.retireReason;
+    const next: LocalRecord = { ...record, acceptedAt: new Date().toISOString(), goalCleared: true };
+    delete next.parkedAt; delete next.parkedReason; delete next.parkedMessage; delete next.retireAfterTurn; delete next.retireReason; delete next.goal;
+    try { unlinkSync(join(this.dir(stage), 'pending-goal-action.json')); } catch { /* ignore */ }
     writeJson(join(this.dir(stage), 'local.json'), next);
     this.sessionCache.delete(stage.id);
     this.resumeViewCache.delete(stage.id);
@@ -5123,9 +5509,20 @@ export class LocalStageExecutor implements StageExecutor {
       seq = codexSendText(this.inbox(stage), this.dir(stage), record.statusInThread ? body : `${body}\n\n${SESSION_STATUS_PROMPT}`, actor, codexTurn.approvalPolicy, text, codexTurn.sandboxPolicy, record.requestedModel, delivered, record.requestedEffort, skills);
     } else if (record?.engine === 'agy') {
       if (!record.sessionId) throw new Error('agy ACP 会话尚未建立');
-      seq = this.inbox(stage).send(nextSeq => agyPromptLine(nextSeq, record.sessionId!, `${body}\n\n${SESSION_STATUS_PROMPT}`, inlineImages(delivered)), { text, actor, method: 'session/prompt', ...shown });
+      const agyBody = parseAgyGoalPrompt(text) ? body : `${body}\n\n${SESSION_STATUS_PROMPT}`;
+      seq = this.inbox(stage).send(nextSeq => agyPromptLine(nextSeq, record.sessionId!, agyBody, inlineImages(delivered)), { text, actor, method: 'session/prompt', ...shown });
     } else {
       seq = this.inbox(stage).send(claudeUserLine(body, inlineImages(delivered)), { text, actor, ...shown });
+    }
+    // 规格 §4.2：目标已完成（complete）后，用户发送下一条普通指令时自动收起目标条
+    if (record && !/^\s*\/goal(?=$|\s)/i.test(text)) {
+      const curGoal = this.session(stage).goal ?? record.goal;
+      if (curGoal?.status === 'complete' && !curGoal.needsCancelMarker) {
+        const nextRecord: LocalRecord = { ...record, goalCleared: true };
+        delete nextRecord.goal;
+        writeJson(join(this.dir(stage), 'local.json'), nextRecord);
+        this.sessionCache.delete(stage.id);
+      }
     }
     this.notifySessionChange(stage.id);
     return seq;
@@ -5216,6 +5613,352 @@ export class LocalStageExecutor implements StageExecutor {
       return { accepted: true, seq, isMaintenanceCommand: false };
     }
     throw new Error(`Claude Code 暂不支持原生命令 /${name}`);
+  }
+
+  /** 设置或更新本机会话的原生目标（三引擎统一：Codex 走 thread/goal/set，Claude/agy 走原生 /goal）。 */
+  async setGoal(
+    stage: StageTask,
+    params: { objective: string; tokenBudget?: number | null },
+    actor: string,
+  ): Promise<LocalGoalActionResult> {
+    const objective = params.objective.trim();
+    if (!objective) throw new Error('目标描述不能为空');
+    if (!(await this.liveState(stage)).available) throw new Error('本机会话当前不能设置目标');
+    const record = this.record(stage);
+    if (!record) throw new Error('本机会话记录不存在');
+    const caps = goalCapabilitiesForEngine(record.engine);
+    if (!caps.supported) throw new Error(caps.unsupportedReason ?? '当前引擎不支持原生目标模式');
+    if (params.tokenBudget !== undefined && params.tokenBudget !== null && !caps.supportsTokenBudget) {
+      throw new Error(`引擎 ${record.engine} 不支持设置 token 预算上限`);
+    }
+    const view = this.session(stage);
+    const busy = view.state === 'running' || view.pendingInputs.length > 0 || Boolean(view.systemEvents?.some(event => event.status === 'running'));
+    const nowIso = new Date().toISOString();
+
+    if (record.engine === 'codex') {
+      const seq = codexSetGoal(this.inbox(stage), this.dir(stage), actor, {
+        objective,
+        status: 'active',
+        ...(params.tokenBudget !== undefined ? { tokenBudget: params.tokenBudget } : {}),
+        label: `/goal ${objective}`,
+      });
+      const optimisticGoal: SessionGoalState = {
+        ...(view.goal ?? { startedAt: nowIso, source: 'user' as const, capabilities: caps }),
+        objective,
+        status: 'active',
+        ...(params.tokenBudget !== undefined ? { tokenBudget: params.tokenBudget } : {}),
+        updatedAt: nowIso,
+        source: 'user',
+        capabilities: caps,
+      };
+      delete optimisticGoal.statusDetail;
+      delete optimisticGoal.error;
+      delete optimisticGoal.pendingAction;
+      writeJson(join(this.dir(stage), 'local.json'), { ...record, goal: optimisticGoal, goalCleared: false, goalPendingSeq: seq });
+      this.sessionCache.delete(stage.id);
+      this.notifySessionChange(stage.id);
+      return { ok: true, seq, goal: optimisticGoal };
+    }
+
+    if (busy) throw new Error('当前轮次仍在运行，请等待当前轮结束后再设置目标');
+    try { unlinkSync(join(this.dir(stage), 'pending-goal-action.json')); } catch { /* ignore */ }
+    const cmdText = `/goal ${objective}`;
+    let seq: number;
+    if (record.engine === 'agy') {
+      const agySid = record.sessionId ?? this.agyState(this.dir(stage))?.sessionId;
+      if (!agySid) throw new Error('agy ACP 会话尚未建立');
+      if (view.goal && !caps.canEdit && (view.goal.status === 'active' || view.goal.needsCancelMarker)) {
+        throw new Error('agy 暂不支持直接覆盖进行中或未解除的目标，请先解除当前目标后再开启新目标');
+      }
+      seq = this.inbox(stage).send(nextSeq => agyPromptLine(nextSeq, agySid, cmdText), {
+        actor, kind: 'prompt', method: 'session/prompt', text: cmdText,
+      });
+    } else {
+      // claude-code
+      seq = this.inbox(stage).send(claudeUserLine(cmdText), {
+        actor, kind: 'prompt', text: cmdText,
+      });
+    }
+    const optimisticGoal: SessionGoalState = {
+      objective,
+      status: 'active',
+      startedAt: nowIso,
+      updatedAt: nowIso,
+      source: 'user',
+      capabilities: caps,
+    };
+    writeJson(join(this.dir(stage), 'local.json'), { ...record, goal: optimisticGoal, goalCleared: false });
+    this.sessionCache.delete(stage.id);
+    this.notifySessionChange(stage.id);
+    return { ok: true, seq, goal: optimisticGoal };
+  }
+
+  /** 暂停活跃目标（仅 Codex 原生支持优雅暂停：本轮自然完成，不再自主续跑）。 */
+  async pauseGoal(stage: StageTask, actor: string): Promise<LocalGoalActionResult> {
+    if (!(await this.liveState(stage)).available) throw new Error('本机会话当前不能暂停目标');
+    const record = this.record(stage);
+    if (!record) throw new Error('本机会话记录不存在');
+    const caps = goalCapabilitiesForEngine(record.engine);
+    if (!caps.canPauseResume) throw new Error('当前引擎不支持暂停目标，请使用解除目标');
+    const view = this.session(stage);
+    if (!view.goal) throw new Error('当前会话没有设置目标');
+    const seq = codexPauseGoal(this.inbox(stage), this.dir(stage), actor);
+    const updatedGoal: SessionGoalState = {
+      ...view.goal,
+      status: 'paused',
+      updatedAt: new Date().toISOString(),
+    };
+    delete updatedGoal.pendingAction;
+    writeJson(join(this.dir(stage), 'local.json'), { ...record, goal: updatedGoal, goalCleared: false, goalPendingSeq: seq });
+    this.sessionCache.delete(stage.id);
+    this.notifySessionChange(stage.id);
+    return { ok: true, seq, goal: updatedGoal };
+  }
+
+  /** 恢复已暂停/受阻/预算用尽的目标（仅 Codex 原生支持；支持顺带提高 tokenBudget）。 */
+  async resumeGoal(
+    stage: StageTask,
+    params: { tokenBudget?: number | null },
+    actor: string,
+  ): Promise<LocalGoalActionResult> {
+    if (!(await this.liveState(stage)).available) throw new Error('本机会话当前不能恢复目标');
+    const record = this.record(stage);
+    if (!record) throw new Error('本机会话记录不存在');
+    const caps = goalCapabilitiesForEngine(record.engine);
+    if (!caps.canPauseResume) throw new Error('当前引擎不支持恢复目标，请重新设置目标');
+    const view = this.session(stage);
+    if (!view.goal) throw new Error('当前会话没有可恢复的目标');
+    const seq = codexResumeGoal(this.inbox(stage), this.dir(stage), actor, params.tokenBudget);
+    const updatedGoal: SessionGoalState = {
+      ...view.goal,
+      status: 'active',
+      ...(params.tokenBudget !== undefined ? { tokenBudget: params.tokenBudget } : {}),
+      updatedAt: new Date().toISOString(),
+    };
+    delete updatedGoal.statusDetail;
+    delete updatedGoal.error;
+    delete updatedGoal.pendingAction;
+    writeJson(join(this.dir(stage), 'local.json'), { ...record, goal: updatedGoal, goalCleared: false, goalPendingSeq: seq });
+    this.sessionCache.delete(stage.id);
+    this.notifySessionChange(stage.id);
+    return { ok: true, seq, goal: updatedGoal };
+  }
+
+  /**
+   * 解除当前目标：
+   * - Codex：立即发 thread/goal/clear(origin: "user")，在途轮次自然完成、不中断；
+   * - Claude Code：空闲时立即发 /goal clear；运行中登记 pending-goal-action.json，本轮结束后自动解除；
+   * - agy：运行中须前端二次确认（confirmInterrupt: true）后先 session/cancel 再自动发送 <!-- GOAL_CANCELLED --> 清理轨迹；空闲时直接发送清理指令。
+   */
+  async clearGoal(
+    stage: StageTask,
+    params: { confirmInterrupt?: boolean },
+    actor: string,
+  ): Promise<LocalGoalActionResult> {
+    if (!(await this.liveState(stage)).available) throw new Error('本机会话当前不能解除目标');
+    const record = this.record(stage);
+    if (!record) throw new Error('本机会话记录不存在');
+    const view = this.session(stage);
+    if (!view.goal) return { ok: true };
+    // 目标已完成且无残余钩子（Claude / agy Stop Hook 已自动清除）：直接收起本地展示态，避免浪费模型调用
+    if (view.goal.status === 'complete' && !view.goal.needsCancelMarker && record.engine !== 'codex') {
+      const nextRecord: LocalRecord = { ...record, goalCleared: true };
+      delete nextRecord.goal;
+      writeJson(join(this.dir(stage), 'local.json'), nextRecord);
+      this.sessionCache.delete(stage.id);
+      this.notifySessionChange(stage.id);
+      return { ok: true };
+    }
+    const busy = view.state === 'running' || view.pendingInputs.length > 0 || Boolean(view.systemEvents?.some(event => event.status === 'running'));
+    const nowIso = new Date().toISOString();
+
+    if (record.engine === 'codex') {
+      const seq = codexClearGoal(this.inbox(stage), this.dir(stage), actor);
+      const nextRecord: LocalRecord = { ...record, goalCleared: true, goalPendingSeq: seq };
+      delete nextRecord.goal;
+      writeJson(join(this.dir(stage), 'local.json'), nextRecord);
+      this.sessionCache.delete(stage.id);
+      this.notifySessionChange(stage.id);
+      return { ok: true, seq };
+    }
+
+    if (record.engine === 'claude-code') {
+      if (busy) {
+        const pendingPath = join(this.dir(stage), 'pending-goal-action.json');
+        writeJson(pendingPath, { action: 'clear', actor, requestedAt: nowIso } satisfies PendingGoalActionFile);
+        const cancellingGoal: SessionGoalState = {
+          ...view.goal,
+          status: 'cancelling',
+          pendingAction: 'clear',
+          updatedAt: nowIso,
+        };
+        writeJson(join(this.dir(stage), 'local.json'), { ...record, goal: cancellingGoal, goalCleared: false });
+        this.sessionCache.delete(stage.id);
+        this.notifySessionChange(stage.id);
+        return {
+          ok: true,
+          pending: true,
+          message: '将在本轮结束后自动解除目标',
+          goal: cancellingGoal,
+        };
+      }
+      const seq = this.inbox(stage).send(claudeUserLine('/goal clear'), {
+        actor, kind: 'command', commandName: 'goal', text: '/goal clear',
+      });
+      const nextRecord: LocalRecord = { ...record, goalCleared: true };
+      delete nextRecord.goal;
+      writeJson(join(this.dir(stage), 'local.json'), nextRecord);
+      this.sessionCache.delete(stage.id);
+      this.notifySessionChange(stage.id);
+      return { ok: true, seq };
+    }
+
+    // agy
+    const agySid = record.sessionId ?? this.agyState(this.dir(stage))?.sessionId;
+    if (!agySid) throw new Error('agy ACP 会话尚未建立');
+    if (busy && !params.confirmInterrupt) {
+      return {
+        ok: false,
+        requiresConfirmation: true,
+        message: '解除 agy 目标会先打断当前正在运行的轮次，并发送结束标记以彻底清空目标钩子。确认继续？',
+        goal: view.goal,
+      };
+    }
+    if (busy) {
+      writeJson(join(this.dir(stage), 'pending-goal-action.json'), { action: 'clear', actor, requestedAt: nowIso } satisfies PendingGoalActionFile);
+      const cancellingGoal: SessionGoalState = {
+        ...view.goal,
+        status: 'cancelling',
+        pendingAction: 'clear',
+        updatedAt: nowIso,
+      };
+      writeJson(join(this.dir(stage), 'local.json'), { ...record, goal: cancellingGoal, goalCleared: false });
+      const seq = this.inbox(stage).send(agyCancelLine(agySid), {
+        actor, kind: 'interrupt', method: 'session/cancel', text: '解除目标前打断当前轮次',
+      });
+      this.sessionCache.delete(stage.id);
+      this.notifySessionChange(stage.id);
+      return {
+        ok: true,
+        pending: true,
+        seq,
+        message: '已打断当前轮次，将在停止后自动清空 agy 目标状态',
+        goal: cancellingGoal,
+      };
+    }
+    const seq = this.inbox(stage).send(nextSeq => agyPromptLine(nextSeq, agySid, AGY_GOAL_CANCEL_PROMPT), {
+      actor, kind: 'command', commandName: 'goal-cancel', method: 'session/prompt', text: AGY_GOAL_CANCEL_PROMPT,
+    });
+    const cancellingGoal: SessionGoalState = {
+      ...view.goal,
+      status: 'cancelling',
+      pendingAction: 'clear',
+      updatedAt: nowIso,
+    };
+    writeJson(join(this.dir(stage), 'local.json'), { ...record, goal: cancellingGoal, goalCleared: false });
+    this.sessionCache.delete(stage.id);
+    this.notifySessionChange(stage.id);
+    return { ok: true, pending: true, seq, goal: cancellingGoal };
+  }
+
+  /** 若休眠/可续接会话已无活跃目标或仅剩已完成展示态，本地直接收起而无需唤醒 CLI 进程。 */
+  tryClearParkedGoalLocally(stage: StageTask): boolean {
+    const effective = this.effectiveAttempt(stage);
+    const record = effective?.record;
+    if (!record || !effective) return false;
+    const view = this.session(stage);
+    if (!view.goal || (view.goal.status === 'complete' && !view.goal.needsCancelMarker)) {
+      const nextRecord: LocalRecord = { ...record, goalCleared: true };
+      delete nextRecord.goal;
+      writeJson(join(effective.dir, 'local.json'), nextRecord);
+      this.sessionCache.delete(stage.id);
+      this.notifySessionChange(stage.id);
+      return true;
+    }
+    return false;
+  }
+
+  /** 为已休眠或可续接会话排队唤醒目标动作（set / resume / clear）。 */
+  queueWakeupGoal(
+    stage: StageTask,
+    action: { kind: 'set' | 'resume' | 'clear'; objective?: string; tokenBudget?: number | null },
+    actor: string,
+  ): LocalGoalActionResult {
+    const effective = this.effectiveAttempt(stage);
+    const record = effective?.record;
+    const resumableState = stage.status === 'needs_attention' || stage.status === 'failed';
+    if (!resumableState || !record || !effective || record.handedOffAt || record.acceptedAt || record.switchedAt) {
+      throw new Error('会话当前不可通过目标指令自动续接');
+    }
+    const caps = goalCapabilitiesForEngine(record.engine);
+    if (!caps.supported) throw new Error(caps.unsupportedReason ?? '当前引擎不支持原生目标模式');
+    if (action.kind === 'resume' && !caps.canPauseResume) {
+      throw new Error('当前引擎不支持恢复目标，请重新设置目标');
+    }
+    if (action.kind === 'resume' && !this.session(stage).goal) {
+      throw new Error('当前会话没有可恢复的目标');
+    }
+    if (action.tokenBudget !== undefined && action.tokenBudget !== null && !caps.supportsTokenBudget) {
+      throw new Error(`引擎 ${record.engine} 不支持设置 token 预算上限`);
+    }
+    const resume = this.resumeStateSync(stage);
+    if (!resume.available) throw new Error(resume.reason ?? '休眠会话当前无法自动恢复');
+    const at = new Date().toISOString();
+    const objective = action.objective?.trim();
+    if (action.kind === 'set' && !objective) throw new Error('目标描述不能为空');
+
+    if (record.engine === 'codex') {
+      const label = action.kind === 'set' ? `/goal ${objective}` : action.kind === 'resume' ? '/goal resume' : '/goal clear';
+      this.writePendingWakeupAtomic(stage, {
+        kind: 'goal',
+        actor,
+        at,
+        label,
+        promptText: label,
+        goalAction: {
+          kind: action.kind,
+          ...(objective ? { objective } : {}),
+          ...(action.tokenBudget !== undefined ? { tokenBudget: action.tokenBudget } : {}),
+        },
+      }, effective.dir);
+      return { ok: true, pending: true };
+    }
+
+    if (action.kind === 'clear') {
+      if (record.engine === 'agy') {
+        this.writePendingWakeupAtomic(stage, {
+          kind: 'command',
+          actor,
+          at,
+          label: '/goal clear',
+          promptText: AGY_GOAL_CANCEL_PROMPT,
+          commandName: 'goal-cancel',
+          isMaintenanceCommand: true,
+        }, effective.dir);
+        return { ok: true, pending: true };
+      }
+      this.writePendingWakeupAtomic(stage, {
+        kind: 'command',
+        actor,
+        at,
+        label: '/goal clear',
+        promptText: '/goal clear',
+        commandName: 'goal',
+        isMaintenanceCommand: true,
+      }, effective.dir);
+      return { ok: true, pending: true };
+    }
+
+    // Claude / agy set goal on wakeup
+    const cmdText = `/goal ${objective}`;
+    this.writePendingWakeupAtomic(stage, {
+      kind: 'prompt',
+      actor,
+      at,
+      label: cmdText,
+      promptText: cmdText,
+    }, effective.dir);
+    return { ok: true, pending: true };
   }
   private isInterruptedEditable(
     stage: StageTask,

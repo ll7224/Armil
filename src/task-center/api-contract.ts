@@ -111,6 +111,12 @@ export const SessionWorkspaceSchema = z.object({
   hookError: z.string().optional(),
 }).meta({ id: 'SessionWorkspace' });
 
+export const WorkItemGoalModeSchema = z.object({
+  enabled: z.boolean(),
+  objective: z.string().trim().min(1, '目标描述不能为空').max(4000).optional(),
+  tokenBudget: z.number().int().positive().max(100_000_000).nullable().optional(),
+}).strict().meta({ id: 'WorkItemGoalMode' });
+
 /** 手动发布工作项的请求体；不指定 template 时先由分类 Agent 判断类型与清晰度，再由核心确定模板 */
 export const NewWorkItemSchema = z.object({
   projectId: z.string().min(1),
@@ -131,6 +137,7 @@ export const NewWorkItemSchema = z.object({
   skills: z.array(RequestedSkillSchema).max(20).optional().describe('驾驶舱会话开始时显式调用的 Skill（仅 session 模板可用）'),
   workspaceMode: SessionWorkspaceModeSchema.optional().describe('本机驾驶舱会话工作区模式：local（默认）直接在本地项目目录运行，worktree 在独立托管目录运行'),
   workspaceBaseRef: z.string().trim().min(1).max(200).optional().describe('新建 Worktree 会话时可选指定的起始基准分支或提交；缺省取主仓库当前 HEAD'),
+  goalMode: WorkItemGoalModeSchema.optional().describe('新建本机驾驶舱会话时是否直接以引擎原生目标模式启动'),
 }).meta({ id: 'NewWorkItem' });
 
 /** 工作项（不含阶段） */
@@ -171,6 +178,7 @@ export const WorkItemSchema = z.object({
   workspaceMode: SessionWorkspaceModeSchema.optional().describe('本机驾驶舱会话工作区模式（local / worktree）；历史空值视为 worktree'),
   workspaceBaseRef: z.string().optional().describe('新建 Worktree 会话时指定的起始基准分支或提交'),
   worktreePinned: z.boolean().optional().describe('是否锁定托管 Worktree，豁免后台上限自动清理'),
+  goalMode: WorkItemGoalModeSchema.optional().describe('新建本机驾驶舱会话时附带的初始目标模式配置'),
   source: z.object({
     kind: z.literal('issue'),
     candidateId: z.string(),
@@ -687,6 +695,16 @@ export const StageCommandSchema = z.object({
   name: z.string().trim().min(1).max(64),
   args: z.string().trim().max(4000).optional(),
 }).strict().meta({ id: 'StageCommand' });
+export const StageGoalSetSchema = z.object({
+  objective: z.string().trim().min(1, '请填写目标描述').max(4000),
+  tokenBudget: z.number().int().positive().max(100_000_000).nullable().optional(),
+}).strict().meta({ id: 'StageGoalSet' });
+export const StageGoalResumeSchema = z.object({
+  tokenBudget: z.number().int().positive().max(100_000_000).nullable().optional(),
+}).strict().meta({ id: 'StageGoalResume' });
+export const StageGoalClearSchema = z.object({
+  confirmInterrupt: z.boolean().optional(),
+}).strict().meta({ id: 'StageGoalClear' });
 export const CockpitSkillsRefreshSchema = z.object({
   engine: z.enum(['claude-code', 'codex', 'agy']).optional(),
   projectId: z.string().min(1).optional(),
@@ -1030,14 +1048,52 @@ export const WorktreeTreeResponseSchema = z.object({
   truncated: z.literal(true).optional(),
   fromArchive: z.literal(true).optional(),
 }).meta({ id: 'WorktreeTreeResponse' });
+export const SessionGoalCapabilitiesSchema = z.object({
+  supported: z.boolean(),
+  canPauseResume: z.boolean(),
+  canEdit: z.boolean(),
+  supportsTokenBudget: z.boolean(),
+  stateSync: z.enum(['native', 'partial', 'inferred']),
+  unsupportedReason: z.string().optional(),
+}).meta({ id: 'SessionGoalCapabilities' });
+
+export const SessionGoalStateSchema = z.object({
+  objective: z.string(),
+  status: z.enum(['active', 'paused', 'blocked', 'usageLimited', 'budgetLimited', 'complete', 'cancelling']),
+  statusDetail: z.string().optional(),
+  tokenBudget: z.number().int().positive().nullable().optional(),
+  tokensUsed: z.number().int().nonnegative().optional(),
+  timeUsedSeconds: z.number().int().nonnegative().optional(),
+  iterations: z.number().int().nonnegative().optional(),
+  startedAt: z.string(),
+  updatedAt: z.string(),
+  source: z.enum(['user', 'engine']),
+  pendingAction: z.enum(['clear']).optional(),
+  longRunRemindedAt: z.string().optional(),
+  needsCancelMarker: z.boolean().optional(),
+  error: z.string().optional(),
+  capabilities: SessionGoalCapabilitiesSchema,
+}).meta({ id: 'SessionGoalState' });
+
+export const StageGoalActionResultSchema = z.object({
+  ok: z.boolean(),
+  pending: z.boolean().optional(),
+  requiresConfirmation: z.boolean().optional(),
+  message: z.string().optional(),
+  seq: z.number().int().optional(),
+  goal: SessionGoalStateSchema.optional(),
+}).meta({ id: 'StageGoalActionResult' });
+
 export const SessionHistoryMetaSchema = z.object({ totalRounds: z.number().int(), hasEarlier: z.boolean(), nextBeforeRound: z.number().int().optional() }).meta({ id: 'SessionHistoryMeta' });
 export const SessionRoundSchema = z.object({ number: z.number().int(), inputs: z.array(SessionInputSchema),
   state: z.enum(['running', 'question', 'review', 'waiting', 'interrupted', 'elsewhere', 'accepted']), conclusion: z.string().optional(), durationMs: z.number().optional(), outputTokens: z.number().int().positive().optional(), outputDurationMs: z.number().positive().optional(), lastRequestOutputTokens: z.number().int().positive().optional(), lastRequestDurationMs: z.number().positive().optional(), thinkingTokens: z.number().int().positive().optional(), source: z.literal('terminal').optional(),
+  goalContinuation: z.boolean().optional().describe('Codex 目标模式自主续跑轮次'),
+  goalContinuationIndex: z.number().int().positive().optional().describe('Codex 目标续跑序号（从 1 起）'),
   diff: z.object({ attempt: z.number().int(), index: z.number().int(), files: z.number().int(), additions: z.number().int(), deletions: z.number().int(), fileList: z.array(LocalDiffFileSchema).optional(), error: z.string().optional() }).optional(),
   intervention: z.object({ id: z.number().int(), category: InterventionCategorySchema, subtype: z.string(), reason: z.string().optional() }).optional(),
   agent: z.object({ id: z.string(), engine: z.string() }).optional(),
   handoff: z.object({ fromAgentId: z.string().optional(), toAgentId: z.string(), fromAttempt: z.number().int(), note: z.string().optional(), at: z.string(), resumedNative: z.boolean().optional(), fresh: z.boolean().optional().describe('带摘要新开会话：同一个 Agent 换了干净的上下文') }).optional(),
-  steps: z.array(z.object({ kind: z.enum(['text', 'reasoning', 'read', 'search', 'edit', 'command', 'compact', 'other']), id: z.string(), name: z.string(), text: z.string().optional(), input: z.record(z.string(), z.unknown()).optional(), output: z.string().optional(), status: z.enum(['running', 'ok', 'failed']).optional() })),
+  steps: z.array(z.object({ kind: z.enum(['text', 'reasoning', 'read', 'search', 'edit', 'command', 'compact', 'goal_check', 'other']), id: z.string(), name: z.string(), text: z.string().optional(), input: z.record(z.string(), z.unknown()).optional(), output: z.string().optional(), status: z.enum(['running', 'ok', 'failed']).optional() })),
 }).meta({ id: 'SessionRound' });
 export const SessionHistoryPageSchema = z.object({ stageId: z.string(), attempt: z.number().int(), rounds: z.array(SessionRoundSchema), totalRounds: z.number().int(), hasEarlier: z.boolean(), nextBeforeRound: z.number().int().optional() }).meta({ id: 'SessionHistoryPage' });
 export const SessionContextUsageSchema = z.object({
@@ -1060,6 +1116,7 @@ export const SessionSchema = z.object({
   model: SessionModelStateSchema.optional(),
   effort: SessionEffortStateSchema.optional(),
   contextUsage: SessionContextUsageSchema.optional(),
+  goal: SessionGoalStateSchema.optional().describe('本机驾驶舱会话当前的原生目标模式状态'),
   handoff: z.object({ at: z.string(), mode: z.enum(['now', 'wait', 'interrupt']), command: z.string() }).optional(),
   history: SessionHistoryMetaSchema.optional().describe('历史轮次摘要；summary 驾驶舱响应只返回最近一页，旧轮次由 session-history 取回'),
   handoffReady: z.object({ available: z.boolean(), round: z.number().int().optional(), reason: z.string().optional() }).optional(),
@@ -1506,14 +1563,19 @@ export const ProcessPolicySettingsSchema = z.object({
   idleTimeoutMs: z.number().int().min(0).max(86_400_000).describe('三引擎统一空闲休眠时长（毫秒）；0 表示关闭定时休眠'),
   maxIdleHotProcesses: z.number().int().min(0).max(50).describe('全局空闲热进程保留上限（三引擎合并计数）；0 表示不限'),
   autoRetireOutdatedCodex: z.boolean().describe('检测到本机 Codex 升级后是否自动回收旧版常驻进程'),
+  goalLongRunRemindMinutes: z.number().int().min(0).max(1440).describe('Claude/agy 目标模式长时运行软提醒阈值（分钟）；0 表示关闭'),
 }).meta({ id: 'ProcessPolicySettings' });
 
 export const ProcessPolicyPatchSchema = z.object({
   idleTimeoutMs: z.number().int().min(0).max(86_400_000).optional(),
   maxIdleHotProcesses: z.number().int().min(0).max(50).optional(),
   autoRetireOutdatedCodex: z.boolean().optional(),
+  goalLongRunRemindMinutes: z.number().int().min(0).max(1440).optional(),
 }).strict().refine(
-  input => input.idleTimeoutMs !== undefined || input.maxIdleHotProcesses !== undefined || input.autoRetireOutdatedCodex !== undefined,
+  input => input.idleTimeoutMs !== undefined
+    || input.maxIdleHotProcesses !== undefined
+    || input.autoRetireOutdatedCodex !== undefined
+    || input.goalLongRunRemindMinutes !== undefined,
   { message: '至少需要提供一项进程治理策略参数' },
 ).meta({ id: 'ProcessPolicyPatch' });
 
@@ -1727,7 +1789,7 @@ const SCHEMAS = [
   EscalationSchema, NetworkDenialSchema, EscalationDecisionSchema, GateApprovalSchema, GateDecisionSchema,
   ProductArtifactSchema, ClarificationAnswerSchema, CandidateScoreSchema, IssueCandidateSchema, CandidateDecisionSchema,
   IntakeStateSchema, IntakeReportSchema, ThresholdConfirmSchema, DiffSummarySchema, CleanupTaskSchema,
-  TaskEventSchema, WorkItemEventsSchema, ResetEventSchema, MachineSettingsSchema, MachineSchema, MachinesSchema, JoinCodeSchema, WorkItemArchiveSchema, WorkItemArchiveResultSchema, SessionArchiveSchema, SessionArchiveResultSchema, SessionWorkspaceSchema, WorktreeChangeStatusSchema, SessionWorktreeUnloadResultSchema, SessionWorktreeRehydrateResultSchema, SessionWorktreePinSchema, SessionWorktreePinResultSchema, SessionWorktreeApplyResultSchema, SessionWorktreeBranchSchema, SessionWorktreeBranchResultSchema, SessionWorktreeDiscardSnapshotResultSchema, WorktreeSettingsPatchSchema, WorktreeSettingsSchema, WorktreeInventoryItemSchema, WorktreeInventoryResponseSchema, WorktreeCleanupRequestSchema, WorktreeCleanupResultSchema, ProcessPolicySettingsSchema, ProcessPolicyPatchSchema, ProcessPolicyUpdateResponseSchema, ProcessInventoryItemSchema, ProcessInventorySummarySchema, ProcessInventoryResponseSchema, SessionParkRequestSchema, SessionParkResultSchema, ParkIdleProcessesResultSchema, SessionDeletePreviewSchema, SessionDeleteSchema, SessionDeleteResultSchema, PermissionModeSchema, SessionModelOptionSchema, SessionModelStateSchema, SessionModelChangeSchema, SessionEffortStateSchema, SessionEffortChangeSchema, CockpitEngineStatusSchema, CockpitEngineRefreshSchema, CockpitEngineRefreshResponseSchema, SessionSystemEventSchema, StageCommandSchema, StageCommandResultSchema, CockpitSkillsRefreshSchema, CockpitSkillToggleSchema, DiscoveredSkillSchema, CockpitSkillsSnapshotSchema, SkillContentResultSchema, SkillToggleResultSchema, CockpitSlashCatalogSchema, InterventionCorrectionSchema, SessionEscapeSchema,
+  TaskEventSchema, WorkItemEventsSchema, ResetEventSchema, MachineSettingsSchema, MachineSchema, MachinesSchema, JoinCodeSchema, WorkItemArchiveSchema, WorkItemArchiveResultSchema, SessionArchiveSchema, SessionArchiveResultSchema, SessionWorkspaceSchema, WorktreeChangeStatusSchema, SessionWorktreeUnloadResultSchema, SessionWorktreeRehydrateResultSchema, SessionWorktreePinSchema, SessionWorktreePinResultSchema, SessionWorktreeApplyResultSchema, SessionWorktreeBranchSchema, SessionWorktreeBranchResultSchema, SessionWorktreeDiscardSnapshotResultSchema, WorktreeSettingsPatchSchema, WorktreeSettingsSchema, WorktreeInventoryItemSchema, WorktreeInventoryResponseSchema, WorktreeCleanupRequestSchema, WorktreeCleanupResultSchema, ProcessPolicySettingsSchema, ProcessPolicyPatchSchema, ProcessPolicyUpdateResponseSchema, ProcessInventoryItemSchema, ProcessInventorySummarySchema, ProcessInventoryResponseSchema, SessionParkRequestSchema, SessionParkResultSchema, ParkIdleProcessesResultSchema, SessionDeletePreviewSchema, SessionDeleteSchema, SessionDeleteResultSchema, PermissionModeSchema, SessionModelOptionSchema, SessionModelStateSchema, SessionModelChangeSchema, SessionEffortStateSchema, SessionEffortChangeSchema, CockpitEngineStatusSchema, CockpitEngineRefreshSchema, CockpitEngineRefreshResponseSchema, SessionSystemEventSchema, StageCommandSchema, StageCommandResultSchema, WorkItemGoalModeSchema, SessionGoalCapabilitiesSchema, SessionGoalStateSchema, StageGoalSetSchema, StageGoalResumeSchema, StageGoalClearSchema, StageGoalActionResultSchema, CockpitSkillsRefreshSchema, CockpitSkillToggleSchema, DiscoveredSkillSchema, CockpitSkillsSnapshotSchema, SkillContentResultSchema, SkillToggleResultSchema, CockpitSlashCatalogSchema, InterventionCorrectionSchema, SessionEscapeSchema,
 ];
 
 /** OpenAPI 引用与常用响应片段的简写 */
@@ -1738,7 +1800,7 @@ const errors = {
   401: { description: '缺少或无效的管理员令牌', ...json('Error') },
 };
 
-const REQUEST_SCHEMAS = new Set<z.ZodType>([SessionForkSummarySchema, WorktreeFileWriteSchema, CockpitProjectsAddSchema, CockpitProjectInspectSchema, CockpitProjectPatchSchema, CockpitProjectsOrderSchema, CockpitProjectRemoveSchema, SessionHandoffSchema, StageInputSchema, StageCommandSchema, PermissionModeSchema, SessionModelChangeSchema, SessionEffortChangeSchema, CockpitEngineRefreshSchema, CockpitSkillsRefreshSchema, CockpitSkillToggleSchema, StageApprovalDecisionSchema, PolicySetSchema, CoordinationPostSchema, CoordinationCreateSchema,ProjectInspectionSchema,ProjectSuggestionsDecisionSchema,ProjectPlanDecisionSchema, ConnectionDiagnosticsSchema, DiscussionPostSchema, SetupChangeSchema, RepositoryCheckSchema, WorkItemControlSchema, ReleaseReceiptInputSchema, WorkItemInstructionInputSchema, WorkItemInstructionDecisionSchema, WorkItemRelationInputSchema, WorkItemRelationDecisionSchema, WorkItemRelationRemoveSchema, NewWorkItemSchema, EscalationDecisionSchema, GateDecisionSchema, ClarificationAnswerSchema, CandidateDecisionSchema, ThresholdConfirmSchema, MachineSettingsSchema, WorkItemArchiveSchema, SessionArchiveSchema, SessionWorktreePinSchema, SessionWorktreeBranchSchema, WorktreeSettingsPatchSchema, WorktreeCleanupRequestSchema, ProcessPolicyPatchSchema, SessionParkRequestSchema, SessionDeleteSchema]);
+const REQUEST_SCHEMAS = new Set<z.ZodType>([SessionForkSummarySchema, WorktreeFileWriteSchema, CockpitProjectsAddSchema, CockpitProjectInspectSchema, CockpitProjectPatchSchema, CockpitProjectsOrderSchema, CockpitProjectRemoveSchema, SessionHandoffSchema, StageInputSchema, StageCommandSchema, StageGoalSetSchema, StageGoalResumeSchema, StageGoalClearSchema, PermissionModeSchema, SessionModelChangeSchema, SessionEffortChangeSchema, CockpitEngineRefreshSchema, CockpitSkillsRefreshSchema, CockpitSkillToggleSchema, StageApprovalDecisionSchema, PolicySetSchema, CoordinationPostSchema, CoordinationCreateSchema,ProjectInspectionSchema,ProjectSuggestionsDecisionSchema,ProjectPlanDecisionSchema, ConnectionDiagnosticsSchema, DiscussionPostSchema, SetupChangeSchema, RepositoryCheckSchema, WorkItemControlSchema, ReleaseReceiptInputSchema, WorkItemInstructionInputSchema, WorkItemInstructionDecisionSchema, WorkItemRelationInputSchema, WorkItemRelationDecisionSchema, WorkItemRelationRemoveSchema, NewWorkItemSchema, EscalationDecisionSchema, GateDecisionSchema, ClarificationAnswerSchema, CandidateDecisionSchema, ThresholdConfirmSchema, MachineSettingsSchema, WorkItemArchiveSchema, SessionArchiveSchema, SessionWorktreePinSchema, SessionWorktreeBranchSchema, WorktreeSettingsPatchSchema, WorktreeCleanupRequestSchema, ProcessPolicyPatchSchema, SessionParkRequestSchema, SessionDeleteSchema]);
 
 function componentSchemas(): Record<string, unknown> {
   // Requests are described as clients send them (defaults optional), responses as the core returns them.
@@ -1782,6 +1844,12 @@ export function buildOpenApiDocument(version: string): Record<string, unknown> {
       '/api/v1/cockpit/skills/toggle': { post: { summary: '按三引擎真实能力分层切换 Skill 启用/禁用或菜单隐藏', requestBody: { required: true, ...json('CockpitSkillToggle') }, responses: { 200: { description: '切换结果与生效边界说明', ...json('SkillToggleResult') }, ...errors, 404: { description: '技能不存在', ...json('Error') }, 409: { description: '未启用本机驾驶舱', ...json('Error') } } } },
       '/api/v1/cockpit/slash-catalog': { get: { summary: '获取指定 Agent 与上下文的统一 / 候选列表（Skills + UI 子菜单 + 无头实测原生命令）', parameters: [{ name: 'agentId', in: 'query', required: true, schema: { type: 'string' } }, { name: 'scope', in: 'query', required: false, schema: { type: 'string', enum: ['new', 'session'] } }, { name: 'stageId', in: 'query', required: false, schema: { type: 'string' } }, { name: 'projectId', in: 'query', required: false, description: '新建会话所选的驾驶舱项目；给了 stageId 时取会话所属项目，都没有时为默认项目', schema: { type: 'string' } }], responses: { 200: { description: '统一 / 目录', ...json('CockpitSlashCatalog') }, ...errors, 409: { description: '未启用本机驾驶舱', ...json('Error') } } } },
       '/api/v1/stages/{id}/command': { post: { summary: '执行经无头协议实测准入的引擎原生命令（如 /compact、/review）', parameters: [{ name: 'id', in: 'path', required: true, schema: { type: 'string' } }, stageAttempt], requestBody: { required: true, ...json('StageCommand') }, responses: { 202: { description: '命令已派发', ...json('StageCommandResult') }, ...errors, 409: { description: '当前轮运行中或会话不可执行', ...json('Error') } } } },
+      '/api/v1/stages/{id}/goal': {
+        post: { summary: '为本机驾驶舱会话设置或更新引擎原生目标（Codex/Claude/agy 统一入口）', parameters: [{ name: 'id', in: 'path', required: true, schema: { type: 'string' } }, stageAttempt], requestBody: { required: true, ...json('StageGoalSet') }, responses: { 202: { description: '目标已设置或已排队唤醒', ...json('StageGoalActionResult') }, ...errors, 409: { description: '会话状态或引擎能力不支持', ...json('Error') } } },
+        delete: { summary: '解除当前目标（Codex 立即清除、Claude 本轮后解除、agy 运行中二次确认后打断并清空）', parameters: [{ name: 'id', in: 'path', required: true, schema: { type: 'string' } }, stageAttempt, { name: 'confirmInterrupt', in: 'query', required: false, schema: { type: 'boolean' } }], requestBody: { required: false, ...json('StageGoalClear') }, responses: { 200: { description: 'agy 运行中解除需前端确认', ...json('StageGoalActionResult') }, 202: { description: '目标已解除或已排队解除', ...json('StageGoalActionResult') }, ...errors, 409: { description: '会话状态不支持', ...json('Error') } } },
+      },
+      '/api/v1/stages/{id}/goal/pause': { post: { summary: '优雅暂停当前目标（仅 Codex 支持；当前轮自然完成，不再自主续跑）', parameters: [{ name: 'id', in: 'path', required: true, schema: { type: 'string' } }, stageAttempt], responses: { 202: { description: '目标已暂停', ...json('StageGoalActionResult') }, ...errors, 409: { description: '引擎不支持暂停或当前无目标', ...json('Error') } } } },
+      '/api/v1/stages/{id}/goal/resume': { post: { summary: '恢复已暂停/受阻/预算用尽的目标（仅 Codex 支持，可顺带提高 tokenBudget）', parameters: [{ name: 'id', in: 'path', required: true, schema: { type: 'string' } }, stageAttempt], requestBody: { required: false, ...json('StageGoalResume') }, responses: { 202: { description: '目标已恢复', ...json('StageGoalActionResult') }, ...errors, 409: { description: '引擎不支持恢复或当前无目标', ...json('Error') } } } },
       '/api/v1/stages/{id}/session-history': { get: { summary: '按轮次游标读取本机会话较早历史；不改变会话状态', parameters: [{ name: 'id', in: 'path', required: true, schema: { type: 'string' } }, stageAttempt, { name: 'beforeRound', in: 'query', required: true, schema: { type: 'integer', minimum: 1 } }, { name: 'limit', in: 'query', required: false, schema: { type: 'integer', minimum: 1, maximum: 50, default: 10 } }], responses: { 200: { description: '会话历史页', ...json('SessionHistoryPage') }, ...errors, 409: { description: '不是本机驾驶舱会话或参数已变化', ...json('Error') } } } },
       '/api/v1/cockpit/interventions': { get: { summary: '驾驶舱介入记录复盘；to 为不含的上界，北极星平均只包含被叫与主动，并以区间内创建的会话数为分母',
         parameters: [

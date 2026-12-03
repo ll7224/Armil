@@ -2,10 +2,18 @@ import { invoke, type PluginListener } from '@tauri-apps/api/core';
 import { listen } from '@tauri-apps/api/event';
 import type { onAction as tauriOnAction } from '@tauri-apps/plugin-notification';
 import { inTauri } from './credentials.js';
-import type { CockpitItem, CockpitSnapshot, SessionState } from './cockpit.js';
+import { goalStatusLabel, type CockpitItem, type CockpitSnapshot, type SessionState } from './cockpit.js';
 import { callsign } from './ui/dom.js';
 
-export type CockpitNotificationKind = 'approval' | 'question' | 'review' | 'waiting' | 'interrupted';
+export type CockpitNotificationKind =
+  | 'approval'
+  | 'question'
+  | 'review'
+  | 'waiting'
+  | 'interrupted'
+  | 'goal_attention'
+  | 'goal_complete'
+  | 'goal_long_run';
 
 export interface CockpitNotificationCandidate {
   key: string;
@@ -69,15 +77,65 @@ export function cockpitNotificationCandidate(item: CockpitItem, agentName = 'Cla
   if (item.workItem.archivedAt || item.session.state === 'accepted' || item.session.state === 'elsewhere') return undefined;
   if (item.session.state === 'running') {
     const approval = item.session.approvals.find(request => request.status === 'pending');
-    if (!approval) return undefined;
-    return {
-      key: `${item.workItem.id}:${item.stage.attempts}:approval:${approval.id}`,
-      workItemId: item.workItem.id,
-      title: `#${callsign(item.workItem.id)} ${agentName} 等你批准`,
-      body: approval.detail ? `想用 ${approval.tool}：${approval.detail}` : `想用 ${approval.tool}`,
-      kind: 'approval',
-    };
+    if (approval) {
+      return {
+        key: `${item.workItem.id}:${item.stage.attempts}:approval:${approval.id}`,
+        workItemId: item.workItem.id,
+        title: `#${callsign(item.workItem.id)} ${agentName} 等你批准`,
+        body: approval.detail ? `想用 ${approval.tool}：${approval.detail}` : `想用 ${approval.tool}`,
+        kind: 'approval',
+      };
+    }
   }
+  const goal = item.session.goal;
+  if (goal) {
+    if (goal.status === 'blocked' || goal.status === 'usageLimited' || goal.status === 'budgetLimited') {
+      const label = goalStatusLabel(goal.status);
+      return {
+        key: `${item.workItem.id}:${item.stage.attempts}:goal:${goal.status}:${goal.updatedAt}`,
+        workItemId: item.workItem.id,
+        title: `#${callsign(item.workItem.id)} ${agentName} ${label}`,
+        body: (goal.statusDetail || goal.objective).slice(0, 180),
+        kind: 'goal_attention',
+      };
+    }
+    if (goal.status === 'complete' && item.session.state !== 'running') {
+      const round = item.session.rounds.at(-1);
+      const latestInputAt = round?.inputs.at(-1)?.at;
+      const goalUpdatedMs = Date.parse(goal.updatedAt);
+      const latestInputMs = latestInputAt ? Date.parse(latestInputAt) : Number.NaN;
+      const isSubsequentNormalRound = Boolean(
+        round
+        && !round.goalContinuation
+        && Number.isFinite(goalUpdatedMs)
+        && Number.isFinite(latestInputMs)
+        && latestInputMs > goalUpdatedMs,
+      );
+      if (item.session.state !== 'question' && item.session.state !== 'interrupted' && !isSubsequentNormalRound) {
+        return {
+          key: `${item.workItem.id}:${item.stage.attempts}:goal:complete:${goal.startedAt}:${goal.updatedAt}`,
+          workItemId: item.workItem.id,
+          title: `#${callsign(item.workItem.id)} ${agentName} 目标已完成`,
+          body: (round?.conclusion?.split('\n').find(Boolean) ?? goal.objective).slice(0, 180),
+          kind: 'goal_complete',
+        };
+      }
+    }
+    if (goal.status === 'active' && goal.longRunRemindedAt) {
+      return {
+        key: `${item.workItem.id}:${item.stage.attempts}:goal:long_run:${goal.longRunRemindedAt}`,
+        workItemId: item.workItem.id,
+        title: `#${callsign(item.workItem.id)} ${agentName} 目标已长时间运行`,
+        body: `目标「${goal.objective.slice(0, 120)}」仍在持续推进，可随时查看进度或解除。`,
+        kind: 'goal_long_run',
+      };
+    }
+    // 活跃目标自主多轮续跑间隙，不因单轮短暂 review/waiting 误发打扰通知
+    if (goal.status === 'active' && item.session.state !== 'question' && item.session.state !== 'interrupted') {
+      return undefined;
+    }
+  }
+  if (item.session.state === 'running') return undefined;
   const kind = stateKind(item.session.state);
   if (!kind) return undefined;
   const round = item.session.rounds.at(-1);

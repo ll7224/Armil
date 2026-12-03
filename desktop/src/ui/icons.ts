@@ -13,6 +13,23 @@ export const ICONS = {
   external: icon('<path d="M9 3h4v4"/><path d="M13 3 7.5 8.5"/><path d="M11.5 9.5V13H3V4.5h3.5"/>'),
   logout: icon('<path d="M6 3H3v10h3"/><path d="M10 5.5 12.5 8 10 10.5"/><path d="M12.5 8H6.5"/>'),
   close: icon('<path d="m4 4 8 8M12 4l-8 8"/>'),
+  goal: icon('<circle cx="8" cy="8" r="5.5"/><circle cx="8" cy="8" r="2.3"/><path d="M11.6 4.4 8 8"/><path d="M11.6 2.4v2h2"/>'),
+} as const;
+
+const goalIcon = (paths: string, size = 16) =>
+  `<svg class="icon" viewBox="0 0 18 18" width="${size}" height="${size}" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${paths}</svg>`;
+
+/** 目标模式停靠条与新建开关专用单色线描图标（Reicon 18px/1.5px 规范，纯 currentColor）。 */
+export const GOAL_ICONS = {
+  // 同心靶环 + 右上斜入箭矢（对齐 Codex 桌面端目标条图标）
+  goal: goalIcon('<path d="M14.5 9a5.5 5.5 0 1 1-5.5-5.5"/><circle cx="9" cy="9" r="2.2"/><path d="M13.8 4.2 9 9"/><path d="M12.2 2.8h2.9v2.9"/>', 16),
+  goalSmall: goalIcon('<path d="M14.5 9a5.5 5.5 0 1 1-5.5-5.5"/><circle cx="9" cy="9" r="2.2"/><path d="M13.8 4.2 9 9"/><path d="M12.2 2.8h2.9v2.9"/>', 14),
+  goalTiny: goalIcon('<path d="M14.5 9a5.5 5.5 0 1 1-5.5-5.5"/><circle cx="9" cy="9" r="2.2"/><path d="M13.8 4.2 9 9"/>', 12),
+  trash: goalIcon('<path d="M3.8 5.2h10.4M7 5.2V3.8a1 1 0 0 1 1-1h2a1 1 0 0 1 1 1v1.4M5.4 5.2l.6 8.8a1.2 1.2 0 0 0 1.2 1.1h3.6a1.2 1.2 0 0 0 1.2-1.1l.6-8.8M7.6 8v4.4M10.4 8v4.4"/>', 16),
+  pauseCircle: goalIcon('<circle cx="9" cy="9" r="6.2"/><path d="M7.3 6.7v4.6M10.7 6.7v4.6"/>', 16),
+  playCircle: goalIcon('<circle cx="9" cy="9" r="6.2"/><path d="M7.6 6.6 11.8 9l-4.2 2.4V6.6Z" fill="currentColor" stroke="none"/>', 16),
+  expand: goalIcon('<path d="M10.8 3.6h3.6v3.6M7.2 14.4H3.6v-3.6"/>', 15),
+  collapse: goalIcon('<path d="M14.4 7.2h-3.6V3.6M3.6 10.8h3.6v3.6"/>', 15),
 } as const;
 
 /**

@@ -110,11 +110,56 @@ export interface SkillToggleResult {
   effectScope: SkillToggleCapability;
   notice?: string;
 }
+export type SessionGoalStatus =
+  | 'active'
+  | 'paused'
+  | 'blocked'
+  | 'usageLimited'
+  | 'budgetLimited'
+  | 'complete'
+  | 'cancelling';
+
+export interface SessionGoalCapabilities {
+  supported: boolean;
+  canPauseResume: boolean;
+  canEdit: boolean;
+  supportsTokenBudget: boolean;
+  stateSync: 'native' | 'partial' | 'inferred';
+  unsupportedReason?: string;
+}
+
+export interface SessionGoalState {
+  objective: string;
+  status: SessionGoalStatus;
+  statusDetail?: string;
+  tokenBudget?: number | null;
+  tokensUsed?: number;
+  timeUsedSeconds?: number;
+  iterations?: number;
+  startedAt: string;
+  updatedAt: string;
+  source: 'user' | 'engine';
+  pendingAction?: 'clear';
+  longRunRemindedAt?: string;
+  needsCancelMarker?: boolean;
+  error?: string;
+  capabilities: SessionGoalCapabilities;
+}
+
+export interface GoalActionResult {
+  ok: boolean;
+  pending?: boolean;
+  requiresConfirmation?: boolean;
+  message?: string;
+  seq?: number;
+  goal?: SessionGoalState;
+}
+
 export interface SessionStep {
-  kind: 'text' | 'reasoning' | 'read' | 'search' | 'edit' | 'command' | 'compact' | 'other'; id: string; name: string;
+  kind: 'text' | 'reasoning' | 'read' | 'search' | 'edit' | 'command' | 'compact' | 'goal_check' | 'other'; id: string; name: string;
   text?: string; input?: Record<string, unknown>; output?: string; status?: 'running' | 'ok' | 'failed';
 }
-export interface SessionRound { number: number; inputs: SessionInput[]; steps: SessionStep[]; state: SessionState; conclusion?: string; durationMs?: number; outputTokens?: number; outputDurationMs?: number; lastRequestOutputTokens?: number; lastRequestDurationMs?: number; thinkingTokens?: number; source?: 'terminal'; diff?: { attempt: number; index: number; files: number; additions: number; deletions: number; fileList?: LocalDiffFile[]; error?: string }; intervention?: { id: number; category: InterventionCategory; subtype: string; reason?: string };
+export interface SessionRound { number: number; inputs: SessionInput[]; steps: SessionStep[]; state: SessionState; conclusion?: string; durationMs?: number; outputTokens?: number; outputDurationMs?: number; lastRequestOutputTokens?: number; lastRequestDurationMs?: number; thinkingTokens?: number; source?: 'terminal'; goalContinuation?: boolean; goalContinuationIndex?: number; diff?: { attempt: number; index: number; files: number; additions: number; deletions: number; fileList?: LocalDiffFile[]; error?: string }; intervention?: { id: number; category: InterventionCategory; subtype: string; reason?: string };
   /** 这一轮实际说话的 Agent（本会话交接后同一会话里会有多个） */
   agent?: { id: string; engine: string };
   /** 本会话交接后目标 Agent 的第一轮：在它上方画交接分隔 */
@@ -471,6 +516,7 @@ export interface ProcessPolicySettings {
   idleTimeoutMs: number;
   maxIdleHotProcesses: number;
   autoRetireOutdatedCodex: boolean;
+  goalLongRunRemindMinutes?: number;
 }
 
 export interface ProcessPolicyUpdateResponse extends ProcessPolicySettings {
@@ -537,6 +583,7 @@ export interface Session {
   model?: SessionModelState;
   effort?: SessionEffortState;
   contextUsage?: SessionContextUsage;
+  goal?: SessionGoalState;
   handoff?: { at: string; mode: 'now' | 'wait' | 'interrupt'; command: string };
   history?: SessionHistoryMeta;
   handoffReady?: { available: boolean; round?: number; reason?: string };
@@ -719,6 +766,7 @@ export interface SessionStreamPatch {
   pendingInputs: SessionInput[];
   approvals: StageApproval[];
   contextUsage?: SessionContextUsage;
+  goal?: SessionGoalState | null;
   systemEvents?: SessionSystemEvent[];
   lastActivityAt?: string;
   waitingSince?: string;
@@ -779,6 +827,10 @@ export function applySessionStreamPatch(item: CockpitItem, patch: SessionStreamP
     ...(history ? { history } : {}),
   };
   if (patch.contextUsage !== undefined) nextSession.contextUsage = patch.contextUsage;
+  if (patch.goal !== undefined) {
+    if (patch.goal === null) delete nextSession.goal;
+    else nextSession.goal = patch.goal;
+  }
   if (patch.systemEvents !== undefined) nextSession.systemEvents = patch.systemEvents;
   if (patch.lastActivityAt !== undefined) nextSession.lastActivityAt = patch.lastActivityAt;
   else if (patch.state !== 'running') delete nextSession.lastActivityAt;
@@ -786,6 +838,72 @@ export function applySessionStreamPatch(item: CockpitItem, patch: SessionStreamP
   if (patch.waitingSince !== undefined) nextSession.waitingSince = patch.waitingSince;
   else delete nextSession.waitingSince;
   return { ...item, session: nextSession };
+}
+
+export function goalStatusLabel(status: SessionGoalStatus): string {
+  switch (status) {
+    case 'active': return '进行中的目标';
+    case 'paused': return '已暂停目标';
+    case 'blocked': return '目标已受阻';
+    case 'usageLimited': return '额度受限暂停';
+    case 'budgetLimited': return '预算已用尽';
+    case 'complete': return '目标已完成';
+    case 'cancelling': return '正在解除目标…';
+  }
+}
+
+export function formatGoalElapsed(
+  goal: Pick<SessionGoalState, 'startedAt' | 'updatedAt' | 'timeUsedSeconds' | 'status'>,
+  nowMs = Date.now(),
+): string {
+  let seconds: number;
+  if (goal.status === 'active' || goal.status === 'cancelling') {
+    const startMs = Date.parse(goal.startedAt);
+    const wall = Number.isFinite(startMs) ? Math.max(0, Math.floor((nowMs - startMs) / 1000)) : 0;
+    seconds = typeof goal.timeUsedSeconds === 'number' && goal.timeUsedSeconds > wall ? goal.timeUsedSeconds : wall;
+  } else if (typeof goal.timeUsedSeconds === 'number' && goal.timeUsedSeconds >= 0) {
+    seconds = Math.floor(goal.timeUsedSeconds);
+  } else {
+    const startMs = Date.parse(goal.startedAt);
+    const endMs = Date.parse(goal.updatedAt);
+    seconds = Number.isFinite(startMs) && Number.isFinite(endMs) ? Math.max(0, Math.floor((endMs - startMs) / 1000)) : 0;
+  }
+  if (seconds < 60) return `${seconds}s`;
+  const mins = Math.floor(seconds / 60);
+  const secs = seconds % 60;
+  if (mins < 60) return `${mins}m ${String(secs).padStart(2, '0')}s`;
+  const hours = Math.floor(mins / 60);
+  const remMins = mins % 60;
+  return `${hours}h ${String(remMins).padStart(2, '0')}m`;
+}
+
+function formatCompactTokens(tokens: number): string {
+  if (tokens >= 1_000_000) return `${(tokens / 1_000_000).toFixed(tokens >= 10_000_000 ? 0 : 1)}M`;
+  if (tokens >= 1_000) return `${(tokens / 1_000).toFixed(tokens >= 100_000 ? 0 : 1)}k`;
+  return String(Math.round(tokens));
+}
+
+export function formatGoalTokenProgress(goal: Pick<SessionGoalState, 'tokensUsed' | 'tokenBudget'>): string | undefined {
+  const used = typeof goal.tokensUsed === 'number' && Number.isFinite(goal.tokensUsed) && goal.tokensUsed >= 0 ? goal.tokensUsed : undefined;
+  const budget = typeof goal.tokenBudget === 'number' && Number.isFinite(goal.tokenBudget) && goal.tokenBudget > 0 ? goal.tokenBudget : undefined;
+  if (budget !== undefined && used !== undefined) return `${formatCompactTokens(used)} / ${formatCompactTokens(budget)} tokens`;
+  if (budget !== undefined) return `预算 ${formatCompactTokens(budget)} tokens`;
+  if (used !== undefined && used > 0) return `${formatCompactTokens(used)} tokens`;
+  return undefined;
+}
+
+/** 解析用户输入的 token 预算（支持 `200k` / `1.5m` / `50000`；空串返回 `null` 表示不限；无效返回 `undefined`）。 */
+export function parseTokenBudgetInput(raw: string): number | null | undefined {
+  const clean = raw.trim().toLowerCase().replace(/,/g, '');
+  if (!clean) return null;
+  const match = /^(\d+(?:\.\d+)?)\s*([km])?$/.exec(clean);
+  if (!match) return undefined;
+  const base = Number(match[1]);
+  if (!Number.isFinite(base) || base <= 0) return undefined;
+  const unit = match[2];
+  const value = Math.round(unit === 'm' ? base * 1_000_000 : unit === 'k' ? base * 1_000 : base);
+  if (value <= 0 || value > 100_000_000) return undefined;
+  return value;
 }
 
 /** 前端会话视图有界 LRU 缓存（默认保留最近 20 个会话），切换左侧会话时秒显缓存态再静默对账。 */
@@ -1556,6 +1674,7 @@ export type ProcessBlock =
   | { kind: 'text'; id: string; text: string }
   | { kind: 'reasoning'; id: string; text: string; status: 'running' | 'ok' | 'failed' }
   | { kind: 'compact'; id: string; label: string; status: 'running' | 'ok' | 'failed' }
+  | { kind: 'goal_check'; id: string; label: string; detail?: string; status: 'running' | 'ok' | 'failed' }
   | { kind: 'images'; id: string; images: ProcessViewedImage[] }
   | { kind: 'activity'; id: string; steps: SessionStep[]; icon: ActivityIconKind; label: string; single: boolean }
   | { kind: 'running'; id: string; step: SessionStep };
@@ -1673,6 +1792,14 @@ export function buildProcessBlocks(
       const status = step.status === 'running' ? 'running' : step.status === 'failed' ? 'failed' : 'ok';
       const label = status === 'running' ? '正在自动压缩上下文…' : status === 'failed' ? '自动压缩上下文失败' : '上下文已自动压缩';
       blocks.push({ kind: 'compact', id: step.id, label, status });
+      continue;
+    }
+    if (step.kind === 'goal_check') {
+      flushTools();
+      const status = step.status === 'running' ? 'running' : step.status === 'ok' ? 'ok' : 'failed';
+      const label = step.name?.trim() || '目标校验未通过';
+      const detail = step.text?.trim() || undefined;
+      blocks.push({ kind: 'goal_check', id: step.id, label, ...(detail ? { detail } : {}), status });
       continue;
     }
     if (step.kind === 'reasoning') {

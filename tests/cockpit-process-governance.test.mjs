@@ -176,11 +176,11 @@ test('process policy prefs persist atomically with 0600 permissions and override
     assert.equal(initial.autoRetireOutdatedCodex, DEFAULT_AUTO_RETIRE_OUTDATED_CODEX);
 
     const saved = writeProcessPrefs(dir, { idleTimeoutMs: 15 * 60_000, maxIdleHotProcesses: 2, autoRetireOutdatedCodex: false });
-    assert.deepEqual(saved, { idleTimeoutMs: 15 * 60_000, maxIdleHotProcesses: 2, autoRetireOutdatedCodex: false });
+    assert.deepEqual(saved, { idleTimeoutMs: 15 * 60_000, maxIdleHotProcesses: 2, autoRetireOutdatedCodex: false, goalLongRunRemindMinutes: 60 });
     assert.deepEqual(resolveProcessSettings(dir), saved);
 
     const patched = writeProcessPrefs(dir, { maxIdleHotProcesses: 4 });
-    assert.deepEqual(patched, { idleTimeoutMs: 15 * 60_000, maxIdleHotProcesses: 4, autoRetireOutdatedCodex: false });
+    assert.deepEqual(patched, { idleTimeoutMs: 15 * 60_000, maxIdleHotProcesses: 4, autoRetireOutdatedCodex: false, goalLongRunRemindMinutes: 60 });
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
@@ -482,7 +482,7 @@ test('Desktop UX: hibernated sessions keep calm status, enabled composer, switch
   let parkedIdleCalled = false;
   let parkedSingleId;
   const processSnap = {
-    settings: { idleTimeoutMs: 30 * 60_000, maxIdleHotProcesses: 3, autoRetireOutdatedCodex: true },
+    settings: { idleTimeoutMs: 30 * 60_000, maxIdleHotProcesses: 3, autoRetireOutdatedCodex: true, goalLongRunRemindMinutes: 60 },
     summary: { totalLive: 2, running: 1, idle: 1, outdated: 1, elsewhere: 0, hibernated: 1, byEngine: { codex: 1, 'claude-code': 1, agy: 0 } },
     items: [
       {
@@ -608,9 +608,10 @@ test('Desktop UX: hibernated sessions keep calm status, enabled composer, switch
   const form = root.querySelector('[data-proc-settings-form]');
   form.querySelector('select[name="idleTimeoutMinutes"]').value = '15';
   form.querySelector('input[name="maxIdleHotProcesses"]').value = '2';
+  form.querySelector('select[name="goalLongRunRemindMinutes"]').value = '120';
   form.dispatchEvent(new dom.window.Event('submit', { bubbles: true, cancelable: true }));
   await until(() => Boolean(savedPatch) && !root.querySelector('[data-proc-park="wi-live-codex"]')?.disabled, 3_000, 'policy patch settled');
-  assert.deepEqual(savedPatch, { idleTimeoutMs: 15 * 60_000, maxIdleHotProcesses: 2, autoRetireOutdatedCodex: true });
+  assert.deepEqual(savedPatch, { idleTimeoutMs: 15 * 60_000, maxIdleHotProcesses: 2, autoRetireOutdatedCodex: true, goalLongRunRemindMinutes: 120 });
 
   // Single park button
   root.querySelector('[data-proc-park="wi-live-codex"]').click();

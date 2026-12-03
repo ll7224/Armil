@@ -207,9 +207,9 @@ test('LocalSkillCatalog discovers skills across all 3 engines, tracks shadowing 
     err => err instanceof SkillCatalogError && err.status === 415,
   );
 
-  // `/` 目录校验：new 模式仅含 UI 子菜单，session 模式含无头白名单命令且过滤 TUI 命令 (/vim, /theme)
+  // `/` 目录校验：new 模式含 UI 子菜单 + 无需活跃会话的 /goal，session 模式含无头白名单命令且过滤 TUI 命令 (/vim, /theme)
   const newSlash = catalog.slashCatalog({ engine: 'claude-code', scope: 'new', project });
-  assert.deepEqual(newSlash.commands.map(c => c.name), ['model', 'effort', 'mode']);
+  assert.deepEqual(newSlash.commands.map(c => c.name), ['model', 'effort', 'mode', 'goal']);
   assert.equal(newSlash.skills.filter(s => s.name === 'grill-me').length, 1, 'shadowed duplicate removed from slash catalog');
   assert.equal(newSlash.skills.find(s => s.name === 'grill-me')?.overridesGlobal, true);
 

@@ -9,7 +9,7 @@ import { randomUUID } from 'node:crypto';
 import { existsSync, readFileSync } from 'node:fs';
 import { createServer, type IncomingMessage, type RequestListener, type Server, type ServerResponse } from 'node:http';
 import { createServer as createHttpsServer } from 'node:https';
-import { buildOpenApiDocument, CockpitProjectsAddSchema, CockpitProjectsAddResponseSchema, CockpitProjectInspectSchema, CockpitProjectInspectResultSchema, CockpitProjectPatchSchema, CockpitProjectPatchResponseSchema, CockpitProjectsOrderSchema, CockpitProjectsOrderResponseSchema, CockpitProjectRemoveSchema, CockpitProjectRemoveResponseSchema, RepositoryCheckSchema, ProjectInspectionSchema, ProjectSuggestionsDecisionSchema, ProjectPlanDecisionSchema, DiscussionPostSchema, WorkItemControlSchema, WorkItemInstructionInputSchema, WorkItemInstructionDecisionSchema, WorkItemInstructionSchema, WorkItemRelationInputSchema, WorkItemRelationSchema, WorkItemRelationDecisionSchema, WorkItemRelationRemoveSchema, CandidateDecisionSchema, ClarificationAnswerSchema, EscalationDecisionSchema, GateDecisionSchema, NewWorkItemSchema, ThresholdConfirmSchema, MachineSettingsSchema, WorkItemArchiveSchema, SessionArchiveSchema, SessionDeletePreviewSchema, SessionDeleteSchema, SessionWorktreeUnloadResultSchema, SessionWorktreeRehydrateResultSchema, SessionWorktreePinSchema, SessionWorktreePinResultSchema, SessionWorktreeApplyResultSchema, SessionWorktreeBranchSchema, SessionWorktreeBranchResultSchema, SessionWorktreeDiscardSnapshotResultSchema, WorktreeSettingsPatchSchema, WorktreeSettingsSchema, WorktreeInventoryResponseSchema, WorktreeCleanupRequestSchema, WorktreeCleanupResultSchema, ProcessPolicyPatchSchema, ProcessPolicyUpdateResponseSchema, ProcessInventoryResponseSchema, SessionParkRequestSchema, SessionParkResultSchema, ParkIdleProcessesResultSchema, WorktreeFileWriteSchema, PolicySetSchema, StageInputSchema, StageCommandSchema, StageApprovalDecisionSchema, PermissionModeSchema, SessionModelChangeSchema, SessionEffortChangeSchema, CockpitEngineRefreshSchema, CockpitSkillsRefreshSchema, CockpitSkillToggleSchema, InterventionSummarySchema, InterventionCorrectionSchema, SessionEscapeSchema, SessionHandoffSchema, SessionSwitchSchema, SessionForkSummarySchema, SessionHistoryPageSchema } from './api-contract.js';
+import { buildOpenApiDocument, CockpitProjectsAddSchema, CockpitProjectsAddResponseSchema, CockpitProjectInspectSchema, CockpitProjectInspectResultSchema, CockpitProjectPatchSchema, CockpitProjectPatchResponseSchema, CockpitProjectsOrderSchema, CockpitProjectsOrderResponseSchema, CockpitProjectRemoveSchema, CockpitProjectRemoveResponseSchema, RepositoryCheckSchema, ProjectInspectionSchema, ProjectSuggestionsDecisionSchema, ProjectPlanDecisionSchema, DiscussionPostSchema, WorkItemControlSchema, WorkItemInstructionInputSchema, WorkItemInstructionDecisionSchema, WorkItemInstructionSchema, WorkItemRelationInputSchema, WorkItemRelationSchema, WorkItemRelationDecisionSchema, WorkItemRelationRemoveSchema, CandidateDecisionSchema, ClarificationAnswerSchema, EscalationDecisionSchema, GateDecisionSchema, NewWorkItemSchema, ThresholdConfirmSchema, MachineSettingsSchema, WorkItemArchiveSchema, SessionArchiveSchema, SessionDeletePreviewSchema, SessionDeleteSchema, SessionWorktreeUnloadResultSchema, SessionWorktreeRehydrateResultSchema, SessionWorktreePinSchema, SessionWorktreePinResultSchema, SessionWorktreeApplyResultSchema, SessionWorktreeBranchSchema, SessionWorktreeBranchResultSchema, SessionWorktreeDiscardSnapshotResultSchema, WorktreeSettingsPatchSchema, WorktreeSettingsSchema, WorktreeInventoryResponseSchema, WorktreeCleanupRequestSchema, WorktreeCleanupResultSchema, ProcessPolicyPatchSchema, ProcessPolicyUpdateResponseSchema, ProcessInventoryResponseSchema, SessionParkRequestSchema, SessionParkResultSchema, ParkIdleProcessesResultSchema, WorktreeFileWriteSchema, PolicySetSchema, StageInputSchema, StageCommandSchema, StageGoalSetSchema, StageGoalResumeSchema, StageGoalClearSchema, StageApprovalDecisionSchema, PermissionModeSchema, SessionModelChangeSchema, SessionEffortChangeSchema, CockpitEngineRefreshSchema, CockpitSkillsRefreshSchema, CockpitSkillToggleSchema, InterventionSummarySchema, InterventionCorrectionSchema, SessionEscapeSchema, SessionHandoffSchema, SessionSwitchSchema, SessionForkSummarySchema, SessionHistoryPageSchema } from './api-contract.js';
 import { isBlockedStage, WorkItemControlError } from './work-item-control.js';
 import { diffStreamRound, roundBaseline, type StreamRoundBaseline } from './session-stream.js';
 import type { TaskScheduler } from './scheduler.js';
@@ -315,6 +315,23 @@ async function readJson(req: IncomingMessage, maxBytes = MAX_BODY_BYTES): Promis
   }
   try {
     return JSON.parse(Buffer.concat(chunks).toString('utf8'));
+  } catch {
+    throw new HttpError(400, '请求体不是合法 JSON');
+  }
+}
+
+async function readOptionalJson(req: IncomingMessage, maxBytes = MAX_BODY_BYTES): Promise<unknown> {
+  const chunks: Buffer[] = [];
+  let size = 0;
+  for await (const chunk of req) {
+    size += (chunk as Buffer).length;
+    if (size > maxBytes) throw new HttpError(413, '请求体过大');
+    chunks.push(chunk as Buffer);
+  }
+  const text = Buffer.concat(chunks).toString('utf8').trim();
+  if (!text) return {};
+  try {
+    return JSON.parse(text);
   } catch {
     throw new HttpError(400, '请求体不是合法 JSON');
   }
@@ -1059,10 +1076,10 @@ export function createTaskCenterHandler(deps: TaskCenterApiDeps): RequestListene
         sess.workspace?.mode, sess.workspace?.state, sess.workspace?.branch, sess.workspace?.userBranch,
         sess.workspace?.pinned, sess.workspace?.appliedAt, sess.workspace?.hookError,
       ]);
-      /** 轮次以外、每次推送都整份带上的小字段（输入队列、审批、用量等）的序列化，用来判断有没有变化 */
+      /** 轮次以外、每次推送都整份带上的小字段（输入队列、审批、用量、目标状态等）的序列化，用来判断有没有变化 */
       const sideFingerprint = (sess: ReturnType<typeof sessionForWorkItem>) => JSON.stringify([
         sess.state, sess.rounds.length, sess.pendingInputs, sess.approvals,
-        sess.contextUsage, sess.systemEvents, sess.lastActivityAt, sess.waitingSince,
+        sess.contextUsage, sess.goal ?? null, sess.systemEvents, sess.lastActivityAt, sess.waitingSince,
       ]);
 
       let revision = 0;
@@ -1117,6 +1134,7 @@ export function createTaskCenterHandler(deps: TaskCenterApiDeps): RequestListene
             pendingInputs: fastFull.pendingInputs,
             approvals: fastFull.approvals,
             ...(fastFull.contextUsage ? { contextUsage: fastFull.contextUsage } : {}),
+            goal: fastFull.goal ?? null,
             ...(fastFull.systemEvents ? { systemEvents: fastFull.systemEvents } : {}),
             ...(fastFull.lastActivityAt ? { lastActivityAt: fastFull.lastActivityAt } : {}),
             ...(fastFull.waitingSince ? { waitingSince: fastFull.waitingSince } : {}),
@@ -2772,6 +2790,109 @@ export function createTaskCenterHandler(deps: TaskCenterApiDeps): RequestListene
         throw new HttpError(/暂不支持原生命令/.test(message) ? 400 : 409, message);
       }
     }
+    const stageGoal = /^\/api\/v1\/stages\/([^/]+)\/goal(?:\/(pause|resume))?$/.exec(path);
+    if (stageGoal && (method === 'POST' || (method === 'DELETE' && !stageGoal[2]))) {
+      const stage = store.getStageTask(decodeURIComponent(stageGoal[1]));
+      if (!stage) throw new HttpError(404, `阶段不存在: ${stageGoal[1]}`);
+      const item = store.getWorkItem(stage.workItemId);
+      if (!deps.cockpit || item?.template !== 'session' || !getCockpitProjectSet().has(item.projectId)) {
+        throw new HttpError(409, '仅本机驾驶舱会话支持原生目标模式');
+      }
+      if (item.archivedAt) throw new HttpError(409, '会话已归档，请先取消归档后再操作');
+      if (String(stage.attempts) !== url.searchParams.get('attempt')) throw new HttpError(409, '执行尝试已变化，请刷新后操作');
+      const action = stageGoal[2];
+      const mapGoalError = (error: Error) => new HttpError(
+        /不能为空|不支持设置 token 预算|不支持暂停目标|不支持恢复目标|不支持原生目标模式/.test(error.message) ? 400 : 409,
+        error.message,
+      );
+
+      if (method === 'POST' && !action) {
+        const parsed = StageGoalSetSchema.safeParse(await readJson(req));
+        if (!parsed.success) throw new HttpError(400, parsed.error.issues[0]?.message ?? '目标设置参数无效');
+        if (typeof deps.cockpit.executor.setGoal !== 'function') throw new HttpError(409, '当前执行器不支持目标模式');
+        if (deps.cockpit.executor.isParked(stage) || Boolean(deps.cockpit.executor.canWakeResume?.(stage))) {
+          const queued = await wakeParkedStage(
+            deps,
+            item,
+            stage,
+            () => deps.cockpit!.executor.queueWakeupGoal(stage, {
+              kind: 'set',
+              objective: parsed.data.objective,
+              ...(parsed.data.tokenBudget !== undefined ? { tokenBudget: parsed.data.tokenBudget } : {}),
+            }, ADMIN_ACTOR),
+            mapGoalError,
+          );
+          return send(res, 202, queued);
+        }
+        try {
+          const result = await deps.cockpit.executor.setGoal(stage, parsed.data, ADMIN_ACTOR);
+          return send(res, 202, result);
+        } catch (error) {
+          throw mapGoalError(error as Error);
+        }
+      }
+
+      if (method === 'POST' && action === 'pause') {
+        if (typeof deps.cockpit.executor.pauseGoal !== 'function') throw new HttpError(409, '当前执行器不支持暂停目标');
+        try {
+          const result = await deps.cockpit.executor.pauseGoal(stage, ADMIN_ACTOR);
+          return send(res, 202, result);
+        } catch (error) {
+          throw mapGoalError(error as Error);
+        }
+      }
+
+      if (method === 'POST' && action === 'resume') {
+        const parsed = StageGoalResumeSchema.safeParse(await readOptionalJson(req));
+        if (!parsed.success) throw new HttpError(400, parsed.error.issues[0]?.message ?? '恢复目标参数无效');
+        if (typeof deps.cockpit.executor.resumeGoal !== 'function') throw new HttpError(409, '当前执行器不支持恢复目标');
+        if (deps.cockpit.executor.isParked(stage) || Boolean(deps.cockpit.executor.canWakeResume?.(stage))) {
+          const queued = await wakeParkedStage(
+            deps,
+            item,
+            stage,
+            () => deps.cockpit!.executor.queueWakeupGoal(stage, {
+              kind: 'resume',
+              ...(parsed.data.tokenBudget !== undefined ? { tokenBudget: parsed.data.tokenBudget } : {}),
+            }, ADMIN_ACTOR),
+            mapGoalError,
+          );
+          return send(res, 202, queued);
+        }
+        try {
+          const result = await deps.cockpit.executor.resumeGoal(stage, parsed.data, ADMIN_ACTOR);
+          return send(res, 202, result);
+        } catch (error) {
+          throw mapGoalError(error as Error);
+        }
+      }
+
+      // DELETE /api/v1/stages/:id/goal
+      const parsedBody = StageGoalClearSchema.safeParse(await readOptionalJson(req));
+      if (!parsedBody.success) throw new HttpError(400, parsedBody.error.issues[0]?.message ?? '解除目标参数无效');
+      const queryConfirm = url.searchParams.get('confirmInterrupt');
+      const confirmInterrupt = parsedBody.data.confirmInterrupt ?? (queryConfirm === 'true' || queryConfirm === '1');
+      if (typeof deps.cockpit.executor.clearGoal !== 'function') throw new HttpError(409, '当前执行器不支持解除目标');
+      if (deps.cockpit.executor.isParked(stage) || Boolean(deps.cockpit.executor.canWakeResume?.(stage))) {
+        if (deps.cockpit.executor.tryClearParkedGoalLocally?.(stage)) {
+          return send(res, 202, { ok: true });
+        }
+        const queued = await wakeParkedStage(
+          deps,
+          item,
+          stage,
+          () => deps.cockpit!.executor.queueWakeupGoal(stage, { kind: 'clear' }, ADMIN_ACTOR),
+          mapGoalError,
+        );
+        return send(res, 202, queued);
+      }
+      try {
+        const result = await deps.cockpit.executor.clearGoal(stage, { confirmInterrupt }, ADMIN_ACTOR);
+        return send(res, result.requiresConfirmation ? 200 : 202, result);
+      } catch (error) {
+        throw mapGoalError(error as Error);
+      }
+    }
     // 直接接管 / 打断这一步 / 交还（PC-07 第二片）：接管期间总管只旁观，交还前核对基线
     const stageControl = /^\/api\/v1\/stages\/([^/]+)\/(takeover|interrupt|handback)$/.exec(path);
     if (stageControl && method === 'POST') {
@@ -2937,6 +3058,11 @@ export function createTaskCenterHandler(deps: TaskCenterApiDeps): RequestListene
               project,
             });
           }
+          if (input.goalMode?.enabled) {
+            if (input.goalMode.tokenBudget !== undefined && input.goalMode.tokenBudget !== null && selectedAgent.engine !== 'codex') {
+              throw new HttpError(400, '仅 Codex 支持设置目标 token 预算上限');
+            }
+          }
           try {
             input.permissionMode = normalizePermissionMode(selectedAgent.engine, input.permissionMode ?? selectedAgent.permissionMode ?? 'auto');
             if (input.model !== undefined) {
@@ -2955,6 +3081,7 @@ export function createTaskCenterHandler(deps: TaskCenterApiDeps): RequestListene
           if (input.model !== undefined) throw new HttpError(400, '启动模型仅适用于本机驾驶舱会话');
           if (input.effort !== undefined) throw new HttpError(400, '思考强度仅适用于本机驾驶舱会话');
           if (input.workspaceMode !== undefined || input.workspaceBaseRef !== undefined) throw new HttpError(400, '工作区模式仅适用于本机驾驶舱会话');
+          if (input.goalMode !== undefined) throw new HttpError(400, '目标模式仅适用于本机驾驶舱会话');
         }
         if (input.machineId) {
           // 机器准入在发布时核对一次；之后机器被吊销或改了项目范围，调度时停在等待并写明原因

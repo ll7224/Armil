@@ -83,6 +83,43 @@ export class CoreClient {
       body: JSON.stringify({ name, ...(args ? { args } : {}) }),
     });
   }
+  setSessionGoal(
+    stageId: string,
+    attempt: number,
+    payload: { objective: string; tokenBudget?: number | null },
+  ): Promise<import('./cockpit.js').GoalActionResult> {
+    return this.request(`/api/v1/stages/${encodeURIComponent(stageId)}/goal?attempt=${attempt}`, {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
+  }
+  pauseSessionGoal(stageId: string, attempt: number): Promise<import('./cockpit.js').GoalActionResult> {
+    return this.request(`/api/v1/stages/${encodeURIComponent(stageId)}/goal/pause?attempt=${attempt}`, {
+      method: 'POST',
+      body: '{}',
+    });
+  }
+  resumeSessionGoal(
+    stageId: string,
+    attempt: number,
+    payload?: { tokenBudget?: number | null },
+  ): Promise<import('./cockpit.js').GoalActionResult> {
+    return this.request(`/api/v1/stages/${encodeURIComponent(stageId)}/goal/resume?attempt=${attempt}`, {
+      method: 'POST',
+      body: JSON.stringify(payload ?? {}),
+    });
+  }
+  clearSessionGoal(
+    stageId: string,
+    attempt: number,
+    options?: { confirmInterrupt?: boolean },
+  ): Promise<import('./cockpit.js').GoalActionResult> {
+    const query = options?.confirmInterrupt ? `&confirmInterrupt=true` : '';
+    return this.request(`/api/v1/stages/${encodeURIComponent(stageId)}/goal?attempt=${attempt}${query}`, {
+      method: 'DELETE',
+      body: JSON.stringify(options ?? {}),
+    });
+  }
   /** 上传一个附件：请求体是文件原始字节，文件名经 X-Attachment-Name（URI 编码）传 */
   uploadAttachment(file: Blob, name: string): Promise<import('./cockpit.js').SessionAttachment> {
     return this.request('/api/v1/attachments', { method: 'POST', body: file,

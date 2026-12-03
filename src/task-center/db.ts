@@ -1469,6 +1469,7 @@ export const MIGRATIONS: ReadonlyArray<{ version: number; sql: string }> = [
     `,
   },
   { version: 59, sql: `ALTER TABLE local_accounts ADD COLUMN credential_slot TEXT;` },
+  { version: 60, sql: `ALTER TABLE work_items ADD COLUMN goal_mode_json TEXT;` },
 ];
 
 /** 当前代码期望的结构版本 */
