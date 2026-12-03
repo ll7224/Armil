@@ -18,7 +18,7 @@ import { CockpitSchema, SessionSchema, TaskEventSchema } from '../src/task-cente
 import { parseCodexRolloutRounds, parseCodexSessionRounds } from '../src/task-center/codex-session.ts';
 import { codexApprovalLine, codexEndedRequests, codexServerRequest } from '../src/task-center/codex-live.ts';
 import { approvalDetail, AttemptInbox, checkAnswers, claudeApprovalRequest, questionsOf } from '../src/task-center/live-input.ts';
-import { SESSION_STATUS_PROMPT } from '../src/task-center/session.ts';
+import { CODEX_THREAD_STATUS_PROMPT, SESSION_STATUS_PROMPT } from '../src/task-center/session.ts';
 
 const lines = messages => messages.map(message => JSON.stringify(message)).join('\n');
 const git = (cwd, ...args) => execFileSync('git', ['-C', cwd, ...args], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }).trim();
@@ -291,7 +291,8 @@ test('Codex new threads carry the status convention as developerInstructions; le
   await until(() => h.session().rounds.length === 2 && h.session().state === 'review');
   const sent = h.requests();
   const start = sent.find(message => message.method === 'thread/start');
-  assert.equal(start.params.developerInstructions, SESSION_STATUS_PROMPT);
+  assert.equal(start.params.developerInstructions, CODEX_THREAD_STATUS_PROMPT);
+  assert.ok(start.params.developerInstructions.startsWith(SESSION_STATUS_PROMPT));
   const turnTexts = sent.filter(message => message.method === 'turn/start').map(message => message.params.input.map(block => block.text ?? '').join(''));
   assert.equal(turnTexts.length, 2);
   assert.ok(turnTexts.every(text => !text.includes(SESSION_STATUS_PROMPT)), '新线程的每轮消息不再拼状态约定');

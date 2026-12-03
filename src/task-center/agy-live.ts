@@ -3,7 +3,7 @@ import { existsSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import type { ApprovalRequest, AttemptInbox, InboxEntry, InlineImage, TurnSignal } from './live-input.js';
 import { inlineImages, publicAttachment, type DeliveredAttachment } from './attachments.js';
-import { cloneSessionRound, entryDelivered, inputAttachments, inputSkills, mergeSessionContextUsage, nonNegativeInt, positiveInt, promptCacheFields, selectSingleRequestMetric, sessionConclusion, syncRoundInputDelivery, type IncrementalReplayParser, type SessionContextUsage, type SessionRound, type SessionState, type SessionStep, type SessionStepKind, type SingleRequestMetric } from './session.js';
+import { cloneSessionGoalState, cloneSessionRound, entryDelivered, goalCapabilitiesForEngine, inputAttachments, inputSkills, mergeSessionContextUsage, nonNegativeInt, positiveInt, promptCacheFields, selectSingleRequestMetric, sessionConclusion, syncRoundInputDelivery, type IncrementalReplayParser, type SessionContextUsage, type SessionGoalState, type SessionRound, type SessionState, type SessionStep, type SessionStepKind, type SingleRequestMetric } from './session.js';
 import type { AgyPermissionMode, CockpitPermissionMode } from './permission.js';
 import { coerceStoredPermissionMode } from './permission.js';
 import { parseAgyConfigOptions, parseAgyThoughtOptions } from './session-model.js';
@@ -56,8 +56,125 @@ interface AgyState {
   availableCommands?: Array<{ name: string; description?: string; argumentHint?: string }>;
   /** ACP usage_update 上报的最近一次上下文窗口占用 */
   contextUsage?: SessionContextUsage;
+  /** 最近一次已知的目标模式状态（供休眠恢复后延续展示与解除判定） */
+  goal?: SessionGoalState;
   ready?: boolean;
   failure?: string;
+}
+
+export const AGY_GOAL_COMPLETE_MARKER = '<!-- GOAL_COMPLETE -->';
+export const AGY_GOAL_CANCELLED_MARKER = '<!-- GOAL_CANCELLED -->';
+export const AGY_GOAL_CANCEL_PROMPT = '用户已取消当前目标，请不要再继续执行任何工具或任务，请立即只输出 <!-- GOAL_CANCELLED --> 来解除目标模式。';
+
+const AGY_GOAL_MARKER_TOKEN_RE = /<!--\s*GOAL_(COMPLETE|CANCELLED)\s*-->/g;
+const AGY_GOAL_MARKER_TEST = /<!--\s*GOAL_(?:COMPLETE|CANCELLED)\s*-->/;
+const AGY_GOAL_SUBCOMMANDS = new Set(['clear', 'stop', 'cancel', 'off', 'pause', 'resume']);
+
+/** 返回不在 Markdown 围栏代码块或行内反引号中的目标控制标记区间。 */
+function findAgyGoalMarkerSpans(text: string): Array<{ start: number; end: number; kind: 'complete' | 'cancelled' }> {
+  if (!text || !AGY_GOAL_MARKER_TEST.test(text)) return [];
+  const masked = text.split('');
+  let i = 0;
+  let inFence = false;
+  let fenceLen = 0;
+  let lineStart = true;
+  while (i < text.length) {
+    const ch = text[i];
+    if (lineStart) {
+      let j = i;
+      while (j < text.length && (text[j] === ' ' || text[j] === '\t')) j++;
+      if (j - i <= 3 && text[j] === '`') {
+        let k = j;
+        while (k < text.length && text[k] === '`') k++;
+        const ticks = k - j;
+        if (ticks >= 3) {
+          let lineEnd = text.indexOf('\n', k);
+          if (lineEnd < 0) lineEnd = text.length;
+          if (!inFence) {
+            inFence = true;
+            fenceLen = ticks;
+            for (let p = i; p < lineEnd; p++) masked[p] = ' ';
+          } else if (ticks >= fenceLen && text.slice(k, lineEnd).trim() === '') {
+            inFence = false;
+            fenceLen = 0;
+            for (let p = i; p < lineEnd; p++) masked[p] = ' ';
+          } else {
+            for (let p = i; p < lineEnd; p++) masked[p] = ' ';
+          }
+          i = lineEnd < text.length ? lineEnd + 1 : text.length;
+          lineStart = true;
+          continue;
+        }
+      }
+    }
+    if (inFence) {
+      if (ch !== '\n') masked[i] = ' ';
+      lineStart = ch === '\n';
+      i++;
+      continue;
+    }
+    if (ch === '`') {
+      let k = i;
+      while (k < text.length && text[k] === '`') k++;
+      const ticks = k - i;
+      const delim = '`'.repeat(ticks);
+      const close = text.indexOf(delim, k);
+      if (close >= 0) {
+        const end = close + ticks;
+        for (let p = i; p < end; p++) if (masked[p] !== '\n') masked[p] = ' ';
+        i = end;
+        lineStart = false;
+        continue;
+      }
+      i = k;
+      lineStart = false;
+      continue;
+    }
+    lineStart = ch === '\n';
+    i++;
+  }
+  const cleanText = masked.join('');
+  const spans: Array<{ start: number; end: number; kind: 'complete' | 'cancelled' }> = [];
+  for (const m of cleanText.matchAll(AGY_GOAL_MARKER_TOKEN_RE)) {
+    if (typeof m.index !== 'number') continue;
+    spans.push({
+      start: m.index,
+      end: m.index + m[0].length,
+      kind: m[1] === 'CANCELLED' ? 'cancelled' : 'complete',
+    });
+  }
+  return spans;
+}
+
+/** 剥离 agy 目标模式控制注释标记（跳过 Markdown 代码块与行内反引号），避免直接暴露给用户或干扰状态行解析。 */
+export function stripAgyGoalMarkers(text: string): string {
+  const spans = findAgyGoalMarkerSpans(text);
+  if (!spans.length) return text;
+  let out = '';
+  let cursor = 0;
+  for (const span of spans) {
+    out += text.slice(cursor, span.start);
+    cursor = span.end;
+  }
+  out += text.slice(cursor);
+  return out
+    .replace(/[ \t]+\n/g, '\n')
+    .replace(/\n{3,}/g, '\n\n')
+    .trim();
+}
+
+/** 检测文本中最后出现的非代码包裹 agy 目标结束/取消标记。 */
+export function detectAgyGoalMarker(text: string): 'complete' | 'cancelled' | undefined {
+  return findAgyGoalMarkerSpans(text).at(-1)?.kind;
+}
+
+/** 解析发送给 agy 的行首 `/goal <描述>` 提示词，提取目标正文。 */
+export function parseAgyGoalPrompt(text: string): string | undefined {
+  const match = /^\s*\/goal[ \t]+([\s\S]+)$/i.exec(text);
+  if (!match) return undefined;
+  const description = match[1].trim();
+  if (!description || AGY_GOAL_SUBCOMMANDS.has(description.toLowerCase())) return undefined;
+  return description;
 }
 
 function parseAgyUsagePayload(raw: unknown): SessionContextUsage | undefined {
@@ -685,6 +802,23 @@ function findTrailingConclusionIndex(steps: readonly SessionStep[]): number {
   return -1;
 }
 
+function stripRoundAgyGoalMarkers(round: SessionRound): void {
+  const next: SessionStep[] = [];
+  for (const step of round.steps) {
+    if (step.kind === 'text' && step.text && AGY_GOAL_MARKER_TEST.test(step.text)) {
+      const cleaned = stripAgyGoalMarkers(step.text);
+      if (cleaned) next.push({ ...step, text: cleaned });
+    } else {
+      next.push(step);
+    }
+  }
+  round.steps = next;
+  if (round.conclusion && AGY_GOAL_MARKER_TEST.test(round.conclusion)) {
+    const cleaned = stripAgyGoalMarkers(round.conclusion);
+    round.conclusion = cleaned || undefined;
+  }
+}
+
 function settleRoundConclusion(
   round: SessionRound,
   stopReason?: unknown,
@@ -692,6 +826,7 @@ function settleRoundConclusion(
   options: { clearAllNonDaemon?: boolean } = {},
 ): void {
   separateAgyRetryWarnings(round);
+  stripRoundAgyGoalMarkers(round);
   const conclusionIndex = findTrailingConclusionIndex(round.steps);
   const lastText = conclusionIndex >= 0 ? round.steps[conclusionIndex] : undefined;
   const conclusion = sessionConclusion(lastText?.text ?? '');
@@ -712,9 +847,14 @@ class AgyReplayParser implements IncrementalReplayParser {
   private _consumedBytes = 0;
   private _stableRounds: SessionRound[] = [];
   private _contextUsage?: SessionContextUsage;
+  private _goalState?: SessionGoalState;
+  private _goalCleared = false;
   private openRounds = new Map<number, SessionRound>();
   private completed = new Set<number>();
   private completedCommands = new Set<number>();
+  private activeCommandText = new Map<number, string>();
+  private roundGoalMarker = new Map<number, 'complete' | 'cancelled'>();
+  private roundTerminalWarning = new Set<number>();
   private used = new Set<number>();
   private tools = new Map<string, SessionStep>();
   private lastSettledSeq?: number;
@@ -731,8 +871,51 @@ class AgyReplayParser implements IncrementalReplayParser {
   get stableOffset(): number { return this._stableOffset; }
   get stableRounds(): SessionRound[] { return this._stableRounds; }
   get contextUsage(): SessionContextUsage | undefined { return this._contextUsage ? { ...this._contextUsage } : undefined; }
+  get goalState(): SessionGoalState | undefined { return cloneSessionGoalState(this._goalState); }
+  get goalCleared(): boolean { return this._goalCleared; }
   get hasOpenWakeup(): boolean { return this.wakeupSeqs.size > 0; }
   usedKeys(): ReadonlySet<string> { return new Set([...this.used].map(seq => String(seq))); }
+
+  private trackPromptGoal(entry: InboxEntry, rawText: string): void {
+    const objective = parseAgyGoalPrompt(rawText) ?? (typeof entry.text === 'string' ? parseAgyGoalPrompt(entry.text) : undefined);
+    if (!objective) {
+      if (this._goalState?.status === 'complete') {
+        this._goalState = undefined;
+        this._goalCleared = true;
+      }
+      return;
+    }
+    const at = entry.at || new Date().toISOString();
+    this._goalState = {
+      objective,
+      status: 'active',
+      capabilities: goalCapabilitiesForEngine('agy'),
+      startedAt: at,
+      updatedAt: at,
+      source: 'user',
+    };
+    this._goalCleared = false;
+  }
+
+  private applyDetectedGoalMarker(marker: 'complete' | 'cancelled' | undefined): void {
+    if (!marker) return;
+    const now = new Date().toISOString();
+    if (marker === 'cancelled') {
+      this._goalState = undefined;
+      this._goalCleared = true;
+      return;
+    }
+    if (this._goalState) {
+      const next: SessionGoalState = {
+        ...this._goalState,
+        status: 'complete',
+        updatedAt: now,
+      };
+      delete next.needsCancelMarker;
+      delete next.statusDetail;
+      this._goalState = next;
+    }
+  }
 
   needsFullReparse(newEntries?: InboxEntry[]): boolean {
     if (this.forceReparse) return true;
@@ -748,8 +931,13 @@ class AgyReplayParser implements IncrementalReplayParser {
     copy._consumedBytes = this._consumedBytes;
     copy._stableRounds = this._stableRounds.map(cloneSessionRound);
     copy._contextUsage = this._contextUsage ? { ...this._contextUsage } : undefined;
+    copy._goalState = cloneSessionGoalState(this._goalState);
+    copy._goalCleared = this._goalCleared;
     copy.completed = new Set(this.completed);
     copy.completedCommands = new Set(this.completedCommands);
+    copy.activeCommandText = new Map(this.activeCommandText);
+    copy.roundGoalMarker = new Map(this.roundGoalMarker);
+    copy.roundTerminalWarning = new Set(this.roundTerminalWarning);
     copy.used = new Set(this.used);
     copy.lastSettledSeq = this.lastSettledSeq;
     copy.wakeupSeqs = new Set(this.wakeupSeqs);
@@ -787,6 +975,7 @@ class AgyReplayParser implements IncrementalReplayParser {
           return cloned;
         }
         separateAgyRetryWarnings(cloned);
+        stripRoundAgyGoalMarkers(cloned);
         if (cloned.state === 'interrupted') {
           clearStaleRunningSteps(cloned.steps, { asFailed: true });
         } else if (this.wakeupSeqs.has(seq)) {
@@ -872,6 +1061,7 @@ class AgyReplayParser implements IncrementalReplayParser {
       };
       this.openRounds.set(entry.seq, round);
       this.used.add(entry.seq);
+      this.trackPromptGoal(entry, text);
       return;
     }
   }
@@ -900,6 +1090,7 @@ class AgyReplayParser implements IncrementalReplayParser {
     /** 正在处理的这一行在日志里的起始字节 */
     let lineStartOffset = this._consumedBytes;
     const commandPrompts = commandPromptEntries(entries);
+    const commandBySeq = new Map(commandPrompts.map(entry => [entry.seq, entry]));
     const commandSeqs = new Set(commandPrompts.map(entry => entry.seq));
     const promptBySeq = new Map(prompts.map(prompt => [prompt.entry.seq, prompt]));
     const ordered = () => prompts.map(prompt => prompt.entry.seq);
@@ -954,6 +1145,7 @@ class AgyReplayParser implements IncrementalReplayParser {
         const totalCreated = this._stableRounds.length + this.openRounds.size;
         round = { number: totalCreated + 1, inputs: [{ seq, text: entry.text ?? promptBySeq.get(seq)!.text, at: entry.at, delivered, ...inputAttachments(entry), ...inputSkills(entry) }], steps: [], state: 'running' };
         this.openRounds.set(seq, round); this.used.add(seq);
+        this.trackPromptGoal(entry, promptBySeq.get(seq)!.text);
       }
       return round;
     };
@@ -1052,8 +1244,21 @@ class AgyReplayParser implements IncrementalReplayParser {
           continue;
         }
         if (kind === 'current_mode_update' || kind === 'config_option_update' || kind === 'available_commands_update' || kind === 'session_info_update') continue;
-        // 维护类命令窗口（例如 agy /compact）内的流式输出由系统事件条消费，绝不新建轮次或重开上一轮
-        if (activeCommandSeq(lineStartOffset) !== undefined) continue;
+        // 维护类命令窗口（例如 agy /compact、目标解除指令）内的流式输出由系统事件条消费，绝不新建轮次或重开上一轮
+        const currentCmdSeq = activeCommandSeq(lineStartOffset);
+        if (currentCmdSeq !== undefined) {
+          const cmdEntry = commandBySeq.get(currentCmdSeq);
+          if (cmdEntry?.commandName === 'goal-cancel' && kind === 'agent_message_chunk') {
+            const content = update.content as Record<string, unknown> | undefined;
+            if (content?.type === 'text' && typeof content.text === 'string') {
+              const acc = (this.activeCommandText.get(currentCmdSeq) ?? '') + content.text;
+              this.activeCommandText.set(currentCmdSeq, acc);
+              const marker = detectAgyGoalMarker(acc);
+              if (marker) this.applyDetectedGoalMarker(marker);
+            }
+          }
+          continue;
+        }
         if (kind === 'tool_call_update') {
           const id = String(update.toolCallId ?? update.id ?? '');
           const openWakeupEntry = id && this.tools.has(id)
@@ -1091,7 +1296,27 @@ class AgyReplayParser implements IncrementalReplayParser {
           const content = update.content as Record<string, unknown> | undefined;
           if (content?.type === 'text' && typeof content.text === 'string') {
             if (activeSeq !== undefined && this.retryOnlyReopened.has(activeSeq)) addRetryWarnings(round, content.text);
-            else addText(round, content.text, activeSeq !== undefined && this.wakeupSeqs.has(activeSeq));
+            else {
+              addText(round, content.text, activeSeq !== undefined && this.wakeupSeqs.has(activeSeq));
+              const latestStepText = round.steps.at(-1)?.kind === 'text' ? (round.steps.at(-1)?.text ?? '') : content.text;
+              const marker = detectAgyGoalMarker(latestStepText);
+              if (marker) {
+                if (activeSeq !== undefined) this.roundGoalMarker.set(activeSeq, marker);
+                this.applyDetectedGoalMarker(marker);
+              }
+            }
+            if (hasAgyTerminalWarning(content.text)) {
+              if (activeSeq !== undefined) this.roundTerminalWarning.add(activeSeq);
+              if (this._goalState?.status === 'active') {
+                this._goalState = {
+                  ...this._goalState,
+                  status: 'usageLimited',
+                  needsCancelMarker: true,
+                  updatedAt: new Date().toISOString(),
+                  statusDetail: '模型额度受限或鉴权异常，本轮已停止',
+                };
+              }
+            }
             // 唤醒里的模型调用因额度用尽或鉴权失败而终止：没有 prompt 可回 end_turn，agy 之后也不再发任何东西，就此收尾
             if (activeSeq !== undefined && this.completed.has(activeSeq) && this.wakeupSeqs.has(activeSeq) && hasAgyTerminalWarning(content.text)) {
               this.settleWakeup(activeSeq, round, 'end_turn');
@@ -1102,6 +1327,15 @@ class AgyReplayParser implements IncrementalReplayParser {
         } else if (kind === 'turn_cancelled') {
           round.state = 'interrupted';
           clearStaleRunningSteps(round.steps, { asFailed: true });
+          if (this._goalState?.status === 'active') {
+            this._goalState = {
+              ...this._goalState,
+              status: 'paused',
+              needsCancelMarker: true,
+              updatedAt: new Date().toISOString(),
+              statusDetail: '已打断当前轮次，需确认解除以清空 agy 内部目标状态',
+            };
+          }
         }
         continue;
       }
@@ -1109,6 +1343,28 @@ class AgyReplayParser implements IncrementalReplayParser {
       const seq = Number(message.id);
       if (Number.isSafeInteger(seq) && commandSeqs.has(seq)) {
         this.completedCommands.add(seq);
+        const cmdEntry = commandBySeq.get(seq);
+        if (cmdEntry?.commandName === 'goal-cancel') {
+          const acc = this.activeCommandText.get(seq) ?? '';
+          const marker = detectAgyGoalMarker(acc);
+          if (marker) {
+            this.applyDetectedGoalMarker(marker);
+          } else if (message.error || message.result?.stopReason === 'cancelled') {
+            if (this._goalState) {
+              this._goalState = {
+                ...this._goalState,
+                status: 'paused',
+                needsCancelMarker: true,
+                updatedAt: new Date().toISOString(),
+                statusDetail: '目标取消指令未完成，请重试解除目标',
+              };
+            }
+          } else if (message.result?.stopReason === 'end_turn') {
+            this._goalState = undefined;
+            this._goalCleared = true;
+          }
+          this.activeCommandText.delete(seq);
+        }
         if (this.openRounds.size === 0) this._stableOffset = this._consumedBytes;
         continue;
       }
@@ -1127,7 +1383,40 @@ class AgyReplayParser implements IncrementalReplayParser {
       const resultDurationMs = positiveInt(message.result?.durationMs ?? message.result?.duration_ms);
       if (resultDurationMs !== undefined) round.durationMs = resultDurationMs;
       this.completed.add(seq);
-      settleRoundConclusion(round, message.result?.stopReason, message.error ? String(message.error.message ?? '') : undefined);
+      const marker = this.roundGoalMarker.get(seq);
+      const hadTerminalWarning = this.roundTerminalWarning.has(seq);
+      const stopReason = message.result?.stopReason;
+      const errMsg = message.error ? String(message.error.message ?? '') : undefined;
+      if (this._goalState?.status === 'active') {
+        const now = new Date().toISOString();
+        if (marker === 'cancelled') {
+          this._goalState = undefined;
+          this._goalCleared = true;
+        } else if (marker === 'complete') {
+          const next: SessionGoalState = { ...this._goalState, status: 'complete', updatedAt: now };
+          delete next.needsCancelMarker;
+          delete next.statusDetail;
+          this._goalState = next;
+        } else if (hadTerminalWarning) {
+          this._goalState = { ...this._goalState, status: 'usageLimited', needsCancelMarker: true, updatedAt: now, statusDetail: '模型额度受限或鉴权异常，本轮已停止' };
+        } else if (errMsg || stopReason === 'cancelled') {
+          this._goalState = {
+            ...this._goalState,
+            status: 'paused',
+            needsCancelMarker: true,
+            updatedAt: now,
+            statusDetail: errMsg ? `目标执行出错：${errMsg}` : '已打断当前轮次，需确认解除以清空 agy 内部目标状态',
+          };
+        } else if (stopReason === 'end_turn') {
+          const next: SessionGoalState = { ...this._goalState, status: 'complete', updatedAt: now };
+          delete next.needsCancelMarker;
+          delete next.statusDetail;
+          this._goalState = next;
+        }
+      }
+      this.roundGoalMarker.delete(seq);
+      this.roundTerminalWarning.delete(seq);
+      settleRoundConclusion(round, stopReason, errMsg);
       this.tools.clear();
       for (const prompt of prompts) {
         const candidateSeq = prompt.entry.seq;
@@ -1154,7 +1443,7 @@ export function createAgyReplayParser(): IncrementalReplayParser {
 }
 
 /** Replay ACP updates and prompt responses into the common cockpit round shape. */
-export function parseAgySessionRounds(log: string, entries: InboxEntry[], acked: number): { rounds: SessionRound[]; pendingInputs: Array<{ seq: number; text: string; at: string; delivered: boolean }>; contextUsage?: SessionContextUsage } {
+export function parseAgySessionRounds(log: string, entries: InboxEntry[], acked: number): { rounds: SessionRound[]; pendingInputs: Array<{ seq: number; text: string; at: string; delivered: boolean }>; contextUsage?: SessionContextUsage; goal?: SessionGoalState } {
   const parser = createAgyReplayParser();
   if (log) parser.feedLines(log.split('\n'), entries, acked);
   else parser.applyEntries?.(entries, acked);
@@ -1164,7 +1453,7 @@ export function parseAgySessionRounds(log: string, entries: InboxEntry[], acked:
   return { rounds, pendingInputs: prompts.filter(prompt => !used.has(String(prompt.entry.seq))).map(({ entry, text }) => ({
     seq: entry.seq, text: entry.text ?? text, at: entry.at,
     delivered: entryDelivered(entry, acked), ...inputAttachments(entry), ...inputSkills(entry),
-  })), ...(parser.contextUsage ? { contextUsage: parser.contextUsage } : {}) };
+  })), ...(parser.contextUsage ? { contextUsage: parser.contextUsage } : {}), ...(parser.goalState ? { goal: parser.goalState } : {}) };
 }
 
 /** Default top-level agy transcript locations used by `agy --conversation`. */
@@ -1295,9 +1584,12 @@ export function parseAgyTranscriptRounds(log: string, range: AgyTranscriptRange 
       const calls = Array.isArray(record.tool_calls) ? record.tool_calls.filter((call): call is Record<string, unknown> => Boolean(call && typeof call === 'object' && !Array.isArray(call))) : [];
       conclusionStep = undefined;
       if (typeof record.content === 'string' && record.content.trim()) {
-        const step: SessionStep = { kind: 'text', id: `agy-terminal-text-${current.number}-${current.steps.length}`, name: '说明', text: record.content.trim() };
-        current.steps.push(step);
-        if (!calls.length) conclusionStep = step;
+        const cleaned = stripAgyGoalMarkers(record.content.trim());
+        if (cleaned) {
+          const step: SessionStep = { kind: 'text', id: `agy-terminal-text-${current.number}-${current.steps.length}`, name: '说明', text: cleaned };
+          current.steps.push(step);
+          if (!calls.length) conclusionStep = step;
+        }
       }
       for (const call of calls) {
         const id = String(call.id ?? `agy-terminal-tool-${current.number}-${toolIndex++}`);

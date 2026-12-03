@@ -16,6 +16,7 @@ export interface ProcessPolicyDraft {
   idleTimeoutMinutes: string;
   maxIdleHotProcesses: string;
   autoRetireOutdatedCodex: boolean;
+  goalLongRunRemindMinutes?: string;
 }
 
 export interface ProcessesViewState {
@@ -36,6 +37,26 @@ const IDLE_TIMEOUT_PRESETS: ReadonlyArray<{ minutes: number; label: string }> = 
   { minutes: 60, label: '60 分钟' },
   { minutes: 120, label: '2 小时' },
 ];
+
+const GOAL_LONG_RUN_PRESETS: ReadonlyArray<{ minutes: number; label: string }> = [
+  { minutes: 0, label: '关闭长时提醒' },
+  { minutes: 30, label: '30 分钟' },
+  { minutes: 60, label: '60 分钟（默认）' },
+  { minutes: 120, label: '2 小时' },
+  { minutes: 240, label: '4 小时' },
+];
+
+function renderGoalLongRunOptions(selectedMinutes: string): string {
+  const num = Number(selectedMinutes);
+  const hasPreset = GOAL_LONG_RUN_PRESETS.some(opt => String(opt.minutes) === selectedMinutes);
+  const options = GOAL_LONG_RUN_PRESETS.map(opt =>
+    `<option value="${opt.minutes}"${String(opt.minutes) === selectedMinutes ? ' selected' : ''}>${esc(opt.label)}</option>`,
+  );
+  if (!hasPreset && Number.isFinite(num) && num > 0) {
+    options.push(`<option value="${esc(selectedMinutes)}" selected>${esc(selectedMinutes)} 分钟</option>`);
+  }
+  return options.join('');
+}
 
 export function idleTimeoutMinutesFromMs(ms: number): string {
   if (!Number.isFinite(ms) || ms <= 0) return '0';
@@ -112,6 +133,7 @@ function renderPolicyFormHtml(state: ProcessesViewState, compact: boolean): stri
   const draftIdle = state.policyDraft?.idleTimeoutMinutes ?? idleTimeoutMinutesFromMs(settings.idleTimeoutMs);
   const draftMaxHot = state.policyDraft?.maxIdleHotProcesses ?? String(settings.maxIdleHotProcesses);
   const draftRetireCodex = state.policyDraft?.autoRetireOutdatedCodex ?? settings.autoRetireOutdatedCodex;
+  const draftGoalRemind = state.policyDraft?.goalLongRunRemindMinutes ?? String(settings.goalLongRunRemindMinutes ?? 60);
 
   return `<form class="proc-policy-form${compact ? ' is-compact' : ''}" data-proc-settings-form>
     <div class="proc-policy-grid">
@@ -122,6 +144,10 @@ function renderPolicyFormHtml(state: ProcessesViewState, compact: boolean): stri
       <label class="proc-field">
         <span class="proc-field-label">空闲热进程上限</span>
         <input type="number" name="maxIdleHotProcesses" min="0" max="50" step="1" required value="${esc(draftMaxHot)}"${busyAttr}>
+      </label>
+      <label class="proc-field">
+        <span class="proc-field-label">目标长时提醒（Claude / agy）</span>
+        <select name="goalLongRunRemindMinutes"${busyAttr}>${renderGoalLongRunOptions(draftGoalRemind)}</select>
       </label>
     </div>
     <div class="proc-policy-foot">

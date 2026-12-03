@@ -19,6 +19,12 @@ import { basename, join, sep } from 'node:path';
 import { CODEX_USER_INPUT_METHOD, type ApprovalAnswers, type ApprovalQuestion, type ApprovalRequest, type AttemptInbox, type InboxEntry, type TurnSignal } from './live-input.js';
 import type { CockpitPermissionMode } from './permission.js';
 import { publicAttachment, type DeliveredAttachment } from './attachments.js';
+import {
+  cloneSessionGoalState,
+  goalCapabilitiesForEngine,
+  type SessionGoalState,
+  type SessionGoalStatus,
+} from './session.js';
 
 /** Codex 的会话目录在容器里的位置：按工作项挂数据目录 sessions/<工作项>/codex，新容器里也能 thread/resume */
 export const CODEX_HOME_MOUNT = '/home/node/.codex';
@@ -267,7 +273,7 @@ export function codexApprovalLine(request: Pick<ApprovalRequest, 'id' | 'rpcId' 
   return JSON.stringify({ id, result: { decision: allow ? 'accept' : 'decline' } });
 }
 
-/** 控制目录里的 Codex 会话状态，由 CodexDriver 按日志写出，给补充消息、打断与交还用 */
+/** 控制目录里的 Codex 会话状态，由 CodexDriver 按日志写出，给补充消息、打断、目标控制与交还用 */
 export interface CodexState {
   threadId?: string;
   sessionPath?: string;
@@ -283,6 +289,145 @@ export interface CodexState {
   turnId?: string;
   /** 已经结束（或被拒绝）的 turn/start 里最大的输入序号：比它新的 turn/start 还在路上 */
   settledStartSeq: number;
+  /** Codex 线程级目标状态快照（来自 thread/goal/set|get|updated） */
+  goal?: SessionGoalState;
+  /** 最近一次目标控制 RPC 报错 */
+  goalError?: string;
+  /** 最近一次已落定目标控制请求的 inbox 序号 */
+  goalSettledSeq?: number;
+}
+
+const VALID_CODEX_GOAL_STATUSES = new Set<SessionGoalStatus>([
+  'active', 'paused', 'blocked', 'usageLimited', 'budgetLimited', 'complete',
+]);
+
+function unixOrIsoTimestamp(raw: unknown, fallback: string): string {
+  if (typeof raw === 'string' && raw.trim()) return raw.trim();
+  if (typeof raw === 'number' && Number.isFinite(raw) && raw > 0) {
+    const ms = raw < 1e12 ? raw * 1000 : raw;
+    return new Date(ms).toISOString();
+  }
+  return fallback;
+}
+
+/** 将 Codex ThreadGoal 对象归一化为统一的 SessionGoalState。 */
+export function parseCodexGoalPayload(
+  raw: unknown,
+  previous?: SessionGoalState,
+  sourceHint: 'user' | 'engine' = 'engine',
+): SessionGoalState | undefined {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return undefined;
+  const obj = raw as Record<string, unknown>;
+  const objective = typeof obj.objective === 'string' ? obj.objective.trim() : '';
+  const rawStatus = typeof obj.status === 'string' ? obj.status : '';
+  if (!objective || !VALID_CODEX_GOAL_STATUSES.has(rawStatus as SessionGoalStatus)) return undefined;
+  const nowIso = new Date().toISOString();
+  const status = rawStatus as SessionGoalStatus;
+  const tokenBudget = obj.tokenBudget === null
+    ? null
+    : typeof obj.tokenBudget === 'number' && Number.isFinite(obj.tokenBudget) && obj.tokenBudget > 0
+      ? Math.round(obj.tokenBudget)
+      : previous?.tokenBudget;
+  const tokensUsed = typeof obj.tokensUsed === 'number' && Number.isFinite(obj.tokensUsed) && obj.tokensUsed >= 0
+    ? Math.round(obj.tokensUsed)
+    : previous?.tokensUsed;
+  const timeUsedSeconds = typeof obj.timeUsedSeconds === 'number' && Number.isFinite(obj.timeUsedSeconds) && obj.timeUsedSeconds >= 0
+    ? Math.round(obj.timeUsedSeconds)
+    : previous?.timeUsedSeconds;
+  const startedAt = unixOrIsoTimestamp(obj.createdAt, previous?.startedAt ?? nowIso);
+  const updatedAt = unixOrIsoTimestamp(obj.updatedAt, nowIso);
+  return {
+    objective,
+    status,
+    ...(tokenBudget !== undefined ? { tokenBudget } : {}),
+    ...(tokensUsed !== undefined ? { tokensUsed } : {}),
+    ...(timeUsedSeconds !== undefined ? { timeUsedSeconds } : {}),
+    ...(previous?.iterations !== undefined ? { iterations: previous.iterations } : {}),
+    ...(previous?.longRunRemindedAt ? { longRunRemindedAt: previous.longRunRemindedAt } : {}),
+    startedAt,
+    updatedAt,
+    source: previous?.source ?? sourceHint,
+    capabilities: goalCapabilitiesForEngine('codex'),
+  };
+}
+
+export interface CodexGoalSetInput {
+  objective?: string;
+  status?: 'active' | 'paused';
+  tokenBudget?: number | null;
+}
+
+/** Codex 目标设置 / 暂停 / 恢复请求（显式携带 origin: "user"，避免无用户授权被拒或卡死）。 */
+export function codexGoalSetLine(seq: number, threadId: string, params: CodexGoalSetInput): string {
+  return codexRequestLine(seq, 'thread/goal/set', {
+    threadId,
+    origin: 'user',
+    ...(params.objective !== undefined ? { objective: params.objective } : {}),
+    ...(params.status !== undefined ? { status: params.status } : {}),
+    ...(params.tokenBudget !== undefined ? { tokenBudget: params.tokenBudget } : {}),
+  });
+}
+
+export function codexGoalGetLine(seq: number, threadId: string): string {
+  return codexRequestLine(seq, 'thread/goal/get', { threadId });
+}
+
+export function codexGoalClearLine(seq: number, threadId: string): string {
+  return codexRequestLine(seq, 'thread/goal/clear', { threadId, origin: 'user' });
+}
+
+export function codexSetGoal(
+  inbox: AttemptInbox,
+  controlDir: string,
+  actor: string,
+  params: CodexGoalSetInput & { label?: string },
+): number {
+  const state = readCodexState(controlDir);
+  if (!state.threadId) throw new Error('Codex 的会话还没建立好，请稍后再试');
+  return inbox.send(seq => codexGoalSetLine(seq, state.threadId!, params), {
+    actor,
+    kind: 'protocol',
+    method: 'thread/goal/set',
+    ...(params.label ? { text: params.label } : params.objective ? { text: params.objective } : {}),
+  });
+}
+
+export function codexPauseGoal(inbox: AttemptInbox, controlDir: string, actor: string): number {
+  return codexSetGoal(inbox, controlDir, actor, { status: 'paused', label: '/goal pause' });
+}
+
+export function codexResumeGoal(
+  inbox: AttemptInbox,
+  controlDir: string,
+  actor: string,
+  tokenBudget?: number | null,
+): number {
+  return codexSetGoal(inbox, controlDir, actor, {
+    status: 'active',
+    ...(tokenBudget !== undefined ? { tokenBudget } : {}),
+    label: '/goal resume',
+  });
+}
+
+export function codexClearGoal(inbox: AttemptInbox, controlDir: string, actor: string): number {
+  const state = readCodexState(controlDir);
+  if (!state.threadId) throw new Error('Codex 的会话还没建立好，请稍后再试');
+  return inbox.send(seq => codexGoalClearLine(seq, state.threadId!), {
+    actor,
+    kind: 'protocol',
+    method: 'thread/goal/clear',
+    text: '/goal clear',
+  });
+}
+
+export function codexGetGoal(inbox: AttemptInbox, controlDir: string, actor = 'core'): number {
+  const state = readCodexState(controlDir);
+  if (!state.threadId) throw new Error('Codex 的会话还没建立好，请稍后再试');
+  return inbox.send(seq => codexGoalGetLine(seq, state.threadId!), {
+    actor,
+    kind: 'protocol',
+    method: 'thread/goal/get',
+  });
 }
 
 function resolveTurnModel(requested: string | undefined, state: Pick<CodexState, 'initialModel' | 'model'>): string | undefined {
@@ -311,6 +456,14 @@ export interface CodexWakeupCommand {
   args?: string;
 }
 
+export interface CodexWakeupGoalAction {
+  kind: 'set' | 'resume' | 'clear';
+  objective?: string;
+  tokenBudget?: number | null;
+  /** 新建带附件/Skill 的目标会话：先发首轮 turn/start 交付上下文，随后紧跟 thread/goal/set */
+  withInitialPrompt?: boolean;
+}
+
 /**
  * 记下拿到线程后第一条要发的输入（只给当前用户）：开会话时是任务提示词，休眠唤醒时是用户在休眠期间发的那条消息或原生命令。
  * @param actor 这条输入记在谁名下；缺省 core（任务提示词）
@@ -323,6 +476,7 @@ export function saveCodexPrompt(
   skills: readonly CodexSkillInput[] = [],
   actor?: string,
   command?: CodexWakeupCommand,
+  goalAction?: CodexWakeupGoalAction,
 ): void {
   writeFileSync(join(controlDir, PROMPT_FILE), JSON.stringify({
     text,
@@ -331,6 +485,7 @@ export function saveCodexPrompt(
     ...(attachments.length ? { attachments } : {}),
     ...(skills.length ? { skills } : {}),
     ...(command ? { command } : {}),
+    ...(goalAction ? { goalAction } : {}),
   }), { mode: 0o600 });
 }
 
@@ -341,6 +496,7 @@ export function readCodexPrompt(controlDir: string): {
   actor?: string;
   attachments?: DeliveredAttachment[];
   command?: CodexWakeupCommand;
+  goalAction?: CodexWakeupGoalAction;
 } | undefined {
   try {
     const prompt = JSON.parse(readFileSync(join(controlDir, PROMPT_FILE), 'utf8')) as {
@@ -349,9 +505,22 @@ export function readCodexPrompt(controlDir: string): {
       actor?: unknown;
       attachments?: DeliveredAttachment[];
       command?: CodexWakeupCommand;
+      goalAction?: CodexWakeupGoalAction;
     };
     const command = prompt.command && (prompt.command.name === 'compact' || prompt.command.name === 'review')
       ? { name: prompt.command.name, ...(typeof prompt.command.args === 'string' ? { args: prompt.command.args } : {}) }
+      : undefined;
+    const rawGoal = prompt.goalAction;
+    const goalAction = rawGoal && typeof rawGoal === 'object'
+      && (rawGoal.kind === 'set' || rawGoal.kind === 'resume' || rawGoal.kind === 'clear')
+      ? {
+          kind: rawGoal.kind,
+          ...(typeof rawGoal.objective === 'string' ? { objective: rawGoal.objective } : {}),
+          ...(rawGoal.tokenBudget === null || (typeof rawGoal.tokenBudget === 'number' && Number.isFinite(rawGoal.tokenBudget))
+            ? { tokenBudget: rawGoal.tokenBudget }
+            : {}),
+          ...(rawGoal.withInitialPrompt ? { withInitialPrompt: true } : {}),
+        }
       : undefined;
     return typeof prompt.text === 'string'
       ? {
@@ -360,6 +529,7 @@ export function readCodexPrompt(controlDir: string): {
           ...(typeof prompt.actor === 'string' ? { actor: prompt.actor } : {}),
           ...(Array.isArray(prompt.attachments) ? { attachments: prompt.attachments } : {}),
           ...(command ? { command } : {}),
+          ...(goalAction ? { goalAction } : {}),
         }
       : undefined;
   } catch { return undefined; }
@@ -490,6 +660,10 @@ export class CodexDriver {
   private readonly rejected = new Set<number>();
   /** 修改文件的条目 id → 改动的文件，供审批卡片展示 */
   readonly fileChanges = new Map<string, string[]>();
+  /** 目标更新中见过的 turnId 集合（用于统计 Codex 目标迭代次数） */
+  private readonly goalTurnIds = new Set<string>();
+  /** 首个带附件/Skill 的 turn/start 成功后需追加发送的 thread/goal/set */
+  private pendingAfterInitialPromptGoal?: CodexWakeupGoalAction;
   private failure: string | undefined;
 
   constructor(private readonly inbox: AttemptInbox, private readonly controlDir: string,
@@ -499,6 +673,8 @@ export class CodexDriver {
       model?: () => string | undefined;
       effort?: () => string | undefined;
       onSkillsChanged?: () => void;
+      /** 驾驶舱本机会话恢复线程时主动发一次 thread/goal/get 同步原生目标状态（Docker 工厂不启用） */
+      syncGoalOnResume?: boolean;
     } = {}) {
     this.previousState = readCodexState(controlDir);
     this.state = { settledStartSeq: 0 };
@@ -521,6 +697,30 @@ export class CodexDriver {
       this.options.onSkillsChanged?.();
       return false;
     }
+    if (message.method === 'thread/goal/updated') {
+      const turnId = typeof message.params?.turnId === 'string' && message.params.turnId ? message.params.turnId : undefined;
+      let nextPrev = this.state.goal;
+      if (turnId && !this.goalTurnIds.has(turnId)) {
+        this.goalTurnIds.add(turnId);
+        if (nextPrev) nextPrev = { ...nextPrev, iterations: this.goalTurnIds.size };
+      }
+      const parsed = parseCodexGoalPayload(message.params?.goal, nextPrev, 'engine');
+      if (parsed) {
+        if (this.goalTurnIds.size > 0) parsed.iterations = Math.max(parsed.iterations ?? 0, this.goalTurnIds.size);
+        const next: CodexState = { ...this.state, goal: parsed };
+        delete next.goalError;
+        this.save(next);
+      }
+      return false;
+    }
+    if (message.method === 'thread/goal/cleared') {
+      this.goalTurnIds.clear();
+      const next: CodexState = { ...this.state };
+      delete next.goal;
+      delete next.goalError;
+      this.save(next);
+      return false;
+    }
     if (message.method === 'turn/started') {
       this.save({ ...this.state, turnId: String(message.params?.turn?.id ?? '') || undefined });
     } else if (message.method === 'item/started' && message.params?.item?.type === 'fileChange') {
@@ -530,6 +730,7 @@ export class CodexDriver {
       const turnId = String(message.params?.turn?.id ?? '');
       const started = this.startOf.get(turnId) ?? 0;
       this.save({ ...this.state, turnId: undefined, settledStartSeq: Math.max(this.state.settledStartSeq, started) });
+      if (this.state.goal?.status === 'active') return false;
       return !this.inbox.takenOver() && !startsInFlight(this.inbox.entries(), this.state, this.rejected);
     }
     return false;
@@ -560,8 +761,53 @@ export class CodexDriver {
         ...(typeof sessionPath === 'string' ? { sessionPath } : {}),
         ...(initialModel ? { initialModel } : {}),
         ...(model ? { model } : {}),
+        ...(this.state.goal ? { goal: cloneSessionGoalState(this.state.goal) } : this.previousState.goal ? { goal: cloneSessionGoalState(this.previousState.goal) } : {}),
       });
+      // thread/resume 回包不含 goal 字段（2026-12-03 探针实测），驾驶舱本机会话恢复线程后主动补发一次 thread/goal/get 同步状态；
+      // 若 prompt.json 已携带待执行的 goalAction（set/resume/clear），直接由 sendPrompt 写目标状态，避免与 thread/goal/get 竞态
+      const pendingWakeupGoal = readCodexPrompt(this.controlDir)?.goalAction;
+      if (this.options.syncGoalOnResume && entry.method === 'thread/resume' && !pendingWakeupGoal && !this.inbox.closed() && !this.inbox.entries().some(item => item.method === 'thread/goal/get')) {
+        this.inbox.send(seq => codexGoalGetLine(seq, threadId), { actor: 'core', kind: 'protocol', method: 'thread/goal/get' });
+      }
       this.sendPrompt(threadId);
+      return;
+    }
+    if (entry.method === 'thread/goal/set' || entry.method === 'thread/goal/get') {
+      if (entry.method === 'thread/goal/get' && (this.state.goalSettledSeq ?? 0) > entry.seq) {
+        return;
+      }
+      const nextSettledSeq = Math.max(this.state.goalSettledSeq ?? 0, entry.seq);
+      if (message.error) {
+        this.save({
+          ...this.state,
+          goalError: String(message.error.message ?? `${entry.method} 失败`),
+          goalSettledSeq: nextSettledSeq,
+        });
+        return;
+      }
+      const parsed = parseCodexGoalPayload(message.result?.goal, this.state.goal, entry.method === 'thread/goal/set' ? 'user' : 'engine');
+      const next: CodexState = { ...this.state, goalSettledSeq: nextSettledSeq };
+      delete next.goalError;
+      if (parsed) next.goal = parsed;
+      else delete next.goal;
+      this.save(next);
+      return;
+    }
+    if (entry.method === 'thread/goal/clear') {
+      const nextSettledSeq = Math.max(this.state.goalSettledSeq ?? 0, entry.seq);
+      if (message.error) {
+        this.save({
+          ...this.state,
+          goalError: String(message.error.message ?? 'thread/goal/clear 失败'),
+          goalSettledSeq: nextSettledSeq,
+        });
+        return;
+      }
+      this.goalTurnIds.clear();
+      const next: CodexState = { ...this.state, goalSettledSeq: nextSettledSeq };
+      delete next.goal;
+      delete next.goalError;
+      this.save(next);
       return;
     }
     if (entry.method === 'turn/start') {
@@ -580,11 +826,29 @@ export class CodexDriver {
       const sentEffort = typeof sentParams?.effort === 'string' && sentParams.effort.trim() ? sentParams.effort.trim().toLowerCase() : undefined;
       const modelChanged = typeof sentModel === 'string' && sentModel.trim() && this.state.model !== sentModel.trim();
       const effortChanged = this.state.effort !== sentEffort;
-      if (modelChanged || effortChanged) {
+      const dismissCompletedGoal = this.state.goal?.status === 'complete' && !this.pendingAfterInitialPromptGoal;
+      if (modelChanged || effortChanged || dismissCompletedGoal) {
         const next: CodexState = { ...this.state, ...(modelChanged ? { model: (sentModel as string).trim() } : {}) };
         if (sentEffort) next.effort = sentEffort;
         else delete next.effort;
+        if (dismissCompletedGoal) delete next.goal;
         this.save(next);
+      }
+      if (entry.kind === 'prompt' && this.pendingAfterInitialPromptGoal && this.state.threadId && !this.inbox.closed()) {
+        const deferred = this.pendingAfterInitialPromptGoal;
+        this.pendingAfterInitialPromptGoal = undefined;
+        if (!this.inbox.entries().some(item => item.method === 'thread/goal/set')) {
+          this.inbox.send(seq => codexGoalSetLine(seq, this.state.threadId!, {
+            ...(deferred.objective ? { objective: deferred.objective } : {}),
+            status: 'active',
+            ...(deferred.tokenBudget !== undefined ? { tokenBudget: deferred.tokenBudget } : {}),
+          }), {
+            actor: entry.actor ?? 'admin',
+            kind: 'protocol',
+            method: 'thread/goal/set',
+            ...(deferred.objective ? { text: deferred.objective } : {}),
+          });
+        }
       }
       return;
     }
@@ -597,10 +861,18 @@ export class CodexDriver {
     if (entry.method === 'turn/steer' && message.error) this.retry(entry);
   }
 
-  /** 任务提示词或休眠唤醒命令作为第一条请求；已经发过（重放日志）或没有提示词（普通接着会话）时不发 */
+  /** 任务提示词或休眠唤醒命令/目标操作作为第一条请求；已经发过（重放日志）或没有提示词（普通接着会话）时不发 */
   private sendPrompt(threadId: string): void {
     const existing = this.inbox.entries();
-    if (existing.some(entry => entry.kind === 'prompt' || entry.method === 'thread/compact/start' || entry.method === 'review/start') || this.inbox.closed()) return;
+    if (
+      existing.some(entry =>
+        entry.kind === 'prompt'
+        || entry.method === 'thread/compact/start'
+        || entry.method === 'review/start'
+        || entry.method === 'thread/goal/set'
+        || entry.method === 'thread/goal/clear')
+      || this.inbox.closed()
+    ) return;
     let prompt: {
       text: string;
       label?: string;
@@ -608,8 +880,51 @@ export class CodexDriver {
       attachments?: DeliveredAttachment[];
       skills?: CodexSkillInput[];
       command?: CodexWakeupCommand;
+      goalAction?: CodexWakeupGoalAction;
     };
     try { prompt = JSON.parse(readFileSync(join(this.controlDir, PROMPT_FILE), 'utf8')) as typeof prompt; } catch { return; }
+    if (prompt.goalAction) {
+      const action = prompt.goalAction;
+      if (action.kind === 'clear') {
+        this.inbox.send(seq => codexGoalClearLine(seq, threadId), {
+          actor: prompt.actor ?? 'admin',
+          kind: 'protocol',
+          method: 'thread/goal/clear',
+          text: '/goal clear',
+        });
+        return;
+      }
+      if (action.kind === 'resume') {
+        this.inbox.send(seq => codexGoalSetLine(seq, threadId, {
+          status: 'active',
+          ...(action.tokenBudget !== undefined ? { tokenBudget: action.tokenBudget } : {}),
+        }), {
+          actor: prompt.actor ?? 'admin',
+          kind: 'protocol',
+          method: 'thread/goal/set',
+          text: '/goal resume',
+        });
+        return;
+      }
+      if (action.kind === 'set' && !action.withInitialPrompt) {
+        // 探针实锤：thread/goal/set(status: "active") 自身会立即启动第 1 轮并自主续跑，绝不再重复发 turn/start
+        const objective = action.objective?.trim() || prompt.text.trim();
+        this.inbox.send(seq => codexGoalSetLine(seq, threadId, {
+          objective,
+          status: 'active',
+          ...(action.tokenBudget !== undefined ? { tokenBudget: action.tokenBudget } : {}),
+        }), {
+          actor: prompt.actor ?? 'admin',
+          kind: 'prompt',
+          method: 'thread/goal/set',
+          text: prompt.label ?? objective,
+        });
+        return;
+      }
+      if (action.kind === 'set' && action.withInitialPrompt) {
+        this.pendingAfterInitialPromptGoal = action;
+      }
+    }
     if (prompt.command?.name === 'compact') {
       this.inbox.send(seq => codexRequestLine(seq, 'thread/compact/start', { threadId }), {
         actor: prompt.actor ?? 'admin',

@@ -743,7 +743,10 @@ export class App {
       ?? this.processesPolicyDraft?.autoRetireOutdatedCodex
       ?? this.processesData?.settings.autoRetireOutdatedCodex
       ?? true;
-    this.processesPolicyDraft = { idleTimeoutMinutes, maxIdleHotProcesses, autoRetireOutdatedCodex };
+    const goalLongRunRemindMinutes = form.querySelector<HTMLSelectElement>('select[name="goalLongRunRemindMinutes"]')?.value
+      ?? this.processesPolicyDraft?.goalLongRunRemindMinutes
+      ?? String(this.processesData?.settings.goalLongRunRemindMinutes ?? 60);
+    this.processesPolicyDraft = { idleTimeoutMinutes, maxIdleHotProcesses, autoRetireOutdatedCodex, goalLongRunRemindMinutes };
   }
 
   private processesViewState() {
@@ -788,6 +791,8 @@ export class App {
     const rawMax = String(data.get('maxIdleHotProcesses') ?? '').trim();
     const maxHot = rawMax === '' ? Number.NaN : Number(rawMax);
     const autoRetireOutdatedCodex = data.has('autoRetireOutdatedCodex');
+    const rawGoalRemind = String(data.get('goalLongRunRemindMinutes') ?? '60').trim();
+    const goalRemindMins = Number(rawGoalRemind);
     if (!Number.isFinite(mins) || mins < 0 || mins > 1440) {
       this.processesNotice = { message: '空闲自动休眠时长无效', error: true };
       this.renderDesk();
@@ -795,6 +800,11 @@ export class App {
     }
     if (!rawMax || !/^\d+$/.test(rawMax) || !Number.isInteger(maxHot) || maxHot < 0 || maxHot > 50) {
       this.processesNotice = { message: '请填写 0 至 50 的整数作为热进程上限（0 表示不限）', error: true };
+      this.renderDesk();
+      return;
+    }
+    if (!Number.isFinite(goalRemindMins) || !Number.isInteger(goalRemindMins) || goalRemindMins < 0 || goalRemindMins > 1440) {
+      this.processesNotice = { message: '目标长时提醒时长无效', error: true };
       this.renderDesk();
       return;
     }
@@ -806,6 +816,7 @@ export class App {
         idleTimeoutMs: Math.round(mins) * 60_000,
         maxIdleHotProcesses: maxHot,
         autoRetireOutdatedCodex,
+        goalLongRunRemindMinutes: goalRemindMins,
       });
       this.processesPolicyDraft = undefined;
       const parts = ['策略已保存并立即生效'];

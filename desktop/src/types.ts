@@ -29,6 +29,12 @@ export interface StageTask {
   updatedAt: string;
 }
 
+export interface WorkItemGoalMode {
+  enabled: boolean;
+  objective?: string;
+  tokenBudget?: number | null;
+}
+
 export interface WorkItem {
   accountId?: string;
   accountPinned?: boolean;
@@ -59,6 +65,7 @@ export interface WorkItem {
   workspaceMode?: WorkspaceMode;
   workspaceBaseRef?: string;
   worktreePinned?: boolean;
+  goalMode?: WorkItemGoalMode;
   sessionSource?: { requestId: string; workItemId: string; stageId: string; attempt: number; round: number; controlVersion: number; agentId?: string; tree: string; commit: string; instruction: string };
   /** 「来源已更新」：开工后来源 Issue 有变化的时间 */
   sourceUpdatedAt?: string;
@@ -487,6 +494,8 @@ export interface NewWorkItem {
   workspaceMode?: WorkspaceMode;
   /** 新建 Worktree 会话时可选指定的起始基准分支或提交 */
   workspaceBaseRef?: string;
+  /** 新建本机驾驶舱会话时是否直接以引擎原生目标模式启动 */
+  goalMode?: WorkItemGoalMode;
 }
 
 /** 发布任务时按阶段能力可选的执行 Agent；reason 为当前不可用原因 */

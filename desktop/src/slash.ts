@@ -122,6 +122,36 @@ export type ComposerSegment =
  * 当提供 `activeCursor` 时，若光标正落在某个 `/skill` 词内或紧贴其右端（用户可能仍在继续输入更长词或路径），
  * 暂不将其折叠为行内技能节点，待输入分隔符、从浮层选中或失焦后再折叠。
  */
+export type LeadingGoalCommand =
+  | { action: 'inspect' }
+  | { action: 'set'; objective: string }
+  | { action: 'clear' }
+  | { action: 'pause' }
+  | { action: 'resume' };
+
+const GOAL_CLEAR_WORDS = new Set(['clear', 'stop', 'cancel', 'off']);
+
+/**
+ * 解析行首独占的 `/goal` 指令（必须位于整段正文起始处，前置仅允许空白）：
+ * - `/goal`（无参数）→ `inspect`（展开/聚焦目标条）
+ * - `/goal clear|stop|cancel|off` → `clear`
+ * - `/goal pause` → `pause`（仅 Codex）
+ * - `/goal resume` → `resume`（仅 Codex）
+ * - `/goal <目标描述>` → `set`
+ * 行中出现的 `/goal`、或 `/goal-foo` 均不命中，避免误伤普通文本或自定义技能。
+ */
+export function parseLeadingGoalCommand(text: string): LeadingGoalCommand | undefined {
+  const match = /^\s*\/goal(?=$|\s)([\s\S]*)$/i.exec(text);
+  if (!match) return undefined;
+  const rest = match[1].trim();
+  if (!rest) return { action: 'inspect' };
+  const lower = rest.toLowerCase();
+  if (GOAL_CLEAR_WORDS.has(lower)) return { action: 'clear' };
+  if (lower === 'pause') return { action: 'pause' };
+  if (lower === 'resume') return { action: 'resume' };
+  return { action: 'set', objective: rest };
+}
+
 export function segmentTextWithSkills(
   text: string,
   skills: readonly SlashSkillItem[],
@@ -129,6 +159,9 @@ export function segmentTextWithSkills(
 ): ComposerSegment[] {
   if (!text) return [];
   if (!skills.length) return [{ kind: 'text', text, start: 0, end: text.length }];
+  if ((options?.leadingBoundary ?? true) && parseLeadingGoalCommand(text)) {
+    return [{ kind: 'text', text, start: 0, end: text.length }];
+  }
 
   const byName = new Map(skills.map(skill => [skill.name.toLowerCase(), skill]));
   const leadingBoundary = options?.leadingBoundary ?? true;
@@ -165,9 +198,9 @@ export function segmentTextWithSkills(
   return segments;
 }
 
-/** 从文本中提取所有精确命中当前有效 Skill 列表的 `/skill-name` 引用（去重并保持出现顺序） */
+/** 从文本中提取所有精确命中当前有效 Skill 列表的 `/skill-name` 引用（去重并保持出现顺序）；命中行首 `/goal` 时直接跳过 */
 export function extractMatchedSkills(text: string, skills: readonly SlashSkillItem[]): SlashSkillItem[] {
-  if (!text || !skills.length) return [];
+  if (!text || !skills.length || parseLeadingGoalCommand(text)) return [];
   const byName = new Map(skills.map(skill => [skill.name.toLowerCase(), skill]));
   const matched: SlashSkillItem[] = [];
   const seen = new Set<string>();
@@ -200,6 +233,8 @@ export function parseLeadingNativeCommand(
   const match = /^\/([A-Za-z0-9_.:-]+)(?:\s+([\s\S]*))?$/.exec(trimmed);
   if (!match) return undefined;
   const name = match[1].toLowerCase();
+  // `/goal` 由专门的 parseLeadingGoalCommand + 目标模式 API 承接，绝不误入通用原生命令通道
+  if (name === 'goal') return undefined;
   const hit = commands.find(cmd => cmd.category === 'engine_native' && cmd.name.toLowerCase() === name);
   if (!hit) return undefined;
   const args = match[2]?.trim();

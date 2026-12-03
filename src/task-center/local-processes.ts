@@ -17,20 +17,25 @@ export const DEFAULT_PROCESS_IDLE_TIMEOUT_MS = 30 * 60_000;
 export const DEFAULT_MAX_IDLE_HOT_PROCESSES = 3;
 /** 默认启用 Codex 二进制版本升级后自动回收旧版常驻 app-server 进程 */
 export const DEFAULT_AUTO_RETIRE_OUTDATED_CODEX = true;
+/** 目标模式长时运行软提醒阈值（分钟，仅对 Claude / agy 等无原生预算上限的引擎温和提醒一次，不强制中止）；0 表示关闭 */
+export const DEFAULT_GOAL_LONG_RUN_REMIND_MINUTES = 60;
 
 export const MAX_PROCESS_IDLE_TIMEOUT_MS = 86_400_000;
 export const MAX_IDLE_HOT_PROCESSES_LIMIT = 50;
+export const MAX_GOAL_LONG_RUN_REMIND_MINUTES = 1440;
 
 export interface ProcessPolicySettings {
   idleTimeoutMs: number;
   maxIdleHotProcesses: number;
   autoRetireOutdatedCodex: boolean;
+  goalLongRunRemindMinutes: number;
 }
 
 export interface ProcessPrefsOverride {
   idleTimeoutMs?: number;
   maxIdleHotProcesses?: number;
   autoRetireOutdatedCodex?: boolean;
+  goalLongRunRemindMinutes?: number;
   updatedAt?: string;
 }
 
@@ -86,6 +91,17 @@ export function readProcessPrefs(dataDir: string): ProcessPrefsOverride | undefi
     }
     result.autoRetireOutdatedCodex = obj.autoRetireOutdatedCodex;
   }
+  if (obj.goalLongRunRemindMinutes !== undefined) {
+    if (
+      typeof obj.goalLongRunRemindMinutes !== 'number'
+      || !Number.isInteger(obj.goalLongRunRemindMinutes)
+      || obj.goalLongRunRemindMinutes < 0
+      || obj.goalLongRunRemindMinutes > MAX_GOAL_LONG_RUN_REMIND_MINUTES
+    ) {
+      throw new Error(`processPrefs.goalLongRunRemindMinutes 须为 0-${MAX_GOAL_LONG_RUN_REMIND_MINUTES} 的整数`);
+    }
+    result.goalLongRunRemindMinutes = obj.goalLongRunRemindMinutes;
+  }
   if (typeof obj.updatedAt === 'string') result.updatedAt = obj.updatedAt;
   return result;
 }
@@ -98,6 +114,7 @@ export function resolveProcessSettings(
   const baseIdle = defaults?.idleTimeoutMs ?? DEFAULT_PROCESS_IDLE_TIMEOUT_MS;
   const baseMaxHot = defaults?.maxIdleHotProcesses ?? DEFAULT_MAX_IDLE_HOT_PROCESSES;
   const baseRetireCodex = defaults?.autoRetireOutdatedCodex ?? DEFAULT_AUTO_RETIRE_OUTDATED_CODEX;
+  const baseGoalRemind = defaults?.goalLongRunRemindMinutes ?? DEFAULT_GOAL_LONG_RUN_REMIND_MINUTES;
   let override: ProcessPrefsOverride | undefined;
   try {
     override = readProcessPrefs(dataDir);
@@ -108,6 +125,7 @@ export function resolveProcessSettings(
     idleTimeoutMs: override?.idleTimeoutMs ?? baseIdle,
     maxIdleHotProcesses: override?.maxIdleHotProcesses ?? baseMaxHot,
     autoRetireOutdatedCodex: override?.autoRetireOutdatedCodex ?? baseRetireCodex,
+    goalLongRunRemindMinutes: override?.goalLongRunRemindMinutes ?? baseGoalRemind,
   };
 }
 
@@ -132,16 +150,24 @@ export function writeProcessPrefs(
   if (patch.autoRetireOutdatedCodex !== undefined && typeof patch.autoRetireOutdatedCodex !== 'boolean') {
     throw new Error('autoRetireOutdatedCodex 须为布尔值');
   }
+  if (
+    patch.goalLongRunRemindMinutes !== undefined
+    && (!Number.isInteger(patch.goalLongRunRemindMinutes) || patch.goalLongRunRemindMinutes < 0 || patch.goalLongRunRemindMinutes > MAX_GOAL_LONG_RUN_REMIND_MINUTES)
+  ) {
+    throw new Error(`goalLongRunRemindMinutes 须为 0-${MAX_GOAL_LONG_RUN_REMIND_MINUTES} 的整数`);
+  }
   const current = resolveProcessSettings(dataDir, defaults);
   const next: ProcessPolicySettings = {
     idleTimeoutMs: patch.idleTimeoutMs ?? current.idleTimeoutMs,
     maxIdleHotProcesses: patch.maxIdleHotProcesses ?? current.maxIdleHotProcesses,
     autoRetireOutdatedCodex: patch.autoRetireOutdatedCodex ?? current.autoRetireOutdatedCodex,
+    goalLongRunRemindMinutes: patch.goalLongRunRemindMinutes ?? current.goalLongRunRemindMinutes,
   };
   const payload: ProcessPrefsOverride = {
     idleTimeoutMs: next.idleTimeoutMs,
     maxIdleHotProcesses: next.maxIdleHotProcesses,
     autoRetireOutdatedCodex: next.autoRetireOutdatedCodex,
+    goalLongRunRemindMinutes: next.goalLongRunRemindMinutes,
     updatedAt: new Date().toISOString(),
   };
   mkdirSync(dataDir, { recursive: true, mode: 0o700 });

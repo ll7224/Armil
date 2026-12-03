@@ -99,6 +99,8 @@ export interface WorkItem {
   accountId?: string;
   /** 是否锁定本会话使用 accountId（不随全局切号或自动轮换切换） */
   accountPinned?: boolean;
+  /** 新建驾驶舱会话时的初始目标模式配置（GM-02） */
+  goalMode?: WorkItemGoalMode;
   /** 「来源已更新」：开工后来源 Issue 有变化的时间；只是标记，不改变工作项的输入 */
   sourceUpdatedAt?: string;
   /** 发布人：在飞书发布的为 feishu:<显示名>（#105）；桌面端发布与旧记录没有 */
@@ -121,6 +123,12 @@ export interface WorkItem {
   /** ISO 8601 时间 */
   createdAt: string;
   updatedAt: string;
+}
+
+export interface WorkItemGoalMode {
+  enabled: boolean;
+  objective?: string;
+  tokenBudget?: number | null;
 }
 
 export interface SessionHandoffSource {
@@ -249,6 +257,8 @@ export interface NewWorkItem {
   accountId?: string;
   /** 是否锁定该会话使用指定账号 */
   accountPinned?: boolean;
+  /** 新建本机会话时是否直接以原生目标模式启动（GM-02） */
+  goalMode?: WorkItemGoalMode;
 }
 
 /**
@@ -857,6 +867,7 @@ function toWorkItem(row: Row): WorkItem {
     ...(row.worktree_pinned ? { worktreePinned: true } : {}),
     ...(row.account_id != null ? { accountId: row.account_id as string } : {}),
     ...(row.account_pinned ? { accountPinned: true } : {}),
+    ...(row.goal_mode_json != null ? { goalMode: JSON.parse(row.goal_mode_json as string) as WorkItemGoalMode } : {}),
     ...(row.published_by != null ? { publishedBy: row.published_by as string } : {}),
     ...(row.source_updated_at != null ? { sourceUpdatedAt: row.source_updated_at as string } : {}),
     ...(row.ended_at != null ? { endedAt: row.ended_at as string } : {}),
@@ -1666,8 +1677,8 @@ export class TaskStore {
     const id = randomUUID();
     const stages = input.template ? templateStages(input.template, { needsProduct: input.needsProduct }) : [CLASSIFY_STAGE];
     this.db.prepare(`
-      INSERT INTO work_items (id, project_id, template, title, goal, background, status, classification, source, requested_agents, published_by, machine_id, permission_mode, model, effort, session_source, attachments, skills, workspace_mode, workspace_base_ref, worktree_pinned, account_id, account_pinned, created_at, updated_at)
-      VALUES (?, ?, ?, ?, ?, ?, 'pending', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      INSERT INTO work_items (id, project_id, template, title, goal, background, status, classification, source, requested_agents, published_by, machine_id, permission_mode, model, effort, session_source, attachments, skills, workspace_mode, workspace_base_ref, worktree_pinned, account_id, account_pinned, goal_mode_json, created_at, updated_at)
+      VALUES (?, ?, ?, ?, ?, ?, 'pending', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     `).run(id, input.projectId, input.template ?? TRIAGE_TEMPLATE, input.title, input.goal, input.background ?? null,
       input.classification ? JSON.stringify(input.classification) : null, input.source ? JSON.stringify(input.source) : null,
       input.requestedAgents && Object.keys(input.requestedAgents).length ? JSON.stringify(input.requestedAgents) : null, input.publishedBy ?? null,
@@ -1675,7 +1686,7 @@ export class TaskStore {
       input.attachments?.length ? JSON.stringify(input.attachments.map(publicAttachment)) : null,
       input.skills?.length ? JSON.stringify(input.skills) : null,
       input.workspaceMode ?? null, input.workspaceBaseRef ?? null, input.worktreePinned ? 1 : 0,
-      input.accountId ?? null, input.accountPinned ? 1 : 0, at, at);
+      input.accountId ?? null, input.accountPinned ? 1 : 0, input.goalMode ? JSON.stringify(input.goalMode) : null, at, at);
     this.insertStages(id, 0, stages, at);
     this.appendEvent('work_item.created', { workItem: this.getWorkItem(id)!, stages: this.listStageTasks(id) }, at);
     return id;
