@@ -103,25 +103,44 @@ export type CodexApprovalPolicy = 'never' | 'on-request' | 'untrusted';
 export type CodexSandboxMode = 'read-only' | 'workspace-write' | 'danger-full-access';
 export type CodexSandboxPolicy =
   | { type: 'dangerFullAccess' }
+  | { type: 'readOnly' }
   | { type: 'workspaceWrite'; writableRoots: string[]; networkAccess: boolean; excludeTmpdirEnvVar: boolean; excludeSlashTmp: boolean };
 
-const WORKSPACE_WRITE_POLICY: CodexSandboxPolicy = {
+const WORKSPACE_WRITE_POLICY: Extract<CodexSandboxPolicy, { type: 'workspaceWrite' }> = {
   type: 'workspaceWrite', writableRoots: [], networkAccess: false, excludeTmpdirEnvVar: false, excludeSlashTmp: false,
 };
 
+const READ_ONLY_POLICY: CodexSandboxPolicy = { type: 'readOnly' };
+
+export interface CodexTurnPolicyOptions {
+  readonly?: boolean;
+  extraWritableRoots?: readonly string[];
+}
+
 /** 驾驶舱三档统一权限映射到 Codex app-server 的 approvalPolicy 与 sandbox / sandboxPolicy。 */
-export function codexTurnSettings(mode: CockpitPermissionMode): {
+export function codexTurnSettings(mode: CockpitPermissionMode, options?: CodexTurnPolicyOptions): {
   approvalPolicy: CodexApprovalPolicy;
   sandbox: CodexSandboxMode;
   sandboxPolicy: CodexSandboxPolicy;
 } {
-  if (mode === 'default' || mode === 'untrusted') {
-    return { approvalPolicy: 'untrusted', sandbox: 'workspace-write', sandboxPolicy: WORKSPACE_WRITE_POLICY };
+  const approvalPolicy: CodexApprovalPolicy =
+    mode === 'default' || mode === 'untrusted' ? 'untrusted'
+      : mode === 'bypassPermissions' || mode === 'never' ? 'never'
+        : 'on-request';
+  if (options?.readonly) {
+    return { approvalPolicy, sandbox: 'read-only', sandboxPolicy: READ_ONLY_POLICY };
   }
   if (mode === 'bypassPermissions' || mode === 'never') {
     return { approvalPolicy: 'never', sandbox: 'danger-full-access', sandboxPolicy: { type: 'dangerFullAccess' } };
   }
-  return { approvalPolicy: 'on-request', sandbox: 'workspace-write', sandboxPolicy: WORKSPACE_WRITE_POLICY };
+  const writableRoots = options?.extraWritableRoots?.length ? [...new Set(options.extraWritableRoots)] : [];
+  return {
+    approvalPolicy,
+    sandbox: 'workspace-write',
+    sandboxPolicy: writableRoots.length
+      ? { ...WORKSPACE_WRITE_POLICY, writableRoots }
+      : WORKSPACE_WRITE_POLICY,
+  };
 }
 
 /**

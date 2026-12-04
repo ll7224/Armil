@@ -12,6 +12,7 @@ import { createHash } from 'node:crypto';
 import { closeSync, existsSync, lstatSync, mkdirSync, openSync, readdirSync, readFileSync, readSync, realpathSync, renameSync, statSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { basename, dirname, isAbsolute, join, relative, resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { parse as parseYaml } from 'yaml';
 import { listDescendantPids, processAlive, processStartedAt, type ProcessDescendant } from '../core/process-identity.js';
 import { resolveCodexCommand } from './codex-bin.js';
@@ -186,6 +187,7 @@ interface ClaudeCommandsProbeResult {
 interface PersistedSkillPrefs {
   version: number;
   claudeDisabledSkills: string[];
+  codexHiddenSkills: string[];
   agyHiddenSkills: string[];
   updatedAt: string;
 }
@@ -539,6 +541,20 @@ function matchesSkillPattern(name: string, patterns?: readonly string[]): boolea
     if (!rawPattern.includes('*') && !rawPattern.includes('?')) return false;
     const escaped = rawPattern.replace(/[.+^${}()|[\]\\]/g, '\\$&').replace(/\*/g, '.*').replace(/\?/g, '.');
     return new RegExp(`^${escaped}$`).test(name);
+  });
+}
+
+const BUNDLED_COLLAB_SKILLS_DIR = fileURLToPath(new URL('../../agent/skills', import.meta.url));
+const BUNDLED_COLLAB_SKILL_NAMES = ['collab-verify', 'collab-dual-review'] as const;
+
+function scanBundledCollabSkills(engine: SkillEngine): DiscoveredSkill[] {
+  return scanSkillDirectory({
+    engine,
+    dir: BUNDLED_COLLAB_SKILLS_DIR,
+    scope: 'builtin',
+    toggleCapability: engine === 'claude-code' ? 'cockpit_session' : 'menu_hide_only',
+    includeOnly: BUNDLED_COLLAB_SKILL_NAMES,
+    diagnostics: [],
   });
 }
 
@@ -1632,11 +1648,12 @@ export class LocalSkillCatalog {
       return {
         version: 1,
         claudeDisabledSkills: Array.isArray(parsed.claudeDisabledSkills) ? [...new Set(parsed.claudeDisabledSkills.filter((v): v is string => typeof v === 'string' && Boolean(v.trim())))] : [],
+        codexHiddenSkills: Array.isArray(parsed.codexHiddenSkills) ? [...new Set(parsed.codexHiddenSkills.filter((v): v is string => typeof v === 'string' && Boolean(v.trim())))] : [],
         agyHiddenSkills: Array.isArray(parsed.agyHiddenSkills) ? [...new Set(parsed.agyHiddenSkills.filter((v): v is string => typeof v === 'string' && Boolean(v.trim())))] : [],
         updatedAt: typeof parsed.updatedAt === 'string' ? parsed.updatedAt : new Date().toISOString(),
       };
     } catch {
-      return { version: 1, claudeDisabledSkills: [], agyHiddenSkills: [], updatedAt: new Date().toISOString() };
+      return { version: 1, claudeDisabledSkills: [], codexHiddenSkills: [], agyHiddenSkills: [], updatedAt: new Date().toISOString() };
     }
   }
 
@@ -1880,12 +1897,13 @@ export class LocalSkillCatalog {
   ): { skills: DiscoveredSkill[]; diagnostics: SkillDiagnosticError[] } {
     if (engine === 'agy') {
       const scanned = scanAgySkills({ env, project, worktree });
+      const merged = deduplicateByResolvedPath([...scanned.skills, ...scanBundledCollabSkills('agy')]);
       const hidden = new Set(this.prefs.agyHiddenSkills);
-      for (const skill of scanned.skills) {
+      for (const skill of merged) {
         skill.hiddenInMenu = hidden.has(skill.name);
         skill.enabled = true;
       }
-      return { skills: annotateShadowing(scanned.skills), diagnostics: scanned.diagnostics };
+      return { skills: annotateShadowing(merged), diagnostics: scanned.diagnostics };
     }
     if (engine === 'claude-code') {
       const scanned = scanClaudeDiskSkills({
@@ -1894,14 +1912,15 @@ export class LocalSkillCatalog {
         worktree,
         initCommands: this.cache.claude?.commands,
       });
+      const merged = deduplicateByResolvedPath([...scanned.skills, ...scanBundledCollabSkills('claude-code')]);
       const disabled = new Set(this.prefs.claudeDisabledSkills);
-      for (const skill of scanned.skills) {
+      for (const skill of merged) {
         if (disabled.has(skill.name)) {
           skill.enabled = false;
           skill.hiddenInMenu = true;
         }
       }
-      return { skills: annotateShadowing(scanned.skills), diagnostics: scanned.diagnostics };
+      return { skills: annotateShadowing(merged), diagnostics: scanned.diagnostics };
     }
     // Codex：优先用缓存的 skills/list（如 cwd 匹配或无特定 worktree），再叠合 worktree 仓库技能；
     // 若 skills/list 因配置重载失败等报错返回空列表，则回落磁盘扫描并保留原始诊断提示，避免技能全空。
@@ -1919,6 +1938,11 @@ export class LocalSkillCatalog {
         || (cachedCodex.probedAt && codexDiagnostics.length === 0 && !cachedCodex.error)
       ),
     );
+    const codexHidden = new Set(this.prefs.codexHiddenSkills);
+    const bundledCodex = scanBundledCollabSkills('codex').map(skill => ({
+      ...skill,
+      hiddenInMenu: codexHidden.has(skill.name),
+    }));
     if (cachedCodex && codexUsableCache) {
       const diagnostics: SkillDiagnosticError[] = [...codexDiagnostics];
       let list = normalizeCodexSkills(cachedCodex.skills, project?.id);
@@ -1928,11 +1952,11 @@ export class LocalSkillCatalog {
         const repoSkills = scanCodexRepoSkills(repoRoot, project?.id, env, diagnostics);
         list = [...repoSkills, ...nonRepo];
       }
-      return { skills: annotateShadowing(deduplicateByResolvedPath(list)), diagnostics };
+      return { skills: annotateShadowing(deduplicateByResolvedPath([...list, ...bundledCodex])), diagnostics };
     }
     const fallback = scanCodexFallbackDiskSkills({ env, project, worktree });
     const diagnostics = deduplicateDiagnostics([...codexDiagnostics, ...fallback.diagnostics]);
-    return { skills: annotateShadowing(fallback.skills), diagnostics };
+    return { skills: annotateShadowing(deduplicateByResolvedPath([...fallback.skills, ...bundledCodex])), diagnostics };
   }
 
   /** 返回供 /api/v1/cockpit 引擎状态卡片使用的轻量计数与目录版本（命中内存缓存时零磁盘 I/O） */
@@ -2213,6 +2237,26 @@ export class LocalSkillCatalog {
     const timeoutMs = this.options.timeoutMs ?? PROBE_TIMEOUT_MS;
 
     if (params.engine === 'codex') {
+      // 偃师自带 builtin 技能（如 /collab-*）绝不写入 ~/.codex/config.toml，仅在偃师 / 菜单显隐
+      if (skill.toggleCapability === 'menu_hide_only') {
+        const hidden = new Set(this.prefs.codexHiddenSkills);
+        if (params.enabled) hidden.delete(skill.name);
+        else hidden.add(skill.name);
+        this.prefs.codexHiddenSkills = [...hidden].sort();
+        this.savePrefs();
+        const refreshed = this.snapshot(params).skills.find(candidate => candidate.id === skill.id) ?? {
+          ...skill,
+          enabled: true,
+          hiddenInMenu: !params.enabled,
+        };
+        return {
+          skill: refreshed,
+          effectScope: 'menu_hide_only',
+          notice: params.enabled
+            ? '已恢复在偃师 / 菜单显示。'
+            : '已从偃师 / 菜单隐藏（不改动 ~/.codex/config.toml）。',
+        };
+      }
       const targetConfigPath = skill.nativePath ?? skill.entryFilePath;
       const result = this.options.toggleCodex
         ? await this.options.toggleCodex({ path: targetConfigPath, name: skill.name, enabled: params.enabled })

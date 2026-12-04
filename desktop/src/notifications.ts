@@ -2,7 +2,7 @@ import { invoke, type PluginListener } from '@tauri-apps/api/core';
 import { listen } from '@tauri-apps/api/event';
 import type { onAction as tauriOnAction } from '@tauri-apps/plugin-notification';
 import { inTauri } from './credentials.js';
-import { goalStatusLabel, type CockpitItem, type CockpitSnapshot, type SessionState } from './cockpit.js';
+import { goalStatusLabel, isActiveDelegationStatus, type CockpitItem, type CockpitSnapshot, type SessionState } from './cockpit.js';
 import { callsign } from './ui/dom.js';
 
 export type CockpitNotificationKind =
@@ -13,11 +13,15 @@ export type CockpitNotificationKind =
   | 'interrupted'
   | 'goal_attention'
   | 'goal_complete'
-  | 'goal_long_run';
+  | 'goal_long_run'
+  | 'delegation_approval'
+  | 'delegation_attention'
+  | 'delegation_long_run';
 
 export interface CockpitNotificationCandidate {
   key: string;
   workItemId: string;
+  delegationId?: string;
   title: string;
   body: string;
   kind: CockpitNotificationKind;
@@ -85,6 +89,69 @@ export function cockpitNotificationCandidate(item: CockpitItem, agentName = 'Cla
         body: approval.detail ? `想用 ${approval.tool}：${approval.detail}` : `想用 ${approval.tool}`,
         kind: 'approval',
       };
+    }
+  }
+  const collab = item.session.collaboration;
+  if (collab) {
+    const childApproval = collab.pendingApprovals?.[0];
+    if (childApproval) {
+      const label = childApproval.kind === 'question' ? '子任务向你提问' : `子任务 ${childApproval.targetAgentId} 等你批准`;
+      const questionPrompt = childApproval.kind === 'question'
+        ? (childApproval.questions?.[0]?.question?.trim() || childApproval.detail?.trim() || '')
+        : '';
+      const body = childApproval.kind === 'question'
+        ? (questionPrompt ? `${childApproval.title} · ${questionPrompt}` : childApproval.title).slice(0, 180)
+        : (childApproval.detail ? `${childApproval.title} · 想用 ${childApproval.tool}：${childApproval.detail}` : `${childApproval.title} · 想用 ${childApproval.tool}`).slice(0, 180);
+      return {
+        key: `${item.workItem.id}:delegation:${childApproval.delegationId}:approval:${childApproval.approvalId}`,
+        workItemId: item.workItem.id,
+        delegationId: childApproval.delegationId,
+        title: `#${callsign(item.workItem.id)} ${label}`,
+        body,
+        kind: 'delegation_approval',
+      };
+    }
+    const breach = collab.delegations.find(d => d.readonlyBreachFiles && d.readonlyBreachFiles.length > 0 && !d.deliveredToParent);
+    if (breach) {
+      return {
+        key: `${item.workItem.id}:delegation:${breach.id}:readonly_breach`,
+        workItemId: item.workItem.id,
+        delegationId: breach.id,
+        title: `#${callsign(item.workItem.id)} 只读子任务修改了工作区`,
+        body: `子任务「${breach.title}」改动了 ${breach.readonlyBreachFiles!.slice(0, 3).join('、')}，请检查改动。`,
+        kind: 'delegation_attention',
+      };
+    }
+    if (collab.blockedReason) {
+      const reasonTitle = collab.blockedReason === 'rate_limited'
+        ? '协作子任务遇限流，可一键改派'
+        : collab.blockedReason === 'consecutive_failures'
+          ? '协作子任务连续失败，等你处理'
+          : '协作链已达上限，可追加继续';
+      const targetDel = collab.delegations.find(d => d.status === 'rate_limited' || d.status === 'failed');
+      return {
+        key: `${item.workItem.id}:delegation:${collab.activeChainId ?? 'chain'}:${collab.blockedReason}:${collab.activeChainUsed}:${targetDel?.id ?? ''}`,
+        workItemId: item.workItem.id,
+        ...(targetDel ? { delegationId: targetDel.id } : {}),
+        title: `#${callsign(item.workItem.id)} ${reasonTitle}`,
+        body: (collab.blockedDetail ?? reasonTitle).slice(0, 180),
+        kind: 'delegation_attention',
+      };
+    }
+    const longRun = collab.delegations.find(d => isActiveDelegationStatus(d.status) && d.longRunRemindedAt);
+    if (longRun) {
+      return {
+        key: `${item.workItem.id}:delegation:${longRun.id}:long_run:${longRun.longRunRemindedAt}`,
+        workItemId: item.workItem.id,
+        delegationId: longRun.id,
+        title: `#${callsign(item.workItem.id)} 子任务 ${longRun.targetAgentId} 已长时间运行`,
+        body: `子任务「${longRun.title}」仍在执行，可点击右侧透视或取消。`,
+        kind: 'delegation_long_run',
+      };
+    }
+    // 子任务运行中且未暂停自动续跑时，不因父会话处于短暂等待状态提前发完成通知
+    if (collab.waitingForDelegations && !collab.autoResumePaused && item.session.state !== 'question' && item.session.state !== 'interrupted') {
+      return undefined;
     }
   }
   const goal = item.session.goal;
@@ -235,15 +302,17 @@ export class CockpitNotificationTracker {
   }
 }
 
-export async function listenCockpitNotificationActions(onTask: (workItemId: string) => void): Promise<(() => void) | undefined> {
+export async function listenCockpitNotificationActions(onTask: (workItemId: string, delegationId?: string) => void): Promise<(() => void) | undefined> {
   if (!inTauri()) return undefined;
-  const unlisten = await listen<string>('cockpit-notification-clicked', event => {
-    const id = notificationTaskId({ workItemId: event.payload });
-    if (id) onTask(id);
+  const unlisten = await listen<string | { workItemId?: string; delegationId?: string }>('cockpit-notification-clicked', event => {
+    const raw = typeof event.payload === 'string' ? { workItemId: event.payload } : (event.payload ?? {});
+    const id = notificationTaskId(raw);
+    if (id) onTask(id, notificationDelegationId(raw));
   });
-  const pending = await invoke<string | null>('take_pending_notification_task');
-  const pendingId = notificationTaskId({ workItemId: pending });
-  if (pendingId) onTask(pendingId);
+  const pending = await invoke<string | { workItemId?: string; delegationId?: string } | null>('take_pending_notification_task');
+  const pendingObj = typeof pending === 'string' ? { workItemId: pending } : (pending ?? undefined);
+  const pendingId = notificationTaskId(pendingObj);
+  if (pendingId) onTask(pendingId, notificationDelegationId(pendingObj));
   return unlisten;
 }
 
@@ -252,11 +321,11 @@ interface NotificationActionTransport {
   onAction(callback: Parameters<typeof tauriOnAction>[0]): Promise<PluginListener>;
 }
 
-export async function listenCockpitNotificationActionsWith(onTask: (workItemId: string) => void, transport: NotificationActionTransport): Promise<(() => void) | undefined> {
+export async function listenCockpitNotificationActionsWith(onTask: (workItemId: string, delegationId?: string) => void, transport: NotificationActionTransport): Promise<(() => void) | undefined> {
   if (!transport.available()) return undefined;
   const listener: PluginListener = await transport.onAction(event => {
     const id = notificationTaskId(event.notification?.extra);
-    if (typeof id === 'string' && id.length > 0) onTask(id);
+    if (typeof id === 'string' && id.length > 0) onTask(id, notificationDelegationId(event.notification?.extra));
   });
   return () => { void listener.unregister(); };
 }
@@ -264,6 +333,11 @@ export async function listenCockpitNotificationActionsWith(onTask: (workItemId: 
 export function notificationTaskId(extra: Record<string, unknown> | null | undefined): string | undefined {
   const id = extra?.workItemId;
   return typeof id === 'string' && /^[A-Za-z0-9-]{1,64}$/.test(id) ? id : undefined;
+}
+
+export function notificationDelegationId(extra: Record<string, unknown> | null | undefined): string | undefined {
+  const id = extra?.delegationId;
+  return typeof id === 'string' && /^[A-Za-z0-9_-]{1,64}$/.test(id) ? id : undefined;
 }
 
 const defaultNotificationTransport: CockpitNotificationTransport = {
@@ -306,7 +380,11 @@ export async function sendCockpitNotification(candidate: CockpitNotificationCand
     const result = await transport.sendNotification({
       title: candidate.title,
       body: candidate.body,
-      extra: { workItemId: candidate.workItemId, key: candidate.key },
+      extra: {
+        workItemId: candidate.workItemId,
+        key: candidate.key,
+        ...(candidate.delegationId ? { delegationId: candidate.delegationId } : {}),
+      },
       autoCancel: true,
       sound: 'Ping',
       group: 'agent-os-cockpit',

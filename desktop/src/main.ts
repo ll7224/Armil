@@ -20,7 +20,7 @@ const root = document.querySelector<HTMLDivElement>('#app')!;
 installExternalLinks(document);
 
 /** 深链接要打开的工作项：主界面还没就绪时先记下 */
-let pendingTask: string | undefined;
+let pendingTask: { id: string; delegationId?: string } | undefined;
 let app: App | CockpitApp | undefined;
 let openGeneration = 0;
 
@@ -41,10 +41,12 @@ function openApp(client: CoreClient): void {
     openGeneration++;
     renderConnect(root, openApp, message);
   };
-  const ready = (current: App | CockpitApp, id?: string) => {
+  const ready = (current: App | CockpitApp, id?: string, delegationId?: string) => {
     if (app !== current) return;
-    const focus = id ?? pendingTask; pendingTask = undefined;
-    if (focus) current.focusTask(focus);
+    const focusId = id ?? pendingTask?.id;
+    const focusDlg = id ? delegationId : pendingTask?.delegationId;
+    pendingTask = undefined;
+    if (focusId) current.focusTask(focusId, focusDlg);
   };
   /** 打开工厂；驾驶舱的「管理项目」带 settingsTab，直接进设置里的项目分页 */
   const factory = (id?: string, settingsTab?: 'project') => {
@@ -76,9 +78,9 @@ function openApp(client: CoreClient): void {
 }
 
 async function boot(): Promise<void> {
-  void listenTaskLinks(id => {
-    if (app) app.focusTask(id);
-    else pendingTask = id;
+  void listenTaskLinks((id, delegationId) => {
+    if (app) app.focusTask(id, delegationId);
+    else pendingTask = { id, ...(delegationId ? { delegationId } : {}) };
   }).catch(() => undefined);
   const url = savedCoreUrl();
   root.innerHTML = '<main class="connect-room"><div class="empty" role="status"><p class="empty-title">正在读取已保存的连接…</p><p class="empty-text">若 macOS 请求钥匙串访问，请在系统弹窗中确认。</p><button class="btn-ghost" data-manual-connect>改为手动连接</button></div></main>';

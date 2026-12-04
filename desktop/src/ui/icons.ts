@@ -14,6 +14,7 @@ export const ICONS = {
   logout: icon('<path d="M6 3H3v10h3"/><path d="M10 5.5 12.5 8 10 10.5"/><path d="M12.5 8H6.5"/>'),
   close: icon('<path d="m4 4 8 8M12 4l-8 8"/>'),
   goal: icon('<circle cx="8" cy="8" r="5.5"/><circle cx="8" cy="8" r="2.3"/><path d="M11.6 4.4 8 8"/><path d="M11.6 2.4v2h2"/>'),
+  collab: icon('<path d="M3 5.5h9.5m0 0-2.5-2.3m2.5 2.3-2.5 2.3M13 10.5H3.5m0 0 2.5-2.3m-2.5 2.3 2.5 2.3"/>'),
 } as const;
 
 const goalIcon = (paths: string, size = 16) =>

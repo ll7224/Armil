@@ -17,6 +17,7 @@ export interface ProcessPolicyDraft {
   maxIdleHotProcesses: string;
   autoRetireOutdatedCodex: boolean;
   goalLongRunRemindMinutes?: string;
+  delegationLongRunRemindMinutes?: string;
 }
 
 export interface ProcessesViewState {
@@ -46,16 +47,32 @@ const GOAL_LONG_RUN_PRESETS: ReadonlyArray<{ minutes: number; label: string }> =
   { minutes: 240, label: '4 小时' },
 ];
 
-function renderGoalLongRunOptions(selectedMinutes: string): string {
+const DELEGATION_LONG_RUN_PRESETS: ReadonlyArray<{ minutes: number; label: string }> = [
+  { minutes: 0, label: '关闭长时提醒' },
+  { minutes: 15, label: '15 分钟' },
+  { minutes: 30, label: '30 分钟（默认）' },
+  { minutes: 60, label: '60 分钟' },
+  { minutes: 120, label: '2 小时' },
+];
+
+function renderPresetOptions(presets: ReadonlyArray<{ minutes: number; label: string }>, selectedMinutes: string): string {
   const num = Number(selectedMinutes);
-  const hasPreset = GOAL_LONG_RUN_PRESETS.some(opt => String(opt.minutes) === selectedMinutes);
-  const options = GOAL_LONG_RUN_PRESETS.map(opt =>
+  const hasPreset = presets.some(opt => String(opt.minutes) === selectedMinutes);
+  const options = presets.map(opt =>
     `<option value="${opt.minutes}"${String(opt.minutes) === selectedMinutes ? ' selected' : ''}>${esc(opt.label)}</option>`,
   );
   if (!hasPreset && Number.isFinite(num) && num > 0) {
     options.push(`<option value="${esc(selectedMinutes)}" selected>${esc(selectedMinutes)} 分钟</option>`);
   }
   return options.join('');
+}
+
+function renderGoalLongRunOptions(selectedMinutes: string): string {
+  return renderPresetOptions(GOAL_LONG_RUN_PRESETS, selectedMinutes);
+}
+
+function renderDelegationLongRunOptions(selectedMinutes: string): string {
+  return renderPresetOptions(DELEGATION_LONG_RUN_PRESETS, selectedMinutes);
 }
 
 export function idleTimeoutMinutesFromMs(ms: number): string {
@@ -134,6 +151,7 @@ function renderPolicyFormHtml(state: ProcessesViewState, compact: boolean): stri
   const draftMaxHot = state.policyDraft?.maxIdleHotProcesses ?? String(settings.maxIdleHotProcesses);
   const draftRetireCodex = state.policyDraft?.autoRetireOutdatedCodex ?? settings.autoRetireOutdatedCodex;
   const draftGoalRemind = state.policyDraft?.goalLongRunRemindMinutes ?? String(settings.goalLongRunRemindMinutes ?? 60);
+  const draftDelegationRemind = state.policyDraft?.delegationLongRunRemindMinutes ?? String(settings.delegationLongRunRemindMinutes ?? 30);
 
   return `<form class="proc-policy-form${compact ? ' is-compact' : ''}" data-proc-settings-form>
     <div class="proc-policy-grid">
@@ -148,6 +166,10 @@ function renderPolicyFormHtml(state: ProcessesViewState, compact: boolean): stri
       <label class="proc-field">
         <span class="proc-field-label">目标长时提醒（Claude / agy）</span>
         <select name="goalLongRunRemindMinutes"${busyAttr}>${renderGoalLongRunOptions(draftGoalRemind)}</select>
+      </label>
+      <label class="proc-field">
+        <span class="proc-field-label">协作子任务长时提醒</span>
+        <select name="delegationLongRunRemindMinutes"${busyAttr}>${renderDelegationLongRunOptions(draftDelegationRemind)}</select>
       </label>
     </div>
     <div class="proc-policy-foot">
