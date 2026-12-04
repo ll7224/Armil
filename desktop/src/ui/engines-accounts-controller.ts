@@ -14,6 +14,7 @@ import type {
 import { isLoopbackCoreUrl, type NativeOpener } from '../native-open.js';
 import {
   renderEnginesAccountsView,
+  type AccountActionFeedback,
   type EnginesViewModalState,
   type EnginesViewTab,
 } from './engines-accounts.js';
@@ -53,6 +54,8 @@ export class EnginesAccountsController {
   private scanning = false;
   private refreshingAccounts = false;
   private notice?: { text: string; tone?: 'info' | 'error' };
+  private readonly accountFeedback = new Map<string, AccountActionFeedback>();
+  private readonly feedbackTimers = new Map<string, ReturnType<typeof setTimeout>>();
   private commandDraft?: string;
   private envDraft?: string;
   private testResult?: { ok: boolean; message: string };
@@ -71,6 +74,7 @@ export class EnginesAccountsController {
       this.selectedTab = 'all';
     }
     this.notice = undefined;
+    this.clearAllAccountFeedback();
     this.testResult = undefined;
     this.commandDraft = undefined;
     this.envDraft = undefined;
@@ -97,6 +101,32 @@ export class EnginesAccountsController {
 
   destroy(): void {
     this.dismissLogin();
+    this.clearAllAccountFeedback();
+  }
+
+  private setAccountFeedback(accountId: string, feedback: AccountActionFeedback, autoClearMs?: number): void {
+    const prev = this.feedbackTimers.get(accountId);
+    if (prev) {
+      clearTimeout(prev);
+      this.feedbackTimers.delete(accountId);
+    }
+    this.accountFeedback.set(accountId, feedback);
+    if (autoClearMs && autoClearMs > 0) {
+      const timer = setTimeout(() => {
+        this.feedbackTimers.delete(accountId);
+        if (this.accountFeedback.get(accountId) === feedback) {
+          this.accountFeedback.delete(accountId);
+          this.render();
+        }
+      }, autoClearMs);
+      this.feedbackTimers.set(accountId, timer);
+    }
+  }
+
+  private clearAllAccountFeedback(): void {
+    for (const timer of this.feedbackTimers.values()) clearTimeout(timer);
+    this.feedbackTimers.clear();
+    this.accountFeedback.clear();
   }
 
   private dismissLogin(): void {
@@ -149,6 +179,7 @@ export class EnginesAccountsController {
       scanning: this.scanning,
       refreshingAccounts: this.refreshingAccounts,
       notice: this.notice,
+      accountFeedback: this.accountFeedback,
       commandDraft: this.commandDraft,
       envDraft: this.envDraft,
       testResult: this.testResult,
@@ -505,43 +536,75 @@ export class EnginesAccountsController {
   }
 
   private async activateAccount(accountId: string, engineHint?: string): Promise<void> {
+    if (this.accountFeedback.get(accountId)?.tone === 'busy') return;
     const targetEng = this.engineForAccount(accountId, engineHint);
     if (!targetEng) return;
+    this.setAccountFeedback(accountId, { tone: 'busy', action: 'activate', text: '正在切换为当前账号…' });
+    this.render();
     try {
       const res = await this.options.client.activateCockpitAccount(targetEng.engine, accountId);
       this.replaceEngine(res.engine);
-      this.notice = {
-        text: res.retiredSessions > 0
-          ? `已切换当前账号为「${res.account.label}」，已回收 ${res.retiredSessions} 个旧账号常驻会话（原对话发消息即无缝续接）`
-          : `已切换当前账号为「${res.account.label}」`,
-      };
+      const msg = res.retiredSessions > 0
+        ? `✓ 已切换当前账号为「${res.account.label}」，已回收 ${res.retiredSessions} 个旧账号常驻会话`
+        : `✓ 已切换当前账号为「${res.account.label}」`;
+      this.notice = { text: msg };
+      this.setAccountFeedback(accountId, { tone: 'ok', text: msg }, 5000);
       this.options.onMutated();
     } catch (error) {
-      this.notice = { text: (error as Error).message, tone: 'error' };
+      const errMsg = `切换失败：${(error as Error).message}`;
+      this.notice = { text: errMsg, tone: 'error' };
+      this.setAccountFeedback(accountId, { tone: 'error', text: errMsg });
     }
     this.render();
   }
 
   private async clearCooldown(accountId: string): Promise<void> {
+    if (this.accountFeedback.get(accountId)?.tone === 'busy') return;
+    this.setAccountFeedback(accountId, { tone: 'busy', action: 'clearCooldown', text: '正在解除冷却…' });
+    this.render();
     try {
       const res = await this.options.client.updateCockpitAccount(accountId, { clearCooldown: true });
       this.replaceEngine(res.engine);
-      this.notice = { text: `已手动解除「${res.account.label}」的冷却状态` };
-      this.options.onMutated();
+      if (res.account.status === 'ready') {
+        const msg = `✓ 已解除「${res.account.label}」的冷却状态`;
+        this.notice = { text: msg };
+        this.setAccountFeedback(accountId, { tone: 'ok', text: msg }, 5000);
+        this.options.onMutated();
+      } else {
+        const errMsg = `解除冷却未生效：当前状态仍为「${res.account.status}」，请确认本机核心已重启至最新版`;
+        this.notice = { text: errMsg, tone: 'error' };
+        this.setAccountFeedback(accountId, { tone: 'error', text: errMsg });
+      }
     } catch (error) {
-      this.notice = { text: (error as Error).message, tone: 'error' };
+      const errMsg = `解除冷却失败：${(error as Error).message}`;
+      this.notice = { text: errMsg, tone: 'error' };
+      this.setAccountFeedback(accountId, { tone: 'error', text: errMsg });
     }
     this.render();
   }
 
   private async recoverAccount(accountId: string): Promise<void> {
+    if (this.accountFeedback.get(accountId)?.tone === 'busy') return;
+    this.setAccountFeedback(accountId, { tone: 'busy', action: 'recover', text: '正在恢复就绪…' });
+    this.render();
     try {
       const res = await this.options.client.updateCockpitAccount(accountId, { recover: true });
       this.replaceEngine(res.engine);
-      this.notice = { text: `已恢复「${res.account.label}」为就绪状态，可直接继续会话` };
-      this.options.onMutated();
+      if (res.account.status === 'ready') {
+        const msg = `✓ 已恢复「${res.account.label}」为就绪状态，可直接继续会话`;
+        this.notice = { text: msg };
+        this.setAccountFeedback(accountId, { tone: 'ok', text: msg }, 5000);
+        this.options.onMutated();
+      } else {
+        const stLabel = res.account.status === 'auth_expired' ? '凭据失效' : res.account.status === 'cooling' ? '限额冷却中' : res.account.status;
+        const errMsg = `恢复未生效：当前核心返回状态仍为「${stLabel}」，请先重启本机核心后再试`;
+        this.notice = { text: errMsg, tone: 'error' };
+        this.setAccountFeedback(accountId, { tone: 'error', text: errMsg });
+      }
     } catch (error) {
-      this.notice = { text: (error as Error).message, tone: 'error' };
+      const errMsg = `恢复失败：${(error as Error).message}`;
+      this.notice = { text: errMsg, tone: 'error' };
+      this.setAccountFeedback(accountId, { tone: 'error', text: errMsg });
     }
     this.render();
   }
