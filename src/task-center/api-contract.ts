@@ -910,6 +910,7 @@ export const SessionModelStateSchema = z.object({
 }).meta({ id: 'SessionModelState' });
 export const SessionModelChangeSchema = z.object({
   model: z.string().trim().min(1).max(160).regex(SESSION_MODEL_PATTERN, '模型名称不能包含空白或控制字符'),
+  effort: z.string().trim().min(1).max(32).regex(SESSION_EFFORT_PATTERN, '思考强度格式无效').optional(),
 }).strict().meta({ id: 'SessionModelChange' });
 export const SessionEffortStateSchema = z.object({
   requested: z.string().describe('用户期望或会话记录的思考强度（缺省 default）'),

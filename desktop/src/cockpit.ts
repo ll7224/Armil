@@ -863,6 +863,8 @@ export interface SessionStreamPatch {
   totalRounds: number;
   pendingInputs: SessionInput[];
   approvals: StageApproval[];
+  model?: SessionModelState;
+  effort?: SessionEffortState;
   contextUsage?: SessionContextUsage;
   goal?: SessionGoalState | null;
   systemEvents?: SessionSystemEvent[];
@@ -924,6 +926,8 @@ export function applySessionStreamPatch(item: CockpitItem, patch: SessionStreamP
     approvals: patch.approvals,
     ...(history ? { history } : {}),
   };
+  if (patch.model !== undefined) nextSession.model = patch.model;
+  if (patch.effort !== undefined) nextSession.effort = patch.effort;
   if (patch.contextUsage !== undefined) nextSession.contextUsage = patch.contextUsage;
   if (patch.goal !== undefined) {
     if (patch.goal === null) delete nextSession.goal;
@@ -1215,7 +1219,26 @@ export function sessionModelOptions(model?: SessionModelState, agent?: CockpitAg
   const seen = new Set<string>();
   const seenLabels = new Set<string>();
   const normLabel = (label: string) => label.trim().toLowerCase();
-  const add = (opt: SessionModelOption, dedupeLabel = false) => {
+  // 把目录层探测到的 supportedEfforts / defaultEffort 建表，确保运行态选项（如 agy ACP）不会把档位元数据剥丢
+  const catalogByValue = new Map<string, SessionModelOption>();
+  const catalogByLabel = new Map<string, SessionModelOption>();
+  for (const opt of agent?.models ?? []) {
+    if (!opt.value) continue;
+    catalogByValue.set(opt.value, opt);
+    if (opt.value !== 'default') catalogByLabel.set(normLabel(opt.label), opt);
+  }
+  const enrich = (opt: SessionModelOption): SessionModelOption => {
+    if (opt.supportedEfforts?.length) return opt;
+    const meta = catalogByValue.get(opt.value) ?? (opt.value !== 'default' ? catalogByLabel.get(normLabel(opt.label)) : undefined);
+    if (!meta?.supportedEfforts?.length) return opt;
+    return {
+      ...opt,
+      supportedEfforts: meta.supportedEfforts,
+      ...(meta.defaultEffort ? { defaultEffort: meta.defaultEffort } : {}),
+    };
+  };
+  const add = (rawOpt: SessionModelOption, dedupeLabel = false) => {
+    const opt = enrich(rawOpt);
     if (!opt.value || seen.has(opt.value)) return;
     if (dedupeLabel && seenLabels.has(normLabel(opt.label))) return;
     seen.add(opt.value);
@@ -1258,28 +1281,72 @@ export interface ResolvedEffortMeta {
   isDefault: boolean;
 }
 
+const CANONICAL_EFFORT_ORDER = ['low', 'medium', 'high', 'xhigh', 'max', 'ultra'] as const;
+const EFFORT_RANK = new Map<string, number>(CANONICAL_EFFORT_ORDER.map((level, index) => [level, index]));
+
+/**
+ * 方案 A 推理强度就近适配：
+ * - 原为 default：保持 default（跟随新模型默认档）；
+ * - 新模型无分级：回落 default；
+ * - 新模型支持原档：保持不变；
+ * - 新模型不支持原档（如 4 档 xhigh 切到 3 档最高 high）：就近降级到 <= 原档的最高可用档。
+ */
+export function adaptEffortForModel(
+  currentRequested: string | undefined | null,
+  supportedEfforts?: readonly string[],
+  defaultEffort?: string,
+): { requested: string; adapted: boolean; from?: string; to?: string } {
+  const current = (currentRequested ?? 'default').trim().toLowerCase() || 'default';
+  if (current === 'default') return { requested: 'default', adapted: false };
+  const supported = supportedEfforts ?? [];
+  if (!supported.length) {
+    return { requested: 'default', adapted: true, from: current, to: 'default' };
+  }
+  if (supported.includes(current)) return { requested: current, adapted: false };
+  const currentRank = EFFORT_RANK.get(current);
+  let chosen: string | undefined;
+  if (currentRank !== undefined) {
+    for (let i = supported.length - 1; i >= 0; i--) {
+      const rank = EFFORT_RANK.get(supported[i]);
+      if (rank !== undefined && rank <= currentRank) {
+        chosen = supported[i];
+        break;
+      }
+    }
+    if (!chosen) chosen = supported[0];
+  } else {
+    chosen = (defaultEffort && supported.includes(defaultEffort) ? defaultEffort : undefined)
+      ?? (supported.includes('high') ? 'high' : supported.includes('medium') ? 'medium' : supported[0]);
+  }
+  return { requested: chosen, adapted: true, from: current, to: chosen };
+}
+
 export function resolveModelEffortMeta(
   options: readonly SessionModelOption[],
   selectedModel?: string,
   requestedEffort?: string,
   sessionEffort?: SessionEffortState,
+  opts?: { modelPending?: boolean },
 ): ResolvedEffortMeta {
   const cleanModel = selectedModel?.trim() || 'default';
   const matched = options.find(opt => opt.value === cleanModel)
     ?? (cleanModel === 'default' ? options.find(opt => opt.value === 'default') : undefined);
-  const supported = sessionEffort?.supported?.length
-    ? sessionEffort.supported
-    : matched?.supportedEfforts?.length
-      ? matched.supportedEfforts
-      : [];
-  const defaultEffort = sessionEffort?.defaultEffort
-    ?? matched?.defaultEffort
+  // 模型切换在途时优先以新模型目录的 supportedEfforts 为准，防止服务端尚未落定的旧模型档位倒灌覆盖
+  const modelPending = Boolean(opts?.modelPending);
+  const supported = modelPending
+    ? (matched?.supportedEfforts?.length ? matched.supportedEfforts : sessionEffort?.supported?.length ? sessionEffort.supported : [])
+    : (sessionEffort?.supported?.length ? sessionEffort.supported : matched?.supportedEfforts?.length ? matched.supportedEfforts : []);
+  const defaultEffort = (modelPending
+    ? (matched?.defaultEffort ?? sessionEffort?.defaultEffort)
+    : (sessionEffort?.defaultEffort ?? matched?.defaultEffort))
     ?? (supported.includes('high') ? 'high' : supported.includes('medium') ? 'medium' : supported[0]);
   const cleanReq = (requestedEffort ?? sessionEffort?.requested ?? 'default').trim().toLowerCase() || 'default';
   const isDefault = cleanReq === 'default';
+  const runtimeVal = !modelPending ? sessionEffort?.value?.trim().toLowerCase() : undefined;
+  const validRuntime = runtimeVal && (!supported.length || supported.includes(runtimeVal)) ? runtimeVal : undefined;
   const active = !isDefault && (!supported.length || supported.includes(cleanReq))
     ? cleanReq
-    : sessionEffort?.value?.trim().toLowerCase() || defaultEffort || 'default';
+    : validRuntime || defaultEffort || (supported[0] ?? 'default');
   return { supported, ...(defaultEffort ? { defaultEffort } : {}), active, requested: cleanReq, isDefault };
 }
 

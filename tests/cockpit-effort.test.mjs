@@ -419,30 +419,28 @@ test('cockpit DOM: slim 2-line header, unified model+effort ghost trigger, drill
   assert.equal(newTrigger.querySelector('[data-effort-pill-text]').textContent, 'high');
   assert.doesNotMatch(document.querySelector('[data-session-new] .cockpit-composer-controls').textContent, /Agent|权限|模型/);
 
-  // Open unified popover -> defaults to effort slider view; pick max
+  // Open unified Option A popover -> both model list and caliper effort scale render together on one surface; pick max
   newTrigger.click();
-  assert.equal(document.querySelector('[data-me-popover="new"]').hidden, false);
-  assert.equal(document.querySelector('[data-me-popover="new"]').dataset.meView, 'effort');
+  const newPopoverBefore = document.querySelector('[data-me-popover="new"]');
+  assert.equal(newPopoverBefore.hidden, false);
+  assert.equal(document.querySelector('[data-model-popover="new"]').hidden, false);
   assert.equal(document.querySelector('[data-effort-popover="new"]').hidden, false);
   document.querySelector('[data-effort-popover="new"] [data-effort-pick="max"]').click();
   assert.equal(document.querySelector('[data-model-toggle="new"] [data-effort-pill-text]').textContent, 'max');
   assert.equal(document.querySelector('[data-effort-popover="new"] [data-effort-current]').textContent, 'max');
+  assert.equal(document.querySelectorAll('[data-model-toggle="new"] [data-effort-tick-idx].is-on').length, 5);
 
-  // Drill down to model list from the top model card inside the same popover -> pick haiku -> returns to effort view with fallback notice
-  document.querySelector('[data-me-open-models="new"]').click();
-  assert.equal(document.querySelector('[data-me-popover="new"]').dataset.meView, 'models');
-  assert.equal(document.querySelector('[data-model-popover="new"]').hidden, false);
+  // Switch model to haiku directly on the same surface -> nearest-cap adapts max -> medium in 0ms without tearing down popover
   document.querySelector('[data-model-popover="new"] [data-model-pick="haiku"]').click();
-  assert.equal(document.querySelector('[data-me-popover="new"]').hidden, false, 'selecting model with efforts returns to slider view');
-  assert.equal(document.querySelector('[data-me-popover="new"]').dataset.meView, 'effort');
+  assert.equal(document.querySelector('[data-me-popover="new"]'), newPopoverBefore, 'model switch must patch popover in-place without DOM teardown');
+  assert.equal(document.querySelector('[data-me-popover="new"]').hidden, false);
   assert.equal(document.querySelector('[data-model-toggle="new"] .cockpit-me-pill-model').textContent, 'Haiku');
   assert.equal(document.querySelector('[data-model-toggle="new"] [data-effort-pill-text]').textContent, 'medium');
-  assert.match(document.querySelector('[data-effort-popover="new"]').textContent, /已回落至默认 medium/);
+  assert.equal(document.querySelector('[data-effort-track="new"]').dataset.effortLevels, 'low,medium');
+  assert.match(document.querySelector('[data-effort-popover="new"]').textContent, /原 max 已就近适配至 medium/);
 
-  // Switch back to default via drill-down, select xhigh, and submit
-  document.querySelector('[data-me-open-models="new"]').click();
+  // Switch back to default directly, select xhigh, and submit
   document.querySelector('[data-model-popover="new"] [data-model-pick="default"]').click();
-  assert.equal(document.querySelector('[data-me-popover="new"]').dataset.meView, 'effort');
   document.querySelector('[data-effort-popover="new"] [data-effort-pick="xhigh"]').click();
   document.querySelector('[name="goal"]').value = '用 xhigh 跑一轮';
   document.querySelector('[data-session-new]').dispatchEvent(new dom.window.Event('submit', { bubbles: true, cancelable: true }));
@@ -453,13 +451,14 @@ test('cockpit DOM: slim 2-line header, unified model+effort ghost trigger, drill
   assert.equal(document.querySelector('.session-meta [data-session-mode]'), null);
   assert.equal(document.querySelector('.session-meta [data-session-model]'), null);
   assert.equal(document.querySelector('[data-effort-toggle="session"]'), null);
-  assert.doesNotMatch(document.querySelector('[data-session-compose-controls]').textContent, /权限|模型/);
+  assert.doesNotMatch(document.querySelector('[data-session-mode]').textContent, /权限|模型/);
+  assert.doesNotMatch(document.querySelector('[data-session-model]').textContent, /权限|模型/);
   assert.match(document.querySelector('.session-meta').textContent, /agent-os\/eff/);
 
-  // In-session unified popover: opens to effort slider; continuous pointer drag tracks sub-stop progress and commits ONCE on pointerup
+  // In-session unified Option A popover: opens with model list + caliper; continuous pointer drag tracks sub-stop progress and commits ONCE on pointerup
   document.querySelector('[data-model-toggle="session"]').click();
   assert.equal(document.querySelector('[data-me-popover="session"]').hidden, false);
-  assert.equal(document.querySelector('[data-me-popover="session"]').dataset.meView, 'effort');
+  assert.equal(document.querySelector('[data-model-popover="session"]').hidden, false);
   assert.equal(document.querySelector('[data-effort-popover="session"]').hidden, false);
   const track = document.querySelector('[data-effort-track="session"]');
   track.getBoundingClientRect = () => ({ left: 100, right: 330, width: 230, top: 0, bottom: 30, height: 30, x: 100, y: 0, toJSON: () => ({}) });
@@ -475,15 +474,10 @@ test('cockpit DOM: slim 2-line header, unified model+effort ghost trigger, drill
   document.dispatchEvent(makePointer('pointerup', 115));
   assert.equal(track.classList.contains('is-dragging'), false);
   assert.equal(track.style.getPropertyValue('--effort-p'), '0.0000');
+  assert.equal(document.querySelectorAll('[data-model-toggle="session"] [data-effort-tick-idx].is-on').length, 1);
   await until(() => calls.filter(c => c.path.endsWith('/effort')).length === effortCallsBefore + 1);
   assert.equal(calls.at(-1).body.effort, 'low');
   assert.equal(document.querySelector('[data-model-toggle="session"] [data-effort-pill-text]').textContent, 'low');
-
-  // Drill into models and return back via ‹ button
-  document.querySelector('[data-me-open-models="session"]').click();
-  assert.equal(document.querySelector('[data-me-popover="session"]').dataset.meView, 'models');
-  document.querySelector('[data-me-back-effort="session"]').click();
-  assert.equal(document.querySelector('[data-me-popover="session"]').dataset.meView, 'effort');
 
   document.querySelector('[data-effort-reset="session"]').click();
   await until(() => calls.some(c => c.path.endsWith('/effort') && c.body.effort === 'default'));
@@ -807,17 +801,17 @@ test('Cockpit DOM: interrupted session enables controls and places input-note in
   assert.ok(inputNote.closest('.session-compose-foot'));
   assert.equal(inputNote.closest('.session-actions'), null);
 
-  // Switch model on interrupted session via unified popover drill-down (and verify duplicate Orchestrator (Argon) label is deduplicated)
+  // Switch model on interrupted session directly on Option A single-surface popover (and verify duplicate Orchestrator (Argon) label is deduplicated)
   modelBtn.click();
-  assert.equal(document.querySelector('[data-me-popover="session"]').hidden, false);
-  assert.equal(document.querySelector('[data-me-popover="session"]').dataset.meView, 'effort');
-  document.querySelector('[data-me-open-models="session"]').click();
+  const popBefore = document.querySelector('[data-me-popover="session"]');
+  assert.equal(popBefore.hidden, false);
   assert.equal(document.querySelector('[data-model-popover="session"]').hidden, false);
+  assert.equal(document.querySelector('[data-effort-popover="session"]').hidden, false);
   const argonOptions = [...document.querySelectorAll('[data-model-popover="session"] [data-model-pick]')].filter(el => el.textContent.includes('Orchestrator (Argon)'));
   assert.equal(argonOptions.length, 1, 'duplicate runtime vs catalog label should be deduplicated');
   document.querySelector('[data-model-popover="session"] [data-model-pick="claude-sonnet-4-6"]').click();
   await until(() => calls.some(c => c.path.endsWith('/model') && c.body.model === 'claude-sonnet-4-6'));
-  assert.equal(document.querySelector('[data-me-popover="session"]').dataset.meView, 'effort');
+  assert.equal(document.querySelector('[data-me-popover="session"]'), popBefore, 'interrupted model switch patches popover in-place');
 
   // Select accepted session -> model trigger is disabled with .is-disabled + tooltip
   const acceptedToggle = document.querySelector('[data-ended-drawer] summary');
@@ -830,4 +824,340 @@ test('Cockpit DOM: interrupted session enables controls and places input-note in
   assert.equal(accModel.disabled, true);
   assert.equal(accModel.classList.contains('is-disabled'), true);
   assert.match(accModel.title, /已验收结束/);
+});
+
+test('agy model switch: atomic model+effort sync, in-flight effort queuing without 409, fixed-model clearing, and lightweight SSE session.patch', async t => {
+  const root = mkdtempSync(join(tmpdir(), 'cockpit-agy-sync-'));
+  const repo = join(root, 'repo');
+  const dataDir = join(root, 'data');
+  const worktreeDir = join(root, 'worktrees');
+  initRepo(repo);
+  mkdirSync(dataDir, { recursive: true });
+  mkdirSync(worktreeDir, { recursive: true });
+
+  // Fake agy ACP with per-model thought_level tiers (4-tier neon, 3-tier argon, 0-tier fixed flash) + 120ms switch latency
+  const agyScript = join(root, 'fake-agy-dynamic.mjs');
+  const agyLog = join(root, 'agy-dynamic-log.json');
+  writeFileSync(agyScript, `
+    import { createInterface } from 'node:readline';
+    import { writeFileSync } from 'node:fs';
+    const changes = [];
+    const flush = () => writeFileSync(${JSON.stringify(agyLog)}, JSON.stringify(changes));
+    const tiers = {
+      'gemini-4-neon': { def: 'high', list: ['low', 'medium', 'high', 'xhigh'] },
+      'gemini-4-argon': { def: 'medium', list: ['low', 'medium', 'high'] },
+      'gemini-3.8-flash': { def: null, list: [] },
+    };
+    let currentModel = 'gemini-4-neon';
+    let currentThought = 'high';
+    const configOptions = () => {
+      const m = tiers[currentModel];
+      const opts = [
+        { id: 'model', category: 'model', currentValue: currentModel, options: [
+          { value: 'gemini-4-neon', name: 'Gemini 4 Neon' },
+          { value: 'gemini-4-argon', name: 'Gemini 4 Argon' },
+          { value: 'gemini-3.8-flash', name: 'Gemini 3.8 Flash' },
+        ] },
+      ];
+      if (m.list.length) {
+        opts.push({ id: 'thought_level', category: 'thought_level', currentValue: currentThought, options: m.list.map(v => ({ value: v, name: v })) });
+      }
+      return opts;
+    };
+    const rl = createInterface({ input: process.stdin });
+    rl.on('line', line => {
+      let msg;
+      try { msg = JSON.parse(line); } catch { return; }
+      if (msg.method === 'initialize') { console.log(JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: { authMethods: [{ id: 'oauth-personal' }] } })); return; }
+      if (msg.method === 'authenticate') { console.log(JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: {} })); return; }
+      if (msg.method === 'session/new') { console.log(JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: { sessionId: 'agy-dyn-1', configOptions: configOptions() } })); return; }
+      if (msg.method === 'session/set_mode') { console.log(JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: {} })); return; }
+      if (msg.method === 'session/set_config_option') {
+        const reply = () => {
+          changes.push({ configId: msg.params.configId, value: msg.params.value });
+          if (msg.params.configId === 'model') {
+            currentModel = msg.params.value;
+            // ACP resets thought_level to new model default when switching models
+            currentThought = tiers[currentModel].def;
+          } else if (msg.params.configId === 'thought_level') {
+            currentThought = msg.params.value;
+          }
+          flush();
+          console.log(JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: { configOptions: configOptions() } }));
+        };
+        if (msg.params.configId === 'model') setTimeout(reply, 120);
+        else reply();
+        return;
+      }
+      if (msg.method === 'session/prompt') {
+        console.log(JSON.stringify({ jsonrpc: '2.0', method: 'session/update', params: { sessionId: 'agy-dyn-1', update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: '收到。\\n状态：等你回答' } } } }));
+        console.log(JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: { stopReason: 'end_turn' } }));
+      }
+    });
+  `);
+
+  const modelCatalog = new LocalModelCatalog(dataDir, {
+    env: { HOME: root },
+    probe: async () => ({
+      options: [
+        { value: 'gemini-4-neon', label: 'Gemini 4 Neon', supportedEfforts: ['low', 'medium', 'high', 'xhigh'], defaultEffort: 'high' },
+        { value: 'gemini-4-argon', label: 'Gemini 4 Argon', supportedEfforts: ['low', 'medium', 'high'], defaultEffort: 'medium' },
+        { value: 'gemini-3.8-flash', label: 'Gemini 3.8 Flash' },
+      ],
+      detectedDefault: 'gemini-4-neon',
+      defaultSupportedEfforts: ['low', 'medium', 'high', 'xhigh'],
+      defaultEffort: 'high',
+      probedAt: '2026-12-04T00:00:00Z',
+    }),
+  });
+  await modelCatalog.warm(['agy']);
+
+  const executor = new LocalStageExecutor({
+    dataDir, worktreeDir, agyCommand: [process.execPath, agyScript], modelCatalog, env: { HOME: root },
+  });
+  const { db } = openDatabase(join(dataDir, 'center.db'));
+  const store = new TaskStore(db);
+  const tokens = new AdminTokenStore(db);
+  const token = tokens.issue();
+  const agyAgent = { id: 'agy', role: 'agy', capabilities: ['develop'], engine: 'agy', provider: 'google', model: 'default', projects: ['p'], maxConcurrency: 2 };
+  const project = { id: 'p', name: '偃师', workspaceDir: repo };
+  const scheduler = new TaskScheduler(store, executor, [project], {
+    owner: 'agy-sync-core', agents: new AgentRegistry([agyAgent], [project], [], {}, true), leaseMs: 5_000, pollIntervalMs: 30, globalConcurrency: 2,
+  });
+  const server = createTaskCenterServer({
+    store, tokens, projects: [project], controls: scheduler, liveInput: executor,
+    cockpit: { executor, projectId: 'p', agents: [agyAgent], modelCatalog },
+    sessionStreamThrottleMs: 15,
+  });
+  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+  scheduler.start();
+  const baseUrl = `http://127.0.0.1:${server.address().port}`;
+  const headers = { authorization: `Bearer ${token}`, 'content-type': 'application/json' };
+  const streamAbort = new AbortController();
+
+  t.after(async () => {
+    streamAbort.abort();
+    await scheduler.stop();
+    for (const item of store.listWorkItems()) {
+      for (const stage of store.listStageTasks(item.id)) await executor.ensureStopped(stage).catch(() => {});
+    }
+    modelCatalog.stop();
+    server.closeAllConnections();
+    await new Promise(resolve => server.close(resolve));
+    db.close();
+    rmSync(root, { recursive: true, force: true, maxRetries: 3 });
+  });
+
+  const until = async (fn, ms = 6000) => {
+    const end = Date.now() + ms;
+    while (Date.now() < end) {
+      const val = await fn();
+      if (val) return val;
+      await new Promise(r => setTimeout(r, 25));
+    }
+    throw new Error('Timed out waiting for condition');
+  };
+
+  const created = await (await fetch(`${baseUrl}/api/v1/work-items`, {
+    method: 'POST', headers,
+    body: JSON.stringify({ projectId: 'p', template: 'session', title: 'agy-sync', goal: '测试模型联动', agents: { develop: 'agy' }, effort: 'xhigh' }),
+  })).json();
+  const stageId = created.stages[0].id;
+  const stage = await until(() => {
+    const st = store.getStageTask(stageId);
+    return st?.status === 'claimed' && executor.session(st).rounds[0]?.state === 'question' ? st : undefined;
+  });
+
+  // 1. Verify runtimeModelOptions retains catalog supportedEfforts
+  const initialSession = executor.session(stage);
+  const argonOpt = initialSession.model.options.find(o => o.value === 'gemini-4-argon');
+  assert.deepEqual(argonOpt?.supportedEfforts, ['low', 'medium', 'high'], 'runtimeModelOptions must retain per-model supportedEfforts');
+
+  // 2. Open SSE session stream to verify model/effort updates travel as lightweight session.patch (not full session.snapshot)
+  const sseEvents = [];
+  const sseRes = await fetch(`${baseUrl}/api/v1/cockpit/sessions/${encodeURIComponent(stageId)}/stream`, {
+    headers: { authorization: `Bearer ${token}` }, signal: streamAbort.signal,
+  });
+  assert.equal(sseRes.status, 200);
+  const sseReader = sseRes.body.getReader();
+  const decoder = new TextDecoder();
+  let sseBuf = '';
+  void (async () => {
+    try {
+      for (;;) {
+        const { done, value } = await sseReader.read();
+        if (done) break;
+        sseBuf += decoder.decode(value, { stream: true });
+        let idx;
+        while ((idx = sseBuf.indexOf('\n\n')) >= 0) {
+          const block = sseBuf.slice(0, idx);
+          sseBuf = sseBuf.slice(idx + 2);
+          const ev = /^event:\s*(.+)$/m.exec(block)?.[1]?.trim();
+          const dataLine = /^data:\s*(.+)$/m.exec(block)?.[1]?.trim();
+          if (ev && dataLine) sseEvents.push({ event: ev, data: JSON.parse(dataLine) });
+        }
+      }
+    } catch { /* aborted on teardown */ }
+  })();
+  await until(() => sseEvents.some(e => e.event === 'session.snapshot'));
+  const snapshotsBefore = sseEvents.filter(e => e.event === 'session.snapshot').length;
+
+  // 3. Atomic switch to gemini-4-argon (effort: high) -> immediate 202 already reflects 3-tier supported list without stale xhigh
+  const switchRes = await fetch(`${baseUrl}/api/v1/stages/${stageId}/model?attempt=1`, {
+    method: 'POST', headers, body: JSON.stringify({ model: 'gemini-4-argon', effort: 'high' }),
+  });
+  assert.equal(switchRes.status, 202);
+  const switchBody = await switchRes.json();
+  assert.deepEqual(switchBody.session.effort.supported, ['low', 'medium', 'high']);
+  assert.equal(switchBody.session.effort.requested, 'high');
+  assert.equal(switchBody.session.effort.value, undefined, 'stale xhigh runtimeEffort must be cleared while model switch is in-flight');
+
+  // 4. Immediately change effort to low WHILE model switch is still in-flight (120ms ACP delay) -> no 409, queued behind model settle!
+  const midFlightEffort = await fetch(`${baseUrl}/api/v1/stages/${stageId}/effort?attempt=1`, {
+    method: 'POST', headers, body: JSON.stringify({ effort: 'low' }),
+  });
+  assert.equal(midFlightEffort.status, 202, 'effort switch during in-flight agy model switch must queue instead of 409');
+
+  await until(() => executor.session(store.getStageTask(stageId)).model?.value === 'gemini-4-argon'
+    && executor.session(store.getStageTask(stageId)).effort?.value === 'low');
+  const agyChanges = JSON.parse(readFileSync(agyLog, 'utf8'));
+  const argonModelIdx = agyChanges.findIndex(c => c.configId === 'model' && c.value === 'gemini-4-argon');
+  const lowAfterArgonIdx = agyChanges.findIndex((c, i) => i > argonModelIdx && c.configId === 'thought_level' && c.value === 'low');
+  assert.ok(argonModelIdx >= 0 && lowAfterArgonIdx > argonModelIdx, 'thought_level=low must be sent strictly AFTER model=gemini-4-argon settles');
+
+  // Verify SSE transmitted model/effort updates via lightweight session.patch without re-sending session.snapshot
+  await until(() => sseEvents.some(e => e.event === 'session.patch' && e.data.model?.value === 'gemini-4-argon' && e.data.effort?.value === 'low'));
+  assert.equal(sseEvents.filter(e => e.event === 'session.snapshot').length, snapshotsBefore, 'model/effort switch must not trigger full session.snapshot');
+
+  // 5. Switch to fixed-reasoning gemini-3.8-flash -> clears effortOptions, runtimeEffort, and marks effort non-switchable
+  const flashRes = await fetch(`${baseUrl}/api/v1/stages/${stageId}/model?attempt=1`, {
+    method: 'POST', headers, body: JSON.stringify({ model: 'gemini-3.8-flash' }),
+  });
+  assert.equal(flashRes.status, 202);
+  await until(() => executor.session(store.getStageTask(stageId)).model?.value === 'gemini-3.8-flash');
+  const flashSess = executor.session(store.getStageTask(stageId));
+  assert.equal(flashSess.effort.supported, undefined, 'fixed-reasoning model must clear stale effortOptions');
+  assert.equal(flashSess.effort.value, undefined, 'fixed-reasoning model must clear stale runtimeEffort');
+  assert.equal(flashSess.effort.switchable, false);
+});
+
+test('cockpit DOM Option A: 0ms caliper sync on model switch, zero-teardown patching, and optimistic lock against stale poll', async t => {
+  const dom = new JSDOM('<div id="app"></div>', { url: 'http://cockpit-opt-a.invalid/' });
+  const originals = new Map(['window', 'document', 'FormData', 'AbortController', 'fetch', 'EventSource'].map(key => [key, globalThis[key]]));
+  Object.assign(globalThis, {
+    window: dom.window, document: dom.window.document,
+    FormData: dom.window.FormData, AbortController: dom.window.AbortController,
+    EventSource: undefined,
+  });
+
+  const at = '2026-12-04T12:00:00.000Z';
+  const calls = [];
+  let releaseModelReq;
+  const snapshot = {
+    available: true,
+    project: { id: 'p', name: '偃师' },
+    agents: [
+      {
+        id: 'agy', name: 'agy', engine: 'agy', permissionMode: 'auto', allowCustomModel: false,
+        models: [
+          { value: 'default', label: '跟随 CLI 默认（Gemini 4 Neon）', source: 'default', supportedEfforts: ['low', 'medium', 'high', 'xhigh'], defaultEffort: 'high' },
+          { value: 'gemini-4-neon', label: 'Gemini 4 Neon', source: 'cli', supportedEfforts: ['low', 'medium', 'high', 'xhigh'], defaultEffort: 'high' },
+          { value: 'gemini-4-argon', label: 'Gemini 4 Argon', source: 'cli', supportedEfforts: ['low', 'medium', 'high'], defaultEffort: 'medium' },
+          { value: 'gemini-3.8-flash', label: 'Gemini 3.8 Flash', source: 'cli' },
+        ],
+      },
+    ],
+    todayInterventions: { called: 0, proactive: 0, acceptance: 0, handoff: 0, escape: 0 },
+    items: [
+      {
+        workItem: { id: 'w-a', projectId: 'p', title: '方案A联调', goal: '测试', template: 'session', status: 'running', requestedAgents: { develop: 'agy' }, createdAt: at, updatedAt: at },
+        stage: { id: 's-a', workItemId: 'w-a', stageKey: 'session', agentId: 'agy', status: 'claimed', attempts: 1, updatedAt: at },
+        session: {
+          stageId: 's-a', attempt: 1, state: 'question', branch: 'agent-os/a', worktree: '/tmp/wt-a', permissionMode: 'auto',
+          // Intentionally omit supportedEfforts on runtime model.options to verify frontend catalog enrichment
+          model: {
+            requested: 'gemini-4-neon', value: 'gemini-4-neon', source: 'acp', switchable: true,
+            options: [
+              { value: 'gemini-4-neon', label: 'Gemini 4 Neon', source: 'cli' },
+              { value: 'gemini-4-argon', label: 'Gemini 4 Argon', source: 'cli' },
+              { value: 'gemini-3.8-flash', label: 'Gemini 3.8 Flash', source: 'cli' },
+            ],
+          },
+          effort: { requested: 'xhigh', value: 'xhigh', supported: ['low', 'medium', 'high', 'xhigh'], defaultEffort: 'high', switchable: true },
+          canAccept: false, approvals: [], pendingInputs: [],
+          rounds: [{ number: 1, inputs: [{ seq: 1, text: 'hi', at, delivered: true }], steps: [], state: 'question', conclusion: 'ok' }],
+        },
+      },
+    ],
+  };
+
+  globalThis.fetch = async (url, options = {}) => {
+    const path = new URL(url).pathname;
+    if (path === '/api/v1/events') return new Response(new ReadableStream({
+      start(controller) { options.signal?.addEventListener('abort', () => { try { controller.close(); } catch {} }, { once: true }); },
+    }), { headers: { 'content-type': 'text/event-stream' } });
+    if (path === '/api/v1/snapshot') return Response.json({ seq: 0, workItems: [] });
+    if (path === '/api/v1/cockpit') return Response.json(structuredClone(snapshot));
+    if (path.endsWith('/model')) {
+      const body = JSON.parse(options.body);
+      calls.push({ path, body });
+      if (body.model === 'gemini-4-argon') {
+        await new Promise(resolve => { releaseModelReq = resolve; });
+        snapshot.items[0].session.model.requested = 'gemini-4-argon';
+        snapshot.items[0].session.model.value = 'gemini-4-argon';
+        snapshot.items[0].session.effort = { requested: 'high', value: 'high', supported: ['low', 'medium', 'high'], defaultEffort: 'medium', switchable: true };
+      } else if (body.model === 'gemini-3.8-flash') {
+        snapshot.items[0].session.model.requested = 'gemini-3.8-flash';
+        snapshot.items[0].session.model.value = 'gemini-3.8-flash';
+        snapshot.items[0].session.effort = { requested: 'default', switchable: false };
+      }
+      return Response.json({ model: body.model, session: structuredClone(snapshot.items[0].session) }, { status: 202 });
+    }
+    throw new Error(`Unexpected request: ${path}`);
+  };
+
+  const { CoreClient } = await import('../desktop/src/api.ts');
+  const { CockpitApp } = await import('../desktop/src/ui/cockpit.ts');
+  const app = new CockpitApp(new CoreClient('http://cockpit-opt-a.invalid', 'token'), document.querySelector('#app'), () => {}, () => {}, structuredClone(snapshot),
+    undefined, undefined, { pollIntervalMs: 30, minRetryMs: 20, maxRetryMs: 40 });
+  t.after(() => { app.stop(); dom.window.close(); for (const [key, value] of originals) globalThis[key] = value; });
+  const until = async (pred, ms = 2000) => {
+    const end = Date.now() + ms;
+    while (!pred()) { if (Date.now() > end) throw new Error('DOM timeout'); await new Promise(r => setTimeout(r, 10)); }
+  };
+
+  await app.start();
+  await until(() => document.querySelector('button[data-session="w-a"]'));
+  document.querySelector('button[data-session="w-a"]').click();
+  await until(() => document.querySelector('[data-session-model]'));
+
+  document.querySelector('[data-model-toggle="session"]').click();
+  const popNode = document.querySelector('[data-me-popover="session"]');
+  assert.equal(popNode.hidden, false);
+  assert.equal(document.querySelector('[data-effort-track="session"]').dataset.effortLevels, 'low,medium,high,xhigh');
+
+  // Switch from 4-tier neon (xhigh) -> 3-tier argon while POST /model is pending:
+  document.querySelector('[data-model-popover="session"] [data-model-pick="gemini-4-argon"]').click();
+  // 0ms immediate updates BEFORE HTTP resolves:
+  assert.equal(document.querySelector('[data-me-popover="session"]'), popNode, 'popover DOM must survive model switch without teardown');
+  assert.equal(document.querySelector('[data-session-model] .cockpit-me-pill-model').textContent, 'Gemini 4 Argon');
+  assert.equal(document.querySelector('[data-session-model] [data-effort-pill-text]').textContent, 'high');
+  assert.equal(document.querySelector('[data-effort-track="session"]').dataset.effortLevels, 'low,medium,high');
+  assert.match(document.querySelector('[data-effort-popover="session"]').textContent, /原 xhigh 已就近适配至 high/);
+  assert.deepEqual(calls[0].body, { model: 'gemini-4-argon', effort: 'high' });
+
+  // Wait >2 poll cycles (60ms) while server still returns stale neon/xhigh -> optimistic lock must hold argon/high smoothly!
+  await new Promise(r => setTimeout(r, 80));
+  assert.equal(document.querySelector('[data-me-popover="session"]'), popNode, 'background polling must not tear down open popover');
+  assert.equal(document.querySelector('[data-session-model] .cockpit-me-pill-model').textContent, 'Gemini 4 Argon');
+  assert.equal(document.querySelector('[data-session-model] [data-effort-pill-text]').textContent, 'high');
+
+  // Resolve POST /model and switch to fixed-reasoning Flash -> caliper collapses cleanly to 固定推理
+  releaseModelReq();
+  await until(() => document.querySelector('[data-me-status]')?.textContent.includes('实时生效'));
+  document.querySelector('[data-model-popover="session"] [data-model-pick="gemini-3.8-flash"]').click();
+  assert.equal(document.querySelector('[data-me-popover="session"]'), popNode);
+  assert.equal(document.querySelector('[data-effort-track="session"]'), null, 'fixed-reasoning model hides caliper slider');
+  assert.match(document.querySelector('[data-effort-popover="session"]').textContent, /固定推理/);
+  assert.equal(document.querySelector('[data-session-model] [data-effort-pill-text]'), null);
 });

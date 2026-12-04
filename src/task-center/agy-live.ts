@@ -32,6 +32,8 @@ interface AgyState {
   effort?: string;
   effortConfigId?: string;
   effortOptions?: string[];
+  /** 最近一次 ACP configOptions 报告 effortOptions 时对应的模型 ID（切模型在途时不拿旧模型档位串台） */
+  effortOptionsModel?: string;
   effortError?: string;
   effortErrorSeq?: number;
   effortSettledSeq?: number;
@@ -560,11 +562,18 @@ export class AgyDriver {
     const thought = parseAgyThoughtOptions(rawOptions);
     if (thought.configId) this.state.effortConfigId = thought.configId;
     else if (Array.isArray(rawOptions)) delete this.state.effortConfigId;
-    if (thought.options.length) this.state.effortOptions = thought.options;
+    if (thought.options.length) {
+      this.state.effortOptions = thought.options;
+    } else if (Array.isArray(rawOptions)) {
+      delete this.state.effortOptions;
+    }
+    if (Array.isArray(rawOptions) && this.state.model) {
+      this.state.effortOptionsModel = this.state.model;
+    }
     if (thought.currentValue) {
       this.state.effort = thought.currentValue;
       if (!this.state.initialEffort) this.state.initialEffort = thought.currentValue;
-    } else if (Array.isArray(rawOptions) && !thought.configId) {
+    } else if (Array.isArray(rawOptions)) {
       delete this.state.effort;
     }
   }

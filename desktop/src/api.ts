@@ -520,8 +520,9 @@ export class CoreClient {
   setSessionPermissionMode(stageId: string, attempt: number, mode: import('./types.js').PermissionMode): Promise<{ permissionMode: import('./types.js').PermissionMode }> {
     return this.request(`/api/v1/stages/${encodeURIComponent(stageId)}/permission-mode?attempt=${attempt}`, { method: 'POST', body: JSON.stringify({ mode }) });
   }
-  setSessionModel(stageId: string, attempt: number, model: string): Promise<{ model: string; appliesNextTurn?: boolean; session?: import('./cockpit.js').Session }> {
-    return this.request(`/api/v1/stages/${encodeURIComponent(stageId)}/model?attempt=${attempt}`, { method: 'POST', body: JSON.stringify({ model }) });
+  setSessionModel(stageId: string, attempt: number, model: string, effort?: string): Promise<{ model: string; effort?: string; appliesNextTurn?: boolean; session?: import('./cockpit.js').Session }> {
+    const payload = effort !== undefined ? { model, effort } : { model };
+    return this.request(`/api/v1/stages/${encodeURIComponent(stageId)}/model?attempt=${attempt}`, { method: 'POST', body: JSON.stringify(payload) });
   }
   setSessionEffort(stageId: string, attempt: number, effort: string): Promise<{ effort: string; appliesNextTurn?: boolean; session?: import('./cockpit.js').Session }> {
     return this.request(`/api/v1/stages/${encodeURIComponent(stageId)}/effort?attempt=${attempt}`, { method: 'POST', body: JSON.stringify({ effort }) });

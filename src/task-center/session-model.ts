@@ -195,6 +195,42 @@ function pickDefaultEffort(levels?: readonly string[], preferred?: string): stri
   return levels[0];
 }
 
+/**
+ * 切换模型时的推理强度就近适配（方案 A）：
+ * - 原为 default：保持 default（跟随新模型默认档）；
+ * - 新模型无分级：回落 default；
+ * - 新模型支持当前档位：原样保留；
+ * - 新模型不支持当前档位：优先就近降级到 <= 当前档位的最高可用档，否则取最低可用档或默认档。
+ */
+export function adaptEffortForModel(
+  currentRequested: string | undefined | null,
+  supportedEfforts?: readonly string[],
+  defaultEffort?: string,
+): { requested: string; adapted: boolean; from?: string; to?: string } {
+  const current = normalizeRequestedEffort(currentRequested);
+  if (current === 'default') return { requested: 'default', adapted: false };
+  const supported = supportedEfforts ?? [];
+  if (!supported.length) {
+    return { requested: 'default', adapted: true, from: current, to: 'default' };
+  }
+  if (supported.includes(current)) return { requested: current, adapted: false };
+  const currentRank = EFFORT_RANK.get(current);
+  let chosen: string | undefined;
+  if (currentRank !== undefined) {
+    for (let i = supported.length - 1; i >= 0; i--) {
+      const rank = EFFORT_RANK.get(supported[i]);
+      if (rank !== undefined && rank <= currentRank) {
+        chosen = supported[i];
+        break;
+      }
+    }
+    if (!chosen) chosen = supported[0];
+  } else {
+    chosen = pickDefaultEffort(supported, defaultEffort) ?? supported[0];
+  }
+  return { requested: chosen, adapted: true, from: current, to: chosen };
+}
+
 export function validateSessionModel(engine: string, model: string, knownAgyValues?: readonly string[]): string {
   if (/[\x00-\x1f\x7f]/.test(model)) {
     throw new Error('模型名称格式无效：须为 1 到 160 个非空白控制字符');
@@ -1757,6 +1793,55 @@ export class LocalModelCatalog {
       && JSON.stringify(prev.options) === JSON.stringify(next.options)
       && prev.detectedDefault === next.detectedDefault;
     if (unchanged) return;
+    this.cache = { ...this.cache, [engine]: next };
+    this.save();
+  }
+
+  /**
+   * 运行态学习缓存：当 agy ACP 切换模型后回传该模型真实的 thought_level 档位（或确认无分级），
+   * 反写进对应模型的目录缓存，后续再切换该模型时 0ms 即可获得准确档位，不再依赖历史猜值。
+   */
+  recordModelEfforts(engine: SessionModelEngine, modelValue: string, supportedEfforts: readonly string[], currentEffort?: string): void {
+    const cleanModel = modelValue.trim();
+    if (!cleanModel || cleanModel === 'default') return;
+    const prev = this.cache[engine];
+    if (!prev?.options?.length) return;
+    const idx = prev.options.findIndex(item => item.value === cleanModel);
+    if (idx < 0) return;
+    const existing = prev.options[idx];
+    const normalizedEfforts = normalizeEffortLevels([...supportedEfforts]);
+    const nextDefault = normalizedEfforts?.length
+      ? pickDefaultEffort(normalizedEfforts, existing.defaultEffort ?? currentEffort)
+      : undefined;
+    const nextItem: CatalogModelItem = {
+      value: existing.value,
+      label: existing.label,
+      ...(normalizedEfforts?.length
+        ? { supportedEfforts: normalizedEfforts, ...(nextDefault ? { defaultEffort: nextDefault } : {}) }
+        : {}),
+    };
+    const isDetectedDefault = prev.detectedDefault === cleanModel;
+    const unchanged = JSON.stringify(existing) === JSON.stringify(nextItem)
+      && (!isDetectedDefault || (
+        JSON.stringify(prev.defaultSupportedEfforts ?? null) === JSON.stringify(normalizedEfforts ?? null)
+        && (prev.defaultEffort ?? undefined) === (nextDefault ?? undefined)
+      ));
+    if (unchanged) return;
+    const nextOptions = [...prev.options.slice(0, idx), nextItem, ...prev.options.slice(idx + 1)];
+    const next: CatalogEngineEntry = {
+      ...prev,
+      options: nextOptions,
+      ...(isDetectedDefault
+        ? {
+            ...(normalizedEfforts?.length ? { defaultSupportedEfforts: normalizedEfforts } : {}),
+            ...(nextDefault ? { defaultEffort: nextDefault } : {}),
+          }
+        : {}),
+    };
+    if (isDetectedDefault && !normalizedEfforts?.length) {
+      delete next.defaultSupportedEfforts;
+      delete next.defaultEffort;
+    }
     this.cache = { ...this.cache, [engine]: next };
     this.save();
   }
