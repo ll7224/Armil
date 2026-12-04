@@ -44,6 +44,12 @@ export interface EnginesViewModalState {
   busy?: boolean;
 }
 
+export interface AccountActionFeedback {
+  tone: 'busy' | 'ok' | 'error';
+  text: string;
+  action?: 'recover' | 'clearCooldown' | 'activate';
+}
+
 export interface EnginesAccountsViewState {
   engines: CockpitEngineFullView[];
   selectedTab: EnginesViewTab;
@@ -52,6 +58,7 @@ export interface EnginesAccountsViewState {
   scanning: boolean;
   refreshingAccounts: boolean;
   notice?: { text: string; tone?: 'info' | 'error' };
+  accountFeedback?: ReadonlyMap<string, AccountActionFeedback>;
   commandDraft?: string;
   envDraft?: string;
   testResult?: { ok: boolean; message: string };
@@ -320,9 +327,11 @@ function renderAccountTile(
   indexInEngine: number,
   totalInEngine: number,
   online: boolean,
+  feedback?: AccountActionFeedback,
 ): string {
   const st = formatStatusBadge(acct);
-  const dis = online ? '' : ' disabled';
+  const busy = feedback?.tone === 'busy';
+  const dis = online && !busy ? '' : ' disabled';
   const { tier, meta } = deriveTierAndMeta(acct);
   const primaryIdentity = acct.accountLabel || acct.label;
   const u = acct.usageSummary ?? emptyUsage();
@@ -335,12 +344,18 @@ function renderAccountTile(
   if (acct.kind === 'oauth' && (acct.status === 'auth_expired' || acct.status === 'unauthenticated')) {
     primaryCta = `<button type="button" class="btn-ink ea-btn-sm ea-intent-btn is-pinned" data-ea-relogin="${esc(acct.id)}" data-ea-acct-engine="${esc(acct.engine)}"${dis}>重新登录</button>`;
   } else if (acct.kind !== 'oauth' && acct.status === 'auth_expired') {
-    primaryCta = `<button type="button" class="btn-ink ea-btn-sm ea-intent-btn is-pinned" data-ea-recover="${esc(acct.id)}" data-ea-acct-engine="${esc(acct.engine)}"${dis}>恢复就绪</button>`;
+    const label = busy && feedback?.action === 'recover' ? '恢复中…' : '恢复就绪';
+    primaryCta = `<button type="button" class="btn-ink ea-btn-sm ea-intent-btn is-pinned" data-ea-recover="${esc(acct.id)}" data-ea-acct-engine="${esc(acct.engine)}"${dis}>${label}</button>`;
   } else if (acct.status === 'cooling') {
-    primaryCta = `<button type="button" class="btn-line ea-btn-sm ea-intent-btn is-pinned" data-ea-clear-cooldown="${esc(acct.id)}" data-ea-acct-engine="${esc(acct.engine)}"${dis}>解除冷却</button>`;
+    const label = busy && feedback?.action === 'clearCooldown' ? '解除中…' : '解除冷却';
+    primaryCta = `<button type="button" class="btn-line ea-btn-sm ea-intent-btn is-pinned" data-ea-clear-cooldown="${esc(acct.id)}" data-ea-acct-engine="${esc(acct.engine)}"${dis}>${label}</button>`;
   } else if (!acct.active && acct.enabled && acct.status === 'ready') {
-    primaryCta = `<button type="button" class="btn-ink ea-btn-sm ea-intent-btn" data-ea-activate="${esc(acct.id)}" data-ea-acct-engine="${esc(acct.engine)}"${dis}>设为当前</button>`;
+    const switching = busy && feedback?.action === 'activate';
+    primaryCta = `<button type="button" class="btn-ink ea-btn-sm ea-intent-btn${switching ? ' is-pinned' : ''}" data-ea-activate="${esc(acct.id)}" data-ea-acct-engine="${esc(acct.engine)}"${dis}>${switching ? '切换中…' : '设为当前'}</button>`;
   }
+  const feedbackHtml = feedback
+    ? `<div class="ea-tile-feedback is-${feedback.tone}" data-ea-account-feedback="${esc(acct.id)}" role="${feedback.tone === 'error' ? 'alert' : 'status'}">${esc(feedback.text)}</div>`
+    : '';
 
   const brand = brandKey(acct.engine);
   const cachePct = acct.usageSummary?.cacheHitRate !== undefined
@@ -382,6 +397,8 @@ function renderAccountTile(
         ${primaryCta}
       </div>
     </div>
+
+    ${feedbackHtml}
 
     <div class="ea-tile-foot">
       <div class="ea-slot-meter" title="当前占用该账号的活跃/常驻会话数">
@@ -765,7 +782,7 @@ export function renderEnginesAccountsView(state: EnginesAccountsViewState): stri
     mainBody = `<div class="ea-empty"><p>${state.loading ? '正在加载引擎与账号配置…' : '尚未探测到引擎信息'}</p></div>`;
   } else if (isAll) {
     const allTiles = state.engines.flatMap(eng =>
-      eng.accounts.map((acct, idx) => renderAccountTile(acct, idx, eng.accounts.length, state.online)),
+      eng.accounts.map((acct, idx) => renderAccountTile(acct, idx, eng.accounts.length, state.online, state.accountFeedback?.get(acct.id))),
     );
     mainBody = `<div class="ea-toolbar">
         <div class="ea-toolbar-left">
@@ -862,7 +879,7 @@ export function renderEnginesAccountsView(state: EnginesAccountsViewState): stri
       </div>
 
       <div class="ea-tiles-grid">
-        ${eng.accounts.map((acct, idx) => renderAccountTile(acct, idx, eng.accounts.length, state.online)).join('')}
+        ${eng.accounts.map((acct, idx) => renderAccountTile(acct, idx, eng.accounts.length, state.online, state.accountFeedback?.get(acct.id))).join('')}
         <button type="button" class="ea-add-slot" data-ea-open-add="oauth"${dis}>
           ${EA_ICONS.plus}
           <strong>添加 ${esc(ENGINE_LABELS[eng.engine])} 账号或中转</strong>

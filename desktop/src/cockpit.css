@@ -2270,6 +2270,18 @@ button.session-switch-row[aria-checked="true"] { background: var(--handoff-soft)
 }
 .ea-probe-note { font-size: 12px; color: var(--text-secondary); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-variant-numeric: tabular-nums; }
 .ea-probe-note.is-error { color: var(--stop); }
+.ea-tile-feedback {
+  padding: 8px 12px;
+  border-radius: var(--radius-sm);
+  font-size: 12px;
+  line-height: 1.45;
+  border: 1px solid var(--border);
+  background: var(--canvas);
+  color: var(--text-secondary);
+}
+.ea-tile-feedback.is-busy { border-color: var(--accent); background: var(--accent-soft); color: var(--text-primary); }
+.ea-tile-feedback.is-ok { border-color: var(--run); background: var(--run-soft); color: var(--run); }
+.ea-tile-feedback.is-error { border-color: var(--stop); background: var(--stop-soft); color: var(--stop); }
 .ea-tile-quick { display: inline-flex; align-items: center; gap: 8px; flex: none; }
 .ea-cache-pill {
   flex: none;

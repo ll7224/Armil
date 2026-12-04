@@ -643,12 +643,19 @@ test('DOM: host_default & relay auth_expired accounts render recover CTA (not br
     items: [],
   };
   const patchPayloads = [];
+  let staleCoreMode = true;
+  let releasePatch;
   const { until } = await mountCockpit(t, {
     snapshot: snap,
     routes: async (method, path, body) => {
       if (method === 'GET' && path === '/api/v1/cockpit/engines') return Response.json({ engines: [claudeFull] });
       if (method === 'PATCH' && path === '/api/v1/cockpit/accounts/host-claude-code') {
         patchPayloads.push(body);
+        if (releasePatch) await new Promise(r => { const done = releasePatch; releasePatch = null; done(r); });
+        if (staleCoreMode) {
+          // 模拟旧核心忽略 recover 字段，返回 HTTP 200 但 status 仍为 auth_expired
+          return Response.json({ account: hostClaude, engine: claudeFull });
+        }
         hostClaude.status = 'ready';
         delete hostClaude.lastError;
         claudeFull.poolSummary.ready = 1;
@@ -671,9 +678,23 @@ test('DOM: host_default & relay auth_expired accounts render recover CTA (not br
   // managed oauth account still keeps OAuth relogin CTA
   assert.ok(document.querySelector('[data-ea-relogin="claude-oauth-exp"]'), 'expected 重新登录 CTA for managed oauth');
 
+  // 1. In-flight busy state + stale core mismatch shows explicit red alert inside the card
+  let resumeFirst;
+  releasePatch = r => { resumeFirst = r; };
   recoverBtn.click();
-  await until(() => patchPayloads.length === 1);
-  assert.deepEqual(patchPayloads[0], { recover: true });
+  await until(() => document.querySelector('[data-ea-recover="host-claude-code"]')?.textContent?.includes('恢复中'));
+  assert.equal(document.querySelector('[data-ea-recover="host-claude-code"]')?.disabled, true);
+  assert.match(document.querySelector('[data-ea-account-feedback="host-claude-code"]')?.textContent ?? '', /正在恢复就绪/);
+  resumeFirst();
+  await until(() => document.querySelector('[data-ea-account-feedback="host-claude-code"].is-error'));
+  assert.match(document.querySelector('[data-ea-account-feedback="host-claude-code"]')?.textContent ?? '', /恢复未生效.*重启本机核心/);
+
+  // 2. After core restarts, clicking 恢复就绪 succeeds and renders inline green confirmation on the card
+  staleCoreMode = false;
+  document.querySelector('[data-ea-recover="host-claude-code"]').click();
+  await until(() => patchPayloads.length === 2);
+  assert.deepEqual(patchPayloads[1], { recover: true });
   await until(() => document.querySelector('[data-ea-account="host-claude-code"] .ea-status-tag')?.textContent?.includes('当前激活'));
   assert.equal(document.querySelector('[data-ea-recover="host-claude-code"]'), null);
+  assert.match(document.querySelector('[data-ea-account-feedback="host-claude-code"].is-ok')?.textContent ?? '', /已恢复.*就绪状态/);
 });
