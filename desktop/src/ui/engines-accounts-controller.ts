@@ -175,7 +175,7 @@ export class EnginesAccountsController {
         if (!eventEl || !openMenu.contains(eventEl)) openMenu.open = false;
       }
 
-      const target = eventEl?.closest<HTMLElement>('[data-ea-close],[data-ea-scan],[data-ea-select-engine],[data-ea-pick-candidate],[data-ea-test-cmd],[data-ea-save-cmd],[data-ea-refresh-pool],[data-ea-open-add],[data-ea-activate],[data-ea-clear-cooldown],[data-ea-relogin],[data-ea-refresh-one],[data-ea-move-up],[data-ea-move-down],[data-ea-toggle-acct],[data-ea-delete],[data-ea-modal-close],[data-ea-modal-tab],[data-ea-modal-engine],[data-ea-tos-confirm],[data-ea-start-oauth],[data-ea-open-auth-url],[data-ea-pty-send],[data-ea-cancel-login],[data-ea-test-relay],[data-ea-save-relay]');
+      const target = eventEl?.closest<HTMLElement>('[data-ea-close],[data-ea-scan],[data-ea-select-engine],[data-ea-pick-candidate],[data-ea-test-cmd],[data-ea-save-cmd],[data-ea-refresh-pool],[data-ea-open-add],[data-ea-activate],[data-ea-clear-cooldown],[data-ea-recover],[data-ea-relogin],[data-ea-refresh-one],[data-ea-move-up],[data-ea-move-down],[data-ea-toggle-acct],[data-ea-delete],[data-ea-modal-close],[data-ea-modal-tab],[data-ea-modal-engine],[data-ea-tos-confirm],[data-ea-start-oauth],[data-ea-open-auth-url],[data-ea-pty-send],[data-ea-cancel-login],[data-ea-test-relay],[data-ea-save-relay]');
       if (!target) return;
 
       const parentMenu = target.closest<HTMLDetailsElement>('details.ea-more-menu[open]');
@@ -247,6 +247,7 @@ export class EnginesAccountsController {
       const acctEngineHint = target.dataset.eaAcctEngine;
       if (target.dataset.eaActivate) { void this.activateAccount(target.dataset.eaActivate, acctEngineHint); return; }
       if (target.dataset.eaClearCooldown) { void this.clearCooldown(target.dataset.eaClearCooldown); return; }
+      if (target.dataset.eaRecover) { void this.recoverAccount(target.dataset.eaRecover); return; }
       if (target.dataset.eaRelogin) { void this.reloginAccount(target.dataset.eaRelogin, acctEngineHint); return; }
       if (target.dataset.eaRefreshOne) { void this.refreshPool(target.dataset.eaRefreshOne, acctEngineHint); return; }
       if (target.dataset.eaMoveUp) { void this.moveAccount(target.dataset.eaMoveUp, -1, acctEngineHint); return; }
@@ -526,6 +527,18 @@ export class EnginesAccountsController {
       const res = await this.options.client.updateCockpitAccount(accountId, { clearCooldown: true });
       this.replaceEngine(res.engine);
       this.notice = { text: `已手动解除「${res.account.label}」的冷却状态` };
+      this.options.onMutated();
+    } catch (error) {
+      this.notice = { text: (error as Error).message, tone: 'error' };
+    }
+    this.render();
+  }
+
+  private async recoverAccount(accountId: string): Promise<void> {
+    try {
+      const res = await this.options.client.updateCockpitAccount(accountId, { recover: true });
+      this.replaceEngine(res.engine);
+      this.notice = { text: `已恢复「${res.account.label}」为就绪状态，可直接继续会话` };
       this.options.onMutated();
     } catch (error) {
       this.notice = { text: (error as Error).message, tone: 'error' };

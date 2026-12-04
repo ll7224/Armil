@@ -222,9 +222,16 @@ function renderQuotaColumn(acct: CockpitAccountView): string {
   }
 
   if (acct.status === 'auth_expired') {
+    const isExternalRelay = acct.kind === 'relay' || acct.kind === 'api_key' || acct.routeKind === 'relay' || acct.routeKind === 'api-key';
+    const stateLabel = isExternalRelay ? '凭据或额度异常 · 已暂停调度' : '鉴权失效 · 已暂停调度';
+    const noteLabel = acct.kind === 'oauth'
+      ? '重新登录后保留原会话上下文'
+      : isExternalRelay
+        ? '充值额度或更新密钥后点击「恢复就绪」'
+        : '在本机 CLI 重新登录后点击「恢复就绪」';
     return `<div class="ea-quota-col ea-quota-fallback">
-      <div class="ea-q-state is-stop">鉴权失效 · 已暂停调度</div>
-      <div class="ea-q-note">重新登录后保留原会话上下文</div>
+      <div class="ea-q-state is-stop">${stateLabel}</div>
+      <div class="ea-q-note">${noteLabel}</div>
     </div>`;
   }
   if (acct.kind === 'relay' || acct.routeKind === 'relay') {
@@ -325,8 +332,10 @@ function renderAccountTile(
 
   // Primary contextual CTA (urgent recovery stays visible; normal "设为当前" reveals on hover/focus)
   let primaryCta = '';
-  if ((acct.kind === 'oauth' || acct.kind === 'host_default') && (acct.status === 'auth_expired' || acct.status === 'unauthenticated')) {
+  if (acct.kind === 'oauth' && (acct.status === 'auth_expired' || acct.status === 'unauthenticated')) {
     primaryCta = `<button type="button" class="btn-ink ea-btn-sm ea-intent-btn is-pinned" data-ea-relogin="${esc(acct.id)}" data-ea-acct-engine="${esc(acct.engine)}"${dis}>重新登录</button>`;
+  } else if (acct.kind !== 'oauth' && acct.status === 'auth_expired') {
+    primaryCta = `<button type="button" class="btn-ink ea-btn-sm ea-intent-btn is-pinned" data-ea-recover="${esc(acct.id)}" data-ea-acct-engine="${esc(acct.engine)}"${dis}>恢复就绪</button>`;
   } else if (acct.status === 'cooling') {
     primaryCta = `<button type="button" class="btn-line ea-btn-sm ea-intent-btn is-pinned" data-ea-clear-cooldown="${esc(acct.id)}" data-ea-acct-engine="${esc(acct.engine)}"${dis}>解除冷却</button>`;
   } else if (!acct.active && acct.enabled && acct.status === 'ready') {
@@ -389,6 +398,7 @@ function renderAccountTile(
             ${indexInEngine > 0 ? `<button type="button" class="ea-menu-item" role="menuitem" data-ea-move-up="${esc(acct.id)}" data-ea-acct-engine="${esc(acct.engine)}"${dis}>提高顺位优先级</button>` : ''}
             ${indexInEngine < totalInEngine - 1 ? `<button type="button" class="ea-menu-item" role="menuitem" data-ea-move-down="${esc(acct.id)}" data-ea-acct-engine="${esc(acct.engine)}"${dis}>降低顺位优先级</button>` : ''}
             <button type="button" class="ea-menu-item" role="menuitem" data-ea-refresh-one="${esc(acct.id)}" data-ea-acct-engine="${esc(acct.engine)}"${dis || (acct.refreshing ? ' disabled' : '')}>探测模型与剩余额度</button>
+            ${acct.status === 'auth_expired' || acct.status === 'cooling' ? `<button type="button" class="ea-menu-item" role="menuitem" data-ea-recover="${esc(acct.id)}" data-ea-acct-engine="${esc(acct.engine)}"${dis}>恢复为就绪状态</button>` : ''}
             ${acct.kind === 'oauth' ? `<button type="button" class="ea-menu-item" role="menuitem" data-ea-relogin="${esc(acct.id)}" data-ea-acct-engine="${esc(acct.engine)}"${dis}>重新拉起 OAuth 登录</button>` : ''}
             ${acct.kind !== 'host_default' ? `<button type="button" class="ea-menu-item is-danger" role="menuitem" data-ea-delete="${esc(acct.id)}" data-ea-acct-engine="${esc(acct.engine)}"${dis}>删除托管账号</button>` : ''}
           </div>

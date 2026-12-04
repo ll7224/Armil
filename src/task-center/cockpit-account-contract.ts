@@ -41,7 +41,7 @@ const operations: [string,string,string,z.ZodType | null,z.ZodType,number?][] = 
   ['get','/login/{loginId}','读取登录进度',null,login],
   ['post','/login/{loginId}/input','向终端输入一行',z.object({text:str}),login],
   ['post','/login/{loginId}/cancel','取消登录',null,login],
-  ['patch','/accounts/{accountId}','更新账号',z.object({label:str,enabled:flag,apiKey:str.nullable(),authMode:authMode.nullable(),baseUrl:str.nullable(),config:config.nullable(),secretHeaders:dict.nullable(),clearCooldown:flag}).partial(),accounts],
+  ['patch','/accounts/{accountId}','更新账号',z.object({label:str,enabled:flag,apiKey:str.nullable(),authMode:authMode.nullable(),baseUrl:str.nullable(),config:config.nullable(),secretHeaders:dict.nullable(),clearCooldown:flag,recover:flag}).partial(),accounts],
   ['delete','/accounts/{accountId}','删除未被使用的托管账号',null,one.extend({deleted:flag,nextActiveAccountId:str.optional()})],
   ['put','/engines/{engine}/accounts/order','调整账号顺序',z.object({accountIds:strings}),one],
   ['post','/engines/{engine}/accounts/{accountId}/activate','设置当前账号',null,accounts.extend({retiredSessions:z.number()})],

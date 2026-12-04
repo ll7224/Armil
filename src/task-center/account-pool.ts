@@ -30,6 +30,8 @@ export interface PickAccountParams {
   preferSessionAccount?: boolean;
   excludeAccountIds?: readonly string[];
   modelHint?: string;
+  /** 用户显式发起/恢复会话且池内无就绪账号时，允许对外部管理的非 OAuth 账号（host_default / relay / api_key）做一次探测重试 */
+  allowAuthExpiredRetry?: boolean;
 }
 
 export type PickAccountResult =
@@ -257,6 +259,9 @@ export class AccountPoolSelector {
         return { kind: 'none', reason: `本会话已锁定使用账号「${pinned.label}」，不自动轮换` };
       }
       if (pinned.status === 'cooling') return { kind: 'none', reason: `账号「${pinned.label}」正在冷却，请稍后重试或手动切换账号` };
+      if (pinned.status === 'auth_expired' && pinned.kind !== 'oauth' && params.allowAuthExpiredRetry) {
+        return { kind: 'picked', account: pinned, reason: '会话已锁定此账号（重试探测外部凭据/额度恢复）' };
+      }
       if (pinned.status === 'auth_expired' || pinned.status === 'unauthenticated') {
         return { kind: 'none', reason: `本会话锁定的账号「${pinned.label}」未登录或凭据已失效，请重新登录或切换账号` };
       }
@@ -277,6 +282,19 @@ export class AccountPoolSelector {
             ? `${eng.displayName} 池内账号均处于限额冷却中（最早恢复：${soonest.cooldownUntil}）`
             : `${eng.displayName} 池内账号均处于限额冷却中，可在账号管理页手动解除冷却`,
         };
+      }
+      if (params.allowAuthExpiredRetry) {
+        const retryable = pool.filter(a => a.status === 'auth_expired' && a.kind !== 'oauth' && !exclude.has(a.id));
+        if (retryable.length > 0) {
+          const stickyIds = (params.preferSessionAccount ? [params.sessionAccountId, eng.activeAccountId] : [eng.activeAccountId, params.sessionAccountId]).filter((id): id is string => Boolean(id));
+          const picked = stickyIds.map(id => retryable.find(a => a.id === id)).find(Boolean)
+            ?? [...retryable].sort((a, b) => a.sortOrder - b.sortOrder)[0];
+          return { kind: 'picked', account: picked, reason: '凭据异常状态重试探测（外部额度或密钥可能已恢复）' };
+        }
+      }
+      const authExpiredExternal = pool.some(a => a.status === 'auth_expired' && a.kind !== 'oauth' && !exclude.has(a.id));
+      if (authExpiredExternal) {
+        return { kind: 'none', reason: `${eng.displayName} 中转/本机账号凭据或额度曾报错，确认恢复后可在「引擎与账号管理」点击「恢复就绪」` };
       }
       return { kind: 'none', reason: `${eng.displayName} 没有处于就绪状态的账号，请先完成登录或重新认证` };
     }

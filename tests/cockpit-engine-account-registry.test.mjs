@@ -236,3 +236,25 @@ test('deleting an account clears unpinned work_items.account_id without touching
   assert.equal(store.getWorkItem(pinned.id).accountId, a1.id);
   assert.equal(store.getWorkItem(pinned.id).accountPinned, true);
 });
+
+test('auth_expired accounts recover via recover flag, credential update, and markAccountReady', t => {
+  const { registry } = setup(t);
+  const host = registry.ensureHostDefaultAccount('claude-code', { routeKind: 'relay', status: 'ready' });
+  registry.markAccountAuthExpired(host.id, '403 vm2api: api_key_expired');
+  assert.equal(registry.requireAccount(host.id).status, 'auth_expired');
+
+  const recovered = registry.updateAccount(host.id, { recover: true });
+  assert.equal(recovered.status, 'ready');
+  assert.equal(recovered.lastError, undefined);
+
+  registry.markAccountAuthExpired(host.id, '403 again');
+  const readied = registry.markAccountReady(host.id);
+  assert.equal(readied?.status, 'ready');
+  assert.equal(readied?.lastError, undefined);
+
+  const relay = registry.createAccount({ engine: 'claude-code', kind: 'relay', label: '中转', baseUrl: 'https://r.example.com', apiKey: 'old-key' });
+  registry.markAccountAuthExpired(relay.id, '403 api_key_expired');
+  const rotated = registry.updateAccount(relay.id, { apiKey: 'new-key' });
+  assert.equal(rotated.status, 'ready');
+  assert.equal(rotated.lastError, undefined);
+});
