@@ -19,6 +19,8 @@ export const DEFAULT_MAX_IDLE_HOT_PROCESSES = 3;
 export const DEFAULT_AUTO_RETIRE_OUTDATED_CODEX = true;
 /** 目标模式长时运行软提醒阈值（分钟，仅对 Claude / agy 等无原生预算上限的引擎温和提醒一次，不强制中止）；0 表示关闭 */
 export const DEFAULT_GOAL_LONG_RUN_REMIND_MINUTES = 60;
+/** 协作子任务长时运行软提醒阈值（分钟，只发温和提醒不硬杀）；0 表示关闭 */
+export const DEFAULT_DELEGATION_LONG_RUN_REMIND_MINUTES = 30;
 
 export const MAX_PROCESS_IDLE_TIMEOUT_MS = 86_400_000;
 export const MAX_IDLE_HOT_PROCESSES_LIMIT = 50;
@@ -29,6 +31,7 @@ export interface ProcessPolicySettings {
   maxIdleHotProcesses: number;
   autoRetireOutdatedCodex: boolean;
   goalLongRunRemindMinutes: number;
+  delegationLongRunRemindMinutes?: number;
 }
 
 export interface ProcessPrefsOverride {
@@ -36,6 +39,7 @@ export interface ProcessPrefsOverride {
   maxIdleHotProcesses?: number;
   autoRetireOutdatedCodex?: boolean;
   goalLongRunRemindMinutes?: number;
+  delegationLongRunRemindMinutes?: number;
   updatedAt?: string;
 }
 
@@ -102,6 +106,17 @@ export function readProcessPrefs(dataDir: string): ProcessPrefsOverride | undefi
     }
     result.goalLongRunRemindMinutes = obj.goalLongRunRemindMinutes;
   }
+  if (obj.delegationLongRunRemindMinutes !== undefined) {
+    if (
+      typeof obj.delegationLongRunRemindMinutes !== 'number'
+      || !Number.isInteger(obj.delegationLongRunRemindMinutes)
+      || obj.delegationLongRunRemindMinutes < 0
+      || obj.delegationLongRunRemindMinutes > MAX_GOAL_LONG_RUN_REMIND_MINUTES
+    ) {
+      throw new Error(`processPrefs.delegationLongRunRemindMinutes 须为 0-${MAX_GOAL_LONG_RUN_REMIND_MINUTES} 的整数`);
+    }
+    result.delegationLongRunRemindMinutes = obj.delegationLongRunRemindMinutes;
+  }
   if (typeof obj.updatedAt === 'string') result.updatedAt = obj.updatedAt;
   return result;
 }
@@ -115,6 +130,7 @@ export function resolveProcessSettings(
   const baseMaxHot = defaults?.maxIdleHotProcesses ?? DEFAULT_MAX_IDLE_HOT_PROCESSES;
   const baseRetireCodex = defaults?.autoRetireOutdatedCodex ?? DEFAULT_AUTO_RETIRE_OUTDATED_CODEX;
   const baseGoalRemind = defaults?.goalLongRunRemindMinutes ?? DEFAULT_GOAL_LONG_RUN_REMIND_MINUTES;
+  const baseDelegationRemind = defaults?.delegationLongRunRemindMinutes ?? DEFAULT_DELEGATION_LONG_RUN_REMIND_MINUTES;
   let override: ProcessPrefsOverride | undefined;
   try {
     override = readProcessPrefs(dataDir);
@@ -126,6 +142,7 @@ export function resolveProcessSettings(
     maxIdleHotProcesses: override?.maxIdleHotProcesses ?? baseMaxHot,
     autoRetireOutdatedCodex: override?.autoRetireOutdatedCodex ?? baseRetireCodex,
     goalLongRunRemindMinutes: override?.goalLongRunRemindMinutes ?? baseGoalRemind,
+    delegationLongRunRemindMinutes: override?.delegationLongRunRemindMinutes ?? baseDelegationRemind,
   };
 }
 
@@ -156,18 +173,26 @@ export function writeProcessPrefs(
   ) {
     throw new Error(`goalLongRunRemindMinutes 须为 0-${MAX_GOAL_LONG_RUN_REMIND_MINUTES} 的整数`);
   }
+  if (
+    patch.delegationLongRunRemindMinutes !== undefined
+    && (!Number.isInteger(patch.delegationLongRunRemindMinutes) || patch.delegationLongRunRemindMinutes < 0 || patch.delegationLongRunRemindMinutes > MAX_GOAL_LONG_RUN_REMIND_MINUTES)
+  ) {
+    throw new Error(`delegationLongRunRemindMinutes 须为 0-${MAX_GOAL_LONG_RUN_REMIND_MINUTES} 的整数`);
+  }
   const current = resolveProcessSettings(dataDir, defaults);
   const next: ProcessPolicySettings = {
     idleTimeoutMs: patch.idleTimeoutMs ?? current.idleTimeoutMs,
     maxIdleHotProcesses: patch.maxIdleHotProcesses ?? current.maxIdleHotProcesses,
     autoRetireOutdatedCodex: patch.autoRetireOutdatedCodex ?? current.autoRetireOutdatedCodex,
     goalLongRunRemindMinutes: patch.goalLongRunRemindMinutes ?? current.goalLongRunRemindMinutes,
+    delegationLongRunRemindMinutes: patch.delegationLongRunRemindMinutes ?? current.delegationLongRunRemindMinutes ?? DEFAULT_DELEGATION_LONG_RUN_REMIND_MINUTES,
   };
   const payload: ProcessPrefsOverride = {
     idleTimeoutMs: next.idleTimeoutMs,
     maxIdleHotProcesses: next.maxIdleHotProcesses,
     autoRetireOutdatedCodex: next.autoRetireOutdatedCodex,
     goalLongRunRemindMinutes: next.goalLongRunRemindMinutes,
+    delegationLongRunRemindMinutes: next.delegationLongRunRemindMinutes,
     updatedAt: new Date().toISOString(),
   };
   mkdirSync(dataDir, { recursive: true, mode: 0o700 });

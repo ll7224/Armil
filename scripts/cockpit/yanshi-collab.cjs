@@ -1,0 +1,222 @@
+#!/usr/bin/env node
+'use strict';
+/**
+ * 偃师驾驶舱轻量协作 CLI（yanshi-collab，零第三方依赖）。
+ *
+ * 仅由开启「⇄ 协作」的父会话调用，通过控制目录 File-Box 原子文件 IPC 与驾驶舱核心通信：
+ * - 不访问网络、不暴露全局管理员令牌，三引擎（Claude / Codex workspace-write / agy）一致畅通；
+ * - 子会话不注入 YANSHI_COLLAB_* 环境变量也不在 PATH 中，机械强制嵌套深度 = 1。
+ *
+ * 子命令：
+ * - yanshi-collab delegate --to <agent|engine> --title <一句话> --task <要求> [--task-file <路径>]
+ *     [--mode readonly|write] [--model <模型>] [--files f1,f2] [--include-context] [--continue <delegationId>]
+ * - yanshi-collab agents
+ * - yanshi-collab status [--id <delegationId>]
+ */
+const fs = require('node:fs');
+const path = require('node:path');
+const crypto = require('node:crypto');
+
+function isWithinRoot(targetPath, rootPath) {
+  if (!rootPath) return false;
+  const rel = path.relative(rootPath, targetPath);
+  return rel === '' || (!rel.startsWith('..') && !path.isAbsolute(rel));
+}
+
+function safeRealpath(p) {
+  try {
+    return fs.realpathSync(p);
+  } catch {
+    return path.resolve(p);
+  }
+}
+
+function printJson(obj, exitCode = 0) {
+  process.stdout.write(`${JSON.stringify(obj)}\n`);
+  process.exit(exitCode);
+}
+
+function parseArgs(argv) {
+  const flags = {};
+  const positionals = [];
+  for (let i = 0; i < argv.length; i++) {
+    const arg = argv[i];
+    if (arg === '--') {
+      positionals.push(...argv.slice(i + 1));
+      break;
+    }
+    if (arg.startsWith('--')) {
+      const eq = arg.indexOf('=');
+      if (eq > 2) {
+        const key = arg.slice(2, eq);
+        flags[key] = arg.slice(eq + 1);
+      } else {
+        const key = arg.slice(2);
+        const next = argv[i + 1];
+        if (next === undefined || next.startsWith('--')) {
+          flags[key] = true;
+        } else {
+          flags[key] = next;
+          i++;
+        }
+      }
+    } else {
+      positionals.push(arg);
+    }
+  }
+  return { flags, positionals };
+}
+
+function writeAtomic(filePath, payload) {
+  const tmp = `${filePath}.${process.pid}.${crypto.randomBytes(4).toString('hex')}.tmp`;
+  fs.writeFileSync(tmp, JSON.stringify(payload), { encoding: 'utf8', mode: 0o600 });
+  fs.renameSync(tmp, filePath);
+}
+
+async function sendIpc(dir, nonce, stageId, action, params, timeoutMs = 15_000) {
+  const requestId = `req_${Date.now()}_${crypto.randomBytes(5).toString('hex')}`;
+  const reqPath = path.join(dir, `${requestId}.req.json`);
+  const resPath = path.join(dir, `${requestId}.res.json`);
+  writeAtomic(reqPath, {
+    version: 1,
+    requestId,
+    nonce,
+    stageId,
+    action,
+    ...(params ? { params } : {}),
+    createdAt: new Date().toISOString(),
+  });
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    if (fs.existsSync(resPath)) {
+      try {
+        return JSON.parse(fs.readFileSync(resPath, 'utf8'));
+      } catch {
+        // retry on transient read
+      }
+    }
+    await new Promise(resolve => setTimeout(resolve, 25));
+  }
+  return {
+    ok: false,
+    requestId,
+    code: 'IPC_TIMEOUT',
+    error: `等待驾驶舱核心响应超时（${timeoutMs}ms）`,
+  };
+}
+
+function readStdinIfPiped() {
+  if (process.stdin.isTTY) return '';
+  try {
+    return fs.readFileSync(0, 'utf8');
+  } catch {
+    return '';
+  }
+}
+
+async function main() {
+  const sub = process.argv[2];
+  if (!sub || sub === '--help' || sub === '-h') {
+    printJson({
+      ok: true,
+      usage: [
+        'yanshi-collab agents',
+        'yanshi-collab status [--id <delegationId>]',
+        'yanshi-collab delegate --to <codex|claude|agy|agentId> --title <一句话> --task <要求> [--mode readonly|write] [--model <模型>] [--files a.ts,b.ts] [--include-context] [--continue <delegationId>]',
+      ],
+    }, 0);
+  }
+
+  const collabDir = process.env.YANSHI_COLLAB_DIR;
+  const nonce = process.env.YANSHI_COLLAB_NONCE;
+  const stageId = process.env.YANSHI_COLLAB_STAGE_ID;
+  if (!collabDir || !nonce || !stageId) {
+    printJson({
+      ok: false,
+      code: 'COLLAB_DISABLED',
+      error: '当前会话未启用协作环境（或处于禁止嵌套委派的子会话中）',
+    }, 2);
+  }
+
+  const { flags } = parseArgs(process.argv.slice(3));
+  const timeoutMs = Number(process.env.YANSHI_COLLAB_TIMEOUT_MS || 15_000);
+
+  if (sub === 'agents') {
+    const res = await sendIpc(collabDir, nonce, stageId, 'agents', undefined, timeoutMs);
+    printJson(res, res.ok ? 0 : 1);
+  }
+
+  if (sub === 'status') {
+    const delegationId = typeof flags.id === 'string' ? flags.id.trim() : undefined;
+    const res = await sendIpc(collabDir, nonce, stageId, 'status', delegationId ? { delegationId } : undefined, timeoutMs);
+    printJson(res, res.ok ? 0 : 1);
+  }
+
+  if (sub === 'delegate') {
+    let task = typeof flags.task === 'string' ? flags.task : '';
+    if (!task && typeof flags['task-file'] === 'string') {
+      let resolvedTaskFile;
+      try {
+        resolvedTaskFile = fs.realpathSync(path.resolve(flags['task-file']));
+      } catch (err) {
+        printJson({ ok: false, code: 'TASK_FILE_READ_FAILED', error: `无法读取 --task-file：${err.message}` }, 1);
+      }
+      const allowedRoots = [
+        safeRealpath(process.cwd()),
+        safeRealpath(collabDir),
+      ];
+      if (!allowedRoots.some(root => isWithinRoot(resolvedTaskFile, root))) {
+        printJson({
+          ok: false,
+          code: 'TASK_FILE_FORBIDDEN',
+          error: '--task-file 仅允许读取当前工作区或本会话协作控制目录内的文件',
+        }, 1);
+      }
+      try {
+        task = fs.readFileSync(resolvedTaskFile, 'utf8');
+      } catch (err) {
+        printJson({ ok: false, code: 'TASK_FILE_READ_FAILED', error: `无法读取 --task-file：${err.message}` }, 1);
+      }
+    }
+    if (!task) {
+      task = readStdinIfPiped().trim();
+    }
+    const continueId = typeof flags.continue === 'string' ? flags.continue.trim() : undefined;
+    const to = typeof flags.to === 'string' ? flags.to.trim() : undefined;
+    const title = typeof flags.title === 'string' ? flags.title.trim() : undefined;
+    const mode = typeof flags.mode === 'string' ? flags.mode.trim() : undefined;
+    const model = typeof flags.model === 'string' ? flags.model.trim() : undefined;
+    const includeContext = flags['include-context'] === true || flags['include-context'] === 'true';
+    const files = typeof flags.files === 'string'
+      ? flags.files.split(',').map(s => s.trim()).filter(Boolean)
+      : undefined;
+
+    if (!task.trim()) {
+      printJson({ ok: false, code: 'MISSING_TASK', error: '缺少 --task（或 --task-file / stdin）任务说明' }, 1);
+    }
+    if (!continueId && !to) {
+      printJson({ ok: false, code: 'MISSING_TARGET', error: '首次委派必须指定 --to <codex|claude|agy|agentId>' }, 1);
+    }
+    if (mode && mode !== 'readonly' && mode !== 'write') {
+      printJson({ ok: false, code: 'INVALID_MODE', error: `--mode 仅支持 readonly 或 write，收到：${mode}` }, 1);
+    }
+
+    const res = await sendIpc(collabDir, nonce, stageId, 'delegate', {
+      ...(to ? { to } : {}),
+      ...(title ? { title } : {}),
+      task: task.trim(),
+      ...(mode ? { mode } : {}),
+      ...(model ? { model } : {}),
+      ...(files && files.length ? { files } : {}),
+      ...(includeContext ? { includeContext: true } : {}),
+      ...(continueId ? { continueDelegationId: continueId } : {}),
+    }, timeoutMs);
+    printJson(res, res.ok ? 0 : 1);
+  }
+
+  printJson({ ok: false, code: 'UNKNOWN_SUBCOMMAND', error: `未知子命令：${sub}（支持 delegate | agents | status）` }, 1);
+}
+
+main().catch(err => {
+  printJson({ ok: false, code: 'CLI_ERROR', error: err instanceof Error ? err.message : String(err) }, 1);
+});

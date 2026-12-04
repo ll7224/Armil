@@ -265,7 +265,7 @@ export class App {
   }
 
   /** 深链接、⌘K 与外部跳转：在抽屉里打开某个任务 */
-  focusTask(id: string): void {
+  focusTask(id: string, _delegationId?: string): void {
     this.select({ kind: 'task', id });
   }
 
@@ -746,7 +746,10 @@ export class App {
     const goalLongRunRemindMinutes = form.querySelector<HTMLSelectElement>('select[name="goalLongRunRemindMinutes"]')?.value
       ?? this.processesPolicyDraft?.goalLongRunRemindMinutes
       ?? String(this.processesData?.settings.goalLongRunRemindMinutes ?? 60);
-    this.processesPolicyDraft = { idleTimeoutMinutes, maxIdleHotProcesses, autoRetireOutdatedCodex, goalLongRunRemindMinutes };
+    const delegationLongRunRemindMinutes = form.querySelector<HTMLSelectElement>('select[name="delegationLongRunRemindMinutes"]')?.value
+      ?? this.processesPolicyDraft?.delegationLongRunRemindMinutes
+      ?? String(this.processesData?.settings.delegationLongRunRemindMinutes ?? 30);
+    this.processesPolicyDraft = { idleTimeoutMinutes, maxIdleHotProcesses, autoRetireOutdatedCodex, goalLongRunRemindMinutes, delegationLongRunRemindMinutes };
   }
 
   private processesViewState() {
@@ -793,6 +796,8 @@ export class App {
     const autoRetireOutdatedCodex = data.has('autoRetireOutdatedCodex');
     const rawGoalRemind = String(data.get('goalLongRunRemindMinutes') ?? '60').trim();
     const goalRemindMins = Number(rawGoalRemind);
+    const rawDelegationRemind = String(data.get('delegationLongRunRemindMinutes') ?? '30').trim();
+    const delegationRemindMins = Number(rawDelegationRemind);
     if (!Number.isFinite(mins) || mins < 0 || mins > 1440) {
       this.processesNotice = { message: '空闲自动休眠时长无效', error: true };
       this.renderDesk();
@@ -808,6 +813,11 @@ export class App {
       this.renderDesk();
       return;
     }
+    if (!Number.isFinite(delegationRemindMins) || !Number.isInteger(delegationRemindMins) || delegationRemindMins < 0 || delegationRemindMins > 1440) {
+      this.processesNotice = { message: '协作子任务长时提醒时长无效', error: true };
+      this.renderDesk();
+      return;
+    }
     this.processesBusy = true;
     this.processesNotice = undefined;
     this.renderDesk();
@@ -817,6 +827,7 @@ export class App {
         maxIdleHotProcesses: maxHot,
         autoRetireOutdatedCodex,
         goalLongRunRemindMinutes: goalRemindMins,
+        delegationLongRunRemindMinutes: delegationRemindMins,
       });
       this.processesPolicyDraft = undefined;
       const parts = ['策略已保存并立即生效'];

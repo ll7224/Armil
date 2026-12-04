@@ -297,7 +297,8 @@ test('LocalSkillCatalog skill versions follow catalog content, not routine probe
   t.after(() => catalog.stop());
 
   const initial = catalog.engineSkillCounts('claude-code', project);
-  assert.equal(initial.skillCount, 2);
+  // 2 个用户技能 + 2 个随仓库内置协作技能（collab-verify / collab-dual-review）
+  assert.equal(initial.skillCount, 4);
   assert.match(initial.skillVersion, /^[0-9a-f]{12}$/);
   assert.equal(catalog.engineSkillCounts('claude-code', project).skillVersion, initial.skillVersion, 'same content keeps the same version');
 
@@ -322,7 +323,7 @@ test('LocalSkillCatalog skill versions follow catalog content, not routine probe
     next = catalog.engineSkillCounts('claude-code', project);
   }
   assert.notEqual(next.skillVersion, initial.skillVersion);
-  assert.equal(next.skillCount, 1);
+  assert.equal(next.skillCount, 3);
 });
 
 test('Codex skill UserInput serialization, review target parsing, and maintenance command event isolation', t => {
@@ -503,7 +504,8 @@ test('cockpit skills & slash HTTP API serves inventory, content sandbox, toggle,
   assert.equal(cockpitRes.status, 200);
   const cockpitBody = CockpitSchema.parse(await cockpitRes.json());
   const claudeEngine = cockpitBody.engines?.find(e => e.engine === 'claude-code');
-  assert.equal(claudeEngine?.skillCount, 1);
+  // 1 个用户技能（grill-me）+ 2 个随仓库内置协作技能
+  assert.equal(claudeEngine?.skillCount, 3);
   assert.match(claudeEngine?.skillVersion ?? '', /^[0-9a-f]{12}$/);
 
   // 2. GET /api/v1/cockpit/skills（默认驾驶舱项目时，快照里的目录版本与轮询同口径）
@@ -546,7 +548,7 @@ test('cockpit skills & slash HTTP API serves inventory, content sandbox, toggle,
   // 关闭技能后，轮询带回的目录版本随之改变（桌面端据此重拉技能页与 `/` 浮层）
   const cockpitAfterToggle = CockpitSchema.parse(await (await fetch(`${baseUrl}/api/v1/cockpit`, { headers })).json());
   const claudeAfterToggle = cockpitAfterToggle.engines?.find(e => e.engine === 'claude-code');
-  assert.equal(claudeAfterToggle?.skillCount, 0);
+  assert.equal(claudeAfterToggle?.skillCount, 2);
   assert.notEqual(claudeAfterToggle?.skillVersion, claudeEngine.skillVersion);
 
   // 6. POST /api/v1/cockpit/skills/refresh
@@ -1007,7 +1009,8 @@ test('resolveCodexBinary prefers newest Codex CLI across nvm/standalone/desktop 
   t.after(() => catalogEmptyOk.stop());
   await catalogEmptyOk.warm(['codex'], fbRepo);
   const emptySnap = catalogEmptyOk.snapshot({ engines: ['codex'], projects: [fbProject], selectedProjectId: 'fb' });
-  assert.equal(emptySnap.skills.length, 0);
+  const nonBundled = emptySnap.skills.filter(s => s.name !== 'collab-verify' && s.name !== 'collab-dual-review');
+  assert.equal(nonBundled.length, 0);
   assert.equal(emptySnap.diagnostics.length, 0);
 });
 

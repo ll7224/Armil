@@ -53,6 +53,16 @@
 - **协调暂停**：停止调用协调模型与回流，用户消息照常排队；任务中心与 Worker 照常运行。
 - **介入标签**：管理员消息的催办、背景转述、审批、故障介入、其他；用来统计人工介入，不要求逐句标注。
 
+## 驾驶舱自主协作与主从子会话（CD-01～CD-06）
+
+- **自主协作（Session Collaboration）**：本机驾驶舱主会话按需开启的能力（`work_items.collaboration_json`），允许主 Agent 通过零网络 File-Box 轻 CLI（`yanshi-collab`）在 Claude Code / Codex / `agy` 之间自主委派子任务并接收回传结果，不污染用户配置目录。
+- **协作子会话（Delegation Child Session）**：由主会话委派产生的隐藏 `template='session'` 子工作项（`parent_work_item_id` 指向主会话），共享父会话工作区，机械强制嵌套深度 = 1（不注入协作环境），权限受父会话当前权限封顶；默认 `readonly`（同轮最多并发 3 个），支持串行互斥 `write` 与 `--continue <delegationId>` 原生会话复检续接。
+- **File-Box IPC**：建立在父会话控制目录（`collab-ipc`，权限 `0700`）内的原子文件（`.req.json` / `.res.json` + 每尝试随机 `nonce`）通信通道，穿透 Codex `workspace-write` 沙箱无网络限制并统一支持三引擎。
+- **非阻塞唤醒屏障（Wakeup Barrier）**：主会话发起委派后即结束本轮不占线程；核心等待父轮结束且本批全部活跃子任务进入终态后，在 SQLite 事务内按 `delivered_to_parent=0` 原子认领一次并自动唤醒父会话（兼容休眠与核心重启幂等恢复）。
+- **只读越权检测（Readonly Breach Detection）**：子任务执行前后分别采集工作区 Git tree 快照（`beforeTree` / `afterTree`）；若 `readonly` 子任务产生任何文件改动，记录 `readonlyBreachFiles` 并在主区、右侧分屏及父回传中标红预警。
+- **双向冒泡审批（Bidirectional Bubbling Approval）**：子会话触发原生工具权限审批或显式交互提问时，同时呈现在主对话输入框上方与右侧分屏子会话 Tab，任一侧处理后双侧即时消失，并按 `delegation_approval` / `delegation_question` 记入父会话介入统计。
+- **自动协作记账（`auto_delegation`）**：独立于人工介入的统计类别，记录单链自动委派与回流次数，**不计入**北极星人工介入总数（`called + proactive`）。
+
 ## 外围
 
 - **控制核心**：常驻的任务中心进程，是唯一的事实来源（SQLite）。

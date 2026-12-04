@@ -115,6 +115,8 @@ interface Run {
   machineId?: string;
   /** 本机 CLI 阶段占用的共享额度，执行结束时释放 */
   slot?: CliSlot;
+  /** 是否为驾驶舱协作子会话（受协作编排器自身的 3 只读 / 1 可写锁治理，不被空闲等待中的父会话槽位死锁） */
+  isDelegationChild?: boolean;
 }
 
 /** 项目未配置时间限制时的默认值（与配置默认值一致） */
@@ -167,7 +169,9 @@ export class TaskScheduler {
 
   /** 当前阶段使用的并发槽位，供讨论回复共用。 */
   get activeRuns(): ReadonlyArray<{ projectId: string; agentId: string }> {
-    return [...this.runs.values()].map(run => ({ projectId: run.projectId, agentId: run.agent.id }));
+    return [...this.runs.values()]
+      .filter(run => !run.isDelegationChild)
+      .map(run => ({ projectId: run.projectId, agentId: run.agent.id }));
   }
 
   /**
@@ -441,18 +445,28 @@ export class TaskScheduler {
   /** 按项目轮转填补全局空位，避免一个项目的积压占满所有槽位 */
   private fill(): void {
     while (!this.stopping) {
-      // 本机与远端都没有空位时不必逐个项目查看就绪阶段
-      if (!this.localSlotFree() && !this.getProjects().some(project => this.options.machines?.canTake(project.id))) return;
+      // 本机与远端都没有常规空位且不存在待认领的驾驶舱协作子会话时，不必逐个项目查看就绪阶段
+      if (!this.localSlotFree() && !this.hasReadyDelegationChild() && !this.getProjects().some(project => this.options.machines?.canTake(project.id))) return;
       const claimed = this.claimFromNextProject();
       if (!claimed) return;
       this.launch(claimed.stage, claimed.agent, 'run', claimed.placement);
     }
   }
 
+  private hasReadyDelegationChild(): boolean {
+    for (const project of this.getProjects()) {
+      for (const ready of this.store.listReadyStages(project.id)) {
+        if (this.controls.has(ready.workItemId)) continue;
+        if (this.store.getWorkItem(ready.workItemId)?.parentWorkItemId) return true;
+      }
+    }
+    return false;
+  }
+
   /** 本机还有没有空位：本机执行的阶段加上占用同一额度的其他执行，不超过全局并发上限 */
   private localSlotFree(): boolean {
     let local = 0;
-    for (const run of this.runs.values()) if (!run.machineId) local++;
+    for (const run of this.runs.values()) if (!run.machineId && !run.isDelegationChild) local++;
     return local + (this.options.externalRuns?.().length ?? 0) < (this.options.globalConcurrency ?? 1);
   }
 
@@ -460,7 +474,7 @@ export class TaskScheduler {
    * 认领前确定在哪执行：CLI 阶段优先派给远端机器（D24），其次本机；其他引擎只在本机执行。
    * @returns 'local'、机器 id（已占用该机器的一个位置），或 undefined（现在没有地方执行）
    */
-  private place(projectId: string, engine: AgentEngine, stageId: string, boundMachine?: string, localOnly = false): Placement | undefined {
+  private place(projectId: string, engine: AgentEngine, stageId: string, boundMachine?: string, localOnly = false, bypassLocalConcurrency = false): Placement | undefined {
     const machines = this.options.machines;
     // 绑定了机器的任务（PC-04）：CLI 阶段只派给那台机器，接不了就等，不退回本机或别的机器
     if (boundMachine && isCliEngine(engine)) {
@@ -468,12 +482,13 @@ export class TaskScheduler {
       if (!machineId) this.store.setWaitingReason(stageId, machines?.bindingReason(boundMachine, projectId) ?? '核心没有开启 Worker 入口，绑定机器的任务无法执行');
       return machineId ? { machineId } : undefined;
     }
-    // 接着会话（PC-07 第五片）只能在本机：会话记录存在本机数据目录，不派给远端机器
+    // 接着会话（PC-07 第五片）与驾驶舱协作子会话只能在本机：会话记录与共享工作区均在本机
     if (machines && isCliEngine(engine)) {
       const machineId = localOnly ? undefined : machines.reserve(projectId, stageId);
       if (machineId) return { machineId };
       if (!machines.localReady()) return undefined;
     }
+    if (bypassLocalConcurrency) return {};
     if (!this.localSlotFree()) return undefined;
     // 本机执行的 CLI 阶段还要占与飞书进程共享的额度（#114）；核心步骤与 direct 不占
     if (this.options.cliSlots && isCliEngine(engine)) {
@@ -513,35 +528,40 @@ export class TaskScheduler {
       const index = (this.nextProject + offset) % projects.length;
       const project = projects[index];
       this.store.refreshDependencyWaits(project.id);
-      if (this.runningIn(project.id) >= project.maxConcurrency || !this.anySlotFor(project.id)) continue;
-      for (const ready of this.store.listReadyStages(project.id)) {
+      const readyStages = this.store.listReadyStages(project.id);
+      if (readyStages.length === 0) continue;
+      const projectAtCapacity = this.runningIn(project.id) >= project.maxConcurrency || !this.anySlotFor(project.id);
+      for (const ready of readyStages) {
         if (this.controls.has(ready.workItemId)) continue;
-        const boundMachine = this.store.getWorkItem(ready.workItemId)?.machineId;
+        const readyItem = this.store.getWorkItem(ready.workItemId);
+        const isDelegationChild = Boolean(readyItem?.parentWorkItemId);
+        if (!isDelegationChild && projectAtCapacity) continue;
+        const boundMachine = readyItem?.machineId;
         const dependency = this.store.dependencyReason(ready.workItemId);
         if (dependency) { this.store.setWaitingReason(ready.id, dependency); continue; }
         // 手动指定重试优先；否则阶段第一次认领时沿用发布时按能力指定的 Agent（#90），之后恢复自动选择
         const chosenId = ready.retryAgentId
-          ?? (ready.attempts === 0 ? this.store.getWorkItem(ready.workItemId)?.requestedAgents?.[ready.capability] : undefined);
+          ?? (ready.attempts === 0 ? readyItem?.requestedAgents?.[ready.capability] : undefined);
         const chosen = chosenId ? agents.eligible(ready.capability, project.id).find(agent => agent.id === chosenId) : undefined;
         if (chosenId && !chosen) { this.store.setWaitingReason(ready.id, `指定 Agent ${chosenId} 不可用或不再具备阶段资格`); continue; }
         if (chosen) {
           const reason = this.agentRetryReason(chosen);
           if (reason) { this.store.setWaitingReason(ready.id, reason); continue; }
-          if ((agentLoad.get(chosen.id) ?? 0) >= chosen.maxConcurrency) { this.store.setWaitingReason(ready.id, `等待指定 Agent ${chosen.id} 空闲`); continue; }
-          const placement = this.place(project.id, chosen.engine, ready.id, boundMachine, Boolean(ready.resumeRequest));
+          if (!isDelegationChild && (agentLoad.get(chosen.id) ?? 0) >= chosen.maxConcurrency) { this.store.setWaitingReason(ready.id, `等待指定 Agent ${chosen.id} 空闲`); continue; }
+          const placement = this.place(project.id, chosen.engine, ready.id, boundMachine, Boolean(ready.resumeRequest) || isDelegationChild, isDelegationChild);
           if (!placement) continue;
           const stage = this.store.claimStage(ready.id, owner, leaseMs, chosen.id, { engine: chosen.engine, provider: chosen.provider, model: chosen.model, ...(chosen.connectionId ? { connectionId: chosen.connectionId } : {}) });
           if (stage) { this.nextProject = index + 1; return { stage, agent: chosen, placement }; }
           this.unplace(ready.id, placement);
           continue;
         }
-        const pick = agents.pick(ready.capability, project.id, agentLoad, this.options.engineUnavailable);
+        const pick = agents.pick(ready.capability, project.id, isDelegationChild ? new Map() : agentLoad, this.options.engineUnavailable);
         if (pick.kind === 'none') {
           this.store.setWaitingReason(ready.id, pick.reason);
           continue;
         }
         if (pick.kind === 'busy') continue;
-        const placement = this.place(project.id, pick.agent.engine, ready.id, boundMachine);
+        const placement = this.place(project.id, pick.agent.engine, ready.id, boundMachine, isDelegationChild, isDelegationChild);
         if (!placement) continue;
         const stage = this.store.claimStage(ready.id, owner, leaseMs, pick.agent.id);
         if (stage) {
@@ -561,20 +581,22 @@ export class TaskScheduler {
     return load;
   }
 
-  /** 某项目在本核心上正在执行的阶段数 */
+  /** 某项目在本核心上正在执行的常规阶段数（协作子会话由协作并发上限独立约束） */
   private runningIn(projectId: string): number {
     let count = 0;
-    for (const run of this.runs.values()) if (run.projectId === projectId) count++;
+    for (const run of this.runs.values()) if (run.projectId === projectId && !run.isDelegationChild) count++;
     return count + (this.options.externalRuns?.().filter(run => run.projectId === projectId).length ?? 0);
   }
 
   /** 登记并异步启动一次执行；结束后移出 runs 并立即尝试补位 */
   private launch(stage: StageTask, agent: AgentConfig, mode: Run['mode'], placement: Placement = {}): void {
     const workItem = this.store.getWorkItem(stage.workItemId)!;
+    const isDelegationChild = Boolean(workItem.parentWorkItemId);
     const abort = new AbortController();
     const now = Date.now();
     const { machineId, slot } = placement;
     const run: Run = { stage, projectId: workItem.projectId, agent, abort, done: Promise.resolve(), mode, startedAt: now, lastActivity: now,
+      ...(isDelegationChild ? { isDelegationChild: true } : {}),
       ...(machineId ? { machineId } : {}), ...(slot ? { slot } : {}) };
     this.runs.set(stage.id, run);
     run.done = this.execute(run).finally(() => {

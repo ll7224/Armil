@@ -15,7 +15,15 @@ import type { SessionSwitch } from './executor.js';
 import { adoptedRelations, conclusionStage, sourceConclusion, type NewRelation, type RelationKind, type RelationOrigin, type RelationStatus, type WorkItemRelation } from './work-item-relations.js';
 import type { Classification } from './classifier.js';
 import type { AgentEngine, ModelRoute } from './config.js';
-import type { CockpitPermissionMode } from './permission.js';
+import type { CockpitPermissionMode, UnifiedCockpitPermissionMode } from './permission.js';
+import {
+  normalizeCollaborationPolicy,
+  type DelegationChainState,
+  type DelegationMode,
+  type DelegationRecord,
+  type DelegationStatus,
+  type SessionCollaborationPolicy,
+} from './delegation.js';
 import type { IssueScore } from './intake.js';
 import { usdToMicros } from './model-usage.js';
 import { publicAttachment, type AttachmentMeta } from './attachments.js';
@@ -101,6 +109,10 @@ export interface WorkItem {
   accountPinned?: boolean;
   /** 新建驾驶舱会话时的初始目标模式配置（GM-02） */
   goalMode?: WorkItemGoalMode;
+  /** 驾驶舱会话自主协作策略配置（CD-01） */
+  collaboration?: SessionCollaborationPolicy;
+  /** 若为协作子会话，指向父会话工作项 ID（CD-01） */
+  parentWorkItemId?: string;
   /** 「来源已更新」：开工后来源 Issue 有变化的时间；只是标记，不改变工作项的输入 */
   sourceUpdatedAt?: string;
   /** 发布人：在飞书发布的为 feishu:<显示名>（#105）；桌面端发布与旧记录没有 */
@@ -259,6 +271,10 @@ export interface NewWorkItem {
   accountPinned?: boolean;
   /** 新建本机会话时是否直接以原生目标模式启动（GM-02） */
   goalMode?: WorkItemGoalMode;
+  /** 新建本机会话时是否开启自主协作及策略配置（CD-01） */
+  collaboration?: Partial<SessionCollaborationPolicy>;
+  /** 内部使用：协作子会话所属的父会话工作项 ID（CD-01） */
+  parentWorkItemId?: string;
 }
 
 /**
@@ -760,7 +776,7 @@ export interface BillingChange {
 
 export type TaskEventType = TaskEvent['type'];
 
-export const INTERVENTION_CATEGORIES = ['called', 'proactive', 'acceptance', 'handoff', 'escape'] as const;
+export const INTERVENTION_CATEGORIES = ['called', 'proactive', 'acceptance', 'handoff', 'escape', 'auto_delegation'] as const;
 export type InterventionCategory = (typeof INTERVENTION_CATEGORIES)[number];
 export interface Intervention {
   id: number;
@@ -799,7 +815,15 @@ export interface InterventionFilters {
   from?: string;
   to?: string;
 }
-export type InterventionCounts = Record<InterventionCategory, number>;
+export interface InterventionCounts {
+  called: number;
+  proactive: number;
+  acceptance: number;
+  handoff: number;
+  escape: number;
+  /** 自动协作委派单列计数（不计入北极星 called + proactive；为 0 时省略以保持旧契约兼容） */
+  auto_delegation?: number;
+}
 /** 驾驶舱介入统计的项目范围：单个项目，或一组本机项目（多项目驾驶舱；空数组即没有项目） */
 export type InterventionProjectScope = string | readonly string[];
 export interface InterventionSummary {
@@ -817,6 +841,14 @@ export interface InterventionSummary {
 }
 function emptyInterventionCounts(): InterventionCounts {
   return { called: 0, proactive: 0, acceptance: 0, handoff: 0, escape: 0 };
+}
+function addInterventionCount(counts: InterventionCounts, category: InterventionCategory, delta = 1): void {
+  if (category === 'auto_delegation') {
+    const next = (counts.auto_delegation ?? 0) + delta;
+    if (next > 0) counts.auto_delegation = next;
+  } else {
+    counts[category] += delta;
+  }
 }
 /** 项目范围 → `project_id IN (?, …)` 及其参数；空范围返回 undefined，由调用方直接给出空结果（不拼 `IN ()`） */
 function projectScopeClause(scope: InterventionProjectScope): { sql: string; values: string[] } | undefined {
@@ -868,6 +900,8 @@ function toWorkItem(row: Row): WorkItem {
     ...(row.account_id != null ? { accountId: row.account_id as string } : {}),
     ...(row.account_pinned ? { accountPinned: true } : {}),
     ...(row.goal_mode_json != null ? { goalMode: JSON.parse(row.goal_mode_json as string) as WorkItemGoalMode } : {}),
+    ...(row.collaboration_json != null ? { collaboration: normalizeCollaborationPolicy(JSON.parse(row.collaboration_json as string) as Partial<SessionCollaborationPolicy>) } : {}),
+    ...(row.parent_work_item_id != null ? { parentWorkItemId: row.parent_work_item_id as string } : {}),
     ...(row.published_by != null ? { publishedBy: row.published_by as string } : {}),
     ...(row.source_updated_at != null ? { sourceUpdatedAt: row.source_updated_at as string } : {}),
     ...(row.ended_at != null ? { endedAt: row.ended_at as string } : {}),
@@ -1466,7 +1500,7 @@ export class TaskStore {
     if (!scope) return counts;
     const rows = this.db.prepare(`SELECT category, COUNT(*) AS count FROM interventions WHERE id NOT IN (SELECT supersedes_id FROM interventions WHERE supersedes_id IS NOT NULL) AND work_item_id IN (SELECT id FROM work_items WHERE deleted_at IS NULL) AND ${scope.sql} AND created_at >= ? AND created_at < ? GROUP BY category`)
       .all(...scope.values, from, to) as Row[];
-    for (const row of rows) counts[row.category as InterventionCategory] = row.count as number;
+    for (const row of rows) addInterventionCount(counts, row.category as InterventionCategory, row.count as number);
     return counts;
   }
 
@@ -1484,30 +1518,32 @@ export class TaskStore {
     const agents = new Map<string, { called: number; proactive: number; count: number }>();
     const perTask = new Map<string, { projectId: string; title: string; agentId?: string; counts: InterventionCounts }>();
     for (const intervention of interventions) {
-      totals[intervention.category]++;
+      addInterventionCount(totals, intervention.category);
       categories.set(intervention.category, (categories.get(intervention.category) ?? 0) + 1);
       const subtypeKey = `${intervention.category}\u0000${intervention.subtype}`;
       subtypes.set(subtypeKey, (subtypes.get(subtypeKey) ?? 0) + 1);
-      const modeKey = intervention.permissionMode ?? 'unknown';
-      const mode = modes.get(modeKey) ?? { called: 0, proactive: 0, count: 0 };
-      if (intervention.category === 'called') mode.called++;
-      if (intervention.category === 'proactive') mode.proactive++;
-      mode.count++;
-      modes.set(modeKey, mode);
-      const agentKey = intervention.agentId ?? 'unknown';
-      const agent = agents.get(agentKey) ?? { called: 0, proactive: 0, count: 0 };
-      if (intervention.category === 'called') agent.called++;
-      if (intervention.category === 'proactive') agent.proactive++;
-      agent.count++;
-      agents.set(agentKey, agent);
+      if (intervention.category !== 'auto_delegation') {
+        const modeKey = intervention.permissionMode ?? 'unknown';
+        const mode = modes.get(modeKey) ?? { called: 0, proactive: 0, count: 0 };
+        if (intervention.category === 'called') mode.called++;
+        if (intervention.category === 'proactive') mode.proactive++;
+        mode.count++;
+        modes.set(modeKey, mode);
+        const agentKey = intervention.agentId ?? 'unknown';
+        const agent = agents.get(agentKey) ?? { called: 0, proactive: 0, count: 0 };
+        if (intervention.category === 'called') agent.called++;
+        if (intervention.category === 'proactive') agent.proactive++;
+        agent.count++;
+        agents.set(agentKey, agent);
+      }
       if (!perTask.has(intervention.workItemId)) {
         const item = this.getWorkItem(intervention.workItemId);
         perTask.set(intervention.workItemId, { projectId: intervention.projectId, title: item?.title ?? intervention.workItemId, agentId: intervention.agentId, counts: emptyInterventionCounts() });
       }
-      perTask.get(intervention.workItemId)!.counts[intervention.category]++;
+      addInterventionCount(perTask.get(intervention.workItemId)!.counts, intervention.category);
     }
     const scope = projectScopeClause(projectIds);
-    const taskRows = scope ? this.db.prepare(`SELECT id, project_id, title FROM work_items WHERE ${scope.sql} AND template = 'session' AND deleted_at IS NULL
+    const taskRows = scope ? this.db.prepare(`SELECT id, project_id, title FROM work_items WHERE ${scope.sql} AND template = 'session' AND parent_work_item_id IS NULL AND deleted_at IS NULL
       ${filters.from ? 'AND created_at >= ?' : ''} ${filters.to ? 'AND created_at < ?' : ''} ORDER BY created_at, id`)
       .all(...scope.values, ...(filters.from ? [filters.from] : []), ...(filters.to ? [filters.to] : [])) as Row[] : [];
     for (const row of taskRows) if (!perTask.has(row.id as string)) perTask.set(row.id as string, { projectId: row.project_id as string, title: row.title as string, counts: emptyInterventionCounts() });
@@ -1677,8 +1713,8 @@ export class TaskStore {
     const id = randomUUID();
     const stages = input.template ? templateStages(input.template, { needsProduct: input.needsProduct }) : [CLASSIFY_STAGE];
     this.db.prepare(`
-      INSERT INTO work_items (id, project_id, template, title, goal, background, status, classification, source, requested_agents, published_by, machine_id, permission_mode, model, effort, session_source, attachments, skills, workspace_mode, workspace_base_ref, worktree_pinned, account_id, account_pinned, goal_mode_json, created_at, updated_at)
-      VALUES (?, ?, ?, ?, ?, ?, 'pending', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      INSERT INTO work_items (id, project_id, template, title, goal, background, status, classification, source, requested_agents, published_by, machine_id, permission_mode, model, effort, session_source, attachments, skills, workspace_mode, workspace_base_ref, worktree_pinned, account_id, account_pinned, goal_mode_json, collaboration_json, parent_work_item_id, created_at, updated_at)
+      VALUES (?, ?, ?, ?, ?, ?, 'pending', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     `).run(id, input.projectId, input.template ?? TRIAGE_TEMPLATE, input.title, input.goal, input.background ?? null,
       input.classification ? JSON.stringify(input.classification) : null, input.source ? JSON.stringify(input.source) : null,
       input.requestedAgents && Object.keys(input.requestedAgents).length ? JSON.stringify(input.requestedAgents) : null, input.publishedBy ?? null,
@@ -1686,7 +1722,9 @@ export class TaskStore {
       input.attachments?.length ? JSON.stringify(input.attachments.map(publicAttachment)) : null,
       input.skills?.length ? JSON.stringify(input.skills) : null,
       input.workspaceMode ?? null, input.workspaceBaseRef ?? null, input.worktreePinned ? 1 : 0,
-      input.accountId ?? null, input.accountPinned ? 1 : 0, input.goalMode ? JSON.stringify(input.goalMode) : null, at, at);
+      input.accountId ?? null, input.accountPinned ? 1 : 0, input.goalMode ? JSON.stringify(input.goalMode) : null,
+      input.collaboration ? JSON.stringify(normalizeCollaborationPolicy(input.collaboration)) : null,
+      input.parentWorkItemId ?? null, at, at);
     this.insertStages(id, 0, stages, at);
     this.appendEvent('work_item.created', { workItem: this.getWorkItem(id)!, stages: this.listStageTasks(id) }, at);
     return id;
@@ -1699,19 +1737,30 @@ export class TaskStore {
     return row ? toWorkItem(row) : undefined;
   }
 
-  /** 按创建时间列出工作项；传 projectId 时只列该项目 */
-  listWorkItems(projectId?: string): WorkItem[] {
-    const rows = projectId
-      ? this.db.prepare('SELECT * FROM work_items WHERE project_id = ? AND deleted_at IS NULL ORDER BY created_at, id').all(projectId)
-      : this.db.prepare('SELECT * FROM work_items WHERE deleted_at IS NULL ORDER BY created_at, id').all();
+  /** 按创建时间列出顶级工作项（默认排除协作子会话；传 includeChildren: true 时包含） */
+  listWorkItems(projectId?: string | { includeChildren?: boolean }, options?: { includeChildren?: boolean }): WorkItem[] {
+    const proj = typeof projectId === 'string' ? projectId : undefined;
+    const includeChildren = typeof projectId === 'object' && projectId !== null
+      ? Boolean(projectId.includeChildren)
+      : Boolean(options?.includeChildren);
+    const childClause = includeChildren ? '' : ' AND parent_work_item_id IS NULL';
+    const rows = proj
+      ? this.db.prepare(`SELECT * FROM work_items WHERE project_id = ? AND deleted_at IS NULL${childClause} ORDER BY created_at, id`).all(proj)
+      : this.db.prepare(`SELECT * FROM work_items WHERE deleted_at IS NULL${childClause} ORDER BY created_at, id`).all();
     return (rows as Row[]).map(toWorkItem);
   }
 
-  /** 多项目驾驶舱：这组项目里未删除的会话（session 模板），按创建时间；空数组返回空列表 */
+  /** 多项目驾驶舱：这组项目里未删除的顶级会话（session 模板，排除协作子会话），按创建时间；空数组返回空列表 */
   listSessionWorkItems(projectIds: readonly string[]): WorkItem[] {
     const scope = projectScopeClause(projectIds);
     if (!scope) return [];
-    const rows = this.db.prepare(`SELECT * FROM work_items WHERE ${scope.sql} AND template = 'session' AND deleted_at IS NULL ORDER BY created_at, id`).all(...scope.values);
+    const rows = this.db.prepare(`SELECT * FROM work_items WHERE ${scope.sql} AND template = 'session' AND parent_work_item_id IS NULL AND deleted_at IS NULL ORDER BY created_at, id`).all(...scope.values);
+    return (rows as Row[]).map(toWorkItem);
+  }
+
+  /** 列出指定父会话下未删除的协作子会话工作项 */
+  listChildWorkItems(parentWorkItemId: string): WorkItem[] {
+    const rows = this.db.prepare(`SELECT * FROM work_items WHERE parent_work_item_id = ? AND deleted_at IS NULL ORDER BY created_at, id`).all(parentWorkItemId);
     return (rows as Row[]).map(toWorkItem);
   }
 
@@ -3736,9 +3785,9 @@ export class TaskStore {
     return row.n;
   }
 
-  /** 已结束（completed / failed）的工作项，最早结束的在前 */
+  /** 已结束（completed / failed）的顶级工作项，最早结束的在前（协作子会话随父会话生命周期治理） */
   listEndedWorkItems(): WorkItem[] {
-    const rows = this.db.prepare(`SELECT * FROM work_items WHERE status IN ('completed', 'failed') AND deleted_at IS NULL ORDER BY ended_at, rowid`).all() as Row[];
+    const rows = this.db.prepare(`SELECT * FROM work_items WHERE status IN ('completed', 'failed') AND parent_work_item_id IS NULL AND deleted_at IS NULL ORDER BY ended_at, rowid`).all() as Row[];
     return rows.map(toWorkItem);
   }
 
@@ -4469,6 +4518,15 @@ export class TaskStore {
           this.db.prepare('UPDATE work_items SET archived_at = NULL, updated_at = ? WHERE id = ?').run(at, workItemId);
         }
       }
+      // 级联归档 / 取消归档协作子会话（Q16）
+      const childRows = this.db.prepare('SELECT id FROM work_items WHERE parent_work_item_id = ? AND deleted_at IS NULL').all(workItemId) as Array<{ id: string }>;
+      for (const child of childRows) {
+        if (archived) {
+          this.db.prepare('UPDATE work_items SET archived_at = COALESCE(archived_at, ?), updated_at = ? WHERE id = ?').run(at, at, child.id);
+        } else {
+          this.db.prepare('UPDATE work_items SET archived_at = NULL, updated_at = ? WHERE id = ?').run(at, child.id);
+        }
+      }
       const updated = this.getWorkItem(workItemId)!;
       this.appendEvent('work_item.updated', { workItem: updated }, at);
       this.appendEvent('work_item.archived', { workItemId, archived, actor }, at);
@@ -4596,8 +4654,687 @@ export class TaskStore {
         status = CASE WHEN status IN ('completed', 'failed') THEN status ELSE 'failed' END,
         ended_at = COALESCE(ended_at, ?) WHERE id = ?`).run(at, at, at, workItemId);
       this.db.prepare(`DELETE FROM cleanup_tasks WHERE work_item_id = ? AND status = 'pending'`).run(workItemId);
+      // 级联软删除所有协作子会话（Q16）
+      const childIds = this.db.prepare('SELECT id FROM work_items WHERE parent_work_item_id = ? AND deleted_at IS NULL').all(workItemId) as Array<{ id: string }>;
+      for (const child of childIds) {
+        for (const cStage of this.listStageTasks(child.id)) {
+          if (cStage.status !== 'completed' && cStage.status !== 'failed') {
+            this.db.prepare(`UPDATE stage_tasks SET status = 'failed', owner = NULL, lease_expires_at = NULL,
+              waiting_reason = NULL, attention_reason = NULL, error = '父会话已删除', updated_at = ? WHERE id = ?`)
+              .run(at, cStage.id);
+          }
+        }
+        this.db.prepare(`UPDATE work_items SET deleted_at = ?, updated_at = ?,
+          status = CASE WHEN status IN ('completed', 'failed') THEN status ELSE 'failed' END,
+          ended_at = COALESCE(ended_at, ?) WHERE id = ?`).run(at, at, at, child.id);
+      }
       this.appendEvent('work_item.deleted', { workItemId, actor }, at);
     });
+  }
+
+  // ===== 驾驶舱三引擎自主协作与子会话委派存储（CD-01） =====
+
+  updateWorkItemCollaboration(workItemId: string, policy: SessionCollaborationPolicy): WorkItem {
+    const at = new Date(this.now()).toISOString();
+    const normalized = normalizeCollaborationPolicy(policy);
+    let updated!: WorkItem;
+    this.transaction(() => {
+      const item = this.getWorkItem(workItemId);
+      if (!item) throw new WorkItemControlError(404, '会话不存在');
+      if (item.template !== 'session' || item.parentWorkItemId) {
+        throw new WorkItemControlError(409, '仅本机驾驶舱主会话支持配置协作策略');
+      }
+      this.db.prepare('UPDATE work_items SET collaboration_json = ?, updated_at = ? WHERE id = ?')
+        .run(JSON.stringify(normalized), at, workItemId);
+      // 同步调整活跃链上限（允许调高或调低，但不低于当前已用次数）
+      const latestChain = this.db.prepare('SELECT chain_id, used_count, max_limit FROM session_collaboration_chains WHERE parent_work_item_id = ? ORDER BY created_at DESC LIMIT 1')
+        .get(workItemId) as { chain_id: string; used_count: number; max_limit: number } | undefined;
+      if (latestChain && latestChain.max_limit !== normalized.maxDelegationsPerChain) {
+        this.db.prepare('UPDATE session_collaboration_chains SET max_limit = ?, updated_at = ? WHERE chain_id = ?')
+          .run(Math.max(latestChain.used_count, normalized.maxDelegationsPerChain), at, latestChain.chain_id);
+      }
+      updated = this.getWorkItem(workItemId)!;
+      this.appendEvent('work_item.updated', { workItem: updated }, at);
+    });
+    return updated;
+  }
+
+  private toDelegationRecord(row: Row): DelegationRecord {
+    return {
+      id: row.id as string,
+      parentWorkItemId: row.parent_work_item_id as string,
+      parentStageId: row.parent_stage_id as string,
+      parentAttempt: Number(row.parent_attempt),
+      parentRoundNumber: Number(row.parent_round_number),
+      chainId: row.chain_id as string,
+      chainSeq: Number(row.chain_seq),
+      depth: 1,
+      childWorkItemId: row.child_work_item_id as string,
+      childStageId: row.child_stage_id as string,
+      targetAgentId: row.target_agent_id as string,
+      targetEngine: row.target_engine as string,
+      ...(row.target_model != null ? { targetModel: row.target_model as string } : {}),
+      effectivePermissionMode: row.effective_permission_mode as UnifiedCockpitPermissionMode,
+      mode: row.mode as DelegationMode,
+      title: row.title as string,
+      instruction: row.instruction as string,
+      ...(row.focus_files_json != null ? { focusFiles: JSON.parse(row.focus_files_json as string) as string[] } : {}),
+      ...(row.include_parent_context ? { includeParentContext: true } : {}),
+      continuedFromRun: Number(row.continued_from_run ?? 0),
+      status: row.status as DelegationStatus,
+      deliveredToParent: Boolean(row.delivered_to_parent),
+      ...(row.delivered_at != null ? { deliveredAt: row.delivered_at as string } : {}),
+      ...(row.before_tree != null ? { beforeTree: row.before_tree as string } : {}),
+      ...(row.after_tree != null ? { afterTree: row.after_tree as string } : {}),
+      changedFilesCount: Number(row.changed_files_count ?? 0),
+      ...(row.readonly_breach_json != null ? { readonlyBreachFiles: JSON.parse(row.readonly_breach_json as string) as string[] } : {}),
+      ...(row.conclusion != null ? { conclusion: row.conclusion as string } : {}),
+      ...(row.error != null ? { error: row.error as string } : {}),
+      consecutiveFailures: Number(row.consecutive_failures ?? 0),
+      clientRequestId: row.client_request_id as string,
+      createdAt: row.created_at as string,
+      ...(row.started_at != null ? { startedAt: row.started_at as string } : {}),
+      ...(row.finished_at != null ? { finishedAt: row.finished_at as string } : {}),
+      ...(row.long_run_reminded_at != null ? { longRunRemindedAt: row.long_run_reminded_at as string } : {}),
+    };
+  }
+
+  private toDelegationChain(row: Row): DelegationChainState {
+    return {
+      chainId: row.chain_id as string,
+      parentWorkItemId: row.parent_work_item_id as string,
+      usedCount: Number(row.used_count ?? 0),
+      maxLimit: Number(row.max_limit ?? 6),
+      autoResumePaused: Boolean(row.auto_resume_paused),
+      createdAt: row.created_at as string,
+      updatedAt: row.updated_at as string,
+    };
+  }
+
+  getDelegation(id: string): DelegationRecord | undefined {
+    const row = this.db.prepare('SELECT * FROM session_delegations WHERE id = ?').get(id) as Row | undefined;
+    return row ? this.toDelegationRecord(row) : undefined;
+  }
+
+  getDelegationByChildStage(childStageId: string): DelegationRecord | undefined {
+    const row = this.db.prepare('SELECT * FROM session_delegations WHERE child_stage_id = ?').get(childStageId) as Row | undefined;
+    return row ? this.toDelegationRecord(row) : undefined;
+  }
+
+  getDelegationByClientRequest(parentStageId: string, clientRequestId: string): DelegationRecord | undefined {
+    const row = this.db.prepare('SELECT * FROM session_delegations WHERE parent_stage_id = ? AND client_request_id = ?')
+      .get(parentStageId, clientRequestId) as Row | undefined;
+    return row ? this.toDelegationRecord(row) : undefined;
+  }
+
+  listDelegationsForParent(parentWorkItemId: string): DelegationRecord[] {
+    const rows = this.db.prepare('SELECT * FROM session_delegations WHERE parent_work_item_id = ? ORDER BY created_at ASC, chain_seq ASC, id ASC')
+      .all(parentWorkItemId) as Row[];
+    return rows.map(row => this.toDelegationRecord(row));
+  }
+
+  listActiveDelegations(parentWorkItemId?: string): DelegationRecord[] {
+    const rows = parentWorkItemId
+      ? this.db.prepare(`SELECT * FROM session_delegations WHERE parent_work_item_id = ? AND status IN ('queued', 'running', 'waiting_approval', 'rate_limited') ORDER BY created_at ASC`).all(parentWorkItemId) as Row[]
+      : this.db.prepare(`SELECT * FROM session_delegations WHERE status IN ('queued', 'running', 'waiting_approval', 'rate_limited') ORDER BY created_at ASC`).all() as Row[];
+    return rows.map(row => this.toDelegationRecord(row));
+  }
+
+  listUndeliveredDelegations(parentWorkItemId?: string): DelegationRecord[] {
+    const rows = parentWorkItemId
+      ? this.db.prepare('SELECT * FROM session_delegations WHERE parent_work_item_id = ? AND delivered_to_parent = 0 ORDER BY created_at ASC, chain_seq ASC').all(parentWorkItemId) as Row[]
+      : this.db.prepare('SELECT * FROM session_delegations WHERE delivered_to_parent = 0 ORDER BY created_at ASC, chain_seq ASC').all() as Row[];
+    return rows.map(row => this.toDelegationRecord(row));
+  }
+
+  getDelegationChain(chainId: string): DelegationChainState | undefined {
+    const row = this.db.prepare('SELECT * FROM session_collaboration_chains WHERE chain_id = ?').get(chainId) as Row | undefined;
+    return row ? this.toDelegationChain(row) : undefined;
+  }
+
+  getLatestDelegationChain(parentWorkItemId: string): DelegationChainState | undefined {
+    const row = this.db.prepare('SELECT * FROM session_collaboration_chains WHERE parent_work_item_id = ? ORDER BY created_at DESC LIMIT 1')
+      .get(parentWorkItemId) as Row | undefined;
+    return row ? this.toDelegationChain(row) : undefined;
+  }
+
+  ensureDelegationChain(chainId: string, parentWorkItemId: string, maxLimit: number): DelegationChainState {
+    const at = new Date(this.now()).toISOString();
+    let chain!: DelegationChainState;
+    this.transaction(() => {
+      const existing = this.getDelegationChain(chainId);
+      if (existing) { chain = existing; return; }
+      this.db.prepare(`
+        INSERT INTO session_collaboration_chains (chain_id, parent_work_item_id, used_count, max_limit, auto_resume_paused, created_at, updated_at)
+        VALUES (?, ?, 0, ?, 0, ?, ?)
+      `).run(chainId, parentWorkItemId, maxLimit, at, at);
+      chain = this.getDelegationChain(chainId)!;
+    });
+    return chain;
+  }
+
+  extendDelegationChainLimit(chainId: string, delta: number): DelegationChainState {
+    const at = new Date(this.now()).toISOString();
+    let updated!: DelegationChainState;
+    this.transaction(() => {
+      const existing = this.getDelegationChain(chainId);
+      if (!existing) throw new WorkItemControlError(404, '协作链不存在');
+      const nextLimit = existing.maxLimit + Math.max(1, Math.min(50, Math.round(delta)));
+      this.db.prepare('UPDATE session_collaboration_chains SET max_limit = ?, updated_at = ? WHERE chain_id = ?')
+        .run(nextLimit, at, chainId);
+      updated = this.getDelegationChain(chainId)!;
+    });
+    return updated;
+  }
+
+  setDelegationChainPaused(chainId: string, paused: boolean): DelegationChainState {
+    const at = new Date(this.now()).toISOString();
+    let updated!: DelegationChainState;
+    this.transaction(() => {
+      const existing = this.getDelegationChain(chainId);
+      if (!existing) throw new WorkItemControlError(404, '协作链不存在');
+      this.db.prepare(`
+        UPDATE session_collaboration_chains
+        SET auto_resume_paused = ?, updated_at = ?
+        WHERE chain_id = ?
+           OR (
+             parent_work_item_id = ?
+             AND chain_id IN (
+               SELECT DISTINCT chain_id FROM session_delegations
+               WHERE parent_work_item_id = ? AND delivered_to_parent = 0
+             )
+           )
+      `).run(paused ? 1 : 0, at, chainId, existing.parentWorkItemId, existing.parentWorkItemId);
+      updated = this.getDelegationChain(chainId)!;
+    });
+    return updated;
+  }
+
+  /**
+   * 原子创建新协作子任务：校验幂等键、链上限、并发/互斥锁，同事务创建子工作项、委派记录、链计数与 auto_delegation 记账。
+   */
+  createDelegationAtomic(input: {
+    id: string;
+    parentWorkItemId: string;
+    parentStageId: string;
+    parentAttempt: number;
+    parentRoundNumber: number;
+    chainId: string;
+    maxLimit: number;
+    maxParallelReadonly: number;
+    targetAgentId: string;
+    targetEngine: string;
+    targetModel?: string;
+    effectivePermissionMode: UnifiedCockpitPermissionMode;
+    mode: DelegationMode;
+    title: string;
+    instruction: string;
+    focusFiles?: string[];
+    includeParentContext?: boolean;
+    clientRequestId: string;
+    actor: string;
+    beforeTree?: string;
+    childGoalPrompt: string;
+  }): { delegation: DelegationRecord; chain: DelegationChainState; created: boolean; code?: string; error?: string } {
+    const at = new Date(this.now()).toISOString();
+    let result!: { delegation: DelegationRecord; chain: DelegationChainState; created: boolean; code?: string; error?: string };
+    this.transaction(() => {
+      const existing = this.getDelegationByClientRequest(input.parentStageId, input.clientRequestId);
+      if (existing) {
+        const chain = this.getDelegationChain(existing.chainId) ?? this.ensureDelegationChain(existing.chainId, input.parentWorkItemId, input.maxLimit);
+        result = { delegation: existing, chain, created: false };
+        return;
+      }
+      const parent = this.getWorkItem(input.parentWorkItemId);
+      if (!parent || parent.template !== 'session' || parent.parentWorkItemId) {
+        throw new WorkItemControlError(409, '父会话不存在或不允许嵌套委派');
+      }
+      let chain = this.getDelegationChain(input.chainId);
+      if (!chain) {
+        this.db.prepare(`
+          INSERT INTO session_collaboration_chains (chain_id, parent_work_item_id, used_count, max_limit, auto_resume_paused, created_at, updated_at)
+          VALUES (?, ?, 0, ?, 0, ?, ?)
+        `).run(input.chainId, input.parentWorkItemId, input.maxLimit, at, at);
+        chain = this.getDelegationChain(input.chainId)!;
+      }
+      if (chain.usedCount >= chain.maxLimit) {
+        throw new WorkItemControlError(409, `LIMIT_REACHED:已达到本次协作上限（${chain.usedCount}/${chain.maxLimit}）`);
+      }
+      const active = this.listActiveDelegations(input.parentWorkItemId);
+      const hasActiveWrite = active.some(d => d.mode === 'write');
+      if (input.mode === 'write') {
+        if (active.length > 0) {
+          throw new WorkItemControlError(409, 'WRITE_LOCKED:当前已有活跃子任务，同一工作区一次只允许执行一个可写子任务');
+        }
+      } else {
+        if (hasActiveWrite) {
+          throw new WorkItemControlError(409, 'WRITE_LOCKED:当前已有可写子任务运行中，请等其结束后再派发只读校验');
+        }
+        if (active.length >= input.maxParallelReadonly) {
+          throw new WorkItemControlError(409, `CONCURRENCY_LIMIT:同轮只读子任务并发已达上限（${input.maxParallelReadonly}）`);
+        }
+      }
+
+      const childWorkItemId = this.insertWorkItem({
+        projectId: parent.projectId,
+        template: 'session',
+        title: input.title,
+        goal: input.childGoalPrompt,
+        requestedAgents: { develop: input.targetAgentId },
+        permissionMode: input.effectivePermissionMode,
+        ...(input.targetModel ? { model: input.targetModel } : {}),
+        workspaceMode: parent.workspaceMode ?? 'local',
+        parentWorkItemId: parent.id,
+      }, at);
+      const childStage = this.listStageTasks(childWorkItemId)[0];
+      if (!childStage) throw new WorkItemControlError(500, '未能创建协作子会话阶段');
+
+      const nextUsed = chain.usedCount + 1;
+      this.db.prepare('UPDATE session_collaboration_chains SET used_count = ?, updated_at = ? WHERE chain_id = ?')
+        .run(nextUsed, at, chain.chainId);
+
+      this.db.prepare(`
+        INSERT INTO session_delegations (
+          id, parent_work_item_id, parent_stage_id, parent_attempt, parent_round_number,
+          chain_id, chain_seq, depth, child_work_item_id, child_stage_id,
+          target_agent_id, target_engine, target_model, effective_permission_mode,
+          mode, title, instruction, focus_files_json, include_parent_context,
+          continued_from_run, status, delivered_to_parent, before_tree,
+          changed_files_count, consecutive_failures, client_request_id, created_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 'queued', 0, ?, 0, 0, ?, ?)
+      `).run(
+        input.id, input.parentWorkItemId, input.parentStageId, input.parentAttempt, input.parentRoundNumber,
+        chain.chainId, nextUsed, childWorkItemId, childStage.id,
+        input.targetAgentId, input.targetEngine, input.targetModel ?? null, input.effectivePermissionMode,
+        input.mode, input.title, input.instruction,
+        input.focusFiles?.length ? JSON.stringify(input.focusFiles) : null,
+        input.includeParentContext ? 1 : 0,
+        input.beforeTree ?? null, input.clientRequestId, at,
+      );
+
+      this.insertIntervention({
+        sourceKey: `auto_delegation:${input.id}:run0`,
+        projectId: parent.projectId,
+        workItemId: parent.id,
+        stageId: input.parentStageId,
+        attempt: input.parentAttempt,
+        agentId: input.targetAgentId,
+        category: 'auto_delegation',
+        subtype: input.mode === 'write' ? 'delegate_write' : 'delegate_readonly',
+        permissionMode: input.effectivePermissionMode,
+        actor: input.actor,
+        reason: input.title,
+        createdAt: at,
+      });
+
+      const delegation = this.getDelegation(input.id)!;
+      const updatedChain = this.getDelegationChain(chain.chainId)!;
+      this.appendEvent('work_item.updated', { workItem: this.getWorkItem(parent.id)! }, at);
+      result = { delegation, chain: updatedChain, created: true };
+    });
+    return result;
+  }
+
+  /**
+   * 原子续接既有子会话做复检（--continue <delegationId>）。
+   */
+  continueDelegationAtomic(input: {
+    delegationId: string;
+    parentWorkItemId: string;
+    parentStageId: string;
+    parentAttempt: number;
+    parentRoundNumber: number;
+    chainId: string;
+    maxLimit: number;
+    maxParallelReadonly: number;
+    instruction: string;
+    requestedMode?: DelegationMode;
+    effectivePermissionMode?: UnifiedCockpitPermissionMode;
+    focusFiles?: string[];
+    clientRequestId: string;
+    actor: string;
+    beforeTree?: string;
+  }): { delegation: DelegationRecord; chain: DelegationChainState; continued: boolean } {
+    const at = new Date(this.now()).toISOString();
+    let result!: { delegation: DelegationRecord; chain: DelegationChainState; continued: boolean };
+    this.transaction(() => {
+      const existing = this.getDelegation(input.delegationId);
+      if (!existing || existing.parentWorkItemId !== input.parentWorkItemId) {
+        throw new WorkItemControlError(404, `未找到归属本会话的协作子任务：${input.delegationId}`);
+      }
+      if (existing.clientRequestId === input.clientRequestId) {
+        const chain = this.getDelegationChain(existing.chainId) ?? this.ensureDelegationChain(existing.chainId, input.parentWorkItemId, input.maxLimit);
+        result = { delegation: existing, chain, continued: false };
+        return;
+      }
+      if (existing.status === 'cancelled') {
+        throw new WorkItemControlError(409, `子任务 ${existing.id} 已取消，无法续接；请重新发起新的委派`);
+      }
+      if (existing.status === 'queued' || existing.status === 'running' || existing.status === 'waiting_approval' || existing.status === 'rate_limited') {
+        throw new WorkItemControlError(409, `子任务 ${existing.id} 仍在运行中，无法续接`);
+      }
+      if (input.requestedMode && input.requestedMode !== existing.mode) {
+        throw new WorkItemControlError(409, `续接子任务不能更改读写模式（原为 ${existing.mode}，请求为 ${input.requestedMode}）`);
+      }
+      let chain = this.getDelegationChain(input.chainId);
+      if (!chain) {
+        this.db.prepare(`
+          INSERT INTO session_collaboration_chains (chain_id, parent_work_item_id, used_count, max_limit, auto_resume_paused, created_at, updated_at)
+          VALUES (?, ?, 0, ?, 0, ?, ?)
+        `).run(input.chainId, input.parentWorkItemId, input.maxLimit, at, at);
+        chain = this.getDelegationChain(input.chainId)!;
+      }
+      if (chain.usedCount >= chain.maxLimit) {
+        throw new WorkItemControlError(409, `LIMIT_REACHED:已达到本次协作上限（${chain.usedCount}/${chain.maxLimit}）`);
+      }
+      const active = this.listActiveDelegations(input.parentWorkItemId);
+      if (existing.mode === 'write') {
+        if (active.length > 0) throw new WorkItemControlError(409, 'WRITE_LOCKED:当前已有活跃子任务，同一工作区一次只允许执行一个可写子任务');
+      } else {
+        if (active.some(d => d.mode === 'write')) throw new WorkItemControlError(409, 'WRITE_LOCKED:当前已有可写子任务运行中');
+        if (active.length >= input.maxParallelReadonly) throw new WorkItemControlError(409, `CONCURRENCY_LIMIT:同轮只读子任务并发已达上限（${input.maxParallelReadonly}）`);
+      }
+
+      const nextEffectivePerm = input.effectivePermissionMode ?? existing.effectivePermissionMode;
+      if (nextEffectivePerm !== existing.effectivePermissionMode) {
+        this.db.prepare('UPDATE work_items SET permission_mode = ?, updated_at = ? WHERE id = ?')
+          .run(nextEffectivePerm, at, existing.childWorkItemId);
+      }
+
+      const nextUsed = chain.usedCount + 1;
+      const nextRun = existing.continuedFromRun + 1;
+      this.db.prepare('UPDATE session_collaboration_chains SET used_count = ?, updated_at = ? WHERE chain_id = ?')
+        .run(nextUsed, at, chain.chainId);
+      this.db.prepare(`
+        UPDATE session_delegations
+        SET parent_attempt = ?, parent_round_number = ?, chain_id = ?, chain_seq = ?,
+            effective_permission_mode = ?, instruction = ?, focus_files_json = ?, continued_from_run = ?,
+            status = 'queued', delivered_to_parent = 0, delivered_at = NULL,
+            before_tree = ?, after_tree = NULL, changed_files_count = 0, readonly_breach_json = NULL,
+            conclusion = NULL, error = NULL, started_at = NULL, finished_at = NULL, long_run_reminded_at = NULL,
+            client_request_id = ?
+        WHERE id = ?
+      `).run(
+        input.parentAttempt, input.parentRoundNumber, chain.chainId, nextUsed,
+        nextEffectivePerm, input.instruction, input.focusFiles?.length ? JSON.stringify(input.focusFiles) : existing.focusFiles ? JSON.stringify(existing.focusFiles) : null,
+        nextRun, input.beforeTree ?? null, input.clientRequestId, existing.id,
+      );
+
+      const parent = this.getWorkItem(input.parentWorkItemId)!;
+      this.insertIntervention({
+        sourceKey: `auto_delegation:${existing.id}:run${nextRun}`,
+        projectId: parent.projectId,
+        workItemId: parent.id,
+        stageId: input.parentStageId,
+        attempt: input.parentAttempt,
+        agentId: existing.targetAgentId,
+        category: 'auto_delegation',
+        subtype: 'delegate_continue',
+        permissionMode: nextEffectivePerm,
+        actor: input.actor,
+        reason: `复检 #${nextRun}：${existing.title}`,
+        createdAt: at,
+      });
+
+      const updated = this.getDelegation(existing.id)!;
+      const updatedChain = this.getDelegationChain(chain.chainId)!;
+      this.appendEvent('work_item.updated', { workItem: parent }, at);
+      result = { delegation: updated, chain: updatedChain, continued: true };
+    });
+    return result;
+  }
+
+  /**
+   * 原子改派限流/失败/已取消子任务至新 Agent：同事务校验互斥锁、作废旧记录并创建替代子任务，不额外扣减单链额度。
+   */
+  reassignDelegationAtomic(input: {
+    previousDelegationId: string;
+    newDelegationId: string;
+    parentWorkItemId: string;
+    parentStageId: string;
+    parentAttempt: number;
+    maxLimit: number;
+    maxParallelReadonly: number;
+    targetAgentId: string;
+    targetEngine: string;
+    targetModel?: string;
+    effectivePermissionMode: UnifiedCockpitPermissionMode;
+    cancelReason: string;
+    clientRequestId: string;
+    actor: string;
+    beforeTree?: string;
+    childGoalPrompt: string;
+  }): { previous: DelegationRecord; delegation: DelegationRecord; chain: DelegationChainState } {
+    const at = new Date(this.now()).toISOString();
+    let result!: { previous: DelegationRecord; delegation: DelegationRecord; chain: DelegationChainState };
+    this.transaction(() => {
+      const prev = this.getDelegation(input.previousDelegationId);
+      if (!prev || prev.parentWorkItemId !== input.parentWorkItemId) {
+        throw new WorkItemControlError(404, '协作子任务不存在');
+      }
+      if (prev.status !== 'rate_limited' && prev.status !== 'failed' && prev.status !== 'cancelled') {
+        throw new WorkItemControlError(409, '仅限流暂停、失败或已取消的子任务支持一键改派');
+      }
+      const parent = this.getWorkItem(input.parentWorkItemId);
+      if (!parent || parent.template !== 'session' || parent.parentWorkItemId) {
+        throw new WorkItemControlError(409, '父会话不存在或不允许嵌套委派');
+      }
+      const otherActive = this.listActiveDelegations(input.parentWorkItemId).filter(d => d.id !== prev.id);
+      if (prev.mode === 'write') {
+        if (otherActive.length > 0) {
+          throw new WorkItemControlError(409, 'WRITE_LOCKED:当前已有活跃子任务，同一工作区一次只允许执行一个可写子任务');
+        }
+      } else {
+        if (otherActive.some(d => d.mode === 'write')) {
+          throw new WorkItemControlError(409, 'WRITE_LOCKED:当前已有可写子任务运行中，请等其结束后再派发只读校验');
+        }
+        if (otherActive.length >= input.maxParallelReadonly) {
+          throw new WorkItemControlError(409, `CONCURRENCY_LIMIT:同轮只读子任务并发已达上限（${input.maxParallelReadonly}）`);
+        }
+      }
+
+      let chain = this.getDelegationChain(prev.chainId);
+      if (!chain) {
+        this.db.prepare(`
+          INSERT INTO session_collaboration_chains (chain_id, parent_work_item_id, used_count, max_limit, auto_resume_paused, created_at, updated_at)
+          VALUES (?, ?, 1, ?, 0, ?, ?)
+        `).run(prev.chainId, input.parentWorkItemId, input.maxLimit, at, at);
+        chain = this.getDelegationChain(prev.chainId)!;
+      }
+
+      this.db.prepare(`
+        UPDATE session_delegations
+        SET status = 'cancelled', error = ?, finished_at = ?, delivered_to_parent = 1, delivered_at = ?
+        WHERE id = ?
+      `).run(input.cancelReason, at, at, prev.id);
+
+      const childWorkItemId = this.insertWorkItem({
+        projectId: parent.projectId,
+        template: 'session',
+        title: prev.title,
+        goal: input.childGoalPrompt,
+        requestedAgents: { develop: input.targetAgentId },
+        permissionMode: input.effectivePermissionMode,
+        ...(input.targetModel ? { model: input.targetModel } : {}),
+        workspaceMode: parent.workspaceMode ?? 'local',
+        parentWorkItemId: parent.id,
+      }, at);
+      const childStage = this.listStageTasks(childWorkItemId)[0];
+      if (!childStage) throw new WorkItemControlError(500, '未能创建协作子会话阶段');
+
+      this.db.prepare(`
+        INSERT INTO session_delegations (
+          id, parent_work_item_id, parent_stage_id, parent_attempt, parent_round_number,
+          chain_id, chain_seq, depth, child_work_item_id, child_stage_id,
+          target_agent_id, target_engine, target_model, effective_permission_mode,
+          mode, title, instruction, focus_files_json, include_parent_context,
+          continued_from_run, status, delivered_to_parent, before_tree,
+          changed_files_count, consecutive_failures, client_request_id, created_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 'queued', 0, ?, 0, 0, ?, ?)
+      `).run(
+        input.newDelegationId, input.parentWorkItemId, input.parentStageId, input.parentAttempt, prev.parentRoundNumber,
+        chain.chainId, prev.chainSeq, childWorkItemId, childStage.id,
+        input.targetAgentId, input.targetEngine, input.targetModel ?? null, input.effectivePermissionMode,
+        prev.mode, prev.title, prev.instruction,
+        prev.focusFiles?.length ? JSON.stringify(prev.focusFiles) : null,
+        prev.includeParentContext ? 1 : 0,
+        input.beforeTree ?? null, input.clientRequestId, at,
+      );
+
+      this.insertIntervention({
+        sourceKey: `auto_delegation:${input.newDelegationId}:reassign`,
+        projectId: parent.projectId,
+        workItemId: parent.id,
+        stageId: input.parentStageId,
+        attempt: input.parentAttempt,
+        agentId: input.targetAgentId,
+        category: 'auto_delegation',
+        subtype: 'delegate_reassign',
+        permissionMode: input.effectivePermissionMode,
+        actor: input.actor,
+        reason: `改派：${prev.title}`,
+        createdAt: at,
+      });
+
+      const updatedPrev = this.getDelegation(prev.id)!;
+      const delegation = this.getDelegation(input.newDelegationId)!;
+      const updatedChain = this.getDelegationChain(chain.chainId)!;
+      this.appendEvent('work_item.updated', { workItem: this.getWorkItem(parent.id)! }, at);
+      result = { previous: updatedPrev, delegation, chain: updatedChain };
+    });
+    return result;
+  }
+
+  /**
+   * 原子停止排队中（ready）、运行中（claimed）或受阻（blocked）的协作子会话，确保不会在取消后被调度器重新认领执行。
+   */
+  stopChildDelegationWorkItem(childWorkItemId: string, reason: string): WorkItem | undefined {
+    const at = new Date(this.now()).toISOString();
+    let stopped: WorkItem | undefined;
+    this.transaction(() => {
+      const item = this.getWorkItem(childWorkItemId);
+      if (!item || !item.parentWorkItemId) return;
+      if (item.stoppedAt) {
+        stopped = item;
+        return;
+      }
+      for (const pending of this.listStageTasks(childWorkItemId).filter(s => s.status !== 'completed')) {
+        this.db.prepare(`UPDATE stage_tasks SET status = 'failed', owner = NULL, lease_expires_at = NULL,
+          attention_reason = NULL, waiting_reason = NULL, error = ?, updated_at = ? WHERE id = ?`).run(reason, at, pending.id);
+        this.appendEvent('stage_task.updated', { stageTask: this.getStageTask(pending.id)! }, at);
+      }
+      for (const gate of this.listGates({ workItemId: childWorkItemId }).filter(g => g.status === 'pending' || g.status === 'approved')) {
+        this.db.prepare(`UPDATE gate_approvals SET status = 'superseded', decision_note = ?, decided_at = ? WHERE id = ?`)
+          .run(reason, at, gate.id);
+        this.appendEvent('gate.updated', { gate: this.getGate(gate.id)! }, at);
+      }
+      for (const escalation of this.listEscalations({ workItemId: childWorkItemId, status: 'pending' })) {
+        this.db.prepare(`UPDATE escalations SET status = 'rejected', decision_note = ?, decided_at = ? WHERE id = ?`)
+          .run(reason, at, escalation.id);
+        this.appendEvent('escalation.updated', { escalation: this.getEscalation(escalation.id)! }, at);
+      }
+      for (const artifact of this.listArtifacts({ workItemId: childWorkItemId }).filter(a => a.status === 'pending')) {
+        this.db.prepare(`UPDATE product_artifacts SET status = 'superseded' WHERE id = ?`).run(artifact.id);
+        this.appendEvent('artifact.updated', { artifact: this.getArtifact(artifact.id)! }, at);
+      }
+      this.stopWorkItem(childWorkItemId, reason, at);
+      stopped = this.getWorkItem(childWorkItemId);
+    });
+    return stopped;
+  }
+
+  /**
+   * 当唤醒父会话投递失败时，原子回退 delivered_to_parent = 0，确保后续轮次或重启对账可安全重投，绝不丢回调。
+   */
+  unclaimDelegationsWakeup(parentWorkItemId: string, delegationIds: readonly string[]): void {
+    if (delegationIds.length === 0) return;
+    const at = new Date(this.now()).toISOString();
+    this.transaction(() => {
+      const placeholders = delegationIds.map(() => '?').join(', ');
+      this.db.prepare(`
+        UPDATE session_delegations
+        SET delivered_to_parent = 0, delivered_at = NULL
+        WHERE parent_work_item_id = ? AND id IN (${placeholders})
+      `).run(parentWorkItemId, ...delegationIds);
+      const parent = this.getWorkItem(parentWorkItemId);
+      if (parent) this.appendEvent('work_item.updated', { workItem: parent }, at);
+    });
+  }
+
+  updateDelegation(
+    id: string,
+    patch: Partial<{
+      status: DelegationStatus;
+      beforeTree: string | null;
+      afterTree: string | null;
+      changedFilesCount: number;
+      readonlyBreachFiles: string[] | null;
+      conclusion: string | null;
+      error: string | null;
+      consecutiveFailures: number;
+      startedAt: string | null;
+      finishedAt: string | null;
+      longRunRemindedAt: string | null;
+      deliveredToParent: boolean;
+      deliveredAt: string | null;
+    }>,
+  ): DelegationRecord | undefined {
+    const sets: string[] = [];
+    const values: Array<string | number | null> = [];
+    if (patch.status !== undefined) { sets.push('status = ?'); values.push(patch.status); }
+    if (patch.beforeTree !== undefined) { sets.push('before_tree = ?'); values.push(patch.beforeTree); }
+    if (patch.afterTree !== undefined) { sets.push('after_tree = ?'); values.push(patch.afterTree); }
+    if (patch.changedFilesCount !== undefined) { sets.push('changed_files_count = ?'); values.push(patch.changedFilesCount); }
+    if (patch.readonlyBreachFiles !== undefined) { sets.push('readonly_breach_json = ?'); values.push(patch.readonlyBreachFiles?.length ? JSON.stringify(patch.readonlyBreachFiles) : null); }
+    if (patch.conclusion !== undefined) { sets.push('conclusion = ?'); values.push(patch.conclusion); }
+    if (patch.error !== undefined) { sets.push('error = ?'); values.push(patch.error); }
+    if (patch.consecutiveFailures !== undefined) { sets.push('consecutive_failures = ?'); values.push(patch.consecutiveFailures); }
+    if (patch.startedAt !== undefined) { sets.push('started_at = ?'); values.push(patch.startedAt); }
+    if (patch.finishedAt !== undefined) { sets.push('finished_at = ?'); values.push(patch.finishedAt); }
+    if (patch.longRunRemindedAt !== undefined) { sets.push('long_run_reminded_at = ?'); values.push(patch.longRunRemindedAt); }
+    if (patch.deliveredToParent !== undefined) { sets.push('delivered_to_parent = ?'); values.push(patch.deliveredToParent ? 1 : 0); }
+    if (patch.deliveredAt !== undefined) { sets.push('delivered_at = ?'); values.push(patch.deliveredAt); }
+    if (sets.length === 0) return this.getDelegation(id);
+
+    const at = new Date(this.now()).toISOString();
+    let updated: DelegationRecord | undefined;
+    this.transaction(() => {
+      this.db.prepare(`UPDATE session_delegations SET ${sets.join(', ')} WHERE id = ?`).run(...values, id);
+      updated = this.getDelegation(id);
+      if (updated) {
+        const parent = this.getWorkItem(updated.parentWorkItemId);
+        if (parent) this.appendEvent('work_item.updated', { workItem: parent }, at);
+      }
+    });
+    return updated;
+  }
+
+  /**
+   * 原子标记一批已终态的委派记录为「已回传父会话」（严格幂等：仅返回本次实际从未交付变为已交付的记录，防重复唤醒）。
+   */
+  claimUndeliveredDelegationsForWakeup(parentWorkItemId: string, delegationIds: readonly string[]): DelegationRecord[] {
+    if (delegationIds.length === 0) return [];
+    const at = new Date(this.now()).toISOString();
+    let claimed: DelegationRecord[] = [];
+    this.transaction(() => {
+      const placeholders = delegationIds.map(() => '?').join(', ');
+      const rows = this.db.prepare(`
+        SELECT * FROM session_delegations
+        WHERE parent_work_item_id = ? AND id IN (${placeholders})
+          AND delivered_to_parent = 0
+          AND status IN ('completed', 'needs_clarification', 'failed', 'cancelled')
+        ORDER BY created_at ASC, chain_seq ASC
+      `).all(parentWorkItemId, ...delegationIds) as Row[];
+      if (rows.length === 0) return;
+      const ids = rows.map(r => r.id as string);
+      const updPlaceholders = ids.map(() => '?').join(', ');
+      this.db.prepare(`UPDATE session_delegations SET delivered_to_parent = 1, delivered_at = ? WHERE id IN (${updPlaceholders})`)
+        .run(at, ...ids);
+      claimed = ids.map(id => this.getDelegation(id)!);
+      const parent = this.getWorkItem(parentWorkItemId);
+      if (parent) this.appendEvent('work_item.updated', { workItem: parent }, at);
+    });
+    return claimed;
   }
 
   /** 记录执行尝试在远端机器上的经过（只追加事件，不改阶段状态） */

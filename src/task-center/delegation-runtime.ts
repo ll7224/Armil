@@ -1,0 +1,348 @@
+/**
+ * 驾驶舱自主协作运行时桥接层（CD-03）：
+ * 将 DelegationCoordinator 接入 LocalStageExecutor、TaskStore 与 TaskScheduler 控制面。
+ */
+import type { AgentConfig } from './config.js';
+import { isTerminalDelegationStatus, type DelegationPendingApproval, type DelegationRecord } from './delegation.js';
+import { buildParentCollaborationHint } from './delegation-briefing.js';
+import {
+  DelegationCoordinator,
+  type DelegationRuntimeAdapter,
+  type DelegationTargetAgent,
+} from './delegation-coordinator.js';
+import { stageLogPath } from './docker-executor.js';
+import { buildHandoffBriefing } from './handoff-briefing.js';
+import type { LocalDelegationHooks, LocalStageExecutor } from './local-executor.js';
+import { coerceStoredPermissionMode, defaultPermissionModeForEngine } from './permission.js';
+import type { TaskStore, WorkItem } from './store.js';
+
+export interface DelegationRuntimeDeps {
+  store: TaskStore;
+  executor: LocalStageExecutor;
+  agents: readonly AgentConfig[] | (() => readonly AgentConfig[]);
+  resolveAgentProjectIds: (agentId: string) => readonly string[];
+  dataDir: string;
+  controlWorkItem?: (
+    workItemId: string,
+    action: 'retry' | 'stop' | 'resume',
+    input: { stageId?: string; attempt?: number; reason?: string },
+    actor: string,
+  ) => Promise<unknown>;
+  runExclusiveSessionAction?: <T>(
+    workItemId: string,
+    stageId: string | undefined,
+    stopActive: boolean,
+    reason: string,
+    work: (helpers: { stopActiveRun: (stopReason?: string) => Promise<void> }) => Promise<T> | T,
+  ) => Promise<T>;
+  notifyParentChanged?: (parentWorkItemId: string, parentStageId: string) => void;
+}
+
+export function createCockpitDelegationCoordinator(deps: DelegationRuntimeDeps): DelegationCoordinator {
+  const { store, executor, agents, resolveAgentProjectIds, dataDir } = deps;
+  const getAgents = typeof agents === 'function' ? agents : () => agents;
+
+  const listAgents = (projectId: string): DelegationTargetAgent[] =>
+    getAgents()
+      .filter(a => ['claude-code', 'codex', 'agy'].includes(a.engine))
+      .map(a => ({
+        id: a.id,
+        name: a.engine === 'agy' && a.role.trim().toLowerCase() === 'agy' ? 'Antigravity' : (a.role || a.id),
+        engine: a.engine,
+        ...(a.model ? { model: a.model } : {}),
+        permissionMode: coerceStoredPermissionMode(a.permissionMode ?? defaultPermissionModeForEngine(a.engine)),
+        projectIds: resolveAgentProjectIds(a.id),
+        ready: true,
+      }))
+      .filter(a => a.projectIds.includes(projectId));
+
+  const deliverToStage = async (workItemId: string, stageId: string, text: string): Promise<void> => {
+    const item = store.getWorkItem(workItemId);
+    const stage = store.getStageTask(stageId);
+    if (!item || !stage) throw new Error(`会话不存在：${workItemId}`);
+    if (stage.status === 'claimed') {
+      const live = await executor.liveState(stage);
+      if (live.available) {
+        const seq = await executor.sendInput(stage, text, 'core');
+        store.recordStageInput(stage, seq, text, 'core');
+        return;
+      }
+    }
+    if ((executor.isParked(stage) || Boolean(executor.canWakeResume?.(stage))) && deps.controlWorkItem) {
+      executor.queueWakeupInput(stage, text, 'core');
+      await deps.controlWorkItem(item.id, 'resume', { stageId: stage.id, attempt: stage.attempts }, 'core');
+      store.recordStageInput(stage, 0, text, 'core');
+      return;
+    }
+    // 兜底：直接尝试 sendInput
+    const seq = await executor.sendInput(stage, text, 'core');
+    store.recordStageInput(stage, seq, text, 'core');
+  };
+
+  const runtime: DelegationRuntimeAdapter = {
+    listAgents,
+    getParentContext(parentWorkItemId: string) {
+      const item = store.getWorkItem(parentWorkItemId);
+      const stage = store.listStageTasks(parentWorkItemId)[0];
+      if (!item || !stage) return undefined;
+      const ws = executor.workspaceContextForWorkItem(stage);
+      if (!ws) return undefined;
+      const session = executor.session(stage);
+      const currentAgents = getAgents();
+      const agentId = stage.agentId ?? item.requestedAgents?.develop ?? currentAgents[0]?.id ?? 'unknown';
+      const agent = currentAgents.find(a => a.id === agentId);
+      const liveEnv = executor.hasLiveCollaborationEnv(stage);
+      const pendingRestartNotice = item.collaboration?.enabled && liveEnv.live && !liveEnv.hasEnv
+        ? (liveEnv.idle
+          ? '协作已开启，当前进程暂不满足自动休眠条件，重启会话后环境变量将生效'
+          : '协作已开启，将在当前轮结束后自动生效')
+        : undefined;
+      return {
+        parentStageId: stage.id,
+        parentAttempt: Math.max(1, stage.attempts),
+        parentRoundNumber: Math.max(1, session.rounds.at(-1)?.number ?? 1),
+        parentAgentId: agentId,
+        parentAgentLabel: agent ? (agent.engine === 'agy' && agent.role.trim().toLowerCase() === 'agy' ? 'Antigravity' : agent.role) : agentId,
+        parentPermissionMode: coerceStoredPermissionMode(session.permissionMode ?? item.permissionMode),
+        worktree: ws.worktree,
+        ...(ws.base ? { baseRef: ws.base } : {}),
+        isRunningTurn: session.state === 'running',
+        ...(pendingRestartNotice ? { pendingRestartNotice } : {}),
+      };
+    },
+    captureWorktreeTree(worktree: string) {
+      return executor.captureWorktreeTree(worktree);
+    },
+    diffWorktreeFiles(worktree: string, fromRef: string, toTree: string) {
+      return executor.diffWorktreeTrees(worktree, fromRef, toTree);
+    },
+    buildParentContextBriefing(parentWorkItemId: string) {
+      const parent = store.getWorkItem(parentWorkItemId);
+      const stage = store.listStageTasks(parentWorkItemId)[0];
+      if (!parent || !stage) return undefined;
+      const view = stage.attempts > 0 ? executor.session(stage) : undefined;
+      const rounds = view?.rounds ?? [];
+      return buildHandoffBriefing({
+        intro: [],
+        goal: parent.goal,
+        goalTitle: '主会话原始目标',
+        rounds: rounds.slice(-6),
+        pendingInputs: [],
+        speaker: () => '主会话 Agent',
+        handedOffIds: new Set(),
+        conversationTitle: '主会话近期对话摘要',
+        emptyConversation: '（主会话尚无历史轮次）',
+        conclusion: rounds.at(-1)?.conclusion ?? '',
+        conclusionTitle: '主会话最新结论',
+        budget: 6_000,
+      });
+    },
+    async startChildSession(_delegation: DelegationRecord, _worktree: string, _initialPrompt: string) {
+      // 子工作项已由 createDelegationAtomic 以 template='session' + ready 阶段入库并触发 work_item.created，
+      // 调度循环自动认领并经 LocalStageExecutor.run() 拉起共享工作区子会话。
+    },
+    async continueChildSession(delegation: DelegationRecord, _worktree: string, prompt: string) {
+      await deliverToStage(delegation.childWorkItemId, delegation.childStageId, prompt);
+    },
+    async stopChildSession(delegation: DelegationRecord, reason: string) {
+      const childStage = store.getStageTask(delegation.childStageId);
+      if (!childStage) return;
+      const stopProcessAndMark = async () => {
+        try {
+          const live = await executor.liveState(childStage);
+          if (live.available) {
+            await executor.interrupt(childStage, 'core');
+          }
+        } catch { /* best-effort interrupt */ }
+        try {
+          await executor.ensureStopped(childStage);
+        } catch { /* best-effort stop */ }
+        store.stopChildDelegationWorkItem(delegation.childWorkItemId, reason);
+      };
+      if (deps.runExclusiveSessionAction) {
+        try {
+          await deps.runExclusiveSessionAction(
+            delegation.childWorkItemId,
+            childStage.id,
+            true,
+            reason,
+            async () => { await stopProcessAndMark(); },
+          );
+          return;
+        } catch {
+          // 若正在恢复核对或独占冲突，回退直接强制停机落库
+        }
+      }
+      await stopProcessAndMark();
+    },
+    async wakeParentSession(parentWorkItemId: string, parentStageId: string, callbackMessage: string) {
+      await deliverToStage(parentWorkItemId, parentStageId, callbackMessage);
+    },
+    listChildPendingApprovals(parentWorkItemId: string): DelegationPendingApproval[] {
+      const active = store.listActiveDelegations(parentWorkItemId);
+      const out: DelegationPendingApproval[] = [];
+      for (const d of active) {
+        const childStage = store.getStageTask(d.childStageId);
+        if (!childStage || childStage.attempts < 1) continue;
+        const view = executor.session(childStage);
+        for (const approval of view.approvals) {
+          if (approval.status !== 'pending') continue;
+          out.push({
+            delegationId: d.id,
+            childStageId: d.childStageId,
+            childWorkItemId: d.childWorkItemId,
+            childAttempt: childStage.attempts,
+            targetAgentId: d.targetAgentId,
+            targetEngine: d.targetEngine,
+            title: d.title,
+            approvalId: approval.id,
+            tool: approval.tool,
+            ...(approval.detail ? { detail: approval.detail } : {}),
+            ...(approval.questions?.length ? { kind: 'question' as const, questions: approval.questions } : { kind: 'approval' as const }),
+            createdAt: approval.at,
+          });
+        }
+      }
+      return out;
+    },
+    childLogPath(delegation: DelegationRecord) {
+      const stage = store.getStageTask(delegation.childStageId);
+      if (!stage || stage.attempts < 1) return undefined;
+      return stageLogPath(dataDir, stage.id, stage.attempts);
+    },
+    childLivePreview(delegation: DelegationRecord) {
+      const stage = store.getStageTask(delegation.childStageId);
+      if (!stage || stage.attempts < 1) return undefined;
+      try {
+        const view = executor.session(stage);
+        const lastRound = view.rounds.at(-1);
+        const steps = lastRound?.steps ?? [];
+        for (let i = steps.length - 1; i >= 0; i--) {
+          const s = steps[i];
+          if (s.kind === 'text' && s.text?.trim()) {
+            return s.text.replace(/\s+/g, ' ').trim().slice(0, 140);
+          }
+          if (s.kind === 'reasoning') continue;
+          if (s.name || s.text) {
+            const label = s.text ? `${s.name} ${s.text}` : s.name;
+            return label.replace(/\s+/g, ' ').trim().slice(0, 140);
+          }
+        }
+        if (lastRound?.conclusion?.trim()) {
+          return lastRound.conclusion.replace(/\s+/g, ' ').trim().slice(0, 140);
+        }
+      } catch { /* ignore preview errors */ }
+      return undefined;
+    },
+    async inspectChildAfterRestart(delegation: DelegationRecord) {
+      const stage = store.getStageTask(delegation.childStageId);
+      if (!stage) return { alive: false, settled: { sessionState: 'failed', error: '子会话阶段不存在' } };
+      if (stage.status === 'ready') return { alive: true };
+      const live = await executor.liveState(stage);
+      const view = stage.attempts > 0 ? executor.session(stage) : { state: 'waiting' as const, rounds: [], approvals: [] };
+      if (live.available && (view.state === 'running' || view.approvals.some(a => a.status === 'pending'))) {
+        return { alive: true };
+      }
+      if (stage.status === 'failed' || (view.rounds.length === 0 && !executor.isParked(stage))) {
+        return {
+          alive: false,
+          settled: {
+            sessionState: 'failed',
+            error: stage.error || '核心重启时子任务进程已意外退出',
+          },
+        };
+      }
+      const lastRound = view.rounds.at(-1);
+      const st = lastRound?.state ?? view.state;
+      return {
+        alive: false,
+        settled: {
+          sessionState: st === 'review' ? 'review'
+            : st === 'question' ? 'question'
+              : st === 'interrupted' ? 'interrupted'
+                : 'waiting',
+          conclusion: lastRound?.conclusion,
+        },
+      };
+    },
+    notifyParentChanged(parentWorkItemId: string, parentStageId: string) {
+      deps.notifyParentChanged?.(parentWorkItemId, parentStageId);
+    },
+    longRunRemindMinutes() {
+      return typeof executor.processSettings === 'function'
+        ? (executor.processSettings().delegationLongRunRemindMinutes ?? 30)
+        : 30;
+    },
+  };
+
+  const coordinator = new DelegationCoordinator(store, runtime, dataDir);
+
+  const hooks: LocalDelegationHooks = {
+    resolveChildWorkspace(childWorkItem: WorkItem) {
+      if (!childWorkItem.parentWorkItemId) return undefined;
+      const parentStage = store.listStageTasks(childWorkItem.parentWorkItemId)[0];
+      if (!parentStage) return undefined;
+      const ws = executor.workspaceContextForWorkItem(parentStage);
+      if (!ws) return undefined;
+      const del = store.listDelegationsForParent(childWorkItem.parentWorkItemId)
+        .find(d => d.childWorkItemId === childWorkItem.id);
+      return {
+        ...ws,
+        mode: del?.mode ?? 'readonly',
+      };
+    },
+    attachParentSession(parentWorkItemId: string, parentStageId: string, attempt: number, previousNonce?: string) {
+      const attached = coordinator.attachParentSession(parentWorkItemId, parentStageId, attempt, previousNonce);
+      const policy = coordinator.effectivePolicy(parentWorkItemId);
+      const allowed = coordinator.resolveAllowedAgents(parentWorkItemId);
+      const hintText = buildParentCollaborationHint(policy, allowed);
+      return { ...attached, hintText };
+    },
+    onChildApprovalChanged(childStageId: string, hasPending: boolean) {
+      coordinator.onChildApprovalChanged(childStageId, hasPending);
+    },
+    onChildRateLimited(childStageId: string, detail: string) {
+      coordinator.onChildRateLimited(childStageId, detail);
+    },
+    onChildRoundSettled(childStageId: string, outcome) {
+      void coordinator.onChildRoundSettled(childStageId, outcome).catch(() => {});
+    },
+    onParentRoundSettled(parentWorkItemId: string) {
+      void coordinator.onParentRoundSettled(parentWorkItemId).catch(() => {});
+    },
+    isWaitingForDelegations(parentWorkItemId: string) {
+      try {
+        if (store.listActiveDelegations(parentWorkItemId).length > 0) return true;
+        const undelivered = store.listUndeliveredDelegations(parentWorkItemId)
+          .filter(d => isTerminalDelegationStatus(d.status) && d.status !== 'cancelled');
+        if (undelivered.length === 0) return false;
+        const paused = undelivered.some(d => store.getDelegationChain(d.chainId)?.autoResumePaused);
+        return !paused;
+      } catch {
+        return false;
+      }
+    },
+    formatDelegationHandoffSections(parentWorkItemId: string) {
+      const list = store.listDelegationsForParent(parentWorkItemId)
+        .filter(d => d.status === 'completed' || d.status === 'needs_clarification' || d.status === 'failed');
+      if (list.length === 0) return [];
+      const lines = list.slice(-6).map(d => {
+        const statusLabel = d.status === 'completed' ? '已完成'
+          : d.status === 'needs_clarification' ? '待澄清' : '失败';
+        const snippet = (d.conclusion ?? d.error ?? '').replace(/\s+/g, ' ').trim().slice(0, 220);
+        const modeTag = d.mode === 'write' ? '可写' : '只读';
+        return `- [${statusLabel}][${d.targetAgentId}/${modeTag}] ${d.title}${snippet ? `：${snippet}` : ''}`;
+      });
+      return [{ title: '协作子任务摘要', body: lines.join('\n') }];
+    },
+    onDispose() {
+      coordinator.stop();
+    },
+  };
+
+  if (typeof executor.setDelegationHooks === 'function') {
+    executor.setDelegationHooks(hooks);
+  }
+  coordinator.startBackgroundSweep();
+  return coordinator;
+}

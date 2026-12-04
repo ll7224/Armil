@@ -38,7 +38,7 @@ export interface TaskLinkRuntime {
   available(): boolean;
   onOpenUrl(handler: (urls: string[]) => void): Promise<unknown>;
   getCurrent(): Promise<string[] | null>;
-  listenNotificationActions(onTask: (workItemId: string) => void): Promise<unknown>;
+  listenNotificationActions(onTask: (workItemId: string, delegationId?: string) => void): Promise<unknown>;
   getCurrentWindow(): { show(): Promise<unknown>; setFocus(): Promise<unknown> };
 }
 
@@ -50,7 +50,7 @@ const defaultTaskLinkRuntime: TaskLinkRuntime = {
   getCurrentWindow,
 };
 
-export async function listenTaskLinks(onTask: (workItemId: string) => void, runtime: TaskLinkRuntime = defaultTaskLinkRuntime): Promise<void> {
+export async function listenTaskLinks(onTask: (workItemId: string, delegationId?: string) => void, runtime: TaskLinkRuntime = defaultTaskLinkRuntime): Promise<void> {
   if (!runtime.available()) return;
   const handle = (urls: string[] | null) => {
     // 一次带来多个链接时只定位最后一个
@@ -59,10 +59,10 @@ export async function listenTaskLinks(onTask: (workItemId: string) => void, runt
   };
   await runtime.onOpenUrl(handle);
   try {
-    await runtime.listenNotificationActions(id => {
+    await runtime.listenNotificationActions((id, delegationId) => {
       const window = runtime.getCurrentWindow();
       void window.show().then(() => window.setFocus()).catch(() => undefined);
-      onTask(id);
+      onTask(id, delegationId);
     });
   } catch {
     // Notification clicks are an enhancement; a failed listener must not lose a cold-start deep link.

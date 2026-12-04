@@ -1,0 +1,328 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { openDatabase } from '../src/task-center/db.ts';
+import { TaskStore } from '../src/task-center/store.ts';
+import { DelegationCoordinator } from '../src/task-center/delegation-coordinator.ts';
+import { sendFileBoxRequest } from '../src/task-center/delegation-ipc.ts';
+
+function createHarness() {
+  const dir = mkdtempSync(join(tmpdir(), 'yanshi-cd02-'));
+  const { db } = openDatabase(join(dir, 'center.db'));
+  let nowMs = Date.parse('2026-12-04T10:00:00.000Z');
+  const store = new TaskStore(db, () => nowMs);
+
+  const startedChildren = [];
+  const continuedChildren = [];
+  const stoppedChildren = [];
+  const wokenParents = [];
+  let parentRunningTurn = true;
+  let parentPermissionMode = 'auto';
+  let wakeShouldThrow = false;
+  let currentTree = 'tree_base';
+  let diffMap = new Map();
+  let pendingApprovals = [];
+  let restartInspectFn = null;
+
+  const agents = [
+    { id: 'local-agy', name: 'Antigravity', engine: 'agy', model: 'gemini-4', permissionMode: 'auto', projectIds: ['p1'] },
+    { id: 'local-codex', name: 'Codex', engine: 'codex', model: 'gpt-5.3-codex', permissionMode: 'bypassPermissions', projectIds: ['p1'] },
+    { id: 'local-claude', name: 'Claude', engine: 'claude-code', model: 'claude-opus', permissionMode: 'auto', projectIds: ['p1'] },
+  ];
+
+  const parent = store.createWorkItem({
+    projectId: 'p1',
+    template: 'session',
+    title: '导出功能开发',
+    goal: '实现导出功能并校验',
+    requestedAgents: { develop: 'local-agy' },
+    permissionMode: 'auto',
+    collaboration: { enabled: true, maxDelegationsPerChain: 6, maxParallelReadonly: 3, longRunRemindMinutes: 30 },
+  });
+  const parentStage = store.listStageTasks(parent.id)[0];
+
+  const runtime = {
+    listAgents: () => agents,
+    getParentContext: () => ({
+      parentStageId: parentStage.id,
+      parentAttempt: 1,
+      parentRoundNumber: 1,
+      parentAgentId: 'local-agy',
+      parentAgentLabel: 'Antigravity',
+      parentPermissionMode,
+      worktree: join(dir, 'wt'),
+      baseRef: 'tree_init',
+      isRunningTurn: parentRunningTurn,
+    }),
+    captureWorktreeTree: () => currentTree,
+    diffWorktreeFiles: (_wt, from, to) => diffMap.get(`${from}->${to}`) ?? [],
+    buildParentContextBriefing: () => '【父会话背景摘要】已重构 auth.ts 与 session.ts',
+    startChildSession: (d, wt, prompt) => { startedChildren.push({ d, wt, prompt }); },
+    continueChildSession: (d, wt, prompt) => { continuedChildren.push({ d, wt, prompt }); },
+    stopChildSession: (d, reason) => { stoppedChildren.push({ d, reason }); },
+    wakeParentSession: (parentId, stageId, msg, ids) => {
+      if (wakeShouldThrow) throw new Error('simulated wakeup transient error');
+      wokenParents.push({ parentId, stageId, msg, ids });
+    },
+    listChildPendingApprovals: () => pendingApprovals,
+    childLogPath: d => `/logs/${d.childStageId}.log`,
+    inspectChildAfterRestart: d => (restartInspectFn ? restartInspectFn(d) : { alive: false }),
+    notifyParentChanged: () => {},
+    longRunRemindMinutes: () => 30,
+  };
+
+  const coordinator = new DelegationCoordinator(store, runtime, dir, () => nowMs);
+  return {
+    dir, db, store, parent, parentStage, coordinator,
+    startedChildren, continuedChildren, stoppedChildren, wokenParents,
+    setNow: ms => { nowMs = ms; },
+    advanceMs: ms => { nowMs += ms; },
+    setParentRunning: v => { parentRunningTurn = v; },
+    setParentPermissionMode: m => { parentPermissionMode = m; },
+    setWakeShouldThrow: v => { wakeShouldThrow = v; },
+    setTree: t => { currentTree = t; },
+    setDiff: (from, to, files) => { diffMap.set(`${from}->${to}`, files); },
+    setApprovals: list => { pendingApprovals = list; },
+    setRestartInspect: fn => { restartInspectFn = fn; },
+    cleanup: () => { coordinator.stop(); db.close(); rmSync(dir, { recursive: true, force: true }); },
+  };
+}
+
+test('CD-02: end-to-end single delegation -> barrier wakeup -> --continue recheck -> permission cap & readonly breach detection', async () => {
+  const h = createHarness();
+  try {
+    const ipc = h.coordinator.attachParentSession(h.parent.id, h.parentStage.id, 1);
+
+    // 1. Parent (agy, auto) delegates readonly review to Codex (default bypassPermissions -> capped to auto!)
+    const res1 = await sendFileBoxRequest({ dir: ipc.collabDir, nonce: ipc.nonce, stageId: ipc.stageId }, 'delegate', {
+      to: 'codex',
+      title: '兜底校验导出逻辑',
+      task: '检查边界和内存占用',
+      mode: 'readonly',
+      files: ['src/export.ts'],
+    });
+    assert.equal(res1.ok, true);
+    const d1Id = res1.data.delegationId;
+    assert.equal(res1.data.effectivePermissionMode, 'auto', 'child bypassPermissions must be capped to parent auto');
+    assert.equal(h.startedChildren.length, 1);
+    assert.match(h.startedChildren[0].prompt, /只读硬约束/);
+
+    // 2. Child finishes while parent is STILL running turn 1 -> must NOT wake parent early!
+    h.setTree('tree_breach');
+    h.setDiff('tree_base', 'tree_breach', [{ status: 'M', path: 'src/export.ts', additions: 2, deletions: 1 }]);
+    const d1 = h.store.getDelegation(d1Id);
+    await h.coordinator.onChildRoundSettled(d1.childStageId, {
+      sessionState: 'review',
+      conclusion: '发现 2 个边界缺陷',
+    });
+    assert.equal(h.wokenParents.length, 0, 'must wait for parent turn to end');
+    const settled = h.store.getDelegation(d1Id);
+    assert.deepEqual(settled.readonlyBreachFiles, ['src/export.ts']);
+
+    // 3. Parent finishes turn 1 -> barrier triggers wakeup ONCE with readonly breach alert!
+    h.setParentRunning(false);
+    await h.coordinator.onParentRoundSettled(h.parent.id);
+    assert.equal(h.wokenParents.length, 1);
+    assert.match(h.wokenParents[0].msg, /只读越权告警/);
+    assert.match(h.wokenParents[0].msg, /发现 2 个边界缺陷/);
+
+    // Duplicate call is strictly idempotent
+    await h.coordinator.onParentRoundSettled(h.parent.id);
+    assert.equal(h.wokenParents.length, 1);
+
+    // 4. Parent fixes code and calls --continue d1Id for re-verification
+    h.setParentRunning(true);
+    h.setTree('tree_fixed');
+    h.setDiff('tree_breach', 'tree_fixed', [{ status: 'M', path: 'src/export.ts', additions: 5, deletions: 2 }]);
+    const res2 = await sendFileBoxRequest({ dir: ipc.collabDir, nonce: ipc.nonce, stageId: ipc.stageId }, 'delegate', {
+      continueDelegationId: d1Id,
+      task: '我已修复 2 个缺陷，请复检',
+    });
+    assert.equal(res2.ok, true);
+    assert.equal(res2.data.continued, true);
+    assert.equal(res2.data.runNumber, 1);
+    assert.equal(h.continuedChildren.length, 1);
+    assert.match(h.continuedChildren[0].prompt, /协作复检 #1/);
+    assert.match(h.continuedChildren[0].prompt, /src\/export\.ts/);
+
+    h.setParentRunning(false);
+    await h.coordinator.onParentRoundSettled(h.parent.id);
+    assert.equal(h.wokenParents.length, 1, 'child still running, do not wake');
+
+    await h.coordinator.onChildRoundSettled(d1.childStageId, {
+      sessionState: 'review',
+      conclusion: '复检全部通过',
+    });
+    assert.equal(h.wokenParents.length, 2);
+    assert.match(h.wokenParents[1].msg, /复检 #1/);
+    assert.match(h.wokenParents[1].msg, /复检全部通过/);
+  } finally {
+    h.cleanup();
+  }
+});
+
+test('CD-02: parallel readonly barrier (3 children), 4th rejected, needs_clarification routed to parent, failure streak 2 blocks', async () => {
+  const h = createHarness();
+  try {
+    const ipc = h.coordinator.attachParentSession(h.parent.id, h.parentStage.id, 1);
+
+    // Fan out 3 parallel readonly delegations (Codex + Claude + agy clean eyes)
+    const r1 = await sendFileBoxRequest({ dir: ipc.collabDir, nonce: ipc.nonce, stageId: ipc.stageId }, 'delegate', { to: 'codex', task: '审边界' });
+    const r2 = await sendFileBoxRequest({ dir: ipc.collabDir, nonce: ipc.nonce, stageId: ipc.stageId }, 'delegate', { to: 'claude', task: '审架构' });
+    const r3 = await sendFileBoxRequest({ dir: ipc.collabDir, nonce: ipc.nonce, stageId: ipc.stageId }, 'delegate', { to: 'agy', task: '独立复核' });
+    assert.equal(r1.ok && r2.ok && r3.ok, true);
+
+    // 4th concurrent readonly rejected
+    const r4 = await sendFileBoxRequest({ dir: ipc.collabDir, nonce: ipc.nonce, stageId: ipc.stageId }, 'delegate', { to: 'codex', task: '超并发' });
+    assert.equal(r4.ok, false);
+    assert.equal(r4.code, 'CONCURRENCY_LIMIT');
+
+    h.setParentRunning(false);
+    await h.coordinator.onParentRoundSettled(h.parent.id);
+
+    // Finish #1 (normal) & #2 (question -> needs_clarification routed to parent, NOT human!)
+    await h.coordinator.onChildRoundSettled(h.store.getDelegation(r1.data.delegationId).childStageId, { sessionState: 'review', conclusion: 'Codex OK' });
+    await h.coordinator.onChildRoundSettled(h.store.getDelegation(r2.data.delegationId).childStageId, { sessionState: 'question', conclusion: '旧接口还要兼容吗？' });
+    assert.equal(h.wokenParents.length, 0, 'barrier waits for all 3');
+    assert.equal(h.store.getDelegation(r2.data.delegationId).status, 'needs_clarification');
+
+    // Finish #3 -> single aggregated wakeup with all 3 results
+    await h.coordinator.onChildRoundSettled(h.store.getDelegation(r3.data.delegationId).childStageId, { sessionState: 'review', conclusion: 'agy OK' });
+    assert.equal(h.wokenParents.length, 1);
+    assert.equal(h.wokenParents[0].ids.length, 3);
+    assert.match(h.wokenParents[0].msg, /3 个子任务已全部结束/);
+    assert.match(h.wokenParents[0].msg, /提出澄清问题/);
+
+    // Failure #1 -> delivered back to parent for autonomous retry/reassign
+    h.setParentRunning(false);
+    const f1 = await sendFileBoxRequest({ dir: ipc.collabDir, nonce: ipc.nonce, stageId: ipc.stageId }, 'delegate', { to: 'codex', task: '跑单测' });
+    await h.coordinator.onChildRoundSettled(h.store.getDelegation(f1.data.delegationId).childStageId, { sessionState: 'failed', error: 'timeout 1' });
+    assert.equal(h.wokenParents.length, 2, '1st failure wakes parent to decide retry/reassign');
+
+    // Failure #2 on same target -> consecutiveFailures=2 blocks auto-wakeup & enters needs-user state!
+    const f2 = await sendFileBoxRequest({ dir: ipc.collabDir, nonce: ipc.nonce, stageId: ipc.stageId }, 'delegate', { to: 'codex', task: '再跑单测' });
+    await h.coordinator.onChildRoundSettled(h.store.getDelegation(f2.data.delegationId).childStageId, { sessionState: 'failed', error: 'timeout 2' });
+    assert.equal(h.wokenParents.length, 2, '2nd consecutive failure must block auto-wakeup');
+    const state = h.coordinator.buildCollaborationState(h.parent.id);
+    assert.equal(state.blockedReason, 'consecutive_failures');
+  } finally {
+    h.cleanup();
+  }
+});
+
+test('CD-02: pause auto-resume, long-running soft remind (30m), reassign on 429, and restart idempotent reconcile', async () => {
+  const h = createHarness();
+  try {
+    const ipc = h.coordinator.attachParentSession(h.parent.id, h.parentStage.id, 1);
+    const r1 = await sendFileBoxRequest({ dir: ipc.collabDir, nonce: ipc.nonce, stageId: ipc.stageId }, 'delegate', { to: 'codex', task: '大仓库全量校验' });
+    const d1 = h.store.getDelegation(r1.data.delegationId);
+
+    // Pause auto-resume before child ends
+    await h.coordinator.setAutoResumePaused(h.parent.id, true);
+
+    // Advance 31 minutes -> soft reminder fires once, process NOT stopped
+    h.advanceMs(31 * 60_000);
+    const reminded = h.coordinator.sweepLongRunning();
+    assert.equal(reminded.length, 1);
+    assert.ok(reminded[0].longRunRemindedAt);
+    assert.equal(h.stoppedChildren.length, 0, 'long running never hard-kills');
+    assert.equal(h.coordinator.sweepLongRunning().length, 0, 'reminds only once');
+
+    // Child completes while paused -> must NOT wake parent yet
+    h.setParentRunning(false);
+    await h.coordinator.onChildRoundSettled(d1.childStageId, { sessionState: 'review', conclusion: '审查完成' });
+    assert.equal(h.wokenParents.length, 0);
+
+    // User resumes -> immediately wakes parent once
+    await h.coordinator.setAutoResumePaused(h.parent.id, false);
+    assert.equal(h.wokenParents.length, 1);
+
+    // Rate limited -> reassign to Claude
+    const r2 = await sendFileBoxRequest({ dir: ipc.collabDir, nonce: ipc.nonce, stageId: ipc.stageId }, 'delegate', { to: 'codex', task: '被限流任务' });
+    const d2 = h.store.getDelegation(r2.data.delegationId);
+    h.coordinator.onChildRateLimited(d2.childStageId, '429 quota exceeded');
+    assert.equal(h.coordinator.buildCollaborationState(h.parent.id).blockedReason, 'rate_limited');
+    const reassigned = await h.coordinator.reassignDelegation(d2.id, 'local-claude');
+    assert.equal(reassigned.targetAgentId, 'local-claude');
+    assert.equal(h.store.getDelegation(d2.id).status, 'cancelled');
+
+    // Simulate core restart while reassigned child finished during downtime -> reconcile wakes parent exactly once!
+    h.setRestartInspect(d => d.id === reassigned.id ? { alive: false, settled: { sessionState: 'review', conclusion: 'Claude 接替校验通过' } } : { alive: false });
+    const coordinator2 = new DelegationCoordinator(h.store, {
+      ...h.coordinator['runtime'],
+    }, h.dir);
+    await coordinator2.reconcileOnStartup();
+    assert.equal(h.wokenParents.length, 2);
+    assert.match(h.wokenParents[1].msg, /Claude 接替校验通过/);
+    await coordinator2.reconcileOnStartup();
+    assert.equal(h.wokenParents.length, 2, 'restart reconcile is strictly idempotent');
+    coordinator2.stop();
+  } finally {
+    h.cleanup();
+  }
+});
+
+test('Review regressions: wakeup failure rollback, --include-context on delegate & reassign, --continue permission re-cap, cross-chain pause, and manual child follow-up', async () => {
+  const h = createHarness();
+  try {
+    const ipc = h.coordinator.attachParentSession(h.parent.id, h.parentStage.id, 1);
+
+    // 1. --include-context attaches parent context briefing on initial delegate AND on reassign
+    const rCtx = await sendFileBoxRequest({ dir: ipc.collabDir, nonce: ipc.nonce, stageId: ipc.stageId }, 'delegate', {
+      to: 'codex',
+      task: '结合上下文审查 auth',
+      includeContext: true,
+    });
+    assert.equal(rCtx.ok, true);
+    assert.match(h.startedChildren[0].prompt, /父会话背景摘要/);
+    const dCtx = h.store.getDelegation(rCtx.data.delegationId);
+    h.coordinator.onChildRateLimited(dCtx.childStageId, '429');
+    const reassigned = await h.coordinator.reassignDelegation(dCtx.id, 'local-claude');
+    assert.match(h.startedChildren[1].prompt, /父会话背景摘要/, 'reassign must preserve --include-context briefing');
+
+    // 2. Wakeup delivery failure rolls back delivered_to_parent = 0 so subsequent retry succeeds!
+    h.setParentRunning(false);
+    h.setWakeShouldThrow(true);
+    await assert.rejects(
+      h.coordinator.onChildRoundSettled(reassigned.childStageId, { sessionState: 'review', conclusion: '上下文审查通过' }),
+      /simulated wakeup transient error/,
+    );
+    assert.equal(h.store.getDelegation(reassigned.id)?.deliveredToParent, false, 'must roll back deliveredToParent on wake error');
+
+    h.setWakeShouldThrow(false);
+    const woke = await h.coordinator.maybeWakeParent(h.parent.id);
+    assert.equal(woke, true);
+    assert.equal(h.wokenParents.length, 1);
+    assert.equal(h.store.getDelegation(reassigned.id)?.deliveredToParent, true);
+
+    // 3. Manual follow-up in Workbench updates conclusion & diff WITHOUT spuriously re-waking parent
+    h.coordinator.onManualChildInput(reassigned.childStageId);
+    assert.equal(h.store.getDelegation(reassigned.id)?.status, 'running');
+    assert.equal(h.store.getDelegation(reassigned.id)?.deliveredToParent, true);
+    await h.coordinator.onChildRoundSettled(reassigned.childStageId, { sessionState: 'review', conclusion: '追问补充结论：无遗漏' });
+    assert.equal(h.store.getDelegation(reassigned.id)?.conclusion, '追问补充结论：无遗漏');
+    assert.equal(h.wokenParents.length, 1, 'manual side-chat must not spuriously re-wake parent');
+
+    // 4. Parent downgrades permission to default -> --continue re-caps child effectivePermissionMode to default!
+    h.setParentPermissionMode('default');
+    const rCont = await sendFileBoxRequest({ dir: ipc.collabDir, nonce: ipc.nonce, stageId: ipc.stageId }, 'delegate', {
+      continueDelegationId: reassigned.id,
+      task: '降权后复检',
+    });
+    assert.equal(rCont.ok, true);
+    assert.equal(h.store.getDelegation(reassigned.id)?.effectivePermissionMode, 'default');
+
+    // 5. Pause before beginUserChain rotates chain -> unpausing still wakes undelivered delegation from previous chain!
+    await h.coordinator.setAutoResumePaused(h.parent.id, true);
+    await h.coordinator.onChildRoundSettled(reassigned.childStageId, { sessionState: 'review', conclusion: '跨链暂停后完成' });
+    assert.equal(h.wokenParents.length, 1);
+    h.coordinator.beginUserChain(h.parent.id);
+    assert.equal(h.coordinator.buildCollaborationState(h.parent.id).autoResumePaused, true, 'must reflect undelivered paused chain');
+    await h.coordinator.setAutoResumePaused(h.parent.id, false);
+    assert.equal(h.wokenParents.length, 2, 'unpausing must unpause undelivered chain and wake parent');
+  } finally {
+    h.cleanup();
+  }
+});

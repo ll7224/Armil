@@ -1,4 +1,4 @@
-import type { PermissionMode, StageApproval, StageTask, UnifiedPermissionMode, WorkItem, WorkspaceMode } from './types.js';
+import type { PermissionMode, SessionCollaborationPolicy, StageApproval, StageApprovalQuestion, StageTask, UnifiedPermissionMode, WorkItem, WorkspaceMode } from './types.js';
 import { isImagePath, stepFilePaths } from './links.js';
 
 export type SessionState = 'running' | 'question' | 'review' | 'waiting' | 'interrupted' | 'elsewhere' | 'accepted';
@@ -512,11 +512,108 @@ export interface CockpitProjectRemoveResponse {
 }
 export type LocalParkReason = 'idle' | 'account_changed' | 'manual' | 'lru' | 'version_changed' | 'config_changed';
 
+export type DelegationMode = 'readonly' | 'write';
+export type DelegationStatus =
+  | 'queued'
+  | 'running'
+  | 'waiting_approval'
+  | 'rate_limited'
+  | 'needs_clarification'
+  | 'completed'
+  | 'failed'
+  | 'cancelled';
+export type DelegationBlockedReason = 'limit_reached' | 'consecutive_failures' | 'rate_limited';
+
+export interface DelegationRecord {
+  id: string;
+  parentWorkItemId: string;
+  parentStageId: string;
+  parentAttempt: number;
+  parentRoundNumber: number;
+  chainId: string;
+  chainSeq: number;
+  depth: 1;
+  childWorkItemId: string;
+  childStageId: string;
+  targetAgentId: string;
+  targetEngine: string;
+  targetModel?: string;
+  effectivePermissionMode: UnifiedPermissionMode;
+  mode: DelegationMode;
+  title: string;
+  instruction: string;
+  focusFiles?: string[];
+  includeParentContext?: boolean;
+  continuedFromRun: number;
+  status: DelegationStatus;
+  deliveredToParent: boolean;
+  deliveredAt?: string;
+  beforeTree?: string;
+  afterTree?: string;
+  changedFilesCount: number;
+  readonlyBreachFiles?: string[];
+  conclusion?: string;
+  error?: string;
+  consecutiveFailures: number;
+  clientRequestId: string;
+  createdAt: string;
+  startedAt?: string;
+  finishedAt?: string;
+  longRunRemindedAt?: string;
+  livePreview?: string;
+}
+
+export interface DelegationPendingApproval {
+  delegationId: string;
+  childStageId: string;
+  childWorkItemId: string;
+  childAttempt?: number;
+  targetAgentId: string;
+  targetEngine: string;
+  title: string;
+  approvalId: string;
+  tool: string;
+  detail?: string;
+  kind?: 'approval' | 'question';
+  questions?: StageApprovalQuestion[];
+  createdAt: string;
+}
+
+export interface SessionCollaborationState {
+  policy: SessionCollaborationPolicy;
+  activeChainId?: string;
+  activeChainUsed: number;
+  activeChainLimit: number;
+  waitingForDelegations: boolean;
+  autoResumePaused: boolean;
+  blockedReason?: DelegationBlockedReason;
+  blockedDetail?: string;
+  pendingApprovals?: DelegationPendingApproval[];
+  delegations: DelegationRecord[];
+  pendingRestartNotice?: string;
+}
+
+export interface StageCollaborationPatch {
+  enabled?: boolean;
+  allowedAgentIds?: string[] | null;
+  maxDelegationsPerChain?: number;
+  maxParallelReadonly?: number;
+  longRunRemindMinutes?: number;
+}
+
+export interface DelegationDetailResponse {
+  delegation: DelegationRecord;
+  workItem: WorkItem;
+  stage: StageTask;
+  session: Session;
+}
+
 export interface ProcessPolicySettings {
   idleTimeoutMs: number;
   maxIdleHotProcesses: number;
   autoRetireOutdatedCodex: boolean;
   goalLongRunRemindMinutes?: number;
+  delegationLongRunRemindMinutes?: number;
 }
 
 export interface ProcessPolicyUpdateResponse extends ProcessPolicySettings {
@@ -584,6 +681,7 @@ export interface Session {
   effort?: SessionEffortState;
   contextUsage?: SessionContextUsage;
   goal?: SessionGoalState;
+  collaboration?: SessionCollaborationState;
   handoff?: { at: string; mode: 'now' | 'wait' | 'interrupt'; command: string };
   history?: SessionHistoryMeta;
   handoffReady?: { available: boolean; round?: number; reason?: string };
@@ -726,8 +824,8 @@ export interface SessionDeleteResult {
   worktreeRemoved: boolean;
   branchRemoved: boolean;
 }
-export type InterventionCategory = 'called' | 'proactive' | 'acceptance' | 'handoff' | 'escape';
-export interface InterventionCounts { called: number; proactive: number; acceptance: number; handoff: number; escape: number }
+export type InterventionCategory = 'called' | 'proactive' | 'acceptance' | 'handoff' | 'escape' | 'auto_delegation';
+export interface InterventionCounts { called: number; proactive: number; acceptance: number; handoff: number; escape: number; auto_delegation?: number }
 export interface CockpitSnapshot {
   available: boolean; reason?: string;
   /** 核心是否支持激活会话 SSE 增量流（/api/v1/cockpit/sessions/:stageId/stream）；旧核心不返回 */
@@ -1273,22 +1371,66 @@ export function resolveDefaultWorkspaceMode(project: CockpitProject | undefined,
   return remembered === 'worktree' ? 'worktree' : 'local';
 }
 export type SessionStatusDot = 'running' | 'done' | 'error' | 'elsewhere' | null;
+export function isActiveDelegationStatus(status: DelegationStatus): boolean {
+  return status === 'queued' || status === 'running' || status === 'waiting_approval' || status === 'rate_limited';
+}
+
+export function delegationStatusLabel(status: DelegationStatus): string {
+  switch (status) {
+    case 'queued': return '排队中';
+    case 'running': return '运行中';
+    case 'waiting_approval': return '等你批准';
+    case 'rate_limited': return '限流暂停';
+    case 'needs_clarification': return '待父澄清';
+    case 'completed': return '已完成';
+    case 'failed': return '失败';
+    case 'cancelled': return '已取消';
+  }
+}
+
+export function delegationModeLabel(mode: DelegationMode): string {
+  return mode === 'write' ? '可写' : '只读';
+}
+
+export function formatDelegationElapsed(delegation: Pick<DelegationRecord, 'createdAt' | 'startedAt' | 'finishedAt' | 'status'>, nowMs = Date.now()): string {
+  const startIso = delegation.startedAt ?? delegation.createdAt;
+  const startMs = Date.parse(startIso);
+  if (!Number.isFinite(startMs)) return '0s';
+  const endMs = delegation.finishedAt && !isActiveDelegationStatus(delegation.status)
+    ? Date.parse(delegation.finishedAt)
+    : nowMs;
+  const diff = Math.max(0, (Number.isFinite(endMs) ? endMs : nowMs) - startMs);
+  return sessionDuration(diff);
+}
+
+/** 协作子任务是否需要人类立即关注（自动提升父会话至「等我」分组） */
+export function collaborationNeedsMe(collab?: SessionCollaborationState): boolean {
+  if (!collab) return false;
+  if (collab.pendingApprovals && collab.pendingApprovals.length > 0) return true;
+  if (collab.blockedReason) return true;
+  if (collab.delegations.some(d => d.status === 'waiting_approval' || d.status === 'rate_limited')) return true;
+  return false;
+}
+
 export function sessionStatusDot(item: CockpitItem): SessionStatusDot {
   if (isArchivedSession(item)) return null;
   const hibernatedResumable = Boolean(item.session.hibernated && item.session.resume?.available);
   const lastRound = item.session.rounds?.at(-1);
+  const collab = item.session.collaboration;
   if (
     item.stage.status === 'failed'
     || Boolean(item.stage.error)
     || (item.session.state === 'interrupted' && !hibernatedResumable)
     || Boolean(item.session.model?.error || item.session.effort?.error)
     || (lastRound?.state === 'interrupted' && item.session.state !== 'running' && !hibernatedResumable)
+    || collab?.blockedReason === 'consecutive_failures'
   ) {
     return 'error';
   }
   if (item.session.state === 'elsewhere') return 'elsewhere';
   const hasPendingApproval = Boolean(item.session.approvals?.some(request => request.status === 'pending'));
-  if (item.stage.status === 'ready' || (item.session.state === 'running' && !hasPendingApproval)) return 'running';
+  if (hasPendingApproval || collaborationNeedsMe(collab)) return 'done';
+  if (item.stage.status === 'ready' || item.session.state === 'running' || Boolean(collab?.waitingForDelegations)) return 'running';
   return 'done';
 }
 function safeTimestamp(iso?: string): number {
@@ -1425,13 +1567,33 @@ export function sessionLabel(item: CockpitItem): string {
   if (item.workItem.archivedAt) return '已归档';
   const approval = item.session.approvals.find(request => request.status === 'pending');
   if (approval) return approval.questions?.length ? '问你' : `想用 ${approval.tool}`;
+  const collab = item.session.collaboration;
+  if (collab?.pendingApprovals?.length) {
+    const first = collab.pendingApprovals[0];
+    return first.kind === 'question' ? '子任务问你' : `子任务等你批准 ${first.tool}`;
+  }
+  if (collab?.blockedReason === 'rate_limited') return '子任务限流，待改派';
+  if (collab?.blockedReason === 'consecutive_failures') return '子任务连续失败';
+  if (collab?.blockedReason === 'limit_reached') return '协作已达上限';
+  if (collab?.waitingForDelegations && item.session.state !== 'running') {
+    const activeCount = collab.delegations.filter(d => isActiveDelegationStatus(d.status)).length;
+    return activeCount > 1 ? `等待 ${activeCount} 个子任务` : '等待子任务';
+  }
   if (item.stage.status === 'ready') return '正在准备';
   if (item.session.hibernated && item.session.resume?.available && item.session.state === 'interrupted') return '已休眠';
   return { running: '运行中', question: '问你', review: '待验收', waiting: '这一轮结束，等你', interrupted: '已中断', elsewhere: '在别处继续', accepted: '已验收' }[item.session.state];
 }
 export function sessionGroups(items: CockpitItem[]): Array<{ key: 'waiting' | 'running' | 'elsewhere' | 'ended'; title: string; items: CockpitItem[] }> {
   const active = items.filter(item => !isArchivedSession(item));
-  const waiting = active.filter(item => item.session.state !== 'elsewhere' && (item.session.state !== 'running' || item.session.approvals.some(request => request.status === 'pending')));
+  const waiting = active.filter(item => {
+    if (item.session.state === 'elsewhere') return false;
+    const collab = item.session.collaboration;
+    if (collaborationNeedsMe(collab)) return true;
+    if (item.session.approvals.some(request => request.status === 'pending')) return true;
+    if (item.session.state === 'running') return false;
+    if (collab?.waitingForDelegations && !collab.autoResumePaused) return false;
+    return true;
+  });
   const waitingIds = new Set(waiting.map(item => item.workItem.id));
   waiting.sort((a, b) => Date.parse(a.session.waitingSince ?? a.stage.updatedAt) - Date.parse(b.session.waitingSince ?? b.stage.updatedAt) || a.workItem.id.localeCompare(b.workItem.id));
   const ended = items.filter(isArchivedSession).sort((a, b) =>
@@ -1440,7 +1602,7 @@ export function sessionGroups(items: CockpitItem[]): Array<{ key: 'waiting' | 'r
     || a.workItem.id.localeCompare(b.workItem.id));
   return [
     { key: 'waiting', title: '等我', items: waiting },
-    { key: 'running', title: '运行中', items: active.filter(item => item.session.state === 'running' && !waitingIds.has(item.workItem.id)) },
+    { key: 'running', title: '运行中', items: active.filter(item => item.session.state !== 'elsewhere' && !waitingIds.has(item.workItem.id)) },
     { key: 'elsewhere', title: '在别处', items: active.filter(item => item.session.state === 'elsewhere') },
     { key: 'ended', title: '已归档', items: ended },
   ];

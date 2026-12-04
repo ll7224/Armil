@@ -33,8 +33,14 @@ export class CoreClient {
       headers: { authorization: `Bearer ${this.token}`, 'content-type': 'application/json', ...init.headers },
     });
     if (res.status === 401) throw new AuthError('令牌无效或已被吊销');
-    const body = await res.json().catch(() => ({})) as T & { error?: string };
-    if (!res.ok) throw Object.assign(new Error(body.error ?? `HTTP ${res.status}`), { status: res.status });
+    const body = await res.json().catch(() => ({})) as T & { error?: string; code?: string; activeDelegations?: Array<{ id: string; title: string; targetAgentId: string; status: string }> };
+    if (!res.ok) {
+      throw Object.assign(new Error(body.error ?? `HTTP ${res.status}`), {
+        status: res.status,
+        ...(body.code ? { code: body.code } : {}),
+        ...(body.activeDelegations ? { activeDelegations: body.activeDelegations } : {}),
+      });
+    }
     return body;
   }
 
@@ -353,8 +359,9 @@ export class CoreClient {
     if (file !== undefined) query.set('file', file);
     return this.request(`/api/v1/stages/${encodeURIComponent(stageId)}/diffs?${query}`);
   }
-  escapeSession(stageId: string, attempt: number, mode: 'now' | 'wait' | 'interrupt'): Promise<{ accepted: boolean; pending: boolean; mode: 'now' | 'wait' | 'interrupt'; command: string; worktree: string; sessionId: string }> {
-    return this.request(`/api/v1/stages/${encodeURIComponent(stageId)}/escape?attempt=${attempt}`, { method: 'POST', body: JSON.stringify({ mode }) });
+  escapeSession(stageId: string, attempt: number, mode: 'now' | 'wait' | 'interrupt', options?: { stopActiveDelegations?: boolean }): Promise<{ accepted: boolean; pending: boolean; mode: 'now' | 'wait' | 'interrupt'; command: string; worktree: string; sessionId: string }> {
+    const extra = options?.stopActiveDelegations ? '&stopActiveDelegations=1' : '';
+    return this.request(`/api/v1/stages/${encodeURIComponent(stageId)}/escape?attempt=${attempt}${extra}`, { method: 'POST', body: JSON.stringify({ mode }) });
   }
   handoffSession(
     stageId: string,
@@ -368,29 +375,65 @@ export class CoreClient {
       includeLocalDirty?: boolean;
       allowSameAgent?: boolean;
     },
+    options?: { stopActiveDelegations?: boolean },
   ): Promise<{ created: boolean; workItem: WorkItemDetail }> {
-    return this.request(`/api/v1/stages/${encodeURIComponent(stageId)}/handoff?attempt=${attempt}`, { method: 'POST', body: JSON.stringify(input) });
+    const extra = options?.stopActiveDelegations ? '&stopActiveDelegations=1' : '';
+    return this.request(`/api/v1/stages/${encodeURIComponent(stageId)}/handoff?attempt=${attempt}${extra}`, { method: 'POST', body: JSON.stringify(input) });
   }
   /** 本会话交接：同一会话换成 agentId 接着做；这一轮还在跑时 pending 为 true，结束后才交接 */
-  switchSession(stageId: string, attempt: number, input: { requestId: string; agentId: string; note?: string; attachments?: string[] }): Promise<{ accepted: boolean; pending: boolean }> {
-    return this.request(`/api/v1/stages/${encodeURIComponent(stageId)}/switch?attempt=${attempt}`, { method: 'POST', body: JSON.stringify(input) });
+  switchSession(stageId: string, attempt: number, input: { requestId: string; agentId: string; note?: string; attachments?: string[] }, options?: { stopActiveDelegations?: boolean }): Promise<{ accepted: boolean; pending: boolean }> {
+    const extra = options?.stopActiveDelegations ? '&stopActiveDelegations=1' : '';
+    return this.request(`/api/v1/stages/${encodeURIComponent(stageId)}/switch?attempt=${attempt}${extra}`, { method: 'POST', body: JSON.stringify(input) });
   }
   /** 带摘要新开会话（NX-04）：这一轮结束后，同一个 Agent 在同一 worktree 开新的原生会话，第一条输入是本会话摘要 */
-  forkSessionSummary(stageId: string, attempt: number, input: { requestId: string; note?: string }): Promise<{ accepted: boolean; pending: boolean }> {
-    return this.request(`/api/v1/stages/${encodeURIComponent(stageId)}/fork-summary?attempt=${attempt}`, { method: 'POST', body: JSON.stringify(input) });
+  forkSessionSummary(stageId: string, attempt: number, input: { requestId: string; note?: string }, options?: { stopActiveDelegations?: boolean }): Promise<{ accepted: boolean; pending: boolean }> {
+    const extra = options?.stopActiveDelegations ? '&stopActiveDelegations=1' : '';
+    return this.request(`/api/v1/stages/${encodeURIComponent(stageId)}/fork-summary?attempt=${attempt}${extra}`, { method: 'POST', body: JSON.stringify(input) });
   }
   /** 取消还没执行的本会话交接（带摘要新开会话同样用它取消） */
   cancelSwitch(stageId: string, attempt: number, requestId?: string): Promise<{ cancelled: boolean }> {
     return this.request(`/api/v1/stages/${encodeURIComponent(stageId)}/switch?attempt=${attempt}${requestId ? `&requestId=${encodeURIComponent(requestId)}` : ''}`, { method: 'DELETE' });
   }
-  acceptSession(stageId: string, attempt: number): Promise<{ accepted: boolean }> {
-    return this.request(`/api/v1/stages/${encodeURIComponent(stageId)}/accept?attempt=${attempt}`, { method: 'POST', body: '{}' });
+  acceptSession(stageId: string, attempt: number, options?: { stopActiveDelegations?: boolean }): Promise<{ accepted: boolean }> {
+    const extra = options?.stopActiveDelegations ? '&stopActiveDelegations=1' : '';
+    return this.request(`/api/v1/stages/${encodeURIComponent(stageId)}/accept?attempt=${attempt}${extra}`, { method: 'POST', body: '{}' });
   }
-  archiveCockpitSession(workItemId: string, archived: boolean): Promise<import('./cockpit.js').SessionArchiveResult> {
-    return this.request(`/api/v1/cockpit/sessions/${encodeURIComponent(workItemId)}/archive`, { method: 'POST', body: JSON.stringify({ archived }) });
+  archiveCockpitSession(workItemId: string, archived: boolean, options?: { stopActiveDelegations?: boolean }): Promise<import('./cockpit.js').SessionArchiveResult> {
+    const extra = options?.stopActiveDelegations ? '?stopActiveDelegations=1' : '';
+    return this.request(`/api/v1/cockpit/sessions/${encodeURIComponent(workItemId)}/archive${extra}`, { method: 'POST', body: JSON.stringify({ archived }) });
   }
-  unloadSessionWorktree(workItemId: string): Promise<import('./cockpit.js').SessionWorktreeUnloadResult> {
-    return this.request(`/api/v1/cockpit/sessions/${encodeURIComponent(workItemId)}/worktree/unload`, { method: 'POST', body: '{}' });
+  unloadSessionWorktree(workItemId: string, options?: { stopActiveDelegations?: boolean }): Promise<import('./cockpit.js').SessionWorktreeUnloadResult> {
+    const extra = options?.stopActiveDelegations ? '?stopActiveDelegations=1' : '';
+    return this.request(`/api/v1/cockpit/sessions/${encodeURIComponent(workItemId)}/worktree/unload${extra}`, { method: 'POST', body: '{}' });
+  }
+  /** 驾驶舱三引擎自主协作与主从子会话编排接口（CD-04） */
+  patchStageCollaboration(stageId: string, patch: import('./cockpit.js').StageCollaborationPatch): Promise<{ collaboration: import('./cockpit.js').SessionCollaborationState }> {
+    return this.request(`/api/v1/stages/${encodeURIComponent(stageId)}/collaboration`, { method: 'PATCH', body: JSON.stringify(patch) });
+  }
+  pauseStageCollaboration(stageId: string, paused: boolean): Promise<{ collaboration: import('./cockpit.js').SessionCollaborationState }> {
+    return this.request(`/api/v1/stages/${encodeURIComponent(stageId)}/collaboration/pause`, { method: 'POST', body: JSON.stringify({ paused }) });
+  }
+  extendStageCollaborationLimit(stageId: string, delta = 6, resumeNow = true): Promise<{ collaboration: import('./cockpit.js').SessionCollaborationState }> {
+    return this.request(`/api/v1/stages/${encodeURIComponent(stageId)}/collaboration/extend-limit`, { method: 'POST', body: JSON.stringify({ delta, resumeNow }) });
+  }
+  stageDelegations(stageId: string): Promise<{ collaboration: import('./cockpit.js').SessionCollaborationState }> {
+    return this.request(`/api/v1/stages/${encodeURIComponent(stageId)}/delegations`);
+  }
+  delegationDetail(delegationId: string): Promise<import('./cockpit.js').DelegationDetailResponse> {
+    return this.request(`/api/v1/delegations/${encodeURIComponent(delegationId)}`);
+  }
+  cancelDelegation(delegationId: string, reason?: string): Promise<{ delegation: import('./cockpit.js').DelegationRecord; collaboration: import('./cockpit.js').SessionCollaborationState }> {
+    return this.request(`/api/v1/delegations/${encodeURIComponent(delegationId)}/cancel`, { method: 'POST', body: JSON.stringify(reason ? { reason } : {}) });
+  }
+  reassignDelegation(delegationId: string, targetAgentId: string, targetModel?: string): Promise<{ delegation: import('./cockpit.js').DelegationRecord; collaboration: import('./cockpit.js').SessionCollaborationState }> {
+    return this.request(`/api/v1/delegations/${encodeURIComponent(delegationId)}/reassign`, {
+      method: 'POST',
+      body: JSON.stringify({ targetAgentId, ...(targetModel ? { targetModel } : {}) }),
+    });
+  }
+  delegationDiff(delegationId: string, file?: string): Promise<import('./cockpit.js').LocalDiffResponse> {
+    const query = file !== undefined ? `?file=${encodeURIComponent(file)}` : '';
+    return this.request(`/api/v1/delegations/${encodeURIComponent(delegationId)}/diff${query}`);
   }
   rehydrateSessionWorktree(workItemId: string): Promise<import('./cockpit.js').SessionWorktreeRehydrateResult> {
     return this.request(`/api/v1/cockpit/sessions/${encodeURIComponent(workItemId)}/worktree/rehydrate`, { method: 'POST', body: '{}' });
@@ -464,8 +507,9 @@ export class CoreClient {
   previewDeleteCockpitSession(workItemId: string): Promise<import('./cockpit.js').SessionDeletePreview> {
     return this.request(`/api/v1/cockpit/sessions/${encodeURIComponent(workItemId)}/delete-preview`);
   }
-  deleteCockpitSession(workItemId: string, removeWorktree = false): Promise<import('./cockpit.js').SessionDeleteResult> {
-    return this.request(`/api/v1/cockpit/sessions/${encodeURIComponent(workItemId)}/delete`, { method: 'POST', body: JSON.stringify({ removeWorktree }) });
+  deleteCockpitSession(workItemId: string, removeWorktree = false, options?: { stopActiveDelegations?: boolean }): Promise<import('./cockpit.js').SessionDeleteResult> {
+    const extra = options?.stopActiveDelegations ? '?stopActiveDelegations=1' : '';
+    return this.request(`/api/v1/cockpit/sessions/${encodeURIComponent(workItemId)}/delete${extra}`, { method: 'POST', body: JSON.stringify({ removeWorktree }) });
   }
   resumeSession(workItemId: string, stageId: string, attempt: number): Promise<WorkItemDetail> {
     return this.controlWorkItem(workItemId, 'resume', { stageId, attempt });

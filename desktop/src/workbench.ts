@@ -8,6 +8,9 @@
  * - 按文件扩展名映射 CodeMirror 懒加载语言标识
  */
 import type {
+  CockpitItem,
+  DelegationMode,
+  DelegationRecord,
   LocalDiffResponse,
   WorktreeFile,
   WorktreeFileReadOnlyReason,
@@ -34,6 +37,9 @@ export interface WorkbenchDiffTab {
   kind: 'diff';
   id: string;
   round?: number;
+  /** 可选：查看指定协作子任务 beforeTree..afterTree 的精确增量 Diff */
+  delegationId?: string;
+  delegationTitle?: string;
   response?: LocalDiffResponse;
   expanded: boolean;
   loading: boolean;
@@ -85,7 +91,25 @@ export interface WorkbenchFileTab {
   selectedLines?: WorkbenchLineRange | null;
 }
 
-export type WorkbenchTab = WorkbenchDiffTab | WorkbenchFileTab;
+export interface WorkbenchDelegationTab {
+  kind: 'delegation';
+  id: string;
+  delegationId: string;
+  childWorkItemId: string;
+  childStageId: string;
+  parentWorkItemId: string;
+  title: string;
+  targetAgentId: string;
+  targetEngine: string;
+  targetModel?: string;
+  mode: DelegationMode;
+  delegation?: DelegationRecord;
+  item?: CockpitItem;
+  loading: boolean;
+  error?: string;
+}
+
+export type WorkbenchTab = WorkbenchDiffTab | WorkbenchFileTab | WorkbenchDelegationTab;
 
 export interface WorkbenchState {
   open: boolean;
@@ -102,13 +126,26 @@ export function diffTabId(round?: number): string {
   return round === undefined ? 'diff:total' : `diff:round:${round}`;
 }
 
+export function delegationDiffTabId(delegationId: string): string {
+  return `diff:delegation:${delegationId}`;
+}
+
+export function delegationTabId(delegationId: string): string {
+  return `delegation:${delegationId}`;
+}
+
 export function fileTabId(path: string): string {
   return `file:${path.trim() || '.'}`;
 }
 
 export function workbenchTabLabel(tab: WorkbenchTab): string {
   if (tab.kind === 'diff') {
+    if (tab.delegationId) return tab.delegationTitle ? `改动 · ${tab.delegationTitle.slice(0, 14)}` : '子任务改动';
     return tab.round === undefined ? '改动' : `第 ${tab.round} 轮改动`;
+  }
+  if (tab.kind === 'delegation') {
+    const shortTitle = tab.title.length > 16 ? `${tab.title.slice(0, 15)}…` : tab.title;
+    return `${tab.targetAgentId} · ${shortTitle}`;
   }
   const path = tab.result?.path ?? tab.ref.path;
   if (!path || path === '.') return 'worktree';
@@ -119,7 +156,11 @@ export function workbenchTabLabel(tab: WorkbenchTab): string {
 
 export function workbenchTabTitle(tab: WorkbenchTab): string {
   if (tab.kind === 'diff') {
+    if (tab.delegationId) return `子任务「${tab.delegationTitle ?? tab.delegationId}」工作区增量改动`;
     return tab.round === undefined ? '起点至当前的改动' : `第 ${tab.round} 轮的改动`;
+  }
+  if (tab.kind === 'delegation') {
+    return `${tab.targetAgentId}（${tab.mode === 'write' ? '可写' : '只读'}）· ${tab.title}`;
   }
   return tab.result?.path ?? tab.ref.path;
 }

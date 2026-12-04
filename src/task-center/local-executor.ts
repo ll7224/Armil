@@ -1,7 +1,7 @@
 /** 本机可信仓库执行器：工作项与 PC-07 输入协议不变，传输改为独立 relay + 日志文件。 */
 import { execFile, execFileSync, spawn } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
-import { appendFileSync, closeSync, copyFileSync, existsSync, mkdirSync, openSync, readFileSync, readSync, readdirSync, realpathSync, renameSync, rmSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
+import { appendFileSync, chmodSync, closeSync, copyFileSync, existsSync, mkdirSync, openSync, readFileSync, readSync, readdirSync, realpathSync, renameSync, rmSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { createRequire } from 'node:module';
 import { dirname, isAbsolute, join, relative, resolve } from 'node:path';
@@ -18,6 +18,7 @@ import { codexBusy, codexClearGoal, codexCompact, CodexDriver, codexApprovalLine
 import { readCodexBinaryVersion, resolveCodexBinary, resolveCodexCommand } from './codex-bin.js';
 import {
   DEFAULT_AUTO_RETIRE_OUTDATED_CODEX,
+  DEFAULT_DELEGATION_LONG_RUN_REMIND_MINUTES,
   DEFAULT_GOAL_LONG_RUN_REMIND_MINUTES,
   DEFAULT_MAX_IDLE_HOT_PROCESSES,
   DEFAULT_PROCESS_IDLE_TIMEOUT_MS,
@@ -26,6 +27,11 @@ import {
   writeProcessPrefs,
   type ProcessPolicySettings,
 } from './local-processes.js';
+import {
+  isSafeYanshiCollabCommand,
+  type DelegationMode,
+  type SessionCollaborationState,
+} from './delegation.js';
 import { createCodexReplayParser, parseCodexRolloutContextUsage, parseCodexRolloutRounds, type CodexReplayParser } from './codex-session.js';
 import { buildSessionSystemEventsState, cloneSessionGoalState, CODEX_THREAD_STATUS_PROMPT, createClaudeReplayParser, goalCapabilitiesForEngine, inputAttachments, inputSkills, mergeSessionContextUsage, parseClaudeProjectContextUsage, parseClaudeProjectRounds, selectSingleRequestMetric, SESSION_STATUS_PROMPT, syncRoundInputDelivery, type IncrementalReplayParser, type SessionContextUsage, type SessionGoalState, type SessionInput, type SessionRound, type SessionRoundHandoff, type SessionState, type SessionSystemEvent, type SingleRequestMetric } from './session.js';
 import { coerceStoredPermissionMode, defaultPermissionModeForEngine, normalizePermissionMode, type AgyPermissionMode, type CockpitPermissionMode } from './permission.js';
@@ -210,6 +216,57 @@ interface LocalRecord {
   goalCleared?: boolean;
   /** Codex 在途目标控制 RPC 的 inbox 序号（在 codexState.goalSettledSeq 追平前优先展示乐观状态，避免旧状态回弹） */
   goalPendingSeq?: number;
+  /** 驾驶舱三引擎自主协作（CD-03） */
+  collaborationEnabled?: boolean;
+  collabDir?: string;
+  collabNonce?: string;
+  collabHintInjected?: boolean;
+  isDelegationChild?: boolean;
+  delegationMode?: DelegationMode;
+  delegationParentWorkItemId?: string;
+}
+
+export interface LocalDelegationHooks {
+  resolveChildWorkspace(childWorkItem: WorkItem): {
+    worktree: string;
+    sessionCwd?: string;
+    relativeSubdir?: string;
+    branch?: string;
+    base?: string;
+    isGitRepo: boolean;
+    workspaceMode: SessionWorkspaceMode;
+    mode: DelegationMode;
+  } | undefined;
+  attachParentSession(parentWorkItemId: string, parentStageId: string, attempt: number, previousNonce?: string): {
+    collabDir: string;
+    nonce: string;
+    stageId: string;
+    hintText: string;
+  };
+  onChildApprovalChanged(childStageId: string, hasPending: boolean): void;
+  onChildRateLimited(childStageId: string, detail: string): void;
+  onChildRoundSettled(childStageId: string, outcome: {
+    sessionState: 'review' | 'question' | 'waiting' | 'interrupted' | 'failed';
+    conclusion?: string;
+    error?: string;
+  }): void;
+  onParentRoundSettled(parentWorkItemId: string): void;
+  isWaitingForDelegations?(parentWorkItemId: string): boolean;
+  formatDelegationHandoffSections?(parentWorkItemId: string): Array<{ title: string; body: string }>;
+  onDispose?(): void;
+}
+
+function isSafeAgyCollabPermission(request: { tool: string; input: Record<string, unknown> }): boolean {
+  const candidates = [
+    request.input.CommandLine,
+    request.input.commandLine,
+    request.input.command,
+    request.input.cmd,
+  ];
+  for (const val of candidates) {
+    if (typeof val === 'string' && isSafeYanshiCollabCommand(val)) return true;
+  }
+  return false;
 }
 export interface LocalExecutorOptions {
   dataDir: string;
@@ -461,6 +518,7 @@ interface LocalCockpitSession {
   rotationNotice?: { fromAccount?: string; toAccount?: string; targetAccountId?: string; reason: string; hadSideEffects: boolean };
   /** 已登记、还没执行的本会话交接：这一轮结束后交给 agentId；blocked 为这一轮已结束、但 worktree 状态不允许交接（如 rebase 做到一半）的原因，处理好后自动交接 */
   pendingSwitch?: { requestId: string; agentId: string; fromAgentId?: string; note?: string; requestedAt: string; blocked?: string };
+  collaboration?: SessionCollaborationState;
   approvals: ApprovalView[];
 }
 
@@ -675,6 +733,122 @@ export class LocalStageExecutor implements StageExecutor {
   private processPrefsCache?: { version: string | undefined; value: ProcessPolicySettings; hasIdleOverride: boolean };
   private processGovernanceTimer?: ReturnType<typeof setInterval>;
   private codexConfigWatchTimer?: ReturnType<typeof setInterval>;
+  private delegationHooks?: LocalDelegationHooks;
+
+  setDelegationHooks(hooks: LocalDelegationHooks | undefined): void {
+    this.delegationHooks = hooks;
+  }
+
+  /** 确保 <dataDir>/local-bin/yanshi-collab 可执行脚本就绪，供开启协作的父会话调用 */
+  private ensureCollabBinDir(): string {
+    const binDir = join(this.options.dataDir, 'local-bin');
+    mkdirSync(binDir, { recursive: true, mode: 0o700 });
+    const target = join(binDir, 'yanshi-collab');
+    const source = fileURLToPath(new URL('../../scripts/cockpit/yanshi-collab.cjs', import.meta.url));
+    copyFileSync(source, target);
+    chmodSync(target, 0o755);
+    return binDir;
+  }
+
+  /** 采集指定工作区当前的 Git tree 快照（非 Git 目录返回 undefined） */
+  captureWorktreeTree(worktree: string): string | undefined {
+    try {
+      if (!existsSync(worktree)) return undefined;
+      const scratch = join(this.options.dataDir, 'local-control', '_collab-snap');
+      mkdirSync(scratch, { recursive: true, mode: 0o700 });
+      return snapshots.captureTree(worktree, scratch).tree;
+    } catch {
+      return undefined;
+    }
+  }
+
+  /** 计算指定工作区两棵 tree 之间的文件改动摘要 */
+  diffWorktreeTrees(worktree: string, fromRef: string, toTree: string): LocalDiffFile[] {
+    try {
+      if (!existsSync(worktree) || !fromRef || !toTree || fromRef === toTree) return [];
+      return snapshots.diffFiles(worktree, fromRef, toTree);
+    } catch {
+      return [];
+    }
+  }
+
+  /** 为协作子任务提供 beforeTree..afterTree 的精确 Diff 响应（供右侧分屏 Diff Tab 直接消费） */
+  delegationDiff(worktree: string, fromRef: string, toTree: string, selectedFile?: string): { rounds: LocalRoundDiffSummary[]; current?: LocalRoundDiff; reason?: string } {
+    if (!existsSync(worktree)) return { rounds: [], reason: '工作区目录已不存在' };
+    if (!fromRef || !toTree) return { rounds: [], reason: '该子任务没有可比对的快照' };
+    const files = this.diffWorktreeTrees(worktree, fromRef, toTree);
+    const args = selectedFile
+      ? ['-C', worktree, '--literal-pathspecs', 'diff', '--no-ext-diff', '--no-textconv', '--binary', fromRef, toTree, '--', selectedFile]
+      : ['-C', worktree, '--literal-pathspecs', 'diff', '--no-ext-diff', '--no-textconv', fromRef, toTree];
+    let patch = '';
+    let truncated = false;
+    try {
+      const raw = execFileSync('git', args, { encoding: 'utf8', maxBuffer: 4 * 1024 * 1024, stdio: ['ignore', 'pipe', 'pipe'] });
+      if (raw.length > 250_000) {
+        patch = raw.slice(0, 250_000);
+        truncated = true;
+      } else {
+        patch = raw;
+      }
+    } catch {
+      patch = '';
+    }
+    const stat = files.map(f => `${f.status} ${f.path} (+${f.additions} -${f.deletions})`).join('\n');
+    const summary: LocalRoundDiffSummary = {
+      attempt: 1,
+      round: 1,
+      base: fromRef,
+      head: toTree,
+      tree: toTree,
+      files,
+      recordedAt: new Date().toISOString(),
+    };
+    return {
+      rounds: [summary],
+      current: {
+        ...summary,
+        scope: 'round',
+        stat,
+        patch,
+        ...(truncated ? { truncated: true } : {}),
+        ...(selectedFile ? { selectedFile } : {}),
+      },
+    };
+  }
+
+  /** 判断某活跃父会话是否已在运行中且未注入协作环境（开启协作时给用户轻提示，空闲时可无缝休眠重建） */
+  hasLiveCollaborationEnv(stage: StageTask): { live: boolean; hasEnv: boolean; idle: boolean } {
+    const record = this.record(stage);
+    if (!record) return { live: false, hasEnv: false, idle: true };
+    const states = this.processStates(record, this.dir(stage));
+    const live = states.relay === 'alive' || states.cli === 'alive';
+    const view = this.session(stage);
+    const idle = view.state !== 'running' && !view.pendingInputs.length && !view.approvals.some(a => a.status === 'pending');
+    return { live, hasEnv: Boolean(record.collaborationEnabled && record.collabDir), idle };
+  }
+
+  /** 获取某工作项最新尝试记录中的工作区上下文（供 DelegationCoordinator 为子会话共享工作区） */
+  workspaceContextForWorkItem(stage: StageTask): {
+    worktree: string;
+    sessionCwd?: string;
+    relativeSubdir?: string;
+    branch?: string;
+    base?: string;
+    isGitRepo: boolean;
+    workspaceMode: SessionWorkspaceMode;
+  } | undefined {
+    const latest = this.latestAttemptRecord(stage)?.record;
+    if (!latest?.worktree) return undefined;
+    return {
+      worktree: latest.worktree,
+      ...(latest.sessionCwd ? { sessionCwd: latest.sessionCwd } : {}),
+      ...(latest.relativeSubdir ? { relativeSubdir: latest.relativeSubdir } : {}),
+      ...(latest.branch ? { branch: latest.branch } : {}),
+      ...(latest.base ? { base: latest.base } : {}),
+      isGitRepo: latest.isGitRepo !== false,
+      workspaceMode: latest.workspaceMode ?? 'local',
+    };
+  }
   private readonly sessionListeners = new Map<string, Set<() => void>>();
   /** 遍历 sessions 目录找到的 Codex rollout 路径（按线程 id），见 codexRolloutPath */
   private readonly codexRolloutCache = new Map<string, { path?: string; checkedAt: number }>();
@@ -780,6 +954,9 @@ export class LocalStageExecutor implements StageExecutor {
       clearInterval(this.codexConfigWatchTimer);
       this.codexConfigWatchTimer = undefined;
     }
+    const hooks = this.delegationHooks;
+    this.delegationHooks = undefined;
+    hooks?.onDispose?.();
   }
 
   private codexWatchEnv(): NodeJS.ProcessEnv {
@@ -824,6 +1001,7 @@ export class LocalStageExecutor implements StageExecutor {
       maxIdleHotProcesses: this.options.maxIdleHotProcesses ?? DEFAULT_MAX_IDLE_HOT_PROCESSES,
       autoRetireOutdatedCodex: this.options.autoRetireOutdatedCodex ?? DEFAULT_AUTO_RETIRE_OUTDATED_CODEX,
       goalLongRunRemindMinutes: this.options.goalLongRunRemindMinutes ?? DEFAULT_GOAL_LONG_RUN_REMIND_MINUTES,
+      delegationLongRunRemindMinutes: DEFAULT_DELEGATION_LONG_RUN_REMIND_MINUTES,
     };
   }
 
@@ -1106,21 +1284,26 @@ export class LocalStageExecutor implements StageExecutor {
   async enforceHotProcessLru(options?: { wait?: boolean }): Promise<string[]> {
     const settings = this.processSettings();
     if (settings.maxIdleHotProcesses <= 0) return [];
-    const idleCandidates: Array<{ entry: ActiveLocalRun; lastActivityAt: number }> = [];
+    const idleCandidates: Array<{ entry: ActiveLocalRun; lastActivityAt: number; isChild: boolean }> = [];
     for (const entry of [...this.activeRuns.values()]) {
       if (entry.retireRequested) continue;
       const rawRecord = readJson<LocalRecord>(join(entry.dir, 'local.json'));
       if (!rawRecord || rawRecord.acceptedAt || rawRecord.handedOffAt || rawRecord.parkedAt || rawRecord.switchedAt) continue;
+      if (!rawRecord.isDelegationChild && this.delegationHooks?.isWaitingForDelegations?.(entry.workItemId)) continue;
       if (existsSync(join(entry.dir, 'switch-request.json')) || existsSync(join(entry.dir, 'handoff-request.json'))) continue;
       const { record, blockReason } = options?.wait
         ? await this.resolveParkBlockReason(entry, entry.stage)
         : { record: rawRecord, blockReason: this.parkBlockReason(rawRecord, this.session(entry.stage), entry.dir) };
       if (!record || blockReason !== undefined) continue;
-      idleCandidates.push({ entry, lastActivityAt: entry.getLastActivityAt() });
+      idleCandidates.push({ entry, lastActivityAt: entry.getLastActivityAt(), isChild: Boolean(record.isDelegationChild) });
     }
     const excess = idleCandidates.length - settings.maxIdleHotProcesses;
     if (excess <= 0) return [];
-    idleCandidates.sort((a, b) => a.lastActivityAt - b.lastActivityAt || a.entry.startedAtMs - b.entry.startedAtMs);
+    idleCandidates.sort((a, b) =>
+      Number(b.isChild) - Number(a.isChild)
+      || a.lastActivityAt - b.lastActivityAt
+      || a.entry.startedAtMs - b.entry.startedAtMs,
+    );
     const victims = idleCandidates.slice(0, excess);
     const nowIso = new Date().toISOString();
     const evicted: string[] = [];
@@ -1291,10 +1474,10 @@ export class LocalStageExecutor implements StageExecutor {
     let elsewhereCount = 0;
     let hibernatedCount = 0;
 
-    // 1. 活跃受管本机进程（activeRuns）
+    // 1. 活跃受管本机进程（activeRuns，排除隐藏协作子会话）
     for (const entry of this.activeRuns.values()) {
       const workItem = store.getWorkItem(entry.workItemId);
-      if (!workItem) continue;
+      if (!workItem || workItem.parentWorkItemId) continue;
       seenWorkItems.add(workItem.id);
       const record = readJson<LocalRecord>(join(entry.dir, 'local.json'));
       if (!record) continue;
@@ -1919,9 +2102,28 @@ export class LocalStageExecutor implements StageExecutor {
     const codexStatusInThread = agent.engine === 'codex' && (previousSessionId ? origin?.engine === 'codex' && Boolean(origin.statusInThread) : true);
     const resumedTranscriptStep = origin?.engine === 'agy' && !switching ? this.transcriptStep({ ...origin, sessionId: previousSessionId }) : undefined;
     // 先按续接 / 交接核对仍挂载的目录，没做完的 git 操作报出具体操作；已卸载的会在 prepareForRun 里原样复水
-    if (previous && existsSync(previous.worktree)) this.assertWorktree(previous, { purpose: switching ? 'switch' : 'resume', projectWorkspaceDir: project.workspaceDir });
+    const isDelegationChild = Boolean(workItem.parentWorkItemId);
+    const childSharedWorkspace = isDelegationChild ? this.delegationHooks?.resolveChildWorkspace(workItem) : undefined;
+    const delegationMode: DelegationMode | undefined = childSharedWorkspace?.mode;
+    if (previous && !isDelegationChild && existsSync(previous.worktree)) this.assertWorktree(previous, { purpose: switching ? 'switch' : 'resume', projectWorkspaceDir: project.workspaceDir });
     const previousWorkspaceDir = previous?.controlDir ?? previousDir;
-    const preparedWorkspace = this.worktrees.prepareForRun({ workItem, project, previous, controlDir: previousWorkspaceDir });
+    const preparedWorkspace = childSharedWorkspace
+      ? {
+          worktree: childSharedWorkspace.worktree,
+          sessionCwd: childSharedWorkspace.sessionCwd,
+          relativeSubdir: childSharedWorkspace.relativeSubdir,
+          branch: childSharedWorkspace.branch,
+          base: childSharedWorkspace.base,
+          workspaceMode: childSharedWorkspace.workspaceMode,
+          isGitRepo: childSharedWorkspace.isGitRepo,
+          userBranch: undefined,
+          legacyAutoBranch: undefined,
+          worktreeState: undefined,
+          created: false,
+          rehydrated: false,
+          rehydratedRecord: undefined,
+        }
+      : this.worktrees.prepareForRun({ workItem, project, previous, controlDir: previousWorkspaceDir });
     const { worktree, sessionCwd, relativeSubdir, branch, base, workspaceMode, isGitRepo, userBranch, legacyAutoBranch, worktreeState } = preparedWorkspace;
     const execCwd = sessionCwd ?? worktree;
     const projectWorkspaceDir = existsSync(project.workspaceDir) ? realpathSync(project.workspaceDir) : project.workspaceDir;
@@ -2053,7 +2255,23 @@ export class LocalStageExecutor implements StageExecutor {
     const cliVersion = agent.engine === 'codex'
       ? codexBinaryInfo?.version
       : this.options.modelCatalog?.engineStatus(agent.engine as 'claude-code' | 'codex' | 'agy')?.version;
-    const initialGoalMode = !resuming && !switching && workItem.goalMode?.enabled ? workItem.goalMode : undefined;
+    const initialGoalMode = !resuming && !switching && !isDelegationChild && workItem.goalMode?.enabled ? workItem.goalMode : undefined;
+    const parentCollabEnabled = !isDelegationChild && Boolean(workItem.collaboration?.enabled);
+    const parentCollabAttachment = parentCollabEnabled
+      ? this.delegationHooks?.attachParentSession(workItem.id, stage.id, stage.attempts)
+      : undefined;
+    const needsResumeCollabHint = Boolean(
+      parentCollabAttachment
+      && !previous?.collabHintInjected
+      && ((agent.engine === 'codex' && Boolean(previousSessionId)) || (agent.engine === 'agy' && resuming && !switching)),
+    );
+    const wakeupInjectsCollabHint = needsResumeCollabHint && Boolean(pendingWakeup && pendingWakeup.kind === 'prompt');
+    const collabHintInjected = parentCollabAttachment
+      ? (agent.engine === 'claude-code'
+        || Boolean(previous?.collabHintInjected)
+        || !needsResumeCollabHint
+        || wakeupInjectsCollabHint)
+      : undefined;
     const initialGoalObjective = initialGoalMode ? (initialGoalMode.objective?.trim() || workItem.goal).trim() : undefined;
     const nowIso = new Date().toISOString();
     const initialRecordGoal: SessionGoalState | undefined = initialGoalMode && initialGoalObjective
@@ -2118,6 +2336,17 @@ export class LocalStageExecutor implements StageExecutor {
       ...(cliBinaryPath ? { cliBinaryPath } : {}),
       ...(cliVersion ? { cliVersion } : {}),
       ...(initialRecordGoal ? { goal: initialRecordGoal } : {}),
+      ...(parentCollabAttachment ? {
+        collaborationEnabled: true,
+        collabDir: parentCollabAttachment.collabDir,
+        collabNonce: parentCollabAttachment.nonce,
+        ...(collabHintInjected ? { collabHintInjected: true } : {}),
+      } : {}),
+      ...(isDelegationChild ? {
+        isDelegationChild: true,
+        ...(delegationMode ? { delegationMode } : {}),
+        ...(workItem.parentWorkItemId ? { delegationParentWorkItemId: workItem.parentWorkItemId } : {}),
+      } : {}),
     };
     writeJson(join(dir, 'local.json'), record);
     let stdout: number | undefined;
@@ -2133,7 +2362,10 @@ export class LocalStageExecutor implements StageExecutor {
         : {};
       const shown = { ...(delivered.length ? { attachments: delivered.map(publicAttachment) } : {}), ...shownSkills };
       const switchStage = switching ? { ...stage, resumedFrom: effectiveResumedFrom } : stage;
-      const basePrompt = `${withAttachmentNote(switching ? await this.switchBriefing(switchStage, workItem, switchRequest!, native?.attempt, previous!) : stagePrompt(workItem, stage, agent, execution.approvals, execution.briefing), delivered)}${codexStatusInThread ? '' : `\n\n${SESSION_STATUS_PROMPT}`}`;
+      const agyCollabPrefix = agent.engine === 'agy' && parentCollabAttachment && !resuming && !switching
+        ? `${parentCollabAttachment.hintText}\n\n`
+        : '';
+      const basePrompt = `${agyCollabPrefix}${withAttachmentNote(switching ? await this.switchBriefing(switchStage, workItem, switchRequest!, native?.attempt, previous!) : stagePrompt(workItem, stage, agent, execution.approvals, execution.briefing), delivered)}${codexStatusInThread ? '' : `\n\n${SESSION_STATUS_PROMPT}`}`;
       // Claude Code / agy 新建目标会话必须以行首 `/goal <目标>` 启动且不拼接破坏停止钩子的状态行后缀
       const goalWirePrompt = initialGoalMode && initialGoalObjective
         ? withAttachmentNote(`/goal ${initialGoalObjective}`, delivered)
@@ -2175,7 +2407,10 @@ export class LocalStageExecutor implements StageExecutor {
             saveCodexPrompt(dir, basePrompt, promptLabel, delivered, initialSkills);
           }
         } else if (resuming && !switching && pendingWakeup && pendingWakeup.kind === 'prompt') {
-          saveCodexPrompt(dir, pendingWakeup.promptText, pendingWakeup.label, pendingWakeup.attachments ?? [], pendingWakeup.codexSkills ?? [], pendingWakeup.actor);
+          const codexWakePromptText = wakeupInjectsCollabHint && parentCollabAttachment
+            ? `${parentCollabAttachment.hintText}\n\n${pendingWakeup.promptText}`
+            : pendingWakeup.promptText;
+          saveCodexPrompt(dir, codexWakePromptText, pendingWakeup.label, pendingWakeup.attachments ?? [], pendingWakeup.codexSkills ?? [], pendingWakeup.actor);
         } else if (resuming && !switching && pendingWakeup && pendingWakeup.kind === 'goal' && pendingWakeup.goalAction) {
           saveCodexPrompt(dir, pendingWakeup.promptText, pendingWakeup.label, [], [], pendingWakeup.actor, undefined, pendingWakeup.goalAction);
         } else if (resuming && !switching && pendingWakeup && pendingWakeup.kind === 'command'
@@ -2190,10 +2425,16 @@ export class LocalStageExecutor implements StageExecutor {
             { name: pendingWakeup.commandName, ...(pendingWakeup.commandArgs ? { args: pendingWakeup.commandArgs } : {}) },
           );
         }
-        const codexStart = codexTurnSettings(permissionMode);
+        const codexStart = codexTurnSettings(permissionMode, {
+          readonly: delegationMode === 'readonly',
+          extraWritableRoots: parentCollabAttachment ? [parentCollabAttachment.collabDir] : undefined,
+        });
+        const codexDevInstructions = codexStatusInThread
+          ? (parentCollabAttachment ? `${CODEX_THREAD_STATUS_PROMPT}\n\n${parentCollabAttachment.hintText}` : CODEX_THREAD_STATUS_PROMPT)
+          : parentCollabAttachment?.hintText;
         codexHandshake(inbox, { cwd: execCwd, sandbox: codexStart.sandbox, approvalPolicy: codexStart.approvalPolicy,
           ...(requestedModel !== 'default' ? { model: requestedModel } : {}),
-          ...(previousSessionId ? { resume: previousSessionId } : codexStatusInThread ? { developerInstructions: CODEX_THREAD_STATUS_PROMPT } : {}) });
+          ...(previousSessionId ? { resume: previousSessionId } : codexDevInstructions ? { developerInstructions: codexDevInstructions } : {}) });
       }
       const agyDriver = agent.engine === 'agy' ? new AgyDriver(inbox, dir, { cwd: execCwd, permissionMode: permissionMode as AgyPermissionMode,
         ...(requestedModel !== 'default' ? { requestedModel } : {}),
@@ -2210,7 +2451,9 @@ export class LocalStageExecutor implements StageExecutor {
           ...(delivered.length ? { wakeupPromptAttachments: delivered } : {}),
         } : {}),
         ...(resuming && pendingWakeup ? {
-          wakeupPromptText: pendingWakeup.promptText,
+          wakeupPromptText: wakeupInjectsCollabHint && parentCollabAttachment
+            ? `${parentCollabAttachment.hintText}\n\n${pendingWakeup.promptText}`
+            : pendingWakeup.promptText,
           wakeupPromptLabel: pendingWakeup.label,
           wakeupPromptActor: pendingWakeup.actor,
           wakeupPromptKind: pendingWakeup.kind === 'command' ? 'command' : 'prompt',
@@ -2230,22 +2473,48 @@ export class LocalStageExecutor implements StageExecutor {
       mkdirSync(dirname(logPath), { recursive: true, mode: 0o700 });
       stdout = openSync(logPath, 'a', 0o600);
       stderr = openSync(join(dirname(logPath), `attempt-${stage.attempts}.stderr.log`), 'a', 0o600);
-      const env = { ...accountMergedEnv, ...(isolatedAgyEnv ?? {}) };
+      const env: NodeJS.ProcessEnv = { ...accountMergedEnv, ...(isolatedAgyEnv ?? {}) };
       delete env.CLAUDECODE; delete env.CLAUDE_CODE_ENTRYPOINT;
+      // 机械级深度=1 守卫：子会话清除所有 YANSHI_COLLAB_* 环境变量并剥离 local-bin；仅开启协作的父会话注入轻 CLI 与 File-Box 凭据
+      delete env.YANSHI_COLLAB_DIR;
+      delete env.YANSHI_COLLAB_NONCE;
+      delete env.YANSHI_COLLAB_STAGE_ID;
+      delete env.YANSHI_COLLAB_TIMEOUT_MS;
+      const localCollabBin = join(this.options.dataDir, 'local-bin');
+      const basePathEntries = (env.PATH ?? process.env.PATH ?? '')
+        .split(':')
+        .filter(entry => entry && entry !== localCollabBin);
+      if (parentCollabAttachment) {
+        const collabBinDir = this.ensureCollabBinDir();
+        env.PATH = [collabBinDir, ...basePathEntries].join(':');
+        env.YANSHI_COLLAB_DIR = parentCollabAttachment.collabDir;
+        env.YANSHI_COLLAB_NONCE = parentCollabAttachment.nonce;
+        env.YANSHI_COLLAB_STAGE_ID = parentCollabAttachment.stageId;
+      } else {
+        env.PATH = basePathEntries.join(':');
+      }
       if (agent.engine === 'agy') {
         env.AGENT_OS_GEMINI_MODEL = requestedModel !== 'default' ? requestedModel : agent.model;
         env.AGENT_OS_GEMINI_SMALL_MODEL = agent.smallModel ?? (requestedModel !== 'default' ? requestedModel : agent.model);
       }
       const claudeDisabledSkills = agent.engine === 'claude-code' ? (this.options.skillCatalog?.claudeDisabledSkills() ?? []) : [];
+      const claudeDisallowed = [
+        ...claudeDisabledSkills.map(name => `Skill(${name})`),
+        ...(delegationMode === 'readonly' ? ['Edit', 'Write', 'NotebookEdit'] : []),
+      ];
+      const claudeSystemPrompt = parentCollabAttachment
+        ? `${SESSION_STATUS_PROMPT}\n\n${parentCollabAttachment.hintText}`
+        : SESSION_STATUS_PROMPT;
       const cliCommand = agent.engine === 'claude-code'
         ? [...command, '-p', '--input-format', 'stream-json', '--output-format', 'stream-json', '--verbose', '--replay-user-messages',
           '--allow-dangerously-skip-permissions', '--permission-mode', permissionMode, '--permission-prompt-tool', 'stdio',
           ...(previousSessionId ? ['--resume', record.sessionId!] : ['--session-id', record.sessionId!]),
           // 放开这个工作项的附件目录：读附件不用每次审批（Codex 的 workspace-write 本来就能读工作区外的文件）
           '--add-dir', this.attachments.workItemDir(workItem.id),
-          ...(claudeDisabledSkills.length ? ['--disallowedTools', claudeDisabledSkills.map(name => `Skill(${name})`).join(',')] : []),
+          ...(claudeDisallowed.length ? ['--disallowedTools', claudeDisallowed.join(',')] : []),
+          ...(parentCollabAttachment ? ['--allowedTools', 'Bash(yanshi-collab *)'] : []),
           ...(requestedModel === 'default' ? [] : ['--model', requestedModel]),
-          ...(requestedEffort === 'default' ? [] : ['--effort', requestedEffort]), '--append-system-prompt', SESSION_STATUS_PROMPT]
+          ...(requestedEffort === 'default' ? [] : ['--effort', requestedEffort]), '--append-system-prompt', claudeSystemPrompt]
         : agent.engine === 'codex' ? [...command, ...(requestedModel === 'default' ? [] : ['-c', `model=${JSON.stringify(requestedModel)}`])] : command;
       writeJson(join(dir, 'relay-command.json'), { command: cliCommand });
       const relayProcess = spawn(process.execPath, [relay, dir, '--local'],
@@ -2460,6 +2729,10 @@ export class LocalStageExecutor implements StageExecutor {
     const { stage, signal } = execution;
     const inbox = this.inbox(stage);
     const record = this.record(stage)!;
+    // 核心重启后经 reattach() 接回时，若原尝试已开启协作则用持久化 nonce 自动重新挂载 File-Box 监听
+    if (record.collaborationEnabled && !record.isDelegationChild && record.collabNonce) {
+      this.delegationHooks?.attachParentSession(stage.workItemId, stage.id, stage.attempts, record.collabNonce);
+    }
     const logPath = stageLogPath(this.options.dataDir, stage.id, stage.attempts);
     const decoder = new StringDecoder('utf8');
     let offset = 0;
@@ -2540,8 +2813,20 @@ export class LocalStageExecutor implements StageExecutor {
       ...(record.sessionId ? { resumeSessionId: record.sessionId } : {}),
     }) : undefined;
     const codexDriver = record.engine === 'codex' ? new CodexDriver(inbox, this.dir(stage), {
-      approvalPolicy: () => codexTurnSettings(coerceStoredPermissionMode(this.record(stage)?.permissionMode)).approvalPolicy,
-      sandboxPolicy: () => codexTurnSettings(coerceStoredPermissionMode(this.record(stage)?.permissionMode)).sandboxPolicy,
+      approvalPolicy: () => {
+        const r = this.record(stage);
+        return codexTurnSettings(coerceStoredPermissionMode(r?.permissionMode), {
+          readonly: r?.delegationMode === 'readonly',
+          extraWritableRoots: r?.collabDir ? [r.collabDir] : undefined,
+        }).approvalPolicy;
+      },
+      sandboxPolicy: () => {
+        const r = this.record(stage);
+        return codexTurnSettings(coerceStoredPermissionMode(r?.permissionMode), {
+          readonly: r?.delegationMode === 'readonly',
+          extraWritableRoots: r?.collabDir ? [r.collabDir] : undefined,
+        }).sandboxPolicy;
+      },
       model: () => this.record(stage)?.requestedModel,
       effort: () => this.record(stage)?.requestedEffort,
       onSkillsChanged: () => { void this.options.skillCatalog?.refresh(['codex'], record.worktree).catch(() => {}); },
@@ -2586,7 +2871,12 @@ export class LocalStageExecutor implements StageExecutor {
         excludeAccountIds: [record.accountId],
         modelHint: record.requestedModel !== 'default' ? record.requestedModel : undefined,
       });
-      if (nextPick.kind !== 'picked') return;
+      if (nextPick.kind !== 'picked') {
+        if (record.isDelegationChild) {
+          this.delegationHooks?.onChildRateLimited(stage.id, outcome.summary ?? errText);
+        }
+        return;
+      }
       const view = this.session(stage);
       const lastRound = view.rounds.at(-1);
       const safeInput = this.safeRotationInput(stage, lastRound);
@@ -2638,19 +2928,30 @@ export class LocalStageExecutor implements StageExecutor {
             || inbox.entries().some(entry => (entry.kind === 'approval' || entry.kind === 'approval_auto') && entry.requestId === request.id);
           // 核心重启后从日志开头重放：已登记或已回答（含全量放开时的自动允许）的请求一律跳过，
           // 否则自动允许过的请求会被重新登记成待审批卡片，Codex 不支持的回调还会因重复回答抛错
-          if (!alreadyHandled && !unsupportedCodex && !asksUser && activeMode === 'bypassPermissions' && !inbox.closed()) {
+          const isAgyAutoCollab = record.engine === 'agy'
+            && Boolean(record.collaborationEnabled)
+            && !record.isDelegationChild
+            && !asksUser
+            && isSafeAgyCollabPermission(request);
+          if (!alreadyHandled && !unsupportedCodex && !asksUser && (activeMode === 'bypassPermissions' || isAgyAutoCollab) && !inbox.closed()) {
             const responder = record.engine === 'agy' ? agyApprovalLine : record.engine === 'codex' ? codexApprovalLine : claudeApprovalLine;
             inbox.send(responder(request, true, ''), {
-              actor: 'core', kind: 'approval_auto', requestId: request.id, allow: true, text: '全量放开自动允许',
+              actor: 'core', kind: 'approval_auto', requestId: request.id, allow: true, text: isAgyAutoCollab ? '协作命令自动允许' : '全量放开自动允许',
             });
           } else if (!alreadyHandled) {
             inbox.recordRequest(request);
             if (unsupportedCodex) inbox.answer(request.id, false, 'core', '驾驶舱暂不支持此 Codex 回调', codexApprovalLine);
+            else if (record.isDelegationChild) this.delegationHooks?.onChildApprovalChanged(stage.id, true);
           }
         }
         // Codex 撤回请求或这一轮结束（含被打断）：还没回答的审批 / 提问随之作废，卡片消失，不再挡住验收与休眠
         const endedRequests = record.engine === 'codex' ? codexEndedRequests(line) : undefined;
-        if (endedRequests && inbox.cancelRequests(endedRequests, endedRequests.reason)) this.sessionCache.delete(stage.id);
+        if (endedRequests && inbox.cancelRequests(endedRequests, endedRequests.reason)) {
+          this.sessionCache.delete(stage.id);
+          if (record.isDelegationChild) {
+            this.delegationHooks?.onChildApprovalChanged(stage.id, inbox.approvals().some(a => a.status === 'pending'));
+          }
+        }
         agyDriver?.line(line);
         codexDriver?.line(line);
         if (record.engine === 'claude-code') {
@@ -2920,6 +3221,24 @@ export class LocalStageExecutor implements StageExecutor {
       this.notifySessionChange(stage.id);
       if (turnSettledInBatch) {
         void this.enforceHotProcessLru().catch(() => {});
+        notifyDelegationTurnSettled();
+      }
+    };
+    const notifyDelegationTurnSettled = () => {
+      if (record.isDelegationChild) {
+        const settledView = this.session(stage);
+        const lastRound = settledView.rounds.at(-1);
+        const state = lastRound?.state ?? settledView.state;
+        const sessionState = state === 'review' ? 'review'
+          : state === 'question' ? 'question'
+            : state === 'interrupted' ? 'interrupted'
+              : 'waiting';
+        this.delegationHooks?.onChildRoundSettled(stage.id, {
+          sessionState,
+          conclusion: lastRound?.conclusion,
+        });
+      } else if (record.collaborationEnabled) {
+        this.delegationHooks?.onParentRoundSettled(stage.workItemId);
       }
     };
     try {
@@ -3089,6 +3408,7 @@ export class LocalStageExecutor implements StageExecutor {
                   });
                   this.sessionCache.delete(stage.id);
                   lastActivityAt = Date.now();
+                  notifyDelegationTurnSettled();
                 }
               }
             }
@@ -3129,6 +3449,12 @@ export class LocalStageExecutor implements StageExecutor {
           }
           if (record.engine === 'claude-code' || record.engine === 'codex' || record.engine === 'agy') {
             this.options.modelCatalog?.recordRuntimeAlert(record.engine, exitReason);
+          }
+          if (record.isDelegationChild) {
+            this.delegationHooks?.onChildRoundSettled(stage.id, {
+              sessionState: 'failed',
+              error: exitReason,
+            });
           }
           return { output: view.rounds.at(-1)?.conclusion ?? '', needsAttention: exitReason };
         }
@@ -4758,6 +5084,7 @@ export class LocalStageExecutor implements StageExecutor {
       extraSections: [
         ...(options?.sourceAgent?.prompt?.trim() ? [{ title: '源角色设定', body: options.sourceAgent.prompt.trim() }] : []),
         ...this.formatGoalHandoffSections(view.goal),
+        ...(this.delegationHooks?.formatDelegationHandoffSections?.(item.id) ?? []),
       ],
       rounds: view.rounds, pendingInputs: view.pendingInputs,
       speaker: () => sourceRole,
@@ -4939,7 +5266,10 @@ export class LocalStageExecutor implements StageExecutor {
         `本轮要求：${request.note?.trim() || defaultInstruction}`,
       ],
       goal: item.goal,
-      extraSections: this.formatGoalHandoffSections(view.goal),
+      extraSections: [
+        ...this.formatGoalHandoffSections(view.goal),
+        ...(this.delegationHooks?.formatDelegationHandoffSections?.(item.id) ?? []),
+      ],
       rounds, pendingInputs: view.pendingInputs,
       speaker: round => round.agent?.id ?? from,
       handedOffIds: new Set(attachments.map(att => att.id)),
@@ -5503,16 +5833,27 @@ export class LocalStageExecutor implements StageExecutor {
    */
   async sendInput(stage: StageTask, text: string, actor: string, attachments: AttachmentMeta[] = [], skills: SkillRef[] = []): Promise<number> {
     if (!(await this.liveState(stage)).available) throw new Error('本机会话当前不能接收输入');
-    const record = this.record(stage);
+    let record = this.record(stage);
     const delivered = this.attachments.deliver(stage.workItemId, attachments);
-    const body = withAttachmentNote(text, delivered);
+    let body = withAttachmentNote(text, delivered);
+    if (record?.collaborationEnabled && !record.isDelegationChild && !record.collabHintInjected) {
+      const attached = this.delegationHooks?.attachParentSession(stage.workItemId, stage.id, stage.attempts, record.collabNonce);
+      if (attached?.hintText) {
+        body = `${attached.hintText}\n\n${body}`;
+      }
+      record = { ...record, collabHintInjected: true };
+      writeJson(join(this.dir(stage), 'local.json'), record);
+    }
     const publicSkills = skills.length
       ? { skills: skills.map(s => ({ name: s.name, ...(s.displayName ? { displayName: s.displayName } : {}), ...(s.scope ? { scope: s.scope } : {}) })) }
       : {};
     const shown = { ...(delivered.length ? { attachments: delivered.map(publicAttachment) } : {}), ...publicSkills };
     let seq: number;
     if (record?.engine === 'codex') {
-      const codexTurn = codexTurnSettings(coerceStoredPermissionMode(record.permissionMode));
+      const codexTurn = codexTurnSettings(coerceStoredPermissionMode(record.permissionMode), {
+        readonly: record.delegationMode === 'readonly',
+        extraWritableRoots: record.collabDir ? [record.collabDir] : undefined,
+      });
       seq = codexSendText(this.inbox(stage), this.dir(stage), record.statusInThread ? body : `${body}\n\n${SESSION_STATUS_PROMPT}`, actor, codexTurn.approvalPolicy, text, codexTurn.sandboxPolicy, record.requestedModel, delivered, record.requestedEffort, skills);
     } else if (record?.engine === 'agy') {
       if (!record.sessionId) throw new Error('agy ACP 会话尚未建立');
@@ -6176,6 +6517,9 @@ export class LocalStageExecutor implements StageExecutor {
     const responder = engine === 'agy' ? agyApprovalLine : engine === 'codex' ? codexApprovalLine : undefined;
     const seq = inbox.answer(requestId, allow, actor, message?.trim() || (questions.length ? '管理员跳过了这次提问' : '管理员拒绝了这次工具调用'), responder,
       checked);
+    if (this.record(stage)?.isDelegationChild) {
+      this.delegationHooks?.onChildApprovalChanged(stage.id, inbox.approvals().some(a => a.status === 'pending'));
+    }
     this.notifySessionChange(stage.id);
     return { seq, request: this.approvals(inbox).find(request => request.id === requestId)! };
   }
@@ -6231,6 +6575,9 @@ export class LocalStageExecutor implements StageExecutor {
     reason: WorktreeUnloadReason,
     options?: { strictExternal?: boolean },
   ): Promise<UnloadWorktreeResult> {
+    if (workItem.parentWorkItemId) {
+      return { unloaded: false, skippedReason: '协作子会话共享父工作区，不独立卸载', snapshotSaved: false, branchRemoved: false, nextRecord: { worktree: '' } };
+    }
     if (stage.attempts <= 0) {
       return { unloaded: false, skippedReason: '会话工作区尚未创建', snapshotSaved: false, branchRemoved: false, nextRecord: { worktree: '' } };
     }
@@ -6422,7 +6769,7 @@ export class LocalStageExecutor implements StageExecutor {
       activityAtMs: number;
     }> = [];
     for (const workItem of store.listWorkItems()) {
-      if (workItem.template !== 'session') continue;
+      if (workItem.template !== 'session' || workItem.parentWorkItemId) continue;
       const project = projectsById.get(workItem.projectId);
       if (!project?.workspaceDir) continue;
       const stage = store.listStageTasks(workItem.id)[0];
@@ -6451,13 +6798,16 @@ export class LocalStageExecutor implements StageExecutor {
     const record = stage && stage.attempts > 0 ? this.record(stage) : undefined;
     const processes = record ? this.processStates(record, record.controlDir) : { relay: 'dead' as ProcessState, cli: 'dead' as ProcessState };
     const liveProcess = Boolean(
-      stage && (
-        stage.status === 'claimed'
-        || stage.status === 'ready'
-        || processes.relay === 'alive'
-        || processes.cli === 'alive'
-        || processes.cli === 'starting'
-        || (stage.attempts > 0 && this.inbox(stage).approvals().some(a => a.status === 'pending'))
+      this.delegationHooks?.isWaitingForDelegations?.(workItem.id)
+      || (
+        stage && (
+          stage.status === 'claimed'
+          || stage.status === 'ready'
+          || processes.relay === 'alive'
+          || processes.cli === 'alive'
+          || processes.cli === 'starting'
+          || (stage.attempts > 0 && this.inbox(stage).approvals().some(a => a.status === 'pending'))
+        )
       ),
     );
     const externalProcess = Boolean(record?.handedOffAt || this.hasExternalProcess(record, processes));
@@ -6474,7 +6824,7 @@ export class LocalStageExecutor implements StageExecutor {
   private collectInventorySessionHints(store: TaskStore): WorktreeInventorySessionHint[] {
     const hints: WorktreeInventorySessionHint[] = [];
     for (const workItem of store.listWorkItems()) {
-      if (workItem.template !== 'session') continue;
+      if (workItem.template !== 'session' || workItem.parentWorkItemId) continue;
       hints.push(this.buildInventorySessionHint(store, workItem));
     }
     return hints;
@@ -6637,7 +6987,9 @@ export class LocalStageExecutor implements StageExecutor {
   }
 
   private isWorktreeLruExempt(workItem: WorkItem, stage: StageTask, record: LocalRecord): boolean {
+    if (workItem.parentWorkItemId) return true;
     if (workItem.worktreePinned) return true;
+    if (this.delegationHooks?.isWaitingForDelegations?.(workItem.id)) return true;
     if (stage.status === 'claimed' || stage.status === 'ready') return true;
     const processes = this.processStates(record, record.controlDir);
     if (processes.relay === 'alive' || processes.cli === 'alive' || processes.cli === 'starting') return true;
@@ -6965,7 +7317,7 @@ export class LocalStageExecutor implements StageExecutor {
     const chain = stage.attempts > 0 ? this.sessionChain(stage) : [];
     const latest = chain.at(-1)?.record;
     const effectiveMode = this.worktrees.resolveEffectiveMode(workItem, latest);
-    const shouldRemoveWorktree = options.removeWorktree && effectiveMode === 'worktree';
+    const shouldRemoveWorktree = options.removeWorktree && !workItem.parentWorkItemId && !latest?.isDelegationChild && effectiveMode === 'worktree';
     const latestProcesses = latest ? this.processStates(latest, latest.controlDir) : { relay: 'dead' as ProcessState, cli: 'dead' as ProcessState };
     if (shouldRemoveWorktree && this.hasExternalProcess(latest, latestProcesses)) {
       throw new Error('检测到外部终端仍在运行该会话进程，请先关闭终端后再清理 worktree');
@@ -7090,7 +7442,7 @@ export class LocalStageExecutor implements StageExecutor {
     cleanupOrphanAgyProbeHomes(this.options.dataDir, activeAgyProbeHomeNames());
     const root = join(this.options.dataDir, 'control');
     if (!existsSync(root)) return 0;
-    const active = new Set(store.listWorkItems().flatMap(item => item.template === 'session'
+    const active = new Set(store.listWorkItems({ includeChildren: true }).flatMap(item => item.template === 'session'
       ? store.listStageTasks(item.id).filter(stage => stage.status === 'claimed').map(stage => `${stage.id}-a${stage.attempts}`) : []));
     let cleaned = 0;
     for (const name of readdirSync(root)) {

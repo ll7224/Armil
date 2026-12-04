@@ -1470,6 +1470,92 @@ export const MIGRATIONS: ReadonlyArray<{ version: number; sql: string }> = [
   },
   { version: 59, sql: `ALTER TABLE local_accounts ADD COLUMN credential_slot TEXT;` },
   { version: 60, sql: `ALTER TABLE work_items ADD COLUMN goal_mode_json TEXT;` },
+  // v61：驾驶舱三引擎自主协作与主从子会话编排（CD-01）
+  {
+    version: 61,
+    sql: `
+      ALTER TABLE work_items ADD COLUMN collaboration_json TEXT;
+      ALTER TABLE work_items ADD COLUMN parent_work_item_id TEXT REFERENCES work_items(id) ON DELETE CASCADE;
+      CREATE INDEX idx_work_items_parent ON work_items(parent_work_item_id) WHERE parent_work_item_id IS NOT NULL;
+
+      CREATE TABLE session_delegations (
+        id TEXT PRIMARY KEY,
+        parent_work_item_id TEXT NOT NULL REFERENCES work_items(id) ON DELETE CASCADE,
+        parent_stage_id TEXT NOT NULL,
+        parent_attempt INTEGER NOT NULL,
+        parent_round_number INTEGER NOT NULL,
+        chain_id TEXT NOT NULL,
+        chain_seq INTEGER NOT NULL,
+        depth INTEGER NOT NULL DEFAULT 1,
+        child_work_item_id TEXT NOT NULL REFERENCES work_items(id) ON DELETE CASCADE,
+        child_stage_id TEXT NOT NULL,
+        target_agent_id TEXT NOT NULL,
+        target_engine TEXT NOT NULL,
+        target_model TEXT,
+        effective_permission_mode TEXT NOT NULL,
+        mode TEXT NOT NULL CHECK (mode IN ('readonly', 'write')),
+        title TEXT NOT NULL,
+        instruction TEXT NOT NULL,
+        focus_files_json TEXT,
+        include_parent_context INTEGER NOT NULL DEFAULT 0,
+        continued_from_run INTEGER NOT NULL DEFAULT 0,
+        status TEXT NOT NULL CHECK (status IN ('queued', 'running', 'waiting_approval', 'rate_limited', 'completed', 'needs_clarification', 'failed', 'cancelled')),
+        delivered_to_parent INTEGER NOT NULL DEFAULT 0,
+        delivered_at TEXT,
+        before_tree TEXT,
+        after_tree TEXT,
+        changed_files_count INTEGER NOT NULL DEFAULT 0,
+        readonly_breach_json TEXT,
+        conclusion TEXT,
+        error TEXT,
+        consecutive_failures INTEGER NOT NULL DEFAULT 0,
+        client_request_id TEXT NOT NULL,
+        created_at TEXT NOT NULL,
+        started_at TEXT,
+        finished_at TEXT,
+        long_run_reminded_at TEXT,
+        UNIQUE(parent_stage_id, client_request_id)
+      );
+      CREATE INDEX idx_session_delegations_parent ON session_delegations(parent_work_item_id, created_at);
+      CREATE INDEX idx_session_delegations_child ON session_delegations(child_work_item_id);
+      CREATE INDEX idx_session_delegations_active ON session_delegations(status)
+        WHERE status IN ('queued', 'running', 'waiting_approval', 'rate_limited');
+
+      CREATE TABLE session_collaboration_chains (
+        chain_id TEXT PRIMARY KEY,
+        parent_work_item_id TEXT NOT NULL REFERENCES work_items(id) ON DELETE CASCADE,
+        used_count INTEGER NOT NULL DEFAULT 0,
+        max_limit INTEGER NOT NULL DEFAULT 6,
+        auto_resume_paused INTEGER NOT NULL DEFAULT 0,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      );
+      CREATE INDEX idx_session_collab_chains_parent ON session_collaboration_chains(parent_work_item_id, created_at);
+
+      CREATE TABLE interventions_v61 (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        source_key TEXT NOT NULL UNIQUE,
+        project_id TEXT NOT NULL,
+        work_item_id TEXT NOT NULL REFERENCES work_items(id),
+        stage_id TEXT REFERENCES stage_tasks(id),
+        attempt INTEGER,
+        agent_id TEXT,
+        category TEXT NOT NULL CHECK (category IN ('called', 'proactive', 'acceptance', 'handoff', 'escape', 'auto_delegation')),
+        subtype TEXT NOT NULL,
+        permission_mode TEXT CHECK (permission_mode IS NULL OR permission_mode IN ('default', 'auto', 'bypassPermissions', 'dontAsk', 'accept-edits', 'plan', 'on-request', 'never', 'untrusted')),
+        actor TEXT NOT NULL,
+        reason TEXT,
+        created_at TEXT NOT NULL,
+        supersedes_id INTEGER REFERENCES interventions_v61(id)
+      );
+      INSERT INTO interventions_v61 SELECT id, source_key, project_id, work_item_id, stage_id, attempt, agent_id, category, subtype, permission_mode, actor, reason, created_at, supersedes_id FROM interventions;
+      DROP TABLE interventions;
+      ALTER TABLE interventions_v61 RENAME TO interventions;
+      CREATE INDEX interventions_project_time ON interventions(project_id, created_at);
+      CREATE INDEX interventions_work_item ON interventions(work_item_id, created_at);
+      CREATE INDEX interventions_supersedes ON interventions(supersedes_id);
+    `,
+  },
 ];
 
 /** 当前代码期望的结构版本 */

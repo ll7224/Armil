@@ -35,6 +35,23 @@ export interface WorkItemGoalMode {
   tokenBudget?: number | null;
 }
 
+export interface SessionCollaborationPolicyInput {
+  enabled: boolean;
+  allowedAgentIds?: string[];
+  maxDelegationsPerChain?: number;
+  maxParallelReadonly?: number;
+  longRunRemindMinutes?: number;
+}
+
+export interface SessionCollaborationPolicy {
+  enabled: boolean;
+  allowedAgentIds?: string[];
+  maxDelegationsPerChain: number;
+  maxParallelReadonly: number;
+  maxDepth: 1;
+  longRunRemindMinutes: number;
+}
+
 export interface WorkItem {
   accountId?: string;
   accountPinned?: boolean;
@@ -66,6 +83,8 @@ export interface WorkItem {
   workspaceBaseRef?: string;
   worktreePinned?: boolean;
   goalMode?: WorkItemGoalMode;
+  collaboration?: SessionCollaborationPolicy;
+  parentWorkItemId?: string;
   sessionSource?: { requestId: string; workItemId: string; stageId: string; attempt: number; round: number; controlVersion: number; agentId?: string; tree: string; commit: string; instruction: string };
   /** 「来源已更新」：开工后来源 Issue 有变化的时间 */
   sourceUpdatedAt?: string;
@@ -496,6 +515,8 @@ export interface NewWorkItem {
   workspaceBaseRef?: string;
   /** 新建本机驾驶舱会话时是否直接以引擎原生目标模式启动 */
   goalMode?: WorkItemGoalMode;
+  /** 新建本机驾驶舱会话时的自主协作配置 */
+  collaboration?: SessionCollaborationPolicyInput;
 }
 
 /** 发布任务时按阶段能力可选的执行 Agent；reason 为当前不可用原因 */
