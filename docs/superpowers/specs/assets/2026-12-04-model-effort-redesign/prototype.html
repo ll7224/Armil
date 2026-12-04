@@ -1,0 +1,1484 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>偃师 · 模型与推理强度选择器改版方案原型（A / B / C）</title>
+<style>
+@font-face { font-family: "Geist"; font-weight: 400; font-style: normal; src: url("../../../../../desktop/src/fonts/geist-400.woff2") format("woff2"); }
+@font-face { font-family: "Geist"; font-weight: 500; font-style: normal; src: url("../../../../../desktop/src/fonts/geist-500.woff2") format("woff2"); }
+@font-face { font-family: "Geist"; font-weight: 600; font-style: normal; src: url("../../../../../desktop/src/fonts/geist-600.woff2") format("woff2"); }
+@font-face { font-family: "Geist"; font-weight: 700; font-style: normal; src: url("../../../../../desktop/src/fonts/geist-700.woff2") format("woff2"); }
+@font-face { font-family: "Geist Mono"; font-weight: 400; font-style: normal; src: url("../../../../../desktop/src/fonts/geist-mono-400.woff2") format("woff2"); }
+@font-face { font-family: "Geist Mono"; font-weight: 500; font-style: normal; src: url("../../../../../desktop/src/fonts/geist-mono-500.woff2") format("woff2"); }
+
+:root {
+  --ui: "Geist", -apple-system, BlinkMacSystemFont, "PingFang SC", "Hiragino Sans GB", sans-serif;
+  --mono: "Geist Mono", "SF Mono", ui-monospace, Menlo, monospace;
+  --ease: cubic-bezier(0.16, 1, 0.3, 1);
+  --bg-stage: #0d0d0e;
+  --canvas: #111112;
+  --composer: #1c1c1e;
+  --surface: #1c1c1e;
+  --surface-hover: #262629;
+  --border: #2c2c2e;
+  --border-strong: #3c3c40;
+  --text-primary: #f5f5f7;
+  --text-secondary: #a1a1a6;
+  --text-muted: #9a9aa0;
+  --text-inverse: #111112;
+  --accent: #6eb2ff;
+  --accent-soft: rgba(110, 178, 255, 0.12);
+  --accent-border: rgba(110, 178, 255, 0.38);
+  --on-accent: #111112;
+  --popover-shadow: 0 12px 32px rgba(0, 0, 0, 0.48);
+  --composer-shadow: 0 2px 12px rgba(0, 0, 0, 0.28);
+  --seg-active-bg: #2a2a2e;
+  --seg-active-shadow: 0 1px 2px rgba(0, 0, 0, 0.36);
+}
+
+* { box-sizing: border-box; margin: 0; padding: 0; }
+html, body {
+  font-family: var(--ui);
+  background: #0a0a0b;
+  color: #f5f5f7;
+  -webkit-font-smoothing: antialiased;
+  font-feature-settings: "tnum" 1;
+}
+body.is-shot {
+  overflow: hidden;
+  width: 1180px;
+  height: 628px;
+}
+
+/* Theme variable scopes */
+.theme-dark {
+  --bg-stage: #0d0d0e;
+  --canvas: #111112;
+  --composer: #1c1c1e;
+  --surface: #1c1c1e;
+  --surface-hover: #262629;
+  --border: #2c2c2e;
+  --border-strong: #3c3c40;
+  --text-primary: #f5f5f7;
+  --text-secondary: #a1a1a6;
+  --text-muted: #9a9aa0;
+  --text-inverse: #111112;
+  --accent: #6eb2ff;
+  --accent-soft: rgba(110, 178, 255, 0.12);
+  --accent-border: rgba(110, 178, 255, 0.38);
+  --on-accent: #111112;
+  --popover-shadow: 0 12px 32px rgba(0, 0, 0, 0.48);
+  --composer-shadow: 0 2px 12px rgba(0, 0, 0, 0.28);
+  --seg-active-bg: #2a2a2e;
+  --seg-active-shadow: 0 1px 2px rgba(0, 0, 0, 0.36);
+}
+
+.theme-light {
+  --bg-stage: #f5f5f7;
+  --canvas: #ffffff;
+  --composer: #ffffff;
+  --surface: #f5f5f7;
+  --surface-hover: #ececef;
+  --border: #e5e5e7;
+  --border-strong: #d1d1d6;
+  --text-primary: #181818;
+  --text-secondary: #5c5c61;
+  --text-muted: #5c5c61;
+  --text-inverse: #ffffff;
+  --accent: #1f5fae;
+  --accent-soft: rgba(31, 95, 174, 0.08);
+  --accent-border: rgba(31, 95, 174, 0.36);
+  --on-accent: #ffffff;
+  --popover-shadow: 0 10px 28px rgba(24, 24, 24, 0.09);
+  --composer-shadow: 0 2px 12px rgba(24, 24, 24, 0.05);
+  --seg-active-bg: #ffffff;
+  --seg-active-shadow: 0 1px 2px rgba(24, 24, 24, 0.08);
+}
+
+/* Interactive toolbar (hidden in shot mode) */
+.playground-bar {
+  position: sticky;
+  top: 0;
+  z-index: 100;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 12px 24px;
+  background: #141416;
+  border-bottom: 1px solid #262629;
+}
+.playground-brand {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  font-size: 14px;
+  font-weight: 600;
+}
+.playground-tabs { display: flex; gap: 4px; background: #1c1c1e; padding: 4px; border-radius: 10px; }
+.playground-tab {
+  border: 0; background: transparent; color: #a1a1a6; font: 500 13px/1 var(--ui);
+  padding: 8px 14px; border-radius: 7px; cursor: pointer;
+}
+.playground-tab.is-active { background: #2c2c2e; color: #f5f5f7; }
+
+body.is-shot .playground-bar { display: none; }
+body.is-shot .sheet { padding: 20px 24px 22px; height: 628px; }
+
+/* Sheet layout for 2x comparison boards */
+.sheet {
+  width: 1180px;
+  margin: 0 auto;
+  padding: 28px 24px 36px;
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+}
+.sheet-header {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  padding: 0 4px;
+}
+.sheet-title-group { display: flex; align-items: baseline; gap: 12px; }
+.sheet-badge {
+  font-family: var(--mono);
+  font-size: 12px;
+  font-weight: 500;
+  color: #6eb2ff;
+  background: rgba(110, 178, 255, 0.12);
+  padding: 4px 10px;
+  border-radius: 8px;
+  letter-spacing: 0.02em;
+}
+.sheet-title {
+  font-size: 18px;
+  font-weight: 600;
+  color: #f5f5f7;
+  letter-spacing: -0.01em;
+}
+.sheet-meta {
+  font-family: var(--mono);
+  font-size: 12px;
+  color: #a1a1a6;
+}
+
+.pair-grid {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 20px;
+}
+
+.viewport-card {
+  position: relative;
+  border-radius: 20px;
+  border: 1px solid #262629;
+  background: var(--bg-stage);
+  color: var(--text-primary);
+  padding: 18px 22px 20px;
+  display: flex;
+  flex-direction: column;
+  justify-content: space-between;
+  height: 540px;
+  overflow: hidden;
+}
+.viewport-card.theme-light { border-color: #d8d8dc; }
+
+.vp-tag {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  font-size: 12px;
+  color: var(--text-secondary);
+  margin-bottom: 12px;
+}
+.vp-tag-pill {
+  font-family: var(--mono);
+  font-size: 11px;
+  color: var(--text-secondary);
+  padding: 2px 8px;
+  border-radius: 6px;
+  background: var(--surface);
+  border: 1px solid var(--border);
+}
+.theme-light .vp-tag-pill { background: #ffffff; }
+
+/* Simulated Yanshi Composer Shell */
+.composer-stage {
+  position: relative;
+  margin-top: auto;
+  padding-top: 316px;
+}
+.composer-stage.tall { padding-top: 348px; }
+
+.composer {
+  border: 1px solid var(--border);
+  border-radius: 24px;
+  background: var(--composer);
+  box-shadow: var(--composer-shadow);
+  padding: 16px 16px 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+}
+.composer-placeholder {
+  font-size: 14px;
+  color: var(--text-muted);
+  padding: 0 4px;
+  line-height: 1.5;
+}
+.composer-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+.composer-left, .composer-right {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+.icon-ghost {
+  width: 28px; height: 28px; border-radius: 8px; border: 1px solid transparent;
+  background: transparent; color: var(--text-secondary);
+  display: inline-grid; place-items: center; cursor: pointer;
+}
+.icon-ghost:hover { background: var(--surface-hover); color: var(--text-primary); }
+.send-btn {
+  width: 28px; height: 28px; border-radius: 50%; border: 0;
+  background: var(--text-primary); color: var(--text-inverse);
+  display: inline-grid; place-items: center; cursor: pointer;
+  margin-left: 2px;
+}
+
+/* Shared Popover Shell (Yanshi DESIGN.md: 16px radius, 1px border, flat single-layer) */
+.popover {
+  position: absolute;
+  right: 36px;
+  bottom: 52px;
+  border: 1px solid var(--border);
+  border-radius: 16px;
+  background: var(--canvas);
+  color: var(--text-primary);
+  box-shadow: var(--popover-shadow);
+  overflow: hidden;
+}
+
+/* Reicon 1.5px stroke utility */
+svg.ic { display: block; flex: none; }
+
+/* =========================================================
+   OPTION A: Precision Caliper — Single-Surface Dual-Track
+   ========================================================= */
+.a-trigger {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  height: 28px;
+  padding: 0 10px;
+  border-radius: 8px;
+  border: 1px solid var(--accent-border);
+  background: var(--accent-soft);
+  color: var(--text-primary);
+  font: 500 12.5px/1 var(--ui);
+  cursor: pointer;
+  white-space: nowrap;
+}
+.a-trigger-model { letter-spacing: -0.01em; }
+.a-ticks {
+  display: inline-flex;
+  align-items: flex-end;
+  gap: 2px;
+  height: 11px;
+  padding-bottom: 0.5px;
+}
+.a-ticks span {
+  width: 2px;
+  border-radius: 1px;
+  background: var(--border-strong);
+  transition: background-color 140ms var(--ease);
+}
+.a-ticks span:nth-child(1) { height: 4px; }
+.a-ticks span:nth-child(2) { height: 6px; }
+.a-ticks span:nth-child(3) { height: 8.5px; }
+.a-ticks span:nth-child(4) { height: 11px; }
+.a-ticks span.on { background: var(--accent); }
+.a-trigger-effort {
+  font-family: var(--mono);
+  font-size: 11.5px;
+  font-weight: 500;
+  color: var(--accent);
+}
+
+.pop-a { width: 344px; }
+.pop-a-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 12px 16px 8px;
+}
+.pop-a-engine {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--text-secondary);
+}
+.pop-a-engine-dot {
+  width: 6px; height: 6px; border-radius: 50%; background: var(--accent);
+}
+.pop-a-sync-pill {
+  font-family: var(--mono);
+  font-size: 11px;
+  color: var(--text-muted);
+}
+.pop-a-reset {
+  border: 0; background: transparent; color: var(--text-secondary);
+  font: 500 12px/1 var(--ui); padding: 4px 8px; border-radius: 8px; cursor: pointer;
+}
+.pop-a-reset:hover { background: var(--surface-hover); color: var(--text-primary); }
+
+.pop-a-list {
+  padding: 0 8px 8px;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+.pop-a-row {
+  position: relative;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  height: 36px;
+  padding: 0 12px;
+  border: 0;
+  border-radius: 10px;
+  background: transparent;
+  color: var(--text-primary);
+  font: 400 13.5px/1 var(--ui);
+  text-align: left;
+  cursor: pointer;
+  transition: background-color 120ms var(--ease);
+}
+.pop-a-row:hover { background: var(--surface-hover); }
+.pop-a-row.is-selected {
+  background: var(--accent-soft);
+  font-weight: 600;
+}
+.pop-a-row.is-selected::before {
+  content: "";
+  position: absolute;
+  left: 0;
+  top: 8px;
+  bottom: 8px;
+  width: 2.5px;
+  border-radius: 2px;
+  background: var(--accent);
+}
+.pop-a-row-left {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  min-width: 0;
+}
+.pop-a-row-sub {
+  font-family: var(--mono);
+  font-size: 11.5px;
+  font-weight: 400;
+  color: var(--text-secondary);
+}
+.pop-a-row-right {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  flex: none;
+}
+.mini-dots {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+}
+.mini-dots i {
+  display: block;
+  width: 3px;
+  height: 3px;
+  border-radius: 50%;
+  background: var(--text-muted);
+  opacity: 0.55;
+}
+.pop-a-row.is-selected .mini-dots i { background: var(--accent); opacity: 0.85; }
+.mini-fixed {
+  font-family: var(--mono);
+  font-size: 11px;
+  color: var(--text-muted);
+}
+
+/* Signature Vernier Caliper Track */
+.pop-a-caliper {
+  border-top: 1px solid var(--border);
+  padding: 14px 16px 14px;
+  background: var(--canvas);
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+.caliper-head {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+}
+.caliper-label { font-size: 12px; font-weight: 500; color: var(--text-secondary); }
+.caliper-readout {
+  font-family: var(--mono);
+  font-size: 14px;
+  font-weight: 600;
+  color: var(--accent);
+  letter-spacing: -0.01em;
+}
+.caliper-track {
+  position: relative;
+  height: 24px;
+  display: flex;
+  align-items: center;
+  cursor: pointer;
+  user-select: none;
+}
+.caliper-rail {
+  position: absolute;
+  left: 8px;
+  right: 8px;
+  height: 2px;
+  border-radius: 2px;
+  background: var(--border-strong);
+}
+.caliper-fill {
+  position: absolute;
+  left: 8px;
+  right: 8px;
+  height: 2px;
+  border-radius: 2px;
+  background: var(--accent);
+  transform-origin: left center;
+  transition: transform 160ms var(--ease);
+}
+.caliper-ticks {
+  position: absolute;
+  left: 8px;
+  right: 8px;
+  height: 12px;
+  pointer-events: none;
+}
+.caliper-tick {
+  position: absolute;
+  top: 50%;
+  width: 1.5px;
+  height: 10px;
+  border-radius: 1px;
+  background: var(--border-strong);
+  transform: translate(-50%, -50%);
+}
+.caliper-tick.is-passed { background: var(--accent); opacity: 0.65; }
+.caliper-tick.is-current { opacity: 0; }
+.caliper-knob {
+  position: absolute;
+  top: 50%;
+  left: 8px;
+  width: 14px;
+  height: 14px;
+  border-radius: 50%;
+  background: var(--canvas);
+  border: 2.5px solid var(--accent);
+  box-shadow: 0 1px 4px rgba(0, 0, 0, 0.22);
+  transform: translate(-50%, -50%);
+  transition: left 160ms var(--ease);
+}
+.caliper-stops {
+  display: flex;
+  justify-content: space-between;
+  margin-top: -2px;
+}
+.caliper-stop {
+  border: 0;
+  background: transparent;
+  padding: 2px 4px;
+  border-radius: 6px;
+  font-family: var(--mono);
+  font-size: 11.5px;
+  color: var(--text-secondary);
+  cursor: pointer;
+}
+.caliper-stop:hover { color: var(--text-primary); background: var(--surface-hover); }
+.caliper-stop.is-current { color: var(--accent); font-weight: 600; }
+.caliper-whisper {
+  font-size: 11.5px;
+  color: var(--text-secondary);
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+.caliper-whisper-dot {
+  width: 4px; height: 4px; border-radius: 50%; background: var(--accent);
+}
+
+/* =========================================================
+   OPTION B: Master-Detail Split with Safe-Triangle Hover
+   ========================================================= */
+.b-trigger {
+  display: inline-flex;
+  align-items: center;
+  height: 28px;
+  border-radius: 8px;
+  border: 1px solid var(--accent-border);
+  background: var(--accent-soft);
+  overflow: hidden;
+}
+.b-seg {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 100%;
+  padding: 0 9px;
+  border: 0;
+  background: transparent;
+  color: var(--text-primary);
+  font: 500 12.5px/1 var(--ui);
+  cursor: pointer;
+}
+.b-seg:hover { background: var(--surface-hover); }
+.b-seg-effort {
+  font-family: var(--mono);
+  font-size: 11.5px;
+  font-weight: 600;
+  color: var(--accent);
+  padding: 0 9px;
+}
+.b-div { width: 1px; height: 14px; background: var(--border-strong); opacity: 0.7; }
+
+.pop-b {
+  width: 428px;
+  display: grid;
+  grid-template-columns: 244px 184px;
+  right: 16px;
+}
+.pop-b-left {
+  padding: 12px 8px 8px;
+  border-right: 1px solid var(--border);
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  position: relative;
+}
+.pop-b-right {
+  padding: 12px 8px 8px;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  background: var(--canvas);
+}
+.pop-b-col-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 0 8px 8px;
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--text-secondary);
+}
+.pop-b-col-title {
+  color: var(--text-primary);
+  font-weight: 600;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.pop-b-model {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  height: 36px;
+  padding: 0 10px;
+  border: 0;
+  border-radius: 10px;
+  background: transparent;
+  color: var(--text-primary);
+  font: 400 13px/1 var(--ui);
+  cursor: pointer;
+  text-align: left;
+}
+.pop-b-model:hover, .pop-b-model.is-hovered { background: var(--surface-hover); }
+.pop-b-model.is-active { font-weight: 600; }
+.pop-b-model.is-active-selected { background: var(--accent-soft); font-weight: 600; }
+.pop-b-mem {
+  font-family: var(--mono);
+  font-size: 11px;
+  color: var(--text-secondary);
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+.pop-b-model.is-active .pop-b-mem { color: var(--accent); }
+
+.pop-b-effort-opt {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  height: 36px;
+  padding: 0 10px;
+  border: 0;
+  border-radius: 10px;
+  background: transparent;
+  color: var(--text-primary);
+  font: 500 12.5px/1 var(--mono);
+  cursor: pointer;
+}
+.pop-b-effort-opt:hover { background: var(--surface-hover); }
+.pop-b-effort-opt.is-selected {
+  background: var(--accent-soft);
+  color: var(--accent);
+  font-weight: 600;
+}
+.pop-b-effort-left { display: inline-flex; align-items: center; gap: 8px; }
+.pop-b-tag {
+  font-family: var(--ui);
+  font-size: 11px;
+  font-weight: 400;
+  color: var(--text-muted);
+}
+.pop-b-effort-opt.is-selected .pop-b-tag { color: var(--accent); }
+.pop-b-foot {
+  margin-top: auto;
+  padding: 8px 10px 2px;
+  font-size: 11px;
+  color: var(--text-muted);
+  border-top: 1px solid var(--border);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+}
+.safe-tri-overlay {
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+  z-index: 5;
+}
+
+/* =========================================================
+   OPTION C: Shunmu Command Strip — Segmented + Instant Filter
+   ========================================================= */
+.c-trigger {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 28px;
+  padding: 0 8px 0 10px;
+  border-radius: 8px;
+  border: 1px solid var(--border-strong);
+  background: var(--surface);
+  color: var(--text-primary);
+  font: 500 12.5px/1 var(--ui);
+  cursor: pointer;
+}
+.c-badge {
+  font-family: var(--mono);
+  font-size: 11px;
+  font-weight: 500;
+  padding: 2px 6px;
+  border-radius: 6px;
+  background: var(--accent-soft);
+  color: var(--accent);
+}
+.c-badge.is-fixed {
+  background: var(--surface-hover);
+  color: var(--text-secondary);
+}
+
+.pop-c { width: 312px; }
+.pop-c-effort {
+  padding: 12px 12px 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.pop-c-effort-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 0 4px;
+  font-size: 12px;
+  color: var(--text-secondary);
+}
+.seg-control {
+  display: grid;
+  grid-auto-flow: column;
+  grid-auto-columns: 1fr;
+  gap: 2px;
+  padding: 3px;
+  height: 38px;
+  border-radius: 10px;
+  background: var(--surface);
+}
+.seg-btn {
+  position: relative;
+  border: 0;
+  border-radius: 8px;
+  background: transparent;
+  color: var(--text-secondary);
+  font: 500 12px/1 var(--mono);
+  padding-bottom: 3px;
+  cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  transition: color 120ms var(--ease), background-color 120ms var(--ease);
+}
+.seg-btn:hover { color: var(--text-primary); }
+.seg-btn.is-active {
+  background: var(--seg-active-bg);
+  color: var(--accent);
+  font-weight: 600;
+  box-shadow: var(--seg-active-shadow);
+}
+.seg-btn.is-active::after {
+  content: "";
+  position: absolute;
+  bottom: 2px;
+  left: 50%;
+  width: 14px;
+  height: 2px;
+  border-radius: 2px;
+  background: var(--accent);
+  transform: translateX(-50%);
+}
+.pop-c-fixed-bar {
+  padding: 10px 16px;
+  font-size: 12px;
+  color: var(--text-secondary);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+}
+.pop-c-search {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 8px 14px;
+  border-top: 1px solid var(--border);
+  border-bottom: 1px solid var(--border);
+  color: var(--text-secondary);
+}
+.pop-c-search input {
+  flex: 1;
+  border: 0;
+  background: transparent;
+  color: var(--text-primary);
+  font: 400 13px/1.4 var(--ui);
+  outline: none;
+}
+.pop-c-search input::placeholder { color: var(--text-muted); }
+.pop-c-kbd {
+  font-family: var(--mono);
+  font-size: 10.5px;
+  color: var(--text-muted);
+  padding: 2px 5px;
+  border-radius: 5px;
+  border: 1px solid var(--border);
+}
+.pop-c-list {
+  padding: 6px 8px 8px;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+.pop-c-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  height: 34px;
+  padding: 0 10px;
+  border: 0;
+  border-radius: 8px;
+  background: transparent;
+  color: var(--text-primary);
+  font: 400 13px/1 var(--ui);
+  cursor: pointer;
+}
+.pop-c-row:hover { background: var(--surface-hover); }
+.pop-c-row.is-selected { background: var(--accent-soft); font-weight: 600; }
+.pop-c-meta {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-family: var(--mono);
+  font-size: 11px;
+  color: var(--text-muted);
+}
+.pop-c-row.is-selected .pop-c-meta { color: var(--accent); }
+
+.hidden { display: none !important; }
+</style>
+</head>
+<body>
+
+<div class="playground-bar">
+  <div class="playground-brand">
+    <span>偃师 · 模型与推理强度改版交互原型</span>
+  </div>
+  <div class="playground-tabs">
+    <button class="playground-tab is-active" data-tab="a">方案 A · 游标卡尺双轨台</button>
+    <button class="playground-tab" data-tab="b">方案 B · 桌面双栏安全三角</button>
+    <button class="playground-tab" data-tab="c">方案 C · 瞬目分段快搜盘</button>
+  </div>
+</div>
+
+<!-- ==================== SHEET A ==================== -->
+<section class="sheet" id="sheet-a">
+  <div class="sheet-header">
+    <div class="sheet-title-group">
+      <span class="sheet-badge">OPTION A · 推荐</span>
+      <h1 class="sheet-title">游标卡尺 · 同屏双轨控制台</h1>
+    </div>
+    <span class="sheet-meta">344px 单层零嵌套 · 同屏切模与精密刻度尺 · 智能就近降级</span>
+  </div>
+
+  <div class="pair-grid">
+    <!-- Dark -->
+    <div class="viewport-card theme-dark" data-interactive="a-dark">
+      <div class="vp-tag">
+        <span>暗色模式 · 当前 <b>gemini-4-neon · xhigh</b>（4 档）</span>
+        <span class="vp-tag-pill">Antigravity · 0ms 乐观同步</span>
+      </div>
+
+      <div class="composer-stage tall">
+        <div class="popover pop-a" data-pop-a>
+          <div class="pop-a-head">
+            <span class="pop-a-engine"><span class="pop-a-engine-dot"></span>Antigravity <span class="pop-a-sync-pill">· 实时生效</span></span>
+            <button type="button" class="pop-a-reset" data-a-reset>恢复默认</button>
+          </div>
+          <div class="pop-a-list" data-a-list>
+            <button type="button" class="pop-a-row" data-model="default">
+              <span class="pop-a-row-left"><span>默认</span><span class="pop-a-row-sub">gemini-4-neon</span></span>
+              <span class="pop-a-row-right"><span class="mini-dots"><i></i><i></i><i></i><i></i></span></span>
+            </button>
+            <button type="button" class="pop-a-row is-selected" data-model="gemini-4-neon">
+              <span class="pop-a-row-left"><span>Gemini 4 Neon</span></span>
+              <span class="pop-a-row-right">
+                <span class="mini-dots"><i></i><i></i><i></i><i></i></span>
+                <svg class="ic" width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="var(--accent)" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M3.2 8.4 6.4 11.6 12.8 4.8"/></svg>
+              </span>
+            </button>
+            <button type="button" class="pop-a-row" data-model="gemini-4-argon">
+              <span class="pop-a-row-left"><span>Gemini 4 Argon</span></span>
+              <span class="pop-a-row-right"><span class="mini-dots"><i></i><i></i><i></i></span></span>
+            </button>
+            <button type="button" class="pop-a-row" data-model="claude-sonnet-4-6">
+              <span class="pop-a-row-left"><span>Claude Sonnet 4.6</span></span>
+              <span class="pop-a-row-right"><span class="mini-dots"><i></i><i></i><i></i></span></span>
+            </button>
+            <button type="button" class="pop-a-row" data-model="gemini-3.8-flash">
+              <span class="pop-a-row-left"><span>Gemini 3.8 Flash</span></span>
+              <span class="pop-a-row-right"><span class="mini-fixed">固定</span></span>
+            </button>
+          </div>
+
+          <div class="pop-a-caliper" data-a-caliper>
+            <div class="caliper-head">
+              <span class="caliper-label">推理强度</span>
+              <span class="caliper-readout" data-a-readout>xhigh</span>
+            </div>
+            <div class="caliper-track" data-a-track>
+              <div class="caliper-rail"></div>
+              <div class="caliper-fill" style="transform: scaleX(1);"></div>
+              <div class="caliper-ticks">
+                <span class="caliper-tick is-passed" style="left: 0%"></span>
+                <span class="caliper-tick is-passed" style="left: 33.33%"></span>
+                <span class="caliper-tick is-passed" style="left: 66.66%"></span>
+                <span class="caliper-tick is-current" style="left: 100%"></span>
+              </div>
+              <div class="caliper-knob" style="left: calc(8px + (100% - 16px) * 1);"></div>
+            </div>
+            <div class="caliper-stops">
+              <button type="button" class="caliper-stop" data-lv="low">low</button>
+              <button type="button" class="caliper-stop" data-lv="medium">medium</button>
+              <button type="button" class="caliper-stop" data-lv="high">high</button>
+              <button type="button" class="caliper-stop is-current" data-lv="xhigh">xhigh</button>
+            </div>
+          </div>
+        </div>
+
+        <div class="composer">
+          <div class="composer-placeholder">输入指令、补充上下文，或输入 / 调用技能…</div>
+          <div class="composer-bar">
+            <div class="composer-left">
+              <button class="icon-ghost" aria-label="附件"><svg class="ic" width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"><path d="M10.5 4.5 5.8 9.2a1.4 1.4 0 0 0 2 2l5-5a2.8 2.8 0 0 0-4-4l-5 5a4.2 4.2 0 0 0 6 6l4.2-4.2"/></svg></button>
+            </div>
+            <div class="composer-right">
+              <button class="icon-ghost" aria-label="权限"><svg class="ic" width="16" height="16" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round"><path d="m10 2.5 6.5 2.8v4.3c0 3.8-2.6 6.3-6.5 7.9-3.9-1.6-6.5-4.1-6.5-7.9V5.3L10 2.5Z"/><path d="m7 10 2 2 4-4" stroke-linecap="round"/></svg></button>
+              <button class="a-trigger" type="button">
+                <svg class="ic" width="14" height="14" viewBox="0 0 18 18" fill="none" stroke="var(--accent)" stroke-width="1.45" stroke-linejoin="round"><path d="M9 2.2 14.8 5.5v6.9L9 15.8 3.2 12.4V5.5L9 2.2Z"/><path d="M9 9.1 14.8 5.5M9 9.1 3.2 5.5M9 9.1v6.7"/></svg>
+                <span class="a-trigger-model" data-a-pill-model>gemini-4-neon</span>
+                <span class="a-ticks" data-a-pill-ticks><span class="on"></span><span class="on"></span><span class="on"></span><span class="on"></span></span>
+                <span class="a-trigger-effort" data-a-pill-effort>xhigh</span>
+              </button>
+              <button class="send-btn" aria-label="发送"><svg class="ic" width="15" height="15" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M8 12.8V3.6M4 7.4 8 3.4l4 4"/></svg></button>
+            </div>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <!-- Light: Switched to 3-level model (nearest-cap mapping!) -->
+    <div class="viewport-card theme-light">
+      <div class="vp-tag">
+        <span>亮色模式 · 切至 <b>gemini-4-argon</b>（3 档）即时就近降级</span>
+        <span class="vp-tag-pill">刻度尺瞬时重排为 3 档</span>
+      </div>
+
+      <div class="composer-stage tall">
+        <div class="popover pop-a">
+          <div class="pop-a-head">
+            <span class="pop-a-engine"><span class="pop-a-engine-dot"></span>Antigravity <span class="pop-a-sync-pill">· 实时生效</span></span>
+            <button type="button" class="pop-a-reset">恢复默认</button>
+          </div>
+          <div class="pop-a-list">
+            <button type="button" class="pop-a-row">
+              <span class="pop-a-row-left"><span>默认</span><span class="pop-a-row-sub">gemini-4-neon</span></span>
+              <span class="pop-a-row-right"><span class="mini-dots"><i></i><i></i><i></i><i></i></span></span>
+            </button>
+            <button type="button" class="pop-a-row">
+              <span class="pop-a-row-left"><span>Gemini 4 Neon</span></span>
+              <span class="pop-a-row-right"><span class="mini-dots"><i></i><i></i><i></i><i></i></span></span>
+            </button>
+            <button type="button" class="pop-a-row is-selected">
+              <span class="pop-a-row-left"><span>Gemini 4 Argon</span></span>
+              <span class="pop-a-row-right">
+                <span class="mini-dots"><i></i><i></i><i></i></span>
+                <svg class="ic" width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="var(--accent)" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M3.2 8.4 6.4 11.6 12.8 4.8"/></svg>
+              </span>
+            </button>
+            <button type="button" class="pop-a-row">
+              <span class="pop-a-row-left"><span>Claude Sonnet 4.6</span></span>
+              <span class="pop-a-row-right"><span class="mini-dots"><i></i><i></i><i></i></span></span>
+            </button>
+            <button type="button" class="pop-a-row">
+              <span class="pop-a-row-left"><span>Gemini 3.8 Flash</span></span>
+              <span class="pop-a-row-right"><span class="mini-fixed">固定</span></span>
+            </button>
+          </div>
+
+          <div class="pop-a-caliper">
+            <div class="caliper-head">
+              <span class="caliper-label">推理强度</span>
+              <span class="caliper-readout">high</span>
+            </div>
+            <div class="caliper-track">
+              <div class="caliper-rail"></div>
+              <div class="caliper-fill" style="transform: scaleX(1);"></div>
+              <div class="caliper-ticks">
+                <span class="caliper-tick is-passed" style="left: 0%"></span>
+                <span class="caliper-tick is-passed" style="left: 50%"></span>
+                <span class="caliper-tick is-current" style="left: 100%"></span>
+              </div>
+              <div class="caliper-knob" style="left: calc(8px + (100% - 16px) * 1);"></div>
+            </div>
+            <div class="caliper-stops">
+              <button type="button" class="caliper-stop">low</button>
+              <button type="button" class="caliper-stop">medium</button>
+              <button type="button" class="caliper-stop is-current">high</button>
+            </div>
+            <div class="caliper-whisper"><span class="caliper-whisper-dot"></span>原 xhigh 已就近适配至 high</div>
+          </div>
+        </div>
+
+        <div class="composer">
+          <div class="composer-placeholder">输入指令、补充上下文，或输入 / 调用技能…</div>
+          <div class="composer-bar">
+            <div class="composer-left">
+              <button class="icon-ghost" aria-label="附件"><svg class="ic" width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"><path d="M10.5 4.5 5.8 9.2a1.4 1.4 0 0 0 2 2l5-5a2.8 2.8 0 0 0-4-4l-5 5a4.2 4.2 0 0 0 6 6l4.2-4.2"/></svg></button>
+            </div>
+            <div class="composer-right">
+              <button class="icon-ghost" aria-label="权限"><svg class="ic" width="16" height="16" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round"><path d="m10 2.5 6.5 2.8v4.3c0 3.8-2.6 6.3-6.5 7.9-3.9-1.6-6.5-4.1-6.5-7.9V5.3L10 2.5Z"/><path d="m7 10 2 2 4-4" stroke-linecap="round"/></svg></button>
+              <button class="a-trigger" type="button">
+                <svg class="ic" width="14" height="14" viewBox="0 0 18 18" fill="none" stroke="var(--accent)" stroke-width="1.45" stroke-linejoin="round"><path d="M9 2.2 14.8 5.5v6.9L9 15.8 3.2 12.4V5.5L9 2.2Z"/><path d="M9 9.1 14.8 5.5M9 9.1 3.2 5.5M9 9.1v6.7"/></svg>
+                <span class="a-trigger-model">gemini-4-argon</span>
+                <span class="a-ticks"><span class="on"></span><span class="on"></span><span class="on"></span></span>
+                <span class="a-trigger-effort">high</span>
+              </button>
+              <button class="send-btn" aria-label="发送"><svg class="ic" width="15" height="15" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M8 12.8V3.6M4 7.4 8 3.4l4 4"/></svg></button>
+            </div>
+          </div>
+        </div>
+      </div>
+    </div>
+  </div>
+</section>
+
+<!-- ==================== SHEET B ==================== -->
+<section class="sheet" id="sheet-b">
+  <div class="sheet-header">
+    <div class="sheet-title-group">
+      <span class="sheet-badge">OPTION B · 桌面效率</span>
+      <h1 class="sheet-title">桌面双栏联调 · 安全三角工作台</h1>
+    </div>
+    <span class="sheet-meta">428px 主从双栏 · 安全三角悬停预演 · 一步直达组合 + 每模型独立记忆</span>
+  </div>
+
+  <div class="pair-grid">
+    <!-- Dark: Hovering Argon -> Safe triangle -> Right column shows Argon's 3 efforts -->
+    <div class="viewport-card theme-dark">
+      <div class="vp-tag">
+        <span>暗色模式 · 悬停 <b>Gemini 4 Argon</b>，右栏即时预演并可一步直选</span>
+        <span class="vp-tag-pill">Safe Triangle 保护轨迹</span>
+      </div>
+
+      <div class="composer-stage">
+        <div class="popover pop-b">
+          <div class="pop-b-left">
+            <div class="pop-b-col-head">
+              <span>模型</span>
+              <span>Antigravity</span>
+            </div>
+            <button type="button" class="pop-b-model">
+              <span>默认</span>
+              <span class="pop-b-mem">CLI</span>
+            </button>
+            <button type="button" class="pop-b-model is-active">
+              <span>Gemini 4 Neon</span>
+              <span class="pop-b-mem">xhigh <svg class="ic" width="12" height="12" viewBox="0 0 16 16" fill="none" stroke="var(--accent)" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M3.2 8.4 6.4 11.6 12.8 4.8"/></svg></span>
+            </button>
+            <button type="button" class="pop-b-model is-hovered">
+              <span>Gemini 4 Argon</span>
+              <span class="pop-b-mem">high <svg class="ic" width="12" height="12" viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"><path d="M4.5 2.5 8 6l-3.5 3.5"/></svg></span>
+            </button>
+            <button type="button" class="pop-b-model">
+              <span>Claude Sonnet 4.6</span>
+              <span class="pop-b-mem">medium</span>
+            </button>
+            <button type="button" class="pop-b-model">
+              <span>Gemini 3.8 Flash</span>
+              <span class="pop-b-mem">固定</span>
+            </button>
+            <div class="pop-b-foot">
+              <span>按模型独立记忆档位</span>
+              <span>⌘M</span>
+            </div>
+            <!-- Subtle safe triangle guide overlay -->
+            <svg class="safe-tri-overlay" viewBox="0 0 244 260" preserveAspectRatio="none">
+              <polygon points="154,132 244,36 244,218" fill="rgba(110,178,255,0.06)" stroke="rgba(110,178,255,0.34)" stroke-width="1" stroke-dasharray="3 3" />
+              <circle cx="154" cy="132" r="3" fill="#6eb2ff" />
+            </svg>
+          </div>
+
+          <div class="pop-b-right">
+            <div class="pop-b-col-head">
+              <span class="pop-b-col-title">Gemini 4 Argon</span>
+            </div>
+            <button type="button" class="pop-b-effort-opt">
+              <span class="pop-b-effort-left">
+                <span class="a-ticks"><span class="on"></span><span></span><span></span></span>
+                <span>low</span>
+              </span>
+            </button>
+            <button type="button" class="pop-b-effort-opt">
+              <span class="pop-b-effort-left">
+                <span class="a-ticks"><span class="on"></span><span class="on"></span><span></span></span>
+                <span>medium</span>
+              </span>
+              <span class="pop-b-tag">默认</span>
+            </button>
+            <button type="button" class="pop-b-effort-opt is-selected">
+              <span class="pop-b-effort-left">
+                <span class="a-ticks"><span class="on"></span><span class="on"></span><span class="on"></span></span>
+                <span>high</span>
+              </span>
+              <span class="pop-b-tag">记忆</span>
+            </button>
+            <div class="pop-b-foot">
+              <span>点即切换并应用</span>
+            </div>
+          </div>
+        </div>
+
+        <div class="composer">
+          <div class="composer-placeholder">输入指令、补充上下文，或输入 / 调用技能…</div>
+          <div class="composer-bar">
+            <div class="composer-left">
+              <button class="icon-ghost" aria-label="附件"><svg class="ic" width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"><path d="M10.5 4.5 5.8 9.2a1.4 1.4 0 0 0 2 2l5-5a2.8 2.8 0 0 0-4-4l-5 5a4.2 4.2 0 0 0 6 6l4.2-4.2"/></svg></button>
+            </div>
+            <div class="composer-right">
+              <button class="icon-ghost" aria-label="权限"><svg class="ic" width="16" height="16" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round"><path d="m10 2.5 6.5 2.8v4.3c0 3.8-2.6 6.3-6.5 7.9-3.9-1.6-6.5-4.1-6.5-7.9V5.3L10 2.5Z"/><path d="m7 10 2 2 4-4" stroke-linecap="round"/></svg></button>
+              <div class="b-trigger">
+                <button type="button" class="b-seg">
+                  <svg class="ic" width="14" height="14" viewBox="0 0 18 18" fill="none" stroke="var(--accent)" stroke-width="1.45" stroke-linejoin="round"><path d="M9 2.2 14.8 5.5v6.9L9 15.8 3.2 12.4V5.5L9 2.2Z"/><path d="M9 9.1 14.8 5.5M9 9.1 3.2 5.5M9 9.1v6.7"/></svg>
+                  <span>gemini-4-neon</span>
+                </button>
+                <span class="b-div"></span>
+                <button type="button" class="b-seg b-seg-effort">xhigh</button>
+              </div>
+              <button class="send-btn" aria-label="发送"><svg class="ic" width="15" height="15" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M8 12.8V3.6M4 7.4 8 3.4l4 4"/></svg></button>
+            </div>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <!-- Light: Active Neon 4 tiers -->
+    <div class="viewport-card theme-light">
+      <div class="vp-tag">
+        <span>亮色模式 · 双段触发键（左切模型 / 右直调强度）</span>
+        <span class="vp-tag-pill">Gemini 4 Neon · 4 档</span>
+      </div>
+
+      <div class="composer-stage">
+        <div class="popover pop-b">
+          <div class="pop-b-left">
+            <div class="pop-b-col-head">
+              <span>模型</span>
+              <span>Antigravity</span>
+            </div>
+            <button type="button" class="pop-b-model">
+              <span>默认</span>
+              <span class="pop-b-mem">CLI</span>
+            </button>
+            <button type="button" class="pop-b-model is-active-selected">
+              <span>Gemini 4 Neon</span>
+              <span class="pop-b-mem" style="color:var(--accent)">xhigh <svg class="ic" width="12" height="12" viewBox="0 0 12 12" fill="none" stroke="var(--accent)" stroke-width="1.5" stroke-linecap="round"><path d="M4.5 2.5 8 6l-3.5 3.5"/></svg></span>
+            </button>
+            <button type="button" class="pop-b-model">
+              <span>Gemini 4 Argon</span>
+              <span class="pop-b-mem">high</span>
+            </button>
+            <button type="button" class="pop-b-model">
+              <span>Claude Sonnet 4.6</span>
+              <span class="pop-b-mem">medium</span>
+            </button>
+            <button type="button" class="pop-b-model">
+              <span>Gemini 3.8 Flash</span>
+              <span class="pop-b-mem">固定</span>
+            </button>
+            <div class="pop-b-foot">
+              <span>按模型独立记忆档位</span>
+              <span>⌘M</span>
+            </div>
+          </div>
+
+          <div class="pop-b-right">
+            <div class="pop-b-col-head">
+              <span class="pop-b-col-title">Gemini 4 Neon</span>
+            </div>
+            <button type="button" class="pop-b-effort-opt">
+              <span class="pop-b-effort-left">
+                <span class="a-ticks"><span class="on"></span><span></span><span></span><span></span></span>
+                <span>low</span>
+              </span>
+            </button>
+            <button type="button" class="pop-b-effort-opt">
+              <span class="pop-b-effort-left">
+                <span class="a-ticks"><span class="on"></span><span class="on"></span><span></span><span></span></span>
+                <span>medium</span>
+              </span>
+            </button>
+            <button type="button" class="pop-b-effort-opt">
+              <span class="pop-b-effort-left">
+                <span class="a-ticks"><span class="on"></span><span class="on"></span><span class="on"></span><span></span></span>
+                <span>high</span>
+              </span>
+              <span class="pop-b-tag">默认</span>
+            </button>
+            <button type="button" class="pop-b-effort-opt is-selected">
+              <span class="pop-b-effort-left">
+                <span class="a-ticks"><span class="on"></span><span class="on"></span><span class="on"></span><span class="on"></span></span>
+                <span>xhigh</span>
+              </span>
+              <svg class="ic" width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="var(--accent)" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M3.2 8.4 6.4 11.6 12.8 4.8"/></svg>
+            </button>
+            <div class="pop-b-foot">
+              <span>实时生效</span>
+            </div>
+          </div>
+        </div>
+
+        <div class="composer">
+          <div class="composer-placeholder">输入指令、补充上下文，或输入 / 调用技能…</div>
+          <div class="composer-bar">
+            <div class="composer-left">
+              <button class="icon-ghost" aria-label="附件"><svg class="ic" width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"><path d="M10.5 4.5 5.8 9.2a1.4 1.4 0 0 0 2 2l5-5a2.8 2.8 0 0 0-4-4l-5 5a4.2 4.2 0 0 0 6 6l4.2-4.2"/></svg></button>
+            </div>
+            <div class="composer-right">
+              <button class="icon-ghost" aria-label="权限"><svg class="ic" width="16" height="16" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round"><path d="m10 2.5 6.5 2.8v4.3c0 3.8-2.6 6.3-6.5 7.9-3.9-1.6-6.5-4.1-6.5-7.9V5.3L10 2.5Z"/><path d="m7 10 2 2 4-4" stroke-linecap="round"/></svg></button>
+              <div class="b-trigger">
+                <button type="button" class="b-seg">
+                  <svg class="ic" width="14" height="14" viewBox="0 0 18 18" fill="none" stroke="var(--accent)" stroke-width="1.45" stroke-linejoin="round"><path d="M9 2.2 14.8 5.5v6.9L9 15.8 3.2 12.4V5.5L9 2.2Z"/><path d="M9 9.1 14.8 5.5M9 9.1 3.2 5.5M9 9.1v6.7"/></svg>
+                  <span>gemini-4-neon</span>
+                </button>
+                <span class="b-div"></span>
+                <button type="button" class="b-seg b-seg-effort">xhigh</button>
+              </div>
+              <button class="send-btn" aria-label="发送"><svg class="ic" width="15" height="15" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M8 12.8V3.6M4 7.4 8 3.4l4 4"/></svg></button>
+            </div>
+          </div>
+        </div>
+      </div>
+    </div>
+  </div>
+</section>
+
+<!-- ==================== SHEET C ==================== -->
+<section class="sheet" id="sheet-c">
+  <div class="sheet-header">
+    <div class="sheet-title-group">
+      <span class="sheet-badge">OPTION C · 极致克制</span>
+      <h1 class="sheet-title">瞬目指令盘 · 分段刻度 + 即时快搜</h1>
+    </div>
+    <span class="sheet-meta">312px 紧凑单栏 · 分段刻度槽（强调色 &lt; 8%）· 切模归原生默认 + 全键盘流</span>
+  </div>
+
+  <div class="pair-grid">
+    <!-- Dark -->
+    <div class="viewport-card theme-dark">
+      <div class="vp-tag">
+        <span>暗色模式 · 顶部分段刻度槽 + 即时筛选模型（零跳页）</span>
+        <span class="vp-tag-pill">键盘 ↑↓ / ←→ 直控</span>
+      </div>
+
+      <div class="composer-stage tall">
+        <div class="popover pop-c">
+          <div class="pop-c-effort">
+            <div class="pop-c-effort-head">
+              <span>推理强度 · Antigravity</span>
+              <button type="button" class="pop-a-reset" style="padding:2px 6px;">重置</button>
+            </div>
+            <div class="seg-control">
+              <button type="button" class="seg-btn">low</button>
+              <button type="button" class="seg-btn">medium</button>
+              <button type="button" class="seg-btn">high</button>
+              <button type="button" class="seg-btn is-active">xhigh</button>
+            </div>
+          </div>
+
+          <div class="pop-c-search">
+            <svg class="ic" width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"><circle cx="7" cy="7" r="4.2"/><path d="m10.2 10.2 3.3 3.3"/></svg>
+            <input type="text" placeholder="筛选模型…" readonly />
+            <span class="pop-c-kbd">↑↓</span>
+          </div>
+
+          <div class="pop-c-list">
+            <button type="button" class="pop-c-row">
+              <span>默认 <span style="color:var(--text-muted);font-family:var(--mono);font-size:11.5px;margin-left:4px;">gemini-4-neon</span></span>
+              <span class="pop-c-meta">4 档</span>
+            </button>
+            <button type="button" class="pop-c-row is-selected">
+              <span>Gemini 4 Neon</span>
+              <span class="pop-c-meta">4 档 <svg class="ic" width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="var(--accent)" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M3.2 8.4 6.4 11.6 12.8 4.8"/></svg></span>
+            </button>
+            <button type="button" class="pop-c-row">
+              <span>Gemini 4 Argon</span>
+              <span class="pop-c-meta">3 档</span>
+            </button>
+            <button type="button" class="pop-c-row">
+              <span>Claude Sonnet 4.6</span>
+              <span class="pop-c-meta">3 档</span>
+            </button>
+            <button type="button" class="pop-c-row">
+              <span>Gemini 3.8 Flash</span>
+              <span class="pop-c-meta">固定</span>
+            </button>
+          </div>
+        </div>
+
+        <div class="composer">
+          <div class="composer-placeholder">输入指令、补充上下文，或输入 / 调用技能…</div>
+          <div class="composer-bar">
+            <div class="composer-left">
+              <button class="icon-ghost" aria-label="附件"><svg class="ic" width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"><path d="M10.5 4.5 5.8 9.2a1.4 1.4 0 0 0 2 2l5-5a2.8 2.8 0 0 0-4-4l-5 5a4.2 4.2 0 0 0 6 6l4.2-4.2"/></svg></button>
+            </div>
+            <div class="composer-right">
+              <button class="icon-ghost" aria-label="权限"><svg class="ic" width="16" height="16" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round"><path d="m10 2.5 6.5 2.8v4.3c0 3.8-2.6 6.3-6.5 7.9-3.9-1.6-6.5-4.1-6.5-7.9V5.3L10 2.5Z"/><path d="m7 10 2 2 4-4" stroke-linecap="round"/></svg></button>
+              <button type="button" class="c-trigger">
+                <span>gemini-4-neon</span>
+                <span class="c-badge">xhigh</span>
+              </button>
+              <button class="send-btn" aria-label="发送"><svg class="ic" width="15" height="15" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M8 12.8V3.6M4 7.4 8 3.4l4 4"/></svg></button>
+            </div>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <!-- Light: Switched to fixed-effort model (Flash) -->
+    <div class="viewport-card theme-light">
+      <div class="vp-tag">
+        <span>亮色模式 · 切至无分级模型 <b>gemini-3.8-flash</b> 自动收起刻度槽</span>
+        <span class="vp-tag-pill">零残留旧档位</span>
+      </div>
+
+      <div class="composer-stage tall">
+        <div class="popover pop-c">
+          <div class="pop-c-fixed-bar">
+            <span>固定推理 · 该模型不分级</span>
+            <span style="font-family:var(--mono);font-size:11px;color:var(--text-muted);">Antigravity</span>
+          </div>
+
+          <div class="pop-c-search">
+            <svg class="ic" width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"><circle cx="7" cy="7" r="4.2"/><path d="m10.2 10.2 3.3 3.3"/></svg>
+            <input type="text" placeholder="筛选模型…" readonly />
+            <span class="pop-c-kbd">↑↓</span>
+          </div>
+
+          <div class="pop-c-list">
+            <button type="button" class="pop-c-row">
+              <span>默认 <span style="color:var(--text-muted);font-family:var(--mono);font-size:11.5px;margin-left:4px;">gemini-4-neon</span></span>
+              <span class="pop-c-meta">4 档</span>
+            </button>
+            <button type="button" class="pop-c-row">
+              <span>Gemini 4 Neon</span>
+              <span class="pop-c-meta">4 档</span>
+            </button>
+            <button type="button" class="pop-c-row">
+              <span>Gemini 4 Argon</span>
+              <span class="pop-c-meta">3 档</span>
+            </button>
+            <button type="button" class="pop-c-row">
+              <span>Claude Sonnet 4.6</span>
+              <span class="pop-c-meta">3 档</span>
+            </button>
+            <button type="button" class="pop-c-row is-selected">
+              <span>Gemini 3.8 Flash</span>
+              <span class="pop-c-meta">固定 <svg class="ic" width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="var(--accent)" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M3.2 8.4 6.4 11.6 12.8 4.8"/></svg></span>
+            </button>
+          </div>
+        </div>
+
+        <div class="composer">
+          <div class="composer-placeholder">输入指令、补充上下文，或输入 / 调用技能…</div>
+          <div class="composer-bar">
+            <div class="composer-left">
+              <button class="icon-ghost" aria-label="附件"><svg class="ic" width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"><path d="M10.5 4.5 5.8 9.2a1.4 1.4 0 0 0 2 2l5-5a2.8 2.8 0 0 0-4-4l-5 5a4.2 4.2 0 0 0 6 6l4.2-4.2"/></svg></button>
+            </div>
+            <div class="composer-right">
+              <button class="icon-ghost" aria-label="权限"><svg class="ic" width="16" height="16" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round"><path d="m10 2.5 6.5 2.8v4.3c0 3.8-2.6 6.3-6.5 7.9-3.9-1.6-6.5-4.1-6.5-7.9V5.3L10 2.5Z"/><path d="m7 10 2 2 4-4" stroke-linecap="round"/></svg></button>
+              <button type="button" class="c-trigger">
+                <span>gemini-3.8-flash</span>
+                <span class="c-badge is-fixed">固定</span>
+              </button>
+              <button class="send-btn" aria-label="发送"><svg class="ic" width="15" height="15" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M8 12.8V3.6M4 7.4 8 3.4l4 4"/></svg></button>
+            </div>
+          </div>
+        </div>
+      </div>
+    </div>
+  </div>
+</section>
+
+<script>
+const params = new URLSearchParams(location.search);
+const shot = params.get('shot');
+const sheets = { a: document.getElementById('sheet-a'), b: document.getElementById('sheet-b'), c: document.getElementById('sheet-c') };
+if (shot && sheets[shot]) {
+  document.body.classList.add('is-shot');
+  Object.entries(sheets).forEach(([k, el]) => { if (k !== shot) el.classList.add('hidden'); });
+} else {
+  const showTab = (id) => {
+    Object.entries(sheets).forEach(([k, el]) => el.classList.toggle('hidden', k !== id));
+    document.querySelectorAll('.playground-tab').forEach(btn => btn.classList.toggle('is-active', btn.dataset.tab === id));
+  };
+  document.querySelectorAll('.playground-tab').forEach(btn => btn.addEventListener('click', () => showTab(btn.dataset.tab)));
+  showTab('a');
+}
+
+// Live interactive demo for Option A (Dark)
+(() => {
+  const host = document.querySelector('[data-interactive="a-dark"]');
+  if (!host) return;
+  const catalog = {
+    'default': { label: 'gemini-4-neon', levels: ['low', 'medium', 'high', 'xhigh'], def: 'high' },
+    'gemini-4-neon': { label: 'gemini-4-neon', levels: ['low', 'medium', 'high', 'xhigh'], def: 'high' },
+    'gemini-4-argon': { label: 'gemini-4-argon', levels: ['low', 'medium', 'high'], def: 'medium' },
+    'claude-sonnet-4-6': { label: 'claude-sonnet-4-6', levels: ['low', 'medium', 'high'], def: 'high' },
+    'gemini-3.8-flash': { label: 'gemini-3.8-flash', levels: [], def: '' },
+  };
+  let curModel = 'gemini-4-neon';
+  let curEffort = 'xhigh';
+  let notice = '';
+
+  const renderA = () => {
+    const info = catalog[curModel];
+    host.querySelectorAll('[data-a-list] [data-model]').forEach(btn => {
+      const sel = btn.dataset.model === curModel;
+      btn.classList.toggle('is-selected', sel);
+      const right = btn.querySelector('.pop-a-row-right');
+      const existingCheck = right.querySelector('svg');
+      if (sel && !existingCheck) {
+        right.insertAdjacentHTML('beforeend', '<svg class="ic" width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="var(--accent)" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M3.2 8.4 6.4 11.6 12.8 4.8"/></svg>');
+      } else if (!sel && existingCheck) {
+        existingCheck.remove();
+      }
+    });
+    const caliper = host.querySelector('[data-a-caliper]');
+    const pillModel = host.querySelector('[data-a-pill-model]');
+    const pillTicks = host.querySelector('[data-a-pill-ticks]');
+    const pillEffort = host.querySelector('[data-a-pill-effort]');
+    pillModel.textContent = info.label;
+
+    if (!info.levels.length) {
+      caliper.innerHTML = '<div class="caliper-head"><span class="caliper-label">推理强度</span><span style="font-family:var(--mono);font-size:12px;color:var(--text-muted)">固定推理</span></div>';
+      pillTicks.innerHTML = '';
+      pillEffort.textContent = '';
+      return;
+    }
+    const idx = Math.max(0, info.levels.indexOf(curEffort));
+    const p = info.levels.length > 1 ? idx / (info.levels.length - 1) : 1;
+    pillTicks.innerHTML = info.levels.map((_, i) => `<span class="${i <= idx ? 'on' : ''}"></span>`).join('');
+    pillEffort.textContent = info.levels[idx];
+    caliper.innerHTML = `
+      <div class="caliper-head">
+        <span class="caliper-label">推理强度</span>
+        <span class="caliper-readout">${info.levels[idx]}</span>
+      </div>
+      <div class="caliper-track" data-a-track>
+        <div class="caliper-rail"></div>
+        <div class="caliper-fill" style="transform: scaleX(${p});"></div>
+        <div class="caliper-ticks">${info.levels.map((_, i) => {
+          const sp = (i / (info.levels.length - 1)) * 100;
+          return `<span class="caliper-tick${i < idx ? ' is-passed' : ''}${i === idx ? ' is-current' : ''}" style="left:${sp}%"></span>`;
+        }).join('')}</div>
+        <div class="caliper-knob" style="left: calc(8px + (100% - 16px) * ${p});"></div>
+      </div>
+      <div class="caliper-stops">${info.levels.map((lv, i) => `<button type="button" class="caliper-stop${i === idx ? ' is-current' : ''}" data-lv="${lv}">${lv}</button>`).join('')}</div>
+      ${notice ? `<div class="caliper-whisper"><span class="caliper-whisper-dot"></span>${notice}</div>` : ''}
+    `;
+  };
+
+  host.addEventListener('click', (e) => {
+    const modelBtn = e.target.closest('[data-model]');
+    if (modelBtn) {
+      curModel = modelBtn.dataset.model;
+      const info = catalog[curModel];
+      notice = '';
+      if (info.levels.length && !info.levels.includes(curEffort)) {
+        const prev = curEffort;
+        curEffort = info.levels[info.levels.length - 1];
+        notice = `原 ${prev} 已就近适配至 ${curEffort}`;
+      }
+      renderA();
+      return;
+    }
+    const stopBtn = e.target.closest('[data-lv]');
+    if (stopBtn) {
+      curEffort = stopBtn.dataset.lv;
+      notice = '';
+      renderA();
+      return;
+    }
+    if (e.target.closest('[data-a-reset]')) {
+      curEffort = catalog[curModel].def || '';
+      notice = '';
+      renderA();
+    }
+  });
+})();
+</script>
+</body>
+</html>

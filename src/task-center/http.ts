@@ -171,7 +171,7 @@ export interface TaskCenterApiDeps {
     takeOver(stage: StageTask, actor: string): Promise<void>;
     interrupt(stage: StageTask, actor: string): Promise<number>;
     setPermissionMode?(stage: StageTask, mode: CockpitPermissionMode, actor: string): Promise<{ from: CockpitPermissionMode; seq?: number }>;
-    setModel?(stage: StageTask, model: string, actor: string): Promise<{ from: string; to: string; seq?: number; appliesNextTurn?: boolean }>;
+    setModel?(stage: StageTask, model: string, actor: string, effort?: string): Promise<{ from: string; to: string; seq?: number; appliesNextTurn?: boolean; effortFrom?: string; effortTo?: string }>;
     /** 能否接着这次尝试的会话（第五片） */
     resumeState(stage: StageTask): Promise<{ available: boolean; reason?: string }>;
     /** 工具审批（第三片）：允许这一次或拒绝；结构化提问时允许 = 提交 answers。返回回答的输入序号与被回答的请求 */
@@ -1135,15 +1135,16 @@ export function createTaskCenterHandler(deps: TaskCenterApiDeps): RequestListene
       const structuralFingerprint = (wi: WorkItem, st: StageTask, sess: ReturnType<typeof sessionForWorkItem>) => JSON.stringify([
         wi.updatedAt, wi.title, wi.archivedAt, st.attempts, st.status, st.agentId, st.resumedFrom, Boolean(st.resumeRequest),
         sess.state === 'running', sess.rounds.length, sess.sessionId, sess.worktree, sess.branch, sess.canAccept, sess.permissionMode,
-        sess.model, sess.effort, sess.handoff, sess.handoffReady, sess.hibernated, sess.retireAfterTurn, sess.retireReason,
+        sess.handoff, sess.handoffReady, sess.hibernated, sess.retireAfterTurn, sess.retireReason,
         sess.pendingSwitch, sess.changes, sess.resume, sess.restart,
         sess.workspace?.mode, sess.workspace?.state, sess.workspace?.branch, sess.workspace?.userBranch,
         sess.workspace?.pinned, sess.workspace?.appliedAt, sess.workspace?.hookError,
         sess.collaboration ?? null,
       ]);
-      /** 轮次以外、每次推送都整份带上的小字段（输入队列、审批、用量、目标状态等）的序列化，用来判断有没有变化 */
+      /** 轮次以外、每次推送都整份带上的小字段（输入队列、审批、用量、模型/推理强度、目标状态等）的序列化，用来判断有没有变化 */
       const sideFingerprint = (sess: ReturnType<typeof sessionForWorkItem>) => JSON.stringify([
         sess.state, sess.rounds.length, sess.pendingInputs, sess.approvals,
+        sess.model ?? null, sess.effort ?? null,
         sess.contextUsage, sess.goal ?? null, sess.systemEvents, sess.lastActivityAt, sess.waitingSince,
       ]);
 
@@ -1201,6 +1202,8 @@ export function createTaskCenterHandler(deps: TaskCenterApiDeps): RequestListene
             totalRounds: fastFull.rounds.length,
             pendingInputs: fastFull.pendingInputs,
             approvals: fastFull.approvals,
+            ...(fastFull.model ? { model: fastFull.model } : {}),
+            ...(fastFull.effort ? { effort: fastFull.effort } : {}),
             ...(fastFull.contextUsage ? { contextUsage: fastFull.contextUsage } : {}),
             goal: fastFull.goal ?? null,
             ...(fastFull.systemEvents ? { systemEvents: fastFull.systemEvents } : {}),
@@ -2719,18 +2722,27 @@ export function createTaskCenterHandler(deps: TaskCenterApiDeps): RequestListene
       } catch (error) {
         throw new HttpError(400, (error as Error).message);
       }
+      let targetEffort: string | undefined;
+      if (parsed.data.effort !== undefined) {
+        try { targetEffort = validateSessionEffort(parsed.data.effort); }
+        catch (error) { throw new HttpError(400, (error as Error).message); }
+      }
       if (!deps.cockpit.executor.setModel) throw new HttpError(409, '当前本机执行器不支持模型切换');
       try {
-        const change = await deps.cockpit.executor.setModel(stage, target, ADMIN_ACTOR);
+        const change = await deps.cockpit.executor.setModel(stage, target, ADMIN_ACTOR, targetEffort);
         if (change.from !== change.to) store.recordModelChange(stage, change.from, change.to, change.seq, ADMIN_ACTOR);
+        if (change.effortFrom !== undefined && change.effortTo !== undefined && change.effortFrom !== change.effortTo) {
+          store.recordEffortChange(stage, change.effortFrom, change.effortTo, change.seq, ADMIN_ACTOR);
+        }
         return send(res, 202, {
           model: change.to,
+          ...(change.effortTo !== undefined ? { effort: change.effortTo } : {}),
           ...(change.appliesNextTurn ? { appliesNextTurn: true } : {}),
           session: sessionForWorkItem(deps.cockpit, item, stage),
         });
       } catch (error) {
         const message = (error as Error).message;
-        throw new HttpError(/不支持模型|模型名称格式无效/.test(message) ? 400 : 409, message);
+        throw new HttpError(/不支持模型|模型名称格式无效|不支持思考强度|思考强度格式无效/.test(message) ? 400 : 409, message);
       }
     }
     const sessionEffort = /^\/api\/v1\/stages\/([^/]+)\/effort$/.exec(path);
