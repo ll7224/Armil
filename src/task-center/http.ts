@@ -1620,6 +1620,15 @@ export function createTaskCenterHandler(deps: TaskCenterApiDeps): RequestListene
           quotaState: 'unavailable' as const,
           modelCount: 0,
         }));
+      // 手动刷新（非懒刷新）同时恢复外部管理凭据/额度的非 OAuth 账号（host_default / relay / api_key）
+      if (!parsed.data.maxAgeMs && cockpit.engineAccounts) {
+        for (const engine of targets) {
+          const active = cockpit.engineAccounts.getActiveAccount(engine);
+          if (active && active.kind !== 'oauth' && active.status === 'auth_expired') {
+            cockpit.engineAccounts.markAccountReady(active.id);
+          }
+        }
+      }
       const cockpitProject = cockpitProjectConfig(getCockpitDefaultProjectId());
       const usageDataDir = cockpit.dataDir ?? cockpit.executor.dataDir;
       const usageByAccount = cockpit.engineAccounts && cockpit.cliScanner && usageDataDir

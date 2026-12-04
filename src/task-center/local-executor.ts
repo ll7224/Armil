@@ -2000,6 +2000,7 @@ export class LocalStageExecutor implements StageExecutor {
           sessionAccountPinned: Boolean(exactTarget || workItem.accountPinned),
           preferSessionAccount: Boolean(workItem.accountId),
           modelHint: requestedModel !== 'default' ? requestedModel : undefined,
+          allowAuthExpiredRetry: workItem.template === 'session',
         })
         : undefined;
       if (poolPick?.kind === 'picked') {
@@ -2740,12 +2741,14 @@ export class LocalStageExecutor implements StageExecutor {
         }
         if (record.engine === 'claude-code') {
           if (event.type === 'result') {
+            const isFreshLine = processedOffset > (this.record(stage)?.lastResultOffset ?? 0);
             if (event.is_error) {
               const errText = typeof event.result === 'string' ? event.result : typeof event.error === 'string' ? event.error : JSON.stringify(event.error ?? '');
               this.options.modelCatalog?.recordRuntimeAlert('claude-code', errText);
-              handleAccountFailure('claude-code', errText, processedOffset > (this.record(stage)?.lastResultOffset ?? 0));
+              handleAccountFailure('claude-code', errText, isFreshLine);
             } else {
               this.options.modelCatalog?.recordRuntimeHealthy('claude-code');
+              if (isFreshLine && record.accountId) this.options.engineAccounts?.markAccountReady(record.accountId);
             }
           } else if (event.type === 'assistant' && event.error) {
             const errText = typeof event.error === 'string' ? event.error : JSON.stringify(event.error);
@@ -2763,12 +2766,15 @@ export class LocalStageExecutor implements StageExecutor {
             }
           }
           if (event.method === 'turn/completed') {
+            const isFreshLine = processedOffset > (this.record(stage)?.lastResultOffset ?? 0);
             const turn = event.params?.turn as { status?: unknown; error?: { message?: unknown } } | undefined;
-            if (turn?.status === 'completed') this.options.modelCatalog?.recordRuntimeHealthy('codex');
-            else if (turn?.error) {
+            if (turn?.status === 'completed') {
+              this.options.modelCatalog?.recordRuntimeHealthy('codex');
+              if (isFreshLine && record.accountId) this.options.engineAccounts?.markAccountReady(record.accountId);
+            } else if (turn?.error) {
               const errText = String(turn.error.message ?? JSON.stringify(turn.error));
               this.options.modelCatalog?.recordRuntimeAlert('codex', errText);
-              handleAccountFailure('codex', errText, processedOffset > (this.record(stage)?.lastResultOffset ?? 0));
+              handleAccountFailure('codex', errText, isFreshLine);
             }
           } else if (event.error?.message) {
             const errText = String(event.error.message);
@@ -2779,6 +2785,7 @@ export class LocalStageExecutor implements StageExecutor {
           if (event.id !== undefined && !event.method && event.result && Object.hasOwn(event.result, 'stopReason')) {
             const isFreshLine = processedOffset > (this.record(stage)?.lastResultOffset ?? 0);
             this.options.modelCatalog?.recordRuntimeHealthy('agy');
+            if (isFreshLine && record.accountId) this.options.engineAccounts?.markAccountReady(record.accountId);
             if (isFreshLine && this.shouldAutoRefreshAgyQuota()) {
               void this.options.modelCatalog?.scheduleAgyQuotaRefresh({ accountId: record.accountId });
             }

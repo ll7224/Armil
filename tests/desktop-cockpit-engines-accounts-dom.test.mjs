@@ -595,3 +595,85 @@ test('AP-05 DOM: local agy login auto-expands paste box without double-opening b
     assert.equal(remoteOpened[0], loginPayload.authUrl);
   }
 });
+
+test('DOM: host_default & relay auth_expired accounts render recover CTA (not broken OAuth relogin) and recover via PATCH', async t => {
+  const hostClaude = {
+    id: 'host-claude-code',
+    engine: 'claude-code',
+    kind: 'host_default',
+    label: '本机默认',
+    enabled: true,
+    active: true,
+    status: 'auth_expired',
+    routeKind: 'relay',
+    routeLabel: '中转 · vm2api',
+    lastError: 'Failed to authenticate. API Error: 403 vm2api: API key has expired',
+    sortOrder: 0,
+    secretConfigured: false,
+    createdAt: at,
+    updatedAt: at,
+  };
+  const oauthExpired = {
+    id: 'claude-oauth-exp',
+    engine: 'claude-code',
+    kind: 'oauth',
+    label: 'Claude OAuth',
+    enabled: true,
+    active: false,
+    status: 'auth_expired',
+    routeKind: 'official',
+    routeLabel: 'Claude Max',
+    lastError: '401 unauthorized',
+    sortOrder: 100,
+    secretConfigured: false,
+    createdAt: at,
+    updatedAt: at,
+  };
+  const claudeFull = makeEngineFull('claude-code', {
+    activeAccountId: 'host-claude-code',
+    poolSummary: { total: 2, ready: 0, cooling: 0, authExpired: 2, rotationEnabled: false, rotationStrategy: 'priority' },
+    accounts: [hostClaude, oauthExpired],
+  });
+  const snap = {
+    available: true,
+    projects: [makeProject('p1', 'demo', '/repos/demo')],
+    agents: [{ id: 'local-claude', name: 'Claude Code', engine: 'claude-code', permissionMode: 'auto' }],
+    engines: [makeEngineStatus('claude-code', { routeKind: 'relay', routeLabel: '中转 · vm2api', activeAccountId: 'host-claude-code' })],
+    todayInterventions: { called: 0, proactive: 0, acceptance: 0, handoff: 0, escape: 0 },
+    items: [],
+  };
+  const patchPayloads = [];
+  const { until } = await mountCockpit(t, {
+    snapshot: snap,
+    routes: async (method, path, body) => {
+      if (method === 'GET' && path === '/api/v1/cockpit/engines') return Response.json({ engines: [claudeFull] });
+      if (method === 'PATCH' && path === '/api/v1/cockpit/accounts/host-claude-code') {
+        patchPayloads.push(body);
+        hostClaude.status = 'ready';
+        delete hostClaude.lastError;
+        claudeFull.poolSummary.ready = 1;
+        claudeFull.poolSummary.authExpired = 0;
+        return Response.json({ account: hostClaude, engine: claudeFull });
+      }
+      return undefined;
+    },
+  });
+
+  document.querySelector('[data-rail-popover-toggle="engines"]').click();
+  await until(() => document.querySelector('[data-open-engines-view="claude-code"]'));
+  document.querySelector('[data-open-engines-view="claude-code"]').click();
+  await until(() => document.querySelector('[data-ea-account="host-claude-code"]'));
+
+  // host_default relay must NOT show broken data-ea-relogin; must show data-ea-recover
+  assert.equal(document.querySelector('[data-ea-relogin="host-claude-code"]'), null);
+  const recoverBtn = document.querySelector('[data-ea-recover="host-claude-code"]');
+  assert.ok(recoverBtn, 'expected 恢复就绪 CTA button for host_default auth_expired');
+  // managed oauth account still keeps OAuth relogin CTA
+  assert.ok(document.querySelector('[data-ea-relogin="claude-oauth-exp"]'), 'expected 重新登录 CTA for managed oauth');
+
+  recoverBtn.click();
+  await until(() => patchPayloads.length === 1);
+  assert.deepEqual(patchPayloads[0], { recover: true });
+  await until(() => document.querySelector('[data-ea-account="host-claude-code"] .ea-status-tag')?.textContent?.includes('当前激活'));
+  assert.equal(document.querySelector('[data-ea-recover="host-claude-code"]'), null);
+});

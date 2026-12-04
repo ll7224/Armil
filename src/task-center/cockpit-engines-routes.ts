@@ -480,7 +480,30 @@ export async function handleCockpitEnginesRoute(
         ? [singleId]
         : ctx.engineAccounts.listAccounts(engine).filter(a => a.enabled && a.status !== 'unauthenticated').map(a => a.id);
       if (ctx.modelCatalog && targetIds.length > 0) {
-        await ctx.modelCatalog.refreshAccountsSerial(engine, targetIds, { force, activeAccountId: active?.id });
+        const probed = await ctx.modelCatalog.refreshAccountsSerial(engine, targetIds, { force, activeAccountId: active?.id });
+        if (force) {
+          for (const id of targetIds) {
+            const acct = ctx.engineAccounts.getAccount(id);
+            if (!acct || acct.status !== 'auth_expired' || acct.kind === 'oauth') continue;
+            if ((acct.kind === 'relay' || acct.kind === 'api_key') && acct.baseUrl) {
+              const secret = ctx.engineAccounts.readAccountSecret(acct.id);
+              const check = await ctx.authManager.testRelayConfig({
+                engine,
+                baseUrl: acct.baseUrl,
+                apiKey: secret?.apiKey,
+                authMode: acct.authMode,
+                headers: { ...(acct.config?.headers ?? {}), ...(secret?.headers ?? {}) },
+              }).catch(() => ({ ok: false, message: '' }));
+              if (check.ok) {
+                ctx.engineAccounts.markAccountReady(acct.id);
+                ctx.modelCatalog.recordRuntimeHealthy(engine);
+              }
+            } else if (probed[id]) {
+              ctx.engineAccounts.markAccountReady(acct.id);
+              ctx.modelCatalog.recordRuntimeHealthy(engine);
+            }
+          }
+        }
       }
       ctx.send(res, 200, { engine: buildEngineFullView(ctx, engine) });
     } catch (error) {
@@ -534,7 +557,14 @@ export async function handleCockpitEnginesRoute(
           ? { config: body.config as LocalAccountRecord['config'] | null }
           : {}),
         ...(typeof body.clearCooldown === 'boolean' ? { clearCooldown: body.clearCooldown } : {}),
+        ...(typeof body.recover === 'boolean' ? { recover: body.recover } : {}),
       });
+      if (
+        updated.status === 'ready'
+        && (body.recover === true || body.clearCooldown === true || body.apiKey !== undefined || body.baseUrl !== undefined || body.secretHeaders !== undefined)
+      ) {
+        ctx.modelCatalog?.recordRuntimeHealthy(updated.engine);
+      }
       ctx.send(res, 200, { account: updated, engine: buildEngineFullView(ctx, updated.engine) });
     } catch (error) {
       sendErr(error);

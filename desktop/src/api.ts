@@ -273,7 +273,7 @@ export class CoreClient {
   }
   updateCockpitAccount(
     accountId: string,
-    patch: { label?: string; enabled?: boolean; baseUrl?: string | null; apiKey?: string | null; clearCooldown?: boolean },
+    patch: { label?: string; enabled?: boolean; baseUrl?: string | null; apiKey?: string | null; clearCooldown?: boolean; recover?: boolean },
   ): Promise<{ account: import('./cockpit.js').CockpitAccountView; engine: import('./cockpit.js').CockpitEngineFullView }> {
     return this.request(`/api/v1/cockpit/accounts/${encodeURIComponent(accountId)}`, { method: 'PATCH', body: JSON.stringify(patch) });
   }

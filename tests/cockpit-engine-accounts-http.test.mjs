@@ -157,12 +157,19 @@ test('AP-03/04: cockpit engine & account HTTP routes cover scan, config, relay C
   assert.equal(enriched.poolSummary.total, 2);
   assert.equal(enriched.accountsPreview.length, 2);
 
-  // 7. Cooldown + clearCooldown via PATCH /accounts/:id
-  engineAccounts.markAccountCooling(relay1.body.account.id, '2026-12-03T00:00:00.000Z', '429');
+  // 7. Cooldown + clearCooldown & auth_expired recover via PATCH /accounts/:id
+  engineAccounts.markAccountCooling(relay1.body.account.id, new Date(Date.now() + 30 * 60_000).toISOString(), '429');
   assert.equal(engineAccounts.requireAccount(relay1.body.account.id).status, 'cooling');
   const cleared = await invokeRoute(ctx, 'PATCH', `/api/v1/cockpit/accounts/${relay1.body.account.id}`, { clearCooldown: true });
   assert.equal(cleared.status, 200);
   assert.equal(cleared.body.account.status, 'ready');
+
+  engineAccounts.markAccountAuthExpired(relay1.body.account.id, '403 vm2api: api_key_expired');
+  assert.equal(engineAccounts.requireAccount(relay1.body.account.id).status, 'auth_expired');
+  const recovered = await invokeRoute(ctx, 'PATCH', `/api/v1/cockpit/accounts/${relay1.body.account.id}`, { recover: true });
+  assert.equal(recovered.status, 200);
+  assert.equal(recovered.body.account.status, 'ready');
+  assert.equal(recovered.body.account.lastError, undefined);
 
   // 8. POST /sessions/:stageId/switch-account
   const wi = store.createWorkItem({ projectId: 'p1', template: 'session', title: 'S', goal: 'G' });

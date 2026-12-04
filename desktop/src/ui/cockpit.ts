@@ -2391,7 +2391,7 @@ export class CockpitApp {
       const optionsHtml = previewAccounts.map(acc => {
         const suffix = !acc.enabled ? ' (已停用)'
           : acc.status === 'cooling' ? ' (冷却中)'
-            : acc.status === 'auth_expired' ? ' (需重登)'
+            : acc.status === 'auth_expired' ? (acc.kind === 'oauth' ? ' (需重登)' : ' (需恢复)')
               : acc.status === 'unauthenticated' ? ' (未登录)'
                 : acc.kind === 'relay' ? ' (中转)'
                   : '';
@@ -3659,7 +3659,7 @@ export class CockpitApp {
         const opts = engineAccountsPreview.map(acc => {
           const tag = !acc.enabled ? ' · 停用'
             : acc.status === 'cooling' ? ' · 冷却'
-              : acc.status === 'auth_expired' ? ' · 需重登'
+              : acc.status === 'auth_expired' ? (acc.kind === 'oauth' ? ' · 需重登' : ' · 需恢复')
                 : acc.status === 'unauthenticated' ? ' · 未登录'
                   : acc.kind === 'relay' ? ' · 中转'
                     : '';

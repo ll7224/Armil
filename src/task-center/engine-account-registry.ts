@@ -184,6 +184,8 @@ export interface UpdateAccountPatch {
   cooldownReason?: string | null;
   lastError?: string | null;
   clearCooldown?: boolean;
+  /** 显式将 cooling / auth_expired（及非 OAuth 的 unauthenticated）账号恢复为 ready 并清除错误与冷却 */
+  recover?: boolean;
 }
 
 export interface UpsertProjectPolicyInput {
@@ -942,8 +944,23 @@ export class EngineAccountRegistry {
     let nextCooldownReason = patch.cooldownReason === undefined ? current.cooldownReason : (patch.cooldownReason ?? undefined);
     let nextLastError = patch.lastError === undefined ? current.lastError : (patch.lastError ?? undefined);
 
-    if (patch.clearCooldown) {
+    const credentialsUpdated = (current.kind === 'relay' || current.kind === 'api_key')
+      && (patch.apiKey !== undefined || patch.baseUrl !== undefined || patch.secretHeaders !== undefined);
+
+    if (patch.recover) {
+      if (nextStatus === 'cooling' || nextStatus === 'auth_expired' || (nextStatus === 'unauthenticated' && current.kind !== 'oauth')) {
+        nextStatus = 'ready';
+      }
+      nextCooldownUntil = undefined;
+      nextCooldownReason = undefined;
+      nextLastError = undefined;
+    } else if (patch.clearCooldown) {
       if (nextStatus === 'cooling') nextStatus = 'ready';
+      nextCooldownUntil = undefined;
+      nextCooldownReason = undefined;
+      nextLastError = undefined;
+    } else if (credentialsUpdated && (nextStatus === 'cooling' || nextStatus === 'auth_expired')) {
+      nextStatus = 'ready';
       nextCooldownUntil = undefined;
       nextCooldownReason = undefined;
       nextLastError = undefined;
@@ -1094,6 +1111,23 @@ export class EngineAccountRegistry {
       WHERE id = ?
     `).run(reason, at, accountId);
     this.emit({ kind: 'account', action: 'auth_expired', engine: acct.engine, accountId });
+    return this.requireAccount(accountId);
+  }
+
+  /** 将账号恢复为就绪态并清除冷却与上次错误（已就绪且无残余错误时为幂等空操作） */
+  markAccountReady(accountId: string): LocalAccountRecord | undefined {
+    const acct = this.getAccount(accountId);
+    if (!acct) return undefined;
+    if (acct.status === 'ready' && !acct.cooldownUntil && !acct.cooldownReason && !acct.lastError) {
+      return acct;
+    }
+    const at = this.nowIso();
+    this.db.prepare(`
+      UPDATE local_accounts
+      SET status = 'ready', cooldown_until = NULL, cooldown_reason = NULL, last_error = NULL, updated_at = ?
+      WHERE id = ?
+    `).run(at, accountId);
+    this.emit({ kind: 'account', action: 'updated', engine: acct.engine, accountId });
     return this.requireAccount(accountId);
   }
 

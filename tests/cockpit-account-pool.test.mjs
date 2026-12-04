@@ -6,6 +6,7 @@ import { join } from 'node:path';
 import { openDatabase } from '../src/task-center/db.ts';
 import { EngineAccountRegistry } from '../src/task-center/engine-account-registry.ts';
 import { AccountPoolSelector, parseCooldownUntilFromError } from '../src/task-center/account-pool.ts';
+import { classifyRuntimeAlert } from '../src/task-center/session-model.ts';
 
 function setupPool(t, quotas = new Map()) {
   const dir = mkdtempSync(join(tmpdir(), 'agent-os-ap04-pool-'));
@@ -92,4 +93,52 @@ test('AP-04: priority sticky, quota strategy, preempt threshold, project blockRe
   assert.equal(selector.pickAccount({ engine: 'claude-code', sessionAccountPinned: true, sessionAccountId: c1.id }).kind, 'none');
   registry.updateEngine('claude-code', { rotationEnabled: true, acknowledgeTos: true });
   assert.equal(selector.pickAccount({ engine: 'claude-code' }).account.id, c2.id);
+});
+
+test('relay auth_expired recovery: 403 quota errors cool down, and allowAuthExpiredRetry probes non-OAuth accounts without bypassing OAuth', t => {
+  // 1. 403 with explicit quota/balance wording classifies as quota_exceeded (temporary cooling), while api_key_expired remains auth_expired
+  assert.equal(classifyRuntimeAlert('API Error: 403 insufficient_quota: credit balance is too low')?.code, 'quota_exceeded');
+  assert.equal(classifyRuntimeAlert('HTTP 403: 账号额度不足，请充值')?.code, 'quota_exceeded');
+  assert.equal(classifyRuntimeAlert('Failed to authenticate. API Error: 403 vm2api: API key has expired (HTTP 403, api_key_expired)')?.code, 'auth_expired');
+
+  const { registry, selector } = setupPool(t);
+  const hostRelay = registry.ensureHostDefaultAccount('claude-code', { routeKind: 'relay', status: 'ready' });
+  const failRes = selector.recordRuntimeFailure(
+    'claude-code',
+    hostRelay.id,
+    'Failed to authenticate. API Error: 403 vm2api: API key has expired (HTTP 403, api_key_expired)',
+  );
+  assert.equal(failRes.transitioned, 'auth_expired');
+
+  // Default pickAccount still refuses auth_expired
+  const blocked = selector.pickAccount({ engine: 'claude-code' });
+  assert.equal(blocked.kind, 'none');
+  assert.match(blocked.reason, /恢复就绪|额度|密钥/);
+
+  // Explicit session retry (allowAuthExpiredRetry) probes externally managed host_default / relay accounts
+  const retried = selector.pickAccount({ engine: 'claude-code', allowAuthExpiredRetry: true });
+  assert.equal(retried.kind, 'picked');
+  assert.equal(retried.account.id, hostRelay.id);
+
+  const pinnedRetried = selector.pickAccount({
+    engine: 'claude-code',
+    sessionAccountId: hostRelay.id,
+    sessionAccountPinned: true,
+    allowAuthExpiredRetry: true,
+  });
+  assert.equal(pinnedRetried.kind, 'picked');
+  assert.equal(pinnedRetried.account.id, hostRelay.id);
+
+  // If another ready account exists with rotation enabled, prefer the ready account over auth_expired
+  const healthyRelay = registry.createAccount({ engine: 'claude-code', kind: 'relay', label: '健康中转', baseUrl: 'https://ok.example.com', apiKey: 'k2' });
+  registry.updateEngine('claude-code', { rotationEnabled: true, acknowledgeTos: true });
+  const preferHealthy = selector.pickAccount({ engine: 'claude-code', allowAuthExpiredRetry: true });
+  assert.equal(preferHealthy.kind, 'picked');
+  assert.equal(preferHealthy.account.id, healthyRelay.id);
+
+  // Managed isolated OAuth accounts still require explicit re-login even with allowAuthExpiredRetry
+  const oauth = registry.createAccount({ engine: 'agy', kind: 'oauth', label: 'OAuth 1', accountKey: 'sub:o1', status: 'ready' });
+  registry.markAccountAuthExpired(oauth.id, '401 unauthorized');
+  const oauthBlocked = selector.pickAccount({ engine: 'agy', allowAuthExpiredRetry: true });
+  assert.equal(oauthBlocked.kind, 'none');
 });

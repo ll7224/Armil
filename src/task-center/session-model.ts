@@ -236,12 +236,15 @@ export function classifyRuntimeAlert(rawText?: string | null): { code: CockpitEn
   if (typeof rawText !== 'string' || !rawText.trim()) return undefined;
   const text = rawText.trim();
   const lower = text.toLowerCase();
-  if (/\b(401|403)\b/.test(lower)
-    || /api[_ -]?key[_ -]?expired|invalid[_ -]?api[_ -]?key|authentication[_ -]?error|unauthorized|token[_ -]?expired|oauth.*expired|forbidden|authenticate\s*失败|no browser is available|agy\s+acp\s+--login|sign-in redirect/.test(lower)) {
+  if (/\b401\b/.test(lower)
+    || /api[_ -]?key[_ -]?expired|invalid[_ -]?api[_ -]?key|authentication[_ -]?error|unauthorized|token[_ -]?expired|oauth.*expired|authenticate\s*失败|no browser is available|agy\s+acp\s+--login|sign-in redirect/.test(lower)) {
     return { code: 'auth_expired', summary: redactAlertSummary(text) };
   }
-  if (/insufficient[_ -]?quota|quota[_ -]?exceeded|individual\s+quota\s+reached|quota\s+reached|billing|credit balance|spend[_ -]?limit|usage[_ -]?limit/.test(lower)) {
+  if (/insufficient[_ -]?quota|quota[_ -]?exceeded|individual\s+quota\s+reached|quota\s+reached|billing|credit\s+balance|spend[_ -]?limit|usage[_ -]?limit|余额不足|额度不足|额度已用尽|欠费/.test(lower)) {
     return { code: 'quota_exceeded', summary: redactAlertSummary(text) };
+  }
+  if (/\b403\b/.test(lower) || /forbidden/.test(lower)) {
+    return { code: 'auth_expired', summary: redactAlertSummary(text) };
   }
   if (/\b429\b/.test(lower) || /rate[_ -]?limit|too many requests/.test(lower)) {
     return { code: 'rate_limited', summary: redactAlertSummary(text) };
