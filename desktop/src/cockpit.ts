@@ -881,6 +881,7 @@ export interface SessionStreamPatch {
   approvals: StageApproval[];
   model?: SessionModelState;
   effort?: SessionEffortState;
+  collaboration?: SessionCollaborationState | null;
   contextUsage?: SessionContextUsage;
   goal?: SessionGoalState | null;
   systemEvents?: SessionSystemEvent[];
@@ -944,6 +945,10 @@ export function applySessionStreamPatch(item: CockpitItem, patch: SessionStreamP
   };
   if (patch.model !== undefined) nextSession.model = patch.model;
   if (patch.effort !== undefined) nextSession.effort = patch.effort;
+  if (patch.collaboration !== undefined) {
+    if (patch.collaboration === null) delete nextSession.collaboration;
+    else nextSession.collaboration = patch.collaboration;
+  }
   if (patch.contextUsage !== undefined) nextSession.contextUsage = patch.contextUsage;
   if (patch.goal !== undefined) {
     if (patch.goal === null) delete nextSession.goal;
@@ -1560,17 +1565,26 @@ export function isCollabCallbackText(text: string | undefined): boolean {
 export function parseCollabCallbackSummary(text: string): { headline: string; count: number; items: string[] } {
   const trimmed = text.trim();
   if (trimmed.startsWith('[协作额度已追加]')) {
-    return { headline: '协作额度已追加，主控继续推进', count: 0, items: [] };
+    return { headline: '协作额度已追加 · 主控继续', count: 0, items: [] };
   }
   const items: string[] = [];
+  const compactItems: string[] = [];
   for (const line of trimmed.split('\n')) {
     const m = /^###\s+子任务\s+`[^`]+`\s+·\s+(.+)$/.exec(line.trim());
-    if (m) items.push(m[1].trim());
+    if (!m) continue;
+    const raw = m[1].trim();
+    items.push(raw);
+    // 将 "Codex / codex-2/gpt-6-astra · readonly · 复检 #2" 提纯为 "Codex 复检 #2"，去掉原始模型 slug 与英文 mode
+    const parts = raw.split(/\s*·\s*/).map(p => p.trim()).filter(Boolean);
+    const firstPart = parts[0] ?? raw;
+    const agentOnly = firstPart.split(/\s*\/\s*/)[0]?.trim() || firstPart;
+    const recheckPart = parts.find(p => /^复检\s*#\d+$/.test(p));
+    compactItems.push(recheckPart ? `${agentOnly} ${recheckPart}` : agentOnly);
   }
   const count = items.length || 1;
-  const headline = items.length > 0
-    ? `协作回传 · ${items.slice(0, 2).join(' + ')}${items.length > 2 ? ` 等 ${items.length} 项` : ''}`
-    : `协作回传 · ${count} 个子任务结果已交回主控`;
+  const headline = compactItems.length > 0
+    ? `${compactItems.slice(0, 2).join(' + ')}${compactItems.length > 2 ? ` 等 ${compactItems.length} 项` : ''} 已回传 · 主控继续`
+    : `${count} 个子任务已回传 · 主控继续`;
   return { headline, count, items };
 }
 

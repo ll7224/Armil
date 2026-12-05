@@ -146,6 +146,11 @@ export function createCockpitDelegationCoordinator(deps: DelegationRuntimeDeps):
     async continueChildSession(delegation: DelegationRecord, _worktree: string, prompt: string) {
       await deliverToStage(delegation.childWorkItemId, delegation.childStageId, prompt);
     },
+    async syncChildPermissionMode(delegation: DelegationRecord, permissionMode) {
+      const childStage = store.getStageTask(delegation.childStageId);
+      if (!childStage) return;
+      await executor.syncChildPermissionMode(childStage, permissionMode, 'core');
+    },
     async stopChildSession(delegation: DelegationRecord, reason: string) {
       const childStage = store.getStageTask(delegation.childStageId);
       if (!childStage) return;

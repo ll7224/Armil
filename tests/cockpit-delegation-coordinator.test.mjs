@@ -18,6 +18,7 @@ function createHarness() {
   const startedChildren = [];
   const continuedChildren = [];
   const stoppedChildren = [];
+  const syncedPermissions = [];
   const wokenParents = [];
   let parentRunningTurn = true;
   let parentPermissionMode = 'auto';
@@ -62,6 +63,7 @@ function createHarness() {
     buildParentContextBriefing: () => '【父会话背景摘要】已重构 auth.ts 与 session.ts',
     startChildSession: (d, wt, prompt) => { startedChildren.push({ d, wt, prompt }); },
     continueChildSession: (d, wt, prompt) => { continuedChildren.push({ d, wt, prompt }); },
+    syncChildPermissionMode: (d, permissionMode) => { syncedPermissions.push({ delegationId: d.id, permissionMode }); },
     stopChildSession: (d, reason) => { stoppedChildren.push({ d, reason }); },
     wakeParentSession: (parentId, stageId, msg, ids) => {
       if (wakeShouldThrow) throw new Error('simulated wakeup transient error');
@@ -77,7 +79,7 @@ function createHarness() {
   const coordinator = new DelegationCoordinator(store, runtime, dir, () => nowMs);
   return {
     dir, db, store, parent, parentStage, coordinator,
-    startedChildren, continuedChildren, stoppedChildren, wokenParents,
+    startedChildren, continuedChildren, stoppedChildren, syncedPermissions, wokenParents,
     setNow: ms => { nowMs = ms; },
     advanceMs: ms => { nowMs += ms; },
     setParentRunning: v => { parentRunningTurn = v; },
@@ -393,6 +395,66 @@ test('B+C backend: SOTA reviewer model/effort auto-applies on delegate, strategy
     assert.equal(dispatched.delegations[1].targetModel, 'claude-opus-4-6');
     assert.equal(dispatched.delegations[1].targetEffort, 'max');
     assert.equal(startedChildren.length, 3);
+  } finally {
+    h.cleanup();
+  }
+});
+
+test('Subtask permissions strictly follow parent permission mode on delegate, --continue, manual dispatch, and live parent switch', async () => {
+  const h = createHarness();
+  try {
+    const { store, coordinator, parent, parentStage, syncedPermissions } = h;
+    const attached = coordinator.attachParentSession(parent.id, parentStage.id, 1);
+
+    // 1. Parent is in bypassPermissions while local-claude default is auto -> child MUST inherit bypassPermissions (no silent downgrade!)
+    h.setParentPermissionMode('bypassPermissions');
+    const delRes = await sendFileBoxRequest({
+      dir: attached.collabDir,
+      nonce: attached.nonce,
+      stageId: parentStage.id,
+    }, 'delegate', {
+      to: 'local-claude',
+      title: '跟随主会话全量放开校验',
+      task: '只读核查测试覆盖',
+      mode: 'readonly',
+    });
+    assert.equal(delRes.ok, true);
+    const d1 = store.getDelegation(delRes.data.delegationId);
+    assert.equal(d1.effectivePermissionMode, 'bypassPermissions', 'child must follow parent bypassPermissions instead of downgrading to agent default auto');
+    assert.equal(store.getWorkItem(d1.childWorkItemId).permissionMode, 'bypassPermissions');
+
+    // 2. Parent switches down to default -> syncChildPermissionsFromParent propagates immediately to DB & runtime
+    h.setParentPermissionMode('default');
+    const syncedCount = await coordinator.syncChildPermissionsFromParent(parent.id, 'default');
+    assert.equal(syncedCount, 1);
+    assert.equal(store.getDelegation(d1.id).effectivePermissionMode, 'default');
+    assert.equal(store.getWorkItem(d1.childWorkItemId).permissionMode, 'default');
+    assert.deepEqual(syncedPermissions.at(-1), { delegationId: d1.id, permissionMode: 'default' });
+
+    // 3. Finish child, upgrade parent back to bypassPermissions, then --continue -> child upgrades to bypassPermissions & syncs runtime before launch!
+    await coordinator.onChildRoundSettled(d1.childStageId, { sessionState: 'review', conclusion: '首轮完成' });
+    h.setParentPermissionMode('bypassPermissions');
+    const contRes = await sendFileBoxRequest({
+      dir: attached.collabDir,
+      nonce: attached.nonce,
+      stageId: parentStage.id,
+    }, 'delegate', {
+      continueDelegationId: d1.id,
+      task: '第二轮复检',
+    });
+    assert.equal(contRes.ok, true);
+    assert.equal(store.getDelegation(d1.id).effectivePermissionMode, 'bypassPermissions');
+    assert.equal(store.getWorkItem(d1.childWorkItemId).permissionMode, 'bypassPermissions');
+    assert.deepEqual(syncedPermissions.at(-1), { delegationId: d1.id, permissionMode: 'bypassPermissions' });
+
+    // 4. Manual dispatch also follows parent bypassPermissions even for agent with default auto
+    await coordinator.onChildRoundSettled(d1.childStageId, { sessionState: 'review', conclusion: '复检通过' });
+    const manual = await coordinator.dispatchManualDelegations(parent.id, {
+      targetAgentId: 'local-claude',
+      mode: 'readonly',
+      title: '手动补派跟随权限',
+    });
+    assert.equal(manual.delegations[0].effectivePermissionMode, 'bypassPermissions');
   } finally {
     h.cleanup();
   }

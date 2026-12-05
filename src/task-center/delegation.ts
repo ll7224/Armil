@@ -59,6 +59,8 @@ export interface SessionCollaborationPolicy {
   strategy: CollaborationStrategy;
   /** 指定兜底/复核专家清单（Agent + 强模型 + 推理强度）；verify 取首位，dual_review 取前两位 */
   reviewers?: CollaborationReviewerSpec[];
+  /** 策略最近一次开启或切换为 verify/dual_review 的时间戳（ISO），用于避免误把策略生效前的历史轮标为漏检 */
+  strategyActivatedAt?: string;
   /** 允许委派的目标驾驶舱 Agent ID 列表；空数组或未指定表示允许当前项目全部已就绪本地 Agent */
   allowedAgentIds?: string[];
   /** 单次用户指令链允许的最大自动委派次数（默认 6） */
@@ -136,10 +138,15 @@ export function normalizeCollaborationPolicy(
     : undefined;
   const strategy = normalizeCollaborationStrategy(raw?.strategy);
   const reviewers = normalizeCollaborationReviewers(raw?.reviewers);
+  const strategyActivatedAt = Boolean(raw?.enabled) && strategy !== 'auto'
+    && typeof raw?.strategyActivatedAt === 'string' && raw.strategyActivatedAt.trim()
+    ? raw.strategyActivatedAt.trim()
+    : undefined;
   return {
     enabled: Boolean(raw?.enabled),
     strategy,
     ...(reviewers ? { reviewers } : {}),
+    ...(strategyActivatedAt ? { strategyActivatedAt } : {}),
     ...(allowedAgentIds && allowedAgentIds.length > 0 ? { allowedAgentIds } : {}),
     maxDelegationsPerChain: maxPerChain,
     maxParallelReadonly: maxParallel,
