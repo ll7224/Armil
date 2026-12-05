@@ -33,6 +33,14 @@ export const GOAL_ICONS = {
   collapse: goalIcon('<path d="M14.4 7.2h-3.6V3.6M3.6 10.8h3.6v3.6"/>', 15),
 } as const;
 
+/** 输入框「＋」统一添加菜单图标（Reicon 18px/1.5px 规范，纯 currentColor）。 */
+export const COMPOSER_ADD_ICONS = {
+  plus: goalIcon('<path d="M9 3.75v10.5M3.75 9h10.5"/>', 16),
+  paperclip: goalIcon('<path d="M12.2 5.2 6.6 10.8a1.7 1.7 0 0 0 2.4 2.4l5.8-5.8a3.2 3.2 0 0 0-4.5-4.5l-6 6a4.7 4.7 0 0 0 6.6 6.6l4.6-4.6"/>', 18),
+  check: '<svg class="icon" viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3.2 8.4 6.4 11.6 12.8 4.8"/></svg>',
+  closeTiny: '<svg class="icon" viewBox="0 0 16 16" width="12" height="12" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" aria-hidden="true"><path d="m4.5 4.5 7 7M11.5 4.5l-7 7"/></svg>',
+} as const;
+
 /**
  * 各 Agent 执行引擎标识图标（24×24 视框，16×16 展示）。
  * 实心、具象的品牌化标识：主体用 currentColor 随 `.is-engine-*` 的品牌色与亮暗主题变化，

@@ -265,6 +265,19 @@ test('Goal Dock Bar DOM: Codex / Claude / agy capabilities, inline confirm, defa
       target.session.goal = { ...target.session.goal, objective: body.objective, tokenBudget: body.tokenBudget ?? null };
       return Response.json({ ok: true, goal: target.session.goal });
     }
+    if (path === '/api/v1/stages/st-wi-none/goal' && method === 'POST') {
+      const target = items.find(i => i.workItem.id === 'wi-none');
+      target.session.goal = {
+        objective: body.objective,
+        status: 'active',
+        tokenBudget: null,
+        startedAt: new Date().toISOString(),
+        updatedAt: new Date().toISOString(),
+        source: 'user',
+        capabilities: makeGoalCapabilities('codex'),
+      };
+      return Response.json({ ok: true, goal: target.session.goal });
+    }
     if (path === '/api/v1/stages/st-wi-codex/permission-mode' && method === 'POST') {
       const target = items.find(i => i.workItem.id === 'wi-codex');
       target.session.permissionMode = body.mode;
@@ -325,20 +338,65 @@ test('Goal Dock Bar DOM: Codex / Claude / agy capabilities, inline confirm, defa
   t.after(() => app.stop());
 
   await app.start();
-  await until(() => Boolean(root.querySelector('[data-session="wi-codex"]')) && !root.querySelector('[data-new-goal-toggle]')?.disabled, 3000, 'nav rendered and online');
+  await until(() => Boolean(root.querySelector('[data-session="wi-codex"]')) && !root.querySelector('[data-composer-add-toggle="new"]')?.disabled, 3000, 'nav rendered and online');
 
   // 1. Sidebar badges: active/budgetLimited have badge, wi-none does NOT
   assert.ok(root.querySelector('[data-session="wi-codex"] [data-sidebar-goal-badge="active"]'));
   assert.ok(root.querySelector('[data-session="wi-codex-budget"] [data-sidebar-goal-badge="budgetLimited"]'));
   assert.equal(root.querySelector('[data-session="wi-none"] [data-sidebar-goal-badge]'), null);
 
-  // 2. Session without goal occupies ZERO DOM space
+  // 2. Session without goal occupies ZERO DOM space & supports unified '+' menu to arm/submit goal (plus handoff guard)
   root.querySelector('[data-session="wi-none"]').click();
   await until(() => Boolean(root.querySelector('[data-session-compose]')), 3000, 'wi-none rendered');
   const noneSlot = root.querySelector('[data-session-goal-bar]');
   assert.equal(noneSlot.hidden, true);
   assert.equal(noneSlot.innerHTML, '');
   assert.equal(root.querySelector('.session-compose-wrap').classList.contains('has-goal-dock'), false);
+  assert.equal(root.querySelector('[data-session-goal-chip]').hidden, true);
+  assert.equal(root.querySelector('[data-composer-goal-clear="session"]'), null);
+
+  root.querySelector('[data-composer-add-toggle="session"]').click();
+  await until(() => root.querySelector('[data-composer-add-popover="session"]')?.hidden === false, 3000, 'session add popover opened');
+  assert.ok(root.querySelector('[data-composer-add-popover="session"] [data-attach]'));
+  const sessionGoalItem = root.querySelector('[data-composer-add-goal="session"]');
+  assert.equal(sessionGoalItem.dataset.goalAction, 'toggle');
+  sessionGoalItem.click();
+  await until(() => Boolean(root.querySelector('[data-composer-goal-clear="session"]')), 3000, 'session goal armed chip visible');
+  assert.equal(root.querySelector('[data-composer-add-popover="session"]').hidden, true, 'popover closes after toggling goal');
+  assert.match(root.querySelector('[data-composer-editor="session"]').dataset.placeholder, /输入目标与验收标准/);
+
+  // Arming handoff clears armed goal draft and disables goal option in '+' menu
+  root.querySelector('[data-session-switch-agent="local-claude"]').click();
+  await until(() => root.querySelector('[data-session-goal-chip]').hidden === true, 3000, 'handoff clears armed session goal');
+  root.querySelector('[data-composer-add-toggle="session"]').click();
+  await until(() => root.querySelector('[data-composer-add-popover="session"]')?.hidden === false, 3000, 'session add popover opened during handoff');
+  assert.equal(root.querySelector('[data-composer-add-goal="session"]').disabled, true, 'goal option disabled during handoff');
+  assert.match(root.querySelector('[data-composer-add-goal="session"]').textContent, /交接中不可用/);
+  root.querySelector('[data-session-switch-cancel]').click();
+  await until(() => root.querySelector('[data-session-switch-strip]').hidden === true, 3000, 'handoff cancelled');
+
+  // Re-arm session goal via '+' menu and submit plain text to start goal directly
+  root.querySelector('[data-composer-add-toggle="session"]').click();
+  await until(() => root.querySelector('[data-composer-add-popover="session"]')?.hidden === false, 3000, 'session add popover re-opened');
+  root.querySelector('[data-composer-add-goal="session"]').click();
+  await until(() => Boolean(root.querySelector('[data-composer-goal-clear="session"]')), 3000, 'session goal re-armed');
+  const noneForm = root.querySelector('[data-session-compose]');
+  const noneInput = noneForm.querySelector('textarea[name="input"]');
+  noneInput.value = '补全所有边界单测并跑绿';
+  noneInput.dispatchEvent(new dom.window.Event('input', { bubbles: true }));
+  noneForm.dispatchEvent(new dom.window.Event('submit', { bubbles: true, cancelable: true }));
+  await until(() => Boolean(root.querySelector('[data-goal-dock]')), 3000, 'session goal dock appeared after submitting armed draft');
+  const noneSetCall = calls.find(c => c.path === '/api/v1/stages/st-wi-none/goal' && c.method === 'POST');
+  assert.deepEqual(noneSetCall.body, { objective: '补全所有边界单测并跑绿' });
+  assert.equal(root.querySelector('[data-session-goal-chip]').hidden, true, 'armed chip clears after goal created');
+
+  // Existing active goal in session: '+' menu shows inspect action and opens Goal Dock Bar drawer
+  root.querySelector('[data-composer-add-toggle="session"]').click();
+  await until(() => root.querySelector('[data-composer-add-popover="session"]')?.hidden === false, 3000, 'session add popover opened with active goal');
+  assert.equal(root.querySelector('[data-composer-add-goal="session"]').dataset.goalAction, 'inspect');
+  root.querySelector('[data-composer-add-goal="session"]').click();
+  await until(() => Boolean(root.querySelector('[data-goal-drawer]')), 3000, 'clicking inspect goal in + menu expands goal dock');
+  assert.equal(root.querySelector('[data-composer-add-popover="session"]').hidden, true);
 
   // 3. Codex active goal: collapsed single row, pause/clear/expand, default permission soft hint, continuation collapse
   root.querySelector('[data-session="wi-codex"]').click();
@@ -440,31 +498,45 @@ test('Goal Dock Bar DOM: Codex / Claude / agy capabilities, inline confirm, defa
   root.querySelector('[data-goal-clear-confirm]').click();
   await until(() => calls.some(c => c.path === '/api/v1/stages/st-wi-agy/goal' && c.query.confirmInterrupt === 'true'), 3000, 'agy confirmed interrupt clear');
 
-  // 7. New-session composer: ◎ 目标 toggle + placeholder sync + 1-click off with /goal prefix + Codex-only budget + publish payload
+  // 7. New-session composer: unified '+' menu (attachments + goal, no token budget) + placeholder sync + Escape + 1-click chip off + publish payload
   root.querySelector('[data-new-session]').click();
-  await until(() => Boolean(root.querySelector('[data-new-goal-toggle]')), 3000, 'new session goal toggle rendered');
-  const toggleBtn = root.querySelector('[data-new-goal-toggle]');
-  assert.equal(toggleBtn.getAttribute('aria-pressed'), 'false');
-  assert.equal(root.querySelector('[data-new-goal-budget]'), null);
+  await until(() => Boolean(root.querySelector('[data-composer-add-toggle="new"]')), 3000, 'new session + trigger rendered');
+  assert.equal(root.querySelector('[data-new-goal-wrap]').hidden, true, 'inactive goal chip occupies zero space');
+  assert.equal(root.querySelector('[data-composer-goal-clear="new"]'), null);
+  assert.equal(root.querySelector('[data-new-goal-budget]'), null, 'no token budget field in composer');
 
-  toggleBtn.click();
-  await until(() => root.querySelector('[data-new-goal-toggle]')?.getAttribute('aria-pressed') === 'true', 3000, 'new goal toggle activated');
+  // Open '+' menu & close with Escape restoring focus
+  const newAddBtn = root.querySelector('[data-composer-add-toggle="new"]');
+  newAddBtn.click();
+  await until(() => root.querySelector('[data-composer-add-popover="new"]')?.hidden === false, 3000, 'new add popover opened');
+  assert.ok(root.querySelector('[data-composer-add-popover="new"] [data-attach]'), 'attachments entry inside + menu');
+  assert.equal(root.querySelector('[data-composer-add-goal="new"]').getAttribute('aria-checked'), 'false');
+  root.querySelector('[data-composer-add-goal="new"]').dispatchEvent(new dom.window.KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }));
+  await until(() => root.querySelector('[data-composer-add-popover="new"]')?.hidden === true, 3000, 'Escape closes + popover');
+  assert.equal(dom.window.document.activeElement, root.querySelector('[data-composer-add-toggle="new"]'));
+
+  // Activate goal mode via '+' menu -> auto closes popover, updates placeholder, reveals active bottom chip
+  root.querySelector('[data-composer-add-toggle="new"]').click();
+  await until(() => root.querySelector('[data-composer-add-popover="new"]')?.hidden === false, 3000, 'new add popover re-opened');
+  root.querySelector('[data-composer-add-goal="new"]').click();
+  await until(() => Boolean(root.querySelector('[data-composer-goal-clear="new"]')), 3000, 'new goal active chip revealed');
+  assert.equal(root.querySelector('[data-composer-add-popover="new"]').hidden, true, 'popover closes on goal select');
+  assert.equal(root.querySelector('[data-new-goal-wrap]').hidden, false);
+  assert.equal(root.querySelector('[data-new-goal-budget]'), null, 'still no token budget field when active');
   assert.match(root.querySelector('[data-composer-editor="new"]').dataset.placeholder, /输入目标与验收标准/);
 
   const newForm = root.querySelector('[data-session-new]');
   const newMirror = newForm.querySelector('textarea[name="goal"]');
   newMirror.value = '/goal 修复所有 TypeScript 编译错误';
   newMirror.dispatchEvent(new dom.window.Event('input', { bubbles: true }));
-  root.querySelector('[data-new-goal-toggle]').click();
-  await until(() => root.querySelector('[data-new-goal-toggle]')?.getAttribute('aria-pressed') === 'false', 3000, '1-click off disables toggle & strips /goal');
+  root.querySelector('[data-composer-goal-clear="new"]').click();
+  await until(() => root.querySelector('[data-new-goal-wrap]')?.hidden === true, 3000, '1-click chip off disables goal & strips /goal');
   assert.equal(root.querySelector('[data-composer-editor="new"]').textContent, '修复所有 TypeScript 编译错误');
 
-  root.querySelector('[data-new-goal-toggle]').click();
-  await until(() => root.querySelector('[data-new-goal-toggle]')?.getAttribute('aria-pressed') === 'true', 3000, 'new goal toggle re-activated');
-  const budgetInput = root.querySelector('[data-new-goal-budget]');
-  assert.ok(budgetInput, 'Codex shows token budget input in new-session composer');
-  budgetInput.value = '300k';
-  budgetInput.dispatchEvent(new dom.window.Event('input', { bubbles: true }));
+  root.querySelector('[data-composer-add-toggle="new"]').click();
+  await until(() => root.querySelector('[data-composer-add-popover="new"]')?.hidden === false, 3000, 'new add popover opened again');
+  root.querySelector('[data-composer-add-goal="new"]').click();
+  await until(() => Boolean(root.querySelector('[data-composer-goal-clear="new"]')), 3000, 'new goal re-activated');
 
   newMirror.value = '/goal 修复所有 TypeScript 编译错误';
   newMirror.dispatchEvent(new dom.window.Event('input', { bubbles: true }));
@@ -477,7 +549,5 @@ test('Goal Dock Bar DOM: Codex / Claude / agy capabilities, inline confirm, defa
   assert.deepEqual(pubCall.body.goalMode, {
     enabled: true,
     objective: '修复所有 TypeScript 编译错误',
-    tokenBudget: 300_000,
   });
-  assert.match(root.querySelector('[data-goal-tokens]').textContent, /预算 300k tokens/);
 });
