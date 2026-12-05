@@ -526,7 +526,7 @@
 }
 .cockpit-composer { container-type: inline-size; display: flex; flex-direction: column; border: 1px solid var(--border); border-radius: var(--radius-xl); background: var(--composer); box-shadow: var(--composer-shadow); transition: box-shadow 150ms var(--ease), border-color 150ms var(--ease); }
 .cockpit-composer:focus-within { border-color: var(--grid-strong); box-shadow: var(--composer-shadow-focus); }
-.cockpit-composer .cockpit-ghost-select, .cockpit-composer .cockpit-attach-btn { border-radius: var(--radius-sm); }
+.cockpit-composer .cockpit-ghost-select { border-radius: var(--radius-sm); }
 .composer-editor-wrap { position: relative; min-width: 0; }
 .composer-value-mirror { position: absolute; width: 1px; height: 1px; padding: 0; margin: -1px; overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap; border: 0; opacity: 0; pointer-events: none; }
 .composer-editor { display: block; position: relative; width: 100%; border: 0; background: transparent; color: var(--text-primary); font: 400 14px/1.6 var(--ui); padding: var(--space-4) 20px var(--space-3); min-height: 92px; max-height: 320px; overflow-y: auto; outline: none; white-space: pre-wrap; overflow-wrap: anywhere; word-break: break-word; caret-color: var(--accent); cursor: text; }
@@ -703,7 +703,7 @@
 .cockpit-me-whisper-dot { width: 4px; height: 4px; border-radius: 50%; background: var(--accent); flex: none; }
 .cockpit-effort-error { font-size: 12px; color: var(--stop); font-weight: 600; padding-top: 2px; }
 @media (prefers-reduced-motion: reduce) {
-  .cockpit-picker-popover { animation: none; }
+  .cockpit-picker-popover, .composer-add-popover { animation: none; }
   .cockpit-session-dot.is-running::after { animation: none; }
   .cockpit-me-ticks.is-syncing .cockpit-me-tick.is-on:last-of-type,
   .cockpit-me-engine-dot.is-syncing { animation: none; }
@@ -1320,8 +1320,6 @@ button.session-switch-row[aria-checked="true"] { background: var(--handoff-soft)
 .composer-attachment[data-state="failed"] .composer-attachment-status { color: var(--ink-2); font-family: var(--ui); }
 .composer-attachment-remove { flex: none; width: 24px; height: 24px; border: 0; border-radius: 4px; background: transparent; color: var(--ink-3); font-size: 16px; line-height: 1; cursor: pointer; }
 .composer-attachment-remove:hover, .composer-attachment-remove:focus-visible { background: var(--sunk); color: var(--ink); }
-.cockpit-attach-btn { flex: none; display: inline-grid; place-items: center; width: 28px; height: 28px; padding: 0; border-radius: var(--radius-sm); color: var(--ink-2); }
-.cockpit-attach-btn:hover:not(:disabled) { background: var(--sunk); color: var(--ink); }
 .session-compose-lead { display: inline-flex; align-items: center; gap: 8px; min-width: 0; }
 .cockpit-composer.is-dragover { border-color: var(--run); border-style: dashed; box-shadow: 0 0 0 3px var(--run-soft); }
 .session-user .session-attachments { grid-column: 2; }
@@ -2457,10 +2455,22 @@ button.session-switch-row[aria-checked="true"] { background: var(--handoff-soft)
 .cockpit-policy-choices { flex-basis: 100%; display: flex; flex-wrap: wrap; gap: 8px 16px; }
 
 /* 目标模式停靠条（Goal Dock Bar，参照 Codex 桌面端紧贴输入框上方咬合形态） */
-:root { --goal-dock-bg: #f0f0f3; }
-:root[data-theme="dark"] { --goal-dock-bg: #171719; }
+:root {
+  --goal-dock-bg: #f0f0f3;
+  --composer-add-bg: #f1f1f4;
+  --composer-add-popover-bg: var(--canvas);
+}
+:root[data-theme="dark"] {
+  --goal-dock-bg: #171719;
+  --composer-add-bg: rgba(255, 255, 255, 0.07);
+  --composer-add-popover-bg: #202023;
+}
 @media (prefers-color-scheme: dark) {
-  :root:not([data-theme="light"]) { --goal-dock-bg: #171719; }
+  :root:not([data-theme="light"]) {
+    --goal-dock-bg: #171719;
+    --composer-add-bg: rgba(255, 255, 255, 0.07);
+    --composer-add-popover-bg: #202023;
+  }
 }
 
 .goal-dock-slot { max-width: 880px; margin: 0 auto; min-width: 0; }
@@ -2670,38 +2680,247 @@ button.session-switch-row[aria-checked="true"] { background: var(--handoff-soft)
   color: var(--text-secondary);
 }
 
-/* 新建会话目标模式开关与 Codex 预算输入 */
-.cockpit-goal-new-wrap {
+/* 输入框统一「＋」添加菜单与底栏按需活跃目标标签（与输入框等宽、4px 栅格、90/10 中性克制） */
+.composer-add-anchor {
+  position: relative;
   display: inline-flex;
   align-items: center;
-  gap: 4px;
-  min-width: 0;
-  flex: 0 1 auto;
+  flex: none;
 }
-.cockpit-goal-toggle { gap: 4px; }
-.cockpit-goal-toggle-icon { display: inline-grid; place-items: center; }
-.cockpit-goal-toggle.is-active {
-  border-color: var(--accent);
+.composer-add-trigger {
+  flex: none;
+  display: inline-grid;
+  place-items: center;
+  width: 28px;
+  height: 28px;
+  padding: 0;
+  gap: 0;
+  border: 1px solid transparent;
+  border-radius: 50%;
+  background: var(--composer-add-bg);
+  color: var(--text-secondary);
+  cursor: pointer;
+  transition: background-color 140ms var(--ease), border-color 140ms var(--ease), color 140ms var(--ease);
+}
+.composer-add-trigger svg {
+  width: 16px;
+  height: 16px;
+  display: block;
+}
+.composer-add-trigger:hover:not(:disabled) {
+  background: var(--surface-hover);
+  color: var(--text-primary);
+}
+.composer-add-trigger.is-open {
+  border-color: color-mix(in srgb, var(--accent) 44%, transparent);
   background: var(--accent-soft);
   color: var(--accent);
 }
-.cockpit-goal-budget-pill {
+.composer-add-trigger.is-open:hover:not(:disabled) {
+  background: var(--accent-soft);
+  color: var(--accent);
+}
+.composer-add-trigger.is-disabled,
+.composer-add-trigger:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+.composer-add-trigger.is-disabled:hover,
+.composer-add-trigger:disabled:hover {
+  background: var(--composer-add-bg);
+  color: var(--text-secondary);
+  border-color: transparent;
+}
+
+.composer-add-popover {
+  position: fixed;
+  z-index: 56;
+  max-width: calc(100vw - 24px);
+  max-height: calc(100dvh - 24px);
+  overflow-y: auto;
+  padding: var(--space-2);
+  border: 1px solid var(--grid-strong);
+  border-radius: 20px;
+  background: var(--composer-add-popover-bg);
+  color: var(--text-primary);
+  box-shadow: var(--popover-shadow);
+  transform-origin: bottom center;
+  animation: cockpit-popover-in 150ms var(--ease);
+}
+.composer-add-popover[data-placement="sheet"] {
+  z-index: 62;
+}
+.composer-add-popover[hidden] { display: none; }
+.composer-add-section {
+  padding: 6px 12px;
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--text-secondary);
+  user-select: none;
+}
+.composer-add-list {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+.composer-add-item {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  width: 100%;
+  min-height: 40px;
+  padding: 8px 12px;
+  border: 0;
+  border-radius: var(--radius-md);
+  background: transparent;
+  color: var(--text-primary);
+  text-align: left;
+  cursor: pointer;
+  transition: background-color 120ms var(--ease), color 120ms var(--ease);
+}
+.composer-add-item:hover:not(:disabled),
+.composer-add-item:focus-visible {
+  background: var(--surface-hover);
+  outline: none;
+}
+.composer-add-item.is-selected {
+  background: var(--accent-soft);
+}
+.composer-add-item.is-selected:hover:not(:disabled),
+.composer-add-item.is-selected:focus-visible {
+  background: color-mix(in srgb, var(--accent) 16%, transparent);
+}
+.composer-add-item.is-disabled,
+.composer-add-item:disabled {
+  opacity: 0.48;
+  cursor: not-allowed;
+}
+.composer-add-item-icon {
+  flex: none;
+  display: inline-grid;
+  place-items: center;
+  width: 24px;
+  height: 24px;
+  color: var(--text-secondary);
+}
+.composer-add-item:hover:not(:disabled) .composer-add-item-icon {
+  color: var(--text-primary);
+}
+.composer-add-item.is-selected .composer-add-item-icon {
+  color: var(--accent);
+}
+.composer-add-item-body {
+  flex: 1 1 auto;
+  min-width: 0;
+  display: flex;
+  align-items: baseline;
+  gap: 10px;
+}
+.composer-add-item-title {
+  flex: none;
+  font-size: 14px;
+  font-weight: 500;
+  color: var(--text-primary);
+  white-space: nowrap;
+}
+.composer-add-item-desc {
+  flex: 1 1 auto;
+  min-width: 0;
+  font-size: 13px;
+  font-weight: 400;
+  color: var(--text-secondary);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.composer-add-item-tail {
+  flex: none;
+  font-size: 12px;
+  color: var(--text-secondary);
+  white-space: nowrap;
+}
+.composer-add-item-status {
+  flex: none;
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--accent);
+  white-space: nowrap;
+}
+.composer-add-item-check {
+  flex: none;
+  display: inline-grid;
+  place-items: center;
+  color: var(--accent);
+}
+
+/* 底栏按需活跃目标标签（未开启时 hidden 零占位，开启后无框轻态不抢自主协作重心） */
+.cockpit-goal-new-wrap,
+.cockpit-goal-session-wrap {
   display: inline-flex;
   align-items: center;
-  margin: 0;
+  min-width: 0;
+  flex: none;
 }
-.cockpit-goal-budget-input {
-  width: 84px;
+.cockpit-goal-new-wrap[hidden],
+.cockpit-goal-session-wrap[hidden] {
+  display: none;
+}
+.composer-goal-active {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  flex: none;
+}
+.composer-goal-sep {
+  width: 1px;
+  height: 14px;
+  background: var(--grid-strong);
+  margin: 0 4px 0 3px;
+  flex: none;
+}
+.composer-goal-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
   height: 28px;
-  padding: 0 8px;
-  border: 1px solid var(--border);
+  padding: 0 6px 0 8px;
+  border: 0;
   border-radius: var(--radius-sm);
-  background: var(--canvas);
-  color: var(--text-primary);
-  font-size: 12px;
+  background: transparent;
+  color: var(--accent);
+  font: 500 12.5px/1 var(--ui);
+  white-space: nowrap;
+  cursor: pointer;
+  transition: background-color 140ms var(--ease), color 140ms var(--ease);
 }
-.cockpit-goal-budget-input:focus { outline: none; border-color: var(--accent); }
-.cockpit-goal-budget-input::placeholder { color: var(--text-secondary); opacity: 0.8; }
+.composer-goal-chip:hover:not(:disabled) {
+  background: var(--accent-soft);
+}
+.composer-goal-chip:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: -2px;
+}
+.composer-goal-chip:disabled {
+  opacity: 0.48;
+  cursor: not-allowed;
+}
+.composer-goal-chip-icon {
+  display: inline-grid;
+  place-items: center;
+  flex: none;
+}
+.composer-goal-chip-close {
+  display: inline-grid;
+  place-items: center;
+  width: 18px;
+  height: 18px;
+  border-radius: 4px;
+  color: var(--text-secondary);
+  transition: color 140ms var(--ease);
+}
+.composer-goal-chip:hover:not(:disabled) .composer-goal-chip-close {
+  color: var(--accent);
+}
 
 /* 对话流：目标校验步与自动续跑折叠轮 */
 .session-flow-goal-check { cursor: default; }
@@ -2786,6 +3005,7 @@ button.session-switch-row[aria-checked="true"] { background: var(--handoff-soft)
   .goal-dock { margin: 0 8px; }
   .goal-dock-tokens,
   .goal-dock-tokens-sep { display: none; }
+  .composer-add-item-tail { display: none; }
 }
 
 /* ===== 驾驶舱三引擎自主协作与主从子会话编排（CD-04 / CD-05，遵循 DESIGN.md 4 语义色与 4px 栅格） ===== */

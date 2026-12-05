@@ -65,15 +65,20 @@ export interface ComposerButton {
 }
 
 /**
- * 圆形按钮按状态换图标与动作；在跑且输入框有字时追加优先（④A），准备交接时交接优先。
+ * 圆形按钮按状态换图标与动作；在跑且输入框有字时追加优先（④A），准备交接时交接优先；
+ * 预备目标模式时禁止退回「打断」，空内容置灰提示填写目标描述，有内容直接发送设置目标。
  * @param target 已选好的交接目标（准备交接）的名字
  * @param queuedTarget 已登记、等这一轮结束的交接目标的名字
  */
-export function composerButton(input: { state: SessionState; hasContent: boolean; canInterrupt: boolean; target?: string; queuedTarget?: string }): ComposerButton {
+export function composerButton(input: { state: SessionState; hasContent: boolean; canInterrupt: boolean; target?: string; queuedTarget?: string; goalArmed?: boolean }): ComposerButton {
   if (input.queuedTarget) return { mode: 'switch-queued', type: 'button', title: `这一轮结束后交给 ${input.queuedTarget} · 点击取消`, ariaLabel: `取消交给 ${input.queuedTarget}` };
   if (input.target) {
     const when = input.state === 'running' ? '，这一轮结束后交接' : '';
     return { mode: 'switch', type: 'submit', title: `交给 ${input.target}${when}（⌘↩）`, ariaLabel: `交给 ${input.target}` };
+  }
+  if (input.goalArmed) {
+    if (input.hasContent) return { mode: 'send', type: 'submit', title: '设置目标（⌘↩）', ariaLabel: '设置目标' };
+    return { mode: 'idle', type: 'submit', title: '填写目标描述后发送，开启目标模式', ariaLabel: '设置目标' };
   }
   if (input.state === 'running' && input.hasContent) return { mode: 'append', type: 'submit', title: '追加要求，它做完当前这一步后看到（⌘↩）', ariaLabel: '追加' };
   if (input.state === 'running' && input.canInterrupt) return { mode: 'interrupt', type: 'button', title: '打断这一轮', ariaLabel: '打断' };
