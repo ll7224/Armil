@@ -6,6 +6,7 @@ import { join } from 'node:path';
 import { openDatabase } from '../src/task-center/db.ts';
 import { TaskStore } from '../src/task-center/store.ts';
 import { DelegationCoordinator } from '../src/task-center/delegation-coordinator.ts';
+import { buildParentCollaborationHint, buildTurnCollaborationDirective } from '../src/task-center/delegation-briefing.ts';
 import { sendFileBoxRequest } from '../src/task-center/delegation-ipc.ts';
 
 function createHarness() {
@@ -322,6 +323,76 @@ test('Review regressions: wakeup failure rollback, --include-context on delegate
     assert.equal(h.coordinator.buildCollaborationState(h.parent.id).autoResumePaused, true, 'must reflect undelivered paused chain');
     await h.coordinator.setAutoResumePaused(h.parent.id, false);
     assert.equal(h.wokenParents.length, 2, 'unpausing must unpause undelivered chain and wake parent');
+  } finally {
+    h.cleanup();
+  }
+});
+
+test('B+C backend: SOTA reviewer model/effort auto-applies on delegate, strategy briefing embeds exact flags, and dispatchManualDelegations runs dual_review with configured SOTA models', async () => {
+  const h = createHarness();
+  try {
+    const { store, coordinator, parent, parentStage, startedChildren } = h;
+    store.updateWorkItemCollaboration(parent.id, {
+      enabled: true,
+      strategy: 'dual_review',
+      reviewers: [
+        { agentId: 'local-codex', model: 'gpt-5.3-codex', effort: 'xhigh', focus: '边界与回归' },
+        { agentId: 'local-claude', model: 'claude-opus-4-6', effort: 'max', focus: '架构与简洁性' },
+      ],
+      maxDelegationsPerChain: 6,
+      maxParallelReadonly: 3,
+      maxDepth: 1,
+      longRunRemindMinutes: 30,
+    });
+
+    const policy = coordinator.effectivePolicy(parent.id);
+    const allowed = coordinator.resolveAllowedAgents(parent.id);
+    const hint = buildParentCollaborationHint(policy, allowed);
+    assert.match(hint, /双引擎并行复核/);
+    assert.match(hint, /--to local-codex --model gpt-5\.3-codex --effort xhigh/);
+    assert.match(hint, /--to local-claude --model claude-opus-4-6 --effort max/);
+
+    const turnDir = buildTurnCollaborationDirective(policy, allowed);
+    assert.ok(turnDir && /双引擎并行复核/.test(turnDir));
+
+    // 1. Agent delegates via File-Box WITHOUT specifying --model or --effort -> coordinator auto-applies configured SOTA model & effort!
+    const attached = coordinator.attachParentSession(parent.id, parentStage.id, 1);
+    const res = await sendFileBoxRequest({
+      dir: attached.collabDir,
+      nonce: attached.nonce,
+      stageId: parentStage.id,
+    }, 'delegate', {
+      to: 'local-codex',
+      title: '自动继承 SOTA 模型校验',
+      task: '核查边界条件',
+      mode: 'readonly',
+    });
+    assert.equal(res.ok, true);
+    assert.equal(res.data.targetModel, 'gpt-5.3-codex');
+    assert.equal(res.data.targetEffort, 'xhigh');
+    const createdChild = store.getWorkItem(store.getDelegation(res.data.delegationId).childWorkItemId);
+    assert.equal(createdChild.model, 'gpt-5.3-codex');
+    assert.equal(createdChild.effort, 'xhigh');
+
+    // Finish first child so dual_review manual dispatch can launch 2 concurrent children cleanly
+    await coordinator.onChildRoundSettled(store.getDelegation(res.data.delegationId).childStageId, {
+      sessionState: 'review',
+      conclusion: '首轮核查完毕',
+    });
+
+    // 2. Manual dual_review preset dispatch launches both configured SOTA reviewers in parallel!
+    const dispatched = await coordinator.dispatchManualDelegations(parent.id, {
+      preset: 'dual_review',
+      roundNumber: 2,
+    });
+    assert.equal(dispatched.delegations.length, 2);
+    assert.equal(dispatched.delegations[0].targetAgentId, 'local-codex');
+    assert.equal(dispatched.delegations[0].targetModel, 'gpt-5.3-codex');
+    assert.equal(dispatched.delegations[0].targetEffort, 'xhigh');
+    assert.equal(dispatched.delegations[1].targetAgentId, 'local-claude');
+    assert.equal(dispatched.delegations[1].targetModel, 'claude-opus-4-6');
+    assert.equal(dispatched.delegations[1].targetEffort, 'max');
+    assert.equal(startedChildren.length, 3);
   } finally {
     h.cleanup();
   }

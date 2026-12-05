@@ -31,6 +31,7 @@ export interface DelegationIpcDelegateParams {
   task: string;
   mode?: DelegationMode;
   model?: string;
+  effort?: string;
   files?: string[];
   includeContext?: boolean;
   continueDelegationId?: string;

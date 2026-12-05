@@ -223,6 +223,7 @@ interface LocalRecord {
   collabDir?: string;
   collabNonce?: string;
   collabHintInjected?: boolean;
+  collabPolicySignature?: string;
   isDelegationChild?: boolean;
   delegationMode?: DelegationMode;
   delegationParentWorkItemId?: string;
@@ -244,6 +245,11 @@ export interface LocalDelegationHooks {
     nonce: string;
     stageId: string;
     hintText: string;
+    policySignature?: string;
+  };
+  buildTurnCollaborationDirective?(parentWorkItemId: string, lastSignature?: string): {
+    policySignature: string;
+    directive?: string;
   };
   onChildApprovalChanged(childStageId: string, hasPending: boolean): void;
   onChildRateLimited(childStageId: string, detail: string): void;
@@ -2343,6 +2349,7 @@ export class LocalStageExecutor implements StageExecutor {
         collabDir: parentCollabAttachment.collabDir,
         collabNonce: parentCollabAttachment.nonce,
         ...(collabHintInjected ? { collabHintInjected: true } : {}),
+        ...(collabHintInjected && parentCollabAttachment.policySignature ? { collabPolicySignature: parentCollabAttachment.policySignature } : {}),
       } : {}),
       ...(isDelegationChild ? {
         isDelegationChild: true,
@@ -5921,13 +5928,28 @@ export class LocalStageExecutor implements StageExecutor {
     let record = this.record(stage);
     const delivered = this.attachments.deliver(stage.workItemId, attachments);
     let body = withAttachmentNote(text, delivered);
-    if (record?.collaborationEnabled && !record.isDelegationChild && !record.collabHintInjected) {
-      const attached = this.delegationHooks?.attachParentSession(stage.workItemId, stage.id, stage.attempts, record.collabNonce);
-      if (attached?.hintText) {
-        body = `${attached.hintText}\n\n${body}`;
+    if (record?.collaborationEnabled && !record.isDelegationChild && actor !== 'core') {
+      if (!record.collabHintInjected) {
+        const attached = this.delegationHooks?.attachParentSession(stage.workItemId, stage.id, stage.attempts, record.collabNonce);
+        if (attached?.hintText) {
+          body = `${attached.hintText}\n\n${body}`;
+        }
+        record = {
+          ...record,
+          collabHintInjected: true,
+          ...(attached?.policySignature ? { collabPolicySignature: attached.policySignature } : {}),
+        };
+        writeJson(join(this.dir(stage), 'local.json'), record);
+      } else if (this.delegationHooks?.buildTurnCollaborationDirective) {
+        const turnInfo = this.delegationHooks.buildTurnCollaborationDirective(stage.workItemId, record.collabPolicySignature);
+        if (turnInfo.directive) {
+          body = `${turnInfo.directive}\n\n${body}`;
+        }
+        if (turnInfo.policySignature && turnInfo.policySignature !== record.collabPolicySignature) {
+          record = { ...record, collabPolicySignature: turnInfo.policySignature };
+          writeJson(join(this.dir(stage), 'local.json'), record);
+        }
       }
-      record = { ...record, collabHintInjected: true };
-      writeJson(join(this.dir(stage), 'local.json'), record);
     }
     const publicSkills = skills.length
       ? { skills: skills.map(s => ({ name: s.name, ...(s.displayName ? { displayName: s.displayName } : {}), ...(s.scope ? { scope: s.scope } : {}) })) }

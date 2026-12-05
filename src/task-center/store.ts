@@ -4714,6 +4714,7 @@ export class TaskStore {
       targetAgentId: row.target_agent_id as string,
       targetEngine: row.target_engine as string,
       ...(row.target_model != null ? { targetModel: row.target_model as string } : {}),
+      ...(row.target_effort != null ? { targetEffort: row.target_effort as string } : {}),
       effectivePermissionMode: row.effective_permission_mode as UnifiedCockpitPermissionMode,
       mode: row.mode as DelegationMode,
       title: row.title as string,
@@ -4752,38 +4753,38 @@ export class TaskStore {
   }
 
   getDelegation(id: string): DelegationRecord | undefined {
-    const row = this.db.prepare('SELECT * FROM session_delegations WHERE id = ?').get(id) as Row | undefined;
+    const row = this.db.prepare('SELECT d.*, cw.effort AS target_effort FROM session_delegations d LEFT JOIN work_items cw ON cw.id = d.child_work_item_id WHERE d.id = ?').get(id) as Row | undefined;
     return row ? this.toDelegationRecord(row) : undefined;
   }
 
   getDelegationByChildStage(childStageId: string): DelegationRecord | undefined {
-    const row = this.db.prepare('SELECT * FROM session_delegations WHERE child_stage_id = ?').get(childStageId) as Row | undefined;
+    const row = this.db.prepare('SELECT d.*, cw.effort AS target_effort FROM session_delegations d LEFT JOIN work_items cw ON cw.id = d.child_work_item_id WHERE d.child_stage_id = ?').get(childStageId) as Row | undefined;
     return row ? this.toDelegationRecord(row) : undefined;
   }
 
   getDelegationByClientRequest(parentStageId: string, clientRequestId: string): DelegationRecord | undefined {
-    const row = this.db.prepare('SELECT * FROM session_delegations WHERE parent_stage_id = ? AND client_request_id = ?')
+    const row = this.db.prepare('SELECT d.*, cw.effort AS target_effort FROM session_delegations d LEFT JOIN work_items cw ON cw.id = d.child_work_item_id WHERE d.parent_stage_id = ? AND d.client_request_id = ?')
       .get(parentStageId, clientRequestId) as Row | undefined;
     return row ? this.toDelegationRecord(row) : undefined;
   }
 
   listDelegationsForParent(parentWorkItemId: string): DelegationRecord[] {
-    const rows = this.db.prepare('SELECT * FROM session_delegations WHERE parent_work_item_id = ? ORDER BY created_at ASC, chain_seq ASC, id ASC')
+    const rows = this.db.prepare('SELECT d.*, cw.effort AS target_effort FROM session_delegations d LEFT JOIN work_items cw ON cw.id = d.child_work_item_id WHERE d.parent_work_item_id = ? ORDER BY d.created_at ASC, d.chain_seq ASC, d.id ASC')
       .all(parentWorkItemId) as Row[];
     return rows.map(row => this.toDelegationRecord(row));
   }
 
   listActiveDelegations(parentWorkItemId?: string): DelegationRecord[] {
     const rows = parentWorkItemId
-      ? this.db.prepare(`SELECT * FROM session_delegations WHERE parent_work_item_id = ? AND status IN ('queued', 'running', 'waiting_approval', 'rate_limited') ORDER BY created_at ASC`).all(parentWorkItemId) as Row[]
-      : this.db.prepare(`SELECT * FROM session_delegations WHERE status IN ('queued', 'running', 'waiting_approval', 'rate_limited') ORDER BY created_at ASC`).all() as Row[];
+      ? this.db.prepare(`SELECT d.*, cw.effort AS target_effort FROM session_delegations d LEFT JOIN work_items cw ON cw.id = d.child_work_item_id WHERE d.parent_work_item_id = ? AND d.status IN ('queued', 'running', 'waiting_approval', 'rate_limited') ORDER BY d.created_at ASC`).all(parentWorkItemId) as Row[]
+      : this.db.prepare(`SELECT d.*, cw.effort AS target_effort FROM session_delegations d LEFT JOIN work_items cw ON cw.id = d.child_work_item_id WHERE d.status IN ('queued', 'running', 'waiting_approval', 'rate_limited') ORDER BY d.created_at ASC`).all() as Row[];
     return rows.map(row => this.toDelegationRecord(row));
   }
 
   listUndeliveredDelegations(parentWorkItemId?: string): DelegationRecord[] {
     const rows = parentWorkItemId
-      ? this.db.prepare('SELECT * FROM session_delegations WHERE parent_work_item_id = ? AND delivered_to_parent = 0 ORDER BY created_at ASC, chain_seq ASC').all(parentWorkItemId) as Row[]
-      : this.db.prepare('SELECT * FROM session_delegations WHERE delivered_to_parent = 0 ORDER BY created_at ASC, chain_seq ASC').all() as Row[];
+      ? this.db.prepare('SELECT d.*, cw.effort AS target_effort FROM session_delegations d LEFT JOIN work_items cw ON cw.id = d.child_work_item_id WHERE d.parent_work_item_id = ? AND d.delivered_to_parent = 0 ORDER BY d.created_at ASC, d.chain_seq ASC').all(parentWorkItemId) as Row[]
+      : this.db.prepare('SELECT d.*, cw.effort AS target_effort FROM session_delegations d LEFT JOIN work_items cw ON cw.id = d.child_work_item_id WHERE d.delivered_to_parent = 0 ORDER BY d.created_at ASC, d.chain_seq ASC').all() as Row[];
     return rows.map(row => this.toDelegationRecord(row));
   }
 
@@ -4865,6 +4866,7 @@ export class TaskStore {
     targetAgentId: string;
     targetEngine: string;
     targetModel?: string;
+    targetEffort?: string;
     effectivePermissionMode: UnifiedCockpitPermissionMode;
     mode: DelegationMode;
     title: string;
@@ -4923,6 +4925,7 @@ export class TaskStore {
         requestedAgents: { develop: input.targetAgentId },
         permissionMode: input.effectivePermissionMode,
         ...(input.targetModel ? { model: input.targetModel } : {}),
+        ...(input.targetEffort ? { effort: input.targetEffort } : {}),
         workspaceMode: parent.workspaceMode ?? 'local',
         parentWorkItemId: parent.id,
       }, at);
@@ -5098,6 +5101,7 @@ export class TaskStore {
     targetAgentId: string;
     targetEngine: string;
     targetModel?: string;
+    targetEffort?: string;
     effectivePermissionMode: UnifiedCockpitPermissionMode;
     cancelReason: string;
     clientRequestId: string;
@@ -5156,6 +5160,7 @@ export class TaskStore {
         requestedAgents: { develop: input.targetAgentId },
         permissionMode: input.effectivePermissionMode,
         ...(input.targetModel ? { model: input.targetModel } : {}),
+        ...(input.targetEffort ? { effort: input.targetEffort } : {}),
         workspaceMode: parent.workspaceMode ?? 'local',
         parentWorkItemId: parent.id,
       }, at);

@@ -3,10 +3,15 @@ import assert from 'node:assert/strict';
 import { JSDOM } from 'jsdom';
 import {
   activeDelegationsConfirmHtml,
+  collabCallbackInputHtml,
   collaborationComposerControlHtml,
+  collaborationComposerPipelineHtml,
   collaborationDockBarHtml,
+  collaborationTimelineWorkbenchHtml,
   delegationApprovalCardsHtml,
   delegationFeedCardsHtml,
+  roundCollaborationStepperHtml,
+  sessionCollabHeaderPillHtml,
   sidebarChildDelegationsHtml,
 } from '../desktop/src/ui/delegation-ui.ts';
 import { processesDialogHtml } from '../desktop/src/ui/processes-settings.ts';
@@ -151,18 +156,20 @@ test('CD-05 pure renderers: feed single/parallel cards, dock bar, bubbling appro
   }, AGENTS, true);
   assert.match(expandedSidebar, /data-sidebar-open-dlg="d1"/);
 
-  // Composer control & popover (DESIGN.md zero-prose rule: no .collab-popover-desc; sole-checked Agent disabled)
+  // Composer control & popover (B+C strategy topology cards + zero /collab-* text stuffing; sole-checked Agent disabled)
   const popoverHtml = collaborationComposerControlHtml({
     scope: 'new',
-    policy: { enabled: true, maxDelegationsPerChain: 8, allowedAgentIds: ['codex'] },
+    policy: { enabled: true, strategy: 'auto', maxDelegationsPerChain: 8, allowedAgentIds: ['codex'] },
     agents: AGENTS,
     popoverOpen: true,
   });
   assert.match(popoverHtml, /data-collab-popover="new"/);
   assert.doesNotMatch(popoverHtml, /collab-popover-desc/, 'DESIGN.md forbids explanatory paragraph inside popover');
   assert.match(popoverHtml, /value="codex" checked disabled/, 'sole checked agent must be disabled to prevent empty snap-back');
-  assert.match(popoverHtml, /data-collab-insert-skill="collab-verify"/);
-  assert.match(popoverHtml, /data-collab-insert-skill="collab-dual-review"/);
+  assert.match(popoverHtml, /data-collab-strategy="auto"/);
+  assert.match(popoverHtml, /data-collab-strategy="verify"/);
+  assert.match(popoverHtml, /data-collab-strategy="dual_review"/);
+  assert.doesNotMatch(popoverHtml, /data-collab-insert-skill/, 'B+C must not render raw /collab-* text-stuffing buttons');
   assert.match(popoverHtml, /value="8"/);
 
   // 409 confirm bar
@@ -509,4 +516,421 @@ test('CD-05 JSDOM interactive flow: feed cards, sidebar child open -> right work
     calls.some(c => c.path === '/api/v1/stages/st-p1/accept' && c.search.includes('stopActiveDelegations=1')),
     'clicking proceed should retry with stopActiveDelegations=1',
   );
+});
+
+test('B+C fusion pure renderers: SOTA reviewer model/effort picker, pipeline preview, top telemetry pill, timeline drawer, missed-review guard & structured callback node', () => {
+  const richAgents = [
+    {
+      id: 'agy',
+      name: 'Antigravity',
+      engine: 'agy',
+      permissionMode: 'auto',
+      defaultModel: 'gemini-4-neon',
+      models: [
+        { value: 'default', label: '默认', source: 'default', supportedEfforts: ['low', 'medium', 'high', 'xhigh'] },
+        { value: 'gemini-4-neon', label: 'gemini-4-neon', source: 'runtime', supportedEfforts: ['low', 'medium', 'high', 'xhigh'] },
+      ],
+    },
+    {
+      id: 'codex',
+      name: 'Codex',
+      engine: 'codex',
+      permissionMode: 'auto',
+      defaultModel: 'gpt-5.3-codex',
+      models: [
+        { value: 'default', label: '默认', source: 'default', supportedEfforts: ['medium', 'high', 'xhigh'] },
+        { value: 'gpt-5.3-codex', label: 'gpt-5.3-codex', source: 'catalog', supportedEfforts: ['medium', 'high', 'xhigh'] },
+      ],
+    },
+    {
+      id: 'claude',
+      name: 'Claude',
+      engine: 'claude-code',
+      permissionMode: 'auto',
+      defaultModel: 'claude-opus-4-6',
+      models: [
+        { value: 'default', label: '默认', source: 'default', supportedEfforts: ['low', 'medium', 'high', 'max'] },
+        { value: 'claude-opus-4-6', label: 'claude-opus-4-6', source: 'catalog', supportedEfforts: ['low', 'medium', 'high', 'max'] },
+      ],
+    },
+  ];
+
+  // 1. Popover with verify + SOTA reviewer model & effort
+  const verifyPopover = collaborationComposerControlHtml({
+    scope: 'session',
+    policy: {
+      enabled: true,
+      strategy: 'verify',
+      reviewers: [{ agentId: 'codex', model: 'gpt-5.3-codex', effort: 'xhigh', focus: '兜底校验' }],
+      maxDelegationsPerChain: 6,
+    },
+    agents: richAgents,
+    parentAgentId: 'agy',
+    popoverOpen: true,
+    focusedReviewerSlot: 0,
+    envReady: true,
+  });
+  assert.match(verifyPopover, /data-collab-reviewer-slot="0"/);
+  assert.match(verifyPopover, /data-collab-reviewer-model="session"/);
+  assert.match(verifyPopover, /value="gpt-5\.3-codex" selected/);
+  assert.match(verifyPopover, /data-effort-value="xhigh"/);
+  assert.match(verifyPopover, /本轮已就绪/);
+
+  // 2. Embedded pipeline preview inside composer (zero prompt pollution)
+  const pipelineHtml = collaborationComposerPipelineHtml({
+    scope: 'session',
+    policy: {
+      enabled: true,
+      strategy: 'dual_review',
+      reviewers: [
+        { agentId: 'codex', model: 'gpt-5.3-codex', effort: 'xhigh', focus: '边界与回归' },
+        { agentId: 'claude', model: 'claude-opus-4-6', effort: 'max', focus: '架构与简洁性' },
+      ],
+    },
+    agents: richAgents,
+    parentAgentId: 'agy',
+  });
+  assert.match(pipelineHtml, /data-collab-composer-pipeline="session"/);
+  assert.match(pipelineHtml, /Antigravity 执行/);
+  assert.match(pipelineHtml, /gpt-5\.3-codex · xhigh/);
+  assert.match(pipelineHtml, /claude-opus-4-6 · max/);
+  assert.match(pipelineHtml, /data-collab-open-reviewer="session" data-reviewer-slot="1"/);
+
+  // 3. Top header telemetry pill across states
+  const runningPill = sessionCollabHeaderPillHtml({
+    collab: {
+      policy: { enabled: true, strategy: 'verify', maxDelegationsPerChain: 6, maxParallelReadonly: 3, maxDepth: 1, longRunRemindMinutes: 30 },
+      activeChainUsed: 1,
+      activeChainLimit: 6,
+      waitingForDelegations: true,
+      autoResumePaused: false,
+      envReady: true,
+      delegations: [makeDelegation({ id: 'd_pill', targetAgentId: 'codex', targetEngine: 'codex', targetModel: 'gpt-5.3-codex', targetEffort: 'xhigh', status: 'running' })],
+    },
+    agents: richAgents,
+    sessionRunning: false,
+    timelineOpen: false,
+  });
+  assert.match(runningPill, /data-collab-timeline-open/);
+  assert.match(runningPill, /Codex 协作中/);
+
+  const idleUnrunPill = sessionCollabHeaderPillHtml({
+    collab: {
+      policy: { enabled: true, strategy: 'verify', maxDelegationsPerChain: 6, maxParallelReadonly: 3, maxDepth: 1, longRunRemindMinutes: 30 },
+      activeChainUsed: 0,
+      activeChainLimit: 6,
+      waitingForDelegations: false,
+      autoResumePaused: false,
+      envReady: true,
+      delegations: [],
+    },
+    agents: richAgents,
+    sessionRunning: false,
+    timelineOpen: false,
+  });
+  assert.match(idleUnrunPill, /兜底校验 · 未委派/);
+
+  // 4. Round stepper: missed-review guard on verify round with 0 delegations vs solo receipt on auto
+  const settledRound = { number: 2, inputs: [{ seq: 1, text: '重构并发锁', at: '2026-12-04T08:00:00Z', delivered: true }], state: 'review', conclusion: '已重构', durationMs: 29_000, steps: [] };
+  const missedHtml = roundCollaborationStepperHtml({
+    round: settledRound,
+    delegations: [],
+    collab: {
+      policy: {
+        enabled: true,
+        strategy: 'verify',
+        reviewers: [{ agentId: 'codex', model: 'gpt-5.3-codex', effort: 'xhigh' }],
+        maxDelegationsPerChain: 6,
+        maxParallelReadonly: 3,
+        maxDepth: 1,
+        longRunRemindMinutes: 30,
+      },
+      activeChainUsed: 0,
+      activeChainLimit: 6,
+      waitingForDelegations: false,
+      autoResumePaused: false,
+      envReady: true,
+      delegations: [],
+    },
+    agents: richAgents,
+    parentAgentId: 'agy',
+    parentAgentName: 'Antigravity',
+    isCallbackRound: false,
+    isLatestRound: true,
+  });
+  assert.match(missedHtml, /data-collab-round-missed="2"/);
+  assert.match(missedHtml, /未触发预期兜底校验/);
+  assert.match(missedHtml, /立即补派 Codex · gpt-5\.3-codex · xhigh/);
+  assert.match(missedHtml, /data-collab-dispatch-preset="verify" data-collab-dispatch-round="2"/);
+
+  const soloHtml = roundCollaborationStepperHtml({
+    round: settledRound,
+    delegations: [],
+    collab: {
+      policy: { enabled: true, strategy: 'auto', maxDelegationsPerChain: 6, maxParallelReadonly: 3, maxDepth: 1, longRunRemindMinutes: 30 },
+      activeChainUsed: 0,
+      activeChainLimit: 6,
+      waitingForDelegations: false,
+      autoResumePaused: false,
+      envReady: true,
+      delegations: [],
+    },
+    agents: richAgents,
+    parentAgentId: 'agy',
+    parentAgentName: 'Antigravity',
+    isCallbackRound: false,
+    isLatestRound: true,
+  });
+  assert.match(soloHtml, /data-collab-round-solo="2"/);
+  assert.match(soloHtml, /单引擎独立完成（未触发委派）/);
+
+  // 5. Right-hand timeline drawer & structured callback node
+  const timelineHtml = collaborationTimelineWorkbenchHtml({
+    collab: {
+      policy: {
+        enabled: true,
+        strategy: 'verify',
+        reviewers: [{ agentId: 'codex', model: 'gpt-5.3-codex', effort: 'xhigh' }],
+        maxDelegationsPerChain: 6,
+        maxParallelReadonly: 3,
+        maxDepth: 1,
+        longRunRemindMinutes: 30,
+      },
+      activeChainUsed: 1,
+      activeChainLimit: 6,
+      waitingForDelegations: false,
+      autoResumePaused: false,
+      envReady: true,
+      delegations: [makeDelegation({ id: 'd_tl', targetAgentId: 'codex', targetEngine: 'codex', targetModel: 'gpt-5.3-codex', targetEffort: 'xhigh', status: 'completed', conclusion: '边界核查通过' })],
+    },
+    agents: richAgents,
+    parentAgentId: 'agy',
+    parentRoundsCount: 2,
+  });
+  assert.match(timelineHtml, /data-wb-collab-timeline/);
+  assert.match(timelineHtml, /gpt-5\.3-codex/);
+  assert.match(timelineHtml, /xhigh/);
+  assert.match(timelineHtml, /data-dlg-open="d_tl"/);
+
+  const cbHtml = collabCallbackInputHtml({
+    msgKey: '2:2',
+    headline: '协作回传 · Codex 只读校验完成',
+    rawText: '[协作回传] 你委派的 1 个子任务已结束',
+    expanded: false,
+  });
+  assert.match(cbHtml, /data-collab-callback-row/);
+  assert.match(cbHtml, /协作回传 · Codex 只读校验完成/);
+});
+
+test('B+C JSDOM interactive flow: strategy switch without composer pollution, SOTA reviewer model/effort PATCH, timeline drawer & missed-review dispatch', async t => {
+  const dom = new JSDOM('<!doctype html><html><body><div id="root"></div></body></html>', { url: 'http://localhost/' });
+  const keys = ['window', 'document', 'Node', 'Element', 'HTMLElement', 'FormData', 'AbortController', 'AbortSignal', 'fetch', 'localStorage', 'requestAnimationFrame', 'cancelAnimationFrame'];
+  const originals = new Map(keys.map(k => [k, globalThis[k]]));
+  Object.assign(globalThis, {
+    window: dom.window,
+    document: dom.window.document,
+    Node: dom.window.Node,
+    Element: dom.window.Element,
+    HTMLElement: dom.window.HTMLElement,
+    FormData: dom.window.FormData,
+    AbortController: dom.window.AbortController,
+    AbortSignal: dom.window.AbortSignal,
+    localStorage: dom.window.localStorage,
+    requestAnimationFrame: fn => setTimeout(() => fn(Date.now()), 0),
+    cancelAnimationFrame: id => clearTimeout(id),
+  });
+  const calls = [];
+  let collabState = {
+    policy: {
+      enabled: true,
+      strategy: 'auto',
+      maxDelegationsPerChain: 6,
+      maxParallelReadonly: 3,
+      maxDepth: 1,
+      longRunRemindMinutes: 30,
+    },
+    activeChainId: 'ch_bc',
+    activeChainUsed: 0,
+    activeChainLimit: 6,
+    waitingForDelegations: false,
+    autoResumePaused: false,
+    envReady: true,
+    delegations: [],
+  };
+
+  const buildSnapshot = () => ({
+    available: true,
+    projects: [{ id: 'p1', name: 'Demo', workspaceDir: '/tmp/demo', isGitRepo: true }],
+    agents: [
+      {
+        id: 'agy',
+        name: 'Antigravity',
+        engine: 'agy',
+        permissionMode: 'auto',
+        projectIds: ['p1'],
+        defaultModel: 'gemini-4-neon',
+        models: [{ value: 'default', label: '默认', source: 'default' }, { value: 'gemini-4-neon', label: 'gemini-4-neon', source: 'runtime', supportedEfforts: ['low', 'high', 'xhigh'] }],
+      },
+      {
+        id: 'codex',
+        name: 'Codex',
+        engine: 'codex',
+        permissionMode: 'auto',
+        projectIds: ['p1'],
+        defaultModel: 'gpt-5.3-codex',
+        models: [{ value: 'default', label: '默认', source: 'default', supportedEfforts: ['medium', 'high', 'xhigh'] }, { value: 'gpt-5.3-codex', label: 'gpt-5.3-codex', source: 'catalog', supportedEfforts: ['medium', 'high', 'xhigh'] }],
+      },
+      {
+        id: 'claude',
+        name: 'Claude',
+        engine: 'claude-code',
+        permissionMode: 'auto',
+        projectIds: ['p1'],
+        defaultModel: 'claude-opus-4-6',
+        models: [{ value: 'default', label: '默认', source: 'default', supportedEfforts: ['medium', 'high', 'max'] }, { value: 'claude-opus-4-6', label: 'claude-opus-4-6', source: 'catalog', supportedEfforts: ['medium', 'high', 'max'] }],
+      },
+    ],
+    items: [{
+      workItem: { id: 'wi-bc', projectId: 'p1', template: 'session', title: 'B+C 验收会话', goal: '重构并发锁', status: 'in_progress', requestedAgents: { develop: 'agy' }, workspaceMode: 'local', createdAt: '2026-12-04T08:00:00Z', updatedAt: '2026-12-04T08:05:00Z' },
+      stage: { id: 'st-bc', workItemId: 'wi-bc', kind: 'develop', status: 'claimed', attempts: 1, agentId: 'agy', updatedAt: '2026-12-04T08:05:00Z' },
+      session: {
+        state: 'review',
+        sessionId: 'sess-bc',
+        permissionMode: 'auto',
+        rounds: [
+          {
+            number: 1,
+            inputs: [{ seq: 1, text: '重构并发锁', at: '2026-12-04T08:00:00Z', delivered: true }],
+            state: 'review',
+            conclusion: '已完成锁重构并跑通单测。',
+            durationMs: 32_000,
+            steps: [],
+          },
+          {
+            number: 2,
+            inputs: [{ seq: 2, text: '[协作回传] 你委派的 1 个子任务已结束，请基于以下结果继续你的工作：\n\n### 子任务 `d_1` · Codex / gpt-5.3-codex · readonly\n- 状态：已完成', at: '2026-12-04T08:03:00Z', delivered: true }],
+            state: 'review',
+            conclusion: '复核通过。',
+            durationMs: 12_000,
+            steps: [],
+          },
+        ],
+        pendingInputs: [],
+        approvals: [],
+        collaboration: collabState,
+      },
+    }],
+  });
+
+  globalThis.fetch = async (url, init = {}) => {
+    const parsed = new URL(String(url), 'http://localhost');
+    const body = init.body ? JSON.parse(String(init.body)) : undefined;
+    calls.push({ method: init.method ?? 'GET', path: parsed.pathname, body });
+    const json = (data, status = 200) => new Response(JSON.stringify(data), { status, headers: { 'content-type': 'application/json' } });
+    if (parsed.pathname === '/api/v1/cockpit') return json(buildSnapshot());
+    if (parsed.pathname === '/api/v1/snapshot') return json({ seq: 0, workItems: [] });
+    if (parsed.pathname === '/api/v1/events') {
+      return new Response(new ReadableStream({
+        start(c) { init.signal?.addEventListener('abort', () => { try { c.close(); } catch {} }, { once: true }); },
+      }), { status: 200, headers: { 'content-type': 'text/event-stream' } });
+    }
+    if (parsed.pathname === '/api/v1/cockpit/slash-catalog') return json({ engine: 'agy', skills: [], commands: [], catalogVersion: 'v1' });
+    if (parsed.pathname === '/api/v1/stages/st-bc/collaboration' && init.method === 'PATCH') {
+      collabState = {
+        ...collabState,
+        policy: {
+          ...collabState.policy,
+          ...(body.enabled !== undefined ? { enabled: body.enabled } : {}),
+          ...(body.strategy !== undefined ? { strategy: body.strategy } : {}),
+          ...(body.reviewers !== undefined ? { reviewers: body.reviewers ?? undefined } : {}),
+        },
+      };
+      return json({ collaboration: collabState });
+    }
+    if (parsed.pathname === '/api/v1/stages/st-bc/delegations/dispatch' && init.method === 'POST') {
+      const dispatched = makeDelegation({
+        id: 'd_manual_1',
+        parentWorkItemId: 'wi-bc',
+        parentStageId: 'st-bc',
+        parentRoundNumber: body?.roundNumber ?? 1,
+        targetAgentId: 'claude',
+        targetEngine: 'claude-code',
+        targetModel: 'claude-opus-4-6',
+        targetEffort: 'max',
+        status: 'running',
+      });
+      collabState = { ...collabState, activeChainUsed: 1, waitingForDelegations: true, delegations: [dispatched] };
+      return json({ delegations: [dispatched], collaboration: collabState }, 201);
+    }
+    return json({});
+  };
+
+  const { CockpitApp } = await import('../desktop/src/ui/cockpit.ts');
+  const root = dom.window.document.getElementById('root');
+  const client = new CoreClient('http://127.0.0.1:7420', 'tok');
+  const app = new CockpitApp(client, root, () => {}, () => {}, buildSnapshot());
+  t.after(() => {
+    app.stop();
+    for (const [k, v] of originals) globalThis[k] = v;
+    dom.window.close();
+  });
+
+  const flush = () => new Promise(r => setTimeout(r, 40));
+  await app.start();
+  root.querySelector('[data-session="wi-bc"]').click();
+  await flush();
+
+  // 1. [协作回传] renders as structured callback node, NOT a fake human .session-user bubble
+  assert.ok(root.querySelector('[data-collab-callback-row]'), '[协作回传] should render as structured callback node');
+  assert.equal(root.querySelectorAll('.session-user').length, 1, 'only the real human input should use .session-user');
+
+  // 2. Open collab popover and switch to verify strategy -> ZERO /collab-verify stuffed into composer!
+  root.querySelector('[data-collab-open-popover="session"]').click();
+  await flush();
+  root.querySelector('[data-collab-strategy="verify"]').click();
+  await flush();
+  const editorText = root.querySelector('[data-composer-editor="session"]')?.textContent ?? '';
+  assert.equal(editorText.includes('/collab-verify'), false, 'switching strategy must NEVER pollute composer text');
+  assert.ok(calls.some(c => c.method === 'PATCH' && c.path === '/api/v1/stages/st-bc/collaboration' && c.body?.strategy === 'verify'));
+
+  // 3. Embedded pipeline preview renders inside composer; change SOTA reviewer agent -> claude, model -> claude-opus-4-6, effort -> max
+  assert.ok(root.querySelector('[data-collab-composer-pipeline="session"]'), 'embedded pipeline preview should appear in composer');
+  const agentSel = root.querySelector('[data-collab-reviewer-agent="session"][data-reviewer-slot="0"]');
+  assert.ok(agentSel);
+  agentSel.value = 'claude';
+  agentSel.dispatchEvent(new dom.window.Event('change', { bubbles: true }));
+  await flush();
+
+  const modelSel = root.querySelector('[data-collab-reviewer-model="session"][data-reviewer-slot="0"]');
+  assert.ok(modelSel);
+  modelSel.value = 'claude-opus-4-6';
+  modelSel.dispatchEvent(new dom.window.Event('change', { bubbles: true }));
+  await flush();
+
+  const effortBtn = root.querySelector('[data-collab-reviewer-effort="session"][data-effort-value="max"]');
+  assert.ok(effortBtn);
+  effortBtn.click();
+  await flush();
+  assert.ok(
+    calls.some(c => c.method === 'PATCH' && c.body?.reviewers?.[0]?.agentId === 'claude' && c.body?.reviewers?.[0]?.model === 'claude-opus-4-6' && c.body?.reviewers?.[0]?.effort === 'max'),
+    'selecting SOTA model and effort must PATCH exact reviewer spec',
+  );
+
+  // 4. Missed-review guard appears on Round 1 (verify strategy + 0 delegations) -> click one-click dispatch!
+  const missedCard = root.querySelector('[data-collab-round-missed="1"]');
+  assert.ok(missedCard, 'settled verify round with 0 delegations must display missed-review guard');
+  missedCard.querySelector('[data-collab-dispatch-preset="verify"]').click();
+  await flush();
+  assert.ok(
+    calls.some(c => c.method === 'POST' && c.path === '/api/v1/stages/st-bc/delegations/dispatch' && c.body?.preset === 'verify' && c.body?.roundNumber === 1),
+    'clicking 立即补派 must call dispatch endpoint with verify preset and roundNumber',
+  );
+
+  // 5. Click top header telemetry pill -> opens right-hand Collaboration Timeline Drawer
+  const headerPill = root.querySelector('[data-collab-timeline-open]');
+  assert.ok(headerPill, 'session header should show collaboration telemetry pill');
+  headerPill.click();
+  await flush();
+  assert.ok(root.querySelector('[data-wb-collab-timeline]'), 'clicking top telemetry pill must open Collaboration Timeline drawer');
+  assert.match(root.querySelector('[data-wb-collab-timeline]').textContent ?? '', /claude-opus-4-6/);
 });

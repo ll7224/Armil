@@ -1,0 +1,1719 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>偃师 · 自主协作体验改版方案原型（A / B / C）</title>
+<style>
+@font-face { font-family: "Geist"; font-weight: 400; font-style: normal; src: url("../../../../../desktop/src/fonts/geist-400.woff2") format("woff2"); }
+@font-face { font-family: "Geist"; font-weight: 500; font-style: normal; src: url("../../../../../desktop/src/fonts/geist-500.woff2") format("woff2"); }
+@font-face { font-family: "Geist"; font-weight: 600; font-style: normal; src: url("../../../../../desktop/src/fonts/geist-600.woff2") format("woff2"); }
+@font-face { font-family: "Geist"; font-weight: 700; font-style: normal; src: url("../../../../../desktop/src/fonts/geist-700.woff2") format("woff2"); }
+@font-face { font-family: "Geist Mono"; font-weight: 400; font-style: normal; src: url("../../../../../desktop/src/fonts/geist-mono-400.woff2") format("woff2"); }
+@font-face { font-family: "Geist Mono"; font-weight: 500; font-style: normal; src: url("../../../../../desktop/src/fonts/geist-mono-500.woff2") format("woff2"); }
+
+:root {
+  --ui: "Geist", -apple-system, BlinkMacSystemFont, "PingFang SC", "Hiragino Sans GB", sans-serif;
+  --mono: "Geist Mono", "SF Mono", ui-monospace, Menlo, monospace;
+  --ease: cubic-bezier(0.16, 1, 0.3, 1);
+}
+
+* { box-sizing: border-box; margin: 0; padding: 0; }
+html, body {
+  font-family: var(--ui);
+  background: #0a0a0b;
+  color: #f5f5f7;
+  -webkit-font-smoothing: antialiased;
+  font-feature-settings: "tnum" 1;
+}
+
+.theme-dark {
+  --stage: #0d0d0e;
+  --canvas: #111112;
+  --surface: #1c1c1e;
+  --surface-2: #242427;
+  --surface-hover: #2c2c30;
+  --border: #2c2c2e;
+  --border-strong: #3e3e42;
+  --text-primary: #f5f5f7;
+  --text-secondary: #a1a1a6;
+  --text-inverse: #111112;
+  --accent: #6eb2ff;
+  --accent-soft: rgba(110, 178, 255, 0.14);
+  --accent-border: rgba(110, 178, 255, 0.36);
+  --on-accent: #111112;
+  --stop: #ff6b63;
+  --stop-soft: rgba(255, 107, 99, 0.13);
+  --stop-border: rgba(255, 107, 99, 0.34);
+  --popover-shadow: 0 12px 32px rgba(0, 0, 0, 0.52);
+}
+
+.theme-light {
+  --stage: #f0f0f2;
+  --canvas: #ffffff;
+  --surface: #f5f5f7;
+  --surface-2: #ececef;
+  --surface-hover: #e4e4e8;
+  --border: #e5e5e7;
+  --border-strong: #ceced3;
+  --text-primary: #181818;
+  --text-secondary: #59595e;
+  --text-inverse: #ffffff;
+  --accent: #1f5fae;
+  --accent-soft: rgba(31, 95, 174, 0.09);
+  --accent-border: rgba(31, 95, 174, 0.32);
+  --on-accent: #ffffff;
+  --stop: #b92b27;
+  --stop-soft: rgba(185, 43, 39, 0.08);
+  --stop-border: rgba(185, 43, 39, 0.28);
+  --popover-shadow: 0 12px 32px rgba(24, 24, 24, 0.14);
+}
+
+/* ==================== SHOT BOARD MODE ==================== */
+body.is-shot {
+  width: 1360px;
+  height: 860px;
+  overflow: hidden;
+  background: #0a0a0b;
+}
+
+.shot-board {
+  width: 1360px;
+  height: 860px;
+  padding: 24px 28px 28px;
+  display: flex;
+  flex-direction: column;
+  gap: 20px;
+  background: #0a0a0b;
+}
+
+.shot-head {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 24px;
+}
+
+.shot-title {
+  font-size: 18px;
+  font-weight: 700;
+  line-height: 1.35;
+  color: #f5f5f7;
+  letter-spacing: -0.02em;
+}
+
+.shot-summary {
+  font-size: 14px;
+  font-weight: 400;
+  color: #a1a1a6;
+}
+
+.shot-grid {
+  flex: 1 1 auto;
+  min-height: 0;
+  display: grid;
+  grid-template-columns: 584px 1fr;
+  gap: 24px;
+}
+
+.shot-col {
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 20px;
+}
+
+/* Mockup Viewport Frame */
+.frame {
+  flex: 1 1 auto;
+  min-height: 0;
+  border-radius: 16px;
+  border: 1px solid var(--border);
+  background: var(--canvas);
+  color: var(--text-primary);
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+
+.frame.is-compact {
+  flex: 0 0 auto;
+}
+
+.frame-bar {
+  height: 44px;
+  padding: 0 16px;
+  border-bottom: 1px solid var(--border);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex: none;
+}
+
+.frame-bar-left {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+
+.frame-bar-title {
+  font-size: 14px;
+  font-weight: 600;
+  color: var(--text-primary);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.frame-bar-tag {
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--text-secondary);
+  padding: 4px 8px;
+  border-radius: 8px;
+  background: var(--surface);
+  white-space: nowrap;
+}
+
+.frame-body {
+  flex: 1 1 auto;
+  min-height: 0;
+  padding: 20px;
+  display: flex;
+  flex-direction: column;
+  justify-content: flex-end;
+  gap: 16px;
+  position: relative;
+}
+
+.frame-body.is-top {
+  justify-content: flex-start;
+}
+
+/* ==================== SHARED COCKPIT PRIMITIVES ==================== */
+.icon-box {
+  width: 24px;
+  height: 24px;
+  display: inline-grid;
+  place-items: center;
+  flex: none;
+  color: currentColor;
+}
+
+.icon-box-sm {
+  width: 18px;
+  height: 18px;
+  display: inline-grid;
+  place-items: center;
+  flex: none;
+  color: currentColor;
+}
+
+.mono { font-family: var(--mono); }
+
+.user-bubble {
+  align-self: flex-end;
+  max-width: 82%;
+  padding: 10px 14px;
+  border-radius: 12px;
+  background: var(--surface);
+  color: var(--text-primary);
+  font-size: 14px;
+  line-height: 1.5;
+}
+
+.assistant-block {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.assistant-text {
+  font-size: 14px;
+  line-height: 1.6;
+  color: var(--text-primary);
+}
+
+.assistant-meta-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+/* Composer (matches real Cockpit + Option A Vernier Caliper on bottom right) */
+.composer-wrap {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.composer-box {
+  border-radius: 16px;
+  border: 1px solid var(--border-strong);
+  background: var(--surface);
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+
+.composer-input {
+  padding: 14px 16px 10px;
+  font-size: 14px;
+  line-height: 1.55;
+  color: var(--text-primary);
+  min-height: 52px;
+}
+
+.composer-input-caret {
+  display: inline-block;
+  width: 1.5px;
+  height: 15px;
+  background: var(--accent);
+  vertical-align: -2px;
+  margin-left: 1px;
+}
+
+.composer-foot {
+  padding: 8px 12px 10px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.composer-left, .composer-right {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.pill-btn {
+  height: 32px;
+  padding: 0 10px;
+  border-radius: 8px;
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--text-secondary);
+  font: 500 13px/1 var(--ui);
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: background-color 140ms var(--ease), color 140ms var(--ease), border-color 140ms var(--ease);
+}
+
+.pill-btn:hover { background: var(--surface-hover); color: var(--text-primary); }
+
+.pill-btn.is-active {
+  background: var(--accent-soft);
+  border-color: var(--accent-border);
+  color: var(--accent);
+}
+
+.pill-btn.is-icon-only {
+  width: 32px;
+  padding: 0;
+  justify-content: center;
+}
+
+/* Real deployed Vernier Caliper button on bottom right */
+.caliper-anchor {
+  height: 32px;
+  padding: 0 10px;
+  border-radius: 8px;
+  border: 1px solid var(--border);
+  background: var(--canvas);
+  color: var(--text-primary);
+  font: 500 12px/1 var(--ui);
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  white-space: nowrap;
+}
+
+.caliper-effort {
+  color: var(--text-secondary);
+  font-family: var(--mono);
+  font-size: 12px;
+}
+
+.caliper-ticks {
+  display: inline-flex;
+  align-items: flex-end;
+  gap: 2px;
+  height: 10px;
+}
+
+.caliper-ticks i {
+  display: block;
+  width: 2px;
+  border-radius: 1px;
+  background: var(--accent);
+}
+
+.caliper-ticks i:nth-child(1) { height: 4px; }
+.caliper-ticks i:nth-child(2) { height: 6px; }
+.caliper-ticks i:nth-child(3) { height: 8px; }
+.caliper-ticks i:nth-child(4) { height: 10px; }
+
+.send-btn {
+  width: 32px;
+  height: 32px;
+  border-radius: 8px;
+  border: none;
+  background: var(--text-primary);
+  color: var(--text-inverse);
+  display: inline-grid;
+  place-items: center;
+  flex: none;
+  cursor: pointer;
+}
+
+/* Small flat buttons */
+.btn-flat {
+  height: 28px;
+  padding: 0 10px;
+  border-radius: 8px;
+  border: 1px solid var(--border-strong);
+  background: var(--canvas);
+  color: var(--text-primary);
+  font: 500 12px/1 var(--ui);
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  cursor: pointer;
+  white-space: nowrap;
+}
+
+.btn-flat:hover { background: var(--surface-hover); }
+
+.btn-flat.is-accent {
+  background: var(--accent-soft);
+  border-color: var(--accent-border);
+  color: var(--accent);
+}
+
+.btn-flat.is-primary {
+  background: var(--accent);
+  border-color: var(--accent);
+  color: var(--on-accent);
+}
+
+/* Status dot & engine badge */
+.dot-live {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: var(--accent);
+  flex: none;
+}
+
+.dot-ready {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  border: 1.5px solid var(--accent);
+  flex: none;
+}
+
+.dot-warn {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: var(--stop);
+  flex: none;
+}
+
+.dot-muted {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: var(--text-secondary);
+  flex: none;
+}
+
+.engine-chip {
+  height: 24px;
+  padding: 0 8px;
+  border-radius: 8px;
+  border: 1px solid var(--border);
+  background: var(--canvas);
+  color: var(--text-primary);
+  font: 500 12px/1 var(--ui);
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  white-space: nowrap;
+}
+
+.engine-chip.is-selected {
+  border-color: var(--accent-border);
+  background: var(--accent-soft);
+  color: var(--accent);
+}
+
+.mode-badge {
+  height: 22px;
+  padding: 0 8px;
+  border-radius: 8px;
+  background: var(--surface-2);
+  color: var(--text-secondary);
+  font: 500 12px/22px var(--ui);
+  white-space: nowrap;
+}
+
+.mode-badge.is-accent {
+  background: var(--accent-soft);
+  color: var(--accent);
+}
+
+.mode-badge.is-stop {
+  background: var(--stop-soft);
+  color: var(--stop);
+}
+
+/* ==================== OPTION A: CONTRACT STRIP & INLINE RAIL ==================== */
+.prior-feed {
+  margin-bottom: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  opacity: 0.72;
+}
+
+.prior-answer {
+  font-size: 13px;
+  line-height: 1.55;
+  color: var(--text-secondary);
+}
+
+.a-popover {
+  width: 380px;
+  border-radius: 16px;
+  border: 1px solid var(--border-strong);
+  background: var(--canvas);
+  box-shadow: var(--popover-shadow);
+  padding: 16px;
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+}
+
+.a-pop-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.a-pop-title {
+  font-size: 14px;
+  font-weight: 600;
+  color: var(--text-primary);
+}
+
+.a-pop-ready {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--accent);
+}
+
+.a-seg-track {
+  display: grid;
+  grid-template-columns: repeat(4, 1fr);
+  gap: 4px;
+  padding: 4px;
+  border-radius: 12px;
+  background: var(--surface);
+}
+
+.a-seg-btn {
+  height: 32px;
+  border: none;
+  border-radius: 8px;
+  background: transparent;
+  color: var(--text-secondary);
+  font: 500 12px/1 var(--ui);
+  cursor: pointer;
+  white-space: nowrap;
+}
+
+.a-seg-btn.is-active {
+  background: var(--canvas);
+  color: var(--text-primary);
+  border: 1px solid var(--border);
+}
+
+.a-seg-btn.is-active-accent {
+  background: var(--accent-soft);
+  color: var(--accent);
+  border: 1px solid var(--accent-border);
+}
+
+.a-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.a-row-label {
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--text-secondary);
+  white-space: nowrap;
+}
+
+.a-agent-pills {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.a-limit-stepper {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 12px;
+  color: var(--text-primary);
+}
+
+.a-limit-num {
+  width: 44px;
+  height: 28px;
+  border-radius: 8px;
+  border: 1px solid var(--border);
+  background: var(--surface);
+  color: var(--text-primary);
+  font: 500 12px/28px var(--mono);
+  text-align: center;
+}
+
+/* Contract strip docked cleanly above composer */
+.a-contract-strip {
+  height: 36px;
+  padding: 0 12px;
+  border-radius: 12px;
+  border: 1px solid var(--border);
+  background: var(--surface);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  font-size: 12px;
+}
+
+.a-contract-strip.is-running {
+  border-color: var(--accent-border);
+  background: var(--accent-soft);
+}
+
+.a-contract-left {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  color: var(--text-primary);
+  font-weight: 500;
+}
+
+.a-contract-right {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex: none;
+  color: var(--text-secondary);
+}
+
+/* Inline delegation node (NO one-sided border-left bar!) */
+.a-rail-card {
+  border-radius: 12px;
+  border: 1px solid var(--border);
+  background: var(--surface);
+  padding: 12px 14px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.a-rail-card.is-running {
+  border-color: var(--accent-border);
+}
+
+.a-rail-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.a-rail-who {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--text-primary);
+}
+
+.a-rail-preview {
+  font-size: 13px;
+  line-height: 1.5;
+  color: var(--text-secondary);
+  font-family: var(--mono);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.a-rail-foot {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+/* Structured Callback Node (replaces fake user bubble [协作回传]) */
+.callback-node {
+  border-radius: 12px;
+  border: 1px solid var(--border);
+  background: var(--surface);
+  padding: 10px 14px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  font-size: 13px;
+}
+
+.callback-left {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  color: var(--text-primary);
+  font-weight: 500;
+}
+
+.callback-meta {
+  color: var(--text-secondary);
+  font-size: 12px;
+  font-weight: 400;
+}
+
+/* Solo completion receipt */
+.solo-receipt {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 8px 12px;
+  border-radius: 10px;
+  background: var(--surface);
+  font-size: 12px;
+  color: var(--text-secondary);
+}
+
+/* ==================== OPTION B: TOP TELEMETRY PILL & COLLAB DRAWER ==================== */
+.b-header-pill {
+  height: 28px;
+  padding: 0 10px;
+  border-radius: 8px;
+  border: 1px solid var(--border);
+  background: var(--surface);
+  color: var(--text-primary);
+  font: 500 12px/1 var(--ui);
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  cursor: pointer;
+  white-space: nowrap;
+}
+
+.b-header-pill.is-running {
+  border-color: var(--accent-border);
+  background: var(--accent-soft);
+  color: var(--accent);
+}
+
+.b-split-btn {
+  height: 32px;
+  border-radius: 8px;
+  border: 1px solid var(--accent-border);
+  background: var(--accent-soft);
+  display: inline-flex;
+  align-items: center;
+  overflow: hidden;
+}
+
+.b-split-main {
+  height: 100%;
+  padding: 0 10px;
+  border: none;
+  background: transparent;
+  color: var(--accent);
+  font: 500 13px/1 var(--ui);
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  cursor: pointer;
+}
+
+.b-split-caret {
+  height: 100%;
+  padding: 0 8px;
+  border: none;
+  border-left: 1px solid var(--accent-border);
+  background: transparent;
+  color: var(--accent);
+  display: inline-grid;
+  place-items: center;
+  cursor: pointer;
+}
+
+.b-popover {
+  width: 364px;
+  border-radius: 16px;
+  border: 1px solid var(--border-strong);
+  background: var(--canvas);
+  box-shadow: var(--popover-shadow);
+  padding: 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.b-mode-row {
+  padding: 10px 12px;
+  border-radius: 10px;
+  border: 1px solid transparent;
+  background: transparent;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  cursor: pointer;
+  text-align: left;
+  color: var(--text-primary);
+  font: 500 13px/1.3 var(--ui);
+}
+
+.b-mode-row:hover { background: var(--surface); }
+
+.b-mode-row.is-selected {
+  background: var(--accent-soft);
+  border-color: var(--accent-border);
+  color: var(--accent);
+}
+
+.b-mode-sub {
+  font-size: 12px;
+  font-weight: 400;
+  color: var(--text-secondary);
+}
+
+.b-split-workbench {
+  flex: 1 1 auto;
+  min-height: 0;
+  display: grid;
+  grid-template-columns: 1fr 312px;
+}
+
+.b-wb-main {
+  padding: 16px;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  min-width: 0;
+}
+
+.b-wb-drawer {
+  border-left: 1px solid var(--border);
+  background: var(--surface);
+  padding: 14px 16px;
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+  min-width: 0;
+}
+
+.b-drawer-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--text-primary);
+}
+
+.b-timeline {
+  display: flex;
+  flex-direction: column;
+  gap: 0;
+  position: relative;
+}
+
+.b-tl-item {
+  display: grid;
+  grid-template-columns: 20px 1fr;
+  gap: 10px;
+  padding-bottom: 12px;
+  position: relative;
+}
+
+.b-tl-item:last-child { padding-bottom: 0; }
+
+.b-tl-axis {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+}
+
+.b-tl-node {
+  width: 10px;
+  height: 10px;
+  border-radius: 50%;
+  margin-top: 4px;
+  border: 2px solid var(--text-secondary);
+  background: var(--surface);
+  flex: none;
+}
+
+.b-tl-node.is-done {
+  border-color: var(--text-primary);
+  background: var(--text-primary);
+}
+
+.b-tl-node.is-live {
+  border-color: var(--accent);
+  background: var(--accent);
+}
+
+.b-tl-line {
+  width: 1px;
+  flex: 1 1 auto;
+  background: var(--border-strong);
+  margin-top: 4px;
+}
+
+.b-tl-content {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+}
+
+.b-tl-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 13px;
+  font-weight: 500;
+  color: var(--text-primary);
+}
+
+.b-tl-sub {
+  font-size: 12px;
+  color: var(--text-secondary);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+/* ==================== OPTION C: PIPELINE STEPPER COMPOSER & LEDGER ==================== */
+.c-popover {
+  width: 404px;
+  border-radius: 16px;
+  border: 1px solid var(--border-strong);
+  background: var(--canvas);
+  box-shadow: var(--popover-shadow);
+  padding: 16px;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.c-mode-grid {
+  display: grid;
+  grid-template-columns: repeat(3, 1fr);
+  gap: 8px;
+}
+
+.c-mode-card {
+  padding: 12px 10px;
+  border-radius: 12px;
+  border: 1px solid var(--border);
+  background: var(--surface);
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 10px;
+  cursor: pointer;
+  color: var(--text-primary);
+}
+
+.c-mode-card.is-selected {
+  border-color: var(--accent-border);
+  background: var(--accent-soft);
+  color: var(--accent);
+}
+
+.c-mode-title {
+  font-size: 13px;
+  font-weight: 600;
+}
+
+.c-mode-diagram {
+  width: 100%;
+  height: 24px;
+  display: flex;
+  align-items: center;
+}
+
+/* Embedded Pipeline Strip inside composer (between textarea and toolbar) */
+.c-composer-pipeline {
+  margin: 0 12px;
+  padding: 8px 12px;
+  border-radius: 10px;
+  background: var(--canvas);
+  border: 1px solid var(--border);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 12px;
+}
+
+.c-pipe-steps {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  flex-wrap: wrap;
+}
+
+.c-pipe-step {
+  height: 24px;
+  padding: 0 8px;
+  border-radius: 8px;
+  background: var(--surface);
+  color: var(--text-primary);
+  font: 500 12px/1 var(--ui);
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  border: 1px solid transparent;
+  cursor: pointer;
+}
+
+.c-pipe-step.is-editable {
+  border-color: var(--accent-border);
+  background: var(--accent-soft);
+  color: var(--accent);
+}
+
+.c-pipe-step.is-live {
+  border-color: var(--accent-border);
+  background: var(--accent-soft);
+  color: var(--accent);
+}
+
+.c-pipe-step.is-done {
+  color: var(--text-primary);
+}
+
+.c-pipe-step.is-skipped {
+  border-color: var(--stop-border);
+  background: var(--stop-soft);
+  color: var(--stop);
+}
+
+.c-pipe-arrow {
+  color: var(--text-secondary);
+  font-size: 12px;
+}
+
+/* Round Pipeline Stepper Bar */
+.c-round-stepper {
+  padding: 12px 14px;
+  border-radius: 12px;
+  border: 1px solid var(--border);
+  background: var(--surface);
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.c-round-stepper.is-skipped {
+  border-color: var(--stop-border);
+}
+
+.c-stepper-track {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+/* ==================== INTERACTIVE SHELL (NON-SHOT MODE) ==================== */
+.app-shell {
+  min-height: 100vh;
+  padding: 28px 36px 48px;
+  max-width: 1400px;
+  margin: 0 auto;
+  display: flex;
+  flex-direction: column;
+  gap: 24px;
+}
+
+.app-toolbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px;
+  flex-wrap: wrap;
+  padding-bottom: 16px;
+  border-bottom: 1px solid #2c2c2e;
+}
+
+.app-tabs {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.tab-btn {
+  height: 36px;
+  padding: 0 16px;
+  border-radius: 10px;
+  border: 1px solid #2c2c2e;
+  background: #1c1c1e;
+  color: #a1a1a6;
+  font: 500 14px/1 var(--ui);
+  cursor: pointer;
+}
+
+.tab-btn.is-active {
+  background: rgba(110, 178, 255, 0.14);
+  border-color: rgba(110, 178, 255, 0.4);
+  color: #6eb2ff;
+}
+
+.interactive-stage {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 24px;
+  align-items: stretch;
+}
+</style>
+</head>
+<body>
+<div id="root"></div>
+
+<script>
+const ICONS = {
+  collab: '<svg width="16" height="16" viewBox="0 0 18 18" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M13 4.5H5m0 0L7.5 2M5 4.5 7.5 7"/><path d="M5 13.5h8m0 0-2.5-2.5m2.5 2.5L10.5 16"/></svg>',
+  attach: '<svg width="16" height="16" viewBox="0 0 18 18" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M11.8 5.2 6.6 10.4a1.6 1.6 0 0 0 2.3 2.3l5.6-5.6a3.1 3.1 0 0 0-4.4-4.4L4.5 8.3a4.6 4.6 0 0 0 6.5 6.5l4.7-4.7"/></svg>',
+  shield: '<svg width="16" height="16" viewBox="0 0 18 18" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M9 2.5 14.5 4.8v4.3c0 3.3-2.3 5.6-5.5 6.4-3.2-.8-5.5-3.1-5.5-6.4V4.8L9 2.5Z"/><path d="m6.8 9.2 1.5 1.5 3-3.1"/></svg>',
+  cube: '<svg width="15" height="15" viewBox="0 0 18 18" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M9 2.4 14.8 5.7v6.6L9 15.6l-5.8-3.3V5.7L9 2.4Z"/><path d="M9 9v6.6M9 9l5.8-3.3M9 9 3.2 5.7"/></svg>',
+  arrowUp: '<svg width="16" height="16" viewBox="0 0 18 18" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M9 14V4m0 0L4.8 8.2M9 4l4.2 4.2"/></svg>',
+  chevDown: '<svg width="14" height="14" viewBox="0 0 18 18" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="m5 7 4 4 4-4"/></svg>',
+  chevRight: '<svg width="14" height="14" viewBox="0 0 18 18" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="m7 5 4 4-4 4"/></svg>',
+  check: '<svg width="14" height="14" viewBox="0 0 18 18" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="m4.2 9.4 3.1 3.1 6.5-6.8"/></svg>',
+  returnArrow: '<svg width="15" height="15" viewBox="0 0 18 18" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M13.5 4.5v5a2 2 0 0 1-2 2h-7m0 0 2.8-2.8M4.5 11.5l2.8 2.8"/></svg>',
+  alert: '<svg width="14" height="14" viewBox="0 0 18 18" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><circle cx="9" cy="9" r="6.5"/><path d="M9 6v3.5M9 12.2h.01"/></svg>',
+  close: '<svg width="14" height="14" viewBox="0 0 18 18" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"><path d="m5 5 8 8M13 5l-8 8"/></svg>',
+  codex: '<svg width="14" height="14" viewBox="0 0 18 18" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3" width="12" height="12" rx="3"/><path d="m6.5 7 2 2-2 2M10 11h2"/></svg>',
+  claude: '<svg width="14" height="14" viewBox="0 0 18 18" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M9 2.5v13M2.5 9h13M4.4 4.4l9.2 9.2M13.6 4.4l-9.2 9.2"/></svg>',
+  agy: '<svg width="14" height="14" viewBox="0 0 18 18" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M9 3 14.5 14.5h-3L9 9.5l-2.5 5h-3L9 3Z"/></svg>',
+};
+
+const STRATEGIES = [
+  { id: 'off', label: '关闭', short: '关闭', desc: '仅单引擎执行' },
+  { id: 'auto', label: '按需自主', short: '自主', desc: '由主控自行决定是否委派' },
+  { id: 'verify', label: '兜底校验', short: '兜底校验', desc: '完成后派 1 引擎只读复核' },
+  { id: 'dual_review', label: '双引擎复核', short: '双引擎复核', desc: '并行审边界与架构' },
+];
+
+const AGENTS = [
+  { id: 'codex', name: 'Codex', icon: ICONS.codex },
+  { id: 'claude', name: 'Claude', icon: ICONS.claude },
+  { id: 'agy', name: 'Antigravity', icon: ICONS.agy },
+];
+
+function caliperRightHtml() {
+  return `<div class="composer-right">
+    <button type="button" class="pill-btn is-icon-only" aria-label="权限模式">${ICONS.shield}</button>
+    <div class="caliper-anchor">
+      ${ICONS.cube}
+      <span>gemini-4-neon</span>
+      <span class="caliper-effort">xhigh</span>
+      <span class="caliper-ticks" aria-hidden="true"><i></i><i></i><i></i><i></i></span>
+    </div>
+    <button type="button" class="send-btn" aria-label="发送">${ICONS.arrowUp}</button>
+  </div>`;
+}
+
+function diagramSvg(kind) {
+  if (kind === 'auto') {
+    return `<svg width="96" height="22" viewBox="0 0 96 22" fill="none" stroke="currentColor" stroke-width="1.5">
+      <circle cx="12" cy="11" r="4" fill="currentColor"/>
+      <path d="M18 11h24" stroke-dasharray="3 3" opacity="0.7"/>
+      <circle cx="48" cy="11" r="3.5" opacity="0.65"/>
+    </svg>`;
+  }
+  if (kind === 'verify') {
+    return `<svg width="96" height="22" viewBox="0 0 96 22" fill="none" stroke="currentColor" stroke-width="1.5">
+      <circle cx="10" cy="11" r="4" fill="currentColor"/>
+      <path d="M16 11h18m0 0-3-3m3 3-3 3"/>
+      <circle cx="44" cy="11" r="4"/>
+      <path d="M50 11h18m0 0-3-3m3 3-3 3"/>
+      <circle cx="76" cy="11" r="3.5" fill="currentColor"/>
+    </svg>`;
+  }
+  return `<svg width="96" height="22" viewBox="0 0 96 22" fill="none" stroke="currentColor" stroke-width="1.5">
+    <circle cx="10" cy="11" r="4" fill="currentColor"/>
+    <path d="M16 11c8 0 8-6 18-6M16 11c8 0 8 6 18 6"/>
+    <circle cx="40" cy="5" r="3.2"/>
+    <circle cx="40" cy="17" r="3.2"/>
+    <path d="M46 5c10 0 10 6 18 6M46 17c10 0 10-6 18-6"/>
+    <circle cx="72" cy="11" r="3.5" fill="currentColor"/>
+  </svg>`;
+}
+
+function priorChatHtml() {
+  return `<div class="prior-feed">
+    <div class="user-bubble">先梳理一下 settlement/lock.ts 目前的竞态点</div>
+    <div class="prior-answer">已定位两处隐患：1）释放锁前未校验 token 归属；2）超时续租失败时缺少回滚路径。可直接按双阶段租约方案重构并补齐并发单测。</div>
+  </div>`;
+}
+
+/* ==================== OPTION A RENDERER ==================== */
+function renderOptionABoard(state) {
+  const activeStrategy = STRATEGIES.find(s => s.id === state.strategy) || STRATEGIES[2];
+  const targetNames = AGENTS.filter(a => state.agents.has(a.id)).map(a => a.name).join(' · ') || 'Codex';
+
+  const leftPanel = `<div class="frame theme-dark">
+    <div class="frame-bar">
+      <div class="frame-bar-left">
+        <span class="frame-bar-title">重构结算模块并发锁</span>
+      </div>
+      <span class="frame-bar-tag">输入前 · 策略化配置</span>
+    </div>
+    <div class="frame-body">
+      ${priorChatHtml()}
+      <div class="a-popover">
+        <div class="a-pop-head">
+          <span class="a-pop-title">自主协作策略</span>
+          <span class="a-pop-ready"><span class="dot-ready"></span><span>本轮已就绪</span></span>
+        </div>
+        <div class="a-seg-track">
+          ${STRATEGIES.map(s => `<button type="button" class="a-seg-btn${state.strategy === s.id ? (s.id === 'off' ? ' is-active' : ' is-active-accent') : ''}" data-action="strategy" data-value="${s.id}">${s.short}</button>`).join('')}
+        </div>
+        <div class="a-row">
+          <span class="a-row-label">允许委派</span>
+          <div class="a-agent-pills">
+            ${AGENTS.map(a => `<button type="button" class="engine-chip${state.agents.has(a.id) ? ' is-selected' : ''}" data-action="toggle-agent" data-value="${a.id}">${a.icon}<span>${a.name}</span></button>`).join('')}
+          </div>
+        </div>
+        <div class="a-row">
+          <span class="a-row-label">单链上限</span>
+          <div class="a-limit-stepper">
+            <span class="a-limit-num">6</span>
+            <span style="color:var(--text-secondary)">次委派</span>
+          </div>
+        </div>
+      </div>
+
+      <div class="composer-wrap">
+        ${state.strategy !== 'off' ? `<div class="a-contract-strip">
+          <div class="a-contract-left">
+            <span class="dot-ready"></span>
+            <span>${activeStrategy.label} · 就绪</span>
+            <span style="color:var(--text-secondary);font-weight:400">${targetNames}</span>
+          </div>
+          <div class="a-contract-right">
+            <span class="mono">0/6</span>
+            <button type="button" class="btn-flat" data-action="strategy" data-value="off">关闭</button>
+          </div>
+        </div>` : ''}
+
+        <div class="composer-box">
+          <div class="composer-input">重构结算模块并发锁并补齐单测<span class="composer-input-caret"></span></div>
+          <div class="composer-foot">
+            <div class="composer-left">
+              <button type="button" class="pill-btn is-icon-only">${ICONS.attach}</button>
+              <button type="button" class="pill-btn${state.strategy !== 'off' ? ' is-active' : ''}">${ICONS.collab}<span>${state.strategy === 'off' ? '协作' : activeStrategy.short}</span></button>
+            </div>
+            ${caliperRightHtml()}
+          </div>
+        </div>
+      </div>
+    </div>
+  </div>`;
+
+  const rightUpper = `<div class="frame theme-dark">
+    <div class="frame-bar">
+      <div class="frame-bar-left">
+        <span class="frame-bar-title">执行中 · 轨上实时状态</span>
+      </div>
+      <span class="frame-bar-tag">主控 → 子任务 → 回传</span>
+    </div>
+    <div class="frame-body is-top">
+      <div class="assistant-text">已完成锁管理器改造与 18 项并发单测，现已派发 Codex 只读核查锁释放与回滚边界，等待回传。</div>
+      <div class="a-rail-card is-running">
+        <div class="a-rail-head">
+          <div class="a-rail-who">
+            <span class="dot-live"></span>
+            ${ICONS.codex}
+            <span>Codex</span>
+            <span class="mode-badge is-accent">只读校验</span>
+            <span style="font-weight:400;color:var(--text-secondary)">边界并发与死锁回归审查</span>
+          </div>
+          <span class="mono" style="font-size:12px;color:var(--accent)">18s</span>
+        </div>
+        <div class="a-rail-preview">正在核查 src/settlement/lock.ts 中重入释放与超时回滚分支…</div>
+        <div class="a-rail-foot">
+          <span style="font-size:12px;color:var(--text-secondary)">第 1 次校验 · gpt-5.3-codex</span>
+          <div style="display:flex;gap:8px">
+            <button type="button" class="btn-flat is-accent">右侧透视 ${ICONS.chevRight}</button>
+            <button type="button" class="btn-flat">取消</button>
+          </div>
+        </div>
+      </div>
+
+      <div class="a-contract-strip is-running" style="margin-top:auto">
+        <div class="a-contract-left">
+          <span class="dot-live"></span>
+          <span>协作中 · 等待 Codex 校验结果回传</span>
+        </div>
+        <div class="a-contract-right">
+          <span class="mono" style="color:var(--accent)">1/6</span>
+          <button type="button" class="btn-flat">暂停续跑</button>
+        </div>
+      </div>
+    </div>
+  </div>`;
+
+  const rightLower = `<div class="frame theme-light">
+    <div class="frame-bar">
+      <div class="frame-bar-left">
+        <span class="frame-bar-title">结束后 · 明确回执（浅色模式）</span>
+      </div>
+      <span class="frame-bar-tag">区分「已协作」与「单跑未委派」</span>
+    </div>
+    <div class="frame-body is-top">
+      <div class="callback-node">
+        <div class="callback-left">
+          ${ICONS.returnArrow}
+          <span>协作回传 · Codex 只读校验完成</span>
+          <span class="callback-meta">发现 1 项阻塞，主控已修复并复检通过</span>
+        </div>
+        <button type="button" class="btn-flat">展开结论 ${ICONS.chevRight}</button>
+      </div>
+
+      <div class="assistant-block">
+        <div class="assistant-text">已按方案重构分布式锁释放逻辑，并补齐并发竞态单测，全部 18 项测试通过。</div>
+        <div class="solo-receipt">
+          <span style="display:inline-flex;align-items:center;gap:6px"><span class="dot-muted"></span><span>第 3 轮 · 单引擎独立完成（未触发委派）</span></span>
+          <button type="button" class="btn-flat is-accent">补派 Codex 复核</button>
+        </div>
+      </div>
+    </div>
+  </div>`;
+
+  return `<div class="shot-board">
+    <header class="shot-head">
+      <h1 class="shot-title">方案 A · 协作舱条与轨上流转</h1>
+      <p class="shot-summary">输入框零污染 · 上沿 36px 契约条外显就绪/运行态 · 每轮显式回传节点与未委派回执</p>
+    </header>
+    <div class="shot-grid">
+      <div class="shot-col">${leftPanel}</div>
+      <div class="shot-col">${rightUpper}${rightLower}</div>
+    </div>
+  </div>`;
+}
+
+/* ==================== OPTION B RENDERER ==================== */
+function renderOptionBBoard(state) {
+  const activeStrategy = STRATEGIES.find(s => s.id === state.strategy) || STRATEGIES[3];
+  const strategyShort = state.strategy === 'off' ? '协作' : activeStrategy.short;
+
+  const leftPanel = `<div class="frame theme-dark">
+    <div class="frame-bar">
+      <div class="frame-bar-left">
+        <span class="frame-bar-title">重构结算模块并发锁</span>
+      </div>
+      <button type="button" class="b-header-pill">
+        <span class="dot-ready"></span>
+        <span>${state.strategy === 'off' ? '单引擎' : `${activeStrategy.short} · 就绪`}</span>
+        <span class="mono" style="color:var(--text-secondary)">0/6</span>
+      </button>
+    </div>
+    <div class="frame-body">
+      ${priorChatHtml()}
+      <div class="b-popover">
+        ${STRATEGIES.filter(s => s.id !== 'off').map(s => `<button type="button" class="b-mode-row${state.strategy === s.id ? ' is-selected' : ''}" data-action="strategy" data-value="${s.id}">
+          <span>${s.label}</span>
+          <span class="b-mode-sub">${s.desc}</span>
+        </button>`).join('')}
+        <div style="height:1px;background:var(--border);margin:4px 0"></div>
+        <div class="a-row" style="padding:2px 4px">
+          <span class="a-row-label">参与引擎</span>
+          <div class="a-agent-pills">
+            ${AGENTS.map(a => `<button type="button" class="engine-chip${state.agents.has(a.id) ? ' is-selected' : ''}" data-action="toggle-agent" data-value="${a.id}">${a.icon}<span>${a.name}</span></button>`).join('')}
+          </div>
+        </div>
+      </div>
+
+      <div class="composer-wrap">
+        <div class="composer-box">
+          <div class="composer-input">重构结算模块并发锁并补齐单测<span class="composer-input-caret"></span></div>
+          <div class="composer-foot">
+            <div class="composer-left">
+              <button type="button" class="pill-btn is-icon-only">${ICONS.attach}</button>
+              <div class="b-split-btn">
+                <button type="button" class="b-split-main" data-action="cycle-strategy">${ICONS.collab}<span>${strategyShort}</span></button>
+                <button type="button" class="b-split-caret">${ICONS.chevDown}</button>
+              </div>
+            </div>
+            ${caliperRightHtml()}
+          </div>
+        </div>
+      </div>
+    </div>
+  </div>`;
+
+  const rightUpper = `<div class="frame theme-dark">
+    <div class="frame-bar">
+      <div class="frame-bar-left">
+        <span class="frame-bar-title">执行中 · 顶栏脉冲胶囊 + 右栏链路时间线</span>
+      </div>
+      <button type="button" class="b-header-pill is-running">
+        <span class="dot-live"></span>
+        <span>2 并行中 · 18s</span>
+        <span class="mono">2/6</span>
+      </button>
+    </div>
+    <div class="b-split-workbench">
+      <div class="b-wb-main">
+        <div class="user-bubble">重构结算模块并发锁并补齐单测</div>
+        <div class="assistant-text">已完成锁管理器改造与单测，现已并行派发 Codex 与 Claude 进行双路审查，等待汇总回传。</div>
+        <div class="callback-node" style="margin-top:auto">
+          <div class="callback-left">
+            <span class="dot-live"></span>
+            <span>双引擎审查中（1/2 完成）</span>
+          </div>
+          <span class="mono" style="font-size:12px;color:var(--accent)">18s</span>
+        </div>
+      </div>
+      <aside class="b-wb-drawer">
+        <div class="b-drawer-head">
+          <span>协作链路</span>
+          <span class="mono" style="font-size:12px;color:var(--text-secondary)">2/6</span>
+        </div>
+        <div class="b-timeline">
+          <div class="b-tl-item">
+            <div class="b-tl-axis"><span class="b-tl-node is-done"></span><span class="b-tl-line"></span></div>
+            <div class="b-tl-content">
+              <div class="b-tl-row"><span>R1 Antigravity</span><span class="mono b-tl-sub">42s</span></div>
+              <div class="b-tl-sub">完成实现并触发并行审查</div>
+            </div>
+          </div>
+          <div class="b-tl-item">
+            <div class="b-tl-axis"><span class="b-tl-node is-done"></span><span class="b-tl-line"></span></div>
+            <div class="b-tl-content">
+              <div class="b-tl-row"><span>Codex · 边界回归</span><span class="mono b-tl-sub">14s</span></div>
+              <div class="b-tl-sub">发现 1 处超时未释放锁 ›</div>
+            </div>
+          </div>
+          <div class="b-tl-item">
+            <div class="b-tl-axis"><span class="b-tl-node is-live"></span></div>
+            <div class="b-tl-content">
+              <div class="b-tl-row"><span style="color:var(--accent)">Claude · 架构简洁</span><span class="mono" style="font-size:12px;color:var(--accent)">18s</span></div>
+              <div class="b-tl-sub">检查锁接口耦合与异常处理…</div>
+            </div>
+          </div>
+        </div>
+      </aside>
+    </div>
+  </div>`;
+
+  const rightLower = `<div class="frame theme-light">
+    <div class="frame-bar">
+      <div class="frame-bar-left">
+        <span class="frame-bar-title">结束后 · 顶栏一眼定性（浅色模式）</span>
+      </div>
+      <div style="display:flex;gap:8px">
+        <span class="b-header-pill">${ICONS.check}<span>已协作 · 2 次通过</span></span>
+        <span class="b-header-pill" style="color:var(--text-secondary)"><span class="dot-muted"></span><span>未委派 · 0/6</span></span>
+      </div>
+    </div>
+    <div class="frame-body is-top">
+      <div class="callback-node">
+        <div class="callback-left">
+          ${ICONS.returnArrow}
+          <span>已接收双引擎回传（Codex · Claude）</span>
+          <span class="callback-meta">修复 1 项缺陷 · 复检通过</span>
+        </div>
+        <button type="button" class="btn-flat is-accent">打开链路复盘 ${ICONS.chevRight}</button>
+      </div>
+      <div class="assistant-text">双引擎审查全部通过，锁超时回滚边界已补全并验证无回归。</div>
+    </div>
+  </div>`;
+
+  return `<div class="shot-board">
+    <header class="shot-head">
+      <h1 class="shot-title">方案 B · 顶栏脉冲胶囊与右栏协作链路抽屉</h1>
+      <p class="shot-summary">主对话零干扰 · 顶栏常驻状态定性 · 右侧工作台一图总览多轮委派与复检时间线</p>
+    </header>
+    <div class="shot-grid">
+      <div class="shot-col">${leftPanel}</div>
+      <div class="shot-col">${rightUpper}${rightLower}</div>
+    </div>
+  </div>`;
+}
+
+/* ==================== OPTION C RENDERER ==================== */
+function renderOptionCBoard(state) {
+  const reviewer = state.reviewer || 'Codex';
+  const reviewer2 = reviewer === 'Codex' ? 'Claude' : 'Codex';
+  const activeStrategy = STRATEGIES.find(s => s.id === state.strategy) || STRATEGIES[2];
+
+  const pipelinePreviewHtml = state.strategy === 'dual_review'
+    ? `<div class="c-composer-pipeline">
+        <div class="c-pipe-steps">
+          <span class="c-pipe-step">${ICONS.agy}<span>Antigravity 执行</span></span>
+          <span class="c-pipe-arrow">›</span>
+          <button type="button" class="c-pipe-step is-editable" data-action="swap-reviewer">${ICONS.codex}<span>${reviewer} + ${reviewer2} 并行审</span></button>
+          <span class="c-pipe-arrow">›</span>
+          <span class="c-pipe-step">交付</span>
+        </div>
+        <span style="color:var(--text-secondary)">点击节点换引擎</span>
+      </div>`
+    : state.strategy === 'verify'
+      ? `<div class="c-composer-pipeline">
+          <div class="c-pipe-steps">
+            <span class="c-pipe-step">${ICONS.agy}<span>Antigravity 执行</span></span>
+            <span class="c-pipe-arrow">›</span>
+            <button type="button" class="c-pipe-step is-editable" data-action="swap-reviewer">${reviewer === 'Codex' ? ICONS.codex : ICONS.claude}<span>${reviewer} 校验</span></button>
+            <span class="c-pipe-arrow">›</span>
+            <span class="c-pipe-step">交付</span>
+          </div>
+          <span style="color:var(--text-secondary)">点击节点换引擎</span>
+        </div>`
+      : '';
+
+  const leftPanel = `<div class="frame theme-dark">
+    <div class="frame-bar">
+      <div class="frame-bar-left">
+        <span class="frame-bar-title">重构结算模块并发锁</span>
+      </div>
+      <span class="frame-bar-tag">输入前 · 图形化流水线编排</span>
+    </div>
+    <div class="frame-body">
+      ${priorChatHtml()}
+      <div class="c-popover">
+        <div class="a-pop-head">
+          <span class="a-pop-title">编排交付工序</span>
+          <div style="display:flex;align-items:center;gap:8px">
+            <span class="a-pop-ready"><span class="dot-ready"></span><span>已就绪</span></span>
+            <button type="button" class="btn-flat" data-action="strategy" data-value="off">关闭</button>
+          </div>
+        </div>
+        <div class="c-mode-grid">
+          ${[
+            { id: 'auto', title: '按需自主' },
+            { id: 'verify', title: '兜底校验' },
+            { id: 'dual_review', title: '双路复核' },
+          ].map(m => `<button type="button" class="c-mode-card${state.strategy === m.id ? ' is-selected' : ''}" data-action="strategy" data-value="${m.id}">
+            <div class="c-mode-diagram">${diagramSvg(m.id)}</div>
+            <span class="c-mode-title">${m.title}</span>
+          </button>`).join('')}
+        </div>
+        <div class="a-row">
+          <span class="a-row-label">漏检兜底</span>
+          <span class="mode-badge is-accent">未触发时提示一键补派</span>
+        </div>
+      </div>
+
+      <div class="composer-wrap">
+        <div class="composer-box">
+          <div class="composer-input">重构结算模块并发锁并补齐单测<span class="composer-input-caret"></span></div>
+          ${pipelinePreviewHtml}
+          <div class="composer-foot">
+            <div class="composer-left">
+              <button type="button" class="pill-btn is-icon-only">${ICONS.attach}</button>
+              <button type="button" class="pill-btn is-active">${ICONS.collab}<span>${activeStrategy.short}</span></button>
+            </div>
+            ${caliperRightHtml()}
+          </div>
+        </div>
+      </div>
+    </div>
+  </div>`;
+
+  const rightUpper = `<div class="frame theme-dark">
+    <div class="frame-bar">
+      <div class="frame-bar-left">
+        <span class="frame-bar-title">执行中 · 工序逐格点亮</span>
+      </div>
+      <span class="frame-bar-tag">走到哪一格，亮哪一格</span>
+    </div>
+    <div class="frame-body is-top">
+      <div class="assistant-text">已完成并发锁实现与单测，当前自动流转至第 2 道工序：Codex 只读校验。</div>
+      <div class="c-round-stepper">
+        <div class="c-stepper-track">
+          <span class="c-pipe-step is-done">${ICONS.check}<span>Antigravity · 42s</span></span>
+          <span class="c-pipe-arrow">›</span>
+          <button type="button" class="c-pipe-step is-live"><span class="dot-live"></span><span>Codex 校验中 · 18s</span></button>
+          <span class="c-pipe-arrow">›</span>
+          <span class="c-pipe-step" style="color:var(--text-secondary)">交付</span>
+        </div>
+        <div class="a-rail-preview">Codex：核查 src/settlement/lock.ts 释放时序与单测覆盖率…</div>
+        <div class="a-rail-foot">
+          <span style="font-size:12px;color:var(--text-secondary)">点击进行中工序直达右侧子会话实时流</span>
+          <button type="button" class="btn-flat is-accent">透视 Codex ${ICONS.chevRight}</button>
+        </div>
+      </div>
+    </div>
+  </div>`;
+
+  const rightLower = `<div class="frame theme-light">
+    <div class="frame-bar">
+      <div class="frame-bar-left">
+        <span class="frame-bar-title">结束后 · 工序核对与漏检兜底（浅色模式）</span>
+      </div>
+      <span class="frame-bar-tag">正常闭环 vs 漏检补跑</span>
+    </div>
+    <div class="frame-body is-top">
+      <div class="c-round-stepper">
+        <div class="a-rail-head">
+          <div class="c-stepper-track">
+            <span class="c-pipe-step is-done">${ICONS.check}<span>Antigravity · 38s</span></span>
+            <span class="c-pipe-arrow">›</span>
+            <span class="c-pipe-step is-done">${ICONS.check}<span>Codex 复检 ×2 · 24s</span></span>
+            <span class="c-pipe-arrow">›</span>
+            <span class="c-pipe-step is-done">${ICONS.check}<span>已交付</span></span>
+          </div>
+          <button type="button" class="btn-flat">查看回传 ${ICONS.chevRight}</button>
+        </div>
+      </div>
+
+      <div class="c-round-stepper is-skipped">
+        <div class="a-rail-head">
+          <div class="c-stepper-track">
+            <span class="c-pipe-step is-done">${ICONS.check}<span>Antigravity · 29s</span></span>
+            <span class="c-pipe-arrow">›</span>
+            <span class="c-pipe-step is-skipped">${ICONS.alert}<span>未触发预期校验</span></span>
+          </div>
+          <button type="button" class="btn-flat is-primary">立即补派 Codex</button>
+        </div>
+      </div>
+    </div>
+  </div>`;
+
+  return `<div class="shot-board">
+    <header class="shot-head">
+      <h1 class="shot-title">方案 C · 工序编排条与显式阶段流</h1>
+      <p class="shot-summary">把协作画成可见流水线 · 输入框内点击直换校验引擎 · 漏跑校验自动告警并支持一键补派</p>
+    </header>
+    <div class="shot-grid">
+      <div class="shot-col">${leftPanel}</div>
+      <div class="shot-col">${rightUpper}${rightLower}</div>
+    </div>
+  </div>`;
+}
+
+/* ==================== BOOTSTRAP ==================== */
+const params = new URLSearchParams(location.search);
+const shot = params.get('shot');
+const state = {
+  tab: shot || 'a',
+  strategy: shot === 'b' ? 'dual_review' : 'verify',
+  agents: new Set(['codex', 'claude']),
+  reviewer: 'Codex',
+};
+
+function render() {
+  const root = document.getElementById('root');
+  if (shot) {
+    document.body.classList.add('is-shot');
+    root.innerHTML = shot === 'a'
+      ? renderOptionABoard(state)
+      : shot === 'b'
+        ? renderOptionBBoard(state)
+        : renderOptionCBoard(state);
+    return;
+  }
+
+  const content = state.tab === 'a'
+    ? renderOptionABoard(state)
+    : state.tab === 'b'
+      ? renderOptionBBoard(state)
+      : renderOptionCBoard(state);
+
+  root.innerHTML = `<div class="app-shell">
+    <div class="app-toolbar">
+      <div class="app-tabs">
+        <button type="button" class="tab-btn${state.tab === 'a' ? ' is-active' : ''}" data-tab="a">方案 A · 协作舱条</button>
+        <button type="button" class="tab-btn${state.tab === 'b' ? ' is-active' : ''}" data-tab="b">方案 B · 顶栏胶囊 + 链路抽屉</button>
+        <button type="button" class="tab-btn${state.tab === 'c' ? ' is-active' : ''}" data-tab="c">方案 C · 工序编排条</button>
+      </div>
+      <span style="font-size:13px;color:#a1a1a6">可点击策略、引擎标签与工序节点交互体验</span>
+    </div>
+    ${content}
+  </div>`;
+}
+
+document.addEventListener('click', (e) => {
+  const btn = e.target.closest('button');
+  if (!btn) return;
+  if (btn.dataset.tab) {
+    state.tab = btn.dataset.tab;
+    state.strategy = state.tab === 'b' ? 'dual_review' : 'verify';
+    render();
+    return;
+  }
+  if (btn.dataset.action === 'strategy') {
+    state.strategy = btn.dataset.value;
+    render();
+    return;
+  }
+  if (btn.dataset.action === 'cycle-strategy') {
+    const order = ['auto', 'verify', 'dual_review'];
+    const idx = order.indexOf(state.strategy);
+    state.strategy = order[(idx + 1) % order.length];
+    render();
+    return;
+  }
+  if (btn.dataset.action === 'toggle-agent') {
+    const id = btn.dataset.value;
+    if (state.agents.has(id) && state.agents.size > 1) state.agents.delete(id);
+    else state.agents.add(id);
+    render();
+    return;
+  }
+  if (btn.dataset.action === 'swap-reviewer') {
+    state.reviewer = state.reviewer === 'Codex' ? 'Claude' : 'Codex';
+    render();
+    return;
+  }
+});
+
+render();
+</script>
+</body>
+</html>

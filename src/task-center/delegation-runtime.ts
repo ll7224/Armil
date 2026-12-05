@@ -3,8 +3,8 @@
  * 将 DelegationCoordinator 接入 LocalStageExecutor、TaskStore 与 TaskScheduler 控制面。
  */
 import type { AgentConfig } from './config.js';
-import { isTerminalDelegationStatus, type DelegationPendingApproval, type DelegationRecord } from './delegation.js';
-import { buildParentCollaborationHint } from './delegation-briefing.js';
+import { collaborationPolicySignature, isTerminalDelegationStatus, type DelegationPendingApproval, type DelegationRecord } from './delegation.js';
+import { buildParentCollaborationHint, buildTurnCollaborationDirective } from './delegation-briefing.js';
 import {
   DelegationCoordinator,
   type DelegationRuntimeAdapter,
@@ -92,6 +92,7 @@ export function createCockpitDelegationCoordinator(deps: DelegationRuntimeDeps):
       const agentId = stage.agentId ?? item.requestedAgents?.develop ?? currentAgents[0]?.id ?? 'unknown';
       const agent = currentAgents.find(a => a.id === agentId);
       const liveEnv = executor.hasLiveCollaborationEnv(stage);
+      const envReady = Boolean(item.collaboration?.enabled) && (!liveEnv.live || liveEnv.hasEnv);
       const pendingRestartNotice = item.collaboration?.enabled && liveEnv.live && !liveEnv.hasEnv
         ? (liveEnv.idle
           ? '协作已开启，当前进程暂不满足自动休眠条件，重启会话后环境变量将生效'
@@ -107,6 +108,7 @@ export function createCockpitDelegationCoordinator(deps: DelegationRuntimeDeps):
         worktree: ws.worktree,
         ...(ws.base ? { baseRef: ws.base } : {}),
         isRunningTurn: session.state === 'running',
+        envReady,
         ...(pendingRestartNotice ? { pendingRestartNotice } : {}),
       };
     },
@@ -296,7 +298,22 @@ export function createCockpitDelegationCoordinator(deps: DelegationRuntimeDeps):
       const policy = coordinator.effectivePolicy(parentWorkItemId);
       const allowed = coordinator.resolveAllowedAgents(parentWorkItemId);
       const hintText = buildParentCollaborationHint(policy, allowed);
-      return { ...attached, hintText };
+      const policySignature = collaborationPolicySignature(policy);
+      return { ...attached, hintText, policySignature };
+    },
+    buildTurnCollaborationDirective(parentWorkItemId: string, lastSignature?: string) {
+      const policy = coordinator.effectivePolicy(parentWorkItemId);
+      const policySignature = collaborationPolicySignature(policy);
+      if (!policy.enabled) return { policySignature };
+      const allowed = coordinator.resolveAllowedAgents(parentWorkItemId);
+      if (lastSignature && lastSignature !== policySignature) {
+        return {
+          policySignature,
+          directive: buildParentCollaborationHint(policy, allowed),
+        };
+      }
+      const directive = buildTurnCollaborationDirective(policy, allowed);
+      return { policySignature, ...(directive ? { directive } : {}) };
     },
     onChildApprovalChanged(childStageId: string, hasPending: boolean) {
       coordinator.onChildApprovalChanged(childStageId, hasPending);

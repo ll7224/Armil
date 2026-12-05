@@ -109,7 +109,13 @@ export interface WorkbenchDelegationTab {
   error?: string;
 }
 
-export type WorkbenchTab = WorkbenchDiffTab | WorkbenchFileTab | WorkbenchDelegationTab;
+export interface WorkbenchCollabTimelineTab {
+  kind: 'collab_timeline';
+  id: string;
+  parentWorkItemId: string;
+}
+
+export type WorkbenchTab = WorkbenchDiffTab | WorkbenchFileTab | WorkbenchDelegationTab | WorkbenchCollabTimelineTab;
 
 export interface WorkbenchState {
   open: boolean;
@@ -134,6 +140,10 @@ export function delegationTabId(delegationId: string): string {
   return `delegation:${delegationId}`;
 }
 
+export function collabTimelineTabId(): string {
+  return 'collab:timeline';
+}
+
 export function fileTabId(path: string): string {
   return `file:${path.trim() || '.'}`;
 }
@@ -146,6 +156,9 @@ export function workbenchTabLabel(tab: WorkbenchTab): string {
   if (tab.kind === 'delegation') {
     const shortTitle = tab.title.length > 16 ? `${tab.title.slice(0, 15)}…` : tab.title;
     return `${tab.targetAgentId} · ${shortTitle}`;
+  }
+  if (tab.kind === 'collab_timeline') {
+    return '协作链路';
   }
   const path = tab.result?.path ?? tab.ref.path;
   if (!path || path === '.') return 'worktree';
@@ -161,6 +174,9 @@ export function workbenchTabTitle(tab: WorkbenchTab): string {
   }
   if (tab.kind === 'delegation') {
     return `${tab.targetAgentId}（${tab.mode === 'write' ? '可写' : '只读'}）· ${tab.title}`;
+  }
+  if (tab.kind === 'collab_timeline') {
+    return '当前会话协作链路与复盘';
   }
   return tab.result?.path ?? tab.ref.path;
 }

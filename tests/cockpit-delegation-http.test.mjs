@@ -49,11 +49,14 @@ async function until(fn, timeoutMs = 15_000, label = 'condition') {
 
 test('OpenAPI spec includes Collaboration & Delegation schemas and all 8 endpoints', () => {
   const doc = buildOpenApiDocument('1.0.0');
+  assert.ok(doc.components.schemas.CollaborationStrategy);
+  assert.ok(doc.components.schemas.CollaborationReviewerSpec);
   assert.ok(doc.components.schemas.SessionCollaborationPolicy);
   assert.ok(doc.components.schemas.DelegationRecord);
   assert.ok(doc.components.schemas.DelegationPendingApproval);
   assert.ok(doc.components.schemas.SessionCollaborationState);
   assert.ok(doc.components.schemas.StageCollaborationPatch);
+  assert.ok(doc.components.schemas.StageDelegationDispatch);
   assert.ok(doc.components.schemas.StageCollaborationPause);
   assert.ok(doc.components.schemas.StageCollaborationExtend);
   assert.ok(doc.components.schemas.DelegationCancel);
@@ -67,6 +70,7 @@ test('OpenAPI spec includes Collaboration & Delegation schemas and all 8 endpoin
   assert.ok(doc.paths['/api/v1/stages/{id}/collaboration/pause']?.post.responses[409]);
   assert.ok(doc.paths['/api/v1/stages/{id}/collaboration/extend-limit']?.post.responses[409]);
   assert.ok(doc.paths['/api/v1/stages/{id}/delegations']?.get.responses[409]);
+  assert.ok(doc.paths['/api/v1/stages/{id}/delegations/dispatch']?.post.responses[201]);
   assert.ok(doc.paths['/api/v1/delegations/{id}']?.get.responses[200].content);
   assert.ok(doc.paths['/api/v1/delegations/{id}/cancel']?.post.responses[200].content);
   assert.ok(doc.paths['/api/v1/delegations/{id}/reassign']?.post.responses[200].content);
@@ -470,14 +474,19 @@ rl.on('line', line => {
   assert.equal(delDiff.status, 200);
   assert.equal(delDiff.json.current.files.length, 0);
 
-  // 5. PATCH /stages/:id/collaboration + pause + extend-limit
+  // 5. PATCH /stages/:id/collaboration (including B+C strategy & SOTA reviewer model/effort) + pause + extend-limit
   const patchRes = await api('PATCH', `/api/v1/stages/${parentStageId}/collaboration`, {
+    strategy: 'verify',
+    reviewers: [{ agentId: 'reviewer', model: 'gpt-5.3-codex', effort: 'xhigh', focus: '兜底校验' }],
     allowedAgentIds: ['reviewer', 'backup'],
     maxDelegationsPerChain: 6,
   });
   assert.equal(patchRes.status, 200);
+  assert.equal(patchRes.json.collaboration.policy.strategy, 'verify');
+  assert.deepEqual(patchRes.json.collaboration.policy.reviewers, [{ agentId: 'reviewer', model: 'gpt-5.3-codex', effort: 'xhigh', focus: '兜底校验' }]);
   assert.deepEqual(patchRes.json.collaboration.policy.allowedAgentIds, ['reviewer', 'backup']);
   assert.equal(patchRes.json.collaboration.policy.maxDelegationsPerChain, 6);
+  assert.equal(patchRes.json.collaboration.envReady, true);
 
   const pauseRes = await api('POST', `/api/v1/stages/${parentStageId}/collaboration/pause`, { paused: true });
   assert.equal(pauseRes.status, 200);
@@ -528,6 +537,19 @@ rl.on('line', line => {
   const cancelRes = await api('POST', `/api/v1/delegations/${activeHold.id}/cancel`, { reason: '测试手动取消' });
   assert.equal(cancelRes.status, 200);
   assert.equal(cancelRes.json.delegation.status, 'cancelled');
+
+  // B+C: Manual one-click dispatch via POST /api/v1/stages/:id/delegations/dispatch uses configured SOTA reviewer model & effort
+  const manualDispatchRes = await api('POST', `/api/v1/stages/${parentStageId}/delegations/dispatch`, { preset: 'verify', roundNumber: 2, includeContext: false });
+  assert.equal(manualDispatchRes.status, 201);
+  assert.equal(manualDispatchRes.json.delegations.length, 1);
+  assert.equal(manualDispatchRes.json.delegations[0].targetAgentId, 'reviewer');
+  assert.equal(manualDispatchRes.json.delegations[0].targetModel, 'gpt-5.3-codex');
+  assert.equal(manualDispatchRes.json.delegations[0].targetEffort, 'xhigh');
+  const manualDelId = manualDispatchRes.json.delegations[0].id;
+  await until(async () => {
+    const res = await api('GET', `/api/v1/delegations/${manualDelId}`);
+    return res.json.delegation.status === 'completed' ? res.json : null;
+  }, 15_000, 'manual dispatched SOTA review completes');
 
   // Reassign the cancelled delegation to backup agent
   const reassignRes = await api('POST', `/api/v1/delegations/${activeHold.id}/reassign`, { targetAgentId: 'backup' });
