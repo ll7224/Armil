@@ -30,8 +30,7 @@ import {
   reviewerEffortButtonsHtml,
   reviewerModelOptionsHtml,
   roundCollaborationStepperHtml,
-  sessionCollabHeaderPillHtml,
-  sidebarChildDelegationsHtml,
+  sessionOverviewAnchorHtml,
 } from './delegation-ui.js';
 import { formatBucketCost, formatBucketTokensHtml } from './engines-accounts.js';
 import { formatWorktreeBytes, isBlockedInventoryItem, isDirtyInventoryItem, WORKTREE_KIND_LABELS } from './worktrees-settings.js';
@@ -1229,6 +1228,7 @@ export class CockpitApp {
   private projectPopoverOpen = false;
   private contextPopoverOpen = false;
   private sessionMoreMenuOpen = false;
+  private sessionOverviewOpen = false;
   /** 关掉过的上下文阈值提示：「阶段:尝试:级别」，同一级别不再出现，升到 85% 时再提示一次 */
   private dismissedThresholds = new Set<string>();
   private effortFallbackNotice = '';
@@ -2208,6 +2208,7 @@ export class CockpitApp {
     this.projectPopoverOpen = false;
     this.contextPopoverOpen = false;
     this.sessionMoreMenuOpen = false;
+    this.sessionOverviewOpen = false;
     this.escapeOptions = false;
     this.effortFallbackNotice = '';
     this.cancelActiveEffortDrag();
@@ -2465,10 +2466,8 @@ export class CockpitApp {
           const wsHtml = wsMode === 'worktree' ? `<span class="cockpit-session-ws is-worktree" aria-label="独立 Worktree" title="独立 Worktree">${WORKTREE_BADGE_ICON}</span>` : '';
           const dotHtml = dotTone ? `<span class="cockpit-session-dot is-${dotTone}" role="img" aria-label="${esc(statusText)}" title="${esc(statusText)}"></span>` : '';
           const btnHtml = `<button class="cockpit-session${this.selected === item.workItem.id ? ' is-selected' : ''}${isContextTarget ? ' is-context-target' : ''}" data-session="${esc(item.workItem.id)}" data-session-ws="${wsMode}"${pinned ? ' data-session-pinned="true"' : ''}${dotTone ? ` data-session-dot="${dotTone}"` : ''} aria-current="${this.selected === item.workItem.id ? 'true' : 'false'}" title="${esc(tip)}"><span class="cockpit-session-icon ${agentEngineClass(engine)}" aria-hidden="true">${agentEngineIcon(engine)}</span><span class="cockpit-session-title">${esc(item.workItem.title)}</span>${endedProject ? `<span class="cockpit-session-project" title="项目：${esc(endedProject)}">${esc(endedProject)}</span>` : ''}${goalHtml}${pinHtml}${wsHtml}${dotHtml}</button>`;
-          const childHtml = !isEnded
-            ? sidebarChildDelegationsHtml(item.workItem.id, item.session.collaboration, this.data?.agents ?? [], this.expandedSidebarChildren.has(item.workItem.id))
-            : '';
-          return childHtml ? `<div class="cockpit-session-group">${btnHtml}${childHtml}</div>` : btnHtml;
+          // 方案 B：左侧会话栏保持纯净，不再嵌套子任务行（子任务运行/等我态由主会话行尾状态点自然透传，入口统一收束到顶栏右上角总览浮层）
+          return btnHtml;
         };
         const projectGroupsHtml = projectGroups.map(project => {
           const collapsed = this.collapsedProjects.has(project.id);
@@ -4111,10 +4110,10 @@ export class CockpitApp {
         session.collaboration.activeChainLimit,
         session.collaboration.blockedReason ?? '',
         session.collaboration.pendingApprovals?.length ?? 0,
-        session.collaboration.delegations.map(d => [d.id, d.status, d.targetAgentId, d.readonlyBreachFiles?.length ?? 0]),
+        session.collaboration.delegations.map(d => [d.id, d.status, d.title, d.targetAgentId, d.continuedFromRun, d.readonlyBreachFiles?.length ?? 0, d.conclusion?.slice(0, 80) ?? '']),
       ]
       : null;
-    const headerKey = JSON.stringify([item.workItem.title, archived, origin, originExists, session.state, session.rounds.length, session.pendingInputs.length, session.approvals.some(a => a.status === 'pending'), wsMode, isGitRepo, unloaded, pinned, changeStatus, session.workspace?.appliedAt, session.workspace?.hasArchivedSnapshot, session.workspace?.archiveDirty, session.workspace?.archiveUnmergedCommits, noticeText, hookError, displayBranch, session.worktree, hasSessionId, session.canAccept, session.resume, session.restart, session.handoff, session.hibernated, session.retireAfterTurn, session.account, session.rotationNotice, engineAccountsPreview, activeSessionAccountId, projectPolicy, item.workItem.accountPinned, session.changes, resume, this.online, this.busy, this.escapeOptions, this.sessionMoreMenuOpen, wbDiffOpen, wbFileOpen, wbCollabOpen, collabHeaderSig, item.stage.status, item.stage.attempts, sessionLabel(item)]);
+    const headerKey = JSON.stringify([item.workItem.title, archived, origin, originExists, session.state, session.rounds.length, session.pendingInputs.length, session.approvals.some(a => a.status === 'pending'), wsMode, isGitRepo, unloaded, pinned, changeStatus, session.workspace?.appliedAt, session.workspace?.hasArchivedSnapshot, session.workspace?.archiveDirty, session.workspace?.archiveUnmergedCommits, noticeText, hookError, displayBranch, session.worktree, hasSessionId, session.canAccept, session.resume, session.restart, session.handoff, session.hibernated, session.retireAfterTurn, session.account, session.rotationNotice, engineAccountsPreview, activeSessionAccountId, projectPolicy, item.workItem.accountPinned, session.changes, resume, this.online, this.busy, this.escapeOptions, this.sessionMoreMenuOpen, this.sessionOverviewOpen, wbDiffOpen, wbFileOpen, wbCollabOpen, collabHeaderSig, item.stage.status, item.stage.attempts, sessionLabel(item)]);
     if (head.dataset.headerKey !== headerKey) {
       head.dataset.headerKey = headerKey;
       const wsBadge = wsMode === 'local'
@@ -4135,11 +4134,10 @@ export class CockpitApp {
             ? `<code title="${esc(session.worktree)}">分离 HEAD</code>`
             : `<span>${wsMode === 'local' ? '正在启动本地会话…' : '正在创建 worktree…'}</span>`;
       const diffDisabled = !this.online || this.busy || !isGitRepo;
-      const hasChanges = Boolean(session.changes && (session.changes.additions > 0 || session.changes.deletions > 0));
       const diffLabel = session.changes
         ? `改动 (+${session.changes.additions} −${session.changes.deletions})`
         : '查看改动';
-      const diffTitle = isGitRepo ? ` title="${esc(diffLabel)}"` : ' title="当前项目目录不是 Git 仓库，无改动视图"';
+      const diffTitleText = isGitRepo ? diffLabel : '当前项目目录不是 Git 仓库，无改动视图';
       const showWorktreeSettlement = wsMode === 'worktree' && isGitRepo && item.stage.attempts > 0;
       const showLocalToWorktree = wsMode === 'local' && isGitRepo && item.stage.attempts > 0;
       const localToWtReady = showLocalToWorktree && session.rounds.length > 0 && session.state !== 'running' && session.state !== 'elsewhere'
@@ -4207,15 +4205,23 @@ export class CockpitApp {
       const menuActionsHtml = [settlementMenuItems, pinMenuItem, parkMenuItem, escapeMenuItems].filter(Boolean).join('');
       const moreOpen = this.sessionMoreMenuOpen;
       const moreMenuHtml = `<span class="session-more-anchor"><button type="button" class="session-head-icon-btn${moreOpen ? ' is-open' : ''}" data-session-more-toggle aria-label="更多操作与会话信息" aria-haspopup="menu" aria-expanded="${moreOpen ? 'true' : 'false'}" title="更多">${HEAD_ICONS.more}</button><div class="session-more-menu" data-session-more-menu role="menu" aria-label="会话操作与状态"${moreOpen ? '' : ' hidden'}><div class="session-more-info session-meta"><div class="session-more-info-row"><span class="session-more-id n">#${callsign(item.workItem.id)}</span><span class="session-status">${esc(sessionLabel(item))}</span></div><div class="session-more-badges">${this.sessionProjectBadge(item)}${wsBadge}${unloadedBadge}${changeBadgeHtml}</div><div class="session-more-ref">${refHtml}</div></div>${menuActionsHtml ? `<div class="session-more-sep"></div><div class="session-more-actions">${menuActionsHtml}</div>` : ''}</div></span>`;
-      const collabHeaderPillHtml = item.workItem.parentWorkItemId
-        ? ''
-        : sessionCollabHeaderPillHtml({
-          collab: session.collaboration,
-          agents: this.data?.agents ?? [],
-          sessionRunning: session.state === 'running',
-          timelineOpen: wbCollabOpen,
-        });
-      head.innerHTML = `<div class="session-title-row"><h1 class="session-head-title" title="${esc(item.workItem.title)}">${esc(item.workItem.title)}</h1><span class="session-head-actions">${collabHeaderPillHtml}${accountBadgeHtml}${acceptButton}${moreMenuHtml}<button type="button" class="session-head-icon-btn${wbDiffOpen ? ' is-active' : ''}" data-session-diff-open aria-label="${esc(diffLabel)}"${diffTitle}${diffDisabled ? ' disabled' : ''}>${HEAD_ICONS.diff}${hasChanges ? '<span class="session-head-dot" aria-hidden="true"></span>' : ''}</button>${filesButton}</span></div>`;
+      const overviewAnchorHtml = sessionOverviewAnchorHtml({
+        open: this.sessionOverviewOpen,
+        collab: session.collaboration,
+        agents: this.data?.agents ?? [],
+        isChildSession: Boolean(item.workItem.parentWorkItemId),
+        isGitRepo,
+        workspaceMode: wsMode,
+        branchLabel: displayBranch,
+        changes: session.changes,
+        diffDisabled,
+        diffLabel,
+        diffTitle: diffTitleText,
+        wbDiffOpen,
+        wbCollabOpen,
+        busy: !this.online || this.busy,
+      });
+      head.innerHTML = `<div class="session-title-row"><h1 class="session-head-title" title="${esc(item.workItem.title)}">${esc(item.workItem.title)}</h1><span class="session-head-actions">${overviewAnchorHtml}${accountBadgeHtml}${acceptButton}${moreMenuHtml}${filesButton}</span></div>`;
       if (bannersEl) {
         const bannersHtml = `${originHtml}${rotationBannerHtml}${noticeHtml}${hookErrorHtml}${unloadedBanner}${resume}`;
         bannersEl.innerHTML = bannersHtml;
@@ -6703,7 +6709,7 @@ export class CockpitApp {
     if (!next.open) {
       if (target.kind === 'file' && this.fileTrigger?.isConnected) this.fileTrigger.focus();
       else if (target.kind === 'diff') {
-        (this.diffTrigger?.isConnected ? this.diffTrigger : this.root.querySelector<HTMLElement>('[data-session-diff-open]'))?.focus();
+        (this.diffTrigger?.isConnected ? this.diffTrigger : this.root.querySelector<HTMLElement>('[data-session-overview-toggle]'))?.focus();
       }
     }
   }
@@ -6729,7 +6735,7 @@ export class CockpitApp {
     this.setWorkbenchState(createWorkbenchState());
     if (active?.kind === 'file' && this.fileTrigger?.isConnected) this.fileTrigger.focus();
     else if (active?.kind === 'diff') {
-      (this.diffTrigger?.isConnected ? this.diffTrigger : this.root.querySelector<HTMLElement>('[data-session-diff-open]'))?.focus();
+      (this.diffTrigger?.isConnected ? this.diffTrigger : this.root.querySelector<HTMLElement>('[data-session-overview-toggle]'))?.focus();
     }
   }
 
@@ -7772,14 +7778,14 @@ export class CockpitApp {
       const next = closeWorkbenchTab(this.workbench, active.id);
       this.setWorkbenchState(next);
       if (!next.open) {
-        (this.diffTrigger?.isConnected ? this.diffTrigger : this.root.querySelector<HTMLElement>('[data-session-diff-open]'))?.focus();
+        (this.diffTrigger?.isConnected ? this.diffTrigger : this.root.querySelector<HTMLElement>('[data-session-overview-toggle]'))?.focus();
       }
       return;
     }
     const drawer = this.root.querySelector<HTMLElement>('[data-session-diff]');
     if (!drawer || drawer.hidden) return;
     drawer.hidden = true;
-    (this.diffTrigger?.isConnected ? this.diffTrigger : this.root.querySelector<HTMLElement>('[data-session-diff-open]'))?.focus();
+    (this.diffTrigger?.isConnected ? this.diffTrigger : this.root.querySelector<HTMLElement>('[data-session-overview-toggle]'))?.focus();
   }
 
   private loadOlderRounds(item: CockpitItem, log?: HTMLElement): void {
@@ -8459,6 +8465,10 @@ export class CockpitApp {
         this.escapeOptions = false;
         this.render();
       }
+      if (this.sessionOverviewOpen && !(event.target as Element).closest?.('.session-overview-anchor')) {
+        this.sessionOverviewOpen = false;
+        this.render();
+      }
       if (this.wbOpenMenuOpen && !(event.target as Element).closest?.('.wb-open-anchor')) {
         this.wbOpenMenuOpen = false;
         this.renderFile();
@@ -8555,6 +8565,19 @@ export class CockpitApp {
       if (target.hasAttribute('data-session-more-toggle')) {
         this.sessionMoreMenuOpen = !this.sessionMoreMenuOpen;
         if (!this.sessionMoreMenuOpen) this.escapeOptions = false;
+        this.sessionOverviewOpen = false;
+        this.contextPopoverOpen = false;
+        this.permissionPopover = null;
+        this.agentPopoverOpen = false;
+        this.modelEffortPopover = null;
+        this.railPopover = null;
+        this.render();
+        return;
+      }
+      if (target.hasAttribute('data-session-overview-toggle')) {
+        this.sessionOverviewOpen = !this.sessionOverviewOpen;
+        this.sessionMoreMenuOpen = false;
+        this.escapeOptions = false;
         this.contextPopoverOpen = false;
         this.permissionPopover = null;
         this.agentPopoverOpen = false;
@@ -8993,7 +9016,10 @@ export class CockpitApp {
           await this.client.acceptSession(item.stage.id, item.stage.attempts, stop ? { stopActiveDelegations: true } : undefined);
         });
       }
-      if (target.hasAttribute('data-session-diff-open')) void this.openDiff(undefined, undefined, target);
+      if (target.hasAttribute('data-session-diff-open')) {
+        if (this.sessionOverviewOpen) { this.sessionOverviewOpen = false; this.render(); }
+        void this.openDiff(undefined, undefined, this.root.querySelector<HTMLElement>('[data-session-overview-toggle]') ?? target);
+      }
       if (target.hasAttribute('data-session-diff-round')) {
         const dlgShell = target.closest<HTMLElement>('[data-wb-delegation]');
         if (dlgShell?.dataset.wbDelegation) {
@@ -9010,7 +9036,11 @@ export class CockpitApp {
           else void this.openDiff(this.diffRound, file);
         }
       }
-      if (target.dataset.dlgOpen) { void this.openDelegationTab(target.dataset.dlgOpen, target); return; }
+      if (target.dataset.dlgOpen) {
+        if (this.sessionOverviewOpen) { this.sessionOverviewOpen = false; this.render(); }
+        void this.openDelegationTab(target.dataset.dlgOpen, target);
+        return;
+      }
       if (target.dataset.dlgDiff) { void this.openDelegationDiffTab(target.dataset.dlgDiff, undefined, target); return; }
       if (target.dataset.dlgCancel) { void this.cancelDelegationAction(target.dataset.dlgCancel); return; }
       if (target.dataset.dlgReassign && target.dataset.dlgTarget) { void this.reassignDelegationAction(target.dataset.dlgReassign, target.dataset.dlgTarget); return; }
@@ -9041,6 +9071,7 @@ export class CockpitApp {
         return;
       }
       if (target.hasAttribute('data-collab-timeline-open')) {
+        if (this.sessionOverviewOpen) { this.sessionOverviewOpen = false; this.render(); }
         this.openCollabTimelineTab();
         return;
       }
@@ -9080,6 +9111,7 @@ export class CockpitApp {
         return;
       }
       if (target.dataset.collabDispatchPreset && this.current) {
+        if (this.sessionOverviewOpen) { this.sessionOverviewOpen = false; this.render(); }
         const item = this.current;
         const preset = target.dataset.collabDispatchPreset === 'dual_review' ? 'dual_review' : 'verify';
         const roundRaw = Number(target.dataset.collabDispatchRound);
@@ -10338,6 +10370,7 @@ export class CockpitApp {
           return;
         }
         if (this.contextPopoverOpen) { this.contextPopoverOpen = false; this.render(); return; }
+        if (this.sessionOverviewOpen) { this.sessionOverviewOpen = false; this.render(); this.root.querySelector<HTMLElement>('[data-session-overview-toggle]')?.focus(); return; }
         if (this.sessionMoreMenuOpen) { this.sessionMoreMenuOpen = false; this.escapeOptions = false; this.render(); return; }
         if (this.agentPopoverOpen) { this.closeAgentPopover(true); return; }
         if (this.projectPopoverOpen) { this.closeProjectPopover(true); return; }

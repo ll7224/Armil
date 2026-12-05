@@ -15,6 +15,7 @@ import {
   extractSubtaskTouchedFiles,
   roundCollaborationStepperHtml,
   sessionCollabHeaderPillHtml,
+  sessionOverviewAnchorHtml,
   sidebarChildDelegationsHtml,
   stripMarkdownForExcerpt,
 } from '../desktop/src/ui/delegation-ui.ts';
@@ -423,15 +424,19 @@ test('CD-05 JSDOM interactive flow: feed cards, sidebar child open -> right work
   assert.ok(root.querySelector('[data-collab-dock-bar]'), 'collaboration dock bar should render');
   assert.ok(root.querySelector('[data-dlg-bubble-approval="apr-child-1"]'), 'bubbling child approval should render');
 
-  // 2. Sidebar parent-child expand & click child -> opens right split WorkbenchDelegationTab
-  const toggleChildrenBtn = root.querySelector('[data-sidebar-toggle-children="wi-p1"]');
-  assert.ok(toggleChildrenBtn);
-  toggleChildrenBtn.click();
+  // 2. Left sidebar has NO nested child rows (Option B); open child via top-right unified overview popover -> right split WorkbenchDelegationTab
+  assert.equal(root.querySelector('[data-sidebar-children="wi-p1"]'), null, 'left sidebar must NOT nest subtask rows under parent session');
+  const overviewToggle = root.querySelector('[data-session-overview-toggle]');
+  assert.ok(overviewToggle, 'top-right unified overview toggle must render');
+  overviewToggle.click();
   await flush();
-  const openChildBtn = root.querySelector('[data-sidebar-open-dlg="d_dom_1"]');
-  assert.ok(openChildBtn, 'expanded sidebar should show child delegation row');
+  const overviewPop = root.querySelector('[data-session-overview-popover]');
+  assert.ok(overviewPop && !overviewPop.hidden, 'clicking overview trigger must open floating popover');
+  const openChildBtn = overviewPop.querySelector('[data-dlg-open="d_dom_1"]');
+  assert.ok(openChildBtn, 'overview popover must list child delegation row directly without extra expand click');
   openChildBtn.click();
   await flush();
+  assert.equal(root.querySelector('[data-session-overview-popover]').hidden, true, 'picking a subtask closes the overview popover');
   assert.ok(root.querySelector('[data-wb-delegation="d_dom_1"]'), 'right split workbench should render child delegation tab');
 
   // 2b. Child tool <details> lazy-loads child step output & SSE/re-render preserves <input data-wb-dlg-input> reference (#11 & #12)
@@ -1640,4 +1645,56 @@ test('Feed card & subtask workbench redesign: stripped markdown verdicts, hairli
   assert.equal(treePane.hidden, true, 'clicking 大纲 on delegation tab must NOT open repo file tree');
   assert.ok(dlgDrawer.querySelector('[data-wb-dlg-outline]'), 'clicking 大纲 opens context-aware subtask outline rail');
   assert.ok(dlgDrawer.querySelector('[data-file-open-path="desktop/src/ui/cockpit.ts"]'), 'outline rail lists subtask touched files');
+
+  // 4. Option B pure renderer states for sessionOverviewAnchorHtml (avatar stack, running, needs-me, diff-only, empty)
+  const ovAvatars = sessionOverviewAnchorHtml({
+    open: true,
+    collab: parentItem.session.collaboration,
+    agents: snap.agents,
+    isGitRepo: true,
+    workspaceMode: 'worktree',
+    branchLabel: 'feat/collab',
+    changes: { additions: 120, deletions: 34 },
+    diffDisabled: false,
+    diffLabel: '改动 (+120 −34)',
+    diffTitle: '改动 (+120 −34)',
+    wbDiffOpen: false,
+    wbCollabOpen: false,
+  });
+  assert.match(ovAvatars, /session-ov-avatars/);
+  assert.match(ovAvatars, /工作区改动/);
+  assert.match(ovAvatars, /\+120.*−34/);
+  assert.match(ovAvatars, /data-dlg-open="d_sub_1"/);
+  assert.match(ovAvatars, /在右侧展开链路/);
+
+  const ovEmpty = sessionOverviewAnchorHtml({
+    open: false,
+    collab: undefined,
+    agents: snap.agents,
+    isGitRepo: true,
+    workspaceMode: 'local',
+    diffDisabled: false,
+    diffLabel: '查看改动',
+    diffTitle: '查看改动',
+    wbDiffOpen: false,
+    wbCollabOpen: false,
+  });
+  assert.match(ovEmpty, /session-ov-icon-btn/);
+  assert.match(ovEmpty, /data-session-overview-popover[^>]*hidden/);
+
+  const ovDiffOnly = sessionOverviewAnchorHtml({
+    open: false,
+    collab: undefined,
+    agents: snap.agents,
+    isGitRepo: true,
+    workspaceMode: 'worktree',
+    changes: { additions: 9, deletions: 3 },
+    diffDisabled: false,
+    diffLabel: '改动 (+9 −3)',
+    diffTitle: '改动 (+9 −3)',
+    wbDiffOpen: false,
+    wbCollabOpen: false,
+  });
+  assert.match(ovDiffOnly, /session-ov-trigger is-diff/);
+  assert.match(ovDiffOnly, /\+9.*−3/);
 });

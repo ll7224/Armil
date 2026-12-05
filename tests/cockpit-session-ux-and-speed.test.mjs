@@ -528,9 +528,19 @@ test('cockpit DOM: Codex-style header, resizable sidebar, hover-only context rin
   const titleEl = document.querySelector('.session-head-title');
   assert.equal(titleEl.textContent, '优化驾驶舱顶部标题与底栏排版');
   assert.ok(document.querySelector('[data-session-more-toggle]'));
-  assert.ok(document.querySelector('[data-session-diff-open].session-head-icon-btn'));
+  assert.ok(document.querySelector('[data-session-overview-toggle]'));
+  assert.ok(document.querySelector('[data-session-overview-popover] [data-session-diff-open]'));
   assert.ok(document.querySelector('[data-wb-open-root].session-head-icon-btn'));
   assert.ok(document.querySelector('[data-session-accept].session-head-icon-btn'));
+
+  // Overview popover opens on click, shows workspace diff & subtasks, and closes on Escape
+  const overviewPopover = () => document.querySelector('[data-session-overview-popover]');
+  assert.equal(overviewPopover().hidden, true);
+  document.querySelector('[data-session-overview-toggle]').click();
+  assert.equal(overviewPopover().hidden, false);
+  assert.match(overviewPopover().textContent, /工作区改动/);
+  dom.window.document.dispatchEvent(new dom.window.KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
+  assert.equal(overviewPopover().hidden, true);
 
   // ··· menu opens on click, displays session meta & actions, and closes on Escape
   const moreMenu = () => document.querySelector('[data-session-more-menu]');
