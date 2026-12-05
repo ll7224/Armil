@@ -9,7 +9,7 @@ import { randomUUID } from 'node:crypto';
 import { existsSync, readFileSync } from 'node:fs';
 import { createServer, type IncomingMessage, type RequestListener, type Server, type ServerResponse } from 'node:http';
 import { createServer as createHttpsServer } from 'node:https';
-import { buildOpenApiDocument, CockpitProjectsAddSchema, CockpitProjectsAddResponseSchema, CockpitProjectInspectSchema, CockpitProjectInspectResultSchema, CockpitProjectPatchSchema, CockpitProjectPatchResponseSchema, CockpitProjectsOrderSchema, CockpitProjectsOrderResponseSchema, CockpitProjectRemoveSchema, CockpitProjectRemoveResponseSchema, RepositoryCheckSchema, ProjectInspectionSchema, ProjectSuggestionsDecisionSchema, ProjectPlanDecisionSchema, DiscussionPostSchema, WorkItemControlSchema, WorkItemInstructionInputSchema, WorkItemInstructionDecisionSchema, WorkItemInstructionSchema, WorkItemRelationInputSchema, WorkItemRelationSchema, WorkItemRelationDecisionSchema, WorkItemRelationRemoveSchema, CandidateDecisionSchema, ClarificationAnswerSchema, EscalationDecisionSchema, GateDecisionSchema, NewWorkItemSchema, ThresholdConfirmSchema, MachineSettingsSchema, WorkItemArchiveSchema, SessionArchiveSchema, SessionDeletePreviewSchema, SessionDeleteSchema, SessionWorktreeUnloadResultSchema, SessionWorktreeRehydrateResultSchema, SessionWorktreePinSchema, SessionWorktreePinResultSchema, SessionWorktreeApplyResultSchema, SessionWorktreeBranchSchema, SessionWorktreeBranchResultSchema, SessionWorktreeDiscardSnapshotResultSchema, WorktreeSettingsPatchSchema, WorktreeSettingsSchema, WorktreeInventoryResponseSchema, WorktreeCleanupRequestSchema, WorktreeCleanupResultSchema, ProcessPolicyPatchSchema, ProcessPolicyUpdateResponseSchema, ProcessInventoryResponseSchema, SessionParkRequestSchema, SessionParkResultSchema, ParkIdleProcessesResultSchema, WorktreeFileWriteSchema, PolicySetSchema, StageInputSchema, StageCommandSchema, StageGoalSetSchema, StageGoalResumeSchema, StageGoalClearSchema, StageApprovalDecisionSchema, PermissionModeSchema, SessionModelChangeSchema, SessionEffortChangeSchema, CockpitEngineRefreshSchema, CockpitSkillsRefreshSchema, CockpitSkillToggleSchema, InterventionSummarySchema, InterventionCorrectionSchema, SessionEscapeSchema, SessionHandoffSchema, SessionSwitchSchema, SessionForkSummarySchema, SessionHistoryPageSchema, StageCollaborationPatchSchema, StageCollaborationPauseSchema, StageCollaborationExtendSchema, DelegationCancelSchema, DelegationReassignSchema } from './api-contract.js';
+import { buildOpenApiDocument, CockpitProjectsAddSchema, CockpitProjectsAddResponseSchema, CockpitProjectInspectSchema, CockpitProjectInspectResultSchema, CockpitProjectPatchSchema, CockpitProjectPatchResponseSchema, CockpitProjectsOrderSchema, CockpitProjectsOrderResponseSchema, CockpitProjectRemoveSchema, CockpitProjectRemoveResponseSchema, RepositoryCheckSchema, ProjectInspectionSchema, ProjectSuggestionsDecisionSchema, ProjectPlanDecisionSchema, DiscussionPostSchema, WorkItemControlSchema, WorkItemInstructionInputSchema, WorkItemInstructionDecisionSchema, WorkItemInstructionSchema, WorkItemRelationInputSchema, WorkItemRelationSchema, WorkItemRelationDecisionSchema, WorkItemRelationRemoveSchema, CandidateDecisionSchema, ClarificationAnswerSchema, EscalationDecisionSchema, GateDecisionSchema, NewWorkItemSchema, ThresholdConfirmSchema, MachineSettingsSchema, WorkItemArchiveSchema, SessionArchiveSchema, SessionDeletePreviewSchema, SessionDeleteSchema, SessionWorktreeUnloadResultSchema, SessionWorktreeRehydrateResultSchema, SessionWorktreePinSchema, SessionWorktreePinResultSchema, SessionWorktreeApplyResultSchema, SessionWorktreeBranchSchema, SessionWorktreeBranchResultSchema, SessionWorktreeDiscardSnapshotResultSchema, WorktreeSettingsPatchSchema, WorktreeSettingsSchema, WorktreeInventoryResponseSchema, WorktreeCleanupRequestSchema, WorktreeCleanupResultSchema, ProcessPolicyPatchSchema, ProcessPolicyUpdateResponseSchema, ProcessInventoryResponseSchema, SessionParkRequestSchema, SessionParkResultSchema, ParkIdleProcessesResultSchema, WorktreeFileWriteSchema, PolicySetSchema, StageInputSchema, StageCommandSchema, StageGoalSetSchema, StageGoalResumeSchema, StageGoalClearSchema, StageApprovalDecisionSchema, PermissionModeSchema, SessionModelChangeSchema, SessionEffortChangeSchema, CockpitEngineRefreshSchema, CockpitSkillsRefreshSchema, CockpitSkillToggleSchema, InterventionSummarySchema, InterventionCorrectionSchema, SessionEscapeSchema, SessionHandoffSchema, SessionSwitchSchema, SessionForkSummarySchema, SessionHistoryPageSchema, StageCollaborationPatchSchema, StageCollaborationPauseSchema, StageCollaborationExtendSchema, StageDelegationDispatchSchema, DelegationCancelSchema, DelegationReassignSchema } from './api-contract.js';
 import { isBlockedStage, WorkItemControlError } from './work-item-control.js';
 import { diffStreamRound, roundBaseline, type StreamRoundBaseline } from './session-stream.js';
 import type { TaskScheduler } from './scheduler.js';
@@ -2958,6 +2958,8 @@ export function createTaskCenterHandler(deps: TaskCenterApiDeps): RequestListene
         const nextPolicy = normalizeCollaborationPolicy({
           ...current,
           ...(parsed.data.enabled !== undefined ? { enabled: parsed.data.enabled } : {}),
+          ...(parsed.data.strategy !== undefined ? { strategy: parsed.data.strategy } : {}),
+          ...(parsed.data.reviewers !== undefined ? { reviewers: parsed.data.reviewers ?? undefined } : {}),
           ...(parsed.data.allowedAgentIds !== undefined ? { allowedAgentIds: parsed.data.allowedAgentIds ?? undefined } : {}),
           ...(parsed.data.maxDelegationsPerChain !== undefined ? { maxDelegationsPerChain: parsed.data.maxDelegationsPerChain } : {}),
           ...(parsed.data.maxParallelReadonly !== undefined ? { maxParallelReadonly: parsed.data.maxParallelReadonly } : {}),
@@ -2989,14 +2991,28 @@ export function createTaskCenterHandler(deps: TaskCenterApiDeps): RequestListene
       throw new HttpError(405, '不支持的请求方法');
     }
 
-    const stageDelegationsMatch = /^\/api\/v1\/stages\/([^/]+)\/delegations$/.exec(path);
-    if (stageDelegationsMatch && method === 'GET') {
+    const stageDelegationsMatch = /^\/api\/v1\/stages\/([^/]+)\/delegations(?:\/(dispatch))?$/.exec(path);
+    if (stageDelegationsMatch) {
       if (!deps.cockpit || !delegationCoordinator) throw new HttpError(409, '当前核心未启用本机驾驶舱协作');
       const stage = store.getStageTask(decodeURIComponent(stageDelegationsMatch[1]));
       if (!stage) throw new HttpError(404, '阶段不存在');
       const item = store.getWorkItem(stage.workItemId);
       if (!item || item.template !== 'session') throw new HttpError(409, '仅本机驾驶舱会话支持协作查询');
-      return send(res, 200, { collaboration: delegationCoordinator.buildCollaborationState(item.id) });
+      const sub = stageDelegationsMatch[2];
+      if (!sub && method === 'GET') {
+        return send(res, 200, { collaboration: delegationCoordinator.buildCollaborationState(item.id) });
+      }
+      if (sub === 'dispatch' && method === 'POST') {
+        if (item.parentWorkItemId || !getCockpitProjectSet().has(item.projectId)) {
+          throw new HttpError(409, '仅本机驾驶舱主会话支持补派协作校验');
+        }
+        const raw = req.headers['content-length'] === '0' || !req.headers['content-type'] ? {} : await readJson(req);
+        const parsed = StageDelegationDispatchSchema.safeParse(raw);
+        if (!parsed.success) throw new HttpError(400, parsed.error.issues[0]?.message ?? '补派协作参数无效');
+        const result = await delegationCoordinator.dispatchManualDelegations(item.id, parsed.data);
+        return send(res, 201, result);
+      }
+      throw new HttpError(405, '不支持的请求方法');
     }
 
     const delegationMatch = /^\/api\/v1\/delegations\/([^/]+)(?:\/(cancel|reassign|diff))?$/.exec(path);
@@ -3027,7 +3043,7 @@ export function createTaskCenterHandler(deps: TaskCenterApiDeps): RequestListene
       if (action === 'reassign' && method === 'POST') {
         const parsed = DelegationReassignSchema.safeParse(await readJson(req));
         if (!parsed.success) throw new HttpError(400, parsed.error.issues[0]?.message ?? '改派请求无效');
-        const reassigned = await delegationCoordinator.reassignDelegation(delegationId, parsed.data.targetAgentId, parsed.data.targetModel);
+        const reassigned = await delegationCoordinator.reassignDelegation(delegationId, parsed.data.targetAgentId, parsed.data.targetModel, parsed.data.targetEffort);
         return send(res, 200, { delegation: reassigned, collaboration: delegationCoordinator.buildCollaborationState(delegation.parentWorkItemId) });
       }
       if (action === 'diff' && method === 'GET') {

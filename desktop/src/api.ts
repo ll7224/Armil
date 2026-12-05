@@ -419,16 +419,23 @@ export class CoreClient {
   stageDelegations(stageId: string): Promise<{ collaboration: import('./cockpit.js').SessionCollaborationState }> {
     return this.request(`/api/v1/stages/${encodeURIComponent(stageId)}/delegations`);
   }
+  dispatchStageDelegations(stageId: string, body: import('./cockpit.js').StageDelegationDispatchInput = {}): Promise<{ delegations: import('./cockpit.js').DelegationRecord[]; collaboration: import('./cockpit.js').SessionCollaborationState }> {
+    return this.request(`/api/v1/stages/${encodeURIComponent(stageId)}/delegations/dispatch`, { method: 'POST', body: JSON.stringify(body) });
+  }
   delegationDetail(delegationId: string): Promise<import('./cockpit.js').DelegationDetailResponse> {
     return this.request(`/api/v1/delegations/${encodeURIComponent(delegationId)}`);
   }
   cancelDelegation(delegationId: string, reason?: string): Promise<{ delegation: import('./cockpit.js').DelegationRecord; collaboration: import('./cockpit.js').SessionCollaborationState }> {
     return this.request(`/api/v1/delegations/${encodeURIComponent(delegationId)}/cancel`, { method: 'POST', body: JSON.stringify(reason ? { reason } : {}) });
   }
-  reassignDelegation(delegationId: string, targetAgentId: string, targetModel?: string): Promise<{ delegation: import('./cockpit.js').DelegationRecord; collaboration: import('./cockpit.js').SessionCollaborationState }> {
+  reassignDelegation(delegationId: string, targetAgentId: string, targetModel?: string, targetEffort?: string): Promise<{ delegation: import('./cockpit.js').DelegationRecord; collaboration: import('./cockpit.js').SessionCollaborationState }> {
     return this.request(`/api/v1/delegations/${encodeURIComponent(delegationId)}/reassign`, {
       method: 'POST',
-      body: JSON.stringify({ targetAgentId, ...(targetModel ? { targetModel } : {}) }),
+      body: JSON.stringify({
+        targetAgentId,
+        ...(targetModel ? { targetModel } : {}),
+        ...(targetEffort ? { targetEffort } : {}),
+      }),
     });
   }
   delegationDiff(delegationId: string, file?: string): Promise<import('./cockpit.js').LocalDiffResponse> {

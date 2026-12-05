@@ -35,8 +35,19 @@ export interface WorkItemGoalMode {
   tokenBudget?: number | null;
 }
 
+export type CollaborationStrategy = 'auto' | 'verify' | 'dual_review';
+
+export interface CollaborationReviewerSpec {
+  agentId: string;
+  model?: string;
+  effort?: string;
+  focus?: string;
+}
+
 export interface SessionCollaborationPolicyInput {
   enabled: boolean;
+  strategy?: CollaborationStrategy;
+  reviewers?: CollaborationReviewerSpec[];
   allowedAgentIds?: string[];
   maxDelegationsPerChain?: number;
   maxParallelReadonly?: number;
@@ -45,6 +56,8 @@ export interface SessionCollaborationPolicyInput {
 
 export interface SessionCollaborationPolicy {
   enabled: boolean;
+  strategy?: CollaborationStrategy;
+  reviewers?: CollaborationReviewerSpec[];
   allowedAgentIds?: string[];
   maxDelegationsPerChain: number;
   maxParallelReadonly: number;

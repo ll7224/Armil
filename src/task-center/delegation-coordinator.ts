@@ -78,6 +78,8 @@ export interface DelegationRuntimeAdapter {
     worktree: string;
     baseRef?: string;
     isRunningTurn: boolean;
+    /** 当前存活父进程是否已注入协作环境（true=本轮就绪；false=下轮生效） */
+    envReady?: boolean;
     /** 若父会话当前已打开但尚在运行未注入协作环境的旧 attempt，用于 UI 轻提示 */
     pendingRestartNotice?: string;
   } | undefined;
@@ -234,6 +236,7 @@ export class DelegationCoordinator {
     const all = this.runtime.listAgents(parent.projectId).filter(a => a.ready !== false);
     if (!policy.allowedAgentIds || policy.allowedAgentIds.length === 0) return all;
     const allowed = new Set(policy.allowedAgentIds);
+    for (const rev of policy.reviewers ?? []) allowed.add(rev.agentId);
     return all.filter(a => allowed.has(a.id));
   }
 
@@ -401,6 +404,13 @@ export class DelegationCoordinator {
     }
 
     const mode: DelegationMode = params.mode === 'write' ? 'write' : 'readonly';
+    const matchedReviewer = policy.reviewers?.find(r => r.agentId === target.id);
+    const resolvedModel = params.model?.trim() && params.model.trim().toLowerCase() !== 'default'
+      ? params.model.trim()
+      : matchedReviewer?.model;
+    const resolvedEffort = params.effort?.trim() && params.effort.trim().toLowerCase() !== 'default'
+      ? params.effort.trim()
+      : matchedReviewer?.effort;
     const effectivePermissionMode = capDelegationPermission(target.permissionMode, ctx.parentPermissionMode);
     const title = (params.title?.trim() || `${target.name} ${mode === 'readonly' ? '校验' : '协作'}：${task.split('\n')[0]}`).slice(0, 120);
     const beforeTree = this.runtime.captureWorktreeTree(ctx.worktree);
@@ -437,7 +447,8 @@ export class DelegationCoordinator {
         maxParallelReadonly: policy.maxParallelReadonly,
         targetAgentId: target.id,
         targetEngine: target.engine,
-        ...(params.model ? { targetModel: params.model } : {}),
+        ...(resolvedModel ? { targetModel: resolvedModel } : {}),
+        ...(resolvedEffort ? { targetEffort: resolvedEffort } : {}),
         effectivePermissionMode,
         mode,
         title,
@@ -465,6 +476,7 @@ export class DelegationCoordinator {
         targetAgentId: createdRes.delegation.targetAgentId,
         targetEngine: createdRes.delegation.targetEngine,
         ...(createdRes.delegation.targetModel ? { targetModel: createdRes.delegation.targetModel } : {}),
+        ...(createdRes.delegation.targetEffort ? { targetEffort: createdRes.delegation.targetEffort } : {}),
         mode: createdRes.delegation.mode,
         effectivePermissionMode: createdRes.delegation.effectivePermissionMode,
         status: this.store.getDelegation(createdRes.delegation.id)?.status ?? 'running',
@@ -696,7 +708,7 @@ export class DelegationCoordinator {
   }
 
   /** 子任务撞 429 或失败时，由用户一键改派到另一个已就绪本地 Agent 重新执行 */
-  async reassignDelegation(delegationId: string, targetAgentId: string, targetModel?: string): Promise<DelegationRecord> {
+  async reassignDelegation(delegationId: string, targetAgentId: string, targetModel?: string, targetEffort?: string): Promise<DelegationRecord> {
     const prev = this.store.getDelegation(delegationId);
     if (!prev) throw new WorkItemControlError(404, '协作子任务不存在');
     if (prev.status !== 'rate_limited' && prev.status !== 'failed' && prev.status !== 'cancelled') {
@@ -709,6 +721,13 @@ export class DelegationCoordinator {
     if (!target) throw new WorkItemControlError(409, `目标 Agent ${targetAgentId} 未就绪或不在允许列表内`);
 
     const policy = normalizeCollaborationPolicy(parent.collaboration);
+    const matchedReviewer = policy.reviewers?.find(r => r.agentId === target.id);
+    const resolvedModel = targetModel?.trim() && targetModel.trim().toLowerCase() !== 'default'
+      ? targetModel.trim()
+      : matchedReviewer?.model;
+    const resolvedEffort = targetEffort?.trim() && targetEffort.trim().toLowerCase() !== 'default'
+      ? targetEffort.trim()
+      : matchedReviewer?.effort;
     const beforeTree = this.runtime.captureWorktreeTree(ctx.worktree);
     const changedFiles = ctx.baseRef && beforeTree
       ? this.runtime.diffWorktreeFiles(ctx.worktree, ctx.baseRef, beforeTree)
@@ -741,7 +760,8 @@ export class DelegationCoordinator {
       maxParallelReadonly: policy.maxParallelReadonly,
       targetAgentId: target.id,
       targetEngine: target.engine,
-      ...(targetModel ? { targetModel } : {}),
+      ...(resolvedModel ? { targetModel: resolvedModel } : {}),
+      ...(resolvedEffort ? { targetEffort: resolvedEffort } : {}),
       effectivePermissionMode,
       cancelReason,
       clientRequestId: `reassign_${prev.id}_${Date.now()}`,
@@ -753,6 +773,170 @@ export class DelegationCoordinator {
     await this.launchChild(reassigned.delegation, ctx.worktree, childGoalPrompt, false);
     this.runtime.notifyParentChanged(parent.id, ctx.parentStageId);
     return this.store.getDelegation(reassigned.delegation.id)!;
+  }
+
+  /**
+   * 人类从驾驶舱一键补派只读校验/双引擎复核（用于漏检兜底或单引擎完成后补做 SOTA 模型复核）。
+   * 自动复用共享工作区、指定强模型与推理强度、流式子会话透视及 `[协作回传]` 闭环。
+   */
+  async dispatchManualDelegations(
+    parentWorkItemId: string,
+    input: {
+      preset?: 'verify' | 'dual_review';
+      targetAgentId?: string;
+      targetModel?: string;
+      targetEffort?: string;
+      mode?: DelegationMode;
+      title?: string;
+      task?: string;
+      roundNumber?: number;
+      includeContext?: boolean;
+    },
+  ): Promise<{ delegations: DelegationRecord[]; collaboration: SessionCollaborationState }> {
+    const parent = this.store.getWorkItem(parentWorkItemId);
+    if (!parent || parent.template !== 'session' || parent.parentWorkItemId) {
+      throw new WorkItemControlError(409, '仅本机驾驶舱主会话支持补派协作校验');
+    }
+    const ctx = this.runtime.getParentContext(parent.id);
+    if (!ctx) throw new WorkItemControlError(409, '无法获取主会话工作区上下文');
+    const policy = normalizeCollaborationPolicy(parent.collaboration);
+    const allReady = this.runtime.listAgents(parent.projectId).filter(a => a.ready !== false);
+    if (allReady.length === 0) throw new WorkItemControlError(409, '当前项目暂无可用本机 Agent');
+
+    const pickHetero = (excludeIds: Set<string>): DelegationTargetAgent | undefined =>
+      allReady.find(a => !excludeIds.has(a.id) && a.id !== ctx.parentAgentId)
+      ?? allReady.find(a => !excludeIds.has(a.id))
+      ?? allReady[0];
+
+    interface PlannedDispatch {
+      target: DelegationTargetAgent;
+      model?: string;
+      effort?: string;
+      mode: DelegationMode;
+      title: string;
+      task: string;
+    }
+
+    const plans: PlannedDispatch[] = [];
+    if (input.targetAgentId) {
+      const target = allReady.find(a => a.id === input.targetAgentId);
+      if (!target) throw new WorkItemControlError(409, `目标 Agent ${input.targetAgentId} 不可用`);
+      const matched = policy.reviewers?.find(r => r.agentId === target.id);
+      const model = input.targetModel?.trim() && input.targetModel.trim().toLowerCase() !== 'default'
+        ? input.targetModel.trim()
+        : matched?.model;
+      const effort = input.targetEffort?.trim() && input.targetEffort.trim().toLowerCase() !== 'default'
+        ? input.targetEffort.trim()
+        : matched?.effort;
+      const mode: DelegationMode = input.mode === 'write' ? 'write' : 'readonly';
+      plans.push({
+        target,
+        model,
+        effort,
+        mode,
+        title: (input.title?.trim() || `${target.name} 兜底校验`).slice(0, 120),
+        task: (input.task?.trim() || '请对当前工作区最新改动与主会话本轮结论进行严格只读兜底校验：重点核查逻辑正确性、空值/并发/异常边界、回归风险与测试覆盖，输出明确的问题清单与修复建议。'),
+      });
+    } else if (input.preset === 'dual_review') {
+      const used = new Set<string>();
+      const defaults = [
+        { focus: '边界正确性与回归审查', task: '重点检查空值/并发/异常路径、状态机一致性、边界条件与回归测试覆盖，输出清晰的问题清单与修复建议。' },
+        { focus: '架构设计与可维护性审查', task: '重点检查模块职责边界、接口一致性、冗余复杂度、安全风险与可读性，输出清晰的问题清单与重构建议。' },
+      ];
+      for (let i = 0; i < 2; i++) {
+        const spec = policy.reviewers?.[i];
+        const target = (spec ? allReady.find(a => a.id === spec.agentId) : undefined) ?? pickHetero(used);
+        if (!target) break;
+        used.add(target.id);
+        const focus = spec?.focus || defaults[i].focus;
+        plans.push({
+          target,
+          model: spec?.model,
+          effort: spec?.effort,
+          mode: 'readonly',
+          title: focus.slice(0, 120),
+          task: defaults[i].task,
+        });
+      }
+    } else {
+      const spec = policy.reviewers?.[0];
+      const target = (spec ? allReady.find(a => a.id === spec.agentId) : undefined) ?? pickHetero(new Set());
+      if (!target) throw new WorkItemControlError(409, '未找到可用的兜底校验引擎');
+      plans.push({
+        target,
+        model: spec?.model,
+        effort: spec?.effort,
+        mode: 'readonly',
+        title: (input.title?.trim() || spec?.focus || `${target.name} 兜底校验`).slice(0, 120),
+        task: (input.task?.trim() || '请对当前工作区最新改动与主会话本轮结论进行严格只读兜底校验：重点核查逻辑正确性、空值/并发/异常边界、回归风险与测试覆盖，输出明确的问题清单与修复建议。'),
+      });
+    }
+
+    if (plans.length === 0) throw new WorkItemControlError(409, '无法构建补派校验计划');
+
+    const chainId = this.currentChainId(parent.id);
+    const beforeTree = this.runtime.captureWorktreeTree(ctx.worktree);
+    const changedFiles = ctx.baseRef && beforeTree
+      ? this.runtime.diffWorktreeFiles(ctx.worktree, ctx.baseRef, beforeTree)
+      : undefined;
+    const includeContext = input.includeContext !== false;
+    const parentContextBriefing = includeContext && this.runtime.buildParentContextBriefing
+      ? await this.runtime.buildParentContextBriefing(parent.id)
+      : undefined;
+    const roundNumber = Number.isInteger(input.roundNumber) && input.roundNumber! > 0
+      ? input.roundNumber!
+      : ctx.parentRoundNumber;
+
+    const created: DelegationRecord[] = [];
+    for (let idx = 0; idx < plans.length; idx++) {
+      const plan = plans[idx];
+      const delegationId = shortDelegationId();
+      const effectivePermissionMode = capDelegationPermission(plan.target.permissionMode, ctx.parentPermissionMode);
+      const childGoalPrompt = buildChildDelegationPrompt({
+        delegationId,
+        parentAgentLabel: ctx.parentAgentLabel,
+        mode: plan.mode,
+        title: plan.title,
+        instruction: plan.task,
+        worktree: ctx.worktree,
+        baseRef: ctx.baseRef,
+        changedFiles,
+        parentContextBriefing,
+      });
+      const res = this.store.createDelegationAtomic({
+        id: delegationId,
+        parentWorkItemId: parent.id,
+        parentStageId: ctx.parentStageId,
+        parentAttempt: ctx.parentAttempt,
+        parentRoundNumber: roundNumber,
+        chainId,
+        maxLimit: policy.maxDelegationsPerChain,
+        maxParallelReadonly: policy.maxParallelReadonly,
+        targetAgentId: plan.target.id,
+        targetEngine: plan.target.engine,
+        ...(plan.model ? { targetModel: plan.model } : {}),
+        ...(plan.effort ? { targetEffort: plan.effort } : {}),
+        effectivePermissionMode,
+        mode: plan.mode,
+        title: plan.title,
+        instruction: plan.task,
+        includeParentContext: includeContext,
+        clientRequestId: `manual_dispatch_${Date.now()}_${idx}_${randomBytes(3).toString('hex')}`,
+        actor: 'admin',
+        beforeTree,
+        childGoalPrompt,
+      });
+      if (res.created) {
+        await this.launchChild(res.delegation, ctx.worktree, childGoalPrompt, false);
+      }
+      created.push(this.store.getDelegation(res.delegation.id) ?? res.delegation);
+    }
+
+    this.runtime.notifyParentChanged(parent.id, ctx.parentStageId);
+    return {
+      delegations: created,
+      collaboration: this.buildCollaborationState(parent.id),
+    };
   }
 
   /** 暂停或恢复自动续跑（Q12：恢复时若子任务已跑完则立即唤醒父会话） */
@@ -893,6 +1077,7 @@ export class DelegationCoordinator {
       ...(blockedReason ? { blockedReason, blockedDetail } : {}),
       ...(pendingApprovals.length > 0 ? { pendingApprovals } : {}),
       delegations: enrichedDelegations,
+      ...(ctx?.envReady !== undefined ? { envReady: ctx.envReady } : {}),
       ...(ctx?.pendingRestartNotice ? { pendingRestartNotice: ctx.pendingRestartNotice } : {}),
     };
   }

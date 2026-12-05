@@ -1,4 +1,4 @@
-import type { PermissionMode, SessionCollaborationPolicy, StageApproval, StageApprovalQuestion, StageTask, UnifiedPermissionMode, WorkItem, WorkspaceMode } from './types.js';
+import type { CollaborationReviewerSpec, CollaborationStrategy, PermissionMode, SessionCollaborationPolicy, StageApproval, StageApprovalQuestion, StageTask, UnifiedPermissionMode, WorkItem, WorkspaceMode } from './types.js';
 import { isImagePath, stepFilePaths } from './links.js';
 
 export type SessionState = 'running' | 'question' | 'review' | 'waiting' | 'interrupted' | 'elsewhere' | 'accepted';
@@ -538,6 +538,7 @@ export interface DelegationRecord {
   targetAgentId: string;
   targetEngine: string;
   targetModel?: string;
+  targetEffort?: string;
   effectivePermissionMode: UnifiedPermissionMode;
   mode: DelegationMode;
   title: string;
@@ -590,15 +591,30 @@ export interface SessionCollaborationState {
   blockedDetail?: string;
   pendingApprovals?: DelegationPendingApproval[];
   delegations: DelegationRecord[];
+  envReady?: boolean;
   pendingRestartNotice?: string;
 }
 
 export interface StageCollaborationPatch {
   enabled?: boolean;
+  strategy?: CollaborationStrategy;
+  reviewers?: CollaborationReviewerSpec[] | null;
   allowedAgentIds?: string[] | null;
   maxDelegationsPerChain?: number;
   maxParallelReadonly?: number;
   longRunRemindMinutes?: number;
+}
+
+export interface StageDelegationDispatchInput {
+  preset?: 'verify' | 'dual_review';
+  targetAgentId?: string;
+  targetModel?: string;
+  targetEffort?: string;
+  mode?: DelegationMode;
+  title?: string;
+  task?: string;
+  roundNumber?: number;
+  includeContext?: boolean;
 }
 
 export interface DelegationDetailResponse {
@@ -1457,6 +1473,105 @@ export function delegationStatusLabel(status: DelegationStatus): string {
 
 export function delegationModeLabel(mode: DelegationMode): string {
   return mode === 'write' ? '可写' : '只读';
+}
+
+export function normalizeCollaborationStrategyUi(raw?: string): CollaborationStrategy {
+  return raw === 'verify' || raw === 'dual_review' ? raw : 'auto';
+}
+
+export function collaborationStrategyLabel(strategy?: CollaborationStrategy, short = false): string {
+  switch (normalizeCollaborationStrategyUi(strategy)) {
+    case 'verify': return '兜底校验';
+    case 'dual_review': return short ? '双核复核' : '双引擎复核';
+    default: return short ? '自主' : '按需自主';
+  }
+}
+
+export const DUAL_REVIEW_DEFAULT_FOCUSES = ['边界与回归', '架构与简洁性'] as const;
+
+/**
+ * 解析兜底校验（1 位）或双引擎复核（2 位）的有效评审位配置：
+ * - 优先沿用用户已指定的 agentId / model / effort；
+ * - 未指定时自动挑选与当前主控异构的本地 Agent 作为默认兜底位。
+ */
+export function resolveEffectiveReviewers(
+  agents: readonly CockpitAgent[],
+  parentAgentId: string | undefined,
+  strategy: CollaborationStrategy,
+  configured?: readonly CollaborationReviewerSpec[],
+): CollaborationReviewerSpec[] {
+  if (strategy === 'auto' || agents.length === 0) return [];
+  const count = strategy === 'dual_review' ? Math.min(2, agents.length) : 1;
+  const parent = agents.find(a => a.id === parentAgentId);
+  const byId = new Map(agents.map(a => [a.id, a]));
+  const picked: CollaborationReviewerSpec[] = [];
+  const usedIds = new Set<string>();
+
+  const pickFallbackAgent = (): CockpitAgent => {
+    const heteroEngine = agents.find(a => !usedIds.has(a.id) && a.id !== parentAgentId && (!parent || a.engine !== parent.engine));
+    if (heteroEngine) return heteroEngine;
+    const heteroId = agents.find(a => !usedIds.has(a.id) && a.id !== parentAgentId);
+    if (heteroId) return heteroId;
+    return agents.find(a => !usedIds.has(a.id)) ?? agents[0];
+  };
+
+  for (let i = 0; i < count; i++) {
+    const existing = configured?.[i];
+    const matched = existing && byId.has(existing.agentId) ? byId.get(existing.agentId)! : pickFallbackAgent();
+    usedIds.add(matched.id);
+    const defaultFocus = strategy === 'dual_review' ? DUAL_REVIEW_DEFAULT_FOCUSES[i] : '兜底校验';
+    picked.push({
+      agentId: matched.id,
+      ...(existing?.agentId === matched.id && existing.model ? { model: existing.model } : {}),
+      ...(existing?.agentId === matched.id && existing.effort ? { effort: existing.effort } : {}),
+      focus: existing?.focus || defaultFocus,
+    });
+  }
+  return picked;
+}
+
+/** 根据指定 Agent 与模型值，解析该模型可选的推理强度清单（与主模型卡尺同一模型目录） */
+export function reviewerEffortOptions(agent: CockpitAgent | undefined, modelValue?: string): string[] {
+  if (!agent?.models?.length) return [];
+  const target = (modelValue && modelValue !== 'default') ? modelValue : (agent.defaultModel ?? 'default');
+  const exact = agent.models.find(m => m.value === target);
+  if (exact?.supportedEfforts) return exact.supportedEfforts;
+  const fallback = agent.models.find(m => m.value === 'default');
+  return fallback?.supportedEfforts ?? [];
+}
+
+/** 将评审位格式化为紧凑标签（如 Codex · gpt-5.3-codex · xhigh） */
+export function formatReviewerBadgeLabel(
+  spec: CollaborationReviewerSpec,
+  agents: readonly CockpitAgent[],
+): string {
+  const agent = agents.find(a => a.id === spec.agentId);
+  const name = agent?.name ?? spec.agentId;
+  const modelText = spec.model ? shortModelLabel(agent?.models ?? [], spec.model) : '';
+  return [name, modelText, spec.effort ?? ''].filter(Boolean).join(' · ');
+}
+
+export function isCollabCallbackText(text: string | undefined): boolean {
+  if (!text) return false;
+  const trimmed = text.trimStart();
+  return trimmed.startsWith('[协作回传]') || trimmed.startsWith('[协作额度已追加]');
+}
+
+export function parseCollabCallbackSummary(text: string): { headline: string; count: number; items: string[] } {
+  const trimmed = text.trim();
+  if (trimmed.startsWith('[协作额度已追加]')) {
+    return { headline: '协作额度已追加，主控继续推进', count: 0, items: [] };
+  }
+  const items: string[] = [];
+  for (const line of trimmed.split('\n')) {
+    const m = /^###\s+子任务\s+`[^`]+`\s+·\s+(.+)$/.exec(line.trim());
+    if (m) items.push(m[1].trim());
+  }
+  const count = items.length || 1;
+  const headline = items.length > 0
+    ? `协作回传 · ${items.slice(0, 2).join(' + ')}${items.length > 2 ? ` 等 ${items.length} 项` : ''}`
+    : `协作回传 · ${count} 个子任务结果已交回主控`;
+  return { headline, count, items };
 }
 
 export function formatDelegationElapsed(delegation: Pick<DelegationRecord, 'createdAt' | 'startedAt' | 'finishedAt' | 'status'>, nowMs = Date.now()): string {

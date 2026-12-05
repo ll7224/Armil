@@ -122,7 +122,7 @@ async function main() {
       usage: [
         'yanshi-collab agents',
         'yanshi-collab status [--id <delegationId>]',
-        'yanshi-collab delegate --to <codex|claude|agy|agentId> --title <一句话> --task <要求> [--mode readonly|write] [--model <模型>] [--files a.ts,b.ts] [--include-context] [--continue <delegationId>]',
+        'yanshi-collab delegate --to <codex|claude|agy|agentId> --title <一句话> --task <要求> [--mode readonly|write] [--model <模型>] [--effort <强度>] [--files a.ts,b.ts] [--include-context] [--continue <delegationId>]',
       ],
     }, 0);
   }
@@ -186,6 +186,7 @@ async function main() {
     const title = typeof flags.title === 'string' ? flags.title.trim() : undefined;
     const mode = typeof flags.mode === 'string' ? flags.mode.trim() : undefined;
     const model = typeof flags.model === 'string' ? flags.model.trim() : undefined;
+    const effort = typeof flags.effort === 'string' ? flags.effort.trim() : undefined;
     const includeContext = flags['include-context'] === true || flags['include-context'] === 'true';
     const files = typeof flags.files === 'string'
       ? flags.files.split(',').map(s => s.trim()).filter(Boolean)
@@ -207,6 +208,7 @@ async function main() {
       task: task.trim(),
       ...(mode ? { mode } : {}),
       ...(model ? { model } : {}),
+      ...(effort ? { effort } : {}),
       ...(files && files.length ? { files } : {}),
       ...(includeContext ? { includeContext: true } : {}),
       ...(continueId ? { continueDelegationId: continueId } : {}),
