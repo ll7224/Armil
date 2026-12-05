@@ -46,6 +46,8 @@ const SVG_RETURN = '<svg viewBox="0 0 18 18" width="14" height="14" fill="none" 
 const SVG_BACK_SM = '<svg viewBox="0 0 18 18" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M10.8 4.8 6.5 9l4.3 4.2"/></svg>';
 const SVG_SHIELD = '<svg viewBox="0 0 18 18" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M9 2.5 14.2 4.5v4.3c0 3.4-2.2 5.5-5.2 6.5-3-1-5.2-3.1-5.2-6.5V4.5L9 2.5Z"/><path d="m6.6 9.1 1.7 1.7 3.2-3.5"/></svg>';
 const SVG_FILE_SM = '<svg viewBox="0 0 18 18" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4.8 3h5.4l3.3 3.3V14a1 1 0 0 1-1 1H4.8a1 1 0 0 1-1-1V4a1 1 0 0 1 1-1Z"/><path d="M10 3v3.5h3.5"/></svg>';
+const SVG_OVERVIEW_LIST = '<svg viewBox="0 0 18 18" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" aria-hidden="true"><circle cx="5.2" cy="6" r="1.6"/><path d="M9.2 6h4.8"/><circle cx="5.2" cy="12" r="1.6"/><path d="M9.2 12h4.8"/></svg>';
+const SVG_BRANCH_SM = '<svg viewBox="0 0 18 18" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4.5 3.5v6a2.5 2.5 0 0 0 2.5 2.5h6.5"/><path d="m11 9.5 2.5 2.5-2.5 2.5"/><path d="M13.5 5.5H9.5A2.5 2.5 0 0 0 7 8"/><path d="m11 3 2.5 2.5L11 8"/></svg>';
 
 function permissionModeShortLabel(mode?: string): string {
   if (mode === 'bypassPermissions' || mode === 'never') return '全量放开';
@@ -719,6 +721,174 @@ export function sessionCollabHeaderPillHtml(opts: {
   }
 
   return `<button type="button" class="session-collab-pill ${tone}${timelineOpen ? ' is-open' : ''}" data-collab-timeline-open aria-pressed="${timelineOpen ? 'true' : 'false'}" title="打开右侧协作链路总览">${dotHtml}${labelHtml}</button>`;
+}
+
+export interface SessionOverviewAnchorOptions {
+  open: boolean;
+  collab: SessionCollaborationState | undefined;
+  agents: readonly CockpitAgent[];
+  isChildSession?: boolean;
+  isGitRepo: boolean;
+  workspaceMode: 'worktree' | 'local';
+  branchLabel?: string;
+  changes?: { additions: number; deletions: number };
+  diffDisabled: boolean;
+  diffLabel: string;
+  diffTitle: string;
+  wbDiffOpen: boolean;
+  wbCollabOpen: boolean;
+  busy?: boolean;
+  nowMs?: number;
+}
+
+/**
+ * 方案 B：顶栏右上角统一「工作区改动 + 协作子任务」头像胶囊与 Codex 式速览浮层。
+ * 彻底取代左侧栏的子任务嵌套行，同时将顶栏独立 `±` 改动图标一并收束入浮层。
+ */
+export function sessionOverviewAnchorHtml(opts: SessionOverviewAnchorOptions): string {
+  const {
+    open,
+    collab,
+    agents,
+    isChildSession = false,
+    isGitRepo,
+    workspaceMode,
+    branchLabel,
+    changes,
+    diffDisabled,
+    diffLabel,
+    diffTitle,
+    wbDiffOpen,
+    wbCollabOpen,
+    busy = false,
+    nowMs = Date.now(),
+  } = opts;
+  const delegations = isChildSession ? [] : (collab?.delegations ?? []);
+  const active = delegations.filter(d => isActiveDelegationStatus(d.status));
+  const needsMe = !isChildSession && Boolean(
+    collab?.pendingApprovals?.length
+    || collab?.blockedReason
+    || delegations.some(d => d.status === 'waiting_approval' || d.status === 'rate_limited' || Boolean(d.readonlyBreachFiles?.length)),
+  );
+  const used = collab?.activeChainUsed ?? 0;
+  const limit = collab?.activeChainLimit ?? collab?.policy.maxDelegationsPerChain ?? 6;
+  const strategy = normalizeCollaborationStrategyUi(collab?.policy.strategy);
+  const hasChanges = Boolean(changes && (changes.additions > 0 || changes.deletions > 0));
+  const collabEnabled = !isChildSession && Boolean(collab?.policy.enabled);
+
+  // 收集去重引擎图标（最多叠放 3 个）
+  const uniqueEngines: string[] = [];
+  const seenEngines = new Set<string>();
+  const orderedForIcons = [...active, ...delegations];
+  for (const d of orderedForIcons) {
+    const eng = agentDisplay(agents, d.targetAgentId, d.targetEngine).engine;
+    if (seenEngines.has(eng)) continue;
+    seenEngines.add(eng);
+    uniqueEngines.push(eng);
+    if (uniqueEngines.length >= 3) break;
+  }
+  const avatarStackHtml = uniqueEngines.length > 0
+    ? `<span class="session-ov-avatars" aria-hidden="true">${uniqueEngines.map(eng => `<span class="session-ov-avatar"><span class="agent-engine-mark ${agentEngineClass(eng)}">${agentEngineIcon(eng)}</span></span>`).join('')}</span>`
+    : '';
+
+  // 顶栏触发器：有协作子任务 → 头像胶囊；仅改动 → 精简 +N -M 胶囊；空态 → Codex 风格 [o=] 图标
+  let triggerHtml = '';
+  const openCls = open || wbDiffOpen || wbCollabOpen ? ' is-open' : '';
+  const triggerAttrs = `data-session-overview-toggle aria-haspopup="dialog" aria-expanded="${open ? 'true' : 'false'}"`;
+  if (needsMe) {
+    triggerHtml = `<button type="button" class="session-ov-trigger is-needs-me${openCls}" ${triggerAttrs} title="协作子任务等你处理，点击查看总览">${avatarStackHtml}<span class="session-ov-dot is-needs-me" aria-hidden="true"></span><span>等你处理</span><span class="session-ov-count n">${used}/${limit}</span></button>`;
+  } else if (active.length > 0) {
+    const first = active[0];
+    const firstName = agentDisplay(agents, first.targetAgentId, first.targetEngine).name;
+    const elapsed = formatDelegationElapsed(first, nowMs);
+    const runLabel = active.length > 1 ? `${active.length} 并行` : firstName;
+    triggerHtml = `<button type="button" class="session-ov-trigger is-running${openCls}" ${triggerAttrs} title="协作子任务执行中，点击查看总览">${avatarStackHtml}<span class="session-ov-dot is-running" aria-hidden="true"></span><span>${esc(runLabel)}</span><span class="session-ov-elapsed n" data-dlg-elapsed="${esc(first.id)}">${esc(elapsed)}</span></button>`;
+  } else if (delegations.length > 0) {
+    triggerHtml = `<button type="button" class="session-ov-trigger is-avatars${openCls}" ${triggerAttrs} title="工作区改动与 ${delegations.length} 个协作子任务">${avatarStackHtml}<span class="session-ov-count n">${delegations.length}</span>${hasChanges ? '<span class="session-ov-change-dot" aria-hidden="true"></span>' : ''}</button>`;
+  } else if (hasChanges && changes) {
+    triggerHtml = `<button type="button" class="session-ov-trigger is-diff${openCls}" ${triggerAttrs} title="${esc(diffTitle)}">${SVG_BRANCH_SM}<span class="session-ov-trigger-stats n"><span class="is-add">+${changes.additions}</span><span class="is-del">−${changes.deletions}</span></span>${collabEnabled ? '<span class="session-ov-dot is-ready" aria-hidden="true"></span>' : ''}</button>`;
+  } else {
+    triggerHtml = `<button type="button" class="session-head-icon-btn session-ov-icon-btn${openCls}" ${triggerAttrs} aria-label="工作区改动与协作子任务" title="工作区改动与协作子任务">${SVG_OVERVIEW_LIST}${collabEnabled ? '<span class="session-head-dot is-ready" aria-hidden="true"></span>' : ''}</button>`;
+  }
+
+  // 浮层上段：工作区更改（完整保留 data-session-diff-open 语义与禁用态）
+  const branchDisplay = !isGitRepo
+    ? '非 Git 目录'
+    : branchLabel?.trim() || (workspaceMode === 'worktree' ? '独立工作树' : '本地工作区');
+  const diffStatsHtml = !isGitRepo
+    ? '<span class="is-zero">—</span>'
+    : changes
+      ? `<span class="is-add">+${changes.additions}</span><span class="is-del">−${changes.deletions}</span>`
+      : '<span class="is-zero">+0 −0</span>';
+  const diffSectionHtml = `<div class="session-ov-sec"><button type="button" class="session-ov-diff-btn${wbDiffOpen ? ' is-active' : ''}" data-session-diff-open aria-label="${esc(diffLabel)}" title="${esc(diffTitle)}"${diffDisabled ? ' disabled' : ''}><span class="session-ov-sec-head"><span>工作区改动</span><span class="session-ov-link-cue">${isGitRepo ? '查看 Diff ›' : '不可用'}</span></span><span class="session-ov-diff-row"><span class="session-ov-diff-branch">${SVG_BRANCH_SM}<span class="session-ov-diff-name">${esc(branchDisplay)}</span></span><span class="session-ov-diff-stats n">${diffStatsHtml}</span></span></button></div>`;
+
+  // 浮层下段：协作子任务列表（无需二次展开，点击直达右侧透视）
+  let collabSectionHtml = '';
+  let footerHtml = '';
+  if (!isChildSession) {
+    const sorted = [...delegations].sort((a, b) => {
+      const aAct = isActiveDelegationStatus(a.status) ? 0 : 1;
+      const bAct = isActiveDelegationStatus(b.status) ? 0 : 1;
+      if (aAct !== bAct) return aAct - bAct;
+      return Date.parse(b.createdAt) - Date.parse(a.createdAt);
+    });
+    const listHtml = sorted.length > 0
+      ? `<div class="session-ov-sub-list">${sorted.map(d => {
+          const info = agentDisplay(agents, d.targetAgentId, d.targetEngine);
+          const isAct = isActiveDelegationStatus(d.status);
+          const elapsed = formatDelegationElapsed(d, nowMs);
+          const verdict = !isAct && d.status === 'completed' ? extractDelegationVerdict(d.conclusion, 40) : undefined;
+          let stHtml = '';
+          if (d.readonlyBreachFiles?.length) {
+            stHtml = '<span class="session-ov-st is-needs-me"><span class="session-ov-dot is-needs-me"></span>越权</span>';
+          } else if (isAct) {
+            stHtml = `<span class="session-ov-st is-running n"><span class="session-ov-dot is-running"></span><span data-dlg-elapsed="${esc(d.id)}">${esc(elapsed)}</span></span>`;
+          } else if (d.status === 'waiting_approval' || d.status === 'rate_limited') {
+            stHtml = `<span class="session-ov-st is-needs-me"><span class="session-ov-dot is-needs-me"></span>${esc(delegationStatusLabel(d.status))}</span>`;
+          } else if (d.status === 'failed') {
+            stHtml = '<span class="session-ov-st is-failed">失败</span>';
+          } else if (verdict?.badge) {
+            const ic = verdict.tone === 'is-ok' ? SVG_CHECK : '<span class="session-ov-dot is-warn"></span>';
+            stHtml = `<span class="session-ov-st ${verdict.tone ?? 'is-ended'}">${ic}<span>${esc(verdict.badge)}</span></span>`;
+          } else if (d.status === 'completed') {
+            stHtml = `<span class="session-ov-st is-ok">${SVG_CHECK}<span>完成</span></span>`;
+          } else {
+            stHtml = `<span class="session-ov-st is-ended">${esc(delegationStatusLabel(d.status))}</span>`;
+          }
+          const titleLabel = d.continuedFromRun > 0 ? `${d.title} · 复检 #${d.continuedFromRun + 1}` : d.title;
+          return `<button type="button" class="session-ov-sub-item" data-dlg-open="${esc(d.id)}" title="${esc(`${info.name} · ${titleLabel}`)}">
+            <span class="session-ov-sub-l"><span class="agent-engine-mark ${agentEngineClass(info.engine)}" aria-hidden="true">${agentEngineIcon(info.engine)}</span><span class="session-ov-sub-title">${esc(titleLabel)}</span></span>
+            ${stHtml}
+          </button>`;
+        }).join('')}</div>`
+      : `<p class="session-ov-empty">${collabEnabled ? (collab?.envReady === false ? '策略已开启，将在下轮生效' : `已开启${esc(collaborationStrategyLabel(strategy))}，当前 0 个子任务`) : '本会话暂无协作子任务'}</p>`;
+
+    const subCountMeta = delegations.length > 0
+      ? `${used}/${limit}`
+      : collabEnabled
+        ? collaborationStrategyLabel(strategy, true)
+        : '0';
+    collabSectionHtml = `<div class="session-ov-sec">
+      <div class="session-ov-sec-head"><span>协作子任务</span><span class="n">${esc(subCountMeta)}</span></div>
+      ${listHtml}
+    </div>`;
+
+    const dispatchPreset: 'verify' | 'dual_review' = strategy === 'dual_review' ? 'dual_review' : 'verify';
+    const dispatchDisabled = busy || active.length > 0 || agents.length === 0;
+    footerHtml = `<div class="session-ov-foot">
+      <button type="button" class="session-ov-foot-btn is-muted" data-collab-dispatch-preset="${dispatchPreset}"${dispatchDisabled ? ' disabled' : ''}>+ ${strategy === 'dual_review' ? '双引擎复核' : '补派校验'}</button>
+      <button type="button" class="session-ov-foot-btn is-accent" data-collab-timeline-open aria-pressed="${wbCollabOpen ? 'true' : 'false'}"><span>在右侧展开链路</span>${SVG_CHEV_RIGHT}</button>
+    </div>`;
+  }
+
+  return `<span class="session-overview-anchor" data-session-overview-anchor>
+    ${triggerHtml}
+    <div class="session-ov-popover" data-session-overview-popover role="dialog" aria-label="工作区改动与协作子任务"${open ? '' : ' hidden'}>
+      ${diffSectionHtml}
+      ${collabSectionHtml}
+      ${footerHtml}
+    </div>
+  </span>`;
 }
 
 /**
