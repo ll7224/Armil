@@ -5,15 +5,20 @@ import {
   activeDelegationsConfirmHtml,
   collabCallbackInputHtml,
   collaborationComposerControlHtml,
-  collaborationComposerPipelineHtml,
   collaborationDockBarHtml,
   collaborationTimelineWorkbenchHtml,
+  collaborationToggleMeta,
   delegationApprovalCardsHtml,
   delegationFeedCardsHtml,
+  delegationWorkbenchHtml,
+  extractDelegationVerdict,
+  extractSubtaskTouchedFiles,
   roundCollaborationStepperHtml,
   sessionCollabHeaderPillHtml,
   sidebarChildDelegationsHtml,
+  stripMarkdownForExcerpt,
 } from '../desktop/src/ui/delegation-ui.ts';
+import { parseCollabCallbackSummary } from '../desktop/src/cockpit.ts';
 import { processesDialogHtml } from '../desktop/src/ui/processes-settings.ts';
 import { CoreClient } from '../desktop/src/api.ts';
 
@@ -75,8 +80,8 @@ test('CD-05 pure renderers: feed single/parallel cards, dock bar, bubbling appro
 
   const parallelHtml = delegationFeedCardsHtml([d1, d2], AGENTS);
   assert.match(parallelHtml, /data-dlg-parallel-group/);
-  assert.match(parallelHtml, /并行协作（1\/2）/);
-  assert.match(parallelHtml, /第 2 次复检/);
+  assert.match(parallelHtml, /并行协作 · 1\/2 已完成/);
+  assert.match(parallelHtml, /复检 #2/);
   assert.match(parallelHtml, /只读越权：修改了 1 个文件/);
 
   // Dock bar: zero output when inactive, rich controls when active / paused / limit_reached
@@ -576,9 +581,34 @@ test('B+C fusion pure renderers: SOTA reviewer model/effort picker, pipeline pre
   assert.match(verifyPopover, /data-effort-value="xhigh"/);
   assert.match(verifyPopover, /本轮已就绪/);
 
-  // 2. Embedded pipeline preview inside composer (zero prompt pollution)
-  const pipelineHtml = collaborationComposerPipelineHtml({
-    scope: 'session',
+  // 2. Compact single-pill composer toggle meta (no redundant inner pipeline box, strips provider suffix cleanly)
+  const verifyToggle = collaborationToggleMeta({
+    policy: {
+      enabled: true,
+      strategy: 'verify',
+      reviewers: [{ agentId: 'codex', model: 'codex-2/gpt-6-astra', effort: 'high' }],
+    },
+    agents: [
+      ...richAgents.filter(a => a.id !== 'codex'),
+      {
+        id: 'codex',
+        name: 'Codex',
+        engine: 'codex',
+        permissionMode: 'auto',
+        defaultModel: 'codex-2/gpt-6-astra',
+        models: [
+          { value: 'default', label: '默认', source: 'default', supportedEfforts: ['high', 'xhigh'] },
+          { value: 'codex-2/gpt-6-astra', label: 'GPT-6 Astra · codex 2', source: 'catalog', supportedEfforts: ['low', 'medium', 'high', 'xhigh', 'max', 'ultra'] },
+        ],
+      },
+    ],
+    parentAgentId: 'agy',
+  });
+  assert.equal(verifyToggle.label, '校验 · GPT-6 Astra');
+  assert.match(verifyToggle.title, /GPT-6 Astra · codex 2 · high/);
+  assert.equal(verifyToggle.active, true);
+
+  const dualToggle = collaborationToggleMeta({
     policy: {
       enabled: true,
       strategy: 'dual_review',
@@ -590,11 +620,9 @@ test('B+C fusion pure renderers: SOTA reviewer model/effort picker, pipeline pre
     agents: richAgents,
     parentAgentId: 'agy',
   });
-  assert.match(pipelineHtml, /data-collab-composer-pipeline="session"/);
-  assert.match(pipelineHtml, /Antigravity 执行/);
-  assert.match(pipelineHtml, /gpt-5\.3-codex · xhigh/);
-  assert.match(pipelineHtml, /claude-opus-4-6 · max/);
-  assert.match(pipelineHtml, /data-collab-open-reviewer="session" data-reviewer-slot="1"/);
+  assert.equal(dualToggle.label, '双核 · Codex + Claude');
+  assert.match(dualToggle.title, /gpt-5\.3-codex · xhigh/);
+  assert.match(dualToggle.title, /claude-opus-4-6 · max/);
 
   // 3. Top header telemetry pill across states
   const runningPill = sessionCollabHeaderPillHtml({
@@ -630,59 +658,105 @@ test('B+C fusion pure renderers: SOTA reviewer model/effort picker, pipeline pre
   });
   assert.match(idleUnrunPill, /兜底校验 · 未委派/);
 
-  // 4. Round stepper: missed-review guard on verify round with 0 delegations vs solo receipt on auto
-  const settledRound = { number: 2, inputs: [{ seq: 1, text: '重构并发锁', at: '2026-12-04T08:00:00Z', delivered: true }], state: 'review', conclusion: '已重构', durationMs: 29_000, steps: [] };
+  // 4. Round stepper: NEVER pollutes historical rounds or pre-activation rounds; quiet dismissible footer ONLY on latest qualifying round
+  const settledRound = { number: 2, inputs: [{ seq: 1, text: '重构并发锁', at: '2026-12-04T08:05:00Z', delivered: true }], state: 'review', conclusion: '已重构', durationMs: 29_000, steps: [] };
+  const verifyCollab = {
+    policy: {
+      enabled: true,
+      strategy: 'verify',
+      strategyActivatedAt: '2026-12-04T08:00:00Z',
+      reviewers: [{ agentId: 'codex', model: 'gpt-5.3-codex', effort: 'xhigh' }],
+      maxDelegationsPerChain: 6,
+      maxParallelReadonly: 3,
+      maxDepth: 1,
+      longRunRemindMinutes: 30,
+    },
+    activeChainUsed: 0,
+    activeChainLimit: 6,
+    waitingForDelegations: false,
+    autoResumePaused: false,
+    envReady: true,
+    delegations: [],
+  };
+
+  // 4a. Historical round with 0 delegations -> MUST render empty string (zero pollution)
+  assert.equal(roundCollaborationStepperHtml({
+    round: settledRound,
+    delegations: [],
+    collab: verifyCollab,
+    agents: richAgents,
+    parentAgentId: 'agy',
+    parentAgentName: 'Antigravity',
+    isCallbackRound: false,
+    isLatestRound: false,
+  }), '', 'historical 0-delegation round must NEVER render missed-review banner');
+
+  // 4b. Latest round started BEFORE strategyActivatedAt -> MUST render empty string (no retroactive false positive)
+  assert.equal(roundCollaborationStepperHtml({
+    round: settledRound,
+    delegations: [],
+    collab: { ...verifyCollab, policy: { ...verifyCollab.policy, strategyActivatedAt: '2026-12-04T08:10:00Z' } },
+    agents: richAgents,
+    parentAgentId: 'agy',
+    parentAgentName: 'Antigravity',
+    isCallbackRound: false,
+    isLatestRound: true,
+  }), '', 'round started before verify was activated must NOT be flagged as missed');
+
+  // 4b2. Legacy session missing strategyActivatedAt -> MUST conservatively return empty string
+  assert.equal(roundCollaborationStepperHtml({
+    round: settledRound,
+    delegations: [],
+    collab: { ...verifyCollab, policy: { ...verifyCollab.policy, strategyActivatedAt: undefined } },
+    agents: richAgents,
+    parentAgentId: 'agy',
+    parentAgentName: 'Antigravity',
+    isCallbackRound: false,
+    isLatestRound: true,
+  }), '', 'legacy session without strategyActivatedAt must conservatively suppress missed-review prompt');
+
+  // 4c. Latest round under auto mode with 0 delegations -> MUST render empty string (no noisy solo box)
+  assert.equal(roundCollaborationStepperHtml({
+    round: settledRound,
+    delegations: [],
+    collab: { ...verifyCollab, policy: { ...verifyCollab.policy, strategy: 'auto', strategyActivatedAt: undefined } },
+    agents: richAgents,
+    parentAgentId: 'agy',
+    parentAgentName: 'Antigravity',
+    isCallbackRound: false,
+    isLatestRound: true,
+  }), '', 'auto mode 0-delegation round should stay quiet in chat stream');
+
+  // 4d. Latest round started AFTER strategyActivatedAt with 0 delegations -> quiet dismissible inline footer
   const missedHtml = roundCollaborationStepperHtml({
     round: settledRound,
     delegations: [],
-    collab: {
-      policy: {
-        enabled: true,
-        strategy: 'verify',
-        reviewers: [{ agentId: 'codex', model: 'gpt-5.3-codex', effort: 'xhigh' }],
-        maxDelegationsPerChain: 6,
-        maxParallelReadonly: 3,
-        maxDepth: 1,
-        longRunRemindMinutes: 30,
-      },
-      activeChainUsed: 0,
-      activeChainLimit: 6,
-      waitingForDelegations: false,
-      autoResumePaused: false,
-      envReady: true,
-      delegations: [],
-    },
+    collab: verifyCollab,
     agents: richAgents,
     parentAgentId: 'agy',
     parentAgentName: 'Antigravity',
     isCallbackRound: false,
     isLatestRound: true,
   });
+  assert.match(missedHtml, /collab-missed-inline/);
   assert.match(missedHtml, /data-collab-round-missed="2"/);
-  assert.match(missedHtml, /未触发预期兜底校验/);
-  assert.match(missedHtml, /立即补派 Codex · gpt-5\.3-codex · xhigh/);
+  assert.match(missedHtml, /本轮未触发兜底校验/);
+  assert.match(missedHtml, /补派 gpt-5\.3-codex · xhigh/);
   assert.match(missedHtml, /data-collab-dispatch-preset="verify" data-collab-dispatch-round="2"/);
+  assert.match(missedHtml, /data-collab-dismiss-missed="2"/);
 
-  const soloHtml = roundCollaborationStepperHtml({
+  // 4e. Dismissed latest round -> empty string
+  assert.equal(roundCollaborationStepperHtml({
     round: settledRound,
     delegations: [],
-    collab: {
-      policy: { enabled: true, strategy: 'auto', maxDelegationsPerChain: 6, maxParallelReadonly: 3, maxDepth: 1, longRunRemindMinutes: 30 },
-      activeChainUsed: 0,
-      activeChainLimit: 6,
-      waitingForDelegations: false,
-      autoResumePaused: false,
-      envReady: true,
-      delegations: [],
-    },
+    collab: verifyCollab,
     agents: richAgents,
     parentAgentId: 'agy',
     parentAgentName: 'Antigravity',
     isCallbackRound: false,
     isLatestRound: true,
-  });
-  assert.match(soloHtml, /data-collab-round-solo="2"/);
-  assert.match(soloHtml, /单引擎独立完成（未触发委派）/);
+    dismissed: true,
+  }), '');
 
   // 5. Right-hand timeline drawer & structured callback node
   const timelineHtml = collaborationTimelineWorkbenchHtml({
@@ -814,6 +888,14 @@ test('B+C JSDOM interactive flow: strategy switch without composer pollution, SO
             durationMs: 12_000,
             steps: [],
           },
+          {
+            number: 3,
+            inputs: [{ seq: 3, text: '补充边界保护并更新文档', at: '2099-01-01T00:00:00Z', delivered: true }],
+            state: 'review',
+            conclusion: '已补充边界保护与文档。',
+            durationMs: 18_000,
+            steps: [],
+          },
         ],
         pendingInputs: [],
         approvals: [],
@@ -836,6 +918,11 @@ test('B+C JSDOM interactive flow: strategy switch without composer pollution, SO
     }
     if (parsed.pathname === '/api/v1/cockpit/slash-catalog') return json({ engine: 'agy', skills: [], commands: [], catalogVersion: 'v1' });
     if (parsed.pathname === '/api/v1/stages/st-bc/collaboration' && init.method === 'PATCH') {
+      const nextEnabled = body.enabled !== undefined ? body.enabled : collabState.policy.enabled;
+      const nextStrategy = body.strategy !== undefined ? body.strategy : collabState.policy.strategy;
+      const activated = nextEnabled && nextStrategy !== 'auto'
+        ? (collabState.policy.strategyActivatedAt ?? '2026-12-04T08:04:00Z')
+        : undefined;
       collabState = {
         ...collabState,
         policy: {
@@ -843,6 +930,8 @@ test('B+C JSDOM interactive flow: strategy switch without composer pollution, SO
           ...(body.enabled !== undefined ? { enabled: body.enabled } : {}),
           ...(body.strategy !== undefined ? { strategy: body.strategy } : {}),
           ...(body.reviewers !== undefined ? { reviewers: body.reviewers ?? undefined } : {}),
+          ...(body.maxDelegationsPerChain !== undefined ? { maxDelegationsPerChain: body.maxDelegationsPerChain } : {}),
+          ...(activated ? { strategyActivatedAt: activated } : { strategyActivatedAt: undefined }),
         },
       };
       return json({ collaboration: collabState });
@@ -882,48 +971,85 @@ test('B+C JSDOM interactive flow: strategy switch without composer pollution, SO
 
   // 1. [协作回传] renders as structured callback node, NOT a fake human .session-user bubble
   assert.ok(root.querySelector('[data-collab-callback-row]'), '[协作回传] should render as structured callback node');
-  assert.equal(root.querySelectorAll('.session-user').length, 1, 'only the real human input should use .session-user');
+  assert.equal(root.querySelectorAll('.session-user').length, 2, 'only real human inputs (Round 1 & Round 3) should use .session-user');
 
-  // 2. Open collab popover and switch to verify strategy -> ZERO /collab-verify stuffed into composer!
+  // 2. Open collab popover and switch strategy/agent/model/effort -> ZERO popover teardown, ZERO full refresh, ZERO composer pollution!
   root.querySelector('[data-collab-open-popover="session"]').click();
   await flush();
+  const popoverNode = root.querySelector('[data-collab-popover="session"]');
+  assert.ok(popoverNode, 'collab popover should mount');
+  const cockpitFetchesBefore = calls.filter(c => c.path === '/api/v1/cockpit').length;
+
   root.querySelector('[data-collab-strategy="verify"]').click();
+  // Synchronous 0ms optimistic update: popover node stays mounted, controls stay enabled, single pill updates immediately
+  assert.equal(root.querySelector('[data-collab-popover="session"]'), popoverNode, 'switching strategy must NEVER tear down .collab-popover');
+  assert.equal(root.querySelector('[data-collab-strategy="verify"]')?.disabled, false, 'switching strategy must NOT lock global busy/disabled');
+  assert.equal(root.querySelector('[data-collab-composer-pipeline="session"]'), null, 'composer must stay clean without redundant inner pipeline box');
+  assert.match(root.querySelector('[data-collab-open-popover="session"]')?.textContent ?? '', /校验/);
   await flush();
   const editorText = root.querySelector('[data-composer-editor="session"]')?.textContent ?? '';
   assert.equal(editorText.includes('/collab-verify'), false, 'switching strategy must NEVER pollute composer text');
   assert.ok(calls.some(c => c.method === 'PATCH' && c.path === '/api/v1/stages/st-bc/collaboration' && c.body?.strategy === 'verify'));
 
-  // 3. Embedded pipeline preview renders inside composer; change SOTA reviewer agent -> claude, model -> claude-opus-4-6, effort -> max
-  assert.ok(root.querySelector('[data-collab-composer-pipeline="session"]'), 'embedded pipeline preview should appear in composer');
+  // 3. Change SOTA reviewer agent -> claude, model -> claude-opus-4-6, effort -> max (popover & <select> nodes stay connected and retain focus!)
   const agentSel = root.querySelector('[data-collab-reviewer-agent="session"][data-reviewer-slot="0"]');
   assert.ok(agentSel);
+  agentSel.focus();
   agentSel.value = 'claude';
   agentSel.dispatchEvent(new dom.window.Event('change', { bubbles: true }));
+  assert.equal(root.querySelector('[data-collab-popover="session"]'), popoverNode, 'changing reviewer agent must keep same popover node');
+  assert.equal(agentSel.isConnected, true, 'changing reviewer agent must keep <select> node mounted');
+  assert.equal(dom.window.document.activeElement, agentSel, 'changing reviewer agent must preserve focus on <select>');
   await flush();
 
   const modelSel = root.querySelector('[data-collab-reviewer-model="session"][data-reviewer-slot="0"]');
   assert.ok(modelSel);
+  modelSel.focus();
   modelSel.value = 'claude-opus-4-6';
   modelSel.dispatchEvent(new dom.window.Event('change', { bubbles: true }));
+  assert.equal(root.querySelector('[data-collab-popover="session"]'), popoverNode, 'changing reviewer model must keep same popover node');
+  assert.equal(modelSel.isConnected, true, 'changing reviewer model must keep model <select> node mounted');
+  assert.equal(dom.window.document.activeElement, modelSel, 'changing reviewer model must preserve focus on model <select>');
   await flush();
 
   const effortBtn = root.querySelector('[data-collab-reviewer-effort="session"][data-effort-value="max"]');
   assert.ok(effortBtn);
   effortBtn.click();
+  assert.equal(root.querySelector('[data-collab-popover="session"]'), popoverNode, 'changing effort must keep same popover node');
+  assert.equal(effortBtn.classList.contains('is-selected'), true, 'effort selection must update in-place at 0ms');
   await flush();
+
+  // Delta-only PATCH check: updating maxDelegationsPerChain must NOT send unrelated reviewers/allowedAgentIds
+  const limitInput = root.querySelector('[data-collab-limit-input="session"]');
+  assert.ok(limitInput);
+  limitInput.value = '9';
+  limitInput.dispatchEvent(new dom.window.Event('change', { bubbles: true }));
+  await flush();
+  const limitCall = [...calls].reverse().find(c => c.method === 'PATCH' && c.body?.maxDelegationsPerChain === 9);
+  assert.ok(limitCall, 'limit change should PATCH maxDelegationsPerChain=9');
+  assert.equal('reviewers' in limitCall.body, false, 'limit delta PATCH must not overwrite reviewers edited elsewhere');
+  assert.equal('allowedAgentIds' in limitCall.body, false, 'limit delta PATCH must not overwrite allowedAgentIds edited elsewhere');
+
+  assert.equal(
+    calls.filter(c => c.path === '/api/v1/cockpit').length,
+    cockpitFetchesBefore,
+    'collaboration policy tweaks must NEVER trigger full /api/v1/cockpit refresh',
+  );
   assert.ok(
     calls.some(c => c.method === 'PATCH' && c.body?.reviewers?.[0]?.agentId === 'claude' && c.body?.reviewers?.[0]?.model === 'claude-opus-4-6' && c.body?.reviewers?.[0]?.effort === 'max'),
     'selecting SOTA model and effort must PATCH exact reviewer spec',
   );
+  assert.match(root.querySelector('[data-collab-open-popover="session"]')?.textContent ?? '', /校验 · claude-opus-4-6/);
 
-  // 4. Missed-review guard appears on Round 1 (verify strategy + 0 delegations) -> click one-click dispatch!
-  const missedCard = root.querySelector('[data-collab-round-missed="1"]');
-  assert.ok(missedCard, 'settled verify round with 0 delegations must display missed-review guard');
-  missedCard.querySelector('[data-collab-dispatch-preset="verify"]').click();
+  // 4. Historical Round 1 must NEVER show missed-review prompt; ONLY latest Round 3 (started after activation) shows quiet inline footer!
+  assert.equal(root.querySelector('[data-collab-round-missed="1"]'), null, 'historical round 1 must NOT be polluted by missed-review prompt');
+  const missedInline = root.querySelector('[data-collab-round-missed="3"]');
+  assert.ok(missedInline, 'latest qualifying verify round with 0 delegations must display quiet inline missed-review footer');
+  missedInline.querySelector('[data-collab-dispatch-preset="verify"]').click();
   await flush();
   assert.ok(
-    calls.some(c => c.method === 'POST' && c.path === '/api/v1/stages/st-bc/delegations/dispatch' && c.body?.preset === 'verify' && c.body?.roundNumber === 1),
-    'clicking 立即补派 must call dispatch endpoint with verify preset and roundNumber',
+    calls.some(c => c.method === 'POST' && c.path === '/api/v1/stages/st-bc/delegations/dispatch' && c.body?.preset === 'verify' && c.body?.roundNumber === 3),
+    'clicking 补派 must call dispatch endpoint with verify preset and latest roundNumber',
   );
 
   // 5. Click top header telemetry pill -> opens right-hand Collaboration Timeline Drawer
@@ -933,4 +1059,585 @@ test('B+C JSDOM interactive flow: strategy switch without composer pollution, SO
   await flush();
   assert.ok(root.querySelector('[data-wb-collab-timeline]'), 'clicking top telemetry pill must open Collaboration Timeline drawer');
   assert.match(root.querySelector('[data-wb-collab-timeline]').textContent ?? '', /claude-opus-4-6/);
+});
+
+test('B+C Codex review regressions: stale GET guard, PATCH failure rollback, cross-session seq isolation, collaborationOnly event dedup & live catalog sync', async t => {
+  const dom = new JSDOM('<!doctype html><html><body><div id="root"></div></body></html>', { url: 'http://localhost/' });
+  const keys = ['window', 'document', 'Node', 'Element', 'HTMLElement', 'FormData', 'AbortController', 'AbortSignal', 'fetch', 'localStorage', 'requestAnimationFrame', 'cancelAnimationFrame'];
+  const originals = new Map(keys.map(k => [k, globalThis[k]]));
+  Object.assign(globalThis, {
+    window: dom.window,
+    document: dom.window.document,
+    Node: dom.window.Node,
+    Element: dom.window.Element,
+    HTMLElement: dom.window.HTMLElement,
+    FormData: dom.window.FormData,
+    AbortController: dom.window.AbortController,
+    AbortSignal: dom.window.AbortSignal,
+    localStorage: dom.window.localStorage,
+    requestAnimationFrame: fn => setTimeout(() => fn(Date.now()), 0),
+    cancelAnimationFrame: id => clearTimeout(id),
+  });
+
+  let agentsCatalog = [
+    { id: 'agy', name: 'Antigravity', engine: 'agy', permissionMode: 'auto', projectIds: ['p1'], defaultModel: 'gemini-4-neon', models: [{ value: 'default', label: '默认', source: 'default' }] },
+    { id: 'codex', name: 'Codex', engine: 'codex', permissionMode: 'auto', projectIds: ['p1'], defaultModel: 'gpt-5.3-codex', models: [{ value: 'default', label: '默认', source: 'default', supportedEfforts: ['high', 'xhigh'] }, { value: 'gpt-5.3-codex', label: 'gpt-5.3-codex', source: 'catalog', supportedEfforts: ['high', 'xhigh'] }] },
+  ];
+  let collabA = {
+    policy: { enabled: true, strategy: 'auto', maxDelegationsPerChain: 6, maxParallelReadonly: 3, maxDepth: 1, longRunRemindMinutes: 30 },
+    activeChainUsed: 0, activeChainLimit: 6, waitingForDelegations: false, autoResumePaused: false, envReady: true, delegations: [],
+  };
+  let collabB = {
+    policy: { enabled: true, strategy: 'auto', maxDelegationsPerChain: 6, maxParallelReadonly: 3, maxDepth: 1, longRunRemindMinutes: 30 },
+    activeChainUsed: 0, activeChainLimit: 6, waitingForDelegations: false, autoResumePaused: false, envReady: true, delegations: [],
+  };
+
+  let holdGetCockpit = null;
+  let failAllGets = false;
+  let failPatchA = false;
+  let holdPatchA = null;
+  let holdPatchC = null;
+  let holdReconcileA = null;
+  let cockpitGetCount = 0;
+  let sseEnqueue = null;
+
+  const makeSnap = () => ({
+    available: true,
+    projects: [{ id: 'p1', name: 'Demo', workspaceDir: '/tmp/demo', isGitRepo: true }],
+    agents: agentsCatalog,
+    items: [
+      {
+        workItem: { id: 'wi-a', projectId: 'p1', template: 'session', title: 'Session A', goal: 'A', status: 'in_progress', requestedAgents: { develop: 'agy' }, workspaceMode: 'local', createdAt: '2026-12-04T08:00:00Z', updatedAt: '2026-12-04T08:00:00Z' },
+        stage: { id: 'st-a', workItemId: 'wi-a', kind: 'develop', status: 'claimed', attempts: 1, agentId: 'agy', updatedAt: '2026-12-04T08:00:00Z' },
+        session: { state: 'review', sessionId: 'sa', permissionMode: 'auto', rounds: [], pendingInputs: [], approvals: [], collaboration: structuredClone(collabA) },
+      },
+      {
+        workItem: { id: 'wi-b', projectId: 'p1', template: 'session', title: 'Session B', goal: 'B', status: 'in_progress', requestedAgents: { develop: 'agy' }, workspaceMode: 'local', createdAt: '2026-12-04T08:00:00Z', updatedAt: '2026-12-04T08:00:00Z' },
+        stage: { id: 'st-b', workItemId: 'wi-b', kind: 'develop', status: 'claimed', attempts: 1, agentId: 'agy', updatedAt: '2026-12-04T08:00:00Z' },
+        session: { state: 'review', sessionId: 'sb', permissionMode: 'auto', rounds: [], pendingInputs: [], approvals: [], collaboration: structuredClone(collabB) },
+      },
+      {
+        workItem: { id: 'wi-c', projectId: 'p1', template: 'session', title: 'Session C (no collab)', goal: 'C', status: 'in_progress', requestedAgents: { develop: 'agy' }, workspaceMode: 'local', createdAt: '2026-12-04T08:00:00Z', updatedAt: '2026-12-04T08:00:00Z' },
+        stage: { id: 'st-c', workItemId: 'wi-c', kind: 'develop', status: 'claimed', attempts: 1, agentId: 'agy', updatedAt: '2026-12-04T08:00:00Z' },
+        session: { state: 'review', sessionId: 'sc', permissionMode: 'auto', rounds: [], pendingInputs: [], approvals: [] },
+      },
+    ],
+  });
+
+  const enc = new TextEncoder();
+  globalThis.fetch = async (url, init = {}) => {
+    const parsed = new URL(String(url), 'http://localhost');
+    const body = init.body ? JSON.parse(String(init.body)) : undefined;
+    const json = (data, status = 200) => new Response(JSON.stringify(data), { status, headers: { 'content-type': 'application/json' } });
+    if (parsed.pathname === '/api/v1/cockpit') {
+      cockpitGetCount++;
+      if (failAllGets) return json({ error: 'offline' }, 503);
+      if (holdGetCockpit) {
+        const snap = makeSnap();
+        await new Promise(resolve => { holdGetCockpit = resolve; });
+        return json(snap);
+      }
+      return json(makeSnap());
+    }
+    if (parsed.pathname === '/api/v1/snapshot') return json({ seq: 0, workItems: [] });
+    if (parsed.pathname === '/api/v1/events') {
+      return new Response(new ReadableStream({
+        start(c) {
+          sseEnqueue = chunk => { try { c.enqueue(enc.encode(chunk)); } catch {} };
+          init.signal?.addEventListener('abort', () => { try { c.close(); } catch {} }, { once: true });
+        },
+      }), { status: 200, headers: { 'content-type': 'text/event-stream' } });
+    }
+    if (parsed.pathname === '/api/v1/cockpit/slash-catalog') return json({ engine: 'agy', skills: [], commands: [], catalogVersion: 'v1' });
+    if (parsed.pathname === '/api/v1/stages/st-a/delegations' && (!init.method || init.method === 'GET')) {
+      const snap = structuredClone(collabA);
+      if (holdReconcileA) {
+        await new Promise(resolve => { holdReconcileA = resolve; });
+      }
+      return json({ collaboration: snap });
+    }
+    if (parsed.pathname === '/api/v1/stages/st-a/collaboration' && init.method === 'PATCH') {
+      if (failPatchA) return json({ error: 'patch rejected' }, 500);
+      const responseSnap = { ...collabA, envReady: false, policy: { ...collabA.policy, ...body } };
+      collabA = structuredClone(responseSnap);
+      if (holdPatchA) {
+        await new Promise(resolve => { holdPatchA = resolve; });
+      }
+      return json({ collaboration: responseSnap });
+    }
+    if (parsed.pathname === '/api/v1/stages/st-b/collaboration' && init.method === 'PATCH') {
+      collabB = { ...collabB, policy: { ...collabB.policy, ...body } };
+      return json({ collaboration: structuredClone(collabB) });
+    }
+    if (parsed.pathname === '/api/v1/stages/st-c/collaboration' && init.method === 'PATCH') {
+      if (holdPatchC) {
+        await new Promise(resolve => { holdPatchC = resolve; });
+      }
+      return json({ error: 'stage C patch failed' }, 500);
+    }
+    return json({});
+  };
+
+  const { CockpitApp } = await import('../desktop/src/ui/cockpit.ts');
+  const root = dom.window.document.getElementById('root');
+  const client = new CoreClient('http://127.0.0.1:7420', 'tok');
+  const app = new CockpitApp(client, root, () => {}, () => {}, makeSnap());
+  t.after(() => {
+    app.stop();
+    for (const [k, v] of originals) globalThis[k] = v;
+    dom.window.close();
+  });
+  const flush = () => new Promise(r => setTimeout(r, 40));
+
+  await app.start();
+  root.querySelector('[data-session="wi-a"]').click();
+  await flush();
+  root.querySelector('[data-collab-open-popover="session"]').click();
+  await flush();
+
+  // 1. P1-1: Stale GET /cockpit started BEFORE PATCH must NOT overwrite newly saved `verify` back to `auto`
+  holdGetCockpit = () => {};
+  const staleRefresh = app.refresh();
+  await flush();
+  root.querySelector('[data-collab-strategy="verify"]').click();
+  await flush();
+  // Release the stale GET captured when collabA was still `auto`
+  holdGetCockpit();
+  holdGetCockpit = null;
+  await staleRefresh;
+  await flush();
+  assert.equal(
+    app.current?.session.collaboration?.policy.strategy,
+    'verify',
+    'stale GET /cockpit returning after PATCH must NOT overwrite confirmed verify strategy back to auto',
+  );
+
+  // 2. P2-4: collaborationOnly work_item.updated from another tab right after local PATCH applies immediately WITHOUT full /cockpit refresh!
+  const getsBeforeEvt = cockpitGetCount;
+  const otherTabPolicy = { ...collabA.policy, maxDelegationsPerChain: 12 };
+  sseEnqueue?.(`id: 1\nevent: work_item.updated\ndata: ${JSON.stringify({ seq: 1, type: 'work_item.updated', payload: { workItem: { id: 'wi-a', collaboration: otherTabPolicy }, collaborationOnly: true } })}\n\n`);
+  await flush();
+  assert.equal(cockpitGetCount, getsBeforeEvt, 'collaborationOnly work_item.updated must apply directly without full /cockpit refresh');
+  assert.equal(app.current?.session.collaboration?.policy.maxDelegationsPerChain, 12, 'another tab edit arriving immediately after local PATCH must NOT be dropped');
+
+  // 2b. P3-5: First checkbox uncheck in allowed-agent list keeps checkbox node mounted and retains focus!
+  const firstAgentBox = root.querySelector('[data-collab-agent-opt="session"][value="agy"]');
+  assert.ok(firstAgentBox);
+  firstAgentBox.focus();
+  firstAgentBox.checked = false;
+  firstAgentBox.dispatchEvent(new dom.window.Event('change', { bubbles: true }));
+  assert.equal(firstAgentBox.isConnected, true, 'first uncheck in allowed-agent list must NOT rebuild checkbox DOM');
+  assert.equal(dom.window.document.activeElement, firstAgentBox, 'first uncheck must preserve focus on checkbox');
+  await flush();
+
+  // 2c. P2-3: Live running delegation added while PATCH is in-flight must NOT be wiped when PATCH response (with delegations: []) arrives
+  holdPatchA = () => {};
+  root.querySelector('[data-collab-strategy="auto"]').click();
+  await flush();
+  const runningDlg = makeDelegation({ id: 'd_live_sse', parentWorkItemId: 'wi-a', parentStageId: 'st-a', status: 'running' });
+  app.current.session = {
+    ...app.current.session,
+    collaboration: { ...app.current.session.collaboration, activeChainUsed: 1, waitingForDelegations: true, delegations: [runningDlg] },
+  };
+  holdPatchA();
+  holdPatchA = null;
+  await flush();
+  assert.equal(app.current?.session.collaboration?.delegations.length, 1, 'PATCH response must preserve newer live delegations');
+  assert.equal(app.current?.session.collaboration?.delegations[0].id, 'd_live_sse');
+  // 2d. P2-4 (in-flight PATCH + other tab event): local PATCH in-flight (returns stale limit 6) while other tab commits limit 15 & emits collaborationOnly event -> reconciles via lightweight GET /stages/st-a/delegations to 15 WITHOUT full /cockpit refresh!
+  const getsBeforeInflightEvt = cockpitGetCount;
+  holdPatchA = () => {};
+  root.querySelector('[data-collab-strategy="dual_review"]').click();
+  await flush();
+  // Other tab commits maxDelegationsPerChain=15 on server while local PATCH response (which still has limit 12) hasn't returned yet
+  collabA = { ...collabA, policy: { ...collabA.policy, maxDelegationsPerChain: 15 } };
+  sseEnqueue?.(`id: 2\nevent: work_item.updated\ndata: ${JSON.stringify({ seq: 2, type: 'work_item.updated', payload: { workItem: { id: 'wi-a', collaboration: collabA.policy }, collaborationOnly: true } })}\n\n`);
+  await flush();
+  // Now release the stale local PATCH response (still carrying limit=12)
+  holdPatchA();
+  holdPatchA = null;
+  await flush();
+  assert.equal(cockpitGetCount, getsBeforeInflightEvt, 'reconciling in-flight external event must NOT trigger full /api/v1/cockpit refresh');
+  assert.equal(
+    app.current?.session.collaboration?.policy.maxDelegationsPerChain,
+    15,
+    'in-flight external collaborationOnly event must trigger lightweight stage reconcile so local converges to authoritative limit 15',
+  );
+
+  // 2e. Stale reconcile GET must NOT overwrite a newer collaborationOnly event (18) AND maxParallelReadonly/longRunRemindMinutes changes must trigger reconcile!
+  holdPatchA = () => {};
+  root.querySelector('[data-collab-strategy="auto"]').click();
+  await flush();
+  // External tab updates ONLY maxParallelReadonly=6 & longRunRemindMinutes=45 while local PATCH is in flight
+  collabA = { ...collabA, policy: { ...collabA.policy, maxParallelReadonly: 6, longRunRemindMinutes: 45 } };
+  sseEnqueue?.(`id: 3\nevent: work_item.updated\ndata: ${JSON.stringify({ seq: 3, type: 'work_item.updated', payload: { workItem: { id: 'wi-a', collaboration: collabA.policy }, collaborationOnly: true } })}\n\n`);
+  await flush();
+  // Hold the triggered reconcile GET (which captures limit 15, maxParallelReadonly 6)
+  holdReconcileA = () => {};
+  holdPatchA();
+  holdPatchA = null;
+  await flush();
+  // Before stale reconcile GET finishes, a newer external event sets maxDelegationsPerChain=18
+  collabA = { ...collabA, policy: { ...collabA.policy, maxDelegationsPerChain: 18 } };
+  sseEnqueue?.(`id: 4\nevent: work_item.updated\ndata: ${JSON.stringify({ seq: 4, type: 'work_item.updated', payload: { workItem: { id: 'wi-a', collaboration: collabA.policy }, collaborationOnly: true } })}\n\n`);
+  await flush();
+  assert.equal(app.current?.session.collaboration?.policy.maxDelegationsPerChain, 18);
+  assert.equal(app.current?.session.collaboration?.policy.maxParallelReadonly, 6);
+  // Now release the stale reconcile GET (still holding limit=15) -> MUST be discarded!
+  holdReconcileA();
+  holdReconcileA = null;
+  await flush();
+  assert.equal(
+    app.current?.session.collaboration?.policy.maxDelegationsPerChain,
+    18,
+    'stale reconcile GET returning after newer collaborationOnly event must NOT overwrite limit 18 back to 15',
+  );
+  // Restore verify for subsequent assertions
+  root.querySelector('[data-collab-strategy="verify"]').click();
+  await flush();
+
+  // 3. P1-2: PATCH failure + failed refresh MUST immediately roll back UI to last confirmed strategy (`verify`), not stay stuck on `dual_review`
+  failPatchA = true;
+  failAllGets = true;
+  root.querySelector('[data-collab-strategy="dual_review"]').click();
+  await flush();
+  assert.equal(
+    app.current?.session.collaboration?.policy.strategy,
+    'verify',
+    'failed PATCH with offline GET must roll back immediately to last confirmed verify strategy',
+  );
+  failPatchA = false;
+  failAllGets = false;
+
+  // 4. P2-3: Cross-session PATCH isolation — A in-flight while B mutates; A resolves with envReady:false and must NOT be dropped!
+  holdPatchA = () => {};
+  root.querySelector('[data-collab-strategy="dual_review"]').click();
+  await flush();
+  root.querySelector('[data-session="wi-b"]').click();
+  await flush();
+  root.querySelector('[data-collab-open-popover="session"]').click();
+  await flush();
+  root.querySelector('[data-collab-strategy="verify"]').click();
+  await flush();
+  holdPatchA();
+  holdPatchA = null;
+  await flush();
+  root.querySelector('[data-session="wi-a"]').click();
+  await flush();
+  assert.equal(app.current?.session.collaboration?.envReady, false, 'Session A PATCH response must not be dropped when Session B mutated concurrently');
+
+  // 5. P2-6: Adding a 3rd agent to catalog while popover stays open updates BOTH allowed-agent checkboxes AND reviewer agent options in place!
+  root.querySelector('[data-collab-open-popover="session"]').click();
+  await flush();
+  const popNode = root.querySelector('[data-collab-popover="session"]');
+  assert.equal(root.querySelectorAll('[data-collab-agent-opt="session"]').length, 2);
+  agentsCatalog = [
+    ...agentsCatalog,
+    { id: 'claude', name: 'Claude', engine: 'claude-code', permissionMode: 'auto', projectIds: ['p1'], defaultModel: 'claude-opus-4-6', models: [{ value: 'default', label: '默认', source: 'default', supportedEfforts: ['high', 'max'] }] },
+  ];
+  await app.refresh();
+  await flush();
+  assert.equal(root.querySelector('[data-collab-popover="session"]'), popNode, 'catalog refresh must keep popover mounted');
+  assert.equal(root.querySelectorAll('[data-collab-agent-opt="session"]').length, 3, 'allowed-agent checkbox list must sync newly added 3rd agent');
+  const revAgentSel = root.querySelector('[data-collab-reviewer-agent="session"][data-reviewer-slot="0"]');
+  assert.equal(revAgentSel?.options.length, 3, 'reviewer agent <select> must sync newly added 3rd agent');
+
+  // 6. P1-2 (no-collab rollback + in-flight GET): session C starts with collaboration=undefined -> optimistic verify -> GET starts (prevCollabByStage captures optimistic verify!) -> PATCH fails & rolls back to undefined -> GET finishes -> collaboration stays undefined!
+  root.querySelector('[data-session="wi-c"]').click();
+  await flush();
+  assert.equal(app.current?.session.collaboration, undefined);
+  root.querySelector('[data-collab-open-popover="session"]').click();
+  await flush();
+  holdPatchC = () => {};
+  root.querySelector('[data-collab-strategy="verify"]').click();
+  await flush();
+  assert.equal(app.current?.session.collaboration?.policy.strategy, 'verify', 'optimistic verify applied before GET starts');
+  holdGetCockpit = () => {};
+  const inflightGetC = app.refresh();
+  await flush();
+  // Now fail PATCH -> rolls back to undefined (and triggers refreshAgain while GET is still held)
+  holdPatchC();
+  holdPatchC = null;
+  await flush();
+  assert.equal(app.current?.session.collaboration, undefined, 'failed PATCH immediately rolls back to undefined');
+  // Now release the in-flight GET whose prevCollabByStage held optimistic verify (and keep subsequent refreshes offline so nothing hides a resurrection!)
+  failAllGets = true;
+  holdGetCockpit();
+  holdGetCockpit = null;
+  await inflightGetC;
+  await flush();
+  failAllGets = false;
+  assert.equal(
+    app.current?.session.collaboration,
+    undefined,
+    'in-flight GET returning after rollback to undefined must NOT resurrect optimistic verify',
+  );
+});
+
+test('Feed card & subtask workbench redesign: stripped markdown verdicts, hairline callback, hidden repo tree, outline rail, and readonly receipt', async t => {
+  // 1. Pure helpers: markdown stripping, verdict extraction, callback cleanup, touched file extraction
+  assert.equal(
+    stripMarkdownForExcerpt('## 复检结论：尚不能 PASS\n- **问题**：`desktop/src/ui/cockpit.ts` 缺版本校验'),
+    '复检结论：尚不能 PASS · 问题：desktop/src/ui/cockpit.ts 缺版本校验',
+  );
+  const vWarn = extractDelegationVerdict('## 复检结论：尚不能 PASS，剩余 1 项 P2\n**两项 P1 已修复**');
+  assert.equal(vWarn.badge, '尚不能 PASS');
+  assert.equal(vWarn.tone, 'is-warn');
+  assert.doesNotMatch(vWarn.summary, /##|\*\*/);
+
+  const vPass = extractDelegationVerdict('## 复检结论：PASS\n全部 P1/P2 已关闭');
+  assert.equal(vPass.badge, 'PASS');
+  assert.equal(vPass.tone, 'is-ok');
+  assert.match(vPass.summary, /全部 P1\/P2 已关闭/);
+
+  const vReq = extractDelegationVerdict('## 结论：REQUEST_CHANGES\n`active_chain_used` 需校验');
+  assert.equal(vReq.badge, '需修改');
+  assert.equal(vReq.tone, 'is-warn');
+  assert.match(vReq.summary, /active_chain_used/);
+
+  const cbSummary = parseCollabCallbackSummary('[协作回传] 你委派的 1 个子任务已结束\n\n### 子任务 `d_1` · Codex / codex-2/gpt-6-astra · readonly · 复检 #2\n- 状态：已完成');
+  assert.equal(cbSummary.headline, 'Codex 复检 #2 已回传 · 主控继续');
+
+  const touched = extractSubtaskTouchedFiles([
+    {
+      number: 1,
+      inputs: [],
+      state: 'review',
+      steps: [
+        { id: 's1', kind: 'read', name: 'Read', input: { file_path: '/repo/wt/desktop/src/ui/cockpit.ts' }, status: 'ok' },
+        { id: 's2', kind: 'command', name: 'Bash', input: { command: 'rg -n foo src/task-center/http.ts' }, status: 'ok' },
+      ],
+      conclusion: '已核查 desktop/src/ui/delegation-ui.ts:120 无问题',
+    },
+  ], '/repo/wt');
+  assert.deepEqual(touched.map(f => `${f.path}:${f.action}`), [
+    'desktop/src/ui/cockpit.ts:已读',
+    'src/task-center/http.ts:已读',
+    'desktop/src/ui/delegation-ui.ts:已读',
+  ]);
+
+  // 2. Subtask workbench pure HTML: inherited permission label, run pills, collapsible brief, readonly receipt & outline rail
+  const delDone = makeDelegation({
+    id: 'd_sub_1',
+    targetAgentId: 'codex',
+    targetEngine: 'codex',
+    targetModel: 'codex-2/gpt-6-astra',
+    targetEffort: 'high',
+    effectivePermissionMode: 'bypassPermissions',
+    status: 'completed',
+    continuedFromRun: 1,
+    instruction: '核查 desktop/src/ui/cockpit.ts 异步竞态与回滚边界',
+    conclusion: '## 复检结论：PASS\n全部问题已关闭',
+  });
+  const wbHtml = delegationWorkbenchHtml({
+    tab: {
+      kind: 'delegation',
+      id: 'delegation:d_sub_1',
+      delegationId: 'd_sub_1',
+      childWorkItemId: 'wi-child-1',
+      childStageId: 'st-child-1',
+      parentWorkItemId: 'wi-parent-1',
+      title: delDone.title,
+      targetAgentId: 'codex',
+      targetAgentName: 'Codex',
+      targetEngine: 'codex',
+      targetModel: delDone.targetModel,
+      mode: 'readonly',
+      delegation: delDone,
+      item: {
+        workItem: { id: 'wi-child-1', projectId: 'p1', template: 'session', title: delDone.title, goal: delDone.instruction, createdAt: '2026-12-04T08:00:00.000Z', updatedAt: '2026-12-04T08:01:00.000Z' },
+        stage: { id: 'st-child-1', workItemId: 'wi-child-1', stage: 'develop', status: 'needs_attention', attempts: 1 },
+        session: {
+          state: 'review',
+          worktree: '/repo/wt',
+          permissionMode: 'bypassPermissions',
+          rounds: [
+            { number: 1, inputs: [], steps: [{ id: 'r1s1', kind: 'read', name: 'Read', input: { path: 'desktop/src/ui/cockpit.ts' }, status: 'ok' }], state: 'review', durationMs: 42000, conclusion: '## 复检结论：尚不能 PASS\n剩余 1 项 P2' },
+            { number: 2, inputs: [], steps: [], state: 'review', durationMs: 28000, conclusion: '## 复检结论：PASS\n全部关闭' },
+          ],
+          pendingInputs: [],
+          approvals: [],
+        },
+      },
+      loading: false,
+    },
+    agents: [
+      { id: 'codex', name: 'Codex', engine: 'codex', models: [{ value: 'codex-2/gpt-6-astra', label: 'GPT-6 Astra · codex 2', source: 'cli' }] },
+    ],
+    roundsHtml: '<article class="session-round" data-round="1">R1</article><article class="session-round" data-round="2">R2</article>',
+    renderApprovalCard: () => '',
+    outlineOpen: true,
+    siblingDelegations: [delDone],
+    parentPermissionMode: 'bypassPermissions',
+    worktree: '/repo/wt',
+  });
+  assert.match(wbHtml, /跟随全量放开/);
+  assert.match(wbHtml, /data-wb-dlg-brief/);
+  assert.match(wbHtml, /data-wb-dlg-readonly-receipt/);
+  assert.match(wbHtml, /只读边界完整/);
+  assert.match(wbHtml, /data-wb-dlg-outline/);
+  assert.match(wbHtml, /data-file-open-path="desktop\/src\/ui\/cockpit\.ts"/);
+  assert.match(wbHtml, /#2 PASS/);
+
+  // 3. JSDOM interactive integration: no duplicate feed stepper, hidden 606-file repo tree on delegation tab, outline toggle works, leaked parent round.diff suppressed
+  const dom = new JSDOM('<!doctype html><html><body><div id="root"></div></body></html>', { url: 'http://localhost/' });
+  const keys = ['window', 'document', 'Node', 'Element', 'HTMLElement', 'FormData', 'AbortController', 'AbortSignal', 'fetch', 'localStorage', 'requestAnimationFrame', 'cancelAnimationFrame'];
+  const originals = new Map(keys.map(k => [k, globalThis[k]]));
+  Object.assign(globalThis, {
+    window: dom.window,
+    document: dom.window.document,
+    Node: dom.window.Node,
+    Element: dom.window.Element,
+    HTMLElement: dom.window.HTMLElement,
+    FormData: dom.window.FormData,
+    AbortController: dom.window.AbortController,
+    AbortSignal: dom.window.AbortSignal,
+    localStorage: dom.window.localStorage,
+    requestAnimationFrame: fn => setTimeout(() => fn(Date.now()), 0),
+    cancelAnimationFrame: id => clearTimeout(id),
+  });
+  // Pre-enable repo file tree preference to prove delegation tab STILL hides the 606-file repo tree!
+  dom.window.localStorage.setItem('agent_os.pref.workbenchTreeOpen', 'true');
+
+  const parentItem = {
+    workItem: {
+      id: 'wi-p1',
+      projectId: 'p1',
+      template: 'session',
+      title: '主对话',
+      goal: '重构协作界面',
+      createdAt: '2026-12-04T08:00:00.000Z',
+      updatedAt: '2026-12-04T08:02:00.000Z',
+      collaboration: { enabled: true, strategy: 'verify', maxDelegationsPerChain: 6, maxParallelReadonly: 3, maxDepth: 1, longRunRemindMinutes: 30 },
+    },
+    stage: { id: 'st-p1', workItemId: 'wi-p1', stage: 'develop', agentId: 'local-agy', status: 'claimed', attempts: 1 },
+    session: {
+      state: 'review',
+      worktree: '/repo/wt',
+      permissionMode: 'bypassPermissions',
+      rounds: [{
+        number: 1,
+        inputs: [{ seq: 1, text: '重构协作 UI', at: '2026-12-04T08:00:00.000Z' }],
+        steps: [],
+        state: 'review',
+        conclusion: '已完成实现并交由 Codex 校验。',
+        durationMs: 45000,
+      }],
+      pendingInputs: [],
+      approvals: [],
+      collaboration: {
+        policy: { enabled: true, strategy: 'verify', maxDelegationsPerChain: 6, maxParallelReadonly: 3, maxDepth: 1, longRunRemindMinutes: 30 },
+        activeChainUsed: 1,
+        activeChainLimit: 6,
+        waitingForDelegations: false,
+        autoResumePaused: false,
+        envReady: true,
+        delegations: [delDone],
+      },
+    },
+  };
+  const snap = {
+    projects: [{ id: 'p1', name: 'agent-os', kind: 'local' }],
+    agents: [
+      { id: 'local-agy', name: 'Antigravity', engine: 'agy', permissionMode: 'bypassPermissions', projectIds: ['p1'] },
+      { id: 'codex', name: 'Codex', engine: 'codex', permissionMode: 'auto', projectIds: ['p1'], models: [{ value: 'codex-2/gpt-6-astra', label: 'GPT-6 Astra · codex 2', source: 'cli' }] },
+    ],
+    items: [parentItem],
+    archivedCount: 0,
+    processSettings: { idleTimeoutMinutes: 30, delegationLongRunRemindMinutes: 30 },
+  };
+  let fileTreeRequests = 0;
+  const json = (body, status = 200) => new Response(JSON.stringify(body), { status, headers: { 'content-type': 'application/json' } });
+  globalThis.fetch = async (url, init = {}) => {
+    const parsed = new URL(String(url));
+    if (parsed.pathname === '/api/v1/cockpit') return json(snap);
+    if (parsed.pathname === '/api/v1/snapshot') return json({ seq: 0, workItems: [] });
+    if (parsed.pathname === '/api/v1/events') {
+      return new Response(new ReadableStream({
+        start(c) {
+          init.signal?.addEventListener('abort', () => { try { c.close(); } catch {} }, { once: true });
+        },
+      }), { status: 200, headers: { 'content-type': 'text/event-stream' } });
+    }
+    if (parsed.pathname === '/api/v1/cockpit/slash-catalog') return json({ engine: 'agy', skills: [], commands: [], catalogVersion: 'v1' });
+    if (parsed.pathname === '/api/v1/delegations/d_sub_1') {
+      return json({
+        delegation: delDone,
+        workItem: { id: 'wi-child-1', projectId: 'p1', template: 'session', parentWorkItemId: 'wi-p1', title: delDone.title, goal: delDone.instruction, createdAt: '2026-12-04T08:00:00.000Z', updatedAt: '2026-12-04T08:02:00.000Z' },
+        stage: { id: 'st-child-1', workItemId: 'wi-child-1', stage: 'develop', agentId: 'codex', status: 'needs_attention', attempts: 1 },
+        session: {
+          state: 'review',
+          worktree: '/repo/wt',
+          permissionMode: 'bypassPermissions',
+          rounds: [{
+            number: 1,
+            inputs: [],
+            steps: [{ id: 's1', kind: 'read', name: 'Read', input: { file_path: '/repo/wt/desktop/src/ui/cockpit.ts' }, status: 'ok' }],
+            state: 'review',
+            conclusion: '## 复检结论：PASS\n未修改任何仓库文件。',
+            durationMs: 32000,
+            diff: { attempt: 1, index: 1, files: 6, additions: 278, deletions: 76, fileList: [{ path: 'desktop/src/ui/cockpit.ts', status: 'M', additions: 127, deletions: 50 }] },
+          }],
+          pendingInputs: [],
+          approvals: [],
+        },
+      });
+    }
+    if (parsed.pathname.includes('/file-tree')) {
+      fileTreeRequests++;
+      return json({ root: '/repo/wt', entries: [{ path: '.agents/skills/SKILL.md', type: 'file', changed: false }], totalCount: 606, changedCount: 39 });
+    }
+    return json({});
+  };
+
+  const { CockpitApp } = await import('../desktop/src/ui/cockpit.ts');
+  const root = dom.window.document.getElementById('root');
+  const client = new CoreClient('http://127.0.0.1:7420', 'tok');
+  const app = new CockpitApp(client, root, () => {}, () => {}, snap);
+  t.after(() => {
+    app.stop();
+    for (const [k, v] of originals) {
+      if (v === undefined) delete globalThis[k];
+      else globalThis[k] = v;
+    }
+    dom.window.close();
+  });
+
+  const flush = () => new Promise(r => setTimeout(r, 40));
+  await app.start();
+  root.querySelector('[data-session="wi-p1"]').click();
+  await flush();
+
+  // Feed check: unified delegation card exists, NO duplicate round stepper above it, formatted Markdown ready!
+  assert.ok(root.querySelector('[data-dlg-card="d_sub_1"]'), 'feed delegation card must render');
+  assert.equal(root.querySelector('[data-collab-round-stepper]'), null, 'must NOT render duplicate stepper box above feed delegation card');
+  assert.ok(root.querySelector('.dlg-card-conclusion-md'), 'expanded conclusion uses rendered Markdown container');
+
+  // Click 透视 › to open subtask workbench
+  root.querySelector('[data-dlg-open="d_sub_1"]').click();
+  await flush();
+
+  // Repo 606-file tree MUST stay hidden and NOT even be fetched on delegation tab!
+  const treePane = root.querySelector('[data-wb-tree-pane]');
+  assert.equal(treePane.hidden, true, 'repo file tree must be hidden on delegation tab even if workbenchTreeOpen pref is true');
+  assert.equal(fileTreeRequests, 0, 'opening delegation tab must not waste requests loading repo file tree');
+
+  // Tab label uses human name "Codex", NOT raw agent ID
+  const tabLabel = root.querySelector('[data-wb-tab="delegation:d_sub_1"] .wb-tab-label')?.textContent ?? '';
+  assert.match(tabLabel, /^Codex · /);
+
+  // Readonly child MUST NOT render leaked parent "已编辑 6 个文件" diff card; MUST render readonly integrity receipt!
+  const dlgDrawer = root.querySelector('[data-session-delegation]');
+  assert.equal(dlgDrawer.querySelector('[data-diff-card]'), null, 'readonly subtask must not display parent worktree edits');
+  assert.ok(dlgDrawer.querySelector('[data-wb-dlg-readonly-receipt]'), 'readonly subtask renders readonly boundary receipt');
+  assert.equal(dlgDrawer.querySelector('[data-wb-dlg-outline]'), null, 'outline rail is collapsed by default for 100% reading width');
+
+  // Clicking top-right "大纲" button opens subtask outline rail (NOT repo file tree!)
+  const toggleBtn = root.querySelector('[data-wb-toggle-tree]');
+  assert.match(toggleBtn.textContent, /大纲/);
+  toggleBtn.click();
+  await flush();
+  assert.equal(treePane.hidden, true, 'clicking 大纲 on delegation tab must NOT open repo file tree');
+  assert.ok(dlgDrawer.querySelector('[data-wb-dlg-outline]'), 'clicking 大纲 opens context-aware subtask outline rail');
+  assert.ok(dlgDrawer.querySelector('[data-file-open-path="desktop/src/ui/cockpit.ts"]'), 'outline rail lists subtask touched files');
 });

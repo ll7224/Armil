@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { execFile } from 'node:child_process';
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, copyFileSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { promisify } from 'node:util';
@@ -13,6 +13,7 @@ import {
   normalizeCollaborationPolicy,
 } from '../src/task-center/delegation.ts';
 import { FileBoxHostWatcher, sendFileBoxRequest } from '../src/task-center/delegation-ipc.ts';
+import { ensureCollabBinDir } from '../src/task-center/local-executor.ts';
 
 const execFileAsync = promisify(execFile);
 
@@ -329,6 +330,37 @@ test('CD-01: FileBoxHostWatcher + yanshi-collab.cjs CLI roundtrip and nonce vali
         return true;
       },
     );
+
+    // Regression: real ensureCollabBinDir() placed inside a "type": "module" repo tree creates CJS package.json atomically and executes cleanly
+    const esmRepo = join(dir, 'esm-repo');
+    const esmDataDir = join(esmRepo, 'data', 'core');
+    mkdirSync(esmDataDir, { recursive: true });
+    writeFileSync(join(esmRepo, 'package.json'), '{"name":"esm-parent","type":"module"}\n');
+    const esmBin = ensureCollabBinDir(esmDataDir);
+    const { stdout: esmOut } = await execFileAsync(join(esmBin, 'yanshi-collab'), ['agents'], { env });
+    assert.equal(JSON.parse(esmOut).ok, true);
+
+    // Regression: newly created session with verify/dual_review stamps strategyActivatedAt automatically
+    const { db: dbAct } = openDatabase(join(dir, 'act.db'));
+    const storeAct = new TaskStore(dbAct);
+    const verifyWi = storeAct.createWorkItem({
+      projectId: 'p1',
+      template: 'session',
+      title: '新建即启用兜底校验',
+      goal: '测试',
+      requestedAgents: { develop: 'local-agy' },
+      collaboration: { enabled: true, strategy: 'verify' },
+    });
+    assert.equal(verifyWi.collaboration?.strategyActivatedAt, verifyWi.createdAt);
+
+    // Regression: transactional delta patch preserves unrelated concurrent field changes
+    storeAct.patchWorkItemCollaboration(verifyWi.id, {
+      reviewers: [{ agentId: 'local-codex', model: 'codex-2/gpt-6-astra', effort: 'high' }],
+    });
+    const deltaRes = storeAct.patchWorkItemCollaboration(verifyWi.id, { maxDelegationsPerChain: 9 });
+    assert.equal(deltaRes.policy.maxDelegationsPerChain, 9);
+    assert.deepEqual(deltaRes.policy.reviewers, [{ agentId: 'local-codex', model: 'codex-2/gpt-6-astra', effort: 'high' }]);
+    dbAct.close();
   } finally {
     watcher.stop();
     rmSync(dir, { recursive: true, force: true });

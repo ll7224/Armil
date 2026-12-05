@@ -100,6 +100,7 @@ export interface WorkbenchDelegationTab {
   parentWorkItemId: string;
   title: string;
   targetAgentId: string;
+  targetAgentName?: string;
   targetEngine: string;
   targetModel?: string;
   mode: DelegationMode;
@@ -155,7 +156,8 @@ export function workbenchTabLabel(tab: WorkbenchTab): string {
   }
   if (tab.kind === 'delegation') {
     const shortTitle = tab.title.length > 16 ? `${tab.title.slice(0, 15)}…` : tab.title;
-    return `${tab.targetAgentId} · ${shortTitle}`;
+    const labelAgent = tab.targetAgentName?.trim() || tab.targetAgentId;
+    return `${labelAgent} · ${shortTitle}`;
   }
   if (tab.kind === 'collab_timeline') {
     return '协作链路';
@@ -173,7 +175,8 @@ export function workbenchTabTitle(tab: WorkbenchTab): string {
     return tab.round === undefined ? '起点至当前的改动' : `第 ${tab.round} 轮的改动`;
   }
   if (tab.kind === 'delegation') {
-    return `${tab.targetAgentId}（${tab.mode === 'write' ? '可写' : '只读'}）· ${tab.title}`;
+    const labelAgent = tab.targetAgentName?.trim() || tab.targetAgentId;
+    return `${labelAgent}（${tab.mode === 'write' ? '可写' : '只读'}）· ${tab.title}`;
   }
   if (tab.kind === 'collab_timeline') {
     return '当前会话协作链路与复盘';

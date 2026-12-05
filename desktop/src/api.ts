@@ -407,8 +407,8 @@ export class CoreClient {
     return this.request(`/api/v1/cockpit/sessions/${encodeURIComponent(workItemId)}/worktree/unload${extra}`, { method: 'POST', body: '{}' });
   }
   /** 驾驶舱三引擎自主协作与主从子会话编排接口（CD-04） */
-  patchStageCollaboration(stageId: string, patch: import('./cockpit.js').StageCollaborationPatch): Promise<{ collaboration: import('./cockpit.js').SessionCollaborationState }> {
-    return this.request(`/api/v1/stages/${encodeURIComponent(stageId)}/collaboration`, { method: 'PATCH', body: JSON.stringify(patch) });
+  patchStageCollaboration(stageId: string, patch: import('./cockpit.js').StageCollaborationPatch, signal?: AbortSignal): Promise<{ collaboration: import('./cockpit.js').SessionCollaborationState }> {
+    return this.request(`/api/v1/stages/${encodeURIComponent(stageId)}/collaboration`, { method: 'PATCH', body: JSON.stringify(patch), signal });
   }
   pauseStageCollaboration(stageId: string, paused: boolean): Promise<{ collaboration: import('./cockpit.js').SessionCollaborationState }> {
     return this.request(`/api/v1/stages/${encodeURIComponent(stageId)}/collaboration/pause`, { method: 'POST', body: JSON.stringify({ paused }) });

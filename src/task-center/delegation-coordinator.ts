@@ -12,7 +12,6 @@
 import { randomBytes } from 'node:crypto';
 import { join } from 'node:path';
 import {
-  capDelegationPermission,
   DEFAULT_CONSECUTIVE_FAILURE_LIMIT,
   isActiveDelegationStatus,
   isTerminalDelegationStatus,
@@ -93,6 +92,8 @@ export interface DelegationRuntimeAdapter {
   startChildSession(delegation: DelegationRecord, worktree: string, initialPrompt: string): Promise<void> | void;
   /** 续接既有协作子会话发新复检提示（--continue） */
   continueChildSession(delegation: DelegationRecord, worktree: string, prompt: string): Promise<void> | void;
+  /** 可选：将子会话运行时权限模式同步为主会话当前权限（含存活进程与已休眠记录） */
+  syncChildPermissionMode?(delegation: DelegationRecord, permissionMode: UnifiedCockpitPermissionMode): Promise<void> | void;
   /** 中止运行中或排队中的子会话 */
   stopChildSession(delegation: DelegationRecord, reason: string): Promise<void> | void;
   /** 唤醒父会话（若父已休眠则自动走 pendingWakeup / resume），将回传包作为下一轮输入投递 */
@@ -334,7 +335,8 @@ export class DelegationCoordinator {
       }
       const prevAfterTree = existing.afterTree;
       const beforeTree = this.runtime.captureWorktreeTree(ctx.worktree);
-      const effectivePermissionMode = capDelegationPermission(existing.effectivePermissionMode, ctx.parentPermissionMode);
+      // 子任务权限严格跟随主对话当前权限，不再被旧子任务或引擎默认值暗中降级
+      const effectivePermissionMode = ctx.parentPermissionMode;
       let continuedRes;
       try {
         continuedRes = this.store.continueDelegationAtomic({
@@ -370,6 +372,7 @@ export class DelegationCoordinator {
           incrementalFiles,
           prevTree: prevAfterTree,
         });
+        await this.runtime.syncChildPermissionMode?.(continuedRes.delegation, effectivePermissionMode);
         await this.launchChild(continuedRes.delegation, ctx.worktree, prompt, true);
       }
       this.runtime.notifyParentChanged(parent.id, ctx.parentStageId);
@@ -411,7 +414,8 @@ export class DelegationCoordinator {
     const resolvedEffort = params.effort?.trim() && params.effort.trim().toLowerCase() !== 'default'
       ? params.effort.trim()
       : matchedReviewer?.effort;
-    const effectivePermissionMode = capDelegationPermission(target.permissionMode, ctx.parentPermissionMode);
+    // 子任务权限严格跟随主对话当前权限（readonly 的写隔离由引擎只读沙箱/禁用写工具独立保障）
+    const effectivePermissionMode = ctx.parentPermissionMode;
     const title = (params.title?.trim() || `${target.name} ${mode === 'readonly' ? '校验' : '协作'}：${task.split('\n')[0]}`).slice(0, 120);
     const beforeTree = this.runtime.captureWorktreeTree(ctx.worktree);
     const changedFiles = ctx.baseRef && beforeTree
@@ -735,7 +739,7 @@ export class DelegationCoordinator {
     const parentContextBriefing = prev.includeParentContext && this.runtime.buildParentContextBriefing
       ? await this.runtime.buildParentContextBriefing(parent.id)
       : undefined;
-    const effectivePermissionMode = capDelegationPermission(target.permissionMode, ctx.parentPermissionMode);
+    const effectivePermissionMode = ctx.parentPermissionMode;
     const newId = shortDelegationId();
     const cancelReason = `已改派给 ${target.name}`;
     const childGoalPrompt = buildChildDelegationPrompt({
@@ -891,7 +895,7 @@ export class DelegationCoordinator {
     for (let idx = 0; idx < plans.length; idx++) {
       const plan = plans[idx];
       const delegationId = shortDelegationId();
-      const effectivePermissionMode = capDelegationPermission(plan.target.permissionMode, ctx.parentPermissionMode);
+      const effectivePermissionMode = ctx.parentPermissionMode;
       const childGoalPrompt = buildChildDelegationPrompt({
         delegationId,
         parentAgentLabel: ctx.parentAgentLabel,
@@ -971,6 +975,27 @@ export class DelegationCoordinator {
       }
     }
     return this.buildCollaborationState(parentWorkItemId);
+  }
+
+  /**
+   * 主会话切换权限模式后，实时同步该主会话下所有未取消子任务的权限档位与运行时模式。
+   */
+  async syncChildPermissionsFromParent(
+    parentWorkItemId: string,
+    parentPermissionMode: UnifiedCockpitPermissionMode,
+  ): Promise<number> {
+    const targets = this.store.syncChildDelegationsPermissionMode(parentWorkItemId, parentPermissionMode);
+    if (targets.length === 0) return 0;
+    for (const d of targets) {
+      try {
+        await this.runtime.syncChildPermissionMode?.(d, parentPermissionMode);
+      } catch {
+        // 单个子会话已退出或暂不可切换时不阻塞其余子任务同步
+      }
+    }
+    const ctx = this.runtime.getParentContext(parentWorkItemId);
+    if (ctx) this.runtime.notifyParentChanged(parentWorkItemId, ctx.parentStageId);
+    return targets.length;
   }
 
   /** 周期巡检活跃子任务，超过阈值仅标记提醒一次（不硬杀，Q14） */

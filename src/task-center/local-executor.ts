@@ -34,7 +34,7 @@ import {
 } from './delegation.js';
 import { createCodexReplayParser, parseCodexRolloutContextUsage, parseCodexRolloutRounds, type CodexReplayParser } from './codex-session.js';
 import { buildSessionSystemEventsState, cloneSessionGoalState, CODEX_THREAD_STATUS_PROMPT, createClaudeReplayParser, goalCapabilitiesForEngine, inputAttachments, inputSkills, mergeSessionContextUsage, parseClaudeProjectContextUsage, parseClaudeProjectRounds, selectSingleRequestMetric, SESSION_STATUS_PROMPT, syncRoundInputDelivery, type IncrementalReplayParser, type SessionContextUsage, type SessionGoalState, type SessionInput, type SessionRound, type SessionRoundHandoff, type SessionState, type SessionSystemEvent, type SingleRequestMetric } from './session.js';
-import { coerceStoredPermissionMode, defaultPermissionModeForEngine, normalizePermissionMode, type AgyPermissionMode, type CockpitPermissionMode } from './permission.js';
+import { coerceStoredPermissionMode, defaultPermissionModeForEngine, normalizePermissionMode, type AgyPermissionMode, type CockpitPermissionMode, type UnifiedCockpitPermissionMode } from './permission.js';
 import { adaptEffortForModel, classifyRuntimeAlert, codexConfigFingerprint, codexConfigWatchFiles, isSessionModelEngine, normalizeRequestedEffort, normalizeRequestedModel, validateSessionEffort, validateSessionModel, type LocalModelCatalog, type SessionModelEngine, type SessionModelOption } from './session-model.js';
 import type { EngineAccountRegistry } from './engine-account-registry.js';
 import type { AccountPoolSelector } from './account-pool.js';
@@ -749,13 +749,7 @@ export class LocalStageExecutor implements StageExecutor {
 
   /** 确保 <dataDir>/local-bin/yanshi-collab 可执行脚本就绪，供开启协作的父会话调用 */
   private ensureCollabBinDir(): string {
-    const binDir = join(this.options.dataDir, 'local-bin');
-    mkdirSync(binDir, { recursive: true, mode: 0o700 });
-    const target = join(binDir, 'yanshi-collab');
-    const source = fileURLToPath(new URL('../../scripts/cockpit/yanshi-collab.cjs', import.meta.url));
-    copyFileSync(source, target);
-    chmodSync(target, 0o755);
-    return binDir;
+    return ensureCollabBinDir(this.options.dataDir);
   }
 
   /** 采集指定工作区当前的 Git tree 快照（非 Git 目录返回 undefined） */
@@ -2162,7 +2156,10 @@ export class LocalStageExecutor implements StageExecutor {
     inbox.markTakenOver('admin');
     const settingsSource = retryingSwitch || restarting ? priorRestart : previous;
     const sameEngineSettings = settingsSource?.engine === agent.engine;
-    const rawPermissionMode = settingsSource?.permissionMode ?? previous?.permissionMode ?? workItem.permissionMode ?? agent.permissionMode ?? defaultPermissionModeForEngine(agent.engine);
+    // 协作子会话的权限跟随主会话同步后的 workItem.permissionMode，避免休眠/续接时被旧 attempt 的降级记录覆盖
+    const rawPermissionMode = workItem.parentWorkItemId
+      ? (workItem.permissionMode ?? settingsSource?.permissionMode ?? previous?.permissionMode ?? agent.permissionMode ?? defaultPermissionModeForEngine(agent.engine))
+      : (settingsSource?.permissionMode ?? previous?.permissionMode ?? workItem.permissionMode ?? agent.permissionMode ?? defaultPermissionModeForEngine(agent.engine));
     // 交接沿用当前权限档位（5A），按目标引擎归一；模型与推理强度用目标 Agent 自己的（接回原会话或重试失败尝试时沿用上次选择）
     const permissionMode = settingsSource?.permissionMode && sameEngineSettings && (!switching || retryingSwitch)
       ? coerceStoredPermissionMode(rawPermissionMode)
@@ -6462,12 +6459,47 @@ export class LocalStageExecutor implements StageExecutor {
     if (normalized === 'bypassPermissions') {
       const responder = record.engine === 'agy' ? agyApprovalLine : record.engine === 'codex' ? codexApprovalLine : undefined;
       const inbox = this.inbox(stage);
-      for (const pending of inbox.approvals().filter(item => item.status === 'pending')) {
+      let clearedAny = false;
+      for (const pending of inbox.approvals().filter(item => item.status === 'pending' && questionsOf(item).length === 0)) {
         inbox.answer(pending.id, true, actor, '', responder);
+        clearedAny = true;
+      }
+      if (clearedAny && record.isDelegationChild) {
+        this.delegationHooks?.onChildApprovalChanged(stage.id, inbox.approvals().some(a => a.status === 'pending'));
       }
     }
     this.notifySessionChange(stage.id);
     return { from, ...(seq !== undefined ? { seq } : {}) };
+  }
+  /** 将协作子会话的运行时与磁盘记录权限模式同步为主会话当前权限（兼容运行中、初始化中与已休眠子会话）。 */
+  async syncChildPermissionMode(stage: StageTask, mode: UnifiedCockpitPermissionMode, actor: string): Promise<void> {
+    const effective = this.effectiveAttempt(stage);
+    const record = effective?.record;
+    if (!effective || !record) return;
+    const normalized = normalizePermissionMode(record.engine, mode);
+    const live = await this.liveState(stage);
+    if (live.available && record.sessionId) {
+      await this.setPermissionMode(stage, normalized, actor);
+      return;
+    }
+    const from = coerceStoredPermissionMode(record.permissionMode ?? defaultPermissionModeForEngine(record.engine));
+    if (from !== normalized) {
+      writeJson(join(effective.dir, 'local.json'), { ...record, permissionMode: normalized });
+      this.sessionCache.delete(stage.id);
+    }
+    if (live.available && normalized === 'bypassPermissions') {
+      const responder = record.engine === 'agy' ? agyApprovalLine : record.engine === 'codex' ? codexApprovalLine : undefined;
+      const inbox = this.inbox(stage);
+      let clearedAny = false;
+      for (const pending of inbox.approvals().filter(item => item.status === 'pending' && questionsOf(item).length === 0)) {
+        inbox.answer(pending.id, true, actor, '', responder);
+        clearedAny = true;
+      }
+      if (clearedAny && record.isDelegationChild) {
+        this.delegationHooks?.onChildApprovalChanged(stage.id, inbox.approvals().some(a => a.status === 'pending'));
+      }
+    }
+    if (from !== normalized) this.notifySessionChange(stage.id);
   }
   async setModel(stage: StageTask, model: string, actor: string, effortOverride?: string): Promise<{ from: string; to: string; seq?: number; appliesNextTurn?: boolean; effortFrom?: string; effortTo?: string }> {
     const effective = this.effectiveAttempt(stage);
@@ -7650,4 +7682,35 @@ export class LocalStageExecutor implements StageExecutor {
     }
     return cleaned;
   }
+}
+
+/**
+ * 原子准备 `<dataDir>/local-bin/yanshi-collab` 与同级 `package.json`（`{"type":"commonjs"}`）：
+ * - 避免 `dataDir` 位于 `"type": "module"` 仓库树下时无扩展名脚本被 Node 误判为 ESM 导致 `require is not defined`；
+ * - 使用临时文件 + `renameSync` 原子替换，避免并发启动时读到半写文件。
+ */
+export function ensureCollabBinDir(dataDir: string): string {
+  const binDir = join(dataDir, 'local-bin');
+  mkdirSync(binDir, { recursive: true, mode: 0o700 });
+  const suffix = `.tmp-${process.pid}-${randomUUID().slice(0, 8)}`;
+
+  const pkgTarget = join(binDir, 'package.json');
+  const pkgContent = '{"type":"commonjs"}\n';
+  let needPkg = true;
+  try {
+    if (readFileSync(pkgTarget, 'utf8') === pkgContent) needPkg = false;
+  } catch { /* missing */ }
+  if (needPkg) {
+    const pkgTmp = join(binDir, `package.json${suffix}`);
+    writeFileSync(pkgTmp, pkgContent, { mode: 0o644 });
+    renameSync(pkgTmp, pkgTarget);
+  }
+
+  const target = join(binDir, 'yanshi-collab');
+  const source = fileURLToPath(new URL('../../scripts/cockpit/yanshi-collab.cjs', import.meta.url));
+  const scriptTmp = join(binDir, `yanshi-collab${suffix}`);
+  copyFileSync(source, scriptTmp);
+  chmodSync(scriptTmp, 0o755);
+  renameSync(scriptTmp, target);
+  return binDir;
 }

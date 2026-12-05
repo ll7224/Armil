@@ -1139,12 +1139,12 @@ export function createTaskCenterHandler(deps: TaskCenterApiDeps): RequestListene
         sess.pendingSwitch, sess.changes, sess.resume, sess.restart,
         sess.workspace?.mode, sess.workspace?.state, sess.workspace?.branch, sess.workspace?.userBranch,
         sess.workspace?.pinned, sess.workspace?.appliedAt, sess.workspace?.hookError,
-        sess.collaboration ?? null,
       ]);
-      /** 轮次以外、每次推送都整份带上的小字段（输入队列、审批、用量、模型/推理强度、目标状态等）的序列化，用来判断有没有变化 */
+      /** 轮次以外、每次推送都整份带上的小字段（输入队列、审批、用量、模型/推理强度、协作状态、目标状态等）的序列化，用来判断有没有变化 */
       const sideFingerprint = (sess: ReturnType<typeof sessionForWorkItem>) => JSON.stringify([
         sess.state, sess.rounds.length, sess.pendingInputs, sess.approvals,
         sess.model ?? null, sess.effort ?? null,
+        sess.collaboration ?? null,
         sess.contextUsage, sess.goal ?? null, sess.systemEvents, sess.lastActivityAt, sess.waitingSince,
       ]);
 
@@ -1204,6 +1204,7 @@ export function createTaskCenterHandler(deps: TaskCenterApiDeps): RequestListene
             approvals: fastFull.approvals,
             ...(fastFull.model ? { model: fastFull.model } : {}),
             ...(fastFull.effort ? { effort: fastFull.effort } : {}),
+            ...(fastFull.collaboration !== undefined ? { collaboration: fastFull.collaboration } : { collaboration: null }),
             ...(fastFull.contextUsage ? { contextUsage: fastFull.contextUsage } : {}),
             goal: fastFull.goal ?? null,
             ...(fastFull.systemEvents ? { systemEvents: fastFull.systemEvents } : {}),
@@ -2701,6 +2702,9 @@ export function createTaskCenterHandler(deps: TaskCenterApiDeps): RequestListene
         if (!deps.cockpit.executor.setPermissionMode) throw new HttpError(409, '当前本机执行器不支持权限模式切换');
         const change = await deps.cockpit.executor.setPermissionMode(stage, mode, ADMIN_ACTOR);
         if (change.from !== mode) store.recordPermissionModeChange(stage, change.from, mode, change.seq, ADMIN_ACTOR);
+        if (!item.parentWorkItemId && delegationCoordinator) {
+          await delegationCoordinator.syncChildPermissionsFromParent(item.id, coerceStoredPermissionMode(mode));
+        }
       } catch (error) { throw new HttpError(409, (error as Error).message); }
       return send(res, 202, { permissionMode: mode });
     }
@@ -2954,18 +2958,8 @@ export function createTaskCenterHandler(deps: TaskCenterApiDeps): RequestListene
       if (!sub && method === 'PATCH') {
         const parsed = StageCollaborationPatchSchema.safeParse(await readJson(req));
         if (!parsed.success) throw new HttpError(400, parsed.error.issues[0]?.message ?? '协作配置无效');
-        const current = normalizeCollaborationPolicy(item.collaboration);
-        const nextPolicy = normalizeCollaborationPolicy({
-          ...current,
-          ...(parsed.data.enabled !== undefined ? { enabled: parsed.data.enabled } : {}),
-          ...(parsed.data.strategy !== undefined ? { strategy: parsed.data.strategy } : {}),
-          ...(parsed.data.reviewers !== undefined ? { reviewers: parsed.data.reviewers ?? undefined } : {}),
-          ...(parsed.data.allowedAgentIds !== undefined ? { allowedAgentIds: parsed.data.allowedAgentIds ?? undefined } : {}),
-          ...(parsed.data.maxDelegationsPerChain !== undefined ? { maxDelegationsPerChain: parsed.data.maxDelegationsPerChain } : {}),
-          ...(parsed.data.maxParallelReadonly !== undefined ? { maxParallelReadonly: parsed.data.maxParallelReadonly } : {}),
-          ...(parsed.data.longRunRemindMinutes !== undefined ? { longRunRemindMinutes: parsed.data.longRunRemindMinutes } : {}),
-        });
-        store.updateWorkItemCollaboration(item.id, nextPolicy);
+        // 在 body 解析完成后于 SQLite 事务内重新读取并原子合并增量字段，避免并发 PATCH 互相覆盖
+        const { previous: current, policy: nextPolicy } = store.patchWorkItemCollaboration(item.id, parsed.data);
         if (nextPolicy.enabled && !current.enabled) {
           const liveEnv = deps.cockpit.executor.hasLiveCollaborationEnv(stage);
           if (liveEnv.live && !liveEnv.hasEnv) {

@@ -18,6 +18,8 @@ import type { AgentEngine, ModelRoute } from './config.js';
 import type { CockpitPermissionMode, UnifiedCockpitPermissionMode } from './permission.js';
 import {
   normalizeCollaborationPolicy,
+  type CollaborationReviewerSpec,
+  type CollaborationStrategy,
   type DelegationChainState,
   type DelegationMode,
   type DelegationRecord,
@@ -678,7 +680,7 @@ export type NewEscalation = Pick<Escalation, 'projectId' | 'workItemId' | 'stage
 export type TaskEvent =
   | { seq: number; type: 'coordination.updated'; createdAt: string; payload: { conversationId: string } }
   | { seq: number; type: 'work_item.created'; createdAt: string; payload: { workItem: WorkItem; stages: StageTask[] } }
-  | { seq: number; type: 'work_item.updated'; createdAt: string; payload: { workItem: WorkItem } }
+  | { seq: number; type: 'work_item.updated'; createdAt: string; payload: { workItem: WorkItem; collaborationOnly?: boolean } }
   | { seq: number; type: 'stage_task.updated'; createdAt: string; payload: { stageTask: StageTask; route?: { provider: string; model: string; engine: string; connectionId?: string } } }
   | { seq: number; type: 'escalation.updated'; createdAt: string; payload: { escalation: Escalation } }
   | { seq: number; type: 'gate.updated'; createdAt: string; payload: { gate: GateApproval } }
@@ -1723,7 +1725,14 @@ export class TaskStore {
       input.skills?.length ? JSON.stringify(input.skills) : null,
       input.workspaceMode ?? null, input.workspaceBaseRef ?? null, input.worktreePinned ? 1 : 0,
       input.accountId ?? null, input.accountPinned ? 1 : 0, input.goalMode ? JSON.stringify(input.goalMode) : null,
-      input.collaboration ? JSON.stringify(normalizeCollaborationPolicy(input.collaboration)) : null,
+      input.collaboration
+        ? JSON.stringify(normalizeCollaborationPolicy({
+          ...input.collaboration,
+          ...(input.collaboration.enabled && input.collaboration.strategy && input.collaboration.strategy !== 'auto' && !input.collaboration.strategyActivatedAt
+            ? { strategyActivatedAt: at }
+            : {}),
+        }))
+        : null,
       input.parentWorkItemId ?? null, at, at);
     this.insertStages(id, 0, stages, at);
     this.appendEvent('work_item.created', { workItem: this.getWorkItem(id)!, stages: this.listStageTasks(id) }, at);
@@ -4674,6 +4683,64 @@ export class TaskStore {
 
   // ===== 驾驶舱三引擎自主协作与子会话委派存储（CD-01） =====
 
+  /** 在 SQLite 事务内原子读取最新协作配置并应用增量 PATCH，避免多标签/并发请求互相覆盖无关字段 */
+  patchWorkItemCollaboration(
+    workItemId: string,
+    patch: {
+      enabled?: boolean;
+      strategy?: CollaborationStrategy;
+      reviewers?: CollaborationReviewerSpec[] | null;
+      allowedAgentIds?: string[] | null;
+      maxDelegationsPerChain?: number;
+      maxParallelReadonly?: number;
+      longRunRemindMinutes?: number;
+    },
+  ): { previous: SessionCollaborationPolicy; policy: SessionCollaborationPolicy; updated: WorkItem } {
+    const at = new Date(this.now()).toISOString();
+    let previous!: SessionCollaborationPolicy;
+    let normalized!: SessionCollaborationPolicy;
+    let updated!: WorkItem;
+    this.transaction(() => {
+      const item = this.getWorkItem(workItemId);
+      if (!item) throw new WorkItemControlError(404, '会话不存在');
+      if (item.template !== 'session' || item.parentWorkItemId) {
+        throw new WorkItemControlError(409, '仅本机驾驶舱主会话支持配置协作策略');
+      }
+      previous = normalizeCollaborationPolicy(item.collaboration);
+      const nextEnabled = patch.enabled !== undefined ? patch.enabled : previous.enabled;
+      const nextStrategy = patch.strategy !== undefined ? patch.strategy : previous.strategy;
+      const strategySwitchedOn = nextEnabled && nextStrategy !== 'auto'
+        && (!previous.enabled || previous.strategy !== nextStrategy || !previous.strategyActivatedAt);
+      const nextStrategyActivatedAt = !nextEnabled || nextStrategy === 'auto'
+        ? undefined
+        : strategySwitchedOn
+          ? at
+          : previous.strategyActivatedAt;
+      normalized = normalizeCollaborationPolicy({
+        ...previous,
+        ...(patch.enabled !== undefined ? { enabled: patch.enabled } : {}),
+        ...(patch.strategy !== undefined ? { strategy: patch.strategy } : {}),
+        ...(patch.reviewers !== undefined ? { reviewers: patch.reviewers ?? undefined } : {}),
+        ...(patch.allowedAgentIds !== undefined ? { allowedAgentIds: patch.allowedAgentIds ?? undefined } : {}),
+        ...(patch.maxDelegationsPerChain !== undefined ? { maxDelegationsPerChain: patch.maxDelegationsPerChain } : {}),
+        ...(patch.maxParallelReadonly !== undefined ? { maxParallelReadonly: patch.maxParallelReadonly } : {}),
+        ...(patch.longRunRemindMinutes !== undefined ? { longRunRemindMinutes: patch.longRunRemindMinutes } : {}),
+        strategyActivatedAt: nextStrategyActivatedAt,
+      });
+      this.db.prepare('UPDATE work_items SET collaboration_json = ? WHERE id = ?')
+        .run(JSON.stringify(normalized), workItemId);
+      const latestChain = this.db.prepare('SELECT chain_id, used_count, max_limit FROM session_collaboration_chains WHERE parent_work_item_id = ? ORDER BY created_at DESC LIMIT 1')
+        .get(workItemId) as { chain_id: string; used_count: number; max_limit: number } | undefined;
+      if (latestChain && latestChain.max_limit !== normalized.maxDelegationsPerChain) {
+        this.db.prepare('UPDATE session_collaboration_chains SET max_limit = ?, updated_at = ? WHERE chain_id = ?')
+          .run(Math.max(latestChain.used_count, normalized.maxDelegationsPerChain), at, latestChain.chain_id);
+      }
+      updated = this.getWorkItem(workItemId)!;
+      this.appendEvent('work_item.updated', { workItem: updated, collaborationOnly: true }, at);
+    });
+    return { previous, policy: normalized, updated };
+  }
+
   updateWorkItemCollaboration(workItemId: string, policy: SessionCollaborationPolicy): WorkItem {
     const at = new Date(this.now()).toISOString();
     const normalized = normalizeCollaborationPolicy(policy);
@@ -4684,8 +4751,9 @@ export class TaskStore {
       if (item.template !== 'session' || item.parentWorkItemId) {
         throw new WorkItemControlError(409, '仅本机驾驶舱主会话支持配置协作策略');
       }
-      this.db.prepare('UPDATE work_items SET collaboration_json = ?, updated_at = ? WHERE id = ?')
-        .run(JSON.stringify(normalized), at, workItemId);
+      // 仅更新协作策略 JSON，不扰动 work_items.updated_at，避免会话列表跳序与 SSE 退化为全量快照
+      this.db.prepare('UPDATE work_items SET collaboration_json = ? WHERE id = ?')
+        .run(JSON.stringify(normalized), workItemId);
       // 同步调整活跃链上限（允许调高或调低，但不低于当前已用次数）
       const latestChain = this.db.prepare('SELECT chain_id, used_count, max_limit FROM session_collaboration_chains WHERE parent_work_item_id = ? ORDER BY created_at DESC LIMIT 1')
         .get(workItemId) as { chain_id: string; used_count: number; max_limit: number } | undefined;
@@ -4694,7 +4762,7 @@ export class TaskStore {
           .run(Math.max(latestChain.used_count, normalized.maxDelegationsPerChain), at, latestChain.chain_id);
       }
       updated = this.getWorkItem(workItemId)!;
-      this.appendEvent('work_item.updated', { workItem: updated }, at);
+      this.appendEvent('work_item.updated', { workItem: updated, collaborationOnly: true }, at);
     });
     return updated;
   }
@@ -5312,6 +5380,51 @@ export class TaskStore {
       }
     });
     return updated;
+  }
+
+  /**
+   * 当主会话切换权限模式时，同步更新该主会话下所有未取消协作子任务的生效权限档位与子工作项权限。
+   * 返回所有需要做运行时同步的未取消子任务列表。
+   */
+  syncChildDelegationsPermissionMode(
+    parentWorkItemId: string,
+    permissionMode: UnifiedCockpitPermissionMode,
+  ): DelegationRecord[] {
+    const at = new Date(this.now()).toISOString();
+    let targets: DelegationRecord[] = [];
+    this.transaction(() => {
+      const rows = this.db.prepare(`
+        SELECT * FROM session_delegations
+        WHERE parent_work_item_id = ? AND status != 'cancelled'
+        ORDER BY created_at ASC, chain_seq ASC
+      `).all(parentWorkItemId) as Row[];
+      if (rows.length === 0) return;
+      const changedDelegationIds: string[] = [];
+      const childWorkItemIds: string[] = [];
+      for (const row of rows) {
+        childWorkItemIds.push(row.child_work_item_id as string);
+        if (row.effective_permission_mode !== permissionMode) {
+          changedDelegationIds.push(row.id as string);
+        }
+      }
+      if (changedDelegationIds.length > 0) {
+        const dPlaceholders = changedDelegationIds.map(() => '?').join(', ');
+        this.db.prepare(`UPDATE session_delegations SET effective_permission_mode = ? WHERE id IN (${dPlaceholders})`)
+          .run(permissionMode, ...changedDelegationIds);
+      }
+      const uniqueChildIds = [...new Set(childWorkItemIds)];
+      if (uniqueChildIds.length > 0) {
+        const wPlaceholders = uniqueChildIds.map(() => '?').join(', ');
+        this.db.prepare(`UPDATE work_items SET permission_mode = ?, updated_at = ? WHERE id IN (${wPlaceholders}) AND (permission_mode IS NULL OR permission_mode != ?)`)
+          .run(permissionMode, at, ...uniqueChildIds, permissionMode);
+      }
+      targets = rows.map(row => this.getDelegation(row.id as string)!);
+      if (changedDelegationIds.length > 0) {
+        const parent = this.getWorkItem(parentWorkItemId);
+        if (parent) this.appendEvent('work_item.updated', { workItem: parent }, at);
+      }
+    });
+    return targets;
   }
 
   /**
