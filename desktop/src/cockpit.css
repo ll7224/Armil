@@ -2738,9 +2738,9 @@ button.session-switch-row[aria-checked="true"] { background: var(--handoff-soft)
   max-width: calc(100vw - 24px);
   max-height: calc(100dvh - 24px);
   overflow-y: auto;
-  padding: var(--space-2);
+  padding: 6px;
   border: 1px solid var(--grid-strong);
-  border-radius: 20px;
+  border-radius: 14px;
   background: var(--composer-add-popover-bg);
   color: var(--text-primary);
   box-shadow: var(--popover-shadow);
@@ -2752,26 +2752,27 @@ button.session-switch-row[aria-checked="true"] { background: var(--handoff-soft)
 }
 .composer-add-popover[hidden] { display: none; }
 .composer-add-section {
-  padding: 6px 12px;
-  font-size: 12px;
+  padding: 3px 10px 4px;
+  font-size: 11px;
   font-weight: 500;
+  line-height: 1.3;
   color: var(--text-secondary);
   user-select: none;
 }
 .composer-add-list {
   display: flex;
   flex-direction: column;
-  gap: 2px;
+  gap: 1px;
 }
 .composer-add-item {
   display: flex;
   align-items: center;
-  gap: 10px;
+  gap: 7px;
   width: 100%;
-  min-height: 40px;
-  padding: 8px 12px;
+  min-height: 30px;
+  padding: 5px 10px;
   border: 0;
-  border-radius: var(--radius-md);
+  border-radius: var(--radius-sm);
   background: transparent;
   color: var(--text-primary);
   text-align: left;
@@ -2799,8 +2800,8 @@ button.session-switch-row[aria-checked="true"] { background: var(--handoff-soft)
   flex: none;
   display: inline-grid;
   place-items: center;
-  width: 24px;
-  height: 24px;
+  width: 16px;
+  height: 16px;
   color: var(--text-secondary);
 }
 .composer-add-item:hover:not(:disabled) .composer-add-item-icon {
@@ -2814,35 +2815,32 @@ button.session-switch-row[aria-checked="true"] { background: var(--handoff-soft)
   min-width: 0;
   display: flex;
   align-items: baseline;
-  gap: 10px;
+  gap: 6px;
 }
 .composer-add-item-title {
   flex: none;
-  font-size: 14px;
+  font-size: 12.5px;
   font-weight: 500;
+  line-height: 1.35;
   color: var(--text-primary);
   white-space: nowrap;
 }
 .composer-add-item-desc {
   flex: 1 1 auto;
   min-width: 0;
-  font-size: 13px;
+  font-size: 11.5px;
   font-weight: 400;
+  line-height: 1.35;
   color: var(--text-secondary);
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
 }
-.composer-add-item-tail {
-  flex: none;
-  font-size: 12px;
-  color: var(--text-secondary);
-  white-space: nowrap;
-}
 .composer-add-item-status {
   flex: none;
-  font-size: 12px;
+  font-size: 11.5px;
   font-weight: 500;
+  line-height: 1.35;
   color: var(--accent);
   white-space: nowrap;
 }
