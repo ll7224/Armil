@@ -1,5 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
 import { JSDOM } from 'jsdom';
 import { composerButton, handoffDividerText, switchMenu } from '../desktop/src/session-switch.ts';
 
@@ -77,7 +78,30 @@ test('cockpit composer: handoff entry, menu, strip, Esc, round button states and
   type('再看一下'); assert.equal(primary().dataset.mode, 'send'); assert.equal(primary().getAttribute('aria-label'), '发送');
   type('');
 
+  const style = document.createElement('style');
+  style.textContent = readFileSync(new URL('../desktop/src/cockpit.css', import.meta.url), 'utf8');
+  document.head.append(style);
+  // JSDOM 没有布局引擎：模拟窄窗下的实际可用区域，并使用产品样式检查裁剪祖先。
+  const popup = $('.session-switch-menu');
+  let paneRight = 380;
+  $('.session-chat-pane').getBoundingClientRect = () => ({ right: paneRight, top: 196 });
+  $('[data-session-head]').getBoundingClientRect = () => ({ bottom: 252 });
+  popup.getBoundingClientRect = () => ({ left: 64, bottom: 380 });
   $('[data-session-switch] summary').click();
+  await until(() => popup.style.maxHeight !== '');
+  assert.equal($('[data-session-switch] details').open, true);
+  assert.ok(parseFloat(popup.style.maxHeight) > 0 && parseFloat(popup.style.maxHeight) <= 380 - 252);
+  assert.ok(parseFloat(popup.style.maxWidth) <= paneRight - 64);
+  assert.equal(dom.window.getComputedStyle(popup).overflowY, 'auto');
+  paneRight = 340;
+  window.dispatchEvent(new dom.window.Event('resize'));
+  assert.ok(parseFloat(popup.style.maxWidth) > 0 && parseFloat(popup.style.maxWidth) <= paneRight - 64);
+  for (const ancestor of [$('[data-session-switch] details'), $('[data-session-switch]')]) {
+    const css = dom.window.getComputedStyle(ancestor);
+    assert.ok([css.overflow, css.overflowX, css.overflowY].every(value => !value || value === 'visible'),
+      'the opened handoff menu must be able to extend outside the composer chip');
+  }
+  style.remove();
   assert.match($('.session-switch-menu').textContent, /把这段对话交给…/);
   assert.match($('.session-switch-row.is-current').textContent, /正在做 · 第 1 轮/);
   assert.match($('[data-session-switch-agent="codex"]').textContent, /上次没参与/);
