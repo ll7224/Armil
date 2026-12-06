@@ -1001,19 +1001,20 @@ summary.session-flow-row:hover .session-flow-chev { color: var(--ink-2); opacity
 .session-origin-missing { color: var(--ink-3); font-size: 12px; }
 /* 本会话交接：输入框左侧入口「(头像) Claude 在做 │ ⇄ 交接」与菜单 */
 .session-switch-slot { display: inline-flex; align-items: center; min-width: 0; margin-left: 2px; }
-.session-switch { position: relative; display: inline-flex; }
-.session-switch-chip { display: inline-flex; align-items: center; gap: 6px; height: 28px; padding: 0 8px 0 6px; border-radius: 999px; color: var(--ink-2); font-size: 12px; white-space: nowrap; list-style: none; cursor: pointer; transition: background-color 140ms var(--ease), color 140ms var(--ease); }
+.session-switch { position: relative; display: inline-flex; min-width: 0; }
+.session-switch-chip { display: inline-flex; max-width: 100%; align-items: center; gap: 6px; height: 28px; padding: 0 8px 0 6px; border-radius: 999px; color: var(--ink-2); font-size: 12px; white-space: nowrap; list-style: none; cursor: pointer; transition: background-color 140ms var(--ease), color 140ms var(--ease); }
 .session-switch-chip::-webkit-details-marker { display: none; }
 .session-switch > .session-switch-chip:hover, .session-switch[open] > .session-switch-chip { background: var(--sunk); color: var(--ink); }
 .session-switch > .session-switch-chip:focus-visible { outline: 2px solid var(--run); outline-offset: 1px; }
 .session-switch-chip.is-static { cursor: default; }
 .session-switch-avatar { display: inline-grid; place-items: center; width: 18px; height: 18px; flex: none; }
 .session-switch-avatar svg { width: 16px; height: 16px; }
-.session-switch-who { font-weight: 600; color: var(--ink); }
+/* 只截断名称，让上方的交接菜单保持可见、可点击。 */
+.session-switch-who { overflow: hidden; text-overflow: ellipsis; font-weight: 600; color: var(--ink); }
 .session-switch-sep { width: 1px; height: 14px; background: var(--grid-strong); }
 .session-switch-arrow { color: var(--ink-3); }
 .session-switch-action { color: var(--handoff); font-weight: 600; }
-.session-switch-menu { position: absolute; z-index: 6; left: 0; bottom: calc(100% + 10px); width: 320px; max-width: calc(100vw - 48px); padding: 8px; border-radius: 14px; background: var(--composer); box-shadow: 0 12px 36px var(--scrim); }
+.session-switch-menu { position: absolute; z-index: 6; left: 0; bottom: calc(100% + 10px); width: 320px; max-width: calc(100vw - 48px); overflow-y: auto; overscroll-behavior: contain; padding: 8px; border-radius: 14px; background: var(--composer); box-shadow: 0 12px 36px var(--scrim); }
 .session-switch-title, .session-switch-subtitle { padding: 6px 8px 4px; color: var(--ink-3); font-size: 12px; font-weight: 600; }
 .session-switch-row { display: grid; grid-template-columns: 18px 1fr; align-items: center; column-gap: 9px; width: 100%; padding: 7px 8px; border: 0; border-radius: 9px; background: transparent; color: var(--ink); font-size: 13px; text-align: left; }
 .session-switch-row small { grid-column: 2; color: var(--ink-3); font-size: 12px; }
@@ -4232,7 +4233,6 @@ button.session-switch-row[aria-checked="true"] { background: var(--handoff-soft)
 .session-ov-foot-btn.is-accent:hover:not(:disabled) { background: var(--accent-soft); }
 .session-ov-foot-btn:disabled { opacity: 0.45; cursor: not-allowed; }
 
-.session-switch-slot { min-width: 0; flex: 0 1 auto; overflow: hidden; }
 .session-collab-slot,
 .cockpit-collab-new-wrap { min-width: 0; flex: 0 1 auto; max-width: 100%; display: inline-flex; align-items: center; }
 

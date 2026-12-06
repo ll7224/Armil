@@ -6390,6 +6390,18 @@ export class CockpitApp {
     return `<span class="session-switch-avatar ${agentEngineClass(engine)}" aria-hidden="true">${agentEngineIcon(engine)}</span>`;
   }
 
+  /** 交接菜单向上展开；窄窗的导航在对话上方，可用高度比窗口高度小。 */
+  private fitSwitchMenu(details: HTMLDetailsElement): void {
+    const pane = details.closest('.session-chat-pane');
+    const menu = details.querySelector<HTMLElement>('.session-switch-menu');
+    if (!pane || !menu) return;
+    const bounds = pane.getBoundingClientRect();
+    const rect = menu.getBoundingClientRect();
+    const top = pane.querySelector('[data-session-head]')?.getBoundingClientRect().bottom ?? bounds.top;
+    menu.style.maxHeight = `${Math.max(0, rect.bottom - top - 4)}px`;
+    menu.style.maxWidth = `${Math.max(0, bounds.right - rect.left - 8)}px`;
+  }
+
   /** 会话当前能不能交接（本会话交接与另开会话共用；已休眠且可续接的会话同样支持直接交接） */
   private switchAvailable(item: CockpitItem): boolean {
     const session = item.session;
@@ -8667,6 +8679,10 @@ export class CockpitApp {
     }, { signal });
     this.root.addEventListener('toggle', event => {
       const details = event.target as HTMLDetailsElement;
+      if (details.matches?.('details.session-switch')) {
+        if (details.open) this.fitSwitchMenu(details);
+        return;
+      }
       if (details.matches?.('[data-ended-drawer]')) { this.endedOpen = details.open; return; }
       if (details.matches?.('details[data-dlg-conclusion]')) {
         const dlgId = details.dataset.dlgConclusion!;
@@ -9969,6 +9985,8 @@ export class CockpitApp {
       if (this.projectMenu) this.closeProjectMenu();
       if (this.modelEffortPopover) this.positionModelEffortPopover(this.modelEffortPopover);
       if (this.composerAddPopover) this.positionComposerAddPopover(this.composerAddPopover);
+      const switchMenu = this.root.querySelector<HTMLDetailsElement>('details.session-switch[open]');
+      if (switchMenu) this.fitSwitchMenu(switchMenu);
     }, { signal });
     // 附件：粘贴截图 / 文件、拖进输入框、选择文件。粘贴纯文字时走纯文本插入并自动高亮匹配的 Skill。
     this.root.addEventListener('paste', event => {
