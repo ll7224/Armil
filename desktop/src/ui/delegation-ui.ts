@@ -231,7 +231,7 @@ function strategyDiagramSvg(strategy: CollaborationStrategy): string {
 
 function statusToneClass(d: Pick<DelegationRecord, 'status' | 'readonlyBreachFiles'>): string {
   if (d.readonlyBreachFiles && d.readonlyBreachFiles.length > 0) return 'is-needs-me';
-  if (d.status === 'waiting_approval' || d.status === 'rate_limited') return 'is-needs-me';
+  if (d.status === 'waiting_approval' || d.status === 'rate_limited' || d.status === 'stop_unconfirmed') return 'is-needs-me';
   if (d.status === 'running' || d.status === 'queued') return 'is-running';
   if (d.status === 'failed') return 'is-failed';
   return 'is-ended';
@@ -388,8 +388,8 @@ export function buildDelegationWorkbenchParts(opts: DelegationWorkbenchRenderOpt
 
   const errorBannerHtml = tab.error
     ? `<div class="wb-dlg-alert is-failed" role="alert">${esc(tab.error)}</div>`
-    : del?.error && (status === 'failed' || status === 'rate_limited')
-      ? `<div class="wb-dlg-alert ${status === 'rate_limited' ? 'is-needs-me' : 'is-failed'}" role="alert">
+    : del?.error && (status === 'failed' || status === 'rate_limited' || status === 'stop_unconfirmed')
+      ? `<div class="wb-dlg-alert ${status === 'rate_limited' || status === 'stop_unconfirmed' ? 'is-needs-me' : 'is-failed'}" role="alert">
           <div class="wb-dlg-alert-text">${esc(del.error)}</div>
           ${canReassign && otherAgents.length > 0 ? `<div class="wb-dlg-reassign-row">
             <label class="wb-dlg-reassign-label">一键改派：</label>
@@ -679,7 +679,7 @@ export function sessionCollabHeaderPillHtml(opts: {
   const needsMe = Boolean(
     collab.pendingApprovals?.length
     || collab.blockedReason
-    || delegations.some(d => d.status === 'waiting_approval' || d.status === 'rate_limited' || Boolean(d.readonlyBreachFiles?.length)),
+    || delegations.some(d => d.status === 'waiting_approval' || d.status === 'rate_limited' || d.status === 'stop_unconfirmed' || Boolean(d.readonlyBreachFiles?.length)),
   );
   const used = collab.activeChainUsed;
   const limit = collab.activeChainLimit;
@@ -768,7 +768,7 @@ export function sessionOverviewAnchorHtml(opts: SessionOverviewAnchorOptions): s
   const needsMe = !isChildSession && Boolean(
     collab?.pendingApprovals?.length
     || collab?.blockedReason
-    || delegations.some(d => d.status === 'waiting_approval' || d.status === 'rate_limited' || Boolean(d.readonlyBreachFiles?.length)),
+    || delegations.some(d => d.status === 'waiting_approval' || d.status === 'rate_limited' || d.status === 'stop_unconfirmed' || Boolean(d.readonlyBreachFiles?.length)),
   );
   const used = collab?.activeChainUsed ?? 0;
   const limit = collab?.activeChainLimit ?? collab?.policy.maxDelegationsPerChain ?? 6;
@@ -843,7 +843,7 @@ export function sessionOverviewAnchorHtml(opts: SessionOverviewAnchorOptions): s
             stHtml = '<span class="session-ov-st is-needs-me"><span class="session-ov-dot is-needs-me"></span>越权</span>';
           } else if (isAct) {
             stHtml = `<span class="session-ov-st is-running n"><span class="session-ov-dot is-running"></span><span data-dlg-elapsed="${esc(d.id)}">${esc(elapsed)}</span></span>`;
-          } else if (d.status === 'waiting_approval' || d.status === 'rate_limited') {
+          } else if (d.status === 'waiting_approval' || d.status === 'rate_limited' || d.status === 'stop_unconfirmed') {
             stHtml = `<span class="session-ov-st is-needs-me"><span class="session-ov-dot is-needs-me"></span>${esc(delegationStatusLabel(d.status))}</span>`;
           } else if (d.status === 'failed') {
             stHtml = '<span class="session-ov-st is-failed">失败</span>';
@@ -1072,7 +1072,7 @@ export function delegationFeedCardsHtml(
       statusHtml = `<span class="dlg-verdict is-needs-me"><span class="dlg-verdict-dot" aria-hidden="true"></span>只读越权</span>`;
     } else if (isActive) {
       statusHtml = `<span class="dlg-verdict is-running"><span class="dlg-verdict-dot" aria-hidden="true"></span>${esc(d.status === 'queued' ? '排队中' : '校验中')}</span>`;
-    } else if (d.status === 'waiting_approval' || d.status === 'rate_limited') {
+    } else if (d.status === 'waiting_approval' || d.status === 'rate_limited' || d.status === 'stop_unconfirmed') {
       statusHtml = `<span class="dlg-verdict is-needs-me"><span class="dlg-verdict-dot" aria-hidden="true"></span>${esc(delegationStatusLabel(d.status))}</span>`;
     } else if (d.status === 'failed') {
       statusHtml = `<span class="dlg-verdict is-failed"><span class="dlg-verdict-dot" aria-hidden="true"></span>失败</span>`;
@@ -1099,7 +1099,7 @@ export function delegationFeedCardsHtml(
     }
     if (isActive && d.livePreview) {
       bodyHtml += `<p class="dlg-card-preview">${esc(stripMarkdownForExcerpt(d.livePreview, 150))}</p>`;
-    } else if (d.status === 'failed' || d.status === 'rate_limited') {
+    } else if (d.status === 'failed' || d.status === 'rate_limited' || d.status === 'stop_unconfirmed') {
       if (d.error) bodyHtml += `<p class="dlg-card-error">${esc(singleLineExcerpt(d.error, 180))}</p>`;
     } else if (d.conclusion) {
       const expanded = Boolean(opts.expandedConclusionIds?.has(d.id));
@@ -1311,7 +1311,7 @@ export function sidebarChildDelegationsHtml(
 ): string {
   if (!collab || !collab.delegations.length) return '';
   const active = collab.delegations.filter(d => isActiveDelegationStatus(d.status));
-  const needsMe = collab.delegations.filter(d => d.status === 'waiting_approval' || d.status === 'rate_limited' || Boolean(d.readonlyBreachFiles?.length));
+  const needsMe = collab.delegations.filter(d => d.status === 'waiting_approval' || d.status === 'rate_limited' || d.status === 'stop_unconfirmed' || Boolean(d.readonlyBreachFiles?.length));
   const summaryAgent = active[0] ?? needsMe[0] ?? collab.delegations.at(-1)!;
   const info = agentDisplay(agents, summaryAgent.targetAgentId, summaryAgent.targetEngine);
   const badgeText = needsMe.length > 0

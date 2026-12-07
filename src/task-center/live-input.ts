@@ -244,6 +244,8 @@ export interface InboxEntry {
   commandName?: string;
   /** 结构化提问的回答（公开摘要：isSecret 的问题已打码），供卡片与回放显示 */
   answers?: ApprovalAnswers;
+  /** 幂等投递去重键（如协作回传批次键）：同键重复写入时返回既有条目序号，不产生重复消息 */
+  deliveryKey?: string;
   /** relay 将该 prompt 写入 CLI stdin 时 stdout 日志已落盘的字节偏移；用于重放时区分更早的后台唤醒输出。agy 的 session/cancel 记的是核心发出时日志的大小 */
   logOffset?: number;
 }
@@ -464,6 +466,26 @@ export class AttemptInbox {
     mkdirSync(this.inbox, { recursive: true, mode: 0o700 });
   }
 
+  /** inbox 目录轻量元数据签名（单次 stat，不扫描目录项） */
+  inboxDirSig(): string {
+    try {
+      const st = statSync(this.inbox);
+      return `${st.mtimeMs}:${st.ctimeMs}`;
+    } catch {
+      return '-';
+    }
+  }
+
+  /** receipts/ack.json 轻量元数据签名（单次 stat，不读文件内容） */
+  ackFileSig(): string {
+    try {
+      const st = statSync(join(this.dir, 'receipts', 'ack.json'));
+      return `${st.size}:${st.mtimeMs}`;
+    } catch {
+      return '-';
+    }
+  }
+
   /** 已写入的条目数（仅读目录项，不读取和反序列化各条 JSON） */
   countEntries(): number {
     let count = 0;
@@ -507,6 +529,15 @@ export class AttemptInbox {
     try { return Boolean((JSON.parse(readFileSync(join(this.dir, 'receipts', 'state.json'), 'utf8')) as { exitedAt?: string }).exitedAt); } catch { return false; }
   }
 
+  /** 按幂等投递键查找既有条目，用于核心重启后防重复写入同一批回传 */
+  findByDeliveryKey(deliveryKey: string): InboxEntry | undefined {
+    if (!deliveryKey) return undefined;
+    for (const entry of this.entries()) {
+      if (entry.deliveryKey === deliveryKey) return entry;
+    }
+    return undefined;
+  }
+
   /**
    * 追加一条输入（一行协议消息）；已关闭时拒绝。
    * @param line 协议消息，或按序号生成协议消息（打断、切换模式要用序号作 request_id）
@@ -514,6 +545,10 @@ export class AttemptInbox {
    * @returns 这条输入的序号
    */
   send(line: string | ((seq: number) => string), meta: Omit<InboxEntry, 'seq' | 'at'> = {}): number {
+    if (meta.deliveryKey) {
+      const existing = this.findByDeliveryKey(meta.deliveryKey);
+      if (existing) return existing.seq;
+    }
     if (this.closed()) throw new Error('这次执行已经结束输入，不能再补充');
     const seq = this.lastSeq() + 1;
     const file = join(this.inbox, `${seq}.json`);

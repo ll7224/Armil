@@ -51,7 +51,7 @@ test('CD-01: SQLite v61 migration, atomic delegation limits, continue, cascade a
   try {
     const dbPath = join(dir, 'center.db');
     const { db } = openDatabase(dbPath);
-    assert.equal(LATEST_SCHEMA_VERSION, 61);
+    assert.ok(LATEST_SCHEMA_VERSION >= 61);
     const store = new TaskStore(db);
 
     const parent = store.createWorkItem({

@@ -25,7 +25,12 @@ export function parseTaskLink(link: string): string | undefined {
     return undefined;
   }
   if (url.protocol !== 'agent-os:' || url.hostname !== 'task') return undefined;
-  const id = decodeURIComponent(url.pathname.replace(/^\/+|\/+$/g, ''));
+  let id: string;
+  try {
+    id = decodeURIComponent(url.pathname.replace(/^\/+|\/+$/g, ''));
+  } catch {
+    return undefined;
+  }
   return WORK_ITEM_ID.test(id) ? id : undefined;
 }
 

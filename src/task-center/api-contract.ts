@@ -1169,6 +1169,7 @@ export const DelegationRecordSchema = z.object({
   afterTree: z.string().optional(),
   changedFilesCount: z.number().int(),
   readonlyBreachFiles: z.array(z.string()).optional(),
+  readonlyVerification: z.enum(['clean', 'breach', 'shared_dirty', 'unverifiable']).optional(),
   conclusion: z.string().optional(),
   error: z.string().optional(),
   consecutiveFailures: z.number().int(),

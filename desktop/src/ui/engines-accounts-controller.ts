@@ -60,7 +60,10 @@ export class EnginesAccountsController {
   private envDraft?: string;
   private testResult?: { ok: boolean; message: string };
   private modal?: EnginesViewModalState;
-  private loginPollTimer?: ReturnType<typeof setInterval>;
+  private loginPollTimer?: ReturnType<typeof setTimeout>;
+  private loginPollToken = 0;
+  private loginPollFailures = 0;
+  private loadSeq = 0;
   private autoOpenedLoginId?: string;
   private bound = false;
 
@@ -85,17 +88,22 @@ export class EnginesAccountsController {
 
   async load(): Promise<void> {
     if (!this.options.isOnline()) return;
+    const seq = ++this.loadSeq;
     this.loading = true;
     this.render();
     try {
       const res = await this.options.client.cockpitEngines();
+      if (seq !== this.loadSeq) return;
       this.engines = res.engines;
       this.syncDraftsFromCurrent();
     } catch (error) {
+      if (seq !== this.loadSeq) return;
       this.notice = { text: `读取引擎与账号失败：${(error as Error).message}`, tone: 'error' };
     } finally {
-      this.loading = false;
-      this.render();
+      if (seq === this.loadSeq) {
+        this.loading = false;
+        this.render();
+      }
     }
   }
 
@@ -137,8 +145,10 @@ export class EnginesAccountsController {
   }
 
   private stopLoginPoll(): void {
+    this.loginPollToken++;
+    this.loginPollFailures = 0;
     if (this.loginPollTimer) {
-      clearInterval(this.loginPollTimer);
+      clearTimeout(this.loginPollTimer);
       this.loginPollTimer = undefined;
     }
   }
@@ -703,33 +713,66 @@ export class EnginesAccountsController {
     this.render();
   }
 
-  private startLoginPoll(loginId: string): void {
-    this.stopLoginPoll();
-    this.loginPollTimer = setInterval(() => {
-      void this.pollLogin(loginId);
-    }, 800);
+  private static isTerminalLoginStatus(status?: string): boolean {
+    return status === 'succeeded' || status === 'failed' || status === 'cancelled';
   }
 
-  private async pollLogin(loginId: string): Promise<void> {
-    if (!this.modal || this.modal.kind !== 'add-account' || this.modal.login?.loginId !== loginId) {
+  private startLoginPoll(loginId: string): void {
+    this.stopLoginPoll();
+    const token = this.loginPollToken;
+    this.scheduleNextLoginPoll(loginId, token, 800);
+  }
+
+  private scheduleNextLoginPoll(loginId: string, token: number, delayMs: number): void {
+    if (token !== this.loginPollToken) return;
+    if (this.loginPollTimer) clearTimeout(this.loginPollTimer);
+    this.loginPollTimer = setTimeout(() => {
+      this.loginPollTimer = undefined;
+      void this.pollLogin(loginId, token);
+    }, delayMs);
+  }
+
+  private async pollLogin(loginId: string, token: number): Promise<void> {
+    if (token !== this.loginPollToken || !this.modal || this.modal.kind !== 'add-account' || this.modal.login?.loginId !== loginId) {
+      return;
+    }
+    if (EnginesAccountsController.isTerminalLoginStatus(this.modal.login.status)) {
       this.stopLoginPoll();
       return;
     }
     try {
       const res = await this.options.client.getCockpitLogin(loginId);
-      if (this.modal?.login?.loginId !== loginId) return;
+      if (token !== this.loginPollToken || !this.modal || this.modal.kind !== 'add-account' || this.modal.login?.loginId !== loginId) return;
+      // 终态单调：已进入 succeeded/failed/cancelled 后忽略迟到的非终态响应
+      if (EnginesAccountsController.isTerminalLoginStatus(this.modal.login.status) && !EnginesAccountsController.isTerminalLoginStatus(res.login.status)) {
+        this.stopLoginPoll();
+        return;
+      }
+      this.loginPollFailures = 0;
       this.modal.login = res.login;
       this.maybeAutoOpenAuthUrl(loginId, res.login.authUrl);
-      if (res.login.status === 'succeeded' || res.login.status === 'failed' || res.login.status === 'cancelled') {
+      if (EnginesAccountsController.isTerminalLoginStatus(res.login.status)) {
         this.stopLoginPoll();
+        this.render();
         if (res.login.status === 'succeeded') {
           await this.load();
           this.options.onMutated();
         }
+        return;
       }
       this.render();
-    } catch {
+      this.scheduleNextLoginPoll(loginId, token, 800);
+    } catch (error) {
+      if (token !== this.loginPollToken || !this.modal || this.modal.kind !== 'add-account' || this.modal.login?.loginId !== loginId) return;
+      this.loginPollFailures++;
+      if (this.loginPollFailures <= 5) {
+        const backoffMs = Math.min(5000, 800 * (2 ** (this.loginPollFailures - 1)));
+        this.scheduleNextLoginPoll(loginId, token, backoffMs);
+        return;
+      }
       this.stopLoginPoll();
+      this.modal.error = `登录状态轮询中断：${(error as Error).message || '网络异常'}`;
+      this.render();
     }
   }
 

@@ -12,9 +12,9 @@
  * - 仅有上下文窗口占用（如 agy `usage_update.used`）而缺少请求明细时不造假 Token，记为 `unmeterableCalls`；
  * - 明确记录了 `accountId` 或 `authAccountKey` 的会话只归属对应账号，账号删除后绝不转记到本机默认账号。
  */
-import { existsSync, readdirSync, readFileSync, statSync } from 'node:fs';
+import { closeSync, existsSync, mkdirSync, openSync, readdirSync, readFileSync, readSync, renameSync, statSync, writeFileSync } from 'node:fs';
+import { dirname, join } from 'node:path';
 import { homedir } from 'node:os';
-import { join } from 'node:path';
 import { gunzipSync } from 'node:zlib';
 import type { ModelPrice, ModelProvider } from './config.js';
 import type { LocalAccountRecord } from './engine-account-registry.js';
@@ -58,13 +58,72 @@ interface UsageSample {
   unmeterable?: true;
 }
 
-interface CachedAttemptUsage {
-  sig: string;
+interface ClaudeIncrementalState {
+  turnIdx: number;
+  currentModel?: string;
+  openTurnAssistants: Array<[string, { atMs: number; model?: string; usage: NormalizedUsage }]>;
+}
+
+interface CodexIncrementalState {
+  turnIdx: number;
+  currentModel?: string;
+  prevTotal?: { rawInput: number; cacheRead: number; cacheWrite: number; output: number };
+}
+
+interface AgyAcpIncrementalState {
+  turnIdx: number;
+  currentModel?: string;
+  pendingUsage?: { atMs: number; usage?: NormalizedUsage; unmeterable?: true };
+}
+
+interface PersistedAttemptUsage {
   engine: SessionModelEngine;
   accountId?: string;
-  accountKey?: string;
+  authAccountKey?: string;
   authMode?: string;
-  samples: UsageSample[];
+  model?: string;
+  startedAtMs: number;
+  endedBeforeMs?: number;
+  sourceKind?: 'plain' | 'gz' | 'transcript';
+  inode?: string;
+  offset: number;
+  gzSig?: string;
+  inboxFileSigs?: Record<string, string>;
+  transcriptPath?: string;
+  transcriptInode?: string;
+  transcriptOffset?: number;
+  committedTotal: RawWindowAccum;
+  recentSamples: UsageSample[];
+  claudeState?: ClaudeIncrementalState;
+  codexState?: CodexIncrementalState;
+  agyAcpState?: AgyAcpIncrementalState;
+}
+
+interface PersistedUsageLedger {
+  version: 1;
+  pricingSig: string;
+  attempts: Record<string, PersistedAttemptUsage>;
+}
+
+interface LoadedLedgerCache {
+  fileSig: string;
+  ledger: PersistedUsageLedger;
+}
+
+interface LocalMetaCacheEntry {
+  sig: string;
+  meta: Omit<RawAttemptMeta, 'stageId' | 'attempt' | 'controlDir'> | null;
+}
+
+const USAGE_LEDGER_FILENAME = 'account-usage-ledger.json';
+const ledgerCache = new Map<string, LoadedLedgerCache>();
+const localMetaCache = new Map<string, LocalMetaCacheEntry>();
+const MAX_LOCAL_META_CACHE = 4000;
+let lastCollectLogBytesRead = 0;
+
+/** 供诊断与回归测试核查最近一次 collectAccountUsageSummaries 实际读取的日志字节数 */
+export function getLastAccountUsageLogBytesRead(): number {
+  return lastCollectLogBytesRead;
 }
 
 const FIVE_HOURS_MS = 5 * 60 * 60 * 1000;
@@ -110,7 +169,6 @@ const BUILTIN_FALLBACK_PRICING: readonly ModelPrice[] = [
   { provider: 'google', model: 'gemini-2.5-flash-lite', inputPerMTok: 0.1, outputPerMTok: 0.4, cacheReadPerMTok: 0.01 },
 ];
 
-const attemptCache = new Map<string, CachedAttemptUsage>();
 const MAX_ATTEMPT_CACHE = 4000;
 
 function nonNegInt(v: unknown): number {
@@ -209,7 +267,7 @@ function readLogText(baseLogPath: string): { text: string; sig: string } {
  * 只读扫描真实 AttemptInbox 目录（`control/<dir>/inbox/<seq>.json`）：
  * 返回目录签名（供缓存失效）与按序号排列的轮次提示时间戳列表。
  */
-function inspectInbox(controlDir: string): { sig: string; files: Array<{ seq: number; path: string }> } {
+function inspectInbox(controlDir: string): { sig: string; files: Array<{ seq: number; path: string; fsig: string }> } {
   const inboxDir = join(controlDir, 'inbox');
   if (!existsSync(inboxDir)) return { sig: 'none', files: [] };
   let names: string[];
@@ -225,7 +283,7 @@ function inspectInbox(controlDir: string): { sig: string; files: Array<{ seq: nu
   const sig = numbered.length
     ? numbered.map(item => `${item.seq}=${item.fsig}`).join(',')
     : 'empty';
-  return { sig, files: numbered.map(({ seq, path }) => ({ seq, path })) };
+  return { sig, files: numbered };
 }
 
 function readPromptTimestamps(files: readonly { seq: number; path: string }[]): number[] {
@@ -676,6 +734,509 @@ function serializePricingSig(pricing?: readonly ModelPrice[]): string {
     .join('|');
 }
 
+function fileStatInfo(path: string): { size: number; inode: string; sig: string } | undefined {
+  try {
+    const st = statSync(path);
+    return { size: st.size, inode: String(st.ino), sig: `${st.size}:${Math.trunc(st.mtimeMs)}:${st.ino}` };
+  } catch {
+    return undefined;
+  }
+}
+
+/**
+ * 仅从指定字节偏移增量读取日志新增内容，避免对增长中的大日志全量重读。
+ * 末尾无换行符时仅当尾片段本身是合法 JSON 才消费，防止截断尚未刷盘的半行 JSONL。
+ */
+function readLogChunkFromOffset(path: string, offset: number, fileSize: number): { lines: string[]; nextOffset: number; bytesRead: number } {
+  if (fileSize <= offset) return { lines: [], nextOffset: offset, bytesRead: 0 };
+  const toRead = fileSize - offset;
+  const buf = Buffer.allocUnsafe(toRead);
+  let bytesRead = 0;
+  let fd: number | undefined;
+  try {
+    fd = openSync(path, 'r');
+    while (bytesRead < toRead) {
+      const n = readSync(fd, buf, bytesRead, toRead - bytesRead, offset + bytesRead);
+      if (n <= 0) break;
+      bytesRead += n;
+    }
+  } catch {
+    return { lines: [], nextOffset: offset, bytesRead: 0 };
+  } finally {
+    if (fd !== undefined) {
+      try { closeSync(fd); } catch { /* ignore */ }
+    }
+  }
+  if (bytesRead <= 0) return { lines: [], nextOffset: offset, bytesRead: 0 };
+  lastCollectLogBytesRead += bytesRead;
+  const slice = bytesRead < toRead ? buf.subarray(0, bytesRead) : buf;
+  const lastNl = slice.lastIndexOf(0x0a);
+  if (lastNl === slice.length - 1) {
+    const text = slice.toString('utf8', 0, lastNl);
+    return { lines: text ? text.split('\n') : [], nextOffset: offset + bytesRead, bytesRead };
+  }
+  const trailingBuf = lastNl >= 0 ? slice.subarray(lastNl + 1) : slice;
+  const trailingText = trailingBuf.toString('utf8').trim();
+  let trailingComplete = false;
+  if (trailingText.startsWith('{')) {
+    try { JSON.parse(trailingText); trailingComplete = true; } catch { trailingComplete = false; }
+  } else if (!trailingText) {
+    trailingComplete = true;
+  }
+  if (trailingComplete) {
+    const fullText = slice.toString('utf8');
+    return { lines: fullText ? fullText.split('\n') : [], nextOffset: offset + bytesRead, bytesRead };
+  }
+  if (lastNl < 0) {
+    return { lines: [], nextOffset: offset, bytesRead };
+  }
+  const committed = slice.toString('utf8', 0, lastNl);
+  return { lines: committed ? committed.split('\n') : [], nextOffset: offset + lastNl + 1, bytesRead };
+}
+
+function readGzipLogLines(gzPath: string): string[] {
+  try {
+    const raw = readFileSync(gzPath);
+    lastCollectLogBytesRead += raw.length;
+    const text = gunzipSync(raw).toString('utf8');
+    return text ? text.split('\n') : [];
+  } catch {
+    return [];
+  }
+}
+
+function loadUsageLedger(dataDir: string, pricingSig: string): PersistedUsageLedger {
+  const filePath = join(dataDir, USAGE_LEDGER_FILENAME);
+  const st = fileStatInfo(filePath);
+  const sig = st?.sig ?? '-';
+  const cached = ledgerCache.get(dataDir);
+  if (cached && cached.fileSig === sig) {
+    return cached.ledger;
+  }
+  let ledger: PersistedUsageLedger | undefined;
+  if (st) {
+    try {
+      const parsed = JSON.parse(readFileSync(filePath, 'utf8')) as Partial<PersistedUsageLedger>;
+      if (parsed && parsed.version === 1 && parsed.attempts && typeof parsed.attempts === 'object') {
+        ledger = {
+          version: 1,
+          pricingSig: typeof parsed.pricingSig === 'string' ? parsed.pricingSig : pricingSig,
+          attempts: parsed.attempts as Record<string, PersistedAttemptUsage>,
+        };
+      }
+    } catch { /* corrupt ledger falls back to fresh */ }
+  }
+  if (!ledger) {
+    ledger = { version: 1, pricingSig, attempts: {} };
+  }
+  if (ledgerCache.size >= 64) {
+    const oldest = ledgerCache.keys().next().value;
+    if (oldest !== undefined) ledgerCache.delete(oldest);
+  }
+  ledgerCache.set(dataDir, { fileSig: sig, ledger });
+  return ledger;
+}
+
+function saveUsageLedger(dataDir: string, ledger: PersistedUsageLedger): void {
+  const filePath = join(dataDir, USAGE_LEDGER_FILENAME);
+  try {
+    mkdirSync(dirname(filePath), { recursive: true });
+    const tmpPath = `${filePath}.${process.pid}.${Date.now()}.tmp`;
+    writeFileSync(tmpPath, JSON.stringify(ledger), { mode: 0o600 });
+    renameSync(tmpPath, filePath);
+    const st = fileStatInfo(filePath);
+    ledgerCache.set(dataDir, { fileSig: st?.sig ?? '-', ledger });
+  } catch {
+    // 只读或临时目录不可写时保留内存账本，不影响本次汇总返回
+    ledgerCache.set(dataDir, { fileSig: fileStatInfo(filePath)?.sig ?? '-', ledger });
+  }
+}
+
+function mergeAccumInto(target: RawWindowAccum, src: RawWindowAccum): void {
+  target.inTok += src.inTok;
+  target.outTok += src.outTok;
+  target.readTok += src.readTok;
+  target.writeTok += src.writeTok;
+  target.micros += src.micros;
+  target.pricedSamples += src.pricedSamples;
+  target.unpricedTokens += src.unpricedTokens;
+  target.unmeterableCalls += src.unmeterableCalls;
+}
+
+function feedClaudeLines(
+  lines: readonly string[],
+  state: ClaudeIncrementalState,
+  promptTimes: readonly number[],
+  defaultAtMs: number,
+  customPricing?: readonly ModelPrice[],
+): UsageSample[] {
+  const committed: UsageSample[] = [];
+  const openTurnAssistants = new Map(state.openTurnAssistants);
+
+  for (const line of lines) {
+    if (!line.startsWith('{')) continue;
+    let obj: Record<string, unknown>;
+    try { obj = JSON.parse(line) as Record<string, unknown>; } catch { continue; }
+    const lineAt = parseIsoMs(obj.timestamp, promptTimes[state.turnIdx] ?? promptTimes[promptTimes.length - 1] ?? defaultAtMs);
+
+    if (obj.type === 'system' && typeof obj.model === 'string') {
+      state.currentModel = obj.model;
+      continue;
+    }
+
+    if (obj.type === 'assistant' && obj.message && typeof obj.message === 'object') {
+      const msg = obj.message as Record<string, unknown>;
+      if (typeof msg.model === 'string') state.currentModel = msg.model;
+      const u = msg.usage as Record<string, unknown> | undefined;
+      if (u && typeof u === 'object') {
+        const msgId = typeof msg.id === 'string' && msg.id ? msg.id : `anon-${openTurnAssistants.size}`;
+        openTurnAssistants.set(msgId, {
+          atMs: lineAt,
+          model: typeof msg.model === 'string' ? msg.model : state.currentModel,
+          usage: {
+            inputTokens: nonNegInt(u.input_tokens),
+            outputTokens: nonNegInt(u.output_tokens),
+            cacheReadTokens: nonNegInt(u.cache_read_input_tokens),
+            cacheWriteTokens: nonNegInt(u.cache_creation_input_tokens),
+          },
+        });
+      }
+      continue;
+    }
+
+    if (obj.type === 'result') {
+      const turnAt = parseIsoMs(obj.timestamp, promptTimes[state.turnIdx] ?? defaultAtMs);
+      state.turnIdx += 1;
+      const modelUsage = obj.modelUsage as Record<string, Record<string, unknown>> | undefined;
+      let emittedFromResult = false;
+      if (modelUsage && typeof modelUsage === 'object') {
+        const entries = Object.entries(modelUsage);
+        const hasTokenBreakdown = entries.some(([, mu]) =>
+          mu && typeof mu === 'object' && (
+            nonNegInt(mu.inputTokens) + nonNegInt(mu.outputTokens) + nonNegInt(mu.cacheReadInputTokens) + nonNegInt(mu.cacheCreationInputTokens) > 0
+          ));
+        if (hasTokenBreakdown) {
+          for (const [mName, mu] of entries) {
+            if (!mu || typeof mu !== 'object') continue;
+            const sample = makeSample(
+              turnAt,
+              {
+                inputTokens: nonNegInt(mu.inputTokens),
+                outputTokens: nonNegInt(mu.outputTokens),
+                cacheReadTokens: nonNegInt(mu.cacheReadInputTokens),
+                cacheWriteTokens: nonNegInt(mu.cacheCreationInputTokens),
+              },
+              'claude-code',
+              mName,
+              customPricing,
+              typeof mu.costUSD === 'number' ? mu.costUSD : undefined,
+            );
+            if (sample) {
+              committed.push(sample);
+              emittedFromResult = true;
+            }
+          }
+        }
+      }
+
+      if (!emittedFromResult && obj.usage && typeof obj.usage === 'object') {
+        const u = obj.usage as Record<string, unknown>;
+        const sample = makeSample(
+          turnAt,
+          {
+            inputTokens: nonNegInt(u.input_tokens),
+            outputTokens: nonNegInt(u.output_tokens),
+            cacheReadTokens: nonNegInt(u.cache_read_input_tokens),
+            cacheWriteTokens: nonNegInt(u.cache_creation_input_tokens),
+          },
+          'claude-code',
+          state.currentModel,
+          customPricing,
+          typeof obj.total_cost_usd === 'number' ? obj.total_cost_usd : undefined,
+        );
+        if (sample) {
+          committed.push(sample);
+          emittedFromResult = true;
+        }
+      }
+
+      if (!emittedFromResult && openTurnAssistants.size > 0) {
+        for (const item of openTurnAssistants.values()) {
+          const sample = makeSample(item.atMs, item.usage, 'claude-code', item.model ?? state.currentModel, customPricing);
+          if (sample) committed.push(sample);
+        }
+      }
+      openTurnAssistants.clear();
+    }
+  }
+
+  state.openTurnAssistants = [...openTurnAssistants.entries()];
+  return committed;
+}
+
+function claudeOpenTurnSamples(state: ClaudeIncrementalState | undefined, customPricing?: readonly ModelPrice[]): UsageSample[] {
+  if (!state?.openTurnAssistants.length) return [];
+  const out: UsageSample[] = [];
+  for (const [, item] of state.openTurnAssistants) {
+    const sample = makeSample(item.atMs, item.usage, 'claude-code', item.model ?? state.currentModel, customPricing);
+    if (sample) out.push(sample);
+  }
+  return out;
+}
+
+function feedCodexLines(
+  lines: readonly string[],
+  state: CodexIncrementalState,
+  promptTimes: readonly number[],
+  defaultAtMs: number,
+  customPricing?: readonly ModelPrice[],
+): UsageSample[] {
+  const samples: UsageSample[] = [];
+  for (const line of lines) {
+    if (!line.startsWith('{')) continue;
+    let obj: Record<string, unknown>;
+    try { obj = JSON.parse(line) as Record<string, unknown>; } catch { continue; }
+    const method = typeof obj.method === 'string' ? obj.method : '';
+    const params = obj.params && typeof obj.params === 'object' ? obj.params as Record<string, unknown> : undefined;
+
+    if (method === 'turn/started') {
+      state.turnIdx += 1;
+      continue;
+    }
+    if (params && typeof params.model === 'string') {
+      state.currentModel = params.model;
+    }
+    if (method === 'thread/tokenUsage/updated' && params) {
+      const atMs = parseIsoMs(obj.timestamp ?? params.updatedAt, promptTimes[Math.max(0, state.turnIdx - 1)] ?? defaultAtMs);
+      const tu = params.tokenUsage && typeof params.tokenUsage === 'object'
+        ? params.tokenUsage as Record<string, unknown>
+        : undefined;
+      if (!tu) continue;
+      const totalObj = (tu.total ?? tu.total_token_usage) as Record<string, unknown> | undefined;
+      const lastObj = tu.last ?? tu.last_token_usage;
+
+      if (totalObj && typeof totalObj === 'object') {
+        const nextTotal = {
+          rawInput: nonNegInt(totalObj.inputTokens ?? totalObj.input_tokens),
+          cacheRead: nonNegInt(totalObj.cachedInputTokens ?? totalObj.cached_input_tokens),
+          cacheWrite: nonNegInt(totalObj.cacheWriteInputTokens ?? totalObj.cache_write_input_tokens),
+          output: nonNegInt(totalObj.outputTokens ?? totalObj.output_tokens),
+        };
+        if (!state.prevTotal) {
+          state.prevTotal = nextTotal;
+          const firstUsage = parseCodexBreakdown(lastObj) ?? parseCodexBreakdown(totalObj);
+          if (firstUsage) {
+            const sample = makeSample(atMs, firstUsage, 'codex', state.currentModel, customPricing);
+            if (sample) samples.push(sample);
+          }
+        } else {
+          const dRawIn = Math.max(0, nextTotal.rawInput - state.prevTotal.rawInput);
+          const dRead = Math.max(0, nextTotal.cacheRead - state.prevTotal.cacheRead);
+          const dWrite = Math.max(0, nextTotal.cacheWrite - state.prevTotal.cacheWrite);
+          const dOut = Math.max(0, nextTotal.output - state.prevTotal.output);
+          if (dRawIn + dRead + dWrite + dOut > 0) {
+            state.prevTotal = nextTotal;
+            const deltaUsage: NormalizedUsage = {
+              inputTokens: Math.max(0, dRawIn - dRead - dWrite),
+              outputTokens: dOut,
+              cacheReadTokens: dRead,
+              cacheWriteTokens: dWrite,
+            };
+            const sample = makeSample(atMs, deltaUsage, 'codex', state.currentModel, customPricing);
+            if (sample) samples.push(sample);
+          }
+        }
+      } else {
+        const lastUsage = parseCodexBreakdown(lastObj);
+        if (lastUsage) {
+          const sample = makeSample(atMs, lastUsage, 'codex', state.currentModel, customPricing);
+          if (sample) samples.push(sample);
+        }
+      }
+    }
+  }
+  return samples;
+}
+
+function feedAgyTranscriptLines(
+  lines: readonly string[],
+  startedAtMs: number,
+  endedBeforeMs: number,
+  defaultModel: string | undefined,
+  customPricing?: readonly ModelPrice[],
+): UsageSample[] {
+  const samples: UsageSample[] = [];
+  for (const line of lines) {
+    if (!line.startsWith('{')) continue;
+    let rec: Record<string, unknown>;
+    try { rec = JSON.parse(line) as Record<string, unknown>; } catch { continue; }
+    if (rec.type !== 'PLANNER_RESPONSE') continue;
+    const atMs = parseIsoMs(rec.created_at, NaN);
+    if (!Number.isFinite(atMs) || atMs < startedAtMs || atMs >= endedBeforeMs) continue;
+    const inputTokens = nonNegInt(rec.input_tokens);
+    const cacheReadTokens = nonNegInt(rec.cache_read_tokens);
+    const cacheWriteTokens = nonNegInt(rec.cache_write_tokens);
+    const outputTokens = nonNegInt(rec.output_tokens);
+    const model = typeof rec.model === 'string' ? rec.model : defaultModel;
+    const sample = makeSample(
+      atMs,
+      { inputTokens, outputTokens, cacheReadTokens, cacheWriteTokens },
+      'agy',
+      model,
+      customPricing,
+    );
+    if (sample) samples.push(sample);
+  }
+  return samples;
+}
+
+function feedAgyAcpLines(
+  lines: readonly string[],
+  state: AgyAcpIncrementalState,
+  startedAtMs: number,
+  promptTimes: readonly number[],
+  customPricing?: readonly ModelPrice[],
+): UsageSample[] {
+  const committed: UsageSample[] = [];
+  const flushPending = () => {
+    if (!state.pendingUsage) return;
+    if (state.pendingUsage.usage) {
+      const s = makeSample(state.pendingUsage.atMs, state.pendingUsage.usage, 'agy', state.currentModel, customPricing);
+      if (s) committed.push(s);
+    } else if (state.pendingUsage.unmeterable) {
+      committed.push({
+        atMs: state.pendingUsage.atMs,
+        inputTokens: 0,
+        outputTokens: 0,
+        cacheReadTokens: 0,
+        cacheWriteTokens: 0,
+        unmeterable: true,
+      });
+    }
+    state.pendingUsage = undefined;
+  };
+
+  for (const line of lines) {
+    if (!line.startsWith('{')) continue;
+    let obj: Record<string, unknown>;
+    try { obj = JSON.parse(line) as Record<string, unknown>; } catch { continue; }
+    const method = typeof obj.method === 'string' ? obj.method : '';
+    const params = obj.params && typeof obj.params === 'object' ? obj.params as Record<string, unknown> : undefined;
+
+    if (method === 'session/prompt') {
+      flushPending();
+      state.turnIdx += 1;
+      continue;
+    }
+
+    if (method === 'session/update' && params?.update && typeof params.update === 'object') {
+      const upd = params.update as Record<string, unknown>;
+      if (upd.sessionUpdate === 'config_option_update' && (upd.configId === 'model' || upd.category === 'model') && typeof upd.value === 'string') {
+        state.currentModel = upd.value;
+      } else if (upd.sessionUpdate === 'usage_update') {
+        const input = nonNegInt(upd.inputTokens ?? upd.input_tokens);
+        const cacheRead = nonNegInt(upd.cachedReadTokens ?? upd.cached_read_tokens ?? upd.cacheReadTokens ?? upd.cache_read_tokens);
+        const cacheWrite = nonNegInt(upd.cachedWriteTokens ?? upd.cached_write_tokens ?? upd.cacheWriteTokens ?? upd.cache_write_tokens);
+        const output = nonNegInt(upd.outputTokens ?? upd.output_tokens);
+        const atMs = promptTimes[Math.max(0, state.turnIdx - 1)] ?? startedAtMs;
+        if (input + cacheRead + cacheWrite + output > 0) {
+          state.pendingUsage = {
+            atMs,
+            usage: { inputTokens: input, outputTokens: output, cacheReadTokens: cacheRead, cacheWriteTokens: cacheWrite },
+          };
+        } else if (nonNegInt(upd.used ?? upd.usedTokens) > 0 && !state.pendingUsage?.usage) {
+          state.pendingUsage = { atMs, unmeterable: true };
+        }
+      }
+      continue;
+    }
+
+    if (obj.result && typeof obj.result === 'object') {
+      const res = obj.result as Record<string, unknown>;
+      if (res.usage && typeof res.usage === 'object') {
+        const u = res.usage as Record<string, unknown>;
+        const usage: NormalizedUsage = {
+          inputTokens: nonNegInt(u.inputTokens ?? u.input_tokens),
+          outputTokens: nonNegInt(u.outputTokens ?? u.output_tokens),
+          cacheReadTokens: nonNegInt(u.cachedReadTokens ?? u.cached_read_tokens ?? u.cacheReadTokens ?? u.cache_read_tokens),
+          cacheWriteTokens: nonNegInt(u.cachedWriteTokens ?? u.cached_write_tokens ?? u.cacheWriteTokens ?? u.cache_write_tokens),
+        };
+        const s = makeSample(promptTimes[Math.max(0, state.turnIdx - 1)] ?? startedAtMs, usage, 'agy', state.currentModel, customPricing);
+        if (s) {
+          committed.push(s);
+          state.pendingUsage = undefined;
+        }
+      } else if (res.stopReason) {
+        flushPending();
+      }
+    }
+  }
+  return committed;
+}
+
+function agyPendingSample(state: AgyAcpIncrementalState | undefined, customPricing?: readonly ModelPrice[]): UsageSample | undefined {
+  if (!state?.pendingUsage) return undefined;
+  if (state.pendingUsage.usage) {
+    return makeSample(state.pendingUsage.atMs, state.pendingUsage.usage, 'agy', state.currentModel, customPricing);
+  }
+  if (state.pendingUsage.unmeterable) {
+    return {
+      atMs: state.pendingUsage.atMs,
+      inputTokens: 0,
+      outputTokens: 0,
+      cacheReadTokens: 0,
+      cacheWriteTokens: 0,
+      unmeterable: true,
+    };
+  }
+  return undefined;
+}
+
+function readLocalAttemptMetaCached(controlDir: string, nowMs: number): Omit<RawAttemptMeta, 'stageId' | 'attempt' | 'controlDir'> | null {
+  const localJsonPath = join(controlDir, 'local.json');
+  const localStat = fileStatInfo(localJsonPath);
+  if (!localStat) return null;
+  const agyStatePath = join(controlDir, 'agy-state.json');
+  const agyStat = fileStatInfo(agyStatePath);
+  const sig = `${localStat.sig}|${agyStat?.sig ?? '-'}`;
+  const hit = localMetaCache.get(controlDir);
+  if (hit && hit.sig === sig) return hit.meta;
+  let meta: Omit<RawAttemptMeta, 'stageId' | 'attempt' | 'controlDir'> | null = null;
+  try {
+    const rec = JSON.parse(readFileSync(localJsonPath, 'utf8')) as Record<string, unknown>;
+    const rawEngine = typeof rec.engine === 'string' ? rec.engine : 'claude-code';
+    if (rawEngine === 'claude-code' || rawEngine === 'codex' || rawEngine === 'agy') {
+      const startedAtMs = parseIsoMs(rec.startedAt, nowMs);
+      const lastTurnEndedAtMs = typeof rec.lastTurnEndedAt === 'string' ? parseIsoMs(rec.lastTurnEndedAt, startedAtMs) : undefined;
+      let sessionId = typeof rec.sessionId === 'string' ? rec.sessionId : undefined;
+      if (!sessionId && rawEngine === 'agy' && agyStat) {
+        try {
+          const agyState = JSON.parse(readFileSync(agyStatePath, 'utf8')) as { sessionId?: string };
+          if (typeof agyState.sessionId === 'string') sessionId = agyState.sessionId;
+        } catch { /* ignore */ }
+      }
+      meta = {
+        engine: rawEngine,
+        sessionId,
+        accountId: typeof rec.accountId === 'string' && rec.accountId ? rec.accountId : undefined,
+        authAccountKey: typeof rec.authAccountKey === 'string' && rec.authAccountKey ? rec.authAccountKey : undefined,
+        authMode: typeof rec.authMode === 'string' ? rec.authMode : undefined,
+        model: typeof rec.runtimeModel === 'string' ? rec.runtimeModel : typeof rec.requestedModel === 'string' ? rec.requestedModel : undefined,
+        startedAtMs,
+        lastTurnEndedAtMs,
+      };
+    }
+  } catch {
+    meta = null;
+  }
+  if (localMetaCache.size >= MAX_LOCAL_META_CACHE) {
+    const oldest = localMetaCache.keys().next().value;
+    if (oldest !== undefined) localMetaCache.delete(oldest);
+  }
+  localMetaCache.set(controlDir, { sig, meta });
+  return meta;
+}
+
 export function collectAccountUsageSummaries(params: {
   dataDir: string;
   accounts: readonly LocalAccountRecord[];
@@ -683,6 +1244,7 @@ export function collectAccountUsageSummaries(params: {
   pricing?: readonly ModelPrice[];
   nowMs?: number;
 }): Map<string, CockpitAccountUsageSummary> {
+  lastCollectLogBytesRead = 0;
   const nowMs = params.nowMs ?? Date.now();
   const cutoff5h = nowMs - FIVE_HOURS_MS;
   const cutoff7d = nowMs - SEVEN_DAYS_MS;
@@ -703,7 +1265,28 @@ export function collectAccountUsageSummaries(params: {
     }
   }
 
+  const resolveAccountId = (meta: { engine: SessionModelEngine; accountId?: string; authAccountKey?: string; authMode?: string }): string | undefined => {
+    if (meta.accountId) {
+      return validAccountIds.has(meta.accountId) ? meta.accountId : undefined;
+    }
+    if (meta.authAccountKey) {
+      return accountByEngineAndKey.get(`${meta.engine}:${meta.authAccountKey}`);
+    }
+    if (meta.authMode !== 'api-key') {
+      return hostDefaultByEngine.get(meta.engine);
+    }
+    return undefined;
+  };
+
+  const pricingSig = serializePricingSig(params.pricing);
+  const ledger = loadUsageLedger(params.dataDir, pricingSig);
+  const pricingChanged = ledger.pricingSig !== pricingSig;
+  let ledgerDirty = pricingChanged;
+  if (pricingChanged) ledger.pricingSig = pricingSig;
+
+  const seenAttemptKeys = new Set<string>();
   const controlRoot = join(params.dataDir, 'control');
+
   if (existsSync(controlRoot)) {
     let entries: string[] = [];
     try { entries = readdirSync(controlRoot); } catch { entries = []; }
@@ -715,39 +1298,12 @@ export function collectAccountUsageSummaries(params: {
       const stageId = m[1];
       const attempt = Number(m[2]);
       const controlDir = join(controlRoot, dirName);
-      const localJsonPath = join(controlDir, 'local.json');
-      if (!existsSync(localJsonPath)) continue;
-      let rec: Record<string, unknown>;
-      try { rec = JSON.parse(readFileSync(localJsonPath, 'utf8')) as Record<string, unknown>; } catch { continue; }
-      const rawEngine = typeof rec.engine === 'string' ? rec.engine : 'claude-code';
-      if (rawEngine !== 'claude-code' && rawEngine !== 'codex' && rawEngine !== 'agy') continue;
-      const startedAtMs = parseIsoMs(rec.startedAt, nowMs);
-      const lastTurnEndedAtMs = typeof rec.lastTurnEndedAt === 'string' ? parseIsoMs(rec.lastTurnEndedAt, startedAtMs) : undefined;
-      let sessionId = typeof rec.sessionId === 'string' ? rec.sessionId : undefined;
-      if (!sessionId && rawEngine === 'agy') {
-        try {
-          const agyState = JSON.parse(readFileSync(join(controlDir, 'agy-state.json'), 'utf8')) as { sessionId?: string };
-          if (typeof agyState.sessionId === 'string') sessionId = agyState.sessionId;
-        } catch { /* ignore */ }
-      }
+      const parsedMeta = readLocalAttemptMetaCached(controlDir, nowMs);
+      if (!parsedMeta) continue;
       const list = attemptsByStage.get(stageId) ?? [];
-      list.push({
-        stageId,
-        attempt,
-        controlDir,
-        engine: rawEngine,
-        sessionId,
-        accountId: typeof rec.accountId === 'string' && rec.accountId ? rec.accountId : undefined,
-        authAccountKey: typeof rec.authAccountKey === 'string' && rec.authAccountKey ? rec.authAccountKey : undefined,
-        authMode: typeof rec.authMode === 'string' ? rec.authMode : undefined,
-        model: typeof rec.runtimeModel === 'string' ? rec.runtimeModel : typeof rec.requestedModel === 'string' ? rec.requestedModel : undefined,
-        startedAtMs,
-        lastTurnEndedAtMs,
-      });
+      list.push({ stageId, attempt, controlDir, ...parsedMeta });
       attemptsByStage.set(stageId, list);
     }
-
-    const pricingSig = serializePricingSig(params.pricing);
 
     for (const list of attemptsByStage.values()) {
       list.sort((a, b) => a.attempt - b.attempt);
@@ -755,27 +1311,16 @@ export function collectAccountUsageSummaries(params: {
         const meta = list[i];
         const nextMeta = list[i + 1];
         const endedBeforeMs = nextMeta ? nextMeta.startedAtMs : Number.POSITIVE_INFINITY;
-
-        // 严格归属规则：已声明 accountId / authAccountKey 的会话只归属原账号，删除后绝不转记到本机默认账号
-        let resolvedAcctId: string | undefined;
-        if (meta.accountId) {
-          if (validAccountIds.has(meta.accountId)) resolvedAcctId = meta.accountId;
-        } else if (meta.authAccountKey) {
-          resolvedAcctId = accountByEngineAndKey.get(`${meta.engine}:${meta.authAccountKey}`);
-        } else if (meta.authMode !== 'api-key') {
-          resolvedAcctId = hostDefaultByEngine.get(meta.engine);
-        }
-        if (!resolvedAcctId) continue;
-        const bucket = accById.get(resolvedAcctId);
-        if (!bucket) continue;
+        const attemptKey = `${meta.stageId}-a${meta.attempt}`;
+        seenAttemptKeys.add(attemptKey);
 
         const baseLogPath = join(params.dataDir, 'logs', meta.stageId, `attempt-${meta.attempt}.log`);
-        const plainSig = fileSig(baseLogPath);
-        const gzSig = plainSig === '-' ? fileSig(`${baseLogPath}.gz`) : '-';
-        const inbox = inspectInbox(meta.controlDir);
+        const plainStat = fileStatInfo(baseLogPath);
+        const gzPath = `${baseLogPath}.gz`;
+        const gzStat = !plainStat ? fileStatInfo(gzPath) : undefined;
 
         let transcriptPath: string | undefined;
-        let transcriptSig = '-';
+        let transcriptStat: { size: number; inode: string; sig: string } | undefined;
         if (meta.engine === 'agy' && meta.sessionId) {
           const candidates = [
             ...(meta.accountId ? [agyTranscriptPath(join(params.dataDir, 'accounts', 'agy', meta.accountId), meta.sessionId)] : []),
@@ -783,56 +1328,207 @@ export function collectAccountUsageSummaries(params: {
             agyTranscriptPath(homedir(), meta.sessionId),
           ];
           for (const cand of candidates) {
-            const s = fileSig(cand);
-            if (s !== '-') {
+            const st = fileStatInfo(cand);
+            if (st) {
               transcriptPath = cand;
-              transcriptSig = s;
+              transcriptStat = st;
               break;
             }
           }
         }
 
-        const cacheKey = `${params.dataDir}::${meta.stageId}-a${meta.attempt}`;
-        const sig = `${meta.engine}|${meta.model ?? ''}|${plainSig}|${gzSig}|${inbox.sig}|${transcriptSig}|${meta.startedAtMs}|${endedBeforeMs}|${pricingSig}`;
-        let cached = attemptCache.get(cacheKey);
-        if (!cached || cached.sig !== sig) {
-          const { text: logText } = readLogText(baseLogPath);
-          const promptTimes = readPromptTimestamps(inbox.files);
-          const defaultAtMs = meta.lastTurnEndedAtMs ?? meta.startedAtMs;
-          let samples: UsageSample[] = [];
-          if (meta.engine === 'claude-code') {
-            samples = parseClaudeLogSamples(logText, promptTimes, defaultAtMs, meta.model, params.pricing);
-          } else if (meta.engine === 'codex') {
-            samples = parseCodexLogSamples(logText, promptTimes, defaultAtMs, meta.model, params.pricing);
-          } else if (meta.engine === 'agy') {
-            let transcriptText: string | undefined;
-            if (transcriptPath) {
-              try { transcriptText = readFileSync(transcriptPath, 'utf8'); } catch { /* ignore */ }
-            }
-            samples = parseAgySamples(logText, transcriptText, meta.startedAtMs, endedBeforeMs, promptTimes, meta.model, params.pricing);
-          }
-          cached = {
-            sig,
-            engine: meta.engine,
-            accountId: meta.accountId,
-            accountKey: meta.authAccountKey,
-            authMode: meta.authMode,
-            samples,
-          };
-          if (attemptCache.size >= MAX_ATTEMPT_CACHE) {
-            const oldest = attemptCache.keys().next().value;
-            if (oldest !== undefined) attemptCache.delete(oldest);
-          }
-          attemptCache.set(cacheKey, cached);
+        let entry: PersistedAttemptUsage | undefined = ledger.attempts[attemptKey];
+        const hasReadableSource = Boolean(plainStat || gzStat || transcriptStat);
+
+        // 若价格表变更且源日志仍在，重建该 attempt 的计价游标；源日志已过期时保留已落账的累计值
+        if (entry && pricingChanged && hasReadableSource) {
+          entry = undefined;
+          delete ledger.attempts[attemptKey];
+          ledgerDirty = true;
         }
 
-        for (const s of cached.samples) {
-          addSampleToAccum(bucket.tot, s);
-          if (s.atMs >= cutoff7d) addSampleToAccum(bucket.w7d, s);
-          if (s.atMs >= cutoff5h) addSampleToAccum(bucket.w5h, s);
+        if (!entry) {
+          entry = {
+            engine: meta.engine,
+            ...(meta.accountId ? { accountId: meta.accountId } : {}),
+            ...(meta.authAccountKey ? { authAccountKey: meta.authAccountKey } : {}),
+            ...(meta.authMode ? { authMode: meta.authMode } : {}),
+            ...(meta.model ? { model: meta.model } : {}),
+            startedAtMs: meta.startedAtMs,
+            ...(Number.isFinite(endedBeforeMs) ? { endedBeforeMs } : {}),
+            offset: 0,
+            committedTotal: emptyAccum(),
+            recentSamples: [],
+          };
+          ledger.attempts[attemptKey] = entry;
+          ledgerDirty = true;
+        } else {
+          // 同步账号归属/模型元数据（不重置已落账累计值）
+          if (entry.accountId !== meta.accountId) { entry.accountId = meta.accountId; ledgerDirty = true; }
+          if (entry.authAccountKey !== meta.authAccountKey) { entry.authAccountKey = meta.authAccountKey; ledgerDirty = true; }
+          if (entry.authMode !== meta.authMode) { entry.authMode = meta.authMode; ledgerDirty = true; }
+        }
+
+        const commitSamples = (newSamples: readonly UsageSample[]) => {
+          for (const s of newSamples) {
+            addSampleToAccum(entry!.committedTotal, s);
+            if (s.atMs >= cutoff7d) entry!.recentSamples.push(s);
+          }
+        };
+
+        const defaultAtMs = meta.lastTurnEndedAtMs ?? meta.startedAtMs;
+
+        if (meta.engine === 'agy' && transcriptPath && transcriptStat) {
+          const endedBeforeChanged = Number.isFinite(endedBeforeMs) && entry.endedBeforeMs !== endedBeforeMs;
+          const resetTranscript = entry.sourceKind !== 'transcript'
+            || entry.transcriptPath !== transcriptPath
+            || entry.transcriptInode !== transcriptStat.inode
+            || (entry.transcriptOffset ?? 0) > transcriptStat.size
+            || endedBeforeChanged;
+          if (resetTranscript) {
+            const chunk = readLogChunkFromOffset(transcriptPath, 0, transcriptStat.size);
+            const samples = feedAgyTranscriptLines(chunk.lines, meta.startedAtMs, endedBeforeMs, meta.model, params.pricing);
+            if (samples.length > 0) {
+              entry.sourceKind = 'transcript';
+              entry.transcriptPath = transcriptPath;
+              entry.transcriptInode = transcriptStat.inode;
+              entry.transcriptOffset = chunk.nextOffset;
+              entry.endedBeforeMs = Number.isFinite(endedBeforeMs) ? endedBeforeMs : undefined;
+              entry.committedTotal = emptyAccum();
+              entry.recentSamples = [];
+              entry.agyAcpState = undefined;
+              commitSamples(samples);
+              ledgerDirty = true;
+            }
+          } else if (transcriptStat.size > (entry.transcriptOffset ?? 0)) {
+            const chunk = readLogChunkFromOffset(transcriptPath, entry.transcriptOffset ?? 0, transcriptStat.size);
+            entry.transcriptOffset = chunk.nextOffset;
+            if (chunk.lines.length) {
+              const samples = feedAgyTranscriptLines(chunk.lines, meta.startedAtMs, endedBeforeMs, meta.model, params.pricing);
+              commitSamples(samples);
+            }
+            ledgerDirty = true;
+          }
+        }
+
+        // 若非 transcript 模式（claude / codex / agy ACP 回退）则按字节偏移增量结算日志
+        if (entry.sourceKind !== 'transcript') {
+          if (plainStat) {
+            const inboxInfo = inspectInbox(meta.controlDir);
+            const currentInboxSigs: Record<string, string> = {};
+            for (const f of inboxInfo.files) currentInboxSigs[String(f.seq)] = f.fsig;
+            const inboxMutatedInPlace = Boolean(entry.inboxFileSigs) && Object.entries(entry.inboxFileSigs!).some(
+              ([seq, prevSig]) => currentInboxSigs[seq] !== prevSig,
+            );
+            const canAppend = entry.sourceKind === 'plain'
+              && entry.inode === plainStat.inode
+              && plainStat.size >= entry.offset
+              && !inboxMutatedInPlace;
+            if (!canAppend) {
+              entry.sourceKind = 'plain';
+              entry.inode = plainStat.inode;
+              entry.offset = 0;
+              entry.gzSig = undefined;
+              entry.inboxFileSigs = currentInboxSigs;
+              entry.committedTotal = emptyAccum();
+              entry.recentSamples = [];
+              entry.claudeState = meta.engine === 'claude-code' ? { turnIdx: 0, currentModel: meta.model, openTurnAssistants: [] } : undefined;
+              entry.codexState = meta.engine === 'codex' ? { turnIdx: 0, currentModel: meta.model } : undefined;
+              entry.agyAcpState = meta.engine === 'agy' ? { turnIdx: 0, currentModel: meta.model } : undefined;
+              ledgerDirty = true;
+            }
+            if (plainStat.size > entry.offset) {
+              const chunk = readLogChunkFromOffset(baseLogPath, entry.offset, plainStat.size);
+              if (chunk.nextOffset > entry.offset) {
+                const promptTimes = readPromptTimestamps(inboxInfo.files);
+                if (meta.engine === 'claude-code') {
+                  entry.claudeState ??= { turnIdx: 0, currentModel: meta.model, openTurnAssistants: [] };
+                  commitSamples(feedClaudeLines(chunk.lines, entry.claudeState, promptTimes, defaultAtMs, params.pricing));
+                } else if (meta.engine === 'codex') {
+                  entry.codexState ??= { turnIdx: 0, currentModel: meta.model };
+                  commitSamples(feedCodexLines(chunk.lines, entry.codexState, promptTimes, defaultAtMs, params.pricing));
+                } else if (meta.engine === 'agy') {
+                  entry.agyAcpState ??= { turnIdx: 0, currentModel: meta.model };
+                  commitSamples(feedAgyAcpLines(chunk.lines, entry.agyAcpState, meta.startedAtMs, promptTimes, params.pricing));
+                }
+                entry.offset = chunk.nextOffset;
+                entry.inboxFileSigs = currentInboxSigs;
+                ledgerDirty = true;
+              }
+            } else if (Object.keys(currentInboxSigs).length !== Object.keys(entry.inboxFileSigs ?? {}).length) {
+              entry.inboxFileSigs = currentInboxSigs;
+              ledgerDirty = true;
+            }
+          } else if (gzStat) {
+            if (entry.sourceKind !== 'gz' || entry.gzSig !== gzStat.sig) {
+              const lines = readGzipLogLines(gzPath);
+              const promptTimes = readPromptTimestamps(inspectInbox(meta.controlDir).files);
+              entry.sourceKind = 'gz';
+              entry.gzSig = gzStat.sig;
+              entry.inode = gzStat.inode;
+              entry.offset = gzStat.size;
+              entry.committedTotal = emptyAccum();
+              entry.recentSamples = [];
+              if (meta.engine === 'claude-code') {
+                entry.claudeState = { turnIdx: 0, currentModel: meta.model, openTurnAssistants: [] };
+                commitSamples(feedClaudeLines(lines, entry.claudeState, promptTimes, defaultAtMs, params.pricing));
+              } else if (meta.engine === 'codex') {
+                entry.codexState = { turnIdx: 0, currentModel: meta.model };
+                commitSamples(feedCodexLines(lines, entry.codexState, promptTimes, defaultAtMs, params.pricing));
+              } else if (meta.engine === 'agy') {
+                entry.agyAcpState = { turnIdx: 0, currentModel: meta.model };
+                commitSamples(feedAgyAcpLines(lines, entry.agyAcpState, meta.startedAtMs, promptTimes, params.pricing));
+              }
+              ledgerDirty = true;
+            }
+          }
+          // 若 plain 与 gz 均不存在（日志已因保留期过期删除），直接保留已持久化的 committedTotal 与 recentSamples，不归零！
         }
       }
     }
+  }
+
+  // 统一从持久化账本聚合所有 attempt（含日志或控制目录已被保留策略清理的历史 attempt）
+  for (const [attemptKey, entry] of Object.entries(ledger.attempts)) {
+    const prevLen = entry.recentSamples.length;
+    if (prevLen > 0) {
+      const pruned = entry.recentSamples.filter(s => s.atMs >= cutoff7d);
+      if (pruned.length !== prevLen) {
+        entry.recentSamples = pruned;
+        ledgerDirty = true;
+      }
+    }
+    const resolvedAcctId = resolveAccountId(entry);
+    if (!resolvedAcctId) continue;
+    const bucket = accById.get(resolvedAcctId);
+    if (!bucket) continue;
+
+    mergeAccumInto(bucket.tot, entry.committedTotal);
+    for (const s of entry.recentSamples) {
+      if (s.atMs >= cutoff7d) addSampleToAccum(bucket.w7d, s);
+      if (s.atMs >= cutoff5h) addSampleToAccum(bucket.w5h, s);
+    }
+
+    // 仍在运行且尚未落盘 result/stopReason 的开放轮次动态计入（不污染 committedTotal，避免后续 result 到达时双计）
+    if (entry.engine === 'claude-code' && entry.claudeState?.openTurnAssistants.length) {
+      for (const s of claudeOpenTurnSamples(entry.claudeState, params.pricing)) {
+        addSampleToAccum(bucket.tot, s);
+        if (s.atMs >= cutoff7d) addSampleToAccum(bucket.w7d, s);
+        if (s.atMs >= cutoff5h) addSampleToAccum(bucket.w5h, s);
+      }
+    } else if (entry.engine === 'agy' && entry.agyAcpState?.pendingUsage) {
+      const s = agyPendingSample(entry.agyAcpState, params.pricing);
+      if (s) {
+        addSampleToAccum(bucket.tot, s);
+        if (s.atMs >= cutoff7d) addSampleToAccum(bucket.w7d, s);
+        if (s.atMs >= cutoff5h) addSampleToAccum(bucket.w5h, s);
+      }
+    }
+    void seenAttemptKeys.has(attemptKey);
+  }
+
+  if (ledgerDirty) {
+    saveUsageLedger(params.dataDir, ledger);
   }
 
   const result = new Map<string, CockpitAccountUsageSummary>();
