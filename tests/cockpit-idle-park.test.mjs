@@ -187,7 +187,11 @@ test('a Codex wake-up message stays visible as undelivered when thread/resume is
   assert.equal(sent.status, 202, JSON.stringify(sent.body));
   await until(() => h.stage().attempts === 2 && h.stage().status !== 'claimed' && h.stage().status !== 'ready');
   const view = h.session();
-  assert.deepEqual(view.pendingInputs.map(input => [input.text, input.delivered]), [['休眠后发的这条不能丢', false]]);
+  const failedRound = view.rounds.at(-1);
+  assert.equal(failedRound?.state, 'interrupted');
+  assert.deepEqual(failedRound?.inputs.map(input => [input.text, input.delivered]), [['休眠后发的这条不能丢', false]]);
+  assert.equal(failedRound?.error?.retryable, true);
+  assert.equal(view.pendingInputs.length, 0, 'failed wakeup is materialized as a failed round without duplicating in pendingInputs');
   assert.equal(view.canAccept, false, '还有没送达的消息时不能验收');
 });
 

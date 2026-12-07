@@ -38,6 +38,7 @@ function writeSyntheticClaudeSession(dataDir, stageId, attempt, toolOutputText) 
 
   const lines = [
     JSON.stringify({ type: 'system', subtype: 'init', session_id: `sess-${stageId}` }),
+    JSON.stringify({ type: 'user', isReplay: true, message: { role: 'user', content: `任务 ${stageId}` } }),
     JSON.stringify({
       type: 'assistant',
       message: {

@@ -7,6 +7,69 @@ export const SESSION_STATUS_PROMPT = '停下来时最后一行写 `状态：完�
 export const CODEX_THREAD_STATUS_PROMPT = `${SESSION_STATUS_PROMPT} 若当前线程处于活跃目标模式（Goal Mode），仅在目标完成、暂停或受阻停下时输出状态行，不要因单轮结束而提前放弃目标。`;
 export type SessionState = 'running' | 'question' | 'review' | 'waiting' | 'interrupted' | 'elsewhere' | 'accepted';
 export type SessionStepKind = 'text' | 'reasoning' | 'read' | 'search' | 'edit' | 'command' | 'compact' | 'goal_check' | 'other';
+export type SessionFaultKind = 'network' | 'auth' | 'quota' | 'user_cancelled' | 'process_fatal';
+
+export interface SessionRoundRetrySource {
+  attempt: number;
+  seq: number;
+  kind: 'inbox' | 'wakeup' | 'initial';
+  /** 不可变输入标识（用于唤醒/重启输入跨归档与跨 attempt 稳定追踪） */
+  inputId?: string;
+}
+
+export interface SessionRoundError {
+  kind: SessionFaultKind;
+  summary: string;
+  detail?: string;
+  /** 未产生文件/命令副作用时可直接原地重发原消息；有副作用时为 false，提示用户「继续执行」 */
+  retryable: boolean;
+  hadSideEffects?: boolean;
+  retrySource?: SessionRoundRetrySource;
+  accountId?: string;
+  accountLabel?: string;
+}
+
+export interface SessionFault {
+  kind: SessionFaultKind;
+  summary: string;
+  detail?: string;
+  at: string;
+  /** 为 true 时会话仍视为正常可对话：不弹「这次会话已中断 / 接回会话」，输入框保持开放 */
+  recoverable: boolean;
+  /** 底层恢复路径：live（进程存活直接发送）/ resume（原生会话透明续接）/ restart（首轮无 sessionId 透明重启） */
+  recoveryMode: 'live' | 'resume' | 'restart' | 'none';
+  accountId?: string;
+  accountLabel?: string;
+  accountKind?: string;
+}
+
+export type NativeSubagentStatus = 'running' | 'completed' | 'failed' | 'cancelled';
+
+export interface NativeSubagentStep {
+  kind: SessionStepKind;
+  name: string;
+  detail?: string;
+  status?: 'running' | 'ok' | 'failed';
+  at?: string;
+}
+
+export interface NativeSubagentRecord {
+  id: string;
+  engine: 'agy' | 'claude-code' | 'codex';
+  role: string;
+  typeName?: string;
+  title: string;
+  model?: string;
+  roundNumber: number;
+  status: NativeSubagentStatus;
+  startedAt?: string;
+  completedAt?: string;
+  lastActivityAt?: string;
+  liveActivity?: string;
+  recentSteps?: NativeSubagentStep[];
+  resultSummary?: string;
+  toolCallCount?: number;
+}
 
 export type SessionGoalStatus =
   | 'active'
@@ -171,8 +234,10 @@ export interface SessionInput {
   text: string;
   at: string;
   delivered: boolean;
+  attempt?: number;
   attachments?: AttachmentMeta[];
   skills?: SessionInputSkill[];
+  clientMessageId?: string;
 }
 export interface SessionSystemEvent {
   id: string;
@@ -283,6 +348,9 @@ export function inputAttachments(entry: Pick<InboxEntry, 'attachments'>): { atta
 export function inputSkills(entry: Pick<InboxEntry, 'skills'>): { skills?: SessionInputSkill[] } {
   return entry.skills?.length ? { skills: entry.skills } : {};
 }
+export function inputClientId(entry: Pick<InboxEntry, 'clientMessageId'>): { clientMessageId?: string } {
+  return typeof entry.clientMessageId === 'string' && entry.clientMessageId ? { clientMessageId: entry.clientMessageId } : {};
+}
 export interface SingleRequestMetric {
   outputTokens: number;
   durationMs: number;
@@ -340,6 +408,104 @@ export interface SessionRound {
   goalContinuation?: boolean;
   /** 本次目标模式下第几次自主续跑（从 1 开始） */
   goalContinuationIndex?: number;
+  /** 本轮结构化错误（断网 / 账号认证 / 限额 / 用户打断 / 进程异常） */
+  error?: SessionRoundError;
+}
+
+/** 判断一轮是否已经产生可能不可幂等重放的工具副作用（写入、执行命令、其他非只读工具或工作区改动） */
+export function roundHasSideEffects(round: Pick<SessionRound, 'steps' | 'diff'>): boolean {
+  if (round.diff?.files && round.diff.files > 0) return true;
+  if (round.diff?.error) return true;
+  return round.steps.some(step => {
+    if (['text', 'reasoning', 'read', 'search', 'compact', 'goal_check'].includes(step.kind)) return false;
+    if (step.kind === 'other' && step.name === '接口重试') return false;
+    return true;
+  });
+}
+
+export interface ClassifiedSessionFault {
+  kind: SessionFaultKind;
+  summary: string;
+  detail: string;
+  recoverable: boolean;
+}
+
+const SESSION_ALERT_AUTH_RE = /\b401\b|\b403\b|api[_ -]?key[_ -]?expired|invalid[_ -]?api[_ -]?key|authentication[_ -]?error|unauthorized|unauthenticated|forbidden|token[_ -]?expired|oauth.*expired|authenticate\s*失败|no browser is available|agy\s+acp\s+--login|sign-in redirect|invalid[_ -]?credentials|account.*expired|未登录|凭据已失效|凭据或额度曾报错|没有处于就绪状态的账号|暂无可用账号|已停用|认证失败|鉴权失败|登录失效|密钥无效|api\s*key\s*(?:无效|错误|缺失)/i;
+const SESSION_ALERT_QUOTA_RE = /\b429\b|rate[_ -]?limit|too many requests|insufficient[_ -]?quota|quota[_ -]?exceeded|individual\s+quota\s+reached|quota\s+reached|billing|credit\s+balance|spend[_ -]?limit|usage[_ -]?limit|限额冷却|余额不足|额度不足|额度已用尽|欠费/i;
+const SESSION_ALERT_NETWORK_RE = /\b(?:econnreset|etimedout|enotfound|eai_again|econnrefused|enetunreach|ehostunreach|epipe|esockettimedout|err_network|err_connection_\w+|err_socket_\w+|und_err_\w+|abort_err)\b|\b(?:502|503|504|529)\b|fetch failed|network\s*(?:error|is unreachable|unreachable|lost|down|timeout|disconnected)|socket\s*(?:hang up|closed|ended|disconnected|timeout)|stream\s*(?:disconnected|interrupted|closed|error|ended unexpectedly)|connection\s*(?:reset|refused|closed|lost|error|timed?\s*out|terminated|dropped|failed)|timed?\s*out|request timeout|bad gateway|service unavailable|gateway timeout|overloaded|upstream\s*(?:connect|error|timeout|reset|closed)|broken pipe|tls\s*handshake|ssl\s*error|unable to verify|proxy\s*(?:error|connection)|disconnected from|lost connection|网络(?:中断|异常|错误|不可用|超时|断开)|连接(?:断开|超时|失败|重置|中断|被拒绝)|无法连接|上游响应超时/i;
+
+/** 脱敏错误正文中的 Digest/Bearer/Basic/Token、Authorization 头、常见 API 密钥及键值对/JSON 敏感字段（支持转义引号，不截断以保留错误码分类） */
+export function redactSessionSecrets(raw: string): string {
+  return raw
+    .replace(/\b(Digest)\s+(?:[A-Za-z0-9_.-]+\s*=\s*(?:"(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*'|[^,\s;}\]\r\n]+)(?:\s*,\s*)?)+/gi, '$1 ***')
+    .replace(/\b((?:Proxy-)?Authorization\s*:\s*)(?:"(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*'|(?:Bearer|Basic|Digest|Token)\s+[^\r\n"',;}\]]+|[^\r\n"',;}\]]+)/gi, '$1***')
+    .replace(/\b(Bearer|Basic|Token)\s+[A-Za-z0-9._~+/=-]+/gi, '$1 ***')
+    .replace(/\b(?:sk|rk|pk|ak|ghp|gho|glpat|AIza)[A-Za-z0-9_-]{8,}\b/g, '***')
+    .replace(
+      /((?:["']?)(?:[A-Za-z0-9_.-]*(?:api[_-]?key|token|secret|password|passwd|credential|authorization))(?:["']?)\s*[:=]\s*)(?:"(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*'|[^\s"',;}{]+)/gi,
+      '$1***',
+    );
+}
+
+export function redactSessionErrorDetail(raw: string): string {
+  const cleaned = redactSessionSecrets(raw)
+    .replace(/\s+/g, ' ')
+    .trim();
+  return cleaned.length > 160 ? `${cleaned.slice(0, 159)}…` : cleaned;
+}
+
+/**
+ * 将运行时 / 退出报错归类为驾驶舱统一的会话故障类别：
+ * - auth / quota / network 均视为可恢复故障（会话保持存在、不走「接回会话」、输入框继续开放）；
+ * - 其他未知/环境/锁冲突类错误返回 undefined，由上层按 process_fatal 处理。
+ */
+export function classifySessionFault(rawText?: string | null): ClassifiedSessionFault | undefined {
+  if (typeof rawText !== 'string' || !rawText.trim()) return undefined;
+  const detail = redactSessionErrorDetail(rawText);
+  if (SESSION_ALERT_AUTH_RE.test(rawText)) {
+    return { kind: 'auth', summary: '账号认证失败或凭据已失效', detail, recoverable: true };
+  }
+  if (SESSION_ALERT_QUOTA_RE.test(rawText)) {
+    return { kind: 'quota', summary: '触发模型限额或频率限制', detail, recoverable: true };
+  }
+  if (SESSION_ALERT_NETWORK_RE.test(rawText)) {
+    return { kind: 'network', summary: '网络连接中断', detail, recoverable: true };
+  }
+  return undefined;
+}
+
+export function buildRoundError(
+  round: Pick<SessionRound, 'steps' | 'diff'>,
+  rawText: string | undefined,
+  opts: { userCancelled?: boolean; fallbackKind?: SessionFaultKind; fallbackSummary?: string } = {},
+): SessionRoundError {
+  const hadSideEffects = roundHasSideEffects(round);
+  if (opts.userCancelled) {
+    return {
+      kind: 'user_cancelled',
+      summary: '这一轮已手动打断',
+      retryable: !hadSideEffects,
+      hadSideEffects,
+    };
+  }
+  const classified = classifySessionFault(rawText);
+  if (classified) {
+    return {
+      kind: classified.kind,
+      summary: classified.summary,
+      detail: classified.detail,
+      retryable: !hadSideEffects,
+      hadSideEffects,
+    };
+  }
+  const detail = rawText?.trim() ? redactSessionErrorDetail(rawText) : undefined;
+  return {
+    kind: opts.fallbackKind ?? 'process_fatal',
+    summary: opts.fallbackSummary ?? (detail || '本轮执行失败'),
+    ...(detail ? { detail } : {}),
+    retryable: !hadSideEffects,
+    hadSideEffects,
+  };
 }
 
 /** 交接分隔的内容：谁交给谁、从第几次尝试接过来、补充说明 */
@@ -366,9 +532,9 @@ export function sessionConclusion(text: string): { state: 'question' | 'review' 
 
 export function sessionStepKind(name: string): SessionStepKind {
   if (['Read', 'ReadFile', 'read_file'].includes(name)) return 'read';
-  if (['Glob', 'Grep', 'Search', 'WebSearch', 'WebFetch'].includes(name)) return 'search';
-  if (['Edit', 'Write', 'NotebookEdit', 'apply_patch'].includes(name)) return 'edit';
-  if (['Bash', 'PowerShell', 'exec_command', 'shell_command'].includes(name)) return 'command';
+  if (['Glob', 'Grep', 'Search', 'WebSearch', 'WebFetch', 'search_web'].includes(name)) return 'search';
+  if (['Edit', 'Write', 'NotebookEdit', 'apply_patch', 'edit_file', 'write_file'].includes(name)) return 'edit';
+  if (['Bash', 'PowerShell', 'exec_command', 'shell_command', 'run_command'].includes(name)) return 'command';
   return 'other';
 }
 
@@ -377,6 +543,8 @@ export interface IncrementalReplayParser {
   /** Byte offset immediately after the last settled (completed) round. */
   readonly stableOffset: number;
   readonly stableRounds: SessionRound[];
+  /** Optional snapshot key per settled round (undefined skips consuming a diff snapshot, e.g. boundary-less early error). */
+  readonly stableSnapshotKeys?: ReadonlyArray<string | undefined>;
   /** Latest context window usage observed from the log stream, if any. */
   readonly contextUsage?: SessionContextUsage;
   /** Latest native or inferred Goal Mode state observed from the log stream, if any. */
@@ -401,6 +569,7 @@ export function cloneSessionRound(round: SessionRound): SessionRound {
     ...round,
     inputs: round.inputs.map(input => ({ ...input })),
     steps: round.steps.map(step => ({ ...step })),
+    ...(round.error ? { error: { ...round.error, ...(round.error.retrySource ? { retrySource: { ...round.error.retrySource } } : {}) } } : {}),
   };
 }
 
@@ -703,6 +872,9 @@ class ClaudeReplayParser implements IncrementalReplayParser {
   private _stableOffset = 0;
   private _consumedBytes = 0;
   private _stableRounds: SessionRound[] = [];
+  private _stableSnapshotKeys: Array<string | undefined> = [];
+  private snapshotSeq = 0;
+  private turnSawBoundaryOrOutput = false;
   private _contextUsage?: SessionContextUsage;
   private _goalState?: SessionGoalState;
   private _goalCleared = false;
@@ -736,6 +908,7 @@ class ClaudeReplayParser implements IncrementalReplayParser {
 
   get stableOffset(): number { return this._stableOffset; }
   get stableRounds(): SessionRound[] { return this._stableRounds; }
+  get stableSnapshotKeys(): ReadonlyArray<string | undefined> { return this._stableSnapshotKeys; }
   get contextUsage(): SessionContextUsage | undefined { return this._contextUsage ? { ...this._contextUsage } : undefined; }
   get goalState(): SessionGoalState | undefined { return cloneSessionGoalState(this._goalState); }
   get goalCleared(): boolean { return this._goalCleared; }
@@ -792,6 +965,9 @@ class ClaudeReplayParser implements IncrementalReplayParser {
     copy._stableOffset = this._stableOffset;
     copy._consumedBytes = this._consumedBytes;
     copy._stableRounds = this._stableRounds.slice();
+    copy._stableSnapshotKeys = this._stableSnapshotKeys.slice();
+    copy.snapshotSeq = this.snapshotSeq;
+    copy.turnSawBoundaryOrOutput = this.turnSawBoundaryOrOutput;
     copy._contextUsage = this._contextUsage ? { ...this._contextUsage } : undefined;
     copy._goalState = cloneSessionGoalState(this._goalState);
     copy._goalCleared = this._goalCleared;
@@ -890,7 +1066,10 @@ class ClaudeReplayParser implements IncrementalReplayParser {
       // 子代理的消息不是顶层轮次；仍由 CLI 自己的工具调用表示。
       if (event.parent_tool_use_id) continue;
       const ended = this.tracker.line(line);
-      if (isUserPromptSubmitHook(event)) this.turnHasPrompt = true;
+      if (isUserPromptSubmitHook(event)) {
+        this.turnHasPrompt = true;
+        this.turnSawBoundaryOrOutput = true;
+      }
       const hookPrompt = extractUserPromptSubmitHookPrompt(event);
       if (hookPrompt) {
         // Claude Code 2.1.x 在首轮思考完成后才延迟输出 user isReplay=true；
@@ -916,7 +1095,7 @@ class ClaudeReplayParser implements IncrementalReplayParser {
           this.activeCommandName = undefined;
           this.used.add(entryKey);
           const delivered = entryDelivered(entry, acked);
-          ensure().inputs.push({ seq: entry.seq, text: entry.text ?? formatClaudeCommandEnvelope(hookPrompt), at: entry.at, delivered, ...inputAttachments(entry), ...inputSkills(entry) });
+          ensure().inputs.push({ seq: entry.seq, text: entry.text ?? formatClaudeCommandEnvelope(hookPrompt), at: entry.at, delivered, ...inputAttachments(entry), ...inputSkills(entry), ...inputClientId(entry) });
           this.pendingHookMatches.push({ kind: 'prompt', entry, entryKey, hookPrompt, openedRound, hadStepsBefore });
           this.lastHookPrompt = undefined;
           continue;
@@ -1063,7 +1242,7 @@ class ClaudeReplayParser implements IncrementalReplayParser {
                 this._goalCleared = true;
               }
               const delivered = entryDelivered(entry, acked);
-              ensure().inputs.push({ seq: entry.seq, text: entry.text ?? formatClaudeCommandEnvelope(text), at: entry.at, delivered, ...inputAttachments(entry), ...inputSkills(entry) });
+              ensure().inputs.push({ seq: entry.seq, text: entry.text ?? formatClaudeCommandEnvelope(text), at: entry.at, delivered, ...inputAttachments(entry), ...inputSkills(entry), ...inputClientId(entry) });
             } else {
               this.turnHasPrompt = true;
               this.unmatchedUserTexts.add(text);
@@ -1109,6 +1288,8 @@ class ClaudeReplayParser implements IncrementalReplayParser {
           if (this.inCommandTurn || parsedGoal) continue;
         }
         if (this.inCommandTurn) continue;
+        // 与 agent-os-relay:227 严格同口径：<synthetic> 合成助手消息不算真实模型输出，不触发快照边界
+        if (!isSynthetic) this.turnSawBoundaryOrOutput = true;
         if (typeof event.message?.model === 'string' && event.message.model.trim()) {
           this.lastModel = event.message.model.trim();
         }
@@ -1134,7 +1315,8 @@ class ClaudeReplayParser implements IncrementalReplayParser {
         for (const [index, block] of event.message.content.entries()) {
           if (block.type === 'text' && block.text) {
             sawVisibleBlock = true;
-            round.steps.push({ kind: 'text', id: `${event.message.id ?? round.steps.length}-${index}`, name: '说明', text: block.text });
+            const safeText = isSynthetic ? redactSessionSecrets(block.text) : block.text;
+            round.steps.push({ kind: 'text', id: `${event.message.id ?? round.steps.length}-${index}`, name: '说明', text: safeText });
           }
           if (block.type === 'tool_use') {
             sawVisibleBlock = true;
@@ -1162,6 +1344,7 @@ class ClaudeReplayParser implements IncrementalReplayParser {
           this.turnSawAssistantUsage = false;
           this.turnOutputByMsgId.clear();
           this.turnAnonymousOutputSeq = 0;
+          this.turnSawBoundaryOrOutput = false;
           this._stableOffset = this._consumedBytes;
           continue;
         }
@@ -1177,9 +1360,30 @@ class ClaudeReplayParser implements IncrementalReplayParser {
         this.turnSawAssistantUsage = false;
         const round = ensure();
         delete round.thinkingTokens;
-        const answer = claudeResultText(event, Boolean(ended?.interrupted) || /^aborted/.test(String(event.terminal_reason ?? '')));
-        const conclusion = sessionConclusion(answer);
-        round.state = ended?.interrupted || event.is_error ? 'interrupted' : conclusion.state;
+        const isUserInterrupted = Boolean(ended?.interrupted) || /^aborted/.test(String(event.terminal_reason ?? ''));
+        // 首轮前置错误（无 UserPromptSubmit 与 user 回显）：把最早一条已送达（或唯一未消费）的输入挂回该失败轮，
+        // 避免原输入滞留 pendingInputs 导致会话停在 running 且缺失重试来源
+        if (event.is_error && !isUserInterrupted && round.inputs.length === 0) {
+          const unusedInputs = inputs.filter(entry => !this.used.has(inputKey(entry)));
+          const candidate = unusedInputs.find(entry => entryDelivered(entry, acked))
+            ?? (unusedInputs.length === 1 ? unusedInputs[0] : undefined);
+          if (candidate) {
+            this.used.add(inputKey(candidate));
+            round.inputs.push({
+              seq: candidate.seq,
+              text: candidate.text ?? candidateText(candidate) ?? '',
+              at: candidate.at,
+              delivered: entryDelivered(candidate, acked),
+              ...inputAttachments(candidate),
+              ...inputSkills(candidate),
+              ...inputClientId(candidate),
+            });
+          }
+        }
+        const answer = claudeResultText(event, isUserInterrupted);
+        const safeAnswer = event.is_error && !isUserInterrupted ? redactSessionSecrets(answer) : answer;
+        const conclusion = sessionConclusion(safeAnswer);
+        round.state = isUserInterrupted || event.is_error ? 'interrupted' : conclusion.state;
         round.conclusion = conclusion.text;
         round.durationMs = event.duration_ms;
         const resultOut = positiveInt((event.usage as { output_tokens?: unknown } | undefined)?.output_tokens);
@@ -1198,6 +1402,14 @@ class ClaudeReplayParser implements IncrementalReplayParser {
         // CLI 的最后一条 assistant 文字就是结论，不在折叠过程里重复一遍。
         if (round.steps.at(-1)?.kind === 'text' && round.steps.at(-1)?.text === answer) round.steps.pop();
         for (const step of round.steps) if (step.status === 'running') step.status = 'failed';
+        if (event.is_error && !isUserInterrupted) {
+          const rawErr = answer || (typeof event.error === 'string' ? event.error : undefined);
+          round.error = buildRoundError(round, rawErr);
+        }
+        // 与 agent-os-relay 同口径：既无 UserPromptSubmit 边界又无模型输出的早退 is_error 不写快照，不能占用后续轮次的 diff 槽位
+        const hasSnapshot = this.turnSawBoundaryOrOutput || !event.is_error;
+        this._stableSnapshotKeys.push(hasSnapshot ? `claude:${++this.snapshotSeq}` : undefined);
+        this.turnSawBoundaryOrOutput = false;
         for (const id of this.tools.keys()) this.retiredToolIds.add(id);
         this.tools.clear();
         this._stableRounds.push(round);
@@ -1243,7 +1455,7 @@ export function parseSessionRounds(log: string, entries: InboxEntry[], acked: nu
   const inputs = entries.filter(entry => entry.kind === 'prompt' || !entry.kind);
   // 不展开整个条目：line 是写给 CLI 的协议行，带附件时含 base64 图片
   return { rounds, pendingInputs: inputs.filter(entry => !used.has(inputKey(entry))).map(entry => ({ seq: entry.seq,
-    text: entry.text ?? '', at: entry.at, delivered: entryDelivered(entry, acked), ...inputAttachments(entry), ...inputSkills(entry) })),
+    text: entry.text ?? '', at: entry.at, delivered: entryDelivered(entry, acked), ...inputAttachments(entry), ...inputSkills(entry), ...inputClientId(entry) })),
     ...(parser.contextUsage ? { contextUsage: parser.contextUsage } : {}),
     ...(parser.goalState ? { goal: parser.goalState } : {}) };
 }

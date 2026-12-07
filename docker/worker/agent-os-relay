@@ -324,7 +324,7 @@ if (snapshots) {
     const localCommand = ended && engine === 'claude-code' && !sawClaudeBoundary && !sawClaudeModelOutput;
     if (ended && !localCommand) {
       if (engine === 'claude-code') {
-        if (!sawClaudeBoundary) throw new Error('Claude 没有触发 UserPromptSubmit，无法保证轮次快照边界');
+        if (!sawClaudeBoundary && !event.is_error) throw new Error('Claude 没有触发 UserPromptSubmit，无法保证轮次快照边界');
         const apiMs = Number(event.duration_api_ms);
         flushClaudePendingMsg(claudeRoundReqCount === 0 && Number.isFinite(apiMs) && apiMs > 0 ? apiMs : undefined);
         reqStartMs = null;

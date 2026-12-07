@@ -32,6 +32,7 @@ function writeMinimalAttempt(dataDir, stageId, attempt, outputText) {
   writeFileSync(join(receiptsDir, 'state.json'), JSON.stringify({ exitedAt: at, exitCode: 0 }));
   writeFileSync(join(logDir, `attempt-${attempt}.log`), [
     JSON.stringify({ type: 'system', subtype: 'init', session_id: `sess-${stageId}` }),
+    JSON.stringify({ type: 'user', isReplay: true, message: { role: 'user', content: 'hi' } }),
     JSON.stringify({ type: 'assistant', message: { id: 'm1', role: 'assistant', content: [{ type: 'text', text: outputText }] } }),
     JSON.stringify({ type: 'result', subtype: 'success', result: outputText }),
   ].join('\n') + '\n');

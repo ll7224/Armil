@@ -5,7 +5,7 @@ export type SessionState = 'running' | 'question' | 'review' | 'waiting' | 'inte
 /** 会话附件的公开信息（核心 AttachmentSchema）；内容按 id 经 GET /api/v1/attachments/<id> 读取 */
 export interface SessionAttachment { id: string; name: string; mediaType: string; size: number; kind: 'image' | 'file' }
 export interface SessionInputSkill { name: string; displayName?: string; scope?: string }
-export interface SessionInput { seq: number; text: string; at: string; delivered: boolean; attachments?: SessionAttachment[]; skills?: SessionInputSkill[] }
+export interface SessionInput { seq: number; text: string; at: string; delivered: boolean; attempt?: number; attachments?: SessionAttachment[]; skills?: SessionInputSkill[]; clientMessageId?: string }
 export interface SessionSystemEvent {
   id: string;
   seq: number;
@@ -155,11 +155,64 @@ export interface GoalActionResult {
   goal?: SessionGoalState;
 }
 
+export type SessionFaultKind = 'network' | 'auth' | 'quota' | 'user_cancelled' | 'process_fatal';
+export interface SessionRoundRetrySource {
+  attempt: number;
+  seq: number;
+  kind: 'inbox' | 'wakeup' | 'initial';
+  inputId?: string;
+}
+export interface SessionRoundError {
+  kind: SessionFaultKind;
+  summary: string;
+  detail?: string;
+  retryable: boolean;
+  hadSideEffects?: boolean;
+  retrySource?: SessionRoundRetrySource;
+  accountId?: string;
+  accountLabel?: string;
+}
+export interface SessionFault {
+  kind: SessionFaultKind;
+  summary: string;
+  detail?: string;
+  at: string;
+  recoverable: boolean;
+  recoveryMode: 'live' | 'resume' | 'restart' | 'none';
+  accountId?: string;
+  accountLabel?: string;
+  accountKind?: string;
+}
+export type NativeSubagentStatus = 'running' | 'completed' | 'failed' | 'cancelled';
+export interface NativeSubagentStep {
+  kind: SessionStep['kind'];
+  name: string;
+  detail?: string;
+  status?: 'running' | 'ok' | 'failed';
+  at?: string;
+}
+export interface NativeSubagentRecord {
+  id: string;
+  engine: 'agy' | 'claude-code' | 'codex';
+  role: string;
+  typeName?: string;
+  title: string;
+  model?: string;
+  roundNumber: number;
+  status: NativeSubagentStatus;
+  startedAt?: string;
+  completedAt?: string;
+  lastActivityAt?: string;
+  liveActivity?: string;
+  recentSteps?: NativeSubagentStep[];
+  resultSummary?: string;
+  toolCallCount?: number;
+}
 export interface SessionStep {
   kind: 'text' | 'reasoning' | 'read' | 'search' | 'edit' | 'command' | 'compact' | 'goal_check' | 'other'; id: string; name: string;
   text?: string; input?: Record<string, unknown>; output?: string; status?: 'running' | 'ok' | 'failed';
 }
-export interface SessionRound { number: number; inputs: SessionInput[]; steps: SessionStep[]; state: SessionState; conclusion?: string; durationMs?: number; outputTokens?: number; outputDurationMs?: number; lastRequestOutputTokens?: number; lastRequestDurationMs?: number; thinkingTokens?: number; source?: 'terminal'; goalContinuation?: boolean; goalContinuationIndex?: number; diff?: { attempt: number; index: number; files: number; additions: number; deletions: number; fileList?: LocalDiffFile[]; error?: string }; intervention?: { id: number; category: InterventionCategory; subtype: string; reason?: string };
+export interface SessionRound { number: number; inputs: SessionInput[]; steps: SessionStep[]; state: SessionState; conclusion?: string; durationMs?: number; outputTokens?: number; outputDurationMs?: number; lastRequestOutputTokens?: number; lastRequestDurationMs?: number; thinkingTokens?: number; source?: 'terminal'; goalContinuation?: boolean; goalContinuationIndex?: number; diff?: { attempt: number; index: number; files: number; additions: number; deletions: number; fileList?: LocalDiffFile[]; error?: string }; intervention?: { id: number; category: InterventionCategory; subtype: string; reason?: string }; error?: SessionRoundError;
   /** 这一轮实际说话的 Agent（本会话交接后同一会话里会有多个） */
   agent?: { id: string; engine: string };
   /** 本会话交接后目标 Agent 的第一轮：在它上方画交接分隔 */
@@ -714,6 +767,8 @@ export interface Session {
   pendingSwitch?: { requestId: string; agentId: string; fromAgentId?: string; note?: string; requestedAt: string; blocked?: string; fresh?: boolean };
   /** true 表示当前为侧栏轻量摘要，点开会话时按需拉取完整详情 */
   summaryOnly?: boolean;
+  fault?: SessionFault;
+  nativeSubagents?: NativeSubagentRecord[];
 }
 export interface CockpitItem { workItem: WorkItem; stage: StageTask; session: Session }
 export interface SessionArchiveResult {
@@ -886,6 +941,8 @@ export interface SessionStreamPatch {
   model?: SessionModelState;
   effort?: SessionEffortState;
   collaboration?: SessionCollaborationState | null;
+  fault?: SessionFault | null;
+  nativeSubagents?: NativeSubagentRecord[] | null;
   contextUsage?: SessionContextUsage;
   goal?: SessionGoalState | null;
   systemEvents?: SessionSystemEvent[];
@@ -952,6 +1009,14 @@ export function applySessionStreamPatch(item: CockpitItem, patch: SessionStreamP
   if (patch.collaboration !== undefined) {
     if (patch.collaboration === null) delete nextSession.collaboration;
     else nextSession.collaboration = patch.collaboration;
+  }
+  if (patch.fault !== undefined) {
+    if (patch.fault === null) delete nextSession.fault;
+    else nextSession.fault = patch.fault;
+  }
+  if (patch.nativeSubagents !== undefined) {
+    if (patch.nativeSubagents === null || !patch.nativeSubagents.length) delete nextSession.nativeSubagents;
+    else nextSession.nativeSubagents = patch.nativeSubagents;
   }
   if (patch.contextUsage !== undefined) nextSession.contextUsage = patch.contextUsage;
   if (patch.goal !== undefined) {
@@ -1783,6 +1848,11 @@ export function sessionLabel(item: CockpitItem): string {
   }
   if (item.stage.status === 'ready') return '正在准备';
   if (item.session.hibernated && item.session.resume?.available && item.session.state === 'interrupted') return '已休眠';
+  if (item.session.fault?.recoverable) {
+    if (item.session.fault.kind === 'network') return '网络中断';
+    if (item.session.fault.kind === 'auth') return '账号认证失败';
+    if (item.session.fault.kind === 'quota') return '触发限额';
+  }
   return { running: '运行中', question: '问你', review: '待验收', waiting: '这一轮结束，等你', interrupted: '已中断', elsewhere: '在别处继续', accepted: '已验收' }[item.session.state];
 }
 export function sessionGroups(items: CockpitItem[]): Array<{ key: 'waiting' | 'running' | 'elsewhere' | 'ended'; title: string; items: CockpitItem[] }> {

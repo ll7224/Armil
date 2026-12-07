@@ -240,6 +240,8 @@ export interface InboxEntry {
   attachments?: AttachmentMeta[];
   /** 这条消息显式调用的 Skill（公开摘要，供回放行内徽标显示） */
   skills?: Array<{ name: string; displayName?: string; scope?: string }>;
+  /** 客户端生成的幂等消息 ID，用于回包丢失重试去重与 SSE 对账 */
+  clientMessageId?: string;
   /** 维护类控制命令名（kind === 'command' 时记录，供系统事件条渲染） */
   commandName?: string;
   /** 结构化提问的回答（公开摘要：isSecret 的问题已打码），供卡片与回放显示 */
