@@ -1874,6 +1874,8 @@ button.session-switch-row[aria-checked="true"] { background: var(--handoff-soft)
   overflow: hidden;
   position: relative;
 }
+.ea-page-body { flex: 1; min-height: 0; display: flex; flex-direction: column; overflow: hidden; }
+.ea-modal-slot { display: contents; }
 
 .ea-icon-box { display: inline-grid; place-items: center; width: 24px; height: 24px; flex: none; }
 .ea-brand-glyph { display: inline-grid; place-items: center; width: 24px; height: 24px; flex: none; }
@@ -2435,6 +2437,7 @@ button.session-switch-row[aria-checked="true"] { background: var(--handoff-soft)
 .ea-modal-actions { display: flex; align-items: center; justify-content: flex-end; gap: 12px; margin-top: 8px; }
 .ea-login-flow { display: grid; gap: 12px; }
 .ea-auth-url-box { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; padding: 12px; border: 1px solid var(--border); border-radius: var(--radius-md); background: var(--surface); }
+.ea-auth-url-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; flex: none; }
 .ea-auth-url { flex: 1; min-width: 180px; font-family: var(--mono); font-size: 12px; word-break: break-all; }
 .ea-pty-box { border: 1px solid var(--border); border-radius: var(--radius-md); padding: 12px; background: var(--surface); }
 .ea-pty-box > summary { cursor: pointer; font-size: 14px; color: var(--text-secondary); }
