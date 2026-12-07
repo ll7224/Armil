@@ -66,19 +66,19 @@ export function createCockpitDelegationCoordinator(deps: DelegationRuntimeDeps):
     if (stage.status === 'claimed') {
       const live = await executor.liveState(stage);
       if (live.available) {
-        const seq = await executor.sendInput(stage, text, 'core', [], [], deliveryKey);
+        const seq = await executor.sendInput(stage, text, 'core', [], [], undefined, undefined, deliveryKey);
         store.recordStageInput(stage, seq, text, 'core');
         return;
       }
     }
     if ((executor.isParked(stage) || Boolean(executor.canWakeResume?.(stage))) && deps.controlWorkItem) {
-      executor.queueWakeupInput(stage, text, 'core', [], [], deliveryKey);
+      executor.queueWakeupInput(stage, text, 'core', [], [], undefined, undefined, deliveryKey);
       await deps.controlWorkItem(item.id, 'resume', { stageId: stage.id, attempt: stage.attempts }, 'core');
       store.recordStageInput(stage, 0, text, 'core');
       return;
     }
     // 兜底：直接尝试 sendInput
-    const seq = await executor.sendInput(stage, text, 'core', [], [], deliveryKey);
+    const seq = await executor.sendInput(stage, text, 'core', [], [], undefined, undefined, deliveryKey);
     store.recordStageInput(stage, seq, text, 'core');
   };
 

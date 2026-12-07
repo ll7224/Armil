@@ -33,13 +33,14 @@ import {
   type SessionCollaborationState,
 } from './delegation.js';
 import { createCodexReplayParser, parseCodexRolloutContextUsage, parseCodexRolloutRounds, type CodexReplayParser } from './codex-session.js';
-import { buildSessionSystemEventsState, cloneSessionGoalState, CODEX_THREAD_STATUS_PROMPT, createClaudeReplayParser, goalCapabilitiesForEngine, inputAttachments, inputSkills, mergeSessionContextUsage, parseClaudeProjectContextUsage, parseClaudeProjectRounds, selectSingleRequestMetric, SESSION_STATUS_PROMPT, syncRoundInputDelivery, type IncrementalReplayParser, type SessionContextUsage, type SessionGoalState, type SessionInput, type SessionRound, type SessionRoundHandoff, type SessionState, type SessionSystemEvent, type SingleRequestMetric } from './session.js';
+import { ClaudeNativeSubagentTracker, extractAgyNativeSubagents, extractCodexNativeSubagents } from './native-subagents.js';
+import { buildRoundError, buildSessionSystemEventsState, classifySessionFault, cloneSessionGoalState, CODEX_THREAD_STATUS_PROMPT, createClaudeReplayParser, goalCapabilitiesForEngine, inputAttachments, inputClientId, inputSkills, mergeSessionContextUsage, parseClaudeProjectContextUsage, parseClaudeProjectRounds, redactSessionSecrets, roundHasSideEffects, selectSingleRequestMetric, SESSION_STATUS_PROMPT, syncRoundInputDelivery, type IncrementalReplayParser, type NativeSubagentRecord, type SessionContextUsage, type SessionFault, type SessionGoalState, type SessionInput, type SessionRound, type SessionRoundError, type SessionRoundHandoff, type SessionRoundRetrySource, type SessionState, type SessionSystemEvent, type SingleRequestMetric } from './session.js';
 import { coerceStoredPermissionMode, defaultPermissionModeForEngine, normalizePermissionMode, type AgyPermissionMode, type CockpitPermissionMode, type UnifiedCockpitPermissionMode } from './permission.js';
 import { adaptEffortForModel, classifyRuntimeAlert, codexConfigFingerprint, codexConfigWatchFiles, isSessionModelEngine, normalizeRequestedEffort, normalizeRequestedModel, validateSessionEffort, validateSessionModel, type LocalModelCatalog, type SessionModelEngine, type SessionModelOption } from './session-model.js';
 import type { EngineAccountRegistry } from './engine-account-registry.js';
 import type { AccountPoolSelector } from './account-pool.js';
 import { applyAccountEnvironment, prepareAccountEnvironment } from './account-isolation.js';
-import type { LocalSkillCatalog, RuntimeCommandInfo, SkillRef } from './session-skills.js';
+import type { LocalSkillCatalog, RuntimeCommandInfo, SkillRef, SkillScope } from './session-skills.js';
 import type { AgentConfig, AgentEngine, ProjectConfig } from './config.js';
 import type { SessionHandoffSource, StageTask, TakeoverSnapshot, TaskStore, WorkItem } from './store.js';
 import { briefingWithSummarizer, buildHandoffBriefing, handoffStateLabel, type BriefingInput, type HandoffSummarizer } from './handoff-briefing.js';
@@ -81,8 +82,16 @@ import {
 export type LocalParkReason = 'idle' | 'account_changed' | 'manual' | 'lru' | 'version_changed' | 'config_changed';
 
 interface PendingWakeupPayload {
+  /** 不可变唤醒/重启输入标识，跨 pending -> archived 归档保持一致，并用于按请求 ID 撤销 */
+  id?: string;
+  /** 写入该唤醒/重启时对应的 stage.attempts，防止并发请求把同 attempt 在途唤醒误当旧文件归档 */
+  queuedForAttempt?: number;
+  /** 客户端生成的幂等消息 ID，用于回包丢失去重与 SSE 对账 */
+  clientMessageId?: string;
   rotationAccountId?: string;
   automatic?: boolean;
+  /** 首轮尚未建立原生会话时，由用户新发消息触发的透明重启提示词 */
+  restartPrompt?: boolean;
   kind: 'prompt' | 'command' | 'goal';
   actor: string;
   at: string;
@@ -99,6 +108,8 @@ interface PendingWakeupPayload {
   goalAction?: CodexWakeupGoalAction;
   /** 幂等投递去重键（如协作回传批次键） */
   deliveryKey?: string;
+  /** 归档到 failed-restarts.json 时保留当次失败原因（已脱敏），避免后续新轮次成功或报错覆盖历史原因 */
+  failedError?: string;
 }
 
 interface PendingGoalActionFile {
@@ -114,6 +125,7 @@ export interface LocalGoalActionResult {
   message?: string;
   seq?: number;
   goal?: SessionGoalState;
+  wakeupId?: string;
 }
 
 interface RetireRequestPayload {
@@ -226,6 +238,9 @@ interface LocalRecord {
   collabNonce?: string;
   collabHintInjected?: boolean;
   collabPolicySignature?: string;
+  /** 进程退出或失败时的脱敏错误原因（跨尝试、跨重启保留故障分类） */
+  exitError?: string;
+  exitAt?: string;
   isDelegationChild?: boolean;
   delegationMode?: DelegationMode;
   delegationParentWorkItemId?: string;
@@ -522,6 +537,7 @@ interface AttemptReplayCache {
   boundarySample: string;
   parser?: IncrementalReplayParser;
   codexParser?: CodexReplayParser;
+  claudeSubagents?: ClaudeNativeSubagentTracker;
   seenEntries?: InboxEntry[];
 }
 export interface LocalSessionWorkspace {
@@ -594,10 +610,29 @@ interface LocalCockpitSession {
   rotationNotice?: { fromAccount?: string; toAccount?: string; targetAccountId?: string; reason: string; hadSideEffects: boolean };
   /** 已登记、还没执行的本会话交接：这一轮结束后交给 agentId；blocked 为这一轮已结束、但 worktree 状态不允许交接（如 rebase 做到一半）的原因，处理好后自动交接 */
   pendingSwitch?: { requestId: string; agentId: string; fromAgentId?: string; note?: string; requestedAt: string; blocked?: string };
+  /** 当前会话结构化故障（断网 / 账号认证 / 限额等可恢复故障不弹接回会话，输入框保持开放） */
+  fault?: SessionFault;
+  /** 本会话由引擎原生发起的子智能体（agy invoke_subagent / Claude Agent / Codex collab） */
+  nativeSubagents?: NativeSubagentRecord[];
   collaboration?: SessionCollaborationState;
   approvals: ApprovalView[];
   /** true 表示当前对象为侧栏轻量摘要（未加载轮次正文、工具输出与详细介入记录），点开会话后按需拉取完整详情 */
   summaryOnly?: boolean;
+}
+
+export interface SessionWorkspaceViewMeta {
+  mode?: SessionWorkspaceMode;
+  baseRef?: string;
+  pinned?: boolean;
+  projectWorkspaceDir?: string;
+  projectBaseRef?: string;
+  includeChangeStatus?: boolean;
+  initialPrompt?: {
+    text: string;
+    at: string;
+    attachments?: AttachmentMeta[];
+    skills?: Array<{ name: string; displayName?: string; scope?: string }>;
+  };
 }
 
 export interface ProcessInventoryItem {
@@ -743,6 +778,7 @@ function computeRunningLastActivityAt(params: {
   lastTurnEndedAt?: string;
   inboxEntries: readonly InboxEntry[];
   lastRoundInputs?: readonly SessionInput[];
+  extraActivityMs?: number;
 }): string | undefined {
   const mtimeMs = (file?: string): number => {
     if (!file) return 0;
@@ -753,6 +789,7 @@ function computeRunningLastActivityAt(params: {
     mtimeMs(params.ackPath),
     mtimeMs(params.agyTranscriptPath),
     mtimeMs(params.codexRolloutPath),
+    params.extraActivityMs ?? 0,
     Date.parse(params.startedAt),
     Date.parse(params.lastTurnEndedAt ?? ''),
     ...params.inboxEntries.map(entry => Date.parse(entry.at)),
@@ -805,6 +842,7 @@ export class LocalStageExecutor implements StageExecutor {
   readonly worktrees: LocalWorktreeManager;
   private readonly agyAuth: AgyAuthAdapter;
   private readonly activeRuns = new Map<string, ActiveLocalRun>();
+  private readonly activeSubagentLogPaths = new Map<string, string[]>();
   private readonly pendingRetireKeys = new Set<string>();
   private processPrefsCache?: { version: string | undefined; value: ProcessPolicySettings; hasIdleOverride: boolean };
   private processGovernanceTimer?: ReturnType<typeof setInterval>;
@@ -1018,6 +1056,15 @@ export class LocalStageExecutor implements StageExecutor {
     const record = effective?.record;
     if (!record || record.handedOffAt || record.acceptedAt || record.switchedAt) return false;
     return this.resumeStateSync(stage).available;
+  }
+
+  /** 判断首轮尚未建立原生会话就失败的会话，是否可通过发消息或重试透明重启（不再锁死输入框） */
+  canRestartWithInput(stage: StageTask): boolean {
+    if (stage.status !== 'needs_attention' && stage.status !== 'failed') return false;
+    const resume = this.resumeStateSync(stage);
+    if (resume.available) return false;
+    const restart = this.restartStateCoreSync(stage, resume);
+    return restart.available && restart.kind === 'start';
   }
 
   /** 释放后台进程治理定时器（核心关闭或测试结束时调用） */
@@ -1810,7 +1857,7 @@ export class LocalStageExecutor implements StageExecutor {
     codexRolloutPath?: string,
     /** 这次尝试的进程已退出（见 maybeReconcileCodexRollout） */
     ended = false,
-  ): { rounds: SessionRound[]; snapshotKeys?: Array<string | undefined>; pendingInputs: SessionInput[]; contextUsage?: SessionContextUsage; goal?: SessionGoalState; goalCleared?: boolean; hasOpenWakeup?: boolean } {
+  ): { rounds: SessionRound[]; snapshotKeys?: Array<string | undefined>; pendingInputs: SessionInput[]; contextUsage?: SessionContextUsage; goal?: SessionGoalState; goalCleared?: boolean; hasOpenWakeup?: boolean; claudeSubagents?: ClaudeNativeSubagentTracker } {
     const engine = item.record.engine;
     const path = stageLogPath(this.options.dataDir, stage.id, item.attempt);
     const key = item.dir;
@@ -1858,29 +1905,41 @@ export class LocalStageExecutor implements StageExecutor {
         };
       }
       const parser = engine === 'agy' ? createAgyReplayParser() : createClaudeReplayParser();
+      const claudeSubagents = engine === 'claude-code' ? new ClaudeNativeSubagentTracker() : undefined;
       let parsedOffset = 0;
       let trailing = '';
       if (stat) {
         const split = this.splitCommittedLines(fullLog);
-        if (split.committedLines.length) parser.feedLines(split.committedLines, entries, acked);
+        if (split.committedLines.length) {
+          parser.feedLines(split.committedLines, entries, acked);
+          claudeSubagents?.feedLines(split.committedLines);
+        }
         parsedOffset = split.committedBytes;
         trailing = split.trailing;
       } else if (fullLog) {
-        parser.feedLines(fullLog.split('\n'), entries, acked);
+        const allLines = fullLog.split('\n');
+        parser.feedLines(allLines, entries, acked);
+        claudeSubagents?.feedLines(allLines);
       }
       parser.applyEntries?.(entries, acked);
       const tail = this.replayTailWithTrailing(parser, trailing, entries, acked);
+      const snapshotKeys = parser.stableSnapshotKeys
+        ? [...parser.stableSnapshotKeys, ...tail.rounds.map(() => undefined)]
+        : undefined;
       return {
         stageId: stage.id,
         engine, archiveVersion, inode: stat ? String(stat.ino) : '-', size, estimatedBytes: 0,
         tailOffset: parser.stableOffset, parsedOffset,
         stableRounds: [...syncRoundInputDelivery(parser.stableRounds, entries, acked)],
         tailRounds: tail.rounds,
+        ...(snapshotKeys ? { snapshotKeys } : {}),
         ...(tail.contextUsage ? { contextUsage: tail.contextUsage } : {}),
         ...(tail.goal ? { goal: tail.goal } : {}),
         ...(tail.goalCleared ? { goalCleared: true } : {}),
         headSample: samples.head, boundarySample: samples.boundary,
-        parser, seenEntries: entries.map(entry => ({ ...entry })),
+        parser,
+        ...(claudeSubagents ? { claudeSubagents } : {}),
+        seenEntries: entries.map(entry => ({ ...entry })),
       };
     };
 
@@ -1917,7 +1976,10 @@ export class LocalStageExecutor implements StageExecutor {
       if (size > cache.size || cache.parsedOffset < size) {
         const chunk = this.readLogRange(path, cache.parsedOffset);
         const split = this.splitCommittedLines(chunk);
-        if (split.committedLines.length) cache.parser.feedLines(split.committedLines, entries, acked);
+        if (split.committedLines.length) {
+          cache.parser.feedLines(split.committedLines, entries, acked);
+          cache.claudeSubagents?.feedLines(split.committedLines);
+        }
         cache.parsedOffset += split.committedBytes;
         trailing = split.trailing;
       }
@@ -1930,6 +1992,9 @@ export class LocalStageExecutor implements StageExecutor {
         cache.stableRounds = [...syncRoundInputDelivery(cache.parser.stableRounds, entries, acked)];
         cache.tailOffset = cache.parser.stableOffset;
         cache.tailRounds = tail.rounds;
+        cache.snapshotKeys = cache.parser.stableSnapshotKeys
+          ? [...cache.parser.stableSnapshotKeys, ...tail.rounds.map(() => undefined)]
+          : undefined;
         cache.contextUsage = tail.contextUsage;
         cache.goal = tail.goal;
         cache.goalCleared = tail.goalCleared;
@@ -1961,7 +2026,7 @@ export class LocalStageExecutor implements StageExecutor {
     const pendingInputs = engine === 'codex' && cache.pendingInputs !== undefined
       ? cache.pendingInputs
       : this.inputEntries(entries).filter(entry => !used.has(entry.seq)).map(entry => ({
-          seq: entry.seq, text: entry.text ?? '', at: entry.at, delivered: (entry as InboxEntry & { delivered?: boolean }).delivered ?? entry.seq <= acked, ...inputAttachments(entry), ...inputSkills(entry),
+          seq: entry.seq, text: entry.text ?? '', at: entry.at, delivered: (entry as InboxEntry & { delivered?: boolean }).delivered ?? entry.seq <= acked, ...inputAttachments(entry), ...inputSkills(entry), ...inputClientId(entry),
         }));
     const hasOpenWakeup = Boolean(cache.parser?.hasOpenWakeup);
     return {
@@ -1972,6 +2037,7 @@ export class LocalStageExecutor implements StageExecutor {
       ...(cache.goal ? { goal: cloneSessionGoalState(cache.goal) } : {}),
       ...(cache.goalCleared ? { goalCleared: true } : {}),
       ...(hasOpenWakeup ? { hasOpenWakeup: true } : {}),
+      ...(cache.claudeSubagents ? { claudeSubagents: cache.claudeSubagents } : {}),
     };
   }
 
@@ -2318,8 +2384,14 @@ export class LocalStageExecutor implements StageExecutor {
           : (sameEngineSettings ? settingsSource?.requestedEffort : undefined) ?? workItem.effort,
     );
     const sessionId = previousSessionId ?? (agent.engine === 'claude-code' ? randomUUID() : undefined);
-    const pendingWakeupPath = resuming && !switching && previousDir ? join(previousDir, 'pending-wakeup.json') : undefined;
-    const pendingWakeup = pendingWakeupPath ? readJson<PendingWakeupPayload>(pendingWakeupPath) : undefined;
+    const prevAttemptDir = stage.attempts > 1 ? join(this.options.dataDir, 'control', `${stage.id}-a${stage.attempts - 1}`) : undefined;
+    const stageRestartPath = !resuming && !switching && stage.attempts > 1 ? this.restartInputFilePath(stage.id) : undefined;
+    const stageRestartPayload = stageRestartPath ? readJson<PendingWakeupPayload>(stageRestartPath) : undefined;
+    const wakeupSearchDir = resuming && !switching ? previousDir : (!resuming && !switching && stage.attempts > 1 ? (previousDir ?? prevAttemptDir) : undefined);
+    const pendingWakeupPath = stageRestartPayload ? stageRestartPath : (wakeupSearchDir ? join(wakeupSearchDir, 'pending-wakeup.json') : undefined);
+    const rawPendingWakeup = stageRestartPayload ?? (pendingWakeupPath ? readJson<PendingWakeupPayload>(pendingWakeupPath) : undefined);
+    const pendingWakeup = rawPendingWakeup && (resuming || rawPendingWakeup.restartPrompt) ? rawPendingWakeup : undefined;
+    const restartWakeupPrompt = Boolean(!resuming && !switching && pendingWakeup?.restartPrompt && pendingWakeup.kind === 'prompt');
     const resolveEnv = this.options.env ? { ...process.env, ...this.options.env } : process.env;
     const engineKey = isSessionModelEngine(agent.engine) ? agent.engine : undefined;
     const registryCommand = engineKey ? this.options.engineAccounts?.effectiveCommand(engineKey) : undefined;
@@ -2399,40 +2471,68 @@ export class LocalStageExecutor implements StageExecutor {
     const cliVersion = agent.engine === 'codex'
       ? codexBinaryInfo?.version
       : this.options.modelCatalog?.engineStatus(agent.engine as 'claude-code' | 'codex' | 'agy')?.version;
-    const initialGoalMode = !resuming && !switching && !isDelegationChild && workItem.goalMode?.enabled ? workItem.goalMode : undefined;
+    const initialGoalMode = !resuming && !switching && !restartWakeupPrompt && !isDelegationChild && workItem.goalMode?.enabled ? workItem.goalMode : undefined;
+    const restartGoalAction = restartWakeupPrompt && !isDelegationChild && pendingWakeup?.goalAction?.kind === 'set' ? pendingWakeup.goalAction : undefined;
+    const resumeGoalSet = resuming && !switching && !isDelegationChild && pendingWakeup?.goalAction?.kind === 'set' ? pendingWakeup.goalAction : undefined;
     const parentCollabEnabled = !isDelegationChild && Boolean(workItem.collaboration?.enabled);
     const parentCollabAttachment = parentCollabEnabled
       ? this.delegationHooks?.attachParentSession(workItem.id, stage.id, stage.attempts)
       : undefined;
+    const initialGoalObjective = initialGoalMode
+      ? (initialGoalMode.objective?.trim() || workItem.goal).trim()
+      : restartGoalAction
+        ? (restartGoalAction.objective?.trim() || pendingWakeup?.label?.trim() || workItem.goal).trim()
+        : undefined;
+    const wakeupIsGoalPrompt = Boolean(
+      pendingWakeup?.goalAction?.kind === 'set'
+      || (typeof pendingWakeup?.promptText === 'string' && /^\s*\/goal(?=$|\s)/i.test(pendingWakeup.promptText)),
+    );
+    const initialGoalBypassesAgyCollabPrefix = agent.engine === 'agy'
+      && !resuming
+      && !switching
+      && Boolean((initialGoalMode || restartGoalAction) && initialGoalObjective);
     const needsResumeCollabHint = Boolean(
       parentCollabAttachment
       && !previous?.collabHintInjected
       && ((agent.engine === 'codex' && Boolean(previousSessionId)) || (agent.engine === 'agy' && resuming && !switching)),
     );
-    const wakeupInjectsCollabHint = needsResumeCollabHint && Boolean(pendingWakeup && pendingWakeup.kind === 'prompt');
+    // agy 目标模式唤醒必须保证 `/goal` 位于行首（parseAgyGoalPrompt 严格校验行首），绝不拼接协作提示前缀，也不提前标记 collabHintInjected
+    const wakeupInjectsCollabHint = needsResumeCollabHint
+      && Boolean(pendingWakeup && pendingWakeup.kind === 'prompt')
+      && !(agent.engine === 'agy' && wakeupIsGoalPrompt);
     const collabHintInjected = parentCollabAttachment
       ? (agent.engine === 'claude-code'
         || Boolean(previous?.collabHintInjected)
-        || !needsResumeCollabHint
+        || (!needsResumeCollabHint && !initialGoalBypassesAgyCollabPrefix)
         || wakeupInjectsCollabHint)
       : undefined;
-    const initialGoalObjective = initialGoalMode ? (initialGoalMode.objective?.trim() || workItem.goal).trim() : undefined;
+    const effectiveGoalBudget = initialGoalMode ? initialGoalMode.tokenBudget : restartGoalAction?.tokenBudget;
     const nowIso = new Date().toISOString();
-    const initialRecordGoal: SessionGoalState | undefined = initialGoalMode && initialGoalObjective
+    const initialRecordGoal: SessionGoalState | undefined = (initialGoalMode || restartGoalAction) && initialGoalObjective
       ? {
           objective: initialGoalObjective,
           status: 'active',
-          ...(agent.engine === 'codex' && initialGoalMode.tokenBudget !== undefined ? { tokenBudget: initialGoalMode.tokenBudget } : {}),
+          ...(agent.engine === 'codex' && effectiveGoalBudget !== undefined ? { tokenBudget: effectiveGoalBudget } : {}),
           startedAt: nowIso,
           updatedAt: nowIso,
           source: 'user',
           capabilities: goalCapabilitiesForEngine(agent.engine),
         }
-      : resuming && !switching && previous?.goal && !previous.goalCleared
-        ? (pendingWakeup?.goalAction?.kind === 'clear' || pendingWakeup?.commandName === 'goal-cancel'
-            ? { ...cloneSessionGoalState(previous.goal)!, status: 'cancelling', pendingAction: 'clear', updatedAt: nowIso }
-            : cloneSessionGoalState(previous.goal))
-        : undefined;
+      : resumeGoalSet
+        ? {
+            objective: (resumeGoalSet.objective?.trim() || pendingWakeup?.label?.trim() || workItem.goal).trim(),
+            status: 'active',
+            ...(agent.engine === 'codex' && resumeGoalSet.tokenBudget !== undefined ? { tokenBudget: resumeGoalSet.tokenBudget } : {}),
+            startedAt: nowIso,
+            updatedAt: nowIso,
+            source: 'user',
+            capabilities: goalCapabilitiesForEngine(agent.engine),
+          }
+        : resuming && !switching && previous?.goal && !previous.goalCleared
+          ? (pendingWakeup?.goalAction?.kind === 'clear' || pendingWakeup?.commandName === 'goal-cancel'
+              ? { ...cloneSessionGoalState(previous.goal)!, status: 'cancelling', pendingAction: 'clear', updatedAt: nowIso }
+              : cloneSessionGoalState(previous.goal))
+          : undefined;
     const record: LocalRecord = {
       engine: agent.engine,
       ...(sessionId ? { sessionId } : {}),
@@ -2500,35 +2600,49 @@ export class LocalStageExecutor implements StageExecutor {
       // 开会话时带的附件与显式引用 Skill：接着会话时不再发提示词，也就不再送达
       // 交接时送达的是交接请求带的附件
       const delivered = switching ? this.attachments.deliver(workItem.id, switchRequest!.attachments ?? [])
+        : restartWakeupPrompt ? (pendingWakeup!.attachments ?? [])
         : resuming ? [] : this.attachments.deliver(workItem.id, workItem.attachments ?? []);
-      const initialSkills: CodexSkillInput[] = !resuming && !switching && workItem.skills?.length ? workItem.skills : [];
-      const shownSkills = initialSkills.length
-        ? { skills: initialSkills.map(s => ({ name: s.name, ...(s.displayName ? { displayName: s.displayName } : {}), ...(s.scope ? { scope: s.scope } : {}) })) }
-        : {};
+      const initialSkills: CodexSkillInput[] = restartWakeupPrompt
+        ? (pendingWakeup!.codexSkills ?? [])
+        : !resuming && !switching && workItem.skills?.length ? workItem.skills : [];
+      const shownSkills = restartWakeupPrompt && pendingWakeup!.skills?.length
+        ? { skills: pendingWakeup!.skills }
+        : initialSkills.length
+          ? { skills: initialSkills.map(s => ({ name: s.name, ...(s.displayName ? { displayName: s.displayName } : {}), ...(s.scope ? { scope: s.scope } : {}) })) }
+          : {};
       const shown = { ...(delivered.length ? { attachments: delivered.map(publicAttachment) } : {}), ...shownSkills };
       const switchStage = switching ? { ...stage, resumedFrom: effectiveResumedFrom } : stage;
       const agyCollabPrefix = agent.engine === 'agy' && parentCollabAttachment && !resuming && !switching
         ? `${parentCollabAttachment.hintText}\n\n`
         : '';
-      const basePrompt = `${agyCollabPrefix}${withAttachmentNote(switching ? await this.switchBriefing(switchStage, workItem, switchRequest!, native?.attempt, previous!) : stagePrompt(workItem, stage, agent, execution.approvals, execution.briefing), delivered)}${codexStatusInThread ? '' : `\n\n${SESSION_STATUS_PROMPT}`}`;
-      // Claude Code / agy 新建目标会话必须以行首 `/goal <目标>` 启动且不拼接破坏停止钩子的状态行后缀
-      const goalWirePrompt = initialGoalMode && initialGoalObjective
+      const basePrompt = restartWakeupPrompt
+        ? `${agyCollabPrefix}${pendingWakeup!.promptText}`
+        : `${agyCollabPrefix}${withAttachmentNote(switching ? await this.switchBriefing(switchStage, workItem, switchRequest!, native?.attempt, previous!) : stagePrompt(workItem, stage, agent, execution.approvals, execution.briefing), delivered)}${codexStatusInThread ? '' : `\n\n${SESSION_STATUS_PROMPT}`}`;
+      // Claude Code / agy 新建目标会话或重试原目标必须以行首 `/goal <目标>` 启动且不拼接破坏停止钩子的状态行后缀
+      const goalWirePrompt = (initialGoalMode || restartGoalAction) && initialGoalObjective
         ? withAttachmentNote(`/goal ${initialGoalObjective}`, delivered)
         : undefined;
       const prompt = (agent.engine === 'claude-code' || agent.engine === 'agy') && goalWirePrompt
         ? goalWirePrompt
         : basePrompt;
       /** 会话页上这条输入显示的文字：交接时是你写的交接要求 */
-      const promptLabel = switching ? switchRequest!.note?.trim() || SWITCH_DEFAULT_LABEL : workItem.goal;
+      const promptLabel = switching ? switchRequest!.note?.trim() || SWITCH_DEFAULT_LABEL : restartWakeupPrompt ? pendingWakeup!.label : workItem.goal;
       /** 交接时总要发一条交接说明；普通续接不发提示词 */
       const sendsPrompt = !resuming || switching;
       if (sendsPrompt && agent.engine === 'claude-code') {
-        inbox.send(claudeUserLine(prompt, inlineImages(delivered)), { kind: 'prompt', actor: 'admin', text: promptLabel, ...shown });
+        inbox.send(claudeUserLine(prompt, inlineImages(delivered)), {
+          kind: 'prompt',
+          actor: 'admin',
+          text: promptLabel,
+          ...(restartWakeupPrompt && pendingWakeup?.clientMessageId ? { clientMessageId: pendingWakeup.clientMessageId } : {}),
+          ...shown,
+        });
       } else if (resuming && !switching && pendingWakeup && agent.engine === 'claude-code') {
         const wakeAttachments = pendingWakeup.attachments ?? [];
         const wakeShown = {
           ...(pendingWakeup.publicAttachments?.length ? { attachments: pendingWakeup.publicAttachments } : {}),
           ...(pendingWakeup.skills?.length ? { skills: pendingWakeup.skills } : {}),
+          ...(pendingWakeup.clientMessageId ? { clientMessageId: pendingWakeup.clientMessageId } : {}),
         };
         inbox.send(claudeUserLine(pendingWakeup.promptText, inlineImages(wakeAttachments)), {
           kind: pendingWakeup.kind === 'command' && pendingWakeup.isMaintenanceCommand ? 'command' : 'prompt',
@@ -2540,25 +2654,27 @@ export class LocalStageExecutor implements StageExecutor {
         });
       }
       if (agent.engine === 'codex') {
+        const restartClientId = restartWakeupPrompt ? pendingWakeup?.clientMessageId : undefined;
+        const restartInputId = restartWakeupPrompt ? pendingWakeup?.id : undefined;
         if (sendsPrompt) {
-          if (initialGoalMode && initialGoalObjective) {
+          if ((initialGoalMode || restartGoalAction) && initialGoalObjective) {
             const hasRichInput = delivered.length > 0 || initialSkills.length > 0;
             saveCodexPrompt(dir, basePrompt, promptLabel, delivered, initialSkills, 'admin', undefined, {
               kind: 'set',
               objective: initialGoalObjective,
-              ...(initialGoalMode.tokenBudget !== undefined ? { tokenBudget: initialGoalMode.tokenBudget } : {}),
-              ...(hasRichInput ? { withInitialPrompt: true } : {}),
-            });
+              ...(effectiveGoalBudget !== undefined ? { tokenBudget: effectiveGoalBudget } : {}),
+              ...(hasRichInput || restartGoalAction?.withInitialPrompt ? { withInitialPrompt: true } : {}),
+            }, restartClientId, restartInputId);
           } else {
-            saveCodexPrompt(dir, basePrompt, promptLabel, delivered, initialSkills);
+            saveCodexPrompt(dir, basePrompt, promptLabel, delivered, initialSkills, undefined, undefined, undefined, restartClientId, restartInputId);
           }
         } else if (resuming && !switching && pendingWakeup && pendingWakeup.kind === 'prompt') {
           const codexWakePromptText = wakeupInjectsCollabHint && parentCollabAttachment
             ? `${parentCollabAttachment.hintText}\n\n${pendingWakeup.promptText}`
             : pendingWakeup.promptText;
-          saveCodexPrompt(dir, codexWakePromptText, pendingWakeup.label, pendingWakeup.attachments ?? [], pendingWakeup.codexSkills ?? [], pendingWakeup.actor);
+          saveCodexPrompt(dir, codexWakePromptText, pendingWakeup.label, pendingWakeup.attachments ?? [], pendingWakeup.codexSkills ?? [], pendingWakeup.actor, undefined, pendingWakeup.goalAction, pendingWakeup.clientMessageId, pendingWakeup.id);
         } else if (resuming && !switching && pendingWakeup && pendingWakeup.kind === 'goal' && pendingWakeup.goalAction) {
-          saveCodexPrompt(dir, pendingWakeup.promptText, pendingWakeup.label, [], [], pendingWakeup.actor, undefined, pendingWakeup.goalAction);
+          saveCodexPrompt(dir, pendingWakeup.promptText, pendingWakeup.label, pendingWakeup.attachments ?? [], pendingWakeup.codexSkills ?? [], pendingWakeup.actor, undefined, pendingWakeup.goalAction, pendingWakeup.clientMessageId, pendingWakeup.id);
         } else if (resuming && !switching && pendingWakeup && pendingWakeup.kind === 'command'
           && (pendingWakeup.commandName === 'compact' || pendingWakeup.commandName === 'review')) {
           saveCodexPrompt(
@@ -2588,6 +2704,8 @@ export class LocalStageExecutor implements StageExecutor {
         ...(previousSessionId ? { resumeSessionId: previousSessionId } : {}),
         ...(sendsPrompt && !previousSessionId ? {
           promptText: prompt, promptLabel,
+          ...(restartWakeupPrompt && pendingWakeup?.id ? { promptInputId: pendingWakeup.id } : {}),
+          ...(restartWakeupPrompt && pendingWakeup?.clientMessageId ? { promptClientMessageId: pendingWakeup.clientMessageId } : {}),
           ...(delivered.length ? { promptAttachments: delivered } : {}),
           ...(shownSkills.skills ? { promptSkills: shownSkills.skills } : {}),
         } : {}),
@@ -2601,6 +2719,8 @@ export class LocalStageExecutor implements StageExecutor {
             ? `${parentCollabAttachment.hintText}\n\n${pendingWakeup.promptText}`
             : pendingWakeup.promptText,
           wakeupPromptLabel: pendingWakeup.label,
+          ...(pendingWakeup.id ? { wakeupPromptInputId: pendingWakeup.id } : {}),
+          ...(pendingWakeup.clientMessageId ? { wakeupPromptClientMessageId: pendingWakeup.clientMessageId } : {}),
           wakeupPromptActor: pendingWakeup.actor,
           wakeupPromptKind: pendingWakeup.kind === 'command' ? 'command' : 'prompt',
           ...(pendingWakeup.commandName ? { wakeupPromptCommandName: pendingWakeup.commandName } : {}),
@@ -2861,14 +2981,14 @@ export class LocalStageExecutor implements StageExecutor {
     return { output: stopped.output, switchTo: request };
   }
 
-  queueRotationConfirmation(stage: StageTask, item: WorkItem, attempt: number): void {
+  queueRotationConfirmation(stage: StageTask, item: WorkItem, attempt: number): string {
     const notice = this.record(stage)?.rotationNotice;
     const engine = this.sessionEngine(stage);
     if (!engine || !notice?.hadSideEffects || !notice.targetAccountId || stage.attempts !== attempt || !['needs_attention', 'failed'].includes(stage.status)) throw new Error('没有待确认的账号轮换');
     const pick = this.options.accountPool?.pickAccount({ engine, projectId: item.projectId, sessionAccountId: notice.targetAccountId, sessionAccountPinned: true });
     if (pick?.kind !== 'picked' || (item.accountPinned && item.accountId !== notice.targetAccountId)) throw new Error(pick?.kind === 'none' ? pick.reason : '会话账号锁定已变化');
     const text = '请先核对上一轮已执行的操作与当前改动，只继续未完成的部分，不要重做已完成的操作。';
-    this.writePendingWakeupAtomic(stage, { kind: 'prompt', actor: 'admin', at: new Date().toISOString(), label: text, promptText: text, rotationAccountId: pick.account.id });
+    return this.writePendingWakeupAtomic(stage, { kind: 'prompt', actor: 'admin', at: new Date().toISOString(), label: text, promptText: text, rotationAccountId: pick.account.id });
   }
 
   private async follow(execution: StageExecution): Promise<StageResult> {
@@ -2987,11 +3107,14 @@ export class LocalStageExecutor implements StageExecutor {
     let switchWorktreeCheckedAt = 0;
     let lastWakeupCheckedTranscript: string | undefined;
     let lastLongRunCheckedAt = 0;
+    let lastSubagentCheckAt = 0;
+    let lastSubagentSig = '';
     const handleAccountFailure = (engine: SessionModelEngine, errText: string, isFreshLine = true) => {
       if (!isFreshLine || !record.accountId || !this.options.accountPool || !this.options.engineAccounts) return;
       const outcome = this.options.accountPool.recordRuntimeFailure(engine, record.accountId, errText);
-      if (outcome.transitioned !== 'cooling') return;
-      // 目标模式执行期间遇到限额/冷却：保守暂停并提示，绝不跨账号自动轮换（GM-02）
+      if (outcome.transitioned !== 'cooling' && outcome.transitioned !== 'auth_expired') return;
+      const isAuthFailure = outcome.transitioned === 'auth_expired';
+      // 目标模式执行期间遇到限额/认证异常：保守暂停并提示，绝不跨账号自动轮换（GM-02）
       const activeView = this.session(stage);
       if (activeView.goal?.status === 'active') {
         const latest = this.record(stage) ?? record;
@@ -3001,7 +3124,7 @@ export class LocalStageExecutor implements StageExecutor {
         const pausedGoal: SessionGoalState = {
           ...activeView.goal,
           status: 'usageLimited',
-          statusDetail: `${outcome.summary ?? '触发限额'}（目标模式已保守暂停，未自动跨号轮换）`,
+          statusDetail: `${outcome.summary ?? (isAuthFailure ? '账号认证失效' : '触发限额')}（目标模式已保守暂停，未自动跨号轮换）`,
           updatedAt: new Date().toISOString(),
         };
         writeJson(join(this.dir(stage), 'local.json'), { ...latest, goal: pausedGoal, goalCleared: false });
@@ -3019,7 +3142,7 @@ export class LocalStageExecutor implements StageExecutor {
         modelHint: record.requestedModel !== 'default' ? record.requestedModel : undefined,
       });
       if (nextPick.kind !== 'picked') {
-        if (record.isDelegationChild) {
+        if (record.isDelegationChild && !isAuthFailure) {
           this.delegationHooks?.onChildRateLimited(stage.id, outcome.summary ?? errText);
         }
         return;
@@ -3028,19 +3151,22 @@ export class LocalStageExecutor implements StageExecutor {
       const lastRound = view.rounds.at(-1);
       const safeInput = this.safeRotationInput(stage, lastRound);
       const hadSideEffects = !safeInput;
+      // 账号认证失效（401/403）仅在本轮无副作用时才自动切号重试；已有工具副作用则留在原会话给用户手动确认/切号
+      if (isAuthFailure && hadSideEffects) return;
       const latest = this.record(stage) ?? record;
+      const reasonLabel = isAuthFailure ? '认证失效' : '触发限额';
       const notice = {
         fromAccount: latest.accountName ?? latest.authAccountLabel ?? latest.accountId,
         toAccount: nextPick.account.label, targetAccountId: nextPick.account.id,
-        reason: outcome.summary ?? '触发限额',
+        reason: outcome.summary ?? reasonLabel,
         hadSideEffects,
       };
       writeJson(join(this.dir(stage), 'local.json'), { ...latest, failedInputSeq: safeInput?.seq, rotationNotice: notice });
       writeJson(join(this.dir(stage), 'retire-request.json'), {
         reason: 'account_changed',
         message: hadSideEffects
-          ? `账号「${notice.fromAccount}」触发限额，已准备切换至「${notice.toAccount}」；因本轮已执行工具操作，请核对改动后继续`
-          : `账号「${notice.fromAccount}」触发限额，准备以「${notice.toAccount}」重试本轮`,
+          ? `账号「${notice.fromAccount}」${reasonLabel}，已准备切换至「${notice.toAccount}」；因本轮已执行工具操作，请核对改动后继续`
+          : `账号「${notice.fromAccount}」${reasonLabel}，准备以「${notice.toAccount}」重试本轮`,
         nextAccountKey: nextPick.account.id,
         requestedAt: new Date().toISOString(),
       } satisfies RetireRequestPayload);
@@ -3155,7 +3281,7 @@ export class LocalStageExecutor implements StageExecutor {
                 const next: LocalRecord = {
                   ...latest,
                   requestedModel: latest.runtimeModel ?? 'default',
-                  modelError: modelResp.error,
+                  modelError: modelResp.error ? redactSessionSecrets(modelResp.error) : modelResp.error,
                   modelSettledSeq: match.seq,
                 };
                 writeJson(join(this.dir(stage), 'local.json'), next);
@@ -3178,7 +3304,7 @@ export class LocalStageExecutor implements StageExecutor {
                 const next: LocalRecord = {
                   ...latest,
                   requestedEffort: latest.runtimeEffort ?? 'default',
-                  effortError: effortResp.error,
+                  effortError: effortResp.error ? redactSessionSecrets(effortResp.error) : effortResp.error,
                   effortSettledSeq: match.seq,
                 };
                 writeJson(join(this.dir(stage), 'local.json'), next);
@@ -3253,13 +3379,28 @@ export class LocalStageExecutor implements StageExecutor {
           }
         }
         const turnEnded = record.engine === 'agy'
-          ? Boolean(event.id !== undefined && !event.method && event.result && Object.hasOwn(event.result, 'stopReason'))
+          ? Boolean(event.id !== undefined && !event.method && (
+            (event.result && Object.hasOwn(event.result, 'stopReason'))
+            || (event.error && inbox.entries().some(e => e.seq === Number(event.id) && e.method === 'session/prompt'))
+          ))
           : record.engine === 'codex' ? event.method === 'turn/completed' : event.type === 'result';
+        // 仅在真正正常落定轮次时写 lastTurnEndedAt；首轮报错早退（is_error / RPC error）只推进 lastResultOffset，
+        // 避免无原生会话的零副作用失败轮被误判为“已有历史对话”而锁死透明重启
+        const turnSettledCleanly = record.engine === 'agy'
+          ? Boolean(event.id !== undefined && !event.method && event.result && Object.hasOwn(event.result, 'stopReason'))
+          : record.engine === 'codex'
+            ? Boolean(event.method === 'turn/completed' && !(event.params?.turn as { error?: unknown } | undefined)?.error)
+            : Boolean(event.type === 'result' && !event.is_error);
         if (turnEnded) {
           const latest = this.record(stage)!;
           if (processedOffset > (latest.lastResultOffset ?? 0)) {
             const agySessionId = this.agyState(this.dir(stage))?.sessionId;
-            writeJson(join(this.dir(stage), 'local.json'), { ...latest, ...(agySessionId ? { sessionId: agySessionId } : {}), lastResultOffset: processedOffset, lastTurnEndedAt: new Date().toISOString() });
+            writeJson(join(this.dir(stage), 'local.json'), {
+              ...latest,
+              ...(agySessionId ? { sessionId: agySessionId } : {}),
+              lastResultOffset: processedOffset,
+              ...(turnSettledCleanly ? { lastTurnEndedAt: new Date().toISOString() } : {}),
+            });
             lastActivityAt = Date.now();
             turnSettledInBatch = true;
           }
@@ -3665,20 +3806,28 @@ export class LocalStageExecutor implements StageExecutor {
             writeJson(join(this.dir(stage), 'local.json'), { ...latest, switchedAt: request.requestedAt });
             return { output: '', switchTo: request };
           }
+          const safeExitError = redactSessionSecrets(exitReason);
           if (latest.rotationNotice) {
             await this.stopRecord(latest, this.dir(stage));
-            return this.afterRotationStop(stage, execution, latest, { output: '', needsAttention: exitReason });
+            return this.afterRotationStop(stage, execution, latest, { output: '', needsAttention: safeExitError });
           }
           if (record.engine === 'claude-code' || record.engine === 'codex' || record.engine === 'agy') {
             this.options.modelCatalog?.recordRuntimeAlert(record.engine, exitReason);
+            if (latest.accountId) {
+              this.options.accountPool?.recordRuntimeFailure(record.engine, latest.accountId, exitReason);
+            }
+          }
+          if (latest.exitError !== safeExitError) {
+            writeJson(join(this.dir(stage), 'local.json'), { ...latest, exitError: safeExitError, exitAt: new Date().toISOString() });
+            this.sessionCache.delete(stage.id);
           }
           if (record.isDelegationChild) {
             this.delegationHooks?.onChildRoundSettled(stage.id, {
               sessionState: 'failed',
-              error: exitReason,
+              error: safeExitError,
             });
           }
-          return { output: view.rounds.at(-1)?.conclusion ?? '', needsAttention: exitReason };
+          return { output: view.rounds.at(-1)?.conclusion ?? '', needsAttention: safeExitError };
         }
         const processes = this.processStates(record, this.dir(stage), { allowCached: true });
         const receiptPath = join(this.dir(stage), 'receipts', 'state.json');
@@ -3702,6 +3851,19 @@ export class LocalStageExecutor implements StageExecutor {
           if (await this.waitForExitReceipt(this.dir(stage))) continue;
           this.cleanupAgyHome(this.dir(stage));
           return { output: this.session(stage).rounds.at(-1)?.conclusion ?? '', needsAttention: '本机会话进程已中断，原 worktree 与会话记录已保留' };
+        }
+        if (record.engine === 'agy' && Date.now() - lastSubagentCheckAt >= 1_000) {
+          lastSubagentCheckAt = Date.now();
+          const trackedPaths = this.activeSubagentLogPaths.get(stage.id);
+          if (trackedPaths?.length) {
+            const sig = trackedPaths.map(p => `${p}:${fileVersion(p) ?? '-'}`).join('|');
+            if (sig !== lastSubagentSig) {
+              lastSubagentSig = sig;
+              lastActivityAt = Date.now();
+              execution.onActivity?.();
+              this.notifySessionChange(stage.id);
+            }
+          }
         }
         await waitTick(this.sessionListeners.has(stage.id) ? 50 : 100);
       }
@@ -3853,7 +4015,7 @@ export class LocalStageExecutor implements StageExecutor {
     initialPermissionMode: CockpitPermissionMode = 'auto',
     initialModel = 'default',
     initialEffort = 'default',
-    workspaceMeta?: { mode?: SessionWorkspaceMode; baseRef?: string; pinned?: boolean; projectWorkspaceDir?: string; projectBaseRef?: string; includeChangeStatus?: boolean },
+    workspaceMeta?: SessionWorkspaceViewMeta,
   ) {
     if (!stage.attempts) return this.sessionUncached(stage, initialPermissionMode, [], initialModel, initialEffort, workspaceMeta).value;
     const chain = this.sessionChain(stage);
@@ -4275,13 +4437,179 @@ export class LocalStageExecutor implements StageExecutor {
     return Boolean(this.replayAttempt({ attempt: stage.attempts, dir: record.controlDir, record }, stage, attemptEntries, attemptAcked).hasOpenWakeup);
   }
 
+  private retriedFilePath(stageId: string): string {
+    return join(this.options.dataDir, 'control', `${stageId}-retried.json`);
+  }
+
+  private restartInputFilePath(stageId: string): string {
+    return join(this.options.dataDir, 'control', `${stageId}-restart-input.json`);
+  }
+
+  private failedRestartsFilePath(stageId: string): string {
+    return join(this.options.dataDir, 'control', `${stageId}-failed-restarts.json`);
+  }
+
+  private clientInputsFilePath(stageId: string): string {
+    return join(this.options.dataDir, 'control', `${stageId}-client-inputs.json`);
+  }
+
+  /**
+   * 查询已受理的客户端幂等消息 ID，区分“已提交调度/投递”与“已写输入文件但核心在调度前崩溃”。
+   * 若仅落盘了未调度的 pending-wakeup.json / restart-input.json 且阶段仍停在失败/待处理态，返回 pendingDispatch 供上层按原文件补完一次调度。
+   */
+  lookupClientInput(
+    stageId: string,
+    clientMessageId: string,
+    stage?: StageTask,
+  ): { seq: number; at: string; pendingDispatch?: { mode: 'resume' | 'retry'; wakeupId?: string; attempt: number } } | undefined {
+    if (!clientMessageId) return undefined;
+    const raw = readJson<{ entries?: Array<{ id: string; seq: number; at: string }> }>(this.clientInputsFilePath(stageId));
+    if (Array.isArray(raw?.entries)) {
+      const found = raw.entries.find(e => e && e.id === clientMessageId);
+      if (found) return { seq: found.seq, at: found.at };
+    }
+    const stageBlocked = Boolean(stage && (stage.status === 'needs_attention' || stage.status === 'failed'));
+    const stageRestart = readJson<PendingWakeupPayload>(this.restartInputFilePath(stageId));
+    if (stageRestart?.clientMessageId === clientMessageId) {
+      const needsDispatch = Boolean(
+        stageBlocked
+        && stage
+        && (stageRestart.queuedForAttempt === undefined
+          ? !this.isProvablyStaleWakeup(stageRestart, stage)
+          : stageRestart.queuedForAttempt === stage.attempts),
+      );
+      return {
+        seq: 0,
+        at: stageRestart.at,
+        ...(needsDispatch ? { pendingDispatch: { mode: 'retry' as const, wakeupId: stageRestart.id, attempt: stage!.attempts } } : {}),
+      };
+    }
+    const failedRestarts = readJson<PendingWakeupPayload[]>(this.failedRestartsFilePath(stageId));
+    if (Array.isArray(failedRestarts)) {
+      const foundRestart = failedRestarts.find(wk => wk?.clientMessageId === clientMessageId);
+      if (foundRestart) return { seq: 0, at: foundRestart.at };
+    }
+    const candidateDirs = new Set<string>();
+    const effectiveDir = stage ? this.effectiveAttempt(stage)?.dir : undefined;
+    if (stage) {
+      if (effectiveDir) candidateDirs.add(effectiveDir);
+      for (let attempt = stage.attempts; attempt >= Math.max(1, stage.attempts - 5); attempt--) {
+        candidateDirs.add(join(this.options.dataDir, 'control', `${stageId}-a${attempt}`));
+      }
+    } else {
+      const controlRoot = join(this.options.dataDir, 'control');
+      if (existsSync(controlRoot)) {
+        const prefix = `${stageId}-a`;
+        const attempts = readdirSync(controlRoot)
+          .filter(name => name.startsWith(prefix))
+          .map(name => Number(name.slice(prefix.length)))
+          .filter(n => Number.isInteger(n) && n > 0)
+          .sort((a, b) => b - a)
+          .slice(0, 6);
+        for (const attempt of attempts) {
+          candidateDirs.add(join(controlRoot, `${stageId}-a${attempt}`));
+        }
+      }
+    }
+    for (const dir of candidateDirs) {
+      if (!existsSync(dir)) continue;
+      const pendingWakeup = readJson<PendingWakeupPayload>(join(dir, 'pending-wakeup.json'));
+      if (pendingWakeup?.clientMessageId === clientMessageId) {
+        const needsDispatch = Boolean(
+          stageBlocked
+          && stage
+          && (!effectiveDir || dir === effectiveDir)
+          && (pendingWakeup.queuedForAttempt === undefined
+            ? !this.isProvablyStaleWakeup(pendingWakeup, stage, dir)
+            : pendingWakeup.queuedForAttempt === stage.attempts),
+        );
+        return {
+          seq: 0,
+          at: pendingWakeup.at,
+          ...(needsDispatch ? { pendingDispatch: { mode: 'resume' as const, wakeupId: pendingWakeup.id, attempt: stage!.attempts } } : {}),
+        };
+      }
+      const failedWakeups = readJson<PendingWakeupPayload[]>(join(dir, 'failed-wakeups.json'));
+      if (Array.isArray(failedWakeups)) {
+        const foundWakeup = failedWakeups.find(wk => wk?.clientMessageId === clientMessageId);
+        if (foundWakeup) return { seq: 0, at: foundWakeup.at };
+      }
+      const codexPrompt = readCodexPrompt(dir);
+      if (codexPrompt?.clientMessageId === clientMessageId) {
+        const rec = readJson<LocalRecord>(join(dir, 'local.json'));
+        return { seq: 0, at: rec?.startedAt ?? new Date().toISOString() };
+      }
+      const agy = this.agyState(dir);
+      if (agy?.wakeupPromptClientMessageId === clientMessageId || agy?.promptClientMessageId === clientMessageId) {
+        const rec = readJson<LocalRecord>(join(dir, 'local.json'));
+        return { seq: 0, at: rec?.startedAt ?? new Date().toISOString() };
+      }
+      const inbox = new AttemptInbox(dir);
+      const inboxEntry = inbox.entries().find(e => e.clientMessageId === clientMessageId);
+      if (inboxEntry) {
+        return { seq: inboxEntry.seq, at: inboxEntry.at };
+      }
+    }
+    return undefined;
+  }
+
+  /** 持久化已受理的客户端幂等消息 ID（保留最近 64 条） */
+  recordClientInput(stageId: string, clientMessageId: string | undefined, seq: number): void {
+    if (!clientMessageId) return;
+    const file = this.clientInputsFilePath(stageId);
+    mkdirSync(dirname(file), { recursive: true, mode: 0o700 });
+    const raw = readJson<{ entries?: Array<{ id: string; seq: number; at: string }> }>(file);
+    const list = Array.isArray(raw?.entries) ? raw.entries.filter(e => e && e.id !== clientMessageId) : [];
+    list.push({ id: clientMessageId, seq, at: new Date().toISOString() });
+    writeJson(file, { entries: list.slice(-64) });
+  }
+
+  private retrySourceKey(source: SessionRoundRetrySource): string {
+    return source.inputId ? `id:${source.inputId}` : `${source.attempt}:${source.kind}:${source.seq}`;
+  }
+
+  private readRetriedKeys(stageId: string): Set<string> {
+    const raw = readJson<{ keys?: string[] }>(this.retriedFilePath(stageId));
+    return new Set(Array.isArray(raw?.keys) ? raw.keys.filter((k): k is string => typeof k === 'string') : []);
+  }
+
+  isInputRetried(stageId: string, source: SessionRoundRetrySource): boolean {
+    const keys = this.readRetriedKeys(stageId);
+    return keys.has(this.retrySourceKey(source));
+  }
+
+  /** 原地重试成功后登记旧的零副作用失败条目，避免时间线重复显示两条相同用户消息 */
+  markInputRetried(stage: StageTask, source: SessionRoundRetrySource): void {
+    const file = this.retriedFilePath(stage.id);
+    mkdirSync(dirname(file), { recursive: true, mode: 0o700 });
+    const keys = this.readRetriedKeys(stage.id);
+    const key = this.retrySourceKey(source);
+    if (keys.has(key)) return;
+    keys.add(key);
+    writeJson(file, { keys: [...keys] });
+    this.sessionCache.delete(stage.id);
+    this.notifySessionChange(stage.id);
+  }
+
+  /** 推导当前 agy 执行允许读取的 brain 根目录列表（严禁放开整个宿主 HOME） */
+  private agyAllowedBrainRoots(record: LocalRecord): string[] {
+    const roots = new Set<string>();
+    roots.add(join(this.agyHome(), '.gemini', 'antigravity-cli', 'brain'));
+    roots.add(join(record.controlDir, 'agy-home', '.gemini', 'antigravity-cli', 'brain'));
+    if (record.accountId && this.options.engineAccounts) {
+      const acctEnv = this.options.engineAccounts.runtimeEngineEnv('agy');
+      if (acctEnv?.HOME) roots.add(join(acctEnv.HOME, '.gemini', 'antigravity-cli', 'brain'));
+    }
+    return [...roots];
+  }
+
   private sessionUncached(
     stage: StageTask,
     initialPermissionMode: CockpitPermissionMode,
     providedChain: Array<{ attempt: number; dir: string; record: LocalRecord }>,
     initialModel = 'default',
     initialEffort = 'default',
-    workspaceMeta?: { mode?: SessionWorkspaceMode; baseRef?: string; pinned?: boolean; projectWorkspaceDir?: string; projectBaseRef?: string; includeChangeStatus?: boolean },
+    workspaceMeta?: SessionWorkspaceViewMeta,
   ): { value: LocalCockpitSession; currentAttemptRounds: SessionRound[] } {
     const normalizedInitialModel = normalizeRequestedModel(initialModel);
     const normalizedInitialEffort = normalizeRequestedEffort(initialEffort);
@@ -4312,6 +4640,9 @@ export class LocalStageExecutor implements StageExecutor {
     const orderedRounds: SessionRound[] = [];
     const currentAttemptRounds: SessionRound[] = [];
     const orderedSystemEvents: SessionSystemEvent[] = [];
+    const claudeNativeSubagents: NativeSubagentRecord[] = [];
+    const retriedKeys = this.readRetriedKeys(stage.id);
+    const wakingNow = stage.status === 'ready' && (Boolean(stage.resumeRequest) || stage.attempts > 0);
     let pendingInputs: SessionInput[] = [];
     let contextUsage: SessionContextUsage | undefined;
     let goalState: SessionGoalState | undefined;
@@ -4529,12 +4860,184 @@ export class LocalStageExecutor implements StageExecutor {
         };
         const enrichedRound = Object.keys(metricsPatch).length ? { ...round, ...metricsPatch } : round;
         const isGitSnapshot = Boolean(snapshot && item.record.isGitRepo !== false && (snapshot.tree || snapshot.error));
-        orderedRounds.push(isGitSnapshot && snapshot
+        let finalRound: SessionRound = isGitSnapshot && snapshot
           ? { ...enrichedRound, diff: { attempt: item.attempt, index: snapshotIndex, files: snapshot.files.length,
               additions: snapshot.files.reduce((sum, file) => sum + file.additions, 0), deletions: snapshot.files.reduce((sum, file) => sum + file.deletions, 0),
               ...(snapshot.files.length ? { fileList: snapshot.files.slice(0, 50) } : {}),
               ...(snapshot.error ? { error: snapshot.error } : {}) } }
-          : enrichedRound);
+          : enrichedRound;
+        const abortedByProcessExit = attemptEnded && !hadProtocolSettlement && finalRound.state === 'interrupted';
+        if (finalRound.error || abortedByProcessExit) {
+          const itemReceipt = readJson<{ error?: string }>(join(item.dir, 'receipts', 'state.json'));
+          const attemptErrText = item.record.exitError
+            ?? itemReceipt?.error
+            ?? (item === latestChainItem ? (stage.attentionReason ?? stage.error) : undefined);
+          const hadSideEffects = roundHasSideEffects(finalRound);
+          const multiInput = finalRound.inputs.length > 1;
+          const retryable = !hadSideEffects && !multiInput;
+          const firstInput = finalRound.inputs[0];
+          const retrySource: SessionRoundRetrySource | undefined = firstInput
+            ? { attempt: item.attempt, seq: firstInput.seq, kind: 'inbox' }
+            : undefined;
+          const acctMeta = item.record.accountId
+            ? { accountId: item.record.accountId, accountLabel: item.record.accountName ?? item.record.authAccountLabel ?? item.record.accountId }
+            : {};
+          if (finalRound.error && finalRound.error.kind !== 'user_cancelled') {
+            const baseErr: SessionRoundError = {
+              ...finalRound.error,
+              hadSideEffects,
+              retryable,
+              ...(retrySource && !finalRound.error.retrySource ? { retrySource } : {}),
+              ...acctMeta,
+            };
+            finalRound = { ...finalRound, error: baseErr };
+            if (baseErr.retryable && baseErr.retrySource && retriedKeys.has(this.retrySourceKey(baseErr.retrySource))) {
+              continue;
+            }
+          } else if (!finalRound.error && abortedByProcessExit) {
+            const baseErr: SessionRoundError = {
+              ...buildRoundError(finalRound, attemptErrText),
+              hadSideEffects,
+              retryable,
+              ...(retrySource ? { retrySource } : {}),
+              ...acctMeta,
+            };
+            finalRound = { ...finalRound, error: baseErr };
+            if (baseErr.retryable && baseErr.retrySource && retriedKeys.has(this.retrySourceKey(baseErr.retrySource))) {
+              continue;
+            }
+          }
+        }
+        orderedRounds.push(finalRound);
+      }
+      if (attemptEnded) {
+        // 保留已结束尝试中尚未进入轮次的全部用户输入（断网 / 账号报错 / 握手失败时绝不丢消息）
+        const itemReceipt = readJson<{ error?: string }>(join(item.dir, 'receipts', 'state.json'));
+        const attemptErrText = item.record.exitError
+          ?? itemReceipt?.error
+          ?? (item === latestChainItem ? (stage.attentionReason ?? stage.error) : undefined);
+        const acctMeta = item.record.accountId
+          ? { accountId: item.record.accountId, accountLabel: item.record.accountName ?? item.record.authAccountLabel ?? item.record.accountId }
+          : {};
+        const orphans: Array<{ input: SessionInput; source: SessionRoundRetrySource }> = [];
+        for (const p of replay.pendingInputs) {
+          orphans.push({ input: p, source: { attempt: item.attempt, seq: p.seq, kind: 'inbox' } });
+        }
+        if (item.record.engine === 'codex'
+          && !orphans.length
+          && !item.record.switchedFrom
+          && !attemptEntries.some(entry =>
+            entry.kind === 'prompt'
+            || entry.method === 'thread/compact/start'
+            || entry.method === 'review/start'
+            || entry.method === 'thread/goal/set'
+            || entry.method === 'thread/goal/clear')) {
+          const codexPrompt = readCodexPrompt(item.dir);
+          if (codexPrompt && !codexPrompt.command && (!codexPrompt.goalAction || codexPrompt.goalAction.kind === 'set')) {
+            orphans.push({
+              input: {
+                seq: 0,
+                text: codexPrompt.label ?? codexPrompt.text,
+                at: item.record.startedAt,
+                delivered: false,
+                ...(codexPrompt.attachments?.length ? { attachments: codexPrompt.attachments.map(publicAttachment) } : {}),
+                ...(codexPrompt.skills?.length ? { skills: codexPrompt.skills.map(s => ({ name: s.name, ...(s.displayName ? { displayName: s.displayName } : {}), ...(s.scope ? { scope: s.scope } : {}) })) } : {}),
+                ...(codexPrompt.clientMessageId ? { clientMessageId: codexPrompt.clientMessageId } : {}),
+              },
+              source: { attempt: item.attempt, seq: 0, kind: 'wakeup', inputId: codexPrompt.inputId ?? `codex-prompt:a${item.attempt}` },
+            });
+          }
+        }
+        if (item.record.engine === 'agy'
+          && !orphans.length
+          && !attemptEntries.some(entry => entry.method === 'session/prompt')) {
+          const itemAgy = item === latestChainItem ? agyState : this.agyState(item.dir);
+          if (itemAgy?.wakeupPromptText && itemAgy.wakeupPromptKind !== 'command' && !item.record.switchedFrom) {
+            orphans.push({
+              input: {
+                seq: 0,
+                text: itemAgy.wakeupPromptLabel ?? itemAgy.wakeupPromptText,
+                at: item.record.startedAt,
+                delivered: false,
+                ...(itemAgy.wakeupPromptAttachments?.length ? { attachments: itemAgy.wakeupPromptAttachments.map(publicAttachment) } : {}),
+                ...(itemAgy.wakeupPromptSkills?.length ? { skills: itemAgy.wakeupPromptSkills } : {}),
+                ...(itemAgy.wakeupPromptClientMessageId ? { clientMessageId: itemAgy.wakeupPromptClientMessageId } : {}),
+              },
+              source: { attempt: item.attempt, seq: 0, kind: 'wakeup', inputId: itemAgy.wakeupPromptInputId ?? `agy-wakeup:a${item.attempt}` },
+            });
+          } else if (itemAgy?.promptText && !item.record.switchedFrom) {
+            orphans.push({
+              input: {
+                seq: 0,
+                text: itemAgy.promptLabel ?? itemAgy.promptText,
+                at: item.record.startedAt,
+                delivered: false,
+                ...(itemAgy.promptAttachments?.length ? { attachments: itemAgy.promptAttachments.map(publicAttachment) } : {}),
+                ...(itemAgy.promptSkills?.length ? { skills: itemAgy.promptSkills } : {}),
+                ...(itemAgy.promptClientMessageId ? { clientMessageId: itemAgy.promptClientMessageId } : {}),
+              },
+              source: { attempt: item.attempt, seq: 0, kind: 'wakeup', inputId: itemAgy.promptInputId ?? `agy-prompt:a${item.attempt}` },
+            });
+          }
+        }
+        if (!wakingNow && !isParkedCurrent) {
+          const archivedWakeups = readJson<PendingWakeupPayload[]>(join(item.dir, 'failed-wakeups.json'));
+          if (Array.isArray(archivedWakeups)) {
+            archivedWakeups.forEach((wk, idx) => {
+              if (wk && wk.kind === 'prompt') {
+                orphans.push({
+                  input: {
+                    seq: -(idx + 1),
+                    text: wk.label,
+                    at: wk.at,
+                    delivered: false,
+                    ...(wk.publicAttachments?.length ? { attachments: wk.publicAttachments } : {}),
+                    ...(wk.skills?.length ? { skills: wk.skills } : {}),
+                    ...(wk.clientMessageId ? { clientMessageId: wk.clientMessageId } : {}),
+                  },
+                  source: { attempt: item.attempt, seq: -(idx + 1), kind: 'wakeup', ...(wk.id ? { inputId: wk.id } : {}) },
+                });
+              }
+            });
+          }
+          const itemWakeup = readJson<PendingWakeupPayload>(join(item.dir, 'pending-wakeup.json'));
+          if (itemWakeup && itemWakeup.kind === 'prompt') {
+            const dup = itemWakeup.id
+              ? orphans.some(o => o.source.inputId === itemWakeup.id)
+              : orphans.some(o => !o.source.inputId && o.source.seq === 0 && o.input.text === itemWakeup.label);
+            if (!dup) {
+              orphans.push({
+                input: {
+                  seq: 0,
+                  text: itemWakeup.label,
+                  at: itemWakeup.at,
+                  delivered: false,
+                  ...(itemWakeup.publicAttachments?.length ? { attachments: itemWakeup.publicAttachments } : {}),
+                  ...(itemWakeup.skills?.length ? { skills: itemWakeup.skills } : {}),
+                  ...(itemWakeup.clientMessageId ? { clientMessageId: itemWakeup.clientMessageId } : {}),
+                },
+                source: { attempt: item.attempt, seq: 0, kind: 'wakeup', ...(itemWakeup.id ? { inputId: itemWakeup.id } : {}) },
+              });
+            }
+          }
+        }
+        for (const orphan of orphans) {
+          if (retriedKeys.has(this.retrySourceKey(orphan.source))) continue;
+          const errInfo: SessionRoundError = {
+            ...buildRoundError({ steps: [] }, attemptErrText, { fallbackSummary: '消息未能送达' }),
+            retryable: true,
+            hadSideEffects: false,
+            retrySource: orphan.source,
+            ...acctMeta,
+          };
+          orderedRounds.push({
+            number: 0,
+            inputs: [orphan.input],
+            steps: [],
+            state: 'interrupted',
+            error: errInfo,
+          });
+        }
       }
       if (attemptEntries.some(e => e.kind === 'command')) {
         // 旧尝试或已中断的当前尝试不会再执行排队的命令
@@ -4544,18 +5047,143 @@ export class LocalStageExecutor implements StageExecutor {
       }
       const terminal = this.terminalData(chain, item.attempt);
       orderedRounds.push(...terminal.rounds);
-      // 本会话交接后同一会话里有多个 Agent：每轮标出说话的 Agent，交接后的第一轮带上分隔信息（复制，不改缓存里的解析结果）
+      if (item.record.engine === 'claude-code' && replay.claudeSubagents) {
+        claudeNativeSubagents.push(...replay.claudeSubagents.snapshot(roundBase, attemptEnded));
+      }
+      // 本会话交接后同一会话里有多个 Agent：每轮标出说话的 Agent、交接分隔信息；多 attempt 会话为每条输入打上真实 attempt（复制，不改缓存里的解析结果）
       const { agentId, switchedFrom } = item.record;
-      if (agentId || switchedFrom) {
+      const stampAttempt = stage.attempts > 1;
+      if (agentId || switchedFrom || stampAttempt) {
         const handoff = switchedFrom ? (({ requestId: _requestId, nativeAttempt: _nativeAttempt, ...shown }) => shown)(switchedFrom) : undefined;
         for (let i = roundBase; i < orderedRounds.length; i++) {
-          orderedRounds[i] = { ...orderedRounds[i], ...(agentId ? { agent: { id: agentId, engine: item.record.engine ?? 'claude-code' } } : {}),
-            ...(handoff && i === roundBase ? { handoff } : {}) };
+          const stampedInputs = stampAttempt
+            ? orderedRounds[i].inputs.map(inp => (inp.attempt === item.attempt ? inp : { ...inp, attempt: item.attempt }))
+            : orderedRounds[i].inputs;
+          orderedRounds[i] = {
+            ...orderedRounds[i],
+            ...(stampAttempt ? { inputs: stampedInputs } : {}),
+            ...(agentId ? { agent: { id: agentId, engine: item.record.engine ?? 'claude-code' } } : {}),
+            ...(handoff && i === roundBase ? { handoff } : {}),
+          };
         }
       }
       contextUsage = mergeSessionContextUsage(contextUsage, terminal.contextUsage);
       if (item === latestChainItem) currentAttemptRounds.push(...orderedRounds.slice(roundBase));
-      if (item.attempt === stage.attempts) pendingInputs = replay.pendingInputs;
+      if (item.attempt === stage.attempts && !attemptEnded) pendingInputs = replay.pendingInputs;
+    }
+    // 1. 阶段级已归档失败重启历史（failed-restarts.json）：无论后续新消息是否进入 ready / claimed / completed，均按输入 ID 与时间顺序持久回放，绝不蒸发
+    const seenInputIds = new Set<string>();
+    for (const r of orderedRounds) {
+      if (r.error?.retrySource?.inputId) seenInputIds.add(r.error.retrySource.inputId);
+    }
+    const insertRoundChronologically = (round: SessionRound, atIso: string) => {
+      const targetMs = Date.parse(atIso);
+      if (Number.isFinite(targetMs)) {
+        const idx = orderedRounds.findIndex(existing => {
+          const existingMs = Date.parse(existing.inputs[0]?.at ?? '');
+          return Number.isFinite(existingMs) && existingMs > targetMs;
+        });
+        if (idx >= 0) {
+          orderedRounds.splice(idx, 0, round);
+          return;
+        }
+      }
+      orderedRounds.push(round);
+    };
+    const failedRestarts = readJson<PendingWakeupPayload[]>(this.failedRestartsFilePath(stage.id));
+    if (Array.isArray(failedRestarts)) {
+      const canRetryHistorical = stage.status !== 'completed' && !record?.acceptedAt;
+      failedRestarts.forEach((wk, idx) => {
+        if (!wk || wk.kind !== 'prompt') return;
+        if (wk.id && seenInputIds.has(wk.id)) return;
+        const source: SessionRoundRetrySource = { attempt: wk.queuedForAttempt ?? stage.attempts, seq: -(idx + 1), kind: 'wakeup', ...(wk.id ? { inputId: wk.id } : {}) };
+        if (retriedKeys.has(this.retrySourceKey(source))) return;
+        if (wk.id) seenInputIds.add(wk.id);
+        const errInfo: SessionRoundError = {
+          ...buildRoundError({ steps: [] }, wk.failedError ?? stage.attentionReason ?? stage.error, { fallbackSummary: '会话启动失败' }),
+          retryable: canRetryHistorical,
+          hadSideEffects: false,
+          retrySource: source,
+        };
+        insertRoundChronologically({
+          number: 0,
+          inputs: [{
+            seq: -(idx + 1),
+            text: wk.label,
+            at: wk.at,
+            delivered: false,
+            attempt: wk.queuedForAttempt ?? stage.attempts,
+            ...(wk.publicAttachments?.length ? { attachments: wk.publicAttachments } : {}),
+            ...(wk.skills?.length ? { skills: wk.skills } : {}),
+            ...(wk.clientMessageId ? { clientMessageId: wk.clientMessageId } : {}),
+          }],
+          steps: [],
+          state: 'interrupted',
+          error: errInfo,
+        }, wk.at);
+      });
+    }
+    // 2. 当前失败/待处理且非唤醒中时，将尚未消费的阶段级重启输入（restart-input.json）或首轮兜底展示为可重试失败轮
+    if (!wakingNow && (stage.status === 'failed' || stage.status === 'needs_attention')) {
+      const preRecordDir = this.dir(stage);
+      const stageRestart = readJson<PendingWakeupPayload>(this.restartInputFilePath(stage.id));
+      const preWakeup = stageRestart ?? (!record ? readJson<PendingWakeupPayload>(join(preRecordDir, 'pending-wakeup.json')) : undefined);
+      if (preWakeup && preWakeup.kind === 'prompt') {
+        const source: SessionRoundRetrySource = { attempt: preWakeup.queuedForAttempt ?? stage.attempts, seq: 0, kind: 'wakeup', ...(preWakeup.id ? { inputId: preWakeup.id } : {}) };
+        if ((!preWakeup.id || !seenInputIds.has(preWakeup.id)) && !retriedKeys.has(this.retrySourceKey(source))) {
+          if (preWakeup.id) seenInputIds.add(preWakeup.id);
+          const errInfo: SessionRoundError = {
+            ...buildRoundError({ steps: [] }, stage.attentionReason ?? stage.error, { fallbackSummary: '会话启动失败' }),
+            retryable: true,
+            hadSideEffects: false,
+            retrySource: source,
+          };
+          insertRoundChronologically({
+            number: 0,
+            inputs: [{
+              seq: 0,
+              text: preWakeup.label,
+              at: preWakeup.at,
+              delivered: false,
+              attempt: preWakeup.queuedForAttempt ?? stage.attempts,
+              ...(preWakeup.publicAttachments?.length ? { attachments: preWakeup.publicAttachments } : {}),
+              ...(preWakeup.skills?.length ? { skills: preWakeup.skills } : {}),
+              ...(preWakeup.clientMessageId ? { clientMessageId: preWakeup.clientMessageId } : {}),
+            }],
+            steps: [],
+            state: 'interrupted',
+            error: errInfo,
+          }, preWakeup.at);
+        }
+      }
+      if (orderedRounds.length === 0) {
+        const fallbackText = workspaceMeta?.initialPrompt?.text;
+        const fallbackAt = workspaceMeta?.initialPrompt?.at ?? stage.updatedAt;
+        const initialSource: SessionRoundRetrySource = { attempt: stage.attempts, seq: 0, kind: 'initial' };
+        if (fallbackText && !retriedKeys.has(this.retrySourceKey(initialSource))) {
+          const errInfo: SessionRoundError = {
+            ...buildRoundError({ steps: [] }, stage.attentionReason ?? stage.error, { fallbackSummary: '会话启动失败' }),
+            retryable: true,
+            hadSideEffects: false,
+            retrySource: initialSource,
+          };
+          orderedRounds.push({
+            number: 0,
+            inputs: [{
+              seq: 0,
+              text: fallbackText,
+              at: fallbackAt,
+              delivered: false,
+              attempt: stage.attempts,
+              ...(workspaceMeta?.initialPrompt?.attachments?.length ? { attachments: workspaceMeta.initialPrompt.attachments } : {}),
+              ...(workspaceMeta?.initialPrompt?.skills?.length ? { skills: workspaceMeta.initialPrompt.skills } : {}),
+            }],
+            steps: [],
+            state: 'interrupted',
+            error: errInfo,
+          });
+        }
+      }
     }
     if (record?.engine === 'agy') {
       if (!contextUsage && agyState?.contextUsage) {
@@ -4570,7 +5198,10 @@ export class LocalStageExecutor implements StageExecutor {
     }
     const rounds = orderedRounds.map((round, index) => ({ ...round, number: index + 1 }));
     const currentEntries = latestAttemptEntries ?? inbox.entries();
-    const pendingWakeup = record ? readJson<PendingWakeupPayload>(join(record.controlDir, 'pending-wakeup.json')) : undefined;
+    const pendingWakeup = readJson<PendingWakeupPayload>(join(record?.controlDir ?? this.dir(stage), 'pending-wakeup.json'))
+      ?? ((wakingNow || !record) ? readJson<PendingWakeupPayload>(this.restartInputFilePath(stage.id)) : undefined)
+      ?? (!record && stage.attempts > 1 ? readJson<PendingWakeupPayload>(join(this.options.dataDir, 'control', `${stage.id}-a${stage.attempts - 1}`, 'pending-wakeup.json')) : undefined);
+    const keepActivePending = stage.status === 'claimed' || wakingNow || Boolean(record?.parkedAt && pendingWakeup);
     const hasAgyInboxPrompt = record?.engine === 'agy' && currentEntries.some(entry => entry.method === 'session/prompt');
     if (stage.status !== 'completed' && record?.engine === 'agy' && agyState?.wakeupPromptText && !hasAgyInboxPrompt) {
       if (agyState.wakeupPromptKind === 'command') {
@@ -4584,7 +5215,7 @@ export class LocalStageExecutor implements StageExecutor {
           status: running ? 'running' : 'failed',
           summary: running ? '正在唤醒会话并执行命令…' : '唤醒执行命令未完成',
         });
-      } else if (!pendingInputs.length) {
+      } else if (keepActivePending && !pendingInputs.length) {
         pendingInputs = [{
           seq: 0,
           text: agyState.wakeupPromptLabel ?? agyState.wakeupPromptText,
@@ -4592,8 +5223,19 @@ export class LocalStageExecutor implements StageExecutor {
           delivered: false,
           ...(agyState.wakeupPromptAttachments?.length ? { attachments: agyState.wakeupPromptAttachments.map(publicAttachment) } : {}),
           ...(agyState.wakeupPromptSkills?.length ? { skills: agyState.wakeupPromptSkills } : {}),
+          ...(agyState.wakeupPromptClientMessageId ? { clientMessageId: agyState.wakeupPromptClientMessageId } : {}),
         }];
       }
+    } else if (stage.status !== 'completed' && record?.engine === 'agy' && agyState?.promptText && !hasAgyInboxPrompt && keepActivePending && !pendingInputs.length && (agyState.promptClientMessageId || agyState.promptInputId)) {
+      pendingInputs = [{
+        seq: 0,
+        text: agyState.promptLabel ?? agyState.promptText,
+        at: record.startedAt,
+        delivered: false,
+        ...(agyState.promptAttachments?.length ? { attachments: agyState.promptAttachments.map(publicAttachment) } : {}),
+        ...(agyState.promptSkills?.length ? { skills: agyState.promptSkills } : {}),
+        ...(agyState.promptClientMessageId ? { clientMessageId: agyState.promptClientMessageId } : {}),
+      }];
     } else if (pendingWakeup) {
       if (pendingWakeup.kind === 'command' && pendingWakeup.isMaintenanceCommand) {
         const cmd = pendingWakeup.commandName ?? 'command';
@@ -4625,7 +5267,7 @@ export class LocalStageExecutor implements StageExecutor {
           status: 'running',
           summary: pendingWakeup.goalAction.kind === 'clear' ? '正在唤醒会话并解除目标…' : '正在唤醒会话并恢复目标…',
         });
-      } else if (!pendingInputs.length) {
+      } else if (keepActivePending && !pendingInputs.length) {
         pendingInputs = [{
           seq: 0,
           text: pendingWakeup.label,
@@ -4633,51 +5275,58 @@ export class LocalStageExecutor implements StageExecutor {
           delivered: false,
           ...(pendingWakeup.publicAttachments?.length ? { attachments: pendingWakeup.publicAttachments } : {}),
           ...(pendingWakeup.skills?.length ? { skills: pendingWakeup.skills } : {}),
+          ...(pendingWakeup.clientMessageId ? { clientMessageId: pendingWakeup.clientMessageId } : {}),
         }];
       }
-    } else if (stage.status !== 'completed' && record?.engine === 'codex' && record.resumedFrom !== undefined && !pendingInputs.length
+    } else if (stage.status !== 'completed' && record?.engine === 'codex' && !pendingInputs.length
       && !currentEntries.some(entry =>
         entry.kind === 'prompt'
         || entry.method === 'thread/compact/start'
         || entry.method === 'review/start'
         || entry.method === 'thread/goal/set'
         || entry.method === 'thread/goal/clear')) {
-      // 接回来的 Codex（休眠唤醒或交接）：第一条输入要等 thread/resume 成功后才发，先存在 prompt.json；
-      // 还没发出时显示为未送达（维护命令如 /compact 与目标控制 clear/resume 显示系统事件），接回失败时用户仍看得到这条消息，可以重发
+      // 接回来的 Codex（休眠唤醒或交接）或透明重启带 clientMessageId：第一条输入要等握手成功后才发，先存在 prompt.json
       const prompt = readCodexPrompt(record.controlDir);
-      if (prompt?.command?.name === 'compact') {
-        const running = stage.status === 'claimed' || stage.status === 'ready';
-        orderedSystemEvents.push({
-          id: `a${stage.attempts}-wakeup-cmd`,
-          seq: 0,
-          at: record.startedAt,
-          afterRound: rounds.length,
-          command: 'compact',
-          status: running ? 'running' : 'failed',
-          summary: running ? '正在唤醒会话并压缩上下文…' : '唤醒压缩上下文未完成',
-        });
-      } else if (prompt?.goalAction?.kind === 'clear' || prompt?.goalAction?.kind === 'resume') {
-        const running = stage.status === 'claimed' || stage.status === 'ready';
-        orderedSystemEvents.push({
-          id: `a${stage.attempts}-wakeup-goal`,
-          seq: 0,
-          at: record.startedAt,
-          afterRound: rounds.length,
-          command: 'goal',
-          status: running ? 'running' : 'failed',
-          summary: prompt.goalAction.kind === 'clear'
-            ? (running ? '正在唤醒会话并解除目标…' : '唤醒解除目标未完成')
-            : (running ? '正在唤醒会话并恢复目标…' : '唤醒恢复目标未完成'),
-        });
-      } else if (prompt) {
-        pendingInputs = [{
-          seq: 0,
-          text: prompt.label ?? prompt.text,
-          at: record.startedAt,
-          delivered: false,
-          ...(prompt.attachments?.length ? { attachments: prompt.attachments.map(publicAttachment) } : {}),
-        }];
+      if (record.resumedFrom !== undefined || Boolean(prompt?.clientMessageId || prompt?.inputId)) {
+        if (prompt?.command?.name === 'compact') {
+          const running = stage.status === 'claimed' || stage.status === 'ready';
+          orderedSystemEvents.push({
+            id: `a${stage.attempts}-wakeup-cmd`,
+            seq: 0,
+            at: record.startedAt,
+            afterRound: rounds.length,
+            command: 'compact',
+            status: running ? 'running' : 'failed',
+            summary: running ? '正在唤醒会话并压缩上下文…' : '唤醒压缩上下文未完成',
+          });
+        } else if (prompt?.goalAction?.kind === 'clear' || prompt?.goalAction?.kind === 'resume') {
+          const running = stage.status === 'claimed' || stage.status === 'ready';
+          orderedSystemEvents.push({
+            id: `a${stage.attempts}-wakeup-goal`,
+            seq: 0,
+            at: record.startedAt,
+            afterRound: rounds.length,
+            command: 'goal',
+            status: running ? 'running' : 'failed',
+            summary: prompt.goalAction.kind === 'clear'
+              ? (running ? '正在唤醒会话并解除目标…' : '唤醒解除目标未完成')
+              : (running ? '正在唤醒会话并恢复目标…' : '唤醒恢复目标未完成'),
+          });
+        } else if (prompt && keepActivePending) {
+          pendingInputs = [{
+            seq: 0,
+            text: prompt.label ?? prompt.text,
+            at: record.startedAt,
+            delivered: false,
+            ...(prompt.attachments?.length ? { attachments: prompt.attachments.map(publicAttachment) } : {}),
+            ...(prompt.skills?.length ? { skills: prompt.skills.map(s => ({ name: s.name, ...(s.displayName ? { displayName: s.displayName } : {}), ...(s.scope ? { scope: s.scope } : {}) })) } : {}),
+            ...(prompt.clientMessageId ? { clientMessageId: prompt.clientMessageId } : {}),
+          }];
+        }
       }
+    }
+    if (pendingInputs.length && stage.attempts > 1) {
+      pendingInputs = pendingInputs.map(inp => (inp.attempt !== undefined ? inp : { ...inp, attempt: stage.attempts }));
     }
     const last = rounds.at(-1);
     const handedOff = Boolean(record?.handedOffAt);
@@ -4699,6 +5348,36 @@ export class LocalStageExecutor implements StageExecutor {
               : pendingInputs.length
                 ? 'running'
                 : last?.state ?? 'running';
+    // 汇总三引擎原生子智能体，并把活跃子代理的实时落盘时间并入 lastActivityAt，彻底消除子代理运行期误报长时无输出
+    const nativeSubagents: NativeSubagentRecord[] = [...claudeNativeSubagents];
+    let subagentActiveMtimeMs: number | undefined;
+    if (record?.engine === 'agy') {
+      const agySid = record.sessionId ?? agyState?.sessionId;
+      const agyTranscriptText = agySid ? this.readAgyTranscriptTurnMetrics(agySid).text : undefined;
+      const agySubs = extractAgyNativeSubagents({
+        transcriptText: agyTranscriptText,
+        rounds,
+        allowedBrainRoots: this.agyAllowedBrainRoots(record),
+        sessionRunning: state === 'running' && stage.status === 'claimed',
+      });
+      nativeSubagents.push(...agySubs.subagents);
+      subagentActiveMtimeMs = agySubs.latestActiveMtimeMs;
+      if (agySubs.activeLogPaths.length) this.activeSubagentLogPaths.set(stage.id, agySubs.activeLogPaths);
+      else this.activeSubagentLogPaths.delete(stage.id);
+    } else {
+      this.activeSubagentLogPaths.delete(stage.id);
+      if (record?.engine === 'codex') {
+        nativeSubagents.push(...extractCodexNativeSubagents(rounds, state === 'running' && stage.status === 'claimed'));
+      }
+    }
+    for (const sub of nativeSubagents) {
+      if (sub.status === 'running' && sub.lastActivityAt) {
+        const ms = Date.parse(sub.lastActivityAt);
+        if (Number.isFinite(ms) && (subagentActiveMtimeMs === undefined || ms > subagentActiveMtimeMs)) {
+          subagentActiveMtimeMs = ms;
+        }
+      }
+    }
     const approvals = this.approvals(inbox, currentEntries);
     const waitingSince = approvals.find(approval => approval.status === 'pending')?.at ?? (record && this.ledger(record.controlDir)?.rounds.at(-1)?.at) ?? record?.lastTurnEndedAt;
     const lastActivityAt = state === 'running' && stage.status === 'claimed' && record
@@ -4712,6 +5391,7 @@ export class LocalStageExecutor implements StageExecutor {
           lastTurnEndedAt: record.lastTurnEndedAt,
           inboxEntries: currentEntries,
           lastRoundInputs: last?.inputs,
+          extraActivityMs: subagentActiveMtimeMs,
         })
       : undefined;
     const isGitRepo = record?.isGitRepo !== false;
@@ -4755,7 +5435,7 @@ export class LocalStageExecutor implements StageExecutor {
         const prevIters = goalState?.iterations;
         const merged = cloneSessionGoalState(codexState.goal)!;
         if (prevIters !== undefined) merged.iterations = Math.max(merged.iterations ?? 0, prevIters);
-        if (codexState.goalError) merged.error = codexState.goalError;
+        if (codexState.goalError) merged.error = redactSessionSecrets(codexState.goalError);
         goalState = merged;
       } else if (codexState.goalSettledSeq && !record.goal) {
         goalState = undefined;
@@ -4790,12 +5470,61 @@ export class LocalStageExecutor implements StageExecutor {
       goalState = undefined;
     }
     const goalBlocksAccept = goalState?.status === 'active' || goalState?.status === 'cancelling';
+    let fault: SessionFault | undefined;
+    if (stage.status !== 'completed' && !handedOff && !parked && !waking) {
+      const liveRoundErr = stage.status === 'claimed' && state !== 'running' && last?.error && last.error.kind !== 'user_cancelled'
+        ? last.error
+        : undefined;
+      const blockedErrText = blocked
+        ? (record?.exitError
+            ?? readJson<{ error?: string }>(join(record?.controlDir ?? this.dir(stage), 'receipts', 'state.json'))?.error
+            ?? stage.attentionReason
+            ?? stage.error)
+        : undefined;
+      const blockedClassified = blockedErrText ? classifySessionFault(blockedErrText) : undefined;
+      const blockedRoundErr = blocked && last?.error && last.error.kind !== 'user_cancelled'
+        ? last.error
+        : undefined;
+      const picked = liveRoundErr
+        ? { kind: liveRoundErr.kind, summary: liveRoundErr.summary, detail: liveRoundErr.detail, at: last?.inputs.at(-1)?.at ?? stage.updatedAt }
+        : blockedClassified
+          ? { kind: blockedClassified.kind, summary: blockedClassified.summary, detail: blockedClassified.detail, at: record?.exitAt ?? stage.updatedAt }
+          : blockedRoundErr
+            ? { kind: blockedRoundErr.kind, summary: blockedRoundErr.summary, detail: blockedRoundErr.detail, at: record?.exitAt ?? stage.updatedAt }
+            : undefined;
+      if (picked) {
+        const recoveryMode: SessionFault['recoveryMode'] = stage.status === 'claimed'
+          ? 'live'
+          : resume.available
+            ? 'resume'
+            : restart?.available && restart.kind === 'start'
+              ? 'restart'
+              : 'none';
+        const recoverable = (picked.kind === 'network' || picked.kind === 'auth' || picked.kind === 'quota') && recoveryMode !== 'none';
+        const acctId = liveRoundErr?.accountId ?? blockedRoundErr?.accountId ?? record?.accountId;
+        const acctRec = acctId ? this.options.engineAccounts?.getAccount(acctId) : undefined;
+        const acctLabel = acctRec?.label ?? record?.accountName ?? record?.authAccountLabel;
+        fault = {
+          kind: picked.kind,
+          summary: picked.summary,
+          ...(picked.detail ? { detail: picked.detail } : {}),
+          at: picked.at,
+          recoverable,
+          recoveryMode,
+          ...(acctId ? { accountId: acctId } : {}),
+          ...(acctLabel ? { accountLabel: acctLabel } : {}),
+          ...(acctRec?.kind ? { accountKind: acctRec.kind } : {}),
+        };
+      }
+    }
     return {
       value: { stageId: stage.id, attempt: stage.attempts, state, rounds,
         ...(orderedSystemEvents.length ? { systemEvents: orderedSystemEvents } : {}),
         pendingInputs,
         ...(contextUsage ? { contextUsage } : {}),
         ...(goalState ? { goal: goalState } : {}),
+        ...(fault ? { fault } : {}),
+        ...(nativeSubagents.length ? { nativeSubagents } : {}),
         handoffReady: handoffReason ? { available: false, reason: handoffReason } : { available: true, round: last!.number },
         ...(totalFiles ? { changes: { files: totalFiles.length, additions: totalFiles.reduce((sum, file) => sum + file.additions, 0), deletions: totalFiles.reduce((sum, file) => sum + file.deletions, 0) } } : {}),
         ...(record ? { ...((record.sessionId ?? agyState?.sessionId) ? { sessionId: record.sessionId ?? agyState?.sessionId } : {}), worktree: record.worktree, ...(record.branch ? { branch: record.branch } : {}) } : {}),
@@ -4956,8 +5685,16 @@ export class LocalStageExecutor implements StageExecutor {
     effortError?: string; effortErrorSeq?: number; effortSettledSeq?: number;
     availableCommands?: RuntimeCommandInfo[];
     contextUsage?: SessionContextUsage;
+    promptText?: string;
+    promptLabel?: string;
+    promptInputId?: string;
+    promptClientMessageId?: string;
+    promptAttachments?: DeliveredAttachment[];
+    promptSkills?: Array<{ name: string; displayName?: string; scope?: string }>;
     wakeupPromptText?: string;
     wakeupPromptLabel?: string;
+    wakeupPromptInputId?: string;
+    wakeupPromptClientMessageId?: string;
     wakeupPromptAttachments?: DeliveredAttachment[];
     wakeupPromptSkills?: Array<{ name: string; displayName?: string; scope?: string }>;
     wakeupPromptActor?: string;
@@ -4986,7 +5723,7 @@ export class LocalStageExecutor implements StageExecutor {
 
   private sessionSignature(stage: StageTask, initialPermissionMode: CockpitPermissionMode, initialModel: string, initialEffort: string,
     chain: Array<{ attempt: number; dir: string; record: LocalRecord }>,
-    workspaceMeta?: { mode?: SessionWorkspaceMode; baseRef?: string; pinned?: boolean; projectWorkspaceDir?: string; projectBaseRef?: string; includeChangeStatus?: boolean }): string {
+    workspaceMeta?: SessionWorkspaceViewMeta): string {
     const attempts = chain.map(({ attempt, dir, record }) => {
       const log = stageLogPath(this.options.dataDir, stage.id, attempt);
       const paths = [join(dir, 'local.json'), log, `${log}.gz`, join(dir, 'round-snapshots.json'),
@@ -5012,10 +5749,16 @@ export class LocalStageExecutor implements StageExecutor {
           ...(workspaceMeta.pinned ? { pinned: true } : {}),
           ...(workspaceMeta.projectWorkspaceDir ? { projectWorkspaceDir: workspaceMeta.projectWorkspaceDir } : {}),
           ...(workspaceMeta.projectBaseRef ? { projectBaseRef: workspaceMeta.projectBaseRef } : {}),
+          ...(workspaceMeta.initialPrompt?.text ? { initialPromptText: workspaceMeta.initialPrompt.text } : {}),
         }
       : null;
-    return JSON.stringify([stage.id, stage.attempts, stage.status, stage.updatedAt, stage.resumedFrom, Boolean(stage.resumeRequest), stage.agentId,
-      initialPermissionMode, normalizeRequestedModel(initialModel), normalizeRequestedEffort(initialEffort), sigWorkspaceMeta, attempts]);
+    const retriedVer = fileVersion(this.retriedFilePath(stage.id)) ?? '-';
+    const restartInputVer = `${fileVersion(this.restartInputFilePath(stage.id)) ?? '-'}:${fileVersion(this.failedRestartsFilePath(stage.id)) ?? '-'}`;
+    const preWakeupVer = !chain.length ? (fileVersion(join(this.dir(stage), 'pending-wakeup.json')) ?? '-') : '-';
+    const subLogPaths = this.activeSubagentLogPaths.get(stage.id) ?? [];
+    const subVers = subLogPaths.length ? subLogPaths.map(p => `${p}:${fileVersion(p) ?? '-'}`) : null;
+    return JSON.stringify([stage.id, stage.attempts, stage.status, stage.updatedAt, stage.error, stage.attentionReason, stage.resumedFrom, Boolean(stage.resumeRequest), stage.agentId,
+      initialPermissionMode, normalizeRequestedModel(initialModel), normalizeRequestedEffort(initialEffort), sigWorkspaceMeta, retriedVer, restartInputVer, preWakeupVer, subVers, attempts]);
   }
 
   private codexHome(): string {
@@ -5960,8 +6703,15 @@ export class LocalStageExecutor implements StageExecutor {
   }
 
   private hasSettledRound(record: LocalRecord, attemptRounds: readonly SessionRound[]): boolean {
-    if (record.lastTurnEndedAt) return true;
-    return attemptRounds.some(round => round.state === 'review' || round.state === 'question' || round.state === 'waiting' || round.state === 'accepted');
+    if (attemptRounds.some(round => round.state === 'review' || round.state === 'question' || round.state === 'waiting' || round.state === 'accepted')) {
+      return true;
+    }
+    if (attemptRounds.some(round => round.state === 'interrupted' && roundHasSideEffects(round))) {
+      return true;
+    }
+    // 仅当日志尚未落盘（attemptRounds 为空）且记录了正常落定轮次的 lastTurnEndedAt 时保守阻断重启；
+    // 全为零副作用失败轮（例如首轮 401/断网早退）不应锁死透明重启
+    return attemptRounds.length === 0 && Boolean(record.lastTurnEndedAt);
   }
 
   private publicRestartState(state: { available: boolean; reason?: string; kind?: 'start' | 'switch'; targetAgentId?: string }): { available: boolean; reason?: string; kind?: 'start' | 'switch' } {
@@ -6131,15 +6881,67 @@ export class LocalStageExecutor implements StageExecutor {
     this.evictAttemptReplayCacheForStage(stage.id);
   }
 
-  private writePendingWakeupAtomic(stage: StageTask, payload: PendingWakeupPayload, controlDir?: string): void {
-    const file = join(controlDir ?? this.effectiveAttempt(stage)?.dir ?? this.dir(stage), 'pending-wakeup.json');
+  private isProvablyStaleWakeup(existing: PendingWakeupPayload, stage: StageTask, targetDir?: string): boolean {
+    if (existing.queuedForAttempt !== undefined) {
+      return stage.attempts > existing.queuedForAttempt;
+    }
+    // 兼容升级前无 queuedForAttempt 的旧文件：绝不单凭旧目录号判过期（attempt 2 选号前失败时有效目录仍是 a1），
+    // 必须具备可核对的已结束 attempt 时间线证据（严格晚于 existing.at），否则保留原文件并拒绝覆盖
+    const existingMs = Date.parse(existing.at);
+    if (!Number.isFinite(existingMs)) return false;
+    if (stage.status === 'needs_attention' || stage.status === 'failed') {
+      const stageUpdatedMs = Date.parse(stage.updatedAt);
+      if (Number.isFinite(stageUpdatedMs) && stageUpdatedMs > existingMs) return true;
+    }
+    const latestDir = this.dir(stage);
+    const latestRecord = readJson<LocalRecord>(join(latestDir, 'local.json'));
+    const latestExitMs = latestRecord?.exitAt ? Date.parse(latestRecord.exitAt) : NaN;
+    if (Number.isFinite(latestExitMs) && latestExitMs > existingMs) return true;
+    if (targetDir && latestDir !== targetDir && latestRecord?.startedAt) {
+      const latestStartedMs = Date.parse(latestRecord.startedAt);
+      if (Number.isFinite(latestStartedMs) && latestStartedMs > existingMs) return true;
+    }
+    const latestReceipt = readJson<{ exitedAt?: string; finishedAt?: string; updatedAt?: string }>(join(latestDir, 'receipts', 'state.json'));
+    const receiptMs = Date.parse(latestReceipt?.exitedAt ?? latestReceipt?.finishedAt ?? latestReceipt?.updatedAt ?? '');
+    if (Number.isFinite(receiptMs) && receiptMs > existingMs) return true;
+    return false;
+  }
+
+  private archiveStaleWakeup(targetDir: string, stage: StageTask): void {
+    const file = join(targetDir, 'pending-wakeup.json');
+    const existing = readJson<PendingWakeupPayload>(file);
+    if (!existing) return;
+    if (!this.isProvablyStaleWakeup(existing, stage, targetDir)) return;
+    if (existing.kind === 'prompt') {
+      const archivePath = join(targetDir, 'failed-wakeups.json');
+      const prev = readJson<PendingWakeupPayload[]>(archivePath);
+      const list = Array.isArray(prev) ? prev : [];
+      list.push(existing);
+      writeJson(archivePath, list);
+    }
+    try { unlinkSync(file); } catch { /* ignore */ }
+  }
+
+  private writePendingWakeupAtomic(stage: StageTask, payload: PendingWakeupPayload, controlDir?: string): string {
+    const targetDir = controlDir ?? this.effectiveAttempt(stage)?.dir ?? this.dir(stage);
+    mkdirSync(targetDir, { recursive: true, mode: 0o700 });
+    if (stage.status === 'needs_attention' || stage.status === 'failed') {
+      this.archiveStaleWakeup(targetDir, stage);
+    }
+    const id = payload.id ?? randomUUID();
+    const stamped: PendingWakeupPayload = {
+      ...payload,
+      id,
+      queuedForAttempt: payload.queuedForAttempt ?? stage.attempts,
+    };
+    const file = join(targetDir, 'pending-wakeup.json');
     try {
-      writeFileSync(file, JSON.stringify(payload), { flag: 'wx', mode: 0o600 });
+      writeFileSync(file, JSON.stringify(stamped), { flag: 'wx', mode: 0o600 });
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code === 'EEXIST') {
         if (payload.deliveryKey) {
           const existing = readJson<PendingWakeupPayload>(file);
-          if (existing?.deliveryKey === payload.deliveryKey) return;
+          if (existing?.deliveryKey === payload.deliveryKey) return existing.id ?? id;
         }
         throw new Error('会话正在唤醒中，请稍候');
       }
@@ -6148,6 +6950,7 @@ export class LocalStageExecutor implements StageExecutor {
     this.sessionCache.delete(stage.id);
     this.resumeViewCache.delete(stage.id);
     this.changeStatusCache.delete(stage.id);
+    return id;
   }
 
   /** 检查给定幂等投递键是否已写入该阶段当前/最近一次尝试的 inbox 或待唤醒文件中 */
@@ -6166,9 +6969,285 @@ export class LocalStageExecutor implements StageExecutor {
     return false;
   }
 
-  /** 为已休眠或可续接的未归档会话排队唤醒消息；使用 wx 原子建文件防止并发重复唤醒 */
-  queueWakeupInput(stage: StageTask, text: string, actor: string, attachments: AttachmentMeta[] = [], skills: SkillRef[] = [], deliveryKey?: string): void {
-    if (deliveryKey && this.hasDeliveryKey(stage, deliveryKey)) return;
+  /** 为首轮失败且尚无原生会话的阶段排队重启新消息（阶段级持久化，连续多次选号失败亦不丢失） */
+  queueRestartInput(
+    stage: StageTask,
+    text: string,
+    actor: string,
+    engine: AgentEngine,
+    attachments: AttachmentMeta[] = [],
+    skills: SkillRef[] = [],
+    clientMessageId?: string,
+    goalAction?: CodexWakeupGoalAction,
+  ): string {
+    if (!this.canRestartWithInput(stage)) throw new Error('会话当前不可通过发消息自动重启');
+    const file = this.restartInputFilePath(stage.id);
+    mkdirSync(dirname(file), { recursive: true, mode: 0o700 });
+    const existing = readJson<PendingWakeupPayload>(file);
+    if (existing) {
+      if (!this.isProvablyStaleWakeup(existing, stage)) {
+        throw new Error('会话正在重启中，请稍候');
+      }
+      if (existing.kind === 'prompt') {
+        const archivePath = this.failedRestartsFilePath(stage.id);
+        const prev = readJson<PendingWakeupPayload[]>(archivePath);
+        const list = Array.isArray(prev) ? prev : [];
+        const safeErr = redactSessionSecrets(stage.attentionReason ?? stage.error ?? '').trim();
+        list.push({ ...existing, ...(safeErr && !existing.failedError ? { failedError: safeErr } : {}) });
+        writeJson(archivePath, list);
+      }
+      try { unlinkSync(file); } catch { /* ignore */ }
+    }
+    const delivered = this.attachments.deliver(stage.workItemId, attachments);
+    const body = withAttachmentNote(text, delivered);
+    const publicSkills = skills.map(s => ({ name: s.name, ...(s.displayName ? { displayName: s.displayName } : {}), ...(s.scope ? { scope: s.scope } : {}) }));
+    const codexSkills: CodexSkillInput[] = engine === 'codex'
+      ? skills.filter(s => s.name && s.path).map(s => ({ name: s.name, path: s.path, ...(s.displayName ? { displayName: s.displayName } : {}), ...(s.scope ? { scope: s.scope } : {}) }))
+      : [];
+    const promptText = engine === 'claude-code' || engine === 'codex' ? body : `${body}\n\n${SESSION_STATUS_PROMPT}`;
+    const id = randomUUID();
+    const payload: PendingWakeupPayload = {
+      id,
+      queuedForAttempt: stage.attempts,
+      ...(clientMessageId ? { clientMessageId } : {}),
+      restartPrompt: true,
+      kind: 'prompt',
+      actor,
+      at: new Date().toISOString(),
+      label: text,
+      promptText,
+      ...(delivered.length ? { attachments: delivered, publicAttachments: delivered.map(publicAttachment) } : {}),
+      ...(publicSkills.length ? { skills: publicSkills } : {}),
+      ...(codexSkills.length ? { codexSkills } : {}),
+      ...(goalAction ? { goalAction } : {}),
+    };
+    try {
+      writeFileSync(file, JSON.stringify(payload), { flag: 'wx', mode: 0o600 });
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === 'EEXIST') throw new Error('会话正在重启中，请稍候');
+      throw error;
+    }
+    this.sessionCache.delete(stage.id);
+    this.resumeViewCache.delete(stage.id);
+    this.changeStatusCache.delete(stage.id);
+    return id;
+  }
+
+  /** 按重试来源精确还原原用户输入正文、附件、显式 Skill 与目标模式动作（不存在则报错，绝不猜测或回退无关文本） */
+  resolveRetryPayload(
+    stage: StageTask,
+    workItem: WorkItem,
+    source: SessionRoundRetrySource,
+  ): { text: string; attachments: AttachmentMeta[]; skills: SkillRef[]; goalAction?: CodexWakeupGoalAction } {
+    const toSkillScope = (raw?: string): SkillScope | undefined =>
+      raw === 'project' || raw === 'user' || raw === 'plugin' || raw === 'builtin' ? raw : undefined;
+    const toSkillRefs = (list?: ReadonlyArray<{ name: string; path?: string; displayName?: string; scope?: string }>): SkillRef[] =>
+      (list ?? []).map(s => {
+        const scope = toSkillScope(s.scope);
+        return {
+          name: s.name,
+          path: typeof s.path === 'string' ? s.path : '',
+          ...(s.displayName ? { displayName: s.displayName } : {}),
+          ...(scope ? { scope } : {}),
+        };
+      });
+    const payloadFromWakeup = (wk: PendingWakeupPayload) => ({
+      text: wk.label,
+      attachments: (wk.publicAttachments ?? []).map(att => this.attachments.get(att.id) ?? att),
+      skills: toSkillRefs(wk.codexSkills ?? wk.skills),
+      ...(wk.goalAction ? { goalAction: wk.goalAction } : {}),
+    });
+    const attemptDir = join(this.options.dataDir, 'control', `${stage.id}-a${source.attempt}`);
+    const attemptRecord = readJson<LocalRecord>(join(attemptDir, 'local.json'));
+    const initialGoalActionFromRecord = (): CodexWakeupGoalAction | undefined => {
+      if (attemptRecord?.resumedFrom || attemptRecord?.switchedFrom) return undefined;
+      if (attemptRecord?.goal?.objective) {
+        return {
+          kind: 'set',
+          objective: attemptRecord.goal.objective,
+          ...(attemptRecord.goal.tokenBudget !== undefined ? { tokenBudget: attemptRecord.goal.tokenBudget } : {}),
+        };
+      }
+      if (workItem.goalMode?.enabled) {
+        const objective = workItem.goalMode.objective?.trim() || workItem.goal;
+        if (objective) {
+          return {
+            kind: 'set',
+            objective,
+            ...(workItem.goalMode.tokenBudget !== undefined ? { tokenBudget: workItem.goalMode.tokenBudget } : {}),
+          };
+        }
+      }
+      return undefined;
+    };
+    if (source.kind === 'initial') {
+      const goalAction = workItem.goalMode?.enabled
+        ? {
+            kind: 'set' as const,
+            objective: workItem.goalMode.objective?.trim() || workItem.goal,
+            ...(workItem.goalMode.tokenBudget !== undefined ? { tokenBudget: workItem.goalMode.tokenBudget } : {}),
+          }
+        : undefined;
+      return {
+        text: workItem.goal,
+        attachments: workItem.attachments ?? [],
+        skills: toSkillRefs(workItem.skills),
+        ...(goalAction ? { goalAction } : {}),
+      };
+    }
+    if (source.kind === 'inbox') {
+      const attemptInbox = new AttemptInbox(attemptDir);
+      const entries = attemptInbox.entries();
+      const entry = entries.find(e => e.seq === source.seq && (!e.kind || e.kind === 'prompt' || e.method === 'thread/goal/set'));
+      if (entry) {
+        const text = entry.text ?? '';
+        const attachments = (entry.attachments ?? []).map(att => this.attachments.get(att.id) ?? att);
+        const skills = toSkillRefs(entry.skills);
+        const firstPromptSeq = entries.find(e => !e.kind || e.kind === 'prompt' || e.method === 'thread/goal/set')?.seq;
+        let goalAction: CodexWakeupGoalAction | undefined;
+        if (entry.method === 'thread/goal/set') {
+          try {
+            const rpc = JSON.parse(entry.line ?? '{}') as { params?: { objective?: unknown; tokenBudget?: unknown } };
+            const obj = typeof rpc.params?.objective === 'string' && rpc.params.objective.trim()
+              ? rpc.params.objective.trim()
+              : text.replace(/^\s*\/goal\s+/i, '').trim();
+            const budget = rpc.params?.tokenBudget === null || (typeof rpc.params?.tokenBudget === 'number' && Number.isFinite(rpc.params.tokenBudget))
+              ? rpc.params.tokenBudget
+              : undefined;
+            if (obj) goalAction = { kind: 'set', objective: obj, ...(budget !== undefined ? { tokenBudget: budget } : {}) };
+          } catch { /* fallback below */ }
+        }
+        if (!goalAction && /^\s*\/goal\s+/i.test(text)) {
+          const obj = text.trimStart().slice('/goal '.length).trim();
+          if (obj) goalAction = { kind: 'set', objective: obj };
+        }
+        if (!goalAction && entry.seq === firstPromptSeq) {
+          if (attemptRecord?.engine === 'codex') {
+            const savedCodex = readCodexPrompt(attemptDir);
+            if (savedCodex?.goalAction?.kind === 'set') goalAction = savedCodex.goalAction;
+          }
+          if (!goalAction && text === workItem.goal) {
+            goalAction = initialGoalActionFromRecord();
+          }
+        }
+        if (goalAction?.kind === 'set' && (attachments.length > 0 || skills.length > 0)) {
+          goalAction = { ...goalAction, withInitialPrompt: true };
+        }
+        if (text || attachments.length) return { text, attachments, skills, ...(goalAction ? { goalAction } : {}) };
+      }
+      throw new Error('找不到要重试的原始消息记录');
+    }
+    if (source.kind === 'wakeup') {
+      const stageRestart = readJson<PendingWakeupPayload>(this.restartInputFilePath(stage.id));
+      const failedRestarts = readJson<PendingWakeupPayload[]>(this.failedRestartsFilePath(stage.id));
+      const failedWakeups = readJson<PendingWakeupPayload[]>(join(attemptDir, 'failed-wakeups.json'));
+      const pendingWakeup = readJson<PendingWakeupPayload>(join(attemptDir, 'pending-wakeup.json'));
+      const payloadFromAgyPrompt = (agy: NonNullable<ReturnType<LocalStageExecutor['agyState']>>) => {
+        const rawText = agy.promptText ?? '';
+        const goalPrefix = rawText.trimStart().startsWith('/goal ')
+          ? rawText.trimStart().slice('/goal '.length).trim()
+          : undefined;
+        const goalAction = goalPrefix
+          ? {
+              kind: 'set' as const,
+              objective: attemptRecord?.goal?.objective ?? goalPrefix,
+              ...(attemptRecord?.goal?.tokenBudget !== undefined
+                ? { tokenBudget: attemptRecord.goal.tokenBudget }
+                : workItem.goalMode?.tokenBudget !== undefined
+                  ? { tokenBudget: workItem.goalMode.tokenBudget }
+                  : {}),
+            }
+          : (agy.promptLabel === workItem.goal ? initialGoalActionFromRecord() : undefined);
+        return {
+          text: agy.promptLabel ?? rawText,
+          attachments: (agy.promptAttachments ?? []).map(att => this.attachments.get(att.id) ?? publicAttachment(att)),
+          skills: toSkillRefs(agy.promptSkills),
+          ...(goalAction ? { goalAction } : {}),
+        };
+      };
+      const payloadFromCodexPrompt = (codexPrompt: NonNullable<ReturnType<typeof readCodexPrompt>>) => ({
+        text: codexPrompt.label ?? codexPrompt.text,
+        attachments: (codexPrompt.attachments ?? []).map(att => this.attachments.get(att.id) ?? publicAttachment(att)),
+        skills: toSkillRefs(codexPrompt.skills),
+        ...(codexPrompt.goalAction ? { goalAction: codexPrompt.goalAction } : {}),
+      });
+      if (source.inputId) {
+        if (stageRestart?.id === source.inputId) return payloadFromWakeup(stageRestart);
+        const matchedRestart = Array.isArray(failedRestarts) ? failedRestarts.find(wk => wk?.id === source.inputId) : undefined;
+        if (matchedRestart) return payloadFromWakeup(matchedRestart);
+        if (pendingWakeup?.id === source.inputId) return payloadFromWakeup(pendingWakeup);
+        const matchedFailed = Array.isArray(failedWakeups) ? failedWakeups.find(wk => wk?.id === source.inputId) : undefined;
+        if (matchedFailed) return payloadFromWakeup(matchedFailed);
+        const agy = this.agyState(attemptDir);
+        if (agy?.wakeupPromptText && (source.inputId === agy.wakeupPromptInputId || source.inputId === `agy-wakeup:a${source.attempt}`)) {
+          const wakeGoal = agy.wakeupPromptText.trimStart().startsWith('/goal ')
+            ? { kind: 'set' as const, objective: agy.wakeupPromptText.trimStart().slice('/goal '.length).trim() }
+            : undefined;
+          return {
+            text: agy.wakeupPromptLabel ?? agy.wakeupPromptText,
+            attachments: (agy.wakeupPromptAttachments ?? []).map(att => this.attachments.get(att.id) ?? publicAttachment(att)),
+            skills: toSkillRefs(agy.wakeupPromptSkills),
+            ...(wakeGoal ? { goalAction: wakeGoal } : {}),
+          };
+        }
+        if (agy?.promptText && (source.inputId === agy.promptInputId || source.inputId === `agy-prompt:a${source.attempt}`)) {
+          return payloadFromAgyPrompt(agy);
+        }
+        const codexPrompt = readCodexPrompt(attemptDir);
+        if (codexPrompt && (source.inputId === codexPrompt.inputId || source.inputId === `codex-prompt:a${source.attempt}`)) {
+          return payloadFromCodexPrompt(codexPrompt);
+        }
+        throw new Error('找不到要重试的原始消息记录');
+      }
+      if (source.seq < 0 && Array.isArray(failedWakeups)) {
+        const archived = failedWakeups[Math.abs(source.seq) - 1];
+        if (archived) return payloadFromWakeup(archived);
+      }
+      if (source.seq < 0 && Array.isArray(failedRestarts)) {
+        const archived = failedRestarts[Math.abs(source.seq) - 1];
+        if (archived) return payloadFromWakeup(archived);
+      }
+      if (stageRestart && source.seq === 0) return payloadFromWakeup(stageRestart);
+      if (pendingWakeup && source.seq === 0) return payloadFromWakeup(pendingWakeup);
+      const agy = this.agyState(attemptDir);
+      if (agy?.wakeupPromptText && source.seq === 0) {
+        const wakeGoal = agy.wakeupPromptText.trimStart().startsWith('/goal ')
+          ? { kind: 'set' as const, objective: agy.wakeupPromptText.trimStart().slice('/goal '.length).trim() }
+          : undefined;
+        return {
+          text: agy.wakeupPromptLabel ?? agy.wakeupPromptText,
+          attachments: (agy.wakeupPromptAttachments ?? []).map(att => this.attachments.get(att.id) ?? publicAttachment(att)),
+          skills: toSkillRefs(agy.wakeupPromptSkills),
+          ...(wakeGoal ? { goalAction: wakeGoal } : {}),
+        };
+      }
+      if (agy?.promptText && source.seq === 0) {
+        return payloadFromAgyPrompt(agy);
+      }
+      const codexPrompt = readCodexPrompt(attemptDir);
+      if (codexPrompt && source.seq === 0) {
+        return payloadFromCodexPrompt(codexPrompt);
+      }
+    }
+    throw new Error('找不到要重试的原始消息记录');
+  }
+
+  /** 为已休眠或可续接的未归档会话排队唤醒消息（支持同时携带附件、显式 Skill、目标模式动作与幂等投递键）；使用 wx 原子建文件防止并发重复唤醒 */
+  queueWakeupInput(
+    stage: StageTask,
+    text: string,
+    actor: string,
+    attachments: AttachmentMeta[] = [],
+    skills: SkillRef[] = [],
+    clientMessageId?: string,
+    goalAction?: CodexWakeupGoalAction,
+    deliveryKey?: string,
+  ): string {
+    if (deliveryKey && this.hasDeliveryKey(stage, deliveryKey)) {
+      const effective = this.effectiveAttempt(stage);
+      const pending = effective ? readJson<PendingWakeupPayload>(join(effective.dir, 'pending-wakeup.json')) : undefined;
+      return pending?.id ?? '';
+    }
     const effective = this.effectiveAttempt(stage);
     const record = effective?.record;
     const resumableState = stage.status === 'needs_attention' || stage.status === 'failed';
@@ -6183,9 +7262,27 @@ export class LocalStageExecutor implements StageExecutor {
     const codexSkills: CodexSkillInput[] = record.engine === 'codex'
       ? skills.filter(s => s.name && s.path).map(s => ({ name: s.name, path: s.path, ...(s.displayName ? { displayName: s.displayName } : {}), ...(s.scope ? { scope: s.scope } : {}) }))
       : [];
-    // Claude Code 的状态约定在 --append-system-prompt 里、新开的 Codex 线程在 developerInstructions 里，消息本身不再拼
-    const promptText = record.engine === 'claude-code' || record.statusInThread ? body : `${body}\n\n${SESSION_STATUS_PROMPT}`;
-    this.writePendingWakeupAtomic(stage, {
+    const hasGoalSet = Boolean(goalAction?.kind === 'set' && (goalAction.objective?.trim() || text.trim()));
+    const goalObjective = goalAction?.objective?.trim() || text.trim();
+    const effectiveGoalAction: CodexWakeupGoalAction | undefined = hasGoalSet && goalAction
+      ? {
+          kind: 'set',
+          objective: goalObjective,
+          ...(goalAction.tokenBudget !== undefined ? { tokenBudget: goalAction.tokenBudget } : {}),
+          ...(record.engine === 'codex' && (delivered.length > 0 || codexSkills.length > 0 || goalAction.withInitialPrompt)
+            ? { withInitialPrompt: true }
+            : {}),
+        }
+      : goalAction;
+    // Claude Code / agy 续接目标模式时以行首 `/goal <目标>` 投递且不拼接破坏停止钩子的状态行；
+    // Claude Code 的普通状态约定在 --append-system-prompt 里、新开的 Codex 线程在 developerInstructions 里，消息本身不再拼
+    const promptText = hasGoalSet && (record.engine === 'claude-code' || record.engine === 'agy')
+      ? (/^\s*\/goal\s+/i.test(text) ? body : withAttachmentNote(`/goal ${goalObjective}`, delivered))
+      : record.engine === 'claude-code' || record.statusInThread
+        ? body
+        : `${body}\n\n${SESSION_STATUS_PROMPT}`;
+    return this.writePendingWakeupAtomic(stage, {
+      ...(clientMessageId ? { clientMessageId } : {}),
       kind: 'prompt',
       actor,
       at: new Date().toISOString(),
@@ -6195,11 +7292,12 @@ export class LocalStageExecutor implements StageExecutor {
       ...(publicSkills.length ? { skills: publicSkills } : {}),
       ...(codexSkills.length ? { codexSkills } : {}),
       ...(deliveryKey ? { deliveryKey } : {}),
+      ...(effectiveGoalAction ? { goalAction: effectiveGoalAction } : {}),
     }, effective.dir);
   }
 
   /** 为已休眠或可续接的三引擎会话排队唤醒原生命令（Codex: /compact /review；Claude: /compact /clear /context /cost /review；agy: /compact /plan） */
-  queueWakeupCommand(stage: StageTask, rawName: string, rawArgs: string | undefined, actor: string): { isMaintenanceCommand: boolean; event?: SessionSystemEvent } {
+  queueWakeupCommand(stage: StageTask, rawName: string, rawArgs: string | undefined, actor: string): { isMaintenanceCommand: boolean; event?: SessionSystemEvent; wakeupId: string } {
     const effective = this.effectiveAttempt(stage);
     const record = effective?.record;
     const resumableState = stage.status === 'needs_attention' || stage.status === 'failed';
@@ -6250,7 +7348,7 @@ export class LocalStageExecutor implements StageExecutor {
     const promptText = isMaintenanceCommand || record.engine === 'claude-code' || record.engine === 'codex'
       ? cmdText
       : `${cmdText}\n\n${SESSION_STATUS_PROMPT}`;
-    this.writePendingWakeupAtomic(stage, {
+    const wakeupId = this.writePendingWakeupAtomic(stage, {
       kind: 'command',
       actor,
       at,
@@ -6262,6 +7360,7 @@ export class LocalStageExecutor implements StageExecutor {
     }, effective.dir);
     return {
       isMaintenanceCommand,
+      wakeupId,
       ...(isMaintenanceCommand ? {
         event: {
           id: `a${stage.attempts}-wakeup-cmd`,
@@ -6276,12 +7375,19 @@ export class LocalStageExecutor implements StageExecutor {
     };
   }
 
-  /** 唤醒调度失败时撤销尚未消费的 pending-wakeup.json */
-  cancelWakeup(stage: StageTask): void {
+  /** 唤醒调度失败时按请求 ID 撤销尚未消费的唤醒/重启文件，缺少 ID 时拒绝无条件删除，绝不误删并发获胜请求的 pending 文件 */
+  cancelWakeup(stage: StageTask, expectedId: string): void {
+    if (!expectedId) return;
+    const unlinkIfMatch = (file: string) => {
+      const cur = readJson<PendingWakeupPayload>(file);
+      if (!cur || cur.id !== expectedId) return;
+      try { unlinkSync(file); } catch { /* ignore */ }
+    };
+    unlinkIfMatch(this.restartInputFilePath(stage.id));
     const targetDir = this.effectiveAttempt(stage)?.dir ?? this.dir(stage);
-    try { unlinkSync(join(targetDir, 'pending-wakeup.json')); } catch { /* ignore */ }
+    unlinkIfMatch(join(targetDir, 'pending-wakeup.json'));
     if (targetDir !== this.dir(stage)) {
-      try { unlinkSync(join(this.dir(stage), 'pending-wakeup.json')); } catch { /* ignore */ }
+      unlinkIfMatch(join(this.dir(stage), 'pending-wakeup.json'));
     }
     this.sessionCache.delete(stage.id);
     this.resumeViewCache.delete(stage.id);
@@ -6317,7 +7423,16 @@ export class LocalStageExecutor implements StageExecutor {
    * @param attachments 已核对存在的附件：复制进工作项的附件目录，图片另按引擎的原生格式随消息送达
    * @param skills 已核对合法的显式调用 Skill：Codex 走原生 UserInput.skill，所有引擎记入公开摘要供回放徽标显示
    */
-  async sendInput(stage: StageTask, text: string, actor: string, attachments: AttachmentMeta[] = [], skills: SkillRef[] = [], deliveryKey?: string): Promise<number> {
+  async sendInput(
+    stage: StageTask,
+    text: string,
+    actor: string,
+    attachments: AttachmentMeta[] = [],
+    skills: SkillRef[] = [],
+    clientMessageId?: string,
+    goalAction?: CodexWakeupGoalAction,
+    deliveryKey?: string,
+  ): Promise<number> {
     if (deliveryKey) {
       const existing = this.inbox(stage).findByDeliveryKey(deliveryKey);
       if (existing) return existing.seq;
@@ -6325,8 +7440,12 @@ export class LocalStageExecutor implements StageExecutor {
     if (!(await this.liveState(stage)).available) throw new Error('本机会话当前不能接收输入');
     let record = this.record(stage);
     const delivered = this.attachments.deliver(stage.workItemId, attachments);
-    let body = withAttachmentNote(text, delivered);
-    if (record?.collaborationEnabled && !record.isDelegationChild && actor !== 'core') {
+    const hasGoalSet = Boolean(goalAction?.kind === 'set' && (goalAction.objective?.trim() || text.trim()));
+    const goalObjective = goalAction?.objective?.trim() || text.trim();
+    let body = hasGoalSet && record?.engine !== 'codex' && !/^\s*\/goal\s+/i.test(text)
+      ? withAttachmentNote(`/goal ${goalObjective}`, delivered)
+      : withAttachmentNote(text, delivered);
+    if (record?.collaborationEnabled && !record.isDelegationChild && actor !== 'core' && !hasGoalSet) {
       if (!record.collabHintInjected) {
         const attached = this.delegationHooks?.attachParentSession(stage.workItemId, stage.id, stage.attempts, record.collabNonce);
         if (attached?.hintText) {
@@ -6355,24 +7474,68 @@ export class LocalStageExecutor implements StageExecutor {
     const shown = {
       ...(delivered.length ? { attachments: delivered.map(publicAttachment) } : {}),
       ...publicSkills,
+      ...(clientMessageId ? { clientMessageId } : {}),
       ...(deliveryKey ? { deliveryKey } : {}),
     };
     let seq: number;
+    let goalPendingSeq: number | undefined;
     if (record?.engine === 'codex') {
       const codexTurn = codexTurnSettings(coerceStoredPermissionMode(record.permissionMode), {
         readonly: record.delegationMode === 'readonly',
         extraWritableRoots: record.collabDir ? [record.collabDir] : undefined,
       });
-      seq = codexSendText(this.inbox(stage), this.dir(stage), record.statusInThread ? body : `${body}\n\n${SESSION_STATUS_PROMPT}`, actor, codexTurn.approvalPolicy, text, codexTurn.sandboxPolicy, record.requestedModel, delivered, record.requestedEffort, skills, deliveryKey);
+      if (hasGoalSet && goalAction) {
+        const hasRichInput = delivered.length > 0 || skills.length > 0 || Boolean(goalAction.withInitialPrompt);
+        if (!hasRichInput) {
+          seq = codexSetGoal(this.inbox(stage), this.dir(stage), actor, {
+            objective: goalObjective,
+            status: 'active',
+            ...(goalAction.tokenBudget !== undefined ? { tokenBudget: goalAction.tokenBudget } : {}),
+            label: text || `/goal ${goalObjective}`,
+            kind: 'prompt',
+            ...(clientMessageId ? { clientMessageId } : {}),
+          });
+          goalPendingSeq = seq;
+        } else {
+          seq = codexSendText(this.inbox(stage), this.dir(stage), record.statusInThread ? body : `${body}\n\n${SESSION_STATUS_PROMPT}`, actor, codexTurn.approvalPolicy, text, codexTurn.sandboxPolicy, record.requestedModel, delivered, record.requestedEffort, skills, clientMessageId, deliveryKey);
+          goalPendingSeq = codexSetGoal(this.inbox(stage), this.dir(stage), actor, {
+            objective: goalObjective,
+            status: 'active',
+            ...(goalAction.tokenBudget !== undefined ? { tokenBudget: goalAction.tokenBudget } : {}),
+            label: text || `/goal ${goalObjective}`,
+          });
+        }
+      } else {
+        seq = codexSendText(this.inbox(stage), this.dir(stage), record.statusInThread ? body : `${body}\n\n${SESSION_STATUS_PROMPT}`, actor, codexTurn.approvalPolicy, text, codexTurn.sandboxPolicy, record.requestedModel, delivered, record.requestedEffort, skills, clientMessageId, deliveryKey);
+      }
     } else if (record?.engine === 'agy') {
       if (!record.sessionId) throw new Error('agy ACP 会话尚未建立');
-      const agyBody = parseAgyGoalPrompt(text) ? body : `${body}\n\n${SESSION_STATUS_PROMPT}`;
+      const agyBody = hasGoalSet || parseAgyGoalPrompt(text) ? body : `${body}\n\n${SESSION_STATUS_PROMPT}`;
       seq = this.inbox(stage).send(nextSeq => agyPromptLine(nextSeq, record.sessionId!, agyBody, inlineImages(delivered)), { text, actor, method: 'session/prompt', ...shown });
     } else {
       seq = this.inbox(stage).send(claudeUserLine(body, inlineImages(delivered)), { text, actor, ...shown });
     }
-    // 规格 §4.2：目标已完成（complete）后，用户发送下一条普通指令时自动收起目标条
-    if (record && !/^\s*\/goal(?=$|\s)/i.test(text)) {
+    if (record && hasGoalSet && goalAction) {
+      const nowIso = new Date().toISOString();
+      const caps = goalCapabilitiesForEngine(record.engine);
+      const optimisticGoal: SessionGoalState = {
+        objective: goalObjective,
+        status: 'active',
+        ...(record.engine === 'codex' && goalAction.tokenBudget !== undefined ? { tokenBudget: goalAction.tokenBudget } : {}),
+        startedAt: nowIso,
+        updatedAt: nowIso,
+        source: 'user',
+        capabilities: caps,
+      };
+      writeJson(join(this.dir(stage), 'local.json'), {
+        ...record,
+        goal: optimisticGoal,
+        goalCleared: false,
+        ...(goalPendingSeq !== undefined ? { goalPendingSeq } : {}),
+      });
+      this.sessionCache.delete(stage.id);
+    } else if (record && !/^\s*\/goal(?=$|\s)/i.test(text)) {
+      // 规格 §4.2：目标已完成（complete）后，用户发送下一条普通指令时自动收起目标条
       const curGoal = this.session(stage).goal ?? record.goal;
       if (curGoal?.status === 'complete' && !curGoal.needsCancelMarker) {
         const nextRecord: LocalRecord = { ...record, goalCleared: true };
@@ -6766,7 +7929,7 @@ export class LocalStageExecutor implements StageExecutor {
 
     if (record.engine === 'codex') {
       const label = action.kind === 'set' ? `/goal ${objective}` : action.kind === 'resume' ? '/goal resume' : '/goal clear';
-      this.writePendingWakeupAtomic(stage, {
+      const wakeupId = this.writePendingWakeupAtomic(stage, {
         kind: 'goal',
         actor,
         at,
@@ -6778,12 +7941,12 @@ export class LocalStageExecutor implements StageExecutor {
           ...(action.tokenBudget !== undefined ? { tokenBudget: action.tokenBudget } : {}),
         },
       }, effective.dir);
-      return { ok: true, pending: true };
+      return { ok: true, pending: true, wakeupId };
     }
 
     if (action.kind === 'clear') {
       if (record.engine === 'agy') {
-        this.writePendingWakeupAtomic(stage, {
+        const wakeupId = this.writePendingWakeupAtomic(stage, {
           kind: 'command',
           actor,
           at,
@@ -6792,9 +7955,9 @@ export class LocalStageExecutor implements StageExecutor {
           commandName: 'goal-cancel',
           isMaintenanceCommand: true,
         }, effective.dir);
-        return { ok: true, pending: true };
+        return { ok: true, pending: true, wakeupId };
       }
-      this.writePendingWakeupAtomic(stage, {
+      const wakeupId = this.writePendingWakeupAtomic(stage, {
         kind: 'command',
         actor,
         at,
@@ -6803,19 +7966,19 @@ export class LocalStageExecutor implements StageExecutor {
         commandName: 'goal',
         isMaintenanceCommand: true,
       }, effective.dir);
-      return { ok: true, pending: true };
+      return { ok: true, pending: true, wakeupId };
     }
 
     // Claude / agy set goal on wakeup
     const cmdText = `/goal ${objective}`;
-    this.writePendingWakeupAtomic(stage, {
+    const wakeupId = this.writePendingWakeupAtomic(stage, {
       kind: 'prompt',
       actor,
       at,
       label: cmdText,
       promptText: cmdText,
     }, effective.dir);
-    return { ok: true, pending: true };
+    return { ok: true, pending: true, wakeupId };
   }
   private isInterruptedEditable(
     stage: StageTask,
@@ -7819,6 +8982,7 @@ export class LocalStageExecutor implements StageExecutor {
         delete next.parkedAt; delete next.parkedReason; delete next.parkedMessage; delete next.retireAfterTurn; delete next.retireReason;
         writeJson(join(this.dir(stage), 'local.json'), next);
       }
+      try { unlinkSync(this.restartInputFilePath(stage.id)); } catch { /* ignore */ }
       try { unlinkSync(join(this.dir(stage), 'pending-wakeup.json')); } catch { /* ignore */ }
       const effectiveDir = this.effectiveAttempt(stage)?.dir;
       if (effectiveDir && effectiveDir !== this.dir(stage)) {

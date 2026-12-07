@@ -1,15 +1,18 @@
 /** Codex app-server and persistent rollout → the cockpit's common round shape. */
 import type { InboxEntry } from './live-input.js';
 import {
+  buildRoundError,
   cloneSessionGoalState,
   cloneSessionRound,
   entryDelivered,
   inputAttachments,
+  inputClientId,
   inputSkills,
   mergeSessionContextUsage,
   promptCacheFields,
   nonNegativeInt,
   positiveInt,
+  redactSessionSecrets,
   selectSingleRequestMetric,
   sessionConclusion,
   sessionStepKind,
@@ -165,6 +168,18 @@ function updateItem(round: SessionRound, item: Value, completed = false): void {
   } else if (type === 'webSearch' || type === 'WebSearch') {
     step.kind = 'search'; step.name = '搜索'; step.input = { query: item.query, action: item.action };
     step.output = display(item.results ?? item.result) ?? step.output;
+  } else if (type === 'collabAgentToolCall' || type === 'CollabAgentToolCall') {
+    const toolName = String(item.tool ?? 'collab');
+    step.kind = 'other';
+    step.name = toolName === 'spawnAgent' ? '派生子智能体' : toolName === 'wait' ? '等待子智能体' : toolName === 'closeAgent' ? '关闭子智能体' : '子智能体协作';
+    step.input = {
+      _codexCollab: true,
+      tool: toolName,
+      ...(item.prompt ? { prompt: item.prompt } : {}),
+      ...(item.receiverThreadIds ? { receiverThreadIds: item.receiverThreadIds } : {}),
+      ...(item.agentsStates ? { agentsStates: item.agentsStates } : {}),
+    };
+    step.output = display(item.agentsStates ?? item.output ?? item.result ?? item.error) ?? step.output;
   } else {
     step.input = argumentsOf(item.arguments ?? item.input ?? item);
     step.output = display(item.output ?? item.result ?? item.error) ?? step.output;
@@ -177,7 +192,8 @@ function finish(round: SessionRound, status?: string, error?: unknown, finalText
   const conclusion = sessionConclusion(finalText ?? conclusionStep?.text ?? '');
   const interruptedOrFailed = status === 'interrupted' || status === 'failed';
   round.state = interruptedOrFailed ? 'interrupted' : conclusion.state;
-  round.conclusion = conclusion.text || (error ? display(error) : undefined);
+  const errorText = error ? display(error) : undefined;
+  round.conclusion = conclusion.text || (errorText ? redactSessionSecrets(errorText) : undefined);
   if (conclusionStep) round.steps.pop();
   for (let i = round.steps.length - 1; i >= 0; i--) {
     const step = round.steps[i];
@@ -188,6 +204,9 @@ function finish(round: SessionRound, status?: string, error?: unknown, finalText
     if (step.status === 'running') {
       step.status = step.kind === 'reasoning' && !interruptedOrFailed ? 'ok' : 'failed';
     }
+  }
+  if (interruptedOrFailed && (errorText || status === 'failed')) {
+    round.error = buildRoundError(round, errorText);
   }
 }
 
@@ -274,6 +293,7 @@ function toSessionInput(entry: InboxEntry, acked: number): SessionInput {
     delivered: entryDelivered(entry, acked),
     ...inputAttachments(entry),
     ...inputSkills(entry),
+    ...inputClientId(entry),
   };
 }
 
@@ -893,13 +913,15 @@ class CodexAppServerReplayParser implements CodexReplayParser {
       rejectedOriginSeqs.add(origin.seq);
       const lastAttemptSeq = retries.at(-1)?.seq ?? origin.seq;
       const reason = this.rejectedErrors.get(lastAttemptSeq) ?? this.rejectedErrors.get(origin.seq) ?? '请求被 Codex 拒绝';
-      rejectedRounds.push({
+      const rejectedRound: SessionRound = {
         number: 0,
         inputs: [toSessionInput(origin, acked)],
         steps: [],
         state: 'interrupted',
-        conclusion: `Codex 拒绝执行：${reason}`,
-      });
+        conclusion: `Codex 拒绝执行：${redactSessionSecrets(reason)}`,
+      };
+      rejectedRound.error = buildRoundError(rejectedRound, reason);
+      rejectedRounds.push(rejectedRound);
     }
 
     // 自主续跑轮没有用户输入 seq，按实际创建顺序保序；拒绝轮按输入 seq 精准插回对应位置

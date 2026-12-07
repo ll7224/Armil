@@ -27,6 +27,7 @@ import {
   delegationApprovalCardsHtml,
   delegationFeedCardsHtml,
   delegationWorkbenchHtml,
+  nativeSubagentWorkbenchHtml,
   reviewerAgentOptionsHtml,
   reviewerEffortButtonsHtml,
   reviewerModelOptionsHtml,
@@ -64,6 +65,7 @@ import {
   loadWorkbenchAutoSave,
   loadWorkbenchTreeOpen,
   loadWorkbenchWidthPct,
+  nativeSubagentTabId,
   parseUnifiedPatch,
   readOnlyReasonMessage,
   reconstructOriginalFromPatch,
@@ -84,6 +86,7 @@ import {
   type WorkbenchDiffViewMode,
   type WorkbenchFileTab,
   type WorkbenchLineRange,
+  type WorkbenchNativeSubagentTab,
   type WorkbenchState,
 } from '../workbench.js';
 import { createCodeMirrorPatchDiffHost, defaultFileEditorHostFactory, isJsdomEnvironment, type FileEditorHostFactory, type FileEditorHostInstance, type PatchDiffHostInstance } from './file-editor-host.js';
@@ -407,9 +410,10 @@ export function sessionLogKey(
     contentSignature(round.conclusion),
     round.diff ? [round.diff.attempt, round.diff.index, round.diff.files, round.diff.additions, round.diff.deletions, round.diff.error, round.diff.fileList?.length ?? 0] : undefined,
     round.intervention && [round.intervention.id, round.intervention.category, round.intervention.subtype, contentSignature(round.intervention.reason)],
+    round.error && [round.error.kind, round.error.summary, round.error.detail, round.error.retryable, round.error.hadSideEffects, round.error.retrySource?.attempt, round.error.retrySource?.seq, round.error.retrySource?.kind, round.error.retrySource?.inputId, round.error.accountId],
     round.agent?.id, round.handoff?.at,
   ]);
-  const pending = pendingInputs.map(input => [input.seq, input.at, input.delivered, contentSignature(input.text), input.attachments?.map(item => item.id), input.skills?.map(item => item.name)]);
+  const pending = pendingInputs.map(input => [input.seq, input.at, input.delivered, contentSignature(input.text), input.attachments?.map(item => item.id), input.skills?.map(item => item.name), (input as SessionInput & { failedError?: string }).failedError]);
   const events = systemEvents.map(ev => [ev.id, ev.seq, ev.afterRound, ev.command, ev.status, contentSignature(ev.summary), contentSignature(ev.detail)]);
   const extra = uiState ? [
     [...(uiState.dismissedSystemEvents ?? [])].sort(),
@@ -729,11 +733,79 @@ function goalContinuationLabel(round: SessionRound): string {
   return `目标续跑 #${idx}`;
 }
 
-function roundInputsHtml(round: SessionRound, expandedUserMsgs: ReadonlySet<string>): string {
+const SVG_FAULT_ALERT = '<svg viewBox="0 0 18 18" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="9" cy="9" r="6.5"/><path d="M9 5.8v3.8M9 12.4h.01"/></svg>';
+
+interface RoundFaultRenderContext {
+  engine: string;
+  canAct: boolean;
+  altAccount?: { id: string; label: string };
+}
+
+function roundFaultAttrs(src: { attempt: number; seq: number; kind: 'inbox' | 'wakeup' | 'initial'; inputId?: string }, mode: 'retry' | 'continue'): string {
+  return `data-round-retry data-retry-attempt="${src.attempt}" data-retry-seq="${src.seq}" data-retry-kind="${esc(src.kind)}"${src.inputId ? ` data-retry-input-id="${esc(src.inputId)}"` : ''} data-retry-mode="${mode}"`;
+}
+
+function roundFaultHtml(round: SessionRound, ctx?: RoundFaultRenderContext): string {
+  const err = round.error;
+  if (!err || err.kind === 'user_cancelled') {
+    return round.state === 'interrupted' ? '<p class="session-interrupted">这一轮已中断，等你继续。</p>' : '';
+  }
+  if (round.state === 'running') return '';
+  const kindCls = err.kind === 'network' ? 'is-network' : err.kind === 'auth' ? 'is-auth' : err.kind === 'quota' ? 'is-quota' : 'is-fatal';
+  const hasProgress = round.steps.length > 0 || Boolean(round.conclusion);
+  const summaryBase = err.kind === 'auth' && err.accountLabel
+    ? `账号「${err.accountLabel}」认证失败或凭据已失效`
+    : err.kind === 'quota' && err.accountLabel
+      ? `账号「${err.accountLabel}」触发限额`
+      : err.summary;
+  const summaryText = hasProgress && err.kind === 'network' ? `${summaryBase}，本轮未完成` : summaryBase;
+  const src = err.retrySource;
+  const canInPlaceRetry = Boolean(err.retryable && !err.hadSideEffects);
+  const actions: string[] = [];
+  if (ctx?.canAct) {
+    if (src) {
+      if (canInPlaceRetry) {
+        actions.push(`<button type="button" class="session-fault-btn is-primary" ${roundFaultAttrs(src, 'retry')}>${hasProgress ? '重试本轮' : '重试'}</button>`);
+      } else {
+        actions.push(`<button type="button" class="session-fault-btn is-primary" ${roundFaultAttrs(src, 'continue')}>继续执行</button>`);
+      }
+      if ((err.kind === 'auth' || err.kind === 'quota') && ctx.altAccount) {
+        const switchMode = canInPlaceRetry ? 'retry' : 'continue';
+        actions.push(`<button type="button" class="session-fault-btn is-primary" data-round-retry-switch="${esc(ctx.altAccount.id)}" data-retry-attempt="${src.attempt}" data-retry-seq="${src.seq}" data-retry-kind="${esc(src.kind)}"${src.inputId ? ` data-retry-input-id="${esc(src.inputId)}"` : ''} data-retry-mode="${switchMode}">切至「${esc(ctx.altAccount.label)}」并${canInPlaceRetry ? '重试' : '继续'}</button>`);
+      }
+    }
+    if (err.kind === 'auth' || err.kind === 'quota') {
+      actions.push(`<button type="button" class="session-fault-btn" data-open-engines-view="${esc(ctx.engine)}">${err.kind === 'auth' ? '检查账号' : '账号与限额'}</button>`);
+    }
+    if (!err.hadSideEffects && round.inputs.some(i => i.text)) {
+      actions.push(`<button type="button" class="session-fault-btn is-quiet" data-round-edit-resend="${round.number}">放回输入框</button>`);
+    }
+  }
+  const detailHtml = err.detail && err.detail !== summaryBase
+    ? `<details class="session-fault-detail"><summary>详情</summary><code>${esc(err.detail)}</code></details>`
+    : '';
+  return `<div class="session-round-fault ${kindCls}" data-round-fault="${esc(err.kind)}" role="status">
+    <div class="session-round-fault-main">
+      <span class="session-round-fault-icon">${SVG_FAULT_ALERT}</span>
+      <span class="session-round-fault-text">${esc(summaryText)}</span>
+      ${actions.length ? `<span class="session-round-fault-actions">${actions.join('')}</span>` : ''}
+    </div>
+    ${detailHtml}
+  </div>`;
+}
+
+function roundInputsHtml(round: SessionRound, expandedUserMsgs: ReadonlySet<string>, faultCtx?: RoundFaultRenderContext): string {
   if (round.goalContinuation && !round.inputs.length) {
     return `<div class="session-goal-cont-head" data-goal-continuation="${round.goalContinuationIndex ?? round.number}"><span class="session-goal-cont-pill"><span class="session-goal-cont-icon" aria-hidden="true">${GOAL_ICONS.goalSmall}</span><span>${esc(goalContinuationLabel(round))}</span></span></div>`;
   }
-  return round.inputs.map(input => {
+  const showBubbleAlert = Boolean(
+    round.state === 'interrupted'
+    && round.error
+    && round.error.kind !== 'user_cancelled'
+    && !round.steps.length
+    && !round.conclusion,
+  );
+  return round.inputs.map((input, idx) => {
     const msgKey = `${round.number}:${input.seq}`;
     if (isCollabCallbackText(input.text)) {
       const summary = parseCollabCallbackSummary(input.text);
@@ -746,7 +818,12 @@ function roundInputsHtml(round: SessionRound, expandedUserMsgs: ReadonlySet<stri
     }
     const isLong = isLongUserMessage(input.text);
     const isExpanded = expandedUserMsgs.has(msgKey);
-    return `<div class="session-user-row" data-user-row="${esc(msgKey)}"><div class="session-user${isLong && !isExpanded ? ' is-clamped' : ''}" data-user-msg="${esc(msgKey)}">${round.source === 'terminal' ? '<span class="session-user-source">终端</span>' : ''}${input.text ? `<div class="session-user-body">${renderUserMessageHtml(input.text, input.skills)}</div>` : ''}${isLong ? `<button type="button" class="session-user-toggle" data-user-msg-toggle="${esc(msgKey)}" aria-expanded="${isExpanded ? 'true' : 'false'}">${isExpanded ? `收起 ${FLOW_ICONS.chevUp}` : `展开全部 ${FLOW_ICONS.chevDown}`}</button>` : ''}${inputAttachmentsHtml(input.attachments)}</div></div>`;
+    const alertBtn = showBubbleAlert && idx === round.inputs.length - 1
+      ? (faultCtx?.canAct && round.error?.retryable && round.error.retrySource
+        ? `<button type="button" class="session-user-fault-dot is-${esc(round.error.kind)}" ${roundFaultAttrs(round.error.retrySource, 'retry')} aria-label="${esc(`${round.error.summary}，点击重试`)}" title="${esc(`${round.error.summary} · 点击重试`)}">${SVG_FAULT_ALERT}</button>`
+        : `<span class="session-user-fault-dot is-${esc(round.error!.kind)}" aria-label="${esc(round.error!.summary)}" title="${esc(round.error!.summary)}">${SVG_FAULT_ALERT}</span>`)
+      : '';
+    return `<div class="session-user-row${alertBtn ? ' has-fault' : ''}" data-user-row="${esc(msgKey)}">${alertBtn}<div class="session-user${isLong && !isExpanded ? ' is-clamped' : ''}${alertBtn ? ' is-fault' : ''}" data-user-msg="${esc(msgKey)}">${round.source === 'terminal' ? '<span class="session-user-source">终端</span>' : ''}${input.text ? `<div class="session-user-body">${renderUserMessageHtml(input.text, input.skills)}</div>` : ''}${isLong ? `<button type="button" class="session-user-toggle" data-user-msg-toggle="${esc(msgKey)}" aria-expanded="${isExpanded ? 'true' : 'false'}">${isExpanded ? `收起 ${FLOW_ICONS.chevUp}` : `展开全部 ${FLOW_ICONS.chevDown}`}</button>` : ''}${inputAttachmentsHtml(input.attachments)}</div></div>`;
   }).join('');
 }
 
@@ -808,6 +885,7 @@ function roundArticleHtml(
     worktree?: string;
     runningStartMs?: number;
     hideRoundDiff?: boolean;
+    faultCtx?: RoundFaultRenderContext;
   },
 ): string {
   const diffHtml = opts.hideRoundDiff ? '' : sessionRoundDiffHtml(round, opts.isLatestRound, opts.expandedDiffCards, opts.showAllDiffCards);
@@ -833,15 +911,16 @@ function roundArticleHtml(
     : '';
   const inputsHtml = round.goalContinuation && !round.inputs.length
     ? `<div class="session-goal-cont-head" data-goal-continuation="${round.goalContinuationIndex ?? round.number}"><span class="session-goal-cont-pill"><span class="session-goal-cont-icon" aria-hidden="true">${GOAL_ICONS.goalSmall}</span><span>${esc(goalContinuationLabel(round))}</span></span>${collapseBtn}</div>`
-    : roundInputsHtml(round, opts.expandedUserMsgs);
+    : roundInputsHtml(round, opts.expandedUserMsgs, opts.faultCtx);
   const processHtml = roundProcessHtml(round, opts.processOpen, opts.expandedOutputs, opts.openSteps, opts.openGroups, opts.closedImageGroups, opts.worktree, opts.runningStartMs);
   const answerHtml = roundAnswerHtml(round, opts.showSpeaker, opts.roundSpeaker);
+  const faultHtml = roundFaultHtml(round, opts.faultCtx);
   return `<article class="session-round${round.goalContinuation ? ' is-goal-cont' : ''}" data-round="${round.number}" data-state="${round.state}">
       ${inputsHtml}
       ${processHtml}
       ${answerHtml}
       ${diffHtml}
-      ${round.state === 'interrupted' ? '<p class="session-interrupted">这一轮已中断，等你继续。</p>' : ''}
+      ${faultHtml}
     </article>`;
 }
 
@@ -905,10 +984,11 @@ function roundRenderKey(
   showAllDiffCards: ReadonlySet<number>,
   worktree?: string,
   expandedGoalContRounds?: ReadonlySet<number>,
+  faultCtxKey?: string,
 ): string {
   return JSON.stringify([
     round.number, round.state, round.durationMs, round.outputTokens, round.outputDurationMs, round.lastRequestOutputTokens, round.lastRequestDurationMs, round.thinkingTokens, round.source, round.goalContinuation, round.goalContinuationIndex,
-    isLatestRound, showSpeaker, roundSpeaker, worktree ?? '', Boolean(expandedGoalContRounds?.has(round.number)),
+    isLatestRound, showSpeaker, roundSpeaker, worktree ?? '', Boolean(expandedGoalContRounds?.has(round.number)), faultCtxKey ?? '',
     round.inputs.map(input => [
       input.seq, input.at, input.delivered,
       contentSignature(input.text),
@@ -926,6 +1006,7 @@ function roundRenderKey(
     contentSignature(round.conclusion),
     round.diff ? [round.diff.attempt, round.diff.index, round.diff.files, round.diff.additions, round.diff.deletions, round.diff.error, round.diff.fileList?.length ?? 0, expandedDiffCards.has(round.number), showAllDiffCards.has(round.number)] : undefined,
     round.intervention && [round.intervention.id, round.intervention.category, round.intervention.subtype, contentSignature(round.intervention.reason)],
+    round.error && [round.error.kind, round.error.summary, round.error.detail, round.error.retryable, round.error.hadSideEffects, round.error.retrySource?.attempt, round.error.retrySource?.seq, round.error.retrySource?.kind, round.error.retrySource?.inputId, round.error.accountId],
     round.agent?.id, round.handoff?.at,
   ]);
 }
@@ -1240,7 +1321,17 @@ export class CockpitApp {
   private sessionTokenSyncKey = '';
   private optimisticSeq = 0;
   /** 已点击发送但尚未收到服务端回执/推送的乐观输入，按工作项 id 隔离 */
-  private readonly optimisticInputs = new Map<string, Array<{ localId: string; seq?: number; minServerSeq: number; text: string; at: string; attachments?: SessionAttachment[]; attempt: number }>>();
+  private readonly optimisticInputs = new Map<string, Array<{
+    localId: string;
+    seq?: number;
+    minServerSeq: number;
+    text: string;
+    at: string;
+    attachments?: SessionAttachment[];
+    rawAttachments?: ComposerAttachment[];
+    attempt: number;
+    failedError?: string;
+  }>>();
   /** 乐观发送期间暂存的附件快照（发送成功释放预览 URL，失败时还原回输入框） */
   private readonly inflightTakenAttachments = new Set<ComposerAttachment[]>();
   private newGoal = '';
@@ -1955,49 +2046,105 @@ export class CockpitApp {
   private pruneOptimisticInputs(item: CockpitItem): void {
     const list = this.optimisticInputs?.get(item.workItem.id);
     if (!list?.length) return;
-    const serverPendingSeqs = new Set(item.session.pendingInputs.map(entry => entry.seq));
-    const serverRoundSeqs = new Set(item.session.rounds.flatMap(round => round.inputs.map(entry => entry.seq)));
+    const pendingSet = new Set(item.session.pendingInputs);
     const allServerInputs = [...item.session.pendingInputs, ...item.session.rounds.flatMap(round => round.inputs)];
-    const consumedServerSeqs = new Set<number>();
+    const consumedServerInputs = new Set<SessionInput>();
     const now = Date.now();
     const remaining = list.filter(entry => {
-      if (entry.attempt !== item.stage.attempts) return false;
-      if (entry.seq !== undefined && entry.seq > 0 && (serverPendingSeqs.has(entry.seq) || serverRoundSeqs.has(entry.seq))) {
-        consumedServerSeqs.add(entry.seq);
+      // 1. 精确 clientMessageId 匹配（最高优先级：即便此前 HTTP 回包丢失标了 failedError，只要 SSE 已带回同 ID 服务端记录就立即收起假失败气泡）
+      const matchedById = allServerInputs.find(serverInput => !consumedServerInputs.has(serverInput) && serverInput.clientMessageId && serverInput.clientMessageId === entry.localId);
+      if (matchedById) {
+        consumedServerInputs.add(matchedById);
         return false;
       }
+      // 2. 尚未拿到服务端 202 的本地失败气泡绝不回退到文本/序号模糊匹配，避免被另一条同文消息（如 ID=A）误确认而丢失未送达消息 B
+      if (entry.failedError) return true;
       const entryMs = Date.parse(entry.at);
+      // 3. 兼容未回传 clientMessageId 的旧服务端：严禁命中带不同 clientMessageId 的记录，并强制核验服务端真实 attempt，
+      //    多 attempt 场景下若旧轮次既无 clientMessageId 又无 attempt 字段，绝不凭 10 秒时间窗或同序号误消新 attempt 气泡
+      const sameAttemptEligible = (serverInput: SessionInput): boolean => {
+        if (serverInput.clientMessageId && serverInput.clientMessageId !== entry.localId) return false;
+        const serverAttempt = serverInput.attempt ?? (pendingSet.has(serverInput) ? item.stage.attempts : undefined);
+        if (serverAttempt !== undefined) return serverAttempt === entry.attempt;
+        return entry.attempt === 1 && item.stage.attempts === 1;
+      };
+      if (entry.seq !== undefined && entry.seq > 0 && entry.attempt === item.stage.attempts) {
+        const matchedBySeq = allServerInputs.find(serverInput => {
+          if (consumedServerInputs.has(serverInput)) return false;
+          if (!sameAttemptEligible(serverInput)) return false;
+          if (serverInput.seq !== entry.seq) return false;
+          if (pendingSet.has(serverInput)) return true;
+          if (serverInput.text.trim() !== entry.text.trim()) return false;
+          if ((serverInput.attachments?.length ?? 0) !== (entry.attachments?.length ?? 0)) return false;
+          const serverMs = Date.parse(serverInput.at);
+          return Number.isFinite(entryMs) && Number.isFinite(serverMs) && serverMs >= entryMs - 10_000;
+        });
+        if (matchedBySeq) {
+          consumedServerInputs.add(matchedBySeq);
+          return false;
+        }
+      }
       const matched = allServerInputs.find(serverInput => {
-        if (serverInput.seq <= entry.minServerSeq || consumedServerSeqs.has(serverInput.seq)) return false;
+        if (consumedServerInputs.has(serverInput)) return false;
+        if (!sameAttemptEligible(serverInput)) return false;
+        if (entry.attempt === item.stage.attempts && serverInput.seq <= entry.minServerSeq) return false;
         if (serverInput.text.trim() !== entry.text.trim()) return false;
         if ((serverInput.attachments?.length ?? 0) !== (entry.attachments?.length ?? 0)) return false;
         const serverMs = Date.parse(serverInput.at);
         return Number.isFinite(entryMs) && Number.isFinite(serverMs) && serverMs >= entryMs - 10_000;
       });
       if (matched) {
-        consumedServerSeqs.add(matched.seq);
+        consumedServerInputs.add(matched);
         return false;
       }
+      if (entry.attempt !== item.stage.attempts && entry.seq !== undefined && entry.seq > 0) return false;
       if (entry.seq !== undefined && Number.isFinite(entryMs) && now - entryMs > 30_000) return false;
       return true;
     });
     if (remaining.length) this.optimisticInputs.set(item.workItem.id, remaining);
     else this.optimisticInputs.delete(item.workItem.id);
   }
-  private mergedPendingInputs(item: CockpitItem): SessionInput[] {
+  private mergedPendingInputs(item: CockpitItem): Array<SessionInput & { localId?: string; failedError?: string }> {
     this.pruneOptimisticInputs(item);
     const optimistic = this.optimisticInputs?.get(item.workItem.id);
     if (!optimistic?.length) return item.session.pendingInputs;
     return [
       ...item.session.pendingInputs,
-      ...optimistic.map((entry, idx): SessionInput => ({
+      ...optimistic.map((entry, idx): SessionInput & { localId?: string; failedError?: string } => ({
         seq: entry.seq && entry.seq > 0 ? entry.seq : -(idx + 1),
         text: entry.text,
         at: entry.at,
         delivered: false,
+        localId: entry.localId,
+        ...(entry.failedError ? { failedError: entry.failedError } : {}),
         ...(entry.attachments?.length ? { attachments: entry.attachments } : {}),
       })),
     ];
+  }
+  private findAlternateReadyAccount(item: CockpitItem, engine: string, failedAccountId?: string): { id: string; label: string } | undefined {
+    const engStatus = this.data?.engines?.find(e => e.engine === engine);
+    const list = engStatus?.accountsPreview ?? [];
+    if (!list.length) return undefined;
+    const currentId = failedAccountId ?? item.session.account?.id ?? item.workItem.accountId ?? engStatus?.activeAccountId;
+    const project = cockpitProjects(this.data).find(p => p.id === item.workItem.projectId);
+    const policy = project?.accountPolicies?.[engine as keyof NonNullable<typeof project.accountPolicies>];
+    const allowedSet = policy && (policy.mode === 'pin' || policy.mode === 'allowlist') ? new Set(policy.allowedAccountIds) : undefined;
+    const candidate = list.find(acct =>
+      acct.id !== currentId
+      && acct.enabled
+      && acct.status === 'ready'
+      && (!policy?.blockRelays || (acct.kind !== 'relay' && acct.routeKind !== 'relay'))
+      && (!allowedSet || allowedSet.has(acct.id)),
+    );
+    return candidate ? { id: candidate.id, label: candidate.label } : undefined;
+  }
+  private canSessionWakeReply(item: CockpitItem): boolean {
+    const { session } = item;
+    if (item.workItem.archivedAt || session.state === 'accepted' || session.state === 'elsewhere') return false;
+    if (session.resume?.available && (session.hibernated || item.stage.status === 'needs_attention' || item.stage.status === 'failed')) {
+      return true;
+    }
+    return Boolean(session.fault?.recoverable && (session.resume?.available || (session.restart?.available && session.restart.kind === 'start')));
   }
   private activePollIntervalMs(): number {
     if (this.sessionStreamLive && this.state.kind === 'live') {
@@ -4181,13 +4328,19 @@ export class CockpitApp {
           : session.state === 'question' || session.state === 'waiting'
             ? '回答它'
             : session.state === 'interrupted'
-              ? (canWakeReply
-                ? (session.hibernated ? '发消息自动唤醒并继续…' : '直接发消息自动续接，或点上方「接着这次会话」…')
-                : session.restart?.available
-                  ? (session.restart.kind === 'switch'
-                    ? '交接未建立成功，可先切换模型后点上方「重试交接」'
-                    : '会话未建立成功，可先切换模型后点上方「重新开始」')
-                  : '会话已中断，暂无法直接恢复')
+              ? (session.fault?.recoverable
+                ? (session.fault.kind === 'network'
+                  ? '网络恢复后直接发消息继续，或点上方消息旁的「重试」…'
+                  : session.fault.kind === 'auth'
+                    ? '切换或修复账号后直接发消息继续，或点上方「重试」…'
+                    : '切换账号或稍后直接发消息继续…')
+                : canWakeReply
+                  ? (session.hibernated ? '发消息自动唤醒并继续…' : '直接发消息自动续接，或点上方「接着这次会话」…')
+                  : session.restart?.available
+                    ? (session.restart.kind === 'switch'
+                      ? '交接未建立成功，可先切换模型后点上方「重试交接」'
+                      : '会话未建立成功，可先切换模型后点上方「重新开始」')
+                    : '会话已中断，暂无法直接恢复')
               : engine === 'agy' ? '下一轮要它做什么？当前轮完成后开始…' : '追加要求，它做完当前这一步后看到…';
   }
 
@@ -4206,14 +4359,7 @@ export class CockpitApp {
     const switchArmed = this.switchTargets.has(id);
     if (switchArmed && this.sessionGoalArmed.delete(id)) this.bumpSessionDraftRev(id);
 
-    const archived = Boolean(item.workItem.archivedAt);
-    const canWakeReply = opts?.canWakeReply ?? Boolean(
-      !archived
-      && item.session.state !== 'accepted'
-      && item.session.state !== 'elsewhere'
-      && item.session.resume?.available
-      && (item.session.hibernated || item.stage.status === 'needs_attention' || item.stage.status === 'failed'),
-    );
+    const canWakeReply = opts?.canWakeReply ?? this.canSessionWakeReply(item);
     const disabled = opts?.replyDisabled ?? (!this.online || (!canWakeReply && item.stage.status !== 'claimed') || item.session.state === 'elsewhere' || this.busy);
     if (disabled && this.composerAddPopover === 'session') this.composerAddPopover = null;
     const goalArmed = !switchArmed && this.isSessionGoalArmed(item);
@@ -4685,7 +4831,10 @@ export class CockpitApp {
         session.collaboration.delegations.map(d => [d.id, d.status, d.title, d.targetAgentId, d.continuedFromRun, d.readonlyBreachFiles?.length ?? 0, contentSignature(d.conclusion)]),
       ]
       : null;
-    const headerKey = JSON.stringify([item.workItem.title, archived, origin, originExists, session.state, session.rounds.length, session.pendingInputs.length, session.approvals.some(a => a.status === 'pending'), wsMode, isGitRepo, unloaded, pinned, changeStatus, session.workspace?.appliedAt, session.workspace?.hasArchivedSnapshot, session.workspace?.archiveDirty, session.workspace?.archiveUnmergedCommits, noticeText, hookError, displayBranch, session.worktree, hasSessionId, session.canAccept, session.resume, session.restart, session.handoff, session.hibernated, session.retireAfterTurn, session.account, session.rotationNotice, engineAccountsPreview, activeSessionAccountId, projectPolicy, item.workItem.accountPinned, session.changes, resume, this.online, this.busy, this.escapeOptions, this.sessionMoreMenuOpen, this.sessionOverviewOpen, wbDiffOpen, wbFileOpen, wbCollabOpen, collabHeaderSig, item.stage.status, item.stage.attempts, sessionLabel(item)]);
+    const nativeSubHeaderSig = session.nativeSubagents?.length
+      ? session.nativeSubagents.map(s => [s.id, s.status, s.role, s.liveActivity ?? '', s.toolCallCount ?? 0, s.completedAt ?? ''])
+      : null;
+    const headerKey = JSON.stringify([item.workItem.title, archived, origin, originExists, session.state, session.rounds.length, session.pendingInputs.length, session.approvals.some(a => a.status === 'pending'), wsMode, isGitRepo, unloaded, pinned, changeStatus, session.workspace?.appliedAt, session.workspace?.hasArchivedSnapshot, session.workspace?.archiveDirty, session.workspace?.archiveUnmergedCommits, noticeText, hookError, displayBranch, session.worktree, hasSessionId, session.canAccept, session.resume, session.restart, session.handoff, session.hibernated, session.fault, session.retireAfterTurn, session.account, session.rotationNotice, engineAccountsPreview, activeSessionAccountId, projectPolicy, item.workItem.accountPinned, session.changes, resume, this.online, this.busy, this.escapeOptions, this.sessionMoreMenuOpen, this.sessionOverviewOpen, wbDiffOpen, wbFileOpen, wbCollabOpen, collabHeaderSig, nativeSubHeaderSig, item.stage.status, item.stage.attempts, sessionLabel(item)]);
     if (head.dataset.headerKey !== headerKey) {
       head.dataset.headerKey = headerKey;
       const wsBadge = wsMode === 'local'
@@ -4780,6 +4929,7 @@ export class CockpitApp {
       const overviewAnchorHtml = sessionOverviewAnchorHtml({
         open: this.sessionOverviewOpen,
         collab: session.collaboration,
+        nativeSubagents: session.nativeSubagents,
         agents: this.data?.agents ?? [],
         isChildSession: Boolean(item.workItem.parentWorkItemId),
         isGitRepo,
@@ -4868,7 +5018,12 @@ export class CockpitApp {
         session.collaboration.delegations.map(d => [d.id, d.status, d.targetAgentId, d.targetModel ?? '', d.targetEffort ?? '', d.continuedFromRun, d.changedFilesCount, d.readonlyBreachFiles?.length ?? 0, d.livePreview ?? '', d.conclusion ?? '', d.error ?? '', d.finishedAt ?? '']),
       ])
       : '';
-    const key = `${baseLogKey}\0${hasOlder ? 1 : 0}\0${historyLoading ? 1 : 0}\0${engine}\0${session.state === 'running' ? 1 : 0}\0${collabLogKey}`;
+    const faultLogKey = JSON.stringify([
+      this.online && !this.busy && !archived && session.state !== 'accepted' && session.state !== 'elsewhere',
+      session.fault ?? null,
+      this.findAlternateReadyAccount(item, engine, session.fault?.accountId)?.id ?? '',
+    ]);
+    const key = `${baseLogKey}\0${hasOlder ? 1 : 0}\0${historyLoading ? 1 : 0}\0${engine}\0${session.state === 'running' ? 1 : 0}\0${collabLogKey}\0${faultLogKey}`;
     let diffCardChanged = false;
     if (key !== this.logKey) {
       diffCardChanged = this.patchSessionLog(log, item, engine, visibleRounds, pendingInputs, systemEvents, {
@@ -4885,13 +5040,7 @@ export class CockpitApp {
     this.updateRunningStatusUi(item, content, refs);
     const input = (refs?.input ?? content.querySelector<HTMLTextAreaElement>('[name="input"]'))!;
     const replyEditor = refs ? refs.replyEditor : content.querySelector<HTMLElement>('[data-composer-editor="session"]');
-    const canWakeReply = Boolean(
-      !archived
-      && session.state !== 'accepted'
-      && session.state !== 'elsewhere'
-      && session.resume?.available
-      && (session.hibernated || item.stage.status === 'needs_attention' || item.stage.status === 'failed'),
-    );
+    const canWakeReply = this.canSessionWakeReply(item);
     const replyDisabled = !this.online || (!canWakeReply && item.stage.status !== 'claimed') || session.state === 'elsewhere' || this.busy;
     input.disabled = replyDisabled;
     if (replyEditor) syncComposerDisabled(replyEditor, replyDisabled);
@@ -4930,6 +5079,7 @@ export class CockpitApp {
       : item.workItem.archivedAt ? (unloaded ? '会话已归档并释放工作区目录，续接时自动恢复' : '会话已归档，对话记录已保留')
       : unloaded ? (canWakeReply ? '工作区目录已释放，发消息或点上方「恢复工作区」将自动重建' : '工作区目录已释放，点上方「恢复工作区」或「接着这次会话」自动重建')
       : session.hibernated ? (session.resume?.available ? '' : (session.resume?.reason ?? session.hibernated.message ?? '休眠会话暂时无法自动唤醒'))
+      : session.fault?.recoverable ? ''
       : session.state === 'interrupted' ? item.stage.attentionReason ?? item.stage.error ?? '会话已中断，原 worktree 保留'
       : item.stage.status === 'ready' && item.stage.resumeRequest && item.stage.retryAgentId && item.stage.retryAgentId !== item.stage.agentId ? `正在交给 ${this.agentName(item.stage.retryAgentId)}…`
       : item.stage.status === 'ready' && item.stage.resumeRequest ? '正在唤醒会话…'
@@ -5033,13 +5183,21 @@ export class CockpitApp {
         hintSpans.push('<span class="setup-note">已随 Codex 升级回收旧版进程；发消息将以新版自动恢复</span>');
       } else if (session.hibernated && !archived && session.hibernated.reason === 'config_changed') {
         hintSpans.push('<span class="setup-note">已随 Codex 模型配置更新回收旧进程；发消息将以最新模型列表自动恢复</span>');
-      } else if (session.state === 'interrupted' && this.canEditSessionControls(item)) {
+      } else if (session.state === 'interrupted' && !session.fault?.recoverable && this.canEditSessionControls(item)) {
         if (!session.resume?.available && session.restart?.available) {
           const restartAction = session.restart.kind === 'switch' ? '重试交接' : '重新开始';
           hintSpans.push(`<span class="setup-note">可先切换模型或思考强度，点上方「${restartAction}」即按新配置继续</span>`);
         }
       }
-      if (showSilenceHint) {
+      const activeNativeSubs = (session.nativeSubagents ?? []).filter(sub => sub.status === 'running');
+      if (session.state === 'running' && activeNativeSubs.length > 0) {
+        const firstSub = activeNativeSubs[0];
+        const activitySummary = firstSub.liveActivity ? `：${firstSub.liveActivity}` : '';
+        const subText = activeNativeSubs.length > 1
+          ? `正在并行运行 ${activeNativeSubs.length} 个子智能体（${firstSub.role}${activitySummary}），点顶栏右上角可查看实时进度`
+          : `子智能体「${firstSub.role}」运行中${activitySummary}，点顶栏右上角可查看实时进度`;
+        hintSpans.push(`<span class="setup-note session-subagent-note" data-running-subagent-note>${esc(subText)}</span>`);
+      } else if (showSilenceHint) {
         hintSpans.push(`<span class="setup-note session-idle-note" data-running-idle-note>已 ${esc(sessionDuration(silenceMs))} 无新输出，可能在等待上游响应或后台任务；如确认已卡住可点右侧停止按钮打断</span>`);
       }
       if (session.model?.pending && modelHint.note) hintSpans.push(`<span class="setup-note">${esc(modelHint.note)}</span>`);
@@ -5962,7 +6120,13 @@ export class CockpitApp {
         }
       }
 
-      const rKey = roundRenderKey(round, isLatestRound, showSpeaker, roundSpeaker, this.expandedOutputs, opts.expandedUserMsgs, opts.expandedDiffCards, opts.showAllDiffCards, session.worktree, opts.expandedGoalContRounds);
+      const faultCanAct = this.online && !this.busy && !item.workItem.archivedAt && session.state !== 'accepted' && session.state !== 'elsewhere' && session.state !== 'running' && item.stage.status !== 'ready';
+      const altAccount = round.error && (round.error.kind === 'auth' || round.error.kind === 'quota')
+        ? this.findAlternateReadyAccount(item, engine, round.error.accountId)
+        : undefined;
+      const faultCtx: RoundFaultRenderContext = { engine, canAct: faultCanAct, ...(altAccount ? { altAccount } : {}) };
+      const faultCtxKey = (round.state === 'interrupted' || Boolean(round.error)) ? `${engine}:${faultCanAct ? 1 : 0}:${altAccount?.id ?? ''}` : '';
+      const rKey = roundRenderKey(round, isLatestRound, showSpeaker, roundSpeaker, this.expandedOutputs, opts.expandedUserMsgs, opts.expandedDiffCards, opts.showAllDiffCards, session.worktree, opts.expandedGoalContRounds, faultCtxKey);
       const prevArticle = existingRounds.get(numStr);
       if (prevArticle && prevArticle.dataset.renderKey === rKey) {
         desired.push(prevArticle);
@@ -5997,6 +6161,7 @@ export class CockpitApp {
           showAllDiffCards: opts.showAllDiffCards,
           expandedGoalContRounds: opts.expandedGoalContRounds,
           worktree: session.worktree,
+          faultCtx,
           ...(round.state === 'running' ? { runningStartMs: this.resolveRunningRoundStartMs(item, round) } : {}),
         }));
         article.dataset.renderKey = rKey;
@@ -6022,13 +6187,34 @@ export class CockpitApp {
         : engine === 'agy' && session.state === 'running'
           ? '等待当前轮结束后开始'
           : '正在送达';
-      const queuedKey = JSON.stringify(pendingInputs.map(input => [
-        input.seq, input.delivered, tagFor(input), contentSignature(input.text), input.attachments?.map(att => att.id ?? att.name),
-      ]));
+      const queuedKey = JSON.stringify(pendingInputs.map(input => {
+        const ext = input as SessionInput & { localId?: string; failedError?: string };
+        return [input.seq, input.delivered, tagFor(input), contentSignature(input.text), input.attachments?.map(att => att.id ?? att.name), ext.localId ?? '', ext.failedError ?? '', this.online];
+      }));
       if (existingQueued && existingQueued.dataset.queuedKey === queuedKey) {
         desired.push(existingQueued);
       } else {
-        const queuedEl = htmlToElement(doc, `<div class="session-queued" data-session-queued>${pendingInputs.map(input => `<div class="session-user-row"><div class="session-user is-pending">${input.text ? `<div class="session-user-body">${esc(input.text)}</div>` : ''}${input.attachments?.length ? `<div class="session-queued-meta">附件 ${esc(input.attachments.map(att => att.name).join('、'))}</div>` : ''}<span class="session-queued-tag">${tagFor(input)}</span></div></div>`).join('')}</div>`);
+        const queuedHtml = pendingInputs.map(input => {
+          const ext = input as SessionInput & { localId?: string; failedError?: string };
+          if (ext.failedError && ext.localId) {
+            return `<div class="session-user-row has-fault" data-local-failed="${esc(ext.localId)}">
+              <button type="button" class="session-user-fault-dot is-network" data-local-retry="${esc(ext.localId)}" aria-label="发送失败，点击重试" title="${esc(`${ext.failedError} · 点击重试`)}"${this.online ? '' : ' disabled'}>${SVG_FAULT_ALERT}</button>
+              <div class="session-user is-fault">${input.text ? `<div class="session-user-body">${esc(input.text)}</div>` : ''}${input.attachments?.length ? `<div class="session-queued-meta">附件 ${esc(input.attachments.map(att => att.name).join('、'))}</div>` : ''}</div>
+            </div>
+            <div class="session-round-fault is-network" data-local-fault-bar="${esc(ext.localId)}" role="status">
+              <div class="session-round-fault-main">
+                <span class="session-round-fault-icon">${SVG_FAULT_ALERT}</span>
+                <span class="session-round-fault-text">${esc(ext.failedError)}</span>
+                <span class="session-round-fault-actions">
+                  <button type="button" class="session-fault-btn is-primary" data-local-retry="${esc(ext.localId)}"${this.online ? '' : ' disabled'}>重试</button>
+                  <button type="button" class="session-fault-btn is-quiet" data-local-edit="${esc(ext.localId)}">放回输入框</button>
+                </span>
+              </div>
+            </div>`;
+          }
+          return `<div class="session-user-row"><div class="session-user is-pending">${input.text ? `<div class="session-user-body">${esc(input.text)}</div>` : ''}${input.attachments?.length ? `<div class="session-queued-meta">附件 ${esc(input.attachments.map(att => att.name).join('、'))}</div>` : ''}<span class="session-queued-tag">${tagFor(input)}</span></div></div>`;
+        }).join('');
+        const queuedEl = htmlToElement(doc, `<div class="session-queued" data-session-queued>${queuedHtml}</div>`);
         queuedEl.dataset.queuedKey = queuedKey;
         desired.push(queuedEl);
         mutated = true;
@@ -6443,7 +6629,7 @@ export class CockpitApp {
           : '';
       return `<div class="session-recovery" role="status"><strong>这次会话已归档</strong><span>${archivedNote}</span><div class="session-actions"><button class="btn-line" type="button" data-session-unarchive${enabled ? '' : ' disabled'}>取消归档</button>${archivedPrimary}</div></div>`;
     }
-    if (session.state === 'interrupted' && !(session.hibernated && session.resume?.available)) {
+    if (session.state === 'interrupted' && !(session.hibernated && session.resume?.available) && !session.fault?.recoverable) {
       if (session.resume?.available) {
         return `<div class="session-recovery" role="status"><strong>这次会话已中断</strong><span>${esc(session.resume?.reason ?? item.stage.attentionReason ?? item.stage.error ?? (unloaded ? '工作区目录已释放，点「接着这次会话」将自动恢复原路径工作区' : '原 worktree 与会话记录已保留'))}</span><button class="btn-ink" data-session-resume${enabled ? '' : ' disabled'}>接着这次会话</button></div>`;
       }
@@ -7033,11 +7219,13 @@ export class CockpitApp {
             const isActive = tab.id === this.workbench.activeTabId;
             const icon = tab.kind === 'delegation'
               ? `<span class="agent-engine-mark ${agentEngineClass(tab.targetEngine)}" aria-hidden="true">${agentEngineIcon(tab.targetEngine)}</span>`
-              : tab.kind === 'collab_timeline'
-                ? ICONS.collab
-                : tab.kind === 'diff'
-                  ? WB_ICONS.diff
-                  : tab.result?.kind === 'directory' ? WB_ICONS.folder : WB_ICONS.file;
+              : tab.kind === 'native_subagent'
+                ? `<span class="agent-engine-mark ${agentEngineClass(tab.engine)}" aria-hidden="true">${agentEngineIcon(tab.engine)}</span>`
+                : tab.kind === 'collab_timeline'
+                  ? ICONS.collab
+                  : tab.kind === 'diff'
+                    ? WB_ICONS.diff
+                    : tab.result?.kind === 'directory' ? WB_ICONS.folder : WB_ICONS.file;
             const label = workbenchTabLabel(tab);
             const title = workbenchTabTitle(tab);
             const dirtyDot = isFileTabDirty(tab)
@@ -7105,6 +7293,18 @@ export class CockpitApp {
       if (delegationDrawer) {
         delegationDrawer.hidden = false;
         this.renderCollabTimelineWorkbench(delegationDrawer);
+      }
+    } else if (active.kind === 'native_subagent') {
+      this.destroyEditorHost();
+      this.destroyDiffHost();
+      this.stopChildDelegationStream();
+      this.file = undefined;
+      this.wbOpenMenuOpen = false;
+      diffDrawer.hidden = true;
+      fileDrawer.hidden = true;
+      if (delegationDrawer) {
+        delegationDrawer.hidden = false;
+        this.renderNativeSubagentWorkbench(delegationDrawer, active);
       }
     } else {
       this.destroyDiffHost();
@@ -7844,6 +8044,38 @@ export class CockpitApp {
     });
     if (!drawer.querySelector('[data-wb-collab-timeline]') || drawer.dataset.collabTimelineHtml !== html) {
       drawer.dataset.collabTimelineHtml = html;
+      drawer.innerHTML = html;
+    }
+  }
+
+  private openNativeSubagentTab(subagentId: string): void {
+    const parent = this.current;
+    const sub = parent?.session.nativeSubagents?.find(s => s.id === subagentId);
+    if (!parent || !sub) return;
+    const tab: WorkbenchNativeSubagentTab = {
+      kind: 'native_subagent',
+      id: nativeSubagentTabId(sub.id),
+      subagentId: sub.id,
+      parentWorkItemId: parent.workItem.id,
+      engine: sub.engine,
+      role: sub.role,
+      title: sub.title,
+    };
+    this.setWorkbenchState(upsertWorkbenchTab(this.workbench, tab));
+  }
+
+  private renderNativeSubagentWorkbench(drawer: HTMLElement, tab: WorkbenchNativeSubagentTab): void {
+    const item = this.current;
+    const sub = item?.session.nativeSubagents?.find(s => s.id === tab.subagentId);
+    if (!sub) {
+      drawer.innerHTML = '<div class="wb-dlg-shell"><p class="wb-native-sub-empty">未找到该原生子智能体记录。</p></div>';
+      drawer.dataset.nativeSubHtml = '';
+      return;
+    }
+    const html = nativeSubagentWorkbenchHtml(sub);
+    const curPanel = drawer.querySelector<HTMLElement>('[data-wb-native-subagent]');
+    if (curPanel?.dataset.wbNativeSubagent !== tab.subagentId || drawer.dataset.nativeSubHtml !== html) {
+      drawer.dataset.nativeSubHtml = html;
       drawer.innerHTML = html;
     }
   }
@@ -9826,6 +10058,11 @@ export class CockpitApp {
         void this.openDelegationTab(target.dataset.dlgOpen, target);
         return;
       }
+      if (target.dataset.nativeSubagentOpen) {
+        if (this.sessionOverviewOpen) { this.sessionOverviewOpen = false; this.render(); }
+        this.openNativeSubagentTab(target.dataset.nativeSubagentOpen);
+        return;
+      }
       if (target.dataset.dlgDiff) { void this.openDelegationDiffTab(target.dataset.dlgDiff, undefined, target); return; }
       if (target.dataset.dlgCancel) { void this.cancelDelegationAction(target.dataset.dlgCancel); return; }
       if (target.dataset.dlgReassign && target.dataset.dlgTarget) { void this.reassignDelegationAction(target.dataset.dlgReassign, target.dataset.dlgTarget); return; }
@@ -10057,6 +10294,117 @@ export class CockpitApp {
       if (target.hasAttribute('data-session-terminal') && this.current) void this.openTerminal(this.current);
       if (target.hasAttribute('data-session-resume') && this.current) { const item = this.current; void this.action(async () => { await this.client.resumeSession(item.workItem.id, item.stage.id, item.stage.attempts); }); }
       if (target.hasAttribute('data-session-restart') && this.current) { const item = this.current; void this.action(async () => { await this.client.restartSession(item.workItem.id, item.stage.id, item.stage.attempts); }); }
+      if ((target.hasAttribute('data-round-retry') || target.dataset.roundRetrySwitch) && this.current) {
+        const item = this.current;
+        const attempt = Number(target.dataset.retryAttempt);
+        const seq = Number(target.dataset.retrySeq);
+        const kind = target.dataset.retryKind as 'inbox' | 'wakeup' | 'initial' | undefined;
+        const inputId = target.dataset.retryInputId || undefined;
+        const mode = (target.dataset.retryMode === 'continue' ? 'continue' : 'retry') as 'retry' | 'continue';
+        const accountId = target.dataset.roundRetrySwitch || undefined;
+        if (Number.isFinite(attempt) && Number.isFinite(seq) && kind) {
+          void this.action(async () => {
+            await this.client.retryStageInput(item.stage.id, {
+              attempt,
+              seq,
+              kind,
+              ...(inputId ? { inputId } : {}),
+              mode,
+              ...(accountId ? { accountId } : {}),
+            });
+          });
+        }
+      }
+      if (target.dataset.roundEditResend && this.current) {
+        const item = this.current;
+        const roundNum = Number(target.dataset.roundEditResend);
+        const round = item.session.rounds.find(r => r.number === roundNum);
+        const text = round?.inputs.map(i => i.text).filter(Boolean).join('\n\n') ?? '';
+        if (text) {
+          const scope = item.workItem.id;
+          this.drafts.set(scope, text);
+          this.bumpSessionDraftRev(scope);
+          const refs = this.getSessionRefs(scope);
+          const liveInput = refs?.input ?? this.root.querySelector<HTMLTextAreaElement>('[data-session-compose] textarea');
+          const liveEditor = refs ? refs.replyEditor : this.root.querySelector<HTMLElement>('[data-composer-editor="session"]');
+          if (liveInput) liveInput.value = text;
+          if (liveEditor) {
+            setComposerValue(liveEditor, text, this.slashCtrl.skillsForScope('session'), { forceAll: true });
+            resetComposerUndo(liveEditor, text);
+            liveEditor.focus();
+            setComposerSelection(liveEditor, text.length, text.length);
+          } else {
+            liveInput?.focus();
+          }
+          this.syncPrimaryButton();
+        }
+      }
+      if (target.dataset.localRetry && this.current) {
+        const item = this.current;
+        const localId = target.dataset.localRetry;
+        const scope = item.workItem.id;
+        const list = this.optimisticInputs.get(scope);
+        const entry = list?.find(e => e.localId === localId);
+        if (entry && this.online) {
+          delete entry.failedError;
+          entry.attempt = item.stage.attempts;
+          entry.at = new Date().toISOString();
+          this.error = '';
+          this.render();
+          const retryAtts = entry.rawAttachments ?? [];
+          const attIds = retryAtts.map(att => att.meta?.id).filter((id): id is string => Boolean(id));
+          void (async () => {
+            try {
+              const agentId = item.stage.agentId ?? item.workItem.requestedAgents?.develop ?? '';
+              const catalog = entry.text.includes('/') && agentId
+                ? await this.slashCtrl.resolveCatalog('session', agentId, item.workItem.projectId, item.stage.id, item.stage.attempts)
+                : undefined;
+              const matchedSkills = extractMatchedSkills(entry.text, catalog?.skills ?? []);
+              const skillRefs = matchedSkills.map(skill => ({ name: skill.name, path: skill.entryFilePath }));
+              const result = skillRefs.length
+                ? await this.client.sendStageInput(item.stage.id, entry.text, attIds, skillRefs, entry.localId)
+                : await this.client.sendStageInput(item.stage.id, entry.text, attIds, [], entry.localId);
+              if (retryAtts.length) this.attachments.release(retryAtts);
+              if (this.lifetime.signal.aborted) return;
+              if (result && typeof result.seq === 'number') entry.seq = result.seq;
+              await this.refresh();
+            } catch (error) {
+              if (this.lifetime.signal.aborted) return;
+              entry.failedError = /fetch|network|load failed|timeout|econn|offline/i.test(String((error as Error)?.message ?? ''))
+                ? '网络异常，送达状态未确认'
+                : String((error as Error)?.message ?? '发送失败');
+              this.render();
+            }
+          })();
+        }
+      }
+      if (target.dataset.localEdit && this.current) {
+        const item = this.current;
+        const localId = target.dataset.localEdit;
+        const scope = item.workItem.id;
+        const list = this.optimisticInputs.get(scope);
+        const entry = list?.find(e => e.localId === localId);
+        if (entry) {
+          const rest = list!.filter(e => e.localId !== localId);
+          if (rest.length) this.optimisticInputs.set(scope, rest);
+          else this.optimisticInputs.delete(scope);
+          if (entry.rawAttachments?.length) this.attachments.restore(scope, entry.rawAttachments);
+          if (entry.text) {
+            this.drafts.set(scope, entry.text);
+            this.bumpSessionDraftRev(scope);
+            const refs = this.getSessionRefs(scope);
+            const liveInput = refs?.input ?? this.root.querySelector<HTMLTextAreaElement>('[data-session-compose] textarea');
+            const liveEditor = refs ? refs.replyEditor : this.root.querySelector<HTMLElement>('[data-composer-editor="session"]');
+            if (liveInput) liveInput.value = entry.text;
+            if (liveEditor) {
+              setComposerValue(liveEditor, entry.text, this.slashCtrl.skillsForScope('session'), { forceAll: true });
+              resetComposerUndo(liveEditor, entry.text);
+              liveEditor.focus();
+            }
+          }
+          this.render();
+        }
+      }
       if (target.dataset.sessionSwitchAgent) this.armSwitch(target.dataset.sessionSwitchAgent);
       if (target.hasAttribute('data-session-switch-cancel')) this.disarmSwitch();
       if (target.hasAttribute('data-session-switch-dequeue') && this.current) this.cancelQueuedSwitch(this.current);
@@ -11071,14 +11419,25 @@ export class CockpitApp {
         input.value = '';
         if (replyEditor) { setComposerValue(replyEditor, '', []); resetComposerUndo(replyEditor, ''); }
         this.sessionTokenSyncKey = '';
-        const localId = `opt-${++this.optimisticSeq}`;
-        const optimisticEntry: { localId: string; seq?: number; minServerSeq: number; text: string; at: string; attachments?: SessionAttachment[]; attempt: number } = {
+        const localId = `msg-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}-${++this.optimisticSeq}`;
+        const optimisticEntry: {
+          localId: string;
+          seq?: number;
+          minServerSeq: number;
+          text: string;
+          at: string;
+          attachments?: SessionAttachment[];
+          rawAttachments?: ComposerAttachment[];
+          attempt: number;
+          failedError?: string;
+        } = {
           localId,
           minServerSeq,
           text,
           at: new Date().toISOString(),
           attempt: item.stage.attempts,
           ...(attachmentMetas.length ? { attachments: attachmentMetas } : {}),
+          ...(takenAttachments.length ? { rawAttachments: takenAttachments } : {}),
         };
         const queue = this.optimisticInputs.get(scope) ?? [];
         queue.push(optimisticEntry);
@@ -11097,8 +11456,8 @@ export class CockpitApp {
             const matchedSkills = extractMatchedSkills(text, catalog?.skills ?? []);
             const skillRefs = matchedSkills.map(skill => ({ name: skill.name, path: skill.entryFilePath }));
             const result = skillRefs.length
-              ? await this.client.sendStageInput(item.stage.id, text, attachments, skillRefs)
-              : await this.client.sendStageInput(item.stage.id, text, attachments);
+              ? await this.client.sendStageInput(item.stage.id, text, attachments, skillRefs, localId)
+              : await this.client.sendStageInput(item.stage.id, text, attachments, [], localId);
             this.inflightTakenAttachments.delete(takenAttachments);
             this.attachments.release(takenAttachments);
             if (this.lifetime.signal.aborted) return;
@@ -11114,6 +11473,14 @@ export class CockpitApp {
             this.inflightTakenAttachments.delete(takenAttachments);
             if (this.lifetime.signal.aborted) {
               this.attachments.release(takenAttachments);
+              return;
+            }
+            const errMsg = String((error as Error)?.message ?? error ?? '发送失败');
+            const isNetErr = !this.online || /fetch|network|load failed|timeout|econn|offline|socket|aborted/i.test(errMsg);
+            if (isNetErr) {
+              optimisticEntry.failedError = '网络异常，送达状态未确认';
+              this.error = '';
+              this.render();
               return;
             }
             const cur = this.optimisticInputs.get(scope);
@@ -11136,7 +11503,7 @@ export class CockpitApp {
                 }
               }
             }
-            this.error = (error as Error).message;
+            this.error = errMsg;
             this.render();
           }
         })();

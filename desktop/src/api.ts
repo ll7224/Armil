@@ -68,14 +68,33 @@ export class CoreClient {
     body: string,
     attachments: string[] = [],
     skills: Array<{ name: string; path?: string }> = [],
-  ): Promise<{ seq: number }> {
+    clientMessageId?: string,
+  ): Promise<{ seq: number; deduplicated?: boolean }> {
     return this.request(`/api/v1/stages/${encodeURIComponent(stageId)}/input`, {
       method: 'POST',
+      ...(clientMessageId ? { headers: { 'x-idempotency-key': clientMessageId } } : {}),
       body: JSON.stringify({
         body,
         ...(attachments.length ? { attachments } : {}),
         ...(skills.length ? { skills } : {}),
       }),
+    });
+  }
+  /** 重试失败消息或切号重发（支持原地重试与有副作用时继续执行） */
+  retryStageInput(
+    stageId: string,
+    payload: {
+      attempt: number;
+      seq: number;
+      kind: 'inbox' | 'wakeup' | 'initial';
+      inputId?: string;
+      mode?: 'retry' | 'continue';
+      accountId?: string;
+    },
+  ): Promise<{ ok: boolean; seq: number; mode: 'retry' | 'continue'; delivery: 'live' | 'resume' | 'restart' }> {
+    return this.request(`/api/v1/stages/${encodeURIComponent(stageId)}/retry-input`, {
+      method: 'POST',
+      body: JSON.stringify(payload),
     });
   }
   runStageCommand(

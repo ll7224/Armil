@@ -6,6 +6,8 @@ import { spawn } from 'node:child_process';
 import { existsSync, mkdirSync, readFileSync, renameSync, statSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { dirname, isAbsolute, join, resolve } from 'node:path';
+import { classifySessionFault, redactSessionErrorDetail, type ClassifiedSessionFault, type SessionFaultKind } from './session.js';
+export { classifySessionFault, type ClassifiedSessionFault };
 import { listDescendantPids, processAlive, processStartedAt, type ProcessDescendant } from '../core/process-identity.js';
 import { readCodexBinaryVersion, resolveCodexBinary, resolveCodexCommand } from './codex-bin.js';
 import {
@@ -259,13 +261,7 @@ export function extractSafeHost(rawUrl?: string | null): string | undefined {
 }
 
 export function redactAlertSummary(raw: string): string {
-  const cleaned = raw
-    .replace(/\s+/g, ' ')
-    .replace(/Bearer\s+[A-Za-z0-9._~+/=-]+/gi, 'Bearer ***')
-    .replace(/\b(?:sk|rk|pk|ak|ghp|gho|glpat|AIza)[A-Za-z0-9_-]{8,}\b/g, '***')
-    .replace(/((?:api[_-]?key|token|secret|password|authorization)\s*[:=]\s*)(["']?)[^\s"',;}{]+(\2)/gi, '$1$2***$3')
-    .trim();
-  return cleaned.length > 160 ? `${cleaned.slice(0, 159)}…` : cleaned;
+  return redactSessionErrorDetail(raw);
 }
 
 export function classifyRuntimeAlert(rawText?: string | null): { code: CockpitEngineAlertCode; summary: string } | undefined {

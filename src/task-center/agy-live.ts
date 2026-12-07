@@ -3,7 +3,7 @@ import { existsSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import type { ApprovalRequest, AttemptInbox, InboxEntry, InlineImage, TurnSignal } from './live-input.js';
 import { inlineImages, publicAttachment, type DeliveredAttachment } from './attachments.js';
-import { cloneSessionGoalState, cloneSessionRound, entryDelivered, goalCapabilitiesForEngine, inputAttachments, inputSkills, mergeSessionContextUsage, nonNegativeInt, positiveInt, promptCacheFields, selectSingleRequestMetric, sessionConclusion, syncRoundInputDelivery, type IncrementalReplayParser, type SessionContextUsage, type SessionGoalState, type SessionRound, type SessionState, type SessionStep, type SessionStepKind, type SingleRequestMetric } from './session.js';
+import { buildRoundError, classifySessionFault, cloneSessionGoalState, cloneSessionRound, entryDelivered, goalCapabilitiesForEngine, inputAttachments, inputClientId, inputSkills, mergeSessionContextUsage, nonNegativeInt, positiveInt, promptCacheFields, redactSessionSecrets, selectSingleRequestMetric, sessionConclusion, syncRoundInputDelivery, type IncrementalReplayParser, type SessionContextUsage, type SessionGoalState, type SessionRound, type SessionState, type SessionStep, type SessionStepKind, type SingleRequestMetric } from './session.js';
 import type { AgyPermissionMode, CockpitPermissionMode } from './permission.js';
 import { coerceStoredPermissionMode } from './permission.js';
 import { parseAgyConfigOptions, parseAgyThoughtOptions } from './session-model.js';
@@ -42,6 +42,9 @@ interface AgyState {
   sessionId?: string;
   promptText?: string;
   promptLabel?: string;
+  /** 开会话/透明重启时携带的不可变输入 ID 与客户端幂等 ID */
+  promptInputId?: string;
+  promptClientMessageId?: string;
   /** 开会话时带的附件（工作项目录里的路径）；图片在发首条提示词时才读成 base64，不存进状态文件 */
   promptAttachments?: DeliveredAttachment[];
   /** 开会话时显式引用的 Skill（用于回放行内徽标） */
@@ -49,6 +52,8 @@ interface AgyState {
   /** 休眠唤醒后待自动补发的用户消息或原生命令（session/load 握手完成后自动写入 inbox） */
   wakeupPromptText?: string;
   wakeupPromptLabel?: string;
+  wakeupPromptInputId?: string;
+  wakeupPromptClientMessageId?: string;
   wakeupPromptAttachments?: DeliveredAttachment[];
   wakeupPromptSkills?: Array<{ name: string; displayName?: string; scope?: string }>;
   wakeupPromptActor?: string;
@@ -295,7 +300,7 @@ export class AgyDriver {
         || (typeof sentConfigId === 'string' && (sentConfigId === this.state.effortConfigId || sentConfigId.toLowerCase() === 'thought_level'));
       if (isEffort) {
         if (message.error) {
-          this.state.effortError = String(message.error.message ?? 'agy ACP 拒绝切换思考强度');
+          this.state.effortError = redactSessionSecrets(String(message.error.message ?? 'agy ACP 拒绝切换思考强度'));
           this.state.effortErrorSeq = entry.seq;
           this.state.effortSettledSeq = entry.seq;
           this.state.requestedEffort = this.state.effort ?? this.state.initialEffort ?? 'default';
@@ -314,7 +319,7 @@ export class AgyDriver {
         return;
       }
       if (message.error) {
-        this.state.modelError = String(message.error.message ?? 'agy ACP 拒绝切换该模型');
+        this.state.modelError = redactSessionSecrets(String(message.error.message ?? 'agy ACP 拒绝切换该模型'));
         this.state.modelErrorSeq = entry.seq;
         this.state.modelSettledSeq = entry.seq;
         this.state.requestedModel = this.state.model ?? this.state.initialModel ?? 'default';
@@ -333,6 +338,11 @@ export class AgyDriver {
       return;
     }
     if (message.error) {
+      // 单轮 session/prompt 出错（断网、401/403、429 等）只收尾该轮，不关停存活的 ACP 进程，
+      // 保留 sessionId 与会话上下文，允许用户在会话内直接重试或继续发消息。
+      if (entry.method === 'session/prompt') {
+        return;
+      }
       const rawMsg = String(message.error.message ?? 'ACP 请求失败');
       const crossAccountHint = entry.method === 'session/load'
         && /not found|permission|unauthorized|forbidden|unauthenticated|invalid|access/i.test(rawMsg)
@@ -459,6 +469,7 @@ export class AgyDriver {
         text: this.state.wakeupPromptLabel ?? this.state.wakeupPromptText,
         ...(attachments.length ? { attachments: attachments.map(publicAttachment) } : {}),
         ...(skills.length ? { skills } : {}),
+        ...(this.state.wakeupPromptClientMessageId ? { clientMessageId: this.state.wakeupPromptClientMessageId } : {}),
       });
       return;
     }
@@ -470,6 +481,7 @@ export class AgyDriver {
       actor: 'admin', kind: 'prompt', method: 'session/prompt', text: this.state.promptLabel ?? this.state.promptText,
       ...(attachments.length ? { attachments: attachments.map(publicAttachment) } : {}),
       ...(skills.length ? { skills } : {}),
+      ...(this.state.promptClientMessageId ? { clientMessageId: this.state.promptClientMessageId } : {}),
     });
   }
 
@@ -842,12 +854,26 @@ function settleRoundConclusion(
   if (errorMessage || stopReason === 'cancelled') round.state = 'interrupted';
   else if (stopReason === 'end_turn') round.state = conclusion.state;
   else round.state = 'waiting';
-  round.conclusion = conclusion.text || errorMessage || undefined;
+  round.conclusion = conclusion.text || (errorMessage ? redactSessionSecrets(errorMessage) : undefined);
   if (lastText) round.steps.splice(conclusionIndex, 1);
   if (errorMessage || stopReason === 'cancelled') {
     for (const item of round.steps) if (item.status === 'running') item.status = 'failed';
+    if (errorMessage) {
+      round.error = buildRoundError(round, errorMessage);
+    } else {
+      delete round.error;
+    }
   } else {
     clearStaleRunningSteps(round.steps, { keepAsync: !options.clearAllNonDaemon });
+    if (round.conclusion && hasAgyTerminalWarning(round.conclusion)) {
+      const fault = classifySessionFault(round.conclusion);
+      if (fault) {
+        round.error = buildRoundError(round, round.conclusion);
+        round.conclusion = redactSessionSecrets(round.conclusion);
+      }
+    } else {
+      delete round.error;
+    }
   }
 }
 
@@ -1064,7 +1090,7 @@ class AgyReplayParser implements IncrementalReplayParser {
       const totalCreated = this._stableRounds.length + this.openRounds.size;
       const round: SessionRound = {
         number: totalCreated + 1,
-        inputs: [{ seq: entry.seq, text: entry.text ?? text, at: entry.at, delivered: true, ...inputAttachments(entry), ...inputSkills(entry) }],
+        inputs: [{ seq: entry.seq, text: entry.text ?? text, at: entry.at, delivered: true, ...inputAttachments(entry), ...inputSkills(entry), ...inputClientId(entry) }],
         steps: [],
         state: 'running',
       };
@@ -1146,6 +1172,7 @@ class AgyReplayParser implements IncrementalReplayParser {
         delete round.conclusion;
       }
       round.state = 'running';
+      delete round.error;
       this.wakeupSeqs.add(seq);
       if (!this.wakeupStarts.has(seq)) this.wakeupStarts.set(seq, lineStartOffset);
     };
@@ -1167,7 +1194,7 @@ class AgyReplayParser implements IncrementalReplayParser {
         const { entry } = promptBySeq.get(seq)!;
         const delivered = entryDelivered(entry, acked);
         const totalCreated = this._stableRounds.length + this.openRounds.size;
-        round = { number: totalCreated + 1, inputs: [{ seq, text: entry.text ?? promptBySeq.get(seq)!.text, at: entry.at, delivered, ...inputAttachments(entry), ...inputSkills(entry) }], steps: [], state: 'running' };
+        round = { number: totalCreated + 1, inputs: [{ seq, text: entry.text ?? promptBySeq.get(seq)!.text, at: entry.at, delivered, ...inputAttachments(entry), ...inputSkills(entry), ...inputClientId(entry) }], steps: [], state: 'running' };
         this.openRounds.set(seq, round); this.used.add(seq);
         this.trackPromptGoal(entry, promptBySeq.get(seq)!.text);
       }
@@ -1476,7 +1503,7 @@ export function parseAgySessionRounds(log: string, entries: InboxEntry[], acked:
   const prompts = promptEntries(entries);
   return { rounds, pendingInputs: prompts.filter(prompt => !used.has(String(prompt.entry.seq))).map(({ entry, text }) => ({
     seq: entry.seq, text: entry.text ?? text, at: entry.at,
-    delivered: entryDelivered(entry, acked), ...inputAttachments(entry), ...inputSkills(entry),
+    delivered: entryDelivered(entry, acked), ...inputAttachments(entry), ...inputSkills(entry), ...inputClientId(entry),
   })), ...(parser.contextUsage ? { contextUsage: parser.contextUsage } : {}), ...(parser.goalState ? { goal: parser.goalState } : {}) };
 }
 

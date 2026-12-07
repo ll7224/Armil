@@ -116,7 +116,17 @@ export interface WorkbenchCollabTimelineTab {
   parentWorkItemId: string;
 }
 
-export type WorkbenchTab = WorkbenchDiffTab | WorkbenchFileTab | WorkbenchDelegationTab | WorkbenchCollabTimelineTab;
+export interface WorkbenchNativeSubagentTab {
+  kind: 'native_subagent';
+  id: string;
+  subagentId: string;
+  parentWorkItemId: string;
+  engine: 'agy' | 'claude-code' | 'codex';
+  role: string;
+  title: string;
+}
+
+export type WorkbenchTab = WorkbenchDiffTab | WorkbenchFileTab | WorkbenchDelegationTab | WorkbenchCollabTimelineTab | WorkbenchNativeSubagentTab;
 
 export interface WorkbenchState {
   open: boolean;
@@ -145,6 +155,10 @@ export function collabTimelineTabId(): string {
   return 'collab:timeline';
 }
 
+export function nativeSubagentTabId(subagentId: string): string {
+  return `native-subagent:${subagentId}`;
+}
+
 export function fileTabId(path: string): string {
   return `file:${path.trim() || '.'}`;
 }
@@ -161,6 +175,10 @@ export function workbenchTabLabel(tab: WorkbenchTab): string {
   }
   if (tab.kind === 'collab_timeline') {
     return '协作链路';
+  }
+  if (tab.kind === 'native_subagent') {
+    const shortRole = tab.role.length > 18 ? `${tab.role.slice(0, 17)}…` : tab.role;
+    return `子智能体 · ${shortRole}`;
   }
   const path = tab.result?.path ?? tab.ref.path;
   if (!path || path === '.') return 'worktree';
@@ -180,6 +198,9 @@ export function workbenchTabTitle(tab: WorkbenchTab): string {
   }
   if (tab.kind === 'collab_timeline') {
     return '当前会话协作链路与复盘';
+  }
+  if (tab.kind === 'native_subagent') {
+    return `${tab.role} · ${tab.title}`;
   }
   return tab.result?.path ?? tab.ref.path;
 }

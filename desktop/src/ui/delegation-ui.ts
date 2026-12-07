@@ -23,6 +23,7 @@ import {
   type CockpitAgent,
   type DelegationPendingApproval,
   type DelegationRecord,
+  type NativeSubagentRecord,
   type SessionCollaborationState,
   type SessionRound,
 } from '../cockpit.js';
@@ -726,6 +727,7 @@ export function sessionCollabHeaderPillHtml(opts: {
 export interface SessionOverviewAnchorOptions {
   open: boolean;
   collab: SessionCollaborationState | undefined;
+  nativeSubagents?: readonly NativeSubagentRecord[];
   agents: readonly CockpitAgent[];
   isChildSession?: boolean;
   isGitRepo: boolean;
@@ -741,14 +743,26 @@ export interface SessionOverviewAnchorOptions {
   nowMs?: number;
 }
 
+function formatNativeSubagentElapsed(sub: NativeSubagentRecord, nowMs: number): string {
+  const start = sub.startedAt ? Date.parse(sub.startedAt) : NaN;
+  if (!Number.isFinite(start)) return '';
+  const end = sub.completedAt ? Date.parse(sub.completedAt) : nowMs;
+  const sec = Math.max(0, Math.floor((end - start) / 1000));
+  if (sec < 60) return `${sec}s`;
+  const m = Math.floor(sec / 60);
+  const s = sec % 60;
+  return s > 0 ? `${m}m ${s}s` : `${m}m`;
+}
+
 /**
- * 方案 B：顶栏右上角统一「工作区改动 + 协作子任务」头像胶囊与 Codex 式速览浮层。
+ * 方案 B：顶栏右上角统一「工作区改动 + 协作子任务 / 原生子智能体」头像胶囊与 Codex 式速览浮层。
  * 彻底取代左侧栏的子任务嵌套行，同时将顶栏独立 `±` 改动图标一并收束入浮层。
  */
 export function sessionOverviewAnchorHtml(opts: SessionOverviewAnchorOptions): string {
   const {
     open,
     collab,
+    nativeSubagents: rawNativeSubagents = [],
     agents,
     isChildSession = false,
     isGitRepo,
@@ -764,7 +778,11 @@ export function sessionOverviewAnchorHtml(opts: SessionOverviewAnchorOptions): s
     nowMs = Date.now(),
   } = opts;
   const delegations = isChildSession ? [] : (collab?.delegations ?? []);
+  const nativeSubagents = isChildSession ? [] : rawNativeSubagents;
   const active = delegations.filter(d => isActiveDelegationStatus(d.status));
+  const activeNative = nativeSubagents.filter(s => s.status === 'running');
+  const totalActiveCount = active.length + activeNative.length;
+  const totalSubCount = delegations.length + nativeSubagents.length;
   const needsMe = !isChildSession && Boolean(
     collab?.pendingApprovals?.length
     || collab?.blockedReason
@@ -776,12 +794,16 @@ export function sessionOverviewAnchorHtml(opts: SessionOverviewAnchorOptions): s
   const hasChanges = Boolean(changes && (changes.additions > 0 || changes.deletions > 0));
   const collabEnabled = !isChildSession && Boolean(collab?.policy.enabled);
 
-  // 收集去重引擎图标（最多叠放 3 个）
+  // 收集去重引擎图标（最多叠放 3 个，同时涵盖跨引擎协作与原生子智能体）
   const uniqueEngines: string[] = [];
   const seenEngines = new Set<string>();
-  const orderedForIcons = [...active, ...delegations];
-  for (const d of orderedForIcons) {
-    const eng = agentDisplay(agents, d.targetAgentId, d.targetEngine).engine;
+  const orderedEngines: string[] = [
+    ...active.map(d => agentDisplay(agents, d.targetAgentId, d.targetEngine).engine),
+    ...activeNative.map(s => s.engine),
+    ...delegations.map(d => agentDisplay(agents, d.targetAgentId, d.targetEngine).engine),
+    ...nativeSubagents.map(s => s.engine),
+  ];
+  for (const eng of orderedEngines) {
     if (seenEngines.has(eng)) continue;
     seenEngines.add(eng);
     uniqueEngines.push(eng);
@@ -791,20 +813,29 @@ export function sessionOverviewAnchorHtml(opts: SessionOverviewAnchorOptions): s
     ? `<span class="session-ov-avatars" aria-hidden="true">${uniqueEngines.map(eng => `<span class="session-ov-avatar"><span class="agent-engine-mark ${agentEngineClass(eng)}">${agentEngineIcon(eng)}</span></span>`).join('')}</span>`
     : '';
 
-  // 顶栏触发器：有协作子任务 → 头像胶囊；仅改动 → 精简 +N -M 胶囊；空态 → Codex 风格 [o=] 图标
+  // 顶栏触发器：有协作子任务或原生子智能体 → 头像胶囊；仅改动 → 精简 +N -M 胶囊；空态 → Codex 风格 [o=] 图标
   let triggerHtml = '';
   const openCls = open || wbDiffOpen || wbCollabOpen ? ' is-open' : '';
   const triggerAttrs = `data-session-overview-toggle aria-haspopup="dialog" aria-expanded="${open ? 'true' : 'false'}"`;
   if (needsMe) {
     triggerHtml = `<button type="button" class="session-ov-trigger is-needs-me${openCls}" ${triggerAttrs} title="协作子任务等你处理，点击查看总览">${avatarStackHtml}<span class="session-ov-dot is-needs-me" aria-hidden="true"></span><span>等你处理</span><span class="session-ov-count n">${used}/${limit}</span></button>`;
-  } else if (active.length > 0) {
-    const first = active[0];
-    const firstName = agentDisplay(agents, first.targetAgentId, first.targetEngine).name;
-    const elapsed = formatDelegationElapsed(first, nowMs);
-    const runLabel = active.length > 1 ? `${active.length} 并行` : firstName;
-    triggerHtml = `<button type="button" class="session-ov-trigger is-running${openCls}" ${triggerAttrs} title="协作子任务执行中，点击查看总览">${avatarStackHtml}<span class="session-ov-dot is-running" aria-hidden="true"></span><span>${esc(runLabel)}</span><span class="session-ov-elapsed n" data-dlg-elapsed="${esc(first.id)}">${esc(elapsed)}</span></button>`;
-  } else if (delegations.length > 0) {
-    triggerHtml = `<button type="button" class="session-ov-trigger is-avatars${openCls}" ${triggerAttrs} title="工作区改动与 ${delegations.length} 个协作子任务">${avatarStackHtml}<span class="session-ov-count n">${delegations.length}</span>${hasChanges ? '<span class="session-ov-change-dot" aria-hidden="true"></span>' : ''}</button>`;
+  } else if (totalActiveCount > 0) {
+    const firstDlg = active[0];
+    const firstNative = activeNative[0];
+    const runLabel = totalActiveCount > 1
+      ? `${totalActiveCount} 并行`
+      : firstDlg
+        ? agentDisplay(agents, firstDlg.targetAgentId, firstDlg.targetEngine).name
+        : (firstNative?.role ?? '子智能体');
+    const elapsed = firstDlg
+      ? formatDelegationElapsed(firstDlg, nowMs)
+      : firstNative
+        ? formatNativeSubagentElapsed(firstNative, nowMs)
+        : '';
+    const elapsedAttr = firstDlg ? ` data-dlg-elapsed="${esc(firstDlg.id)}"` : '';
+    triggerHtml = `<button type="button" class="session-ov-trigger is-running${openCls}" ${triggerAttrs} title="子智能体执行中，点击查看总览">${avatarStackHtml}<span class="session-ov-dot is-running" aria-hidden="true"></span><span>${esc(runLabel)}</span>${elapsed ? `<span class="session-ov-elapsed n"${elapsedAttr}>${esc(elapsed)}</span>` : ''}</button>`;
+  } else if (totalSubCount > 0) {
+    triggerHtml = `<button type="button" class="session-ov-trigger is-avatars${openCls}" ${triggerAttrs} title="工作区改动与 ${totalSubCount} 个子智能体">${avatarStackHtml}<span class="session-ov-count n">${totalSubCount}</span>${hasChanges ? '<span class="session-ov-change-dot" aria-hidden="true"></span>' : ''}</button>`;
   } else if (hasChanges && changes) {
     triggerHtml = `<button type="button" class="session-ov-trigger is-diff${openCls}" ${triggerAttrs} title="${esc(diffTitle)}">${SVG_BRANCH_SM}<span class="session-ov-trigger-stats n"><span class="is-add">+${changes.additions}</span><span class="is-del">−${changes.deletions}</span></span>${collabEnabled ? '<span class="session-ov-dot is-ready" aria-hidden="true"></span>' : ''}</button>`;
   } else {
@@ -822,7 +853,7 @@ export function sessionOverviewAnchorHtml(opts: SessionOverviewAnchorOptions): s
       : '<span class="is-zero">+0 −0</span>';
   const diffSectionHtml = `<div class="session-ov-sec"><button type="button" class="session-ov-diff-btn${wbDiffOpen ? ' is-active' : ''}" data-session-diff-open aria-label="${esc(diffLabel)}" title="${esc(diffTitle)}"${diffDisabled ? ' disabled' : ''}><span class="session-ov-sec-head"><span>工作区改动</span><span class="session-ov-link-cue">${isGitRepo ? '查看 Diff ›' : '不可用'}</span></span><span class="session-ov-diff-row"><span class="session-ov-diff-branch">${SVG_BRANCH_SM}<span class="session-ov-diff-name">${esc(branchDisplay)}</span></span><span class="session-ov-diff-stats n">${diffStatsHtml}</span></span></button></div>`;
 
-  // 浮层下段：协作子任务列表（无需二次展开，点击直达右侧透视）
+  // 浮层下段：协作子任务 + 原生子智能体统一收束（点击直达右侧透视）
   let collabSectionHtml = '';
   let footerHtml = '';
   if (!isChildSession) {
@@ -832,44 +863,90 @@ export function sessionOverviewAnchorHtml(opts: SessionOverviewAnchorOptions): s
       if (aAct !== bAct) return aAct - bAct;
       return Date.parse(b.createdAt) - Date.parse(a.createdAt);
     });
-    const listHtml = sorted.length > 0
-      ? `<div class="session-ov-sub-list">${sorted.map(d => {
-          const info = agentDisplay(agents, d.targetAgentId, d.targetEngine);
-          const isAct = isActiveDelegationStatus(d.status);
-          const elapsed = formatDelegationElapsed(d, nowMs);
-          const verdict = !isAct && d.status === 'completed' ? extractDelegationVerdict(d.conclusion, 40) : undefined;
-          let stHtml = '';
-          if (d.readonlyBreachFiles?.length) {
-            stHtml = '<span class="session-ov-st is-needs-me"><span class="session-ov-dot is-needs-me"></span>越权</span>';
-          } else if (isAct) {
-            stHtml = `<span class="session-ov-st is-running n"><span class="session-ov-dot is-running"></span><span data-dlg-elapsed="${esc(d.id)}">${esc(elapsed)}</span></span>`;
-          } else if (d.status === 'waiting_approval' || d.status === 'rate_limited' || d.status === 'stop_unconfirmed') {
-            stHtml = `<span class="session-ov-st is-needs-me"><span class="session-ov-dot is-needs-me"></span>${esc(delegationStatusLabel(d.status))}</span>`;
-          } else if (d.status === 'failed') {
-            stHtml = '<span class="session-ov-st is-failed">失败</span>';
-          } else if (verdict?.badge) {
-            const ic = verdict.tone === 'is-ok' ? SVG_CHECK : '<span class="session-ov-dot is-warn"></span>';
-            stHtml = `<span class="session-ov-st ${verdict.tone ?? 'is-ended'}">${ic}<span>${esc(verdict.badge)}</span></span>`;
-          } else if (d.status === 'completed') {
-            stHtml = `<span class="session-ov-st is-ok">${SVG_CHECK}<span>完成</span></span>`;
-          } else {
-            stHtml = `<span class="session-ov-st is-ended">${esc(delegationStatusLabel(d.status))}</span>`;
-          }
-          const titleLabel = d.continuedFromRun > 0 ? `${d.title} · 复检 #${d.continuedFromRun + 1}` : d.title;
-          return `<button type="button" class="session-ov-sub-item" data-dlg-open="${esc(d.id)}" title="${esc(`${info.name} · ${titleLabel}`)}">
-            <span class="session-ov-sub-l"><span class="agent-engine-mark ${agentEngineClass(info.engine)}" aria-hidden="true">${agentEngineIcon(info.engine)}</span><span class="session-ov-sub-title">${esc(titleLabel)}</span></span>
-            ${stHtml}
-          </button>`;
-        }).join('')}</div>`
+    const sortedNative = [...nativeSubagents].sort((a, b) => {
+      const aAct = a.status === 'running' ? 0 : 1;
+      const bAct = b.status === 'running' ? 0 : 1;
+      if (aAct !== bAct) return aAct - bAct;
+      return Date.parse(b.startedAt ?? '') - Date.parse(a.startedAt ?? '');
+    });
+    const dlgRowsHtml = sorted.map(d => {
+      const info = agentDisplay(agents, d.targetAgentId, d.targetEngine);
+      const isAct = isActiveDelegationStatus(d.status);
+      const elapsed = formatDelegationElapsed(d, nowMs);
+      const verdict = !isAct && d.status === 'completed' ? extractDelegationVerdict(d.conclusion, 40) : undefined;
+      let stHtml = '';
+      if (d.readonlyBreachFiles?.length) {
+        stHtml = '<span class="session-ov-st is-needs-me"><span class="session-ov-dot is-needs-me"></span>越权</span>';
+      } else if (isAct) {
+        stHtml = `<span class="session-ov-st is-running n"><span class="session-ov-dot is-running"></span><span data-dlg-elapsed="${esc(d.id)}">${esc(elapsed)}</span></span>`;
+      } else if (d.status === 'waiting_approval' || d.status === 'rate_limited' || d.status === 'stop_unconfirmed') {
+        stHtml = `<span class="session-ov-st is-needs-me"><span class="session-ov-dot is-needs-me"></span>${esc(delegationStatusLabel(d.status))}</span>`;
+      } else if (d.status === 'failed') {
+        stHtml = '<span class="session-ov-st is-failed">失败</span>';
+      } else if (verdict?.badge) {
+        const ic = verdict.tone === 'is-ok' ? SVG_CHECK : '<span class="session-ov-dot is-warn"></span>';
+        stHtml = `<span class="session-ov-st ${verdict.tone ?? 'is-ended'}">${ic}<span>${esc(verdict.badge)}</span></span>`;
+      } else if (d.status === 'completed') {
+        stHtml = `<span class="session-ov-st is-ok">${SVG_CHECK}<span>完成</span></span>`;
+      } else {
+        stHtml = `<span class="session-ov-st is-ended">${esc(delegationStatusLabel(d.status))}</span>`;
+      }
+      const titleLabel = d.continuedFromRun > 0 ? `${d.title} · 复检 #${d.continuedFromRun + 1}` : d.title;
+      return `<button type="button" class="session-ov-sub-item" data-dlg-open="${esc(d.id)}" title="${esc(`${info.name} · ${titleLabel}`)}">
+        <span class="session-ov-sub-l"><span class="agent-engine-mark ${agentEngineClass(info.engine)}" aria-hidden="true">${agentEngineIcon(info.engine)}</span><span class="session-ov-sub-title">${esc(titleLabel)}</span></span>
+        ${stHtml}
+      </button>`;
+    }).join('');
+    const nativeRowsHtml = sortedNative.map(sub => {
+      const isAct = sub.status === 'running';
+      const elapsed = formatNativeSubagentElapsed(sub, nowMs);
+      let stHtml = '';
+      if (isAct) {
+        stHtml = `<span class="session-ov-st is-running n"><span class="session-ov-dot is-running"></span><span>${esc(elapsed || '运行中')}</span></span>`;
+      } else if (sub.status === 'failed') {
+        stHtml = '<span class="session-ov-st is-failed">失败</span>';
+      } else if (sub.status === 'cancelled') {
+        stHtml = '<span class="session-ov-st is-ended">已中止</span>';
+      } else {
+        stHtml = `<span class="session-ov-st is-ok">${SVG_CHECK}<span>完成</span></span>`;
+      }
+      const activityLine = isAct
+        ? (sub.liveActivity || '正在分析…')
+        : (sub.liveActivity || (sub.toolCallCount ? `${sub.toolCallCount} 次调用` : ''));
+      const displayTitle = sub.role && sub.role !== sub.title ? sub.role : sub.title;
+      return `<button type="button" class="session-ov-sub-item is-native" data-native-subagent-open="${esc(sub.id)}" title="${esc(`${sub.role} · ${sub.title}`)}">
+        <span class="session-ov-sub-l">
+          <span class="agent-engine-mark ${agentEngineClass(sub.engine)}" aria-hidden="true">${agentEngineIcon(sub.engine)}</span>
+          <span class="session-ov-sub-copy">
+            <span class="session-ov-sub-title">${esc(displayTitle)}${sub.typeName && sub.typeName !== displayTitle ? ` <span class="session-ov-sub-tag">${esc(sub.typeName)}</span>` : ''}</span>
+            ${activityLine ? `<span class="session-ov-sub-activity">${esc(activityLine)}</span>` : ''}
+          </span>
+        </span>
+        ${stHtml}
+      </button>`;
+    }).join('');
+
+    const combinedRows = `${dlgRowsHtml}${nativeRowsHtml}`;
+    const listHtml = combinedRows
+      ? `<div class="session-ov-sub-list">${combinedRows}</div>`
       : `<p class="session-ov-empty">${collabEnabled ? (collab?.envReady === false ? '策略已开启，将在下轮生效' : `已开启${esc(collaborationStrategyLabel(strategy))}，当前 0 个子任务`) : '本会话暂无协作子任务'}</p>`;
 
-    const subCountMeta = delegations.length > 0
-      ? `${used}/${limit}`
-      : collabEnabled
-        ? collaborationStrategyLabel(strategy, true)
-        : '0';
+    const sectionTitle = nativeSubagents.length > 0 && delegations.length === 0
+      ? '子智能体'
+      : nativeSubagents.length > 0 && delegations.length > 0
+        ? '协作与子智能体'
+        : '协作子任务';
+    const subCountMeta = delegations.length > 0 && nativeSubagents.length > 0
+      ? `${used}/${limit} · +${nativeSubagents.length}`
+      : nativeSubagents.length > 0
+        ? (activeNative.length > 0 ? `${activeNative.length} 运行中 / ${nativeSubagents.length}` : `${nativeSubagents.length}`)
+        : delegations.length > 0
+          ? `${used}/${limit}`
+          : collabEnabled
+            ? collaborationStrategyLabel(strategy, true)
+            : '0';
     collabSectionHtml = `<div class="session-ov-sec">
-      <div class="session-ov-sec-head"><span>协作子任务</span><span class="n">${esc(subCountMeta)}</span></div>
+      <div class="session-ov-sec-head"><span>${sectionTitle}</span><span class="n">${esc(subCountMeta)}</span></div>
       ${listHtml}
     </div>`;
 
@@ -889,6 +966,54 @@ export function sessionOverviewAnchorHtml(opts: SessionOverviewAnchorOptions): s
       ${footerHtml}
     </div>
   </span>`;
+}
+
+/** 右侧分屏工作台：原生子智能体只读透视面板（展示实时活动、最近工具步骤与结论摘要） */
+export function nativeSubagentWorkbenchHtml(sub: NativeSubagentRecord, nowMs = Date.now()): string {
+  const isAct = sub.status === 'running';
+  const tone = isAct ? 'is-running' : sub.status === 'failed' ? 'is-failed' : sub.status === 'cancelled' ? 'is-ended' : 'is-ok';
+  const statusLabel = isAct ? '运行中' : sub.status === 'failed' ? '失败' : sub.status === 'cancelled' ? '已中止' : '已完成';
+  const elapsed = formatNativeSubagentElapsed(sub, nowMs);
+  const steps = sub.recentSteps ?? [];
+  const stepsHtml = steps.length
+    ? `<div class="wb-native-sub-sec">
+        <div class="wb-native-sub-sec-head"><span>执行轨迹</span><span class="n">${sub.toolCallCount ?? steps.length} 步</span></div>
+        <ol class="wb-native-sub-steps">${steps.map(step => {
+          const stCls = step.status === 'running' ? 'is-running' : step.status === 'failed' ? 'is-failed' : 'is-ok';
+          const stText = step.status === 'running' ? '进行中' : step.status === 'failed' ? '失败' : '完成';
+          return `<li class="wb-native-sub-step ${stCls}"><span class="wb-native-sub-dot" aria-hidden="true"></span><span class="wb-native-sub-step-name">${esc(step.name)}</span><span class="wb-native-sub-step-st">${stText}</span></li>`;
+        }).join('')}</ol>
+      </div>`
+    : `<p class="wb-native-sub-empty">${isAct ? '子智能体正在启动或思考中，工具步骤将自动同步…' : '暂无记录到的工具步骤。'}</p>`;
+  const summaryHtml = sub.resultSummary
+    ? `<div class="wb-native-sub-sec">
+        <div class="wb-native-sub-sec-head"><span>输出摘要</span></div>
+        <pre class="wb-native-sub-summary"><code>${esc(sub.resultSummary)}</code></pre>
+      </div>`
+    : '';
+  return `<div class="wb-dlg-shell wb-native-sub-shell" data-wb-native-subagent="${esc(sub.id)}">
+    <header class="wb-dlg-head">
+      <div class="wb-dlg-head-main">
+        <div class="wb-dlg-title-row">
+          <span class="agent-engine-mark ${agentEngineClass(sub.engine)}" aria-hidden="true">${agentEngineIcon(sub.engine)}</span>
+          <strong class="wb-dlg-title">${esc(sub.role)}</strong>
+          ${sub.typeName && sub.typeName !== sub.role ? `<span class="dlg-pill is-muted">${esc(sub.typeName)}</span>` : ''}
+          ${sub.model ? `<span class="dlg-pill is-muted n">${esc(sub.model)}</span>` : ''}
+          <span class="dlg-pill is-muted">原生子智能体 · 第 ${sub.roundNumber} 轮</span>
+        </div>
+        <p class="wb-native-sub-task">${esc(sub.title)}</p>
+      </div>
+      <div class="wb-dlg-head-right">
+        <span class="dlg-status-pill ${tone}">${statusLabel}</span>
+        ${elapsed ? `<span class="n wb-tl-elapsed">${esc(elapsed)}</span>` : ''}
+      </div>
+    </header>
+    <div class="wb-native-sub-body">
+      ${isAct && sub.liveActivity ? `<div class="wb-native-sub-live" role="status"><span class="session-ov-dot is-running" aria-hidden="true"></span><span>当前进展：${esc(sub.liveActivity)}</span></div>` : ''}
+      ${stepsHtml}
+      ${summaryHtml}
+    </div>
+  </div>`;
 }
 
 /**
