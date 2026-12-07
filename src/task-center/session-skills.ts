@@ -558,6 +558,20 @@ function scanBundledCollabSkills(engine: SkillEngine): DiscoveredSkill[] {
   });
 }
 
+/** 技能/命令发现阶段仅需 frontmatter 与首段描述，限制单次同步读取上限避免超大 SKILL.md 阻塞事件循环 */
+const MAX_SKILL_DISCOVERY_READ_BYTES = 16 * 1024;
+
+function readBoundedUtf8Prefix(filePath: string, maxBytes = MAX_SKILL_DISCOVERY_READ_BYTES): string {
+  const fd = openSync(filePath, 'r');
+  try {
+    const buf = Buffer.allocUnsafe(maxBytes);
+    const bytesRead = readSync(fd, buf, 0, maxBytes, 0);
+    return buf.subarray(0, bytesRead).toString('utf8');
+  } finally {
+    closeSync(fd);
+  }
+}
+
 function scanSkillDirectory(params: {
   engine: SkillEngine;
   dir: string;
@@ -603,7 +617,7 @@ function scanSkillDirectory(params: {
     }
 
     let raw = '';
-    try { raw = readFileSync(resolvedSkillMd, 'utf8'); }
+    try { raw = readBoundedUtf8Prefix(resolvedSkillMd); }
     catch (err) {
       diagnostics.push({ engine, path: resolvedSkillMd, message: `无法读取 SKILL.md：${(err as Error).message}` });
       continue;
@@ -675,7 +689,7 @@ function scanClaudeCommandsDirectory(params: {
       }
       if (!st?.isFile() || !entry.name.endsWith('.md')) continue;
       let raw = '';
-      try { raw = readFileSync(resolved, 'utf8'); } catch { continue; }
+      try { raw = readBoundedUtf8Prefix(resolved); } catch { continue; }
       const parsed = parseSkillFrontmatter(raw);
       const base = entry.name.replace(/\.md$/i, '');
       const defaultName = prefixParts.length ? `${prefixParts.join(':')}:${base}` : base;

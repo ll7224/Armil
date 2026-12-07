@@ -586,6 +586,7 @@ export function codexSendText(
   attachments: readonly DeliveredAttachment[] = [],
   effort?: string,
   skills: readonly CodexSkillInput[] = [],
+  deliveryKey?: string,
 ): number {
   const state = readCodexState(controlDir);
   if (!state.threadId) throw new Error('Codex 的会话还没建立好，请稍后再发');
@@ -594,6 +595,7 @@ export function codexSendText(
     text: label,
     ...(attachments.length ? { attachments: attachments.map(publicAttachment) } : {}),
     ...(skills.length ? { skills: publicSkills(skills) } : {}),
+    ...(deliveryKey ? { deliveryKey } : {}),
   };
   const input = textInput(text, attachments, skills);
   if (state.turnId) return inbox.send(seq => codexRequestLine(seq, 'turn/steer', { threadId: state.threadId, expectedTurnId: state.turnId, input }), { ...meta, method: 'turn/steer' });

@@ -56,26 +56,29 @@ export function createCockpitDelegationCoordinator(deps: DelegationRuntimeDeps):
       }))
       .filter(a => a.projectIds.includes(projectId));
 
-  const deliverToStage = async (workItemId: string, stageId: string, text: string): Promise<void> => {
+  const deliverToStage = async (workItemId: string, stageId: string, text: string, deliveryKey?: string): Promise<void> => {
     const item = store.getWorkItem(workItemId);
     const stage = store.getStageTask(stageId);
     if (!item || !stage) throw new Error(`会话不存在：${workItemId}`);
+    if (deliveryKey && executor.hasDeliveryKey?.(stage, deliveryKey)) {
+      return;
+    }
     if (stage.status === 'claimed') {
       const live = await executor.liveState(stage);
       if (live.available) {
-        const seq = await executor.sendInput(stage, text, 'core');
+        const seq = await executor.sendInput(stage, text, 'core', [], [], deliveryKey);
         store.recordStageInput(stage, seq, text, 'core');
         return;
       }
     }
     if ((executor.isParked(stage) || Boolean(executor.canWakeResume?.(stage))) && deps.controlWorkItem) {
-      executor.queueWakeupInput(stage, text, 'core');
+      executor.queueWakeupInput(stage, text, 'core', [], [], deliveryKey);
       await deps.controlWorkItem(item.id, 'resume', { stageId: stage.id, attempt: stage.attempts }, 'core');
       store.recordStageInput(stage, 0, text, 'core');
       return;
     }
     // 兜底：直接尝试 sendInput
-    const seq = await executor.sendInput(stage, text, 'core');
+    const seq = await executor.sendInput(stage, text, 'core', [], [], deliveryKey);
     store.recordStageInput(stage, seq, text, 'core');
   };
 
@@ -117,6 +120,9 @@ export function createCockpitDelegationCoordinator(deps: DelegationRuntimeDeps):
     },
     diffWorktreeFiles(worktree: string, fromRef: string, toTree: string) {
       return executor.diffWorktreeTrees(worktree, fromRef, toTree);
+    },
+    diffWorktreeFilesStrict(worktree: string, fromRef: string, toTree: string) {
+      return executor.diffWorktreeTreesStrict(worktree, fromRef, toTree);
     },
     buildParentContextBriefing(parentWorkItemId: string) {
       const parent = store.getWorkItem(parentWorkItemId);
@@ -161,29 +167,39 @@ export function createCockpitDelegationCoordinator(deps: DelegationRuntimeDeps):
             await executor.interrupt(childStage, 'core');
           }
         } catch { /* best-effort interrupt */ }
-        try {
-          await executor.ensureStopped(childStage);
-        } catch { /* best-effort stop */ }
+        // 停机确认不得吞错：无法确认进程已退出时必须抛错，保留工作区互斥占用
+        await executor.ensureStopped(childStage);
         store.stopChildDelegationWorkItem(delegation.childWorkItemId, reason);
       };
       if (deps.runExclusiveSessionAction) {
+        let ranStop = false;
+        let stopError: unknown;
         try {
           await deps.runExclusiveSessionAction(
             delegation.childWorkItemId,
             childStage.id,
             true,
             reason,
-            async () => { await stopProcessAndMark(); },
+            async () => {
+              ranStop = true;
+              try {
+                await stopProcessAndMark();
+              } catch (err) {
+                stopError = err;
+                throw err;
+              }
+            },
           );
           return;
-        } catch {
-          // 若正在恢复核对或独占冲突，回退直接强制停机落库
+        } catch (err) {
+          if (ranStop) throw stopError ?? err;
+          // 仅当独占锁尚未进入回调时，回退直接执行停机确认
         }
       }
       await stopProcessAndMark();
     },
-    async wakeParentSession(parentWorkItemId: string, parentStageId: string, callbackMessage: string) {
-      await deliverToStage(parentWorkItemId, parentStageId, callbackMessage);
+    async wakeParentSession(parentWorkItemId: string, parentStageId: string, callbackMessage: string, _batchDelegationIds: readonly string[], deliveryKey?: string) {
+      await deliverToStage(parentWorkItemId, parentStageId, callbackMessage, deliveryKey);
     },
     listChildPendingApprovals(parentWorkItemId: string): DelegationPendingApproval[] {
       const active = store.listActiveDelegations(parentWorkItemId);
@@ -305,6 +321,9 @@ export function createCockpitDelegationCoordinator(deps: DelegationRuntimeDeps):
       const hintText = buildParentCollaborationHint(policy, allowed);
       const policySignature = collaborationPolicySignature(policy);
       return { ...attached, hintText, policySignature };
+    },
+    detachParentSession(parentStageId: string, attempt?: number) {
+      coordinator.detachParentSession(parentStageId, attempt);
     },
     buildTurnCollaborationDirective(parentWorkItemId: string, lastSignature?: string) {
       const policy = coordinator.effectivePolicy(parentWorkItemId);

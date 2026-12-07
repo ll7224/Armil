@@ -142,7 +142,12 @@ export function buildParentCallbackMessage(items: readonly CallbackDelegationIte
       `- 状态：${statusText}`,
     ];
     if (d.readonlyBreachFiles && d.readonlyBreachFiles.length > 0) {
-      lines.push(`- ⚠️ **只读越权告警**：该只读子任务意外改动了工作区文件：${d.readonlyBreachFiles.map(f => `\`${f}\``).join('、')}，请立即核查或还原！`);
+      const caveat = d.readonlyVerification === 'shared_dirty'
+        ? '（注：共享工作区同期存在主会话或其他并发子任务活动，上述改动未必全部来自该只读子任务，请逐项核查或还原）'
+        : '，请立即核查或还原！';
+      lines.push(`- ⚠️ **只读越权告警**：该只读子任务期间工作区文件发生变化：${d.readonlyBreachFiles.map(f => `\`${f}\``).join('、')}${caveat}`);
+    } else if (d.mode === 'readonly' && d.readonlyVerification === 'unverifiable') {
+      lines.push('- ⚠️ **只读核验未完成**：缺少前后快照或 Git 对比失败，无法确认共享工作区是否被该只读子任务改动，请自行核查。');
     }
     if (d.mode === 'write' && d.changedFilesCount > 0) {
       lines.push(`- 工作区改动：共 ${d.changedFilesCount} 个文件`);

@@ -8,6 +8,10 @@ test('a refresh requested after publish or handoff waits for a fresh snapshot in
   const app = Object.assign(Object.create(CockpitApp.prototype), {
     lifetime: new AbortController(), reading: false, refreshAgain: false, refreshWaiters: [],
     loadedOlderRounds: new Map(), summaryRounds: new Map(),
+    collabStageVersion: new Map(), collabLatestSeq: new Map(), collabPatchInFlight: new Set(), collabNeedsReconcile: new Set(),
+    expandedGoalContRounds: new Map(), goalExpanded: new Map(), goalEditing: new Map(), goalBudgetDrafts: new Map(), goalNotices: new Map(),
+    sessionDraftRev: new Map(), goalConfirmAgyClear: new Set(), goalBusy: new Set(), sessionGoalArmed: new Set(),
+    runningRoundStartMs: new Map(), dismissedMissedReviewRounds: new Set(), pendingConfigLocks: new Map(), pendingCollabLocks: new Map(), optimisticInputs: new Map(),
     client: { cockpit() { return new Promise(resolve => reads.push(resolve)); } },
     notifyWaiting() {}, render() {}, openPendingTerminal() {},
   });

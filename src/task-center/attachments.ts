@@ -8,7 +8,7 @@
  * - 清理：工作项目录随会话记录一起删除；上传区 30 天没被引用的内容在下次上传时清掉。
  */
 import { createHash } from 'node:crypto';
-import { copyFileSync, existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, statSync, utimesSync, writeFileSync } from 'node:fs';
+import { copyFileSync, existsSync, mkdirSync, opendirSync, readFileSync, renameSync, rmSync, statSync, utimesSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import type { InlineImage } from './live-input.js';
 
@@ -19,6 +19,10 @@ export const MAX_IMAGE_BYTES = 5 * 1024 * 1024;
 export const MAX_ATTACHMENTS_PER_MESSAGE = 10;
 /** 上传区里多久没被引用就清掉 */
 const BLOB_TTL_MS = 30 * 24 * 60 * 60 * 1000;
+/** 两次自动 prune 之间的最小间隔（避免每次上传都同步扫描全目录） */
+const PRUNE_THROTTLE_MS = 5 * 60 * 1000;
+/** 单次自动 prune 最多扫描的目录条目数，防止超大 blobs 目录阻塞单次上传 */
+const PRUNE_MAX_SCAN_ENTRIES = 500;
 const ATTACHMENT_ID = /^[a-f0-9]{64}$/;
 
 /** 附件的公开信息：不含本机路径与内容，可以出现在接口响应、事件与回放里 */
@@ -92,6 +96,8 @@ export function publicAttachment(item: AttachmentMeta): AttachmentMeta {
 }
 
 export class AttachmentStore {
+  private lastPrunedAt?: number;
+
   /** @param dataDir 任务中心的数据目录；附件放在其下的 `attachments/` */
   constructor(private readonly dataDir: string, private readonly now: () => number = Date.now) {}
 
@@ -199,14 +205,37 @@ export class AttachmentStore {
     });
   }
 
-  /** 清掉上传区里 30 天没被引用的内容；按目录时间判断，失败的跳过 */
-  private prune(): void {
-    const blobs = join(this.root, 'blobs');
-    if (!existsSync(blobs)) return;
-    const cutoff = this.now() - BLOB_TTL_MS;
-    for (const name of readdirSync(blobs)) {
-      try { if (statSync(join(blobs, name)).mtimeMs < cutoff) rmSync(join(blobs, name), { recursive: true, force: true }); } catch { /* 跳过 */ }
+  /** 清掉上传区里 30 天没被引用的内容；默认节流（5 分钟一次）并限制单次扫描条目数，失败的跳过 */
+  prune(options?: { force?: boolean; maxScan?: number }): number {
+    const current = this.now();
+    if (!options?.force && this.lastPrunedAt !== undefined && current - this.lastPrunedAt < PRUNE_THROTTLE_MS) {
+      return 0;
     }
+    this.lastPrunedAt = current;
+    const blobs = join(this.root, 'blobs');
+    if (!existsSync(blobs)) return 0;
+    const cutoff = current - BLOB_TTL_MS;
+    const maxScan = Math.max(1, options?.maxScan ?? PRUNE_MAX_SCAN_ENTRIES);
+    let scanned = 0;
+    let removed = 0;
+    let dir;
+    try { dir = opendirSync(blobs); } catch { return 0; }
+    try {
+      while (scanned < maxScan) {
+        const entry = dir.readSync();
+        if (!entry) break;
+        scanned++;
+        try {
+          if (statSync(join(blobs, entry.name)).mtimeMs < cutoff) {
+            rmSync(join(blobs, entry.name), { recursive: true, force: true });
+            removed++;
+          }
+        } catch { /* 跳过 */ }
+      }
+    } finally {
+      dir.closeSync();
+    }
+    return removed;
   }
 }
 

@@ -1102,17 +1102,32 @@ class AgyReplayParser implements IncrementalReplayParser {
     const commandBySeq = new Map(commandPrompts.map(entry => [entry.seq, entry]));
     const commandSeqs = new Set(commandPrompts.map(entry => entry.seq));
     const promptBySeq = new Map(prompts.map(prompt => [prompt.entry.seq, prompt]));
-    const ordered = () => prompts.map(prompt => prompt.entry.seq);
-    const nextUnstartedSeq = (offset: number) => ordered().find(seq => {
-      if (this.completed.has(seq)) return false;
-      const logOffset = promptBySeq.get(seq)?.entry.logOffset;
-      return logOffset === undefined || offset >= logOffset;
-    });
+    let promptCursor = 0;
+    let commandCursor = 0;
+    const nextUnstartedSeq = (offset: number) => {
+      while (promptCursor < prompts.length && this.completed.has(prompts[promptCursor].entry.seq)) {
+        promptCursor++;
+      }
+      for (let i = promptCursor; i < prompts.length; i++) {
+        const entry = prompts[i].entry;
+        if (this.completed.has(entry.seq)) continue;
+        if (entry.logOffset === undefined || offset >= entry.logOffset) return entry.seq;
+      }
+      return undefined;
+    };
     const activeCommandSeq = (offset: number) => {
-      const nextCmd = commandPrompts.find(entry => {
-        if (this.completedCommands.has(entry.seq)) return false;
-        return entry.logOffset === undefined || offset >= entry.logOffset;
-      });
+      while (commandCursor < commandPrompts.length && this.completedCommands.has(commandPrompts[commandCursor].seq)) {
+        commandCursor++;
+      }
+      let nextCmd: InboxEntry | undefined;
+      for (let i = commandCursor; i < commandPrompts.length; i++) {
+        const entry = commandPrompts[i];
+        if (this.completedCommands.has(entry.seq)) continue;
+        if (entry.logOffset === undefined || offset >= entry.logOffset) {
+          nextCmd = entry;
+          break;
+        }
+      }
       if (!nextCmd) return undefined;
       const nextPrompt = nextUnstartedSeq(offset);
       return nextPrompt === undefined || nextCmd.seq < nextPrompt ? nextCmd.seq : undefined;

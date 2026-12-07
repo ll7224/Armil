@@ -518,11 +518,12 @@ export type DelegationStatus =
   | 'running'
   | 'waiting_approval'
   | 'rate_limited'
+  | 'stop_unconfirmed'
   | 'needs_clarification'
   | 'completed'
   | 'failed'
   | 'cancelled';
-export type DelegationBlockedReason = 'limit_reached' | 'consecutive_failures' | 'rate_limited';
+export type DelegationBlockedReason = 'limit_reached' | 'consecutive_failures' | 'rate_limited' | 'stop_unconfirmed';
 
 export interface DelegationRecord {
   id: string;
@@ -711,6 +712,8 @@ export interface Session {
   rotationNotice?: { fromAccount?: string; toAccount?: string; targetAccountId?: string; reason: string; hadSideEffects: boolean };
   /** 已登记、等这一轮结束后执行的本会话交接；blocked 为这一轮已结束、但 worktree 状态不允许交接（如 rebase 做到一半）的原因，处理好后核心自动交接 */
   pendingSwitch?: { requestId: string; agentId: string; fromAgentId?: string; note?: string; requestedAt: string; blocked?: string; fresh?: boolean };
+  /** true 表示当前为侧栏轻量摘要，点开会话时按需拉取完整详情 */
+  summaryOnly?: boolean;
 }
 export interface CockpitItem { workItem: WorkItem; stage: StageTask; session: Session }
 export interface SessionArchiveResult {
@@ -854,6 +857,7 @@ export interface CockpitSnapshot {
   agents: CockpitAgent[]; items: CockpitItem[];
   todayInterventions: InterventionCounts;
   engines?: CockpitEngineStatus[];
+  archivedPagination?: { total: number; loaded: number; hasMore: boolean; nextOffset?: number };
 }
 export interface SessionStreamSnapshot {
   revision: number;
@@ -1460,7 +1464,7 @@ export function resolveDefaultWorkspaceMode(project: CockpitProject | undefined,
 }
 export type SessionStatusDot = 'running' | 'done' | 'error' | 'elsewhere' | null;
 export function isActiveDelegationStatus(status: DelegationStatus): boolean {
-  return status === 'queued' || status === 'running' || status === 'waiting_approval' || status === 'rate_limited';
+  return status === 'queued' || status === 'running' || status === 'waiting_approval' || status === 'rate_limited' || status === 'stop_unconfirmed';
 }
 
 export function delegationStatusLabel(status: DelegationStatus): string {
@@ -1469,6 +1473,7 @@ export function delegationStatusLabel(status: DelegationStatus): string {
     case 'running': return '运行中';
     case 'waiting_approval': return '等你批准';
     case 'rate_limited': return '限流暂停';
+    case 'stop_unconfirmed': return '停止未确认';
     case 'needs_clarification': return '待父澄清';
     case 'completed': return '已完成';
     case 'failed': return '失败';
@@ -1604,7 +1609,7 @@ export function collaborationNeedsMe(collab?: SessionCollaborationState): boolea
   if (!collab) return false;
   if (collab.pendingApprovals && collab.pendingApprovals.length > 0) return true;
   if (collab.blockedReason) return true;
-  if (collab.delegations.some(d => d.status === 'waiting_approval' || d.status === 'rate_limited')) return true;
+  if (collab.delegations.some(d => d.status === 'waiting_approval' || d.status === 'rate_limited' || d.status === 'stop_unconfirmed')) return true;
   return false;
 }
 
@@ -1768,6 +1773,7 @@ export function sessionLabel(item: CockpitItem): string {
     const first = collab.pendingApprovals[0];
     return first.kind === 'question' ? '子任务问你' : `子任务等你批准 ${first.tool}`;
   }
+  if (collab?.blockedReason === 'stop_unconfirmed') return '子任务停止未确认';
   if (collab?.blockedReason === 'rate_limited') return '子任务限流，待改派';
   if (collab?.blockedReason === 'consecutive_failures') return '子任务连续失败';
   if (collab?.blockedReason === 'limit_reached') return '协作已达上限';

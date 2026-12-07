@@ -202,9 +202,27 @@ export class CoreClient {
     return this.request('/api/v1/projects');
   }
 
-  cockpit(signal?: AbortSignal, options: { history?: 'summary'; limit?: number } = {}): Promise<import('./cockpit.js').CockpitSnapshot> {
-    const query = new URLSearchParams(); if (options.history) query.set('history', options.history); if (options.limit) query.set('limit', String(options.limit));
+  cockpit(
+    signal?: AbortSignal,
+    options: { history?: 'summary'; limit?: number; view?: 'sidebar'; selectedWorkItemId?: string; archivedLimit?: number; archivedOffset?: number } = {},
+  ): Promise<import('./cockpit.js').CockpitSnapshot> {
+    const query = new URLSearchParams();
+    if (options.history) query.set('history', options.history);
+    if (options.limit) query.set('limit', String(options.limit));
+    if (options.view) query.set('view', options.view);
+    if (options.selectedWorkItemId) query.set('selectedWorkItemId', options.selectedWorkItemId);
+    if (options.archivedLimit !== undefined) query.set('archivedLimit', String(options.archivedLimit));
+    if (options.archivedOffset !== undefined) query.set('archivedOffset', String(options.archivedOffset));
     return this.request(`/api/v1/cockpit${query.size ? `?${query}` : ''}`, { signal });
+  }
+  cockpitArchived(
+    options: { limit?: number; offset?: number } = {},
+    signal?: AbortSignal,
+  ): Promise<{ items: import('./cockpit.js').CockpitItem[]; total: number; hasMore: boolean; nextOffset?: number }> {
+    const query = new URLSearchParams();
+    if (options.limit !== undefined) query.set('limit', String(options.limit));
+    if (options.offset !== undefined) query.set('offset', String(options.offset));
+    return this.request(`/api/v1/cockpit/archived${query.size ? `?${query}` : ''}`, { signal });
   }
   cockpitSession(stageId: string, signal?: AbortSignal, options: { history?: 'summary'; limit?: number } = {}): Promise<import('./cockpit.js').CockpitItem> {
     const query = new URLSearchParams(); if (options.history) query.set('history', options.history); if (options.limit) query.set('limit', String(options.limit));

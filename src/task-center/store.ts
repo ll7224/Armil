@@ -1767,6 +1767,41 @@ export class TaskStore {
     return (rows as Row[]).map(toWorkItem);
   }
 
+  /** 按归档状态分页查询顶级会话：活跃列表按创建时间升序，已归档列表按更新时间/创建时间倒序便于分页浏览 */
+  listSessionWorkItemsPaged(
+    projectIds: readonly string[],
+    options: { archived: boolean; limit?: number; offset?: number },
+  ): WorkItem[] {
+    const scope = projectScopeClause(projectIds);
+    if (!scope) return [];
+    const archiveClause = options.archived ? 'archived_at IS NOT NULL' : 'archived_at IS NULL';
+    const orderClause = options.archived
+      ? 'ORDER BY COALESCE(archived_at, updated_at, created_at) DESC, id DESC'
+      : 'ORDER BY created_at ASC, id ASC';
+    if (options.limit !== undefined) {
+      const limit = Math.max(0, Math.floor(options.limit));
+      const offset = Math.max(0, Math.floor(options.offset ?? 0));
+      const rows = this.db.prepare(
+        `SELECT * FROM work_items WHERE ${scope.sql} AND template = 'session' AND parent_work_item_id IS NULL AND deleted_at IS NULL AND ${archiveClause} ${orderClause} LIMIT ? OFFSET ?`,
+      ).all(...scope.values, limit, offset);
+      return (rows as Row[]).map(toWorkItem);
+    }
+    const rows = this.db.prepare(
+      `SELECT * FROM work_items WHERE ${scope.sql} AND template = 'session' AND parent_work_item_id IS NULL AND deleted_at IS NULL AND ${archiveClause} ${orderClause}`,
+    ).all(...scope.values);
+    return (rows as Row[]).map(toWorkItem);
+  }
+
+  /** 统计这组项目下未删除的已归档顶级会话总数 */
+  countArchivedSessionWorkItems(projectIds: readonly string[]): number {
+    const scope = projectScopeClause(projectIds);
+    if (!scope) return 0;
+    const row = this.db.prepare(
+      `SELECT COUNT(*) AS cnt FROM work_items WHERE ${scope.sql} AND template = 'session' AND parent_work_item_id IS NULL AND deleted_at IS NULL AND archived_at IS NOT NULL`,
+    ).get(...scope.values) as { cnt?: number } | undefined;
+    return Number(row?.cnt ?? 0);
+  }
+
   /** 列出指定父会话下未删除的协作子会话工作项 */
   listChildWorkItems(parentWorkItemId: string): WorkItem[] {
     const rows = this.db.prepare(`SELECT * FROM work_items WHERE parent_work_item_id = ? AND deleted_at IS NULL ORDER BY created_at, id`).all(parentWorkItemId);
@@ -4797,6 +4832,7 @@ export class TaskStore {
       ...(row.after_tree != null ? { afterTree: row.after_tree as string } : {}),
       changedFilesCount: Number(row.changed_files_count ?? 0),
       ...(row.readonly_breach_json != null ? { readonlyBreachFiles: JSON.parse(row.readonly_breach_json as string) as string[] } : {}),
+      ...(row.readonly_verification != null ? { readonlyVerification: row.readonly_verification as DelegationRecord['readonlyVerification'] } : {}),
       ...(row.conclusion != null ? { conclusion: row.conclusion as string } : {}),
       ...(row.error != null ? { error: row.error as string } : {}),
       consecutiveFailures: Number(row.consecutive_failures ?? 0),
@@ -4844,8 +4880,8 @@ export class TaskStore {
 
   listActiveDelegations(parentWorkItemId?: string): DelegationRecord[] {
     const rows = parentWorkItemId
-      ? this.db.prepare(`SELECT d.*, cw.effort AS target_effort FROM session_delegations d LEFT JOIN work_items cw ON cw.id = d.child_work_item_id WHERE d.parent_work_item_id = ? AND d.status IN ('queued', 'running', 'waiting_approval', 'rate_limited') ORDER BY d.created_at ASC`).all(parentWorkItemId) as Row[]
-      : this.db.prepare(`SELECT d.*, cw.effort AS target_effort FROM session_delegations d LEFT JOIN work_items cw ON cw.id = d.child_work_item_id WHERE d.status IN ('queued', 'running', 'waiting_approval', 'rate_limited') ORDER BY d.created_at ASC`).all() as Row[];
+      ? this.db.prepare(`SELECT d.*, cw.effort AS target_effort FROM session_delegations d LEFT JOIN work_items cw ON cw.id = d.child_work_item_id WHERE d.parent_work_item_id = ? AND d.status IN ('queued', 'running', 'waiting_approval', 'rate_limited', 'stop_unconfirmed') ORDER BY d.created_at ASC`).all(parentWorkItemId) as Row[]
+      : this.db.prepare(`SELECT d.*, cw.effort AS target_effort FROM session_delegations d LEFT JOIN work_items cw ON cw.id = d.child_work_item_id WHERE d.status IN ('queued', 'running', 'waiting_approval', 'rate_limited', 'stop_unconfirmed') ORDER BY d.created_at ASC`).all() as Row[];
     return rows.map(row => this.toDelegationRecord(row));
   }
 
@@ -5081,7 +5117,7 @@ export class TaskStore {
       if (existing.status === 'cancelled') {
         throw new WorkItemControlError(409, `子任务 ${existing.id} 已取消，无法续接；请重新发起新的委派`);
       }
-      if (existing.status === 'queued' || existing.status === 'running' || existing.status === 'waiting_approval' || existing.status === 'rate_limited') {
+      if (existing.status === 'queued' || existing.status === 'running' || existing.status === 'waiting_approval' || existing.status === 'rate_limited' || existing.status === 'stop_unconfirmed') {
         throw new WorkItemControlError(409, `子任务 ${existing.id} 仍在运行中，无法续接`);
       }
       if (input.requestedMode && input.requestedMode !== existing.mode) {
@@ -5121,7 +5157,7 @@ export class TaskStore {
         SET parent_attempt = ?, parent_round_number = ?, chain_id = ?, chain_seq = ?,
             effective_permission_mode = ?, instruction = ?, focus_files_json = ?, continued_from_run = ?,
             status = 'queued', delivered_to_parent = 0, delivered_at = NULL,
-            before_tree = ?, after_tree = NULL, changed_files_count = 0, readonly_breach_json = NULL,
+            before_tree = ?, after_tree = NULL, changed_files_count = 0, readonly_breach_json = NULL, readonly_verification = NULL,
             conclusion = NULL, error = NULL, started_at = NULL, finished_at = NULL, long_run_reminded_at = NULL,
             client_request_id = ?
         WHERE id = ?
@@ -5342,6 +5378,7 @@ export class TaskStore {
       afterTree: string | null;
       changedFilesCount: number;
       readonlyBreachFiles: string[] | null;
+      readonlyVerification: DelegationRecord['readonlyVerification'] | null;
       conclusion: string | null;
       error: string | null;
       consecutiveFailures: number;
@@ -5359,6 +5396,7 @@ export class TaskStore {
     if (patch.afterTree !== undefined) { sets.push('after_tree = ?'); values.push(patch.afterTree); }
     if (patch.changedFilesCount !== undefined) { sets.push('changed_files_count = ?'); values.push(patch.changedFilesCount); }
     if (patch.readonlyBreachFiles !== undefined) { sets.push('readonly_breach_json = ?'); values.push(patch.readonlyBreachFiles?.length ? JSON.stringify(patch.readonlyBreachFiles) : null); }
+    if (patch.readonlyVerification !== undefined) { sets.push('readonly_verification = ?'); values.push(patch.readonlyVerification); }
     if (patch.conclusion !== undefined) { sets.push('conclusion = ?'); values.push(patch.conclusion); }
     if (patch.error !== undefined) { sets.push('error = ?'); values.push(patch.error); }
     if (patch.consecutiveFailures !== undefined) { sets.push('consecutive_failures = ?'); values.push(patch.consecutiveFailures); }
@@ -5453,6 +5491,149 @@ export class TaskStore {
       if (parent) this.appendEvent('work_item.updated', { workItem: parent }, at);
     });
     return claimed;
+  }
+
+  /**
+   * 持久化一条待投递的协作回传批次（此时不置 delivered_to_parent=1，等待拿到父会话可恢复接收回执后再确认）。
+   * 若同一父会话已存在覆盖这批委派的 pending 批次，则复用原批次键与正文以保证幂等。
+   */
+  prepareDelegationDeliveryBatch(input: {
+    parentWorkItemId: string;
+    parentStageId: string;
+    delegationIds: readonly string[];
+    callbackMessage: string;
+  }): {
+    batchKey: string;
+    parentWorkItemId: string;
+    parentStageId: string;
+    delegationIds: string[];
+    callbackMessage: string;
+    status: 'pending' | 'delivered';
+    createdAt: string;
+    deliveredAt?: string;
+  } | undefined {
+    if (input.delegationIds.length === 0) return undefined;
+    const at = new Date(this.now()).toISOString();
+    let out: {
+      batchKey: string;
+      parentWorkItemId: string;
+      parentStageId: string;
+      delegationIds: string[];
+      callbackMessage: string;
+      status: 'pending' | 'delivered';
+      createdAt: string;
+      deliveredAt?: string;
+    } | undefined;
+    this.transaction(() => {
+      const existingPending = this.listPendingDelegationDeliveries(input.parentWorkItemId);
+      const requested = new Set(input.delegationIds);
+      const overlapping = existingPending.find(batch => batch.delegationIds.some(id => requested.has(id)));
+      if (overlapping) {
+        out = overlapping;
+        return;
+      }
+      const placeholders = input.delegationIds.map(() => '?').join(', ');
+      const rows = this.db.prepare(`
+        SELECT id, continued_from_run, finished_at FROM session_delegations
+        WHERE parent_work_item_id = ? AND id IN (${placeholders})
+          AND delivered_to_parent = 0
+          AND status IN ('completed', 'needs_clarification', 'failed', 'cancelled')
+        ORDER BY created_at ASC, chain_seq ASC, id ASC
+      `).all(input.parentWorkItemId, ...input.delegationIds) as Row[];
+      if (rows.length === 0) return;
+      const ids = rows.map(r => r.id as string);
+      const fingerprint = rows
+        .map(r => `${r.id as string}@${Number(r.continued_from_run ?? 0)}:${String(r.finished_at ?? '')}`)
+        .join(',');
+      const digest = createHash('sha256')
+        .update(`${input.parentWorkItemId}:${fingerprint}`)
+        .digest('hex')
+        .slice(0, 20);
+      const batchKey = `dlg_batch_${digest}`;
+      this.db.prepare(`
+        INSERT OR IGNORE INTO session_delegation_deliveries (
+          batch_key, parent_work_item_id, parent_stage_id, delegation_ids_json, callback_message, status, created_at
+        ) VALUES (?, ?, ?, ?, ?, 'pending', ?)
+      `).run(batchKey, input.parentWorkItemId, input.parentStageId, JSON.stringify(ids), input.callbackMessage, at);
+      const row = this.db.prepare('SELECT * FROM session_delegation_deliveries WHERE batch_key = ?').get(batchKey) as Row | undefined;
+      if (row) {
+        out = {
+          batchKey: row.batch_key as string,
+          parentWorkItemId: row.parent_work_item_id as string,
+          parentStageId: row.parent_stage_id as string,
+          delegationIds: JSON.parse(row.delegation_ids_json as string) as string[],
+          callbackMessage: row.callback_message as string,
+          status: row.status as 'pending' | 'delivered',
+          createdAt: row.created_at as string,
+          ...(row.delivered_at ? { deliveredAt: row.delivered_at as string } : {}),
+        };
+      }
+    });
+    return out;
+  }
+
+  /** 列出尚未确认送达父会话的待投递回传批次（按创建时间升序） */
+  listPendingDelegationDeliveries(parentWorkItemId?: string): Array<{
+    batchKey: string;
+    parentWorkItemId: string;
+    parentStageId: string;
+    delegationIds: string[];
+    callbackMessage: string;
+    status: 'pending' | 'delivered';
+    createdAt: string;
+    deliveredAt?: string;
+  }> {
+    const rows = parentWorkItemId
+      ? this.db.prepare(`
+          SELECT * FROM session_delegation_deliveries
+          WHERE parent_work_item_id = ? AND status = 'pending'
+          ORDER BY created_at ASC, batch_key ASC
+        `).all(parentWorkItemId) as Row[]
+      : this.db.prepare(`
+          SELECT * FROM session_delegation_deliveries
+          WHERE status = 'pending'
+          ORDER BY created_at ASC, batch_key ASC
+        `).all() as Row[];
+    return rows.map(row => ({
+      batchKey: row.batch_key as string,
+      parentWorkItemId: row.parent_work_item_id as string,
+      parentStageId: row.parent_stage_id as string,
+      delegationIds: JSON.parse(row.delegation_ids_json as string) as string[],
+      callbackMessage: row.callback_message as string,
+      status: row.status as 'pending' | 'delivered',
+      createdAt: row.created_at as string,
+      ...(row.delivered_at ? { deliveredAt: row.delivered_at as string } : {}),
+    }));
+  }
+
+  /**
+   * 收到父会话可恢复接收回执后，原子提交批次「已送达」并将对应委派置 delivered_to_parent=1。
+   */
+  confirmDelegationDeliveryBatch(batchKey: string): DelegationRecord[] {
+    const at = new Date(this.now()).toISOString();
+    let confirmed: DelegationRecord[] = [];
+    this.transaction(() => {
+      const row = this.db.prepare('SELECT * FROM session_delegation_deliveries WHERE batch_key = ?').get(batchKey) as Row | undefined;
+      if (!row) return;
+      const parentWorkItemId = row.parent_work_item_id as string;
+      const ids = JSON.parse(row.delegation_ids_json as string) as string[];
+      if (row.status !== 'delivered') {
+        this.db.prepare(`UPDATE session_delegation_deliveries SET status = 'delivered', delivered_at = ? WHERE batch_key = ?`)
+          .run(at, batchKey);
+      }
+      if (ids.length > 0) {
+        const placeholders = ids.map(() => '?').join(', ');
+        this.db.prepare(`
+          UPDATE session_delegations
+          SET delivered_to_parent = 1, delivered_at = COALESCE(delivered_at, ?)
+          WHERE parent_work_item_id = ? AND id IN (${placeholders}) AND delivered_to_parent = 0
+        `).run(at, parentWorkItemId, ...ids);
+        confirmed = ids.map(id => this.getDelegation(id)).filter((d): d is DelegationRecord => Boolean(d));
+      }
+      const parent = this.getWorkItem(parentWorkItemId);
+      if (parent) this.appendEvent('work_item.updated', { workItem: parent }, at);
+    });
+    return confirmed;
   }
 
   /** 记录执行尝试在远端机器上的经过（只追加事件，不改阶段状态） */

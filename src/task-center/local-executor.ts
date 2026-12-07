@@ -97,6 +97,8 @@ interface PendingWakeupPayload {
   commandArgs?: string;
   isMaintenanceCommand?: boolean;
   goalAction?: CodexWakeupGoalAction;
+  /** 幂等投递去重键（如协作回传批次键） */
+  deliveryKey?: string;
 }
 
 interface PendingGoalActionFile {
@@ -247,6 +249,7 @@ export interface LocalDelegationHooks {
     hintText: string;
     policySignature?: string;
   };
+  detachParentSession?(parentStageId: string, attempt?: number): void;
   buildTurnCollaborationDirective?(parentWorkItemId: string, lastSignature?: string): {
     policySignature: string;
     directive?: string;
@@ -315,6 +318,10 @@ export interface LocalExecutorOptions {
   /** Worktree 生命周期钩子超时覆写（毫秒，供测试缩短超时等待） */
   worktreeSetupTimeoutMs?: number;
   worktreeCleanupTimeoutMs?: number;
+  /** 回放缓存条数上限（不含运行中的活跃 attempt）；缺省 48 */
+  attemptReplayCacheMaxEntries?: number;
+  /** 回放缓存总字节上限（估算保留正文与工具输出字节，不含运行中的活跃 attempt）；缺省 16 MiB */
+  attemptReplayCacheMaxBytes?: number;
   /** 探针/测试可以替换为假 CLI 的环境；正式入口沿用用户环境。 */
   env?: NodeJS.ProcessEnv;
 }
@@ -435,12 +442,73 @@ const SWITCH_DEFAULT_LABEL = '接着上面的对话继续';
 
 export interface LocalDiffFile { status: string; path: string; additions: number; deletions: number; binary?: boolean; }
 interface RoundSnapshot { key: string; offset: number; at: string; base?: string; tree?: string; head?: string; files: LocalDiffFile[]; totalFiles?: LocalDiffFile[]; error?: string }
-interface SnapshotLedger { version: number; initialTree: string; rounds: RoundSnapshot[] }
+interface SnapshotLedger { version: number; initialTree: string; latestTotalFiles?: LocalDiffFile[]; rounds: RoundSnapshot[] }
+type RelayRequestMetric = { engine: string; roundIndex?: number; turnId?: string; promptId?: number; reqIndex?: number; startMs?: number; endMs?: number; outputTokens?: number; durationMs: number; at?: number };
+interface RelayRequestMetricsIndex {
+  version: string;
+  ino: number;
+  byteOffset: number;
+  entries: RelayRequestMetric[];
+  claudeByRound: Map<number, SingleRequestMetric[]>;
+  codexByTurn: Map<string, SingleRequestMetric[]>;
+  codexTurnOrder: string[];
+  codexTurnSet: Set<string>;
+  agyByPrompt: Map<number, RelayRequestMetric[]>;
+}
+const EMPTY_RELAY_METRICS_INDEX: RelayRequestMetricsIndex = {
+  version: '',
+  ino: 0,
+  byteOffset: 0,
+  entries: [],
+  claudeByRound: new Map(),
+  codexByTurn: new Map(),
+  codexTurnOrder: [],
+  codexTurnSet: new Set(),
+  agyByPrompt: new Map(),
+};
+const MAX_SESSION_CHAIN_DEPTH = 10_000;
+const ATTEMPT_REPLAY_CACHE_DEFAULT_MAX_ENTRIES = 48;
+const ATTEMPT_REPLAY_CACHE_DEFAULT_MAX_BYTES = 16 * 1024 * 1024;
+
+function estimateSessionRoundBytes(rounds: readonly SessionRound[]): number {
+  let total = 0;
+  for (const round of rounds) {
+    total += 256;
+    if (round.conclusion) total += round.conclusion.length * 2;
+    for (const input of round.inputs) {
+      total += 64 + (input.text?.length ?? 0) * 2;
+    }
+    for (const step of round.steps) {
+      total += 128;
+      if (step.text) total += step.text.length * 2;
+      if (step.output) total += step.output.length * 2;
+    }
+  }
+  return total;
+}
+
+function estimateAttemptReplayCacheBytes(cache: AttemptReplayCache): number {
+  let total = 4096;
+  total += estimateSessionRoundBytes(cache.stableRounds);
+  total += estimateSessionRoundBytes(cache.tailRounds);
+  if (cache.pendingInputs) {
+    for (const input of cache.pendingInputs) total += 64 + (input.text?.length ?? 0) * 2;
+  }
+  if (cache.seenEntries) {
+    for (const entry of cache.seenEntries) {
+      total += 96 + (entry.text?.length ?? 0) * 2 + (entry.line?.length ?? 0) * 2;
+    }
+  }
+  return total;
+}
+
 interface AttemptReplayCache {
+  stageId: string;
   engine: AgentEngine;
   archiveVersion?: string;
   inode: string;
   size: number;
+  estimatedBytes: number;
   tailOffset: number;
   parsedOffset: number;
   stableRounds: SessionRound[];
@@ -528,6 +596,8 @@ interface LocalCockpitSession {
   pendingSwitch?: { requestId: string; agentId: string; fromAgentId?: string; note?: string; requestedAt: string; blocked?: string };
   collaboration?: SessionCollaborationState;
   approvals: ApprovalView[];
+  /** true 表示当前对象为侧栏轻量摘要（未加载轮次正文、工具输出与详细介入记录），点开会话后按需拉取完整详情 */
+  summaryOnly?: boolean;
 }
 
 export interface ProcessInventoryItem {
@@ -701,8 +771,9 @@ export class LocalStageExecutor implements StageExecutor {
     checkedAt: number;
     refreshing?: boolean;
   }>();
-  /** Parsed prefix plus the currently open round for append-only relay logs. */
+  /** Parsed prefix plus the currently open round for append-only relay logs (entry + byte bounded LRU). */
   private readonly attemptReplayCache = new Map<string, AttemptReplayCache>();
+  private attemptReplayCacheBytes = 0;
   /** Bounded tail cache for large agy transcript_full.jsonl files keyed by file path + version. */
   private readonly agyTranscriptTailCache = new Map<string, {
     version: string;
@@ -710,11 +781,8 @@ export class LocalStageExecutor implements StageExecutor {
     turnMetrics?: AgyTranscriptTurnMetrics[];
     contextUsage?: SessionContextUsage | null;
   }>();
-  /** File-version cache for per-request millisecond timing metrics recorded by agent-os-relay. */
-  private readonly relayRequestMetricsCache = new Map<string, {
-    version: string;
-    entries: Array<{ engine: string; roundIndex?: number; turnId?: string; promptId?: number; reqIndex?: number; startMs?: number; endMs?: number; outputTokens?: number; durationMs: number; at?: number }>;
-  }>();
+  /** Incremental byte-offset + indexed cache for per-request millisecond timing metrics recorded by agent-os-relay. */
+  private readonly relayRequestMetricsCache = new Map<string, RelayRequestMetricsIndex>();
   /** Settled/versioned cache for per-attempt maintenance system events (/compact, /clear) to avoid full multi-MB log rereads. */
   private readonly systemEventsCache = new Map<string, { sig: string; logVersion?: string; settled: boolean; events: SessionSystemEvent[] }>();
   /** File-version cache for historical terminal handoff transcripts. */
@@ -764,13 +832,19 @@ export class LocalStageExecutor implements StageExecutor {
     }
   }
 
-  /** 计算指定工作区两棵 tree 之间的文件改动摘要 */
+  /** 计算指定工作区两棵 tree 之间的文件改动摘要（失败返回空数组，供展示降级） */
   diffWorktreeTrees(worktree: string, fromRef: string, toTree: string): LocalDiffFile[] {
+    return this.diffWorktreeTreesStrict(worktree, fromRef, toTree) ?? [];
+  }
+
+  /** 严格版 tree diff：快照缺失或 git diff 异常时返回 undefined，避免把失败静默当作零改动 */
+  diffWorktreeTreesStrict(worktree: string, fromRef: string, toTree: string): LocalDiffFile[] | undefined {
     try {
-      if (!existsSync(worktree) || !fromRef || !toTree || fromRef === toTree) return [];
+      if (!existsSync(worktree) || !fromRef || !toTree) return undefined;
+      if (fromRef === toTree) return [];
       return snapshots.diffFiles(worktree, fromRef, toTree);
     } catch {
-      return [];
+      return undefined;
     }
   }
 
@@ -1769,7 +1843,8 @@ export class LocalStageExecutor implements StageExecutor {
         this.maybeReconcileCodexRollout(codexParser, codexRolloutPath, ended);
         const snap = this.replayCodexWithTrailing(codexParser, trailing, entries, acked);
         return {
-          engine, archiveVersion, inode: stat ? String(stat.ino) : '-', size,
+          stageId: stage.id,
+          engine, archiveVersion, inode: stat ? String(stat.ino) : '-', size, estimatedBytes: 0,
           tailOffset: codexParser.stableOffset, parsedOffset,
           stableRounds: [],
           tailRounds: snap.rounds,
@@ -1796,7 +1871,8 @@ export class LocalStageExecutor implements StageExecutor {
       parser.applyEntries?.(entries, acked);
       const tail = this.replayTailWithTrailing(parser, trailing, entries, acked);
       return {
-        engine, archiveVersion, inode: stat ? String(stat.ino) : '-', size,
+        stageId: stage.id,
+        engine, archiveVersion, inode: stat ? String(stat.ino) : '-', size, estimatedBytes: 0,
         tailOffset: parser.stableOffset, parsedOffset,
         stableRounds: [...syncRoundInputDelivery(parser.stableRounds, entries, acked)],
         tailRounds: tail.rounds,
@@ -1810,7 +1886,6 @@ export class LocalStageExecutor implements StageExecutor {
 
     if (!cache || (!appendOnly && !sameArchive)) {
       cache = buildFull();
-      this.attemptReplayCache.set(key, cache);
     } else if (appendOnly && engine === 'codex' && cache.codexParser) {
       let trailing = '';
       if (size > cache.size || cache.parsedOffset < size) {
@@ -1822,7 +1897,6 @@ export class LocalStageExecutor implements StageExecutor {
       }
       if (cache.codexParser.needsFullReparse(entries)) {
         cache = buildFull();
-        this.attemptReplayCache.set(key, cache);
       } else {
         this.maybeReconcileCodexRollout(cache.codexParser, codexRolloutPath, ended);
         const snap = this.replayCodexWithTrailing(cache.codexParser, trailing, entries, acked);
@@ -1851,7 +1925,6 @@ export class LocalStageExecutor implements StageExecutor {
       cache.parser.applyEntries?.(entries, acked);
       if (cache.parser.needsFullReparse(entries)) {
         cache = buildFull();
-        this.attemptReplayCache.set(key, cache);
       } else {
         const tail = this.replayTailWithTrailing(cache.parser, trailing, entries, acked);
         cache.stableRounds = [...syncRoundInputDelivery(cache.parser.stableRounds, entries, acked)];
@@ -1882,6 +1955,7 @@ export class LocalStageExecutor implements StageExecutor {
         cache.seenEntries = entries.map(entry => ({ ...entry }));
       }
     }
+    this.setAttemptReplayCache(key, cache);
     const rounds = [...cache.stableRounds, ...cache.tailRounds];
     const used = new Set(rounds.flatMap(round => round.inputs.map(input => input.seq)));
     const pendingInputs = engine === 'codex' && cache.pendingInputs !== undefined
@@ -1899,6 +1973,71 @@ export class LocalStageExecutor implements StageExecutor {
       ...(cache.goalCleared ? { goalCleared: true } : {}),
       ...(hasOpenWakeup ? { hasOpenWakeup: true } : {}),
     };
+  }
+
+  private isControlDirActive(controlDir: string): boolean {
+    for (const run of this.activeRuns.values()) {
+      if (run.dir === controlDir) return true;
+    }
+    return false;
+  }
+
+  private isReplayCachePinned(controlDir: string, cache: AttemptReplayCache): boolean {
+    if (this.isControlDirActive(controlDir)) return true;
+    if (cache.codexParser && cache.codexParser.openProcessIds().some(pid => processAlive(pid))) return true;
+    return false;
+  }
+
+  private deleteAttemptReplayCacheKey(key: string): void {
+    const existing = this.attemptReplayCache.get(key);
+    if (!existing) return;
+    this.attemptReplayCacheBytes = Math.max(0, this.attemptReplayCacheBytes - existing.estimatedBytes);
+    this.attemptReplayCache.delete(key);
+  }
+
+  private setAttemptReplayCache(key: string, cache: AttemptReplayCache): void {
+    this.deleteAttemptReplayCacheKey(key);
+    cache.estimatedBytes = estimateAttemptReplayCacheBytes(cache);
+    const maxEntries = this.options.attemptReplayCacheMaxEntries ?? ATTEMPT_REPLAY_CACHE_DEFAULT_MAX_ENTRIES;
+    const maxBytes = this.options.attemptReplayCacheMaxBytes ?? ATTEMPT_REPLAY_CACHE_DEFAULT_MAX_BYTES;
+    if (cache.estimatedBytes > maxBytes && !this.isReplayCachePinned(key, cache)) {
+      this.evictAttemptReplayCache();
+      return;
+    }
+    this.attemptReplayCache.set(key, cache);
+    this.attemptReplayCacheBytes += cache.estimatedBytes;
+    this.evictAttemptReplayCache(key);
+  }
+
+  private evictAttemptReplayCache(keepKey?: string): void {
+    const maxEntries = this.options.attemptReplayCacheMaxEntries ?? ATTEMPT_REPLAY_CACHE_DEFAULT_MAX_ENTRIES;
+    const maxBytes = this.options.attemptReplayCacheMaxBytes ?? ATTEMPT_REPLAY_CACHE_DEFAULT_MAX_BYTES;
+    while (this.attemptReplayCache.size > maxEntries || this.attemptReplayCacheBytes > maxBytes) {
+      let evicted = false;
+      for (const [candidateKey, candidate] of this.attemptReplayCache) {
+        if (candidateKey === keepKey) continue;
+        if (this.isReplayCachePinned(candidateKey, candidate)) continue;
+        this.deleteAttemptReplayCacheKey(candidateKey);
+        evicted = true;
+        break;
+      }
+      if (!evicted) break;
+    }
+  }
+
+  private evictAttemptReplayCacheForStage(stageId: string): void {
+    const attemptDirPrefix = join(this.options.dataDir, 'control', `${stageId}-a`);
+    for (const [key, entry] of [...this.attemptReplayCache.entries()]) {
+      if (entry.stageId === stageId || key.startsWith(attemptDirPrefix) || key.startsWith(`${stageId}:`)) {
+        if (this.isReplayCachePinned(key, entry)) continue;
+        this.deleteAttemptReplayCacheKey(key);
+      }
+    }
+  }
+
+  /** 供诊断与回归测试查询回放缓存当前驻留条数与估算字节数 */
+  getAttemptReplayCacheStats(): { entries: number; bytes: number } {
+    return { entries: this.attemptReplayCache.size, bytes: this.attemptReplayCacheBytes };
   }
   private processState(pid: number | undefined, identity: string | undefined, options: { allowCached?: boolean } = {}): ProcessState {
     if (!pid || !processAlive(pid)) {
@@ -2396,6 +2535,7 @@ export class LocalStageExecutor implements StageExecutor {
           ...(pendingWakeup.commandName && pendingWakeup.isMaintenanceCommand ? { commandName: pendingWakeup.commandName } : {}),
           actor: pendingWakeup.actor,
           text: pendingWakeup.label,
+          ...(pendingWakeup.deliveryKey ? { deliveryKey: pendingWakeup.deliveryKey } : {}),
           ...wakeShown,
         });
       }
@@ -2907,25 +3047,29 @@ export class LocalStageExecutor implements StageExecutor {
       this.pendingRetireKeys.add(runKey);
       wake();
     };
+    const FOLLOW_LOG_CHUNK_BYTES = 256 * 1024;
     const readOutput = async () => {
-      const size = statSync(logPath).size;
-      if (size === offset) return;
-      const fd = openSync(logPath, 'r');
-      try {
-        const bytes = Buffer.alloc(size - offset);
-        const read = readSync(fd, bytes, 0, bytes.length, offset);
-        offset += read; buffer += decoder.write(bytes.subarray(0, read));
-      } finally { closeSync(fd); }
-      execution.onActivity?.();
-      if (initialReplayDone) lastActivityAt = Date.now();
-      let newline;
+      const totalSize = statSync(logPath).size;
+      if (totalSize <= offset) return;
       let linesProcessed = 0;
       let turnSettledInBatch = false;
-      while ((newline = buffer.indexOf('\n')) >= 0) {
-        const line = buffer.slice(0, newline); buffer = buffer.slice(newline + 1);
-        processedOffset += Buffer.byteLength(`${line}\n`);
-        linesProcessed++;
-        const request = record.engine === 'agy' ? agyPermissionRequest(line) : record.engine === 'codex' ? codexServerRequest(line, codexDriver?.fileChanges) : claudeApprovalRequest(line);
+      const fd = openSync(logPath, 'r');
+      const chunkBuf = Buffer.allocUnsafe(Math.min(FOLLOW_LOG_CHUNK_BYTES, totalSize - offset));
+      try {
+        while (offset < totalSize) {
+          const toRead = Math.min(chunkBuf.length, totalSize - offset);
+          const read = readSync(fd, chunkBuf, 0, toRead, offset);
+          if (read <= 0) break;
+          offset += read;
+          buffer += decoder.write(chunkBuf.subarray(0, read));
+          execution.onActivity?.();
+          if (initialReplayDone) lastActivityAt = Date.now();
+          let newline;
+          while ((newline = buffer.indexOf('\n')) >= 0) {
+            const line = buffer.slice(0, newline); buffer = buffer.slice(newline + 1);
+            processedOffset += Buffer.byteLength(`${line}\n`);
+            linesProcessed++;
+            const request = record.engine === 'agy' ? agyPermissionRequest(line) : record.engine === 'codex' ? codexServerRequest(line, codexDriver?.fileChanges) : claudeApprovalRequest(line);
         if (request) {
           const unsupportedCodex = record.engine === 'codex' && 'unsupported' in request && request.unsupported;
           // 向人提问不是权限问题：全量放开也要等人作答
@@ -3274,6 +3418,11 @@ export class LocalStageExecutor implements StageExecutor {
           }
         }
       }
+          if (offset < totalSize) {
+            await new Promise<void>(resolve => setImmediate(resolve));
+          }
+        }
+      } finally { closeSync(fd); }
       this.notifySessionChange(stage.id);
       if (turnSettledInBatch) {
         void this.enforceHotProcessLru().catch(() => {});
@@ -3298,6 +3447,9 @@ export class LocalStageExecutor implements StageExecutor {
       }
     };
     try {
+      let lastInboxDirSig = '';
+      let lastAckFileSig = '';
+      let lastInboxFallbackAt = 0;
       for (;;) {
         if (signal.aborted) {
           if (!isShutdown(signal)) {
@@ -3309,21 +3461,35 @@ export class LocalStageExecutor implements StageExecutor {
         await readOutput();
         if (!initialReplayDone) {
           initialReplayDone = true;
+          lastInboxDirSig = inbox.inboxDirSig();
+          lastAckFileSig = inbox.ackFileSig();
+          lastInboxFallbackAt = Date.now();
           lastInboxCount = inbox.countEntries();
           lastAcked = inbox.acked();
         } else {
-          const curInboxCount = inbox.countEntries();
-          const curAcked = inbox.acked();
+          const nowMs = Date.now();
+          const curInboxDirSig = inbox.inboxDirSig();
+          const curAckFileSig = inbox.ackFileSig();
+          const fallbackDue = nowMs - lastInboxFallbackAt >= 1_000;
           let inboxChanged = false;
-          if (curInboxCount !== lastInboxCount) {
-            lastInboxCount = curInboxCount;
-            lastActivityAt = Date.now();
-            inboxChanged = true;
+          if (curInboxDirSig !== lastInboxDirSig || fallbackDue) {
+            lastInboxDirSig = curInboxDirSig;
+            const curInboxCount = inbox.countEntries();
+            if (curInboxCount !== lastInboxCount) {
+              lastInboxCount = curInboxCount;
+              lastActivityAt = nowMs;
+              inboxChanged = true;
+            }
           }
-          if (curAcked !== lastAcked) {
-            lastAcked = curAcked;
-            inboxChanged = true;
+          if (curAckFileSig !== lastAckFileSig || fallbackDue) {
+            lastAckFileSig = curAckFileSig;
+            const curAcked = inbox.acked();
+            if (curAcked !== lastAcked) {
+              lastAcked = curAcked;
+              inboxChanged = true;
+            }
           }
+          if (fallbackDue) lastInboxFallbackAt = nowMs;
           if (inboxChanged) this.notifySessionChange(stage.id);
         }
         // Claude / agy 待落定的温柔解除动作：等当前轮完全落定后自动送出 /goal clear 或 agy 取消标记指令
@@ -3540,12 +3706,146 @@ export class LocalStageExecutor implements StageExecutor {
         await waitTick(this.sessionListeners.has(stage.id) ? 50 : 100);
       }
     } finally {
+      this.delegationHooks?.detachParentSession?.(stage.id, stage.attempts);
       this.notifySessionChange(stage.id);
       signal.removeEventListener('abort', wake);
       this.activeRuns.delete(runKey);
       this.pendingRetireKeys.delete(runKey);
       resolveParked();
     }
+  }
+
+  /**
+   * 侧栏轻量摘要视图：不回放日志、不读工具输出、不触发 git status，仅读取缓存命中或 local.json 元数据。
+   * 供驾驶舱首页未选中会话、已归档分页列表及项目计数使用，避免首页成本随历史会话总量线性增长。
+   */
+  sessionSidebarSummary(
+    stage: StageTask,
+    initialPermissionMode: CockpitPermissionMode = 'auto',
+    initialModel = 'default',
+    initialEffort = 'default',
+    workspaceMeta?: { mode?: SessionWorkspaceMode; baseRef?: string; pinned?: boolean; projectWorkspaceDir?: string; projectBaseRef?: string },
+  ): LocalCockpitSession {
+    const normalizedInitialModel = normalizeRequestedModel(initialModel);
+    const normalizedInitialEffort = normalizeRequestedEffort(initialEffort);
+    if (!stage.attempts) {
+      const mode: SessionWorkspaceMode = workspaceMeta?.mode ?? 'worktree';
+      return {
+        stageId: stage.id,
+        attempt: 0,
+        state: 'running',
+        rounds: [],
+        pendingInputs: [],
+        workspace: {
+          mode,
+          isGitRepo: true,
+          ...(mode === 'worktree' ? { state: 'mounted' as const } : {}),
+          ...(workspaceMeta?.baseRef ? { baseRef: workspaceMeta.baseRef } : {}),
+          ...(workspaceMeta?.pinned ? { pinned: true } : {}),
+        },
+        permissionMode: coerceStoredPermissionMode(initialPermissionMode),
+        model: { requested: normalizedInitialModel, switchable: false },
+        effort: { requested: normalizedInitialEffort, switchable: false },
+        canAccept: false,
+        approvals: [],
+        handoffReady: { available: false, reason: '尚无可转交的完成轮次' },
+        summaryOnly: true,
+      };
+    }
+
+    // 命中已有热缓存时直接投影为轻量摘要（剥离 rounds 正文，零日志重放）
+    const cached = this.sessionCache.get(stage.id);
+    if (cached && cached.value.attempt === stage.attempts) {
+      return {
+        ...cached.value,
+        rounds: [],
+        systemEvents: undefined,
+        summaryOnly: true,
+      };
+    }
+
+    const record = this.record(stage);
+    const handedOff = Boolean(record?.handedOffAt);
+    const parked = this.isParkedRecord(stage, record);
+    const waking = stage.status === 'ready' && (Boolean(stage.resumeRequest) || stage.attempts > 0);
+    const dir = record?.controlDir ?? this.dir(stage);
+    let approvals: ApprovalView[] = [];
+    if (stage.status === 'claimed' && !record?.acceptedAt && !handedOff && existsSync(join(dir, 'approvals'))) {
+      try {
+        approvals = this.approvals(new AttemptInbox(dir));
+      } catch { approvals = []; }
+    }
+    const hasPendingApproval = approvals.some(a => a.status === 'pending');
+    const isGitRepo = record?.isGitRepo !== false;
+    const effectiveMode: SessionWorkspaceMode = record?.workspaceMode ?? workspaceMeta?.mode ?? 'worktree';
+    const worktreeState: WorktreeLifecycleState | undefined = effectiveMode === 'worktree'
+      ? (record?.worktreeState ?? (record?.worktree && !existsSync(record.worktree) ? 'unloaded' : 'mounted'))
+      : undefined;
+    const workspace: LocalSessionWorkspace = {
+      mode: effectiveMode,
+      isGitRepo,
+      ...(worktreeState ? { state: worktreeState } : {}),
+      ...(record?.branch ? { branch: record.branch } : {}),
+      ...(record?.userBranch ? { userBranch: record.userBranch } : {}),
+      ...(workspaceMeta?.baseRef ? { baseRef: workspaceMeta.baseRef } : {}),
+      ...(workspaceMeta?.pinned ? { pinned: true } : {}),
+      ...(worktreeState === 'unloaded' && record?.unloadedAt ? { unloadedAt: record.unloadedAt } : {}),
+      ...(worktreeState === 'unloaded' && record?.unloadReason ? { unloadReason: record.unloadReason } : {}),
+      ...(record?.archiveRef ? { hasArchivedSnapshot: true } : {}),
+      ...(record?.archiveDirty !== undefined ? { archiveDirty: record.archiveDirty } : {}),
+      ...(record?.archiveUnmergedCommits !== undefined ? { archiveUnmergedCommits: record.archiveUnmergedCommits } : {}),
+      ...(record?.appliedAt ? { appliedAt: record.appliedAt } : {}),
+      ...(record?.appliedToHead ? { appliedToHead: record.appliedToHead } : {}),
+      ...(record?.hookError ? { hookError: record.hookError } : {}),
+    };
+    const state: SessionState = stage.status === 'completed' || record?.acceptedAt
+      ? 'accepted'
+      : handedOff
+        ? 'elsewhere'
+        : waking
+          ? 'running'
+          : parked
+            ? 'waiting'
+            : stage.status === 'needs_attention' || stage.status === 'failed'
+              ? 'interrupted'
+              : hasPendingApproval
+                ? 'question'
+                : record?.lastTurnEndedAt && !this.isControlDirActive(dir)
+                  ? 'waiting'
+                  : 'running';
+    const goal = record && !record.goalCleared && record.goal ? cloneSessionGoalState(record.goal) : undefined;
+    return {
+      stageId: stage.id,
+      attempt: stage.attempts,
+      state,
+      rounds: [],
+      pendingInputs: [],
+      ...(goal ? { goal } : {}),
+      ...(record?.sessionId ? { sessionId: record.sessionId } : {}),
+      ...(record?.worktree ? { worktree: record.worktree } : {}),
+      ...(record?.branch ? { branch: record.branch } : {}),
+      workspace,
+      ...(record?.resumedFrom !== undefined ? { resumedFrom: record.resumedFrom } : {}),
+      ...(record?.handedOffAt ? { handoff: { at: record.handedOffAt, mode: record.handoffMode ?? 'now', command: record.handoffCommand ?? '' } } : {}),
+      permissionMode: coerceStoredPermissionMode(record?.permissionMode ?? initialPermissionMode),
+      model: {
+        requested: normalizeRequestedModel(record?.requestedModel ?? normalizedInitialModel),
+        ...(record?.runtimeModel ? { value: record.runtimeModel } : {}),
+        switchable: false,
+      },
+      effort: {
+        requested: normalizeRequestedEffort(record?.requestedEffort ?? normalizedInitialEffort),
+        ...(record?.runtimeEffort ? { value: record.runtimeEffort } : {}),
+        switchable: false,
+      },
+      ...(record?.lastTurnEndedAt ? { waitingSince: record.lastTurnEndedAt } : {}),
+      ...(parked && record?.parkedAt ? { hibernated: { at: record.parkedAt, reason: record.parkedReason ?? 'idle', ...(record.parkedMessage ? { message: record.parkedMessage } : {}) } } : {}),
+      ...(record?.retireAfterTurn ? { retireAfterTurn: true, ...(record.retireReason ? { retireReason: record.retireReason } : {}) } : {}),
+      canAccept: false,
+      approvals,
+      handoffReady: { available: false, reason: '打开会话后加载完整快照状态' },
+      summaryOnly: true,
+    };
   }
 
   session(
@@ -3806,49 +4106,117 @@ export class LocalStageExecutor implements StageExecutor {
     return entry.contextUsage ?? undefined;
   }
 
-  private readRelayRequestMetrics(dir: string): Array<{ engine: string; roundIndex?: number; turnId?: string; promptId?: number; reqIndex?: number; startMs?: number; endMs?: number; outputTokens?: number; durationMs: number; at?: number }> {
+  private readRelayRequestMetrics(dir: string): RelayRequestMetricsIndex {
     const filePath = join(dir, 'receipts', 'request-metrics.jsonl');
-    const version = fileVersion(filePath);
-    if (!version) return [];
+    let info: ReturnType<typeof statSync>;
+    try {
+      info = statSync(filePath);
+    } catch {
+      return EMPTY_RELAY_METRICS_INDEX;
+    }
+    const version = `${info.size}:${info.mtimeMs}`;
     const cached = this.relayRequestMetricsCache.get(filePath);
-    if (cached?.version === version) {
+    if (cached?.version === version && cached.ino === info.ino) {
       this.relayRequestMetricsCache.delete(filePath);
       this.relayRequestMetricsCache.set(filePath, cached);
-      return cached.entries;
+      return cached;
     }
-    const entries: Array<{ engine: string; roundIndex?: number; turnId?: string; promptId?: number; reqIndex?: number; startMs?: number; endMs?: number; outputTokens?: number; durationMs: number; at?: number }> = [];
-    try {
-      const raw = readFileSync(filePath, 'utf8');
-      for (const line of raw.split('\n')) {
-        if (!line.startsWith('{')) continue;
-        try {
-          const parsed = JSON.parse(line) as Record<string, unknown>;
-          const durationMs = Number(parsed.durationMs);
-          if (!Number.isFinite(durationMs) || durationMs <= 0) continue;
-          const outputTokens = typeof parsed.outputTokens === 'number' && Number.isFinite(parsed.outputTokens) && parsed.outputTokens > 0
-            ? Math.round(parsed.outputTokens)
-            : undefined;
-          entries.push({
-            engine: String(parsed.engine ?? ''),
-            ...(typeof parsed.roundIndex === 'number' ? { roundIndex: parsed.roundIndex } : {}),
-            ...(typeof parsed.turnId === 'string' && parsed.turnId ? { turnId: parsed.turnId } : {}),
-            ...(typeof parsed.promptId === 'number' ? { promptId: parsed.promptId } : {}),
-            ...(typeof parsed.reqIndex === 'number' ? { reqIndex: parsed.reqIndex } : {}),
-            ...(typeof parsed.startMs === 'number' ? { startMs: parsed.startMs } : {}),
-            ...(typeof parsed.endMs === 'number' ? { endMs: parsed.endMs } : {}),
-            ...(outputTokens !== undefined ? { outputTokens } : {}),
-            durationMs,
-            ...(typeof parsed.at === 'number' ? { at: parsed.at } : {}),
-          });
-        } catch { /* ignore malformed line */ }
+    const appendEntry = (index: RelayRequestMetricsIndex, parsed: Record<string, unknown>) => {
+      const durationMs = Number(parsed.durationMs);
+      if (!Number.isFinite(durationMs) || durationMs <= 0) return;
+      const outputTokens = typeof parsed.outputTokens === 'number' && Number.isFinite(parsed.outputTokens) && parsed.outputTokens > 0
+        ? Math.round(parsed.outputTokens)
+        : undefined;
+      const entry: RelayRequestMetric = {
+        engine: String(parsed.engine ?? ''),
+        ...(typeof parsed.roundIndex === 'number' ? { roundIndex: parsed.roundIndex } : {}),
+        ...(typeof parsed.turnId === 'string' && parsed.turnId ? { turnId: parsed.turnId } : {}),
+        ...(typeof parsed.promptId === 'number' ? { promptId: parsed.promptId } : {}),
+        ...(typeof parsed.reqIndex === 'number' ? { reqIndex: parsed.reqIndex } : {}),
+        ...(typeof parsed.startMs === 'number' ? { startMs: parsed.startMs } : {}),
+        ...(typeof parsed.endMs === 'number' ? { endMs: parsed.endMs } : {}),
+        ...(outputTokens !== undefined ? { outputTokens } : {}),
+        durationMs,
+        ...(typeof parsed.at === 'number' ? { at: parsed.at } : {}),
+      };
+      index.entries.push(entry);
+      if (entry.engine === 'claude-code' && entry.roundIndex !== undefined && entry.outputTokens !== undefined) {
+        let list = index.claudeByRound.get(entry.roundIndex);
+        if (!list) { list = []; index.claudeByRound.set(entry.roundIndex, list); }
+        list.push({ outputTokens: entry.outputTokens, durationMs: entry.durationMs });
+      } else if (entry.engine === 'codex' && entry.turnId) {
+        if (!index.codexTurnSet.has(entry.turnId)) {
+          index.codexTurnSet.add(entry.turnId);
+          index.codexTurnOrder.push(entry.turnId);
+        }
+        if (entry.outputTokens !== undefined) {
+          let list = index.codexByTurn.get(entry.turnId);
+          if (!list) { list = []; index.codexByTurn.set(entry.turnId, list); }
+          list.push({ outputTokens: entry.outputTokens, durationMs: entry.durationMs });
+        }
+      } else if (entry.engine === 'agy' && entry.promptId !== undefined) {
+        let list = index.agyByPrompt.get(entry.promptId);
+        if (!list) { list = []; index.agyByPrompt.set(entry.promptId, list); }
+        list.push(entry);
       }
-    } catch { /* ignore read error */ }
+    };
+    const incremental = Boolean(cached && cached.ino === info.ino && info.size >= cached.byteOffset);
+    const index: RelayRequestMetricsIndex = incremental
+      ? cached!
+      : {
+          version,
+          ino: info.ino,
+          byteOffset: 0,
+          entries: [],
+          claudeByRound: new Map(),
+          codexByTurn: new Map(),
+          codexTurnOrder: [],
+          codexTurnSet: new Set(),
+          agyByPrompt: new Map(),
+        };
+    const deltaBytes = info.size - index.byteOffset;
+    if (deltaBytes > 0) {
+      let fd: number | undefined;
+      try {
+        fd = openSync(filePath, 'r');
+        const buf = Buffer.allocUnsafe(deltaBytes);
+        const bytesRead = readSync(fd, buf, 0, deltaBytes, index.byteOffset);
+        const slice = buf.subarray(0, bytesRead);
+        const lastNewline = slice.lastIndexOf(0x0a);
+        const completeEnd = lastNewline >= 0 ? lastNewline + 1 : 0;
+        if (completeEnd > 0) {
+          const text = slice.subarray(0, completeEnd).toString('utf8');
+          for (const line of text.split('\n')) {
+            if (!line.startsWith('{')) continue;
+            try {
+              appendEntry(index, JSON.parse(line) as Record<string, unknown>);
+            } catch { /* ignore malformed line */ }
+          }
+          index.byteOffset += completeEnd;
+        }
+        if (completeEnd < bytesRead) {
+          const tail = slice.subarray(completeEnd).toString('utf8').trim();
+          if (tail.startsWith('{')) {
+            try {
+              appendEntry(index, JSON.parse(tail) as Record<string, unknown>);
+              index.byteOffset += bytesRead - completeEnd;
+            } catch { /* partial line mid-write; leave byteOffset at last newline for next read */ }
+          } else if (!tail) {
+            index.byteOffset += bytesRead - completeEnd;
+          }
+        }
+      } catch { /* ignore read error */ } finally {
+        if (fd !== undefined) { try { closeSync(fd); } catch { /* ignore */ } }
+      }
+    }
+    index.version = version;
+    index.ino = info.ino;
     this.relayRequestMetricsCache.delete(filePath);
-    this.relayRequestMetricsCache.set(filePath, { version, entries });
+    this.relayRequestMetricsCache.set(filePath, index);
     if (this.relayRequestMetricsCache.size > 80) {
       this.relayRequestMetricsCache.delete(this.relayRequestMetricsCache.keys().next().value!);
     }
-    return entries;
+    return index;
   }
 
   private cachedSystemEvents(
@@ -3950,9 +4318,19 @@ export class LocalStageExecutor implements StageExecutor {
     let latestReplayGoalCleared = false;
     let currentRolloutPath: string | undefined;
     let latestAttemptEntries: InboxEntry[] | undefined;
+    const latestEngine = record?.engine;
+    let prevChainEngine: string | undefined;
     for (const item of chain) {
-      if (item.record.goalCleared) goalState = undefined;
-      else if (item.record.goal) goalState = cloneSessionGoalState(item.record.goal);
+      const sameEngineAsLatest = item.record.engine === latestEngine;
+      if (prevChainEngine !== undefined && prevChainEngine !== item.record.engine) {
+        // 切引擎后绝不把旧引擎的进行中/已暂停目标继承到新引擎
+        goalState = undefined;
+      }
+      prevChainEngine = item.record.engine;
+      if (sameEngineAsLatest) {
+        if (item.record.goalCleared) goalState = undefined;
+        else if (item.record.goal) goalState = cloneSessionGoalState(item.record.goal);
+      }
       const attemptInbox = new AttemptInbox(item.dir);
       const attemptAcked = attemptInbox.acked();
       const attemptOffsets = attemptInbox.promptOffsets();
@@ -3969,16 +4347,18 @@ export class LocalStageExecutor implements StageExecutor {
       const attemptEnded = item.attempt < stage.attempts || isParkedCurrent || stage.status === 'needs_attention' || stage.status === 'failed' || stage.status === 'completed';
       const replay = this.replayAttempt(item, stage, attemptEntries, attemptAcked, rolloutPath, attemptEnded);
       contextUsage = mergeSessionContextUsage(contextUsage, replay.contextUsage);
-      if (replay.goalCleared) {
-        goalState = undefined;
-        if (item === latestChainItem) latestReplayGoalCleared = true;
-      } else if (replay.goal) {
-        const prevReminded = goalState && goalState.objective === replay.goal.objective ? goalState.longRunRemindedAt : undefined;
-        const prevUsageLimited = item.record.goal?.status === 'usageLimited' && item.record.goal.objective === replay.goal.objective && replay.goal.status === 'active'
-          ? item.record.goal : undefined;
-        goalState = cloneSessionGoalState(prevUsageLimited ?? replay.goal);
-        if (goalState && prevReminded && !goalState.longRunRemindedAt) goalState.longRunRemindedAt = prevReminded;
-        if (item === latestChainItem) latestReplayGoalCleared = false;
+      if (sameEngineAsLatest) {
+        if (replay.goalCleared) {
+          goalState = undefined;
+          if (item === latestChainItem) latestReplayGoalCleared = true;
+        } else if (replay.goal) {
+          const prevReminded = goalState && goalState.objective === replay.goal.objective ? goalState.longRunRemindedAt : undefined;
+          const prevUsageLimited = item.record.goal?.status === 'usageLimited' && item.record.goal.objective === replay.goal.objective && replay.goal.status === 'active'
+            ? item.record.goal : undefined;
+          goalState = cloneSessionGoalState(prevUsageLimited ?? replay.goal);
+          if (goalState && prevReminded && !goalState.longRunRemindedAt) goalState.longRunRemindedAt = prevReminded;
+          if (item === latestChainItem) latestReplayGoalCleared = false;
+        }
       }
       const roundBase = orderedRounds.length;
       const saved = this.ledger(item.dir)?.rounds;
@@ -3995,12 +4375,7 @@ export class LocalStageExecutor implements StageExecutor {
       const itemAgyTranscript = agyTranscriptData.text;
       const agyTurnMetrics: AgyTranscriptTurnMetrics[] = agyTranscriptData.turnMetrics;
       const relayMetrics = this.readRelayRequestMetrics(item.dir);
-      const codexRelayTurnOrder: string[] = [];
-      if (item.record.engine === 'codex' && relayMetrics.length) {
-        for (const m of relayMetrics) {
-          if (m.turnId && !codexRelayTurnOrder.includes(m.turnId)) codexRelayTurnOrder.push(m.turnId);
-        }
-      }
+      const codexRelayTurnOrder = relayMetrics.codexTurnOrder;
       let agyMetricsCursor = 0;
       const matchAgyTurnMetrics = (roundStartMs: number, nextRoundStartMs: number): AgyTranscriptTurnMetrics | undefined => {
         if (!agyTurnMetrics.length || !Number.isFinite(roundStartMs)) return undefined;
@@ -4067,22 +4442,18 @@ export class LocalStageExecutor implements StageExecutor {
         let agyOutDurationMs = round.outputDurationMs;
         let lastReqOut = round.lastRequestOutputTokens;
         let lastReqMs = round.lastRequestDurationMs;
-        if (item.record.engine === 'claude-code' && relayMetrics.length) {
-          const roundReqSamples: SingleRequestMetric[] = relayMetrics
-            .filter(m => m.engine === 'claude-code' && m.roundIndex === roundIdx + 1 && m.outputTokens !== undefined)
-            .map(m => ({ outputTokens: m.outputTokens!, durationMs: m.durationMs }));
+        if (item.record.engine === 'claude-code' && relayMetrics.claudeByRound.size) {
+          const roundReqSamples = relayMetrics.claudeByRound.get(roundIdx + 1) ?? [];
           const bestReq = selectSingleRequestMetric(roundReqSamples);
           if (bestReq) {
             lastReqOut = bestReq.outputTokens;
             lastReqMs = bestReq.durationMs;
           }
-        } else if (item.record.engine === 'codex' && relayMetrics.length) {
+        } else if (item.record.engine === 'codex' && relayMetrics.codexByTurn.size) {
           const snapKey = replay.snapshotKeys?.[roundIdx];
           const turnId = snapKey?.startsWith('codex:') ? snapKey.slice('codex:'.length) : codexRelayTurnOrder[roundIdx];
           if (turnId) {
-            const roundReqSamples: SingleRequestMetric[] = relayMetrics
-              .filter(m => m.engine === 'codex' && m.turnId === turnId && m.outputTokens !== undefined)
-              .map(m => ({ outputTokens: m.outputTokens!, durationMs: m.durationMs }));
+            const roundReqSamples = relayMetrics.codexByTurn.get(turnId) ?? [];
             const bestReq = selectSingleRequestMetric(roundReqSamples);
             if (bestReq) {
               lastReqOut = bestReq.outputTokens;
@@ -4092,7 +4463,7 @@ export class LocalStageExecutor implements StageExecutor {
         } else if (item.record.engine === 'agy') {
           const promptSeq = round.inputs[0]?.seq;
           const agyRelayReqs = promptSeq !== undefined
-            ? relayMetrics.filter(m => m.engine === 'agy' && m.promptId === promptSeq)
+            ? (relayMetrics.agyByPrompt.get(promptSeq) ?? [])
             : [];
           const matchedMetrics = agyTurnMetrics.length && Number.isFinite(roundStartMs)
             ? matchAgyTurnMetrics(roundStartMs, replay.rounds[roundIdx + 1]?.inputs[0]?.at ? Date.parse(replay.rounds[roundIdx + 1].inputs[0].at) : Number.POSITIVE_INFINITY)
@@ -4344,7 +4715,8 @@ export class LocalStageExecutor implements StageExecutor {
         })
       : undefined;
     const isGitRepo = record?.isGitRepo !== false;
-    const totalFiles = isGitRepo && record ? this.ledger(record.controlDir)?.rounds.at(-1)?.totalFiles : undefined;
+    const latestLedger = isGitRepo && record ? this.ledger(record.controlDir) : undefined;
+    const totalFiles = latestLedger?.rounds.at(-1)?.totalFiles ?? latestLedger?.latestTotalFiles;
     const effectiveMode: SessionWorkspaceMode = record?.workspaceMode ?? workspaceMeta?.mode ?? 'worktree';
     const worktreeState: WorktreeLifecycleState | undefined = effectiveMode === 'worktree'
       ? (record?.worktreeState ?? (record?.worktree && !existsSync(record.worktree) ? 'unloaded' : 'mounted'))
@@ -4560,7 +4932,7 @@ export class LocalStageExecutor implements StageExecutor {
     const chain: Array<{ attempt: number; dir: string; record: LocalRecord }> = [];
     const seen = new Set<number>();
     let attempt = this.effectiveAttempt(stage)?.attempt ?? stage.attempts;
-    while (attempt > 0 && !seen.has(attempt) && chain.length < 100) {
+    while (attempt > 0 && !seen.has(attempt) && chain.length < MAX_SESSION_CHAIN_DEPTH) {
       seen.add(attempt);
       const dir = join(this.options.dataDir, 'control', `${stage.id}-a${attempt}`);
       const record = readJson<LocalRecord>(join(dir, 'local.json'));
@@ -5756,6 +6128,7 @@ export class LocalStageExecutor implements StageExecutor {
     this.sessionCache.delete(stage.id);
     this.resumeViewCache.delete(stage.id);
     this.changeStatusCache.delete(stage.id);
+    this.evictAttemptReplayCacheForStage(stage.id);
   }
 
   private writePendingWakeupAtomic(stage: StageTask, payload: PendingWakeupPayload, controlDir?: string): void {
@@ -5763,7 +6136,13 @@ export class LocalStageExecutor implements StageExecutor {
     try {
       writeFileSync(file, JSON.stringify(payload), { flag: 'wx', mode: 0o600 });
     } catch (error) {
-      if ((error as NodeJS.ErrnoException).code === 'EEXIST') throw new Error('会话正在唤醒中，请稍候');
+      if ((error as NodeJS.ErrnoException).code === 'EEXIST') {
+        if (payload.deliveryKey) {
+          const existing = readJson<PendingWakeupPayload>(file);
+          if (existing?.deliveryKey === payload.deliveryKey) return;
+        }
+        throw new Error('会话正在唤醒中，请稍候');
+      }
       throw error;
     }
     this.sessionCache.delete(stage.id);
@@ -5771,8 +6150,25 @@ export class LocalStageExecutor implements StageExecutor {
     this.changeStatusCache.delete(stage.id);
   }
 
+  /** 检查给定幂等投递键是否已写入该阶段当前/最近一次尝试的 inbox 或待唤醒文件中 */
+  hasDeliveryKey(stage: StageTask, deliveryKey: string): boolean {
+    if (!deliveryKey || stage.attempts < 1) return false;
+    const dirs = new Set<string>([this.dir(stage)]);
+    const effective = this.effectiveAttempt(stage);
+    if (effective?.dir) dirs.add(effective.dir);
+    for (const dir of dirs) {
+      const pending = readJson<PendingWakeupPayload>(join(dir, 'pending-wakeup.json'));
+      if (pending?.deliveryKey === deliveryKey) return true;
+      try {
+        if (existsSync(join(dir, 'inbox')) && new AttemptInbox(dir).findByDeliveryKey(deliveryKey)) return true;
+      } catch { /* ignore unreadable inbox dir */ }
+    }
+    return false;
+  }
+
   /** 为已休眠或可续接的未归档会话排队唤醒消息；使用 wx 原子建文件防止并发重复唤醒 */
-  queueWakeupInput(stage: StageTask, text: string, actor: string, attachments: AttachmentMeta[] = [], skills: SkillRef[] = []): void {
+  queueWakeupInput(stage: StageTask, text: string, actor: string, attachments: AttachmentMeta[] = [], skills: SkillRef[] = [], deliveryKey?: string): void {
+    if (deliveryKey && this.hasDeliveryKey(stage, deliveryKey)) return;
     const effective = this.effectiveAttempt(stage);
     const record = effective?.record;
     const resumableState = stage.status === 'needs_attention' || stage.status === 'failed';
@@ -5798,6 +6194,7 @@ export class LocalStageExecutor implements StageExecutor {
       ...(delivered.length ? { attachments: delivered, publicAttachments: delivered.map(publicAttachment) } : {}),
       ...(publicSkills.length ? { skills: publicSkills } : {}),
       ...(codexSkills.length ? { codexSkills } : {}),
+      ...(deliveryKey ? { deliveryKey } : {}),
     }, effective.dir);
   }
 
@@ -5920,7 +6317,11 @@ export class LocalStageExecutor implements StageExecutor {
    * @param attachments 已核对存在的附件：复制进工作项的附件目录，图片另按引擎的原生格式随消息送达
    * @param skills 已核对合法的显式调用 Skill：Codex 走原生 UserInput.skill，所有引擎记入公开摘要供回放徽标显示
    */
-  async sendInput(stage: StageTask, text: string, actor: string, attachments: AttachmentMeta[] = [], skills: SkillRef[] = []): Promise<number> {
+  async sendInput(stage: StageTask, text: string, actor: string, attachments: AttachmentMeta[] = [], skills: SkillRef[] = [], deliveryKey?: string): Promise<number> {
+    if (deliveryKey) {
+      const existing = this.inbox(stage).findByDeliveryKey(deliveryKey);
+      if (existing) return existing.seq;
+    }
     if (!(await this.liveState(stage)).available) throw new Error('本机会话当前不能接收输入');
     let record = this.record(stage);
     const delivered = this.attachments.deliver(stage.workItemId, attachments);
@@ -5951,14 +6352,18 @@ export class LocalStageExecutor implements StageExecutor {
     const publicSkills = skills.length
       ? { skills: skills.map(s => ({ name: s.name, ...(s.displayName ? { displayName: s.displayName } : {}), ...(s.scope ? { scope: s.scope } : {}) })) }
       : {};
-    const shown = { ...(delivered.length ? { attachments: delivered.map(publicAttachment) } : {}), ...publicSkills };
+    const shown = {
+      ...(delivered.length ? { attachments: delivered.map(publicAttachment) } : {}),
+      ...publicSkills,
+      ...(deliveryKey ? { deliveryKey } : {}),
+    };
     let seq: number;
     if (record?.engine === 'codex') {
       const codexTurn = codexTurnSettings(coerceStoredPermissionMode(record.permissionMode), {
         readonly: record.delegationMode === 'readonly',
         extraWritableRoots: record.collabDir ? [record.collabDir] : undefined,
       });
-      seq = codexSendText(this.inbox(stage), this.dir(stage), record.statusInThread ? body : `${body}\n\n${SESSION_STATUS_PROMPT}`, actor, codexTurn.approvalPolicy, text, codexTurn.sandboxPolicy, record.requestedModel, delivered, record.requestedEffort, skills);
+      seq = codexSendText(this.inbox(stage), this.dir(stage), record.statusInThread ? body : `${body}\n\n${SESSION_STATUS_PROMPT}`, actor, codexTurn.approvalPolicy, text, codexTurn.sandboxPolicy, record.requestedModel, delivered, record.requestedEffort, skills, deliveryKey);
     } else if (record?.engine === 'agy') {
       if (!record.sessionId) throw new Error('agy ACP 会话尚未建立');
       const agyBody = parseAgyGoalPrompt(text) ? body : `${body}\n\n${SESSION_STATUS_PROMPT}`;
@@ -6880,6 +7285,7 @@ export class LocalStageExecutor implements StageExecutor {
     }
     const latest = this.record(stage) ?? record;
     writeJson(join(dir, 'local.json'), this.mergeWorkspaceIntoRecord(latest, nextRecord));
+    this.delegationHooks?.detachParentSession?.(stage.id);
     this.sessionCache.delete(stage.id);
     this.resumeViewCache.delete(stage.id);
     this.changeStatusCache.delete(stage.id);
@@ -6931,6 +7337,7 @@ export class LocalStageExecutor implements StageExecutor {
     });
     const latest = this.record(stage) ?? record;
     writeJson(join(dir, 'local.json'), this.mergeWorkspaceIntoRecord(latest, result.nextRecord));
+    this.delegationHooks?.detachParentSession?.(stage.id);
     this.sessionCache.delete(stage.id);
     this.resumeViewCache.delete(stage.id);
     this.changeStatusCache.delete(stage.id);
@@ -7419,9 +7826,11 @@ export class LocalStageExecutor implements StageExecutor {
       }
       this.cleanupAgyHome(this.dir(stage));
     }
+    this.delegationHooks?.detachParentSession?.(stage.id);
     this.sessionCache.delete(stage.id);
     this.resumeViewCache.delete(stage.id);
     this.changeStatusCache.delete(stage.id);
+    this.evictAttemptReplayCacheForStage(stage.id);
   }
 
   /** 判断给定 PID 是否属于驾驶舱当前仍在运行的 relay 或 CLI 进程组，避免把自有后台进程误判为外部终端，也避免忽略已复用 PID。 */
@@ -7581,14 +7990,12 @@ export class LocalStageExecutor implements StageExecutor {
     }
     rmSync(join(this.options.dataDir, 'logs', stage.id), { recursive: true, force: true });
     rmSync(this.attachments.workItemDir(workItem.id), { recursive: true, force: true });
+    this.delegationHooks?.detachParentSession?.(stage.id);
     this.sessionCache.delete(stage.id);
     this.resumeViewCache.delete(stage.id);
     this.changeStatusCache.delete(stage.id);
     this.legacyCountCache.clear();
-    const attemptDirPrefix = join(this.options.dataDir, 'control', `${stage.id}-a`);
-    for (const key of this.attemptReplayCache.keys()) {
-      if (key.startsWith(attemptDirPrefix) || key.startsWith(`${stage.id}:`)) this.attemptReplayCache.delete(key);
-    }
+    this.evictAttemptReplayCacheForStage(stage.id);
     return { worktreeRemoved, branchRemoved };
   }
   async inspectInterrupted(stage: StageTask, _project: ProjectConfig): Promise<InterruptedAttempt> {

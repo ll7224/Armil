@@ -27,6 +27,7 @@ export const DELEGATION_STATUSES = [
   'running',
   'waiting_approval',
   'rate_limited',
+  'stop_unconfirmed',
   'completed',
   'needs_clarification',
   'failed',
@@ -46,12 +47,14 @@ export const ACTIVE_DELEGATION_STATUSES: ReadonlySet<DelegationStatus> = new Set
   'running',
   'waiting_approval',
   'rate_limited',
+  'stop_unconfirmed',
 ]);
 
 export type DelegationBlockedReason =
   | 'limit_reached'
   | 'consecutive_failures'
-  | 'rate_limited';
+  | 'rate_limited'
+  | 'stop_unconfirmed';
 
 export interface SessionCollaborationPolicy {
   enabled: boolean;
@@ -188,6 +191,8 @@ export interface DelegationRecord {
   afterTree?: string;
   changedFilesCount: number;
   readonlyBreachFiles?: string[];
+  /** 只读核验结论：clean=零改动；breach=独享快照确认越权；shared_dirty=共享工作区同期并发变动、归因不确定；unverifiable=快照缺失或比对失败 */
+  readonlyVerification?: 'clean' | 'breach' | 'shared_dirty' | 'unverifiable';
 
   conclusion?: string;
   error?: string;

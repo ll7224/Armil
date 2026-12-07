@@ -348,9 +348,9 @@ function parseSeq(raw: string | null | undefined): number | undefined {
   return Number(raw);
 }
 
-/** 按 SSE 格式写出一条事件：id 为序号，event 为类型，data 为完整事件 JSON */
-function writeEvent(res: ServerResponse, event: TaskEvent): void {
-  res.write(`id: ${event.seq}\nevent: ${event.type}\ndata: ${JSON.stringify(event)}\n\n`);
+/** 按 SSE 格式写出一条事件：id 为序号，event 为类型，data 为完整事件 JSON；返回 false 表示遇到背压需等待 drain */
+function writeEvent(res: ServerResponse, event: TaskEvent): boolean {
+  return res.write(`id: ${event.seq}\nevent: ${event.type}\ndata: ${JSON.stringify(event)}\n\n`);
 }
 
 /**
@@ -394,17 +394,34 @@ function streamEvents(req: IncomingMessage, res: ServerResponse, url: URL, deps:
   let cursor = requested ?? latestSeq;
   /** 防止 flush 重入（写事件期间又触发通知） */
   let flushing = false;
-  /** 从数据库读出 cursor 之后的全部事件并写出；以数据库为准，因此不会漏也不会重 */
+  let waitingDrain = false;
+  let drainTimer: ReturnType<typeof setTimeout> | undefined;
+  const SSE_BACKPRESSURE_TIMEOUT_MS = 30_000;
+  const onDrain = () => {
+    waitingDrain = false;
+    if (drainTimer) { clearTimeout(drainTimer); drainTimer = undefined; }
+    flush();
+  };
+  /** 从数据库读出 cursor 之后的全部事件并写出；遇背压暂停等待 drain 后按游标续传，超时未消费则断开防核心内存积压 */
   const flush = () => {
-    if (flushing || res.writableEnded) return;
+    if (flushing || waitingDrain || res.writableEnded) return;
     flushing = true;
     try {
       for (let batch = store.listEventsAfter(cursor); batch.length > 0; batch = store.listEventsAfter(cursor)) {
         for (const event of batch) {
           if (res.writableEnded) return;
-          writeEvent(res, event);
+          cursor = event.seq;
+          if (!writeEvent(res, event)) {
+            waitingDrain = true;
+            res.once('drain', onDrain);
+            drainTimer = setTimeout(() => {
+              drainTimer = undefined;
+              if (!res.writableEnded) res.end();
+            }, SSE_BACKPRESSURE_TIMEOUT_MS);
+            drainTimer.unref?.();
+            return;
+          }
         }
-        cursor = batch.at(-1)!.seq;
       }
     } finally {
       flushing = false;
@@ -414,11 +431,13 @@ function streamEvents(req: IncomingMessage, res: ServerResponse, url: URL, deps:
   const unsubscribe = store.onEvents(flush);
   const heartbeatMs = deps.heartbeatMs ?? 15_000;
   const unregister = sseStreams(deps.tokens).add(token, () => res.end(), Math.min(heartbeatMs, deps.tokenCheckMs ?? SSE_TOKEN_CHECK_MS));
-  const heartbeat = setInterval(() => { if (!res.writableEnded && authorized()) res.write(': ping\n\n'); }, heartbeatMs);
+  const heartbeat = setInterval(() => { if (!res.writableEnded && !waitingDrain && authorized()) res.write(': ping\n\n'); }, heartbeatMs);
   res.on('close', () => {
     unsubscribe();
     unregister();
     clearInterval(heartbeat);
+    res.off('drain', onDrain);
+    if (drainTimer) { clearTimeout(drainTimer); drainTimer = undefined; }
   });
   flush();
 }
@@ -550,12 +569,41 @@ export function createTaskCenterHandler(deps: TaskCenterApiDeps): RequestListene
   if (delegationCoordinator && !deps.cockpit?.delegationCoordinator) {
     void delegationCoordinator.reconcileOnStartup().catch(() => {});
   }
-  const attachCollaborationState = (workItem: WorkItem, session: LocalSession): LocalSession => {
+  const attachCollaborationState = (workItem: WorkItem, session: LocalSession, lightweight = false): LocalSession => {
     if (!delegationCoordinator || workItem.parentWorkItemId) return session;
     const hasPolicy = Boolean(workItem.collaboration);
     const hasDelegations = store.listDelegationsForParent(workItem.id).length > 0;
     if (!hasPolicy && !hasDelegations) return session;
-    return { ...session, collaboration: delegationCoordinator.buildCollaborationState(workItem.id) };
+    return {
+      ...session,
+      collaboration: lightweight
+        ? delegationCoordinator.buildCollaborationSummary(workItem.id)
+        : delegationCoordinator.buildCollaborationState(workItem.id),
+    };
+  };
+  const sessionSummaryForWorkItem = (
+    cockpit: NonNullable<TaskCenterApiDeps['cockpit']>,
+    workItem: WorkItem,
+    stage: StageTask,
+    project?: ProjectConfig,
+  ): LocalSession => {
+    const mode = workItem.workspaceMode ?? (project?.worktree ? 'worktree' : 'local');
+    if (typeof cockpit.executor.sessionSidebarSummary === 'function') {
+      return cockpit.executor.sessionSidebarSummary(
+        stage,
+        workItem.permissionMode ?? 'auto',
+        workItem.model ?? 'default',
+        workItem.effort ?? 'default',
+        {
+          mode,
+          ...(workItem.workspaceBaseRef ? { baseRef: workItem.workspaceBaseRef } : {}),
+          ...(workItem.worktreePinned ? { pinned: true } : {}),
+          ...(project?.workspaceDir ? { projectWorkspaceDir: project.workspaceDir } : {}),
+          ...(project?.baseRef ? { projectBaseRef: project.baseRef } : {}),
+        },
+      );
+    }
+    return { ...sessionForWorkItem(cockpit, workItem, stage, project), rounds: [], summaryOnly: true };
   };
   /** Q16：活跃子任务期间阻断父会话生命周期破坏性操作；若传入 stopActiveDelegations=true 则先级联停止 */
   const guardActiveDelegations = async (workItemId: string, actionLabel: string, stopIfRequested: boolean): Promise<void> => {
@@ -563,12 +611,24 @@ export function createTaskCenterHandler(deps: TaskCenterApiDeps): RequestListene
     const active = store.listActiveDelegations(workItemId);
     if (active.length === 0) return;
     if (stopIfRequested) {
-      await delegationCoordinator.cancelActiveDelegationsForParent(workItemId, `执行「${actionLabel}」前停止活跃子任务`);
+      try {
+        await delegationCoordinator.cancelActiveDelegationsForParent(workItemId, `执行「${actionLabel}」前停止活跃子任务`);
+      } catch (error) {
+        if (error instanceof WorkItemControlError) {
+          const code = error.message.startsWith('STOP_UNCONFIRMED:') ? 'STOP_UNCONFIRMED' : undefined;
+          const message = code ? error.message.slice('STOP_UNCONFIRMED:'.length) : error.message;
+          throw new HttpError(error.status, message, code ? { code } : undefined);
+        }
+        throw error;
+      }
       return;
     }
+    const unconfirmedCount = active.filter(d => d.status === 'stop_unconfirmed').length;
     throw new HttpError(
       409,
-      `当前有 ${active.length} 个协作子任务正在运行，请先等待完成或确认停止子任务后再${actionLabel}`,
+      unconfirmedCount > 0
+        ? `当前有 ${unconfirmedCount} 个协作子任务停止未确认（共 ${active.length} 个占用中），确认进程退出前不能${actionLabel}`
+        : `当前有 ${active.length} 个协作子任务正在运行，请先等待完成或确认停止子任务后再${actionLabel}`,
       {
         code: 'ACTIVE_DELEGATIONS',
         activeDelegations: active.map(d => ({ id: d.id, title: d.title, targetAgentId: d.targetAgentId, status: d.status })),
@@ -950,9 +1010,21 @@ export function createTaskCenterHandler(deps: TaskCenterApiDeps): RequestListene
       const cockpit = deps.cockpit;
       if (!cockpit) return send(res, 200, { available: false, reason: '当前核心未启用本机执行器，请使用 executor: local 的驾驶舱配置', agents: [], todayInterventions: { called: 0, proactive: 0, acceptance: 0, handoff: 0, escape: 0 }, items: [] });
       const summary = url.searchParams.get('history') === 'summary';
+      const sidebarMode = url.searchParams.get('view') === 'sidebar';
+      const selectedWorkItemId = url.searchParams.get('selectedWorkItemId') || undefined;
       const rawLimit = url.searchParams.get('limit');
       const limit = rawLimit === null ? 10 : Number(rawLimit);
       if (!Number.isInteger(limit) || limit < 1 || limit > 50) throw new HttpError(400, 'limit 必须是 1 到 50 之间的整数');
+      const rawArchivedLimit = url.searchParams.get('archivedLimit');
+      const archivedLimit = rawArchivedLimit === null ? (sidebarMode ? 20 : undefined) : Number(rawArchivedLimit);
+      if (archivedLimit !== undefined && (!Number.isInteger(archivedLimit) || archivedLimit < 0 || archivedLimit > 200)) {
+        throw new HttpError(400, 'archivedLimit 必须是 0 到 200 之间的整数');
+      }
+      const rawArchivedOffset = url.searchParams.get('archivedOffset');
+      const archivedOffset = rawArchivedOffset === null ? 0 : Number(rawArchivedOffset);
+      if (!Number.isInteger(archivedOffset) || archivedOffset < 0) {
+        throw new HttpError(400, 'archivedOffset 必须是非负整数');
+      }
       const configuredEngines = [...new Set(cockpit.agents.map(agent => agent.engine).filter(isSessionModelEngine))];
       const currentCockpitIds = getCockpitProjectIds();
       const defaultProjectId = getCockpitDefaultProjectId();
@@ -988,9 +1060,43 @@ export function createTaskCenterHandler(deps: TaskCenterApiDeps): RequestListene
           })
           : withSkills;
       });
-      const sessionItems = store.listSessionWorkItems(currentCockpitIds).map(workItem => {
+      let workItemsToRender: WorkItem[];
+      let archivedPagination: { total: number; loaded: number; hasMore: boolean; nextOffset?: number } | undefined;
+      if (sidebarMode || archivedLimit !== undefined) {
+        const activeItems = store.listSessionWorkItemsPaged(currentCockpitIds, { archived: false });
+        const archivedTotal = store.countArchivedSessionWorkItems(currentCockpitIds);
+        const archivedPage = (archivedLimit ?? 20) > 0
+          ? store.listSessionWorkItemsPaged(currentCockpitIds, { archived: true, limit: archivedLimit ?? 20, offset: archivedOffset })
+          : [];
+        const includedIds = new Set([...activeItems, ...archivedPage].map(w => w.id));
+        const extraSelected = selectedWorkItemId && !includedIds.has(selectedWorkItemId)
+          ? store.getWorkItem(selectedWorkItemId)
+          : undefined;
+        workItemsToRender = [
+          ...activeItems,
+          ...archivedPage,
+          ...(extraSelected && extraSelected.template === 'session' && !extraSelected.parentWorkItemId && currentCockpitIds.includes(extraSelected.projectId)
+            ? [extraSelected]
+            : []),
+        ];
+        const loadedArchived = archivedPage.length;
+        const hasMore = archivedOffset + loadedArchived < archivedTotal;
+        archivedPagination = {
+          total: archivedTotal,
+          loaded: loadedArchived,
+          hasMore,
+          ...(hasMore ? { nextOffset: archivedOffset + loadedArchived } : {}),
+        };
+      } else {
+        workItemsToRender = store.listSessionWorkItems(currentCockpitIds);
+      }
+      const sessionItems = workItemsToRender.map(workItem => {
         const stage = store.listStageTasks(workItem.id)[0];
         const projectForItem = findAnyProject(workItem.projectId) ?? cockpitProject;
+        if (sidebarMode && workItem.id !== selectedWorkItemId) {
+          const light = attachCollaborationState(workItem, sessionSummaryForWorkItem(cockpit, workItem, stage, projectForItem), true);
+          return { workItem, stage, session: light };
+        }
         const full = attachCollaborationState(workItem, sessionForWorkItem(cockpit, workItem, stage, projectForItem, { includeChangeStatus: true }));
         if (!summary) return { workItem, stage, session: decorateSessionInterventions(full, store, workItem.id, stage) };
         const rounds = full.rounds.slice(-limit);
@@ -1073,6 +1179,35 @@ export function createTaskCenterHandler(deps: TaskCenterApiDeps): RequestListene
         todayInterventions: store.cockpitTodayInterventionCounts(currentCockpitIds),
         engines,
         items: sessionItems,
+        ...(archivedPagination ? { archivedPagination } : {}),
+      });
+    }
+    if (path === '/api/v1/cockpit/archived' && method === 'GET') {
+      const cockpit = deps.cockpit;
+      if (!cockpit) throw new HttpError(409, '当前核心未启用本机驾驶舱');
+      const rawLimit = url.searchParams.get('limit');
+      const limit = rawLimit === null ? 20 : Number(rawLimit);
+      if (!Number.isInteger(limit) || limit < 1 || limit > 100) throw new HttpError(400, 'limit 必须是 1 到 100 之间的整数');
+      const rawOffset = url.searchParams.get('offset');
+      const offset = rawOffset === null ? 0 : Number(rawOffset);
+      if (!Number.isInteger(offset) || offset < 0) throw new HttpError(400, 'offset 必须是非负整数');
+      const currentCockpitIds = getCockpitProjectIds();
+      const defaultProjectId = getCockpitDefaultProjectId();
+      const cockpitProject = cockpitProjectConfig(defaultProjectId);
+      const total = store.countArchivedSessionWorkItems(currentCockpitIds);
+      const page = store.listSessionWorkItemsPaged(currentCockpitIds, { archived: true, limit, offset });
+      const items = page.map(workItem => {
+        const stage = store.listStageTasks(workItem.id)[0];
+        const projectForItem = findAnyProject(workItem.projectId) ?? cockpitProject;
+        const light = attachCollaborationState(workItem, sessionSummaryForWorkItem(cockpit, workItem, stage, projectForItem), true);
+        return { workItem, stage, session: light };
+      });
+      const hasMore = offset + items.length < total;
+      return send(res, 200, {
+        items,
+        total,
+        hasMore,
+        ...(hasMore ? { nextOffset: offset + items.length } : {}),
       });
     }
     const buildCockpitSessionItem = (
@@ -1127,10 +1262,32 @@ export function createTaskCenterHandler(deps: TaskCenterApiDeps): RequestListene
         res.end();
         return false;
       };
-      const writeFrame = (event: string, data: unknown, id?: number) => {
-        if (res.writableEnded) return;
+      let waitingDrain = false;
+      let pendingAfterDrain = false;
+      let drainTimer: ReturnType<typeof setTimeout> | undefined;
+      const SESSION_SSE_BACKPRESSURE_TIMEOUT_MS = 15_000;
+      const onDrain = () => {
+        waitingDrain = false;
+        if (drainTimer) { clearTimeout(drainTimer); drainTimer = undefined; }
+        if (pendingAfterDrain) {
+          pendingAfterDrain = false;
+          scheduleEmit();
+        }
+      };
+      const writeFrame = (event: string, data: unknown, id?: number): boolean => {
+        if (res.writableEnded) return true;
         const prefix = id !== undefined ? `id: ${id}\n` : '';
-        res.write(`${prefix}event: ${event}\ndata: ${JSON.stringify(data)}\n\n`);
+        const ok = res.write(`${prefix}event: ${event}\ndata: ${JSON.stringify(data)}\n\n`);
+        if (!ok && !waitingDrain) {
+          waitingDrain = true;
+          res.once('drain', onDrain);
+          drainTimer = setTimeout(() => {
+            drainTimer = undefined;
+            if (!res.writableEnded) res.end();
+          }, SESSION_SSE_BACKPRESSURE_TIMEOUT_MS);
+          drainTimer.unref?.();
+        }
+        return ok;
       };
       const structuralFingerprint = (wi: WorkItem, st: StageTask, sess: ReturnType<typeof sessionForWorkItem>) => JSON.stringify([
         wi.updatedAt, wi.title, wi.archivedAt, st.attempts, st.status, st.agentId, st.resumedFrom, Boolean(st.resumeRequest),
@@ -1140,17 +1297,18 @@ export function createTaskCenterHandler(deps: TaskCenterApiDeps): RequestListene
         sess.workspace?.mode, sess.workspace?.state, sess.workspace?.branch, sess.workspace?.userBranch,
         sess.workspace?.pinned, sess.workspace?.appliedAt, sess.workspace?.hookError,
       ]);
-      /** 轮次以外、每次推送都整份带上的小字段（输入队列、审批、用量、模型/推理强度、协作状态、目标状态等）的序列化，用来判断有没有变化 */
+      /** 轮次与协作以外的轻量侧栏字段签名；协作状态单独比较，未变化时 patch 帧不再重复携带全部协作历史 */
       const sideFingerprint = (sess: ReturnType<typeof sessionForWorkItem>) => JSON.stringify([
         sess.state, sess.rounds.length, sess.pendingInputs, sess.approvals,
         sess.model ?? null, sess.effort ?? null,
-        sess.collaboration ?? null,
         sess.contextUsage, sess.goal ?? null, sess.systemEvents, sess.lastActivityAt, sess.waitingSince,
       ]);
+      const collabFingerprint = (sess: ReturnType<typeof sessionForWorkItem>) => JSON.stringify(sess.collaboration ?? null);
 
       let revision = 0;
       let lastStructural = '';
       let lastSide = '';
+      let lastCollab = '';
       /** 这条流上一帧送出的最后一轮：轮内推送只发相对它的增量（session-stream.ts） */
       let baseline: StreamRoundBaseline | undefined;
       let throttleTimer: ReturnType<typeof setTimeout> | undefined;
@@ -1171,6 +1329,10 @@ export function createTaskCenterHandler(deps: TaskCenterApiDeps): RequestListene
 
       const emit = (forceSnapshot = false) => {
         if (res.writableEnded || !authorized()) return;
+        if (waitingDrain && !forceSnapshot) {
+          pendingAfterDrain = true;
+          return;
+        }
         const latestStage = store.getStageTask(stageId);
         const latestWorkItem = latestStage ? store.getWorkItem(latestStage.workItemId) : undefined;
         if (!latestStage || !latestWorkItem) {
@@ -1184,15 +1346,18 @@ export function createTaskCenterHandler(deps: TaskCenterApiDeps): RequestListene
           sessionForWorkItem(cockpit, latestWorkItem, latestStage, projectForItem, { includeChangeStatus: forceSnapshot }),
         );
         const nextStructural = structuralFingerprint(latestWorkItem, latestStage, fastFull);
+        const nextCollab = collabFingerprint(fastFull);
+        const collabChanged = nextCollab !== lastCollab;
         const canPatch = !forceSnapshot && lastStructural !== '' && nextStructural === lastStructural && fastFull.rounds.length > 0;
         if (canPatch) {
           const tailRound = fastFull.rounds.at(-1)!;
           const decoratedTail = decorateSessionInterventions({ ...fastFull, rounds: [tailRound] }, store, latestWorkItem.id, latestStage).rounds[0];
           const diff = diffStreamRound(baseline, decoratedTail);
           const nextSide = sideFingerprint(fastFull);
-          if (!diff.changed && nextSide === lastSide) return;
+          if (!diff.changed && nextSide === lastSide && !collabChanged) return;
           baseline = diff.next;
           lastSide = nextSide;
+          if (collabChanged) lastCollab = nextCollab;
           revision++;
           writeFrame('session.patch', {
             revision,
@@ -1204,7 +1369,7 @@ export function createTaskCenterHandler(deps: TaskCenterApiDeps): RequestListene
             approvals: fastFull.approvals,
             ...(fastFull.model ? { model: fastFull.model } : {}),
             ...(fastFull.effort ? { effort: fastFull.effort } : {}),
-            ...(fastFull.collaboration !== undefined ? { collaboration: fastFull.collaboration } : { collaboration: null }),
+            ...(collabChanged ? { collaboration: fastFull.collaboration ?? null } : {}),
             ...(fastFull.contextUsage ? { contextUsage: fastFull.contextUsage } : {}),
             goal: fastFull.goal ?? null,
             ...(fastFull.systemEvents ? { systemEvents: fastFull.systemEvents } : {}),
@@ -1213,7 +1378,7 @@ export function createTaskCenterHandler(deps: TaskCenterApiDeps): RequestListene
           }, revision);
           return;
         }
-        if (!forceSnapshot && nextStructural === lastStructural && sideFingerprint(fastFull) === lastSide) return;
+        if (!forceSnapshot && nextStructural === lastStructural && sideFingerprint(fastFull) === lastSide && !collabChanged) return;
 
         // 初次开流与轮次落定（非 running）才刷新 Worktree git 改动状态；新轮次刚起跑时复用 fastFull，避免同步 git status 阻塞开轮首帧
         const fullForSnapshot = (!forceSnapshot && fastFull.state !== 'running')
@@ -1239,6 +1404,7 @@ export function createTaskCenterHandler(deps: TaskCenterApiDeps): RequestListene
         };
         lastStructural = structuralFingerprint(latestWorkItem, latestStage, fullForSnapshot);
         lastSide = sideFingerprint(fullForSnapshot);
+        lastCollab = collabFingerprint(fullForSnapshot);
         const sentTail = snapshotItem.session.rounds.at(-1);
         baseline = sentTail ? roundBaseline(sentTail) : undefined;
         revision++;
@@ -1247,6 +1413,7 @@ export function createTaskCenterHandler(deps: TaskCenterApiDeps): RequestListene
 
       const scheduleEmit = () => {
         if (res.writableEnded) return;
+        if (waitingDrain) { pendingAfterDrain = true; return; }
         if (throttleTimer) { pendingEmit = true; return; }
         throttleTimer = setTimeout(() => {
           throttleTimer = undefined;
@@ -1259,13 +1426,33 @@ export function createTaskCenterHandler(deps: TaskCenterApiDeps): RequestListene
         throttleTimer.unref?.();
       };
 
+      const parentWorkItemId = initialStage.workItemId;
+      let lastStoreEventSeq = store.latestEventSeq();
+      const onStoreEvents = () => {
+        if (res.writableEnded) return;
+        const events = store.listEventsAfter(lastStoreEventSeq);
+        if (!events.length) return;
+        lastStoreEventSeq = events.at(-1)!.seq;
+        const relevant = events.some(ev => {
+          const payload = ev.payload as Record<string, unknown> | undefined;
+          if (!payload) return false;
+          const wi = payload.workItem as { id?: string; parentWorkItemId?: string } | undefined;
+          const st = payload.stage as { id?: string; workItemId?: string } | undefined;
+          if (wi && (wi.id === parentWorkItemId || wi.parentWorkItemId === parentWorkItemId)) return true;
+          if (st && (st.id === stageId || st.workItemId === parentWorkItemId)) return true;
+          if (payload.workItemId === parentWorkItemId || payload.stageId === stageId) return true;
+          return false;
+        });
+        if (relevant) scheduleEmit();
+      };
+
       const unsubExecutor = typeof cockpit.executor.subscribeSession === 'function'
         ? cockpit.executor.subscribeSession(stageId, scheduleEmit)
         : () => {};
-      const unsubStore = store.onEvents(scheduleEmit);
+      const unsubStore = store.onEvents(onStoreEvents);
       const heartbeatMs = deps.heartbeatMs ?? 15_000;
       const unregister = sseStreams(deps.tokens).add(token, () => res.end(), Math.min(heartbeatMs, deps.tokenCheckMs ?? SSE_TOKEN_CHECK_MS));
-      const heartbeat = setInterval(() => guard(() => { if (authorized()) res.write(': ping\n\n'); }), heartbeatMs);
+      const heartbeat = setInterval(() => guard(() => { if (!waitingDrain && authorized()) res.write(': ping\n\n'); }), heartbeatMs);
       heartbeat.unref?.();
       // 兜底轻量轮询：捕获无 executor 推送的外部状态或 ack 变化（仅在 claimed 时触发）
       const fallbackCheck = setInterval(() => guard(() => {
@@ -1279,6 +1466,8 @@ export function createTaskCenterHandler(deps: TaskCenterApiDeps): RequestListene
         unregister();
         clearInterval(heartbeat);
         clearInterval(fallbackCheck);
+        res.off('drain', onDrain);
+        if (drainTimer) { clearTimeout(drainTimer); drainTimer = undefined; }
         if (throttleTimer) clearTimeout(throttleTimer);
       });
       emit(true);
@@ -1307,10 +1496,10 @@ export function createTaskCenterHandler(deps: TaskCenterApiDeps): RequestListene
       const visibleProjects = activeProjects();
       const cockpitConfigs = getCockpitProjectConfigs();
       const ids = cockpitConfigs.map(project => project.id);
-      const items = store.listSessionWorkItems(ids).map(workItem => {
+      const items = store.listSessionWorkItemsPaged(ids, { archived: false }).map(workItem => {
         const stage = store.listStageTasks(workItem.id)[0];
         const projectForItem = findAnyProject(workItem.projectId);
-        return { workItem, stage, session: sessionForWorkItem(cockpit, workItem, stage, projectForItem) };
+        return { workItem, stage, session: sessionSummaryForWorkItem(cockpit, workItem, stage, projectForItem) };
       });
       return cockpitConfigs.map(project => {
         const projectGit = typeof cockpit.executor.inspectProjectGit === 'function'
@@ -2029,6 +2218,8 @@ export function createTaskCenterHandler(deps: TaskCenterApiDeps): RequestListene
             if (parsed.data.archived) {
               const latestStage = store.getStageTask(stage.id) ?? stage;
               await cockpit.executor.stopForArchive(latestStage);
+              delegationCoordinator?.detachParentSession(latestStage.id);
+              delegationCoordinator?.clearActiveChain(item.id);
               if (typeof cockpit.executor.unloadSessionWorktree === 'function') {
                 unloadResult = await cockpit.executor.unloadSessionWorktree(item, latestStage, project, 'archive', { strictExternal: false });
               }
@@ -2294,6 +2485,8 @@ export function createTaskCenterHandler(deps: TaskCenterApiDeps): RequestListene
               }
             }
             const cleanup = await cockpit.executor.cleanupSession(item, latestStage, project, { removeWorktree: parsed.data.removeWorktree });
+            delegationCoordinator?.detachParentSession(latestStage.id);
+            delegationCoordinator?.clearActiveChain(item.id);
             store.deleteSessionWorkItem(item.id, ADMIN_ACTOR);
             return { deleted: true, workItemId: item.id, ...cleanup };
           });
@@ -2860,13 +3053,14 @@ export function createTaskCenterHandler(deps: TaskCenterApiDeps): RequestListene
           });
         }
       }
-      if (deps.cockpit && item?.template === 'session' && !item.parentWorkItemId && delegationCoordinator) {
-        delegationCoordinator.beginUserChain(item.id);
-      }
+      const shouldBeginCollabChain = Boolean(
+        deps.cockpit && item?.template === 'session' && !item.parentWorkItemId && item.collaboration?.enabled && delegationCoordinator,
+      );
       if (deps.cockpit && item?.template === 'session' && (deps.cockpit.executor.isParked(stage) || Boolean(deps.cockpit.executor.canWakeResume?.(stage)))) {
         await wakeParkedStage(deps, item, stage, () => {
           deps.cockpit!.executor.queueWakeupInput(stage, parsed.data.body, ADMIN_ACTOR, attachments, resolvedSkills);
         });
+        if (shouldBeginCollabChain) delegationCoordinator!.beginUserChain(item!.id);
         if (item.parentWorkItemId) {
           delegationCoordinator?.onManualChildInput(stage.id);
           const parentStage = store.listStageTasks(item.parentWorkItemId)[0];
@@ -2880,6 +3074,7 @@ export function createTaskCenterHandler(deps: TaskCenterApiDeps): RequestListene
       let seq: number;
       try { seq = await deps.liveInput.sendInput(stage, parsed.data.body, ADMIN_ACTOR, attachments.length ? attachments : undefined, resolvedSkills.length ? resolvedSkills : undefined); }
       catch (error) { throw new HttpError(409, (error as Error).message); }
+      if (shouldBeginCollabChain) delegationCoordinator!.beginUserChain(item!.id);
       if (intervention) intervention.sourceKey = `input:${stage.id}:${stage.attempts}:${seq}`;
       // 事件正文只记文字与附件名；只有附件时用附件名代替正文
       const names = attachments.map(attachment => attachment.name).join('、');
@@ -3394,6 +3589,9 @@ export function createTaskCenterHandler(deps: TaskCenterApiDeps): RequestListene
     if (path === '/api/v1/work-items/archive' && method === 'POST') {
       const parsed = WorkItemArchiveSchema.safeParse(await readJson(req));
       if (!parsed.success) throw new HttpError(400, `归档请求无效：${parsed.error.issues[0]?.message ?? ''}`);
+      if (parsed.data.archived && delegationCoordinator) {
+        for (const id of parsed.data.ids) delegationCoordinator.clearActiveChain(id);
+      }
       return send(res, 200, store.archiveWorkItems(parsed.data.ids, parsed.data.archived, ADMIN_ACTOR));
     }
     if (path === '/api/v1/work-item-relations') {

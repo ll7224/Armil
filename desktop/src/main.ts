@@ -62,7 +62,7 @@ function openApp(client: CoreClient): void {
     app?.stop(); app = undefined;
     mount.innerHTML = '<main class="connect-room"><p role="status">正在读取驾驶舱…</p></main>';
     try {
-      const data = await client.cockpit(undefined, { history: 'summary', limit: 10 });
+      const data = await client.cockpit(undefined, { history: 'summary', limit: 10, view: 'sidebar', archivedLimit: 20 });
       if (generation !== openGeneration || nav !== navigation) return;
       hasCockpit = true;
       const current = new CockpitApp(client, mount, signOut, factory, data, undefined, notificationTracker);

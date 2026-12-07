@@ -1556,6 +1556,88 @@ export const MIGRATIONS: ReadonlyArray<{ version: number; sql: string }> = [
       CREATE INDEX interventions_supersedes ON interventions(supersedes_id);
     `,
   },
+  {
+    version: 62,
+    sql: `
+      CREATE TABLE session_delegations_v62 (
+        id TEXT PRIMARY KEY,
+        parent_work_item_id TEXT NOT NULL REFERENCES work_items(id) ON DELETE CASCADE,
+        parent_stage_id TEXT NOT NULL,
+        parent_attempt INTEGER NOT NULL,
+        parent_round_number INTEGER NOT NULL,
+        chain_id TEXT NOT NULL,
+        chain_seq INTEGER NOT NULL,
+        depth INTEGER NOT NULL DEFAULT 1,
+        child_work_item_id TEXT NOT NULL REFERENCES work_items(id) ON DELETE CASCADE,
+        child_stage_id TEXT NOT NULL,
+        target_agent_id TEXT NOT NULL,
+        target_engine TEXT NOT NULL,
+        target_model TEXT,
+        effective_permission_mode TEXT NOT NULL,
+        mode TEXT NOT NULL CHECK (mode IN ('readonly', 'write')),
+        title TEXT NOT NULL,
+        instruction TEXT NOT NULL,
+        focus_files_json TEXT,
+        include_parent_context INTEGER NOT NULL DEFAULT 0,
+        continued_from_run INTEGER NOT NULL DEFAULT 0,
+        status TEXT NOT NULL CHECK (status IN ('queued', 'running', 'waiting_approval', 'rate_limited', 'stop_unconfirmed', 'completed', 'needs_clarification', 'failed', 'cancelled')),
+        delivered_to_parent INTEGER NOT NULL DEFAULT 0,
+        delivered_at TEXT,
+        before_tree TEXT,
+        after_tree TEXT,
+        changed_files_count INTEGER NOT NULL DEFAULT 0,
+        readonly_breach_json TEXT,
+        readonly_verification TEXT,
+        conclusion TEXT,
+        error TEXT,
+        consecutive_failures INTEGER NOT NULL DEFAULT 0,
+        client_request_id TEXT NOT NULL,
+        created_at TEXT NOT NULL,
+        started_at TEXT,
+        finished_at TEXT,
+        long_run_reminded_at TEXT,
+        UNIQUE(parent_stage_id, client_request_id)
+      );
+      INSERT INTO session_delegations_v62 (
+        id, parent_work_item_id, parent_stage_id, parent_attempt, parent_round_number,
+        chain_id, chain_seq, depth, child_work_item_id, child_stage_id,
+        target_agent_id, target_engine, target_model, effective_permission_mode, mode,
+        title, instruction, focus_files_json, include_parent_context, continued_from_run,
+        status, delivered_to_parent, delivered_at, before_tree, after_tree,
+        changed_files_count, readonly_breach_json, conclusion, error, consecutive_failures,
+        client_request_id, created_at, started_at, finished_at, long_run_reminded_at
+      )
+      SELECT
+        id, parent_work_item_id, parent_stage_id, parent_attempt, parent_round_number,
+        chain_id, chain_seq, depth, child_work_item_id, child_stage_id,
+        target_agent_id, target_engine, target_model, effective_permission_mode, mode,
+        title, instruction, focus_files_json, include_parent_context, continued_from_run,
+        status, delivered_to_parent, delivered_at, before_tree, after_tree,
+        changed_files_count, readonly_breach_json, conclusion, error, consecutive_failures,
+        client_request_id, created_at, started_at, finished_at, long_run_reminded_at
+      FROM session_delegations;
+      DROP TABLE session_delegations;
+      ALTER TABLE session_delegations_v62 RENAME TO session_delegations;
+      CREATE INDEX idx_session_delegations_parent ON session_delegations(parent_work_item_id, created_at);
+      CREATE INDEX idx_session_delegations_child ON session_delegations(child_work_item_id);
+      CREATE INDEX idx_session_delegations_active ON session_delegations(status)
+        WHERE status IN ('queued', 'running', 'waiting_approval', 'rate_limited', 'stop_unconfirmed');
+
+      CREATE TABLE session_delegation_deliveries (
+        batch_key TEXT PRIMARY KEY,
+        parent_work_item_id TEXT NOT NULL REFERENCES work_items(id) ON DELETE CASCADE,
+        parent_stage_id TEXT NOT NULL,
+        delegation_ids_json TEXT NOT NULL,
+        callback_message TEXT NOT NULL,
+        status TEXT NOT NULL CHECK (status IN ('pending', 'delivered')) DEFAULT 'pending',
+        created_at TEXT NOT NULL,
+        delivered_at TEXT
+      );
+      CREATE INDEX idx_session_delegation_deliveries_pending
+        ON session_delegation_deliveries(parent_work_item_id, created_at)
+        WHERE status = 'pending';
+    `,
+  },
 ];
 
 /** 当前代码期望的结构版本 */

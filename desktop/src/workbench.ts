@@ -198,7 +198,16 @@ export function upsertWorkbenchTab(state: WorkbenchState, tab: WorkbenchTab, max
   } else {
     tabs = [...state.tabs, tab];
     if (tabs.length > maxTabs) {
-      tabs = tabs.slice(tabs.length - maxTabs);
+      let overflow = tabs.length - maxTabs;
+      const kept: WorkbenchTab[] = [];
+      for (const candidate of tabs) {
+        if (overflow > 0 && candidate.id !== tab.id && !isFileTabDirty(candidate)) {
+          overflow--;
+          continue;
+        }
+        kept.push(candidate);
+      }
+      tabs = kept;
     }
   }
   return {

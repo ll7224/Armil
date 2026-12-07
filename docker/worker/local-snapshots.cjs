@@ -103,7 +103,12 @@ function recordRound(dir, worktree, key, offset) {
   let snapshot;
   try {
     snapshot = captureTree(worktree, dir, refFor(dir, `round-${ledger.rounds.length + 1}`));
-    snapshot = { ...snapshot, totalFiles: diffFiles(worktree, ledger.base ?? ledger.initialTree, snapshot.tree), ...(base ? { base, files: diffFiles(worktree, base, snapshot.tree) } : { files: [], error: '前一轮快照失败，无法精确比较本轮改动' }) };
+    const totalFiles = diffFiles(worktree, ledger.base ?? ledger.initialTree, snapshot.tree);
+    snapshot = { ...snapshot, totalFiles, ...(base ? { base, files: diffFiles(worktree, base, snapshot.tree) } : { files: [], error: '前一轮快照失败，无法精确比较本轮改动' }) };
+    // 累计 totalFiles 只保留在最新一轮，避免历史每轮重复写入全量清单导致账本随轮次二次膨胀
+    for (const prev of ledger.rounds) {
+      if (prev && Object.prototype.hasOwnProperty.call(prev, 'totalFiles')) delete prev.totalFiles;
+    }
   } catch (error) { snapshot = { files: [], error: `无法保存本轮快照：${error.message}` }; }
   ledger.rounds.push({ key, offset, at: new Date().toISOString(), ...snapshot });
   saveLedger(dir, ledger);
@@ -122,6 +127,10 @@ function refreshLastRound(dir, worktree, offset) {
       totalFiles: diffFiles(worktree, ledger.base ?? ledger.initialTree, snapshot.tree),
       ...(base ? { base, files: diffFiles(worktree, base, snapshot.tree) } : { files: [], error: '前一轮快照失败，无法精确比较本轮改动' }),
     };
+    for (let i = 0; i < ledger.rounds.length - 1; i++) {
+      const prev = ledger.rounds[i];
+      if (prev && Object.prototype.hasOwnProperty.call(prev, 'totalFiles')) delete prev.totalFiles;
+    }
   } catch (error) {
     snapshot = { files: [], error: `无法更新本轮快照：${error.message}` };
   }
