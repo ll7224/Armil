@@ -38,6 +38,7 @@ export interface EnginesViewModalState {
   defaultModel?: string;
   login?: CockpitLoginSessionView;
   showPty?: boolean;
+  openUrlFeedback?: { tone: 'ok' | 'error'; text: string };
   testMessage?: string;
   testOk?: boolean;
   error?: string;
@@ -540,7 +541,7 @@ function renderFailoverChain(engine: CockpitEngineFullView): string {
   </div>`;
 }
 
-function renderModal(modal: EnginesViewModalState, engines: readonly CockpitEngineFullView[]): string {
+export function renderEnginesAccountsModal(modal: EnginesViewModalState, engines: readonly CockpitEngineFullView[]): string {
   if (modal.kind === 'tos-confirm') {
     return `<div class="ea-modal-backdrop" data-ea-modal-backdrop>
       <div class="ea-modal" role="dialog" aria-label="开启自动轮换风险确认">
@@ -563,8 +564,12 @@ function renderModal(modal: EnginesViewModalState, engines: readonly CockpitEngi
   const login = modal.login;
   const engName = ENGINE_LABELS[modal.engine];
   const needsPasteInput = Boolean(
-    login && /paste\s+the\s+authorization\s+code|paste.*(?:code|url)|enter.*(?:code|url)|device[_ -]?code/i.test(login.outputTail),
+    login && (
+      /paste\s+the\s+authorization\s+code|paste.*(?:code|url)|enter.*(?:code|url)|device[_ -]?code/i.test(login.outputTail)
+      || /redirect_uri=https?(?:%3A%2F%2F|:\/\/)antigravity\.google(?:%2F|\/)oauth-callback/i.test(login.authUrl ?? '')
+    ),
   );
+  const ptyOpen = modal.showPty ?? (needsPasteInput || login?.status === 'failed');
   const enginePicker = !login && modal.allowPickEngine && engines.length > 1
     ? `<div class="ea-modal-engines" role="radiogroup" aria-label="选择所属引擎">
         ${engines.map(e => `<button type="button" class="ea-modal-engine-btn${e.engine === modal.engine ? ' is-active' : ''}" data-ea-modal-engine="${esc(e.engine)}">
@@ -578,21 +583,29 @@ function renderModal(modal: EnginesViewModalState, engines: readonly CockpitEngi
     ? `<div class="ea-login-flow">
         <p class="ea-modal-desc">状态：<strong>${esc(
           login.status === 'succeeded' ? '登录成功，账号已加入池中'
-            : login.status === 'waiting_browser' ? '请在浏览器中完成授权（如浏览器未自动弹出，可点击下方按钮手动打开）…'
+            : login.status === 'waiting_browser'
+              ? (needsPasteInput
+                ? '请在浏览器中完成授权，然后将授权码或完整回调链接粘贴到下方输入框并发送…'
+                : '请在浏览器中完成授权（如浏览器未自动弹出，可点击下方按钮手动打开）…')
               : login.status === 'failed' ? '登录未完成'
                 : login.status === 'cancelled' ? '已取消登录'
                   : '正在拉起原生 CLI 登录…',
         )}</strong></p>
         ${login.authUrl ? `<div class="ea-auth-url-box">
-          <button type="button" class="btn-ink ea-btn-sm" data-ea-open-auth-url="${esc(login.authUrl)}">在浏览器打开授权页</button>
+          <div class="ea-auth-url-actions">
+            <button type="button" class="btn-ink ea-btn-sm" data-ea-open-auth-url="${esc(login.authUrl)}">在浏览器打开授权页</button>
+            <button type="button" class="btn-line ea-btn-sm" data-ea-copy-auth-url="${esc(login.authUrl)}">复制链接</button>
+          </div>
           <code class="ea-auth-url">${esc(login.authUrl)}</code>
         </div>` : ''}
+        ${modal.openUrlFeedback ? `<p class="${modal.openUrlFeedback.tone === 'error' ? 'ea-error' : 'ea-ok'}" role="${modal.openUrlFeedback.tone === 'error' ? 'alert' : 'status'}" data-ea-open-url-feedback>${esc(modal.openUrlFeedback.text)}</p>` : ''}
         ${login.error ? `<p class="ea-error" role="alert">${esc(login.error)}</p>` : ''}
-        <details class="ea-pty-box"${modal.showPty || needsPasteInput || login.status === 'failed' ? ' open' : ''}>
+        ${modal.error && modal.error !== login.error ? `<p class="ea-error" role="alert">${esc(modal.error)}</p>` : ''}
+        <details class="ea-pty-box"${ptyOpen ? ' open' : ''}>
           <summary>终端输出与交互兜底（SSO / 设备码 / 手动回调）</summary>
           <pre class="ea-pty-log">${esc(login.outputTail || '等待原生 CLI 输出…')}</pre>
           ${login.status === 'pending' || login.status === 'waiting_browser' ? `<div class="ea-pty-input-row">
-            <input type="text" class="cockpit-branch-input" data-ea-pty-input placeholder="需要手动输入验证码或回车时填这里…">
+            <input type="text" class="cockpit-branch-input" data-ea-pty-input placeholder="${esc(needsPasteInput ? '粘贴浏览器授权码或完整回调链接，按回车发送…' : '需要手动输入验证码或回车时填这里…')}">
             <button type="button" class="btn-line ea-btn-sm" data-ea-pty-send>发送</button>
           </div>` : ''}
         </details>
@@ -609,6 +622,7 @@ function renderModal(modal: EnginesViewModalState, engines: readonly CockpitEngi
           </label>
           <label class="ea-check"><input type="checkbox" data-ea-field="sso"${modal.sso ? ' checked' : ''}><span>SSO 登录</span></label>
         </div>` : ''}
+        ${modal.error ? `<p class="ea-error" role="alert">${esc(modal.error)}</p>` : ''}
         <div class="ea-modal-actions">
           <button type="button" class="btn-line" data-ea-modal-close>取消</button>
           <button type="button" class="btn-ink" data-ea-start-oauth${modal.busy ? ' disabled' : ''}>${modal.busy ? '启动中…' : `使用 ${esc(engName)} 官方登录`}</button>
@@ -696,7 +710,7 @@ function formatAggregateCost(agg: Aggregate7dSummary): string {
   return `${formatUsd(agg.costUsd)}${agg.hasUnknown ? '+' : ''}`;
 }
 
-export function renderEnginesAccountsView(state: EnginesAccountsViewState): string {
+export function renderEnginesAccountsPageBody(state: EnginesAccountsViewState): string {
   const isAll = state.selectedTab === 'all';
   const current = state.engines.find(e => e.engine === state.selectedEngine) ?? state.engines[0];
   const dis = state.online ? '' : ' disabled';
@@ -888,8 +902,7 @@ export function renderEnginesAccountsView(state: EnginesAccountsViewState): stri
       </div>`;
   }
 
-  return `<div class="ea-page" data-ea-view>
-    <header class="ea-header">
+  return `<header class="ea-header">
       <div class="ea-header-left">
         <button type="button" class="btn-ghost ea-back-btn" data-ea-close>${EA_ICONS.back}<span>返回会话</span></button>
         <h1>引擎与账号管理</h1>
@@ -910,8 +923,12 @@ export function renderEnginesAccountsView(state: EnginesAccountsViewState): stri
         ${futureCatHtml}
       </nav>
       ${mainBody}
-    </div>
+    </div>`;
+}
 
-    ${state.modal ? renderModal(state.modal, state.engines) : ''}
+export function renderEnginesAccountsView(state: EnginesAccountsViewState): string {
+  return `<div class="ea-page" data-ea-view>
+    <div class="ea-page-body" data-ea-page-body>${renderEnginesAccountsPageBody(state)}</div>
+    <div class="ea-modal-slot" data-ea-modal-slot>${state.modal ? renderEnginesAccountsModal(state.modal, state.engines) : ''}</div>
   </div>`;
 }

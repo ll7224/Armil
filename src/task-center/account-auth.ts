@@ -32,7 +32,7 @@ import {
   type EngineAccountRegistry,
   type LocalAccountRecord,
 } from './engine-account-registry.js';
-import { redactAlertSummary, type SessionModelEngine } from './session-model.js';
+import { type SessionModelEngine } from './session-model.js';
 
 const execFileAsync = promisify(execFile);
 
@@ -78,17 +78,19 @@ interface InternalLoginSession {
   child?: IPty;
   slot: string;
   timer?: ReturnType<typeof setTimeout>;
+  urlSettleTimer?: ReturnType<typeof setTimeout>;
   mergedEnv: NodeJS.ProcessEnv;
   baseCommand: string[];
   rawOutput: string;
 }
 
 const DEFAULT_LOGIN_TIMEOUT_MS = 5 * 60_000;
+const URL_SETTLE_DELAY_MS = 150;
 const MAX_OUTPUT_CHARS = 16_000;
 const OSC_ESCAPE_RE = /\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)/g;
 const ANSI_ESCAPE_RE = /\x1b\[[0-9;?]*[ -/]*[@-~]/g;
-const AUTH_URL_RE = /https:\/\/(?:accounts\.google\.com|auth\.openai\.com|chatgpt\.com|claude\.ai|claude\.com|console\.anthropic\.com|platform\.claude\.com)[^\s"'<>)\]\x00-\x1f]+/i;
-const GENERIC_AUTH_URL_RE = /https?:\/\/[^\s"'<>)\]\x00-\x1f]+(?:oauth|auth|login|authorize|device)[^\s"'<>)\]\x00-\x1f]*/i;
+const AUTH_URL_RE = /https:\/\/(?:accounts\.google\.com|auth\.openai\.com|chatgpt\.com|claude\.ai|claude\.com|console\.anthropic\.com|platform\.claude\.com)[^\s"'<>)\]\x00-\x1f\x7f-\x9f]+/i;
+const GENERIC_AUTH_URL_RE = /https?:\/\/[^\s"'<>)\]\x00-\x1f\x7f-\x9f]+(?:oauth|auth|login|authorize|device)[^\s"'<>)\]\x00-\x1f\x7f-\x9f]*/i;
 
 function sha256Prefix(input: string, len = 24): string {
   return createHash('sha256').update(input).digest('hex').slice(0, len);
@@ -101,14 +103,27 @@ function stripAnsi(raw: string): string {
     .replace(/\x07/g, '');
 }
 
-function extractAuthUrl(text: string): string | undefined {
-  const cleaned = stripAnsi(text);
-  const direct = AUTH_URL_RE.exec(cleaned)?.[0] ?? GENERIC_AUTH_URL_RE.exec(cleaned)?.[0];
-  return direct?.replace(/[.,;]+$/, '');
+function redactLoginOutput(raw: string): string {
+  return raw
+    .replace(/Bearer\s+[A-Za-z0-9._~+/=-]+/gi, 'Bearer ***')
+    .replace(/\b(?:sk|rk|pk|ak|ghp|gho|glpat|AIza)[A-Za-z0-9_-]{8,}\b/g, '***')
+    .replace(/((?:api[_-]?key|token|secret|password|authorization)\s*[:=]\s*)(["']?)[^\s"',;}{]+(\2)/gi, '$1$2***$3');
 }
 
-function formatOutputTail(raw: string): string {
-  const safe = redactAlertSummary(stripAnsi(raw).replace(/\r\n?/g, '\n')).trim();
+export function extractAuthUrl(text: string, options: { allowUnterminated?: boolean } = {}): string | undefined {
+  const cleaned = stripAnsi(text);
+  const match = AUTH_URL_RE.exec(cleaned) ?? GENERIC_AUTH_URL_RE.exec(cleaned);
+  if (!match) return undefined;
+  const end = match.index + match[0].length;
+  // 若 URL 恰好顶在当前输出缓冲区末尾，可能仍在分片传输（含未闭合 OSC-8 超链接）；等后续分隔符或短暂静默后再发布，避免前端提前打开截断链接。
+  if (!options.allowUnterminated && end >= cleaned.length) {
+    return undefined;
+  }
+  return match[0].replace(/[.,;]+$/, '');
+}
+
+export function formatOutputTail(raw: string): string {
+  const safe = redactLoginOutput(stripAnsi(raw).replace(/\r\n?/g, '\n')).trim();
   return safe.length > MAX_OUTPUT_CHARS ? safe.slice(-MAX_OUTPUT_CHARS) : safe;
 }
 
@@ -315,16 +330,33 @@ export class AccountAuthManager {
     }
 
     internal.child = child;
+    const publishAuthUrl = (allowUnterminated: boolean) => {
+      const url = extractAuthUrl(internal.rawOutput, { allowUnterminated });
+      if (url && (!view.authUrl || (url.startsWith(view.authUrl) && url.length > view.authUrl.length))) {
+        view.authUrl = url;
+        if (view.status === 'pending') view.status = 'waiting_browser';
+      }
+      return Boolean(url);
+    };
     const onChunk = (bytes: Buffer | string) => {
       const text = String(bytes);
       internal.rawOutput += text;
       if (internal.rawOutput.length > MAX_OUTPUT_CHARS) {
         internal.rawOutput = internal.rawOutput.slice(-MAX_OUTPUT_CHARS);
       }
-      const url = extractAuthUrl(internal.rawOutput);
-      if (url && (!view.authUrl || (url.startsWith(view.authUrl) && url.length > view.authUrl.length))) {
-        view.authUrl = url;
-        if (view.status === 'pending') view.status = 'waiting_browser';
+      if (internal.urlSettleTimer) {
+        clearTimeout(internal.urlSettleTimer);
+        internal.urlSettleTimer = undefined;
+      }
+      const captured = publishAuthUrl(false);
+      if (!captured && extractAuthUrl(internal.rawOutput, { allowUnterminated: true })) {
+        internal.urlSettleTimer = setTimeout(() => {
+          internal.urlSettleTimer = undefined;
+          if (view.status === 'pending' || view.status === 'waiting_browser') {
+            publishAuthUrl(true);
+          }
+        }, URL_SETTLE_DELAY_MS);
+        internal.urlSettleTimer.unref?.();
       }
       view.outputTail = formatOutputTail(internal.rawOutput);
     };
@@ -341,6 +373,10 @@ export class AccountAuthManager {
     child.onExit(({ exitCode: code }) => {
       internal.child = undefined;
       if (internal.timer) clearTimeout(internal.timer);
+      if (internal.urlSettleTimer) {
+        clearTimeout(internal.urlSettleTimer);
+        internal.urlSettleTimer = undefined;
+      }
       if (view.status === 'cancelled' || view.status === 'failed') {
         cleanupAccountIsolationDir(this.dataDir, view.engine, slot);
         return;
@@ -397,6 +433,10 @@ export class AccountAuthManager {
   private finalizeFailed(internal: InternalLoginSession, message: string): void {
     const { view } = internal;
     if (internal.timer) clearTimeout(internal.timer);
+    if (internal.urlSettleTimer) {
+      clearTimeout(internal.urlSettleTimer);
+      internal.urlSettleTimer = undefined;
+    }
     if (view.status === 'cancelled' || view.status === 'succeeded') return;
     view.status = 'failed';
     view.error = message;
@@ -421,6 +461,10 @@ export class AccountAuthManager {
     const internal = this.sessions.get(loginId);
     if (!internal) throw new EngineAccountError(404, `登录会话不存在：${loginId}`);
     if (internal.timer) clearTimeout(internal.timer);
+    if (internal.urlSettleTimer) {
+      clearTimeout(internal.urlSettleTimer);
+      internal.urlSettleTimer = undefined;
+    }
     if (internal.view.status === 'pending' || internal.view.status === 'waiting_browser') {
       internal.view.status = 'cancelled';
       internal.view.finishedAt = new Date().toISOString();
@@ -491,6 +535,10 @@ export class AccountAuthManager {
   stop(): void {
     for (const internal of this.sessions.values()) {
       if (internal.timer) clearTimeout(internal.timer);
+      if (internal.urlSettleTimer) {
+        clearTimeout(internal.urlSettleTimer);
+        internal.urlSettleTimer = undefined;
+      }
       if (internal.view.status === 'pending' || internal.view.status === 'waiting_browser') {
         this.cancelLogin(internal.view.loginId);
       }
