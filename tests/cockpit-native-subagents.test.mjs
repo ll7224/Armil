@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { mkdtempSync, mkdirSync, rmSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, mkdirSync, readFileSync, rmSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
@@ -201,6 +201,81 @@ test('Overview popover converges native subagents and renders right-hand workben
   assert.match(wbHtml, /data-wb-native-subagent="sub-1"/);
   assert.match(wbHtml, /原生子智能体 · 第 1 轮/);
   assert.match(wbHtml, /当前进展：读取 src\/task-center\/agy-live\.ts/);
+
+  // Both collab delegations and native subagents: rendered in TWO distinct sections, never merged into one flat list
+  const bothHtml = sessionOverviewAnchorHtml({
+    open: true,
+    collab: {
+      policy: { enabled: true, maxDelegationsPerChain: 6, maxParallelReadonly: 3 },
+      activeChainId: 'ch_mix',
+      activeChainUsed: 1,
+      activeChainLimit: 6,
+      delegations: [{
+        id: 'dlg-codex-1',
+        parentWorkItemId: 'wi-1',
+        parentStageId: 'st-1',
+        parentAttempt: 1,
+        parentRoundNumber: 2,
+        chainId: 'ch_mix',
+        chainSeq: 1,
+        depth: 1,
+        childWorkItemId: 'wi-c1',
+        childStageId: 'st-c1',
+        targetAgentId: 'codex',
+        targetEngine: 'codex',
+        effectivePermissionMode: 'auto',
+        mode: 'readonly',
+        title: '兜底校验：Armil 核心后端',
+        instruction: 'check',
+        continuedFromRun: 0,
+        status: 'completed',
+        deliveredToParent: true,
+        changedFilesCount: 0,
+        consecutiveFailures: 0,
+        clientRequestId: 'req-1',
+        createdAt: '2026-12-08T03:00:00Z',
+        finishedAt: '2026-12-08T03:10:00Z',
+      }],
+      pendingApprovals: [],
+    },
+    nativeSubagents: [{
+      ...nativeSubagents[0],
+      status: 'completed',
+      liveActivity: '已完成桌面端排查',
+    }],
+    agents: [{ id: 'codex', name: 'Codex', engine: 'codex', role: '校验', models: [] }],
+    isGitRepo: true,
+    workspaceMode: 'worktree',
+    branchLabel: '独立工作树',
+    changes: { additions: 12, deletions: 4 },
+    diffDisabled: false,
+    diffLabel: '查看改动',
+    diffTitle: '查看改动',
+    wbDiffOpen: false,
+    wbCollabOpen: false,
+  });
+  const mixDom = new JSDOM(`<body>${bothHtml}</body>`);
+  const doc = mixDom.window.document;
+  const dlgSec = doc.querySelector('[data-session-ov-section="delegations"]');
+  const nativeSec = doc.querySelector('[data-session-ov-section="native-subagents"]');
+  assert.ok(dlgSec, 'must render dedicated 协作子任务 section');
+  assert.ok(nativeSec, 'must render dedicated 原生子智能体 section');
+  assert.doesNotMatch(bothHtml, /协作与子智能体/, 'must NOT merge collab subtasks and native subagents into one combined section');
+  assert.match(dlgSec.textContent ?? '', /协作子任务/);
+  assert.ok(dlgSec.querySelector('[data-dlg-open="dlg-codex-1"]'), 'collab delegation must live inside 协作子任务 section');
+  assert.equal(dlgSec.querySelector('[data-native-subagent-open]'), null, 'native subagent must NOT leak into 协作子任务 section');
+  assert.match(nativeSec.textContent ?? '', /原生子智能体/);
+  assert.ok(nativeSec.querySelector('[data-native-subagent-open="sub-1"]'), 'native subagent must live inside 原生子智能体 section');
+  assert.equal(nativeSec.querySelector('[data-dlg-open]'), null, 'collab delegation must NOT leak into 原生子智能体 section');
+  const trigger = doc.querySelector('[data-session-overview-toggle]');
+  assert.match(trigger?.textContent ?? '', /1\+1/, 'idle trigger should distinguish collab count + native count');
+  assert.match(trigger?.getAttribute('title') ?? '', /1 个协作子任务 · 1 个原生子智能体/);
+
+  // Overview popover docks to right edge of .session-title-row so it does not cover the conversation column
+  const css = readFileSync(new URL('../desktop/src/cockpit.css', import.meta.url), 'utf8');
+  assert.match(css, /\.session-title-row\s*\{[^}]*position:\s*relative;/);
+  assert.match(css, /\.session-overview-anchor\s*\{[^}]*position:\s*static;/);
+  assert.match(css, /\.session-ov-popover\s*\{[^}]*right:\s*0;/);
 });
 
 test('CockpitApp hides recovery banner, unlocks composer, renders ! fault actions, and invokes retryStageInput', async t => {
@@ -468,6 +543,25 @@ test('LocalStageExecutor feeds active agy subagent transcript mtime into lastAct
     assert.ok(view.lastActivityAt, 'lastActivityAt should be populated');
     const ageMs = Date.now() - Date.parse(view.lastActivityAt);
     assert.ok(ageMs < 15_000, `lastActivityAt should reflect fresh subagent mtime (<15s), got ${Math.round(ageMs / 1000)}s ago`);
+
+    // Regression: appending >600KB of subsequent turns (past the 512KB bounded tail window) MUST NOT lose earlier native subagents
+    const fillerLine = JSON.stringify({
+      step_index: 10,
+      type: 'GENERIC',
+      created_at: new Date().toISOString(),
+      content: 'x'.repeat(32 * 1024),
+    });
+    const extraTurns = [
+      JSON.stringify({ step_index: 4, type: 'SYSTEM_MESSAGE', created_at: new Date().toISOString(), content: `[Message] sender=${subSid} content=Audit finished cleanly` }),
+      JSON.stringify({ step_index: 5, type: 'USER_INPUT', created_at: new Date().toISOString(), content: '后续多轮对话' }),
+      ...Array.from({ length: 22 }, () => fillerLine),
+      JSON.stringify({ step_index: 40, type: 'USER_INPUT', created_at: new Date().toISOString(), content: '最新一轮' }),
+    ].join('\n') + '\n';
+    writeFileSync(parentTranscriptPath, readFileSync(parentTranscriptPath, 'utf8') + extraTurns);
+    const laterView = executor.session(stage);
+    assert.equal(laterView.nativeSubagents?.length, 1, 'earlier native subagent must persist after >600KB of newer transcript turns');
+    assert.equal(laterView.nativeSubagents[0].status, 'completed');
+    assert.match(laterView.nativeSubagents[0].resultSummary ?? '', /Audit finished cleanly/);
   } finally {
     rmSync(root, { recursive: true, force: true });
   }
@@ -502,6 +596,11 @@ test('resolveSafeAgySubagentLogPath blocks cross-session reads, home-wide paths,
     const allowedRoots = [brainRoot, join(isoCli, 'brain')];
     assert.ok(resolveSafeAgySubagentLogPath(`file://${ownTranscript}`, 'sub-own-1', allowedRoots), 'own session transcript must be allowed');
     assert.ok(resolveSafeAgySubagentLogPath(`file://${isoSubPath}`, 'sub-own-1', allowedRoots), 'symlinked isolated agy-home brain must be allowed');
+    // Stale prior-attempt agy-home path that no longer exists on disk should still safely resolve to current allowedBrainRoots for the same convId
+    const staleAttemptUri = `file://${join(root, 'control-a10', 'agy-home', '.gemini', 'antigravity-cli', 'brain', 'sub-own-1', '.system_generated', 'logs', 'transcript.jsonl')}`;
+    assert.ok(resolveSafeAgySubagentLogPath(staleAttemptUri, 'sub-own-1', allowedRoots), 'stale prior-attempt URI for same convId should resolve via allowedBrainRoots');
+    const staleOtherConvUri = `file://${join(root, 'control-a10', 'agy-home', '.gemini', 'antigravity-cli', 'brain', 'sub-other-9', '.system_generated', 'logs', 'transcript.jsonl')}`;
+    assert.equal(resolveSafeAgySubagentLogPath(staleOtherConvUri, 'sub-own-1', allowedRoots), undefined, 'stale URI with mismatched convId must still be blocked');
     assert.equal(resolveSafeAgySubagentLogPath(`file://${otherTranscript}`, 'sub-own-1', allowedRoots), undefined, 'cross-session transcript for another convId must be blocked');
     assert.equal(resolveSafeAgySubagentLogPath(`file://${spoofLink}`, 'sub-own-1', allowedRoots), undefined, 'symlink targeting non-transcript filename must be blocked after realpath');
     assert.equal(resolveSafeAgySubagentLogPath(`file://${ownTranscript}`, '../sub-other-9', allowedRoots), undefined, 'traversal convId must be rejected');

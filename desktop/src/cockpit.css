@@ -740,7 +740,7 @@
 
 /* 会话阅读区、Codex 风格悬浮渐变单行头部与紧凑图标按钮 */
 .session-head { position: absolute; top: 0; left: 0; right: 0; z-index: 12; padding: var(--space-3) var(--space-6) 28px; border-bottom: 0; background: var(--head-fade); pointer-events: none; }
-.session-title-row { display: flex; flex-wrap: nowrap; align-items: center; justify-content: space-between; gap: var(--space-4); min-width: 0; }
+.session-title-row { position: relative; display: flex; flex-wrap: nowrap; align-items: center; justify-content: space-between; gap: var(--space-4); min-width: 0; }
 .session-title-row h1, .session-head-title { flex: 1 1 0; min-width: 0; margin: 0; font: 600 15px/1.35 var(--ui); color: var(--text-primary); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; pointer-events: auto; }
 .session-head-actions { display: inline-flex; flex-wrap: nowrap; align-items: center; justify-content: flex-end; gap: var(--space-1); flex: none; pointer-events: auto; }
 .session-head-icon-btn { position: relative; display: inline-grid; place-items: center; width: 32px; height: 32px; padding: 0; border: 1px solid transparent; border-radius: var(--radius-max); background: transparent; color: var(--text-secondary); cursor: pointer; transition: background-color 140ms var(--ease), color 140ms var(--ease), border-color 140ms var(--ease); }
@@ -3970,11 +3970,11 @@ button.session-switch-row[aria-checked="true"] { background: var(--handoff-soft)
 .session-collab-pill.is-running .collab-pill-quota { color: var(--accent); opacity: 0.85; }
 .collab-pill-elapsed { font-size: 11px; }
 
-/* 方案 B：顶栏右上角统一「工作区改动 + 协作子任务」头像胶囊与 Codex 式速览浮层 */
+/* 方案 B：顶栏右上角统一「工作区改动 + 协作子任务 + 原生子智能体」头像胶囊与靠右侧停靠的速览浮层 */
 .session-overview-anchor {
   --ov-ok: #0d8a5e;
   --ov-warn: #b45d06;
-  position: relative;
+  position: static;
   display: inline-flex;
   align-items: center;
   flex: none;
@@ -4044,6 +4044,9 @@ button.session-switch-row[aria-checked="true"] { background: var(--handoff-soft)
 .session-ov-avatar + .session-ov-avatar { margin-left: -5px; }
 .session-ov-avatar svg { width: 14px; height: 14px; }
 .session-ov-count { font-size: 12px; font-weight: 600; color: inherit; }
+.session-ov-count-native { font-weight: 500; color: var(--text-secondary); margin-left: 1px; }
+.session-ov-trigger.is-open .session-ov-count-native,
+.session-ov-trigger.is-running .session-ov-count-native { color: inherit; opacity: 0.75; }
 .session-ov-elapsed { font-size: 11px; opacity: 0.88; }
 .session-ov-change-dot {
   width: 6px;
@@ -4082,19 +4085,22 @@ button.session-switch-row[aria-checked="true"] { background: var(--handoff-soft)
   top: calc(100% + 8px);
   right: 0;
   z-index: 52;
-  width: 316px;
-  max-width: min(316px, calc(100vw - 24px));
+  width: 328px;
+  max-width: min(328px, 100%);
+  max-height: calc(100vh - 88px);
   border: 1px solid var(--border);
-  border-radius: 14px;
+  border-radius: var(--radius-lg);
   background: var(--canvas);
   box-shadow: var(--popover-shadow);
-  overflow: hidden;
+  overflow-x: hidden;
+  overflow-y: auto;
   display: flex;
   flex-direction: column;
 }
 .session-ov-popover[hidden] { display: none; }
 .session-ov-sec {
-  padding: 11px 14px;
+  flex: none;
+  padding: 12px 16px;
   display: flex;
   flex-direction: column;
   gap: 8px;
@@ -4105,8 +4111,18 @@ button.session-switch-row[aria-checked="true"] { background: var(--handoff-soft)
   align-items: center;
   justify-content: space-between;
   gap: 8px;
-  font-size: 11.5px;
+  font-size: 12px;
   font-weight: 500;
+  color: var(--text-secondary);
+}
+.session-ov-sec-title {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+.session-ov-sec-title svg {
+  flex: none;
   color: var(--text-secondary);
 }
 .session-ov-link-cue { color: var(--text-secondary); opacity: 0.85; }
@@ -4156,7 +4172,7 @@ button.session-switch-row[aria-checked="true"] { background: var(--handoff-soft)
   display: flex;
   flex-direction: column;
   gap: 4px;
-  max-height: 220px;
+  max-height: 200px;
   overflow-y: auto;
 }
 .session-ov-sub-item {
@@ -4165,15 +4181,15 @@ button.session-switch-row[aria-checked="true"] { background: var(--handoff-soft)
   align-items: center;
   justify-content: space-between;
   gap: 8px;
-  padding: 7px 9px;
-  border: 0;
+  padding: 8px 12px;
+  border: 1px solid transparent;
   border-radius: var(--radius-sm);
   background: var(--surface);
   color: var(--text-primary);
   font: 500 12px/1.35 var(--ui);
   text-align: left;
   cursor: pointer;
-  transition: background-color 140ms var(--ease);
+  transition: background-color 140ms var(--ease), border-color 140ms var(--ease);
 }
 .session-ov-sub-item:hover { background: var(--surface-hover); }
 .session-ov-sub-l {
@@ -4210,6 +4226,7 @@ button.session-switch-row[aria-checked="true"] { background: var(--handoff-soft)
   color: var(--text-secondary);
 }
 .session-ov-foot {
+  flex: none;
   padding: 8px 12px;
   border-top: 1px solid var(--border);
   background: var(--surface);
@@ -4885,28 +4902,53 @@ button.session-user-fault-dot:disabled { opacity: 0.45; cursor: default; }
 /* ======================== 顶栏总览与右侧工作台：原生子智能体收敛 ======================== */
 .session-ov-sub-item.is-native {
   align-items: flex-start;
-  padding-top: 7px;
-  padding-bottom: 7px;
+  padding: 8px 12px;
+  border: 1px solid var(--border);
+  background: var(--canvas);
+}
+.session-ov-sub-item.is-native .session-ov-sub-l {
+  align-items: flex-start;
+}
+.session-ov-sub-item.is-native .agent-engine-mark {
+  margin-top: 1px;
+}
+.session-ov-sub-item.is-native:hover {
+  background: var(--surface);
 }
 .session-ov-sub-copy {
   display: flex;
   flex-direction: column;
-  gap: 2px;
+  gap: 4px;
   min-width: 0;
+  flex: 1 1 auto;
+}
+.session-ov-sub-title-row {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  max-width: 100%;
 }
 .session-ov-sub-tag {
+  flex: none;
+  padding: 1px 6px;
+  border-radius: var(--radius-sm);
+  background: var(--surface);
   font-size: 11px;
-  font-weight: 400;
+  font-weight: 500;
   color: var(--text-secondary);
-  margin-left: 4px;
+}
+.session-ov-sub-item.is-native:hover .session-ov-sub-tag {
+  background: var(--surface-hover);
 }
 .session-ov-sub-activity {
-  font-size: 11.5px;
+  font-size: 12px;
+  font-weight: 400;
   color: var(--text-secondary);
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
-  max-width: 200px;
+  max-width: 100%;
 }
 .wb-native-sub-body {
   padding: 16px;

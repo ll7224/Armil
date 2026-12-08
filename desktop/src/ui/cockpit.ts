@@ -2977,8 +2977,8 @@ export class CockpitApp {
         ? '中转接入 · 额度由服务端管理'
         : status.quotaState === 'unsupported'
           ? 'CLI 未提供剩余额度接口'
-          : '暂未获取到额度信息';
-      quotaHtml = `<div class="cockpit-engine-fallback"><span class="cockpit-engine-fallback-state">${esc(quotaNote)}</span><span class="cockpit-engine-fallback-meta n">${status.modelCount} 模型</span></div>`;
+          : status.quotaError || '暂未获取到额度信息';
+      quotaHtml = `<div class="cockpit-engine-fallback"><span class="cockpit-engine-fallback-state" title="${esc(quotaNote)}">${esc(quotaNote)}</span><span class="cockpit-engine-fallback-meta n">${status.modelCount} 模型</span></div>`;
     }
 
     const usage = status.usageSummary;
@@ -3193,6 +3193,7 @@ export class CockpitApp {
             accountLabel: item.accountLabel,
             quotaState: item.quotaState,
             quota: item.quota,
+            quotaError: item.quotaError,
             modelCount: item.modelCount,
             skillCount: item.skillCount,
             skillErrorCount: item.skillErrorCount,

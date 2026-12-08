@@ -145,23 +145,43 @@ export function resolveSafeAgySubagentLogPath(
   }
   if (!isAbsolute(filePath)) return undefined;
   const normalized = resolve(filePath);
-  if (!existsSync(normalized)) return undefined;
-  let realFile: string;
-  try {
-    realFile = realpathSync(normalized);
-  } catch {
+  const validateExisting = (candidate: string): string | undefined => {
+    if (!existsSync(candidate)) return undefined;
+    let realFile: string;
+    try {
+      realFile = realpathSync(candidate);
+    } catch {
+      return undefined;
+    }
+    const fileBase = basename(realFile);
+    if (fileBase !== 'transcript.jsonl' && fileBase !== 'transcript_full.jsonl') return undefined;
+    const realDir = dirname(realFile);
+    for (const root of allowedBrainRoots) {
+      if (!root) continue;
+      try {
+        const realRoot = existsSync(root) ? realpathSync(root) : resolve(root);
+        const expectedDir = join(realRoot, convId, '.system_generated', 'logs');
+        if (realDir === expectedDir) return realFile;
+      } catch { /* ignore unreadable root candidate */ }
+    }
+    return undefined;
+  };
+  const direct = validateExisting(normalized);
+  if (direct) return direct;
+  // 跨 attempt 续接或历史隔离 agy-home 目录已清理时：仅当原 URI 路径严格形如 .../<convId>/.system_generated/logs/transcript[_full].jsonl 时，
+  // 才在当前 allowedBrainRoots 下按同一 convId + 文件名重新定位并执行完全相同的 realpath 校验
+  const rawBase = basename(normalized);
+  if (rawBase !== 'transcript.jsonl' && rawBase !== 'transcript_full.jsonl') return undefined;
+  const logsDir = dirname(normalized);
+  const sysDir = dirname(logsDir);
+  const convDir = dirname(sysDir);
+  if (basename(logsDir) !== 'logs' || basename(sysDir) !== '.system_generated' || basename(convDir) !== convId) {
     return undefined;
   }
-  const fileBase = basename(realFile);
-  if (fileBase !== 'transcript.jsonl' && fileBase !== 'transcript_full.jsonl') return undefined;
-  const realDir = dirname(realFile);
   for (const root of allowedBrainRoots) {
     if (!root) continue;
-    try {
-      const realRoot = existsSync(root) ? realpathSync(root) : resolve(root);
-      const expectedDir = join(realRoot, convId, '.system_generated', 'logs');
-      if (realDir === expectedDir) return realFile;
-    } catch { /* ignore unreadable root candidate */ }
+    const fallback = validateExisting(join(root, convId, '.system_generated', 'logs', rawBase));
+    if (fallback) return fallback;
   }
   return undefined;
 }
@@ -265,90 +285,62 @@ function extractRecordCallId(obj: Record<string, unknown>): string | undefined {
   return undefined;
 }
 
-/** 从 agy 父会话 transcript 与轮次中提取所有原生 invoke_subagent 子智能体及其实时状态 */
-export function extractAgyNativeSubagents(params: {
-  transcriptText?: string;
-  rounds: readonly SessionRound[];
-  agyHome?: string;
-  allowedBrainRoots?: readonly string[];
-  sessionRunning: boolean;
-}): AgyNativeSubagentsResult {
-  const { transcriptText, rounds, agyHome, sessionRunning } = params;
-  const brainRoots = params.allowedBrainRoots?.length
-    ? [...params.allowedBrainRoots]
-    : agyHome
-      ? [join(agyHome, '.gemini', 'antigravity-cli', 'brain')]
-      : [];
-  const byId = new Map<string, NativeSubagentRecord & { _logPath?: string }>();
-  const order: string[] = [];
+interface PendingAgyToolSlot {
+  isSubagent: boolean;
+  callId?: string;
+  expectedStepIndex?: number;
+  launch?: {
+    role: string;
+    typeName?: string;
+    title: string;
+    model?: string;
+    roundNumber: number;
+    startedAt?: string;
+  };
+}
 
-  // 1. 优先采信 ACP 结构化工具回执（每条 step 已由 agy 运行时按 toolCallId 精确绑定父子归属）
-  for (const round of rounds) {
-    for (const step of round.steps) {
-      if (!/^(?:default_api:)?invoke_subagent\b/i.test(step.name.trim())) continue;
-      if (step.status === 'failed') continue;
-      const payload = typeof step.output === 'string' ? extractJsonObjectFromText(step.output) : undefined;
-      const convId = typeof payload?.conversationId === 'string' ? payload.conversationId.trim() : '';
-      const recordId = convId || step.id;
-      if (!recordId || byId.has(recordId)) continue;
-      const input = step.input ?? {};
-      const role = unquoteArg(input.Role) || unquoteArg(input.TypeName) || '子智能体';
-      const typeName = unquoteArg(input.TypeName) || undefined;
-      const prompt = unquoteArg(input.Prompt);
-      const model = unquoteArg(input.Model);
-      const logUri = convId && typeof payload?.logAbsoluteUri === 'string' ? payload.logAbsoluteUri : '';
-      const logPath = convId && logUri ? resolveSafeAgySubagentLogPath(logUri, convId, brainRoots) : undefined;
-      byId.set(recordId, {
-        id: recordId,
-        engine: 'agy',
-        role,
-        ...(typeName ? { typeName } : {}),
-        title: firstMeaningfulLine(prompt, 90) || role,
-        ...(model && model !== 'inherit' ? { model } : {}),
-        roundNumber: round.number,
-        status: round.state === 'running' ? 'running' : round.state === 'interrupted' ? 'cancelled' : 'completed',
-        ...(round.inputs[0]?.at ? { startedAt: round.inputs[0].at } : {}),
-        ...(logPath ? { _logPath: logPath } : {}),
-      });
-      order.push(recordId);
-    }
-  }
+interface TrackedAgySubagent {
+  record: NativeSubagentRecord;
+  logUri?: string;
+  verifiedOwnership: boolean;
+}
 
-  // 2. 解析父会话 transcript：按当前 PLANNER_RESPONSE 的调用批次严格对齐槽位，跨轮/新响应立即清零
-  if (transcriptText) {
-    interface PendingToolSlot {
-      isSubagent: boolean;
-      callId?: string;
-      expectedStepIndex?: number;
-      launch?: {
-        role: string;
-        typeName?: string;
-        title: string;
-        model?: string;
-        roundNumber: number;
-        startedAt?: string;
-      };
-    }
-    let pendingBatch: PendingToolSlot[] = [];
-    let batchHadMultipleSubagents = false;
-    let roundCounter = 0;
+/**
+ * agy 父会话 transcript 增量追踪器：
+ * 按字节游标增量扫过完整 transcript_full.jsonl，既避免大文件每轮重读、又不因 512KB 尾部窗口截断而丢失早期轮次的原生子智能体。
+ */
+export class AgyNativeSubagentTracker {
+  private readonly byId = new Map<string, TrackedAgySubagent>();
+  private readonly order: string[] = [];
+  private pendingBatch: PendingAgyToolSlot[] = [];
+  private batchHadMultipleSubagents = false;
+  private roundCounter = 0;
 
-    for (const rawLine of transcriptText.split('\n')) {
+  feedLines(lines: readonly string[]): void {
+    for (const rawLine of lines) {
       const trimmed = rawLine.trim();
       if (!trimmed.startsWith('{')) continue;
+      if (
+        this.pendingBatch.length === 0
+        && !trimmed.includes('"USER_INPUT"')
+        && !trimmed.includes('invoke_subagent')
+        && !trimmed.includes('"SYSTEM_MESSAGE"')
+      ) {
+        continue;
+      }
       let rec: Record<string, unknown>;
       try { rec = JSON.parse(trimmed) as Record<string, unknown>; } catch { continue; }
       const ts = typeof rec.created_at === 'string' ? rec.created_at : undefined;
       if (rec.type === 'USER_INPUT') {
-        pendingBatch = [];
-        batchHadMultipleSubagents = false;
-        roundCounter++;
+        this.pendingBatch = [];
+        this.batchHadMultipleSubagents = false;
+        this.roundCounter++;
         continue;
       }
       if (rec.type === 'PLANNER_RESPONSE') {
         // 新一轮模型规划到来即清空上一批未完成槽位，杜绝失败/未回执调用被后续无关 GENERIC 误领
-        pendingBatch = [];
-        batchHadMultipleSubagents = false;
+        this.pendingBatch = [];
+        this.batchHadMultipleSubagents = false;
         if (Array.isArray(rec.tool_calls)) {
           const baseStepIndex = typeof rec.step_index === 'number' && Number.isInteger(rec.step_index) ? rec.step_index : undefined;
           let subagentCount = 0;
@@ -360,7 +352,7 @@ export function extractAgyNativeSubagents(params: {
             const callId = extractRecordCallId(call);
             const expectedStepIndex = baseStepIndex !== undefined ? baseStepIndex + 1 + idx : undefined;
             if (!isSubagent) {
-              pendingBatch.push({ isSubagent: false, ...(callId ? { callId } : {}), ...(expectedStepIndex !== undefined ? { expectedStepIndex } : {}) });
+              this.pendingBatch.push({ isSubagent: false, ...(callId ? { callId } : {}), ...(expectedStepIndex !== undefined ? { expectedStepIndex } : {}) });
               return;
             }
             subagentCount++;
@@ -371,7 +363,7 @@ export function extractAgyNativeSubagents(params: {
             const typeName = unquoteArg(args.TypeName) || undefined;
             const prompt = unquoteArg(args.Prompt);
             const model = unquoteArg(args.Model);
-            pendingBatch.push({
+            this.pendingBatch.push({
               isSubagent: true,
               ...(callId ? { callId } : {}),
               ...(expectedStepIndex !== undefined ? { expectedStepIndex } : {}),
@@ -380,37 +372,37 @@ export function extractAgyNativeSubagents(params: {
                 typeName,
                 title: firstMeaningfulLine(prompt, 90) || role,
                 ...(model && model !== 'inherit' ? { model } : {}),
-                roundNumber: Math.max(1, roundCounter),
+                roundNumber: Math.max(1, this.roundCounter),
                 ...(ts ? { startedAt: ts } : {}),
               },
             });
           });
-          batchHadMultipleSubagents = subagentCount > 1;
+          this.batchHadMultipleSubagents = subagentCount > 1;
         }
         continue;
       }
       if (rec.type === 'GENERIC' && typeof rec.content === 'string') {
-        if (!pendingBatch.length) continue;
+        if (!this.pendingBatch.length) continue;
         const recCallId = extractRecordCallId(rec);
         const recStepIndex = typeof rec.step_index === 'number' && Number.isInteger(rec.step_index) ? rec.step_index : undefined;
         let matchedIdx = -1;
         let verifiedOwnership = false;
         if (recCallId) {
-          matchedIdx = pendingBatch.findIndex(slot => slot.callId === recCallId);
+          matchedIdx = this.pendingBatch.findIndex(slot => slot.callId === recCallId);
           if (matchedIdx >= 0) verifiedOwnership = true;
         }
         if (matchedIdx < 0 && recStepIndex !== undefined) {
-          matchedIdx = pendingBatch.findIndex(slot => slot.expectedStepIndex === recStepIndex);
+          matchedIdx = this.pendingBatch.findIndex(slot => slot.expectedStepIndex === recStepIndex);
           if (matchedIdx >= 0) verifiedOwnership = true;
         }
         if (matchedIdx < 0) {
           // 既无 callId 匹配、又与批次 expectedStepIndex 不符时绝不冒领槽位；仅当双方均无索引且非多子代理并行时按位置消费
-          const hasAnyIndex = recCallId !== undefined || recStepIndex !== undefined || pendingBatch.some(slot => slot.callId !== undefined || slot.expectedStepIndex !== undefined);
+          const hasAnyIndex = recCallId !== undefined || recStepIndex !== undefined || this.pendingBatch.some(slot => slot.callId !== undefined || slot.expectedStepIndex !== undefined);
           if (hasAnyIndex) continue;
           matchedIdx = 0;
           verifiedOwnership = false;
         }
-        const [slot] = pendingBatch.splice(matchedIdx, 1);
+        const [slot] = this.pendingBatch.splice(matchedIdx, 1);
         if (!slot?.isSubagent || !slot.launch) continue;
         const recStatus = typeof rec.status === 'string' ? rec.status.toUpperCase() : '';
         if (recStatus === 'ERROR' || recStatus === 'FAILED') continue;
@@ -419,38 +411,40 @@ export function extractAgyNativeSubagents(params: {
         const payload = extractJsonObjectFromText(content);
         const convId = typeof payload?.conversationId === 'string' ? payload.conversationId.trim() : '';
         if (!convId) continue;
-        // 未通过 callId / 精确 step_index / ACP 回执证明父子归属时（尤其并行多子代理无索引乱序），
+        // 未通过 callId / 精确 step_index 证明父子归属时（尤其并行多子代理无索引乱序），
         // 禁止盲读磁盘日志，仅在单子代理无歧义时保留展示记录
-        if (!verifiedOwnership && batchHadMultipleSubagents && !byId.has(convId)) continue;
-        const logUri = typeof payload?.logAbsoluteUri === 'string' ? payload.logAbsoluteUri : '';
-        const logPath = verifiedOwnership && logUri ? resolveSafeAgySubagentLogPath(logUri, convId, brainRoots) : undefined;
-        const existing = byId.get(convId);
+        if (!verifiedOwnership && this.batchHadMultipleSubagents && !this.byId.has(convId)) continue;
+        const logUri = typeof payload?.logAbsoluteUri === 'string' ? payload.logAbsoluteUri : undefined;
+        const existing = this.byId.get(convId);
         if (!existing) {
-          const record: NativeSubagentRecord & { _logPath?: string } = {
-            id: convId,
-            engine: 'agy',
-            role: slot.launch.role,
-            ...(slot.launch.typeName ? { typeName: slot.launch.typeName } : {}),
-            title: slot.launch.title,
-            ...(slot.launch.model ? { model: slot.launch.model } : {}),
-            roundNumber: slot.launch.roundNumber,
-            status: 'running',
-            ...(slot.launch.startedAt ?? ts ? { startedAt: slot.launch.startedAt ?? ts } : {}),
-            ...(ts ? { lastActivityAt: ts } : {}),
-            ...(logPath ? { _logPath: logPath } : {}),
-          };
-          byId.set(convId, record);
-          order.push(convId);
-        } else if (logPath && !existing._logPath) {
-          existing._logPath = logPath;
+          this.byId.set(convId, {
+            record: {
+              id: convId,
+              engine: 'agy',
+              role: slot.launch.role,
+              ...(slot.launch.typeName ? { typeName: slot.launch.typeName } : {}),
+              title: slot.launch.title,
+              ...(slot.launch.model ? { model: slot.launch.model } : {}),
+              roundNumber: slot.launch.roundNumber,
+              status: 'running',
+              ...(slot.launch.startedAt ?? ts ? { startedAt: slot.launch.startedAt ?? ts } : {}),
+              ...(ts ? { lastActivityAt: ts } : {}),
+            },
+            ...(logUri ? { logUri } : {}),
+            verifiedOwnership,
+          });
+          this.order.push(convId);
+        } else {
+          if (verifiedOwnership) existing.verifiedOwnership = true;
+          if (logUri && !existing.logUri) existing.logUri = logUri;
         }
         continue;
       }
       if (rec.type === 'SYSTEM_MESSAGE' && typeof rec.content === 'string') {
         const content = rec.content;
         const sender = AGY_SENDER_RE.exec(content)?.[1];
-        if (sender && byId.has(sender)) {
-          const sub = byId.get(sender)!;
+        if (sender && this.byId.has(sender)) {
+          const sub = this.byId.get(sender)!.record;
           if (ts) sub.lastActivityAt = ts;
           const msgBody = AGY_CONTENT_RE.exec(content)?.[1]?.trim();
           const firstLine = firstMeaningfulLine(msgBody ?? content, 120);
@@ -473,10 +467,10 @@ export function extractAgyNativeSubagents(params: {
           continue;
         }
         if (/All your subagents and background tasks have been stopped/i.test(content)) {
-          for (const sub of byId.values()) {
-            if (sub.status === 'running') {
-              sub.status = 'cancelled';
-              if (ts) sub.completedAt = ts;
+          for (const tracked of this.byId.values()) {
+            if (tracked.record.status === 'running') {
+              tracked.record.status = 'cancelled';
+              if (ts) tracked.record.completedAt = ts;
             }
           }
         }
@@ -484,55 +478,146 @@ export function extractAgyNativeSubagents(params: {
     }
   }
 
-  const activeLogPaths: string[] = [];
-  let latestActiveMtimeMs: number | undefined;
+  snapshot(params: {
+    rounds: readonly SessionRound[];
+    agyHome?: string;
+    allowedBrainRoots?: readonly string[];
+    sessionRunning: boolean;
+  }): AgyNativeSubagentsResult {
+    const { rounds, agyHome, sessionRunning } = params;
+    const brainRoots = params.allowedBrainRoots?.length
+      ? [...params.allowedBrainRoots]
+      : agyHome
+        ? [join(agyHome, '.gemini', 'antigravity-cli', 'brain')]
+        : [];
+    const byId = new Map<string, NativeSubagentRecord & { _logPath?: string }>();
+    const order: string[] = [];
 
-  for (const id of order) {
-    const sub = byId.get(id)!;
-    // 若父会话不再运行且该子代理未收到明确完成信号，根据所属轮次收敛终态
-    const ownerRound = rounds.find(r => r.number === sub.roundNumber);
-    if (sub.status === 'running' && (!sessionRunning || (ownerRound && ownerRound.state !== 'running'))) {
-      sub.status = ownerRound?.state === 'interrupted' ? 'cancelled' : 'completed';
+    // 1. 优先采信 ACP 结构化工具回执（每条 step 已由 agy 运行时按 toolCallId 精确绑定父子归属）
+    for (const round of rounds) {
+      for (const step of round.steps) {
+        if (step.status === 'failed') continue;
+        const rawOut = typeof step.output === 'string' ? step.output.trimStart() : '';
+        const nameMatches = /^(?:default_api:)?invoke_subagent\b/i.test(step.name.trim());
+        const input = step.input ?? {};
+        const receiptMatches = !nameMatches && AGY_CREATED_RECEIPT_RE.test(rawOut)
+          && (typeof input.Role === 'string' || typeof input.TypeName === 'string' || typeof input.Prompt === 'string');
+        if (!nameMatches && !receiptMatches) continue;
+        const payload = rawOut ? extractJsonObjectFromText(rawOut) : undefined;
+        const convId = typeof payload?.conversationId === 'string' ? payload.conversationId.trim() : '';
+        const recordId = convId || step.id;
+        if (!recordId || byId.has(recordId)) continue;
+        const role = unquoteArg(input.Role) || unquoteArg(input.TypeName) || '子智能体';
+        const typeName = unquoteArg(input.TypeName) || undefined;
+        const prompt = unquoteArg(input.Prompt);
+        const model = unquoteArg(input.Model);
+        const logUri = convId && typeof payload?.logAbsoluteUri === 'string' ? payload.logAbsoluteUri : '';
+        const logPath = convId && logUri ? resolveSafeAgySubagentLogPath(logUri, convId, brainRoots) : undefined;
+        byId.set(recordId, {
+          id: recordId,
+          engine: 'agy',
+          role,
+          ...(typeName ? { typeName } : {}),
+          title: firstMeaningfulLine(prompt, 90) || role,
+          ...(model && model !== 'inherit' ? { model } : {}),
+          roundNumber: round.number,
+          status: round.state === 'running' ? 'running' : round.state === 'interrupted' ? 'cancelled' : 'completed',
+          ...(round.inputs[0]?.at ? { startedAt: round.inputs[0].at } : {}),
+          ...(logPath ? { _logPath: logPath } : {}),
+        });
+        order.push(recordId);
+      }
     }
-    if (sub._logPath) {
-      if (sub.status === 'running') activeLogPaths.push(sub._logPath);
-      const tail = readSubagentTranscriptTail(sub._logPath);
-      if (tail) {
-        if (sub.status === 'running' && (latestActiveMtimeMs === undefined || tail.mtimeMs > latestActiveMtimeMs)) {
-          latestActiveMtimeMs = tail.mtimeMs;
-        }
-        const parsed = parseAgySubagentTail(tail.text);
-        if (parsed.recentSteps.length) {
-          sub.recentSteps = parsed.recentSteps.map(s => (sub.status !== 'running' && s.status === 'running' ? { ...s, status: sub.status === 'cancelled' ? 'failed' : 'ok' } : s));
-        }
-        if (parsed.toolCallCount > 0) sub.toolCallCount = parsed.toolCallCount;
-        if (parsed.lastTimestamp && (!sub.lastActivityAt || Date.parse(parsed.lastTimestamp) > Date.parse(sub.lastActivityAt))) {
-          sub.lastActivityAt = parsed.lastTimestamp;
-        }
-        if (tail.mtimeMs > 0) {
-          const mtimeIso = new Date(Math.min(Date.now(), tail.mtimeMs)).toISOString();
-          if (!sub.lastActivityAt || Date.parse(mtimeIso) > Date.parse(sub.lastActivityAt)) {
-            sub.lastActivityAt = mtimeIso;
+
+    // 2. 合并增量追踪器中的父会话 transcript 记录（克隆副本，不污染持久化增量状态）
+    for (const id of this.order) {
+      const tracked = this.byId.get(id)!;
+      const logPath = tracked.verifiedOwnership && tracked.logUri
+        ? resolveSafeAgySubagentLogPath(tracked.logUri, id, brainRoots)
+        : undefined;
+      const existing = byId.get(id);
+      if (!existing) {
+        byId.set(id, {
+          ...tracked.record,
+          ...(logPath ? { _logPath: logPath } : {}),
+        });
+        order.push(id);
+      } else {
+        if (logPath && !existing._logPath) existing._logPath = logPath;
+        // 增量追踪器若有来自 SYSTEM_MESSAGE 的明确终态、摘要或活动时间，优先补齐到 ACP 记录上
+        if (tracked.record.status !== 'running') existing.status = tracked.record.status;
+        if (tracked.record.completedAt && !existing.completedAt) existing.completedAt = tracked.record.completedAt;
+        if (tracked.record.lastActivityAt && !existing.lastActivityAt) existing.lastActivityAt = tracked.record.lastActivityAt;
+        if (tracked.record.resultSummary && !existing.resultSummary) existing.resultSummary = tracked.record.resultSummary;
+        if (tracked.record.liveActivity && !existing.liveActivity) existing.liveActivity = tracked.record.liveActivity;
+      }
+    }
+
+    const activeLogPaths: string[] = [];
+    let latestActiveMtimeMs: number | undefined;
+
+    for (const id of order) {
+      const sub = byId.get(id)!;
+      // 若父会话不再运行且该子代理未收到明确完成信号，根据所属轮次收敛终态
+      const ownerRound = rounds.find(r => r.number === sub.roundNumber);
+      if (sub.status === 'running' && (!sessionRunning || (ownerRound && ownerRound.state !== 'running'))) {
+        sub.status = ownerRound?.state === 'interrupted' ? 'cancelled' : 'completed';
+      }
+      if (sub._logPath) {
+        if (sub.status === 'running') activeLogPaths.push(sub._logPath);
+        const tail = readSubagentTranscriptTail(sub._logPath);
+        if (tail) {
+          if (sub.status === 'running' && (latestActiveMtimeMs === undefined || tail.mtimeMs > latestActiveMtimeMs)) {
+            latestActiveMtimeMs = tail.mtimeMs;
           }
-        }
-        if (sub.status === 'running' && parsed.liveActivity) {
-          sub.liveActivity = parsed.liveActivity;
-        } else if (!sub.resultSummary && parsed.lastResponseText) {
-          sub.resultSummary = clipText(parsed.lastResponseText, MAX_SUMMARY_CHARS);
-          if (!sub.liveActivity) sub.liveActivity = firstMeaningfulLine(parsed.lastResponseText, 76);
+          const parsed = parseAgySubagentTail(tail.text);
+          if (parsed.recentSteps.length) {
+            sub.recentSteps = parsed.recentSteps.map(s => (sub.status !== 'running' && s.status === 'running' ? { ...s, status: sub.status === 'cancelled' ? 'failed' : 'ok' } : s));
+          }
+          if (parsed.toolCallCount > 0) sub.toolCallCount = parsed.toolCallCount;
+          if (parsed.lastTimestamp && (!sub.lastActivityAt || Date.parse(parsed.lastTimestamp) > Date.parse(sub.lastActivityAt))) {
+            sub.lastActivityAt = parsed.lastTimestamp;
+          }
+          if (tail.mtimeMs > 0) {
+            const mtimeIso = new Date(Math.min(Date.now(), tail.mtimeMs)).toISOString();
+            if (!sub.lastActivityAt || Date.parse(mtimeIso) > Date.parse(sub.lastActivityAt)) {
+              sub.lastActivityAt = mtimeIso;
+            }
+          }
+          if (sub.status === 'running' && parsed.liveActivity) {
+            sub.liveActivity = parsed.liveActivity;
+          } else if (!sub.resultSummary && parsed.lastResponseText) {
+            sub.resultSummary = clipText(parsed.lastResponseText, MAX_SUMMARY_CHARS);
+            if (!sub.liveActivity) sub.liveActivity = firstMeaningfulLine(parsed.lastResponseText, 76);
+          }
         }
       }
     }
-  }
 
-  return {
-    subagents: order.map(id => {
-      const { _logPath: _ignored, ...pub } = byId.get(id)!;
-      return pub;
-    }),
-    activeLogPaths,
-    latestActiveMtimeMs,
-  };
+    return {
+      subagents: order.map(id => {
+        const { _logPath: _ignored, ...pub } = byId.get(id)!;
+        return pub;
+      }),
+      activeLogPaths,
+      latestActiveMtimeMs,
+    };
+  }
+}
+
+/** 从 agy 父会话 transcript 与轮次中提取所有原生 invoke_subagent 子智能体及其实时状态 */
+export function extractAgyNativeSubagents(params: {
+  transcriptText?: string;
+  rounds: readonly SessionRound[];
+  agyHome?: string;
+  allowedBrainRoots?: readonly string[];
+  sessionRunning: boolean;
+}): AgyNativeSubagentsResult {
+  const tracker = new AgyNativeSubagentTracker();
+  if (params.transcriptText) {
+    tracker.feedLines(params.transcriptText.split('\n'));
+  }
+  return tracker.snapshot(params);
 }
 
 interface TrackedClaudeStep {

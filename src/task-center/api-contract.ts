@@ -906,6 +906,7 @@ export const CockpitEngineStatusSchema = z.object({
     spendControlReached: z.boolean().optional(),
     creditsSummary: z.string().optional(),
   }).optional(),
+  quotaError: z.string().optional(),
   modelCount: z.number().int().min(0),
   skillCount: z.number().int().min(0).optional(),
   skillErrorCount: z.number().int().min(0).optional(),

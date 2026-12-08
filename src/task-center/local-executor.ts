@@ -33,7 +33,8 @@ import {
   type SessionCollaborationState,
 } from './delegation.js';
 import { createCodexReplayParser, parseCodexRolloutContextUsage, parseCodexRolloutRounds, type CodexReplayParser } from './codex-session.js';
-import { ClaudeNativeSubagentTracker, extractAgyNativeSubagents, extractCodexNativeSubagents } from './native-subagents.js';
+import { AgyNativeSubagentTracker, ClaudeNativeSubagentTracker, extractAgyNativeSubagents, extractCodexNativeSubagents, type AgyNativeSubagentsResult } from './native-subagents.js';
+import { withSystemProxyEnv } from './system-proxy.js';
 import { buildRoundError, buildSessionSystemEventsState, classifySessionFault, cloneSessionGoalState, CODEX_THREAD_STATUS_PROMPT, createClaudeReplayParser, goalCapabilitiesForEngine, inputActor, inputAttachments, inputClientId, inputSkills, mergeSessionContextUsage, parseClaudeProjectContextUsage, parseClaudeProjectRounds, redactSessionSecrets, roundHasSideEffects, selectSingleRequestMetric, SESSION_STATUS_PROMPT, syncRoundInputDelivery, type IncrementalReplayParser, type NativeSubagentRecord, type SessionContextUsage, type SessionFault, type SessionGoalState, type SessionInput, type SessionRound, type SessionRoundError, type SessionRoundHandoff, type SessionRoundRetrySource, type SessionState, type SessionSystemEvent, type SingleRequestMetric } from './session.js';
 import { coerceStoredPermissionMode, defaultPermissionModeForEngine, normalizePermissionMode, type AgyPermissionMode, type CockpitPermissionMode, type UnifiedCockpitPermissionMode } from './permission.js';
 import { adaptEffortForModel, classifyRuntimeAlert, codexConfigFingerprint, codexConfigWatchFiles, isSessionModelEngine, normalizeRequestedEffort, normalizeRequestedModel, validateSessionEffort, validateSessionModel, type LocalModelCatalog, type SessionModelEngine, type SessionModelOption } from './session-model.js';
@@ -817,6 +818,15 @@ export class LocalStageExecutor implements StageExecutor {
     text: string;
     turnMetrics?: AgyTranscriptTurnMetrics[];
     contextUsage?: SessionContextUsage | null;
+  }>();
+  /** Incremental byte-offset tracker for agy parent transcripts so earlier-round native subagents never vanish past the 512KB tail window. */
+  private readonly agySubagentTrackerCache = new Map<string, {
+    ino: number;
+    offset: number;
+    checkedSize: number;
+    checkedMtimeMs: number;
+    eofLineFed?: string;
+    tracker: AgyNativeSubagentTracker;
   }>();
   /** Incremental byte-offset + indexed cache for per-request millisecond timing metrics recorded by agent-os-relay. */
   private readonly relayRequestMetricsCache = new Map<string, RelayRequestMetricsIndex>();
@@ -2755,7 +2765,7 @@ export class LocalStageExecutor implements StageExecutor {
       mkdirSync(dirname(logPath), { recursive: true, mode: 0o700 });
       stdout = openSync(logPath, 'a', 0o600);
       stderr = openSync(join(dirname(logPath), `attempt-${stage.attempts}.stderr.log`), 'a', 0o600);
-      const env: NodeJS.ProcessEnv = { ...accountMergedEnv, ...(isolatedAgyEnv ?? {}) };
+      const env: NodeJS.ProcessEnv = withSystemProxyEnv({ ...accountMergedEnv, ...(isolatedAgyEnv ?? {}) });
       delete env.CLAUDECODE; delete env.CLAUDE_CODE_ENTRYPOINT;
       // 机械级深度=1 守卫：子会话清除所有 YANSHI_COLLAB_* 环境变量并剥离 local-bin；仅开启协作的父会话注入轻 CLI 与 File-Box 凭据
       delete env.YANSHI_COLLAB_DIR;
@@ -4274,6 +4284,121 @@ export class LocalStageExecutor implements StageExecutor {
     return entry;
   }
 
+  private resolveAgyTranscriptFile(sessionId: string | undefined, record: LocalRecord): string | undefined {
+    if (!sessionId) return undefined;
+    const primary = agyTranscriptPath(this.agyHome(), sessionId);
+    if (existsSync(primary)) return primary;
+    for (const root of this.agyAllowedBrainRoots(record)) {
+      const full = join(root, sessionId, '.system_generated', 'logs', 'transcript_full.jsonl');
+      if (existsSync(full)) return full;
+      const compact = join(root, sessionId, '.system_generated', 'logs', 'transcript.jsonl');
+      if (existsSync(compact)) return compact;
+    }
+    return undefined;
+  }
+
+  private readAgyNativeSubagents(
+    sessionId: string | undefined,
+    record: LocalRecord,
+    rounds: readonly SessionRound[],
+    sessionRunning: boolean,
+  ): AgyNativeSubagentsResult {
+    const allowedBrainRoots = this.agyAllowedBrainRoots(record);
+    const filePath = this.resolveAgyTranscriptFile(sessionId, record);
+    if (!filePath) {
+      return extractAgyNativeSubagents({ rounds, allowedBrainRoots, sessionRunning });
+    }
+    let stat;
+    try {
+      stat = statSync(filePath);
+    } catch {
+      return extractAgyNativeSubagents({ rounds, allowedBrainRoots, sessionRunning });
+    }
+    if (!stat.isFile()) {
+      return extractAgyNativeSubagents({ rounds, allowedBrainRoots, sessionRunning });
+    }
+    let entry = this.agySubagentTrackerCache.get(filePath);
+    if (!entry || entry.ino !== stat.ino || stat.size < entry.offset) {
+      entry = {
+        ino: stat.ino,
+        offset: 0,
+        checkedSize: -1,
+        checkedMtimeMs: -1,
+        tracker: new AgyNativeSubagentTracker(),
+      };
+    }
+    this.agySubagentTrackerCache.delete(filePath);
+    this.agySubagentTrackerCache.set(filePath, entry);
+    if (this.agySubagentTrackerCache.size > 40) {
+      this.agySubagentTrackerCache.delete(this.agySubagentTrackerCache.keys().next().value!);
+    }
+
+    if (stat.size !== entry.checkedSize || stat.mtimeMs !== entry.checkedMtimeMs) {
+      const CHUNK_BYTES = 256 * 1024;
+      const MAX_SINGLE_LINE_BYTES = 8 * 1024 * 1024;
+      const fd = openSync(filePath, 'r');
+      try {
+        let cursor = entry.offset;
+        let pendingChunks: Buffer[] = [];
+        let pendingBytes = 0;
+        while (cursor < stat.size) {
+          const toRead = Math.min(CHUNK_BYTES, stat.size - cursor);
+          const buf = Buffer.alloc(toRead);
+          const bytesRead = readSync(fd, buf, 0, toRead, cursor);
+          if (bytesRead <= 0) break;
+          const slice = bytesRead === toRead ? buf : buf.subarray(0, bytesRead);
+          const lastNl = slice.lastIndexOf(0x0a);
+          if (lastNl >= 0) {
+            const committedPart = slice.subarray(0, lastNl + 1);
+            const combined = pendingChunks.length ? Buffer.concat([...pendingChunks, committedPart]) : committedPart;
+            pendingChunks = [];
+            pendingBytes = 0;
+            const lines = combined.toString('utf8').split('\n');
+            if (lines.length && lines[lines.length - 1] === '') lines.pop();
+            if (entry.eofLineFed !== undefined && lines.length && lines[0] === entry.eofLineFed) {
+              lines.shift();
+              entry.eofLineFed = undefined;
+            }
+            if (lines.length) entry.tracker.feedLines(lines);
+            entry.offset = cursor + lastNl + 1;
+            const tailPart = slice.subarray(lastNl + 1);
+            if (tailPart.length) {
+              pendingChunks.push(Buffer.from(tailPart));
+              pendingBytes = tailPart.length;
+            }
+          } else {
+            pendingBytes += slice.length;
+            if (pendingBytes <= MAX_SINGLE_LINE_BYTES) {
+              pendingChunks.push(Buffer.from(slice));
+            } else {
+              // 极长单行超过上限时丢弃缓冲，避免 OOM，等待下一个换行恢复
+              pendingChunks = [];
+            }
+          }
+          cursor += bytesRead;
+        }
+        // 文件末尾未以 \n 结尾但已是完整 JSON 行时（常见于单测或末行尚未换行），仅喂入一次不重复
+        if (pendingChunks.length && pendingBytes <= MAX_SINGLE_LINE_BYTES) {
+          const rawTail = Buffer.concat(pendingChunks).toString('utf8');
+          const trimmed = rawTail.trim();
+          if (trimmed.startsWith('{') && trimmed.endsWith('}') && rawTail !== entry.eofLineFed) {
+            try {
+              JSON.parse(trimmed);
+              entry.tracker.feedLines([rawTail]);
+              entry.eofLineFed = rawTail;
+            } catch { /* partial line still being written */ }
+          }
+        }
+      } finally {
+        closeSync(fd);
+      }
+      entry.checkedSize = stat.size;
+      entry.checkedMtimeMs = stat.mtimeMs;
+    }
+
+    return entry.tracker.snapshot({ rounds, allowedBrainRoots, sessionRunning });
+  }
+
   private readAgyTranscriptTurnMetrics(sessionId?: string): { text?: string; turnMetrics: AgyTranscriptTurnMetrics[] } {
     const entry = this.readAgyTranscriptEntry(sessionId);
     if (!entry) return { turnMetrics: [] };
@@ -5377,13 +5502,12 @@ export class LocalStageExecutor implements StageExecutor {
     let subagentActiveMtimeMs: number | undefined;
     if (record?.engine === 'agy') {
       const agySid = record.sessionId ?? agyState?.sessionId;
-      const agyTranscriptText = agySid ? this.readAgyTranscriptTurnMetrics(agySid).text : undefined;
-      const agySubs = extractAgyNativeSubagents({
-        transcriptText: agyTranscriptText,
+      const agySubs = this.readAgyNativeSubagents(
+        agySid,
+        record,
         rounds,
-        allowedBrainRoots: this.agyAllowedBrainRoots(record),
-        sessionRunning: state === 'running' && stage.status === 'claimed',
-      });
+        state === 'running' && stage.status === 'claimed',
+      );
       nativeSubagents.push(...agySubs.subagents);
       subagentActiveMtimeMs = agySubs.latestActiveMtimeMs;
       if (agySubs.activeLogPaths.length) this.activeSubagentLogPaths.set(stage.id, agySubs.activeLogPaths);
@@ -5757,7 +5881,7 @@ export class LocalStageExecutor implements StageExecutor {
       if (rollout) paths.push(rollout);
       if (record.engine === 'agy') {
         const agySessionId = record.sessionId ?? this.agyState(dir)?.sessionId;
-        if (agySessionId) paths.push(agyTranscriptPath(this.agyHome(), agySessionId));
+        if (agySessionId) paths.push(this.resolveAgyTranscriptFile(agySessionId, record) ?? agyTranscriptPath(this.agyHome(), agySessionId));
       }
       if (record.handedOffAt && record.sessionId) {
         const transcript = record.engine === 'agy' ? agyTranscriptPath(this.agyHome(), record.sessionId)

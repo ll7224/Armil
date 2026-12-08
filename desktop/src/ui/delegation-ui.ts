@@ -50,6 +50,8 @@ const SVG_SHIELD = '<svg viewBox="0 0 18 18" width="14" height="14" fill="none" 
 const SVG_FILE_SM = '<svg viewBox="0 0 18 18" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4.8 3h5.4l3.3 3.3V14a1 1 0 0 1-1 1H4.8a1 1 0 0 1-1-1V4a1 1 0 0 1 1-1Z"/><path d="M10 3v3.5h3.5"/></svg>';
 const SVG_OVERVIEW_LIST = '<svg viewBox="0 0 18 18" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" aria-hidden="true"><circle cx="5.2" cy="6" r="1.6"/><path d="M9.2 6h4.8"/><circle cx="5.2" cy="12" r="1.6"/><path d="M9.2 12h4.8"/></svg>';
 const SVG_BRANCH_SM = '<svg viewBox="0 0 18 18" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4.5 3.5v6a2.5 2.5 0 0 0 2.5 2.5h6.5"/><path d="m11 9.5 2.5 2.5-2.5 2.5"/><path d="M13.5 5.5H9.5A2.5 2.5 0 0 0 7 8"/><path d="m11 3 2.5 2.5L11 8"/></svg>';
+const SVG_COLLAB_SM = '<svg viewBox="0 0 18 18" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="5" cy="9" r="2"/><circle cx="13" cy="5.5" r="2"/><circle cx="13" cy="12.5" r="2"/><path d="M6.9 8.2 11.1 6.3M6.9 9.8l4.2 1.9"/></svg>';
+const SVG_SUBAGENT_SM = '<svg viewBox="0 0 18 18" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3.5" y="3.5" width="4.5" height="4.5" rx="1.2"/><rect x="10" y="10" width="4.5" height="4.5" rx="1.2"/><path d="M5.75 8v2.25a2 2 0 0 0 2 2H10"/></svg>';
 
 function permissionModeShortLabel(mode?: string): string {
   if (mode === 'bypassPermissions' || mode === 'never') return '全量放开';
@@ -851,7 +853,15 @@ export function sessionOverviewAnchorHtml(opts: SessionOverviewAnchorOptions): s
     const elapsedAttr = firstDlg ? ` data-dlg-elapsed="${esc(firstDlg.id)}"` : '';
     triggerHtml = `<button type="button" class="session-ov-trigger is-running${openCls}" ${triggerAttrs} title="子智能体执行中，点击查看总览">${avatarStackHtml}<span class="session-ov-dot is-running" aria-hidden="true"></span><span>${esc(runLabel)}</span>${elapsed ? `<span class="session-ov-elapsed n"${elapsedAttr}>${esc(elapsed)}</span>` : ''}</button>`;
   } else if (totalSubCount > 0) {
-    triggerHtml = `<button type="button" class="session-ov-trigger is-avatars${openCls}" ${triggerAttrs} title="工作区改动与 ${totalSubCount} 个子智能体">${avatarStackHtml}<span class="session-ov-count n">${totalSubCount}</span>${hasChanges ? '<span class="session-ov-change-dot" aria-hidden="true"></span>' : ''}</button>`;
+    const idleTitle = delegations.length > 0 && nativeSubagents.length > 0
+      ? `工作区改动 · ${delegations.length} 个协作子任务 · ${nativeSubagents.length} 个原生子智能体`
+      : nativeSubagents.length > 0
+        ? `工作区改动与 ${nativeSubagents.length} 个原生子智能体`
+        : `工作区改动与 ${delegations.length} 个协作子任务`;
+    const countHtml = delegations.length > 0 && nativeSubagents.length > 0
+      ? `<span class="session-ov-count n">${delegations.length}<span class="session-ov-count-native">+${nativeSubagents.length}</span></span>`
+      : `<span class="session-ov-count n">${totalSubCount}</span>`;
+    triggerHtml = `<button type="button" class="session-ov-trigger is-avatars${openCls}" ${triggerAttrs} title="${esc(idleTitle)}">${avatarStackHtml}${countHtml}${hasChanges ? '<span class="session-ov-change-dot" aria-hidden="true"></span>' : ''}</button>`;
   } else if (hasChanges && changes) {
     triggerHtml = `<button type="button" class="session-ov-trigger is-diff${openCls}" ${triggerAttrs} title="${esc(diffTitle)}">${SVG_BRANCH_SM}<span class="session-ov-trigger-stats n"><span class="is-add">+${changes.additions}</span><span class="is-del">−${changes.deletions}</span></span>${collabEnabled ? '<span class="session-ov-dot is-ready" aria-hidden="true"></span>' : ''}</button>`;
   } else {
@@ -867,18 +877,23 @@ export function sessionOverviewAnchorHtml(opts: SessionOverviewAnchorOptions): s
     : changes
       ? `<span class="is-add">+${changes.additions}</span><span class="is-del">−${changes.deletions}</span>`
       : '<span class="is-zero">+0 −0</span>';
-  const diffSectionHtml = `<div class="session-ov-sec"><button type="button" class="session-ov-diff-btn${wbDiffOpen ? ' is-active' : ''}" data-session-diff-open aria-label="${esc(diffLabel)}" title="${esc(diffTitle)}"${diffDisabled ? ' disabled' : ''}><span class="session-ov-sec-head"><span>工作区改动</span><span class="session-ov-link-cue">${isGitRepo ? '查看 Diff ›' : '不可用'}</span></span><span class="session-ov-diff-row"><span class="session-ov-diff-branch">${SVG_BRANCH_SM}<span class="session-ov-diff-name">${esc(branchDisplay)}</span></span><span class="session-ov-diff-stats n">${diffStatsHtml}</span></span></button></div>`;
+  const diffSectionHtml = `<div class="session-ov-sec" data-session-ov-section="diff"><button type="button" class="session-ov-diff-btn${wbDiffOpen ? ' is-active' : ''}" data-session-diff-open aria-label="${esc(diffLabel)}" title="${esc(diffTitle)}"${diffDisabled ? ' disabled' : ''}><span class="session-ov-sec-head"><span>工作区改动</span><span class="session-ov-link-cue">${isGitRepo ? '查看 Diff ›' : '不可用'}</span></span><span class="session-ov-diff-row"><span class="session-ov-diff-branch">${SVG_BRANCH_SM}<span class="session-ov-diff-name">${esc(branchDisplay)}</span></span><span class="session-ov-diff-stats n">${diffStatsHtml}</span></span></button></div>`;
 
-  // 浮层下段：协作子任务 + 原生子智能体统一收束（点击直达右侧透视）
+  // 浮层下段：协作子任务与原生子智能体分栏展示，避免混在同一列表里
   let collabSectionHtml = '';
+  let nativeSectionHtml = '';
   let footerHtml = '';
   if (!isChildSession) {
     const sorted = [...delegations].sort(compareDelegationsByLatestActivity);
+    const nativeActivityTs = (sub: NativeSubagentRecord): number => {
+      const ts = Date.parse(sub.lastActivityAt ?? sub.completedAt ?? sub.startedAt ?? '');
+      return Number.isFinite(ts) ? ts : 0;
+    };
     const sortedNative = [...nativeSubagents].sort((a, b) => {
       const aAct = a.status === 'running' ? 0 : 1;
       const bAct = b.status === 'running' ? 0 : 1;
       if (aAct !== bAct) return aAct - bAct;
-      return Date.parse(b.startedAt ?? '') - Date.parse(a.startedAt ?? '');
+      return nativeActivityTs(b) - nativeActivityTs(a);
     });
     const dlgRowsHtml = sorted.map(d => {
       const info = agentDisplay(agents, d.targetAgentId, d.targetEngine);
@@ -929,7 +944,7 @@ export function sessionOverviewAnchorHtml(opts: SessionOverviewAnchorOptions): s
         <span class="session-ov-sub-l">
           <span class="agent-engine-mark ${agentEngineClass(sub.engine)}" aria-hidden="true">${agentEngineIcon(sub.engine)}</span>
           <span class="session-ov-sub-copy">
-            <span class="session-ov-sub-title">${esc(displayTitle)}${sub.typeName && sub.typeName !== displayTitle ? ` <span class="session-ov-sub-tag">${esc(sub.typeName)}</span>` : ''}</span>
+            <span class="session-ov-sub-title-row"><span class="session-ov-sub-title">${esc(displayTitle)}</span>${sub.typeName && sub.typeName !== displayTitle ? `<span class="session-ov-sub-tag">${esc(sub.typeName)}</span>` : ''}</span>
             ${activityLine ? `<span class="session-ov-sub-activity">${esc(activityLine)}</span>` : ''}
           </span>
         </span>
@@ -937,29 +952,31 @@ export function sessionOverviewAnchorHtml(opts: SessionOverviewAnchorOptions): s
       </button>`;
     }).join('');
 
-    const combinedRows = `${dlgRowsHtml}${nativeRowsHtml}`;
-    const listHtml = combinedRows
-      ? `<div class="session-ov-sub-list">${combinedRows}</div>`
-      : `<p class="session-ov-empty">${collabEnabled ? (collab?.envReady === false ? '策略已开启，将在下轮生效' : `已开启${esc(collaborationStrategyLabel(strategy))}，当前 0 个子任务`) : '本会话暂无协作子任务'}</p>`;
+    const showCollabSection = delegations.length > 0 || collabEnabled || nativeSubagents.length === 0;
+    if (showCollabSection) {
+      const collabListHtml = dlgRowsHtml
+        ? `<div class="session-ov-sub-list">${dlgRowsHtml}</div>`
+        : `<p class="session-ov-empty">${collabEnabled ? (collab?.envReady === false ? '策略已开启，将在下轮生效' : `已开启${esc(collaborationStrategyLabel(strategy))}，当前 0 个子任务`) : '本会话暂无协作子任务'}</p>`;
+      const collabCountMeta = delegations.length > 0
+        ? `${used}/${limit}`
+        : collabEnabled
+          ? collaborationStrategyLabel(strategy, true)
+          : '0';
+      collabSectionHtml = `<div class="session-ov-sec" data-session-ov-section="delegations">
+        <div class="session-ov-sec-head"><span class="session-ov-sec-title">${SVG_COLLAB_SM}<span>协作子任务</span></span><span class="n">${esc(collabCountMeta)}</span></div>
+        ${collabListHtml}
+      </div>`;
+    }
 
-    const sectionTitle = nativeSubagents.length > 0 && delegations.length === 0
-      ? '子智能体'
-      : nativeSubagents.length > 0 && delegations.length > 0
-        ? '协作与子智能体'
-        : '协作子任务';
-    const subCountMeta = delegations.length > 0 && nativeSubagents.length > 0
-      ? `${used}/${limit} · +${nativeSubagents.length}`
-      : nativeSubagents.length > 0
-        ? (activeNative.length > 0 ? `${activeNative.length} 运行中 / ${nativeSubagents.length}` : `${nativeSubagents.length}`)
-        : delegations.length > 0
-          ? `${used}/${limit}`
-          : collabEnabled
-            ? collaborationStrategyLabel(strategy, true)
-            : '0';
-    collabSectionHtml = `<div class="session-ov-sec">
-      <div class="session-ov-sec-head"><span>${sectionTitle}</span><span class="n">${esc(subCountMeta)}</span></div>
-      ${listHtml}
-    </div>`;
+    if (nativeSubagents.length > 0) {
+      const nativeCountMeta = activeNative.length > 0
+        ? `${activeNative.length} 运行中 / ${nativeSubagents.length}`
+        : `${nativeSubagents.length} 个`;
+      nativeSectionHtml = `<div class="session-ov-sec is-native-sec" data-session-ov-section="native-subagents">
+        <div class="session-ov-sec-head"><span class="session-ov-sec-title">${SVG_SUBAGENT_SM}<span>原生子智能体</span></span><span class="n">${esc(nativeCountMeta)}</span></div>
+        <div class="session-ov-sub-list">${nativeRowsHtml}</div>
+      </div>`;
+    }
 
     const dispatchPreset: 'verify' | 'dual_review' = strategy === 'dual_review' ? 'dual_review' : 'verify';
     const dispatchDisabled = busy || active.length > 0 || agents.length === 0;
@@ -971,9 +988,10 @@ export function sessionOverviewAnchorHtml(opts: SessionOverviewAnchorOptions): s
 
   return `<span class="session-overview-anchor" data-session-overview-anchor>
     ${triggerHtml}
-    <div class="session-ov-popover" data-session-overview-popover role="dialog" aria-label="工作区改动与协作子任务"${open ? '' : ' hidden'}>
+    <div class="session-ov-popover" data-session-overview-popover role="dialog" aria-label="工作区改动、协作子任务与原生子智能体"${open ? '' : ' hidden'}>
       ${diffSectionHtml}
       ${collabSectionHtml}
+      ${nativeSectionHtml}
       ${footerHtml}
     </div>
   </span>`;
