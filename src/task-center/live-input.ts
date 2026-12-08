@@ -459,13 +459,89 @@ function readCachedInboxEntry(filePath: string, seq: number): InboxEntry | undef
   }
 }
 
+const INBOX_DIR_LIST_CACHE_MAX = 512;
+const inboxDirListCache = new Map<string, { dirSig: string; files: Array<{ seq: number; path: string }> }>();
+const ackFileCache = new Map<string, { sig: string; seq: number; offsets: Record<number, number> }>();
+const approvalsDirCache = new Map<string, { dirSig: string; fileSigs: string; requests: ApprovalRequest[] }>();
+
+function readAckCached(ackPath: string): { seq: number; offsets: Record<number, number> } {
+  let sig: string;
+  try {
+    const st = statSync(ackPath);
+    sig = `${st.ino}:${st.size}:${st.mtimeMs}:${st.ctimeMs}`;
+  } catch {
+    ackFileCache.delete(ackPath);
+    return { seq: 0, offsets: {} };
+  }
+  const hit = ackFileCache.get(ackPath);
+  if (hit && hit.sig === sig) {
+    return { seq: hit.seq, offsets: { ...hit.offsets } };
+  }
+  try {
+    const parsed = JSON.parse(readFileSync(ackPath, 'utf8')) as { seq?: unknown; offsets?: Record<string, unknown> };
+    const seq = typeof parsed.seq === 'number' && Number.isFinite(parsed.seq) ? parsed.seq : 0;
+    const offsets: Record<number, number> = {};
+    if (parsed.offsets && typeof parsed.offsets === 'object') {
+      for (const [key, value] of Object.entries(parsed.offsets)) {
+        const numSeq = Number(key);
+        if (Number.isSafeInteger(numSeq) && typeof value === 'number' && Number.isFinite(value) && value >= 0) {
+          offsets[numSeq] = value;
+        }
+      }
+    }
+    if (ackFileCache.size >= INBOX_DIR_LIST_CACHE_MAX) {
+      const oldest = ackFileCache.keys().next().value;
+      if (oldest !== undefined) ackFileCache.delete(oldest);
+    }
+    ackFileCache.set(ackPath, { sig, seq, offsets });
+    return { seq, offsets: { ...offsets } };
+  } catch {
+    return { seq: 0, offsets: {} };
+  }
+}
+
 export class AttemptInbox {
   private readonly inbox: string;
+  private readonly receiptsDir: string;
+  private dirsEnsured = false;
   /** @param dir 这次尝试的控制目录 */
-  constructor(private readonly dir: string) {
+  constructor(private readonly dir: string, options?: { readOnly?: boolean }) {
     this.inbox = join(dir, 'inbox');
-    mkdirSync(join(dir, 'receipts'), { recursive: true, mode: 0o700 });
+    this.receiptsDir = join(dir, 'receipts');
+    if (!options?.readOnly) {
+      this.ensureDirs();
+    }
+  }
+
+  private ensureDirs(): void {
+    if (this.dirsEnsured) return;
+    mkdirSync(this.receiptsDir, { recursive: true, mode: 0o700 });
     mkdirSync(this.inbox, { recursive: true, mode: 0o700 });
+    this.dirsEnsured = true;
+  }
+
+  private sortedEntryFiles(): Array<{ seq: number; path: string }> {
+    const dirSig = this.inboxDirSig();
+    if (dirSig === '-') return [];
+    const hit = inboxDirListCache.get(this.inbox);
+    if (hit && hit.dirSig === dirSig) return hit.files;
+    let names: string[];
+    try { names = readdirSync(this.inbox); } catch { return []; }
+    const files: Array<{ seq: number; path: string }> = [];
+    for (const name of names) {
+      const match = /^(\d+)\.json$/.exec(name);
+      if (!match) continue;
+      const seq = Number(match[1]);
+      if (!seq) continue;
+      files.push({ seq, path: join(this.inbox, name) });
+    }
+    files.sort((a, b) => a.seq - b.seq);
+    if (inboxDirListCache.size >= INBOX_DIR_LIST_CACHE_MAX) {
+      const oldest = inboxDirListCache.keys().next().value;
+      if (oldest !== undefined) inboxDirListCache.delete(oldest);
+    }
+    inboxDirListCache.set(this.inbox, { dirSig, files });
+    return files;
   }
 
   /** inbox 目录轻量元数据签名（单次 stat，不扫描目录项） */
@@ -481,44 +557,37 @@ export class AttemptInbox {
   /** receipts/ack.json 轻量元数据签名（单次 stat，不读文件内容） */
   ackFileSig(): string {
     try {
-      const st = statSync(join(this.dir, 'receipts', 'ack.json'));
+      const st = statSync(join(this.receiptsDir, 'ack.json'));
       return `${st.size}:${st.mtimeMs}`;
     } catch {
       return '-';
     }
   }
 
-  /** 已写入的条目数（仅读目录项，不读取和反序列化各条 JSON） */
+  /** 已写入的条目数（命中目录签名缓存时零 readdir） */
   countEntries(): number {
-    let count = 0;
-    for (const name of readdirSync(this.inbox)) {
-      if (/^\d+\.json$/.test(name)) count++;
-    }
-    return count;
+    return this.sortedEntryFiles().length;
   }
 
   /** 已写入的最大序号（含尚未送达的） */
   lastSeq(): number {
-    return readdirSync(this.inbox).map(name => /^(\d+)\.json$/.exec(name)?.[1]).filter((n): n is string => Boolean(n)).map(Number).reduce((a, b) => Math.max(a, b), 0);
+    const files = this.sortedEntryFiles();
+    return files.length ? files[files.length - 1].seq : 0;
+  }
+
+  /** 单次读取 ack.json 的 seq 与 offsets（带 stat 缓存） */
+  ackInfo(): { seq: number; offsets: Record<number, number> } {
+    return readAckCached(join(this.receiptsDir, 'ack.json'));
   }
 
   /** 转发进程已写进 CLI stdin 的最大序号 */
   acked(): number {
-    try { return (JSON.parse(readFileSync(join(this.dir, 'receipts', 'ack.json'), 'utf8')) as { seq: number }).seq; } catch { return 0; }
+    return readAckCached(join(this.receiptsDir, 'ack.json')).seq;
   }
 
   /** relay 送达每条 prompt 时 stdout 日志所处的字节偏移 */
   promptOffsets(): Record<number, number> {
-    try {
-      const raw = (JSON.parse(readFileSync(join(this.dir, 'receipts', 'ack.json'), 'utf8')) as { offsets?: Record<string, unknown> }).offsets;
-      if (!raw || typeof raw !== 'object') return {};
-      const offsets: Record<number, number> = {};
-      for (const [key, value] of Object.entries(raw)) {
-        const seq = Number(key);
-        if (Number.isSafeInteger(seq) && typeof value === 'number' && Number.isFinite(value) && value >= 0) offsets[seq] = value;
-      }
-      return offsets;
-    } catch { return {}; }
+    return readAckCached(join(this.receiptsDir, 'ack.json')).offsets;
   }
 
   /** 是否已请求关闭 stdin（之后的输入 CLI 不会再看到） */
@@ -547,6 +616,7 @@ export class AttemptInbox {
    * @returns 这条输入的序号
    */
   send(line: string | ((seq: number) => string), meta: Omit<InboxEntry, 'seq' | 'at'> = {}): number {
+    this.ensureDirs();
     if (meta.deliveryKey) {
       const existing = this.findByDeliveryKey(meta.deliveryKey);
       if (existing) return existing.seq;
@@ -556,21 +626,18 @@ export class AttemptInbox {
     const file = join(this.inbox, `${seq}.json`);
     writeFileSync(`${file}.tmp`, JSON.stringify({ seq, line: typeof line === 'string' ? line : line(seq), at: new Date().toISOString(), ...meta }), { mode: 0o600 });
     renameSync(`${file}.tmp`, file);
+    inboxDirListCache.delete(this.inbox);
     return seq;
   }
 
   /** inbox 里的全部条目（按序号） */
   entries(): InboxEntry[] {
     const out: InboxEntry[] = [];
-    for (const name of readdirSync(this.inbox)) {
-      const match = /^(\d+)\.json$/.exec(name);
-      if (!match) continue;
-      const seq = Number(match[1]);
-      if (!seq) continue;
-      const entry = readCachedInboxEntry(join(this.inbox, name), seq);
+    for (const file of this.sortedEntryFiles()) {
+      const entry = readCachedInboxEntry(file.path, file.seq);
       if (entry) out.push(entry);
     }
-    return out.sort((a, b) => a.seq - b.seq);
+    return out;
   }
 
   /** 人补充过的消息（第 1 条是任务本身的提示词，打断、切换模式、审批回答、握手与重发也不算），带送达状态 */
@@ -589,6 +656,7 @@ export class AttemptInbox {
     if (existsSync(file)) return;
     writeFileSync(`${file}.tmp`, JSON.stringify({ ...request, at: new Date().toISOString() }), { mode: 0o600 });
     renameSync(`${file}.tmp`, file);
+    approvalsDirCache.delete(dir);
   }
 
   /**
@@ -597,22 +665,74 @@ export class AttemptInbox {
    */
   approvals(preloadedEntries?: readonly InboxEntry[]): Array<ApprovalRequest & { status: ApprovalStatus; by?: string; decidedAt?: string; answers?: ApprovalAnswers }> {
     const dir = join(this.dir, 'approvals');
-    if (!existsSync(dir)) return [];
-    const files = readdirSync(dir).filter(name => name.endsWith('.json'));
-    if (!files.length) return [];
+    let dirSig: string;
+    try {
+      const st = statSync(dir);
+      dirSig = `${st.mtimeMs}:${st.ctimeMs}`;
+    } catch {
+      approvalsDirCache.delete(dir);
+      return [];
+    }
+    let requests: ApprovalRequest[];
+    const cached = approvalsDirCache.get(dir);
+    if (cached && cached.dirSig === dirSig) {
+      // 校验已有审批文件是否原地更新（例如 cancelledAt 覆盖写）
+      let sameFiles = true;
+      const sigParts: string[] = [];
+      for (const req of cached.requests) {
+        try {
+          const st = statSync(join(dir, `${req.id}.json`));
+          sigParts.push(`${req.id}:${st.size}:${st.mtimeMs}`);
+        } catch {
+          sameFiles = false;
+          break;
+        }
+      }
+      if (sameFiles && sigParts.join('|') === cached.fileSigs) {
+        requests = cached.requests;
+      } else {
+        requests = [];
+      }
+    } else {
+      requests = [];
+    }
+    if (!cached || requests.length === 0 && (cached.dirSig !== dirSig || cached.requests.length > 0)) {
+      let files: string[];
+      try { files = readdirSync(dir).filter(name => name.endsWith('.json')); } catch { return []; }
+      if (!files.length) {
+        approvalsDirCache.set(dir, { dirSig, fileSigs: '', requests: [] });
+        return [];
+      }
+      const loaded: ApprovalRequest[] = [];
+      const sigParts: string[] = [];
+      for (const name of files) {
+        const full = join(dir, name);
+        try {
+          const st = statSync(full);
+          const request = JSON.parse(readFileSync(full, 'utf8')) as ApprovalRequest;
+          loaded.push(request);
+          sigParts.push(`${request.id}:${st.size}:${st.mtimeMs}`);
+        } catch { /* ignore */ }
+      }
+      loaded.sort((a, b) => a.at.localeCompare(b.at));
+      if (approvalsDirCache.size >= INBOX_DIR_LIST_CACHE_MAX) {
+        const oldest = approvalsDirCache.keys().next().value;
+        if (oldest !== undefined) approvalsDirCache.delete(oldest);
+      }
+      approvalsDirCache.set(dir, { dirSig, fileSigs: sigParts.join('|'), requests: loaded });
+      requests = loaded;
+    }
+    if (!requests.length) return [];
     const answers = new Map<string, InboxEntry>();
     for (const entry of preloadedEntries ?? this.entries()) {
       if ((entry.kind === 'approval' || entry.kind === 'approval_auto') && entry.requestId && !answers.has(entry.requestId)) answers.set(entry.requestId, entry);
     }
-    return files.flatMap(name => {
-      try {
-        const request = JSON.parse(readFileSync(join(dir, name), 'utf8')) as ApprovalRequest;
-        const answer = answers.get(request.id);
-        const status: ApprovalStatus = answer ? (answer.allow ? 'allowed' : 'denied') : request.cancelledAt ? 'cancelled' : 'pending';
-        return [{ ...request, status,
-          ...(answer?.actor ? { by: answer.actor } : {}), ...(answer ? { decidedAt: answer.at } : {}), ...(answer?.answers ? { answers: answer.answers } : {}) }];
-      } catch { return []; }
-    }).sort((a, b) => a.at.localeCompare(b.at));
+    return requests.map(request => {
+      const answer = answers.get(request.id);
+      const status: ApprovalStatus = answer ? (answer.allow ? 'allowed' : 'denied') : request.cancelledAt ? 'cancelled' : 'pending';
+      return { ...request, status,
+        ...(answer?.actor ? { by: answer.actor } : {}), ...(answer ? { decidedAt: answer.at } : {}), ...(answer?.answers ? { answers: answer.answers } : {}) };
+    });
   }
 
   /**
@@ -660,11 +780,13 @@ export class AttemptInbox {
       renameSync(`${file}.tmp`, file);
       cancelled++;
     }
+    if (cancelled > 0) approvalsDirCache.delete(dir);
     return cancelled;
   }
 
   /** 请求关闭 CLI 的 stdin：转发进程送完已有输入后才关闭；重复调用无副作用 */
   close(): void {
+    this.ensureDirs();
     if (!this.closed()) writeFileSync(join(this.inbox, 'close'), '');
   }
 
@@ -678,6 +800,7 @@ export class AttemptInbox {
    * 先写标记再查是否关闭：与「每一轮结束时没有标记才关闭」配合，两者谁先谁后都不会漏掉。
    */
   markTakenOver(actor: string): void {
+    this.ensureDirs();
     writeFileSync(join(this.dir, 'takeover.json'), JSON.stringify({ actor, at: new Date().toISOString() }), { mode: 0o600 });
     if (this.closed() || this.exited()) {
       this.releaseTakeover();

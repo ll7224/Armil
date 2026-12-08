@@ -486,19 +486,33 @@ const MAX_SESSION_CHAIN_DEPTH = 10_000;
 const ATTEMPT_REPLAY_CACHE_DEFAULT_MAX_ENTRIES = 48;
 const ATTEMPT_REPLAY_CACHE_DEFAULT_MAX_BYTES = 16 * 1024 * 1024;
 
+const settledRoundBytesCache = new WeakMap<SessionRound, number>();
+
+function estimateSingleRoundBytes(round: SessionRound): number {
+  if (round.state !== 'running') {
+    const cached = settledRoundBytesCache.get(round);
+    if (cached !== undefined) return cached;
+  }
+  let total = 256;
+  if (round.conclusion) total += round.conclusion.length * 2;
+  for (const input of round.inputs) {
+    total += 64 + (input.text?.length ?? 0) * 2;
+  }
+  for (const step of round.steps) {
+    total += 128;
+    if (step.text) total += step.text.length * 2;
+    if (step.output) total += step.output.length * 2;
+  }
+  if (round.state !== 'running') {
+    settledRoundBytesCache.set(round, total);
+  }
+  return total;
+}
+
 function estimateSessionRoundBytes(rounds: readonly SessionRound[]): number {
   let total = 0;
   for (const round of rounds) {
-    total += 256;
-    if (round.conclusion) total += round.conclusion.length * 2;
-    for (const input of round.inputs) {
-      total += 64 + (input.text?.length ?? 0) * 2;
-    }
-    for (const step of round.steps) {
-      total += 128;
-      if (step.text) total += step.text.length * 2;
-      if (step.output) total += step.output.length * 2;
-    }
+    total += estimateSingleRoundBytes(round);
   }
   return total;
 }
@@ -524,6 +538,7 @@ interface AttemptReplayCache {
   archiveVersion?: string;
   inode: string;
   size: number;
+  mtimeMs?: number;
   estimatedBytes: number;
   tailOffset: number;
   parsedOffset: number;
@@ -1495,7 +1510,7 @@ export class LocalStageExecutor implements StageExecutor {
     } else if (record.engine === 'codex') {
       const codexState = readCodexState(dir);
       if (!codexState.threadId) return 'Codex 线程尚未建立';
-      if (codexBusy(new AttemptInbox(dir), codexState)) return '当前轮次运行中';
+      if (codexBusy(new AttemptInbox(dir, { readOnly: true }), codexState)) return '当前轮次运行中';
       if (!this.hasNativeSessionRecord({ ...record, sessionId: record.sessionId ?? codexState.threadId })) return 'Codex 原生会话记录尚未落盘';
       if (this.attemptReplayCache.get(dir)?.codexParser?.openProcessIds().some(pid => processAlive(pid))) {
         return '存在仍在运行的后台命令';
@@ -1733,12 +1748,39 @@ export class LocalStageExecutor implements StageExecutor {
     };
   }
 
+  private readonly localRecordCache = new Map<string, { sig: string; value: LocalRecord | undefined }>();
+  private readLocalRecordCached(filePath: string): LocalRecord | undefined {
+    const sig = fileVersion(filePath) ?? '-';
+    const hit = this.localRecordCache.get(filePath);
+    if (hit && hit.sig === sig) return hit.value;
+    const raw = sig === '-' ? undefined : readJson<LocalRecord>(filePath);
+    const value = raw ? { ...raw, engine: raw.engine ?? 'claude-code' } : undefined;
+    if (this.localRecordCache.size >= 512) {
+      const oldest = this.localRecordCache.keys().next().value;
+      if (oldest !== undefined) this.localRecordCache.delete(oldest);
+    }
+    this.localRecordCache.set(filePath, { sig, value });
+    return value;
+  }
+
   private dir(stage: StageTask): string { return join(this.options.dataDir, 'control', `${stage.id}-a${stage.attempts}`); }
   private record(stage: StageTask): LocalRecord | undefined {
-    const record = readJson<LocalRecord>(join(this.dir(stage), 'local.json'));
-    return record ? { ...record, engine: record.engine ?? 'claude-code' } : undefined;
+    return this.readLocalRecordCached(join(this.dir(stage), 'local.json'));
   }
-  private ledger(dir: string): SnapshotLedger | undefined { return readJson<SnapshotLedger>(join(dir, 'round-snapshots.json')); }
+  private readonly ledgerCache = new Map<string, { sig: string; value: SnapshotLedger | undefined }>();
+  private ledger(dir: string): SnapshotLedger | undefined {
+    const filePath = join(dir, 'round-snapshots.json');
+    const sig = fileVersion(filePath) ?? '-';
+    const hit = this.ledgerCache.get(dir);
+    if (hit && hit.sig === sig) return hit.value;
+    const value = sig === '-' ? undefined : readJson<SnapshotLedger>(filePath);
+    if (this.ledgerCache.size >= 256) {
+      const oldest = this.ledgerCache.keys().next().value;
+      if (oldest !== undefined) this.ledgerCache.delete(oldest);
+    }
+    this.ledgerCache.set(dir, { sig, value });
+    return value;
+  }
   private inbox(stage: StageTask): AttemptInbox { return new AttemptInbox(this.dir(stage)); }
 
   private readLogRange(path: string, offset: number, length?: number): string {
@@ -1749,7 +1791,7 @@ export class LocalStageExecutor implements StageExecutor {
       const count = Math.max(0, Math.min(length ?? size - start, size - start));
       if (!count) return '';
       fd = openSync(path, 'r');
-      const bytes = Buffer.alloc(count);
+      const bytes = Buffer.allocUnsafe(count);
       const read = readSync(fd, bytes, 0, count, start);
       return bytes.subarray(0, read).toString('utf8');
     } catch (error) {
@@ -1760,9 +1802,33 @@ export class LocalStageExecutor implements StageExecutor {
     }
   }
 
+  private readFdRange(fd: number, size: number, offset: number, length?: number): string {
+    const start = Math.max(0, Math.min(offset, size));
+    const count = Math.max(0, Math.min(length ?? size - start, size - start));
+    if (!count) return '';
+    const bytes = Buffer.allocUnsafe(count);
+    const read = readSync(fd, bytes, 0, count, start);
+    return bytes.subarray(0, read).toString('utf8');
+  }
+
   private logSamples(path: string, size: number): { head: string; boundary: string } {
+    if (size === 0) return { head: '', boundary: '' };
     const width = Math.min(256, size);
-    return { head: this.readLogRange(path, 0, width), boundary: this.readLogRange(path, Math.max(0, size - width), width) };
+    if (this.readLogRange !== LocalStageExecutor.prototype.readLogRange) {
+      return { head: this.readLogRange(path, 0, width), boundary: this.readLogRange(path, Math.max(0, size - width), width) };
+    }
+    let fd: number | undefined;
+    try {
+      fd = openSync(path, 'r');
+      const head = this.readFdRange(fd, size, 0, width);
+      const boundary = size <= width ? head : this.readFdRange(fd, size, size - width, width);
+      return { head, boundary };
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === 'ENOENT') return { head: '', boundary: '' };
+      throw error;
+    } finally {
+      if (fd !== undefined) closeSync(fd);
+    }
   }
 
   private entriesAreAppendOnly(
@@ -1890,14 +1956,56 @@ export class LocalStageExecutor implements StageExecutor {
     const stat = (() => { try { return statSync(path); } catch (error) { if ((error as NodeJS.ErrnoException).code === 'ENOENT') return undefined; throw error; } })();
     const archiveVersion = stat ? undefined : fileVersion(`${path}.gz`);
     const size = stat?.size ?? 0;
-    const samples = stat ? this.logSamples(path, size) : { head: '', boundary: '' };
+    const mtimeMs = stat?.mtimeMs;
     let cache = this.attemptReplayCache.get(key);
     const activeParser = engine === 'codex' ? cache?.codexParser : cache?.parser;
-    const appendOnly = Boolean(activeParser) && Boolean(stat) && cache!.engine === engine && String(stat!.ino) === cache!.inode
-      && size >= cache!.size && this.readLogRange(path, 0, Math.min(256, cache!.size)) === cache!.headSample
-      && this.readLogRange(path, Math.max(0, cache!.size - Math.min(256, cache!.size)), Math.min(256, cache!.size)) === cache!.boundarySample
-      && this.entriesAreAppendOnly(cache!.seenEntries, entries, cache!.parsedOffset, activeParser!.usedKeys())
-      && !(entries.length > (cache!.seenEntries?.length ?? 0) && activeParser!.needsFullReparse(entries));
+    const unchangedStat = Boolean(activeParser) && Boolean(stat) && cache!.engine === engine
+      && String(stat!.ino) === cache!.inode && size === cache!.size && mtimeMs === cache!.mtimeMs;
+    let samples: { head: string; boundary: string };
+    let preloadedDelta: string | undefined;
+    let appendOnly = false;
+    if (unchangedStat) {
+      samples = { head: cache!.headSample, boundary: cache!.boundarySample };
+      appendOnly = this.entriesAreAppendOnly(cache!.seenEntries, entries, cache!.parsedOffset, activeParser!.usedKeys())
+        && !(entries.length > (cache!.seenEntries?.length ?? 0) && activeParser!.needsFullReparse(entries));
+    } else if (Boolean(activeParser) && Boolean(stat) && cache!.engine === engine && String(stat!.ino) === cache!.inode && size >= cache!.size) {
+      const entriesOk = this.entriesAreAppendOnly(cache!.seenEntries, entries, cache!.parsedOffset, activeParser!.usedKeys())
+        && !(entries.length > (cache!.seenEntries?.length ?? 0) && activeParser!.needsFullReparse(entries));
+      if (entriesOk && this.readLogRange === LocalStageExecutor.prototype.readLogRange) {
+        // 单次 openSync 完成前缀校验、新尾样本与增量块读取，将 5 次 open/close 压为 1 次
+        let fd: number | undefined;
+        try {
+          fd = openSync(path, 'r');
+          const prevW = Math.min(256, cache!.size);
+          const headPrev = this.readFdRange(fd, size, 0, prevW);
+          const boundaryPrev = cache!.size <= prevW ? headPrev : this.readFdRange(fd, size, cache!.size - prevW, prevW);
+          if (headPrev === cache!.headSample && boundaryPrev === cache!.boundarySample) {
+            appendOnly = true;
+            const curW = Math.min(256, size);
+            const curHead = curW === prevW ? headPrev : this.readFdRange(fd, size, 0, curW);
+            const curBoundary = size === cache!.size ? boundaryPrev : (size <= curW ? curHead : this.readFdRange(fd, size, size - curW, curW));
+            samples = { head: curHead, boundary: curBoundary };
+            if (size > cache!.size || cache!.parsedOffset < size) {
+              preloadedDelta = this.readFdRange(fd, size, cache!.parsedOffset);
+            }
+          } else {
+            samples = this.logSamples(path, size);
+          }
+        } catch (error) {
+          if ((error as NodeJS.ErrnoException).code === 'ENOENT') samples = { head: '', boundary: '' };
+          else throw error;
+        } finally {
+          if (fd !== undefined) closeSync(fd);
+        }
+      } else {
+        samples = this.logSamples(path, size);
+        appendOnly = entriesOk
+          && this.readLogRange(path, 0, Math.min(256, cache!.size)) === cache!.headSample
+          && this.readLogRange(path, Math.max(0, cache!.size - Math.min(256, cache!.size)), Math.min(256, cache!.size)) === cache!.boundarySample;
+      }
+    } else {
+      samples = stat ? this.logSamples(path, size) : { head: '', boundary: '' };
+    }
     const sameArchive = archiveVersion !== undefined && cache?.archiveVersion === archiveVersion && cache.engine === engine;
     const buildFull = (): AttemptReplayCache => {
       const fullLog = stat ? this.readLogRange(path, 0) : readAttemptLog(path);
@@ -1917,7 +2025,7 @@ export class LocalStageExecutor implements StageExecutor {
         const snap = this.replayCodexWithTrailing(codexParser, trailing, entries, acked);
         return {
           stageId: stage.id,
-          engine, archiveVersion, inode: stat ? String(stat.ino) : '-', size, estimatedBytes: 0,
+          engine, archiveVersion, inode: stat ? String(stat.ino) : '-', size, mtimeMs, estimatedBytes: 0,
           tailOffset: codexParser.stableOffset, parsedOffset,
           stableRounds: [],
           tailRounds: snap.rounds,
@@ -1974,7 +2082,7 @@ export class LocalStageExecutor implements StageExecutor {
     } else if (appendOnly && engine === 'codex' && cache.codexParser) {
       let trailing = '';
       if (size > cache.size || cache.parsedOffset < size) {
-        const chunk = this.readLogRange(path, cache.parsedOffset);
+        const chunk = preloadedDelta !== undefined ? preloadedDelta : this.readLogRange(path, cache.parsedOffset);
         const split = this.splitCommittedLines(chunk);
         if (split.committedLines.length) cache.codexParser.feedLines(split.committedLines, entries, acked);
         cache.parsedOffset += split.committedBytes;
@@ -1993,6 +2101,7 @@ export class LocalStageExecutor implements StageExecutor {
         cache.goal = snap.goal;
         cache.goalCleared = snap.goalCleared;
         cache.size = size;
+        cache.mtimeMs = mtimeMs;
         cache.headSample = samples.head;
         cache.boundarySample = samples.boundary;
         cache.seenEntries = entries.map(entry => ({ ...entry }));
@@ -2000,7 +2109,7 @@ export class LocalStageExecutor implements StageExecutor {
     } else if (appendOnly && cache.parser) {
       let trailing = '';
       if (size > cache.size || cache.parsedOffset < size) {
-        const chunk = this.readLogRange(path, cache.parsedOffset);
+        const chunk = preloadedDelta !== undefined ? preloadedDelta : this.readLogRange(path, cache.parsedOffset);
         const split = this.splitCommittedLines(chunk);
         if (split.committedLines.length) {
           cache.parser.feedLines(split.committedLines, entries, acked);
@@ -2025,6 +2134,7 @@ export class LocalStageExecutor implements StageExecutor {
         cache.goal = tail.goal;
         cache.goalCleared = tail.goalCleared;
         cache.size = size;
+        cache.mtimeMs = mtimeMs;
         cache.headSample = samples.head;
         cache.boundarySample = samples.boundary;
         cache.seenEntries = entries.map(entry => ({ ...entry }));
@@ -3968,7 +4078,7 @@ export class LocalStageExecutor implements StageExecutor {
     let approvals: ApprovalView[] = [];
     if (stage.status === 'claimed' && !record?.acceptedAt && !handedOff && existsSync(join(dir, 'approvals'))) {
       try {
-        approvals = this.approvals(new AttemptInbox(dir));
+        approvals = this.approvals(new AttemptInbox(dir, { readOnly: true }));
       } catch { approvals = []; }
     }
     const hasPendingApproval = approvals.some(a => a.status === 'pending');
@@ -4575,7 +4685,7 @@ export class LocalStageExecutor implements StageExecutor {
 
   private hasOpenAgyWakeup(stage: StageTask, record: LocalRecord): boolean {
     if (record.engine !== 'agy') return false;
-    const attemptInbox = new AttemptInbox(record.controlDir);
+    const attemptInbox = new AttemptInbox(record.controlDir, { readOnly: true });
     const attemptAcked = attemptInbox.acked();
     const attemptOffsets = attemptInbox.promptOffsets();
     const attemptEntries = attemptInbox.entries().map(entry => ({
@@ -4693,7 +4803,7 @@ export class LocalStageExecutor implements StageExecutor {
         const rec = readJson<LocalRecord>(join(dir, 'local.json'));
         return { seq: 0, at: rec?.startedAt ?? new Date().toISOString() };
       }
-      const inbox = new AttemptInbox(dir);
+      const inbox = new AttemptInbox(dir, { readOnly: true });
       const inboxEntry = inbox.entries().find(e => e.clientMessageId === clientMessageId);
       if (inboxEntry) {
         return { seq: inboxEntry.seq, at: inboxEntry.at };
@@ -4785,7 +4895,7 @@ export class LocalStageExecutor implements StageExecutor {
     const record = latestChainItem?.record;
     const agyState = record?.engine === 'agy' ? this.agyState(record.controlDir) : undefined;
     const codexState = record?.engine === 'codex' ? readCodexState(record.controlDir) : undefined;
-    const inbox = new AttemptInbox(latestChainItem?.dir ?? this.dir(stage));
+    const inbox = new AttemptInbox(latestChainItem?.dir ?? this.dir(stage), { readOnly: true });
     const orderedRounds: SessionRound[] = [];
     const currentAttemptRounds: SessionRound[] = [];
     const orderedSystemEvents: SessionSystemEvent[] = [];
@@ -4811,9 +4921,8 @@ export class LocalStageExecutor implements StageExecutor {
         if (item.record.goalCleared) goalState = undefined;
         else if (item.record.goal) goalState = cloneSessionGoalState(item.record.goal);
       }
-      const attemptInbox = new AttemptInbox(item.dir);
-      const attemptAcked = attemptInbox.acked();
-      const attemptOffsets = attemptInbox.promptOffsets();
+      const attemptInbox = new AttemptInbox(item.dir, { readOnly: true });
+      const { seq: attemptAcked, offsets: attemptOffsets } = attemptInbox.ackInfo();
       const attemptEntries = attemptInbox.entries().map(entry => ({
         ...entry,
         delivered: entry.seq <= attemptAcked,
@@ -5812,7 +5921,7 @@ export class LocalStageExecutor implements StageExecutor {
     while (attempt > 0 && !seen.has(attempt) && chain.length < MAX_SESSION_CHAIN_DEPTH) {
       seen.add(attempt);
       const dir = join(this.options.dataDir, 'control', `${stage.id}-a${attempt}`);
-      const record = readJson<LocalRecord>(join(dir, 'local.json'));
+      const record = this.readLocalRecordCached(join(dir, 'local.json'));
       if (!record) break;
       chain.unshift({ attempt, dir, record });
       if (!record.resumedFrom) break;
@@ -5874,9 +5983,24 @@ export class LocalStageExecutor implements StageExecutor {
     workspaceMeta?: SessionWorkspaceViewMeta): string {
     const attempts = chain.map(({ attempt, dir, record }) => {
       const log = stageLogPath(this.options.dataDir, stage.id, attempt);
-      const paths = [join(dir, 'local.json'), log, `${log}.gz`, join(dir, 'round-snapshots.json'),
-        join(dir, 'agy.json'), join(dir, 'codex.json'), join(dir, 'receipts', 'state.json'), join(dir, 'receipts', 'ack.json'), join(dir, 'receipts', 'request-metrics.jsonl'),
-        join(dir, 'inbox'), join(dir, 'approvals'), join(dir, 'handoff-request.json'), join(dir, 'pending-wakeup.json'), join(dir, 'pending-goal-action.json'), join(dir, 'retire-request.json'), join(dir, 'switch-request.json')];
+      const logVer = fileVersion(log);
+      const paths = [
+        join(dir, 'local.json'),
+        join(dir, 'round-snapshots.json'),
+        join(dir, 'receipts', 'state.json'),
+        join(dir, 'receipts', 'ack.json'),
+        join(dir, 'receipts', 'request-metrics.jsonl'),
+        join(dir, 'inbox'),
+        join(dir, 'approvals'),
+        join(dir, 'handoff-request.json'),
+        join(dir, 'pending-wakeup.json'),
+        join(dir, 'pending-goal-action.json'),
+        join(dir, 'retire-request.json'),
+        join(dir, 'switch-request.json'),
+      ];
+      if (!logVer) paths.push(`${log}.gz`);
+      if (record.engine === 'agy') paths.push(join(dir, 'agy.json'));
+      else if (record.engine === 'codex') paths.push(join(dir, 'codex.json'));
       const rollout = record.engine === 'codex' ? this.codexRolloutPath(record) : undefined;
       if (rollout) paths.push(rollout);
       if (record.engine === 'agy') {
@@ -5888,7 +6012,7 @@ export class LocalStageExecutor implements StageExecutor {
           : record.engine === 'codex' ? rollout : claudeSessionPath(this.claudeHome(), record.sessionId);
         if (transcript) paths.push(transcript);
       }
-      return [attempt, ...paths.map(path => `${path}:${fileVersion(path) ?? '-'}`)];
+      return [attempt, `${log}:${logVer ?? '-'}`, ...paths.map(path => `${path}:${fileVersion(path) ?? '-'}`)];
     });
     const sigWorkspaceMeta = workspaceMeta
       ? {

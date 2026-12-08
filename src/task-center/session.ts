@@ -605,8 +605,14 @@ export function syncRoundInputDelivery(rounds: SessionRound[], entries: InboxEnt
 
 const inputKey = (entry: InboxEntry) => `${(entry as InboxEntry & { attempt?: number }).attempt ?? 1}:${entry.seq}`;
 
+const candidateTextCache = new WeakMap<InboxEntry, string | null>();
 function candidateText(entry: InboxEntry): string | undefined {
-  try { return JSON.parse(candidateLine(entry)).message?.content?.[0]?.text; } catch { return undefined; }
+  const hit = candidateTextCache.get(entry);
+  if (hit !== undefined) return hit === null ? undefined : hit;
+  let parsed: string | undefined;
+  try { parsed = JSON.parse(candidateLine(entry)).message?.content?.[0]?.text; } catch { parsed = undefined; }
+  candidateTextCache.set(entry, parsed ?? null);
+  return parsed;
 }
 
 export interface ParsedClaudeCommand {

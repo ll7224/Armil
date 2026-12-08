@@ -8,7 +8,7 @@
  * - 数据库只存 SHA-256 哈希，所有明文令牌与配对码均只在生成时返回一次。
  */
 import { createHash, randomBytes, randomUUID } from 'node:crypto';
-import type { DatabaseSync } from 'node:sqlite';
+import type { DatabaseSync, StatementSync } from 'node:sqlite';
 
 /** 管理员令牌前缀 */
 export const ADMIN_TOKEN_PREFIX = 'aos_';
@@ -112,12 +112,35 @@ interface ChallengeRow {
 
 export class AdminTokenStore {
   private readonly lastSeenTouchAt = new Map<string, number>();
+  private readonly tokenHashCache = new Map<string, string>();
+  private readonly stmtCache = new Map<string, StatementSync>();
 
   constructor(readonly db: DatabaseSync) {}
 
+  private stmt(sql: string): StatementSync {
+    let cached = this.stmtCache.get(sql);
+    if (!cached) {
+      cached = this.db.prepare(sql);
+      this.stmtCache.set(sql, cached);
+    }
+    return cached;
+  }
+
+  private cachedHash(secret: string): string {
+    let hash = this.tokenHashCache.get(secret);
+    if (hash !== undefined) return hash;
+    hash = hashSecret(secret);
+    if (this.tokenHashCache.size >= 64) {
+      const oldest = this.tokenHashCache.keys().next().value;
+      if (oldest !== undefined) this.tokenHashCache.delete(oldest);
+    }
+    this.tokenHashCache.set(secret, hash);
+    return hash;
+  }
+
   /** 是否存在未吊销的管理员令牌；首次启动时为 false，用于决定是否自动签发 */
   hasActiveToken(): boolean {
-    return this.db.prepare('SELECT 1 FROM admin_tokens WHERE revoked_at IS NULL LIMIT 1').get() !== undefined;
+    return this.stmt('SELECT 1 FROM admin_tokens WHERE revoked_at IS NULL LIMIT 1').get() !== undefined;
   }
 
   /**
@@ -153,9 +176,9 @@ export class AdminTokenStore {
       return { ok: false, code: 'INVALID_TOKEN', message: '缺少或无效的管理员令牌' };
     }
     if (token.startsWith(DEVICE_TOKEN_PREFIX)) {
-      const row = this.db.prepare(
+      const row = this.stmt(
         'SELECT id, device_name, platform, app_version, created_at, last_seen_at, revoked_at FROM device_tokens WHERE token_hash = ?',
-      ).get(hashSecret(token)) as DeviceRow | undefined;
+      ).get(this.cachedHash(token)) as DeviceRow | undefined;
       if (!row) {
         return { ok: false, code: 'INVALID_TOKEN', message: '缺少或无效的设备令牌' };
       }
@@ -177,8 +200,8 @@ export class AdminTokenStore {
     if (!token.startsWith(ADMIN_TOKEN_PREFIX)) {
       return { ok: false, code: 'INVALID_TOKEN', message: '缺少或无效的管理员令牌' };
     }
-    const active = this.db.prepare('SELECT 1 FROM admin_tokens WHERE token_hash = ? AND revoked_at IS NULL')
-      .get(hashSecret(token)) !== undefined;
+    const active = this.stmt('SELECT 1 FROM admin_tokens WHERE token_hash = ? AND revoked_at IS NULL')
+      .get(this.cachedHash(token)) !== undefined;
     if (!active) {
       return { ok: false, code: 'INVALID_TOKEN', message: '缺少或无效的管理员令牌' };
     }
@@ -191,7 +214,7 @@ export class AdminTokenStore {
     if (nowMs - prev < LAST_SEEN_THROTTLE_MS) return;
     this.lastSeenTouchAt.set(deviceId, nowMs);
     try {
-      this.db.prepare('UPDATE device_tokens SET last_seen_at = ? WHERE id = ? AND revoked_at IS NULL')
+      this.stmt('UPDATE device_tokens SET last_seen_at = ? WHERE id = ? AND revoked_at IS NULL')
         .run(new Date(nowMs).toISOString(), deviceId);
     } catch {
       // 非关键指标，不因偶发写锁失败阻断业务请求

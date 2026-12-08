@@ -964,7 +964,7 @@ class AgyReplayParser implements IncrementalReplayParser {
     const copy = new AgyReplayParser();
     copy._stableOffset = this._stableOffset;
     copy._consumedBytes = this._consumedBytes;
-    copy._stableRounds = this._stableRounds.map(cloneSessionRound);
+    copy._stableRounds = this._stableRounds.slice();
     copy._contextUsage = this._contextUsage ? { ...this._contextUsage } : undefined;
     copy._goalState = cloneSessionGoalState(this._goalState);
     copy._goalCleared = this._goalCleared;
@@ -1350,10 +1350,15 @@ class AgyReplayParser implements IncrementalReplayParser {
             else {
               addText(round, content.text, activeSeq !== undefined && this.wakeupSeqs.has(activeSeq));
               const latestStepText = round.steps.at(-1)?.kind === 'text' ? (round.steps.at(-1)?.text ?? '') : content.text;
-              const marker = detectAgyGoalMarker(latestStepText);
-              if (marker) {
-                if (activeSeq !== undefined) this.roundGoalMarker.set(activeSeq, marker);
-                this.applyDetectedGoalMarker(marker);
+              // 快速跳过常规流式文本块：仅当新增片段或跨块尾窗包含 GOAL_ 标记闭合符时才运行全量围栏扫描
+              const boundaryStart = Math.max(0, latestStepText.length - content.text.length - 48);
+              const markerWindow = boundaryStart === 0 ? latestStepText : latestStepText.slice(boundaryStart);
+              if (markerWindow.includes('GOAL_') && markerWindow.includes('-->')) {
+                const marker = detectAgyGoalMarker(latestStepText);
+                if (marker) {
+                  if (activeSeq !== undefined) this.roundGoalMarker.set(activeSeq, marker);
+                  this.applyDetectedGoalMarker(marker);
+                }
               }
             }
             if (hasAgyTerminalWarning(content.text)) {

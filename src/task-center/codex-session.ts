@@ -102,15 +102,35 @@ function commandKind(item: Value): SessionStep['kind'] {
 }
 
 /** Full values stay here; the UI alone applies previews/truncation. */
+/** O(1) 步骤索引：避免长轮次流式 delta 每次线性 round.steps.find 扫描 */
+const roundStepMapCache = new WeakMap<SessionRound, Map<string, SessionStep>>();
+
+function stepMapForRound(round: SessionRound): Map<string, SessionStep> {
+  let map = roundStepMapCache.get(round);
+  if (!map || map.size !== round.steps.length) {
+    map = new Map();
+    for (const step of round.steps) map.set(step.id, step);
+    roundStepMapCache.set(round, map);
+  }
+  return map;
+}
+
+function addStepToRound(round: SessionRound, step: SessionStep): void {
+  round.steps.push(step);
+  const map = roundStepMapCache.get(round);
+  if (map) map.set(step.id, step);
+}
+
 function updateItem(round: SessionRound, item: Value, completed = false): void {
   const id = String(item.id ?? item.call_id ?? '');
   if (!id) return;
   const type = String(item.type ?? '');
   if (['userMessage', 'UserMessage'].includes(type)) return;
-  let step = round.steps.find(candidate => candidate.id === id);
+  const stepMap = stepMapForRound(round);
+  let step = stepMap.get(id);
   if (['agentMessage', 'AgentMessage'].includes(type)) {
     const text = typeof item.text === 'string' ? item.text : textOf(item.content);
-    if (!step) { step = { kind: 'text', id, name: '说明' }; round.steps.push(step); }
+    if (!step) { step = { kind: 'text', id, name: '说明' }; addStepToRound(round, step); }
     step.text = text;
     return;
   }
@@ -124,13 +144,14 @@ function updateItem(round: SessionRound, item: Value, completed = false): void {
         } else if (completed) {
           const idx = round.steps.indexOf(step);
           if (idx >= 0) round.steps.splice(idx, 1);
+          stepMap.delete(id);
         }
       }
       return;
     }
     if (!step) {
       step = { kind: 'reasoning', id, name: '思考', text, status };
-      round.steps.push(step);
+      addStepToRound(round, step);
     } else {
       step.kind = 'reasoning';
       step.name = '思考';
@@ -144,7 +165,7 @@ function updateItem(round: SessionRound, item: Value, completed = false): void {
     const label = status === 'running' ? '正在自动压缩上下文…' : '上下文已自动压缩';
     if (!step) {
       step = { kind: 'compact', id, name: label, status };
-      round.steps.push(step);
+      addStepToRound(round, step);
     } else {
       step.kind = 'compact';
       step.name = label;
@@ -152,7 +173,7 @@ function updateItem(round: SessionRound, item: Value, completed = false): void {
     }
     return;
   }
-  if (!step) { step = { kind: 'other', id, name: type || '工具调用' }; round.steps.push(step); }
+  if (!step) { step = { kind: 'other', id, name: type || '工具调用' }; addStepToRound(round, step); }
   step.status = statusOf(item, completed);
   if (type === 'commandExecution' || type === 'CommandExecution') {
     const command = Array.isArray(item.command) ? item.command.join(' ') : String(item.command ?? '');
@@ -386,6 +407,7 @@ class CodexAppServerReplayParser implements CodexReplayParser {
   private fallbackAssigned = new Map<number, string>();
   private rounds = new Map<string, SessionRound>();
   private settledTurnIds = new Set<string>();
+  private settledSnapshotCache = new Map<string, SessionRound>();
   private reconciledRolloutSteps = new Map<string, SessionStep[]>();
   private used = new Set<number>();
   private unmatchedResponseIds = new Set<number>();
@@ -462,11 +484,10 @@ class CodexAppServerReplayParser implements CodexReplayParser {
     copy.turnInputs = new Map([...this.turnInputs.entries()].map(([k, list]) => [k, list.slice()]));
     copy.assigned = new Set(this.assigned);
     copy.fallbackAssigned = new Map(this.fallbackAssigned);
-    copy.rounds = new Map([...this.rounds.entries()].map(([k, r]) => [k, cloneSessionRound(r)]));
+    copy.rounds = new Map([...this.rounds.entries()].map(([k, r]) => [k, r.state === 'running' ? cloneSessionRound(r) : r]));
     copy.settledTurnIds = new Set(this.settledTurnIds);
-    copy.reconciledRolloutSteps = new Map(
-      [...this.reconciledRolloutSteps.entries()].map(([k, steps]) => [k, steps.map(step => ({ ...step }))]),
-    );
+    copy.settledSnapshotCache = new Map(this.settledSnapshotCache);
+    copy.reconciledRolloutSteps = new Map(this.reconciledRolloutSteps);
     copy.used = new Set(this.used);
     copy.unmatchedResponseIds = new Set(this.unmatchedResponseIds);
     copy.unassignedTurnIds = new Set(this.unassignedTurnIds);
@@ -491,8 +512,16 @@ class CodexAppServerReplayParser implements CodexReplayParser {
     this.assigned.add(origin.seq);
     const existing = this.rounds.get(turnId);
     if (existing && !this.used.has(origin.seq)) {
-      existing.inputs.push(toSessionInput(origin, acked));
-      existing.inputs.sort((a, b) => a.seq - b.seq);
+      if (existing.state !== 'running') {
+        const mutable = cloneSessionRound(existing);
+        this.rounds.set(turnId, mutable);
+        this.settledSnapshotCache.delete(turnId);
+        mutable.inputs.push(toSessionInput(origin, acked));
+        mutable.inputs.sort((a, b) => a.seq - b.seq);
+      } else {
+        existing.inputs.push(toSessionInput(origin, acked));
+        existing.inputs.sort((a, b) => a.seq - b.seq);
+      }
       this.used.add(origin.seq);
     }
   }
@@ -722,10 +751,15 @@ class CodexAppServerReplayParser implements CodexReplayParser {
     }
     if (!message.method || !turnId) return;
     const allowContinuation = this.goalTurnIds.has(turnId) || this._goalState?.status === 'active' || this.hasPendingActiveGoalSet(allEntries);
-    const round = this.ensureRound(turnId, acked, allowContinuation);
+    let round = this.ensureRound(turnId, acked, allowContinuation);
     if (!round) {
       this.unassignedTurnIds.add(turnId);
       return; // Resume's old thread/history is not a newly submitted cockpit turn.
+    }
+    if (round.state !== 'running') {
+      round = cloneSessionRound(round);
+      this.rounds.set(turnId, round);
+      this.settledSnapshotCache.delete(turnId);
     }
     if (message.method === 'item/started' || message.method === 'item/completed') {
       if (object(params.item)) {
@@ -735,17 +769,19 @@ class CodexAppServerReplayParser implements CodexReplayParser {
     } else if (message.method === 'item/agentMessage/delta') {
       const id = String(params.itemId ?? '');
       if (!id) return;
-      let step = round.steps.find(candidate => candidate.id === id);
-      if (!step) { step = { kind: 'text', id, name: '说明', text: '' }; round.steps.push(step); }
+      const stepMap = stepMapForRound(round);
+      let step = stepMap.get(id);
+      if (!step) { step = { kind: 'text', id, name: '说明', text: '' }; addStepToRound(round, step); }
       step.text = (step.text ?? '') + String(params.delta ?? '');
     } else if (message.method === 'item/commandExecution/outputDelta') {
-      const step = round.steps.find(candidate => candidate.id === params.itemId);
+      const step = stepMapForRound(round).get(String(params.itemId ?? ''));
       if (step) step.output = (step.output ?? '') + String(params.delta ?? '');
     } else if (message.method === 'item/reasoning/summaryPartAdded') {
       const id = String(params.itemId ?? '');
       const summaryIndex = Number(params.summaryIndex ?? 0);
       if (!id || !(summaryIndex > 0)) return;
-      const step = round.steps.find(candidate => candidate.id === id && candidate.kind === 'reasoning');
+      const candidate = stepMapForRound(round).get(id);
+      const step = candidate?.kind === 'reasoning' ? candidate : undefined;
       if (step && step.text && !step.text.endsWith('\n')) {
         step.text += '\n';
       }
@@ -753,10 +789,11 @@ class CodexAppServerReplayParser implements CodexReplayParser {
       const id = String(params.itemId ?? '');
       const delta = typeof params.delta === 'string' ? params.delta : '';
       if (!id || !delta) return;
-      let step = round.steps.find(candidate => candidate.id === id);
+      const stepMap = stepMapForRound(round);
+      let step = stepMap.get(id);
       if (!step) {
         step = { kind: 'reasoning', id, name: '思考', text: '', status: 'running' };
-        round.steps.push(step);
+        addStepToRound(round, step);
       }
       step.text = (step.text ?? '') + delta;
     } else if (message.method === 'turn/completed') {
@@ -764,6 +801,7 @@ class CodexAppServerReplayParser implements CodexReplayParser {
       const duration = params.turn?.durationMs;
       if (typeof duration === 'number') round.durationMs = duration;
       this.settledTurnIds.add(turnId);
+      this.settledSnapshotCache.delete(turnId);
       if (!this.hasRunningTurn()) {
         this._stableOffset = this._consumedBytes;
       }
@@ -863,8 +901,13 @@ class CodexAppServerReplayParser implements CodexReplayParser {
     // Router-level refusals can be persisted as response_item tool results without
     // an app-server item notification. Join only this attempt's known settled turn ids.
     for (const saved of parseRollout(rolloutLog)) {
-      const round = this.rounds.get(saved.codexTurnId);
+      let round = this.rounds.get(saved.codexTurnId);
       if (!round) continue;
+      if (round.state !== 'running') {
+        round = cloneSessionRound(round);
+        this.rounds.set(saved.codexTurnId, round);
+        this.settledSnapshotCache.delete(saved.codexTurnId);
+      }
       // rollout 里的每轮输出 token、单次请求速度与耗时（#251 tok/s）补给实时日志里没有的轮次
       if (round.outputTokens === undefined && saved.outputTokens !== undefined) round.outputTokens = saved.outputTokens;
       if (round.lastRequestOutputTokens === undefined && saved.lastRequestOutputTokens !== undefined) round.lastRequestOutputTokens = saved.lastRequestOutputTokens;
@@ -872,6 +915,7 @@ class CodexAppServerReplayParser implements CodexReplayParser {
       if (round.durationMs === undefined && saved.durationMs !== undefined && round.state !== 'running') round.durationMs = saved.durationMs;
       if (round.state === 'running' || !saved.settled) continue;
       this.reconciledRolloutSteps.set(saved.codexTurnId, mergeRoundWithRollout(round, saved));
+      this.settledSnapshotCache.delete(saved.codexTurnId);
     }
     if (!this._liveContextUsage) {
       this._rolloutContextUsage = parseCodexRolloutContextUsage(rolloutLog);
@@ -885,21 +929,42 @@ class CodexAppServerReplayParser implements CodexReplayParser {
 
     const activeEntries: Array<{ round: SessionRound; snapshotKey?: string; orderKey: number; seqKey?: number }> = [];
     for (const [turnId, round] of this.rounds.entries()) {
-      const cloned = cloneSessionRound(round);
-      const reconciledSteps = round.state !== 'running' ? this.reconciledRolloutSteps.get(turnId) : undefined;
-      if (reconciledSteps) {
-        cloned.steps = reconciledSteps.map(step => ({ ...step }));
-      }
-      cloned.inputs.sort((a, b) => a.seq - b.seq);
-      for (const input of cloned.inputs) {
-        const target = deliveredBySeq.get(input.seq);
-        if (target !== undefined) input.delivered = target;
+      let snapRound: SessionRound;
+      if (round.state !== 'running') {
+        const cached = this.settledSnapshotCache.get(turnId);
+        if (cached && cached.inputs.every(inp => {
+          const target = deliveredBySeq.get(inp.seq);
+          return target === undefined || target === inp.delivered;
+        })) {
+          snapRound = cached;
+        } else {
+          const cloned = cloneSessionRound(round);
+          const reconciledSteps = this.reconciledRolloutSteps.get(turnId);
+          if (reconciledSteps) {
+            cloned.steps = reconciledSteps.map(step => ({ ...step }));
+          }
+          cloned.inputs.sort((a, b) => a.seq - b.seq);
+          for (const input of cloned.inputs) {
+            const target = deliveredBySeq.get(input.seq);
+            if (target !== undefined) input.delivered = target;
+          }
+          this.settledSnapshotCache.set(turnId, cloned);
+          snapRound = cloned;
+        }
+      } else {
+        const cloned = cloneSessionRound(round);
+        cloned.inputs.sort((a, b) => a.seq - b.seq);
+        for (const input of cloned.inputs) {
+          const target = deliveredBySeq.get(input.seq);
+          if (target !== undefined) input.delivered = target;
+        }
+        snapRound = cloned;
       }
       activeEntries.push({
-        round: cloned,
+        round: snapRound,
         snapshotKey: `codex:${turnId}`,
         orderKey: this.roundOrder.get(turnId) ?? Number.MAX_SAFE_INTEGER,
-        ...(cloned.inputs[0]?.seq !== undefined ? { seqKey: cloned.inputs[0].seq } : {}),
+        ...(snapRound.inputs[0]?.seq !== undefined ? { seqKey: snapRound.inputs[0].seq } : {}),
       });
     }
 

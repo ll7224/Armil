@@ -1672,6 +1672,42 @@ export const MIGRATIONS: ReadonlyArray<{ version: number; sql: string }> = [
       );
     `,
   },
+  {
+    // v64：高频查询组合与局部索引（会话分页、阶段归属、委派反查、介入统计、事件类型、候选评分）
+    version: 64,
+    sql: `
+      CREATE INDEX IF NOT EXISTS idx_stage_tasks_work_item_seq
+        ON stage_tasks (work_item_id, seq);
+      CREATE INDEX IF NOT EXISTS idx_work_items_session_active
+        ON work_items (project_id, created_at, id)
+        WHERE template = 'session' AND parent_work_item_id IS NULL AND deleted_at IS NULL AND archived_at IS NULL;
+      CREATE INDEX IF NOT EXISTS idx_work_items_session_archived
+        ON work_items (project_id, archived_at DESC, updated_at DESC, created_at DESC, id DESC)
+        WHERE template = 'session' AND parent_work_item_id IS NULL AND deleted_at IS NULL AND archived_at IS NOT NULL;
+      CREATE INDEX IF NOT EXISTS idx_work_items_parent_live
+        ON work_items (parent_work_item_id, created_at, id)
+        WHERE parent_work_item_id IS NOT NULL AND deleted_at IS NULL;
+      CREATE INDEX IF NOT EXISTS idx_work_items_paused
+        ON work_items (id)
+        WHERE paused_by_instruction IS NOT NULL AND deleted_at IS NULL;
+      CREATE INDEX IF NOT EXISTS idx_session_delegations_child_stage
+        ON session_delegations (child_stage_id);
+      CREATE INDEX IF NOT EXISTS idx_session_delegations_undelivered
+        ON session_delegations (parent_work_item_id, created_at)
+        WHERE delivered_to_parent = 0;
+      CREATE INDEX IF NOT EXISTS idx_interventions_project_created
+        ON interventions (project_id, created_at, category);
+      CREATE INDEX IF NOT EXISTS idx_interventions_work_item_created
+        ON interventions (work_item_id, created_at, id);
+      CREATE INDEX IF NOT EXISTS idx_interventions_supersedes
+        ON interventions (supersedes_id)
+        WHERE supersedes_id IS NOT NULL;
+      CREATE INDEX IF NOT EXISTS idx_events_type_seq
+        ON events (type, seq);
+      CREATE INDEX IF NOT EXISTS idx_candidate_scores_latest
+        ON candidate_scores (candidate_id, created_at DESC);
+    `,
+  },
 ];
 
 /** 当前代码期望的结构版本 */
@@ -1695,7 +1731,7 @@ export function openDatabase(path: string, options: { currentOnly?: boolean; lea
   const hadData = existsSync(path) && statSync(path).size > 0;
   const db = new DatabaseSync(path);
   try {
-    db.exec('PRAGMA busy_timeout=5000; PRAGMA foreign_keys=ON');
+    db.exec('PRAGMA busy_timeout=5000; PRAGMA foreign_keys=ON; PRAGMA temp_store=MEMORY; PRAGMA cache_size=-32000; PRAGMA mmap_size=268435456');
     const version = () => Number(db.prepare('PRAGMA user_version').get()!.user_version);
     const current = version();
     if (current > LATEST_SCHEMA_VERSION || (options.currentOnly && current !== LATEST_SCHEMA_VERSION)) {
@@ -1709,7 +1745,7 @@ export function openDatabase(path: string, options: { currentOnly?: boolean; lea
     };
     const pending = MIGRATIONS.filter(migration => migration.version > current);
     if (pending.length) noWriter();
-    db.exec('PRAGMA journal_mode=WAL');
+    db.exec('PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL');
     if (!pending.length) return { db };
 
     let backupPath: string | undefined;

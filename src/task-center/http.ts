@@ -151,8 +151,8 @@ function isDeviceAllowedRoute(method: string, path: string): boolean {
 
 type LocalSession = ReturnType<LocalStageExecutor['session']>;
 /** 把当前有效的介入分类挂回对应轮次；旧尝试的补读轮次保留原记录但不覆盖当前尝试。 */
-function decorateSessionInterventions(session: LocalSession, store: TaskStore, workItemId: string, stage: StageTask): LocalSession {
-  const all = store.listInterventions({ workItemId });
+function decorateSessionInterventions(session: LocalSession, store: TaskStore, workItemId: string, stage: StageTask, preloaded?: Intervention[]): LocalSession {
+  const all = preloaded ?? store.listInterventions({ workItemId });
   const byId = new Map(all.map(intervention => [intervention.id, intervention]));
   const replaced = new Set(all.flatMap(intervention => intervention.supersedesId === undefined ? [] : [intervention.supersedesId]));
   const current = all.filter(intervention => !replaced.has(intervention.id) && intervention.stageId === stage.id && intervention.attempt === stage.attempts);
@@ -324,10 +324,16 @@ class HttpError extends Error {
   }
 }
 
-/** 发送 JSON 响应 */
+/** 发送 JSON 响应（单次 UTF-8 编码，避免 Buffer.byteLength + res.end 双重扫描） */
 function send(res: ServerResponse, status: number, body: unknown): void {
-  const payload = JSON.stringify(body);
-  res.writeHead(status, { 'content-type': 'application/json; charset=utf-8', 'content-length': Buffer.byteLength(payload) });
+  const payload = Buffer.from(JSON.stringify(body), 'utf8');
+  res.writeHead(status, { 'content-type': 'application/json; charset=utf-8', 'content-length': payload.length });
+  res.end(payload);
+}
+
+/** 发送预序列化静态 JSON Buffer */
+function sendRawJson(res: ServerResponse, status: number, payload: Buffer): void {
+  res.writeHead(status, { 'content-type': 'application/json; charset=utf-8', 'content-length': payload.length });
   res.end(payload);
 }
 
@@ -793,6 +799,8 @@ export function createTaskCenterHandler(deps: TaskCenterApiDeps): RequestListene
     return owner && set.has(owner) ? owner : getCockpitDefaultProjectId();
   };
   const openApi = buildOpenApiDocument(API_VERSION);
+  const openApiJsonBuffer = Buffer.from(JSON.stringify(openApi), 'utf8');
+  let cockpitUsageCache: { key: string; atMs: number; value: ReturnType<typeof collectAccountUsageSummaries> } | undefined;
 
   /** 工作项详情（含全部阶段、越界请求与网络拒绝记录）；不存在时 404 */
   const workItemView = (id: string) => {
@@ -849,7 +857,7 @@ export function createTaskCenterHandler(deps: TaskCenterApiDeps): RequestListene
         },
       });
     }
-    if (path === '/api/v1/openapi.json' && method === 'GET') return send(res, 200, openApi);
+    if (path === '/api/v1/openapi.json' && method === 'GET') return sendRawJson(res, 200, openApiJsonBuffer);
     if (path === '/api/v1/auth/pair' && method === 'POST') {
       const remoteIp = req.socket.remoteAddress ?? 'unknown';
       acquirePairRateLimitSlot(remoteIp);
@@ -1293,14 +1301,28 @@ export function createTaskCenterHandler(deps: TaskCenterApiDeps): RequestListene
           modelCount: 0,
         }));
       const usageDataDir = cockpit.dataDir ?? cockpit.executor.dataDir;
-      const usageByAccount = cockpit.engineAccounts && cockpit.cliScanner && usageDataDir
-        ? collectAccountUsageSummaries({
+      const usageByAccount = (() => {
+        if (!cockpit.engineAccounts || !cockpit.cliScanner || !usageDataDir) return undefined;
+        const accounts = configuredEngines.flatMap(eng => cockpit.engineAccounts!.listAccounts(eng));
+        const activeSessionsByAccount = cockpit.executor.countActiveSessionsByAccount?.();
+        const activeSig = activeSessionsByAccount
+          ? [...activeSessionsByAccount.entries()].sort(([a], [b]) => a.localeCompare(b)).map(([k, v]) => `${k}=${v}`).join(',')
+          : '';
+        const accountsSig = accounts.map(a => `${a.id}:${a.updatedAt}:${a.enabled ? 1 : 0}`).join('|');
+        const cacheKey = `${usageDataDir}\0${store.latestEventSeq()}\0${accountsSig}\0${activeSig}`;
+        const nowMs = Date.now();
+        if (cockpitUsageCache && cockpitUsageCache.key === cacheKey && nowMs - cockpitUsageCache.atMs < 2500) {
+          return cockpitUsageCache.value;
+        }
+        const value = collectAccountUsageSummaries({
           dataDir: usageDataDir,
-          accounts: configuredEngines.flatMap(eng => cockpit.engineAccounts!.listAccounts(eng)),
-          activeSessionsByAccount: cockpit.executor.countActiveSessionsByAccount?.(),
+          accounts,
+          activeSessionsByAccount,
           pricing: cockpit.pricing,
-        })
-        : undefined;
+        });
+        cockpitUsageCache = { key: cacheKey, atMs: nowMs, value };
+        return value;
+      })();
       const engines = baseEngines.map(status => {
         const withSkills = cockpit.skillCatalog
           ? { ...status, ...cockpit.skillCatalog.engineSkillCounts(status.engine, cockpitProject) }
@@ -1344,11 +1366,23 @@ export function createTaskCenterHandler(deps: TaskCenterApiDeps): RequestListene
       } else {
         workItemsToRender = store.listSessionWorkItems(currentCockpitIds);
       }
+      const stageByWorkItemId = store.listPrimaryStageTasksByWorkItemIds(workItemsToRender.map(w => w.id));
+      const batchedCollabSummaries = sidebarMode && delegationCoordinator
+        ? delegationCoordinator.buildCollaborationSummariesBatch(
+          workItemsToRender.filter(w => w.id !== selectedWorkItemId),
+        )
+        : undefined;
       const sessionItems = workItemsToRender.map(workItem => {
-        const stage = store.listStageTasks(workItem.id)[0];
+        const stage = stageByWorkItemId.get(workItem.id) ?? store.listStageTasks(workItem.id)[0];
         const projectForItem = findAnyProject(workItem.projectId) ?? cockpitProject;
         if (sidebarMode && workItem.id !== selectedWorkItemId) {
-          const light = attachCollaborationState(workItem, sessionSummaryForWorkItem(cockpit, workItem, stage, projectForItem), true);
+          const baseLight = sessionSummaryForWorkItem(cockpit, workItem, stage, projectForItem);
+          const preloadedCollab = batchedCollabSummaries?.get(workItem.id);
+          const light = preloadedCollab
+            ? { ...baseLight, collaboration: preloadedCollab }
+            : batchedCollabSummaries
+              ? baseLight
+              : attachCollaborationState(workItem, baseLight, true);
           return { workItem, stage, session: light };
         }
         const full = attachCollaborationState(workItem, sessionForWorkItem(cockpit, workItem, stage, projectForItem, { includeChangeStatus: true }));
@@ -1450,10 +1484,20 @@ export function createTaskCenterHandler(deps: TaskCenterApiDeps): RequestListene
       const cockpitProject = cockpitProjectConfig(defaultProjectId);
       const total = store.countArchivedSessionWorkItems(currentCockpitIds);
       const page = store.listSessionWorkItemsPaged(currentCockpitIds, { archived: true, limit, offset });
+      const stageByWorkItemId = store.listPrimaryStageTasksByWorkItemIds(page.map(w => w.id));
+      const batchedCollabSummaries = delegationCoordinator
+        ? delegationCoordinator.buildCollaborationSummariesBatch(page)
+        : undefined;
       const items = page.map(workItem => {
-        const stage = store.listStageTasks(workItem.id)[0];
+        const stage = stageByWorkItemId.get(workItem.id) ?? store.listStageTasks(workItem.id)[0];
         const projectForItem = findAnyProject(workItem.projectId) ?? cockpitProject;
-        const light = attachCollaborationState(workItem, sessionSummaryForWorkItem(cockpit, workItem, stage, projectForItem), true);
+        const baseLight = sessionSummaryForWorkItem(cockpit, workItem, stage, projectForItem);
+        const preloadedCollab = batchedCollabSummaries?.get(workItem.id);
+        const light = preloadedCollab
+          ? { ...baseLight, collaboration: preloadedCollab }
+          : batchedCollabSummaries
+            ? baseLight
+            : attachCollaborationState(workItem, baseLight, true);
         return { workItem, stage, session: light };
       });
       const hasMore = offset + items.length < total;
@@ -1583,6 +1627,12 @@ export function createTaskCenterHandler(deps: TaskCenterApiDeps): RequestListene
       let lastStructural = '';
       let lastSide = '';
       let lastCollab = '';
+      let cachedCollabSeq = -1;
+      let cachedCollabWorkItemId = '';
+      let cachedCollabValue: LocalSession['collaboration'] | undefined;
+      let cachedInterventionsSeq = -1;
+      let cachedInterventionsWorkItemId = '';
+      let cachedInterventions: Intervention[] = [];
       /** 这条流上一帧送出的最后一轮：轮内推送只发相对它的增量（session-stream.ts） */
       let baseline: StreamRoundBaseline | undefined;
       let throttleTimer: ReturnType<typeof setTimeout> | undefined;
@@ -1601,12 +1651,27 @@ export function createTaskCenterHandler(deps: TaskCenterApiDeps): RequestListene
         }
       };
 
+      const attachCachedCollaboration = (wi: WorkItem, sess: LocalSession, seq: number): LocalSession => {
+        if (!delegationCoordinator || wi.parentWorkItemId) return sess;
+        const hasActiveChild = cachedCollabValue?.delegations.some(d => ['queued', 'running', 'waiting_approval', 'rate_limited', 'stop_unconfirmed'].includes(d.status));
+        if (cachedCollabSeq === seq && cachedCollabWorkItemId === wi.id && !hasActiveChild) {
+          return cachedCollabValue ? { ...sess, collaboration: cachedCollabValue } : sess;
+        }
+        const attached = attachCollaborationState(wi, sess);
+        cachedCollabSeq = seq;
+        cachedCollabWorkItemId = wi.id;
+        cachedCollabValue = attached.collaboration;
+        return attached;
+      };
+
       const emit = (forceSnapshot = false) => {
-        if (res.writableEnded || !authorized()) return;
+        if (res.writableEnded) return;
+        if (forceSnapshot && !authorized()) return;
         if (waitingDrain && !forceSnapshot) {
           pendingAfterDrain = true;
           return;
         }
+        const latestSeq = store.latestEventSeq();
         const latestStage = store.getStageTask(stageId);
         const latestWorkItem = latestStage ? store.getWorkItem(latestStage.workItemId) : undefined;
         if (!latestStage || !latestWorkItem) {
@@ -1615,9 +1680,10 @@ export function createTaskCenterHandler(deps: TaskCenterApiDeps): RequestListene
           return;
         }
         const projectForItem = findAnyProject(latestWorkItem.projectId) ?? cockpitProjectConfig(getCockpitDefaultProjectId());
-        const fastFull = attachCollaborationState(
+        const fastFull = attachCachedCollaboration(
           latestWorkItem,
           sessionForWorkItem(cockpit, latestWorkItem, latestStage, projectForItem, { includeChangeStatus: forceSnapshot }),
+          latestSeq,
         );
         const nextStructural = structuralFingerprint(latestWorkItem, latestStage, fastFull);
         const nextCollab = collabFingerprint(fastFull);
@@ -1625,7 +1691,14 @@ export function createTaskCenterHandler(deps: TaskCenterApiDeps): RequestListene
         const canPatch = !forceSnapshot && lastStructural !== '' && nextStructural === lastStructural && fastFull.rounds.length > 0;
         if (canPatch) {
           const tailRound = fastFull.rounds.at(-1)!;
-          const decoratedTail = decorateSessionInterventions({ ...fastFull, rounds: [tailRound] }, store, latestWorkItem.id, latestStage).rounds[0];
+          if (cachedInterventionsSeq !== latestSeq || cachedInterventionsWorkItemId !== latestWorkItem.id) {
+            cachedInterventions = store.listInterventions({ workItemId: latestWorkItem.id });
+            cachedInterventionsSeq = latestSeq;
+            cachedInterventionsWorkItemId = latestWorkItem.id;
+          }
+          const decoratedTail = cachedInterventions.length
+            ? decorateSessionInterventions({ ...fastFull, rounds: [tailRound] }, store, latestWorkItem.id, latestStage, cachedInterventions).rounds[0]
+            : tailRound;
           const diff = diffStreamRound(baseline, decoratedTail);
           const nextSide = sideFingerprint(fastFull);
           if (!diff.changed && nextSide === lastSide && !collabChanged) return;
@@ -1658,9 +1731,10 @@ export function createTaskCenterHandler(deps: TaskCenterApiDeps): RequestListene
 
         // 初次开流与轮次落定（非 running）才刷新 Worktree git 改动状态；新轮次刚起跑时复用 fastFull，避免同步 git status 阻塞开轮首帧
         const fullForSnapshot = (!forceSnapshot && fastFull.state !== 'running')
-          ? attachCollaborationState(
+          ? attachCachedCollaboration(
             latestWorkItem,
             sessionForWorkItem(cockpit, latestWorkItem, latestStage, projectForItem, { includeChangeStatus: true }),
+            latestSeq,
           )
           : fastFull;
         const snapshotRounds = fullForSnapshot.rounds.slice(-limit);
@@ -1673,10 +1747,17 @@ export function createTaskCenterHandler(deps: TaskCenterApiDeps): RequestListene
             ...(snapshotRounds.length < fullForSnapshot.rounds.length && snapshotRounds[0] ? { nextBeforeRound: snapshotRounds[0].number } : {}),
           },
         };
+        if (cachedInterventionsSeq !== latestSeq || cachedInterventionsWorkItemId !== latestWorkItem.id) {
+          cachedInterventions = store.listInterventions({ workItemId: latestWorkItem.id });
+          cachedInterventionsSeq = latestSeq;
+          cachedInterventionsWorkItemId = latestWorkItem.id;
+        }
         const snapshotItem = {
           workItem: latestWorkItem,
           stage: latestStage,
-          session: decorateSessionInterventions(recentSession, store, latestWorkItem.id, latestStage),
+          session: cachedInterventions.length
+            ? decorateSessionInterventions(recentSession, store, latestWorkItem.id, latestStage, cachedInterventions)
+            : recentSession,
         };
         lastStructural = structuralFingerprint(latestWorkItem, latestStage, fullForSnapshot);
         lastSide = sideFingerprint(fullForSnapshot);

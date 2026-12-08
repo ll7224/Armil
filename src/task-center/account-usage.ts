@@ -112,12 +112,31 @@ interface LoadedLedgerCache {
 
 interface LocalMetaCacheEntry {
   sig: string;
+  needsAgyState: boolean;
   meta: Omit<RawAttemptMeta, 'stageId' | 'attempt' | 'controlDir'> | null;
+}
+
+interface ControlDirListCacheEntry {
+  dirSig: string;
+  items: Array<{ stageId: string; attempt: number; controlDir: string }>;
+}
+
+interface SettledAttemptCacheEntry {
+  pricingSig: string;
+  controlDirSig: string;
+  localSig: string;
+  stateSig: string;
+  plainSig: string;
+  inboxDirSig: string;
+  offset: number;
+  exited: boolean;
 }
 
 const USAGE_LEDGER_FILENAME = 'account-usage-ledger.json';
 const ledgerCache = new Map<string, LoadedLedgerCache>();
 const localMetaCache = new Map<string, LocalMetaCacheEntry>();
+const controlDirListCache = new Map<string, ControlDirListCacheEntry>();
+const settledAttemptCache = new Map<string, SettledAttemptCacheEntry>();
 const MAX_LOCAL_META_CACHE = 4000;
 let lastCollectLogBytesRead = 0;
 
@@ -1196,12 +1215,17 @@ function readLocalAttemptMetaCached(controlDir: string, nowMs: number): Omit<Raw
   const localJsonPath = join(controlDir, 'local.json');
   const localStat = fileStatInfo(localJsonPath);
   if (!localStat) return null;
-  const agyStatePath = join(controlDir, 'agy-state.json');
-  const agyStat = fileStatInfo(agyStatePath);
-  const sig = `${localStat.sig}|${agyStat?.sig ?? '-'}`;
   const hit = localMetaCache.get(controlDir);
-  if (hit && hit.sig === sig) return hit.meta;
+  if (hit) {
+    if (!hit.needsAgyState && hit.sig === localStat.sig) return hit.meta;
+    if (hit.needsAgyState) {
+      const agyStat = fileStatInfo(join(controlDir, 'agy-state.json'));
+      if (hit.sig === `${localStat.sig}|${agyStat?.sig ?? '-'}`) return hit.meta;
+    }
+  }
   let meta: Omit<RawAttemptMeta, 'stageId' | 'attempt' | 'controlDir'> | null = null;
+  let needsAgyState = false;
+  let agySig = '-';
   try {
     const rec = JSON.parse(readFileSync(localJsonPath, 'utf8')) as Record<string, unknown>;
     const rawEngine = typeof rec.engine === 'string' ? rec.engine : 'claude-code';
@@ -1209,11 +1233,17 @@ function readLocalAttemptMetaCached(controlDir: string, nowMs: number): Omit<Raw
       const startedAtMs = parseIsoMs(rec.startedAt, nowMs);
       const lastTurnEndedAtMs = typeof rec.lastTurnEndedAt === 'string' ? parseIsoMs(rec.lastTurnEndedAt, startedAtMs) : undefined;
       let sessionId = typeof rec.sessionId === 'string' ? rec.sessionId : undefined;
-      if (!sessionId && rawEngine === 'agy' && agyStat) {
-        try {
-          const agyState = JSON.parse(readFileSync(agyStatePath, 'utf8')) as { sessionId?: string };
-          if (typeof agyState.sessionId === 'string') sessionId = agyState.sessionId;
-        } catch { /* ignore */ }
+      if (!sessionId && rawEngine === 'agy') {
+        needsAgyState = true;
+        const agyStatePath = join(controlDir, 'agy-state.json');
+        const agyStat = fileStatInfo(agyStatePath);
+        agySig = agyStat?.sig ?? '-';
+        if (agyStat) {
+          try {
+            const agyState = JSON.parse(readFileSync(agyStatePath, 'utf8')) as { sessionId?: string };
+            if (typeof agyState.sessionId === 'string') sessionId = agyState.sessionId;
+          } catch { /* ignore */ }
+        }
       }
       meta = {
         engine: rawEngine,
@@ -1233,8 +1263,39 @@ function readLocalAttemptMetaCached(controlDir: string, nowMs: number): Omit<Raw
     const oldest = localMetaCache.keys().next().value;
     if (oldest !== undefined) localMetaCache.delete(oldest);
   }
-  localMetaCache.set(controlDir, { sig, meta });
+  const sig = needsAgyState ? `${localStat.sig}|${agySig}` : localStat.sig;
+  localMetaCache.set(controlDir, { sig, needsAgyState, meta });
   return meta;
+}
+
+function listControlAttemptDirsCached(controlRoot: string): Array<{ stageId: string; attempt: number; controlDir: string }> {
+  const dirStat = fileStatInfo(controlRoot);
+  if (!dirStat) return [];
+  const cached = controlDirListCache.get(controlRoot);
+  if (cached && cached.dirSig === dirStat.sig) return cached.items;
+  let entries: string[] = [];
+  try { entries = readdirSync(controlRoot); } catch { entries = []; }
+  const items: Array<{ stageId: string; attempt: number; controlDir: string }> = [];
+  for (const dirName of entries) {
+    const m = /^(.+)-a(\d+)$/.exec(dirName);
+    if (!m) continue;
+    items.push({ stageId: m[1], attempt: Number(m[2]), controlDir: join(controlRoot, dirName) });
+  }
+  if (controlDirListCache.size >= 64) {
+    const oldest = controlDirListCache.keys().next().value;
+    if (oldest !== undefined) controlDirListCache.delete(oldest);
+  }
+  controlDirListCache.set(controlRoot, { dirSig: dirStat.sig, items });
+  return items;
+}
+
+function readAttemptExitedFlag(statePath: string): boolean {
+  try {
+    const parsed = JSON.parse(readFileSync(statePath, 'utf8')) as { exitedAt?: unknown };
+    return typeof parsed.exitedAt === 'string' && parsed.exitedAt.length > 0;
+  } catch {
+    return false;
+  }
 }
 
 export function collectAccountUsageSummaries(params: {
@@ -1287,22 +1348,15 @@ export function collectAccountUsageSummaries(params: {
   const seenAttemptKeys = new Set<string>();
   const controlRoot = join(params.dataDir, 'control');
 
-  if (existsSync(controlRoot)) {
-    let entries: string[] = [];
-    try { entries = readdirSync(controlRoot); } catch { entries = []; }
-
+  const controlDirs = listControlAttemptDirsCached(controlRoot);
+  if (controlDirs.length > 0) {
     const attemptsByStage = new Map<string, RawAttemptMeta[]>();
-    for (const dirName of entries) {
-      const m = /^(.+)-a(\d+)$/.exec(dirName);
-      if (!m) continue;
-      const stageId = m[1];
-      const attempt = Number(m[2]);
-      const controlDir = join(controlRoot, dirName);
-      const parsedMeta = readLocalAttemptMetaCached(controlDir, nowMs);
+    for (const dirEntry of controlDirs) {
+      const parsedMeta = readLocalAttemptMetaCached(dirEntry.controlDir, nowMs);
       if (!parsedMeta) continue;
-      const list = attemptsByStage.get(stageId) ?? [];
-      list.push({ stageId, attempt, controlDir, ...parsedMeta });
-      attemptsByStage.set(stageId, list);
+      let list = attemptsByStage.get(dirEntry.stageId);
+      if (!list) { list = []; attemptsByStage.set(dirEntry.stageId, list); }
+      list.push({ stageId: dirEntry.stageId, attempt: dirEntry.attempt, controlDir: dirEntry.controlDir, ...parsedMeta });
     }
 
     for (const list of attemptsByStage.values()) {
@@ -1315,6 +1369,21 @@ export function collectAccountUsageSummaries(params: {
         seenAttemptKeys.add(attemptKey);
 
         const baseLogPath = join(params.dataDir, 'logs', meta.stageId, `attempt-${meta.attempt}.log`);
+        // 已彻底退出的历史 attempt 极速跳过：仅核对 plain log + controlDir 目录元数据（2 次 stat 代替 15+ 次）
+        const existingEntry = ledger.attempts[attemptKey];
+        if (existingEntry && existingEntry.sourceKind === 'plain' && !pricingChanged) {
+          const settledHit = settledAttemptCache.get(meta.controlDir);
+          const localMetaSig = localMetaCache.get(meta.controlDir)?.sig ?? '-';
+          if (settledHit && settledHit.exited && settledHit.pricingSig === pricingSig && settledHit.localSig === localMetaSig && existingEntry.offset === settledHit.offset) {
+            const plainCheck = fileStatInfo(baseLogPath);
+            if (plainCheck && plainCheck.sig === settledHit.plainSig && plainCheck.inode === existingEntry.inode && plainCheck.size === existingEntry.offset) {
+              const cdirStat = fileStatInfo(meta.controlDir);
+              if (cdirStat && cdirStat.sig === settledHit.controlDirSig) {
+                continue;
+              }
+            }
+          }
+        }
         const plainStat = fileStatInfo(baseLogPath);
         const gzPath = `${baseLogPath}.gz`;
         const gzStat = !plainStat ? fileStatInfo(gzPath) : undefined;
@@ -1414,6 +1483,26 @@ export function collectAccountUsageSummaries(params: {
         // 若非 transcript 模式（claude / codex / agy ACP 回退）则按字节偏移增量结算日志
         if (entry.sourceKind !== 'transcript') {
           if (plainStat) {
+            const statePath = join(meta.controlDir, 'receipts', 'state.json');
+            const stateStat = fileStatInfo(statePath);
+            const inboxDirStat = stateStat ? fileStatInfo(join(meta.controlDir, 'inbox')) : undefined;
+            const localMetaSig = localMetaCache.get(meta.controlDir)?.sig ?? '-';
+            const settledHit = stateStat ? settledAttemptCache.get(meta.controlDir) : undefined;
+            if (
+              settledHit
+              && settledHit.exited
+              && settledHit.pricingSig === pricingSig
+              && settledHit.localSig === localMetaSig
+              && settledHit.stateSig === stateStat!.sig
+              && settledHit.plainSig === plainStat.sig
+              && settledHit.inboxDirSig === (inboxDirStat?.sig ?? '-')
+              && entry.sourceKind === 'plain'
+              && entry.inode === plainStat.inode
+              && entry.offset === settledHit.offset
+              && plainStat.size === entry.offset
+            ) {
+              continue;
+            }
             const inboxInfo = inspectInbox(meta.controlDir);
             const currentInboxSigs: Record<string, string> = {};
             for (const f of inboxInfo.files) currentInboxSigs[String(f.seq)] = f.fsig;
@@ -1458,6 +1547,30 @@ export function collectAccountUsageSummaries(params: {
             } else if (Object.keys(currentInboxSigs).length !== Object.keys(entry.inboxFileSigs ?? {}).length) {
               entry.inboxFileSigs = currentInboxSigs;
               ledgerDirty = true;
+            }
+            if (stateStat && plainStat.size === entry.offset) {
+              const exited = settledHit && settledHit.stateSig === stateStat.sig
+                ? settledHit.exited
+                : readAttemptExitedFlag(statePath);
+              if (exited) {
+                if (settledAttemptCache.size >= MAX_LOCAL_META_CACHE) {
+                  const oldest = settledAttemptCache.keys().next().value;
+                  if (oldest !== undefined) settledAttemptCache.delete(oldest);
+                }
+                const cdirStat = fileStatInfo(meta.controlDir);
+                settledAttemptCache.set(meta.controlDir, {
+                  pricingSig,
+                  controlDirSig: cdirStat?.sig ?? '-',
+                  localSig: localMetaSig,
+                  stateSig: stateStat.sig,
+                  plainSig: plainStat.sig,
+                  inboxDirSig: inboxDirStat?.sig ?? '-',
+                  offset: entry.offset,
+                  exited: true,
+                });
+              }
+            } else if (settledHit) {
+              settledAttemptCache.delete(meta.controlDir);
             }
           } else if (gzStat) {
             if (entry.sourceKind !== 'gz' || entry.gzSig !== gzStat.sig) {

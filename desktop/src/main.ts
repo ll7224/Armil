@@ -9,7 +9,7 @@ import { CoreClient } from './api.js';
 import { loadToken, savedCoreUrl } from './credentials.js';
 import { listenTaskLinks } from './deep-link.js';
 import { DesktopActivityHeartbeat } from './desktop-activity.js';
-import { App } from './ui/app.js';
+import type { App } from './ui/app.js';
 import { CockpitApp } from './ui/cockpit.js';
 import { renderConnect } from './ui/connect.js';
 import { CockpitNotificationTracker } from './notifications.js';
@@ -61,13 +61,24 @@ function openApp(client: CoreClient): void {
     pendingTask = undefined;
     if (focusId) current.focusTask(focusId, focusDlg);
   };
-  /** 打开工厂；驾驶舱的「管理项目」带 settingsTab，直接进设置里的项目分页 */
+  /** 打开工厂（按需动态加载，避免首屏打包加载工厂页全部依赖）；驾驶舱的「管理项目」带 settingsTab，直接进设置里的项目分页 */
   const factory = (id?: string, settingsTab?: 'project') => {
-    navigation++; app?.stop(); mount.replaceChildren();
-    const current = new App(client, mount, signOut, hasCockpit ? () => { void cockpit(); } : undefined);
-    app = current; void current.start().then(() => {
-      if (settingsTab && app === current) current.openSettings(settingsTab);
-      ready(current, id);
+    const nav = ++navigation;
+    app?.stop();
+    app = undefined;
+    mount.innerHTML = '<main class="connect-room"><p role="status">正在加载工厂大厅…</p></main>';
+    void import('./ui/app.js').then(({ App: FactoryApp }) => {
+      if (generation !== openGeneration || nav !== navigation) return;
+      mount.replaceChildren();
+      const current = new FactoryApp(client, mount, signOut, hasCockpit ? () => { void cockpit(); } : undefined);
+      app = current;
+      void current.start().then(() => {
+        if (settingsTab && app === current) current.openSettings(settingsTab);
+        ready(current, id);
+      });
+    }).catch(error => {
+      if (generation !== openGeneration || nav !== navigation) return;
+      signOut(`无法加载工厂大厅：${(error as Error).message}`);
     });
   };
   const cockpit = async () => {

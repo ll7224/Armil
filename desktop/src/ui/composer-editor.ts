@@ -105,6 +105,7 @@ type QuoteSegment = { kind: 'text'; text: string } | { kind: 'quote'; quoteBody:
 const FILE_QUOTE_RE = /@([^\s:@,，。！？；;：()\[\]{}]+:L\d+(?:-L\d+)?)/g;
 const QUOTE_LEFT_OK_RE = /[\s(（【\[「]/;
 const QUOTE_RIGHT_OK_RE = /[\s，。！？、,;；:：)\]}]/;
+const SKILL_CANDIDATE_RE = /(?:^|[\s(（【\[「])\//;
 
 function segmentTextWithQuotes(text: string, activeCursor?: number, leadingBoundary = true): QuoteSegment[] {
   if (!text.includes('@') || !text.includes(':L')) return [{ kind: 'text', text }];
@@ -197,9 +198,22 @@ function serializeNode(node: Node, out: { text: string }, isFirstChild: boolean)
 
 /** 读取编辑区当前的纯文本值（行内技能节点序列化为 `/skill-name`） */
 export function readComposerValue(editor: HTMLElement): string {
+  const first = editor.firstChild;
+  if (!first) return '';
+  if (first === editor.lastChild) {
+    if (first.nodeType === 3) {
+      const raw = first.nodeValue ?? '';
+      return raw.includes('\u00A0') || raw.includes('\r') ? normalizeText(raw) : raw;
+    }
+    if (first.nodeType === 1 && isInlineTokenEl(first as HTMLElement)) {
+      return tokenRawText(first as HTMLElement);
+    }
+  }
   const out = { text: '' };
-  const children = [...editor.childNodes];
-  children.forEach((child, idx) => serializeNode(child, out, idx === 0));
+  let idx = 0;
+  for (let child: ChildNode | null = first; child; child = child.nextSibling, idx++) {
+    serializeNode(child, out, idx === 0);
+  }
   return out.text;
 }
 
@@ -324,8 +338,27 @@ function domPointToOffset(editor: HTMLElement, targetNode: Node, targetOffset: n
 }
 
 export function getComposerSelection(editor: HTMLElement): ComposerSelection {
-  const total = readComposerValue(editor).length;
   const sel = editor.ownerDocument.defaultView?.getSelection?.();
+  const first = editor.firstChild;
+  // 单一纯文本节点快路径：直接读取 Range 偏移，零 DOM 递归与数组分配
+  if (first && first === editor.lastChild && first.nodeType === 3) {
+    const raw = (first as Text).data;
+    if (!raw.includes('\r')) {
+      if (!sel || sel.rangeCount === 0) return { start: raw.length, end: raw.length };
+      const range = sel.getRangeAt(0);
+      if (range.startContainer === first && range.endContainer === first) {
+        const s = Math.min(range.startOffset, raw.length);
+        const e = Math.min(range.endOffset, raw.length);
+        return { start: Math.min(s, e), end: Math.max(s, e) };
+      }
+      if (range.startContainer === editor && range.endContainer === editor) {
+        const s = range.startOffset === 0 ? 0 : raw.length;
+        const e = range.endOffset === 0 ? 0 : raw.length;
+        return { start: Math.min(s, e), end: Math.max(s, e) };
+      }
+    }
+  }
+  const total = readComposerValue(editor).length;
   if (!sel || sel.rangeCount === 0) return { start: total, end: total };
   const range = sel.getRangeAt(0);
   const start = domPointToOffset(editor, range.startContainer, range.startOffset);
@@ -420,10 +453,11 @@ function isSelectionInside(editor: HTMLElement): boolean {
     && (editor.contains(range.endContainer) || range.endContainer === editor);
 }
 
-function ensureSentinelBr(editor: HTMLElement): boolean {
+function ensureSentinelBr(editor: HTMLElement, knownValue?: string): boolean {
   let changed = false;
-  const value = readComposerValue(editor);
+  const value = knownValue ?? readComposerValue(editor);
   const needsSentinel = value.endsWith('\n');
+  if (!needsSentinel && !editor.querySelector('br[data-composer-sentinel]')) return false;
   const existingSentinels = [...editor.querySelectorAll('br[data-composer-sentinel]')];
   if (needsSentinel) {
     for (let i = 0; i < existingSentinels.length - 1; i++) {
@@ -538,26 +572,53 @@ export function reconcileComposerTokens(
   skills: readonly SlashSkillItem[],
   options?: { activeCursor?: number; forceAll?: boolean; allowTokenSpacing?: boolean },
 ): boolean {
+  // 高频纯文本按键快路径：单个普通 Text 节点、无 \r、无 / 或 @、不以 \n 结尾时零 DOM 改动直通同步
+  const first = editor.firstChild;
+  if (!first) {
+    syncMirrorTextarea(editor, '');
+    return false;
+  }
+  if (first === editor.lastChild && first.nodeType === 3) {
+    const raw = (first as Text).data;
+    if (
+      raw.length > 0
+      && !raw.includes('\r')
+      && !raw.endsWith('\n')
+      && (!raw.includes('/') || !SKILL_CANDIDATE_RE.test(raw))
+      && (!raw.includes('@') || !raw.includes(':L'))
+    ) {
+      const value = raw.includes('\u00A0') ? normalizeText(raw) : raw;
+      syncMirrorTextarea(editor, value);
+      return false;
+    }
+  }
+
   const doc = editor.ownerDocument;
   const hadSelection = doc.activeElement === editor || isSelectionInside(editor);
   const savedSel = hadSelection ? getComposerSelection(editor) : null;
   let cursorShift = 0;
 
   let changed = flattenUnexpectedNodes(editor);
-  const byName = new Map(skills.map(skill => [skill.name.toLowerCase(), skill]));
+  let hasSkillTokens = false;
+  for (let c: ChildNode | null = editor.firstChild; c; c = c.nextSibling) {
+    if (isSkillTokenElement(c)) { hasSkillTokens = true; break; }
+  }
+  const byName = hasSkillTokens ? new Map(skills.map(skill => [skill.name.toLowerCase(), skill])) : null;
 
   // 1. 校验已有行内技能节点（有效则更新元数据，失效则降级为纯文本）
-  for (const child of [...editor.childNodes]) {
-    if (!isSkillTokenElement(child)) continue;
-    const skillName = (child.dataset.composerSkill ?? '').toLowerCase();
-    const hit = byName.get(skillName);
-    if (!hit) {
-      child.replaceWith(doc.createTextNode(tokenRawText(child)));
-      changed = true;
-    } else {
-      const nextTitle = tokenTitle(hit);
-      if (child.title !== nextTitle) child.title = nextTitle;
-      if (child.dataset.skillId !== hit.id) child.dataset.skillId = hit.id;
+  if (byName) {
+    for (const child of [...editor.childNodes]) {
+      if (!isSkillTokenElement(child)) continue;
+      const skillName = (child.dataset.composerSkill ?? '').toLowerCase();
+      const hit = byName.get(skillName);
+      if (!hit) {
+        child.replaceWith(doc.createTextNode(tokenRawText(child)));
+        changed = true;
+      } else {
+        const nextTitle = tokenTitle(hit);
+        if (child.title !== nextTitle) child.title = nextTitle;
+        if (child.dataset.skillId !== hit.id) child.dataset.skillId = hit.id;
+      }
     }
   }
 
@@ -616,11 +677,13 @@ export function reconcileComposerTokens(
     const text = textNode.data;
     const nodeStart = runningOffset;
     runningOffset += text.length;
-    if (!text.includes('/') && !text.includes('@')) continue;
-
     const prevNode = nodesSnapshot[i - 1];
-    const nextNode = nodesSnapshot[i + 1];
     const leadingBoundary = !prevNode || isSentinelBr(prevNode) || (prevNode.nodeType === 3 && /\s$/.test((prevNode as Text).data));
+    const hasSkillCandidate = skills.length > 0 && text.includes('/') && (leadingBoundary ? SKILL_CANDIDATE_RE.test(text) : /[\s(（【\[「]\//.test(text));
+    const hasQuoteCandidate = text.includes('@') && text.includes(':L');
+    if (!hasSkillCandidate && !hasQuoteCandidate) continue;
+
+    const nextNode = nodesSnapshot[i + 1];
     const trailingChar = nextNode && isInlineTokenElement(nextNode) ? '/' : '';
     const localCursor = activeCursor !== undefined && activeCursor >= nodeStart && activeCursor <= nodeStart + text.length
       ? activeCursor - nodeStart
@@ -661,9 +724,9 @@ export function reconcileComposerTokens(
     changed = true;
   }
 
-  if (ensureSentinelBr(editor)) changed = true;
-
   const value = readComposerValue(editor);
+  if (ensureSentinelBr(editor, value)) changed = true;
+
   syncMirrorTextarea(editor, value);
 
   if (changed && savedSel) {
@@ -705,7 +768,7 @@ export function setComposerValue(
     }
   }
   editor.replaceChildren(...nodes);
-  ensureSentinelBr(editor);
+  ensureSentinelBr(editor, clamped);
   syncMirrorTextarea(editor, clamped);
 
   if (options?.cursor !== undefined) {
@@ -714,9 +777,10 @@ export function setComposerValue(
   }
 }
 
-export function enforceComposerMaxLength(editor: HTMLElement, skills: readonly SlashSkillItem[]): boolean {
+export function enforceComposerMaxLength(editor: HTMLElement, skills: readonly SlashSkillItem[], knownValue?: string): boolean {
   const maxLen = editorMaxLength(editor);
-  const value = readComposerValue(editor);
+  if (!Number.isFinite(maxLen)) return false;
+  const value = knownValue ?? readComposerValue(editor);
   if (value.length <= maxLen) return false;
   const sel = getComposerSelection(editor);
   setComposerValue(editor, value.slice(0, maxLen), skills, {
